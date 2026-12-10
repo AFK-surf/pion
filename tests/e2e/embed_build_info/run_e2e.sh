@@ -464,10 +464,15 @@ NEAR = {"String": "StringBuilder", "ImmBytes": "Bytes", "Option[String]": "Resul
 def typed_row(bn):
     name, call, ty, jexpr, jty = [b for b in BUILTINS if b[0] == bn][0]
     d = os.path.join(root, "typed", bn)
-    impls = "".join("impl Greet for %s {\n  fn greet(self : %s) -> String {\n    \"g\"\n  }\n}\n\n" % (t, t) for t in ("String", "ImmBytes", "Option[String]"))
+    # (`Option` takes type parameters: no user trait impl for it.)
+    impls = "".join("impl Greet for %s {\n  fn greet(self : %s) -> String {\n    \"g\"\n  }\n}\n\n" % (t, t) for t in ("String", "ImmBytes"))
     head = ("trait Greet {\n  fn greet(self : Self) -> String\n}\n\n" + impls +
             "struct W {\n  v : %s\n}\n\n#into\nfn W::from_v(v : %s) -> W {\n  W::{ v }\n}\n\n" % (ty, ty))
     lets = [("dyn Greet", "dyn"), ("Option[%s]" % ty, "Option"), (VIEWS[ty], "view"), ("W", "#into"), (NEAR[ty], "near")]
+    if ty.startswith("Option["):
+        # `Option` takes type parameters, so it has no `Greet` impl: there is
+        # no boxing to refuse (the `let` would report the missing impl).
+        lets = lets[1:]
     src = head
     want = []
     for t, _ in lets:
@@ -491,7 +496,7 @@ with cf.ThreadPoolExecutor(JOBS) as ex:
         if e:
             errors.append("typed let " + e)
 count("refused types", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
-print("embed_build_info refused types: 5 declared types + an unknown one x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
+print("embed_build_info refused types: 5 declared types (4 for an `Option` builtin) + an unknown one x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
 
 # ---- 3. consumers x bad inputs --------------------------------------------------------
 # Each bad input sits on line 3 of the file it is in, the builtin at column 18

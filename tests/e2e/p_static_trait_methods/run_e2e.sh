@@ -11,6 +11,9 @@
 #   3. `mut_global`: a mutable global reached through `T::m` / `Type::m` (and a
 #      method of an imported impl on a built-in type) is E_NOT_SEND in `spawn`,
 #      also when the `spawn` is inside the generic fn (checked per instantiation).
+#   4. `check --fix` leaves a static method called on a value (path-call
+#      fix-it, no edit) and an impl first parameter named against the trait
+#      (no edit) unchanged.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -95,5 +98,23 @@ find "$PION_CACHE_DIR" -name '*.pionstub' -exec cat {} + | grep -q 'sp_dep:f:fwd
   { echo "FAIL: lib .pionstub lacks sp_dep:f:fwd#0->Mk::mk" >&2; exit 1; }
 expect_not_send "$TMP_DIR/spws/app" 4
 
-echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns)"
+# 4: `check --fix` leaves alone what it cannot rewrite exactly: static trait
+# methods called on a value (a fix-it naming the path call, no edit) and a
+# first parameter named against the trait (a rename alone could rebind the
+# body's uses of the old name).
+cp -R "$HERE/fix" "$TMP_DIR/"
+for f in dot rename; do
+  set +e
+  out=$("$PIONC" check --fix --json "$TMP_DIR/fix/$f.pion")
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || { echo "FAIL: fix/$f.pion must not check: $out" >&2; exit 1; }
+  cmp -s "$HERE/fix/$f.pion" "$TMP_DIR/fix/$f.pion" || { echo "FAIL: check --fix changed fix/$f.pion" >&2; exit 1; }
+done
+n=$("$PIONC" check --json "$TMP_DIR/fix/dot.pion" | python3 -c 'import json, sys
+ds = json.load(sys.stdin)["diagnostics"]
+print(sum(1 for d in ds if "call it by path" in d["fixit"] and "Int::mk(" in d["fixit"] and not d.get("edits")))')
+[ "$n" = "3" ] || { echo "FAIL: fix/dot.pion: expected 3 path-call fix-its without edits, got $n" >&2; exit 1; }
+
+echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns), check --fix leaves static dot-calls and receiver renames alone"
 echo "PASS: p_static_trait_methods"

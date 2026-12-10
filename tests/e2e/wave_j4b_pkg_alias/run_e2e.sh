@@ -21,6 +21,16 @@ if command -v node >/dev/null 2>&1; then
   HAVE_NODE=1
 fi
 
+# Every fixture repository: no background maintenance (`git maintenance` /
+# auto-gc), whose lock files come and go under `cp -R` of a fresh repository.
+# Set per repository, not through `GIT_CONFIG_*`: pionc's own git child
+# processes must keep their own settings (pkg_cli asserts them).
+git_fixture_init() {
+  git -C "$1" init -q
+  git -C "$1" config maintenance.auto false
+  git -C "$1" config gc.auto 0
+}
+
 run_native_and_wasm() {
   pkg_dir="$1"
   expected="$2"
@@ -282,7 +292,7 @@ EOF
 cat > "$GIT_REPO/packages/json/src/lib.pion" <<'EOF'
 pub fn ver() -> Int { 10 }
 EOF
-git -C "$GIT_REPO" init -q
+git_fixture_init "$GIT_REPO"
 git -C "$GIT_REPO" config user.email "test@pion.dev"
 git -C "$GIT_REPO" config user.name "Pion Test"
 git -C "$GIT_REPO" add .
@@ -741,7 +751,7 @@ pub fn unwrap(b : Box) -> Int {
   b.x
 }
 EOF
-git -C "$GIT_URL1" init -q
+git_fixture_init "$GIT_URL1"
 git -C "$GIT_URL1" config user.email "test@pion.dev"
 git -C "$GIT_URL1" config user.name "Pion Test"
 git -C "$GIT_URL1" add .
@@ -849,7 +859,7 @@ EOF
 cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 1 }
 EOF
-git -C "$GIT_UPD" init -q
+git_fixture_init "$GIT_UPD"
 git -C "$GIT_UPD" config user.email "test@pion.dev"
 git -C "$GIT_UPD" config user.name "Pion Test"
 git -C "$GIT_UPD" add .
@@ -950,7 +960,7 @@ git = "file://$GIT_UPD"
 tag = "v0.2.0"
 subdir = "packages/json"
 EOF
-git -C "$REG_IDX" init -q
+git_fixture_init "$REG_IDX"
 git -C "$REG_IDX" config user.email "test@pion.dev"
 git -C "$REG_IDX" config user.name "Pion Test"
 git -C "$REG_IDX" add .
@@ -1301,9 +1311,7 @@ pub fn read_tok(t : model::Token) -> Int {
   model::rd(t)
 }
 EOF
-git -C "$GIT_SYM1" init -q
-git -C "$GIT_SYM1" config maintenance.auto false
-git -C "$GIT_SYM1" config gc.auto 0
+git_fixture_init "$GIT_SYM1"
 git -C "$GIT_SYM1" config user.email "test@pion.dev"
 git -C "$GIT_SYM1" config user.name "Pion Test"
 git -C "$GIT_SYM1" add .
@@ -1492,7 +1500,7 @@ cat > "$GIT_BRK/src/lib.pion" <<'EOF'
 pub fn common() -> Int { 1 }
 pub fn only_v1() -> Int { 2 }
 EOF
-git -C "$GIT_BRK" init -q
+git_fixture_init "$GIT_BRK"
 git -C "$GIT_BRK" config user.email "test@pion.dev"
 git -C "$GIT_BRK" config user.name "Pion Test"
 git -C "$GIT_BRK" add .
@@ -1513,7 +1521,7 @@ version = "0.2.0"
 git = "file://$GIT_BRK"
 tag = "v2"
 EOF
-git -C "$REG_BRK" init -q
+git_fixture_init "$REG_BRK"
 git -C "$REG_BRK" config user.email "test@pion.dev"
 git -C "$REG_BRK" config user.name "Pion Test"
 git -C "$REG_BRK" add .
@@ -1587,7 +1595,7 @@ EOF
 cat > "$GIT_FLT/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 1 }
 EOF
-git -C "$GIT_FLT" init -q
+git_fixture_init "$GIT_FLT"
 git -C "$GIT_FLT" config user.email "test@pion.dev"
 git -C "$GIT_FLT" config user.name "Pion Test"
 git -C "$GIT_FLT" add .
@@ -1603,7 +1611,7 @@ version = "0.1.0"
 git = "file://$GIT_FLT"
 branch = "stable"
 EOF
-git -C "$REG_FLT" init -q
+git_fixture_init "$REG_FLT"
 git -C "$REG_FLT" config user.email "test@pion.dev"
 git -C "$REG_FLT" config user.name "Pion Test"
 git -C "$REG_FLT" add .
@@ -2186,7 +2194,7 @@ pub fn ss_tag() -> Int {
   proxy::addr_tag()
 }
 EOF
-git -C "$MONO_WORK" init -q
+git_fixture_init "$MONO_WORK"
 git -C "$MONO_WORK" config user.email "test@example.com"
 git -C "$MONO_WORK" config user.name "Test"
 git -C "$MONO_WORK" add .
@@ -2481,7 +2489,7 @@ EOF
 pub struct Tag { x : Int }
 pub fn mk() -> Tag { Tag::{ x: 1 } }
 EOF
-  git -C "$XR" init -q
+  git_fixture_init "$XR"
   git -C "$XR" config user.email "test@example.com"
   git -C "$XR" config user.name "test"
   git -C "$XR" add .
@@ -3031,7 +3039,7 @@ import "zip"
 pub fn decode_png() -> Int { zip::invar_deflate() }
 pub fn read_tok(t : zip::ZipTok) -> Int { t.v }
 EOF
-git -C "$REPO_A_WORK" init -q
+git_fixture_init "$REPO_A_WORK"
 git -C "$REPO_A_WORK" config user.email "test@example.com"
 git -C "$REPO_A_WORK" config user.name "Test"
 git -C "$REPO_A_WORK" add .
@@ -3071,7 +3079,7 @@ cat > "$REPO_B_WORK/packages/tar/src/lib.pion" <<'EOF'
 import "zip"
 pub fn untar() -> Int { zip::archive_open() }
 EOF
-git -C "$REPO_B_WORK" init -q
+git_fixture_init "$REPO_B_WORK"
 git -C "$REPO_B_WORK" config user.email "test@example.com"
 git -C "$REPO_B_WORK" config user.name "Test"
 git -C "$REPO_B_WORK" add .
@@ -3417,7 +3425,7 @@ mkdir -p "$DUPW/repo/pkgs/json/src" "$DUPW/vendor/json/src" "$DUPW/vendor/zeta/s
          "$DUPW/vendor2/zeta/src" "$DUPW/lib_a/src" "$DUPW/app/src"
 printf '[package]\nname = "json"\nversion = "0.1.0"\n' > "$DUPW/repo/pkgs/json/pion.toml"
 echo 'pub fn ver() -> Int { 10 }' > "$DUPW/repo/pkgs/json/src/lib.pion"
-git -C "$DUPW/repo" init -q
+git_fixture_init "$DUPW/repo"
 git -C "$DUPW/repo" add .
 git -C "$DUPW/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m v1
 git -C "$DUPW/repo" tag v1

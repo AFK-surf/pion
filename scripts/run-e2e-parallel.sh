@@ -22,6 +22,10 @@
 # its own mktemp -d / CAS, write nothing shared in the source tree or out/, and
 # use ephemeral ports. Anything else stays serial in the calling script.
 set -eu
+# No `__pycache__` beside the scripts the E2E commands import: in a source tree
+# without git, pkg_cli's "source tree changed" check would see the `.pyc`
+# files a concurrent command just wrote.
+export PYTHONDONTWRITEBYTECODE=1
 
 JOBS="${PION_E2E_JOBS:-}"
 SHARD="${PION_E2E_SHARD:-}"

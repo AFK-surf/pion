@@ -808,6 +808,9 @@ pub struct TypeChecker {
   edit_keys : Map[String, Bool]
   /// Sparse dot-span -> member-ident-span map for `. <ws> ident` edits.
   member_spans : Map[Int64, Span]
+  /// `impl Trait for T` declarations whose target was refused (`span_key` of the
+  /// impl): never registered, their bodies not checked against another impl.
+  rejected_impls : Map[String, Bool]
   /// `span_idx | LI_TAG_*` of an unannotated `let` / inferred expression -> inferred type
   /// (read by codegen, which shares this checker).
   let_infer : Map[Int64, Ty]
@@ -4413,14 +4416,11 @@ fn check_trait_object_safe(
   let mut mi = 0
   while mi < tinfo.methods.length() {
     let tm = tinfo.methods[mi]
-    let has_self_recv = if tm.param_tys.length() > 0 {
-      match tm.param_tys[0] {
-        TParam(p) => p == "Self"
-        _ => false
-      }
-    } else {
-      false
-    }
+    // A receiver `self : Self`: a static method (a first parameter of type
+    // `Self` under another name included) has no vtable slot to dispatch.
+    let has_self_recv = trait_method_takes_self(tinfo, mi) &&
+      tm.param_tys.length() > 0 &&
+      (tm.param_tys[0] is TParam("Self"))
     if !has_self_recv {
       tc_err(
         tc,
@@ -7089,6 +7089,7 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
           if ty_top_is_concrete(nty) && !tc.impls.contains(ob.trait_name + "::" + ty_base_name(nty)) {
             let cname = ty_to_string(nty)
             let disp_tr = display_trait_name(ob.trait_name)
+            let (mi_fixit, _) = tc_missing_impl_fixit(tc, ob.trait_name, nty)
             tc_err(
               tc,
               cs.span,
@@ -7102,7 +7103,7 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
               "`",
               "impl " + disp_tr + " for " + cname,
               cname,
-              "add `impl " + disp_tr + " for " + cname + " { ... }`",
+              mi_fixit,
             )
           }
           oi = oi + 1
@@ -17418,7 +17419,7 @@ fn find_impl_method(
           Some(ii) =>
             if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
               match ii.methods.get(method_name) {
-                Some(fi) if impl_fn_has_recv(tname, fi) => return Some(fi)
+                Some(fi) if impl_method_has_recv(tc, ii, method_name, fi) => return Some(fi)
                 _ => ()
               }
             }
@@ -20314,7 +20315,7 @@ fn find_impl_trait_name(tc : TypeChecker, recv_ty : Ty, method_name : String) ->
         tc.scale_impl_steps = tc.scale_impl_steps + 1L
         match tc.impls.get(keys[i]) {
           Some(ii) =>
-            if ii.target_type == tname && (match ii.methods.get(method_name) { Some(fi) => impl_fn_has_recv(tname, fi); None => false }) {
+            if ii.target_type == tname && (match ii.methods.get(method_name) { Some(fi) => impl_method_has_recv(tc, ii, method_name, fi); None => false }) {
               return ii.trait_name
             }
           None => ()
@@ -20353,12 +20354,62 @@ fn tc_check_trait_defaults(tc : TypeChecker, td : TraitDecl) -> Unit {
             "parameter `" + p.name + "` of trait method `" + td.name + "::" + tm.name + "` cannot have a default",
             "no default",
             "default value",
-            "declare `" + p.name + "? : T` and let the impl handle `None` (e.g. `unwrap_or`), or have callers pass it",
+            default_fixit(p.name, "let the impl handle `None` (e.g. `unwrap_or`)"),
           )
         None => ()
       }
     }
   }
+}
+
+///|
+/// An impl method's first parameter is `self` exactly when its trait's is
+/// (`E_TRAIT_METHOD_SIGNATURE`).
+fn tc_err_receiver_kind(tc : TypeChecker, id : ImplDecl, m : String, impl_fi : FnInfo, t_params : Array[Param], t_recv : Bool) -> Unit {
+  let head = "`impl " + id.trait_name + " for " + id.target_type + "`: method `" + m + "` "
+  let sp = if impl_fi.decl.params.length() > 0 { impl_fi.decl.params[0].span } else { impl_fi.decl.span }
+  let (msg, want) = if t_recv {
+    (head + "must name its first parameter `self` like the trait (the trait declares a receiver)", "self")
+  } else {
+    let tname = if t_params.length() > 0 { t_params[0].name } else { "" }
+    (head + "must not name its first parameter `self`: the trait declares `" + m + "` static (first parameter `" + tname + "`)", tname)
+  }
+  // No edit: renaming the parameter alone would leave the body's uses of the
+  // old name dangling, or bound to a package-level name of that spelling.
+  tc_err(
+    tc,
+    sp,
+    "E_TRAIT_METHOD_SIGNATURE",
+    msg,
+    want,
+    if impl_fi.decl.params.length() > 0 { impl_fi.decl.params[0].name } else { "()" },
+    "rename the first parameter to `" + want + "` and its uses in the body",
+  )
+}
+
+///|
+/// The fix-it of a refused default of parameter `name`.
+fn default_fixit(name : String, how : String) -> String {
+  if name == "self" {
+    "remove the default: the receiver takes none (an optional argument is a later parameter `p? : T`)"
+  } else {
+    "declare `" + name + "? : T` and " + how + ", or have callers pass it"
+  }
+}
+
+///|
+/// A receiver `self` has type `Self` in a trait (`want`: `Self`) and the
+/// target type in its impl (`E_TRAIT_METHOD_SIGNATURE`).
+fn tc_err_receiver_type(tc : TypeChecker, p : Param, what : String, want : String, found : Ty) -> Unit {
+  tc_err(
+    tc,
+    type_expr_span(p.ty),
+    "E_TRAIT_METHOD_SIGNATURE",
+    "receiver `self` of " + what + " must have type `" + want + "` (found `" + ty_to_string(found) + "`); for an optional value add a parameter `p? : T` after `self`",
+    want,
+    ty_to_string(found),
+    "write `self : " + want + "`",
+  )
 }
 
 ///|
@@ -22099,6 +22150,7 @@ fn tc_check_type_bounds(
                 let impl_key = req_tr + "::" + tname
                 if !tc.impls.contains(impl_key) {
                   let dv_hint = dv_generic_derive_hint(tc, concrete_ty, req_tr)
+                  let (mi_fixit, mi_edit) = tc_missing_impl_fixit(tc, req_tr, concrete_ty)
                   tc_err(
                     tc,
                     sp,
@@ -22115,10 +22167,10 @@ fn tc_check_type_bounds(
                     if dv_hint.length() > 0 {
                       dv_hint
                     } else {
-                      "add `impl " + disp_tr + " for " + ty_to_string(concrete_ty) + " { ... }`"
+                      mi_fixit
                     },
                   )
-                  if dv_hint.length() == 0 {
+                  if dv_hint.length() == 0 && mi_edit {
                     add_missing_impl_edit(tc, req_tr, concrete_ty)
                   }
                 } else if env.in_verify {
@@ -24630,6 +24682,7 @@ fn check_method_call(
   args : Array[Expr],
   expected : Option[Ty],
   sp : Span,
+  obj : Expr,
 ) -> Ty {
   // Builtin methods on standard types
   match recv_ty {
@@ -27858,6 +27911,12 @@ fn check_method_call(
     }
     None => ()
   }
+  if tc_static_method_hint(tc, env, recv_ty, method_name, args, sp, obj) {
+    if tc.record_types {
+      qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError)
+    }
+    return TError
+  }
   let (fixit, auto_repl, auto_app) = tc_unknown_method_hint(tc, recv_ty, method_name)
   tc_err(
     tc,
@@ -28203,6 +28262,166 @@ fn tc_format_method_sample(cands : Array[String], limit : Int) -> String {
     sb.write_string(", ...")
   }
   sb.to_string()
+}
+
+///|
+/// Whether `t` is (an instance of) a type that takes type parameters: a
+/// generic struct / enum, a built-in container, a function or a tuple. A user
+/// trait cannot be implemented for such a type yet. No wildcard: a new `Ty`
+/// with type parameters must be sorted here.
+fn tc_ty_is_generic(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TStruct(n, _) =>
+      match tc.structs.get(n) {
+        Some(si) => si.decl.type_params.length() > 0
+        None => false
+      }
+    TEnum(n, _) =>
+      match tc.enums.get(n) {
+        Some(ei) => ei.decl.type_params.length() > 0
+        None => false
+      }
+    TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TOption(_) | TResult(_, _) => true
+    TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TFn(_, _) | TTuple(_) => true
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar => false
+    TString | TUnit | TPtr | TStringBuilder | TBytes | TImmBytes | TStrView | TBytesView => false
+    TImmBytesView | TWorld | TScope | TAtomicInt | TDynTrait(_) | TParam(_) | TNever | TError => false
+  }
+}
+
+///|
+/// The fix-it of a missing `impl Trait for T` of a user trait, and whether the
+/// impl-skeleton edit applies: none for a generic type (refused as a target).
+fn tc_missing_impl_fixit(tc : TypeChecker, tr : String, ty : Ty) -> (String, Bool) {
+  if !tr.starts_with("@builtin") && tc_ty_is_generic(tc, ty) {
+    (
+      "a user trait cannot be implemented for a generic type like `" + ty_to_string(ty) + "` yet: wrap the value in a struct without type parameters and implement `" + display_trait_name(tr) + "` for that",
+      false,
+    )
+  } else {
+    ("add `impl " + display_trait_name(tr) + " for " + ty_to_string(ty) + " { ... }`", true)
+  }
+}
+
+///|
+/// The built-in generic types a user type cannot be named after.
+fn tc_is_reserved_type_name(name : String) -> Bool {
+  name == "Array" || name == "FixedArray" || name == "ImmArray" || name == "Option" ||
+  name == "Result" || name == "Map" || name == "Channel" || name == "Mutex"
+}
+
+///|
+/// A built-in generic type's name is reserved: in a type position it always
+/// names the built-in (only `Strong` / `Weak` can be shadowed), so a user
+/// `struct Map` would be reachable through some positions and not others.
+fn tc_check_reserved_type_name(tc : TypeChecker, name : String, kind : String, sp : Span) -> Unit {
+  if tc_is_reserved_type_name(name) {
+    tc_err(
+      tc,
+      sp,
+      "E_DUP_DEF",
+      "`" + name + "` is a built-in type name and cannot name a user " + kind + ": in a type position `" + name + "` always means the built-in one",
+      "a name of its own",
+      name,
+      "rename the " + kind + " (e.g. `My" + name + "`)",
+    )
+  }
+}
+
+///|
+/// `x.m(...)` where `m` is a static trait method of `x`'s type (or of a bound
+/// of type parameter `x`'s type): it is not dot-callable (`SPEC.md` §3.3).
+/// Reports the unknown method with the path call to write instead (passing the
+/// value first when the first parameter is a plain one of the receiver's
+/// type). No edit: that `Q::m` resolves back to this method is not known here
+/// (an enum variant `Q::m` wins, for one). Returns whether it reported.
+fn tc_static_method_hint(
+  tc : TypeChecker,
+  env : Env,
+  recv_ty : Ty,
+  m : String,
+  args : Array[Expr],
+  sp : Span,
+  obj : Expr,
+) -> Bool {
+  let mut trait_name = ""
+  let mut qual = ""
+  let mut passes = false
+  match recv_ty {
+    TParam(tp) =>
+      match env.type_bounds.get(tp) {
+        Some(bounds) => {
+          for b in bounds {
+            match lookup_trait(tc, b) {
+              Some(ti) if trait_name == "" && trait_method_index(ti, m) >= 0 => {
+                trait_name = b
+                qual = tp
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+    _ => {
+      let tname = ty_base_name(recv_ty)
+      match tc.impls_by_target.get(tname) {
+        Some(keys) => {
+          for k in keys {
+            match tc.impls.get(k) {
+              Some(ii) if ii.trait_name != "@builtin:Eq" && ii.target_type == tname => {
+                match ii.methods.get(m) {
+                  Some(fi) if trait_name == "" => {
+                    trait_name = ii.trait_name
+                    qual = tname
+                    let ps = tc_trait_method_params(tc, ii.trait_name, m, fi.decl.params)
+                    passes = ps.length() > 0 && ps[0].label_kind == 0 && fi.param_tys.length() > 0 &&
+                      ty_to_string(fi.param_tys[0]) == ty_to_string(recv_ty)
+                  }
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if trait_name == "" {
+    return false
+  }
+  // No example where `Q::m` would name something else: a variant `m` of the
+  // enum `Q`, or a type parameter `Q` in scope (for a concrete `Q`).
+  let example = !tc_enum_has_variant(tc, qual, m) &&
+    (recv_ty is TParam(_) || !str_arr_contains(env.type_params, qual))
+  let recv_text = match obj {
+    EIdent(n, _) | EInt(n, _) => n
+    _ => "<value>"
+  }
+  let call = if passes {
+    qual + "::" + m + "(" + recv_text + (if args.length() > 0 { ", ..." } else { "" }) + ")"
+  } else {
+    qual + "::" + m + "(...)"
+  }
+  tc_err(
+    tc,
+    sp,
+    "E_TYPE_MISMATCH",
+    "unknown method `" + m + "` on type `" + ty_to_string(recv_ty) + "`: `" + tc_display_diag_str(tc, trait_name) + "::" + m + "` is a static method (its first parameter is not `self`)",
+    "method taking `self`",
+    "static method",
+    if !example {
+      "a static method is called by path, but `" + qual + "::" + m + "` here names " +
+      (if tc_enum_has_variant(tc, qual, m) { "the enum variant `" + m + "`" } else { "a member of the type parameter `" + qual + "`" })
+    } else if passes {
+      "call it by path, passing the value as its first argument: `" + call + "`"
+    } else {
+      "call it by path: `" + call + "`"
+    },
+  )
+  true
 }
 
 ///|
@@ -30100,6 +30319,7 @@ fn check_expr_dyn_coerce(
           if tc.impls.contains(impl_key) {
             TDynTrait(tname)
           } else {
+            let (mi_fixit, mi_edit) = tc_missing_impl_fixit(tc, tname, ty)
             tc_err(
               tc,
               expr_span(expr),
@@ -30113,9 +30333,11 @@ fn check_expr_dyn_coerce(
               "`",
               "impl " + tname + " for " + ty_to_string(ty),
               ty_to_string(ty),
-              "add `impl " + tname + " for " + ty_to_string(ty) + " { ... }`",
+              mi_fixit,
             )
-            add_missing_impl_edit(tc, tname, ty)
+            if mi_edit {
+              add_missing_impl_edit(tc, tname, ty)
+            }
             TError
           }
         }
@@ -33300,7 +33522,7 @@ fn check_method_call_expr(
     tc.qt_last_call_key = ""
     tc.qt_last_call_cand = None
   }
-  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp)
+  let rty = check_method_call(tc, env, oty, method_name, args, expected, sp, obj)
   if tc.record_types {
     let mk = span_key(sp) + "#EMethodCall"
     if tc.qt_last_call_key != mk {
@@ -35916,6 +36138,7 @@ fn check_package_with_imports_mapped_plan_qt(
     resolved_trait_methods: Map([]),
     edit_keys: Map([]),
     member_spans: Map([]),
+    rejected_impls: Map([]),
     let_infer: Map([]),
     let_infer_targs: Map([]),
     shift_rhs_infer: Map([]),
@@ -36112,6 +36335,7 @@ fn check_package_with_imports_mapped_plan_qt(
     while di < f.decls.length() {
       match f.decls[di] {
         DStruct(sd) => {
+          tc_check_reserved_type_name(tc, sd.name, "struct", sd.span)
           if !tc.structs.contains(sd.name) {
             tc.struct_names.push(sd.name)
           }
@@ -36127,6 +36351,7 @@ fn check_package_with_imports_mapped_plan_qt(
           )
         }
         DEnum(ed) => {
+          tc_check_reserved_type_name(tc, ed.name, "enum", ed.span)
           if !tc.enums.contains(ed.name) {
             tc.enum_names.push(ed.name)
           }
@@ -36649,8 +36874,13 @@ fn check_package_with_imports_mapped_plan_qt(
                   "remove `into` and convert at the call site",
                 )
               }
-              if pi == 0 && tm.params[pi].name == "self" && tm.params[pi].label_kind != 0 {
-                tc_err_trait_receiver(tc, tm.params[pi], "trait method `" + td.name + "::" + tm.name + "`")
+              if pi == 0 && tm.params[pi].name == "self" {
+                let what = "trait method `" + td.name + "::" + tm.name + "`"
+                if tm.params[pi].label_kind != 0 {
+                  tc_err_trait_receiver(tc, tm.params[pi], what)
+                } else if !(ptys[0] is TParam("Self")) && !(ptys[0] is TError) {
+                  tc_err_receiver_type(tc, tm.params[pi], what, "Self", ptys[0])
+                }
               }
               pi = pi + 1
             }
@@ -37207,14 +37437,77 @@ fn check_package_with_imports_mapped_plan_qt(
               }
             }
           } else {
-          let target_ty = resolve_type_expr(
-            tc,
-            TyName(id.target_type, [], id.span),
-            [],
-          )
+          // User traits have no generic impls. A target that takes type
+          // parameters is known by its declaration before it is resolved
+          // (resolving a bare `ImmArray` / `Strong` would report a missing
+          // type argument instead): a built-in generic name (`Strong` /
+          // `Weak` unless the package declares its own), or a local generic
+          // struct / enum; an imported one is caught on the resolved type.
+          let named_generic = tc_is_reserved_type_name(id.target_type) ||
+            tc_is_weak_builtin_name(tc, id.target_type) ||
+            (match tc.structs.get(id.target_type) {
+              Some(si) => si.decl.type_params.length() > 0
+              None => false
+            }) ||
+            (match tc.enums.get(id.target_type) {
+              Some(ei) => ei.decl.type_params.length() > 0
+              None => false
+            })
+          let target_ty = if named_generic {
+            TError
+          } else {
+            resolve_type_expr(tc, TyName(id.target_type, [], id.span), [])
+          }
           let self_subst : Map[String, Ty] = Map([])
           self_subst.set("Self", target_ty)
           let self_tp : Array[String] = ["Self"]
+          // Methods whose receiver was refused: their other trait checks
+          // would only repeat it.
+          let recv_bad : Map[String, Bool] = Map([])
+          // User traits have no generic impls: a target that takes type
+          // parameters (a generic struct / enum, a built-in container) is
+          // refused, written bare or instantiated, since dispatch keys on the
+          // base type and its parameters would go unchecked.
+          let target_generic = named_generic || tc_ty_is_generic(tc, target_ty)
+          if !target_generic && id.target_type_args.length() > 0 && !(target_ty is TError) {
+            // Type arguments on a type that takes none (`impl Tr for Int[String]`;
+            // an unknown type was reported as such).
+            tc_err(
+              tc,
+              id.span,
+              "E_ARITY_MISMATCH",
+              "`" + id.target_type + "` takes no type arguments, found " + id.target_type_args.length().to_string(),
+              "0 type arguments",
+              id.target_type_args.length().to_string() + " type arguments",
+              "write `impl " + id.trait_name + " for " + id.target_type + "`",
+            )
+          }
+          // A refused target (generic, extra type arguments, unknown): the impl
+          // is not registered, so it serves no call and shadows no other impl.
+          let target_rejected = target_generic || (target_ty is TError) || id.target_type_args.length() > 0
+          if target_rejected {
+            tc.rejected_impls.set(span_key(id.span), true)
+          }
+          // A user type with a reserved built-in name was reported where it is
+          // declared: that is the cause.
+          let reserved_user = (tc.structs.contains(id.target_type) || tc.enums.contains(id.target_type)) &&
+            tc_is_reserved_type_name(id.target_type)
+          if target_generic && !reserved_user {
+            let targ_strs : Array[String] = []
+            for a in id.target_type_args {
+              targ_strs.push(type_expr_to_string(a))
+            }
+            let written = if targ_strs.length() > 0 { id.target_type + "[" + targ_strs.join(", ") + "]" } else { id.target_type }
+            tc_err(
+              tc,
+              id.span,
+              "E_TYPE_MISMATCH",
+              "`impl " + id.trait_name + " for " + written + "`: `" + id.target_type + "` takes type parameters, and a user trait cannot be implemented for a generic type yet",
+              "impl target without type parameters",
+              written,
+              "implement the trait for a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...)",
+            )
+          }
           let impl_methods : Map[String, FnInfo] = Map([])
           let impl_mnames : Array[String] = []
           let mut mi = 0
@@ -37260,12 +37553,21 @@ fn check_package_with_imports_mapped_plan_qt(
                     "parameter `" + mp.name + "` of `" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` cannot have a default",
                     "no default",
                     "default value",
-                    "declare `" + mp.name + "? : T` and handle `None`, or have callers pass it",
+                    default_fixit(mp.name, "handle `None`"),
                   )
                 None => ()
               }
-              if pi == 0 && mp.name == "self" && mp.label_kind != 0 {
-                tc_err_trait_receiver(tc, mp, "`" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "`")
+              if pi == 0 && mp.name == "self" {
+                let what = "`" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "`"
+                if mp.label_kind != 0 {
+                  tc_err_trait_receiver(tc, mp, what)
+                  recv_bad.set(md.name, true)
+                } else if !target_generic && ty_to_string(ptys[0]) != ty_to_string(target_ty) && !(ptys[0] is TError) {
+                  // The target takes no type parameters (refused above): the
+                  // receiver is exactly that type.
+                  tc_err_receiver_type(tc, mp, what, ty_to_string(target_ty), ptys[0])
+                  recv_bad.set(md.name, true)
+                }
               }
               pi = pi + 1
             }
@@ -37299,20 +37601,22 @@ fn check_package_with_imports_mapped_plan_qt(
             impl_methods.set(md.name, finfo)
             mi = mi + 1
           }
-          tc_register_impl(
-            tc,
-            impl_key,
-            ImplInfo::{
-              decl: id,
-              pkg_name: pkg.name,
-              trait_name: c_trait,
-              target_type: c_target,
-              target_param_names: [],
-              target_param_bounds: [],
-              methods: impl_methods,
-              method_names: impl_mnames,
-            },
-          )
+          if !target_rejected {
+            tc_register_impl(
+              tc,
+              impl_key,
+              ImplInfo::{
+                decl: id,
+                pkg_name: pkg.name,
+                trait_name: c_trait,
+                target_type: c_target,
+                target_param_names: [],
+                target_param_bounds: [],
+                methods: impl_methods,
+                method_names: impl_mnames,
+              },
+            )
+          }
           let stl_impl = lookup_source_trait_ex(tc, id.trait_name, id.span, false)
           match stl_impl.info {
             None =>
@@ -37356,11 +37660,21 @@ fn check_package_with_imports_mapped_plan_qt(
                       "missing `" + tm.name + "`",
                       "add `" + exp_sig + " { ... }` to `impl " + id.trait_name + " for " + id.target_type + "`",
                     )
+                  Some(_) if target_rejected || recv_bad.contains(tm.name) => ()
                   Some(impl_fi) => {
                     let tm_decl_params = if tmi < tinfo.decl.methods.length() {
                       tinfo.decl.methods[tmi].params
                     } else {
                       []
+                    }
+                    // A receiver method in the trait is one in the impl, and a
+                    // static one static: every call path classifies by it.
+                    let t_recv = tm_decl_params.length() > 0 && tm_decl_params[0].name == "self"
+                    let i_recv = impl_fi.decl.params.length() > 0 && impl_fi.decl.params[0].name == "self"
+                    if t_recv != i_recv {
+                      tc_err_receiver_kind(tc, id, tm.name, impl_fi, tm_decl_params, t_recv)
+                      tmi = tmi + 1
+                      continue
                     }
                     let mut mq = 0
                     while mq < impl_fi.decl.params.length() && mq < tm_decl_params.length() {
@@ -37643,6 +37957,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             None => ()
           }
+        DImpl(id) if tc.rejected_impls.contains(span_key(id.span)) => ()
         DImpl(id) => {
           let ikey = canon_trait_name(tc, id.trait_name) + "::" + canon_target_type_name(tc, id.target_type)
           match tc.impls.get(ikey) {
@@ -37927,6 +38242,7 @@ fn check_package_with_imports_mapped_plan_qt(
               None => ()
             }
           }
+        DImpl(id) if tc.rejected_impls.contains(span_key(id.span)) => ()
         DImpl(id) => {
           let impl_key = canon_trait_name(tc, id.trait_name) +
             "::" +
@@ -39097,7 +39413,7 @@ fn check_impl_static_call(
           Some(ii) =>
             if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
               match ii.methods.get(mem) {
-                Some(fi) if fn_info_takes_self(fi) => if self_trait == "" { self_trait = ii.trait_name }
+                Some(fi) if impl_method_takes_self(tc, ii, mem, fi) => if self_trait == "" { self_trait = ii.trait_name }
                 Some(fi) =>
                   match hit {
                     Some((prev, _)) =>
@@ -39176,7 +39492,7 @@ fn tc_impl_method_kind(tc : TypeChecker, tname : String, mem : String) -> Int {
           Some(ii) =>
             if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
               match ii.methods.get(mem) {
-                Some(fi) => if fn_info_takes_self(fi) { if kind == 0 { kind = 1 } } else { return 2 }
+                Some(fi) => if impl_method_takes_self(tc, ii, mem, fi) { if kind == 0 { kind = 1 } } else { return 2 }
                 None => ()
               }
             }
@@ -39247,6 +39563,14 @@ fn fn_info_takes_self(fi : FnInfo) -> Bool {
 }
 
 ///|
+/// Whether impl method `mem` of `ii` takes `self`, as its trait declares it
+/// (the impl must agree: `tc_err_receiver_kind`).
+fn impl_method_takes_self(tc : TypeChecker, ii : ImplInfo, mem : String, fi : FnInfo) -> Bool {
+  let ps = tc_trait_method_params(tc, ii.trait_name, mem, fi.decl.params)
+  ps.length() > 0 && ps[0].name == "self"
+}
+
+///|
 /// Whether trait method `mi` can be called on a value (`t.m(...)`): its first
 /// parameter is `self` or of type `Self`.
 pub fn trait_method_has_recv(tinfo : TraitInfo, mi : Int) -> Bool {
@@ -39255,6 +39579,21 @@ pub fn trait_method_has_recv(tinfo : TraitInfo, mi : Int) -> Bool {
   }
   let ptys = tinfo.methods[mi].param_tys
   ptys.length() > 0 && (ptys[0] is TParam("Self"))
+}
+
+///|
+/// Whether impl method `mem` of `ii` can be called on a value, as its trait
+/// declares it (`trait_method_has_recv`: `self`, or a first parameter of type
+/// `Self`): a concrete call and a bound's call agree. The built-in `Eq` (and
+/// an impl whose trait is unknown) falls back to `impl_fn_has_recv`.
+pub fn impl_method_has_recv(tc : TypeChecker, ii : ImplInfo, mem : String, fi : FnInfo) -> Bool {
+  if ii.trait_name != "@builtin:Eq" {
+    match lookup_trait_allow_private(tc, canon_trait_name(tc, ii.trait_name)) {
+      Some(ti) if trait_method_index(ti, mem) >= 0 => return trait_method_has_recv(ti, trait_method_index(ti, mem))
+      _ => ()
+    }
+  }
+  impl_fn_has_recv(ii.target_type, fi)
 }
 
 ///|
