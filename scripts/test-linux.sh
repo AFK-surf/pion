@@ -794,7 +794,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_supplement_obj/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
 # `{ std = true }` standard library shipped with the toolchain, install layout, `init --template cli`.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC"
-PATH="$ORIG_PATH" PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+PATH="$ORIG_PATH" PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC"
 E2E
 STATION_LIB_PATH="${LIBRARY_PATH:-}"

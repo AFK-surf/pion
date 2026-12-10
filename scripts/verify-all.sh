@@ -502,7 +502,7 @@ PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" 
 sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"
 PION_SHARD=3/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC2"
-PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p_threaded_jtbl/run_e2e.sh" "$PIONC2"
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.

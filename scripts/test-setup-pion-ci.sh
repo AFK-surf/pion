@@ -1,23 +1,37 @@
 #!/bin/sh
-# Unit tests for .github/actions/setup-pion/setup-pion-ci.py (POSIX sh + Python 3 stdlib).
+# Unit tests for .github/actions/setup-pion/setup-pion-ci.py and the per-commit toolchain
+# publisher scripts/ci-toolchain.py (POSIX sh + Python 3 stdlib; local HTTP only, no network).
 # Runs on Linux, macOS and Windows (Git Bash / MSYS2 with a native Windows Python).
 #
 # Usage: sh scripts/test-setup-pion-ci.sh
 #        PION_TEST_REAL_PIONC=<pionc> sh scripts/test-setup-pion-ci.sh   # + contract check against a real pionc
+#        PION_SETUP_TEST_ONLY=toolchain sh scripts/test-setup-pion-ci.sh   # only the per-commit toolchain section
+#        PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh   # all but that section
+#        PION_SETUP_TEST_ONLY=toolchain-windows sh scripts/test-setup-pion-ci.sh   # its Windows-only cases (test-windows.sh)
+#        PION_SETUP_TEST_DEADLINE_S=<s>: exit 1 with what failed or never finished past <s> seconds
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-exec python3 - "$ROOT/.github/actions/setup-pion/setup-pion-ci.py" <<'PYEOF'
+exec python3 - "$ROOT/.github/actions/setup-pion/setup-pion-ci.py" "$ROOT/scripts/ci-toolchain.py" <<'PYEOF'
+import hashlib
+import http.server
+import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
+import time
+import urllib.parse
 import zipfile
 
 SCRIPT = os.path.abspath(sys.argv[1])
+PUBLISHER = os.path.abspath(sys.argv[2])
 PY = sys.executable
 WIN = os.name == "nt"
 FAILS = []
@@ -25,12 +39,54 @@ PASSED = 0
 DAY = "2026-12-10"
 
 
+CHECK_LOCK = threading.Lock()
+
+
+def _thread_crash(args):
+    """Any exception escaping any thread (a bare threading.Thread included) fails the run."""
+    import traceback
+
+    check(f"thread.{args.thread.name if args.thread else '?'}.crashed", False,
+          "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))[-1500:])
+
+
+threading.excepthook = _thread_crash
+
+
+def parallel(*fns, timeout=150, width=None):
+    """Run `fns` side by side and wait for all; returns their results in order. An exception in
+    one (an assertion or a TimeoutExpired included) is recorded as a failure, never lost, and a
+    worker still running after `timeout` seconds is a failure too."""
+    import traceback
+
+    results = [None] * len(fns)
+    gate = threading.Semaphore(width or len(fns) or 1)
+
+    def run(i, fn):
+        with gate:
+            try:
+                results[i] = fn()
+            except BaseException:
+                check(f"{getattr(fn, '__name__', 'worker')}.crashed", False, traceback.format_exc()[-1500:])
+
+    ts = [threading.Thread(target=run, args=(i, fn), name=getattr(fn, "__name__", "worker"), daemon=True) for i, fn in enumerate(fns)]
+    for t in ts:
+        t.start()
+    end = time.time() + timeout
+    for t in ts:
+        t.join(max(0.0, end - time.time()))
+        if t.is_alive():
+            check(f"{t.name}.hung", False, f"still running after {timeout}s")
+    return results
+
+
 def check(name, cond, detail=""):
     global PASSED
-    if cond:
-        PASSED += 1
-    else:
-        FAILS.append(f"{name}: {detail}")
+    with CHECK_LOCK:  # the toolchain section runs groups in threads
+        if cond:
+            PASSED += 1
+        else:
+            FAILS.append(f"{name}: {detail}")
 
 
 def read_kv(path):
@@ -156,6 +212,1660 @@ def logged(path):
     with open(path) as f:
         return [json.loads(ln) for ln in f if ln.strip()]
 
+
+# ---------------------------------------------------------------------------
+# Per-commit prebuilt toolchains: scripts/ci-toolchain.py run -> setup-pion `mode: fetch`
+# against local servers playing the GitHub REST API, `releases/download/` and the object store
+# the downloads redirect to (another origin, like release-assets.githubusercontent.com).
+# ---------------------------------------------------------------------------
+
+class MockServer(http.server.ThreadingHTTPServer):
+    """Up to ~25 clients connect at once (status: 5 platforms x 4 commits, plus the redirects);
+    the default listen backlog of 5 makes macOS refuse the overflow, which turned a published
+    platform into `unknown` when the groups ran side by side and the accept loop fell behind."""
+    request_queue_size = 128
+    daemon_threads = True
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class Storage:
+    """The object store public downloads redirect to; records every request's headers."""
+
+    def __init__(self, mock):
+        self.headers = []
+        self.methods = []
+        store = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.do_GET(head=True)
+
+            def do_GET(self, head=False):
+                store.headers.append(dict(self.headers))
+                store.methods.append(("HEAD" if head else "GET", urllib.parse.urlparse(self.path).path.rsplit("/", 1)[1]))
+                if self.headers.get("Authorization"):
+                    # Like the real store: credentials next to a signed URL are an error.
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                aid = int(urllib.parse.urlparse(self.path).path.rsplit("/", 1)[1])
+                data = mock.blobs.get(aid)
+                code = 200 if data is not None else 404
+                data = data if data is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(data)
+
+        # Another origin (port) than the API/download server; not `localhost`, which costs Windows
+        # clients ~2 s per connection trying ::1 first.
+        self.srv = MockServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+class MockGitHub:
+    """Releases API subset + `/releases/download/<tag>/<name>` (302 to Storage, as GitHub does),
+    `/commits`; per-name download faults via `faults`, stalled uploads via `upload_stall`."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.releases = {}  # tag -> release dict (+ "assets": {name: asset})
+        self.blobs = {}  # asset id -> bytes
+        self.extra = {}  # (tag, name) -> bytes served directly (v* tags, tampering, hand-made archives)
+        self.faults = {}  # name -> "truncate" | "stall" | "trickle" | "500"
+        self.upload_stall = set()
+        self.upload_422 = set()  # names whose upload answers 422 without storing anything
+        self.api_garbage = False
+        self.commits = []
+        self.requests = []  # (method, path, has Authorization)
+        self.next_id = 100
+        self.clock = 0
+        self.stall = threading.Event()
+        self.storage = Storage(self)
+        mock = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def send(self, code, body=b"", ctype="application/json", extra=()):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def js(self, code, obj):
+                self.send(code, json.dumps(obj).encode())
+
+            def body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(n) if n else b""
+
+            def log_req(self, method):
+                mock.requests.append((method, self.path, bool(self.headers.get("Authorization"))))
+
+            def do_GET(self):
+                self.log_req(self.command)
+                u = urllib.parse.urlparse(self.path)
+                if mock.api_garbage and u.path.startswith("/api/"):
+                    self.wfile.write(b"NOT AN HTTP RESPONSE\r\n\r\n")  # http.client: BadStatusLine
+                    self.close_connection = True
+                    return
+                q = urllib.parse.parse_qs(u.query)
+                parts = u.path.strip("/").split("/")
+                if parts[:2] == ["o", "r"] and parts[2:4] == ["releases", "download"]:
+                    parts = parts[2:]  # <repo-url> = <server>/o/r, as https://github.com/<owner>/<repo>
+                if parts[:2] == ["releases", "download"] and len(parts) == 4:
+                    return self.download(parts[2], parts[3])
+                if parts[:4] == ["api", "repos", "o", "r"]:
+                    rest = parts[4:]
+                    with mock.lock:
+                        if rest == ["commits"]:
+                            if "json" not in (self.headers.get("Accept") or ""):
+                                return self.js(415, {"message": "Unsupported 'Accept' header"})  # as api.github.com
+                            n = int(q.get("per_page", ["30"])[0])
+                            return self.js(200, [{"sha": s} for s in mock.commits[:n]])
+                        if rest[:2] == ["releases", "tags"]:
+                            rel = mock.releases.get(rest[2])
+                            return self.js(200, mock.public(rel)) if rel else self.js(404, {"message": "Not Found"})
+                        if rest[:1] == ["releases"] and len(rest) == 3 and rest[2] == "assets":
+                            rel = next((r for r in mock.releases.values() if str(r["id"]) == rest[1]), None)
+                            if not rel:
+                                return self.js(404, {})
+                            per, page = int(q.get("per_page", ["30"])[0]), int(q.get("page", ["1"])[0])
+                            items = sorted(rel["assets"].values(), key=lambda a: a["id"])
+                            return self.js(200, items[(page - 1) * per: page * per])
+                        if rest[:2] == ["releases", "assets"] and len(rest) == 3:
+                            # Like GitHub: a 302 to the object store on another origin.
+                            return self.send(302, b"", extra=[("Location", f"{mock.storage.url}/blob/{rest[2]}?sig=x")])
+                self.js(404, {"message": "Not Found"})
+
+            def download(self, tag, name):
+                with mock.lock:
+                    data = mock.extra.get((tag, name))
+                    aid = None
+                    if data is None:
+                        rel = mock.releases.get(tag)
+                        a = rel and rel["assets"].get(name)
+                        if a and a["state"] == "uploaded":
+                            aid, data = a["id"], mock.blobs.get(a["id"])
+                    fault = mock.faults.get(name)
+                if data is None:
+                    return self.send(404, b"Not Found", "text/plain")
+                if fault == "500":
+                    return self.send(500, b"oops", "text/plain")
+                if fault == "redirect_http":  # a hop to plain HTTP on a non-loopback host
+                    return self.send(302, b"", extra=[("Location", "http://198.51.100.1/blob/1?sig=x")])
+                if fault == "garbage":
+                    self.wfile.write(b"NOT AN HTTP RESPONSE\r\n\r\n")  # http.client: BadStatusLine
+                    self.close_connection = True
+                    return
+                if fault in ("truncate", "stall", "trickle"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data) if fault != "trickle" else len(data) * 1000))
+                    self.end_headers()
+                    if fault == "truncate":
+                        self.wfile.write(data[: len(data) // 2])
+                    elif fault == "stall":
+                        self.wfile.write(data[:100])
+                        self.wfile.flush()
+                        mock.stall.wait(30)
+                    else:  # always some data, never done: only a wall-clock limit ends it
+                        for _ in range(3000):
+                            if mock.stall.is_set():
+                                break
+                            try:
+                                self.wfile.write(b"x" * 64)
+                                self.wfile.flush()
+                            except OSError:
+                                break
+                            mock.stall.wait(0.01)
+                    self.close_connection = True
+                    return
+                if aid is not None:
+                    return self.send(302, b"", extra=[("Location", f"{mock.storage.url}/blob/{aid}?sig=x")])
+                self.send(200, data, "application/octet-stream")
+
+            def do_POST(self):
+                self.log_req("POST")
+                u = urllib.parse.urlparse(self.path)
+                parts = u.path.strip("/").split("/")
+                data = self.body()
+                if parts[:1] == ["upload"] and urllib.parse.parse_qs(u.query)["name"][0] in mock.upload_stall:
+                    mock.stall.wait(30)
+                    return
+                with mock.lock:
+                    if parts == ["api", "repos", "o", "r", "releases"]:
+                        req = json.loads(data)
+                        if req["tag_name"] in mock.releases:
+                            return self.js(422, {"message": "Validation Failed", "errors": [{"code": "already_exists"}]})
+                        rel = mock.rel(req["tag_name"][len("ci-toolchains-"):], req)
+                        return self.js(201, mock.public(rel))
+                    if parts[:1] == ["upload"] and parts[-1] == "assets":
+                        rel = next((r for r in mock.releases.values() if str(r["id"]) == parts[-2]), None)
+                        name = urllib.parse.parse_qs(u.query)["name"][0]
+                        if rel is None:
+                            return self.js(404, {})
+                        if name in rel["assets"] or name in mock.upload_422:
+                            return self.js(422, {"message": "Validation Failed", "errors": [{"code": "already_exists"}]})
+                        return self.js(201, mock.add_asset(rel, name, data))
+                self.js(404, {})
+
+            def do_DELETE(self):
+                self.log_req("DELETE")
+                parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
+                with mock.lock:
+                    if parts[:4] == ["api", "repos", "o", "r"] and parts[4:6] == ["releases", "assets"]:
+                        aid = int(parts[6])
+                        for rel in mock.releases.values():
+                            for n, a in list(rel["assets"].items()):
+                                if a["id"] == aid:
+                                    del rel["assets"][n]
+                                    mock.blobs.pop(aid, None)
+                                    mock.deleted.append(n)
+                                    return self.send(204)
+                        return self.js(404, {})
+                self.js(404, {})
+
+        self.deleted = []
+        self.srv = MockServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.port = self.srv.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def rel(self, rev_or_digit, req=None):
+        """The shard release (`ci-toolchains-<digit>`), created as the publisher (or an earlier run) would."""
+        tag = "ci-toolchains-" + rev_or_digit[0]
+        if tag not in self.releases:
+            rid = self.new_id()
+            self.releases[tag] = dict(req or {"tag_name": tag, "prerelease": True, "make_latest": "false", "draft": False},
+                                      id=rid, assets={}, upload_url=f"{self.url}/upload/repos/o/r/releases/{rid}/assets{{?name,label}}")
+        return self.releases[tag]
+
+    def add_asset(self, rel, name, data, state="uploaded", digest=True, created=None):
+        self.clock += 1
+        aid = self.new_id()
+        a = {
+            "id": aid,
+            "name": name,
+            "state": state,
+            "size": len(data),
+            # Past and increasing: in upload order, all older than now.
+            "created_at": iso(created if created is not None else time.time() - 3000 + self.clock),
+            "url": f"{self.url}/api/repos/o/r/releases/assets/{aid}",
+            "browser_download_url": f"{self.url}/releases/download/{rel['tag_name']}/{name}",
+            "digest": ("sha256:" + hashlib.sha256(data).hexdigest()) if digest else None,
+        }
+        rel["assets"][name] = a
+        self.blobs[aid] = data
+        return a
+
+    def public(self, rel):
+        return {k: v for k, v in rel.items() if k != "assets"} if rel else rel
+
+    def asset(self, name):
+        rel = self.releases.get("ci-toolchains-" + name[5])
+        return rel and rel["assets"].get(name)
+
+    def blob(self, name):
+        a = self.asset(name)
+        return a and self.blobs.get(a["id"])
+
+    def writes(self, since=0):
+        return [r for r in self.requests[since:] if r[0] in ("POST", "DELETE", "PATCH", "PUT")]
+
+    def close(self):
+        self.stall.set()
+        for s in (self.srv, self.storage.srv):
+            s.shutdown()
+            s.server_close()
+
+
+# The stand-in pionc is Python, run by the job's own interpreter: on POSIX a script with a
+# shebang; on Windows a real `pionc.exe` (the console-script launcher that ships with pip's
+# distlib, followed by `#!<python>` and a zip holding __main__.py, as pip builds console scripts).
+FAKE_PIONC_PY = r'''
+import json, os, sys, time
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+MODE, VERSION, TAG, TARGET = @MODE@, @VERSION@, @TAG@, @TARGET@  # TAG only makes two stand-ins differ in bytes
+with open(os.path.join(ROOT, "calls.log"), "a") as f:
+    f.write("%s|qbe=%s|rt=%s|cas=%s\n" % (" ".join(sys.argv[1:]), os.environ.get("PION_QBE", ""),
+                                         os.environ.get("PION_RT_LIB", ""), os.environ.get("PION_CACHE_DIR", "")))
+PIDDIR = os.environ.get("SETUP_PION_TEST_PIDDIR") or ROOT  # outlives the fetch's staging directory
+if MODE == "hang":
+    with open(os.path.join(PIDDIR, "hang.pid"), "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(60)
+    sys.exit(0)
+if MODE == "orphan":
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=sys.stdout, stderr=sys.stderr)
+    with open(os.path.join(PIDDIR, "orphan.pid"), "w") as f:
+        f.write(str(child.pid))
+    sys.exit(0)
+if MODE == "envdump":
+    with open(os.path.join(ROOT, "child-env.json"), "w") as f:
+        json.dump(dict(os.environ), f)
+    sys.exit(1)
+a = sys.argv[1:]
+if a[:1] == ["--version"]:
+    print("note: not JSON")
+    print(json.dumps({"version": VERSION, "target": TARGET, "abi_rev": "x"}))
+    sys.exit(0)
+if a[:1] == ["init"]:
+    os.makedirs(a[1], exist_ok=True)
+    with open(os.path.join(a[1], "main.pion"), "w") as f:
+        f.write("fn main() {}\n")
+    sys.exit(0)
+if a[:1] == ["run"]:
+    sys.exit(3 if not os.path.exists("main.pion") else (1 if MODE == "fail-run" else 0))
+if a[:1] == ["build"] and "-o" in a and MODE == "ok":  # the publisher's `--release` build: itself again
+    import shutil
+    shutil.copyfile(sys.argv[0], a[a.index("-o") + 1])
+    os.chmod(a[a.index("-o") + 1], 0o755)
+    sys.exit(0)
+sys.exit(2)
+'''
+
+# The platform this host's fetch tests use (what a fetch here really unpacks and runs).
+if WIN:
+    _arch = (os.environ.get("RUNNER_ARCH") or ("ARM64" if "arm" in __import__("platform").machine().lower() else "X64")).upper()
+    HOST_RUNNER = ("Windows", "ARM64" if _arch == "ARM64" else "X64")
+    HOST_PLAT = "windows-arm64" if _arch == "ARM64" else "windows-x86_64"
+else:
+    HOST_RUNNER, HOST_PLAT = ("Linux", "X64"), "linux-x86_64"
+HOST_EXT = ".zip" if HOST_PLAT.startswith("windows-") else ".tar.gz"
+EXE = ".exe" if HOST_PLAT.startswith("windows-") else ""
+
+
+def win_launcher():
+    """pip's distlib console-script launcher matching this interpreter."""
+    import platform as _p
+    from pip._vendor import distlib
+
+    d = os.path.dirname(distlib.__file__)
+    names = ("t64-arm.exe", "t64.exe") if "arm" in _p.machine().lower() else ("t64.exe",)
+    for n in names:
+        if os.path.isfile(os.path.join(d, n)):
+            with open(os.path.join(d, n), "rb") as f:
+                return f.read()
+    raise RuntimeError(f"no distlib launcher {names} in {d}")
+
+
+# setup-pion-ci.py TOOLCHAIN_TARGETS, written out again: the test pins the table.
+TARGETS = {"darwin-arm64": "arm64_apple", "linux-arm64": "arm64", "linux-x86_64": "amd64_sysv",
+           "windows-arm64": "arm64_win", "windows-x86_64": "amd64_win"}
+
+
+def fake_pionc_bytes(mode="ok", version="0.1.0", tag="a", target="amd64_sysv"):
+    src = (FAKE_PIONC_PY.replace("@MODE@", repr(mode)).replace("@VERSION@", repr(version)).replace("@TAG@", repr(tag))
+           .replace("@TARGET@", repr(target)))
+    if not WIN:
+        return ("#!" + sys.executable + "\n" + src).encode()
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("__main__.py", src)
+    py = sys.executable
+    shebang = ('#!"%s"\n' % py if " " in py else "#!%s\n" % py).encode()
+    return win_launcher() + shebang + zbuf.getvalue()
+
+
+def write_fake_pionc(path, **kw):
+    try:
+        data = fake_pionc_bytes(**kw)
+    except Exception as e:  # say exactly which step failed when CI is the first to run this
+        raise RuntimeError(f"cannot build the stand-in {os.path.basename(path)} for {HOST_PLAT}: {e.__class__.__name__}: {e}")
+    write(path, data)
+    os.chmod(path, 0o755)
+    return path
+
+
+def toolchain_pkg(top, plat=None, mode="ok", version="0.1.0", tag="a", skip=(), extra=(), target=None, manifest=None):
+    """A package in the release layout for `plat` (default: this host's): zip + .exe on Windows;
+    the stand-in pionc reports `target` (default: `plat`'s); `manifest` (a dict) becomes
+    pion-package.json."""
+    plat = plat or HOST_PLAT
+    exe = ".exe" if plat.startswith("windows-") else ""
+    files = {f"bin/pionc{exe}": (fake_pionc_bytes(mode, version, tag, target or TARGETS[plat]), 0o755), f"bin/qbe{exe}": (b"qbe", 0o755),
+             "lib/libpionrt.a": (b"!<arch>\n", 0o644)}
+    if manifest is not None:
+        files["pion-package.json"] = (manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode(), 0o644)
+    entries = [(f"{top}/{k}", data, mode_) for k, (data, mode_) in files.items() if k not in skip]
+    entries += [(n, d, m) for n, d, m in extra]
+    if plat.startswith("windows-"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, data, mode_ in entries:
+                zi = zipfile.ZipInfo(name)
+                zi.external_attr = (stat.S_IFREG | mode_) << 16
+                zf.writestr(zi, data)
+        return buf.getvalue()
+    return toolchain_tarball(top, extra=[(n, d, m, tarfile.REGTYPE) for n, d, m in entries], files=False)
+
+
+def commit_pkg(rev, plat=None, top_rev=None, top_plat=None, manifest="same", **kw):
+    """A per-commit package as scripts/ci-toolchain.py publishes it: top directory
+    `pion-0.1.0-g<rev12>-<plat>` and pion-package.json naming rev and plat. `top_rev`/`top_plat`
+    misname the directory, `manifest` replaces (dict) or drops (None) the manifest."""
+    plat = plat or HOST_PLAT
+    top = f"pion-0.1.0-g{(top_rev or rev)[:12]}-{top_plat or plat}"
+    m = {"commit": rev, "platform": plat, "version": f"0.1.0-g{rev[:12]}"} if manifest == "same" else manifest
+    return toolchain_pkg(top, plat=plat, manifest=m, **kw)
+
+
+def alive(pid):
+    """Whether process `pid` still runs (for the kill-the-whole-tree checks)."""
+    if WIN:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie (killed, not yet reaped by its parent) is gone for our purpose
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def gone_within(pid, seconds=5.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if not alive(pid):
+            return True
+        time.sleep(0.1)
+    return not alive(pid)
+
+
+def toolchain_tarball(top, run_rc=0, extra=None, skip=(), files=True):
+    """A POSIX package (tar.gz) with the stand-in pionc; `files=False`: only `extra` entries."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        def add(name, data, mode=0o644, kind=tarfile.REGTYPE):
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            ti.mode = mode
+            ti.type = kind
+            tf.addfile(ti, io.BytesIO(data))
+        for d in (top, f"{top}/bin", f"{top}/lib"):
+            ti = tarfile.TarInfo(d)
+            ti.type = tarfile.DIRTYPE
+            ti.mode = 0o755
+            tf.addfile(ti)
+        if files:
+            fl = {"bin/pionc": (b"#!/bin/false\nplaceholder pionc %d\n" % run_rc, 0o755),
+                  "bin/qbe": (b"qbe", 0o755), "lib/libpionrt.a": (b"!<arch>\n", 0o644)}
+            for rel_name, (data, mode) in fl.items():
+                if rel_name not in skip:
+                    add(f"{top}/{rel_name}", data, mode)
+        for name, data, mode, kind in extra or ():
+            add(name, data, mode, kind)
+    return buf.getvalue()
+
+
+_RELABEL = {}
+
+
+def relabel(data, rev, plat="linux-x86_64", target=None, mode="ok", skip=()):
+    """`data` (a toolchain tarball) as the package of `rev` for `plat`: top directory
+    `pion-0.1.0-g<rev12>-<plat>` and a pion-package.json naming `rev` / `plat` / that version, as
+    `run` builds it and the fetch requires, its bin/pionc a stand-in reporting 0.1.0 and `target`
+    (default: `plat`'s, as the publisher's and the fetch's self-test require); deterministic
+    (fixed gzip and tar times)."""
+    key = (hashlib.sha256(data).hexdigest(), rev, plat, target, mode, tuple(skip))
+    if key not in _RELABEL:
+        import gzip
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tin, gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz, \
+                tarfile.open(fileobj=gz, mode="w") as tout:
+            members = [m_ for m_ in tin.getmembers() if not m_.name.endswith("/pion-package.json")]
+            old = members[0].name.split("/")[0]
+            top = f"pion-0.1.0-g{rev[:12]}-{plat}"
+            pionc = fake_pionc_bytes(mode=mode, target=target or TARGETS[plat])
+            for m_ in members:
+                m_.mtime = 0
+                m_.name = top + m_.name[len(old):]
+                if m_.name[len(top) + 1:] in skip:
+                    continue
+                if m_.name == f"{top}/bin/pionc":
+                    m_.size = len(pionc)
+                    tout.addfile(m_, io.BytesIO(pionc))
+                    continue
+                tout.addfile(m_, tin.extractfile(m_) if m_.isfile() else None)
+            mj = json.dumps({"commit": rev, "platform": plat, "version": "0.1.0-g" + rev[:12]}).encode()
+            ti = tarfile.TarInfo(f"{top}/pion-package.json")
+            ti.size, ti.mode, ti.mtime = len(mj), 0o644, 0
+            tout.addfile(ti, io.BytesIO(mj))
+        _RELABEL[key] = buf.getvalue()
+    return _RELABEL[key]
+
+
+def sha_line(data, name):
+    return f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+
+
+# Time checks are wide backstops only (a run that hangs instead of being cut): what is asserted is
+# the behaviour (killed by the watchdog / timed out, process tree gone, a miss). Fixed tight
+# wall-clock limits flake on loaded CI runners.
+BACKSTOP_S = 30
+
+GIT_SPY = {}  # "bin": a directory whose `git` fails and leaves calls.log when anything runs it
+
+
+def spy_path():
+    return GIT_SPY["bin"] + os.pathsep + os.environ.get("PATH", "") if GIT_SPY else os.environ.get("PATH", "")
+
+
+def publisher_env(plat_env=("Linux", "X64"), **extra):
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "RUNNER_", "JOB_START", "GH_", "PION_TOOLCHAIN"))}
+    e.update({"GH_TOKEN": "test-token", "RUNNER_OS": plat_env[0], "RUNNER_ARCH": plat_env[1], "PATH": spy_path()})
+    e.update(extra)
+    return e
+
+
+def publish(tmp, mock, rev, plat_env, data, keep=None, extra_env=None, label=True, extra_args=()):
+    """`ci-toolchain.py run` on a main push in a checkout whose HEAD is `rev`, with the
+    `--release` build and package-release.sh stood in for: the package it builds is `data`
+    (relabelled as rev's package for the platform unless label=False). Everything after that
+    (identity check, upload, verification, pruning) is the real publisher."""
+    plat = {("Linux", "X64"): "linux-x86_64", ("Linux", "ARM64"): "linux-arm64"}[plat_env]
+    name = f"pion-{rev}-{plat}.tar.gz"
+    data = relabel(data, rev, plat) if label else data
+    work = tempfile.mkdtemp(dir=tmp, prefix="run-")
+    publisher, _ = pub_repo(work, rev)
+    write(os.path.join(work, "pkg.bin"), data)
+    # POSIX only (this group does not run on Windows): a sh stand-in, cheaper than a Python one.
+    pionc = os.path.join(work, "tc", "bin", "pionc")
+    write(pionc, FAKE_RELEASE_PIONC)
+    os.chmod(pionc, 0o755)
+    for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
+        write(os.path.join(work, "out", need))
+    audit = os.path.join(work, "children.log")
+    argv = [PY, "-c", AUDIT_BOOT, audit, publisher, "run", "--pionc", pionc, "--out-dir", os.path.join(work, "out"), "--dist", os.path.join(work, "dist"),
+            "--repo", "o/r", "--api", mock.url + "/api"]
+    if keep:
+        argv += ["--keep", str(keep)]
+    argv += list(extra_args)
+    env = publisher_env(plat_env, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", FAKE_PKG=os.path.join(work, "pkg.bin"),
+                        FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz", **(extra_env or {}))
+    r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
+    r.children = read_lines(audit)  # argv[0] of every process the publisher started
+    r.own = {pionc, os.path.join(work, "out", "pionc_release")}
+    return r, name
+
+
+def fetch(tmp, inputs, **env_extra):
+    env_extra.setdefault("RUNNER_OS", HOST_RUNNER[0])
+    env_extra.setdefault("RUNNER_ARCH", HOST_RUNNER[1])
+    env_extra.setdefault("PATH", spy_path())
+    base = {"repo-url": env_extra.pop("_URL", ""), "fetch-timeout-s": "10", "self-test-timeout-s": "20"}
+    base.update(inputs)
+    return Run(tmp, "fetch", env_extra, base)
+
+
+FAKE_PACKAGE_RELEASE = b"""#!/bin/sh
+# Test stand-in for scripts/package-release.sh: "packages" $FAKE_PKG as $FAKE_PKG_NAME in $1.
+[ -n "$FAKE_PKG" ] || { echo "package-release stand-in: no FAKE_PKG" >&2; exit 1; }
+mkdir -p "$1" && cp "$FAKE_PKG" "$1/$FAKE_PKG_NAME"
+"""
+
+
+# Runs the publisher (argv[2:]) with an audit hook that logs argv[0] of every child process it
+# starts (argv[1]: the log), flushed at once (the watchdog leaves with os._exit).
+AUDIT_BOOT = r"""
+import os, runpy, sys
+log = sys.argv[1]
+def hook(event, args):
+    if event == "subprocess.Popen":
+        with open(log, "a") as f:
+            f.write(str(list(args[1])[0] if not isinstance(args[1], (str, bytes)) else args[1]) + "\n")
+    elif event == "os.posix_spawn" or event == "os.exec" or event == "os.system":
+        with open(log, "a") as f:
+            f.write(event + "\n")
+sys.addaudithook(hook)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+FAKE_RELEASE_PIONC = b"""#!/bin/sh
+# Test stand-in for the bootstrapped pionc as `run` uses it: the `--release` build copies itself.
+case "$1" in
+  build) while [ $# -gt 1 ]; do [ "$1" = -o ] && { cp "$0" "$2"; chmod 755 "$2"; exit 0; }; shift; done; exit 2 ;;
+  --version) echo '{"version":"0.1.0","target":"amd64_sysv"}' ;;
+  *) exit 2 ;;
+esac
+"""
+
+
+def pub_repo(tmp, rev="9e" * 20):
+    """A throwaway checkout holding copies of the publisher and the action script (and a
+    package-release.sh stand-in), its HEAD written as actions/checkout leaves it (detached, the
+    SHA in .git/HEAD; no git needed): `run` builds only the checked-out commit, and the tests
+    must not depend on where this script runs from (a CI checkout, a tarball, a synced mirror
+    without .git)."""
+    root = os.path.join(tmp, "pub-repo")
+    for src, rel in ((PUBLISHER, "scripts/ci-toolchain.py"), (SCRIPT, ".github/actions/setup-pion/setup-pion-ci.py")):
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        shutil.copyfile(src, os.path.join(root, rel))
+    write(os.path.join(root, "scripts", "package-release.sh"), FAKE_PACKAGE_RELEASE)
+    write(os.path.join(root, ".git", "HEAD"), (rev + "\n").encode())
+    return os.path.join(root, "scripts", "ci-toolchain.py"), rev
+
+
+def remove_tree_tests(tmp):
+    """setup-pion-ci.py remove_tree: read-only entries are deleted too (zip members on Windows),
+    and a directory that cannot be deleted is reported (path, errno, winerror), never silently."""
+    m = load_module(SCRIPT, "setup_pion_rm")
+    d = os.path.join(tmp, "rm-ro")
+    write(os.path.join(d, "bin", "pionc" + EXE), b"x")
+    os.chmod(os.path.join(d, "bin", "pionc" + EXE), stat.S_IREAD)
+    if not WIN:
+        os.chmod(os.path.join(d, "bin"), stat.S_IREAD | stat.S_IEXEC)  # POSIX: entries of a read-only directory
+    try:
+        why = m.remove_tree(d, "test directory")
+    except Exception as e:
+        why = f"raised {e!r}"
+    if WIN is False and os.path.exists(d):
+        os.chmod(os.path.join(d, "bin"), 0o755)  # let the section's own cleanup remove it
+    check("tc.remove_tree.read_only", why == "" and not os.path.exists(d), why)
+
+    class Stuck:
+        @staticmethod
+        def rmtree(path, **kw):
+            e = PermissionError(13, "in use", os.path.join(path, "bin", "pionc.exe"))
+            e.winerror = 32
+            raise e
+
+    d2 = os.path.join(tmp, "rm-stuck")
+    write(os.path.join(d2, "f"))
+    m.shutil, m.time = Stuck, type("T", (), {"sleep": staticmethod(lambda s: None), "monotonic": staticmethod(time.monotonic)})
+    buf = io.StringIO()
+    import contextlib
+    with contextlib.redirect_stdout(buf):
+        try:
+            why = m.remove_tree(d2, "fetch staging directory")
+        except Exception as e:  # must report, not raise
+            why = f"raised {e!r}"
+    check("tc.remove_tree.reports", d2 in why and "errno=13" in why and "winerror=32" in why and "pionc.exe" in why
+          and "::warning title=setup-pion: leftover directory::" in buf.getvalue(), (why, buf.getvalue()))
+
+
+def guard_tests(tmp):
+    """setup-pion-ci.py ChildGuard / Watchdog, shared by the fetch and the publisher (all hosts,
+    Windows included). Test hooks are monkeypatches of this process's own module copy only."""
+    m = load_module(SCRIPT, "setup_pion_guard")
+    # 1. A deadline between a child's start and its registration: start + register are one step,
+    #    so stop() waits for it and kills the child; after stop() nothing starts.
+    g = m.ChildGuard()
+    started = threading.Event()
+    real = m.popen_group
+
+    def barrier_popen(argv, **kw):
+        p = real(argv, **kw)
+        started.set()
+        time.sleep(0.5)  # the window a watchdog could fall into
+        return p
+
+    m.popen_group = barrier_popen
+    box = {}
+
+    def start():
+        try:
+            box["p"] = g.spawn([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL)
+        except OSError as e:
+            box["e"] = e
+
+    t = threading.Thread(target=start)
+    t.start()
+    started.wait(20)
+    g.stop(5)
+    t.join(20)
+    m.popen_group = real
+    p = box.get("p")
+    check("tc.guard.stop_kills_child_started_in_the_window", p is not None and p.poll() is not None, (box, p and p.poll()))
+    if p is not None and p.poll() is None:
+        m.kill_tree(p)
+    try:
+        g.spawn([sys.executable, "-c", "pass"])
+        refused = False
+    except OSError:
+        refused = True
+    check("tc.guard.no_start_after_stop", refused, "spawn after stop() was allowed")
+
+    # 2. At the deadline the miss is reported first; a cleanup stuck on a slow filesystem gets only
+    #    the grace window, then the process exits anyway.
+    script = os.path.join(tmp, "slow-cleanup.py")
+    write(script, (r"""
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("sp", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.remove_tree = lambda path, what: time.sleep(20)  # a stuck filesystem
+t0 = time.time()
+w = m.Watchdog(lambda: print("MISS %.3f" % (time.time() - t0), flush=True), 0, grace_s=0.5)
+w.cleanup[sys.argv[2]] = "fetch staging directory"
+print("ARMED %.6f" % t0, flush=True)
+w.arm(0.15)
+time.sleep(60)
+""").encode())
+    r = subprocess.run([sys.executable, script, SCRIPT, os.path.join(tmp, "nowhere")], capture_output=True, text=True, timeout=60)
+    end = time.time()
+    armed = re.search(r"ARMED ([0-9.]+)", r.stdout)
+    miss = re.search(r"MISS ([0-9.]+)", r.stdout)
+    total = end - float(armed.group(1)) if armed else None
+    check("tc.watchdog.reports_before_cleanup", miss is not None and float(miss.group(1)) < 0.15 + 5, r.stdout + r.stderr)
+    check("tc.watchdog.cleanup_window_bounded", r.returncode == 0 and total is not None and total < 0.15 + 0.5 + 5, (total, r.stdout + r.stderr))
+
+
+def head_rev_tests(tmp):
+    """The publisher reads the checked-out commit from .git itself (Windows runners have no git
+    on PATH): every layout actions/checkout or a worktree leaves, and a failure on anything else."""
+    ct = load_module(PUBLISHER, "ci_toolchain_head")
+    shas = ["%040x" % (0x1111 * (i + 1)) for i in range(8)]
+
+    def repo(name, files):
+        root = os.path.join(tmp, "heads", name)
+        for rel, data in files.items():
+            write(os.path.join(root, *rel.split("/")), data.encode())
+        os.makedirs(root, exist_ok=True)
+        return root
+
+    def got(root):
+        try:
+            return ct.head_rev(root)
+        except ct.Fail as e:
+            return "Fail: " + str(e)
+
+    main = repo("main", {".git/HEAD": "ref: refs/heads/feat\n", ".git/refs/heads/feat": shas[4] + "\n",
+                         ".git/worktrees/w/HEAD": "ref: refs/heads/feat\n", ".git/worktrees/w/commondir": "../..\n",
+                         ".git/worktrees/w2/HEAD": shas[5] + "\n"})
+    cases = (
+        ("detached", repo("detached", {".git/HEAD": shas[0] + "\n"}), shas[0]),
+        ("detached_upper", repo("upper", {".git/HEAD": shas[1].upper() + "\n"}), shas[1]),
+        ("loose_ref", repo("loose", {".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": shas[2] + "\n"}), shas[2]),
+        ("packed_ref", repo("packed", {".git/HEAD": "ref: refs/heads/rel\n", ".git/packed-refs":
+                                       f"# pack-refs with: peeled fully-peeled sorted \n{shas[7]} refs/heads/other\n{shas[3]} refs/heads/rel\n^{shas[6]}\n"}), shas[3]),
+        ("worktree_commondir", repo("wt", {".git": "gitdir: " + os.path.join(main, ".git", "worktrees", "w") + "\n"}), shas[4]),
+        ("worktree_relative", repo("wt2", {".git": "gitdir: ../main/.git/worktrees/w2\n"}), shas[5]),
+    )
+    for label, root, want in cases:
+        r = got(root)
+        check(f"tc.head.{label}", r == want, r)
+    for label, files in (("missing_head", {".git/config": ""}), ("garbage", {".git/HEAD": "garbage\n"}),
+                         ("short_sha", {".git/HEAD": shas[0][:12] + "\n"}), ("dangling_ref", {".git/HEAD": "ref: refs/heads/none\n"}),
+                         ("no_git", {"README": ""}), ("bad_gitdir_file", {".git": "not a gitdir line\n"}),
+                         # a loose ref that is itself symbolic is refused, never "resolved" to a stale packed value
+                         ("nested_symbolic_ref", {".git/HEAD": "ref: refs/heads/a\n", ".git/refs/heads/a": "ref: refs/heads/b\n",
+                                                  ".git/packed-refs": f"{shas[2]} refs/heads/a\n{shas[3]} refs/heads/b\n"})):
+        r = got(repo("bad-" + label, files))
+        check(f"tc.head.{label}_fails", r.startswith("Fail: "), r)
+
+
+def read_lines(path):
+    return open(path).read().splitlines() if os.path.exists(path) else []
+
+
+def load_module(path, name):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_setup_module():
+    return load_module(SCRIPT, "setup_pion_ci")
+
+
+def toolchain_tests(tmp):
+    """The groups wait on timeouts most of the time: they run side by side, each against its own
+    mock servers, so the section costs about its longest group. WIN_SUBSET (PION_SETUP_TEST_ONLY=
+    toolchain-windows): only what needs a real Windows host (a real .exe stand-in fetched,
+    checked, unpacked, self-tested and moved into place; a wrong-platform package refused; hung
+    self-tests and a hung publisher build killed with their job objects); the pure logic runs
+    in the Linux lint step."""
+    if not WIN_SUBSET:
+        archive_unit_tests(tmp)
+    head_rev_tests(tmp)
+    remove_tree_tests(tmp)
+    guard_tests(tmp)
+    # Nothing in this section may run git (the Windows job has none on PATH): a `git` that fails
+    # and leaves calls.log goes first on every child's PATH; at the end it must never have run.
+    spy_root = os.path.join(tmp, "git-spy")
+    write_fake_pionc(os.path.join(spy_root, "bin", "git" + EXE), mode="spy")
+    GIT_SPY["bin"] = os.path.join(spy_root, "bin")
+    found = shutil.which("git", path=spy_path())
+    check("tc.git_spy_first_on_path", found and os.path.normcase(os.path.dirname(os.path.abspath(found))) == os.path.normcase(GIT_SPY["bin"]), found)
+    mocks = []
+
+    def group(fn):
+        def g():
+            mock = MockGitHub()
+            mocks.append(mock)
+            t0 = time.time()
+            fn(tempfile.mkdtemp(dir=tmp, prefix=fn.__name__ + "-"), mock)
+            GROUP_TIMES.append(f"{fn.__name__} {time.time() - t0:.1f}s")
+        g.__name__ = "tc." + fn.__name__
+        return g
+
+    # A failure (or crash) in one group never stops or hides the others: parallel() records it.
+    groups = (publisher_run_tests, fetch_tests) if WIN_SUBSET else (publisher_tests, publisher_run_tests, fetch_tests, status_tests)
+    parallel(*(group(fn) for fn in groups))
+    if os.environ.get("SETUP_PION_TEST_INJECT") == "group":  # reverse check: must turn the run red
+        parallel(lambda: check("tc.injected", False, "injected failure in a worker"))
+    spy_log = os.path.join(spy_root, "calls.log")
+    check("tc.git_never_run", not os.path.exists(spy_log), read_lines(spy_log)[:3])
+    headers = [h for m in mocks for h in m.storage.headers]
+    check("tc.token_never_crossed_origins", headers and all("Authorization" not in h for h in headers), headers[:3])
+    for m in mocks:
+        m.close()
+
+
+GROUP_TIMES = []
+
+
+def archive_unit_tests(tmp):
+    """In-process checks of the unpacker and version parsing (all hosts, Windows included)."""
+    m = load_setup_module()
+    d = tempfile.mkdtemp(dir=tmp, prefix="unpack-")
+    # Padding the name with spaces still parses as the right line: only the size limit refuses it.
+    line = b"0" * 64 + b"  a.tar.gz"
+    padded = line + b" " * m.TOOLCHAIN_SHA_MAX + b"\n"
+    check("tc.pair.sidecar_limit", m.toolchain_pair_problem("a.tar.gz", line + b"\n")[0] == ""
+          and m.parse_sha_line(padded, "a.tar.gz") and m.toolchain_pair_problem("a.tar.gz", padded)[0] == "malformed",
+          m.toolchain_pair_problem("a.tar.gz", padded))
+
+    def try_unpack(label, data, zip_=False):
+        path = os.path.join(d, label + (".zip" if zip_ else ".tar.gz"))
+        with open(path, "wb") as f:
+            f.write(data)
+        out = os.path.join(d, label + "-out")
+        os.makedirs(out)
+        try:
+            top = m.unpack_toolchain(path, out)
+            return "ok", top
+        except m.ToolchainMiss as e:
+            return "miss", e.reason
+        except (OSError, zipfile.BadZipFile, tarfile.TarError, EOFError) as e:  # fetch turns these into a miss too
+            return "error", repr(e)
+
+    def zip_of(entries):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, data in entries:
+                zi = zipfile.ZipInfo(name)
+                zi.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(zi, data)
+        return buf.getvalue()
+
+    # A realistic Windows package: .exe names, zip; unpacks and has the files fetch requires.
+    win = zip_of([("pion-0.1.0-gx-windows-arm64/bin/pionc.exe", b"MZ"), ("pion-0.1.0-gx-windows-arm64/bin/qbe.exe", b"MZ"),
+                  ("pion-0.1.0-gx-windows-arm64/lib/libpionrt.a", b"!<arch>\n")])
+    r, top = try_unpack("win", win, True)
+    check("tc.unpack.windows_zip", r == "ok" and m.missing_files(top, "windows-arm64") == [] and m.missing_files(top, "linux-arm64") == ["bin/pionc", "bin/qbe"],
+          (r, top))
+    bad = {
+        "traversal": toolchain_tarball("pion-x", extra=[("pion-x/../../evil", b"x", 0o644, tarfile.REGTYPE)]),
+        "symlink": toolchain_tarball("pion-x", extra=[("pion-x/bin/ln", b"", 0o777, tarfile.SYMTYPE)]),
+        "two_tops": toolchain_tarball("pion-x", extra=[("other/file", b"x", 0o644, tarfile.REGTYPE)]),
+        "duplicate": toolchain_tarball("pion-x", extra=[("pion-x/bin/qbe", b"again", 0o755, tarfile.REGTYPE)]),
+        "case_collision": toolchain_tarball("pion-x", extra=[("pion-x/BIN/QBE", b"x", 0o755, tarfile.REGTYPE)]),
+        "case_collision_dirs": toolchain_tarball("pion-x", extra=[("pion-x/Sub/a", b"x", 0o644, tarfile.REGTYPE), ("pion-x/sub/b", b"x", 0o644, tarfile.REGTYPE)]),
+        "reserved_name": toolchain_tarball("pion-x", extra=[("pion-x/share/aux.txt", b"x", 0o644, tarfile.REGTYPE)]),
+        "trailing_dot": toolchain_tarball("pion-x", extra=[("pion-x/share/x.", b"x", 0o644, tarfile.REGTYPE)]),
+        "trailing_space": toolchain_tarball("pion-x", extra=[("pion-x/share/x ", b"x", 0o644, tarfile.REGTYPE)]),
+        "colon": toolchain_tarball("pion-x", extra=[("pion-x/share/a:b", b"x", 0o644, tarfile.REGTYPE)]),
+    }
+    for label, data in bad.items():
+        r, why = try_unpack(label, data)
+        check(f"tc.unpack.rejects_{label}", r == "miss", (r, why))
+    check("tc.unpack.nothing_escaped", not os.path.exists(os.path.join(tmp, "evil")), os.listdir(tmp))
+    old_max = m.TOOLCHAIN_MAX_MEMBERS
+    m.TOOLCHAIN_MAX_MEMBERS = 4
+    r, why = try_unpack("too_many", toolchain_tarball("pion-x", extra=[(f"pion-x/f{i}", b"", 0o644, tarfile.REGTYPE) for i in range(5)]))
+    check("tc.unpack.entry_limit", r == "miss" and "more than 4 entries" in why, (r, why))
+    # A zip's count comes from its end record, before zipfile indexes the archive.
+    r, why = try_unpack("too_many_zip", zip_of([(f"pion-x/f{i}", b"") for i in range(5)]), True)
+    check("tc.unpack.entry_limit_zip", r == "miss" and "more than 4 entries" in why, (r, why))
+    m.TOOLCHAIN_MAX_MEMBERS = old_max
+    old_max = m.TOOLCHAIN_MAX_UNPACKED
+    m.TOOLCHAIN_MAX_UNPACKED = 1000
+    # Counted by what is written: a 5000-byte member against a 1000-byte budget (tar and zip).
+    r, why = try_unpack("bytes_limit", toolchain_tarball("pion-x", extra=[("pion-x/big", b"y" * 5000, 0o644, tarfile.REGTYPE)]))
+    check("tc.unpack.bytes_limit", r == "miss" and "more than 1 GiB" in why, (r, why))
+    r, why = try_unpack("bytes_limit_zip", zip_of([("pion-x/big", b"y" * 5000)]), True)
+    check("tc.unpack.bytes_limit_zip", r == "miss" and "more than 1 GiB" in why, (r, why))
+    # A zip whose headers claim 10 bytes for a 5000-byte stored member: refused (CRC), never 5000 B written.
+    lying = bytearray(zip_of([("pion-x/big", b"y" * 5000)]))
+    for sig, offs in ((b"PK\x03\x04", (18, 22)), (b"PK\x01\x02", (20, 24))):
+        at = lying.find(sig)
+        for o in offs:
+            lying[at + o:at + o + 4] = (10).to_bytes(4, "little")
+    r, why = try_unpack("lying_sizes", bytes(lying), True)
+    big = os.path.join(d, "lying_sizes-out", "pion-x", "big")
+    check("tc.unpack.lying_zip_sizes", r != "ok" and (not os.path.exists(big) or os.path.getsize(big) <= 10), (r, why))
+    m.TOOLCHAIN_MAX_UNPACKED = old_max
+    check("tc.version.json_last_line", m.parse_version('note\n{"version":"0.1.0","target":"x"}\n') == {"version": "0.1.0", "target": "x"}
+          and m.parse_version('"version" but no JSON') == {} and m.parse_version('{"version": 1}') == {}, "parse_version")
+    check("tc.targets_table", m.TOOLCHAIN_TARGETS == TARGETS and set(m.TOOLCHAIN_TARGETS) == set(m.TOOLCHAIN_PLATFORMS), m.TOOLCHAIN_TARGETS)
+    # The directory names scripts/package-release.sh gives: commit packages carry g<sha12>.
+    r12 = "ab" * 20
+    check("tc.top_names", m.toolchain_top_version(f"pion-0.1.0-g{r12[:12]}-linux-x86_64", r12, "linux-x86_64") == f"0.1.0-g{r12[:12]}"
+          and not m.toolchain_top_version(f"pion-0.1.0-g{r12[:12]}-linux-arm64", r12, "linux-x86_64")
+          and not m.toolchain_top_version("pion-0.1.0-gcdcdcdcdcdcd-linux-x86_64", r12, "linux-x86_64")
+          and not m.toolchain_top_version("pion-0.1.0-linux-x86_64", r12, "linux-x86_64")
+          and not m.toolchain_top_version(f"pion-0.1.0-g{r12[:12]}-linux-x86_64-extra", r12, "linux-x86_64"), "toolchain_top_version")
+    # Only full commit SHAs: a tag (even one whose package directory would look like a commit's)
+    # or a branch name has no asset.
+    for bad_rev in ("v0.1.0", "v0.1.0-g47e63e6e579a", "main", r12[:12]):
+        try:
+            m.toolchain_asset(bad_rev, "linux-x86_64")
+            refused = False
+        except m.ToolchainMiss as e:
+            refused = "not a full 40-hex commit SHA" in e.reason
+        check(f"tc.asset.refuses.{bad_rev}", refused, bad_rev)
+    # The download URL policy (fetch, status and the publisher's public reads).
+    check("tc.url_policy", m.url_problem("https://github.com/x") == "" and m.url_problem("http://127.0.0.1:9/x") == ""
+          and m.url_problem("http://[::1]:9/x") == "" and "HTTPS only" in m.url_problem("http://github.com/x")
+          and "HTTPS only" in m.url_problem("http://198.51.100.1/x") and "HTTPS only" in m.url_problem("ftp://github.com/x"), "url_problem")
+    # Identity: directory, manifest (required, bounded) and version must agree.
+    top = os.path.join(d, f"pion-0.1.0-g{r12[:12]}-linux-x86_64")
+    os.makedirs(top, exist_ok=True)
+
+    def ident(raw):
+        with open(os.path.join(top, "pion-package.json"), "wb") as f:
+            f.write(raw)
+        return m.toolchain_identity(top, r12, "linux-x86_64")
+
+    good_m = json.dumps({"commit": r12, "platform": "linux-x86_64", "version": f"0.1.0-g{r12[:12]}"}).encode()
+    check("tc.identity.ok", ident(good_m) == ("", "0.1.0"), ident(good_m))
+    check("tc.identity.manifest_4096_ok", ident(good_m + b" " * (4096 - len(good_m)))[0] == "", "4096 bytes")
+    check("tc.identity.manifest_oversize", "over 4096 bytes" in ident(good_m + b" " * (4097 - len(good_m)))[0], "4097 bytes")
+    check("tc.identity.manifest_oversize_garbage", "over 4096 bytes" in ident(good_m + b" " * (4096 - len(good_m)) + b"garbage")[0], "tail")
+    bad_v = json.dumps({"commit": r12, "platform": "linux-x86_64", "version": f"0.2.0-g{r12[:12]}"}).encode()
+    check("tc.identity.manifest_version", "version '0.2.0-g" in ident(bad_v)[0], ident(bad_v))
+    # The one pair rule both sides use.
+    an_ = f"pion-{r12}-linux-x86_64.tar.gz"
+    dg = "0" * 64
+    check("tc.pair_rule", m.toolchain_pair_problem(an_, f"{dg}  {an_}\n".encode(), dg) == ("", "")
+          and m.toolchain_pair_problem(an_, f"{dg}  {an_}\n".encode(), "1" * 64)[0] == "mismatch"
+          and m.toolchain_pair_problem(an_, f"{dg}  other.tar.gz\n".encode(), dg)[0] == "malformed"
+          and m.toolchain_pair_problem(an_, b"x", None)[0] == "malformed", "toolchain_pair_problem")
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def publisher_tests(tmp, mock):
+    rev = "ab" * 20
+    good = toolchain_tarball("pion-0.1.0-gabababababab-linux-x86_64")
+    other = toolchain_tarball("pion-0.1.0-gabababababab-linux-x86_64", extra=[("pion-0.1.0-gabababababab-linux-x86_64/README.md", b"rebuilt", 0o644, tarfile.REGTYPE)])
+    name = f"pion-{rev}-linux-x86_64.tar.gz"
+
+    # P1. First publish: only its shard's prerelease (never `Latest`), archive first, then its checksum.
+    p1, _ = publish(tmp, mock, rev, ("Linux", "X64"), good)
+    check("tc.publish.rc", p1.returncode == 0, p1.stdout + p1.stderr)
+    # It executes only what it built itself: the bootstrapped pionc, the pionc_release that built,
+    # package-release.sh, and (the executing check, before the upload) the compiler of the package
+    # it just made, unpacked in its own pion-ci-identity- directory; never anything read back.
+    def own_only(children, own):
+        return all(c in own or c == "sh" or (os.sep + "pion-ci-identity-" in c and c.endswith(os.sep + "pionc")) for c in children)
+    check("tc.publish.executes_own_build_only", p1.children and own_only(p1.children, p1.own)
+          and any("pion-ci-identity-" in c for c in p1.children) and not any("pion-ci-verify-" in c for c in p1.children), p1.children)
+    rel = mock.releases.get("ci-toolchains-a")
+    check("tc.publish.release", rel and rel["prerelease"] is True and rel["make_latest"] == "false" and rel["draft"] is False and rel["target_commitish"] == rev, rel and mock.public(rel))
+    check("tc.publish.only_its_shard", sorted(mock.releases) == ["ci-toolchains-a"], sorted(mock.releases))
+    g1 = relabel(good, rev)
+    check("tc.publish.assets", mock.blob(name) == g1 and mock.blob(name + ".sha256") == sha_line(g1, name), sorted(rel["assets"]) if rel else None)
+    posts = [p for m_, p, _ in mock.requests if m_ == "POST" and p.startswith("/upload/")]
+    check("tc.publish.archive_before_checksum", len(posts) == 2 and name + ".sha256" not in posts[0] and posts[1].endswith(".sha256"), posts)
+
+    # P2. Within the window, a rerun that built other bytes never replaces what was published; the
+    # published checksum is read anonymously (through the cross-origin redirect) and verified.
+    p2, _ = publish(tmp, mock, rev, ("Linux", "X64"), other)
+    check("tc.republish.rc", p2.returncode == 0, p2.stdout + p2.stderr)
+    check("tc.republish.first_write_wins", mock.blob(name) == g1 and mock.blob(name + ".sha256") == sha_line(g1, name), p2.stdout)
+    check("tc.republish.verified", "as setup-pion's fetch checks them" in p2.stdout and "publish done" in p2.stdout, p2.stdout)
+    check("tc.republish.executes_nothing", p2.children == [], p2.children)
+
+    # P3. Archive published, checksum lost (a cut-off run): the rerun publishes the checksum of the
+    # archive as published (its digest, or an anonymous download of it), not of its own rebuild.
+    for with_digest in (True, False):
+        rev2 = ("cd" if with_digest else "ce") * 20
+        n2 = f"pion-{rev2}-linux-x86_64.tar.gz"
+        g2 = relabel(good, rev2)
+        mock.add_asset(mock.rel(rev2), n2, g2, digest=with_digest)
+        n_store = len(mock.storage.headers)
+        p3, _ = publish(tmp, mock, rev2, ("Linux", "X64"), other)
+        tag = "digest" if with_digest else "download"
+        check(f"tc.repair_checksum.{tag}.rc", p3.returncode == 0, p3.stdout + p3.stderr)
+        check(f"tc.repair_checksum.{tag}.executes_nothing", p3.children == [], p3.children)
+        check(f"tc.repair_checksum.{tag}.matches_published", mock.blob(n2) == g2 and mock.blob(n2 + ".sha256") == sha_line(g2, n2), mock.blob(n2 + ".sha256"))
+        if not with_digest:
+            check("tc.repair_checksum.download.anonymous_via_redirect", len(mock.storage.headers) > n_store
+                  and all("Authorization" not in h for h in mock.storage.headers[n_store:]), mock.storage.headers[n_store:])
+
+    # P4. Not `uploaded` and fresh: another run's upload in progress, left alone; stale: redone.
+    rev3 = "cf" * 20
+    n3 = f"pion-{rev3}-linux-x86_64.tar.gz"
+    mock.add_asset(mock.rel(rev3), n3, b"partial", state="starter", created=time.time() - 30)
+    p4, _ = publish(tmp, mock, rev3, ("Linux", "X64"), good)
+    check("tc.in_progress_left_alone", p4.returncode == 0 and "being uploaded by another run" in p4.stdout
+          and mock.asset(n3)["state"] == "starter" and n3 not in mock.deleted, p4.stdout + p4.stderr)
+    mock.asset(n3)["created_at"] = iso(time.time() - 3600)
+    p4b, _ = publish(tmp, mock, rev3, ("Linux", "X64"), good)
+    check("tc.stale_upload_redone", p4b.returncode == 0 and mock.asset(n3)["state"] == "uploaded" and mock.blob(n3) == relabel(good, rev3)
+          and "stale incomplete upload" in p4b.stdout, p4b.stdout + p4b.stderr)
+
+    # P5. A published checksum that contradicts the published archive is reported, not overwritten.
+    rev4 = "d0" * 20
+    n4 = f"pion-{rev4}-linux-x86_64.tar.gz"
+    mock.add_asset(mock.rel(rev4), n4, good)
+    mock.add_asset(mock.rel(rev4), n4 + ".sha256", sha_line(other, n4))
+    p5, _ = publish(tmp, mock, rev4, ("Linux", "X64"), good)
+    check("tc.conflicting_checksum_fails", p5.returncode == 1 and "toolchain publish failed" in p5.stdout and mock.blob(n4 + ".sha256") == sha_line(other, n4), p5.stdout)
+
+    # P5b. Before "publish done", the pair must pass the fetch's own rule: a `.sha256` with the
+    # right digest but another file name, or a `.sha256` upload refused with 422 while nothing is
+    # there, is a failure (warning + exit 1), never reported as published.
+    rev5 = "b5" * 20
+    n5 = f"pion-{rev5}-linux-x86_64.tar.gz"
+    mock.add_asset(mock.rel(rev5), n5, relabel(good, rev5))
+    mock.add_asset(mock.rel(rev5), n5 + ".sha256", sha_line(relabel(good, rev5), "pion-other-linux-x86_64.tar.gz"))
+    p5b, _ = publish(tmp, mock, rev5, ("Linux", "X64"), good)
+    check("tc.publish.misnamed_checksum_fails", p5b.returncode == 1 and "would be refused by setup-pion's fetch (malformed)" in p5b.stdout
+          and "publish done" not in p5b.stdout, p5b.stdout + p5b.stderr)
+    rev6 = "b6" * 20
+    n6 = f"pion-{rev6}-linux-x86_64.tar.gz"
+    mock.upload_422.add(n6 + ".sha256")
+    p5c, _ = publish(tmp, mock, rev6, ("Linux", "X64"), good)
+    mock.upload_422.discard(n6 + ".sha256")
+    check("tc.publish.checksum_422_without_asset_fails", p5c.returncode == 1 and f"{n6}.sha256 is not published as uploaded" in p5c.stdout
+          and "publish done" not in p5c.stdout, p5c.stdout + p5c.stderr)
+
+    # P5d. `run` uploads only a package the fetch would accept as this commit's for this platform:
+    # it checks the package it just built with the fetch's own identity rule before any upload.
+    # Each case its own commit, so one case's upload can never mask another's.
+    for label, rev7, data in (("none", "b7" * 20, good), ("other_commit", "ba" * 20, relabel(good, "b8" * 20)),
+                              ("other_platform", "bb" * 20, relabel(good, "bb" * 20, "linux-arm64")),
+                              ("other_target", "bc" * 20, relabel(good, "bc" * 20, target="arm64"))):
+        n_w = len(mock.writes(0))
+        pm, _ = publish(tmp, mock, rev7, ("Linux", "X64"), data, label=False)
+        check(f"tc.run.identity_{label}_refused", pm.returncode == 1 and "would be refused by setup-pion's fetch" in pm.stdout
+              and "publish done" not in pm.stdout and len(mock.writes(0)) == n_w, pm.stdout + pm.stderr)
+    # P5g. The executing check of its own package runs under the publisher's watchdog: a hung
+    # compiler in the package it just built is killed with its tree at the deadline.
+    revh = "bf" * 20
+    piddir = tempfile.mkdtemp(dir=tmp, prefix="hang-selftest-")
+    t0 = time.time()
+    ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", "4"],
+                    extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
+    dt = time.time() - t0
+    pid_file = os.path.join(piddir, "hang.pid")
+    pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
+    check("tc.run.watchdog_stops_hung_selftest", ph.returncode == 1 and "stopped by the watchdog" in ph.stdout and pid is not None and dt < 4 + BACKSTOP_S,
+          (round(dt, 1), pid, ph.stdout[-300:], ph.stderr[-300:]))
+    check("tc.run.watchdog_killed_selftest_tree", pid is None or gone_within(pid), f"self-test stand-in pid {pid} survived the watchdog")
+
+    # P5f. The publisher reads published assets with the fetch's bounded download: a `.sha256`
+    # with the right line padded past TOOLCHAIN_SHA_MAX is a failure, never "done".
+    rev9 = "be" * 20
+    n9 = f"pion-{rev9}-linux-x86_64.tar.gz"
+    mock.add_asset(mock.rel(rev9), n9, relabel(good, rev9))
+    mock.add_asset(mock.rel(rev9), n9 + ".sha256", sha_line(relabel(good, rev9), n9)[:-1] + b" " * 5000 + b"\n")
+    pz, _ = publish(tmp, mock, rev9, ("Linux", "X64"), good)
+    check("tc.publish.oversized_checksum_fails", pz.returncode == 1 and "toolchain publish failed" in pz.stdout
+          and (f"(> {4096})" in pz.stdout or f"exceeds {4096} bytes" in pz.stdout)
+          and "publish done" not in pz.stdout, pz.stdout + pz.stderr)
+
+    # P5h. An archive already published whose checksum is missing gets one only if the static tier
+    # accepts it, required files included (what the fetch would refuse as "missing ...").
+    for i, gone in enumerate(("bin/pionc", "bin/qbe", "lib/libpionrt.a")):
+        revm = ("%d7" % i) * 20  # shards 0-2: untouched by the pruning checks below
+        nm = f"pion-{revm}-linux-x86_64.tar.gz"
+        mock.add_asset(mock.rel(revm), nm, relabel(good, revm, skip=(gone,)))
+        pm2, _ = publish(tmp, mock, revm, ("Linux", "X64"), good)
+        check(f"tc.publish.published_missing_{gone.split('/')[-1]}_refused", pm2.returncode == 1 and f"missing {gone}" in pm2.stdout
+              and "publish done" not in pm2.stdout and mock.asset(nm + ".sha256") is None, pm2.stdout + pm2.stderr)
+
+    # P5e. What is already published is checked too: an archive there whose checksum is missing
+    # but which is not this commit's package (another run's bad upload) is a failure, never "done".
+    rev8 = "b9" * 20
+    mock.add_asset(mock.rel(rev8), f"pion-{rev8}-linux-x86_64.tar.gz", good)
+    pv, _ = publish(tmp, mock, rev8, ("Linux", "X64"), good)
+    check("tc.publish.published_identity_checked", pv.returncode == 1 and "would be refused by setup-pion's fetch" in pv.stdout
+          and "publish done" not in pv.stdout, pv.stdout + pv.stderr)
+
+    # P6. Pruning keeps each (shard, platform)'s newest commits only, `.sha256` before the archive;
+    # other shards and platforms are untouched. Shard c holds x64 cd.., ce.., cf.. (oldest first).
+    def shard_revs(tag, plat):
+        names = mock.releases.get(tag, {}).get("assets", {})
+        return sorted({n.split("-")[1] for n in names if n.endswith((f"{plat}.tar.gz", f"{plat}.tar.gz.sha256"))})
+
+    arm_rev = "c2" * 20
+    pa, _ = publish(tmp, mock, arm_rev, ("Linux", "ARM64"), good)
+    check("tc.prune.arm_publish", pa.returncode == 0, pa.stdout + pa.stderr)
+    newest_c = "c1" * 20
+    n_del = len(mock.deleted)
+    pp, _ = publish(tmp, mock, newest_c, ("Linux", "X64"), good, keep=2)
+    check("tc.prune.rc", pp.returncode == 0 and "pruned 4 assets" in pp.stdout, pp.stdout + pp.stderr)
+    check("tc.prune.keeps_newest_in_shard", shard_revs("ci-toolchains-c", "linux-x86_64") == sorted([rev3, newest_c]), shard_revs("ci-toolchains-c", "linux-x86_64"))
+    gone = mock.deleted[n_del:]
+    check("tc.prune.sha256_first", len(gone) == 4 and gone[0].endswith(".sha256") and not gone[1].endswith(".sha256")
+          and gone[2].endswith(".sha256"), gone)
+    check("tc.prune.other_platform_kept", shard_revs("ci-toolchains-c", "linux-arm64") == [arm_rev], shard_revs("ci-toolchains-c", "linux-arm64"))
+    check("tc.prune.other_shards_kept", shard_revs("ci-toolchains-a", "linux-x86_64") == [rev] and shard_revs("ci-toolchains-d", "linux-x86_64") == [rev4],
+          (shard_revs("ci-toolchains-a", "linux-x86_64"), shard_revs("ci-toolchains-d", "linux-x86_64")))
+
+    # P7. The contract is "never replaced while it exists": a pruned commit whose CI is re-run is
+    # published again (here with other bytes and their own checksum). The commit being published
+    # is never pruned by its own run, even when another commit's first asset looks newer.
+    old_c = "cd" * 20
+    po, _ = publish(tmp, mock, old_c, ("Linux", "X64"), other, keep=3)
+    o_c = relabel(other, old_c)
+    check("tc.prune.republish_after_prune", po.returncode == 0 and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz") == o_c
+          and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz.sha256") == sha_line(o_c, f"pion-{old_c}-linux-x86_64.tar.gz"), po.stdout + po.stderr)
+    future = "c4" * 20
+    mock.add_asset(mock.rel(future), f"pion-{future}-linux-x86_64.tar.gz", good, created=time.time() + 100)
+    own = "c5" * 20
+    pk, _ = publish(tmp, mock, own, ("Linux", "X64"), good, keep=1)
+    check("tc.prune.own_rev_kept", pk.returncode == 0 and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], (shard_revs("ci-toolchains-c", "linux-x86_64"), pk.stdout))
+    newest = "f1" * 20
+    pf, _ = publish(tmp, mock, newest, ("Linux", "X64"), good, keep=1)
+    check("tc.prune.shard_f", pf.returncode == 0 and "pruned 0 assets" in pf.stdout and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], pf.stdout)
+
+    check("tc.token.only_api_requests", all(not auth for _, p, auth in mock.requests if p.startswith("/releases/download/")), "auth on download")
+
+    # P11. The token only over HTTPS (plain HTTP only to loopback); a broken HTTP answer is a
+    # clean failure with the warning, not a traceback.
+    ct = load_module(PUBLISHER, "ci_toolchain")
+    for url in ("http://api.example.invalid/x", "https://evil.example.invalid/x"):
+        try:
+            ct.GitHub("http://api.example.invalid" if url.startswith("http:") else "https://api.example.invalid", "o/r", "t").request("GET", url)
+            refused = False
+        except ct.Fail as e:
+            refused = "refusing to send the token" in str(e)
+        check(f"tc.token.refused.{url.split(':')[0]}", refused, url)
+    try:
+        ct.public_get("http://198.51.100.1/x", 5, 4096)
+        refused = False
+    except ct.Fail as e:
+        refused = "HTTPS only" in str(e)
+    check("tc.publisher.public_read_https_only", refused, "public_get over plain HTTP")
+    # The publisher's anonymous reads are bounded like the fetch's (setup-pion-ci.py http_get).
+    try:
+        ct.public_get(mock.asset(f"pion-{rev}-linux-x86_64.tar.gz")["browser_download_url"], 10, 100)
+        bounded, _why = False, "no error"
+    except ct.Fail as e:
+        bounded, _why = ("(> 100)" in str(e) or "exceeds 100 bytes" in str(e)), str(e)
+    check("tc.publisher.public_read_bounded", bounded, "public_get read past max_bytes: " + _why)
+    mock.api_garbage = True
+    pg, _ = publish(tmp, mock, "c6" * 20, ("Linux", "X64"), good)
+    mock.api_garbage = False
+    check("tc.publish.bad_http_answer_is_clean", pg.returncode == 1 and "toolchain publish failed" in pg.stdout and "Traceback" not in pg.stderr,
+          (pg.stdout[-300:], pg.stderr[-300:]))
+
+
+def hung_build_test(tmp, _shared_mock, deadline_s=6):
+    def hung_build():
+        # Its own mock and checkout: `run` builds the checked-out HEAD.
+        mock = MockGitHub()
+        publisher, _ = pub_repo(os.path.join(tmp, "hb"))
+        # A hung `--release` build: the watchdog kills its whole process tree (Windows: taskkill /T /F).
+        hang_dir = os.path.join(tmp, "hang-build")
+        os.makedirs(os.path.join(hang_dir, "bin"), exist_ok=True)
+        hang_pionc = write_fake_pionc(os.path.join(hang_dir, "bin", "pionc" + EXE), mode="hang")
+        for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
+            write(os.path.join(hang_dir, "out", need))
+        t0 = time.time()
+        hb = subprocess.run([PY, publisher, "run", "--pionc", hang_pionc, "--out-dir", os.path.join(hang_dir, "out"),
+                             "--repo", "o/r", "--api", mock.url + "/api", "--deadline-s", str(deadline_s)],
+                            env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
+                            capture_output=True, text=True, timeout=60)
+        dt = time.time() - t0
+        pid_file = os.path.join(hang_dir, "hang.pid")
+        pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
+        check("tc.run.watchdog_stops_hung_build", hb.returncode == 1 and "stopped by the watchdog" in hb.stdout and dt < deadline_s + BACKSTOP_S,
+              (round(dt, 1), hb.stdout[-400:], hb.stderr[-400:]))
+        check("tc.run.watchdog_build_started", pid is not None, (pid_file, hb.stdout[-300:]))
+        check("tc.run.watchdog_killed_tree", pid is None or gone_within(pid), f"build stand-in pid {pid} survived the watchdog")
+        mock.close()
+
+    return hung_build
+
+
+def publisher_run_tests(tmp, mock):
+    """`ci-toolchain.py run`: the gate, the token kept from children, the time budget."""
+    good = toolchain_tarball("pion-0.1.0-gx-linux-x86_64")
+    if WIN_SUBSET:
+        return parallel(hung_build_test(tmp, mock, deadline_s=6))
+    PUBLISHER, head = pub_repo(tmp)  # a checkout whose HEAD the tests know
+    # P8. The token goes only to the API / upload host, never across a redirect, never to children.
+    e = publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time())))
+    probe = os.path.join(tmp, "env-probe")
+    os.makedirs(probe, exist_ok=True)
+    os.makedirs(os.path.join(probe, "bin"), exist_ok=True)
+    fake_pionc = write_fake_pionc(os.path.join(probe, "bin", "pionc" + EXE), mode="envdump")
+    for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
+        write(os.path.join(probe, "out", need))
+    n0 = len(mock.requests)
+    pe = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"),
+                         "--repo", "o/r", "--api", mock.url + "/api"],
+                        env=e, capture_output=True, text=True, timeout=60)
+    child = open(os.path.join(probe, "child-env.json")).read() if os.path.exists(os.path.join(probe, "child-env.json")) else ""
+    check("tc.token.not_in_child_env", child and "test-token" not in child and "GH_TOKEN" not in child, (child[:200], pe.stdout[-500:]))
+    check("tc.run.build_failure_soft", pe.returncode == 1 and "pionc --release build: exit 1" in pe.stdout and not mock.writes(n0), pe.stdout + pe.stderr)
+
+    # P9. Only a push to main publishes, decided before any request: PR, workflow_dispatch (even on
+    # main), another branch, PION_TOOLCHAIN_PUBLISH=off -> no API call at all; and there is no flag
+    # that overrides it (`--force` is not an option).
+    rf = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--force", "--repo", "o/r", "--api", mock.url + "/api"],
+                        env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), capture_output=True, text=True, timeout=30)
+    check("tc.run.no_force_flag", rf.returncode == 2 and "unrecognized arguments: --force" in rf.stderr, rf.stdout + rf.stderr)
+    for label, extra in (("pr", {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}),
+                         ("dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}),
+                         ("no_event", {}),
+                         ("branch", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev"}),
+                         ("off", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "PION_TOOLCHAIN_PUBLISH": "off"})):
+        n0 = len(mock.requests)
+        r = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--rev", "e2" * 20, "--repo", "o/r", "--api", mock.url + "/api"],
+                           env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=30)
+        check(f"tc.run.gate_{label}", r.returncode == 0 and "not publishing:" in r.stdout and len(mock.requests) == n0, (r.stdout, mock.requests[n0:]))
+
+    # P9b. `run` builds only the checked-out HEAD: --rev or GITHUB_SHA naming another commit fails
+    # before anything is built or packaged (no archive, no request), dry run or not.
+    other = ("0" if head[0] != "0" else "1") * 40
+    for label, args, extra in (("rev", ["run", "--dry-run", "--rev", other], {}), ("github_sha", ["run", "--dry-run"], {"GITHUB_SHA": other}),
+                               ("run_rev", ["run", "--rev", other, "--repo", "o/r", "--api", mock.url + "/api"],
+                                {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})):
+        dist = tempfile.mkdtemp(dir=tmp, prefix="dist-rev-")
+        n0 = len(mock.requests)
+        r = subprocess.run([PY, PUBLISHER, *args, "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", dist],
+                           env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=60)
+        check(f"tc.run.head_only_{label}", r.returncode == 1 and f"{other} is not the checked-out commit {head}" in r.stdout
+              and os.listdir(dist) == [] and len(mock.requests) == n0, r.stdout + r.stderr)
+
+    # P10. Budget: never started late; a stalled upload is cut by the watchdog at the deadline.
+    late = subprocess.run([PY, PUBLISHER, "run", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)),
+                          capture_output=True, text=True, timeout=30)
+    check("tc.run.late_skip", late.returncode == 1 and "toolchain publish skipped" in late.stdout, late.stdout + late.stderr)
+    def stalled_upload():
+        rev6 = head  # `run` builds and names only the checked-out commit
+        n6 = f"pion-{rev6}-linux-x86_64.tar.gz"
+        mock.add_asset(mock.rel(rev6), n6, relabel(good, rev6))  # archive there, checksum missing: nothing to build
+        mock.upload_stall.add(n6 + ".sha256")
+        t0 = time.time()
+        st = subprocess.run([PY, PUBLISHER, "run", "--pionc", "/nonexistent/pionc", "--rev", rev6, "--repo", "o/r", "--api", mock.url + "/api",
+                             "--deadline-s", "2"], env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
+                                                                     JOB_START_EPOCH=str(int(time.time()))),
+                            capture_output=True, text=True, timeout=60)
+        dt = time.time() - t0
+        check("tc.run.watchdog_stops_stalled_upload", st.returncode == 1 and "stopped by the watchdog" in st.stdout and dt < 2 + BACKSTOP_S,
+              (round(dt, 1), st.stdout[-300:], st.stderr[-300:]))
+        mock.upload_stall.clear()
+
+    hung_build = hung_build_test(tmp, mock)
+
+    def injected():
+        if os.environ.get("SETUP_PION_TEST_INJECT") == "subthread":  # reverse check: must turn the run red
+            raise subprocess.TimeoutExpired("injected", 1)
+
+    parallel(stalled_upload, hung_build, injected)
+
+
+def fetch_tests(tmp, mock):
+    """setup-pion `mode: fetch` on this host's own platform (Windows: zip + a real pionc.exe)."""
+    def an(r):
+        return f"pion-{r}-{HOST_PLAT}{HOST_EXT}"
+
+    def serve(r, data, published=False):
+        """Make `data` the asset of `r`: published in its shard release (downloads 302 to the
+        object store) or served directly."""
+        if published:
+            mock.add_asset(mock.rel(r), an(r), data)
+            mock.add_asset(mock.rel(r), an(r) + ".sha256", sha_line(data, an(r)))
+        else:
+            mock.extra[("ci-toolchains-" + r[0], an(r))] = data
+            mock.extra[("ci-toolchains-" + r[0], an(r) + ".sha256")] = sha_line(data, an(r))
+
+    def tree(d):
+        return sorted(os.path.relpath(os.path.join(dp, n), d) for dp, ds, ns in os.walk(d) for n in ns + ds) if os.path.isdir(d) else None
+
+    slow = 2 if WIN else 1  # process start-up and loopback connects are slower on Windows runners
+    runner_temp = os.path.join(tmp, "runner_temp_shared")
+    os.makedirs(runner_temp, exist_ok=True)
+
+    def leftovers():
+        return [n for n in os.listdir(runner_temp) if n.startswith(("pion-toolchain-", ".pion-fetch-"))]
+
+    def miss(label, inputs, want_reason, want_warning=None, max_s=None, **e):
+        d = inputs.pop("_dir", None)
+        if d is None and "toolchain-dir" not in inputs:
+            d = os.path.join(tmp, f"case-miss-{label}", "tc")
+        inputs = dict({"pion-rev": newest}, **inputs)
+        if d:
+            inputs["toolchain-dir"] = d
+        before = tree(d) if d else None
+        t0 = time.time()
+        r = fetch(tmp, inputs, _URL=e.pop("_URL", mock.url), **e)
+        dt = time.time() - t0
+        check(f"tc.miss.{label}.rc", r.proc.returncode == 0, r.log)
+        check(f"tc.miss.{label}.hit_false", r.out.get("toolchain-hit") == "false" and r.out.get("pionc") == "" and r.out.get("toolchain-source") == "none", r.out)
+        check(f"tc.miss.{label}.reason", want_reason in r.out.get("miss-reason", ""), r.out.get("miss-reason"))
+        if d:
+            check(f"tc.miss.{label}.dir_untouched", tree(d) == before, (before, tree(d)))
+        check(f"tc.miss.{label}.no_path", not os.path.exists(r.gpath) or not open(r.gpath).read().strip(), "GITHUB_PATH written")
+        if want_warning:
+            check(f"tc.miss.{label}.warning", want_warning in r.log, r.log)
+        if max_s:
+            check(f"tc.miss.{label}.bounded", dt < max_s * slow + BACKSTOP_S, f"{dt:.1f}s")
+        return r
+
+    rev = "9a" * 20
+    try:
+        good = commit_pkg(rev)
+    except RuntimeError as e:
+        check("tc.fetch.stand_in_pionc", False, str(e))
+        return
+    newest = "f5" * 20
+    serve(rev, good, published=True)
+
+    # Misses with a server behind them: independent (one asset each), so they run side by side.
+    def rv(label):
+        return hashlib.sha1(label.encode()).hexdigest()
+
+    for label, fault in (("checksum", None), ("truncated", "truncate"), ("timeout", "stall"), ("trickle", "trickle"), ("http500", "500")):
+        serve(rv(label), good)
+        if fault:
+            mock.faults[an(rv(label))] = fault
+    mock.extra[("ci-toolchains-" + rv("checksum")[0], an(rv("checksum")) + ".sha256")] = sha_line(b"tampered", an(rv("checksum")))
+    for label, kw in (("unsafe_traversal", {"extra": [(f"pion-0.1.0-g{rv('unsafe_traversal')[:12]}-{HOST_PLAT}/../../evil", b"x", 0o644)]}),
+                      ("missing_runtime", {"skip": ("lib/libpionrt.a",)}), ("bad_candidate", {"mode": "fail-run"}),
+                      ("hang", {"mode": "hang"}), ("orphan", {"mode": "orphan"})):
+        serve(rv(label), commit_pkg(rv(label), **kw))
+    dead = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    dead_port = dead.server_address[1]
+    dead.server_close()
+    empty = os.path.join(tmp, "case-empty-bad", "tc")
+    os.makedirs(empty)
+    piddir = os.path.join(tmp, "pids")
+    os.makedirs(piddir, exist_ok=True)
+    W = "::warning title=setup-pion: no prebuilt toolchain::"
+    # Long enough for the stand-in to start (and write its pid) on a loaded runner: the Windows
+    # E2E job runs this next to a dozen compiler-heavy background steps on 4 vCPUs.
+    HANG_ST = "5" if WIN else "3"
+    # Hung self-tests ("hang"; "orphan": the stand-in exits at once while its child keeps the output
+    # pipe open and sleeps) really start, are killed with their whole tree (POSIX: the process group;
+    # Windows: the job object), and say "timed out".
+    cases = [
+        ("404", {"pion-rev": "9" * 40}, "HTTP 404", "::notice title=setup-pion: no prebuilt toolchain::", None, {}),
+        ("checksum", {"pion-rev": rv("checksum")}, "checksum mismatch", "::warning title=setup-pion: toolchain checksum mismatch::", None, {}),
+        ("truncated", {"pion-rev": rv("truncated")}, "connection closed after", W, None, {}),
+        ("timeout", {"pion-rev": rv("timeout"), "fetch-timeout-s": "1"}, "", W, 6, {}),
+        ("trickle", {"pion-rev": rv("trickle"), "fetch-timeout-s": "1", "self-test-timeout-s": "1"}, "", W, 6, {}),
+        ("http500", {"pion-rev": rv("http500")}, "HTTP 500", "::warning", None, {}),
+        ("refused", {}, "network error", "::warning", None, {"_URL": f"http://127.0.0.1:{dead_port}"}),
+        ("unsafe_traversal", {"pion-rev": rv("unsafe_traversal")}, "archive", "::warning", None, {}),
+        ("missing_runtime", {"pion-rev": rv("missing_runtime")}, "missing lib/libpionrt.a", "::warning", None, {}),
+        # A candidate failing its self-test: nothing installed (an empty given directory stays empty).
+        ("bad_candidate_empty_dir", {"pion-rev": rv("bad_candidate"), "_dir": empty}, "self-test `run` exited 1", "::warning", None, {}),
+        ("bad_candidate_fresh_dir", {"pion-rev": rv("bad_candidate")}, "self-test `run` exited 1", "::warning", None, {}),
+        ("hang_selftest", {"pion-rev": rv("hang"), "fetch-timeout-s": "5", "self-test-timeout-s": HANG_ST}, "timed out", "::warning", int(HANG_ST) + 6,
+         {"SETUP_PION_TEST_PIDDIR": piddir}),
+        ("orphan_selftest", {"pion-rev": rv("orphan"), "fetch-timeout-s": "5", "self-test-timeout-s": HANG_ST}, "timed out", "::warning", int(HANG_ST) + 6,
+         {"SETUP_PION_TEST_PIDDIR": piddir}),
+    ]
+    def case_fn(label, inputs, reason, warning, max_s, e):
+        def f():
+            miss(label, inputs, reason, warning, max_s, **e)
+        f.__name__ = f"tc.miss.{label}"
+        return f
+
+    def version_only():
+        fv = fetch(tmp, {"pion-rev": rv("bad_candidate"), "toolchain-dir": os.path.join(tmp, "case-version-only", "tc"), "self-test": "version"},
+                   _URL=mock.url)
+        check("tc.selftest_version_only_hit", fv.out.get("toolchain-hit") == "true", fv.log)
+
+    if WIN_SUBSET:
+        cases = [c for c in cases if c[0] in ("hang_selftest", "orphan_selftest")]
+    parallel(*(case_fn(*c) for c in cases), *(() if WIN_SUBSET else (version_only,)), width=8)
+    for mode in ("hang", "orphan"):
+        pid_file = os.path.join(piddir, mode + ".pid")
+        pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
+        check(f"tc.miss.{mode}_selftest.stand_in_started", pid is not None, os.listdir(piddir))
+        check(f"tc.miss.{mode}_selftest.tree_killed", pid is not None and gone_within(pid), f"{mode}: pid {pid} still running")
+
+    def no_request_misses():
+        # Before any request: nothing that names `newest` (never served) reaches the server.
+        miss("platform", {"platform": "plan9-mips"}, "no prebuilt toolchain for platform `plan9-mips`")
+        miss("platform_runner", {}, "no prebuilt toolchain for platform `darwin-x86_64`", RUNNER_OS="macOS", RUNNER_ARCH="X64")
+        miss("bad_rev", {"pion-rev": "main"}, "not a full 40-hex commit SHA")
+        miss("short_rev", {"pion-rev": newest[:12]}, "not a full 40-hex commit SHA")
+        miss("no_rev", {"pion-rev": ""}, "no pion-rev")
+        miss("bad_timeout", {"fetch-timeout-s": "soon"}, "must be integers")
+        # Anything already in toolchain-dir (a toolchain of any rev, the caller's files): never used,
+        # replaced or deleted, and no download is even tried.
+        for label, content in (("other_toolchain", "bin/pionc" + EXE), ("any_file", "notes.txt")):
+            d = os.path.join(tmp, f"tc-nonempty-{label}")
+            write(os.path.join(d, content), b"not this fetch's")
+            miss(f"nonempty_{label}", {"_dir": d}, "must not exist or be empty")
+        check("tc.miss.no_network_for_invalid_input", not [r for r in mock.requests if newest in r[1] or "main" in r[1]],
+              [r for r in mock.requests if newest in r[1]])
+
+    def hit_then_no_reuse():
+        # Hit: checksum verified (through the redirect), unpacked and self-tested in private staging in
+        # an empty environment, moved into place with one rename; bin/ on PATH; an upper-case PION_REV
+        # names the same asset. Then the same directory again: non-empty, a miss without a request.
+        tdir = os.path.join(tmp, "case-hit", "tc")
+        f1 = fetch(tmp, {"pion-rev": rev.upper(), "toolchain-dir": tdir}, _URL=mock.url,
+                   PION_QBE="/nonexistent/qbe", PION_RT_LIB="/nonexistent/libpionrt.a")
+        o = f1.out
+        pionc = os.path.join(tdir, "bin", "pionc" + EXE)
+        check("tc.fetch.rc", f1.proc.returncode == 0, f1.log)
+        check("tc.fetch.hit", o.get("toolchain-hit") == "true" and o.get("toolchain-source") == "download", (o.get("miss-reason"), f1.log[-1500:]))
+        check("tc.fetch.pionc", o.get("pionc") == pionc and os.path.isfile(pionc), o)
+        check("tc.fetch.url", o.get("toolchain-url") == f"{mock.url}/releases/download/ci-toolchains-9/{an(rev)}", o)
+        check("tc.fetch.path", open(f1.gpath).read().strip() == os.path.join(tdir, "bin") if os.path.exists(f1.gpath) else False, "GITHUB_PATH")
+        calls = read_lines(os.path.join(tdir, "calls.log"))
+        check("tc.fetch.selftest_ran", [c.split("|")[0] for c in calls] == ["--version --json", "init hello", "run"], calls)
+        check("tc.fetch.selftest_zero_env", calls and all("|qbe=|rt=|cas=" in c and os.path.normcase(c.split("|cas=")[1]).startswith(os.path.normcase(tempfile.gettempdir())) for c in calls), calls)
+        again = fetch(tmp, {"pion-rev": rev, "toolchain-dir": tdir}, _URL=mock.url)
+        check("tc.fetch.no_reuse", again.out.get("toolchain-hit") == "false" and "must not exist or be empty" in again.out.get("miss-reason", ""), again.out)
+
+    def default_dirs():
+        # Without toolchain-dir: a new directory under RUNNER_TEMP on every call; none left after a miss.
+        d1 = fetch(tmp, {"pion-rev": rev}, _URL=mock.url, RUNNER_TEMP=runner_temp).out.get("toolchain-dir", "")
+        d2 = fetch(tmp, {"pion-rev": rev}, _URL=mock.url, RUNNER_TEMP=runner_temp).out.get("toolchain-dir", "")
+        check("tc.fetch.default_dir_fresh", d1 and d2 and d1 != d2 and all(os.path.dirname(x) == runner_temp and os.path.isfile(os.path.join(x, "bin", "pionc" + EXE)) for x in (d1, d2)), (d1, d2))
+        before = set(leftovers())
+        fetch(tmp, {"pion-rev": "9" * 40}, _URL=mock.url, RUNNER_TEMP=runner_temp)
+        check("tc.fetch.default_dir_removed_on_miss", set(leftovers()) == before, sorted(set(leftovers()) - before))
+
+    def empty_dir_filled():
+        empty_ok = os.path.join(tmp, "case-empty-ok", "tc")
+        os.makedirs(empty_ok)
+        fe = fetch(tmp, {"pion-rev": rev, "toolchain-dir": empty_ok}, _URL=mock.url)
+        check("tc.fetch.empty_dir_filled", fe.out.get("toolchain-hit") == "true" and os.path.isfile(os.path.join(empty_ok, "bin", "pionc" + EXE)), fe.log)
+
+    def tags():
+        # Tags are not taken (not even one like v0.1.0-g47e63e6e579a whose package directory would
+        # look like a commit's): a miss before any request, even with a tagged release served.
+        n0 = len(mock.requests)
+        for tag in ("v0.1.0", "v0.1.0-g47e63e6e579a"):
+            tn = f"pion-{tag[1:]}-{HOST_PLAT}{HOST_EXT}"
+            served = commit_pkg("47e63e6e579a" + "0" * 28)
+            mock.extra[(tag, tn)] = served
+            mock.extra[(tag, tn + ".sha256")] = sha_line(served, tn)
+            miss(f"tag_{tag}", {"pion-rev": tag}, "not a full 40-hex commit SHA")
+        check("tc.miss.tag_no_request", not [r for r in mock.requests[n0:] if "/v0.1.0" in r[1]], mock.requests[n0:])
+
+    def identity():
+        # A valid package of another commit or platform under the requested URL, with a matching
+        # .sha256 (a misnamed upload, a misconfigured mirror): a miss with a warning, never a hit.
+        other_plat = "linux-arm64" if HOST_PLAT != "linux-arm64" else "linux-x86_64"
+        other_rev = "0e" * 20
+        bad = {
+            "other_commit": (commit_pkg(other_rev), "wrong package: it holds 'pion-0.1.0-g0e0e0e0e0e0e-"),
+            "other_commit_dir_only": (commit_pkg(rv("other_commit_dir_only"), top_rev=other_rev), "wrong package: it holds"),
+            "other_platform_dir": (commit_pkg(rv("other_platform_dir"), top_plat=other_plat), "wrong package: it holds"),
+            "no_manifest": (commit_pkg(rv("no_manifest"), manifest=None), "wrong package: it has no pion-package.json"),
+            "manifest_other_commit": (commit_pkg(rv("manifest_other_commit"), manifest={"commit": other_rev, "platform": HOST_PLAT}),
+                                      "pion-package.json names commit '0e0e"),
+            "manifest_other_platform": (commit_pkg(rv("manifest_other_platform"), manifest={"commit": rv("manifest_other_platform"), "platform": other_plat}),
+                                        f"platform '{other_plat}'"),
+            "manifest_not_json": (commit_pkg(rv("manifest_not_json"), manifest="nope"), "pion-package.json"),
+            # Name and manifest right, but the compiler is for another target (the x86_64 build
+            # packaged as arm64, say): the self-test's `target` check refuses it.
+            "other_target": (commit_pkg(rv("other_target"), target="rv64"), "wrong package: pionc reports target 'rv64', not"),
+            # The three versions must agree: directory X.Y.Z-g<sha12>, manifest, compiler X.Y.Z.
+            "manifest_other_version": (commit_pkg(rv("manifest_other_version"), manifest={"commit": rv("manifest_other_version"), "platform": HOST_PLAT,
+                                                                                        "version": "0.9.0-g" + rv("manifest_other_version")[:12]}),
+                                       "version '0.9.0-g"),
+            "compiler_other_version": (commit_pkg(rv("compiler_other_version"), version="0.2.0"), "wrong package: pionc reports version '0.2.0', not the package's 0.1.0"),
+            "manifest_oversize": (commit_pkg(rv("manifest_oversize"), manifest=json.dumps({"commit": rv("manifest_oversize"), "platform": HOST_PLAT,
+                                                                                         "version": "0.1.0-g" + rv("manifest_oversize")[:12]}).encode() + b" " * 4096),
+                                  "over 4096 bytes"),
+        }
+        fns = []
+        if WIN_SUBSET:
+            bad = {k: v for k, v in bad.items() if k == "manifest_other_platform"}
+        else:
+            # Downloads over HTTPS only (plain HTTP only to loopback), first URL and every hop:
+            # a non-loopback http repo URL is refused before connecting; a redirect to plain HTTP
+            # (an HTTPS -> HTTP downgrade in production) is refused at that hop.
+            fns.append(lambda: miss("http_first_hop", {"pion-rev": rev}, "downloads use HTTPS only", "::warning", _URL="http://198.51.100.1/o/r"))
+            serve(rv("redirect_http"), good)
+            mock.faults[an(rv("redirect_http")) + ".sha256"] = "redirect_http"
+            fns.append(lambda: miss("redirect_downgrade", {"pion-rev": rv("redirect_http")}, "downloads use HTTPS only", "::warning"))
+        for label, (data, want) in bad.items():
+            r_ = rv(label)
+            serve(r_, data)
+
+            def f(label=label, r_=r_, want=want):
+                miss(f"identity_{label}", {"pion-rev": r_}, want, "::warning")
+            f.__name__ = f"tc.identity.{label}"
+            fns.append(f)
+        parallel(*fns, width=4)
+
+    if WIN_SUBSET:
+        parallel(hit_then_no_reuse, identity)
+    else:
+        parallel(no_request_misses, hit_then_no_reuse, default_dirs, empty_dir_filled, tags, identity)
+    # Every fetch case has its own parent directory (case-*), where its staging directory lives:
+    # a leftover names the case that left it.
+    left = sorted(os.path.relpath(os.path.join(dp, n), tmp) for dp, dns, _ in os.walk(tmp) for n in dns if n.startswith(".pion-fetch-"))
+    check("tc.fetch.no_staging_left", left == [], left)
+
+
+def status_tests(tmp, mock):
+    """`setup-pion-ci.py status`: complete = a well-formed checksum file and the archive answering,
+    on all five platforms; anonymous, bounded, never fails."""
+    def status(*args):
+        return subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--json", *args],
+                              capture_output=True, text=True, timeout=60)
+
+    plats = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-arm64", "windows-x86_64")
+
+    def name(r, p):
+        return f"pion-{r}-{p}{'.zip' if p.startswith('windows') else '.tar.gz'}"
+
+    full, sidecars_only, partial, malformed = "b0" * 20, "b3" * 20, "b1" * 20, "b4" * 20
+    for p in plats:
+        data = b"archive " + p.encode()
+        mock.add_asset(mock.rel(full), name(full, p), data)  # published: GET and HEAD go through the 302
+        mock.add_asset(mock.rel(full), name(full, p) + ".sha256", sha_line(data, name(full, p)))
+        mock.extra[("ci-toolchains-b", name(sidecars_only, p) + ".sha256")] = sha_line(data, name(sidecars_only, p))
+        mock.extra[("ci-toolchains-b", name(malformed, p))] = data
+        mock.extra[("ci-toolchains-b", name(malformed, p) + ".sha256")] = b"x"
+    mock.extra[("ci-toolchains-b", name(partial, "linux-x86_64"))] = b"a"
+    mock.extra[("ci-toolchains-b", name(partial, "linux-x86_64") + ".sha256")] = sha_line(b"a", name(partial, "linux-x86_64"))
+    n_req = len(mock.requests)
+    r = status("--rev", partial.upper())
+    doc = json.loads(r.stdout or "{}")
+    row = (doc.get("rows") or [{}])[0]
+    check("tc.status.rev", r.returncode == 0 and doc.get("ok") and row.get("platforms", {}).get("linux-x86_64") is True
+          and row["platforms"]["darwin-arm64"] is False and row.get("complete") is False, r.stdout + r.stderr)
+    check("tc.status.anonymous", all(not auth for _, _, auth in mock.requests[n_req:]), mock.requests[n_req:])
+    check("tc.status.archive_probed_not_downloaded", any(m_ == "HEAD" for m_, _, _ in mock.requests[n_req:]), mock.requests[n_req:])
+    mock.commits = [partial, sidecars_only, malformed, full, "b2" * 20]
+    r = status()
+    doc = json.loads(r.stdout or "{}")
+    rows = {x["rev"]: x for x in doc.get("rows", [])}
+    check("tc.status.newest_complete", r.returncode == 0 and doc.get("complete") == [full] and len(rows) == 5, r.stdout + r.stderr)
+    check("tc.status.sidecar_without_archive_not_complete", rows.get(sidecars_only, {}).get("complete") is False, rows.get(sidecars_only))
+    check("tc.status.malformed_sidecar_not_complete", rows.get(malformed, {}).get("complete") is False, rows.get(malformed))
+    # The probes of published archives follow the 302 with HEAD (Python < 3.13 would turn it into
+    # a GET of the whole archive): the object store saw no GET from status.
+    names = {str(a["id"]): n for rel in mock.releases.values() for n, a in rel["assets"].items()}
+    probes = [(m_, names.get(aid, aid)) for m_, aid in mock.storage.methods if not names.get(aid, "").endswith(".sha256")]
+    check("tc.status.head_kept_across_redirect", probes and all(m_ == "HEAD" for m_, _ in probes), probes)
+    # A broken HTTP answer to the archive probe is `unknown`, never a crash (status never fails);
+    # one platform failing to answer while the other four are known missing is `false`, not unknown.
+    garbled, one_error = "b5" * 20, "b6" * 20
+    for p in plats:
+        data = b"archive " + p.encode()
+        mock.extra[("ci-toolchains-b", name(garbled, p))] = data
+        mock.extra[("ci-toolchains-b", name(garbled, p) + ".sha256")] = sha_line(data, name(garbled, p))
+        mock.faults[name(garbled, p)] = "garbage"
+    mock.extra[("ci-toolchains-b", name(one_error, "linux-x86_64") + ".sha256")] = b"x"
+    mock.faults[name(one_error, "linux-x86_64") + ".sha256"] = "500"
+    rg = status("--rev", garbled)
+    dg_ = json.loads(rg.stdout or "{}")
+    rowg = (dg_.get("rows") or [{}])[0]
+    check("tc.status.bad_http_answer_unknown", rg.returncode == 0 and "Traceback" not in rg.stderr and rowg.get("complete") is None
+          and all(v is None for v in rowg.get("platforms", {}).values()), rg.stdout + rg.stderr[-600:])
+    # The HEAD probe of the archive obeys the same URL policy: a redirect to plain HTTP is refused
+    # (unknown), never followed.
+    downgraded = "b7" * 20
+    for p in plats:
+        data = b"archive " + p.encode()
+        mock.extra[("ci-toolchains-b", name(downgraded, p))] = data
+        mock.extra[("ci-toolchains-b", name(downgraded, p) + ".sha256")] = sha_line(data, name(downgraded, p))
+        mock.faults[name(downgraded, p)] = "redirect_http"
+    t0 = time.time()
+    rd = status("--rev", downgraded, "--timeout-s", "15")
+    dt = time.time() - t0
+    rowd = (json.loads(rd.stdout or "{}").get("rows") or [{}])[0]
+    # Refused at the hop: answers at once (following it would wait on 198.51.100.1, a TEST-NET
+    # address nothing answers, until the probe's 10 s timeout).
+    check("tc.status.head_downgrade_refused", rd.returncode == 0 and rowd.get("complete") is None and dt < 7
+          and all(v is None for v in rowd.get("platforms", {}).values()), (round(dt, 1), rd.stdout + rd.stderr[-600:]))
+    re_ = status("--rev", one_error)
+    rowe = (json.loads(re_.stdout or "{}").get("rows") or [{}])[0]
+    check("tc.status.known_missing_beats_unknown", re_.returncode == 0 and rowe.get("platforms", {}).get("linux-x86_64") is None
+          and rowe.get("complete") is False, re_.stdout + re_.stderr[-600:])
+    dead = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    port = dead.server_address[1]
+    dead.server_close()
+    r = subprocess.run([PY, SCRIPT, "status", "--api-url", f"http://127.0.0.1:{port}", "--timeout-s", "2", "--json"], capture_output=True, text=True, timeout=30)
+    check("tc.status.fail_open", r.returncode == 0 and json.loads(r.stdout or "{}").get("ok") is False, r.stdout + r.stderr)
+def finish():
+    if FAILS:
+        for f in FAILS:
+            print(f"FAIL: {f}", file=sys.stderr)
+        print(f"test-setup-pion-ci: {len(FAILS)} failed, {PASSED} passed", file=sys.stderr)
+        sys.exit(1)
+    print(f"PASS: test-setup-pion-ci.sh ({PASSED} checks, {'windows' if WIN else sys.platform}{', ' + ONLY + ' only' if ONLY else ''}{', real pionc' if REAL_PIONC else ''})")
+    sys.exit(0)
+
+
+# PION_SETUP_TEST_ONLY=toolchain: only the per-commit toolchain section (what the Windows CI job runs).
+ONLY = os.environ.get("PION_SETUP_TEST_ONLY", "")
+if ONLY not in ("", "toolchain", "toolchain-windows"):
+    print(f"error: PION_SETUP_TEST_ONLY must be empty, toolchain or toolchain-windows, got {ONLY!r}", file=sys.stderr)
+    sys.exit(2)
+WIN_SUBSET = ONLY == "toolchain-windows"
+_deadline = os.environ.get("PION_SETUP_TEST_DEADLINE_S", "")
+if _deadline:
+    # A hard limit of its own: past it, report what failed or never finished and exit 1 (inside a
+    # CI job with a hard cap, a failure with a log beats the whole job being cancelled).
+    def _expire(limit=float(_deadline), t0=time.time()):
+        time.sleep(limit)
+        with CHECK_LOCK:
+            for f in FAILS:
+                print(f"FAIL: {f}", file=sys.stderr)
+            print(f"FAIL: test-setup-pion-ci.sh exceeded PION_SETUP_TEST_DEADLINE_S={limit:g}s "
+                  f"({PASSED} checks passed, groups done: {', '.join(GROUP_TIMES) or 'none'})", file=sys.stderr, flush=True)
+            sys.stdout.flush()
+            os._exit(1)
+
+    threading.Thread(target=_expire, daemon=True).start()
+if ONLY in ("toolchain", "toolchain-windows"):
+    t_start = time.time()
+    with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
+        toolchain_tests(tmp)
+    print(f"[TIME] toolchain section: {time.time() - t_start:.1f}s ({', '.join(GROUP_TIMES)})")
+    finish()
 
 with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     ws = os.path.join(tmp, "ws")
@@ -536,10 +2246,10 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.99999")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
         check("real.drops_bare_mirrors", not os.path.lexists(os.path.join(rgit, "repos-v2", bare)), rs.log)
 
-if FAILS:
-    for f in FAILS:
-        print(f"FAIL: {f}", file=sys.stderr)
-    print(f"test-setup-pion-ci: {len(FAILS)} failed, {PASSED} passed", file=sys.stderr)
-    sys.exit(1)
-print(f"PASS: test-setup-pion-ci.sh ({PASSED} checks, {'windows' if WIN else sys.platform}{', real pionc' if REAL_PIONC else ''})")
+    # 15. Per-commit prebuilt toolchains: publish, fetch, status (pure Python, no real pionc: the
+    # E2E runs with PION_TEST_REAL_PIONC skip it; the lint step and the Windows E2E run it)
+    if os.environ.get("PION_SETUP_TEST_SKIP", "") != "toolchain":
+        toolchain_tests(tmp)
+
+finish()
 PYEOF

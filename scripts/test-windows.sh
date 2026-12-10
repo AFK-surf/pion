@@ -491,6 +491,14 @@ fi
 # The background-step registry itself, on the failure/hang paths a green run
 # never takes (Windows Job Objects here; POSIX in the Linux bootstrap job).
 bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+# setup-pion fetch/publish cases only a real Windows host can check (a pionc.exe stand-in
+# downloaded, verified, unpacked, self-tested and moved into place; a wrong-platform package
+# refused; hung self-tests and a hung publisher build killed through their job objects; about
+# 10 s alone, mostly waiting on its own short timeouts; the rest of that section runs in the Linux
+# lint step), hard-capped at 40 s (well inside the ~70 s foreground it overlaps) so a hang fails
+# here with its log instead of running the job into its 180 s cap. bg_task, not bg_task_low: it asserts
+# wall-clock bounds, which a starved process would miss.
+bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)" env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=40 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 # Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
 # Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
@@ -1061,7 +1069,7 @@ bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, setup-pion-ci
     t python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$PIONC_W"
     T0=$(date +%s)
-    PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+    PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
     echo "[SUB_TIME] scripts/test-setup-pion-ci.sh: $(( $(date +%s) - T0 ))s"
     t python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
