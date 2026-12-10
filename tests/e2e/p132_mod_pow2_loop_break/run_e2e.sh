@@ -19,10 +19,11 @@
 #   For these three, dev and --release (each build in its own empty
 #   PION_CACHE_DIR): exact stdout, exit 0 and empty stderr natively, with an
 #   AddressSanitizer runtime (LeakSanitizer on Linux) and on Wasm32.
-#   divzero.pion: divisors the operand's width narrows to 0 (Int8 `% 256`,
-#   UInt `% 4294967296U`) are not folded: `#verify` panics with "division by
-#   zero" (native and Wasm32); plain code behaves exactly like the same `%`
-#   through a variable divisor on the same target (ARM64 does not trap).
+#   divzero.pion: a zero divisor (Int8 `% 0`, UInt `% 0U`; once the narrowed
+#   `% 256` / `% 4294967296U`, now E_INT_LITERAL_RANGE) is not folded:
+#   `#verify` panics with "division by zero" (native and Wasm32); plain code
+#   behaves exactly like the same `%` through a variable divisor on the same
+#   target (ARM64 does not trap).
 #   3. `pionc check --json` rejects `break` / `continue` outside a loop body:
 #      a function body, a `while` condition and a C-style `for` condition /
 #      step (outermost and nested), and a closure inside a loop, with "cannot
@@ -160,8 +161,8 @@ for MODE in dev release; do
     done
     for V in verify8 verify32; do
       R="$BASE.$LEG.$V"
-      LINE=9
-      [ "$V" = "verify32" ] && LINE=14
+      LINE=10
+      [ "$V" = "verify32" ] && LINE=15
       if [ "$(cat "$R.rc")" -eq 0 ] || [ -s "$R.out" ] || ! grep -q "pion panic at divzero.pion:$LINE: division by zero" "$R.err"; then
         cat "$R.out" "$R.err" >&2
         echo "FAIL: p132 divzero $MODE $LEG $V: exit $(cat "$R.rc"), want the division-by-zero panic" >&2
@@ -172,10 +173,10 @@ for MODE in dev release; do
     U="$BASE.$LEG.unfolded"
     if [ "$(cat "$F.rc")" != "$(cat "$U.rc")" ] || ! cmp -s "$F.out" "$U.out"; then
       echo "folded: exit $(cat "$F.rc"), stdout '$(cat "$F.out")'; unfolded: exit $(cat "$U.rc"), stdout '$(cat "$U.out")'" >&2
-      echo "FAIL: p132 divzero $MODE $LEG: folded Int8 % 256 == 0 differs from a variable divisor" >&2
+      echo "FAIL: p132 divzero $MODE $LEG: folded Int8 % 0 == 0 differs from a variable divisor" >&2
       exit 1
     fi
-    echo "p132 divzero $MODE $LEG: #verify Int8 % 256 / UInt % 2^32 panic; plain == variable divisor (exit $(cat "$F.rc"))"
+    echo "p132 divzero $MODE $LEG: #verify Int8 % 0 / UInt % 0U panic; plain == variable divisor (exit $(cat "$F.rc"))"
   done
 done
 

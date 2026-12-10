@@ -750,6 +750,9 @@ pub struct TypeChecker {
   impls_by_target : Map[String, Array[String]]
   /// Deterministic complexity counters (read only when PION_SCALE_METRICS_OUT is set).
   mut scale_impl_steps : Int64
+  /// `span_key` of the integer literal written right after a `-` (`-2147483648`)
+  /// being checked: its range is that of the negative value.
+  mut neg_lit_key : String
   mut scale_xpkg_scan_steps : Int64
   consts : Map[String, Ty]
   const_pub : Map[String, Bool]
@@ -7509,6 +7512,25 @@ fn resolve_type_expr(
         rargs.push(resolve_type_expr(tc, args[i], tparams))
         i = i + 1
       }
+      // A built-in generic container takes its type arguments: a bare or
+      // short `Array` / `Map[K]` would stand for `Array[<error>]` with no
+      // diagnostic (and reach lowering unresolved).
+      if tc_is_builtin_generic_name(name) && name != "ImmArray" {
+        let want = if name == "Map" || name == "Result" { 2 } else { 1 }
+        if rargs.length() != want {
+          let shape = if want == 2 { name + "[A, B]" } else { name + "[T]" }
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`" + name + "` expects " + want.to_string() + " type argument" + (if want == 2 { "s" } else { "" }) + ", found " + rargs.length().to_string(),
+            want.to_string() + " type args",
+            rargs.length().to_string() + " type args",
+            "write `" + shape + "` with its type argument" + (if want == 2 { "s" } else { "" }),
+          )
+          return TError
+        }
+      }
       // Keep generic built-in container names in sync with `is_builtin_receiver_type`.
       if name == "Array" {
         let elem = if rargs.length() >= 1 { rargs[0] } else { TError }
@@ -12141,6 +12163,11 @@ pub fn parse_tuple_index(s : String) -> Int {
       return -1
     }
     acc = acc * 10 + (c - 48)
+    if acc > 65535 {
+      // No tuple has that many elements: stop before `acc` wraps around
+      // (`.4294967296` must not read as `.0`).
+      return -1
+    }
     i = i + 1
   }
   acc
@@ -12193,8 +12220,11 @@ fn bind_pattern(
           "use a pattern matching `" + ty_to_string(scrut_ty) + "`",
         )
       }
-    PInt(_, sp) =>
-      if !ty_compat(TInt, scrut_ty) &&
+    PInt(praw, sp) =>
+      if ty_compat(TInt, scrut_ty) || ty_compat(TInt64, scrut_ty) || ty_compat(TUInt, scrut_ty) || ty_compat(TUInt64, scrut_ty) {
+        let pneg = praw.starts_with("-")
+        tc_check_int_literal_ex(tc, if pneg { praw.slice(1, praw.length()) } else { praw }, scrut_ty, pneg, sp, !pneg)
+      } else if !ty_compat(TInt, scrut_ty) &&
         !ty_compat(TInt64, scrut_ty) &&
         !ty_compat(TUInt, scrut_ty) &&
         !ty_compat(TUInt64, scrut_ty) {
@@ -28304,16 +28334,26 @@ fn tc_missing_impl_fixit(tc : TypeChecker, tr : String, ty : Ty) -> (String, Boo
 }
 
 ///|
-/// The built-in generic types a user type cannot be named after.
-fn tc_is_reserved_type_name(name : String) -> Bool {
+/// The built-in generic types `resolve_type_expr` matches before user types.
+fn tc_is_builtin_generic_name(name : String) -> Bool {
   name == "Array" || name == "FixedArray" || name == "ImmArray" || name == "Option" ||
   name == "Result" || name == "Map" || name == "Channel" || name == "Mutex"
 }
 
 ///|
-/// A built-in generic type's name is reserved: in a type position it always
-/// names the built-in (only `Strong` / `Weak` can be shadowed), so a user
-/// `struct Map` would be reachable through some positions and not others.
+/// The names `resolve_type_expr` resolves to a built-in type before looking at
+/// the package's own types: the scalars of `resolve_builtin_scalar_type` and
+/// the generic containers. A user type cannot be named after one (`Strong` /
+/// `Weak` are the shadowable exception).
+fn tc_is_reserved_type_name(name : String) -> Bool {
+  (resolve_builtin_scalar_type(name) is Some(_)) || tc_is_builtin_generic_name(name)
+}
+
+///|
+/// A built-in type's name is reserved: in a type position it always names the
+/// built-in, so a user `struct Map` / `struct Int` would be reachable through
+/// some positions (a literal, a qualified path) and not others, and an impl
+/// for it would attach to the built-in.
 fn tc_check_reserved_type_name(tc : TypeChecker, name : String, kind : String, sp : Span) -> Unit {
   if tc_is_reserved_type_name(name) {
     tc_err(
@@ -30359,16 +30399,28 @@ fn check_expr_inner(
   expected : Option[Ty],
 ) -> Ty {
   match expr {
-    EInt(_, _) =>
-      match expected {
+    EInt(raw, lsp) => {
+      let lt = match expected {
         Some(TUInt) => TUInt
         Some(TUInt64) => TUInt64
         Some(TInt8) => TInt8
         _ => TInt
       }
-    EInt64(_, _) => TInt64
-    EUInt(_, _) => TUInt
-    EUInt64(_, _) => TUInt64
+      tc_check_int_literal(tc, raw, lt, lsp)
+      lt
+    }
+    EInt64(raw, lsp) => {
+      tc_check_int_literal(tc, raw, TInt64, lsp)
+      TInt64
+    }
+    EUInt(raw, lsp) => {
+      tc_check_int_literal(tc, raw, TUInt, lsp)
+      TUInt
+    }
+    EUInt64(raw, lsp) => {
+      tc_check_int_literal(tc, raw, TUInt64, lsp)
+      TUInt64
+    }
     EDouble(_, _) =>
       match expected {
         Some(TFloat) => TFloat
@@ -31250,7 +31302,18 @@ fn check_unary_expr(
   sp : Span,
   expected : Option[Ty],
 ) -> Ty {
+  // A unary `-` applied to an integer literal (whatever the spacing or
+  // parentheses: `-2147483648`, `- 2147483648`, `-(2147483648)`) makes a
+  // negative literal: its range is checked as such (SPEC.md §3.1).
+  let saved_neg = tc.neg_lit_key
+  if op == "-" {
+    match inner {
+      EInt(_, isp) | EInt64(_, isp) | EUInt(_, isp) | EUInt64(_, isp) => tc.neg_lit_key = span_key(isp)
+      _ => ()
+    }
+  }
   let ity = check_expr(tc, env, inner, expected)
+  tc.neg_lit_key = saved_neg
   if op == "!" {
     if !ty_compat(TBool, ity) {
       tc_err(
@@ -31350,8 +31413,11 @@ fn check_call_expr(
         return check_world_builtin_call(tc, env, name, args, sp)
       }
       if name == "sha256_hex" {
-        if args.length() >= 1 {
-          let _ = check_expr(tc, env, args[0], Some(TString))
+        if tc_builtin_arity(tc, env, name, args, sp, 1, "sha256_hex(s : String)") {
+          let aty = check_expr(tc, env, args[0], Some(TString))
+          if !ty_compat(TString, aty) {
+            tc_err(tc, expr_span(args[0]), "E_TYPE_MISMATCH", "`sha256_hex` expects `String`", "String", ty_to_string(aty), "pass a `String` value")
+          }
         }
         return TString
       }
@@ -31476,7 +31542,7 @@ fn check_call_expr(
         return TPtr
       }
       if name == "ptr_is_null" {
-        if args.length() >= 1 {
+        if tc_builtin_arity(tc, env, name, args, sp, 1, "ptr_is_null(p : Ptr)") {
           let aty = check_expr(tc, env, args[0], Some(TPtr))
           if !ty_compat(TPtr, aty) {
             tc_err(
@@ -31493,7 +31559,7 @@ fn check_call_expr(
         return TBool
       }
       if name == "ptr_addr" {
-        if args.length() >= 1 {
+        if tc_builtin_arity(tc, env, name, args, sp, 1, "ptr_addr(p : Ptr)") {
           let aty = check_expr(tc, env, args[0], Some(TPtr))
           if !ty_compat(TPtr, aty) {
             tc_err(
@@ -31864,7 +31930,7 @@ fn check_call_expr(
         return TUnit
       }
       if name == "ignore" {
-        if args.length() >= 1 {
+        if tc_builtin_arity(tc, env, name, args, sp, 1, "ignore(x : T)") {
           let _ = check_expr(tc, env, args[0], None)
         }
         return TUnit
@@ -36094,6 +36160,7 @@ fn check_package_with_imports_mapped_plan_qt(
     impl_keys: [],
     impls_by_target: Map([]),
     scale_impl_steps: 0L,
+    neg_lit_key: "",
     scale_xpkg_scan_steps: 0L,
     consts: Map([]),
     const_pub: Map([]),
@@ -37443,7 +37510,7 @@ fn check_package_with_imports_mapped_plan_qt(
           // type argument instead): a built-in generic name (`Strong` /
           // `Weak` unless the package declares its own), or a local generic
           // struct / enum; an imported one is caught on the resolved type.
-          let named_generic = tc_is_reserved_type_name(id.target_type) ||
+          let named_generic = tc_is_builtin_generic_name(id.target_type) ||
             tc_is_weak_builtin_name(tc, id.target_type) ||
             (match tc.structs.get(id.target_type) {
               Some(si) => si.decl.type_params.length() > 0
@@ -37675,6 +37742,28 @@ fn check_package_with_imports_mapped_plan_qt(
                       tc_err_receiver_kind(tc, id, tm.name, impl_fi, tm_decl_params, t_recv)
                       tmi = tmi + 1
                       continue
+                    }
+                    // A static method named like a variant of its enum target no
+                    // call can reach: `E::m(...)` and, once monomorphized, a
+                    // bound's `T::m(...)` both build the variant. (An inherent
+                    // method of that name is no such case: a bound reaches the
+                    // trait's.)
+                    if !t_recv {
+                      let qn = match target_ty {
+                        TEnum(n, _) => n
+                        _ => ""
+                      }
+                      if qn != "" && tc_enum_has_variant(tc, qn, tm.name) {
+                        tc_err(
+                          tc,
+                          impl_fi.decl.span,
+                          "E_DUP_DEF",
+                          "static method `" + tm.name + "` of `impl " + id.trait_name + " for " + id.target_type + "` cannot be called: `" + id.target_type + "::" + tm.name + "` names the enum variant `" + id.target_type + "::" + tm.name + "`, which every call picks",
+                          "a name of its own",
+                          tm.name,
+                          "rename the trait method or the variant",
+                        )
+                      }
                     }
                     let mut mq = 0
                     while mq < impl_fi.decl.params.length() && mq < tm_decl_params.length() {
@@ -39602,4 +39691,219 @@ pub fn impl_method_has_recv(tc : TypeChecker, ii : ImplInfo, mem : String, fi : 
 /// (`fn equal(a : T, b : T)`).
 pub fn impl_fn_has_recv(target : String, fi : FnInfo) -> Bool {
   fn_info_takes_self(fi) || (fi.param_tys.length() > 0 && ty_base_name(fi.param_tys[0]) == target)
+}
+
+///|
+/// An integer literal's value fits its type (`SPEC.md` §3.1): a decimal one,
+/// and a hex one under a unary `-`, lies within the type's range (under the
+/// `-`: the negative value); a hex one without a `-` is a bit pattern whose
+/// digits fit the type's width.
+/// `E_INT_LITERAL_RANGE` otherwise; it reads the literal's text, so a value
+/// beyond 64 bits is caught too.
+fn tc_check_int_literal(tc : TypeChecker, raw : String, ty : Ty, sp : Span) -> Unit {
+  tc_check_int_literal_ex(tc, raw, ty, tc.neg_lit_key == span_key(sp), sp, true)
+}
+
+///|
+fn tc_check_int_literal_ex(tc : TypeChecker, raw : String, ty : Ty, negative : Bool, sp : Span, can_edit : Bool) -> Unit {
+  let (bits, signed) = match ty {
+    TInt => (32, true)
+    TInt64 => (64, true)
+    TUInt => (32, false)
+    TUInt64 => (64, false)
+    TInt8 => (8, true)
+    _ => return
+  }
+  let mut hex = false
+  let mut i = 0
+  if raw.length() > 2 && raw.code_unit_at(0) == 48 && (raw.code_unit_at(1) == 120 || raw.code_unit_at(1) == 88) {
+    hex = true
+    i = 2
+  }
+  let sb = StringBuilder()
+  let mut seen_nonzero = false
+  while i < raw.length() {
+    let c = raw.code_unit_at(i)
+    if c == 85 || c == 76 {
+      break
+    }
+    if c != 95 && (seen_nonzero || c != 48) {
+      seen_nonzero = true
+      sb.write_char(c.unsafe_to_char())
+    }
+    i = i + 1
+  }
+  let digits = sb.to_string()
+  if digits.length() == 0 {
+    return
+  }
+  let tname = ty_to_string(ty)
+  // Without a sign a hex literal is a bit pattern; under a unary `-` it is,
+  // like a decimal one, the negative of its value.
+  if hex && !negative {
+    let d0 = hex_digit_val(digits.code_unit_at(0))
+    let lead = if d0 >= 8 { 4 } else if d0 >= 4 { 3 } else if d0 >= 2 { 2 } else { 1 }
+    if (digits.length() - 1) * 4 + lead <= bits {
+      return
+    }
+    tc_err(
+      tc,
+      sp,
+      "E_INT_LITERAL_RANGE",
+      "integer literal `" + raw + "` has more than " + bits.to_string() + " bits, the width of `" + tname + "`",
+      tname,
+      raw,
+      "a hex literal is a bit pattern of the type's width: drop the extra digits, or use a wider type",
+    )
+    return
+  }
+  if hex {
+    // Negative: the magnitude is at most the signed minimum's (unsigned: 0,
+    // and a zero literal returned above).
+    let hlimit = if !signed { "0" } else if bits == 8 { "80" } else if bits == 32 { "80000000" } else { "8000000000000000" }
+    if hex_digits_le(digits, hlimit) {
+      return
+    }
+  } else {
+    let limit = if !signed {
+      if negative { "0" } else if bits == 32 { "4294967295" } else { "18446744073709551615" }
+    } else if bits == 8 {
+      if negative { "128" } else { "127" }
+    } else if bits == 32 {
+      if negative { "2147483648" } else { "2147483647" }
+    } else if negative {
+      "9223372036854775808"
+    } else {
+      "9223372036854775807"
+    }
+    if dec_digits_le(digits, limit) {
+      return
+    }
+  }
+  let range = if !signed {
+    "0.." + (if bits == 32 { "4294967295" } else { "18446744073709551615" })
+  } else if bits == 8 {
+    "-128..127"
+  } else if bits == 32 {
+    "-2147483648..2147483647"
+  } else {
+    "-9223372036854775808..9223372036854775807"
+  }
+  let shown = (if negative { "-" } else { "" }) + raw
+  // A decimal `Int` written up to 2^32 - 1 is today's 32-bit pattern: the hex
+  // literal with that pattern means exactly what it did.
+  let as_hex = ty is TInt && !negative && !hex && dec_digits_le(digits, "4294967295")
+  let fixit = if as_hex {
+    "write the 32-bit pattern it stands for as hex: `" + dec_to_hex32(digits) + "`"
+  } else if !signed && negative {
+    "an unsigned literal cannot be negative: write the bit pattern as hex (`-1U` is `0xFFFFFFFFU`, `-1UL` is `0xFFFFFFFFFFFFFFFFUL`)"
+  } else if signed && bits == 32 && (if hex { hex_digits_le(digits, "8000000000000000") } else { dec_digits_le(digits, if negative { "9223372036854775808" } else { "9223372036854775807" }) }) {
+    "write `" + shown + "L` (an `Int64`) or give it a type that holds it"
+  } else {
+    "use a value within `" + tname + "` (" + range + ")"
+  }
+  tc_err(
+    tc,
+    sp,
+    "E_INT_LITERAL_RANGE",
+    "integer literal `" + shown + "` does not fit `" + tname + "` (" + range + ")",
+    tname,
+    shown,
+    fixit,
+  )
+  if as_hex && can_edit {
+    tc_add_edit(tc, TextEdit::{
+      file: sp.file,
+      line: sp.line,
+      col: sp.col,
+      end_line: sp.line,
+      end_col: sp.col + raw.length(),
+      replacement: dec_to_hex32(digits),
+      applicability: "machine",
+    })
+  }
+}
+
+///|
+/// Whether the hex digits `a` (no leading zeros, either case) are at most
+/// `b`'s value.
+fn hex_digits_le(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return a.length() < b.length()
+  }
+  let mut i = 0
+  while i < a.length() {
+    let x = hex_digit_val(a.code_unit_at(i))
+    let y = hex_digit_val(b.code_unit_at(i))
+    if x != y {
+      return x < y
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Whether the decimal digits `a` (no leading zeros) are at most `b`'s value.
+fn dec_digits_le(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return a.length() < b.length()
+  }
+  let mut i = 0
+  while i < a.length() {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    if x != y {
+      return x < y
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `0x` + 8 upper-case hex digits of a decimal value below 2^32.
+fn dec_to_hex32(digits : String) -> String {
+  let mut v = 0L
+  let mut i = 0
+  while i < digits.length() {
+    v = v * 10L + (digits.code_unit_at(i) - 48).to_int64()
+    i = i + 1
+  }
+  let hexd = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  sb.write_string("0x")
+  let mut sh = 28
+  while sh >= 0 {
+    let d = ((v >> sh) & 15L).to_int()
+    sb.write_char(hexd.code_unit_at(d).unsafe_to_char())
+    sh = sh - 4
+  }
+  sb.to_string()
+}
+
+///|
+/// A built-in function's argument count: `n` exactly, else `E_ARITY_MISMATCH`
+/// with every argument still checked (their own errors are reported, and no
+/// unchecked argument reaches lowering). Returns whether the count is right.
+fn tc_builtin_arity(tc : TypeChecker, env : Env, name : String, args : Array[Expr], sp : Span, n : Int, sig : String) -> Bool {
+  if args.length() == n {
+    return true
+  }
+  tc_err(
+    tc,
+    sp,
+    "E_ARITY_MISMATCH",
+    "`" + name + "` expects " + n.to_string() + " argument" + (if n == 1 { "" } else { "s" }) + ", found " + args.length().to_string(),
+    n.to_string() + " argument" + (if n == 1 { "" } else { "s" }),
+    args.length().to_string() + " arguments",
+    "call `" + sig + "`",
+  )
+  for a in args {
+    let _ = match a {
+      ENamedArg(_, _, x, _) | EMutArg(x, _) => check_expr(tc, env, x, None)
+      x => check_expr(tc, env, x, None)
+    }
+  }
+  false
 }

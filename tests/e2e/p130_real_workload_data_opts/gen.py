@@ -464,10 +464,12 @@ write('collide.expected', 'collide 17 25 1024 1100 %d %d\n' % (
     checksum([v for v, _ in CA]), checksum([v for v, _ in CB])))
 
 # ---------------------------------------------------------------- edges
-# Literals outside the Int range are accepted by the checker and keep their
-# low 32 bits; both lowerings must agree on every one.
-EDGE = ['2147483648', '-2147483649', '0xFFFF_FFFF', '0x8000_0000', '-0x8000_0000',
-        '4294967296', '9_999_999_999', '0x1_0000_0000', '-0xFFFF_FFFF', '1_0', '0x_FF',
+# Literals at the edges of the Int range (out-of-range ones are
+# E_INT_LITERAL_RANGE): decimal bounds, hex bit patterns with and without
+# leading zeros, hex under a sign (the negative of its value, so at most
+# 0x8000_0000), underscores; both lowerings must agree on every one.
+EDGE = ['-2147483648', '-2147483647', '0xFFFF_FFFF', '0x8000_0000', '-0x8000_0000',
+        '0x7FFF_FFFF', '2_147_483_647', '0x0000_0000_FFFF_FFFF', '-0x0000_0000_0000_0001', '1_0', '0x_FF',
         '-2147483648', '2147483647', '0', '-1']
 
 

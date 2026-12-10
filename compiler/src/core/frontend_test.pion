@@ -19172,15 +19172,13 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
     ty_structural_key(TStruct("Box", [TStruct("Double", [])])),
     "Box[builtin Double] and Box[struct Double] must have distinct structural keys",
   )
-  let src_shadow_int =
-    #|struct Int { n : Int }
-    #|pub fn ok_prim() -> Bool { Some(1) == Some(2) }
-    #|pub fn bad_struct() -> Bool { Some(Int::{ n: 1 }) == Some(Int::{ n: 2 }) }
-  let cr_si = check_source_files("eq_shadow_int", ["t.pion"], [src_shadow_int])
+  // A user type cannot be named after a built-in one, so no source program
+  // reaches two different types with one display name: the declaration is
+  // refused (the key tests above keep guarding the key function itself).
+  let cr_si = check_source_files("eq_shadow_int", ["t.pion"], ["struct Int { n : Int }\n"])
   assert_true(
-    cr_si.diagnostics.length() == 1 && cr_si.diagnostics[0].code == "E_TYPE_MISMATCH",
-    "expected E_TYPE_MISMATCH for Option[struct Int] even after Option[builtin Int], got: " +
-    check_result_to_json(cr_si.diagnostics),
+    cr_si.diagnostics.length() == 1 && cr_si.diagnostics[0].code == "E_DUP_DEF",
+    "expected E_DUP_DEF for `struct Int`, got: " + check_result_to_json(cr_si.diagnostics),
   )
 }
 
@@ -22131,5 +22129,226 @@ test "trait receivers: receiver type, self-ness agreement, dyn and static dot-ca
       "pub fn main() -> Int { let s = S::{ v: 1 }\n s.opt() + s.arr() }\n",
     ),
     "12:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH,14:E_TYPE_MISMATCH,14:E_TYPE_MISMATCH",
+  )
+}
+
+///|
+test "unit b1: integer literals fit their type (E_INT_LITERAL_RANGE)" {
+  let lit = fn(decl : String) -> String {
+    let cr = check_source_files("int_lit", ["main.pion"], ["pub fn f() -> Int {\n  " + decl + "\n  0\n}\n"])
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.code + (if d.edits.length() > 0 { "+edit" } else { "" }))
+    }
+    parts.join(",")
+  }
+  // Decimal: within the type; a unary `-` on the literal makes it negative,
+  // whatever the spacing or parentheses; a binary `-` leaves it positive.
+  assert_eq(lit("let _ : Int = 2147483647"), "")
+  assert_eq(lit("let _ : Int = -2147483648"), "")
+  assert_eq(lit("let _ : Int = 9999999999"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int = -2147483649"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int = 2147483648"), "E_INT_LITERAL_RANGE+edit")
+  assert_eq(lit("let _ : Int = -(2147483648)"), "")
+  assert_eq(lit("let _ : Int = - 2147483648"), "")
+  assert_eq(lit("let _ : Int = 1 - 2147483648"), "E_INT_LITERAL_RANGE+edit")
+  assert_eq(lit("let _ : Int = 1_000_000_000_000"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int8 = 127"), "")
+  assert_eq(lit("let _ : Int8 = -128"), "")
+  assert_eq(lit("let _ : Int8 = 300"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int8 = -129"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : UInt = 4294967295"), "")
+  assert_eq(lit("let _ : UInt = 4294967296"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : UInt = -1"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : UInt64 = 18446744073709551615"), "")
+  assert_eq(lit("let _ : UInt64 = 18446744073709551616"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = 9223372036854775807L"), "")
+  assert_eq(lit("let _ = -9223372036854775808L"), "")
+  assert_eq(lit("let _ = 99999999999999999999L"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = 4294967295U"), "")
+  assert_eq(lit("let _ = 4294967296U"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = 18446744073709551615UL"), "")
+  assert_eq(lit("let _ = 18446744073709551616UL"), "E_INT_LITERAL_RANGE")
+  // Hex: a bit pattern of the type's width (leading zeros do not count).
+  assert_eq(lit("let _ : Int = 0xFFFFFFFF"), "")
+  assert_eq(lit("let _ : Int = 0x0000_FFFF_FFFF"), "")
+  assert_eq(lit("let _ : Int = -0x80000000"), "")
+  assert_eq(lit("let _ : Int = 0x1FFFFFFFF"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int = 0x100000000"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = 0xFFFF_FFFF_FFFF_FFFFL"), "")
+  assert_eq(lit("let _ = 0x1_0000_0000_0000_0000L"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : Int8 = 0xFF"), "")
+  assert_eq(lit("let _ : Int8 = 0x100"), "E_INT_LITERAL_RANGE")
+  // Every position: an argument, an array element, a pattern.
+  assert_eq(lit("let _ = [1, 9999999999]"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = match 5 { 9999999999 => 1\n _ => 0 }"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = match 5 { -2147483648 => 1\n _ => 0 }"), "")
+  // The minimum of each signed type in the three spellings, in an expression
+  // and in a pattern; an unsigned literal cannot be negative.
+  for spelt in ["-", "- ", "-("] {
+    let close = if spelt == "-(" { ")" } else { "" }
+    assert_eq(lit("let _ : Int = " + spelt + "2147483648" + close), "")
+    assert_eq(lit("let _ : Int64 = " + spelt + "9223372036854775808L" + close), "")
+    assert_eq(lit("let _ : Int8 = " + spelt + "128" + close), "")
+    assert_eq(lit("let _ : Int = " + spelt + "2147483649" + close), "E_INT_LITERAL_RANGE")
+    assert_eq(lit("let _ : Int8 = " + spelt + "129" + close), "E_INT_LITERAL_RANGE")
+  }
+  assert_eq(lit("let _ = match 5 { - 2147483648 => 1\n _ => 0 }"), "")
+  assert_eq(lit("let _ = match 5 { -2147483649 => 1\n _ => 0 }"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = -1U"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = - 1U"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ = -0U"), "")
+  assert_eq(lit("let _ : UInt = -1"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let k = 5\n  let _ = k - 2147483648"), "E_INT_LITERAL_RANGE+edit")
+  // Under a unary `-` a literal is the negative of its value, decimal or hex
+  // (unsigned hex took the bit-pattern path and skipped the sign): per type,
+  // the minimum, a negative zero, one past the minimum (an unsigned nonzero),
+  // in an expression in each spelling of the sign and in a `match` pattern
+  // (`-` then one unsuffixed literal token, so `UInt64` / `Int64` patterns use
+  // the scrutinee's type).
+  let neg_rows : Array[(String, String, String, String, String)] = [
+    // (type, literal suffix, minimum magnitude dec / hex, one past it in hex)
+    ("Int", "", "2147483648", "0x80000000", "0x80000001"),
+    ("Int64", "L", "9223372036854775808", "0x8000000000000000", "0x8000000000000001"),
+    ("Int8", "", "128", "0x80", "0x81"),
+    ("UInt", "U", "0", "0x0", "0x1"),
+    ("UInt64", "UL", "0", "0x0", "0x1"),
+  ]
+  for row in neg_rows {
+    let (ty, suf, min_dec, min_hex, past_hex) = row
+    for spelt in ["-", "- ", "-("] {
+      let close = if spelt == "-(" { ")" } else { "" }
+      for ok_lit in [min_dec, min_hex, "0", "0x0", "0x00"] {
+        assert_eq(lit("let _ : " + ty + " = " + spelt + ok_lit + suf + close), "")
+      }
+      assert_eq(lit("let _ : " + ty + " = " + spelt + past_hex + suf + close), "E_INT_LITERAL_RANGE")
+      assert_eq(lit("let _ : " + ty + " = " + spelt + "0x" + "F" + min_hex.slice(3, min_hex.length()) + "F" + suf + close), "E_INT_LITERAL_RANGE")
+    }
+    if ty != "Int8" {
+      let pm = fn(pat : String) -> String {
+        lit("let v : " + ty + " = 0" + suf + "\n  let _ = match v { " + pat + " => 1\n _ => 0 }")
+      }
+      for sp in ["-", "- "] {
+        assert_eq(pm(sp + min_dec), "")
+        assert_eq(pm(sp + min_hex), "")
+        assert_eq(pm(sp + "0"), "")
+        assert_eq(pm(sp + "0x0"), "")
+        assert_eq(pm(sp + past_hex), "E_INT_LITERAL_RANGE")
+      }
+    }
+  }
+  // Without a sign a hex literal stays a bit pattern of the type's width.
+  assert_eq(lit("let _ : Int = 0x80000000"), "")
+  assert_eq(lit("let _ : Int = -0xFFFFFFFF"), "E_INT_LITERAL_RANGE")
+  assert_eq(lit("let _ : UInt = -(0x1)"), "E_INT_LITERAL_RANGE")
+  let (_, hj, _) = check_one("pub fn f() -> Int {\n  -0xFFFFFFFF\n}\n")
+  assert_true(str_contains(hj, "write `-0xFFFFFFFFL` (an `Int64`)") && !str_contains(hj, "\"edits\""), hj)
+  let (_, uj, _) = check_one("pub fn f() -> UInt {\n  -1U\n}\n")
+  assert_true(str_contains(uj, "`0xFFFFFFFFU`"), uj)
+  // A tuple field number past any tuple is no field (it wrapped to `.0`).
+  assert_eq(lit("let p = (1, 2)\n  let _ = p.4294967296"), "E_TYPE_MISMATCH")
+  assert_eq(lit("let p = (1, 2)\n  let _ = p.65536"), "E_TYPE_MISMATCH")
+  // A decimal `Int` up to 2^32 - 1 is today's 32-bit pattern: the machine
+  // edit writes it as the same hex pattern, which checks clean.
+  expect_edit_fixes("pub fn f() -> Int {\n  let h = 2166136261\n  h\n}\n", "E_INT_LITERAL_RANGE", "let h = 0x811C9DC5")
+  let (_, j1, _) = check_one("pub fn f() -> Int {\n  9999999999\n}\n")
+  assert_true(str_contains(j1, "write `9999999999L` (an `Int64`)"), j1)
+  assert_true(!str_contains(j1, "\"edits\""), j1)
+}
+
+///|
+test "unit b1: reserved built-in type names, bare generic containers, built-in fn arity" {
+  // Every name a type position resolves to a built-in before a user type is
+  // reserved for user structs / enums; `Strong` / `Weak` stay shadowable, and
+  // an impl for a built-in scalar target is still accepted.
+  for n in ["Int", "Int64", "Int8", "UInt", "UInt64", "Byte", "Char", "Bool", "Double", "Float", "Float32",
+    "Unit", "Never", "Ptr", "String", "StringBuilder", "Bytes", "ImmBytes", "StrView", "BytesView",
+    "ImmBytesView", "World", "Scope", "AtomicInt", "Array", "FixedArray", "ImmArray", "Option", "Result",
+    "Map", "Channel", "Mutex"] {
+    // The resolver's precedence: in a type position the name is the built-in.
+    assert_true(tc_is_reserved_type_name(n), n)
+    let cr = check_source_files("reserved_" + n, ["main.pion"], ["struct " + n + " { v : Int }\n"])
+    assert_true(cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_DUP_DEF", n + ": " + check_result_to_json(cr.diagnostics))
+    let ce = check_source_files("reserved_e_" + n, ["main.pion"], ["enum " + n + " { A }\n"])
+    assert_true(ce.diagnostics.length() == 1 && ce.diagnostics[0].code == "E_DUP_DEF", n + ": " + check_result_to_json(ce.diagnostics))
+  }
+  for n in ["Strong", "Weak", "Box", "Integer"] {
+    assert_true(!tc_is_reserved_type_name(n), n)
+    let cr = check_source_files("free_" + n, ["main.pion"], ["struct " + n + " { v : Int }\n"])
+    assert_true(cr.diagnostics.length() == 0, n + ": " + check_result_to_json(cr.diagnostics))
+  }
+  // (An impl for a user `struct Int` attached to the built-in `Int`: `5.tag()`
+  // printed 19. The declaration is refused now.)
+  let (_, ij, _) = check_one(
+    "trait X { fn tag(self : Self) -> Int }\nstruct Int { v : Int }\nimpl X for Int { fn tag(self) -> Int { 19 } }\n" +
+    "pub fn main() -> Int { let k = 5\n k.tag() }\n",
+  )
+  assert_true(str_contains(ij, "`Int` is a built-in type name and cannot name a user struct"), ij)
+  let (iok, ioj, _) = check_one("trait X { fn tag(self : Self) -> Int }\nimpl X for Int { fn tag(self) -> Int { 19 } }\npub fn main() -> Int { 5.tag() }\n")
+  assert_true(iok, ioj)
+  // A built-in generic container takes its type arguments, in every type
+  // position (a closure parameter crashed lowering, a named parameter or a
+  // `let` silently stood for `Array[<error>]`).
+  let bare = fn(src : String) -> String {
+    let cr = check_source_files("bare", ["main.pion"], [src])
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.line.to_string() + ":" + d.code)
+    }
+    parts.join(",")
+  }
+  assert_eq(bare("pub fn f() -> Int {\n  let g = fn(xs : Array) -> Int { 0 }\n  g([1])\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("pub fn f() -> Int {\n  let g = fn(m : Map) -> Int { 0 }\n  0\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("fn len2(xs : Array) -> Int {\n  0\n}\n"), "1:E_ARITY_MISMATCH")
+  assert_eq(bare("pub fn f() -> Int {\n  let xs : Array = [1]\n  0\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("fn f(m : Map[Int]) -> Int {\n  0\n}\n"), "1:E_ARITY_MISMATCH")
+  assert_eq(bare("fn f(o : Option, r : Result[Int]) -> Int {\n  0\n}\n"), "1:E_ARITY_MISMATCH,1:E_ARITY_MISMATCH")
+  assert_eq(bare("fn f(a : Array[Int], m : Map[String, Int], o : Option[Int]) -> Int {\n  0\n}\n"), "")
+  // Built-in functions check their argument count, and every argument.
+  assert_eq(bare("pub fn f() -> Int {\n  ignore(1, zzz)\n  0\n}\n"), "2:E_ARITY_MISMATCH,2:E_TYPE_MISMATCH")
+  assert_eq(bare("pub fn f() -> Int {\n  ignore()\n  0\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("pub fn f() -> Int {\n  1 |> ignore\n  0\n}\n"), "")
+  assert_eq(bare("pub fn f() -> String {\n  sha256_hex()\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("pub fn f() -> String {\n  sha256_hex(5)\n}\n"), "2:E_TYPE_MISMATCH")
+  assert_eq(bare("pub fn f() -> Bool {\n  ptr_is_null()\n}\n"), "2:E_ARITY_MISMATCH")
+  assert_eq(bare("pub fn f() -> Int64 {\n  ptr_addr(ptr_null(), 1)\n}\n"), "2:E_ARITY_MISMATCH")
+}
+
+///|
+test "unit b1: a diverging tuple initializer lowers; a static method a path cannot reach" {
+  // `let (a, b) : (A, B) = diverge()` reached lowering as a `Unit` value
+  // (`LSLetTuple on non-tuple value`): the names now bind unreachable zeros.
+  let src =
+    "fn diverge() -> Never {\n  panic(\"boom\")\n}\n" +
+    "pub fn pick(k : Int) -> Int {\n  if k > 0 {\n    let (s, d) : (String, Double) = diverge()\n    return s.length() + d.to_int()\n  }\n" +
+    "  let (a, b) : (Int, Int) = diverge()\n  a + b\n}\n"
+  let cr = check_source_files_full("never_tuple", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  assert_true(ssa.contains("pick"), "pick lowers")
+  // A static trait method named like a variant of its enum target cannot be
+  // reached by any call (a bound's `T::m` builds the variant too).
+  let codes = fn(src : String) -> String {
+    let c = check_source_files("shadow", ["main.pion"], [src])
+    let parts : Array[String] = []
+    for d in c.diagnostics {
+      parts.push(d.line.to_string() + ":" + d.code)
+    }
+    parts.join(",")
+  }
+  assert_eq(
+    codes("enum E { A, Make(E) }\ntrait T { fn Make(a : E) -> E }\nimpl T for E { fn Make(a : E) -> E { E::A } }\n"),
+    "3:E_DUP_DEF",
+  )
+  // An inherent method of that name is not: a bound's `T::mk` reaches the
+  // trait's (p_static_trait_methods prints 11 / 22).
+  assert_eq(
+    codes("struct S { v : Int }\nfn S::mk(n : Int) -> S { S::{ v: n } }\ntrait K { fn mk(n : Int) -> Self }\nimpl K for S { fn mk(n : Int) -> S { S::{ v: n } } }\n"),
+    "",
+  )
+  // A receiver method of that name is called on a value: no conflict.
+  assert_eq(
+    codes("enum E { A, Make(E) }\ntrait T { fn Make(self : Self) -> E }\nimpl T for E { fn Make(self) -> E { E::A } }\n"),
+    "",
   )
 }
