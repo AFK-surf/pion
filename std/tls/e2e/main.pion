@@ -108,8 +108,16 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   }
   io_println(world, "https_request POST /echo: 200, " + r1.body.length().to_string() + " bytes echoed exactly")
 
-  // 2. Low-level API, reading the response in small pieces.
+  // 2. Low-level API, reading the response in small pieces. The server listens
+  //    on 127.0.0.1 only: `localhost` must not wait on a refused ::1 (Windows
+  //    retries a refused connect for ~2 s; std/dial's Happy Eyeballs starts
+  //    127.0.0.1 after 250 ms at the latest).
+  let t2 = clock_monotonic_us()
   let conn = tls::tls_connect(world, "localhost", port, true)?
+  let ms2 = (clock_monotonic_us() - t2) / 1000L
+  if ms2 >= 1500L {
+    return Err("tls_connect localhost (IPv4-only server) took " + ms2.to_string() + " ms")
+  }
   let proto = tls::tls_protocol(conn)
   let cipher = tls::tls_cipher(conn)
   let req = http::format_request("GET", "localhost", port, "/info", "")
@@ -138,6 +146,20 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
       return Err("verification accepted 127.0.0.1 for a localhost-only certificate")
     }
     Err(e) => io_println(world, "verify rejects 127.0.0.1: " + e)
+  }
+
+  // 3b. A refused port: outside Apple the connect is std/dial's, and so is the text.
+  match tls::tls_connect(world, "127.0.0.1", 1, true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("127.0.0.1:1 accepted a connection")
+    }
+    Err(e) => {
+      if !tls::tls_prefers_native_connect() && !e.starts_with("connect to 127.0.0.1:1 failed: ") {
+        return Err("refused connect is not std/dial's error: " + e)
+      }
+      io_println(world, "refused connect: " + e)
+    }
   }
 
   // 4. Without verification the same address works (no SNI for IP literals).

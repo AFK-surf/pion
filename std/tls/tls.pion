@@ -32,6 +32,7 @@
 ///| socket (e.g. after HTTP CONNECT or SOCKS5 proxy negotiation) in place.
 
 import "http"
+import "dial"
 
 extern "C" fn c_tls_version() -> Ptr = "pion_tls_version"
 extern "C" fn c_tls_connect(
@@ -559,15 +560,43 @@ fn has_nul(s : String) -> Bool {
 /// Connects to `host:port` over TCP (full DNS + IPv4/IPv6 resolution) and
 /// completes a TLS 1.2/1.3 handshake with SNI, optional connect/read/write
 /// timeouts, and optional ALPN protocol negotiation (`cfg`).
+///
+/// The TCP connect is `std/dial`'s (`tcp_connect_timeout`: Happy Eyeballs
+/// over every resolved address) followed by `tls_wrap_fd_with` with what is
+/// left of `connect_timeout_ms`, so connect failures read like `dial`'s
+/// (`connect to <host>:<port> failed: ...`). Exception: where the backend
+/// connects through the platform itself (Apple Network.framework,
+/// `tls_prefers_native_connect()`), the whole connect stays there.
 pub fn tls_connect_with(
   w : World,
   host : String,
   port : Int,
   cfg : TlsConfig,
 ) -> Result[TlsConn, String] {
-  let _ = w
+  // The host check comes first: a refused host never costs a TCP connect.
   check_host(host, false)?
   let alpn_csv = encode_alpn_csv(cfg.alpn)?
+  if !tls_prefers_native_connect() {
+    let t0 = clock_monotonic_us()
+    let fd = match dial::tcp_connect_timeout(w, host, port, cfg.connect_timeout_ms) {
+      Ok(fd) => fd
+      Err(e) => return Err(e.message)
+    }
+    // The handshake gets what the connect left of the budget (at least 1 ms,
+    // so an exhausted budget still ends in a `timed out` error, not no limit).
+    let mut left = cfg.connect_timeout_ms
+    if left > 0 {
+      let spent = ((clock_monotonic_us() - t0) / 1000L).to_int()
+      left = if left - spent > 0 { left - spent } else { 1 }
+    }
+    match tls_wrap_fd_with(w, fd, host, port, TlsConfig::{ ..cfg, connect_timeout_ms: left }) {
+      Ok(c) => return Ok(c)
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+  }
   let out_fd = ptr_alloc(8L)
   ptr_write_i32(out_fd, 0L, -1)
   let err_buf = ptr_alloc(512L)
