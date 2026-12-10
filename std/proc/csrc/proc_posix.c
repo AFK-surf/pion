@@ -3,7 +3,10 @@
  * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
  * far returned), -2 an output stream over `max_bytes` (output so far returned,
  * `err_buf` = std/ioerr FileTooLarge record), -1 error (an ioerr record, no
- * output; -1 and -2 are told apart by the return code, not the record); it never signals or reaps the child and closes its stdin. */
+ * output; -1 and -2 are told apart by the return code, not the record); it closes
+ * the child's stdin and neither signals nor reaps the child, except with
+ * kill_group_on_reap: then the child's exit ends the call, what is left of
+ * its group is killed and the child reaped (reap_now). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
