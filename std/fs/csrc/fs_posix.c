@@ -440,7 +440,7 @@ static int remove_dir_contents(int dfd, int depth, char *err_buf, int32_t err_ca
     if (!d) {
         int e = errno;
         close(dfd);
-        set_errno_err(err_buf, err_cap, "remove_all: opendir failed", e);
+        set_errno_err(err_buf, err_cap, "opendir failed", e);
         return -1;
     }
     for (;;) {
@@ -453,7 +453,7 @@ static int remove_dir_contents(int dfd, int depth, char *err_buf, int32_t err_ca
                 if (errno != 0) {
                     int e = errno;
                     closedir(d);
-                    set_errno_err(err_buf, err_cap, "remove_all: readdir failed", e);
+                    set_errno_err(err_buf, err_cap, "readdir failed", e);
                     return -1;
                 }
                 break;
@@ -478,7 +478,7 @@ static int remove_entry(int pfd, const char *nm, unsigned char dtype, int depth,
     if (!is_dir) {
         if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) return 1;
         if (errno != EISDIR && errno != EPERM) {
-            set_entry_err(err_buf, err_cap, "remove_all: unlink failed", nm, errno);
+            set_entry_err(err_buf, err_cap, "unlink failed", nm, errno);
             return -1;
         }
         /* Linux EISDIR / macOS EPERM: it was replaced by a directory. */
@@ -491,17 +491,17 @@ static int remove_entry(int pfd, const char *nm, unsigned char dtype, int depth,
             if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) return 1;
             e = errno;
         }
-        set_entry_err(err_buf, err_cap, "remove_all: open failed", nm, e);
+        set_entry_err(err_buf, err_cap, "open failed", nm, e);
         return -1;
     }
     if (depth + 1 > FS_RM_MAX_DEPTH) {
         close(cfd);
-        set_entry_err(err_buf, err_cap, "remove_all: directory tree deeper than 4096 levels", nm, ELOOP);
+        set_entry_err(err_buf, err_cap, "directory tree deeper than 4096 levels", nm, ELOOP);
         return -1;
     }
     if (remove_dir_contents(cfd, depth + 1, err_buf, err_cap) != 0) return -1;
     if (unlinkat(pfd, nm, AT_REMOVEDIR) != 0 && errno != ENOENT) {
-        set_entry_err(err_buf, err_cap, "remove_all: rmdir failed", nm, errno);
+        set_entry_err(err_buf, err_cap, "rmdir failed", nm, errno);
         return -1;
     }
     return 1;
@@ -514,12 +514,12 @@ int32_t pion_fs_std_remove_all(const char *path, int32_t len, char *err_buf, int
     struct stat st;
     if (lstat(path, &st) != 0) {
         if (errno == ENOENT) return 0;
-        set_errno_err(err_buf, err_cap, "remove_all: lstat failed", errno);
+        set_errno_err(err_buf, err_cap, "lstat failed", errno);
         return -1;
     }
     if (!S_ISDIR(st.st_mode)) {
         if (unlink(path) == 0 || errno == ENOENT) return 0;
-        set_errno_err(err_buf, err_cap, "remove_all: unlink failed", errno);
+        set_errno_err(err_buf, err_cap, "unlink failed", errno);
         return -1;
     }
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -530,12 +530,12 @@ int32_t pion_fs_std_remove_all(const char *path, int32_t len, char *err_buf, int
             if (unlink(path) == 0 || errno == ENOENT) return 0;
             e = errno;
         }
-        set_errno_err(err_buf, err_cap, "remove_all: open failed", e);
+        set_errno_err(err_buf, err_cap, "open failed", e);
         return -1;
     }
     if (remove_dir_contents(fd, 0, err_buf, err_cap) != 0) return -1;
     if (rmdir(path) != 0 && errno != ENOENT) {
-        set_errno_err(err_buf, err_cap, "remove_all: rmdir failed", errno);
+        set_errno_err(err_buf, err_cap, "rmdir failed", errno);
         return -1;
     }
     return 0;
@@ -1087,7 +1087,7 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
 int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return -1;
     if (mode < 0 || mode > 07777) {
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_permissions: mode must be within 0..0o7777");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
         return -1;
     }
     int rc;
@@ -1184,8 +1184,7 @@ static int full_sync(int fd) {
 
 /* Atomic replace, in three steps (`write_atomic` is create + write +
  * commit):
- *  - `atomic_create`: a new temporary `.<name>.tmp-<16 hex>` (or
- *    `.pion-tmp-<16 hex>` when `<name>` is too long for that) is created with
+ *  - `atomic_create`: a new temporary (named by the caller) is created with
  *    `O_EXCL` beside the target, so the final step is a same-directory
  *    rename; the target's directory stays open for that rename and its
  *    `fsync`, and the permission bits of an existing regular-file target are
@@ -1197,27 +1196,31 @@ static int full_sync(int fd) {
  *  - `atomic_abort`: closes and removes the temporary.
  * Commit and abort always consume both descriptors. */
 
-/* malloc'd path of the new temporary (NULL on error); `*fd_out` its
+/* Creates the temporary `tname` (chosen by the caller, `fs.pion`
+ * `atomic_temp_name`) beside `path`: its malloc'd path, or NULL on error
+ * (`*fd_out` -2 when the name is taken: pick another). `*fd_out` its
  * descriptor, `*dir_out` the target directory's, `*mode_out` the bits to
  * give it on commit (-1: leave as created). */
-char *pion_fs_std_atomic_create(const char *path, int32_t len, int64_t *fd_out, int64_t *dir_out,
-                                int64_t *mode_out, char *err_buf, int32_t err_cap) {
-    if (!check_path(path, len, err_buf, err_cap)) return NULL;
+char *pion_fs_std_atomic_create(const char *path, int32_t len, const char *tname, int32_t tlen,
+                                int64_t *fd_out, int64_t *dir_out, int64_t *mode_out,
+                                char *err_buf, int32_t err_cap) {
+    *fd_out = -1;
+    if (!check_path(path, len, err_buf, err_cap) || !check_path(tname, tlen, err_buf, err_cap)) return NULL;
     const char *base = NULL;
     char *dir = split_dir(path, &base);
     if (!dir) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "write_atomic: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return NULL;
     }
     if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
         free(dir);
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write_atomic: path must name a file");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must name a file");
         return NULL;
     }
     int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         free(dir);
-        set_errno_err(err_buf, err_cap, "write_atomic: open directory failed", errno);
+        set_errno_err(err_buf, err_cap, "open directory failed", errno);
         return NULL;
     }
     struct stat tst;
@@ -1226,7 +1229,7 @@ char *pion_fs_std_atomic_create(const char *path, int32_t len, int64_t *fd_out, 
         if (S_ISDIR(tst.st_mode)) {
             free(dir);
             close(dfd);
-            set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "write_atomic: target is a directory");
+            set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "target is a directory");
             return NULL;
         }
         if (S_ISREG(tst.st_mode)) keep_mode = (int)(tst.st_mode & 07777);
@@ -1234,37 +1237,31 @@ char *pion_fs_std_atomic_create(const char *path, int32_t len, int64_t *fd_out, 
         int e = errno;
         free(dir);
         close(dfd);
-        set_errno_err(err_buf, err_cap, "write_atomic: lstat target failed", e);
+        set_errno_err(err_buf, err_cap, "lstat target failed", e);
         return NULL;
     }
-    size_t blen = strlen(base), dl = strlen(dir);
-    char *tmp = (char *)malloc(dl + blen + 34);
+    size_t dl = strlen(dir);
+    char *tmp = (char *)malloc(dl + (size_t)tlen + 2);
     if (!tmp) {
         free(dir);
         close(dfd);
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "write_atomic: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return NULL;
     }
-    /* `tmp` holds `<dir>/<name>`; the name alone is what openat uses. */
+    /* `tmp` holds `<dir>/<tname>`; the name alone is what openat uses. */
     int slash = !(dl == 1 && dir[0] == '/');
-    char *name = NULL;
-    int fd = -1;
-    for (int tries = 0; tries < 100 && fd < 0; tries++) {
-        unsigned long long r = (unsigned long long)pion_fs_std_random();
-        if (blen + 23 <= 255) snprintf(tmp, dl + blen + 34, "%s%s.%s.tmp-%016llx", dir, slash ? "/" : "", base, r);
-        else snprintf(tmp, dl + blen + 34, "%s%s.pion-tmp-%016llx", dir, slash ? "/" : "", r);
-        name = tmp + dl + (slash ? 1 : 0);
-        do {
-            fd = openat(dfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, keep_mode >= 0 ? 0600 : 0666);
-        } while (fd < 0 && errno == EINTR);
-        if (fd < 0 && errno != EEXIST) break;
-    }
+    snprintf(tmp, dl + (size_t)tlen + 2, "%s%s%s", dir, slash ? "/" : "", tname);
+    int fd;
+    do {
+        fd = openat(dfd, tname, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, keep_mode >= 0 ? 0600 : 0666);
+    } while (fd < 0 && errno == EINTR);
     free(dir);
     if (fd < 0) {
         int e = errno;
         free(tmp);
         close(dfd);
-        set_errno_err(err_buf, err_cap, "write_atomic: create temporary failed", e);
+        set_errno_err(err_buf, err_cap, "create temporary failed", e);
+        if (e == EEXIST) *fd_out = -2; /* the caller picks another name */
         return NULL;
     }
     *fd_out = fd;
@@ -1286,7 +1283,7 @@ int32_t pion_fs_std_atomic_abort(int64_t fd, int64_t dirfd, const char *tmp, int
     int32_t rc = 0;
     if (dirfd >= 0) {
         if (unlinkat((int)dirfd, last_name(tmp), 0) != 0 && errno != ENOENT) {
-            set_errno_err(err_buf, err_cap, "write_atomic: remove temporary failed", errno);
+            set_errno_err(err_buf, err_cap, "remove temporary failed", errno);
             rc = -1;
         }
         close((int)dirfd);
@@ -1300,26 +1297,26 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
     (void)plen;
     char scratch[PION_IOERR_RECORD_CAP];
     if (fd < 0 || dirfd < 0) {
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write_atomic: the temporary file was closed before commit");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "the temporary file was closed before commit");
         (void)pion_fs_std_atomic_abort(fd, dirfd, tmp, tlen, scratch, (int32_t)sizeof scratch);
         return -1;
     }
     int ok = 1;
     if (keep_mode >= 0 && fchmod((int)fd, (mode_t)keep_mode) != 0) {
-        set_errno_err(err_buf, err_cap, "write_atomic: fchmod failed", errno);
+        set_errno_err(err_buf, err_cap, "fchmod failed", errno);
         ok = 0;
     }
     if (ok && full_sync((int)fd) != 0) {
-        set_errno_err(err_buf, err_cap, "write_atomic: fsync failed", errno);
+        set_errno_err(err_buf, err_cap, "fsync failed", errno);
         ok = 0;
     }
     if (close((int)fd) != 0 && ok && errno != EINTR) {
-        set_errno_err(err_buf, err_cap, "write_atomic: close failed", errno);
+        set_errno_err(err_buf, err_cap, "close failed", errno);
         ok = 0;
     }
     if (ok && renameat((int)dirfd, last_name(tmp), (int)dirfd, last_name(path)) != 0) {
         int e = errno;
-        set_errno_err(err_buf, err_cap, "write_atomic: rename failed", e);
+        set_errno_err(err_buf, err_cap, "rename failed", e);
         /* The target became a directory meanwhile. */
         if (e == EISDIR || e == ENOTEMPTY || e == EEXIST) pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, e);
         ok = 0;
@@ -1333,7 +1330,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
      * more to offer. */
     int32_t rc = 0;
     if (full_sync((int)dirfd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP) {
-        set_errno_err(err_buf, err_cap, "write_atomic: fsync directory failed (the new content is in place)", errno);
+        set_errno_err(err_buf, err_cap, "fsync directory failed (the new content is in place)", errno);
         rc = -1;
     }
     close((int)dirfd);
@@ -1398,14 +1395,14 @@ static int name_cmp(const void *a, const void *b) {
 static char **list_names(int fd, char *err_buf, int32_t err_cap) {
     int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) {
-        set_errno_err(err_buf, err_cap, "copy_all: dup failed", errno);
+        set_errno_err(err_buf, err_cap, "dup failed", errno);
         return NULL;
     }
     DIR *d = fdopendir(dup_fd);
     if (!d) {
         int e = errno;
         close(dup_fd);
-        set_errno_err(err_buf, err_cap, "copy_all: opendir failed", e);
+        set_errno_err(err_buf, err_cap, "opendir failed", e);
         return NULL;
     }
     rewinddir(d);
@@ -1443,7 +1440,7 @@ static char **list_names(int fd, char *err_buf, int32_t err_cap) {
             for (size_t i = 0; i < n; i++) free(names[i]);
             free(names);
         }
-        set_errno_err(err_buf, err_cap, "copy_all: readdir failed", fail);
+        set_errno_err(err_buf, err_cap, "readdir failed", fail);
         return NULL;
     }
     names[n] = NULL;
@@ -1477,7 +1474,7 @@ static int copy_reg_at(int in, const struct stat *st, int dfd, const char *name,
 #ifdef __APPLE__
     if (fclonefileat(in, dfd, name, 0) == 0) return 0;
     if (errno == EEXIST) {
-        set_entry_err(err_buf, err_cap, "copy_all: destination exists", name, EEXIST);
+        set_entry_err(err_buf, err_cap, "destination exists", name, EEXIST);
         return -1;
     }
 #endif
@@ -1486,16 +1483,16 @@ static int copy_reg_at(int in, const struct stat *st, int dfd, const char *name,
         out = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     } while (out < 0 && errno == EINTR);
     if (out < 0) {
-        set_entry_err(err_buf, err_cap, "copy_all: create failed", name, errno);
+        set_entry_err(err_buf, err_cap, "create failed", name, errno);
         return -1;
     }
     int ok = copy_data(in, out, st, err_buf, err_cap) >= 0;
     if (ok && fchmod(out, perm) != 0) {
-        set_entry_err(err_buf, err_cap, "copy_all: fchmod failed", name, errno);
+        set_entry_err(err_buf, err_cap, "fchmod failed", name, errno);
         ok = 0;
     }
     if (close(out) != 0 && ok && errno != EINTR) {
-        set_entry_err(err_buf, err_cap, "copy_all: close failed", name, errno);
+        set_entry_err(err_buf, err_cap, "close failed", name, errno);
         ok = 0;
     }
     if (!ok) {
@@ -1517,7 +1514,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
         struct stat st;
         if (fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) return 0;
-            set_entry_err(err_buf, err_cap, "copy_all: lstat failed", name, errno);
+            set_entry_err(err_buf, err_cap, "lstat failed", name, errno);
             return -1;
         }
         if (pion_fs_std_copy_hook) pion_fs_std_copy_hook(sfd, name);
@@ -1526,14 +1523,14 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             if (!target) {
                 if (errno == ENOENT) return 0;
                 if (errno == EINVAL) continue; /* no longer a link */
-                set_entry_err(err_buf, err_cap, "copy_all: readlink failed", name, errno);
+                set_entry_err(err_buf, err_cap, "readlink failed", name, errno);
                 return -1;
             }
             int rc = symlinkat(target, dfd, dname);
             int e = errno;
             free(target);
             if (rc != 0) {
-                set_entry_err(err_buf, err_cap, "copy_all: symlink failed", name, e);
+                set_entry_err(err_buf, err_cap, "symlink failed", name, e);
                 return -1;
             }
             return 0;
@@ -1543,28 +1540,28 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             if (cfd < 0) {
                 if (errno == ENOENT) return 0;
                 if (errno == ENOTDIR || errno == ELOOP) continue; /* replaced meanwhile */
-                set_entry_err(err_buf, err_cap, "copy_all: open failed", name, errno);
+                set_entry_err(err_buf, err_cap, "open failed", name, errno);
                 return -1;
             }
             struct stat cst;
             if (fstat(cfd, &cst) != 0) {
-                set_entry_err(err_buf, err_cap, "copy_all: fstat failed", name, errno);
+                set_entry_err(err_buf, err_cap, "fstat failed", name, errno);
                 close(cfd);
                 return -1;
             }
             if (cx->have_dst && cst.st_dev == cx->dst_dev && cst.st_ino == cx->dst_ino) {
                 close(cfd);
-                set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy_all: the destination is inside the source");
+                set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "the destination is inside the source");
                 return -1;
             }
             if (depth + 1 > FS_CP_MAX_DEPTH) {
                 close(cfd);
-                set_entry_err(err_buf, err_cap, "copy_all: directory tree deeper than 4096 levels", name, ELOOP);
+                set_entry_err(err_buf, err_cap, "directory tree deeper than 4096 levels", name, ELOOP);
                 return -1;
             }
             int created = mkdirat(dfd, dname, 0700) == 0;
             if (!created && errno != EEXIST) {
-                set_entry_err(err_buf, err_cap, "copy_all: mkdir failed", name, errno);
+                set_entry_err(err_buf, err_cap, "mkdir failed", name, errno);
                 close(cfd);
                 return -1;
             }
@@ -1573,14 +1570,14 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
                 int e = errno;
                 /* Something else (a file, or a link we refuse to follow) is
                  * in the way: not a directory. */
-                set_entry_err(err_buf, err_cap, "copy_all: destination is not a directory", name, e);
+                set_entry_err(err_buf, err_cap, "destination is not a directory", name, e);
                 if (e == ELOOP) pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, e);
                 close(cfd);
                 return -1;
             }
             int rc = copy_dir_contents(cfd, dcfd, depth + 1, cx, err_buf, err_cap);
             if (rc == 0 && created && fchmod(dcfd, cst.st_mode & 07777) != 0) {
-                set_entry_err(err_buf, err_cap, "copy_all: fchmod failed", name, errno);
+                set_entry_err(err_buf, err_cap, "fchmod failed", name, errno);
                 rc = -1;
             }
             close(dcfd);
@@ -1593,12 +1590,12 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             if (in < 0) {
                 if (errno == ENOENT) return 0;
                 if (errno == ELOOP) continue;
-                set_entry_err(err_buf, err_cap, "copy_all: open failed", name, errno);
+                set_entry_err(err_buf, err_cap, "open failed", name, errno);
                 return -1;
             }
             struct stat ist;
             if (fstat(in, &ist) != 0) {
-                set_entry_err(err_buf, err_cap, "copy_all: fstat failed", name, errno);
+                set_entry_err(err_buf, err_cap, "fstat failed", name, errno);
                 close(in);
                 return -1;
             }
@@ -1612,10 +1609,10 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             close(in);
             return rc;
         }
-        set_entry_err(err_buf, err_cap, "copy_all: not a regular file, directory or symbolic link", name, EINVAL);
+        set_entry_err(err_buf, err_cap, "not a regular file, directory or symbolic link", name, EINVAL);
         return -1;
     }
-    set_entry_err(err_buf, err_cap, "copy_all: the entry keeps changing", name, EAGAIN);
+    set_entry_err(err_buf, err_cap, "the entry keeps changing", name, EAGAIN);
     return -1;
 }
 
@@ -1636,22 +1633,22 @@ int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int
     int32_t rc = -1;
     int spfd = -1, dpfd = -1;
     if (!sdir || !ddir) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         goto done;
     }
     spfd = open(sdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (spfd < 0) {
-        set_errno_err(err_buf, err_cap, "copy_all: open source directory failed", errno);
+        set_errno_err(err_buf, err_cap, "open source directory failed", errno);
         goto done;
     }
     dpfd = open(ddir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dpfd < 0) {
-        set_errno_err(err_buf, err_cap, "copy_all: open destination directory failed", errno);
+        set_errno_err(err_buf, err_cap, "open destination directory failed", errno);
         goto done;
     }
     struct stat sst;
     if (fstatat(spfd, sbase, &sst, AT_SYMLINK_NOFOLLOW) != 0) {
-        set_errno_err(err_buf, err_cap, "copy_all: lstat source failed", errno);
+        set_errno_err(err_buf, err_cap, "lstat source failed", errno);
         goto done;
     }
     if (S_ISDIR(sst.st_mode)) {
@@ -1659,29 +1656,29 @@ int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int
          * through a symlink the caller named; below it nothing is followed. */
         int created = mkdirat(dpfd, dbase, 0700) == 0;
         if (!created && errno != EEXIST) {
-            set_errno_err(err_buf, err_cap, "copy_all: mkdir destination failed", errno);
+            set_errno_err(err_buf, err_cap, "mkdir destination failed", errno);
             goto done;
         }
         int dfd = openat(dpfd, dbase, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dfd < 0) {
-            set_errno_err(err_buf, err_cap, "copy_all: destination is not a directory", errno);
+            set_errno_err(err_buf, err_cap, "destination is not a directory", errno);
             goto done;
         }
         int sfd = openat(spfd, sbase, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (sfd < 0) {
-            set_errno_err(err_buf, err_cap, "copy_all: open source failed", errno);
+            set_errno_err(err_buf, err_cap, "open source failed", errno);
             close(dfd);
             goto done;
         }
         struct stat dst_st, src_st;
         if (fstat(dfd, &dst_st) != 0 || fstat(sfd, &src_st) != 0) {
-            set_errno_err(err_buf, err_cap, "copy_all: fstat failed", errno);
+            set_errno_err(err_buf, err_cap, "fstat failed", errno);
             close(sfd);
             close(dfd);
             goto done;
         }
         if (dst_st.st_dev == src_st.st_dev && dst_st.st_ino == src_st.st_ino) {
-            set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy_all: source and destination are the same directory");
+            set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "source and destination are the same directory");
             close(sfd);
             close(dfd);
             goto done;
@@ -1691,7 +1688,7 @@ int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int
         cx.have_dst = 1;
         rc = copy_dir_contents(sfd, dfd, 0, &cx, err_buf, err_cap) == 0 ? 0 : -1;
         if (rc == 0 && created && fchmod(dfd, src_st.st_mode & 07777) != 0) {
-            set_errno_err(err_buf, err_cap, "copy_all: fchmod destination failed", errno);
+            set_errno_err(err_buf, err_cap, "fchmod destination failed", errno);
             rc = -1;
         }
         close(sfd);

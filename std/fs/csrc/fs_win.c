@@ -774,7 +774,7 @@ static void set_win_err_at(char *buf, int32_t cap, const char *ctx, const WCHAR 
  * enumeration may skip while its directory changes are still removed. */
 static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int32_t err_cap) {
     if (depth > 4096) {
-        set_win_err_at(err_buf, err_cap, "remove_all: directory tree deeper than 4096 levels", wp, ERROR_CANT_RESOLVE_FILENAME);
+        set_win_err_at(err_buf, err_cap, "directory tree deeper than 4096 levels", wp, ERROR_CANT_RESOLVE_FILENAME);
         return -1;
     }
     HANDLE h = open_entry(wp);
@@ -784,7 +784,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
          * (POSIX `lstat` says ENOTDIR). */
         int32_t below = depth == 0 && e == ERROR_PATH_NOT_FOUND ? wpath_not_found_kind(wp) : -1;
         if (is_not_found(e) && below < 0) return 0;
-        set_win_err_at(err_buf, err_cap, "remove_all: open failed", wp, e);
+        set_win_err_at(err_buf, err_cap, "open failed", wp, e);
         if (below >= 0) pion_ioerr_tag(err_buf, err_cap, below, (int64_t)e);
         return -1;
     }
@@ -792,7 +792,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
         WCHAR *pat = join_star(wp);
         if (!pat) {
             CloseHandle(h);
-            set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "remove_all: out of memory");
+            set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
             return -1;
         }
         int rc = 0;
@@ -803,7 +803,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
             if (fh == INVALID_HANDLE_VALUE) {
                 DWORD e = GetLastError();
                 if (e != ERROR_FILE_NOT_FOUND) {
-                    set_win_err_at(err_buf, err_cap, "remove_all: FindFirstFileExW failed", wp, e);
+                    set_win_err_at(err_buf, err_cap, "FindFirstFileExW failed", wp, e);
                     rc = -1;
                 }
                 break;
@@ -813,7 +813,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
                 seen++;
                 WCHAR *child = join_child(wp, fd.cFileName);
                 if (!child) {
-                    set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "remove_all: out of memory");
+                    set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
                     rc = -1;
                     break;
                 }
@@ -824,7 +824,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
             if (rc == 0) {
                 DWORD e = GetLastError();
                 if (e != ERROR_NO_MORE_FILES) {
-                    set_win_err_at(err_buf, err_cap, "remove_all: FindNextFileW failed", wp, e);
+                    set_win_err_at(err_buf, err_cap, "FindNextFileW failed", wp, e);
                     rc = -1;
                 }
             }
@@ -845,7 +845,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
     CloseHandle(h);
     if (ok == 2) *classic = 1;
     if (!ok && !is_not_found(e)) {
-        set_win_err_at(err_buf, err_cap, "remove_all: delete failed", wp, e);
+        set_win_err_at(err_buf, err_cap, "delete failed", wp, e);
         return -1;
     }
     return 0;
@@ -1398,7 +1398,7 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
     if (!wp) return -1;
     if (mode < 0 || mode > 07777) {
         free(wp);
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_permissions: mode must be within 0..0o7777");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
         return -1;
     }
     HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
@@ -1406,7 +1406,7 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
-        set_win_err(err_buf, err_cap, "set_permissions: open failed", e);
+        set_win_err(err_buf, err_cap, "open failed", e);
         fix_below_file(err_buf, err_cap, wp, e);
         free(wp);
         return -1;
@@ -1415,7 +1415,7 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
     FILE_BASIC_INFO bi;
     int32_t rc = 0;
     if (!GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi)) {
-        set_win_err(err_buf, err_cap, "set_permissions: GetFileInformationByHandleEx failed", GetLastError());
+        set_win_err(err_buf, err_cap, "GetFileInformationByHandleEx failed", GetLastError());
         rc = -1;
     } else {
         DWORD a = bi.FileAttributes;
@@ -1426,7 +1426,7 @@ int32_t pion_fs_std_chmod(const char *path, int32_t len, int32_t mode, char *err
             memset(&nb, 0, sizeof nb); /* zero times: leave them unchanged */
             nb.FileAttributes = na;
             if (!SetFileInformationByHandle(h, FileBasicInfo, &nb, sizeof nb)) {
-                set_win_err(err_buf, err_cap, "set_permissions: SetFileInformationByHandle failed", GetLastError());
+                set_win_err(err_buf, err_cap, "SetFileInformationByHandle failed", GetLastError());
                 rc = -1;
             }
         }
@@ -1636,64 +1636,62 @@ static char *split_dir_u8(const char *path, const char **base) {
  * `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`. NTFS journals the rename
  * itself; there is no directory flush. `atomic_abort` deletes the temporary
  * through its handle. `*dir_out` is always -1. */
-char *pion_fs_std_atomic_create(const char *path, int32_t len, int64_t *fd_out, int64_t *dir_out,
-                                int64_t *mode_out, char *err_buf, int32_t err_cap) {
+char *pion_fs_std_atomic_create(const char *path, int32_t len, const char *tname, int32_t tlen,
+                                int64_t *fd_out, int64_t *dir_out, int64_t *mode_out,
+                                char *err_buf, int32_t err_cap) {
+    *fd_out = -1;
+    if (!tname || tlen <= 0 || strlen(tname) != (size_t)tlen) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "temporary name must be non-empty and NUL-free");
+        return NULL;
+    }
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return NULL;
     const char *base = NULL;
     char *dir = split_dir_u8(path, &base);
     if (!dir) {
         free(wp);
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "write_atomic: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return NULL;
     }
     if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
         free(wp);
         free(dir);
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write_atomic: path must name a file");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must name a file");
         return NULL;
     }
     DWORD ta = GetFileAttributesW(wp);
     free(wp);
     if (ta != INVALID_FILE_ATTRIBUTES && (ta & FILE_ATTRIBUTE_DIRECTORY) && !(ta & FILE_ATTRIBUTE_REPARSE_POINT)) {
         free(dir);
-        set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "write_atomic: target is a directory");
+        set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "target is a directory");
         return NULL;
     }
     int ro = ta != INVALID_FILE_ATTRIBUTES && !(ta & FILE_ATTRIBUTE_REPARSE_POINT) && (ta & FILE_ATTRIBUTE_READONLY);
-    size_t dl = strlen(dir), bl = strlen(base);
-    char *tmp8 = (char *)malloc(dl + bl + 40);
+    size_t dl = strlen(dir);
+    char *tmp8 = (char *)malloc(dl + (size_t)tlen + 2);
     if (!tmp8) {
         free(dir);
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "write_atomic: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return NULL;
     }
     int sep = !(dl == 1 && dir[0] == '.') && dl > 0 && dir[dl - 1] != '\\' && dir[dl - 1] != '/' && !(dl == 2 && dir[1] == ':');
     const char *prefix = (dl == 1 && dir[0] == '.') ? "" : dir;
+    snprintf(tmp8, dl + (size_t)tlen + 2, "%s%s%s", prefix, sep ? "\\" : "", tname);
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
-    WCHAR *wtmp = NULL;
-    for (int tries = 0; tries < 100 && h == INVALID_HANDLE_VALUE; tries++) {
-        unsigned long long r = (unsigned long long)pion_fs_std_random();
-        if (bl + 23 <= 255) snprintf(tmp8, dl + bl + 40, "%s%s.%s.tmp-%016llx", prefix, sep ? "\\" : "", base, r);
-        else snprintf(tmp8, dl + bl + 40, "%s%s.pion-tmp-%016llx", prefix, sep ? "\\" : "", r);
-        free(wtmp);
-        wtmp = utf8_to_wide(tmp8);
-        if (!wtmp) {
-            e = ERROR_NOT_ENOUGH_MEMORY;
-            break;
-        }
+    WCHAR *wtmp = utf8_to_wide(tmp8);
+    if (!wtmp) {
+        e = ERROR_NO_UNICODE_TRANSLATION;
+    } else {
         wtmp = long_path(wtmp);
         h = CreateFileW(wtmp, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h == INVALID_HANDLE_VALUE) {
-            e = GetLastError();
-            if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) break;
-        }
+        if (h == INVALID_HANDLE_VALUE) e = GetLastError();
     }
     free(dir);
     if (h == INVALID_HANDLE_VALUE) {
-        set_win_err(err_buf, err_cap, "write_atomic: create temporary failed", e);
+        set_win_err(err_buf, err_cap, "create temporary failed", e);
         if (wtmp) fix_below_file(err_buf, err_cap, wtmp, e);
+        if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) *fd_out = -2; /* pick another name */
         free(wtmp);
         free(tmp8);
         return NULL;
@@ -1720,7 +1718,7 @@ int32_t pion_fs_std_atomic_abort(int64_t fd, int64_t dirfd, const char *tmp, int
     if (!DeleteFileW(wt)) {
         DWORD e = GetLastError();
         if (!is_not_found(e)) {
-            set_win_err(err_buf, err_cap, "write_atomic: remove temporary failed", e);
+            set_win_err(err_buf, err_cap, "remove temporary failed", e);
             rc = -1;
         }
     }
@@ -1733,7 +1731,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
                                   char *err_buf, int32_t err_cap) {
     char scratch[PION_IOERR_RECORD_CAP];
     if (fd < 0) {
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write_atomic: the temporary file was closed before commit");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "the temporary file was closed before commit");
         (void)pion_fs_std_atomic_abort(-1, dirfd, tmp, tlen, scratch, (int32_t)sizeof scratch);
         return -1;
     }
@@ -1746,7 +1744,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
     wp = long_path_ex(wp, 1);
     int ok = 1;
     if (!FlushFileBuffers(h)) {
-        set_win_err(err_buf, err_cap, "write_atomic: FlushFileBuffers failed", GetLastError());
+        set_win_err(err_buf, err_cap, "FlushFileBuffers failed", GetLastError());
         ok = 0;
     }
     if (ok && keep_mode >= 0) {
@@ -1754,7 +1752,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
         memset(&nb, 0, sizeof nb);
         nb.FileAttributes = FILE_ATTRIBUTE_READONLY;
         if (!SetFileInformationByHandle(h, FileBasicInfo, &nb, sizeof nb)) {
-            set_win_err(err_buf, err_cap, "write_atomic: set read-only failed", GetLastError());
+            set_win_err(err_buf, err_cap, "set read-only failed", GetLastError());
             ok = 0;
         }
     }
@@ -1773,7 +1771,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
                 free(wt);
             }
             if (re != 0) {
-                set_win_err(err_buf, err_cap, "write_atomic: rename failed", re);
+                set_win_err(err_buf, err_cap, "rename failed", re);
                 if (wpath_is_dir(wp)) pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)re);
                 ok = 0;
             }
@@ -1887,21 +1885,21 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
 static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, int32_t err_cap) {
     BYTE *buf = (BYTE *)malloc(FS_REPARSE_MAX);
     if (!buf) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return -1;
     }
     DWORD got = 0, e = 0;
     char *t8 = NULL;
     if (!read_reparse(h, buf, &got, &e) || !(t8 = reparse_target(buf, got, &e))) {
         free(buf);
-        set_win_err_at(err_buf, err_cap, "copy_all: read link failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "read link failed", wd, e);
         return -1;
     }
     free(buf);
     WCHAR *wt = utf8_to_wide(t8);
     free(t8);
     if (!wt) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return -1;
     }
     DWORD flags = (attrs & FILE_ATTRIBUTE_DIRECTORY) ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
@@ -1913,7 +1911,7 @@ static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, 
     }
     free(wt);
     if (!ok) {
-        set_win_err_at(err_buf, err_cap, "copy_all: CreateSymbolicLinkW failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "CreateSymbolicLinkW failed", wd, e);
         if (e == ERROR_ACCESS_DENIED && GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) {
             pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);
         }
@@ -1927,19 +1925,19 @@ static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, 
 static int wcopy_junction(HANDLE h, const WCHAR *wd, char *err_buf, int32_t err_cap) {
     BYTE *buf = (BYTE *)malloc(FS_REPARSE_MAX);
     if (!buf) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return -1;
     }
     DWORD got = 0, e = 0;
     if (!read_reparse(h, buf, &got, &e)) {
         free(buf);
-        set_win_err_at(err_buf, err_cap, "copy_all: read junction failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "read junction failed", wd, e);
         return -1;
     }
     if (!CreateDirectoryW(wd, NULL)) {
         e = GetLastError();
         free(buf);
-        set_win_err_at(err_buf, err_cap, "copy_all: CreateDirectoryW failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "CreateDirectoryW failed", wd, e);
         return -1;
     }
     HANDLE dh = CreateFileW(wd, GENERIC_WRITE | DELETE, 0, NULL, OPEN_EXISTING,
@@ -1950,7 +1948,7 @@ static int wcopy_junction(HANDLE h, const WCHAR *wd, char *err_buf, int32_t err_
     e = ok ? 0 : GetLastError();
     free(buf);
     if (!ok) {
-        set_win_err_at(err_buf, err_cap, "copy_all: set junction failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "set junction failed", wd, e);
         if (dh != INVALID_HANDLE_VALUE) {
             DWORD de = 0;
             (void)delete_handle(dh, &de);
@@ -1971,11 +1969,11 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
                      char *err_buf, int32_t err_cap) {
     DWORD vol, hi, lo;
     if (cx->have_dst && handle_id(h, &vol, &hi, &lo) && vol == cx->dst_vol && hi == cx->dst_hi && lo == cx->dst_lo) {
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy_all: the destination is inside the source");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "the destination is inside the source");
         return -1;
     }
     if (depth > 4096) {
-        set_win_err_at(err_buf, err_cap, "copy_all: directory tree deeper than 4096 levels", ws, ERROR_CANT_RESOLVE_FILENAME);
+        set_win_err_at(err_buf, err_cap, "directory tree deeper than 4096 levels", ws, ERROR_CANT_RESOLVE_FILENAME);
         return -1;
     }
     int created = CreateDirectoryW(wd, NULL) ? 1 : 0;
@@ -1983,7 +1981,7 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
         DWORD e = GetLastError();
         DWORD da = GetFileAttributesW(wd);
         if (e != ERROR_ALREADY_EXISTS || da == INVALID_FILE_ATTRIBUTES) {
-            set_win_err_at(err_buf, err_cap, "copy_all: CreateDirectoryW failed", wd, e);
+            set_win_err_at(err_buf, err_cap, "CreateDirectoryW failed", wd, e);
             fix_below_file(err_buf, err_cap, wd, e);
             return -1;
         }
@@ -1992,7 +1990,7 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
         int ok_dir = depth == 0 ? wpath_is_dir(wd) : ((da & FILE_ATTRIBUTE_DIRECTORY) && !(da & FILE_ATTRIBUTE_REPARSE_POINT));
         if (!ok_dir) {
             /* A file, or a link / junction we refuse to follow. */
-            set_win_err_at(err_buf, err_cap, "copy_all: destination is not a directory", wd, e);
+            set_win_err_at(err_buf, err_cap, "destination is not a directory", wd, e);
             pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
             return -1;
         }
@@ -2005,14 +2003,14 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
             cx->have_dst = handle_id(dh, &cx->dst_vol, &cx->dst_hi, &cx->dst_lo);
             CloseHandle(dh);
             if (cx->have_dst && handle_id(h, &sv, &sh, &sl) && sv == cx->dst_vol && sh == cx->dst_hi && sl == cx->dst_lo) {
-                set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy_all: source and destination are the same directory");
+                set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "source and destination are the same directory");
                 return -1;
             }
         }
     }
     WCHAR *pat = join_star(ws);
     if (!pat) {
-        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
         return -1;
     }
     WIN32_FIND_DATAW fd;
@@ -2022,7 +2020,7 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
     if (fh == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         if (e != ERROR_FILE_NOT_FOUND) {
-            set_win_err_at(err_buf, err_cap, "copy_all: FindFirstFileExW failed", ws, e);
+            set_win_err_at(err_buf, err_cap, "FindFirstFileExW failed", ws, e);
             rc = -1;
         }
     } else {
@@ -2033,7 +2031,7 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
             if (!cs || !cd) {
                 free(cs);
                 free(cd);
-                set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy_all: out of memory");
+                set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
                 rc = -1;
                 break;
             }
@@ -2044,7 +2042,7 @@ static int wcopy_dir(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, in
         if (rc == 0) {
             DWORD e = GetLastError();
             if (e != ERROR_NO_MORE_FILES) {
-                set_win_err_at(err_buf, err_cap, "copy_all: FindNextFileW failed", ws, e);
+                set_win_err_at(err_buf, err_cap, "FindNextFileW failed", ws, e);
                 rc = -1;
             }
         }
@@ -2063,7 +2061,7 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         if (depth > 0 && is_not_found(e)) return 0; /* vanished meanwhile */
-        set_win_err_at(err_buf, err_cap, "copy_all: open failed", ws, e);
+        set_win_err_at(err_buf, err_cap, "open failed", ws, e);
         if (depth == 0) fix_below_file(err_buf, err_cap, ws, e);
         return -1;
     }
@@ -2071,7 +2069,7 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
         DWORD e = GetLastError();
         CloseHandle(h);
-        set_win_err_at(err_buf, err_cap, "copy_all: GetFileInformationByHandleEx failed", ws, e);
+        set_win_err_at(err_buf, err_cap, "GetFileInformationByHandleEx failed", ws, e);
         return -1;
     }
     int rc;
@@ -2083,7 +2081,7 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
     } else if (a & FILE_ATTRIBUTE_DIRECTORY) {
         rc = wcopy_dir(h, ws, wd, a, depth, cx, err_buf, err_cap);
     } else if (GetFileType(h) != FILE_TYPE_DISK || (a & FILE_ATTRIBUTE_DEVICE)) {
-        set_win_err_at(err_buf, err_cap, "copy_all: not a regular file, directory or symbolic link", ws, ERROR_INVALID_PARAMETER);
+        set_win_err_at(err_buf, err_cap, "not a regular file, directory or symbolic link", ws, ERROR_INVALID_PARAMETER);
         pion_ioerr_tag(err_buf, err_cap, PION_IOERR_INVALID_INPUT, ERROR_INVALID_PARAMETER);
         rc = -1;
     } else {
@@ -2093,7 +2091,7 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
             rc = 0;
         } else {
             DWORD e = GetLastError();
-            set_win_err_at(err_buf, err_cap, "copy_all: CopyFileExW failed", wd, e);
+            set_win_err_at(err_buf, err_cap, "CopyFileExW failed", wd, e);
             if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS ||
                 (e == ERROR_ACCESS_DENIED && GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES)) {
                 pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);

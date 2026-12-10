@@ -53,7 +53,7 @@ fn parent_path(p : String) -> String {
 }
 
 fn not_a_dir(path : String) -> ioerr::IoError {
-  ioerr::new(ioerr::ErrorKind::NotADirectory, "create_dir_all: exists and is not a directory: " + path)
+  ioerr::new(ioerr::ErrorKind::NotADirectory, "exists and is not a directory: " + path)
 }
 
 fn create_dir_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
@@ -98,7 +98,7 @@ fn create_dir_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
           }
           Err(e) => {
             if ioerr::is_not_found(e) {
-              return Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "create_dir_all: a dangling symbolic link is in the way: " + d))
+              return Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "a dangling symbolic link is in the way: " + d))
             }
             return Err(e)
           }
@@ -222,7 +222,7 @@ fn read_file_impl(path : String) -> Result[Bytes, ioerr::IoError] {
 }
 
 fn too_large() -> ioerr::IoError {
-  ioerr::new(ioerr::ErrorKind::FileTooLarge, "read_file: larger than the 2 GiB Bytes limit")
+  ioerr::new(ioerr::ErrorKind::FileTooLarge, "larger than the 2 GiB Bytes limit")
 }
 
 /// Everything from the current offset to end of file.
@@ -313,7 +313,7 @@ fn read_to_string_impl(path : String) -> Result[String, ioerr::IoError] {
   }
   let bad = utf8_error_at(b)
   if bad >= 0 {
-    return Err(ioerr::new(ioerr::ErrorKind::InvalidData, "read_to_string: invalid UTF-8 at byte " + bad.to_string() + ": " + path))
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidData, "invalid UTF-8 at byte " + bad.to_string() + ": " + path))
   }
   Ok(b.to_string())
 }
@@ -428,11 +428,13 @@ pub struct AtomicFile {
 
 /// Starts replacing `path`: creates the temporary `.<name>.tmp-<16 hex
 /// digits>` in the same directory (`.pion-tmp-<16 hex digits>` when
-/// `<name>` is longer than 232 bytes) with exclusive creation, mode `0o600`
+/// `<name>` is longer than 232 bytes; `is_atomic_temp` recognizes both) with
+/// exclusive creation, mode `0o600`
 /// while written when the target exists (else `0o666` under the umask). The
 /// target is not touched until `atomic_commit`. If the program neither
 /// commits nor aborts (it crashes, or drops the `AtomicFile`), the temporary
-/// stays: remove leftovers of a previous run by that name pattern. A path
+/// stays: find leftovers with `is_atomic_temp` (and see there before
+/// deleting any). A path
 /// ending in a separator, `.` or `..`, or a filesystem root is
 /// `InvalidInput`; a directory at `path` is `IsADirectory`.
 pub fn atomic_create(w : World, path : String) -> Result[AtomicFile, ioerr::IoError] {
@@ -442,32 +444,135 @@ pub fn atomic_create(w : World, path : String) -> Result[AtomicFile, ioerr::IoEr
 
 fn atomic_create_impl(path : String) -> Result[AtomicFile, ioerr::IoError] {
   if entry_path(path) != path {
-    return Err(invalid("write_atomic: path must name a file, not end in a separator: " + path))
+    return Err(invalid("the path must name a file, not end in a separator: " + path))
   }
   let last = last_component(path)
   if last == "" || last == "." || last == ".." || is_root_path(path) {
-    return Err(invalid("write_atomic: path must name a file: " + path))
+    return Err(invalid("the path must name a file: " + path))
   }
-  let cells = ptr_alloc(24L)
-  let err_buf = new_err_buf()
-  let tp = c_fs_atomic_create(path.as_cstr(), path.length(), cells, ptr_offset(cells, 8L), ptr_offset(cells, 16L), err_buf, ERR_BUF_CAP)
-  if ptr_is_null(tp) {
+  let mut tries = 0
+  while tries < 100 {
+    let name = atomic_temp_name(last, random_hex16())
+    let cells = ptr_alloc(24L)
+    let err_buf = new_err_buf()
+    let tp = c_fs_atomic_create(
+      path.as_cstr(),
+      path.length(),
+      name.as_cstr(),
+      name.length(),
+      cells,
+      ptr_offset(cells, 8L),
+      ptr_offset(cells, 16L),
+      err_buf,
+      ERR_BUF_CAP,
+    )
+    if ptr_is_null(tp) {
+      let taken = ptr_read_i64(cells, 0L) == -2L
+      ptr_free(cells)
+      if !taken {
+        return Err(ctx(take_err(err_buf), ": " + path))
+      }
+      ptr_free(err_buf)
+      tries = tries + 1
+      continue
+    }
+    ptr_free(err_buf)
+    let tmp = cstr_to_str(tp)
+    ptr_free(tp)
+    let af = AtomicFile::{
+      file: File::{ handle: ptr_read_i64(cells, 0L), path: tmp },
+      temp_path: tmp,
+      target: path,
+      dir: ptr_read_i64(cells, 8L),
+      keep_mode: ptr_read_i64(cells, 16L),
+      finished: false,
+    }
     ptr_free(cells)
-    return Err(ctx(take_err(err_buf), ": " + path))
+    return Ok(af)
   }
-  ptr_free(err_buf)
-  let tmp = cstr_to_str(tp)
-  ptr_free(tp)
-  let af = AtomicFile::{
-    file: File::{ handle: ptr_read_i64(cells, 0L), path: tmp },
-    temp_path: tmp,
-    target: path,
-    dir: ptr_read_i64(cells, 8L),
-    keep_mode: ptr_read_i64(cells, 16L),
-    finished: false,
+  Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "too many temporary name collisions beside " + path))
+}
+
+// ---- temporary names ---------------------------------------------------------------
+
+let HEX_DIGITS : String = "0123456789abcdef"
+
+/// 64 random bits as 16 lowercase hex digits.
+fn random_hex16() -> String {
+  let v = c_fs_random()
+  let sb = StringBuilder()
+  let mut shift = 60L
+  while shift >= 0L {
+    let d = ((v >> shift) & 15L).to_int()
+    sb.write_string(HEX_DIGITS.view(d, d + 1).to_string())
+    shift = shift - 4L
   }
-  ptr_free(cells)
-  Ok(af)
+  sb.to_string()
+}
+
+/// The temporary name `atomic_create` and `move_path` use beside a target
+/// called `name`: `.<name>.tmp-<token>`, or `.pion-tmp-<token>` when that
+/// would pass 255 bytes (`<name>` longer than 232 bytes). `token` is 16
+/// lowercase hex digits. The single definition `is_atomic_temp` matches.
+fn atomic_temp_name(name : String, token : String) -> String {
+  if name.length() > 232 {
+    ".pion-tmp-" + token
+  } else {
+    "." + name + ".tmp-" + token
+  }
+}
+
+fn is_hex16(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 16 {
+    return false
+  }
+  let mut i = 0
+  while i < 16 {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Whether the file name `name` (a last component, as `read_dir` returns
+/// it) is a temporary that `atomic_create`, `write_atomic` or `move_path`
+/// makes: `.<target>.tmp-<16 lowercase hex digits>` or `.pion-tmp-<16 hex>`.
+/// Pure. A process that dies between `atomic_create` and commit / abort
+/// leaves one behind; this lets a program find them. There is deliberately
+/// no function that deletes them: another process may be writing that very
+/// file right now, and only the caller can tell it is abandoned — e.g. it
+/// is older than any write could take, or the program holds the lock that
+/// all its writers take. A typical cleanup at start-up, under such a lock:
+///
+/// ```
+/// for e in fs::read_dir(w, dir)? {
+///   if fs::is_atomic_temp(e.name) {
+///     let p = fs::join(dir, e.name)
+///     let m = fs::lstat(w, p)?
+///     if clock_now_ms(w) - m.mtime_ms > 3600000L { fs::remove_file(w, p)? }
+///   }
+/// }
+/// ```
+pub fn is_atomic_temp(name : String) -> Bool {
+  let n = name.length()
+  if n < 17 {
+    return false
+  }
+  let token = name.view(n - 16, n).to_string()
+  if !is_hex16(token) {
+    return false
+  }
+  let head = name.view(0, n - 16).to_string()
+  if head == ".pion-tmp-" {
+    return true
+  }
+  // `.<target>.tmp-` with a non-empty target.
+  head.length() > 6 && head.starts_with(".") && head.ends_with(".tmp-") && !head.contains("/") &&
+  !(is_windows() && head.contains("\\"))
 }
 
 /// Replaces the target with what was written, atomically: the temporary
@@ -489,7 +594,7 @@ pub fn atomic_commit(w : World, af : AtomicFile) -> Result[Unit, ioerr::IoError]
 
 fn atomic_commit_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
   if af.finished {
-    return Err(invalid("atomic_commit: already committed or aborted: " + af.target))
+    return Err(invalid("already committed or aborted: " + af.target))
   }
   af.finished = true
   let h = af.file.handle
@@ -612,7 +717,7 @@ pub fn move_path(w : World, from : String, to : String) -> Result[Unit, ioerr::I
 fn sibling_temp(to : String) -> String {
   let p = entry_path(to)
   let parent = parent_path(p)
-  let name = "." + last_component(p) + ".tmp-" + random_token()
+  let name = atomic_temp_name(last_component(p), random_hex16())
   if parent == "" {
     name
   } else {
@@ -752,7 +857,7 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
   let d = entry_path(dst)
   let where_ = ": " + src + " -> " + dst
   if d != "" && is_root_path(d) {
-    return Err(invalid("copy_all: the destination must not be a filesystem root" + where_))
+    return Err(invalid("the destination must not be a filesystem root" + where_))
   }
   let kind = match stat_raw(s, false).1 {
     Ok(m) => m.kind
@@ -761,7 +866,7 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
   match kind {
     Symlink => {
       if s == d {
-        return Err(invalid("copy_all: source and destination are the same" + where_))
+        return Err(invalid("source and destination are the same" + where_))
       }
     }
     _ => {
@@ -774,12 +879,12 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
         Err(e) => return Err(ctx(e, where_))
       }
       if path_key(cs) == path_key(cd) {
-        return Err(invalid("copy_all: source and destination are the same" + where_))
+        return Err(invalid("source and destination are the same" + where_))
       }
       match kind {
         Dir => {
           if is_within(cd, cs) {
-            return Err(invalid("copy_all: the destination is inside the source" + where_))
+            return Err(invalid("the destination is inside the source" + where_))
           }
         }
         _ => ()
