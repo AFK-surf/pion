@@ -285,6 +285,20 @@ pub enum Stdio {
 /// their own group / session on POSIX: the child makes it before exec and
 /// the spawn returns after that exec, so it exists whenever the spawn
 /// returns `Ok`; when the child cannot make it, the spawn returns `Err`.
+/// `keep_tree_on_close` (default `false`): `child_close` lets go of the
+/// child's tree without ending it, as `child_close` always does on POSIX: on
+/// Windows the kill-on-close limit is taken off the child's Job Object before
+/// the handle is closed, so a daemon the child started (and did not ask to
+/// break away from the job) keeps running once the child's `Child` is closed.
+/// Until then the tree is the job's as usual (`child_kill_tree` and this
+/// process ending with the handle still open end it). A child that runs in no
+/// Job Object of ours (this process's own job refused a nested one) has
+/// nothing for it to do, and its spawn does not fail. `start`, `output`,
+/// `child_spawn`, `child_spawn_inherit` and `exec_inherit` accept it;
+/// `spawn_detached`, `exec_replace` and `pty_spawn` refuse it
+/// (`InvalidInput`), and so does `kill_group_on_reap: true` beside it
+/// (`child_close` may itself be the reap, which ends the tree first). On
+/// POSIX it changes nothing.
 /// `kill_group_on_reap` (default `false`): when this process reaps the
 /// child (any wait, `child_try_wait` or `child_close` that collects its exit
 /// status), whatever is left of its process group is killed first — POSIX
@@ -295,7 +309,8 @@ pub enum Stdio {
 /// makes one) and a `Child` (`start`, `output`, `child_spawn`,
 /// `child_spawn_inherit`, `exec_inherit`); anything else is `InvalidInput`.
 /// A child reaped by someone else (`SIGCHLD` ignored, another `waitpid(-1)`)
-/// gets nothing sent. `child_communicate` and `output` reap the child as
+/// gets nothing sent.
+/// `child_communicate` and `output` reap the child as
 /// soon as it exits, so a grandchild still in its process group that holds
 /// a captured pipe does not keep them waiting; one that left the group
 /// (`setsid`, a shell's `set -m`) is not killed and still holds them until
@@ -320,6 +335,7 @@ pub struct SpawnOptions {
   pub clear_env : Bool
   pub new_process_group : Bool
   pub kill_group_on_reap : Bool
+  pub keep_tree_on_close : Bool
   pub stdin : Stdio
   pub stdout : Stdio
   pub stderr : Stdio
@@ -336,6 +352,7 @@ pub fn spawn_options() -> SpawnOptions {
     clear_env: false,
     new_process_group: false,
     kill_group_on_reap: false,
+    keep_tree_on_close: false,
     stdin: Stdio::Inherit,
     stdout: Stdio::Inherit,
     stderr: Stdio::Inherit,
@@ -665,6 +682,12 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
       return Err(invalid("kill_group_on_reap needs new_process_group: true (the child would share this process's group)"))
     }
   }
+  if opts.keep_tree_on_close && opts.kill_group_on_reap {
+    return Err(invalid("keep_tree_on_close and kill_group_on_reap: child_close may itself be the reap, which ends the tree it keeps"))
+  }
+  if opts.keep_tree_on_close && (mode == LAUNCH_EXEC || mode == LAUNCH_DETACHED) {
+    return Err(invalid("keep_tree_on_close is only for a Child this process closes (start, output, child_spawn, child_spawn_inherit, exec_inherit)"))
+  }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
   let mut i = 0
@@ -686,7 +709,8 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   let unset_ptr = alloc_cstr_array(opts.env_unset)
   let err_buf = new_err_buf()
   let clear_flag = if opts.clear_env { 1 } else { 0 }
-  let flags = (if opts.new_process_group { 1 } else { 0 }) + (if opts.kill_group_on_reap { 4 } else { 0 })
+  let flags = (if opts.new_process_group { 1 } else { 0 }) + (if opts.kill_group_on_reap { 4 } else { 0 }) +
+  (if opts.keep_tree_on_close { 8 } else { 0 })
   let mut h = ptr_null()
   let mut rc = 0
   if mode == LAUNCH_PIPED {
@@ -1927,6 +1951,9 @@ fn pty_spawn_impl(
   }
   if opts.kill_group_on_reap {
     return Err(invalid("kill_group_on_reap is not supported for pty_spawn"))
+  }
+  if opts.keep_tree_on_close {
+    return Err(invalid("keep_tree_on_close is not supported for pty_spawn"))
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
