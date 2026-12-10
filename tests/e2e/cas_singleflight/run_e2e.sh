@@ -194,8 +194,8 @@ if f"{SF_TAG} pkg=base HIT-AFTER-WAIT" not in err2:
 # (HIT or HIT-AFTER-WAIT), proving zero duplicate compilation of `mid`.
 p1_mid_miss = f"{CAS_TAG} pkg=mid MISS" in err1
 p2_mid_miss = f"{CAS_TAG} pkg=mid MISS" in err2
-p1_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err1) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err1)
-p2_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err2) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err2)
+p1_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err1) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err1) or (f"{SF_TAG} pkg=mid HIT-AFTER-LOCK" in err1)
+p2_mid_hit = (f"{CAS_TAG} pkg=mid HIT" in err2) or (f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" in err2) or (f"{SF_TAG} pkg=mid HIT-AFTER-LOCK" in err2)
 if (int(p1_mid_miss) + int(p2_mid_miss)) != 1 or (int(p1_mid_hit) + int(p2_mid_hit)) != 1:
     raise AssertionError(
         f"expected exactly 1 MISS and 1 HIT/HIT-AFTER-WAIT on mid across (P1, P2); "
@@ -210,6 +210,170 @@ print(
     f"  Test 1 PASS: P2 waited on base lock (sf_waits={p2_dag[0]['sf_waits']}, "
     f"sf_wait_ms={p2_dag[0]['sf_wait_ms']}), got HIT-AFTER-WAIT on base + zero duplicate mid ({mid_leader} led)"
 )
+
+
+# Tests 1b / 1c: the window between a CAS miss and taking the key's lock. P2 is
+# held right after its `mid` miss (PION_TEST_CAS_SF_MISS_PAUSE), before it takes
+# the lock; P1 then builds and publishes `mid` and releases the lock; released,
+# P2's lock comes without waiting, and it must find P1's `mid` under it, never
+# compile `mid` a second time:
+#   1b  plain `mid`: probed again under the lock (HIT-AFTER-LOCK);
+#   1c  `mid` with a compile-time builtin (`pkg_version()`): its artifacts are
+#       under `K1` while P2 missed and locked `K0`, so P2 re-resolves the key from
+#       the requests P1 recorded (REDIRECT-AFTER-LOCK) and hits under `K1`;
+#   1d  as 1c, but P1's `K1` artifacts are lost after it recorded the requests
+#       (killed in between): P2 redirects to `K1`, misses, builds and publishes it.
+# `base` is warmed first (through an app that needs only it), so neither process
+# holds another key's lock while P2 is held.
+def window_case(label: str, embed: bool, lost_k1: bool = False) -> None:
+    ws = os.path.join(TMP, "ws" + label)
+    build_shared_ws(ws)
+    write_file(os.path.join(ws, "app_c", "pion.toml"),
+               '[package]\nname = "app_c"\nversion = "0.1.0"\n\n[dependencies]\nbase = { path = "../base" }\n')
+    write_file(os.path.join(ws, "app_c", "main.pion"),
+               'import "base"\nfn main(w : World) -> Unit {\n  io_println(w, base::base_v(1).to_string())\n}\n')
+    if embed:
+        with open(os.path.join(ws, "mid", "lib.pion"), "a", encoding="utf-8") as f:
+            f.write('\nlet VERSION : String = pkg_version()\npub fn version() -> String { VERSION }\n')
+    cas = os.path.join(TMP, "cas" + label)
+    bdir = os.path.join(TMP, "barrier" + label)
+    os.makedirs(cas, exist_ok=True)
+    os.makedirs(bdir, exist_ok=True)
+    for fp in ("ready.fifo", "release.fifo"):
+        os.mkfifo(os.path.join(bdir, fp))
+    subprocess.run(
+        [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "c" + label + SF_EXT), os.path.join(ws, "app_c")],
+        env=dict(os.environ, PION_CACHE_DIR=cas), check=True, capture_output=True, timeout=60,
+    )
+    env2 = dict(os.environ, PION_CACHE_DIR=cas, PION_CAS_TRACE="1",
+                PION_TEST_CAS_SF_MISS_PAUSE=bdir, PION_TEST_CAS_SF_MISS_PAUSE_PKG="mid")
+    p2 = subprocess.Popen(
+        [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "b" + label + SF_EXT), os.path.join(ws, "app_b")],
+        env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        read_fifo_line(os.path.join(bdir, "ready.fifo"), p2)
+        r1 = subprocess.run(
+            [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "a" + label + SF_EXT), os.path.join(ws, "app_a")],
+            env=dict(os.environ, PION_CACHE_DIR=cas, PION_CAS_TRACE="1"), capture_output=True, text=True, timeout=60,
+        )
+        if r1.returncode != 0:
+            raise AssertionError(f"P1 ({label}) failed:\n{r1.stderr}")
+        if lost_k1:
+            # P1 recorded mid's requests (`obj/K0.emb`) but its `K1` artifacts are
+            # gone (as if it was killed between the two): P2 must build `K1` itself.
+            # mid's `K1`: the key of the stub that exports `version`.
+            sigd = os.path.join(cas, "sig")
+            k1 = [nm[: -len(".pionstub")] for nm in os.listdir(sigd) if nm.endswith(".pionstub")
+                  and "version" in open(os.path.join(sigd, nm), encoding="utf-8", errors="replace").read()][0]
+            k1p = k1[:16]
+            for b in ("sig", "ssa", "obj"):
+                d = os.path.join(cas, b)
+                for nm in (os.listdir(d) if os.path.isdir(d) else []):
+                    if nm.startswith(k1):
+                        os.remove(os.path.join(d, nm))
+        wfd = os.open(os.path.join(bdir, "release.fifo"), os.O_WRONLY)
+        try:
+            os.write(wfd, b"go\n")
+        finally:
+            os.close(wfd)
+        _, err2 = p2.communicate(timeout=60)
+    except Exception:
+        p2.kill()
+        p2.wait()
+        raise
+    if p2.returncode != 0:
+        raise AssertionError(f"P2 ({label}) failed ({p2.returncode}):\n{err2}")
+    if f"{CAS_TAG} pkg=mid MISS" not in r1.stderr:
+        raise AssertionError(f"expected P1 ({label}) to build mid while P2 was held; stderr1:\n{r1.stderr}")
+    if lost_k1:
+        if f"{SF_TAG} pkg=mid REDIRECT-AFTER-LOCK key={k1p}" not in err2 or f"{CAS_TAG} pkg=mid MISS key={k1p}" not in err2:
+            raise AssertionError(f"expected P2 ({label}) to redirect to K1={k1p} and build it there; stderr2:\n{err2}")
+        if not any(nm.startswith(k1) for nm in os.listdir(os.path.join(cas, "sig"))):
+            raise AssertionError(f"P2 ({label}) did not publish mid under K1={k1p}")
+        check_sf_output(os.path.join(TMP, "b" + label + SF_EXT), "app_b=32")
+        print(f"  Test {label} PASS: K0.emb recorded but K1 lost: P2 redirected to K1, built and published it there")
+        return
+    if embed:
+        ok = f"{SF_TAG} pkg=mid REDIRECT-AFTER-LOCK" in err2 and f"{CAS_TAG} pkg=mid HIT" in err2
+        want = "re-resolve mid's key from P1's recorded requests (REDIRECT-AFTER-LOCK) and hit it under K1"
+    else:
+        ok = f"{SF_TAG} pkg=mid HIT-AFTER-LOCK" in err2
+        want = "probe again under its lock and hit mid (HIT-AFTER-LOCK)"
+    if not ok or f"{CAS_TAG} pkg=mid MISS" in err2:
+        raise AssertionError(f"expected P2 ({label}) to {want}, not build it again; stderr2:\n{err2}")
+    check_sf_output(os.path.join(TMP, "b" + label + SF_EXT), "app_b=32")
+    print(f"  Test {label} PASS: P2 found P1's mid under the lock it took without waiting ({want.split('(')[1].split(')')[0]}), no duplicate mid")
+
+
+# Test 1e: the publisher is still building. P1 is held right after it recorded
+# `mid`'s compile-time builtin requests (`obj/K0.emb`, PION_TEST_CAS_SF_EMB_PAUSE)
+# with `mid`'s artifacts not yet built; P2 starts then, resolves `mid` straight to
+# `K1` from the record, misses, and must wait on the same (`K0`) lock P1 holds,
+# then hit P1's `K1` artifacts (HIT-AFTER-WAIT), never build `mid` a second time.
+def overlap_case() -> None:
+    label = "1e"
+    ws = os.path.join(TMP, "ws" + label)
+    build_shared_ws(ws)
+    write_file(os.path.join(ws, "app_c", "pion.toml"),
+               '[package]\nname = "app_c"\nversion = "0.1.0"\n\n[dependencies]\nbase = { path = "../base" }\n')
+    write_file(os.path.join(ws, "app_c", "main.pion"),
+               'import "base"\nfn main(w : World) -> Unit {\n  io_println(w, base::base_v(1).to_string())\n}\n')
+    with open(os.path.join(ws, "mid", "lib.pion"), "a", encoding="utf-8") as f:
+        f.write('\nlet VERSION : String = pkg_version()\npub fn version() -> String { VERSION }\n')
+    cas = os.path.join(TMP, "cas" + label)
+    bdir = os.path.join(TMP, "barrier" + label)
+    os.makedirs(cas, exist_ok=True)
+    os.makedirs(bdir, exist_ok=True)
+    for fp in ("ready.fifo", "release.fifo", "wait.fifo"):
+        os.mkfifo(os.path.join(bdir, fp))
+    subprocess.run(
+        [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "c" + label + SF_EXT), os.path.join(ws, "app_c")],
+        env=dict(os.environ, PION_CACHE_DIR=cas), check=True, capture_output=True, timeout=60,
+    )
+    p1 = subprocess.Popen(
+        [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "a" + label + SF_EXT), os.path.join(ws, "app_a")],
+        env=dict(os.environ, PION_CACHE_DIR=cas, PION_CAS_TRACE="1", PION_TEST_CAS_SF_EMB_PAUSE=bdir),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        read_fifo_line(os.path.join(bdir, "ready.fifo"), p1)
+        p2 = subprocess.Popen(
+            [PIONC, "build", "--release", "--jobs", "2", *SF_TARGET_ARGS, "-o", os.path.join(TMP, "b" + label + SF_EXT), os.path.join(ws, "app_b")],
+            env=dict(os.environ, PION_CACHE_DIR=cas, PION_CAS_TRACE="1", PION_TEST_CAS_SF_WAIT_FIFO=os.path.join(bdir, "wait.fifo")),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            read_fifo_line(os.path.join(bdir, "wait.fifo"), p2)
+            wfd = os.open(os.path.join(bdir, "release.fifo"), os.O_WRONLY)
+            try:
+                os.write(wfd, b"go\n")
+            finally:
+                os.close(wfd)
+            _, err1 = p1.communicate(timeout=60)
+            _, err2 = p2.communicate(timeout=60)
+        except Exception:
+            p2.kill()
+            p2.wait()
+            raise
+    except Exception:
+        p1.kill()
+        p1.wait()
+        raise
+    if p1.returncode != 0 or p2.returncode != 0:
+        raise AssertionError(f"1e: P1 rc={p1.returncode} P2 rc={p2.returncode}\n{err1}\n{err2}")
+    if f"{CAS_TAG} pkg=mid MISS" not in err1:
+        raise AssertionError(f"1e: expected P1 to build mid; stderr1:\n{err1}")
+    if f"{SF_TAG} pkg=mid WAIT" not in err2 or f"{SF_TAG} pkg=mid HIT-AFTER-WAIT" not in err2 or f"{CAS_TAG} pkg=mid MISS" in err2:
+        raise AssertionError(f"1e: expected P2 to wait on mid's K0 lock and hit P1's K1 artifacts, not build mid again; stderr2:\n{err2}")
+    check_sf_output(os.path.join(TMP, "b" + label + SF_EXT), "app_b=32")
+    print("  Test 1e PASS: P2 came in at K1 while P1 was building mid under K0, waited on the K0 lock and hit (HIT-AFTER-WAIT)")
+
+
+window_case("1b", False)
+window_case("1c", True)
+window_case("1d", True, lost_k1=True)
+overlap_case()
 
 
 # ---------------------------------------------------------------------------

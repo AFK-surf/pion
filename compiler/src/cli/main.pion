@@ -3966,6 +3966,17 @@ fn drv_tmp_path(final_path : String, tag : String) -> String {
 }
 
 ///|
+/// Test hook: when env `name` names a directory, report this process on its
+/// `ready.fifo` and wait for a line on its `release.fifo`.
+fn drv_test_fifo_pause(world : World, name : String) -> Unit {
+  let dir = drv_env_str(world, name)
+  if dir.length() > 0 {
+    let _ = fs_append(world, dir + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+    let _ = fs_read(world, dir + "/release.fifo")
+  }
+}
+
+///|
 /// Builds a process-unique temporary suffix so concurrent `pionc` processes
 /// running in the same millisecond never collide on shared CAS `.tmp.*` files.
 fn drv_tmp_tag(world : World, salt : String) -> String {
@@ -23148,8 +23159,11 @@ fn drv_ws_run_dag_ex(
   let sf_barrier_dir = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER")
   let sf_barrier_pkg = drv_env_str(world, "PION_TEST_CAS_SF_BARRIER_PKG")
   let sf_wait_fifo = drv_env_str(world, "PION_TEST_CAS_SF_WAIT_FIFO")
+  let sf_miss_pause_dir = drv_env_str(world, "PION_TEST_CAS_SF_MISS_PAUSE")
+  let sf_miss_pause_pkg = drv_env_str(world, "PION_TEST_CAS_SF_MISS_PAUSE_PKG")
   let mut sf_barrier_fired = false
   let mut sf_wait_fifo_fired = false
+  let mut sf_miss_pause_fired = false
   k = 0
   while k < n {
     pkg_sf_locks.push(-1L)
@@ -23738,10 +23752,42 @@ fn drv_ws_run_dag_ex(
           let _ = fs_mkdir_p(world, sf_dir)
           sf_dir_ready = true
         }
-        let lock_path = sf_dir + "/sf_" + key + ".lock"
+        // The lock is the package's `K0` whatever key its artifacts live under:
+        // a package with compile-time builtins is built under its `K0` lock and
+        // published under its `K1`, so a process that comes in through
+        // `obj/K0.emb` (already at `K1`) waits on the same lock as the one
+        // building it, then finds its artifacts.
+        let lock_key = if pkg_k0[idx].length() > 0 { pkg_k0[idx] } else { key }
+        let lock_path = sf_dir + "/sf_" + lock_key + ".lock"
+        // Test hook: hold this package between its CAS miss and taking its lock,
+        // the window in which a peer may publish the artifact and release the lock.
+        if sf_miss_pause_dir.length() > 0 && sf_miss_pause_pkg == node.declared_name && !sf_miss_pause_fired {
+          sf_miss_pause_fired = true
+          let _ = fs_append(world, sf_miss_pause_dir + "/ready.fifo", c_cli_getpid().to_string() + "\n")
+          let _ = fs_read(world, sf_miss_pause_dir + "/release.fifo")
+        }
+        // A lock taken without waiting may still follow a peer's publish since our
+        // miss (it published and released in between): probe again under the lock.
+        let relock_hit = fn(lk : Int64) -> Bool {
+          if probe_cas_hit() {
+            c_fs_unlock(lk)
+            if trace_cas {
+              let tag = if is_wasm { "[cas-wasm-sf]" } else { "[cas-sf]" }
+              io_eprintln(
+                world,
+                tag + " pkg=" + node.declared_name + " HIT-AFTER-LOCK key=" + drv_prefix16(key),
+              )
+            }
+            true
+          } else {
+            false
+          }
+        }
         if sf_held_count == 0 {
           let mut lk = c_fs_trylock(drv_cpath(lock_path))
-          if lk >= 0L {
+          if lk >= 0L && relock_hit(lk) {
+            cas_hit = true
+          } else if lk >= 0L {
             pkg_sf_locks[idx] = lk
             sf_held_count = sf_held_count + 1
             if sf_barrier_dir.length() > 0 && sf_barrier_pkg.length() == 0 && !sf_barrier_fired {
@@ -23794,10 +23840,32 @@ fn drv_ws_run_dag_ex(
           }
         } else if pkg_sf_locks[idx] < 0L {
           let lk = c_fs_trylock(drv_cpath(lock_path))
-          if lk >= 0L {
+          if lk >= 0L && relock_hit(lk) {
+            cas_hit = true
+          } else if lk >= 0L {
             pkg_sf_locks[idx] = lk
             sf_held_count = sf_held_count + 1
           }
+        }
+      }
+      // A package with compile-time builtins publishes under `K1`, never under
+      // the `K0` it was looked up and locked under: once its requests are
+      // recorded (`obj/K0.emb`, by a peer that built it since our miss), look
+      // it up again under `K1` instead of building it a second time.
+      if !cas_hit && key == pkg_k0[idx] && pkg_sf_locks[idx] >= 0L {
+        match drv_embed_redirect(world, cache_dir, key, drv_embed_env_node(world, node), node.paths, pin=Some(pin)) {
+          Some((k1, res)) if k1 != key && res.diags.length() == 0 => {
+            release_pkg_sf_lock(idx)
+            pkg_keys[idx] = k1
+            pkg_embed[idx] = res
+            if trace_cas {
+              let tag = if is_wasm { "[cas-wasm-sf]" } else { "[cas-sf]" }
+              io_eprintln(world, tag + " pkg=" + node.declared_name + " REDIRECT-AFTER-LOCK key=" + drv_prefix16(k1))
+            }
+            drv_ws_insert_sorted(ready_queue, idx)
+            continue
+          }
+          _ => ()
         }
       }
       if cas_hit {
@@ -24376,13 +24444,13 @@ fn drv_ws_run_dag_ex(
     let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
     if rc == 87 {
       // The worker recorded the package's compile-time builtin requests
-      // (`embed_drv.pion`): look it up again under its `K1`. The `K0`
-      // single-flight lock is released: nothing is published under `K0`.
-      release_pkg_sf_lock(idx)
+      // (`embed_drv.pion`): build it again under its `K1`, still under its
+      // `K0` single-flight lock (the lock is always the package's `K0`).
       let enode = nodes[topo_order[idx]]
       match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, enode), enode.paths, pin=Some(pin)) {
         // A failed resolution never crosses to a worker: the package fails here.
         Some((_, res)) if res.diags.length() > 0 => {
+          release_pkg_sf_lock(idx)
           if idx < min_fail_idx {
             min_fail_idx = idx
           }
