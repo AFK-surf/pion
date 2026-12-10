@@ -4,7 +4,7 @@
 
 extern "C" fn c_test_set_sigint_ignored(ignore : Int) -> Int = "pion_proc_test_set_sigint_ignored"
 
-extern "C" fn c_test_job_limit_flags(h : Ptr) -> Int = "pion_proc_test_job_limit_flags"
+extern "C" fn c_test_job_query(h : Ptr, what : Int) -> Int = "pion_proc_test_job_query"
 
 extern "C" fn c_test_getpgid() -> Int = "pion_proc_test_getpgid"
 
@@ -940,7 +940,7 @@ test "windows Job Objects: kill-on-close + explicit breakaway only; a grandchild
       return
     }
   }
-  let flags = c_test_job_limit_flags(c.handle)
+  let flags = c_test_job_query(c.handle, 0)
   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 0x2000, _BREAKAWAY_OK 0x800,
   // _SILENT_BREAKAWAY_OK 0x1000.
   debug_assert(flags >= 0, "child has a Job Object")
@@ -1368,13 +1368,23 @@ test "child_communicate C layer: huge max_bytes, and a busy stream does not star
   }
   // stderr gets a short line first, then stdout floods past the limit: the
   // stderr line must be in the result when the limit ends the call. A read of
-  // a pipe that holds data completes at once with what is there, so even a
-  // slow writer (a cmd.exe echo loop) keeps stdout completing
-  // round after round; 256 KiB is many rounds and keeps the test short.
+  // a pipe that holds data completes at once with what is there, so stdout
+  // keeps completing round after round while stderr's line waits to be
+  // collected. The lines are 4,000 bytes: 256 KiB is still dozens of rounds,
+  // but not thousands of writer / reader hand-offs, each of which can cost a
+  // scheduler quantum on a busy machine (41-byte lines needed ~6,400 and
+  // timed out after 30 s on a loaded Windows runner).
+  let wide = StringBuilder()
+  let mut k = 0
+  while k < 4000 {
+    wide.write_byte(b'y')
+    k = k + 1
+  }
+  let line = wide.to_string()
   let both = if win {
-    ["cmd.exe", "/c", "echo marker 1>&2 & for /l %i in (1,0,2) do @echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]
+    ["cmd.exe", "/c", "echo marker 1>&2 & for /l %i in (1,0,2) do @echo " + line]
   } else {
-    ["/bin/sh", "-c", "echo marker >&2; while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done"]
+    ["/bin/sh", "-c", "echo marker >&2; while :; do echo " + line + "; done"]
   }
   let c2 = match child_spawn(w, both, spawn_options()) {
     Ok(c) => c

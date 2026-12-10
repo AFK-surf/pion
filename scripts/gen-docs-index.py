@@ -10,7 +10,14 @@ Sources (single source of truth, nothing is copied by hand):
   compiler/src/core/weak.pion     `Strong` / `Weak` constructors
   compiler/src/cli/main.pion      `drv_usage_text()` usage lines
   compiler/src/{core,cli}/*.pion  every diagnostic code the compiler emits
-  SPEC.md                         section headings referenced as `§N.N`
+  SPEC.md                         section headings referenced as `§N.N`; the first
+                                  sentence of each `std/<pkg>` item of §7
+  std/<pkg>/*.pion                every `pub` name of each standard-library package
+  README.md                       checked, not read: its `std/<pkg>` list must carry the
+                                  same summaries (`readme_std_lines`)
+  compiler/src/core/types.pion    the return type of every `World` builtin
+                                  (`check_world_builtin_call`), checked against the
+                                  curated signatures of `world-builtins`
 
 Usage:
   python3 scripts/gen-docs-index.py          # rewrite the module
@@ -24,6 +31,11 @@ import os
 import re
 import sys
 
+# Output is UTF-8 whatever the locale says (a Windows console or pipe
+# defaults to cp1252, and a caller decodes this output as UTF-8).
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CURATED = "docs/pionc-docs.md"
 DIAG_MD = "docs/diagnostics.md"
@@ -31,11 +43,17 @@ TYPES = "compiler/src/core/types.pion"
 WEAK = "compiler/src/core/weak.pion"
 MAIN = "compiler/src/cli/main.pion"
 SPEC = "SPEC.md"
+STD = "std"
 OUT = "compiler/src/cli/docs_index.pion"
 
-MAX_BYTES = 45_000  # hard cap on the embedded index (the spec target is 20-40 KB)
+# Caps on the embedded index, by where the text comes from: the hand-written
+# topics (prose, World built-in signatures) and the `std` topic this script
+# scans from SPEC.md §7 and std/<pkg>/*.pion (package summaries, exported names).
+MAX_BYTES = 45_000      # everything but the `std` topic
+MAX_STD_BYTES = 12_000  # the generated `std` topic
 MIN_BYTES = 8_000   # guards against a parser bug silently dropping most entries
-TOPIC_ORDER = ["syntax", "types", "verify", "builtins", "errors", "cli", "world"]
+TOPIC_ORDER = ["syntax", "types", "verify", "builtins", "errors", "cli", "world", "std"]
+STD_SECTION = "7"  # SPEC.md `## 7. Standard Library (`std/`)`
 
 # Type-checker receiver arms -> the name agents write.
 TY_NAMES = {
@@ -163,6 +181,150 @@ def diag_sections(md: str) -> list[tuple[str, str]]:
     return out
 
 
+def world_builtin_returns(types_src: str) -> dict[str, str]:
+    """`World` builtin -> the Pion return type `check_world_builtin_call` gives it."""
+    body = fn_body(types_src, "check_world_builtin_call", TYPES)
+    out: dict[str, str] = {}
+    names: list[str] = []
+    last = ""
+    for line in body:
+        m = re.match(r"^  (?:\} else )?if (name == .*) \{$", line)
+        if m:
+            for n in names:
+                out[n] = last
+            names = re.findall(r'name == "(\w+)"', m.group(1))
+            last = ""
+            continue
+        if re.match(r"^  \}( else \{)?$", line):
+            for n in names:
+                out[n] = last
+            names = []
+            continue
+        t = line.strip()
+        if re.fullmatch(r"T[A-Za-z0-9(), ]*", t):
+            last = t
+    for n in names:
+        out[n] = last
+    return {n: ty_to_pion(t) for n, t in out.items() if t}
+
+
+def ty_to_pion(t: str) -> str:
+    t = t.strip()
+    m = re.fullmatch(r"T(\w+?)(?:\((.*)\))?", t)
+    if not m:
+        raise DocsError(f"{TYPES}: cannot read type `{t}`")
+    name, inner = m.group(1), m.group(2)
+    if inner is None:
+        return name
+    parts, depth, cur = [], 0, ""
+    for ch in inner:
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+            continue
+        depth += ch == "("
+        depth -= ch == ")"
+        cur += ch
+    parts.append(cur)
+    return name + "[" + ", ".join(ty_to_pion(x) for x in parts) + "]"
+
+
+def head_outside_code(text: str) -> str:
+    """`text` up to its first ` — `, `; `, ` (`, `: ` or ` with `libpionrt`
+    that is not inside a `code` span (`test "name" (w : World)` stays whole)."""
+    seps = re.compile(r" — |; | \(|: |, with `libpionrt| with `libpionrt")
+    in_code = False
+    i = 0
+    while i < len(text):
+        if not in_code and seps.match(text, i):
+            return text[:i].strip()
+        if text[i] == "`":
+            in_code = not in_code
+        i += 1
+    return text.strip()
+
+
+def std_summaries(spec: str) -> dict[str, str]:
+    """`std/<pkg>` -> the first sentence of its SPEC.md §7 item (continuation lines,
+    indented to the item's text, belong to the item), shortened to its head."""
+    start = spec.find("\n## " + STD_SECTION + ". ")
+    if start < 0:
+        raise DocsError(f"{SPEC}: section `## {STD_SECTION}.` (standard library) not found")
+    end = spec.find("\n## ", start + 4)
+    items: dict[str, str] = {}
+    cur = None
+    for line in spec[start:end if end > 0 else len(spec)].split("\n"):
+        m = re.match(r"^- \*\*`std/(\w+)`\*\*:\s*(.*)$", line)
+        if m:
+            cur = m.group(1)
+            items[cur] = m.group(2)
+        elif cur is not None and line.startswith("  ") and not line.lstrip().startswith("- "):
+            items[cur] += " " + line.strip()
+        else:
+            cur = None
+    out = {}
+    for pkg, text in items.items():
+        text = " ".join(text.split())
+        m = re.search(r"(?<=[A-Za-z0-9`)])\.(?:\s|$)", text)
+        first = text[: m.start()] if m else text
+        head = head_outside_code(first)
+        if len(head) > 100:
+            head = head[:100].rsplit(" ", 1)[0] + " …"
+        out[pkg] = head[:1].upper() + head[1:]
+    return out
+
+
+def std_exports(rel_dir: str) -> list[str]:
+    names: set[str] = set()
+    d = os.path.join(ROOT, rel_dir)
+    for fname in sorted(os.listdir(d)):
+        if not fname.endswith(".pion") or fname.endswith("_test.pion"):
+            continue
+        src = read(f"{rel_dir}/{fname}")
+        names.update(re.findall(r"^pub (?:fn|struct|enum|trait|const|let|type) ([A-Za-z_]\w*)\b(?!::)", src, flags=re.M))
+    return sorted(names)
+
+
+def std_packages(spec: str) -> list[tuple[str, str, list[str]]]:
+    summ = std_summaries(spec)
+    out = []
+    for pkg in sorted(os.listdir(os.path.join(ROOT, STD))):
+        if not os.path.isfile(os.path.join(ROOT, STD, pkg, "pion.toml")):
+            continue
+        if pkg not in summ:
+            raise DocsError(f"{SPEC}: §{STD_SECTION} has no `- **`std/{pkg}`**: ...` item")
+        names = std_exports(f"{STD}/{pkg}")
+        if not names:
+            raise DocsError(f"{STD}/{pkg}: no `pub` names found")
+        out.append((pkg, summ[pkg], names))
+    stale = sorted(set(summ) - {p for p, _, _ in out})
+    if stale:
+        raise DocsError(f"{SPEC}: §{STD_SECTION} documents missing std package(s): " + ", ".join(stale))
+    return out
+
+
+def readme_std_line(pkg: str, summary: str) -> str:
+    return f"  - `std/{pkg}`: {summary}" + ("" if summary.endswith(("…", ".")) else ".")
+
+
+def check_readme_std(pkgs: list[tuple[str, str, list[str]]]) -> None:
+    """README.md lists the standard library with the summaries `pionc docs std`
+    prints, in the same order (one source: SPEC.md §7)."""
+    try:
+        text = read("README.md")
+    except OSError:
+        raise DocsError("README.md: not found (its `std/<pkg>` list is checked against SPEC.md §7)")
+    got = [l for l in text.split("\n") if re.match(r"^  - `std/\w+`: ", l)]
+    want = [readme_std_line(p, s) for p, s, _ in pkgs]
+    if got != want:
+        missing = [l for l in want if l not in got]
+        extra = [l for l in got if l not in want]
+        raise DocsError("README.md: the `std/<pkg>` list differs from SPEC.md §7 summaries"
+                        + ("; expected: " + " | ".join(missing) if missing else "")
+                        + ("; unexpected: " + " | ".join(extra) if extra else "")
+                        + ("" if missing or extra else "; same lines, wrong order"))
+
+
 def spec_sections(spec: str) -> set[str]:
     secs = set()
     for m in re.finditer(r"^#{2,4} (\d+(?:\.\d+)*)\.? ", spec, flags=re.M):
@@ -230,7 +392,11 @@ def build() -> tuple[str, dict]:
     usage = usage_lines(main_src)
     codes = emitted_codes()
     diag = diag_sections(read(DIAG_MD))
-    specs = spec_sections(read(SPEC))
+    spec_text = read(SPEC)
+    specs = spec_sections(spec_text)
+    wret = world_builtin_returns(types_src)
+    stdp = std_packages(spec_text)
+    check_readme_std(stdp)
 
     names = [t for t, _ in curated_topics]
     if names != TOPIC_ORDER:
@@ -299,6 +465,36 @@ def build() -> tuple[str, dict]:
     else:
         raise DocsError(f"{CURATED}: missing `world` entry `World`")
 
+    # world: `world-builtins` lists `name(params) -> Ret | description`, one line per
+    # builtin; it becomes one entry per builtin (key = name, title = signature).
+    agg = next((e for e in entries if e.topic == "world" and e.key == "world-builtins"), None)
+    if agg is None:
+        raise DocsError(f"{CURATED}: missing `world` entry `world-builtins`")
+    expanded: list[Entry] = []
+    for line in clean_body(agg.body):
+        m = re.fullmatch(r"(\w+)\((.*)\) -> (.+?) \| (.+)", line.strip())
+        if not m:
+            raise DocsError(f"{agg.origin}: `{line}` is not `name(params) -> Ret | description`")
+        name, params, ret, desc = m.groups()
+        if name not in wb:
+            raise DocsError(f"{agg.origin}: `{name}` is not a `World` builtin (`is_world_builtin`)")
+        if not params.startswith("world"):
+            raise DocsError(f"{agg.origin}: `{name}` must take `world` first")
+        if wret.get(name) != ret:
+            raise DocsError(f"{agg.origin}: `{name}` returns `{wret.get(name)}` (check_world_builtin_call), not `{ret}`")
+        expanded.append(Entry("world", name, [], agg.ref, f"{name}({params}) -> {ret}", [desc], agg.origin))
+    missing_wb = sorted(set(wb) - {e.key for e in expanded})
+    if missing_wb:
+        raise DocsError(f"{agg.origin}: no signature for `World` builtin(s): " + ", ".join(missing_wb))
+    i = entries.index(agg)
+    entries[i:i + 1] = expanded
+
+    # std: one generated entry per standard-library package.
+    if any(e.topic == "std" for e in entries):
+        raise DocsError(f"{CURATED}: `std` entries are generated; leave the topic empty")
+    for pkg, summary, names in stdp:
+        entries.append(Entry("std", pkg, [], "§" + STD_SECTION, summary, ["exports: " + " ".join(names)], f"std/{pkg}"))
+
     ordered: list[Entry] = []
     for t in TOPIC_ORDER:
         ordered.extend(e for e in entries if e.topic == t)
@@ -357,8 +553,18 @@ def build() -> tuple[str, dict]:
     if "\r" in blob or "\t" in blob:
         raise DocsError("index text must not contain tabs or carriage returns")
     size = len(blob.encode("utf-8"))
-    if size > MAX_BYTES:
-        raise DocsError(f"embedded index is {size} B > {MAX_BYTES} B cap: tighten {CURATED}")
+    std_size = 0
+    in_std = False
+    for line in out:
+        if line.startswith("@S "):
+            in_std = line == "@S std"
+        if in_std:
+            std_size += len(line.encode("utf-8")) + 1
+    hand_size = size - std_size
+    if hand_size > MAX_BYTES:
+        raise DocsError(f"embedded index without the std topic is {hand_size} B > {MAX_BYTES} B cap: tighten {CURATED}")
+    if std_size > MAX_STD_BYTES:
+        raise DocsError(f"generated std topic is {std_size} B > {MAX_STD_BYTES} B cap (SPEC.md §7 summaries and std exports)")
     if size < MIN_BYTES:
         raise DocsError(f"embedded index is only {size} B: an extractor dropped entries")
 
@@ -372,7 +578,7 @@ def build() -> tuple[str, dict]:
     for line in out:
         pion.append("  #|" + line)
     pion.append("}")
-    stats = {"bytes": size, "entries": len(ordered), "topics": counts}
+    stats = {"bytes": size, "hand_bytes": hand_size, "std_bytes": std_size, "entries": len(ordered), "topics": counts}
     return "\n".join(pion) + "\n", stats
 
 
@@ -390,7 +596,8 @@ def main(argv: list[str]) -> int:
         print(f"gen-docs-index: FAIL: {e}", file=sys.stderr)
         return 1
     path = os.path.join(ROOT, OUT)
-    summary = f"{stats['entries']} entries, {stats['bytes']} B index text ({stats['topics']})"
+    summary = (f"{stats['entries']} entries, {stats['bytes']} B index text: {stats['hand_bytes']} B hand-written (cap {MAX_BYTES}), "
+               f"{stats['std_bytes']} B std topic (cap {MAX_STD_BYTES}) ({stats['topics']})")
     if check:
         try:
             with open(path, "r", encoding="utf-8") as f:

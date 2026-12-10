@@ -26,6 +26,8 @@ extern "C" fn c_test_make_junction(target : Ptr, link : Ptr) -> Int = "pion_fs_t
 
 extern "C" fn c_test_umask() -> Int = "pion_fs_test_umask"
 
+extern "C" fn c_test_path_ns(path : Ptr) -> Int = "pion_fs_test_path_ns"
+
 fn check(cond : Bool, what : String) -> Unit {
   debug_assert(cond, what)
 }
@@ -2404,4 +2406,64 @@ test "move_path: every failing step leaves no temporary and the source as it was
     check(c_test_chmod(join(join(out, "ro"), "sub").as_cstr(), 448) == 0 && c_test_chmod(join(out, "ro").as_cstr(), 448) == 0, "chmod back")
   }
   must(remove_all_impl(root), "cleanup")
+}
+
+test "Windows path namespaces: device and verbatim paths pass as given, pipes get identification-only QoS" {
+  // Bit 1: device (`\\.\`) or verbatim (`\\?\`), never rewritten into another
+  // prefix by the long-path conversion; bit 2: a named pipe (`fs_path_ns.h`).
+  let long = StringBuilder()
+  let mut i = 0
+  while i < 300 {
+    long.write_string("x")
+    i = i + 1
+  }
+  let table : Array[(String, Int)] = [
+    ("\\\\.\\pipe\\launcher", 3),
+    ("//./pipe/launcher", 3),
+    ("\\\\./PIPE\\x", 3),
+    ("\\\\.\\pipe\\" + long.to_string(), 3),
+    // The other spellings of a pipe: verbatim, on a server, verbatim UNC.
+    ("\\\\?\\pipe\\launcher", 3),
+    ("\\\\?\\PIPE\\x", 3),
+    ("\\\\server\\pipe\\launcher", 2),
+    ("\\\\localhost\\pipe\\launcher", 2),
+    ("//server/pipe/launcher", 2),
+    ("\\\\server/Pipe\\x", 2),
+    ("\\\\?\\UNC\\server\\pipe\\launcher", 3),
+    ("\\\\?\\unc\\server\\PIPE\\x", 3),
+    // Near misses: no name, no server, the wrong word, forward slashes where
+    // a verbatim path takes only backslashes, a share that is not `pipe`.
+    ("\\\\?\\pipe\\", 1),
+    ("\\\\?\\pipe", 1),
+    ("\\\\?\\pipe/x", 1),
+    ("\\\\?\\pipes\\x", 1),
+    ("\\\\?\\UNC\\server\\pipe\\", 1),
+    ("\\\\?\\UNC\\\\pipe\\x", 1),
+    ("\\\\?\\UNC\\server/pipe/x", 1),
+    ("\\\\?\\UNC\\server\\share\\x", 1),
+    ("\\\\?\\UNCserver\\pipe\\x", 1),
+    ("\\\\server\\pipe\\", 0),
+    ("\\\\server\\pipe", 0),
+    ("\\\\server\\pipes\\x", 0),
+    ("\\\\server\\share\\pipe\\x", 0),
+    ("\\\\\\pipe\\x", 0),
+    ("//?/pipe/x", 0),
+    ("\\\\.\\pipe\\", 1),
+    ("\\\\.\\pipe", 1),
+    ("\\\\.\\pipes\\x", 1),
+    ("\\\\.\\C:\\x", 1),
+    ("\\\\.\\", 1),
+    ("\\\\?\\C:\\x", 1),
+    ("\\\\?\\UNC\\server\\share", 1),
+    ("//?/C:/x", 0),
+    ("\\\\.", 0),
+    ("C:\\pipe\\x", 0),
+    ("pipe\\x", 0),
+    (".\\pipe\\x", 0),
+    ("", 0),
+  ]
+  for row in table {
+    let got = c_test_path_ns(row.0.as_cstr())
+    check(got == row.1, "path_ns " + row.0 + " -> " + got.to_string() + ", want " + row.1.to_string())
+  }
 }

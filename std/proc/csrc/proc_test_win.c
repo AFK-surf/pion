@@ -136,3 +136,10 @@ int32_t pion_proc_test_block(int32_t sig, int32_t block) {
     return -1;
 }
 #endif /* _WIN32 */
+
+/* See the POSIX file; Windows has nothing like reaping a child elsewhere. */
+int32_t pion_proc_test_reap_behind(int32_t pid) {
+    (void)pid;
+    return 0;
+}
+

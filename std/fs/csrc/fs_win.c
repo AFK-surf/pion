@@ -7,7 +7,11 @@
  * Paths are strict UTF-8 converted to UTF-16 (the std/os rules: empty paths,
  * embedded NUL and invalid UTF-8 are refused); paths of 248+ UTF-16 units are
  * made absolute and given the `\\?\` (`\\?\UNC\`) prefix so they work past
- * `MAX_PATH` without a long-path manifest. Handles are never inheritable.
+ * `MAX_PATH` without a long-path manifest, except device (`\\.\`) and
+ * verbatim (`\\?\`) paths, which pass as given (`fs_path_ns.h`). A named
+ * pipe (`\\.\pipe\<name>`, `\\?\pipe\<name>`, `\\<server>\pipe\<name>`,
+ * `\\?\UNC\<server>\pipe\<name>`) is opened with identification-only
+ * security quality of service. Handles are never inheritable.
  * Every fallible call fills `err_buf`, an std/ioerr error record
  * (`pion_ioerr.h`): the `ErrorKind` (mapped from the Win32 error), the raw
  * `GetLastError()` value and a UTF-8 message. */
@@ -29,6 +33,7 @@
 #include <wchar.h>
 
 #include "pion_ioerr.h"
+#include "fs_path_ns.h"
 
 #define FS_O_READ 1
 #define FS_O_WRITE 2
@@ -175,12 +180,13 @@ static char *wide_to_utf8(const WCHAR *w) {
 }
 
 /* Long-path form of `w` (consumed): unchanged below 248 units (unless
- * `force`) or when already `\\?\`-prefixed, else the absolute
- * `\\?\C:\...` / `\\?\UNC\...`. */
+ * `force`) or when it is a device (`\\.\`) or verbatim (`\\?\`) path,
+ * which the OS takes as is, else the absolute `\\?\C:\...` /
+ * `\\?\UNC\...`. */
 static WCHAR *long_path_ex(WCHAR *w, int force) {
     if (!w) return NULL; /* a failed allocation passed straight in */
     size_t n = wcslen(w);
-    if ((n < 248 && !force) || wcsncmp(w, L"\\\\?\\", 4) == 0) return w;
+    if ((n < 248 && !force) || pion_fs_path_is_device_or_verbatim((const uint16_t *)w)) return w;
     DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
     if (need == 0) return w;
     WCHAR *full = (WCHAR *)malloc((size_t)need * sizeof(WCHAR));
@@ -250,6 +256,12 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     else disp = OPEN_EXISTING;
     DWORD attrs = FILE_FLAG_BACKUP_SEMANTICS;
     attrs |= (mode & 0200) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
+    /* A named pipe's server may only identify this client, never act as it
+     * (without these flags a server that took the pipe name could). Pipes
+     * only: SECURITY_SQOS_PRESENT is the same bit as FILE_FLAG_OPEN_NO_RECALL
+     * (both 0x100000 in mingw-w64's winbase.h), which on a file asks for its
+     * data not to be recalled from remote storage. */
+    if (pion_fs_path_is_pipe((const uint16_t *)wp)) attrs |= SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     HANDLE h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, disp, attrs, NULL);
     if (h == INVALID_HANDLE_VALUE) {

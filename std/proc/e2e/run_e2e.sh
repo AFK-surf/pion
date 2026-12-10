@@ -33,6 +33,19 @@ fi
 export PION_PROC_E2E_STRESS="$GROUPS_N"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+
+# Every Child is reaped in one function, reap_now (proc_posix.c), so that
+# kill_group_on_reap holds on every path that reaps: `waitpid(` may appear
+# elsewhere only in the launch paths that reap a child before it has a handle.
+bad=$(awk '/^[A-Za-z].*\(/ { fn = $0; sub(/\(.*/, "", fn); sub(/.*[ *]/, "", fn) }
+  /waitpid\(/ && $0 !~ /^ *\*/ && fn !~ /^(reap_now|spawn_core|pion_proc_pty_spawn|pion_proc_spawn_detached)$/ { print FILENAME ":" NR ": " fn }' \
+  "$ROOT_DIR/std/proc/csrc/proc_posix.c")
+if [ -n "$bad" ]; then
+  echo "[FAIL] waitpid outside reap_now (reap through reap_now so kill_group_on_reap applies):" >&2
+  echo "$bad" >&2
+  exit 1
+fi
+echo "[PASS] std/proc reaps every Child in reap_now"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
