@@ -67,13 +67,6 @@ fn pir_fn_has_fn_param(finfo : FnInfo) -> Bool {
   false
 }
 
-///|
-/// Returns `true` iff variable `v` does not appear anywhere inside `e`
-/// (including closure captures).
-fn pir_expr_free_of(e : LExpr, v : String) -> Bool {
-  !l_expr_mentions(e, v)
-}
-
 let PIR_CLO_SELF_NOESC : Int64 = 4611686018427387904L
 
 ///|
@@ -101,7 +94,7 @@ fn pir_var_noescape_in_block(
       | LSAssign(_, e)
       | LSSetField(_, _, _, _, e)
       | LSReturn(e)
-      | LSAssert(e, _, _) => pir_expr_free_of(e, v)
+      | LSAssert(e, _, _) => !l_expr_mentions(e, v)
       LSCall(_, _, callee, args, _, _, _) => {
         let mut cok = true
         let mut call_mask : Int64 = 0L
@@ -112,7 +105,7 @@ fn pir_var_noescape_in_block(
                 if cn != v {
                   call_mask = local_masks.get(cn).unwrap_or(0L)
                 }
-              _ => cok = pir_expr_free_of(ce, v)
+              _ => cok = !l_expr_mentions(ce, v)
             }
           CItem(key, _, dicts) =>
             if dicts.length() == 0 {
@@ -143,10 +136,10 @@ fn pir_var_noescape_in_block(
                       }
                       shadowed || pir_var_noescape_in_block(cbody, v, masks, local_masks)
                     }
-                    _ => pir_expr_free_of(ae, v)
+                    _ => !l_expr_mentions(ae, v)
                   }
                 } else {
-                  pir_expr_free_of(ae, v)
+                  !l_expr_mentions(ae, v)
                 }
                 if !arg_ok {
                   cok = false
@@ -154,7 +147,7 @@ fn pir_var_noescape_in_block(
                 }
               }
               AMut(ae) =>
-                if !pir_expr_free_of(ae, v) {
+                if l_expr_mentions(ae, v) {
                   cok = false
                   break
                 }
@@ -165,11 +158,11 @@ fn pir_var_noescape_in_block(
         cok
       }
       LSIf(c, tb, eb, _, _) =>
-        pir_expr_free_of(c, v) &&
+        !l_expr_mentions(c, v) &&
         pir_var_noescape_in_block(tb, v, masks, local_masks) &&
         pir_var_noescape_in_block(eb, v, masks, local_masks)
       LSMatch(sc, _, arms, _, _) => {
-        let mut mok = pir_expr_free_of(sc, v)
+        let mut mok = !l_expr_mentions(sc, v)
         let mut j = 0
         while mok && j < arms.length() {
           if !pir_pat_binds_var(arms[j].pat, v) && !pir_var_noescape_in_block(arms[j].body, v, masks, local_masks) { mok = false }
@@ -183,7 +176,7 @@ fn pir_var_noescape_in_block(
     if !ok { return false }
     i = i + 1
   }
-  match blk.tail { Some(te) => pir_expr_free_of(te, v); None => true }
+  match blk.tail { Some(te) => !l_expr_mentions(te, v); None => true }
 }
 
 fn pir_add_noescape_cand(g : QbeGen, lg : LG, finfo : FnInfo, fn_keys : Array[String], fn_defs : Array[LFnDef], masks : Map[String, Int64]) -> Unit {
@@ -327,32 +320,24 @@ fn pir_collect_noescape_local_clos(
         while i < cur.stmts.length() {
           match cur.stmts[i] {
             LSLet(n, _, e) | LSAssign(n, e) => {
-              if cand_set.contains(n) { def_counts.set(n, def_counts.get(n).unwrap_or(0) + 1) }
+              pir_bump_def_count(def_counts, cand_set, n)
               expr_work.push(e)
             }
             LSLetTuple(ns, _, e) => {
-              let mut j = 0
-              while j < ns.length() {
-                if cand_set.contains(ns[j]) { def_counts.set(ns[j], def_counts.get(ns[j]).unwrap_or(0) + 1) }
-                j = j + 1
-              }
+              for nm in ns { pir_bump_def_count(def_counts, cand_set, nm) }
               expr_work.push(e)
             }
             LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) => expr_work.push(e)
             LSCall(dest, _, callee, args, mut_outs, _, _) => {
-              if cand_set.contains(dest) { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
-              let mut j = 0
-              while j < mut_outs.length() {
-                if cand_set.contains(mut_outs[j]) { def_counts.set(mut_outs[j], def_counts.get(mut_outs[j]).unwrap_or(0) + 1) }
-                j = j + 1
-              }
+              pir_bump_def_count(def_counts, cand_set, dest)
+              for mo in mut_outs { pir_bump_def_count(def_counts, cand_set, mo) }
               match callee { CClosure(ce) => expr_work.push(ce); _ => () }
-              j = 0
+              let mut j = 0
               while j < args.length() {
                 match args[j] {
                   AVal(ae) => expr_work.push(ae)
                   AMut(ae) => {
-                    match ae { LVar(an, _) if cand_set.contains(an) => def_counts.set(an, def_counts.get(an).unwrap_or(0) + 1); _ => () }
+                    match ae { LVar(an, _) => pir_bump_def_count(def_counts, cand_set, an); _ => () }
                     expr_work.push(ae)
                   }
                 }
@@ -360,11 +345,11 @@ fn pir_collect_noescape_local_clos(
               }
             }
             LSIf(c, tb, eb, dest, _) => {
-              if cand_set.contains(dest) { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
+              pir_bump_def_count(def_counts, cand_set, dest)
               expr_work.push(c); blk_work.push(eb); blk_work.push(tb)
             }
             LSMatch(sc, _, arms, dest, _) => {
-              if cand_set.contains(dest) { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
+              pir_bump_def_count(def_counts, cand_set, dest)
               expr_work.push(sc)
               let mut j = arms.length() - 1
               while j >= 0 { pat_work.push(arms[j].pat); blk_work.push(arms[j].body); j = j - 1 }
@@ -377,7 +362,7 @@ fn pir_collect_noescape_local_clos(
         match cur.tail { Some(te) => expr_work.push(te); None => () }
         while pat_work.length() > 0 {
           match pat_work.pop() {
-            Some(LPVar(pn, _)) if cand_set.contains(pn) => def_counts.set(pn, def_counts.get(pn).unwrap_or(0) + 1)
+            Some(LPVar(pn, _)) => pir_bump_def_count(def_counts, cand_set, pn)
             Some(LPCtor(_, _, ps)) | Some(LPTuple(ps)) | Some(LPOr(ps)) => {
               let mut pi = 0
               while pi < ps.length() { pat_work.push(ps[pi]); pi = pi + 1 }
@@ -388,11 +373,7 @@ fn pir_collect_noescape_local_clos(
         while expr_work.length() > 0 {
           match expr_work.pop() {
             Some(LClosure(cp, _, _, cb, _, _)) => {
-              let mut pi = 0
-              while pi < cp.length() {
-                if cand_set.contains(cp[pi].0) { def_counts.set(cp[pi].0, def_counts.get(cp[pi].0).unwrap_or(0) + 1) }
-                pi = pi + 1
-              }
+              for p in cp { pir_bump_def_count(def_counts, cand_set, p.0) }
               blk_work.push(cb)
             }
             Some(LBin(_, a, b, _)) => { expr_work.push(a); expr_work.push(b) }
@@ -473,9 +454,9 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
   while i < blk.stmts.length() {
     match blk.stmts[i] {
       LSLet(n, _, e) | LSAssign(n, e) | LSSetField(n, _, _, _, e) =>
-        if n == v || !pir_expr_free_of(e, v) { return -1 }
-      LSLetTuple(ns, _, e) => if str_arr_contains(ns, v) || !pir_expr_free_of(e, v) { return -1 }
-      LSReturn(e) | LSAssert(e, _, _) => if !pir_expr_free_of(e, v) { return -1 }
+        if n == v || l_expr_mentions(e, v) { return -1 }
+      LSLetTuple(ns, _, e) => if str_arr_contains(ns, v) || l_expr_mentions(e, v) { return -1 }
+      LSReturn(e) | LSAssert(e, _, _) => if l_expr_mentions(e, v) { return -1 }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
         if dest == v || str_arr_contains(mut_outs, v) { return -1 }
         let mut is_target_call = false
@@ -485,20 +466,20 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
             is_target_call = true
             cnt = cnt + 1
           }
-          CClosure(ce) => if !pir_expr_free_of(ce, v) { return -1 }
+          CClosure(ce) => if l_expr_mentions(ce, v) { return -1 }
           _ => ()
         }
         let mut ai = 0
         while ai < args.length() {
           match args[ai] {
-            AVal(ae) => if !pir_expr_free_of(ae, v) { return -1 }
-            AMut(ae) => if is_target_call || !pir_expr_free_of(ae, v) { return -1 }
+            AVal(ae) => if l_expr_mentions(ae, v) { return -1 }
+            AMut(ae) => if is_target_call || l_expr_mentions(ae, v) { return -1 }
           }
           ai = ai + 1
         }
       }
       LSIf(c, tb, eb, dest, _) => {
-        if dest == v || !pir_expr_free_of(c, v) { return -1 }
+        if dest == v || l_expr_mentions(c, v) { return -1 }
         let ct = pir_count_direct_clo_calls_block(tb, v, expected_arity)
         if ct < 0 { return -1 }
         let ce = pir_count_direct_clo_calls_block(eb, v, expected_arity)
@@ -506,7 +487,7 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
         cnt = cnt + ct + ce
       }
       LSMatch(sc, _, arms, dest, _) => {
-        if dest == v || !pir_expr_free_of(sc, v) { return -1 }
+        if dest == v || l_expr_mentions(sc, v) { return -1 }
         let mut j = 0
         while j < arms.length() {
           if !pir_pat_binds_var(arms[j].pat, v) {
@@ -527,7 +508,7 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
     i = i + 1
   }
   match blk.tail {
-    Some(te) => if !pir_expr_free_of(te, v) { return -1 }
+    Some(te) => if l_expr_mentions(te, v) { return -1 }
     None => ()
   }
   cnt
@@ -637,20 +618,17 @@ fn pir_try_beta_reduce_call(
     subst.set(cap_n, cap_n)
     ci = ci + 1
   }
+  let cparam_names : Array[String] = []
+  let mut pi = 0
+  while pi < cparams.length() {
+    cparam_names.push(cparams[pi].0)
+    pi = pi + 1
+  }
   let mut forwarded_dest = false
   if dest.length() > 0 && !is_assign {
     match norm_body.tail {
       Some(LVar(orig_rv, rty)) => {
-        let mut is_param = false
-        let mut pj = 0
-        while pj < cparams.length() {
-          if cparams[pj].0 == orig_rv {
-            is_param = true
-            break
-          }
-          pj = pj + 1
-        }
-        if !is_param &&
+        if !str_arr_contains(cparam_names, orig_rv) &&
           !ty_has_unresolved(rty) &&
           ty_compat_eq(ty, rty) &&
           !subst.contains(orig_rv) &&
@@ -663,12 +641,6 @@ fn pir_try_beta_reduce_call(
       _ => ()
     }
   }
-  let cparam_names : Array[String] = []
-  let mut pi = 0
-  while pi < cparams.length() {
-    cparam_names.push(cparams[pi].0)
-    pi = pi + 1
-  }
   let pfx = pir_alloc_fresh_prefix(ctx, "__clo", norm_body, cparam_names, subst)
   pi = 0
   while pi < cparams.length() {
@@ -679,23 +651,7 @@ fn pir_try_beta_reduce_call(
     }
     pi = pi + 1
   }
-  let ren = pir_rename_block(norm_body, pfx, subst)
-  let mut si = 0
-  while si < ren.stmts.length() {
-    out.push(ren.stmts[si])
-    si = si + 1
-  }
-  if dest.length() > 0 && !forwarded_dest {
-    let res_e = match ren.tail {
-      Some(te) => te
-      None => LLit("unit", "()", TUnit)
-    }
-    if is_assign {
-      out.push(LSAssign(dest, res_e))
-    } else {
-      out.push(LSLet(dest, ty, res_e))
-    }
-  }
+  pir_push_inlined_body(pir_rename_block(norm_body, pfx, subst), dest, ty, is_assign, forwarded_dest, out)
   true
 }
 

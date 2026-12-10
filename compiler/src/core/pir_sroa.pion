@@ -273,9 +273,13 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
   let g = pe.g
   let tl_mark = g.tl_regs.length() // `emit_limit` prefixes below keep their `#thread_local` reads
   let n = blk.stmts.length()
-  if n > 0 {
+  // Forwardable tail shape (`dest` returned as the block tail): 1 = sret tail
+  // call, 2 = `if`, 3 = `match`; 0 = none (generic path below).
+  let tail_kind = if n == 0 {
+    0
+  } else {
     match (blk.stmts[n - 1], blk.tail) {
-      (LSCall(dest, _, CItem(key, targs, dicts), args, mut_outs, false, sp), Some(LVar(tn, _))) if pe.is_sret &&
+      (LSCall(dest, _, CItem(key, targs, dicts), _, mut_outs, false, _), Some(LVar(tn, _))) if pe.is_sret &&
         tn == dest &&
         dest.length() > 0 &&
         mut_outs.length() == 0 &&
@@ -288,126 +292,102 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
             ty_compat_eq(pir_unqual_local_ty(g, s.ret_ty), pir_unqual_local_ty(g, pe.lfn.ret_ty))
           None => false
         }
-        if can_fwd {
-          let flat_cleanup : Array[String] = []
-          let eph_cleanup : Array[String] = []
-          let _ = pir_emit_stmts_seq(
-            pe,
-            blk.stmts,
-            blk.tail,
-            flat_cleanup,
-            eph_cleanup,
-            emit_limit=n - 1,
-          )
-          if !g.block_term {
-            let _ = pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp)
-          }
-          pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
-          pir_tl_trunc(g, tl_mark)
-          return
-        }
+        if can_fwd { 1 } else { 0 }
       }
-      (LSIf(cond, tb, eb, dest, ity), Some(LVar(tn, _))) if tn == dest &&
+      (LSIf(cond, _, eb, dest, ity), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&
         ty_compat_eq(ity, pe.lfn.ret_ty) &&
-        (pe.is_sret || !pir_tail_if_is_int_switch_cand(pe, blk.stmts, n - 1, cond, eb)) => {
-        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) {
-          let flat_cleanup : Array[String] = []
-          let eph_cleanup : Array[String] = []
-          let _ = pir_emit_stmts_seq(
-            pe,
-            blk.stmts,
-            blk.tail,
-            flat_cleanup,
-            eph_cleanup,
-            emit_limit=n - 1,
-          )
-          if !g.block_term {
-            pir_clear_oob_cache(pe)
-            let ctemps : Array[(String, Ty)] = []
-            let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-            let cw = qbe_tmp(g)
-            qbe_emit3(g, cw, " =w copy ", cv.reg)
-            pir_drop_temps(pe, ctemps)
-            let l_then = qbe_lbl(g, "pir_then")
-            let l_else = qbe_lbl(g, "pir_else")
-            qbe_emit_term_jnz(g, cw, l_then, l_else)
-            qbe_emit_lbl(g, l_then)
-            pir_clear_oob_cache(pe)
-            pir_push_rc_scope(pe)
-            pir_emit_block_returning(pe, tb)
-            g.block_term = true
-            pir_pop_rc_scope_skip(pe, []) // recycles closed stack sret Result slots too
-            qbe_emit_lbl(g, l_else)
-            pir_clear_oob_cache(pe)
-            pir_push_rc_scope(pe)
-            pir_emit_block_returning(pe, eb)
-            g.block_term = true
-            pir_pop_rc_scope_skip(pe, [])
-          }
-          pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
-          pir_tl_trunc(g, tl_mark)
-          return
-        }
-      }
+        (pe.is_sret || !pir_tail_if_is_int_switch_cand(pe, blk.stmts, n - 1, cond, eb)) =>
+        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) { 2 } else { 0 }
       (LSMatch(scrut, sty, arms, dest, mty), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&
         ty_compat_eq(mty, pe.lfn.ret_ty) &&
-        !pir_tail_match_prefer_jtbl(pe, scrut, sty, arms) => {
-        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) {
-          let flat_cleanup : Array[String] = []
-          let eph_cleanup : Array[String] = []
-          let _ = pir_emit_stmts_seq(
+        !pir_tail_match_prefer_jtbl(pe, scrut, sty, arms) =>
+        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) { 3 } else { 0 }
+      _ => 0
+    }
+  }
+  if tail_kind != 0 {
+    let flat_cleanup : Array[String] = []
+    let eph_cleanup : Array[String] = []
+    let _ = pir_emit_stmts_seq(
+      pe,
+      blk.stmts,
+      blk.tail,
+      flat_cleanup,
+      eph_cleanup,
+      emit_limit=n - 1,
+    )
+    if !g.block_term {
+      match blk.stmts[n - 1] {
+        LSCall(_, _, CItem(key, targs, dicts), args, _, _, sp) => {
+          let _ = pir_try_emit_sret_tail_call(pe, key, targs, dicts, args, sp)
+        }
+        LSIf(cond, tb, eb, _, _) => {
+          pir_clear_oob_cache(pe)
+          let ctemps : Array[(String, Ty)] = []
+          let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
+          let cw = qbe_tmp(g)
+          qbe_emit3(g, cw, " =w copy ", cv.reg)
+          pir_drop_temps(pe, ctemps)
+          let l_then = qbe_lbl(g, "pir_then")
+          let l_else = qbe_lbl(g, "pir_else")
+          qbe_emit_term_jnz(g, cw, l_then, l_else)
+          qbe_emit_lbl(g, l_then)
+          pir_clear_oob_cache(pe)
+          pir_push_rc_scope(pe)
+          pir_emit_block_returning(pe, tb)
+          g.block_term = true
+          pir_pop_rc_scope_skip(pe, []) // recycles closed stack sret Result slots too
+          qbe_emit_lbl(g, l_else)
+          pir_clear_oob_cache(pe)
+          pir_push_rc_scope(pe)
+          pir_emit_block_returning(pe, eb)
+          g.block_term = true
+          pir_pop_rc_scope_skip(pe, [])
+        }
+        LSMatch(scrut, sty, arms, _, _) => {
+          pir_clear_oob_cache(pe)
+          let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(
             pe,
-            blk.stmts,
-            blk.tail,
-            flat_cleanup,
-            eph_cleanup,
-            emit_limit=n - 1,
+            scrut,
+            sty,
+            arms,
           )
-          if !g.block_term {
+          let mut i = 0
+          while i < arms.length() {
+            let is_last = i == arms.length() - 1
+            let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
+            let arm_binds : Array[(String, Ty, String)] = []
+            pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
             pir_clear_oob_cache(pe)
-            let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(
-              pe,
-              scrut,
-              sty,
-              arms,
-            )
-            let mut i = 0
-            while i < arms.length() {
-              let is_last = i == arms.length() - 1
-              let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
-              let arm_binds : Array[(String, Ty, String)] = []
-              pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
-              pir_clear_oob_cache(pe)
-              let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
-              pir_emit_block_returning(pe, arms[i].body)
-              g.block_term = true
-              pir_pop_rc_scope_skip(pe, [])
-              pir_match_unbind_arm_anchors(pe, borrowed_names)
-              if next_lbl.length() > 0 {
-                qbe_emit_lbl(g, next_lbl)
-                if is_last {
-                  qbe_emit_non_exhaustive_trap(g, pe.fn_span)
-                }
-              }
-              i = i + 1
-            }
-            if pin_match_anchor && !match_anchor_was_pinned {
-              pe.pinned_borrow_anchors.remove(match_anchor)
-            }
+            let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
+            pir_emit_block_returning(pe, arms[i].body)
             g.block_term = true
             pir_pop_rc_scope_skip(pe, [])
+            pir_match_unbind_arm_anchors(pe, borrowed_names)
+            if next_lbl.length() > 0 {
+              qbe_emit_lbl(g, next_lbl)
+              if is_last {
+                qbe_emit_non_exhaustive_trap(g, pe.fn_span)
+              }
+            }
+            i = i + 1
           }
-          pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
-          pir_tl_trunc(g, tl_mark)
-          return
+          if pin_match_anchor && !match_anchor_was_pinned {
+            pe.pinned_borrow_anchors.remove(match_anchor)
+          }
+          g.block_term = true
+          pir_pop_rc_scope_skip(pe, [])
         }
+        _ => ()
       }
-      _ => ()
     }
+    pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
+    pir_tl_trunc(g, tl_mark)
+    return
   }
   let flat_cleanup : Array[String] = []
   let eph_cleanup : Array[String] = []
@@ -1047,40 +1027,16 @@ fn pir_collect_agg_cands_pass1(
 }
 
 ///|
-fn pir_mark_agg_any_mention_expr(
-  e : LExpr,
+/// Marks every candidate in `cands` recorded in `mentions`
+/// (`pir_collect_expr_mentions`) as escaped.
+fn pir_mark_agg_mentions_escaped(
+  mentions : Map[String, Int],
   cands : Map[String, Bool],
   escaped : Map[String, Bool],
 ) -> Unit {
-  match e {
-    LVar(vn, _) => if cands.contains(vn) { escaped.set(vn, true) }
-    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
-      pir_mark_agg_any_mention_expr(x, cands, escaped)
-    LBin(_, l, r, _) => {
-      pir_mark_agg_any_mention_expr(l, cands, escaped)
-      pir_mark_agg_any_mention_expr(r, cands, escaped)
-    }
-    LIte(c, t, el, _) => {
-      pir_mark_agg_any_mention_expr(c, cands, escaped)
-      pir_mark_agg_any_mention_expr(t, cands, escaped)
-      pir_mark_agg_any_mention_expr(el, cands, escaped)
-    }
-    LStruct(_, es, _) | LTuple(es, _) | LCtor(_, _, es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        pir_mark_agg_any_mention_expr(es[i], cands, escaped)
-        i = i + 1
-      }
-    }
-    LClosure(_, _, caps, _, _, _) => {
-      let mut i = 0
-      while i < caps.length() {
-        if cands.contains(caps[i].0) {
-          escaped.set(caps[i].0, true)
-        }
-        i = i + 1
-      }
+  for n in mentions.keys() {
+    if cands.contains(n) {
+      escaped.set(n, true)
     }
   }
 }
@@ -1118,7 +1074,9 @@ fn pir_mark_agg_escapes_expr(
     }
     LPure(pname, args, _) => {
       if pname == "Pion.physical_equal" {
-        pir_mark_agg_any_mention_expr(e, cands, escaped)
+        let mentions : Map[String, Int] = Map([])
+        pir_collect_expr_mentions(e, 0, mentions)
+        pir_mark_agg_mentions_escaped(mentions, cands, escaped)
         return
       }
       let is_opt_borrow = pname == "Pion.Option.is_some" ||
@@ -1223,7 +1181,11 @@ fn pir_mark_agg_escapes_block(
                 }
               }
             AVal(ae) => pir_mark_agg_escapes_expr(ae, cands, escaped)
-            AMut(ae) => pir_mark_agg_any_mention_expr(ae, cands, escaped)
+            AMut(ae) => {
+              let mentions : Map[String, Int] = Map([])
+              pir_collect_expr_mentions(ae, 0, mentions)
+              pir_mark_agg_mentions_escaped(mentions, cands, escaped)
+            }
           }
           ai = ai + 1
         }

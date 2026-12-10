@@ -41,12 +41,27 @@ let PIR_BLK_HAS_RETURN : Int = 1
 
 let PIR_BLK_HAS_LOOP : Int = 2
 
+/// A `match` arm pattern anywhere in the block binds `key`.
+let PIR_BLK_PAT_BINDS : Int = 3
+
+/// A real function/runtime call (as opposed to inline scalar/container element
+/// loads like `Array.get` or `String.code_unit_at`, see `pir_is_inline_op_builtin`).
+let PIR_BLK_REAL_CALL : Int = 4
+
 ///|
 /// Shared recursive `LBlock` statement predicate (`PIR_BLK_CALLS_KEY`,
-/// `PIR_BLK_HAS_RETURN`, `PIR_BLK_HAS_LOOP`).
+/// `PIR_BLK_HAS_RETURN`, `PIR_BLK_HAS_LOOP`, `PIR_BLK_PAT_BINDS`,
+/// `PIR_BLK_REAL_CALL`).
 fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
+    if mode == PIR_BLK_REAL_CALL {
+      match blk.stmts[i] {
+        LSCall(_, _, CItem(_, _, _), _, _, _, _) | LSCall(_, _, CClosure(_), _, _, _, _) => return true
+        LSCall(_, _, CBuiltin(bn), _, _, _, _) => if !pir_is_inline_op_builtin(bn) { return true }
+        _ => ()
+      }
+    }
     match blk.stmts[i] {
       LSCall(_, _, CItem(k, _, _), _, _, _, _) if mode == PIR_BLK_CALLS_KEY && k == key => return true
       LSReturn(_) if mode == PIR_BLK_HAS_RETURN => return true
@@ -58,7 +73,8 @@ fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
       LSMatch(_, _, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
-          if pir_block_any_stmt(arms[j].body, mode, key) {
+          if (mode == PIR_BLK_PAT_BINDS && pir_pat_binds_var(arms[j].pat, key)) ||
+            pir_block_any_stmt(arms[j].body, mode, key) {
             return true
           }
           j = j + 1
@@ -418,34 +434,21 @@ fn pir_rename_pat(p : LPat, pfx : String) -> LPat {
   match p {
     LPWild | LPBool(_) => p
     LPVar(n, t) => LPVar(pfx + n, t)
-    LPCtor(ek, vn, subs) => {
-      let out : Array[LPat] = []
-      let mut i = 0
-      while i < subs.length() {
-        out.push(pir_rename_pat(subs[i], pfx))
-        i = i + 1
-      }
-      LPCtor(ek, vn, out)
-    }
-    LPTuple(subs) => {
-      let out : Array[LPat] = []
-      let mut i = 0
-      while i < subs.length() {
-        out.push(pir_rename_pat(subs[i], pfx))
-        i = i + 1
-      }
-      LPTuple(out)
-    }
-    LPOr(subs) => {
-      let out : Array[LPat] = []
-      let mut i = 0
-      while i < subs.length() {
-        out.push(pir_rename_pat(subs[i], pfx))
-        i = i + 1
-      }
-      LPOr(out)
-    }
+    LPCtor(ek, vn, subs) => LPCtor(ek, vn, pir_rename_pats(subs, pfx))
+    LPTuple(subs) => LPTuple(pir_rename_pats(subs, pfx))
+    LPOr(subs) => LPOr(pir_rename_pats(subs, pfx))
   }
+}
+
+///|
+fn pir_rename_pats(ps : Array[LPat], pfx : String) -> Array[LPat] {
+  let out : Array[LPat] = []
+  let mut i = 0
+  while i < ps.length() {
+    out.push(pir_rename_pat(ps[i], pfx))
+    i = i + 1
+  }
+  out
 }
 
 ///|
@@ -646,74 +649,73 @@ fn pir_has_top_level_immut_def(blk : LBlock, target : String, expected_ty : Ty) 
 }
 
 ///|
-/// Whether `blk` contains a real function/runtime call (as opposed to inline
-/// scalar/container element loads like `Array.get` or `String.code_unit_at`).
-fn pir_block_has_real_call(blk : LBlock) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
-      LSCall(_, _, CItem(_, _, _), _, _, _, _) | LSCall(_, _, CClosure(_), _, _, _, _) => return true
-      LSCall(_, _, CBuiltin(bn), _, _, _, _) =>
-        if bn != "Pion.Array.get" &&
-          bn != "Pion.FixedArray.get" &&
-          bn != "Pion.ImmArray.get" &&
-          bn != "Pion.Array.length" &&
-          bn != "Pion.FixedArray.length" &&
-          bn != "Pion.ImmArray.length" &&
-          bn != "Pion.String.length" &&
-          bn != "Pion.String.code_unit_at" &&
-          bn != "Pion.Bytes.length" &&
-          bn != "Pion.Bytes.get" &&
-          bn != "Pion.ImmBytes.length" &&
-          bn != "Pion.ImmBytes.get" &&
-          bn != "Pion.StrView.length" &&
-          bn != "Pion.StrView.code_unit_at" &&
-          bn != "Pion.BytesView.length" &&
-          bn != "Pion.BytesView.get" &&
-          bn != "Pion.ImmBytesView.length" &&
-          bn != "Pion.ImmBytesView.get" &&
-          !pir_is_inline_ptr_builtin(bn) &&
-          bn != "Pion.Math.math_sqrt" &&
-          bn != "Pion.Math.math_floor" &&
-          bn != "Pion.Math.math_ceil" &&
-          bn != "Pion.Math.math_trunc" &&
-          bn != "Pion.Double.sqrt" &&
-          bn != "Pion.Double.abs" &&
-          bn != "Pion.Double.floor" &&
-          bn != "Pion.Double.ceil" &&
-          bn != "Pion.Double.trunc" &&
-          bn != "Pion.Float.sqrt" &&
-          bn != "Pion.Float.abs" &&
-          bn != "Pion.Float.floor" &&
-          bn != "Pion.Float.ceil" &&
-          bn != "Pion.Float.trunc" &&
-          !bn.ends_with(".shl") &&
-          !bn.ends_with(".shl_i32") &&
-          !bn.ends_with(".shr") &&
-          !bn.ends_with(".shr_i32") &&
-          !bn.ends_with(".div") &&
-          !bn.ends_with(".rem") {
-          return true
-        }
-      LSIf(_, tb, eb, _, _) =>
-        if pir_block_has_real_call(tb) || pir_block_has_real_call(eb) {
-          return true
-        }
-      LSMatch(_, _, arms, _, _) => {
-        let mut j = 0
-        while j < arms.length() {
-          if pir_block_has_real_call(arms[j].body) {
-            return true
-          }
-          j = j + 1
-        }
-      }
-      LSLoop(body) => if pir_block_has_real_call(body) { return true }
-      _ => ()
+/// Splices an alpha-renamed inlined body into `out`, binding its tail value to
+/// the caller's `dest` unless it was forwarded into the body (`forwarded_dest`).
+fn pir_push_inlined_body(
+  ren : LBlock,
+  dest : String,
+  ty : Ty,
+  is_assign : Bool,
+  forwarded_dest : Bool,
+  out : Array[LStmt],
+) -> Unit {
+  for st in ren.stmts { out.push(st) }
+  if dest.length() > 0 && !forwarded_dest {
+    let res_e = match ren.tail {
+      Some(te) => te
+      None => LLit("unit", "()", TUnit)
     }
-    i = i + 1
+    if is_assign {
+      out.push(LSAssign(dest, res_e))
+    } else {
+      out.push(LSLet(dest, ty, res_e))
+    }
   }
-  false
+}
+
+///|
+/// Builtins lowered to inline scalar/container element loads or arithmetic
+/// rather than a real function/runtime call (`PIR_BLK_REAL_CALL`).
+fn pir_is_inline_op_builtin(bn : String) -> Bool {
+  bn == "Pion.Array.get" ||
+  bn == "Pion.FixedArray.get" ||
+  bn == "Pion.ImmArray.get" ||
+  bn == "Pion.Array.length" ||
+  bn == "Pion.FixedArray.length" ||
+  bn == "Pion.ImmArray.length" ||
+  bn == "Pion.String.length" ||
+  bn == "Pion.String.code_unit_at" ||
+  bn == "Pion.Bytes.length" ||
+  bn == "Pion.Bytes.get" ||
+  bn == "Pion.ImmBytes.length" ||
+  bn == "Pion.ImmBytes.get" ||
+  bn == "Pion.StrView.length" ||
+  bn == "Pion.StrView.code_unit_at" ||
+  bn == "Pion.BytesView.length" ||
+  bn == "Pion.BytesView.get" ||
+  bn == "Pion.ImmBytesView.length" ||
+  bn == "Pion.ImmBytesView.get" ||
+  pir_is_inline_ptr_builtin(bn) ||
+  bn == "Pion.Math.math_sqrt" ||
+  bn == "Pion.Math.math_floor" ||
+  bn == "Pion.Math.math_ceil" ||
+  bn == "Pion.Math.math_trunc" ||
+  bn == "Pion.Double.sqrt" ||
+  bn == "Pion.Double.abs" ||
+  bn == "Pion.Double.floor" ||
+  bn == "Pion.Double.ceil" ||
+  bn == "Pion.Double.trunc" ||
+  bn == "Pion.Float.sqrt" ||
+  bn == "Pion.Float.abs" ||
+  bn == "Pion.Float.floor" ||
+  bn == "Pion.Float.ceil" ||
+  bn == "Pion.Float.trunc" ||
+  bn.ends_with(".shl") ||
+  bn.ends_with(".shl_i32") ||
+  bn.ends_with(".shr") ||
+  bn.ends_with(".shr_i32") ||
+  bn.ends_with(".div") ||
+  bn.ends_with(".rem")
 }
 
 ///|
@@ -948,32 +950,6 @@ fn pir_alloc_fresh_prefix(
 }
 
 ///|
-fn pir_block_pat_binds_var(blk : LBlock, v : String) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
-      LSIf(_, tb, eb, _, _) =>
-        if pir_block_pat_binds_var(tb, v) || pir_block_pat_binds_var(eb, v) {
-          return true
-        }
-      LSMatch(_, _, arms, _, _) => {
-        let mut j = 0
-        while j < arms.length() {
-          if pir_pat_binds_var(arms[j].pat, v) || pir_block_pat_binds_var(arms[j].body, v) {
-            return true
-          }
-          j = j + 1
-        }
-      }
-      LSLoop(body) => if pir_block_pat_binds_var(body, v) { return true }
-      _ => ()
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
 fn pir_local_clo_captures_safe(
   clo : LExpr,
   cur_mut_vars : Map[String, Bool],
@@ -986,7 +962,7 @@ fn pir_local_clo_captures_safe(
         let cn = ccaps[i].0
         if cur_mut_vars.contains(cn) ||
           pir_count_var_defs_block(rest, cn) != 0 ||
-          pir_block_pat_binds_var(rest, cn) {
+          pir_block_any_stmt(rest, PIR_BLK_PAT_BINDS, cn) {
           return false
         }
         i = i + 1
@@ -1083,7 +1059,7 @@ fn pir_get_inline_cand_in(
                   let norm_body = if ctx.g.release &&
                     !is_xpkg &&
                     cost0 <= 16 &&
-                    pir_block_has_real_call(norm_body0) {
+                    pir_block_any_stmt(norm_body0, PIR_BLK_REAL_CALL, "") {
                     let norm_params : Array[String] = []
                     let mut npi = 0
                     while npi < clfn.params.length() {
@@ -1117,7 +1093,7 @@ fn pir_get_inline_cand_in(
                       lfn: clfn,
                       body: norm_body,
                       cost: cost,
-                      has_call: pir_block_has_real_call(norm_body),
+                      has_call: pir_block_any_stmt(norm_body, PIR_BLK_REAL_CALL, ""),
                       is_xpkg: is_xpkg,
                       is_pub: cfd.is_pub,
                     })
@@ -1382,16 +1358,7 @@ fn pir_opt_inline_block_in(
                   !subst_targets.contains(dest) {
                   match body_opt.tail {
                     Some(LVar(orig_rv, rty)) => {
-                      let mut is_param = false
-                      let mut pj = 0
-                      while pj < cand.lfn.params.length() {
-                        if cand.lfn.params[pj].name == orig_rv {
-                          is_param = true
-                          break
-                        }
-                        pj = pj + 1
-                      }
-                      if !is_param &&
+                      if !str_arr_contains(param_names, orig_rv) &&
                         !ty_has_unresolved(rty) &&
                         ty_compat_eq(ty, rty) &&
                         !subst.contains(orig_rv) &&
@@ -1410,22 +1377,7 @@ fn pir_opt_inline_block_in(
                 } else {
                   ren0
                 }
-                let mut si = 0
-                while si < ren.stmts.length() {
-                  out.push(ren.stmts[si])
-                  si = si + 1
-                }
-                if dest.length() > 0 && !forwarded_dest {
-                  let res_e = match ren.tail {
-                    Some(te) => te
-                    None => LLit("unit", "()", TUnit)
-                  }
-                  if is_assign {
-                    out.push(LSAssign(dest, res_e))
-                  } else {
-                    out.push(LSLet(dest, ty, res_e))
-                  }
-                }
+                pir_push_inlined_body(ren, dest, ty, is_assign, forwarded_dest, out)
                 did_inline = true
               }
             }
