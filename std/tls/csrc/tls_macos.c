@@ -817,6 +817,10 @@ typedef struct {
   int wake_r;
   int wake_w;
   volatile int stop;
+  /* Set (release) once the handshake succeeded and the caller's socket
+   * belongs to the TLS connection. Before that the relay never shuts the
+   * caller's socket down: a failed handshake hands it back untouched. */
+  int established;
   pthread_t thread;
   int started;
 } FdRelay;
@@ -1012,7 +1016,12 @@ static void *relay_thread_main(void *arg) {
     if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = recv(local_fd, buf, sizeof(buf), 0);
       if (n <= 0) {
-        shutdown(r->user_fd, SHUT_WR);
+        /* Network.framework closed its side. After a failed handshake (it
+         * cancels the connection before wrap returns) the socket is still the
+         * caller's: leave it as it is. */
+        if (__atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
+          shutdown(r->user_fd, SHUT_WR);
+        }
         break;
       }
       ssize_t off = 0;
@@ -1555,6 +1564,7 @@ static void *macos_wrap_fd(
     return NULL;
   }
 
+  __atomic_store_n(&relay->established, 1, __ATOMIC_RELEASE);
   c->has_relay = 1;
   c->owns_user_fd = 1;
   c->relay = relay;
