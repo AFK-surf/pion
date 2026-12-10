@@ -182,11 +182,15 @@ void pion_dial_interleave(const DialTarget *in, size_t n, DialTarget *out) {
     }
 }
 
-int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout_ms, DialResult *r) {
+int64_t pion_dial_now_us(void) {
+    return net_now_us();
+}
+
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
     r->timed_out = 0;
     r->err = 0;
     r->started = 0;
-    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    int64_t deadline = deadline_us;
     int fds[DIAL_MAX_INFLIGHT];
     size_t idx[DIAL_MAX_INFLIGHT];
     size_t active = 0, next = 0;
@@ -202,15 +206,15 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout
         }                                                \
     } while (0)
     for (;;) {
-        int64_t now = net_now_us();
-        if (deadline && now >= deadline) {
-            r->timed_out = 1;
-            break;
-        }
         /* Start attempts: the first at once, then one per fallback delay or
-         * as soon as none is in flight (a failure frees the turn). */
+         * as soon as none is in flight (a failure frees the turn). The clock
+         * is read again before every start: a run of attempts that fail at
+         * once must not outlive the deadline. */
+        int64_t now = net_now_us();
         while (winner < 0 && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
-            int s = -1, e = 0;
+            if (deadline && now >= deadline) break;
+            int s = -1;
+            int e = 0;
             int st = start_attempt(&t[next], &s, &e);
             r->started++;
             if (st == 1) {
@@ -225,12 +229,17 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout
                 next_start = now; /* failed at once: the next may start now */
             }
             next++;
+            now = net_now_us();
         }
         if (winner >= 0) break;
-        if (active == 0) {
-            if (next >= n) break; /* every target failed */
-            continue;
+        /* Every target tried and failed: the first one's error, whatever the
+         * clock says now. */
+        if (active == 0 && next >= n) break;
+        if (deadline && now >= deadline) {
+            r->timed_out = 1;
+            break;
         }
+        if (active == 0) continue;
         int wait_ms = -1;
         if (next < n && active < DIAL_MAX_INFLIGHT) wait_ms = wait_ms_ceil(next_start - now);
         if (deadline) {
@@ -308,6 +317,9 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: invalid port", host, (int)port);
         return -1;
     }
+    /* The deadline counts from the call: name resolution cannot be
+     * interrupted and may overrun it, but the time it takes is spent. */
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", (int)port);
     struct addrinfo hints;
@@ -343,7 +355,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     }
     pion_dial_interleave(in, n, in + n);
     DialResult r;
-    int64_t fd = pion_dial_connect_targets(in + n, n, timeout_ms, &r);
+    int64_t fd = pion_dial_connect_targets(in + n, n, deadline, &r);
     free(in);
     freeaddrinfo(res);
     if (fd >= 0) return (int32_t)fd;

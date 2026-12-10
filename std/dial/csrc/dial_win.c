@@ -25,6 +25,8 @@
 #include "pion_ioerr.h"
 #include "dial_internal.h"
 
+static int64_t now_us(void);
+
 int32_t pion_dial_is_windows(void) {
     return 1;
 }
@@ -97,6 +99,9 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: host is not valid UTF-8", host, (int)port);
         return -1;
     }
+    /* The deadline counts from the call: name resolution cannot be
+     * interrupted and may overrun it, but the time it takes is spent. */
+    int64_t deadline = timeout_ms > 0 ? now_us() + (int64_t)timeout_ms * 1000 : 0;
     WCHAR wport[16];
     _snwprintf(wport, sizeof(wport) / sizeof(wport[0]), L"%d", (int)port);
     wport[15] = L'\0';
@@ -135,7 +140,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     }
     pion_dial_interleave(in, n, in + n);
     DialResult r;
-    int64_t fd = pion_dial_connect_targets(in + n, n, timeout_ms, &r);
+    int64_t fd = pion_dial_connect_targets(in + n, n, deadline, &r);
     free(in);
     FreeAddrInfoW(res);
     if (fd >= 0) return (int32_t)fd;
@@ -157,8 +162,10 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
 /* Monotonic microseconds (QueryPerformanceCounter): GetTickCount64 ticks in
  * 10-16 ms steps, which would let a deadline fire that much early. */
 static int64_t now_us(void) {
-    static LARGE_INTEGER freq;
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    /* Read every time (cheap, constant after boot): a static cache would be
+     * an unsynchronized write from concurrent first dials. */
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     return (int64_t)(c.QuadPart / freq.QuadPart) * 1000000 + (int64_t)(c.QuadPart % freq.QuadPart) * 1000000 / freq.QuadPart;
@@ -244,11 +251,15 @@ static int attempt_connected(SOCKET s, DWORD *err) {
     return 1;
 }
 
-int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout_ms, DialResult *r) {
+int64_t pion_dial_now_us(void) {
+    return now_us();
+}
+
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r) {
     r->timed_out = 0;
     r->err = 0;
     r->started = 0;
-    int64_t deadline = timeout_ms > 0 ? now_us() + (int64_t)timeout_ms * 1000 : 0;
+    int64_t deadline = deadline_us;
     SOCKET socks[DIAL_MAX_INFLIGHT];
     size_t idx[DIAL_MAX_INFLIGHT];
     size_t active = 0, next = 0;
@@ -264,12 +275,13 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout
         }                                                          \
     } while (0)
     for (;;) {
+        /* Start attempts: the first at once, then one per fallback delay or
+         * as soon as none is in flight (a failure frees the turn). The clock
+         * is read again before every start: a run of attempts that fail at
+         * once must not outlive the deadline. */
         int64_t now = now_us();
-        if (deadline && now >= deadline) {
-            r->timed_out = 1;
-            break;
-        }
         while (winner == INVALID_SOCKET && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
+            if (deadline && now >= deadline) break;
             SOCKET s = INVALID_SOCKET;
             DWORD e = 0;
             int st = start_attempt(&t[next], &s, &e);
@@ -283,15 +295,20 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout
                 next_start = now + (int64_t)DIAL_FALLBACK_MS * 1000;
             } else {
                 NOTE_FAIL(next, e);
-                next_start = now;
+                next_start = now; /* failed at once: the next may start now */
             }
             next++;
+            now = now_us();
         }
         if (winner != INVALID_SOCKET) break;
-        if (active == 0) {
-            if (next >= n) break;
-            continue;
+        /* Every target tried and failed: the first one's error, whatever the
+         * clock says now. */
+        if (active == 0 && next >= n) break;
+        if (deadline && now >= deadline) {
+            r->timed_out = 1;
+            break;
         }
+        if (active == 0) continue;
         /* Microseconds, so select (which takes them) never returns early. */
         int64_t wait_us = -1;
         if (next < n && active < DIAL_MAX_INFLIGHT) wait_us = next_start > now ? next_start - now : 0;

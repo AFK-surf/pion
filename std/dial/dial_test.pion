@@ -90,6 +90,22 @@ extern "C" fn c_test_note(line : Ptr) -> Int = "pion_dial_test_note"
 
 extern "C" fn c_test_refused_code() -> Int = "pion_dial_test_refused_code"
 
+extern "C" fn c_test_budget(n : Int, timeout_ms : Int, started : Ptr, timed_out : Ptr, err : Ptr) -> Int = "pion_dial_test_budget"
+
+/// (started, timed_out, err) of `n` targets that fail at once, within `timeout_ms`.
+fn budget(n : Int, timeout_ms : Int) -> (Int, Int, Int) {
+  let st = ptr_alloc(4L)
+  let to = ptr_alloc(4L)
+  let er = ptr_alloc(4L)
+  let rc = c_test_budget(n, timeout_ms, st, to, er)
+  debug_assert(rc == -1, "never connects")
+  let r = (ptr_read_i32(st, 0L), ptr_read_i32(to, 0L), ptr_read_i32(er, 0L))
+  ptr_free(st)
+  ptr_free(to)
+  ptr_free(er)
+  r
+}
+
 fn listen_on(v6 : Bool) -> (Int, Int) {
   let p = ptr_alloc(4L)
   let fd = c_test_listen(if v6 { 1 } else { 0 }, p)
@@ -228,4 +244,20 @@ test "all black holes: TimedOut at the deadline, never before, every socket clos
   if fds0 >= 0 {
     debug_assert(c_test_open_fds() == fds0, "no socket left open")
   }
+}
+
+test "deadline contract: no attempt after it; every target failed is their first error" {
+  // 200000 targets that fail at once cannot all start in 1 ms: the deadline
+  // stops the run and the result is TimedOut, not the targets' error.
+  let t0 = clock_monotonic_us()
+  let (started, timed_out, _) = budget(200000, 1)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  debug_assert(timed_out == 1 && started < 200000, "stopped at the deadline: started " + started.to_string())
+  debug_assert(ms < 2000L, "returned soon after the deadline: " + ms.to_string() + " ms")
+  // Three targets that all fail before the deadline: their first error, not TimedOut.
+  let (started2, timed_out2, err2) = budget(3, 10000)
+  debug_assert(timed_out2 == 0 && started2 == 3 && err2 != 0, "all failed: first error " + err2.to_string())
+  // No deadline at all: same.
+  let (started3, timed_out3, err3) = budget(3, 0)
+  debug_assert(timed_out3 == 0 && started3 == 3 && err3 == err2, "no deadline")
 }

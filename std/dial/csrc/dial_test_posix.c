@@ -100,7 +100,7 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
         n++;
     }
     DialResult r;
-    int64_t fd = pion_dial_connect_targets(t, n, timeout_ms, &r);
+    int64_t fd = pion_dial_connect_targets(t, n, timeout_ms > 0 ? pion_dial_now_us() + (int64_t)timeout_ms * 1000 : 0, &r);
     for (size_t i = 0; i < n; i++) {
         if (res[i]) freeaddrinfo(res[i]);
     }
@@ -108,6 +108,27 @@ int64_t pion_dial_test_connect_spec(const char *spec, int32_t timeout_ms, int32_
     *started = (int32_t)r.started;
     if (fd >= 0) return fd;
     return r.timed_out ? -2 : -1;
+}
+
+/* `n` targets whose connect fails at once (a zero-length address), bounded by
+ * `timeout_ms`: the deadline contract (no attempt after it; every target
+ * failed -> the first error). Returns -1 (never connects). */
+int32_t pion_dial_test_budget(int32_t n, int32_t timeout_ms, int32_t *started, int32_t *timed_out, int32_t *err) {
+    static struct sockaddr_in a; /* never read: the length is 0 */
+    DialTarget *t = (DialTarget *)calloc((size_t)n, sizeof(DialTarget));
+    if (!t) return -2;
+    for (int32_t i = 0; i < n; i++) {
+        t[i].addr = &a;
+        t[i].addr_len = 0;
+        t[i].family = AF_INET;
+    }
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets(t, (size_t)n, timeout_ms > 0 ? pion_dial_now_us() + (int64_t)timeout_ms * 1000 : 0, &r);
+    free(t);
+    *started = (int32_t)r.started;
+    *timed_out = r.timed_out;
+    *err = (int32_t)r.err;
+    return fd >= 0 ? 0 : -1;
 }
 
 /* Bit 1: blocking; bit 2: TCP_NODELAY set; bit 4: close-on-exec. */

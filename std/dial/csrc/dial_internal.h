@@ -32,11 +32,17 @@ typedef struct {
  * families interleaved, the order within a family kept. */
 void pion_dial_interleave(const DialTarget *in, size_t n, DialTarget *out);
 
+/* The monotonic clock deadlines are kept in, microseconds. */
+int64_t pion_dial_now_us(void);
+
 /* Connects to the first of `t` (already ordered) that answers, starting the
  * next one DIAL_FALLBACK_MS after the previous or as soon as one fails, every
- * attempt bounded only by `timeout_ms` (> 0; <= 0 = no deadline). Returns the
- * connected socket (blocking, TCP_NODELAY, close-on-exec / non-inheritable;
- * every other attempt closed) or -1 with `r` filled. */
-int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout_ms, DialResult *r);
+ * attempt bounded only by `deadline_us` (pion_dial_now_us() time; 0 = none).
+ * No attempt starts at or after the deadline. Returns the connected socket
+ * (blocking, TCP_NODELAY, close-on-exec / non-inheritable; every other
+ * attempt closed) or -1 with `r` filled: every target failed -> `err` is the
+ * first target's error, even when the last failure arrived after the
+ * deadline; the deadline came first -> `timed_out`. */
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadline_us, DialResult *r);
 
 #endif
