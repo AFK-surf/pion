@@ -100,6 +100,9 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
 #ifdef EPIPE
     if (e == EPIPE) return PION_IOERR_BROKEN_PIPE;
 #endif
+#ifdef ESHUTDOWN
+    if (e == ESHUTDOWN) return PION_IOERR_BROKEN_PIPE;
+#endif
 #ifdef EAGAIN
     if (e == EAGAIN) return PION_IOERR_WOULD_BLOCK;
 #endif
@@ -169,6 +172,9 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
 #ifdef ENAMETOOLONG
     if (e == ENAMETOOLONG) return PION_IOERR_INVALID_FILENAME;
 #endif
+#ifdef EILSEQ
+    if (e == EILSEQ) return PION_IOERR_INVALID_FILENAME; /* e.g. APFS: a name that is not UTF-8 */
+#endif
 #ifdef EFBIG
     if (e == EFBIG) return PION_IOERR_FILE_TOO_LARGE;
 #endif
@@ -200,9 +206,11 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
         return PION_IOERR_DIRECTORY_NOT_EMPTY;
     case 87:    /* ERROR_INVALID_PARAMETER */
     case 131:   /* ERROR_NEGATIVE_SEEK */
+    case 1113:  /* ERROR_NO_UNICODE_TRANSLATION (invalid UTF-8 / UTF-16 input) */
     case 10022: /* WSAEINVAL */
         return PION_IOERR_INVALID_INPUT;
     case 258:   /* WAIT_TIMEOUT */
+    case 121:   /* ERROR_SEM_TIMEOUT */
     case 1460:  /* ERROR_TIMEOUT */
     case 10060: /* WSAETIMEDOUT */
         return PION_IOERR_TIMED_OUT;
@@ -211,6 +219,7 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
         return PION_IOERR_INTERRUPTED;
     case 109:   /* ERROR_BROKEN_PIPE */
     case 232:   /* ERROR_NO_DATA (the pipe is being closed) */
+    case 10058: /* WSAESHUTDOWN */
         return PION_IOERR_BROKEN_PIPE;
     case 10035: /* WSAEWOULDBLOCK */
         return PION_IOERR_WOULD_BLOCK;
@@ -261,6 +270,7 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
     case 10065: /* WSAEHOSTUNREACH */
         return PION_IOERR_HOST_UNREACHABLE;
     case 123:   /* ERROR_INVALID_NAME */
+    case 161:   /* ERROR_BAD_PATHNAME */
     case 206:   /* ERROR_FILENAME_EXCED_RANGE */
         return PION_IOERR_INVALID_FILENAME;
     case 223:   /* ERROR_FILE_TOO_LARGE */
@@ -299,9 +309,13 @@ static inline int32_t pion_ioerr_kind_from_gai(int gai, int sys_errno) {
 #endif
 #ifdef EAI_NODATA
     if (gai == EAI_NODATA) return PION_IOERR_HOST_NOT_FOUND;
+#elif defined(__GLIBC__)
+    if (gai == -5) return PION_IOERR_HOST_NOT_FOUND; /* glibc EAI_NODATA, hidden without _GNU_SOURCE */
 #endif
 #ifdef EAI_ADDRFAMILY
     if (gai == EAI_ADDRFAMILY) return PION_IOERR_HOST_NOT_FOUND;
+#elif defined(__GLIBC__)
+    if (gai == -9) return PION_IOERR_HOST_NOT_FOUND; /* glibc EAI_ADDRFAMILY, hidden without _GNU_SOURCE */
 #endif
 #ifdef EAI_AGAIN
     if (gai == EAI_AGAIN) return PION_IOERR_HOST_LOOKUP_TEMPORARY;

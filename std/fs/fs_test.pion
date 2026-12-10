@@ -907,3 +907,335 @@ test "kinds: crossing filesystems is CrossesDevices (Linux /dev/shm)" {
   must(remove_all_impl(other), "cleanup shm")
   must(remove_all_impl(root), "cleanup")
 }
+
+// ---- the error-kind matrix ---------------------------------------------------
+// One test per situation (row) over every public entry point that takes a path
+// (columns: open / open_read / create / open_append, stat, lstat, create_dir,
+// remove_dir, remove_file, remove_all, read_dir, walk, copy_file src / dst,
+// create_temp / create_temp_dir dir, canonicalize, rename_exchange, symlink
+// link). SPEC §7 `std/fs` carries the same table; cells that cannot be built
+// are listed there.
+
+fn ro_opts() -> OpenOptions {
+  open_options()
+}
+
+fn is_linux() -> Bool {
+  !is_windows() && stat_raw("/proc/self/status", true).0 == 0
+}
+
+test "matrix: not found" {
+  let root = tmp_root("mx-nf")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let m = join(root, "missing")
+  let mx = join(m, "x")
+  let k = ioerr::ErrorKind::NotFound
+  let _ = must_kind(open_impl(m, ro_opts()), k, "open")
+  let _ = must_kind(open_raw(m, O_READ, MODE_FILE), k, "open_read")
+  let _ = must_kind(open_raw(mx, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+  let _ = must_kind(open_raw(mx, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+  let _ = must_kind(stat_raw(m, true).1, k, "stat")
+  let _ = must_kind(stat_raw(m, false).1, k, "lstat")
+  let _ = must_kind(create_dir_impl(mx, MODE_DIR), k, "create_dir")
+  let _ = must_kind(remove_dir_impl(m), k, "remove_dir")
+  let _ = must_kind(remove_file_impl(m), k, "remove_file")
+  must(remove_all_impl(m), "remove_all: a missing path is Ok")
+  let _ = must_kind(read_dir_impl(m), k, "read_dir")
+  let _ = must_kind(walk_impl(m, walk_options()), k, "walk")
+  let _ = must_kind(copy_file_impl(m, join(root, "c")), k, "copy_file src")
+  let _ = must_kind(copy_file_impl(f, mx), k, "copy_file dst")
+  let _ = must_kind(create_temp_impl(m, "t*"), k, "create_temp")
+  let _ = must_kind(create_temp_dir_impl(m, "t*"), k, "create_temp_dir")
+  check(must(canonicalize_impl(mx), "canonicalize: a missing tail is appended").ends_with("x"), "canonicalize tail")
+  let _ = must_kind(
+    rename_exchange_impl(f, m),
+    if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
+    "rename_exchange",
+  )
+  if mklink("t", join(root, "probe")) {
+    let _ = must_kind(symlink_impl("t", mx), k, "symlink")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: already exists" {
+  let root = tmp_root("mx-ae")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  let k = ioerr::ErrorKind::AlreadyExists
+  let _ = must_kind(open_impl(f, OpenOptions::{ ..open_options(), write: true, create_new: true }), k, "open create_new")
+  let _ = must_kind(open_raw(d, O_WRITE | O_CREATE_NEW, MODE_FILE), k, "open create_new on a dir")
+  check(must(create_dir_impl(f, MODE_DIR), "create_dir") == false, "create_dir: Ok(false)")
+  check(must(create_dir_impl(d, MODE_DIR), "create_dir dir") == false, "create_dir dir: Ok(false)")
+  if mklink("t", join(root, "probe")) {
+    let _ = must_kind(symlink_impl("t", f), k, "symlink onto a file")
+    let _ = must_kind(symlink_impl("t", d), k, "symlink onto a dir")
+  }
+  // create / open_append / copy_file onto an existing file succeed (truncate / append / replace).
+  must(close_impl(must(open_raw(f, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create existing")), "close")
+  must(close_impl(must(open_raw(f, O_APPEND | O_CREATE, MODE_FILE), "append existing")), "close")
+  write_file(join(root, "g"), "y")
+  let _ = must(copy_file_impl(join(root, "g"), f), "copy_file onto a file")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: is a directory" {
+  let root = tmp_root("mx-isdir")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  let k = ioerr::ErrorKind::IsADirectory
+  let _ = must_kind(open_impl(d, OpenOptions::{ ..open_options(), write: true }), k, "open for writing")
+  let h = must(open_raw(d, O_READ, MODE_FILE), "open_read a directory succeeds")
+  let _ = must_kind(read_impl(h, 8), k, "read on it")
+  must(close_impl(h), "close")
+  let _ = must_kind(open_raw(d, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+  let _ = must_kind(open_raw(d, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+  let _ = must_kind(remove_file_impl(d), k, "remove_file")
+  let _ = must_kind(copy_file_impl(d, join(root, "c")), k, "copy_file src")
+  let _ = must_kind(copy_file_impl(f, d), k, "copy_file dst")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: not a directory (a path through a file)" {
+  let root = tmp_root("mx-notdir")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let fx = join(f, "x")
+  let k = ioerr::ErrorKind::NotADirectory
+  let _ = must_kind(open_impl(fx, ro_opts()), k, "open")
+  let _ = must_kind(open_raw(fx, O_READ, MODE_FILE), k, "open_read")
+  let _ = must_kind(open_raw(fx, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+  let _ = must_kind(open_raw(fx, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+  let _ = must_kind(stat_raw(fx, true).1, k, "stat")
+  let _ = must_kind(stat_raw(fx, false).1, k, "lstat")
+  let _ = must_kind(create_dir_impl(fx, MODE_DIR), k, "create_dir")
+  let _ = must_kind(remove_dir_impl(fx), k, "remove_dir f/x")
+  let _ = must_kind(remove_dir_impl(f), k, "remove_dir on a file")
+  let _ = must_kind(remove_file_impl(fx), k, "remove_file")
+  let _ = must_kind(remove_all_impl(fx), k, "remove_all")
+  let _ = must_kind(read_dir_impl(fx), k, "read_dir f/x")
+  let _ = must_kind(read_dir_impl(f), k, "read_dir on a file")
+  let _ = must_kind(walk_impl(fx, walk_options()), k, "walk")
+  let _ = must_kind(copy_file_impl(fx, join(root, "c")), k, "copy_file src")
+  let _ = must_kind(copy_file_impl(f, join(f, "y")), k, "copy_file dst")
+  let _ = must_kind(create_temp_impl(f, "t*"), k, "create_temp")
+  let _ = must_kind(create_temp_dir_impl(f, "t*"), k, "create_temp_dir")
+  check(must(canonicalize_impl(fx), "canonicalize f/x: lexical tail").ends_with("x"), "canonicalize f/x")
+  let _ = must_kind(
+    rename_exchange_impl(fx, f),
+    if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
+    "rename_exchange",
+  )
+  if mklink("t", join(root, "probe")) {
+    let _ = must_kind(symlink_impl("t", fx), k, "symlink")
+    // Below a dangling link the path is missing, not "through a file".
+    check(mklink("nowhere", join(root, "dangling")), "dangling link")
+    let _ = must_kind(open_raw(join(join(root, "dangling"), "x"), O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "open dangling/x")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: directory not empty" {
+  let root = tmp_root("mx-dne")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  write_file(join(d, "child"), "c")
+  let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir")
+  let _ = must_kind(remove_dir_impl(d + "/"), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir d/")
+  must(remove_all_impl(d), "remove_all empties it")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: permission denied" {
+  let root = tmp_root("mx-perm")
+  let k = ioerr::ErrorKind::PermissionDenied
+  // Read-only file (POSIX mode bits / Windows FILE_ATTRIBUTE_READONLY).
+  let ro = join(root, "ro")
+  write_file(ro, "x")
+  check(c_test_set_readonly(ro.as_cstr(), 1) == 0, "read-only")
+  let superuser = match open_raw(ro, O_WRITE, MODE_FILE) {
+    Ok(h) => {
+      must(close_impl(h), "close")
+      check(!is_windows(), "Windows honours read-only")
+      note("std/fs test: matrix permission row SKIPPED (superuser)")
+      true
+    }
+    Err(_) => false
+  }
+  if !superuser {
+    let _ = must_kind(open_impl(ro, OpenOptions::{ ..open_options(), write: true }), k, "open for writing")
+    let _ = must_kind(open_raw(ro, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+    let _ = must_kind(open_raw(ro, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+    write_file(join(root, "src"), "s")
+    let _ = must_kind(copy_file_impl(join(root, "src"), ro), k, "copy_file dst read-only")
+    if is_windows() {
+      note("std/fs test: matrix permission row for unreadable directories SKIPPED (Windows: needs an ACL, kernel32 only)")
+    } else {
+      let l = join(root, "locked")
+      let _ = must(create_dir_impl(l, MODE_DIR), "locked")
+      let inner = join(l, "inner")
+      write_file(inner, "i")
+      check(c_test_chmod(l.as_cstr(), 0) == 0, "chmod 000")
+      let _ = must_kind(open_impl(inner, ro_opts()), k, "open")
+      let _ = must_kind(open_raw(inner, O_READ, MODE_FILE), k, "open_read")
+      let _ = must_kind(open_raw(join(l, "n"), O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+      let _ = must_kind(open_raw(join(l, "n"), O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+      let _ = must_kind(stat_raw(inner, true).1, k, "stat")
+      let _ = must_kind(stat_raw(inner, false).1, k, "lstat")
+      let _ = must_kind(create_dir_impl(join(l, "s"), MODE_DIR), k, "create_dir")
+      let _ = must_kind(remove_dir_impl(join(l, "s")), k, "remove_dir")
+      let _ = must_kind(remove_file_impl(inner), k, "remove_file")
+      let _ = must_kind(remove_all_impl(inner), k, "remove_all")
+      let _ = must_kind(read_dir_impl(l), k, "read_dir")
+      // open_read of the unreadable directory itself: PD, never ID.
+      let _ = must_kind(open_raw(l, O_READ, MODE_FILE), k, "open_read an unreadable directory")
+      let _ = must_kind(walk_impl(l, walk_options()), k, "walk")
+      let _ = must_kind(copy_file_impl(inner, join(root, "c")), k, "copy_file src")
+      let _ = must_kind(copy_file_impl(join(root, "src"), join(l, "n")), k, "copy_file dst")
+      let _ = must_kind(create_temp_impl(l, "t*"), k, "create_temp")
+      let _ = must_kind(create_temp_dir_impl(l, "t*"), k, "create_temp_dir")
+      let _ = must_kind(rename_exchange_impl(inner, ro), k, "rename_exchange")
+      let _ = must_kind(symlink_impl("t", join(l, "n")), k, "symlink")
+      check(must(canonicalize_impl(inner), "canonicalize below 000: lexical tail").ends_with("inner"), "canonicalize")
+      check(c_test_chmod(l.as_cstr(), 448) == 0, "chmod 700")
+    }
+  }
+  check(c_test_set_readonly(ro.as_cstr(), 0) == 0, "writable")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: symbolic link loop" {
+  let root = tmp_root("mx-loop")
+  let a = join(root, "a")
+  if mklink("b", a) {
+    check(mklink("a", join(root, "b")), "b -> a")
+    let ax = join(a, "x")
+    let f = join(root, "f")
+    write_file(f, "x")
+    let k = ioerr::ErrorKind::FilesystemLoop
+    let _ = must_kind(open_impl(a, ro_opts()), k, "open")
+    let _ = must_kind(open_raw(a, O_READ, MODE_FILE), k, "open_read")
+    let _ = must_kind(open_raw(a, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+    let _ = must_kind(open_raw(a, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+    let _ = must_kind(stat_raw(a, true).1, k, "stat")
+    let _ = must_kind(stat_raw(ax, false).1, k, "lstat a/x")
+    let _ = must_kind(create_dir_impl(ax, MODE_DIR), k, "create_dir")
+    let _ = must_kind(remove_dir_impl(ax), k, "remove_dir")
+    let _ = must_kind(remove_file_impl(ax), k, "remove_file")
+    let _ = must_kind(remove_all_impl(ax), k, "remove_all")
+    let _ = must_kind(read_dir_impl(a), k, "read_dir")
+    let _ = must_kind(walk_impl(ax, walk_options()), k, "walk")
+    let _ = must_kind(copy_file_impl(a, join(root, "c")), k, "copy_file src")
+    let _ = must_kind(copy_file_impl(f, a), k, "copy_file dst")
+    let _ = must_kind(create_temp_impl(a, "t*"), k, "create_temp")
+    let _ = must_kind(create_temp_dir_impl(a, "t*"), k, "create_temp_dir")
+    let _ = must_kind(canonicalize_impl(a), k, "canonicalize")
+    let _ = must_kind(
+      rename_exchange_impl(ax, f),
+      if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
+      "rename_exchange",
+    )
+    let _ = must_kind(symlink_impl("t", ax), k, "symlink")
+    // The name itself is fine: lstat sees the link, walk lists it.
+    check(kind_name(must(stat_raw(a, false).1, "lstat a").kind) == "link", "lstat a")
+    check(must(walk_impl(a, walk_options()), "walk a").length() == 1, "walk a lists the link")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "matrix: empty path and embedded NUL are InvalidInput" {
+  let root = tmp_root("mx-inv")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let k = ioerr::ErrorKind::InvalidInput
+  let bad = ["", "a\u{0}b"]
+  let mut i = 0
+  while i < bad.length() {
+    let p = bad[i]
+    let w = if p == "" { "empty" } else { "NUL" }
+    let _ = must_kind(open_impl(p, ro_opts()), k, "open " + w)
+    let _ = must_kind(open_raw(p, O_READ, MODE_FILE), k, "open_read " + w)
+    let _ = must_kind(open_raw(p, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create " + w)
+    let _ = must_kind(open_raw(p, O_APPEND | O_CREATE, MODE_FILE), k, "open_append " + w)
+    let _ = must_kind(stat_raw(p, true).1, k, "stat " + w)
+    let _ = must_kind(stat_raw(p, false).1, k, "lstat " + w)
+    let _ = must_kind(create_dir_impl(p, MODE_DIR), k, "create_dir " + w)
+    let _ = must_kind(remove_dir_impl(p), k, "remove_dir " + w)
+    let _ = must_kind(remove_file_impl(p), k, "remove_file " + w)
+    let _ = must_kind(remove_all_impl(p), k, "remove_all " + w)
+    let _ = must_kind(read_dir_impl(p), k, "read_dir " + w)
+    let _ = must_kind(walk_impl(p, walk_options()), k, "walk " + w)
+    let _ = must_kind(copy_file_impl(p, join(root, "c")), k, "copy_file src " + w)
+    let _ = must_kind(copy_file_impl(f, p), k, "copy_file dst " + w)
+    let _ = must_kind(canonicalize_impl(p), k, "canonicalize " + w)
+    let _ = must_kind(rename_exchange_impl(p, f), k, "rename_exchange " + w)
+    let _ = must_kind(symlink_impl("t", p), k, "symlink link " + w)
+    let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target " + w)
+    i = i + 1
+  }
+  // create_temp*: dir "" means temp_dir; a NUL in the dir or pattern is refused.
+  let _ = must_kind(create_temp_impl(root + "\u{0}x", "t*"), k, "create_temp NUL dir")
+  let _ = must_kind(create_temp_dir_impl(root, "t\u{0}*"), k, "create_temp_dir NUL pattern")
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn invalid_utf8_name(root : String) -> String {
+  let b = Bytes::new(3)
+  b[0] = (97).to_byte()
+  b[1] = (255).to_byte()
+  b[2] = (98).to_byte()
+  join(root, b.to_string())
+}
+
+test "matrix: invalid UTF-8 paths" {
+  let root = tmp_root("mx-utf8")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let p = invalid_utf8_name(root)
+  if is_windows() {
+    // Windows converts paths strictly to UTF-16: every entry refuses it.
+    let k = ioerr::ErrorKind::InvalidInput
+    let _ = must_kind(open_impl(p, ro_opts()), k, "open")
+    let _ = must_kind(open_raw(p, O_READ, MODE_FILE), k, "open_read")
+    let _ = must_kind(open_raw(p, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
+    let _ = must_kind(open_raw(p, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
+    let _ = must_kind(stat_raw(p, true).1, k, "stat")
+    let _ = must_kind(stat_raw(p, false).1, k, "lstat")
+    let _ = must_kind(create_dir_impl(p, MODE_DIR), k, "create_dir")
+    let _ = must_kind(remove_dir_impl(p), k, "remove_dir")
+    let _ = must_kind(remove_file_impl(p), k, "remove_file")
+    let _ = must_kind(remove_all_impl(p), k, "remove_all")
+    let _ = must_kind(read_dir_impl(p), k, "read_dir")
+    let _ = must_kind(walk_impl(p, walk_options()), k, "walk")
+    let _ = must_kind(copy_file_impl(p, join(root, "c")), k, "copy_file src")
+    let _ = must_kind(copy_file_impl(f, p), k, "copy_file dst")
+    let _ = must_kind(create_temp_impl(p, "t*"), k, "create_temp")
+    let _ = must_kind(create_temp_dir_impl(p, "t*"), k, "create_temp_dir")
+    let _ = must_kind(canonicalize_impl(p), k, "canonicalize")
+    let _ = must_kind(rename_exchange_impl(p, f), k, "rename_exchange")
+    let _ = must_kind(symlink_impl("t", p), k, "symlink link")
+    let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target")
+  } else {
+    // POSIX names are bytes, passed verbatim: a missing one is NotFound ...
+    let _ = must_kind(open_raw(p, O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "open_read")
+    let _ = must_kind(stat_raw(p, false).1, ioerr::ErrorKind::NotFound, "lstat")
+    // ... and creating one is up to the filesystem: Linux stores it, APFS
+    // refuses non-UTF-8 names (EILSEQ -> InvalidFilename).
+    match open_raw(p, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE) {
+      Ok(h) => {
+        must(close_impl(h), "close")
+        must(remove_file_impl(p), "remove it")
+      }
+      Err(e) => {
+        check(!is_linux(), "Linux stores any byte name: " + e.message)
+        check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidFilename), "create: " + ioerr::kind_name(e.kind) + " " + e.message)
+      }
+    }
+  }
+  must(remove_all_impl(root), "cleanup")
+}

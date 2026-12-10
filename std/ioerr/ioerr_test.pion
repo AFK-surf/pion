@@ -63,6 +63,8 @@ test "errno table: every mapped constant gives its kind" {
     ("ENETDOWN", ErrorKind::NetworkUnreachable),
     ("EHOSTUNREACH", ErrorKind::HostUnreachable),
     ("ENAMETOOLONG", ErrorKind::InvalidFilename),
+    ("EILSEQ", ErrorKind::InvalidFilename),
+    ("ESHUTDOWN", ErrorKind::BrokenPipe),
     ("EFBIG", ErrorKind::FileTooLarge),
     ("ENOMEM", ErrorKind::OutOfMemory),
     // Deliberately unmapped.
@@ -150,6 +152,10 @@ test "Windows error code table: every mapped code gives its kind" {
     (145L, ErrorKind::DirectoryNotEmpty),
     (87L, ErrorKind::InvalidInput),
     (131L, ErrorKind::InvalidInput),
+    (1113L, ErrorKind::InvalidInput),
+    (121L, ErrorKind::TimedOut),
+    (10058L, ErrorKind::BrokenPipe),
+    (161L, ErrorKind::InvalidFilename),
     (10022L, ErrorKind::InvalidInput),
     (258L, ErrorKind::TimedOut),
     (1460L, ErrorKind::TimedOut),
@@ -270,6 +276,31 @@ test "records carry kind, code and message from C" {
   c_fill(rec3, RECORD_CAP, 1, 2L, long.to_string().as_cstr())
   let e3 = record_take(rec3)
   check(e3.message.length() == RECORD_CAP - 16 - 1, "message truncated to the record")
+  // A cut inside a multi-byte character drops the incomplete tail: 254 x 2
+  // bytes of "é" fill 508 bytes, then "€" (3 bytes) is cut after 2 or 3.
+  let sb = StringBuilder()
+  let mut k = 0
+  while k < 254 {
+    sb.write_string("é")
+    k = k + 1
+  }
+  sb.write_string("ab€€")
+  let rec5 = record_new()
+  c_fill(rec5, RECORD_CAP, 1, 2L, sb.to_string().as_cstr())
+  let e5 = record_take(rec5)
+  check(e5.message.length() == 510, "incomplete UTF-8 tail dropped: " + e5.message.length().to_string())
+  check(e5.message.ends_with("ab"), "ends at a character boundary")
+  // Exactly full and ending on a boundary: kept whole.
+  let sb2 = StringBuilder()
+  let mut q = 0
+  while q < 170 {
+    sb2.write_string("€")
+    q = q + 1
+  }
+  sb2.write_string("x")
+  let rec6 = record_new()
+  c_fill(rec6, RECORD_CAP, 1, 2L, sb2.to_string().as_cstr())
+  check(record_take(rec6).message.length() == 511, "complete characters kept")
   // An untouched (zeroed) record still reads as an error with text.
   let e4 = record_take(record_new())
   check(same(e4.kind, ErrorKind::Other) && e4.code == 0 && e4.message == "unknown error", "empty record")

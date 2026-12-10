@@ -339,6 +339,28 @@ pub fn record_take(rec : Ptr) -> IoError {
   let code = ptr_read_i64(rec, 8L).to_int()
   let msg = cstr_to_str(ptr_offset(rec, 16L))
   ptr_free(rec)
-  let text = if msg == "" { "unknown error" } else { msg }
+  let text = if msg == "" { "unknown error" } else { cut_partial_utf8(msg) }
   IoError::{ kind, code, message: text }
+}
+
+/// A message `snprintf` cut at the record's end (`RECORD_CAP - 17` bytes) may
+/// end inside a multi-byte UTF-8 character: drop that incomplete tail. Shorter
+/// messages are returned as they are.
+fn cut_partial_utf8(msg : String) -> String {
+  let b = msg.to_bytes()
+  let n = b.length()
+  if n < RECORD_CAP - 17 {
+    return msg
+  }
+  // Back over up to 3 continuation bytes (10xxxxxx) to the last lead byte.
+  let mut j = n - 1
+  while j > 0 && n - j < 4 && (b[j].to_int() & 192) == 128 {
+    j = j - 1
+  }
+  let lead = b[j].to_int()
+  let need = if lead >= 240 { 4 } else if lead >= 224 { 3 } else if lead >= 192 { 2 } else { 1 }
+  if j + need > n {
+    return b.view(0, j).to_string()
+  }
+  msg
 }

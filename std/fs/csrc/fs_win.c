@@ -96,35 +96,52 @@ static int wpath_is_dir(const WCHAR *wp) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-/* Whether the nearest existing ancestor of `wp` is not a directory, i.e. the
- * path runs on below a file (`f\x`): Windows says ERROR_PATH_NOT_FOUND,
- * POSIX ENOTDIR. */
-static int wpath_below_file(const WCHAR *wp) {
+/* Why ERROR_PATH_NOT_FOUND for `wp`, as POSIX would say it: looks at the
+ * nearest existing ancestor. A file (or a link to one) there is ENOTDIR
+ * (`f\x`), a link that loops is ELOOP (`loop\x`); a missing one, or a
+ * dangling link, leaves ENOENT. Returns the kind, or -1 to keep NotFound. */
+static int32_t wpath_not_found_kind(const WCHAR *wp) {
     size_t n = wcslen(wp);
     WCHAR *tmp = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
-    if (!tmp) return 0;
+    if (!tmp) return -1;
     memcpy(tmp, wp, (n + 1) * sizeof(WCHAR));
-    int below = 0;
+    int32_t kind = -1;
     while (n > 0) {
         while (n > 0 && tmp[n - 1] != L'\\' && tmp[n - 1] != L'/') n--;
         while (n > 0 && (tmp[n - 1] == L'\\' || tmp[n - 1] == L'/')) n--;
         if (n == 0) break;
         tmp[n] = L'\0';
         DWORD a = GetFileAttributesW(tmp);
-        if (a != INVALID_FILE_ATTRIBUTES) {
-            below = !(a & FILE_ATTRIBUTE_DIRECTORY);
+        if (a == INVALID_FILE_ATTRIBUTES) continue;
+        if (a & FILE_ATTRIBUTE_REPARSE_POINT) {
+            /* A link: what counts is its target. */
+            HANDLE h = CreateFileW(tmp, FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                if (GetLastError() == ERROR_CANT_RESOLVE_FILENAME) kind = PION_IOERR_FILESYSTEM_LOOP;
+                break;
+            }
+            FILE_ATTRIBUTE_TAG_INFO ti;
+            if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) &&
+                !(ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                kind = PION_IOERR_NOT_A_DIRECTORY;
+            }
+            CloseHandle(h);
             break;
         }
+        if (!(a & FILE_ATTRIBUTE_DIRECTORY)) kind = PION_IOERR_NOT_A_DIRECTORY;
+        break;
     }
     free(tmp);
-    return below;
+    return kind;
 }
 
-/* After ERROR_PATH_NOT_FOUND for `wp`: NotADirectory when it runs below a file. */
+/* After ERROR_PATH_NOT_FOUND for `wp`: retag as POSIX would (see above). */
 static void fix_below_file(char *rec, int32_t cap, const WCHAR *wp, DWORD e) {
-    if (e == ERROR_PATH_NOT_FOUND && wpath_below_file(wp)) {
-        pion_ioerr_tag(rec, cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
-    }
+    if (e != ERROR_PATH_NOT_FOUND) return;
+    int32_t k = wpath_not_found_kind(wp);
+    if (k >= 0) pion_ioerr_tag(rec, cap, k, (int64_t)e);
 }
 
 static int is_not_found(DWORD e) {
@@ -240,7 +257,7 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
          * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
          * `create_new` keeps "already exists", as O_EXCL does. */
-        if (!(flags & FS_O_CREATE_NEW) &&
+        if ((flags & (FS_O_WRITE | FS_O_APPEND)) && !(flags & FS_O_CREATE_NEW) &&
             (e == ERROR_ACCESS_DENIED || e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) &&
             wpath_is_dir(wp)) {
             pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)e);
@@ -445,10 +462,10 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
     DWORD e = GetLastError();
     if (e != ERROR_SHARING_VIOLATION) {
         set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
-        int below = e == ERROR_PATH_NOT_FOUND && wpath_below_file(wp);
+        int32_t below = e == ERROR_PATH_NOT_FOUND ? wpath_not_found_kind(wp) : -1;
         free(wp);
-        if (below) {
-            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
+        if (below >= 0) {
+            pion_ioerr_tag(err_buf, err_cap, below, (int64_t)e);
             return -1;
         }
         return is_not_found(e) ? 1 : -1;
@@ -763,8 +780,12 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
     HANDLE h = open_entry(wp);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
-        if (is_not_found(e)) return 0;
+        /* A missing path is done, but `f\x` below a file is not missing
+         * (POSIX `lstat` says ENOTDIR). */
+        int32_t below = depth == 0 && e == ERROR_PATH_NOT_FOUND ? wpath_not_found_kind(wp) : -1;
+        if (is_not_found(e) && below < 0) return 0;
         set_win_err_at(err_buf, err_cap, "remove_all: open failed", wp, e);
+        if (below >= 0) pion_ioerr_tag(err_buf, err_cap, below, (int64_t)e);
         return -1;
     }
     if (handle_is_real_dir(h)) {
@@ -876,13 +897,21 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
     WIN32_FILE_ATTRIBUTE_DATA ad;
     int64_t rc = -1;
     if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &ad)) {
-        set_win_err(err_buf, err_cap, "copy: source failed", GetLastError());
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "copy: source failed", e);
+        fix_below_file(err_buf, err_cap, ws, e);
     } else if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "copy: source is not a regular file");
     } else if (same_file(ws, wd)) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy: source and destination are the same file");
     } else if (!CopyFileW(ws, wd, FALSE)) {
-        set_win_err(err_buf, err_cap, "CopyFileW failed", GetLastError());
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "CopyFileW failed", e);
+        /* Copying onto a directory: POSIX `open(dst, O_WRONLY)` says EISDIR. */
+        if ((e == ERROR_ACCESS_DENIED || e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) && wpath_is_dir(wd)) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)e);
+        }
+        fix_below_file(err_buf, err_cap, wd, e);
     } else if (!GetFileAttributesExW(wd, GetFileExInfoStandard, &ad)) {
         set_win_err(err_buf, err_cap, "copy: destination stat failed", GetLastError());
     } else {
@@ -1095,6 +1124,13 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must be non-empty and NUL-free");
         return NULL;
     }
+    /* Invalid UTF-8 is InvalidInput here as in every other entry (`wpath`). */
+    WCHAR *chk = utf8_to_wide(path);
+    if (!chk) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path is not valid UTF-8");
+        return NULL;
+    }
+    free(chk);
     SetLastError(0);
     char *out = canon_path(path);
     if (!out) {
@@ -1226,11 +1262,13 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
         e = ok ? 0 : GetLastError();
     }
     free(wt);
-    free(wl);
     if (!ok) {
         set_win_err(err_buf, err_cap, "CreateSymbolicLinkW failed", e);
+        fix_below_file(err_buf, err_cap, wl, e);
+        free(wl);
         return -1;
     }
+    free(wl);
     return 0;
 }
 

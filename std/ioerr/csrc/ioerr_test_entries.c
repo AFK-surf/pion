@@ -1,6 +1,9 @@
 /* std/ioerr test-only entries, linked only by `pionc test std/ioerr`
  * (`[link.test]`): feed raw error numbers to the header's mapping and look up
  * this platform's value of an errno constant by name. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* glibc: EAI_NODATA / EAI_ADDRFAMILY, as the packages' glue sees them */
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -133,6 +136,12 @@ static const struct {
 #endif
 #ifdef ENAMETOOLONG
     NAMED(ENAMETOOLONG),
+#endif
+#ifdef EILSEQ
+    NAMED(EILSEQ),
+#endif
+#ifdef ESHUTDOWN
+    NAMED(ESHUTDOWN),
 #endif
 #ifdef EFBIG
     NAMED(EFBIG),
