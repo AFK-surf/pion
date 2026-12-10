@@ -11,7 +11,7 @@
 ///| origins, loops refused); connect / total / read-idle timeouts reported as
 ///| distinct errors; curl-style proxy environment (`use_env_proxy`) or an
 ///| explicit proxy (`set_proxy`), `CONNECT` for HTTPS; and bounded-memory
-///| streaming to a callback or to a file (`std/fs` atomic replacement).
+///| streaming to a callback or to a file (temporary file, then rename).
 ///|
 ///| `request()` has the same defaults as `get` (plain HTTP allowed, redirects
 ///| followed, proxy environment read). `minimal()` is not an alias of it: HTTPS
@@ -1441,19 +1441,30 @@ pub fn send_stream(
   })
 }
 
-/// Downloads the body of a 2xx final response to `path` with bounded memory,
-/// through `std/fs`'s atomic replacement (`fs::atomic_create` /
-/// `atomic_commit` / `atomic_abort`, the standard library's one
-/// write-then-rename path). Only once the request is valid and a 2xx head
-/// arrived is the temporary created, exclusively, in the same directory
-/// (`.<name>.tmp-<16 hex digits>`, `fs::is_atomic_temp`); the body is
-/// written as it arrives, in writes of at least 64 KiB; after the whole body it is flushed to the device
-/// and renamed over `path` (keeping an existing `path`'s permission bits, a
-/// new file `0o666` under the umask). Any error before the rename removes it
-/// and leaves `path` untouched; if only the directory flush after the rename
-/// fails (POSIX), the new content is in place and the `Err` says so
-/// (`fs::atomic_commit`). A failure of the file is `Io` with the `std/fs`
-/// `cause`.
+/// The download's temporary beside `path`: `<path>.fetch-<µs clock>.part`,
+/// made with `fs::create_new`, so it never opens an existing file or a
+/// symlink's target (a name already taken is `Io` with `AlreadyExists`).
+fn download_temp(w : World, path : String) -> Result[fs::File, FetchError] {
+  let tmp = path + ".fetch-" + clock_monotonic_us().to_string() + ".part"
+  match fs::create_new(w, tmp) {
+    Ok(f) => Ok(f)
+    Err(e) => Err(ferr_io(ErrorKind::Io, "create " + e.message, e))
+  }
+}
+
+/// Downloads the body of a 2xx final response to `path` with bounded memory.
+/// Only once the request is valid and a 2xx head arrived is the temporary
+/// `<path>.fetch-<n>.part` created, with `fs::create_new` (it never opens an
+/// existing file or follows a symlink; mode `0o666` under the umask); the
+/// body is written as it arrives, in 64 KiB writes; after the whole body the
+/// temporary is closed and renamed over `path`. So `path` never holds part
+/// of a body: it is the old file or the whole new one. The data is not
+/// flushed to the device (no `fsync`, like curl or Go's `http.Get` +
+/// `io.Copy`): a caller that needs it to survive a power loss syncs it after
+/// the download. Any error removes the temporary and leaves `path`
+/// untouched; creating, writing or closing the temporary fails with `Io`
+/// and the `std/fs` `cause`, the rename with `Io` and no cause (the runtime
+/// rename reports no system error).
 /// `on_progress(received, total)` runs after every piece (`total` is `-1`
 /// without `Content-Length`). For a non-2xx final status nothing is created
 /// and the (capped) body is returned in `Response.body`.
@@ -1472,38 +1483,27 @@ pub fn download(
       return memory_sink(limit, total)
     }
     // Only now (valid request, 2xx head) does the target directory get touched.
-    let af = match fs::atomic_create(w, path) {
-      Ok(af) => af
-      Err(e) => return Err(ferr_io(ErrorKind::Io, "create " + path + ": " + e.message, e))
-    }
+    let af = download_temp(w, path)?
     // Pieces (often 16 KiB: a TLS record, a socket read) are gathered in one
-    // fixed DOWNLOAD_WRITE_BYTES buffer, so each write is that size; a piece
-    // that size or larger with nothing pending is written as it is.
+    // fixed DOWNLOAD_WRITE_BYTES buffer, so each write is that size.
     let pend = DownloadBuf::{ data: Bytes::new(DOWNLOAD_WRITE_BYTES), used: 0 }
     let fail_write = fn(e : ioerr::IoError) -> FetchError {
-      ferr_io(ErrorKind::Io, "write " + af.temp_path + ": " + e.message, e)
+      ferr_io(ErrorKind::Io, "write " + af.path + ": " + e.message, e)
     }
     Ok(Sink::{
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
         let len = data.length()
-        if pend.used == 0 && len >= DOWNLOAD_WRITE_BYTES {
-          match fs::write_str(w, af.file, data) {
-            Ok(_) => ()
-            Err(e) => return Err(fail_write(e))
-          }
-        } else {
-          let mut off = 0
-          while off < len {
-            let take = if len - off < DOWNLOAD_WRITE_BYTES - pend.used { len - off } else { DOWNLOAD_WRITE_BYTES - pend.used }
-            pend.data.copy_from_string(pend.used, data, off, take)
-            pend.used = pend.used + take
-            off = off + take
-            if pend.used == DOWNLOAD_WRITE_BYTES {
-              pend.used = 0
-              match fs::write_all(w, af.file, pend.data) {
-                Ok(_) => ()
-                Err(e) => return Err(fail_write(e))
-              }
+        let mut off = 0
+        while off < len {
+          let take = if len - off < DOWNLOAD_WRITE_BYTES - pend.used { len - off } else { DOWNLOAD_WRITE_BYTES - pend.used }
+          pend.data.copy_from_string(pend.used, data, off, take)
+          pend.used = pend.used + take
+          off = off + take
+          if pend.used == DOWNLOAD_WRITE_BYTES {
+            pend.used = 0
+            match fs::write_all(w, af, pend.data) {
+              Ok(_) => ()
+              Err(e) => return Err(fail_write(e))
             }
           }
         }
@@ -1515,18 +1515,25 @@ pub fn download(
           let last = Bytes::new(pend.used)
           pend.data.blit_to(last, 0, 0, pend.used)
           pend.used = 0
-          match fs::write_all(w, af.file, last) {
+          match fs::write_all(w, af, last) {
             Ok(_) => ()
             Err(e) => return Err(fail_write(e))
           }
         }
-        match fs::atomic_commit(w, af) {
-          Ok(_) => Ok(())
-          Err(e) => Err(ferr_io(ErrorKind::Io, "replace " + path + ": " + e.message, e))
+        match fs::close(w, af) {
+          Ok(_) => ()
+          Err(e) => return Err(fail_write(e))
+        }
+        if fs_rename(w, af.path, path) {
+          Ok(())
+        } else {
+          fs_remove(w, af.path)
+          Err(ferr(ErrorKind::Io, "replace " + path + ": rename failed"))
         }
       },
       fail: fn() -> Unit {
-        let _ = fs::atomic_abort(w, af)
+        let _ = fs::close(w, af)
+        fs_remove(w, af.path)
       },
       body: fn() -> Bytes { Bytes::new(0) },
     })
