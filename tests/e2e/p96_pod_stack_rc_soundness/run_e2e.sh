@@ -440,10 +440,9 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
     )
     # Verify header stores anchored on `found_raw`:
     assert re.search(rf"storel 0, {re.escape(found_raw)}\b", body), f"missing storel 0 on {found_raw}"
-    m12 = re.search(rf"(%\S+)\s*=l\s+add\s+{re.escape(found_raw)},\s*12\b", body)
-    m14 = re.search(rf"(%\S+)\s*=l\s+add\s+{re.escape(found_raw)},\s*14\b", body)
-    assert m12 and re.search(rf"storeh 4, {re.escape(m12.group(1))}\b", body), f"missing type_tag=4 on {found_raw}"
-    assert m14 and re.search(rf"storeh 11, {re.escape(m14.group(1))}\b", body), f"missing flags=11 on {found_raw}"
+    m8 = re.search(rf"(%\S+)\s*=l\s+add\s+{re.escape(found_raw)},\s*8\b", body)
+    meta_4_11 = (11 << 48) | (4 << 32) | 1
+    assert m8 and re.search(rf"storel {meta_4_11}, {re.escape(m8.group(1))}\b", body), f"missing packed header (tag=4, flags=11) on {found_raw}"
     return found_raw
 
 outer_body = fn_body("outer")
@@ -468,7 +467,7 @@ for name in ("collect_plain_two_push", "collect_plain_two_assign", "collect_plai
     assert "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
 
 two_b = fn_body("collect_two_flat")
-assert "alloc8 40" in two_b and "storeh 11, " in two_b, "collect_two_flat must stack-promote 2-field Two with 24B header"
+assert "alloc8 40" in two_b and f"storel {(11 << 48) | (4 << 32) | 1}, " in two_b, "collect_two_flat must stack-promote 2-field Two with 24B header"
 assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not heap-allocate Two"
 
 for name in ("shadow_save_into", "shadow_save_is_into"):
@@ -477,7 +476,7 @@ for name in ("shadow_save_into", "shadow_save_is_into"):
     # PIR may legitimately stack-promote the non-escaping `Option::Some(closure)` wrapper
     # (`storeh 5,`, `alloc8 40`) in `shadow_save_is_into`, so check that no struct (`storeh 4,`)
     # is stack-promoted.
-    assert "storeh 4, " not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
+    assert f"storel {(11 << 48) | (4 << 32) | 1}, " not in b and f"storel {(3 << 48) | (4 << 32) | 1}, " not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
 
 print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=flat-stack, shadow_save=heap)")
 PYEOF

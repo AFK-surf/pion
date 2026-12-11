@@ -998,7 +998,7 @@ fn pir_pop_rc_scope_skip(pe : PirEmit, moved : Array[(Int, Int)]) -> Unit {
   let pool = pe.g.sret_res_pool
   let mut i = 0
   while i < pool.length() {
-    if pool[i].2 >= depth { pool[i] = (pool[i].0, pool[i].1, -1) }
+    if pool[i].3 >= depth { pool[i] = (pool[i].0, pool[i].1, pool[i].2, -1) }
     i = i + 1
   }
 }
@@ -5135,10 +5135,45 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
           }
           None => ()
         }
-      Some(e) => {
-        let rv = pir_emit_expr_moving(pe, e, 0, moved)
-        qbe_emit_store_sret_val(g, rv, ret_ty, "%__sret")
-      }
+      Some(LStruct(_, fields, _)) =>
+        match qbe_sret_val_struct_info(g, ret_ty) {
+          Some(si) => {
+            let fregs : Array[String] = []
+            let mut i = 0
+            while i < fields.length() && i < si.field_tys.length() {
+              fregs.push(qbe_coerce_val(g, pir_emit_expr_moving(pe, fields[i], 0, moved), si.field_tys[i]))
+              i = i + 1
+            }
+            pir_emit_ret_epilogue(pe, qbe_store_sret_val_struct_fields(g, si, fregs), ret_ty, moved)
+            return
+          }
+          None => ()
+        }
+      Some(e) =>
+        match qbe_sret_val_struct_info(g, ret_ty) {
+          Some(si) => {
+            let temps : Array[(String, Ty)] = []
+            let rv = pir_emit_expr_borrowed(pe, e, temps)
+            let is_stk = match e {
+              LVar(vn, _) => pe.noescape_local_aggs.contains(vn)
+              _ => false
+            }
+            let dst = if is_stk {
+              let d = qbe_emit_sret_val_struct_dst(g, si)
+              qbe_emit_copy_sret_val_struct(g, rv, ret_ty, si, d)
+              d
+            } else {
+              qbe_emit_sret_val_struct_pass_or_copy(g, qbe_coerce_val(g, rv, ret_ty), ret_ty, si)
+            }
+            pir_drop_temps(pe, temps)
+            pir_emit_ret_epilogue(pe, dst, ret_ty, moved)
+            return
+          }
+          None => {
+            let rv = pir_emit_expr_moving(pe, e, 0, moved)
+            qbe_emit_store_sret_val(g, rv, ret_ty, "%__sret")
+          }
+        }
       None => ()
     }
     pir_emit_ret_epilogue(pe, "", TUnit, moved)
@@ -6122,11 +6157,15 @@ fn pir_emit_stmts_seq(
   let mention_cache : Array[Map[String, Int]] = []
   let borrow_oi_defs : Array[Map[String, Int]] = []
   let borrow_oi_effs : Array[Map[Int, Array[String]]] = []
+  let sret_pod_deaths : Map[Int, Array[Int]] = Map([])
+  let mut sret_pod_next = 0
   let mut borrow_vis : Option[Array[String]] = None
   let mut borrow_st : Option[Array[Int]] = None
   let tl_mark = g.tl_regs.length() // `#thread_local` reads reused only in this sequence
   let mut i = 0
   while i < limit {
+    if sret_pod_deaths.length() > 0 { qbe_release_sret_pod_deaths(g, sret_pod_deaths, sret_pod_next, i) }
+    sret_pod_next = i + 1
     if g.block_term {
       pir_tl_trunc(g, tl_mark)
       return None
@@ -6389,8 +6428,10 @@ fn pir_emit_stmts_seq(
       LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i)
       _ => pir_emit_stmt(pe, stmts[i])
     }
+    qbe_try_schedule_sret_pod_death(pe, stmts, i, limit, tail, mention_cache, sret_pod_deaths)
     i = i + 1
   }
+  if sret_pod_deaths.length() > 0 { qbe_release_sret_pod_deaths(g, sret_pod_deaths, sret_pod_next, limit) }
   if emit_limit < 0 { pir_tl_trunc(g, tl_mark) } // a prefix: the caller emits the rest, then truncates
   None
 }
@@ -6732,6 +6773,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               let mut sret_target = ""
               let mut sret_is_result = false
               let mut sret_res_stack = false
+              let mut sret_is_val_struct = false
+              let mut sret_val_stack = false
               let mut sret_discard_tuple = false
               if spec.is_sret {
                 match qbe_sret_tuple_elems(g, spec.ret_ty) {
@@ -6742,36 +6785,51 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                       sret_target = qbe_alloc_raw_stack_buf(g, etys.length() * 8)
                       sret_discard_tuple = true
                     }
-                  None => {
-                    sret_is_result = true
-                    match qbe_sret_result_tys(g, spec.ret_ty) {
-                      Some((ok_ty, err_ty)) if !is_assign &&
-                        dest.length() > 0 &&
-                        pe.noescape_local_aggs.contains(dest) &&
-                        pe.rc_scopes.length() > 0 => {
-                        // An RC payload is released by a `__sres` scope var after the call, so `flags = 3`.
-                        // A slot whose scope has closed is reused, keeping recursive frames flat.
-                        let flags = if !pir_needs_rc(g, ok_ty) && !pir_needs_rc(g, err_ty) { 11 } else { 3 }
-                        let pool = g.sret_res_pool
-                        let mut pi = 0
-                        while pi < pool.length() && (pool[pi].2 >= 0 || pool[pi].1 != flags) { pi = pi + 1 }
-                        if pi < pool.length() {
-                          sret_target = pool[pi].0
+                  None =>
+                    match qbe_sret_val_struct_info(g, spec.ret_ty) {
+                      Some(si) => {
+                        sret_is_val_struct = true
+                        if !is_assign && dest.length() > 0 && pe.noescape_local_aggs.contains(dest) && pe.rc_scopes.length() > 0 {
+                          sret_target = qbe_alloc_sret_val_struct_stack_slot(g, si, pe.rc_scopes.length() - 1)
+                          sret_val_stack = true
+                        } else if dest.length() == 0 {
+                          sret_target = qbe_alloc_raw_stack_buf(g, si.field_names.length() * 8)
                         } else {
-                          let shared = pool.length() == 0 || pool[0].1 >= 0
-                          let body = g.fn_body
-                          if shared { g.fn_body = g.fn_allocs } // Wasm's header call must dominate every reuse.
-                          sret_target = pir_alloc_stack_immortal_obj(g, 16, 5, flags)
-                          g.fn_body = body
-                          g.immortal_regs.set(sret_target, true)
-                          if shared { pool.push((sret_target, flags, -1)) }
+                          sret_target = "0"
                         }
-                        if pi < pool.length() { pool[pi] = (sret_target, flags, pe.rc_scopes.length() - 1) }
-                        sret_res_stack = true
                       }
-                      _ => sret_target = qbe_alloc_raw_stack_buf(g, 16)
+                      None => {
+                        sret_is_result = true
+                        match qbe_sret_result_tys(g, spec.ret_ty) {
+                          Some((ok_ty, err_ty)) if !is_assign &&
+                            dest.length() > 0 &&
+                            pe.noescape_local_aggs.contains(dest) &&
+                            pe.rc_scopes.length() > 0 => {
+                            // An RC payload is released by a `__sres` scope var after the call, so `flags = 3`.
+                            // A slot whose scope has closed is reused, keeping recursive frames flat.
+                            let flags = if !pir_needs_rc(g, ok_ty) && !pir_needs_rc(g, err_ty) { 11 } else { 3 }
+                            let pool_key = (5 << 8) | flags
+                            let pool = g.sret_res_pool
+                            let mut pi = 0
+                            while pi < pool.length() && (pool[pi].3 >= 0 || pool[pi].1 != pool_key || pool[pi].2 != 2) { pi = pi + 1 }
+                            if pi < pool.length() {
+                              sret_target = pool[pi].0
+                            } else {
+                              let shared = pool.length() == 0 || pool[0].1 >= 0
+                              let body = g.fn_body
+                              if shared { g.fn_body = g.fn_allocs } // Wasm's header call must dominate every reuse.
+                              sret_target = pir_alloc_stack_immortal_obj(g, 16, 5, flags)
+                              g.fn_body = body
+                              g.immortal_regs.set(sret_target, true)
+                              if shared { pool.push((sret_target, pool_key, 2, -1)) }
+                            }
+                            if pi < pool.length() { pool[pi] = (sret_target, pool_key, 2, pe.rc_scopes.length() - 1) }
+                            sret_res_stack = true
+                          }
+                          _ => sret_target = qbe_alloc_raw_stack_buf(g, 16)
+                        }
+                      }
                     }
-                  }
                 }
                 arg_abis.push("l")
                 arg_regs.push(sret_target)
@@ -6831,19 +6889,21 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 tpi = tpi + 1
               }
               pir_clear_oob_cache(pe)
-              let is_void_call = spec.is_extern_void || spec.is_sret
+              let is_void_call = spec.is_extern_void || (spec.is_sret && !sret_is_val_struct)
               let r = if is_void_call { "" } else { qbe_tmp(g) }
               pir_emit_direct_call_insn(
                 g,
                 r,
-                if is_void_call { "" } else { qbe_abi_ty(spec.ret_abi_ty) },
+                if is_void_call { "" } else if sret_is_val_struct { "l" } else { qbe_abi_ty(spec.ret_abi_ty) },
                 spec.sym,
                 arg_abis,
                 arg_regs,
               )
               pir_drop_temps(pe, call_temps)
               if spec.is_sret {
-                if sret_is_result {
+                if sret_is_val_struct {
+                  qbe_finish_sret_val_struct_call(pe, sret_val_stack, dest, sret_target, r, spec.ret_ty)
+                } else if sret_is_result {
                   match qbe_sret_result_tys(g, spec.ret_ty) {
                     Some((ok_ty, err_ty)) =>
                       if dest.length() > 0 && !sret_res_stack {

@@ -293,9 +293,10 @@ fn pir_emit_lfn_into_buffers(
     if g.cur_type_subst.length() > 0 { g.cur_type_subst = Map([]) }
     if g.lexical_type_subst.length() > 0 { g.lexical_type_subst = Map([]) }
   }
+  let is_sret_val = is_sret && qbe_ty_is_sret_val_struct(g, ret_ty)
   g.cur_ret_ty = ret_ty
   g.cur_ret_abi_ty = ret_abi_ty
-  g.cur_fn_void = is_sret || is_void_ret
+  g.cur_fn_void = (is_sret && !is_sret_val) || is_void_ret
   g.in_verify = is_verify
   g.block_term = false
   g.cur_lbl = "@start"
@@ -370,7 +371,11 @@ fn pir_emit_lfn_into_buffers(
     opi = opi + 1
   }
   let noesc_locals = if g.live_tparams.length() == 0 { pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars, outer_param_names) } else { Map([]) }
-  let noesc_aggs = if g.live_tparams.length() == 0 { pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && qbe_sret_result_tys(g, lfn.ret_ty) is Some(_)) } else { Map([]) }
+  let noesc_aggs = if g.live_tparams.length() == 0 {
+    pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars, is_sret && (qbe_sret_result_tys(g, lfn.ret_ty) is Some(_) || is_sret_val))
+  } else {
+    Map([])
+  }
   let pe = pir_new_emit(
     g, lg, lfn, is_sret, false, noesc_locals, noesc_aggs, mut_vars,
     borrowed_mut_vars, mut_param_set, fn_span, mut_param_names, mut_param_pregs, mut_param_tys,
@@ -414,7 +419,7 @@ fn pir_emit_lfn_into_buffers(
     let ep = pe.ret_epis[repi_i]
     qbe_emit_lbl(g, ep.lbl)
     pir_emit_rc_drop_scope_skip(pe, 0, ep.vars, false, [])
-    if is_sret || is_void_ret {
+    if (is_sret && !is_sret_val) || is_void_ret {
       qbe_emit_term(g, "ret")
     } else {
       let rv = pir_load_slot(g, pe.ret_slot, ret_abi_ty)
@@ -537,7 +542,7 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
   )
   pir_write_qbe_fn(
     g, out, fd.is_pub || g.unit_mode || g.export_internals,
-    if is_sret { "" } else { qbe_abi_ty(finfo.ret_ty) },
+    if is_sret && !qbe_ty_is_sret_val_struct(g, finfo.ret_ty) { "" } else { qbe_abi_ty(finfo.ret_ty) },
     sym, pir_build_params_sig(is_sret, fd.params, finfo.param_tys, false, tparams=fd.type_params), rc_zeros,
   )
   let _ = QBE_PIR_HITS.fetch_add(1)
@@ -702,7 +707,7 @@ fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : T
     pir_collect_noescape_local_aggs(g, lg, lfn.body, mut_vars, false),
     mut_vars, Map([]), Map([]), cd.span, [], [], [],
   )
-  g.sret_res_pool = [("", -1, 0)] // shared init fn: per-site stack sret Result headers, no pooling
+  g.sret_res_pool = [("", -1, 0, 0)] // shared init fn: per-site stack sret Result headers, no pooling
   let saved_body = g.fn_body
   let cbody = StringBuilder()
   g.fn_body = cbody

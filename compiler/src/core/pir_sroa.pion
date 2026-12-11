@@ -220,6 +220,7 @@ fn pir_try_emit_sret_tail_call(
   if g.prof_sites {
     qbe_prof_set_span(g, sp)
   }
+  let is_sret_val = qbe_ty_is_sret_val_struct(g, pe.lfn.ret_ty)
   let call_temps : Array[(String, Ty)] = []
   let arg_abis : Array[String] = ["l"]
   let arg_regs : Array[String] = ["%__sret"]
@@ -262,9 +263,16 @@ fn pir_try_emit_sret_tail_call(
     tpi = tpi + 1
   }
   pir_clear_oob_cache(pe)
-  pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
-  pir_drop_temps(pe, call_temps)
-  pir_emit_ret_epilogue(pe, "", TUnit, [])
+  if is_sret_val {
+    let r = qbe_tmp(g)
+    pir_emit_direct_call_insn(g, r, "l", spec.sym, arg_abis, arg_regs)
+    pir_drop_temps(pe, call_temps)
+    pir_emit_ret_epilogue(pe, r, pe.lfn.ret_ty, [])
+  } else {
+    pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
+    pir_drop_temps(pe, call_temps)
+    pir_emit_ret_epilogue(pe, "", TUnit, [])
+  }
   true
 }
 
@@ -911,8 +919,16 @@ fn pir_get_agg_noescape_mask_in(
         let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
         lg.pir_agg_noescape_cache.set(key, mask); return mask
       }
-      if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS || !tc_pir_checked_fn_contains(ctc, fd.span) {
+      if !tc_pir_checked_fn_contains(ctc, fd.span) {
         lg.pir_agg_noescape_cache.set(key, 0L); return 0L
+      }
+      if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS {
+        let raw_mask = match g.unit_fn_effects.get(item) {
+          Some(eff) => eff.agg_noescape_mask
+          None => sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], false).0
+        }
+        let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
+        lg.pir_agg_noescape_cache.set(key, mask); return mask
       }
       match pir_lower_fn_cached(lg, ctc, fd, finfo, key) {
         Some(lfn) => {
@@ -997,12 +1013,9 @@ fn pir_collect_agg_cands_pass1(
               if bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.BytesView.subview" { bv_cands.push(dest) }
             }
             CItem(_, targs, dicts) if targs.length() == 0 && dicts.length() == 0 =>
-              match qbe_sret_result_tys(g, ty) {
-                Some(_) => {
-                  cand_set.set(dest, true)
-                  cand_order.push(dest)
-                }
-                None => ()
+              if qbe_sret_result_tys(g, ty) is Some(_) || qbe_sret_val_struct_info(g, ty) is Some(_) {
+                cand_set.set(dest, true)
+                cand_order.push(dest)
               }
             _ => ()
           }
@@ -1340,15 +1353,12 @@ fn pir_alloc_stack_immortal_obj(g : QbeGen, payload_sz : Int, tag : Int, flags :
     qbe_emit(g, obj + " =l call $__pion_rtw2_stk_hdr(l " + hdr + ", w " + tf.to_string() + ")")
     return obj
   }
-  let p_rc = qbe_tmp(g)
-  let p_tag = qbe_tmp(g)
-  let p_flg = qbe_tmp(g)
+  let p_meta = qbe_tmp(g)
   let p_drp = qbe_tmp(g)
   let obj = qbe_tmp(g)
+  let meta_word : Int64 = 1L | ((tag.to_int64() & 65535L) << 32) | ((flags.to_int64() & 65535L) << 48)
   g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
-  g.fn_allocs.write_string(" " + p_rc + " =l add " + hdr + ", 8\n storew 1, " + p_rc + "\n")
-  g.fn_allocs.write_string(" " + p_tag + " =l add " + hdr + ", 12\n storeh " + tag.to_string() + ", " + p_tag + "\n")
-  g.fn_allocs.write_string(" " + p_flg + " =l add " + hdr + ", 14\n storeh " + flags.to_string() + ", " + p_flg + "\n")
+  g.fn_allocs.write_string(" " + p_meta + " =l add " + hdr + ", 8\n storel " + meta_word.to_string() + ", " + p_meta + "\n")
   g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
   g.fn_allocs.write_string(" " + obj + " =l add " + hdr + ", 24\n")
   obj
