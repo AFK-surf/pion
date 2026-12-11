@@ -50,9 +50,12 @@ COMPILER_DIR="$ROOT_DIR/compiler"
 OUT_DIR="$ROOT_DIR/out"
 mkdir -p "$OUT_DIR"
 
-now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
-}
+. "$ROOT_DIR/scripts/toolchain.sh"
+rm -f "$OUT_DIR/.built-rev"
+start_rev=$(pion_clean_rev) || start_rev=
+
+. "$ROOT_DIR/scripts/python.sh"
+pion_python_init
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -182,7 +185,6 @@ S1_BYTES=$(wc -c < "$OUT_DIR/pionc1" | tr -d ' ')
 echo "Stage 1 (pionc1): build=${S1_MS} ms, stage1.ssa=${S1_SSA_LINES} lines (${S1_SSA_BYTES} bytes), binary=${S1_BYTES} bytes"
 
 echo "=== [4/9] Stage 2: pionc1 -> out/pionc2 (fresh CAS, pure pion native + multicore) ==="
-rm -f "$OUT_DIR/.built-rev"
 CAS_S2="$TMP_DIR/cas_stage2"
 mkdir -p "$CAS_S2"
 T_S2_0=$(now_ms)
@@ -502,9 +504,7 @@ if [ "$INDEX_LINES" -ge 5 ] || [ "$OBJ_FILES" -ge 5 ]; then
   exit 1
 fi
 
-if _head_rev="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null)"; then
-  printf '%s\n' "$_head_rev" > "$OUT_DIR/.built-rev"
-fi
+pion_record_build "$start_rev" "$OUT_DIR/.built-rev" "$PIONC2" "$PION_QBE"
 
 echo "=== SUMMARY ==="
 echo "Stage 0 (pionc0): ${S0_MS} ms | ${S0_BYTES} bytes"

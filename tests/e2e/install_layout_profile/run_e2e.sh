@@ -46,4 +46,5 @@ run_profiled() {  # <label>: init + run --profile=rc of a hello, empty environme
 }
 
 run_profiled prebuilt
+sh "$ROOT_DIR/tests/e2e/install_layout_profile/selection.sh"
 echo "install_layout_profile: OK ($(( $(date +%s) - T0 ))s)"

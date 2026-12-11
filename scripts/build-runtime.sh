@@ -285,6 +285,16 @@ case "$UNAME_S:$UNAME_M" in
         RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
         STRIP_MODE="none"
         ;;
+      x86_64)
+        # llvm-strip (llvm-mingw hosts) --strip-unneeded drops the CStat symbols
+        # that carry a COFF .bss member's size, so it materializes the zero-filled
+        # .bss into the object as raw data: the member grows several-fold without
+        # one linked byte changing. Keep the unstripped object there, like ARM64
+        # above; GNU strip (MSYS2 UCRT64) keeps the coff mode.
+        if command -v strip >/dev/null 2>&1 && strip --version 2>/dev/null | head -n 1 | grep -qi llvm; then
+          STRIP_MODE="none"
+        fi
+        ;;
     esac
     # llvm-ar writes COFF members into a COFF-format archive with a second
     # (MSVC) linker index; MinGW's native GNU format holds one.

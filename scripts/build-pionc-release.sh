@@ -49,6 +49,11 @@ TMP_DIR=$(mktemp -d)
 TMP_DIR=$(CDPATH= cd -- "$TMP_DIR" && pwd)  # absolute before the cd below (a relative TMPDIR)
 trap 'rm -rf "$TMP_DIR"' EXIT
 cd "$ROOT_DIR"
+# Other callers (install, CI staging) can overwrite this same output without
+# build-release.sh's fixed point and doctor. Only build-release.sh re-stamps it.
+if [ "$OUTPUT" = "$ROOT_DIR/out/pionc_release$EXE" ]; then
+  rm -f "$ROOT_DIR/out/.release-rev"
+fi
 PION_CACHE_DIR="$TMP_DIR/cas" "$DRIVER" build --release -o "$OUTPUT" compiler/src/core compiler/src/cli
 if [ -n "$SSA" ]; then
   # Its own cache: the whole-program object of --emit-ssa never meets the delivered one's.
