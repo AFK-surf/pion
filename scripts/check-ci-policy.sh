@@ -11,6 +11,9 @@
 #
 # Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
 # Other org repositories keep every org-wide hard rule but may pass `--max-timeout 5 --no-require-timing`.
+# [no-shard]: a matrix may expand to several jobs only when each job's resolved `runs-on` differs (statically
+# expandable; an --allow-legacy-shard cap is counted for any matrix); [timeout]: --allow-notarize-timeout only for
+# a job whose tag/dispatch-gated step calls `xcrun notarytool submit` (in its run: or a script that run: runs).
 # Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency] [required-gate] [untrusted-checkout]
 # [concurrency-main] [macos-image-version] [empty-env-image-version] [cache-parity]; opt-in: [pr-cache-save]
 # [write-isolation].
@@ -25,6 +28,7 @@ set -eu
 
 exec python3 - "$@" <<'PYEOF'
 import copy
+import json
 import os
 import re
 import subprocess
@@ -1009,49 +1013,251 @@ def is_step_timeout_le_max(st: dict, max_timeout: int = 3) -> bool:
     return bool(re.fullmatch(r"\d+", s)) and 1 <= int(s) <= max_timeout
 
 
-def compute_matrix_total_jobs(matrix: dict):
-    """Return total expanded matrix job count (Cartesian product + added include items), or None if non-static."""
-    base_axes = {
-        k: v for k, v in matrix.items() if k not in ("include", "exclude")
-    }
-    combos = [{}]
+# Upper bound on the jobs one `strategy.matrix` may expand to here (GitHub's own limit is 256); checked
+# on the product of the axis lengths before any combination is built.
+MATRIX_MAX_JOBS = 10000
+
+
+def expand_matrix_combos(matrix):
+    """Expand a static `strategy.matrix` into its jobs (a list of {axis: value} dicts), following
+    GitHub's rules for `include` (an item that matches existing combinations on their original axes
+    extends them, any other item adds a job) and `exclude`. Returns (combos, None), or (None, why) when
+    it cannot be expanded statically or is too large."""
+    if not isinstance(matrix, dict):
+        return None, "is an expression, not a mapping of listed values"
+    base_axes = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    size = 1
     for k, v in base_axes.items():
         if not isinstance(v, list):
-            return None
-        if len(v) == 0:
-            combos = []
-            break
-        next_combos = []
-        for c in combos:
-            for item in v:
-                nc = dict(c)
-                nc[k] = item
-                next_combos.append(nc)
-                if len(next_combos) > 10000:
-                    return 10001
-        combos = next_combos
-
-    total = len(combos) if base_axes else 0
+            return None, f"axis `{k}` is not a list of values"
+        size *= len(v)
+        if size > MATRIX_MAX_JOBS:
+            return None, f"expands to more than {MATRIX_MAX_JOBS} jobs"
     inc = matrix.get("include")
-    if inc is not None:
-        if not isinstance(inc, list):
+    exc = matrix.get("exclude")
+    for name, val in (("include", inc), ("exclude", exc)):
+        if val is not None and (not isinstance(val, list) or not all(isinstance(e, dict) for e in val)):
+            return None, f"`{name}` is not a list of mappings"
+    if (size if base_axes else 0) + len(inc or []) > MATRIX_MAX_JOBS:
+        return None, f"expands to more than {MATRIX_MAX_JOBS} jobs"
+    combos = [{}]
+    for k, v in base_axes.items():
+        combos = [dict(c, **{k: item}) for c in combos for item in v]
+    if not base_axes:
+        combos = []
+    if exc:
+        combos = [c for c in combos if not any(all(c.get(k) == v for k, v in e.items()) for e in exc)]
+    originals = [dict(c) for c in combos]  # only these can be extended; an added item is a job of its own
+    for item in inc or []:
+        hit = False
+        for i, orig in enumerate(originals):
+            if all(orig.get(k) == v for k, v in item.items() if k in orig):
+                combos[i].update({k: v for k, v in item.items() if k not in orig})
+                hit = True
+        if not hit:
+            combos.append(dict(item))
+    return combos, None
+
+
+EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+MATRIX_PATH_STEP_RE = re.compile(r"""\.([A-Za-z_][\w-]*)|\[\s*'([^']*)'\s*\]|\[\s*"([^"]*)"\s*\]""")
+
+
+def matrix_ref_path(expr: str):
+    """`matrix.os`, `matrix.cfg.os`, `matrix['image']` -> the keys; None for any other expression."""
+    s = expr.strip()
+    if not s.startswith("matrix"):
+        return None
+    rest = s[len("matrix"):]
+    keys = []
+    while rest:
+        m = MATRIX_PATH_STEP_RE.match(rest)
+        if not m:
             return None
-        for item in inc:
-            if not isinstance(item, dict):
-                return None
-            if not base_axes:
-                total += 1
-                continue
-            shared_keys = [k for k in base_axes if k in item]
-            if not shared_keys:
-                # Merges into all existing combos without adding new jobs
-                continue
-            matched = any(
-                all(c.get(k) == item.get(k) for k in shared_keys) for c in combos
-            )
-            if not matched:
-                total += 1
-    return total
+        keys.append(next(g for g in m.groups() if g is not None))
+        rest = rest[m.end():].lstrip()
+    return keys or None
+
+
+def resolve_matrix_value(val, combo: dict):
+    """`val` (a `runs-on` value) with every `${{ matrix... }}` replaced by its value in `combo`.
+    Returns (resolved, reads_matrix, problem); problem is set when an expression is not a plain matrix
+    reference or names a value the combination does not have."""
+    if isinstance(val, list):
+        out, reads = [], False
+        for v in val:
+            r, rd, p = resolve_matrix_value(v, combo)
+            if p:
+                return None, True, p
+            out.append(r)
+            reads = reads or rd
+        return out, reads, None
+    if isinstance(val, dict):
+        out, reads = {}, False
+        for k, v in val.items():
+            r, rd, p = resolve_matrix_value(v, combo)
+            if p:
+                return None, True, p
+            out[k] = r
+            reads = reads or rd
+        return out, reads, None
+    if not isinstance(val, str):
+        return val, False, None
+    exprs = list(EXPR_RE.finditer(val))
+    if not exprs:
+        return val, False, None
+
+    def lookup(expr: str):
+        keys = matrix_ref_path(expr)
+        if keys is None:
+            return None, f"`${{{{{expr.strip()}}}}}` is not a `matrix.<axis>` reference"
+        cur = combo
+        for k in keys:
+            if not isinstance(cur, dict) or k not in cur:
+                return None, f"`${{{{{expr.strip()}}}}}` names no value in the job {json.dumps(combo, sort_keys=True)}"
+            cur = cur[k]
+        return cur, None
+
+    if len(exprs) == 1 and exprs[0].group(0) == val.strip():
+        v, p = lookup(exprs[0].group(1))
+        return v, True, p
+    parts, pos = [], 0
+    for m in exprs:
+        v, p = lookup(m.group(1))
+        if p:
+            return None, True, p
+        if isinstance(v, (dict, list)):
+            return None, True, f"`{m.group(0)}` is a list or mapping inside a longer string"
+        parts.append(val[pos:m.start()])
+        parts.append(str(v).lower() if isinstance(v, bool) else str(v))
+        pos = m.end()
+    parts.append(val[pos:])
+    return "".join(parts), True, None
+
+
+def runner_identity(val) -> str:
+    """The runner pool a resolved `runs-on` selects: a job runs on a runner carrying all of its labels, so
+    a label list is a set (order and case do not matter, a scalar is a one-label list), and a mapping is
+    its `group` plus the set of its `labels`. Aliases of one image (`ubuntu-latest`, `ubuntu-24.04`) are
+    different labels here: a known limit, they cannot be resolved statically."""
+    group = ""
+    labels = val
+    if isinstance(val, dict):
+        group = str(val.get("group") or "").strip().lower()
+        labels = val.get("labels")
+    if labels is None:
+        labels = []
+    elif not isinstance(labels, list):
+        labels = [labels]
+    return json.dumps([group, sorted({str(x).strip().lower() for x in labels})])
+
+
+def check_matrix_one_job_per_runner(loc: str, job: dict, combos: list) -> list:
+    """[no-shard]: a matrix of several jobs is allowed only when each job's resolved `runs-on` differs
+    from every other job's: one job per runner, never several jobs on one runner doing parts of one
+    job's work. Cross-compiling several targets on one runner is one job that loops over them."""
+    if len(combos) <= 1:
+        return []
+    if job.get("uses") is not None:
+        return [f"{loc}: [no-shard] a reusable-workflow call with a `strategy.matrix` of {len(combos)} jobs: "
+                f"its runner is chosen in the called workflow, so it cannot be shown to run one job per runner; "
+                f"call it once, or give each runner its own job"]
+    runs_on = job.get("runs-on")
+    resolved = {}
+    reads_matrix = False
+    for c in combos:
+        val, reads, problem = resolve_matrix_value(runs_on, c)
+        if problem:
+            return [f"{loc}: [no-shard] cannot statically resolve `runs-on` for the {len(combos)} jobs of "
+                    f"`strategy.matrix`: {problem}; write `runs-on` as literal labels or `${{{{ matrix.<axis> }}}}` "
+                    f"(also `matrix.<axis>.<field>`, `matrix['<axis>']`) over listed values"]
+        reads_matrix = reads_matrix or reads
+        resolved.setdefault(runner_identity(val), []).append(c)
+    if not reads_matrix:
+        return [f"{loc}: [no-shard] `strategy.matrix` expands to {len(combos)} jobs on one fixed runner "
+                f"`{json.dumps(runs_on)}`; NEVER split CI jobs or add matrix shards: do the work in one job "
+                f"(loop over targets inside it)"]
+    dups = [(k, cs) for k, cs in resolved.items() if len(cs) > 1]
+    if dups:
+        shown = "; ".join(f"`{k}` runs {len(cs)} jobs" for k, cs in dups)
+        return [f"{loc}: [no-shard] `strategy.matrix` expands to {len(combos)} jobs, not one per runner "
+                f"({shown}); NEVER split CI jobs or add matrix shards: do that work in one job"]
+    return []
+
+
+# The one step a notarization allowance exempts from the step time limit: its whole `run:`, one line (YAML
+# `>-` folding is the parser's, not ours), is a single `xcrun notarytool submit ... --wait`, every argument a plain word or a quoted
+# `"$VAR"` / `"${VAR}"` (set in `env:`); no `;`, `&&`, `||`, pipe, substitution, redirection or second line.
+# What a static check can guarantee is which step gets the long time limit, not what a script does in it.
+NOTARY_ARG_RE = re.compile(r'[A-Za-z0-9_./:=@%+,-]+|"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})"')
+
+
+def is_notary_submit_run(run) -> bool:
+    if not isinstance(run, str):
+        return False
+    text = run.strip()
+    if "\\" in text or "\n" in text or "\r" in text:
+        return False  # one line: to wrap it, use YAML's own folding (`run: >-`)
+    words = re.split(r"[ \t]+", text)
+    if words[:3] != ["xcrun", "notarytool", "submit"] or len(words) < 5 or words[3].startswith("-"):
+        return False  # `submit <file> ...`: the file first
+    if "--wait" not in words[4:] or any(w in NOTARY_NO_SUBMIT_WORDS for w in words):
+        return False
+    return all(NOTARY_ARG_RE.fullmatch(w) for w in words[3:])
+
+
+# Words that make `notarytool submit` print and exit without submitting.
+NOTARY_NO_SUBMIT_WORDS = frozenset({"-h", "--help", "--version"})
+# Environment that changes which program `xcrun notarytool` runs, or runs code before it: never set in the
+# notarization step's own `env:`.
+NOTARY_DENIED_ENV_RE = re.compile(
+    r"^(?:PATH|BASH_ENV|ENV|DEVELOPER_DIR|TOOLCHAINS|SDKROOT|SHELLOPTS|BASHOPTS|IFS|PS4|CDPATH|"
+    r"LD_\w*|DYLD_\w*|BASH_FUNC_\S*)$"
+)
+
+
+def notary_step_problems(st: dict, job: dict, wf_doc: dict, job_cond: str) -> list:
+    """Why the job's one notarization step does not hold the release time limit to notarizing alone.
+
+    What this guarantees: in a job with a notarization allowance, every step but the notarization step has
+    the usual step time limit, and the notarization step runs only under the condition that gives the job
+    its longer limit and executes that one submit command as written. What it does not: what the job's
+    other steps do to the machine (change `PATH`, select an Xcode, install tools) is not checked; putting
+    something else in place of `xcrun` is forgery, which no static check of YAML can exhaust (review owns
+    it); and the other steps' limits are each within the cap, not together within the usual job limit."""
+    problems = []
+    norm = lambda t: re.sub(r"\s+", "", t)
+    step_if = str(st.get("if") or "").strip()
+    if step_if.startswith("${{") and step_if.endswith("}}"):
+        step_if = step_if[3:-2]
+    if norm(strip_balanced_parens(step_if.strip())) != norm(job_cond):
+        problems.append(f"its `if:` (`{st.get('if')}`) is not the condition that gives the job its longer limit "
+                        f"(`{job_cond}`): write the same condition in both places")
+    shell = st.get("shell")
+    for scope in (job, wf_doc):
+        d = scope.get("defaults") if isinstance(scope, dict) else None
+        if shell is None and isinstance(d, dict) and isinstance(d.get("run"), dict):
+            shell = d["run"].get("shell")
+    if shell is not None and str(shell).strip() not in ("bash", "sh"):
+        problems.append(f"it runs in `shell: {shell}`: leave `shell` unset, or use `bash` or `sh`")
+    if st.get("continue-on-error") not in (None, False, "false"):
+        problems.append("it sets `continue-on-error`: a failed notarization must fail the job")
+    step_env = st.get("env")
+    if step_env is None:
+        step_env = {}
+    elif not isinstance(step_env, dict):
+        problems.append("its `env:` is not a literal mapping (an expression or list hides what it sets)")
+        step_env = {}
+    used = set(re.findall(r"\$\{?([A-Za-z_]\w*)", str(st.get("run"))))
+    for k, v in step_env.items():
+        if k not in used:
+            problems.append(f"its `env:` sets `{k}`, which no argument of the command reads")
+        elif str(v).strip() in NOTARY_NO_SUBMIT_WORDS:
+            problems.append(f"its `env:` sets `{k}: {v}`")
+    for k in step_env:
+        if NOTARY_DENIED_ENV_RE.match(str(k)):
+            problems.append(f"its `env:` sets `{k}`, which changes what `xcrun notarytool` runs")
+    return problems
 
 
 def git_ref_exists(repo_root: str, ref: str) -> bool:
@@ -1587,6 +1793,12 @@ def check_workflow_file(
         allow_notarize_timeouts = set()
     errors = []
     wf_name = os.path.basename(wf_path)
+    wf_parent = os.path.dirname(os.path.abspath(wf_path))
+    repo_root = (
+        os.path.dirname(os.path.dirname(wf_parent))
+        if os.path.basename(wf_parent) == "workflows" and os.path.basename(os.path.dirname(wf_parent)) == ".github"
+        else None
+    )
     try:
         with open(wf_path, "r", encoding="utf-8") as f:
             content = f.read()
@@ -1682,30 +1894,32 @@ def check_workflow_file(
         strategy = job.get("strategy")
         if isinstance(strategy, dict):
             matrix = strategy.get("matrix")
-            if isinstance(matrix, dict):
+            if matrix is not None:
                 legacy_key = f"{wf_name}:{job_id}"
                 max_legacy = allow_legacy_shards.get(legacy_key)
-                has_forbidden_key = False
-                for mk in matrix.keys():
-                    if mk.lower() in FORBIDDEN_MATRIX_KEYS:
-                        has_forbidden_key = True
-                        if max_legacy is None:
-                            errors.append(
-                                f"{loc}: [no-shard] forbidden `strategy.matrix.{mk}` key; NEVER "
-                                f"split CI jobs or add matrix shards — optimize inside the "
-                                f"existing single job"
-                            )
-                if has_forbidden_key and max_legacy is not None:
-                    total_jobs = compute_matrix_total_jobs(matrix)
-                    if total_jobs is None:
+                combos, why = expand_matrix_combos(matrix)
+                if combos is None:
+                    errors.append(
+                        f"{loc}: [no-shard] `strategy.matrix` {why}, so its jobs cannot be counted"
+                        + (f" against the legacy cap of {max_legacy}" if max_legacy is not None
+                           else " or shown to run one per runner")
+                        + "; list its values in the workflow"
+                    )
+                elif max_legacy is not None:
+                    if len(combos) > max_legacy:
                         errors.append(
-                            f"{loc}: [no-shard] legacy shard matrix must be statically expandable "
-                            f"(cap={max_legacy})"
-                        )
-                    elif total_jobs > max_legacy:
-                        errors.append(
-                            f"{loc}: [no-shard] legacy shard matrix expands to {total_jobs} total "
+                            f"{loc}: [no-shard] legacy shard matrix expands to {len(combos)} total "
                             f"jobs, exceeding allowlist cap of {max_legacy}"
+                        )
+                else:
+                    errors.extend(check_matrix_one_job_per_runner(loc, job, combos))
+            if isinstance(matrix, dict):
+                for mk in matrix.keys():
+                    if mk.lower() in FORBIDDEN_MATRIX_KEYS and allow_legacy_shards.get(f"{wf_name}:{job_id}") is None:
+                        errors.append(
+                            f"{loc}: [no-shard] forbidden `strategy.matrix.{mk}` key; NEVER "
+                            f"split CI jobs or add matrix shards — optimize inside the "
+                            f"existing single job"
                         )
                 inc = matrix.get("include")
                 if isinstance(inc, list):
@@ -1786,43 +2000,45 @@ def check_workflow_file(
                         f"tag/workflow_dispatch predicates combined with `||`, followed by "
                         f"`&& <N> || <M>` with M <= {max_timeout}"
                     )
-                # Every non-tag/dispatch-gated middle `run:` step MUST explicitly set timeout-minutes <= max,
-                # and at least one middle `run:` step must be tag/dispatch-gated (for external notarization).
+                # Exactly one tag/dispatch-gated step is the notarization step (a single `xcrun notarytool
+                # submit ... --wait`); every other step of the job keeps its own `timeout-minutes <= max`.
+                notary_steps = [
+                    idx for idx, st in enumerate(steps, 1)
+                    if isinstance(st, dict) and is_release_gated_if(st.get("if")) and is_notary_submit_run(st.get("run"))
+                ]
+                if len(notary_steps) != 1:
+                    errors.append(
+                        f"{loc}: [timeout] `--allow-notarize-timeout {loc}` needs exactly one tag/workflow_dispatch-gated "
+                        f"step whose whole `run:` is `xcrun notarytool submit <file> ... --wait` (arguments plain words "
+                        f"or \"$VAR\" from `env:`; no `;`, `&&`, `|`, `$(...)`, redirection or second command); found "
+                        f"{len(notary_steps)}. Sign, package and staple in steps of their own (docs/ci-template.md)"
+                    )
+                elif is_valid_timeout_expr(tm, max_timeout):
+                    inner = strip_balanced_parens(TIMEOUT_EXPR_RE.match(tm).group(1))
+                    lhs = strip_balanced_parens(TIMEOUT_FALLBACK_END_RE.match(inner).group(1))
+                    job_cond = strip_balanced_parens(TIMEOUT_COND_AND_N_RE.match(lhs).group(1))
+                    for why in notary_step_problems(steps[notary_steps[0] - 1], job, doc, job_cond):
+                        errors.append(f"{loc}: [timeout] the notarization step of `--allow-notarize-timeout {loc}`: {why}")
                 middle_steps = steps[1:-1] if len(steps) >= 3 else []
-                middle_run_steps = [
-                    (idx, st)
-                    for idx, st in enumerate(middle_steps, 2)
-                    if isinstance(st, dict)
-                    and isinstance(st.get("run"), str)
-                    and st.get("run").strip() != ""
-                ]
-                gated_runs = [
-                    (idx, st)
-                    for idx, st in middle_run_steps
-                    if is_release_gated_if(st.get("if"))
-                ]
-                ungated_runs = [
-                    (idx, st)
-                    for idx, st in middle_run_steps
-                    if not is_release_gated_if(st.get("if"))
-                ]
-                if not ungated_runs:
+                if not any(
+                    isinstance(st, dict) and isinstance(st.get("run"), str) and st.get("run").strip()
+                    and not is_release_gated_if(st.get("if"))
+                    for st in middle_steps
+                ):
                     errors.append(
                         f"{loc}: [timeout] notarization-allowed job must have at least one "
                         f"build/test `run:` step with explicit `timeout-minutes <= {max_timeout}`"
                     )
-                for st_idx, st in ungated_runs:
+                for st_idx, st in enumerate(steps, 1):
+                    if st_idx in notary_steps[:1] or not isinstance(st, dict):
+                        continue
                     if not is_step_timeout_le_max(st, max_timeout):
-                        st_name = st.get("name") or f"step {st_idx}"
+                        st_name = st.get("name") or st.get("uses") or f"step {st_idx}"
                         errors.append(
-                            f"{loc}: [timeout] non-release-gated `run:` step `{st_name}` MUST "
-                            f"explicitly set integer `timeout-minutes <= {max_timeout}`"
+                            f"{loc}: [timeout] step `{st_name}` of a notarization-allowed job MUST "
+                            f"explicitly set integer `timeout-minutes <= {max_timeout}` (only the notarization "
+                            f"step may wait longer)"
                         )
-                if not gated_runs:
-                    errors.append(
-                        f"{loc}: [timeout] notarization-allowed job must contain at least one "
-                        f"tag/workflow_dispatch-gated `run:` step"
-                    )
         else:
             errors.append(
                 f"{loc}: [timeout] invalid `timeout-minutes: {tm}` (expected integer <= {max_timeout})"
@@ -2134,16 +2350,19 @@ jobs:
         arch: [arm64]
     steps:
       - name: Record job start
+        timeout-minutes: 1
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        timeout-minutes: 1
       - name: Build and test
         timeout-minutes: 3
         run: pionc test
       - name: Notarize macOS bundle
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         run: xcrun notarytool submit dist/app.zip --wait
       - name: Check 60s duration target
         if: ${{ always() }}
+        timeout-minutes: 1
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
           if [ "$ELAPSED" -gt 60 ]; then
@@ -2302,6 +2521,100 @@ jobs:
             ),
         ),
         (
+            "matrix-non-platform-axis",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        lib: [CoreProofs, ProtocolProofs]\n",
+            ),
+        ),
+        (
+            "matrix-platform-times-group",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.os }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-15]\n        group: [1, 2]\n",
+            ),
+        ),
+        (
+            "matrix-include-same-platform-twice",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        include:\n"
+                "          - {os: linux, suite: unit}\n          - {os: linux, suite: e2e}\n",
+            ),
+        ),
+        (
+            "matrix-targets-on-one-fixed-runner",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        target: [Core, Protocol]\n",
+            ),
+        ),
+        (
+            "matrix-object-field-same-runner",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.cfg.os }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        cfg:\n"
+                "          - {os: ubuntu-latest, lib: CoreProofs}\n          - {os: ubuntu-latest, lib: ProtocolProofs}\n",
+            ),
+        ),
+        (
+            # a job runs on a runner carrying all its labels: label order does not make another runner
+            "matrix-runner-labels-reordered",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.labels }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        labels:\n"
+                "          - [self-hosted, linux, x64]\n          - [self-hosted, x64, linux]\n",
+            ),
+        ),
+        (
+            "matrix-runner-scalar-vs-one-label-list",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.labels }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        labels:\n"
+                "          - ubuntu-24.04\n          - [ubuntu-24.04]\n",
+            ),
+        ),
+        (
+            "matrix-runner-label-case",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.os }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        os: [Ubuntu-24.04, ubuntu-24.04]\n",
+            ),
+        ),
+        (
+            "matrix-runs-on-not-resolvable",
+            "cannot statically resolve `runs-on`",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ fromJSON(matrix.labels) }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        labels: ['[\"ubuntu-latest\"]', '[\"windows-2025\"]']\n",
+            ),
+        ),
+        (
+            "matrix-too-large",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.a }}\n").replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n"
+                + "".join(f"        {ax}: [{', '.join(str(i) for i in range(10))}]\n" for ax in "abcde"),
+            ),
+        ),
+        (
+            "matrix-not-static",
+            "[no-shard]",
+            GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}\n",
+            ),
+        ),
+        (
             "job-name-shard-suffix",
             "[no-shard]",
             GOOD_SINGLE_JOB.replace("  linux:\n", "  linux-shard-0:\n"),
@@ -2366,6 +2679,44 @@ jobs:
             ("good-single.yml", GOOD_SINGLE_JOB),
             ("good-same-indent.yml", GOOD_SAME_INDENT_SEQ),
             ("good-non-pion-comment.yml", GOOD_NON_PION_WITH_COMMENT),
+            (
+                "good-matrix-per-os.yml",
+                GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.os }}\n").replace(
+                    "    timeout-minutes: 3\n",
+                    "    timeout-minutes: 3\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-15, windows-2025]\n",
+                ),
+            ),
+            (
+                "good-matrix-include-per-runner.yml",
+                GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.image }}\n").replace(
+                    "    timeout-minutes: 3\n",
+                    "    timeout-minutes: 3\n    strategy:\n      matrix:\n        include:\n"
+                    "          - {name: linux-x64, image: ubuntu-24.04, mamba: linux-64}\n"
+                    "          - {name: macos-arm64, image: macos-15, mamba: osx-arm64}\n",
+                ),
+            ),
+            (
+                "good-matrix-bracket-runner.yml",
+                GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix['image'] }}\n").replace(
+                    "    timeout-minutes: 3\n",
+                    "    timeout-minutes: 3\n    strategy:\n      matrix:\n        image: [ubuntu-24.04, windows-2025]\n",
+                ),
+            ),
+            (
+                "good-matrix-object-field-runner.yml",
+                GOOD_SINGLE_JOB.replace("    runs-on: ubuntu-latest\n", "    runs-on: ${{ matrix.cfg.os }}\n").replace(
+                    "    timeout-minutes: 3\n",
+                    "    timeout-minutes: 3\n    strategy:\n      matrix:\n        cfg:\n"
+                    "          - {os: ubuntu-latest, triple: x86_64-linux}\n          - {os: macos-15, triple: aarch64-darwin}\n",
+                ),
+            ),
+            (
+                "good-matrix-one-job.yml",
+                GOOD_SINGLE_JOB.replace(
+                    "    timeout-minutes: 3\n",
+                    "    timeout-minutes: 3\n    strategy:\n      matrix:\n        lib: [CoreProofs]\n",
+                ),
+            ),
         )
         for name, body in positives:
             p = os.path.join(wf_dir, name)
@@ -2401,6 +2752,33 @@ jobs:
         if errs:
             print(f"SELF-TEST FAIL (good-notary.yml with allowlist): {errs}", file=sys.stderr)
             return 1
+        # The notarization step: a single `xcrun notarytool submit ... --wait`, on one line or continued.
+        notary_positive = [
+            ("good-notary-folded.yml",
+             "run: >-\n          xcrun notarytool submit dist/app.zip\n          --keychain-profile ci\n          --wait"),
+            ("good-notary-env-args.yml",
+             "env:\n          APP_ZIP: dist/app.zip\n          PROFILE: ci\n"
+             "        run: xcrun notarytool submit \"$APP_ZIP\" --keychain-profile \"${PROFILE}\" --wait"),
+            # what the other steps do to the machine is not checked: an Xcode selected for the job, a tool
+            # added to $GITHUB_PATH (both ordinary in a macOS release job)
+            ("good-notary-xcode-and-path.yml",
+             "run: xcrun notarytool submit dist/app.zip --wait"),
+        ]
+        notary_positive_bodies = {
+            "good-notary-xcode-and-path.yml": lambda b: b.replace(
+                "    strategy:\n",
+                "    env:\n      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer\n    strategy:\n",
+            ).replace("        run: pionc test", "        run: |\n          pionc test\n          echo \"$PWD/tools/bin\" >> \"$GITHUB_PATH\""),
+        }
+        for fname, run_line in notary_positive:
+            fp = os.path.join(wf_dir, fname)
+            with open(fp, "w", encoding="utf-8") as f:
+                body = GOOD_NOTARY_AND_REUSABLE.replace("run: xcrun notarytool submit dist/app.zip --wait", run_line)
+                f.write(notary_positive_bodies.get(fname, lambda b: b)(body))
+            errs = check_workflow_file(fp, {}, allow_notarize_timeouts={f"{fname}:macos-release"})
+            if errs:
+                print(f"SELF-TEST FAIL ({fname}: should pass): {errs}", file=sys.stderr)
+                return 1
 
         NOTARY_NEGATIVES = [
             (
@@ -2449,9 +2827,136 @@ jobs:
                 ),
             ),
             (
+                "notary-allowance-without-notarytool",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: bash scripts/upload-release.sh dist/app.zip",
+                ),
+            ),
+            (
+                # (a script that only prints the words: scripts are not read)
+                "notary-python-script",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: python3 release.py",
+                ),
+            ),
+            (
+                "notary-heredoc-example",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: |\n          cat <<'EOF'\n          xcrun notarytool submit dist/app.zip --wait\n          EOF",
+                ),
+            ),
+            (
+                "notary-echo-only",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: echo \"notarytool unavailable\"",
+                ),
+            ),
+            (
+                "notary-then-build",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: xcrun notarytool submit dist/app.zip --wait && ./build.sh",
+                ),
+            ),
+            (
+                "notary-substitution",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: xcrun notarytool submit \"$(./package.sh)\" --wait",
+                ),
+            ),
+            (
+                "notary-step-not-gated",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait",
+                    "        run: xcrun notarytool submit dist/app.zip --wait",
+                ),
+            ),
+            (
+                "notary-two-steps",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Notarize again\n        if: startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun notarytool submit dist/other.zip --wait\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # a gated step beside the notarization step keeps its own limit
+                "notary-gated-staple-untimed",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Staple\n        if: startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun stapler staple dist/App.app\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # the job gets the long limit on a dispatch run too, the notarization step only on a tag
+                "notary-job-condition-wider-than-step",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait",
+                    "        if: startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait",
+                ),
+            ),
+            (
+                "notary-shell-syntax-only",
+                GOOD_NOTARY_AND_REUSABLE.replace("        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait", "        shell: bash -n {0}\n        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait"),
+            ),
+            (
+                "notary-shell-from-job-defaults",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "    strategy:\n", "    defaults:\n      run:\n        shell: bash -n {0}\n    strategy:\n"
+                ),
+            ),
+            (
+                "notary-continue-on-error",
+                GOOD_NOTARY_AND_REUSABLE.replace("        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait", "        continue-on-error: true\n        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait"),
+            ),
+            (
+                "notary-step-env-path",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait",
+                    "        env:\n          PATH: ./fake-bin\n        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait".replace("dist/app.zip --wait", "dist/app.zip --wait \"$PATH\""),
+                ),
+            ),
+            (
+                "notary-step-env-unused",
+                GOOD_NOTARY_AND_REUSABLE.replace("        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait", "        env:\n          NOTARY_SKIP: '1'\n        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait"),
+            ),
+            (
+                "notary-help",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait", "run: xcrun notarytool submit dist/app.zip --wait --help"
+                ),
+            ),
+            (
+                "notary-no-file",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait", "run: xcrun notarytool submit --keychain-profile ci --wait"
+                ),
+            ),
+            (
+                "notary-env-expression",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    'env: ${{ fromJSON(\'{"UNUSED":"example"}\') }}\n        run: xcrun notarytool submit dist/app.zip --wait',
+                ),
+            ),
+            (
+                # the shell drops only backslash-newline: `dist/app.zip--wait` would be one word, no --wait
+                "notary-backslash-continuation",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "run: xcrun notarytool submit dist/app.zip --wait",
+                    "run: |\n          xcrun notarytool submit dist/app.zip\\\n          --wait",
+                ),
+            ),
+            (
                 "notary-missing-gated-step",
                 GOOD_NOTARY_AND_REUSABLE.replace(
-                    "      - name: Notarize macOS bundle\n        if: startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait\n",
+                    "      - name: Notarize macOS bundle\n        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n        run: xcrun notarytool submit dist/app.zip --wait\n",
                     "",
                 ),
             ),
@@ -2523,6 +3028,26 @@ jobs:
         errs_8 = check_workflow_file(legacy_4, {"legacy.yml:linux": 4})
         if not any("[no-shard]" in e and "expands to 8 total" in e for e in errs_8):
             print(f"SELF-TEST FAIL (4x2=8 must exceed cap=4, got {errs_8})", file=sys.stderr)
+            return 1
+
+        # The cap holds whatever the axes are called, and a dynamic matrix cannot be counted against it
+        with open(legacy_4, "w", encoding="utf-8") as f:
+            f.write(GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix:\n        lib: [Core, Protocol, Runtime]\n",
+            ))
+        errs_lib = check_workflow_file(legacy_4, {"legacy.yml:linux": 2})
+        if not any("[no-shard]" in e and "expands to 3 total" in e for e in errs_lib):
+            print(f"SELF-TEST FAIL (3 lib jobs must exceed cap=2, got {errs_lib})", file=sys.stderr)
+            return 1
+        with open(legacy_4, "w", encoding="utf-8") as f:
+            f.write(GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n",
+                "    timeout-minutes: 3\n    strategy:\n      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}\n",
+            ))
+        errs_dyn = check_workflow_file(legacy_4, {"legacy.yml:linux": 2})
+        if not any("[no-shard]" in e and "legacy cap of 2" in e for e in errs_dyn):
+            print(f"SELF-TEST FAIL (dynamic matrix must fail against a cap, got {errs_dyn})", file=sys.stderr)
             return 1
 
         # 6. YAML anchors (&name) and aliases (*name) matching GitHub Actions real usage
@@ -3174,7 +3699,7 @@ jobs:
             ), {}),
             ("linux-matrix-target-macos-field", GOOD_SINGLE_JOB.replace(
                 "    runs-on: ubuntu-latest\n",
-                "    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        target: [linux, macos]\n",
+                "    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        target: [macos]\n",
             ).replace("      - name: Build and test\n", img_out_step), {}),
             ("env-image-version-from-earlier-step", GOOD_SINGLE_JOB.replace(
                 "      - name: Build and test\n",
