@@ -498,6 +498,17 @@ extern char debug['Z'+1];
 extern int strict_jnz;
 extern int win_seh; /* amd64_win: emit .seh_* unwind directives */
 
+/* check.c (K1: -K / PION_QBE_CHECK=1) */
+extern int qbe_check;
+extern int qbe_check_sp; /* the stack pointer, set by <target>_check_abi */
+void qbe_check_init(void);
+void qbe_check_fn(Fn *);
+void qbe_check_abifail(char *, int) __attribute__((noreturn));
+void qbe_check_abitab(int *, int *, int **, int *, char *(*)(int));
+void amd64_check_abi(void);
+void arm64_check_abi(void);
+void rv64_check_abi(void);
+
 /* util.c */
 typedef enum {
 	PHeap, /* free() necessary */

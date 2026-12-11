@@ -98,7 +98,7 @@ jobs = int(jobs_env) if jobs_env.isdigit() and int(jobs_env) > 0 else min(usable
 srcs = [
     "main.c", "util.c", "parse.c", "abi.c", "cfg.c", "mem.c", "ssa.c",
     "alias.c", "load.c", "copy.c", "fold.c", "gvn.c", "gcm.c", "simpl.c",
-    "ifopt.c", "live.c", "spill.c", "rega.c", "emit.c",
+    "ifopt.c", "live.c", "spill.c", "rega.c", "emit.c", "check.c",
     "amd64/targ.c", "amd64/sysv.c", "amd64/isel.c", "amd64/emit.c", "amd64/winabi.c", "amd64/elf.c",
     "arm64/targ.c", "arm64/abi.c", "arm64/isel.c", "arm64/emit.c", "arm64/macho.c",
     "rv64/targ.c", "rv64/abi.c", "rv64/isel.c", "rv64/emit.c",

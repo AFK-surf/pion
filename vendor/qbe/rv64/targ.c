@@ -31,6 +31,14 @@ rv64_memargs(int op)
 	return 0;
 }
 
+/* K1 (check.c): rv64 has no ABI table check yet; it names the stack
+ * pointer, which is not the last of the GPRs here (FP, SP, GP, TP, RA). */
+void
+rv64_check_abi(void)
+{
+	qbe_check_sp = SP;
+}
+
 Target T_rv64 = {
 	.name = "rv64",
 	.gpr0 = T0,

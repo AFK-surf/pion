@@ -6,9 +6,10 @@ set -eu
 # Aeneas Lean backend (AeneasVerif/aeneas @ 1dc8ad31b1, `backends/lean`) and
 # its mathlib build.
 #
-#   1. extract vlib, tests/lean/{algos,codec,captable}, tests/lean/diff/diff_cases and
-#      tools/qbe_tv (the QBE translation validator)
-#      into a throw-away Lake project next to a copy of lean/;
+#   1. extract the packages of tests/lean/extract-pkgs.txt (vlib,
+#      tests/lean/{algos,codec,captable}, tests/lean/diff/diff_cases, tools/qbe_tv
+#      (the QBE translation validator), tests/lean/pr3_soundness) into a
+#      throw-away Lake project next to a copy of lean/;
 #   2. `lake build PionLean` and the extracted libraries (0 errors);
 #   3. `lake build PionProofs`: tests/lean/proofs (`sorry`, `admit`, `bv_decide`
 #      and `native_decide` are rejected);
@@ -18,7 +19,9 @@ set -eu
 #      `Classical.choice`, `Quot.sound`;
 #   6. differential gate: every `c_*` of tests/lean/diff/diff_cases runs natively
 #      (one process per case; only SIGABRT counts as a trap) and in Lean, and
-#      `diff -u` of the two outputs must be empty.
+#      `diff -u` of the two outputs must be empty;
+#   7. the fingerprint of these inputs (scripts/lean-lock.sh) against
+#      tests/lean/inputs.lock; PION_LEAN_STAMP=1 marks a matching lock verified.
 #
 # usage: sh scripts/test-lean.sh <pionc>
 # env:   AENEAS_DIR           existing Aeneas `backends/lean` checkout (default:
@@ -66,7 +69,7 @@ fi
 
 echo "=== [2/7] pionc extract-lean ==="
 cd "$PROJ"
-for pkg in tests/e2e/p35a_verify_mut/vlib tests/lean/algos tests/lean/codec tests/lean/captable tests/lean/diff/diff_cases tools/qbe_tv tests/lean/pr3_soundness; do
+for pkg in $(grep -v '^#' "$ROOT_DIR/tests/lean/extract-pkgs.txt"); do
   set +e
   EXTRACT_JSON=$("$PIONC" extract-lean --json --out "$PROJ" "$ROOT_DIR/$pkg" 2>&1)
   RC=$?
@@ -264,4 +267,13 @@ for neg in neg_sb_write_char neg_raw_byte; do
   fi
 done
 echo "pr3_soundness: $(wc -l < "$PR3_OUT/cases" | tr -d ' ') cases + 2 negative checks passed"
+# The inputs just built and proved, against tests/lean/inputs.lock: with
+# PION_LEAN_STAMP=1 a matching lock becomes `status verified` (commit it).
+if [ "${PION_LEAN_STAMP:-0}" = 1 ]; then
+  sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --stamp
+else
+  FP=$(sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --print)
+  LOCKED=$(sed -n 's/^sha256 //p' "$ROOT_DIR/tests/lean/inputs.lock")
+  echo "Lean inputs fingerprint: $FP (tests/lean/inputs.lock: $LOCKED)"
+fi
 echo "PASS: test-lean"
