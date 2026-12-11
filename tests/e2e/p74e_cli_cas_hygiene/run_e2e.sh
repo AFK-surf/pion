@@ -508,8 +508,10 @@ EOF
 
   PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_b.a" PION_CAS_TRACE=1 \
     "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t3.log" 2>&1
-  if grep -qE 'HIT (bin=|cached_bin)|testmeta=.*HIT' "$TMP_DIR/fp_rt_t3.log"; then
-    echo "FAIL: same-size libpionrt.a content change falsely hit pionc test CAS:" >&2
+  # The runtime decides only the link: `testmeta` (and the test object) may be
+  # reused, the binary must be relinked.
+  if grep -qE 'HIT (bin=|cached_bin)' "$TMP_DIR/fp_rt_t3.log" || ! grep -qE 'test=fp_test_pkg MISS bin=' "$TMP_DIR/fp_rt_t3.log"; then
+    echo "FAIL: same-size libpionrt.a content change falsely hit the pionc test binary CAS:" >&2
     cat "$TMP_DIR/fp_rt_t3.log" >&2
     exit 1
   fi

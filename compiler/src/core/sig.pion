@@ -34,6 +34,15 @@ fn format_type_params(tparams : Array[String]) -> String {
 /// `#json(rename = "...", default = <expr>, skip)` as source text.
 fn json_attr_text(a : JsonAttr) -> String {
   let sb = StringBuilder()
+  write_json_attr_loc(sb, a, stub_loc_disabled())
+  sb.to_string()
+}
+
+///|
+/// `json_attr_text` written into `sb` with `loc`'s directives: in a `.pionstub`
+/// the `default = <expr>` carries them (`#derive(Json)` expands it into the
+/// importer's own functions, a `#verify` one included).
+fn write_json_attr_loc(sb : StringBuilder, a : JsonAttr, loc : StubLocCtx) -> Unit {
   sb.write_string("#json(")
   let mut n = 0
   match a.rename {
@@ -50,7 +59,10 @@ fn json_attr_text(a : JsonAttr) -> String {
         sb.write_string(", ")
       }
       sb.write_string("default = ")
-      stub_write_expr(sb, e)
+      let was = loc.verify
+      loc.verify = true
+      stub_write_expr_loc(sb, loc, e)
+      loc.verify = was
       n = n + 1
     }
     None => ()
@@ -62,7 +74,6 @@ fn json_attr_text(a : JsonAttr) -> String {
     sb.write_string("skip")
   }
   sb.write_string(")")
-  sb.to_string()
 }
 
 ///|
@@ -329,7 +340,11 @@ fn write_param_sig_loc(
     Some(def) => {
       sb.write_string(" = ")
       if emit_stub_default {
+        // Expanded into its callers, `#verify` ones included.
+        let was = loc.verify
+        loc.verify = true
         stub_write_expr_loc(sb, loc, def)
+        loc.verify = was
       } else {
         match format_simple_default_expr(def) {
           Some(s) => sb.write_string(s)
@@ -12529,6 +12544,12 @@ struct StubLocCtx {
   /// Top-level `let`s whose initializer is a compile-time builtin call
   /// (`embed.pion`): written as `= panic()`, their value is the owner's data.
   embed_lets : Map[String, Bool]
+  /// Whether the code being written runs the `#verify` arithmetic checks
+  /// (`qbe_emit_verify_arith_check`), whose panics carry the position of the
+  /// `/ % << >>` they guard: the body of a `#verify` / `#verify_opaque`
+  /// function, and any default-argument or `#json(default = ...)` expression
+  /// (expanded into whatever function calls it, a `#verify` one included).
+  mut verify : Bool
 }
 
 ///|
@@ -12542,10 +12563,37 @@ fn stub_loc_disabled() -> StubLocCtx {
     last_raw_file: "",
     last_san_file: "",
     embed_lets: Map([]),
+    verify: false,
   }
 }
 
 ///|
+/// True when `#verify` `op` with AST RHS `rhs` may emit a runtime panic check
+/// in `qbe_emit_verify_arith_check`. Skips integer literals that
+/// `verify_arith_const_always_safe` proves safe across every integer width.
+fn stub_verify_arith_needs_loc(op : String, rhs : Expr) -> Bool {
+  if op != "/" && op != "%" && op != "<<" && op != ">>" {
+    return false
+  }
+  match rhs {
+    EInt(s, _) | EInt64(s, _) | EUInt(s, _) | EUInt64(s, _) =>
+      !verify_arith_const_always_safe(op, qbe_parse_int64_lit(s))
+    _ => true
+  }
+}
+
+///|
+/// Writes the `/*@loc*/` directive of `sp`. Callers mark the nodes whose
+/// position non-`--profile` code generation can write (`panic` / `abort` /
+/// `debug_assert`, and `#verify` `/ % << >>` except width-independent safe
+/// integer literals: see `StubLocCtx.verify` and `stub_verify_arith_needs_loc`).
+/// Of the positions an importer takes from a stub into its code, code generation
+/// (`qbe_resolve_loc`) is the only reader and stops with `E_INTERNAL_STUB_LOC`
+/// on a stub node it needs without one. (Positions a package writes from its own
+/// sources, such as a `#thread_local` initializer's or a profile symbol's, never
+/// come from a stub: a stub writes a `#thread_local` as `= panic()`, and
+/// `--profile` importers read sources.) Any other mark would only make
+/// importers' keys follow more line moves.
 fn stub_write_loc(sb : StringBuilder, ctx : StubLocCtx, sp : Span) -> Unit {
   if !ctx.enabled || sp.line <= 0 || sp.file.length() == 0 {
     return
@@ -12662,7 +12710,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       sb.write_string("(")
       stub_write_expr_loc(sb, loc, lhs)
       sb.write_string(" ")
-      if op == "/" || op == "%" || op == "<<" || op == ">>" {
+      if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
         stub_write_loc(sb, loc, sp)
       }
       sb.write_string(op)
@@ -12762,7 +12810,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       }
       match callee {
         EIdent(cname, _) =>
-          if cname == "panic" || cname == "abort" {
+          if cname == "panic" || cname == "abort" || cname == "debug_assert" {
             stub_write_loc(sb, loc, sp)
           }
         _ => ()
@@ -12780,9 +12828,6 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
     }
     EMethodCall(recv, mname, args, sp) => {
       stub_write_postfix_recv(sb, loc, recv, false)
-      if mname == "unwrap" {
-        stub_write_loc(sb, loc, sp)
-      }
       sb.write_string(".")
       sb.write_string(mname)
       sb.write_string("(")
@@ -12820,8 +12865,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       stub_write_expr_loc(sb, loc, inner)
       sb.write_string(")?")
     }
-    EMatch(scrut, arms, sp) => {
-      stub_write_loc(sb, loc, sp)
+    EMatch(scrut, arms, _) => {
       sb.write_string("match ")
       stub_write_expr_loc(sb, loc, scrut)
       sb.write_string(" {\n")
@@ -12829,7 +12873,6 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       while i < arms.length() {
         let arm = arms[i]
         sb.write_string("  ")
-        stub_write_loc(sb, loc, arm.span)
         stub_write_pat(sb, arm.pat)
         match arm.guard_expr {
           Some(ge) => {
@@ -12869,8 +12912,7 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       stub_write_pat(sb, pat)
       sb.write_string(")")
     }
-    EClosure(params, ret_ty, body, sp) => {
-      stub_write_loc(sb, loc, sp)
+    EClosure(params, ret_ty, body, _) => {
       sb.write_string("fn(")
       let mut i = 0
       while i < params.length() {
@@ -12981,7 +13023,7 @@ fn stub_write_stmt_inline_loc(sb : StringBuilder, loc : StubLocCtx, st : Stmt) -
       stub_write_expr_loc(sb, loc, rhs)
     }
     SCompoundAssign(op, lhs, rhs, sp) => {
-      if op == "/" || op == "%" || op == "<<" || op == ">>" {
+      if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
         stub_write_loc(sb, loc, sp)
       }
       stub_write_expr_loc(sb, loc, lhs)
@@ -13044,7 +13086,7 @@ fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt
         stub_write_expr_loc(sb, loc, rhs)
       }
       SCompoundAssign(op, lhs, rhs, sp) => {
-        if op == "/" || op == "%" || op == "<<" || op == ">>" {
+        if loc.verify && stub_verify_arith_needs_loc(op, rhs) {
           stub_write_loc(sb, loc, sp)
         }
         stub_write_expr_loc(sb, loc, lhs)
@@ -13054,8 +13096,7 @@ fn stub_write_stmts_loc(sb : StringBuilder, loc : StubLocCtx, stmts : Array[Stmt
         stub_write_expr_loc(sb, loc, rhs)
       }
       SExpr(e, _) => stub_write_expr_loc(sb, loc, e)
-      SGuard(cond, body, sp) => {
-        stub_write_loc(sb, loc, sp)
+      SGuard(cond, body, _) => {
         sb.write_string("guard ")
         stub_write_expr_loc(sb, loc, cond)
         sb.write_string(" else {\n")
@@ -13531,7 +13572,7 @@ fn emit_file_stub_with_syms(
           match fld.json {
             Some(a) => {
               sb.write_string("  ")
-              sb.write_string(json_attr_text(a))
+              write_json_attr_loc(sb, a, loc)
               sb.write_string("\n")
             }
             None => ()
@@ -13573,7 +13614,7 @@ fn emit_file_stub_with_syms(
           match v.json {
             Some(a) => {
               sb.write_string("  ")
-              sb.write_string(json_attr_text(a))
+              write_json_attr_loc(sb, a, loc)
               sb.write_string("\n")
             }
             None => ()
@@ -13627,9 +13668,6 @@ fn emit_file_stub_with_syms(
               xpkg_fn_is_inlinable_priv_leaf(syms, fd)
             None => false
           }
-        if emit_body {
-          stub_write_loc(sb, loc, fd.span)
-        }
         if fd.is_pub {
           sb.write_string("pub ")
         }
@@ -13653,7 +13691,9 @@ fn emit_file_stub_with_syms(
         sb.write_string(type_expr_to_string(fd.ret_ty))
         if emit_body {
           sb.write_string(" {\n")
+          loc.verify = fd.is_verify || fd.is_verify_opaque
           stub_write_stmts_loc(sb, loc, fd.body)
+          loc.verify = false
           sb.write_string("}\n")
         } else {
           sb.write_string(" { panic() }\n")
@@ -13770,9 +13810,6 @@ fn emit_file_stub_with_syms(
           }
           let emit_mbody = id.type_params.length() > 0 || m.type_params.length() > 0
           sb.write_string("  ")
-          if emit_mbody {
-            stub_write_loc(sb, loc, m.span)
-          }
           sb.write_string("fn ")
           sb.write_string(m.name)
           sb.write_string(format_type_params_with_bounds(m.type_params, m.type_bounds))
@@ -13789,7 +13826,9 @@ fn emit_file_stub_with_syms(
           sb.write_string(type_expr_to_string(m.ret_ty))
           if emit_mbody {
             sb.write_string(" {\n")
+            loc.verify = m.is_verify || m.is_verify_opaque
             stub_write_stmts_loc(sb, loc, m.body)
+            loc.verify = false
             sb.write_string("  }\n")
           } else {
             sb.write_string(" { panic() }\n")
@@ -14233,6 +14272,7 @@ fn emit_pion_stub_checked_impl(
       Some(tc) => embed_let_names(pkg, tc.embed_reqs)
       None => Map([])
     },
+    verify: false,
   }
   fi = 0
   while fi < pkg.files.length() {

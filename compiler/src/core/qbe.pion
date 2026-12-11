@@ -107,6 +107,8 @@ pub struct QbeGen {
   mut last_sp_tc : TypeChecker
   mut last_sp_file : String
   mut last_sp_fid : Int
+  /// Raw source path -> sanitized `<pkg>/<rel>` resolved by longest `pkg_root` match.
+  resolved_loc_files : Map[String, String]
   release : Bool
   unit_mode : Bool
   target_wasm : Bool
@@ -10503,6 +10505,7 @@ fn qbe_new_for_target_name(
     last_sp_tc: tc,
     last_sp_file: "",
     last_sp_fid: -2,
+    resolved_loc_files: Map([]),
     release: release,
     unit_mode: unit_mode,
     target_wasm: target_wasm,
@@ -11075,6 +11078,54 @@ fn qbe_strip_canon_hash(pkg_name : String) -> String {
 }
 
 ///|
+fn qbe_format_pkg_rel(pkg_name : String, rel : String) -> String {
+  let display_pkg = qbe_strip_canon_hash(pkg_name)
+  if display_pkg.length() > 0 { display_pkg + "/" + rel } else { rel }
+}
+
+///|
+/// If `raw_path` (relative paths read from `pkg_cwd`) lies strictly below
+/// `pkg_root`, returns `Some((root_len, rel_path))` where `root_len` is the
+/// normalized `pkg_root` length (`1` for POSIX `/`) and `rel_path` is the
+/// relative path beneath it. Single source of truth for both
+/// `qbe_sanitize_source_path_raw` and `qbe_resolve_loc`.
+fn qbe_strip_pkg_root(
+  raw_path : String,
+  pkg_root : String,
+  pkg_cwd : String,
+) -> Option[(Int, String)] {
+  if pkg_root.length() == 0 {
+    return None
+  }
+  let mut p = qbe_norm_path_components(raw_path)
+  if p.length() == 0 || p == "." {
+    return None
+  }
+  let is_abs = (p.length() > 0 && p.code_unit_at(0) == 47) ||
+    (p.length() >= 3 && p.code_unit_at(1) == 58 && p.code_unit_at(2) == 47)
+  if !is_abs && pkg_cwd.length() > 0 {
+    p = qbe_norm_path_components(pkg_cwd + "/" + raw_path)
+  }
+  let mut root = qbe_norm_path_components(pkg_root)
+  while root.length() > 1 && root.code_unit_at(root.length() - 1) == 47 {
+    root = root.slice(0, root.length() - 1)
+  }
+  if root == "/" {
+    if p.length() > 1 && p.code_unit_at(0) == 47 {
+      return Some((1, p.slice(1, p.length())))
+    }
+    return None
+  }
+  if p.length() > root.length() + 1 &&
+    p.starts_with(root) &&
+    p.code_unit_at(root.length()) == 47 {
+    Some((root.length(), p.slice(root.length() + 1, p.length())))
+  } else {
+    None
+  }
+}
+
+///|
 fn qbe_sanitize_source_path_raw(
   raw_path : String,
   pkg_name : String,
@@ -11093,15 +11144,9 @@ fn qbe_sanitize_source_path_raw(
       (p.length() >= 3 && p.code_unit_at(1) == 58 && p.code_unit_at(2) == 47)
   }
   if pkg_root.length() > 0 {
-    let mut root = qbe_norm_path_components(pkg_root)
-    while root.length() > 1 && root.code_unit_at(root.length() - 1) == 47 {
-      root = root.slice(0, root.length() - 1)
-    }
-    if p.length() > root.length() + 1 &&
-      p.starts_with(root) &&
-      p.code_unit_at(root.length()) == 47 {
-      let rel = p.slice(root.length() + 1, p.length())
-      return if display_pkg.length() > 0 { display_pkg + "/" + rel } else { rel }
+    match qbe_strip_pkg_root(raw_path, pkg_root, pkg_cwd) {
+      Some((_, rel)) => return qbe_format_pkg_rel(pkg_name, rel)
+      None => ()
     }
   }
   if !is_pkg {
@@ -11182,29 +11227,124 @@ fn qbe_sanitize_source_path(g : QbeGen, raw_path : String) -> String {
 }
 
 ///|
-fn qbe_resolve_loc(g : QbeGen, sp : Span) -> (String, Int) {
-  if g.mono_pkg.length() > 0 {
-    let ipkg_opt = match g.tc.all_imported_pkgs.get(g.mono_pkg) {
-      Some(ipkg) => Some(ipkg)
-      None => g.tc.imported_pkgs.get(g.mono_pkg)
+/// The source position code generation writes for `sp` (`what` names the
+/// node, for the error below). A node read from an upstream `.pionstub` (its
+/// span's file is `<package>.pionstub`) maps through that stub's `/*@loc*/`
+/// directives whatever function it ends up in (a monomorphized body, or a
+/// default argument / derived helper expanded into this package); a node a
+/// `#derive` synthesized from a member (column `DERIVE_COL_BASE + (origin
+/// column << 12) + n`) maps like its origin. The stub writer marks every node
+/// whose position non-`--profile` code generation can read (with documented
+/// conservative boundaries in `SPEC.md`), so a stub node without a directive
+/// is a compiler bug: reading its stub line would compile a different object
+/// than the sources do under the same key, so it stops here.
+fn qbe_resolve_loc(g : QbeGen, sp : Span, what : String) -> (String, Int) {
+  let from_stub_file = sp.file.ends_with(".pionstub")
+  if from_stub_file {
+    let base = slice_str(sp.file, 0, sp.file.length() - 9)
+    let sl = qbe_find_last_substr(base, "/")
+    let stub_pkg = if sl >= 0 { slice_str(base, sl + 1, base.length()) } else { base }
+    if stub_pkg.length() > 0 {
+      let ipkg_opt = match g.tc.all_imported_pkgs.get(stub_pkg) {
+        Some(ipkg) => Some(ipkg)
+        None => g.tc.imported_pkgs.get(stub_pkg)
+      }
+      match ipkg_opt {
+        Some(ipkg) =>
+          if ipkg.tc.from_stub {
+            match ipkg.tc.stub_locs.get(stub_loc_key(sp.line, sp.col)) {
+              Some(sl) => return (sl.file, sl.line)
+              None => ()
+            }
+            if sp.col >= DERIVE_COL_BASE {
+              match ipkg.tc.stub_locs.get(stub_loc_key(sp.line, span_user_col(sp.col))) {
+                Some(sl) => return (sl.file, sl.line)
+                None => ()
+              }
+            }
+          }
+        None => ()
+      }
     }
-    match ipkg_opt {
-      Some(ipkg) =>
-        if ipkg.tc.from_stub {
-          match ipkg.tc.stub_locs.get(stub_loc_key(sp.line, sp.col)) {
-            Some(sl) => return (sl.file, sl.line)
+    if sp.line > 0 {
+      panic(
+        "E_INTERNAL_STUB_LOC: code generation reads the position of a " + what + " at " + sp.file + ":" +
+        sp.line.to_string() + ":" + span_user_col(sp.col).to_string() +
+        ", which its .pionstub does not record (no /*@loc*/ directive): the stub writer must mark it",
+      )
+    }
+    return (qbe_sanitize_source_path(g, sp.file), sp.line)
+  }
+  if sp.line > 0 && sp.file.length() > 0 {
+    match g.resolved_loc_files.get(sp.file) {
+      Some(cached) => return (cached, sp.line)
+      None => ()
+    }
+    // Resolve any source file (current package, nested vendor package, or
+    // upstream package expanded via default arguments / monomorphization) to
+    // the most specific owning package root, matching its stub's directive.
+    let mut best_root_len = -1
+    let mut best_path = ""
+    if g.tc.pkg_root.length() > 0 {
+      match qbe_strip_pkg_root(sp.file, g.tc.pkg_root, g.tc.pkg_cwd) {
+        Some((rlen, rel)) =>
+          if rlen > best_root_len {
+            best_root_len = rlen
+            best_path = qbe_format_pkg_rel(g.tc.pkg_name, rel)
+          }
+        None => ()
+      }
+    }
+    let mut ii = 0
+    while ii < g.tc.all_imported_pkg_names.length() {
+      let name = g.tc.all_imported_pkg_names[ii]
+      match g.tc.all_imported_pkgs.get(name) {
+        Some(ipkg) =>
+          if !ipkg.tc.from_stub && ipkg.tc.pkg_root.length() > 0 {
+            match qbe_strip_pkg_root(sp.file, ipkg.tc.pkg_root, ipkg.tc.pkg_cwd) {
+              Some((rlen, rel)) =>
+                if rlen > best_root_len {
+                  best_root_len = rlen
+                  best_path = qbe_format_pkg_rel(ipkg.name, rel)
+                }
+              None => ()
+            }
+          }
+        None => ()
+      }
+      ii = ii + 1
+    }
+    if g.mono_pkg.length() > 0 {
+      match g.tc.all_imported_pkgs.get(g.mono_pkg) {
+        Some(_) => ()
+        None =>
+          match g.tc.imported_pkgs.get(g.mono_pkg) {
+            Some(ipkg) =>
+              if !ipkg.tc.from_stub && ipkg.tc.pkg_root.length() > 0 {
+                match qbe_strip_pkg_root(sp.file, ipkg.tc.pkg_root, ipkg.tc.pkg_cwd) {
+                  Some((rlen, rel)) =>
+                    if rlen > best_root_len {
+                      best_root_len = rlen
+                      best_path = qbe_format_pkg_rel(ipkg.name, rel)
+                    }
+                  None => ()
+                }
+              }
             None => ()
           }
-        }
-      None => ()
+      }
+    }
+    if best_root_len >= 0 {
+      g.resolved_loc_files.set(sp.file, best_path)
+      return (best_path, sp.line)
     }
   }
   (qbe_sanitize_source_path(g, sp.file), sp.line)
 }
 
 ///|
-fn qbe_panic_loc(g : QbeGen, sp : Span) -> (Int64, Int) {
-  let (file, line) = qbe_resolve_loc(g, sp)
+fn qbe_panic_loc(g : QbeGen, sp : Span, what : String) -> (Int64, Int) {
+  let (file, line) = qbe_resolve_loc(g, sp, what)
   (qbe_intern_cstring(g, file), line)
 }
 
@@ -11959,6 +12099,21 @@ fn qbe_emit_map_new(g : QbeGen, kty : Ty, vty : Ty) -> QbeVal {
 }
 
 ///|
+/// True when integer literal `d` is provably safe for `#verify` `op` across
+/// every integer width (`Byte`/`Int8`/`Int`/`UInt`/`Int64`/`UInt64`), so
+/// `qbe_emit_verify_arith_check` always skips emitting a runtime panic and
+/// `.pionstub` emission need not mark the operator with `/*@loc*/`.
+fn verify_arith_const_always_safe(op : String, d : Int64) -> Bool {
+  if op == "<<" || op == ">>" {
+    d >= 0L && d < 8L
+  } else if op == "/" || op == "%" {
+    d > 0L && d < 128L
+  } else {
+    false
+  }
+}
+
+///|
 /// `#verify` runtime checks before `lhs op rhs` on integers: division by zero,
 /// `MIN / -1` (signed), and shift amounts outside `[0, bits)`.
 fn qbe_emit_verify_arith_check(
@@ -11985,6 +12140,10 @@ fn qbe_emit_verify_arith_check(
   if !is_int {
     return
   }
+  match rhs_const {
+    Some(d) => if verify_arith_const_always_safe(op, d) { return }
+    None => ()
+  }
   let signed = match ty {
     TInt | TInt64 | TInt8 => true
     _ => false
@@ -12006,7 +12165,7 @@ fn qbe_emit_verify_arith_check(
       Some(sh) => if sh >= 0L && sh < limit { return }
       None => ()
     }
-    let (file_id, p_line) = qbe_panic_loc(g, sp)
+    let (file_id, p_line) = qbe_panic_loc(g, sp, "#verify shift check")
     let bits = if is_b { "8" } else if is_w { "32" } else { "64" }
     let bad = qbe_tmp(g)
     let l_bad = qbe_lbl(g, "vsh_bad")
@@ -12063,7 +12222,7 @@ fn qbe_emit_verify_arith_check(
         }
       }
   }
-  let (file_id, p_line) = qbe_panic_loc(g, sp)
+  let (file_id, p_line) = qbe_panic_loc(g, sp, "#verify division check")
   let lr = qbe_coerce_val(g, lv, ty)
   let z = qbe_tmp(g)
   let l_zero = qbe_lbl(g, "vdiv_zero")
@@ -20209,7 +20368,7 @@ fn qbe_record_sym_span(
     return
   }
   if g.mono_pkg.length() > 0 {
-    let (rfile, rline) = qbe_resolve_loc(g, sp)
+    let (rfile, rline) = qbe_resolve_loc(g, sp, "profiled function")
     qbe_record_sym(g, raw_sym, pretty, kind, rfile, rline)
   } else {
     qbe_record_sym(g, raw_sym, pretty, kind, sp.file, sp.line)
@@ -20222,7 +20381,7 @@ fn qbe_prof_set_span(g : QbeGen, sp : Span) -> Unit {
     return
   }
   if g.mono_pkg.length() > 0 {
-    let (rfile, rline) = qbe_resolve_loc(g, sp)
+    let (rfile, rline) = qbe_resolve_loc(g, sp, "profile sample site")
     g.cur_prof_file = rfile
     g.cur_prof_line = rline
   } else {

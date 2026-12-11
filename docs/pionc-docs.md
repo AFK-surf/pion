@@ -201,6 +201,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### E_IMPORT_CYCLE | - | §6 | Cyclic package dependency; split out the shared code
 ### E_UNKNOWN_PACKAGE | - | §6 | Package not declared in `pion.toml` (`pionc add`)
 ### E_INTERNAL_STUB | - | §6 | `.pionstub` round-trip failure under `PION_STRICT_STUB=1` (compiler bug)
+### E_INTERNAL_STUB_LOC | - | §6 | Code generation needs the source position of an upstream `.pionstub` node the stub does not mark with `/*@loc*/` (compiler bug)
 ### E_EMBED_ARG | - | §3.3 | Compile-time builtin needs a string literal argument (no argument for `pkg_version()`), or a define key `[A-Za-z_][A-Za-z0-9_]*`
 ### E_EMBED_CONTEXT | - | §3.3 | Compile-time builtin anywhere but as the whole initializer of a top-level `let`; declare `let NAME : T = include_str("...")` and use `NAME`
 ### E_EMBED_ESCAPE | - | §3.3 | Embedded path is absolute or leaves the package root (`..`, symbolic link); keep the file inside the package

@@ -7,8 +7,8 @@
 #   C  a different compiler (pion_cli_link_id changed): every front key misses.
 #   Q  a different QBE source id: native package/unit keys miss; check and
 #      Wasm32 (no QBE) hit.
-#   R  a different libpionrt.a only: front keys hit; executables, test binaries
-#      and their testmeta miss.
+#   R  a different libpionrt.a only: front keys (testmeta included) hit;
+#      executables and test binaries relink.
 #   12 the same sources really relinked with another linker option (other bytes,
 #      other build-id): front equal, host differs; a workspace with a git
 #      dependency and tests hits every front key, executables and test binaries
@@ -240,8 +240,11 @@ if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/de
   never GL '\[cas\] pkg=.* MISS'
   never GL '\[cas-check\].* MISS'
   need GL '\[cas\] bin=gapp MISS'
-  need GL '\[cas\] testmeta=.* MISS'
-  echo "(12) same sources relinked with another --build-id: pionc bytes and host differ, front equal; git dependency, package and test keys HIT, executables and test binaries relink -> OK"
+  # `testmeta` is keyed by `front` (it names the test object): it HITs, and the
+  # test binary (keyed by `host`) relinks from the reused test object.
+  need GL '\[cas\] testmeta=gapp HIT okey='
+  need GL '\[cas\] test=gapp MISS bin=.* obj=HIT'
+  echo "(12) same sources relinked with another --build-id: pionc bytes and host differ, front equal; git dependency, package and testmeta keys HIT, executables and test binaries relink -> OK"
   # (13) A module `wasm-opt` shaped is a host tool's product: another pionc image never
   # reuses it, even with the same optimizer path and version; pionc's own raw module does.
   mkdir -p "$T/wopt"
@@ -303,9 +306,11 @@ never R '\[cas\] pkg=.* MISS'
 need R '\[cas-check\] pkg=app HIT'
 need R '\[cas-wasm\] pkg=app HIT'
 need R '\[cas\] bin=app MISS'
-need R '\[cas\] testmeta=.* MISS'
+need R '\[cas\] testmeta=.* HIT okey='
+never R '\[cas\] testmeta=.* MISS'
+need R '\[cas\] test=.* MISS bin=.* obj=HIT'
 units R hit
-echo "(4) another libpionrt.a only: front keys HIT, executables / test binaries MISS -> OK"
+echo "(4) another libpionrt.a only: front keys and testmeta HIT, executables / test binaries relink -> OK"
 
 # (6) `PION_QBE` as a bare name resolves in PATH once: the fingerprint reads the
 # same file every `qbe` run uses.
@@ -348,8 +353,8 @@ else
 fi
 chmod 644 "$T/p3/qbe"
 
-# (8) Only libpionrt_simd.a changes (a fake i8 dot product): front keys HIT, executables,
-# test binaries and testmeta MISS, and the test sees the new archive.
+# (8) Only libpionrt_simd.a changes (a fake i8 dot product): front keys and testmeta HIT,
+# executables and test binaries relink, and the test sees the new archive.
 mkdir -p "$WS/simdt/src" "$T/fake"
 cat > "$WS/simdt/pion.toml" <<'TOML'
 [package]
@@ -402,10 +407,10 @@ grep -q '"failed":0' "$TMP_DIR/out_S1/test.json" || fail "S1: test result $(cat 
 simd S2 "$T/fake/libpionrt.a" > /dev/null
 never S2 '\[cas\] pkg=.* MISS'
 need S2 '\[cas\] bin=app MISS'
-need S2 '\[cas\] testmeta=simdt MISS'
+need S2 '\[cas\] testmeta=simdt HIT okey='
 never S2 '\[cas\] test=simdt HIT'
 grep -q '"failed":1' "$TMP_DIR/out_S2/test.json" || fail "S2: the test did not run against the new libpionrt_simd.a: $(cat "$TMP_DIR/out_S2/test.json")"
-echo "(8) only libpionrt_simd.a changes: front HIT, executables / test binary / testmeta MISS, test sees it -> OK"
+echo "(8) only libpionrt_simd.a changes: front and testmeta HIT, executables / test binary relink, test sees it -> OK"
 
 # (10) Host-toolchain entries key on the compiler's real identity, not its name:
 # the same `cc` in PATH answering two different `--version`s (a C source object,
