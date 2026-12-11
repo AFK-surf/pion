@@ -44,6 +44,7 @@ sh scripts/test-lean.sh <pionc>                   # Lean 4 extraction gate: extr
 sh scripts/bench.sh                               # cross-language execution speed: classic kernels + startup, 6 languages (checksums must match)
 sh scripts/bench-http-service.sh                  # one HTTP service in Pion / Rust / Go under the same load
 PKGS=<pion-packages> sh scripts/bench-packages.sh # Pion libraries against the native Rust / C / Go ones (same input, same output)
+python3 benchmarks/ci_loop/loop.py a --pkgs <pion-packages> --work <dir> --out a.json  # build and test loop: pionc test against cargo test / go test
 sh scripts/bench-v2-compile.sh                    # cross-language cold/incremental/multi-worktree build speed
 sh scripts/bench-v2-exec.sh [--quick]             # short-process workloads: peak RSS and binary sizes (not a speed ranking)
 sh benchmarks/agent_eval/run.sh                   # agent-in-the-loop eval vs MoonBit / Rust / Go
