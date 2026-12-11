@@ -10,6 +10,35 @@ Objective, checksum-verified, one-command reproducible benchmarks comparing **`P
 
 ---
 
+## In short
+
+How fast is the code Pion compiles, measured on 2026-12-10 with compiler `main@558855c`. Everything below this section is the detail behind these lines, including where Pion is slower.
+
+- **Against C, Pion is in the same class, not at the same speed.** On seven classic kernels with identical output, Pion takes 0.97× to 1.42× of C's time on an older server processor and 0.80× to 1.22× on a current desktop one (below 1.00× Pion is faster):
+
+<!-- bench-table:classic-vs-c -->
+| Benchmark | C ms (Xeon 2.2 GHz, clang 18) | Pion ms | Pion / C | C ms (Ryzen 7 7700, clang 19) | Pion ms | Pion / C |
+|---|---:|---:|---:|---:|---:|---:|
+| `nbody` | 429.66 | 610.22 | 1.42× | 198.92 | 242.13 | 1.22× |
+| `binarytrees` | 415.50 | 402.52 | **0.97×** | 152.69 | 122.18 | **0.80×** |
+| `spectralnorm` | 227.10 | 261.32 | 1.15× | 139.92 | 140.33 | 1.00× |
+| `fannkuchredux` | 260.14 | 344.21 | 1.32× | 149.88 | 136.69 | **0.91×** |
+| `mandelbrot_1t` | 1,710.13 | 1,911.84 | 1.12× | 672.68 | 655.11 | **0.97×** |
+| `mandelbrot_4t` | 649.27 | 707.39 | 1.09× | 298.57 | 288.99 | **0.97×** |
+| `hashmap_str` | 632.20 | 699.06 | 1.11× | 333.82 | 359.59 | 1.08× |
+| `hello_startup` | 0.72 | 0.75 | 1.04× | 0.37 | 0.41 | 1.11× |
+<!-- /bench-table -->
+
+- **A Pion program starts and exits in 0.75 ms**, like C (0.72 ms); Go takes 1.24 ms. There is no garbage collector: memory is reference-counted and freed as it goes.
+- **Libraries written in Pion are in the same class as the native ones people already use.** Of the 11 packages measured against Rust, C and Go implementations, 9 have like-for-like comparisons (both sides do the same work and print the same output); in the 22 of those comparisons whose runs last at least 100 ms Pion is faster in 14, within 5% in 3 and slower in 5: from 0.14× of the other's time (full-text search against SQLite FTS5, an in-memory index against a database engine's) to 1.80× (TeX math against Rust `math-core`) ([table](#4-libraries-against-native-implementations-sh-scriptsbench-packagessh)).
+- **Where Pion is slower.** `nbody` (1.42× of C's time) and `fannkuchredux` (1.32×) on the older processor; formatting and parsing floating-point JSON (21.6× slower than `serde_json`); image decoding against C with hand-written SIMD (libwebp is 2.1–4.1× faster); `texmath` (1.8× of `math-core`'s time), GIF stills (1.37× of Go's), Markdown to HTML (1.08× of `pulldown-cmark`'s). The compiler does no automatic SIMD vectorization.
+- **Where Pion is faster.** The allocation-heavy `binarytrees` on both processors, SQL parsing (0.28× of `sqlparser`'s time, 0.40× when `sqlparser` is given mimalloc), Unicode segmentation (0.25–0.53×), JSON5 (0.69–0.87×), HTML sanitizing (0.70×), and building itself: [compile times](../README.md#core-benchmarks) are in the root README.
+- **Small and light.** The HTTP server example is a 142 KB binary that serves 329,171 requests/s in 3.0 MB of memory. The same service in Rust is faster (347,738 requests/s) with a 1.12 MB binary and 16.6 MB of memory; in Go, 155,547 requests/s, 6.43 MB and 41.3 MB.
+
+How the numbers are produced, and the rules a new one has to follow, are under [Rules for a published number](#rules-for-a-published-number); the raw results are in [`results/`](results).
+
+---
+
 ## Execution Speed (2026-12-10, compiler `main@558855c`)
 
 Measured on an idle 12-vCPU cloud VM: **Intel Xeon 2.20 GHz, Linux 6.6 x86_64**, nothing else running (1-min load 1.3–1.5 outside the benchmark's own threads).
