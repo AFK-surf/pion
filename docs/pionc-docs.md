@@ -185,8 +185,6 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 
 ## errors — Diagnostic codes (examples: docs/diagnostics.md)
 
-### E_ARITY | - | §3.3 | Wrong argument count for a built-in method
-### E_ARITY_MISMATCH | - | §3.3 | Wrong argument count; built-in constructors take one positional argument
 ### E_AMBIGUOUS_INTO | - | §3.4 | Several `#into` converters match; remove one
 ### E_INVALID_INTO | - | §3.4 | `#into` must be `Target::from_x(v : Src)` or `Src::to_x(self : Src)` on a local type
 ### E_BENCH_LOOP_CONTEXT | - | §3.2 | `bench_loop` must be a direct statement of a `bench`

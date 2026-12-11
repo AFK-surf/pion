@@ -1037,3 +1037,108 @@ test "query_types: integer to_string(radix=) records builtin call target" {
     None => debug_assert(false, "missing n.to_string() call")
   }
 }
+
+///|
+test "query_types: builtin method arity follows dispatch, including optional arguments" {
+  let src =
+    #|trait SizedText {
+    #|  fn length(self : Self, width : Int) -> Int
+    #|}
+    #|impl SizedText for Int {
+    #|  fn length(self : Int, width : Int) -> Int { self + width }
+    #|}
+    #|fn demo(xs : Array[Int], m : Map[String, Int], s : String, n : Int, mu : Mutex[Int], a : FixedArray[Int], b : FixedArray[Int]) -> Unit {
+    #|  xs.push(s.length())
+    #|  let sb = StringBuilder::new()
+    #|  sb.write_substring(s, 0, s.length())
+    #|  let _ = s.view(0, s.length())
+    #|  m.set(s, n)
+    #|  let _ = m.get(s)
+    #|  let _ = s.trim()
+    #|  let _ = s.trim(chars=s)
+    #|  let _ = s.as_view().trim(s)
+    #|  let _ = n.to_string()
+    #|  let _ = n.to_string(radix=16)
+    #|  let _ = n.length(2)
+    #|  let _ = mu.lock()
+    #|  mu.unlock()
+    #|  let _ = mu.lock()
+    #|  mu.unlock(n)
+    #|  a.blit_to(b, len=0)
+    #|  a.blit_to(b, 0, 0, 0)
+    #|}
+  let plain = check_source_files("app", ["test.pion"], [src])
+  assert_true(plain.diagnostics.length() == 0, check_result_to_json(plain.diagnostics))
+  let (cr, col, _) = qt_test_run(src)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let expect = fn(call : String, kind : String, tys : Array[String]) -> Unit {
+    match qt_test_find_call(col, src, call) {
+      None => assert_true(false, "missing call " + call)
+      Some(c) => {
+        assert_eq(c.rec.kind, kind)
+        let actual : Array[String] = []
+        for t in c.rec.param_tys {
+          actual.push(ty_to_string(t))
+        }
+        assert_eq(actual, tys)
+      }
+    }
+  }
+  expect("xs.push(s.length())", "builtin", ["Int"])
+  expect("s.length()", "builtin", [])
+  expect("sb.write_substring(s, 0, s.length())", "builtin", ["String", "Int", "Int"])
+  expect("s.view(0, s.length())", "builtin", ["Int", "Int"])
+  expect("m.set(s, n)", "builtin", ["String", "Int"])
+  expect("m.get(s)", "builtin", ["String"])
+  expect("s.trim()", "builtin", [])
+  expect("s.trim(chars=s)", "builtin", ["String"])
+  expect("s.as_view().trim(s)", "builtin", ["String"])
+  expect("n.to_string()", "builtin", [])
+  expect("n.to_string(radix=16)", "builtin", ["Int"])
+  expect("n.length(2)", "trait_method", ["Int"])
+  expect("mu.unlock()", "builtin", [])
+  expect("mu.unlock(n)", "builtin", ["Int"])
+  expect("a.blit_to(b, len=0)", "builtin", ["FixedArray[Int]", "Int", "Int", "Int"])
+  expect("a.blit_to(b, 0, 0, 0)", "builtin", ["FixedArray[Int]", "Int", "Int", "Int"])
+}
+
+///|
+test "builtin method arity: signature count, recovery spans and no speculative edit" {
+  let tc = check_source_files_full("methods", ["methods.pion"], ["fn id(v : Int) -> Int { v }"]).tc
+  let env = env_new(TUnit, [])
+  let sp = span_new("methods.pion", 4, 6)
+  let obj = EIdent("receiver", span_new("methods.pion", 4, 1))
+  let child = span_new("methods.pion", 4, 18)
+  let missing = EIdent("unbound_arg", child)
+  let params : Array[Ty] = []
+  let _ = check_method_call(tc, env, TMap(TString, TInt), "set", [missing], None, sp, obj, Some(params))
+  assert_eq(params.length(), 2)
+  assert_eq(ty_to_string(params[0]), "String")
+  assert_eq(ty_to_string(params[1]), "Int")
+  let ds = tc.diagnostics
+  assert_true(ds.length() == 2, check_result_to_json(ds))
+  assert_eq(ds[0].code, "E_ARITY_MISMATCH")
+  assert_eq(ds[0].line, sp.line)
+  assert_eq(ds[0].col, sp.col)
+  assert_true(ds[0].fixit.contains(".set(key, value)"), ds[0].fixit)
+  assert_eq(ds[0].edits.length(), 0)
+  assert_eq(ds[1].col, child.col)
+  assert_true(ds[1].message.contains("unbound_arg"), ds[1].message)
+  ds.clear()
+  let extra = ENamedArg("label", false, missing, child)
+  let _ = check_method_call(tc, env, TArray(TInt), "push", [EInt("1", sp), extra], None, sp, obj, None)
+  assert_true(ds.length() == 2, check_result_to_json(ds))
+  assert_eq(ds[0].code, "E_ARITY_MISMATCH")
+  assert_true(ds[0].fixit.contains(".push(value)"), ds[0].fixit)
+  assert_eq(ds[1].col, child.col)
+  assert_true(ds[1].message.contains("unbound_arg"), ds[1].message)
+  ds.clear()
+  params.clear()
+  let _ = check_method_call(tc, env, TAtomicInt, "load", [extra], None, sp, obj, Some(params))
+  assert_eq(params.length(), 0)
+  assert_true(ds.length() == 2, check_result_to_json(ds))
+  assert_eq(ds[0].col, child.col)
+  assert_eq(ds[1].code, "E_ARITY_MISMATCH")
+  assert_eq(ds[1].col, sp.col)
+  assert_true(ds[1].fixit.contains(".load()"), ds[1].fixit)
+}

@@ -258,8 +258,8 @@ for want in '"line":2,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
   '"line":4,"col":28,"code":"E_TYPE_MISMATCH"' \
   '"line":5,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
   '"line":6,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
-  '"line":7,"col":[0-9]*,"code":"E_TYPE_MISMATCH"' \
-  '"line":8,"col":[0-9]*,"code":"E_TYPE_MISMATCH"'; do
+  '"line":7,"col":13,"code":"E_ARITY_MISMATCH"' \
+  '"line":8,"col":5,"code":"E_ARITY_MISMATCH"'; do
   printf '%s' "$OUT" | grep -Eq "$want" || { echo "FAIL: missing diagnostic /$want/: $OUT" >&2; exit 1; }
 done
 

@@ -24,6 +24,34 @@ pub fn add(a : Int, b : Int) -> Int {
 }
 ```
 
+### E_ARITY_MISMATCH
+
+The number of arguments or type arguments does not match the declaration.
+
+Built-in constructors follow `SPEC.md`: some take no argument (`Array::new()`, `Map::new()`, `StringBuilder::new()`), some take one optional argument (`Bytes::new([len])`, `Channel::new([cap])`), and some require one (`Mutex::new(v)`, `AtomicInt::new(v)`, `Array::with_capacity(cap)`).
+A built-in generic type takes its declared number of type arguments, such as one for `Array[T]` and two for `Map[K, V]`.
+
+For a built-in method, count only the arguments inside the parentheses. Supply missing values in the declared order. If an argument is extra, decide which expression belongs in the call and preserve any required side effects in a separate statement. The compiler cannot infer that intent and supplies no automatic edit.
+
+- Use `xs.length()`, `xs.pop()`, `xs.clear()` or `xs.sort()` with no argument. To remove a particular element by index use `xs.remove(i)`.
+- Use `xs.push(value)` for one element, `xs.extend(other)` for an array, `xs.swap(i, j)` for two indices and `fixed.fill(value)` for a fixed array.
+- Use `m.set(key, value)` to store a value, and `m.get(key)`, `m.contains(key)` or `m.remove(key)` for a single key.
+- Supply both bounds to `s.slice(start, end)`, `s.view(start, end)` and `v.subview(start, end)`. To view the whole string or byte buffer use `.as_view()`. Use `s.trim()` or `s.trim(chars=chars)` for trimming.
+- Pass one value to a builder's `write_string`, `write_char`, `write_byte`, `write_bytes` or `write_builder`. Use `sb.write_substring(s, start, end)` for a range.
+- Use `n.to_string()` for decimal or `n.to_string(radix=16)` for hexadecimal. Use `m.unlock()` to release a mutex or `m.unlock(value)` to store and release. For an atomic integer use `a.load()`, `a.store(value)` or `a.fetch_add(delta)`.
+
+```pion before
+pub fn first(s : String) -> Int {
+  s.index_of()
+}
+```
+
+```pion after
+pub fn first(s : String) -> Int {
+  s.index_of(",")
+}
+```
+
 ### E_NON_EXHAUSTIVE
 
 A `match` expression does not cover every variant of an `enum` or `Option`/`Result`. Add the missing arms or a wildcard `_ => ...` arm.
@@ -947,6 +975,22 @@ pub fn main() -> Int {
   A
 }
 ```
+
+### E_PARSE: nesting budget
+
+The parser would recurse deeper than 256 units in one file (`SPEC.md` §3.3).
+Call arguments, collection and struct literal elements, prefix operators (`-`, `!`, `move`, `&`), blocks, JSX elements, type arguments and sub-patterns each open one unit while they are being parsed.
+The parser reads chains in a loop, so the length of `a + b + ...`, `1 + (1 + (...))`, `a |> f |> ...`, `a.f().g()...` or `if .. else if ..` needs no extra budget.
+The diagnostic points at the token that would open unit 257 and carries no edit, since where to cut is a choice.
+Parsing of that file stops there, and the file publishes no declaration and reports nothing after this diagnostic.
+The other files of the package report as usual, so a use of something the file declares shows up there as unresolved until this is fixed.
+
+Fix it by naming the inner part, case by case:
+
+- A deeply nested call or literal (`f(g(h(...)))`, `[[[...]]]`): bind the innermost levels to `let` locals and pass the locals.
+- Deeply nested blocks or closures: move the inner part into a helper function.
+- A deeply nested type or pattern: name the inner type with a `struct` or `enum`, or match in two steps.
+- Generated code: have the generator emit `let` temporaries every few levels.
 
 ---
 
