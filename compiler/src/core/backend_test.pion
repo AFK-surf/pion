@@ -15906,6 +15906,120 @@ test "wasm32 wave P3: --wasm-trap-panic, --wasm-plugin, and #wasm_import" {
 }
 
 ///|
+test "extern C link name is an unquoted QBE symbol: imports, exports, defaults and wasm_import" {
+  // Valid unquoted QBE link symbols (`[A-Za-z._][A-Za-z0-9_.$]*`) parse cleanly:
+  // explicit and defaulted, import and export, leading `.`, trailing digits and `$`,
+  // with and without `#wasm_import` (whose module and field names stay free-form).
+  let ok_src =
+    #|extern "C" fn imp_default(x : Int) -> Int
+    #|extern "C" fn imp_explicit(x : Int) -> Int = "c_imp.v2$x"
+    #|extern "C" fn imp_dot_start(x : Int) -> Int = ".L_sym0$1"
+    #|pub extern "C" fn exp_default(n : Int) -> Int { n }
+    #|pub extern "C" fn exp_explicit(n : Int) -> Int = "exp_c" { n }
+    #|#wasm_import("host-mod", "0log-i32$v1")
+    #|extern "C" fn wi_explicit(x : Int) -> Unit = "c_log_i32"
+    #|#wasm_import("env")
+    #|extern "C" fn wi_default(a : Int) -> Int
+  let okr = parse_source("ok_csym.pion", ok_src)
+  assert_true(okr.diagnostics.length() == 0, check_result_to_json(okr.diagnostics))
+  match okr.file.decls[0] {
+    DExternFn(d) => assert_eq(d.c_symbol, "imp_default")
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[1] {
+    DExternFn(d) => assert_eq(d.c_symbol, "c_imp.v2$x")
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[2] {
+    DExternFn(d) => assert_eq(d.c_symbol, ".L_sym0$1")
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[3] {
+    DExternFn(d) => assert_eq(d.c_symbol, "exp_default")
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[4] {
+    DExternFn(d) => assert_eq(d.c_symbol, "exp_c")
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[5] {
+    DExternFn(d) => {
+      assert_eq(d.c_symbol, "c_log_i32")
+      assert_eq(d.wasm_import_mod, "host-mod")
+      assert_eq(d.wasm_import_name, "0log-i32$v1")
+    }
+    _ => abort("expected extern decl")
+  }
+  match okr.file.decls[6] {
+    DExternFn(d) => {
+      assert_eq(d.c_symbol, "wi_default")
+      assert_eq(d.wasm_import_mod, "env")
+      assert_eq(d.wasm_import_name, "")
+    }
+    _ => abort("expected extern decl")
+  }
+
+  // Invalid explicit link names fail at declaration time with one E_PARSE at
+  // the string literal, for imports, exports and `#wasm_import` alike, and the
+  // diagnostic never echoes the offending input.
+  // kind: 0 = empty, 1 = bad start char (digit or `$`), 2 = bad body char
+  let bad = [
+    ("extern \"C\" fn f() -> Unit = \"a-b\"\n", 1, 29, 2),
+    ("extern \"C\" fn f() -> Unit = \"\"\n", 1, 29, 0),
+    ("extern \"C\" fn f() -> Unit = \"0abc\"\n", 1, 29, 1),
+    ("extern \"C\" fn f() -> Unit = \"$abc\"\n", 1, 29, 1),
+    ("pub extern \"C\" fn g() -> Int = \"a-b\" { 1 }\n", 1, 32, 2),
+    ("pub extern \"C\" fn g() -> Int = \"\" { 1 }\n", 1, 32, 0),
+    ("pub extern \"C\" fn g() -> Int = \"9exp\" { 1 }\n", 1, 32, 1),
+    ("pub extern \"C\" fn g() -> Int = \"$exp\" { 1 }\n", 1, 32, 1),
+    ("#wasm_import(\"acme\", \"size\")\nextern \"C\" fn h() -> Int = \"host-size\"\n", 2, 28, 2),
+    ("#wasm_import(\"acme\")\nextern \"C\" fn h() -> Int = \"\"\n", 2, 28, 0),
+    ("#wasm_import(\"acme\", \"0-fn\")\nextern \"C\" fn h() -> Int = \"0fn\"\n", 2, 28, 1),
+    ("#wasm_import(\"acme\", \"$fn\")\nextern \"C\" fn h() -> Int = \"$fn\"\n", 2, 28, 1),
+  ]
+  for bc in bad {
+    let (src, line, col, kind) = bc
+    let pr = parse_source("bad_csym.pion", src)
+    let js = check_result_to_json(pr.diagnostics)
+    assert_true(pr.diagnostics.length() == 1, src + js)
+    let d = pr.diagnostics[0]
+    assert_eq(d.code, "E_PARSE")
+    assert_eq(d.line, line)
+    assert_eq(d.col, col)
+    assert_true(str_contains(d.message, "link name must be a non-empty unquoted QBE link symbol"), js)
+    assert_eq(d.expected, "unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`)")
+    let want_found = if kind == 0 {
+      "empty string"
+    } else if kind == 1 {
+      "string starting outside `[A-Za-z._]`"
+    } else {
+      "string with characters outside `[A-Za-z0-9_.$]`"
+    }
+    assert_eq(d.found, want_found)
+    assert_true(d.fixit.length() > 0, js)
+    assert_true(!str_contains(d.fixit, "replace `-` with `_`"), js)
+    assert_true(
+      !str_contains(js, "a-b") &&
+      !str_contains(js, "host-size") &&
+      !str_contains(js, "0abc") &&
+      !str_contains(js, "$abc") &&
+      !str_contains(js, "9exp") &&
+      !str_contains(js, "$exp") &&
+      !str_contains(js, "0fn") &&
+      !str_contains(js, "$fn"),
+      js,
+    )
+  }
+
+  // Missing function name is reported once by identifier parsing, not duplicated
+  // by the link-name check.
+  let miss = parse_source("miss_csym.pion", "extern \"C\" fn () -> Unit\n")
+  let miss_js = check_result_to_json(miss.diagnostics)
+  assert_true(miss.diagnostics.length() > 0, miss_js)
+  assert_true(!str_contains(miss_js, "link name must be a non-empty unquoted QBE link symbol"), miss_js)
+}
+
+///|
 test "p141_wide_3tp_drop_ops_and_prof_mask_demangle" {
   // Wide (>= 63-slot) generic structs with 3 or 6 type parameters (trailing slot 63)
   // must emit O(N) trailing %tp_* bitmask packing + a single `$pion_ops_wide_*`

@@ -1721,6 +1721,8 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
 - `void*   pion_sha256_hex(void *s);` (pure SHA-256 hex digest for CAS cache keys!)
 
 **FFI raw pointers, C callbacks, C variadic calls & zero-copy helpers (no `World`; compiler builtins → direct/inline QBE IR):**
+- `extern "C" fn` link names: every `extern "C" fn` declaration (imported or exported, explicit `= "c_sym"` or defaulted to `name`) must use a non-empty unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) as its link name (`E_PARSE` at declaration time otherwise).
+  `#wasm_import("mod", "name")` module and field names remain free-form non-empty valid UTF-8 strings.
 - `extern "C" fn name(fixed_params..., ..., vararg_params...) -> Ret [= "c_sym"]`: native C variadic ABI support.
   At least one fixed parameter is required before `...` (duplicate or leading `...` is a syntax error);
   trailing typed vararg parameters stay statically type-checked at call sites (or 0 trailing parameters, e.g. `fn foo(a : Int, ...) -> Int`). Emits QBE variadic calls `call $c_sym(fixed..., ..., varargs...)` with C default argument promotions (`Int`/`Bool`/`Byte` as `w`, `Int64`/`Ptr` as `l`, `Double` as `d`), satisfying Apple Silicon ARM64 Darwin PCS (all variadic args passed on the stack) and Linux x86_64 SysV ABI (register allocation + `%al` XMM count).
@@ -1840,7 +1842,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - `pion_plugin_free(ptr: i32) -> ()`: no-op on `ptr == 0`; otherwise returns the buffer to the unified allocator.
   - Emits Section 8 (`start`, `__pion_wasm_start`) so `__pion_slab_ctl` and any packed static string table are self-initialized automatically at module instantiation time before any exported `extern "C" fn` or `pion_plugin_alloc` runs.
 - **`#wasm_import("mod")` / `#wasm_import("mod", "name")`**:
-  - Allowed only on non-bodied, non-variadic `extern "C" fn` declarations whose C/QBE link symbol is a valid identifier (`[A-Za-z0-9_.$]+`);
+  - Allowed only on non-bodied, non-variadic `extern "C" fn` declarations (whose link name follows the general `extern "C"` unquoted QBE link symbol rule `[A-Za-z._][A-Za-z0-9_.$]*`);
     specifies the exact non-empty valid UTF-8 Wasm Section 2 `(import "<mod>" "<name>" ...)` namespace and field name (defaulting `<name>` to the declaration's C symbol when omitted;
     arbitrary Wasm names such as hyphens go in `#wasm_import("mod", "name")`), persisted in `.pionsig` / `.pionstub` across packages, and checked for conflicting target or Wasm ABI signature bindings on the same C symbol (`E_WASM_IMPORT_CONFLICT`).
   - Explicit `#wasm_import` bindings take precedence over built-in `pion_rt` lowering, native float math lowering, Wave P2 pure-Wasm runtime templates, and `--wasm-trap-panic`, and work for both direct calls and address-taken `c_fn_ptr(...)` indirect calls.

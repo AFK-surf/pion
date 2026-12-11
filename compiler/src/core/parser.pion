@@ -1944,13 +1944,37 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
   } else {
     TyMissing(p_peek_span(p))
   }
+  // Defaulted link names come from `TIdent`, which the lexer guarantees is
+  // `[A-Za-z_][A-Za-z0-9_]*` (a subset of unquoted QBE link symbols
+  // `[A-Za-z._][A-Za-z0-9_.$]*`; missing names are already reported by
+  // `p_expect_ident`). Validate explicit `= "..."` link names here at
+  // declaration time.
   let mut c_symbol = name
-  let mut c_sym_span = start_span
   if p_match_kind_eq(p) {
     match p_peek_kind(p) {
       TStringLit => {
         c_symbol = p_peek_val(p)
-        c_sym_span = p_advance_span(p)
+        let c_sym_span = p_advance_span(p)
+        if !p_is_qbe_ident_str(c_symbol) {
+          p_err(
+            p,
+            c_sym_span,
+            "`extern \"C\"` link name must be a non-empty unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`)",
+            "unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`)",
+            if c_symbol.length() == 0 {
+              "empty string"
+            } else if !sd_is_alpha_start(c_symbol.code_unit_at(0)) {
+              "string starting outside `[A-Za-z._]`"
+            } else {
+              "string with characters outside `[A-Za-z0-9_.$]`"
+            },
+            if attrs.has_wasm_import {
+              "use an unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) for `= \"...\"` and put arbitrary Wasm names in `#wasm_import(\"mod\", \"name\")`"
+            } else {
+              "match the actual imported/exported link symbol using `[A-Za-z._][A-Za-z0-9_.$]*`, or expose a C wrapper with a valid symbol name"
+            },
+          )
+        }
       }
       _ => {
         let sym_tok = p_peek(p)
@@ -2003,29 +2027,6 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
       "...",
       "remove `...` from `#wasm_import` `extern \"C\" fn` declaration",
     )
-  }
-  if attrs.has_wasm_import && !has_body {
-    if !p_is_qbe_ident_str(c_symbol) {
-      p_err(
-        p,
-        c_sym_span,
-        "`#wasm_import` C symbol `" +
-        c_symbol +
-        "` must be a non-empty QBE/C identifier (`[A-Za-z0-9_.$]`)",
-        "QBE/C identifier (`[A-Za-z0-9_.$]+`)",
-        "`" + c_symbol + "`",
-        "use a valid C identifier for `= \"...\"` and put arbitrary Wasm names (e.g. hyphens) in `#wasm_import(\"mod\", \"name\")`",
-      )
-    } else if attrs.wasm_import_name.length() == 0 && !str_is_valid_utf8(c_symbol) {
-      p_err(
-        p,
-        c_sym_span,
-        "`#wasm_import` effective field name must be a non-empty valid UTF-8 string",
-        "non-empty valid UTF-8 string",
-        "`" + c_symbol + "`",
-        "provide a valid UTF-8 C symbol or explicit `#wasm_import(\"mod\", \"name\")`",
-      )
-    }
   }
   DExternFn(ExternFnDecl::{
     is_pub: is_pub,
@@ -4569,21 +4570,15 @@ fn p_parse_test_decl(p : Parser, start_span : Span, is_bench : Bool) -> Decl {
 }
 
 ///|
+/// Unquoted QBE link symbol (`vendor/qbe/parse.c`): `[A-Za-z._][A-Za-z0-9_.$]*`.
 fn p_is_qbe_ident_str(s : String) -> Bool {
   let n = s.length()
-  if n == 0 {
+  if n == 0 || !sd_is_alpha_start(s.code_unit_at(0)) {
     return false
   }
-  let mut i = 0
+  let mut i = 1
   while i < n {
-    let c = s.code_unit_at(i)
-    let ok = (c >= 65 && c <= 90) ||
-      (c >= 97 && c <= 122) ||
-      (c >= 48 && c <= 57) ||
-      c == 95 ||
-      c == 46 ||
-      c == 36
-    if !ok {
+    if !sd_is_ident_char(s.code_unit_at(i)) {
       return false
     }
     i = i + 1
