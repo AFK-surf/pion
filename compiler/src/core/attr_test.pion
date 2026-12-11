@@ -102,3 +102,119 @@ test "attrs: unknown derive names fail closed with E_DERIVE_UNKNOWN" {
   attr_expect("Eq on let", "#derive(Eq)\nlet A : Int = 1\n", "E_DERIVE_UNKNOWN", "only applies to a `struct` or `enum`")
   attr_expect("no provider", "#derive(Show)\nstruct S { x : Int }\n", "E_DERIVE_NO_PROVIDER", "`import \\\"fmt\\\"`")
 }
+
+///|
+/// The source `src` after applying every edit of its diagnostics, and a
+/// `name:applicability` list of the edited diagnostics (`-` for none).
+fn attr_fixed(src : String) -> (String, String) {
+  let ds = attr_diags(src)
+  let marks : Array[String] = []
+  for d in ds {
+    if d.code == "E_DERIVE_UNKNOWN" {
+      marks.push(if d.edits.length() > 0 { d.edits[0].applicability } else { "-" })
+    }
+  }
+  (apply_edits(src, "attr.pion", all_edits(ds)), marks.join(","))
+}
+
+///|
+test "attrs: an unknown derive name with one certain meaning carries its edit" {
+  let st = "struct S { x : Int }\n"
+  // A near miss of one derive name, or a habit name with one Pion meaning:
+  // `"maybe"`, a guess (and `Json` / `Show` may still need their provider).
+  assert_eq(attr_fixed("#derive(Eqq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(PartialEq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Jsn)\n" + st), ("#derive(Json)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#[derive(Display)]\n" + st), ("#[derive(Show)]\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Serialize)\n" + st), ("#derive(Json)\n" + st, "maybe"))
+  // Within edit distance 2 of `Eq` but meaning something else: never
+  // `"machine"`.
+  assert_eq(attr_fixed("#derive(Neq)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  assert_eq(attr_fixed("#derive(Lt)\n" + st), ("#derive(Eq)\n" + st, "maybe"))
+  attr_expect("near miss", "#derive(Neq)\n" + st, "E_DERIVE_UNKNOWN", "did you mean `Eq`? otherwise remove `Neq`")
+  // `PartialEq` -> `Eq` is not certain to compile where the old compiler
+  // ignored `PartialEq`: a field type without `Eq`, a hand-written `impl Eq`.
+  let no_eq = "struct T { x : Int }\n\n#derive(PartialEq)\nstruct S { t : T }\n"
+  let (no_eq_fixed, _) = attr_fixed(no_eq)
+  assert_true(str_contains(check_result_to_json(attr_diags(no_eq_fixed)), "non-Eq type `T`"), no_eq_fixed)
+  let by_hand = "#derive(PartialEq)\n" + st + "\nimpl Eq for S {\n  fn equal(self : S, o : S) -> Bool {\n    self.x == o.x\n  }\n}\n"
+  let (by_hand_fixed, _) = attr_fixed(by_hand)
+  assert_true(str_contains(check_result_to_json(attr_diags(by_hand_fixed)), "E_DUP_DEF"), by_hand_fixed)
+  // No likely meaning: no edit, the fix-it names the derives there are.
+  assert_eq(attr_fixed("#derive(Eq, Hash)\n" + st), ("#derive(Eq, Hash)\n" + st, "-"))
+  attr_expect("no meaning", "#derive(Ord)\n" + st, "E_DERIVE_UNKNOWN", "Pion derives only `Eq`, `Json` and `Show`")
+  // The fixed sources check clean.
+  for src in ["#derive(Eqq)\n", "#derive(PartialEq)\n", "#[derive(Eqq)]\n"] {
+    let (fixed, _) = attr_fixed(src + st)
+    attr_ok("fixed " + src, fixed)
+  }
+}
+
+///|
+/// A name that adds nothing (`Clone` / `Copy` / `Debug`), or one meaning a
+/// derive the list already has, is reported with a fix-it saying to remove
+/// it and no edit: a removal glues the tokens around it in some layouts
+/// (`true#derive(Clone)pub struct` -> `truepub struct`).
+test "attrs: a derive name to remove carries a fix-it and no edit" {
+  let st = "struct S { x : Int }\n"
+  for c in [
+    ("#derive(Clone)\n" + st, "remove `Clone`: Pion copies and shares values itself"),
+    ("#[derive(Copy)]\n" + st, "remove `Copy`: Pion copies and shares values itself"),
+    ("#derive(Clone, Copy)\n" + st, "remove `Copy`"),
+    ("#derive(Eq, Clone)\n" + st, "remove `Clone`"),
+    ("#derive(Hash, Clone)\n" + st, "remove `Clone`"),
+    ("#[derive(Debug)]\n" + st, "nothing reads it unless you format this type; to format it, write `Show`"),
+    ("#derive(Eq, Debug)\n" + st, "remove `Debug`"),
+    ("#derive(Eq, PartialEq)\n" + st, "remove `PartialEq`: it means `Eq`, which this `#derive(...)` already has"),
+    ("#derive(Copy) " + st, "remove `Copy`"),
+    ("let a : Bool = true#derive(Clone)pub struct S { x : Int }\n", "remove `Clone`"),
+  ] {
+    let (src, hint) = c
+    let js = check_result_to_json(attr_diags(src))
+    assert_true(str_contains(js, "E_DERIVE_UNKNOWN") && str_contains(js, hint), src + ": " + js)
+    assert_true(!str_contains(js, "\"edits\""), src + " has an edit: " + js)
+  }
+  // Beside a name with a likely meaning, only that name's `"maybe"` rename.
+  assert_eq(attr_fixed("#derive(PartialEq, Eqq)\n" + st), ("#derive(Eq, Eqq)\n" + st, "maybe,-"))
+  // (`Show` with no provider here: that diagnostic's edit imports `fmt`.)
+  assert_eq(attr_fixed("#derive(Eq, Clone, Show)\n" + st), ("import \"fmt\"\n\n#derive(Eq, Clone, Show)\n" + st, "-"))
+}
+
+///|
+/// A rename edit of an unknown derive name is given only for the canonical
+/// one-line form of the attribute; any other layout (across lines, with a
+/// comment, unclosed, recovered from) keeps the diagnostic with no edit.
+/// Applied, a source is unchanged or checks clean, never broken.
+test "attrs: a derive edit is exact or absent, whatever the layout" {
+  let st = "struct S { x : Int }\n"
+  let fn_answer = "pub fn answer() -> Int { 42 }\n"
+  for c in [
+    // The canonical form: the name, in place.
+    ("#[derive(Eqq)  ]\n" + st, "#[derive(Eq)  ]\n" + st),
+    ("#[derive(Eqq)] " + st, "#[derive(Eq)] " + st),
+    ("#derive(Eqq) // keep\n" + st, "#derive(Eq) // keep\n" + st),
+    ("  #derive(Eqq,)\n" + st, "  #derive(Eq,)\n" + st),
+    ("#derive(Eqq)\r\nstruct S { x : Int }\r\n", "#derive(Eq)\r\nstruct S { x : Int }\r\n"),
+    // Not canonical: no edit, the source stays.
+    ("#[derive(Eqq)\n]\n" + st, "#[derive(Eqq)\n]\n" + st),
+    ("#derive(Hash,\n  Eqq)\n" + st, "#derive(Hash,\n  Eqq)\n" + st),
+    ("#derive(Eqq, // why\n Hash)\n" + st, "#derive(Eqq, // why\n Hash)\n" + st),
+    // A missing `]`: recovery reads up to the next `]`, lines below.
+    ("#[derive(Eqq)\n" + fn_answer + "#[derive(Eq)]\npub " + st, "#[derive(Eqq)\n" + fn_answer + "#[derive(Eq)]\npub " + st),
+    ("#[derive(Clone)\n" + fn_answer + "#[derive(Eq)]\npub " + st, "#[derive(Clone)\n" + fn_answer + "#[derive(Eq)]\npub " + st),
+    ("#[derive(Clone)\n" + fn_answer + "\n" + "pub fn other() -> Int { 7 }\n" + "]\n" + st, "#[derive(Clone)\n" + fn_answer + "\n" + "pub fn other() -> Int { 7 }\n" + "]\n" + st),
+    // A missing `)` (the next line's names are read as derive names: `S`
+    // would be "renamed" to `Eq`), and stray closers after the attribute.
+    ("#derive(Clone\n" + st, "#derive(Clone\n" + st),
+    ("#derive(Eqq\n" + st, "#derive(Eqq\n" + st),
+    ("#[derive(Eqq)] ]\n" + st, "#[derive(Eqq)] ]\n" + st),
+    ("#derive(Eqq))\n" + st, "#derive(Eqq))\n" + st),
+  ] {
+    let (src, want) = c
+    let (fixed, _) = attr_fixed(src)
+    assert_eq(fixed, want)
+    if fixed != src {
+      attr_ok("fixed " + src, fixed)
+    }
+  }
+}

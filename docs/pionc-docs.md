@@ -278,7 +278,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ## cli — `pionc` commands
 
 ### check | - | §5.1 | pionc check
-`--json` diagnostics carry `code`, `fixit`, `edits`; `--fix` applies them. `--include-tests` also checks the `*_test.pion` files as `pionc test` compiles them (with `[dev-dependencies]`); without it `unchecked_test_files` counts them. `--server` refuses `--fix`, `--jobs` and `--json`.
+`--json` diagnostics carry `code`, `fixit`, `edits`; `--fix` applies the `"machine"` ones (a `"maybe"` edit stays in the output). `--include-tests` also checks the `*_test.pion` files as `pionc test` compiles them (with `[dev-dependencies]`); without it `unchecked_test_files` counts them. `--server` refuses `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
 14 mandatory `L_*` rules, no suppression; codes and fixes in `docs/diagnostics.md`.
