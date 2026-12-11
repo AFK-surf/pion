@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end verification & benchmark script for examples/pion_station:
-#   1. Release cold build timing + stripped binary size (< 250 KB)
+#   1. Release cold build timing + stripped binary size (< 250 KB) + text+rodata ratchet (benchmarks/example-size.tsv)
 #   2. Incremental single-Handler edit -> `pionc test --json` timing
 #   3. --self-test (4 concurrent pure-Pion std/tls clients, 40 jobs, SSE, wrong-host rejection)
 #   4. Crash/restart SQLite persistence recovery + cross-check with `sqlite3` CLI (100% row-for-row match)
@@ -36,6 +36,7 @@ T0="$(now_ms)"
 PION_CACHE_DIR="$COLD_CAS" "$PIONC" build --release -o "$TMP/pion_station" "$HERE"
 T1="$(now_ms)"
 COLD_MS=$((T1 - T0))
+sh "$ROOT/scripts/check-example-size.sh" pion_station "$TMP/pion_station"
 cp "$TMP/pion_station" "$TMP/pion_station.stripped"
 strip "$TMP/pion_station.stripped" 2>/dev/null || true
 RAW_BYTES="$(wc -c < "$TMP/pion_station" | tr -d ' ')"
