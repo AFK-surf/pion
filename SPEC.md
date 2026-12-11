@@ -1166,6 +1166,41 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   The layers: `QbeTvFacts.lean` (`wf_code`: blocks, an entry block without phis, successors in range and every instruction destination in `[0, ntemps)` (code 16 otherwise);
   `build_info`, `check_facts`, `check_avail`), `QbeTvReplay.lean` (`check_src_defs` / `check_tgt_defs`, the phi definitions: fold, sole predecessor, select, equal arguments), `QbeTvSim.lean` (the source run against a look-ahead symbolic environment fixed on each block entry), `QbeTvChecks.lean` (views, `match_effect_c`, the skips, `head_ok` / `edge_ok` / `next_ok`, `check_end`, trivial blocks), `QbeTvTgt.lean` (the target invariant and its stability while the source moves inside a pair) and `QbeTvProofs.lean` (one replay step and the replay loop, induction on the source fuel over the pairs, the decomposition of `cert_fail_code = 0`).
 
+### 3.7 QBE Backend Contract Check (K1) and the Lean Inputs Lock
+
+- **Switch.** `qbe -K` or `PION_QBE_CHECK=1` (any other value, or none, leaves it off, the default for every user build).
+  The check reads the function and never changes it: the SSA `pionc` writes and the object or assembly bytes `qbe` writes are the same with it on or off, and neither the switch nor the environment variable is part of any CAS key.
+  `PION_QBE_CHECK_STATS=<file>` makes a checking `qbe` append `qbe-check target=<t> fns=<n> ins=<n> violations=<n>` to the file when it exits.
+- **(a) Instruction contract.** In `vendor/qbe/check.c`, run after register allocation and block layout (`main.c`, after `layout_cold_blocks`), before `T.emitfn` or the object writers.
+  Every instruction must be an operation that survives to the current target's emitters (`par*`, `arg*`, `alloc*`, `vastart`, `vaarg`, `blit0/1`, `sel0/1` and operations of other target families are rejected) with a class valid for that operation on the current target (for example, `div` on amd64 accepts only floating-point classes `s`/`d`, and `stoui`/`dtoui`/`uwtof`/`ultof` are lowered before the amd64 emitter).
+  Each operand must be of a kind the operation takes (register, stack slot, constant, address, call descriptor, small integer; `call` accepts only a physical register or constant target);
+  no virtual temporary, phi or register outside the target's register file is left.
+  Every register is in the bank its class asks for (the result in the operation's class, operands in the classes of `ops.h`).
+  On amd64 `storel` and `storew` may store an SSE register (stack arguments are stored with them whatever their class, encoded as `movq`/`movd`).
+  `swap` exchanges two non-reserved registers of one bank (#536) and may not write any globally live register (`T.rglob`).
+  Value operations take no memory operand on arm64 and at most two on amd64 (the first is moved into the result register).
+  No instruction writes a globally live register (`T.rglob`), except the stack pointer moved by `add`, `sub`, `copy` or `salloc`.
+  A return carries nothing or its call descriptor (as does a `jmp` a return was merged into), a table jump or `jnz` a register or a spill slot, every other jump nothing.
+  The first violation prints the function, block and instruction and exits with status 1.
+- **(a) ABI tables, at start-up.** `amd64_check_abi` (`amd64/targ.c`) and `arm64_check_abi` (`arm64/targ.c`) write the System V AMD64, Microsoft x64 and AAPCS64 register conventions down independently of the tables QBE allocates with.
+  `T.rsave` (caller-saved) must hold only caller-saved registers, of the right bank, as many as `T.nrsave`;
+  every allocatable caller-saved register must be in it;
+  every allocatable callee-saved register must be in a list the prologue saves (`amd64_sysv_rclob`, `amd64_winabi_rclob` + `amd64_winabi_xclob`, `arm64_rclob`), which hold nothing else;
+  a callee-saved register an emitter uses as scratch (Win64 `xmm15`) must be saved too, and the stack and frame pointers (and arm64 `x18`) are reserved.
+  Listing Win64 `xmm6` as caller-saved (#48) fails here.
+- **(b) Final frames.** `tests/qbe_contract/check_abi.py` compiles `abi_frame.ssa` (12 integers and 12 doubles live across a call, an 8 KB frame) for `amd64_sysv`, `arm64`, `amd64_win` and `arm64_win`, through the text emitter and through `--obj`.
+  From the text: the prologue saves every callee-saved register the body uses at full width (`xN`/`dN` on arm64, never narrowed to `wN`/`sN`) and every saved slot (including FP/LR and `pushq` slots, tracked relative to entry SP) occupies a disjoint byte range, every epilogue restores exactly those from the same entry-SP ranges and returns with balanced SP (amd64 pops in reverse push order), and on Windows the fixture must allocate at least 8 KB and probe every page in order with verified loop labels and back-edges.
+  Specifically, `arm64_win` touches every page including the final page before moving `sp`, while `amd64_win` probes every intermediate 4 KB page before `subq $fsz, %rsp` and touches the final page `(%rsp)` immediately after `subq` (within one guard page).
+  From the object (`amd64/elf.c`, `arm64/macho.c` encode frames on their own): the function starts with the text prologue, encoded with exact probe branch displacements, and contains every text epilogue, encoded.
+  Its `--self-test` feeds it mutants (a save, restore or probe dropped, a 32-bit narrowed arm64 fp save/restore, overlapping save slots including FP/LR and `pushq` collisions updated in both text and object, a restore from another cell, pops out of order, a probe bound short of the frame, a probe back-edge redirected to the done label in text or patched in the object, a changed object byte), all of which must fail.
+- **Where it runs.** `tests/qbe_contract/run.sh <qbe>` (both parts, under a second, no `pionc`) runs in `test-linux.sh` after the QBE smoke test.
+  CI sets `PION_QBE_CHECK=1` for the Linux x86_64 and arm64 bootstraps, the Linux E2E and the Windows x86_64 and arm64 bootstraps; macOS jobs do not run it.
+  When `vendor/qbe/` changes (`scripts/ci-changes.py`, output `qbe_changed`), the Linux x86_64 bootstrap also runs `qbe -K -t arm64_apple` over the whole compiler's SSA (`PION_QBE_CROSS_CHECK=1`).
+- **Lean inputs lock.** `scripts/lean-lock.sh <pionc>` runs `pionc extract-lean` for the packages of `tests/lean/extract-pkgs.txt` into a temporary directory and hashes, by relative path and content, every file it writes together with `lean/PionLean.lean`, `lean/PionLean/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`, `tests/lean/**/*.lean`, `tests/lean/extract-pkgs.txt`, `pion.toml` and `src/**` of the differential runners and negative extraction packages (`tests/lean/diff/native_runner`, `tests/lean/pr3_soundness/native_runner`, `tests/lean/pr3_soundness/neg_sb_write_char`, `tests/lean/pr3_soundness/neg_raw_byte`) and `scripts/test-lean.sh` (its `AENEAS_REV`).
+  `test-linux.sh` fails when the fingerprint differs from `tests/lean/inputs.lock`; `--update` rewrites the lock with `status pending`.
+  A new lock only records the inputs: it says nothing about whether they build or prove.
+  `scripts/test-lean.sh` prints the fingerprint it built, and with `PION_LEAN_STAMP=1` marks a matching lock `status verified`.
+
 ---
 
 ## 4. Runtime ABI & Memory Layout (`runtime/pion_rt.h` & `runtime/pion_rt.c`)

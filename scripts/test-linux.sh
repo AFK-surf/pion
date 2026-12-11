@@ -249,10 +249,11 @@ TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 P98_PID=""
 FP_ASM_PID=""
+K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
 cleanup() {
-  bg_kill "$P98_PID" "$FP_ASM_PID" "$CORE_PID" "$SAN_BG_PID"
+  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -453,6 +454,9 @@ if [ "$SMOKE_OUT" != "$EXPECTED_SMOKE" ]; then
 fi
 grep -n "$EXPECTED_SQRT_INSN" "$TMP_DIR/smoke_qbe.s"
 echo "[PASS] QBE ${LINUX_TARGET} ABI & hardware ${EXPECTED_SQRT_INSN} smoke"
+# K1: QBE backend contract (-K) and the frames of the text and object emitters
+# on amd64_sysv / arm64 / amd64_win / arm64_win (< 1 s, qbe only).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/qbe_contract/run.sh" "$OUT_DIR/qbe"
 
 echo "=== [5/6] Native Linux ${LINUX_ARCH_LABEL} pionc ELF Bootstrap & Self-Hosting Proof ==="
 if [ -z "${PION_LINUX_SSA:-}" ]; then
@@ -577,11 +581,21 @@ bg_start "$TMP_DIR/fp_asm.log" sh -euc '
   cmp "$3.s" "$4.s"
 ' fp_asm "$OUT_DIR/qbe" "$LINUX_TARGET" "$TMP_DIR/linux_stage${FP_A}" "$TMP_DIR/linux_stage${FP_B}"
 FP_ASM_PID="$BG_PID"
+# K1 on arm64_apple (macOS jobs run no extra step): the whole compiler's SSA
+# through `qbe -K`, when CI says vendor/qbe changed (PION_QBE_CROSS_CHECK=1).
+K1X_PID=""
+if [ "${PION_QBE_CROSS_CHECK:-0}" = 1 ]; then
+  bg_start "$TMP_DIR/k1x.log" "$OUT_DIR/qbe" -K -t arm64_apple -o /dev/null "$TMP_DIR/linux_stage${FP_B}.ssa"
+  K1X_PID="$BG_PID"
+  T_K1X_0="$(now_ms)"
+fi
 # Keep the fixed-point SSA: CI compares it byte-for-byte with the macOS ARM64 out/stage2.ssa.
 cp "$TMP_DIR/linux_stage${FP_B}.ssa" "$OUT_DIR/linux_stage.ssa"
 # [6/6] must test the compiler built from this tree, not the (possibly older) seed.
 cp "$TMP_DIR/pionc_linux_s4" "$OUT_DIR/pionc_linux"
 PIONC="$OUT_DIR/pionc_linux"
+# What the Lean gate builds on, extracted for real, against tests/lean/inputs.lock.
+sh "$ROOT_DIR/scripts/lean-lock.sh" "$PIONC" --check
 if [ "$MODE" = "full" ]; then
   # Wave K1-A (p98) is the longest E2E suite (two >65,279-section COFF big-obj
   # assemblies when mingw-w64 is installed). It is independent of everything below
@@ -685,6 +699,16 @@ if [ "$MODE" = "bootstrap" ]; then
     ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:${PION_ASAN_FAST_OPTS}" "$OUT_DIR/qbe-san/qbe" -h >/dev/null 2>&1 || true
     _tq1="$(now_ms)"
     echo "qbe-san probe (cc=$(cat "$OUT_DIR/qbe-san/qbe.cc" 2>/dev/null || echo unknown)): $((_tq1 - _tq0))ms"
+  fi
+  if [ -n "$K1X_PID" ]; then
+    if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
+      K1X_PID=""
+      echo "[PASS] K1 qbe -K -t arm64_apple over the whole compiler ($(( $(now_ms) - T_K1X_0 )) ms since start, overlapped)"
+    else
+      K1X_PID=""
+      echo "FAIL: K1 qbe -K -t arm64_apple over the whole compiler" >&2
+      exit 1
+    fi
   fi
   if bg_join "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"; then
     FP_ASM_PID=""
@@ -1137,6 +1161,16 @@ if [ "$MODE" = "full" ]; then
   else
     CORE_PID=""
     exit 1
+  fi
+  if [ -n "$K1X_PID" ]; then
+    if bg_join "$K1X_PID" "$TMP_DIR/k1x.log"; then
+      K1X_PID=""
+      echo "[PASS] K1 qbe -K -t arm64_apple over the whole compiler ($(( $(now_ms) - T_K1X_0 )) ms since start, overlapped)"
+    else
+      K1X_PID=""
+      echo "FAIL: K1 qbe -K -t arm64_apple over the whole compiler" >&2
+      exit 1
+    fi
   fi
   if bg_join "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"; then
     FP_ASM_PID=""

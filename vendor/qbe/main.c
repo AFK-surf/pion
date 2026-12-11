@@ -844,6 +844,8 @@ func(Fn *fn)
 		} else
 			fn->rpo[n]->link = fn->rpo[n+1];
 	layout_cold_blocks(fn);
+	if (qbe_check)
+		qbe_check_fn(fn);
 	if (!dbg) {
 		if (objmode) {
 			if (strcmp(T.name, "arm64_apple") == 0)
@@ -889,6 +891,7 @@ usage(FILE *hf, char *prog)
 	fprintf(hf, "\t%-18s iOS device platform version (e.g. 16.0)\n", "--ios-ver <ver>");
 	fprintf(hf, "\t%-18s iOS simulator platform version (e.g. 16.0)\n", "--ios-sim-ver <ver>");
 	fprintf(hf, "\t%-18s print the source identity built in (exit 1 without one)\n", "--src-id");
+	fprintf(hf, "\t%-18s check the backend contract and ABI tables (also PION_QBE_CHECK=1)\n", "-K");
 	fprintf(hf, "\t%-18s generate for a target among:\n", "-t <target>");
 	fprintf(hf, "\t%-18s ", "");
 	for (t=tlist, sep=""; *t; t++, sep=", ") {
@@ -937,6 +940,9 @@ main(int ac, char *av[])
 		const char *sj = getenv("PION_QBE_STRICT_JNZ");
 		if (sj && strcmp(sj, "1") == 0)
 			strict_jnz = 1;
+		sj = getenv("PION_QBE_CHECK");
+		if (sj && strcmp(sj, "1") == 0)
+			qbe_check = 1;
 	}
 	files = emalloc((size_t)(ac + 1) * sizeof *files);
 	nfiles = 0;
@@ -1011,6 +1017,13 @@ main(int ac, char *av[])
 						dbg = 1;
 					}
 				break;
+			case 'K':
+				if (val) {
+					usage(stderr, av[0]);
+					exit(1);
+				}
+				qbe_check = 1;
+				break;
 			case 'o':
 				if (!val) {
 					if (i + 1 >= ac) { usage(stderr, av[0]); exit(1); }
@@ -1046,6 +1059,8 @@ main(int ac, char *av[])
 			files[nfiles++] = arg;
 		}
 	}
+
+	qbe_check_init();
 
 	int is_arm64_macho = (strcmp(T.name, "arm64_apple") == 0);
 	int is_arm64_coff = (strcmp(T.name, "arm64_win") == 0);

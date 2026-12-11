@@ -15,7 +15,10 @@ This file keeps the first lemmas of the chain: the 64-bit operations the
 validator folds with, once masked, are the 32-bit operations of QBE
 (`vendor/qbe/fold.c`) zero-extended for `W`, and the 64-bit ones for `L`.
 
-Scope: `verify_cert_sound` / `validate_fn_sound` are not proved here yet.
+Scope: the end of this file proves the chain end to end: `verify_cert_sound`
+(any `Cert` `verify_cert` accepts) and `validate_fn_sound` (`validate_fn`
+= `build_cert` then `verify_cert`). `qbe-tv` (`tools/qbe_tv_cli`) accepts
+through `validate_fn_diag`, which these theorems do not cover yet.
 -/
 import PionProofs.QbeTvTgt
 open Aeneas Aeneas.Std Result Pion

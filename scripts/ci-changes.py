@@ -14,7 +14,9 @@ means "everything runs, no stress loops".
       `code_changed=true|false` and `stress_pkgs=<names>` to $GITHUB_OUTPUT.
       No changed file counts as a code change (fail-safe). stress_pkgs names
       std-os / std-term / std-proc when files under std/os/, std/term/,
-      std/proc/ changed (scripts/e2e-stress-env.sh).
+      std/proc/ changed (scripts/e2e-stress-env.sh). qbe_changed=true when a
+      file under vendor/qbe/ changed, or none did (fail-safe): the Linux x86_64
+      bootstrap then runs `qbe -K -t arm64_apple` over the whole compiler (K1).
   python3 scripts/ci-changes.py check-workflow <ci.yml>
       on.push.paths-ignore lists exactly the patterns of scripts/ci-ignored-paths.txt,
       in order; pull_request and merge_group carry no path filter.
@@ -68,6 +70,10 @@ def code_changed(paths, pats):
     return any(not any(r.match(p) for r in rxs) for p in paths)
 
 
+def qbe_changed(paths):
+    return not paths or any(p.startswith("vendor/qbe/") for p in paths)
+
+
 def stress_pkgs(paths):
     return sorted({name for p in paths for pre, name in STRESS if p.startswith(pre)})
 
@@ -86,7 +92,8 @@ def decide(base, head, lst):
     cc = code_changed(paths, pats)
     for p in paths:
         print("  %s %r" % ("ignored" if not code_changed([p], pats) else "code   ", p))
-    lines = ["code_changed=%s" % ("true" if cc else "false"), "stress_pkgs=%s" % " ".join(stress_pkgs(paths))]
+    lines = ["code_changed=%s" % ("true" if cc else "false"), "stress_pkgs=%s" % " ".join(stress_pkgs(paths)),
+             "qbe_changed=%s" % ("true" if qbe_changed(paths) else "false")]
     print("\n".join(lines))
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
@@ -200,6 +207,11 @@ def self_test():
         if stress_pkgs(paths) != want:
             bad += 1
             print("FAIL: ci-changes self-test: stress_pkgs(%r) = %s, want %s" % (paths, stress_pkgs(paths), want))
+    for paths, want in (([], True), (["vendor/qbe/rega.c"], True), (["README.md", "vendor/qbe/amd64/elf.c"], True),
+                        (["compiler/src/core/a.pion"], False), (["vendor/qbex/a.c", "tests/vendor/qbe/x"], False)):
+        if qbe_changed(paths) != want:
+            bad += 1
+            print("FAIL: ci-changes self-test: qbe_changed(%r) = %s, want %s" % (paths, not want, want))
     # The verdict runs before any other candidate-tree script of `ci-required`.
     job = ("jobs:\n  ci-required:\n    steps:\n      - name: Record job start\n        run: true\n"
            "      - name: %s\n        run: python3 scripts/%s\n      - name: %s\n        run: python3 scripts/%s\n"
@@ -261,7 +273,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 3 + 3 + 2))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + 3 + 3 + 2))
 
 
 def main(argv):

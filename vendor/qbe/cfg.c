@@ -389,6 +389,7 @@ simpljmp(Fn *fn)
 			uffind(&b->s2, uf);
 		if (b->s1 && b->s1 == b->s2) {
 			b->jmp.type = Jjmp;
+			b->jmp.arg = R; /* a jnz selector left on a jmp (rv64 keeps jnz to here) */
 			b->s2 = 0;
 		}
 		if (b->jmp.type == Jjtbl) {

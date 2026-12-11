@@ -85,3 +85,49 @@ MAKESURE(arrays_size_ok,
 	sizeof arm64_rsave == (NGPS+NFPS+1) * sizeof(int) &&
 	sizeof arm64_rclob == (NCLR+1) * sizeof(int)
 );
+
+/* K1 (-K, check.c): the AAPCS64 register convention (Apple and
+ * Windows keep its callee-saved set; x18 is the platform register and
+ * never allocated), written from the ABI documents and not from the
+ * tables above, which qbe_check_abitab() holds against them. v8-v15
+ * are callee-saved in their low 64 bits: the prologue saves them as d
+ * registers. */
+static char *
+arm64_check_rname(int r)
+{
+	static char buf[8];
+
+	if (r >= R0 && r <= SP) {
+		if (r == SP)
+			return "sp";
+		snprintf(buf, sizeof buf, "x%d", r - R0);
+	} else if (r >= V0 && r <= V30)
+		snprintf(buf, sizeof buf, "v%d", r - V0);
+	else
+		return "?";
+	return buf;
+}
+
+void
+arm64_check_abi(void)
+{
+	qbe_check_sp = SP;
+	static int vol[] = {
+		R0, R1, R2, R3, R4, R5, R6, R7,
+		R8, R9, R10, R11, R12, R13, R14, R15,
+		IP0, IP1, LR,
+		V0, V1, V2, V3, V4, V5, V6, V7,
+		V16, V17, V18, V19, V20, V21, V22, V23,
+		V24, V25, V26, V27, V28, V29, V30, -1
+	};
+	static int nonvol[] = {
+		R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, FP, SP,
+		V8, V9, V10, V11, V12, V13, V14, V15, -1
+	};
+	static int scratch[] = {IP0, IP1, -1};
+	int *saved[] = {arm64_rclob, 0};
+
+	if (!(T.rglob & BIT(SP)) || !(T.rglob & BIT(FP)) || !(T.rglob & BIT(R18)))
+		qbe_check_abifail("sp / x29 / x18 not reserved", R18);
+	qbe_check_abitab(vol, nonvol, saved, scratch, arm64_check_rname);
+}

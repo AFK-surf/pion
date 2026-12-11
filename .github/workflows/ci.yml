@@ -51,6 +51,8 @@ jobs:
       pull-requests: read # merge_group: the queued pull request's commit count
     outputs:
       code_changed: ${{ steps.decide.outputs.code_changed }}
+      # vendor/qbe/** changed (or unknown): the x86_64 bootstrap also runs K1 on arm64_apple.
+      qbe_changed: ${{ steps.decide.outputs.qbe_changed }}
       stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
     steps:
       - name: Record job start
@@ -84,7 +86,14 @@ jobs:
         run: |
           if [ "$EVENT" = push ]; then
             # push already left out ignored-only changes (on.push.paths-ignore).
-            printf 'code_changed=true\nstress_pkgs=\n' | tee -a "$GITHUB_OUTPUT"
+            # With the merge queue on, the queue ran the vendor/qbe K1 cross-check
+            # on this commit already; direct pushes to main run it fail-safe.
+            if [ "$MERGE_QUEUE" = on ]; then
+              QBE_CHANGED=false
+            else
+              QBE_CHANGED=true
+            fi
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=%s\n' "$QBE_CHANGED" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = on ] && [ "$PR_COMMITS" != 1 ]; then
@@ -109,7 +118,7 @@ jobs:
             python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
           else
             echo "The base commit has no scripts/ci-changes.py + ci-ignored-paths.txt: every job runs, no stress loops"
-            printf 'code_changed=true\nstress_pkgs=\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=true\n' | tee -a "$GITHUB_OUTPUT"
           fi
 
       - name: Check 60s duration target
@@ -241,6 +250,11 @@ jobs:
       - name: test-linux (--bootstrap-only)
         env:
           PION_REQUIRE_SANITIZERS: "1"
+          # K1 (SPEC.md "QBE backend contract check"): every qbe run checks the
+          # backend contract; arm64_apple over the whole compiler when vendor/qbe
+          # changed (unknown counts as changed).
+          PION_QBE_CHECK: "1"
+          PION_QBE_CROSS_CHECK: ${{ needs.changes.outputs.qbe_changed != 'false' && '1' || '0' }}
         run: |
           sh scripts/test-linux.sh --bootstrap-only
           sh scripts/check-invariants.sh --out-dir out
@@ -437,6 +451,7 @@ jobs:
       - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 1 + Zig cross E2E alongside)
         env:
           PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
           PION_SKIP_WASM_PLUGIN_JS_E2E: "1"
         run: |
           ulimit -c 0
@@ -522,6 +537,7 @@ jobs:
       - name: test-linux (aarch64 --bootstrap-only)
         env:
           PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
         run: sh scripts/test-linux.sh --bootstrap-only
 
       - name: Package prebuilt out/ for E2E shards
@@ -670,6 +686,7 @@ jobs:
       - name: test-linux (aarch64 --e2e-only)
         env:
           PION_REQUIRE_SANITIZERS: "1"
+          PION_QBE_CHECK: "1"
         run: |
           ulimit -c 0
           sh scripts/test-linux.sh --e2e-only
@@ -731,6 +748,8 @@ jobs:
           "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: test-windows (x86_64 --bootstrap-only)
+        env:
+          PION_QBE_CHECK: "1"
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
           export PATH="$PATH:$(dirname "$PY_EXE")"
@@ -951,6 +970,8 @@ jobs:
           "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: test-windows (ARM64 --bootstrap-only, incl. p124 arm64_win)
+        env:
+          PION_QBE_CHECK: "1"
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
           export PATH="$PATH:$(dirname "$PY_EXE")"

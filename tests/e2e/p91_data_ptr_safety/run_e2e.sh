@@ -713,7 +713,7 @@ int main(void) {
     return 0;
 }
 EOF
-QBE_SRCS="util parse abi cfg mem ssa alias copy fold gvn gcm simpl ifopt live spill rega emit \
+QBE_SRCS="util parse abi cfg mem ssa alias copy fold gvn gcm simpl ifopt live spill rega emit check \
 amd64/targ amd64/sysv amd64/isel amd64/emit amd64/winabi amd64/elf \
 arm64/targ arm64/abi arm64/isel arm64/emit arm64/macho \
 rv64/targ rv64/abi rv64/isel rv64/emit"
