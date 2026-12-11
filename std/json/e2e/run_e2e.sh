@@ -70,10 +70,16 @@ same "$E2E/expected.enc.floats.txt" "$W/enc.float.txt" "float encode output diff
 # and chars are laid out differently by encoding/json, see oracle/README.md).
 tr -d '\r' < "$E2E/oracle/go.enc.txt" > "$W/go.enc.txt"
 tr -d '\r' < "$W/enc.txt" > "$W/enc.lf.txt"
-while IFS="$(printf '\t')" read -r id want; do
-  got=$(grep "^$id	" "$W/enc.lf.txt" | cut -f2-)
-  [ "$got" = "$want" ] || fail "Go parity $id: got '$got' want '$want'"
-done < "$W/go.enc.txt"
+awk -F'\t' '
+  NR == FNR { enc[$1] = substr($0, length($1) + 2); next }
+  {
+    id = $1; want = substr($0, length(id) + 2); got = enc[id]
+    if (got != want) {
+      printf "FAIL: std/json e2e: Go parity %s: got '\''%s'\'' want '\''%s'\''\n", id, got, want > "/dev/stderr"
+      exit 1
+    }
+  }
+' "$W/enc.lf.txt" "$W/go.enc.txt" || exit 1
 "$APP" dec > "$W/dec.txt"
 same "$E2E/expected.dec.txt" "$W/dec.txt" "decode table differs"
 [ "$(out_of "$APP" keys)" = "keys ok" ] || fail "derived key escaping differs from write_json_string: $(out_of "$APP" keys)"
@@ -648,15 +654,55 @@ if command -v python3 >/dev/null 2>&1; then
   "$PIONC" build -o "$W/shapes.exe" "$W/shp/shapes" || fail "build the type-shape matrix"
   OUT=$(out_of "$W/shapes.exe")
   expect "$OUT" '^ok [0-9]' "type-shape matrix round trip: $OUT"
-  tr -d '\r' < "$W/shp/attrs.tsv" > "$W/shp/attrs.lf.tsv"
-  while IFS="$(printf '\t')" read -r c want; do
-    OUT=$("$PIONC" check --json "$W/shp/attrs/$c" 2>&1 || true)
-    if [ "$want" = "ok" ]; then
-      expect "$OUT" '"ok":true' "attribute case $c"
-    else
-      expect "$OUT" "\"code\":\"$want\"" "attribute case $c"
-    fi
-  done < "$W/shp/attrs.lf.tsv"
+  PIONC_PY="$PIONC"
+  SHP_PY="$W/shp"
+  if command -v cygpath >/dev/null 2>&1; then
+    PIONC_PY=$(cygpath -m "$PIONC")
+    SHP_PY=$(cygpath -m "$W/shp")
+  fi
+  python3 - "$PIONC_PY" "$SHP_PY" <<'PYEOF' || fail "attribute matrix"
+import concurrent.futures
+import os
+import subprocess
+import sys
+
+pionc, shp_dir = sys.argv[1], sys.argv[2]
+with open(os.path.join(shp_dir, "attrs.tsv"), "r", encoding="utf-8") as f:
+    cases = [tuple(line.split("\t", 1)) for line in f.read().splitlines() if line]
+if not cases:
+    sys.stderr.write("FAIL: std/json e2e: attrs.tsv is empty\n")
+    sys.exit(1)
+
+def check_one(item):
+    c, want = item
+    pkg = os.path.join(shp_dir, "attrs", c)
+    r = subprocess.run(
+        [pionc, "check", "--json", pkg],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = r.stdout
+    needle = '"ok":true' if want == "ok" else f'"code":"{want}"'
+    if needle not in out:
+        return f"attribute case {c}: expected '{needle}' in: {out}"
+    return None
+
+# Warm shared PION_CACHE_DIR (std/json .pionsig) with the first package, then fan out the rest.
+err = check_one(cases[0])
+if err:
+    sys.stderr.write(f"FAIL: std/json e2e: {err}\n")
+    sys.exit(1)
+if len(cases) > 1:
+    workers = min(os.cpu_count() or 1, 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for err in pool.map(check_one, cases[1:]):
+            if err:
+                sys.stderr.write(f"FAIL: std/json e2e: {err}\n")
+                sys.exit(1)
+PYEOF
 else
   echo "NOTE: std/json e2e: python3 not found; skipping the type-shape / attribute matrix"
 fi

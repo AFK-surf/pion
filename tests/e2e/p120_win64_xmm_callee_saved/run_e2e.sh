@@ -533,11 +533,23 @@ else
 fi
 
 # 3. Real programs and the other backends (bounded parallel fan-out).
-python3 -E - "$PIONC" "$QBE" "$DIR" "$ROOT_DIR" "$TMP_DIR" "$CLANG_BIN" <<'PYEOF' || fail "benchmarks + seed amd64_win checks"
+# The 3 release benchmarks (`nbody`, `spectralnorm`, `mandelbrot_mt`) always
+# run on every platform (keeping native PE link checks on Windows and producing
+# the 3 `.ssa` inputs for section 4). Only the 54 MB `pionc-seed.ssa.gz` check
+# (100% host-independent QBE text/assembly validation already covered on Linux
+# x86_64 every PR and merge-queue run) is skipped on Windows PE unless
+# PION_P120_ALL=1.
+SKIP_SEED=0
+if [ "$RUN" = pe ] && [ "${PION_P120_ALL:-0}" != 1 ]; then
+  SKIP_SEED=1
+  echo "NOTE: p120 section 3 (54 MB pionc-seed.ssa.gz) skipped on Windows PE (host-independent QBE checks covered by Linux x86_64; benchmarks still run; set PION_P120_ALL=1 to run all)"
+fi
+python3 -E - "$PIONC" "$QBE" "$DIR" "$ROOT_DIR" "$TMP_DIR" "$CLANG_BIN" "$SKIP_SEED" <<'PYEOF' || fail "benchmarks + seed amd64_win checks"
 import gzip, os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-pionc, qbe, p120_dir, root_dir, tmp_dir, clang_bin = sys.argv[1:7]
+pionc, qbe, p120_dir, root_dir, tmp_dir, clang_bin, skip_seed = sys.argv[1:8]
+run_seed = (skip_seed != "1")
 sys.path.insert(0, p120_dir)
 import check_frames
 
@@ -556,33 +568,38 @@ def run_bench(name):
     run_cmd([qbe, "-t", "amd64_win", "-o", win_s, ssa], f"qbe {name}")
     return win_s
 
-seed_ssa = os.path.join(tmp_dir, "seed.ssa")
-seed_win_s = os.path.join(tmp_dir, "seed.win.s")
-seed_winseh_s = os.path.join(tmp_dir, "seed.winseh.s")
-seed_winseh_obj = os.path.join(tmp_dir, "seed.winseh.obj")
-with gzip.open(os.path.join(root_dir, "bootstrap", "pionc-seed.ssa.gz"), "rb") as fin, \
-        open(seed_ssa, "wb") as fout:
-    shutil.copyfileobj(fin, fout)
+if run_seed:
+    seed_ssa = os.path.join(tmp_dir, "seed.ssa")
+    seed_win_s = os.path.join(tmp_dir, "seed.win.s")
+    seed_winseh_s = os.path.join(tmp_dir, "seed.winseh.s")
+    seed_winseh_obj = os.path.join(tmp_dir, "seed.winseh.obj")
+    with gzip.open(os.path.join(root_dir, "bootstrap", "pionc-seed.ssa.gz"), "rb") as fin, \
+            open(seed_ssa, "wb") as fout:
+        shutil.copyfileobj(fin, fout)
 
 jobs = min(os.cpu_count() or 1, 4)
 with ThreadPoolExecutor(max_workers=jobs) as pool:
-    f_seh = pool.submit(run_cmd, [qbe, "--seh", "-t", "amd64_win", "-o", seed_winseh_s, seed_ssa], "qbe --seh seed")
-    f_def = pool.submit(run_cmd, [qbe, "-t", "amd64_win", "-o", seed_win_s, seed_ssa], "qbe seed")
+    f_seh = pool.submit(run_cmd, [qbe, "--seh", "-t", "amd64_win", "-o", seed_winseh_s, seed_ssa], "qbe --seh seed") if run_seed else None
+    f_def = pool.submit(run_cmd, [qbe, "-t", "amd64_win", "-o", seed_win_s, seed_ssa], "qbe seed") if run_seed else None
     f_benches = [pool.submit(run_bench, b) for b in ("nbody", "spectralnorm", "mandelbrot_mt")]
     bench_s = [f.result() for f in f_benches]
-    f_seh.result()
-    f_clang = pool.submit(
-        run_cmd,
-        [clang_bin, "-target", "x86_64-pc-windows-msvc", "-c", seed_winseh_s, "-o", seed_winseh_obj],
-        "clang assemble seed.winseh.s",
-    ) if clang_bin else None
+    f_clang = None
+    if run_seed:
+        f_seh.result()
+        if clang_bin:
+            f_clang = pool.submit(
+                run_cmd,
+                [clang_bin, "-target", "x86_64-pc-windows-msvc", "-c", seed_winseh_s, "-o", seed_winseh_obj],
+                "clang assemble seed.winseh.s",
+            )
     for ws in bench_s:
         check_frames.run_args([ws, os.devnull])
-    check_frames.run_args([seed_winseh_s, os.devnull, "--seh"])
-    f_def.result()
-    check_frames.run_args([seed_win_s, os.devnull])
-    if f_clang is not None:
-        f_clang.result()
+    if run_seed:
+        check_frames.run_args([seed_winseh_s, os.devnull, "--seh"])
+        f_def.result()
+        check_frames.run_args([seed_win_s, os.devnull])
+        if f_clang is not None:
+            f_clang.result()
 PYEOF
 # pionc passes --seh exactly for MSVC builds (PION_WIN_ABI=msvc)
 printf 'pub fn main(world : World) -> Int {\n  io_println(world, "seh")\n  0\n}\n' > "$TMP_DIR/seh_main.pion"
@@ -694,7 +711,11 @@ elif [ "$HOST_S/$HOST_M" = "Darwin/arm64" ]; then
   "$CC_BIN" -std=c99 -O1 "$TMP_DIR/mix_drv.c" "$TMP_DIR/mix_arm64.o" -o "$TMP_DIR/mix_obj"
   "$TMP_DIR/mix_obj" || fail "arm64_apple --obj mix_alloc alignment"
 fi
-echo "p120 benchmarks + seed: amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
+if [ "$SKIP_SEED" = 1 ]; then
+  echo "p120 benchmarks (seed skipped on Windows PE): amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
+else
+  echo "p120 benchmarks + seed: amd64_win frames OK; amd64_sysv without xmm saves; xmm0..xmm5-only code saves nothing; mixed alloc4+alloc8(+alloc16) aligned across all 6 targets"
+fi
 
 # 4. ASan + UBSan QBE.
 SAN_QBE=""

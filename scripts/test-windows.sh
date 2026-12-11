@@ -591,8 +591,9 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
     sh "$ROOT_DIR/std/fetch/e2e/run_e2e.sh" "$PIONC"
 fi
 
-# run_msvc_cstub_job.sh is written here and launched after the std unit tests
-# below (see there).
+# run_msvc_cstub_job.sh is written and launched here in Wave 1 (alongside
+# p144 [1/4]) because both use isolated temp dirs/CAS and used to tail 10-22 s
+# past everything else when held back until after std unit tests.
 # MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
 # Python (~40-450 ms instead of 5-41 s for vcvars64.bat), falling back to
 # vcvars64.bat only if the standard layout is absent.
@@ -1092,6 +1093,13 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
+bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+if command -v python3 >/dev/null 2>&1; then
+  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0). Launch the heavy workspace
+  # shard (1/4) in Wave 1 alongside WIN_CSTUB_PAR MSVC; shard 0/4 starts in Wave 2.
+  bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+fi
+
 seg_mark "[5/5] start the background steps"
 # Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net;
 # std/proc and std/dial run in the background steps below; std/cmdtest and
@@ -1136,15 +1144,10 @@ for TPKG in examples/text_stats $STD_UNIT; do
 done
 
 seg_mark "[5/5] std unit tests"
-# Launch WIN_CSTUB_PAR MSVC and the p144 shards once the std unit tests are
-# done: the runner's 4 CPUs are saturated until then (the background steps
-# above plus the unit tests), and mostly idle afterwards; started after the
-# whole foreground they used to end 2-38 s after everything else on slow runners.
-bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+# Launch p144 [0/4] and the pionc CLI checks once the std unit tests are done
+# (WIN_CSTUB_PAR MSVC and p144 [1/4] already started in Wave 1).
 if command -v python3 >/dev/null 2>&1; then
-  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0); run unit (0/4) and workspace (1/4) concurrently.
   bg_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-  bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 fi
 # The pionc CLI checks below are independent of the foreground (each works in
 # its own temporary directory) and run next to it in two background steps:
@@ -1163,7 +1166,7 @@ bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, diag wasm-siz
     t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$PIONC_W"
   '
-seg_mark "[5/5] start MSVC cstub + p144 + CLI checks"
+seg_mark "[5/5] start p144 [0/4] + CLI checks"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"
 echo "pionc_win run p27a_ergonomics_bug4 -> $P27A_OUT"
 if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then

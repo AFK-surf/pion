@@ -70,6 +70,45 @@ typedef struct {
     DWORD Flags;
 } FsDispositionInfoEx;
 
+/* NTFS POSIX-semantics rename replacing a target briefly exposes
+ * STATUS_DELETE_PENDING (0xC0000056), which Win32 maps to ERROR_ACCESS_DENIED
+ * (5). Query ntdll!RtlGetLastNtStatus (reads TEB->LastStatusValue, no syscall)
+ * so transient delete-pending opens/renames retry with bounded backoff
+ * (8 retries, requested Sleep backoff totaling 64 ms) while genuine
+ * STATUS_ACCESS_DENIED (0xC0000022) fails immediately with 0 delay. */
+#define FS_STATUS_DELETE_PENDING 0xC0000056u
+#define FS_DELETE_PENDING_RETRIES 8
+static const DWORD k_delete_pending_delays_ms[FS_DELETE_PENDING_RETRIES] = { 0, 1, 1, 2, 4, 8, 16, 32 };
+
+typedef LONG (WINAPI *FsRtlGetLastNtStatusFn)(void);
+static void *volatile g_rtl_last_ntstatus = NULL;
+
+/* Callers must resolve BEFORE the Win32 call whose NTSTATUS they intend to
+ * inspect, because GetModuleHandleW/GetProcAddress may overwrite
+ * TEB->LastStatusValue on the first lookup. Sentinel `(void *)(uintptr_t)1`
+ * caches absence so the lookup never repeats. */
+static FsRtlGetLastNtStatusFn resolve_rtl_last_ntstatus(void) {
+    void *p = InterlockedCompareExchangePointer(&g_rtl_last_ntstatus, NULL, NULL);
+    if (p == NULL) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        FARPROC fp = ntdll ? GetProcAddress(ntdll, "RtlGetLastNtStatus") : NULL;
+        void *val = fp ? (void *)(uintptr_t)fp : (void *)(uintptr_t)1;
+        InterlockedCompareExchangePointer(&g_rtl_last_ntstatus, val, NULL);
+        p = val;
+    }
+    if (p == (void *)(uintptr_t)1) return NULL;
+    return (FsRtlGetLastNtStatusFn)(uintptr_t)p;
+}
+
+static int ntstatus_is_delete_pending(FsRtlGetLastNtStatusFn fn) {
+    return fn != NULL && (uint32_t)fn() == FS_STATUS_DELETE_PENDING;
+}
+
+/* Test seam: `pionc test std/fs` (csrc/fs_test_win.c) installs a callback
+ * invoked on each STATUS_DELETE_PENDING retry before Sleep. Always NULL in
+ * normal programs. */
+void (*pion_fs_std_delete_pending_hook)(int attempt) = NULL;
+
 /* An error that did not come from the OS (code 0), of kind `kind`. */
 static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
     pion_ioerr_set(buf, cap, kind, 0, msg);
@@ -262,10 +301,23 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
      * (both 0x100000 in mingw-w64's winbase.h), which on a file asks for its
      * data not to be recalled from remote storage. */
     if (pion_fs_path_is_pipe((const uint16_t *)wp)) attrs |= SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
-    HANDLE h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, disp, attrs, NULL);
+    FsRtlGetLastNtStatusFn get_ntstatus = resolve_rtl_last_ntstatus();
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD e = 0;
+    for (int attempt = 0;; attempt++) {
+        h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, disp, attrs, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED && attempt < FS_DELETE_PENDING_RETRIES &&
+            ntstatus_is_delete_pending(get_ntstatus)) {
+            if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
+            Sleep(k_delete_pending_delays_ms[attempt]);
+            continue;
+        }
+        break;
+    }
     if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "CreateFileW failed", e);
         /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
          * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
@@ -1623,8 +1675,21 @@ static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err) {
     ri->RootDirectory = NULL;
     ri->FileNameLength = (DWORD)(n * sizeof(WCHAR));
     memcpy(ri->FileName, wto, (n + 1) * sizeof(WCHAR));
-    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)FS_FILE_RENAME_INFO_EX_CLASS, ri, (DWORD)sz);
-    if (!ok) *err = GetLastError();
+    FsRtlGetLastNtStatusFn get_ntstatus = replace ? resolve_rtl_last_ntstatus() : NULL;
+    BOOL ok = FALSE;
+    for (int attempt = 0;; attempt++) {
+        ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)FS_FILE_RENAME_INFO_EX_CLASS, ri, (DWORD)sz);
+        if (ok) break;
+        DWORD e = GetLastError();
+        if (replace && e == ERROR_ACCESS_DENIED && attempt < FS_DELETE_PENDING_RETRIES &&
+            ntstatus_is_delete_pending(get_ntstatus)) {
+            if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
+            Sleep(k_delete_pending_delays_ms[attempt]);
+            continue;
+        }
+        *err = e;
+        break;
+    }
     free(ri);
     return ok ? 1 : 0;
 }
