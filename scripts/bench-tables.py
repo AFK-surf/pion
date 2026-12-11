@@ -220,6 +220,83 @@ def render_packages_short(classic, http):
     return table(head, ["---", "---", "---", "---:", "---:", "---"], rows)
 
 
+CI_LOOP_NAMES = {
+    "semver": ("`semver`", "`semver` 1.0.28"),
+    "url": ("`url`", "`url` 2.5.9"),
+    "toml_rs": ("`toml`", "`toml` 1.2.2"),
+    "markdown": ("`markdown`", "`pulldown-cmark` 0.13.1"),
+    "unicode_segment": ("`unicode_segment`", "`unicode-segmentation` 1.12.0"),
+    "csv": ("`csv`", "`csv` 1.4.0 (cargo 1.98.1)"),
+    "glob": ("`glob`", "`globset` 0.4.18"),
+    "toml_go": ("`toml`", "Go `BurntSushi/toml` v1.4.0 (`go test`)"),
+}
+
+
+def secs(v):
+    return f"{v:,.2f} s" if v >= 1 else f"{v * 1000:,.0f} ms"
+
+
+def times(pion, other):
+    return f"{secs(pion)} / {secs(other)}"
+
+
+def render_ci_loop_semver(classic, http):
+    h = load("ci-loop.linux-x86_64.json")["headline"]
+    rows = []
+    for label, key in (("Build and run the tests, empty cache", "clean_build_and_test_s"),
+                       ("The same after a one-line change", "after_one_line_change_s"),
+                       ("Build the tests only, empty cache", "build_only_s")):
+        pv, cv = h[key]["pion"], h[key]["cargo"]
+        rows.append([label, secs(pv), secs(cv), f"{cv / pv:.1f}×"])
+    pb, cb = h["build_bytes"]["pion"], h["build_bytes"]["cargo"]
+    rows.append(["Build products left on disk", size(pb), size(cb), f"{cb / pb:.0f}×"])
+    return table(["`semver`, same tests", "Pion", "`cargo test`", "cargo / Pion"], ["---", "---:", "---:", "---:"], rows)
+
+
+def render_ci_loop(classic, http):
+    doc = load("ci-loop.linux-x86_64.json")
+    rows = {r["id"]: r for r in doc["per_library"]["pairs"]}
+    out = []
+    for i in ["semver", "url", "toml_rs", "markdown", "unicode_segment", "csv", "glob", "toml_go"]:
+        r = rows[i]
+        p, o = r["pion"], r["other"]
+        name, against = CI_LOOP_NAMES[i]
+        out.append([name, against, f"{p['tests']} / {o['tests']}", times(p["build_only_cold"]["median_s"], o["build_only_cold"]["median_s"]),
+                    times(p["cold"]["median_s"], o["cold"]["median_s"]), times(p["edit"]["median_s"], o["edit"]["median_s"]),
+                    f"{size(p['build_bytes_cold'])} / {size(o['build_bytes_cold'])}"])
+    for key, label in (("rust_7", "**Total, the 7 Rust libraries**"), ("rust_6_without_unicode_segment", "Total without `unicode_segment`")):
+        t = doc["totals"][key]
+        out.append([label, "", "", times(t["build_only_cold"]["pion"], t["build_only_cold"]["cargo"]), times(t["cold"]["pion"], t["cold"]["cargo"]),
+                    times(t["edit"]["pion"], t["edit"]["cargo"]), f"{size(t['build_bytes']['pion'])} / {size(t['build_bytes']['cargo'])}"])
+    head = ["Package", "Against", "Tests (Pion / its)", "Build tests only", "Build + run tests", "After a one-line change", "Build products"]
+    return table(head, ["---", "---", "---:", "---:", "---:", "---:", "---:"], out)
+
+
+CI_RUN_NAMES = {"semver": "`semver` 0.2.0 / `semver` 1.0.28", "toml": "`toml` / `toml` 1.2.2",
+                "glob": "`glob` / `globset` 0.4.22", "unicode_segment": "`unicode_segment` / `unicode-segmentation` 1.12.0"}
+
+
+def ci_loop_run_rows(like):
+    doc = load("ci-loop.linux-x86_64.json")["run_like_for_like"]
+    out = []
+    for r in doc["pairs"]:
+        if r["like_for_like"] != like:
+            continue
+        for w in r["runs"]:
+            pv, rv = w["pion_release"]["median_s"], w["rust_release"]["median_s"]
+            out.append([CI_RUN_NAMES[r["id"]], w["name"], secs(pv), secs(rv), f"{rv / pv:.2f}×"])
+    return table(["Pion / Rust library", "Workload", "Pion (`--release`)", "Rust (`--release`)", "Rust time / Pion time"],
+                 ["---", "---", "---:", "---:", "---:"], out)
+
+
+def render_ci_loop_run(classic, http):
+    return ci_loop_run_rows(True)
+
+
+def render_ci_loop_run_design(classic, http):
+    return ci_loop_run_rows(False)
+
+
 V2_BENCHES = ["json_query", "bytecode_vm", "mt_log_pipeline_1t", "mt_log_pipeline_4t"]
 V2_HEAD = {"c": "C (`-O2`)", "moonbit": "MoonBit", "zig": "Zig", "rust": "Rust", "go": "Go", "pion": "**Pion**"}
 
@@ -361,6 +438,10 @@ def render_http_service_short(classic, http):
 
 
 RENDER = {
+    "ci-loop": render_ci_loop,
+    "ci-loop-run": render_ci_loop_run,
+    "ci-loop-run-design": render_ci_loop_run_design,
+    "ci-loop-semver": render_ci_loop_semver,
     "classic-best": render_classic_best,
     "classic-full": render_classic_full,
     "classic-rss": render_classic_rss,
