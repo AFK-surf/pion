@@ -18,6 +18,35 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export PION_CACHE_DIR="$TMP/cas"
+UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
+IS_NATIVE_WIN=0
+IS_NATIVE_MSVC=0
+case "$UNAME_S" in
+  MINGW*|MSYS*|CYGWIN*)
+    IS_NATIVE_WIN=1
+    case "${CC:-}" in
+      *clang-cl*|*clang-cl.exe|*clang-cl.EXE) IS_NATIVE_MSVC=1 ;;
+    esac
+    if [ "${PION_WIN_ABI:-}" = "msvc" ]; then
+      IS_NATIVE_MSVC=1
+    fi
+    ;;
+esac
+IS_NATIVE_MINGW=0
+if [ "$IS_NATIVE_WIN" -eq 1 ] && [ "$IS_NATIVE_MSVC" -eq 0 ]; then
+  IS_NATIVE_MINGW=1
+fi
+MINGW_CC=""
+if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+  MINGW_CC="x86_64-w64-mingw32-gcc"
+elif [ "$IS_NATIVE_WIN" -eq 1 ] && command -v gcc >/dev/null 2>&1 &&
+     gcc -dumpmachine 2>/dev/null | grep -qiE 'x86_64.*mingw'; then
+  MINGW_CC="gcc"
+fi
+MINGW_NM="x86_64-w64-mingw32-nm"
+command -v "$MINGW_NM" >/dev/null 2>&1 || MINGW_NM="nm"
+MINGW_AR="x86_64-w64-mingw32-ar"
+command -v "$MINGW_AR" >/dev/null 2>&1 || MINGW_AR="ar"
 
 WS="$TMP/ws"
 mkdir -p "$WS/pkg_a/src" "$WS/pkg_a/csrc" "$WS/pkg_b/src" "$WS/app/src"
@@ -282,8 +311,88 @@ grep -q '^\.subsections_via_symbols$' "$MAC_ARM_ASM" || { echo "FAIL: arm64_appl
 grep -q '^\.subsections_via_symbols$' "$MAC_X64_ASM" || { echo "FAIL: amd64_apple asm missing .subsections_via_symbols" >&2; exit 1; }
 echo "[PASS] p98: QBE amd64_win COFF sections/jump-tables + Apple .subsections_via_symbols"
 
+# Launch the two >65,279-section COFF big-obj background builds before section 2
+# (GNU as takes ~20-35 s on each) so they overlap sections 2-5 and join at the end.
+if [ -n "$MINGW_CC" ]; then
+  python3 - "$TMP/bigobj.s" <<'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    for i in range(66000):
+        f.write(f'.section .text$f_{i},"xr"\n.linkonce one_only\n.globl f_{i}\nf_{i}:\n\tret\n')
+    f.write('.section .text$main,"xr"\n.linkonce one_only\n.globl main\nmain:\n\tcall f_0\n\txorl %eax,%eax\n\tret\n')
+PYEOF
+  bg_start "$TMP/bigobj.log" sh -euc '
+    "$3" -Wa,-mbig-obj -c "$1/bigobj.s" -o "$1/bigobj.o"
+    "$2" rcs "$1/libbigobj.a" "$1/bigobj.o"
+    "$3" -Wl,--gc-sections "$1/bigobj.o" -o "$1/bigobj.exe"
+  ' bigobj "$TMP" "$MINGW_AR" "$MINGW_CC"
+  BIGOBJ_PID="$BG_PID"
+
+  # Real manifest `c_sources` >65,600-section COFF big-obj via `pionc build --target amd64_win`.
+  CBIG="$TMP/c_bigobj_pkg"
+  mkdir -p "$CBIG/src" "$CBIG/csrc"
+  cat > "$CBIG/pion.toml" <<'EOF'
+[package]
+name = "c_bigobj_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/big.c"]
+EOF
+  cat > "$CBIG/src/main.pion" <<'EOF'
+extern "C" fn cbig_live() -> Int
+
+pub fn main(world : World) -> Int {
+  io_println(world, cbig_live().to_string())
+  0
+}
+EOF
+  python3 - "$CBIG/csrc/big.c" <<'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write("#include <stdint.h>\nint64_t cbig_live(void) { return 42; }\n")
+    for i in range(65600):
+        f.write(f"int cbig_d_{i} = {i + 1};\n")
+    for i in range(16):
+        f.write(f"int cbig_f_{i}(void) {{ return cbig_d_{i}; }}\n")
+PYEOF
+  CBIG_RT_LIB=""
+  if [ "$IS_NATIVE_MINGW" -eq 1 ] && [ -n "${PION_RT_LIB:-}" ] && [ -f "$PION_RT_LIB" ]; then
+    CBIG_RT_LIB="$PION_RT_LIB"
+  fi
+  bg_start "$TMP/cbig.log" sh -euc '
+    if [ -n "$5" ]; then
+      PION_RT_LIB="$5" CC="$4" PION_CACHE_DIR="$1/cas_cbig" \
+        "$2" build --release --target amd64_win -o "$1/c_bigobj.exe" "$3"
+    else
+      env -u PION_RT_LIB CC="$4" PION_CACHE_DIR="$1/cas_cbig" \
+        "$2" build --release --target amd64_win -o "$1/c_bigobj.exe" "$3"
+    fi
+    # Confirm big.c genuinely exceeds the 65,279-section standard COFF limit (COFF BigObj).
+    python3 - "$1/cas_cbig" <<'\''PYEOF'\''
+import glob, os, struct, sys
+max_sec = 0
+for p in glob.glob(os.path.join(sys.argv[1], "**", "*.o"), recursive=True):
+    with open(p, "rb") as f:
+        hdr = f.read(56)
+    if len(hdr) >= 56:
+        sig1, sig2, ver = struct.unpack_from("<HHH", hdr, 0)
+        if sig1 == 0 and sig2 == 0xFFFF and ver >= 2:
+            nsec = struct.unpack_from("<I", hdr, 44)[0]
+            if nsec > max_sec:
+                max_sec = nsec
+assert max_sec > 65279, f"FAIL: expected COFF BigObj (>65279 sections) in {sys.argv[1]}, max={max_sec}"
+print(f"p98 c_bigobj COFF BigObj verified: {max_sec} sections (>65279)")
+PYEOF
+  ' cbig "$TMP" "$PIONC" "$CBIG" "$MINGW_CC" "$CBIG_RT_LIB"
+  CBIG_PID="$BG_PID"
+fi
+
 # 2. Native host build & run + GC effectiveness check.
 HOST_BIN="$TMP/app_gc"
+if [ "$IS_NATIVE_WIN" -eq 1 ]; then
+  HOST_BIN="$TMP/app_gc.exe"
+fi
 "$PIONC" build --release -o "$HOST_BIN" "$WS/app"
 HOST_OUT="$("$HOST_BIN" | tr -d '\r')"
 WANT_OUT="alpha_from_a:priv_a|beta_from_b:priv_b|103|999|79"
@@ -292,7 +401,6 @@ if [ "$HOST_OUT" != "$WANT_OUT" ]; then
   exit 1
 fi
 
-UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
 if command -v nm >/dev/null 2>&1; then
   case "$UNAME_S" in
     MINGW*|MSYS*|CYGWIN*)
@@ -307,7 +415,8 @@ if command -v nm >/dev/null 2>&1; then
       DEAD_RE='dead_bloat_fn_0\|dead_match_jtbl_fn\|dead_priv_local_fn\|k1a_dead_c_bloat_fn'
       ;;
   esac
-  if nm "$HOST_BIN" 2>/dev/null | grep -v '^[[:space:]]*U ' | grep -q "$DEAD_RE"; then
+  nm --defined-only "$HOST_BIN" > "$TMP/host_nm.txt"
+  if grep -q "$DEAD_RE" "$TMP/host_nm.txt"; then
     echo "FAIL: dead symbols survived in GC'd native binary" >&2
     exit 1
   fi
@@ -338,6 +447,9 @@ EOF
     cp "$WS/app/pion.toml" "$WS/app/pion.toml.bak"
     cp "$WS/app_nogc.toml" "$WS/app/pion.toml"
     HOST_NOGC="$TMP/app_nogc"
+    if [ "$IS_NATIVE_WIN" -eq 1 ]; then
+      HOST_NOGC="$TMP/app_nogc.exe"
+    fi
     "$PIONC" build --release -o "$HOST_NOGC" "$WS/app"
     mv "$WS/app/pion.toml.bak" "$WS/app/pion.toml"
     SZ_GC="$(wc -c < "$HOST_BIN" | tr -d ' ')"
@@ -527,22 +639,18 @@ EOF
   "$QBE_BIN" -t amd64_win -o "$TMP/loc2.s" "$TMP/loc2.ssa"
 fi
 
-if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-  MINGW_NM="x86_64-w64-mingw32-nm"
-  command -v "$MINGW_NM" >/dev/null 2>&1 || MINGW_NM="nm"
-  MINGW_AR="x86_64-w64-mingw32-ar"
-  command -v "$MINGW_AR" >/dev/null 2>&1 || MINGW_AR="ar"
-  WIN_EXE="$TMP/app_win_gc.exe"
-  env -u PION_RT_LIB CC=x86_64-w64-mingw32-gcc "$PIONC" build --release --target amd64_win -o "$WIN_EXE" "$WS/app"
-  # MinGW GCC's default PE linker script KEEP()s `.pdata*` for C sources unless
-  # compiled with `-fno-asynchronous-unwind-tables`, so check Pion QBE symbols here.
-  "$MINGW_NM" --defined-only "$WIN_EXE" > "$TMP/win_nm.txt"
-  if grep -q 'dead_bloat_fn_0\|dead_match_jtbl_fn\|dead_priv_local_fn' "$TMP/win_nm.txt"; then
-    echo "FAIL: dead Pion symbols survived in MinGW amd64_win .exe" >&2
-    exit 1
-  fi
-  cp "$WS/app/pion.toml" "$WS/app/pion.toml.bak"
-  cat > "$WS/app/pion.toml" <<'EOF'
+if [ -n "$MINGW_CC" ]; then
+  if [ "$IS_NATIVE_MINGW" -eq 1 ]; then
+    # Reuse the section-2 native GC binary ($HOST_BIN, already verified against
+    # WANT_OUT) and warm CAS/PION_RT_LIB, while still exercising fail-closed
+    # MINGW_NM --defined-only and explicit `[link.windows]` + `--target amd64_win`.
+    "$MINGW_NM" --defined-only "$HOST_BIN" > "$TMP/win_nm.txt"
+    if grep -q 'dead_bloat_fn_0\|dead_match_jtbl_fn\|dead_priv_local_fn' "$TMP/win_nm.txt"; then
+      echo "FAIL: dead Pion symbols survived in MinGW amd64_win .exe" >&2
+      exit 1
+    fi
+    cp "$WS/app/pion.toml" "$WS/app/pion.toml.bak"
+    cat > "$WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -554,23 +662,57 @@ pkg_b = { path = "../pkg_b" }
 [link.windows]
 flags = ["-Wl,--no-gc-sections"]
 EOF
-  WIN_NOGC="$TMP/app_win_nogc.exe"
-  env -u PION_RT_LIB CC=x86_64-w64-mingw32-gcc "$PIONC" build --release --target amd64_win -o "$WIN_NOGC" "$WS/app"
-  mv "$WS/app/pion.toml.bak" "$WS/app/pion.toml"
-  WSZ_GC="$(wc -c < "$WIN_EXE" | tr -d ' ')"
-  WSZ_NOGC="$(wc -c < "$WIN_NOGC" | tr -d ' ')"
-  WDIFF=$((WSZ_NOGC - WSZ_GC))
-  echo "[PASS] p98: MinGW cross amd64_win GC=${WSZ_GC}B vs no-GC=${WSZ_NOGC}B (saved ${WDIFF}B)"
-  if [ "$WDIFF" -lt 32768 ]; then
-    echo "FAIL: expected >=32KB savings on MinGW amd64_win (saved ${WDIFF}B)" >&2
-    exit 1
+    WIN_NOGC="$TMP/app_win_nogc.exe"
+    CC="$MINGW_CC" "$PIONC" build --release --target amd64_win -o "$WIN_NOGC" "$WS/app"
+    mv "$WS/app/pion.toml.bak" "$WS/app/pion.toml"
+    WSZ_NOGC="$(wc -c < "$WIN_NOGC" | tr -d ' ')"
+    WDIFF=$((WSZ_NOGC - SZ_GC))
+    echo "[PASS] p98: MinGW native amd64_win ([link.windows] + --target amd64_win) GC=${SZ_GC}B vs no-GC=${WSZ_NOGC}B (saved ${WDIFF}B)"
+    if [ "$WDIFF" -lt 32768 ]; then
+      echo "FAIL: expected >=32KB savings on MinGW amd64_win (saved ${WDIFF}B)" >&2
+      exit 1
+    fi
+  else
+    WIN_EXE="$TMP/app_win_gc.exe"
+    env -u PION_RT_LIB CC="$MINGW_CC" "$PIONC" build --release --target amd64_win -o "$WIN_EXE" "$WS/app"
+    # MinGW GCC's default PE linker script KEEP()s `.pdata*` for C sources unless
+    # compiled with `-fno-asynchronous-unwind-tables`, so check Pion QBE symbols here.
+    "$MINGW_NM" --defined-only "$WIN_EXE" > "$TMP/win_nm.txt"
+    if grep -q 'dead_bloat_fn_0\|dead_match_jtbl_fn\|dead_priv_local_fn' "$TMP/win_nm.txt"; then
+      echo "FAIL: dead Pion symbols survived in MinGW amd64_win .exe" >&2
+      exit 1
+    fi
+    cp "$WS/app/pion.toml" "$WS/app/pion.toml.bak"
+    cat > "$WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { path = "../pkg_a" }
+pkg_b = { path = "../pkg_b" }
+
+[link.windows]
+flags = ["-Wl,--no-gc-sections"]
+EOF
+    WIN_NOGC="$TMP/app_win_nogc.exe"
+    env -u PION_RT_LIB CC="$MINGW_CC" "$PIONC" build --release --target amd64_win -o "$WIN_NOGC" "$WS/app"
+    mv "$WS/app/pion.toml.bak" "$WS/app/pion.toml"
+    WSZ_GC="$(wc -c < "$WIN_EXE" | tr -d ' ')"
+    WSZ_NOGC="$(wc -c < "$WIN_NOGC" | tr -d ' ')"
+    WDIFF=$((WSZ_NOGC - WSZ_GC))
+    echo "[PASS] p98: MinGW cross amd64_win GC=${WSZ_GC}B vs no-GC=${WSZ_NOGC}B (saved ${WDIFF}B)"
+    if [ "$WDIFF" -lt 32768 ]; then
+      echo "FAIL: expected >=32KB savings on MinGW amd64_win (saved ${WDIFF}B)" >&2
+      exit 1
+    fi
   fi
 
   if [ -x "$QBE_BIN" ]; then
-    x86_64-w64-mingw32-gcc -Wa,-mbig-obj -c "$TMP/dup1.s" -o "$TMP/dup1.o"
-    x86_64-w64-mingw32-gcc -Wa,-mbig-obj -c "$TMP/dup2.s" -o "$TMP/dup2.o"
+    "$MINGW_CC" -Wa,-mbig-obj -c "$TMP/dup1.s" -o "$TMP/dup1.o"
+    "$MINGW_CC" -Wa,-mbig-obj -c "$TMP/dup2.s" -o "$TMP/dup2.o"
     # Positive control: dup1.o alone MUST link cleanly, and -Xlinker --stack -Xlinker 33554432,65536 sets PE32+ header.
-    x86_64-w64-mingw32-gcc -Wl,--gc-sections -Xlinker --stack -Xlinker 33554432,65536 "$TMP/dup1.o" -o "$TMP/dup_ok.exe"
+    "$MINGW_CC" -Wl,--gc-sections -Xlinker --stack -Xlinker 33554432,65536 "$TMP/dup1.o" -o "$TMP/dup_ok.exe"
     python3 - "$TMP/dup_ok.exe" <<'PYEOF'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
@@ -583,7 +725,7 @@ reserve, commit = struct.unpack_from("<QQ", data, opt_off + 72)
 assert reserve == 33554432 and commit == 65536, f"FAIL(mingw): reserve={reserve} commit={commit}"
 PYEOF
     # Negative check: dup1.o + dup2.o MUST fail and explicitly name dup_strong.
-    if x86_64-w64-mingw32-gcc -Wl,--gc-sections "$TMP/dup1.o" "$TMP/dup2.o" -o "$TMP/dup.exe" 2>"$TMP/dup_err.txt"; then
+    if "$MINGW_CC" -Wl,--gc-sections "$TMP/dup1.o" "$TMP/dup2.o" -o "$TMP/dup.exe" 2>"$TMP/dup_err.txt"; then
       echo "FAIL: duplicate strong symbol unexpectedly linked cleanly on MinGW" >&2
       exit 1
     fi
@@ -593,10 +735,10 @@ PYEOF
     fi
     echo "[PASS] p98: duplicate strong symbol rejected on MinGW COFF (single-obj OK, dup named dup_strong)"
 
-    x86_64-w64-mingw32-gcc -Wa,-mbig-obj -c "$TMP/loc1.s" -o "$TMP/loc1.o"
-    x86_64-w64-mingw32-gcc -Wa,-mbig-obj -c "$TMP/loc2.s" -o "$TMP/loc2.o"
-    x86_64-w64-mingw32-gcc -Wl,--gc-sections "$TMP/loc1.o" "$TMP/loc2.o" -o "$TMP/loc_gc.exe"
-    x86_64-w64-mingw32-gcc -Wl,--no-gc-sections "$TMP/loc1.o" "$TMP/loc2.o" -o "$TMP/loc_nogc.exe"
+    "$MINGW_CC" -Wa,-mbig-obj -c "$TMP/loc1.s" -o "$TMP/loc1.o"
+    "$MINGW_CC" -Wa,-mbig-obj -c "$TMP/loc2.s" -o "$TMP/loc2.o"
+    "$MINGW_CC" -Wl,--gc-sections "$TMP/loc1.o" "$TMP/loc2.o" -o "$TMP/loc_gc.exe"
+    "$MINGW_CC" -Wl,--no-gc-sections "$TMP/loc1.o" "$TMP/loc2.o" -o "$TMP/loc_nogc.exe"
     python3 - "$TMP/loc_gc.exe" "$TMP/loc_nogc.exe" "$UNAME_S" <<'PYEOF'
 import os, re, subprocess, sys
 gc_exe, nogc_exe, uname_s = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -651,73 +793,6 @@ else:
 PYEOF
     echo "[PASS] p98: same-name local .linkonce one_only binding verified (get_a->AAA, get_b->BBB) & 64KB dead local data GC'd"
   fi
-
-  # >65,279 COFF sections big-obj assemble + archive + link test (asm).
-  python3 - "$TMP/bigobj.s" <<'PYEOF'
-import sys
-with open(sys.argv[1], "w") as f:
-    for i in range(66000):
-        f.write(f'.section .text$f_{i},"xr"\n.linkonce one_only\n.globl f_{i}\nf_{i}:\n\tret\n')
-    f.write('.section .text$main,"xr"\n.linkonce one_only\n.globl main\nmain:\n\tcall f_0\n\txorl %eax,%eax\n\tret\n')
-PYEOF
-  # GNU as takes ~20-35 s on each >65,279-section object: this one and the
-  # c_sources one below are built in their own process groups and joined at the end.
-  bg_start "$TMP/bigobj.log" sh -euc '
-    x86_64-w64-mingw32-gcc -Wa,-mbig-obj -c "$1/bigobj.s" -o "$1/bigobj.o"
-    "$2" rcs "$1/libbigobj.a" "$1/bigobj.o"
-    x86_64-w64-mingw32-gcc -Wl,--gc-sections "$1/bigobj.o" -o "$1/bigobj.exe"
-  ' bigobj "$TMP" "$MINGW_AR"
-  BIGOBJ_PID="$BG_PID"
-
-  # Real manifest `c_sources` >65,600-section COFF big-obj via `pionc build --target amd64_win`.
-  CBIG="$TMP/c_bigobj_pkg"
-  mkdir -p "$CBIG/src" "$CBIG/csrc"
-  cat > "$CBIG/pion.toml" <<'EOF'
-[package]
-name = "c_bigobj_pkg"
-version = "0.1.0"
-
-[link]
-c_sources = ["csrc/big.c"]
-EOF
-  cat > "$CBIG/src/main.pion" <<'EOF'
-extern "C" fn cbig_live() -> Int
-
-pub fn main(world : World) -> Int {
-  io_println(world, cbig_live().to_string())
-  0
-}
-EOF
-  python3 - "$CBIG/csrc/big.c" <<'PYEOF'
-import sys
-with open(sys.argv[1], "w") as f:
-    f.write("#include <stdint.h>\nint64_t cbig_live(void) { return 42; }\n")
-    for i in range(65600):
-        f.write(f"int cbig_d_{i} = {i + 1};\n")
-    for i in range(16):
-        f.write(f"int cbig_f_{i}(void) {{ return cbig_d_{i}; }}\n")
-PYEOF
-  bg_start "$TMP/cbig.log" sh -euc '
-    env -u PION_RT_LIB CC=x86_64-w64-mingw32-gcc PION_CACHE_DIR="$1/cas_cbig" \
-      "$2" build --release --target amd64_win -o "$1/c_bigobj.exe" "$3"
-    # Confirm big.c genuinely exceeds the 65,279-section standard COFF limit (COFF BigObj).
-    python3 - "$1/cas_cbig" <<'\''PYEOF'\''
-import glob, os, struct, sys
-max_sec = 0
-for p in glob.glob(os.path.join(sys.argv[1], "**", "*.o"), recursive=True):
-    with open(p, "rb") as f:
-        hdr = f.read(56)
-    if len(hdr) >= 56:
-        sig1, sig2, ver = struct.unpack_from("<HHH", hdr, 0)
-        if sig1 == 0 and sig2 == 0xFFFF and ver >= 2:
-            nsec = struct.unpack_from("<I", hdr, 44)[0]
-            if nsec > max_sec:
-                max_sec = nsec
-assert max_sec > 65279, f"FAIL: expected COFF BigObj (>65279 sections) in {sys.argv[1]}, max={max_sec}"
-print(f"p98 c_bigobj COFF BigObj verified: {max_sec} sections (>65279)")
-PYEOF
-  ' cbig "$TMP" "$PIONC" "$CBIG"
-  CBIG_PID="$BG_PID"
 fi
 
 # 4. MSVC lld-link & link.exe verification (runs whenever clang + lld-link / link.exe are available).
@@ -1020,7 +1095,7 @@ EOF
       CLANG_BIN_NAT="$(cygpath -w "$CLANG_BIN")"
     fi
     rm -f "$CL_ARGV_LOG" "$CL_DRY_LOG" "$TMP/cl_out_${CASE}.exe"
-    PION_CACHE_DIR="$TMP/cas_cl_${CASE}" \
+    PION_CACHE_DIR="$TMP/cas_cl_shared" \
       PION_RT_LIB="$DUMMY_RT" \
       P98_REAL_CLANG="$CLANG_BIN_NAT" \
       P98_CL_ARGV_LOG="$CL_ARGV_LOG_NAT" \

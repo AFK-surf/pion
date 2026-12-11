@@ -1365,6 +1365,37 @@ WIN_CSTUB_OUT3="$("$TMP_DIR/win_cstub_3.exe" | tr -d '\r')"
 echo "[PASS] Windows cstub CAS (cold -> warm HIT -> header edit MISS) + extern \"C\" fn value smoke"
 seg_mark "[5/5] cstub CAS"
 
+# V1 benchmark checksums (`run --release`, timings printed for reference only):
+# launched here so it overlaps parallel cstub CAS (MinGW), locked git dependency,
+# and the tail of the other background steps (joined by bg_task_join_all below).
+bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" sh -eu -c '
+  ms() {
+    _t="$(date +%s%N 2>/dev/null || true)"
+    case "$_t" in
+      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
+      *) echo $((_t / 1000000)) ;;
+    esac
+  }
+  verify_bench() {
+    name="$1"
+    expected="$2"
+    shift 2
+    tb0=$(ms)
+    got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d "\r")"
+    tb1=$(ms)
+    echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='"'"'${got}'"'"'"
+    if [ "$got" != "$expected" ]; then
+      echo "FAIL: ${name} checksum mismatch! expected='"'"'${expected}'"'"' got='"'"'${got}'"'"'" >&2
+      exit 1
+    fi
+  }
+  verify_bench nbody "-0.169075164 -0.169083134"
+  verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
+  verify_bench fannkuchredux "73196 38"
+  verify_bench mandelbrot_mt "6351041 721219984" -- 4
+  verify_bench hashmap_str "200000 208681440 205599 815496841"
+'
+
 # Multi-file parallel (--jobs 2) Windows cstub CAS E2E (< 15s):
 #   1) MSYS2 gcc/g++: par_lib (2 .c + 2 .cpp + par_hdr.h) + par_app (1 .c + test)
 #   2) LLVM clang.exe/clang++.exe + VS2022 MSVC (when installed, e.g. GitHub Actions windows-latest)
@@ -1605,36 +1636,6 @@ WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 seg_mark "[5/5] locked git dependency"
 
-
-# V1 benchmark checksums (`run --release`, timings printed for reference only):
-# a background step that overlaps the tail of the other background steps.
-bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" sh -eu -c '
-  ms() {
-    _t="$(date +%s%N 2>/dev/null || true)"
-    case "$_t" in
-      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
-      *) echo $((_t / 1000000)) ;;
-    esac
-  }
-  verify_bench() {
-    name="$1"
-    expected="$2"
-    shift 2
-    tb0=$(ms)
-    got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d "\r")"
-    tb1=$(ms)
-    echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='"'"'${got}'"'"'"
-    if [ "$got" != "$expected" ]; then
-      echo "FAIL: ${name} checksum mismatch! expected='"'"'${expected}'"'"' got='"'"'${got}'"'"'" >&2
-      exit 1
-    fi
-  }
-  verify_bench nbody "-0.169075164 -0.169083134"
-  verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
-  verify_bench fannkuchredux "73196 38"
-  verify_bench mandelbrot_mt "6351041 721219984" -- 4
-  verify_bench hashmap_str "200000 208681440 205599 815496841"
-'
 FP_ASM_WAS_RUNNING=0
 if bg_task_running fp_asm; then FP_ASM_WAS_RUNNING=1; fi
 bg_task_join_all
