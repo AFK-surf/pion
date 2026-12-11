@@ -22,6 +22,12 @@
 #      private read-only `Array[Send]` lookup table, which stay immortalized
 #      and frozen (native and TSan); the warm-up's mutable global stays with
 #      the main thread (SPEC.md §4.2 `pion_enter_mt` contract (5)).
+#   4. Breaking contract (5) (`--no-main`): after the same warm-up and
+#      `pion_enter_mt()`, a host thread reads the warm-up's `mut`-field struct
+#      global through a release (inline RC) export. Its retain of the global's
+#      tid-1 child must abort with "rc on non-owning thread" (native, ASan,
+#      TSan), never count it in `shared_rc` and free it under its owner (the
+#      double free a host app hit).
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -36,7 +42,7 @@ RT_NATIVE="${PION_RT_LIB:-$ROOT_DIR/runtime/pion_rt.c}"
 SRC="$SCRIPT_DIR/mut_global_mt_owned.pion"
 EXPECTED="mut_global_mt_owned tot=23695341 seen=40014 total=20 names=40 hold=shared-7 log=done"
 
-echo "=== [1/3] mutable globals stay owned by the main thread after spawn ==="
+echo "=== [1/4] mutable globals stay owned by the main thread after spawn ==="
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build -o "$TMP_DIR/dev" "$SRC"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/rel" "$SRC"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --emit-obj "$TMP_DIR/rel.o" "$SRC"
@@ -128,7 +134,7 @@ for KIND in address thread; do
   echo "  -fsanitize=$KIND: OK"
 done
 
-echo "=== [2/3] package initialized after host pion_enter_mt(): mutable globals immortalized ==="
+echo "=== [2/4] package initialized after host pion_enter_mt(): mutable globals immortalized ==="
 cat > "$TMP_DIR/late.pion" <<'PION'
 pub struct Payload {
   pub tag : Int
@@ -210,7 +216,7 @@ if [ "$HAVE_TSAN" = 1 ]; then
   [ "$TSAN_OUT" = "$LATE_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
-echo "=== [3/3] single-threaded warm-up, then host pion_enter_mt(): Send / read-only tables stay frozen ==="
+echo "=== [3/4] single-threaded warm-up, then host pion_enter_mt(): Send / read-only tables stay frozen ==="
 cat > "$TMP_DIR/warm.pion" <<'PION'
 pub struct Payload {
   pub tag : Int
@@ -304,4 +310,84 @@ if [ "$HAVE_TSAN" = 1 ]; then
   [ "$TSAN_OUT" = "$WARM_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
+echo "=== [4/4] host thread touching a single-threaded mutable global after pion_enter_mt() aborts ==="
+cat > "$TMP_DIR/owned.pion" <<'PION'
+struct State {
+  mut hits : Int
+  name : String
+}
+
+let STATE : State = State::{ hits: 0, name: "state_" + (7).to_string() }
+
+pub extern "C" fn ffi_state_len() -> Int = "pion_mgo_state_len" {
+  STATE.hits = STATE.hits + 1
+  STATE.name.length()
+}
+
+pub extern "C" fn ffi_state_touch() -> Int = "pion_mgo_state_touch" {
+  let held = [STATE.name, STATE.name]
+  held.length() + held[0].length()
+}
+PION
+PION_CACHE_DIR="$CAS_DIR/owned" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/owned.o" \
+  --emit-ssa "$TMP_DIR/owned.ssa" "$TMP_DIR/owned.pion"
+[ "$(grep -c 'call \$__pion_mg_imm(l ' "$TMP_DIR/owned.ssa")" = 1 ] ||
+  { echo "FAIL: STATE must be published via \$__pion_mg_imm" >&2; exit 1; }
+cat > "$TMP_DIR/owned_host.c" <<'EOF'
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "pion_rt.h"
+
+extern int32_t pion_mgo_state_len(void);
+extern int32_t pion_mgo_state_touch(void);
+
+static int32_t g_touch[2];
+
+static void *host_thread(void *p) {
+    (void)p;
+    g_touch[0] = pion_mgo_state_touch();
+    g_touch[1] = pion_mgo_state_touch();
+    return NULL;
+}
+
+int main(void) {
+    /* Single-threaded warm-up: STATE and its name belong to tid 1. */
+    if (pion_mgo_state_len() != 7) return 1;
+    pion_enter_mt();
+    pthread_t th;
+    if (pthread_create(&th, NULL, host_thread, NULL) != 0) return 1;
+    pthread_join(th, NULL);
+    /* Reached only if the foreign retains went through. */
+    printf("SURVIVED touch=%d,%d len=%d\n", g_touch[0], g_touch[1], pion_mgo_state_len());
+    return 0;
+}
+EOF
+# expect_rc_owner <label> <binary> [env...]: non-zero exit, the abort message
+# on stderr, and no sanitizer report.
+expect_rc_owner() {
+  LABEL="$1"
+  BIN="$2"
+  shift 2
+  RC=0
+  env "$@" "$BIN" >"$TMP_DIR/owned.out" 2>"$TMP_DIR/owned.err" || RC=$?
+  if [ "$RC" -eq 0 ] || ! grep -q 'rc on non-owning thread' "$TMP_DIR/owned.err" ||
+    grep -q 'Sanitizer' "$TMP_DIR/owned.err"; then
+    echo "FAIL: $LABEL: a foreign retain of a tid-1 object must abort (exit $RC)" >&2
+    cat "$TMP_DIR/owned.out" "$TMP_DIR/owned.err" >&2
+    exit 1
+  fi
+  echo "  $LABEL: aborted (exit $RC): $(grep -m1 'rc on non-owning thread' "$TMP_DIR/owned.err")"
+}
+"$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/owned_host.c" "$TMP_DIR/owned.o" "$RT_NATIVE" \
+  -lm -lpthread -o "$TMP_DIR/owned_host"
+expect_rc_owner native "$TMP_DIR/owned_host"
+for KIND in address thread; do
+  if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
+  if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
+  "$CC_BIN" -O1 -g "-fsanitize=$KIND" -I"$ROOT_DIR/runtime" "$TMP_DIR/owned_host.c" "$TMP_DIR/owned.o" \
+    "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/owned_$KIND"
+  expect_rc_owner "-fsanitize=$KIND" "$TMP_DIR/owned_$KIND" \
+    ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
+done
 echo "[PASS] mut_global_mt_owned"

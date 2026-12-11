@@ -1214,7 +1214,7 @@ typedef void (*PionDropFn)(void *payload);
 typedef struct PionHeader {
     uint32_t owner_tid;        // Thread ID of creator; 0 = FROZEN/SHARED (atomic mode)
     uint32_t local_rc;         // Non-atomic RC used while owner_tid == current_tid
-    _Atomic uint32_t shared_rc;// Atomic RC used once owner_tid == 0 (or cross-thread dec)
+    _Atomic uint32_t shared_rc;// Atomic RC used once owner_tid == 0 (frozen)
     uint16_t type_tag;         // PionTag (String=1, Bytes=2, Array=3, Struct=4, Enum=5, Closure=6, Map=7, Channel=8, Mutex=9, Atomic=10)
     uint16_t flags;            // bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN, bits 4..7: 12-class slab id (Wasm32 uses bits 8..11), bit 12: DROP_MASK (0x1000, native hdr->drop_fn stores a raw 64-bit RC slot bitmask for slots 0..62), bit 13: DROP_OPS (0x2000, native hdr->drop_fn points to const PionTypeOps { drop, freeze }), bit 14: CLO_FREEZE (0x4000, legacy bootstrap compat), bit 15: NAMED_FN (0x8000, static named-fn closure header with canonical target symbol at payload +8)
     PionDropFn drop_fn;        // Nullable destructor for releasing child pointers
@@ -1268,17 +1268,21 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 **Memory & Biased RC:**
 - `void* pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);`
 - `void  pion_rc_inc(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
-  non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0`, else atomic `shared_rc`)
+  non-atomic `local_rc` when `owner_tid == pion_cur_tid()`, non-atomic `shared_rc` on frozen objects while the runtime is in single-threaded mode `g_pion_mt == 0`, else atomic `shared_rc`;
+  an unfrozen object of another thread (`owner_tid != 0`, not the caller's tid, including a foreign thread whose tid is still lazily `0`) aborts with `rc on non-owning thread` and never touches `shared_rc`, whose `1 -> 0` drop would otherwise free an object its owner still holds)
 - `void  pion_rc_dec(void *obj);` (no-op if NULL or `PION_FLAG_IMMORTAL`;
   non-atomic `local_rc` / single-threaded frozen `shared_rc`, atomic in multi-threaded mode;
-  frees + calls `drop_fn` when total RC hits 0)
+  frees + calls `drop_fn` when total RC hits 0;
+  aborts with `rc on non-owning thread` on another thread's unfrozen object, as `pion_rc_inc` does)
 - `void  pion_rc_inc_mask(void *base, uint64_t mask);` (native only — never emitted on Wasm32, which calls the on-demand pure-Wasm `__pion_rtw2_rc_inc_mask(l base, l mask)` with the same slot semantics instead: batched bitmask RC increment over 8-byte pointer slots `((void **)base)[i]` for each set bit `i` in `mask`, hoisting thread ID lookup once across the batch;
-  delegates to `pion_rc_inc` under `PION_PROF` or non-owner/shared objects.
+  delegates to `pion_rc_inc` under `PION_PROF` or non-owner/shared objects;
+  a slot holding another thread's unfrozen object aborts with `rc on non-owning thread`, as `pion_rc_inc` does.
   A heap struct update `T::{ ..b, f: v }` (non-generic;
   `b` is the variable with the most slots reading its same field, ties to the first, and needs `>= 4` such slots — `>= 5` on Wasm32, whose 2..4-slot structs keep the box-call constructor) copies those slots raw after `pion_alloc_uninit` — one `memcpy` of the whole payload (Wasm32: `memory.copy`) from `11` copied slots, otherwise 8-byte `loadl`/`storel` pairs — stores only the other slots, and retains the copied plus borrowed RC slots with one 63-slot-chunked mask call that leaves out owned overrides;
   `--profile` builds retain each copied slot with `pion_rc_inc` at its site)
 - `void  pion_rc_dec_mask(void *base, uint64_t mask);` (native only — never emitted on Wasm32: batched bitmask RC decrement over 8-byte pointer slots `((void **)base)[i]` for each set bit `i` in `mask`, hoisting thread ID lookup once across the batch;
-  delegates to `pion_rc_dec` under `PION_PROF` or non-owner/shared objects)
+  delegates to `pion_rc_dec` under `PION_PROF` or non-owner/shared objects;
+  a slot holding another thread's unfrozen object aborts with `rc on non-owning thread`, as `pion_rc_dec` does)
 - `uint64_t pion_cur_tid(void);` (`1` while single-threaded (`g_pion_mt == 0`);
   otherwise the calling thread's non-zero biased-RC tid, lazily assigned to a foreign thread on first call.
   Native release inline RC (`inline_native_rc_ssa`) calls it at most once per invocation of a function with expanded RC sites, from an entry-block prologue that caches `%_rc_tid = pion_mt_flag ? pion_cur_tid() : 1`. Each expanded `pion_rc_inc` / `pion_rc_dec` site updates `local_rc` non-atomically iff `owner_tid == %_rc_tid` (thread-owned objects, single- and multi-threaded alike);
@@ -1292,6 +1296,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   (4) the first single-threaded-to-multi-threaded `pion_enter_mt()` call binds tid `1` to the calling thread, unless another thread already owns it through a single-threaded `#thread_local` initialization (the caller then borrows tid `1` only to freeze the deferred roots and takes a fresh tid): if any thread currently has a live single-threaded Pion frame, that thread itself must perform the first `pion_enter_mt()` call (native release inline RC keeps `%_rc_tid = 1` cached in live single-threaded frames and unfrozen single-threaded objects held by or passed into such frames have `owner_tid == 1`, so no other thread may take tid `1` while a single-threaded Pion frame is live);
   when no Pion frame is live (for example during cold startup before the first FFI call), any host thread may call `pion_enter_mt()` before concurrent threads enter Pion.
   (5) a mutable `!Send` top-level binding of a package initialized while single-threaded (not immortalized, see `pion_rc_immortalize`) belongs to the thread holding tid `1`, like any other unfrozen object: after `pion_enter_mt()` other host threads must not read or write it, directly or through an exported function (as no `spawn` body can);
+  a host thread that does takes a reference to it with `pion_rc_inc` / `pion_rc_dec` (or their mask forms), which abort with `rc on non-owning thread` rather than count it in `shared_rc` and free it under its owner;
   a package initialized after `pion_enter_mt()` immortalizes them, so its exported functions may read them from any thread.
   A table that host threads read concurrently after a single-threaded warm-up and `pion_enter_mt()` must therefore be a `Send` binding (`ImmArray`, `ImmBytes`, an immutable struct, ...) or a private read-only `Array[T]` / `FixedArray[T]` / `Bytes` lookup table with a `Send` element type: both are still immortalized and deep-frozen by `pion_enter_mt()`. Foreign non-`scope` threads entering after `pion_enter_mt()` start with lazy `tls->tid == 0` until their first allocation/`pion_tls_mt()` call;
   RC/freeze checks require `cur_tid != 0` so a foreign thread never misidentifies a frozen `owner_tid == 0` object as thread-owned.)
