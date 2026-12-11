@@ -2523,162 +2523,183 @@ fn pir_loop_scan_pat_binds(
 /// (blocking mutable `TArray` hoisting) while continuing the scan so
 /// immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`)
 /// can still be safely hoisted whenever their binding is not shadowed/reassigned.
+///|
+fn pir_expr_has_user_eq(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LBin(op, l, r, _) => {
+      if op == "==" || op == "!=" {
+        let lty = l_expr_ty(l)
+        let target_ty = if qbe_ty_has_untyped_result(lty) || qbe_ty_has_untyped_option(lty) { l_expr_ty(r) } else { lty }
+        if qbe_type_needs_eq_fn(g, pir_unqual_local_ty(g, target_ty)) { return true }
+      }
+      pir_expr_has_user_eq(g, l) || pir_expr_has_user_eq(g, r)
+    }
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => pir_expr_has_user_eq(g, a)
+    LIte(c, t, eb, _) => pir_expr_has_user_eq(g, c) || pir_expr_has_user_eq(g, t) || pir_expr_has_user_eq(g, eb)
+    LCtor(_, _, xs, _) | LStruct(_, xs, _) | LTuple(xs, _) | LArrayLit(xs, _) | LPure(_, xs, _) => {
+      for x in xs { if pir_expr_has_user_eq(g, x) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn pir_loop_scan_block(
   pe : PirEmit,
   blk : LBlock,
   used_arrs : Array[String],
   used_counts : Map[String, Int],
+  field_cands : Map[String, (String, String, Ty, Ty)],
   disq_arrs : Map[String, Bool],
   loop_fresh : Map[String, Bool],
   resized_etys : Map[String, Bool],
   opaque_flag : Array[Bool],
   weight : Int,
 ) -> Unit {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
+  for st in blk.stmts {
+    match st {
       LSLet(n, _, init) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, init) { opaque_flag[0] = true }
         if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
         let is_new_fresh = if !pe.mut_vars.contains(n) && !pe.ssa_vals.contains(n) {
           match init {
             LArrayLit(_, _) => true
-            LPure(pn, _, _) =>
-              pn == "Pion.Array.new" ||
-              pn == "Pion.Array.with_capacity" ||
-              pn == "Pion.Array.make"
+            LPure(pn, _, _) => pn == "Pion.Array.new" || pn == "Pion.Array.with_capacity" || pn == "Pion.Array.make"
             _ => false
           }
-        } else {
-          false
-        }
-        if is_new_fresh {
-          loop_fresh.set(n, true)
-        } else if loop_fresh.length() > 0 {
-          loop_fresh.remove(n)
+        } else { false }
+        if is_new_fresh { loop_fresh.set(n, true) } else if loop_fresh.length() > 0 { loop_fresh.remove(n) }
+      }
+      LSLetTuple(ns, _, init) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, init) { opaque_flag[0] = true }
+        for nm in ns {
+          if pe.ssa_vals.contains(nm) { disq_arrs.set(nm, true) }
+          if loop_fresh.length() > 0 { loop_fresh.remove(nm) }
         }
       }
-      LSLetTuple(ns, _, _) => {
-        let mut j = 0
-        while j < ns.length() {
-          if pe.ssa_vals.contains(ns[j]) { disq_arrs.set(ns[j], true) }
-          if loop_fresh.length() > 0 { loop_fresh.remove(ns[j]) }
-          j = j + 1
-        }
-      }
-      LSAssign(n, _) => {
+      LSAssign(n, rhs) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, rhs) { opaque_flag[0] = true }
         if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
         if loop_fresh.length() > 0 { loop_fresh.remove(n) }
       }
       LSSetField(_, _, _, _, _) => opaque_flag[0] = true
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if !opaque_flag[0] {
+          for a in args { if pir_expr_has_user_eq(pe.g, pir_arg_expr(a)) { opaque_flag[0] = true; break } }
+        }
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
         if mut_outs.length() > 0 {
           opaque_flag[0] = true
-          let mut mi = 0
-          while mi < mut_outs.length() {
-            if pe.ssa_vals.contains(mut_outs[mi]) { disq_arrs.set(mut_outs[mi], true) }
-            if loop_fresh.length() > 0 { loop_fresh.remove(mut_outs[mi]) }
-            mi = mi + 1
+          for mo in mut_outs {
+            if pe.ssa_vals.contains(mo) { disq_arrs.set(mo, true) }
+            if loop_fresh.length() > 0 { loop_fresh.remove(mo) }
           }
         }
         match callee {
           CItem(_, _, _) | CClosure(_) => opaque_flag[0] = true
           CBuiltin(bname) => {
-            let is_hdr_use = bname == "Pion.Array.get" ||
-              bname == "Pion.Array.set" ||
-              bname == "Pion.Array.length" ||
-              bname == "Pion.FixedArray.get" ||
-              bname == "Pion.FixedArray.set" ||
-              bname == "Pion.FixedArray.length" ||
-              bname == "Pion.ImmArray.get" ||
-              bname == "Pion.ImmArray.length" ||
-              bname == "Pion.Bytes.get" ||
-              bname == "Pion.Bytes.set" ||
-              bname == "Pion.Bytes.length" ||
-              bname == "Pion.ImmBytes.get" ||
-              bname == "Pion.ImmBytes.length" ||
-              bname == "Pion.String.code_unit_at" ||
-              bname == "Pion.String.length"
-            let is_arr_resize = (starts_with_str(bname, "Pion.Array.") &&
-              !pir_is_non_resizing_array_builtin(bname)) ||
-              bname == "Pion.Bytes.take_imm"
+            let is_hdr_use = pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname)
+            let is_arr_resize = (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) || bname == "Pion.Bytes.take_imm"
             if is_hdr_use && args.length() > 0 {
               match args[0] {
                 AVal(LVar(aname, _)) => {
                   let prev = used_counts.get(aname).unwrap_or(0)
-                  if prev == 0 {
-                    used_arrs.push(aname)
-                  }
+                  if prev == 0 { used_arrs.push(aname) }
                   used_counts.set(aname, prev + weight)
+                }
+                AVal(LField(LVar(vname, _), fname, sty, fty)) if sty is TStruct(_, _) => {
+                  let k = vname + "." + fname
+                  let prev = used_counts.get(k).unwrap_or(0)
+                  if prev == 0 { used_arrs.push(k); field_cands.set(k, (vname, fname, sty, fty)) }
+                  used_counts.set(k, prev + weight)
                 }
                 _ => ()
               }
             } else if is_arr_resize && args.length() > 0 {
               let aexpr = pir_arg_expr(args[0])
               let is_fresh = match aexpr {
-                LVar(aname, _) => {
-                  disq_arrs.set(aname, true)
-                  loop_fresh.contains(aname)
-                }
+                LVar(aname, _) => { disq_arrs.set(aname, true); loop_fresh.contains(aname) }
                 _ => false
               }
               if !is_fresh {
                 match l_expr_ty(aexpr) {
-                  TArray(et) | TFixedArray(et) | TImmArray(et) =>
-                    resized_etys.set(ty_to_string(pir_unqual_local_ty(pe.g, et)), true)
+                  TArray(et) | TFixedArray(et) | TImmArray(et) => {
+                    let net = pir_unqual_local_ty(pe.g, et)
+                    if qbe_ty_has_param(net) { opaque_flag[0] = true } else { resized_etys.set(ty_to_string(net), true) }
+                  }
                   TBytes => resized_etys.set("Bytes", true)
                   _ => opaque_flag[0] = true
                 }
               }
-            } else if pir_is_runtime_op_builtin(bname, args.length()) {
-              opaque_flag[0] = true
-            }
+            } else if pir_is_runtime_op_builtin(bname, args.length()) { opaque_flag[0] = true }
           }
           _ => opaque_flag[0] = true
         }
       }
-      LSIf(_, tb, eb, dest, _) => {
+      LSIf(cond, tb, eb, dest, _) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, cond) { opaque_flag[0] = true }
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
-        let is_while_guard = dest.length() == 0 &&
-          eb.stmts.length() == 1 &&
-          (match eb.tail { None => true; Some(_) => false }) &&
-          (match eb.stmts[0] { LSBreak => true; _ => false })
-        let tb_w = if is_while_guard { weight } else { 1 }
-        pir_loop_scan_block(pe, tb, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w)
-        pir_loop_scan_block(pe, eb, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
+        let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
+        let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
+        let tb_w = if is_while_guard || is_and_rhs { weight } else { 1 }
+        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w)
+        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
       }
-      LSMatch(_, _, arms, dest, _) => {
+      LSMatch(scrut, _, arms, dest, _) => {
+        if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, scrut) { opaque_flag[0] = true }
         if dest.length() > 0 {
           if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
           if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
-        let mut ai = 0
-        while ai < arms.length() {
-          pir_loop_scan_pat_binds(arms[ai].pat, pe.ssa_vals, disq_arrs, loop_fresh)
-          pir_loop_scan_block(pe, arms[ai].body, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
-          ai = ai + 1
+        for arm in arms {
+          pir_loop_scan_pat_binds(arm.pat, pe.ssa_vals, disq_arrs, loop_fresh)
+          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
         }
       }
       LSLoop(inner) =>
-        pir_loop_scan_block(pe, inner, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4)
-      LSBreak | LSContinue | LSReturn(_) | LSAssert(_, _, _) | LSPanic(_, _) => ()
+        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4)
+      LSReturn(e) | LSAssert(e, _, _) => if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
     }
-    i = i + 1
+  }
+  match blk.tail {
+    Some(te) if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, te) => opaque_flag[0] = true
+    _ => ()
+  }
+}
+
+///|
+fn pir_is_container_len_builtin(bname : String) -> Bool {
+  bname == "Pion.Array.length" || bname == "Pion.FixedArray.length" ||
+  bname == "Pion.ImmArray.length" || bname == "Pion.Bytes.length" ||
+  bname == "Pion.ImmBytes.length" || bname == "Pion.String.length"
+}
+
+///|
+fn pir_container_key(e : LExpr) -> String {
+  match e {
+    LVar(a, _) => a
+    LField(LVar(v, _), f, TStruct(_, _), _) => v + "." + f
+    _ => ""
   }
 }
 
 ///|
 /// Matched bottom-tested `while` loop structure: optional pure condition-prefix
-/// statements (e.g. `let __len = xs.length()`) followed by `LSIf(cond, wbody, [LSBreak])`.
+/// statements (e.g. `let __len = xs.length()`) followed by `LSIf(cond, wbody, [LSBreak])`,
+/// optionally preceded by a short-circuit `&&` RHS block `LSIf(c1, tb, [false], t_and, TBool)`.
 struct PirWhileMatch {
   prefix : Array[LStmt]
   cond : LExpr
+  extra_cond_blk : Option[LBlock]
+  and_tmp : String
   wbody : LBlock
 }
 
@@ -2686,66 +2707,66 @@ struct PirWhileMatch {
 fn pir_is_pure_while_cond_prefix_stmt(s : LStmt) -> Bool {
   match s {
     LSCall(dest, TInt, CBuiltin(bname), args, mut_outs, false, _) =>
-      dest.length() > 0 &&
-      mut_outs.length() == 0 &&
-      args.length() == 1 &&
-      (bname == "Pion.Array.length" ||
-        bname == "Pion.FixedArray.length" ||
-        bname == "Pion.ImmArray.length" ||
-        bname == "Pion.Bytes.length" ||
-        bname == "Pion.ImmBytes.length" ||
-        bname == "Pion.String.length") &&
-      (match args[0] {
-        AVal(LVar(_, _)) => true
-        _ => false
-      })
+      dest.length() > 0 && mut_outs.length() == 0 && args.length() == 1 &&
+      pir_is_container_len_builtin(bname) &&
+      (match args[0] { AVal(e) => pir_container_key(e).length() > 0; _ => false })
     _ => false
   }
 }
 
 ///|
-/// Recognizes `LSLoop([prefix..., LSIf(cond, wbody, [LSBreak])])` where
-/// `prefix` contains at most 4 pure container-length loads feeding `cond` and
-/// never referenced inside `wbody`.
+/// Recognizes `LSLoop([prefix..., (LSIf(c1, tb, [false], t_and, TBool))?, LSIf(cond, wbody, [LSBreak])])`
+/// where `prefix` contains at most 4 pure container-length loads feeding `cond` and
+/// never referenced inside `wbody` (or redefined inside `tb`).
 fn pir_match_while_loop(body : LBlock) -> Option[PirWhileMatch] {
-  match body.tail {
-    Some(_) => return None
-    None => ()
-  }
+  if body.tail is Some(_) { return None }
   let n = body.stmts.length()
-  if n == 0 || n > 5 {
-    return None
-  }
-  let (cond, wbody) = match body.stmts[n - 1] {
-    LSIf(c, tb, eb, dest, _) =>
-      if dest.length() == 0 &&
-        eb.stmts.length() == 1 &&
-        (match eb.tail { None => true; Some(_) => false }) &&
-        (match eb.stmts[0] { LSBreak => true; _ => false }) {
-        (c, tb)
-      } else {
-        return None
-      }
+  if n == 0 || n > 6 { return None }
+  let (c_last, wbody) = match body.stmts[n - 1] {
+    LSIf(c, tb, eb, dest, _) if dest.length() == 0 && eb.stmts.length() == 1 &&
+      (match eb.tail { None => true; Some(_) => false }) &&
+      (match eb.stmts[0] { LSBreak => true; _ => false }) => (c, tb)
     _ => return None
   }
+  let mut cond = c_last
+  let mut extra_cond_blk : Option[LBlock] = None
+  let mut and_tmp = ""
+  let mut prefix_end = n - 1
+  if n >= 2 {
+    match (c_last, body.stmts[n - 2]) {
+      (LVar(t2, _), LSIf(c1, tb2, eb2, t1, TBool)) if t1.length() > 0 && t1 == t2 &&
+        eb2.stmts.length() == 0 &&
+        (match eb2.tail { Some(LLit("bool", "false", _)) => true; _ => false }) &&
+        (match tb2.tail { Some(_) => true; None => false }) &&
+        !pir_block_mentions_from(wbody.stmts, 0, wbody.tail, t1) => {
+        cond = c1
+        extra_cond_blk = Some(tb2)
+        and_tmp = t1
+        prefix_end = n - 2
+      }
+      _ => ()
+    }
+  }
+  if prefix_end > 4 { return None }
   let prefix : Array[LStmt] = []
   let mut i = 0
-  while i < n - 1 {
+  while i < prefix_end {
     let st = body.stmts[i]
-    if !pir_is_pure_while_cond_prefix_stmt(st) {
-      return None
-    }
+    if !pir_is_pure_while_cond_prefix_stmt(st) { return None }
     match st {
-      LSCall(dest, _, _, _, _, _, _) =>
-        if pir_block_mentions_from(wbody.stmts, 0, wbody.tail, dest) {
-          return None
+      LSCall(dest, _, _, _, _, _, _) => {
+        if pir_block_mentions_from(wbody.stmts, 0, wbody.tail, dest) { return None }
+        match extra_cond_blk {
+          Some(ecb) => if pir_block_mentions_from(ecb.stmts, 0, ecb.tail, dest) { return None }
+          None => ()
         }
+      }
       _ => return None
     }
     prefix.push(st)
     i = i + 1
   }
-  Some(PirWhileMatch::{ prefix: prefix, cond: cond, wbody: wbody })
+  Some(PirWhileMatch::{ prefix: prefix, cond: cond, extra_cond_blk: extra_cond_blk, and_tmp: and_tmp, wbody: wbody })
 }
 
 ///|
@@ -2764,81 +2785,35 @@ fn pir_resolve_lin_idx(
   lin_env : Map[String, (String, Int64, Int64)],
 ) -> Option[(String, Int64, Int64)] {
   match e {
-    LVar(v, TInt) =>
-      match lin_env.get(v) {
-        Some(t) => Some(t)
-        None => Some((v, 1L, 0L))
+    LVar(v, TInt) => Some(lin_env.get(v).unwrap_or((v, 1L, 0L)))
+    LBin("+", l, r, _) => {
+      let (k_opt, sub) = match pir_const_i64_of(r) {
+        Some(k) => (Some(k), l)
+        None => (pir_const_i64_of(l), r)
       }
-    LBin("+", l, r, _) =>
-      match pir_const_i64_of(r) {
-        Some(k) =>
-          if k >= 0L && k <= 2147483647L {
-            match pir_resolve_lin_idx(l, lin_env) {
-              Some((iv, sc, off)) =>
-                if off + k <= 2147483647L {
-                  Some((iv, sc, off + k))
-                } else {
-                  None
-                }
-              None => None
-            }
-          } else {
-            None
+      match k_opt {
+        Some(k) if k >= 0L && k <= 2147483647L =>
+          match pir_resolve_lin_idx(sub, lin_env) {
+            Some((iv, sc, off)) if off + k <= 2147483647L => Some((iv, sc, off + k))
+            _ => None
           }
-        None =>
-          match pir_const_i64_of(l) {
-            Some(k) =>
-              if k >= 0L && k <= 2147483647L {
-                match pir_resolve_lin_idx(r, lin_env) {
-                  Some((iv, sc, off)) =>
-                    if off + k <= 2147483647L {
-                      Some((iv, sc, off + k))
-                    } else {
-                      None
-                    }
-                  None => None
-                }
-              } else {
-                None
-              }
-            None => None
-          }
+        _ => None
       }
-    LBin("*", l, r, _) =>
-      match pir_const_i64_of(r) {
-        Some(sc) =>
-          if sc >= 1L && sc <= 16L {
-            match pir_resolve_lin_idx(l, lin_env) {
-              Some((iv, sc0, off0)) =>
-                if sc0 == 1L && off0 == 0L {
-                  Some((iv, sc, 0L))
-                } else {
-                  None
-                }
-              None => None
-            }
-          } else {
-            None
-          }
-        None =>
-          match pir_const_i64_of(l) {
-            Some(sc) =>
-              if sc >= 1L && sc <= 16L {
-                match pir_resolve_lin_idx(r, lin_env) {
-                  Some((iv, sc0, off0)) =>
-                    if sc0 == 1L && off0 == 0L {
-                      Some((iv, sc, 0L))
-                    } else {
-                      None
-                    }
-                  None => None
-                }
-              } else {
-                None
-              }
-            None => None
-          }
+    }
+    LBin("*", l, r, _) => {
+      let (sc_opt, sub) = match pir_const_i64_of(r) {
+        Some(sc) => (Some(sc), l)
+        None => (pir_const_i64_of(l), r)
       }
+      match sc_opt {
+        Some(sc) if sc >= 1L && sc <= 16L =>
+          match pir_resolve_lin_idx(sub, lin_env) {
+            Some((iv, sc0, off0)) if sc0 == 1L && off0 == 0L => Some((iv, sc, 0L))
+            _ => None
+          }
+        _ => None
+      }
+    }
     _ => None
   }
 }
@@ -2889,25 +2864,21 @@ fn pir_collect_bce_guards_block(
       LSCall(_, _, CBuiltin(bname), args, _, _, _) =>
         if pir_is_bce_index_builtin(bname) && args.length() >= 2 {
           match (args[0], args[1]) {
-            (AVal(LVar(aname, _)), AVal(idx_e)) =>
-              if hoisted_arr_hdrs.contains(aname) {
+            (AVal(ae), AVal(idx_e)) => {
+              let aname = pir_container_key(ae)
+              if aname.length() > 0 && hoisted_arr_hdrs.contains(aname) {
                 match pir_resolve_lin_idx(idx_e, lin_env) {
-                  Some((riv, sc, off)) =>
-                    if riv == iv {
-                      let k = pir_bce_guard_key(aname, iv, sc, off)
-                      if !seen.contains(k) {
-                        seen.set(k, true)
-                        guards.push(PirBceGuard::{
-                          arr: aname,
-                          scale: sc,
-                          offset: off,
-                          key: k,
-                        })
-                      }
+                  Some((riv, sc, off)) if riv == iv => {
+                    let k = pir_bce_guard_key(aname, iv, sc, off)
+                    if !seen.contains(k) {
+                      seen.set(k, true)
+                      guards.push(PirBceGuard::{ arr: aname, scale: sc, offset: off, key: k })
                     }
-                  None => ()
+                  }
+                  _ => ()
                 }
               }
+            }
             _ => ()
           }
         }
@@ -2934,59 +2905,27 @@ fn pir_collect_bce_guards_block(
 fn pir_collect_pat_vars(pat : LPat, out : Array[String]) -> Unit {
   match pat {
     LPVar(n, _) => out.push(n)
-    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
-      let mut i = 0
-      while i < subs.length() {
-        pir_collect_pat_vars(subs[i], out)
-        i = i + 1
-      }
-    }
+    LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => { for sub in subs { pir_collect_pat_vars(sub, out) } }
     _ => ()
   }
 }
 
 ///|
-fn pir_add_unique_str(
-  n : String,
-  seen : Map[String, Bool],
-  out : Array[String],
-) -> Unit {
-  if n.length() > 0 && !seen.contains(n) {
-    seen.set(n, true)
-    out.push(n)
-  }
+fn pir_add_unique_str(n : String, seen : Map[String, Bool], out : Array[String]) -> Unit {
+  if n.length() > 0 && !seen.contains(n) { seen.set(n, true); out.push(n) }
 }
 
 ///|
 /// Collects all unique variable names defined or written anywhere inside `blk`
-/// (including `LSLet`, `LSLetTuple`, `LSAssign`, `LSCall` `dest`/`mut_outs`,
-/// `LSIf`/`LSMatch` `dest`, and `LPat` bindings) in `O(|blk|)` so versioned
-/// BCE loops can snapshot and restore only those touched keys in `PirEmit`
-/// between `@wh_fast` and `@wh_slow` without cloning whole-function maps or
-/// guessing whether a stack-slot variable (`mut_vars`) is inner or outer.
-fn pir_collect_body_defs_all_block(
-  blk : LBlock,
-  seen : Map[String, Bool],
-  out : Array[String],
-) -> Unit {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
+/// in `O(|blk|)` so versioned BCE loops can snapshot/restore only touched keys.
+fn pir_collect_body_defs_all_block(blk : LBlock, seen : Map[String, Bool], out : Array[String]) -> Unit {
+  for st in blk.stmts {
+    match st {
       LSLet(n, _, _) | LSAssign(n, _) => pir_add_unique_str(n, seen, out)
-      LSLetTuple(ns, _, _) => {
-        let mut j = 0
-        while j < ns.length() {
-          pir_add_unique_str(ns[j], seen, out)
-          j = j + 1
-        }
-      }
+      LSLetTuple(ns, _, _) => { for nm in ns { pir_add_unique_str(nm, seen, out) } }
       LSCall(dest, _, _, _, mut_outs, _, _) => {
         pir_add_unique_str(dest, seen, out)
-        let mut j = 0
-        while j < mut_outs.length() {
-          pir_add_unique_str(mut_outs[j], seen, out)
-          j = j + 1
-        }
+        for mo in mut_outs { pir_add_unique_str(mo, seen, out) }
       }
       LSIf(_, tb, eb, dest, _) => {
         pir_add_unique_str(dest, seen, out)
@@ -2996,22 +2935,15 @@ fn pir_collect_body_defs_all_block(
       LSMatch(_, _, arms, dest, _) => {
         pir_add_unique_str(dest, seen, out)
         let pvars : Array[String] = []
-        let mut j = 0
-        while j < arms.length() {
-          pir_collect_pat_vars(arms[j].pat, pvars)
-          pir_collect_body_defs_all_block(arms[j].body, seen, out)
-          j = j + 1
+        for arm in arms {
+          pir_collect_pat_vars(arm.pat, pvars)
+          pir_collect_body_defs_all_block(arm.body, seen, out)
         }
-        j = 0
-        while j < pvars.length() {
-          pir_add_unique_str(pvars[j], seen, out)
-          j = j + 1
-        }
+        for pv in pvars { pir_add_unique_str(pv, seen, out) }
       }
       LSLoop(inner) => pir_collect_body_defs_all_block(inner, seen, out)
       _ => ()
     }
-    i = i + 1
   }
 }
 
