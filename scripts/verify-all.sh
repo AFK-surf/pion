@@ -480,6 +480,8 @@ for STD_PKG in $STD_E2E; do
   printf 'sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC2"\n' "$STD_PKG" >> "$E2E_CMDS"
 done
 cat >> "$E2E_CMDS" <<'E2E'
+# Site: pure-Pion SSG, Wasm32 ABI and the full headless Chrome layout/animation check (hoisted to start at t=0s and avoid tail straggler).
+sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 0
 # PR-3: multi-package workspace topological parallel build (hoisted to avoid 22s tail straggler).
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave J4b: Cargo-style package aliases, canonical package IDs, lockfile compat & C-export collision guard.
@@ -728,7 +730,6 @@ sh "$ROOT_DIR/tests/e2e/p144_cmp_index_proj_borrow/run_e2e.sh" "$PIONC2"  # shar
 sh "$ROOT_DIR/tests/e2e/borrow_oi_nonflat/run_e2e.sh" "$PIONC2"  # shard 2
 # P30-A: Bugs #9-#13 (Array/FixedArray::contains, tuple-Option-if match, E_CAPTURE_MUT_ASSIGN, Float bare lits, \u{...} escapes; native + ASan + Wasm32).
 sh "$ROOT_DIR/tests/e2e/p30a_bugs9_to_13/run_e2e.sh" "$PIONC2"  # shard 1
-sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p88_borrow_moveout/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/closure_early_ret_and_infer/run_e2e.sh" "$PIONC2"  # shard 2
