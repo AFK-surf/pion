@@ -2081,10 +2081,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - **Sidecars (`reach-v1`) and warm-cache rebuild (`reach_missing`)**: when active, each compiled dependency unit/chunk writes `$PION_CACHE_DIR/ssa/<key>.reach` and each test object writes `$PION_CACHE_DIR/testbin/<okey>.reach`, each carrying its bound object key and a full payload SHA-256 checksum.
     Local symbols are scoped by the host-path-independent four-tuple `(stable_pkg_id, logical_unit_id, chunk_idx, kind, sym)` (with test objects in `(stable_pkg_id, "testobj", 0)`).
     When hashing `pion_test_fn_<i>` definitions, the numeric index is stripped so inserting a test above does not disturb existing tests.
-    Strict `noline` normalization (`noline-v1`) strips only the `w <line>` immediate following `$pion_cstr_<id>` on `call $pion_panic(` and `call $pion_debug_assert(` lines;
+    Strict `noline` normalization (`noline-v1`) strips only the `w <line>` immediate following `$pion_cstr_<id>` (or its chunk-promoted `$pion_pkg_u<8hex>_pion_cstr_<id>` form) on `call $pion_panic(` and `call $pion_debug_assert(` lines;
     all other calls, data, and comments are hashed verbatim.
     Each test's fingerprint (`test_fp`) hashes its iterative Tarjan SCC closure (`H_scc`), the ordered `init_consts` root sequence invoked by test `$main` (`init_order_fp`, order-preserving),
-    and when opaque native code is linked, the exported C callback roots (`extern "C" fn`) and non-framework `export data` roots.
+    and when opaque native code is linked, the exported C callback roots (`extern "C" fn`) and non-framework `export data` roots (excluding chunk-promoted internal `pion_pkg_u<8hex>_*` symbols).
     **FFI boundary contract**: native C code may call back into Pion only through `extern "C" fn` and read exported static data;
     calling internal mangled Pion symbols directly is outside the supported contract.
     On a warm CAS `.o` or `testmeta` hit whose `.reach` sidecar is missing, `pionc` re-emits SSA only (skipping QBE) to rebuild `.reach` and reports `reach_missing` in CAS traces;
