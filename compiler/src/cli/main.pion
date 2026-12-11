@@ -28887,7 +28887,7 @@ fn drv_fsum_path(cache_dir : String, key : String) -> String {
 /// by function key, so equal summaries always encode to equal texts.
 fn drv_fsum_encode(s : FileSigsSummary) -> String {
   let sb = StringBuilder()
-  sb.write_string("fsum2\nh ")
+  sb.write_string("fsum3\nh ")
   sb.write_string(s.sigs_hash)
   sb.write_string("\nu ")
   let mut i = 0
@@ -28902,6 +28902,7 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
   sb.write_string(if s.const_has_cycle { "1" } else { "0" })
   sb.write_string(if s.const_has_ambiguous_method { "1" } else { "0" })
   sb.write_string(if s.has_main { "1" } else { "0" })
+  sb.write_string(if s.has_body_extern { "1" } else { "0" })
   sb.write_string("\no ")
   sb.write_string(s.const_init_order.length().to_string())
   sb.write_string("\n")
@@ -28935,7 +28936,7 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
 /// Parses `drv_fsum_encode` output; `None` on any malformed or truncated text.
 fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
   let lines = drv_split_lines(txt)
-  if lines.length() < 7 || lines[0] != "fsum2" || lines[lines.length() - 1] != "end" {
+  if lines.length() < 7 || lines[0] != "fsum3" || lines[lines.length() - 1] != "end" {
     return None
   }
   if !drv_starts_with(lines[1], "h ") || !drv_starts_with(lines[2], "u ") ||
@@ -28965,13 +28966,14 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     }
   }
   let bits = slice_str(lines[3], 2, lines[3].length())
-  if bits.length() != 3 {
+  if bits.length() != 4 {
     return None
   }
   let b0 = str_code_at(bits, 0)
   let b1 = str_code_at(bits, 1)
   let b2 = str_code_at(bits, 2)
-  if (b0 != 48 && b0 != 49) || (b1 != 48 && b1 != 49) || (b2 != 48 && b2 != 49) {
+  let b3 = str_code_at(bits, 3)
+  if (b0 != 48 && b0 != 49) || (b1 != 48 && b1 != 49) || (b2 != 48 && b2 != 49) || (b3 != 48 && b3 != 49) {
     return None
   }
   let n_order = match slice_str(lines[4], 2, lines[4].length()).to_int() {
@@ -29021,6 +29023,7 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     const_has_cycle: b0 == 49,
     const_has_ambiguous_method: b1 == 49,
     has_main: b2 == 49,
+    has_body_extern: b3 == 49,
     unit_fn_effects: effects,
   })
 }
@@ -29613,6 +29616,126 @@ fn drv_cold_fsum_is_sig_safe(
 }
 
 ///|
+/// Whether parsed package files have a bodied `extern "C" fn` (`#any_thread`
+/// or not): the fact `summarize_file_sigs` reads from the signature rows
+/// (`sig_extern_has_body`).
+fn drv_pkg_has_body_extern(files : Array[SourceFile]) -> Bool {
+  let mut fi = 0
+  while fi < files.length() {
+    let decls = files[fi].decls
+    let mut di = 0
+    while di < decls.length() {
+      match decls[di] {
+        DExternFn(ed) if ed.has_body => return true
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  false
+}
+
+///|
+/// Key of a whole-package "type-checked input set" record (`fsum:` domain,
+/// `usig/<key>.fsum`, own `tcset-v1` tag so it never meets a signature summary
+/// key): the compiler fingerprint, the package name, every unit's path and
+/// source content hash in order, each length-prefixed, and the signature
+/// environment (this multi-file path has no imports).
+fn drv_tcset_key(
+  compiler_fp : String,
+  pkg_name : String,
+  paths : Array[String],
+  src_hashes : Array[String],
+  sig_env : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("tcset-v1\n")
+  sb.write_string(compiler_fp.length().to_string())
+  sb.write_string(":")
+  sb.write_string(compiler_fp)
+  sb.write_string("\n")
+  drv_tcset_field(sb, pkg_name)
+  drv_tcset_field(sb, sig_env)
+  sb.write_string(paths.length().to_string())
+  sb.write_string("\n")
+  let mut i = 0
+  while i < paths.length() {
+    drv_tcset_field(sb, paths[i])
+    drv_tcset_field(sb, if i < src_hashes.length() { src_hashes[i] } else { "" })
+    i = i + 1
+  }
+  cas_tag_key(compiler_fp, sha256_hex(sb.to_string()))
+}
+
+///|
+fn drv_tcset_field(sb : StringBuilder, v : String) -> Unit {
+  sb.write_string(v.length().to_string())
+  sb.write_string(":")
+  sb.write_string(v)
+  sb.write_string("\n")
+}
+
+///|
+/// The exact value a `drv_tcset_key` record holds once the whole input set
+/// passed a complete source type check; anything else is a miss.
+fn drv_tcset_value(key : String) -> String {
+  "tcset-ok-v1\n" + key + "\n"
+}
+
+///|
+/// Whether the input set `key` is recorded as having passed a complete type
+/// check: the record is pinned and verified against eviction, and its text
+/// must equal `drv_tcset_value(key)` exactly.
+fn drv_tcset_hit(world : World, cache_dir : String, pin : DrvCasPinSession, pkg_name : String, key : String) -> Bool {
+  let p = drv_fsum_path(cache_dir, key)
+  let mut hit = false
+  if drv_env_str(world, "PION_SIG_FORCE_FULL") != "1" &&
+    drv_is_regular_file(p) &&
+    drv_cas_pin_and_verify_ex(world, cache_dir, pin, ["fsum:" + key], [p], false) {
+    match fs_read_if_exists(world, p) {
+      Ok(Some(t)) => hit = t == drv_tcset_value(key)
+      _ => ()
+    }
+  }
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1" {
+    let st = if hit { " HIT" } else { " MISS" }
+    io_eprintln(world, "[cas] tcset=" + pkg_name + st + " key=" + drv_prefix16(key))
+  }
+  hit
+}
+
+///|
+/// Publishes the `drv_tcset_key` record after the whole input set passed a
+/// complete source type check (a cold build or the full prepare path, never a
+/// selective check). A damaged record is replaced.
+fn drv_tcset_record(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  pkg_name : String,
+  key : String,
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Unit {
+  let p = drv_fsum_path(cache_dir, key)
+  let want = drv_tcset_value(key)
+  match fs_read_if_exists(world, p) {
+    Ok(Some(t)) => if t == want { return () } else { let _ = fs_remove(world, p) }
+    _ => ()
+  }
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" || drv_env_str(world, "PION_TRACE_CAS") == "1" {
+    io_eprintln(world, "[cas] tcset=" + pkg_name + " RECORD key=" + drv_prefix16(key))
+  }
+  if drv_write_cas_text_atomic(world, p, want) {
+    let ck = "fsum:" + key
+    drv_cas_pin_add(pin, ck)
+    new_keys.push(ck)
+    new_sizes.push(want.length().to_int64())
+  }
+}
+
+///|
 /// Records `usig/<key>.fsum` at the end of a cold multi-file build when all
 /// unit `.sigh` hashes exist on disk and `drv_cold_fsum_is_sig_safe` holds,
 /// so the very first incremental/no-op rebuild hits `fsum` immediately.
@@ -29648,6 +29771,7 @@ fn drv_record_cold_fsum(
   if drv_is_regular_file(fsum_p) {
     return ()
   }
+  let cold_has_body_extern = drv_pkg_has_body_extern(prep.pkg.files)
   let cold_summary = FileSigsSummary::{
     sigs_hash: prep.sigs_hash,
     const_units: prep.const_units,
@@ -29655,6 +29779,7 @@ fn drv_record_cold_fsum(
     const_has_cycle: false,
     const_has_ambiguous_method: false,
     has_main: prep.has_main,
+    has_body_extern: cold_has_body_extern,
     unit_fn_effects: prep.unit_fn_effects,
   }
   let txt = drv_fsum_encode(cold_summary)
@@ -30490,6 +30615,11 @@ fn drv_build_targets_with_pin(
     let mut const_units : Array[Int] = []
     let mut const_init_order : Array[String] = []
     let mut has_main = false
+    // Bodied `extern "C" fn`s (C export entries): a build may reuse cached units
+    // only once this exact input set is recorded as having passed a complete
+    // type check (`drv_tcset_key`); otherwise it takes the full prepare path.
+    let mut has_body_extern = false
+    let tcset_key = fn() { drv_tcset_key(compiler_fp, pkg_name, paths, src_hashes, "imports:0") }
     let mut unit_fn_effects : Map[String, SigFnEffect] = Map([])
     let mut prep_opt : Option[PreparedPackage] = None
     let parsed_dirty : Array[Option[SourceFile]] = []
@@ -30551,10 +30681,18 @@ fn drv_build_targets_with_pin(
         Err(e) => return Err(e)
       }
       drv_diag_phase(world, diag, "sig", sig_started)
-      if summary.const_has_cycle || summary.const_has_ambiguous_method {
+      has_body_extern = summary.has_body_extern
+      // Unless this input set is recorded as checked as a whole, type-check it
+      // completely here, as for a constant cycle, before any unit or link reuse
+      // (the one place that records it besides a cold build).
+      let tcset_miss = has_body_extern && !drv_tcset_hit(world, cache_dir, pin, pkg_name, tcset_key())
+      if summary.const_has_cycle || summary.const_has_ambiguous_method || tcset_miss {
         let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
           Err(diag_json) => return Err(diag_json)
           Ok(p) => p
+        }
+        if tcset_miss {
+          drv_tcset_record(world, cache_dir, pin, pkg_name, tcset_key(), unit_new_keys, unit_new_sizes)
         }
         sigs_hash = prep.sigs_hash
         const_units = prep.const_units
@@ -30579,6 +30717,11 @@ fn drv_build_targets_with_pin(
       const_init_order = prep.const_init_order
       has_main = prep.has_main
       unit_fn_effects = prep.unit_fn_effects
+      has_body_extern = drv_pkg_has_body_extern(prep.pkg.files)
+      if has_body_extern {
+        // A cold build checked every unit: record it so the first warm build hits.
+        drv_tcset_record(world, cache_dir, pin, pkg_name, tcset_key(), unit_new_keys, unit_new_sizes)
+      }
       prep_opt = Some(prep)
       // The global CAS per-file .sig and .stub for later incremental builds
       // are written once the units are compiled (`drv_write_unit_usig`), by
@@ -30989,13 +31132,17 @@ fn drv_build_targets_with_pin(
         None => {
           let selective_parse_started = drv_diag_now(world, diag)
           // Incremental selective frontend: parse full source only for missed/uncached units,
-          // and lightweight `.stub` for cached unchanged units!
+          // and lightweight `.stub` for cached unchanged units — unless the package has a
+          // bodied `extern "C" fn` (`#any_thread` or not, also reached from `spawn` through
+          // plain wrappers) and a non-`#thread_local` top-level `let` (the only taint seeds
+          // of this import-free path), in which case unchanged siblings need full bodies so
+          // cross-file taint checks match a cold build.
           let files : Array[SourceFile] = []
           let check_file : Array[Bool] = []
           let parse_diags : Array[Diagnostic] = []
           ui = 0
           while ui < n_units {
-            if is_miss[ui] || !has_usig[ui] {
+            if (has_body_extern && const_units.length() > 0) || is_miss[ui] || !has_usig[ui] {
               match parsed_dirty[ui] {
                 Some(sf) => files.push(sf)
                 None => {

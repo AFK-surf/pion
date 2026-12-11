@@ -21844,17 +21844,15 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       Some(b) => b
       None => false
     }
-    if tc.multi_pkg && (is_pub_c || export_internals) {
-      out.write_string("export ")
-    }
-    out.write_string("data ")
-    out.write_string(qbe_local_const_sym(g, cname))
-    out.write_string(" = align 8 { ")
-    match const_static_rhs.get(cname) {
-      Some(rhs) => out.write_string(rhs)
-      None => out.write_string("z 8")
-    }
-    out.write_string(" }\n")
+    qbe_emit_const_data_decl(
+      out,
+      g,
+      tc,
+      cname,
+      qbe_local_const_sym(g, cname),
+      tc.multi_pkg && (is_pub_c || export_internals),
+      const_static_rhs.get(cname),
+    )
     kci = kci + 1
   }
   out.write_string("\n")
@@ -22873,15 +22871,43 @@ fn qbe_match_direct_str1_const_init(
 }
 
 ///|
+/// Emits the global data slot for top-level `let` `cname`. Native class-2
+/// mutable `!Send` globals reserve `+8` for the ST-published ownership flag.
+fn qbe_emit_const_data_decl(
+  out : StringBuilder,
+  g : QbeGen,
+  tc : TypeChecker,
+  cname : String,
+  sym : String,
+  is_export : Bool,
+  static_rhs : Option[String],
+) -> Unit {
+  let has_mg_flag = !g.target_wasm && mg_const_class_of(tc, cname) == 2
+  if is_export { out.write_string("export ") }
+  out.write_string("data ")
+  out.write_string(sym)
+  out.write_string(" = align 8 { ")
+  match static_rhs {
+    Some(rhs) => {
+      out.write_string(rhs)
+      if has_mg_flag { out.write_string(", z 8") }
+    }
+    None => out.write_string(if has_mg_flag { "z 16" } else { "z 8" })
+  }
+  out.write_string(" }\n")
+}
+
+///|
 /// Publishes a freshly stored top-level `let` root. `Send`, closure and
 /// read-only lookup roots are immortalized (deep-frozen by `pion_enter_mt()`).
 /// A mutable `!Send` global (`mg_const_class == 2`, which `E_NOT_SEND` keeps off
 /// every `spawn`) stays a plain object of the thread holding tid `1`, so its
-/// writes keep non-atomic RC after `spawn`; only when the package initializes
-/// after `pion_enter_mt()` (its owner is then not tid `1`) does the file-local
-/// `$__pion_mg_imm` (suffixed `_<k>` past user C symbols) immortalize it as
-/// before. Wasm32 has a single thread.
-fn qbe_emit_const_root(g : QbeGen, owned_mut : Bool, reg : String) -> Unit {
+/// writes keep non-atomic RC after `spawn`; `$__pion_mg_imm` (suffixed `_<k>`
+/// past user C symbols) records `slot[1] = 1` when published while
+/// single-threaded (enforcing tid-1 ownership on reads via `pion_rc_mg_load`),
+/// and immortalizes it with `slot[1] = 0` when the package initializes after
+/// `pion_enter_mt()`. Wasm32 has a single thread.
+fn qbe_emit_const_root(g : QbeGen, owned_mut : Bool, reg : String, slot : String) -> Unit {
   if !owned_mut {
     qbe_emit(g, "call $pion_rc_immortalize(l " + reg + ")")
   } else if !g.target_wasm {
@@ -22896,10 +22922,10 @@ fn qbe_emit_const_root(g : QbeGen, owned_mut : Bool, reg : String) -> Unit {
       g.mg_imm_sym = "$" + cand
       g.extra_fns.push(
         "function " + g.mg_imm_sym +
-        "(l %o) {\n@start\n    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @ret\n@imm\n    call $pion_rc_immortalize(l %o)\n@ret\n    ret\n}\n\n",
+        "(l %o, l %s) {\n@start\n    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @st\n@imm\n    call $pion_rc_immortalize(l %o)\n    ret\n@st\n    %fp =l add %s, 8\n    storel 1, %fp\n    ret\n}\n\n",
       )
     }
-    qbe_emit(g, "call " + g.mg_imm_sym + "(l " + reg + ")")
+    qbe_emit(g, "call " + g.mg_imm_sym + "(l " + reg + ", l " + slot + ")")
   }
 }
 
@@ -22985,7 +23011,7 @@ fn qbe_emit_str1_const_batch(
   }
   let res = qbe_tmp(g)
   qbe_emit(g, res + " =l call " + callee_sym + "(l " + arg + ")")
-  qbe_emit_const_root(g, owned_mut, res)
+  qbe_emit_const_root(g, owned_mut, res, dst)
   qbe_emit(g, "storel " + res + ", " + dst)
   let ni = qbe_tmp(g)
   qbe_emit(g, ni + " =l add " + iv + ", 1")
@@ -23838,14 +23864,16 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
 
   let mut kci = 0
   while kci < g.const_order.length() {
-    out.write_string("export data $pion_const_")
-    out.write_string(g.const_order[kci])
-    out.write_string(" = align 8 { ")
-    match unit_static_rhs.get(g.const_order[kci]) {
-      Some(rhs) => out.write_string(rhs)
-      None => out.write_string("z 8")
-    }
-    out.write_string(" }\n")
+    let cname = g.const_order[kci]
+    qbe_emit_const_data_decl(
+      out,
+      g,
+      tc,
+      cname,
+      "$pion_const_" + cname,
+      true,
+      unit_static_rhs.get(cname),
+    )
     kci = kci + 1
   }
   out.write_string("\n")
@@ -24297,14 +24325,15 @@ pub fn emit_qbe_test_package_target_release_opts(
   let mut kci = 0
   while kci < g.const_order.length() {
     let cname = g.const_order[kci]
-    out.write_string("data ")
-    out.write_string(qbe_local_const_sym(g, cname))
-    out.write_string(" = align 8 { ")
-    match const_static_rhs.get(cname) {
-      Some(rhs) => out.write_string(rhs)
-      None => out.write_string("z 8")
-    }
-    out.write_string(" }\n")
+    qbe_emit_const_data_decl(
+      out,
+      g,
+      tc,
+      cname,
+      qbe_local_const_sym(g, cname),
+      false,
+      const_static_rhs.get(cname),
+    )
     kci = kci + 1
   }
   out.write_string("\n")
@@ -24694,14 +24723,15 @@ pub fn emit_qbe_benches_target(
   let mut kci = 0
   while kci < g.const_order.length() {
     let cname = g.const_order[kci]
-    out.write_string("data ")
-    out.write_string(qbe_local_const_sym(g, cname))
-    out.write_string(" = align 8 { ")
-    match const_static_rhs.get(cname) {
-      Some(rhs) => out.write_string(rhs)
-      None => out.write_string("z 8")
-    }
-    out.write_string(" }\n")
+    qbe_emit_const_data_decl(
+      out,
+      g,
+      tc,
+      cname,
+      qbe_local_const_sym(g, cname),
+      false,
+      const_static_rhs.get(cname),
+    )
     kci = kci + 1
   }
   out.write_string("data $__pion_bench_elapsed_us = align 8 { z 8 }\n\n")

@@ -219,7 +219,15 @@ fn pick[T: Zero + One]() -> T {
 
 ### E_NOT_SEND
 
-A `spawn` closure captures a mutable or non-`Send` local variable, or a bare `m.lock()` is called on a `Mutex[T]` whose `T` is non-`Send` (which would let a mutable reference escape past `unlock()`), or a `with_lock` callback returns a non-`Send` value that could alias the guarded payload. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)`, access non-`Send` mutex payloads through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`, or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel`, `Mutex` and top-level `let`, `move` or not, and in packages that use them so are closures, `dyn Trait` and generic values that may hide one, unless the closure is a known literal that captures none.
+A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` state, and a mutex must keep `!Send` values inside the lock.
+
+`spawn`: the closure captures a mutable or `!Send` local, or reaches a mutable `!Send` top-level `let` through the fns it calls (plain wrappers and local bodied `extern "C" fn`s included). Share through `Mutex::new(...)` / `AtomicInt::new(...)`; `move` transfers an owned value but does not make shared state safe.
+
+Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` callback returning a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
+
+`#any_thread` `extern "C" fn`: its parameters and return value must be `Send`, and it must not reach a mutable `!Send` top-level `let`, directly or through any fn or export it calls (unmarked ones included). Keep such state in `Mutex` / `AtomicInt` / `#thread_local`; `move` does not apply. An unmarked bodied `extern "C" fn` has no static entry check of its own (its host must follow the runtime threading contract), but its body is still traced whenever a `spawn` or an `#any_thread` fn reaches it.
+
+`Strong[T]` / `Weak[T]` belong to one thread: rejected in `spawn`, `Channel`, `Mutex`, and top-level `let` (`move` or not), and in packages using them so are closures, `dyn Trait`, and generic values unless a literal closure captures none.
 
 ```pion before
 pub fn run(world : World) -> Unit {
@@ -769,7 +777,7 @@ pub fn main() -> Int {
 
 ### E_HABIT_RUST_ATTR
 
-Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![verify]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
+Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![verify]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
 
 ```pion before
 #[inline]

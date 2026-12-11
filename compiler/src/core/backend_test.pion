@@ -2069,10 +2069,13 @@ test "mut_global_mt_owned: helper symbol avoids user C symbols" {
   let cr = check_source_files_full("mgo_sym", ["mgo_sym.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
-  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm_2(l %o) {", 0, ssa.length()), 1)
+  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm_2(l %o, l %s) {", 0, ssa.length()), 1)
   assert_eq(p30b_count_in_range(ssa, " $__pion_mg_imm(", 0, ssa.length()), 1)
-  assert_true(!ssa.contains("function $__pion_mg_imm(l %o)") && !ssa.contains("function $__pion_mg_imm_1("), ssa)
+  assert_true(!ssa.contains("function $__pion_mg_imm(l %o") && !ssa.contains("function $__pion_mg_imm_1("), ssa)
   assert_true(mgo_root_call(ssa, "REG").contains("call $__pion_mg_imm_2(l "), ssa)
+  assert_true(ssa.contains("data $pion_const_REG = align 8 { z 16 }"), ssa)
+  assert_true(ssa.contains("call $pion_rc_mg_load(l $pion_const_REG)"), ssa)
+  assert_true(!ssa.contains("call $pion_rc_mg_load(l $pion_const_LOG)"), ssa)
 }
 
 ///|
@@ -2168,12 +2171,161 @@ test "mut_global_mt_owned: only class-2 mutable globals skip immortalization" {
   assert_eq(p30b_count_in_range(ssa, "call $__pion_mg_imm(l ", 0, ssa.length()), 4 + 1 + 9)
   assert_true(mgo_root_call(ssa, "A4").contains("call $pion_rc_immortalize(l "), ssa)
   assert_true(mgo_root_call(ssa, "A9").contains("call $__pion_mg_imm(l "), ssa)
-  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm(l %o) {", 0, ssa.length()), 1)
-  assert_true(ssa.contains("    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @ret\n@imm\n    call $pion_rc_immortalize(l %o)"), ssa)
-  // Wasm32 runs one thread: mutable globals are stored as plain objects.
+  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm(l %o, l %s) {", 0, ssa.length()), 1)
+  assert_true(
+    ssa.contains(
+      "    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @st\n@imm\n    call $pion_rc_immortalize(l %o)\n    ret\n@st\n    %fp =l add %s, 8\n    storel 1, %fp\n    ret",
+    ),
+    ssa,
+  )
+  // Native class-2 globals carry a 16-byte slot `{ val, st_owned }` and load via
+  // `pion_rc_mg_load`; non-class-2 globals keep 8-byte slots and direct loads.
+  i = 0
+  while i < mg.length() {
+    assert_true(ssa.contains("data $pion_const_" + mg[i] + " = align 8 { z 16 }"), mg[i] + ": " + ssa)
+    assert_true(ssa.contains("call $pion_rc_mg_load(l $pion_const_" + mg[i] + ")"), mg[i] + ": " + ssa)
+    i = i + 1
+  }
+  i = 0
+  while i < imm.length() {
+    assert_true(ssa.contains("data $pion_const_" + imm[i] + " = align 8 { z 8 }"), imm[i] + ": " + ssa)
+    assert_true(!ssa.contains("call $pion_rc_mg_load(l $pion_const_" + imm[i] + ")"), imm[i] + ": " + ssa)
+    i = i + 1
+  }
+  // SSA order: in `touch()`, `pion_rc_mg_load(l $pion_const_CELL)` precedes its field load/store.
+  let touch_s = p18_find_from(ssa, "function w $pion_fn_touch(", 0)
+  let touch_e = p18_find_from(ssa, "\n}", touch_s)
+  assert_true(touch_s >= 0 && touch_e > touch_s, ssa)
+  let touch_body = slice_str(ssa, touch_s, touch_e)
+  let mg_call_pos = p18_find_from(touch_body, "call $pion_rc_mg_load(l $pion_const_CELL)", 0)
+  assert_true(mg_call_pos >= 0, touch_body)
+  assert_true(!touch_body.contains("loadl $pion_const_CELL"), touch_body)
+  // Wasm32 runs one thread: mutable globals are stored as plain 8-byte slots without guard.
   let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   assert_true(!wasm.contains("__pion_mg_imm"), wasm)
+  assert_true(!wasm.contains("pion_rc_mg_load"), wasm)
+  assert_true(wasm.contains("data $pion_const_CELL = align 8 { z 8 }"), wasm)
   assert_true(mgo_root_call(wasm, "SEND_S").contains("call $pion_rc_immortalize(l "), wasm)
+}
+
+///|
+test "extern param owner: bodied C export checks borrowed object params before body, no RC" {
+  let src =
+    #|pub struct Node { pub mut v : Int }
+    #|pub val struct P2 {
+    #|  a : Int
+    #|  b : Int
+    #|}
+    #|pub enum Color { Red, Green }
+    #|let SEEN : Array[Int] = [1]
+    #|pub extern "C" fn ex_obj(s : String, n : Node, xs : Array[Int], k : Int, p : Ptr, c : Color, oc : Option[Color], pv : P2, os : Option[String], f : (Int) -> Int, d : Double, b : Bool) -> Int = "ex_obj" {
+    #|  let _ = p
+    #|  let _ = c
+    #|  let _ = oc
+    #|  let _ = os
+    #|  let _ = d
+    #|  let _ = b
+    #|  n.v + s.length() + xs.length() + k + pv.a + f(SEEN.length())
+    #|}
+    #|pub extern "C" fn ex_scalar(k : Int, p : Ptr, c : Color, oc : Option[Color], pv : P2) -> Int = "ex_scalar" {
+    #|  let _ = p
+    #|  let _ = c
+    #|  let _ = oc
+    #|  k + pv.b
+    #|}
+    #|pub fn plain(s : String) -> Int { s.length() }
+  let cr = check_source_files_full("expo", ["expo.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let fs = p18_find_from(ssa, "function w $ex_obj(", 0)
+  let fe = p18_find_from(ssa, "\n}", fs)
+  assert_true(fs >= 0 && fe > fs, ssa)
+  let body = slice_str(ssa, fs, fe)
+  // Exactly the managed-object params (String, struct, Array, Option[String], closure).
+  let objs = ["%p0", "%p1", "%p2", "%p8", "%p9"]
+  let non = ["%p3", "%p4", "%p5", "%p6", "%p7", "%p10", "%p11"]
+  let mut i = 0
+  let mut last = -1
+  while i < objs.length() {
+    let at = p18_find_from(body, "call $pion_rc_param_owner(l " + objs[i] + ")", 0)
+    assert_true(at > last, objs[i] + ": " + body)
+    last = at
+    i = i + 1
+  }
+  i = 0
+  while i < non.length() {
+    assert_true(!body.contains("call $pion_rc_param_owner(l " + non[i] + ")"), non[i] + ": " + body)
+    i = i + 1
+  }
+  assert_eq(p30b_count_in_range(body, "call $pion_rc_param_owner(", 0, body.length()), objs.length())
+  // SSA order: the package-init prologue is the first call after the last
+  // check, and nothing but the checks is called before it; no load precedes it.
+  let init_at = p18_find_from(body, "call $pion_", last + 1)
+  assert_true(init_at > last, body)
+  let init_eol = p18_find_from(body, "\n", init_at)
+  let init_line = slice_str(body, init_at, if init_eol > init_at { init_eol } else { body.length() })
+  assert_true(init_line.contains("init_consts()"), init_line + "\n" + body)
+  let before_init = slice_str(body, 0, init_at)
+  assert_eq(p30b_count_in_range(before_init, "call ", 0, before_init.length()), objs.length())
+  assert_eq(p30b_count_in_range(before_init, "call $pion_rc_param_owner(", 0, before_init.length()), objs.length())
+  assert_true(!before_init.contains("load"), body)
+  // Borrowed: no implicit retain/release of the params.
+  assert_true(!body.contains("pion_rc_inc(l %p") && !body.contains("pion_rc_dec(l %p"), body)
+  // Scalar-only export and plain Pion fns carry no check.
+  let ss = p18_find_from(ssa, "function w $ex_scalar(", 0)
+  let se = p18_find_from(ssa, "\n}", ss)
+  assert_true(ss >= 0 && se > ss, ssa)
+  assert_true(!slice_str(ssa, ss, se).contains("pion_rc_param_owner"), slice_str(ssa, ss, se))
+  let ps = p18_find_from(ssa, "$pion_fn_plain(", 0)
+  let pe = p18_find_from(ssa, "\n}", ps)
+  assert_true(ps >= 0 && !slice_str(ssa, ps, pe).contains("pion_rc_param_owner"), ssa)
+  // Wasm32 (one thread) never emits the check.
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wasm.contains("pion_rc_param_owner"), wasm)
+}
+
+///|
+test "mut_global_mt_owned: static scalar FixedArray and cross-unit/cross-pkg reads use consistent 16-byte layout" {
+  // 1. Static scalar pub FixedArray (class 2) emits `{ l $__pion_imm_..., z 8 }` (flag 0)
+  //    while private scalar FixedArray (class 1) keeps 8-byte slot and no guard.
+  let f0 =
+    #|pub let FX_PUB : FixedArray[Int] = [1, 2, 3, 4, 5, 6, 7, 8]
+    #|let FX_PRIV : FixedArray[Int] = [1, 2, 3, 4, 5, 6, 7, 8]
+    #|pub struct Counter { mut n : Int }
+    #|pub let CNT : Counter = Counter::{ n: 41 }
+  let f1 =
+    #|pub fn read_cross_unit() -> Int {
+    #|  FX_PUB[0] + FX_PRIV[0] + CNT.n
+    #|}
+  let prep = match cli_prepare_qbe_units("mgo_xu", ["a.pion", "b.pion"], [f0, f1]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, e); return }
+  }
+  let u0 = emit_qbe_unit_entry_target_opts_syms(prep, 0, true, "", "", true, 0, false).ssa
+  let u1 = emit_qbe_unit_entry_target_opts_syms(prep, 1, true, "", "", true, 0, false).ssa
+  assert_true(u0.contains("export data $pion_const_FX_PUB = align 8 { l $__pion_imm_") && u0.contains(", z 8 }"), u0)
+  assert_true(u0.contains("export data $pion_const_CNT = align 8 { z 16 }"), u0)
+  assert_true(!u0.contains("export data $pion_const_FX_PRIV = align 8 { z 16 }"), u0)
+  assert_true(u1.contains("call $pion_rc_mg_load(l $pion_const_FX_PUB)"), u1)
+  assert_true(u1.contains("call $pion_rc_mg_load(l $pion_const_CNT)"), u1)
+  assert_true(!u1.contains("call $pion_rc_mg_load(l $pion_const_FX_PRIV)"), u1)
+
+  // 2. Cross-package read of pub class-2 global uses pion_rc_mg_load; Send global does not.
+  let dep_src =
+    #|pub struct Boxed { pub mut v : Int }
+    #|pub let SHARED_BOX : Boxed = Boxed::{ v: 9 }
+    #|pub let SEND_VAL : Int = 7
+  let dep_cr = check_source_files_with_imports("mgodep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let app_src =
+    #|import "mgodep"
+    #|pub fn read_dep() -> Int { mgodep::SHARED_BOX.v + mgodep::SEND_VAL }
+  let imp = [imported_pkg_new("mgodep", dep_cr.tc)]
+  let app_cr = check_source_files_with_imports("mgoapp", ["app.pion"], [app_src], imp, true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["mgodep"]).ssa
+  assert_true(app_ssa.contains("call $pion_rc_mg_load(l $pion_pkg_mgodep_const_SHARED_BOX)"), app_ssa)
+  assert_true(!app_ssa.contains("call $pion_rc_mg_load(l $pion_pkg_mgodep_const_SEND_VAL)"), app_ssa)
 }
 
 ///|

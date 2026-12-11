@@ -2028,6 +2028,16 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
       "remove `...` from `#wasm_import` `extern \"C\" fn` declaration",
     )
   }
+  if attrs.any_thread && !has_body {
+    p_err(
+      p,
+      attrs.any_thread_span,
+      "`#any_thread` is only allowed on an `extern \"C\" fn` with a body",
+      "bodied `extern \"C\" fn`",
+      "bodyless `extern \"C\" fn`",
+      "add a function body `{ ... }` or remove `#any_thread`",
+    )
+  }
   DExternFn(ExternFnDecl::{
     is_pub: is_pub,
     abi: abi,
@@ -2042,6 +2052,7 @@ fn p_parse_extern_fn_decl(p : Parser, is_pub : Bool, attrs : DeclAttrs, start_sp
     body: body,
     span: start_span,
     no_io: attrs.no_io,
+    any_thread: attrs.any_thread && has_body,
   })
 }
 
@@ -2188,6 +2199,16 @@ fn p_parse_impl_decl(
             "top-level `let`",
             "method",
             "move `#thread_local` directly above a top-level `let` declaration",
+          )
+        }
+        if m_attrs.any_thread {
+          p_err(
+            p,
+            m_attrs.any_thread_span,
+            "`#any_thread` is only allowed on bodied `extern \"C\" fn` declarations",
+            "bodied `extern \"C\" fn`",
+            "method",
+            "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
           )
         }
         let mspan = p_peek_span(p)
@@ -4611,17 +4632,19 @@ pub struct DeclAttrs {
   wasm_import_span : Span
   thread_local : Bool
   thread_local_span : Span
+  any_thread : Bool
+  any_thread_span : Span
 }
 
 ///|
 /// Names accepted by `p_parse_decl_attrs` (did-you-mean candidates).
 fn p_supported_attr_names() -> Array[String] {
-  ["derive", "no_io", "render_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
+  ["derive", "no_io", "render_thread", "any_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
 }
 
 ///|
 fn p_supported_attrs_msg() -> String {
-  "Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
+  "Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
 }
 
 ///|
@@ -4645,6 +4668,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut wasm_import_span = EMPTY_SPAN
   let mut thread_local = false
   let mut thread_local_span = EMPTY_SPAN
+  let mut any_thread = false
+  let mut any_thread_span = EMPTY_SPAN
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       THash => {
@@ -4668,6 +4693,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
         let is_known_attr = attr_name == "derive" ||
           attr_name == "no_io" ||
           attr_name == "render_thread" ||
+          attr_name == "any_thread" ||
           attr_name == "into" ||
           attr_name == "verify" ||
           attr_name == "verify_opaque" ||
@@ -4709,7 +4735,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             hint,
           )
         } else if is_inner &&
-        (attr_name == "derive" || attr_name == "into" || attr_name == "verify_opaque") {
+        (attr_name == "derive" || attr_name == "into" || attr_name == "verify_opaque" || attr_name == "any_thread") {
           attr_bad = true
           p_err(
             p,
@@ -4971,6 +4997,11 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           }
         } else if attr_name == "verify_opaque" {
           verify_opaque = true
+        } else if attr_name == "any_thread" {
+          any_thread = true
+          if any_thread_span.line == 0 {
+            any_thread_span = hash_sp
+          }
         }
         if has_bracket {
           if !is_known_attr {
@@ -4980,7 +5011,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
+              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -5042,6 +5073,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     wasm_import_span: wasm_import_span,
     thread_local: thread_local,
     thread_local_span: thread_local_span,
+    any_thread: any_thread,
+    any_thread_span: any_thread_span,
   }
 }
 
@@ -5411,6 +5444,16 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           "add a top-level `let` declaration after `#thread_local`",
         )
       }
+      if attrs.any_thread {
+        p_err(
+          p,
+          attrs.any_thread_span,
+          "`#any_thread` must be followed by a bodied `extern \"C\" fn` declaration",
+          "bodied `extern \"C\" fn`",
+          "end of file",
+          "add a bodied `extern \"C\" fn` declaration after `#any_thread`",
+        )
+      }
       break
     }
     let start_span = p_peek_span(p)
@@ -5436,6 +5479,16 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
             "move `#thread_local` directly above a top-level `let` declaration",
           )
         }
+        if attrs.any_thread {
+          p_err(
+            p,
+            attrs.any_thread_span,
+            "`#any_thread` is only allowed on bodied `extern \"C\" fn` declarations",
+            "bodied `extern \"C\" fn`",
+            "`import`",
+            "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
+          )
+        }
         imports.push(p_parse_import_decl(p, start_span))
         last_import_tok = p.pos - 1
         continue
@@ -5451,7 +5504,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       _ => ()
     }
     if p_peek_is_use_decl(p) {
-      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.verify || attrs.verify_opaque || attrs.has_wasm_import || attrs.thread_local {
+      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.verify || attrs.verify_opaque || attrs.has_wasm_import || attrs.thread_local || attrs.any_thread {
         p_err(
           p,
           start_span,
@@ -5509,6 +5562,30 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           )
       }
     }
+    if attrs.any_thread {
+      match p_peek_kind(p) {
+        TKwExtern =>
+          if is_val {
+            p_err(
+              p,
+              start_span,
+              "`val` modifier is only allowed on `struct` declarations",
+              "`struct`",
+              "`extern`",
+              "remove `val` before `extern`",
+            )
+          }
+        _ =>
+          p_err(
+            p,
+            attrs.any_thread_span,
+            "`#any_thread` is only allowed on bodied `extern \"C\" fn` declarations",
+            "bodied `extern \"C\" fn`",
+            "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
+            "move `#any_thread` directly above a bodied `extern \"C\" fn` declaration",
+          )
+      }
+    }
     if attrs.thread_local {
       let ok_tl = match p_peek_kind(p) {
         TKwLet => !is_val
@@ -5524,14 +5601,14 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
           "move `#thread_local` directly above a top-level `let` declaration",
         )
-      } else if attrs.verify || attrs.verify_opaque || attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import {
+      } else if attrs.verify || attrs.verify_opaque || attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import || attrs.any_thread {
         p_err(
           p,
           attrs.thread_local_span,
           "`#thread_local` cannot be combined with other declaration attributes",
           "`#thread_local` alone",
           "another attribute on `#thread_local let`",
-          "remove the other attribute (`#verify`, `#verify_opaque`, `#no_io`, `#render_thread`, `#derive`, `#into`, `#wasm_import`) from the `#thread_local let` declaration",
+          "remove the other attribute (`#verify`, `#verify_opaque`, `#no_io`, `#render_thread`, `#any_thread`, `#derive`, `#into`, `#wasm_import`) from the `#thread_local let` declaration",
         )
       }
     }

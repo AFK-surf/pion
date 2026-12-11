@@ -542,6 +542,12 @@ else
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 fi
 bg_task_low link_test "tests/e2e/p_link_test_section/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
+# Thread ownership of mutable globals and of borrowed C export parameters end to
+# end on Windows threads: Pion objects built by this pionc, C hosts linked by $CC
+# against $PION_RT_LIB (the fixtures of mut_global_mt_owned/run_e2e.sh [4/6] and
+# [6/6]); test_rt above only covers the runtime calls themselves.
+bg_task_low mgo_win "tests/e2e/mut_global_mt_owned/run_windows.sh" env CC="$CC" \
+  sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_windows.sh" "$PIONC"
 bg_task_low core_test "compiler core unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then

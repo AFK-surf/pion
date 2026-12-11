@@ -416,6 +416,9 @@ pub fn format_extern_fn_sig(ed : ExternFnDecl) -> String {
     }
     sb.write_string(") ")
   }
+  if ed.has_body && ed.any_thread {
+    sb.write_string("#any_thread ")
+  }
   sb.write_string("extern \"")
   sb.write_string(ed.abi)
   sb.write_string("\" fn ")
@@ -451,6 +454,13 @@ pub fn format_extern_fn_sig(ed : ExternFnDecl) -> String {
     sb.write_string(" { ... }")
   }
   sb.to_string()
+}
+
+///|
+/// Whether a `format_extern_fn_sig` row is a bodied `extern "C" fn` (an export).
+pub fn sig_extern_has_body(signature : String) -> Bool {
+  let n = signature.length()
+  n >= 8 && slice_str(signature, n - 8, n) == " { ... }"
 }
 
 ///|
@@ -16232,7 +16242,8 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
             if nl > start + 5 {
               local_fn_names.set(slice_str(src, start + 5, nl), true)
             }
-          } else if sig_starts_with_at(src, start, nl, "#derive(") {
+          } else if sig_starts_with_at(src, start, nl, "#derive(") ||
+            sig_starts_with_at(src, start, nl, "#any_thread extern ") {
             type_sb.write_string(slice_str(src, start, nl))
             type_sb.write_string("\n")
           }
@@ -16530,9 +16541,11 @@ fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstIni
     let mut li = 0
     while li < lines.length() {
       let line = lines[li]
-      if !starts_with_str(line, "#") || starts_with_str(line, "#derive(") {
+      if !starts_with_str(line, "#") || starts_with_str(line, "#derive(") || starts_with_str(line, "#any_thread ") {
         let mut s = line
         if starts_with_str(s, "#derive(Eq) ") {
+          s = slice_str(s, 12, s.length())
+        } else if starts_with_str(s, "#any_thread ") {
           s = slice_str(s, 12, s.length())
         }
         if starts_with_str(s, "pub ") {
@@ -23571,6 +23584,9 @@ pub struct FileSigsSummary {
   const_has_cycle : Bool
   const_has_ambiguous_method : Bool
   has_main : Bool
+  /// Any bodied `extern "C" fn` (C export entry, `#any_thread` or not): its
+  /// signature row ends with ` { ... }` (`format_extern_fn_sig`).
+  has_body_extern : Bool
   unit_fn_effects : Map[String, SigFnEffect]
 }
 
@@ -23650,6 +23666,7 @@ fn summarize_file_sigs_with_plan(
   let feff_lines : Array[String] = []
   let unknown_lines : Array[String] = []
   let mut has_main = false
+  let mut has_body_extern = false
   let mut handles = 0
   let mut fi = 0
   while fi < file_sigs.length() {
@@ -23675,6 +23692,8 @@ fn summarize_file_sigs_with_plan(
                 has_main = true
               } else if entry.kind == "const" && !starts_with_str(entry.signature, "#thread_local ") {
                 has_const = true
+              } else if entry.kind == "extern_fn" && sig_extern_has_body(entry.signature) {
+                has_body_extern = true
               }
               entries.push(entry)
             }
@@ -23731,6 +23750,7 @@ fn summarize_file_sigs_with_plan(
     const_has_cycle: plan.has_cycle,
     const_has_ambiguous_method: plan.has_ambiguous_method,
     has_main: has_main,
+    has_body_extern: has_body_extern,
     unit_fn_effects: parse_feff_lines(feff_lines),
   }
 }
@@ -24049,7 +24069,9 @@ fn extract_impl_sig_name(line : String) -> String {
 fn sig_extern_fn_name_offset(line : String) -> Int {
   let len = line.length()
   let mut off = 0
-  if starts_with_str(line, "#wasm_import(") {
+  if starts_with_str(line, "#any_thread ") {
+    off = 12
+  } else if starts_with_str(line, "#wasm_import(") {
     off = 13
     let mut in_str = false
     let mut esc = false

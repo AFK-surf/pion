@@ -22,12 +22,26 @@
 #      private read-only `Array[Send]` lookup table, which stay immortalized
 #      and frozen (native and TSan); the warm-up's mutable global stays with
 #      the main thread (SPEC.md §4.2 `pion_enter_mt` contract (5)).
-#   4. Breaking contract (5) (`--no-main`): after the same warm-up and
-#      `pion_enter_mt()`, a host thread reads the warm-up's `mut`-field struct
-#      global through a release (inline RC) export. Its retain of the global's
-#      tid-1 child must abort with "rc on non-owning thread" (native, ASan,
-#      TSan), never count it in `shared_rc` and free it under its owner (the
-#      double free a host app hit).
+#   4. Breaking contract (5) (`--no-main`): the warm-up's `mut`-field struct
+#      global is read through `pion_rc_mg_load` before any dereference (SSA
+#      order). A sequential single-threaded handoff to another OS thread, and
+#      the owner after `pion_enter_mt()`, read and mutate it; a host thread
+#      after `pion_enter_mt()` reading it through a scalar export (no RC), a
+#      `c_fn_ptr` callback or an export that retains its `String` child must
+#      abort with "wrong thread for global" before
+#      reading its content (native, ASan, TSan), never count the child in
+#      `shared_rc` and free it under its owner (the double free a host app hit).
+#   5. A cross-unit `#any_thread` export called legally by 8 host threads.
+#   6. Borrowed managed-object parameters of bodied C exports (SPEC.md §4.2)
+#      are owner-checked on entry by `pion_rc_param_owner` before the body
+#      reads them and without RC (`String.length()` alone does no RC): same
+#      thread, sequential ST handoff and frozen handles across threads pass,
+#      `Ptr` and scalars are never treated as objects, Wasm32 has no check,
+#      and a host thread passing the main thread's unfrozen `String` after
+#      `pion_enter_mt()` aborts with "rc on non-owning thread" (native, ASan,
+#      TSan).
+# The packages and C hosts of 4 and 6 live in fixtures.sh, shared with
+# run_windows.sh (the same hosts on Windows x64 threads, in scripts/test-windows.sh).
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -35,6 +49,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
+. "$SCRIPT_DIR/fixtures.sh"
 CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
 CC_BIN="${CC:-cc}"
@@ -42,7 +57,7 @@ RT_NATIVE="${PION_RT_LIB:-$ROOT_DIR/runtime/pion_rt.c}"
 SRC="$SCRIPT_DIR/mut_global_mt_owned.pion"
 EXPECTED="mut_global_mt_owned tot=23695341 seen=40014 total=20 names=40 hold=shared-7 log=done"
 
-echo "=== [1/4] mutable globals stay owned by the main thread after spawn ==="
+echo "=== [1/6] mutable globals stay owned by the main thread after spawn ==="
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build -o "$TMP_DIR/dev" "$SRC"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/rel" "$SRC"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --emit-obj "$TMP_DIR/rel.o" "$SRC"
@@ -72,14 +87,18 @@ for C in NAMES LUT SHARED TOTAL; do
     *) echo "FAIL: $C must stay immortalized: '$(root_call "$C")'" >&2; exit 1 ;;
   esac
 done
-[ "$(grep -c '^function \$__pion_mg_imm(l %o) {' "$TMP_DIR/rel.ssa")" = 1 ] ||
+[ "$(grep -c '^function \$__pion_mg_imm(l %o, l %s) {' "$TMP_DIR/rel.ssa")" = 1 ] ||
   { echo "FAIL: exactly one \$__pion_mg_imm helper expected" >&2; exit 1; }
 awk '/^function \$__pion_mg_imm/,/^}/' "$TMP_DIR/rel.ssa" | grep -q 'loaduw \$pion_mt_flag' ||
   { echo "FAIL: \$__pion_mg_imm must test pion_mt_flag" >&2; exit 1; }
+awk '/^function \$__pion_mg_imm/,/^}/' "$TMP_DIR/rel.ssa" | grep -q 'storel 1, %fp' ||
+  { echo "FAIL: \$__pion_mg_imm must mark ST-published slot[1] = 1" >&2; exit 1; }
+grep -q 'call \$pion_rc_mg_load(l \$pion_const_UI)' "$TMP_DIR/rel.ssa" ||
+  { echo "FAIL: class-2 global reads must go through pion_rc_mg_load" >&2; exit 1; }
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/w.ssa" \
   -o "$TMP_DIR/w.wasm" "$SRC"
-if grep -q '__pion_mg_imm' "$TMP_DIR/w.ssa"; then
-  echo "FAIL: Wasm32 (one thread) must not emit \$__pion_mg_imm" >&2
+if grep -q '__pion_mg_imm\|pion_rc_mg_load' "$TMP_DIR/w.ssa"; then
+  echo "FAIL: Wasm32 (one thread) must not emit \$__pion_mg_imm or pion_rc_mg_load" >&2
   exit 1
 fi
 echo "  release SSA: 5 mutable globals via \$__pion_mg_imm, 4 roots immortalized; Wasm32 without helper"
@@ -134,7 +153,7 @@ for KIND in address thread; do
   echo "  -fsanitize=$KIND: OK"
 done
 
-echo "=== [2/4] package initialized after host pion_enter_mt(): mutable globals immortalized ==="
+echo "=== [2/6] package initialized after host pion_enter_mt(): mutable globals immortalized ==="
 cat > "$TMP_DIR/late.pion" <<'PION'
 pub struct Payload {
   pub tag : Int
@@ -216,7 +235,7 @@ if [ "$HAVE_TSAN" = 1 ]; then
   [ "$TSAN_OUT" = "$LATE_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
-echo "=== [3/4] single-threaded warm-up, then host pion_enter_mt(): Send / read-only tables stay frozen ==="
+echo "=== [3/6] single-threaded warm-up, then host pion_enter_mt(): Send / read-only tables stay frozen ==="
 cat > "$TMP_DIR/warm.pion" <<'PION'
 pub struct Payload {
   pub tag : Int
@@ -310,84 +329,205 @@ if [ "$HAVE_TSAN" = 1 ]; then
   [ "$TSAN_OUT" = "$WARM_OUT" ] || { echo "FAIL: TSan output '$TSAN_OUT'" >&2; exit 1; }
   echo "  TSan: OK"
 fi
-echo "=== [4/4] host thread touching a single-threaded mutable global after pion_enter_mt() aborts ==="
-cat > "$TMP_DIR/owned.pion" <<'PION'
-struct State {
-  mut hits : Int
-  name : String
-}
-
-let STATE : State = State::{ hits: 0, name: "state_" + (7).to_string() }
-
-pub extern "C" fn ffi_state_len() -> Int = "pion_mgo_state_len" {
-  STATE.hits = STATE.hits + 1
-  STATE.name.length()
-}
-
-pub extern "C" fn ffi_state_touch() -> Int = "pion_mgo_state_touch" {
-  let held = [STATE.name, STATE.name]
-  held.length() + held[0].length()
-}
-PION
+echo "=== [4/6] host thread touching a single-threaded mutable global after pion_enter_mt() aborts before reading content ==="
+mgo_write_owned "$TMP_DIR"
 PION_CACHE_DIR="$CAS_DIR/owned" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/owned.o" \
   --emit-ssa "$TMP_DIR/owned.ssa" "$TMP_DIR/owned.pion"
 [ "$(grep -c 'call \$__pion_mg_imm(l ' "$TMP_DIR/owned.ssa")" = 1 ] ||
   { echo "FAIL: STATE must be published via \$__pion_mg_imm" >&2; exit 1; }
-cat > "$TMP_DIR/owned_host.c" <<'EOF'
-#include <pthread.h>
-#include <stdint.h>
-#include <stdio.h>
-#include "pion_rt.h"
-
-extern int32_t pion_mgo_state_len(void);
-extern int32_t pion_mgo_state_touch(void);
-
-static int32_t g_touch[2];
-
-static void *host_thread(void *p) {
-    (void)p;
-    g_touch[0] = pion_mgo_state_touch();
-    g_touch[1] = pion_mgo_state_touch();
-    return NULL;
+grep -q 'data \$pion_const_STATE = align 8 { z 16 }' "$TMP_DIR/owned.ssa" ||
+  { echo "FAIL: STATE must have a 16-byte guarded slot" >&2; exit 1; }
+# SSA order proof: no raw loadl of $pion_const_STATE, and every matched function
+# that loads STATE via pion_rc_mg_load derives a subsequent field load from the
+# guarded pointer (reset per function).
+if grep -q 'loadl \$pion_const_STATE' "$TMP_DIR/owned.ssa"; then
+  echo "FAIL: owned.ssa must not directly load \$pion_const_STATE" >&2
+  exit 1
+fi
+awk '
+/^(export )?function w \$(pion_mgo_state_hits|pion_fn_private_read_hits)\(/ {
+  in_fn = 1; reg = ""; seen_load = 0; next
 }
-
-int main(void) {
-    /* Single-threaded warm-up: STATE and its name belong to tid 1. */
-    if (pion_mgo_state_len() != 7) return 1;
-    pion_enter_mt();
-    pthread_t th;
-    if (pthread_create(&th, NULL, host_thread, NULL) != 0) return 1;
-    pthread_join(th, NULL);
-    /* Reached only if the foreign retains went through. */
-    printf("SURVIVED touch=%d,%d len=%d\n", g_touch[0], g_touch[1], pion_mgo_state_len());
-    return 0;
+in_fn && /^\}/ {
+  if (reg != "") {
+    if (!seen_load) bad = 1
+    checked++
+  }
+  in_fn = 0; next
 }
-EOF
-# expect_rc_owner <label> <binary> [env...]: non-zero exit, the abort message
-# on stderr, and no sanitizer report.
-expect_rc_owner() {
-  LABEL="$1"
-  BIN="$2"
-  shift 2
-  RC=0
-  env "$@" "$BIN" >"$TMP_DIR/owned.out" 2>"$TMP_DIR/owned.err" || RC=$?
-  if [ "$RC" -eq 0 ] || ! grep -q 'rc on non-owning thread' "$TMP_DIR/owned.err" ||
-    grep -q 'Sanitizer' "$TMP_DIR/owned.err"; then
-    echo "FAIL: $LABEL: a foreign retain of a tid-1 object must abort (exit $RC)" >&2
-    cat "$TMP_DIR/owned.out" "$TMP_DIR/owned.err" >&2
-    exit 1
-  fi
-  echo "  $LABEL: aborted (exit $RC): $(grep -m1 'rc on non-owning thread' "$TMP_DIR/owned.err")"
+in_fn {
+  if ($0 ~ /=l call \$pion_rc_mg_load\(l \$pion_const_STATE\)/) {
+    reg = $1
+  } else if (reg != "" && $0 ~ ("loadsw " reg "($|[^0-9A-Za-z_])")) {
+    seen_load = 1
+  } else if (reg == "" && $0 ~ /loadsw /) {
+    bad = 1
+  }
 }
+END { exit !(checked >= 1 && !bad) }
+' "$TMP_DIR/owned.ssa" ||
+  { echo "FAIL: pion_rc_mg_load must precede derived field load in pion_mgo_state_hits/private_read_hits" >&2; exit 1; }
 "$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/owned_host.c" "$TMP_DIR/owned.o" "$RT_NATIVE" \
   -lm -lpthread -o "$TMP_DIR/owned_host"
-expect_rc_owner native "$TMP_DIR/owned_host"
+HO_OUT="$("$TMP_DIR/owned_host" handoff)"
+[ "$HO_OUT" = "$MGO_HO_EXPECTED" ] || { echo "FAIL: handoff '$HO_OUT'" >&2; exit 1; }
+echo "  native (handoff+owner): $HO_OUT"
+for MODE in scalar cb touch; do
+  mgo_expect_mg_owner native "$TMP_DIR/owned_host" "$MODE"
+done
 for KIND in address thread; do
   if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
   if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
   "$CC_BIN" -O1 -g "-fsanitize=$KIND" -I"$ROOT_DIR/runtime" "$TMP_DIR/owned_host.c" "$TMP_DIR/owned.o" \
     "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/owned_$KIND"
-  expect_rc_owner "-fsanitize=$KIND" "$TMP_DIR/owned_$KIND" \
+  SAN_HO="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/owned_$KIND" handoff)" ||
+    { echo "FAIL: -fsanitize=$KIND handoff failed" >&2; exit 1; }
+  [ "$SAN_HO" = "$HO_OUT" ] || { echo "FAIL: -fsanitize=$KIND handoff '$SAN_HO'" >&2; exit 1; }
+  echo "  -fsanitize=$KIND (handoff+owner): OK"
+  for MODE in scalar cb touch; do
+    mgo_expect_mg_owner "-fsanitize=$KIND" "$TMP_DIR/owned_$KIND" "$MODE" \
+      ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
+  done
+done
+echo "=== [5/6] cross-unit #any_thread export with legal concurrent host calls ==="
+mkdir -p "$TMP_DIR/xu_pkg"
+cat > "$TMP_DIR/xu_pkg/xu_data.pion" <<'PION'
+pub struct XuItem {
+  pub tag : Int
+  pub text : String
+}
+
+let XU_TABLE : Array[XuItem] = [
+  XuItem::{ tag: 10, text: "aa_" + (1).to_string() },
+  XuItem::{ tag: 20, text: "bbb_" + (2).to_string() },
+]
+
+pub let XU_SCALE : Int = 3
+
+let XU_WARM : Array[Int] = []
+
+fn xu_read_clean(i : Int) -> Int {
+  let item = XU_TABLE[i % 2]
+  (item.tag + item.text.length()) * XU_SCALE
+}
+
+pub extern "C" fn ffi_xu_warm() -> Int = "pion_mgo_xu_warm" {
+  XU_WARM.push(1)
+  XU_WARM.length()
+}
+PION
+cat > "$TMP_DIR/xu_pkg/xu_entry.pion" <<'PION'
+#any_thread
+pub extern "C" fn ffi_xu_any_thread(iters : Int) -> Int = "pion_mgo_xu_any_thread" {
+  let mut sum = 0
+  let mut i = 0
+  while i < iters {
+    sum = sum + xu_read_clean(i)
+    i = i + 1
+  }
+  sum
+}
+PION
+PION_CACHE_DIR="$CAS_DIR/xu" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/xu.o" \
+  "$TMP_DIR/xu_pkg/xu_data.pion" "$TMP_DIR/xu_pkg/xu_entry.pion"
+cat > "$TMP_DIR/xu_host.c" <<'EOF'
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "pion_rt.h"
+
+extern int32_t pion_mgo_xu_warm(void);
+extern int32_t pion_mgo_xu_any_thread(int32_t iters);
+
+#define NTHREADS 8
+static int32_t g_xu_sum[NTHREADS];
+
+static void *xu_worker(void *p) {
+    int32_t *out = (int32_t *)p;
+    int32_t t = 0;
+    for (int i = 0; i < 200; i++) t += pion_mgo_xu_any_thread(20);
+    *out = t;
+    return NULL;
+}
+
+int main(void) {
+    /* ST warm-up initializes XU_WARM (tid 1) and XU_TABLE (deferred immortal). */
+    if (pion_mgo_xu_warm() != 1 || pion_mgo_xu_any_thread(2) != 117) return 1;
+    pion_enter_mt();
+    pthread_t th[NTHREADS];
+    for (int i = 0; i < NTHREADS; i++) {
+        if (pthread_create(&th[i], NULL, xu_worker, &g_xu_sum[i]) != 0) return 2;
+    }
+    for (int i = 0; i < NTHREADS; i++) {
+        if (pthread_join(th[i], NULL) != 0) return 3;
+    }
+    /* per call (20 iters): 10 * ((10+4)*3 + (20+5)*3) = 10 * (42 + 75) = 1170 */
+    for (int i = 0; i < NTHREADS; i++) {
+        if (g_xu_sum[i] != 1170 * 200) {
+            fprintf(stderr, "FAIL: xu worker %d sum=%d\n", i, g_xu_sum[i]);
+            return 4;
+        }
+    }
+    printf("xu_any_thread_ok threads=%d sum=%d warm=%d\n", NTHREADS, g_xu_sum[0], pion_mgo_xu_warm());
+    return 0;
+}
+EOF
+"$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/xu.o" "$RT_NATIVE" \
+  -lm -lpthread -o "$TMP_DIR/xu_host"
+XU_OUT="$("$TMP_DIR/xu_host")"
+[ "$XU_OUT" = "xu_any_thread_ok threads=8 sum=234000 warm=2" ] || { echo "FAIL: xu host '$XU_OUT'" >&2; exit 1; }
+echo "  native: $XU_OUT"
+if [ "$HAVE_TSAN" = 1 ]; then
+  "$CC_BIN" -O1 -g -fsanitize=thread -I"$ROOT_DIR/runtime" "$TMP_DIR/xu_host.c" "$TMP_DIR/xu.o" \
+    "$TMP_DIR/libpionrt_thread.a" -lm -lpthread -o "$TMP_DIR/xu_tsan"
+  XU_TSAN_OUT="$(TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/xu_tsan")" ||
+    { echo "FAIL: xu host under TSan" >&2; exit 1; }
+  [ "$XU_TSAN_OUT" = "$XU_OUT" ] || { echo "FAIL: xu TSan output '$XU_TSAN_OUT'" >&2; exit 1; }
+  echo "  TSan: OK"
+fi
+echo "=== [6/6] bodied C export: borrowed object params are owner-checked before the body, without RC ==="
+mgo_write_pc "$TMP_DIR"
+PION_CACHE_DIR="$CAS_DIR/pc" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/pc.o" \
+  --emit-ssa "$TMP_DIR/pc.ssa" "$TMP_DIR/pc.pion"
+# SSA order: the check on %p0 precedes every load of the body; the borrowed
+# parameter is never retained/released; Int/Ptr/Double params are not checked.
+awk '
+/^export function w \$pion_pc_len\(/ { in_fn = 1; next }
+in_fn && /^\}/ { in_fn = 0; next }
+in_fn {
+  if ($0 ~ /call \$pion_rc_param_owner\(l %p0\)/) { if (seen_load) bad = 1; checked++ }
+  else if ($0 ~ /load/) seen_load = 1
+  if ($0 ~ /pion_rc_(inc|dec)/) bad = 1
+}
+END { exit !(checked == 1 && !bad) }
+' "$TMP_DIR/pc.ssa" ||
+  { echo "FAIL: pion_pc_len must owner-check %p0 before any load and without RC" >&2; exit 1; }
+if awk '/^export function w \$pion_pc_scalar\(/,/^\}/' "$TMP_DIR/pc.ssa" | grep -q 'pion_rc_param_owner'; then
+  echo "FAIL: Int/Ptr/Double params must not be owner-checked" >&2
+  exit 1
+fi
+PION_CACHE_DIR="$CAS_DIR/pc" "$PIONC" build --target wasm32 --release --no-main --emit-ssa "$TMP_DIR/pc_w.ssa" -o "$TMP_DIR/pc.wasm" \
+  "$TMP_DIR/pc.pion"
+if grep -q 'pion_rc_param_owner' "$TMP_DIR/pc_w.ssa"; then
+  echo "FAIL: Wasm32 must not emit pion_rc_param_owner" >&2
+  exit 1
+fi
+"$CC_BIN" -O2 -I"$ROOT_DIR/runtime" "$TMP_DIR/pc_host.c" "$TMP_DIR/pc.o" "$RT_NATIVE" \
+  -lm -lpthread -o "$TMP_DIR/pc_host"
+PC_OUT="$("$TMP_DIR/pc_host" ok)"
+[ "$PC_OUT" = "$MGO_PC_EXPECTED" ] || { echo "FAIL: pc host '$PC_OUT'" >&2; exit 1; }
+echo "  native (same thread, ST handoff, frozen, Ptr/scalar): $PC_OUT"
+mgo_expect_param_owner native "$TMP_DIR/pc_host"
+for KIND in address thread; do
+  if [ "$KIND" = address ] && [ "$HAVE_ASAN" = 0 ]; then continue; fi
+  if [ "$KIND" = thread ] && [ "$HAVE_TSAN" = 0 ]; then continue; fi
+  "$CC_BIN" -O1 -g "-fsanitize=$KIND" -I"$ROOT_DIR/runtime" "$TMP_DIR/pc_host.c" "$TMP_DIR/pc.o" \
+    "$TMP_DIR/libpionrt_$KIND.a" -lm -lpthread -o "$TMP_DIR/pc_$KIND"
+  SAN_PC="$(ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1 "$TMP_DIR/pc_$KIND" ok)" ||
+    { echo "FAIL: -fsanitize=$KIND pc host failed" >&2; exit 1; }
+  [ "$SAN_PC" = "$PC_OUT" ] || { echo "FAIL: -fsanitize=$KIND pc host '$SAN_PC'" >&2; exit 1; }
+  echo "  -fsanitize=$KIND (same thread, ST handoff, frozen, Ptr/scalar): OK"
+  mgo_expect_param_owner "-fsanitize=$KIND" "$TMP_DIR/pc_$KIND" \
     ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
 done
 echo "[PASS] mut_global_mt_owned"

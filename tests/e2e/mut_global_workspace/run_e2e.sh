@@ -1320,4 +1320,184 @@ for BAD_DEP in "tp_dep:f:keys_relay#0->@builtin:Eq::equal" "tp_dep:f:duo_single#
   fi
 done
 
-echo "[PASS] mut_global_workspace (canonical IDs, as/pub-use/static, warm CAS add/remove + query/lint parity, xpkg Eq/defaults/#into/generic-Eq/bidirectional-dyn-Trait/dual-impl-order/Chain+BoxM+Rot/reordered-Eq+ByValue+Keyed)"
+# ---------------------------------------------------------------------------
+# #any_thread extern "C" fn cross-package cold/warm CAS & dependency body change
+# (no `spawn` in app; unmarked extern "C" fn remains accepted unchanged)
+# ---------------------------------------------------------------------------
+AT_WARM_CAS="$TMP_DIR/cas_any_thread_warm"
+AT_COLD_CAS="$TMP_DIR/cas_any_thread_cold"
+mkdir -p "$AT_WARM_CAS" "$AT_COLD_CAS"
+
+cat > "$BASE_DIR/src/lib.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+pub fn count() -> Int {
+  1
+}
+
+pub fn dirty() -> Int {
+  LOG.push(1)
+  LOG.length()
+}
+EOF
+
+cat > "$MID_DIR/src/lib.pion" <<'EOF'
+import "base"
+
+pub fn relay() -> Int {
+  base::count()
+}
+EOF
+
+cat > "$APP_DIR/src/main.pion" <<'EOF'
+import "base"
+import "mid"
+
+#any_thread
+pub extern "C" fn cb_entry() -> Int {
+  mid::relay()
+}
+
+pub extern "C" fn legacy_unmarked() -> Int {
+  base::dirty()
+}
+EOF
+
+# 1. Cold clean -> PASS (unmarked legacy_unmarked calling base::dirty() stays allowed).
+AT_OK1=$(PION_CACHE_DIR="$AT_WARM_CAS" "$PIONC" check --json "$APP_DIR")
+echo "$AT_OK1" | grep -q '"ok":true' || {
+  echo "FAIL (any_thread step 1): expected clean pass, got: $AT_OK1"
+  exit 1
+}
+
+# 2. Mutate upstream base::count() body to touch LOG -> warm CAS AND fresh cold CAS must FAIL with E_NOT_SEND.
+cat > "$BASE_DIR/src/lib.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+pub fn count() -> Int {
+  LOG.push(1)
+  LOG.length()
+}
+
+pub fn dirty() -> Int {
+  LOG.push(1)
+  LOG.length()
+}
+EOF
+
+for AT_MODE in warm cold; do
+  if [ "$AT_MODE" = "warm" ]; then
+    AT_CAS="$AT_WARM_CAS"
+  else
+    AT_CAS="$AT_COLD_CAS"
+  fi
+  AT_RC=0
+  AT_OUT=$(PION_CACHE_DIR="$AT_CAS" "$PIONC" check --json "$APP_DIR") || AT_RC=$?
+  if [ "$AT_RC" -eq 0 ] || ! echo "$AT_OUT" | grep -q '"code":"E_NOT_SEND"' || ! echo "$AT_OUT" | grep -q 'cb_entry'; then
+    echo "FAIL (any_thread step 2 $AT_MODE): expected E_NOT_SEND on cb_entry (rc=$AT_RC): $AT_OUT"
+    exit 1
+  fi
+  if echo "$AT_OUT" | grep -qE '(^|[^A-Za-z0-9_])(c:|f:|m:|i:|it:|d:|dyn_m:|ext:)'; then
+    echo "FAIL (any_thread step 2 $AT_MODE): diagnostic leaked internal key: $AT_OUT"
+    exit 1
+  fi
+done
+
+# 3. Revert base::count() to clean -> warm CAS must PASS again.
+cat > "$BASE_DIR/src/lib.pion" <<'EOF'
+let LOG : Array[Int] = []
+
+pub fn count() -> Int {
+  1
+}
+
+pub fn dirty() -> Int {
+  LOG.push(1)
+  LOG.length()
+}
+EOF
+
+AT_OK3=$(PION_CACHE_DIR="$AT_WARM_CAS" "$PIONC" check --json "$APP_DIR")
+echo "$AT_OK3" | grep -q '"ok":true' || {
+  echo "FAIL (any_thread step 3 warm): expected pass after revert, got: $AT_OK3"
+  exit 1
+}
+
+# 4. Multi-file non-manifest incremental `pionc build`: unchanged `#any_thread`
+# entry file + unchanged relay file, edit only sibling helper file to touch `!Send`.
+AT_MF_DIR="$TMP_DIR/any_thread_multifile"
+AT_MF_WARM_CAS="$TMP_DIR/cas_at_mf_warm"
+AT_MF_COLD_CAS="$TMP_DIR/cas_at_mf_cold"
+mkdir -p "$AT_MF_DIR" "$AT_MF_WARM_CAS" "$AT_MF_COLD_CAS"
+
+cat > "$AT_MF_DIR/a_entry.pion" <<'EOF'
+#any_thread
+pub extern "C" fn mf_entry() -> Int {
+  mid_helper()
+}
+EOF
+
+cat > "$AT_MF_DIR/b_mid.pion" <<'EOF'
+fn mid_helper() -> Int {
+  leaf_helper()
+}
+EOF
+
+cat > "$AT_MF_DIR/c_leaf.pion" <<'EOF'
+let MF_LOG : Array[Int] = []
+
+fn leaf_helper() -> Int {
+  1
+}
+
+pub fn main() -> Int {
+  mf_entry()
+}
+EOF
+
+PION_CACHE_DIR="$AT_MF_WARM_CAS" "$PIONC" build -o "$TMP_DIR/at_mf_bin" "$AT_MF_DIR" >/dev/null
+
+# Edit ONLY c_leaf.pion so leaf_helper() now touches MF_LOG; a_entry.pion and b_mid.pion stay untouched.
+cat > "$AT_MF_DIR/c_leaf.pion" <<'EOF'
+let MF_LOG : Array[Int] = []
+
+fn leaf_helper() -> Int {
+  MF_LOG.push(1)
+  MF_LOG.length()
+}
+
+pub fn main() -> Int {
+  mf_entry()
+}
+EOF
+
+for AT_MF_MODE in warm cold; do
+  if [ "$AT_MF_MODE" = "warm" ]; then
+    AT_MF_CAS="$AT_MF_WARM_CAS"
+  else
+    AT_MF_CAS="$AT_MF_COLD_CAS"
+  fi
+  AT_MF_RC=0
+  AT_MF_OUT=$(PION_CACHE_DIR="$AT_MF_CAS" "$PIONC" build -o "$TMP_DIR/at_mf_bin_$AT_MF_MODE" "$AT_MF_DIR" 2>&1) || AT_MF_RC=$?
+  if [ "$AT_MF_RC" -eq 0 ] || ! echo "$AT_MF_OUT" | grep -q 'E_NOT_SEND' || ! echo "$AT_MF_OUT" | grep -q 'mf_entry'; then
+    echo "FAIL (any_thread multifile $AT_MF_MODE): expected E_NOT_SEND on mf_entry (rc=$AT_MF_RC): $AT_MF_OUT"
+    exit 1
+  fi
+done
+
+# Revert c_leaf.pion -> warm incremental build must pass again.
+cat > "$AT_MF_DIR/c_leaf.pion" <<'EOF'
+let MF_LOG : Array[Int] = []
+
+fn leaf_helper() -> Int {
+  1
+}
+
+pub fn main() -> Int {
+  mf_entry()
+}
+EOF
+
+PION_CACHE_DIR="$AT_MF_WARM_CAS" "$PIONC" build -o "$TMP_DIR/at_mf_bin_ok" "$AT_MF_DIR" >/dev/null
+
+echo "[PASS] mut_global_workspace (canonical IDs, as/pub-use/static, warm CAS add/remove + query/lint parity, xpkg Eq/defaults/#into/generic-Eq/bidirectional-dyn-Trait/dual-impl-order/Chain+BoxM+Rot/reordered-Eq+ByValue+Keyed, #any_thread cold/warm + multifile-incremental)"

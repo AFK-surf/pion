@@ -1,0 +1,539 @@
+///| `#any_thread` / `#[any_thread]` compile-time Pion thread-boundary tests on
+///| bodied `extern "C" fn` declarations (SPEC.md §1, §3.2).
+
+///|
+fn at_check(src : String) -> CheckResult {
+  check_source_files("at", ["at.pion"], [src])
+}
+
+///|
+fn at_expect_code(label : String, src : String, code : String, needle : String) -> Unit {
+  let cr = at_check(src)
+  let js = check_result_to_json(cr.diagnostics)
+  assert_true(cr.diagnostics.length() >= 1, label + ": expected error, got ok")
+  let mut found_code = false
+  let mut i = 0
+  while i < cr.diagnostics.length() {
+    if cr.diagnostics[i].code == code {
+      found_code = true
+      if code == "E_NOT_SEND" {
+        assert_eq(cr.diagnostics[i].edits.length(), 0)
+      }
+    }
+    i = i + 1
+  }
+  assert_true(found_code, label + ": expected " + code + ", got: " + js)
+  assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+}
+
+///|
+fn at_assert_no_internal_keys(label : String, msg : String) -> Unit {
+  let bad = ["::c:", "::f:", "::m:", "::i:", "::it:", "::d:", "::dyn_m:", "ext:", "`c:", "`f:", "`m:", "`i:", "`it:", "`d:", "`dyn_m:", "|", "#0"]
+  let mut i = 0
+  while i < bad.length() {
+    assert_true(!str_contains(msg, bad[i]), label + " leaked internal key `" + bad[i] + "` in: " + msg)
+    i = i + 1
+  }
+}
+
+///|
+fn at_ok(label : String, src : String) -> Unit {
+  let cr = at_check(src)
+  assert_true(cr.diagnostics.length() == 0, label + ": " + check_result_to_json(cr.diagnostics))
+}
+
+///|
+test "any_thread: parsing, brackets, placement errors, fmt, and render_thread unchanged" {
+  // Valid placements: pub, non-pub, c_fn_ptr target, bracketed #[any_thread], combined with #no_io / #render_thread.
+  at_ok(
+    "valid forms",
+    "#any_thread\n" +
+    "pub extern \"C\" fn cb_pub(x : Int) -> Int { x + 1 }\n" +
+    "#[any_thread]\n" +
+    "extern \"C\" fn cb_priv(x : Int) -> Int { x + 2 }\n" +
+    "#any_thread\n" +
+    "#no_io\n" +
+    "extern \"C\" fn cb_no_io(x : Int) -> Int { x + 3 }\n" +
+    "pub fn get_ptr() -> Ptr { c_fn_ptr(cb_priv) }\n",
+  )
+
+  // Formatter preserves #any_thread and #[any_thread].
+  let fmt_src = "#any_thread\npub extern \"C\" fn cb(x : Int) -> Int {\n  x + 1\n}\n"
+  assert_eq(format_source(fmt_src), fmt_src)
+  let fmt_brk = "#[any_thread]\nextern \"C\" fn cb2(x : Int) -> Int {\n  x + 1\n}\n"
+  assert_eq(format_source(fmt_brk), fmt_brk)
+
+  // Invalid placements must fail closed with E_PARSE.
+  at_expect_code(
+    "bodyless extern",
+    "#any_thread\nextern \"C\" fn c_abs(x : Int) -> Int\n",
+    "E_PARSE",
+    "with a body",
+  )
+  at_expect_code(
+    "on normal fn",
+    "#any_thread\npub fn f(x : Int) -> Int { x }\n",
+    "E_PARSE",
+    "bodied `extern",
+  )
+  at_expect_code(
+    "on struct",
+    "#any_thread\nstruct S { x : Int }\n",
+    "E_PARSE",
+    "bodied `extern",
+  )
+  at_expect_code(
+    "on let",
+    "#any_thread\nlet X : Int = 1\n",
+    "E_PARSE",
+    "bodied `extern",
+  )
+  at_expect_code(
+    "on impl method",
+    "struct S { x : Int }\ntrait T { f(self : Self) -> Int }\nimpl T for S {\n  #any_thread\n  fn f(self : S) -> Int { self.x }\n}\n",
+    "E_PARSE",
+    "bodied `extern",
+  )
+  at_expect_code(
+    "inner #![any_thread]",
+    "#![any_thread]\npub extern \"C\" fn cb(x : Int) -> Int { x }\n",
+    "E_PARSE",
+    "inner attribute `#!any_thread` is not supported",
+  )
+  at_expect_code(
+    "args #any_thread(1)",
+    "#any_thread(1)\npub extern \"C\" fn cb(x : Int) -> Int { x }\n",
+    "E_PARSE",
+    "`#any_thread` does not take arguments",
+  )
+  at_expect_code(
+    "eof",
+    "pub fn ok() -> Int { 1 }\n#any_thread\n",
+    "E_PARSE",
+    "must be followed by a bodied `extern",
+  )
+  at_expect_code(
+    "with thread_local",
+    "#thread_local\n#any_thread\nlet A : Int = 1\n",
+    "E_PARSE",
+    "bodied `extern",
+  )
+
+  // Existing #render_thread remains strictly #no_io (zero-World), unchanged.
+  at_expect_code(
+    "render_thread still no_io",
+    "#render_thread\npub extern \"C\" fn rt(w : World) -> Int { let _ = w; 0 }\n",
+    "E_NO_IO_VIOLATION",
+    "World",
+  )
+  at_ok(
+    "render_thread allows non-Send param and mut global without #any_thread",
+    "let LOG : Array[Int] = []\n#render_thread\npub extern \"C\" fn rt(xs : Array[Int]) -> Int { LOG.push(xs.length()); LOG.length() }\n",
+  )
+}
+
+///|
+test "any_thread: parameter and return Send checks and unmarked unchanged" {
+  // Positive Send types: scalars, String, ImmArray, ImmBytes, AtomicInt, Mutex[Int], Channel[Int], immutable struct/enum.
+  at_ok(
+    "send params and return",
+    "struct Point { x : Int, y : Int }\n" +
+    "enum Msg { Ping(Int), Done }\n" +
+    "#any_thread\n" +
+    "pub extern \"C\" fn ok_all(a : Int, b : String, c : ImmArray[Int], d : AtomicInt, e : Mutex[Int], f : Channel[Int], p : Point, m : Msg) -> Result[Option[Point], String] {\n" +
+    "  let _ = (a, b, c, d, e, f, m)\n" +
+    "  Ok(Some(p))\n" +
+    "}\n",
+  )
+
+  // Negative !Send parameter types (including Ptr, Array, Map, mut struct, fn, dyn Trait).
+  at_expect_code(
+    "Ptr param",
+    "#any_thread\npub extern \"C\" fn bad_ptr(p : Ptr) -> Int { let _ = p; 0 }\n",
+    "E_NOT_SEND",
+    "parameter `p` has non-`Send` type `Ptr`",
+  )
+  at_expect_code(
+    "Ptr return",
+    "#any_thread\npub extern \"C\" fn bad_ret_ptr() -> Ptr { ptr_null() }\n",
+    "E_NOT_SEND",
+    "return type `Ptr` is not `Send`",
+  )
+  at_expect_code(
+    "Array param",
+    "#any_thread\npub extern \"C\" fn bad_arr(xs : Array[Int]) -> Int { xs.length() }\n",
+    "E_NOT_SEND",
+    "parameter `xs` has non-`Send` type `Array[Int]`",
+  )
+  at_expect_code(
+    "Array return",
+    "#any_thread\npub extern \"C\" fn bad_ret_arr() -> Array[Int] { [1, 2] }\n",
+    "E_NOT_SEND",
+    "return type `Array[Int]` is not `Send`",
+  )
+  at_expect_code(
+    "mut struct param",
+    "struct Counter { mut n : Int }\n#any_thread\npub extern \"C\" fn bad_st(c : Counter) -> Int { c.n }\n",
+    "E_NOT_SEND",
+    "parameter `c` has non-`Send` type `Counter`",
+  )
+  at_expect_code(
+    "fn param",
+    "#any_thread\npub extern \"C\" fn bad_fn(f : (Int) -> Int) -> Int { f(1) }\n",
+    "E_NOT_SEND",
+    "parameter `f` has non-`Send` type",
+  )
+  at_expect_code(
+    "dyn Trait param",
+    "trait T { f(self : Self) -> Int }\n#any_thread\npub extern \"C\" fn bad_dyn(x : dyn T) -> Int { x.f() }\n",
+    "E_NOT_SEND",
+    "parameter `x` has non-`Send` type",
+  )
+
+  // Unmarked extern "C" fn with Ptr / Array / mut global stays accepted (old code unchanged).
+  at_ok(
+    "unmarked extern unchanged",
+    "let LOG : Array[Int] = []\n" +
+    "pub extern \"C\" fn legacy(p : Ptr, xs : Array[Int]) -> Array[Int] {\n" +
+    "  let _ = p\n" +
+    "  LOG.push(xs.length())\n" +
+    "  xs\n" +
+    "}\n",
+  )
+
+  // dep_stub_fast must NOT skip a real source `#any_thread extern "C" fn ... { panic() }`.
+  let cr_fast = check_source_files_with_imports_mapped_dep(
+    "dep_real",
+    ["dep.pion"],
+    ["#any_thread\npub extern \"C\" fn bad_panic(xs : Array[Int]) -> Int { panic() }\n"],
+    [],
+    [],
+    [],
+    false,
+    false,
+  )
+  assert_true(
+    cr_fast.diagnostics.length() == 1 && cr_fast.diagnostics[0].code == "E_NOT_SEND",
+    "dep_stub_fast must not skip #any_thread panic body: " + check_result_to_json(cr_fast.diagnostics),
+  )
+}
+
+///|
+test "any_thread: positive Send globals, read-only lookup table, and #thread_local" {
+  at_ok(
+    "send globals, ro table, tls",
+    "let ATOM : AtomicInt = AtomicInt::new(0)\n" +
+    "let MTX : Mutex[Int] = Mutex::new(1)\n" +
+    "let IMM : ImmArray[Int] = ImmArray::from_array([10, 20])\n" +
+    "let RO_TBL : Array[Int] = [1, 2, 3]\n" +
+    "let RO_BYTES : Bytes = Bytes::new(4)\n" +
+    "#thread_local\n" +
+    "let TL_BUF : Array[Int] = []\n" +
+    "fn read_all(i : Int) -> Int {\n" +
+    "  TL_BUF.push(i)\n" +
+    "  let a = ATOM.fetch_add(1)\n" +
+    "  let m = MTX.with_lock(fn(v) { v })\n" +
+    "  let r = RO_TBL[0] + RO_BYTES.length() + IMM[0]\n" +
+    "  a + m + r + TL_BUF.length()\n" +
+    "}\n" +
+    "#any_thread\n" +
+    "pub extern \"C\" fn entry_ok(x : Int) -> Int { read_all(x) }\n" +
+    "#any_thread\n" +
+    "extern \"C\" fn priv_cb(x : Int) -> Int { read_all(x) }\n" +
+    "pub fn cb_ptr() -> Ptr { c_fn_ptr(priv_cb) }\n",
+  )
+}
+
+///|
+test "any_thread: negative direct, indirect, local extern, Eq, dyn, generic, default, no-spawn" {
+  // No `spawn` anywhere in the package — #any_thread must still reject!
+  let base_mut =
+  "let LOG : Array[Int] = []\n" +
+  "fn touch() -> Int { LOG.push(1); LOG.length() }\n" +
+  "extern \"C\" fn c_touch() -> Int { LOG.push(2); LOG.length() }\n" +
+  "struct Box { v : Int }\n" +
+  "fn Box::bump() -> Int { LOG.push(3); LOG.length() }\n" +
+  "struct Item { x : Int }\n" +
+  "impl Eq for Item {\n" +
+  "  fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x }\n" +
+  "}\n" +
+  "trait Reader { read(self : Self) -> Int }\n" +
+  "impl Reader for Item {\n" +
+  "  fn read(self : Item) -> Int { LOG.push(self.x); self.x }\n" +
+  "}\n" +
+  "fn run_generic[T: Reader](x : T) -> Int { x.read() }\n" +
+  "fn pick(x~ : Int = LOG.length()) -> Int { x }\n"
+
+  let cases = [
+    ("direct", "#any_thread\npub extern \"C\" fn e_direct() -> Int { LOG.push(1); LOG.length() }\n", "e_direct"),
+    ("indirect fn", "#any_thread\npub extern \"C\" fn e_fn() -> Int { touch() }\n", "e_fn"),
+    ("indirect local extern", "#any_thread\npub extern \"C\" fn e_ext() -> Int { c_touch() }\n", "e_ext"),
+    ("method", "#any_thread\npub extern \"C\" fn e_meth() -> Int { Box::bump() }\n", "e_meth"),
+    ("impl Eq", "#any_thread\npub extern \"C\" fn e_eq() -> Bool { Item::{ x: 1 } == Item::{ x: 2 } }\n", "e_eq"),
+    ("dyn Trait", "#any_thread\npub extern \"C\" fn e_dyn() -> Int { let r : dyn Reader = Item::{ x: 1 }; r.read() }\n", "e_dyn"),
+    ("generic", "#any_thread\npub extern \"C\" fn e_gen() -> Int { run_generic(Item::{ x: 1 }) }\n", "e_gen"),
+    ("default arg", "#any_thread\npub extern \"C\" fn e_def() -> Int { pick() }\n", "e_def"),
+  ]
+  let mut ci = 0
+  while ci < cases.length() {
+    let (label, decl_src, fn_name) = cases[ci]
+    let cr = at_check(base_mut + decl_src)
+    assert_true(
+      cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_NOT_SEND",
+      label + ": expected single E_NOT_SEND, got: " + check_result_to_json(cr.diagnostics),
+    )
+    let d = cr.diagnostics[0]
+    assert_eq(d.edits.length(), 0)
+    assert_true(str_contains(d.message, fn_name), label + " message missing entry name: " + d.message)
+    assert_true(str_contains(d.message, "LOG"), label + " message missing origin LOG: " + d.message)
+    at_assert_no_internal_keys(label, d.message)
+    ci = ci + 1
+  }
+
+  // Explicit default arg (does not evaluate LOG.length()) and unmarked extern fn stay clean.
+  at_ok(
+    "explicit default + unmarked extern",
+    base_mut +
+    "#any_thread\npub extern \"C\" fn e_explicit() -> Int { pick(x=7) }\n" +
+    "pub extern \"C\" fn unmarked_touch() -> Int { touch() }\n",
+  )
+}
+
+///|
+test "any_thread: cross-package direct, indirect, default, dyn_dep, tp_dep, and .pionstub" {
+  let dep_src =
+  "let LOG : Array[Int] = []\n" +
+  "pub fn clean() -> Int { 1 }\n" +
+  "pub fn bad() -> Int { LOG.push(1); LOG.length() }\n" +
+  "pub struct Box { pub v : Int }\n" +
+  "pub fn Box::touch() -> Int { LOG.push(2); LOG.length() }\n" +
+  "pub struct Item { pub x : Int }\n" +
+  "impl Eq for Item {\n" +
+  "  fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x }\n" +
+  "}\n" +
+  "pub fn pick(x~ : Int = LOG.length()) -> Int { x }\n" +
+  "pub trait Reader { read(self : Self) -> Int }\n" +
+  "pub fn inspect(r : dyn Reader) -> Int { r.read() }\n" +
+  "pub fn run_gen[T: Reader](x : T) -> Int { x.read() }\n" +
+  "#any_thread\n" +
+  "pub extern \"C\" fn dep_ok(x : Int) -> Int { x + 1 }\n"
+
+  let dep_cr = check_source_files_with_imports("dep", ["lib.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep clean: " + check_result_to_json(dep_cr.diagnostics))
+
+  // Stub must NOT emit #any_thread and must preserve mut_global_exports.
+  let stub_txt = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(!str_contains(stub_txt, "#any_thread"), "pionstub must not carry #any_thread placeholder")
+  let stub_cr = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, "dep stub clean: " + check_result_to_json(stub_cr.diagnostics))
+
+  let imp_list : Array[(String, CheckedPackage)] = [("cold", dep_cr), ("stub", stub_cr)]
+  let mut ii = 0
+  while ii < imp_list.length() {
+    let (mode, imp_cr) = imp_list[ii]
+    // Clean cross-package calls pass.
+    let ok_src =
+    "import \"dep\"\n" +
+    "#any_thread\n" +
+    "pub extern \"C\" fn ok_xpkg() -> Int { dep::clean() + dep::pick(x=5) }\n" +
+    "pub extern \"C\" fn unmarked_bad() -> Int { dep::bad() }\n"
+    let ok_cr = check_source_files_with_imports(
+      "app",
+      ["main.pion"],
+      [ok_src],
+      [ImportedPkg::{ name: "dep", tc: imp_cr.tc }],
+      true,
+    )
+    assert_true(ok_cr.diagnostics.length() == 0, mode + " ok_xpkg: " + check_result_to_json(ok_cr.diagnostics))
+
+    // Cross-package negative cases (direct, method, Eq, default, dyn_dep, tp_dep) — all without `spawn`.
+    let xcases = [
+      ("xpkg fn", "import \"dep\"\n#any_thread\npub extern \"C\" fn e_xbad() -> Int { dep::bad() }\n", "e_xbad"),
+      ("xpkg method", "import \"dep\"\n#any_thread\npub extern \"C\" fn e_xmeth() -> Int { dep::Box::touch() }\n", "e_xmeth"),
+      ("xpkg Eq", "import \"dep\"\n#any_thread\npub extern \"C\" fn e_xeq() -> Bool { dep::Item::{ x: 1 } == dep::Item::{ x: 2 } }\n", "e_xeq"),
+      ("xpkg default", "import \"dep\"\n#any_thread\npub extern \"C\" fn e_xdef() -> Int { dep::pick() }\n", "e_xdef"),
+      (
+        "xpkg dyn_dep",
+        "import \"dep\"\nlet LOCAL_LOG : Array[Int] = []\nstruct LocalBad { v : Int }\nimpl dep::Reader for LocalBad {\n  fn read(self : LocalBad) -> Int { LOCAL_LOG.push(self.v); self.v }\n}\n#any_thread\npub extern \"C\" fn e_xdyn() -> Int { dep::inspect(LocalBad::{ v: 1 }) }\n",
+        "e_xdyn",
+      ),
+      (
+        "xpkg tp_dep",
+        "import \"dep\"\nlet LOCAL_LOG : Array[Int] = []\nstruct LocalBad { v : Int }\nimpl dep::Reader for LocalBad {\n  fn read(self : LocalBad) -> Int { LOCAL_LOG.push(self.v); self.v }\n}\n#any_thread\npub extern \"C\" fn e_xtp() -> Int { dep::run_gen(LocalBad::{ v: 1 }) }\n",
+        "e_xtp",
+      ),
+    ]
+    let mut xi = 0
+    while xi < xcases.length() {
+      let (xlabel, xsrc, xfn) = xcases[xi]
+      let xcr = check_source_files_with_imports(
+        "app",
+        ["main.pion"],
+        [xsrc],
+        [ImportedPkg::{ name: "dep", tc: imp_cr.tc }],
+        true,
+      )
+      assert_true(
+        xcr.diagnostics.length() == 1 && xcr.diagnostics[0].code == "E_NOT_SEND",
+        mode + " " + xlabel + ": " + check_result_to_json(xcr.diagnostics),
+      )
+      let d = xcr.diagnostics[0]
+      assert_eq(d.edits.length(), 0)
+      assert_true(str_contains(d.message, xfn), mode + " " + xlabel + " missing entry: " + d.message)
+      at_assert_no_internal_keys(mode + " " + xlabel, d.message)
+      xi = xi + 1
+    }
+    ii = ii + 1
+  }
+}
+
+///|
+test "any_thread: spawn to local bodied extern C fn (clean ok, tainted rejected)" {
+  // Positive: spawn calling a clean local bodied extern "C" fn stays allowed.
+  at_ok(
+    "spawn clean local extern",
+    "extern \"C\" fn c_clean(x : Int) -> Int { x + 1 }\n" +
+    "pub fn run(w : World) -> Int {\n" +
+    "  scope(w, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit { let _ = c_clean(1) })\n" +
+    "  })\n" +
+    "  0\n" +
+    "}\n",
+  )
+
+  // Negative: spawn calling a local bodied extern "C" fn that mutates a !Send top-level let is rejected.
+  at_expect_code(
+    "spawn tainted local extern",
+    "let LOG : Array[Int] = []\n" +
+    "extern \"C\" fn c_dirty() -> Int { LOG.push(1); LOG.length() }\n" +
+    "pub fn run(w : World) -> Int {\n" +
+    "  scope(w, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit { let _ = c_dirty() })\n" +
+    "  })\n" +
+    "  0\n" +
+    "}\n",
+    "E_NOT_SEND",
+    "LOG",
+  )
+
+  // Through a plain wrapper fn: spawn -> wrap() -> local bodied extern "C" fn.
+  at_ok(
+    "spawn wrapper clean local extern",
+    "extern \"C\" fn c_clean(x : Int) -> Int { x + 1 }\n" +
+    "fn wrap() -> Int { c_clean(2) }\n" +
+    "pub fn run(w : World) -> Int {\n" +
+    "  scope(w, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit { let _ = wrap() })\n" +
+    "  })\n" +
+    "  0\n" +
+    "}\n",
+  )
+  at_expect_code(
+    "spawn wrapper tainted local extern",
+    "let LOG : Array[Int] = []\n" +
+    "extern \"C\" fn c_dirty() -> Int { LOG.push(1); LOG.length() }\n" +
+    "fn wrap() -> Int { c_dirty() }\n" +
+    "pub fn run(w : World) -> Int {\n" +
+    "  scope(w, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit { let _ = wrap() })\n" +
+    "  })\n" +
+    "  0\n" +
+    "}\n",
+    "E_NOT_SEND",
+    "LOG",
+  )
+}
+
+///|
+test "any_thread: pionsig round-trip, const-plan extern recognition, and lite/full/cold sigs_hash parity" {
+  let src_a =
+  "#any_thread\n" +
+  "pub extern \"C\" fn cb_entry(x : Int) -> Int {\n" +
+  "  x + BASE\n" +
+  "}\n"
+  let src_b =
+  "pub let BASE : Int = 10\n" +
+  "pub let DERIVED : Int = cb_entry(BASE)\n" +
+  "pub fn main() -> Int { DERIVED }\n"
+
+  let pr_a = parse_source("a.pion", src_a)
+  let pr_b = parse_source("b.pion", src_b)
+  assert_true(pr_a.diagnostics.length() == 0, "parse a")
+  assert_true(pr_b.diagnostics.length() == 0, "parse b")
+
+  let pkg = Package::{ name: "at_sig", files: [pr_a.file, pr_b.file] }
+  let sig_txt = emit_pionsig(pkg)
+  assert_true(str_contains(sig_txt, "#any_thread extern \"C\" fn cb_entry"), "pionsig must include #any_thread extern: " + sig_txt)
+  match parse_pionsig(sig_txt) {
+    Ok(parsed) => {
+      let mut found_ext = false
+      let mut ei = 0
+      while ei < parsed.entries.length() {
+        let e = parsed.entries[ei]
+        if e.kind == "extern_fn" && e.name == "cb_entry" {
+          found_ext = true
+        }
+        ei = ei + 1
+      }
+      assert_true(found_ext, "parse_pionsig must recognize #any_thread extern_fn entry")
+      assert_eq(serialize_pionsig(parsed), serialize_pionsig(extract_package_sig(pkg)))
+    }
+    Err(e) => assert_true(false, "parse_pionsig failed: " + e)
+  }
+
+  // Lite, full, and cold cli_prepare_qbe_units must produce identical sigs_hash, const_init_order, and has_body_extern.
+  let lite_sigs = [emit_file_sig_entries_lite(pr_a.file), emit_file_sig_entries_lite(pr_b.file)]
+  let full_sigs = [emit_file_sig_entries(pr_a.file), emit_file_sig_entries(pr_b.file)]
+  let full_sum = summarize_file_sigs("at_sig", full_sigs)
+  assert_eq(full_sum.has_body_extern, true)
+  assert_eq(full_sum.const_has_cycle, false)
+  match summarize_file_sigs_try_lite("at_sig", lite_sigs) {
+    Some(lite_sum) => {
+      assert_eq(lite_sum.sigs_hash, full_sum.sigs_hash)
+      assert_eq(lite_sum.has_body_extern, true)
+      assert_eq(lite_sum.const_init_order, full_sum.const_init_order)
+    }
+    None => ()
+  }
+  match cli_prepare_qbe_units("at_sig", ["a.pion", "b.pion"], [src_a, src_b]) {
+    Ok(prep) => {
+      assert_eq(prep.sigs_hash, full_sum.sigs_hash)
+      assert_eq(prep.const_init_order, full_sum.const_init_order)
+    }
+    Err(e) => assert_true(false, "cli_prepare_qbe_units failed: " + e)
+  }
+
+  // Simple `#any_thread` package with no complex consts MUST take the lite path and return `Some`.
+  let lite_a = "#any_thread\npub extern \"C\" fn lite_cb(x : Int) -> Int { x + 1 }\n"
+  let lite_b = "pub let LITE_K : Int = 7\npub fn main() -> Int { LITE_K }\n"
+  let lpr_a = parse_source("la.pion", lite_a)
+  let lpr_b = parse_source("lb.pion", lite_b)
+  assert_true(lpr_a.diagnostics.length() == 0 && lpr_b.diagnostics.length() == 0, "parse lite #any_thread")
+  let l_lite_sigs = [emit_file_sig_entries_lite(lpr_a.file), emit_file_sig_entries_lite(lpr_b.file)]
+  let l_full_sigs = [emit_file_sig_entries(lpr_a.file), emit_file_sig_entries(lpr_b.file)]
+  let l_full_sum = summarize_file_sigs("at_lite", l_full_sigs)
+  assert_eq(l_full_sum.has_body_extern, true)
+  match summarize_file_sigs_try_lite("at_lite", l_lite_sigs) {
+    Some(lite_sum) => {
+      assert_eq(lite_sum.sigs_hash, l_full_sum.sigs_hash)
+      assert_eq(lite_sum.has_body_extern, true)
+      assert_eq(lite_sum.const_init_order, l_full_sum.const_init_order)
+    }
+    None => assert_true(false, "summarize_file_sigs_try_lite must return Some for simple #any_thread package")
+  }
+
+  // A plain bodied export (no #any_thread) is tracked the same way.
+  let plain_pr = parse_source("p.pion", "pub extern \"C\" fn plain_cb(x : Int) -> Int { x }\n")
+  let plain_sum = summarize_file_sigs("plain", [emit_file_sig_entries(plain_pr.file)])
+  assert_eq(plain_sum.has_body_extern, true)
+  match summarize_file_sigs_try_lite("plain", [emit_file_sig_entries_lite(plain_pr.file)]) {
+    Some(ps) => {
+      assert_eq(ps.has_body_extern, true)
+    }
+    None => assert_true(false, "plain bodied export must take the lite path")
+  }
+  // A C import (no body) is neither.
+  let imp_pr = parse_source("i.pion", "extern \"C\" fn c_abs(x : Int) -> Int\npub fn use_abs() -> Int { c_abs(1) }\n")
+  let imp_sum = summarize_file_sigs("imp", [emit_file_sig_entries(imp_pr.file)])
+  assert_eq(imp_sum.has_body_extern, false)
+}

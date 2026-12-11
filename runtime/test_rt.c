@@ -9356,7 +9356,33 @@ static void rc_owner_foreign_body(const char *mode) {
         pion_rc_dec_mask(ok_slots, 3u);
     }
     void *slots[2] = { g_ro_frozen, g_ro_live };
-    if (strcmp(op, "inc") == 0) {
+    if (strcmp(op, "param") == 0) {
+        /* Borrowed C-export parameter check: 0, frozen and immortal handles pass
+         * with no RC change (tid still 0 in the lazy case), the owner's
+         * unfrozen object aborts before any count moves. */
+        PionHeader *fh = ((PionHeader *)g_ro_frozen) - 1;
+        PionHeader *lh = ((PionHeader *)g_ro_live) - 1;
+        uint32_t f_rc = (uint32_t)atomic_load(&fh->shared_rc);
+        uint32_t l_rc = lh->local_rc;
+        pion_rc_param_owner(NULL);
+        pion_rc_param_owner(g_ro_frozen);
+        pion_rc_param_owner(imm);
+        if ((uint32_t)atomic_load(&fh->shared_rc) != f_rc || lh->local_rc != l_rc) {
+            fprintf(stderr, "rc_owner: param check changed RC\n");
+            fflush(stderr);
+            _exit(93);
+        }
+        pion_rc_param_owner(g_ro_live);
+    } else if (strcmp(op, "mg_load") == 0) {
+        /* Non-pointer sentinel in slot[0] proves pion_rc_mg_load aborts without
+         * dereferencing slot[0] or reading an object header, while flag=0 slots
+         * remain readable. */
+        uint64_t ok_slot[2] = { 0xCAFEBABEULL, 0u };
+        uint64_t ok_v = pion_rc_mg_load(ok_slot);
+        assert(ok_v == 0xCAFEBABEULL);
+        uint64_t bad_slot[2] = { 0x12345678ULL, 1u };
+        (void)pion_rc_mg_load(bad_slot);
+    } else if (strcmp(op, "inc") == 0) {
         pion_rc_inc(g_ro_live);
     } else if (strcmp(op, "dec") == 0) {
         pion_rc_dec(g_ro_live);
@@ -9429,7 +9455,7 @@ static int rc_owner_death_child(const char *mode) {
     return 0;
 }
 
-static void rc_owner_expect_death(const char *argv0, const char *mode) {
+static void rc_owner_expect_death(const char *argv0, const char *mode, const char *want_msg) {
     char err_path[512];
 #ifdef _WIN32
     const char *tmp = getenv("TEMP");
@@ -9465,20 +9491,99 @@ static void rc_owner_expect_death(const char *argv0, const char *mode) {
     }
     buf[n] = 0;
     (void)remove(err_path);
-    if (!died || !strstr(buf, "rc on non-owning thread")) {
-        fprintf(stderr, "FAIL rc_owner %s: died=%d stderr:\n%s\n", mode, died, buf);
+    if (!died || !strstr(buf, want_msg)) {
+        fprintf(stderr, "FAIL rc_owner %s: died=%d want='%s' stderr:\n%s\n", mode, died, want_msg, buf);
         exit(1);
     }
+}
+
+static uint64_t g_mg_st_slot[2] = { 0x55AA1234ULL, 1u };
+static uint64_t g_mg_st_seen = 0;
+static void *g_param_st_obj;
+#ifdef _WIN32
+static DWORD WINAPI mg_st_handoff_thread(LPVOID p) {
+    (void)p;
+    g_mg_st_seen = pion_rc_mg_load(g_mg_st_slot);
+    pion_rc_param_owner(g_param_st_obj); /* sequential ST handoff: allowed */
+    return 0;
+}
+#else
+static void *mg_st_handoff_thread(void *p) {
+    (void)p;
+    g_mg_st_seen = pion_rc_mg_load(g_mg_st_slot);
+    pion_rc_param_owner(g_param_st_obj); /* sequential ST handoff: allowed */
+    return NULL;
+}
+#endif
+
+static int test_mg_load_st_handoff(void) {
+    if (pion_mt_flag != 0u) { fprintf(stderr, "FAIL mg_load_st_handoff: expected ST\n"); exit(1); }
+    uint64_t v0 = pion_rc_mg_load(g_mg_st_slot);
+    if (v0 != 0x55AA1234ULL) { fprintf(stderr, "FAIL mg_load_st_handoff: bad v0\n"); exit(1); }
+    g_param_st_obj = test_node_new(7, NULL);
+    PionHeader *ph = ((PionHeader *)g_param_st_obj) - 1;
+    pion_rc_param_owner(g_param_st_obj);
+    g_mg_st_seen = 0;
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, mg_st_handoff_thread, NULL, 0, NULL);
+    if (th == NULL) { fprintf(stderr, "FAIL mg_load_st_handoff: CreateThread\n"); exit(1); }
+    DWORD wr = WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    if (wr != WAIT_OBJECT_0) { fprintf(stderr, "FAIL mg_load_st_handoff: WaitForSingleObject\n"); exit(1); }
+#else
+    pthread_t th;
+    int rc_create = pthread_create(&th, NULL, mg_st_handoff_thread, NULL);
+    if (rc_create != 0) { fprintf(stderr, "FAIL mg_load_st_handoff: pthread_create=%d\n", rc_create); exit(1); }
+    int rc_join = pthread_join(th, NULL);
+    if (rc_join != 0) { fprintf(stderr, "FAIL mg_load_st_handoff: pthread_join=%d\n", rc_join); exit(1); }
+#endif
+    if (g_mg_st_seen != 0x55AA1234ULL) { fprintf(stderr, "FAIL mg_load_st_handoff: bad handoff\n"); exit(1); }
+    /* Once MT begins on tid 1, tid 1 may still read the ST-published slot. */
+    pion_enter_mt();
+    uint64_t tid = pion_cur_tid();
+    uint64_t v1 = pion_rc_mg_load(g_mg_st_slot);
+    if (tid != 1u || v1 != 0x55AA1234ULL) { fprintf(stderr, "FAIL mg_load_st_handoff: bad mt owner\n"); exit(1); }
+    pion_rc_param_owner(g_param_st_obj); /* MT owner tid 1 */
+    if (ph->owner_tid != 1u || ph->local_rc != 1u || atomic_load(&ph->shared_rc) != 0u) {
+        fprintf(stderr, "FAIL param_owner: RC changed (owner=%u local=%u)\n", ph->owner_tid, ph->local_rc);
+        exit(1);
+    }
+    pion_rc_dec(g_param_st_obj);
+    return 0;
 }
 
 static void test_rc_owner_cross_thread(const char *argv0) {
     static const char *const cases[] = {
         "inc", "dec", "incdec", "mask_inc", "mask_dec",
         "lazy_inc", "lazy_dec", "lazy_mask_inc", "lazy_mask_dec",
+        "param", "lazy_param",
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rc_owner_expect_death(argv0, cases[i]);
+        rc_owner_expect_death(argv0, cases[i], "rc on non-owning thread");
     }
+    rc_owner_expect_death(argv0, "mg_load", "wrong thread for global");
+    rc_owner_expect_death(argv0, "lazy_mg_load", "wrong thread for global");
+    /* Verify ST sequential handoff and MT tid-1 owner reads succeed in a fresh ST child. */
+#ifdef _WIN32
+    const char *hargs[] = { "test_rt", "--mg-load-st-handoff", NULL };
+    intptr_t hrc = _spawnv(_P_WAIT, argv0, hargs);
+    if (hrc != 0) { fprintf(stderr, "FAIL mg_load_st_handoff: _spawnv=%lld\n", (long long)hrc); exit(1); }
+#else
+    fflush(stdout);
+    fflush(stderr);
+    pid_t hpid = fork();
+    if (hpid < 0) { fprintf(stderr, "FAIL mg_load_st_handoff: fork failed\n"); exit(1); }
+    if (hpid == 0) {
+        execl(argv0, argv0, "--mg-load-st-handoff", (char *)NULL);
+        _exit(127);
+    }
+    int hst = 0;
+    pid_t wpid = waitpid(hpid, &hst, 0);
+    if (wpid != hpid || !WIFEXITED(hst) || WEXITSTATUS(hst) != 0) {
+        fprintf(stderr, "FAIL mg_load_st_handoff: waitpid=%ld status=%d\n", (long)wpid, hst);
+        exit(1);
+    }
+#endif
     /* pion_strbuf_take_bytes steals the buffer only for its owner thread:
      * a foreign thread (tid assigned or lazy) and a frozen buffer copy. */
     for (int lazy = 0; lazy < 2; lazy++) {
@@ -9537,6 +9642,8 @@ int main(int argc, char **argv) {
             return test_tl_owner_exit(1);
         } else if (strcmp(argv[i], "--rc-owner-death") == 0 && i + 1 < argc) {
             return rc_owner_death_child(argv[i + 1]);
+        } else if (strcmp(argv[i], "--mg-load-st-handoff") == 0) {
+            return test_mg_load_st_handoff();
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_slab_partial_page_trim(1);
 #ifdef PION_TEST_SCOPE_REAP_HOOK

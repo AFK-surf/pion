@@ -436,29 +436,55 @@ fn mg_ro_scan_stmts(stmts : Array[Stmt], st : MgRoState) -> Unit {
 }
 
 ///|
-/// Classifies a top-level `let` from its own declaration alone (type, `pub`,
-/// `#thread_local`): `0` = not a mutable global (`Send`, closure or thread-local),
-/// `1` = private `Send`-element `Array`/`FixedArray`/`Bytes` read-only lookup
-/// candidate (mutable only if some reference in the package mutates it), `2` =
-/// mutable `!Send` global whatever its uses. Class `2` never depends on other
-/// files' bodies, so codegen may rely on it (`pir_try_emit_const_init`).
-fn mg_const_class(tc : TypeChecker, cd : ConstDecl) -> Int {
-  if cd.is_thread_local {
+/// Classifies a top-level `let` from its owning package's typed tables alone
+/// (`tc.consts`, `tc.const_pub`, `tc.thread_local_consts`): `0` = not a mutable
+/// global (`Send`, closure or thread-local), `1` = private `Send`-element
+/// `Array`/`FixedArray`/`Bytes` read-only lookup candidate (mutable only if
+/// some reference in the package mutates it), `2` = mutable `!Send` global
+/// whatever its uses. Class `2` never depends on other files' bodies, so both
+/// declarations (`qbe.pion`, `pir_decls.pion`) and reads (`pir_qbe.pion`) rely
+/// on this single pure function.
+fn mg_const_class_of(tc : TypeChecker, name : String) -> Int {
+  if tc.thread_local_consts.contains(name) {
     return 0
   }
-  match tc.consts.get(cd.name) {
+  let is_pub = match tc.const_pub.get(name) {
+    Some(b) => b
+    None => false
+  }
+  match tc.consts.get(name) {
     Some(cty) =>
     if is_send_ty(tc, cty, []) {
       0
     } else {
       match cty {
         TFn(_, _) => 0
-        TBytes => if cd.is_pub { 2 } else { 1 }
-        TArray(el) | TFixedArray(el) => if !cd.is_pub && is_send_ty(tc, el, []) { 1 } else { 2 }
+        TBytes => if is_pub { 2 } else { 1 }
+        TArray(el) | TFixedArray(el) => if !is_pub && is_send_ty(tc, el, []) { 1 } else { 2 }
         _ => 2
       }
     }
     None => 0
+  }
+}
+
+///|
+fn mg_const_class(tc : TypeChecker, cd : ConstDecl) -> Int {
+  mg_const_class_of(tc, cd.name)
+}
+
+///|
+fn mg_const_class_in_pkg(tc : TypeChecker, cpkg : String, name : String) -> Int {
+  if cpkg == tc.pkg_name {
+    return mg_const_class_of(tc, name)
+  }
+  match tc.all_imported_pkgs.get(cpkg) {
+    Some(ipkg) => mg_const_class_of(ipkg.tc, name)
+    None =>
+      match tc.imported_pkgs.get(cpkg) {
+        Some(ipkg) => mg_const_class_of(ipkg.tc, name)
+        None => 0
+      }
   }
 }
 
@@ -1565,6 +1591,21 @@ fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
     }
     fi = fi + 1
   }
+  let efkeys = tc.extern_fns.keys()
+  let mut efi = 0
+  while efi < efkeys.length() {
+    let nm = efkeys[efi]
+    match tc.extern_fns.get(nm) {
+      Some(einfo) if einfo.decl.has_body =>
+        match out.get(nm) {
+          Some(prev) =>
+            out.set(nm, MgTopDef::{ bits: prev.bits | MG_TOP_FN, c_key: prev.c_key, f_key: "f:" + nm })
+          None => out.set(nm, MgTopDef::{ bits: MG_TOP_FN, c_key: "", f_key: "f:" + nm })
+        }
+      _ => ()
+    }
+    efi = efi + 1
+  }
   out
 }
 
@@ -2560,6 +2601,70 @@ fn mg_report_boundary_err(
     "Send (or synchronized top-level state)",
     "top-level `!Send` binding `" + origin + "`",
     "wrap `" + origin + "` in `Mutex::new(...)`, `AtomicInt::new(...)`, or use an immutable `ImmArray` / `ImmBytes`",
+  )
+}
+
+///|
+/// Formats an internal taint origin for `#any_thread` diagnostics without
+/// exposing internal graph key prefixes (`c:`, `f:`, `m:`, `i:`, `it:`, `d:`,
+/// `dyn_m:`, `ext:`).
+fn mg_format_any_thread_origin(origin : String) -> String {
+  let (pkg, rest) = mg_split_first_qual(origin)
+  if pkg.length() == 0 || rest.length() == 0 {
+    return "mutable top-level `let " + origin + "`"
+  }
+  if starts_with_str(rest, "c:") {
+    let nm = slice_str(rest, 2, rest.length())
+    return "mutable top-level `let " + pkg + "::" + nm + "`"
+  }
+  if starts_with_str(rest, "f:") || starts_with_str(rest, "m:") || starts_with_str(rest, "i:") {
+    let nm = slice_str(rest, 2, rest.length())
+    return "`" + pkg + "::" + nm + "` (which accesses mutable `!Send` top-level state)"
+  }
+  if starts_with_str(rest, "it:") {
+    let tail = slice_str(rest, 3, rest.length())
+    let (_, rest2) = mg_split_pipe(tail)
+    let (target, mname) = mg_split_pipe(rest2)
+    if target.length() > 0 && mname.length() > 0 {
+      return "`" + pkg + "::" + target + "::" + mname + "` (which accesses mutable `!Send` top-level state)"
+    }
+    return "mutable `!Send` top-level state in `" + pkg + "`"
+  }
+  if starts_with_str(rest, "d:") {
+    let (base, _) = mg_split_hash(slice_str(rest, 2, rest.length()))
+    let clean = if starts_with_str(base, "f:") || starts_with_str(base, "m:") || starts_with_str(base, "i:") {
+      slice_str(base, 2, base.length())
+    } else {
+      ""
+    }
+    if clean.length() > 0 {
+      return "default argument of `" + pkg + "::" + clean + "` (which accesses mutable `!Send` top-level state)"
+    }
+    return "mutable `!Send` top-level state in `" + pkg + "`"
+  }
+  if starts_with_str(rest, "dyn_m:") {
+    let dm = slice_str(rest, 6, rest.length())
+    return "`dyn " + dm + "` in `" + pkg + "` (which accesses mutable `!Send` top-level state)"
+  }
+  "mutable `!Send` top-level state in `" + pkg + "`"
+}
+
+///|
+fn mg_report_any_thread_err(
+  tc : TypeChecker,
+  sp : Span,
+  fn_name : String,
+  origin : String,
+) -> Unit {
+  let desc = mg_format_any_thread_origin(origin)
+  tc_err(
+    tc,
+    sp,
+    "E_NOT_SEND",
+    "`#any_thread` `extern \"C\"` function `" + fn_name + "` cannot reach " + desc,
+    "Send (or synchronized / `#thread_local` top-level state)",
+    desc,
+    "wrap the shared state in `Mutex::new(...)`, `AtomicInt::new(...)`, `#thread_local`, or an immutable `ImmArray` / `ImmBytes`, or remove `#any_thread`",
   )
 }
 
@@ -3884,6 +3989,29 @@ fn tc_check_mut_globals_concurrency(
         }
       }
       tii2 = tii2 + 1
+    }
+  }
+  if tainted.length() > 0 {
+    fi = 0
+    while fi < pkg.files.length() {
+      if fi < check_file.length() && !check_file[fi] {
+        fi = fi + 1
+        continue
+      }
+      let f = pkg.files[fi]
+      let mut di = 0
+      while di < f.decls.length() {
+        match f.decls[di] {
+          DExternFn(ed) if ed.has_body && ed.any_thread =>
+            match tainted.get("f:" + ed.name) {
+              Some(orig) => mg_report_any_thread_err(tc, ed.span, ed.name, orig)
+              None => ()
+            }
+          _ => ()
+        }
+        di = di + 1
+      }
+      fi = fi + 1
     }
   }
   if tainted.length() == 0 || (tc.mg_boundary_decls.length() == 0 && sp_callers.length() == 0) {
