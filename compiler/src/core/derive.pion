@@ -1265,7 +1265,7 @@ fn dv_provider(
   if found.length() == 1 {
     return found[0]
   }
-  dv_provider_err(tc, found, traits, what, std_name, sp)
+  dv_provider_err(tc, f, found, traits, what, std_name, sp)
   ""
 }
 
@@ -1331,6 +1331,7 @@ fn dv_provider_scan(
 ///|
 fn dv_provider_err(
   tc : TypeChecker,
+  f : SourceFile,
   found : Array[String],
   traits : Array[String],
   what : String,
@@ -1345,6 +1346,17 @@ fn dv_provider_err(
     tl.write_string("`" + t + "`")
   }
   if found.length() == 0 {
+    // The dependencies of the package that provide the traits: importing the
+    // one there is fixes it; with none, the standard library's (after its
+    // `pion.toml` line, which this edit cannot write: it is in the fix-it).
+    let declared = dv_declared_providers(tc, traits)
+    let fixit = if declared.length() == 1 {
+      "import `" + declared[0] + "` (a dependency that provides " + tl.to_string() + ") at the top of this file: `import \"" + declared[0] + "\"`"
+    } else if declared.length() > 1 {
+      "import one of the dependencies that provide " + tl.to_string() + " at the top of this file: `" + declared.join("`, `") + "`"
+    } else {
+      "add `" + std_name + " = { std = true }` under `[dependencies]` in pion.toml and `import \"" + std_name + "\"` at the top of this file"
+    }
     tc_err(
       tc,
       sp,
@@ -1352,8 +1364,38 @@ fn dv_provider_err(
       "`#derive(" + what + ")` needs an imported package that provides " + tl.to_string() + "; none of this file's imports does",
       "an `import` of a package providing " + tl.to_string(),
       "no provider",
-      "add `" + std_name + " = { std = true }` under `[dependencies]` in pion.toml and `import \"" + std_name + "\"` at the top of this file",
+      fixit,
     )
+    // An import of that name already in the file (of another package) would
+    // clash: no edit then.
+    let name = if declared.length() == 1 { declared[0] } else if declared.length() == 0 { std_name } else { "" }
+    let mut clash = name.length() == 0
+    for imp in f.imports {
+      if imp.alias_name == name || imp.path == name {
+        clash = true
+      }
+    }
+    // On a line of its own after the file's last `import` (or, with none,
+    // its shebang and file-level `#![...]` attributes): none when something
+    // else shares the line it would follow (`SourceFile.import_line` 0).
+    if !clash && f.import_line > 0 {
+      let line = f.import_line
+      let nl = f.import_eol
+      let stmt = "import \"" + name + "\""
+      let text = if f.imports.length() > 0 {
+        stmt + nl
+      } else if line > 1 {
+        nl + stmt + nl
+      } else {
+        stmt + nl + nl
+      }
+      // Once per file (`tc_add_edit` attaches an edit once): a `"maybe"`
+      // when `pion.toml` still needs its line.
+      tc_add_edit(
+        tc,
+        text_edit_replace(f.path, line, 1, line, 1, text, if declared.length() == 1 { "machine" } else { "maybe" }),
+      )
+    }
   } else {
     tc_err(
       tc,
@@ -1365,6 +1407,42 @@ fn dv_provider_err(
       "remove one of the two imports from this file",
     )
   }
+}
+
+///|
+/// The dependency names (`pion.toml` keys) of the package whose package
+/// exports every trait of `traits` as `pub`, sorted.
+fn dv_declared_providers(tc : TypeChecker, traits : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  // Without a manifest (one file, or a package handed its imports) the
+  // packages it can import are the loaded ones, by name.
+  let names = if tc.dep_map.length() > 0 { tc.dep_map.keys() } else { tc.imported_pkg_names.copy() }
+  for name in names {
+    let canon_opt = if tc.dep_map.length() > 0 { tc.dep_map.get(name) } else { Some(name) }
+    match canon_opt {
+      Some(canon) =>
+      match tc.imported_pkgs.get(canon) {
+        Some(ip) => {
+          let mut all = true
+          for t in traits {
+            match ip.tc.traits.get(t) {
+              Some(ti) => if !ti.decl.is_pub {
+                all = false
+              }
+              None => all = false
+            }
+          }
+          if all {
+            out.push(name)
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  sig_sort_strs_fast(out)
+  out
 }
 
 ///|

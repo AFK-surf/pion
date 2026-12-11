@@ -14,6 +14,18 @@
 #   5. `--fix --include-tests` applies machine edits in test files; `--fix` alone
 #      leaves them alone.
 #   6. A manifest-less directory target checks its `*_test.pion` files too.
+#   7. A `#derive(Eq, Show)` with no `import` in a package whose `pion.toml`
+#      depends on `fmt` (code written on a compiler that ignored `Show`) gets
+#      a `"machine"` edit importing it, and `--fix` leaves it checking clean.
+#   8. `--fix` applies only `"machine"` edits: a file whose diagnostics carry
+#      only `"maybe"` ones (a guessed derive name, a rename that does not
+#      compile, an import whose `pion.toml` line is missing, placeholder match
+#      arms) stays byte for byte, exit 1, and the edit is still in the output.
+#   9. A derive name to remove (`Clone`) gets a fix-it and no edit, whatever
+#      the layout: a `#[derive(Clone)` missing its `]` (the parser recovers up
+#      to the next `]`, lines below) and `true#derive(Clone)pub struct` (a
+#      removal would glue `truepub`): `--fix` leaves each file byte for byte,
+#      exit 1.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -120,5 +132,52 @@ run 0 "$PIONC" check "$D"
 [ "$OUT" = '{"ok":true,"diagnostics":[],"unchecked_test_files":1}' ] || fail "bare default: $OUT"
 run 1 "$PIONC" check --include-tests "$D"
 has "$OUT" 'one_test.pion","line":2'
+
+# 7. E_DERIVE_NO_PROVIDER's import edit, through a real pion.toml.
+DV="$TMP/derived"
+mkdir -p "$DV"
+printf '[package]\nname = "derived"\n\n[dependencies]\nfmt = { std = true }\n' > "$DV/pion.toml"
+printf '#derive(Eq, Show)\npub struct Row {\n  name : String,\n  n : Int,\n}\n' > "$DV/row.pion"
+cd "$DV"
+run 1 "$PIONC" check --json
+has "$OUT" '"code":"E_DERIVE_NO_PROVIDER"'
+has "$OUT" '"replacement":"import \"fmt\"\n\n","applicability":"machine"'
+run 0 "$PIONC" check --fix
+has "$OUT" '"fixed":1'
+run 0 "$PIONC" check --json
+[ "$OUT" = '{"ok":true,"diagnostics":[]}' ] || fail "derived after --fix: $OUT"
+head -1 row.pion | grep -qx 'import "fmt"' || fail "derived: $(cat row.pion)"
+
+# 8. `--fix` never applies a `"maybe"` edit.
+MB="$TMP/maybe"
+mkdir -p "$MB"
+printf '[package]\nname = "maybe"\n' > "$MB/pion.toml"
+cd "$MB"
+for src in \
+  '#derive(Neq)\nstruct S { x : Int }\n' \
+  'struct T { x : Int }\n\n#derive(PartialEq)\nstruct S { t : T }\n' \
+  '#derive(Show)\npub struct S {}\n' \
+  'enum E {\n  A\n  B\n}\n\npub fn f(e : E) -> Int {\n  match e {\n    A => 1\n  }\n}\n'; do
+  printf "$src" > lib.pion
+  cp lib.pion "$TMP/maybe.orig"
+  run 1 "$PIONC" check --fix --json
+  has "$OUT" '"fixed":0'
+  has "$OUT" '"applicability":"maybe"'
+  hasnt "$OUT" '"applicability":"machine"'
+  cmp -s lib.pion "$TMP/maybe.orig" || fail "--fix applied a maybe edit: $(cat lib.pion)"
+done
+
+# 9. No edit removes a derive name.
+for src in \
+  '#[derive(Clone)\npub fn answer() -> Int { 42 }\n#[derive(Eq)]\npub struct S { x : Int }\n' \
+  'let a : Bool = true#derive(Clone)pub struct S { x : Int }\n'; do
+  printf "$src" > lib.pion
+  cp lib.pion "$TMP/remove.orig"
+  run 1 "$PIONC" check --fix --json
+  has "$OUT" '"fixed":0'
+  has "$OUT" 'remove `Clone`'
+  hasnt "$OUT" '"edits"'
+  cmp -s lib.pion "$TMP/remove.orig" || fail "--fix removed a derive name: $(cat lib.pion)"
+done
 
 echo "PASS: check_include_tests"

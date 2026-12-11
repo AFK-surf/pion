@@ -254,3 +254,116 @@ test "derive: .pionsig names the provider package of each pub derived type" {
   // No pub derived type: no line.
   assert_true(!str_contains(sig_of("import \"fmtp\"\n\npub fn f() -> Int {\n  1\n}\n"), "@pion-derive-provider"), "plain")
 }
+
+///|
+test "derive: E_DERIVE_NO_PROVIDER imports the one provider the package has" {
+  let prov = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\n"
+  let p1 = check_source_files_with_imports("fmtp", ["lib.pion"], [prov], [], true)
+  let p2 = check_source_files_with_imports("fmtq", ["lib.pion"], [prov], [], true)
+  let other = check_source_files_with_imports("other", ["lib.pion"], ["pub fn one() -> Int { 1 }\n"], [], true)
+  // (Field-less: the test provider has no `Show` for `Int` / `String`.)
+  let body = "#derive(Show)\npub struct S {}\n\n#derive(Show)\npub enum T {\n  A\n}\n"
+  let run = fn(src : String, imps : Array[ImportedPkg]) -> (Array[Diagnostic], String) {
+    let cr = check_source_files_with_imports("dt", ["dt.pion"], [src], imps, true)
+    let edits : Array[TextEdit] = []
+    for d in cr.diagnostics {
+      for e in d.edits {
+        edits.push(e)
+      }
+    }
+    (cr.diagnostics, apply_edits(src, "dt.pion", edits))
+  }
+  // One package that provides `Show`, not imported: its import, once per
+  // file, after the file's last import.
+  let one = [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("other", other.tc)]
+  let (d1, f1) = run("import \"other\"\n\n" + body, one)
+  assert_true(d1[0].code == "E_DERIVE_NO_PROVIDER" && d1[0].edits[0].applicability == "machine", check_result_to_json(d1))
+  assert_true(str_contains(d1[0].fixit, "`import \"fmtp\"`"), d1[0].fixit)
+  assert_eq(f1, "import \"other\"\nimport \"fmtp\"\n\n" + body)
+  let (d1b, _) = run(f1, one)
+  assert_true(d1b.length() == 0, check_result_to_json(d1b))
+  let (_, f1c) = run(body, one)
+  assert_eq(f1c, "import \"fmtp\"\n\n" + body)
+  // None: the standard library's import, `"maybe"` (pion.toml needs its line,
+  // which the fix-it gives).
+  let (d2, f2) = run(body, [imported_pkg_new("other", other.tc)])
+  assert_true(d2[0].edits.length() == 1 && d2[0].edits[0].applicability == "maybe", check_result_to_json(d2))
+  assert_true(str_contains(d2[0].fixit, "add `fmt = { std = true }` under `[dependencies]` in pion.toml"), d2[0].fixit)
+  assert_eq(f2, "import \"fmt\"\n\n" + body)
+  // Two: no edit, the fix-it names both.
+  let (d3, f3) = run(body, [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("fmtq", p2.tc)])
+  assert_true(d3[0].edits.length() == 0 && str_contains(d3[0].fixit, "`fmtp`, `fmtq`"), check_result_to_json(d3))
+  assert_eq(f3, body)
+  // Where the import goes, and the fixed file checks clean: after an
+  // `import` that spans lines (its end, not its first line) ...
+  let multi = "import\n  \"other\"\n  as o\n\npub fn one() -> Int {\n  o::one()\n}\n\n" + body
+  let (_, f4) = run(multi, one)
+  assert_eq(f4, "import\n  \"other\"\n  as o\nimport \"fmtp\"\n\npub fn one() -> Int {\n  o::one()\n}\n\n" + body)
+  let (d4, _) = run(f4, one)
+  assert_true(d4.length() == 0, check_result_to_json(d4))
+  // ... with no `import`, after a shebang and the file-level attributes (a
+  // header comment stays below the import: comments carry no meaning) ...
+  for c in [
+    ("#!/usr/bin/env pionc\n" + body, "#!/usr/bin/env pionc\n\nimport \"fmtp\"\n" + body),
+    ("#![no_io]\n\n" + body, "#![no_io]\n\nimport \"fmtp\"\n\n" + body),
+    ("#!/usr/bin/env pionc\n#![no_io]\n" + body, "#!/usr/bin/env pionc\n#![no_io]\n\nimport \"fmtp\"\n" + body),
+    ("#![no_io]\n" + body, "#![no_io]\n\nimport \"fmtp\"\n" + body),
+    ("// Header.\n\n" + body, "import \"fmtp\"\n\n// Header.\n\n" + body),
+  ] {
+    let (src, want) = c
+    let (_, fixed) = run(src, one)
+    assert_eq(fixed, want)
+    let (dc, _) = run(fixed, one)
+    assert_true(dc.length() == 0, src + check_result_to_json(dc))
+  }
+}
+
+///|
+/// The import edit goes on a line of its own after its anchor token (the last
+/// import's, else the file-level attributes' or the shebang's) only when
+/// nothing else is on that token's line; otherwise there is no edit. Applied,
+/// a source either is unchanged or checks clean.
+test "derive: E_DERIVE_NO_PROVIDER's import edit is exact or absent" {
+  let prov = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\n"
+  let p1 = check_source_files_with_imports("fmtp", ["lib.pion"], [prov], [], true)
+  let other = check_source_files_with_imports("other", ["lib.pion"], ["pub fn one() -> Int { 1 }\n"], [], true)
+  let one = [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("other", other.tc)]
+  let run = fn(src : String) -> (Array[Diagnostic], String) {
+    let cr = check_source_files_with_imports("dt", ["dt.pion"], [src], one, true)
+    let edits : Array[TextEdit] = []
+    for d in cr.diagnostics {
+      for e in d.edits {
+        edits.push(e)
+      }
+    }
+    (cr.diagnostics, apply_edits(src, "dt.pion", edits))
+  }
+  let s = "#derive(Show)\npub struct S {}\n"
+  for c in [
+    // Something after the anchor on its line: no edit.
+    ("#![no_io] #derive(Show)\npub struct S {}\n", ""),
+    ("import \"other\" struct T {\n  x : Int\n}\n" + s, ""),
+    ("import \"other\"; pub fn f() -> Int { 1 }\n" + s, ""),
+    ("#derive(Show) pub struct S {}\nimport \"other\"", ""),
+    // A comment after it is no token: the next line.
+    ("import \"other\" // c\n" + s, "import \"other\" // c\nimport \"fmtp\"\n" + s),
+    ("#![no_io] // c\n" + s, "#![no_io] // c\n\nimport \"fmtp\"\n" + s),
+    // CRLF files get CRLF; a one-line file its import above.
+    ("import \"other\"\r\n" + "#derive(Show)\r\npub struct S {}\r\n", "import \"other\"\r\nimport \"fmtp\"\r\n#derive(Show)\r\npub struct S {}\r\n"),
+    ("#derive(Show)\r\npub struct S {}\r\n", "import \"fmtp\"\r\n\r\n#derive(Show)\r\npub struct S {}\r\n"),
+    ("#derive(Show) pub struct S {}", "import \"fmtp\"\n\n#derive(Show) pub struct S {}"),
+    ("#!/usr/bin/env pionc\n" + s, "#!/usr/bin/env pionc\n\nimport \"fmtp\"\n" + s),
+  ] {
+    let (src, want) = c
+    let (d, fixed) = run(src)
+    assert_true(d.length() > 0 && d[0].code == "E_DERIVE_NO_PROVIDER", src + check_result_to_json(d))
+    if want == "" {
+      assert_true(d[0].edits.length() == 0, src + check_result_to_json(d))
+      assert_eq(fixed, src)
+    } else {
+      assert_eq(fixed, want)
+      let (dc, _) = run(fixed)
+      assert_true(dc.length() == 0, src + check_result_to_json(dc))
+    }
+  }
+}
