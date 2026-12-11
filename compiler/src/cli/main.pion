@@ -496,6 +496,44 @@ fn drv_append_test_sources_for_snap(
 }
 
 ///|
+/// How many `*_test.pion` files `drv_append_test_sources_for` would append
+/// (listed, not read).
+fn drv_count_test_sources_for(
+  world : World,
+  dir : String,
+  target_rules : Map[String, Array[String]],
+  active_target : String,
+) -> Int {
+  let dirs : Array[String] = [dir]
+  let rel_prefixes : Array[String] = [""]
+  let src_dir = drv_join_path(dir, "src")
+  if fs_is_dir(world, src_dir) {
+    dirs.push(src_dir)
+    rel_prefixes.push("src/")
+  }
+  let tests_dir = drv_join_path(dir, "tests")
+  if fs_is_dir(world, tests_dir) && !fs_exists(world, drv_join_path(tests_dir, "pion.toml")) {
+    dirs.push(tests_dir)
+    rel_prefixes.push("tests/")
+  }
+  let mut count = 0
+  let mut di = 0
+  while di < dirs.length() {
+    let entries = fs_list_dir(world, dirs[di])
+    let mut i = 0
+    while i < entries.length() {
+      if drv_is_test_source_file(entries[i]) &&
+        manifest_target_file_active(target_rules, rel_prefixes[di] + entries[i], active_target) {
+        count = count + 1
+      }
+      i = i + 1
+    }
+    di = di + 1
+  }
+  count
+}
+
+///|
 fn drv_append_test_sources(
   world : World,
   dir : String,
@@ -43692,6 +43730,8 @@ fn drv_ws_diagnostics_cached_ex(
   need_topo_opt : Option[Array[Bool]],
   out_topo_order : Option[Array[Int]],
   out_pkg_diags : Option[Array[Array[Diagnostic]]],
+  test_sel : Array[Bool],
+  test_target : String,
 ) -> Array[Diagnostic] {
   let names : Array[String] = []
   let dep_lists : Array[Array[String]] = []
@@ -44975,6 +45015,157 @@ fn drv_ws_diagnostics_cached_ex(
     ei = ei + 1
   }
 
+  // `pionc check --include-tests`: every package of `test_sel` whose production
+  // check passed (and whose test closure did) is checked again with its
+  // `*_test.pion` files, in the view its test compilation sees
+  // (`[dev-dependencies]`, importable from test files only). The production
+  // result and keys above are untouched; a clean test view is remembered under
+  // its own key (`check-tests`).
+  if test_sel.length() > 0 {
+    k = 0
+    while k < n {
+      let ni_k = topo.order[k]
+      if ni_k < test_sel.length() && test_sel[ni_k] && is_needed(k) && !pkg_has_err[k] {
+        let node = nodes[ni_k]
+        let t_paths : Array[String] = []
+        let t_sources : Array[String] = []
+        match drv_append_test_sources_for(world, node.dir, node.target_rules, test_target, t_paths, t_sources) {
+          Err(msg) => {
+            drv_push_diags(pkg_diags[k], drv_stub_err_diags(node.name, msg))
+            pkg_has_err[k] = true
+          }
+          Ok(_) => ()
+        }
+        let closure = drv_test_closure(nodes, topo.order, trans, k)
+        let mut closure_err = false
+        let mut ci = 0
+        while ci < closure.length() {
+          if pkg_has_err[closure[ci]] || !pkg_done[closure[ci]] {
+            closure_err = true
+          }
+          ci = ci + 1
+        }
+        if t_paths.length() > 0 && !pkg_has_err[k] && !closure_err {
+          let tview = drv_node_test_view(node)
+          let all_paths : Array[String] = []
+          let all_sources : Array[String] = []
+          let rel_paths = drv_cas_rel_paths(node)
+          let mut pi = 0
+          while pi < node.paths.length() {
+            all_paths.push(node.paths[pi])
+            all_sources.push(node.sources[pi])
+            pi = pi + 1
+          }
+          pi = 0
+          while pi < t_paths.length() {
+            all_paths.push(t_paths[pi])
+            all_sources.push(t_sources[pi])
+            rel_paths.push(pkg_rebase_rel_path(node.dir, t_paths[pi]))
+            pi = pi + 1
+          }
+          let upstream_sigs : Array[String] = []
+          ci = 0
+          while ci < closure.length() {
+            let un = nodes[topo.order[closure[ci]]].name
+            let sh = match sig_hashes.get(un) {
+              Some(h) => h
+              None => ""
+            }
+            upstream_sigs.push(un + ":" + sh)
+            ci = ci + 1
+          }
+          drv_append_dep_alias_sigs(upstream_sigs, tview)
+          let t_key = cas_compute_key(
+            node.name,
+            rel_paths,
+            all_sources,
+            upstream_sigs,
+            "check-tests",
+            false,
+            check_fp,
+          )
+          let t_sig = cache_dir + "/sig/" + t_key + ".pionsig"
+          if drv_is_regular_file(t_sig) {
+            drv_cas_pin_add(pin, t_key)
+            if trace_cas {
+              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " HIT key=" + drv_prefix16(t_key))
+            }
+          } else {
+            if trace_cas {
+              io_eprintln(world, "[cas-check] tests pkg=" + node.declared_name + " MISS key=" + drv_prefix16(t_key))
+            }
+            let t_trans = drv_trans_with_closure(trans_dep_topo, k, closure)
+            let c_env = fn() { drv_embed_env_node(world, node) }
+            let t_imports = drv_ensure_ws_imports(world, nodes, topo.order, t_trans, stub_paths, loaded_imported, k)
+            let (cr_a, _) = drv_tc(world, Some(c_env), None, fn() {
+              check_source_files_with_imports_mapped(
+                node.name,
+                all_paths,
+                all_sources,
+                t_imports,
+                tview.dep_aliases,
+                tview.deps,
+                true,
+                false,
+              )
+            })
+            if cr_a.diagnostics.length() > 0 {
+              // Report from imports loaded from source, as a production miss
+              // does, so cold and warm runs give the same spans and edits.
+              let src_loaded : Array[Option[ImportedPkg]] = []
+              let src_mode : Array[Bool] = []
+              let mut ui = 0
+              while ui < n {
+                src_loaded.push(None)
+                src_mode.push(false)
+                ui = ui + 1
+              }
+              let full_imports = drv_ensure_ws_imports_mode_ex(
+                world,
+                nodes,
+                topo.order,
+                t_trans,
+                stub_paths,
+                [],
+                src_mode,
+                src_loaded,
+                k,
+                drv_normalize_path(drv_abs_path(world, ".")),
+                None,
+                None,
+              )
+              let (cr_b, _) = drv_tc(world, Some(c_env), None, fn() {
+                check_source_files_with_imports_mapped(
+                  node.name,
+                  all_paths,
+                  all_sources,
+                  full_imports,
+                  tview.dep_aliases,
+                  tview.deps,
+                  true,
+                  false,
+                )
+              })
+              drv_push_diags(pkg_diags[k], cr_b.diagnostics)
+              pkg_has_err[k] = true
+            } else if cr_a.tc.embed_reqs.length() == 0 {
+              // (Test files with compile-time builtin requests are checked
+              // every time: their files are read again, never remembered.)
+              let marker = "check-tests\n"
+              let (ok_sig, _) = drv_publish_sig_stub(world, t_key, t_key, false, t_sig, marker, "", None)
+              if ok_sig {
+                drv_cas_pin_add(pin, t_key)
+                new_keys.push(t_key)
+                new_sizes.push(marker.length().to_int64())
+              }
+            }
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+
   if new_keys.length() > 0 {
     drv_cas_record_batch_and_evict_pinned(
       world,
@@ -45032,7 +45223,7 @@ fn drv_ws_diagnostics_cached(
   world : World,
   nodes : Array[PkgNodeInput],
 ) -> Array[Diagnostic] {
-  drv_ws_diagnostics_cached_ex(world, nodes, 0, None, None, None)
+  drv_ws_diagnostics_cached_ex(world, nodes, 0, None, None, None, [], "")
 }
 
 ///|
@@ -45847,6 +46038,13 @@ fn drv_check_pkg_selected(
 }
 
 ///|
+/// A package whose `*_test.pion` files `pionc test` compiles: neither a git
+/// or std package nor one reached only through a `[dev-dependencies]` edge.
+fn drv_check_pkg_tests_local(node : PkgNodeInput) -> Bool {
+  !drv_is_git_source_id(node.source_id) && !node.test_only
+}
+
+///|
 fn drv_collect_check_diags(
   world : World,
   targets : Array[String],
@@ -45857,6 +46055,8 @@ fn drv_collect_check_diags(
   offline : Bool,
   target_override : String,
   warnings_out : Array[String],
+  include_tests : Bool,
+  unchecked_tests_out : Array[Int],
 ) -> Result[Array[Diagnostic], String] {
   let manifest_dirs : Array[String] = []
   let mut n_manifest = 0
@@ -45900,7 +46100,9 @@ fn drv_collect_check_diags(
         offline,
         "",
         active_target,
-        0,
+        // With the tests: every local package's `[dev-dependencies]`, as
+        // `pionc test` loads them.
+        if include_tests { 2 } else { 0 },
       ) {
         Err(msg) => return Err(msg)
         Ok(ws) => {
@@ -45962,13 +46164,16 @@ fn drv_collect_check_diags(
               }
               pk = 0
               while pk < pn {
-                if drv_check_pkg_selected(
-                  ws.nodes[topo_pre.order[pk]],
-                  only_pkgs,
-                  exclude_pkgs,
-                ) {
+                let pnode = ws.nodes[topo_pre.order[pk]]
+                if drv_check_pkg_selected(pnode, only_pkgs, exclude_pkgs) {
                   need[pk] = true
-                  let deps_k = trans_pre.topo[pk]
+                  // A package whose tests are checked needs its test closure
+                  // (`[dev-dependencies]` and their production closures).
+                  let deps_k = if include_tests && drv_check_pkg_tests_local(pnode) {
+                    drv_test_closure(ws.nodes, topo_pre.order, trans_pre, pk)
+                  } else {
+                    trans_pre.topo[pk]
+                  }
                   let mut di = 0
                   while di < deps_k.length() {
                     need[deps_k[di]] = true
@@ -45980,6 +46185,29 @@ fn drv_collect_check_diags(
               need_opt = Some(need)
             }
           }
+          // The packages `pionc test` would test with the same selection: the
+          // selected local packages (no git or std package, none reached only
+          // through a `[dev-dependencies]` edge).
+          let test_sel : Array[Bool] = []
+          let mut unchecked = 0
+          let mut tni = 0
+          while tni < ws.nodes.length() {
+            let tn = ws.nodes[tni]
+            let sel = drv_check_pkg_tests_local(tn) &&
+              drv_check_pkg_selected(tn, only_pkgs, exclude_pkgs)
+            test_sel.push(include_tests && sel)
+            if !include_tests && sel {
+              unchecked = unchecked +
+                drv_count_test_sources_for(world, tn.dir, tn.target_rules, active_target)
+            }
+            tni = tni + 1
+          }
+          if unchecked > 0 {
+            if unchecked_tests_out.length() == 0 {
+              unchecked_tests_out.push(0)
+            }
+            unchecked_tests_out[0] = unchecked_tests_out[0] + unchecked
+          }
           let g_topo : Array[Int] = []
           let g_pdiags : Array[Array[Diagnostic]] = []
           let g_flat = drv_ws_diagnostics_cached_ex(
@@ -45989,6 +46217,8 @@ fn drv_collect_check_diags(
             need_opt,
             Some(g_topo),
             Some(g_pdiags),
+            if include_tests { test_sel } else { [] },
+            active_target,
           )
           let em : Array[Bool] = []
           let mut ek = 0
@@ -46267,7 +46497,41 @@ fn drv_collect_check_diags(
       let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
         check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
       })
-      Ok(cr.diagnostics)
+      // The `*_test.pion` files of each directory target, as `pionc test`
+      // compiles them with the rest (checked once the production files pass).
+      let t_paths : Array[String] = []
+      let t_sources : Array[String] = []
+      let mut ti = 0
+      while ti < loaded.paths.length() {
+        t_paths.push(loaded.paths[ti])
+        t_sources.push(loaded.sources[ti])
+        ti = ti + 1
+      }
+      let mut unchecked = 0
+      ti = 0
+      while ti < targets.length() {
+        if fs_is_dir(world, targets[ti]) {
+          if include_tests {
+            match drv_append_test_sources(world, targets[ti], t_paths, t_sources) {
+              Err(msg) => return Err(msg)
+              Ok(_) => ()
+            }
+          } else {
+            unchecked = unchecked + drv_count_test_sources_for(world, targets[ti], Map([]), "")
+          }
+        }
+        ti = ti + 1
+      }
+      if unchecked > 0 {
+        unchecked_tests_out.push(unchecked)
+      }
+      if !include_tests || cr.diagnostics.length() > 0 || t_paths.length() == loaded.paths.length() {
+        return Ok(cr.diagnostics)
+      }
+      let (cr_t, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+        check_source_files_full(loaded.pkg_name, t_paths, t_sources)
+      })
+      Ok(cr_t.diagnostics)
     }
   }
 }
@@ -46295,6 +46559,7 @@ fn drv_run_check_fix_cmd(
   locked : Bool,
   offline : Bool,
   target_override : String,
+  include_tests : Bool,
 ) -> Int {
   let modified_files : Array[String] = []
   let mut total_applied = 0
@@ -46309,6 +46574,8 @@ fn drv_run_check_fix_cmd(
       locked,
       offline,
       target_override,
+      [],
+      include_tests,
       [],
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
@@ -46428,6 +46695,8 @@ fn drv_run_check_fix_cmd(
     locked,
     offline,
     target_override,
+    [],
+    include_tests,
     [],
   ) {
     Err(msg) => return drv_cmd_fail(world, as_json, msg)
@@ -51518,7 +51787,7 @@ fn drv_is_valid_c_ident(s : String) -> Bool {
 ///|
 fn drv_usage_text() -> String {
   "usage:\n" +
-  "  pionc check [--fix] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--jobs <n>] [--json] [input1 ...]\n" +
+  "  pionc check [--fix] [--include-tests] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--jobs <n>] [--json] [input1 ...]\n" +
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
@@ -52250,6 +52519,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut offline = false
     let mut target_override = ""
     let mut jobs = 0
+    let mut jobs_given = false
     let only_pkgs : Array[String] = []
     let only_pkg_seen : Map[String, Bool] = Map([])
     let exclude_pkgs : Array[String] = []
@@ -52324,6 +52594,7 @@ fn drv_main_dispatch(world : World) -> Int {
           exclude_pkgs.push(ename)
         }
       } else if a == "--jobs" || a == "-j" {
+        jobs_given = true
         if i + 1 >= args.length() {
           if parse_err.length() == 0 {
             parse_err = "--jobs requires a positive integer"
@@ -52340,6 +52611,7 @@ fn drv_main_dispatch(world : World) -> Int {
           i = i + 1
         }
       } else if drv_starts_with(a, "--jobs=") {
+        jobs_given = true
         let raw_j = slice_str(a, 7, a.length())
         let jv = drv_parse_pos_int(raw_j, -1)
         if jv < 1 {
@@ -52397,6 +52669,25 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
     if do_server {
+      // The server answers each request in JSON on stdout and checks one package at a time:
+      // these options would do nothing there, so they are refused instead of ignored.
+      let mut srv_conflict = ""
+      if do_fix {
+        srv_conflict = "--fix"
+      } else if jobs_given {
+        srv_conflict = "--jobs"
+      } else if as_json {
+        srv_conflict = "--json"
+      }
+      if srv_conflict.length() > 0 {
+        io_eprintln(
+          world,
+          "error: `pionc check --server` does not take " +
+          srv_conflict +
+          " (its replies are always JSON; it checks one request at a time and never edits files)",
+        )
+        return 1
+      }
       if targets.length() != 1 {
         io_eprintln(world, "error: `pionc check --server` accepts a single target")
         return 1
@@ -52430,9 +52721,11 @@ fn drv_main_dispatch(world : World) -> Int {
         locked,
         offline,
         target_override,
+        include_tests,
       )
     }
     let check_warnings : Array[String] = []
+    let unchecked_tests : Array[Int] = []
     match drv_collect_check_diags(
       world,
       targets,
@@ -52443,10 +52736,28 @@ fn drv_main_dispatch(world : World) -> Int {
       offline,
       target_override,
       check_warnings,
+      include_tests,
+      unchecked_tests,
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(all_diags) => {
-        io_println(world, drv_json_with_warnings(check_result_to_json(all_diags), check_warnings))
+        let n_unchecked = if unchecked_tests.length() > 0 { unchecked_tests[0] } else { 0 }
+        let mut out_json = drv_json_with_warnings(check_result_to_json(all_diags), check_warnings)
+        if n_unchecked > 0 && drv_ends_with(out_json, "}") {
+          out_json = slice_str(out_json, 0, out_json.length() - 1) +
+            ",\"unchecked_test_files\":" +
+            n_unchecked.to_string() +
+            "}"
+          if !as_json {
+            io_eprintln(
+              world,
+              "note: " +
+              n_unchecked.to_string() +
+              " *_test.pion file(s) not checked; `pionc check --include-tests` checks them as `pionc test` compiles them",
+            )
+          }
+        }
+        io_println(world, out_json)
         if all_diags.length() > 0 {
           return 1
         }
@@ -52553,6 +52864,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut include_tests = false
     let mut target_override = ""
     let mut pkg_filter = ""
+    let mut pkg_given = false
     let mut query_json = false
     let targets : Array[String] = []
     let mut i = 3
@@ -52569,9 +52881,11 @@ fn drv_main_dispatch(world : World) -> Int {
           return 1
         }
         pkg_filter = args[i + 1]
+        pkg_given = true
         i = i + 1
       } else if drv_starts_with(args[i], "--package=") {
         pkg_filter = slice_str(args[i], 10, args[i].length())
+        pkg_given = true
       } else if args[i] == "--target" {
         if i + 1 >= args.length() {
           io_eprintln(world, "error: --target requires a value")
@@ -52591,6 +52905,18 @@ fn drv_main_dispatch(world : World) -> Int {
     match drv_check_source_inputs(targets) {
       Err(msg) => return drv_cmd_fail(world, query_json, msg)
       Ok(_) => ()
+    }
+    // Only `query types` selects a package or adds the test files; the other kinds would
+    // ignore them, so they are refused instead.
+    if kind != "types" && (include_tests || pkg_given) {
+      return drv_cmd_fail(
+        world,
+        query_json,
+        (if include_tests { "--include-tests" } else { "--package" }) +
+        " applies to `pionc query types` only, not `pionc query " +
+        kind +
+        "`",
+      )
     }
     if target_override != "" && !drv_target_is_valid(target_override) {
       io_eprintln(
@@ -54094,6 +54420,13 @@ fn drv_main_dispatch(world : World) -> Int {
         world,
         as_json,
         "--deps and --no-deps are mutually exclusive",
+      )
+    }
+    if isolate && no_run {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--isolate and --no-run are mutually exclusive (--isolate runs each test in its own process; --no-run runs none)",
       )
     }
     if explicit_no_deps && only_pkgs.length() > 0 {

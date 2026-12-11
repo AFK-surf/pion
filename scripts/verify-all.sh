@@ -601,6 +601,10 @@ sh "$ROOT_DIR/tests/e2e/p115_cross_pkg_struct_lit_probe/run_e2e.sh" "$PIONC2"  #
 sh "$ROOT_DIR/tests/e2e/channel_try_drain/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC2"  # shard 1
+# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
+sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"  # shard 2
+# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
+sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC2"  # shard 0
 # Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (Native + Wasm32, ASan/LSan, workspace, mut_global).
 sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC2"  # shard 2
 # Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (Native + Wasm32, ASan/LSan, workspace, fail-closed declarations, impls and calls, extract-lean).

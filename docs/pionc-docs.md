@@ -278,12 +278,13 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ## cli — `pionc` commands
 
 ### check | - | §5.1 | pionc check
-`--json` diagnostics carry `code`, `fixit`, `edits`; `--fix` applies them.
+`--json` diagnostics carry `code`, `fixit`, `edits`; `--fix` applies them. `--include-tests` also checks the `*_test.pion` files as `pionc test` compiles them (with `[dev-dependencies]`); without it `unchecked_test_files` counts them. `--server` refuses `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
 14 mandatory `L_*` rules, no suppression; codes and fixes in `docs/diagnostics.md`.
 
 ### query | - | §5.2 | pionc query
+`--include-tests` / `--package` belong to `query types`; the other kinds refuse them.
 
 ### emit-sig | - | - | pionc emit-sig
 
@@ -303,7 +304,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
-`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests. `[test] build_bin = true` in `pion.toml` builds the package executable first and exports `PION_TEST_BIN` (`std/cmdtest`).
+`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests (not with `--isolate`). `[test] build_bin = true` in `pion.toml` builds the package executable first and exports `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc
 

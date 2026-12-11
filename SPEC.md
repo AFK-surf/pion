@@ -534,7 +534,7 @@ bench "bench name" {
   `0` RC traffic, compact `1 B`/`4 B`/`8 B` array storage per §4.1 `Array`, and bitwise value identity under `physical_equal`),
   while larger eligible `val struct`s opt into flat inline array storage (`Array[S]` / `FixedArray[S]` / `ImmArray[S]`) when they satisfy the field and RC limits in §4.1 `Array`. Plain `struct` (without `val`) is always a heap reference object stored by pointer in arrays,
   preserving `physical_equal` object identity regardless of field count or `mut` fields.
-- `test "name" { ... }` blocks are type-checked by `pionc check`, omitted (0 bytes) by `pionc build`, and compiled by `pionc test [--release|--dev] [--json] [--filter <substr>] <path>` (active `debug_assert` by default / `--dev`;
+- `test "name" { ... }` blocks are type-checked by `pionc check` (those in `*_test.pion` files with `--include-tests`, §5.1), omitted (0 bytes) by `pionc build`, and compiled by `pionc test [--release|--dev] [--json] [--filter <substr>] <path>` (active `debug_assert` by default / `--dev`;
   release IL, native RC fast-path inlining, `-Os` on `c_sources` without their own `-O*`, and 0-byte `debug_assert` stripping under `--release`).
 - **`World` in `test` / `bench` blocks**: `test "name" (w : World) { ... }` and `bench "name" (w : World) { ... }` take the test binary's own `World` (the one `main` receives), so a test can do IO directly (files, processes, environment, clock, `io_println`), like a Go test.
   The parameter list is optional;
@@ -1815,6 +1815,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - `warnings` (optional, present only when non-empty, never affecting `ok` or the exit code): package-graph warnings (§6), first every `W_STD_DUPLICATE` object `{"code","package","dir","message","fixit"}`, then every `W_DUPLICATE_PACKAGE` object `{"code","package","sources","message","fixit"}`;
   with several targets (separate package graphs) all `W_STD_DUPLICATE` objects of every graph come first (target-group order, then package order), then all `W_DUPLICATE_PACKAGE` objects (target-group order, then byte order of the name).
   `pionc lint` and `pionc check --server` (§5.7) report the same field.
+- `--include-tests`: the `*_test.pion` files are checked too, as `pionc test` (without `--no-deps`) compiles them: those of every selected local package (`--package` / `--exclude` select, without filters every package but git and standard library ones and those reached only through a `[dev-dependencies]` edge), seeing the package's `[dev-dependencies]` (loaded as `pionc test` loads them;
+  still importable from test files only), and of each directory target without `pion.toml`.
+  A package's test files are checked after its production files and its test closure (`[dev-dependencies]` and their production closures) check clean, so a production error is reported once, without the tests behind it.
+  The production diagnostics, keys and order are those of a plain `check`; the test files' diagnostics follow their package's.
+  `--fix` takes it too and then applies edits in test files.
+- `unchecked_test_files` (optional, present only when non-zero, never affecting `ok` or the exit code): without `--include-tests`, how many `*_test.pion` files those packages and directories have that this run did not check;
+  without `--json` a `note:` line on stderr says the same.
 - `E_PARSE` noise control: parser `E_PARSE` diagnostics at a `(line, col)` already reported by the lexer (or exact duplicate `(line, col, message)` parser diagnostics) are deduplicated;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.
 - `edits` (optional, emitted only when non-empty): source patches `[{"file","line","col","end_line","end_col","replacement","applicability"}]` replacing the 1-based range `[line:col, end_line:end_col)` (end exclusive, columns in bytes;
@@ -1855,6 +1862,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - See `docs/diagnostics.md` for executable `before`/`after` examples of every core and `E_HABIT_*` diagnostic code (automatically verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### 5.2 `pionc query <kind> --json <path>`
+- `--include-tests` and `--package <name>` belong to `query types` only: every other kind refuses them (exit `1`, `{"ok":false,"error":"... applies to `pionc query types` only, not `pionc query <kind>`"}` under `--json`) rather than ignoring them.
 - `defs`: `{"defs":[{"pkg":"...","name":"...","kind":"fn|struct|enum","pub":true,"file":"...","line":10,"sig":"..."}]}`
 - `sig`: compact `.pionsig` export table in JSON
 - `callers`: `{"callers":[{"fn":"...","calls":["..."]}]}` (workspace targets add `"pkg"` to every entry)
@@ -1923,7 +1931,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   or when a continuation batch fails again at local index `0` to circuit-break all-fail batches straight to parallel Phase 3 isolation);
   unexpected exit anomalies (`m >= K` on non-zero exit, or `exit 127` / `exit -1` spawn/pipe failures with empty stdout) conservatively isolate the whole batch.
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
-  Passing `--isolate` or setting `PION_TEST_ISOLATE=1` forces strict per-test isolated child processes from the start.
+  Passing `--isolate` or setting `PION_TEST_ISOLATE=1` forces strict per-test isolated child processes from the start;
+  `--isolate` with `--no-run` (which runs nothing) is refused, like `--deps` with `--no-deps`.
 - **Target execution (`--target <t>` / `$PION_TARGET`)**: the real host target is detected from OS / `uname -sm` independently of `$PION_TARGET`. If the active test target equals the host target, tests compile and run natively;
   if the active test target is `wasm32`, tests compile to a Wasm32 test module and execute with the same semantics as `node runtime/pion_wasm_rt.mjs <wasm> <idx>` (one test per fresh `WebAssembly.Instance`: fresh linear memory, globals and data segments, so no state ever crosses tests;
   pass iff `main` returns `0` without throwing or trapping). When more than one test is selected (and neither `--isolate` nor `PION_TEST_ISOLATE=1` is set), `pionc` runs them in batches through the internal `node pion_wasm_rt.mjs --pion-test-batch <token> <wasm> <idx>...` mode, which compiles the module once per process and writes one receipt line `<token>\t<idx>\t<exit code>\t<chunks>` per finished test (`<chunks>`: comma-separated `o<hex>` stdout bytes and `e<hex>` stderr lines in emission order);
@@ -1994,7 +2003,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Additional diagnostic codes:
   - `E_PRIVATE_SYMBOL`: accessing a non-`pub` function, struct, enum, method, or constant from an imported package.
   - `E_IMPORT_CYCLE`: cyclic package dependency detected across `pion.toml` manifests.
-  - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them).
+  - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them, and imported by a production file under `check --include-tests`).
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
@@ -2119,6 +2128,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Executable `before`/`after` examples for all 15 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
+- It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).
 - Long-lived JSON-Lines (NDJSON) checking server for high-frequency agent iteration over a single root package (virtual workspaces require `--package <name>`). Keeps upstream dependencies (`ImportedPkg`s loaded from CAS `.pionsig`/`.pionstub` or source) warm in memory across requests;
   each check request is a **stateless** overlay over the baseline snapshot and never mutates the baseline.
 - **Framing & limits**:
@@ -2598,7 +2608,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     none when nothing is installable, or when a `--registry` location contains control characters and so cannot be shown losslessly).
   - *Errors*: exit `1` with `{"ok":false,"code":"...","error":"..."}` (`--json`) or `error[CODE]: ...` on stderr.
     Stable codes: `E_INVALID_ARGS` (unknown option, missing option value, `--offline --refresh`, a registry starting with `-`), `E_INVALID_MANIFEST`, `E_REGISTRY_DISABLED`, `E_REGISTRY_UNREACHABLE`, `E_REGISTRY_INVALID_CATALOG`.
-- **`pionc check --fix [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [--json] [path...]`**: runs up to 3 fix rounds, applying non-overlapping `TextEdit` patches per file in descending byte-offset order atomically, then re-checks and prints `{"ok":bool,"fixed":N,"files":[...],"diagnostics":[...]}` (exit `0` when clean, `1` when diagnostics remain).
+- **`pionc check --fix [--include-tests] [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [--json] [path...]`**: runs up to 3 fix rounds, applying non-overlapping `TextEdit` patches per file in descending byte-offset order atomically, then re-checks and prints `{"ok":bool,"fixed":N,"files":[...],"diagnostics":[...]}` (exit `0` when clean, `1` when diagnostics remain).
 - **`pionc remove [--json] <name> [dir]`**: removes `<name>` from `[dependencies]` or `[dev-dependencies]` in `pion.toml` (preserving all other comments, formatting, and sections), prunes unreferenced entries from `pion.lock` when present, and prints `{"ok":true,"removed":"<name>","manifest":"..."}`.
 - **`pionc doctor [--json]`**: verifies toolchain self-location and host dependencies (`version`, `host_target`, `pionc`, `qbe`, `rt_lib`, `wasm_rt`, `std` (`{"path","exists","packages":[...]}`: the standard library root `{ std = true }` resolves in and its package names;
   informational), `cc`, `cxx`, `win_abi`, `wasm_opt`, `node`, `git`, `cache_dir`, `cache_files`, `cache_bytes`, `cache_max_mb`, `cache_fp`);
@@ -2704,6 +2714,8 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
 - **Cross-Package Incremental Isolation**: `pionc check` CAS keys depend ONLY on upstream packages' `pub` `.pionsig` SHA-256 hashes (never upstream function bodies or `.pionstub` `// @pion-feff` lines), while downstream codegen CAS keys (Native `.o` and multi-package `--target wasm32` `.ssa`/`.wasm`) also incorporate upstream `.pionstub` content hashes (`drv_stub_hash`, which leaves out the lint-only `// @pion-pure` lines) so body edits that leave `pub` signatures, inlined bodies, and resolved `// @pion-feff` summaries unchanged still yield 100% CAS hit, whereas edits that flip an exported function's resolved `#feff` summary automatically invalidate downstream codegen without spurious `pionc check` misses.
 - **Incremental `pionc check` & Multi-Package `wasm32` CAS**:
   - `pionc check [--jobs <n>] [--package <name>|-p <name>]... [--exclude <name>]... [path...]` and `pionc check --fix` cache clean packages' `.pionsig` and `.pionstub` in `$PION_CACHE_DIR/sig/` keyed by `(pkg_sources, upstream_.pionsig_hashes, "check", self_fp)` (using only the running `pionc` binary fingerprint without probing `qbe`/`libpionrt.a`). Packages that emit diagnostics or depend on an errored upstream are never cached.
+    With `--include-tests` a clean test view (production plus `*_test.pion` files) is remembered under its own key `(pkg_sources + test sources, test closure .pionsig hashes and aliases, "check-tests", self_fp)`, except when its files make compile-time builtin requests;
+    it never changes a production key, so `check` and `check --include-tests` share every production entry.
     Multi-package workspaces execute cache-miss type-checking across up to `min(jobs, cpu_count, 16)` in-process worker threads (auto-sized by unchecked source volume (~32 KiB/worker) and effective DAG width (`1` when `remaining_bytes / max_crit_bytes < 1.5`,
     else `ceil(remaining_bytes / max_crit_bytes)`) up to `min(cpu_count, 8)` by default via affinity-aware critical-path DAG scheduling that pins dependent chains to warm workers and guards against unamortized cold-worker stub re-parsing,
     spawning zero threads on warm full-hit / 1-miss / narrow serial-chain / tiny / `--jobs 1` runs) while emitting byte-identical diagnostics in deterministic topological order regardless of `--jobs`. Multiple manifest directory arguments from the same enclosing workspace are coalesced into a single workspace load and parallel DAG check,

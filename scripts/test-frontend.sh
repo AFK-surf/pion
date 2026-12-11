@@ -15,7 +15,7 @@ export PION_QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 export PION_RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 
 echo "=== [1/5] Self-check: pionc check --json compiler/src/core ==="
-SELF_OUT=$("$PIONC" check --json "$COMPILER_DIR/src/core")
+SELF_OUT=$("$PIONC" check --json --include-tests "$COMPILER_DIR/src/core")
 printf '%s\n' "$SELF_OUT"
 if [ "$SELF_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: self-check did not return clean ok JSON" >&2
@@ -23,7 +23,7 @@ if [ "$SELF_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
 fi
 
 echo "=== [2/5] Self-check: pionc check --json compiler/src/core + cli ==="
-SELF_ALL=$("$PIONC" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
+SELF_ALL=$("$PIONC" check --json --include-tests "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
 printf '%s\n' "$SELF_ALL"
 if [ "$SELF_ALL" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: self-check core + cli did not return clean ok JSON" >&2

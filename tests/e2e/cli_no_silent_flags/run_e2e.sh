@@ -1,0 +1,61 @@
+#!/bin/sh
+# E2E: options a command would ignore are refused, not swallowed (SPEC.md §5).
+#   1. `pionc query analyze|deps|defs|callers` refuse `--include-tests` and `--package`
+#      (only `query types` takes them), as text and as JSON (`--json`), exit 1.
+#   2. `pionc check --server` refuses `--fix`, `--jobs` and `--json`.
+#   3. `pionc test` refuses `--isolate` with `--no-run`.
+#   The commands without the refused option still work.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*|[A-Za-z]:/*) ;;
+  *) PIONC="$(pwd)/$PIONC" ;;
+esac
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export PION_CACHE_DIR="$TMP/cas"
+export PION_REGISTRY=off
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# refused <expected stderr/stdout text> <cmd...>: exit 1 and the text in the output.
+refused() {
+  want=$1
+  shift
+  set +e
+  out=$("$@" </dev/null 2>&1)
+  ec=$?
+  set -e
+  [ "$ec" = 1 ] || fail "exit $ec (want 1): $* -> $out"
+  case "$out" in *"$want"*) ;; *) fail "expected \`$want\` from: $* -> $out" ;; esac
+}
+
+P="$TMP/p"
+mkdir -p "$P"
+printf '[package]\nname = "p"\n' > "$P/pion.toml"
+printf 'pub fn one() -> Int {\n  1\n}\n\npub fn two() -> Int {\n  one() + one()\n}\n' > "$P/lib.pion"
+printf 'test "one" {\n  debug_assert(one() == 1)\n}\n' > "$P/lib_test.pion"
+cd "$P"
+
+# 1. query
+for k in analyze deps defs callers; do
+  refused "--include-tests applies to \`pionc query types\` only, not \`pionc query $k\`" "$PIONC" query "$k" --include-tests .
+  refused "--package applies to \`pionc query types\` only, not \`pionc query $k\`" "$PIONC" query "$k" --package p .
+  refused '{"ok":false,"error":"--package applies to' "$PIONC" query "$k" --json -p p .
+done
+"$PIONC" query defs --json . | grep -q '"one"' || fail "query defs without the options"
+"$PIONC" query types --json --include-tests --package p . > /dev/null || fail "query types takes them"
+
+# 2. check --server
+for o in --fix "--jobs 2" --json; do
+  # shellcheck disable=SC2086
+  refused "does not take ${o%% *}" "$PIONC" check --server $o .
+done
+
+# 3. test
+refused "--isolate and --no-run are mutually exclusive" "$PIONC" test --no-run --isolate .
+refused '"ok":false' "$PIONC" test --json --isolate --no-run .
+"$PIONC" test --isolate . > /dev/null || fail "test --isolate alone"
+"$PIONC" test --no-run . > /dev/null || fail "test --no-run alone"
+
+echo "PASS: cli_no_silent_flags"

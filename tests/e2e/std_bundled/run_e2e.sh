@@ -317,7 +317,7 @@ if not ok:
     sys.stderr.write("FAIL (std_bundled): multi-target warning order %s: %r\n" % (sys.argv[1], got)); sys.exit(1)
 ' "$order"
 done
-expect "$("$PIONC" check --json "$APP")" '^{"ok":true,"diagnostics":\[\]}$' "no warnings field without duplicates"
+expect "$("$PIONC" check --json "$APP")" '^{"ok":true,"diagnostics":\[\]\(,"unchecked_test_files":[0-9][0-9]*\)\{0,1\}}$' "no warnings field without duplicates"
 echo "std_bundled 7) W_STD_DUPLICATE (+ W_DUPLICATE_PACKAGE beside it) in check/check --server/lint: OK"
 
 # --- 8) pionc add --std, doctor ---------------------------------------------
