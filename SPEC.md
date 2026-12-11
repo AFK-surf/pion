@@ -3162,6 +3162,10 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   the result does not depend on the checkout path, the number of cores or which fixed-point compiler drives the build, and `scripts/check-invariants.sh` (§13) rejects such a build anywhere else.
   `scripts/install.sh` installs that release compiler, built from the bootstrapped one, not the dev-built `out/pionc2` itself;
   `--no-bootstrap` skips only the bootstrap from the seed (it installs an existing `out/pionc_release`, or builds it from the bootstrapped compiler first), and `PIONC=<path>` installs the given binary as it is, outside this promise.
+  On Windows (MSYS2 / Git Bash), `install.sh` bootstraps through `scripts/build-release.sh`, the Windows release job's entry in `release.yml`, with stage 2 built by `scripts/build-pionc-release.sh`.
+  Regular Windows CI (`ci.yml`) runs `scripts/test-windows.sh`.
+  In a clean checkout, `install.sh` and `package-release.sh` prefer a matching release verified by `build-release.sh` (fixed point and doctor).
+  Its `out/.release-rev` records the revision, host OS, toolchain architecture and artifact hashes separately from `bootstrap.sh`'s dev build (`out/.built-rev`).
 - Default directory: `$PION_CACHE_DIR` or `$HOME/.cache/pion/cas`
 - **Decoupled dependency caches (`$PION_DEP_CACHE_DIR` / `$PION_GIT_CACHE_DIR` / `$PION_REGISTRY_CACHE_DIR`)**: git dependency mirrors/checkouts/sparse trees resolve in order `$PION_GIT_CACHE_DIR` → `$PION_DEP_CACHE_DIR/git` → `$PION_CACHE_DIR/git` → `$HOME/.cache/pion/git`;
   registry index mirrors resolve in order `$PION_REGISTRY_CACHE_DIR` → `$PION_DEP_CACHE_DIR/registry` → `$PION_CACHE_DIR/registry` → `$HOME/.cache/pion/registry`. `pionc cache stats` reports `git_cache_dir` and `registry_cache_dir`;

@@ -3,6 +3,7 @@
 #   out/qbe[.exe], out/libpionrt.a (code + read-only data gated, benchmarks/example-size.tsv), out/libpionrt_cli.a, out/libpionrt_prof.a
 #   (not on Windows) and out/pionc_release[.exe] = seed -> stage 1 (this tree, dev) -> stage 2
 #   (this tree, --release, built by scripts/build-pionc-release.sh like every official pionc).
+#   out/.release-rev identifies the verified toolchain in a clean checkout.
 # The --release compiler then rebuilds itself and must emit bit-identical SSA,
 # proving the --release binary behaves exactly like the dev-built compiler.
 # Runtime flags match the CI gates: scripts/test-runtime.sh (macOS ARM64),
@@ -13,6 +14,13 @@ set -eu
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
 mkdir -p "$OUT_DIR"
+
+. "$ROOT_DIR/scripts/toolchain.sh"
+rm -f "$OUT_DIR/.release-rev"
+start_rev=$(pion_clean_rev) || start_rev=
+
+. "$ROOT_DIR/scripts/python.sh"
+pion_python_init
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -61,7 +69,9 @@ case "$UNAME_S:$UNAME_M" in
     STAGE1_SPLIT_LINK=1
     ;;
   MINGW_NT:x86_64)
-    CC="${CC:-gcc}"
+    if [ -z "${CC:-}" ]; then
+      if command -v gcc >/dev/null 2>&1; then CC=gcc; else CC=clang; fi
+    fi
     QBE_TARGET="amd64_win"
     EXE=".exe"
     LINK_LIBS="-lm -lws2_32 -Wl,--stack,16777216"
@@ -74,10 +84,6 @@ case "$UNAME_S:$UNAME_M" in
     exit 1
     ;;
 esac
-
-now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
-}
 
 QBE="$OUT_DIR/qbe$EXE"
 RT_LIB="$OUT_DIR/libpionrt.a"
@@ -133,7 +139,8 @@ else
   PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     -o "$S1_BIN" compiler/src/core compiler/src/cli
 fi
-echo "stage 1: $(( $(now_ms) - T0 )) ms, $(wc -c < "$S1_BIN" | tr -d ' ') bytes"
+T1=$(now_ms)
+echo "stage 1: $(( T1 - T0 )) ms, $(wc -c < "$S1_BIN" | tr -d ' ') bytes"
 "$S1_BIN" --version
 
 echo "=== [5/5] Stage 2: pionc_s1 --release -> out/pionc_release$EXE, then --release self-rebuild fixed point ==="
@@ -141,11 +148,13 @@ echo "=== [5/5] Stage 2: pionc_s1 --release -> out/pionc_release$EXE, then --rel
 # binary keeps the same objects, hence the same link id, as every other official path.
 T0=$(now_ms)
 sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1_BIN" "$RELEASE_BIN" --ssa "$TMP_DIR/release_a.ssa"
-echo "pionc_release (+ its SSA): $(( $(now_ms) - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
+T1=$(now_ms)
+echo "pionc_release (+ its SSA): $(( T1 - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
 "$RELEASE_BIN" --version
 T0=$(now_ms)
 sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$RELEASE_BIN" "$TMP_DIR/pionc_release_b$EXE" --ssa "$TMP_DIR/release_b.ssa"
-echo "pionc_release self-rebuild (+ its SSA): $(( $(now_ms) - T0 )) ms"
+T1=$(now_ms)
+echo "pionc_release self-rebuild (+ its SSA): $(( T1 - T0 )) ms"
 if ! cmp "$TMP_DIR/release_a.ssa" "$TMP_DIR/release_b.ssa"; then
   echo "FAIL: the --release pionc emits different SSA for compiler/src than the dev stage 1" >&2
   exit 1
@@ -163,10 +172,11 @@ if [ -z "$EXE" ]; then
   echo "[PASS] pionc_semid fixed point: $SEM_A"
 fi
 
-DOC_JSON=$(PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$TMP_DIR/cas_doc" "$RELEASE_BIN" doctor --json | tr -d '\r')
+DOC_JSON=$(PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$TMP_DIR/cas_doc" "$RELEASE_BIN" doctor --json)
 printf '%s\n' "$DOC_JSON"
 printf '%s' "$DOC_JSON" | grep -q '"ok":true' || {
   echo "FAIL: pionc_release doctor --json is not ok" >&2
   exit 1
 }
+pion_record_build "$start_rev" "$OUT_DIR/.release-rev" "$RELEASE_BIN" "$QBE"
 echo "Release toolchain ready: $RELEASE_BIN, $QBE, $RT_LIB (${LIB_SIZE} B)"

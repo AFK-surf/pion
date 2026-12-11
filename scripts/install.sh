@@ -5,9 +5,10 @@
 #   out/pionc_release[.exe] from the bootstrapped compiler with scripts/build-pionc-release.sh
 #   (the one official build of an installed or packaged pionc, so every official path has the
 #   same `cache_fp.front`). --no-bootstrap does not bootstrap from the seed: it installs an
-#   existing out/pionc_release[.exe], or builds it the same way from the newest bootstrapped
+#   existing out/pionc_release[.exe], or builds it the same way from the available bootstrapped
 #   out/pionc* first. PIONC=<path> installs that compiler binary as it is (the caller's choice,
 #   outside that promise).
+#   Windows uses the same build-release.sh as the Windows release.yml job.
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -44,79 +45,38 @@ done
 UNAME_S=$(uname -s)
 EXE_EXT=""
 case "$UNAME_S" in
-  MINGW*|MSYS*|CYGWIN*) EXE_EXT=".exe" ;;
+  MINGW*|MSYS*|CYGWIN*|*_NT-*) EXE_EXT=".exe" ;;
 esac
 
-# The bootstrapped compiler (a dev build): the driver of the release build.
-find_pionc() {
-  if [ -n "${PIONC:-}" ]; then
-    printf '%s' "$PIONC"
-    return 0
-  fi
-  for cand in \
-    "$OUT_DIR/pionc2${EXE_EXT}" \
-    "$OUT_DIR/pionc_linux" \
-    "$OUT_DIR/pionc_win.exe" \
-    "$OUT_DIR/pionc${EXE_EXT}"; do
-    if [ -f "$cand" ]; then
-      printf '%s' "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
-
+. "$ROOT_DIR/scripts/toolchain.sh"
 RELEASE_BIN="$OUT_DIR/pionc_release${EXE_EXT}"
-NEED_BOOTSTRAP=0
-PIONC_BIN=""
-if ! PIONC_BIN=$(find_pionc); then
+mode=install
+if [ "$NO_BOOTSTRAP" -eq 1 ]; then mode=no-bootstrap; fi
+if ! PIONC_BIN=$(pion_select "$mode"); then
   if [ "$NO_BOOTSTRAP" -eq 1 ]; then
-    if [ ! -f "$RELEASE_BIN" ]; then
-      echo "FAIL: no built pionc found in $OUT_DIR and --no-bootstrap was set" >&2
-      exit 1
-    fi
-  else
-    NEED_BOOTSTRAP=1
+    echo "FAIL: no built pionc found in $OUT_DIR and --no-bootstrap was set" >&2
+    exit 1
   fi
-elif [ "$NO_BOOTSTRAP" -eq 0 ]; then
-  if _cur_rev="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null)"; then
-    _built_rev=""
-    if [ -f "$OUT_DIR/.built-rev" ]; then
-      _built_rev="$(tr -d ' \t\r\n' < "$OUT_DIR/.built-rev" 2>/dev/null || true)"
-    fi
-    _dirty="$(git -C "$ROOT_DIR" status --porcelain -- compiler runtime scripts 2>/dev/null || true)"
-    if [ "$_built_rev" != "$_cur_rev" ]; then
-      echo "Cached $PIONC_BIN is stale (built='${_built_rev:-unknown}', HEAD='$_cur_rev'); re-bootstrapping..."
-      NEED_BOOTSTRAP=1
-    elif [ -n "$_dirty" ]; then
-      echo "Working tree has uncommitted changes in compiler/runtime/scripts; re-bootstrapping..."
-      NEED_BOOTSTRAP=1
-    fi
-  fi
-fi
-
-if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
   echo "Bootstrapping pionc..."
-  if [ "$UNAME_S" = "Linux" ]; then
-    mkdir -p "$OUT_DIR"
-    CC_BIN="${CC:-cc}"
-    CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
-    CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
-    PION_SKIP_RT_TEST=1 CC="$CC_BIN" sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
+  if [ "$EXE_EXT" = ".exe" ]; then
+    # bootstrap.sh Stage 0 supports Darwin/Linux. The Windows release
+    # bootstrap also performs the official stage 2 build and doctor check.
+    sh "$ROOT_DIR/scripts/build-release.sh"
+    PIONC_BIN="$RELEASE_BIN"
   else
-    sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
-    if [ "$EXE_EXT" = "" ]; then
+    if [ "$UNAME_S" = Linux ]; then
+      CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+      CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
+      PION_SKIP_RT_TEST=1 CC="${CC:-cc}" sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
+    else
+      sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
       sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
     fi
+    PIONC_BIN="$OUT_DIR/pionc2"
   fi
-  PIONC_BIN=$(find_pionc)
 fi
 
-if [ -n "${PIONC:-}" ]; then
-  :  # installed as given
-elif [ "$NO_BOOTSTRAP" -eq 1 ] && [ -f "$RELEASE_BIN" ]; then
-  PIONC_BIN="$RELEASE_BIN"
-else
+if [ -z "${PIONC:-}" ] && [ "$PIONC_BIN" != "$RELEASE_BIN" ]; then
   # What is installed is the release compiler, built by the one official entry from the
   # bootstrapped one (not the dev-built out/pionc2 itself): the same objects, hence the same
   # `cache_fp.front`, as scripts/build-release.sh and the published per-commit toolchains.

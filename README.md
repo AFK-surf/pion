@@ -16,11 +16,12 @@
 - **Tiny binaries & native multithreading**: small C11 core runtime linked per function (`hello`, the runtime and services under per-platform ceilings in `benchmarks/example-size.tsv`), Biased Reference Counting, compile-time `Send` race freedom (`scope`/`spawn`, `Channel`, `Mutex`, `AtomicInt`), and explicit `World` capabilities for IO.
 - **Agent-first CLI**: explicit top-level signatures, compact JSON diagnostics with machine-applicable `edits` (`pionc check --fix --json`), 13 mandatory lint rules (`pionc lint`), offline language docs (`pionc docs`), structured queries (`pionc query`), and built-in benchmarking/profiling (`pionc bench`, `--profile`).
 - **Built-in Lean 4 verification & WebAssembly**: `#verify` + `pionc extract-lean` extracts pure Pion kernels directly to Lean 4 (`Aeneas.Std` + `lean/PionLean`); `--target wasm32` emits `.wasm` directly with zero external Wasm toolchain (including zero-JS-glue `--wasm-plugin`).
-- **100% self-hosted**: pure Pion compiler (`compiler/src/`) bootstrapped from `bootstrap/pionc-seed.ssa.gz` using only a C11 compiler (`cc`) and `python3` to a bit-for-bit fixed point.
+- **100% self-hosted**: pure Pion compiler (`compiler/src/`) bootstrapped from `bootstrap/pionc-seed.ssa.gz` to a bit-for-bit fixed point with a C11 toolchain and Python 3.
 
 ## Quick Start
 
-Only a C11 compiler (`cc`) and `python3` are required:
+Use a C11 toolchain and Python 3. On Windows, run the same commands in Git Bash or MSYS2 with a MinGW toolchain (GCC or llvm-mingw) on `PATH`.
+The build tries `python3`, `python`, then `py` and uses the first working Python 3 interpreter. Set `PION_PY3` to its executable path to select one explicitly.
 
 ```sh
 sh scripts/install.sh

@@ -8,6 +8,9 @@ BUILD_DIR="$ROOT_DIR/out/qbe-build"
 
 mkdir -p "$(dirname -- "$OUT_BIN")" "$BUILD_DIR"
 
+. "$ROOT_DIR/scripts/python.sh"
+pion_python_init
+
 # Generate config.h outside vendor/qbe so the source tree stays clean
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -58,14 +61,14 @@ if [ -z "${CC:-}" ]; then
             ;;
     esac
 fi
-T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
+T0=$(now_ms)
 
 # Source identity compiled into qbe (`qbe --src-id`): SHA-256 over every
 # vendor/qbe/**/*.{c,h} (sorted relative path + content) and config.h. `pionc`
 # keys object files on it instead of the binary's content hash, so the same
 # sources built by different C compilers share one CAS (SPEC.md "Compiler
-# Fingerprint"). Without python3's hashlib no id is compiled in.
-QBE_SRC_ID="$(python3 - "$QBE_DIR" "$BUILD_DIR/config.h" <<'PYEOF' 2>/dev/null || true
+# Fingerprint").
+QBE_SRC_ID="$("$PION_PY3" - "$QBE_DIR" "$BUILD_DIR/config.h" <<'PYEOF'
 import hashlib, os, sys
 root, cfg = sys.argv[1], sys.argv[2]
 h = hashlib.sha256(b"qbe-src-v1\n")
@@ -82,7 +85,7 @@ for rel in sorted(files):
 data = open(cfg, "rb").read()
 h.update(("config.h %d\n" % len(data)).encode())
 h.update(data)
-print(h.hexdigest())
+sys.stdout.write(h.hexdigest())
 PYEOF
 )"
 QBE_ID_DEF=""
@@ -133,6 +136,6 @@ else
     "$CC" -O2 $OBJS $QBE_LINK_FLAGS -o "$OUT_BIN"
 fi
 
-T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
+T1=$(now_ms)
 SIZE="$(wc -c < "$OUT_BIN" | tr -d ' ')"
 echo "Built $OUT_BIN (default target: $DEFTGT) in $((T1 - T0)) ms, size: $SIZE bytes"

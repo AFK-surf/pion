@@ -6,6 +6,12 @@
  * Linked only into programs that import `os` (`[link.windows] c_sources`). */
 #ifdef _WIN32
 
+/* Ex uses the system zone's rules for the requested year. Some MinGW
+ * headers hide its declaration at their default target level. */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif

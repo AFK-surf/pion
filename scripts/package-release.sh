@@ -46,6 +46,12 @@ case "$UNAME_S" in
   *) echo "FAIL: unsupported OS $UNAME_S" >&2; exit 1 ;;
 esac
 
+# The Windows archive steps shell out to Python (zip); tar/shasum serve the rest.
+if [ "$IS_WIN" -eq 1 ]; then
+  . "$ROOT_DIR/scripts/python.sh"
+  pion_python_init
+fi
+
 case "$UNAME_M" in
   arm64|aarch64) ARCH_NAME="arm64" ;;
   x86_64|amd64)  ARCH_NAME="x86_64" ;;
@@ -53,21 +59,10 @@ case "$UNAME_M" in
   *) echo "FAIL: unsupported arch $UNAME_M" >&2; exit 1 ;;
 esac
 
-PIONC_BIN="${PIONC:-}"
-if [ -z "$PIONC_BIN" ]; then
-  for cand in \
-    "$OUT_DIR/pionc2${EXE_EXT}" \
-    "$OUT_DIR/pionc_linux" \
-    "$OUT_DIR/pionc_win.exe" \
-    "$OUT_DIR/pionc${EXE_EXT}"; do
-    if [ -f "$cand" ]; then
-      PIONC_BIN="$cand"
-      break
-    fi
-  done
-fi
-if [ -z "$PIONC_BIN" ] || [ ! -f "$PIONC_BIN" ]; then
-  echo "FAIL: pionc binary not found in $OUT_DIR (run scripts/bootstrap.sh first or set PIONC=...)" >&2
+. "$ROOT_DIR/scripts/toolchain.sh"
+RELEASE_BIN="$OUT_DIR/pionc_release${EXE_EXT}"
+if ! PIONC_BIN=$(pion_select package) || [ ! -f "$PIONC_BIN" ]; then
+  echo "FAIL: no suitable pionc in $OUT_DIR (run scripts/build-release.sh or set PIONC=...)" >&2
   exit 1
 fi
 
@@ -150,7 +145,7 @@ DIST_ABS=$(CDPATH= cd -- "$DIST_DIR" && pwd)
 if [ "$IS_WIN" -eq 1 ]; then
   ARCHIVE="$DIST_ABS/${PKG_NAME}.zip"
   rm -f "$ARCHIVE"
-  (cd "$TMP_DIR" && python3 -c '
+  (cd "$TMP_DIR" && "$PION_PY3" -c '
 import os, sys, zipfile
 root, out = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -177,7 +172,7 @@ VERIFY_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR" "$VERIFY_DIR"' EXIT
 
 if [ "$IS_WIN" -eq 1 ]; then
-  python3 -c '
+  "$PION_PY3" -c '
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "r") as zf:
     zf.extractall(sys.argv[2])
