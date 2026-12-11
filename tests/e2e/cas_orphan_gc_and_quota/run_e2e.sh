@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end verification for global CAS orphan GC, full bucket indexing, and 30% binary sub-quota:
+# End-to-end verification for global CAS orphan GC, full bucket indexing, and global LRU quota:
 #   1. All CAS write sites are indexed and cleaned cleanly:
 #      - Multi-file directory build indexes `usig:*`, unit `obj/<key>.objs` + chunk `obj/<key>.o`, and `nativebin:*`
 #      - `pionc bench` indexes `benchbin:*`, counted by `cache stats`, removed by `clean`
@@ -14,7 +14,8 @@
 #      - active peer-pinned artifacts (even when unindexed and older than 2 hours)
 #   3. Automatic post-run orphan sweep on normal `pionc build` removes `> 10 min` orphans
 #      while keeping fresh unindexed files untouched.
-#   4. 30% final-binary sub-quota (`bin/` + `testbin/` + `benchbin/`) evicts older binaries
+#   4. Global LRU quota: 0 evictions under budget (even when binaries > 30%),
+#      oldest-first eviction over budget, and same-timestamp binary tie-break
 #      before touching older high-reuse `sig/` / `obj/` artifacts, and partial-failed eviction
 #      recomputes remaining disk bytes + reports `failed_evictions`.
 set -eu
@@ -336,15 +337,16 @@ grep -q '^auto_stale_orphan	' "$CAS3/index.tsv" || { echo "FAIL: auto post-run s
 echo "(3) automatic post-run sweep adopts named artifacts, removes stale unowned ones -> OK"
 
 # ---------------------------------------------------------------------------
-# 4. 30% binary sub-quota evicts older binaries before reusable obj/sig
+# 4. Global LRU quota: 0 evictions under budget, oldest-first over budget,
+#    same-timestamp binary tie-break
 # ---------------------------------------------------------------------------
 CAS4="$TMP_DIR/cas4"
 mkdir -p "$CAS4/obj" "$CAS4/bin"
 python3 - "$CAS4" "$PIONC" <<'PY'
 import json, os, subprocess, sys
 cas, pionc = sys.argv[1], sys.argv[2]
-# Create 1 older reusable obj (30 KB, ts=100) and 2 newer binaries (20 KB each, ts=200 & ts=300).
-# Total = 70 KB <= 100 KB max, but bin = 40 KB > 30 KB (30% sub-quota, watermark = 24 KB).
+# (4a) Under budget: Total = 70 KB <= 100 KB max, bin = 40 KB (> 30%).
+# Must evict 0 entries.
 obj_p = os.path.join(cas, "obj", "reusable_obj_1.o")
 bin1_p = os.path.join(cas, "bin", "old_bin_1")
 bin2_p = os.path.join(cas, "bin", "new_bin_2")
@@ -360,10 +362,39 @@ env["PION_CACHE_DIR"] = cas
 env["PION_CACHE_MAX_KB"] = "100"
 res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
 info = json.loads(res.stdout)
-assert info["ok"] is True and info["evicted"] == 1 and info["failed_evictions"] == 0, f"expected 1 binary evicted, got {info}"
-assert os.path.isfile(obj_p), "older reusable obj was evicted instead of binary!"
-assert not os.path.exists(bin1_p), "oldest binary was not evicted under 30% sub-quota!"
-assert os.path.isfile(bin2_p), "newer binary within 24% watermark should survive!"
+assert info["ok"] is True and info["evicted"] == 0 and info["failed_evictions"] == 0, f"expected 0 evicted under budget, got {info}"
+assert os.path.isfile(obj_p) and os.path.isfile(bin1_p) and os.path.isfile(bin2_p), "under-budget prune removed entries!"
+
+# (4b) Over budget (Total = 110 KB > 100 KB, watermark = 80 KB): older obj (ts=100)
+# must be evicted before newer binaries (ts=200, ts=300).
+obj_old2 = os.path.join(cas, "obj", "reusable_obj_2.o")
+with open(obj_old2, "wb") as f:
+    f.write(b"Z" * (40 * 1024))
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write(f"reusable_obj_1\t{30*1024}\t100\n")
+    f.write(f"reusable_obj_2\t{40*1024}\t150\n")
+    f.write(f"nativebin:old_bin_1\t{20*1024}\t200\n")
+    f.write(f"nativebin:new_bin_2\t{20*1024}\t300\n")
+res2 = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+info2 = json.loads(res2.stdout)
+assert info2["ok"] is True and info2["evicted"] == 1 and info2["failed_evictions"] == 0, f"expected 1 old obj evicted, got {info2}"
+assert not os.path.exists(obj_p), "oldest obj was not evicted first under global LRU!"
+assert os.path.isfile(obj_old2) and os.path.isfile(bin1_p) and os.path.isfile(bin2_p), "newer entries should survive!"
+
+# (4c) Over budget with same-timestamp tie (all ts=500, Total = 110 KB > 100 KB):
+# final-linked binary must be evicted before reusable obj.
+with open(obj_p, "wb") as f:
+    f.write(b"Z" * (30 * 1024))
+with open(os.path.join(cas, "index.tsv"), "w") as f:
+    f.write(f"reusable_obj_1\t{30*1024}\t500\n")
+    f.write(f"reusable_obj_2\t{40*1024}\t500\n")
+    f.write(f"nativebin:old_bin_1\t{20*1024}\t500\n")
+    f.write(f"nativebin:new_bin_2\t{20*1024}\t500\n")
+res3 = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+info3 = json.loads(res3.stdout)
+assert info3["ok"] is True and info3["evicted"] == 2 and info3["failed_evictions"] == 0, f"expected 2 tied binaries evicted, got {info3}"
+assert os.path.isfile(obj_p) and os.path.isfile(obj_old2), "reusable objs evicted before tied binaries!"
+assert not os.path.exists(bin1_p) and not os.path.exists(bin2_p), "tied binaries not evicted first!"
 PY
 
 # Partial-failed eviction: when sig+ssa unlink succeeds but obj unlink fails,
@@ -456,6 +487,46 @@ finally:
         os.chmod(os.path.join(cas, "sig"), 0o755)
 PY
 
+# Failed-eviction retry watermark: budget 100 KiB (80% watermark = 81,920 B),
+# total 110 KiB = 10 KiB stuck (read-only sig/) + 25 KiB + 75 KiB removable.
+# Round 0 fails on 10 KiB and removes 25 KiB (leaving 85 KiB <= 100 KiB);
+# Round 1 MUST continue evicting to <= 80% watermark (removing 75 KiB, leaving 10 KiB).
+CAS4_WM="$TMP_DIR/cas4_wm"
+mkdir -p "$CAS4_WM/sig" "$CAS4_WM/obj"
+python3 - "$CAS4_WM" "$PIONC" <<'PY'
+import json, os, subprocess, sys
+cas, pionc = sys.argv[1], sys.argv[2]
+is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+if not is_root:
+    stuck_p = os.path.join(cas, "sig", "stuck_10k.pionsig")
+    p25 = os.path.join(cas, "obj", "evict_25k.o")
+    p75 = os.path.join(cas, "obj", "evict_75k.o")
+    with open(stuck_p, "wb") as f:
+        f.write(b"S" * 10240)
+    with open(p25, "wb") as f:
+        f.write(b"A" * 25600)
+    with open(p75, "wb") as f:
+        f.write(b"B" * 76800)
+    with open(os.path.join(cas, "index.tsv"), "w") as f:
+        f.write("stuck_10k\t10240\t100\n")
+        f.write("evict_25k\t25600\t200\n")
+        f.write("evict_75k\t76800\t300\n")
+    os.chmod(os.path.join(cas, "sig"), 0o555)
+    try:
+        env = os.environ.copy()
+        env["PION_CACHE_DIR"] = cas
+        env["PION_CACHE_MAX_KB"] = "100"
+        res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+        info = json.loads(res.stdout)
+        assert info["ok"] is True, info
+        assert info["failed_evictions"] == 1, f"expected failed_evictions=1, got {info}"
+        assert info["evicted"] == 2, f"expected retry to evict both removable entries (2), got {info}"
+        assert info["after_bytes"] <= 81920 and info["after_bytes"] == 10240, f"expected after_bytes==10240 (<=80% watermark 81920), got {info}"
+        assert not os.path.exists(p25) and not os.path.exists(p75), "removable entries should both be evicted"
+    finally:
+        os.chmod(os.path.join(cas, "sig"), 0o755)
+PY
+
 # Symlinked bucket itself: failed eviction recomputation MUST NOT count external target bytes into quota!
 CAS4_BSYM="$TMP_DIR/cas4_bsym"
 EXT_BSYM="$TMP_DIR/ext_bsym_dir"
@@ -479,7 +550,7 @@ assert info["failed_evictions"] == 1, f"expected failed_evictions=1 for symlinke
 assert info["after_bytes"] == 0, f"symlinked bucket target bytes leaked into after_bytes: {info}"
 assert os.path.getsize(target) == 1048576, "external symlinked target was modified!"
 PY
-echo "(4) 30% binary sub-quota + partial-failed-eviction recomputation + skip-failed retry -> OK"
+echo "(4) Global LRU quota (under-budget 0 eviction, oldest-first, same-ts binary tie-break) + partial-failed-eviction recomputation + skip-failed retry -> OK"
 
 # ---------------------------------------------------------------------------
 # 5. Concurrent bench vs aggressive `cache prune`, warm HIT index self-healing,

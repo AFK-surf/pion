@@ -6982,6 +6982,29 @@ fn drv_cas_sweep_orphans(
   min_interval_ms : Int64,
   grace_ms : Int64,
 ) -> DrvCasSweepStats {
+  drv_cas_sweep_orphans_ex(
+    world,
+    cache_dir,
+    kept,
+    protected,
+    now_ms,
+    min_interval_ms,
+    grace_ms,
+    true,
+  )
+}
+
+///|
+fn drv_cas_sweep_orphans_ex(
+  world : World,
+  cache_dir : String,
+  kept : Array[CasEntry],
+  protected : Array[String],
+  now_ms : Int64,
+  min_interval_ms : Int64,
+  grace_ms : Int64,
+  reap_transients : Bool,
+) -> DrvCasSweepStats {
   let zero = DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
   if !fs_is_dir(world, cache_dir) {
     return zero
@@ -7083,6 +7106,11 @@ fn drv_cas_sweep_orphans(
     }
     let re_now = clock_now_ms(world)
     let eff_now = if re_now > now_ms { re_now } else { now_ms }
+    let batch_grace = if grace_ms == 0L && drv_cas_live_pin_count(world, cache_dir) > 0 {
+      60000L
+    } else {
+      grace_ms
+    }
     let mut adopted_any = false
     let mut j = fi
     while j < end {
@@ -7133,7 +7161,7 @@ fn drv_cas_sweep_orphans(
             drv_cpath(c_b),
             drv_cpath(c_n),
             eff_now,
-            grace_ms,
+            batch_grace,
           )
           if sz >= 0L {
             removed_files = removed_files + 1
@@ -7157,13 +7185,15 @@ fn drv_cas_sweep_orphans(
   // re-checked under `index.tsv.lock` per directory, and here (end-of-run sweep
   // and `pionc cache prune` alike) once older than `drv_cas_transient_grace_ms`.
   // Phase 2 never touches a transient name.
-  let dirs : Array[String] = [""]
-  for b in drv_cas_artifact_buckets() {
-    dirs.push(b)
+  if reap_transients {
+    let dirs : Array[String] = [""]
+    for b in drv_cas_artifact_buckets() {
+      dirs.push(b)
+    }
+    let (f3, b3) = drv_cas_reap_transients(world, cache_dir, dirs, now_ms, drv_cas_transient_grace_ms())
+    removed_files = removed_files + f3
+    removed_bytes = removed_bytes + b3
   }
-  let (f3, b3) = drv_cas_reap_transients(world, cache_dir, dirs, now_ms, drv_cas_transient_grace_ms())
-  removed_files = removed_files + f3
-  removed_bytes = removed_bytes + b3
   DrvCasSweepStats::{
     removed_files: removed_files,
     removed_bytes: removed_bytes,
@@ -7624,13 +7654,17 @@ fn drv_cas_post_run_evict(
   let mut any_evicted_tried = false
   let mut round = 0
   while round < 32 {
-    let ev = cas_evict_post_run(
-      cur_entries,
-      now,
-      max_bytes,
-      if round == 0 { pin.keys } else { [] },
-      skip_protected,
-    )
+    let ev = if round == 0 {
+      cas_evict_post_run(
+        cur_entries,
+        now,
+        max_bytes,
+        pin.keys,
+        skip_protected,
+      )
+    } else {
+      cas_evict_retry_to_watermark(cur_entries, max_bytes, skip_protected)
+    }
     if ev.evicted.length() == 0 {
       cur_entries = ev.kept
       break
@@ -49164,14 +49198,18 @@ fn drv_cas_evict_to_budget(
   let mut evicted_ok = 0
   let mut round = 0
   while round < 32 {
-    let ev = cas_touch_and_evict_pinned(
-      cur_entries,
-      "__prune_sentinel__",
-      0L,
-      now,
-      max_bytes,
-      skip_protected,
-    )
+    let ev = if round == 0 {
+      cas_touch_and_evict_pinned(
+        cur_entries,
+        "__prune_sentinel__",
+        0L,
+        now,
+        max_bytes,
+        skip_protected,
+      )
+    } else {
+      cas_evict_retry_to_watermark(cur_entries, max_bytes, skip_protected)
+    }
     let kept : Array[CasEntry] = []
     let mut ki = 0
     while ki < ev.kept.length() {
@@ -50957,6 +50995,22 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       return drv_cmd_fail(world, as_json, "failed to write CAS index " + index_path)
     }
     c_fs_unlock(lk)
+    // 3b. Sweep unadoptable orphans (e.g. `testbin/uctmp_*`, 0-byte files in
+    //     formats that may not be empty) outside `index.tsv.lock` (Phase 2
+    //     re-verifies under `index.tsv.lock` against fresh `index.tsv` and
+    //     active peer pins).
+    let orphan_st = drv_cas_sweep_orphans_ex(
+      world,
+      cache_dir,
+      final_rows,
+      protected,
+      now,
+      0L,
+      if quiescent { 0L } else { 60000L },
+      false,
+    )
+    removed_files = removed_files + orphan_st.removed_files
+    removed_bytes = removed_bytes + orphan_st.removed_bytes
     // 4. Transient staging outside the index lock (own `.gc.lock` protocols).
     let stage_roots = ["ssa_tmp", "ws_stage", "priv_obj"]
     let mut sri = 0

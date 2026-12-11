@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windows-native E2E verification for CAS orphan GC, 30% binary sub-quota,
+"""Windows-native E2E verification for CAS orphan GC, global LRU quota,
 peer pin protection, junction cache root, and reparse boundary safety."""
 import ctypes
 import ctypes.wintypes as wt
@@ -122,7 +122,7 @@ def main():
         bin_rem = [f for f in os.listdir(os.path.join(cas1, "bin")) if f.endswith(".exe")]
         assert len(bin_rem) == 0, f"Windows quota eviction left .exe files: {bin_rem}"
 
-        # 2. 30% binary sub-quota protects older reusable obj/
+        # 2. Global LRU quota: 0 evictions under budget, same-ts tie-break evicts binaries first
         cas2 = os.path.join(tmp, "cas2")
         os.makedirs(os.path.join(cas2, "obj"), exist_ok=True)
         os.makedirs(os.path.join(cas2, "bin"), exist_ok=True)
@@ -138,10 +138,22 @@ def main():
             f.write(f"nativebin:win_bin_2.exe\t{20*1024}\t300\n")
         pr2 = run_pionc(pionc, ["cache", "prune", "--json"], cas2, {"PION_CACHE_MAX_KB": "100"})
         info2 = json.loads(pr2.stdout)
-        assert info2["ok"] is True and info2["evicted"] == 1 and info2["failed_evictions"] == 0, info2
-        assert os.path.isfile(obj_p), "reusable obj evicted under 30% binary sub-quota"
-        assert not os.path.exists(b1_p), "oldest binary not evicted"
-        assert os.path.isfile(b2_p), "newer binary within 24% watermark evicted"
+        assert info2["ok"] is True and info2["evicted"] == 0 and info2["failed_evictions"] == 0, info2
+        assert os.path.isfile(obj_p) and os.path.isfile(b1_p) and os.path.isfile(b2_p), "under-budget prune evicted entries"
+        # Over budget with same-timestamp tie (total=110KB > 100KB, all ts=500): binaries evicted first
+        obj2_p = os.path.join(cas2, "obj", "win_obj_2.o")
+        with open(obj2_p, "wb") as f:
+            f.write(b"W" * (40 * 1024))
+        with open(os.path.join(cas2, "index.tsv"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"win_obj_1\t{30*1024}\t500\n")
+            f.write(f"win_obj_2\t{40*1024}\t500\n")
+            f.write(f"nativebin:win_bin_1.exe\t{20*1024}\t500\n")
+            f.write(f"nativebin:win_bin_2.exe\t{20*1024}\t500\n")
+        pr2b = run_pionc(pionc, ["cache", "prune", "--json"], cas2, {"PION_CACHE_MAX_KB": "100"})
+        info2b = json.loads(pr2b.stdout)
+        assert info2b["ok"] is True and info2b["evicted"] == 2 and info2b["failed_evictions"] == 0, info2b
+        assert os.path.isfile(obj_p) and os.path.isfile(obj2_p), "reusable obj evicted before tied binaries"
+        assert not os.path.exists(b1_p) and not os.path.exists(b2_p), "tied binaries not evicted first"
 
         # 3. Orphan sweep + active peer pin lock + junction root + reparse boundary safety
         cas3_real = os.path.join(tmp, "cas3_real")
@@ -233,7 +245,7 @@ def main():
         assert idx4.get(f"rc_{h64}") == 1024, idx4
         assert idx4.get("win_bad_orphan") == 1024, idx4
 
-        print("[PASS] Windows CAS E2E (eviction, 30% sub-quota, peer pin, junction root, reparse boundary, cstub/rc adopt)")
+        print("[PASS] Windows CAS E2E (eviction, global LRU + tie-break, peer pin, junction root, reparse boundary, cstub/rc adopt)")
     finally:
         # Remove junctions before rmtree so external dirs are untouched cleanly
         for j in (
