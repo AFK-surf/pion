@@ -1,0 +1,677 @@
+///| Unit tests for `borrow_oi.pion` (pure same-file PIR non-flat element borrowing).
+
+///|
+fn borrow_oi_test_fn_ssa(ssa : String, fn_name : String) -> String {
+  let needle = "pion_fn_" + fn_name + "("
+  let st = pir_test_find_from(ssa, needle, 0)
+  assert_true(st >= 0, "missing function " + needle)
+  let en = pir_test_find_from(ssa, "\n}\n", st)
+  assert_true(en > st, "missing closing brace for " + needle)
+  ssa.slice(st, en)
+}
+
+///|
+fn borrow_oi_test_count(hay : String, needle : String) -> Int {
+  let mut cnt = 0
+  let mut pos = 0
+  while pos < hay.length() {
+    let idx = pir_test_find_from(hay, needle, pos)
+    if idx < 0 {
+      break
+    }
+    cnt = cnt + 1
+    pos = idx + needle.length()
+  }
+  cnt
+}
+
+///|
+fn borrow_oi_test_rc_ops(fn_ssa : String) -> Int {
+  borrow_oi_test_count(fn_ssa, "$pion_rc_inc(") + borrow_oi_test_count(fn_ssa, "$pion_rc_dec(")
+}
+
+///|
+test "borrow_oi_nonflat_positive_elides_rc" {
+  let src =
+  #|pub struct Node {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Tree {
+  #|  pub mut kids : Array[Node]
+  #|}
+  #|pub trait Ping {
+  #|  fn ping(self : Self) -> Int
+  #|}
+  #|pub struct DynBox[T] {
+  #|  pub mut kids : Array[Node]
+  #|  pub extra : T
+  #|}
+  #|pub struct Wrap {
+  #|  pub v : Node
+  #|}
+  #|fn ro_helper(n : Node) -> Int {
+  #|  n.v + n.s.length()
+  #|}
+  #|pub fn pos_push(t : Tree, extra : Node) -> Int {
+  #|  let mut acc = 0
+  #|  let mut done = false
+  #|  for c in t.kids {
+  #|    if !done {
+  #|      t.kids.push(extra)
+  #|      done = true
+  #|    }
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_swap(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    if t.kids.length() > 1 { t.kids.swap(0, 1) }
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_reverse(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    t.kids.reverse()
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_sort(t : Tree, ss : Array[String]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    ss.sort()
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_disjoint_pop(t : Tree, nums : Array[Int]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    let _ = nums.pop()
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_same_file_ro(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + ro_helper(c)
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_escape_ret(t : Tree, want : Int) -> Option[Node] {
+  #|  for c in t.kids {
+  #|    if c.v == want {
+  #|      return Some(c)
+  #|    }
+  #|  }
+  #|  None
+  #|}
+  #|pub fn pos_escape_store(t : Tree, out : Array[Wrap]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    out.push(Wrap::{ v: c })
+  #|    acc = acc + c.v
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn pos_map_int_get(t : Tree, m : Map[Int, Int]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + m.get(c.v).unwrap_or(0) + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  let cr = check_source_files_full("boi_pos", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let fns = [
+    "pos_push", "pos_swap", "pos_reverse", "pos_sort", "pos_disjoint_pop",
+    "pos_same_file_ro", "pos_escape_ret", "pos_escape_store", "pos_map_int_get",
+  ]
+  for nm in fns {
+    let off_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_off, nm))
+    let on_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_on, nm))
+    assert_true(on_rc < off_rc, nm + ": expected RC reduction, off=" + off_rc.to_string() + " on=" + on_rc.to_string())
+  }
+}
+
+///|
+test "borrow_oi_nonflat_negative_refuses" {
+  let src =
+  #|pub struct Node {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Tree {
+  #|  pub mut kids : Array[Node]
+  #|}
+  #|pub trait Ping {
+  #|  fn ping(self : Self) -> Int
+  #|}
+  #|pub struct DynBox[T] {
+  #|  pub mut kids : Array[Node]
+  #|  pub extra : T
+  #|}
+  #|pub enum Tag {
+  #|  A
+  #|  B
+  #|}
+  #|pub struct Key {
+  #|  pub id : Int
+  #|}
+  #|let EVIL_TREE : Tree = Tree::{ kids: [] }
+  #|impl Eq for Tag {
+  #|  fn equal(self : Tag, other : Tag) -> Bool {
+  #|    EVIL_TREE.kids.clear()
+  #|    match (self, other) {
+  #|      (A, A) | (B, B) => true
+  #|      _ => false
+  #|    }
+  #|  }
+  #|}
+  #|impl Eq for Key {
+  #|  fn equal(self : Key, other : Key) -> Bool {
+  #|    EVIL_TREE.kids.clear()
+  #|    self.id == other.id
+  #|  }
+  #|}
+  #|let WANT : Tag = Tag::A
+  #|#thread_local let TL_VAL : Int = 42
+  #|fn helper_clear(t : Tree) -> Unit {
+  #|  t.kids.clear()
+  #|}
+  #|fn mrec_a(t : Tree, n : Int) -> Unit {
+  #|  if n > 0 { mrec_b(t, n - 1) }
+  #|}
+  #|fn mrec_b(t : Tree, n : Int) -> Unit {
+  #|  if n == 0 { let _ = t.kids.pop() } else { mrec_a(t, n - 1) }
+  #|}
+  #|fn helper_wipe(t : Tree) -> Unit {
+  #|  t.kids = []
+  #|}
+  #|fn clear_any[T](xs : Array[T]) -> Unit {
+  #|  xs.clear()
+  #|}
+  #|fn helper_take_inner(xs : Array[Int]) -> Int {
+  #|  let im = xs.take_imm()
+  #|  im.length()
+  #|}
+  #|fn helper_read_tl() -> Int {
+  #|  TL_VAL
+  #|}
+  #|pub fn neg_set(t : Tree, alt : Node) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    t.kids[0] = alt
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_pop(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    let _ = t.kids.pop()
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_remove(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    if t.kids.length() > 0 { let _ = t.kids.remove(0) }
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_clear_callee(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    helper_clear(t)
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_mutual_rec(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    mrec_a(t, 2)
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_field_overwrite(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    t.kids = []
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_field_overwrite_callee(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    helper_wipe(t)
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_mut_root_reassign(a : Array[Node], b : Array[Node]) -> Int {
+  #|  let mut xs = a
+  #|  let c = xs[0]
+  #|  xs = b
+  #|  c.v + c.s.length() + xs.length()
+  #|}
+  #|pub fn neg_generic_clear(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    clear_any(t.kids)
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_match_const_custom_eq(t : Tree, tag : Tag) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    let hit = match tag {
+  #|      WANT => 1
+  #|      _ => 0
+  #|    }
+  #|    acc = acc + hit + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_take_imm_direct(xs : Array[Array[Int]]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in xs {
+  #|    let im = c.take_imm()
+  #|    acc = acc + im.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_take_imm_helper(xs : Array[Array[Int]]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in xs {
+  #|    acc = acc + helper_take_inner(c)
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_tl_direct(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + TL_VAL + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_tl_helper(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + helper_read_tl() + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_array_contains_custom_eq(t : Tree, ks : Array[Key], k : Key) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    let hit = if ks.contains(k) { 1 } else { 0 }
+  #|    acc = acc + hit + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_binop_custom_eq(t : Tree, a : Key, b : Key) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    let hit = if a == b { 1 } else { 0 }
+  #|    acc = acc + hit + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_atomic(t : Tree, a : AtomicInt) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + a.load() + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_closure_cap(t : Tree, out : Array[() -> Int]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    out.push(fn() -> Int { c.v + c.s.length() })
+  #|    acc = acc + c.v
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn neg_dyn_box_mut_field(b : DynBox[dyn Ping]) -> Int {
+  #|  let mut acc = 0
+  #|  for c in b.kids {
+  #|    b.kids = []
+  #|    acc = acc + c.v + c.s.length()
+  #|  }
+  #|  acc
+  #|}
+  let cr = check_source_files_full("boi_neg", ["n.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let fns = [
+    "neg_set", "neg_pop", "neg_remove", "neg_clear_callee", "neg_mutual_rec",
+    "neg_field_overwrite", "neg_field_overwrite_callee", "neg_mut_root_reassign",
+    "neg_generic_clear", "neg_match_const_custom_eq", "neg_take_imm_direct",
+    "neg_take_imm_helper", "neg_tl_direct", "neg_tl_helper",
+    "neg_array_contains_custom_eq", "neg_binop_custom_eq",
+    "neg_atomic", "neg_closure_cap", "neg_dyn_box_mut_field",
+  ]
+  for nm in fns {
+    let off_s = borrow_oi_test_fn_ssa(ssa_off, nm)
+    let on_s = borrow_oi_test_fn_ssa(ssa_on, nm)
+    assert_true(on_s == off_s, nm + ": negative case must not be borrowed by borrow_oi")
+  }
+}
+
+///|
+test "borrow_oi_unit_sibling_is_top" {
+  let sib_src =
+  #|pub struct Node {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Tree {
+  #|  pub mut kids : Array[Node]
+  #|}
+  #|pub trait Ping {
+  #|  fn ping(self : Self) -> Int
+  #|}
+  #|pub struct DynBox[T] {
+  #|  pub mut kids : Array[Node]
+  #|  pub extra : T
+  #|}
+  #|pub fn sib_ro(n : Node) -> Int {
+  #|  n.v + n.s.length()
+  #|}
+  let main_src =
+  #|pub fn unit_calls_sib(t : Tree) -> Int {
+  #|  let mut acc = 0
+  #|  for c in t.kids {
+  #|    acc = acc + sib_ro(c)
+  #|  }
+  #|  acc
+  #|}
+  let prep = match cli_prepare_qbe_units("boi_unit", ["sib.pion", "main.pion"], [sib_src, main_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, e)
+      return
+    }
+  }
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_unit(prep, 1, true)
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_unit(prep, 1, true)
+  assert_true(
+    borrow_oi_test_fn_ssa(ssa_on, "unit_calls_sib") == borrow_oi_test_fn_ssa(ssa_off, "unit_calls_sib"),
+    "unit sibling call must conservatively map to top",
+  )
+}
+
+///|
+test "borrow_oi_nested_ephemeral_safety" {
+  let src =
+  #|pub struct Node {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Tree {
+  #|  pub mut kids : Array[Node]
+  #|}
+  #|pub struct Outer {
+  #|  pub mut groups : Array[Tree]
+  #|}
+  #|pub fn nested_eph_same_block(outer : Outer) -> Int {
+  #|  let g = outer.groups[0]
+  #|  let c = g.kids[0]
+  #|  outer.groups.clear()
+  #|  c.v + c.s.length()
+  #|}
+  #|pub fn nested_eph_loop_both_clear(outer : Outer) -> Int {
+  #|  let mut acc = 0
+  #|  for g in outer.groups {
+  #|    for c in g.kids {
+  #|      outer.groups.clear()
+  #|      g.kids.clear()
+  #|      acc = acc + c.v + c.s.length()
+  #|    }
+  #|  }
+  #|  acc
+  #|}
+  #|pub fn nested_eph_loop_outer_clear(outer : Outer) -> Int {
+  #|  let mut acc = 0
+  #|  for g in outer.groups {
+  #|    for c in g.kids {
+  #|      outer.groups.clear()
+  #|      acc = acc + c.v + c.s.length()
+  #|    }
+  #|  }
+  #|  acc
+  #|}
+  let cr = check_source_files_full("boi_nest", ["n.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let sb_off = borrow_oi_test_fn_ssa(ssa_off, "nested_eph_same_block")
+  let sb_on = borrow_oi_test_fn_ssa(ssa_on, "nested_eph_same_block")
+  assert_true(
+    borrow_oi_test_count(sb_on, "$pion_rc_inc(") == borrow_oi_test_count(sb_off, "$pion_rc_inc(") &&
+    borrow_oi_test_count(sb_on, "$pion_rc_dec(") == borrow_oi_test_count(sb_off, "$pion_rc_dec("),
+    "nested_eph_same_block must match baseline RC counts (retains `c` across outer.groups.clear())",
+  )
+  let both_off = borrow_oi_test_fn_ssa(ssa_off, "nested_eph_loop_both_clear")
+  let both_on = borrow_oi_test_fn_ssa(ssa_on, "nested_eph_loop_both_clear")
+  assert_true(
+    both_on == both_off,
+    "nested_eph_loop_both_clear must not drop either retain",
+  )
+  let lp_off = borrow_oi_test_fn_ssa(ssa_off, "nested_eph_loop_outer_clear")
+  let lp_on = borrow_oi_test_fn_ssa(ssa_on, "nested_eph_loop_outer_clear")
+  assert_true(
+    borrow_oi_test_count(lp_off, "$pion_rc_inc(") == 2 &&
+    borrow_oi_test_count(lp_on, "$pion_rc_inc(") == 1 &&
+    borrow_oi_test_count(lp_on, "$pion_rc_dec(") == 1,
+    "nested_eph_loop_outer_clear must retain `g` (1 inc/dec) while safely borrowing `c`",
+  )
+}
+
+///|
+test "borrow_oi_local_name_no_const_collision" {
+  let src =
+  #|pub struct Node {
+  #|  pub v : Int
+  #|  pub s : String
+  #|}
+  #|pub struct Tree {
+  #|  pub mut kids : Array[Node]
+  #|}
+  #|pub fn scan_normal(n : Node, nums : Array[Int]) -> Int {
+  #|  let normal = Tree::{ kids: [n] }
+  #|  let r = normal.kids[0]
+  #|  nums.sort()
+  #|  r.v + r.s.length()
+  #|}
+  #|pub fn scan_dunder_local(n : Node, nums : Array[Int]) -> Int {
+  #|  let __local = Tree::{ kids: [n] }
+  #|  let r = __local.kids[0]
+  #|  nums.sort()
+  #|  r.v + r.s.length()
+  #|}
+  #|pub fn scan_dunder_const(n : Node, nums : Array[Int]) -> Int {
+  #|  let __const = Tree::{ kids: [n] }
+  #|  let r = __const.kids[0]
+  #|  nums.sort()
+  #|  r.v + r.s.length()
+  #|}
+  #|pub fn scan_dunder_inl_pin(n : Node, nums : Array[Int], out : Array[Tree]) -> Int {
+  #|  let __inl_owner = Tree::{ kids: [n] }
+  #|  let r = __inl_owner.kids[0]
+  #|  nums.sort()
+  #|  let v = r.v + r.s.length()
+  #|  out.push(__inl_owner)
+  #|  v
+  #|}
+  #|pub fn scan_normal_pin(n : Node, nums : Array[Int], out : Array[Tree]) -> Int {
+  #|  let normal_owner = Tree::{ kids: [n] }
+  #|  let r = normal_owner.kids[0]
+  #|  nums.sort()
+  #|  let v = r.v + r.s.length()
+  #|  out.push(normal_owner)
+  #|  v
+  #|}
+  let cr = check_source_files_full("boi_names", ["names.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(true)
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let s_norm = borrow_oi_test_fn_ssa(ssa, "scan_normal")
+  let s_loc = borrow_oi_test_fn_ssa(ssa, "scan_dunder_local")
+  let s_cst = borrow_oi_test_fn_ssa(ssa, "scan_dunder_const")
+  let inc0 = borrow_oi_test_count(s_norm, "$pion_rc_inc(")
+  let dec0 = borrow_oi_test_count(s_norm, "$pion_rc_dec(")
+  assert_true(
+    borrow_oi_test_count(s_loc, "$pion_rc_inc(") == inc0 &&
+    borrow_oi_test_count(s_loc, "$pion_rc_dec(") == dec0,
+    "__local must match normal RC counts",
+  )
+  assert_true(
+    borrow_oi_test_count(s_cst, "$pion_rc_inc(") == inc0 &&
+    borrow_oi_test_count(s_cst, "$pion_rc_dec(") == dec0,
+    "__const local must match normal RC counts (not treated as immortal constant)",
+  )
+  let p_inl = borrow_oi_test_fn_ssa(ssa, "scan_dunder_inl_pin")
+  let p_norm = borrow_oi_test_fn_ssa(ssa, "scan_normal_pin")
+  assert_true(
+    borrow_oi_test_count(p_inl, "$pion_rc_inc(") == borrow_oi_test_count(p_norm, "$pion_rc_inc(") &&
+    borrow_oi_test_count(p_inl, "$pion_rc_dec(") == borrow_oi_test_count(p_norm, "$pion_rc_dec("),
+    "__inl_owner must be pinned identically to normal_owner",
+  )
+}
+
+///|
+test "borrow_oi_many_callees_helper_is_top" {
+  let sb = StringBuilder::new()
+  sb.write_string("pub struct Node {\n  pub v : Int\n  pub s : String\n}\n")
+  sb.write_string("pub struct Tree {\n  pub mut kids : Array[Node]\n}\n")
+  let mut i = 0
+  while i < 200 {
+    let si = i.to_string()
+    sb.write_string("fn h" + si + "(x : Int) -> Int { x + " + si + " }\n")
+    i = i + 1
+  }
+  sb.write_string("fn big_helper(x : Int) -> Int {\n  let mut a = x\n")
+  i = 0
+  while i < 200 {
+    sb.write_string("  a = h" + i.to_string() + "(a)\n")
+    i = i + 1
+  }
+  sb.write_string("  a\n}\n")
+  sb.write_string("pub fn call_many_callees(t : Tree) -> Int {\n")
+  sb.write_string("  let mut acc = 0\n")
+  sb.write_string("  for c in t.kids {\n")
+  sb.write_string("    acc = acc + big_helper(c.v) + c.s.length()\n")
+  sb.write_string("  }\n")
+  sb.write_string("  acc\n}\n")
+  let cr = check_source_files_full("boi_manyc", ["mc.pion"], [sb.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  assert_true(
+    borrow_oi_test_fn_ssa(ssa_on, "call_many_callees") == borrow_oi_test_fn_ssa(ssa_off, "call_many_callees"),
+    "helper exceeding BORROW_OI_MAX_SUMMARY_CALLEES must conservatively fall back to TOP",
+  )
+}
+
+///|
+test "borrow_oi_kill_top_and_deep_chain_fail_closed" {
+  // 1. Symmetric TOP fail-closed check in `borrow_oi_set_hits` and kill saturation.
+  assert_true(borrow_oi_set_hits([BORROW_OI_TOP], ["F:Tree.kids"]), "eff TOP must hit concrete kill")
+  assert_true(borrow_oi_set_hits(["F:Tree.kids"], [BORROW_OI_TOP]), "kill TOP must hit concrete eff")
+  assert_true(borrow_oi_set_hits([], [BORROW_OI_TOP]), "kill TOP must hit even empty eff")
+  let sat_kill : Array[String] = []
+  let mut si_k = 0
+  while si_k <= BORROW_OI_MAX_SUMMARY_EFFS {
+    borrow_oi_add(sat_kill, "F:S" + si_k.to_string() + ".f")
+    si_k = si_k + 1
+  }
+  assert_true(borrow_oi_is_top(sat_kill), "kill set exceeding BORROW_OI_MAX_SUMMARY_EFFS must collapse to TOP")
+  assert_true(borrow_oi_set_hits(["F:Tree.kids"], sat_kill), "saturated kill must hit concrete eff")
+
+  // 2. 66-level nested mutable field path (direct index, not hoisted by `for-in`) saturates
+  //    kill past BORROW_OI_MAX_SUMMARY_EFFS (64) and must conservatively refuse borrowing (on == off).
+  let sb_path = StringBuilder::new()
+  sb_path.write_string("pub struct Node {\n  pub v : Int\n  pub s : String\n}\n")
+  sb_path.write_string("pub struct S0 {\n  pub mut kids : Array[Node]\n}\n")
+  let mut i = 1
+  while i <= 65 {
+    let si = i.to_string()
+    let sp = (i - 1).to_string()
+    sb_path.write_string("pub struct S" + si + " {\n  pub mut f : S" + sp + "\n}\n")
+    i = i + 1
+  }
+  sb_path.write_string("fn ro_bump(v : Int) -> Int { v + 1 }\n")
+  sb_path.write_string("pub fn deep_path_refuse(x : S65) -> Int {\n  let c = x")
+  i = 0
+  while i < 65 {
+    sb_path.write_string(".f")
+    i = i + 1
+  }
+  sb_path.write_string(".kids[0]\n  ro_bump(c.v) + c.s.length()\n}\n")
+  let cr_p = check_source_files_full("boi_dpath", ["dp.pion"], [sb_path.to_string()])
+  assert_true(cr_p.diagnostics.length() == 0, check_result_to_json(cr_p.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_p_off = emit_qbe_package_with_tc_target(cr_p.pkg, cr_p.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_p_on = emit_qbe_package_with_tc_target(cr_p.pkg, cr_p.tc, true, "amd64_sysv").ssa
+  assert_true(
+    borrow_oi_test_fn_ssa(ssa_p_on, "deep_path_refuse") == borrow_oi_test_fn_ssa(ssa_p_off, "deep_path_refuse"),
+    "kill set saturated past BORROW_OI_MAX_SUMMARY_EFFS must fail closed",
+  )
+
+  // 3. 80-deep helper call chain exceeds BORROW_OI_MAX_SUMMARY_DEPTH (64) and must fall back to TOP.
+  let sb_chain = StringBuilder::new()
+  sb_chain.write_string("pub struct Node {\n  pub v : Int\n  pub s : String\n}\n")
+  sb_chain.write_string("pub struct Tree {\n  pub mut kids : Array[Node]\n}\n")
+  sb_chain.write_string("fn ch80(x : Int) -> Int { x + 1 }\n")
+  i = 79
+  while i >= 0 {
+    let si = i.to_string()
+    let sn = (i + 1).to_string()
+    sb_chain.write_string("fn ch" + si + "(x : Int) -> Int { ch" + sn + "(x) + 1 }\n")
+    i = i - 1
+  }
+  sb_chain.write_string("pub fn deep_chain_refuse(t : Tree) -> Int {\n")
+  sb_chain.write_string("  let mut acc = 0\n")
+  sb_chain.write_string("  for c in t.kids {\n")
+  sb_chain.write_string("    acc = acc + ch0(c.v) + c.s.length()\n")
+  sb_chain.write_string("  }\n")
+  sb_chain.write_string("  acc\n}\n")
+  let cr_c = check_source_files_full("boi_dchain", ["dc.pion"], [sb_chain.to_string()])
+  assert_true(cr_c.diagnostics.length() == 0, check_result_to_json(cr_c.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_c_off = emit_qbe_package_with_tc_target(cr_c.pkg, cr_c.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_c_on = emit_qbe_package_with_tc_target(cr_c.pkg, cr_c.tc, true, "amd64_sysv").ssa
+  assert_true(
+    borrow_oi_test_fn_ssa(ssa_c_on, "deep_chain_refuse") == borrow_oi_test_fn_ssa(ssa_c_off, "deep_chain_refuse"),
+    "helper call chain exceeding BORROW_OI_MAX_SUMMARY_DEPTH must fall back to TOP",
+  )
+}
