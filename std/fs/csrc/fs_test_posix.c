@@ -119,3 +119,9 @@ int32_t pion_fs_test_umask(void) {
     umask(m);
     return (int32_t)m;
 }
+
+/* Windows-only STATUS_DELETE_PENDING vs STATUS_ACCESS_DENIED contrast test. */
+int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
+    (void)dir;
+    return 0;
+}
