@@ -3,6 +3,7 @@
 The same program (`SPEC.md`) in ten implementations: Pion (four variants), Rust (two), Go (two), Zig and C.
 Every one passes every check of `check.py` before anything is measured; a row that fails is not measured.
 What each check compares (exact bytes, a file as parsed JSON, an exit code, or only that stderr is not empty) is listed case by case in `SPEC.md` ("What `check.py` compares").
+A fifth Pion variant, on the `argp` package, was added later and measured on another machine: it is in its own section ("Added later: `argp` 0.1.0"), not in these tables.
 Reproduce with `python3 benchmarks/cli_rosetta/run.py --pionc <pionc>` (the rows), `report.py` (the tables) and `cross.py` (the five-target build).
 How lines and dependencies are counted is in `SPEC.md` (Measured, item 6).
 
@@ -176,6 +177,28 @@ Lags:
   | Pion `fetch::request()` (pion rows) | yes | followed, at most 10 (`DEFAULT_MAX_REDIRECTS`) |
   | Pion `fetch::minimal()` (pion size first) | no | a `3xx` is returned; `follow_redirects(req, 10)` turns following on, `allow_http` plain `http` |
 
+## Added later: `argp` 0.1.0 (2026-12-11)
+
+`pion (argp)` (`pion_argp/`) parses the same command line with the registry package `argp` 0.1.0 (fixed options and one level of subcommands, declared as data); every other function is the same text as in the other Pion variants (`pion_same.py`), and it passes every check of `check.py`.
+It was measured after the tables above, on another machine, so the five Pion variants were measured again together there; the tables above are left as they were measured, and the numbers of the two runs are not to be mixed.
+
+Machine: cloud VM, 8 vCPU Intel Xeon Platinum 8581C @ 2.30 GHz, shared (load 19–23 during the run); Debian 13, GCC 14.2, GNU ld 2.44 (bfd), no `ld.lld` or `ld.mold`.
+Pion: the fixed-point `pionc_linux` (`test-linux.sh --bootstrap-only`) of `10057ba1` with this section's sources; `run.py --only pion --runs 300`.
+The run's output is committed as [`../results/cli-rosetta-pion.linux-x86_64.json`](../results/cli-rosetta-pion.linux-x86_64.json); every number of this section is from it.
+
+| Implementation | Size | over hand-written | Lines | `--version` median (ms) | Deps direct / total |
+|---|---:|---:|---:|---:|---|
+| pion (cli 0.3.1) | 278,448 B | +61,600 B | 230 | 1.77 | 1 / 3 (+10 std) |
+| pion (argp 0.1.0) | 237,360 B | +20,512 B | 228 | 1.31 | 1 / 1 (+10 std) |
+| pion (cli_lex) | 220,944 B | +4,096 B | 243 | 1.35 | 1 / 1 (+10 std) |
+| pion (hand-written args) | 216,848 B | – | 256 | 1.42 | 0 / 0 (+10 std) |
+| pion (size first: cli_lex + fetch::minimal) | 208,592 B | – | 249 | 1.41 | 1 / 1 (+10 std) |
+
+Start-up times are not used for ranking: these programs run for well under 100 ms (benchmarks/README.md, "Rules for a published number"), here on a loaded shared machine; the sizes do not depend on load.
+`cli_lex` is +4,096 B here against +8,192 B in the table above: GNU ld pads code and read-only data to pages, so a difference moves by a page between machines and toolchains (Pion on Linux with lld).
+`pion_argp` calls `argp::parse`: on the 72 usage probes of `argp`'s `relman_probe_test.pion` it gives the same exit codes and stdout as `cli`, and the same stderr on 65 of them; the other 7 lack `cli`'s `did you mean` tip, which `argp::parse_suggest` adds at some size.
+`argp` has no nested subcommands, constraints between arguments, completion or generated docs.
+
 ## Targets for Pion
 
 "Measured" is this run (Linux unless marked).
@@ -186,11 +209,13 @@ The two absolute size targets (≤ 240 KB with `cli`, ≤ 180 KB with a lexer-on
 | macOS `--version` start-up / RSS | ≤ 2.3 ms / ≤ 2.5 MiB | 2.16 ms / 2.0 MiB | yes |
 | Linux `--version` start-up | ≤ 0.75 ms | 0.79 ms with `cli` (hand-written arguments 0.74 ms, a Pion `hello` 0.71 ms; 0.85 / 0.80 / 0.75 ms in the previous run on the same VM type) | no (with `cli`) |
 | Linux 100 MiB download RSS | ≤ 2.5 MiB | 2.38 MiB median, 2.25–2.50 MiB over the 5 runs (the previous run: 2.50 MiB in all 5) | yes, at the limit |
-| Full `cli` over hand-written arguments | ≤ +40 KB | +61.6 KB (281,272 − 219,688 B) | no |
+| Full `cli` over hand-written arguments | ≤ +40 KB | +61.6 KB (281,272 − 219,688 B; the later run: +61.6 KB again) | no |
 | `cli_lex` over hand-written arguments | ≤ +10 KB | +8.2 KB (227,880 − 219,688 B) | yes |
 | Five targets from one machine | 1 command, 5 / 5 | 1 command, 5 / 5 | yes |
 | *Withdrawn:* size with `cli` | ≤ 240 KB | 281.3 KB | – |
 | *Withdrawn:* size with a lexer-only package | ≤ 180 KB | 227.9 KB (`cli_lex`); 211.5 KB size first | – |
+
+`argp` 0.1.0 is another package with a smaller feature set (no nested subcommands, constraints between arguments, completion or generated docs); with `argp::parse` it gives the same exit codes and stdout as `cli` on this program's 72 usage probes (stderr: 65, the other 7 without the `did you mean` tip). It adds +20.5 KB (237,360 − 216,848 B, "Added later") and is not a measure of the `cli` target above.
 
 Measured, with no target set:
 

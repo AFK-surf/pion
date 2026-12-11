@@ -78,7 +78,7 @@ fetch_all() {
 # The guide's code blocks are copies of the code tested below.
 python3 "$root/scripts/guide-snippets.py" --self-test
 python3 "$root/scripts/guide-snippets.py" --check
-# The four Pion implementations of the benchmark differ only in argument
+# The five Pion implementations of the benchmark differ only in argument
 # parsing and fetch configuration (benchmarks/cli_rosetta/pion_same.py).
 python3 "$root/benchmarks/cli_rosetta/pion_same.py" --self-test
 python3 "$root/benchmarks/cli_rosetta/pion_same.py"

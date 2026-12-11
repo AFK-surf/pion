@@ -60,7 +60,7 @@ parsers.
 | `download` whose last step fails (the target is a directory holding one file) | exit 1, the directory still lists only that file, nothing else beside it |
 
 `check.py` is the definition of "the same program": the implementations are claimed to be equivalent in what it checks and in nothing else.
-The four Pion implementations differ only in argument parsing and, in `pion_small`, the fetch configuration: `pion_same.py` checks that every other function is the same text in all four (run by `tests/e2e/cli_examples`).
+The five Pion implementations differ only in argument parsing and, in `pion_small`, the fetch configuration: `pion_same.py` checks that every other function is the same text in all five (run by `tests/e2e/cli_examples`).
 Behaviour outside it (a config larger than a megabyte, other signals) may differ between them.
 
 Without `RELMAN_MIN_CONFIG` the file is `<user config dir>/relman-min/config.json`

@@ -412,7 +412,7 @@ expect "$("$PIONC" init --json --template hello hello2)" '"template":"hello"' "i
 # The skeleton depends on the standard library only (no network), runs its
 # tests against the built executable (std/cmdtest, `[test] build_bin`) and
 # follows docs/cli-guide.md §1-§3 and §7; README.md says when to move to the
-# registry `cli` / `cli_lex` packages.
+# registry `cli_lex` / `argp` / `cli` packages.
 INIT_OUT="$("$PIONC" init --template cli mytool)"
 expect "$INIT_OUT" 'docs/cli-guide.md' "init --template cli points to the CLI guide"
 for D in ioerr json os; do
@@ -422,6 +422,7 @@ grep -qx 'cmdtest = { std = true }' mytool/pion.toml || fail "cli template tests
 grep -qx 'build_bin = true' mytool/pion.toml || fail "cli template builds the executable for its tests"
 expect_not "$(cat mytool/pion.toml)" 'git' "cli template has no registry dependency"
 expect "$(cat mytool/README.md)" 'pionc add cli_lex' "README names cli_lex"
+expect "$(cat mytool/README.md)" 'pionc add argp' "README names argp"
 expect "$(cat mytool/README.md)" 'docs/cli-guide.md' "README points to the CLI guide"
 cd mytool
 expect "$("$PIONC" check)" '"ok":true' "cli template check"
