@@ -215,7 +215,7 @@ pub struct QbeGen {
   /// `const:` key; only entries of enclosing statement sequences (which
   /// dominate the current point) are live (`pir_tl_read`).
   mut tl_regs : Array[(String, String)]
-  mut sret_res_pool : Array[(String, Int, Int)]
+  mut sret_res_pool : Array[(String, Int, Int, Int)]
   mut cur_lbl : String
   mut w_to_l_ext : Map[String, String]
   mut local_w_to_l_ext : Map[String, String]
@@ -4343,7 +4343,7 @@ fn qbe_ty_is_sret_ret(g : QbeGen, ty : Ty) -> Bool {
     None =>
       match qbe_sret_result_tys(g, ty) {
         Some(_) => true
-        None => false
+        None => qbe_ty_is_sret_val_struct(g, ty)
       }
   }
 }
@@ -4510,6 +4510,7 @@ fn qbe_emit_store_sret_val(
       qbe_emit(g, dp1 + " =l add " + sret_ptr + ", 8")
       qbe_emit(g, "storel " + pay + ", " + dp1)
       qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+      return
     }
     None => ()
   }
@@ -21304,6 +21305,7 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
       }
       let mut dst_buf = ""
       let mut box_res : Option[(Ty, Ty)] = None
+      let mut is_val_sret = false
       match qbe_sret_tuple_elems(g, w.ret_ty) {
         Some(elems) => dst_buf = qbe_alloc_sret_tuple_box(g, elems)
         None =>
@@ -21312,10 +21314,19 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
               dst_buf = qbe_alloc_raw_stack_buf(g, 16)
               box_res = Some((ok_ty, err_ty))
             }
-            None => ()
+            None =>
+              if qbe_ty_is_sret_val_struct(g, w.ret_ty) {
+                dst_buf = "0"
+                is_val_sret = true
+              }
           }
       }
       let csb = StringBuilder()
+      let ret_tmp = if is_val_sret { qbe_tmp(g) } else { "" }
+      if is_val_sret {
+        csb.write_string(ret_tmp)
+        csb.write_string(" =l ")
+      }
       csb.write_string("call ")
       csb.write_string(w.target_sym)
       csb.write_string("(l ")
@@ -21330,9 +21341,13 @@ fn qbe_emit_fn_wrappers(g : QbeGen, out : StringBuilder) -> Unit {
       }
       csb.write_string(")")
       qbe_emit(g, csb.to_string())
-      let ret_reg = match box_res {
-        Some((ok_ty, err_ty)) => qbe_box_sret_result(g, dst_buf, ok_ty, err_ty)
-        None => dst_buf
+      let ret_reg = if is_val_sret {
+        ret_tmp
+      } else {
+        match box_res {
+          Some((ok_ty, err_ty)) => qbe_box_sret_result(g, dst_buf, ok_ty, err_ty)
+          None => dst_buf
+        }
       }
       qbe_emit_term(g, "ret " + ret_reg)
       out.write_builder(g.fn_allocs)

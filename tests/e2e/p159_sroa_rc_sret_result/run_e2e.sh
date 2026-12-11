@@ -41,10 +41,11 @@ for f in sum_loop early keep_bind chain chain2 lex_all try_loop with_mut reuse_m
   fi
 done
 # 5 results, at most 3 simultaneously live: closed-scope slots are recycled.
-N_HDR="$(awk 'index($0, "function ") && index($0, "$pion_fn_reuse_mix(") { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" | grep -c 'storeh 5, ')"
+# Packed header word for (rc=1, tag=5, flags=3) = (3<<48)|(5<<32)|1 = 844446404968449.
+N_HDR="$(awk 'index($0, "function ") && index($0, "$pion_fn_reuse_mix(") { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" | grep -c 'storel 844446404968449, ')"
 [ "$N_HDR" = "3" ] || { echo "FAIL: reuse_mix must recycle stack Result slots (got $N_HDR headers)" >&2; exit 1; }
 for f in tail_match tail_if; do
-  N_HDR="$(awk -v f="\$pion_fn_$f(" 'index($0, "function ") && index($0, f) { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" | grep -c 'storeh 5, ')"
+  N_HDR="$(awk -v f="\$pion_fn_$f(" 'index($0, "function ") && index($0, f) { on = 1 } on { print } on && $0 == "}" { exit }' "$TMP_DIR/dev.ssa" | grep -c 'storel 844446404968449, ')"
   [ "$N_HDR" = "1" ] || { echo "FAIL: tail arms of $f must share one stack Result header (got $N_HDR)" >&2; exit 1; }
 done
 for f in esc_arr esc_struct esc_clo esc_eq esc_pass esc_gen fwd_two; do
@@ -100,3 +101,83 @@ if command -v node >/dev/null 2>&1; then
 else
   echo "p159 Wasm32: SKIP (no node)"
 fi
+
+# Cross-package RC val struct sret parity (cold + warm stub, named fn value,
+# generic pass-through, tail recursion, duplicate RC fields, 1-field RC val struct).
+XDIR="$TMP_DIR/xpkg_vs"
+mkdir -p "$XDIR/lib/src" "$XDIR/app/src"
+cat > "$XDIR/lib/pion.toml" <<'EOF'
+[package]
+name = "vslib"
+version = "0.1.0"
+EOF
+cat > "$XDIR/lib/src/model.pion" <<'EOF'
+pub val struct OneRc { pub s : String }
+pub val struct PairRc { pub a : String; pub b : String; pub n : Int }
+pub fn mk_one(k : Int) -> OneRc { OneRc::{ s: "o_" + k.to_string() } }
+pub fn mk_dup(k : Int) -> PairRc {
+  let s = "d_" + k.to_string()
+  PairRc::{ a: s, b: s, n: k }
+}
+pub fn tail_dup(k : Int, d : Int) -> PairRc {
+  if d > 0 { tail_dup(k + 1, d - 1) } else { mk_dup(k) }
+}
+pub fn pick_pair(x : PairRc, y : PairRc, left : Bool) -> PairRc { if left { x } else { y } }
+EOF
+cat > "$XDIR/app/pion.toml" <<'EOF'
+[package]
+name = "vsapp"
+version = "0.1.0"
+[dependencies]
+vslib = { path = "../lib" }
+EOF
+cat > "$XDIR/app/src/main.pion" <<'EOF'
+import "vslib"
+fn id_gen[T](x : T) -> T { x }
+fn call_fn(f : (Int) -> vslib::PairRc, k : Int) -> Int {
+  let p = f(k)
+  p.a.length() + p.b.length() + p.n
+}
+fn call_pick(f : (vslib::PairRc, vslib::PairRc, Bool) -> vslib::PairRc, a : vslib::PairRc, b : vslib::PairRc, left : Bool) -> Int {
+  let r = f(a, b, left)
+  r.a.length() + r.n
+}
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 200 {
+    let o = vslib::mk_one(i)
+    let p = vslib::tail_dup(i, 2)
+    let g = id_gen(vslib::mk_dup(i))
+    acc = acc + o.s.length() + p.a.length() + p.b.length() + p.n + g.n
+    acc = acc + call_fn(vslib::mk_dup, i)
+    acc = acc + call_pick(vslib::pick_pair, p, g, i % 2 == 0)
+    i = i + 1
+  }
+  io_println(world, acc.to_string())
+  0
+}
+EOF
+XWANT="85550"
+XMODES="dev/release/warm"
+"$PIONC" build -o "$TMP_DIR/xvs_dev" "$XDIR/app"
+[ "$("$TMP_DIR/xvs_dev")" = "$XWANT" ] || { echo "FAIL: xvs dev mismatch" >&2; exit 1; }
+"$PIONC" build --release -o "$TMP_DIR/xvs_rel" "$XDIR/app"
+[ "$("$TMP_DIR/xvs_rel")" = "$XWANT" ] || { echo "FAIL: xvs rel mismatch" >&2; exit 1; }
+# Warm stub rebuild after caller-only edit
+printf '\n// warm edit\n' >> "$XDIR/app/src/main.pion"
+"$PIONC" build --release -o "$TMP_DIR/xvs_warm" "$XDIR/app"
+[ "$("$TMP_DIR/xvs_warm")" = "$XWANT" ] || { echo "FAIL: xvs warm mismatch" >&2; exit 1; }
+if [ -n "$ASAN_RT" ] && [ -f "$ASAN_RT" ]; then
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/xvs.ssa" -o "$TMP_DIR/xvs_tmp" "$XDIR/app"
+  "${PION_QBE:-$ROOT_DIR/out/qbe}" --obj -o "$TMP_DIR/xvs.o" "$TMP_DIR/xvs.ssa"
+  "$CC_BIN" -fsanitize=address "$TMP_DIR/xvs.o" "$ASAN_RT" -lm -lpthread -o "$TMP_DIR/xvs_asan"
+  [ "$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/xvs_asan")" = "$XWANT" ] || { echo "FAIL: xvs asan mismatch" >&2; exit 1; }
+  XMODES="$XMODES/ASan+LSan"
+fi
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/xvs.wasm" "$XDIR/app"
+  [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/xvs.wasm")" = "$XWANT" ] || { echo "FAIL: xvs wasm32 mismatch" >&2; exit 1; }
+  XMODES="$XMODES/Wasm32"
+fi
+echo "p159 cross-pkg RC val struct sret ($XMODES): OK ($XWANT)"
