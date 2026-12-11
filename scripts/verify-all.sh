@@ -850,6 +850,8 @@ sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC2"
 # Package-level `[no_io]` / `[render_thread] enabled = true` zero-`World` gate (check/fmt/lint/test/run).
 # offload R: `#no_io` packages (run_e2e.sh:4-12); the one native run (:187) only shows the app builds and prints its value
 sh "$ROOT_DIR/tests/e2e/pkg_no_io/run_e2e.sh" "$PIONC2"
+# Track 48 Phase 1: reach-v1 sidecars and pionc test --write-reach / --affected-from / --explain.
+sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC2"
 # offload S: the Android TLS backend (std/tls/csrc/tls_android.c) through a host JDK's SSLEngine
 # (run_android_jvm_e2e.sh:1-14); the code under test is Android's, the host only supplies a JVM
 # (it picks the JNI header directory by OS, :61-65); per PR it runs on Linux with a JDK required

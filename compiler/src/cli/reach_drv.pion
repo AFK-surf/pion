@@ -1,0 +1,840 @@
+///| Driver integration helpers for Track 48 (`reach-v1`, `--write-reach`,
+///| `--affected-from`, `--explain`, `--allow-unverified-baseline`).
+
+///|
+struct DrvReachOpts {
+  write_path : String
+  affected_from : String
+  explain : Bool
+  allow_unverified : Bool
+}
+
+///|
+fn drv_reach_opts_none() -> DrvReachOpts {
+  DrvReachOpts::{
+    write_path: "",
+    affected_from: "",
+    explain: false,
+    allow_unverified: false,
+  }
+}
+
+///|
+fn drv_reach_active(opts : DrvReachOpts) -> Bool {
+  opts.write_path.length() > 0 || opts.affected_from.length() > 0
+}
+
+///|
+/// Per-package reachability metadata collected during `drv_prepare_ws_tests_loaded`,
+/// used after `drv_test_envs` and BEFORE `drv_exec_test_jobs` links test binaries.
+struct DrvReachPkgInfo {
+  pkg_name : String
+  stable_id : String
+  pkg_dir : String
+  has_tests : Bool
+  all_test_names : Array[String]
+  candidate_indices : Array[Int]
+  test_okey : String
+  test_reach_path : String
+  dep_sids : Array[String]
+  dep_lids : Array[String]
+  dep_cidxs : Array[Int]
+  dep_keys : Array[String]
+  dep_reach_paths : Array[String]
+  reach_err : String
+  has_opaque_native : Bool
+  opaque_exports_incomplete : Bool
+  env_fp_base : String
+  link_input_incomplete : Bool
+}
+
+///|
+fn drv_reach_pkg_info_empty(pkg_name : String, stable_id : String, pkg_dir : String) -> DrvReachPkgInfo {
+  DrvReachPkgInfo::{
+    pkg_name: pkg_name,
+    stable_id: stable_id,
+    pkg_dir: pkg_dir,
+    has_tests: false,
+    all_test_names: [],
+    candidate_indices: [],
+    test_okey: "",
+    test_reach_path: "",
+    dep_sids: [],
+    dep_lids: [],
+    dep_cidxs: [],
+    dep_keys: [],
+    dep_reach_paths: [],
+    reach_err: "",
+    has_opaque_native: false,
+    opaque_exports_incomplete: false,
+    env_fp_base: "",
+    link_input_incomplete: false,
+  }
+}
+
+///|
+/// Computes the longest common ancestor directory across multiple CLI roots so
+/// multi-root invocations (`pionc test dir1 dir2`) produce host-path-independent
+/// yet distinct `stable_id` values even when both roots declare the same package name.
+fn drv_reach_common_root_dir(world : World, roots : Array[String]) -> String {
+  if roots.length() == 0 {
+    return ""
+  }
+  let norms : Array[String] = []
+  let mut i = 0
+  while i < roots.length() {
+    norms.push(drv_normalize_path(drv_abs_path(world, roots[i])))
+    i = i + 1
+  }
+  let mut prefix = norms[0]
+  i = 1
+  while i < norms.length() {
+    let cur = norms[i]
+    let plen = prefix.length()
+    let clen = cur.length()
+    let lim = if plen < clen { plen } else { clen }
+    let mut k = 0
+    let mut last_sep = -1
+    while k < lim && str_code_at(prefix, k) == str_code_at(cur, k) {
+      if str_code_at(prefix, k) == 47 {
+        last_sep = k
+      }
+      k = k + 1
+    }
+    if k == plen && (k == clen || str_code_at(cur, k) == 47) {
+      // `prefix` is already an ancestor of `cur`.
+    } else if k == clen && str_code_at(prefix, k) == 47 {
+      prefix = cur
+    } else if last_sep > 0 {
+      prefix = slice_str(prefix, 0, last_sep)
+    } else if last_sep == 0 {
+      prefix = "/"
+    } else {
+      return ""
+    }
+    i = i + 1
+  }
+  prefix
+}
+
+///|
+/// Defensive deterministic disambiguation when two top-level packages in a
+/// multi-root invocation still map to the same `stable_id` (e.g. `.` and `./sub`
+/// sharing a declared name or roots on different drives).
+fn drv_reach_disambiguate_stable_ids(infos : Array[DrvReachPkgInfo]) -> Unit {
+  let counts : Map[String, Int] = Map::new()
+  let mut i = 0
+  while i < infos.length() {
+    let sid = infos[i].stable_id
+    let c = match counts.get(sid) {
+      Some(v) => v + 1
+      None => 1
+    }
+    counts.set(sid, c)
+    i = i + 1
+  }
+  let used : Map[String, Bool] = Map::new()
+  i = 0
+  while i < infos.length() {
+    let sid = infos[i].stable_id
+    let dup = match counts.get(sid) {
+      Some(c) => c > 1
+      None => false
+    }
+    if dup {
+      let mut cand = "#" + i.to_string() + ":" + sid
+      let mut salt = 0
+      while used.contains(cand) {
+        salt = salt + 1
+        cand = "#" + i.to_string() + "_" + salt.to_string() + ":" + sid
+      }
+      used.set(cand, true)
+      infos[i] = DrvReachPkgInfo::{ ..infos[i], stable_id: cand }
+    } else {
+      used.set(sid, true)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Collects every resolved `include_str` / `include_bytes` file path from
+/// `emb.digest` into `out_paths` for `--write-reach` / `--no-run -o` overwrite protection.
+fn drv_reach_collect_embed_inputs(
+  world : World,
+  pkg_dir : String,
+  emb : EmbedResolved,
+  out_paths : Array[String],
+) -> Unit {
+  if emb.digest.length() == 0 {
+    return
+  }
+  let root_canon = match drv_canon_out_path(world, pkg_dir) {
+    Ok(c) => drv_normalize_path(c)
+    Err(_) => drv_normalize_path(drv_abs_path(world, pkg_dir))
+  }
+  let lines = drv_split_char(emb.digest, 10)
+  let mut i = 0
+  while i < lines.length() {
+    let line = lines[i]
+    if drv_starts_with(line, "f\t") {
+      let parts = drv_split_char(line, 9)
+      if parts.length() >= 3 {
+        match embed_hex_decode(parts[2]) {
+          Some(rel) =>
+            if rel.length() > 0 {
+              if drv_is_host_abs_path(rel) {
+                out_paths.push(rel)
+              } else {
+                out_paths.push(drv_join_path(root_canon, rel))
+                if pkg_dir != root_canon {
+                  out_paths.push(drv_join_path(pkg_dir, rel))
+                }
+              }
+            }
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Host-path-independent stable package identity: relative path inside workspace
+/// root when nested under it, otherwise `node.declared_name`.
+fn drv_reach_stable_pkg_id(
+  world : World,
+  ws_root : String,
+  node : PkgNodeInput,
+) -> String {
+  if ws_root.length() == 0 {
+    return node.declared_name
+  }
+  let root_norm = drv_normalize_path(drv_abs_path(world, ws_root))
+  let dir_norm = drv_normalize_path(drv_abs_path(world, node.dir))
+  if dir_norm == root_norm {
+    return node.declared_name
+  }
+  let pfx = if drv_ends_with(root_norm, "/") { root_norm } else { root_norm + "/" }
+  if drv_starts_with(dir_norm, pfx) {
+    let rel = slice_str(dir_norm, pfx.length(), dir_norm.length())
+    if rel.length() > 0 {
+      return rel
+    }
+  }
+  node.declared_name
+}
+
+///|
+/// Scans `ssa` in one pass and writes a verified `reach-v1` sidecar atomically.
+fn drv_reach_write_unit_sidecar(
+  world : World,
+  reach_path : String,
+  ssa : String,
+  obj_key : String,
+  exported_c_syms : Array[String],
+) -> Bool {
+  let unit = reach_scan_ssa(ssa, obj_key, exported_c_syms=exported_c_syms, fast_hash_str=Some(drv_sha256_str))
+  let encoded = reach_encode_unit(unit, hash_str=drv_sha256_str)
+  drv_write_cas_text_atomic(world, reach_path, encoded)
+}
+
+///|
+/// Overwrite protection for `--write-reach <path>` (P0):
+/// refuses overlap with any protected source/manifest/toolchain input, with
+/// `--no-run -o <out>`, or with any path inside the active CAS directory.
+fn drv_reach_check_write_path(
+  world : World,
+  write_path : String,
+  active_target : String,
+  out_bin_arg : String,
+  cache_dir : String,
+  protected_inputs : Array[String],
+  inputs_incomplete : Bool,
+) -> Result[Unit, String] {
+  if write_path.length() == 0 {
+    return Ok(())
+  }
+  let last_ch = str_code_at(write_path, write_path.length() - 1)
+  if drv_is_path_sep(last_ch) || fs_is_dir(world, write_path) {
+    return Err("--write-reach path `" + write_path + "` is a directory")
+  }
+  match drv_check_test_norun_out_overlap(world, write_path, active_target, protected_inputs, inputs_incomplete) {
+    Err(e) => return Err("--write-reach " + e)
+    Ok(_) => ()
+  }
+  let wr_canon = match drv_canon_out_path(world, write_path) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if out_bin_arg.length() > 0 {
+    let out_dst = drv_linked_exe_path(active_target, out_bin_arg)
+    match drv_canon_out_path(world, out_bin_arg) {
+      Ok(oc) =>
+        if drv_canon_path_eq(wr_canon, oc) {
+          return Err("--write-reach path `" + write_path + "` overlaps --output `" + out_bin_arg + "`")
+        }
+      Err(_) => ()
+    }
+    match drv_canon_out_path(world, out_dst) {
+      Ok(oc) =>
+        if drv_canon_path_eq(wr_canon, oc) {
+          return Err("--write-reach path `" + write_path + "` overlaps --output `" + out_bin_arg + "`")
+        }
+      Err(_) => ()
+    }
+  }
+  if cache_dir.length() > 0 {
+    match drv_canon_out_path(world, cache_dir) {
+      Ok(cc) => {
+        let wr_n = drv_normalize_path(wr_canon)
+        let cc_n = drv_normalize_path(cc)
+        let cc_pfx = if drv_ends_with(cc_n, "/") { cc_n } else { cc_n + "/" }
+        if drv_canon_path_eq(wr_n, cc_n) ||
+          (wr_n.length() >= cc_pfx.length() &&
+            drv_canon_path_eq(slice_str(wr_n, 0, cc_pfx.length()), cc_pfx)) {
+          return Err("--write-reach path `" + write_path + "` must not point inside active CAS directory `" + cache_dir + "`")
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Writes `content` to `path` atomically. When `no_clobber` is true (e.g.
+/// `inputs_incomplete` is active), publishes via `drv_publish_tmp_excl` so a
+/// file created concurrently during the test run can never be overwritten.
+fn drv_write_text_atomic_ex(
+  world : World,
+  path : String,
+  content : String,
+  no_clobber : Bool,
+) -> Result[Unit, String] {
+  if !no_clobber {
+    if drv_write_text_atomic(world, path, content) {
+      return Ok(())
+    }
+    return Err("failed to write reach snapshot: " + path)
+  }
+  let tmp = drv_tmp_path(path, drv_tmp_tag(world, path + "|" + c_cli_next_seq().to_string()))
+  match fs_write(world, tmp, content) {
+    Err(_) => {
+      let _ = fs_remove(world, tmp)
+      return Err("failed to write reach snapshot: " + path)
+    }
+    Ok(_) => ()
+  }
+  match drv_publish_tmp_excl(world, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => Err("--write-reach " + e)
+  }
+}
+
+///|
+/// Fail-closed completeness check for external native/link inputs in `env_fp`.
+/// Directly reuses `drv_bin_cache_eligible` (rejecting any `[link].objects`,
+/// non-system/path `libs`, `search_paths`, non-whitelisted `flags`, or unsafe
+/// link environment variables) and additionally rejects `-all_load`.
+fn drv_reach_link_inputs_incomplete(
+  world : World,
+  qbe_target : String,
+  opts : DrvLinkOpts,
+) -> Bool {
+  if !drv_bin_cache_eligible(world, qbe_target, opts) {
+    return true
+  }
+  let mut i = 0
+  while i < opts.flags.length() {
+    if opts.flags[i] == "-all_load" {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn drv_reach_has_opaque_native(
+  cstubs : Array[String],
+  opts : DrvLinkOpts,
+) -> Bool {
+  cstubs.length() > 0 ||
+  opts.objects.length() > 0 ||
+  opts.libs.length() > 0 ||
+  opts.frameworks.length() > 0 ||
+  opts.flags.length() > 0 ||
+  opts.search_paths.length() > 0
+}
+
+///|
+/// Computes the base `env_fp` digest (everything except `[test] build_bin` binaries)
+/// with length-prefixed fields and strict dependency boundary (deps: `link_*` only;
+/// target package: `link_* + link_test_*`).
+fn drv_reach_compute_env_fp_base(
+  world : World,
+  cache_dir : String,
+  host_fp : String,
+  qbe_target : String,
+  release : Bool,
+  defines : Map[String, String],
+  cli_libs : Array[String],
+  cstub_objs : Array[String],
+  cstub_keys : Array[String],
+  rc_objs : Array[String],
+  link_opts : DrvLinkOpts,
+  file_hash_memo : Map[String, String],
+  link_cc_ver_cache : Map[String, String],
+) -> (String, Bool) {
+  let mut incomplete = drv_reach_link_inputs_incomplete(world, qbe_target, link_opts)
+  let h = reach_sha256_new()
+  reach_sha256_update_lp(h, "env-base-v1")
+  reach_sha256_update_lp(h, host_fp)
+  reach_sha256_update_lp(h, qbe_target)
+  reach_sha256_update_lp(h, if release { "1" } else { "0" })
+
+  // Sorted -D defines.
+  let dkeys = defines.keys()
+  drv_sort_strings_in_place(dkeys)
+  reach_sha256_update_u32(h, dkeys.length())
+  let mut i = 0
+  while i < dkeys.length() {
+    let dk = dkeys[i]
+    reach_sha256_update_lp(h, dk)
+    match defines.get(dk) {
+      Some(v) => reach_sha256_update_lp(h, v)
+      None => reach_sha256_update_lp(h, "")
+    }
+    i = i + 1
+  }
+
+  // CLI -l libs (order preserved).
+  reach_sha256_update_u32(h, cli_libs.length())
+  i = 0
+  while i < cli_libs.length() {
+    reach_sha256_update_lp(h, cli_libs[i])
+    i = i + 1
+  }
+
+  // C stub objects (deps + self + self test): hash key + actual object content SHA-256.
+  reach_sha256_update_u32(h, cstub_objs.length())
+  i = 0
+  while i < cstub_objs.length() {
+    let ck = if i < cstub_keys.length() { cstub_keys[i] } else { "" }
+    reach_sha256_update_lp(h, ck)
+    match drv_sha256_file(cstub_objs[i], file_hash_memo) {
+      Some(sha) => reach_sha256_update_lp(h, sha)
+      None => {
+        incomplete = true
+        reach_sha256_update_lp(h, "")
+      }
+    }
+    i = i + 1
+  }
+
+  // Windows .rc/.res objects (deps + self + self test): actual content SHA-256.
+  reach_sha256_update_u32(h, rc_objs.length())
+  i = 0
+  while i < rc_objs.length() {
+    match drv_sha256_file(rc_objs[i], file_hash_memo) {
+      Some(sha) => reach_sha256_update_lp(h, sha)
+      None => {
+        incomplete = true
+        reach_sha256_update_lp(h, "")
+      }
+    }
+    i = i + 1
+  }
+
+  // Link libraries (order preserved; non-system/path libs already mark `incomplete`).
+  reach_sha256_update_u32(h, link_opts.libs.length())
+  i = 0
+  while i < link_opts.libs.length() {
+    reach_sha256_update_lp(h, link_opts.libs[i])
+    i = i + 1
+  }
+
+  // Existing authoritative link options key + effective link context key.
+  reach_sha256_update_lp(h, drv_link_opts_key_memo(world, link_opts, file_hash_memo))
+  reach_sha256_update_lp(
+    h,
+    drv_effective_link_context_key(
+      world,
+      cache_dir,
+      qbe_target,
+      "",
+      link_opts,
+      link_cc_ver_cache,
+    ),
+  )
+  (reach_sha256_finish(h), incomplete)
+}
+
+///|
+/// Finalizes `env_fp` by folding in all `[test] build_bin = true` executables
+/// sorted by `env_name` (`(env_name, sha256(abs_bin))`).
+fn drv_reach_finalize_env_fp(
+  env_fp_base : String,
+  base_incomplete : Bool,
+  test_bins : Array[(String, String, String, String)],
+  file_hash_memo : Map[String, String],
+) -> (String, String) {
+  if base_incomplete {
+    return ("", "link_input_incomplete")
+  }
+  let h = reach_sha256_new()
+  reach_sha256_update_lp(h, "env-v1")
+  reach_sha256_update_lp(h, env_fp_base)
+
+  let env_names : Array[String] = []
+  let env_to_bin : Map[String, String] = Map::new()
+  let mut i = 0
+  while i < test_bins.length() {
+    let en = test_bins[i].1
+    env_names.push(en)
+    env_to_bin.set(en, test_bins[i].2)
+    i = i + 1
+  }
+  drv_sort_strings_in_place(env_names)
+  reach_sha256_update_u32(h, env_names.length())
+  i = 0
+  while i < env_names.length() {
+    let en = env_names[i]
+    reach_sha256_update_lp(h, en)
+    match env_to_bin.get(en) {
+      Some(abs_bin) =>
+        match drv_sha256_file(abs_bin, file_hash_memo) {
+          Some(sha) => reach_sha256_update_lp(h, sha)
+          None => return ("", "link_input_incomplete")
+        }
+      None => return ("", "link_input_incomplete")
+    }
+    i = i + 1
+  }
+  (reach_sha256_finish(h), "")
+}
+
+///|
+/// Re-emits SSA ONLY (zero QBE calls) for a warm-cached dependency package whose
+/// `.o` hit in CAS but one or more `.reach` sidecars were missing (`reach_missing`).
+fn drv_reach_rebuild_pkg_no_qbe(
+  world : World,
+  cache_dir : String,
+  nodes : Array[PkgNodeInput],
+  order : Array[Int],
+  trans : DrvTrans,
+  stub_paths : Array[String],
+  pkg_idx : Int,
+  pkg_key : String,
+  chunk_keys : Array[String],
+  embed_res : EmbedResolved,
+  qbe_target : String,
+  release : Bool,
+  j2_mask : Int,
+  chunk_fp : String,
+  pin : DrvCasPinSession,
+  trace : Bool,
+) -> Result[Unit, String] {
+  let node = nodes[order[pkg_idx]]
+  if trace {
+    io_eprintln(
+      world,
+      "[cas] pkg=" + node.declared_name + " REBUILD_REACH reason=reach_missing key=" + drv_prefix16(pkg_key),
+    )
+  }
+  let loaded : Array[Option[ImportedPkg]] = []
+  let mut i = 0
+  while i < order.length() {
+    loaded.push(None)
+    i = i + 1
+  }
+  let imports = drv_ensure_ws_imports(
+    world,
+    nodes,
+    order,
+    trans.topo,
+    stub_paths,
+    loaded,
+    pkg_idx,
+  )
+  let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_res), fn() {
+    check_source_files_with_imports_mapped(
+      node.name,
+      node.paths,
+      node.sources,
+      imports,
+      node.dep_aliases,
+      node.deps,
+      true,
+      false,
+    )
+  })
+  if cr.diagnostics.length() > 0 {
+    return Err("reach_unavailable")
+  }
+  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
+  let res = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg,
+    cr.tc,
+    release,
+    false,
+    trans.topo_names[pkg_idx],
+    false,
+    qbe_target,
+    "main",
+    false,
+    j2_mask,
+    false,
+    embed=embed_res.table,
+  )
+  let final_ssa = if release {
+    inline_pion_native_rc_ssa_opts(res.ssa, j2_mask)
+  } else {
+    cleanup_native_rc_ssa_opts(res.ssa, j2_mask)
+  }
+  let rec_keys : Array[String] = []
+  let rec_sizes : Array[Int64] = []
+  if chunk_keys.length() > 1 {
+    let plan = drv_ssa_chunk_plan(final_ssa)
+    if plan.n_chunks != chunk_keys.length() {
+      return Err("reach_mismatch")
+    }
+    let prefix = drv_chunk_prefix(node.name, 0)
+    let mut ci = 0
+    while ci < plan.n_chunks {
+      let ctext = drv_ssa_chunk_text(final_ssa, plan, ci, prefix)
+      let ckey = drv_chunk_key(chunk_fp, ctext)
+      if ckey != chunk_keys[ci] {
+        return Err("reach_mismatch")
+      }
+      let rpath = cache_dir + "/ssa/" + ckey + ".reach"
+      if !drv_is_nonempty_regular_file(world, rpath) {
+        if !drv_reach_write_unit_sidecar(world, rpath, ctext, ckey, cr.tc.exported_c_sym_names) {
+          return Err("reach_unavailable")
+        }
+        drv_cas_pin_add(pin, ckey)
+        rec_keys.push(ckey)
+        rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ckey))
+      }
+      ci = ci + 1
+    }
+  } else {
+    let rpath = cache_dir + "/ssa/" + pkg_key + ".reach"
+    if !drv_reach_write_unit_sidecar(world, rpath, final_ssa, pkg_key, cr.tc.exported_c_sym_names) {
+      return Err("reach_unavailable")
+    }
+    drv_cas_pin_add(pin, pkg_key)
+    rec_keys.push(pkg_key)
+    rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, pkg_key))
+  }
+  if pin.lock_handle >= 0L && rec_keys.length() > 0 {
+    let _ = drv_cas_pin_flush(world, pin)
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec_keys, rec_sizes, pin)
+  }
+  Ok(())
+}
+
+///|
+/// Re-emits test SSA ONLY (zero QBE calls) on a `testmeta` HIT whose
+/// `testbin/<okey>.o` is cached but `testbin/<okey>.reach` is missing (`reach_missing`).
+fn drv_reach_rebuild_test_no_qbe(
+  world : World,
+  cache_dir : String,
+  tb_dir : String,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  trans : DrvTrans,
+  stub_paths : Array[String],
+  tk : Int,
+  clos : Array[Int],
+  node : PkgNodeInput,
+  tpaths : Array[String],
+  tsources : Array[String],
+  embed_res : EmbedResolved,
+  expected_okey : String,
+  compiler_fp : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  release : Bool,
+  nat_j2_mask : Int,
+  pin : DrvCasPinSession,
+  trace : Bool,
+) -> Result[Unit, String] {
+  if trace {
+    io_eprintln(
+      world,
+      "[cas] testmeta=" + node.declared_name + " REBUILD_REACH reason=reach_missing okey=" + drv_prefix16(expected_okey),
+    )
+  }
+  let loaded : Array[Option[ImportedPkg]] = []
+  let mut i = 0
+  while i < topo_order.length() {
+    loaded.push(None)
+    i = i + 1
+  }
+  let imports = drv_ensure_ws_imports(
+    world,
+    nodes,
+    topo_order,
+    drv_trans_with_closure(trans.topo, tk, clos),
+    stub_paths,
+    loaded,
+    tk,
+  )
+  let tview = drv_node_test_view(node)
+  let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_res), fn() {
+    check_source_files_with_imports_mapped(
+      node.name,
+      tpaths,
+      tsources,
+      imports,
+      tview.dep_aliases,
+      tview.deps,
+      true,
+      false,
+    )
+  })
+  if cr.diagnostics.length() > 0 {
+    return Err("reach_unavailable")
+  }
+  cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
+  let test_res = emit_qbe_test_package_target_release_opts(
+    cr.pkg,
+    cr.tc,
+    drv_topo_names_of(nodes, topo_order, clos),
+    qbe_target,
+    release,
+    nat_j2_mask,
+    embed=embed_res.table,
+  )
+  let cleaned_ssa = if release {
+    inline_pion_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
+  } else {
+    cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
+  }
+  let rebuilt_okey = sha256_hex(
+    compiler_fp +
+    "|testobj_v3|" +
+    qbe_target +
+    "|" +
+    qbe_macos_ver +
+    (if release { "|rel|" } else { "|" }) +
+    drv_sha256_str(cleaned_ssa),
+  )
+  if rebuilt_okey != expected_okey {
+    return Err("reach_mismatch")
+  }
+  let rpath = tb_dir + "/" + expected_okey + ".reach"
+  if !drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, expected_okey, cr.tc.exported_c_sym_names) {
+    return Err("reach_unavailable")
+  }
+  if pin.lock_handle >= 0L {
+    let rkey = "testbin:" + expected_okey + ".reach"
+    drv_cas_pin_add(pin, rkey)
+    let _ = drv_cas_pin_flush(world, pin)
+    let rsz = fs_size(world, rpath)
+    drv_cas_record_batch_and_evict_pinned(
+      world,
+      cache_dir,
+      [rkey],
+      [if rsz > 0L { rsz } else { 0L }],
+      pin,
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Decodes all bound `.reach` sidecars for one tested package (reusing
+/// `unit_cache` across packages in the same workspace run) and computes its
+/// per-test fingerprints (`reach_compute_pkg_fingerprints`).
+fn drv_reach_eval_pkg_fingerprints(
+  world : World,
+  info : DrvReachPkgInfo,
+  unit_cache : Map[String, Result[ReachUnit, String]],
+) -> Result[ReachPkgFingerprints, String] {
+  if !info.has_tests {
+    return Ok(ReachPkgFingerprints::{
+      test_names: [],
+      test_fps: [],
+      init_order_fp: "",
+      opaque_exports_fp: "",
+    })
+  }
+  if info.reach_err.length() > 0 {
+    return Err(info.reach_err)
+  }
+  let units : Array[ReachBoundUnit] = []
+  let mut i = 0
+  while i < info.dep_reach_paths.length() {
+    let rp = info.dep_reach_paths[i]
+    let dk = info.dep_keys[i]
+    let ck = rp + "|" + dk
+    let u_res = match unit_cache.get(ck) {
+      Some(cached) => cached
+      None => {
+        let computed = match fs_read(world, rp) {
+          Ok(s) => reach_decode_unit(s, dk, hash_str=drv_sha256_str)
+          Err(_) => Err("reach_unavailable")
+        }
+        unit_cache.set(ck, computed)
+        computed
+      }
+    }
+    let u = match u_res {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    units.push(ReachBoundUnit::{
+      stable_pkg_id: info.dep_sids[i],
+      logical_unit_id: info.dep_lids[i],
+      chunk_idx: info.dep_cidxs[i],
+      unit: u,
+    })
+    i = i + 1
+  }
+  let tck = info.test_reach_path + "|" + info.test_okey
+  let tu_res = match unit_cache.get(tck) {
+    Some(cached) => cached
+    None => {
+      let computed = match fs_read(world, info.test_reach_path) {
+        Ok(s) => reach_decode_unit(s, info.test_okey, hash_str=drv_sha256_str)
+        Err(_) => Err("reach_unavailable")
+      }
+      unit_cache.set(tck, computed)
+      computed
+    }
+  }
+  let tu = match tu_res {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let test_unit_idx = units.length()
+  units.push(ReachBoundUnit::{
+    stable_pkg_id: info.stable_id,
+    logical_unit_id: "testobj",
+    chunk_idx: 0,
+    unit: tu,
+  })
+  reach_compute_pkg_fingerprints(
+    units,
+    test_unit_idx,
+    info.all_test_names,
+    info.has_opaque_native,
+    [],
+    info.opaque_exports_incomplete,
+  )
+}
+
+///|
+/// Appends `"selection":<sel_json>` to a `pionc test --json` object (unchanged when empty).
+fn drv_json_with_selection(json : String, sel_json : String) -> String {
+  if sel_json.length() == 0 || !drv_ends_with(json, "}") {
+    return json
+  }
+  slice_str(json, 0, json.length() - 1) + ",\"selection\":" + sel_json + "}"
+}
