@@ -498,7 +498,9 @@ sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"  # sha
 PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
 PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
-PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 0
+# Only what depends on this host (scripts/test-setup-pion-ci.sh host_sections: the unzip shim on its shell and
+# filesystem, a real pionc's cache contract); the logic sections run on Linux (test-linux.sh, CI lint step).
+PION_SETUP_TEST_ONLY=host PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 0
 # pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
 sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC2"  # shard 1
 # E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).

@@ -8,6 +8,7 @@
 #        PION_SETUP_TEST_ONLY=toolchain sh scripts/test-setup-pion-ci.sh   # only the per-commit toolchain section
 #        PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh   # all but that section
 #        PION_SETUP_TEST_ONLY=toolchain-windows sh scripts/test-setup-pion-ci.sh   # its Windows-only cases (test-windows.sh)
+#        PION_SETUP_TEST_ONLY=host sh scripts/test-setup-pion-ci.sh   # only what depends on the host (verify-all.sh on macOS)
 #        PION_SETUP_TEST_DEADLINE_S=<s>: exit 1 with what failed or never finished past <s> seconds
 # In GitHub Actions the toolchain section (PION_SETUP_TEST_ONLY=toolchain / toolchain-windows)
 # runs only when a file in TOOLCHAIN_INPUTS changed since the base (pull request: its base
@@ -70,10 +71,14 @@ def parallel(*fns, timeout=600, width=None):
 
     def run(i, fn):
         with gate:
+            t0 = time.time()
             try:
                 results[i] = fn()
             except BaseException:
                 check(f"{getattr(fn, '__name__', 'worker')}.crashed", False, traceback.format_exc()[-1500:])
+            finally:
+                with CHECK_LOCK:
+                    CASE_TIMES.append((time.time() - t0, getattr(fn, "__name__", "worker")))
 
     ts = [threading.Thread(target=run, args=(i, fn), name=getattr(fn, "__name__", "worker"), daemon=True) for i, fn in enumerate(fns)]
     for t in ts:
@@ -84,6 +89,11 @@ def parallel(*fns, timeout=600, width=None):
         if t.is_alive():
             check(f"{t.name}.hung", False, f"still running after {timeout}s")
     return results
+
+
+# (seconds, name) of every worker parallel() ran: the toolchain section prints the slowest
+# ([CASE_TIME]), so the cost of each case on a CI runner is in its log.
+CASE_TIMES = []
 
 
 def check(name, cond, detail=""):
@@ -1066,15 +1076,18 @@ def gate_tests(tmp):
     g("mv", "scripts/ci-toolchain.py", "scripts/moved.py")
     g("commit", "-q", "-m", "c4"); c4 = g("rev-parse", "HEAD")
     # c5: a new file under an input directory whose name git would quote or a line split would cut.
+    # c6 comes after c5 (below): only docs/ci-template.md changes.
     odd = ".github/actions/setup-pion/odd na\u00efve\nname.txt" if not WIN else ".github/actions/setup-pion/odd na\u00efve name.txt"
     write(os.path.join(repo, *odd.split("/")), b"x")
     g("add", "-A"); g("commit", "-q", "-m", "c5"); c5 = g("rev-parse", "HEAD")
+    write(os.path.join(repo, "docs", "ci-template.md"), b"budget")
+    g("add", "-A"); g("commit", "-q", "-m", "c6"); c6 = g("rev-parse", "HEAD")
 
-    def gate(head, ev, payload):
+    def gate(head, ev, payload, windows=False):
         g("checkout", "-q", "--detach", head)
         pp = os.path.join(tmp, "event.json")
         write(pp, json.dumps(payload).encode())
-        return toolchain_gate(repo, {"GITHUB_EVENT_NAME": ev, "GITHUB_EVENT_PATH": pp})
+        return toolchain_gate(repo, {"GITHUB_EVENT_NAME": ev, "GITHUB_EVENT_PATH": pp}, windows)
 
     for label, (head, ev, payload, want) in {
         "push_unrelated": (c2, "push", {"before": c1}, False),
@@ -1093,6 +1106,12 @@ def gate_tests(tmp):
         check(f"tc.gate.{label}", run is want, why)
     run, why = toolchain_gate(repo, {})
     check("tc.gate.outside_actions", run is True, why)
+    # A docs-only change runs the full section (Linux) but not the Windows subset; a change to
+    # an input of both still runs the subset.
+    full, wsub, wrel = gate(c6, "pull_request", {"pull_request": {"base": {"sha": c5}}}), \
+        gate(c6, "pull_request", {"pull_request": {"base": {"sha": c5}}}, windows=True), \
+        gate(c3, "push", {"before": c2}, windows=True)
+    check("tc.gate.docs_only_linux_not_windows", full[0] is True and wsub[0] is False and wrel[0] is True, (full, wsub, wrel))
     # The gate's own time is not counted in PION_SETUP_TEST_DEADLINE_S: a 3 s gate under a 1.5 s
     # deadline that decides "skip" exits 0 (counted, the deadline would fire in the middle of it).
     if subprocess.run([git, "-C", REPO, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode == 0:
@@ -2609,6 +2628,13 @@ TOOLCHAIN_INPUTS = (
     "scripts/test-setup-pion-ci.sh",
     "docs/ci-template.md",          # the time budget it quotes is checked against the constants
 )
+# Inputs of the full section only, not of its Windows subset (PION_SETUP_TEST_ONLY=
+# toolchain-windows, test-windows.sh), each with why: a change to only these runs the section
+# in the Linux lint step and leaves the Windows subset skipped.
+TOOLCHAIN_WINDOWS_SKIPS = {
+    "docs/ci-template.md": "read only by tc.budget.docs_quote_the_constants (publisher_run_tests), "
+                           "which the Windows subset returns before; the constants it quotes are platform-neutral",
+}
 # Repository files the toolchain code names that cannot change what the toolchain section tests
 # (each with why). Everything else it names must be in TOOLCHAIN_INPUTS (toolchain_inputs_complete).
 _CALLER = "a caller, named only in comments and usage text; the section never reads it, and running the section cannot catch a caller that stops calling it"
@@ -2629,7 +2655,10 @@ TOOLCHAIN_CODE = (
 REPO = os.path.dirname(os.path.dirname(PUBLISHER))
 
 
-def toolchain_relevant(path):
+def toolchain_relevant(path, windows=False):
+    """Whether a change to `path` runs the section (`windows`: its Windows subset)."""
+    if windows and path in TOOLCHAIN_WINDOWS_SKIPS:
+        return False
     return any(path.startswith(x) if x.endswith("/") else path == x for x in TOOLCHAIN_INPUTS)
 
 
@@ -2654,7 +2683,7 @@ def toolchain_inputs_complete():
     return missing
 
 
-def toolchain_gate(repo=None, env=None):
+def toolchain_gate(repo=None, env=None, windows=False):
     """(run, why): in GitHub Actions, whether a TOOLCHAIN_INPUT changed since the base (pull
     request: its base commit; merge queue: merge_group.base_sha; push: `before`); outside it, or
     whenever the base or the diff cannot be had (each git call is cut at 8 s), run.
@@ -2708,7 +2737,7 @@ def toolchain_gate(repo=None, env=None):
         return True, f"cannot diff against {base[:12]} ({e})"
     if r.returncode != 0:
         return True, f"cannot diff against {base[:12]}: {os.fsdecode(r.stderr).strip()[:200]}"
-    hit = [n for n in (os.fsdecode(x) for x in r.stdout.split(b"\0") if x) if toolchain_relevant(n)]
+    hit = [n for n in (os.fsdecode(x) for x in r.stdout.split(b"\0") if x) if toolchain_relevant(n, windows)]
     if hit:
         return True, f"{len(hit)} toolchain-related change(s) since {base[:12]}: {', '.join(hit[:5])}"
     return False, f"no toolchain-related change since {base[:12]}"
@@ -2716,8 +2745,8 @@ def toolchain_gate(repo=None, env=None):
 
 # PION_SETUP_TEST_ONLY=toolchain: only the per-commit toolchain section (what the Windows CI job runs).
 ONLY = os.environ.get("PION_SETUP_TEST_ONLY", "")
-if ONLY not in ("", "toolchain", "toolchain-windows"):
-    print(f"error: PION_SETUP_TEST_ONLY must be empty, toolchain or toolchain-windows, got {ONLY!r}", file=sys.stderr)
+if ONLY not in ("", "toolchain", "toolchain-windows", "host"):
+    print(f"error: PION_SETUP_TEST_ONLY must be empty, toolchain, toolchain-windows or host, got {ONLY!r}", file=sys.stderr)
     sys.exit(2)
 WIN_SUBSET = ONLY == "toolchain-windows"
 _deadline = os.environ.get("PION_SETUP_TEST_DEADLINE_S", "")
@@ -2748,7 +2777,8 @@ if ONLY in ("toolchain", "toolchain-windows"):
     t_start = time.time()
     gap = toolchain_inputs_complete()
     check("tc.inputs_complete", gap == [], "not in TOOLCHAIN_INPUTS (add them, or to TOOLCHAIN_NOT_INPUTS with why): " + "; ".join(gap))
-    run, why = toolchain_gate()
+    check("tc.windows_skips_are_inputs", all(toolchain_relevant(x) for x in TOOLCHAIN_WINDOWS_SKIPS), sorted(TOOLCHAIN_WINDOWS_SKIPS))
+    run, why = toolchain_gate(windows=WIN_SUBSET)
     if not run:
         print(f"skipped: {why} (toolchain section, PION_SETUP_TEST_ONLY={ONLY})")
         finish()
@@ -2757,19 +2787,13 @@ if ONLY in ("toolchain", "toolchain-windows"):
     with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         toolchain_tests(tmp)
     print(f"[TIME] toolchain section: {time.time() - t_start:.1f}s ({', '.join(GROUP_TIMES)})")
+    for sec, name in sorted(CASE_TIMES, reverse=True)[:12]:
+        print(f"[CASE_TIME] {name}: {sec:.1f}s")
     finish()
 
-start_deadline()
-with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
-    ws = os.path.join(tmp, "ws")
-    write(os.path.join(ws, "pion.lock"), b"lock-v1\n")
-    write(os.path.join(ws, "pkgs", "a", "pion.lock"), b"lock-a\n")
-    old_pionc = mock_pionc(os.path.join(tmp, "tc", "bin"))
-    rt = os.path.join(tmp, "tc", "lib", "libpionrt.a")
-    write(rt, b"rt-v1")
-    empty_path = os.path.join(tmp, "empty-path")
-    os.makedirs(empty_path)
-
+def logic_sections(tmp, ws, old_pionc, rt, empty_path):
+    """Sections 1-12: the restore / save logic against mock compilers (pure Python and
+    environment-simulated runners: the same on every host, so CI runs them on Linux only)."""
     # 1. Built-in fallback keys (old pionc without `cache key`), decoupled PION_GIT_CACHE_DIR
     r1 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"}, PION_CACHE_DIR=os.path.join(tmp, "custom-cas"))
     check("fallback.rc", r1.proc.returncode == 0, r1.log)
@@ -3031,6 +3055,10 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         s12c.log,
     )
 
+
+def shim_section(tmp, ws, old_pionc, empty_path):
+    """Section 13: the unzip shim `restore` installs on Windows runners only, run through cmd.exe
+    there (elsewhere its POSIX twin): PION_SETUP_TEST_ONLY=host runs it on Windows alone."""
     # 13. Windows unzip shim
     r13 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none", "win-unzip-shim": "true"}, RUNNER_OS="Windows", PATH=empty_path)
     check("shim.rc", r13.proc.returncode == 0, r13.log)
@@ -3108,6 +3136,10 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         check("unzip.symlinked_dir_escape_rejected", us.returncode == 3 and not os.path.exists(os.path.join(tmp, "pwned.txt")), (us.returncode, us.stderr))
     shutil.rmtree(zdir, ignore_errors=True)
 
+
+
+def real_pionc_section(tmp):
+    """Section 14: the contract of a real pionc built for this host (PION_TEST_REAL_PIONC)."""
     # 14. Contract check against a real pionc (`pionc cache key` / `pionc cache pack-ci`, SPEC.md)
     if REAL_PIONC:
         real = os.path.abspath(REAL_PIONC)
@@ -3138,6 +3170,34 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         check("real.keeps_ssa", os.path.isfile(os.path.join(rcas, "ssa", "unit.ssa")), "ssa/unit.ssa removed")
         check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.1796000000000_0123456789ab")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
         check("real.drops_bare_mirrors", not os.path.lexists(os.path.join(rgit, "repos-v2", bare)), rs.log)
+
+
+start_deadline()
+with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
+    ws = os.path.join(tmp, "ws")
+    write(os.path.join(ws, "pion.lock"), b"lock-v1\n")
+    write(os.path.join(ws, "pkgs", "a", "pion.lock"), b"lock-a\n")
+    old_pionc = mock_pionc(os.path.join(tmp, "tc", "bin"))
+    rt = os.path.join(tmp, "tc", "lib", "libpionrt.a")
+    write(rt, b"rt-v1")
+    empty_path = os.path.join(tmp, "empty-path")
+    os.makedirs(empty_path)
+
+    # PION_SETUP_TEST_ONLY=host (verify-all.sh on macOS): only what depends on the host: a real
+    # pionc built for it, and on Windows the unzip shim its runners install. Sections 1-12 are
+    # environment-simulated logic: Linux runs them; Windows still runs them all
+    # (test-windows.sh), since they execute on its Python and filesystem.
+    if ONLY == "host":
+        if WIN:
+            shim_section(tmp, ws, old_pionc, empty_path)
+        real_pionc_section(tmp)
+        finish()
+    t_logic = time.time()
+    logic_sections(tmp, ws, old_pionc, rt, empty_path)
+    t_host = time.time()
+    shim_section(tmp, ws, old_pionc, empty_path)
+    real_pionc_section(tmp)
+    print(f"[TIME] logic sections 1-12: {t_host - t_logic:.1f}s, host sections 13-14: {time.time() - t_host:.1f}s")
 
     # 15. Per-commit prebuilt toolchains: publish, fetch, status (pure Python, no real pionc: the
     # E2E runs with PION_TEST_REAL_PIONC skip it; the lint step and the Windows E2E run it)
