@@ -27,9 +27,9 @@ export async function initAtWork({ getLang, langHooks, still }) {
       intro: "I'll wrap the upload call in a retry loop with backoff, then check and test it.",
       explored: ['Explored', '3 files'], edited: 'Edited', editing: 'Editing', ran: 'Ran', running: 'Running', thought: 'Thought', thinking: 'Thinking',
       mistake: n => ['1 mistake', n], errNoFix: n => ['1 error', n, 'no fix offered'],
-      tailMistake: '1 mistake', tailNoErr: 'no errors', tailNoFix: 'no fix offered', tailPassed: 'passed',
-      tailReused: 'packages reused from the shared cache', tailReusedShort: 'reused from the cache',
-      fixedBy: 'Fixed by the compiler', offeredBy: 'Fix offered by the compiler',
+      tailMistake: '1 mistake', tailNoErr: 'no errors', tailNoFix: 'no fix', tailPassed: 'passed',
+      tailReused: 'Cache hit',
+      fixedBy: 'Auto-fixed', offeredBy: 'Fix offered',
       notCaught: n => ['not caught', n, 'ships as written'],
       sumOk: 'Done. Uploads now retry with backoff, and the tests pass.',
       b_caughtFixed: k => `${k} mistakes caught by the compiler and fixed before anything ran`,
@@ -42,7 +42,7 @@ export async function initAtWork({ getLang, langHooks, still }) {
       r_caught: ['caught', ''], r_fixed: ms => ['fixed', `${ms} ms`], r_offered: ms => ['fix offered', `${ms} ms`], r_nofix: ['no fix', 'retrying'], r_retried: ['no fix', 'retried'], r_found: ['not caught', ''],
       build: 'Build', parts: ['runtime', 'packages', 'change'],
       cap: ['<b>Runtime</b> built by agent 1, reused by four', '<b>Packages</b> built by agent 3, reused by four', 'Shared parts <b>built once</b>, reused by the rest'], capOther: 'Five worktrees building',
-      ready: k => `${k} ready to merge`, failing: k => `${k} mistakes not caught`,
+      ready: k => `${k} ready to merge`, failing: k => `${k} not caught`,
       g1: 'Caught before running', g2: 'All five built', g3: 'Left in the worktrees', withFix: 'with a fix',
       colAgent: 'agent', colMistake: 'mistake', colResult: 'result', legFix: 'caught, with a fix', legNoFix: 'caught, no fix',
     },
@@ -57,8 +57,8 @@ export async function initAtWork({ getLang, langHooks, still }) {
       explored: ['看了', '3 个文件'], edited: '改了', editing: '正在改', ran: '运行', running: '正在运行', thought: '想了一下', thinking: '思考中',
       mistake: n => ['1 处错误', n], errNoFix: n => ['1 处错误', n, '没给改法'],
       tailMistake: '1 处错误', tailNoErr: '没有错误', tailNoFix: '没给改法', tailPassed: '通过',
-      tailReused: '依赖包从共享缓存复用', tailReusedShort: '依赖包从共享缓存复用',
-      fixedBy: '编译器已改好', offeredBy: '编译器给出改法',
+      tailReused: '缓存命中',
+      fixedBy: '已自动改好', offeredBy: '给出改法',
       notCaught: n => ['没拦住', n, '原样放行'],
       sumOk: '完成。上传失败会带退避重试，测试通过。',
       b_caughtFixed: k => `${k} 处错误被编译器拦下，并在运行前改好`,
@@ -122,7 +122,7 @@ export async function initAtWork({ getLang, langHooks, still }) {
   // ---------- scene ----------
   const cmpHost = document.getElementById('aw-cmp');
   const segBtns = Array.from(document.querySelectorAll('.aw-seg button'));
-  let P, V, mode, curT = 0;
+  let P, V, mode, curT = 0, onBuild = null;
 
   function stateOf(ag, t) {
     if (t >= ag.run.at) return ag.run.surfaces.length ? 'warn' : 'ready';
@@ -244,7 +244,7 @@ export async function initAtWork({ getLang, langHooks, still }) {
         add({ ...x, kind: 'diff', at: s.at, s, by: makeSwap(x.inner.querySelector('.by')), addr: rows.children[2], outcome: s.outcome });
       }
     }
-    toolLine(P.Tb, ag0.built, T.ran, T.running, BUILDCMD[mode], '', mode === 'pion' ? [{ at: ag0.built, text: root.classList.contains('is-compact') ? T.tailReusedShort : T.tailReused, cls: 'c-dim' }] : [], { mono: true });
+    toolLine(P.Tb, ag0.built, T.ran, T.running, BUILDCMD[mode], '', mode === 'pion' ? [{ at: ag0.built, text: T.tailReused, cls: 'c-dim' }] : [], { mono: true });
     toolLine(ag0.run.at, ag0.run.at + 0.12, T.ran, T.running, TESTCMD[mode], '', [{ at: ag0.run.at + 0.12, text: T.tailPassed, cls: 'c-ok' }], { mono: true });
     if (ag0.run.surfaces.length) {
       // the check said nothing, the tests pass: the mistake ships as written
@@ -317,20 +317,38 @@ export async function initAtWork({ getLang, langHooks, still }) {
       return rows;
     });
 
-    V = { pill, wsRows, cache, cache2, items, tx, txi, cnt, ckRows, bd, cells, sweeps, capSw: makeSwap(cap), groups, mx };
-    V.txH = tx.clientHeight;
-    items.forEach(it => {
+    V = { pill, wsRows, cache, cache2, items, tx, txi, cnt, cntN: cnt.querySelector('.n'), cntB: cnt.querySelector('b'), cntEx: cnt.querySelector('.ex'),
+      cacheN: cache.querySelector('.n'), cache2N: cache2.querySelector('.n'), bdN: bd.querySelector('.aw-h .n'), ckRows, bd, cells, sweeps, capSw: makeSwap(cap), groups, mx };
+    V.ck = ck;
+    measure();
+    cache2.querySelector('.n').style.width = fmtMB(data.build[mode].mb).length + 'ch';
+    cache.querySelector('.n').style.width = fmtMB(data.build[mode].mb).length + 'ch';
+    cnt.querySelector('.n').style.width = '2ch';
+    bd.querySelector('.aw-h .n').style.width = group(data.build[mode].ms).length + 'ch';
+    if (onBuild) onBuild();
+  }
+
+  // Everything render() takes from the layout, read at once: after a build, and again whenever the
+  // window's width changes (a phone turning, a narrower column) since lines may wrap differently.
+  function measure() {
+    V.txH = V.tx.clientHeight; V.compact = root.classList.contains('is-compact');
+    V.items.forEach(it => {
+      if (it.out) it.out.style.height = ''; // its natural height, not the one render() gave it
       const cs = getComputedStyle(it.inner);
       it.full = it.inner.offsetHeight + parseFloat(cs.marginTop) + parseFloat(cs.marginBottom);
       it.outH = it.out ? it.out.offsetHeight : 0;
       it.lineH = it.full - it.outH;
     });
-    let top = 4; ckRows.forEach(r => { r.r.style.top = top + 'px'; top += r.r.offsetHeight; });
-    if (root.classList.contains('is-compact')) ck.style.height = (top + 6) + 'px';
-    cache2.querySelector('.n').style.width = fmtMB(data.build[mode].mb).length + 'ch';
-    cache.querySelector('.n').style.width = fmtMB(data.build[mode].mb).length + 'ch';
-    cnt.querySelector('.n').style.width = '2ch';
-    bd.querySelector('.aw-h .n').style.width = group(data.build[mode].ms).length + 'ch';
+    let top = 4; V.ckRows.forEach(r => { r.r.style.top = top + 'px'; top += r.r.offsetHeight; });
+    V.ck.style.height = V.compact ? (top + 6) + 'px' : '';
+    measureSweeps();
+  }
+
+  // Where the sweeps run, read once per layout (never inside render: a read there after the writes forces a layout each frame).
+  function measureSweeps() {
+    const mr = V.mx.getBoundingClientRect();
+    const box = c => { const r = c.getBoundingClientRect(); return { l: r.left - mr.left, r: r.right - mr.left, cx: r.left - mr.left + r.width / 2, cy: r.top - mr.top + r.height / 2 }; };
+    V.geo = V.cells.map(row => row.map(x => box(x.c)));
   }
 
   // ---------- render: a pure function of t ----------
@@ -344,7 +362,7 @@ export async function initAtWork({ getLang, langHooks, still }) {
       w.sp.style.color = 'rgba(var(--ink-rgb), 0.8)';
     });
     const bp = clamp((t - P.Tb) / P.dur);
-    V.cache.querySelector('.n').textContent = V.cache2.querySelector('.n').textContent = fmtMB(data.build[mode].mb * bp);
+    V.cacheN.textContent = V.cache2N.textContent = fmtMB(data.build[mode].mb * bp);
     // transcript: items grow in; the view follows the bottom like a real session
     let y = 0;
     V.items.forEach(it => {
@@ -370,13 +388,13 @@ export async function initAtWork({ getLang, langHooks, still }) {
         it.addr.style.opacity = clamp(p * 3); it.addr.style.clipPath = `inset(0 ${(1 - p) * 100}% 0 0)`;
       }
     });
-    V.txi.style.transform = `translateY(${-Math.max(0, y + 44 - V.txH)}px)`;
+    V.txi.style.transform = `translateY(${-Math.max(0, y + (V.compact ? 24 : 44) - V.txH)}px)`;
     // checks
     const caught = P.caughtAt.filter(x => t >= x + PACE.check).length;
-    V.cnt.querySelector('.n').textContent = String(caught);
-    V.cnt.querySelector('b').style.color = caught ? '' : 'var(--dim)';
+    V.cntN.textContent = String(caught);
+    V.cntB.style.color = caught ? '' : 'var(--dim)';
     const misses = P.agents.reduce((n, ag) => n + ag.run.surfaces.filter(x => t >= x.at).length, 0);
-    V.cnt.querySelector('.ex').textContent = misses ? T.atRun(misses) : '';
+    V.cntEx.textContent = misses ? T.atRun(misses) : '';
     V.ckRows.forEach(r => {
       const g = ease((t - r.at) / 0.22);
       r.r.style.opacity = g; r.r.style.transform = `translateY(${(1 - g) * 6}px)`;
@@ -384,7 +402,7 @@ export async function initAtWork({ getLang, langHooks, still }) {
       setSwap(r.ra, r.evA, t); setSwap(r.rb, r.evB, t);
     });
     // build
-    V.bd.querySelector('.aw-h .n').textContent = group(Math.round(data.build[mode].ms * bp));
+    V.bdN.textContent = group(Math.round(data.build[mode].ms * bp));
     P.agents.forEach((ag, a) => ag.build.forEach((b, k) => {
       const c = V.cells[k][a];
       if (b.kind === 'reused') {
@@ -396,16 +414,13 @@ export async function initAtWork({ getLang, langHooks, still }) {
         c.i.style.width = (f * 100) + '%'; c.i.style.background = 'rgba(var(--ink-rgb), 0.3)'; c.i.style.boxShadow = 'none';
       }
     }));
-    const mr = V.mx.getBoundingClientRect();
     V.sweeps.forEach(sw => {
       const u = (t - sw.at) / 0.26;
       if (u < 0 || u > 1 || (sw.dir > 0 && sw.src === 4) || (sw.dir < 0 && sw.src === 0)) { sw.s.style.opacity = 0; return; }
-      const src = V.cells[sw.part][sw.src].c.getBoundingClientRect();
-      const first = V.cells[sw.part][0].c.getBoundingClientRect(), last = V.cells[sw.part][4].c.getBoundingClientRect();
-      const cx = src.left - mr.left + src.width / 2;
-      const endX = sw.dir > 0 ? last.right - mr.left : first.left - mr.left;
-      sw.s.style.left = (cx + (endX - cx) * u) + 'px';
-      sw.s.style.top = (src.top - mr.top + src.height / 2) + 'px';
+      const row = V.geo[sw.part], src = row[sw.src];
+      const endX = sw.dir > 0 ? row[4].r : row[0].l;
+      sw.s.style.left = (src.cx + (endX - src.cx) * u) + 'px';
+      sw.s.style.top = src.cy + 'px';
       sw.s.style.opacity = Math.sin(Math.PI * u);
     });
     setSwap(V.capSw, mode === 'pion'
@@ -418,7 +433,9 @@ export async function initAtWork({ getLang, langHooks, still }) {
     const html = bad ? `${SVG.bang} ${esc(T.failing(bad))}` : `${SVG.check} ${esc(T.ready(ready))}`;
     if (V.pill._h !== html) { V.pill.innerHTML = html; V.pill._h = html; V.pill.classList.toggle('is-bad', !!bad); }
     // the comparison arrives as the build ends
-    const gp = io((t - P.Te) / 0.6);
+    // The comparison is the same for every mode: once shown (by the scene or by being scrolled to) it stays.
+    const gp = Math.max(io((t - P.Te) / 0.6), cmpG);
+    if (gp >= 1 && sticky) cmpG = 1;
     V.groups.forEach(rows => rows.forEach(r => {
       r.b1.style.width = (r.v / r.max * gp * 100) + '%';
       r.b2.style.width = r.v2 != null ? (r.v2 / r.max * gp * 100) + '%' : '0';
@@ -428,28 +445,118 @@ export async function initAtWork({ getLang, langHooks, still }) {
   }
 
   // ---------- playback ----------
-  let raf = 0, started = false;
-  function start(m, autoplay = true) {
-    root.classList.toggle('is-compact', root.clientWidth < 1160);
-    build(m);
-    cancelAnimationFrame(raf);
-    if (!autoplay || still) { render(autoplay ? P.end : 0); return; }
-    started = true;
-    let t0 = null;
-    const step = now => { if (t0 == null) t0 = now; const t = (now - t0) / 1000; render(Math.min(t, P.end)); if (t < P.end) raf = requestAnimationFrame(step); };
-    raf = requestAnimationFrame(step);
+  // The scene plays only while its transcript is on screen: it starts when enough of it shows, pauses
+  // when it leaves below (scrolled back up) and keeps its place while the tab is hidden, and settles on
+  // its end state once scrolled past. Time advances by frame steps, so a long gap never skips ahead.
+  let raf = 0, playing = false, started = false, cmpG = 0, cmpAnim = null, lastNow = null;
+  const sticky = !still && Q.get('capture') !== '1'; // the frame checker scrubs t freely
+  function tick(now) {
+    raf = 0;
+    const dt = lastNow == null ? 0 : Math.min(0.05, (now - lastNow) / 1000);
+    lastNow = now;
+    let t = curT;
+    if (playing) { t = Math.min(curT + dt, P.end); if (t >= P.end) playing = false; }
+    if (cmpAnim) { cmpAnim.u = Math.min(1, cmpAnim.u + dt / 0.6); cmpG = Math.max(cmpG, io(cmpAnim.u)); if (cmpAnim.u >= 1) cmpAnim = null; }
+    render(t);
+    if (playing || cmpAnim) raf = requestAnimationFrame(tick); else lastNow = null;
   }
+  // The scene sits in a <details> under the fix example: folded, nothing runs and nothing is drawn.
+  const live = root.closest('details');
+  const shown = () => !live || live.open;
+  const kick = () => { if (!raf && shown()) { lastNow = null; raf = requestAnimationFrame(tick); } };
+  function compactNow() { const c = root.clientWidth < 1160; root.classList.toggle('is-compact', c); return c; }
+  function start(m, autoplay = true) {
+    compactNow();
+    build(m);
+    cancelAnimationFrame(raf); raf = 0; playing = false;
+    if (!autoplay || still) { render(autoplay ? P.end : 0); return; }
+    started = true; playing = true;
+    render(0); kick();
+  }
+  function settle() { playing = false; render(P.end); }
+  // The comparison under the window is data: scrolled to before the scene gets there, it fills on its own.
+  function showCmp() { if (cmpG >= 1 || cmpAnim) return; cmpAnim = { u: 0 }; kick(); }
   // A new language or a new width rebuilds the window and shows the same moment again.
-  const rebuild = () => { const t = curT; root.classList.toggle('is-compact', root.clientWidth < 1160); build(mode); render(t); };
-  segBtns.forEach(b => b.addEventListener('click', () => start(b.dataset.mode)));
+  const rebuild = () => { const t = curT; compactNow(); build(mode); render(t); };
+  segBtns.forEach(b => b.addEventListener('click', () => { start(b.dataset.mode); placeThumb(); }));
   document.getElementById('aw-replay').addEventListener('click', () => start(mode));
-  langHooks.push(() => { LANG = getLang(); T = TT[LANG]; rebuild(); });
-  let compact = null;
-  if ('ResizeObserver' in window) new ResizeObserver(() => { const c = root.clientWidth < 1160; if (compact !== null && c !== compact) rebuild(); compact = c; }).observe(root);
+  langHooks.push(() => { LANG = getLang(); T = TT[LANG]; rebuild(); placeThumb(); });
+  // The mode switch: one thumb slides to the selected mode (armed after its first placement is painted).
+  const seg = document.querySelector('.aw-seg');
+  function placeThumb() {
+    if (!seg) return;
+    const on = seg.querySelector('.is-on'); if (!on) return;
+    const box = seg.getBoundingClientRect(), r = on.getBoundingClientRect();
+    seg.style.setProperty('--th-x', (r.left - box.left - seg.clientLeft).toFixed(2) + 'px');
+    seg.style.setProperty('--th-w', r.width.toFixed(2) + 'px');
+  }
+  // Only a new width re-lays the window (lines may wrap differently); a height change alone does not.
+  let compact = null, lastW = -1;
+  if ('ResizeObserver' in window) new ResizeObserver(() => {
+    const w = root.clientWidth;
+    if (w === lastW) return;
+    lastW = w;
+    const c = w < 1160;
+    if (compact !== null && c !== compact) rebuild(); else if (V) { measure(); render(curT); }
+    compact = c; placeThumb();
+  }).observe(root);
   const m0 = ['pion', 'rust', 'go'].includes(Q.get('mode')) ? Q.get('mode') : 'pion';
   if (document.fonts && document.fonts.ready) await document.fonts.ready;
-  window.__aw = { setT: t => render(t), get end() { return P.end; }, get plan() { return P; }, start };
+  if (seg) { placeThumb(); seg.classList.add('has-thumb'); requestAnimationFrame(() => requestAnimationFrame(() => seg.classList.add('is-armed'))); }
+  window.__aw = { setT: t => render(t), get end() { return P.end; }, get plan() { return P; }, start, get playing() { return playing; }, get t() { return curT; } };
   if (Q.get('capture') === '1') start(m0, false);
   else if (still || !('IntersectionObserver' in window)) start(m0);
-  else { start(m0, false); const ob = new IntersectionObserver(es => { if (es[0].isIntersecting) { ob.disconnect(); if (!started) start(mode); } }, { threshold: 0.3 }); ob.observe(root); }
+  else {
+    start(m0, false);
+    // Judge by the transcript (what plays) and the viewport, not a share of the whole window: on a short
+    // screen a fixed share of a tall window is never reached.
+    const tx = () => V.tx;
+    const enough = e => { const vh = e.rootBounds ? e.rootBounds.height : innerHeight, h = e.boundingClientRect.height; return shown() && e.isIntersecting && h > 0 && e.intersectionRect.height > 0 && e.intersectionRect.height >= Math.min(h * 0.5, vh * 0.35); };
+    const th = Array.from({ length: 21 }, (_, i) => i / 20);
+    let watched = null, watchedChecks = null;
+    // The checks or the comparison in view with the transcript wholly above the screen (a jump past it
+    // that never crossed it): the run nobody saw shows its end.
+    const passedBy = () => {
+      if (!shown() || !V || curT >= P.end) return;
+      const r = V.tx.getBoundingClientRect();
+      if (r.height > 0 && r.bottom <= 0) { started = true; settle(); }
+    };
+    const ob = new IntersectionObserver(es => {
+      for (const e of es) {
+        if (e.target === cmpHost || e.target === watchedChecks) {
+          if (shown() && e.isIntersecting) passedBy();
+          if (e.target === cmpHost && shown() && e.isIntersecting && e.intersectionRect.height > 24) showCmp();
+          continue;
+        }
+        if (e.target !== watched) continue;
+        // Arrived with the transcript's top already above the screen and too little of it left to play
+        // (a jump to the checks or to #cas): it shows its end rather than starting where nobody looks.
+        const top0 = e.rootBounds ? e.rootBounds.top : 0;
+        if (!started && shown() && e.isIntersecting && e.boundingClientRect.height > 0 && e.boundingClientRect.top < top0 && !enough(e)) { started = true; settle(); continue; }
+        if (enough(e)) { if (!started) start(mode); else if (!playing && curT < P.end) { playing = true; kick(); } }
+        else if (shown() && !e.isIntersecting && e.boundingClientRect.height > 0) {
+          // Scrolled past (even before it ever played, as after a jump to #cas): the end. Below the screen
+          // again: wait where it is.
+          const top = e.rootBounds ? e.rootBounds.top : 0;
+          if (e.boundingClientRect.bottom <= top) { if (curT < P.end) { started = true; settle(); } }
+          else playing = false;
+        }
+      }
+    }, { threshold: th });
+    // build() makes a new transcript box: follow it.
+    const follow = () => {
+      if (watched !== tx()) { if (watched) ob.unobserve(watched); watched = tx(); ob.observe(watched); }
+      const ck = V.cnt.parentElement;
+      if (watchedChecks !== ck) { if (watchedChecks) ob.unobserve(watchedChecks); watchedChecks = ck; ob.observe(ck); }
+    };
+    follow(); ob.observe(cmpHost);
+    onBuild = follow;
+    // Folding stops the clock where it is (the comparison's fill too); unfolding observes afresh, and the
+    // scene goes on from there once its transcript shows again.
+    if (live) live.addEventListener('toggle', () => {
+      if (!live.open) { playing = false; cancelAnimationFrame(raf); raf = 0; return; }
+      for (const n of [watched, watchedChecks, cmpHost]) { ob.unobserve(n); ob.observe(n); }
+      if (cmpAnim) kick();
+    });
+  }
 }

@@ -53,8 +53,46 @@ for (const m of html.matchAll(/<div class="cas-row[^"]*"><span class="c-name">([
     if (d.code !== data.fix.code) fail(`the scene's fix is for ${data.fix.code}, ${name} says ${d.code}`);
   }
   for (const w of [data.fix.bad, data.fix.good]) if (!html.includes(`<span class="tok">${data.fix.prefix}${w}</span>`)) fail(`the end state does not show ${data.fix.prefix}${w}`);
+  // The section's first picture is that same edit: the misspelled field (class 3) beside Pion's fix,
+  // and one measured line whose numbers are Pion's outcomes in results.json.
+  {
+    const ex = html.match(/<div class="awx">([\s\S]*?)<\/div><\/div>/);
+    if (!ex) fail('no fix example (.awx) on the page');
+    else {
+      // One line, written as the fix (that is what a copy gets); the mistake is where its letters start.
+      const code = ex[1].match(/<code class="awx-code" data-from="([^"]*)">([\s\S]*?)<\/code>/) || [];
+      const shown = text((code[2] || '').replace(/<span class="awx-was"[^>]*>[^<]*<\/span>/g, ''));
+      if (shown !== data.fix.prefix + data.fix.good) fail(`the fix example reads ${JSON.stringify(shown)}, pionc writes ${data.fix.prefix + data.fix.good}`);
+      if (unescape(code[1] || '') !== data.fix.prefix + data.fix.bad) fail(`the fix example starts from ${JSON.stringify(code[1])}, the sample has ${data.fix.prefix + data.fix.bad}`);
+      const [b, g] = [data.fix.bad, data.fix.good]; let i = 0; while (i < b.length && b[i] === g[i]) i++; let j = 0; while (j < b.length - i && j < g.length - i && b[b.length - 1 - j] === g[g.length - 1 - j]) j++;
+      const bm = b.slice(i, b.length - j), gm = g.slice(i, g.length - j);
+      const swap = /class="awx-slot is-swap"/.test(code[2] || '');
+      if (swap !== (bm.length === 2 && gm.length === 2 && bm[0] === gm[1] && bm[1] === gm[0])) fail(`the fix example ${swap ? 'swaps' : 'replaces'} ${bm} → ${gm}`);
+      if (swap) {
+        const chs = [...(code[2] || '').matchAll(/<span class="awx-ch" style="--d:(-?\d+);--up:(-?\d+)">([^<]*)<\/span>/g)];
+        const from = []; chs.forEach((m, k) => { from[k + +m[1]] = m[3]; });
+        if (chs.length !== 2 || from.join('') !== bm || chs[0][2] === chs[1][2]) fail(`the fix example's letters do not start as ${bm} (or both take the same side): ${JSON.stringify(chs.map((m) => m.slice(1)))}`);
+      } else if (!(code[2] || '').includes(`<span class="awx-was" aria-hidden="true">${bm}</span><span class="awx-ch">${gm}</span>`)) fail(`the fix example does not replace ${bm} with ${gm} in place`);
+      const c3 = data.classes[2];
+      if (c3.key !== 'e03_unknown_field' || !ex[1].includes(`<span class="awx-bad" aria-hidden="true"><span data-en="${c3.en}" data-zh="${c3.zh}">`)) fail(`the fix example's mistake is not class 3 (${c3.key}) as named in #aw-data`);
+      if (c3.by.pion.outcome !== 'fixed' || !ex[1].includes('data-en="Check passed" data-zh="复查通过"')) fail(`the fix example says the check passed after Pion's fix; results.json says ${c3.by.pion.outcome}`);
+    }
+    const sum = html.match(/<p class="awx-sum reveal" data-en="([^"]*)" data-zh="([^"]*)">/);
+    const by = (o) => errs.filter(([, e]) => outcome(e.pion) === o).length;
+    const caught = errs.length - by('missed') - by('inexpressible');
+    if (!sum) fail('no measured line under the fix example');
+    else {
+      const en = unescape(sum[1]), zh = unescape(sum[2]);
+      const nums = (s) => (s.match(/\d+/g) || []).map(Number);
+      const want = [errs.length, ...(caught === errs.length ? [] : [caught]), ...(by('fixed') ? [by('fixed')] : []), ...(by('offered') ? [by('offered')] : []), ...(by('nofix') ? [by('nofix')] : [])];
+      if (JSON.stringify(nums(en)) !== JSON.stringify(want) || JSON.stringify(nums(zh)) !== JSON.stringify(want)) fail(`the measured line says ${JSON.stringify(nums(en))} / ${JSON.stringify(nums(zh))}, results.json gives ${JSON.stringify(want)} (kinds, caught when not all, fixed, offered, no fix)`);
+      if ((caught === errs.length) !== (en.includes('every one') && zh.includes('全部拦下'))) fail('the measured line says "every one" only when Pion caught them all');
+      if (by('offered') && !(/suggested a fix/.test(en) && zh.includes('给出修改建议'))) fail('the measured line must tell offered fixes from fixed ones');
+    }
+  }
   // End state (Pion): one result line per caught mistake, each as results.json has it, and the count.
   const rows = [...html.matchAll(/<div class="aw-cr" data-aw-class="([^"]+)" data-aw-result="(\w+)">/g)];
+  for (const m of html.matchAll(/<div class="aw-cr" data-aw-class="([^"]+)"[^>]*><span class="ag">\d+<\/span><span class="nm" data-en="([^"]*)" data-zh="([^"]*)">/g)) { const c = data.classes.find((x) => x.key === m[1]); if (!c || unescape(m[2]) !== c.en || unescape(m[3]) !== c.zh) fail(`end state: ${m[1]} is not named as #aw-data names it in both languages`); }
   const pionCaught = errs.filter(([, e]) => !['missed', 'inexpressible'].includes(outcome(e.pion)));
   if (rows.length !== pionCaught.length + errs.filter(([, e]) => outcome(e.pion) === 'missed').length) fail(`the end state lists ${rows.length} checks`);
   for (const [, key, res] of rows) { const want = outcome(results.dim2_diagnostics.errors[key].pion); if (res !== want) fail(`end state: ${key} shows ${res}, results.json says ${want}`); }
