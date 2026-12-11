@@ -1,0 +1,384 @@
+// "Compile speed" and "Binary size": a real terminal session next to the measured numbers. The numbers
+// come from the template's build-data block (the compile race, the size of three real programs per
+// language, hello world); the generator writes each section's end state as markup (so it reads without
+// script) and the same numbers as JSON for web/sections.mjs, which replays the session in the page's
+// language. The terminal commands and their output are real (pionc build prints nothing on success).
+
+import "json"
+
+pub struct RaceRow {
+  pub lang : String
+  pub tool : String
+  pub ms : Double
+}
+
+// Three stripped programs of one language, added up, in bytes.
+pub struct SizeRow {
+  pub lang : String
+  pub bytes : Double
+}
+
+pub struct BuildData {
+  // One-line edit and cold build, in the order the page lists them (fastest first).
+  pub incr : Array[RaceRow]
+  pub cold : Array[RaceRow]
+  // Three stripped programs per language, added up; listed smallest first.
+  pub sizes : Array[SizeRow]
+  pub hello_bytes : Double
+}
+
+pub fn build_data_open_tag() -> String {
+  "<script type=\"application/json\" id=\"build-data\">"
+}
+
+fn num_of(v : json::JsonValue) -> Option[Double] {
+  match v {
+    json::JFloat(d) => Some(d)
+    json::JInt(i) => Some(i.to_double())
+    _ => None
+  }
+}
+
+fn race_rows(v : json::JsonValue, key : String) -> Result[Array[RaceRow], String] {
+  let arr = match json::obj_get(v, key) {
+    Some(json::JArr(a)) => a
+    _ => return Err("build data: race." + key + " is not a list")
+  }
+  let rows : Array[RaceRow] = []
+  for r in arr {
+    match r {
+      json::JArr(c) =>
+      if c.length() == 3 {
+        let lang = match json::as_str(c[0]) {
+          Some(s) => s
+          None => return Err("build data: race." + key + " has a row without a language")
+        }
+        let tool = match json::as_str(c[1]) {
+          Some(s) => s
+          None => ""
+        }
+        let ms = match num_of(c[2]) {
+          Some(d) => d
+          None => return Err("build data: race." + key + " " + lang + " has no time")
+        }
+        rows.push(RaceRow::{ lang, tool, ms })
+      } else {
+        return Err("build data: race." + key + " rows are [language, tool, ms]")
+      }
+      _ => return Err("build data: race." + key + " rows are [language, tool, ms]")
+    }
+  }
+  for want in ["Pion", "Go", "Rust"] {
+    match race_ms(rows, want) {
+      Some(_) => ()
+      None => return Err("build data: race." + key + " has no " + want)
+    }
+  }
+  Ok(rows)
+}
+
+pub fn race_ms(rows : Array[RaceRow], lang : String) -> Option[Double] {
+  for r in rows {
+    if r.lang == lang {
+      return Some(r.ms)
+    }
+  }
+  None
+}
+
+// The benchmark's language keys, as the page names them.
+fn lang_label(key : String) -> String {
+  if key == "c" {
+    "C"
+  } else if key == "moonbit" {
+    "MoonBit"
+  } else if key == "zig" {
+    "Zig"
+  } else if key == "rust" {
+    "Rust"
+  } else if key == "go" {
+    "Go"
+  } else if key == "pion" {
+    "Pion"
+  } else {
+    key
+  }
+}
+
+pub fn build_data_of(text : String, sizes_text : String) -> Result[BuildData, String] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err("build data is not JSON: " + e)
+  }
+  let race = match json::obj_get(v, "race") {
+    Some(r) => r
+    None => return Err("build data: no race")
+  }
+  let incr = race_rows(race, "50k-incr")?
+  let cold = race_rows(race, "50k")?
+  // Sizes: the measured bytes (benchmarks/results/v2-sizes.darwin-arm64.json), every program's stripped binary,
+  // added up per language. Ranks, bar lengths and factors all come from these bytes.
+  let suite = match json::parse(sizes_text) {
+    Ok(x) => x
+    Err(e) => return Err("benchmarks/results/v2-sizes.darwin-arm64.json is not JSON: " + e)
+  }
+  let list = match json::obj_get(suite, "binary_sizes") {
+    Some(json::JArr(a)) => a
+    _ => return Err("build data: v2_sizes.binary_sizes is not a list")
+  }
+  let rows : Array[SizeRow] = []
+  let counts : Array[Int] = []
+  for e in list {
+    let lang = lang_label(get_str(e, "lang"))
+    let b = match json::obj_get(e, "stripped_bytes") {
+      Some(x) =>
+      match num_of(x) {
+        Some(d) => d
+        None => return Err("build data: " + lang + " stripped_bytes is not a number")
+      }
+      None => return Err("build data: " + lang + " has no stripped_bytes")
+    }
+    let mut found = false
+    let mut i = 0
+    while i < rows.length() {
+      if rows[i].lang == lang {
+        rows[i] = SizeRow::{ lang, bytes: rows[i].bytes + b }
+        counts[i] = counts[i] + 1
+        found = true
+      }
+      i += 1
+    }
+    if !found {
+      rows.push(SizeRow::{ lang, bytes: b })
+      counts.push(1)
+    }
+  }
+  let mut i = 0
+  while i < rows.length() {
+    if counts[i] != 3 {
+      return Err("build data: " + rows[i].lang + " has " + counts[i].to_string() + " programs, the page adds up three")
+    }
+    i += 1
+  }
+  // Smallest first.
+  let sizes : Array[SizeRow] = []
+  let taken : Array[Bool] = []
+  for _ in rows {
+    taken.push(false)
+  }
+  while sizes.length() < rows.length() {
+    let mut best = -1
+    let mut i = 0
+    while i < rows.length() {
+      if !taken[i] && (best < 0 || rows[i].bytes < rows[best].bytes) {
+        best = i
+      }
+      i += 1
+    }
+    taken[best] = true
+    sizes.push(rows[best])
+  }
+  for want in ["Pion", "Rust", "Go"] {
+    match size_of(sizes, want) {
+      Some(_) => ()
+      None => return Err("build data: no size for " + want)
+    }
+  }
+  let hello_bytes = match json::obj_get(v, "hello_bytes") {
+    Some(h) =>
+    match num_of(h) {
+      Some(d) => d
+      None => return Err("build data: hello_bytes is not a number")
+    }
+    None => return Err("build data: no hello_bytes")
+  }
+  Ok(BuildData::{ incr, cold, sizes, hello_bytes })
+}
+
+pub fn size_of(sizes : Array[SizeRow], lang : String) -> Option[SizeRow] {
+  for s in sizes {
+    if s.lang == lang {
+      return Some(s)
+    }
+  }
+  None
+}
+
+// The page's time format: one decimal in ms below a second, else seconds.
+pub fn fmt_time(ms : Double) -> String {
+  if ms < 1000.0 { fmt_1dp(ms) + " ms" } else { fmt_1dp(ms / 1000.0) + " s" }
+}
+
+pub fn fmt_2dp(x : Double) -> String {
+  let h = (x * 100.0).round().to_int()
+  let c = h % 100
+  (h / 100).to_string() + "." + (if c < 10 { "0" } else { "" }) + c.to_string()
+}
+
+// Bytes as the page shows them: KB with one decimal, MB with two (1 KB = 1024 bytes).
+pub fn fmt_bytes(b : Double) -> String {
+  if b >= 1048576.0 { fmt_2dp(b / 1048576.0) + " MB" } else { fmt_1dp(b / 1024.0) + " KB" }
+}
+
+pub fn fmt_size(s : SizeRow) -> String {
+  fmt_bytes(s.bytes)
+}
+
+// "5.1×": how many times bigger `a` is than `b`, one decimal.
+pub fn times(a : Double, b : Double) -> String {
+  fmt_1dp(a / b) + "×"
+}
+
+fn pct(x : Double, cap : Double) -> String {
+  let v = if x > cap { cap } else { x }
+  (v / cap * 100.0).to_string() + "%"
+}
+
+fn term_bar(title : String, sub : String) -> String {
+  "<div class=\"cs-tbar\"><i></i><i></i><i></i><span>" + html_escape(title) + "</span><span class=\"dim\">" + html_escape(sub) + "</span></div>"
+}
+
+fn term_cmd(text : String, tail : String, build : Bool) -> String {
+  "<div class=\"cs-ln\">" + (if build { "<i class=\"hl\"></i>" } else { "" }) + "<span class=\"pr\">$</span><span class=\"cs-cmd\" data-moves>" + html_escape(text) + "</span>" + tail + "</div>"
+}
+
+fn term_out(html : String) -> String {
+  "<div class=\"cs-ln\"><span class=\"cs-out\">" + html + "</span></div>"
+}
+
+fn term_end(note : String) -> String {
+  "<div class=\"cs-ln\"><span class=\"pr\">$</span><span class=\"cs-caret\"></span></div><div class=\"cs-note\">" + html_escape(note) + "</div>"
+}
+
+fn race_rows_html(rows : Array[RaceRow], key : String, cap : Double) -> String {
+  let sb = StringBuilder()
+  for r in rows {
+    let cut = if r.ms > cap { "1" } else { "0" }
+    sb.write_string("<div class=\"cs-row" + (if r.lang == "Pion" { " is-pion" } else { "" }) + "\" title=\"" + html_escape(r.tool) + "\" data-race=\"" + key + " " + r.lang + "\" data-ms=\"" + r.ms.to_string() + "\"><span class=\"nm\">" + r.lang + "</span><div class=\"tr\"><i class=\"br\" style=\"width:" + pct(r.ms, cap) + "\"></i><i class=\"cut\" style=\"opacity:" + cut + "\"></i></div><span class=\"vl\">" + fmt_time(r.ms) + "</span></div>")
+  }
+  sb.to_string()
+}
+
+fn race_scale() -> String {
+  "<div class=\"cs-scale\"><i></i><div class=\"ax\"><u style=\"left:0\">0</u><u style=\"left:50%\">0.5 s</u><u style=\"left:100%\">1 s</u></div><i></i></div>"
+}
+
+// The cold-build line: where Pion places, and behind whom (counted from the data).
+pub fn cold_lead(d : BuildData) -> String {
+  let ahead : Array[String] = []
+  for r in d.cold {
+    if r.lang == "Pion" {
+      break
+    }
+    ahead.push(r.lang)
+  }
+  let places = ["first", "second", "third", "fourth", "fifth", "sixth"]
+  let counts = ["", "one", "two", "three", "four", "five", "six"]
+  let n = counts[d.cold.length()]
+  if ahead.length() == 0 {
+    "From scratch: first of " + n + "."
+  } else {
+    "From scratch: " + places[ahead.length()] + " of " + n + ", behind " + ahead.join(" and ") + "."
+  }
+}
+
+// "Compile speed", end state (English).
+pub fn render_compile(d : BuildData) -> String {
+  let cap = 1000.0
+  let incr_p = match race_ms(d.incr, "Pion") {
+    Some(v) => v
+    None => 0.0
+  }
+  let cold_p = match race_ms(d.cold, "Pion") {
+    Some(v) => v
+    None => 0.0
+  }
+  let timed = fn(ms : Double, hero : Bool) -> String {
+    let t = fmt_time(ms)
+    "<span class=\"t" + (if hero { " is-hero" } else { "" }) + "\"><b style=\"width:" + t.length().to_string() + "ch\">" + t + "</b></span>"
+  }
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"cs-card reveal\" id=\"cs-race\" style=\"position:relative\"><div class=\"cs-term\">" + term_bar("scale50k", "50,000 lines, 50 packages") + "<div class=\"cs-tbody\">")
+  sb.write_string(term_cmd("git diff --stat", "", false))
+  sb.write_string(term_out(" core00/src/core00.pion | 2 <span class=\"add\">+</span><span class=\"del\">-</span>"))
+  sb.write_string(term_out(" 1 file changed, 1 insertion(+), 1 deletion(-)"))
+  sb.write_string(term_cmd("pionc build --release", timed(incr_p, true), true))
+  sb.write_string(term_cmd("pionc clean", "", false))
+  sb.write_string(term_cmd("pionc build --release", timed(cold_p, false), true))
+  sb.write_string(term_end("pionc build prints nothing when it succeeds. Times: the benchmark below."))
+  sb.write_string("</div></div><div class=\"cs-bars\" style=\"position:relative\"><div class=\"cs-g\"><h3>Change one line, rebuild</h3><p>50,000 lines, one line changed</p><div class=\"cs-rows\">" + race_rows_html(d.incr, "50k-incr", cap) + "</div>" + race_scale() + "<i class=\"cs-live\"></i></div></div></div>")
+  sb.write_string("<div class=\"cs-second\" id=\"cs-race2\"><div class=\"cs-side\"><p class=\"cs-lead\">" + html_escape(cold_lead(d)) + "</p></div>")
+  sb.write_string("<div class=\"cs-g\"><h3>Build from scratch</h3><p>50,000 lines in 50 packages, nothing built yet</p><div class=\"cs-rows\">" + race_rows_html(d.cold, "50k", cap) + "</div>" + race_scale() + "<i class=\"cs-live\"></i></div></div>")
+  sb.to_string()
+}
+
+// "Binary size", end state (English).
+pub fn render_size(d : BuildData) -> String {
+  let cap = match size_of(d.sizes, "Rust") {
+    Some(r) => r.bytes
+    None => 1.0
+  }
+  let pion = match size_of(d.sizes, "Pion") {
+    Some(p) => p.bytes
+    None => 1.0
+  }
+  let hello = fmt_bytes(d.hello_bytes)
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"cs-card reveal\" id=\"cs-size\"><div class=\"cs-term\">" + term_bar("hello", "a new package") + "<div class=\"cs-tbody\">")
+  sb.write_string(term_cmd("pionc init hello", "", false))
+  sb.write_string(term_out("created package `hello` (hello) in hello"))
+  sb.write_string(term_cmd("cd hello", "", false))
+  sb.write_string(term_cmd("pionc build --release --strip -o hello", "<span class=\"t is-hero\"><em>hello</em><b>" + hello + "</b></span>", false))
+  sb.write_string(term_cmd("./hello", "", false))
+  sb.write_string(term_out("Hello, hello!"))
+  sb.write_string(term_end("Size of the stripped binary: " + hello + ", as measured for this page."))
+  sb.write_string("</div></div><div class=\"cs-bars\"><div class=\"cs-g\"><h3>Three real programs, added up</h3><div class=\"cs-rows\">")
+  for s in d.sizes {
+    let kb = s.bytes
+    sb.write_string("<div class=\"cs-row" + (if s.lang == "Pion" { " is-pion" } else { "" }) + "\" data-size=\"" + s.lang + "\" data-bytes=\"" + kb.to_string() + "\"><span class=\"nm\">" + s.lang + "</span><div class=\"tr\"><i class=\"br\" style=\"width:" + pct(kb, cap) + "\"></i><i class=\"cut\" style=\"opacity:" + (if kb > cap { "1" } else { "0" }) + "\"></i></div><span class=\"vl\">" + fmt_size(s) + "</span></div>")
+  }
+  let rust = cap
+  let go = match size_of(d.sizes, "Go") {
+    Some(g) => g.bytes
+    None => 1.0
+  }
+  sb.write_string("</div></div><div class=\"cs-facts\"><div><b data-claim=\"size-x-rust\">" + times(rust, pion) + "</b><span>smaller than Rust, same three programs</span></div><div><b data-claim=\"size-x-go\">" + times(go, pion) + "</b><span>smaller than Go, same three programs</span></div></div></div></div>")
+  // Who is smaller than Pion, if anyone, in one sentence.
+  let smaller : Array[String] = []
+  for s in d.sizes {
+    if s.lang == "Pion" {
+      break
+    }
+    smaller.push(s.lang + " (" + fmt_size(s) + ")")
+  }
+  let lead = if smaller.length() == 0 {
+    "Pion is the smallest."
+  } else if smaller.length() == 1 {
+    d.sizes[0].lang + " is the only one smaller, at " + fmt_size(d.sizes[0]) + "."
+  } else {
+    "Smaller: " + smaller.join(", ") + "."
+  }
+  sb.write_string("<div class=\"cs-second\" id=\"cs-size2\"><p class=\"cs-lead\">" + html_escape(lead) + "</p></div>")
+  sb.to_string()
+}
+
+// The numbers the page script replays (#cs-data): the races as given, the sizes as added-up bytes.
+pub fn build_data_json(d : BuildData) -> String {
+  let race_json = fn(rows : Array[RaceRow]) -> json::JsonValue {
+    let a : Array[json::JsonValue] = []
+    for r in rows {
+      a.push(json::JArr([json::JStr(r.lang), json::JStr(r.tool), json::JFloat(r.ms)]))
+    }
+    json::JArr(a)
+  }
+  let sizes : Array[json::JsonValue] = []
+  for s in d.sizes {
+    sizes.push(json::JArr([json::JStr(s.lang), json::JFloat(s.bytes)]))
+  }
+  let v = json::JObj([
+    json::field("race", json::JObj([json::field("50k-incr", race_json(d.incr)), json::field("50k", race_json(d.cold))])),
+    json::field("sizes", json::JArr(sizes)),
+    json::field("hello_bytes", json::JFloat(d.hello_bytes)),
+  ])
+  json::stringify(v).replace("<", "\\u003c")
+}

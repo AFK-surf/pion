@@ -4,6 +4,12 @@
 
 [`SPEC.md`](SPEC.md) (language, ABI & JSON spec) · [`BEST_PRACTICES.md`](BEST_PRACTICES.md) (engineering & profiling guide) · [`benchmarks/README.md`](benchmarks/README.md) (full benchmarks) · [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) (package registry)
 
+## For agents
+
+1. Install: `git clone https://github.com/AFK-surf/pion && cd pion && sh scripts/install.sh`, then `export PATH="$HOME/.pion/bin:$PATH"`.
+2. Before writing code, read [`BEST_PRACTICES.md`](BEST_PRACTICES.md).
+3. Look up syntax and the standard library offline with `pionc docs`, check every edit with `pionc check --json`, and find and add packages with `pionc search` and `pionc add`.
+
 ## Why Pion
 
 - **Extreme compile speed, zero worktree pollution**: zero LLVM. A typed PIR mid-end lowers to embedded QBE 1.3 and emits native object files directly (`qbe --obj`, no `as`) on 9/11 native targets. Artifacts live in a shared global LRU CAS (`$PION_CACHE_DIR`), leaving `0 B` of `target/` or `_build/` in source trees.

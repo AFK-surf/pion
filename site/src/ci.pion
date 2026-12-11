@@ -1,0 +1,328 @@
+// "Build & disk" (Section 03): editorial monochrome data comparison of cold build time and disk
+// footprint across the 7 real open-source libraries measured against Rust on the same machine,
+// plus like-for-like semver runtime.
+// - All numbers come from benchmarks/results/ci-loop.linux-x86_64.json:
+//   `totals.rust_7` and the 7 matching entries of `per_library.pairs` for cold build & disk;
+//   only the `semver` pair of `run_like_for_like` (`like_for_like: true`) for run time.
+// - web/sections.mjs animates a restrained 1.2 s ease-out bar expansion; the static end state is
+//   written here so the page reads identically without script.
+
+import "json"
+
+// The 7 Rust comparison libraries in display order (sorted by Pion cold build time).
+// Each tuple is (pair id in per_library.pairs, display package name).
+pub fn ci_library_order() -> Array[(String, String)] {
+  [
+    ("semver", "semver"),
+    ("glob", "glob"),
+    ("csv", "csv"),
+    ("toml_rs", "toml"),
+    ("url", "url"),
+    ("markdown", "markdown"),
+    ("unicode_segment", "unicode_segment"),
+  ]
+}
+
+// The semver runs in the result file's order, with the page's names (English, Chinese). A renamed
+// or added run fails the build, so a label never sits on a different measurement.
+pub fn semver_runs() -> Array[(String, String, String)] {
+  [
+    ("parse 20,000 versions, sort them, print them; 40 times", "Parse, sort and print versions", "解析、排序、打印版本号"),
+    ("match 2,000 requirements against 500 versions; 25 times", "Match version ranges", "版本范围匹配"),
+    ("parse, match and print 20,000 requirements of 32 comparators; 4 times", "Ranges with 32 conditions", "32 个条件的版本范围"),
+    ("reject 100,000 invalid inputs with both parsers; 10 times", "Reject malformed input", "拒绝非法输入"),
+  ]
+}
+
+pub struct CiLib {
+  pub id : String
+  pub name : String
+  pub pion_s : Double
+  pub pion_bytes : Double
+  pub rust_s : Double
+  pub rust_bytes : Double
+}
+
+pub struct CiRun {
+  pub en : String
+  pub zh : String
+  pub ratio : Double
+}
+
+pub struct CiData {
+  pub libs : Array[CiLib]
+  pub pion_s : Double
+  pub rust_s : Double
+  pub pion_bytes : Double
+  pub rust_bytes : Double
+  pub runs : Array[CiRun]
+}
+
+fn need_num(v : json::JsonValue, key : String, who : String) -> Result[Double, String] {
+  match json::obj_get(v, key) {
+    Some(x) =>
+    match num_of(x) {
+      Some(d) => Ok(d)
+      None => Err(who + "." + key + " is not a number")
+    }
+    None => Err(who + "." + key + " is missing")
+  }
+}
+
+fn need_obj(v : json::JsonValue, key : String, who : String) -> Result[json::JsonValue, String] {
+  match json::obj_get(v, key) {
+    Some(json::JObj(f)) => Ok(json::JObj(f))
+    _ => Err(who + "." + key + " is not an object")
+  }
+}
+
+fn need_arr(v : json::JsonValue, key : String, who : String) -> Result[Array[json::JsonValue], String] {
+  match json::obj_get(v, key) {
+    Some(json::JArr(a)) => Ok(a)
+    _ => Err(who + "." + key + " is not a list")
+  }
+}
+
+pub fn ci_data_of(loop_text : String) -> Result[CiData, String] {
+  let who = "benchmarks/results/ci-loop.linux-x86_64.json"
+  let r = match json::parse(loop_text) {
+    Ok(v) => v
+    Err(e) => return Err(who + " is not JSON: " + e)
+  }
+  let totals = need_obj(need_obj(r, "totals", who)?, "rust_7", who + ".totals")?
+  let tot_libs = need_arr(totals, "libraries", who + ".totals.rust_7")?
+  let bo = need_obj(totals, "build_only_cold", who + ".totals.rust_7")?
+  let bb = need_obj(totals, "build_bytes", who + ".totals.rust_7")?
+  let pion_s = need_num(bo, "pion", who + ".totals.rust_7.build_only_cold")?
+  let rust_s = need_num(bo, "cargo", who + ".totals.rust_7.build_only_cold")?
+  let pion_bytes = need_num(bb, "pion", who + ".totals.rust_7.build_bytes")?
+  let rust_bytes = need_num(bb, "cargo", who + ".totals.rust_7.build_bytes")?
+
+  let order = ci_library_order()
+  if tot_libs.length() != order.length() {
+    return Err(who + ": totals.rust_7.libraries has " + tot_libs.length().to_string() + " entries, expected " + order.length().to_string())
+  }
+  let pairs = need_arr(need_obj(r, "per_library", who)?, "pairs", who + ".per_library")?
+  let libs : Array[CiLib] = []
+  let mut sum_ps = 0.0
+  let mut sum_rs = 0.0
+  let mut sum_pb = 0.0
+  let mut sum_rb = 0.0
+  for entry in order {
+    let (lib_id, want_name) = entry
+    let mut in_totals = false
+    for tl in tot_libs {
+      match tl {
+        json::JStr(s) =>
+        if s == lib_id {
+          in_totals = true
+        }
+        _ => ()
+      }
+    }
+    if !in_totals {
+      return Err(who + ": totals.rust_7.libraries is missing " + lib_id)
+    }
+    let mut found : Option[json::JsonValue] = None
+    for p in pairs {
+      if get_str(p, "id") == lib_id {
+        found = Some(p)
+      }
+    }
+    let pair = match found {
+      Some(p) => p
+      None => return Err(who + ": per_library.pairs is missing " + lib_id)
+    }
+    let pkg = get_str(pair, "package")
+    if pkg != want_name {
+      return Err(who + ": per_library pair " + lib_id + " has package \"" + pkg + "\", expected \"" + want_name + "\"")
+    }
+    let lp = need_obj(pair, "pion", who + ".per_library." + lib_id)?
+    let lr = need_obj(pair, "other", who + ".per_library." + lib_id)?
+    let lps = need_num(need_obj(lp, "build_only_cold", who + "." + lib_id + ".pion")?, "median_s", who + "." + lib_id + ".pion.build_only_cold")?
+    let lpb = need_num(lp, "build_bytes_cold", who + "." + lib_id + ".pion")?
+    let lrs = need_num(need_obj(lr, "build_only_cold", who + "." + lib_id + ".other")?, "median_s", who + "." + lib_id + ".other.build_only_cold")?
+    let lrb = need_num(lr, "build_bytes_cold", who + "." + lib_id + ".other")?
+    sum_ps += lps
+    sum_rs += lrs
+    sum_pb += lpb
+    sum_rb += lrb
+    libs.push(CiLib::{ id: lib_id, name: pkg, pion_s: lps, pion_bytes: lpb, rust_s: lrs, rust_bytes: lrb })
+  }
+  if (sum_ps - pion_s).abs() > 0.01 || (sum_rs - rust_s).abs() > 0.01 {
+    return Err(who + ": sum of 7 per_library build times disagrees with totals.rust_7")
+  }
+  if (sum_pb - pion_bytes).abs() > 1.0 || (sum_rb - rust_bytes).abs() > 1.0 {
+    return Err(who + ": sum of 7 per_library build bytes disagrees with totals.rust_7")
+  }
+
+  let mut semver : Option[json::JsonValue] = None
+  for p in need_arr(need_obj(r, "run_like_for_like", who)?, "pairs", who + ".run_like_for_like")? {
+    if get_str(p, "id") == "semver" {
+      semver = Some(p)
+    }
+  }
+  let sv = match semver {
+    Some(p) => p
+    None => return Err(who + ": run_like_for_like has no semver pair")
+  }
+  if !get_bool(sv, "like_for_like") {
+    return Err(who + ": the semver pair is no longer like_for_like")
+  }
+  let file_runs = need_arr(sv, "runs", who + " semver")?
+  let names = semver_runs()
+  if file_runs.length() != names.length() {
+    return Err(who + ": semver has " + file_runs.length().to_string() + " runs, the page names " + names.length().to_string())
+  }
+  let runs : Array[CiRun] = []
+  let mut i = 0
+  while i < names.length() {
+    let (name, en, zh) = names[i]
+    let fr = file_runs[i]
+    if get_str(fr, "name") != name {
+      return Err(who + ": semver run " + (i + 1).to_string() + " is \"" + get_str(fr, "name") + "\", the page names \"" + name + "\"")
+    }
+    runs.push(CiRun::{ en, zh, ratio: need_num(fr, "rust_over_pion", who + " semver run")? })
+    i += 1
+  }
+  Ok(CiData::{ libs, pion_s, rust_s, pion_bytes, rust_bytes, runs })
+}
+
+// ── Formats (decimal units, as the rest of the comparison) ──────────────────
+
+pub fn ci_secs(v : Double) -> String {
+  if v < 1.0 {
+    (v * 1000.0).round().to_int().to_string() + " ms"
+  } else if v < 10.0 {
+    fmt_2dp(v) + " s"
+  } else {
+    fmt_1dp(v) + " s"
+  }
+}
+
+// Per-library build time: always in seconds for column alignment (e.g. 0.14 s / 13.0 s).
+pub fn ci_lib_secs(v : Double) -> String {
+  if v < 10.0 {
+    fmt_2dp(v) + " s"
+  } else {
+    fmt_1dp(v) + " s"
+  }
+}
+
+pub fn ci_bytes(v : Double) -> String {
+  if v >= 1.0e9 {
+    fmt_1dp(v / 1.0e9) + " GB"
+  } else if v >= 1.0e6 {
+    fmt_1dp(v / 1.0e6) + " MB"
+  } else {
+    (v / 1.0e3).round().to_int().to_string() + " KB"
+  }
+}
+
+// A factor: one decimal below 100, whole above.
+pub fn ci_factor(x : Double) -> String {
+  if x >= 100.0 { x.round().to_int().to_string() + "×" } else { fmt_1dp(x) + "×" }
+}
+
+// A run-time factor: one decimal below 10, whole above.
+fn run_factor(x : Double) -> String {
+  if x >= 10.0 { x.round().to_int().to_string() + "×" } else { fmt_1dp(x) + "×" }
+}
+
+pub fn is_even(r : Double) -> Bool {
+  r >= 0.95 && r <= 1.05
+}
+
+fn pct4(x : Double) -> String {
+  ((x * 10000.0).round() / 100.0).to_string() + "%"
+}
+
+fn bar_group(x : String, en : String, zh : String, pion : Double, rust : Double, f : (Double) -> String) -> String {
+  let m = if pion > rust { pion } else { rust }
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"ci-g\"><div class=\"x num\">" + x + "</div><h4>" + both(en, zh) + "</h4>")
+  sb.write_string("<div class=\"ci-br is-pion\"><span class=\"nm\">Pion</span><div class=\"tr\"><i data-w=\"" + pct4(pion / m) + "\" style=\"width:" + pct4(pion / m) + "\"></i></div><span class=\"vl\">" + f(pion) + "</span></div>")
+  sb.write_string("<div class=\"ci-br\"><span class=\"nm\">Rust</span><div class=\"tr\"><i data-w=\"" + pct4(rust / m) + "\" style=\"width:" + pct4(rust / m) + "\"></i></div><span class=\"vl\">" + f(rust) + "</span></div></div>")
+  sb.to_string()
+}
+
+pub fn render_ci(d : CiData) -> String {
+  let build_x = d.rust_s / d.pion_s
+  let bytes_x = d.rust_bytes / d.pion_bytes
+  let bx = build_x.round().to_int().to_string()
+  let dx = bytes_x.round().to_int().to_string()
+  let lib = d.libs.length().to_string()
+
+  let sb = StringBuilder()
+  // Header band: eyebrow, title, single-line lede + Full data / Replay actions.
+  sb.write_string("<div class=\"ci-head reveal\">")
+  sb.write_string("<div class=\"eyebrow mono\"><span class=\"eb-num\">03</span><span class=\"eb-rule\"></span>" + both("BUILD & DISK", "编译与占盘") + "</div>")
+  sb.write_string("<h2 class=\"sec-title\" data-ci-title=\"" + bx + " " + dx + "\">" + both(bx + "× faster builds.", "编译快 " + bx + " 倍，") + both(dx + "× less on disk.", "占盘少 " + dx + " 倍。") + "</h2>")
+  sb.write_string("<div class=\"ci-subrow\">")
+  sb.write_string("<p class=\"ci-lede\">" + both("Seven open-source libraries built from scratch on the same machine, empty cache.", "同一台机器、空缓存，从零只编不跑 7 个开源库。") + "</p>")
+  sb.write_string("<div class=\"ci-actions\"><a class=\"ci-act\" href=\"https://github.com/AFK-surf/pion/blob/main/benchmarks/README.md#build-and-test-loop\" target=\"_blank\" rel=\"noopener\" data-en=\"Full data ↗\" data-zh=\"完整数据 ↗\">Full data ↗</a><button type=\"button\" class=\"ci-act\" id=\"ci-replay\" data-en=\"Replay\" data-zh=\"重放\">Replay</button></div>")
+  sb.write_string("</div></div>")
+
+  sb.write_string("<div class=\"ci-stage reveal\" id=\"ci-stage\" data-pion-s=\"" + d.pion_s.to_string() + "\" data-rust-s=\"" + d.rust_s.to_string() + "\" data-pion-bytes=\"" + d.pion_bytes.round().to_int64().to_string() + "\" data-rust-bytes=\"" + d.rust_bytes.round().to_int64().to_string() + "\" data-libs=\"" + lib + "\">")
+
+  // Layer 1: two hero proportional bar comparisons (28.4x cold build, 275x disk output).
+  sb.write_string("<div class=\"ci-hero-pair\" id=\"ci-cmp\">")
+  sb.write_string(bar_group(ci_factor(build_x), "Cold build, " + lib + " libraries", "空缓存冷编译，" + lib + " 个库", d.pion_s, d.rust_s, ci_secs))
+  sb.write_string(bar_group(ci_factor(bytes_x), "Build output on disk (0 B in checkout)", "构建产物占盘（检出目录零新增）", d.pion_bytes, d.rust_bytes, ci_bytes))
+  sb.write_string("</div>")
+
+  // Layer 2: two balanced columns — 7 per-library paired bars (left) & semver runtime (right).
+  sb.write_string("<div class=\"ci-detail\">")
+
+  // Left: 7 libraries on one shared linear time scale (max = slowest Rust build, 15.8 s).
+  let mut max_s = 0.0
+  for l in d.libs {
+    if l.pion_s > max_s {
+      max_s = l.pion_s
+    }
+    if l.rust_s > max_s {
+      max_s = l.rust_s
+    }
+  }
+  sb.write_string("<div class=\"ci-libs\" id=\"ci-libs\">")
+  sb.write_string("<div class=\"ci-libs-h\"><h4>" + both("By library", "逐库冷编译用时") + "</h4><span class=\"ci-libs-leg\"><span class=\"lg-p\"><i></i>Pion</span><span class=\"lg-r\"><i></i>Rust</span></span></div>")
+  sb.write_string("<div class=\"ci-lrows\">")
+  for l in d.libs {
+    let pw = pct4(l.pion_s / max_s)
+    let rw = pct4(l.rust_s / max_s)
+    sb.write_string("<div class=\"ci-lrow\" data-lib=\"" + html_escape(l.name) + "\" data-ps=\"" + l.pion_s.to_string() + "\" data-rs=\"" + l.rust_s.to_string() + "\" data-pb=\"" + l.pion_bytes.round().to_int64().to_string() + "\" data-rb=\"" + l.rust_bytes.round().to_int64().to_string() + "\">")
+    sb.write_string("<span class=\"nm\">" + html_escape(l.name) + "</span>")
+    sb.write_string("<div class=\"bars\"><i class=\"bp\" data-w=\"" + pw + "\" style=\"width:" + pw + "\"></i><i class=\"br\" data-w=\"" + rw + "\" style=\"width:" + rw + "\"></i></div>")
+    sb.write_string("<span class=\"vl\"><b class=\"vp\">" + ci_lib_secs(l.pion_s) + "</b><span class=\"sep\">/</span><span class=\"vr\">" + ci_lib_secs(l.rust_s) + "</span></span>")
+    sb.write_string("</div>")
+  }
+  sb.write_string("</div></div>")
+
+  // Right: like-for-like semver runtime comparison (4 rows).
+  sb.write_string("<div class=\"ci-ex\" id=\"ci-ex\"><h4>" + both("Run time: semver, Rust --release against Pion", "运行用时：semver，Rust --release 对 Pion") + "</h4>")
+  sb.write_string("<div class=\"ci-ex-ax\"><span class=\"sd\">" + both("Rust faster", "Rust 快") + both("same", "一样快") + both("Pion faster", "Pion 快") + "</span><span></span></div>")
+  // Log scale, at least 4x to the full half.
+  let mut lmax = 4.0.ln()
+  for r in d.runs {
+    let l = r.ratio.ln().abs()
+    if l > lmax {
+      lmax = l
+    }
+  }
+  for r in d.runs {
+    let even = is_even(r.ratio)
+    let cls = if even { " par" } else if r.ratio >= 1.0 { " fast" } else { " slow" }
+    let (ven, vzh) = if even {
+      ("Even", "持平")
+    } else if r.ratio >= 1.0 {
+      (run_factor(r.ratio) + " faster", "快 " + run_factor(r.ratio))
+    } else {
+      (run_factor(1.0 / r.ratio) + " slower", "慢 " + run_factor(1.0 / r.ratio))
+    }
+    let w = if even { "" } else { pct4(0.5 * r.ratio.ln().abs() / lmax) }
+    let bar = if even { "<i data-dot=\"1\" style=\"opacity:1\"></i>" } else { "<i data-w=\"" + w + "\" style=\"width:" + w + "\"></i>" }
+    sb.write_string("<div class=\"ci-er" + cls + "\" data-ratio=\"" + fmt_2dp(r.ratio) + "\"><span class=\"nm\">" + both(r.en, r.zh) + "</span><div class=\"tr\">" + bar + "</div><span class=\"vl\">" + both(ven, vzh) + "</span></div>")
+  }
+  sb.write_string("</div></div></div>")
+  sb.to_string()
+}
