@@ -1256,6 +1256,9 @@ BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROO
 # Same load over HTTP/1.1 keep-alive (one connection per client thread).
 KEEP_ALIVE=1 BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
 
+# Batch runner policy and cleanup with test doubles only (no Podman or images).
+python3 -I -B "$ROOT_DIR/scripts/test-pion-batch.py"
+
 # The benchmark tables of README.md and benchmarks/README.md are generated from benchmarks/results/*.json.
 python3 "$ROOT_DIR/scripts/bench-tables.py" --check
 
