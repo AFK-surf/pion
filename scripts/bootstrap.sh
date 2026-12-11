@@ -237,14 +237,14 @@ else
 fi
 
 echo "=== [7/9] Standalone pionc2 Gate: Self-check + All Frontend Fixtures ==="
-SELF_CORE_OUT=$("$PIONC2" check --json "$COMPILER_DIR/src/core")
+SELF_CORE_OUT=$("$PIONC2" check --json --include-tests "$COMPILER_DIR/src/core")
 printf 'pionc2 check compiler/src/core -> %s\n' "$SELF_CORE_OUT"
 if [ "$SELF_CORE_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: pionc2 check compiler/src/core failed" >&2
   exit 1
 fi
 
-SELF_ALL_OUT=$("$PIONC2" check --json "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
+SELF_ALL_OUT=$("$PIONC2" check --json --include-tests "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli")
 printf 'pionc2 check core + cli        -> %s\n' "$SELF_ALL_OUT"
 if [ "$SELF_ALL_OUT" != '{"ok":true,"diagnostics":[]}' ]; then
   echo "FAIL: pionc2 check core + cli failed" >&2

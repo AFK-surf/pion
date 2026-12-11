@@ -941,6 +941,10 @@ PION_SHARD=3/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/w1b_rgba8_kernels/run_e2e.sh" "$PIONC"  # shard 1
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC"  # shard 0
+# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC"  # shard 1
+# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC"  # shard 1
 # Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (concrete, bound, dyn, static; single package + 3-package workspace, Native + Wasm32 dev / --release, ASan/LSan, strict stubs, fail-closed declarations, impls and calls, extract-lean).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$PIONC"  # shard 0
 # P124: counted-fill length immediate for fresh local Array[Int] (qbe_record_counted_fill; 18 programs in --release and dev: immediate-only bounds checks for single / multi-array / empty fills, header length kept on alias, push, pop, capturing closure, mut and call arguments, shadowing incl. inside a while body that reads the outer array first; exact exit / stdout / stderr vs a plain-array reference incl. SIGABRT traps at -1, 37, 100 and 0 of 0).
