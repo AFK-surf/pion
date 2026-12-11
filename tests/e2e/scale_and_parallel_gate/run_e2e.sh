@@ -491,5 +491,81 @@ res_full = run_pionc(
 if "[sig-demand-sigs] stage=full" not in res_full.stderr or "[sig-demand-sigs] stage=1" in res_full.stderr:
     raise AssertionError(f"Gate 5 force-full probe did not report stage=full:\n{res_full.stderr}")
 print("  [multifile_hot_inc] cold=342, hot=CAS_HIT(stage=1), inc=343(stage=1 or fsum HIT), force_full=stage=full PASS")
-print("[SUMMARY] scale_and_parallel_gate: 5/5 gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard, multi-file hot/inc)")
+
+
+# ---------------------------------------------------------------------------
+# Gate 6: Long string-literal `+` chains lower in time linear in their length.
+#   A chain is a left spine `((a + b) + c) + ...`. `lower_steps` counts the
+#   left-operand scans of `lb_snap_for_expr` and the bytes the literal fold
+#   appends: scanning the whole spine at every level is ~16x for 4N/N, linear
+#   ~4x, and each size must count at least its literal bytes, so a fold that
+#   lost its count point fails too.
+#   What this does not catch: the count sits in the code it measures. A fold
+#   rewritten to copy the run so far again (`acc = acc + s`) that still counts
+#   only the appended bytes stays linear here; only the copy itself (runtime
+#   allocation accounting, which costs every program) could see that.
+#   A 16,000-part chain must build and run under the default stack (it was a
+#   recursion per operator), and a mutable-field read to the left of a call that
+#   writes it must still be read before the call, alone and inside a long chain.
+# ---------------------------------------------------------------------------
+def str_chain(n: int) -> str:
+    return " + ".join(f'"w{i:05d}\\u{{1e}}"' for i in range(n))
+
+
+def build_chain_pkg(root: str, n: int) -> None:
+    write_file(os.path.join(root, "pion.toml"), '[package]\nname = "chain"\nversion = "0.1.0"\n')
+    write_file(
+        os.path.join(root, "main.pion"),
+        f"let WORDS : String = {str_chain(n)}\n\n"
+        f"fn words() -> String {{\n  {str_chain(n)}\n}}\n\n"
+        "fn main(w : World) -> Unit {\n"
+        "  io_println(w, (WORDS.length() + words().length()).to_string())\n"
+        "}\n",
+    )
+
+
+print("=== Gate 6: String-literal `+` chain lowering scaling (N=1000 vs 4N=4000) ===")
+for n in (1000, 4000):
+    build_chain_pkg(os.path.join(TMP, f"g6_{n}"), n)
+m6_n = os.path.join(TMP, "m6_n.jsonl")
+m6_4n = os.path.join(TMP, "m6_4n.jsonl")
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g6_n.bin"), "."], os.path.join(TMP, "g6_1000"), os.path.join(TMP, "cas6_n"), m6_n)
+run_pionc(["build", "--release", "--jobs", "1", "-o", os.path.join(TMP, "g6_4n.bin"), "."], os.path.join(TMP, "g6_4000"), os.path.join(TMP, "cas6_4n"), m6_4n)
+ls6_n = sum_metric(read_metrics(m6_n), "lower_steps")
+ls6_4n = sum_metric(read_metrics(m6_4n), "lower_steps")
+check_linear_ratio("lower_steps", ls6_n, ls6_4n, 6.5)
+# Each chain appears twice (top-level `let` and function body), 7 bytes a literal.
+for n, got in ((1000, ls6_n), (4000, ls6_4n)):
+    floor = 2 * n * 7
+    print(f"  [lower_steps] N={n}: {got} >= {floor} folded literal bytes")
+    if got < floor:
+        raise AssertionError(f"Gate 6: lower_steps {got} < {floor} literal bytes for N={n}: the literal fold is not counted")
+g6_big = os.path.join(TMP, "g6_big")
+build_chain_pkg(g6_big, 16000)
+g6_big_bin = os.path.join(TMP, "g6_big.bin")
+run_pionc(["build", "--release", "--jobs", "1", "-o", g6_big_bin, "."], g6_big, os.path.join(TMP, "cas6_big"))
+out6 = subprocess.run([g6_big_bin], check=True, capture_output=True, text=True).stdout.strip()
+if out6 != str(2 * 16000 * 7):
+    raise AssertionError(f"Gate 6 16,000-part chain output mismatch: {out6!r}")
+g6_ord = os.path.join(TMP, "g6_order")
+write_file(os.path.join(g6_ord, "pion.toml"), '[package]\nname = "order"\nversion = "0.1.0"\n')
+write_file(
+    os.path.join(g6_ord, "main.pion"),
+    "struct G6Box {\n  mut s : String\n}\n\n"
+    "fn g6_mutate(b : G6Box) -> String {\n  b.s = \"mutated\"\n  \"call\"\n}\n\n"
+    "fn main(w : World) -> Unit {\n"
+    "  let a = G6Box::{ s: \"old\" }\n"
+    "  io_println(w, a.s + g6_mutate(a))\n"
+    "  let b = G6Box::{ s: \"old\" }\n"
+    f"  io_println(w, b.s + \"-\" + {str_chain(200)} + g6_mutate(b) + \"-\" + b.s)\n"
+    "}\n",
+)
+g6_ord_bin = os.path.join(TMP, "g6_order.bin")
+run_pionc(["build", "--release", "--jobs", "1", "-o", g6_ord_bin, "."], g6_ord, os.path.join(TMP, "cas6_ord"))
+ord_lines = subprocess.run([g6_ord_bin], check=True, capture_output=True, text=True).stdout.rstrip("\n").split("\n")
+want_mid = "".join(f"w{i:05d}\u001e" for i in range(200))
+if ord_lines != ["oldcall", "old-" + want_mid + "call-mutated"]:
+    raise AssertionError(f"Gate 6 mutable read left of a writing call was not taken before the call: {ord_lines!r}")
+print("  [str_chain] 16,000 parts built and ran; mutable reads left of a writing call kept their old value PASS")
+print("[SUMMARY] scale_and_parallel_gate: 6/6 gates PASS (impl O(1), test max_blocks O(1), xpkg cache O(1), parallel DAG + strict guard, multi-file hot/inc, string chain lowering O(N))")
 PYEOF
