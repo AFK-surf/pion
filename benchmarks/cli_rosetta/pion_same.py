@@ -1,7 +1,7 @@
-"""The four Pion implementations of relman-min differ only where they are
-meant to: argument parsing (`cli`, hand-written, `cli_lex`) and, in
+"""The five Pion implementations of relman-min differ only where they are
+meant to: argument parsing (`cli`, hand-written, `cli_lex`, `argp`) and, in
 `pion_small`, the fetch configuration (`small_request`). Every other
-function must be the same text in all four, so that the differences between
+function must be the same text in all five, so that the differences between
 their rows in RESULTS.md come from those parts alone.
 
   python3 benchmarks/cli_rosetta/pion_same.py          # check (exit 1 on drift)
@@ -18,6 +18,7 @@ FILES = {
     "pion (hand-written args)": os.path.join(HERE, "pion_noargs", "src", "main.pion"),
     "pion (cli_lex)": os.path.join(HERE, "pion_lex", "src", "main.pion"),
     "pion (size first)": os.path.join(HERE, "pion_small", "src", "main.pion"),
+    "pion (argp)": os.path.join(HERE, "pion_argp", "src", "main.pion"),
 }
 # Functions every implementation has, the same text in all of them.
 SHARED = ["out", "fail", "cmd_api", "cmd_download", "cmd_config", "reads_back", "valid_utf8", "cmd_run"]
@@ -92,7 +93,7 @@ def main():
     for m in msgs:
         print("[FAIL] pion_same: " + m)
     if not msgs:
-        print("[PASS] pion_same: %d shared functions are the same text in the four Pion implementations" % (len(SHARED) + len(SHARED_SOME)))
+        print("[PASS] pion_same: %d shared functions are the same text in the %d Pion implementations" % (len(SHARED) + len(SHARED_SOME), len(FILES)))
     sys.exit(1 if msgs else 0)
 
 

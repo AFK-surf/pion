@@ -32,13 +32,17 @@ When the program grows, keep `main.pion` a thin `World` shell and move parsing, 
 **In relman.** `examples/relman/pion.toml`; the pure core is `packages/relcore`, the shell is `src/main.pion`.
 
 **Pitfalls.**
-- The `cli` template parses arguments by hand, with the standard library only (no download, the smallest program); its `README.md` says when to move to `cli` or `cli_lex` (`pionc add cli`).
+- The `cli` template parses arguments by hand, with the standard library only (no download, the smallest program); its `README.md` says when to move to `cli_lex`, `argp` or `cli` (`pionc add argp`).
 - A sub-package marked `[no_io]` cannot import a package that takes `World`; split pure code from code that does I/O before you split packages.
 
-## 2. Arguments: `cli` or `cli_lex`
+## 2. Arguments: `cli_lex`, `argp` or `cli`
 
 **What to use.**
-Two registry packages cover argument parsing:
+Three registry packages cover argument parsing, from the smallest to the most complete:
+- `cli_lex` only splits the words: options and values one at a time, everything else is your code.
+- `argp` takes fixed options and one level of subcommands, declared once as data: help, version, usage errors (exit 2), environment fallbacks and defaults come from the declaration.
+- `cli` adds what `argp` leaves out: nested subcommands, constraints between arguments, shell completion and generated docs.
+
 
 <!-- results: linux: pion (cli 0.3.1); pion (cli_lex); pion (hand-written args) -->
 | | `cli` | `cli_lex` |
@@ -47,9 +51,41 @@ Two registry packages cover argument parsing:
 | You get | generated `--help` / `--version`, usage errors with exit code 2, environment fallback (`.env("NAME")`), subcommands, shell completion | exactly the parsing; usage text, fallbacks and checks are your code |
 | Same program ([cli_rosetta](../benchmarks/cli_rosetta), Linux x86_64, stripped) | 230 lines, 281.3 KB | 243 lines, 227.9 KB (hand-written parser: 256 lines, 219.7 KB) |
 
-Use `cli` when the tool has more than a couple of options, needs help text, completion or environment fallbacks.
-Use `cli_lex` when size matters more than generated help, or the command line is small and fixed.
-`--version` start-up time shows no measurable difference between the two.
+Use `cli_lex` when you want to write the parsing yourself and only need the words split.
+Use `argp` when the command line is fixed options plus at most one level of subcommands.
+Use `cli` when it needs nested subcommands, constraints between arguments, shell completion or generated docs.
+`--version` start-up time shows no measurable difference between `cli` and `cli_lex` (measured together on an idle machine); `argp` has no measurement of the same kind.
+Over hand-written parsing, on the same program measured on one machine, `cli_lex` adds 4.1 KB, `argp` 0.1.0 20.5 KB and `cli` 61.6 KB (`--release --strip`, Linux x86_64, GNU ld 2.44: [`benchmarks/results/cli-rosetta-pion.linux-x86_64.json`](../benchmarks/results/cli-rosetta-pion.linux-x86_64.json), [cli_rosetta](../benchmarks/cli_rosetta/RESULTS.md) "Added later: `argp` 0.1.0").
+GNU ld rounds each to 4 KB pages, so a row moves by a page between machines: `cli_lex` is +8.2 KB in the table above, measured on another machine.
+
+With `argp`, the command line is one declaration that the program reads by name:
+
+<!-- snippet: examples/cli-guide/src/main.pion#argp -->
+```pion
+/// `guide argp`: the `greet` command line through `argp`, declared once as
+/// data; parsing, help and usage errors all come from it.
+fn argp_spec() -> argp::Spec {
+  argp::build("guide argp")
+  .opt("name", "n", "NAME", "Who to greet").env("GUIDE_NAME").default("world")
+  .flag("shout", "", "Upper case, with an exclamation mark")
+  .done()
+}
+
+fn argp_main(w : World, argv : Array[String]) -> Int {
+  let m = match argp::parse(argp_spec(), argv, fn(k : String) -> Option[String] { env_get(w, k) }) {
+    Ok(m) => m
+    Err(e) => {
+      // help and version: exit 0 on stdout; usage errors: exit 2 on stderr
+      let s = e.text + "\n"
+      let _ = if e.to_stdout { os::stdout_write_str(w, s) } else { os::stderr_write_str(w, s) }
+      return e.code
+    }
+  }
+  say(w, false, greeting(m.str("name").unwrap_or("world"), m.flag("shout")))
+}
+```
+
+Check the declaration in a unit test, `argp::check(argp_spec())` (`§2 the argp declaration is valid`): `argp::parse` does not check it, so a release build links none of the check, and given a declaration `check` rejects, `parse` may misbehave.
 
 With `cli`, declare the arguments once as top-level `let`s:
 
@@ -79,16 +115,17 @@ match m.subcommand() {
 ```
 
 **Example.**
-`§2 cli and cli_lex read the same command line the same way` runs `guide greet …` (`cli`) and `guide lex …` (`cli_lex`) on the same seven command lines and requires the same output, including the environment fallback.
-`§2 usage errors: exit 2, the reason on stderr, nothing on stdout` covers unknown options, missing values, extra words and unknown subcommands for both.
+`§2 cli, cli_lex and argp read the same command line the same way` runs `guide greet …` (`cli`), `guide lex …` (`cli_lex`) and `guide argp …` (`argp`) on the same seven command lines and requires the same output, including the environment fallback.
+`§2 usage errors: exit 2, the reason on stderr, nothing on stdout` covers unknown options, missing values and extra words for all three, and an unknown subcommand for `cli` (`guide lex` and `guide argp` have none).
 
 **In relman.** `packages/relcore/src/app.pion` declares the whole command tree; `decide` turns the matches into an `Action`.
 
 **Pitfalls.**
 - `cli` builders are values: `cmd.about("x")` on its own line returns a new command and changes nothing. `pionc lint` reports it (`L_UNUSED_RESULT`); write `cmd = cmd.about("x")` or chain the calls.
-- `cli` treats a word starting with `-` after an option as the next option, not its value: `--name -x` is a usage error, as in `clap`. Opt in with `.allow_hyphen_values(true)`. `cli_lex`'s `value()` takes whatever word comes next (the §2 test pins both behaviours).
+- `cli` treats a word starting with `-` after an option as the next option, not its value: `--name -x` is a usage error, as in `clap`. Opt in with `.allow_hyphen_values(true)`. `cli_lex`'s `value()` takes whatever word comes next. `argp` takes `-` alone, and `-` or `-.` followed by a digit, as a value (`--name -1`), and any other word starting with `-` as a missing value (`--name -x`). The §2 test pins all three.
 - A positional `Multi` needs `.last(true)` to collect everything after `--` (relman's `run -- <command>…`).
 - Declare each key once, as a top-level `let` (`K_NAME` above), and read with that value. A key built again where it is read, `m.one(cli::Opt::string("naem"))`, compiles (`pionc check` reports nothing) and panics on every run that reaches it, given the option or not: `cli: mismatch between definition and access: argument id 'naem' is not defined`, exit 134.
+- `argp` reads values by name, with the same risk: `m.str("naem")` compiles and stops the program where it runs, naming the argument; `argp::check` checks the declaration, not the names the program reads.
 
 ## 3. Output
 
@@ -421,13 +458,13 @@ The CLI conventions relman checks, one test each: exit codes 0 / 1 / 2; results 
 All sizes are stripped release executables (`--release --strip`); start-up times are the median of 1,000 runs of `--version` started with `fork` / `exec` / `wait4`, on an idle machine; downloads are 100 MiB from a server on the same machine.
 The full tables, machines and methods are in [`benchmarks/cli_rosetta/RESULTS.md`](../benchmarks/cli_rosetta/RESULTS.md).
 The numbers of the §2 table come from that file's latest run (its base commit and machines are named there) and are checked against it by `scripts/guide-snippets.py`, so a rerun that changes them fails the check until the guide follows.
-The other benchmark numbers are in §6 and §10. §6's costs of `accept_gzip` and `flate` were each measured once, at the commit and on the machine named next to them. In §10, the `hello` sizes with each linker come from the section "Pion on Linux with lld" of `RESULTS.md` (measured at the commit named there); the savings of the two GNU ld flags were measured separately, on the machines named next to them. The script checks none of them.
+The other benchmark numbers are in §2 (the `argp` sentence, from [`benchmarks/results/cli-rosetta-pion.linux-x86_64.json`](../benchmarks/results/cli-rosetta-pion.linux-x86_64.json)), §6 and §10. §6's costs of `accept_gzip` and `flate` were each measured once, at the commit and on the machine named next to them. In §10, the `hello` sizes with each linker come from the section "Pion on Linux with lld" of `RESULTS.md` (measured at the commit named there); the savings of the two GNU ld flags were measured separately, on the machines named next to them. The script checks none of them.
 
 ## Appendix B. Common CLI needs and the API for each
 
 | Need | API |
 |---|---|
-| Arguments, subcommands, help | `cli` (registry) or `cli_lex` (registry) |
+| Arguments, subcommands, help | `cli_lex` (only the words), `argp` (fixed options, one level of subcommands) or `cli` (nesting, constraints, completion, docs), all from the registry (§2) |
 | Environment variable | `env_get(w, name)`; set or unset: `os::env_set`, `os::env_unset`; all: `os::environ` |
 | Program path, working directory, pid | `os::current_exe`, `os::cwd`, `os::pid`, `proc::parent_pid` |
 | Program version | `let VERSION : String = pkg_version()` (§8) |
