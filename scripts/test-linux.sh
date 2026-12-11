@@ -1198,7 +1198,13 @@ verify_bench hashmap_str "200000 208681440 205599 815496841"
 # Dogfood: event-loop HTTP server (--self-test: routes, pipelining, real epoll TCP).
 "$PIONC" build --release -o "$OUT_DIR/http_event_server" "$ROOT_DIR/examples/http_event_server"
 "$OUT_DIR/http_event_server" --self-test
-rm -f "$OUT_DIR/http_event_server"
+# Size ratchet (benchmarks/example-size.tsv): this server and hello here,
+# http_kv_service in its run_bench.sh, pion_station in its run_e2e.sh.
+sh "$ROOT_DIR/scripts/check-example-size.sh" http_event_server "$OUT_DIR/http_event_server"
+"$PIONC" build --release -o "$OUT_DIR/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
+sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$OUT_DIR/hello"
+sh "$ROOT_DIR/scripts/check-example-size.sh" --self-test hello "$OUT_DIR/hello"
+rm -f "$OUT_DIR/http_event_server" "$OUT_DIR/hello"
 
 # Dogfood: multithreaded HTTP+JSON KV service under real 8 x 500 TCP load (0 errors, exact /stats).
 KV_TEST="$("$PIONC" test --json "$ROOT_DIR/examples/http_kv_service")"

@@ -21,6 +21,7 @@ trap 'rm -rf "$TMP"' EXIT
 T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
 "$PIONC" build --release -o "$TMP/http_kv_service" "$HERE"
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
+sh "$HERE/../../scripts/check-example-size.sh" http_kv_service "$TMP/http_kv_service"
 strip -o "$TMP/http_kv_service.stripped" "$TMP/http_kv_service" 2>/dev/null || cp "$TMP/http_kv_service" "$TMP/http_kv_service.stripped"
 # BENCH_LOAD: a prebuilt client (e.g. built before `as` is masked off PATH).
 if [ -n "${BENCH_LOAD:-}" ]; then
