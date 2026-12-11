@@ -3857,7 +3857,7 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
     tail: None,
   }
   let disq : Map[String, Bool] = Map([])
-  pir_loop_scan_block(pe, loop_blk, [], Map([]), disq, Map([]), Map([]), [false], 16)
+  pir_loop_scan_block(pe, loop_blk, [], Map([]), Map([]), disq, Map([]), Map([]), [false], 16)
   assert_true(disq.contains("outer_arr"), "shadowed outer ssa_vals array must be disqualified")
   assert_true(!disq.contains("__t_local"), "loop-local temp absent from ssa_vals skipped")
 }
@@ -5368,4 +5368,375 @@ test "pir_sret_val_struct_ssa_wasm_and_runtime" {
     Ok(bs) => assert_true(bs.length() > 8, "wasm32 sret val struct compiles")
     Err(e) => assert_true(false, "wasm32 sret val struct failed: " + e)
   }
+}
+
+///|
+struct J4ImmHolder {
+  src : String
+  items : Array[Int]
+}
+
+///|
+struct J4MutHolder {
+  mut items : Array[Int]
+}
+
+///|
+val struct J4ValHolder {
+  src : String
+}
+
+///|
+val struct J4ValBox[T] {
+  src : String
+  items : ImmArray[Int]
+}
+
+///|
+fn j4_is_ws(b : Int) -> Bool {
+  b == 32 || b == 9
+}
+
+///|
+fn j4_is_ident(b : Int) -> Bool {
+  (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+///|
+fn j4_panic_if_called(b : Int) -> Bool {
+  panic("j4_panic_if_called should not run: " + b.to_string())
+}
+
+///|
+fn j4_scan_rc_rhs(s : String, stop_at : Int) -> Int {
+  let mut i = 0
+  while i < s.length() && s.slice(i, i + 1) == "a" {
+    if i == stop_at { break }
+    i = i + 1
+  }
+  i
+}
+
+///|
+fn j4_scan_rc_rhs_ret(s : String) -> Int {
+  let mut i = 0
+  while i < s.length() && {
+    let ch = s.slice(i, i + 1)
+    if ch == "x" { return i + 100 }
+    ch == "a"
+  } {
+    i = i + 1
+  }
+  i
+}
+
+///|
+fn j4_mut_field_rebind(h : J4MutHolder, alt : Array[Int]) -> Int {
+  let mut i = 0
+  let mut sum = 0
+  while i < h.items.length() {
+    sum = sum + h.items[i]
+    if i == 0 { h.items = alt }
+    i = i + 1
+  }
+  sum
+}
+
+///|
+fn j4_push_in_loop(h : J4ImmHolder) -> Int {
+  let mut i = 0
+  let mut sum = 0
+  while i < h.items.length() && i < 5 {
+    sum = sum + h.items[i]
+    if h.items.length() < 4 { h.items.push(10) }
+    i = i + 1
+  }
+  sum
+}
+
+///|
+fn j4_tb_mutates_iv(s : String) -> Int {
+  let mut i = 0
+  let mut steps = 0
+  while i < s.length() && {
+    i = i + 1
+    i < s.length() && s.code_unit_at(i) != 10
+  } {
+    steps = steps + 1
+  }
+  steps * 10 + i
+}
+
+///|
+test "j4_pir_while_and_field_bce" {
+  // 1. Positive & negative QBE SSA assertions.
+  let src =
+    #|struct Holder { src : String; items : Array[Int] }
+    #|struct MutHolder { mut items : Array[Int] }
+    #|fn is_ws(b : Int) -> Bool { b == 32 || b == 9 }
+    #|fn is_ident(b : Int) -> Bool { (b >= 97 && b <= 122) || b == 95 }
+    #|pub fn scan_nl(s : String) -> Int {
+    #|  let mut i = 0
+    #|  while i < s.length() && s.code_unit_at(i) != 10 { i = i + 1 }
+    #|  i
+    #|}
+    #|pub fn scan_ws(s : String, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n && is_ws(s.code_unit_at(i)) { i = i + 1 }
+    #|  i
+    #|}
+    #|pub fn scan_ident_col(s : String, len : Int) -> Int {
+    #|  let mut pos = 0
+    #|  let mut col = 0
+    #|  while pos < len && is_ident(s.code_unit_at(pos)) {
+    #|    pos = pos + 1
+    #|    col = col + 1
+    #|  }
+    #|  pos + col
+    #|}
+    #|pub fn scan_ident_col_static(s : String) -> Int {
+    #|  let mut pos = 0
+    #|  let mut col = 0
+    #|  while pos < s.length() && is_ident(s.code_unit_at(pos)) {
+    #|    pos = pos + 1
+    #|    col = col + 1
+    #|  }
+    #|  pos + col
+    #|}
+    #|pub fn sum_holder_items(holder : Holder) -> Int {
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < holder.items.length() {
+    #|    sum = sum + holder.items[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn scan_holder_src(holder : Holder) -> Int {
+    #|  let mut i = 0
+    #|  while i < holder.src.length() && holder.src.code_unit_at(i) != 10 { i = i + 1 }
+    #|  i
+    #|}
+    #|pub fn neg_mut_field(h : MutHolder, alt : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < h.items.length() {
+    #|    sum = sum + h.items[i]
+    #|    if i == 0 { h.items = alt }
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_push_field(h : Holder) -> Int {
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < h.items.length() {
+    #|    sum = sum + h.items[i]
+    #|    if h.items.length() < 4 { h.items.push(1) }
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_tb_mut_iv(s : String) -> Int {
+    #|  let mut i = 0
+    #|  while i < s.length() && { i = i + 1; i < s.length() && s.code_unit_at(i) != 10 } {
+    #|    i = i + 0
+    #|  }
+    #|  i
+    #|}
+    #|val struct ValStr { src : String }
+    #|val struct ValBox[T] { src : String; items : ImmArray[Int] }
+    #|struct PushEq { items : Array[Int] }
+    #|impl Eq for PushEq {
+    #|  fn equal(self : PushEq, other : PushEq) -> Bool {
+    #|    if self.items.length() < 4 { self.items.push(10) }
+    #|    self.items.length() == other.items.length()
+    #|  }
+    #|}
+    #|struct ClearEq { items : Array[Int] }
+    #|impl Eq for ClearEq {
+    #|  fn equal(self : ClearEq, other : ClearEq) -> Bool {
+    #|    self.items.clear()
+    #|    other.items.length() == 0
+    #|  }
+    #|}
+    #|pub fn neg_eq_push_in_loop(h : Holder, m : PushEq) -> Int {
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < h.items.length() {
+    #|    let _ = m == m
+    #|    sum = sum + h.items[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_eq_clear_before_lfield(h : Holder, m : ClearEq) -> Int {
+    #|  let n = h.items.length()
+    #|  let _ = m == m
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < n {
+    #|    sum = sum + h.items[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn neg_eq_clear_before_opt(h : Holder, m : ClearEq) -> Int {
+    #|  let n = h.items.length()
+    #|  let opt : Option[ClearEq] = Some(m)
+    #|  let _ = None == opt
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < n {
+    #|    sum = sum + h.items[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|struct GenHolder[T] { items : Array[T] }
+    #|pub fn neg_poly_f[T](h : GenHolder[T], a : Array[Int64], x : T) -> Int {
+    #|  let mut i = 0
+    #|  let mut c = 0
+    #|  while i < h.items.length() {
+    #|    let _ = h.items[i]
+    #|    a.push(1L)
+    #|    c = c + 1
+    #|    i = i + 1
+    #|  }
+    #|  let _ = x
+    #|  c
+    #|}
+    #|pub fn neg_poly_g[A, B](ha : GenHolder[A], hb : GenHolder[B], x : B) -> Int {
+    #|  let mut i = 0
+    #|  let mut c = 0
+    #|  while i < ha.items.length() {
+    #|    let _ = ha.items[i]
+    #|    hb.items.push(x)
+    #|    c = c + 1
+    #|    i = i + 1
+    #|  }
+    #|  c
+    #|}
+    #|pub fn val_str_scan(v : ValStr) -> Int {
+    #|  let mut i = 0
+    #|  while i < v.src.length() && v.src.code_unit_at(i) != 10 { i = i + 1 }
+    #|  i
+    #|}
+    #|pub fn val_box_sum(b : ValBox[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut sum = 0
+    #|  while i < b.items.length() {
+    #|    sum = sum + b.items[i]
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("j4_bce", ["j4_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let i = pir_test_find_from(ssa, hdr, 0)
+    if i < 0 { return "" }
+    let j = pir_test_find_from(ssa, "\n}\n", i)
+    if j < 0 { ssa.slice(i, ssa.length()) } else { ssa.slice(i, j + 2) }
+  }
+  let s_nl = extract_fn(res_nat.ssa, "fn_scan_nl(")
+  assert_true(s_nl.length() > 20, "scan_nl missing")
+  assert_true(!s_nl.contains("@wh_slow") && !s_nl.contains("@wh_vchk") && !s_nl.contains("pion_panic_oob"), "scan_nl must be single-copy static BCE with 0 OOB:\n" + s_nl)
+
+  let s_ws = extract_fn(res_nat.ssa, "fn_scan_ws(")
+  assert_true(s_ws.contains("@wh_c2_") && !s_ws.contains("@wh_slow_"), "scan_ws must emit single-copy flattened @wh_c2_ with 0 @wh_slow_:\n" + s_ws)
+
+  let s_id = extract_fn(res_nat.ssa, "fn_scan_ident_col(")
+  assert_true(s_id.contains("@wh_c2_") && !s_id.contains("@wh_slow_"), "scan_ident_col must emit single-copy flattened @wh_c2_ with 0 @wh_slow_:\n" + s_id)
+
+  let s_ids = extract_fn(res_nat.ssa, "fn_scan_ident_col_static(")
+  assert_true(s_ids.contains("@wh_fast_") && !s_ids.contains("@wh_slow_") && !s_ids.contains("pion_panic_oob"), "scan_ident_col_static must emit single-copy static BCE with 0 OOB:\n" + s_ids)
+
+  let s_sum = extract_fn(res_nat.ssa, "fn_sum_holder_items(")
+  assert_true(!s_sum.contains("@wh_slow") && !s_sum.contains("@wh_vchk") && !s_sum.contains("pion_panic_oob"), "sum_holder_items must hoist immutable field & static BCE:\n" + s_sum)
+
+  let s_hsrc = extract_fn(res_nat.ssa, "fn_scan_holder_src(")
+  assert_true(!s_hsrc.contains("@wh_slow") && !s_hsrc.contains("@wh_vchk") && !s_hsrc.contains("pion_panic_oob"), "scan_holder_src must hoist immutable field + && static BCE:\n" + s_hsrc)
+
+  let s_mut = extract_fn(res_nat.ssa, "fn_neg_mut_field(")
+  assert_true(s_mut.contains("pion_panic_oob"), "neg_mut_field must NOT hoist mut field:\n" + s_mut)
+
+  let s_push = extract_fn(res_nat.ssa, "fn_neg_push_field(")
+  assert_true(s_push.contains("pion_panic_oob"), "neg_push_field must NOT hoist pushed array:\n" + s_push)
+
+  let s_tbmut = extract_fn(res_nat.ssa, "fn_neg_tb_mut_iv(")
+  assert_true(!s_tbmut.contains("@wh_fast_") && s_tbmut.contains("pion_panic_oob"), "neg_tb_mut_iv must reject BCE:\n" + s_tbmut)
+
+  let s_vstr = extract_fn(res_nat.ssa, "fn_val_str_scan(")
+  assert_true(s_vstr.length() > 20 && !s_vstr.contains("@wh_fast_") && s_vstr.contains("pion_panic_oob"), "val_str_scan must NOT hoist packed val struct field:\n" + s_vstr)
+  let s_vbox = extract_fn(res_nat.ssa, "fn_val_box_sum(")
+  assert_true(s_vbox.length() > 20 && !s_vbox.contains("@wh_fast_") && s_vbox.contains("pion_panic_oob"), "val_box_sum must NOT hoist generic val struct field:\n" + s_vbox)
+
+  let s_eqp = extract_fn(res_nat.ssa, "fn_neg_eq_push_in_loop(")
+  assert_true(s_eqp.length() > 20 && !s_eqp.contains("@wh_fast_") && s_eqp.contains("pion_panic_oob"), "neg_eq_push_in_loop must NOT hoist across custom Eq:\n" + s_eqp)
+  let s_eqc = extract_fn(res_nat.ssa, "fn_neg_eq_clear_before_lfield(")
+  assert_true(s_eqc.length() > 20 && s_eqc.contains("pion_panic_oob"), "neg_eq_clear_before_lfield must keep OOB after custom Eq:\n" + s_eqc)
+  let s_eqo = extract_fn(res_nat.ssa, "fn_neg_eq_clear_before_opt(")
+  assert_true(s_eqo.length() > 20 && s_eqo.contains("pion_panic_oob"), "neg_eq_clear_before_opt must keep OOB after Option custom Eq:\n" + s_eqo)
+  let s_pf = extract_fn(res_nat.ssa, "fn_neg_poly_f(")
+  assert_true(s_pf.length() > 20 && !s_pf.contains("@wh_fast_") && s_pf.contains("pion_panic_oob"), "neg_poly_f erased polymorphic fn must NOT hoist TParam array:\n" + s_pf)
+  let s_pg = extract_fn(res_nat.ssa, "fn_neg_poly_g(")
+  assert_true(s_pg.length() > 20 && !s_pg.contains("@wh_fast_") && s_pg.contains("pion_panic_oob"), "neg_poly_g erased polymorphic fn must NOT hoist TParam array:\n" + s_pg)
+
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([res_wasm.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 j4_bce compiles")
+    Err(e) => assert_true(false, "wasm32 j4_bce failed: " + e)
+  }
+
+  // 2. Runtime semantic & adversarial checks (exercised by self-hosted test + ASan/LSan).
+  let s0 = "   abc_12\nrest"
+  let mut p = 0
+  while p < s0.length() && j4_is_ws(s0.code_unit_at(p)) { p = p + 1 }
+  assert_eq(p, 3)
+  let mut col = 0
+  while p < s0.length() && j4_is_ident(s0.code_unit_at(p)) { p = p + 1; col = col + 1 }
+  assert_eq(p, 9)
+  assert_eq(col, 6)
+  // 0-iteration short-circuit must never evaluate RHS.
+  let mut z = s0.length()
+  while z < s0.length() && j4_panic_if_called(s0.code_unit_at(z)) { z = z + 1 }
+  assert_eq(z, s0.length())
+  // Immutable struct field hoisting + &&.
+  let imm_h = J4ImmHolder::{ src: "hello\nworld", items: [10, 20, 30] }
+  let mut hi = 0
+  let mut hsum = 0
+  while hi < imm_h.items.length() { hsum = hsum + imm_h.items[hi]; hi = hi + 1 }
+  assert_eq(hsum, 60)
+  let mut si = 0
+  while si < imm_h.src.length() && imm_h.src.code_unit_at(si) != 10 { si = si + 1 }
+  assert_eq(si, 5)
+  // Mut field rebind must read new array.
+  let mh = J4MutHolder::{ items: [1, 2, 3] }
+  assert_eq(j4_mut_field_rebind(mh, [100, 200, 300]), 1 + 200 + 300)
+  // RC temp in RHS + break/return.
+  assert_eq(j4_scan_rc_rhs("aaab", 10), 3)
+  assert_eq(j4_scan_rc_rhs("aaab", 1), 1)
+  assert_eq(j4_scan_rc_rhs_ret("aaxb"), 102)
+  assert_eq(j4_scan_rc_rhs_ret("aab"), 2)
+  // Push inside loop on immutable holder field.
+  let ph = J4ImmHolder::{ src: "", items: [1, 2] }
+  assert_eq(j4_push_in_loop(ph), 1 + 2 + 10 + 10)
+  // tb mutating iv.
+  assert_eq(j4_tb_mutates_iv("ab\nc"), 12)
+  // Packed concrete & generic val struct fields must NOT be dereferenced as heap pointers.
+  let vh = J4ValHolder::{ src: "hello\nworld" }
+  let mut vi = 0
+  while vi < vh.src.length() && vh.src.code_unit_at(vi) != 10 { vi = vi + 1 }
+  assert_eq(vi, 5)
+  let vb : J4ValBox[Int] = J4ValBox::{ src: "ab\nc", items: ImmArray::from_array([3, 7, 11]) }
+  let mut vbi = 0
+  let mut vbsum = 0
+  while vbi < vb.items.length() { vbsum = vbsum + vb.items[vbi]; vbi = vbi + 1 }
+  assert_eq(vbsum, 21)
 }

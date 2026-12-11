@@ -1967,38 +1967,38 @@ fn pir_bound_container_before(
   while k >= 0 && steps < 16 {
     match stmts[k] {
       LSCall(dest, TInt, CBuiltin(bname), args, _, false, _) if dest == bn &&
-        args.length() == 1 &&
-        (
-          bname == "Pion.String.length" ||
+        args.length() == 1 && pir_is_container_len_builtin(bname) => {
+        let immut_len = bname == "Pion.String.length" ||
           bname == "Pion.FixedArray.length" ||
           bname == "Pion.ImmArray.length" ||
-          bname == "Pion.Array.length" ||
-          bname == "Pion.Bytes.length" ||
           bname == "Pion.ImmBytes.length"
-        ) =>
+        if !immut_len && had_call_after { return "" }
         match args[0] {
-          AVal(LVar(cname, _)) => {
-            if pe.mut_vars.contains(cname) {
+          AVal(LVar(cname, _)) => if pe.mut_vars.contains(cname) { return "" } else { return cname }
+          AVal(LField(LVar(vname, _), fname, TStruct(sn, _), _)) => {
+            if pe.mut_vars.contains(vname) || pe.mut_param_set.contains(vname) || pe.g.boxed_mut_vars.contains(vname) {
               return ""
             }
-            let immut_len = bname == "Pion.String.length" ||
-              bname == "Pion.FixedArray.length" ||
-              bname == "Pion.ImmArray.length" ||
-              bname == "Pion.ImmBytes.length"
-            if immut_len || !had_call_after {
-              return cname
+            match pir_lookup_struct_layout(pe.g, sn) {
+              Some(si) => {
+                let fidx = l_field_index(si, fname)
+                if !si.decl.is_val && fidx >= 0 && !si.field_muts[fidx] { return vname + "." + fname }
+              }
+              None => ()
             }
             return ""
           }
           _ => return ""
         }
+      }
       LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return ""
       st => {
         if pir_flat_stmt_writes_var(st, bn) {
           return ""
         }
         match st {
-          LSLet(_, _, _) | LSAssign(_, _) | LSLetTuple(_, _, _) => ()
+          LSLet(_, _, e) | LSAssign(_, e) | LSLetTuple(_, _, e) =>
+            if pir_expr_has_user_eq(pe.g, e) { had_call_after = true }
           _ => had_call_after = true
         }
       }
