@@ -597,4 +597,50 @@ set -e
 [ "$rc10" -ne 0 ] || fail "tier2 body-only const cycle edit unexpectedly succeeded"
 grep -q 'E_CONST_CYCLE' "$TMP_DIR/err10d" || fail "tier2 cycle edit missing E_CONST_CYCLE: $(cat "$TMP_DIR/err10d")"
 echo "  Tier-2 lazy .fsig: cold=0 .fsig -> warm#1 materialize -> warm#2 HIT -> body-only cycle caught (OK)"
+
+echo "=== fsum/hstat/osha [11/11]: #thread_local package never records lite cold .fsum; sibling TL read invalidates ==="
+for MODE in zero_const sigsafe_const; do
+  F11="$TMP_DIR/tl_$MODE"
+  CAS11="$TMP_DIR/cas11_$MODE"
+  mkdir -p "$F11" "$TMP_DIR/out11_${MODE}_a" "$TMP_DIR/out11_${MODE}_b"
+  EXTRA_CONST=""
+  if [ "$MODE" = "sigsafe_const" ]; then
+    EXTRA_CONST="pub let K_SAFE : Int = 7"
+  fi
+  cat > "$F11/c.pion" <<PION
+pub struct BoxS { mut s : String }
+$EXTRA_CONST
+fn init_tl() -> Int { 42 }
+#thread_local pub let SIB_TL : Int = init_tl()
+PION
+  cat > "$F11/b.pion" <<'PION'
+pub fn sib_work() -> Int { 1 }
+PION
+  cat > "$F11/a.pion" <<'PION'
+pub fn caller(h : BoxS) -> Int {
+  let s = h.s
+  let _ = sib_work()
+  s.length()
+}
+pub fn main(w : World) -> Unit {
+  let h = BoxS::{ s: "initial_long_heap_string_1234567890" }
+  io_println(w, "tl=" + caller(h).to_string())
+}
+PION
+  env PION_CACHE_DIR="$CAS11" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_a/app.bin" \
+    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_a" || { cat "$TMP_DIR/err11_${MODE}_a" >&2; fail "tl $MODE cold failed"; }
+  [ "$("$TMP_DIR/out11_${MODE}_a/app.bin")" = "tl=35" ] || fail "tl $MODE cold wrong output"
+  n_fsum11_cold=$(ls "$CAS11"/usig/*.fsum 2>/dev/null | wc -l | tr -d ' ')
+  [ "$n_fsum11_cold" -eq 0 ] || fail "tl $MODE cold build recorded lite .fsum ($n_fsum11_cold)"
+  # Body-only edit in b.pion adds a read of sibling #thread_local SIB_TL:
+  # incremental build under PION_SIG_VERIFY_DEMAND=1 must escalate, invalidate sigs_hash, and match cold!
+  cat > "$F11/b.pion" <<'PION'
+pub fn sib_work() -> Int { SIB_TL }
+PION
+  env PION_CACHE_DIR="$CAS11" PION_SIG_VERIFY_DEMAND=1 PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out11_${MODE}_b/app.bin" \
+    "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc verify failed"; }
+  grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc want MISS"; }
+  [ "$("$TMP_DIR/out11_${MODE}_b/app.bin")" = "tl=35" ] || fail "tl $MODE inc wrong output"
+done
+echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
 echo "[PASS] fsum_stat_cache"

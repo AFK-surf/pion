@@ -3503,3 +3503,45 @@ test "stub: string literal raw \\xHH bytes and U+E080..U+E0FF scalars round-trip
   }
   assert_true(seen, "dflt present")
 }
+
+///|
+test "sig: #feff cpat?: and tl?: round-trip and #thread_local invalidation" {
+  // 1. format_feff_effect_line / parse_feff_lines lossless round-trip with cpat?: and tl?: callees
+  let raw_line = "#feff helper||cnt|cpat?:TARGET,cpat?:dep::K,tl?:dep::MAX|a1,c2"
+  let parsed = parse_feff_lines([raw_line])
+  match parsed.get("helper") {
+    Some(eff) => {
+      assert_eq(format_feff_effect_line("helper", eff), raw_line)
+      assert_eq(eff.callees.length(), 3)
+      assert_eq(eff.callees[0], "cpat?:TARGET")
+      assert_eq(eff.callees[1], "cpat?:dep::K")
+      assert_eq(eff.callees[2], "tl?:dep::MAX")
+    }
+    None => assert_true(false, "expected parsed helper #feff")
+  }
+
+  // 2. Adding `#thread_local` to a sibling const flips reader's `#feff` to `FA||` and changes `sigs_hash`
+  let a_src = "pub fn read_k() -> Int { K }\n"
+  let b_plain = "pub let K : Int = 7\n"
+  let b_tl = "#thread_local pub let K : Int = 7\n"
+  let pr_a = parse_source("a.pion", a_src)
+  let pr_b0 = parse_source("b.pion", b_plain)
+  let pr_b1 = parse_source("b.pion", b_tl)
+  let sig_a = emit_file_sig_entries(pr_a.file)
+  let sum0 = summarize_file_sigs("tl_inv", [sig_a, emit_file_sig_entries(pr_b0.file)])
+  let sum1 = summarize_file_sigs("tl_inv", [sig_a, emit_file_sig_entries(pr_b1.file)])
+  assert_true(sum0.sigs_hash != sum1.sigs_hash, "adding #thread_local must invalidate sigs_hash")
+  match sum0.unit_fn_effects.get("read_k") {
+    Some(e0) => assert_true(!e0.writes_any && !e0.mutates_any_array, "plain const read must stay pure")
+    None => assert_true(false, "missing read_k in sum0")
+  }
+  match sum1.unit_fn_effects.get("read_k") {
+    Some(e1) => assert_true(e1.writes_any && e1.mutates_any_array, "sibling #thread_local read must taint #feff to FA")
+    None => assert_true(false, "missing read_k in sum1")
+  }
+  // Lite sigs must escalate when `#thread_local` is present alongside `#sig-lite`
+  assert_true(
+    summarize_file_sigs_try_lite("tl_inv", [emit_file_sig_entries_lite(pr_a.file), emit_file_sig_entries_lite(pr_b1.file)]) is None,
+    "summarize_file_sigs_try_lite must escalate on #thread_local + #sig-lite",
+  )
+}

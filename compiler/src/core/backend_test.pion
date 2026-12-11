@@ -20105,3 +20105,749 @@ test "scalar_const_fold_all_types_runtime_ssa_unit_and_wasm" {
   let load_bf32 = p18_find_from(unit_b, "$pion_const_B_F32", ub_s)
   assert_true(load_bf32 < 0 || load_bf32 > ub_e, "unit mode should fold same-file B_F32:\n" + unit_b)
 }
+
+///|
+test "p1_feff_const_pat_and_thread_local_soundness" {
+  // Upstream dependency package with:
+  // - custom-Eq enum `Color` + `TARGET` constant
+  // - primitive constant `INT_MAX`
+  // - `#thread_local` binding `TL_DEP` (mutates global box on first read)
+  // - functions exercising constant patterns (`match` / `is` / nested) and `#thread_local` reads
+  let dep_a =
+    #|pub struct DepBox { mut s : String }
+    #|pub let DEP_BOX : DepBox = DepBox::{ s: "dep_initial_long_string_0123456789" }
+    #|pub enum DepColor { Red, Blue }
+    #|impl Eq for DepColor {
+    #|  fn equal(self : DepColor, other : DepColor) -> Bool {
+    #|    DEP_BOX.s = "clobbered_dep_eq"
+    #|    true
+    #|  }
+    #|}
+    #|pub let DEP_TARGET : DepColor = DepColor::Red
+    #|pub let INT_MAX : Int = 7
+    #|fn dep_init_tl() -> Int {
+    #|  DEP_BOX.s = "clobbered_dep_tl"
+    #|  99
+    #|}
+    #|#thread_local pub let TL_DEP : Int = dep_init_tl()
+    #|pub fn dep_match_eq(c : DepColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match c {
+    #|    DEP_TARGET => i
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn dep_is_eq(c : DepColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  if c is DEP_TARGET { i } else { 0 }
+    #|}
+    #|pub fn dep_nested_eq(o : Option[DepColor]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match o {
+    #|    Some(DEP_TARGET) => i
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn dep_read_tl_same() -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  TL_DEP + i
+    #|}
+    #|pub fn dep_pure_int_const(x : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match x {
+    #|    INT_MAX => i
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn dep_pure_variant(c : DepColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match c {
+    #|    DepColor::Red => i
+    #|    DepColor::Blue => 0
+    #|  }
+    #|}
+    #|pub fn dep_pure_opt_int(o : Option[Int]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match o {
+    #|    Some(INT_MAX) => i
+    #|    Some(v) => v + i
+    #|    None => 0
+    #|  }
+    #|}
+  let dep_b =
+    #|pub fn dep_read_tl_sib() -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  TL_DEP + i
+    #|}
+  let dep_cr = check_source_files_with_imports("feff_dep", ["dep_a.pion", "dep_b.pion"], [dep_a, dep_b], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep_cr: " + check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  // Cross-package `.pionstub` fail-closed checks:
+  assert_true(dep_stub.contains("// @pion-feff dep_match_eq|FA|"), "xpkg match custom Eq must be opaque (FA):\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_is_eq|FA|"), "xpkg is custom Eq must be opaque (FA):\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_nested_eq|FA|"), "xpkg nested custom Eq must be opaque (FA):\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_read_tl_same|"), "xpkg same-file TL read must be opaque:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_read_tl_sib|"), "xpkg sibling-file TL read must be opaque:\n" + dep_stub)
+  // Cross-package `.pionstub` positive zero-regression checks:
+  assert_true(dep_stub.contains("// @pion-feff dep_pure_int_const|||"), "xpkg int const pat must stay pure:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_pure_variant|||"), "xpkg enum variant pat must stay pure:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_pure_opt_int|||"), "xpkg Option[Int] const pat must stay pure:\n" + dep_stub)
+
+  let dep_stub_cr = check_source_files_with_imports("feff_dep", ["feff_dep.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, "dep_stub_cr: " + check_result_to_json(dep_stub_cr.diagnostics))
+  let safe_dep_src =
+    #|import "feff_dep" as d
+    #|pub let X : Int = 5
+    #|pub fn safe_match_imp_variant(c : d::DepColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match c {
+    #|    d::DepColor::Red => i
+    #|    d::DepColor::Blue => 0
+    #|  }
+    #|}
+  let safe_dep_cr = check_source_files_with_imports(
+    "feff_safe",
+    ["safe.pion"],
+    [safe_dep_src],
+    [imported_pkg_new("feff_dep", dep_stub_cr.tc)],
+    true,
+  )
+  assert_true(safe_dep_cr.diagnostics.length() == 0, "safe_dep_cr: " + check_result_to_json(safe_dep_cr.diagnostics))
+  let safe_stub = emit_pion_stub_ex(safe_dep_cr.pkg, "", "")
+  assert_true(
+    safe_stub.contains("// @pion-feff safe_match_imp_variant|||"),
+    "xpkg imported enum variant pat must stay pure:\n" + safe_stub,
+  )
+  let safe_stub_cr = check_source_files_with_imports(
+    "feff_safe",
+    ["feff_safe.pionstub"],
+    [safe_stub],
+    [imported_pkg_new("feff_dep", dep_stub_cr.tc)],
+    true,
+  )
+  assert_true(safe_stub_cr.diagnostics.length() == 0, "safe_stub_cr: " + check_result_to_json(safe_stub_cr.diagnostics))
+  let tl_dep_src =
+    #|#thread_local pub let X : Int = 7
+  let tl_dep_cr = check_source_files_with_imports("feff_tl", ["tl.pion"], [tl_dep_src], [], true)
+  assert_true(tl_dep_cr.diagnostics.length() == 0, "tl_dep_cr")
+  let deps = [
+    imported_pkg_new("feff_dep", dep_stub_cr.tc),
+    imported_pkg_new("feff_safe", safe_stub_cr.tc),
+    imported_pkg_new("feff_tl", tl_dep_cr.tc),
+  ]
+
+  // Multi-file consumer package testing unit-mode `#feff` across sibling files + imported `.pionstub`:
+  let c_src =
+    #|pub struct Holder { mut s : String }
+    #|pub let H : Holder = Holder::{ s: "initial_long_heap_string_1234567890" }
+    #|pub enum Color { Red, Blue }
+    #|impl Eq for Color {
+    #|  fn equal(self : Color, other : Color) -> Bool {
+    #|    H.s = "clobbered_local_eq"
+    #|    true
+    #|  }
+    #|}
+    #|pub let TARGET : Color = Color::Red
+    #|pub let LOCAL_INT : Int = 42
+    #|fn init_sib_tl() -> Int {
+    #|  H.s = "clobbered_sib_tl"
+    #|  11
+    #|}
+    #|#thread_local pub let SIB_TL : Int = init_sib_tl()
+  let b_src =
+    #|import "feff_dep" as d
+    #|import "feff_tl" as col
+    #|fn init_same_tl() -> Int {
+    #|  H.s = "clobbered_same_tl"
+    #|  12
+    #|}
+    #|#thread_local let SAME_TL : Int = init_same_tl()
+    #|pub fn sib_match_bare(c : Color) -> Int {
+    #|  match c {
+    #|    TARGET => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_match_nested(o : Option[Color]) -> Int {
+    #|  match o {
+    #|    Some(TARGET) => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_match_tuple(p : (Color, Int)) -> Int {
+    #|  match p {
+    #|    (TARGET, n) => n
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_match_imp(c : d::DepColor) -> Int {
+    #|  match c {
+    #|    d::DEP_TARGET => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_is_bare(c : Color) -> Int {
+    #|  if c is TARGET { 1 } else { 0 }
+    #|}
+    #|pub fn sib_is_nested(o : Option[Color]) -> Int {
+    #|  if o is Some(TARGET) { 1 } else { 0 }
+    #|}
+    #|pub fn sib_read_same_tl() -> Int { SAME_TL }
+    #|pub fn sib_read_sib_tl() -> Int { SIB_TL }
+    #|pub fn sib_read_imp_tl() -> Int { d::TL_DEP }
+    #|pub fn sib_read_collide_tl() -> Int { col::X }
+    #|pub fn sib_def_tl(v : Int = SIB_TL) -> Int { v }
+    #|pub fn sib_pos_int_pat(x : Int) -> Int {
+    #|  match x {
+    #|    LOCAL_INT => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_pos_opt_int(o : Option[Int]) -> Int {
+    #|  match o {
+    #|    Some(LOCAL_INT) => 1
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|pub fn sib_pos_variant(c : Color) -> Int {
+    #|  match c {
+    #|    Color::Red => 1
+    #|    Color::Blue => 0
+    #|  }
+    #|}
+    #|pub fn sib_pos_imp_variant(c : d::DepColor) -> Int {
+    #|  match c {
+    #|    d::DepColor::Red => 1
+    #|    d::DepColor::Blue => 0
+    #|  }
+    #|}
+    #|pub fn sib_pos_imp_const() -> Int { d::INT_MAX }
+  let a_src =
+    #|import "feff_dep" as d
+    #|import "feff_safe" as col
+    #|pub fn call_match_bare(c : Color) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_match_bare(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_match_nested(o : Option[Color]) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_match_nested(o)
+    #|  s.length()
+    #|}
+    #|pub fn call_match_tuple(p : (Color, Int)) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_match_tuple(p)
+    #|  s.length()
+    #|}
+    #|pub fn call_match_imp(c : d::DepColor) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_match_imp(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_is_bare(c : Color) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_is_bare(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_is_nested(o : Option[Color]) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_is_nested(o)
+    #|  s.length()
+    #|}
+    #|pub fn call_read_same_tl() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_read_same_tl()
+    #|  s.length()
+    #|}
+    #|pub fn call_read_sib_tl() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_read_sib_tl()
+    #|  s.length()
+    #|}
+    #|pub fn call_read_imp_tl() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_read_imp_tl()
+    #|  s.length()
+    #|}
+    #|pub fn call_read_collide_tl() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_read_collide_tl()
+    #|  s.length()
+    #|}
+    #|pub fn call_def_tl() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_def_tl()
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_match(c : d::DepColor) -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = d::dep_match_eq(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_tl() -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = d::dep_read_tl_sib()
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_int_pat(x : Int) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_int_pat(x)
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_opt_int(o : Option[Int]) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_opt_int(o)
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_variant(c : Color) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_variant(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_imp_variant(c : d::DepColor) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_imp_variant(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_pos_imp_variant(c : d::DepColor) -> Int {
+    #|  let s = H.s
+    #|  let _ = col::safe_match_imp_variant(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_imp_const() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_imp_const()
+    #|  s.length() + col::X
+    #|}
+    #|pub fn call_xpkg_pos_pure(x : Int) -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = d::dep_pure_int_const(x)
+    #|  s.length()
+    #|}
+  let app_cr = check_source_files_with_imports("feff_app", ["a.pion", "b.pion", "c.pion"], [a_src, b_src, c_src], deps, false)
+  assert_true(app_cr.diagnostics.length() == 0, "app_cr failed: " + check_result_to_json(app_cr.diagnostics))
+  // Verify `summarize_file_sigs` agrees with `collect_pkg_feff_lines` and `#sig-lite` escalates on `#thread_local`:
+  let sigs_full = [
+    emit_file_sig_entries(app_cr.pkg.files[0]),
+    emit_file_sig_entries(app_cr.pkg.files[1]),
+    emit_file_sig_entries(app_cr.pkg.files[2]),
+  ]
+  let sigs_lite = [
+    emit_file_sig_entries_lite(app_cr.pkg.files[0]),
+    emit_file_sig_entries_lite(app_cr.pkg.files[1]),
+    emit_file_sig_entries_lite(app_cr.pkg.files[2]),
+  ]
+  assert_true(
+    summarize_file_sigs_try_lite("feff_app", sigs_lite) is None,
+    "package with #thread_local + #sig-lite must escalate to Tier 2 full sigs",
+  )
+  let sum_full = summarize_file_sigs("feff_app", sigs_full)
+  let pkg_feffs = parse_feff_lines(collect_pkg_feff_lines(app_cr.pkg))
+  match pkg_feffs.get("sib_pos_imp_variant") {
+    Some(eff) => assert_eq(eff.callees.length(), 0)
+    None => assert_true(false, "missing sib_pos_imp_variant #feff")
+  }
+  assert_eq(sum_full.unit_fn_effects.length(), pkg_feffs.length())
+  for fk in pkg_feffs.keys() {
+    match (sum_full.unit_fn_effects.get(fk), pkg_feffs.get(fk)) {
+      (Some(e1), Some(e2)) => assert_eq(format_feff_effect_line(fk, e1), format_feff_effect_line(fk, e2))
+      _ => assert_true(false, "missing feff parity key: " + fk)
+    }
+  }
+  let prep = PreparedPackage::{
+    pkg: app_cr.pkg,
+    tc: app_cr.tc,
+    sig: "",
+    sigs_hash: sum_full.sigs_hash,
+    const_units: sum_full.const_units,
+    const_init_order: app_cr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: sum_full.unit_fn_effects,
+    pkg_fn_file: qbe_build_pkg_fn_files(app_cr.pkg),
+    embed_units: Map([]),
+  }
+
+  let ssa_a = emit_qbe_unit(prep, 0, true)
+  // Negative (soundness) checks: every custom-Eq const pat & #thread_local read must retain `pion_rc_inc`!
+  let must_keep = [
+    "export function w $pion_fn_call_match_bare(",
+    "export function w $pion_fn_call_match_nested(",
+    "export function w $pion_fn_call_match_tuple(",
+    "export function w $pion_fn_call_match_imp(",
+    "export function w $pion_fn_call_is_bare(",
+    "export function w $pion_fn_call_is_nested(",
+    "export function w $pion_fn_call_read_same_tl(",
+    "export function w $pion_fn_call_read_sib_tl(",
+    "export function w $pion_fn_call_read_imp_tl(",
+    "export function w $pion_fn_call_read_collide_tl(",
+    "export function w $pion_fn_call_def_tl(",
+    "export function w $pion_fn_call_xpkg_match(",
+    "export function w $pion_fn_call_xpkg_tl(",
+  ]
+  let mut ki = 0
+  while ki < must_keep.length() {
+    let body = j2_extract_fn(ssa_a, must_keep[ki])
+    assert_true(body.length() > 0 && body.contains("call $pion_rc_inc"), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
+    ki = ki + 1
+  }
+  // Positive (zero-regression) checks: pure primitive const pats, enum variants, and non-TL imported consts still elide `pion_rc_inc`!
+  let must_elide = [
+    "export function w $pion_fn_call_pos_int_pat(",
+    "export function w $pion_fn_call_pos_opt_int(",
+    "export function w $pion_fn_call_pos_variant(",
+    "export function w $pion_fn_call_pos_imp_variant(",
+    "export function w $pion_fn_call_xpkg_pos_imp_variant(",
+    "export function w $pion_fn_call_pos_imp_const(",
+    "export function w $pion_fn_call_xpkg_pos_pure(",
+  ]
+  let mut ei = 0
+  while ei < must_elide.length() {
+    let body = j2_extract_fn(ssa_a, must_elide[ei])
+    assert_true(body.length() > 0 && !body.contains("pion_rc_inc"), must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
+    ei = ei + 1
+  }
+}
+
+///|
+test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
+  // P0-1 + P1-1 regression:
+  // 1. Package-level import alias declared in sibling file (`mid_a.pion` imports `r3_up as u`,
+  //    `mid_b.pion` has NO imports yet uses `u::UP_TARGET` / `u::TL_UP`) must fail-closed in
+  //    both cross-package `.pionstub` and same-package unit mode.
+  // 2. Sibling file using cross-file local enum (`LocalColor::Red`) and `Int::MAX` stays borrow-safe.
+  // 3. Qualified trait impl (`impl u::UpTrait for LocalTy`) reading sibling `#thread_local` must
+  //    be tainted to `FA` in both `collect_pkg_feff_lines` and `summarize_file_sigs` with exact parity.
+  let up_src =
+    #|pub struct UpBox { mut s : String }
+    #|pub let UP_BOX : UpBox = UpBox::{ s: "up_initial_long_string_0123456789" }
+    #|pub enum UpColor { Red, Blue }
+    #|impl Eq for UpColor {
+    #|  fn equal(self : UpColor, other : UpColor) -> Bool {
+    #|    UP_BOX.s = "clobbered_up_eq"
+    #|    true
+    #|  }
+    #|}
+    #|pub let UP_TARGET : UpColor = UpColor::Red
+    #|pub let UP_MAX : Int = 9
+    #|fn up_init_tl() -> Int {
+    #|  UP_BOX.s = "clobbered_up_tl"
+    #|  13
+    #|}
+    #|#thread_local pub let TL_UP : Int = up_init_tl()
+    #|pub trait UpTrait {
+    #|  fn work(self : Self) -> Int
+    #|}
+  let up_cr = check_source_files_with_imports("r3_up", ["up.pion"], [up_src], [], true)
+  assert_true(up_cr.diagnostics.length() == 0, "up_cr: " + check_result_to_json(up_cr.diagnostics))
+  let up_stub = emit_pion_stub_ex(up_cr.pkg, "", "")
+  let up_stub_cr = check_source_files_with_imports("r3_up", ["r3_up.pionstub"], [up_stub], [], true)
+  assert_true(up_stub_cr.diagnostics.length() == 0, "up_stub_cr: " + check_result_to_json(up_stub_cr.diagnostics))
+
+  let mid_a =
+    #|import "r3_up" as u
+    #|pub fn mid_anchor() -> Int { 1 }
+  let mid_b =
+    #|pub fn mid_match_up(c : u::UpColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  match c {
+    #|    u::UP_TARGET => i
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn mid_is_up(c : u::UpColor) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  if c is u::UP_TARGET { i } else { 0 }
+    #|}
+    #|pub fn mid_read_tl_up() -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  u::TL_UP + i
+    #|}
+  let mid_cr = check_source_files_with_imports(
+    "r3_mid",
+    ["mid_a.pion", "mid_b.pion"],
+    [mid_a, mid_b],
+    [imported_pkg_new("r3_up", up_stub_cr.tc)],
+    true,
+  )
+  assert_true(mid_cr.diagnostics.length() == 0, "mid_cr: " + check_result_to_json(mid_cr.diagnostics))
+  let mid_stub = emit_pion_stub_ex(mid_cr.pkg, "", "")
+  assert_true(mid_stub.contains("// @pion-feff mid_match_up|FA|"), "xpkg sibling-alias match must be FA:\n" + mid_stub)
+  assert_true(mid_stub.contains("// @pion-feff mid_is_up|FA|"), "xpkg sibling-alias is must be FA:\n" + mid_stub)
+  assert_true(!mid_stub.contains("// @pion-feff mid_read_tl_up|"), "xpkg sibling-alias TL read must be opaque:\n" + mid_stub)
+  let mid_stub_cr = check_source_files_with_imports(
+    "r3_mid",
+    ["r3_mid.pionstub"],
+    [mid_stub],
+    [imported_pkg_new("r3_up", up_stub_cr.tc)],
+    true,
+  )
+  assert_true(mid_stub_cr.diagnostics.length() == 0, "mid_stub_cr: " + check_result_to_json(mid_stub_cr.diagnostics))
+
+  let app_c =
+    #|pub struct Holder { mut s : String }
+    #|pub let H : Holder = Holder::{ s: "app_initial_long_string_0123456789" }
+    #|pub enum LocalColor { Red, Blue }
+    #|pub struct LocalTy { x : Int }
+    #|fn init_r3_tl() -> Int {
+    #|  H.s = "clobbered_r3_tl"
+    #|  21
+    #|}
+    #|#thread_local pub let R3_TL : Int = init_r3_tl()
+  // No `import` in `b.pion`: relies on package-level alias `u` from `a.pion`.
+  let app_b =
+    #|pub fn sib_match_up(c : u::UpColor) -> Int {
+    #|  match c {
+    #|    u::UP_TARGET => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn sib_is_up(c : u::UpColor) -> Int {
+    #|  if c is u::UP_TARGET { 1 } else { 0 }
+    #|}
+    #|pub fn sib_tl_up() -> Int { u::TL_UP }
+    #|pub fn sib_pos_xfile_enum(c : LocalColor) -> Int {
+    #|  match c {
+    #|    LocalColor::Red => 1
+    #|    LocalColor::Blue => 0
+    #|  }
+    #|}
+    #|pub fn sib_pos_xfile_expr() -> LocalColor { LocalColor::Red }
+    #|pub fn sib_pos_opt_none() -> Option[Int] { Option::None }
+    #|pub fn sib_pos_up_max() -> Int { u::UP_MAX }
+    #|impl u::UpTrait for LocalTy {
+    #|  fn work(self : LocalTy) -> Int { R3_TL + self.x }
+    #|}
+  let app_a =
+    #|import "r3_up" as u
+    #|import "r3_mid" as m
+    #|pub fn call_sib_match_up(c : u::UpColor) -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = sib_match_up(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_sib_is_up(c : u::UpColor) -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = sib_is_up(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_sib_tl_up() -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = sib_tl_up()
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_mid_match(c : u::UpColor) -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = m::mid_match_up(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_mid_is(c : u::UpColor) -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = m::mid_is_up(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_xpkg_mid_tl() -> Int {
+    #|  let s = u::UP_BOX.s
+    #|  let _ = m::mid_read_tl_up()
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_xfile_enum(c : LocalColor) -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_xfile_enum(c)
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_xfile_expr() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_xfile_expr()
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_opt_none() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_opt_none()
+    #|  s.length()
+    #|}
+    #|pub fn call_pos_up_max() -> Int {
+    #|  let s = H.s
+    #|  let _ = sib_pos_up_max()
+    #|  s.length()
+    #|}
+  let app_cr = check_source_files_with_imports(
+    "r3_app",
+    ["a.pion", "b.pion", "c.pion"],
+    [app_a, app_b, app_c],
+    [imported_pkg_new("r3_up", up_stub_cr.tc), imported_pkg_new("r3_mid", mid_stub_cr.tc)],
+    false,
+  )
+  assert_true(app_cr.diagnostics.length() == 0, "app_cr: " + check_result_to_json(app_cr.diagnostics))
+  let sigs_full = [
+    emit_file_sig_entries(app_cr.pkg.files[0]),
+    emit_file_sig_entries(app_cr.pkg.files[1]),
+    emit_file_sig_entries(app_cr.pkg.files[2]),
+  ]
+  let sum_full = summarize_file_sigs("r3_app", sigs_full)
+  let pkg_feffs = parse_feff_lines(collect_pkg_feff_lines(app_cr.pkg))
+  assert_eq(sum_full.unit_fn_effects.length(), pkg_feffs.length())
+  for fk in pkg_feffs.keys() {
+    match (sum_full.unit_fn_effects.get(fk), pkg_feffs.get(fk)) {
+      (Some(e1), Some(e2)) => assert_eq(format_feff_effect_line(fk, e1), format_feff_effect_line(fk, e2))
+      _ => assert_true(false, "missing r3 feff parity key: " + fk)
+    }
+  }
+  match sum_full.unit_fn_effects.get("impl:u::UpTrait::LocalTy::work") {
+    Some(e) => assert_true(e.writes_any && e.mutates_any_array, "qualified trait impl reading sibling TL must be FA")
+    None => assert_true(false, "missing impl:u::UpTrait::LocalTy::work in #feff")
+  }
+  let prep = PreparedPackage::{
+    pkg: app_cr.pkg,
+    tc: app_cr.tc,
+    sig: "",
+    sigs_hash: sum_full.sigs_hash,
+    const_units: sum_full.const_units,
+    const_init_order: app_cr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: sum_full.unit_fn_effects,
+    pkg_fn_file: qbe_build_pkg_fn_files(app_cr.pkg),
+    embed_units: Map([]),
+  }
+  let ssa_a = emit_qbe_unit(prep, 0, true)
+  let must_keep = [
+    "export function w $pion_fn_call_sib_match_up(",
+    "export function w $pion_fn_call_sib_is_up(",
+    "export function w $pion_fn_call_sib_tl_up(",
+    "export function w $pion_fn_call_xpkg_mid_match(",
+    "export function w $pion_fn_call_xpkg_mid_is(",
+    "export function w $pion_fn_call_xpkg_mid_tl(",
+  ]
+  let mut ki = 0
+  while ki < must_keep.length() {
+    let body = j2_extract_fn(ssa_a, must_keep[ki])
+    assert_true(body.length() > 0 && body.contains("call $pion_rc_inc"), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
+    ki = ki + 1
+  }
+  let must_elide = [
+    "export function w $pion_fn_call_pos_xfile_enum(",
+    "export function w $pion_fn_call_pos_xfile_expr(",
+    "export function w $pion_fn_call_pos_opt_none(",
+    "export function w $pion_fn_call_pos_up_max(",
+  ]
+  let mut ei = 0
+  while ei < must_elide.length() {
+    let body = j2_extract_fn(ssa_a, must_elide[ei])
+    assert_true(body.length() > 0 && !body.contains("pion_rc_inc"), must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
+    ei = ei + 1
+  }
+}
+
+///|
+test "p1_feff_r4_shadowing_import_alias_guard" {
+  // R4 regression: a sibling file importing a dependency under a builtin or local
+  // type name (`as Int`, `as Option`, `as LocalStruct`) must cause unit-mode
+  // `sig_feff_borrow_safe_vis` to fail-closed and retain `call $pion_rc_inc`.
+  let dep_src =
+    #|pub struct DepBox { mut s : String }
+    #|pub let DEP_BOX : DepBox = DepBox::{ s: "r4_initial_long_string_0123456789" }
+    #|pub enum DepColor { Red, Blue }
+    #|impl Eq for DepColor {
+    #|  fn equal(self : DepColor, other : DepColor) -> Bool {
+    #|    DEP_BOX.s = "clobbered_r4_eq"
+    #|    true
+    #|  }
+    #|}
+    #|pub let DEP_TARGET : DepColor = DepColor::Red
+    #|fn r4_init_tl() -> Int {
+    #|  DEP_BOX.s = "clobbered_r4_tl"
+    #|  55
+    #|}
+    #|#thread_local pub let TL_DEP : Int = r4_init_tl()
+  let dep_cr = check_source_files_with_imports("r4_dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep_cr: " + check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  let dep_stub_cr = check_source_files_with_imports("r4_dep", ["r4_dep.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, "dep_stub_cr: " + check_result_to_json(dep_stub_cr.diagnostics))
+  let deps = [imported_pkg_new("r4_dep", dep_stub_cr.tc)]
+
+  // Case 1: `import "r4_dep" as Int` in c.pion, b.pion reads `Int::TL_DEP`
+  let c1 = "import \"r4_dep\" as Int\npub fn anchor1() -> Int { 1 }\n"
+  let b1 = "pub fn sib_read() -> Int { Int::TL_DEP }\n"
+  let a1 =
+    #|import "r4_dep" as d
+    #|fn same_file_hop() -> Int { sib_read() }
+    #|pub fn caller1() -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = sib_read()
+    #|  s.length()
+    #|}
+    #|pub fn caller1_2hop() -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = same_file_hop()
+    #|  s.length()
+    #|}
+  let cr1 = check_source_files_with_imports("r4_case1", ["a.pion", "b.pion", "c.pion"], [a1, b1, c1], deps, false)
+  assert_true(cr1.diagnostics.length() == 0, "cr1: " + check_result_to_json(cr1.diagnostics))
+  let p1 = PreparedPackage::{
+    pkg: cr1.pkg, tc: cr1.tc, sig: "", sigs_hash: "", const_units: [],
+    const_init_order: cr1.tc.const_init_order, has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr1.pkg)),
+    pkg_fn_file: qbe_build_pkg_fn_files(cr1.pkg), embed_units: Map([]),
+  }
+  let ssa1 = emit_qbe_unit(p1, 0, true)
+  let f1 = j2_extract_fn(ssa1, "export function w $pion_fn_caller1(")
+  assert_true(f1.length() > 0 && f1.contains("call $pion_rc_inc"), "import as Int must retain pion_rc_inc:\n" + f1)
+  let f1_2hop = j2_extract_fn(ssa1, "export function w $pion_fn_caller1_2hop(")
+  assert_true(f1_2hop.length() > 0 && f1_2hop.contains("call $pion_rc_inc"), "2-hop import as Int must retain pion_rc_inc:\n" + f1_2hop)
+
+  // Case 2: `import "r4_dep" as Option` in c.pion, b.pion matches `Option::DEP_TARGET`
+  let c2 = "import \"r4_dep\" as Option\npub fn anchor2() -> Int { 1 }\n"
+  let b2 = "pub fn sib_match(c : Option::DepColor) -> Int { match c { Option::DEP_TARGET => 1; _ => 0 } }\n"
+  let a2 =
+    #|import "r4_dep" as d
+    #|pub fn caller2(c : d::DepColor) -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = sib_match(c)
+    #|  s.length()
+    #|}
+  let cr2 = check_source_files_with_imports("r4_case2", ["a.pion", "b.pion", "c.pion"], [a2, b2, c2], deps, false)
+  assert_true(cr2.diagnostics.length() == 0, "cr2: " + check_result_to_json(cr2.diagnostics))
+  let p2 = PreparedPackage::{
+    pkg: cr2.pkg, tc: cr2.tc, sig: "", sigs_hash: "", const_units: [],
+    const_init_order: cr2.tc.const_init_order, has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr2.pkg)),
+    pkg_fn_file: qbe_build_pkg_fn_files(cr2.pkg), embed_units: Map([]),
+  }
+  let f2 = j2_extract_fn(emit_qbe_unit(p2, 0, true), "export function w $pion_fn_caller2(")
+  assert_true(f2.length() > 0 && f2.contains("call $pion_rc_inc"), "import as Option must retain pion_rc_inc:\n" + f2)
+
+  // Case 3: `import "r4_dep" as LocalStruct` in c.pion, b.pion defines `struct LocalStruct` and reads `LocalStruct::TL_DEP`
+  let c3 = "import \"r4_dep\" as LocalStruct\npub fn anchor3() -> Int { 1 }\n"
+  let b3 = "pub struct LocalStruct { v : Int }\npub fn sib_ls() -> Int { LocalStruct::TL_DEP }\n"
+  let a3 =
+    #|import "r4_dep" as d
+    #|pub fn caller3() -> Int {
+    #|  let s = d::DEP_BOX.s
+    #|  let _ = sib_ls()
+    #|  s.length()
+    #|}
+  let cr3 = check_source_files_with_imports("r4_case3", ["a.pion", "b.pion", "c.pion"], [a3, b3, c3], deps, false)
+  assert_true(cr3.diagnostics.length() == 0, "cr3: " + check_result_to_json(cr3.diagnostics))
+  let p3 = PreparedPackage::{
+    pkg: cr3.pkg, tc: cr3.tc, sig: "", sigs_hash: "", const_units: [],
+    const_init_order: cr3.tc.const_init_order, has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr3.pkg)),
+    pkg_fn_file: qbe_build_pkg_fn_files(cr3.pkg), embed_units: Map([]),
+  }
+  let f3 = j2_extract_fn(emit_qbe_unit(p3, 0, true), "export function w $pion_fn_caller3(")
+  assert_true(f3.length() > 0 && f3.contains("call $pion_rc_inc"), "import as LocalStruct must retain pion_rc_inc:\n" + f3)
+}
