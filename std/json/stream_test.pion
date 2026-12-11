@@ -448,3 +448,124 @@ test "map_to_string / map_from_str: symmetric with the array pair" {
     Err(e) => debug_assert(e.to_string().contains("trailing"), e.to_string())
   }
 }
+
+fn st_fast_slow(text : String) -> (Double, Double) {
+  let ns = num_scan(num_scan_new(), text, 0)
+  debug_assert(ns.err == "" && ns.end == text.length(), "not a JSON number: " + text)
+  (num_fast_double(ns, text), num_plain(ns, text).to_double().unwrap_or(0.0))
+}
+
+struct FastTally {
+  failed : StringBuilder
+  mut nfail : Int
+  mut nfast : Int
+  mut ntotal : Int
+}
+
+fn st_fast_check(t : FastTally, text : String) -> Unit {
+  let (fast, slow) = st_fast_slow(text)
+  t.ntotal = t.ntotal + 1
+  if fast == fast {
+    t.nfast = t.nfast + 1
+    if fast.to_bits() != slow.to_bits() {
+      t.nfail = t.nfail + 1
+      if t.nfail <= 5 {
+        t.failed.write_string("\n  " + text + ": fast " + st_bits(fast) + " general " + st_bits(slow))
+      }
+    }
+  }
+}
+
+test "Clinger fast path: bit-identical to the general path, and only where exact" {
+  let t = FastTally::{ failed: StringBuilder(), nfail: 0, nfast: 0, ntotal: 0 }
+  // Boundaries: 2^53 and around it, 10^22 / 10^23, signed zeros, subnormals,
+  // long fractions, exponent overflow, leading and trailing zeros.
+  let edges = [
+    "0", "-0", "0.0", "-0.0", "0e5", "-0e-400", "0.000", "1", "-1", "9007199254740991", "9007199254740992",
+    "9007199254740993", "-9007199254740992", "900719925474099.2", "9007199254740992e22", "9007199254740992e-22",
+    "9007199254740993e-22", "90071992547409920", "1e22", "1e23", "-1e22", "1e-22", "1e-23", "1.7976931348623157e308",
+    "1e400", "4.9e-324", "2.2250738585072014e-308", "5e-324", "1e-400", "0.1", "0.2", "0.3", "123.456",
+    "3.141592653589793", "2.718281828459045", "0.30000000000000004", "1.00000000000000000000000000001",
+    "0.000000000000000000001", "0.0000000000000000000001", "0.00000000000000000000001", "1234567890123456789",
+    "12345678901234567890e-10", "100000000000000000000000", "1.5e300", "-2.5E+3", "7E-0", "1e0",
+  ]
+  for s in edges {
+    st_fast_check(t, s)
+  }
+  for s in ["9007199254740992", "1e22", "-0.0", "0.1", "1e-22", "900719925474099.2", "9007199254740992e22"] {
+    let (fast, _) = st_fast_slow(s)
+    debug_assert(fast == fast, s + " should take the fast path")
+  }
+  for s in ["9007199254740993", "1e23", "1e-23", "4.9e-324", "1e400", "1.00000000000000000000000000001", "0.00000000000000000000001"] {
+    let (fast, _) = st_fast_slow(s)
+    debug_assert(fast != fast, s + " must take the general path")
+  }
+  let (negz, _) = st_fast_slow("-0.0")
+  debug_assert(negz.to_bits() == (-0.0).to_bits(), "-0.0 keeps its sign")
+  // Random numbers clustered at the edges of the fast path: 1..17 digits, the
+  // point anywhere, exponents around +/-22 and mantissas around 2^53.
+  let rng = Rng::{ s: 0x243F6A8885A308D3UL }
+  let mut round = 0
+  while round < 20000 {
+    let nd = 1 + rng_next(rng) % 17
+    let m = StringBuilder()
+    if round % 4 == 0 {
+      let base = 9007199254740992L + (rng_next(rng) % 21 - 10).to_int64()
+      m.write_string(base.to_string())
+    } else {
+      let d0 = rng_next(rng) % 9
+      m.write_substring("123456789", d0, d0 + 1)
+      let mut k = 1
+      while k < nd {
+        let dk = rng_next(rng) % 10
+        m.write_substring("0123456789", dk, dk + 1)
+        k = k + 1
+      }
+    }
+    let ms = m.to_string()
+    let cut = rng_next(rng) % (ms.length() + 1)
+    let body = if cut == 0 || cut == ms.length() { ms } else { ms.slice(0, cut) + "." + ms.slice(cut, ms.length()) }
+    let x = rng_next(rng) % 61 - 30
+    let sign = if rng_next(rng) % 2 == 0 { "" } else { "-" }
+    st_fast_check(t, sign + body + (if x == 0 { "" } else { "e" + x.to_string() }))
+    round = round + 1
+  }
+  debug_assert(t.nfail == 0, t.nfail.to_string() + " fast/general mismatches:" + t.failed.to_string())
+  debug_assert(t.nfast * 4 > t.ntotal, "fast path taken " + t.nfast.to_string() + " of " + t.ntotal.to_string())
+}
+
+test "num_scan exponent Int64 saturation does not cancel with long fractions" {
+  // 1. 1e1000000000 keeps exact Int64 exponent; huge exponent saturates >= 10^12.
+  let ns1 = num_scan(num_scan_new(), "1e1000000000", 0)
+  debug_assert(ns1.err == "" && ns1.exp == 1000000000L, "1e1000000000 exp=" + ns1.exp.to_string())
+  let ns2 = num_scan(num_scan_new(), "1e99999999999999999999", 0)
+  debug_assert(ns2.err == "" && ns2.exp >= 1000000000000L, "huge exp=" + ns2.exp.to_string())
+  let ns3 = num_scan(num_scan_new(), "1e-99999999999999999999", 0)
+  debug_assert(ns3.err == "" && ns3.exp <= -1000000000000L, "huge neg exp=" + ns3.exp.to_string())
+  // 2. Small positive control: 0.<100 zeros>1e101 cancels cleanly to 1.0.
+  let sb = StringBuilder()
+  sb.write_string("0.")
+  let mut k = 0
+  while k < 100 {
+    sb.write_char('0')
+    k = k + 1
+  }
+  sb.write_string("1e101")
+  let small_one = sb.to_string()
+  let r_one = reader(small_one).read_double()
+  match r_one {
+    Ok(d) => debug_assert(d == 1.0, "expected 1.0, got " + d.to_string())
+    Err(e) => debug_assert(false, "unexpected error: " + e.to_string())
+  }
+  // 3. Synthetic huge-exponent cancellation guard: fast path returns NaN,
+  //    general path clamps to e400 and reports Range (never Ok(1.0)).
+  let syn = "0.0000000001e1000000000"
+  let nss = num_scan(num_scan_new(), syn, 0)
+  let fd = num_fast_double(nss, syn)
+  debug_assert(fd != fd, "huge exp must bypass fast path")
+  debug_assert(num_plain(nss, syn) == "0.1e400", "num_plain=" + num_plain(nss, syn))
+  match reader(syn).read_double() {
+    Ok(d) => debug_assert(false, "expected Range error, got " + d.to_string())
+    Err(e) => debug_assert(e.kind == Range, "expected Range, got " + e.to_string())
+  }
+}

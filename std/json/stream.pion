@@ -163,16 +163,22 @@ fn rd_err(r : Reader, kind : DecodeErrorKind, reason : String) -> DecodeError {
   DecodeError::{ kind, reason, offset: r.pos, rel: "" }
 }
 
+/// Scanning loops keep the position in a local and store `r.pos` once: a store
+/// to the field on every byte also makes the backend reload `r.src` and its
+/// length on every byte.
 fn rd_skip_ws(r : Reader) -> Unit {
-  let n = r.src.length()
-  while r.pos < n {
-    let c = r.src.code_unit_at(r.pos)
+  let src = r.src
+  let n = src.length()
+  let mut i = r.pos
+  while i < n {
+    let c = src.code_unit_at(i)
     if c == 32 || c == 9 || c == 10 || c == 13 {
-      r.pos = r.pos + 1
+      i = i + 1
     } else {
       break
     }
   }
+  r.pos = i
 }
 
 fn rd_peek(r : Reader) -> Int {
@@ -290,40 +296,46 @@ fn rd_hex4(r : Reader) -> Result[Int, DecodeError] {
 /// the content span goes to `r.sstart..r.send`, the result says whether it
 /// holds escapes. O(length), no allocation.
 fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
-  r.pos = r.pos + 1
-  let start = r.pos
-  let n = r.src.length()
+  let src = r.src
+  let n = src.length()
+  let start = r.pos + 1
+  let mut i = start
   let mut escaped = false
-  while r.pos < n {
-    let c = r.src.code_unit_at(r.pos)
+  while i < n {
+    let c = src.code_unit_at(i)
     if c == 34 {
       r.sstart = start
-      r.send = r.pos
-      r.pos = r.pos + 1
+      r.send = i
+      r.pos = i + 1
       return Ok(escaped)
     }
     if c < 32 {
+      r.pos = i
       return Err(rd_err(r, Syntax, "unescaped control character in string"))
     }
     if c >= 0x80 {
-      let len = utf8_seq_len(r.src, r.pos)
+      let len = utf8_seq_len(src, i)
       if len == 0 {
+        r.pos = i
         return Err(rd_err(r, Utf8, "invalid UTF-8 in string"))
       }
-      r.pos = r.pos + len
+      i = i + len
       continue
     }
     if c != 92 {
-      r.pos = r.pos + 1
+      i = i + 1
       continue
     }
     escaped = true
-    r.pos = r.pos + 1
-    if r.pos >= n {
+    i = i + 1
+    if i >= n {
+      r.pos = i
       return Err(rd_err(r, Syntax, "unterminated string"))
     }
-    let e = r.src.code_unit_at(r.pos)
-    r.pos = r.pos + 1
+    let e = src.code_unit_at(i)
+    i = i + 1
+    // `rd_hex4` / `rd_word` and the errors below work on `r.pos`.
+    r.pos = i
     if e == 117 {
       let hi = rd_hex4(r)?
       if hi >= 0xD800 && hi <= 0xDBFF {
@@ -341,7 +353,9 @@ fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
       r.pos = r.pos - 1
       return Err(rd_err(r, Syntax, "invalid escape character"))
     }
+    i = r.pos
   }
+  r.pos = i
   Err(rd_err(r, Syntax, "unterminated string"))
 }
 
@@ -736,11 +750,16 @@ pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
   Ok(d)
 }
 
-/// The one way text becomes a `Double`: the builtin `String::to_double`
-/// (correctly rounded) of the scanned number `src[start..end)` in its plain
-/// form (`num_plain`), or `Range` when it overflows. `num_scan` has already
-/// checked the JSON grammar.
+/// The one way text becomes a `Double`: Clinger's exact fast path
+/// (`num_fast_double`) when it applies, otherwise the builtin
+/// `String::to_double` (correctly rounded) of the scanned number
+/// `src[start..end)` in its plain form (`num_plain`), or `Range` when it
+/// overflows. `num_scan` has already checked the JSON grammar.
 fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
+  let fast = num_fast_double(r.ns, r.src)
+  if fast == fast {
+    return Ok(fast)
+  }
   match num_plain(r.ns, r.src).to_double() {
     Some(d) => if num_is_finite(d) {
       return Ok(d)
