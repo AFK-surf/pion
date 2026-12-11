@@ -1,31 +1,50 @@
 /-
-Invariants behind the native `pion_str_concat_n` integer scratch parts
-(`qbe_concat_part` in `compiler/src/core/qbe.pion`):
+Invariants behind integer parts of native string `+` chains.
 
-  In a flattened 3..8 part native string concatenation, a built-in
-  `Int` / `Int64` `.to_string()` part (no trait dispatch) is formatted by the
-  existing `pion_strbuf_push_int` into a pseudo `PionString` living in its own
-  nonescaping caller stack slot (8 B `len` + 24 payload bytes), through a
-  stack `PionStrBuf { len = 0, cap = 24, data = slot + 8 }`, instead of a heap
-  temporary from `pion_int_to_str`.
+  Two lowerings of a built-in `Int` / `Int64` `.to_string()` part (no trait
+  dispatch) replace a heap temporary from `pion_int_to_str`:
+  - chains that hold a slice span or have more than 64 parts
+    (`pir_emit_string_add` in `compiler/src/core/pir_qbe.pion`):
+    `pion_strbuf_push_int` formats into a caller stack
+    `PionStrBuf { len = 0, cap = 24, data = slot + 24 }`, writing from the
+    buffer's start;
+  - other chains (`pion_str_concat_mix` in `runtime/pion_rt.c`, 2..64 parts):
+    the runtime formats part `i` backwards from the end of its own 20-byte
+    stack slot `digits[20 * i .. 20 * (i + 1))` and copies the last `len` bytes.
+
+  The model below is the first lowering: `stack` writes the digits and a NUL
+  at the start of the slot and `read` takes a prefix.
 
   1. `width_le`, `no_grow`: a signed 64-bit decimal (magnitude at most 2^63)
-     has at most 19 digits, so digits, sign and NUL fit the 24-byte payload:
-     `pion_strbuf_reserve` (`need = len + add + 1 > cap`) never grows (and so
-     never frees or reallocates) the stack buffer.
+     has at most 19 digits, so digits and sign fit 20 bytes, and digits,
+     sign and NUL fit the 24-byte payload: `pion_strbuf_reserve`
+     (`need = len + add + 1 > cap`) never grows (and so never frees or
+     reallocates) the stack buffer.
+     The 20-byte bound is the arithmetic `pion_str_concat_mix` relies on too.
   2. `extsw_preserves`: the `Int` receiver is widened with `extsw`, which keeps
-     its value, so both paths format the same 64-bit integer.
-  3. `observe`: `pion_str_concat_n` reads only `len` and the first `len`
-     payload bytes, so a stack payload (digits, NUL, stale bytes) and the heap
-     string of the same digits are observationally equal.
-  4. `fill_frame`, `scratch_concat`, `slot_reuse`: every scratch part owns a
-     distinct slot (indexed by its position in the chain), all parts are
-     materialized left to right before `concat_n` reads them, and the result
-     equals the heap path for any initial slot contents, so parts never
-     overwrite each other and a loop may reuse the same slots.
+     its value, so every path formats the same 64-bit integer.
+  3. `observe`: reading `len` bytes from the start of a stack payload (digits,
+     NUL, stale bytes) gives the same bytes as the heap string of the same
+     digits.
+     This is the prefix layout of `pion_strbuf_push_int`; the suffix layout of
+     `pion_str_concat_mix` is not modelled.
+  4. `fill_frame`, `scratch_concat`, `slot_reuse`: assuming every integer part
+     owns a distinct slot indexed by its position in the chain (a premise of
+     the model, `upd` at index `i`), with all parts materialized left to right
+     before the copy reads them, the result equals the heap path for any
+     initial slot contents, so parts never overwrite each other and a loop may
+     reuse the same slots.
 
-The formatter itself is shared (`pion_fmt_i64_end` behind both
-`pion_int_to_str` and `pion_strbuf_push_int`) and kept abstract as `fmt`.
+  Not proved here: that the concatenation is equal when both sides format the
+  same bytes is all the abstract `fmt` gives; the decoding of the `ints` mask,
+  the actual slot addresses, the backwards (suffix) writes of
+  `pion_str_concat_mix`, and that the C code matches this model are checked by
+  tests (`runtime/test_rt.c`, `tests/e2e/p109_concat_scratch`), not by these
+  theorems.
+
+The formatter itself is shared (`pion_fmt_i64_end` behind
+`pion_int_to_str`, `pion_strbuf_push_int` and `pion_str_concat_mix`) and kept
+abstract as `fmt`.
 No imports and no proof holes; plain kernel checks (compatible with both
 standalone `lean -DwarningAsError=true` and `scripts/test-lean.sh`).
 -/

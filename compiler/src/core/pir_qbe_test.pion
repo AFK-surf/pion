@@ -5142,3 +5142,40 @@ test "llbc: sibling snapshots in array, tuple and closure-call operands" {
   let f = fn(p : Int, q : Int, r : Int) -> Int { p * 100 + q * 10 + r }
   assert_eq(f(bx.n, pir_t_snap_set(bx, 9), bx.n), 599)
 }
+
+///|
+test "pir_string_add_int_parts_concat_mix" {
+  // Native `+` chains with a built-in `I32`/`I64.to_string()` part call
+  // `$pion_str_concat_mix` (bit i of the mask = part i is an int64), with no
+  // heap temporary and no stack `PionStrBuf`; Wasm32 keeps the heap path.
+  let src =
+    #|pub fn mix2(n : Int) -> String {
+    #|  "id=" + n.to_string()
+    #|}
+    #|pub fn mix_first(n : Int64, s : String, m : Int) -> String {
+    #|  n.to_string() + ":" + s + "/" + m.to_string()
+    #|}
+    #|pub fn no_ints(a : String, b : String) -> String {
+    #|  a + "-" + b
+    #|}
+  let cr = check_source_files_full("pir_mix", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  let m2_i = pir_test_find_from(ssa, "pion_fn_mix2(", 0)
+  assert_true(m2_i >= 0, ssa)
+  let m2 = ssa.slice(m2_i, pir_test_find_from(ssa, "\n}\n", m2_i))
+  assert_true(m2.contains("call $pion_str_concat_mix(l 2, ") && m2.contains(", l 2)"), m2)
+  assert_true(m2.contains("extsw"), m2)
+  let mf_i = pir_test_find_from(ssa, "pion_fn_mix_first(", 0)
+  assert_true(mf_i >= 0, ssa)
+  let mf = ssa.slice(mf_i, pir_test_find_from(ssa, "\n}\n", mf_i))
+  assert_true(mf.contains("call $pion_str_concat_mix(l 5, ") && mf.contains(", l 17)"), mf)
+  for bad in ["$pion_int_to_str(", "$pion_strbuf_push_int(", "$pion_str_concat_n(", "$pion_str_concat_spans("] {
+    assert_true(!m2.contains(bad) && !mf.contains(bad), bad + "\n" + m2 + mf)
+  }
+  let ni_i = pir_test_find_from(ssa, "pion_fn_no_ints(", 0)
+  let ni = ssa.slice(ni_i, pir_test_find_from(ssa, "\n}\n", ni_i))
+  assert_true(ni.contains("call $pion_str_concat_n(l 3, ") && !ni.contains("concat_mix"), ni)
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wssa.contains("pion_str_concat_mix") && wssa.contains("$pion_int_to_str("), wssa)
+}

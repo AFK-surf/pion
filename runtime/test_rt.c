@@ -5877,6 +5877,43 @@ static void test_w1_string_span_map_entry(void) {
     for (int i = 0; i < 40; i++) assert(wide->data[i] == raw[i % 6]);
     pion_rc_dec(wide);
 
+    /* 2b. pion_str_concat_mix: int parts (mask bits) spelled like pion_int_to_str,
+     * at every width and sign, NULL / embedded-NUL string parts, bit 63, no RC change. */
+    {
+        int64_t vals[] = {0, 1, -1, 9, -9, 10, -10, 99, 100, 999999999999999999LL,
+                          1000000000000000000LL, INT64_MAX, INT64_MIN, INT64_MIN + 1};
+        for (size_t k = 0; k < sizeof(vals) / sizeof(vals[0]); k++) {
+            int64_t mp[3] = {(int64_t)(intptr_t)s, vals[k], 0};
+            PionString *got = (PionString *)pion_str_concat_mix(3, mp, 2);
+            PionString *num = (PionString *)pion_int_to_str(vals[k]);
+            assert(got->len == 6 + num->len && got->data[got->len] == '\0');
+            assert(memcmp(got->data, s->data, 6) == 0 && memcmp(got->data + 6, num->data, (size_t)num->len) == 0);
+            pion_rc_dec(num);
+            pion_rc_dec(got);
+        }
+        PionString *empty = (PionString *)pion_str_concat_mix(0, NULL, 0);
+        assert(empty->len == 0 && empty->data[0] == '\0');
+        pion_rc_dec(empty);
+        int64_t mp64[64];
+        uint64_t mask = 0;
+        for (int i = 0; i < 64; i++) {
+            if (i % 2) {
+                mp64[i] = i == 63 ? INT64_MIN : -i;
+                mask |= 1ULL << i;
+            } else {
+                mp64[i] = (int64_t)(intptr_t)s;
+            }
+        }
+        PionString *m64 = (PionString *)pion_str_concat_mix(64, mp64, mask);
+        int64_t want = 0;
+        for (int i = 0; i < 64; i++) want += (i % 2) ? (i == 63 ? 20 : (i < 10 ? 2 : 3)) : 6;
+        assert(m64->len == want && m64->data[want] == '\0');
+        assert(memcmp(m64->data + want - 20, "-9223372036854775808", 20) == 0);
+        assert(memcmp(m64->data + 6, "-1", 2) == 0 && memcmp(m64->data, s->data, 6) == 0);
+        assert(w1_rc(s) == 1 && w1_rc(m64) == 1);
+        pion_rc_dec(m64);
+    }
+
     /* 3. Builder appends of validated slices (sb.write_string(s.slice(lo, hi))):
      * pion_str_slice_data checks the bounds, pion_strbuf_push_slice appends them;
      * empty ranges are no-ops and growth keeps the prefix. */
@@ -9143,6 +9180,15 @@ int main(int argc, char **argv) {
             /* Run under a small RLIMIT_STACK (`ulimit -s 1024`): spawn
              * workers must still get their explicit 8 MiB stacks. */
             test_mt_spawn_stack_8mib();
+            return 0;
+        } else if (strcmp(argv[i], "--mix-over64") == 0) {
+            /* 65 parts break the compiler's 0..64 contract: rejected before any
+             * slot is read (dies with the length error, no out-of-bounds write). */
+            int64_t parts[65] = {0};
+            (void)pion_str_concat_mix(65, parts, 0);
+            return 0;
+        } else if (strcmp(argv[i], "--mix-neg") == 0) {
+            (void)pion_str_concat_mix(-1, NULL, 0);
             return 0;
         } else if (strcmp(argv[i], "--tl-reentry") == 0) {
             (void)pion_tl_get(&g_tl_cell_rec, tl_init_rec, 0);

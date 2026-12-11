@@ -2196,6 +2196,42 @@ PION_MINSIZE void *pion_str_concat_spans(int64_t count, const PionStrSpan *parts
     return pion_concat_parts(count, parts, 1);
 }
 
+/* String `+` chain of n <= 64 parts: slot i is an int64 spelled in decimal when
+ * bit i of ints is set, else a PionString pointer (0 = empty); every slot is read
+ * as an int64 (one integer ABI, no pointer/integer aliasing). n outside 0..64
+ * breaks the compiler's contract and dies like an over-long string. Each int is
+ * formatted once, into its own 20-byte stack slot (sign + 19 digits), then one
+ * allocation is filled; no part's reference count changes. */
+PION_MINSIZE void *pion_str_concat_mix(int64_t n, const int64_t *parts, uint64_t ints) {
+    char digits[64 * 20];
+    int64_t lens[64];
+    int64_t total = 0;
+    if ((uint64_t)n > 64) pion_die_len();
+    for (int64_t i = 0; i < n; i++) {
+        int64_t len = 0;
+        if ((ints >> i) & 1) {
+            char *end = digits + 20 * (i + 1);
+            len = (int64_t)(end - pion_fmt_i64_end(parts[i], end));
+        } else if (parts[i]) {
+            len = ((const PionString *)(intptr_t)parts[i])->len;
+        }
+        if ((uint64_t)len > (uint64_t)(PION_MAX_CONTAINER_LEN - total)) pion_die_len();
+        total += len;
+        lens[i] = len;
+    }
+    PionString *out = pion_str_alloc_checked(total);
+    char *dst = out->data;
+    for (int64_t i = 0; i < n; i++) {
+        if (lens[i] > 0) {
+            const char *src = ((ints >> i) & 1) ? digits + 20 * (i + 1) - lens[i]
+                                                 : ((const PionString *)(intptr_t)parts[i])->data;
+            memcpy(dst, src, (size_t)lens[i]);
+            dst += lens[i];
+        }
+    }
+    return out;
+}
+
 /* Equality of n bytes; n may be 0 and neither buffer is read past n. */
 static PION_SIZE_EQ int32_t pion_mem_eq_fast(const char *a, const char *b, size_t n) {
     if (n == 0) return 1;
