@@ -7,7 +7,7 @@ Every repository that builds or tests with Pion follows a single-job, fast-feedb
 - **Hard cap**: `timeout-minutes: 3` on every job.
 - **Target**: `<= 60 s` wall clock per job, measured from `JOB_START_EPOCH` in step 1 and checked on `if: always()` in the final step (`::warning title=CI duration > 60s::...`).
 - **Cache warming**: every workflow with `pull_request` MUST also trigger on default-branch `push` (e.g. `push: branches: [main]`) so PRs read warm caches instead of cold-bootstrapping on every run.
-- **No job splitting or matrix sharding**: **NEVER** split a slow job into multiple jobs or add `strategy.matrix.shard` / `chunk` / `split` / `part` / `batch` to duck under the 3-minute cap. Splitting jobs saturates runner concurrency and causes long queues. Optimize inside the existing single job instead.
+- **No job splitting or matrix sharding**: **NEVER** split a slow job into multiple jobs or add `strategy.matrix.shard` / `chunk` / `split` / `part` / `batch` to duck under the 3-minute cap. Splitting jobs saturates runner concurrency and causes long queues. Optimize inside the existing single job instead. `scripts/check-ci-policy.sh` does not go by axis names: a `strategy.matrix` may expand to several jobs only when every job's `runs-on`, resolved for its combination (`${{ matrix.os }}`, `${{ matrix.cfg.os }}`, `${{ matrix['image'] }}`), selects a different runner pool from every other job's (labels compared as a set, ignoring order and case; a single label equals a one-label list; a mapping is its `group` plus its `labels`; aliases of one image such as `ubuntu-latest` and `ubuntu-24.04` count as different, a known limit), and it must be statically expandable. A matrix on one fixed runner (for example `target: [Core, Protocol]` on `ubuntu-latest`) is `[no-shard]`: cross-compile those targets in a loop inside the one job. A `runs-on` expression it cannot resolve is reported, not guessed. A job listed with `--allow-legacy-shard <workflow>:<job>=<N>` must expand statically to at most N jobs, whatever its axes are called.
 - **Concurrency**: every workflow triggered by an active `pull_request`/`pull_request_target` or a branch `push` defines a top-level `concurrency:` with a non-empty `group:` and an explicit `cancel-in-progress:`. When `push` covers the default branch, `cancel-in-progress` must never cancel default-branch runs: use `${{ github.ref != 'refs/heads/main' }}` (or `false`).
 - **macOS cache keys**: never put `ImageVersion` in a macOS cache key (hosted macOS pools rotate two images, so the key keeps missing); hash `clang --version` + `xcrun --show-sdk-version` instead. On any OS, `${{ env.ImageVersion }}` in a cache key is an empty string unless the workflow/job/step `env:` declares it.
 - **`setup-pion` cache parity** (`[cache-parity]`, always on, repository-wide across workflow files): every `setup-pion` `mode: restore` needs some job that saves the same `prefix`/`slot` (a `mode: save` after a `mode: restore`; `slot` defaults to the job id, `prefix` to `pion`), otherwise the restore is dead. A restore-only job must also run on a runner whose key can match a saver: today that is the same static `runs-on` label set (a sequence compares as a set), because the current CAS key carries os/arch and the host C toolchain fingerprint (`cc_abi`), so `ubuntu-24.04` never hits what `ubuntu-latest` saved. This follows the upstream key derivation (`setup_pion_cache_compatible` in `scripts/check-ci-policy.sh`, relaxed in the same change that narrows the key), not a fixed org rule. Jobs whose `runs-on`, `slot`, `prefix` or `mode` are expressions are skipped.
@@ -471,7 +471,15 @@ jobs:
 
 ## Release Exception: External Apple `notarytool` Wait
 
-Only release jobs that wait on external Apple notarization (`xcrun notarytool submit --wait`) may relax the job-level timeout on tag/dispatch runs. Because `scripts/check-ci-policy.sh` enforces integer `timeout-minutes <= 3` on every job by default, explicitly opt in that audited job with `--allow-notarize-timeout <workflow>:<job>`. Even with the allowlist flag, every non-tag/dispatch-gated `run:` step (excluding the first/last timing steps) MUST explicitly set `timeout-minutes: 3`, and at least one `run:` step MUST be gated on tag/`workflow_dispatch`:
+Only a release job that waits on Apple's notary service may relax its job-level timeout, and only on tag/`workflow_dispatch` runs; opt that job in with `--allow-notarize-timeout <workflow>:<job>` (`allow-notarize-timeouts` in the reusable workflow). The linter then requires:
+
+- the job's `timeout-minutes` is `${{ (<tag/dispatch predicates>) && <N> || <M> }}` with `M` at most the usual cap;
+- **exactly one** tag/`workflow_dispatch`-gated step is the notarization step: its whole `run:` is one line, `xcrun notarytool submit <file> ... --wait` (to wrap it, fold it with YAML's `run: >-`; a backslash continuation is not accepted), the file first, every argument a plain word or a quoted `"$VAR"` / `"${VAR}"`. No `;`, `&&`, `||`, pipe, `$(...)`, backquote, redirection, second line, `--help` or `--version`;
+- that step's `if:` is the same condition, character for character apart from spaces and `${{ }}`, as the one in the job's `timeout-minutes`; its effective `shell` (the step's, else `defaults.run.shell` of the job, else of the workflow) is unset, `bash` or `sh`; it sets no `continue-on-error`; its `env:` sets only variables its arguments read;
+- that step's `env:` is absent or a literal mapping (its values may be `${{ secrets.X }}`) and does not set `PATH`, `BASH_ENV`, `ENV`, `DEVELOPER_DIR`, `TOOLCHAINS`, `SDKROOT`, `SHELLOPTS`, `BASHOPTS`, `IFS`, `PS4`, `CDPATH`, `LD_*` or `DYLD_*`;
+- **every other step** of the job, the timing steps and `uses:` steps included, sets its own integer `timeout-minutes` at most the usual cap, and at least one ungated build/test `run:` step exists.
+
+What this guarantees: in the allowed job, every step but the notarization step has the usual step time limit, and the notarization step runs only under the condition that gives the job its longer limit and executes that one submit command as written. What it does not: what the job's other steps do to the machine (change `PATH`, select an Xcode with `DEVELOPER_DIR`, install tools) is not checked, and putting something else in place of `xcrun` is forgery that no static check of YAML can exhaust: review owns it. Nor does it hold the other steps' limits together within the usual job limit: each is within it on its own. The check reads no script. Sign, package and staple in steps of their own, and submit in a step by itself. Copy this:
 
 ```yaml
   macos-release:
@@ -479,15 +487,30 @@ Only release jobs that wait on external Apple notarization (`xcrun notarytool su
     timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 15 || 3 }}
     steps:
       - name: Record job start
+        timeout-minutes: 1
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        timeout-minutes: 1
       - name: Build and test
         timeout-minutes: 3
         run: sh scripts/build-release.sh
-      - name: Notarize (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
-        run: xcrun notarytool submit ... --wait
+      - name: Sign and package (releases only)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        timeout-minutes: 3
+        run: bash scripts/sign-mac.sh dist/App.app dist/App.zip
+      - name: Notarize (releases only)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          APP_ZIP: dist/App.zip
+          NOTARY_PROFILE: AFK-Developer-ID
+        run: xcrun notarytool submit "$APP_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+      - name: Staple (releases only)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        timeout-minutes: 1
+        run: xcrun stapler staple dist/App.app
       - name: Check 60s duration target
         if: always()
+        timeout-minutes: 1
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
           if [ "$ELAPSED" -gt 60 ]; then
@@ -518,7 +541,7 @@ sh scripts/check-ci-policy.sh --allow-notarize-timeout release.yml:macos-release
 
 | Anti-pattern | Why it breaks | Correct pattern |
 |---|---|---|
-| Splitting jobs or adding `strategy.matrix.shard` / `chunk` / `split` / `part` / `batch` | Saturates runner concurrency and causes long queues | Optimize inside the single job (CAS cache, split toolchain cache, multicore parallelism) |
+| Splitting jobs, or a `strategy.matrix` expanding to several jobs of one platform (any axis name) | Saturates runner concurrency and causes long queues | Optimize inside the single job (CAS cache, split toolchain cache, multicore parallelism) |
 | Missing `push: branches: [main]` alongside `pull_request` | `actions/cache` on PRs cannot read caches from other PRs, causing cold bootstraps on every run | Always trigger on default-branch `push` as well as `pull_request` |
 | Raising `timeout-minutes` above `3` | Hides regressions instead of fixing them | Keep `timeout-minutes: 3` (only external `notarytool` tag runs may use `${{ ... || 3 }}` with step-level `timeout-minutes: 3`) |
 | `actions/cache` `path:` with `!subdir` negation | `!` exclusions fail during `tar` archive creation | List explicit paths, or split into `actions/cache/restore@v4` + `actions/cache/save@v4` |
