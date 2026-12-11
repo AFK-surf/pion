@@ -1026,7 +1026,7 @@ qbe_jtbl_bounds_proven(const Blk *b, const Fn *fn)
 			}
 		}
 		if (i->op == Ocall || i->op == Oswap || i->op == Osign
-		|| i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul
+		|| i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul || i->op == Oxmul
 		|| i->op == Odiv || i->op == Oudiv || i->op == Orem || i->op == Ourem)
 			return 0;
 	}

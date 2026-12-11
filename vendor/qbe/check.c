@@ -150,6 +150,7 @@ initshape(void)
 		opshape[Oxidiv] = SXdiv;
 		opshape[Oxdiv] = SXdiv;
 		opshape[Oximul] = SXdiv;
+		opshape[Oxmul] = SXdiv;
 		opshape[Oxcmp] = SXcmp;
 		opshape[Oxtest] = SXcmp;
 		for (o=Oflagieq; o<=Oflagfuo; o++)
@@ -166,6 +167,8 @@ initshape(void)
 		opshape[Otrunc] = SUn;
 		opshape[Osmulh] = SBin;
 		opcls[Osmulh] = 1<<Kl;
+		opshape[Oumulh] = SBin;
+		opcls[Oumulh] = 1<<Kl;
 		opshape[Oacmp] = SXcmp;
 		opshape[Oacmn] = SXcmp;
 		opshape[Oatst] = SXcmp;
@@ -178,6 +181,8 @@ initshape(void)
 		opshape[Orem] = SBin;
 		opshape[Oudiv] = SBin;
 		opshape[Ourem] = SBin;
+		opshape[Oumulh] = SBin;
+		opcls[Oumulh] = 1<<Kl;
 		opshape[Oreqz] = SUn;
 		opshape[Ornez] = SUn;
 		opshape[Ocsltl] = SCmp;

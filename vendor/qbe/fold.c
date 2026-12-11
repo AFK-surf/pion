@@ -108,6 +108,14 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 	case Oudiv: x = w ? l.u / r.u : (uint32_t)l.u / (uint32_t)r.u; break;
 	case Ourem: x = w ? l.u % r.u : (uint32_t)l.u % (uint32_t)r.u; break;
 	case Omul:  x = l.u * r.u; break;
+	case Oumulh: {
+		uint64_t a0 = (uint32_t)l.u, a1 = l.u >> 32;
+		uint64_t b0 = (uint32_t)r.u, b1 = r.u >> 32;
+		uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+		uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+		x = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+		break;
+	}
 	case Oand:  x = l.u & r.u; break;
 	case Oor:   x = l.u | r.u; break;
 	case Oxor:  x = l.u ^ r.u; break;

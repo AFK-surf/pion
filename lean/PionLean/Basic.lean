@@ -207,6 +207,7 @@ def shr_i32 (x : Std.U64) (y : Std.I32) : Result Std.U64 :=
 @[simp] def lnot (x : Std.U64) : Std.U64 := ⟨~~~x.bv⟩
 @[simp] def rotate_left (x : Std.U64) (n : Std.I32) : Std.U64 := ⟨x.bv.rotateLeft (n.bv.toNat % 64)⟩
 @[simp] def rotate_right (x : Std.U64) (n : Std.I32) : Std.U64 := ⟨x.bv.rotateRight (n.bv.toNat % 64)⟩
+@[simp] def mul_hi (a b : Std.U64) : Std.U64 := ⟨BitVec.ofNat 64 ((a.bv.toNat * b.bv.toNat) / (2 ^ 64))⟩
 end U64
 
 namespace U8
