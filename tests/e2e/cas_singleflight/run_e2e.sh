@@ -4,6 +4,12 @@
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
+# One-off merge-queue acceptance (never merge): fail on macOS only, so the pull request run
+# (Linux, Windows) is green and the queue run, which adds macOS, is red.
+if [ "$(uname -s)" = Darwin ]; then
+  echo "queue red-path acceptance: intentional macOS-only failure" >&2
+  exit 1
+fi
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
