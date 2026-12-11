@@ -1185,7 +1185,7 @@ def check_matrix_one_job_per_runner(loc: str, job: dict, combos: list) -> list:
     return []
 
 
-# The one step a notarization allowance exempts from the step time limit: its whole `run:`, one line (YAML
+# A step a notarization allowance exempts from the step time limit: its whole `run:`, one line (YAML
 # `>-` folding is the parser's, not ours), is a single `xcrun notarytool submit ... --wait`, every argument a plain word or a quoted
 # `"$VAR"` / `"${VAR}"` (set in `env:`); no `;`, `&&`, `||`, pipe, substitution, redirection or second line.
 # What a static check can guarantee is which step gets the long time limit, not what a script does in it.
@@ -1217,11 +1217,11 @@ NOTARY_DENIED_ENV_RE = re.compile(
 
 
 def notary_step_problems(st: dict, job: dict, wf_doc: dict, job_cond: str) -> list:
-    """Why the job's one notarization step does not hold the release time limit to notarizing alone.
+    """Why one of the job's notarization steps does not hold the release time limit to notarizing alone.
 
-    What this guarantees: in a job with a notarization allowance, every step but the notarization step has
-    the usual step time limit, and the notarization step runs only under the condition that gives the job
-    its longer limit and executes that one submit command as written. What it does not: what the job's
+    What this guarantees: in a job with a notarization allowance, every step but the notarization steps has
+    the usual step time limit, and each notarization step runs only under the condition that gives the job
+    its longer limit and executes its one submit command as written. What it does not: what the job's
     other steps do to the machine (change `PATH`, select an Xcode, install tools) is not checked; putting
     something else in place of `xcrun` is forgery, which no static check of YAML can exhaust (review owns
     it); and the other steps' limits are each within the cap, not together within the usual job limit."""
@@ -2000,25 +2000,27 @@ def check_workflow_file(
                         f"tag/workflow_dispatch predicates combined with `||`, followed by "
                         f"`&& <N> || <M>` with M <= {max_timeout}"
                     )
-                # Exactly one tag/dispatch-gated step is the notarization step (a single `xcrun notarytool
-                # submit ... --wait`); every other step of the job keeps its own `timeout-minutes <= max`.
+                # The notarization steps are the tag/dispatch-gated steps that are each a single `xcrun notarytool
+                # submit ... --wait` (an app, then the DMG built from the stapled app, is two); every other step
+                # of the job keeps its own `timeout-minutes <= max`.
                 notary_steps = [
                     idx for idx, st in enumerate(steps, 1)
                     if isinstance(st, dict) and is_release_gated_if(st.get("if")) and is_notary_submit_run(st.get("run"))
                 ]
-                if len(notary_steps) != 1:
+                if not notary_steps:
                     errors.append(
-                        f"{loc}: [timeout] `--allow-notarize-timeout {loc}` needs exactly one tag/workflow_dispatch-gated "
+                        f"{loc}: [timeout] `--allow-notarize-timeout {loc}` needs a tag/workflow_dispatch-gated "
                         f"step whose whole `run:` is `xcrun notarytool submit <file> ... --wait` (arguments plain words "
                         f"or \"$VAR\" from `env:`; no `;`, `&&`, `|`, `$(...)`, redirection or second command); found "
-                        f"{len(notary_steps)}. Sign, package and staple in steps of their own (docs/ci-template.md)"
+                        f"none. Sign, package and staple in steps of their own (docs/ci-template.md)"
                     )
                 elif is_valid_timeout_expr(tm, max_timeout):
                     inner = strip_balanced_parens(TIMEOUT_EXPR_RE.match(tm).group(1))
                     lhs = strip_balanced_parens(TIMEOUT_FALLBACK_END_RE.match(inner).group(1))
                     job_cond = strip_balanced_parens(TIMEOUT_COND_AND_N_RE.match(lhs).group(1))
-                    for why in notary_step_problems(steps[notary_steps[0] - 1], job, doc, job_cond):
-                        errors.append(f"{loc}: [timeout] the notarization step of `--allow-notarize-timeout {loc}`: {why}")
+                    for idx in notary_steps:
+                        for why in notary_step_problems(steps[idx - 1], job, doc, job_cond):
+                            errors.append(f"{loc}: [timeout] notarization step {idx} of `--allow-notarize-timeout {loc}`: {why}")
                 middle_steps = steps[1:-1] if len(steps) >= 3 else []
                 if not any(
                     isinstance(st, dict) and isinstance(st.get("run"), str) and st.get("run").strip()
@@ -2030,13 +2032,13 @@ def check_workflow_file(
                         f"build/test `run:` step with explicit `timeout-minutes <= {max_timeout}`"
                     )
                 for st_idx, st in enumerate(steps, 1):
-                    if st_idx in notary_steps[:1] or not isinstance(st, dict):
+                    if st_idx in notary_steps or not isinstance(st, dict):
                         continue
                     if not is_step_timeout_le_max(st, max_timeout):
                         st_name = st.get("name") or st.get("uses") or f"step {st_idx}"
                         errors.append(
                             f"{loc}: [timeout] step `{st_name}` of a notarization-allowed job MUST "
-                            f"explicitly set integer `timeout-minutes <= {max_timeout}` (only the notarization "
+                            f"explicitly set integer `timeout-minutes <= {max_timeout}` (only a notarization "
                             f"step may wait longer)"
                         )
         else:
@@ -2752,7 +2754,7 @@ jobs:
         if errs:
             print(f"SELF-TEST FAIL (good-notary.yml with allowlist): {errs}", file=sys.stderr)
             return 1
-        # The notarization step: a single `xcrun notarytool submit ... --wait`, on one line or continued.
+        # The notarization step: a single `xcrun notarytool submit ... --wait`, on one line or YAML-folded.
         notary_positive = [
             ("good-notary-folded.yml",
              "run: >-\n          xcrun notarytool submit dist/app.zip\n          --keychain-profile ci\n          --wait"),
@@ -2763,6 +2765,16 @@ jobs:
             # added to $GITHUB_PATH (both ordinary in a macOS release job)
             ("good-notary-xcode-and-path.yml",
              "run: xcrun notarytool submit dist/app.zip --wait"),
+            # the app, stapled, then the DMG built from it: two submits, each a step of its own
+            ("good-notary-app-then-dmg.yml",
+             "run: xcrun notarytool submit dist/app.zip --wait\n"
+             "      - name: Staple the app and build the DMG\n"
+             "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+             "        timeout-minutes: 3\n"
+             "        run: xcrun stapler staple dist/App.app && ./make-dmg.sh\n"
+             "      - name: Notarize the DMG\n"
+             "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+             "        run: xcrun notarytool submit dist/App.dmg --wait"),
         ]
         notary_positive_bodies = {
             "good-notary-xcode-and-path.yml": lambda b: b.replace(
@@ -2877,6 +2889,31 @@ jobs:
                 ),
             ),
             (
+                # a second submit whose step breaks a rule the first one keeps
+                "notary-second-submit-continue-on-error",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Notarize the DMG\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        continue-on-error: true\n"
+                    "        run: xcrun notarytool submit dist/App.dmg --wait\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # the staple between two submits is not a submit: it keeps its own limit
+                "notary-untimed-staple-between-submits",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Staple\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun stapler staple dist/App.app\n"
+                    "      - name: Notarize the DMG\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun notarytool submit dist/App.dmg --wait\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # a second submit on a narrower condition than the job's long limit
                 "notary-two-steps",
                 GOOD_NOTARY_AND_REUSABLE.replace(
                     "      - name: Check 60s duration target\n",
