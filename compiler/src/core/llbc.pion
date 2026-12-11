@@ -1313,6 +1313,7 @@ fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
 /// mutable-container `LPure` queries) that a later heap-mutating call could
 /// overwrite in place. Immutable locals and literals return `false` in O(1).
 fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
+  b.tc.scale_lower_steps = b.tc.scale_lower_steps + 1L
   match v {
     LVar(name, _) => b.mut_locals.contains(name)
     LLit(_, _, _) | LConstRef(_, _) | LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => false
@@ -1383,7 +1384,9 @@ fn lb_snap_for_expr(b : LB, tc : TypeChecker, v : LExpr, later : Expr) -> LExpr 
   if l_expr_writes(tc, later) {
     return lb_snapshot(b, v)
   }
-  if b.g.pir_mode && l_lexpr_reads_mut_heap(b, v) && l_expr_writes_heap(tc, later) {
+  // `later` first: `v` may be the whole left spine of a long `+` chain, so
+  // walking it at every level would make the chain quadratic.
+  if b.g.pir_mode && l_expr_writes_heap(tc, later) && l_lexpr_reads_mut_heap(b, v) {
     return lb_snapshot(b, v)
   }
   v
@@ -2139,11 +2142,69 @@ fn lb_apply_binop(b : LB, op : String, lv : LExpr, rv : LExpr, rty : Ty, sp : Sp
 
 ///|
 fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LExpr {
-  if op == "&&" && l_cond_has_is(l) {
-    return lb_cond_branch(b, l, LCExpr(r), LCValue(l_bool(false)), TBool)
+  // A long chain is a left spine `((x0 op1 r1) op2 r2) ...`. Lower it with a
+  // loop instead of one `lb_expr` -> `lb_binary` recursion per operator, so its
+  // length is never recursion depth: `spine[j]` is node j from the root down,
+  // and `has_is[j]` is `l_cond_has_is` of its left operand, computed bottom-up
+  // once instead of rescanning the spine at every level. Each node then lowers
+  // exactly as the recursive form did: the left operand first (the node below,
+  // or the base), then the node's own step.
+  let spine : Array[Expr] = [e]
+  let mut cur = l
+  while true {
+    match cur {
+      EBinary(_, l2, _, _) => {
+        spine.push(cur)
+        cur = l2
+      }
+      _ => break
+    }
   }
+  let n = spine.length()
+  let has_is : Array[Bool] = Array::make(n, false)
+  let mut below = l_cond_has_is(cur)
+  let mut j = n - 1
+  while j >= 0 {
+    has_is[j] = below
+    below = match spine[j] {
+      EBinary(opj, _, rj, _) => opj == "&&" && (below || l_cond_has_is(rj))
+      _ => false
+    }
+    j = j - 1
+  }
+  // Nodes 0..m-1 take a plain step; node m (an `&&` whose left side holds an
+  // `is`) is lowered whole by `lb_expr`, as are the base and right operands.
+  let mut m = 0
+  while m < n {
+    match spine[m] {
+      EBinary(opm, _, _, _) if opm == "&&" && has_is[m] => break
+      _ => m = m + 1
+    }
+  }
+  let mut lv = if m < n {
+    match spine[m] {
+      EBinary(_, lm, rm, _) => lb_cond_branch(b, lm, LCExpr(rm), LCValue(l_bool(false)), TBool)
+      _ => l_unit()
+    }
+  } else {
+    lb_expr(b, cur)
+  }
+  let mut k = m - 1
+  while k >= 0 {
+    match spine[k] {
+      EBinary(opk, _, rk, spk) => lv = lb_binary_step(b, opk, lv, rk, spine[k], spk)
+      _ => ()
+    }
+    k = k - 1
+  }
+  lv
+}
+
+///|
+/// One `lb_binary` node whose left operand is already lowered to `lv0`.
+fn lb_binary_step(b : LB, op : String, lv0 : LExpr, r : Expr, e : Expr, sp : Span) -> LExpr {
   if op == "&&" || op == "||" {
-    let lv = lb_expr(b, l)
+    let lv = lv0
     lb_open(b)
     let rv = lb_expr(b, r)
     let rb = lb_close(b, Some(rv))
@@ -2159,7 +2220,6 @@ fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LE
     }
     return LVar(n, TBool)
   }
-  let lv0 = lb_expr(b, l)
   let lv1 = lb_snap_for_expr(b, b.tc, lv0, r)
   let rv0 = lb_expr(b, r)
   let (lv, rv) = if op == "==" || op == "!=" {

@@ -2870,12 +2870,28 @@ fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> QbeV
 
 ///|
 fn pir_collect_str_add_parts(e : LExpr, out : Array[LExpr]) -> Unit {
-  match e {
-    LBin("+", l, r, TString) => {
-      pir_collect_str_add_parts(l, out)
-      pir_collect_str_add_parts(r, out)
+  // A long chain is a left spine `((a + b) + c) + ...`: walk it with a loop
+  // (right operands stacked, then emitted in source order) so its length never
+  // becomes recursion depth.
+  let rights : Array[LExpr] = []
+  let mut cur = e
+  while true {
+    match cur {
+      LBin("+", l, r, TString) => {
+        rights.push(r)
+        cur = l
+      }
+      _ => break
     }
-    _ => out.push(e)
+  }
+  out.push(cur)
+  let mut i = rights.length() - 1
+  while i >= 0 {
+    match rights[i] {
+      LBin("+", _, _, TString) => pir_collect_str_add_parts(rights[i], out)
+      other => out.push(other)
+    }
+    i = i - 1
   }
 }
 
@@ -2899,16 +2915,31 @@ fn pir_emit_string_add(
   while i < raw_parts.length() {
     match raw_parts[i] {
       LLit("string", s1, _) => {
-        let mut acc = s1
+        // One builder per literal run: appending to a fresh `String` each step
+        // would copy the run so far again (quadratic in its bytes).
         let mut j = i + 1
         while j < raw_parts.length() {
           match raw_parts[j] {
-            LLit("string", s2, _) => {
-              acc = acc + s2
-              j = j + 1
-            }
+            LLit("string", _, _) => j = j + 1
             _ => break
           }
+        }
+        let acc = if j == i + 1 {
+          s1
+        } else {
+          let sb = StringBuilder()
+          let mut k = i
+          while k < j {
+            match raw_parts[k] {
+              LLit("string", sk, _) => {
+                g.tc.scale_lower_steps = g.tc.scale_lower_steps + sk.length().to_int64()
+                sb.write_string(sk)
+              }
+              _ => ()
+            }
+            k = k + 1
+          }
+          sb.to_string()
         }
         if acc.length() > 0 {
           folded.push(LLit("string", acc, TString))
