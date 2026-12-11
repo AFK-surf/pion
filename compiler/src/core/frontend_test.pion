@@ -22354,3 +22354,250 @@ test "unit b1: a diverging tuple initializer lowers; a static method a path cann
     "",
   )
 }
+
+///|
+test "extern C reserved runtime symbol gate (E_RESERVED_RUNTIME_SYM)" {
+  let rejected_imports = [
+    // Class A: World/OS I/O & clock capabilities
+    "pion_world_println",
+    "pion_world_print",
+    "pion_world_eprintln",
+    "pion_world_read_line",
+    "pion_world_fs_read",
+    "pion_world_fs_write",
+    "pion_world_env_get",
+    "pion_world_exec",
+    "pion_world_exec_capture",
+    "pion_world_clock_ms",
+    "pion_world_args",
+    "pion_world_argc",
+    "pion_world_argv",
+    "pion_world_init",
+    "pion_tcp_connect",
+    "pion_tcp_listen",
+    "pion_tcp_read",
+    "pion_tcp_write",
+    "pion_tcp_write_buf_nb",
+    "pion_tcp_send_raw",
+    "pion_poll_create",
+    "pion_poll_ctl",
+    "pion_poll_wait",
+    "pion_poll_close",
+    "pion_poll_wakeup_open",
+    "pion_sleep_ms",
+    "pion_fs_mmap_ro",
+    "pion_fs_write_atomic_bytes",
+    "pion_clock_monotonic_us",
+    // Class B: private RC, concurrency, TLS, raw string ABI
+    "pion_rc_inc",
+    "pion_rc_dec",
+    "pion_rc_inc_mask",
+    "pion_rc_dec_mask",
+    "pion_rc_freeze",
+    "pion_rc_immortalize",
+    "pion_destroy_obj",
+    "pion_alloc",
+    "pion_alloc_uninit",
+    "pion_str_from_cstr",
+    "pion_tl_get",
+    "pion_enter_mt",
+    "pion_once_call",
+    "pion_scope_begin",
+    "pion_scope_spawn",
+    "pion_scope_end",
+    "pion_spawn_trampoline",
+    "pion_mutex_new",
+    "pion_mutex_lock",
+    "pion_chan_new",
+    "pion_chan_send",
+  ]
+  for sym in rejected_imports {
+    let src = "extern \"C\" fn bad_imp(a : Ptr) -> Unit = \"" + sym + "\"\npub fn main() -> Int { 0 }\n"
+    let cr = check_source_files("rsym_imp", ["main.pion"], [src])
+    assert_true(
+      cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_RESERVED_RUNTIME_SYM",
+      "expected E_RESERVED_RUNTIME_SYM for import `" + sym + "`, got: " + check_result_to_json(cr.diagnostics),
+    )
+    assert_true(
+      str_contains(cr.diagnostics[0].message, "cannot bind reserved Pion runtime symbol `" + sym + "`"),
+      cr.diagnostics[0].message,
+    )
+    assert_true(cr.diagnostics[0].fixit.length() > 0, "expected non-empty fixit for `" + sym + "`")
+  }
+
+  // Implicit C symbol (omitted `= "..."`) and bodied exports must also be rejected.
+  let cr_implicit = check_source_files(
+    "rsym_implicit",
+    ["main.pion"],
+    ["extern \"C\" fn pion_world_println(w : Ptr, s : Ptr) -> Unit\npub fn main() -> Int { 0 }\n"],
+  )
+  assert_true(
+    cr_implicit.diagnostics.length() == 1 && cr_implicit.diagnostics[0].code == "E_RESERVED_RUNTIME_SYM",
+    check_result_to_json(cr_implicit.diagnostics),
+  )
+  let cr_export = check_source_files(
+    "rsym_export",
+    ["main.pion"],
+    [
+      "pub extern \"C\" fn hijack_io(w : Ptr, s : Ptr) -> Unit = \"pion_world_println\" { let _ = w; let _ = s; () }\n" +
+      "pub extern \"C\" fn hijack_rc(p : Ptr) -> Unit = \"pion_rc_dec\" { let _ = p; () }\n",
+    ],
+  )
+  assert_true(
+    cr_export.diagnostics.length() == 2 &&
+    cr_export.diagnostics[0].code == "E_RESERVED_RUNTIME_SYM" &&
+    cr_export.diagnostics[1].code == "E_RESERVED_RUNTIME_SYM" &&
+    str_contains(cr_export.diagnostics[0].message, "cannot export reserved Pion runtime symbol"),
+    check_result_to_json(cr_export.diagnostics),
+  )
+
+  // Actionable fix-it spot checks across categories.
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_world_println") {
+      Some(f) => str_contains(f, "io_println")
+      None => false
+    },
+    "pion_world_println fixit must mention io_println",
+  )
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_world_fs_read") {
+      Some(f) => str_contains(f, "std/fs")
+      None => false
+    },
+    "pion_world_fs_read fixit must mention std/fs",
+  )
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_tcp_connect") {
+      Some(f) => str_contains(f, "std/net")
+      None => false
+    },
+    "pion_tcp_connect fixit must mention std/net",
+  )
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_alloc") {
+      Some(f) => str_contains(f, "ptr_alloc(n)") && str_contains(f, "ptr_free(p)")
+      None => false
+    },
+    "pion_alloc fixit must mention ptr_alloc(n) and ptr_free(p)",
+  )
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_alloc_uninit") {
+      Some(f) => str_contains(f, "ptr_alloc(n)") && str_contains(f, "ptr_free(p)")
+      None => false
+    },
+    "pion_alloc_uninit fixit must mention ptr_alloc(n) and ptr_free(p)",
+  )
+  assert_true(
+    match reserved_runtime_extern_sym_fixit("pion_str_from_cstr") {
+      Some(f) =>
+        str_contains(f, "cstr_to_str(ptr)") &&
+        str_contains(f, "bytes_from_ptr(ptr, len).to_string()")
+      None => false
+    },
+    "pion_str_from_cstr fixit must distinguish NUL-terminated cstr_to_str(ptr) and length-delimited bytes_from_ptr(ptr, len).to_string()",
+  )
+
+  // Wasm runtime namespace `#wasm_import("pion_rt", ...)` must enforce the same gate,
+  // while custom host namespaces and public `pion_rt` contracts remain allowed.
+  let wasm_rt_rejected = [
+    "#wasm_import(\"pion_rt\", \"pion_world_println\")\nextern \"C\" fn bypass(w : Ptr, s : Ptr) -> Unit = \"my_sym\"\npub fn main() -> Int { 0 }\n",
+    "#wasm_import(\"pion_rt\", \"pion_world_println\")\nextern \"C\" fn bypass(w : Ptr, s : Ptr) -> Unit\npub fn main() -> Int { 0 }\n",
+    "#wasm_import(\"pion_rt\", \"pion_rc_dec\")\nextern \"C\" fn bypass_rc(p : Ptr) -> Unit = \"my_rc\"\npub fn main() -> Int { 0 }\n",
+    "#wasm_import(\"pion_rt\", \"pion_alloc\")\nextern \"C\" fn bypass_alloc(sz : Int, tag : Int, drop : Ptr) -> Ptr = \"my_alloc\"\npub fn main() -> Int { 0 }\n",
+    "#wasm_import(\"pion_rt\", \"pion_world_println\")\nextern \"C\" fn dup_check(w : Ptr, s : Ptr) -> Unit = \"pion_world_println\"\npub fn main() -> Int { 0 }\n",
+  ]
+  for src in wasm_rt_rejected {
+    let cr = check_source_files("rsym_wasm_rej", ["main.pion"], [src])
+    assert_true(
+      cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_RESERVED_RUNTIME_SYM",
+      "expected single E_RESERVED_RUNTIME_SYM for `#wasm_import(\"pion_rt\", ...)`, got: " + check_result_to_json(cr.diagnostics),
+    )
+  }
+  let wasm_rt_allowed = [
+    "#wasm_import(\"custom_host\", \"pion_world_println\")\nextern \"C\" fn host_println(w : Ptr, s : Ptr) -> Unit = \"my_host_println\"\npub fn main() -> Int { 0 }\n",
+    "#wasm_import(\"pion_rt\", \"pion_rt_trim\")\nextern \"C\" fn rt_trim() -> Unit = \"my_trim\"\npub fn main() -> Int { 0 }\n",
+  ]
+  for src in wasm_rt_allowed {
+    let cr = check_source_files("rsym_wasm_ok", ["main.pion"], [src])
+    assert_true(
+      cr.diagnostics.length() == 0,
+      "expected `#wasm_import` to be allowed, got: " + check_result_to_json(cr.diagnostics),
+    )
+  }
+
+  // Drift lock: every `world: true` entry in `rt_prim_info` must be rejected by the gate.
+  let world_rt_prims = [
+    "tcp_listen",
+    "tcp_local_port",
+    "tcp_accept",
+    "tcp_connect",
+    "tcp_read",
+    "tcp_write",
+    "tcp_shutdown_write",
+    "tcp_close",
+    "sleep_ms",
+    "tcp_listen_reuse",
+    "tcp_set_nonblock",
+    "tcp_accept_nb",
+    "tcp_read_nb",
+    "tcp_write_nb",
+    "tcp_write_sb_nb",
+    "tcp_write_bytes_nb",
+    "tcp_write_imm_bytes_nb",
+    "poll_create",
+    "poll_ctl",
+    "poll_wait",
+    "poll_close",
+    "poll_wakeup_open",
+    "poll_wakeup_signal",
+    "poll_wakeup_drain",
+    "poll_wakeup_close",
+  ]
+  for pname in world_rt_prims {
+    match rt_prim_info(pname) {
+      Some(pr) => {
+        assert_true(pr.world, "expected rt_prim_info(`" + pname + "`).world == true")
+        assert_true(
+          reserved_runtime_extern_sym_fixit(pr.c_sym) is Some(_),
+          "world rt_prim `" + pname + "` -> `" + pr.c_sym + "` must be rejected by extern gate",
+        )
+      }
+      None => assert_true(false, "missing rt_prim_info entry for `" + pname + "`")
+    }
+  }
+
+  // Allowed symbols: public runtime contract (`pion_rt_trim`), package C stubs,
+  // Wasm32 host isolation test symbols, and ordinary user C symbols.
+  let allowed_syms = [
+    "pion_rt_trim",
+    "pion_cli_getpid",
+    "pion_fs_std_open",
+    "pion_fs_test_chmod",
+    "pion_fs_trylock",
+    "pion_fs_unlock",
+    "pion_fs_cpath",
+    "pion_tls_read",
+    "pion_proc_pid",
+    "pion_net_dial",
+    "pion_term_size",
+    "pion_ioerr_test_fill",
+    "pion_os_pid",
+    "pion_arr_len",
+    "pion_arr_sort_int",
+    "pion_str_split",
+    "pion_panic_oob",
+    "pion_atomic_load",
+    "pion_ptr_alloc",
+    "pion_ptr_free",
+    "puts",
+    "sqlite3_open",
+  ]
+  for sym in allowed_syms {
+    let src = "extern \"C\" fn ok_imp() -> Unit = \"" + sym + "\"\npub fn main() -> Int { 0 }\n"
+    let cr = check_source_files("rsym_ok", ["main.pion"], [src])
+    assert_true(
+      cr.diagnostics.length() == 0,
+      "expected `" + sym + "` to be allowed, got: " + check_result_to_json(cr.diagnostics),
+    )
+  }
+}

@@ -6827,14 +6827,15 @@ if (!(rcDec >= numImp && rcDec < mainFn && rcInc < mainFn && allocU < mainFn && 
 console.log("  wasm_size_opts (skip memory-packing + mid fallback + hot-first helpers @" + rcDec + "," + rcInc + "," + allocU + " < main@" + mainFn + "): OK");
 ' "$WSZ_DIR/app_modern.wasm"
 
-# Regression: user `extern "C"` export sharing a runtime helper name (e.g. `pion_alloc_uninit`)
+# Regression: user `extern "C"` export sharing a runtime helper name (e.g. `pion_arr_new`)
 # must NOT clobber internal helper call resolution, while keeping its own exported function!
 cat > "$WSZ_DIR/helper_name_clash.pion" <<'EOF'
-pub extern "C" fn custom(x : Int) -> Int = "pion_alloc_uninit" {
+pub extern "C" fn custom(x : Int) -> Int = "pion_arr_new" {
   x + 7
 }
 
 pub extern "C" fn other(x : Int) -> Int {
+  let _parts = "a,b".split(",")
   let a : Array[Int] = [x, x + 1]
   (a[0].to_string() + a[1].to_string()).length()
 }
@@ -6865,7 +6866,7 @@ const { pathToFileURL } = require("url");
   const rt = mod.createPionRuntime({});
   const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
   rt.bindExports(instance.exports);
-  const c = instance.exports.pion_alloc_uninit(5);
+  const c = instance.exports.pion_arr_new(5);
   const o = instance.exports.other(5);
   const g = instance.exports.get_pair(5);
   if (c !== 12 || o !== 2 || g !== 6) {
@@ -9842,17 +9843,35 @@ const tmpl = fs.readFileSync(process.argv[1], "utf8");
 const re = /#\|function (?:([wlsd]) )?\$(pion_[a-z_0-9]+)\(([^)]*)\)/g;
 const tyMap = { w: "Int", l: "Int64", s: "Float", d: "Double", "": "Unit" };
 const defs = [];
+const expectedFps = [];
 let m;
 while ((m = re.exec(tmpl)) !== null) {
   const ret = tyMap[m[1] || ""];
   const name = m[2];
+  if (
+    name === "pion_alloc" ||
+    name === "pion_alloc_uninit" ||
+    name === "pion_str_from_cstr" ||
+    name === "pion_destroy_obj" ||
+    name === "pion_enter_mt" ||
+    name === "pion_once_call" ||
+    name === "pion_sleep_ms" ||
+    name === "pion_fs_mmap_ro" ||
+    name === "pion_fs_write_atomic_bytes" ||
+    name === "pion_clock_monotonic_us" ||
+    /^(?:pion_world_|pion_tcp_|pion_poll_|pion_rc_|pion_tl_|pion_scope_|pion_spawn|pion_mutex_|pion_chan_)/.test(name)
+  ) {
+    continue;
+  }
   const args = m[3].split(",").map((s) => s.trim()).filter(Boolean).map((a, i) => "p" + i + " : " + tyMap[a[0]]).join(", ");
   defs.push(`extern "C" fn ext_${name}(${args}) -> ${ret} = "${name}"`);
   defs.push(`pub extern "C" fn fp_${name}() -> Ptr = "fp_${name}" { c_fn_ptr(ext_${name}) }`);
+  expectedFps.push(`fp_${name}`);
 }
-if (defs.length < 100) { console.error("FAIL expected >=50 public Wave P2 templates, got", defs.length / 2); process.exit(1); }
+if (expectedFps.length === 0) { console.error("FAIL expected non-empty Wave P2 template list"); process.exit(1); }
 fs.writeFileSync(process.argv[2], defs.join("\n") + "\n");
-' "$ROOT_DIR/compiler/src/core/wasm_rt_ssa.pion" "$P2_DIR/p2_all_fp.pion"
+fs.writeFileSync(process.argv[3], JSON.stringify(expectedFps) + "\n");
+' "$ROOT_DIR/compiler/src/core/wasm_rt_ssa.pion" "$P2_DIR/p2_all_fp.pion" "$P2_DIR/p2_expected_fps.json"
 
 PION_CACHE_DIR="$P2_DIR/cas_af0" "$PIONC" build --release --target wasm32 --no-main "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_norm.wasm"
 PION_CACHE_DIR="$P2_DIR/cas_af1" "$PIONC" build --target wasm32 --no-main --profile=cpu "$P2_DIR/p2_all_fp.pion" -o "$P2_DIR/p2_all_fp_cpu.wasm"
@@ -9864,24 +9883,31 @@ for rtp in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
 node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const [normP, cpuP, rcP, allocP, arP, rtPath] = process.argv.slice(1);
+const [normP, cpuP, rcP, allocP, arP, rtPath, expectedPath] = process.argv.slice(1);
 const rtName = rtPath.split("/").pop();
 const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
 const wantAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const expectedFps = JSON.parse(fs.readFileSync(expectedPath, "utf8")).slice().sort();
+const expectedSet = new Set(expectedFps);
 for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", allocP], ["alloc+rc", arP]]) {
   const b = fs.readFileSync(wp);
   if (!WebAssembly.validate(b)) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") invalid wasm"); process.exit(1); }
   const rt = createPionRuntime({});
   const { instance } = await WebAssembly.instantiate(b, rt.imports);
   rt.bindExports(instance.exports);
-  const fps = Object.keys(instance.exports).filter((k) => k.startsWith("fp_"));
-  let nz = 0;
-  for (const k of fps) {
-    if (Number(instance.exports[k]()) > 0) nz++;
-  }
-  if (nz !== fps.length) {
-    console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + "): only " + nz + "/" + fps.length + " non-zero");
+  const actualFps = Object.keys(instance.exports).filter((k) => k.startsWith("fp_")).sort();
+  const actualSet = new Set(actualFps);
+  const missing = expectedFps.filter((k) => !actualSet.has(k));
+  const extra = actualFps.filter((k) => !expectedSet.has(k));
+  if (missing.length > 0 || extra.length > 0) {
+    console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") export set mismatch:", { missing, extra });
     process.exit(1);
+  }
+  for (const k of expectedFps) {
+    if (!(Number(instance.exports[k]()) > 0)) {
+      console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + "): export " + k + " returned non-positive table index");
+      process.exit(1);
+    }
   }
   const tbl = instance.exports.__indirect_function_table;
   const arrLenFn = tbl.get(Number(instance.exports.fp_pion_arr_len()));
@@ -9905,8 +9931,8 @@ for (const [lbl, wp] of [["norm", normP], ["cpu", cpuP], ["rc", rcP], ["alloc", 
   const digHex = Buffer.from(u8_2.subarray(dig + 8, dig + 8 + digLen)).toString("utf8");
   if (digHex !== wantAbc) { console.error("FAIL p2_all_fp_" + lbl + " (" + rtName + ") sha256(abc)=", digHex); process.exit(1); }
 }
-console.log("  wave_p2_all_53_template_fnptrs (" + rtName + " norm/cpu/rc/alloc/alloc+rc 53/53 + sha256(abc) exact): OK");
-' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" "$rtp"
+console.log("  wave_p2_all_template_fnptrs (" + rtName + " norm/cpu/rc/alloc/alloc+rc " + expectedFps.length + "/" + expectedFps.length + " exact + sha256(abc)): OK");
+' "$P2_DIR/p2_all_fp_norm.wasm" "$P2_DIR/p2_all_fp_cpu.wasm" "$P2_DIR/p2_all_fp_rc.wasm" "$P2_DIR/p2_all_fp_alloc.wasm" "$P2_DIR/p2_all_fp_ar.wasm" "$rtp" "$P2_DIR/p2_expected_fps.json"
 done
 
 # =============================================================================

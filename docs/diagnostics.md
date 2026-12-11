@@ -303,6 +303,26 @@ pub fn draw(width : Int) -> Int {
 }
 ```
 
+### E_RESERVED_RUNTIME_SYM
+
+An `extern "C" fn` (or `#wasm_import("pion_rt", ...)`) binds or exports a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_rc_*`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, ...). Use `World` builtins, `std/*`, `ptr_alloc`/`ptr_free`, `cstr_to_str(ptr)` (for NUL-terminated C strings) or `bytes_from_ptr(ptr, len).to_string()` (for length-delimited buffers), or native concurrency instead (`pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` stay allowed).
+
+Reserved symbols include `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`. Public runtime contracts (`pion_rt_trim`, `pion_ptr_alloc`, `pion_ptr_free`) and package C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_ioerr_*`, `pion_fs_cpath`) remain allowed. Custom `#wasm_import("<host_mod>", ...)` namespaces outside `"pion_rt"` also remain allowed.
+
+```pion before
+extern "C" fn bypass(w : Ptr, s : Ptr) -> Unit = "pion_world_println"
+
+pub fn main() -> Unit {
+  bypass(ptr_null(), "hi".as_cstr())
+}
+```
+
+```pion after
+pub fn main(w : World) -> Unit {
+  io_println(w, "hi")
+}
+```
+
 ### E_TEST_PARAMS
 
 A `test` or `bench` block's parameter list is something other than exactly one `World` parameter (for example `()`, two parameters, or a non-`World` type). Drop the list, or take the test binary's `World` with `(w : World)`; the `"maybe"` edit rewrites the list to that form.
