@@ -1217,8 +1217,10 @@ the shared pool in O(classes) time (independent of freed slot count) without
 running a synchronous trim.
 Subsequent threads reuse both partial pages and single returned remote lists
 (without hoarding the entire remote chain), and an explicit `pion_rt_trim()`
-releases any empty partial or full page back to the OS. Surviving free slots on partially-occupied pages remain
-on the trimming thread's local freelist. Pages with live objects,
+releases empty partial or full pages visible to the caller back to the OS.
+Even a caller that has never allocated a slab object trims the shared pool.
+Free slots collected from surviving pages return to the shared pool as one list per page, available to any thread.
+Pages with live objects,
 slots held by other threads, or an active cursor on another thread can stay
 mapped until another trim.
 On Apple targets (`__APPLE__`) with default VM slab allocation (no `PION_RT_MALLOC` override), allocations strictly larger than `256 KiB` (container backings, large managed objects such as `String`, and large file/pipe read buffers) use `mmap`/`munmap` with a bounded 4-slot (`<= 16 MiB` payload + header/prefix rounded to 16 KiB per slot, best-fit `<= 1.5x`) LRU reuse cache that is drained by `pion_rt_trim()`, keeping steady-state and varying-size churn fast while preventing freed large buffers from accumulating as dirty `Malloc Large (empty)` regions under `libmalloc` deferred reclaim.
@@ -3676,7 +3678,9 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     without an installed handler it sleeps for a positive timeout and returns `0`). `proc::child_wait_event` waits for a child and these signals in one call.
     `exit_code_for_signal(sig)` is `128 + sig` (`proc::ExitStatus::shell_code` uses it for a child a signal ended), and `SIGHUP`/`SIGINT`/`SIGTERM` are `1`/`2`/`15`. `execve` resets these handlers to the default in `std/proc` children.
   - `trim_memory(w) -> Unit`: invokes `pion_rt_trim()` (`libpionrt.a` `+0 B`, no-op on Wasm32 or non-slab runtimes;
-    call at phase boundaries outside drop callbacks). Returns fully free native slab pages visible to the calling thread and drains the bounded Apple large-VM reuse cache (`> 256 KiB`) back to the OS, and releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident).
+    call at phase boundaries outside drop callbacks).
+    Trims the shared pool even when the calling thread has never allocated a slab object.
+    Returns fully free native slab pages visible to the calling thread and drains the bounded Apple large-VM reuse cache (`> 256 KiB`) back to the OS, and releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident).
   - Standard streams: `stdout_write(w, data : Bytes)`, `stdout_write_str(w, s : String)`, `stderr_write(w, data : Bytes)`, `stderr_write_str(w, s : String)` → `Result[Unit, IoError]` write every byte, unchanged (NUL, `\r\n`, `0x1A`;
     no newline added;
     `Bytes` / `String` data are passed zero-copy). Each call takes the C stream's lock (`flockfile` / `_lock_file`), `fflush`es the `FILE *` behind the built-in `io_print*` (which flush on every call, `runtime/pion_rt.c` `pion_write_stream`), then writes fd / handle 1 or 2 directly, so output from both stays in call order.
