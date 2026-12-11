@@ -15,15 +15,16 @@ struct NumScan {
   mut mag : UInt64
   mut mag_overflow : Bool
   /// Where the digits start, where the integer digits end (the `.`, if any),
-  /// where the fraction ends, and the exponent, saturated at +/-10^8.
+  /// where the fraction ends, and the exponent, saturated above `Int` max
+  /// length + `Double` exponent range (`+/-10^12`).
   mut digits : Int
   mut dot : Int
   mut mend : Int
-  mut exp : Int
+  mut exp : Int64
 }
 
 fn num_scan_new() -> NumScan {
-  NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0 }
+  NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0L }
 }
 
 fn num_fail(ns : NumScan, err : String, end : Int) -> NumScan {
@@ -64,7 +65,7 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
   let mut mag = 0UL
   let mut ovf = false
   let mut dot = -1
-  let mut exp = 0
+  let mut exp = 0L
   if c0 == 48 {
     i = i + 1
     if num_is_digit(num_code(src, i)) {
@@ -114,13 +115,13 @@ fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
       if !num_is_digit(c) {
         break
       }
-      if exp < 100000000 {
-        exp = exp * 10 + c - 48
+      if exp < 1000000000000L {
+        exp = exp * 10L + (c - 48).to_int64()
       }
       i = i + 1
     }
     if sgn == 45 {
-      exp = 0 - exp
+      exp = 0L - exp
     }
   }
   ns.digits = if neg { start + 1 } else { start }
@@ -161,8 +162,8 @@ fn num_plain(ns : NumScan, src : String) -> String {
     l = f
   }
   // decimal point position relative to the first significant digit
-  let mut p = ns.exp + (if f > dot { dot - f + 1 } else { dot - f })
-  p = if p > 400 { 400 } else if p < -400 { -400 } else { p }
+  let mut p = ns.exp + (if f > dot { dot - f + 1 } else { dot - f }).to_int64()
+  p = if p > 400L { 400L } else if p < -400L { -400L } else { p }
   let sb = StringBuilder()
   sb.write_string(if ns.neg { "-0." } else { "0." })
   let split = dot > f && dot < l
@@ -171,8 +172,45 @@ fn num_plain(ns : NumScan, src : String) -> String {
     sb.write_substring(src, dot + 1, l + 1)
   }
   sb.write_char('e')
-  sb.write_string(p.to_string())
+  sb.write_string(p.to_int().to_string())
   sb.to_string()
+}
+
+/// `10^0 .. 10^22`: the powers of ten that are exact `Double`s.
+let num_pow10 : ImmArray[Double] = [
+  1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0,
+  100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+  100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0, 100000000000000000000.0,
+  1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// Clinger's fast path for the number `num_scan` just scanned into `ns`. When
+/// the digits as written, without the point, form an integer `w <= 2^53` and
+/// the decimal exponent `q` of the last digit is in `-22..22`, both `w` and
+/// `10^|q|` are exact `Double`s, so the one IEEE multiply (or divide) `w * 10^q`
+/// is the correctly rounded value. Otherwise NaN (never a JSON value), and the
+/// caller takes the general path. O(length); never allocates.
+fn num_fast_double(ns : NumScan, src : String) -> Double {
+  let dot = ns.dot
+  let end = ns.mend
+  let q = ns.exp - (if end > dot { end - dot - 1 } else { 0 }).to_int64()
+  if q < -22L || q > 22L {
+    return 0.0 / 0.0
+  }
+  let mut w = 0L
+  let mut i = ns.digits
+  while i < end {
+    if i != dot {
+      w = w * 10L + (src.code_unit_at(i) - 48).to_int64()
+      if w > 9007199254740992L {
+        return 0.0 / 0.0
+      }
+    }
+    i = i + 1
+  }
+  let qi = q.to_int()
+  let d = if qi >= 0 { w.to_double() * num_pow10[qi] } else { w.to_double() / num_pow10[0 - qi] }
+  if ns.neg { -d } else { d }
 }
 
 fn num_is_finite(d : Double) -> Bool {
