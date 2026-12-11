@@ -579,6 +579,13 @@ bench "bench name" {
   `check`, `build` and `run` skip them.
   Only these files may `import` the package's `[dev-dependencies]` (§6).
 - A struct field may be written `pub name : Type` (MoonBit compatibility); the fields of a `pub struct` are always visible to importers.
+- **Built-in method parameters**. A direct call to a built-in method must supply exactly the declared number of arguments, excluding the receiver.
+  A missing or extra argument reports `E_ARITY_MISMATCH` at the call, and the checker still visits the argument expressions.
+  For example, `xs.length()`, `xs.push(value)` and `m.set(key, value)` take zero, one and two arguments respectively.
+  The selected signature also supplies `param_tys` to `query types`, even if an argument is missing.
+  `String` and `StrView` accept `trim()` or `trim(chars)` (also `chars=`), the integer formatting methods accept `to_string()` or `to_string(radix=base)`, and a mutex accepts `unlock()` or `unlock(value)`.
+  `FixedArray.blit_to` requires `dst` and `len` and accepts optional `src_offset` and `dst_offset`, with all four slots in the declared signature.
+  A method resolved through a trait or user declaration follows that declaration's parameter rules.
 - **Trait method parameters**: labeled (`w~`) and optional (`opt?`, an `Option[T]` inside the impl) parameters of a trait method are declared once, in the `trait`, the single source of truth for every call.
   Every call path (`x.m(...)` on a concrete or built-in type, on `T : Trait` and on `dyn Trait`, and the static `T::m(...)` / `Type::m(...)`) resolves its arguments against the trait's declaration as a function call does: named and punned arguments, `opt=v` / `opt?=o`, an omitted `opt?` passed as `None` of its type, and `E_TYPE_MISMATCH` for unknown, duplicate, missing or extra arguments.
   A call that writes every parameter positionally still passes them in declaration order, labels included.
@@ -1006,6 +1013,16 @@ bench "bench name" {
     any concrete instantiation that violates a constraint is rejected at the call site with `E_TYPE_MISMATCH`, and valid instantiations are monomorphized so every concrete type uses its exact native/Wasm32 ABI and semantics.
 - Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle the Result with `match`, `?`, or explicitly discard with `let _ = ...`"). `let _ = expr` discards explicitly;
   a block's tail value returned to a non-`Unit` function or branch is not discarded.
+- Nesting budget: the parser recurses at most 256 units deep in one file (`PARSE_NEST_LIMIT`, `compiler/src/core/parser.pion`).
+  The budget limits the depth of the parser's recursion, not the height of the tree it builds, since chains on an explicit stack can still build tall trees.
+  A unit is one open level of: a binary expression entered recursively (a call argument, a collection or struct literal element, an index, a condition, a `match` scrutinee or arm, an interpolation), a prefix operator (`-`, `!`, `move`, `&`), a block (a function, closure, `if`/`else` or loop body, a braced `match` arm body, a block expression), a JSX element, a type expression (each type argument, tuple element, function parameter or result) or a pattern (each sub-pattern).
+  The parser reads chains in a loop, so the length of a chain needs no extra recursion budget.
+  This covers `a + b + c ...` (any binary operator), `1 + (1 + (...))` (parenthesized operands on the parser's explicit operator stack), `a |> f |> g ...`, `a.f().g()...` and `if .. else if .. else if ..`.
+  The limit is about three times the deepest of 12,104 real-world files measured when it was set (85 units).
+  Going deeper reports one `E_PARSE` at the token that would open unit 257, with fix-it "bind inner sub-expressions to `let` locals, move inner parts into helper functions, or name deep types, so that nothing nests this deep" and no edit.
+  Parsing of that file stops there.
+  The file publishes no import, `pub use` or declaration, and it reports no later diagnostic of its own.
+  The other files of its package are checked and report as usual (`docs/diagnostics.md`, "E_PARSE: nesting budget").
 
 ### 3.4 Second-Class `mut` Parameters, `#into` Call-Site Conversions & `#verify`
 

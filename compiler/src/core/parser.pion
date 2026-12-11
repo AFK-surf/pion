@@ -34,6 +34,13 @@ pub struct Parser {
   seen_parse_errs : Map[String, Bool]
   /// `#derive(Json)` / `#derive(Show)` requests seen (`SourceFile.derive_count`).
   mut derive_count : Int
+  /// Nesting budget (`SPEC.md` §3.3): the most nesting units
+  /// (`p_nest_enter`) open at once, the units open now, and the index in
+  /// `diagnostics` of the one `E_PARSE` reported when the budget ran out
+  /// (`-1` while it has not).
+  nest_limit : Int
+  mut nest_depth : Int
+  mut nest_overflow_diag : Int
 }
 
 ///|
@@ -42,6 +49,7 @@ fn parser_new(
   source : String,
   tokens : Array[RawTok],
   diags : Array[Diagnostic],
+  nest_limit : Int,
 ) -> Parser {
   let lex_err_spans : Map[Int64, Bool] = Map([])
   let mut di = 0
@@ -80,8 +88,63 @@ fn parser_new(
     lex_err_spans: lex_err_spans,
     seen_parse_errs: Map([]),
     derive_count: 0,
+    nest_limit: nest_limit,
+    nest_depth: 0,
+    nest_overflow_diag: -1,
   }
 }
+
+///|
+/// How many nesting units (`p_nest_enter`) one file may have open at once:
+/// binary expressions entered recursively (call arguments, literals,
+/// conditions, ...), prefix operators, blocks, JSX elements, type expressions
+/// and patterns (`SPEC.md` §3.3). Each unit is a few parser frames, so the
+/// budget limits the depth of the parser's recursion. It does not limit the
+/// height of the tree, since chains on the explicit operator stack can still
+/// build tall trees. The limit sits about three times above the deepest
+/// real-world code measured when it was set. The parser reads chains
+/// (`a + b + ...`, `1 + (1 + (...))`, `a |> f |> ...`, `a.f().g()...`,
+/// `if .. else if ..`) in a loop, so their length needs no extra budget.
+pub let PARSE_NEST_LIMIT : Int = 256
+
+///|
+/// Opens one nesting unit. Past `nest_limit` it reports the one `E_PARSE`,
+/// moves to the end of the file so every open rule unwinds at once, and
+/// returns `false`: the caller then returns a placeholder without recursing.
+/// A `true` answer is closed with `p_nest_leave`.
+fn p_nest_enter(p : Parser) -> Bool {
+  if p.nest_overflow_diag >= 0 {
+    return false
+  }
+  if p.nest_depth < p.nest_limit {
+    p.nest_depth = p.nest_depth + 1
+    return true
+  }
+  let sp = p_peek_span(p)
+  let lim = p.nest_limit.to_string()
+  p.diagnostics.push(
+    diag_new(
+      sp,
+      "E_PARSE",
+      "nesting here goes deeper than the parser's limit of " + lim + " levels",
+      "at most " + lim + " nested expressions, blocks, prefix operators, types or patterns",
+      "nesting level " + (p.nest_limit + 1).to_string(),
+      PARSE_NEST_FIXIT,
+    ),
+  )
+  p.nest_overflow_diag = p.diagnostics.length() - 1
+  p.last_err_suppressed = true
+  p.pos = p.tokens.length() - 1
+  false
+}
+
+///|
+fn p_nest_leave(p : Parser) -> Unit {
+  p.nest_depth = p.nest_depth - 1
+}
+
+///|
+let PARSE_NEST_FIXIT : String = "bind inner sub-expressions to `let` locals, move inner parts into helper functions, or name deep types, so that nothing nests this deep"
 
 ///|
 fn p_ensure_line_starts(p : Parser) -> Array[Int] {
@@ -248,6 +311,10 @@ fn p_err(
   found : String,
   fixit : String,
 ) -> Unit {
+  if p.nest_overflow_diag >= 0 {
+    p.last_err_suppressed = true
+    return
+  }
   let ek = stub_loc_key(span.line, span.col)
   if p.lex_err_spans.get(ek) == Some(true) {
     p.last_err_suppressed = true
@@ -273,6 +340,10 @@ fn p_err_code(
   found : String,
   fixit : String,
 ) -> Unit {
+  if p.nest_overflow_diag >= 0 {
+    p.last_err_suppressed = true
+    return
+  }
   p.last_err_suppressed = false
   p.diagnostics.push(diag_new(span, code, msg, expected, found, fixit))
 }
@@ -715,6 +786,16 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
 
 ///|
 fn p_parse_type_expr(p : Parser) -> TypeExpr {
+  if !p_nest_enter(p) {
+    return TyMissing(p_peek_span(p))
+  }
+  let t = p_parse_type_expr_open(p)
+  p_nest_leave(p)
+  t
+}
+
+///|
+fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
   let tok_span = p_peek_span(p)
   match p_peek_kind(p) {
     TLParen => {
@@ -2293,6 +2374,16 @@ fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, start_s
 
 ///|
 fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
+  if !p_nest_enter(p) {
+    return []
+  }
+  let stmts = p_parse_block_stmts_open(p)
+  p_nest_leave(p)
+  stmts
+}
+
+///|
+fn p_parse_block_stmts_open(p : Parser) -> Array[Stmt] {
   p_expect_lbrace(p)
   let stmts : Array[Stmt] = []
   while !p_is_eof(p) {
@@ -2710,6 +2801,16 @@ fn p_parse_expr(p : Parser) -> Expr {
 
 ///|
 fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
+  if !p_nest_enter(p) {
+    return EUnit(p_peek_span(p))
+  }
+  let e = p_parse_bin_expr_open(p, init_min_prec)
+  p_nest_leave(p)
+  e
+}
+
+///|
+fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
   // Explicit stack for iterative binary-op & parenthesized sub-expression parsing
   // so 4,000+ deep left-chained or right-nested `1 + (1 + (...))` never overflows the stack.
   // Reuse per-Parser flat stacks from `base_depth` without boxing `Token` values.
@@ -2881,12 +2982,12 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
   match p_peek_kind(p) {
     TMinus => {
       let sp = p_advance_span(p)
-      let inner = p_parse_unary_expr(p)
+      let inner = p_parse_unary_operand(p)
       EUnary("-", inner, sp)
     }
     TBang => {
       let sp = p_advance_span(p)
-      let inner = p_parse_unary_expr(p)
+      let inner = p_parse_unary_operand(p)
       EUnary("!", inner, sp)
     }
     TKwMove => {
@@ -2897,7 +2998,7 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
         p_expect_rparen(p)
         EMove(inner, sp)
       } else {
-        let inner = p_parse_unary_expr(p)
+        let inner = p_parse_unary_operand(p)
         EMove(inner, sp)
       }
     }
@@ -2927,7 +3028,7 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
               "machine",
             ),
           )
-          let inner = p_parse_unary_expr(p)
+          let inner = p_parse_unary_operand(p)
           EMutArg(inner, sp)
         }
         _ => {
@@ -2952,12 +3053,22 @@ fn p_parse_unary_expr(p : Parser) -> Expr {
               "maybe",
             ),
           )
-          p_parse_unary_expr(p)
+          p_parse_unary_operand(p)
         }
       }
     }
     _ => p_parse_postfix_expr(p)
   }
+}
+
+///|
+fn p_parse_unary_operand(p : Parser) -> Expr {
+  if !p_nest_enter(p) {
+    return EUnit(p_peek_span(p))
+  }
+  let e = p_parse_unary_expr(p)
+  p_nest_leave(p)
+  e
 }
 
 ///|
@@ -3242,24 +3353,64 @@ fn p_parse_cond_expr(p : Parser) -> Expr {
 
 ///|
 fn p_parse_if_expr(p : Parser) -> Expr {
-  let tok_span = p_advance_span(p) // consume 'if'
-  let cond = p_parse_cond_expr(p)
-  let then_stmts = p_parse_block_stmts(p)
-  let else_opt : Option[Expr] = match p_peek_kind(p) {
-    TKwElse => {
-      p_skip(p)
-      match p_peek_kind(p) {
-        TKwIf => Some(p_parse_if_expr(p))
-        _ => {
-          let else_span = p_peek_span(p)
-          let else_stmts = p_parse_block_stmts(p)
-          Some(EBlock(else_stmts, else_span))
-        }
+  // `if a { } else if b { } else if ...` is a loop: a chain of any length
+  // costs no nesting (`p_nest_enter`) and no stack. The links after the first
+  // fold from the last one into the same right-nested `EIf`s.
+  let first_span = p_advance_span(p) // consume 'if'
+  let first_cond = p_parse_cond_expr(p)
+  let first_then = p_parse_block_stmts(p)
+  if !p_if_takes_else(p) {
+    return EIf(first_cond, first_then, None, first_span)
+  }
+  match p_peek_kind(p) {
+    TKwIf => ()
+    _ => return EIf(first_cond, first_then, Some(p_parse_else_block(p)), first_span)
+  }
+  let conds : Array[Expr] = []
+  let thens : Array[Array[Stmt]] = []
+  let spans : Array[Span] = []
+  let mut last_else : Option[Expr] = None
+  while true {
+    spans.push(p_advance_span(p)) // consume 'if'
+    conds.push(p_parse_cond_expr(p))
+    thens.push(p_parse_block_stmts(p))
+    if !p_if_takes_else(p) {
+      break
+    }
+    match p_peek_kind(p) {
+      TKwIf => continue
+      _ => {
+        last_else = Some(p_parse_else_block(p))
+        break
       }
     }
-    _ => None
   }
-  EIf(cond, then_stmts, else_opt, tok_span)
+  let mut i = conds.length() - 1
+  let mut acc = EIf(conds[i], thens[i], last_else, spans[i])
+  while i > 0 {
+    i = i - 1
+    acc = EIf(conds[i], thens[i], Some(acc), spans[i])
+  }
+  EIf(first_cond, first_then, Some(acc), first_span)
+}
+
+///|
+/// Consumes the `else` after an `if` link's block, if there is one.
+fn p_if_takes_else(p : Parser) -> Bool {
+  match p_peek_kind(p) {
+    TKwElse => {
+      p_skip(p)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn p_parse_else_block(p : Parser) -> Expr {
+  let else_span = p_peek_span(p)
+  let else_stmts = p_parse_block_stmts(p)
+  EBlock(else_stmts, else_span)
 }
 
 ///|
@@ -3274,6 +3425,16 @@ fn is_upper_start(s : String) -> Bool {
 
 ///|
 fn p_parse_pattern(p : Parser) -> Pattern {
+  if !p_nest_enter(p) {
+    return PWild(p_peek_span(p))
+  }
+  let pat = p_parse_pattern_open(p)
+  p_nest_leave(p)
+  pat
+}
+
+///|
+fn p_parse_pattern_open(p : Parser) -> Pattern {
   let tok_span = p_peek_span(p)
   match p_peek_kind(p) {
     TBoolTrue => {
@@ -4224,8 +4385,22 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     TLt => {
       let sp = p_peek_span(p)
       match p_peek_kind_at(p, 1) {
-        TGt => p_parse_jsx_fragment(p, sp)
-        TIdent => p_parse_jsx_element(p, sp)
+        TGt =>
+          if p_nest_enter(p) {
+            let e = p_parse_jsx_fragment(p, sp)
+            p_nest_leave(p)
+            e
+          } else {
+            EUnit(sp)
+          }
+        TIdent =>
+          if p_nest_enter(p) {
+            let e = p_parse_jsx_element(p, sp)
+            p_nest_leave(p)
+            e
+          } else {
+            EUnit(sp)
+          }
         _ => {
           let raw = p_peek_raw(p)
           p_err(
@@ -5343,8 +5518,14 @@ fn p_import_line(p : Parser, anchor : Int, shebang : Bool) -> Int {
 
 ///|
 pub fn parse_source(path : String, source : String) -> ParseResult {
+  parse_source_nest_limit(path, source, PARSE_NEST_LIMIT)
+}
+
+///|
+/// `parse_source` with a nesting budget of `nest_limit` units (tests use small ones).
+fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> ParseResult {
   let lex_res = lex_raw(path, source)
-  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics)
+  let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics, nest_limit)
   let imports : Array[ImportDecl] = []
   let uses : Array[UseDecl] = []
   let decls : Array[Decl] = []
@@ -5657,6 +5838,21 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
   if file_no_io {
     p_apply_file_no_io(decls)
   }
+  let mut diagnostics = p.diagnostics
+  if p.nest_overflow_diag >= 0 {
+    // The budget ran out: what was parsed is cut short at that point, so the
+    // file publishes no declarations and no diagnostic after the one `E_PARSE`.
+    imports.clear()
+    uses.clear()
+    decls.clear()
+    p.member_spans.clear()
+    diagnostics = []
+    let mut di = 0
+    while di <= p.nest_overflow_diag {
+      diagnostics.push(p.diagnostics[di])
+      di = di + 1
+    }
+  }
   ParseResult::{
     file: SourceFile::{
       path: path,
@@ -5677,6 +5873,6 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       import_line: p_import_line(p, if last_import_tok >= 0 { last_import_tok } else { head_tok }, shebang),
       import_eol: lint_detect_eol(source),
     },
-    diagnostics: p.diagnostics,
+    diagnostics: diagnostics,
   }
 }
