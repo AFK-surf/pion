@@ -15,6 +15,9 @@ set -eu
 #    exit / signal / timeout races, 1 unless set; see scripts/e2e-stress-env.sh).
 # 2. (POSIX) streaming Child + PtyChild + kill_tree + ASan/LSan + fd-leak
 #    conservation regression.
+# 3. (POSIX) job control: a command in its parent's process group reads the
+#    terminal, one in a group of its own stops (SIGTTIN) and ends once its
+#    group is orphaned; a stopped kill_group_on_reap child is alive, not exited.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -46,6 +49,21 @@ if [ -n "$bad" ]; then
   exit 1
 fi
 echo "[PASS] std/proc reaps every Child in reap_now"
+# Darwin's waitid() reports a stopped child even when only WEXITED is asked
+# for (Linux does not): an exit check is exited_peek or exit_waitid_block
+# (and the P_ALL test hook), which neither take that report for an exit nor
+# consume it. A waitid(... WEXITED ...) anywhere else is a stopped child taken
+# for an exited one on macOS.
+bad=$(awk '/^[A-Za-z].*\(/ { fn = $0; sub(/\(.*/, "", fn); sub(/.*[ *]/, "", fn) }
+  /[^_]waitid\(.*WEXITED/ && $0 !~ /^ *\*/ && $0 !~ /^ *\/\*/ &&
+  fn !~ /^(exited_peek|exit_waitid_block|pion_proc_test_unreaped)$/ { print FILENAME ":" NR ": " fn }' \
+  "$ROOT_DIR/std/proc/csrc/proc_posix.c")
+if [ -n "$bad" ]; then
+  echo "[FAIL] waitid(WEXITED) outside exited_peek / exit_waitid_block (a stop would read as an exit on macOS):" >&2
+  echo "$bad" >&2
+  exit 1
+fi
+echo "[PASS] std/proc checks exits only through exited_peek / exit_waitid_block"
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -326,6 +344,269 @@ echo "=== std/proc E2E: Native Release ==="
 REL_OUT=$("$TMP_DIR/proc_e2e_rel")
 echo "std/proc native release -> $REL_OUT"
 echo "$REL_OUT" | grep -q "^std_proc_e2e ok "
+
+echo "=== std/proc E2E: a stopped child's stop report (C, csrc/proc_posix.c) ==="
+# Darwin's waitid() reports a stopped child even when only WEXITED is asked
+# for. std/proc's exit checks neither take that report for an exit nor
+# consume it (waitpid(WUNTRACED) still gets it afterwards), the blocking one
+# waits past it to the exit, and the P_ALL test hook is not misled by it.
+# The test includes proc_posix.c for its static functions; alarm(30) inside
+# ends a broken run.
+"$CC_BIN" -pthread -I"$ROOT_DIR/std/ioerr/csrc" "$ROOT_DIR/std/proc/e2e/stop_report.c" -o "$TMP_DIR/stop_report"
+SR_OUT=$("$TMP_DIR/stop_report" | tee /dev/stderr | tail -1)
+[ "$SR_OUT" = "std/proc stop report ok" ]
+echo "[PASS] std/proc stop report (exit checks leave a stopped child's report; the blocking wait waits past it)"
+echo "=== std/proc E2E: job control (process groups on a terminal, stopped children) ==="
+# A command run in a process group of its own (new_process_group, as a CLI's
+# `run` does without `--foreground`) is not the terminal's foreground group:
+# reading the terminal stops it (SIGTTIN) and the answer never arrives; once
+# its parent and the terminal are gone, its stopped group is orphaned and the
+# system ends it (SIGHUP, then SIGCONT). The same command in its parent's
+# group reads the answer. And a stopped child is not an exited one: Darwin's
+# waitid() reports stops even when only WEXITED is asked for, which made
+# kill_group_on_reap kill a merely stopped child's group and pid_alive report
+# it gone (csrc/proc_posix.c exited_peek / exit_waitid_block). Every check
+# waits for an observed event (a pid file, the process state `T` from ps);
+# every wait has a limit (10 s, or 5 s after on_tty's) after which the run
+# fails, so a broken run ends without the job's time limit. Offline, on
+# every POSIX host.
+JC_DIR="$TMP_DIR/proc_jobctl_app"
+mkdir -p "$JC_DIR/src"
+cat > "$JC_DIR/pion.toml" <<EOF
+[package]
+name = "proc_jobctl_app"
+version = "0.1.0"
+
+[dependencies]
+proc = { path = "$ROOT_DIR/std/proc" }
+cmdtest = { path = "$ROOT_DIR/std/cmdtest" }
+EOF
+cat > "$JC_DIR/src/main.pion" <<'EOF'
+import "proc"
+import "cmdtest"
+
+// `run fg|bg <cmd...>`: the command in this process's group (fg) or in one of
+// its own that is killed when the command is reaped (bg); its exit code.
+fn run_cmd(w : World, fg : Bool, cmd : Array[String]) -> Int {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: !fg, kill_group_on_reap: !fg }
+  let c = match proc::start(w, cmd, opts) {
+    Ok(c) => c
+    Err(e) => return proc::exit_code_for_spawn_error(e)
+  }
+  let code = match proc::child_wait(w, c) {
+    Ok(st) => st.shell_code()
+    Err(_) => 125
+  }
+  proc::child_close(w, c)
+  code
+}
+
+// A process's state letters from ps (`T...` = stopped, on Linux and macOS);
+// empty once it is gone.
+fn ps_state(w : World, pid : Int) -> String {
+  let opts = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 10000 }
+  match proc::output(w, ["/bin/ps", "-o", "state=", "-p", pid.to_string()], proc::spawn_options(), opts) {
+    Ok(o) => o.stdout.to_string().trim()
+    Err(e) => "ps failed: " + e.message
+  }
+}
+
+fn pid_in(w : World, path : String) -> Int {
+  fs_read(w, path).unwrap_or("").trim().to_int().unwrap_or(0)
+}
+
+// Runs argv on a pseudo-terminal, typing answer once a `?` appears, until it
+// ends (limit_ms, then 5 s for its exit: bounds for a broken run only); what
+// it printed and its exit code (-1: killed at the limit, by pty_end).
+fn on_tty(w : World, argv : Array[String], answer : String, limit_ms : Int) -> (String, Int) {
+  let pty = match proc::pty_spawn(w, argv, 100, 30, proc::spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic("pty_spawn: " + e.message)
+  }
+  let sb = StringBuilder()
+  let mut typed = false
+  let deadline = proc::deadline_after(w, limit_ms)
+  while proc::monotonic_ms(w) < deadline {
+    if !typed && sb.to_string().contains("?") {
+      typed = true
+      let _ = proc::pty_write_str(w, pty, answer)
+    }
+    match proc::pty_read_timeout(w, pty, 65536, 200) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Timeout) => ()
+      _ => break
+    }
+  }
+  let mut code = -1
+  let stop = proc::deadline_after(w, 5000)
+  while proc::monotonic_ms(w) < stop {
+    match proc::pty_try_wait(w, pty) {
+      Ok(Some(proc::ExitStatus::Exited(c))) => {
+        code = c
+        break
+      }
+      Ok(Some(_)) | Err(_) => break
+      Ok(None) => match proc::pty_read_timeout(w, pty, 65536, 50) {
+        Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+        _ => ()
+      }
+    }
+  }
+  if code == -1 {
+    if !pty_end(w, pty) {
+      panic("on_tty: " + argv.join(" ") + " did not end within 10 s of pty_kill_tree")
+    }
+  } else {
+    proc::pty_close(w, pty)
+  }
+  (sb.to_string(), code)
+}
+
+// Kills the PTY child's group, then reads the terminal while it waits for
+// the child to be reaped (limit 10 s, for a broken run only), and closes it;
+// false if it did not end. The reading: in this test on macOS, waiting
+// without reading what is left on the terminal (`name? ` and the echoed
+// answer) did not end.
+fn pty_end(w : World, pty : proc::PtyChild) -> Bool {
+  match proc::pty_kill_tree(w, pty) {
+    Ok(_) => ()
+    Err(e) => panic("pty_kill_tree: " + e.message)
+  }
+  let mut ended = false
+  let stop = proc::deadline_after(w, 10000)
+  while !ended && proc::monotonic_ms(w) < stop {
+    match proc::pty_try_wait(w, pty) {
+      Ok(Some(_)) => ended = true
+      Ok(None) => {
+        let _ = proc::pty_read_timeout(w, pty, 65536, 50)
+      }
+      Err(e) => panic("pty_try_wait: " + e.message)
+    }
+  }
+  proc::pty_close(w, pty)
+  ended
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() >= 4 && args[1] == "run" {
+    let cmd : Array[String] = []
+    let mut i = 3
+    while i < args.length() {
+      cmd.push(args[i])
+      i = i + 1
+    }
+    return run_cmd(w, args[2] == "fg", cmd)
+  }
+  let me = args[0]
+  let dir = args[1]
+
+  io_println(w, "jobctl: 1 foreground group")
+  // 1. In its parent's group the command reads the terminal (it ends by itself).
+  let (fg, c1) = on_tty(w, [me, "run", "fg", "sh", "-c", "printf 'name? '; read x; echo \"got $x\""], "pion\n", 10000)
+  if c1 != 0 || !fg.contains("got pion") {
+    panic("fg: the command in its parent's group did not read the terminal: exit " + c1.to_string() + ", " + fg)
+  }
+
+  io_println(w, "jobctl: 2 group of its own")
+  // 2. In a group of its own: started (pid file), then stopped (state T), and
+  // only then is the answer typed; a stopped process cannot read it.
+  let pidf = dir + "/bg.pid"
+  let readf = dir + "/read.txt"
+  let bg_cmd = "echo $$ > '" + pidf + "'; printf 'name? '; read x; printf '%s' \"$x\" > '" + readf + "'; echo \"got $x\""
+  let pty = match proc::pty_spawn(w, [me, "run", "bg", "sh", "-c", bg_cmd], 100, 30, proc::spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic("pty_spawn: " + e.message)
+  }
+  if !cmdtest::wait_until(w, 10000, fn() -> Bool { pid_in(w, pidf) > 0 }) {
+    panic("bg: the command did not start within 10 s")
+  }
+  let pid = pid_in(w, pidf)
+  if !cmdtest::wait_until(w, 10000, fn() -> Bool { ps_state(w, pid).starts_with("T") }) {
+    panic("bg: the command in a group of its own was not stopped (SIGTTIN) when it read the terminal: state `" + ps_state(w, pid) + "`")
+  }
+  match proc::pty_write_str(w, pty, "pion\n") {
+    Ok(5) => ()
+    Ok(n) => panic("bg: pty_write_str wrote " + n.to_string() + " of 5 bytes")
+    Err(e) => panic("bg: pty_write_str: " + e.message)
+  }
+  if fs_exists(w, readf) || !ps_state(w, pid).starts_with("T") || !proc::pid_alive(w, pid) {
+    panic("bg: a command in a group of its own read the terminal or did not stay stopped: state `" + ps_state(w, pid) + "`")
+  }
+  // The runner and the terminal go away: only the runner's own group is
+  // signalled (pty_kill_tree: the PTY child's group); nothing signals the
+  // command's group, so its end is the system's (orphaned and stopped).
+  if !pty_end(w, pty) {
+    panic("bg: the runner did not end within 10 s of pty_kill_tree")
+  }
+  if !cmdtest::wait_until(w, 10000, fn() -> Bool { !proc::pid_alive(w, pid) }) {
+    panic("bg: the stopped command " + pid.to_string() + " did not end once its terminal was gone")
+  }
+  if fs_exists(w, readf) {
+    panic("bg: the command read the terminal after it was continued: " + fs_read(w, readf).unwrap_or(""))
+  }
+
+  io_println(w, "jobctl: 3 stopped kill_group_on_reap child")
+  // 3. A stopped kill_group_on_reap child is alive, not exited: try_wait and
+  // pid_alive say so and its group is left alone; continued, it runs to its end.
+  let donef = dir + "/done.txt"
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, kill_group_on_reap: true }
+  let c = match proc::start(w, ["/bin/sh", "-c", "kill -STOP $$; echo done > '" + donef + "'"], opts) {
+    Ok(c) => c
+    Err(e) => panic("start: " + e.message)
+  }
+  let cpid = proc::child_pid(c)
+  if cpid <= 0 {
+    panic("stopped child: child_pid " + cpid.to_string())
+  }
+  if !cmdtest::wait_until(w, 10000, fn() -> Bool { ps_state(w, cpid).starts_with("T") }) {
+    panic("stopped child: it did not stop: state `" + ps_state(w, cpid) + "`")
+  }
+  match proc::child_try_wait(w, c) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("stopped child: child_try_wait reported it ended")
+    Err(e) => panic("stopped child: child_try_wait: " + e.message)
+  }
+  if !proc::pid_alive(w, cpid) || !ps_state(w, cpid).starts_with("T") {
+    panic("stopped child: gone after child_try_wait / pid_alive (its group was killed): state `" + ps_state(w, cpid) + "`")
+  }
+  let kopts = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 10000 }
+  match proc::output(w, ["/bin/kill", "-CONT", cpid.to_string()], proc::spawn_options(), kopts) {
+    Ok(o) => if o.status.shell_code() != 0 {
+      let _ = proc::child_kill_tree(w, c)
+      panic("kill -CONT exited " + o.status.shell_code().to_string() + ": " + o.stderr.to_string())
+    }
+    Err(e) => {
+      let _ = proc::child_kill_tree(w, c)
+      panic("kill -CONT: " + e.message)
+    }
+  }
+  match proc::child_wait_timeout(w, c, 10000) {
+    Ok(Some(proc::ExitStatus::Exited(0))) => ()
+    Ok(Some(st)) => panic("stopped child: continued, it ended with " + st.shell_code().to_string())
+    Ok(None) => {
+      let _ = proc::child_kill_tree(w, c)
+      panic("stopped child: continued, it did not end within 10 s")
+    }
+    Err(e) => {
+      let _ = proc::child_kill_tree(w, c)
+      panic("stopped child: child_wait_timeout: " + e.message)
+    }
+  }
+  proc::child_close(w, c)
+  if !fs_exists(w, donef) {
+    panic("stopped child: continued, it did not run to its end")
+  }
+  io_println(w, "std_proc_jobctl ok")
+  0
+}
+EOF
+"$PIONC" build -o "$TMP_DIR/proc_jobctl" "$JC_DIR"
+mkdir -p "$TMP_DIR/jobctl_run"
+JC_OUT=$("$TMP_DIR/proc_jobctl" "$TMP_DIR/jobctl_run" | tee /dev/stderr | tail -1)
+echo "std/proc job control -> $JC_OUT"
+[ "$JC_OUT" = "std_proc_jobctl ok" ]
+echo "[PASS] std/proc job control (the parent's group reads the terminal; a group of its own stops on SIGTTIN and ends once orphaned; a stopped kill_group_on_reap child stays alive and runs on after SIGCONT)"
 
 echo "=== std/proc E2E: ASan/LSan (0 leak / 0 UAF / fd conservation) ==="
 if "$CC_BIN" -fsanitize=address -x c - -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 <<'CEOF'

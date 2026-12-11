@@ -590,6 +590,72 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+/* Waiting for an exit, never for a stop. Darwin's waitid() also reports a
+ * stopped child (si_code CLD_STOPPED) when only WEXITED is asked for, and with
+ * WNOWAIT keeps reporting it until the child runs again or dies; Linux
+ * reports exits only. Nothing here consumes a stop report: it stays for
+ * whoever waits for it (waitpid WUNTRACED, a shell's job control). */
+static int is_exit_code(int code) {
+    return code == CLD_EXITED || code == CLD_KILLED || code == CLD_DUMPED;
+}
+
+/* One look, waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT): 0 with si_pid
+ * == pid when it has exited (not reaped), 0 with si_pid 0 when it has not
+ * (a stop report reads as that), -1 with errno as waitid's. */
+static int exited_peek(pid_t pid, siginfo_t *si) {
+    memset(si, 0, sizeof(*si));
+    int w = waitid(P_PID, (id_t)pid, si, WEXITED | WNOHANG | WNOWAIT);
+    if (w == 0 && si->si_pid != 0 && !is_exit_code(si->si_code)) memset(si, 0, sizeof(*si));
+    return w;
+}
+
+static int exit_notifier(pid_t pid);
+static int wait_notifier(int fd, int32_t timeout_ms, int64_t deadline);
+
+/* Blocks until `pid`, a child of ours, has exited, without reaping it: 0
+ * (si filled), -1 with errno as waitid's (EINTR: the caller asks again). On
+ * Linux the first blocking waitid(WEXITED | WNOWAIT) is that wait. On Darwin
+ * it returns at once while a stop report is pending (and leaves it there);
+ * the wait then goes to the kernel's exit notification (kqueue NOTE_EXIT,
+ * which a stop or a continue does not fire) and waitid is asked again.
+ * Why it ends: NOTE_EXIT fires only once the child is dying, and a dying
+ * child's stop report is gone, so after it the next looks see the exit as
+ * soon as the child is a zombie. After NOTE_EXIT, with the child gone
+ * already (-2), or where no notifier works, the looks are spaced by naps
+ * growing from 1 ms to 20 ms (without a notifier, as long as the child stays
+ * stopped: a blocking wait). */
+static int exit_waitid_block(pid_t pid, siginfo_t *si) {
+    int fired = 0, notify = 1;
+    long nap_ms = 1;
+    for (;;) {
+        memset(si, 0, sizeof(*si));
+        int w = waitid(P_PID, (id_t)pid, si, WEXITED | WNOWAIT);
+        if (w != 0 || is_exit_code(si->si_code)) return w;
+#ifdef PION_PROC_TEST_STOP_SEEN
+        PION_PROC_TEST_STOP_SEEN(pid);
+#endif
+        if (!fired && notify) {
+            int nfd = exit_notifier(pid);
+            if (nfd >= 0) {
+                int r = wait_notifier(nfd, -1, 0);
+                close(nfd);
+                if (r == 1) {
+                    fired = 1;
+                    continue;
+                }
+                notify = 0; /* the notifier failed: look every 20 ms instead */
+            } else if (nfd == -2) {
+                fired = 1; /* gone already: it has exited */
+            } else {
+                notify = 0; /* no notifier here */
+            }
+        }
+        struct timespec ts = {0, nap_ms * 1000000L};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        nap_ms = nap_ms < 10 ? nap_ms * 2 : 20; /* 1, 2, 4, 8, 16, 20, 20, ... */
+    }
+}
+
 static void record_wait_status(PionProc *p, int status) {
     p->reaped = 1;
     if (WIFEXITED(status)) {
@@ -628,8 +694,7 @@ static int32_t reap_now(PionProc *p, pid_t pid, int block, int32_t *out_kind, in
             siginfo_t si;
             int w;
             do {
-                memset(&si, 0, sizeof(si));
-                w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | (block ? 0 : WNOHANG));
+                w = block ? exit_waitid_block(pid, &si) : exited_peek(pid, &si);
             } while (w != 0 && errno == EINTR);
             if (w == 0 && si.si_pid != pid) return 0; /* WNOHANG: still running */
             if (w == 0) (void)kill(-pgid, SIGKILL);
@@ -1783,7 +1848,7 @@ int32_t pion_proc_pid_alive(int32_t pid) {
     if (pid <= 0) return 0;
     siginfo_t si;
     memset(&si, 0, sizeof(si));
-    if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == (pid_t)pid) {
+    if (exited_peek((pid_t)pid, &si) == 0 && si.si_pid == (pid_t)pid) {
         return 0;
     }
     if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
@@ -2062,7 +2127,7 @@ static int exited_noreap(pid_t pid) {
     memset(&si, 0, sizeof(si));
     int r;
     do {
-        r = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+        r = exited_peek(pid, &si);
     } while (r != 0 && errno == EINTR);
     if (r != 0) return errno == ECHILD ? 2 : 0;
     return si.si_pid == pid ? 1 : 0;
@@ -2513,12 +2578,38 @@ int32_t pion_proc_test_sig_block(int32_t sig) {
 }
 
 /* Test hook (not part of the Pion API): 1 when a child of ours has exited
- * and was never reaped (a zombie we leaked), 0 otherwise. */
+ * and was never reaped (a zombie we leaked), 0 otherwise. One
+ * waitid(P_ALL) look; on Darwin it may name a stopped child instead (see
+ * exited_peek), which says nothing about the others: then each child
+ * (proc_listchildpids) is looked at on its own. Nothing is consumed. */
 int32_t pion_proc_test_unreaped(void) {
     siginfo_t si;
     memset(&si, 0, sizeof(si));
     if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) != 0) return 0; /* ECHILD: no children */
-    return si.si_pid != 0 ? 1 : 0;
+    if (si.si_pid == 0) return 0;
+    if (is_exit_code(si.si_code)) return 1;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    int cap = 256;
+    for (;;) {
+        pid_t *kids = (pid_t *)malloc((size_t)cap * sizeof(pid_t));
+        if (!kids) return 0;
+        int n = proc_listchildpids(getpid(), kids, cap * (int)sizeof(pid_t));
+        if (n >= cap) { /* maybe more: ask again with room to spare */
+            free(kids);
+            cap *= 4;
+            continue;
+        }
+        int found = 0;
+        for (int i = 0; i < n && !found; i++) {
+            siginfo_t one;
+            if (exited_peek(kids[i], &one) == 0 && one.si_pid == kids[i]) found = 1;
+        }
+        free(kids);
+        return found;
+    }
+#else
+    return 0;
+#endif
 }
 
 /* Test hooks (not part of the Pion API): `on != 0` makes the setpgid(0, 0)
