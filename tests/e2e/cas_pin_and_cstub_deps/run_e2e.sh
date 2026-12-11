@@ -1898,13 +1898,14 @@ done
 
 # Multi-package `pionc test` batch-pin with mixed p_cnt=1 (0-test `l0`) & p_cnt=2 (5 tested pkgs):
 # warm all 6, pause inside testmeta `drv_cas_pin_and_verify_batch` AFTER pre-check/pin_flush
-# and BEFORE locked `lstat`, evict ONLY 1 cached testbin (keeping its `.tsv`), verify 5 HIT + 1 MISS!
+# and BEFORE locked `lstat`, evict ONLY 1 cached test object `testbin/<okey>.o` (the
+# `testmeta` entry pins it; keeping its `.tsv`), verify 5 HIT + 1 MISS!
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t1.trace"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P" "$PIONC" test --jobs 4 "$WS_P" >/dev/null 2>"$TMP_DIR/p_t2.trace"
 T2_HITS="$(grep -c "testmeta=.* HIT " "$TMP_DIR/p_t2.trace" || true)"
 [ "$T2_HITS" -eq 6 ] || fail "Scenario P warm test expected 6 testmeta HITs incl. 0-test l0 (got $T2_HITS)"
-ONE_TB="$(find "$CAS_P/testbin" -maxdepth 1 -type f ! -name '*.o' | head -n 1)"
-[ -n "$ONE_TB" ] || fail "Scenario P expected cached testbin executable"
+ONE_TB="$(find "$CAS_P/testbin" -maxdepth 1 -type f -name '*.o' | head -n 1)"
+[ -n "$ONE_TB" ] || fail "Scenario P expected a cached test object"
 P_BAR2="$TMP_DIR/p_bar2"
 mkdir -p "$P_BAR2"
 mkfifo "$P_BAR2/ready.fifo" "$P_BAR2/release.fifo"

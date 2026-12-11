@@ -71,7 +71,7 @@ PYEOF
 
 # Warm second run hits testmeta CAS without rebuilding
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS1" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pkg1_warm.json" 2>"$TMP/pkg1_warm.trace"
-grep -q 'testmeta=norun_pkg HIT bin=' "$TMP/pkg1_warm.trace"
+grep -q 'testmeta=norun_pkg HIT okey=' "$TMP/pkg1_warm.trace"
 
 # Text mode output
 PION_CACHE_DIR="$CAS1" "$PIONC" test --no-run "$PKG1" > "$TMP/pkg1_text.out"

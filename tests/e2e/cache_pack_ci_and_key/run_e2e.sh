@@ -686,6 +686,31 @@ jassert "$OUT" 'd["adopted_index_rows"] == 0' "index matches the artifacts after
 OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache prune --json)"
 jassert "$OUT" 'd["orphans_removed"] == 0' "prune keeps adopted artifacts"
 echo "killed run: 2 of 3 jobs kept (binary + testmeta), live temporaries kept (also from a pack-ci that started first), rerun hit them"
+# 6b. A cached binary (bin HIT) whose `testmeta` is gone gets it back at once,
+#     naming its test object (`testbin/<okey>.o`), even when the run is then
+#     killed before its pool ends: t1 and t2 HIT their binaries, t3 (edited)
+#     is held at its link and the run killed.
+rm -f "$CAS6"/testmeta/*.tsv
+printf 'pub fn f() -> Int {\n  3 + 0\n}\n' > "$W6/t3/src/lib.pion"
+echo 2 > "$S6/links"
+T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6b.out" 2>&1 &
+TPID=$!
+wait_fifo "$S6/ready" "$TPID" || { kill -9 "$TPID" 2>/dev/null; cat "$TMP_DIR/t6b.out" >&2; fail "6b: no pause at t3's link"; }
+kill -9 "$TPID"
+echo stop > "$S6/go"
+set +e
+wait "$TPID"
+set -e
+python3 - "$CAS6" <<'PY' || fail "6b: a testmeta written on a binary HIT does not name its test object"
+import os, sys
+cas = sys.argv[1]
+metas = [f for f in os.listdir(os.path.join(cas, "testmeta")) if f.endswith(".tsv")]
+assert len(metas) == 2, metas
+for m in metas:
+    okey = open(os.path.join(cas, "testmeta", m)).read().split("\n", 1)[0]
+    assert os.path.isfile(os.path.join(cas, "testbin", okey + ".o")), (m, okey)
+PY
+echo "killed run after binary HITs: each testmeta written at once names its test object"
 
 
 CAS6P="$TMP_DIR/cas6p"

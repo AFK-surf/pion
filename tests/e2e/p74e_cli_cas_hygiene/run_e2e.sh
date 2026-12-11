@@ -500,7 +500,7 @@ EOF
 
   PION_CACHE_DIR="$FP_CAS_RT_TEST" PION_RT_LIB="$TMP_DIR/rt_a.a" PION_CAS_TRACE=1 \
     "$PIONC" test "$TMP_DIR/fp_test_pkg" >"$TMP_DIR/fp_rt_t2.log" 2>&1
-  if ! grep -qE 'testmeta=fp_test_pkg HIT bin=|test=fp_test_pkg HIT' "$TMP_DIR/fp_rt_t2.log"; then
+  if ! grep -qE 'testmeta=fp_test_pkg HIT okey=|test=fp_test_pkg HIT' "$TMP_DIR/fp_rt_t2.log"; then
     echo "FAIL: expected testmeta/testbin HIT on warm pionc test run:" >&2
     cat "$TMP_DIR/fp_rt_t2.log" >&2
     exit 1

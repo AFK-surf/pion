@@ -204,6 +204,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 
 #define ELF64_SHN_UNDEF     0u
 #define ELF64_SHN_LORESERVE 0xff00u
+#define ELF64_SHN_ABS       0xfff1u
 #define ELF64_SHN_COMMON    0xfff2u
 #define ELF64_SHN_XINDEX    0xffffu
 
@@ -214,6 +215,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define ELF64_STT_OBJECT  1u
 #define ELF64_STT_FUNC    2u
 #define ELF64_STT_SECTION 3u
+#define ELF64_STT_FILE    4u
 #define ELF64_STT_TLS     6u
 
 #define ELF64_STV_HIDDEN  2u
@@ -4487,28 +4489,38 @@ arm64_elf_finish(FILE *outf)
 	uint32_t nlocal = 0;
 	uint32_t pos = 0;
 
+	/* A local STT_FILE symbol with a fixed name heads the locals whenever there
+	 * are any: without one, GNU ld names the input object's locals after its
+	 * file name, and Pion objects are named by CAS key, so two byte-identical
+	 * objects with different keys would link into different executables. */
+	uint32_t fsym = n_map_syms > 0 ? 1u : 0u;
+	for (size_t i = 0; i < M.nsyms; i++)
+		if (M.syms[i].defined && !M.syms[i].is_export)
+			fsym = 1;
+	uint32_t base = 1u + fsym;
+
 	for (size_t i = 0; i < M.nsyms; i++) {
 		if (M.syms[i].defined && !M.syms[i].is_export) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = base + pos;
 			order[pos++] = (uint32_t)i;
 			nlocal++;
 		}
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
 		if (M.syms[i].defined && M.syms[i].is_export) {
-			old_to_new[i] = 1u + pos + n_map_syms;
+			old_to_new[i] = base + pos + n_map_syms;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
 		if (!M.syms[i].defined) {
-			old_to_new[i] = 1u + pos + n_map_syms;
+			old_to_new[i] = base + pos + n_map_syms;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 
-	uint32_t total_syms = 1u + pos + n_map_syms;
-	uint32_t first_global = 1u + nlocal + n_map_syms;
+	uint32_t total_syms = base + pos + n_map_syms;
+	uint32_t first_global = base + nlocal + n_map_syms;
 
 	Buf strtab = { 0 };
 	buf_put_u8(&strtab, 0);
@@ -4517,10 +4529,15 @@ arm64_elf_finish(FILE *outf)
 	uint32_t *xshndx = need_xindex ? calloc(total_syms, sizeof *xshndx) : 0;
 	if (!esyms || (need_xindex && !xshndx))
 		die("elf: out of memory");
+	if (fsym) {
+		esyms[1].st_name = elf_strtab_add(&strtab, "pion");
+		esyms[1].st_info = ELF64_ST_INFO(ELF64_STB_LOCAL, ELF64_STT_FILE);
+		esyms[1].st_shndx = ELF64_SHN_ABS;
+	}
 
 	for (uint32_t ni = 0; ni < pos; ni++) {
 		SymEnt *e = &M.syms[order[ni]];
-		uint32_t out_idx = (ni < nlocal) ? (1u + ni) : (1u + ni + n_map_syms);
+		uint32_t out_idx = (ni < nlocal) ? (base + ni) : (base + ni + n_map_syms);
 		A64Elf64_Sym *es = &esyms[out_idx];
 		/* Mirror amd64/elf.c: a private literal owning its whole input section
 		 * can be referenced via a local STT_SECTION symbol with st_name == 0. */
@@ -4568,7 +4585,7 @@ arm64_elf_finish(FILE *outf)
 	if (n_map_syms > 0) {
 		uint32_t map_x_name = elf_strtab_add(&strtab, "$x");
 		uint32_t map_d_name = 0;
-		uint32_t mi = 1u + nlocal;
+		uint32_t mi = base + nlocal;
 		for (size_t i = 0; i < M.nsecs; i++) {
 			Sec *s = &M.secs[i];
 			if (!s->out_sect_num || !(s->elf_sh_flags & ELF64_SHF_EXECINSTR))
