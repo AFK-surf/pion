@@ -501,12 +501,16 @@ fi
 bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
 # setup-pion fetch/publish cases only a real Windows host can check (a pionc.exe stand-in
 # downloaded, verified, unpacked, self-tested and moved into place; a wrong-platform package
-# refused; hung self-tests and a hung publisher build killed through their job objects; about
-# 10 s alone, mostly waiting on its own short timeouts; the rest of that section runs in the Linux
-# lint step), hard-capped at 40 s (well inside the ~70 s foreground it overlaps) so a hang fails
-# here with its log instead of running the job into its 180 s cap. bg_task, not bg_task_low: it asserts
-# wall-clock bounds, which a starved process would miss.
-bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)" env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=40 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+# refused; hung self-tests and a hung publisher build killed through their job objects; the rest
+# of that section runs in the Linux lint step). It runs only when one of its inputs changed
+# (scripts/test-setup-pion-ci.sh TOOLCHAIN_INPUTS, minus TOOLCHAIN_WINDOWS_SKIPS); then it takes
+# 15-24 s on these runners (13 runs, 2026-12-10; most of it waiting on its own short timeouts),
+# 30 s on a runner 1.5x slow, and prints its slowest cases ([CASE_TIME]). The 60 s cap is a hang
+# watchdog, not a speed budget: it fails a hang here with its log instead of running the job into
+# its 180 s cap, tolerates a runner about 2.7x slow (Windows test-step time ratios: p99 2.02) and
+# costs no wall time, since the ~70 s foreground it overlaps is longer. bg_task, not bg_task_low:
+# it asserts wall-clock bounds, which a starved process would miss.
+bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)" env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 # Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
 # Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
