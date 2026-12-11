@@ -2896,9 +2896,17 @@ fn pir_collect_str_add_parts(e : LExpr, out : Array[LExpr]) -> Unit {
 }
 
 ///|
+/// A built-in `I32`/`I64.to_string()` (no radix, no trait dispatch) part of a
+/// string `+` chain, which native code formats inside the concatenation.
+fn pir_is_int_to_string(name : String, args : Array[LExpr]) -> Bool {
+  (name == "Pion.I32.to_string" || name == "Pion.I64.to_string") && args.length() == 1
+}
+
+///|
 /// Flattens chained `String + String + ...` expressions, folds adjacent string
 /// literals at compile time, drops empty `""` operands, and emits a single
-/// `$pion_str_concat_n` call for `>= 3` runtime parts.
+/// `$pion_str_concat_n` call for `>= 3` runtime parts (`$pion_str_concat_mix`
+/// on native targets when a part is an integer `.to_string()`).
 fn pir_emit_string_add(
   pe : PirEmit,
   e : LExpr,
@@ -2962,19 +2970,55 @@ fn pir_emit_string_add(
     return pir_emit_expr_moving(pe, folded[0], min_depth, moved)
   }
   let op_temps : Array[(String, Ty)] = []
+  // Native chains holding a built-in `I32`/`I64.to_string()` go through
+  // `pion_str_concat_mix`, which formats those ints itself (no temporaries), when
+  // they have at most 64 parts and no deferred slice span; otherwise through
+  // `pion_str_concat_spans` with stack `pion_strbuf_push_int` scratch.
   let mut use_spans = false
+  let mut use_mix = false
   if !g.target_wasm {
     let mut si = 0
     while si < folded.length() {
       match folded[si] {
         LVar(nm, _) if pe.str_spans.contains(nm) => { use_spans = true; break }
-        LPure(pn, pa, _) if (pn == "Pion.I32.to_string" || pn == "Pion.I64.to_string") && pa.length() == 1 => { use_spans = true; break }
+        LPure(pn, pa, _) if pir_is_int_to_string(pn, pa) => use_mix = true
         _ => ()
       }
       si = si + 1
     }
   }
-  let r = if use_spans {
+  if use_mix && folded.length() > 64 {
+    // Past the 64-bit mask: the span path formats the integers (stack scratch).
+    use_spans = true
+  }
+  let r = if use_mix && !use_spans {
+    let n_parts = folded.length()
+    let arr_slot = qbe_tmp(g)
+    g.fn_allocs.write_string("    " + arr_slot + " =l alloc8 " + (n_parts * 8).to_string() + "\n")
+    let mut int_mask = 0L
+    let mut pi = 0
+    while pi < n_parts {
+      let reg = match folded[pi] {
+        LPure(pn, pa, _) if pir_is_int_to_string(pn, pa) => {
+          int_mask = int_mask | (1L << pi)
+          let iv = pir_emit_expr_borrowed(pe, pa[0], op_temps)
+          if pn == "Pion.I32.to_string" {
+            let ext = qbe_tmp(g)
+            qbe_emit3(g, ext, " =l extsw ", qbe_coerce_val(g, iv, TInt))
+            ext
+          } else {
+            qbe_coerce_val(g, iv, TInt64)
+          }
+        }
+        other => pir_emit_expr_borrowed(pe, other, op_temps).reg
+      }
+      qbe_emit4(g, "storel ", reg, ", ", pir_off_ptr(g, arr_slot, pi * 8))
+      pi = pi + 1
+    }
+    let out = qbe_tmp(g)
+    qbe_emit(g, out + " =l call $pion_str_concat_mix(l " + n_parts.to_string() + ", l " + arr_slot + ", l " + int_mask.to_string() + ")")
+    out
+  } else if use_spans {
     let n_parts = folded.length()
     let spans_slot = qbe_tmp(g)
     g.fn_allocs.write_string("    " + spans_slot + " =l alloc8 " + (n_parts * 16).to_string() + "\n")

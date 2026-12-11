@@ -1333,10 +1333,15 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `int32_t pion_str_byte_at(void *s, int64_t idx);`
 - `void*   pion_str_concat(void *a, void *b);`
 - `void    pion_strbuf_push_slice(void *sb, void *s, int64_t lo, int64_t hi);` (used by `sb.write_string(s.slice(lo, hi))` / `sb.write_substr(...)` and deferred native `PirStrSpan` slices to append a substring without allocating an intermediate `String`;
-  on native targets PIR eagerly bounds-checks eligible local `s.slice(lo, hi)` calls via `pion_str_slice_data`, feeds spans directly into `pion_strbuf_push_slice`, `pion_str_concat_spans`, and `pion_map_scalar_entry`, uses stack-allocated `alloc8 48` `PionStrBuf` scratch + `pion_strbuf_push_int` for `I32`/`I64.to_string()` inside native string `+` chains, and moves dead same-scope RC locals directly into `Array.push` without redundant `pion_rc_inc`/`pion_rc_dec`;
+  on native targets PIR eagerly bounds-checks eligible local `s.slice(lo, hi)` calls via `pion_str_slice_data`, feeds spans directly into `pion_strbuf_push_slice`, `pion_str_concat_spans`, and `pion_map_scalar_entry`, uses stack-allocated `alloc8 48` `PionStrBuf` scratch + `pion_strbuf_push_int` for `I32`/`I64.to_string()` parts of native string `+` chains that also hold a span or have more than 64 parts (other chains with such parts use `pion_str_concat_mix`), and moves dead same-scope RC locals directly into `Array.push` without redundant `pion_rc_inc`/`pion_rc_dec`;
   Wasm32 stays on the heap path)
 - `void*   pion_str_concat_n(int64_t n, void **parts);` (single-allocation N-way string concatenation used for `>= 3` runtime string `+` parts;
   reads only `len` and the first `len` payload bytes of each part, never changes a part's reference count, and always returns a fresh NUL-terminated string)
+- `void*   pion_str_concat_mix(int64_t n, const int64_t *parts, uint64_t ints);` (native string `+` chain of `2..64` parts with at least one built-in `I32`/`I64.to_string()` part and no span part;
+  every slot is an `int64_t`: part `i` is that integer (an `I32` sign-extended) when bit `i` of `ints` is set, else the bits of a `PionString*` read like a `pion_str_concat_n` part;
+  an `n` outside `0..64` dies with the over-long-string error before reading any slot;
+  each integer is spelled in decimal exactly as `pion_int_to_str` would, once, into its own stack slot, and one fresh NUL-terminated string is allocated, without temporaries or reference count changes;
+  longer chains take the span path (stack `PionStrBuf` scratch + `pion_strbuf_push_int`) and Wasm32 keeps `pion_str_concat_n` with `pion_int_to_str` temporaries)
 - `int32_t pion_str_eq(void *a, void *b);`
 - `int32_t pion_str_cmp(void *a, void *b);`
 - `void*   pion_str_slice(void *s, int64_t start, int64_t end);`
