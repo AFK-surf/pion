@@ -270,6 +270,8 @@ pub struct QbeGen {
   mut need_bb_s : Bool
   mut need_bb_d : Bool
   mut need_int_to_str_radix : Bool
+  /// Whether this unit already appended its local `$__pion_rtw2_nx_trap` helper.
+  mut need_nx_trap : Bool
   mut mg_imm_sym : String
   mut collect_syms : Bool
   syms_sidecar : StringBuilder
@@ -10656,6 +10658,7 @@ fn qbe_new_for_target_name(
     need_bb_s: false,
     need_bb_d: false,
     need_int_to_str_radix: false,
+    need_nx_trap: false,
     mg_imm_sym: "",
     collect_syms: false,
     syms_sidecar: StringBuilder(),
@@ -15842,23 +15845,30 @@ fn qbe_emit_wasm_arr_get(
 }
 
 ///|
-/// Emits the fallback trap for statically exhaustive `match` expressions:
-/// native preserves the full `$pion_panic("non-exhaustive match", file, line)`
-/// call + `hlt`; Wasm32 emits a 1-byte `unreachable` (`hlt`).
-fn qbe_emit_non_exhaustive_trap(g : QbeGen, sp : Span) -> Unit {
+/// Emits the fallback trap for statically exhaustive `match` expressions.
+/// Native calls one cold file-local helper per unit (`$__pion_rtw2_nx_trap`:
+/// `$pion_panic("non-exhaustive match", <package>, 0)`, then a `ret` that is
+/// never reached, so every function keeps an epilogue for Win64 unwind data)
+/// and then `hlt`s;
+/// Wasm32 emits a 1-byte `unreachable` (`hlt`). The trap carries no source
+/// position, so code inlined or monomorphized from another package never
+/// bakes that package's line numbers into this unit (`drv_stub_hash`).
+fn qbe_emit_non_exhaustive_trap(g : QbeGen, _sp : Span) -> Unit {
   if !g.target_wasm {
-    let (file_id, p_line) = qbe_panic_loc(g, sp)
-    let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
-    qbe_emit(
-      g,
-      "call $pion_panic(l $pion_cstr_" +
-      msg_id.to_string() +
-      ", l $pion_cstr_" +
-      file_id.to_string() +
-      ", w " +
-      p_line.to_string() +
-      ")",
-    )
+    if !g.need_nx_trap {
+      g.need_nx_trap = true
+      let msg_id = qbe_intern_cstring(g, "non-exhaustive match")
+      let label = if g.tc.pkg_name.length() > 0 { g.tc.pkg_name } else { "<main>" }
+      let file_id = qbe_intern_cstring(g, label)
+      g.extra_fns.push(
+        "function $__pion_rtw2_nx_trap() {\n@start\n    call $pion_panic(l $pion_cstr_" +
+        msg_id.to_string() +
+        ", l $pion_cstr_" +
+        file_id.to_string() +
+        ", w 0)\n    ret\n}\n\n",
+      )
+    }
+    qbe_emit(g, "call $__pion_rtw2_nx_trap()")
   }
   qbe_emit_term(g, "hlt")
 }

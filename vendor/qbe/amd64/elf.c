@@ -69,6 +69,7 @@
 
 #define SHN_UNDEF     0u
 #define SHN_LORESERVE 0xff00u
+#define SHN_ABS       0xfff1u
 #define SHN_COMMON    0xfff2u
 #define SHN_XINDEX    0xffffu
 
@@ -79,6 +80,7 @@
 #define STT_OBJECT  1u
 #define STT_FUNC    2u
 #define STT_SECTION 3u
+#define STT_FILE    4u
 #define STT_TLS     6u
 
 #define ELF64_ST_INFO(b, t) ((uint8_t)(((b) << 4) | ((t) & 0xfu)))
@@ -3483,29 +3485,39 @@ amd64_elf_finish(FILE *outf)
 	uint32_t nlocal = 0;
 	uint32_t pos = 0;
 
-	/* Entry 0 in .symtab is STN_UNDEF; real symbols start at index 1 */
+	/* A local STT_FILE symbol with a fixed name heads the locals whenever there
+	 * are any: without one, GNU ld names the input object's locals after its
+	 * file name, and Pion objects are named by CAS key, so two byte-identical
+	 * objects with different keys would link into different executables. */
+	uint32_t fsym = 0;
+	for (size_t i = 0; i < E0.nsyms; i++)
+		if (E0.syms[i].defined && !E0.syms[i].is_export)
+			fsym = 1;
+	uint32_t base = 1u + fsym;
+
+	/* Entry 0 in .symtab is STN_UNDEF; real symbols start at index `base` */
 	for (size_t i = 0; i < E0.nsyms; i++) {
 		if (E0.syms[i].defined && !E0.syms[i].is_export) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = base + pos;
 			order[pos++] = (uint32_t)i;
 			nlocal++;
 		}
 	}
 	for (size_t i = 0; i < E0.nsyms; i++) {
 		if (E0.syms[i].defined && E0.syms[i].is_export) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = base + pos;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 	for (size_t i = 0; i < E0.nsyms; i++) {
 		if (!E0.syms[i].defined) {
-			old_to_new[i] = 1u + pos;
+			old_to_new[i] = base + pos;
 			order[pos++] = (uint32_t)i;
 		}
 	}
 
-	uint32_t total_syms = 1u + pos;
-	uint32_t first_global = 1u + nlocal;
+	uint32_t total_syms = base + pos;
+	uint32_t first_global = base + nlocal;
 
 	Buf strtab = { 0 };
 	buf_put_u8(&strtab, 0);
@@ -3514,10 +3526,15 @@ amd64_elf_finish(FILE *outf)
 	uint32_t *xshndx = need_xindex ? calloc(total_syms, sizeof *xshndx) : 0;
 	if (!esyms || (need_xindex && !xshndx))
 		die("elf: out of memory");
+	if (fsym) {
+		esyms[1].st_name = strtab_add(&strtab, "pion");
+		esyms[1].st_info = ELF64_ST_INFO(STB_LOCAL, STT_FILE);
+		esyms[1].st_shndx = SHN_ABS;
+	}
 
 	for (uint32_t ni = 0; ni < pos; ni++) {
 		SymEnt *e = &E0.syms[order[ni]];
-		uint32_t out_idx = 1u + ni;
+		uint32_t out_idx = base + ni;
 		Elf64_Sym *es = &esyms[out_idx];
 		/* The address of a private literal occupying its own entire input
 		 * section is exactly the section base. Keep the relocation index,

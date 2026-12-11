@@ -337,16 +337,23 @@ if dollar_mode == "caller":
     out.append('pub fn call_dollar_pair(x : Int) -> Int {\n  c_exp_dollar(x) + c_imp_dollar(x)\n}\n')
 elif dollar_mode == "provider":
     out.append(f'pub extern "C" fn c_prov_dollar(x : Int) -> Int = "ext${pkg_tag}" {{\n  x + 17\n}}\n')
+# Exhaustive matches spread over every chunk: each needs the unit's one cold
+# non-exhaustive trap helper (`$__pion_rtw2_nx_trap`), which chunking must keep
+# defined once and reachable from the other chunks. They add 0.
+out.append("enum GShape {\n  GA\n  GB\n  GC\n}\n")
 for k in range(n):
     vis = "pub " if k % 2 == 0 else ""
     c = last if k == n - 1 else k * 7 + 3
     extra = ""
+    nx = ""
+    if k % 200 == 0:
+        nx = f'  let gs = if x > 1000000000 {{ GB }} else {{ GA }}\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC => 1\n  }}\n'
     if k == 0 and early != 0:
         extra = f'  let f = fn(z : Int) -> Int {{ z + {early} }}; let _es = "early_edit_str_{early}"; acc = acc + f(_es.length())\n'
     out.append(f"""{vis}fn gen_{k}(x : Int) -> Int {{
   let s = "{dollar_mode}_gen_{k}_" + x.to_string()
   let mut acc = x + {c}
-{extra}  let mut i = 0
+{extra}{nx}  let mut i = 0
   while i < 6 {{
     acc = (acc * 31 + s.length() + i) % 1000003
     if acc % 7 == 3 {{
@@ -449,6 +456,35 @@ for m in mans:
 counts.sort()
 assert counts[0] == 1 and counts[1] >= 2, f"expected one split unit, chunk counts {counts}"
 PY
+# The split unit's chunks share one `$__pion_rtw2_nx_trap` helper (renamed with the
+# package prefix like any chunk-crossing local): one chunk defines it, every
+# other chunk with an exhaustive match references it.
+if command -v nm >/dev/null 2>&1 && [ "$IS_WIN" = 0 ]; then
+  python3 - "$OBJ" "$TMP_DIR" <<'PY'
+import os, subprocess, sys
+sys.path.insert(0, sys.argv[2])
+from objs_helper import parse_objs_v2
+obj = sys.argv[1]
+for m in os.listdir(obj):
+    if not m.endswith(".objs"):
+        continue
+    _, entries = parse_objs_v2(os.path.join(obj, m), expect_unit_key=m[:-5])
+    if len(entries) < 2:
+        continue
+    defs, refs = 0, 0
+    for k, _, _ in entries:
+        for line in subprocess.run(["nm", os.path.join(obj, k + ".o")], capture_output=True, text=True).stdout.splitlines():
+            parts = line.split()
+            if not parts or not parts[-1].endswith("__pion_rtw2_nx_trap"):
+                continue
+            assert parts[-1] != "__pion_rtw2_nx_trap" and parts[-1] != "___pion_rtw2_nx_trap", f"chunk {k}: unrenamed trap helper {parts[-1]}"
+            if parts[-2] == "U":
+                refs += 1
+            else:
+                defs += 1
+    assert defs == 1 and refs >= 1, f"split unit {m}: trap helper defined {defs}x, referenced from {refs} other chunk(s)"
+PY
+fi
 N1="$(nobj)"
 echo "cold: $OUT1, $N1 objects"
 

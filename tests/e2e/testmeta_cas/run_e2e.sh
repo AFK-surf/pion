@@ -4,14 +4,17 @@
 #   1. Hot rerun of `pionc test --deps` (including `--filter` switching & 0-test
 #      package): `PION_CAS_TRACE=1` shows `testmeta` HIT, `bins built=0`, and
 #      zero leftover `.ssa.tmp.*` files.
-#   2. Soundness invalidation matrix (every single mutation MUST invalidate
-#      `testmeta`, rebuild, and observe the new behavior):
-#        (a) edit test source (`*_test.pion`)
-#        (b) edit tested package source (`lib.pion`)
-#        (c) edit upstream dependency implementation (`.o` changes, `.pionsig` unchanged)
-#        (d) edit upstream dependency public signature (`.pionsig` changes)
-#        (e) edit link `c_sources` / link flags
-#        (f) delete `testbin/` file while keeping `testmeta/` intact
+#   2. Soundness invalidation matrix (every single mutation MUST rebuild what
+#      it affects and observe the new behavior):
+#        (a) edit test source (`*_test.pion`) -> `testmeta` MISS
+#        (b) edit tested package source (`lib.pion`) -> `testmeta` MISS
+#        (c) edit upstream dependency implementation (`.o` changes, `.pionsig`
+#            unchanged) -> importers' `testmeta` HIT, binaries relink by content
+#        (d) edit upstream dependency public signature (`.pionsig` changes) -> MISS
+#        (e) edit link `c_sources` / link flags -> every linking binary relinks
+#        (f) delete `testbin/` file while keeping `testmeta/` intact -> MISS
+#   1b. The same workspace copied to another absolute path -> every `testmeta`
+#       HIT with the same results.
 #   3. `pionc cache prune` and `pionc cache clear`/`clean` properly clean
 #      `testmeta/`, and compile/type errors NEVER write `testmeta/`.
 #
@@ -133,6 +136,22 @@ has_none = any(open(m).read().strip() == "NONE" for m in metas)
 assert has_none, "expected NONE testmeta entry for 0-test package `notests`"
 PYEOF
 
+# 1b. The same workspace copied to another absolute path: every `testmeta`
+#     HIT (the key holds no absolute directory) and the same results.
+mkdir -p "$TMP_DIR/elsewhere/deeper"
+cp -R "$WS" "$TMP_DIR/elsewhere/deeper/ws"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" "$PIONC" test --deps --jobs 4 --json "$TMP_DIR/elsewhere/deeper/ws/app" \
+  > "$TMP_DIR/moved.json" 2> "$TMP_DIR/moved.trace"
+python3 - "$TMP_DIR/cold.json" "$TMP_DIR/moved.json" "$TMP_DIR/moved.trace" <<'PYEOF'
+import json, sys
+a, b = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+trace = open(sys.argv[3]).read()
+assert "testmeta=" in trace and "MISS" not in "".join(l for l in trace.splitlines() if "testmeta=" in l), trace
+assert a == b, (a, b)
+PYEOF
+rm -rf "$TMP_DIR/elsewhere"
+echo "(1b) workspace copied to another absolute path -> every testmeta HIT, same results -> OK"
+
 # ----------------------------------------------------------------------------
 # 2. Hot rerun + --filter switching (shared testmeta + testbin, 0 bins built)
 # ----------------------------------------------------------------------------
@@ -145,7 +164,7 @@ d = json.load(open(sys.argv[1]))
 trace = open(sys.argv[2]).read()
 assert d["ok"] is True and d["total"] == 5 and d["passed"] == 5 and d["failed"] == 0, d
 for pkg in ("dep", "mid", "app"):
-    assert f"[cas] testmeta={pkg} HIT bin=" in trace, trace
+    assert f"[cas] testmeta={pkg} HIT okey=" in trace, trace
 assert "[cas] testmeta=notests HIT none" in trace, trace
 assert "[cas] testmeta=" in trace and "MISS" not in trace, trace
 assert "[test] bins built=0" in trace, trace
@@ -226,7 +245,12 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 t = open(sys.argv[2]).read()
 assert d["ok"] is False and d["failed"] == 5, d
-assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=app MISS" in t, t
+# dep's own source changed; mid/app test sources and every upstream .pionsig/.pionstub
+# are unchanged, so their testmeta (test list + test object) hits and only the
+# binaries relink, keyed by the linked objects' content.
+assert "[cas] testmeta=dep MISS" in t, t
+assert "[cas] testmeta=mid HIT" in t and "[cas] testmeta=app HIT" in t, t
+assert "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t and "obj=HIT" in t, t
 PYEOF
 cat > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
@@ -263,7 +287,8 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 t = open(sys.argv[2]).read()
 assert d["ok"] is False and d["failed"] == 5, d
-assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid MISS" in t and "[cas] testmeta=app MISS" in t, t
+# A changed C object relinks every binary linking it (content-keyed `testbin`).
+assert "[cas] test=dep MISS bin=" in t and "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t, t
 PYEOF
 cat > "$WS/dep/csrc/dep_c.c" <<'EOF'
 #include <stdint.h>
@@ -435,7 +460,7 @@ import json, sys
 d1, d2, tr = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), open(sys.argv[3]).read()
 assert d1["ok"] is True and d1["passed"] == 5 and d1["failed"] == 0, d1
 assert d2["ok"] is True and d2["passed"] == 5 and d2["failed"] == 0, d2
-assert "[cas] testmeta=app HIT bin=" in tr, tr
+assert "[cas] testmeta=app HIT okey=" in tr, tr
 PYEOF
 echo "(7) deterministic mid-run TOCTOU edit does not poison testmeta -> OK"
 
@@ -508,8 +533,8 @@ python3 - "$TMP_DIR/sp_cold.json" "$TMP_DIR/sp_hot.json" "$TMP_DIR/sp_hot.trace"
 import json, sys
 c, h, ht, f, ft = open(sys.argv[1]).read(), open(sys.argv[2]).read(), open(sys.argv[3]).read(), json.load(open(sys.argv[4])), open(sys.argv[5]).read()
 assert c == h, f"cold vs hot JSON mismatch:\n{c}\nvs\n{h}"
-assert "[cas] testmeta=sp HIT bin=" in ht and "MISS" not in ht, ht
-assert "[cas] testmeta=sp HIT bin=" in ft and "MISS" not in ft, ft
+assert "[cas] testmeta=sp HIT okey=" in ht and "MISS" not in ht, ht
+assert "[cas] testmeta=sp HIT okey=" in ft and "MISS" not in ft, ft
 assert f["ok"] is True and f["total"] == 1 and f["passed"] == 1, f
 assert f["tests"][0]["name"] == 'tab\tname\\slash"quote', f
 PYEOF
@@ -703,7 +728,7 @@ import json, sys
 d = json.loads(open(sys.argv[1]).read())
 tr = open(sys.argv[2]).read()
 assert d["ok"] is True and d["passed"] == 1, d
-assert "[cas] testmeta=ok_pkg HIT bin=" in tr, tr
+assert "[cas] testmeta=ok_pkg HIT okey=" in tr, tr
 assert "[test] bins built=0" in tr, tr
 PYEOF
 
@@ -825,5 +850,151 @@ EOF
   )
 done
 echo "(14) Windows amd64_win dotted & CWD-local .lib archives BYPASS bin cache on replacement -> OK"
+
+# (15) A test file's own compile-time data (`include_bytes` in `*_test.pion`):
+# the `testmeta` HIT relinks the reused test object with the same data objects
+# the cold run linked (`drv_test_job`), so the binary is the cold one.
+EMB="$TMP_DIR/emb"
+mkdir -p "$EMB/app/src" "$EMB/up/src"
+printf '[workspace]\nmembers = ["app", "up"]\n' > "$EMB/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$EMB/up/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$EMB/app/pion.toml"
+printf 'pub fn f() -> Int { 3 }\n' > "$EMB/up/src/lib.pion"
+printf 'import "up"\npub fn n() -> Int { up::f() }\n' > "$EMB/app/src/lib.pion"
+head -c 300000 /dev/zero > "$EMB/app/src/big"
+printf 'let B : ImmBytes = include_bytes("big")\ntest "asset" { debug_assert(B.length() == 300000 && n() == 3, "asset") }\n' > "$EMB/app/src/asset_test.pion"
+e1="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$EMB/cas" "$PIONC" test "$EMB/app" 2>&1)" || fail "(15) cold run: $e1"
+e2="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$EMB/cas" "$PIONC" test "$EMB/app" 2>&1)" || fail "(15) testmeta HIT run: $e2"
+printf '%s\n' "$e2" | grep -q '^\[cas\] testmeta=app HIT okey=' || fail "(15) second run must HIT testmeta: $e2"
+b1="$(printf '%s\n' "$e1" | sed -n 's/^\[cas\] test=app MISS bin=\([0-9a-f]*\).*/\1/p')"
+printf '%s\n' "$e2" | grep -q "^\\[cas\\] test=app HIT bin=$b1" || fail "(15) the HIT must reuse the cold binary ($b1): $e2"
+echo "(15) include_bytes in a test file: testmeta HIT links the same data objects, same binary -> OK"
+
+# (16) An upstream stub that does not load (the package declares its own `panic`,
+# which the stub's folded `{ panic() }` bodies then name): the test object is
+# built against the upstream's sources, so the importer's `testmeta` (keyed by
+# the stub) is never written or reused, the run says so (`PION_CAS_TRACE=1`,
+# `"stub_fallbacks"` in `--json`), and the tests still pass. Control: the same
+# workspace without its own `panic` HITs `testmeta` on the second run. Two
+# importers, so `--jobs 2` takes the parallel check+emit workers too.
+FB="$TMP_DIR/stubfb"
+mkdir -p "$FB/app/src" "$FB/app2/src" "$FB/up/src"
+printf '[workspace]\nmembers = ["app", "app2", "up"]\n' > "$FB/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$FB/up/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$FB/app/pion.toml"
+printf 'fn panic() -> Int { 5 }\npub fn name() -> String { "up" }\npub fn five() -> Int { panic() }\n' > "$FB/up/src/lib.pion"
+printf 'import "up"\npub fn n() -> Int { up::five() + up::name().length() }\n' > "$FB/app/src/lib.pion"
+printf 'test "n" { debug_assert(n() == 7, "n") }\n' > "$FB/app/src/n_test.pion"
+printf '[package]\nname = "app2"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$FB/app2/pion.toml"
+printf 'import "up"\npub fn m() -> Int { up::five() }\n' > "$FB/app2/src/lib.pion"
+printf 'test "m" { debug_assert(m() == 5, "m") }\n' > "$FB/app2/src/m_test.pion"
+# Run 1: `app` alone (serial path); run 2: the workspace, `--jobs 2` (parallel).
+for run in 1 2; do
+  if [ "$run" = 1 ]; then tgt="$FB/app"; want=1; else tgt="$FB"; want=2; fi
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$FB/cas" "$PIONC" test --json --jobs 2 "$tgt" > "$FB/fb$run.json" 2> "$FB/fb$run.trace" \
+    || fail "(16) run $run with an unloadable upstream stub: $(cat "$FB/fb$run.json" "$FB/fb$run.trace")"
+  grep -q '^\[cas\] testmeta=app NOCACHE stub-fallback=up ' "$FB/fb$run.trace" || fail "(16) run $run must say the stub fell back: $(cat "$FB/fb$run.trace")"
+  if grep -q '^\[cas\] testmeta=app.* HIT' "$FB/fb$run.trace"; then fail "(16) run $run reused a testmeta: $(cat "$FB/fb$run.trace")"; fi
+  python3 - "$FB/fb$run.json" "$want" <<'PYEOF' || fail "(16) run $run: json $(cat "$FB/fb$run.json")"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["ok"] is True and r.get("stub_fallbacks") == int(sys.argv[2]), r
+PYEOF
+done
+grep -q '^\[cas\] testmeta=app2 NOCACHE stub-fallback=up ' "$FB/fb2.trace" || fail "(16) parallel run must say app2's stub fell back: $(cat "$FB/fb2.trace")"
+if [ -d "$FB/cas/testmeta" ]; then
+  # Only `up` (no tests: a `NONE` entry, no upstream) may have one.
+  for m in "$FB"/cas/testmeta/*.tsv; do
+    [ -e "$m" ] || continue
+    [ "$(head -n 1 "$m")" = NONE ] || fail "(16) an importer's testmeta was written: $m"
+  done
+fi
+printf 'fn own_panic() -> Int { 5 }\npub fn name() -> String { "up" }\npub fn five() -> Int { own_panic() }\n' > "$FB/up/src/lib.pion"
+for run in 3 4; do
+  PION_CAS_TRACE=1 PION_CACHE_DIR="$FB/cas" "$PIONC" test --json --jobs 2 "$FB" > "$FB/fb$run.json" 2> "$FB/fb$run.trace" \
+    || fail "(16) control run $run: $(cat "$FB/fb$run.json" "$FB/fb$run.trace")"
+  if grep -q 'NOCACHE' "$FB/fb$run.trace" || grep -q stub_fallbacks "$FB/fb$run.json"; then fail "(16) control run $run fell back: $(cat "$FB/fb$run.trace")"; fi
+done
+grep -q '^\[cas\] testmeta=app HIT okey=' "$FB/fb4.trace" && grep -q '^\[cas\] testmeta=app2 HIT okey=' "$FB/fb4.trace" \
+  || fail "(16) the control's second run must HIT both testmeta: $(cat "$FB/fb4.trace")"
+echo "(16) unloadable upstream stub: tests pass, no testmeta written or reused, reported; control HITs -> OK"
+
+# (17) A test object evicted alone (LRU), its binary and `testmeta` kept: the
+# next run compiles the object again (and relinks), and the run after it HITs.
+EV="$TMP_DIR/evict_obj"
+mkdir -p "$EV/app/src" "$EV/up/src"
+printf '[workspace]\nmembers = ["app", "up"]\n' > "$EV/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$EV/up/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$EV/app/pion.toml"
+printf 'pub fn n() -> Int { 7 }\n' > "$EV/up/src/lib.pion"
+printf 'import "up"\ntest "ok" { debug_assert(up::n() == 7, "n") }\n' > "$EV/app/src/n_test.pion"
+PION_CACHE_DIR="$EV/cas" "$PIONC" test "$EV/app" > /dev/null 2>&1 || fail "(17) cold run"
+for o in "$EV"/cas/testbin/*.o; do rm "$o"; done
+PION_CAS_TRACE=1 PION_CACHE_DIR="$EV/cas" "$PIONC" test "$EV/app" > /dev/null 2> "$EV/r2.trace" || fail "(17) run 2: $(cat "$EV/r2.trace")"
+grep -q '^\[cas\] test=app MISS bin=.* obj=MISS' "$EV/r2.trace" || fail "(17) run 2 must compile the object again: $(cat "$EV/r2.trace")"
+[ "$(find "$EV/cas/testbin" -name '*.o' | wc -l)" -eq 1 ] || fail "(17) run 2 must leave the test object"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$EV/cas" "$PIONC" test "$EV/app" > /dev/null 2> "$EV/r3.trace" || fail "(17) run 3: $(cat "$EV/r3.trace")"
+grep -q '^\[cas\] testmeta=app HIT okey=' "$EV/r3.trace" || fail "(17) run 3 must HIT testmeta: $(cat "$EV/r3.trace")"
+echo "(17) test object evicted alone: compiled again once, then testmeta HIT -> OK"
+
+# (18) A package without tests over an upstream whose stub does not load gets
+# no entry either (a `NONE` entry also says its test view checked clean, and
+# that check read the upstream's sources): never cached, whichever way it is
+# reached (tested itself, or with `--deps` from a tested importer).
+NN="$TMP_DIR/none_fb"
+mkdir -p "$NN/up/src" "$NN/mid/src" "$NN/app/src"
+printf '[workspace]\nmembers = ["up", "mid", "app"]\n' > "$NN/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$NN/up/pion.toml"
+printf '[package]\nname = "mid"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$NN/mid/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nmid = { path = "../mid" }\n' > "$NN/app/pion.toml"
+printf 'fn panic() -> Int { 5 }\npub fn five() -> Int { panic() }\npub fn name() -> String { "up" }\n' > "$NN/up/src/lib.pion"
+printf 'import "up"\npub fn n() -> Int { up::five() + up::name().length() }\n' > "$NN/mid/src/lib.pion"
+printf 'import "mid"\ntest "n" { debug_assert(mid::n() == 7, "n") }\n' > "$NN/app/src/x_test.pion"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$NN/cas" "$PIONC" test --json "$NN/mid" > "$NN/r1.json" 2> "$NN/r1.trace" || fail "(18) run 1: $(cat "$NN/r1.trace")"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$NN/cas" "$PIONC" test --json --deps "$NN/app" > "$NN/r2.json" 2> "$NN/r2.trace" || fail "(18) run 2: $(cat "$NN/r2.trace")"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$NN/cas" "$PIONC" test --json "$NN/mid" > "$NN/r3.json" 2> "$NN/r3.trace" || fail "(18) run 3: $(cat "$NN/r3.trace")"
+for r in 1 2 3; do
+  grep -q '^\[cas\] testmeta=mid NOCACHE stub-fallback=up ' "$NN/r$r.trace" || fail "(18) run $r: mid must not be cached: $(cat "$NN/r$r.trace")"
+  if grep -q '^\[cas\] testmeta=mid HIT' "$NN/r$r.trace"; then fail "(18) run $r reused mid's entry: $(cat "$NN/r$r.trace")"; fi
+done
+grep -q '"stub_fallbacks":1' "$NN/r1.json" && grep -q '"stub_fallbacks":1' "$NN/r3.json" && grep -q '"stub_fallbacks":2' "$NN/r2.json" \
+  || fail "(18) json: $(cat "$NN/r1.json" "$NN/r2.json" "$NN/r3.json")"
+echo "(18) no-test package over an unloadable stub: never cached, reported every run -> OK"
+
+# (19) An entry is keyed by what the package's compile-time builtins read
+# (`K1`): a package without tests whose `include_bytes` reads a file HITs while
+# the file is there; once the file is renamed or deleted (here an upstream's
+# file, then its own), the next run fails like a cold one with
+# `E_EMBED_NOT_FOUND`, never a HIT of the old entry.
+EB="$TMP_DIR/embed_none"
+mkdir -p "$EB/mid/vendor/up/src" "$EB/mid/src" "$EB/app/src"
+printf '[workspace]\nmembers = ["mid/vendor/up", "mid", "app"]\n' > "$EB/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$EB/mid/vendor/up/pion.toml"
+printf '[package]\nname = "mid"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "vendor/up" }\n' > "$EB/mid/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nmid = { path = "../mid" }\n' > "$EB/app/pion.toml"
+printf 'pub fn five() -> Int { 5 }\n' > "$EB/mid/vendor/up/src/lib.pion"
+printf '// documentation\n' > "$EB/mid/vendor/up/src/note.pion"
+printf 'own\n' > "$EB/mid/src/own.txt"
+printf 'import "up"\nlet asset : ImmBytes = include_bytes("../vendor/up/src/note.pion")\nlet own : ImmBytes = include_bytes("own.txt")\npub fn n() -> Int { up::five() + asset.length() - 17 + own.length() - 4 }\n' > "$EB/mid/src/lib.pion"
+printf 'import "mid"\ntest "n" { debug_assert(mid::n() == 5, "n") }\n' > "$EB/app/src/x_test.pion"
+PION_CACHE_DIR="$EB/cas" "$PIONC" test --json --deps "$EB/app" > /dev/null 2>&1 || fail "(19) setup run"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$EB/cas" "$PIONC" test --json "$EB/mid" > /dev/null 2> "$EB/h.trace" || fail "(19) valid assets: $(cat "$EB/h.trace")"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$EB/cas" "$PIONC" test --json "$EB/mid" > /dev/null 2> "$EB/h2.trace" || fail "(19) valid assets, again: $(cat "$EB/h2.trace")"
+grep -q '^\[cas\] testmeta=mid HIT none' "$EB/h2.trace" || fail "(19) valid assets must HIT: $(cat "$EB/h.trace" "$EB/h2.trace")"
+embed_fails() { # <label>: warm and cold `test mid` both exit 1 with E_EMBED_NOT_FOUND
+  for c in cas "cold_$1"; do
+    set +e
+    PION_CACHE_DIR="$EB/$c" "$PIONC" test --json "$EB/mid" > "$EB/$1.$c.json" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] && grep -q E_EMBED_NOT_FOUND "$EB/$1.$c.json" || fail "(19) $1 ($c): rc=$rc $(cat "$EB/$1.$c.json")"
+  done
+}
+mv "$EB/mid/vendor/up/src/note.pion" "$EB/mid/vendor/up/src/renamed.pion"
+embed_fails upstream_renamed
+mv "$EB/mid/vendor/up/src/renamed.pion" "$EB/mid/vendor/up/src/note.pion"
+rm "$EB/mid/src/own.txt"
+embed_fails own_deleted
+echo "(19) entries keyed by what builtins read: valid HIT, renamed upstream file / deleted own file fail warm and cold -> OK"
 
 echo "PASS: testmeta_cas"
