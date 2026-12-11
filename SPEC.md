@@ -1228,6 +1228,9 @@ native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
 `extern "C" fn ... = "pion_rt_trim"` without target-specific stubs.
+Unlike `pion_rt_trim` (which is a public runtime contract), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
+- World/OS I/O and clock entries: `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, and any `world: true` runtime primitive C symbol;
+- private RC, managed object allocation, concurrency, TLS, and raw string construction ABI entries: `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`.
 
 **All values passed across QBE IL / C ABI use uniform 64-bit slots (`l` in QBE, `int64_t` in C)** for Shape Polymorphism:
 - `Int` (`i32`): sign-extended in 64-bit register (or `w` locally, `l` across generic boundaries).
@@ -2126,6 +2129,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_UNKNOWN_PACKAGE`: importing or depending on an undeclared package (including a `[dev-dependencies]` entry imported under `build` / `run` / `check`, which never load them, and imported by a production file under `check --include-tests`).
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
+  - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`).
+    `pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
 
 ### 5.4 `pionc doc [-p/--pkg/--package <name>]... [--filter <substr>] [--target <t>] [--json] [path...]`

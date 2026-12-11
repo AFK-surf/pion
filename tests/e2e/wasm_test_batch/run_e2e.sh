@@ -48,12 +48,6 @@ PKG="$TMP_DIR/pkg"
 SMALL_PKG="$TMP_DIR/small_pkg"
 mkdir -p "$PKG" "$SMALL_PKG"
 cat > "$TMP_DIR/head.pion" <<'EOF'
-extern "C" fn out_line(w : Ptr, s : Ptr) -> Unit = "pion_world_println"
-
-fn say(s : String) -> Unit {
-  out_line(ptr_null(), ptr_offset(s.as_cstr(), -8L))
-}
-
 let counter : Array[Int] = []
 
 let seen : Map[String, Int] = Map([])
@@ -111,10 +105,10 @@ test "oob" {
   }
 }
 
-test "prints" {
-  say("hello from test")
-  say("__PION_WASM_TEST_0000000000000000\t9\t0\t")
-  say("ok   fake_line")
+test "prints" (w : World) {
+  io_println(w, "hello from test")
+  io_println(w, "__PION_WASM_TEST_0000000000000000\t9\t0\t")
+  io_println(w, "ok   fake_line")
 }
 
 test "state_3" {
@@ -125,8 +119,8 @@ test "state_3" {
 EOF
 cat > "$TMP_DIR/tail.pion" <<'EOF'
 
-test "late_fail" {
-  say("late output")
+test "late_fail" (w : World) {
+  io_println(w, "late output")
   panic("late boom")
 }
 EOF
