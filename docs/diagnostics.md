@@ -2,7 +2,8 @@
 
 Every diagnostic emitted by `pionc check --json` carries a stable `code`, a concise `fixit`, and (when a source patch is known) an `edits` array where each edit carries `"applicability": "machine"` (deterministic, safe to apply blindly) or `"applicability": "maybe"` (contains placeholders or needs follow-up edits).
 
-Every `### E_CODE` section below is an **executable test**: `compiler/src/core/diagnostics_doc_test.pion` parses this file and verifies that every `pion before` block triggers that section's `E_CODE` and every `pion after` block checks with 0 diagnostics.
+The before/after pairs below are **executable tests**.
+`compiler/src/core/diagnostics_doc_test.pion` verifies that every `pion before` block triggers its section's code and every `pion after` block checks with 0 diagnostics.
 
 ---
 
@@ -11,6 +12,8 @@ Every `### E_CODE` section below is an **executable test**: `compiler/src/core/d
 ### E_TYPE_MISMATCH
 
 A value's type does not match the expected type (for example, a function body returning a different type than its declared return type, assigning to an immutable `let`, or passing the wrong argument type). Fix the expression or update the declared type.
+
+`E_TYPE_MISMATCH` is also emitted for non-regular polymorphic recursion whose type arguments grow unboundedly inside a recursive generic call cycle (for example, passing `Array[T]` or `Option[T]` for `T` along a cycle). There is no automatic edit for this case; break the growth cycle by keeping type parameters unchanged or permuted across recursive calls, erasing/boxing the recursive representation with a non-growing type, or converting the recursion to an explicit loop.
 
 ```pion before
 pub fn add(a : Int, b : Int) -> String {
@@ -993,6 +996,22 @@ Fix it by naming the inner part, case by case:
 - Generated code: have the generator emit `let` temporaries every few levels.
 
 ---
+
+## Code generation limits
+
+### E_MONO_LIMIT
+
+Specialization exceeded a code generation limit.
+
+The diagnostic points to the function declaration for the first request over the limit.
+A package or file can type-check successfully and reach the limit when building, running tests or compiling benchmarks.
+
+- If a single request exceeds 1,024 type argument nodes or 64 levels after substitution, simplify its arguments.
+  For example, give a nested tuple a concrete struct type so the generic function takes that type as one argument.
+- If a generator exceeds 4,096 distinct requests or 65,536 nodes in total, reuse the same concrete types across calls or move common work into a non-generic helper.
+  Optional checks of concrete instances against a shared implementation count toward the same limits.
+
+There is no automatic edit because these changes depend on the intended types and interfaces.
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 

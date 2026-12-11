@@ -29,6 +29,12 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      and emit QBE SSA directly in `pir_qbe.pion` + `pir_closure.pion` + `pir_sroa.pion` + `pir_generics.pion` + `pir_decls.pion` (on both native and `wasm32` targets). `PION_PIR_STATS=1` prints `[pir] hits=<N> fallbacks=0` to stderr after codegen commands (`build`,
      `run`, `test`, `bench`, `diag`, `--internal-ws-pkg-worker`). Non-codegen commands (`check`, `lint`, `query`, `doc`, `fmt`,
      `extract-lean`) automatically disable PIR type-table recording for zero overhead.
+   - **Monomorphization limits** (native and Wasm32): each package or per-file code generator admits up to 4,096 distinct specializations and 65,536 type argument nodes in total, including optional canonicalization checks.
+     Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
+     Before symbol construction, the arguments of each request must fit 1,024 nodes and 64 levels after substitution.
+     Count each occurrence of each type constructor or leaf, with roots at level one.
+     The first excess reports `E_MONO_LIMIT` at the function declaration and stops emission without returning code for that unit.
+     These bounds apply at code generation time, outside `pionc check`.
 3. **Compile-Time Data-Race-Free Multithreading**:
    - Native OS threads via structured concurrency (`scope` + `spawn`), `Channel[T]`, `Mutex[T]`, `AtomicInt`.
    - Every type is statically classified as `Send` or `!Send`:
@@ -1021,6 +1027,26 @@ bench "bench name" {
     `int` for `&`/`|`/`^`/`<<`/`>>` and `%=`/`&=`/`|=`/`^=`/`<<=`/`>>=`: integer types `Int`/`Int64`/`UInt`/`UInt64`/`Byte`/`Int8`;
     `ord` for `<`/`<=`/`>`/`>=`: ordered types above). Constraints propagate transitively across arbitrarily deep generic call chains and across packages (including private generic helpers);
     any concrete instantiation that violates a constraint is rejected at the call site with `E_TYPE_MISMATCH`, and valid instantiations are monomorphized so every concrete type uses its exact native/Wasm32 ABI and semantics.
+  - Generic call-site polymorphic recursion: before propagating generic obligations, the type checker builds a deterministic type-parameter flow graph over recorded generic call sites whose vertices are `(declaration_identity, type_parameter)` pairs (distinguishing identically named parameters across distinct declarations).
+    Forwarding a type parameter unchanged has edge weight `0`, passing a type argument that wraps a caller type parameter inside any type constructor has edge weight `1`, and resetting to a concrete type emits no edge.
+    An iterative Tarjan SCC pass over the graph (collecting the type parameters of one type argument still recurses over that type's nesting) rejects any strongly connected component containing a weight-`1` edge with `E_TYPE_MISMATCH` at the first relevant growing call site (with a concrete fix-it and no automatic edit), skips fixed-point obligation expansion for the package, and prevents code generation.
+    Incremental builds keep the graph complete: a unit declaring a generic function, generic method or generic `impl` carries a `#generic-body` signature row (a known meta row, outside `sigs_hash`), and the package summary lists those units.
+    A package without a bodied C export that has such units reuses cached units only for an input set recorded as having passed a complete type check: the ordered paths and position-aware generic-body digests of its generic units under the whole package `sigs_hash` (a `tcset` record in the `fsum:` domain).
+    Otherwise it type-checks the whole package first and records the set;
+    a hit still type-checks changed units before emitting their objects, and a package with a bodied C export always uses its whole-package source record instead.
+    Because a unit that instantiates a generic carries that generic's body in its own object while `sigs_hash` holds no bodies, every unit object key of such a package also combines, under `sigs_hash` and beneath the entry and init-symbol tags, the ordered paths of its generic units with each one's generic-body digest.
+    The digest (`#generic-body v1 <digest>` row, recorded in the package summary) hashes the stub text of that file's generic functions and generic or generic-method `impl`s, bodies included, with the lines code generation writes from them (`panic`/`abort`/`debug_assert`, default arguments, `#verify` arithmetic checks, generic function and method declarations and the closures inside them) and without the file path.
+    Editing a generic body or moving such a line re-emits the package's units;
+    editing non-generic code, even in a file that declares generics, re-emits only that unit;
+    a package without generic bodies keeps its keys unchanged.
+    When recompiling a caller, the compiler reads the original source of its package’s generic units to preserve these positions, even when the units themselves need no new type check.
+    CPU and allocation profiles share release SSA and object keys and regenerate missing symbol sidecars on first use.
+    Only RC instrumentation disables inline reference counting and keys generic units by source hash instead.
+    The generic type-check record keeps the body digests in every build.
+    Both keys fall back to the unit source hash for a missing digest.
+    Regular generic recursion, type-parameter permutations, acyclic wrapping across distinct declarations, and finite constant/delayed resets remain allowed.
+    This check covers resolved generic function, static-method, inherent-method, and function-value instantiations recorded in the package's generic call-site table;
+    dynamic/indirect runtime calls and generic `impl`-header methods without method-level type parameters are outside this call-site graph.
 - Must-use `Result` & `-> Unit` implicit tail discard: when a function, closure, block, `if`, or `match` arm expects `Unit`, a non-`Result` tail expression is implicitly discarded (with RC release for heap values) so builder chains and side-effect calls do not require `let _ = ...`. An expression statement whose type is `Result[T, E]` and whose value is discarded — any non-tail statement of a block, or the tail statement of a `-> Unit` body, loop, or `test` body — is still a compile-time error (`E_UNHANDLED_RESULT`, fix-it "handle the Result with `match`, `?`, or explicitly discard with `let _ = ...`"). `let _ = expr` discards explicitly;
   a block's tail value returned to a non-`Unit` function or branch is not discarded.
 - Nesting budget: the parser recurses at most 256 units deep in one file (`PARSE_NEST_LIMIT`, `compiler/src/core/parser.pion`).

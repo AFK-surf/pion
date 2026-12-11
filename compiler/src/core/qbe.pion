@@ -15,6 +15,7 @@ pub struct QbeCloRes {
 
 ///|
 pub struct QbeEmitResult {
+  error_json : String
   ssa : String
   has_main : Bool
   syms_sidecar : String
@@ -22,6 +23,7 @@ pub struct QbeEmitResult {
 
 ///|
 pub struct QbeUnitEmitResult {
+  error_json : String
   ssa : String
   syms_sidecar : String
 }
@@ -182,6 +184,12 @@ pub struct QbeGen {
   /// Integer `Array.sort` helpers already in this unit (`sort_int.pion`): bit 0
   /// = 4-byte (`Int`), bit 1 = 8-byte (`Int64`).
   mut isort_emitted : Int
+  // Shared by emission and optional canonicalization checks, across all drains.
+  mono_max_depth : Int
+  mono_max_size : Int
+  mut mono_requests_left : Int
+  mut mono_nodes_left : Int
+  mut mono_error : String
   mono_seen : Map[String, Bool]
   mono_queue : Array[QbeMonoReq]
   mut mono_emitted : Int
@@ -10571,6 +10579,11 @@ fn qbe_new_for_target_name(
     extra_fns: [],
     rgba8_emitted: Map([]),
     isort_emitted: 0,
+    mono_max_depth: 64,
+    mono_max_size: 1024,
+    mono_requests_left: 4096,
+    mono_nodes_left: 65536,
+    mono_error: "",
     mono_seen: Map([]),
     mono_queue: [],
     mono_emitted: 0,
@@ -11947,6 +11960,9 @@ fn qbe_emit_fn_value(
   if qbe_call_needs_mono(g, finfo, subst, decl_pkg) ||
     (decl_pkg != "" && !finfo.decl.is_pub && tps.length() > 0) {
     let mono = qbe_request_mono(g, base_sym, finfo, subst, decl_pkg)
+    if g.mono_error != "" {
+      return qval("0", TFn(finfo.param_tys, finfo.ret_ty))
+    }
     let mptys : Array[Ty] = []
     let mut i = 0
     while i < finfo.param_tys.length() {
@@ -19329,105 +19345,6 @@ fn qbe_escape_outer_tparams(t : Ty) -> Ty {
 }
 
 ///|
-/// Queues (once) the instance of `base_sym` for `subst`, its nominal types
-/// qualified, and returns its symbol with that qualified substitution.
-fn qbe_request_mono(
-  g : QbeGen,
-  base_sym : String,
-  finfo : FnInfo,
-  subst : Map[String, Ty],
-  decl_pkg : String,
-) -> QbeMonoTarget {
-  let qsubst : Map[String, Ty] = Map([])
-  let req_subst : Map[String, Ty] = Map([])
-  let mut tpi = 0
-  while tpi < finfo.decl.type_params.length() {
-    let tp = finfo.decl.type_params[tpi]
-    match subst.get(tp) {
-      Some(ty) => {
-        let rty = subst_ty(ty, g.cur_type_subst)
-        let qty = qbe_qualify_nominal_ty(g, rty)
-        qsubst.set(tp, qty)
-        req_subst.set(tp, qbe_escape_outer_tparams(qty))
-      }
-      None => ()
-    }
-    tpi = tpi + 1
-  }
-  let norm_decl_pkg = qbe_norm_mono_pkg(g, decl_pkg)
-  let raw_sym = qbe_mono_fn_sym(base_sym, finfo.decl.type_params, req_subst)
-  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg)
-  let is_canon = mono_sym != raw_sym
-  let rep_tys : Array[Ty] = []
-  if is_canon {
-    let tps = finfo.decl.type_params
-    let mut rti = 0
-    while rti < tps.length() {
-      let tp = tps[rti]
-      match req_subst.get(tp) {
-        Some(cty) =>
-          if qbe_canon_rc_tag(g, cty).length() > 0 &&
-            qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
-            rep_tys.push(cty)
-            match cty {
-              TOption(inner) => rep_tys.push(inner)
-              _ => ()
-            }
-          }
-        None => ()
-      }
-      rti = rti + 1
-    }
-  } else if g.canon_mono_rep_tys.length() > 0 {
-    let tps = finfo.decl.type_params
-    let mut rti = 0
-    while rti < tps.length() {
-      match req_subst.get(tps[rti]) {
-        Some(cty) =>
-          if qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
-            let mut gi = 0
-            while gi < g.canon_mono_rep_tys.length() {
-              rep_tys.push(g.canon_mono_rep_tys[gi])
-              gi = gi + 1
-            }
-            break
-          }
-        None => ()
-      }
-      rti = rti + 1
-    }
-  }
-  if !g.mono_seen.contains(mono_sym) {
-    if !g.verify_mono_in_progress {
-      g.mono_seen.set(mono_sym, true)
-      g.mono_queue.push(QbeMonoReq::{
-        sym: mono_sym,
-        base_sym: base_sym,
-        is_canon: is_canon,
-        canon_rep_tys: rep_tys,
-        finfo: finfo,
-        subst: req_subst,
-        pkg: norm_decl_pkg,
-      })
-    }
-  } else if g.verify_mono_canon && is_canon {
-    if !g.mono_canon_check_seen.contains(raw_sym) {
-      g.mono_canon_check_seen.set(raw_sym, true)
-      g.mono_canon_check_queue.push(QbeMonoReq::{
-        sym: mono_sym,
-        base_sym: base_sym,
-        is_canon: true,
-        canon_rep_tys: rep_tys,
-        finfo: finfo,
-        subst: req_subst,
-        pkg: norm_decl_pkg,
-      })
-    }
-  }
-  QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
-}
-
-///|
 /// Checks whether a user-chosen `--init-symbol` collides with any `extern "C"`
 /// export or declaration (including `#wasm_import` and bodyless host callbacks)
 /// in `tc` or any transitively imported package.
@@ -20127,7 +20044,7 @@ fn qbe_canon_first_diff(a : String, b : String) -> String {
 
 ///|
 fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
-  while g.mono_emitted < g.mono_queue.length() {
+  while g.mono_error == "" && g.mono_emitted < g.mono_queue.length() {
     let req = g.mono_queue[g.mono_emitted]
     g.mono_emitted = g.mono_emitted + 1
     if g.verify_mono_canon && req.is_canon {
@@ -20150,7 +20067,7 @@ fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
       qbe_emit_mono_fn(g, req, out)
     }
   }
-  if g.verify_mono_canon && !g.verify_mono_in_progress && g.mono_canon_check_queue.length() > 0 {
+  if g.mono_error == "" && g.verify_mono_canon && !g.verify_mono_in_progress && g.mono_canon_check_queue.length() > 0 {
     g.verify_mono_in_progress = true
     let saved_collect = g.collect_syms
     let saved_prof_sites = g.prof_sites
@@ -20197,6 +20114,10 @@ fn qbe_drain_mono_queue(g : QbeGen, out : StringBuilder) -> Unit {
       g.next_lbl = saved_lbl
       g.cur_fn_clo_tag = saved_clo_tag
       g.cur_fn_clo_idx = saved_clo_idx
+      // A failed check has no complete SSA to compare to the representative.
+      if g.mono_error != "" {
+        break
+      }
       match g.mono_canon_rep_ssa.get(creq.sym) {
         Some(exp_fp) =>
           if got_fp != exp_fp {
@@ -21771,6 +21692,9 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   }
   qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg || export_internals)
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeEmitResult::{ error_json: g.mono_error, ssa: "", has_main: false, syms_sidecar: "" }
+  }
 
   let out = StringBuilder()
   out.write_string("# Generated by pionc QBE backend (deterministic)\n\n")
@@ -21940,6 +21864,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   }
 
   QbeEmitResult::{
+    error_json: "",
     ssa: out.to_string(),
     has_main: has_main,
     syms_sidecar: if emit_syms_sidecar { g.syms_sidecar.to_string() } else { "" },
@@ -23791,6 +23716,9 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   }
   qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, true)
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeUnitEmitResult::{ error_json: g.mono_error, ssa: "", syms_sidecar: "" }
+  }
 
   let out = StringBuilder()
   out.write_string("# Generated by pionc QBE unit backend (deterministic)\n\n")
@@ -23984,6 +23912,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   }
 
   QbeUnitEmitResult::{
+    error_json: "",
     ssa: out.to_string(),
     syms_sidecar: if emit_syms_sidecar { g.syms_sidecar.to_string() } else { "" },
   }
@@ -24097,6 +24026,9 @@ pub fn cli_compile_qbe_entry_opts(
     Some(observe) => observe("emit")
     None => ()
   }
+  if res.error_json != "" {
+    return Err(res.error_json)
+  }
   Ok(CompileQbeOut::{
     sig: sig_text,
     ssa: res.ssa,
@@ -24107,13 +24039,14 @@ pub fn cli_compile_qbe_entry_opts(
 
 ///|
 pub struct QbeTestEmitResult {
+  error_json : String
   ssa : String
   test_names : Array[String]
 }
 
 ///|
 pub fn qbe_test_emit_empty() -> QbeTestEmitResult {
-  QbeTestEmitResult::{ ssa: "", test_names: [] }
+  QbeTestEmitResult::{ error_json: "", ssa: "", test_names: [] }
 }
 
 ///|
@@ -24240,6 +24173,9 @@ pub fn emit_qbe_test_package_target_release_opts(
   }
   qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
+  }
 
   let tests_buf = StringBuilder()
   // Wasm32 `call_indirect` checks signatures: one World test makes every
@@ -24256,6 +24192,9 @@ pub fn emit_qbe_test_package_target_release_opts(
     ti = ti + 1
   }
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeTestEmitResult::{ error_json: g.mono_error, ssa: "", test_names: [] }
+  }
 
   let out = StringBuilder()
   out.write_string("# Generated by pionc QBE test runner backend (deterministic)\n\n")
@@ -24507,11 +24446,12 @@ pub fn emit_qbe_test_package_target_release_opts(
   out.write_string("    call $pion_rc_dec(l %w)\n")
   out.write_string("    ret 0\n}\n")
 
-  QbeTestEmitResult::{ ssa: out.to_string(), test_names: test_names }
+  QbeTestEmitResult::{ error_json: "", ssa: out.to_string(), test_names: test_names }
 }
 
 ///|
 pub struct QbeBenchEmitResult {
+  error_json : String
   ssa : String
   bench_names : Array[String]
   syms_sidecar : String
@@ -24519,7 +24459,7 @@ pub struct QbeBenchEmitResult {
 
 ///|
 pub fn qbe_bench_emit_empty() -> QbeBenchEmitResult {
-  QbeBenchEmitResult::{ ssa: "", bench_names: [], syms_sidecar: "" }
+  QbeBenchEmitResult::{ error_json: "", ssa: "", bench_names: [], syms_sidecar: "" }
 }
 
 ///|
@@ -24630,6 +24570,9 @@ pub fn emit_qbe_benches_target(
   }
   qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeBenchEmitResult::{ error_json: g.mono_error, ssa: "", bench_names: [], syms_sidecar: "" }
+  }
 
   let benches_buf = StringBuilder()
   let mut bi = 0
@@ -24643,6 +24586,9 @@ pub fn emit_qbe_benches_target(
     bi = bi + 1
   }
   qbe_drain_mono_queue(g, fns_buf)
+  if g.mono_error != "" {
+    return QbeBenchEmitResult::{ error_json: g.mono_error, ssa: "", bench_names: [], syms_sidecar: "" }
+  }
 
   let sid_list = qbe_intern_string(g, "--list")
   let sid_run = qbe_intern_string(g, "--run")
@@ -24863,6 +24809,7 @@ pub fn emit_qbe_benches_target(
   out.write_string("    ret 0\n}\n")
 
   QbeBenchEmitResult::{
+    error_json: "",
     ssa: out.to_string(),
     bench_names: bench_names,
     syms_sidecar: if emit_syms_sidecar { g.syms_sidecar.to_string() } else { "" },

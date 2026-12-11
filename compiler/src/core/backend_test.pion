@@ -17448,6 +17448,104 @@ test "p134_norm_mono_pkg_and_same_ssa_native_wasm" {
 }
 
 ///|
+test "mono budget counts substituted occurrences before symbols" {
+  let src = "fn keep[T](x : T) -> T { x }"
+  let cr = check_source_files_full("demo", ["keep.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  if cr.tc.fns.get("keep") is Some(fi) {
+    let g = QbeGen::{ ..qbe_new(cr.tc, false, false), mono_max_size: 5, mono_max_depth: 3 }
+    g.cur_type_subst.set("A", TOption(TInt))
+    let pair = TTuple([TParam("A"), TParam("A")])
+    let mut size = 0
+    assert_true(qbe_mono_measure(g, pair, 1, mut size), "exact fit")
+    assert_eq(size, 5)
+    let _ = qbe_request_mono(g, "$keep", fi, make_subst(["T"], [pair]), "")
+    assert_eq(g.mono_queue.length(), 1)
+    let _ = qbe_request_mono(g, "$keep", fi, make_subst(["T"], [TFn([TParam("A"), TParam("A")], TUnit)]), "")
+    assert_true(g.mono_error.contains("E_MONO_LIMIT"), g.mono_error)
+    assert_eq(g.mono_queue.length(), 1)
+    let deep = QbeGen::{ ..qbe_new(cr.tc, false, false), mono_max_depth: 2 }
+    deep.cur_type_subst.set("A", TOption(TInt))
+    let _ = qbe_request_mono(deep, "$keep", fi, make_subst(["T"], [TArray(TParam("A"))]), "")
+    assert_true(deep.mono_error.contains("E_MONO_LIMIT"), deep.mono_error)
+    assert_eq(deep.mono_seen.length(), 0)
+  } else {
+    assert_true(false, "missing keep")
+  }
+}
+
+///|
+test "mono budget charges distinct requests once and retains the first diagnostic" {
+  let src =
+    #|fn same[T](a : T, b : T) -> Bool { a == b }
+    #|pub fn main() -> Int { if same(1, 2) || same("a", "b") { 1 } else { 0 } }
+  let cr = check_source_files_full("demo", ["same.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  if cr.tc.fns.get("same") is Some(fi) {
+    let g = qbe_new(cr.tc, false, false)
+    g.mono_requests_left = 1
+    let ints = make_subst(["T"], [TInt])
+    let strings = make_subst(["T"], [TString])
+    let first = qbe_request_mono(g, "$same", fi, ints, "")
+    let again = qbe_request_mono(g, "$same", fi, ints, "")
+    assert_eq(first.sym, again.sym)
+    assert_eq(g.mono_error, "")
+    assert_eq(g.mono_queue.length(), 1)
+    let _ = qbe_request_mono(g, "$same", fi, strings, "")
+    let err = g.mono_error
+    assert_true(err.contains("\"code\":\"E_MONO_LIMIT\""), err)
+    assert_true(err.contains("\"file\":\"same.pion\",\"line\":1,"), err)
+    let _ = qbe_request_mono(g, "$same", fi, ints, "")
+    qbe_drain_mono_queue(g, StringBuilder())
+    assert_eq(g.mono_error, err)
+    assert_eq(g.mono_emitted, 0)
+    assert_eq(g.mono_seen.length(), 1)
+    let other = qbe_new(cr.tc, false, true)
+    other.mono_nodes_left = 2
+    let _ = qbe_request_mono(other, "$same", fi, ints, "")
+    let _ = qbe_request_mono(other, "$same", fi, ints, "")
+    assert_eq(other.mono_nodes_left, 1)
+    let _ = qbe_request_mono(other, "$same", fi, make_subst(["T"], [TOption(TInt)]), "")
+    assert_true(other.mono_error.contains("E_MONO_LIMIT"), other.mono_error)
+    assert_eq(other.mono_queue.length(), 1)
+  } else {
+    assert_true(false, "missing same")
+  }
+  match cli_compile_qbe("demo", ["same.pion"], [src], false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => assert_true(out.ssa.contains("__mono"), "ordinary compilation must still specialize")
+  }
+}
+
+///|
+test "mono budget includes canonical verification requests" {
+  let src =
+    #|struct Alpha { name : String }
+    #|struct Beta { tag : String }
+    #|fn keep[T](x : T) -> T { x }
+  let cr = check_source_files_full("demo", ["keep.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  if cr.tc.fns.get("keep") is Some(fi) {
+    let g = QbeGen::{ ..qbe_new(cr.tc, false, false), verify_mono_canon: true }
+    g.mono_requests_left = 2
+    let a = make_subst(["T"], [TStruct("Alpha", [])])
+    let b = make_subst(["T"], [TStruct("Beta", [])])
+    let _ = qbe_request_mono(g, "$keep", fi, a, "")
+    let _ = qbe_request_mono(g, "$keep", fi, b, "")
+    let _ = qbe_request_mono(g, "$keep", fi, b, "")
+    assert_eq(g.mono_error, "")
+    assert_eq(g.mono_queue.length(), 1)
+    assert_eq(g.mono_canon_check_queue.length(), 1)
+    assert_eq(g.mono_requests_left, 0)
+    let _ = qbe_request_mono(g, "$keep", fi, a, "")
+    assert_true(g.mono_error.contains("E_MONO_LIMIT"), g.mono_error)
+    assert_eq(g.mono_canon_check_seen.length(), 1)
+  } else {
+    assert_true(false, "missing keep")
+  }
+}
+
+///|
 test "qbe_mono_tparam_capture_and_poly_rec_eq" {
   let ia = [1, 2, 3]
   let ib = [1, 2, 3]

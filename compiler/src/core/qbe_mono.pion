@@ -1,0 +1,164 @@
+///|
+/// Count the type that subst_ty would produce, without constructing it. Each
+/// occurrence pays for its entire replacement, even when the Ty is shared.
+/// req.subst escapes outer parameters, so a replacement is already resolved.
+fn qbe_mono_measure(g : QbeGen, raw : Ty, depth : Int, mut size : Int) -> Bool {
+  if depth > g.mono_max_depth || size >= g.mono_max_size {
+    return false
+  }
+  size = size + 1
+  let t = match raw {
+    TParam(n) => match g.cur_type_subst.get(n) {
+      Some(rep) => rep
+      None => raw
+    }
+    _ => raw
+  }
+  match t {
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      qbe_mono_measure(g, e, depth + 1, mut size)
+    TResult(a, b) | TMap(a, b) =>
+      qbe_mono_measure(g, a, depth + 1, mut size) &&
+      qbe_mono_measure(g, b, depth + 1, mut size)
+    TTuple(xs) | TStruct(_, xs) | TEnum(_, xs) | TFn(xs, _) => {
+      for x in xs {
+        if !qbe_mono_measure(g, x, depth + 1, mut size) {
+          return false
+        }
+      }
+      match t {
+        TFn(_, ret) => qbe_mono_measure(g, ret, depth + 1, mut size)
+        _ => true
+      }
+    }
+    _ => true
+  }
+}
+
+///|
+fn qbe_mono_fail(g : QbeGen, fd : FnDecl, reason : String, fix : String) -> Unit {
+  g.mono_error = check_result_to_json([
+    diag_new(fd.span, "E_MONO_LIMIT", "cannot specialize `" + fd.name + "`: " + reason, "", "", fix),
+  ])
+}
+
+///|
+/// Queues (once) the instance of `base_sym` for `subst`, its nominal types
+/// qualified, and returns its symbol with that qualified substitution.
+fn qbe_request_mono(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  subst : Map[String, Ty],
+  decl_pkg : String,
+) -> QbeMonoTarget {
+  // The current body may still need a call target to finish lowering. Once
+  // failed, no new work is queued and no code from this generator is returned.
+  if g.mono_error != "" {
+    return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+  }
+  let mut size = 0
+  for tp in finfo.decl.type_params {
+    let arg = match subst.get(tp) {
+      Some(t) => t
+      None => TError
+    }
+    if !qbe_mono_measure(g, arg, 1, mut size) {
+      qbe_mono_fail(
+        g, finfo.decl, "type arguments exceed the size or depth limit",
+        "Use a simpler type argument or move nested data into a concrete struct.",
+      )
+      return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+    }
+  }
+  let qsubst : Map[String, Ty] = Map([])
+  let req_subst : Map[String, Ty] = Map([])
+  let mut tpi = 0
+  while tpi < finfo.decl.type_params.length() {
+    let tp = finfo.decl.type_params[tpi]
+    match subst.get(tp) {
+      Some(ty) => {
+        let rty = subst_ty(ty, g.cur_type_subst)
+        let qty = qbe_qualify_nominal_ty(g, rty)
+        qsubst.set(tp, qty)
+        req_subst.set(tp, qbe_escape_outer_tparams(qty))
+      }
+      None => ()
+    }
+    tpi = tpi + 1
+  }
+  let norm_decl_pkg = qbe_norm_mono_pkg(g, decl_pkg)
+  let raw_sym = qbe_mono_fn_sym(base_sym, finfo.decl.type_params, req_subst)
+  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg)
+  let is_canon = mono_sym != raw_sym
+  let seen = g.mono_seen.contains(mono_sym)
+  let verify = seen && g.verify_mono_canon && is_canon && !g.mono_canon_check_seen.contains(raw_sym)
+  if !verify && (seen || g.verify_mono_in_progress) {
+    return QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
+  }
+  if g.mono_requests_left <= 0 || size > g.mono_nodes_left {
+    qbe_mono_fail(
+      g, finfo.decl, "specialization budget exhausted for this compilation unit",
+      "Reuse concrete type arguments or move common work into a non-generic function.",
+    )
+    return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+  }
+  g.mono_requests_left = g.mono_requests_left - 1
+  g.mono_nodes_left = g.mono_nodes_left - size
+  let rep_tys : Array[Ty] = []
+  if is_canon {
+    let tps = finfo.decl.type_params
+    let mut rti = 0
+    while rti < tps.length() {
+      let tp = tps[rti]
+      match req_subst.get(tp) {
+        Some(cty) =>
+          if qbe_canon_rc_tag(g, cty).length() > 0 &&
+            qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
+            rep_tys.push(cty)
+            match cty {
+              TOption(inner) => rep_tys.push(inner)
+              _ => ()
+            }
+          }
+        None => ()
+      }
+      rti = rti + 1
+    }
+  } else if g.canon_mono_rep_tys.length() > 0 {
+    let tps = finfo.decl.type_params
+    let mut rti = 0
+    while rti < tps.length() {
+      match req_subst.get(tps[rti]) {
+        Some(cty) =>
+          if qbe_ty_contains_any_ty(cty, g.canon_mono_rep_tys) {
+            let mut gi = 0
+            while gi < g.canon_mono_rep_tys.length() {
+              rep_tys.push(g.canon_mono_rep_tys[gi])
+              gi = gi + 1
+            }
+            break
+          }
+        None => ()
+      }
+      rti = rti + 1
+    }
+  }
+  let req = QbeMonoReq::{
+    sym: mono_sym,
+    base_sym: base_sym,
+    is_canon: is_canon,
+    canon_rep_tys: rep_tys,
+    finfo: finfo,
+    subst: req_subst,
+    pkg: norm_decl_pkg,
+  }
+  if verify {
+    g.mono_canon_check_seen.set(raw_sym, true)
+    g.mono_canon_check_queue.push(req)
+  } else {
+    g.mono_seen.set(mono_sym, true)
+    g.mono_queue.push(req)
+  }
+  QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
+}
