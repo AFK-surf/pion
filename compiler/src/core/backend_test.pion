@@ -15055,11 +15055,12 @@ test "wasm32_streaming_pipeline_dedup_outline_slot_drop_and_names" {
 ///|
 test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   // Cold CAS loads upstream dependencies from full source while warm CAS loads
-  // preexisting hits from `.pionstub`. Downstream QBE SSA and profiler `.syms`
-  // must be 100% bit-identical across full source and `.pionstub` while
-  // preserving exact sanitized upstream source file & line numbers (`SPEC.md:46`),
-  // and shifting lines above a generic fn must update `.pionstub` (invalidating
-  // CAS) and move both source and stub SSA to the new line in lockstep.
+  // preexisting hits from `.pionstub`. Downstream QBE SSA must be 100%
+  // bit-identical across full source and `.pionstub` while preserving exact
+  // sanitized upstream source file & line numbers (`SPEC.md:46`), and shifting
+  // lines above a reported position must update `.pionstub` (invalidating CAS)
+  // and move both source and stub SSA to the new line in lockstep. (`.syms` is
+  // a `--profile` product, whose importers see sources.)
   let ulib_src =
     #|pub struct Pod2 { x : Int, y : Int }
     #|pub struct Boxed { tag : Int, label : String }
@@ -15182,27 +15183,80 @@ test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   assert_true(a_shift_stub.diagnostics.length() == 0, "a_shift_stub: " + check_result_to_json(a_shift_stub.diagnostics))
 
   let res_rel_src = emit_qbe_package_multi_entry_target_opts_syms(a_src.pkg, a_src.tc, true, false, [], false, "", "main", false, 0, true)
-  let res_rel_stub = emit_qbe_package_multi_entry_target_opts_syms(a_stub.pkg, a_stub.tc, true, false, [], false, "", "main", false, 0, true)
+  let res_rel_stub = emit_qbe_package_multi_entry_target_opts_syms(a_stub.pkg, a_stub.tc, true, false, [], false, "", "main", false, 0, false)
   assert_true(res_rel_src.ssa == res_rel_stub.ssa, "rel src != stub (" + res_rel_src.ssa.length().to_string() + " vs " + res_rel_stub.ssa.length().to_string() + ")")
   assert_true(str_contains(res_rel_src.ssa, "\"ulib/src/lib.pion\""), "rel SSA must keep sanitized ulib/src/lib.pion")
   assert_true(str_contains(res_rel_src.ssa, ", w 51)"), "rel SSA must keep exact panic line 51")
   assert_true(str_contains(res_rel_src.ssa, ", w 62)"), "rel SSA must keep exact verify compound-assign line 62")
   assert_true(str_contains(res_rel_src.ssa, ", w 63)"), "rel SSA must keep exact verify for-step compound-assign line 63")
-  assert_true(res_rel_src.syms_sidecar == res_rel_stub.syms_sidecar, "rel syms src != stub:\n" + res_rel_src.syms_sidecar + "\n---\n" + res_rel_stub.syms_sidecar)
+  // `.syms` are a `--profile` product, and `--profile` importers see sources
+  // (`drv_stub_hash`): stubs keep no function-head positions.
   assert_true(str_contains(res_rel_src.syms_sidecar, "\tulib/src/lib.pion\t39\n"), "syms must record exact sanitized decl loc ulib/src/lib.pion:39: " + res_rel_src.syms_sidecar)
 
   let res_shift_src = emit_qbe_package_multi_entry_target_opts_syms(a_shift.pkg, a_shift.tc, true, false, [], false, "", "main", false, 0, true)
-  let res_shift_stub = emit_qbe_package_multi_entry_target_opts_syms(a_shift_stub.pkg, a_shift_stub.tc, true, false, [], false, "", "main", false, 0, true)
+  let res_shift_stub = emit_qbe_package_multi_entry_target_opts_syms(a_shift_stub.pkg, a_shift_stub.tc, true, false, [], false, "", "main", false, 0, false)
   assert_true(res_shift_src.ssa == res_shift_stub.ssa, "shifted rel src != stub")
   assert_true(str_contains(res_shift_src.ssa, ", w 56)"), "shifted rel SSA must track panic line 56")
   assert_true(str_contains(res_shift_src.ssa, ", w 67)"), "shifted rel SSA must track verify compound-assign line 67")
   assert_true(str_contains(res_shift_src.ssa, ", w 68)"), "shifted rel SSA must track verify for-step compound-assign line 68")
-  assert_true(res_shift_src.syms_sidecar == res_shift_stub.syms_sidecar, "shifted syms src != stub")
   assert_true(str_contains(res_shift_src.syms_sidecar, "\tulib/src/lib.pion\t44\n"), "shifted syms must track decl line 44")
 
   let ssa_dbg_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, false).ssa
   let ssa_dbg_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, false).ssa
   assert_true(ssa_dbg_src == ssa_dbg_stub, "dbg src != stub (" + ssa_dbg_src.length().to_string() + " vs " + ssa_dbg_stub.length().to_string() + ")")
+}
+
+///|
+test "xpkg_posix_root_pkg_default_arg_source_vs_stub_parity" {
+  // Regression for POSIX `/` package root: `base` rooted at `/` (`/src/lib.pion`)
+  // and `app` rooted at `/app` (`/app/src/main.pion`) calling `base::take(3)`
+  // with a default argument must emit byte-identical SSA across source (cold)
+  // and `.pionstub` (warm), attributing `base`'s default arg to `base/src/lib.pion`
+  // and `app`'s own assert to `app/src/main.pion`.
+  let base_src =
+    #|pub fn take(v : Int, x : Int = {
+    #|  debug_assert(v < 0, "root-default")
+    #|  1
+    #|}) -> Int { x }
+    #|pub fn a(n : Int) -> Int { n + 1 }
+    #|pub fn b(n : Int) -> Int { n + 2 }
+    #|pub fn c(n : Int) -> Int { n + 3 }
+    #|pub fn d(n : Int) -> Int { n + 4 }
+  let app_src =
+    #|import "base"
+    #|pub fn run(n : Int) -> Int {
+    #|  debug_assert(n >= 0, "app-own")
+    #|  base::take(n)
+    #|}
+  let b_cr = check_source_files_with_imports("base", ["/src/lib.pion"], [base_src], [], true)
+  assert_true(b_cr.diagnostics.length() == 0, "b_cr: " + check_result_to_json(b_cr.diagnostics))
+  b_cr.tc.pkg_root = "/"
+  b_cr.tc.pkg_cwd = "/"
+  let b_stub = emit_pion_stub_ex(b_cr.pkg, "/", "/")
+  assert_true(b_stub.length() > 0, "base must emit a non-empty .pionstub")
+  let b_stub_cr = check_source_files_with_imports("base", ["base.pionstub"], [b_stub], [], true)
+  assert_true(b_stub_cr.diagnostics.length() == 0, "b_stub_cr: " + check_result_to_json(b_stub_cr.diagnostics))
+  b_stub_cr.tc.pkg_root = "/"
+  b_stub_cr.tc.pkg_cwd = "/"
+
+  let imp_src = ImportedPkg::{ name: "base", tc: b_cr.tc }
+  let imp_stub = ImportedPkg::{ name: "base", tc: b_stub_cr.tc }
+  let a_src = check_source_files_with_imports("app", ["/app/src/main.pion"], [app_src], [imp_src], true)
+  let a_stub = check_source_files_with_imports("app", ["/app/src/main.pion"], [app_src], [imp_stub], true)
+  assert_true(a_src.diagnostics.length() == 0, "a_src: " + check_result_to_json(a_src.diagnostics))
+  assert_true(a_stub.diagnostics.length() == 0, "a_stub: " + check_result_to_json(a_stub.diagnostics))
+  a_src.tc.pkg_root = "/app"
+  a_src.tc.pkg_cwd = "/app"
+  a_stub.tc.pkg_root = "/app"
+  a_stub.tc.pkg_cwd = "/app"
+
+  let ssa_src = emit_qbe_package_with_tc(a_src.pkg, a_src.tc, false).ssa
+  let ssa_stub = emit_qbe_package_with_tc(a_stub.pkg, a_stub.tc, false).ssa
+  assert_true(ssa_src == ssa_stub, "POSIX `/` root: cold source SSA != warm stub SSA")
+  assert_true(str_contains(ssa_src, "\"base/src/lib.pion\""), "must attribute base default arg to base/src/lib.pion")
+  assert_true(!str_contains(ssa_src, "\"app/src/lib.pion\""), "must not misattribute base default arg to app/src/lib.pion")
+  assert_true(str_contains(ssa_src, "\"app/src/main.pion\""), "must attribute app own assert to app/src/main.pion")
+  assert_true(!str_contains(ssa_src, "\"base/app/src/main.pion\""), "must not misattribute app own assert to base/app/src/main.pion")
 }
 
 ///|

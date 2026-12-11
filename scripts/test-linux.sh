@@ -802,6 +802,10 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/thread_local/run_e2e.sh" "$PIONC"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"  # shard 1
 # pionc add / update against an offline git-index registry.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"  # shard 0
+# E2E: a .pionstub marks the positions code generation can write (cold == per-package rebuild,
+# source positions, line moves, --profile sees sources). Linux only: platform-independent front-end
+# behaviour, and the macOS E2E job is at its time budget.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/stub_loc_parity/run_e2e.sh" "$PIONC"  # shard 0
 E2E
 STATION_LIB_PATH="${LIBRARY_PATH:-}"
 # std/tls loads the system libssl at run time (no headers or -dev package needed to

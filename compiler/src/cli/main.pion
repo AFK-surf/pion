@@ -23695,13 +23695,14 @@ fn drv_ws_run_dag_ex(
           match (fs_read(world, sig_path), fs_read(world, stub_path)) {
             (Ok(sig_text), Ok(stub_text)) => {
               sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-              stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+              stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
               stub_paths[idx] = stub_path
               stub_texts[idx] = Some(stub_text)
               pkg_obj_lists[idx] = [eff_primary]
               pkg_chunk_keys[idx] = []
               pkg_obj_done[idx] = true
-              was_preexisting_hit[idx] = true
+              // `--profile` importers see sources (`drv_stub_hash`).
+              was_preexisting_hit[idx] = !emit_syms
               return true
             }
             _ => return false
@@ -23776,13 +23777,14 @@ fn drv_ws_run_dag_ex(
                   match (fs_read(world, sig_path), fs_read(world, stub_path)) {
                     (Ok(sig_text), Ok(stub_text)) => {
                       sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
-                      stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                      stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
                       stub_paths[idx] = stub_path
                       stub_texts[idx] = Some(stub_text)
                       pkg_obj_lists[idx] = eff_objs
                       pkg_chunk_keys[idx] = ckeys
                       pkg_obj_done[idx] = true
-                      was_preexisting_hit[idx] = true
+                      // `--profile` importers see sources (`drv_stub_hash`).
+                      was_preexisting_hit[idx] = !emit_syms
                       return true
                     }
                     _ => return false
@@ -24078,7 +24080,7 @@ fn drv_ws_run_dag_ex(
         return
       }
     }
-    stub_hashes.set(node.name, drv_stub_hash(pionstub, node))
+    stub_hashes.set(node.name, drv_stub_hash(pionstub, node, !emit_syms))
     if !stub_first || pionstub.length() == 0 {
       loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     }
@@ -24595,7 +24597,7 @@ fn drv_ws_run_dag_ex(
                     node.name,
                     drv_effective_sig_hash(sig_text, node, sig_hashes),
                   )
-                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
                   stub_paths[idx] = stub_path
                   stub_texts[idx] = None
                   was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
@@ -24792,7 +24794,7 @@ fn drv_ws_run_dag_ex(
                     node.name,
                     drv_effective_sig_hash(sig_text, node, sig_hashes),
                   )
-                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node))
+                  stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
                   stub_paths[idx] = stub_path
                   stub_texts[idx] = None
                   was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
@@ -26313,17 +26315,21 @@ fn drv_stub_err_diag(pkg_name : String, msg : String) -> Diagnostic {
 }
 
 ///|
-/// Hash the `.pionstub` text for codegen CAS invalidation when cross-package
-/// inlined function bodies change. Falls back to hashing package relative paths
-/// and sources with explicit boundaries when `emit_pion_stub` returned `""`
-/// (e.g. `pub` generic fn loaded from source).
-fn drv_stub_hash(stub_text : String, node : PkgNodeInput) -> String {
-  if stub_text.length() > 0 {
+/// What an importer's codegen CAS key hashes of an upstream's interface. With
+/// `via_stub` (builds without `--profile`) and a non-empty `.pionstub`, the
+/// stub text: its `/*@loc*/` directives carry every position such a build
+/// writes, so an edit that moves no marked node keeps importers' keys.
+/// Otherwise (an empty stub, whose importers load the sources, or a
+/// `--profile` build, whose importers always load the sources: `.syms` and
+/// sample sites need every function's and statement's position, which stubs
+/// do not record) the upstream's relative paths and sources, verbatim.
+fn drv_stub_hash(stub_text : String, node : PkgNodeInput, via_stub : Bool) -> String {
+  if via_stub && stub_text.length() > 0 {
     drv_sha256_str(stub_codegen_text(stub_text))
   } else {
     let rel_paths = drv_cas_rel_paths(node)
     let sb = StringBuilder()
-    sb.write_string("empty-stub-v1\n")
+    sb.write_string(if stub_text.length() > 0 { "src-view-v1\n" } else { "empty-stub-v1\n" })
     let mut i = 0
     while i < node.sources.length() {
       let rp = if i < rel_paths.length() { rel_paths[i] } else { "" }
@@ -26364,7 +26370,7 @@ fn drv_test_stub_fallbacks(
         for nd in nodes {
           if nd.name == name {
             v = match stub_hashes.get(name) {
-              Some(h) => h == drv_stub_hash("", nd)
+              Some(h) => h == drv_stub_hash("", nd, true)
               None => false
             }
             break
@@ -32791,12 +32797,15 @@ fn drv_collect_test_job_deps(
 }
 
 ///|
-/// Computes the source-level CAS key for a workspace package's test binary and
-/// test list (`testmeta/<key>.tsv`). Intentionally excludes `--filter` so
-/// filtered runs share one `testmeta` + `testbin` entry.
+/// Computes the source-level CAS key of a workspace package's `testmeta` entry
+/// (`testmeta/<key>.tsv`: its test object and test list). It hashes what the
+/// test object is compiled from, under the compiler's semantic fingerprint
+/// (`fps.front`, which also keys the object): the runtime library, link
+/// options and linker context only decide the link, which the test binary's
+/// own key covers (`drv_exec_test_jobs`), so changing them relinks without
+/// checking the package again. Intentionally excludes `--filter` so filtered
+/// runs share one entry.
 fn drv_compute_test_src_key(
-  world : World,
-  cache_dir : String,
   compiler_fp : String,
   qbe_target : String,
   qbe_macos_ver : String,
@@ -32808,12 +32817,9 @@ fn drv_compute_test_src_key(
   trans_topo_names : Array[String],
   sig_hashes : Map[String, String],
   stub_hashes : Map[String, String],
-  job_opts : DrvLinkOpts,
-  file_hash_memo : Map[String, String],
-  link_cc_ver_cache : Map[String, String],
 ) -> String {
   let sb = StringBuilder()
-  drv_hash_field(sb, "testsrc_v4")
+  drv_hash_field(sb, "testsrc_v5")
   if release {
     drv_hash_field(sb, "rel")
   }
@@ -32861,18 +32867,6 @@ fn drv_compute_test_src_key(
     drv_hash_field(sb, alias_sigs[i])
     i = i + 1
   }
-  drv_hash_field(sb, drv_link_opts_key_memo(world, job_opts, file_hash_memo))
-  drv_hash_field(
-    sb,
-    drv_effective_link_context_key(
-      world,
-      cache_dir,
-      qbe_target,
-      "",
-      job_opts,
-      link_cc_ver_cache,
-    ),
-  )
   sha256_hex(sb.to_string())
 }
 
@@ -38518,13 +38512,12 @@ fn drv_prepare_ws_tests_loaded(
     if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
-    // Names the test executable and its `testmeta` (it links `libpionrt.a`):
-    // image-bound fingerprint.
+    // Names `testmeta` and the test object it points to (not the linked
+    // executable): semantic `front` fingerprint (falling back to `host_fp`
+    // when semantic identity is unavailable, e.g. external assembler).
     let test_k0 = if bin_cache_ok {
       drv_compute_test_src_key(
-        world,
-        cache_dir,
-        fps.host,
+        fps.front,
         qbe_target,
         qbe_macos_ver,
         release,
@@ -38535,9 +38528,6 @@ fn drv_prepare_ws_tests_loaded(
         drv_topo_names_of(nodes, topo_order, clos),
         built.sig_hashes,
         built.stub_hashes,
-        deps.link_opts,
-        file_hash_memo,
-        link_cc_ver_cache,
       )
     } else {
       ""

@@ -551,7 +551,8 @@ PION_CACHE_DIR="$CAS_P1" "$PIONC" test --deps --jobs 1 --json "$WS/app" > "$TMP_
 PION_CACHE_DIR="$CAS_P1" "$PIONC" test --deps --jobs 1 --json "$WS/app" > "$TMP_DIR/p1_hot.json"
 PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_DIR/p4_cold.json"
 PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_DIR/p4_hot.json"
-# Passing extra `-l m` changes cli_libs -> must MISS testmeta (distinct test_src_key)
+# Passing extra `-l m` changes cli_libs: only the link -> testmeta HITs, every
+# binary relinks from its reused test object (the binary's key holds the link options)
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_P4" "$PIONC" test --deps --jobs 4 -l m --json "$WS/app" \
   > "$TMP_DIR/p4_lm.json" 2> "$TMP_DIR/p4_lm.trace"
 python3 - "$TMP_DIR/p1_cold.json" "$TMP_DIR/p1_hot.json" "$TMP_DIR/p4_cold.json" "$TMP_DIR/p4_hot.json" "$TMP_DIR/p4_lm.json" "$TMP_DIR/p4_lm.trace" <<'PYEOF'
@@ -561,9 +562,10 @@ assert j1c == j1h == j4c == j4h, "jobs 1 vs 4 cold/hot JSON parity mismatch"
 dlm = json.load(open(sys.argv[5]))
 tlm = open(sys.argv[6]).read()
 assert dlm["ok"] is True and dlm["passed"] == 5, dlm
-assert "[cas] testmeta=app MISS" in tlm, tlm
+assert "[cas] testmeta=app HIT okey=" in tlm and "testmeta=app MISS" not in tlm, tlm
+assert "[cas] test=app MISS bin=" in tlm and "obj=HIT" in tlm, tlm
 PYEOF
-echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs invalidation -> OK"
+echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs relink (testmeta HIT) -> OK"
 
 # ----------------------------------------------------------------------------
 # 12. 0-byte `.pionstub` dependencies (empty `lib.pion` + small generic pkg)
@@ -997,5 +999,34 @@ mv "$EB/mid/vendor/up/src/renamed.pion" "$EB/mid/vendor/up/src/note.pion"
 rm "$EB/mid/src/own.txt"
 embed_fails own_deleted
 echo "(19) entries keyed by what builtins read: valid HIT, renamed upstream file / deleted own file fail warm and cold -> OK"
+
+# (20) The `testmeta` key hashes what the test object is compiled from, not the
+# link: another runtime library (its content is in the test binary's key)
+# HITs `testmeta` and only relinks the binary, with the test object reused.
+RL="$TMP_DIR/rtlink"
+mkdir -p "$RL/app/src" "$RL/up/src"
+printf '[workspace]\nmembers = ["app", "up"]\n' > "$RL/pion.toml"
+printf '[package]\nname = "up"\nversion = "0.1.0"\n' > "$RL/up/pion.toml"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nup = { path = "../up" }\n' > "$RL/app/pion.toml"
+printf 'pub fn n() -> Int { 7 }\n' > "$RL/up/src/lib.pion"
+printf 'import "up"\ntest "ok" { debug_assert(up::n() == 7, "n") }\n' > "$RL/app/src/n_test.pion"
+RT_ORIG="${PION_RT_LIB:-$(dirname "$PIONC")/libpionrt.a}"
+[ -f "$RT_ORIG" ] || fail "(20) no runtime library at $RT_ORIG"
+cp "$RT_ORIG" "$RL/rt.a"
+PION_RT_LIB="$RL/rt.a" PION_CACHE_DIR="$RL/cas" "$PIONC" test "$RL/app" > /dev/null 2>&1 || fail "(20) cold run"
+printf 'int pion_e2e_extra_member_20(void) { return 20; }\n' > "$RL/extra.c"
+${CC:-cc} -c -o "$RL/extra.o" "$RL/extra.c"
+ar q "$RL/rt.a" "$RL/extra.o" 2>/dev/null
+PION_RT_LIB="$RL/rt.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$RL/cas" "$PIONC" test "$RL/app" > /dev/null 2> "$RL/r2.trace" || fail "(20) run with another runtime: $(cat "$RL/r2.trace")"
+FP20_JSON="$(PION_RT_LIB="$RL/rt.a" PION_CACHE_DIR="$RL/cas" "$PIONC" doctor --json 2>/dev/null || true)"
+if printf '%s\n' "$FP20_JSON" | grep -q '"cache_fp":{"mode":"semantic"'; then
+  grep -q '^\[cas\] testmeta=app HIT okey=' "$RL/r2.trace" || fail "(20) another runtime must HIT testmeta in semantic fp mode: $(cat "$RL/r2.trace")"
+  grep -q '^\[cas\] test=app MISS bin=.* obj=HIT' "$RL/r2.trace" || fail "(20) another runtime must relink from the reused test object in semantic fp mode: $(cat "$RL/r2.trace")"
+  echo "(20) another runtime library (semantic fp): testmeta HIT, test object reused, binary relinked -> OK"
+else
+  grep -q '^\[cas\] testmeta=app MISS' "$RL/r2.trace" || fail "(20) another runtime must MISS testmeta in image fp fallback mode: $(cat "$RL/r2.trace")"
+  grep -q '^\[cas\] test=app MISS bin=' "$RL/r2.trace" || fail "(20) another runtime must relink the test binary in image fp fallback mode: $(cat "$RL/r2.trace")"
+  echo "(20) another runtime library (image fp fallback): testmeta MISS, binary relinked -> OK"
+fi
 
 echo "PASS: testmeta_cas"
