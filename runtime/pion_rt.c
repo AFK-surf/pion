@@ -236,7 +236,8 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
     X(argv_index, "argv index out of bounds") \
     X(spawn_failed, PION_SPAWN_FAILURE) \
     X(mutex_unlock, "mutex unlock without lock") \
-    X(tl_bad, "#thread_local reentry")
+    X(tl_bad, "#thread_local reentry") \
+    X(mg_owner, "wrong thread for global")
 
 struct PionErrors {
 #define PION_ERROR_FIELD(key, message) char key[sizeof(message)];
@@ -2007,6 +2008,39 @@ PION_MINSIZE void pion_rc_immortalize(void *obj) {
     PionThreadTLS *tls = __builtin_expect(!mt, 1) ? &g_main_tls : pion_tls_raw();
     tls->map_hint.map = NULL;
     pion_freeze_children(tls, obj, 1);
+}
+
+/* Native class-2 mutable `!Send` top-level global read guard: `slot[1]` is 1
+ * iff the global was published while single-threaded (owned by tid 1).
+ * Sequential ST handoffs (`g_pion_mt == 0`), MT owner (`tid == 1`), and
+ * MT-initialized or static-table slots (`slot[1] == 0`) load `slot[0]`;
+ * foreign threads in MT mode abort before reading `slot[0]` or any header. */
+PION_HOT uint64_t pion_rc_mg_load(const uint64_t *slot) {
+    if (__builtin_expect(
+            slot[1] != 0u &&
+            atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0u &&
+            PION_TLS_HOT()->tid != 1u, 0)) {
+        PION_FAIL(mg_owner);
+    }
+    return slot[0];
+}
+
+/* Bodied `extern "C" fn` entry check for a borrowed managed-object parameter
+ * (`obj` is 0 or a live handle with a valid `PionHeader` that the caller keeps
+ * alive): the same owner rule as `pion_rc_inc`, without touching any count.
+ * Frozen (`owner_tid == 0`), immortal, and the calling thread's own objects
+ * (tid 1 while single-threaded, so sequential ST handoffs pass) are allowed;
+ * a foreign thread whose tid is still 0 never owns an unfrozen object. */
+PION_HOT void pion_rc_param_owner(void *obj) {
+    if (!obj) return;
+    const PionHeader *hdr = pion_hdr(obj);
+    uint32_t owner_tid = hdr->owner_tid;
+    if (__builtin_expect(owner_tid == 0u, 0)) return;
+    uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : PION_TLS_HOT()->tid;
+    if (__builtin_expect(owner_tid == cur_tid, 1)) return;
+    if (hdr->flags & PION_FLAG_IMMORTAL) return;
+    PION_FAIL(rc_owner);
 }
 
 static PION_SIZE_SHARED void pion_adopt(void *container, int64_t val) {

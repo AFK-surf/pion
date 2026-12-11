@@ -9,6 +9,9 @@
 #          size, mtime_ns, ctime_ns) is unchanged (`hstat/<paths>.tsv`);
 #   osha   a CAS object's sha256 for the link-level early cutoff key is
 #          recorded beside it (`obj/<key>.osha`, same fingerprint rule).
+#   tcset  a package with a bodied `extern "C" fn` reuses every unit only for
+#          an input set recorded as type-checked as a whole (`fsum:` domain,
+#          `drv_tcset_key`), else it type-checks the package first.
 # Every incremental binary must equal a cold build of the same sources, byte
 # for byte; PION_SIG_VERIFY_DEMAND=1 recomputes the summary on a hit and fails
 # on any difference. PION_TEST_STAT_RACY_MS=0 turns the "changed within the
@@ -235,12 +238,17 @@ same_as_cold "stale osha"
 echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
 
 echo "=== fsum/hstat/osha [6/9]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
-# 6a: illegal flag char, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
+# 6a: illegal 4th flag char, old fsum2 header, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
 for f in "$CAS2"/usig/*.fsum; do
-  sed 's/^b .*/b x01/' "$f" > "$f.m" && mv "$f.m" "$f"
+  sed 's/^b .*/b 001x/' "$f" > "$f.m" && mv "$f.m" "$f"
 done
 build "$CAS2" || fail "bad flags fsum build failed"
 expect_fsum MISS "bad flags fsum"
+for f in "$CAS2"/usig/*.fsum; do
+  sed '1s/^fsum3$/fsum2/' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "old fsum2 header build failed"
+expect_fsum MISS "old fsum2 header"
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^h .*/h not_a_valid_64_hex_hash/' "$f" > "$f.m" && mv "$f.m" "$f"
 done
@@ -643,4 +651,119 @@ PION
   [ "$("$TMP_DIR/out11_${MODE}_b/app.bin")" = "tl=35" ] || fail "tl $MODE inc wrong output"
 done
 echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
+echo "=== fsum/hstat/osha [12/12]: C-export packages reuse every unit only for a type-checked input set (tcset) ==="
+# Legal body-only versions keep the package signature, so units built in
+# different builds can all hit for a combination never checked as a whole.
+# The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
+# exist before such a build links: a missing or damaged record means a full
+# type check (same verdict as a cold `pionc check`) and a re-record.
+for MODE in plain any_thread; do
+  F12="$TMP_DIR/tcset_$MODE"
+  CAS12="$TMP_DIR/cas12_$MODE"
+  mkdir -p "$F12"
+  ATTR=""
+  [ "$MODE" = any_thread ] && ATTR="#any_thread"
+  ver_e() {
+    printf '%s\npub extern "C" fn ex_entry(k : Int) -> Int = "pion_tcset_entry" {\n  %s\n}\n' "$ATTR" "$1" > "$F12/e.pion"
+  }
+  ver_h() {
+    printf 'pub fn helper() -> Int {\n  %s\n}\n' "$1" > "$F12/h.pion"
+  }
+  # `spawn` -> plain wrapper -> the local bodied export, in both modes.
+  cat > "$F12/m.pion" <<'PION'
+let LOG : Array[Int] = []
+fn wrap() -> Int { ex_entry(1) }
+pub fn main(w : World) -> Unit {
+  LOG.push(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { let _ = wrap() })
+  })
+  io_println(w, "r=" + ex_entry(3).to_string() + "," + LOG.length().to_string())
+}
+PION
+  N12=0
+  # b12 <label> [env...]: incremental build of the current sources; stderr in err12.
+  b12() {
+    lbl="$1"
+    shift
+    N12=$((N12 + 1))
+    mkdir -p "$TMP_DIR/out12_${MODE}_$N12"
+    BIN12="$TMP_DIR/out12_${MODE}_$N12/app.bin"
+    set +e
+    env PION_CACHE_DIR="$CAS12" PION_CAS_TRACE=1 "$@" "$PIONC" build --diag-compile="$TMP_DIR/d12.json" -o "$BIN12" \
+      "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/err12" 2>&1
+    RC12=$?
+    set -e
+  }
+  ok12() {
+    [ "$RC12" -eq 0 ] || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: build failed"; }
+    got=$("$BIN12") || fail "tcset $MODE $lbl: run failed"
+    [ "$got" = "$1" ] || fail "tcset $MODE $lbl: output '$got', want '$1'"
+  }
+  want12() {
+    if [ "$1" = none ]; then
+      if grep -q '^\[cas\] tcset=' "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset lookup"; fi
+    else
+      grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: want tcset $1"; }
+    fi
+  }
+  no12() {
+    if grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err12"; then cat "$TMP_DIR/err12" >&2; fail "tcset $MODE $lbl: unexpected tcset $1"; fi
+  }
+  hits12() {
+    tr ',' '\n' < "$TMP_DIR/d12.json" | grep -q "\"hit\":$1\$" || { cat "$TMP_DIR/d12.json" >&2; fail "tcset $MODE $lbl: want $1 unit hits"; }
+  }
+  # cold check verdict of the current sources (fresh cache)
+  cold_check() {
+    rm -rf "$TMP_DIR/cold12"
+    set +e
+    env PION_CACHE_DIR="$TMP_DIR/cold12" "$PIONC" check "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1
+    CRC=$?
+    set -e
+    if [ "$1" = ok ]; then
+      [ "$CRC" -eq 0 ] || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check failed"; }
+    else
+      [ "$CRC" -ne 0 ] && grep -q "\"code\":\"$1\"" "$TMP_DIR/chk12" || { cat "$TMP_DIR/chk12" >&2; fail "tcset $MODE $lbl: cold check want $1"; }
+    fi
+  }
+  tcset_files() {
+    grep -l '^tcset-ok-v1$' "$CAS12"/usig/*.fsum 2>/dev/null || true
+  }
+
+  ver_e 'k + helper()'; ver_h '1'
+  b12 "cold X1Y1"; ok12 "r=4,1"; want12 RECORD; cold_check ok
+  [ -n "$(tcset_files)" ] || fail "tcset $MODE: cold build recorded no tcset"
+  b12 "no-op X1Y1"; ok12 "r=4,1"; want12 HIT; no12 RECORD; hits12 3
+  ver_h '2'
+  b12 "partial X2Y1"; ok12 "r=5,1"; want12 MISS; want12 RECORD; cold_check ok
+  ver_h '1'; ver_e 'k * 2 + helper()'
+  b12 "partial X1Y2"; ok12 "r=7,1"; want12 MISS; want12 RECORD; cold_check ok
+  # X2 (built with Y1) + Y2 (built with X1): every unit hits, the set is new.
+  ver_h '2'
+  b12 "all-hit recombined X2Y2"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD; cold_check ok
+  b12 "all-hit X2Y2 again"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
+  tcset_files | while IFS= read -r f; do printf 'tcset-ok-v1\nnot-this-key\n' > "$f"; done
+  b12 "damaged record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
+  b12 "repaired record"; ok12 "r=8,1"; want12 HIT
+  tcset_files | while IFS= read -r f; do rm -f "$f"; done
+  b12 "lost record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
+  b12 "forced full (fallback)" PION_SIG_FORCE_FULL=1; ok12 "r=8,1"; want12 MISS
+  # The existing E_NOT_SEND regression: a helper reaching the mutable `LOG`,
+  # through the `#any_thread` entry or through `spawn` -> `wrap()` -> the
+  # plain export. Warm (incremental) and cold diagnostics must agree.
+  ver_h 'LOG.length()'
+  for R in 1 2; do
+    b12 "helper reaches LOG #$R"
+    [ "$RC12" -ne 0 ] && grep -q '"code":"E_NOT_SEND"' "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE #$R: want E_NOT_SEND"; }
+    no12 RECORD
+    cold_check E_NOT_SEND
+    warm_d=$(grep -o '"line":[0-9]*,"col":[0-9]*,"code":"[A-Z_]*","message":"[^"]*' "$TMP_DIR/err12" | sort)
+    cold_d=$(grep -o '"line":[0-9]*,"col":[0-9]*,"code":"[A-Z_]*","message":"[^"]*' "$TMP_DIR/chk12" | sort)
+    [ -n "$warm_d" ] && [ "$warm_d" = "$cold_d" ] || fail "tcset $MODE #$R: warm diagnostics '$warm_d' != cold '$cold_d'"
+  done
+  # Back to a checked version: reuse without a new check.
+  ver_h '2'
+  b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
+  echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
+done
 echo "[PASS] fsum_stat_cache"
