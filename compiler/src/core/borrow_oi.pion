@@ -1,0 +1,1058 @@
+///| Pure same-file PIR ownership/effect analysis for non-flat RC array-element
+///| borrowing (`let t = P[i]` / `for t in P`).
+///|
+///| When existing fusions (2a/2b/3/4) do not borrow an RC pointer element
+///| (not a flat inline `val struct`, not needing untyped value normalization),
+///| this pass checks whether the element object stays alive across `(i, j]`
+///| (`j` = last use of `t`): no overwrite/removal of `Array[E]`/`FixedArray[E]`
+///| slots (`A:E`), no write to any `mut` field on the path to the array (`F:T.f`),
+///| no reassignment of a mutable root (`R:r`), and no unknown effect (`!T`).
+///| Buffer growth/reordering (`G:E`: `push`, `insert`, `extend`, `reserve`,
+///| `swap`, `reverse`, builtin `Array.sort`) only moves pointer slots without
+///| releasing elements, so the borrowed object pointer remains valid.
+///|
+///| Scope (PR 1, fail-closed, zero `sig.pion` / `#feff` dependency):
+///| only same-file non-generic PIR callees (`pir_same_file_allowed`) are
+///| analyzed via Tarjan SCC summaries memoized on `QbeGen.own_rel`. Unit-mode
+///| sibling-file calls, cross-package calls, generic calls (`targs`/`dicts`),
+///| `#thread_local` reads (`CConst`), `*.take*` uniqueness builtins, sync/concurrency
+///| primitives, closures/dyn calls, `ext:` calls, and custom `Eq` (`==`/`!=`,
+///| including lowered `match` constant patterns) all map to `!T`.
+
+///|
+let BORROW_OI_ENABLED : AtomicInt = AtomicInt::new(1)
+
+///|
+let BORROW_OI_MAX_REGION_STMTS : Int = 256
+
+///|
+let BORROW_OI_MAX_TU_NODES : Int = 256
+
+///|
+let BORROW_OI_MAX_SUMMARY_NODES : Int = 1024
+
+///|
+let BORROW_OI_MAX_SUMMARY_CALLEES : Int = 128
+
+///|
+let BORROW_OI_MAX_SUMMARY_EFFS : Int = 64
+
+///|
+let BORROW_OI_MAX_SUMMARY_DEPTH : Int = 64
+
+///|
+let BORROW_OI_MAX_TARJAN_NODES : Int = 256
+
+///|
+pub fn borrow_oi_set_enabled(v : Bool) -> Unit {
+  BORROW_OI_ENABLED.store(if v { 1 } else { 0 })
+}
+
+///|
+fn borrow_oi_enabled() -> Bool {
+  BORROW_OI_ENABLED.load() != 0
+}
+
+///|
+let BORROW_OI_TOP : String = "!T"
+
+///|
+fn borrow_oi_is_top(s : Array[String]) -> Bool {
+  s.length() > 0 && s[0] == BORROW_OI_TOP
+}
+
+///|
+fn borrow_oi_set_top(s : Array[String]) -> Unit {
+  s.clear()
+  s.push(BORROW_OI_TOP)
+}
+
+///|
+fn borrow_oi_add(s : Array[String], a : String) -> Unit {
+  if borrow_oi_is_top(s) {
+    return
+  }
+  if a == BORROW_OI_TOP {
+    borrow_oi_set_top(s)
+    return
+  }
+  for x in s {
+    if x == a {
+      return
+    }
+  }
+  if s.length() >= BORROW_OI_MAX_SUMMARY_EFFS {
+    borrow_oi_set_top(s)
+    return
+  }
+  s.push(a)
+}
+
+///|
+fn borrow_oi_add_seen(s : Array[String], seen : Map[String, Bool], a : String) -> Unit {
+  if borrow_oi_is_top(s) {
+    return
+  }
+  if a == BORROW_OI_TOP {
+    borrow_oi_set_top(s)
+    return
+  }
+  if seen.contains(a) {
+    return
+  }
+  if s.length() >= BORROW_OI_MAX_SUMMARY_EFFS {
+    borrow_oi_set_top(s)
+    return
+  }
+  seen.set(a, true)
+  s.push(a)
+}
+
+///|
+fn borrow_oi_union_seen(dst : Array[String], seen : Map[String, Bool], src : Array[String]) -> Unit {
+  for a in src {
+    borrow_oi_add_seen(dst, seen, a)
+    if borrow_oi_is_top(dst) {
+      return
+    }
+  }
+}
+
+///|
+fn borrow_oi_hits(e : String, k : String) -> Bool {
+  if e == BORROW_OI_TOP || k == BORROW_OI_TOP || e == k {
+    return true
+  }
+  if e.length() < 3 || k.length() < 3 {
+    return false
+  }
+  let ek = e.code_unit_at(0)
+  if ek != k.code_unit_at(0) {
+    return false
+  }
+  if ek == 82 {
+    return false
+  } // 'R': local reassignment, names must match exactly
+  let es = e.slice(2, e.length())
+  let ks = k.slice(2, k.length())
+  es == "*" || ks == "*"
+}
+
+///|
+fn borrow_oi_set_hits(effs : Array[String], kill : Array[String]) -> Bool {
+  if borrow_oi_is_top(effs) || borrow_oi_is_top(kill) {
+    return true
+  }
+  for e in effs {
+    for k in kill {
+      if borrow_oi_hits(e, k) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn borrow_oi_tn(g : QbeGen, ty : Ty) -> String {
+  let n = pir_ty_concrete_norm(g, ty)
+  if n.length() == 0 {
+    "*"
+  } else {
+    n
+  }
+}
+
+///|
+fn borrow_oi_elem_ty(t : Ty) -> Option[Ty] {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) => Some(e)
+    _ => None
+  }
+}
+
+///|
+fn borrow_oi_after_dot(b : String) -> String {
+  let mut i = b.length() - 1
+  while i >= 0 {
+    if b.code_unit_at(i) == 46 {
+      return b.slice(i + 1, b.length())
+    }
+    i = i - 1
+  }
+  b
+}
+
+///|
+fn borrow_oi_has_fn_arg(args : Array[LExpr]) -> Bool {
+  for a in args {
+    match l_expr_ty(a) {
+      TFn(_, _) | TDynTrait(_) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Effects of a builtin; anything not explicitly whitelisted is `!T` (fail-closed).
+fn borrow_oi_builtin_eff(g : QbeGen, b : String, args : Array[LExpr], out : Array[String]) -> Unit {
+  if borrow_oi_has_fn_arg(args) {
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  let m = borrow_oi_after_dot(b)
+  // Uniqueness-sensitive `take*` builtins (e.g. `take_imm`, `take_bytes`, `take_imm_bytes`).
+  if starts_with_str(m, "take") {
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
+  if starts_with_str(b, "Pion.Array.") || starts_with_str(b, "Pion.FixedArray.") || starts_with_str(b, "Pion.ImmArray.") {
+    let e = match borrow_oi_elem_ty(a0) {
+      Some(t) => borrow_oi_tn(g, t)
+      None => "*"
+    }
+    if m == "get" || m == "length" || m == "is_empty" || m == "copy" || m == "slice" || m == "first" ||
+    m == "last" || m == "join" || m == "new" || m == "with_capacity" || m == "make" || m == "from_array" ||
+    m == "to_array" || m == "to_imm" {
+      return
+    }
+    if m == "contains" || m == "index_of" {
+      match borrow_oi_elem_ty(a0) {
+        Some(t) => if qbe_ty_has_custom_eq_fast(g, t, 0) { borrow_oi_add(out, BORROW_OI_TOP) }
+        None => borrow_oi_add(out, BORROW_OI_TOP)
+      }
+      return
+    }
+    if m == "push" || m == "insert" || m == "extend" || m == "reserve" || m == "swap" || m == "reverse" || m == "sort" {
+      borrow_oi_add(out, "G:" + e)
+      return
+    }
+    if m == "set" || m == "pop" || m == "remove" || m == "clear" || m == "truncate" || m == "fill" {
+      borrow_oi_add(out, "A:" + e)
+      borrow_oi_add(out, "G:" + e)
+      return
+    }
+    if m == "blit_to" {
+      let d = if args.length() > 1 {
+        match borrow_oi_elem_ty(l_expr_ty(args[1])) {
+          Some(t) => borrow_oi_tn(g, t)
+          None => "*"
+        }
+      } else {
+        "*"
+      }
+      borrow_oi_add(out, "A:" + d)
+      return
+    }
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  if starts_with_str(b, "Pion.Map.") {
+    if m == "length" || m == "is_empty" || m == "new" || m == "keys" || m == "values" || m == "copy" {
+      return
+    }
+    if m == "clear" {
+      borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0))
+      return
+    }
+    let key_safe = match a0 {
+      TMap(k, _) => !qbe_ty_has_custom_eq_fast(g, k, 0)
+      _ => false
+    }
+    if !key_safe {
+      borrow_oi_add(out, BORROW_OI_TOP)
+      return
+    }
+    if m == "get" || m == "contains" || m == "get_or" {
+      return
+    }
+    if m == "set" || m == "insert" || m == "remove" {
+      borrow_oi_add(out, "M:" + borrow_oi_tn(g, a0))
+      return
+    }
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  if starts_with_str(b, "Pion.Option.") {
+    if m == "is_some" || m == "is_none" || m == "unwrap" || m == "unwrap_or" {
+      return
+    }
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  if starts_with_str(b, "Pion.Res.") {
+    if m == "is_ok" || m == "is_err" || m == "unwrap" || m == "unwrap_or" {
+      return
+    }
+    borrow_oi_add(out, BORROW_OI_TOP)
+    return
+  }
+  if starts_with_str(b, "Pion.String.") || starts_with_str(b, "Pion.StrView.") ||
+  starts_with_str(b, "Pion.StringBuilder.") || starts_with_str(b, "Pion.Bytes.") ||
+  starts_with_str(b, "Pion.ImmBytes.") || starts_with_str(b, "Pion.BytesView.") ||
+  starts_with_str(b, "Pion.ImmBytesView.") || starts_with_str(b, "Pion.Bool.") ||
+  starts_with_str(b, "Pion.Char.") || starts_with_str(b, "Pion.Double.") ||
+  starts_with_str(b, "Pion.Float.") || starts_with_str(b, "Pion.I32.") ||
+  starts_with_str(b, "Pion.I64.") || starts_with_str(b, "Pion.U32.") ||
+  starts_with_str(b, "Pion.U64.") || starts_with_str(b, "Pion.U8.") ||
+  starts_with_str(b, "Pion.I8.") || starts_with_str(b, "Pion.Math.") ||
+  starts_with_str(b, "Pion.Dyn.box:") || starts_with_str(b, "Pion.Bench.") ||
+  b == "Pion.Cast" || b == "Pion.BlackBox" || b == "Pion.DebugAssert" || b == "Pion.Panic" ||
+  b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" {
+    return
+  }
+  borrow_oi_add(out, BORROW_OI_TOP)
+}
+
+///|
+fn borrow_oi_expr_eff(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
+  if borrow_oi_is_top(out) {
+    return
+  }
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_expr_eff(g, x, out)
+    LBin(op, l, r, _) => {
+      if (op == "==" || op == "!=") &&
+      (qbe_ty_has_custom_eq_fast(g, l_expr_ty(l), 0) || qbe_ty_has_custom_eq_fast(g, l_expr_ty(r), 0)) {
+        borrow_oi_add(out, BORROW_OI_TOP)
+        return
+      }
+      borrow_oi_expr_eff(g, l, out)
+      borrow_oi_expr_eff(g, r, out)
+    }
+    LIte(c, t, el, _) => {
+      borrow_oi_expr_eff(g, c, out)
+      borrow_oi_expr_eff(g, t, out)
+      borrow_oi_expr_eff(g, el, out)
+    }
+    LPure(name, args, _) => {
+      borrow_oi_builtin_eff(g, name, args, out)
+      for a in args {
+        borrow_oi_expr_eff(g, a, out)
+      }
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for a in es {
+        borrow_oi_expr_eff(g, a, out)
+      }
+    }
+  }
+}
+
+///|
+fn borrow_oi_place_field(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
+  match e {
+    LField(_, f, sty, _) => {
+      let tn = borrow_oi_tn(g, sty)
+      if tn == "*" {
+        borrow_oi_add(out, BORROW_OI_TOP)
+      } else {
+        borrow_oi_add(out, "F:" + tn + "." + f)
+      }
+    }
+    LVar(v, _) => borrow_oi_add(out, "R:" + v)
+    _ => borrow_oi_add(out, BORROW_OI_TOP)
+  }
+}
+
+///|
+struct BorrowOiScanCtx {
+  callees : Option[Array[String]]
+  callee_seen : Option[Map[String, Bool]]
+  eff_seen : Map[String, Bool]
+  budget : Array[Int]
+}
+
+///|
+fn borrow_oi_stmt_eff(
+  g : QbeGen,
+  lg : LG,
+  s : LStmt,
+  out : Array[String],
+  ctx : BorrowOiScanCtx,
+  depth : Int,
+) -> Unit {
+  if borrow_oi_is_top(out) {
+    return
+  }
+  if depth > BORROW_OI_MAX_SUMMARY_DEPTH || ctx.budget[0] <= 0 {
+    borrow_oi_set_top(out)
+    match ctx.callees {
+      Some(cs) => cs.clear()
+      None => ()
+    }
+    return
+  }
+  ctx.budget[0] = ctx.budget[0] - 1
+  match s {
+    LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssert(e, _, _) | LSReturn(e) => borrow_oi_expr_eff(g, e, out)
+    LSAssign(x, e) => {
+      borrow_oi_add_seen(out, ctx.eff_seen, "R:" + x)
+      borrow_oi_expr_eff(g, e, out)
+    }
+    LSSetField(root, _, path, tys, e) => {
+      if path.length() == 0 || tys.length() == 0 {
+        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + root)
+      } else {
+        let tn = borrow_oi_tn(g, tys[tys.length() - 1])
+        if tn == "*" {
+          borrow_oi_set_top(out)
+        } else {
+          borrow_oi_add_seen(out, ctx.eff_seen, "F:" + tn + "." + path[path.length() - 1])
+        }
+      }
+      borrow_oi_expr_eff(g, e, out)
+    }
+    LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
+      if is_assign && dest.length() > 0 {
+        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
+      }
+      for m in mut_outs {
+        if m.length() > 0 {
+          borrow_oi_add_seen(out, ctx.eff_seen, "R:" + m)
+        }
+      }
+      let plain : Array[LExpr] = []
+      for a in args {
+        match a {
+          AVal(x) => {
+            plain.push(x)
+            borrow_oi_expr_eff(g, x, out)
+          }
+          AMut(x) => {
+            plain.push(x)
+            borrow_oi_place_field(g, x, out)
+            borrow_oi_expr_eff(g, x, out)
+          }
+        }
+      }
+      match callee {
+        CBuiltin(b) => borrow_oi_builtin_eff(g, b, plain, out)
+        CItem(key, targs, dicts) =>
+        if targs.length() != 0 || dicts.length() != 0 || starts_with_str(key, "ext:") {
+          borrow_oi_set_top(out)
+        } else {
+          match (ctx.callees, ctx.callee_seen) {
+            (Some(cs), Some(cseen)) =>
+            if !cseen.contains(key) {
+              if cs.length() >= BORROW_OI_MAX_SUMMARY_CALLEES {
+                borrow_oi_set_top(out)
+                cs.clear()
+              } else {
+                cseen.set(key, true)
+                cs.push(key)
+              }
+            }
+            _ => borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_rel(g, lg, key))
+          }
+        }
+        _ => borrow_oi_set_top(out)
+      }
+    }
+    LSIf(c, tb, eb, dest, _) => {
+      if dest.length() > 0 {
+        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
+      }
+      borrow_oi_expr_eff(g, c, out)
+      borrow_oi_block_eff(g, lg, tb, out, ctx, depth + 1)
+      borrow_oi_block_eff(g, lg, eb, out, ctx, depth + 1)
+    }
+    LSMatch(sc, _, arms, dest, _) => {
+      if dest.length() > 0 {
+        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
+      }
+      borrow_oi_expr_eff(g, sc, out)
+      for a in arms {
+        borrow_oi_block_eff(g, lg, a.body, out, ctx, depth + 1)
+      }
+    }
+    LSLoop(body) => borrow_oi_block_eff(g, lg, body, out, ctx, depth + 1)
+    LSBreak | LSContinue | LSPanic(_, _) => ()
+  }
+}
+
+///|
+fn borrow_oi_block_eff(
+  g : QbeGen,
+  lg : LG,
+  blk : LBlock,
+  out : Array[String],
+  ctx : BorrowOiScanCtx,
+  depth : Int,
+) -> Unit {
+  if depth > BORROW_OI_MAX_SUMMARY_DEPTH {
+    borrow_oi_set_top(out)
+    match ctx.callees {
+      Some(cs) => cs.clear()
+      None => ()
+    }
+    return
+  }
+  for s in blk.stmts {
+    if borrow_oi_is_top(out) {
+      return
+    }
+    borrow_oi_stmt_eff(g, lg, s, out, ctx, depth)
+  }
+  if !borrow_oi_is_top(out) {
+    match blk.tail {
+      Some(t) => borrow_oi_expr_eff(g, t, out)
+      None => ()
+    }
+  }
+}
+
+///|
+fn borrow_oi_heap_only(s : Array[String]) -> Array[String] {
+  let r : Array[String] = []
+  for a in s {
+    if !starts_with_str(a, "R:") {
+      r.push(a)
+    }
+  }
+  r
+}
+
+///|
+/// Lowers a same-file non-generic callee to PIR; cross-package, unit sibling-file,
+/// and generic callees return `None` (mapped to `!T` by `borrow_oi_tj`).
+fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, item, ctc, cfi)) => {
+      let cfd = cfi.decl
+      if cpkg != g.tc.pkg_name || !pir_same_file_allowed(g, cpkg, item) ||
+      cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 ||
+      cfd.body.length() > BORROW_OI_MAX_SUMMARY_NODES {
+        return None
+      }
+      if cfd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
+        pir_lower_fn_cached(lg, ctc, cfd, cfi, key)
+      } else {
+        pir_lower_fn(lg, ctc, cfd, cfi)
+      }
+    }
+    None => None
+  }
+}
+
+///|
+struct BorrowOiTarjan {
+  idx : Map[String, Int]
+  low : Map[String, Int]
+  stack : Array[String]
+  on : Map[String, Bool]
+  eff : Map[String, Array[String]]
+  next : Array[Int]
+}
+
+///|
+fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth : Int) -> Unit {
+  let n = st.next[0]
+  st.next[0] = n + 1
+  st.idx.set(key, n)
+  st.low.set(key, n)
+  st.stack.push(key)
+  st.on.set(key, true)
+  let eff : Array[String] = []
+  let eff_seen : Map[String, Bool] = Map([])
+  let cs : Array[String] = []
+  let cseen : Map[String, Bool] = Map([])
+  let ctx = BorrowOiScanCtx::{
+    callees: Some(cs),
+    callee_seen: Some(cseen),
+    eff_seen,
+    budget: [BORROW_OI_MAX_SUMMARY_NODES],
+  }
+  match borrow_oi_lower(g, lg, key) {
+    Some(lfn) => borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
+    None => borrow_oi_set_top(eff)
+  }
+  st.eff.set(key, eff)
+  for c in cs {
+    if borrow_oi_is_top(eff) {
+      break
+    }
+    match g.own_rel.get(c) {
+      Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
+      None =>
+      if !st.idx.contains(c) {
+        if tj_depth >= BORROW_OI_MAX_SUMMARY_DEPTH || st.next[0] >= BORROW_OI_MAX_TARJAN_NODES {
+          borrow_oi_set_top(eff)
+          break
+        }
+        borrow_oi_tj(g, lg, c, st, tj_depth + 1)
+        match g.own_rel.get(c) {
+          Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
+          None => {
+            let lc = st.low.get(c).unwrap_or(n)
+            if lc < st.low.get(key).unwrap_or(n) {
+              st.low.set(key, lc)
+            }
+          }
+        }
+      } else if st.on.contains(c) {
+        let ic = st.idx.get(c).unwrap_or(n)
+        if ic < st.low.get(key).unwrap_or(n) {
+          st.low.set(key, ic)
+        }
+      }
+    }
+  }
+  if st.low.get(key).unwrap_or(n) == n {
+    let members : Array[String] = []
+    let all : Array[String] = []
+    let all_seen : Map[String, Bool] = Map([])
+    while st.stack.length() > 0 {
+      let m = st.stack.pop().unwrap_or("")
+      st.on.remove(m)
+      members.push(m)
+      borrow_oi_union_seen(all, all_seen, st.eff.get(m).unwrap_or([BORROW_OI_TOP]))
+      if m == key {
+        break
+      }
+    }
+    let h = borrow_oi_heap_only(all)
+    for m in members {
+      g.own_rel.set(m, h)
+    }
+  }
+}
+
+///|
+/// Release effects of a same-file non-generic user function (memoized per `QbeGen`).
+fn borrow_oi_rel(g : QbeGen, lg : LG, key : String) -> Array[String] {
+  match g.own_rel.get(key) {
+    Some(r) => return r
+    None => ()
+  }
+  let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0] }
+  borrow_oi_tj(g, lg, key, st, 0)
+  g.own_rel.get(key).unwrap_or([BORROW_OI_TOP])
+}
+
+///|
+fn borrow_oi_cap_expr(e : LExpr, t : String) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
+    LField(x, _, _, _) | LTupleGet(x, _, _) | LUn(_, x, _) => borrow_oi_cap_expr(x, t)
+    LBin(_, l, r, _) => borrow_oi_cap_expr(l, t) || borrow_oi_cap_expr(r, t)
+    LIte(c, a, b, _) => borrow_oi_cap_expr(c, t) || borrow_oi_cap_expr(a, t) || borrow_oi_cap_expr(b, t)
+    LPure(_, es, _) | LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for x in es {
+        if borrow_oi_cap_expr(x, t) {
+          return true
+        }
+      }
+      false
+    }
+    LClosure(_, _, caps, _, _, _) => {
+      for c in caps {
+        if c.0 == t {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Use restrictions on borrowed `t` matching Fusion 3 (`pir_arr_borrow_scan_stmts`):
+/// no rebinding/assignment, no `mut` arg, no closure capture, no `*.take*` arg,
+/// at most one RC sub-borrow `let y = t.f`, bounded RC bindings on `match t`.
+fn borrow_oi_tu_stmts(
+  g : QbeGen,
+  stmts : Array[LStmt],
+  from : Int,
+  to_excl : Int,
+  tail : Option[LExpr],
+  t : String,
+  st : Array[Int],
+) -> Bool {
+  let mut k = from
+  while k < to_excl {
+    if st[1] <= 0 {
+      return false
+    }
+    st[1] = st[1] - 1
+    match stmts[k] {
+      LSLet(n, ty, e) => {
+        if n == t || borrow_oi_cap_expr(e, t) {
+          return false
+        }
+        if pir_needs_rc(g, ty) {
+          let mut cur = e
+          let mut steps = 0
+          while steps < 8 {
+            steps = steps + 1
+            match cur {
+              LField(obj, fname, TStruct(sn, _), _) =>
+              match pir_lookup_struct_layout(g, sn) {
+                Some(si) => {
+                  let fidx = l_field_index(si, fname)
+                  if fidx >= 0 && !si.field_muts[fidx] {
+                    cur = obj
+                  } else {
+                    break
+                  }
+                }
+                None => break
+              }
+              LTupleGet(obj, _, _) => cur = obj
+              LVar(v, _) => {
+                if v == t {
+                  st[0] = st[0] + 1
+                  if st[0] >= 2 {
+                    return false
+                  }
+                }
+                break
+              }
+              _ => break
+            }
+          }
+        }
+      }
+      LSAssign(n, e) => if n == t || borrow_oi_cap_expr(e, t) { return false }
+      LSLetTuple(ns, _, e) => if str_arr_contains(ns, t) || borrow_oi_cap_expr(e, t) { return false }
+      LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      if borrow_oi_cap_expr(e, t) {
+        return false
+      }
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if dest == t || str_arr_contains(mut_outs, t) {
+          return false
+        }
+        let is_take = match callee {
+          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
+          _ => false
+        }
+        for a in args {
+          match a {
+            AVal(x) => if borrow_oi_cap_expr(x, t) || (is_take && l_expr_mentions(x, t)) { return false }
+            AMut(x) => if l_expr_mentions(x, t) { return false }
+          }
+        }
+        match callee {
+          CClosure(ce) => if borrow_oi_cap_expr(ce, t) { return false }
+          _ => ()
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        if dest == t || borrow_oi_cap_expr(c, t) {
+          return false
+        }
+        if !borrow_oi_tu_stmts(g, tb.stmts, 0, tb.stmts.length(), tb.tail, t, st) {
+          return false
+        }
+        if !borrow_oi_tu_stmts(g, eb.stmts, 0, eb.stmts.length(), eb.tail, t, st) {
+          return false
+        }
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        if dest == t || borrow_oi_cap_expr(sc, t) {
+          return false
+        }
+        let sc_is_t = match sc {
+          LVar(sv, _) => sv == t
+          _ => false
+        }
+        let mut tot = 0
+        for a in arms {
+          if pir_pat_binds_var(a.pat, t) {
+            return false
+          }
+          if sc_is_t {
+            let ps = match a.pat {
+              LPCtor(_, _, p) => p
+              LPTuple(p) => p
+              _ => []
+            }
+            let mut arc = 0
+            for p in ps {
+              match p {
+                LPVar(_, pt) if pir_needs_rc(g, pt) => arc = arc + 1
+                _ => ()
+              }
+            }
+            tot = tot + arc
+            if arc >= 2 || tot >= 3 {
+              return false
+            }
+          }
+          if !borrow_oi_tu_stmts(g, a.body.stmts, 0, a.body.stmts.length(), a.body.tail, t, st) {
+            return false
+          }
+        }
+      }
+      LSLoop(body) => if !borrow_oi_tu_stmts(g, body.stmts, 0, body.stmts.length(), body.tail, t, st) { return false }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    k = k + 1
+  }
+  match tail {
+    Some(e) => !borrow_oi_cap_expr(e, t)
+    None => true
+  }
+}
+
+///|
+fn borrow_oi_is_real_var(pe : PirEmit, v : String) -> Bool {
+  if pe.ssa_vals.contains(v) {
+    return true
+  }
+  for p in pe.lfn.params {
+    if p.name == v {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn borrow_oi_def_map(stmts : Array[LStmt], def_cache : Array[Map[String, Int]]) -> Map[String, Int] {
+  if def_cache.length() > 0 {
+    return def_cache[0]
+  }
+  let m : Map[String, Int] = Map([])
+  let mut k = 0
+  while k < stmts.length() {
+    match stmts[k] {
+      LSLet(x, _, _) | LSCall(x, _, _, _, _, _, _) | LSIf(_, _, _, x, _) | LSMatch(_, _, _, x, _) =>
+      if x.length() > 0 && !m.contains(x) {
+        m.set(x, k)
+      }
+      LSLetTuple(xs, _, _) => {
+        for x in xs {
+          if x.length() > 0 && !m.contains(x) {
+            m.set(x, k)
+          }
+        }
+      }
+      _ => ()
+    }
+    k = k + 1
+  }
+  def_cache.push(m)
+  m
+}
+
+///|
+fn borrow_oi_var_lives_past(
+  pe : PirEmit,
+  v : String,
+  stmts : Array[LStmt],
+  i : Int,
+  j : Int,
+  tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+) -> Bool {
+  for p in pe.lfn.params {
+    if p.name == v {
+      return true
+    }
+  }
+  let defs = borrow_oi_def_map(stmts, def_cache)
+  let defined_here = match defs.get(v) {
+    Some(di) => di < i
+    None => false
+  }
+  if !defined_here || pe.mut_vars.contains(v) {
+    return true
+  }
+  if j >= stmts.length() {
+    return false
+  }
+  pir_block_last_mention_cached(stmts, j + 1, tail, v, mention_cache) > j
+}
+
+///|
+/// Collects kill atoms along the path to the array; returns true when the root
+/// qualifies and stays alive across `(i, j]`.
+fn borrow_oi_ptr_path(
+  pe : PirEmit,
+  e : LExpr,
+  stmts : Array[LStmt],
+  i : Int,
+  j : Int,
+  tail : Option[LExpr],
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  out : Array[String],
+) -> Bool {
+  match e {
+    LVar(r, _) => {
+      if pe.flat_elem_ptrs.contains(r) || pe.borrowed_mut_vars.contains(r) ||
+      pe.g.boxed_mut_vars.contains(r) || pe.str_spans.contains(r) {
+        return false
+      }
+      if pe.mut_vars.contains(r) || pe.mut_param_set.contains(r) {
+        borrow_oi_add(out, "R:" + r)
+      }
+      match pe.borrow_anchors.get(r) {
+        None =>
+        // `r` is a real local/param (never the immortal constant sentinel).
+        // Ephemeral roots are not entered in `pe.borrow_anchors`, so this also
+        // enforces that any ephemeral root outlives `(i, j]`.
+        borrow_oi_var_lives_past(pe, r, stmts, i, j, tail, mention_cache, def_cache)
+        Some(anc) => {
+          if anc == "__const" && !borrow_oi_is_real_var(pe, "__const") {
+            return true
+          }
+          if anc != r && (pe.mut_vars.contains(anc) || pe.mut_param_set.contains(anc)) {
+            borrow_oi_add(out, "R:" + anc)
+          }
+          borrow_oi_var_lives_past(pe, anc, stmts, i, j, tail, mention_cache, def_cache)
+        }
+      }
+    }
+    LField(x, f, sty, _) => {
+      match x {
+        LVar(vn, _) if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + f) => return false
+        _ => ()
+      }
+      if pir_packed_val_info(pe.g, sty) is Some(_) {
+        return false
+      }
+      let is_mut = match sty {
+        TStruct(sn, _) =>
+        match pir_lookup_struct_layout(pe.g, sn) {
+          Some(si) => {
+            let fi = l_field_index(si, f)
+            fi < 0 || si.field_muts[fi]
+          }
+          None => true
+        }
+        _ => true
+      }
+      if is_mut {
+        let tn = borrow_oi_tn(pe.g, sty)
+        if tn == "*" {
+          return false
+        }
+        borrow_oi_add(out, "F:" + tn + "." + f)
+      }
+      borrow_oi_ptr_path(pe, x, stmts, i, j, tail, mention_cache, def_cache, out)
+    }
+    LTupleGet(x, _, tty) =>
+    if pir_packed_val_info(pe.g, tty) is Some(_) {
+      false
+    } else {
+      borrow_oi_ptr_path(pe, x, stmts, i, j, tail, mention_cache, def_cache, out)
+    }
+    _ => false
+  }
+}
+
+///|
+/// Returns the owning variable name to pin in `pe.pinned_borrow_anchors` for `e`,
+/// or `""` when the root is an immortal constant sentinel or not a path.
+fn borrow_oi_path_owner(pe : PirEmit, e : LExpr) -> String {
+  match e {
+    LVar(v, _) =>
+    match pe.borrow_anchors.get(v) {
+      None => v
+      Some(anc) =>
+      if anc == "__const" && !borrow_oi_is_real_var(pe, "__const") {
+        ""
+      } else {
+        anc
+      }
+    }
+    LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_path_owner(pe, x)
+    _ => ""
+  }
+}
+
+///|
+/// Returns region end `j` (`stmts.length()` = through `tail`) if non-flat element
+/// `t = arr[idx]` can be borrowed without RC across `(i, j]`, or `-1`.
+fn borrow_oi_ptr_region(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  t : String,
+  arr : LExpr,
+  ety : Ty,
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]],
+) -> Int {
+  let g = pe.g
+  if qbe_ty_has_param(ety) {
+    return -1
+  }
+  let j = pir_block_last_mention_cached(stmts, i + 1, tail, t, mention_cache)
+  if j < 0 {
+    return -1
+  }
+  if limit < stmts.length() && j >= limit {
+    return -1
+  }
+  let to_excl = if j >= stmts.length() { stmts.length() } else { j + 1 }
+  if to_excl - (i + 1) > BORROW_OI_MAX_REGION_STMTS {
+    return -1
+  }
+  let ttail = if j >= stmts.length() { tail } else { None }
+  if !borrow_oi_tu_stmts(g, stmts, i + 1, to_excl, ttail, t, [0, BORROW_OI_MAX_TU_NODES]) {
+    return -1
+  }
+  let kill : Array[String] = []
+  if !borrow_oi_ptr_path(pe, arr, stmts, i, j, tail, mention_cache, def_cache, kill) {
+    return -1
+  }
+  let e = borrow_oi_tn(g, ety)
+  if e == "*" {
+    return -1
+  }
+  borrow_oi_add(kill, "A:" + e)
+  if borrow_oi_is_top(kill) {
+    return -1
+  }
+  let emap = if eff_cache.length() > 0 {
+    eff_cache[0]
+  } else {
+    let m : Map[Int, Array[String]] = Map([])
+    eff_cache.push(m)
+    m
+  }
+  let mut k = i + 1
+  while k < to_excl {
+    let eff = match emap.get(k) {
+      Some(cached) => cached
+      None => {
+        let computed : Array[String] = []
+        let sctx = BorrowOiScanCtx::{
+          callees: None,
+          callee_seen: None,
+          eff_seen: Map([]),
+          budget: [BORROW_OI_MAX_SUMMARY_NODES],
+        }
+        borrow_oi_stmt_eff(g, pe.lg, stmts[k], computed, sctx, 0)
+        emap.set(k, computed)
+        computed
+      }
+    }
+    if borrow_oi_set_hits(eff, kill) {
+      return -1
+    }
+    k = k + 1
+  }
+  match ttail {
+    Some(te) => {
+      let eff : Array[String] = []
+      borrow_oi_expr_eff(g, te, eff)
+      if borrow_oi_set_hits(eff, kill) {
+        return -1
+      }
+    }
+    None => ()
+  }
+  j
+}

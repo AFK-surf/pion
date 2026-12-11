@@ -725,6 +725,7 @@ sh "$ROOT_DIR/tests/e2e/p143_struct_parent_first_alloc/run_e2e.sh" "$PIONC2"  # 
 # QBE .rodata / .bss data section governance (per-symbol GC-able .rodata, zero-fill .bss, --gc-sections/-dead_strip dead string removal, relocated vtable/i32_literal_tables safety, multi-target asm/ELF64 .o, Wasm32 parity).
 sh "$ROOT_DIR/tests/e2e/qbe_rodata_bss/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p144_cmp_index_proj_borrow/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/borrow_oi_nonflat/run_e2e.sh" "$PIONC2"  # shard 2
 # P30-A: Bugs #9-#13 (Array/FixedArray::contains, tuple-Option-if match, E_CAPTURE_MUT_ASSIGN, Float bare lits, \u{...} escapes; native + ASan + Wasm32).
 sh "$ROOT_DIR/tests/e2e/p30a_bugs9_to_13/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 0
