@@ -156,8 +156,8 @@ enum {
 	CC_ID  = 2, /* [A-Za-z0-9._$] */
 	CC_DIG = 4, /* [0-9] */
 
-	K = 109191579, /* found using tools/lexh.c */
-	M = 23,
+	K = 1906909731, /* found using tools/lexh.c */
+	M = 22,
 };
 
 static uchar lexh[1 << (32-M)];
@@ -1565,6 +1565,7 @@ printfn(Fn *fn, FILE *f)
 				case Oxdiv:
 				case Oxidiv:
 				case Oximul:
+				case Oxmul:
 					fputc(ktoc[i->cls], f);
 				}
 			if (!req(i->arg[0], R)) {

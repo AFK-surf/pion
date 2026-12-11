@@ -144,7 +144,7 @@ amd64_w32_update(const Ins *i, uint32_t mask)
 	}
 	if (i->op == Osign)
 		mask &= ~amd64_gpr_bit(RDX);
-	if (i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul
+	if (i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul || i->op == Oxmul
 	|| i->op == Odiv || i->op == Oudiv || i->op == Orem || i->op == Ourem)
 		mask &= ~(amd64_gpr_bit(RAX) | amd64_gpr_bit(RDX));
 	if (!isreg(i->to))

@@ -396,6 +396,28 @@ sel(Ins i, AddrNums *tn, Fn *fn)
 		if (rtype(i.arg[1]) == RCon)
 			emit(Ocopy, k, r0, i.arg[1], R);
 		break;
+	case Oumulh: {
+		Ref a0 = i.arg[0], a1 = i.arg[1];
+		if (rtype(a1) == RCon && rtype(a0) != RCon) {
+			Ref t = a0;
+			a0 = a1;
+			a1 = t;
+		}
+		emit(Ocopy, Kl, i.to, TMP(RDX), R);
+		emit(Ocopy, Kl, R, TMP(RAX), R);
+		if (rtype(a1) == RCon || rslot(a1, fn) != -1)
+			r0 = newtmp("isel", Kl, fn);
+		else
+			r0 = a1;
+		emit(Oxmul, Kl, TMP(RDX), r0, R);
+		emit(Ocopy, Kl, TMP(RAX), a0, R);
+		fixarg(&curi->arg[0], Kl, curi, fn);
+		if (!req(r0, a1)) {
+			emit(Ocopy, Kl, r0, a1, R);
+			fixarg(&curi->arg[0], Kl, curi, fn);
+		}
+		break;
+	}
 	case Osar:
 	case Oshr:
 	case Oshl:

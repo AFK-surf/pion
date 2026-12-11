@@ -760,4 +760,231 @@ if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >
   echo "p100 rv64_bigframe QEMU execution ok"
 fi
 
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe)"
+# C3: QBE `umulh` + Pion `UInt64::mul_hi` cross-target soundness, encoding, constant folding, pressure & Wasm32 parity.
+cat <<'SSA' > "$TMP_DIR/umulh_test.ssa"
+export function l $umulh_vv(l %a, l %b) {
+@start
+  %r =l umulh %a, %b
+  ret %r
+}
+
+export function l $umulh_vc(l %a) {
+@start
+  %r =l umulh %a, 11400714819323198485
+  ret %r
+}
+
+export function l $umulh_cv(l %b) {
+@start
+  %r =l umulh 11400714819323198485, %b
+  ret %r
+}
+
+export function l $umulh_cc() {
+@start
+  %r =l umulh 18446744073709551615, 18446744073709551615
+  ret %r
+}
+
+export function l $umulh_pressure(l %a, l %b, l %c, l %d, l %e, l %f) {
+@start
+  %sp =l alloc8 16
+  storel %e, %sp
+  %sp8 =l add %sp, 8
+  storel %f, %sp8
+  %q =l udiv %a, %c
+  %rem =l urem %b, %d
+  %h0 =l umulh %a, %b
+  %h1 =l umulh %c, %d
+  %h2 =l umulh %q, %rem
+  %e2 =l loadl %sp
+  %f2 =l loadl %sp8
+  %h3 =l umulh %e2, %f2
+  %h4 =l umulh %h0, %h1
+  %h5 =l umulh %h2, %h3
+  %s0 =l xor %h0, %h1
+  %s1 =l xor %s0, %h2
+  %s2 =l xor %s1, %h3
+  %s3 =l xor %s2, %h4
+  %s4 =l xor %s3, %h5
+  %s5 =l xor %s4, %q
+  %s6 =l xor %s5, %rem
+  ret %s6
+}
+SSA
+
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -K -t "$t" -o "$TMP_DIR/umulh_$t.s" "$TMP_DIR/umulh_test.ssa"
+  test -s "$TMP_DIR/umulh_$t.s"
+done
+"$QBE" -K -t amd64_sysv --obj -o "$TMP_DIR/umulh_amd64_sysv.o" "$TMP_DIR/umulh_test.ssa"
+"$QBE" -K -t arm64_apple --obj -o "$TMP_DIR/umulh_arm64_apple.o" "$TMP_DIR/umulh_test.ssa"
+python3 - "$TMP_DIR" <<'PY'
+import re, struct, sys
+d = sys.argv[1]
+for t, insn in [("amd64_sysv", "mulq"), ("amd64_win", "mulq"), ("arm64", "umulh"), ("arm64_apple", "umulh"), ("arm64_win", "umulh"), ("rv64", "mulhu")]:
+    s = open(f"{d}/umulh_{t}.s").read()
+    assert re.search(r'(?m)^[ \t]*' + re.escape(insn) + r'[ \t]+', s), f"{t} missing {insn}:\n{s}"
+    # umulh_cc must constant-fold to -2 (0xfffffffffffffffe = 18446744073709551614, arm64 movn x0, #1)
+    assert "-2" in s or "18446744073709551614" in s or "0xfffffffffffffffe" in s or "movn\tx0, #1" in s, f"{t} did not fold umulh_cc:\n{s}"
+# Verify ARM64 Mach-O emits UMULH (opcode bits 0x9bc07c00, mask 0xffe0fc00).
+obj = open(f"{d}/umulh_arm64_apple.o", "rb").read()
+words = struct.unpack(f"<{len(obj)//4}I", obj[: (len(obj)//4)*4])
+umulh_words = [w for w in words if (w & 0xffe0fc00) == 0x9bc07c00]
+assert len(umulh_words) >= 8, f"expected >=8 ARM64 UMULH encodings in Mach-O, got {len(umulh_words)}"
+print(f"p100 umulh cross-target asm + arm64 Mach-O ({len(umulh_words)} UMULH words) ok")
+PY
+
+python3 - "$TMP_DIR/umulh_drv.c" <<'PY'
+import sys
+edges = [
+    0, 1, 2, 3,
+    0xFFFFFFFF, 0x100000000, 0x100000001,
+    0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0x8000000000000001,
+    0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF,
+]
+pairs = [(a, b) for a in edges for b in edges]
+# 256 deterministic splitmix64 pairs
+s = 0x9E3779B97F4A7C15
+def nxt():
+    global s
+    s = (s + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = s
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return z ^ (z >> 31)
+for _ in range(256):
+    pairs.append((nxt(), nxt()))
+K = 11400714819323198485
+def mhi(a, b):
+    return (a * b) >> 64
+def press(a, b, c, d, e, f):
+    q = a // c
+    rem = b % d
+    h0 = mhi(a, b)
+    h1 = mhi(c, d)
+    h2 = mhi(q, rem)
+    h3 = mhi(e, f)
+    h4 = mhi(h0, h1)
+    h5 = mhi(h2, h3)
+    return h0 ^ h1 ^ h2 ^ h3 ^ h4 ^ h5 ^ q ^ rem
+
+with open(sys.argv[1], "w") as out:
+    out.write("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
+    out.write("extern uint64_t umulh_vv(uint64_t, uint64_t);\n")
+    out.write("extern uint64_t umulh_vc(uint64_t);\n")
+    out.write("extern uint64_t umulh_cv(uint64_t);\n")
+    out.write("extern uint64_t umulh_cc(void);\n")
+    out.write("extern uint64_t umulh_pressure(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n")
+    out.write("static void chk(const char *tag, uint64_t got, uint64_t want) {\n")
+    out.write("  if (got != want) { fprintf(stderr, \"FAIL %s: got %llu want %llu\\n\", tag, (unsigned long long)got, (unsigned long long)want); exit(1); }\n")
+    out.write("}\nint main(void) {\n")
+    out.write(f"  chk(\"cc\", umulh_cc(), {mhi(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)}ULL);\n")
+    for idx, (a, b) in enumerate(pairs):
+        out.write(f"  chk(\"vv_{idx}\", umulh_vv({a}ULL, {b}ULL), {mhi(a, b)}ULL);\n")
+        if idx < 32:
+            out.write(f"  chk(\"vc_{idx}\", umulh_vc({a}ULL), {mhi(a, K)}ULL);\n")
+            out.write(f"  chk(\"cv_{idx}\", umulh_cv({b}ULL), {mhi(K, b)}ULL);\n")
+    for idx in range(32):
+        a, b = nxt(), nxt()
+        c, d = (nxt() | 1), (nxt() | 1)
+        e, f = nxt(), nxt()
+        out.write(f"  chk(\"p_{idx}\", umulh_pressure({a}ULL,{b}ULL,{c}ULL,{d}ULL,{e}ULL,{f}ULL), {press(a,b,c,d,e,f)}ULL);\n")
+    out.write("  return 0;\n}\n")
+PY
+
+"$QBE" -K -o "$TMP_DIR/umulh_host.s" "$TMP_DIR/umulh_test.ssa"
+cc "$TMP_DIR/umulh_host.s" "$TMP_DIR/umulh_drv.c" -o "$TMP_DIR/umulh_host_asm"
+"$TMP_DIR/umulh_host_asm"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64|Linux:x86_64|Linux:amd64)
+    "$QBE" -K --obj -o "$TMP_DIR/umulh_host.o" "$TMP_DIR/umulh_test.ssa"
+    cc "$TMP_DIR/umulh_host.o" "$TMP_DIR/umulh_drv.c" -o "$TMP_DIR/umulh_host_obj"
+    "$TMP_DIR/umulh_host_obj"
+    ;;
+esac
+if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1; then
+  riscv64-linux-gnu-gcc -static "$TMP_DIR/umulh_rv64.s" "$TMP_DIR/umulh_drv.c" -o "$TMP_DIR/umulh_rv64"
+  qemu-riscv64 "$TMP_DIR/umulh_rv64"
+  echo "p100 umulh rv64 QEMU execution ok"
+fi
+
+cat <<'PION' > "$TMP_DIR/umulh_e2e.pion"
+fn next_u64(s : UInt64) -> UInt64 {
+  let mut z = s + 0x9E3779B97F4A7C15UL
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL
+  z ^ (z >> 31)
+}
+
+fn main(world : World) -> Unit {
+  let edges : Array[UInt64] = [
+    0UL, 1UL, 2UL, 3UL,
+    0xFFFFFFFFUL, 0x100000000UL, 0x100000001UL,
+    0x7FFFFFFFFFFFFFFFUL, 0x8000000000000000UL, 0x8000000000000001UL,
+    0xFFFFFFFFFFFFFFFEUL, 0xFFFFFFFFFFFFFFFFUL,
+  ]
+  let mut acc : UInt64 = 0UL
+  let mut i = 0
+  while i < edges.length() {
+    let mut j = 0
+    while j < edges.length() {
+      let h = edges[i].mul_hi(edges[j])
+      acc = (acc ^ h).rotate_left(7) + h
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let mut s : UInt64 = 0x9E3779B97F4A7C15UL
+  let mut k = 0
+  while k < 256 {
+    s = s + 0x9E3779B97F4A7C15UL
+    let a = next_u64(s)
+    s = s + 0x9E3779B97F4A7C15UL
+    let b = next_u64(s)
+    let h = a.mul_hi(b)
+    acc = (acc ^ h).rotate_left(11) + h
+    k = k + 1
+  }
+  io_println(world, acc.to_string())
+}
+PION
+WANT_MHI=$(python3 - <<'PY'
+M = 0xFFFFFFFFFFFFFFFF
+def rol(x, r): return ((x << r) | (x >> (64 - r))) & M
+def nxt(s):
+    z = (s + 0x9E3779B97F4A7C15) & M
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M
+    return z ^ (z >> 31)
+edges = [0, 1, 2, 3, 0xFFFFFFFF, 0x100000000, 0x100000001, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0x8000000000000001, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF]
+acc = 0
+for a in edges:
+    for b in edges:
+        h = (a * b) >> 64
+        acc = (rol(acc ^ h, 7) + h) & M
+s = 0x9E3779B97F4A7C15
+for _ in range(256):
+    s = (s + 0x9E3779B97F4A7C15) & M
+    a = nxt(s)
+    s = (s + 0x9E3779B97F4A7C15) & M
+    b = nxt(s)
+    h = (a * b) >> 64
+    acc = (rol(acc ^ h, 11) + h) & M
+print(acc)
+PY
+)
+"$PIONC" build -o "$TMP_DIR/umulh_dev" "$TMP_DIR/umulh_e2e.pion"
+"$PIONC" build --release -o "$TMP_DIR/umulh_rel" "$TMP_DIR/umulh_e2e.pion"
+"$PIONC" build --target wasm32 -o "$TMP_DIR/umulh.wasm" "$TMP_DIR/umulh_e2e.pion"
+for run in "dev:$TMP_DIR/umulh_dev" "release:$TMP_DIR/umulh_rel" "wasm32:node $WASM_RT $TMP_DIR/umulh.wasm"; do
+  label=${run%%:*}
+  OUT=$(${run#*:})
+  if [ "$OUT" != "$WANT_MHI" ]; then
+    echo "FAIL: p100 umulh Pion $label printed '$OUT', want '$WANT_MHI'" >&2
+    exit 1
+  fi
+  echo "p100 umulh Pion $label -> $OUT ok"
+done
+
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh)"

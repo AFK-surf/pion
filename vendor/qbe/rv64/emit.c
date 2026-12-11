@@ -25,6 +25,7 @@ static struct {
 	{ Ourem,   Ki, "remu%k %=, %0, %1" },
 	{ Omul,    Ki, "mul%k %=, %0, %1" },
 	{ Omul,    Ka, "fmul.%k %=, %0, %1" },
+	{ Oumulh,  Kl, "mulhu %=, %0, %1" },
 	{ Oand,    Ki, "and %=, %0, %1" },
 	{ Oor,     Ki, "or %=, %0, %1" },
 	{ Oxor,    Ki, "xor %=, %0, %1" },
