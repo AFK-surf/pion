@@ -12,12 +12,14 @@
 #      index, container length, SIMD stride) the same way; in-bounds calls
 #      return normally. Not reached: the non-owning-thread freeze and a
 #      failing thread creation.
-#   2. Host I/O section: hello.pion (no file I/O), fileio.pion (fs_write /
-#      fs_read) and ptr.pion (Ptr, cstr_to_str, sha256_hex) build and print
-#      the reference output. On Linux x86_64 libpionrt.a is < 65,536 B and
-#      defines every entry point runtime/pion_rt.h declares, and the
-#      `--emit-obj` objects are linked with `--print-gc-sections`: the linker
-#      removes `.text.pion_io` for hello and ptr and keeps it for fileio.
+#   2. Function-level runtime GC: hello.pion (no file I/O), fileio.pion
+#      (fs_write / fs_read), ptr.pion (Ptr, cstr_to_str, sha256_hex) and
+#      uses.pion (Map, Channel across spawned threads, sha256_hex) build and
+#      print the reference output. On Linux x86_64 libpionrt.a defines every
+#      entry point runtime/pion_rt.h declares, and the `--emit-obj` objects are
+#      linked with `--gc-sections`: each linked program holds the runtime's
+#      host I/O path gate, map, channel, scope and SHA-256 functions exactly
+#      when it uses them (hello none of them; uses.pion all but the I/O one).
 #   3. ELF64 writer (Linux x86_64): the `--emit-obj` object of literals.pion
 #      (dev and --release) shares every section name with the tail of its
 #      `.rela` name in `.shstrtab` and refers to the `pion_str_<n>_hdr` /
@@ -155,12 +157,16 @@ cmp -s "$DIR/ptr.expected" "$TMP_DIR/ptr.out" || {
   diff -u "$DIR/ptr.expected" "$TMP_DIR/ptr.out" >&2 || true
   fail "ptr output differs from the reference"
 }
-echo "p128 hello / fileio / ptr: reference output"
+"$PIONC" build --release -o "$TMP_DIR/uses" "$DIR/uses.pion"
+"$TMP_DIR/uses" > "$TMP_DIR/uses.out"
+cmp -s "$DIR/uses.expected" "$TMP_DIR/uses.out" || {
+  diff -u "$DIR/uses.expected" "$TMP_DIR/uses.out" >&2 || true
+  fail "uses output differs from the reference"
+}
+echo "p128 hello / fileio / ptr / uses: reference output"
 if [ "$LINUX_X64" -eq 1 ]; then
-  # The archive stays in budget and defines every core runtime entry point that
-  # runtime/pion_rt.h declares (runtime/pion_cli.c and optional runtime/pion_simd.c excluded).
-  RT_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
-  [ "$RT_SIZE" -lt 65536 ] || fail "libpionrt.a is $RT_SIZE bytes"
+  # The archive defines every core runtime entry point that runtime/pion_rt.h
+  # declares (runtime/pion_cli.c and optional runtime/pion_simd.c excluded).
   nm -g --defined-only "$RT_LIB" > "$TMP_DIR/rt.syms"
   python3 -E - "$ROOT_DIR/runtime" "$TMP_DIR/rt.syms" <<'PY' || fail "runtime ABI incomplete"
 import re, sys
@@ -183,45 +189,46 @@ if len(decl) < 145 or missing:
 print('p128 libpionrt.a: %d exported symbols, all %d declared core runtime entry points defined'
       % (len(syms), len(decl)))
 PY
-  echo "p128 libpionrt.a: $RT_SIZE bytes (< 65536)"
-  for PROG in hello fileio ptr; do
+  # Per-function runtime sections: a linked program holds a runtime function
+  # exactly when it reaches it. One representative per optional subsystem:
+  # host I/O (the path gate), map, channel, scope / threads, SHA-256; and
+  # functions no program here calls, so a coarse group linked whole (uses.pion
+  # sets a map but never copies it or lists its keys) or core code kept as one
+  # `.text` (no program splits a string) fails too.
+  GC_SYMS="pion_fs_cpath pion_map_set pion_chan_new pion_chan_send pion_scope_spawn pion_sha256_hex pion_map_copy pion_map_keys pion_str_split"
+  for PROG in hello fileio ptr uses; do
     "$PIONC" build --release --emit-obj "$TMP_DIR/$PROG.o" "$DIR/$PROG.pion"
     "$CC_BIN" "$TMP_DIR/$PROG.o" "$RT_LIB" -lm -lpthread -Wl,--gc-sections -Wl,--print-gc-sections \
       -o "$TMP_DIR/$PROG.gc" 2> "$TMP_DIR/$PROG.gc.log"
     grep -q "removing unused section '\.text\.main'" "$TMP_DIR/$PROG.gc.log" && fail "$PROG: entry collected"
-    if grep -q "removing unused section '\.text\.pion_io'" "$TMP_DIR/$PROG.gc.log"; then
-      GC=removed
-    else
-      GC=kept
-    fi
     # The log is never empty: the runtime always has other unused sections.
     [ -s "$TMP_DIR/$PROG.gc.log" ] || fail "$PROG: empty --print-gc-sections log"
-    case "$PROG:$GC" in
-      hello:removed|fileio:kept|ptr:removed) echo "p128 $PROG: .text.pion_io $GC by --gc-sections" ;;
-      *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_io $GC" ;;
+    case "$PROG" in
+      hello) WANT="" ;;
+      fileio) WANT="pion_fs_cpath" ;;
+      ptr) WANT="pion_sha256_hex" ;;
+      uses) WANT="pion_map_set pion_chan_new pion_chan_send pion_scope_spawn pion_sha256_hex" ;;
     esac
-    # Verify optional subsystem GC groups (map, conc, sha) and no libgcc __cpu_model.
-    for GRP in map conc sha; do
-      if grep -q "removing unused section '\.text\.pion_${GRP}'" "$TMP_DIR/$PROG.gc.log"; then
-        GGC=removed
-      else
-        GGC=kept
-      fi
-      case "$PROG:$GRP:$GGC" in
-        hello:*:removed|fileio:*:removed|ptr:sha:kept|ptr:map:removed|ptr:conc:removed) ;;
-        *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_${GRP} $GGC" ;;
+    nm "$TMP_DIR/$PROG.gc" > "$TMP_DIR/$PROG.gc.syms"
+    for SYM in $GC_SYMS; do
+      if grep -q " [Tt] $SYM\$" "$TMP_DIR/$PROG.gc.syms"; then HAS=kept; else HAS=removed; fi
+      case " $WANT " in
+        *" $SYM "*) [ "$HAS" = kept ] || fail "$PROG: uses $SYM but the linked program lacks it" ;;
+        *) [ "$HAS" = removed ] || fail "$PROG: never reaches $SYM but the linked program holds it" ;;
       esac
     done
     if nm "$TMP_DIR/$PROG.gc" 2>/dev/null | grep -q '__cpu_model'; then
       fail "$PROG.gc unexpectedly links libgcc __cpu_model"
     fi
   done
-  echo "p128 hello / fileio / ptr: optional GC groups (map/conc/sha) & no __cpu_model OK"
+  echo "p128 hello / fileio / ptr / uses: runtime functions linked exactly when used ($GC_SYMS) & no __cpu_model OK"
   [ "$("$TMP_DIR/hello.gc")" = "hello, p128" ] || fail "hello.gc output"
   "$TMP_DIR/fileio.gc" "$TMP_DIR/io2.txt" > "$TMP_DIR/fileio.gc.out"
   cmp -s "$DIR/fileio.expected" "$TMP_DIR/fileio.gc.out" || fail "fileio.gc output"
   "$TMP_DIR/ptr.gc" > "$TMP_DIR/ptr.gc.out"
   cmp -s "$DIR/ptr.expected" "$TMP_DIR/ptr.gc.out" || fail "ptr.gc output"
+  "$TMP_DIR/uses.gc" > "$TMP_DIR/uses.gc.out"
+  cmp -s "$DIR/uses.expected" "$TMP_DIR/uses.gc.out" || fail "uses.gc output"
 fi
 
 # 3. ELF64 objects (QBE amd64 direct-object writer).

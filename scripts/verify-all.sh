@@ -404,6 +404,13 @@ fi
 rm -rf "$UTF8_TMP"
 echo "pionc2 fmt keeps UTF-8 text byte-for-byte: OK"
 
+# Size ratchet (benchmarks/example-size.tsv): the floor every program pays on
+# this platform (a hello build is ~1 s warm).
+HELLO_TMP=$(mktemp -d)
+"$PIONC2" build --release -o "$HELLO_TMP/hello" "$ROOT_DIR/benchmarks/pion/hello.pion"
+sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
+rm -rf "$HELLO_TMP"
+
 if [ "$MODE" = "bootstrap" ]; then
   if [ -n "$SAN_BG_PID" ]; then
     if ! bg_join "$SAN_BG_PID" "$RT_LOG_DIR/san_rt.log"; then
@@ -550,7 +557,7 @@ sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p89_unit_enum/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave J0: symlinked pionc self-location + atomic (temp + rename) native/Wasm32 link publishing.
 sh "$ROOT_DIR/tests/e2e/p93_cli_link_symlink/run_e2e.sh" "$PIONC2"  # shard 2
-# P128: Opt-Track Z2 output size (pooled runtime panic texts: 3 Pion traps in dev + --release and 15 runtime-ABI traps covering 14 of the 16 texts with exact diagnostics; `.text.pion_io` collected without host I/O (also with Ptr / cstr / sha256) and kept with file I/O, libpionrt.a < 64 KB with every declared entry point, on Linux x86_64; ELF64 `.rela` name suffix sharing and section symbols for S + A-only private literals, GOT-loaded literals keep their name, `ld -r` merged literals resolve exactly, direct object == `--emit-asm` object data and per-function literal relocations; Wasm32 Map module without `__pion_map_hash`, every body reachable, Node == native output).
+# P128: Opt-Track Z2 output size (pooled runtime panic texts: 3 Pion traps in dev + --release and 15 runtime-ABI traps covering 14 of the 16 texts with exact diagnostics; runtime functions (I/O path gate, map, channel, scope, SHA-256) linked exactly when used, libpionrt.a with every declared entry point, on Linux x86_64; ELF64 `.rela` name suffix sharing and section symbols for S + A-only private literals, GOT-loaded literals keep their name, `ld -r` merged literals resolve exactly, direct object == `--emit-asm` object data and per-function literal relocations; Wasm32 Map module without `__pion_map_hash`, every body reachable, Node == native output).
 sh "$ROOT_DIR/tests/e2e/p128_binary_size_opts/run_e2e.sh" "$PIONC2"  # shard 0
 # P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors keep the #verify division-by-zero panic and match a variable divisor otherwise), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC2"  # shard 2

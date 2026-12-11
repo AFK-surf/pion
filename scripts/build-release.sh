@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the release toolchain for this host from bootstrap/pionc-seed.ssa.gz:
-#   out/qbe[.exe], out/libpionrt.a (< 65,536 B gate), out/libpionrt_cli.a, out/libpionrt_prof.a
+#   out/qbe[.exe], out/libpionrt.a (code + read-only data gated, benchmarks/example-size.tsv), out/libpionrt_cli.a, out/libpionrt_prof.a
 #   (not on Windows) and out/pionc_release[.exe] = seed -> stage 1 (this tree, dev) -> stage 2
 #   (this tree, --release, built by scripts/build-pionc-release.sh like every official pionc).
 # The --release compiler then rebuilds itself and must emit bit-identical SSA,

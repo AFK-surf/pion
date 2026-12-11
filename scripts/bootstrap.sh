@@ -72,7 +72,7 @@ RT_HDR="$ROOT_DIR/runtime/pion_rt.h"
 CLI_SRC="$ROOT_DIR/runtime/pion_cli.c"
 # PION_SKIP_RT_TEST=1 reuses a libpionrt.a that test-runtime.sh or build-runtime.sh
 # already built and size-gated, but only while it is newer than the runtime sources;
-# otherwise the full test-runtime.sh (flags, strip, < 64 KB gate) runs.
+# otherwise the full test-runtime.sh (flags, strip, runtime size gate) runs.
 if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
   [ ! "$RT_SRC" -nt "$PION_RT_LIB" ] && [ ! "$RT_HDR" -nt "$PION_RT_LIB" ]; then
   echo "Using pre-verified $PION_RT_LIB (PION_SKIP_RT_TEST=1)"

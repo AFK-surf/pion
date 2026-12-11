@@ -332,6 +332,9 @@ case "$HELLO_OUT" in
   *hello*) ;;
   *) echo "FAIL: pionc_win_s3 run hello.pion output mismatch: '$HELLO_OUT'" >&2; exit 1 ;;
 esac
+# Size ratchet (benchmarks/example-size.tsv): the floor every program pays here.
+"$TMP_DIR/pionc_win_s3.exe" build --release -o "$TMP_DIR/hello_size.exe" "$ROOT_DIR/benchmarks/pion/hello.pion"
+CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$TMP_DIR/hello_size.exe"
 FSTRI_OUT="$(PION_FS_TRISTATE_DIR="$TMP_DIR" "$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion" | tr -d '\r')"
 [ "$FSTRI_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io Windows native mismatch: '$FSTRI_OUT'" >&2; exit 1; }
 if command -v node >/dev/null 2>&1; then

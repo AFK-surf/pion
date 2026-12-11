@@ -51,7 +51,6 @@ TRACKED_ARTIFACT_RE = re.compile(r"\.(?:obj|o|a|lib|exe|dll|so|dylib|pdb)$", re.
 # binary fixtures), each with the reason. Empty today.
 ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 
-MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
@@ -464,6 +463,60 @@ def cas_class_self_test() -> list:
     return errs
 
 
+# 14. Size ceilings every CI platform must carry (benchmarks/example-size.tsv). The archive
+# libpionrt.a has no gate of its own: these rows are the runtime's only size gate, so a CI
+# platform whose row is deleted or never added would lose it in silence. "A target without
+# a row prints its figure ungated" holds only for targets CI does not build on (rv64, cross).
+SIZE_TSV = "benchmarks/example-size.tsv"
+SIZE_CI_TARGETS = ("linux-x86_64", "linux-arm64", "darwin-arm64", "windows-x86_64", "windows-arm64")
+SIZE_REQUIRED_EXAMPLES = ("libpionrt", "hello")
+
+
+def check_size_rows(text: str) -> list:
+    errs = []
+    have = set()
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cols = line.split("\t")
+        if (
+            len(cols) < 3
+            or not cols[0]
+            or cols[0] != cols[0].strip()
+            or not cols[1]
+            or cols[1] != cols[1].strip()
+            or not cols[2].isdigit()
+        ):
+            errs.append(f"[size-rows] {SIZE_TSV}:{n}: want `example<TAB>target<TAB>ceiling[<TAB>cc]` with no whitespace around keys or ceiling, got `{line.strip()[:80]}`")
+            continue
+        have.add((cols[0], cols[1]))
+    for t in SIZE_CI_TARGETS:
+        for ex in SIZE_REQUIRED_EXAMPLES:
+            if (ex, t) not in have:
+                errs.append(f"[size-rows] {SIZE_TSV}: no `{ex}` row for CI target {t}; every CI target is gated on {' and '.join(SIZE_REQUIRED_EXAMPLES)} (ceiling = the runner's `[SUMMARY] example-size:` figure + 1%, or + 5% for Windows hello)")
+    return errs
+
+
+def size_rows_self_test() -> list:
+    good = "# c\n" + "".join(f"{ex}\t{t}\t100\tcc 1\n" for t in SIZE_CI_TARGETS for ex in SIZE_REQUIRED_EXAMPLES) + "hello\tlinux-riscv64\t5\n"
+    errs = []
+    if check_size_rows(good):
+        errs.append(f"size rows self-test: false positive: {check_size_rows(good)}")
+    bad = {
+        "missing libpionrt row": good.replace("libpionrt\tdarwin-arm64\t100\tcc 1\n", ""),
+        "missing hello row": good.replace("hello\twindows-arm64\t100\tcc 1\n", ""),
+        "row commented out": good.replace("hello\tlinux-arm64", "# hello\tlinux-arm64"),
+        "ceiling not a number": good.replace("libpionrt\tlinux-x86_64\t100", "libpionrt\tlinux-x86_64\tTBD"),
+        "trailing space in example key": good.replace("libpionrt\tlinux-x86_64", "libpionrt \tlinux-x86_64"),
+        "leading space in target key": good.replace("hello\tlinux-arm64", "hello\t linux-arm64"),
+        "empty table": "# only comments\n",
+    }
+    for label, text in bad.items():
+        if not any("[size-rows]" in e for e in check_size_rows(text)):
+            errs.append(f"size rows self-test: not caught: {label}")
+    return errs
+
+
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
     errors: list[str] = []
 
@@ -550,15 +603,11 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
 
     # 4. Optional built artifact size checks (fail-closed if expected artifacts are missing).
     if out_dir:
+        # The runtime is gated on its code + read-only data by
+        # scripts/build-runtime.sh (benchmarks/example-size.tsv), not here.
         rt_lib = os.path.join(out_dir, "libpionrt.a")
         if not os.path.isfile(rt_lib):
             errors.append(f"[size-budget] required artifact missing: {rt_lib}")
-        else:
-            sz = os.path.getsize(rt_lib)
-            if sz >= MAX_LIBPIONRT_BYTES:
-                errors.append(
-                    f"[size-budget] {rt_lib} is {sz} bytes (limit < {MAX_LIBPIONRT_BYTES} bytes / 64 KB)"
-                )
         found_compiler = False
         for cand in ("pionc", "pionc2", "pionc_linux", "pionc_stage4"):
             p = os.path.join(out_dir, cand)
@@ -713,6 +762,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         pass
     errors.extend(check_pionc_build(scan))
 
+    # 14. Required size rows (fail-closed in a checkout that has the size check).
+    size_tsv = os.path.join(repo_root, SIZE_TSV)
+    if os.path.isfile(size_tsv):
+        with open(size_tsv, encoding="utf-8") as f:
+            errors.extend(check_size_rows(f.read()))
+    elif os.path.isfile(os.path.join(repo_root, "scripts", "check-example-size.sh")):
+        errors.append(f"[size-rows] {SIZE_TSV} is missing")
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -790,12 +847,16 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch .mbt in compiler/src", file=sys.stderr)
             return 1
 
-        # Case 5: oversized libpionrt.a must fail.
+        # Case 5: a large libpionrt.a passes (the archive is not gated: example-size.tsv
+        # gates the runtime object's code + read-only data); a missing one fails closed.
         with open(os.path.join(tmp, "out", "libpionrt.a"), "wb") as f:
-            f.write(b"\0" * 66000)
-        errs = check_repo(tmp, os.path.join(tmp, "out"))
-        if not any("[size-budget]" in e for e in errs):
-            print("FAIL self-test: failed to catch oversized libpionrt.a", file=sys.stderr)
+            f.write(b"\0" * 200000)
+        if any("[size-budget]" in e for e in check_repo(tmp, os.path.join(tmp, "out"))):
+            print("FAIL self-test: gated the archive size of libpionrt.a", file=sys.stderr)
+            return 1
+        os.unlink(os.path.join(tmp, "out", "libpionrt.a"))
+        if not any("required artifact missing" in e for e in check_repo(tmp, os.path.join(tmp, "out"))):
+            print("FAIL self-test: failed to catch a missing libpionrt.a", file=sys.stderr)
             return 1
 
         # Case 6: missing compiler binary in --out-dir must fail closed.
@@ -868,12 +929,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations + pionc build: 4 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations)")
     return 0
 
 
