@@ -2,8 +2,12 @@
 # Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a, libpionrt_simd.a).
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
-# and the < 65,536 B (64 KB) runtime size gate across macOS ARM64, Linux
-# x86_64/aarch64/riscv64, and Windows MSYS2/MinGW x86_64 / ARM64.
+# and the runtime size gate (the code + read-only data of pion_rt.o against its
+# per-platform ceiling in benchmarks/example-size.tsv, scripts/check-example-size.sh)
+# across macOS ARM64, Linux x86_64/aarch64/riscv64, and Windows MSYS2/MinGW
+# x86_64 / ARM64. ELF and COFF objects put every function in its own section
+# (-ffunction-sections; ELF also -fdata-sections) so a program links only the
+# runtime functions it reaches; Mach-O dead-strips per symbol already.
 #
 # Usage:
 #   sh scripts/build-runtime.sh [OPTIONS] [<rt-lib-path>]
@@ -15,7 +19,7 @@
 #   --cli-lib <path>   Output path for libpionrt_cli.a (implies --cli; default: <out-dir>/libpionrt_cli.a)
 #   --simd             Also build pion_simd.o and libpionrt_simd.a (auto-enabled with --out-dir/default out/)
 #   --simd-lib <path>  Output path for libpionrt_simd.a (implies --simd; default: <out-dir>/libpionrt_simd.a)
-#   --no-size-gate     Skip the < 65,536 B libpionrt.a size gate
+#   --no-size-gate     Skip the runtime code + read-only data ceiling check
 #   --print-flags      Print resolved host C compiler flags for pion_rt.c and exit
 #   --target <t>       With --print-flags: the flags for Pion target <t> (amd64_sysv, arm64,
 #                      rv64, amd64_win, arm64_win, arm64_apple, amd64_apple) instead of the
@@ -212,7 +216,6 @@ fi
 
 STRIP_MODE="elf"
 RT_PROBE_FLAGS=""
-RT_BUDGET=65536
 AR_FORMAT=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:*)
@@ -309,13 +312,10 @@ case "$UNAME_S:$UNAME_M" in
     case "${PION_RT_WIN_ARCH:-$(pion_win_arch "$CC")}" in
       aarch64)
         UNAME_M="aarch64"
-        # -Os like Linux ARM64; the COFF ARM64 object keeps one relocation
-        # per inter-function call and per adrp/add pair (LLVM never folds
-        # them on COFF), so it carries ~12 KB of relocations: its own budget.
+        # -Os like Linux ARM64.
         RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
         RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
         STRIP_MODE="none"
-        RT_BUDGET=73728
         ;;
     esac
     # llvm-ar writes COFF members into a COFF-format archive with a second
@@ -328,6 +328,18 @@ case "$UNAME_S:$UNAME_M" in
     RT_PROBE_FLAGS=""
     STRIP_MODE="elf"
     ;;
+esac
+
+# ELF and COFF: one section per function (ELF: and per datum), so
+# `--gc-sections` (`/OPT:REF` on COFF) keeps only what a program reaches. The
+# archive grows by the section headers and relocations; no program links them.
+# COFF has no -fdata-sections: a section per literal and static there costs a
+# header and a long section name each (MinGW: archive 91 KB -> 357 KB) to take
+# ~0.6 KB off hello.
+case "$UNAME_S" in
+  Darwin) ;;
+  MINGW*|MSYS*|CYGWIN*|*_NT-*) RT_FLAGS="$RT_FLAGS -ffunction-sections" ;;
+  *) RT_FLAGS="$RT_FLAGS -ffunction-sections -fdata-sections" ;;
 esac
 
 # Disable implicit C floating-point contraction (FMA) unconditionally across
@@ -581,10 +593,15 @@ rm -f "$RT_LIB_TMP"
 pion_ar "$RT_LIB_TMP" "$RT_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
+# The archive size is printed, not gated: its section headers, symbol table and
+# relocations are never linked into a program. What a program pays for is gated
+# below (the runtime's code + read-only data) and by the `hello` row.
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
-if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge "$RT_BUDGET" ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds the $((RT_BUDGET / 1024)) KB budget (${RT_BUDGET} bytes)" >&2
-  exit 1
+if [ "$SIZE_GATE" -eq 1 ]; then
+  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" || {
+    rm -f "$RT_LIB_TMP"
+    exit 1
+  }
 fi
 
 # SHA-256 of stdin as 64 lowercase hex ("" without a hashing tool).
@@ -646,6 +663,12 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   esac
   SIMD_FLAGS=""
   for _f in $RT_FLAGS; do
+    # Each SIMD kernel family is its own archive member, linked only when a
+    # program calls it; per-function sections would add nothing but headers
+    # (and, on Windows, a .pdata/.xdata pair per function that MinGW ld keeps).
+    if [ "$_f" = "-ffunction-sections" ] || [ "$_f" = "-fdata-sections" ]; then
+      continue
+    fi
     if [ "$_f" = "-Os" ]; then
       _f="-O2"
     elif [ "$_simd_is_win" -eq 1 ] && { [ "$_f" = "-fno-unwind-tables" ] || [ "$_f" = "-fno-asynchronous-unwind-tables" ]; }; then

@@ -396,6 +396,26 @@ for tname, tkind, targs in targets:
 print("    unwind-table matrix: %d rows" % rows)
 PYEOF
     echo "[PASS] c_sources defaults: release -Os (/O1 for cl.exe / clang-cl) and no unwind tables, debug neither, the package's -O2 / -funwind-tables win, in the cache key"
+    # Android ELF targets keep per-function and per-data sections in their
+    # resolved runtime C flags (even though they take the legacy fallback in
+    # drv_rt_resolve_cflags); Apple targets do not.
+    for at in android_arm64 android_x64; do
+      ADJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target "$at" --json)"
+      printf '%s' "$ADJ" | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+fl = t["rt_cflags"]
+assert t["ready"] and "-ffunction-sections" in fl and "-fdata-sections" in fl, (t["target"], fl)
+' || fail "Android runtime flags for $at: $ADJ"
+    done
+    IDJ="$(CC="$OL/drv/cc" "$PIONC" doctor --target ios_arm64 --json)"
+    printf '%s' "$IDJ" | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+fl = t["rt_cflags"]
+assert t["ready"] and "-ffunction-sections" not in fl and "-fdata-sections" not in fl, (t["target"], fl)
+' || fail "iOS runtime flags unexpectedly got section flags: $IDJ"
+    echo "[PASS] Android runtime flags keep -ffunction-sections -fdata-sections (iOS unchanged)"
     ;;
 esac
 

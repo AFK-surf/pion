@@ -7,7 +7,7 @@
 ## Why Pion
 
 - **Extreme compile speed, zero worktree pollution**: zero LLVM. A typed PIR mid-end lowers to embedded QBE 1.3 and emits native object files directly (`qbe --obj`, no `as`) on 9/11 native targets. Artifacts live in a shared global LRU CAS (`$PION_CACHE_DIR`), leaving `0 B` of `target/` or `_build/` in source trees.
-- **Tiny binaries & native multithreading**: `<64 KB` C11 core runtime (`hello` ~50 KB stripped), Biased Reference Counting, compile-time `Send` race freedom (`scope`/`spawn`, `Channel`, `Mutex`, `AtomicInt`), and explicit `World` capabilities for IO.
+- **Tiny binaries & native multithreading**: small C11 core runtime linked per function (`hello`, the runtime and services under per-platform ceilings in `benchmarks/example-size.tsv`), Biased Reference Counting, compile-time `Send` race freedom (`scope`/`spawn`, `Channel`, `Mutex`, `AtomicInt`), and explicit `World` capabilities for IO.
 - **Agent-first CLI**: explicit top-level signatures, compact JSON diagnostics with machine-applicable `edits` (`pionc check --fix --json`), 13 mandatory lint rules (`pionc lint`), offline language docs (`pionc docs`), structured queries (`pionc query`), and built-in benchmarking/profiling (`pionc bench`, `--profile`).
 - **Built-in Lean 4 verification & WebAssembly**: `#verify` + `pionc extract-lean` extracts pure Pion kernels directly to Lean 4 (`Aeneas.Std` + `lean/PionLean`); `--target wasm32` emits `.wasm` directly with zero external Wasm toolchain (including zero-JS-glue `--wasm-plugin`).
 - **100% self-hosted**: pure Pion compiler (`compiler/src/`) bootstrapped from `bootstrap/pionc-seed.ssa.gz` using only a C11 compiler (`cc`) and `python3` to a bit-for-bit fixed point.
