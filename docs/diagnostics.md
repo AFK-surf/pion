@@ -1353,3 +1353,31 @@ impl CustomOrd for Int {
   }
 }
 ```
+
+---
+
+## Parse Migration Notes
+
+### Invalid `extern "C"` link names (`E_PARSE`)
+
+Every `extern "C" fn` declaration (imported or exported, explicit `= "..."` or defaulted to the Pion function name) emits its link name verbatim as an unquoted QBE link symbol and therefore must match `[A-Za-z._][A-Za-z0-9_.$]*`. Invalid explicit `= "..."` strings (such as empty strings, names starting with a digit or `$`, or names containing hyphens or spaces) are rejected at declaration time with `E_PARSE` and carry no automatic `"machine"` edit because link names must match the actual external ABI symbol.
+
+Migration strategy by case:
+- **Native C import/export**: set `= "..."` to match the actual imported/exported link symbol using `[A-Za-z._][A-Za-z0-9_.$]*` (note that `.` and `$` are QBE/assembler symbol characters rather than portable C identifier characters). If a foreign symbol cannot be represented as an unquoted QBE link symbol, expose a small C wrapper function with a valid C symbol name and bind to that wrapper.
+- **Wasm32 `#wasm_import`**: keep a valid unquoted QBE link symbol (`[A-Za-z._][A-Za-z0-9_.$]*`) for `= "..."` (or omit `= "..."` to default to the Pion function name) and place arbitrary non-empty UTF-8 Wasm module/field names (such as hyphenated or digit-leading names) in `#wasm_import("mod", "name")`.
+
+Before:
+```pion
+extern "C" fn host_size() -> Int = "host-size"
+#wasm_import("host-mod", "log-i32")
+extern "C" fn host_log(x : Int) -> Unit = "log-i32"
+```
+
+After:
+```pion
+// Match the actual C symbol (or a C wrapper with a valid C symbol name):
+extern "C" fn host_size() -> Int = "host_size_wrap"
+// Keep arbitrary Wasm names in #wasm_import("mod", "name"):
+#wasm_import("host-mod", "log-i32")
+extern "C" fn host_log(x : Int) -> Unit = "c_log_i32"
+```
