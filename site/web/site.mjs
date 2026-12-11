@@ -27,6 +27,7 @@ export async function initSite({ sculpture, brandKey }) {
     document.querySelectorAll('[data-lang-btn]').forEach((b) => b.classList.toggle('is-on', b.dataset.langBtn === lang));
     document.querySelectorAll('[data-title-en][data-title-zh]').forEach((el) => {
       el.title = lang === 'zh' ? el.dataset.titleZh : el.dataset.titleEn;
+      if (el.hasAttribute('aria-label')) el.setAttribute('aria-label', el.title);
     });
     // Screenshots with an English and a Chinese interface follow the page language.
     document.querySelectorAll('img[data-en-src][data-zh-src]').forEach((img) => {
@@ -222,6 +223,52 @@ export async function initSite({ sculpture, brandKey }) {
     else {
       const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); loadAtWork(); } }, { rootMargin: '200px 0px' });
       io.observe(awWin);
+    }
+  }
+
+  // The hero's 0 MB links to the build table (#cas), folded inside the at-work scene: open what folds it
+  // (for browsers that do not open <details> for a fragment themselves).
+  const openCas = () => {
+    const t = location.hash === '#cas' && document.getElementById('cas');
+    if (!t) return;
+    let shut = false;
+    for (let d = t.parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS' && !d.open) { d.open = true; shut = true; }
+    if (shut) t.scrollIntoView();
+  };
+  window.addEventListener('hashchange', openCas);
+  openCas();
+
+  // ── The fix example plays once, when its line and the status under it are in view below the top bar
+  // (the task and the word are simply there meanwhile), and again from its button. On a screen too short
+  // to hold them it is simply at its end. The waiting state is armed here,
+  // so a page whose script never got this far shows the end state too.
+  const fixEx = document.querySelector('.awx');
+  if (fixEx) {
+    const pair = fixEx.querySelector('.awx-pair');
+    const bar = document.querySelector('.topbar');
+    const barH = () => (bar ? Math.ceil(bar.getBoundingClientRect().height) : 0);
+    const fits = () => pair.getBoundingClientRect().height <= innerHeight - barH();
+    if (isSnap || reducedMotion || !pair || !('IntersectionObserver' in window) || !fits()) fixEx.classList.add('is-play');
+    else {
+      // Only the status on screen is read out: the mistake while it waits, the passed check once it plays.
+      const say = (passed) => { fixEx.querySelector('.awx-bad').setAttribute('aria-hidden', String(passed)); fixEx.querySelector('.awx-ok').setAttribute('aria-hidden', String(!passed)); };
+      fixEx.classList.add('is-armed');
+      say(false);
+      // While it waits, a new window size or top bar re-aims the observer; no longer fitting, it just shows.
+      let io = null, ro = null;
+      const done = () => { if (io) io.disconnect(); if (ro) ro.disconnect(); removeEventListener('resize', aim); fixEx.classList.add('is-play'); say(true); };
+      function aim() {
+        if (io) io.disconnect();
+        if (!fits()) { fixEx.classList.remove('is-armed'); done(); return; } // no room: the end, at once
+        io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting && e.intersectionRatio >= 0.99)) done(); }, { rootMargin: `-${barH()}px 0px 0px 0px`, threshold: 0.99 });
+        io.observe(pair);
+      }
+      // Play it again: back to the start for one frame, then the same run.
+      const again = fixEx.querySelector('.awx-again');
+      if (again) again.addEventListener('click', () => { fixEx.classList.remove('is-play'); void fixEx.offsetWidth; done(); });
+      addEventListener('resize', aim);
+      if (bar && 'ResizeObserver' in window) { let first = true; ro = new ResizeObserver(() => { if (first) { first = false; return; } aim(); }); ro.observe(bar); }
+      aim();
     }
   }
 

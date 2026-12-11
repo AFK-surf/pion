@@ -47,6 +47,7 @@ try {
   await new Promise(r => setTimeout(r, 300));
   const SC = 'window.' + (process.env.SCENE || '__aw');
   for (let i = 0; i < 100; i++) { if (await ev(`!!(${SC.split('.').slice(0, 2).join('.')} && ${SC} && ${SC}.plan)`).catch(() => false)) break; await new Promise(r => setTimeout(r, 100)); }
+  await ev(`(document.getElementById('aw-live') && (document.getElementById('aw-live').open = true), true)`); // the scene is folded under the fix example
   await ev('document.fonts.ready.then(() => true)');
   const gpu = await ev(`(() => { const c = document.createElement('canvas'); const g = c.getContext('webgl'); if (!g) return 'no webgl'; const d = g.getExtension('WEBGL_debug_renderer_info'); return d ? g.getParameter(d.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER); })()`);
   console.log('renderer:', gpu);
