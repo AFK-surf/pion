@@ -255,6 +255,7 @@ lap('ci-7libs');
     ['#size .cs-row', '.nm', ['.vl']],
     ['.more-link', 'strong', ['.built-arrow']],
     ['.invar-band', 'strong', ['.built-arrow']],
+    ['.sc-card', 'h3', ['.built-arrow']],
   ];
   for (const [w, mobile] of [[1440, false], [390, true]]) {
     await send('Emulation.setDeviceMetricsOverride', { width: w, height: 900, deviceScaleFactor: 1, mobile });
