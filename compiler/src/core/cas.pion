@@ -1346,7 +1346,13 @@ fn cas_entry_older(a : CasEntry, b : CasEntry) -> Bool {
   if a.last_access_ms != b.last_access_ms {
     a.last_access_ms < b.last_access_ms
   } else {
-    a.key < b.key
+    let a_bin = cas_is_bin_entry_key(a.key)
+    let b_bin = cas_is_bin_entry_key(b.key)
+    if a_bin != b_bin {
+      a_bin
+    } else {
+      a.key < b.key
+    }
   }
 }
 
@@ -1374,10 +1380,10 @@ pub struct CasEvictResult {
 
 ///|
 /// Returns true when `ek` belongs to the final-linked executable tier (`bin/`,
-/// `testbin/` executables, `benchbin/` executables), which is capped at
-/// `cas_bin_subquota_bytes` (30% of `max_bytes`) so large linked executables
-/// cannot crowd out high-reuse `sig/` and compiled `.o` artifacts (including
-/// intermediate `testbin:<k>.o` and `benchbin:<k>.o` objects).
+/// `testbin/` executables, `benchbin/` executables), excluding intermediate
+/// reusable `testbin:<k>.o` and `benchbin:<k>.o` objects. On a same-timestamp
+/// tie during over-budget LRU eviction, final-linked executables are evicted
+/// before reusable `sig/`, `obj/`, and `testmeta:` artifacts.
 pub fn cas_is_bin_entry_key(ek : String) -> Bool {
   if ek.ends_with(".o") {
     return false
@@ -1389,78 +1395,95 @@ pub fn cas_is_bin_entry_key(ek : String) -> Bool {
 }
 
 ///|
-pub fn cas_bin_subquota_bytes(max_bytes : Int64) -> Int64 {
-  if max_bytes <= 0L {
-    0L
+/// Exact non-negative double-word `(hi, lo)` arithmetic in base `10^18` so
+/// summing and subtracting `Int64` byte sizes never overflows or truncates
+/// (exact up to ~`9 * 10^36` bytes).
+fn cas_u128_add(hi : Int64, lo : Int64, x : Int64) -> (Int64, Int64) {
+  if x <= 0L {
+    return (hi, lo)
+  }
+  let base = 1000000000000000000L
+  let nl = lo + x % base
+  let nh = hi + x / base
+  if nl >= base {
+    (nh + 1L, nl - base)
   } else {
-    (max_bytes * 30L) / 100L
+    (nh, nl)
   }
 }
 
 ///|
-/// Two-pass LRU budget enforcement:
-/// 1. If final-linked binaries (`cas_is_bin_entry_key`) exceed 30% of
-///    `max_bytes`, evict oldest unprotected binary entries down to 80% of that
-///    sub-quota (24% of `max_bytes`) first.
-/// 2. If total bytes still exceed `max_bytes`, evict oldest unprotected entries
-///    of any kind down to the 80% total watermark.
-fn cas_evict_budget(
+fn cas_u128_sub(hi : Int64, lo : Int64, x : Int64) -> (Int64, Int64) {
+  if x <= 0L {
+    return (hi, lo)
+  }
+  let base = 1000000000000000000L
+  let nl = lo - x % base
+  let nh = hi - x / base
+  if nl < 0L {
+    (nh - 1L, nl + base)
+  } else {
+    (nh, nl)
+  }
+}
+
+///|
+fn cas_u128_gt_i64(hi : Int64, lo : Int64, lim : Int64) -> Bool {
+  let base = 1000000000000000000L
+  let lh = lim / base
+  let ll = lim % base
+  hi > lh || (hi == lh && lo > ll)
+}
+
+///|
+/// Exact 80% eviction watermark (`floor(max_bytes * 4 / 5)`) without `Int64`
+/// multiplication overflow even near `Int64::MAX`.
+pub fn cas_evict_watermark_bytes(max_bytes : Int64) -> Int64 {
+  if max_bytes <= 0L {
+    0L
+  } else {
+    (max_bytes / 5L) * 4L + ((max_bytes % 5L) * 4L) / 5L
+  }
+}
+
+///|
+/// Global LRU budget enforcement with explicit trigger and target watermarks:
+/// - If `trigger_bytes < 0L || total <= trigger_bytes`, returns immediately
+///   with 0 evictions.
+/// - Otherwise sorts entries by global LRU (`sort_cas_entries_lru`, breaking
+///   same-timestamp ties by evicting final-linked executables before reusable
+///   `.o`/`sig`/`testmeta` artifacts) and evicts the oldest unprotected
+///   entries down to `target_bytes`.
+fn cas_evict_budget_to(
   entries : Array[CasEntry],
-  max_bytes : Int64,
+  trigger_bytes : Int64,
+  target_bytes : Int64,
   protected : Map[String, Bool],
 ) -> CasEvictResult {
-  let mut total = 0L
-  let mut bin_total = 0L
+  let mut tot_hi = 0L
+  let mut tot_lo = 0L
   let mut i = 0
   while i < entries.length() {
-    let e = entries[i]
-    total = total + e.bytes
-    if cas_is_bin_entry_key(e.key) {
-      bin_total = bin_total + e.bytes
-    }
+    let (nh, nl) = cas_u128_add(tot_hi, tot_lo, entries[i].bytes)
+    tot_hi = nh
+    tot_lo = nl
     i = i + 1
   }
 
   let evicted : Array[String] = []
-  let bin_max = cas_bin_subquota_bytes(max_bytes)
-  if max_bytes <= 0L || (total <= max_bytes && bin_total <= bin_max) {
+  if trigger_bytes < 0L || !cas_u128_gt_i64(tot_hi, tot_lo, trigger_bytes) {
     return CasEvictResult::{ kept: entries, evicted: evicted }
   }
 
   sort_cas_entries_lru(entries)
-  let after_bin : Array[CasEntry] = if bin_total > bin_max {
-    let bin_watermark = (bin_max * 80L) / 100L
-    let rem : Array[CasEntry] = []
-    i = 0
-    while i < entries.length() {
-      let e = entries[i]
-      if bin_total > bin_watermark &&
-        cas_is_bin_entry_key(e.key) &&
-        !protected.contains(e.key) {
-        bin_total = bin_total - e.bytes
-        total = total - e.bytes
-        evicted.push(e.key)
-      } else {
-        rem.push(e)
-      }
-      i = i + 1
-    }
-    rem
-  } else {
-    entries
-  }
-
-  if total <= max_bytes {
-    return CasEvictResult::{ kept: after_bin, evicted: evicted }
-  }
-
-  let watermark = (max_bytes * 80L) / 100L
   let kept : Array[CasEntry] = []
   i = 0
-  while i < after_bin.length() {
-    let e = after_bin[i]
-    if total > watermark && !protected.contains(e.key) {
-      total = total - e.bytes
+  while i < entries.length() {
+    let e = entries[i]
+    if cas_u128_gt_i64(tot_hi, tot_lo, target_bytes) && !protected.contains(e.key) {
+      let (nh, nl) = cas_u128_sub(tot_hi, tot_lo, e.bytes)
+      tot_hi = nh
+      tot_lo = nl
       evicted.push(e.key)
     } else {
       kept.push(e)
@@ -1468,6 +1491,52 @@ fn cas_evict_budget(
     i = i + 1
   }
   CasEvictResult::{ kept: kept, evicted: evicted }
+}
+
+///|
+/// Global LRU budget enforcement:
+/// - If `max_bytes <= 0L || total <= max_bytes`, returns immediately with 0
+///   evictions.
+/// - If `total > max_bytes`, evicts the oldest unprotected entries down to the
+///   80% total watermark (`cas_evict_watermark_bytes(max_bytes)`).
+fn cas_evict_budget(
+  entries : Array[CasEntry],
+  max_bytes : Int64,
+  protected : Map[String, Bool],
+) -> CasEvictResult {
+  if max_bytes <= 0L {
+    return CasEvictResult::{ kept: entries, evicted: [] }
+  }
+  cas_evict_budget_to(
+    entries,
+    max_bytes,
+    cas_evict_watermark_bytes(max_bytes),
+    protected,
+  )
+}
+
+///|
+/// Retry round of global LRU budget enforcement after an initial round
+/// triggered eviction (`total > max_bytes`) and encountered one or more failed
+/// unlinks: continues evicting unprotected entries until `total <= watermark`
+/// (`cas_evict_watermark_bytes(max_bytes)`), without stopping early when
+/// `watermark < total <= max_bytes`.
+pub fn cas_evict_retry_to_watermark(
+  entries : Array[CasEntry],
+  max_bytes : Int64,
+  skip_protected : Array[String],
+) -> CasEvictResult {
+  if max_bytes <= 0L {
+    return CasEvictResult::{ kept: entries, evicted: [] }
+  }
+  let prot : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < skip_protected.length() {
+    prot.set(skip_protected[i], true)
+    i = i + 1
+  }
+  let wm = cas_evict_watermark_bytes(max_bytes)
+  cas_evict_budget_to(entries, wm, wm, prot)
 }
 
 ///|
@@ -1611,9 +1680,11 @@ pub fn cas_touch_and_evict_pinned(
 
 ///|
 /// Post-run CAS budget trim: refreshes `last_access_ms = now_ms` on all entries
-/// in `run_keys ∪ protected_keys`, then enforces the 30% binary sub-quota and
-/// 100% total budget while never evicting `protected_keys` (active peer process
-/// pins plus returned output `keep_keys`).
+/// in `run_keys ∪ protected_keys`, then enforces the total budget via global
+/// LRU down to the 80% watermark (breaking same-timestamp ties by evicting
+/// final-linked executables before reusable `.o`/`sig`/`testmeta` artifacts)
+/// while never evicting `protected_keys` (active peer process pins plus
+/// returned output `keep_keys`).
 pub fn cas_evict_post_run(
   entries : Array[CasEntry],
   now_ms : Int64,

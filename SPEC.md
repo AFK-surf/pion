@@ -79,9 +79,10 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - **Global Content-Addressed Cache** (`$PION_CACHE_DIR`, default `~/.cache/pion/cas`), LRU-evicted (`$PION_CACHE_MAX_MB`,
      default 2048). **NEVER writes a `target/` or `_build/` directory inside the source tree.** Every CAS bucket (`sig/`, `usig/`, `ssa/`, `obj/`, `rt/`, `bin/`, `testbin/`, `testmeta/`,
      `benchbin/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `benchbin:`, `usig:`, `fsum:`,
-     or bare hash keys) and cleaned by `pionc cache clear`/`clean`. Final linked binary entries (`nativebin:`, `wasmbin:`, `testbin:`,
-     `benchbin:`) are additionally subject to a **30% binary sub-quota** (trimmed to 24% watermark before touching reusable `sig/`/`obj/` artifacts, always respecting active pins and returned `keep_keys`,
-     and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink). Outside `index.tsv.lock`,
+     or bare hash keys) and cleaned by `pionc cache clear`/`clean`.
+     When total indexed bytes stay within `$PION_CACHE_MAX_MB` (`total <= max_bytes`), eviction is a no-op (zero entries removed).
+     When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
+     Outside `index.tsv.lock`,
      a snapshot-based self-healing orphan sweeper (`drv_cas_sweep_orphans`) treats the bucket directories as the truth and `index.tsv` as their cache.
      Every finished artifact is published under a temporary name and renamed into place, so a regular file that no row owns (ownership is per file, through the rows' file lists `cas_key_files`,
      the same live set the sweeper keeps, looked up through the few keys that can own a name, `cas_file_owner_keys`) and whose name a key owns (`cas_adoptable_key`, checked against that key's file list: `<key>.o`/`.objs`/`.cmeta`/… in `obj/`, `testbin:<name>`,
@@ -2701,6 +2702,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   a build then reuses `checkouts/<rev>` / `sparse/<rev>` without any fetch, `--offline` included), stale `trash/` stages, superseded `sparse/<rev>` and `*.tmp.*` checkout leftovers.
   **Always adopted** first (under `index.tsv.lock`): a row for every finished artifact no row owns but a key does, and the corrected size of every row whose files add up to another (`adopted_index_rows`: rows added;
   see the CAS sweeper), so a run killed before it wrote the index saves its progress.
+  Unadoptable orphans (such as `testbin/uctmp_*` and 0-byte files in formats that may not be empty) are swept outside `index.tsv.lock` (`grace_ms = 0` when no peer CAS session is live, `60 s` otherwise) and folded into `removed_files`/`removed_bytes`.
   **On request**: `--drop-ssa` (the `ssa/<key>.ssa` texts, the primary CAS artefact of Wasm32 builds, kept by default;
   the small `ssa/<key>.syms` sidecars always stay, because a `--profile` build reuses a cached unit only with its sidecar), `--drop-testbin` (`testbin/` + `testmeta/`), `--drop-bin` (`bin/`). Under `index.tsv.lock` every unpinned row loses its files in the dropped buckets;
   a row left with no bytes on disk leaves `index.tsv`, a partly dropped one is re-sized, then unindexed regular files of those buckets go (symlinks are never followed or removed, user files outside the bucket allowlist are never touched). `--used-since <unix-seconds>` then keeps only the working set: every unpinned row whose `last_access_ms` is older than that moment leaves `index.tsv` with its files (every `pionc` run that used a row, hit or miss, sets its `last_access_ms` when the run finishes, and restoring a cache archive does not change it), so a job can pass the time it restored the cache to drop what that run did not use;

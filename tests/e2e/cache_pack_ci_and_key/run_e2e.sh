@@ -723,8 +723,11 @@ printf 'x' > "$CAS6P/sig/$H6.pionsig"
 printf 'x' > "$CAS6P/testbin/uctmp_$H6"
 age_all "$CAS6P"
 OUT="$(PION_CACHE_DIR="$CAS6P" "$PIONC" cache pack-ci --json)"
-jassert "$OUT" 'd["adopted_index_rows"] == 3' "an empty .pionsig, a 1-byte one and a binary adopted, the uctmp_ link not"
+jassert "$OUT" 'd["adopted_index_rows"] == 3 and d["removed_files"] >= 1' "an empty .pionsig, a 1-byte one and a binary adopted, the uctmp_ link swept by pack-ci"
 grep -q "^p$H6	0	" "$CAS6P/index.tsv" && grep -q '^nativebin:my\.s\.lib_0123456789abcdef	' "$CAS6P/index.tsv" && ! grep -q '^testbin:' "$CAS6P/index.tsv" || fail "adopted rows: $(cat "$CAS6P/index.tsv")"
+[ -f "$CAS6P/sig/p$H6.pionsig" ] && [ ! -e "$CAS6P/testbin/uctmp_$H6" ] || fail "pack-ci: empty .pionsig swept or uctmp_ link kept"
+printf 'x' > "$CAS6P/testbin/uctmp_$H6"
+age_all "$CAS6P"
 OUT="$(PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
 jassert "$OUT" 'd["orphans_removed"] == 1' "prune sweeps only the uctmp_ link"
 [ -f "$CAS6P/sig/p$H6.pionsig" ] && [ ! -e "$CAS6P/testbin/uctmp_$H6" ] || fail "empty .pionsig swept or uctmp_ link kept"
@@ -852,4 +855,277 @@ OUT="$(PION_CACHE_DIR="$CAS6B" "$PIONC" cache pack-ci --json)"
 grep -q "^$H6	1	" "$CAS6B/index.tsv" || fail "a bare key whose sig/ is empty but obj/ holds its object lost its row: $(cat "$CAS6B/index.tsv")"
 echo "[PASS] killed pools keep their progress; adoption by file ownership and format"
 
-echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since, killed-run adoption) passed"
+# ---------------------------------------------------------------------------
+# 7. Global LRU budget + workspace `pionc test` (cstub + dep) `--used-since`
+#    warm-hit timestamp refresh completeness:
+#    (7a) Under budget (`total <= max_bytes`) with `testbin > 30%`: post-run
+#         eviction and `pack-ci --max-mb` both evict 0 entries -> 100% warm HIT.
+#    (7b) Over budget with old dead `.o` + hot `testbin`: `pack-ci --max-mb`
+#         evicts old dead `.o` first and preserves hot `testbin` -> 100% warm HIT.
+#    (7c) Warm `pionc test` (with dep `.o`, `cstub_`/`cstub_dep_`, `testmeta:`,
+#         `testbin:`) followed by `pack-ci --used-since <before warm>` drops
+#         unused old entries and keeps 100% of the working set -> next
+#         `pionc test` is 100% warm HIT (0 recompile, 0 relink).
+# ---------------------------------------------------------------------------
+WS7="$TMP_DIR/ws7"
+CAS7="$TMP_DIR/cas7"
+mkdir -p "$WS7/dep/src" "$WS7/dep/csrc" "$WS7/app/src" "$CAS7"
+cat > "$WS7/dep/pion.toml" <<'EOF'
+[package]
+name = "dep7"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/dep7.c"]
+EOF
+cat > "$WS7/dep/csrc/dep7.h" <<'EOF'
+#define DEP7_BASE 40
+EOF
+cat > "$WS7/dep/csrc/dep7.c" <<'EOF'
+#include <stdint.h>
+#include "dep7.h"
+int64_t dep7_c_val(void) { return DEP7_BASE + 2; }
+EOF
+cat > "$WS7/dep/src/lib.pion" <<'EOF'
+extern "C" fn dep7_c_val() -> Int64
+pub fn dep7_num() -> Int64 { dep7_c_val() }
+EOF
+cat > "$WS7/app/pion.toml" <<'EOF'
+[package]
+name = "app7"
+version = "0.1.0"
+
+[dependencies]
+dep7 = { path = "../dep" }
+EOF
+cat > "$WS7/app/src/lib.pion" <<'EOF'
+import "dep7"
+pub fn app7_num() -> Int64 { dep7::dep7_num() + 1L }
+EOF
+cat > "$WS7/app/src/app7_test.pion" <<'EOF'
+test "app7_ok" { debug_assert(app7_num() == 43L, "app7_ok") }
+EOF
+
+# Cold run to populate dep7 (.o/sig/stub), cstub_ + cstub_dep_, testmeta:, testbin: (.o + exe).
+PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null
+
+# (7a) Verify testbin share > 30% of max_bytes while total <= max_bytes ->
+#      0 evictions on post-run `pionc test` (via PION_CACHE_MAX_KB) and on
+#      `pack-ci --max-mb 1`.
+BUDGET_KB="$(python3 - "$CAS7" <<'PY'
+import math, os, sys
+cas = sys.argv[1]
+total = 0
+bin_total = 0
+with open(os.path.join(cas, "index.tsv")) as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        k, sz, _ = line.split("\t")
+        sz_i = int(sz)
+        total += sz_i
+        if k.startswith(("nativebin:", "wasmbin:", "testbin:", "benchbin:")) and not k.endswith(".o"):
+            bin_total += sz_i
+assert total > 0 and bin_total > 0, f"empty cas7: total={total} bin={bin_total}"
+budget_kb = math.ceil(total / 1024) + 8
+assert total <= budget_kb * 1024, f"total {total} > budget {budget_kb * 1024}"
+assert bin_total * 100 > budget_kb * 1024 * 30, f"expected testbin > 30% of budget_kb, got {bin_total}/{budget_kb * 1024}"
+print(budget_kb)
+PY
+)"
+BUDGET_MB=1
+# Run warm test under PION_CACHE_MAX_KB=$BUDGET_KB (post-run eviction must evict 0).
+T7A_ERR="$TMP_DIR/t7a.err"
+PION_CAS_TRACE=1 PION_CACHE_MAX_KB="$BUDGET_KB" PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null 2>"$T7A_ERR"
+grep -q "testmeta=app7 HIT" "$T7A_ERR" || fail "7a: expected testmeta HIT: $(cat "$T7A_ERR")"
+grep -q "test=app7 HIT bin=" "$T7A_ERR" || fail "7a: expected testbin HIT: $(cat "$T7A_ERR")"
+grep -q "cstub=.*dep7.c HIT" "$T7A_ERR" || fail "7a: expected cstub HIT: $(cat "$T7A_ERR")"
+grep -q "bins built=0" "$T7A_ERR" || fail "7a: expected bins built=0: $(cat "$T7A_ERR")"
+! grep -q "MISS" "$T7A_ERR" || fail "7a: unexpected MISS: $(cat "$T7A_ERR")"
+
+# Also verify `pack-ci --max-mb 1` with total <= 1 MB and bin_total > 30% (400 KB).
+PAD_BIN="padbin0000000000000000000000000000000000000000000000000000000001"
+python3 - "$CAS7" "$PAD_BIN" <<'PY'
+import os, sys, time
+cas, pb = sys.argv[1], sys.argv[2]
+p = os.path.join(cas, "testbin", pb)
+with open(p, "wb") as f:
+    f.write(b"B" * 409600)
+with open(os.path.join(cas, "index.tsv"), "a") as f:
+    f.write(f"testbin:{pb}\t409600\t{int(time.time() * 1000)}\n")
+PY
+OUT7A="$(PION_CACHE_DIR="$CAS7" "$PIONC" cache pack-ci --max-mb "$BUDGET_MB" --json)"
+jassert "$OUT7A" 'd["ok"] is True and d["evicted_entries"] == 0 and d["failed_evictions"] == 0' "7a: pack-ci under-budget (>30% bin) 0 evictions"
+[ -f "$CAS7/testbin/$PAD_BIN" ] || fail "7a: pack-ci under-budget removed pad testbin"
+# Remove pad entry before 7b/7c.
+python3 - "$CAS7" "$PAD_BIN" <<'PY'
+import os, sys
+cas, pb = sys.argv[1], sys.argv[2]
+os.remove(os.path.join(cas, "testbin", pb))
+idx_p = os.path.join(cas, "index.tsv")
+rows = [l for l in open(idx_p) if not l.startswith(f"testbin:{pb}\t")]
+open(idx_p, "w").writelines(rows)
+PY
+
+T7A2_ERR="$TMP_DIR/t7a2.err"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null 2>"$T7A2_ERR"
+grep -q "testmeta=app7 HIT" "$T7A2_ERR" && grep -q "test=app7 HIT bin=" "$T7A2_ERR" && grep -q "bins built=0" "$T7A2_ERR" || fail "7a: post-pack-ci warm test missed: $(cat "$T7A2_ERR")"
+
+# (7b) Over budget with old dead `.o` + hot `testbin`: pack-ci --max-mb evicts old dead `.o`
+#      first and preserves hot `testbin`, so the next `pionc test` is still 100% warm HIT.
+DEAD_KEY="dead000000000000000000000000000000000000000000000000000000000001"
+python3 - "$CAS7" "$DEAD_KEY" "$BUDGET_MB" <<'PY'
+import os, sys
+cas, dk, bmb = sys.argv[1], sys.argv[2], int(sys.argv[3])
+sz = bmb * 1024 * 1024 + 65536
+with open(os.path.join(cas, "obj", dk + ".o"), "wb") as f:
+    f.write(b"D" * sz)
+with open(os.path.join(cas, "index.tsv"), "a") as f:
+    f.write(f"{dk}\t{sz}\t1000\n")
+PY
+OUT7B="$(PION_CACHE_DIR="$CAS7" "$PIONC" cache pack-ci --max-mb "$BUDGET_MB" --json)"
+jassert "$OUT7B" 'd["ok"] is True and d["evicted_entries"] >= 1 and d["failed_evictions"] == 0' "7b: pack-ci over-budget evicted old dead .o"
+[ ! -e "$CAS7/obj/$DEAD_KEY.o" ] || fail "7b: old dead .o was not evicted!"
+T7B_ERR="$TMP_DIR/t7b.err"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null 2>"$T7B_ERR"
+grep -q "testmeta=app7 HIT" "$T7B_ERR" || fail "7b: expected testmeta HIT after dead .o eviction: $(cat "$T7B_ERR")"
+grep -q "test=app7 HIT bin=" "$T7B_ERR" || fail "7b: expected testbin HIT after dead .o eviction: $(cat "$T7B_ERR")"
+grep -q "cstub=.*dep7.c HIT" "$T7B_ERR" || fail "7b: expected cstub HIT after dead .o eviction: $(cat "$T7B_ERR")"
+grep -q "bins built=0" "$T7B_ERR" || fail "7b: expected bins built=0: $(cat "$T7B_ERR")"
+! grep -q "MISS" "$T7B_ERR" || fail "7b: unexpected MISS after dead .o eviction: $(cat "$T7B_ERR")"
+
+# (7c) Warm `pionc test` (with dep `.o`, `cstub_`/`cstub_dep_`, `testmeta:`, `testbin:`)
+#      refreshes `last_access_ms` on every used entry so `pack-ci --used-since` keeps
+#      100% of the working set and drops only stale unused entries.
+STALE_KEY="stale00000000000000000000000000000000000000000000000000000000001"
+CUT7="$(python3 - "$CAS7" "$STALE_KEY" <<'PY'
+import os, sys, time
+cas, sk = sys.argv[1], sys.argv[2]
+now_s = int(time.time())
+old_ms = (now_s - 120) * 1000
+# Backdate every existing row in index.tsv by 120s and add an unrelated stale .o.
+idx_p = os.path.join(cas, "index.tsv")
+rows = []
+with open(idx_p) as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        k, sz, _ = line.split("\t")
+        rows.append(f"{k}\t{sz}\t{old_ms}\n")
+with open(os.path.join(cas, "obj", sk + ".o"), "wb") as f:
+    f.write(b"S" * 4096)
+rows.append(f"{sk}\t4096\t{old_ms}\n")
+with open(idx_p, "w") as f:
+    f.writelines(rows)
+# Cut is strictly after old_ms and strictly before the upcoming warm run.
+print(now_s - 5)
+PY
+)"
+T7C1_ERR="$TMP_DIR/t7c1.err"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null 2>"$T7C1_ERR"
+grep -q "testmeta=app7 HIT" "$T7C1_ERR" && grep -q "test=app7 HIT bin=" "$T7C1_ERR" && grep -q "cstub=.*dep7.c HIT" "$T7C1_ERR" && grep -q "bins built=0" "$T7C1_ERR" || fail "7c: warm run 1 missed: $(cat "$T7C1_ERR")"
+
+OUT7C="$(PION_CACHE_DIR="$CAS7" "$PIONC" cache pack-ci --used-since "$CUT7" --json)"
+echo "pack-ci --used-since (workspace test+cstub+dep) -> $OUT7C"
+jassert "$OUT7C" 'd["ok"] is True and d["working_set"]["removed_entries"] == 1 and d["working_set"]["kept_entries"] >= 5 and d["failed_evictions"] == 0' "7c: pack-ci --used-since kept all warm-hit entries and removed only stale entry"
+[ ! -e "$CAS7/obj/$STALE_KEY.o" ] || fail "7c: stale unused .o was not removed by --used-since"
+
+T7C2_ERR="$TMP_DIR/t7c2.err"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS7" "$PIONC" test "$WS7/app" --json > /dev/null 2>"$T7C2_ERR"
+grep -q "testmeta=app7 HIT" "$T7C2_ERR" || fail "7c: post---used-since testmeta missed: $(cat "$T7C2_ERR")"
+grep -q "test=app7 HIT bin=" "$T7C2_ERR" || fail "7c: post---used-since testbin missed: $(cat "$T7C2_ERR")"
+grep -q "cstub=.*dep7.c HIT" "$T7C2_ERR" || fail "7c: post---used-since cstub missed: $(cat "$T7C2_ERR")"
+grep -q "bins built=0" "$T7C2_ERR" || fail "7c: post---used-since rebuilt bins: $(cat "$T7C2_ERR")"
+! grep -q "MISS" "$T7C2_ERR" || fail "7c: post---used-since had unexpected MISS: $(cat "$T7C2_ERR")"
+
+# (7d) Unadoptable orphans (e.g. `testbin/uctmp_<64hex>`) are swept by `pack-ci`
+#      even without `--drop-testbin`, leaving no `inflight/.last_sweep`.
+UCTMP_NAME="uctmp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+mkdir -p "$CAS7/testbin" "$CAS7/inflight"
+printf 'x' > "$CAS7/testbin/$UCTMP_NAME"
+printf '' > "$CAS7/inflight/.last_sweep"
+OUT7D="$(PION_CACHE_DIR="$CAS7" "$PIONC" cache pack-ci --max-mb 100 --json)"
+jassert "$OUT7D" 'd["ok"] is True and d["removed_files"] >= 1 and d["failed_evictions"] == 0' "7d: pack-ci without --drop-testbin swept unadoptable uctmp"
+[ ! -e "$CAS7/testbin/$UCTMP_NAME" ] || fail "7d: testbin/$UCTMP_NAME survived pack-ci --max-mb 100!"
+[ ! -e "$CAS7/inflight/.last_sweep" ] || fail "7d: inflight/.last_sweep survived pack-ci!"
+
+# (7e) Mid-sweep peer arrival: `pack-ci` starts with empty `pins/` (so Step 0
+#      takes `quiescent=true` and passes `grace_ms=0`), then a peer acquires a
+#      live pin lock (without pinning the orphan) AFTER `.last_orphan_sweep` is
+#      written (proving Step 0 already unlocked) and BEFORE Phase 2 reaches the
+#      `testbin/` batch (`obj/` precedes `testbin/` in 64-file batches).
+#      Phase 2 must recompute `batch_grace=60000` under `index.tsv.lock` so the
+#      fresh (<60s) `testbin/uctmp_*` survives; releasing the peer lock lets the
+#      next `pack-ci` sweep it immediately.
+CAS7E="$TMP_DIR/cas7e"
+UCTMP_LIVE="uctmp_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+python3 - "$CAS7E" "$PIONC" "$UCTMP_LIVE" <<'PY'
+import fcntl, json, os, shutil, subprocess, sys, time
+cas, pionc, uctmp = sys.argv[1], sys.argv[2], sys.argv[3]
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+
+intervened = False
+for n_old in (512, 1024, 2048):
+    shutil.rmtree(cas, ignore_errors=True)
+    os.makedirs(os.path.join(cas, "obj"), exist_ok=True)
+    os.makedirs(os.path.join(cas, "testbin"), exist_ok=True)
+    old_t = time.time() - 120
+    for i in range(n_old):
+        p = os.path.join(cas, "obj", f"old_7e_{i:04d}.o")
+        open(p, "wb").close()
+        os.utime(p, (old_t, old_t))
+    up = os.path.join(cas, "testbin", uctmp)
+    with open(up, "wb") as f:
+        f.write(b"x")
+    stamp = os.path.join(cas, ".last_orphan_sweep")
+    idx_lock = os.path.join(cas, "index.tsv.lock")
+    proc = subprocess.Popen(
+        [pionc, "cache", "pack-ci", "--max-mb", "100", "--json"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    deadline = time.time() + 30
+    while not os.path.exists(stamp):
+        if proc.poll() is not None or time.time() > deadline:
+            break
+    # Step 0 has finished with `quiescent=true` and unlocked `index.tsv.lock`.
+    # Grab `index.tsv.lock`, install a live peer pin (unrelated key), confirm
+    # `uctmp` is still on disk before Phase 2 reaches `testbin/`, then release.
+    idx_fd = os.open(idx_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    peer_fd = -1
+    try:
+        fcntl.flock(idx_fd, fcntl.LOCK_EX)
+        still_before_testbin = os.path.isfile(up)
+        if still_before_testbin:
+            os.makedirs(os.path.join(cas, "pins"), exist_ok=True)
+            with open(os.path.join(cas, "pins", "peer_live_7e.pin"), "w") as f:
+                f.write("unrelated_peer_key\n")
+            peer_fd = os.open(os.path.join(cas, "pins", "peer_live_7e.pin.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(peer_fd, fcntl.LOCK_EX)
+            intervened = True
+    finally:
+        fcntl.flock(idx_fd, fcntl.LOCK_UN)
+        os.close(idx_fd)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, f"7e: pack-ci failed rc={proc.returncode}: {err}"
+    d1 = json.loads(out)
+    assert d1["ok"] is True and d1["failed_evictions"] == 0, d1
+    if intervened:
+        try:
+            assert os.path.isfile(up), f"7e: fresh uctmp was swept despite mid-sweep peer lock: {d1}"
+            assert not os.path.exists(os.path.join(cas, "obj", "old_7e_0000.o")), f"7e: old obj orphan not swept: {d1}"
+        finally:
+            fcntl.flock(peer_fd, fcntl.LOCK_UN)
+            os.close(peer_fd)
+        break
+assert intervened, "7e: failed to intervene between Step 0 unlock and Phase 2 testbin batch"
+r2 = subprocess.run([pionc, "cache", "pack-ci", "--max-mb", "100", "--json"], env=env, capture_output=True, text=True, check=True)
+d2 = json.loads(r2.stdout)
+assert d2["ok"] is True and d2["removed_files"] >= 1 and d2["failed_evictions"] == 0, d2
+assert not os.path.exists(up), f"7e: uctmp survived pack-ci after peer released lock: {d2}"
+PY
+echo "[PASS] global LRU budget + workspace test/cstub/dep --used-since warm-hit completeness + uctmp orphan sweep"
+
+echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since, killed-run adoption, global LRU + test/cstub warm-hit refresh) passed"

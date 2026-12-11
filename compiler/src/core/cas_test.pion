@@ -356,7 +356,7 @@ test "cas_evict_post_run_refreshes_lru_and_protects_peer_and_keep_keys" {
 }
 
 ///|
-test "cas_bin_subquota_evicts_large_binaries_before_reusable_obj_and_respects_pins" {
+test "cas_evict_budget_global_lru_tiebreak_and_pins" {
   assert_true(cas_is_bin_entry_key("nativebin:app_1"), "nativebin is bin")
   assert_true(cas_is_bin_entry_key("wasmbin:abcd"), "wasmbin is bin")
   assert_true(cas_is_bin_entry_key("testbin:tb_1"), "testbin is bin")
@@ -366,33 +366,103 @@ test "cas_bin_subquota_evicts_large_binaries_before_reusable_obj_and_respects_pi
   assert_true(!cas_is_bin_entry_key("obj_hash"), "obj hash is not bin")
   assert_true(!cas_is_bin_entry_key("usig:fp_h"), "usig is not bin")
   assert_true(!cas_is_bin_entry_key("testmeta:m.tsv"), "testmeta is not bin")
-  assert_eq(cas_bin_subquota_bytes(1000L), 300L)
-  assert_eq(cas_bin_subquota_bytes(0L), 0L)
 
-  // Total = 800 <= max_bytes (1000), but bin_total = 450 > bin_max (300, watermark 240).
-  // Even though obj_old (ts=1) is older than nativebin:b1 (ts=10), Pass 1 must trim
-  // unpinned binaries down to <= 240 while preserving obj_old AND pinned nativebin:b3!
-  let entries = cas_parse_index(
+  // 1. Under budget (total = 800 <= 1000) with bin_total = 450 (> 30%):
+  //    MUST evict 0 entries.
+  let under = cas_parse_index(
     "obj_old\t350\t1\nnativebin:b1\t150\t10\ntestbin:b2\t150\t20\nbenchbin:b3\t150\t30\n",
   )
-  let res = cas_evict_post_run(entries, 100L, 1000L, [], ["benchbin:b3"])
-  assert_eq(res.evicted.length(), 2)
-  assert_eq(res.evicted[0], "nativebin:b1")
-  assert_eq(res.evicted[1], "testbin:b2")
-  assert_eq(res.kept.length(), 2)
-  assert_eq(res.kept[0].key, "obj_old")
-  assert_eq(res.kept[1].key, "benchbin:b3")
+  let res_under = cas_evict_post_run(under, 100L, 1000L, [], [])
+  assert_eq(res_under.evicted.length(), 0)
+  assert_eq(res_under.kept.length(), 4)
 
-  // Two-pass eviction: total = 1250 > max_bytes (1000), bin_total = 450 > 300.
-  // Evicting wasmbin:w1 (250) drops bin_total to 200 <= 240 AND total to 1000 <= 1000,
-  // so Pass 2 does NOT touch reusable obj1/obj2!
-  let entries2 = cas_parse_index(
-    "obj1\t400\t5\nobj2\t400\t6\nwasmbin:w1\t250\t20\nnativebin:n1\t200\t30\n",
+  // 2. Over budget (total = 1200 > 1000, watermark = 800) with old dead `.o`
+  //    (ts=10, ts=20) and hot current-run `testbin:` (ts=100):
+  //    Global LRU MUST evict old `.o` first and preserve the hot `testbin:`.
+  let mixed = cas_parse_index(
+    "obj_dead1\t250\t10\nobj_dead2\t250\t20\ntestbin:hot1\t350\t100\ntestbin:hot2\t350\t100\n",
   )
-  let res2 = cas_evict_post_run(entries2, 200L, 1000L, [], ["nativebin:n1"])
-  assert_eq(res2.evicted.length(), 1)
-  assert_eq(res2.evicted[0], "wasmbin:w1")
-  assert_eq(res2.kept.length(), 3)
+  let res_mixed = cas_evict_post_run(mixed, 100L, 1000L, ["testbin:hot1", "testbin:hot2"], [])
+  assert_eq(res_mixed.evicted.length(), 2)
+  assert_eq(res_mixed.evicted[0], "obj_dead1")
+  assert_eq(res_mixed.evicted[1], "obj_dead2")
+  assert_eq(res_mixed.kept.length(), 2)
+  assert_eq(res_mixed.kept[0].key, "testbin:hot1")
+  assert_eq(res_mixed.kept[1].key, "testbin:hot2")
+
+  // 3. Over budget (total = 1200 > 1000, watermark = 800) with same-timestamp
+  //    entries (all ts=50): tie-breaker MUST evict final-linked binaries
+  //    (`testbin:`, `wasmbin:`) before reusable `.o` / `testbin:*.o` / `testmeta:`.
+  let tied = cas_parse_index(
+    "aaa_obj\t300\t50\ntestbin:t1.o\t200\t50\ntestmeta:m1.tsv\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 1000L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_eq(res_tied.kept.length(), 3)
+  assert_eq(res_tied.kept[0].key, "aaa_obj")
+  assert_eq(res_tied.kept[1].key, "testbin:t1.o")
+  assert_eq(res_tied.kept[2].key, "testmeta:m1.tsv")
+
+  // 4. Protected / pinned keys are NEVER evicted even when oldest or binary.
+  let pinned = cas_parse_index(
+    "obj_oldest_pin\t400\t1\nnativebin:pin_bin\t400\t2\nobj_unpinned\t400\t3\n",
+  )
+  let res_pin = cas_evict_post_run(pinned, 100L, 1000L, [], ["obj_oldest_pin", "nativebin:pin_bin"])
+  assert_eq(res_pin.evicted.length(), 1)
+  assert_eq(res_pin.evicted[0], "obj_unpinned")
+  assert_eq(res_pin.kept.length(), 2)
+}
+
+///|
+test "cas_evict_watermark_overflow_and_retry_to_watermark" {
+  // Exact 80% watermark without Int64 overflow near Int64::MAX.
+  assert_eq(cas_evict_watermark_bytes(0L), 0L)
+  assert_eq(cas_evict_watermark_bytes(-10L), 0L)
+  assert_eq(cas_evict_watermark_bytes(4L), 3L)
+  assert_eq(cas_evict_watermark_bytes(102400L), 81920L)
+  assert_eq(
+    cas_evict_watermark_bytes(9223372036854775807L),
+    7378697629483820645L,
+  )
+
+  // Exact double-word byte total near/above Int64::MAX must neither wrap nor
+  // truncate:
+  // (a) 2 x 5e18 = 10e18 > budget 6e18 (watermark 4.8e18): evicting 1 leaves
+  //     5e18 > 4.8e18, so BOTH must be evicted.
+  let huge_6e18 : Array[CasEntry] = [
+    CasEntry::{ key: "huge_old", bytes: 5000000000000000000L, last_access_ms: 10L },
+    CasEntry::{ key: "huge_new", bytes: 5000000000000000000L, last_access_ms: 20L },
+  ]
+  let res_6e18 = cas_evict_post_run(huge_6e18, 100L, 6000000000000000000L, [], [])
+  assert_eq(res_6e18.evicted.length(), 2)
+  assert_eq(res_6e18.evicted[0], "huge_old")
+  assert_eq(res_6e18.evicted[1], "huge_new")
+  assert_eq(res_6e18.kept.length(), 0)
+
+  // (b) 2 x 5e18 = 10e18 > budget Int64::MAX (9223372036854775807L, watermark
+  //     7378697629483820645L): must trigger eviction and evict 1 (leaving 5e18).
+  let huge_max : Array[CasEntry] = [
+    CasEntry::{ key: "huge_old", bytes: 5000000000000000000L, last_access_ms: 10L },
+    CasEntry::{ key: "huge_new", bytes: 5000000000000000000L, last_access_ms: 20L },
+  ]
+  let res_max = cas_evict_post_run(huge_max, 100L, 9223372036854775807L, [], [])
+  assert_eq(res_max.evicted.length(), 1)
+  assert_eq(res_max.evicted[0], "huge_old")
+  assert_eq(res_max.kept.length(), 1)
+  assert_eq(res_max.kept[0].key, "huge_new")
+
+  // Failed-eviction retry: budget 100 KiB (watermark 80 KiB = 81920 B).
+  // After round 0 failed on `stuck_10k` (10 KiB) and removed a 25 KiB entry,
+  // 85 KiB remains (`stuck_10k` + `rem_75k`, between 80 KiB and 100 KiB).
+  // `cas_evict_retry_to_watermark` must continue evicting `rem_75k` down to <= 80 KiB.
+  let after_r0 = cas_parse_index("stuck_10k\t10240\t100\nrem_75k\t76800\t300\n")
+  let res_retry = cas_evict_retry_to_watermark(after_r0, 102400L, ["stuck_10k"])
+  assert_eq(res_retry.evicted.length(), 1)
+  assert_eq(res_retry.evicted[0], "rem_75k")
+  assert_eq(res_retry.kept.length(), 1)
+  assert_eq(res_retry.kept[0].key, "stuck_10k")
 }
 
 ///|
