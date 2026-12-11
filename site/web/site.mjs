@@ -1,41 +1,7 @@
-// Every number below is a measured result from the public benchmark suite
-// (AFK-surf/pion main@6948ac1, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
-const RACE = {
-  '50k': [
-    ['Go', 'go build (warm stdlib)', 264.0],
-    ['Pion', 'pionc build --release', 355.5],
-    ['C', 'clang -O2, make -j18', 884.6],
-    ['Rust', 'cargo build --release', 899.9],
-    ['MoonBit', 'moon build --release', 12372.1],
-    ['Zig', 'zig -OReleaseFast', 15069.3],
-  ],
-  '50k-incr': [
-    ['Pion', 'pionc build --release', 74.6],
-    ['Go', 'go build', 169.3],
-    ['C', 'clang -O2, make -j18', 219.7],
-    ['Rust', 'cargo build --release', 556.9],
-    ['MoonBit', 'moon build --release', 12217.7],
-    ['Zig', 'zig -OReleaseFast', 15591.6],
-  ],
-};
-const RACE_SCOPE = {
-  '50k': ['50,000 LOC, 50 packages (cold)', '50,000 行，50 个包（冷编译）'],
-  '50k-incr': ['50,000 LOC, 1-line core body edit', '50,000 行，修改 core 函数体 1 行'],
-};
-// Median ms, V2 real workloads (1 warmup + 5 runs). Order: C, MoonBit, Zig, Rust, Go, Pion.
-const EXEC_LANGS = ['C', 'MoonBit', 'Zig', 'Rust', 'Go', 'Pion'];
-const EXEC = [
-  ['bytecode_vm', '', [51.79, 56.42, 45.67, 49.52, 42.02, 41.51]],
-  ['mt_log_pipeline', ['4 threads', '4 线程'], [39.68, null, 40.63, 40.66, 25.85, 32.73]],
-  ['mt_log_pipeline', ['1 thread', '单线程'], [47.38, 72.10, 46.69, 47.34, 35.54, 46.21]],
-  ['json_query', '11.6 MB', [47.05, 68.59, 46.94, 41.56, 50.01, 50.52]],
-];
-// Agent-in-the-loop evaluation: [language, classes caught before running (of 12), machine-applicable edits, median check --json ms].
-const AGENT = [['Pion', 12, 12, 10.6], ['Rust', 10, 4, 126.0], ['MoonBit', 10, 0, 75.8], ['Go', 8, 0, 228.6]];
-
+// The measured numbers live in the page (the build-data block, the five-checkout build table and
+// benchmarks/agent_eval/results.json) and are written into it at build time (site/src); the sections
+// that replay them load their own scripts (at-work.mjs, sections.mjs) when they come near.
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
-const fmtMs = (v) => (v < 1000 ? `${v.toFixed(1)} ms` : `${Math.round(v).toLocaleString('en-US')} ms`);
-const fmtX = (v, base) => { const r = v / base; return Math.abs(r - 1) < 0.005 ? '1×' : (r < 1 ? `${r.toFixed(2)}×` : (r >= 10 ? `${Math.round(r)}×` : `${r.toFixed(1)}×`)); };
 
 export async function initSite({ sculpture, brandKey }) {
   const root = document.documentElement;
@@ -59,6 +25,14 @@ export async function initSite({ sculpture, brandKey }) {
       el.textContent = lang === 'zh' ? el.dataset.zh : el.dataset.en;
     });
     document.querySelectorAll('[data-lang-btn]').forEach((b) => b.classList.toggle('is-on', b.dataset.langBtn === lang));
+    document.querySelectorAll('[data-title-en][data-title-zh]').forEach((el) => {
+      el.title = lang === 'zh' ? el.dataset.titleZh : el.dataset.titleEn;
+    });
+    // Screenshots with an English and a Chinese interface follow the page language.
+    document.querySelectorAll('img[data-en-src][data-zh-src]').forEach((img) => {
+      const want = lang === 'zh' ? img.dataset.zhSrc : img.dataset.enSrc;
+      if (img.getAttribute('src') !== want) img.src = want;
+    });
     try { localStorage.setItem('pi_lang', lang); } catch {}
     langHooks.forEach((fn) => fn());
   };
@@ -169,11 +143,20 @@ export async function initSite({ sculpture, brandKey }) {
   copyStatus.className = 'sr-only';
   copyStatus.setAttribute('role', 'status');
   document.body.appendChild(copyStatus);
-  document.querySelectorAll('[data-copy]').forEach((btn) => {
+  // [data-copy-say] copies the paragraph shown in the current language, as plain text.
+  const sayText = (box) => {
+    const p = box.querySelector(`.say-text[lang="${lang === 'zh' ? 'zh-CN' : 'en'}"]`);
+    return p ? p.textContent.replace(/\s+/g, ' ').trim() : '';
+  };
+  document.querySelectorAll('[data-copy], [data-copy-say]').forEach((btn) => {
     let timer = 0;
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (ev) => {
+      // A link inside the block is followed, not copied.
+      if (ev.target.closest('a')) return;
+      // A drag-select inside a multi-line block is the reader copying part of it by hand.
+      if (btn.classList.contains('is-multi') && !ev.target.closest('.copy-tag') && String(window.getSelection() || '').length) return;
       // Only say "Copied" when something reached the clipboard.
-      if (!(await copyText(btn.dataset.copy))) return;
+      if (!(await copyText(btn.hasAttribute('data-copy-say') ? sayText(btn) : btn.dataset.copy))) return;
       btn.classList.add('is-copied');
       copyStatus.textContent = lang === 'zh' ? '已复制' : 'Copied';
       clearTimeout(timer);
@@ -218,131 +201,28 @@ export async function initSite({ sculpture, brandKey }) {
   // The first placement is a fact, not an event: arm the slide only after it has been painted.
   requestAnimationFrame(() => requestAnimationFrame(() => segs.forEach((seg) => seg.el.classList.add('is-armed'))));
 
-  const onceVisible = (el, fn, threshold = 0.35) => {
-    if (!el) return;
-    if (isSnap || !('IntersectionObserver' in window)) { fn(); return; }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); fn(); } }, { threshold });
-    io.observe(el);
-  };
-  const whileVisible = (el, onChange) => {
-    if (!el || !('IntersectionObserver' in window)) { onChange(true); return; }
-    new IntersectionObserver((es) => onChange(es[es.length - 1].isIntersecting), { threshold: 0.2 }).observe(el);
-  };
-
-  // ── Pion 01: compiler race, true linear scale, real wall times
-  const raceRoot = document.getElementById('compiler-race');
-  if (raceRoot) {
-    const body = raceRoot.querySelector('.race-body');
-    const clockEl = raceRoot.querySelector('[data-race-clock]');
-    const scopeEl = raceRoot.querySelector('[data-race-scope]');
-    const tabs = raceRoot.querySelectorAll('[data-race-mode]');
-    let key = '50k';
-    let raf = 0;
-    const syncScope = () => {
-      if (!scopeEl) return;
-      const pair = RACE_SCOPE[key] || RACE_SCOPE['50k'];
-      scopeEl.dataset.en = pair[0];
-      scopeEl.dataset.zh = pair[1];
-      scopeEl.textContent = lang === 'zh' ? pair[1] : pair[0];
-    };
-    langHooks.push(syncScope);
-    const niceStep = (max) => { const raw = max / 4.2; const p = 10 ** Math.floor(Math.log10(raw)); const m = raw / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; };
-    const build = () => {
-      syncScope();
-      const rows = RACE[key];
-      const pionRow = rows.find((r) => r[0] === 'Pion') || rows[0];
-      const base = pionRow[2];
-      const max = rows[rows.length - 1][2];
-      const step = niceStep(max);
-      let ticks = '';
-      for (let v = 0; v <= max; v += step) {
-        ticks += `<i class="race-tick" style="left:${(v / max * 100).toFixed(2)}%"><span>${max >= 10000 ? `${v / 1000} s` : `${v} ms`}</span></i>`;
-      }
-      body.innerHTML = rows.map(([n, tool, v]) => `<div class="lane${n === 'Pion' ? ' is-pion' : ''}">
-          <span class="lane-name"><strong>${n}</strong>${tool ? `<em>${tool}</em>` : ''}</span>
-          <div class="lane-track"><div class="lane-fill"></div></div>
-          <span class="lane-val mono num"><span class="lane-ms">${fmtMs(v)}</span><span class="lane-x">${fmtX(v, base)}</span></span>
-        </div>`).join('') +
-        `<div class="race-axis"></div><div class="race-overlay">${ticks}<i class="race-mark" style="left:${(base / max * 100).toFixed(2)}%"><span>${fmtMs(base)}</span></i></div>`;
-      return { rows, base, max };
-    };
-    const paint = (state, sim, final) => {
-      const lanes = body.querySelectorAll('.lane');
-      state.rows.forEach(([, , v], i) => {
-        const done = sim >= v;
-        lanes[i].querySelector('.lane-fill').style.width = `${(Math.min(sim, v) / state.max * 100).toFixed(2)}%`;
-        lanes[i].classList.toggle('is-done', done);
-        lanes[i].querySelector('.lane-ms').textContent = done ? fmtMs(v) : fmtMs(sim);
-      });
-      body.querySelector('.race-mark').classList.toggle('is-on', sim >= state.base);
-      if (clockEl) {
-        clockEl.textContent = final || sim <= 0 ? '' : `t = ${Math.round(sim).toLocaleString('en-US')} ms`;
-        clockEl.classList.toggle('is-live', !final && sim > 0);
-      }
-    };
-    const run = (animate) => {
-      cancelAnimationFrame(raf);
-      const state = build();
-      if (!animate || isSnap) { paint(state, state.max, true); return; }
-      // Slow-motion opening so the sub-second finishes are visible, then real fast-forward. The clock always shows true simulated ms.
-      const msA = Math.min(state.max, state.base * 4.6);
-      const tA = 1500, tB = 1900;
-      const t0 = performance.now();
-      const tick = (now) => {
-        const t = now - t0;
-        let sim;
-        if (t <= tA) sim = (t / tA) * msA;
-        else { const u = clamp01((t - tA) / tB); sim = msA + (state.max - msA) * (u * u * (3 - 2 * u)); }
-        paint(state, sim, false);
-        if (t < tA + tB) raf = requestAnimationFrame(tick); else paint(state, state.max, true);
-      };
-      raf = requestAnimationFrame(tick);
-    };
-    tabs.forEach((b) => b.addEventListener('click', () => {
-      key = b.dataset.raceMode;
-      tabs.forEach((x) => x.classList.toggle('is-on', x === b));
-      run(true);
-    }));
-    const replay = raceRoot.querySelector('[data-race-run]');
-    if (replay) replay.addEventListener('click', () => run(true));
-    run(false);
-    if (!isSnap) { const pionRow = RACE[key].find((r) => r[0] === 'Pion') || RACE[key][0]; paint({ rows: RACE[key], base: pionRow[2], max: RACE[key][RACE[key].length - 1][2] }, 0, false); onceVisible(raceRoot, () => run(true), 0.3); }
+  // ── Compile speed and binary size: written into the page in their end state; the script replays the
+  // terminal sessions in the page's language as each section comes near.
+  const csCards = ['ba', 'cs-race', 'cs-size', 'rt-line'].map((id) => document.getElementById(id)).filter(Boolean);
+  if (csCards.length) {
+    const loadSections = () => import('./sections.mjs').then((m) => m.initSections({ getLang: () => lang, langHooks, still: isSnap || reducedMotion }));
+    if (isSnap || !('IntersectionObserver' in window)) loadSections();
+    else {
+      const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); loadSections(); } }, { rootMargin: '200px 0px' });
+      csCards.forEach((c) => io.observe(c));
+    }
   }
 
-  // ── Pion 04: execution dot plot (every language, every workload, including the ones Pion loses)
-  const dp = document.getElementById('exec-plot');
-  if (dp) {
-    const lo = 22, hi = 74;
-    const x = (v) => `${((v - lo) / (hi - lo) * 100).toFixed(2)}%`;
-    dp.innerHTML = EXEC.map(([name, sub, vals]) => {
-      const pion = vals[5];
-      let bi = 0;
-      vals.forEach((v, i) => { if (v != null && v < vals[bi]) bi = i; });
-      const dots = vals.map((v, i) => (v == null ? '' : `<i class="dp-dot${i === 5 ? ' is-pion' : ''}" style="--x:${x(v)};--i:${i}" title="${EXEC_LANGS[i]} ${v.toFixed(2)} ms"></i>`)).join('');
-      const bestText = `${EXEC_LANGS[bi]} ${vals[bi].toFixed(2)}`;
-      const pionText = `Pion ${pion.toFixed(2)}`;
-      const best = bi === 5 ? '' : `<span class="dp-tag is-best" style="--x:${x(vals[bi])};--n:${bestText.length}">${bestText}</span>`;
-      const note = Array.isArray(sub) ? `<small data-en="${sub[0]}" data-zh="${sub[1]}">${lang === 'zh' ? sub[1] : sub[0]}</small>` : (sub ? `<small>${sub}</small>` : '');
-      return `<div class="dp-row"><div class="dp-name mono">${name}${note}</div>
-        <div class="dp-axis">${dots}<span class="dp-tag is-pion" style="--x:${x(pion)};--n:${pionText.length}">${pionText}</span>${best}</div></div>`;
-    }).join('') + `<div class="dp-scale"><span></span><div class="dp-scale-in">${[25, 35, 45, 55, 65].map((v) => `<span style="--x:${x(v)}">${v}</span>`).join('')}</div></div>`;
-  }
-
-  // ── Pion 05: agent matrix (12 error classes per language)
-  const mx = document.getElementById('agent-matrix');
-  if (mx) {
-    mx.innerHTML = AGENT.map(([n, caught, fix, ms]) => {
-      let cells = '';
-      for (let i = 0; i < 12; i++) cells += `<i class="mx-cell${i < fix ? ' is-fix' : (i < caught ? ' is-caught' : '')}" style="--i:${i}"></i>`;
-      return `<div class="mx-row${n === 'Pion' ? ' is-pion' : ''}"><span>${n}</span><div class="mx-cells">${cells}</div><span class="mx-ms mono num">${ms.toFixed(1)} ms</span></div>`;
-    }).join('');
-  }
-
-  // ── Marquees & decorative loops: pause completely whenever offscreen (0% idle CPU/GPU)
-  if (!isSnap) {
-    document.querySelectorAll('.cas-svg, .frames-strip').forEach((el) => {
-      whileVisible(el, (v) => el.classList.toggle('is-live', v));
-    });
+  // ── At work: the generator wrote Pion's end state into the page; the scene script loads as the section
+  // comes near, redraws the window in the page's language and plays it (the end state at once when motion is reduced).
+  const awWin = document.getElementById('aw');
+  if (awWin) {
+    const loadAtWork = () => import('./at-work.mjs').then((m) => m.initAtWork({ getLang: () => lang, langHooks, still: isSnap || reducedMotion }));
+    if (isSnap || !('IntersectionObserver' in window)) loadAtWork();
+    else {
+      const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); loadAtWork(); } }, { rootMargin: '200px 0px' });
+      io.observe(awWin);
+    }
   }
 
   // ── Scroll-triggered reveals
@@ -414,7 +294,7 @@ export async function initSite({ sculpture, brandKey }) {
     const ctrl = await mountSculptureBackdrop({
       canvas,
       sculpture,
-      wasmUrl: './assets/brand_rt.wasm',
+      wasmUrl: './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__',
       initialTheme: mountedLight ? 'daylight' : 'dark',
       onScrollFrame: () => updateScrollChoreo(),
       onReady: ({ firstFrameMs, sizeKB, wasmActive, mode }) => { window.__siteReady = { brandKey, firstFrameMs, sizeKB, wasmActive, mode }; },

@@ -1,0 +1,425 @@
+// Build-time renderers for the data-driven parts of the page: the fixed word (from
+// `pionc check --json` on samples/fix), the size and build tables read back from the template, the
+// agent evaluation results (benchmarks/agent_eval/results.json) and the showcase cards (from the
+// JSON block in web/index.html). The "at work" section itself is in agents.pion.
+
+import "json"
+
+// ── HTML helpers ────────────────────────────────────────────────────────────
+
+pub fn html_escape(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let rep = if c == 38 {
+      "&amp;"
+    } else if c == 60 {
+      "&lt;"
+    } else if c == 62 {
+      "&gt;"
+    } else if c == 34 {
+      "&quot;"
+    } else {
+      ""
+    }
+    if rep.length() > 0 {
+      sb.write_string(s.slice(run, i))
+      sb.write_string(rep)
+      run = i + 1
+    }
+    i += 1
+  }
+  sb.write_string(s.slice(run, n))
+  sb.to_string()
+}
+
+pub fn split_lines(src : String) -> Array[String] {
+  let lines = src.split("\n")
+  // A trailing newline ends the last line; it does not start another.
+  if lines.length() > 0 && lines[lines.length() - 1].length() == 0 && src.length() > 0 {
+    let _ = lines.pop()
+  }
+  lines
+}
+
+fn get_int(v : json::JsonValue, key : String) -> Int {
+  match json::obj_get(v, key) {
+    Some(json::JInt(n)) => n.to_int()
+    _ => 0
+  }
+}
+
+// ── The real fix: one misspelled word and the compiler's edit ────────────────
+
+// The word, its replacement and the error code, all from `pionc check --json` on samples/fix/broken.
+pub struct FixDemo {
+  pub prefix : String
+  pub bad : String
+  pub good : String
+  pub code : String
+  pub fixit : String
+}
+
+fn is_name_char(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46
+}
+
+pub fn fix_demo_of(check : json::JsonValue, broken : String) -> Result[FixDemo, String] {
+  let diag = match json::obj_get(check, "diagnostics") {
+    Some(json::JArr(ds)) => if ds.length() > 0 { ds[0] } else { return Err("check.json reports no diagnostic") }
+    _ => return Err("check.json has no diagnostics")
+  }
+  let edit = match json::obj_get(diag, "edits") {
+    Some(json::JArr(es)) => if es.length() == 1 { es[0] } else { return Err("check.json: the demo needs exactly one edit") }
+    _ => return Err("check.json: the diagnostic has no edits")
+  }
+  let line_no = get_int(edit, "line")
+  let col = get_int(edit, "col")
+  let end_col = get_int(edit, "end_col")
+  let lines = split_lines(broken)
+  if line_no < 1 || line_no > lines.length() || get_int(edit, "end_line") != line_no || col < 1 || end_col <= col {
+    return Err("check.json: the edit is not a span within one line of the sample")
+  }
+  let line = lines[line_no - 1]
+  if end_col - 1 > line.length() {
+    return Err("check.json: the edit runs past the end of its line")
+  }
+  let bad = line.slice(col - 1, end_col - 1)
+  // The name the word hangs off (`job.` in `job.retires`), for context.
+  let mut start = col - 1
+  while start > 0 && is_name_char(line.code_unit_at(start - 1)) {
+    start -= 1
+  }
+  let good = get_str(edit, "replacement")
+  if good.length() == 0 || bad == good {
+    return Err("check.json: the edit does not replace the word")
+  }
+  Ok(FixDemo::{ prefix: line.slice(start, col - 1), bad, good, code: get_str(diag, "code"), fixit: get_str(diag, "fixit") })
+}
+
+// ── The five-checkout build table ("Full data" in the template) ─────────────────
+
+pub struct CasRow {
+  pub name : String
+  pub mb : Double
+  pub ms : Double
+  pub x : String
+}
+
+fn text_after(s : String, key : String) -> String {
+  let at = s.index_of(key)
+  if at < 0 {
+    return ""
+  }
+  let rest = s.slice(at + key.length(), s.length())
+  let gt = rest.index_of(">")
+  if gt < 0 {
+    return ""
+  }
+  let body = rest.slice(gt + 1, rest.length())
+  let lt = body.index_of("<")
+  if lt < 0 { "" } else { body.slice(0, lt) }
+}
+
+fn leading_number(s : String) -> Option[Double] {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if (c >= 48 && c <= 57) || c == 46 {
+      sb.write_byte(c.to_byte())
+    } else if c != 44 {
+      break
+    }
+    i += 1
+  }
+  sb.to_string().to_double()
+}
+
+// The rows of the cas table: name, build output left in the checkouts (MB), time (ms), factor.
+pub fn cas_rows_in(template : String) -> Result[Array[CasRow], String] {
+  let rows : Array[CasRow] = []
+  let parts = template.split("<div class=\"cas-row")
+  let mut i = 1
+  while i < parts.length() {
+    let p = parts[i]
+    let name = text_after(p, "class=\"c-name\"")
+    let mb = match leading_number(text_after(p, "class=\"c-mb")) {
+      Some(v) => v
+      None => return Err("cas table: no size for " + name)
+    }
+    let ms = match leading_number(text_after(p, "class=\"c-time")) {
+      Some(v) => v
+      None => return Err("cas table: no time for " + name)
+    }
+    rows.push(CasRow::{ name, mb, ms, x: text_after(p, "class=\"c-x") })
+    i += 1
+  }
+  if rows.length() == 0 {
+    return Err("cas table: no rows")
+  }
+  Ok(rows)
+}
+
+// ── JSON fields, numbers and the error classes' plain names ─────────────────
+
+fn get_str(v : json::JsonValue, key : String) -> String {
+  match json::obj_get(v, key) {
+    Some(x) =>
+    match json::as_str(x) {
+      Some(s) => s
+      None => ""
+    }
+    None => ""
+  }
+}
+
+fn get_bool(v : json::JsonValue, key : String) -> Bool {
+  match json::obj_get(v, key) {
+    Some(x) =>
+    match json::as_bool(x) {
+      Some(b) => b
+      None => false
+    }
+    None => false
+  }
+}
+
+// One decimal, the way the page prints milliseconds.
+pub fn fmt_1dp(x : Double) -> String {
+  let tenths = (x * 10.0).round().to_int()
+  (tenths / 10).to_string() + "." + (tenths % 10).to_string()
+}
+
+// Short readable names of the 12 error classes (their full sentence is `title` in results.json).
+// A class without one fails the build (agents.pion), so a new probe gets a name before it is shown.
+fn class_names() -> Map[String, (String, String)] {
+  Map([
+    ("e01_type_mismatch", ("Returns the wrong type", "返回值类型不对")),
+    ("e02_wrong_arity", ("Too many or too few arguments", "调用少传或多传参数")),
+    ("e03_unknown_field", ("Misspelled field name", "字段名拼错")),
+    ("e04_non_exhaustive_match", ("A match misses a case", "match 漏了一个分支")),
+    ("e05_private_symbol", ("Calls another package's private function", "用了别的包的私有函数")),
+    ("e06_missing_trait_impl", ("Type lacks a required trait", "类型没实现需要的接口")),
+    ("e07_trait_sig_mismatch", ("Method signature doesn't match the trait", "实现的方法签名对不上")),
+    ("e08_data_race_send", ("Threads race on the same data", "多线程抢同一份数据")),
+    ("e09_unhandled_result", ("An error is silently ignored", "出错了却没处理")),
+    ("e10_missing_capability", ("Does IO without permission", "偷偷做了 IO")),
+    ("e11_missing_annotation", ("Function without a return type", "函数没写返回类型")),
+    ("e12_use_after_move_or_mut", ("Changes a value that can't change", "改了不可变的值")),
+  ])
+}
+
+// ── Showcase ────────────────────────────────────────────────────────────────
+
+pub struct ShowItem {
+  pub name : String
+  pub href : String
+  pub lead : Bool
+  pub en : String
+  pub zh : String
+  pub platforms_en : String
+  pub platforms_zh : String
+  pub alt : String
+  // Images keyed by variant: "src" (one image), "dark"/"light" or "en"/"zh".
+  pub shots : Array[(String, String)]
+  pub terminal : Array[String]
+}
+
+pub fn showcase_open_tag() -> String {
+  "<script type=\"application/json\" id=\"showcase-data\">"
+}
+
+// The JSON text of the showcase block and the template with the block removed.
+pub fn take_showcase_block(template : String) -> Result[(String, String), String] {
+  take_json_block(template, showcase_open_tag(), "showcase")
+}
+
+// Takes a build-time JSON block (`open` .. </script>) out of the template: (its text, the template without it).
+pub fn take_json_block(template : String, open : String, what : String) -> Result[(String, String), String] {
+  let a = template.index_of(open)
+  if a < 0 {
+    return Err("missing " + what + " data block")
+  }
+  let rest = template.slice(a + open.length(), template.length())
+  let b = rest.index_of("</script>")
+  if b < 0 {
+    return Err("unterminated " + what + " data block")
+  }
+  let body = rest.slice(0, b)
+  let mut end = a + open.length() + b + "</script>".length()
+  // Drop the line break after the block too.
+  if end < template.length() && template.code_unit_at(end) == 10 {
+    end += 1
+  }
+  let mut start = a
+  while start > 0 && template.code_unit_at(start - 1) == 32 {
+    start -= 1
+  }
+  Ok((body, template.slice(0, start) + template.slice(end, template.length())))
+}
+
+fn need_str(v : json::JsonValue, key : String, who : String) -> Result[String, String] {
+  let s = get_str(v, key)
+  if s.length() == 0 {
+    return Err("showcase item " + who + ": missing \"" + key + "\"")
+  }
+  Ok(s)
+}
+
+pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
+  let root = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err("showcase data is not JSON: " + e)
+  }
+  let items = match json::as_arr(root) {
+    Some(a) => a
+    None => return Err("showcase data must be an array")
+  }
+  let out : Array[ShowItem] = []
+  let mut idx = 0
+  for it in items {
+    idx += 1
+    let who = "#" + idx.to_string()
+    let name = need_str(it, "name", who)?
+    let href = need_str(it, "href", name)?
+    if !href.starts_with("https://") || href.contains("\"") || href.contains("<") || href.contains(" ") {
+      return Err("showcase item " + name + ": href must be an https:// URL")
+    }
+    let shots : Array[(String, String)] = []
+    match json::obj_get(it, "shot") {
+      Some(json::JObj(fs)) => {
+        for f in fs {
+          match json::as_str(f.value) {
+            Some(p) => {
+              if p.contains("/") || p.contains("\"") || !p.ends_with(".webp") {
+                return Err("showcase item " + name + ": image must be a .webp file name in web/assets")
+              }
+              shots.push((f.key, p))
+            }
+            None => return Err("showcase item " + name + ": shot." + f.key + " must be a string")
+          }
+        }
+      }
+      Some(_) => return Err("showcase item " + name + ": \"shot\" must be an object")
+      None => ()
+    }
+    let terminal : Array[String] = []
+    match json::obj_get(it, "terminal") {
+      Some(t) =>
+      match json::as_arr(t) {
+        Some(lines) => {
+          for l in lines {
+            match json::as_str(l) {
+              Some(s) => terminal.push(s)
+              None => return Err("showcase item " + name + ": terminal lines must be strings")
+            }
+          }
+        }
+        None => return Err("showcase item " + name + ": \"terminal\" must be an array")
+      }
+      None => ()
+    }
+    if (shots.length() == 0) == (terminal.length() == 0) {
+      return Err("showcase item " + name + ": needs exactly one of \"shot\" or \"terminal\"")
+    }
+    out.push(
+      ShowItem::{
+        name,
+        href,
+        lead: get_bool(it, "lead"),
+        en: need_str(it, "en", name)?,
+        zh: need_str(it, "zh", name)?,
+        platforms_en: need_str(it, "platforms_en", name)?,
+        platforms_zh: need_str(it, "platforms_zh", name)?,
+        alt: get_str(it, "alt"),
+        shots,
+        terminal,
+      },
+    )
+  }
+  if out.length() == 0 {
+    return Err("showcase data is empty")
+  }
+  Ok(out)
+}
+
+// Every image file the showcase needs, in order, without repeats.
+pub fn showcase_assets(items : Array[ShowItem]) -> Array[String] {
+  let out : Array[String] = []
+  for it in items {
+    for shot in it.shots {
+      let (_, p) = shot
+      if !out.contains(p) {
+        out.push(p)
+      }
+    }
+  }
+  out
+}
+
+fn shot_of(it : ShowItem, key : String) -> String {
+  for shot in it.shots {
+    let (k, p) = shot
+    if k == key {
+      return p
+    }
+  }
+  ""
+}
+
+fn img_html(it : ShowItem) -> String {
+  let w = if it.lead { "1600" } else { "1200" }
+  let h = if it.lead { "1000" } else { "750" }
+  let tail = " alt=\"" + html_escape(it.alt) + "\" loading=\"lazy\" decoding=\"async\" width=\"" + w + "\" height=\"" + h + "\">"
+  let dark = shot_of(it, "dark")
+  let en = shot_of(it, "en")
+  if dark.length() > 0 {
+    // The page sets `src` for the current theme, so only one of the pair is fetched; without script
+    // the dark one is shown instead.
+    "<img data-dark-src=\"./assets/" + dark + "\" data-light-src=\"./assets/" + shot_of(it, "light") + "\"" + tail + "<noscript><img src=\"./assets/" + dark + "\"" + tail + "</noscript>"
+  } else if en.length() > 0 {
+    "<img src=\"./assets/" + en + "\" data-en-src=\"./assets/" + en + "\" data-zh-src=\"./assets/" + shot_of(it, "zh") + "\"" + tail
+  } else {
+    "<img src=\"./assets/" + shot_of(it, "src") + "\"" + tail
+  }
+}
+
+pub fn render_showcase(items : Array[ShowItem]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  for it in items {
+    i += 1
+    let cls = if it.lead { "panel sc-card is-lead reveal" } else { "panel sc-card reveal" }
+    sb.write_string("<a class=\"" + cls + "\" style=\"--d:" + (if i > 3 { 3 } else { i }).to_string() + "\" href=\"" + it.href + "\" target=\"_blank\" rel=\"noopener\">\n")
+    sb.write_string("<div class=\"sc-shot\">")
+    if it.terminal.length() > 0 {
+      sb.write_string("<pre class=\"sc-term mono\" aria-label=\"" + html_escape(it.alt) + "\">")
+      let mut j = 0
+      for line in it.terminal {
+        if j > 0 {
+          sb.write_string("\n")
+        }
+        if line.starts_with("$ ") {
+          sb.write_string("<span class=\"sc-cmd\">" + html_escape(line) + "</span>")
+        } else {
+          sb.write_string(html_escape(line))
+        }
+        j += 1
+      }
+      sb.write_string("</pre>")
+    } else {
+      sb.write_string(img_html(it))
+    }
+    sb.write_string("</div>\n")
+    sb.write_string("<div class=\"sc-meta\"><div><h3>" + html_escape(it.name) + "</h3>")
+    sb.write_string("<p data-en=\"" + html_escape(it.en) + "\" data-zh=\"" + html_escape(it.zh) + "\">" + html_escape(it.en) + "</p>")
+    sb.write_string("<span class=\"sc-plat\" data-en=\"" + html_escape(it.platforms_en) + "\" data-zh=\"" + html_escape(it.platforms_zh) + "\">" + html_escape(it.platforms_en) + "</span></div>")
+    sb.write_string("<span class=\"built-arrow\" aria-hidden=\"true\"><svg viewBox=\"0 0 16 16\"><path d=\"M3.75 12.25l7.5-7.5M5.75 4.75h5.5v5.5\"/></svg></span></div>\n")
+    sb.write_string("</a>\n")
+  }
+  sb.to_string()
+}

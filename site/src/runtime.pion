@@ -1,0 +1,200 @@
+// "Runtime", kept to one glance: seven classic programs as dots on one axis against C, the startup
+// time, no GC. Everything comes from benchmarks/results/classic.linux-x86_64.json, fastest round
+// (`min_ms`): on a shared host other tenants only add time. A program's speed is C's min_ms over
+// Pion's (above 1: Pion is faster). web/sections.mjs only drops the dots in; the end state is here.
+
+import "json"
+
+// The seven classics in the page's order: (benchmark, English, Chinese).
+pub fn classic_names() -> Array[(String, String, String)] {
+  [
+    ("nbody", "n-body simulation", "n 体模拟"),
+    ("binarytrees", "binary trees", "二叉树"),
+    ("spectralnorm", "spectral norm", "谱范数"),
+    ("fannkuchredux", "fannkuch-redux", "fannkuch-redux"),
+    ("mandelbrot_1t", "Mandelbrot, 1 thread", "Mandelbrot，单线程"),
+    ("mandelbrot_4t", "Mandelbrot, 4 threads", "Mandelbrot，4 线程"),
+    ("hashmap_str", "string hash map", "字符串哈希表"),
+  ]
+}
+
+pub struct Classic {
+  pub bench : String
+  pub en : String
+  pub zh : String
+  // C's min_ms over Pion's, to two decimals.
+  pub speed : Double
+}
+
+pub struct RuntimeData {
+  pub classics : Array[Classic]
+  pub startup_pion : Double
+  pub startup_c : Double
+  pub cpu : String
+  pub os : String
+  pub warmup : Int
+  pub timed : Int
+}
+
+fn round2(x : Double) -> Double {
+  (x * 100.0).round() / 100.0
+}
+
+fn min_ms(rows : Array[json::JsonValue], bench : String, lang : String) -> Result[Double, String] {
+  for r in rows {
+    if get_str(r, "bench") == bench && get_str(r, "lang") == lang {
+      match json::obj_get(r, "min_ms") {
+        Some(json::JFloat(d)) => return Ok(d)
+        Some(json::JInt(n)) => return Ok(n.to_double())
+        _ => ()
+      }
+    }
+  }
+  Err("benchmarks/results/classic.linux-x86_64.json: no min_ms for " + bench + " in " + lang)
+}
+
+fn int_of(v : json::JsonValue, key : String) -> Int {
+  match json::obj_get(v, key) {
+    Some(json::JInt(n)) => n.to_int()
+    _ => 0
+  }
+}
+
+pub fn runtime_data_of(text : String) -> Result[RuntimeData, String] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return Err("benchmarks/results/classic.linux-x86_64.json is not JSON: " + e)
+  }
+  let rows = match json::obj_get(v, "execution") {
+    Some(json::JArr(a)) => a
+    _ => return Err("benchmarks/results/classic.linux-x86_64.json: execution is not a list")
+  }
+  let classics : Array[Classic] = []
+  for n in classic_names() {
+    let (bench, en, zh) = n
+    let c = min_ms(rows, bench, "c")?
+    let p = min_ms(rows, bench, "pion")?
+    let speed = round2(c / p)
+    // "In C's class" holds only while every program is within 0.5× to 1.5× of C's speed.
+    if speed < 0.5 || speed > 1.5 {
+      return Err("runtime: " + bench + " runs at " + fmt_2dp(speed) + "× C's speed, outside 0.5× to 1.5×: the title no longer holds")
+    }
+    classics.push(Classic::{ bench, en, zh, speed })
+  }
+  let host = match json::obj_get(v, "host") {
+    Some(h) => h
+    None => json::JObj([])
+  }
+  let method = match json::obj_get(v, "method") {
+    Some(m) => m
+    None => json::JObj([])
+  }
+  Ok(RuntimeData::{
+    classics,
+    startup_pion: min_ms(rows, "hello_startup", "pion")?,
+    startup_c: min_ms(rows, "hello_startup", "c")?,
+    cpu: get_str(host, "cpu"),
+    os: get_str(host, "os"),
+    warmup: int_of(method, "warmup_rounds"),
+    timed: int_of(method, "timed_rounds"),
+  })
+}
+
+// Where a speed sits on the axis: 0.5× at the left end, 1.5× at the right, C in the middle.
+fn axis_pct(v : Double) -> String {
+  let x = if v < 0.5 { 0.0 } else if v > 1.5 { 100.0 } else { (v - 0.5) * 100.0 }
+  fmt_2dp(x) + "%"
+}
+
+// Lanes for dots too close to tell apart on a narrow axis: walking up the speeds, a dot takes the
+// first of the rail (0), above it (1) or below it (2) that holds no dot within `sep` axis points.
+fn dot_lanes(speeds : Array[Double], sep : Double) -> Array[Int] {
+  let lanes : Array[Int] = []
+  for _ in speeds {
+    lanes.push(0)
+  }
+  let mut placed : Array[Int] = []
+  for _ in speeds {
+    // the slowest dot not yet placed
+    let mut at = -1
+    let mut i = 0
+    while i < speeds.length() {
+      if !placed.contains(i) && (at < 0 || speeds[i] < speeds[at]) {
+        at = i
+      }
+      i = i + 1
+    }
+    let mut lane = 0
+    let mut found = false
+    while !found && lane < 3 {
+      let mut free = true
+      for j in placed {
+        if lanes[j] == lane && (speeds[at] - speeds[j]).abs() * 100.0 < sep {
+          free = false
+        }
+      }
+      if free {
+        found = true
+      } else {
+        lane = lane + 1
+      }
+    }
+    lanes[at] = if found { lane } else { 0 }
+    placed.push(at)
+  }
+  lanes
+}
+
+// An end label: centred on its dot and kept inside the axis. The box spans twice the distance from
+// the dot to the nearer end, so its centre is the dot; a label wider than the box starts at that end
+// (`safe center`). The script marks a label it finds off its dot so a leader ties it back.
+fn end_label(cls : String, c : Classic) -> String {
+  let x = axis_pct(c.speed)
+  let side = if c.speed <= 1.0 { "l" } else { "r" }
+  "<span class=\"rt-endlab " + cls + "\" data-for=\"" + c.bench + "\" data-side=\"" + side + "\" style=\"--x:" + x + "\"><span class=\"rt-lab\">" + both(c.en, c.zh) + " <b>" + fmt_2dp(c.speed) + "×</b></span></span>"
+}
+
+fn both(en : String, zh : String) -> String {
+  "<span data-en=\"" + html_escape(en) + "\" data-zh=\"" + html_escape(zh) + "\">" + html_escape(en) + "</span>"
+}
+
+pub fn render_runtime(d : RuntimeData) -> String {
+  let mut lo = d.classics[0]
+  let mut hi = d.classics[0]
+  for c in d.classics {
+    if c.speed < lo.speed {
+      lo = c
+    }
+    if c.speed > hi.speed {
+      hi = c
+    }
+  }
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"rt-line\" id=\"rt-line\"><div class=\"rt-axis\"><i class=\"rail\"></i><i class=\"ctick\"></i><span class=\"cl\">C</span><span class=\"end l\" data-en=\"slower\" data-zh=\"更慢\">slower</span><span class=\"end r\" data-en=\"faster\" data-zh=\"更快\">faster</span>")
+  let speeds : Array[Double] = []
+  for c in d.classics {
+    speeds.push(c.speed)
+  }
+  let lanes = dot_lanes(speeds, 3.5)
+  let mut k = 0
+  for c in d.classics {
+    let v = fmt_2dp(c.speed) + "×"
+    let lane = lanes[k]
+    k = k + 1
+    sb.write_string("<button type=\"button\" class=\"rt-dot\" style=\"left:" + axis_pct(c.speed) + "\" data-rt=\"" + c.bench + "\" data-speed=\"" + fmt_2dp(c.speed) + "\" aria-label=\"" + html_escape(c.en) + " " + v + "\" data-aria-en=\"" + html_escape(c.en) + " " + v + "\" data-aria-zh=\"" + html_escape(c.zh) + " " + v + "\" data-lane=\"" + lane.to_string() + "\"><span class=\"tip\">" + both(c.en, c.zh) + " <b>" + v + "</b></span></button>")
+  }
+  sb.write_string(end_label("is-lo", lo))
+  sb.write_string(end_label("is-hi", hi) + "</div>")
+  sb.write_string("<p class=\"rt-sentence\" data-en=\"Seven classic programs: between " + fmt_2dp(lo.speed) + "× and " + fmt_2dp(hi.speed) + "× C’s speed.\" data-zh=\"七道经典题：是 C 的 " + fmt_2dp(lo.speed) + " 到 " + fmt_2dp(hi.speed) + " 倍快。\">Seven classic programs: between " + fmt_2dp(lo.speed) + "× and " + fmt_2dp(hi.speed) + "× C’s speed.</p></div>")
+  let cap_en = "hello world, start to exit (C: " + fmt_2dp(d.startup_c) + " ms)"
+  let cap_zh = "从启动到退出，C 是 " + fmt_2dp(d.startup_c) + " ms"
+  sb.write_string("<div class=\"rt-facts\"><div class=\"fact\"><strong class=\"num\" data-rt-start>" + fmt_2dp(d.startup_pion) + " ms</strong>" + both(cap_en, cap_zh) + "</div>")
+  sb.write_string("<div class=\"fact\"><strong data-en=\"No GC\" data-zh=\"没有 GC\">No GC</strong>" + both("memory is freed the moment it is no longer used", "内存在不用的那一刻就释放") + "</div></div>")
+  sb.write_string("<a class=\"rt-full\" href=\"https://github.com/AFK-surf/pion/blob/main/benchmarks/README.md#in-short\" target=\"_blank\" rel=\"noopener\" data-en=\"Full results, including where Pion is slower ↗\" data-zh=\"完整结果，包括我们慢的地方 ↗\">Full results, including where Pion is slower ↗</a>")
+  // One line: the machine and how it was measured (the full report has the rest).
+  let os = d.os.split(" ")[0]
+  let foot_en = d.cpu + ", " + os + "; fastest of " + d.timed.to_string() + " rounds."
+  let foot_zh = d.cpu + "，" + os + "；取 " + d.timed.to_string() + " 轮中最快一轮。"
+  sb.write_string("<p class=\"cs-foot\" data-en=\"" + html_escape(foot_en) + "\" data-zh=\"" + html_escape(foot_zh) + "\">" + html_escape(foot_en) + "</p>")
+  sb.to_string()
+}

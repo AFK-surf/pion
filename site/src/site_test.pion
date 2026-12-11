@@ -4,7 +4,7 @@ test "parse_site_args_defaults" {
   debug_assert(out_dir == "site_dist", "default out_dir")
   debug_assert(wasm_path == "out/brand_rt.wasm", "default wasm_path")
   debug_assert(web_rt_path == "out/pion_wasm_rt_web.mjs", "derived default web_rt_path")
-  debug_assert(invar_url == "https://github.com/AFK-surf/invar", "default invar_url")
+  debug_assert(invar_url == "https://invar.style", "default invar_url")
   debug_assert(src_dir == "site", "default src_dir")
   debug_assert(!shell_only, "default shell_only")
 }
@@ -83,13 +83,273 @@ test "render_headers_and_redirects" {
   debug_assert(h.contains("Content-Type: application/wasm"), "wasm content type")
   debug_assert(!h.contains("/assets/*.wasm"), "avoid overlapping wasm rule that duplicates Content-Type on Cloudflare")
   debug_assert(h.contains("/assets/*.woff2"), "font cache rule")
+  debug_assert(!h.contains("/index.html"), "/index.html is redirected to /, so a rule for it never applies")
+  debug_assert(h.contains("\n/\n  Cache-Control: no-cache\n"), "the page itself revalidates")
   let r = render_redirects()
   debug_assert(r.contains("/index.html / 301"), "index redirect")
 }
 
 test "site_manifest_lists_expected_counts" {
   let web = site_web_files()
-  debug_assert(web.length() == 3, "expected 3 core web files")
+  debug_assert(web.length() == 6, "expected 6 core web files")
   let assets = site_asset_files()
-  debug_assert(assets.length() == 9, "expected 9 pion site assets")
+  debug_assert(assets.length() == 5, "expected 5 fixed site assets (showcase images come from the showcase data)")
+}
+
+test "find_placeholder_spots_leftovers" {
+  debug_assert(find_placeholder("<p>__NEW_PART__</p>") == "__NEW_PART__", "placeholder found")
+  debug_assert(find_placeholder("a __init__ b_c __ __x") == "", "ordinary underscores are not placeholders")
+}
+
+test "brand_rt_version_tracks_both_files" {
+  let a = brand_rt_version("wasm".to_bytes(), "rt".to_bytes())
+  debug_assert(a.length() == 8, "8 hex digits")
+  debug_assert(a == brand_rt_version("wasm".to_bytes(), "rt".to_bytes()), "deterministic")
+  debug_assert(a != brand_rt_version("wasm!".to_bytes(), "rt".to_bytes()), "wasm change moves the version")
+  debug_assert(a != brand_rt_version("wasm".to_bytes(), "rt!".to_bytes()), "runtime change moves the version")
+  debug_assert(brand_rt_version("".to_bytes(), "".to_bytes()) == "811c9dc5", "FNV-1a offset basis")
+  match render_site_mjs("u = './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__'", a) {
+    Ok(s) => debug_assert(s == "u = './assets/brand_rt.wasm?v=" + a + "'", "filled")
+    Err(e) => debug_assert(false, e)
+  }
+  match render_site_mjs("u = './assets/brand_rt.wasm'", a) {
+    Ok(_) => debug_assert(false, "must insist on the placeholder")
+    Err(e) => debug_assert(e.contains("__BRAND_RT_VERSION__"), "placeholder error")
+  }
+}
+
+fn fake_results() -> String {
+  let cell = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":true,\"latency\":{\"median_ms\":9.71}}"
+  let miss = "{\"applicable\":true,\"caught_compile_time\":false,\"machine_applicable_fix\":false}"
+  let row = "{\"title\":\"T\",\"pion\":" + cell + ",\"rust\":" + miss + ",\"moonbit\":" + cell + ",\"go\":{\"applicable\":false}}"
+  let sum = "{\"median_check_ms\":12.25}"
+  "{\"dim2_diagnostics\":{\"errors\":{\"e01_alpha_beta\":" + row + "}},\"summary\":{\"dim2\":{\"pion\":" + sum + ",\"rust\":" + sum + ",\"moonbit\":" + sum + ",\"go\":{\"median_check_ms\":3}}}}"
+}
+
+fn fake_fix() -> FixDemo {
+  FixDemo::{ prefix: "job.", bad: "retires", good: "retries", code: "E_TYPE_MISMATCH", fixit: "" }
+}
+
+// Twelve classes: class 1 is fixed by Pion and missed by Rust, the rest are caught everywhere without a fix.
+fn twelve_results() -> String {
+  let fixed = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":true,\"latency\":{\"median_ms\":9.71}}"
+  let offered = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":false,\"latency\":{\"median_ms\":13.5}}"
+  let nofix = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":false,\"latency\":{\"median_ms\":120.0}}"
+  let miss = "{\"applicable\":true,\"caught_compile_time\":false,\"machine_applicable_fix\":false}"
+  let na = "{\"applicable\":false}"
+  let ids = ["e01_type_mismatch", "e02_wrong_arity", "e03_unknown_field", "e04_non_exhaustive_match", "e05_private_symbol", "e06_missing_trait_impl", "e07_trait_sig_mismatch", "e08_data_race_send", "e09_unhandled_result", "e10_missing_capability", "e11_missing_annotation", "e12_use_after_move_or_mut"]
+  let parts : Array[String] = []
+  let mut i = 0
+  for id in ids {
+    let pion = if i == 9 { offered } else { fixed }
+    let rust = if i == 0 { miss } else { nofix }
+    parts.push("\"" + id + "\":{\"title\":\"T\",\"pion\":" + pion + ",\"rust\":" + rust + ",\"go\":" + nofix + ",\"moonbit\":" + na + "}")
+    i += 1
+  }
+  let sum = "{\"median_check_ms\":10.6}"
+  "{\"generated_at_utc\":\"2026-12-09\",\"environment\":{\"repo_commit\":\"abc\"},\"dim2_diagnostics\":{\"check_commands\":{},\"errors\":{" + parts.join(",") + "}},\"summary\":{\"dim2\":{\"pion\":" + sum + ",\"rust\":" + sum + ",\"go\":" + sum + ",\"moonbit\":" + sum + "}}}"
+}
+
+fn three_builds() -> Array[CasRow] {
+  [
+    CasRow::{ name: "Pion", mb: 0.0, ms: 827.0, x: "1×" },
+    CasRow::{ name: "Rust", mb: 18.34, ms: 4734.0, x: "5.7×" },
+    CasRow::{ name: "Go", mb: 0.0, ms: 1537.0, x: "1.9×" },
+  ]
+}
+
+test "at_work_reads_results_and_build_table" {
+  match json::parse(twelve_results()) {
+    Ok(v) => {
+      match aw_data_of(v, three_builds(), fake_fix()) {
+        Ok(d) => {
+          debug_assert(d.classes.length() == 12 && d.classes[0].en == "Returns the wrong type", "plain names")
+          debug_assert(aw_outcome_of(d, 1, "pion") == "fixed" && aw_outcome_of(d, 10, "pion") == "offered", "Pion outcomes")
+          debug_assert(aw_outcome_of(d, 1, "rust") == "missed" && aw_outcome_of(d, 2, "rust") == "nofix", "Rust outcomes")
+          debug_assert(aw_outcome_of(d, 1, "moonbit") == "inexpressible", "cannot be written")
+          debug_assert(d.classes[0].ms[0] == 9.71, "check time from latency.median_ms")
+          let js = aw_data_json(d)
+          debug_assert(js.contains("\"build\":{\"pion\":{\"mb\":0") && js.contains("\"rust\":{\"mb\":18.34,\"ms\":4734"), "build table in the data: " + js)
+          debug_assert(js.contains("\"fix\":{\"prefix\":\"job.\",\"bad\":\"retires\",\"good\":\"retries\""), "the real fix")
+          // Each class once, 3+3+2+2+2; the checks list ends with what the tests let through.
+          let agents = aw_plan(d, "rust")
+          let rows = aw_check_rows(d, agents, "rust")
+          debug_assert(rows.length() == 12 && rows[11].cls == 1 && rows[11].outcome == "missed", "Rust misses class 1, listed last")
+          let mut k = 1
+          while k < 11 {
+            debug_assert(rows[k - 1].at <= rows[k].at, "caught rows by time")
+            k += 1
+          }
+          let win = render_aw_window(d)
+          debug_assert(win.contains("12</span> / 12</b>") && win.contains("5 ready to merge"), "Pion end state")
+          debug_assert(win.contains("data-aw-class=\"e10_missing_capability\" data-aw-result=\"offered\"") && win.contains("<span class=\"ra\"><span class=\"c-ok2\">fix offered</span><span style=\"opacity:0\"></span></span><span class=\"rb\"><span class=\"c-ok2\">13.5 ms</span>"), "an offered fix, its time in its own column")
+          debug_assert(win.contains("<span class=\"tok\">job.retires</span>") && win.contains("<span class=\"tok\">job.retries</span>"), "the real fix in the diff")
+          debug_assert(!win.contains("·"), "no middle dot")
+          let cmp = render_aw_compare(d)
+          debug_assert(cmp.contains("data-aw-bar=\"caught\" data-lang=\"Rust\" data-value=\"11\" data-fixes=\"0\""), "Rust: 11 caught, none fixed: " + cmp)
+          debug_assert(cmp.contains("data-aw-bar=\"built\" data-lang=\"Rust\" data-value=\"4734\"") && cmp.contains("4,734 ms"), "build time")
+          debug_assert(cmp.contains("data-aw-bar=\"left\" data-lang=\"Rust\" data-value=\"18.34\"") && cmp.contains("18.3 MB"), "left in the worktrees")
+        }
+        Err(e) => debug_assert(false, e)
+      }
+      match aw_data_of(v, [CasRow::{ name: "Pion", mb: 0.0, ms: 827.0, x: "1×" }], fake_fix()) {
+        Ok(_) => debug_assert(false, "must insist on every compiler's build row")
+        Err(e) => debug_assert(e.contains("no rust row"), e)
+      }
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match json::parse(fake_results()) {
+    Ok(v) =>
+    match aw_data_of(v, three_builds(), fake_fix()) {
+      Ok(_) => debug_assert(false, "must insist on twelve classes")
+      Err(e) => debug_assert(e.contains("exactly 12"), e)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(group_digits(4734) == "4,734" && group_digits(827) == "827" && group_digits(61403) == "61,403", "thousands")
+}
+
+fn fake_template() -> String {
+  "<title>__TAGLINE_EN__</title><h1 data-zh=\"__TAGLINE_ZH__\"></h1><a href=\"__SIBLING_URL__\" data-w=\"__HAS_WASM__\"></a><div>__TOOLS__</div><div>__RUNTIME__</div><div>__COMPILE__</div><div>__SIZE__</div><b>__COLD_MS__ __INCR_MS__ __HELLO_KB__</b><div class=\"cas-row is-pion\"><span class=\"c-name\">Pion</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">827 ms</span><span class=\"c-x\">1×</span></div><div class=\"cas-row\"><span class=\"c-name\">MoonBit</span><span class=\"c-mb\">101.40 MB</span><span class=\"c-time\">61,403 ms</span><span class=\"c-x\">74×</span></div><div class=\"cas-row\"><span class=\"c-name\">Rust</span><span class=\"c-mb\">18.34 MB</span><span class=\"c-time\">4,734 ms</span><span class=\"c-x\">5.7×</span></div><div class=\"cas-row\"><span class=\"c-name\">Go</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">1,537 ms</span><span class=\"c-x\">1.9×</span></div><div>__AGENT_RUNTIME__</div><p>__PACKAGE_COUNT__ packages</p><div>__SHOWCASE__</div><div>__CI__</div>\n    <script type=\"application/json\" id=\"build-data\">{\"race\":{\"50k-incr\":[[\"Pion\",\"pionc\",74.6],[\"Go\",\"go\",169.3],[\"Rust\",\"cargo\",556.9]],\"50k\":[[\"Go\",\"go\",264.0],[\"Pion\",\"pionc\",355.5],[\"Rust\",\"cargo\",1899.9]]},\"hello_bytes\":51320}</script>\n    <script type=\"application/json\" id=\"showcase-data\">[{\"name\":\"Demo App\",\"href\":\"https://example.org/app\",\"lead\":true,\"en\":\"Does things.\",\"zh\":\"做事情。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"Demo\",\"shot\":{\"dark\":\"d.webp\",\"light\":\"l.webp\"}},{\"name\":\"Tool\",\"href\":\"https://example.org/tool\",\"en\":\"A CLI.\",\"zh\":\"命令行。\",\"platforms_en\":\"Linux\",\"platforms_zh\":\"Linux\",\"terminal\":[\"$ tool --help\",\"usage: <x>\"]}]</script>\n<p>end</p>"
+}
+
+fn fake_inputs() -> PageInputs {
+  PageInputs::{
+    fix_broken: "a\n  x.colour = 1\n",
+    fix_check: "{\"ok\":false,\"diagnostics\":[{\"line\":2,\"code\":\"E_X\",\"fixit\":\"did you mean `color`?\",\"edits\":[{\"line\":2,\"col\":5,\"end_line\":2,\"end_col\":11,\"replacement\":\"color\"}]}]}",
+    results: twelve_results(),
+    packages: "{\"commit\":\"abc\",\"catalog\":{\"package_count\":3,\"packages\":[{\"name\":\"fts\",\"category\":\"query-lang\",\"subdir\":\"packages/fts\"},{\"name\":\"texmath\",\"category\":\"markup-docs\",\"subdir\":\"packages/texmath\"},{\"name\":\"argp\",\"category\":\"core-utils\",\"subdir\":\"packages/argp\"}]}}",
+    sizes: "{\"binary_sizes\":[{\"lang\":\"go\",\"bench\":\"a\",\"stripped_bytes\":2380696},{\"lang\":\"go\",\"bench\":\"b\",\"stripped_bytes\":2380952},{\"lang\":\"go\",\"bench\":\"c\",\"stripped_bytes\":2397496},{\"lang\":\"rust\",\"bench\":\"a\",\"stripped_bytes\":377736},{\"lang\":\"rust\",\"bench\":\"b\",\"stripped_bytes\":376408},{\"lang\":\"rust\",\"bench\":\"c\",\"stripped_bytes\":413704},{\"lang\":\"pion\",\"bench\":\"a\",\"stripped_bytes\":68968},{\"lang\":\"pion\",\"bench\":\"b\",\"stripped_bytes\":84904},{\"lang\":\"pion\",\"bench\":\"c\",\"stripped_bytes\":70120},{\"lang\":\"c\",\"bench\":\"a\",\"stripped_bytes\":34376},{\"lang\":\"c\",\"bench\":\"b\",\"stripped_bytes\":34200},{\"lang\":\"c\",\"bench\":\"c\",\"stripped_bytes\":35000}]}",
+    classic: "{\"host\":{\"cpu\":\"Test CPU\",\"os\":\"Linux\"},\"method\":{\"warmup_rounds\":1,\"timed_rounds\":15},\"execution\":[{\"bench\":\"nbody\",\"lang\":\"c\",\"min_ms\":429.66},{\"bench\":\"nbody\",\"lang\":\"pion\",\"min_ms\":613.8},{\"bench\":\"binarytrees\",\"lang\":\"c\",\"min_ms\":100.0},{\"bench\":\"binarytrees\",\"lang\":\"pion\",\"min_ms\":97.1},{\"bench\":\"spectralnorm\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"spectralnorm\",\"lang\":\"pion\",\"min_ms\":11.5},{\"bench\":\"fannkuchredux\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"fannkuchredux\",\"lang\":\"pion\",\"min_ms\":13.2},{\"bench\":\"mandelbrot_1t\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"mandelbrot_1t\",\"lang\":\"pion\",\"min_ms\":11.2},{\"bench\":\"mandelbrot_4t\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"mandelbrot_4t\",\"lang\":\"pion\",\"min_ms\":10.9},{\"bench\":\"hashmap_str\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"hashmap_str\",\"lang\":\"pion\",\"min_ms\":11.1},{\"bench\":\"hello_startup\",\"lang\":\"c\",\"min_ms\":0.72},{\"bench\":\"hello_startup\",\"lang\":\"pion\",\"min_ms\":0.75}]}",
+    search_quic: "quic  0.2.0  web-net  QUIC\nmasque 0.2.0 web-net x\n2 packages (registry r)\n",
+    add_quic: "added `quic` (registry r @ abc)\n",
+    ci_loop: fake_ci_loop("parse 20,000 versions, sort them, print them; 40 times"),
+  }
+}
+
+fn fake_ci_loop(first_run : String) -> String {
+  let pairs = [
+    "{\"id\":\"semver\",\"package\":\"semver\",\"pion\":{\"build_only_cold\":{\"median_s\":0.1398},\"build_bytes_cold\":416217},\"other\":{\"build_only_cold\":{\"median_s\":13.0099},\"build_bytes_cold\":309912347}}",
+    "{\"id\":\"glob\",\"package\":\"glob\",\"pion\":{\"build_only_cold\":{\"median_s\":0.1966},\"build_bytes_cold\":584271},\"other\":{\"build_only_cold\":{\"median_s\":5.9701},\"build_bytes_cold\":143350725}}",
+    "{\"id\":\"csv\",\"package\":\"csv\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2512},\"build_bytes_cold\":661739},\"other\":{\"build_only_cold\":{\"median_s\":8.1838},\"build_bytes_cold\":451344110}}",
+    "{\"id\":\"toml_rs\",\"package\":\"toml\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2696},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":15.7544},\"build_bytes_cold\":802731703}}",
+    "{\"id\":\"url\",\"package\":\"url\",\"pion\":{\"build_only_cold\":{\"median_s\":0.3925},\"build_bytes_cold\":1878063},\"other\":{\"build_only_cold\":{\"median_s\":10.5518},\"build_bytes_cold\":257169395}}",
+    "{\"id\":\"markdown\",\"package\":\"markdown\",\"pion\":{\"build_only_cold\":{\"median_s\":0.6540},\"build_bytes_cold\":3320246},\"other\":{\"build_only_cold\":{\"median_s\":7.1647},\"build_bytes_cold\":401136670}}",
+    "{\"id\":\"unicode_segment\",\"package\":\"unicode_segment\",\"pion\":{\"build_only_cold\":{\"median_s\":0.7662},\"build_bytes_cold\":1802639},\"other\":{\"build_only_cold\":{\"median_s\":15.3146},\"build_bytes_cold\":401164474}}",
+  ]
+  "{\"totals\":{\"rust_7\":{\"libraries\":[\"semver\",\"url\",\"toml_rs\",\"markdown\",\"unicode_segment\",\"csv\",\"glob\"],\"build_only_cold\":{\"pion\":2.6699,\"cargo\":75.9493},\"build_bytes\":{\"pion\":10077223,\"cargo\":2766809424}}},\"per_library\":{\"pairs\":[" + pairs.join(",") + "]},\"run_like_for_like\":{\"pairs\":[{\"id\":\"toml\",\"like_for_like\":false,\"runs\":[]},{\"id\":\"semver\",\"like_for_like\":true,\"runs\":[{\"name\":\"" + first_run + "\",\"rust_over_pion\":0.55},{\"name\":\"match 2,000 requirements against 500 versions; 25 times\",\"rust_over_pion\":0.43},{\"name\":\"parse, match and print 20,000 requirements of 32 comparators; 4 times\",\"rust_over_pion\":1.03},{\"name\":\"reject 100,000 invalid inputs with both parsers; 10 times\",\"rust_over_pion\":2.5}]}]}}"
+}
+
+test "ci_section_from_the_loop" {
+  match ci_data_of(fake_ci_loop("parse 20,000 versions, sort them, print them; 40 times")) {
+    Ok(d) => {
+      debug_assert(d.libs.length() == 7 && d.libs[0].name == "semver" && d.libs[3].name == "toml" && d.libs[6].name == "unicode_segment", "7 Rust libraries in display order")
+      let html = render_ci(d)
+      debug_assert(html.contains("28× faster builds.") && html.contains("275× less on disk.") && html.contains(">28.4×<") && html.contains(">275×<"), "title rounded, factors from the file")
+      debug_assert(html.contains(">2.67 s<") && html.contains(">75.9 s<") && html.contains(">10.1 MB<") && html.contains(">2.8 GB<"), "decimal units")
+      debug_assert(html.contains("1.8× slower") && html.contains("2.3× slower") && html.contains(">Even<") && html.contains("2.5× faster"), "run time against Rust")
+      debug_assert(html.contains("id=\"ci-stage\"") && !html.contains("ci-win") && !html.contains("ci-dots"), "editorial monochrome layout with no fake window chrome")
+      debug_assert(html.contains("data-lib=\"semver\" data-ps=\"0.1398\" data-rs=\"13.0099\"") && html.contains(">0.14 s<") && html.contains(">13.0 s<"), "per-library paired row for semver")
+      debug_assert(html.contains("data-lib=\"toml\" data-ps=\"0.2696\" data-rs=\"15.7544\"") && html.contains("data-lib=\"unicode_segment\" data-ps=\"0.7662\" data-rs=\"15.3146\""), "per-library paired rows for toml & unicode_segment")
+      debug_assert(html.contains("Seven open-source libraries built from scratch on the same machine, empty cache."), "subtitle from loop data")
+      debug_assert(!html.contains("·"), "no middot in CI HTML")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match ci_data_of(fake_ci_loop("parse versions")) {
+    Ok(_) => debug_assert(false, "a renamed run must fail")
+    Err(e) => debug_assert(e.contains("the page names"), e)
+  }
+}
+
+test "render_page_fills_every_part" {
+  match render_page(fake_template(), "https://example.org/sib", true, fake_inputs()) {
+    Ok((html, assets)) => {
+      debug_assert(!html.contains("showcase-data"), "data block removed")
+      debug_assert(html.contains("<title>" + hero_tagline().0 + "</title><h1 data-zh=\"" + hero_tagline().1 + "\">"), "the hero's line, both languages")
+      debug_assert(html.ends_with("</div>\n<p>end</p>"), "block and its line removed: " + html)
+      debug_assert(html.contains("<b>355.5 74.6 50.1</b>") && html.contains("218.7 KB") && html.contains("6.83 MB"), "hero and section numbers from the build data")
+      debug_assert(!html.contains("id=\"build-data\"") && html.contains("<script type=\"application/json\" id=\"cs-data\">"), "build data taken out, passed on to the page script")
+      debug_assert(html.contains("From scratch: second of three, behind Go."), "the cold-build sentence, counted")
+      debug_assert(html.contains("data-race=\"50k Rust\" data-ms=\"1899.9\"") && html.contains("<i class=\"cut\" style=\"opacity:1\"></i></div><span class=\"vl\">1.9 s</span>"), "a cold build past 1 s is cut and shows its real time")
+      debug_assert(html.contains("<b data-claim=\"size-x-rust\">5.2×</b>") && html.contains("<b data-claim=\"size-x-go\">32.0×</b>"), "size factors from the bytes")
+      debug_assert(html.contains("C is the only one smaller, at 101.1 KB."), "who is smaller")
+      debug_assert(html.contains("Seven classic programs: between 0.70× and 1.03× C’s speed."), "the range sentence, counted")
+      debug_assert(html.contains("<span data-en=\"2 found\" data-zh=\"找到 2 个\">2 found</span>"), "search count from the snapshot")
+      debug_assert(html.contains("<span class=\"ob\">pionc check</span><span class=\"rs\"><span class=\"is-num\" data-en=\"10.6 ms\""), "check time from the measured median")
+      debug_assert(html.contains("data-for=\"nbody\"") && html.contains("data-for=\"binarytrees\""), "the two ends named")
+      debug_assert(html.contains("<strong class=\"num\" data-rt-start>0.75 ms</strong>") && html.contains("(C: 0.72 ms)"), "startup")
+      debug_assert(html.contains("<p>3 packages</p>"), "the package count from the catalog")
+      debug_assert(html.contains("<div class=\"aw-win\" id=\"aw\">") && html.contains("<script type=\"application/json\" id=\"aw-data\">"), "the at-work window and its facts")
+      debug_assert(html.contains("<span class=\"tok\">x.colour</span>") && html.contains("<span class=\"tok\">x.color</span>"), "the fixed word from the sample's check")
+      debug_assert(html.contains("data-aw-bar=\"built\" data-lang=\"Go\" data-value=\"1537\""), "comparison values from the build table")
+      debug_assert(html.contains("sc-card is-lead") && html.contains("data-dark-src=\"./assets/d.webp\""), "lead card with themed image")
+      debug_assert(html.contains("<span class=\"sc-cmd\">$ tool --help</span>\nusage: &lt;x&gt;"), "terminal card escaped")
+      debug_assert(assets.length() == 2 && assets[0] == "d.webp" && assets[1] == "l.webp", "showcase images listed")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  let no_block = fake_template().replace("id=\"showcase-data\"", "id=\"other\"")
+  match render_page(no_block, "https://example.org/sib", true, fake_inputs()) {
+    Ok(_) => debug_assert(false, "must require the showcase block")
+    Err(e) => debug_assert(e.contains("showcase"), e)
+  }
+  let left = fake_template() + "__LATER_PART__"
+  match render_page(left, "https://example.org/sib", true, fake_inputs()) {
+    Ok(_) => debug_assert(false, "must reject a placeholder nobody fills")
+    Err(e) => debug_assert(e.contains("__LATER_PART__"), e)
+  }
+}
+
+test "showcase_items_are_validated" {
+  let base = "{\"name\":\"A\",\"href\":\"https://example.org\",\"en\":\"e\",\"zh\":\"z\",\"platforms_en\":\"p\",\"platforms_zh\":\"p\""
+  match parse_showcase("[" + base + "}]") {
+    Ok(_) => debug_assert(false, "needs a shot or a terminal")
+    Err(e) => debug_assert(e.contains("exactly one"), e)
+  }
+  match parse_showcase("[" + base + ",\"shot\":{\"src\":\"../x.webp\"}}]") {
+    Ok(_) => debug_assert(false, "image must be a file name")
+    Err(e) => debug_assert(e.contains(".webp file name"), e)
+  }
+  match parse_showcase("[" + base.replace("https://example.org", "javascript:alert(1)") + ",\"shot\":{\"src\":\"x.webp\"}}]") {
+    Ok(_) => debug_assert(false, "href must be https")
+    Err(e) => debug_assert(e.contains("https://"), e)
+  }
+  match parse_showcase("[" + base + ",\"shot\":{\"src\":\"x.webp\"}}]") {
+    Ok(items) => debug_assert(items.length() == 1 && !items[0].lead, "one plain item")
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "fix_demo_rejects_what_it_cannot_show" {
+  let check = fn(j : String) -> Result[FixDemo, String] {
+    match json::parse(j) {
+      Ok(v) => fix_demo_of(v, "line one\n")
+      Err(e) => Err(e)
+    }
+  }
+  match check("{\"diagnostics\":[]}") {
+    Ok(_) => debug_assert(false, "no diagnostic")
+    Err(e) => debug_assert(e.contains("no diagnostic"), e)
+  }
+  match check("{\"diagnostics\":[{\"edits\":[{\"line\":3,\"col\":1,\"end_line\":3,\"end_col\":2,\"replacement\":\"x\"}]}]}") {
+    Ok(_) => debug_assert(false, "edit outside the file")
+    Err(e) => debug_assert(e.contains("within one line"), e)
+  }
+  match check("{\"diagnostics\":[{\"edits\":[{\"line\":1,\"col\":6,\"end_line\":1,\"end_col\":9,\"replacement\":\"one\"}]}]}") {
+    Ok(_) => debug_assert(false, "an edit that changes nothing")
+    Err(e) => debug_assert(e.contains("does not replace"), e)
+  }
+}
+
+test "package_count_matches_the_catalog" {
+  match package_count_of("{\"catalog\":{\"package_count\":2,\"packages\":[{\"name\":\"a\"},{\"name\":\"b\"}]}}") {
+    Ok(n) => debug_assert(n == 2, n.to_string())
+    Err(e) => debug_assert(false, e)
+  }
+  match package_count_of("{\"catalog\":{\"package_count\":3,\"packages\":[{\"name\":\"a\"},{\"name\":\"b\"}]}}") {
+    Ok(_) => debug_assert(false, "a count the list does not have")
+    Err(e) => debug_assert(e.contains("package_count is 3"), e)
+  }
 }

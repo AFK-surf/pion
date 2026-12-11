@@ -1,0 +1,776 @@
+// "At work": five agents in one repository, replayed with Pion, Rust or Go. Everything the section
+// states comes from two places: benchmarks/agent_eval/results.json (what each compiler says about the
+// 12 kinds of mistake, and how long that check took) and the five-checkout build table on the page
+// (how long all five builds took, and what they left in the checkouts).
+//
+// The generator writes three things: the facts as JSON for the page script (web/at-work.mjs, which
+// plays the scene from web/at-work-scene.mjs), Pion's end state as plain markup (so the section reads
+// without script, and before the script has run), and the comparison under the window.
+// `aw_plan` is the scene's timeline (`plan` in at-work-scene.mjs), kept to what the end state needs:
+// which mistake each agent makes, in what order the checks list fills, what the transcript shows.
+
+import "json"
+
+// ── Facts ───────────────────────────────────────────────────────────────────
+
+// One kind of mistake, and what each compiler made of it.
+pub struct AwClass {
+  pub n : Int
+  pub key : String
+  pub title : String
+  pub en : String
+  pub zh : String
+  // Per language (aw_langs order): fixed, offered, nofix, missed or inexpressible.
+  pub outcomes : Array[String]
+  // The check's median time in ms, and the raw JSON value it came from (null when not measured).
+  pub ms : Array[Double]
+  pub ms_json : Array[json::JsonValue]
+  pub notes : Array[String]
+}
+
+pub struct AwBuild {
+  pub name : String
+  pub mb : Double
+  pub ms : Double
+}
+
+pub struct AwData {
+  pub classes : Array[AwClass]
+  // Per language (aw_langs order).
+  pub median_ms : Array[Double]
+  pub median_json : Array[json::JsonValue]
+  pub check_commands : json::JsonValue
+  pub builds : Array[AwBuild]
+  pub source : String
+  // The one compiler edit shown with real text: site/samples/fix, as `pionc check --json` reports it.
+  pub fix : FixDemo
+}
+
+pub fn aw_langs() -> Array[String] {
+  ["pion", "rust", "go", "moonbit"]
+}
+
+fn lang_index(lang : String) -> Int {
+  let ls = aw_langs()
+  let mut i = 0
+  while i < ls.length() {
+    if ls[i] == lang {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// fixed: a machine-applicable edit, and the check is clean after it; offered: an edit, then one
+// more step; nofix: caught before running, no edit; missed: not caught before running;
+// inexpressible: the mistake cannot be written in that language.
+pub fn aw_outcome(r : json::JsonValue) -> String {
+  if !get_bool(r, "applicable") {
+    "inexpressible"
+  } else if !get_bool(r, "caught_compile_time") {
+    "missed"
+  } else if get_bool(r, "machine_applicable_fix") {
+    if get_bool(r, "edit_recheck_clean") { "fixed" } else { "offered" }
+  } else {
+    "nofix"
+  }
+}
+
+pub fn aw_data_of(results : json::JsonValue, rows : Array[CasRow], fix : FixDemo) -> Result[AwData, String] {
+  let d2 = match json::obj_get(results, "dim2_diagnostics") {
+    Some(d) => d
+    None => return Err("results.json: missing dim2_diagnostics")
+  }
+  let errs = match json::obj_get(d2, "errors") {
+    Some(json::JObj(fields)) => fields
+    _ => return Err("results.json: dim2_diagnostics.errors is not an object")
+  }
+  if errs.length() != 12 {
+    return Err("results.json: the scene needs exactly 12 error classes, found " + errs.length().to_string())
+  }
+  let classes : Array[AwClass] = []
+  let mut n = 1
+  for e in errs {
+    let names = class_names()
+    let (en, zh) = match names.get(e.key) {
+      Some(p) => p
+      None => return Err("results.json: no plain name for " + e.key)
+    }
+    let outcomes : Array[String] = []
+    let ms : Array[Double] = []
+    let ms_json : Array[json::JsonValue] = []
+    let notes : Array[String] = []
+    for lang in aw_langs() {
+      let r = match json::obj_get(e.value, lang) {
+        Some(r) => r
+        None => return Err("results.json: " + e.key + " has no " + lang)
+      }
+      outcomes.push(aw_outcome(r))
+      let mj = match json::obj_get(r, "latency") {
+        Some(l) =>
+        match json::obj_get(l, "median_ms") {
+          Some(v) => v
+          None => json::JNull
+        }
+        None => json::JNull
+      }
+      ms_json.push(mj)
+      ms.push(match mj {
+        json::JFloat(d) => d
+        json::JInt(i) => i.to_double()
+        _ => -1.0
+      })
+      notes.push(get_str(r, "note"))
+    }
+    classes.push(AwClass::{ n, key: e.key, title: get_str(e.value, "title"), en, zh, outcomes, ms, ms_json, notes })
+    n += 1
+  }
+  let summary = match json::obj_get(results, "summary") {
+    Some(s) =>
+    match json::obj_get(s, "dim2") {
+      Some(d) => d
+      None => return Err("results.json: missing summary.dim2")
+    }
+    None => return Err("results.json: missing summary")
+  }
+  let median_ms : Array[Double] = []
+  let median_json : Array[json::JsonValue] = []
+  for lang in aw_langs() {
+    let v = match json::obj_get(summary, lang) {
+      Some(s) =>
+      match json::obj_get(s, "median_check_ms") {
+        Some(v) => v
+        None => return Err("results.json: summary.dim2." + lang + " has no median_check_ms")
+      }
+      None => return Err("results.json: summary.dim2 has no " + lang)
+    }
+    median_json.push(v)
+    median_ms.push(match v {
+      json::JFloat(d) => d
+      json::JInt(i) => i.to_double()
+      _ => 0.0
+    })
+  }
+  let check_commands = match json::obj_get(d2, "check_commands") {
+    Some(c) => c
+    None => json::JObj([])
+  }
+  let builds : Array[AwBuild] = []
+  for r in rows {
+    builds.push(AwBuild::{ name: ascii_lower(r.name), mb: r.mb, ms: r.ms })
+  }
+  for want in ["pion", "rust", "go"] {
+    match aw_build(builds, want) {
+      Some(_) => ()
+      None => return Err("five-checkout build table: no " + want + " row")
+    }
+  }
+  let env = match json::obj_get(results, "environment") {
+    Some(e) => get_str(e, "repo_commit")
+    None => ""
+  }
+  let source = "benchmarks/agent_eval/results.json @ " + env + " (" + get_str(results, "generated_at_utc") + ")"
+  Ok(AwData::{ classes, median_ms, median_json, check_commands, builds, source, fix })
+}
+
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    sb.write_byte((if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+pub fn aw_build(builds : Array[AwBuild], name : String) -> Option[AwBuild] {
+  for b in builds {
+    if b.name == name {
+      return Some(b)
+    }
+  }
+  None
+}
+
+pub fn aw_outcome_of(d : AwData, n : Int, lang : String) -> String {
+  d.classes[n - 1].outcomes[lang_index(lang)]
+}
+
+// The facts the page script reads (#aw-data), in the shape at-work-scene.mjs expects.
+pub fn aw_data_json(d : AwData) -> String {
+  let classes : Array[json::JsonValue] = []
+  for c in d.classes {
+    let by : Array[json::JsonField] = []
+    let mut i = 0
+    for lang in aw_langs() {
+      by.push(json::field(lang, json::JObj([
+        json::field("outcome", json::JStr(c.outcomes[i])),
+        json::field("check_ms", c.ms_json[i]),
+        json::field("note", json::JStr(c.notes[i])),
+      ])))
+      i += 1
+    }
+    classes.push(json::JObj([
+      json::field("n", json::JInt(c.n.to_int64())),
+      json::field("key", json::JStr(c.key)),
+      json::field("title", json::JStr(c.title)),
+      json::field("en", json::JStr(c.en)),
+      json::field("zh", json::JStr(c.zh)),
+      json::field("by", json::JObj(by)),
+    ]))
+  }
+  let median : Array[json::JsonField] = []
+  let mut i = 0
+  for lang in aw_langs() {
+    median.push(json::field(lang, d.median_json[i]))
+    i += 1
+  }
+  let build : Array[json::JsonField] = []
+  for b in d.builds {
+    build.push(json::field(b.name, json::JObj([json::field("mb", json::JFloat(b.mb)), json::field("ms", json::JFloat(b.ms))])))
+  }
+  let v = json::JObj([
+    json::field("sources", json::JObj([json::field("results", json::JStr(d.source)), json::field("build", json::JStr("site/web/index.html #cas"))])),
+    json::field("check_commands", d.check_commands),
+    json::field("median_check_ms", json::JObj(median)),
+    json::field("classes", json::JArr(classes)),
+    json::field("build", json::JObj(build)),
+    json::field("fix", json::JObj([
+      json::field("prefix", json::JStr(d.fix.prefix)),
+      json::field("bad", json::JStr(d.fix.bad)),
+      json::field("good", json::JStr(d.fix.good)),
+      json::field("code", json::JStr(d.fix.code)),
+    ])),
+  ])
+  // Inside <script>: no "<" may close it early.
+  json::stringify(v).replace("<", "\\u003c")
+}
+
+// ── The scene's timeline (at-work-scene.mjs `plan`, what the end state needs) ──
+
+pub struct AwTask {
+  pub en : String
+  pub zh : String
+  pub branch : String
+  pub stem : String
+  pub classes : Array[Int]
+}
+
+// Five agents, five tasks, the error classes each one makes; 3 + 3 + 2 + 2 + 2 = 12 (TASKS).
+pub fn aw_tasks() -> Array[AwTask] {
+  [
+    AwTask::{ en: "Add retry to uploads", zh: "给上传加重试", branch: "agent/retry-uploads", stem: "upload", classes: [1, 9, 3] },
+    AwTask::{ en: "Parse the config file", zh: "解析配置文件", branch: "agent/config-parser", stem: "config", classes: [2, 11, 4] },
+    AwTask::{ en: "Make thumbnails parallel", zh: "缩略图改成并行", branch: "agent/parallel-thumbs", stem: "thumbs", classes: [8, 12] },
+    AwTask::{ en: "Split the billing module", zh: "拆分计费模块", branch: "agent/split-billing", stem: "billing", classes: [5, 10] },
+    AwTask::{ en: "Add a cache to storage", zh: "给存储加一层缓存", branch: "agent/storage-cache", stem: "storage", classes: [6, 7] },
+  ]
+}
+
+pub fn aw_ext(mode : String) -> String {
+  if mode == "pion" { "pion" } else if mode == "rust" { "rs" } else { "go" }
+}
+
+pub fn aw_check_cmd(mode : String) -> String {
+  if mode == "pion" { "pionc check" } else if mode == "rust" { "cargo check" } else { "go build" }
+}
+
+pub struct AwStep {
+  pub kind : String
+  pub at : Double
+  pub dur : Double
+  // "agent" or "compiler" for edits.
+  pub by : String
+  pub file : String
+  // For checks: clean, caught or one-more-step.
+  pub result : String
+  pub cls : Int
+  pub ms : Double
+  pub fixes : Int
+  pub outcome : String
+  pub retries : Int
+  pub hides : Int
+}
+
+pub struct AwAgent {
+  pub task : AwTask
+  pub file : String
+  pub steps : Array[AwStep]
+  // Classes the compiler let through, in the order they are listed after the tests.
+  pub surfaces : Array[Int]
+}
+
+// PACE in at-work-scene.mjs (seconds of screen time).
+fn pace_start() -> Double { 0.3 }
+fn pace_stagger() -> Double { 0.09 }
+fn pace_edit() -> Double { 0.28 }
+fn pace_check() -> Double { 0.15 }
+fn pace_read() -> Double { 0.38 }
+fn pace_fix() -> Double { 0.2 }
+fn pace_recheck() -> Double { 0.15 }
+fn pace_gap() -> Double { 0.04 }
+
+fn round4(x : Double) -> Double {
+  (x * 10000.0).round() / 10000.0
+}
+
+fn step(kind : String, at : Double, dur : Double) -> AwStep {
+  AwStep::{ kind, at: round4(at), dur, by: "", file: "", result: "", cls: 0, ms: 0.0, fixes: 0, outcome: "", retries: 0, hides: 0 }
+}
+
+pub fn aw_plan(d : AwData, mode : String) -> Array[AwAgent] {
+  let li = lang_index(mode)
+  let agents : Array[AwAgent] = []
+  let mut a = 0
+  for task in aw_tasks() {
+    let mut t = pace_start() + a.to_double() * pace_stagger()
+    let steps : Array[AwStep] = []
+    let file = task.stem + "." + aw_ext(mode)
+    // Agents with two mistakes also write one change that checks clean first.
+    if task.classes.length() == 2 {
+      steps.push(AwStep::{ ..step("edit", t, pace_edit()), by: "agent", file })
+      t = t + pace_edit() + pace_gap()
+      steps.push(AwStep::{ ..step("check", t, pace_check()), result: "clean", ms: d.median_ms[li] })
+      t = t + pace_check() + pace_gap()
+    }
+    let surfaces : Array[Int] = []
+    for n in task.classes {
+      let c = d.classes[n - 1]
+      let o = c.outcomes[li]
+      let ms = if c.ms[li] >= 0.0 { c.ms[li] } else { d.median_ms[li] }
+      steps.push(AwStep::{ ..step("edit", t, pace_edit()), by: "agent", file })
+      t = t + pace_edit() + pace_gap()
+      if o == "missed" {
+        steps.push(AwStep::{ ..step("check", t, pace_check()), result: "clean", ms, hides: n })
+        t = t + pace_check() + pace_gap()
+        surfaces.push(n)
+        continue
+      }
+      steps.push(AwStep::{ ..step("check", t, pace_check() + pace_read()), result: "caught", cls: n, ms })
+      t = t + pace_check() + pace_read() + pace_gap()
+      if o == "fixed" || o == "offered" {
+        steps.push(AwStep::{ ..step("edit", t, pace_fix()), by: "compiler", file, fixes: n, outcome: o })
+        t = t + pace_fix() + pace_gap()
+        if o == "fixed" {
+          steps.push(AwStep::{ ..step("check", t, pace_recheck()), result: "clean", ms })
+          t = t + pace_recheck() + pace_gap()
+        } else {
+          steps.push(AwStep::{ ..step("check", t, pace_recheck()), result: "one-more-step", cls: n, ms })
+          t = t + pace_recheck() + pace_gap()
+          steps.push(AwStep::{ ..step("edit", t, pace_edit()), by: "agent", file })
+          t = t + pace_edit() + pace_gap()
+          steps.push(AwStep::{ ..step("check", t, pace_recheck()), result: "clean", ms })
+          t = t + pace_recheck() + pace_gap()
+        }
+      } else if o == "nofix" {
+        steps.push(AwStep::{ ..step("edit", t, pace_edit()), by: "agent", file, retries: n })
+        t = t + pace_edit() + pace_gap()
+        steps.push(AwStep::{ ..step("check", t, pace_recheck()), result: "clean", ms })
+        t = t + pace_recheck() + pace_gap()
+      }
+    }
+    agents.push(AwAgent::{ task, file, steps, surfaces })
+    a += 1
+  }
+  agents
+}
+
+// One line of the checks list: which agent, which mistake, and the result it ends on.
+pub struct AwCheckRow {
+  pub agent : Int
+  pub cls : Int
+  pub at : Double
+  pub outcome : String
+  pub ms : Double
+}
+
+// The checks list in the order it fills: everything caught, by the time it was caught, then what
+// the tests let through.
+pub fn aw_check_rows(d : AwData, agents : Array[AwAgent], mode : String) -> Array[AwCheckRow] {
+  let caught : Array[AwCheckRow] = []
+  let mut a = 0
+  for ag in agents {
+    for s in ag.steps {
+      if s.result == "caught" {
+        caught.push(AwCheckRow::{ agent: a, cls: s.cls, at: s.at + pace_check(), outcome: aw_outcome_of(d, s.cls, mode), ms: s.ms })
+      }
+    }
+    a += 1
+  }
+  let rows : Array[AwCheckRow] = []
+  let taken : Array[Bool] = []
+  for _ in caught {
+    taken.push(false)
+  }
+  while rows.length() < caught.length() {
+    let mut best = -1
+    let mut i = 0
+    while i < caught.length() {
+      if !taken[i] && (best < 0 || caught[i].at < caught[best].at) {
+        best = i
+      }
+      i += 1
+    }
+    taken[best] = true
+    rows.push(caught[best])
+  }
+  a = 0
+  for ag in agents {
+    for n in ag.surfaces {
+      rows.push(AwCheckRow::{ agent: a, cls: n, at: 0.0, outcome: "missed", ms: 0.0 })
+    }
+    a += 1
+  }
+  rows
+}
+
+// ── Pion's end state as markup (what at-work.mjs draws at the last frame) ────
+
+fn svg_spin() -> String {
+  "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"none\" stroke=\"rgba(var(--ink-rgb), 0.14)\" stroke-width=\"1.6\"/><path class=\"arc\" d=\"M8 2a6 6 0 0 1 6 6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>"
+}
+
+fn svg_ok() -> String {
+  "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"7\" style=\"fill:color-mix(in srgb, var(--ok) 16%, transparent)\"/><path d=\"M5 8.2l2 2 4-4.4\" fill=\"none\" style=\"stroke:var(--ok)\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+}
+
+fn svg_warn() -> String {
+  "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"7\" style=\"fill:color-mix(in srgb, var(--hot) 16%, transparent)\"/><path d=\"M8 4.6v4.2\" style=\"stroke:var(--hot)\" stroke-width=\"1.7\" stroke-linecap=\"round\"/><circle cx=\"8\" cy=\"11.2\" r=\"1\" style=\"fill:var(--hot)\"/></svg>"
+}
+
+fn svg_dot() -> String {
+  "<svg viewBox=\"0 0 14 14\"><circle cx=\"7\" cy=\"7\" r=\"2.2\" fill=\"rgba(var(--ink-rgb), 0.28)\"/></svg>"
+}
+
+fn svg_file() -> String {
+  "<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"><path d=\"M4 1.75h5.25L12.5 5v9.25H4z\" stroke-linejoin=\"round\"/><path d=\"M9 1.75V5.25h3.5\" stroke-linejoin=\"round\"/></svg>"
+}
+
+fn svg_bang() -> String {
+  "<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\"><path d=\"M8 3.5v6\"/><path d=\"M8 12.4v.1\"/></svg>"
+}
+
+fn svg_check() -> String {
+  "<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3.5 8.3l3 3 6-6.6\"/></svg>"
+}
+
+fn svg_up() -> String {
+  "<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M8 13V3.5M3.75 7.5L8 3.25l4.25 4.25\"/></svg>"
+}
+
+// 4734 → "4,734".
+pub fn group_digits(n : Int) -> String {
+  let s = n.to_string()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    if i > 0 && (s.length() - i) % 3 == 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(s.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn fmt_mb(mb : Double) -> String {
+  if mb == 0.0 { "0" } else { fmt_1dp(mb) }
+}
+
+fn ms_int(ms : Double) -> Int {
+  (ms + 0.5).floor().to_int()
+}
+
+// A swap slot (two spans) at rest on one text.
+fn swap_html(cls : String, inner : String) -> String {
+  "<span class=\"" + cls + "\">" + inner + "</span><span style=\"opacity:0\"></span>"
+}
+
+// An output line: what happened, the mistake (quieter) and what follows, set apart by space.
+fn out_line(a : String, name : String, c : String) -> String {
+  let end = if c.length() > 0 { "<span class=\"c-hot\">" + html_escape(c) + "</span>" } else { "" }
+  "<div class=\"r\"><i></i><span class=\"c-hot\">" + html_escape(a) + "</span><span class=\"c-hot pn\">" + html_escape(name) + "</span>" + end + "</div>"
+}
+
+fn tool_line(verb : String, obj : String, mono : Bool, ms : String, tail : String, tail_cls : String, out : String, out_open : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"aw-it\"><div class=\"\"><div class=\"aw-tl\"><span class=\"ic\">" + svg_spin().replace("<svg ", "<svg style=\"opacity:0\" ") + svg_dot() + "</span>")
+  sb.write_string("<span class=\"vb\"><span style=\"opacity:0\">" + html_escape(verb) + "</span><span>" + html_escape(verb) + "</span></span>")
+  sb.write_string("<span class=\"ob" + (if mono { " mono" } else { "" }) + "\">" + html_escape(obj) + "</span><span class=\"ms\">" + ms + "</span>")
+  sb.write_string("<span class=\"tail\">" + (if tail.length() > 0 { swap_html(tail_cls, html_escape(tail)) } else { "<span style=\"opacity:0\"></span><span style=\"opacity:0\"></span>" }) + "</span></div>")
+  if out.length() > 0 {
+    let st = if out_open { "" } else { " style=\"height:0px;opacity:0\"" }
+    sb.write_string("<div class=\"aw-out\"" + st + "><div class=\"aw-out-in\">" + out + "</div></div>")
+  }
+  sb.write_string("</div></div>")
+  sb.to_string()
+}
+
+fn bar(w : Int) -> String {
+  "<span class=\"bar\" style=\"width:" + w.to_string() + "px\"></span>"
+}
+
+fn diff_html(d : AwData, s : AwStep, i : Int) -> String {
+  // The one class shown with real text is site/samples/fix (a misspelled field and the compiler's fix).
+  let real = s.fixes == 3
+  let code = fn(word : String) -> String {
+    if real {
+      bar(84) + "<span class=\"tok\">" + html_escape(d.fix.prefix + word) + "</span>" + bar(96)
+    } else {
+      bar(70 + (i * 13) % 40) + bar(46 + (i * 7) % 30) + bar(58 + (i * 11) % 36)
+    }
+  }
+  let ln = 12 + i * 3
+  let (by, by_cls) = if s.outcome == "fixed" { ("Fixed by the compiler", "c-ok") } else { ("Fix offered by the compiler", "c-ok2") }
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"aw-it\"><div class=\"aw-diff\"><div class=\"aw-dh\">" + svg_file() + "<span class=\"f\">" + html_escape(s.file) + "</span><span class=\"p\">+1</span><span class=\"m\">−1</span><span class=\"by\">" + swap_html(by_cls, by) + "</span></div><div>")
+  sb.write_string("<div class=\"aw-dr ctx\"><span class=\"ln\">" + (ln - 1).to_string() + "</span><span class=\"sg\"></span><span class=\"code\">" + bar(120) + bar(60) + "</span></div>")
+  sb.write_string("<div class=\"aw-dr del\"><span class=\"ln\">" + ln.to_string() + "</span><span class=\"sg\">−</span><span class=\"code\">" + code(d.fix.bad) + "</span></div>")
+  sb.write_string("<div class=\"aw-dr add\"><span class=\"ln\">" + ln.to_string() + "</span><span class=\"sg\">+</span><span class=\"code\">" + code(d.fix.good) + "</span></div>")
+  sb.write_string("</div></div></div>")
+  sb.to_string()
+}
+
+// A result in the checks list: the word and the number (or what the agent did) in their own columns.
+fn result_html(outcome : String, ms : Double) -> String {
+  let (w, x, cls) = if outcome == "fixed" {
+    ("fixed", fmt_1dp(ms) + " ms", "c-ok")
+  } else if outcome == "offered" {
+    ("fix offered", fmt_1dp(ms) + " ms", "c-ok2")
+  } else if outcome == "nofix" {
+    ("no fix", "retried", "c-hot")
+  } else {
+    ("not caught", "", "c-hot")
+  }
+  "<span class=\"ra\">" + swap_html(cls, w) + "</span><span class=\"rb\">" + swap_html(cls, x) + "</span>"
+}
+
+// The window at the end of the Pion run (English; the script redraws it in the page's language).
+pub fn render_aw_window(d : AwData) -> String {
+  let mode = "pion"
+  let agents = aw_plan(d, mode)
+  let b = match aw_build(d.builds, mode) {
+    Some(b) => b
+    None => AwBuild::{ name: mode, mb: 0.0, ms: 0.0 }
+  }
+  let mut bad = 0
+  let mut ready = 0
+  for ag in agents {
+    bad += ag.surfaces.length()
+    if ag.surfaces.length() == 0 {
+      ready += 1
+    }
+  }
+  let sb = StringBuilder()
+  // Title bar.
+  let pill = if bad > 0 {
+    "<span class=\"aw-pill is-bad\" style=\"opacity:1\">" + svg_bang() + " " + bad.to_string() + " mistakes not caught</span>"
+  } else {
+    "<span class=\"aw-pill\" style=\"opacity:1\">" + svg_check() + " " + ready.to_string() + " ready to merge</span>"
+  }
+  sb.write_string("<div class=\"aw-title\"><div class=\"aw-dots\"><i></i><i></i><i></i></div><div class=\"aw-crumb\"><b>pion-app</b><span class=\"sl\">/</span><span class=\"mono\">" + agents[0].task.branch + "</span></div><div class=\"aw-pill-slot\">" + pill + "</div></div>")
+  sb.write_string("<div class=\"aw-body\">")
+  // Left: workspaces and what the builds left in them.
+  sb.write_string("<div class=\"aw-col aw-left\"><div class=\"aw-h\"><span>Workspaces</span><em>5</em></div><div class=\"aw-ws\">")
+  let mut a = 0
+  for ag in agents {
+    let warn = ag.surfaces.length() > 0
+    let hide = fn(svg : String, on : Bool) -> String { if on { svg } else { svg.replace("<svg ", "<svg style=\"opacity:0\" ") } }
+    sb.write_string("<div class=\"aw-wr" + (if a == 0 { " is-sel" } else { "" }) + "\"><div class=\"aw-ico\">" + hide(svg_spin(), false) + hide(svg_ok(), !warn) + hide(svg_warn(), warn) + "</div>")
+    sb.write_string("<div><span class=\"no\">" + (a + 1).to_string() + "</span><div class=\"nm\">" + html_escape(ag.task.en) + "</div><div class=\"br\">" + ag.task.branch + "</div></div></div>")
+    a += 1
+  }
+  let mb = fmt_mb(b.mb)
+  sb.write_string("</div><div class=\"aw-cache\"><div class=\"l\">Build output<em>shared cache</em></div><div class=\"v\"><b><span class=\"n\" style=\"width:" + mb.length().to_string() + "ch\">" + mb + "</span></b><small>MB</small><span>in worktrees</span></div></div></div>")
+  // Centre: the first agent's session, at its end.
+  let ag0 = agents[0]
+  sb.write_string("<div class=\"aw-col aw-mid\"><div class=\"aw-tx\"><div class=\"aw-txi is-end\">")
+  sb.write_string("<div class=\"aw-it\"><div class=\"aw-bub\"><div>Add retry with backoff to uploads, and keep the tests passing.</div></div></div>")
+  sb.write_string("<div class=\"aw-it\"><div class=\"aw-txt\">I'll wrap the upload call in a retry loop with backoff, then check and test it.</div></div>")
+  sb.write_string(tool_line("Explored", "3 files", false, "", "", "", "", false))
+  let steps = ag0.steps
+  let mut i = 0
+  while i < steps.length() {
+    let s = steps[i]
+    if s.kind == "edit" && s.by == "agent" {
+      if s.retries > 0 {
+        sb.write_string(tool_line("Thought", "", false, "", "", "", "", false))
+      }
+      sb.write_string(tool_line("Edited", s.file, true, "", "", "", "", false))
+    } else if s.kind == "check" && s.result == "caught" {
+      let o = aw_outcome_of(d, s.cls, mode)
+      let name = d.classes[s.cls - 1].en
+      if o == "nofix" {
+        sb.write_string(tool_line("Ran", aw_check_cmd(mode), true, fmt_1dp(s.ms) + " ms", "no fix offered", "c-hot", out_line("1 error", name, "no fix offered"), true))
+      } else {
+        sb.write_string(tool_line("Ran", aw_check_cmd(mode), true, fmt_1dp(s.ms) + " ms", "1 mistake", "c-hot", out_line("1 mistake", name, ""), false))
+      }
+    } else if s.kind == "check" {
+      // The re-check after the compiler's edit is folded into the diff.
+      if !(s.result == "clean" && i > 0 && steps[i - 1].by == "compiler") {
+        sb.write_string(tool_line("Ran", aw_check_cmd(mode), true, fmt_1dp(s.ms) + " ms", "no errors", "c-dim", "", false))
+      }
+    } else if s.kind == "edit" && s.by == "compiler" {
+      sb.write_string(diff_html(d, s, i))
+    }
+    i += 1
+  }
+  sb.write_string(tool_line("Ran", "pionc build", true, "", "packages reused from the shared cache", "c-dim", "", false))
+  sb.write_string(tool_line("Ran", "pionc test", true, "", "passed", "c-ok", "", false))
+  if ag0.surfaces.length() > 0 {
+    let w = StringBuilder()
+    for n in ag0.surfaces {
+      w.write_string(out_line("not caught", d.classes[n - 1].en, "ships as written"))
+    }
+    sb.write_string("<div class=\"aw-it\"><div class=\"aw-warnbox\"><div class=\"aw-out-in aw-warn\">" + w.to_string() + "</div></div></div>")
+  }
+  let mut fixed_k = 0
+  let mut nofix_k = 0
+  let mut miss_k = 0
+  for n in ag0.task.classes {
+    let o = aw_outcome_of(d, n, mode)
+    if o == "fixed" || o == "offered" {
+      fixed_k += 1
+    } else if o == "nofix" {
+      nofix_k += 1
+    } else if o == "missed" {
+      miss_k += 1
+    }
+  }
+  let li = StringBuilder()
+  if fixed_k > 0 {
+    li.write_string("<li>" + fixed_k.to_string() + " mistakes caught by the compiler and fixed before anything ran</li>")
+  }
+  if nofix_k > 0 {
+    li.write_string("<li>" + nofix_k.to_string() + " mistakes caught without a fix; I rewrote them myself</li>")
+  }
+  if miss_k > 0 {
+    li.write_string("<li>" + miss_k.to_string() + (if miss_k > 1 { " mistakes not caught: they ship as written" } else { " mistake not caught: it ships as written" }) + "</li>")
+  }
+  li.write_string("<li>Nothing written to this worktree: builds live in the shared cache</li>")
+  sb.write_string("<div class=\"aw-it\"><div class=\"aw-sum\">Done. Uploads now retry with backoff, and the tests pass.<ul>" + li.to_string() + "</ul></div></div>")
+  sb.write_string("</div></div><div class=\"aw-comp\"><div class=\"ph\">Ask for a follow-up</div><div class=\"row\"><span class=\"chip\">" + ag0.task.branch + "</span><span class=\"send\">" + svg_up() + "</span></div></div></div>")
+  // Right: checks, then the build.
+  let rows = aw_check_rows(d, agents, mode)
+  let mut caught = 0
+  for r in rows {
+    if r.outcome != "missed" {
+      caught += 1
+    }
+  }
+  let ex = if bad > 0 { bad.to_string() + " not caught" } else { "" }
+  sb.write_string("<div class=\"aw-col aw-right\"><div class=\"aw-h\"><span>Checks</span><em>" + aw_check_cmd(mode) + "</em></div>")
+  sb.write_string("<div class=\"aw-cnt\"><b><span class=\"n\" style=\"width:2ch\">" + caught.to_string() + "</span> / 12</b><span>caught before running</span><em class=\"ex\">" + ex + "</em></div>")
+  sb.write_string("<div class=\"aw-ckh\"><span>agent</span><span>mistake</span><span>result</span></div><div class=\"aw-ck is-flow\">")
+  for r in rows {
+    sb.write_string("<div class=\"aw-cr\" data-aw-class=\"" + d.classes[r.cls - 1].key + "\" data-aw-result=\"" + r.outcome + "\"><span class=\"ag\">" + (r.agent + 1).to_string() + "</span><span class=\"nm\">" + html_escape(d.classes[r.cls - 1].en) + "</span><span class=\"rs\">" + result_html(r.outcome, r.ms) + "</span></div>")
+  }
+  let ms = group_digits(ms_int(b.ms))
+  sb.write_string("</div><div class=\"aw-bd\"><div class=\"aw-h\"><span>Build</span><em><span class=\"n\" style=\"width:" + ms.length().to_string() + "ch\">" + ms + "</span> ms</em></div><div class=\"aw-mx\"><span></span>")
+  let mut k = 1
+  while k <= 5 {
+    sb.write_string("<span class=\"hd\">" + k.to_string() + "</span>")
+    k += 1
+  }
+  // Pion: agent 1 builds the runtime and agent 3 the packages once; the others reuse them.
+  let parts = ["runtime", "packages", "change"]
+  let mut p = 0
+  for part in parts {
+    sb.write_string("<span class=\"pt\">" + part + "</span>")
+    let mut ai = 0
+    while ai < 5 {
+      let reused = (p == 0 && ai != 0) || (p == 1 && ai != 2)
+      let style = if reused { "width:100%;background:var(--fg);box-shadow:0 0 6px rgba(var(--glow-rgb), 0.3)" } else { "width:100%;background:rgba(var(--ink-rgb), 0.3);box-shadow:none" }
+      sb.write_string("<div class=\"cell\"><i style=\"" + style + "\"></i></div>")
+      ai += 1
+    }
+    p += 1
+  }
+  sb.write_string("<i class=\"aw-sweep\"></i><i class=\"aw-sweep\"></i><i class=\"aw-sweep\"></i><i class=\"aw-sweep\"></i></div>")
+  sb.write_string("<div class=\"aw-cap\">" + swap_html("", "Shared parts <b>built once</b>, reused by the rest") + "</div>")
+  sb.write_string("<div class=\"aw-cache2\"><b><span class=\"n\" style=\"width:" + mb.length().to_string() + "ch\">" + mb + "</span> MB</b><span>in worktrees</span></div></div></div>")
+  sb.write_string("</div>")
+  sb.to_string()
+}
+
+// The same measure for Pion, Rust and Go, under the window (written in full; the script only animates it).
+pub fn render_aw_compare(d : AwData) -> String {
+  let modes = [("pion", "Pion"), ("rust", "Rust"), ("go", "Go")]
+  let sb = StringBuilder()
+  let mut max_ms = 0.0
+  let mut max_mb = 0.0
+  for pair in modes {
+    let (m, _) = pair
+    match aw_build(d.builds, m) {
+      Some(b) => {
+        if b.ms > max_ms {
+          max_ms = b.ms
+        }
+        if b.mb > max_mb {
+          max_mb = b.mb
+        }
+      }
+      None => ()
+    }
+  }
+  let mut g = 0
+  while g < 3 {
+    let (h_en, h_zh) = if g == 0 { ("Caught before running", "运行前拦下") } else if g == 1 { ("All five built", "五个全部编完") } else { ("Left in the worktrees", "留在工作目录里") }
+    sb.write_string("<div class=\"aw-g\"><h4 data-en=\"" + h_en + "\" data-zh=\"" + h_zh + "\">" + h_en + "</h4>")
+    if g == 0 {
+      sb.write_string("<div class=\"aw-leg\"><span><i class=\"s2\"></i><span data-en=\"caught, with a fix\" data-zh=\"拦下并带改法\">caught, with a fix</span></span><span><i class=\"s1\"></i><span data-en=\"caught, no fix\" data-zh=\"拦下但没给改法\">caught, no fix</span></span></div>")
+    } else {
+      sb.write_string("<div class=\"aw-leg is-empty\">&nbsp;</div>")
+    }
+    for pair in modes {
+      let (m, label) = pair
+      let mut caught = 0
+      let mut fix = 0
+      for c in d.classes {
+        let o = c.outcomes[lang_index(m)]
+        if o != "missed" && o != "inexpressible" {
+          caught += 1
+        }
+        if o == "fixed" || o == "offered" {
+          fix += 1
+        }
+      }
+      let b = match aw_build(d.builds, m) {
+        Some(b) => b
+        None => AwBuild::{ name: m, mb: 0.0, ms: 0.0 }
+      }
+      let (v, max, v2) = if g == 0 { (caught.to_double(), 12.0, fix.to_double()) } else if g == 1 { (b.ms, max_ms, -1.0) } else { (b.mb, max_mb, -1.0) }
+      let pct = fn(x : Double) -> String { if max > 0.0 { (x / max * 100.0).to_string() + "%" } else { "0%" } }
+      let vl = if g == 0 {
+        "<span>" + caught.to_string() + " / 12</span><em data-en=\"" + fix.to_string() + " with a fix\" data-zh=\"" + fix.to_string() + " 带改法\">" + fix.to_string() + " with a fix</em>"
+      } else if g == 1 {
+        group_digits(ms_int(b.ms)) + " ms"
+      } else {
+        fmt_mb(b.mb) + " MB"
+      }
+      let kind = if g == 0 { "caught" } else if g == 1 { "built" } else { "left" }
+      let extra = if g == 0 { " data-fixes=\"" + fix.to_string() + "\"" } else { "" }
+      sb.write_string("<div class=\"aw-row" + (if m == "pion" { " is-pion" } else { "" }) + "\" data-aw-bar=\"" + kind + "\" data-lang=\"" + label + "\" data-value=\"" + v.to_string() + "\"" + extra + "><span class=\"nm\">" + label + "</span>")
+      sb.write_string("<div class=\"tr\"><i class=\"b1\" style=\"width:" + pct(v) + "\"></i><i class=\"b2\" style=\"width:" + (if v2 >= 0.0 { pct(v2) } else { "0" }) + "\"></i><i class=\"zd\" style=\"opacity:" + (if v == 0.0 { "1" } else { "0" }) + "\"></i></div>")
+      sb.write_string("<span class=\"vl\">" + vl + "</span></div>")
+    }
+    sb.write_string("</div>")
+    g += 1
+  }
+  sb.to_string()
+}
+
+// The whole section body: the window, the comparison with its Pion / Rust / Go replay, the facts.
+pub fn render_at_work(d : AwData) -> String {
+  let sb = StringBuilder()
+  sb.write_string("<div class=\"aw-stage reveal\"><div class=\"aw-win\" id=\"aw\">" + render_aw_window(d) + "</div></div>\n")
+  sb.write_string("<div class=\"aw-under\"><div class=\"aw-under-h\"><span class=\"label\" data-en=\"Same five tasks, measured\" data-zh=\"同样五个任务的实测\">Same five tasks, measured</span>")
+  sb.write_string("<div class=\"aw-tog\"><span class=\"label\" data-en=\"Replay in\" data-zh=\"换成\">Replay in</span><div class=\"aw-seg\"><button type=\"button\" data-mode=\"pion\" class=\"is-on\" aria-pressed=\"true\">Pion</button><button type=\"button\" data-mode=\"rust\" aria-pressed=\"false\">Rust</button><button type=\"button\" data-mode=\"go\" aria-pressed=\"false\">Go</button></div>")
+  sb.write_string("<button type=\"button\" class=\"aw-replay\" id=\"aw-replay\" aria-label=\"Replay\" data-title-en=\"Replay\" data-title-zh=\"重放\" title=\"Replay\"><svg viewBox=\"0 0 16 16\"><path d=\"M2.75 8a5.25 5.25 0 1 0 1.6-3.78\"/><path d=\"M2.75 2.75v3h3\"/></svg></button></div></div>")
+  sb.write_string("<div class=\"aw-cmp3\" id=\"aw-cmp\">" + render_aw_compare(d) + "</div>")
+  sb.write_string("<p class=\"aw-note\" data-en=\"Illustrative interface; data: benchmarks/agent_eval.\" data-zh=\"界面为示意；数据：benchmarks/agent_eval。\">Illustrative interface; data: benchmarks/agent_eval.</p></div>\n")
+  sb.write_string("<script type=\"application/json\" id=\"aw-data\">" + aw_data_json(d) + "</script>")
+  sb.to_string()
+}

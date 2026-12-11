@@ -4,8 +4,10 @@
 //   pionc build --target wasm32 --release --emit-web-rt site/brand_rt -o out/brand_rt.wasm
 //   pionc run site -- [out_dir] [--wasm <path>] [--web-rt <path>] [--invar-url <url>] [--src <dir>] [--shell-only]
 
+import "json"
+
 pub fn default_invar_url() -> String {
-  "https://github.com/AFK-surf/invar"
+  "https://invar.style"
 }
 
 pub fn derive_web_rt_path(wasm_path : String) -> String {
@@ -47,7 +49,8 @@ pub fn render_headers() -> String {
   s = s + "/assets/*.svg\n"
   s = s + "  Cache-Control: public, max-age=3600, must-revalidate\n"
   s = s + "\n"
-  s = s + "/index.html\n"
+  // `/index.html` is redirected to `/` (see render_redirects), so the page itself is served as `/`.
+  s = s + "/\n"
   s = s + "  Cache-Control: no-cache\n"
   s
 }
@@ -72,6 +75,95 @@ pub fn is_valid_sibling_url(url : String) -> Bool {
   url.starts_with("https://") || url.starts_with("/") || url.starts_with("./")
 }
 
+// First `__NAME__` placeholder (upper case, digits, `_`) left in `s`, or "" when none is.
+pub fn find_placeholder(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i + 4 < n {
+    if s.code_unit_at(i) == 95 && s.code_unit_at(i + 1) == 95 {
+      let mut j = i + 2
+      while j < n {
+        let c = s.code_unit_at(j)
+        if !((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95) {
+          break
+        }
+        j += 1
+      }
+      // `j` stops after the closing "__" of a placeholder such as __A_B__.
+      if j - i >= 5 && s.code_unit_at(j - 1) == 95 && s.code_unit_at(j - 2) == 95 && s.code_unit_at(i + 2) != 95 {
+        return s.slice(i, j)
+      }
+      i = j
+      continue
+    }
+    i += 1
+  }
+  ""
+}
+
+// The hero's line, in the page title and the big headline (English, Chinese): the one place to change it.
+pub fn hero_tagline() -> (String, String) {
+  ("Builds in milliseconds.", "毫秒级构建。")
+}
+
+// Sources the generator reads besides the template.
+pub struct PageInputs {
+  pub fix_broken : String
+  pub fix_check : String
+  pub results : String
+  // site/data/packages.json: the registry catalog (the install section counts it).
+  pub packages : String
+  // benchmarks/results/v2-sizes.darwin-arm64.json: the binary-size section.
+  pub sizes : String
+  // benchmarks/results/classic.linux-x86_64.json: the runtime section.
+  pub classic : String
+  // data/registry: snapshots of `pionc search quic` and `pionc add quic` (they need the registry).
+  pub search_quic : String
+  pub add_quic : String
+  // benchmarks/results/ci-loop.linux-x86_64.json: the Build & disk (Section 03) comparison.
+  pub ci_loop : String
+}
+
+// Fills the data-driven parts of the template. Returns the page and the showcase images it uses.
+pub fn render_page(
+  template : String,
+  invar_url : String,
+  has_wasm : Bool,
+  inputs : PageInputs,
+) -> Result[(String, Array[String]), String] {
+  let (show_text, tpl0) = take_showcase_block(template)?
+  let (build_text, tpl1) = take_json_block(tpl0, build_data_open_tag(), "build")?
+  let tpl = tpl1.replace("__PACKAGE_COUNT__", package_count_of(inputs.packages)?.to_string())
+  let builds = build_data_of(build_text, inputs.sizes)?
+  let items = parse_showcase(show_text)?
+  let check = match json::parse(inputs.fix_check) {
+    Ok(v) => v
+    Err(e) => return Err("samples/fix/check.json is not JSON: " + e)
+  }
+  let results = match json::parse(inputs.results) {
+    Ok(v) => v
+    Err(e) => return Err("results.json is not JSON: " + e)
+  }
+  let demo = fix_demo_of(check, inputs.fix_broken)?
+  let aw = aw_data_of(results, cas_rows_in(tpl)?, demo)?
+  let at_work = render_at_work(aw)
+  let filled = tpl
+  .replace("__COMPILE__", render_compile(builds))
+  .replace("__TOOLS__", render_tools(fmt_1dp(aw.median_ms[0]), inputs.search_quic, inputs.add_quic)?)
+  .replace("__RUNTIME__", render_runtime(runtime_data_of(inputs.classic)?))
+  .replace("__SIZE__", render_size(builds) + "\n<script type=\"application/json\" id=\"cs-data\">" + build_data_json(builds) + "</script>")
+  .replace("__INCR_MS__", fmt_1dp(race_ms(builds.incr, "Pion").unwrap_or(0.0)))
+  .replace("__COLD_MS__", fmt_1dp(race_ms(builds.cold, "Pion").unwrap_or(0.0)))
+  .replace("__HELLO_KB__", fmt_1dp(builds.hello_bytes / 1024.0))
+  .replace("__AGENT_RUNTIME__", at_work)
+  .replace("__SHOWCASE__", render_showcase(items))
+  .replace("__CI__", render_ci(ci_data_of(inputs.ci_loop)?))
+  .replace("__TAGLINE_EN__", hero_tagline().0)
+  .replace("__TAGLINE_ZH__", hero_tagline().1)
+  let html = render_index_html(filled, invar_url, has_wasm)?
+  Ok((html, showcase_assets(items)))
+}
+
 pub fn render_index_html(template : String, invar_url : String, has_wasm : Bool) -> Result[String, String] {
   if !is_valid_sibling_url(invar_url) {
     return Err("invar URL must be a safe public https:// or relative path: " + invar_url)
@@ -84,6 +176,10 @@ pub fn render_index_html(template : String, invar_url : String, has_wasm : Bool)
   }
   if rendered.contains("__HAS_WASM__") {
     return Err("unresolved __HAS_WASM__ placeholder")
+  }
+  let left = find_placeholder(rendered)
+  if left.length() > 0 {
+    return Err("unresolved " + left + " placeholder")
   }
   if rendered.contains("·") {
     return Err("forbidden middot character in HTML output")
@@ -142,8 +238,38 @@ pub fn parse_site_args(args : Array[String]) -> (String, String, String, String,
   (out_dir, wasm_path, resolved_web_rt, invar_url, src_dir, shell_only, "")
 }
 
+// Version of the bundled Wasm runtime pair: FNV-1a (32-bit) over brand_rt.wasm followed by
+// pion_wasm_rt_web.mjs, as 8 hex digits. site.mjs asks for `brand_rt.wasm?v=<version>` and the
+// runtime module inherits the query, so a deploy can never pair a cached old half with a new one.
+pub fn brand_rt_version(wasm : Bytes, web_rt : Bytes) -> String {
+  let mut h : Int64 = 2166136261L
+  for part in [wasm, web_rt] {
+    let mut i = 0
+    while i < part.length() {
+      h = ((h ^ part[i].to_int().to_int64()) * 16777619L) & 4294967295L
+      i += 1
+    }
+  }
+  let hex = h.to_string(radix=16)
+  let mut pad = ""
+  let mut k = hex.length()
+  while k < 8 {
+    pad = pad + "0"
+    k += 1
+  }
+  pad + hex
+}
+
+// site.mjs with its runtime version placeholder filled in ("0" when no runtime is bundled).
+pub fn render_site_mjs(src : String, version : String) -> Result[String, String] {
+  if !src.contains("__BRAND_RT_VERSION__") {
+    return Err("site.mjs has no __BRAND_RT_VERSION__ placeholder")
+  }
+  Ok(src.replace("__BRAND_RT_VERSION__", version))
+}
+
 pub fn site_web_files() -> Array[String] {
-  ["styles.css", "site.mjs", "sculpture-hero.mjs"]
+  ["styles.css", "site.mjs", "sculpture-hero.mjs", "at-work.mjs", "at-work-scene.mjs", "sections.mjs"]
 }
 
 pub fn site_asset_files() -> Array[String] {
@@ -153,10 +279,6 @@ pub fn site_asset_files() -> Array[String] {
     "pion-favicon.svg",
     "pion-mobile-dark.webp",
     "pion-mobile-light.webp",
-    "arc-showcase-dark.webp",
-    "arc-showcase-light.webp",
-    "pinshot.webp",
-    "screenreplay.webp",
   ]
 }
 
@@ -173,6 +295,13 @@ fn copy_file(world : World, src : String, dst : String) -> Bool {
       io_eprintln(world, "pion_site: read failed " + src + ": " + e)
       false
     }
+  }
+}
+
+fn read_input(world : World, path : String) -> Result[String, String] {
+  match fs_read(world, path) {
+    Ok(s) => Ok(s)
+    Err(e) => Err("read failed " + path + ": " + e)
   }
 }
 
@@ -217,10 +346,18 @@ pub fn build_site(
     Ok(s) => s
     Err(e) => return Err("read failed " + tpl_path + ": " + e)
   }
-  let html = match render_index_html(template, invar_url, !shell_only) {
-    Ok(s) => s
-    Err(e) => return Err(e)
+  let inputs = PageInputs::{
+    fix_broken: read_input(world, src_dir + "/samples/fix/broken/src/main.pion")?,
+    fix_check: read_input(world, src_dir + "/samples/fix/check.json")?,
+    results: read_input(world, src_dir + "/../benchmarks/agent_eval/results.json")?,
+    packages: read_input(world, src_dir + "/data/packages.json")?,
+    sizes: read_input(world, src_dir + "/../benchmarks/results/v2-sizes.darwin-arm64.json")?,
+    classic: read_input(world, src_dir + "/../benchmarks/results/classic.linux-x86_64.json")?,
+    search_quic: read_input(world, src_dir + "/data/registry/search-quic.txt")?,
+    add_quic: read_input(world, src_dir + "/data/registry/add-quic.txt")?,
+    ci_loop: read_input(world, src_dir + "/../benchmarks/results/ci-loop.linux-x86_64.json")?,
   }
+  let (html, show_assets) = render_page(template, invar_url, !shell_only, inputs)?
 
   let mut ok = true
   if !write_text(world, out_dir + "/index.html", html) {
@@ -236,12 +373,36 @@ pub fn build_site(
     ok = false
   }
 
+  let rt_version = if shell_only {
+    "0"
+  } else {
+    match (fs_read_bytes(world, wasm_path), fs_read_bytes(world, web_rt_path)) {
+      (Ok(w), Ok(r)) => brand_rt_version(w, r)
+      _ => return Err("read failed " + wasm_path + " or " + web_rt_path)
+    }
+  }
+  let mjs_path = src_dir + "/web/site.mjs"
+  let site_mjs = match fs_read(world, mjs_path) {
+    Ok(s) => s
+    Err(e) => return Err("read failed " + mjs_path + ": " + e)
+  }
+  if !write_text(world, out_dir + "/site.mjs", render_site_mjs(site_mjs, rt_version)?) {
+    ok = false
+  }
   for f in site_web_files() {
+    if f == "site.mjs" {
+      continue
+    }
     if !copy_file(world, src_dir + "/web/" + f, out_dir + "/" + f) {
       ok = false
     }
   }
   for a in site_asset_files() {
+    if !copy_file(world, src_dir + "/web/assets/" + a, assets_out + "/" + a) {
+      ok = false
+    }
+  }
+  for a in show_assets {
     if !copy_file(world, src_dir + "/web/assets/" + a, assets_out + "/" + a) {
       ok = false
     }

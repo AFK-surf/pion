@@ -1020,7 +1020,9 @@ function sampleActs(table, s) {
 async function loadPionWasm(wasmUrl) {
   if (typeof document !== 'undefined' && document.documentElement.dataset.hasWasm === '0') return null;
   // The Wasm binary and its compiler-emitted JS runtime download side by side (one round trip, not two).
-  const rtUrl = new URL('./pion_wasm_rt_web.mjs', new URL(wasmUrl, import.meta.url)).href;
+  // The runtime module carries the same `?v=` as the Wasm it was built with, so both halves update together.
+  const wasmAbs = new URL(wasmUrl, import.meta.url);
+  const rtUrl = new URL(`./pion_wasm_rt_web.mjs${wasmAbs.search}`, wasmAbs).href;
   const rtPromise = import(rtUrl);
   rtPromise.catch(() => {});
   const resp = await fetch(wasmUrl);
