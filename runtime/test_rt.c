@@ -7925,9 +7925,9 @@ static void slab_exit_worker(void *env) {
         pion_rc_dec(loc);
     } else if (ctx->mode == 1) {
         /* Receive & drop frozen array -> flushes >= 12 remote batches of 32 per class into
-         * g_slab_remote AND leaves partial remote_head (< 32) in TLS. Then pop 1 slot per
-         * class so pending_lists is populated, free 1 local slot so local_free is populated,
-         * and exit with local_free + remote_head + pending_lists + bump all non-empty. */
+         * g_slab_vm.remote AND leaves partial remote_head (< 32) in TLS. Then pop 1 list per
+         * class, free 1 local slot so local_free is populated, and exit with local_free +
+         * remote_head + bump all non-empty. */
         int64_t v = 0;
         assert(pion_chan_recv(ctx->ch, &v) == 1);
         PionArray *arr = (PionArray *)(uintptr_t)v;
@@ -7938,7 +7938,7 @@ static void slab_exit_worker(void *env) {
             assert(p[0] == (uint64_t)((c << 16) | idx));
         }
         pion_rc_dec(arr);
-        /* Pop 1 slot per class (populating pending_lists) + leave 1 local_free + 1 held. */
+        /* Pop 1 slot per class + leave 1 local_free + 1 held. */
         void *held = pion_arr_new(4, 1);
         for (int c = 0; c < 4; c++) {
             uint64_t *a = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
@@ -7978,7 +7978,7 @@ static void slab_exit_worker(void *env) {
         pion_chan_send(ctx->ch, (int64_t)(uintptr_t)kept);
         pion_rc_dec(kept);
     } else {
-        /* Verify handed-off pending_lists / local_free / remote_head slots are intact & reusable. */
+        /* Verify handed-off local_free / remote_head / partial page slots are intact & reusable. */
         void *objs[4 * 260];
         int n = 0;
         for (int c = 0; c < 4; c++) {
@@ -8005,7 +8005,7 @@ static void test_mt_slab_exit_handoff(void) {
     size_t pages_base = pion_test_slab_vm_page_count();
 #endif
 
-    /* Phase 1: pending_lists + local_free + remote_head + bump exit handoff & full trim reclaim. */
+    /* Phase 1: local_free + remote_head + partial bump exit handoff & full trim reclaim. */
     g_slab_exit_ctx.mode = 0;
     void *sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
@@ -8028,16 +8028,17 @@ static void test_mt_slab_exit_handoff(void) {
 
     pion_rt_trim();
 #ifdef PION_TEST_SCOPE_REAP_HOOK
-    /* If pending_lists (or local_free/remote_head/bump) handoff were dropped, the multi-page
+    /* If local_free/remote_head/bump handoff were dropped, the multi-page
      * 400x4 object batch would leak and pages_after_p1 would exceed pages_base. */
     size_t pages_after_p1 = pion_test_slab_vm_page_count();
     assert(pages_after_p1 <= pages_base);
 #endif
 
-    /* Phase 1b: verify pion_rt_trim() stages the calling thread's own s->pending_lists.
+    /* Phase 1b: verify pion_rt_trim() stages remote lists & caller local_free after a slow pop.
      * Worker 0 seeds multiple remote batches via main dropping the received array; main
-     * then allocates 1 object of payload 496u (cls 14, untouched by PionScope) to pull
-     * the multi-batch chain into main's s->pending_lists[14], drops it, and calls trim. */
+     * then allocates 1 object of payload 496u (cls 14, untouched by PionScope) to pop
+     * 1 remote list into main's local_free[14] (leaving the rest in g_slab_vm.remote[14]),
+     * drops it, and calls trim. */
     g_slab_exit_ctx.mode = 0;
     sc = pion_scope_begin();
     pion_scope_spawn(sc, slab_exit_worker, NULL);
@@ -8083,7 +8084,253 @@ static void test_mt_slab_exit_handoff(void) {
     size_t pages_final = pion_test_slab_vm_page_count();
     assert(pages_final <= pages_base);
 #endif
-    printf("[PASS] mt_slab_exit_handoff (2-level remote list handoff + caller pending trim + reclaim)\n");
+    printf("[PASS] mt_slab_exit_handoff (remote list + partial page exit handoff + trim reclaim)\n");
+}
+
+static const uint32_t g_slab_short_payloads[6] = {16u, 48u, 112u, 240u, 496u, 960u};
+
+typedef struct {
+    void *ch;
+    int round;
+    int worker_id;
+} SlabShortCtx;
+
+static void slab_short_ctx_drop(void *p) {
+    SlabShortCtx *ctx = (SlabShortCtx *)p;
+    pion_rc_dec(ctx->ch);
+}
+
+static void slab_short_lived_worker(void *arg) {
+    SlabShortCtx *ctx = (SlabShortCtx *)arg;
+    void *arr = pion_arr_new(24, 1);
+    for (int c = 0; c < 6; c++) {
+        uint32_t sz = g_slab_short_payloads[c];
+        void *loc[4];
+        for (int i = 0; i < 4; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(sz, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(((uint64_t)ctx->round << 16) | ((uint64_t)c << 8) | (uint64_t)i);
+            loc[i] = p;
+        }
+        for (int i = 0; i < 4; i++) {
+            pion_rc_dec(loc[i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(sz, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(((uint64_t)ctx->round << 24) | ((uint64_t)ctx->worker_id << 16) |
+                              ((uint64_t)c << 8) | (uint64_t)i);
+            pion_arr_push_owned(arr, (int64_t)(uintptr_t)p);
+        }
+    }
+    pion_chan_send(ctx->ch, (int64_t)(uintptr_t)arr);
+    pion_rc_dec(arr);
+}
+
+static void slab_anti_hoard_worker(void *arg) {
+    PionArray *gate = (PionArray *)arg;
+    void *ready_ch = (void *)(uintptr_t)gate->data[0];
+    void *go_ch = (void *)(uintptr_t)gate->data[1];
+    void *objs[63];
+    for (int i = 0; i < 63; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(0x7700u + i);
+        objs[i] = p;
+    }
+    pion_chan_send(ready_ch, 1);
+    int64_t go = 0;
+    assert(pion_chan_recv(go_ch, &go) == 1);
+    for (int i = 0; i < 63; i++) {
+        pion_rc_dec(objs[i]);
+    }
+}
+
+static void test_mt_slab_short_lived_bounded(void) {
+    void *ch = pion_chan_new(8, 1);
+    const int total_rounds = 300;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    const int warmup_rounds = 30;
+    size_t pages_30 = 0;
+    size_t pages_300 = 0;
+#endif
+    for (int r = 0; r < total_rounds; r++) {
+        void *sc = pion_scope_begin();
+        for (int w = 0; w < 2; w++) {
+            SlabShortCtx *ctx = (SlabShortCtx *)pion_alloc((uint32_t)sizeof(SlabShortCtx),
+                                                           PION_TAG_STRUCT, slab_short_ctx_drop);
+            pion_rc_inc(ch);
+            ctx->ch = ch;
+            ctx->round = r;
+            ctx->worker_id = w;
+            pion_scope_spawn(sc, slab_short_lived_worker, ctx);
+            pion_rc_dec(ctx);
+        }
+        /* Main concurrently receives frozen batches, drops them (feeding remote),
+         * and allocates/frees in the same classes without calling pion_rt_trim(). */
+        for (int w = 0; w < 2; w++) {
+            int64_t v = 0;
+            assert(pion_chan_recv(ch, &v) == 1);
+            PionArray *arr = (PionArray *)(uintptr_t)v;
+            assert(pion_arr_len(arr) == 24);
+            uint64_t *first = (uint64_t *)(uintptr_t)arr->data[0];
+            assert((int)(first[0] >> 24) == r);
+            pion_rc_dec(arr);
+        }
+        for (int c = 0; c < 6; c++) {
+            void *mp[4];
+            for (int i = 0; i < 4; i++) {
+                uint64_t *p = (uint64_t *)pion_alloc(g_slab_short_payloads[c], PION_TAG_STRUCT, NULL);
+                p[0] = (uint64_t)((r << 8) | c);
+                mp[i] = p;
+            }
+            for (int i = 0; i < 4; i++) pion_rc_dec(mp[i]);
+        }
+        pion_scope_end(sc);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        if (r + 1 == warmup_rounds) {
+            pages_30 = pion_test_slab_vm_page_count();
+        }
+#endif
+    }
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    pages_300 = pion_test_slab_vm_page_count();
+    printf("[INFO] mt_slab_short_lived_bounded (300 rounds x 2 workers, no trim): pages@%d=%zu pages@%d=%zu\n",
+           warmup_rounds, pages_30, total_rounds, pages_300);
+    fflush(stdout);
+    assert(pages_300 <= pages_30 + 4u);
+#endif
+    pion_rc_dec(ch);
+    pion_rt_trim();
+
+    /* Anti-hoarding check: 8 concurrent workers each fill 1 exact 64 KiB page of cls 15
+     * (960B payload -> 1024B slot, 63 slots/page -> 0 partial pages) and exit, leaving 8
+     * remote lists. Main (empty local_free[15]) does 1 slow alloc (pops 1 list, leaving 7).
+     * Wave 2 spawns 7 concurrent workers allocating 63 slots each; they must reuse the 7
+     * remaining remote lists with 0 new 64 KiB pages. */
+    void *ready_ch = pion_chan_new(8, 0);
+    void *go_ch = pion_chan_new(8, 0);
+    void *gate = pion_arr_new(2, 1);
+    pion_rc_inc(ready_ch);
+    pion_rc_inc(go_ch);
+    pion_arr_push_owned(gate, (int64_t)(uintptr_t)ready_ch);
+    pion_arr_push_owned(gate, (int64_t)(uintptr_t)go_ch);
+
+    void *sc1 = pion_scope_begin();
+    for (int w = 0; w < 8; w++) pion_scope_spawn(sc1, slab_anti_hoard_worker, gate);
+    for (int w = 0; w < 8; w++) { int64_t t = 0; assert(pion_chan_recv(ready_ch, &t) == 1); }
+    for (int w = 0; w < 8; w++) pion_chan_send(go_ch, 1);
+    pion_scope_end(sc1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_w1 = pion_test_slab_vm_page_count();
+#endif
+    /* Main thread has empty local_free[15]; 1 slow alloc must pop only 1 of the 8 lists. */
+    uint64_t *main_hold = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+    main_hold[0] = 0xCAFEBABEULL;
+
+    void *sc2 = pion_scope_begin();
+    for (int w = 0; w < 7; w++) pion_scope_spawn(sc2, slab_anti_hoard_worker, gate);
+    for (int w = 0; w < 7; w++) { int64_t t = 0; assert(pion_chan_recv(ready_ch, &t) == 1); }
+    for (int w = 0; w < 7; w++) pion_chan_send(go_ch, 1);
+    pion_scope_end(sc2);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_w2 = pion_test_slab_vm_page_count();
+    printf("[INFO] mt_slab_anti_hoard (8->1->7 full-page workers, cls 15): pages_w1=%zu pages_w2=%zu\n",
+           pages_w1, pages_w2);
+    fflush(stdout);
+    assert(pages_w2 == pages_w1);
+#endif
+    assert(main_hold[0] == 0xCAFEBABEULL);
+    pion_rc_dec(main_hold);
+    pion_rc_dec(gate);
+    pion_rc_dec(ready_ch);
+    pion_rc_dec(go_ch);
+    pion_rt_trim();
+    printf("[PASS] mt_slab_short_lived_bounded (300 rounds x 2 workers + 8->1->7 anti-hoard)\n");
+}
+
+static void slab_partial_trim_worker(void *arg) {
+    (void)arg;
+    for (int c = 0; c < 6; c++) {
+        uint64_t *a = (uint64_t *)pion_alloc(g_slab_short_payloads[c], PION_TAG_STRUCT, NULL);
+        uint64_t *b = (uint64_t *)pion_alloc(g_slab_short_payloads[c], PION_TAG_STRUCT, NULL);
+        a[0] = (uint64_t)(0x11110000u + c);
+        b[0] = (uint64_t)(0x22220000u + c);
+        pion_rc_dec(a);
+        pion_rc_dec(b);
+    }
+}
+
+static void test_mt_slab_partial_page_trim(int expect_zero) {
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_base = pion_test_slab_vm_page_count();
+    if (expect_zero) assert(pages_base == 0);
+#else
+    (void)expect_zero;
+#endif
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_partial_trim_worker, NULL);
+    pion_scope_end(sc);
+
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_after = pion_test_slab_vm_page_count();
+    if (expect_zero) {
+        assert(pages_after == 0);
+    } else {
+        assert(pages_after <= pages_base);
+    }
+#endif
+    /* Verify subsequent alloc/free on main and a fresh worker still work cleanly. */
+    for (int c = 0; c < 6; c++) {
+        uint64_t *p = (uint64_t *)pion_alloc(g_slab_short_payloads[c], PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)(0x33330000u + c);
+        assert(p[0] == (uint64_t)(0x33330000u + c));
+        pion_rc_dec(p);
+    }
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, slab_partial_trim_worker, NULL);
+    pion_scope_end(sc);
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_final = pion_test_slab_vm_page_count();
+    if (expect_zero) {
+        assert(pages_final == 0);
+    } else {
+        assert(pages_final <= pages_base);
+    }
+#endif
+    printf("[PASS] mt_slab_partial_page_trim (partial pages released on trim + post-trim alloc OK)\n");
+}
+
+static void test_mt_slab_partial_trim_race(void) {
+    void *ch = pion_chan_new(16, 1);
+    for (int r = 0; r < 48; r++) {
+        void *sc = pion_scope_begin();
+        for (int w = 0; w < 4; w++) {
+            SlabShortCtx *ctx = (SlabShortCtx *)pion_alloc((uint32_t)sizeof(SlabShortCtx),
+                                                           PION_TAG_STRUCT, slab_short_ctx_drop);
+            pion_rc_inc(ch);
+            ctx->ch = ch;
+            ctx->round = r;
+            ctx->worker_id = w;
+            pion_scope_spawn(sc, slab_short_lived_worker, ctx);
+            pion_rc_dec(ctx);
+        }
+        /* Concurrently trim while workers allocate, exit, and push to partial/remote. */
+        pion_rt_trim();
+        for (int w = 0; w < 4; w++) {
+            int64_t v = 0;
+            assert(pion_chan_recv(ch, &v) == 1);
+            PionArray *arr = (PionArray *)(uintptr_t)v;
+            assert(pion_arr_len(arr) == 24);
+            pion_rc_dec(arr);
+            if (w == 1) pion_rt_trim();
+        }
+        pion_scope_end(sc);
+        pion_rt_trim();
+    }
+    pion_rc_dec(ch);
+    pion_rt_trim();
+    printf("[PASS] mt_slab_partial_trim_race (48 rounds x 4 concurrent workers + concurrent trim)\n");
 }
 
 static void large_vm_mt_worker(void *arg) {
@@ -9206,8 +9453,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--rc-owner-death") == 0 && i + 1 < argc) {
             return rc_owner_death_child(argv[i + 1]);
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
+            test_mt_slab_partial_page_trim(1);
             test_mt_scope_auto_reap();
             test_mt_slab_exit_handoff();
+            test_mt_slab_short_lived_bounded();
+            test_mt_slab_partial_trim_race();
+            return 0;
+        } else if (strcmp(argv[i], "--slab-short-lived") == 0) {
+            test_mt_slab_short_lived_bounded();
             return 0;
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
@@ -9286,6 +9539,9 @@ int main(int argc, char **argv) {
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();
+    test_mt_slab_short_lived_bounded();
+    test_mt_slab_partial_page_trim(0);
+    test_mt_slab_partial_trim_race();
     test_large_vm_reclaim_and_mt(argc, argv);
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
