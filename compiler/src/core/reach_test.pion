@@ -651,3 +651,345 @@ test "reach: mutual recursion SCC and reach-snap-v1 diff with filter and fallbac
   assert_true(sel_json.contains("\"rules\":\"affected-v1\""), "rules")
   assert_true(sel_json.contains("\"why\":[{\"pkg\":\"m\",\"name\":\"t_rec\",\"reason\":\"changed\"}]"), "why")
 }
+
+///|
+test "reach: linkage prefixes in any order (export/section/thread and two-string section)" {
+  let ssa0 =
+    #|export section ".rodata" data $pion_embed_deadbeef = align 8 { b "hello", b 0 }
+    #|export section ".rodata" "a" data $sec_two_str = { l $target_fn }
+    #|section ".rodata" export data $sec_after = { w 1 }
+    #|export thread data $tls_d = { w 0 }
+    #|export section ".text" function $sec_fn() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $target_fn() {
+    #|@start
+    #|    %x =w copy 1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %a =l copy $pion_embed_deadbeef
+    #|    %b =l copy $sec_two_str
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_embed_mod =
+    #|export section ".rodata" data $pion_embed_deadbeef = align 8 { b "world", b 0 }
+    #|export section ".rodata" "a" data $sec_two_str = { l $target_fn }
+    #|section ".rodata" export data $sec_after = { w 1 }
+    #|export thread data $tls_d = { w 0 }
+    #|export section ".text" function $sec_fn() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $target_fn() {
+    #|@start
+    #|    %x =w copy 1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %a =l copy $pion_embed_deadbeef
+    #|    %b =l copy $sec_two_str
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_target_mod =
+    #|export section ".rodata" data $pion_embed_deadbeef = align 8 { b "hello", b 0 }
+    #|export section ".rodata" "a" data $sec_two_str = { l $target_fn }
+    #|section ".rodata" export data $sec_after = { w 1 }
+    #|export thread data $tls_d = { w 0 }
+    #|export section ".text" function $sec_fn() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $target_fn() {
+    #|@start
+    #|    %x =w copy 2
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %a =l copy $pion_embed_deadbeef
+    #|    %b =l copy $sec_two_str
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let u0 = reach_scan_ssa(ssa0, "k_sec0")
+  let u_embed = reach_scan_ssa(ssa_embed_mod, "k_sec1")
+  let u_target = reach_scan_ssa(ssa_target_mod, "k_sec2")
+
+  assert_eq(u0.nodes.length(), 8)
+  assert_eq(u0.nodes[0].sym, "pion_embed_deadbeef")
+  assert_eq(u0.nodes[0].kind, "D")
+  assert_eq(u0.nodes[0].is_export, true)
+  assert_true(
+    u0.nodes[0].body_hash != u_embed.nodes[0].body_hash,
+    "modifying export section .rodata bytes must change body_hash",
+  )
+
+  assert_eq(u0.nodes[1].sym, "sec_two_str")
+  assert_eq(u0.nodes[1].kind, "D")
+  assert_eq(u0.nodes[1].is_export, true)
+  assert_eq(u0.nodes[1].edges.length(), 1)
+  assert_eq(u0.nodes[1].edges[0], "target_fn")
+
+  assert_eq(u0.nodes[2].sym, "sec_after")
+  assert_eq(u0.nodes[2].kind, "D")
+  assert_eq(u0.nodes[2].is_export, true)
+
+  assert_eq(u0.nodes[3].sym, "tls_d")
+  assert_eq(u0.nodes[3].kind, "D")
+  assert_eq(u0.nodes[3].is_export, true)
+
+  assert_eq(u0.nodes[4].sym, "sec_fn")
+  assert_eq(u0.nodes[4].kind, "F")
+  assert_eq(u0.nodes[4].is_export, true)
+
+  let fp0 = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u0 }],
+    0,
+    ["t0"],
+    false,
+    [],
+    false,
+  ) {
+    Ok(v) => v.test_fps[0]
+    Err(e) => panic(e)
+  }
+  let fp_embed = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u_embed }],
+    0,
+    ["t0"],
+    false,
+    [],
+    false,
+  ) {
+    Ok(v) => v.test_fps[0]
+    Err(e) => panic(e)
+  }
+  let fp_target = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u_target }],
+    0,
+    ["t0"],
+    false,
+    [],
+    false,
+  ) {
+    Ok(v) => v.test_fps[0]
+    Err(e) => panic(e)
+  }
+  assert_true(fp0 != fp_embed, "modifying export section .rodata must change test_fp")
+  assert_true(fp0 != fp_target, "edge through two-string section data must propagate to test_fp")
+}
+
+///|
+test "reach: chunk-promoted pion_pkg_u<8hex>_pion_cstr noline (slow and fast paths)" {
+  let ssa_42 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_pkg_u5842c042_pion_cstr_1, l $pion_pkg_u5842c042_pion_cstr_2, w 42)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_pkg_u5842c042_pion_cstr_3, w 42)
+    #|    call $other(l $pion_pkg_u5842c042_pion_cstr_2, w 42)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_99 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_pkg_u5842c042_pion_cstr_1, l $pion_pkg_u5842c042_pion_cstr_2, w 99)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_pkg_u5842c042_pion_cstr_3, w 99)
+    #|    call $other(l $pion_pkg_u5842c042_pion_cstr_2, w 42)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_other_99 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_pkg_u5842c042_pion_cstr_1, l $pion_pkg_u5842c042_pion_cstr_2, w 42)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_pkg_u5842c042_pion_cstr_3, w 42)
+    #|    call $other(l $pion_pkg_u5842c042_pion_cstr_2, w 99)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  // Non-8-hex fake prefix must NOT strip line number.
+  let ssa_fake_42 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_cstr_1, l $pion_pkg_u123_pion_cstr_2, w 42)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_fake_99 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_cstr_1, l $pion_pkg_u123_pion_cstr_2, w 99)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let fast_h = fn(s : String) -> String { sha256_hex(s) }
+  let u42_slow = reach_scan_ssa(ssa_42, "k0")
+  let u99_slow = reach_scan_ssa(ssa_99, "k1")
+  let uoth_slow = reach_scan_ssa(ssa_other_99, "k2")
+  let u42_fast = reach_scan_ssa(ssa_42, "k0", fast_hash_str=Some(fast_h))
+  let u99_fast = reach_scan_ssa(ssa_99, "k1", fast_hash_str=Some(fast_h))
+  let uoth_fast = reach_scan_ssa(ssa_other_99, "k2", fast_hash_str=Some(fast_h))
+
+  assert_eq(u42_slow.nodes[0].body_hash, u99_slow.nodes[0].body_hash)
+  assert_eq(u42_fast.nodes[0].body_hash, u99_fast.nodes[0].body_hash)
+  assert_eq(u42_slow.nodes[0].body_hash, u42_fast.nodes[0].body_hash)
+  assert_true(
+    u42_slow.nodes[0].body_hash != uoth_slow.nodes[0].body_hash,
+    "non-panic call with chunk cstr must alter slow hash",
+  )
+  assert_true(
+    u42_fast.nodes[0].body_hash != uoth_fast.nodes[0].body_hash,
+    "non-panic call with chunk cstr must alter fast hash",
+  )
+
+  let ufake42_slow = reach_scan_ssa(ssa_fake_42, "kf0")
+  let ufake99_slow = reach_scan_ssa(ssa_fake_99, "kf1")
+  let ufake42_fast = reach_scan_ssa(ssa_fake_42, "kf0", fast_hash_str=Some(fast_h))
+  let ufake99_fast = reach_scan_ssa(ssa_fake_99, "kf1", fast_hash_str=Some(fast_h))
+  assert_true(
+    ufake42_slow.nodes[0].body_hash != ufake99_slow.nodes[0].body_hash,
+    "short non-8-hex prefix must not strip line in slow path",
+  )
+  assert_true(
+    ufake42_fast.nodes[0].body_hash != ufake99_fast.nodes[0].body_hash,
+    "short non-8-hex prefix must not strip line in fast path",
+  )
+}
+
+///|
+test "reach: common linkage and tab-separated prefixes/keywords" {
+  let ssa =
+    "export common data $comm_d = { z 8 }\n" +
+    "export\tsection\t\".rodata\"\tdata\t$tab_d = { w 7 }\n" +
+    "export\tfunction\t$tab_fn() {\n@start\n    ret\n}\n"
+  let u = reach_scan_ssa(ssa, "k_tab")
+  assert_eq(u.nodes.length(), 3)
+  assert_eq(u.nodes[0].sym, "comm_d")
+  assert_eq(u.nodes[0].kind, "D")
+  assert_eq(u.nodes[0].is_export, true)
+  assert_eq(u.nodes[1].sym, "tab_d")
+  assert_eq(u.nodes[1].kind, "D")
+  assert_eq(u.nodes[1].is_export, true)
+  assert_eq(u.nodes[2].sym, "tab_fn")
+  assert_eq(u.nodes[2].kind, "F")
+  assert_eq(u.nodes[2].is_export, true)
+}
+
+///|
+test "reach: opaque native excludes chunk-promoted hidden data roots but preserves transitive edges" {
+  assert_true(reach_is_chunk_promoted_sym("pion_pkg_u5842c042_pion_str_1"), "valid chunk promoted sym")
+  assert_true(!reach_is_chunk_promoted_sym("pion_pkg_u5842c042_"), "empty suffix not promoted")
+  assert_true(!reach_is_chunk_promoted_sym("pion_pkg_u123_pion_str_1"), "short hex not promoted")
+  assert_true(!reach_is_chunk_promoted_sym("pion_pkg_u5842C042_pion_str_1"), "uppercase hex not promoted")
+  assert_true(!reach_is_chunk_promoted_sym("pion_const_foo"), "normal export data not promoted")
+
+  let ssa_base =
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_1 = { b "unreached-v1", b 0 }
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_2 = { b "exported-v1", b 0 }
+    #|export data $pion_const_foo = align 8 { l $pion_pkg_u5842c042_pion_str_2 }
+    #|function $unreached_fn() {
+    #|@start
+    #|    %s =l copy $pion_pkg_u5842c042_pion_str_1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_unreached_str_mod =
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_1 = { b "unreached-v2", b 0 }
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_2 = { b "exported-v1", b 0 }
+    #|export data $pion_const_foo = align 8 { l $pion_pkg_u5842c042_pion_str_2 }
+    #|function $unreached_fn() {
+    #|@start
+    #|    %s =l copy $pion_pkg_u5842c042_pion_str_1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_exported_str_mod =
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_1 = { b "unreached-v1", b 0 }
+    #|export section ".rodata" data $pion_pkg_u5842c042_pion_str_2 = { b "exported-v2", b 0 }
+    #|export data $pion_const_foo = align 8 { l $pion_pkg_u5842c042_pion_str_2 }
+    #|function $unreached_fn() {
+    #|@start
+    #|    %s =l copy $pion_pkg_u5842c042_pion_str_1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let run_opaque_fp = fn(ssa : String) -> String {
+    let u = reach_scan_ssa(ssa, "ko")
+    let bu = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u }]
+    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic("unexpected err: " + e)
+    }
+  }
+  let fp_base = run_opaque_fp(ssa_base)
+  let fp_unreached_mod = run_opaque_fp(ssa_unreached_str_mod)
+  let fp_exported_mod = run_opaque_fp(ssa_exported_str_mod)
+  assert_eq(fp_base, fp_unreached_mod)
+  assert_true(
+    fp_base != fp_exported_mod,
+    "chunk-promoted data referenced by real export data must still propagate under opaque native",
+  )
+}

@@ -427,6 +427,26 @@ pub fn reach_is_test_framework_data(sym : String) -> Bool {
 }
 
 ///|
+/// True iff `sym` is a chunk-promoted internal symbol (`pion_pkg_u<8 lowercase hex>_<rest>`).
+///| These symbols are hidden/private extern (ELF `STV_HIDDEN` / Mach-O `N_PEXT`),
+///| not public FFI exports, so they must not become opaque-native export data roots
+///| (they remain in `export_map` for normal cross-chunk edge propagation).
+pub fn reach_is_chunk_promoted_sym(sym : String) -> Bool {
+  if sym.length() <= 19 ||
+    !reach_slice_starts_with(sym, 0, sym.length(), "pion_pkg_u") {
+    return false
+  }
+  let mut k = 0
+  while k < 8 {
+    if !reach_is_lower_hex(sym.code_unit_at(10 + k)) {
+      return false
+    }
+    k = k + 1
+  }
+  sym.code_unit_at(18) == 95
+}
+
+///|
 /// Scans `s[start..end_pos]` for QBE `$sym` references outside `"..."` strings
 ///| and records unique symbol names into `edges` via `seen`.
 fn reach_scan_line_edges(
@@ -481,9 +501,93 @@ fn reach_scan_line_edges(
 }
 
 ///|
+fn reach_is_lower_hex(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+///|
+/// Skips a QBE `"..."` quoted string starting at `pos` (handling `\\` / `\"`).
+///| Returns `pos` unchanged if `s[pos]` is not `"`.
+fn reach_skip_qbe_str(s : String, pos : Int, end_pos : Int) -> Int {
+  if pos >= end_pos || s.code_unit_at(pos) != 34 {
+    return pos
+  }
+  let mut p = pos + 1
+  while p < end_pos {
+    let ch = s.code_unit_at(p)
+    if ch == 92 && p + 1 < end_pos {
+      p = p + 2
+      continue
+    }
+    if ch == 34 {
+      return p + 1
+    }
+    p = p + 1
+  }
+  p
+}
+
+///|
+/// Matches `, l $pion_cstr_` or `, l $pion_pkg_u<8 lowercase hex>_pion_cstr_`
+///| at `p` in `ssa[..line_end]`. Returns the offset immediately after
+///| `pion_cstr_` on match, or -1 otherwise.
+fn reach_match_noline_cstr_end(ssa : String, p : Int, line_end : Int) -> Int {
+  if reach_slice_starts_with(ssa, p, line_end, ", l $pion_cstr_") {
+    return p + 15
+  }
+  if p + 34 <= line_end &&
+    reach_slice_starts_with(ssa, p, line_end, ", l $pion_pkg_u") {
+    let hex_start = p + 15
+    let mut k = 0
+    while k < 8 {
+      if !reach_is_lower_hex(ssa.code_unit_at(hex_start + k)) {
+        return -1
+      }
+      k = k + 1
+    }
+    if reach_slice_starts_with(ssa, hex_start + 8, line_end, "_pion_cstr_") {
+      return hex_start + 19
+    }
+  }
+  -1
+}
+
+///|
+/// Locates the start offset of `<line>` in the last
+///| `, l $pion_cstr_<digits>, w <line>)` or
+///| `, l $pion_pkg_u<8 lowercase hex>_pion_cstr_<digits>, w <line>)`
+///| on a `call $pion_panic(` / `call $pion_debug_assert(` line, or -1.
+fn reach_find_noline_num_start(ssa : String, t0 : Int, line_end : Int) -> Int {
+  let mut match_num_start = -1
+  let mut p = t0
+  while p + 15 < line_end {
+    let id_start = reach_match_noline_cstr_end(ssa, p, line_end)
+    if id_start >= 0 {
+      let mut q = id_start
+      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
+        q = q + 1
+      }
+      if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
+        let ns = q + 4
+        let mut ne = ns
+        while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
+          ne = ne + 1
+        }
+        if ne > ns && ne < line_end && ssa.code_unit_at(ne) == 41 {
+          match_num_start = ns
+        }
+      }
+    }
+    p = p + 1
+  }
+  match_num_start
+}
+
+///|
 /// Strict `noline` hash feeder for function body lines:
 ///| ONLY on `call $pion_panic(` or `call $pion_debug_assert(` lines, replaces the
-///| `w <line>` immediate immediately following `, l $pion_cstr_<id>` with `w L`.
+///| `w <line>` immediate immediately following `, l $pion_cstr_<id>` (or its
+///| chunk-promoted `$pion_pkg_u<8hex>_pion_cstr_<id>` form) with `w L`.
 ///| Every other line is hashed verbatim.
 fn reach_hash_fn_line_noline(
   h : ReachSha256,
@@ -500,34 +604,13 @@ fn reach_hash_fn_line_noline(
     reach_sha256_push_byte(h, 10)
     return
   }
-  // Locate the last `, l $pion_cstr_<digits>, w <digits>)` pattern on this call line.
-  let pat = ", l $pion_cstr_"
-  let plen = pat.length()
-  let mut match_num_start = -1
-  let mut match_num_end = -1
-  let mut p = t0
-  while p + plen < line_end {
-    if reach_slice_starts_with(ssa, p, line_end, pat) {
-      let mut q = p + plen
-      let id_start = q
-      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
-        q = q + 1
-      }
-      if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
-        let ns = q + 4
-        let mut ne = ns
-        while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
-          ne = ne + 1
-        }
-        if ne > ns && ne < line_end && ssa.code_unit_at(ne) == 41 {
-          match_num_start = ns
-          match_num_end = ne
-        }
-      }
-    }
-    p = p + 1
-  }
+  let match_num_start = reach_find_noline_num_start(ssa, t0, line_end)
   if match_num_start >= 0 {
+    let mut match_num_end = match_num_start
+    while match_num_end < line_end &&
+      reach_is_digit(ssa.code_unit_at(match_num_end)) {
+      match_num_end = match_num_end + 1
+    }
     reach_sha256_update_slice(h, ssa, line_start, match_num_start)
     reach_sha256_push_byte(h, 76) // 'L'
     reach_sha256_update_slice(h, ssa, match_num_end, line_end)
@@ -588,33 +671,13 @@ fn reach_sb_fn_line_noline(
     sb.write_char('\n')
     return
   }
-  let pat = ", l $pion_cstr_"
-  let plen = pat.length()
-  let mut match_num_start = -1
-  let mut match_num_end = -1
-  let mut p = t0
-  while p + plen < line_end {
-    if reach_slice_starts_with(ssa, p, line_end, pat) {
-      let mut q = p + plen
-      let id_start = q
-      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
-        q = q + 1
-      }
-      if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
-        let ns = q + 4
-        let mut ne = ns
-        while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
-          ne = ne + 1
-        }
-        if ne > ns && ne < line_end && ssa.code_unit_at(ne) == 41 {
-          match_num_start = ns
-          match_num_end = ne
-        }
-      }
-    }
-    p = p + 1
-  }
+  let match_num_start = reach_find_noline_num_start(ssa, t0, line_end)
   if match_num_start >= 0 {
+    let mut match_num_end = match_num_start
+    while match_num_end < line_end &&
+      reach_is_digit(ssa.code_unit_at(match_num_end)) {
+      match_num_end = match_num_end + 1
+    }
     sb.write_string(slice_str(ssa, line_start, match_num_start))
     sb.write_char('L')
     sb.write_string(slice_str(ssa, match_num_end, line_end))
@@ -670,35 +733,38 @@ pub fn reach_scan_ssa(
       if p >= line_end || ssa.code_unit_at(p) == 35 {
         continue
       }
-      // Optional `section "..."` prefix (e.g. `section ".rodata" data $...`).
-      if reach_slice_starts_with(ssa, p, line_end, "section ") {
-        p = reach_skip_ws(ssa, p + 8, line_end)
-        if p < line_end && ssa.code_unit_at(p) == 34 {
-          p = p + 1
-          while p < line_end {
-            let ch = ssa.code_unit_at(p)
-            if ch == 92 && p + 1 < line_end {
-              p = p + 2
-              continue
-            }
-            if ch == 34 {
-              p = p + 1
-              break
-            }
-            p = p + 1
+      // Optional linkage prefixes in any order: `export`, `thread`, `common`,
+      // `section "<name>" ["<flags>"]`.
+      let mut is_exp = false
+      while p < line_end {
+        if reach_slice_starts_with(ssa, p, line_end, "export ") ||
+          reach_slice_starts_with(ssa, p, line_end, "export\t") {
+          is_exp = true
+          p = reach_skip_ws(ssa, p + 7, line_end)
+        } else if reach_slice_starts_with(ssa, p, line_end, "thread ") ||
+          reach_slice_starts_with(ssa, p, line_end, "thread\t") {
+          p = reach_skip_ws(ssa, p + 7, line_end)
+        } else if reach_slice_starts_with(ssa, p, line_end, "common ") ||
+          reach_slice_starts_with(ssa, p, line_end, "common\t") {
+          p = reach_skip_ws(ssa, p + 7, line_end)
+        } else if reach_slice_starts_with(ssa, p, line_end, "section ") ||
+          reach_slice_starts_with(ssa, p, line_end, "section\t") {
+          p = reach_skip_ws(ssa, p + 8, line_end)
+          let after_name = reach_skip_qbe_str(ssa, p, line_end)
+          if after_name == p {
+            break
           }
-          p = reach_skip_ws(ssa, p, line_end)
+          p = reach_skip_ws(ssa, after_name, line_end)
+          let after_flags = reach_skip_qbe_str(ssa, p, line_end)
+          if after_flags > p {
+            p = reach_skip_ws(ssa, after_flags, line_end)
+          }
+        } else {
+          break
         }
       }
-      let mut is_exp = false
-      if reach_slice_starts_with(ssa, p, line_end, "export ") {
-        is_exp = true
-        p = reach_skip_ws(ssa, p + 7, line_end)
-      }
-      if reach_slice_starts_with(ssa, p, line_end, "thread ") {
-        p = reach_skip_ws(ssa, p + 7, line_end)
-      }
-      if reach_slice_starts_with(ssa, p, line_end, "function ") {
+      if reach_slice_starts_with(ssa, p, line_end, "function ") ||
+        reach_slice_starts_with(ssa, p, line_end, "function\t") {
         // Find `$sym` before `(`.
         let mut dpos = p + 9
         while dpos < line_end &&
@@ -752,7 +818,8 @@ pub fn reach_scan_ssa(
             }
           }
         }
-      } else if reach_slice_starts_with(ssa, p, line_end, "data ") {
+      } else if reach_slice_starts_with(ssa, p, line_end, "data ") ||
+        reach_slice_starts_with(ssa, p, line_end, "data\t") {
         let mut dpos = p + 5
         while dpos < line_end &&
           ssa.code_unit_at(dpos) != 36 &&
@@ -1250,7 +1317,9 @@ pub fn reach_compute_pkg_fingerprints(
         }
         export_map.set(nd.sym, nid)
         node_canon.push("E\t" + nd.kind + "\t" + nd.sym)
-        if nd.kind == "D" && !reach_is_test_framework_data(nd.sym) {
+        if nd.kind == "D" &&
+          !reach_is_test_framework_data(nd.sym) &&
+          !reach_is_chunk_promoted_sym(nd.sym) {
           export_data_syms.push(nd.sym)
         }
       } else {
