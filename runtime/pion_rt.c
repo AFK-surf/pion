@@ -220,6 +220,7 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
 #define PION_ERROR_MESSAGES(X) \
     X(oom, "out of memory") \
     X(freeze_owner, "pion_rc_freeze called from non-owning thread") \
+    X(rc_owner, "rc on non-owning thread") \
     X(length, "container length exceeds maximum") \
     X(str_index, "string index out of bounds") \
     X(slice, "string slice out of bounds") \
@@ -1557,7 +1558,8 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
     PionHeader *hdr = pion_hdr(obj);
     uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : PION_TLS_HOT()->tid;
-    if (__builtin_expect(hdr->owner_tid == cur_tid && cur_tid != 0u, 1)) {
+    uint32_t owner_tid = hdr->owner_tid;
+    if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
         hdr->local_rc++;
 #ifdef PION_PROF
         pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
@@ -1570,6 +1572,9 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
 #endif
         return;
     }
+    /* Another thread's unfrozen object: its local_rc is not ours to touch, and
+     * counting it in shared_rc would let a 1 -> 0 drop free a live object. */
+    if (__builtin_expect(owner_tid != 0u, 0)) PION_FAIL(rc_owner);
     if (__builtin_expect(!mt, 1)) {
         uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
         atomic_store_explicit(&hdr->shared_rc, rc + 1u, memory_order_relaxed);
@@ -1586,7 +1591,8 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     PionHeader *hdr = pion_hdr(obj);
     uint32_t mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : PION_TLS_HOT()->tid;
-    if (__builtin_expect(hdr->owner_tid == cur_tid && cur_tid != 0u, 1)) {
+    uint32_t owner_tid = hdr->owner_tid;
+    if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
 #ifdef PION_PROF
         pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
 #endif
@@ -1604,6 +1610,7 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
 #endif
         return;
     }
+    if (__builtin_expect(owner_tid != 0u, 0)) PION_FAIL(rc_owner);
     if (__builtin_expect(!mt, 1)) {
         uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
         atomic_store_explicit(&hdr->shared_rc, rc - 1u, memory_order_relaxed);
@@ -1650,7 +1657,8 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
         else pion_rc_dec(child);
 #else
         PionHeader *hdr = pion_hdr(child);
-        if (__builtin_expect(hdr->owner_tid == cur_tid && cur_tid != 0u, 1)) {
+        uint32_t owner_tid = hdr->owner_tid;
+        if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
             if (!is_dec) {
                 hdr->local_rc++;
             } else if (__builtin_expect(--hdr->local_rc == 0u, 0)) {
@@ -1660,6 +1668,8 @@ static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int i
             }
         } else if (hdr->flags & PION_FLAG_IMMORTAL) {
             continue;
+        } else if (__builtin_expect(owner_tid != 0u, 0)) {
+            PION_FAIL(rc_owner);
         } else if (__builtin_expect(!mt, 1)) {
             /* Single-threaded frozen object (`owner_tid == 0`): update shared_rc
              * inline without calling out to `pion_rc_inc` / `pion_rc_dec`. */
@@ -2880,9 +2890,11 @@ PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
     if (!sb) return pion_bytes_alloc_uninit(0);
     PionHeader *hdr = pion_hdr(sb);
+    int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_tls_raw()->tid;
     if (sb->len > 0 && !(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
         sb->data && sb->cap > 0 &&
-        hdr->owner_tid != 0 && hdr->local_rc == 1u &&
+        hdr->owner_tid == cur_tid && cur_tid != 0u && hdr->local_rc == 1u &&
         atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
         PionBytes *out = (PionBytes *)pion_alloc_uninit(
             (uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);

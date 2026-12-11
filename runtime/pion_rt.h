@@ -53,7 +53,7 @@ typedef enum PionTag {
 typedef struct PionHeader {
     uint32_t owner_tid;         /* Thread ID of creator; 0 = FROZEN/SHARED (atomic mode) */
     uint32_t local_rc;          /* Non-atomic RC used while owner_tid == current_tid */
-    pion_atomic_u32 shared_rc;  /* Atomic RC used once owner_tid == 0 (or cross-thread dec) */
+    pion_atomic_u32 shared_rc;  /* Atomic RC used once owner_tid == 0 (frozen) */
     uint16_t type_tag;          /* PionTag */
     uint16_t flags;             /* bit 0: FROZEN, bit 1: IMMORTAL, bit 2: SLAB, bit 3: DEEP_FROZEN (owner_tid==0) / DEFERRED_IMM (owner_tid!=0), bits 4..7: slab cls, bit 12: DROP_MASK, bit 13: DROP_OPS, bit 14: CLO_FREEZE, bit 15: NAMED_FN */
     PionDropFn drop_fn;         /* Nullable destructor for releasing child pointers */

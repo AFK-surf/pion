@@ -64,6 +64,7 @@ static const char *pion_test_tmpdir(void) {
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -8944,6 +8945,195 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
     printf("[PASS] zero_copy_fs_read_and_chan_closed (1B..2MiB String/Bytes, slice, closed-chan RC=1)\n");
 }
 
+/* Cross-thread RC on unfrozen objects (SPEC.md §4.2 `pion_rc_inc`, `pion_enter_mt` (5)).
+ * An object with `owner_tid != 0` belongs to that thread: another thread's
+ * `pion_rc_inc` / `pion_rc_dec` / `pion_rc_{inc,dec}_mask` aborts with
+ * "rc on non-owning thread" instead of counting it in `shared_rc` (where a
+ * 1 -> 0 drop freed the owner's live object and the owner's next release freed
+ * it again). Each abort runs in a child (`--rc-owner-death <case>`) whose stderr
+ * goes to the file named by PION_RC_OWNER_ERR. */
+static void *g_ro_live;
+static void *g_ro_frozen;
+static void *g_ro_sb;
+static int g_ro_sb_lazy;
+static char *g_ro_sb_data;
+static int g_ro_sb_stolen;
+
+static void rc_owner_foreign_body(const char *mode) {
+    if (strcmp(mode, "strbuf") == 0) {
+        if (!g_ro_sb_lazy) (void)pion_cur_tid();
+        void *b = pion_strbuf_take_bytes(g_ro_sb);
+        g_ro_sb_stolen = ((PionBytes *)b)->data == (uint8_t *)g_ro_sb_data;
+        pion_rc_dec(b);
+        return;
+    }
+    int lazy = strncmp(mode, "lazy_", 5) == 0;
+    const char *op = lazy ? mode + 5 : mode;
+    void *imm = (void *)kImmortalHello;
+    if (!lazy) {
+        if (pion_cur_tid() <= 1u) {
+            fprintf(stderr, "rc_owner: foreign thread got tid %llu\n", (unsigned long long)pion_cur_tid());
+            fflush(stderr);
+            _exit(91);
+        }
+    } else {
+        /* Still lazy (tid 0): frozen and immortal objects take the shared paths. */
+        void *ok_slots[2] = { g_ro_frozen, imm };
+        pion_rc_inc(g_ro_frozen);
+        pion_rc_dec(g_ro_frozen);
+        pion_rc_inc(imm);
+        pion_rc_dec(imm);
+        pion_rc_inc_mask(ok_slots, 3u);
+        pion_rc_dec_mask(ok_slots, 3u);
+    }
+    void *slots[2] = { g_ro_frozen, g_ro_live };
+    if (strcmp(op, "inc") == 0) {
+        pion_rc_inc(g_ro_live);
+    } else if (strcmp(op, "dec") == 0) {
+        pion_rc_dec(g_ro_live);
+    } else if (strcmp(op, "incdec") == 0) {
+        pion_rc_inc(g_ro_live);
+        pion_rc_dec(g_ro_live);
+    } else if (strcmp(op, "mask_inc") == 0) {
+        pion_rc_inc_mask(slots, 3u);
+    } else if (strcmp(op, "mask_dec") == 0) {
+        pion_rc_dec_mask(slots, 3u);
+    } else {
+        fprintf(stderr, "rc_owner: unknown case %s\n", mode);
+        fflush(stderr);
+        _exit(92);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI rc_owner_thread(LPVOID p) {
+    rc_owner_foreign_body((const char *)p);
+    return 0;
+}
+#else
+static void *rc_owner_thread(void *p) {
+    rc_owner_foreign_body((const char *)p);
+    return NULL;
+}
+#endif
+
+/* A raw OS thread, not a `scope` worker: it enters with lazy tid 0. */
+static void rc_owner_run_foreign(const char *mode) {
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, rc_owner_thread, (LPVOID)mode, 0, NULL);
+    assert(th != NULL);
+    assert(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(th);
+#else
+    pthread_t th;
+    assert(pthread_create(&th, NULL, rc_owner_thread, (void *)mode) == 0);
+    assert(pthread_join(th, NULL) == 0);
+#endif
+}
+
+static int rc_owner_death_child(const char *mode) {
+    const char *err = getenv("PION_RC_OWNER_ERR");
+    if (err && !freopen(err, "w", stderr)) return 90;
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
+    /* The monoid shape: initialized while single-threaded (owner tid 1), then
+     * the program enters MT and a host thread touches it. */
+    g_ro_live = test_node_new(1, NULL);
+    g_ro_frozen = test_node_new(2, NULL);
+    pion_rc_inc(g_ro_frozen); /* the mask cases release one reference */
+    pion_rc_freeze(g_ro_frozen);
+    atomic_store(&g_drop_count, 0);
+    pion_enter_mt();
+    assert(pion_cur_tid() == 1u && pion_hdr_owner(g_ro_live) == 1u);
+    rc_owner_run_foreign(mode);
+    /* Reached only without the check: report what the foreign RC did. */
+    PionHeader *h = ((PionHeader *)g_ro_live) - 1;
+    long long drops = (long long)atomic_load(&g_drop_count);
+    if (drops != 0) {
+        fprintf(stderr, "SURVIVED %s: owner's live object destroyed by a foreign thread (drops=%lld)\n", mode, drops);
+    } else {
+        fprintf(stderr, "SURVIVED %s: owner=%u local_rc=%u shared_rc=%u\n", mode, h->owner_tid, h->local_rc,
+                (unsigned)atomic_load(&h->shared_rc));
+    }
+    fflush(stderr);
+    return 0;
+}
+
+static void rc_owner_expect_death(const char *argv0, const char *mode) {
+    char err_path[512];
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    snprintf(err_path, sizeof(err_path), "%s\\pion_rc_owner_%d_%s.err", tmp ? tmp : ".", pion_test_getpid(), mode);
+    assert(_putenv_s("PION_RC_OWNER_ERR", err_path) == 0);
+    const char *args[] = { "test_rt", "--rc-owner-death", mode, NULL };
+    intptr_t rc = _spawnv(_P_WAIT, argv0, args);
+    assert(rc != -1);
+    int died = rc != 0;
+#else
+    const char *tmp = getenv("TMPDIR");
+    snprintf(err_path, sizeof(err_path), "%s/pion_rc_owner_%d_%s.err", tmp && tmp[0] ? tmp : "/tmp", pion_test_getpid(), mode);
+    assert(setenv("PION_RC_OWNER_ERR", err_path, 1) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        execl(argv0, argv0, "--rc-owner-death", mode, (char *)NULL);
+        _exit(127);
+    }
+    assert(pid > 0);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    int died = (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+#endif
+    char buf[4096];
+    size_t n = 0;
+    FILE *f = fopen(err_path, "rb");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+    }
+    buf[n] = 0;
+    (void)remove(err_path);
+    if (!died || !strstr(buf, "rc on non-owning thread")) {
+        fprintf(stderr, "FAIL rc_owner %s: died=%d stderr:\n%s\n", mode, died, buf);
+        exit(1);
+    }
+}
+
+static void test_rc_owner_cross_thread(const char *argv0) {
+    static const char *const cases[] = {
+        "inc", "dec", "incdec", "mask_inc", "mask_dec",
+        "lazy_inc", "lazy_dec", "lazy_mask_inc", "lazy_mask_dec",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        rc_owner_expect_death(argv0, cases[i]);
+    }
+    /* pion_strbuf_take_bytes steals the buffer only for its owner thread:
+     * a foreign thread (tid assigned or lazy) and a frozen buffer copy. */
+    for (int lazy = 0; lazy < 2; lazy++) {
+        g_ro_sb = pion_strbuf_new(32);
+        for (int i = 0; i < 48; i++) pion_strbuf_push_byte(g_ro_sb, 'a' + (i % 26));
+        assert(pion_hdr_owner(g_ro_sb) == (uint32_t)pion_cur_tid());
+        g_ro_sb_data = ((PionStrBuf *)g_ro_sb)->data;
+        g_ro_sb_lazy = lazy;
+        g_ro_sb_stolen = -1;
+        rc_owner_run_foreign("strbuf");
+        assert(g_ro_sb_stolen == 0);
+        pion_rc_dec(g_ro_sb);
+    }
+    void *sb = pion_strbuf_new(32);
+    for (int i = 0; i < 48; i++) pion_strbuf_push_byte(sb, 'z');
+    char *frozen_data = ((PionStrBuf *)sb)->data;
+    pion_rc_freeze(sb);
+    void *b = pion_strbuf_take_bytes(sb);
+    assert(pion_bytes_len(b) == 48 && ((PionBytes *)b)->data != (uint8_t *)frozen_data);
+    pion_rc_dec(b);
+    pion_rc_dec(sb);
+    printf("[PASS] rc_owner_cross_thread (foreign inc/dec/mask abort, lazy tid 0, strbuf take)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8967,6 +9157,8 @@ int main(int argc, char **argv) {
             return test_tl_owner_exit(0);
         } else if (strcmp(argv[i], "--tl-mt-first-exit") == 0) {
             return test_tl_owner_exit(1);
+        } else if (strcmp(argv[i], "--rc-owner-death") == 0 && i + 1 < argc) {
+            return rc_owner_death_child(argv[i + 1]);
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_scope_auto_reap();
             test_mt_slab_exit_handoff();
@@ -9052,6 +9244,7 @@ int main(int argc, char **argv) {
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
+    test_rc_owner_cross_thread(argv[0]);
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
 
     if (run_bench) {
