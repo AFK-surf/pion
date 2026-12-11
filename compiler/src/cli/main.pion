@@ -22361,23 +22361,28 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let want_scale = drv_scale_metrics_path(world).length() > 0
   let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
   let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
+  let want_syms = syms_path.length() > 0
+  let res = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg,
+    cr.tc,
+    release,
+    is_entry,
+    topo_dep_names,
+    is_wasm,
+    if is_wasm { "wasm32" } else { qbe_target },
+    entry_symbol,
+    no_main,
+    j2_mask,
+    want_syms,
+    prof_sites=want_syms && no_inline_rc && !is_wasm,
+    init_symbol=if is_entry { init_symbol } else { "" },
+    embed=embed_tbl,
+  )
+  if res.error_json != "" {
+    let _ = drv_ws_write_worker_result(world, result_path, "DIAG\n" + res.error_json)
+    return 1
+  }
   let final_ssa = if is_wasm {
-    let want_syms = syms_path.length() > 0
-    let res = emit_qbe_package_multi_entry_target_opts_syms(
-      cr.pkg,
-      cr.tc,
-      release,
-      is_entry,
-      topo_dep_names,
-      true,
-      "wasm32",
-      entry_symbol,
-      no_main,
-      j2_mask,
-      want_syms,
-      init_symbol=if is_entry { init_symbol } else { "" },
-      embed=embed_tbl,
-    )
     let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
     let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
       cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
@@ -22390,23 +22395,6 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     }
     ns_ssa
   } else {
-    let want_syms = syms_path.length() > 0
-    let res = emit_qbe_package_multi_entry_target_opts_syms(
-      cr.pkg,
-      cr.tc,
-      release,
-      is_entry,
-      topo_dep_names,
-      false,
-      qbe_target,
-      entry_symbol,
-      no_main,
-      j2_mask,
-      want_syms,
-      prof_sites=want_syms && no_inline_rc,
-      init_symbol=if is_entry { init_symbol } else { "" },
-      embed=embed_tbl,
-    )
     if want_syms && res.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
     }
@@ -24167,22 +24155,31 @@ fn drv_ws_run_dag_ex(
     }
     let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
     let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg,
+      cr.tc,
+      release,
+      is_entry,
+      trans.topo_names[idx],
+      is_wasm,
+      if is_wasm { "wasm32" } else { qbe_target },
+      entry_symbol,
+      no_main,
+      j2_mask,
+      emit_syms,
+      prof_sites=emit_syms && no_inline_rc && !is_wasm,
+      init_symbol=if is_entry { init_symbol } else { "" },
+      embed=pkg_embed[idx].table,
+    )
+    if res.error_json != "" {
+      release_pkg_sf_lock(idx)
+      if idx < min_fail_idx {
+        min_fail_idx = idx
+      }
+      fail_diag[idx] = res.error_json
+      return
+    }
     let final_ssa = if is_wasm {
-      let res = emit_qbe_package_multi_entry_target_opts_syms(
-        cr.pkg,
-        cr.tc,
-        release,
-        is_entry,
-        trans.topo_names[idx],
-        true,
-        "wasm32",
-        entry_symbol,
-        no_main,
-        j2_mask,
-        emit_syms,
-        init_symbol=if is_entry { init_symbol } else { "" },
-        embed=pkg_embed[idx].table,
-      )
       let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
       let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
         cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
@@ -24195,22 +24192,6 @@ fn drv_ws_run_dag_ex(
       }
       ns_ssa
     } else {
-      let res = emit_qbe_package_multi_entry_target_opts_syms(
-        cr.pkg,
-        cr.tc,
-        release,
-        is_entry,
-        trans.topo_names[idx],
-        false,
-        qbe_target,
-        entry_symbol,
-        no_main,
-        j2_mask,
-        emit_syms,
-        prof_sites=emit_syms && no_inline_rc,
-        init_symbol=if is_entry { init_symbol } else { "" },
-        embed=pkg_embed[idx].table,
-      )
       if emit_syms && res.syms_sidecar.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
       }
@@ -28598,7 +28579,7 @@ fn drv_emit_unit_file(
   syms_output : String,
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
-) -> Bool {
+) -> Result[Unit, String] {
   let mask = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
   let want_syms = syms_output.length() > 0
   let res = emit_qbe_unit_entry_target_opts_syms(
@@ -28613,10 +28594,16 @@ fn drv_emit_unit_file(
     prof_sites=want_syms && no_inline_rc,
     init_symbol=init_symbol,
   )
+  if res.error_json != "" {
+    return Err(res.error_json)
+  }
   if want_syms && res.syms_sidecar.length() > 0 {
     let _ = drv_write_cas_text_atomic(world, syms_output, res.syms_sidecar)
   }
-  drv_write_cas_text_atomic(world, output, drv_finish_unit_ssa(res.ssa, release, mask, no_inline_rc))
+  if !drv_write_cas_text_atomic(world, output, drv_finish_unit_ssa(res.ssa, release, mask, no_inline_rc)) {
+    return Err("failed to write CAS unit ssa: " + output)
+  }
+  Ok(())
 }
 
 ///|
@@ -28887,7 +28874,7 @@ fn drv_fsum_path(cache_dir : String, key : String) -> String {
 /// by function key, so equal summaries always encode to equal texts.
 fn drv_fsum_encode(s : FileSigsSummary) -> String {
   let sb = StringBuilder()
-  sb.write_string("fsum3\nh ")
+  sb.write_string("fsum4\nh ")
   sb.write_string(s.sigs_hash)
   sb.write_string("\nu ")
   let mut i = 0
@@ -28896,6 +28883,17 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
       sb.write_string(",")
     }
     sb.write_string(s.const_units[i].to_string())
+    i = i + 1
+  }
+  sb.write_string("\ng ")
+  i = 0
+  while i < s.generic_units.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(s.generic_units[i].to_string())
+    sb.write_string(":")
+    sb.write_string(if i < s.generic_digests.length() { s.generic_digests[i] } else { "" })
     i = i + 1
   }
   sb.write_string("\nb ")
@@ -28934,13 +28932,14 @@ fn drv_fsum_encode(s : FileSigsSummary) -> String {
 
 ///|
 /// Parses `drv_fsum_encode` output; `None` on any malformed or truncated text.
-fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
+fn drv_fsum_decode(txt : String, n_units : Int) -> Option[FileSigsSummary] {
   let lines = drv_split_lines(txt)
-  if lines.length() < 7 || lines[0] != "fsum3" || lines[lines.length() - 1] != "end" {
+  if lines.length() < 8 || lines[0] != "fsum4" || lines[lines.length() - 1] != "end" {
     return None
   }
   if !drv_starts_with(lines[1], "h ") || !drv_starts_with(lines[2], "u ") ||
-    !drv_starts_with(lines[3], "b ") || !drv_starts_with(lines[4], "o ") {
+    !drv_starts_with(lines[3], "g ") || !drv_starts_with(lines[4], "b ") ||
+    !drv_starts_with(lines[5], "o ") {
     return None
   }
   let sigs_hash = slice_str(lines[1], 2, lines[1].length())
@@ -28965,7 +28964,37 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
       pi = pi + 1
     }
   }
-  let bits = slice_str(lines[3], 2, lines[3].length())
+  // `g`: `unit:digest` of each `#generic-body` unit, strictly ascending
+  // units, each digest 64 lower-case hex or empty (unreadable row).
+  let gen_s = slice_str(lines[3], 2, lines[3].length())
+  let generic_units : Array[Int] = []
+  let generic_digests : Array[String] = []
+  if gen_s.length() > 0 {
+    let parts = gen_s.split(",")
+    let mut pi = 0
+    while pi < parts.length() {
+      let kv = parts[pi].split(":")
+      if kv.length() != 2 {
+        return None
+      }
+      let dg = kv[1]
+      if dg.length() != 0 && (dg.length() != 64 || !drv_is_lower_hex_slice(dg, 0, 64)) {
+        return None
+      }
+      match kv[0].to_int() {
+        Some(v) =>
+          if v < 0 || v >= n_units || (generic_units.length() > 0 && v <= generic_units[generic_units.length() - 1]) {
+            return None
+          } else {
+            generic_units.push(v)
+            generic_digests.push(dg)
+          }
+        None => return None
+      }
+      pi = pi + 1
+    }
+  }
+  let bits = slice_str(lines[4], 2, lines[4].length())
   if bits.length() != 4 {
     return None
   }
@@ -28976,22 +29005,22 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
   if (b0 != 48 && b0 != 49) || (b1 != 48 && b1 != 49) || (b2 != 48 && b2 != 49) || (b3 != 48 && b3 != 49) {
     return None
   }
-  let n_order = match slice_str(lines[4], 2, lines[4].length()).to_int() {
+  let n_order = match slice_str(lines[5], 2, lines[5].length()).to_int() {
     Some(v) => v
     None => return None
   }
-  let max_order = lines.length() - 7
+  let max_order = lines.length() - 8
   if n_order < 0 || n_order > max_order {
     return None
   }
-  let e_line = 5 + n_order
+  let e_line = 6 + n_order
   if !drv_starts_with(lines[e_line], "e ") {
     return None
   }
   let order : Array[String] = []
   let mut oi = 0
   while oi < n_order {
-    order.push(lines[5 + oi])
+    order.push(lines[6 + oi])
     oi = oi + 1
   }
   let n_eff = match slice_str(lines[e_line], 2, lines[e_line].length()).to_int() {
@@ -29024,6 +29053,8 @@ fn drv_fsum_decode(txt : String) -> Option[FileSigsSummary] {
     const_has_ambiguous_method: b1 == 49,
     has_main: b2 == 49,
     has_body_extern: b3 == 49,
+    generic_units,
+    generic_digests,
     unit_fn_effects: effects,
   })
 }
@@ -29070,7 +29101,7 @@ fn drv_cached_file_sigs_summary(
     drv_is_regular_file(fsum_p) &&
     drv_cas_pin_and_verify_ex(world, cache_dir, pin, [cas_key], [fsum_p], false) {
     match fs_read_if_exists(world, fsum_p) {
-      Ok(Some(t)) => drv_fsum_decode(t)
+      Ok(Some(t)) => drv_fsum_decode(t, paths.length())
       _ => None
     }
   } else {
@@ -29127,7 +29158,7 @@ fn drv_cached_file_sigs_summary(
           drv_cas_pin_and_verify_ex(world, cache_dir, pin, [fcas_key], [ffsum_p], false) {
           match fs_read_if_exists(world, ffsum_p) {
             Ok(Some(t)) =>
-              match drv_fsum_decode(t) {
+              match drv_fsum_decode(t, paths.length()) {
                 Some(s) => {
                   cached = Some(s)
                   hit_key = fkey
@@ -29347,7 +29378,7 @@ fn drv_cached_file_sigs_summary(
           "` of `" + pkg_name + "` differs from the recomputed one",
         )
       }
-      match drv_fsum_decode(want) {
+      match drv_fsum_decode(want, paths.length()) {
         Some(rt) =>
           if drv_fsum_encode(rt) != want {
             return Err("PION_SIG_VERIFY_DEMAND mismatch: package signature summary of `" + pkg_name + "` does not round-trip")
@@ -29391,6 +29422,7 @@ fn drv_write_unit_usig(
   cache_dir : String,
   usig_base : String,
   file : SourceFile,
+  digest : String,
   in_worker~ : Bool = false,
 ) -> Bool {
   let usig_p = cache_dir + "/usig/" + usig_base + ".sig"
@@ -29399,7 +29431,7 @@ fn drv_write_unit_usig(
   let crash_mode = if in_worker { drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") } else { "" }
   let mut wrote_u = false
   if !drv_is_regular_file(usig_p) {
-    let sig_txt = emit_file_sig_entries_lite(file)
+    let sig_txt = emit_file_sig_entries_lite(file, generic_digest=Some(digest))
     if drv_write_cas_text_atomic(world, usig_p, sig_txt) {
       if crash_mode == "after_sig" {
         c_cli_exit_worker(72)
@@ -29410,7 +29442,7 @@ fn drv_write_unit_usig(
   } else if !drv_is_regular_file(usigh_p) {
     let sig_txt = match fs_read_if_exists(world, usig_p) {
       Ok(Some(t)) => t
-      _ => emit_file_sig_entries_lite(file)
+      _ => emit_file_sig_entries_lite(file, generic_digest=Some(digest))
     }
     let (_, wrote_sigh) = drv_record_usig_sigh(world, cache_dir, usig_base, sig_txt)
     if wrote_sigh {
@@ -29637,6 +29669,79 @@ fn drv_pkg_has_body_extern(files : Array[SourceFile]) -> Bool {
 }
 
 ///|
+/// Compute each generic digest once for a full build. The same digests
+/// feed the type-check and object keys, signature writers and cold summary.
+fn drv_pkg_generic_units(files : Array[SourceFile]) -> (Array[Int], Array[String]) {
+  let units : Array[Int] = []
+  let digests : Array[String] = []
+  let mut fi = 0
+  while fi < files.length() {
+    let digest = generic_body_digest(files[fi])
+    if digest != "" {
+      units.push(fi)
+      digests.push(digest)
+    }
+    fi = fi + 1
+  }
+  (units, digests)
+}
+
+///|
+/// The generic call-site graph depends on generic bodies resolved against
+/// package declarations. Its check record and the objects instantiating those
+/// bodies share an ordered input set, with distinct domains. Release, CPU
+/// and allocation profiles share the same object identity. RC instrumentation
+/// keys whole files. A bodied C export always requires the complete source set.
+/// Returns (check key or "", object signature), or None for an invalid index.
+fn drv_unit_input_keys(
+  compiler_fp : String,
+  pkg_name : String,
+  paths : Array[String],
+  src_hashes : Array[String],
+  generic_units : Array[Int],
+  generic_digests : Array[String],
+  sigs_hash : String,
+  has_body_extern : Bool,
+  no_inline_rc : Bool,
+) -> Option[(String, String)] {
+  if generic_units.length() != generic_digests.length() || paths.length() != src_hashes.length() {
+    return None
+  }
+  let mut check_key = if has_body_extern {
+    drv_tcset_key(compiler_fp, pkg_name, paths, src_hashes, "imports:0")
+  } else {
+    ""
+  }
+  if generic_units.length() == 0 {
+    return Some((check_key, sigs_hash))
+  }
+  let gpaths : Array[String] = []
+  let bodies : Array[String] = []
+  let sources : Array[String] = []
+  let mut gi = 0
+  while gi < generic_units.length() {
+    let u = generic_units[gi]
+    if u < 0 || u >= paths.length() || (gi > 0 && u <= generic_units[gi - 1]) {
+      return None
+    }
+    gpaths.push(paths[u])
+    let dg = generic_digests[gi]
+    bodies.push(if dg == "" { "src:" + src_hashes[u] } else { "gb1:" + dg })
+    if no_inline_rc {
+      sources.push("src:" + src_hashes[u])
+    }
+    gi = gi + 1
+  }
+  let env = "generic-input-v1:" + sigs_hash
+  let input = drv_tcset_key(compiler_fp, pkg_name, gpaths, bodies, env)
+  if !has_body_extern {
+    check_key = cas_tag_key(compiler_fp, sha256_hex("generic-tcset-v1:" + input))
+  }
+  let obj_input = if no_inline_rc { drv_tcset_key(compiler_fp, pkg_name, gpaths, sources, env) } else { input }
+  Some((check_key, sha256_hex("generic-obj-v1:" + obj_input)))
+}
+
+///|
 /// Key of a whole-package "type-checked input set" record (`fsum:` domain,
 /// `usig/<key>.fsum`, own `tcset-v1` tag so it never meets a signature summary
 /// key): the compiler fingerprint, the package name, every unit's path and
@@ -29747,6 +29852,8 @@ fn drv_record_cold_fsum(
   pkg_name : String,
   usig_bases : Array[String],
   prep : PreparedPackage,
+  generic_units : Array[Int],
+  generic_digests : Array[String],
   new_keys : Array[String],
   new_sizes : Array[Int64],
 ) -> Unit {
@@ -29780,6 +29887,8 @@ fn drv_record_cold_fsum(
     const_has_ambiguous_method: false,
     has_main: prep.has_main,
     has_body_extern: cold_has_body_extern,
+    generic_units,
+    generic_digests,
     unit_fn_effects: prep.unit_fn_effects,
   }
   let txt = drv_fsum_encode(cold_summary)
@@ -29788,6 +29897,28 @@ fn drv_record_cold_fsum(
     new_keys.push(cas_key)
     new_sizes.push(txt.length().to_int64())
   }
+}
+
+///|
+/// Publish Tier 2 metadata only after a dirty unit passes checking. A
+/// signature without the lite marker is already its own full signature.
+fn drv_publish_dirty_fsig(
+  world : World,
+  cache_dir : String,
+  base : String,
+  sig_text : String,
+  sig_hash : String,
+  full : String,
+) -> Bool {
+  if !sig_is_lite_entries(sig_text) {
+    return drv_record_usig_fsigh(world, cache_dir, base, sig_hash)
+  }
+  if full == "" {
+    return false
+  }
+  let path = drv_usig_fsig_path(cache_dir, base)
+  let wrote = !drv_is_regular_file(path) && drv_write_cas_text_atomic(world, path, full)
+  drv_record_usig_fsigh(world, cache_dir, base, drv_sha256_str(full)) || wrote
 }
 
 ///|
@@ -29801,23 +29932,28 @@ fn drv_finish_unit_usigs(
   pin : DrvCasPinSession,
   usig_bases : Array[String],
   files : Array[SourceFile],
-  usig_todo : Array[Int],
+  usig_todo : Array[(Int, String)],
   usig_state : Array[Int],
+  tier2 : Bool,
+  file_sigs : Array[String],
+  sig_hashes : Array[String],
+  dirty_full_sigs : Array[String],
   new_keys : Array[String],
   new_sizes : Array[Int64],
 ) -> Unit {
   let mut j = 0
   while j < usig_todo.length() {
-    let ui = usig_todo[j]
+    let (ui, digest) = usig_todo[j]
     let usig_base = usig_bases[ui]
     let record_u = if usig_state[j] == 0 {
-      let _ = drv_write_unit_usig(world, cache_dir, usig_base, files[ui])
+      let _ = drv_write_unit_usig(world, cache_dir, usig_base, files[ui], digest)
       drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".sig") ||
       drv_is_regular_file(cache_dir + "/usig/" + usig_base + ".stub")
     } else {
       usig_state[j] == 2
     }
-    if record_u {
+    let wrote_full = tier2 && drv_publish_dirty_fsig(world, cache_dir, usig_base, file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui])
+    if record_u || wrote_full {
       let usig_key = "usig:" + usig_base
       drv_cas_pin_add(pin, usig_key)
       new_keys.push(usig_key)
@@ -29875,7 +30011,7 @@ fn drv_fork_unit_emitters(
   miss_bytes : Int,
   n : Int,
   usig_bases : Array[String],
-  usig_todo : Array[Int],
+  usig_todo : Array[(Int, String)],
   measure : Bool,
   init_symbol~ : String = "",
 ) -> DrvEmitForks {
@@ -29985,7 +30121,7 @@ fn drv_unit_emit_worker(
   heavy_mi : Int,
   n : Int,
   usig_bases : Array[String],
-  usig_todo : Array[Int],
+  usig_todo : Array[(Int, String)],
   measure : Bool,
   init_symbol~ : String = "",
 ) -> Int {
@@ -29996,8 +30132,8 @@ fn drv_unit_emit_worker(
       break
     }
     if mi >= n_miss {
-      let ui = usig_todo[mi - n_miss]
-      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui], in_worker=true)
+      let (ui, digest) = usig_todo[mi - n_miss]
+      let wrote = drv_write_unit_usig(world, cache_dir, usig_bases[ui], prep.pkg.files[ui], digest, in_worker=true)
       if drv_env_str(world, "PION_TEST_FORK_USIG_CRASH") == "before_ack" {
         return 72
       }
@@ -30009,6 +30145,10 @@ fn drv_unit_emit_worker(
     let idx = miss_indices[mi]
     let emit_started = drv_diag_clock(measure)
     let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
+    // Leave the unit unreported. The parent re-emits it with diagnostics.
+    if ures.error_json != "" {
+      continue
+    }
     let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure))
     if emit_syms && ures.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
@@ -30619,17 +30759,24 @@ fn drv_build_targets_with_pin(
     // only once this exact input set is recorded as having passed a complete
     // type check (`drv_tcset_key`); otherwise it takes the full prepare path.
     let mut has_body_extern = false
-    let tcset_key = fn() { drv_tcset_key(compiler_fp, pkg_name, paths, src_hashes, "imports:0") }
+    let mut generic_units : Array[Int] = []
+    let mut generic_digests : Array[String] = []
+    let mut obj_sig_base = ""
+    let mut need_full = n_usig_hits == 0
+    let mut check_key = ""
     let mut unit_fn_effects : Map[String, SigFnEffect] = Map([])
     let mut prep_opt : Option[PreparedPackage] = None
     let parsed_dirty : Array[Option[SourceFile]] = []
     let dirty_full_sigs : Array[String] = []
     let used_tier2 : Array[Bool] = [false]
-    // Units whose CAS .sig / .stub a cold build still has to write, and for
+    // Units whose CAS .sig / .stub a full check still has to write, and for
     // each 0 (not yet), 1 (done) or 2 (done, creating a file).
-    let usig_todo : Array[Int] = []
+    let usig_todo : Array[(Int, String)] = []
     let usig_state : Array[Int] = []
 
+    if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+      io_eprintln(world, "[cas] usig=" + pkg_name + " dirty=" + (n_units - n_usig_hits).to_string())
+    }
     if n_usig_hits > 0 {
       let parse_started = drv_diag_now(world, diag)
       let parse_diags : Array[Diagnostic] = []
@@ -30682,54 +30829,69 @@ fn drv_build_targets_with_pin(
       }
       drv_diag_phase(world, diag, "sig", sig_started)
       has_body_extern = summary.has_body_extern
-      // Unless this input set is recorded as checked as a whole, type-check it
-      // completely here, as for a constant cycle, before any unit or link reuse
-      // (the one place that records it besides a cold build).
-      let tcset_miss = has_body_extern && !drv_tcset_hit(world, cache_dir, pin, pkg_name, tcset_key())
-      if summary.const_has_cycle || summary.const_has_ambiguous_method || tcset_miss {
-        let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
-          Err(diag_json) => return Err(diag_json)
-          Ok(p) => p
+      generic_units = summary.generic_units
+      generic_digests = summary.generic_digests
+      sigs_hash = summary.sigs_hash
+      const_units = summary.const_units
+      const_init_order = summary.const_init_order
+      has_main = summary.has_main
+      unit_fn_effects = summary.unit_fn_effects
+      // A hit only covers the cross-unit check. Every unit still keys its
+      // own source below, and every miss goes through the selective checker.
+      match drv_unit_input_keys(compiler_fp, pkg_name, paths, src_hashes, generic_units, generic_digests, sigs_hash, has_body_extern, no_inline_rc) {
+        Some((key, base)) => {
+          check_key = key
+          obj_sig_base = base
+          need_full = (key != "" && !drv_tcset_hit(world, cache_dir, pin, pkg_name, key)) ||
+            summary.const_has_cycle || summary.const_has_ambiguous_method
         }
-        if tcset_miss {
-          drv_tcset_record(world, cache_dir, pin, pkg_name, tcset_key(), unit_new_keys, unit_new_sizes)
-        }
-        sigs_hash = prep.sigs_hash
-        const_units = prep.const_units
-        const_init_order = prep.const_init_order
-        has_main = prep.has_main
-        unit_fn_effects = prep.unit_fn_effects
-        prep_opt = Some(prep)
-      } else {
-        sigs_hash = summary.sigs_hash
-        const_units = summary.const_units
-        const_init_order = summary.const_init_order
-        has_main = summary.has_main
-        unit_fn_effects = summary.unit_fn_effects
+        None => need_full = true
       }
-    } else {
+    }
+    if need_full {
       let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
         Err(diag_json) => return Err(diag_json)
         Ok(p) => p
+      }
+      let body_extern = drv_pkg_has_body_extern(prep.pkg.files)
+      if obj_sig_base == "" {
+        let (units, digests) = drv_pkg_generic_units(prep.pkg.files)
+        generic_units = units
+        generic_digests = digests
+      }
+      if obj_sig_base == "" || sigs_hash != prep.sigs_hash || has_body_extern != body_extern {
+        match drv_unit_input_keys(compiler_fp, pkg_name, paths, src_hashes, generic_units, generic_digests, prep.sigs_hash, body_extern, no_inline_rc) {
+          Some((key, base)) => {
+            check_key = key
+            obj_sig_base = base
+          }
+          None => return Err("invalid generic unit index")
+        }
       }
       sigs_hash = prep.sigs_hash
       const_units = prep.const_units
       const_init_order = prep.const_init_order
       has_main = prep.has_main
       unit_fn_effects = prep.unit_fn_effects
-      has_body_extern = drv_pkg_has_body_extern(prep.pkg.files)
-      if has_body_extern {
-        // A cold build checked every unit: record it so the first warm build hits.
-        drv_tcset_record(world, cache_dir, pin, pkg_name, tcset_key(), unit_new_keys, unit_new_sizes)
+      has_body_extern = body_extern
+      if check_key != "" {
+        drv_tcset_record(world, cache_dir, pin, pkg_name, check_key, unit_new_keys, unit_new_sizes)
       }
       prep_opt = Some(prep)
-      // The global CAS per-file .sig and .stub for later incremental builds
-      // are written once the units are compiled (`drv_write_unit_usig`), by
-      // the copy-on-write emit workers when there are any.
+      // Full preparation bypasses selective publication on warm misses too.
+      // Skip every cached unit while keeping the generic cursor in step.
+      let mut gi = 0
       ui = 0
       while ui < n_units {
-        usig_todo.push(ui)
-        usig_state.push(0)
+        let mut digest = ""
+        if gi < generic_units.length() && generic_units[gi] == ui {
+          digest = generic_digests[gi]
+          gi = gi + 1
+        }
+        if !has_usig[ui] {
+          usig_todo.push((ui, digest))
+          usig_state.push(0)
+        }
         ui = ui + 1
       }
     }
@@ -30747,9 +30909,9 @@ fn drv_build_targets_with_pin(
       entry_tag_base
     }
     let unit_sigs_hash = if entry_tag.length() > 0 {
-      sha256_hex(sigs_hash + entry_tag)
+      sha256_hex(obj_sig_base + entry_tag)
     } else {
-      sigs_hash
+      obj_sig_base
     }
     // Only unit 0 emits the `--init-symbol` wrapper; keep units 1..N-1 cache-shared
     // across `--init-symbol` renames while `pkg_key_sb` incorporates `unit_keys[0]`.
@@ -30952,7 +31114,7 @@ fn drv_build_targets_with_pin(
       Some(d) => {
         d.cas_scope = "native_units"
         let previous_sig = if miss_indices.length() > 0 {
-          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag)
+          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag, no_inline_rc)
         } else { "" }
         let mut index = 0
         while index < n_units {
@@ -31049,8 +31211,10 @@ fn drv_build_targets_with_pin(
       if usig_todo.length() > 0 {
         match prep_opt {
           Some(p) => {
-            drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
-            drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, unit_new_keys, unit_new_sizes)
+            drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs, unit_new_keys, unit_new_sizes)
+            if n_usig_hits == 0 {
+              drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
+            }
             while usig_todo.length() > 0 {
               let _ = usig_todo.pop()
               let _ = usig_state.pop()
@@ -31131,8 +31295,9 @@ fn drv_build_targets_with_pin(
         Some(p) => p
         None => {
           let selective_parse_started = drv_diag_now(world, diag)
-          // Incremental selective frontend: parse full source only for missed/uncached units,
-          // and lightweight `.stub` for cached unchanged units — unless the package has a
+          // Unit stubs lack source positions. Instantiating a clean generic in
+          // a changed caller needs its real AST but does not expand the check
+          // mask. Unchanged non-generic units use stubs unless the package has a
           // bodied `extern "C" fn` (`#any_thread` or not, also reached from `spawn` through
           // plain wrappers) and a non-`#thread_local` top-level `let` (the only taint seeds
           // of this import-free path), in which case unchanged siblings need full bodies so
@@ -31140,9 +31305,15 @@ fn drv_build_targets_with_pin(
           let files : Array[SourceFile] = []
           let check_file : Array[Bool] = []
           let parse_diags : Array[Diagnostic] = []
+          let mut gi = 0
           ui = 0
           while ui < n_units {
-            if (has_body_extern && const_units.length() > 0) || is_miss[ui] || !has_usig[ui] {
+            let generic = gi < generic_units.length() && generic_units[gi] == ui
+            if generic {
+              gi = gi + 1
+            }
+            let must_check = (has_body_extern && const_units.length() > 0) || is_miss[ui] || !has_usig[ui]
+            if must_check || generic {
               match parsed_dirty[ui] {
                 Some(sf) => files.push(sf)
                 None => {
@@ -31155,7 +31326,7 @@ fn drv_build_targets_with_pin(
                   files.push(pr.file)
                 }
               }
-              check_file.push(true)
+              check_file.push(must_check)
             } else {
               let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
               let stub_loaded = match fs_read(world, ustub_p) {
@@ -31228,21 +31399,8 @@ fn drv_build_targets_with_pin(
                   wrote_u = true
                 }
               }
-              if used_tier2[0] {
-                if sig_is_lite_entries(file_sigs[ui]) {
-                  if ui < dirty_full_sigs.length() && dirty_full_sigs[ui].length() > 0 {
-                    let fsig_p = drv_usig_fsig_path(cache_dir, usig_base)
-                    if !drv_is_regular_file(fsig_p) &&
-                      drv_write_cas_text_atomic(world, fsig_p, dirty_full_sigs[ui]) {
-                      wrote_u = true
-                    }
-                    if drv_record_usig_fsigh(world, cache_dir, usig_base, drv_sha256_str(dirty_full_sigs[ui])) {
-                      wrote_u = true
-                    }
-                  }
-                } else if drv_record_usig_fsigh(world, cache_dir, usig_base, sig_hashes[ui]) {
-                  wrote_u = true
-                }
+              if used_tier2[0] && drv_publish_dirty_fsig(world, cache_dir, usig_base, file_sigs[ui], sig_hashes[ui], dirty_full_sigs[ui]) {
+                wrote_u = true
               }
               if wrote_u {
                 let usig_key = "usig:" + usig_base
@@ -31328,9 +31486,9 @@ fn drv_build_targets_with_pin(
           let idx = miss_indices[mi]
           let path = unit_ssa_paths[idx]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) {
+          if drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) is Err(e) {
             cleanup_unit_ssas()
-            return Err("failed to write CAS unit ssa: " + path)
+            return Err(e)
           }
           mi = mi + 1
         }
@@ -31542,13 +31700,17 @@ fn drv_build_targets_with_pin(
         let emit_started = drv_diag_clock(measure_units)
         let rc_measure = if measure_units { Some([0L]) } else { None }
         let mut emit_ms = 0L
-        let job = {
+        let job : Result[DrvUnitChunks, String] = {
           let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
           emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
-          if emit_syms && ures.syms_sidecar.length() > 0 {
-            let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+          if ures.error_json != "" {
+            Err(ures.error_json)
+          } else {
+            if emit_syms && ures.syms_sidecar.length() > 0 {
+              let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+            }
+            drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
           }
-          drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
         }
         match job {
           Ok(st) => {
@@ -31720,11 +31882,15 @@ fn drv_build_targets_with_pin(
               let emit_started = drv_diag_clock(measure_units)
               let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
               let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
-              if emit_syms && ures.syms_sidecar.length() > 0 {
-                let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+              if ures.error_json != "" {
+                let _ = err_ch.send(ures.error_json)
+              } else {
+                if emit_syms && ures.syms_sidecar.length() > 0 {
+                  let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+                }
+                let payload = if measure_units { emit_ms.to_string() + "\n" + ures.ssa } else { ures.ssa }
+                let _ = queue.send((mi, false, payload))
               }
-              let payload = if measure_units { emit_ms.to_string() + "\n" + ures.ssa } else { ures.ssa }
-              let _ = queue.send((mi, false, payload))
             }
             oi = oi + 1
           }
@@ -31872,9 +32038,9 @@ fn drv_build_targets_with_pin(
         while r < redo.length() {
           let idx = miss_indices[redo[r]]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) {
+          if drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) is Err(e) {
             cleanup_unit_ssas()
-            return Err("failed to write CAS unit ssa: " + unit_ssa_paths[idx])
+            return Err(e)
           }
           r = r + 1
         }
@@ -31903,8 +32069,10 @@ fn drv_build_targets_with_pin(
     if usig_todo.length() > 0 {
       match prep_opt {
         Some(p) => {
-          drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, unit_new_keys, unit_new_sizes)
-          drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, unit_new_keys, unit_new_sizes)
+          drv_finish_unit_usigs(world, cache_dir, pin, usig_bases_all, p.pkg.files, usig_todo, usig_state, used_tier2[0], file_sigs, sig_hashes, dirty_full_sigs, unit_new_keys, unit_new_sizes)
+          if n_usig_hits == 0 {
+            drv_record_cold_fsum(world, cache_dir, pin, compiler_fp, pkg_name, usig_bases_all, p, generic_units, generic_digests, unit_new_keys, unit_new_sizes)
+          }
         }
         None => ()
       }
@@ -32354,6 +32522,9 @@ fn drv_build_targets_with_pin(
         init_symbol=init_symbol,
         embed=syms_embed,
       )
+      if res.error_json != "" {
+        return Err(res.error_json)
+      }
       compiled_ssa = res.ssa
       compiled_has_main = res.has_main
       if res.syms_sidecar.length() > 0 {
@@ -38519,6 +38690,9 @@ fn drv_prepare_ws_tests_loaded(
           false,
           embed=dres.table,
         )
+        if res.error_json != "" {
+          return Err(res.error_json)
+        }
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         dep_ssas[k] = wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
         dep_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
@@ -38617,6 +38791,9 @@ fn drv_prepare_ws_tests_loaded(
       }
       if run_idx.length() > 0 {
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask, embed=tres.table)
+        if test_res.error_json != "" {
+          return Err(test_res.error_json)
+        }
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask), ns_prefix))
         drv_embed_wasm_blobs(tres, job_blobs)
@@ -39501,6 +39678,10 @@ fn drv_prepare_ws_tests_loaded(
                 let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey, drv_pack_str_list(drv_imports_from_sources(imports)), embed_res_pack(w_res)]))
               } else if run_idx.length() > 0 {
                 let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask, embed=w_res.table)
+                if test_res.error_json != "" {
+                  let _ = res_ch.send(drv_pack_str_list([cur_mi, "E", test_res.error_json]))
+                  continue
+                }
                 let cleaned_ssa = if w_rel {
                   inline_pion_native_rc_ssa_opts(test_res.ssa, w_j2_mask)
                 } else {
@@ -39743,6 +39924,9 @@ fn drv_prepare_ws_tests_loaded(
           nat_j2_mask,
           embed=t_res.table,
         )
+        if test_res.error_json != "" {
+          return Err(test_res.error_json)
+        }
         let cleaned_ssa = if release {
           inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
         } else {
@@ -41374,6 +41558,10 @@ fn drv_run_tests_cmd(
   if drv_target_is_wasm(active_target) {
     if run_idx.length() > 0 {
       let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", release, j2_mask, embed=t_embed.table)
+      if test_res.error_json != "" {
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, test_res.error_json)
+      }
       let t_blobs : Map[String, String] = Map([])
       drv_embed_wasm_blobs(t_embed, t_blobs)
       match drv_exec_wasm_test_units(
@@ -41418,6 +41606,10 @@ fn drv_run_tests_cmd(
       }
       let nat_j2_mask = j2_mask | (if drv_resolve_simd_rt_lib(world, active_target, test_rt).length() > 0 { 256 } else { 0 })
       let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask, embed=t_embed.table)
+      if test_res.error_json != "" {
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, test_res.error_json)
+      }
       let cleaned_ssa = if release {
         inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
       } else {
@@ -59196,6 +59388,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             prof_mask != 0,
             embed=k_embed.table,
           )
+          if r.error_json != "" {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, r.error_json)
+          }
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
           let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
             cleanup_wasm32_rc_ssa_opts(r.ssa, j2_mask),
@@ -59216,6 +59412,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             prof_mask != 0,
             embed=k_embed.table,
           )
+          if bench_res.error_json != "" {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, bench_res.error_json)
+          }
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
           let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
             cleanup_wasm32_rc_ssa_opts(bench_res.ssa, j2_mask),
@@ -59254,6 +59454,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         prof_mask != 0,
         embed=m_embed.table,
       )
+      if bench_res.error_json != "" {
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, bench_res.error_json)
+      }
       pkg_ssas.push(cleanup_wasm32_rc_ssa_opts(bench_res.ssa, drv_j2_disable_mask(world)))
       wasm_bench_unit_syms.push(if prof_mask != 0 { bench_res.syms_sidecar } else { "" })
     }
@@ -59448,6 +59652,9 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       ) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
+          if drv_starts_with(e, "{\"ok\":false,\"diagnostics\":[") {
+            return drv_test_fail(world, as_json, e)
+          }
           return drv_cmd_fail(world, as_json, e)
         }
         Ok(v) => v
@@ -59527,6 +59734,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       )
     }
 
+    if bench_res.error_json != "" {
+      drv_cas_pin_close(world, pin)
+      return drv_test_fail(world, as_json, bench_res.error_json)
+    }
     let base_final_ssa = if !no_inline_rc {
       inline_pion_native_rc_ssa_opts(bench_res.ssa, j2_mask)
     } else {

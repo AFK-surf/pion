@@ -22641,3 +22641,382 @@ test "extern C reserved runtime symbol gate (E_RESERVED_RUNTIME_SYM)" {
     )
   }
 }
+
+///|
+test "generic call-site expansive recursion check (positive and internal graph facts)" {
+  // 1. Positive end-to-end regressions: regular, permutative, finite reset,
+  // delayed reset, acyclic same-name wrapping, and mutual non-growing recursion.
+  let ok_src =
+    #|fn id_rec[T](n : Int, x : T) -> T {
+    #|  if n <= 0 { x } else { id_rec(n - 1, x) }
+    #|}
+    #|fn swap_rec[A, B](n : Int, a : A, b : B) -> Int {
+    #|  if n <= 0 { 0 } else { swap_rec(n - 1, b, a) }
+    #|}
+    #|fn reset_rec[T](n : Int, x : T) -> Int {
+    #|  if n <= 0 { 0 } else { reset_rec(n - 1, [0]) }
+    #|}
+    #|fn delay_rec[A, B](n : Int, a : A, b : B) -> Int {
+    #|  if n <= 0 { 0 } else { delay_rec(n - 1, [b], [0]) }
+    #|}
+    #|fn inner_wrap[T](y : T) -> Int { 1 }
+    #|fn outer_wrap[T](x : T) -> Int { inner_wrap([x]) }
+    #|fn even_g[T](n : Int, x : T) -> T {
+    #|  if n <= 0 { x } else { odd_g(n - 1, x) }
+    #|}
+    #|fn odd_g[U](n : Int, y : U) -> U {
+    #|  if n <= 0 { y } else { even_g(n - 1, y) }
+    #|}
+    #|pub fn main() -> Int {
+    #|  let a = id_rec(2, 1)
+    #|  let b = swap_rec(2, 1, "x")
+    #|  let c = reset_rec(2, 1)
+    #|  let d = delay_rec(2, 1, 2)
+    #|  let e = outer_wrap(1)
+    #|  let f = even_g(2, 1)
+    #|  a + b + c + d + e + f
+    #|}
+  let cr_ok = check_source_files("gcall_pos", ["ok.pion"], [ok_src])
+  assert_true(
+    cr_ok.diagnostics.length() == 0,
+    "finite generic recursion must pass: " + check_result_to_json(cr_ok.diagnostics),
+  )
+
+  // 2. Internal graph / type-fact unit tests (negative cases without compiling
+  // growing source programs): verify SCC detection, first growing span,
+  // non-automatic edit, and skipping fixed-point obligation expansion.
+  let stub_src = "pub fn stub() -> Unit { () }\n"
+
+  // 2a. Self-growth cycle with an earlier non-growing entry call and a seeded
+  // Map key obligation: must report E_TYPE_MISMATCH at the growing call site's
+  // span (not site 0), emit no machine edits, and skip fixed-point expansion.
+  let cr_self = check_source_files_full("gcall_self", ["t.pion"], [stub_src])
+  assert_eq(cr_self.diagnostics.length(), 0)
+  let tc_self = cr_self.tc
+  let sp_entry = Span::{ file: "t.pion", line: 10, col: 3 }
+  let sp_grow = Span::{ file: "t.pion", line: 22, col: 9 }
+  let s_entry : Map[String, Ty] = Map([])
+  s_entry.set("T", TInt)
+  let s_grow : Map[String, Ty] = Map([])
+  s_grow.set("T", TArray(TParam("T")))
+  tc_self.generic_call_sites.push(GenericCallSite::{
+    caller_key: "",
+    callee_key: "t.pion:20:1",
+    callee_name: "grow_self",
+    subst_keys: ["T"],
+    subst: s_entry,
+    span: sp_entry,
+  })
+  tc_self.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:20:1",
+    callee_key: "t.pion:20:1",
+    callee_name: "grow_self",
+    subst_keys: ["T"],
+    subst: s_grow,
+    span: sp_grow,
+  })
+  let _ = map_key_ob_add(tc_self, "t.pion:20:1", TParam("T"))
+  resolve_eq_uses(tc_self)
+  assert_eq(tc_self.diagnostics.length(), 1)
+  let d_self = tc_self.diagnostics[0]
+  assert_eq(d_self.code, "E_TYPE_MISMATCH")
+  assert_eq(d_self.line, 22)
+  assert_eq(d_self.col, 9)
+  assert_eq(d_self.edits.length(), 0)
+  assert_true(d_self.fixit.length() > 0, "expected concrete fixit")
+  match tc_self.map_key_obligations.get("t.pion:20:1") {
+    Some(obs) => assert_eq(obs.length(), 1)
+    None => assert_true(false, "seeded obligation should remain untouched")
+  }
+
+  // 2b. Mutual 2-cycle growth: (fnA, A) --1--> (fnB, B) --0--> (fnA, A).
+  let cr_mut = check_source_files_full("gcall_mut", ["t.pion"], [stub_src])
+  let tc_mut = cr_mut.tc
+  let sp_ab = Span::{ file: "t.pion", line: 31, col: 5 }
+  let sp_ba = Span::{ file: "t.pion", line: 41, col: 5 }
+  let s_ab : Map[String, Ty] = Map([])
+  s_ab.set("B", TOption(TParam("A")))
+  let s_ba : Map[String, Ty] = Map([])
+  s_ba.set("A", TParam("B"))
+  tc_mut.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:30:1",
+    callee_key: "t.pion:40:1",
+    callee_name: "fn_b",
+    subst_keys: ["B"],
+    subst: s_ab,
+    span: sp_ab,
+  })
+  tc_mut.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:40:1",
+    callee_key: "t.pion:30:1",
+    callee_name: "fn_a",
+    subst_keys: ["A"],
+    subst: s_ba,
+    span: sp_ba,
+  })
+  assert_true(tc_check_generic_call_expansive(tc_mut), "mutual growth cycle must be detected")
+  assert_eq(tc_mut.diagnostics.length(), 1)
+  assert_eq(tc_mut.diagnostics[0].code, "E_TYPE_MISMATCH")
+  assert_eq(tc_mut.diagnostics[0].line, 31)
+  assert_eq(tc_mut.diagnostics[0].edits.length(), 0)
+
+  // 2c. Swap + growth cycle: (fnS, B) --1--> (fnS, A) and (fnS, A) --0--> (fnS, B).
+  let cr_swapg = check_source_files_full("gcall_swapg", ["t.pion"], [stub_src])
+  let tc_swapg = cr_swapg.tc
+  let sp_sg = Span::{ file: "t.pion", line: 52, col: 7 }
+  let s_sg : Map[String, Ty] = Map([])
+  s_sg.set("A", TTuple([TParam("B"), TInt]))
+  s_sg.set("B", TParam("A"))
+  tc_swapg.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:50:1",
+    callee_key: "t.pion:50:1",
+    callee_name: "swap_grow",
+    subst_keys: ["A", "B"],
+    subst: s_sg,
+    span: sp_sg,
+  })
+  assert_true(tc_check_generic_call_expansive(tc_swapg), "swap + growth SCC must be detected")
+  assert_eq(tc_swapg.diagnostics.length(), 1)
+  assert_eq(tc_swapg.diagnostics[0].line, 52)
+
+  // 2d. Multiple growing edges in one SCC report once at the first growing site.
+  let cr_dup = check_source_files_full("gcall_dup", ["t.pion"], [stub_src])
+  let tc_dup = cr_dup.tc
+  let sp_g1 = Span::{ file: "t.pion", line: 61, col: 3 }
+  let sp_g2 = Span::{ file: "t.pion", line: 62, col: 3 }
+  let s_g1 : Map[String, Ty] = Map([])
+  s_g1.set("T", TArray(TParam("T")))
+  let s_g2 : Map[String, Ty] = Map([])
+  s_g2.set("T", TOption(TParam("T")))
+  tc_dup.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:60:1",
+    callee_key: "t.pion:60:1",
+    callee_name: "dup_grow",
+    subst_keys: ["T"],
+    subst: s_g1,
+    span: sp_g1,
+  })
+  tc_dup.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:60:1",
+    callee_key: "t.pion:60:1",
+    callee_name: "dup_grow",
+    subst_keys: ["T"],
+    subst: s_g2,
+    span: sp_g2,
+  })
+  assert_true(tc_check_generic_call_expansive(tc_dup), "duplicate growing edges must be detected")
+  assert_eq(tc_dup.diagnostics.length(), 1)
+  assert_eq(tc_dup.diagnostics[0].line, 61)
+
+  // 2e. Distinct declarations sharing param name `T` without a cycle must pass.
+  let cr_acyc = check_source_files_full("gcall_acyc", ["t.pion"], [stub_src])
+  let tc_acyc = cr_acyc.tc
+  let s_ac : Map[String, Ty] = Map([])
+  s_ac.set("T", TArray(TParam("T")))
+  tc_acyc.generic_call_sites.push(GenericCallSite::{
+    caller_key: "t.pion:70:1",
+    callee_key: "t.pion:80:1",
+    callee_name: "callee_t",
+    subst_keys: ["T"],
+    subst: s_ac,
+    span: Span::{ file: "t.pion", line: 72, col: 3 },
+  })
+  assert_eq(tc_check_generic_call_expansive(tc_acyc), false)
+  assert_eq(tc_acyc.diagnostics.length(), 0)
+
+  // 2f. Non-generic caller fast path (`caller_key == ""`) returns false with 0 diags.
+  let cr_fast = check_source_files_full("gcall_fast", ["t.pion"], [stub_src])
+  let tc_fast = cr_fast.tc
+  let s_f : Map[String, Ty] = Map([])
+  s_f.set("T", TInt)
+  tc_fast.generic_call_sites.push(GenericCallSite::{
+    caller_key: "",
+    callee_key: "t.pion:90:1",
+    callee_name: "helper",
+    subst_keys: ["T"],
+    subst: s_f,
+    span: Span::{ file: "t.pion", line: 92, col: 3 },
+  })
+  assert_eq(tc_check_generic_call_expansive(tc_fast), false)
+  assert_eq(tc_fast.diagnostics.length(), 0)
+}
+
+///|
+fn gcall_site_facts(tc : TypeChecker) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < tc.generic_call_sites.length() {
+    let cs = tc.generic_call_sites[i]
+    let sb = StringBuilder()
+    sb.write_string(cs.caller_key + " -> " + cs.callee_key + " " + cs.callee_name + " {")
+    let mut k = 0
+    while k < cs.subst_keys.length() {
+      let tp = cs.subst_keys[k]
+      let ts = match cs.subst.get(tp) {
+        Some(t) => ty_to_string(t)
+        None => "?"
+      }
+      sb.write_string(" " + tp + "=" + ts)
+      k = k + 1
+    }
+    sb.write_string(" }")
+    out.push(sb.to_string())
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn gcall_fn_key(f : SourceFile, name : String) -> String {
+  let mut di = 0
+  while di < f.decls.length() {
+    match f.decls[di] {
+      DFn(fd) =>
+        if fd.name == name {
+          return span_key(fd.span)
+        }
+      _ => ()
+    }
+    di = di + 1
+  }
+  ""
+}
+
+///|
+test "generic call-site expansive graph is complete across files and incremental rounds" {
+  let a_src =
+    #|pub fn ping[T](n : Int, x : T) -> Int {
+    #|  if n <= 0 { 0 } else { pong(n - 1, x) }
+    #|}
+  let b_src =
+    #|pub fn pong[U](n : Int, y : U) -> Int {
+    #|  if n <= 0 { wrap_once([y]) } else { ping(n - 1, y) }
+    #|}
+    #|pub fn wrap_once[V](v : V) -> Int { 1 }
+    #|pub fn main() -> Int { ping(3, 1) }
+  // Full front end over two real files: finite mutual recursion passes and
+  // records the exact cross-file (caller, callee, type-argument) facts.
+  let full = check_source_files_full("gcall_x", ["a.pion", "b.pion"], [a_src, b_src])
+  assert_true(full.diagnostics.length() == 0, check_result_to_json(full.diagnostics))
+  let pa = parse_source("a.pion", a_src).file
+  let pb = parse_source("b.pion", b_src).file
+  let k_ping = gcall_fn_key(pa, "ping")
+  let k_pong = gcall_fn_key(pb, "pong")
+  let k_wrap = gcall_fn_key(pb, "wrap_once")
+  assert_true(k_ping.starts_with("a.pion:") && k_pong.starts_with("b.pion:"), k_ping + " " + k_pong)
+  let facts_full = gcall_site_facts(full.tc)
+  let want_ab = k_ping + " -> " + k_pong + " pong { U=T }"
+  let want_ba = k_pong + " -> " + k_ping + " ping { T=U }"
+  let want_wrap = k_pong + " -> " + k_wrap + " wrap_once { V=Array[U] }"
+  let want_main = " -> " + k_ping + " ping { T=Int }"
+  let joined = facts_full.join("\n")
+  assert_true(str_arr_contains(facts_full, want_ab), joined)
+  assert_true(str_arr_contains(facts_full, want_ba), joined)
+  assert_true(str_arr_contains(facts_full, want_wrap), joined)
+  assert_true(str_arr_contains(facts_full, want_main), joined)
+  assert_eq(facts_full.length(), 4)
+  // The growing edge (pong, U) -> (wrap_once, V) is outside every cycle.
+  assert_eq(tc_check_generic_call_expansive(full.tc), false)
+
+  // Incremental round: `a.pion` changed, `b.pion` cached as its stub. The
+  // stub keeps generic bodies but selective checking skips them, so its call
+  // sites are missing: the driver therefore reuses cached units only for a
+  // generic input set recorded as checked as a whole (`#generic-body` units).
+  let stub_b = parse_source("b.pion", emit_file_stub(pb)).file
+  let files_stub = [parse_source("a.pion", a_src).file, stub_b]
+  let lossy = check_package_selective(Package::{ name: "gcall_x", files: files_stub }, [true, false])
+  assert_true(lossy.diagnostics.length() == 0, check_result_to_json(lossy.diagnostics))
+  let facts_lossy = gcall_site_facts(lossy.tc)
+  assert_true(!str_arr_contains(facts_lossy, want_ba), "stub bodies record no sites: " + facts_lossy.join("\n"))
+  // The complete check (what a tcset miss runs) restores exactly the full graph.
+  let files_inc = [parse_source("a.pion", a_src).file, parse_source("b.pion", b_src).file]
+  let inc = check_package_selective(Package::{ name: "gcall_x", files: files_inc }, [true, true])
+  assert_true(inc.diagnostics.length() == 0, check_result_to_json(inc.diagnostics))
+  assert_eq(gcall_site_facts(inc.tc).join("\n"), joined)
+}
+
+///|
+test "generic call-site expansive: #generic-body marks and summary generic_units" {
+  let g_src =
+    #|pub fn gw[T](n : Int, x : T) -> Int { if n <= 0 { 0 } else { gw(n - 1, x) } }
+  let imp_src =
+    #|pub struct Bx[T] { v : T }
+    #|impl[T] Eq for Bx[T] { fn equal(self : Bx[T], other : Bx[T]) -> Bool { true } }
+  let meth_src =
+    #|pub struct Pt { x : Int }
+    #|pub fn Pt::pick[U](self : Pt, u : U) -> Int { self.x }
+  let plain_src =
+    #|pub struct Q { q : Int }
+    #|pub fn plain(n : Int) -> Int { n + 1 }
+    #|pub fn main() -> Int { plain(gw(1, 2)) }
+  let paths = ["g.pion", "i.pion", "m.pion", "p.pion"]
+  let srcs = [g_src, imp_src, meth_src, plain_src]
+  let full_sigs : Array[String] = []
+  let lite_sigs : Array[String] = []
+  let stripped : Array[String] = []
+  let mut i = 0
+  while i < paths.length() {
+    let f = parse_source(paths[i], srcs[i]).file
+    let fs = emit_file_sig_entries(f)
+    let ls = emit_file_sig_entries_lite(f)
+    let want = i < 3
+    let digest = generic_body_digest(f)
+    assert_eq(digest != "", want)
+    assert_eq(fs.contains("#generic-body v1 "), want)
+    assert_eq(ls.contains("#generic-body v1 "), want)
+    full_sigs.push(fs)
+    lite_sigs.push(ls)
+    let mark = if want { "#generic-body v1 " + digest + "\n" } else { "" }
+    if want {
+      assert_true(fs.contains(mark) && ls.contains(mark), "full and lite carry the same digest")
+    }
+    stripped.push(if want { fs.replace(mark, "") } else { fs })
+    i = i + 1
+  }
+  let sf = summarize_file_sigs("gb", full_sigs)
+  assert_eq(sf.generic_units.length(), 3)
+  assert_true(sf.generic_units[0] == 0 && sf.generic_units[1] == 1 && sf.generic_units[2] == 2, "generic_units")
+  assert_eq(sf.generic_digests.length(), 3)
+  assert_eq(sf.generic_digests[0], generic_body_digest(parse_source("g.pion", g_src).file))
+  // A known meta row: the mark never moves the package signature hash.
+  assert_eq(summarize_file_sigs("gb", stripped).sigs_hash, sf.sigs_hash)
+  assert_eq(summarize_file_sigs("gb", stripped).generic_units.length(), 0)
+  match summarize_file_sigs_try_lite("gb", lite_sigs) {
+    Some(sl) => {
+      assert_eq(sl.sigs_hash, sf.sigs_hash)
+      assert_eq(sl.generic_units.length(), 3)
+    }
+    None => ()
+  }
+  // A non-generic body edit keeps both the signature hash and generic units.
+  let plain2 = plain_src.replace("n + 1", "n + 2")
+  let fs2 = [full_sigs[0], full_sigs[1], full_sigs[2], emit_file_sig_entries(parse_source("p.pion", plain2).file)]
+  let s2 = summarize_file_sigs("gb", fs2)
+  assert_eq(s2.sigs_hash, sf.sigs_hash)
+  assert_eq(s2.generic_units.length(), 3)
+  // The digest ignores the path and non-generic code, and follows generic
+  // bodies and the lines code generation writes from them.
+  let dg = generic_body_digest(parse_source("g.pion", g_src).file)
+  assert_eq(generic_body_digest(parse_source("/elsewhere/x.pion", g_src).file), dg)
+  let g_plain = g_src + "\npub fn other(n : Int) -> Int { n + 1 }\n"
+  assert_eq(generic_body_digest(parse_source("g.pion", g_plain).file), dg)
+  let g_body = g_src.replace("gw(n - 1, x)", "gw(n - 2, x)")
+  assert_true(generic_body_digest(parse_source("g.pion", g_body).file) != dg, "generic body edit")
+  let p_src = "pub fn gp[T](x : T) -> Int {\n  if false { panic() }\n  1\n}\n"
+  let dp = generic_body_digest(parse_source("p.pion", p_src).file)
+  assert_true(generic_body_digest(parse_source("p.pion", "\n" + p_src).file) != dp, "panic line moved")
+  assert_eq(generic_body_digest(parse_source("p.pion", p_src + "\npub fn tail() -> Int { 0 }\n").file), dp)
+  let mi_src = "pub struct Bx[T] { v : T }\nimpl[T] Eq for Bx[T] { fn equal(self : Bx[T], other : Bx[T]) -> Bool { true } }\n"
+  let dm = generic_body_digest(parse_source("i.pion", mi_src).file)
+  assert_true(generic_body_digest(parse_source("i.pion", mi_src.replace("{ true }", "{ false }")).file) != dm, "generic impl body edit")
+  assert_true(generic_body_digest(parse_source("g.pion", "\n" + g_src).file) != dg, "generic declaration line")
+  assert_true(generic_body_digest(parse_source("i.pion", mi_src.replace("fn equal", "\nfn equal")).file) != dm, "generic method line")
+  let clo = "pub fn wrap[T](x : T) -> Int {\n  let f = fn() -> Int { 1 }\n  f()\n}\n"
+  let moved = clo.replace("let f", "\n  let f")
+  let c1 = parse_source("c.pion", clo).file
+  let c2 = parse_source("c.pion", moved).file
+  assert_true(generic_body_digest(c1) != generic_body_digest(c2), "closure line")
+  assert_eq(emit_file_stub(c1), emit_file_stub(c2))
+  let chk = check_source_files("gb", paths, srcs)
+  assert_true(chk.diagnostics.length() == 0, check_result_to_json(chk.diagnostics))
+}

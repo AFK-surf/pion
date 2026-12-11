@@ -238,17 +238,28 @@ same_as_cold "stale osha"
 echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
 
 echo "=== fsum/hstat/osha [6/9]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
-# 6a: illegal 4th flag char, old fsum2 header, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
+# 6a: illegal 4th flag char, old fsum2/fsum3 headers, bad generic units, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^b .*/b 001x/' "$f" > "$f.m" && mv "$f.m" "$f"
 done
 build "$CAS2" || fail "bad flags fsum build failed"
 expect_fsum MISS "bad flags fsum"
 for f in "$CAS2"/usig/*.fsum; do
-  sed '1s/^fsum3$/fsum2/' "$f" > "$f.m" && mv "$f.m" "$f"
+  sed '1s/^fsum4$/fsum2/' "$f" > "$f.m" && mv "$f.m" "$f"
 done
 build "$CAS2" || fail "old fsum2 header build failed"
 expect_fsum MISS "old fsum2 header"
+# An fsum3 text (no `g` generic-units line) and a non-ascending `g` line MISS too.
+for f in "$CAS2"/usig/*.fsum; do
+  sed -e '1s/^fsum4$/fsum3/' -e '/^g /d' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "old fsum3 build failed"
+expect_fsum MISS "old fsum3 without generic units"
+for f in "$CAS2"/usig/*.fsum; do
+  sed 's/^g .*/g 1,0/' "$f" > "$f.m" && mv "$f.m" "$f"
+done
+build "$CAS2" || fail "bad generic units fsum build failed"
+expect_fsum MISS "non-ascending generic units"
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^h .*/h not_a_valid_64_hex_hash/' "$f" > "$f.m" && mv "$f.m" "$f"
 done
@@ -657,6 +668,48 @@ echo "=== fsum/hstat/osha [12/12]: C-export packages reuse every unit only for a
 # The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
 # exist before such a build links: a missing or damaged record means a full
 # type check (same verdict as a cold `pionc check`) and a re-record.
+# Compare every diagnostic's file, line, column, code and message as JSON.
+# Keep duplicates and unescape quotes in messages before comparing.
+compare_diags() {
+  python3 - "$@" <<'PY'
+import json, sys
+
+def rows(path):
+    out = []
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("diagnostics"), list):
+            for d in doc["diagnostics"]:
+                out.append(tuple(str(d.get(k, "")) for k in ("file", "line", "col", "code", "message")))
+    return sorted(out)
+
+warm, cold, code = rows(sys.argv[1]), rows(sys.argv[2]), sys.argv[3]
+if not warm or warm != cold or not any(r[3] == code for r in warm):
+    print("warm:", warm, file=sys.stderr)
+    print("cold:", cold, file=sys.stderr)
+    sys.exit(1)
+PY
+}
+published_unit() {
+  unit_hash=$(sha256_of "$2")
+  set -- "$1"/usig/*_"$unit_hash".sig
+  [ "$#" = 1 ] && [ -f "$1" ] && [ -f "${1%.sig}.stub" ] && [ -f "${1%.sig}.sigh" ] &&
+    [ "$(cat "${1%.sig}.sigh")" = "$(sha256_of "$1")" ] || fail "$lbl: missing or inconsistent unit metadata for $unit_hash"
+}
+unpublished_unit() {
+  for path in "$1"/usig/*_"$(sha256_of "$2")".*; do
+    [ ! -e "$path" ] || fail "$lbl: failed type check published $path"
+  done
+}
+clean_usigs() {
+  grep -q '^\[cas\] usig=[^ ]* dirty=0$' "$1" || { cat "$1" >&2; fail "$lbl: dirty usig"; }
+}
 for MODE in plain any_thread; do
   F12="$TMP_DIR/tcset_$MODE"
   CAS12="$TMP_DIR/cas12_$MODE"
@@ -738,9 +791,11 @@ PION
   b12 "partial X2Y1"; ok12 "r=5,1"; want12 MISS; want12 RECORD; cold_check ok
   ver_h '1'; ver_e 'k * 2 + helper()'
   b12 "partial X1Y2"; ok12 "r=7,1"; want12 MISS; want12 RECORD; cold_check ok
+  published_unit "$CAS12" "$F12/e.pion"
   # X2 (built with Y1) + Y2 (built with X1): every unit hits, the set is new.
   ver_h '2'
   b12 "all-hit recombined X2Y2"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD; cold_check ok
+  clean_usigs "$TMP_DIR/err12"
   b12 "all-hit X2Y2 again"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
   tcset_files | while IFS= read -r f; do printf 'tcset-ok-v1\nnot-this-key\n' > "$f"; done
   b12 "damaged record"; ok12 "r=8,1"; hits12 3; want12 MISS; want12 RECORD
@@ -756,14 +811,282 @@ PION
     b12 "helper reaches LOG #$R"
     [ "$RC12" -ne 0 ] && grep -q '"code":"E_NOT_SEND"' "$TMP_DIR/err12" || { cat "$TMP_DIR/err12" >&2; fail "tcset $MODE #$R: want E_NOT_SEND"; }
     no12 RECORD
+    unpublished_unit "$CAS12" "$F12/h.pion"
     cold_check E_NOT_SEND
-    warm_d=$(grep -o '"line":[0-9]*,"col":[0-9]*,"code":"[A-Z_]*","message":"[^"]*' "$TMP_DIR/err12" | sort)
-    cold_d=$(grep -o '"line":[0-9]*,"col":[0-9]*,"code":"[A-Z_]*","message":"[^"]*' "$TMP_DIR/chk12" | sort)
-    [ -n "$warm_d" ] && [ "$warm_d" = "$cold_d" ] || fail "tcset $MODE #$R: warm diagnostics '$warm_d' != cold '$cold_d'"
+    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "tcset $MODE #$R: warm diagnostics differ from cold"
   done
   # Back to a checked version: reuse without a new check.
   ver_h '2'
   b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
   echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
 done
+echo "=== fsum/hstat/osha [13/13]: generic packages reuse cached units only for a checked generic input set ==="
+# No C export: units with generic bodies (`#generic-body`) form the set, under
+# the whole package signature hash. Only ordinary finite generic code here.
+F13="$TMP_DIR/tcset_gen"
+CAS13="$TMP_DIR/cas13"
+mkdir -p "$F13"
+ver_g() {
+  printf 'pub fn gwalk[T](n : Int, x : T) -> Int {\n  if n <= 0 { gbase(x) } else { gwalk(n - 1, x) + %s }\n}\npub fn gbase[U](u : U) -> Int { 1 }\n' "$1" > "$F13/g.pion"
+}
+ver_i() {
+  printf 'pub struct Bx[T] { v : T }\nimpl[T] Eq for Bx[T] { fn equal(self : Bx[T], other : Bx[T]) -> Bool { gbase(self.v) == %s } }\npub fn Bx::twice[T, V](self : Bx[T], w : V) -> Int { gbase(w) * %s }\n' "$1" "$1" > "$F13/i.pion"
+}
+ver_h() {
+  printf 'pub fn helper() -> Int {\n  %s\n}\n%b' "$1" "$2" > "$F13/h.pion"
+}
+cat > "$F13/m.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let b = Bx::{ v: 7 }
+  let e = if b == b { 1 } else { 0 }
+  io_println(w, "r=" + (gwalk(2, "s") + e + b.twice(1) + helper()).to_string())
+}
+PION
+N13=0
+b13() {
+  lbl="$1"
+  shift
+  N13=$((N13 + 1))
+  mkdir -p "$TMP_DIR/out13_$N13"
+  BIN13="$TMP_DIR/out13_$N13/app.bin"
+  set +e
+  env PION_CACHE_DIR="$CAS13" PION_CAS_TRACE=1 "$@" "$PIONC" build --diag-compile="$TMP_DIR/d13.json" -o "$BIN13" \
+    "$F13/g.pion" "$F13/i.pion" "$F13/h.pion" "$F13/m.pion" > "$TMP_DIR/err13" 2>&1
+  RC13=$?
+  set -e
+  echo "    $lbl"
+}
+ok13() {
+  [ "$RC13" -eq 0 ] || { cat "$TMP_DIR/err13" >&2; fail "gen tcset $lbl: build failed"; }
+  got=$("$BIN13") || fail "gen tcset $lbl: run failed"
+  [ "$got" = "$1" ] || fail "gen tcset $lbl: output '$got', want '$1'"
+}
+want13() {
+  grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err13" || { cat "$TMP_DIR/err13" >&2; fail "gen tcset $lbl: want tcset $1"; }
+}
+no13() {
+  if grep -q "^\[cas\] tcset=[^ ]* $1 " "$TMP_DIR/err13"; then cat "$TMP_DIR/err13" >&2; fail "gen tcset $lbl: unexpected tcset $1"; fi
+}
+hits13() {
+  tr ',' '\n' < "$TMP_DIR/d13.json" | grep -q "\"hit\":$1\$" || { cat "$TMP_DIR/d13.json" >&2; fail "gen tcset $lbl: want $1 unit hits"; }
+}
+clean13() {
+  clean_usigs "$TMP_DIR/err13"
+}
+gen_files() {
+  grep -l '^tcset-ok-v1$' "$CAS13"/usig/*.fsum 2>/dev/null || true
+}
+# r = gwalk(2,"s") + (b == b) + twice + helper = (2*G + 1) + (I == 1 ? 1 : 0) + I + H
+ver_g 1; ver_i 1; ver_h '1' ''
+b13 "cold G1I1"; ok13 "r=6"; want13 RECORD
+[ -n "$(gen_files)" ] || fail "gen tcset: cold build recorded no tcset"
+b13 "no-op"; ok13 "r=6"; want13 HIT; no13 RECORD; hits13 4
+summary13=$(grep -l '^fsum4$' "$CAS13"/usig/*.fsum)
+cp "$summary13" "$TMP_DIR/orig13"
+sed '/^g /s/,[0-9][0-9]*:/,4:/' "$TMP_DIR/orig13" > "$summary13"
+gen_files | while IFS= read -r file; do rm -f "$file"; done
+b13 "out-of-range generic unit"; ok13 "r=6"; want13 MISS; want13 RECORD; hits13 4
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err13" && cmp "$summary13" "$TMP_DIR/orig13" || fail "$lbl: did not repair fsum"
+b13 "repaired generic index" PION_SIG_VERIFY_DEMAND=1; ok13 "r=6"; want13 HIT; no13 RECORD; clean13
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err13" || fail "$lbl: fsum not reused"
+ver_h '5' ''
+b13 "non-generic body edit"; ok13 "r=10"; want13 HIT; no13 RECORD; hits13 3
+ver_h '5' 'pub fn extra() -> Int { 0 }\n'
+b13 "non-generic signature edit"; ok13 "r=10"; want13 MISS; want13 RECORD
+ver_h '5' ''
+b13 "signature back"; ok13 "r=10"; want13 HIT; no13 RECORD
+ver_g 2
+b13 "generic fn body G2I1"; ok13 "r=12"; want13 MISS; want13 RECORD
+published_unit "$CAS13" "$F13/g.pion"
+b13 "generic fn G2I1 again"; ok13 "r=12"; want13 HIT; hits13 4; clean13
+ver_g 1; ver_i 2
+b13 "generic impl/method body G1I2"; ok13 "r=10"; want13 MISS; want13 RECORD
+published_unit "$CAS13" "$F13/i.pion"
+# G2 (built with I1) + I2 (built with G1): unit objects carry the generic set,
+# so a recombination never reuses a unit built against other generic bodies.
+ver_g 2
+b13 "recombined G2I2"; ok13 "r=12"; hits13 0; want13 MISS; want13 RECORD
+b13 "G2I2 again"; ok13 "r=12"; hits13 4; want13 HIT; no13 RECORD
+# Every unit hits but the set's record is damaged or lost: check, re-record.
+gen_files | while IFS= read -r f; do printf 'tcset-ok-v1\nnot-this-key\n' > "$f"; done
+b13 "all-hit damaged record"; ok13 "r=12"; hits13 4; want13 MISS; want13 RECORD
+b13 "all-hit repaired record"; ok13 "r=12"; hits13 4; want13 HIT; no13 RECORD
+gen_files | while IFS= read -r f; do rm -f "$f"; done
+b13 "all-hit lost record"; ok13 "r=12"; hits13 4; want13 MISS; want13 RECORD
+b13 "forced full" PION_SIG_FORCE_FULL=1; ok13 "r=12"; want13 MISS
+b13 "after forced full"; ok13 "r=12"; want13 HIT
+# G2 -> G1: objects of the earlier G1I2 set are reused and the output follows
+# the body; its record went with "lost record" above, so it is checked again.
+ver_g 1
+b13 "generic body back G2->G1"; ok13 "r=10"; want13 MISS; want13 RECORD; hits13 4
+ver_g 2
+b13 "generic body again G1->G2"; ok13 "r=12"; want13 HIT; hits13 4
+# Every incremental output above equals a cold build of the same sources.
+rm -rf "$TMP_DIR/cas13cold"
+env PION_CACHE_DIR="$TMP_DIR/cas13cold" "$PIONC" build -o "$TMP_DIR/out13_cold.bin" "$F13/g.pion" "$F13/i.pion" "$F13/h.pion" "$F13/m.pion" >/dev/null 2>&1 || fail "gen tcset cold build failed"
+[ "$("$TMP_DIR/out13_cold.bin")" = "r=12" ] || fail "gen tcset cold output differs"
+# Objects are keyed by each generic unit's generic-body digest: a plain
+# function edited inside a generic file keeps the tcset, but must still be
+# checked before its unit alone is re-emitted. Code-generation
+# positions inside generic bodies follow line moves exactly as a cold build.
+F13P="$TMP_DIR/tcset_gen_pos"
+CAS13P="$TMP_DIR/cas13p"
+mkdir -p "$F13P"
+gp_file() { # <lines above gchk> <tail plain fn body>
+  { i=0; while [ "$i" -lt "$1" ]; do echo "// pad $i"; i=$((i + 1)); done
+    printf 'pub fn gchk[T](n : Int, x : T) -> Int {\n  if n == 99 { panic() }\n  n + 1\n}\npub fn plain_in_g(n : Int) -> Int { n + %s }\n' "$2"; } > "$F13P/g.pion"
+}
+printf 'pub fn hp() -> Int { 2 }\n' > "$F13P/h.pion"
+printf 'pub fn main(w : World) -> Unit {\n  io_println(w, "p=" + (gchk(1, "s") + plain_in_g(0) + hp()).to_string())\n  let _ = gchk(99, 0)\n}\n' > "$F13P/m.pion"
+bp() { # <label> <cas> [flags...]
+  lbl="$1"; c="$2"; shift 2
+  set +e
+  env PION_CACHE_DIR="$c" PION_CAS_TRACE=1 "$PIONC" build "$@" --diag-compile="$TMP_DIR/d13.json" -o "$TMP_DIR/out13p.bin" \
+    "$F13P/g.pion" "$F13P/h.pion" "$F13P/m.pion" > "$TMP_DIR/err13" 2>&1
+  RC13=$?
+  set -e
+  [ "$RC13" -eq 0 ] || { cat "$TMP_DIR/err13" >&2; fail "gen pos $lbl: build failed"; }
+  set +e
+  POUT=$("$TMP_DIR/out13p.bin" 2>&1)
+  set -e
+}
+pline() { printf '%s\n' "$POUT" | sed -n -E 's/.*panic at [^ ]*g\.pion:([0-9]+).*/\1/p' | head -n 1; }
+want_pline() { # <expected line>
+  got=$(pline)
+  [ "$got" = "$1" ] || { printf '%s\n' "$POUT" >&2; fail "gen pos $lbl: panic line '$got', want '$1'"; }
+  printf '%s\n' "$POUT" | grep -q "^p=$2\$" || { printf '%s\n' "$POUT" >&2; fail "gen pos $lbl: want p=$2"; }
+}
+cold_pline() { # same sources through a fresh cache
+  rm -rf "$TMP_DIR/cas13pc"
+  bp "$lbl (cold)" "$TMP_DIR/cas13pc"
+}
+gp_file 0 1
+bp "pos cold" "$CAS13P"; want_pline 2 5
+gp_file 0 5
+bp "plain fn in generic file" "$CAS13P"; want_pline 2 9; want13 HIT; no13 RECORD; hits13 2
+bp "plain fn in generic file again" "$CAS13P"; want_pline 2 9; want13 HIT; hits13 3
+# An ordinary type error in that same file must fail on each reuse of the
+# generic check record, with cold diagnostics and no new object or manifest.
+gp_file 0 true
+if env PION_CACHE_DIR="$TMP_DIR/cas13bad" "$PIONC" check "$F13P/g.pion" "$F13P/h.pion" "$F13P/m.pion" > "$TMP_DIR/chk13" 2>&1; then
+  fail "gen pos: cold check accepted n + true"
+fi
+find "$CAS13P/obj" -type f \( -name '*.objs' -o -name '*.o' \) | sort > "$TMP_DIR/before13"
+for R in 1 2; do
+  lbl="ordinary type error in generic file #$R"
+  if env PION_CACHE_DIR="$CAS13P" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/bad13_$R" \
+    "$F13P/g.pion" "$F13P/h.pion" "$F13P/m.pion" > "$TMP_DIR/err13" 2>&1; then
+    fail "gen pos $lbl: build accepted n + true"
+  fi
+  want13 HIT; no13 RECORD
+  unpublished_unit "$CAS13P" "$F13P/g.pion"
+  compare_diags "$TMP_DIR/err13" "$TMP_DIR/chk13" E_TYPE_MISMATCH || fail "gen pos $lbl: warm diagnostics differ from cold"
+  find "$CAS13P/obj" -type f \( -name '*.objs' -o -name '*.o' \) | sort > "$TMP_DIR/after13"
+  cmp "$TMP_DIR/before13" "$TMP_DIR/after13" && [ ! -f "$TMP_DIR/bad13_$R" ] || fail "gen pos $lbl: emitted an artifact"
+done
+gp_file 0 5
+bp "restore checked ordinary body" "$CAS13P"; want_pline 2 9; want13 HIT; hits13 3
+echo "    mixed file: ordinary body edit tcset HIT (2/3 units hit), E_TYPE_MISMATCH twice == cold, no new object or manifest, revert 3/3 (OK)"
+gp_file 0 5; printf '// a comment below the generics\n' >> "$F13P/g.pion"
+bp "comment appended below generics" "$CAS13P"; want_pline 2 9; hits13 2
+gp_file 3 5
+bp "generic panic line moved" "$CAS13P"; want_pline 5 9; want13 MISS; want13 RECORD; hits13 0
+cold_pline; want_pline 5 9
+printf '// caller edit\n' >> "$F13P/m.pion"
+bp "caller edit" "$CAS13P"; want_pline 5 9; want13 HIT; hits13 2
+bp "caller reuse" "$CAS13P"; want_pline 5 9; want13 HIT; hits13 3; clean13
+cold_pline; want_pline 5 9
+PROF_RT="${PION_RT_PROF_LIB:-}"
+if [ -z "$PROF_RT" ]; then
+  for cand in "$(dirname -- "$PIONC")/libpionrt_prof.a" "$(dirname -- "$PIONC")/../lib/libpionrt_prof.a"; do
+    if [ -s "$cand" ]; then PROF_RT="$cand"; break; fi
+  done
+fi
+prof13() {
+  env -u PION_RT_LIB ${PROF_RT:+PION_RT_PROF_LIB="$PROF_RT"} PION_CACHE_DIR="$CAS13P" PION_CAS_TRACE=1 "$PIONC" build --profile="$1" --diag-compile="$TMP_DIR/d13.json" -o "$TMP_DIR/out13prof" "$F13P/g.pion" "$F13P/h.pion" "$F13P/m.pion" > "$TMP_DIR/err13" 2>&1
+}
+symbols13() {
+  awk -F '\t' -v decl="$1" -v clo="$2" '
+    $5 ~ /g\.pion$/ && $2 == "gchk" && $3 == "mono" { if ($6 != decl) exit 1; found++ }
+    $5 ~ /g\.pion$/ && $3 == "closure" { if ($6 != clo) exit 1; closures++ }
+    END { if (!found || (clo && !closures)) exit 1 }
+  ' "$TMP_DIR/out13prof.syms" || { cat "$TMP_DIR/out13prof.syms" >&2; fail "$lbl: stale .syms"; }
+  echo "    $lbl: gchk line $1, closure line $2 (0 if absent)"
+}
+bp "release before profile" "$CAS13P" --release; want_pline 5 9
+find "$CAS13P/obj" -name '*.objs' | sort > "$TMP_DIR/release13"
+set +e
+prof13 alloc
+prc=$?
+set -e
+if [ "$prc" -ne 0 ] && [ -z "$PROF_RT" ] && grep -q 'E_PROFILE_RT_MISSING' "$TMP_DIR/err13"; then
+  echo "    --profile: SKIP (no profiling runtime)"
+elif [ "$prc" -ne 0 ]; then
+  cat "$TMP_DIR/err13" >&2; fail "gen pos: --profile build failed"
+else
+  lbl="release to alloc"; want13 HIT; hits13 0; symbols13 4 0
+  grep -q '"profile_syms_missing":3' "$TMP_DIR/d13.json" || { cat "$TMP_DIR/d13.json" >&2; fail "$lbl: wrong miss reason"; }
+  find "$CAS13P/obj" -name '*.objs' | sort > "$TMP_DIR/alloc13"
+  cmp "$TMP_DIR/release13" "$TMP_DIR/alloc13" || fail "$lbl: object keys differ"
+  printf '// another comment below the generics\n' >> "$F13P/g.pion"
+  lbl="profile after a comment append"; prof13 alloc; want13 HIT; no13 RECORD; hits13 2; symbols13 4 0
+  lbl="alloc to cpu"; prof13 cpu; hits13 3; symbols13 4 0
+  bp "profile to release" "$CAS13P" --release; want_pline 5 9; hits13 3
+  printf 'pub fn main(w : World) -> Unit {\n  let add = gchk(1, "s")\n  io_println(w, add().to_string())\n}\n' > "$F13P/m.pion"
+  for lines in '1 4' '2 4' '2 5'; do
+    set -- $lines
+    awk -v decl="$1" -v clo="$2" 'BEGIN {
+      for (line=1; line<decl; line++) print ""
+      print "pub fn gchk[T](n : Int, x : T) -> () -> Int {"
+      for (line=decl+1; line<clo; line++) print ""
+      print "  fn() -> Int { n + 1 }\n}"
+    }' > "$F13P/g.pion"
+    lbl="profile declaration $1 closure $2"; prof13 alloc; want13 MISS; want13 RECORD; hits13 0; symbols13 "$1" "$2"
+  done
+  echo "    release/alloc/cpu share keys; missing symbols regenerated, declaration and closure moves refresh .syms (OK)"
+fi
+# Generic + bodied C export: the tcset is the whole-package set, unit objects
+# still mix in only the generic set (a plain-file edit re-emits one unit).
+F13X="$TMP_DIR/tcset_gen_cexport"
+CAS13X="$TMP_DIR/cas13x"
+mkdir -p "$F13X"
+ver_xg() {
+  printf 'pub fn gid[T](n : Int, x : T) -> Int { n * %s }\n' "$1" > "$F13X/g.pion"
+}
+ver_xh() {
+  printf 'pub fn hx() -> Int {\n  %s\n}\n' "$1" > "$F13X/h.pion"
+}
+printf 'pub extern "C" fn gx_entry(k : Int) -> Int = "pion_gx_entry" {\n  k + gid(1, "e")\n}\n' > "$F13X/e.pion"
+printf 'pub fn main(w : World) -> Unit {\n  io_println(w, "x=" + (gx_entry(3) + gid(2, 0) + hx()).to_string())\n}\n' > "$F13X/m.pion"
+bx() {
+  lbl="$1"
+  set +e
+  env PION_CACHE_DIR="$CAS13X" PION_CAS_TRACE=1 "$PIONC" build --diag-compile="$TMP_DIR/d13.json" -o "$TMP_DIR/out13x.bin" \
+    "$F13X/e.pion" "$F13X/g.pion" "$F13X/h.pion" "$F13X/m.pion" > "$TMP_DIR/err13" 2>&1
+  RC13=$?
+  set -e
+  BIN13="$TMP_DIR/out13x.bin"
+}
+# x = 3 + G + 2*G + H
+ver_xg 1; ver_xh 1
+bx "cexport cold"; ok13 "x=7"; want13 RECORD
+bx "cexport no-op"; ok13 "x=7"; want13 HIT; hits13 4
+ver_xh 2
+bx "cexport plain edit"; ok13 "x=8"; want13 MISS; want13 RECORD; hits13 3
+published_unit "$CAS13X" "$F13X/h.pion"
+bx "cexport plain again"; ok13 "x=8"; want13 HIT; hits13 4; clean13
+ver_xg 2
+bx "cexport generic edit"; ok13 "x=11"; want13 MISS; hits13 0
+ver_xg 1
+bx "cexport generic back"; ok13 "x=8"; want13 HIT; hits13 4
+# A package without generic bodies never looks a generic set up.
+F13N="$TMP_DIR/tcset_plain"
+mkdir -p "$F13N"
+printf 'pub fn one() -> Int { 1 }\n' > "$F13N/a.pion"
+printf 'pub fn main(w : World) -> Unit { io_println(w, one().to_string()) }\n' > "$F13N/m.pion"
+for R in 1 2; do
+  env PION_CACHE_DIR="$CAS13" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out13_plain_$R" "$F13N/a.pion" "$F13N/m.pion" > "$TMP_DIR/err13" 2>&1 || { cat "$TMP_DIR/err13" >&2; fail "plain build $R failed"; }
+  if grep -q '^\[cas\] tcset=' "$TMP_DIR/err13"; then cat "$TMP_DIR/err13" >&2; fail "plain package looked a tcset up"; fi
+done
+echo "  generic: cold RECORD -> HIT; plain-file edit HIT (1 unit re-emitted); signature edit MISS; generic fn/impl/method edit re-emits units, output == cold; G1->G2->G1 reuse; all-hit damaged/lost record MISS -> check -> RECORD -> HIT; forced full MISS; C-export + generic; non-generic package no lookup (OK)"
 echo "[PASS] fsum_stat_cache"

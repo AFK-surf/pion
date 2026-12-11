@@ -11824,6 +11824,99 @@ pub fn sig_xpkg_clo_noescape_masks(tc : TypeChecker) -> Array[(String, Int64)] {
 }
 
 ///|
+/// Per-file metadata row `#generic-body v1 <digest>` marking a unit with a
+/// generic body, written by both the full and
+/// the lite signature emitters right before the handle marker. It is a known
+/// meta line, so it never changes `sigs_hash`; `summarize_file_sigs` collects
+/// it into `FileSigsSummary.generic_units` / `generic_digests`.
+let GENERIC_BODY_MARK : String = "#generic-body "
+
+///|
+let GENERIC_BODY_VERSION : String = "v1 "
+
+///|
+fn generic_body_mark_line(digest : String) -> String {
+  if digest != "" {
+    GENERIC_BODY_MARK + GENERIC_BODY_VERSION + digest + "\n"
+  } else {
+    ""
+  }
+}
+
+///|
+/// What a unit instantiating one of `f`'s generics compiles from it: the stub
+/// text (`emit_file_stub_with_syms`, nothing pruned) of `f`'s generic
+/// functions and of every `impl` that is generic or has a generic method,
+/// bodies included, with the positions code generation writes
+/// (`stub_write_loc`: `panic` / `abort` / `debug_assert`, default arguments,
+/// `#verify` arithmetic checks, declaration and closure symbols) as line-only `/*@loc N*/` marks. The file path
+/// never enters it (the unit's path is keyed beside it), so a cached `.sig`
+/// shared by source hash carries the same digest wherever the file lives.
+/// An edit outside these declarations that moves none of those lines keeps it.
+/// Returns "" for a file with no generic declarations.
+pub fn generic_body_digest(f : SourceFile) -> String {
+  let gdecls : Array[Decl] = []
+  let mut di = 0
+  while di < f.decls.length() {
+    match f.decls[di] {
+      DFn(fd) => if fd.type_params.length() > 0 { gdecls.push(f.decls[di]) }
+      DImpl(id) => {
+        let mut generic = id.type_params.length() > 0
+        let mut mi = 0
+        while !generic && mi < id.methods.length() {
+          generic = id.methods[mi].type_params.length() > 0
+          mi = mi + 1
+        }
+        if generic {
+          gdecls.push(f.decls[di])
+        }
+      }
+      _ => ()
+    }
+    di = di + 1
+  }
+  if gdecls.length() == 0 {
+    return ""
+  }
+  // Positions of this file are written as lines alone: its path is taken as
+  // the current file already (`stub_write_loc` names a file only on a change).
+  let loc = StubLocCtx::{
+    enabled: true,
+    generic_symbol_lines: true,
+    pkg_name: "",
+    pkg_root: "",
+    pkg_cwd: "",
+    cur_file: "@unit",
+    last_raw_file: f.path,
+    last_san_file: "@unit",
+    embed_lets: Map([]),
+    verify: false,
+  }
+  let text = emit_file_stub_with_syms(SourceFile::{ ..f, decls: gdecls }, None, Map([]), Map([]), false, loc)
+  cas_sha256_hex("pion-generic-body-v1\n" + text)
+}
+
+///|
+/// The digest of a `#generic-body` row (`GENERIC_BODY_MARK` already matched at
+/// `start`), or "" when the row is of another version or malformed.
+fn generic_body_row_digest(src : String, start : Int, end : Int) -> String {
+  let p = start + GENERIC_BODY_MARK.length()
+  if end - p != GENERIC_BODY_VERSION.length() + 64 || !sig_starts_with_at(src, p, end, GENERIC_BODY_VERSION) {
+    return ""
+  }
+  let d = slice_str(src, p + GENERIC_BODY_VERSION.length(), end)
+  let mut i = 0
+  while i < d.length() {
+    let c = d.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return ""
+    }
+    i = i + 1
+  }
+  d
+}
+
+///|
 fn emit_file_sig_entries_impl(
   f : SourceFile,
   resolved_methods : ResolvedMethodMap,
@@ -11889,6 +11982,7 @@ fn emit_file_sig_entries_impl(
     }
     di = di + 1
   }
+  sb.write_string(generic_body_mark_line(generic_body_digest(f)))
   sb.write_string(handle_mark_line(f.handle_mask))
   sb.to_string()
 }
@@ -11918,7 +12012,8 @@ pub fn emit_file_sig_entries(f : SourceFile) -> String {
 /// `const` initializers actually require function-body dependency analysis.
 /// Files without functions/methods emit byte-for-byte identical output to
 /// `emit_file_sig_entries` (including 0 bytes for comment-only units).
-pub fn emit_file_sig_entries_lite(f : SourceFile) -> String {
+/// A cold build already computed the digest for its unit keys.
+pub fn emit_file_sig_entries_lite(f : SourceFile, generic_digest~ : Option[String] = None) -> String {
   let mut has_fns = false
   let mut hi = 0
   while hi < f.decls.length() {
@@ -12000,6 +12095,11 @@ pub fn emit_file_sig_entries_lite(f : SourceFile) -> String {
     }
     di = di + 1
   }
+  let digest = match generic_digest {
+    Some(d) => d
+    None => generic_body_digest(f)
+  }
+  sb.write_string(generic_body_mark_line(digest))
   sb.write_string(handle_mark_line(f.handle_mask))
   sb.to_string()
 }
@@ -13103,6 +13203,8 @@ fn stub_write_pat(sb : StringBuilder, pat : Pattern) -> Unit {
 ///|
 struct StubLocCtx {
   enabled : Bool
+  /// Declaration and closure lines for same-package generic symbol sidecars.
+  generic_symbol_lines : Bool
   pkg_name : String
   pkg_root : String
   pkg_cwd : String
@@ -13124,6 +13226,7 @@ struct StubLocCtx {
 fn stub_loc_disabled() -> StubLocCtx {
   StubLocCtx::{
     enabled: false,
+    generic_symbol_lines: false,
     pkg_name: "",
     pkg_root: "",
     pkg_cwd: "",
@@ -13480,7 +13583,10 @@ fn stub_write_expr_loc(sb : StringBuilder, loc : StubLocCtx, e : Expr) -> Unit {
       stub_write_pat(sb, pat)
       sb.write_string(")")
     }
-    EClosure(params, ret_ty, body, _) => {
+    EClosure(params, ret_ty, body, sp) => {
+      if loc.generic_symbol_lines {
+        stub_write_loc(sb, loc, sp)
+      }
       sb.write_string("fn(")
       let mut i = 0
       while i < params.length() {
@@ -14220,6 +14326,9 @@ fn emit_file_stub_with_syms(
           di = di + 1
           continue
         }
+        if loc.generic_symbol_lines && fd.type_params.length() > 0 {
+          stub_write_loc(sb, loc, fd.span)
+        }
         if fd.is_into {
           sb.write_string("#into\n")
         }
@@ -14377,6 +14486,9 @@ fn emit_file_stub_with_syms(
             sb.write_string("  #verify\n")
           }
           let emit_mbody = id.type_params.length() > 0 || m.type_params.length() > 0
+          if loc.generic_symbol_lines && emit_mbody {
+            stub_write_loc(sb, loc, m.span)
+          }
           sb.write_string("  ")
           sb.write_string("fn ")
           sb.write_string(m.name)
@@ -14830,6 +14942,7 @@ fn emit_pion_stub_checked_impl(
   sb.write_string(rx_lines.to_string())
   let loc = StubLocCtx::{
     enabled: true,
+    generic_symbol_lines: false,
     pkg_name: pkg.name,
     pkg_root: pkg_root,
     pkg_cwd: pkg_cwd,
@@ -23587,6 +23700,11 @@ pub struct FileSigsSummary {
   /// Any bodied `extern "C" fn` (C export entry, `#any_thread` or not): its
   /// signature row ends with ` { ... }` (`format_extern_fn_sig`).
   has_body_extern : Bool
+  /// Units (ascending) whose signature text carries `#generic-body`.
+  generic_units : Array[Int]
+  /// Per `generic_units` entry: its `generic_body_digest`, or "" when the row
+  /// was unreadable (the driver then keys that unit by its source hash).
+  generic_digests : Array[String]
   unit_fn_effects : Map[String, SigFnEffect]
 }
 
@@ -23596,6 +23714,7 @@ pub struct FileSigsSummary {
 /// in `summarize_file_sigs` is folded into `sigs_hash` fail-closed.
 fn sig_is_known_meta_line(line : String) -> Bool {
   line == "#sig-lite" ||
+  starts_with_str(line, GENERIC_BODY_MARK) ||
   starts_with_str(line, "#fnm ") ||
   starts_with_str(line, "#cdep ") ||
   starts_with_str(line, "#cfdef ") ||
@@ -23628,6 +23747,7 @@ fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
     return false
   }
   (end - pos == 9 && sig_starts_with_at(s, pos, end, "#sig-lite")) ||
+  sig_starts_with_at(s, pos, end, GENERIC_BODY_MARK) ||
   sig_starts_with_at(s, pos, end, "#fnm ") ||
   sig_starts_with_at(s, pos, end, "#fmutlink ") ||
   sig_starts_with_at(s, pos, end, "#fmutfwd ") ||
@@ -23663,6 +23783,8 @@ fn summarize_file_sigs_with_plan(
 ) -> FileSigsSummary {
   let entries : Array[SigEntry] = []
   let const_units : Array[Int] = []
+  let generic_units : Array[Int] = []
+  let generic_digests : Array[String] = []
   let feff_lines : Array[String] = []
   let unknown_lines : Array[String] = []
   let mut has_main = false
@@ -23673,6 +23795,8 @@ fn summarize_file_sigs_with_plan(
     let src = file_sigs[fi]
     let slen = src.length()
     let mut has_const = false
+    let mut has_generic = false
+    let mut generic_digest = ""
     let mut start = 0
     while start < slen {
       let mut nl = start
@@ -23684,6 +23808,9 @@ fn summarize_file_sigs_with_plan(
           feff_lines.push(slice_str(src, start, nl))
         } else if handle_mark_at(src, start) != 0 {
           handles = handles | handle_mark_at(src, start)
+        } else if sig_starts_with_at(src, start, nl, GENERIC_BODY_MARK) {
+          has_generic = true
+          generic_digest = generic_body_row_digest(src, start, nl)
         } else if !sig_is_known_meta_at(src, start, nl) {
           let line = slice_str(src, start, nl)
           match parse_sig_entry_line(line) {
@@ -23708,6 +23835,10 @@ fn summarize_file_sigs_with_plan(
     }
     if has_const {
       const_units.push(fi)
+    }
+    if has_generic {
+      generic_units.push(fi)
+      generic_digests.push(generic_digest)
     }
     fi = fi + 1
   }
@@ -23751,6 +23882,8 @@ fn summarize_file_sigs_with_plan(
     const_has_ambiguous_method: plan.has_ambiguous_method,
     has_main: has_main,
     has_body_extern: has_body_extern,
+    generic_units: generic_units,
+    generic_digests: generic_digests,
     unit_fn_effects: parse_feff_lines(feff_lines),
   }
 }

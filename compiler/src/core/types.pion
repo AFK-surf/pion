@@ -639,6 +639,7 @@ pub struct GenericCallSite {
   caller_key : String
   callee_key : String
   callee_name : String
+  subst_keys : Array[String]
   subst : Map[String, Ty]
   span : Span
 }
@@ -6148,6 +6149,90 @@ fn tc_add_all_param_edges(
 }
 
 ///|
+/// Iterative Tarjan SCC on directed adjacency lists `adj` (`0..adj.length()-1`).
+/// Returns `(comp, num_comp)` where `comp[v]` is the SCC index of vertex `v`.
+/// O(V + E) time and heap space, zero call-stack recursion.
+fn tarjan_scc_adj(adj : Array[Array[Int]]) -> (Array[Int], Int) {
+  let total_v = adj.length()
+  let disc : Array[Int] = []
+  let low : Array[Int] = []
+  let on_stk : Array[Bool] = []
+  let comp : Array[Int] = []
+  let mut vi = 0
+  while vi < total_v {
+    disc.push(-1)
+    low.push(0)
+    on_stk.push(false)
+    comp.push(-1)
+    vi = vi + 1
+  }
+  let tarjan_stk : Array[Int] = []
+  let dfs_v : Array[Int] = []
+  let dfs_ei : Array[Int] = []
+  let mut next_disc = 0
+  let mut num_comp = 0
+  let mut start = 0
+  while start < total_v {
+    if disc[start] < 0 {
+      disc[start] = next_disc
+      low[start] = next_disc
+      next_disc = next_disc + 1
+      tarjan_stk.push(start)
+      on_stk[start] = true
+      dfs_v.push(start)
+      dfs_ei.push(0)
+      while dfs_v.length() > 0 {
+        let top = dfs_v.length() - 1
+        let u = dfs_v[top]
+        let idx = dfs_ei[top]
+        if idx < adj[u].length() {
+          dfs_ei[top] = idx + 1
+          let w = adj[u][idx]
+          if disc[w] < 0 {
+            disc[w] = next_disc
+            low[w] = next_disc
+            next_disc = next_disc + 1
+            tarjan_stk.push(w)
+            on_stk[w] = true
+            dfs_v.push(w)
+            dfs_ei.push(0)
+          } else if on_stk[w] && disc[w] < low[u] {
+            low[u] = disc[w]
+          }
+        } else {
+          let _ = dfs_v.pop()
+          let _ = dfs_ei.pop()
+          if low[u] == disc[u] {
+            let cid = num_comp
+            num_comp = num_comp + 1
+            while tarjan_stk.length() > 0 {
+              match tarjan_stk.pop() {
+                Some(x) => {
+                  on_stk[x] = false
+                  comp[x] = cid
+                  if x == u {
+                    break
+                  }
+                }
+                None => break
+              }
+            }
+          }
+          if dfs_v.length() > 0 {
+            let p = dfs_v[dfs_v.length() - 1]
+            if low[u] < low[p] {
+              low[p] = low[u]
+            }
+          }
+        }
+      }
+    }
+    start = start + 1
+  }
+  (comp, num_comp)
+}
+
+///|
 /// Builds `tc.expansive_defs` once in O(V + E) using iterative Tarjan SCC on
 /// the static type-parameter flow graph across all structs/enums in `tc`.
 /// A nominal definition is expansive iff any of its type-parameter vertices
@@ -6263,17 +6348,9 @@ fn tc_build_expansive_cache(tc : TypeChecker) -> Unit {
     di = di + 1
   }
   let adj : Array[Array[Int]] = []
-  let disc : Array[Int] = []
-  let low : Array[Int] = []
-  let on_stk : Array[Bool] = []
-  let comp : Array[Int] = []
   let mut vi = 0
   while vi < total_v {
     adj.push([])
-    disc.push(-1)
-    low.push(0)
-    on_stk.push(false)
-    comp.push(-1)
     vi = vi + 1
   }
   let mut k = 0
@@ -6281,70 +6358,7 @@ fn tc_build_expansive_cache(tc : TypeChecker) -> Unit {
     adj[edge_u[k]].push(edge_v[k])
     k = k + 1
   }
-  // Iterative Tarjan SCC: O(V + E), zero recursion-stack limit.
-  let tarjan_stk : Array[Int] = []
-  let dfs_v : Array[Int] = []
-  let dfs_ei : Array[Int] = []
-  let mut next_disc = 0
-  let mut num_comp = 0
-  let mut start = 0
-  while start < total_v {
-    if disc[start] < 0 {
-      disc[start] = next_disc
-      low[start] = next_disc
-      next_disc = next_disc + 1
-      tarjan_stk.push(start)
-      on_stk[start] = true
-      dfs_v.push(start)
-      dfs_ei.push(0)
-      while dfs_v.length() > 0 {
-        let top = dfs_v.length() - 1
-        let u = dfs_v[top]
-        let idx = dfs_ei[top]
-        if idx < adj[u].length() {
-          dfs_ei[top] = idx + 1
-          let w = adj[u][idx]
-          if disc[w] < 0 {
-            disc[w] = next_disc
-            low[w] = next_disc
-            next_disc = next_disc + 1
-            tarjan_stk.push(w)
-            on_stk[w] = true
-            dfs_v.push(w)
-            dfs_ei.push(0)
-          } else if on_stk[w] && disc[w] < low[u] {
-            low[u] = disc[w]
-          }
-        } else {
-          let _ = dfs_v.pop()
-          let _ = dfs_ei.pop()
-          if low[u] == disc[u] {
-            let cid = num_comp
-            num_comp = num_comp + 1
-            while tarjan_stk.length() > 0 {
-              match tarjan_stk.pop() {
-                Some(x) => {
-                  on_stk[x] = false
-                  comp[x] = cid
-                  if x == u {
-                    break
-                  }
-                }
-                None => break
-              }
-            }
-          }
-          if dfs_v.length() > 0 {
-            let p = dfs_v[dfs_v.length() - 1]
-            if low[u] < low[p] {
-              low[p] = low[u]
-            }
-          }
-        }
-      }
-    }
-    start = start + 1
-  }
+  let (comp, num_comp) = tarjan_scc_adj(adj)
   let scc_exp : Array[Bool] = []
   let mut ci = 0
   while ci < num_comp {
@@ -6763,6 +6777,143 @@ fn record_map_key_tparams_in_ty(tc : TypeChecker, fn_key : String, t : Ty) -> Un
 }
 
 ///|
+fn generic_flow_intern_vertex(
+  vertex_ids : Map[String, Int],
+  adj : Array[Array[Int]],
+  decl_key : String,
+  param_name : String,
+) -> Int {
+  let vkey = decl_key + "#" + param_name
+  match vertex_ids.get(vkey) {
+    Some(id) => id
+    None => {
+      let id = adj.length()
+      vertex_ids.set(vkey, id)
+      adj.push([])
+      id
+    }
+  }
+}
+
+///|
+/// Rejects provably unbounded type-argument growth in `tc.generic_call_sites`
+/// before fixed-point obligation propagation. Vertices are `(decl_key, tparam)`;
+/// bare pass-through `TParam` has weight 0, constructor-wrapped arguments have
+/// weight 1, and concrete resets emit no edge. Only a weight-1 edge inside an
+/// SCC (via `tarjan_scc_adj`) is rejected with `E_TYPE_MISMATCH`.
+fn tc_check_generic_call_expansive(tc : TypeChecker) -> Bool {
+  let n_sites = tc.generic_call_sites.length()
+  if n_sites == 0 {
+    return false
+  }
+  let mut has_generic_caller = false
+  let mut si = 0
+  while si < n_sites {
+    let cs = tc.generic_call_sites[si]
+    if cs.caller_key != "" && cs.callee_key != "" && cs.subst_keys.length() > 0 {
+      has_generic_caller = true
+      break
+    }
+    si = si + 1
+  }
+  if !has_generic_caller {
+    return false
+  }
+  let vertex_ids : Map[String, Int] = Map([])
+  let adj : Array[Array[Int]] = []
+  // Only growing (weight-1) edges are kept beside `adj`, in call-site order,
+  // so reporting walks just those; weight-0 edges live only in `adj`.
+  let grow_u : Array[Int] = []
+  let grow_v : Array[Int] = []
+  let grow_site : Array[Int] = []
+  let grow_dst_tp : Array[String] = []
+  let mut ci = 0
+  while ci < n_sites {
+    let cs = tc.generic_call_sites[ci]
+    if cs.caller_key != "" && cs.callee_key != "" {
+      let mut ki = 0
+      while ki < cs.subst_keys.length() {
+        let dst_tp = cs.subst_keys[ki]
+        match cs.subst.get(dst_tp) {
+          Some(arg_ty) =>
+            match arg_ty {
+              TParam(src_tp) => {
+                let u = generic_flow_intern_vertex(vertex_ids, adj, cs.caller_key, src_tp)
+                let v = generic_flow_intern_vertex(vertex_ids, adj, cs.callee_key, dst_tp)
+                adj[u].push(v)
+              }
+              _ => {
+                let tps : Array[String] = []
+                ty_collect_tparams(arg_ty, tps)
+                if tps.length() > 0 {
+                  let v = generic_flow_intern_vertex(vertex_ids, adj, cs.callee_key, dst_tp)
+                  let mut ti = 0
+                  while ti < tps.length() {
+                    let u = generic_flow_intern_vertex(vertex_ids, adj, cs.caller_key, tps[ti])
+                    adj[u].push(v)
+                    grow_u.push(u)
+                    grow_v.push(v)
+                    grow_site.push(ci)
+                    grow_dst_tp.push(dst_tp)
+                    ti = ti + 1
+                  }
+                }
+              }
+            }
+          None => ()
+        }
+        ki = ki + 1
+      }
+    }
+    ci = ci + 1
+  }
+  if grow_u.length() == 0 {
+    return false
+  }
+  let (comp, num_comp) = tarjan_scc_adj(adj)
+  let reported_scc : Array[Bool] = []
+  let mut ri = 0
+  while ri < num_comp {
+    reported_scc.push(false)
+    ri = ri + 1
+  }
+  let mut found = false
+  let mut k = 0
+  while k < grow_u.length() {
+    let cu = comp[grow_u[k]]
+    if cu >= 0 && cu == comp[grow_v[k]] && !reported_scc[cu] {
+      reported_scc[cu] = true
+      found = true
+      let cs = tc.generic_call_sites[grow_site[k]]
+      let dst_tp = grow_dst_tp[k]
+      let arg_str = match cs.subst.get(dst_tp) {
+        Some(t) => ty_to_string(t)
+        None => "?"
+      }
+      tc_err(
+        tc,
+        cs.span,
+        "E_TYPE_MISMATCH",
+        "non-regular polymorphic recursion in call to `" +
+        cs.callee_name +
+        "`: type parameter `" +
+        dst_tp +
+        "` grows unboundedly with `" +
+        arg_str +
+        "` across recursive instantiations",
+        "finite generic instantiation cycle",
+        cs.callee_name + "[" + dst_tp + " = " + arg_str + "]",
+        "break the type-argument growth cycle in `" +
+        cs.callee_name +
+        "` (for example, keep type arguments unchanged or permuted across recursive calls, erase/box the recursive representation with a non-growing type, or convert the recursion to an explicit loop)",
+      )
+    }
+    k = k + 1
+  }
+  found
+}
+
+///|
 /// Closes the generic `==` / `!=` check: a type parameter compared in a
 /// generic body must be instantiated with a value-comparable type.
 /// Requirements propagate through generic callers before reporting.
@@ -6999,63 +7150,66 @@ fn resolve_eq_uses(tc : TypeChecker) -> Unit {
     }
     i = i + 1
   }
-  // Propagate full-Ty Map key obligations and generic `impl Eq` user-trait
-  // obligations across generic call sites via `subst_ty` (preserving outer
-  // nominal/compound types and ignoring phantom type parameters).
-  let max_ob_rounds = tc.generic_call_sites.length() * 4 + 64
-  let mut ob_changed = true
-  let mut ob_rounds = 0
-  while ob_changed && ob_rounds < max_ob_rounds {
-    ob_changed = false
-    let mut ci = 0
-    while ci < tc.generic_call_sites.length() {
-      let cs = tc.generic_call_sites[ci]
-      if cs.caller_key != "" {
-        match tc.map_key_obligations.get(cs.callee_key) {
-          Some(ktys) => {
-            let mut ki = 0
-            while ki < ktys.length() {
-              let nk = subst_ty(ktys[ki], cs.subst)
-              if ty_has_tparam(nk) && map_key_ob_add(tc, cs.caller_key, nk) {
-                ob_changed = true
+  let has_expansive_gcall = tc_check_generic_call_expansive(tc)
+  if !has_expansive_gcall {
+    // Propagate full-Ty Map key obligations and generic `impl Eq` user-trait
+    // obligations across generic call sites via `subst_ty` (preserving outer
+    // nominal/compound types and ignoring phantom type parameters).
+    let max_ob_rounds = tc.generic_call_sites.length() * 4 + 64
+    let mut ob_changed = true
+    let mut ob_rounds = 0
+    while ob_changed && ob_rounds < max_ob_rounds {
+      ob_changed = false
+      let mut ci = 0
+      while ci < tc.generic_call_sites.length() {
+        let cs = tc.generic_call_sites[ci]
+        if cs.caller_key != "" {
+          match tc.map_key_obligations.get(cs.callee_key) {
+            Some(ktys) => {
+              let mut ki = 0
+              while ki < ktys.length() {
+                let nk = subst_ty(ktys[ki], cs.subst)
+                if ty_has_tparam(nk) && map_key_ob_add(tc, cs.caller_key, nk) {
+                  ob_changed = true
+                }
+                ki = ki + 1
               }
-              ki = ki + 1
             }
+            None => ()
           }
-          None => ()
-        }
-        match tc.eq_trait_obligations.get(cs.callee_key) {
-          Some(obs) => {
-            let mut oi = 0
-            while oi < obs.length() {
-              let nty = subst_ty(obs[oi].target_ty, cs.subst)
-              if ty_has_tparam(nty) &&
-                eq_trait_ob_add(tc, cs.caller_key, TraitObligation::{
-                  target_ty: nty,
-                  trait_name: obs[oi].trait_name,
-                }) {
-                ob_changed = true
+          match tc.eq_trait_obligations.get(cs.callee_key) {
+            Some(obs) => {
+              let mut oi = 0
+              while oi < obs.length() {
+                let nty = subst_ty(obs[oi].target_ty, cs.subst)
+                if ty_has_tparam(nty) &&
+                  eq_trait_ob_add(tc, cs.caller_key, TraitObligation::{
+                    target_ty: nty,
+                    trait_name: obs[oi].trait_name,
+                  }) {
+                  ob_changed = true
+                }
+                oi = oi + 1
               }
-              oi = oi + 1
             }
+            None => ()
           }
-          None => ()
         }
+        ci = ci + 1
       }
-      ci = ci + 1
+      ob_rounds = ob_rounds + 1
     }
-    ob_rounds = ob_rounds + 1
-  }
-  if ob_changed && tc.generic_call_sites.length() > 0 {
-    tc_err(
-      tc,
-      tc.generic_call_sites[0].span,
-      "E_TYPE_MISMATCH",
-      "generic obligation propagation did not converge (non-regular polymorphic recursion)",
-      "regular generic recursion",
-      "non-converging generic obligations",
-      "break the polymorphic type-argument growth cycle in generic calls",
-    )
+    if ob_changed && tc.generic_call_sites.length() > 0 {
+      tc_err(
+        tc,
+        tc.generic_call_sites[0].span,
+        "E_TYPE_MISMATCH",
+        "generic obligation propagation did not converge (non-regular polymorphic recursion)",
+        "regular generic recursion",
+        "non-converging generic obligations",
+        "break the polymorphic type-argument growth cycle in generic calls",
+      )
+    }
   }
   let mut ci = 0
   while ci < tc.generic_call_sites.length() {
@@ -20041,11 +20195,15 @@ fn tc_push_eq_uses(
 ) -> Unit {
   if fd.type_params.length() > 0 {
     let subst_copy : Map[String, Ty] = Map([])
+    let subst_keys : Array[String] = []
     let mut si = 0
     while si < fd.type_params.length() {
       let tp = fd.type_params[si]
       match subst.get(tp) {
-        Some(concrete) => subst_copy.set(tp, concrete)
+        Some(concrete) => {
+          subst_copy.set(tp, concrete)
+          subst_keys.push(tp)
+        }
         None => ()
       }
       si = si + 1
@@ -20054,6 +20212,7 @@ fn tc_push_eq_uses(
       caller_key: env.fn_key,
       callee_key: span_key(fd.span),
       callee_name: callee_name,
+      subst_keys: subst_keys,
       subst: subst_copy,
       span: sp,
     })
