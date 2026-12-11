@@ -1,0 +1,959 @@
+#!/bin/sh
+# Track 48 Phase 1 E2E suite:
+# `reach-v1` sidecars, `--write-reach`, `--affected-from`, `--explain`,
+# `--allow-unverified-baseline`, overwrite protection, `env_fp` fail-closed
+# negatives, opaque native C callback/export-data roots, 0-selected link skip,
+# and warm `testmeta` HIT `reach_missing` rebuild without QBE.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+CAS_DIR="$TMP_DIR/cas"
+mkdir -p "$CAS_DIR"
+
+echo "=== [1/6] CLI validation, bare .pion / wasm32 rejection & zero-intrusion default ==="
+cat > "$TMP_DIR/bare.pion" <<'EOF'
+test "bare" {
+  if 1 + 1 != 2 { panic("bad") }
+}
+EOF
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
+  echo "FAIL: bare .pion must reject --write-reach" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/b.json" "$TMP_DIR/bare.pion" >/dev/null 2>&1; then
+  echo "FAIL: bare .pion must reject --affected-from" >&2; exit 1
+fi
+
+# Workspace fixture: root workspace with `dep_lib` and `app_pkg`
+WS="$TMP_DIR/ws"
+mkdir -p "$WS/dep_lib" "$WS/app_pkg"
+cat > "$WS/pion.toml" <<'EOF'
+[workspace]
+members = ["dep_lib", "app_pkg"]
+EOF
+cat > "$WS/dep_lib/pion.toml" <<'EOF'
+[package]
+name = "dep_lib"
+version = "0.1.0"
+EOF
+cat > "$WS/dep_lib/lib.pion" <<'EOF'
+pub fn add_one(x : Int) -> Int {
+  x + 1
+}
+
+pub fn mul_two(x : Int) -> Int {
+  x * 2
+}
+
+test "dep_add" {
+  if add_one(1) != 2 { panic("bad") }
+}
+EOF
+cat > "$WS/app_pkg/pion.toml" <<'EOF'
+[package]
+name = "app_pkg"
+version = "0.1.0"
+
+[dependencies]
+dep_lib = { path = "../dep_lib" }
+EOF
+cat > "$WS/app_pkg/main.pion" <<'EOF'
+import "dep_lib"
+
+pub fn use_add(x : Int) -> Int {
+  dep_lib::add_one(x)
+}
+
+pub fn use_mul(x : Int) -> Int {
+  dep_lib::mul_two(x)
+}
+
+test "app_add" {
+  if use_add(4) != 5 { panic("bad") }
+}
+
+test "app_mul" {
+  if use_mul(4) != 8 { panic("bad") }
+}
+EOF
+
+# Reject wasm32 and invalid flag combinations.
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --target wasm32 --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --target wasm32 must reject --write-reach" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --filter "app" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach + --filter must fail" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --affected-from "$TMP_DIR/a.json" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach + --affected-from must fail" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --explain "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --explain without --affected-from must fail" >&2; exit 1
+fi
+
+# Default run (no new flags): 0 `.reach` files in fresh CAS, deterministic JSON.
+CAS_ZERO="$TMP_DIR/cas_zero"
+mkdir -p "$CAS_ZERO"
+DEF_JSON_1="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
+DEF_JSON_2="$(PION_CACHE_DIR="$CAS_ZERO" "$PIONC" test --json "$WS")"
+[ "$DEF_JSON_1" = "$DEF_JSON_2" ] || { echo "FAIL: default --json non-deterministic" >&2; exit 1; }
+REACH_CNT="$(find "$CAS_ZERO" -name '*.reach' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$REACH_CNT" = "0" ] || { echo "FAIL: default run wrote $REACH_CNT .reach files" >&2; exit 1; }
+case "$DEF_JSON_1" in
+  *'"selection"'*) echo "FAIL: default --json must not contain selection" >&2; exit 1 ;;
+esac
+
+echo "=== [2/6] Overwrite protection & atomic snapshot persistence ==="
+# Refuse pion.toml, source file, symlink alias, -o overlap, active CAS path.
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$WS/app_pkg/pion.toml" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse pion.toml" >&2; exit 1
+fi
+ln -s "$WS/app_pkg/main.pion" "$TMP_DIR/src_alias.pion"
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/src_alias.pion" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse source symlink alias" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run -o "$TMP_DIR/out_bin" --write-reach "$TMP_DIR/out_bin" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse -o overlap" >&2; exit 1
+fi
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CAS_DIR/snap.json" "$WS/app_pkg" >/dev/null 2>&1; then
+  echo "FAIL: --write-reach must refuse path inside active CAS" >&2; exit 1
+fi
+
+# Write verified baseline snapshot.
+SNAP="$TMP_DIR/reach-base.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+python3 -I - "$SNAP" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["format"] == "reach-snap-v1", d
+assert d["hash_mode"] == "noline-v1", d
+assert d["verified"] is True, d
+assert len(d["packages"]) == 2, d
+PY
+
+# Failing run must leave existing snapshot byte-for-byte unchanged.
+cp "$SNAP" "$TMP_DIR/snap_orig.json"
+cat > "$WS/app_pkg/fail_tmp_test.pion" <<'EOF'
+test "boom" {
+  panic("boom")
+}
+EOF
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: expected failing test run" >&2; exit 1
+fi
+cmp -s "$SNAP" "$TMP_DIR/snap_orig.json" || { echo "FAIL: failing run modified existing snapshot" >&2; exit 1; }
+rm -f "$WS/app_pkg/fail_tmp_test.pion"
+
+# Normal replacement of existing snapshot succeeds.
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+
+echo "=== [3/6] 0-selected link skip, selective diff, --explain, --no-run, --filter & -p ==="
+# Unchanged -> 0 selected, verify no test binary linked in fresh testbin/!
+# First clear linked binaries (keep .o and .reach) to prove 0-selected skips linking!
+for f in "$CAS_DIR/testbin/"*; do
+  case "$f" in
+    *.o|*.reach) ;;
+    *) rm -f "$f" ;;
+  esac
+done
+ZERO_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
+python3 -I - "$ZERO_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["total"] == 0 and d["passed"] == 0 and d["failed"] == 0, d
+sel = d["selection"]
+assert sel["mode"] == "affected" and sel["rules"] == "affected-v1" and sel["hash_mode"] == "noline-v1", sel
+assert len(sel["packages"]) == 2, sel
+for p in sel["packages"]:
+    assert p["fallback_reason"] is None and p["selected"] == 0 and p["skipped"] > 0, p
+assert sel["why"] == [], sel
+PY
+LINKED_BINS="$(find "$CAS_DIR/testbin" -maxdepth 1 -type f ! -name '*.o' ! -name '*.reach' ! -name '*.tmp.*' | wc -l | tr -d ' ')"
+[ "$LINKED_BINS" = "0" ] || { echo "FAIL: 0-selected linked $LINKED_BINS test binaries" >&2; exit 1; }
+
+# --no-run --affected-from --json builds binaries and reports selected: [] + top-level selection.
+NORUN_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --affected-from "$SNAP" --json "$WS")"
+python3 -I - "$NORUN_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["no_run"] is True, d
+assert len(d["binaries"]) == 2, d
+for b in d["binaries"]:
+    assert b["selected"] == [], b
+assert d["selection"]["mode"] == "affected", d
+PY
+
+# --filter "" matches all; non-empty non-matching --filter yields 0 candidates even on fallback.
+FLT_EMPTY_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "" --json "$WS/app_pkg")"
+FLT_NONE_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$TMP_DIR/missing.json" --filter "no_such_test_xyz" --json "$WS/app_pkg")"
+python3 -I - "$FLT_EMPTY_JSON" "$FLT_NONE_JSON" <<'PY'
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+p1 = d1["selection"]["packages"][0]
+p2 = d2["selection"]["packages"][0]
+assert p1["fallback_reason"] == "baseline_missing" and p1["candidates"] == 2 and p1["selected"] == 2, p1
+assert p2["fallback_reason"] == "baseline_missing" and p2["candidates"] == 0 and p2["selected"] == 0, p2
+PY
+
+# Edit dep_lib::add_one -> only dep_add and app_add selected (NOT app_mul!).
+cat > "$WS/dep_lib/lib.pion" <<'EOF'
+pub fn add_one(x : Int) -> Int {
+  x + 2 - 1
+}
+
+pub fn mul_two(x : Int) -> Int {
+  x * 2
+}
+
+test "dep_add" {
+  if add_one(1) != 2 { panic("bad") }
+}
+EOF
+CHG_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --explain --json "$WS")"
+python3 -I - "$CHG_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["dep_lib"]["selected"] == 1 and by_pkg["dep_lib"]["reasons"]["changed"] == 1, by_pkg
+assert by_pkg["app_pkg"]["selected"] == 1 and by_pkg["app_pkg"]["skipped"] == 1, by_pkg
+why_names = sorted([(w["pkg"], w["name"], w["reason"]) for w in d["selection"]["why"]])
+assert why_names == [("app_pkg", "app_add", "changed"), ("dep_lib", "dep_add", "changed")], why_names
+PY
+
+# -p single-package baseline -> workspace run triggers package_missing only for missing package.
+SNAP_P="$TMP_DIR/snap_dep_only.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test -p dep_lib --write-reach "$SNAP_P" "$WS" >/dev/null
+PMISS_JSON="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_P" --json "$WS")"
+python3 -I - "$PMISS_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_pkg = {p["package"]: p for p in d["selection"]["packages"]}
+assert by_pkg["dep_lib"]["fallback_reason"] is None and by_pkg["dep_lib"]["selected"] == 0, by_pkg
+assert by_pkg["app_pkg"]["fallback_reason"] == "package_missing" and by_pkg["app_pkg"]["selected"] == 2, by_pkg
+PY
+
+# Unverified baseline (--no-run --write-reach) blocked unless --allow-unverified-baseline.
+SNAP_UNV="$TMP_DIR/snap_unv.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run --write-reach "$SNAP_UNV" "$WS" >/dev/null
+UNV_BLK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --json "$WS/dep_lib")"
+UNV_OK="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP_UNV" --allow-unverified-baseline --json "$WS/dep_lib")"
+python3 -I - "$UNV_BLK" "$UNV_OK" <<'PY'
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+assert d1["selection"]["packages"][0]["fallback_reason"] == "baseline_unverified", d1
+assert d2["selection"]["packages"][0]["fallback_reason"] is None and d2["selection"]["packages"][0]["selected"] == 0, d2
+PY
+
+echo "=== [4/6] Warm testmeta HIT with missing .reach rebuilds via SSA re-emit ONLY (zero QBE) ==="
+# Refresh baseline & warm cache.
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+# Delete all .reach sidecars while keeping .o and testmeta!
+find "$CAS_DIR" -name '*.reach' -delete
+# Run with PION_CAS_TRACE=1: must HIT both dep pkg .o and testmeta, rebuild .reach
+# via SSA re-emit only (reason=reach_missing), and have ZERO CAS MISSes (zero QBE).
+REBUILD_TRACE="$TMP_DIR/rebuild_trace.err"
+REBUILD_JSON="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$SNAP" --json "$WS" 2>"$REBUILD_TRACE")"
+python3 -I - "$REBUILD_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+for p in d["selection"]["packages"]:
+    assert p["fallback_reason"] is None and p["selected"] == 0, p
+PY
+grep -q 'reason=reach_missing' "$REBUILD_TRACE" || { echo "FAIL: expected reach_missing in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
+grep -q 'testmeta=app_pkg HIT' "$REBUILD_TRACE" || { echo "FAIL: expected testmeta HIT in trace: $(cat "$REBUILD_TRACE")" >&2; exit 1; }
+if grep -q ' MISS ' "$REBUILD_TRACE"; then
+  echo "FAIL: unexpected CAS MISS (QBE) during reach_missing rebuild: $(cat "$REBUILD_TRACE")" >&2; exit 1
+fi
+
+echo "=== [5/6] [test] build_bin = true negative (std/cmdtest/e2e/app) ==="
+CMDAPP="$TMP_DIR/cmdtest_app"
+cp -R "$ROOT_DIR/std/cmdtest/e2e/app" "$CMDAPP"
+# Rewrite relative std path to absolute path in copied fixture.
+python3 -I - "$CMDAPP/pion.toml" "$ROOT_DIR/std" <<'PY'
+import sys
+p, std_dir = sys.argv[1], sys.argv[2]
+txt = open(p).read()
+txt = txt.replace('"../../../os"', '"' + std_dir + '/os"')
+txt = txt.replace('"../../../proc"', '"' + std_dir + '/proc"')
+txt = txt.replace('"../.."', '"' + std_dir + '/cmdtest"')
+open(p, "w").write(txt)
+PY
+CMD_SNAP="$TMP_DIR/cmd_snap.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CMD_SNAP" "$CMDAPP" >/dev/null
+# Mutate ONLY CLI output string in main.pion -> env_fp MUST change and fail the test.
+python3 -I - "$CMDAPP/main.pion" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+assert "usage:" in txt or "hello" in txt or "echo" in txt, txt[:200]
+open(p, "w").write(txt.replace("usage:", "USAGE_CHANGED:", 1) if "usage:" in txt else txt + "\n// changed\n")
+PY
+CMD_RC=0
+CMD_OUT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$CMD_SNAP" --json "$CMDAPP")" || CMD_RC=$?
+python3 -I - "$CMD_OUT" "$CMD_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "env_changed" and p["selected"] > 0, (p, sys.argv[2])
+PY
+
+echo "=== [6/6] Opaque native C callback / export data / link_input_incomplete / dep link.test isolation ==="
+NAT="$TMP_DIR/nat_ws"
+mkdir -p "$NAT/dep_c" "$NAT/app_c"
+cat > "$NAT/pion.toml" <<'EOF'
+[workspace]
+members = ["dep_c", "app_c"]
+EOF
+cat > "$NAT/dep_c/pion.toml" <<'EOF'
+[package]
+name = "dep_c"
+version = "0.1.0"
+
+[link.test]
+flags = ["-Wl,--as-needed"]
+EOF
+cat > "$NAT/dep_c/lib.pion" <<'EOF'
+pub fn dep_val() -> Int { 7 }
+test "dep_c_t" { if dep_val() != 7 { panic("bad") } }
+EOF
+cat > "$NAT/app_c/pion.toml" <<'EOF'
+[package]
+name = "app_c"
+version = "0.1.0"
+
+[dependencies]
+dep_c = { path = "../dep_c" }
+
+[link]
+c_sources = ["helper.c"]
+EOF
+cat > "$NAT/app_c/helper.c" <<'EOF'
+#include <stdint.h>
+extern int64_t pion_c_cb(void);
+int64_t c_call_pion(void) { return pion_c_cb(); }
+EOF
+cat > "$NAT/app_c/main.pion" <<'EOF'
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  42L
+}
+
+pub fn other_fn() -> Int { 1 }
+
+test "t_cb" {
+  if c_call_pion() != 42L { panic("bad") }
+}
+
+test "t_other" {
+  if other_fn() != 1 { panic("bad") }
+}
+EOF
+NAT_SNAP="$TMP_DIR/nat_snap.json"
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
+
+# (a) Dep's [link.test] change does NOT affect app_c!
+cat > "$NAT/dep_c/pion.toml" <<'EOF'
+[package]
+name = "dep_c"
+version = "0.1.0"
+
+[link.test]
+flags = ["-Wl,--no-as-needed"]
+EOF
+NAT_ISO="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+python3 -I - "$NAT_ISO" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["selected"] == 0, p
+PY
+
+# (b) Edit ONLY other_fn -> ONLY t_other selected (NOT t_cb!).
+python3 -I - "$NAT/app_c/main.pion" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+new_txt = txt.replace("pub fn other_fn() -> Int { 1 }", "pub fn other_fn() -> Int { 2 - 1 }")
+assert new_txt != txt
+open(p, "w").write(new_txt)
+PY
+NAT_ONE="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --explain --json "$NAT/app_c")"
+python3 -I - "$NAT_ONE" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["selected"] == 1 and p["skipped"] == 1, p
+assert [w["name"] for w in d["selection"]["why"]] == ["t_other"], d["selection"]["why"]
+PY
+
+# (c) Edit pub extern "C" fn pion_c_cb (C .o unchanged) -> MUST select t_cb!
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
+python3 -I - "$NAT/app_c/main.pion" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+new_txt = txt.replace("42L\n}", "43L - 1L\n}")
+assert new_txt != txt
+open(p, "w").write(new_txt)
+PY
+NAT_CB="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+python3 -I - "$NAT_CB" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["selected"] == 2, p
+PY
+
+# (d) Edit helper.c -> env_changed fallback!
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
+cat > "$NAT/app_c/helper.c" <<'EOF'
+#include <stdint.h>
+extern int64_t pion_c_cb(void);
+int64_t c_call_pion(void) { return pion_c_cb() + 0; }
+EOF
+NAT_CCHG="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+python3 -I - "$NAT_CCHG" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "env_changed" and p["selected"] == 2, p
+PY
+
+# (e) @response-file in [link] flags -> link_input_incomplete fallback!
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
+printf '\n' > "$NAT/app_c/extra.rsp"
+cat >> "$NAT/app_c/pion.toml" <<EOF
+flags = ["@$NAT/app_c/extra.rsp"]
+EOF
+NAT_RSP="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+python3 -I - "$NAT_RSP" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete" and p["selected"] == 2, p
+PY
+
+# (f) Merged search_paths + libs across specs -> link_input_incomplete fallback!
+cat > "$NAT/app_c/pion.toml" <<'EOF'
+[package]
+name = "app_c"
+version = "0.1.0"
+
+[dependencies]
+dep_c = { path = "../dep_c" }
+
+[link]
+c_sources = ["helper.c"]
+search_paths = ["."]
+libs = ["m"]
+EOF
+NAT_SP="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")"
+python3 -I - "$NAT_SP" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete" and p["selected"] == 2, p
+PY
+
+# (g) Unchanged C reading changed Pion `export data` (from depc) by link name -> MUST select!
+mkdir -p "$NAT/depc"
+cat > "$NAT/pion.toml" <<'EOF'
+[workspace]
+members = ["depc", "app_c"]
+EOF
+cat > "$NAT/depc/pion.toml" <<'EOF'
+[package]
+name = "depc"
+version = "0.1.0"
+EOF
+cat > "$NAT/depc/lib.pion" <<'EOF'
+pub let SHARED_MAGIC : Int64 = 10L
+pub fn dep_val() -> Int { 7 }
+test "depc_t" { if dep_val() != 7 { panic("bad") } }
+EOF
+cat > "$NAT/app_c/pion.toml" <<'EOF'
+[package]
+name = "app_c"
+version = "0.1.0"
+
+[dependencies]
+depc = { path = "../depc" }
+EOF
+cat > "$NAT/app_c/main.pion" <<'EOF'
+import "depc"
+pub fn other_fn() -> Int { depc::dep_val() }
+test "t_probe" { if other_fn() != 7 { panic("bad") } }
+EOF
+# Discover the exact link symbol of depc's exported data (portable across Linux/macOS).
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --no-run "$NAT/app_c" >/dev/null
+EXP_DATA_SYM="$(nm "$CAS_DIR/obj/"*.o 2>/dev/null | sed -n 's/.* [A-Za-z] _*\(pion_.*const_SHARED_MAGIC\)$/\1/p' | head -n 1)"
+[ -n "$EXP_DATA_SYM" ] || { echo "FAIL: could not locate exported data symbol for SHARED_MAGIC" >&2; exit 1; }
+cat > "$NAT/app_c/pion.toml" <<'EOF'
+[package]
+name = "app_c"
+version = "0.1.0"
+
+[dependencies]
+depc = { path = "../depc" }
+
+[link]
+c_sources = ["helper.c"]
+EOF
+cat > "$NAT/app_c/helper.c" <<EOF
+#include <stdint.h>
+extern int64_t pion_c_cb(void);
+extern int64_t ${EXP_DATA_SYM};
+int64_t c_call_pion(void) { return pion_c_cb() + ${EXP_DATA_SYM}; }
+EOF
+cat > "$NAT/app_c/main.pion" <<'EOF'
+import "depc"
+
+extern "C" fn c_call_pion() -> Int64 = "c_call_pion"
+
+pub extern "C" fn pion_c_cb() -> Int64 = "pion_c_cb" {
+  42L
+}
+
+pub fn other_fn() -> Int { depc::dep_val() }
+
+test "t_cb" {
+  if c_call_pion() != 52L { panic("bad") }
+}
+
+test "t_other" {
+  if other_fn() != 7 { panic("bad") }
+}
+EOF
+PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$NAT_SNAP" "$NAT/app_c" >/dev/null
+# Edit ONLY depc's exported constant value (helper.c .o unchanged, app_c/main.pion unchanged) -> MUST select and fail!
+cat > "$NAT/depc/lib.pion" <<'EOF'
+pub let SHARED_MAGIC : Int64 = 20L
+pub fn dep_val() -> Int { 7 }
+test "depc_t" { if dep_val() != 7 { panic("bad") } }
+EOF
+NAT_DATA_RC=0
+NAT_DATA="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$NAT_SNAP" --json "$NAT/app_c")" || NAT_DATA_RC=$?
+python3 -I - "$NAT_DATA" "$NAT_DATA_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] is None and p["selected"] == 2, p
+PY
+
+# ==============================================================================
+echo "=== [7/7] R1 regressions: C transitive header, include_str embed, -Wl,--whole-archive, duplicate multi-root names ==="
+# ==============================================================================
+
+# 7(a) --write-reach pointing to transitive C #include header (cold + warm CAS both refused, 0 bytes changed)
+HDR_DIR="$TMP_DIR/reg_hdr"
+HDR_CAS="$TMP_DIR/reg_hdr_cas"
+mkdir -p "$HDR_DIR/inc" "$HDR_CAS"
+cat > "$HDR_DIR/pion.toml" <<'EOF'
+[package]
+name = "reg_hdr"
+version = "0.1.0"
+
+[link]
+c_sources = ["shim.c"]
+EOF
+cat > "$HDR_DIR/inc/outer.h" <<'EOF'
+#include "inner.h"
+EOF
+cat > "$HDR_DIR/inc/inner.h" <<'EOF'
+#define REG_HDR_VAL 42L
+EOF
+cat > "$HDR_DIR/shim.c" <<'EOF'
+#include <stdint.h>
+#include "inc/outer.h"
+int64_t reg_hdr_val(void) { return REG_HDR_VAL; }
+EOF
+cat > "$HDR_DIR/main.pion" <<'EOF'
+extern "C" fn reg_hdr_val() -> Int64 = "reg_hdr_val"
+test "answer" { if reg_hdr_val() != 42L { panic("bad") } }
+EOF
+INNER_BEFORE="$(cat "$HDR_DIR/inc/inner.h")"
+# Cold CAS attempt
+if PION_CACHE_DIR="$HDR_CAS" "$PIONC" test --write-reach "$HDR_DIR/inc/inner.h" "$HDR_DIR" >/dev/null 2>&1; then
+  echo "FAIL: cold --write-reach allowed overwriting transitive C header" >&2
+  exit 1
+fi
+test "$(cat "$HDR_DIR/inc/inner.h")" = "$INNER_BEFORE"
+# Populate warm CAS cleanly, then warm CAS attempt
+PION_CACHE_DIR="$HDR_CAS" "$PIONC" test --write-reach "$TMP_DIR/reg_hdr_ok.json" "$HDR_DIR" >/dev/null
+if PION_CACHE_DIR="$HDR_CAS" "$PIONC" test --write-reach "$HDR_DIR/inc/inner.h" "$HDR_DIR" >/dev/null 2>&1; then
+  echo "FAIL: warm --write-reach allowed overwriting transitive C header" >&2
+  exit 1
+fi
+test "$(cat "$HDR_DIR/inc/inner.h")" = "$INNER_BEFORE"
+
+# 7(b) --write-reach pointing to include_str embedded file (cold + warm CAS both refused, 0 bytes changed)
+EMB_DIR="$TMP_DIR/reg_emb"
+EMB_CAS="$TMP_DIR/reg_emb_cas"
+mkdir -p "$EMB_DIR/data" "$EMB_CAS"
+cat > "$EMB_DIR/pion.toml" <<'EOF'
+[package]
+name = "reg_emb"
+version = "0.1.0"
+EOF
+printf 'hello-embedded-data\n' > "$EMB_DIR/data/msg.txt"
+cat > "$EMB_DIR/main.pion" <<'EOF'
+let MSG : String = include_str("data/msg.txt")
+test "content" { if MSG != "hello-embedded-data\n" { panic("bad") } }
+EOF
+EMB_BEFORE="$(cat "$EMB_DIR/data/msg.txt")"
+# Cold CAS attempt
+if PION_CACHE_DIR="$EMB_CAS" "$PIONC" test --write-reach "$EMB_DIR/data/msg.txt" "$EMB_DIR" >/dev/null 2>&1; then
+  echo "FAIL: cold --write-reach allowed overwriting include_str file" >&2
+  exit 1
+fi
+test "$(cat "$EMB_DIR/data/msg.txt")" = "$EMB_BEFORE"
+# Populate warm CAS cleanly, then warm CAS attempt
+PION_CACHE_DIR="$EMB_CAS" "$PIONC" test --write-reach "$TMP_DIR/reg_emb_ok.json" "$EMB_DIR" >/dev/null
+if PION_CACHE_DIR="$EMB_CAS" "$PIONC" test --write-reach "$EMB_DIR/data/msg.txt" "$EMB_DIR" >/dev/null 2>&1; then
+  echo "FAIL: warm --write-reach allowed overwriting include_str file" >&2
+  exit 1
+fi
+test "$(cat "$EMB_DIR/data/msg.txt")" = "$EMB_BEFORE"
+
+# 7(c) -Wl,--whole-archive,<lib.a>,--no-whole-archive (or -Wl,-force_load,<lib.a> on macOS):
+# in-place archive update MUST fail-closed with link_input_incomplete and catch test failure
+ARC_DIR="$TMP_DIR/reg_arc"
+ARC_CAS="$TMP_DIR/reg_arc_cas"
+mkdir -p "$ARC_DIR" "$ARC_CAS"
+cat > "$ARC_DIR/v1.c" <<'EOF'
+#include <stdint.h>
+int64_t arc_ans(void) { return 42L; }
+EOF
+cc -c "$ARC_DIR/v1.c" -o "$ARC_DIR/v1.o"
+ar rcs "$ARC_DIR/libarc.a" "$ARC_DIR/v1.o"
+if [ "$(uname -s)" = "Darwin" ]; then
+  ARC_FLAG="-Wl,-force_load,${ARC_DIR}/libarc.a"
+else
+  ARC_FLAG="-Wl,--whole-archive,${ARC_DIR}/libarc.a,--no-whole-archive"
+fi
+cat > "$ARC_DIR/pion.toml" <<EOF
+[package]
+name = "reg_arc"
+version = "0.1.0"
+
+[link]
+flags = ["${ARC_FLAG}"]
+EOF
+cat > "$ARC_DIR/main.pion" <<'EOF'
+extern "C" fn arc_ans() -> Int64 = "arc_ans"
+test "answer" { if arc_ans() != 42L { panic("unexpected answer") } }
+EOF
+# Writing a verified snapshot for an incomplete-link package must fail-closed; test --affected-from against a synthetic verified baseline
+python3 -I - "$TMP_DIR/reg_arc_base.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "format": "reach-snap-v1",
+        "hash_mode": "noline-v1",
+        "verified": True,
+        "packages": [{
+            "package": "reg_arc",
+            "stable_id": "reg_arc",
+            "env_fp": "0" * 64,
+            "tests": [{"name": "answer", "fp": "0" * 64}],
+        }],
+    }, f)
+PY
+# Update libarc.a in place to return 99L
+cat > "$ARC_DIR/v2.c" <<'EOF'
+#include <stdint.h>
+int64_t arc_ans(void) { return 99L; }
+EOF
+cc -c "$ARC_DIR/v2.c" -o "$ARC_DIR/v2.o"
+rm -f "$ARC_DIR/libarc.a"
+ar rcs "$ARC_DIR/libarc.a" "$ARC_DIR/v2.o"
+ARC_RC=0
+ARC_OUT="$(PION_CACHE_DIR="$ARC_CAS" "$PIONC" test --affected-from "$TMP_DIR/reg_arc_base.json" --json "$ARC_DIR")" || ARC_RC=$?
+python3 -I - "$ARC_OUT" "$ARC_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+assert d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete", p
+assert p["selected"] == 1 and p["skipped"] == 0, p
+PY
+
+# 7(d) Two independent root dirs with identical package name "lib": write -> readback must not baseline_corrupt
+TWINS="$TMP_DIR/reg_twins"
+TWINS_CAS="$TMP_DIR/reg_twins_cas"
+mkdir -p "$TWINS/dir1" "$TWINS/dir2" "$TWINS_CAS"
+for d in dir1 dir2; do
+  cat > "$TWINS/$d/pion.toml" <<'EOF'
+[package]
+name = "lib"
+version = "0.1.0"
+EOF
+  cat > "$TWINS/$d/main.pion" <<'EOF'
+pub fn f() -> Int { 1 }
+test "same" { if f() != 1 { panic("bad") } }
+EOF
+done
+TWINS_SNAP="$TMP_DIR/twins_snap.json"
+PION_CACHE_DIR="$TWINS_CAS" "$PIONC" test --write-reach "$TWINS_SNAP" "$TWINS/dir1" "$TWINS/dir2" >/dev/null
+TWINS_OUT="$(PION_CACHE_DIR="$TWINS_CAS" "$PIONC" test --affected-from "$TWINS_SNAP" --json "$TWINS/dir1" "$TWINS/dir2")"
+python3 -I - "$TWINS_SNAP" "$TWINS_OUT" <<'PY'
+import json, sys
+snap = json.load(open(sys.argv[1]))
+sids = [p["stable_id"] for p in snap["packages"]]
+assert len(sids) == 2 and len(set(sids)) == 2, sids
+d = json.loads(sys.argv[2])
+assert d["ok"] is True and d["total"] == 0, d
+pkgs = d["selection"]["packages"]
+assert len(pkgs) == 2, pkgs
+for p in pkgs:
+    assert p["fallback_reason"] is None, p
+    assert p["candidates"] == 1 and p["selected"] == 0 and p["skipped"] == 1, p
+PY
+
+# 7(e) GNU ld implicit linker script `-Wl,inputs.ld` (no `/` and no `.a` suffix):
+# updating the archive referenced inside `inputs.ld` MUST fail-closed with link_input_incomplete
+if [ "$(uname -s)" = "Linux" ]; then
+  LDS_DIR="$TMP_DIR/reg_ldscript"
+  LDS_CAS="$TMP_DIR/reg_ldscript_cas"
+  mkdir -p "$LDS_DIR" "$LDS_CAS"
+  cat > "$LDS_DIR/v1.c" <<'EOF'
+#include <stdint.h>
+int64_t lds_ans(void) { return 42L; }
+EOF
+  cc -c "$LDS_DIR/v1.c" -o "$LDS_DIR/v1.o"
+  ar rcs "$LDS_DIR/liblds.a" "$LDS_DIR/v1.o"
+  printf 'INPUT(%s/liblds.a)\n' "$LDS_DIR" > "$LDS_DIR/inputs.ld"
+  cat > "$LDS_DIR/pion.toml" <<'EOF'
+[package]
+name = "reg_ldscript"
+version = "0.1.0"
+
+[link]
+flags = ["-Wl,inputs.ld"]
+EOF
+  cat > "$LDS_DIR/main.pion" <<'EOF'
+extern "C" fn lds_ans() -> Int64 = "lds_ans"
+test "answer" { if lds_ans() != 42L { panic("unexpected lds answer") } }
+EOF
+  LDS_SNAP="$TMP_DIR/reg_ldscript_base.json"
+  # --write-reach MUST refuse to write a verified snapshot when link_input_incomplete
+  if (cd "$LDS_DIR" && PION_CACHE_DIR="$LDS_CAS" "$PIONC" test --write-reach "$LDS_SNAP" "$LDS_DIR" >/dev/null 2>&1); then
+    echo "FAIL: --write-reach accepted implicit linker script -Wl,inputs.ld" >&2
+    exit 1
+  fi
+  python3 -I - "$LDS_SNAP" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "format": "reach-snap-v1",
+        "hash_mode": "noline-v1",
+        "verified": True,
+        "packages": [{
+            "package": "reg_ldscript",
+            "stable_id": "reg_ldscript",
+            "env_fp": "0" * 64,
+            "tests": [{"name": "answer", "fp": "0" * 64}],
+        }],
+    }, f)
+PY
+  cat > "$LDS_DIR/v2.c" <<'EOF'
+#include <stdint.h>
+int64_t lds_ans(void) { return 99L; }
+EOF
+  cc -c "$LDS_DIR/v2.c" -o "$LDS_DIR/v2.o"
+  rm -f "$LDS_DIR/liblds.a"
+  ar rcs "$LDS_DIR/liblds.a" "$LDS_DIR/v2.o"
+  LDS_RC=0
+  LDS_OUT="$(cd "$LDS_DIR" && PION_CACHE_DIR="$LDS_CAS" "$PIONC" test --affected-from "$LDS_SNAP" --json "$LDS_DIR")" || LDS_RC=$?
+  python3 -I - "$LDS_OUT" "$LDS_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+assert d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete", p
+assert p["selected"] == 1 and p["skipped"] == 0, p
+PY
+fi
+
+# 7(f) inputs_incomplete TOCTOU no-clobber: target file created during test run MUST NOT be overwritten
+NC_DIR="$TMP_DIR/reg_noclobber"
+NC_CAS="$TMP_DIR/reg_noclobber_cas"
+mkdir -p "$NC_DIR" "$NC_CAS"
+cat > "$NC_DIR/pion.toml" <<'EOF'
+[package]
+name = "reg_noclobber"
+version = "0.1.0"
+
+[link]
+c_sources = ["shim.c"]
+libs = ["m"]
+EOF
+cat > "$NC_DIR/shim.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int64_t nc_create_target(void) {
+  const char *p = getenv("REG_NC_SNAP");
+  if (!p) return 0;
+  FILE *f = fopen(p, "wb");
+  if (!f) return 0;
+  fputs("CREATED_DURING_TEST\n", f);
+  fclose(f);
+  return 1;
+}
+EOF
+cat > "$NC_DIR/main.pion" <<'EOF'
+extern "C" fn nc_create_target() -> Int64 = "nc_create_target"
+test "create_during_run" { if nc_create_target() != 1L { panic("failed to create") } }
+EOF
+NC_SNAP="$TMP_DIR/nc_race_target.json"
+rm -f "$NC_SNAP"
+NC_RC=0
+NC_OUT="$(REG_NC_SNAP="$NC_SNAP" PION_CACHE_DIR="$NC_CAS" "$PIONC" test --write-reach "$NC_SNAP" --json "$NC_DIR")" || NC_RC=$?
+python3 -I - "$NC_OUT" "$NC_RC" "$NC_SNAP" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+assert d["ok"] is False, d
+assert "refusing to overwrite" in d.get("error", ""), d
+assert open(sys.argv[3]).read() == "CREATED_DURING_TEST\n"
+PY
+
+# 7(g) External `[link].objects` GNU ld `INPUT(...)` script (`libexample.so`) and
+# 7(h) External `[link].objects` GNU thin archive (`ar rcT libthin.a`):
+# both MUST refuse `--write-reach` and fail-closed on `--affected-from` with `link_input_incomplete`
+if [ "$(uname -s)" = "Linux" ]; then
+  OBJ_SCR="$TMP_DIR/reg_obj_script"
+  OBJ_SCR_CAS="$TMP_DIR/reg_obj_script_cas"
+  mkdir -p "$OBJ_SCR" "$OBJ_SCR_CAS"
+  cat > "$OBJ_SCR/v1.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_scr_ans(void) { return 42L; }
+EOF
+  cc -c "$OBJ_SCR/v1.c" -o "$OBJ_SCR/v1.o"
+  ar rcs "$OBJ_SCR/libreal.a" "$OBJ_SCR/v1.o"
+  printf 'INPUT(%s/libreal.a)\n' "$OBJ_SCR" > "$OBJ_SCR/libexample.so"
+  cat > "$OBJ_SCR/pion.toml" <<'EOF'
+[package]
+name = "reg_obj_script"
+version = "0.1.0"
+
+[link]
+objects = ["libexample.so"]
+EOF
+  cat > "$OBJ_SCR/main.pion" <<'EOF'
+extern "C" fn obj_scr_ans() -> Int64 = "obj_scr_ans"
+test "answer" { if obj_scr_ans() != 42L { panic("unexpected obj_scr answer") } }
+EOF
+  OBJ_SCR_SNAP="$TMP_DIR/reg_obj_script_base.json"
+  if PION_CACHE_DIR="$OBJ_SCR_CAS" "$PIONC" test --write-reach "$OBJ_SCR_SNAP" "$OBJ_SCR" >/dev/null 2>&1; then
+    echo "FAIL: --write-reach accepted [link].objects linker script libexample.so" >&2
+    exit 1
+  fi
+  python3 -I - "$OBJ_SCR_SNAP" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "format": "reach-snap-v1",
+        "hash_mode": "noline-v1",
+        "verified": True,
+        "packages": [{
+            "package": "reg_obj_script",
+            "stable_id": "reg_obj_script",
+            "env_fp": "0" * 64,
+            "tests": [{"name": "answer", "fp": "0" * 64}],
+        }],
+    }, f)
+PY
+  cat > "$OBJ_SCR/v2.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_scr_ans(void) { return 99L; }
+EOF
+  cc -c "$OBJ_SCR/v2.c" -o "$OBJ_SCR/v2.o"
+  rm -f "$OBJ_SCR/libreal.a"
+  ar rcs "$OBJ_SCR/libreal.a" "$OBJ_SCR/v2.o"
+  OBJ_SCR_RC=0
+  OBJ_SCR_OUT="$(PION_CACHE_DIR="$OBJ_SCR_CAS" "$PIONC" test --affected-from "$OBJ_SCR_SNAP" --json "$OBJ_SCR")" || OBJ_SCR_RC=$?
+  python3 -I - "$OBJ_SCR_OUT" "$OBJ_SCR_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+assert d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete", p
+assert p["selected"] == 1 and p["skipped"] == 0, p
+PY
+
+  # 7(h) GNU thin archive (`ar rcT libthin.a`) in `[link].objects`
+  OBJ_THIN="$TMP_DIR/reg_obj_thin"
+  OBJ_THIN_CAS="$TMP_DIR/reg_obj_thin_cas"
+  mkdir -p "$OBJ_THIN" "$OBJ_THIN_CAS"
+  cat > "$OBJ_THIN/member.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_thin_ans(void) { return 42L; }
+EOF
+  cc -c "$OBJ_THIN/member.c" -o "$OBJ_THIN/member.o"
+  ar rcT "$OBJ_THIN/libthin.a" "$OBJ_THIN/member.o"
+  cat > "$OBJ_THIN/pion.toml" <<'EOF'
+[package]
+name = "reg_obj_thin"
+version = "0.1.0"
+
+[link]
+objects = ["libthin.a"]
+EOF
+  cat > "$OBJ_THIN/main.pion" <<'EOF'
+extern "C" fn obj_thin_ans() -> Int64 = "obj_thin_ans"
+test "answer" { if obj_thin_ans() != 42L { panic("unexpected obj_thin answer") } }
+EOF
+  OBJ_THIN_SNAP="$TMP_DIR/reg_obj_thin_base.json"
+  if PION_CACHE_DIR="$OBJ_THIN_CAS" "$PIONC" test --write-reach "$OBJ_THIN_SNAP" "$OBJ_THIN" >/dev/null 2>&1; then
+    echo "FAIL: --write-reach accepted [link].objects thin archive libthin.a" >&2
+    exit 1
+  fi
+  python3 -I - "$OBJ_THIN_SNAP" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({
+        "format": "reach-snap-v1",
+        "hash_mode": "noline-v1",
+        "verified": True,
+        "packages": [{
+            "package": "reg_obj_thin",
+            "stable_id": "reg_obj_thin",
+            "env_fp": "0" * 64,
+            "tests": [{"name": "answer", "fp": "0" * 64}],
+        }],
+    }, f)
+PY
+  cat > "$OBJ_THIN/member.c" <<'EOF'
+#include <stdint.h>
+int64_t obj_thin_ans(void) { return 99L; }
+EOF
+  cc -c "$OBJ_THIN/member.c" -o "$OBJ_THIN/member.o"
+  OBJ_THIN_RC=0
+  OBJ_THIN_OUT="$(PION_CACHE_DIR="$OBJ_THIN_CAS" "$PIONC" test --affected-from "$OBJ_THIN_SNAP" --json "$OBJ_THIN")" || OBJ_THIN_RC=$?
+  python3 -I - "$OBJ_THIN_OUT" "$OBJ_THIN_RC" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, d
+assert d["ok"] is False and d["failed"] == 1, d
+p = d["selection"]["packages"][0]
+assert p["fallback_reason"] == "link_input_incomplete", p
+assert p["selected"] == 1 and p["skipped"] == 0, p
+PY
+fi
+
+echo "PASS: p_reach_affected_tests (all 7 sections)"

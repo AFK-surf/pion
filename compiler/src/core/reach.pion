@@ -1,0 +1,2275 @@
+///| Reachability sidecar (`reach-v1`), single-pass SSA scanner, Tarjan SCC
+///| fingerprinting, and `reach-snap-v1` baseline snapshot diffing.
+///| Pure Pion, zero `World` / IO dependencies.
+
+///|
+pub struct ReachSha256 {
+  st : Array[Int]
+  buf : Array[Int]
+  mut buf_len : Int
+  mut total_bytes : Int64
+  w : Array[Int]
+  k : Array[Int]
+  mut utf8_mode : Int
+}
+
+///|
+pub fn reach_sha256_new() -> ReachSha256 {
+  let buf : Array[Int] = Array::with_capacity(64)
+  let mut i = 0
+  while i < 64 {
+    buf.push(0)
+    i = i + 1
+  }
+  let w : Array[Int] = Array::with_capacity(64)
+  i = 0
+  while i < 64 {
+    w.push(0)
+    i = i + 1
+  }
+  ReachSha256::{
+    st: [
+      0x6a09e667L.to_int(),
+      0xbb67ae85L.to_int(),
+      0x3c6ef372L.to_int(),
+      0xa54ff53aL.to_int(),
+      0x510e527fL.to_int(),
+      0x9b05688cL.to_int(),
+      0x1f83d9abL.to_int(),
+      0x5be0cd19L.to_int(),
+    ],
+    buf: buf,
+    buf_len: 0,
+    total_bytes: 0L,
+    w: w,
+    k: sha256_k_table(),
+    utf8_mode: 0,
+  }
+}
+
+///|
+pub fn reach_sha256_reset(h : ReachSha256) -> Unit {
+  h.st[0] = 0x6a09e667L.to_int()
+  h.st[1] = 0xbb67ae85L.to_int()
+  h.st[2] = 0x3c6ef372L.to_int()
+  h.st[3] = 0xa54ff53aL.to_int()
+  h.st[4] = 0x510e527fL.to_int()
+  h.st[5] = 0x9b05688cL.to_int()
+  h.st[6] = 0x1f83d9abL.to_int()
+  h.st[7] = 0x5be0cd19L.to_int()
+  h.buf_len = 0
+  h.total_bytes = 0L
+}
+
+///|
+fn reach_sha256_compress(h : ReachSha256) -> Unit {
+  let w = h.w
+  let k = h.k
+  let st = h.st
+  let buf = h.buf
+  let mut i = 0
+  while i < 16 {
+    let off = i * 4
+    w[i] = (buf[off] << 24) |
+      (buf[off + 1] << 16) |
+      (buf[off + 2] << 8) |
+      buf[off + 3]
+    i = i + 1
+  }
+  while i < 64 {
+    let w15 = w[i - 15]
+    let w2 = w[i - 2]
+    let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ ushr32(w15, 3)
+    let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ ushr32(w2, 10)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    i = i + 1
+  }
+  let mut a = st[0]
+  let mut b = st[1]
+  let mut c = st[2]
+  let mut d = st[3]
+  let mut e = st[4]
+  let mut f = st[5]
+  let mut g = st[6]
+  let mut hh = st[7]
+  i = 0
+  while i < 64 {
+    let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+    let not_e = e ^ -1
+    let ch = (e & f) ^ (not_e & g)
+    let t1 = hh + big_s1 + ch + k[i] + w[i]
+    let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+    let maj = (a & b) ^ (a & c) ^ (b & c)
+    let t2 = big_s0 + maj
+    hh = g
+    g = f
+    f = e
+    e = d + t1
+    d = c
+    c = b
+    b = a
+    a = t1 + t2
+    i = i + 1
+  }
+  st[0] = st[0] + a
+  st[1] = st[1] + b
+  st[2] = st[2] + c
+  st[3] = st[3] + d
+  st[4] = st[4] + e
+  st[5] = st[5] + f
+  st[6] = st[6] + g
+  st[7] = st[7] + hh
+}
+
+///|
+fn reach_sha256_push_byte(h : ReachSha256, b : Int) -> Unit {
+  h.buf[h.buf_len] = b & 255
+  h.buf_len = h.buf_len + 1
+  h.total_bytes = h.total_bytes + 1L
+  if h.buf_len == 64 {
+    reach_sha256_compress(h)
+    h.buf_len = 0
+  }
+}
+
+///|
+pub fn reach_sha256_update_u32(h : ReachSha256, v : Int) -> Unit {
+  reach_sha256_push_byte(h, ushr32(v, 24) & 255)
+  reach_sha256_push_byte(h, ushr32(v, 16) & 255)
+  reach_sha256_push_byte(h, ushr32(v, 8) & 255)
+  reach_sha256_push_byte(h, v & 255)
+}
+
+///|
+pub fn reach_sha256_update_slice(
+  h : ReachSha256,
+  s : String,
+  start : Int,
+  end_pos : Int,
+) -> Unit {
+  let mut i = start
+  while i < end_pos {
+    let c = s.code_unit_at(i)
+    if c < 0x80 {
+      reach_sha256_push_byte(h, c)
+      i = i + 1
+      continue
+    }
+    if h.utf8_mode == 0 {
+      h.utf8_mode = if host_str_is_utf8() { 1 } else { 2 }
+    }
+    if h.utf8_mode == 1 {
+      reach_sha256_push_byte(h, c)
+      i = i + 1
+      continue
+    }
+    let cp = str_scalar_at(s, i, false)
+    let slen = str_scalar_len(s, i, false)
+    i = i + slen
+    if cp < 0x800 {
+      reach_sha256_push_byte(h, 0xC0 | (cp >> 6))
+      reach_sha256_push_byte(h, 0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+      reach_sha256_push_byte(h, 0xE0 | (cp >> 12))
+      reach_sha256_push_byte(h, 0x80 | ((cp >> 6) & 0x3F))
+      reach_sha256_push_byte(h, 0x80 | (cp & 0x3F))
+    } else {
+      reach_sha256_push_byte(h, 0xF0 | (cp >> 18))
+      reach_sha256_push_byte(h, 0x80 | ((cp >> 12) & 0x3F))
+      reach_sha256_push_byte(h, 0x80 | ((cp >> 6) & 0x3F))
+      reach_sha256_push_byte(h, 0x80 | (cp & 0x3F))
+    }
+  }
+}
+
+///|
+pub fn reach_sha256_update_str(h : ReachSha256, s : String) -> Unit {
+  reach_sha256_update_slice(h, s, 0, s.length())
+}
+
+///|
+/// Length-prefixed string field (4-byte big-endian byte length + UTF-8 bytes)
+///| so adjacent fields can never collide regardless of delimiters.
+pub fn reach_sha256_update_lp(h : ReachSha256, s : String) -> Unit {
+  if h.utf8_mode == 0 {
+    h.utf8_mode = if host_str_is_utf8() { 1 } else { 2 }
+  }
+  if h.utf8_mode == 1 {
+    reach_sha256_update_u32(h, s.length())
+    reach_sha256_update_slice(h, s, 0, s.length())
+  } else {
+    let bytes = str_to_utf8_ints(s)
+    reach_sha256_update_u32(h, bytes.length())
+    let mut i = 0
+    while i < bytes.length() {
+      reach_sha256_push_byte(h, bytes[i])
+      i = i + 1
+    }
+  }
+}
+
+///|
+pub fn reach_sha256_finish(h : ReachSha256) -> String {
+  let bit_len = h.total_bytes * 8L
+  reach_sha256_push_byte(h, 0x80)
+  while h.buf_len != 56 {
+    reach_sha256_push_byte(h, 0)
+  }
+  let mut bi = 56
+  while bi >= 0 {
+    reach_sha256_push_byte(h, ((bit_len >> bi) & 255L).to_int())
+    bi = bi - 8
+  }
+  let sb = StringBuilder()
+  let mut si = 0
+  while si < 8 {
+    let word = h.st[si]
+    let mut shift = 28
+    while shift >= 0 {
+      let nib = ushr32(word, shift) & 15
+      sb.write_char(hex_digit(nib))
+      shift = shift - 4
+    }
+    si = si + 1
+  }
+  sb.to_string()
+}
+
+///|
+pub fn reach_sha256_hex(s : String) -> String {
+  let h = reach_sha256_new()
+  reach_sha256_update_str(h, s)
+  reach_sha256_finish(h)
+}
+
+///|
+pub struct ReachNode {
+  kind : String
+  is_export : Bool
+  sym : String
+  body_hash : String
+  edges : Array[String]
+}
+
+///|
+pub struct ReachUnit {
+  obj_key : String
+  nodes : Array[ReachNode]
+  init_roots : Array[String]
+  exported_c_syms : Array[String]
+}
+
+///|
+pub struct ReachBoundUnit {
+  stable_pkg_id : String
+  logical_unit_id : String
+  chunk_idx : Int
+  unit : ReachUnit
+}
+
+///|
+pub struct ReachPkgFingerprints {
+  test_names : Array[String]
+  test_fps : Array[String]
+  init_order_fp : String
+  opaque_exports_fp : String
+}
+
+///|
+pub struct ReachSnapTest {
+  name : String
+  fp : String
+}
+
+///|
+pub struct ReachSnapPkg {
+  pkg : String
+  stable_id : String
+  env_fp : String
+  tests : Array[ReachSnapTest]
+  has_dup_test_name : Bool
+}
+
+///|
+pub struct ReachSnap {
+  format : String
+  hash_mode : String
+  verified : Bool
+  packages : Array[ReachSnapPkg]
+}
+
+///|
+pub struct ReachDiffPkgResult {
+  pkg : String
+  fallback_reason : String
+  candidates : Int
+  selected : Int
+  skipped : Int
+  changed : Int
+  added : Int
+  fallback : Int
+  selected_indices : Array[Int]
+  why_names : Array[String]
+  why_reasons : Array[String]
+}
+
+///|
+fn reach_is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+///|
+fn reach_is_sym_char(c : Int) -> Bool {
+  (c >= 65 && c <= 90) ||
+  (c >= 97 && c <= 122) ||
+  (c >= 48 && c <= 57) ||
+  c == 95 ||
+  c == 46
+}
+
+///|
+fn reach_slice_starts_with(
+  s : String,
+  pos : Int,
+  end_pos : Int,
+  lit : String,
+) -> Bool {
+  let n = lit.length()
+  if pos + n > end_pos {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(pos + i) != lit.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn reach_slice_ends_with(
+  s : String,
+  pos : Int,
+  end_pos : Int,
+  lit : String,
+) -> Bool {
+  let n = lit.length()
+  if end_pos - pos < n {
+    return false
+  }
+  let start = end_pos - n
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(start + i) != lit.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn reach_skip_ws(s : String, pos : Int, end_pos : Int) -> Int {
+  let mut i = pos
+  while i < end_pos {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+fn reach_trim_end_ws(s : String, start : Int, end_pos : Int) -> Int {
+  let mut e = end_pos
+  while e > start {
+    let c = s.code_unit_at(e - 1)
+    if c == 32 || c == 9 {
+      e = e - 1
+    } else {
+      break
+    }
+  }
+  e
+}
+
+///|
+/// True iff `sym` is `pion_test_fn_<digits>`.
+pub fn reach_is_test_fn_sym(sym : String) -> Bool {
+  let pfx = "pion_test_fn_"
+  if sym.length() <= pfx.length() {
+    return false
+  }
+  if !reach_slice_starts_with(sym, 0, sym.length(), pfx) {
+    return false
+  }
+  let mut i = pfx.length()
+  while i < sym.length() {
+    if !reach_is_digit(sym.code_unit_at(i)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// True iff `sym` is internal test/profiler framework data excluded from opaque C export roots.
+pub fn reach_is_test_framework_data(sym : String) -> Bool {
+  reach_slice_starts_with(sym, 0, sym.length(), "__pion_test_") ||
+  sym == "pion_prof_build_modes" ||
+  sym == "pion_cli_link_id"
+}
+
+///|
+/// Scans `s[start..end_pos]` for QBE `$sym` references outside `"..."` strings
+///| and records unique symbol names into `edges` via `seen`.
+fn reach_scan_line_edges(
+  s : String,
+  start : Int,
+  end_pos : Int,
+  edges : Array[String],
+  seen : Map[String, Bool],
+) -> Unit {
+  let mut i = start
+  let mut in_str = false
+  while i < end_pos {
+    let c = s.code_unit_at(i)
+    if in_str {
+      if c == 92 && i + 1 < end_pos {
+        i = i + 2
+        continue
+      }
+      if c == 34 {
+        in_str = false
+      }
+      i = i + 1
+      continue
+    }
+    if c == 34 {
+      in_str = true
+      i = i + 1
+      continue
+    }
+    if c == 35 {
+      // `#` comment to end of line
+      break
+    }
+    if c == 36 {
+      let sym_start = i + 1
+      let mut j = sym_start
+      while j < end_pos && reach_is_sym_char(s.code_unit_at(j)) {
+        j = j + 1
+      }
+      if j > sym_start {
+        let sym = slice_str(s, sym_start, j)
+        if !seen.contains(sym) {
+          seen.set(sym, true)
+          edges.push(sym)
+        }
+        i = j
+        continue
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Strict `noline` hash feeder for function body lines:
+///| ONLY on `call $pion_panic(` or `call $pion_debug_assert(` lines, replaces the
+///| `w <line>` immediate immediately following `, l $pion_cstr_<id>` with `w L`.
+///| Every other line is hashed verbatim.
+fn reach_hash_fn_line_noline(
+  h : ReachSha256,
+  ssa : String,
+  line_start : Int,
+  line_end : Int,
+) -> Unit {
+  let t0 = reach_skip_ws(ssa, line_start, line_end)
+  let is_panic = reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(")
+  let is_assert = !is_panic &&
+    reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")
+  if !is_panic && !is_assert {
+    reach_sha256_update_slice(h, ssa, line_start, line_end)
+    reach_sha256_push_byte(h, 10)
+    return
+  }
+  // Locate the last `, l $pion_cstr_<digits>, w <digits>)` pattern on this call line.
+  let pat = ", l $pion_cstr_"
+  let plen = pat.length()
+  let mut match_num_start = -1
+  let mut match_num_end = -1
+  let mut p = t0
+  while p + plen < line_end {
+    if reach_slice_starts_with(ssa, p, line_end, pat) {
+      let mut q = p + plen
+      let id_start = q
+      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
+        q = q + 1
+      }
+      if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
+        let ns = q + 4
+        let mut ne = ns
+        while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
+          ne = ne + 1
+        }
+        if ne > ns && ne < line_end && ssa.code_unit_at(ne) == 41 {
+          match_num_start = ns
+          match_num_end = ne
+        }
+      }
+    }
+    p = p + 1
+  }
+  if match_num_start >= 0 {
+    reach_sha256_update_slice(h, ssa, line_start, match_num_start)
+    reach_sha256_push_byte(h, 76) // 'L'
+    reach_sha256_update_slice(h, ssa, match_num_end, line_end)
+    reach_sha256_push_byte(h, 10)
+  } else {
+    reach_sha256_update_slice(h, ssa, line_start, line_end)
+    reach_sha256_push_byte(h, 10)
+  }
+}
+
+///|
+/// Checks whether a `data` header line contains a closing `}` outside `"..."` strings
+///| (after the opening `{`).
+fn reach_data_closes_on_line(s : String, start : Int, end_pos : Int) -> Bool {
+  let mut i = start
+  let mut in_str = false
+  let mut saw_open = false
+  while i < end_pos {
+    let c = s.code_unit_at(i)
+    if in_str {
+      if c == 92 && i + 1 < end_pos {
+        i = i + 2
+        continue
+      }
+      if c == 34 {
+        in_str = false
+      }
+      i = i + 1
+      continue
+    }
+    if c == 34 {
+      in_str = true
+      i = i + 1
+      continue
+    }
+    if c == 123 {
+      saw_open = true
+    } else if c == 125 && saw_open {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn reach_sb_fn_line_noline(
+  sb : StringBuilder,
+  ssa : String,
+  line_start : Int,
+  line_end : Int,
+) -> Unit {
+  let t0 = reach_skip_ws(ssa, line_start, line_end)
+  let is_panic = reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(")
+  let is_assert = !is_panic &&
+    reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")
+  if !is_panic && !is_assert {
+    sb.write_string(slice_str(ssa, line_start, line_end))
+    sb.write_char('\n')
+    return
+  }
+  let pat = ", l $pion_cstr_"
+  let plen = pat.length()
+  let mut match_num_start = -1
+  let mut match_num_end = -1
+  let mut p = t0
+  while p + plen < line_end {
+    if reach_slice_starts_with(ssa, p, line_end, pat) {
+      let mut q = p + plen
+      let id_start = q
+      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
+        q = q + 1
+      }
+      if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
+        let ns = q + 4
+        let mut ne = ns
+        while ne < line_end && reach_is_digit(ssa.code_unit_at(ne)) {
+          ne = ne + 1
+        }
+        if ne > ns && ne < line_end && ssa.code_unit_at(ne) == 41 {
+          match_num_start = ns
+          match_num_end = ne
+        }
+      }
+    }
+    p = p + 1
+  }
+  if match_num_start >= 0 {
+    sb.write_string(slice_str(ssa, line_start, match_num_start))
+    sb.write_char('L')
+    sb.write_string(slice_str(ssa, match_num_end, line_end))
+    sb.write_char('\n')
+  } else {
+    sb.write_string(slice_str(ssa, line_start, line_end))
+    sb.write_char('\n')
+  }
+}
+
+///|
+/// Single-pass scanner over final QBE SSA text.
+///| Extracts all `function` and `data` definitions, streaming `noline` SHA-256
+///| per body, full `$sym` edge sets, ordered `$main` `init_consts` calls, and
+///| filtered `exported_c_syms` defined in this unit.
+pub fn reach_scan_ssa(
+  ssa : String,
+  obj_key : String,
+  exported_c_syms~ : Array[String] = [],
+  fast_hash_str~ : Option[(String) -> String] = None,
+) -> ReachUnit {
+  let nodes : Array[ReachNode] = []
+  let init_roots : Array[String] = []
+  let defined_exports : Map[String, Bool] = Map::new()
+  let h = reach_sha256_new()
+  let mut body_sb = StringBuilder()
+  let use_fast = fast_hash_str is Some(_)
+  let slen = ssa.length()
+
+  let mut in_def = false
+  let mut in_fn = false
+  let mut in_main = false
+  let mut cur_kind = ""
+  let mut cur_export = false
+  let mut cur_sym = ""
+  let mut cur_edges : Array[String] = []
+  let mut cur_seen : Map[String, Bool] = Map::new()
+
+  let mut pos = 0
+  while pos < slen {
+    let line_start = pos
+    let mut line_end = pos
+    while line_end < slen && ssa.code_unit_at(line_end) != 10 {
+      line_end = line_end + 1
+    }
+    pos = if line_end < slen { line_end + 1 } else { slen }
+    if line_end > line_start && ssa.code_unit_at(line_end - 1) == 13 {
+      line_end = line_end - 1
+    }
+
+    if !in_def {
+      let mut p = reach_skip_ws(ssa, line_start, line_end)
+      if p >= line_end || ssa.code_unit_at(p) == 35 {
+        continue
+      }
+      // Optional `section "..."` prefix (e.g. `section ".rodata" data $...`).
+      if reach_slice_starts_with(ssa, p, line_end, "section ") {
+        p = reach_skip_ws(ssa, p + 8, line_end)
+        if p < line_end && ssa.code_unit_at(p) == 34 {
+          p = p + 1
+          while p < line_end {
+            let ch = ssa.code_unit_at(p)
+            if ch == 92 && p + 1 < line_end {
+              p = p + 2
+              continue
+            }
+            if ch == 34 {
+              p = p + 1
+              break
+            }
+            p = p + 1
+          }
+          p = reach_skip_ws(ssa, p, line_end)
+        }
+      }
+      let mut is_exp = false
+      if reach_slice_starts_with(ssa, p, line_end, "export ") {
+        is_exp = true
+        p = reach_skip_ws(ssa, p + 7, line_end)
+      }
+      if reach_slice_starts_with(ssa, p, line_end, "thread ") {
+        p = reach_skip_ws(ssa, p + 7, line_end)
+      }
+      if reach_slice_starts_with(ssa, p, line_end, "function ") {
+        // Find `$sym` before `(`.
+        let mut dpos = p + 9
+        while dpos < line_end &&
+          ssa.code_unit_at(dpos) != 36 &&
+          ssa.code_unit_at(dpos) != 40 {
+          dpos = dpos + 1
+        }
+        if dpos < line_end && ssa.code_unit_at(dpos) == 36 {
+          let s0 = dpos + 1
+          let mut s1 = s0
+          while s1 < line_end && reach_is_sym_char(ssa.code_unit_at(s1)) {
+            s1 = s1 + 1
+          }
+          if s1 > s0 {
+            let sym = slice_str(ssa, s0, s1)
+            if use_fast {
+              body_sb = StringBuilder()
+              if reach_is_test_fn_sym(sym) {
+                body_sb.write_string(slice_str(ssa, line_start, s0))
+                body_sb.write_string("pion_test_fn_N")
+                body_sb.write_string(slice_str(ssa, s1, line_end))
+                body_sb.write_char('\n')
+              } else {
+                body_sb.write_string(slice_str(ssa, line_start, line_end))
+                body_sb.write_char('\n')
+              }
+            } else {
+              reach_sha256_reset(h)
+              // Strip numeric index from `pion_test_fn_<i>` header so inserting
+              // a test above does not change existing tests' hashes.
+              if reach_is_test_fn_sym(sym) {
+                reach_sha256_update_slice(h, ssa, line_start, s0)
+                reach_sha256_update_str(h, "pion_test_fn_N")
+                reach_sha256_update_slice(h, ssa, s1, line_end)
+                reach_sha256_push_byte(h, 10)
+              } else {
+                reach_sha256_update_slice(h, ssa, line_start, line_end)
+                reach_sha256_push_byte(h, 10)
+              }
+            }
+            in_def = true
+            in_fn = true
+            in_main = is_exp && sym == "main"
+            cur_kind = "F"
+            cur_export = is_exp
+            cur_sym = sym
+            cur_edges = []
+            cur_seen = Map::new()
+            if is_exp {
+              defined_exports.set(sym, true)
+            }
+          }
+        }
+      } else if reach_slice_starts_with(ssa, p, line_end, "data ") {
+        let mut dpos = p + 5
+        while dpos < line_end &&
+          ssa.code_unit_at(dpos) != 36 &&
+          ssa.code_unit_at(dpos) != 61 {
+          dpos = dpos + 1
+        }
+        if dpos < line_end && ssa.code_unit_at(dpos) == 36 {
+          let s0 = dpos + 1
+          let mut s1 = s0
+          while s1 < line_end && reach_is_sym_char(ssa.code_unit_at(s1)) {
+            s1 = s1 + 1
+          }
+          if s1 > s0 {
+            let sym = slice_str(ssa, s0, s1)
+            if use_fast {
+              body_sb = StringBuilder()
+              body_sb.write_string(slice_str(ssa, line_start, line_end))
+              body_sb.write_char('\n')
+            } else {
+              reach_sha256_reset(h)
+              reach_sha256_update_slice(h, ssa, line_start, line_end)
+              reach_sha256_push_byte(h, 10)
+            }
+            let edges : Array[String] = []
+            let seen : Map[String, Bool] = Map::new()
+            let mut eqp = s1
+            while eqp < line_end && ssa.code_unit_at(eqp) != 61 {
+              eqp = eqp + 1
+            }
+            if eqp < line_end {
+              reach_scan_line_edges(ssa, eqp + 1, line_end, edges, seen)
+            }
+            if is_exp {
+              defined_exports.set(sym, true)
+            }
+            if reach_data_closes_on_line(ssa, eqp, line_end) {
+              sig_sort_strs_fast(edges)
+              let bh = match fast_hash_str {
+                Some(hf) => hf(body_sb.to_string())
+                None => reach_sha256_finish(h)
+              }
+              nodes.push(ReachNode::{
+                kind: "D",
+                is_export: is_exp,
+                sym: sym,
+                body_hash: bh,
+                edges: edges,
+              })
+            } else {
+              in_def = true
+              in_fn = false
+              in_main = false
+              cur_kind = "D"
+              cur_export = is_exp
+              cur_sym = sym
+              cur_edges = edges
+              cur_seen = seen
+            }
+          }
+        }
+      }
+    } else {
+      let closes = line_end > line_start && ssa.code_unit_at(line_start) == 125
+      if in_fn {
+        if use_fast {
+          reach_sb_fn_line_noline(body_sb, ssa, line_start, line_end)
+        } else {
+          reach_hash_fn_line_noline(h, ssa, line_start, line_end)
+        }
+        if !closes {
+          reach_scan_line_edges(ssa, line_start, line_end, cur_edges, cur_seen)
+          if in_main {
+            let t0 = reach_skip_ws(ssa, line_start, line_end)
+            let t1 = reach_trim_end_ws(ssa, t0, line_end)
+            if reach_slice_starts_with(ssa, t0, t1, "call $pion_") &&
+              reach_slice_ends_with(ssa, t0, t1, "init_consts()") {
+              let isym = slice_str(ssa, t0 + 6, t1 - 2)
+              init_roots.push(isym)
+            }
+          }
+        }
+      } else {
+        if use_fast {
+          body_sb.write_string(slice_str(ssa, line_start, line_end))
+          body_sb.write_char('\n')
+        } else {
+          reach_sha256_update_slice(h, ssa, line_start, line_end)
+          reach_sha256_push_byte(h, 10)
+        }
+        if !closes {
+          reach_scan_line_edges(ssa, line_start, line_end, cur_edges, cur_seen)
+        }
+      }
+      if closes {
+        sig_sort_strs_fast(cur_edges)
+        let bh = match fast_hash_str {
+          Some(hf) => hf(body_sb.to_string())
+          None => reach_sha256_finish(h)
+        }
+        nodes.push(ReachNode::{
+          kind: cur_kind,
+          is_export: cur_export,
+          sym: cur_sym,
+          body_hash: bh,
+          edges: cur_edges,
+        })
+        in_def = false
+        in_fn = false
+        in_main = false
+      }
+    }
+  }
+
+  let kept_c : Array[String] = []
+  let kept_c_seen : Map[String, Bool] = Map::new()
+  let mut ci = 0
+  while ci < exported_c_syms.length() {
+    let cs = exported_c_syms[ci]
+    if cs.length() > 0 && defined_exports.contains(cs) && !kept_c_seen.contains(cs) {
+      kept_c_seen.set(cs, true)
+      kept_c.push(cs)
+    }
+    ci = ci + 1
+  }
+  sig_sort_strs_fast(kept_c)
+
+  ReachUnit::{
+    obj_key: obj_key,
+    nodes: nodes,
+    init_roots: init_roots,
+    exported_c_syms: kept_c,
+  }
+}
+
+///|
+/// Encodes a `ReachUnit` into `reach-v1` text with a full payload SHA-256 checksum.
+pub fn reach_encode_unit(
+  unit : ReachUnit,
+  hash_str~ : (String) -> String = reach_sha256_hex,
+) -> String {
+  let pb = StringBuilder()
+  let mut ni = 0
+  while ni < unit.nodes.length() {
+    let nd = unit.nodes[ni]
+    pb.write_string("N\t")
+    pb.write_string(nd.kind)
+    pb.write_char('\t')
+    pb.write_string(if nd.is_export { "E" } else { "L" })
+    pb.write_char('\t')
+    pb.write_string(nd.sym)
+    pb.write_char('\t')
+    pb.write_string(nd.body_hash)
+    pb.write_char('\t')
+    pb.write_string(nd.edges.length().to_string())
+    pb.write_char('\n')
+    let mut ei = 0
+    while ei < nd.edges.length() {
+      pb.write_string("E\t")
+      pb.write_string(nd.edges[ei])
+      pb.write_char('\n')
+      ei = ei + 1
+    }
+    ni = ni + 1
+  }
+  let mut ii = 0
+  while ii < unit.init_roots.length() {
+    pb.write_string("I\t")
+    pb.write_string(unit.init_roots[ii])
+    pb.write_char('\n')
+    ii = ii + 1
+  }
+  let mut xi = 0
+  while xi < unit.exported_c_syms.length() {
+    pb.write_string("X\t")
+    pb.write_string(unit.exported_c_syms[xi])
+    pb.write_char('\n')
+    xi = xi + 1
+  }
+  let payload = pb.to_string()
+  let psha = hash_str(payload)
+  let out = StringBuilder()
+  out.write_string("reach-v1\nobj\t")
+  out.write_string(unit.obj_key)
+  out.write_string("\nsha\t")
+  out.write_string(psha)
+  out.write_string("\n---\n")
+  out.write_string(payload)
+  out.to_string()
+}
+
+///|
+fn reach_parse_nonneg_int_strict(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 9 {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if !reach_is_digit(c) {
+      return None
+    }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///|
+fn reach_split_tab_slice(s : String, start : Int, end_pos : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut f0 = start
+  let mut i = start
+  while i <= end_pos {
+    if i == end_pos || s.code_unit_at(i) == 9 {
+      out.push(slice_str(s, f0, i))
+      f0 = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Decodes and verifies a `reach-v1` sidecar.
+///| Returns `Err("reach_corrupt")` on any truncation, syntax error, or SHA-256 mismatch,
+///| and `Err("reach_mismatch")` when `expected_obj_key` is non-empty and differs.
+pub fn reach_decode_unit(
+  text : String,
+  expected_obj_key : String,
+  hash_str~ : (String) -> String = reach_sha256_hex,
+) -> Result[ReachUnit, String] {
+  let slen = text.length()
+  if slen == 0 {
+    return Err("reach_corrupt")
+  }
+  let mut pos = 0
+  let next_line = fn() -> Option[(Int, Int)] {
+    if pos >= slen {
+      return None
+    }
+    let s0 = pos
+    let mut s1 = pos
+    while s1 < slen && text.code_unit_at(s1) != 10 {
+      s1 = s1 + 1
+    }
+    if s1 >= slen {
+      // Every valid reach-v1 line is LF-terminated.
+      return None
+    }
+    pos = s1 + 1
+    Some((s0, s1))
+  }
+  // Line 1: reach-v1
+  match next_line() {
+    Some((s0, s1)) =>
+      if slice_str(text, s0, s1) != "reach-v1" {
+        return Err("reach_corrupt")
+      }
+    None => return Err("reach_corrupt")
+  }
+  // Line 2: obj\t<key>
+  let obj_key = match next_line() {
+    Some((s0, s1)) =>
+      if reach_slice_starts_with(text, s0, s1, "obj\t") {
+        slice_str(text, s0 + 4, s1)
+      } else {
+        return Err("reach_corrupt")
+      }
+    None => return Err("reach_corrupt")
+  }
+  // Line 3: sha\t<64-hex>
+  let expected_sha = match next_line() {
+    Some((s0, s1)) =>
+      if reach_slice_starts_with(text, s0, s1, "sha\t") {
+        slice_str(text, s0 + 4, s1)
+      } else {
+        return Err("reach_corrupt")
+      }
+    None => return Err("reach_corrupt")
+  }
+  // Line 4: ---
+  match next_line() {
+    Some((s0, s1)) =>
+      if slice_str(text, s0, s1) != "---" {
+        return Err("reach_corrupt")
+      }
+    None => return Err("reach_corrupt")
+  }
+  if expected_sha.length() != 64 {
+    return Err("reach_corrupt")
+  }
+  let payload_start = pos
+  let actual_sha = hash_str(slice_str(text, payload_start, slen))
+  if actual_sha != expected_sha {
+    return Err("reach_corrupt")
+  }
+  if expected_obj_key.length() > 0 && obj_key != expected_obj_key {
+    return Err("reach_mismatch")
+  }
+
+  let nodes : Array[ReachNode] = []
+  let init_roots : Array[String] = []
+  let exported_c_syms : Array[String] = []
+  while pos < slen {
+    let (s0, s1) = match next_line() {
+      Some(p) => p
+      None => return Err("reach_corrupt")
+    }
+    let cols = reach_split_tab_slice(text, s0, s1)
+    if cols.length() == 0 {
+      return Err("reach_corrupt")
+    }
+    let tag = cols[0]
+    if tag == "N" {
+      if cols.length() != 6 {
+        return Err("reach_corrupt")
+      }
+      let kind = cols[1]
+      if kind != "F" && kind != "D" {
+        return Err("reach_corrupt")
+      }
+      let exp_s = cols[2]
+      if exp_s != "E" && exp_s != "L" {
+        return Err("reach_corrupt")
+      }
+      let sym = cols[3]
+      let bhash = cols[4]
+      if sym.length() == 0 || bhash.length() != 64 {
+        return Err("reach_corrupt")
+      }
+      let ecnt = match reach_parse_nonneg_int_strict(cols[5]) {
+        Some(v) => v
+        None => return Err("reach_corrupt")
+      }
+      let edges : Array[String] = Array::with_capacity(ecnt)
+      let mut ei = 0
+      while ei < ecnt {
+        let (es0, es1) = match next_line() {
+          Some(p) => p
+          None => return Err("reach_corrupt")
+        }
+        if !reach_slice_starts_with(text, es0, es1, "E\t") {
+          return Err("reach_corrupt")
+        }
+        let esym = slice_str(text, es0 + 2, es1)
+        if esym.length() == 0 {
+          return Err("reach_corrupt")
+        }
+        edges.push(esym)
+        ei = ei + 1
+      }
+      nodes.push(ReachNode::{
+        kind: kind,
+        is_export: exp_s == "E",
+        sym: sym,
+        body_hash: bhash,
+        edges: edges,
+      })
+    } else if tag == "I" {
+      if cols.length() != 2 || cols[1].length() == 0 {
+        return Err("reach_corrupt")
+      }
+      init_roots.push(cols[1])
+    } else if tag == "X" {
+      if cols.length() != 2 || cols[1].length() == 0 {
+        return Err("reach_corrupt")
+      }
+      exported_c_syms.push(cols[1])
+    } else {
+      return Err("reach_corrupt")
+    }
+  }
+  Ok(ReachUnit::{
+    obj_key: obj_key,
+    nodes: nodes,
+    init_roots: init_roots,
+    exported_c_syms: exported_c_syms,
+  })
+}
+
+///|
+/// Merge-sorts integer indices `idxs` by `keys[idx]` in ascending string order (O(k log k)).
+fn reach_sort_idx_by_key_range(
+  idxs : Array[Int],
+  tmp : Array[Int],
+  keys : Array[String],
+  lo : Int,
+  hi : Int,
+) -> Unit {
+  if hi - lo <= 1 {
+    return
+  }
+  let mid = lo + (hi - lo) / 2
+  reach_sort_idx_by_key_range(idxs, tmp, keys, lo, mid)
+  reach_sort_idx_by_key_range(idxs, tmp, keys, mid, hi)
+  let mut i = lo
+  let mut j = mid
+  let mut k = lo
+  while i < mid && j < hi {
+    if keys[idxs[i]] <= keys[idxs[j]] {
+      tmp[k] = idxs[i]
+      i = i + 1
+    } else {
+      tmp[k] = idxs[j]
+      j = j + 1
+    }
+    k = k + 1
+  }
+  while i < mid {
+    tmp[k] = idxs[i]
+    i = i + 1
+    k = k + 1
+  }
+  while j < hi {
+    tmp[k] = idxs[j]
+    j = j + 1
+    k = k + 1
+  }
+  let mut t = lo
+  while t < hi {
+    idxs[t] = tmp[t]
+    t = t + 1
+  }
+}
+
+///|
+fn reach_sort_idx_by_key(idxs : Array[Int], keys : Array[String]) -> Unit {
+  let n = idxs.length()
+  if n <= 1 {
+    return
+  }
+  let tmp : Array[Int] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    tmp.push(0)
+    i = i + 1
+  }
+  reach_sort_idx_by_key_range(idxs, tmp, keys, 0, n)
+}
+
+///|
+/// Merges bound units (already ordered canonically by topo pkg + logical_unit_id + chunk_idx),
+///| runs iterative Tarjan SCC, computes canonical `H_scc`, ordered `init_order_fp`,
+///| opaque native export roots, and per-test `test_fp`.
+pub fn reach_compute_pkg_fingerprints(
+  units : Array[ReachBoundUnit],
+  test_unit_idx : Int,
+  test_names : Array[String],
+  has_opaque_native : Bool,
+  extra_exported_c_syms : Array[String],
+  opaque_exports_incomplete : Bool,
+) -> Result[ReachPkgFingerprints, String] {
+  if has_opaque_native && opaque_exports_incomplete {
+    return Err("opaque_native_exports")
+  }
+  if test_unit_idx < 0 || test_unit_idx >= units.length() {
+    return Err("reach_corrupt")
+  }
+  // Validate test display name uniqueness within the package.
+  let tname_seen : Map[String, Bool] = Map::new()
+  let mut ti = 0
+  while ti < test_names.length() {
+    if tname_seen.contains(test_names[ti]) {
+      return Err("dup_test_name")
+    }
+    tname_seen.set(test_names[ti], true)
+    ti = ti + 1
+  }
+
+  let export_map : Map[String, Int] = Map::new()
+  let local_maps : Array[Map[String, Int]] = Array::with_capacity(units.length())
+  let node_kind : Array[String] = []
+  let node_export : Array[Bool] = []
+  let node_sym : Array[String] = []
+  let node_canon : Array[String] = []
+  let node_body_hash : Array[String] = []
+  let node_unit : Array[Int] = []
+  let node_orig_idx : Array[Int] = []
+  let export_data_syms : Array[String] = []
+  let c_export_seen : Map[String, Bool] = Map::new()
+  let c_export_syms : Array[String] = []
+
+  let mut ui = 0
+  while ui < units.length() {
+    let bu = units[ui]
+    let lmap : Map[String, Int] = Map::new()
+    let mut ni = 0
+    while ni < bu.unit.nodes.length() {
+      let nd = bu.unit.nodes[ni]
+      let nid = node_sym.length()
+      if nd.is_export {
+        if export_map.contains(nd.sym) {
+          return Err("dup_export")
+        }
+        export_map.set(nd.sym, nid)
+        node_canon.push("E\t" + nd.kind + "\t" + nd.sym)
+        if nd.kind == "D" && !reach_is_test_framework_data(nd.sym) {
+          export_data_syms.push(nd.sym)
+        }
+      } else {
+        if lmap.contains(nd.sym) {
+          return Err("reach_corrupt")
+        }
+        lmap.set(nd.sym, nid)
+        let canon_sym = if reach_is_test_fn_sym(nd.sym) {
+          "pion_test_fn_N"
+        } else {
+          nd.sym
+        }
+        node_canon.push(
+          "L\t" +
+          bu.stable_pkg_id +
+          "\t" +
+          bu.logical_unit_id +
+          "\t" +
+          bu.chunk_idx.to_string() +
+          "\t" +
+          nd.kind +
+          "\t" +
+          canon_sym,
+        )
+      }
+      node_kind.push(nd.kind)
+      node_export.push(nd.is_export)
+      node_sym.push(nd.sym)
+      node_body_hash.push(nd.body_hash)
+      node_unit.push(ui)
+      node_orig_idx.push(ni)
+      ni = ni + 1
+    }
+    local_maps.push(lmap)
+    let mut xi = 0
+    while xi < bu.unit.exported_c_syms.length() {
+      let cs = bu.unit.exported_c_syms[xi]
+      if cs.length() > 0 && !c_export_seen.contains(cs) {
+        c_export_seen.set(cs, true)
+        c_export_syms.push(cs)
+      }
+      xi = xi + 1
+    }
+    ui = ui + 1
+  }
+  let mut exi = 0
+  while exi < extra_exported_c_syms.length() {
+    let cs = extra_exported_c_syms[exi]
+    if cs.length() > 0 && !c_export_seen.contains(cs) {
+      c_export_seen.set(cs, true)
+      c_export_syms.push(cs)
+    }
+    exi = exi + 1
+  }
+
+  let v_cnt = node_sym.length()
+  let adj : Array[Array[Int]] = Array::with_capacity(v_cnt)
+  let ext_leaves : Array[Array[String]] = Array::with_capacity(v_cnt)
+  let mut v = 0
+  while v < v_cnt {
+    let u = node_unit[v]
+    let nd = units[u].unit.nodes[node_orig_idx[v]]
+    let lmap = local_maps[u]
+    let v_adj : Array[Int] = []
+    let v_ext : Array[String] = []
+    let mut ei = 0
+    while ei < nd.edges.length() {
+      let esym = nd.edges[ei]
+      match lmap.get(esym) {
+        Some(target) => v_adj.push(target)
+        None =>
+          match export_map.get(esym) {
+            Some(target) => v_adj.push(target)
+            None => v_ext.push(esym)
+          }
+      }
+      ei = ei + 1
+    }
+    adj.push(v_adj)
+    ext_leaves.push(v_ext)
+    v = v + 1
+  }
+
+  // Iterative Tarjan SCC (O(V + E), outputs SCCs in reverse topological order).
+  let index : Array[Int] = Array::with_capacity(v_cnt)
+  let lowlink : Array[Int] = Array::with_capacity(v_cnt)
+  let on_stack : Array[Bool] = Array::with_capacity(v_cnt)
+  let comp_id : Array[Int] = Array::with_capacity(v_cnt)
+  v = 0
+  while v < v_cnt {
+    index.push(-1)
+    lowlink.push(0)
+    on_stack.push(false)
+    comp_id.push(-1)
+    v = v + 1
+  }
+  let scc_members : Array[Array[Int]] = []
+  let tstack : Array[Int] = []
+  let call_v : Array[Int] = []
+  let call_ei : Array[Int] = []
+  let mut cur_index = 0
+
+  v = 0
+  while v < v_cnt {
+    if index[v] < 0 {
+      index[v] = cur_index
+      lowlink[v] = cur_index
+      cur_index = cur_index + 1
+      tstack.push(v)
+      on_stack[v] = true
+      call_v.push(v)
+      call_ei.push(0)
+      while call_v.length() > 0 {
+        let top = call_v.length() - 1
+        let u = call_v[top]
+        let ei = call_ei[top]
+        let u_adj = adj[u]
+        if ei < u_adj.length() {
+          call_ei[top] = ei + 1
+          let w = u_adj[ei]
+          if index[w] < 0 {
+            index[w] = cur_index
+            lowlink[w] = cur_index
+            cur_index = cur_index + 1
+            tstack.push(w)
+            on_stack[w] = true
+            call_v.push(w)
+            call_ei.push(0)
+          } else if on_stack[w] {
+            if index[w] < lowlink[u] {
+              lowlink[u] = index[w]
+            }
+          }
+        } else {
+          let _ = call_v.pop()
+          let _ = call_ei.pop()
+          if call_v.length() > 0 {
+            let parent = call_v[call_v.length() - 1]
+            if lowlink[u] < lowlink[parent] {
+              lowlink[parent] = lowlink[u]
+            }
+          }
+          if lowlink[u] == index[u] {
+            let cid = scc_members.length()
+            let members : Array[Int] = []
+            while true {
+              let popped = match tstack.pop() {
+                Some(x) => x
+                None => break
+              }
+              on_stack[popped] = false
+              comp_id[popped] = cid
+              members.push(popped)
+              if popped == u {
+                break
+              }
+            }
+            scc_members.push(members)
+          }
+        }
+      }
+    }
+    v = v + 1
+  }
+
+  // Compute canonical H_scc[c] in reverse topological order (0..num_sccs-1).
+  let num_sccs = scc_members.length()
+  let h_scc : Array[String] = Array::with_capacity(num_sccs)
+  let h = reach_sha256_new()
+  let mut cid = 0
+  while cid < num_sccs {
+    let members = scc_members[cid]
+    reach_sort_idx_by_key(members, node_canon)
+    let succ_seen : Map[Int, Bool] = Map::new()
+    let succ_hashes : Array[String] = []
+    let ext_seen : Map[String, Bool] = Map::new()
+    let exts : Array[String] = []
+
+    let mut mi = 0
+    while mi < members.length() {
+      let mv = members[mi]
+      let m_adj = adj[mv]
+      let mut ai = 0
+      while ai < m_adj.length() {
+        let sc = comp_id[m_adj[ai]]
+        if sc != cid && !succ_seen.contains(sc) {
+          succ_seen.set(sc, true)
+          succ_hashes.push(h_scc[sc])
+        }
+        ai = ai + 1
+      }
+      let m_ext = ext_leaves[mv]
+      let mut xi = 0
+      while xi < m_ext.length() {
+        let ex = m_ext[xi]
+        if !ext_seen.contains(ex) {
+          ext_seen.set(ex, true)
+          exts.push(ex)
+        }
+        xi = xi + 1
+      }
+      mi = mi + 1
+    }
+    sig_sort_strs_fast(succ_hashes)
+    sig_sort_strs_fast(exts)
+
+    reach_sha256_reset(h)
+    reach_sha256_update_lp(h, "scc-v1")
+    reach_sha256_update_u32(h, members.length())
+    mi = 0
+    while mi < members.length() {
+      let mv = members[mi]
+      reach_sha256_update_lp(h, node_kind[mv])
+      reach_sha256_update_lp(h, if node_export[mv] { "E" } else { "L" })
+      reach_sha256_update_lp(h, node_canon[mv])
+      reach_sha256_update_lp(h, node_body_hash[mv])
+      mi = mi + 1
+    }
+    reach_sha256_update_u32(h, succ_hashes.length())
+    let mut si = 0
+    while si < succ_hashes.length() {
+      reach_sha256_update_lp(h, succ_hashes[si])
+      si = si + 1
+    }
+    reach_sha256_update_u32(h, exts.length())
+    let mut xi = 0
+    while xi < exts.length() {
+      reach_sha256_update_lp(h, exts[xi])
+      xi = xi + 1
+    }
+    h_scc.push(reach_sha256_finish(h))
+    cid = cid + 1
+  }
+
+  // Ordered init_consts root digest (strictly order-preserving, never sorted).
+  let test_unit = units[test_unit_idx].unit
+  let test_lmap = local_maps[test_unit_idx]
+  reach_sha256_reset(h)
+  reach_sha256_update_lp(h, "init-order-v1")
+  reach_sha256_update_u32(h, test_unit.init_roots.length())
+  let mut ii = 0
+  while ii < test_unit.init_roots.length() {
+    let ir = test_unit.init_roots[ii]
+    match test_lmap.get(ir) {
+      Some(nid) => {
+        reach_sha256_update_lp(h, "N")
+        reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+      }
+      None =>
+        match export_map.get(ir) {
+          Some(nid) => {
+            reach_sha256_update_lp(h, "N")
+            reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+          }
+          None => {
+            reach_sha256_update_lp(h, "X")
+            reach_sha256_update_lp(h, ir)
+          }
+        }
+    }
+    ii = ii + 1
+  }
+  let init_order_fp = reach_sha256_finish(h)
+
+  // Opaque native export roots: tc.exported_c_sym_names + non-framework export data.
+  let opaque_exports_fp = if has_opaque_native {
+    sig_sort_strs_fast(c_export_syms)
+    sig_sort_strs_fast(export_data_syms)
+    reach_sha256_reset(h)
+    reach_sha256_update_lp(h, "c-exports-v1")
+    reach_sha256_update_u32(h, c_export_syms.length())
+    let mut ci = 0
+    while ci < c_export_syms.length() {
+      let cs = c_export_syms[ci]
+      reach_sha256_update_lp(h, cs)
+      match export_map.get(cs) {
+        Some(nid) => {
+          reach_sha256_update_lp(h, "N")
+          reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+        }
+        None => {
+          reach_sha256_update_lp(h, "X")
+          reach_sha256_update_lp(h, "")
+        }
+      }
+      ci = ci + 1
+    }
+    reach_sha256_update_u32(h, export_data_syms.length())
+    let mut di = 0
+    while di < export_data_syms.length() {
+      let ds = export_data_syms[di]
+      reach_sha256_update_lp(h, ds)
+      match export_map.get(ds) {
+        Some(nid) => reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+        None => reach_sha256_update_lp(h, "")
+      }
+      di = di + 1
+    }
+    reach_sha256_finish(h)
+  } else {
+    ""
+  }
+
+  let test_fps : Array[String] = Array::with_capacity(test_names.length())
+  ti = 0
+  while ti < test_names.length() {
+    let tsym = "pion_test_fn_" + ti.to_string()
+    let tnid_opt = match test_lmap.get(tsym) {
+      Some(nid) => Some(nid)
+      None => export_map.get(tsym)
+    }
+    let tnid = match tnid_opt {
+      Some(nid) => nid
+      None => return Err("reach_corrupt")
+    }
+    reach_sha256_reset(h)
+    reach_sha256_update_lp(h, "test-v1")
+    reach_sha256_update_lp(h, h_scc[comp_id[tnid]])
+    reach_sha256_update_lp(h, init_order_fp)
+    reach_sha256_update_lp(h, opaque_exports_fp)
+    test_fps.push(reach_sha256_finish(h))
+    ti = ti + 1
+  }
+
+  Ok(ReachPkgFingerprints::{
+    test_names: test_names,
+    test_fps: test_fps,
+    init_order_fp: init_order_fp,
+    opaque_exports_fp: opaque_exports_fp,
+  })
+}
+
+///|
+/// Returns true when `pkgs` contains any empty or duplicate `stable_id`,
+/// preventing the writer from emitting a snapshot that `reach_decode_snap_json`
+/// would reject as `baseline_corrupt`.
+pub fn reach_snap_has_dup_stable_id(pkgs : Array[ReachSnapPkg]) -> Bool {
+  let seen : Map[String, Bool] = Map::new()
+  let mut i = 0
+  while i < pkgs.length() {
+    let sid = pkgs[i].stable_id
+    if sid.length() == 0 || seen.contains(sid) {
+      return true
+    }
+    seen.set(sid, true)
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Encodes a `reach-snap-v1` baseline snapshot as deterministic JSON.
+pub fn reach_encode_snap_json(snap : ReachSnap) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"format\":")
+  sb.write_string(json_quote(snap.format))
+  sb.write_string(",\"hash_mode\":")
+  sb.write_string(json_quote(snap.hash_mode))
+  sb.write_string(",\"verified\":")
+  sb.write_string(if snap.verified { "true" } else { "false" })
+  sb.write_string(",\"packages\":[")
+  let mut pi = 0
+  while pi < snap.packages.length() {
+    if pi > 0 {
+      sb.write_char(',')
+    }
+    let p = snap.packages[pi]
+    sb.write_string("{\"package\":")
+    sb.write_string(json_quote(p.pkg))
+    sb.write_string(",\"stable_id\":")
+    sb.write_string(json_quote(p.stable_id))
+    sb.write_string(",\"env_fp\":")
+    sb.write_string(json_quote(p.env_fp))
+    sb.write_string(",\"tests\":[")
+    let mut ti = 0
+    while ti < p.tests.length() {
+      if ti > 0 {
+        sb.write_char(',')
+      }
+      sb.write_string("{\"name\":")
+      sb.write_string(json_quote(p.tests[ti].name))
+      sb.write_string(",\"fp\":")
+      sb.write_string(json_quote(p.tests[ti].fp))
+      sb.write_char('}')
+      ti = ti + 1
+    }
+    sb.write_string("]}")
+    pi = pi + 1
+  }
+  sb.write_string("]}\n")
+  sb.to_string()
+}
+
+///|
+struct ReachJsonCur {
+  s : String
+  len : Int
+  mut pos : Int
+}
+
+///|
+fn reach_j_skip_ws(c : ReachJsonCur) -> Unit {
+  while c.pos < c.len {
+    let ch = c.s.code_unit_at(c.pos)
+    if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+      c.pos = c.pos + 1
+    } else {
+      break
+    }
+  }
+}
+
+///|
+fn reach_j_expect(c : ReachJsonCur, ch : Int) -> Bool {
+  reach_j_skip_ws(c)
+  if c.pos < c.len && c.s.code_unit_at(c.pos) == ch {
+    c.pos = c.pos + 1
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn reach_hex_val(ch : Int) -> Int {
+  if ch >= 48 && ch <= 57 {
+    ch - 48
+  } else if ch >= 97 && ch <= 102 {
+    ch - 87
+  } else if ch >= 65 && ch <= 70 {
+    ch - 55
+  } else {
+    -1
+  }
+}
+
+///|
+fn reach_j_parse_str(c : ReachJsonCur) -> Option[String] {
+  reach_j_skip_ws(c)
+  if c.pos >= c.len || c.s.code_unit_at(c.pos) != 34 {
+    return None
+  }
+  c.pos = c.pos + 1
+  let sb = StringBuilder()
+  let mut seg_start = c.pos
+  while c.pos < c.len {
+    let ch = c.s.code_unit_at(c.pos)
+    if ch == 34 {
+      if c.pos > seg_start {
+        sb.write_string(slice_str(c.s, seg_start, c.pos))
+      }
+      c.pos = c.pos + 1
+      return Some(sb.to_string())
+    }
+    if ch < 32 {
+      return None
+    }
+    if ch == 92 {
+      if c.pos > seg_start {
+        sb.write_string(slice_str(c.s, seg_start, c.pos))
+      }
+      c.pos = c.pos + 1
+      if c.pos >= c.len {
+        return None
+      }
+      let esc = c.s.code_unit_at(c.pos)
+      c.pos = c.pos + 1
+      if esc == 34 {
+        sb.write_char('"')
+      } else if esc == 92 {
+        sb.write_char('\\')
+      } else if esc == 47 {
+        sb.write_char('/')
+      } else if esc == 98 {
+        sb.write_char((8).unsafe_to_char())
+      } else if esc == 102 {
+        sb.write_char((12).unsafe_to_char())
+      } else if esc == 110 {
+        sb.write_char('\n')
+      } else if esc == 114 {
+        sb.write_char('\r')
+      } else if esc == 116 {
+        sb.write_char('\t')
+      } else if esc == 117 {
+        if c.pos + 4 > c.len {
+          return None
+        }
+        let d0 = reach_hex_val(c.s.code_unit_at(c.pos))
+        let d1 = reach_hex_val(c.s.code_unit_at(c.pos + 1))
+        let d2 = reach_hex_val(c.s.code_unit_at(c.pos + 2))
+        let d3 = reach_hex_val(c.s.code_unit_at(c.pos + 3))
+        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+          return None
+        }
+        c.pos = c.pos + 4
+        let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+        sb.write_char(cp.unsafe_to_char())
+      } else {
+        return None
+      }
+      seg_start = c.pos
+    } else {
+      c.pos = c.pos + 1
+    }
+  }
+  None
+}
+
+///|
+fn reach_j_parse_bool(c : ReachJsonCur) -> Option[Bool] {
+  reach_j_skip_ws(c)
+  if reach_slice_starts_with(c.s, c.pos, c.len, "true") {
+    c.pos = c.pos + 4
+    Some(true)
+  } else if reach_slice_starts_with(c.s, c.pos, c.len, "false") {
+    c.pos = c.pos + 5
+    Some(false)
+  } else {
+    None
+  }
+}
+
+///|
+fn reach_j_parse_test_obj(c : ReachJsonCur) -> Option[ReachSnapTest] {
+  if !reach_j_expect(c, 123) {
+    return None
+  }
+  let mut name = ""
+  let mut fp = ""
+  let mut got_name = false
+  let mut got_fp = false
+  reach_j_skip_ws(c)
+  if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
+    return None
+  }
+  while true {
+    let k = match reach_j_parse_str(c) {
+      Some(v) => v
+      None => return None
+    }
+    if !reach_j_expect(c, 58) {
+      return None
+    }
+    if k == "name" {
+      if got_name {
+        return None
+      }
+      name = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return None
+      }
+      got_name = true
+    } else if k == "fp" {
+      if got_fp {
+        return None
+      }
+      fp = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return None
+      }
+      got_fp = true
+    } else {
+      return None
+    }
+    reach_j_skip_ws(c)
+    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
+      c.pos = c.pos + 1
+    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
+      c.pos = c.pos + 1
+      break
+    } else {
+      return None
+    }
+  }
+  if !got_name || !got_fp || fp.length() != 64 {
+    return None
+  }
+  Some(ReachSnapTest::{ name: name, fp: fp })
+}
+
+///|
+fn reach_j_parse_pkg_obj(c : ReachJsonCur) -> Option[ReachSnapPkg] {
+  if !reach_j_expect(c, 123) {
+    return None
+  }
+  let mut pkg = ""
+  let mut stable_id = ""
+  let mut env_fp = ""
+  let tests : Array[ReachSnapTest] = []
+  let mut got_pkg = false
+  let mut got_sid = false
+  let mut got_env = false
+  let mut got_tests = false
+  let mut has_dup = false
+  let seen_names : Map[String, Bool] = Map::new()
+  while true {
+    let k = match reach_j_parse_str(c) {
+      Some(v) => v
+      None => return None
+    }
+    if !reach_j_expect(c, 58) {
+      return None
+    }
+    if k == "package" {
+      if got_pkg {
+        return None
+      }
+      pkg = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return None
+      }
+      got_pkg = true
+    } else if k == "stable_id" {
+      if got_sid {
+        return None
+      }
+      stable_id = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return None
+      }
+      got_sid = true
+    } else if k == "env_fp" {
+      if got_env {
+        return None
+      }
+      env_fp = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return None
+      }
+      got_env = true
+    } else if k == "tests" {
+      if got_tests {
+        return None
+      }
+      if !reach_j_expect(c, 91) {
+        return None
+      }
+      reach_j_skip_ws(c)
+      if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
+        c.pos = c.pos + 1
+      } else {
+        while true {
+          let t = match reach_j_parse_test_obj(c) {
+            Some(v) => v
+            None => return None
+          }
+          if seen_names.contains(t.name) {
+            has_dup = true
+          } else {
+            seen_names.set(t.name, true)
+          }
+          tests.push(t)
+          reach_j_skip_ws(c)
+          if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
+            c.pos = c.pos + 1
+          } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
+            c.pos = c.pos + 1
+            break
+          } else {
+            return None
+          }
+        }
+      }
+      got_tests = true
+    } else {
+      return None
+    }
+    reach_j_skip_ws(c)
+    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
+      c.pos = c.pos + 1
+    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
+      c.pos = c.pos + 1
+      break
+    } else {
+      return None
+    }
+  }
+  if !got_pkg || !got_sid || !got_env || !got_tests || stable_id.length() == 0 {
+    return None
+  }
+  Some(ReachSnapPkg::{
+    pkg: pkg,
+    stable_id: stable_id,
+    env_fp: env_fp,
+    tests: tests,
+    has_dup_test_name: has_dup,
+  })
+}
+
+///|
+/// Strictly decodes a `reach-snap-v1` baseline snapshot JSON.
+///| Returns `Err("baseline_corrupt")` on any malformed JSON, unknown field,
+///| wrong format/hash_mode, duplicate `stable_id`, or trailing content.
+pub fn reach_decode_snap_json(text : String) -> Result[ReachSnap, String] {
+  let c = ReachJsonCur::{ s: text, len: text.length(), pos: 0 }
+  if !reach_j_expect(c, 123) {
+    return Err("baseline_corrupt")
+  }
+  let mut format = ""
+  let mut hash_mode = ""
+  let mut verified = false
+  let packages : Array[ReachSnapPkg] = []
+  let mut got_fmt = false
+  let mut got_hm = false
+  let mut got_ver = false
+  let mut got_pkgs = false
+  let seen_sids : Map[String, Bool] = Map::new()
+  while true {
+    let k = match reach_j_parse_str(c) {
+      Some(v) => v
+      None => return Err("baseline_corrupt")
+    }
+    if !reach_j_expect(c, 58) {
+      return Err("baseline_corrupt")
+    }
+    if k == "format" {
+      if got_fmt {
+        return Err("baseline_corrupt")
+      }
+      format = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return Err("baseline_corrupt")
+      }
+      got_fmt = true
+    } else if k == "hash_mode" {
+      if got_hm {
+        return Err("baseline_corrupt")
+      }
+      hash_mode = match reach_j_parse_str(c) {
+        Some(v) => v
+        None => return Err("baseline_corrupt")
+      }
+      got_hm = true
+    } else if k == "verified" {
+      if got_ver {
+        return Err("baseline_corrupt")
+      }
+      verified = match reach_j_parse_bool(c) {
+        Some(v) => v
+        None => return Err("baseline_corrupt")
+      }
+      got_ver = true
+    } else if k == "packages" {
+      if got_pkgs {
+        return Err("baseline_corrupt")
+      }
+      if !reach_j_expect(c, 91) {
+        return Err("baseline_corrupt")
+      }
+      reach_j_skip_ws(c)
+      if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
+        c.pos = c.pos + 1
+      } else {
+        while true {
+          let p = match reach_j_parse_pkg_obj(c) {
+            Some(v) => v
+            None => return Err("baseline_corrupt")
+          }
+          if seen_sids.contains(p.stable_id) {
+            return Err("baseline_corrupt")
+          }
+          seen_sids.set(p.stable_id, true)
+          packages.push(p)
+          reach_j_skip_ws(c)
+          if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
+            c.pos = c.pos + 1
+          } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 93 {
+            c.pos = c.pos + 1
+            break
+          } else {
+            return Err("baseline_corrupt")
+          }
+        }
+      }
+      got_pkgs = true
+    } else {
+      return Err("baseline_corrupt")
+    }
+    reach_j_skip_ws(c)
+    if c.pos < c.len && c.s.code_unit_at(c.pos) == 44 {
+      c.pos = c.pos + 1
+    } else if c.pos < c.len && c.s.code_unit_at(c.pos) == 125 {
+      c.pos = c.pos + 1
+      break
+    } else {
+      return Err("baseline_corrupt")
+    }
+  }
+  reach_j_skip_ws(c)
+  if c.pos != c.len {
+    return Err("baseline_corrupt")
+  }
+  if !got_fmt || !got_hm || !got_ver || !got_pkgs {
+    return Err("baseline_corrupt")
+  }
+  if format != "reach-snap-v1" || hash_mode != "noline-v1" {
+    return Err("baseline_corrupt")
+  }
+  Ok(ReachSnap::{
+    format: format,
+    hash_mode: hash_mode,
+    verified: verified,
+    packages: packages,
+  })
+}
+
+///|
+fn reach_fallback_result(
+  pkg_name : String,
+  reason : String,
+  all_test_names : Array[String],
+  candidate_indices : Array[Int],
+) -> ReachDiffPkgResult {
+  let sel : Array[Int] = Array::with_capacity(candidate_indices.length())
+  let w_names : Array[String] = Array::with_capacity(candidate_indices.length())
+  let w_reasons : Array[String] = Array::with_capacity(candidate_indices.length())
+  let mut i = 0
+  while i < candidate_indices.length() {
+    let idx = candidate_indices[i]
+    sel.push(idx)
+    if idx >= 0 && idx < all_test_names.length() {
+      w_names.push(all_test_names[idx])
+    } else {
+      w_names.push("")
+    }
+    w_reasons.push("fallback")
+    i = i + 1
+  }
+  ReachDiffPkgResult::{
+    pkg: pkg_name,
+    fallback_reason: reason,
+    candidates: candidate_indices.length(),
+    selected: sel.length(),
+    skipped: 0,
+    changed: 0,
+    added: 0,
+    fallback: sel.length(),
+    selected_indices: sel,
+    why_names: w_names,
+    why_reasons: w_reasons,
+  }
+}
+
+///|
+/// Builds an O(1) lookup map from `stable_id` -> `ReachSnapPkg` for a baseline snapshot.
+pub fn reach_index_snap_pkgs(snap : ReachSnap) -> Map[String, ReachSnapPkg] {
+  let m : Map[String, ReachSnapPkg] = Map::new()
+  let mut i = 0
+  while i < snap.packages.length() {
+    m.set(snap.packages[i].stable_id, snap.packages[i])
+    i = i + 1
+  }
+  m
+}
+
+///|
+/// Diffs one package against a decoded baseline snapshot (fail-closed on any
+///| missing/corrupt/unverified baseline, missing package, env_fp mismatch,
+///| incomplete link inputs, duplicate names, or corrupt reach sidecars).
+///| Fallback always restores ONLY `candidate_indices` (post-`--filter`).
+pub fn reach_diff_package(
+  pkg_name : String,
+  stable_id : String,
+  env_fp : String,
+  env_err : String,
+  all_test_names : Array[String],
+  candidate_indices : Array[Int],
+  cur_fps_res : Result[ReachPkgFingerprints, String],
+  baseline_err : String,
+  baseline_verified : Bool,
+  allow_unverified : Bool,
+  base_pkg_map : Map[String, ReachSnapPkg],
+) -> ReachDiffPkgResult {
+  if baseline_err.length() > 0 {
+    return reach_fallback_result(pkg_name, baseline_err, all_test_names, candidate_indices)
+  }
+  if !baseline_verified && !allow_unverified {
+    return reach_fallback_result(pkg_name, "baseline_unverified", all_test_names, candidate_indices)
+  }
+  let base_pkg = match base_pkg_map.get(stable_id) {
+    Some(p) => p
+    None =>
+      return reach_fallback_result(pkg_name, "package_missing", all_test_names, candidate_indices)
+  }
+  if base_pkg.has_dup_test_name {
+    return reach_fallback_result(pkg_name, "dup_test_name", all_test_names, candidate_indices)
+  }
+  if env_err.length() > 0 {
+    return reach_fallback_result(pkg_name, env_err, all_test_names, candidate_indices)
+  }
+  if env_fp.length() == 0 || base_pkg.env_fp != env_fp {
+    return reach_fallback_result(pkg_name, "env_changed", all_test_names, candidate_indices)
+  }
+  let cur_fps = match cur_fps_res {
+    Ok(v) => v
+    Err(reason) =>
+      return reach_fallback_result(pkg_name, reason, all_test_names, candidate_indices)
+  }
+  let base_test_map : Map[String, String] = Map::new()
+  let mut bi = 0
+  while bi < base_pkg.tests.length() {
+    base_test_map.set(base_pkg.tests[bi].name, base_pkg.tests[bi].fp)
+    bi = bi + 1
+  }
+  let sel : Array[Int] = []
+  let w_names : Array[String] = []
+  let w_reasons : Array[String] = []
+  let mut changed = 0
+  let mut added = 0
+  let mut skipped = 0
+  let mut ci = 0
+  while ci < candidate_indices.length() {
+    let idx = candidate_indices[ci]
+    let tname = all_test_names[idx]
+    let cur_fp = cur_fps.test_fps[idx]
+    match base_test_map.get(tname) {
+      None => {
+        sel.push(idx)
+        w_names.push(tname)
+        w_reasons.push("added")
+        added = added + 1
+      }
+      Some(old_fp) =>
+        if old_fp != cur_fp {
+          sel.push(idx)
+          w_names.push(tname)
+          w_reasons.push("changed")
+          changed = changed + 1
+        } else {
+          skipped = skipped + 1
+        }
+    }
+    ci = ci + 1
+  }
+  ReachDiffPkgResult::{
+    pkg: pkg_name,
+    fallback_reason: "",
+    candidates: candidate_indices.length(),
+    selected: sel.length(),
+    skipped: skipped,
+    changed: changed,
+    added: added,
+    fallback: 0,
+    selected_indices: sel,
+    why_names: w_names,
+    why_reasons: w_reasons,
+  }
+}
+
+///|
+/// Formats the top-level `"selection"` JSON value for `pionc test --affected-from --json`.
+pub fn reach_format_selection_json(
+  baseline_path : String,
+  pkg_results : Array[ReachDiffPkgResult],
+  explain : Bool,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"mode\":\"affected\",\"rules\":\"affected-v1\",\"hash_mode\":\"noline-v1\",\"baseline\":")
+  sb.write_string(json_quote(baseline_path))
+  sb.write_string(",\"packages\":[")
+  let mut pi = 0
+  while pi < pkg_results.length() {
+    if pi > 0 {
+      sb.write_char(',')
+    }
+    let r = pkg_results[pi]
+    sb.write_string("{\"package\":")
+    sb.write_string(json_quote(r.pkg))
+    sb.write_string(",\"fallback_reason\":")
+    if r.fallback_reason.length() > 0 {
+      sb.write_string(json_quote(r.fallback_reason))
+    } else {
+      sb.write_string("null")
+    }
+    sb.write_string(",\"candidates\":")
+    sb.write_string(r.candidates.to_string())
+    sb.write_string(",\"selected\":")
+    sb.write_string(r.selected.to_string())
+    sb.write_string(",\"skipped\":")
+    sb.write_string(r.skipped.to_string())
+    sb.write_string(",\"reasons\":{\"changed\":")
+    sb.write_string(r.changed.to_string())
+    sb.write_string(",\"added\":")
+    sb.write_string(r.added.to_string())
+    sb.write_string(",\"fallback\":")
+    sb.write_string(r.fallback.to_string())
+    sb.write_string("}}")
+    pi = pi + 1
+  }
+  sb.write_char(']')
+  if explain {
+    sb.write_string(",\"why\":[")
+    let mut first_why = true
+    pi = 0
+    while pi < pkg_results.length() {
+      let r = pkg_results[pi]
+      let mut wi = 0
+      while wi < r.why_names.length() {
+        if !first_why {
+          sb.write_char(',')
+        }
+        first_why = false
+        sb.write_string("{\"pkg\":")
+        sb.write_string(json_quote(r.pkg))
+        sb.write_string(",\"name\":")
+        sb.write_string(json_quote(r.why_names[wi]))
+        sb.write_string(",\"reason\":")
+        sb.write_string(json_quote(r.why_reasons[wi]))
+        if r.fallback_reason.length() > 0 {
+          sb.write_string(",\"fallback_reason\":")
+          sb.write_string(json_quote(r.fallback_reason))
+        }
+        sb.write_char('}')
+        wi = wi + 1
+      }
+      pi = pi + 1
+    }
+    sb.write_char(']')
+  }
+  sb.write_char('}')
+  sb.to_string()
+}

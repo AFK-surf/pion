@@ -5083,6 +5083,8 @@ fn drv_stage_unit_chunks(
   bad_chunks~ : Map[String, Bool] = Map::new(),
   sha_memo~ : Map[String, String] = Map::new(),
   osha_updated_keys~ : Array[String] = [],
+  want_reach~ : Bool = false,
+  exported_c_syms~ : Array[String] = [],
 ) -> Result[DrvUnitChunks, String] {
   let plan = if allow_split {
     drv_ssa_chunk_plan(ssa)
@@ -5099,6 +5101,12 @@ fn drv_stage_unit_chunks(
     let text = drv_ssa_chunk_text(ssa, plan, c, prefix)
     let key = drv_chunk_key(chunk_fp, text)
     out.keys.push(key)
+    if want_reach {
+      let rpath = cache_dir + "/ssa/" + key + ".reach"
+      if !drv_is_nonempty_regular_file(world, rpath) {
+        let _ = drv_reach_write_unit_sidecar(world, rpath, text, key, exported_c_syms)
+      }
+    }
     let obj = cache_dir + "/obj/" + key + ".o"
     let reusable = !all &&
       !bad_chunks.contains(key) &&
@@ -6902,7 +6910,7 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
     return drv_ends_with(name, ".pionsig") || drv_ends_with(name, ".pionstub")
   }
   if bucket == "ssa" {
-    return drv_ends_with(name, ".ssa") || drv_ends_with(name, ".syms")
+    return drv_ends_with(name, ".ssa") || drv_ends_with(name, ".syms") || drv_ends_with(name, ".reach")
   }
   if bucket == "obj" {
     return drv_ends_with(name, ".o") ||
@@ -6930,7 +6938,7 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
     return drv_ends_with(name, ".tsv")
   }
   if bucket == "testbin" {
-    match drv_cas_strip_one_suffix(name, [".exe.syms", ".wasm.syms", ".syms", ".exe", ".wasm", ".o", ""]) {
+    match drv_cas_strip_one_suffix(name, [".exe.syms", ".wasm.syms", ".syms", ".reach", ".exe", ".wasm", ".o", ""]) {
       Some(stem) => {
         let hex_stem = if stem.length() == 67 && drv_starts_with(stem, "uc_") {
           slice_str(stem, 3, 67)
@@ -21742,6 +21750,7 @@ fn drv_ws_write_pkg_spec(
   embed_k0~ : String = "",
   embed_key~ : String = "",
   embed_pre~ : String = "",
+  reach_key~ : String = "",
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -21848,6 +21857,16 @@ fn drv_ws_write_pkg_spec(
         None => ()
       }
       dki = dki + 1
+    }
+  }
+  if reach_key.length() > 0 {
+    sb.write_string("REACH_KEY\t")
+    sb.write_string(drv_ws_spec_escape(reach_key))
+    sb.write_char('\n')
+    if chunk_fp.length() == 0 {
+      sb.write_string("CHUNK_CACHE_DIR\t")
+      sb.write_string(drv_ws_spec_escape(chunk_cache_dir))
+      sb.write_char('\n')
     }
   }
   if chunk_fp.length() > 0 {
@@ -22083,6 +22102,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut j2_mask = 0
   let mut no_inline_rc = false
   let mut syms_path = ""
+  let mut reach_key = ""
   let mut pkg_cwd = ""
   let mut sig_path = ""
   let mut stub_path = ""
@@ -22145,6 +22165,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         no_inline_rc = parts[1] == "1"
       } else if tag == "SYMS_PATH" && parts.length() >= 2 {
         syms_path = drv_ws_spec_unescape(parts[1])
+      } else if tag == "REACH_KEY" && parts.length() >= 2 {
+        reach_key = drv_ws_spec_unescape(parts[1])
       } else if tag == "PKG_CWD" && parts.length() >= 2 {
         pkg_cwd = drv_ws_spec_unescape(parts[1])
       } else if tag == "SIG_PATH" && parts.length() >= 2 {
@@ -22448,6 +22470,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       stage_dir=chunk_stage_dir,
       only_if_split=true,
       bad_chunks=bad_chunks,
+      want_reach=reach_key.length() > 0,
+      exported_c_syms=cr.tc.exported_c_sym_names,
     ) {
       Err(e) => {
         let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
@@ -22497,6 +22521,10 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     }
   }
   if !staged_split {
+    if !is_wasm && reach_key.length() > 0 && chunk_cache_dir.length() > 0 {
+      let rpath = chunk_cache_dir + "/ssa/" + reach_key + ".reach"
+      let _ = drv_reach_write_unit_sidecar(world, rpath, final_ssa, reach_key, cr.tc.exported_c_sym_names)
+    }
     if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
       let _ = drv_ws_write_worker_result(
         world,
@@ -22659,6 +22687,9 @@ struct DrvWsDagOut {
   /// Missed only because a profiled build found the cached artifact without
   /// its `ssa/<key>.syms` sidecar (`--diag-compile` reason `profile_syms_missing`).
   pkg_syms_missing : Array[Bool]
+  /// Cached `.o` hit, but one or more `.reach` sidecars are missing (rebuilt via
+  /// SSA re-emit only, zero QBE calls; `--diag-compile` reason `reach_missing`).
+  pkg_reach_missing : Array[Bool]
   pkg_obj_done : Array[Bool]
   pkg_unpinned : Array[Bool]
   pkg_ssa_paths : Array[String]
@@ -22989,6 +23020,7 @@ fn drv_ws_run_dag_ex(
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
   force_keep_ssa~ : Bool = false,
+  want_reach~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -23070,6 +23102,7 @@ fn drv_ws_run_dag_ex(
   let k0_sig_present : Map[String, Bool] = Map([])
   let pkg_was_miss : Array[Bool] = []
   let pkg_syms_missing : Array[Bool] = []
+  let pkg_reach_missing : Array[Bool] = []
   let pkg_obj_done : Array[Bool] = []
   let pkg_unpinned : Array[Bool] = []
   let pkg_chunk_retries : Array[Int] = []
@@ -23099,6 +23132,7 @@ fn drv_ws_run_dag_ex(
     pkg_embed.push(embed_resolved_empty())
     pkg_was_miss.push(false)
     pkg_syms_missing.push(false)
+    pkg_reach_missing.push(false)
     pkg_obj_done.push(false)
     pkg_unpinned.push(false)
     pkg_chunk_retries.push(0)
@@ -23735,6 +23769,9 @@ fn drv_ws_run_dag_ex(
               pkg_obj_lists[idx] = [eff_primary]
               pkg_chunk_keys[idx] = []
               pkg_obj_done[idx] = true
+              if want_reach && !is_wasm && !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".reach") {
+                pkg_reach_missing[idx] = true
+              }
               // `--profile` importers see sources (`drv_stub_hash`).
               was_preexisting_hit[idx] = !emit_syms
               return true
@@ -23817,6 +23854,16 @@ fn drv_ws_run_dag_ex(
                       pkg_obj_lists[idx] = eff_objs
                       pkg_chunk_keys[idx] = ckeys
                       pkg_obj_done[idx] = true
+                      if want_reach && !is_wasm {
+                        let mut rci = 0
+                        while rci < ckeys.length() {
+                          if !drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + ckeys[rci] + ".reach") {
+                            pkg_reach_missing[idx] = true
+                            break
+                          }
+                          rci = rci + 1
+                        }
+                      }
                       // `--profile` importers see sources (`drv_stub_hash`).
                       was_preexisting_hit[idx] = !emit_syms
                       return true
@@ -24247,6 +24294,8 @@ fn drv_ws_run_dag_ex(
         bad_chunks=dag_bad_chunks,
         sha_memo=dag_sha_memo,
         osha_updated_keys=dag_osha_updated,
+        want_reach=want_reach,
+        exported_c_syms=cr.tc.exported_c_sym_names,
       )
       match staged_res {
         Err(e) => {
@@ -24388,6 +24437,15 @@ fn drv_ws_run_dag_ex(
       drv_cas_pin_add(pin, key)
       if !drv_cas_pin_flush(world, pin) {
         pkg_unpinned[idx] = true
+      }
+      if want_reach {
+        let _ = drv_reach_write_unit_sidecar(
+          world,
+          cache_dir + "/ssa/" + key + ".reach",
+          final_ssa,
+          key,
+          cr.tc.exported_c_sym_names,
+        )
       }
       pkg_obj_lists[idx] = [pkg_obj_paths[idx]]
       pkg_chunk_keys[idx] = []
@@ -25337,6 +25395,7 @@ fn drv_ws_run_dag_ex(
         embed_k0=pkg_k0[idx],
         embed_key=key,
         embed_pre=if pkg_embed[idx].reqs_text.length() > 0 { embed_res_pack(pkg_embed[idx]) } else { "" },
+        reach_key=if want_reach && !is_wasm { key } else { "" },
       ) {
         Err(_) => {
           can_spawn = false
@@ -25574,6 +25633,7 @@ fn drv_ws_run_dag_ex(
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
     pkg_syms_missing: pkg_syms_missing,
+    pkg_reach_missing: pkg_reach_missing,
     pkg_obj_done: pkg_obj_done,
     pkg_unpinned: pkg_unpinned,
     pkg_ssa_paths: pkg_ssa_paths,
@@ -34182,6 +34242,7 @@ fn drv_exec_test_jobs(
   out_ephemeral_bins : Array[String],
   pin : DrvCasPinSession,
   test_env : Map[String, String],
+  shared_cc_ver_cache~ : Option[Map[String, String]] = None,
 ) -> Result[Bool, String] {
   let job_env_a : Array[String] = []
   for jb in jobs_list {
@@ -34319,7 +34380,10 @@ fn drv_exec_test_jobs(
   let batch_fail_kind : Array[Int] = []
   let fb_ms : Array[Int64] = []
   let mut cont_batches : Array[DrvContBatch] = []
-  let link_cc_ver_cache : Map[String, String] = Map([])
+  let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
+    Some(m) => m
+    None => Map([])
+  }
   let mut gi_base = 0
   let mut j = 0
   while j < jobs_list.length() {
@@ -35956,6 +36020,11 @@ struct DrvNeededObjs {
   stub_paths : Array[String]
   sig_hashes : Map[String, String]
   stub_hashes : Map[String, String]
+  pkg_keys : Array[String]
+  pkg_chunk_keys : Array[Array[String]]
+  pkg_reach_paths : Array[Array[String]]
+  pkg_reach_errs : Array[String]
+  pkg_embed : Array[EmbedResolved]
 }
 
 ///|
@@ -35973,16 +36042,25 @@ fn drv_build_needed_objects(
   active_target : String,
   release : Bool,
   pin : DrvCasPinSession,
+  want_reach~ : Bool = false,
 ) -> Result[DrvNeededObjs, String] {
   let n = order.length()
   let obj_paths : Array[Array[String]] = []
   let obj_keys : Array[Array[String]] = []
   let stub_paths : Array[String] = []
+  let pkg_keys : Array[String] = []
+  let pkg_chunk_keys : Array[Array[String]] = []
+  let pkg_reach_paths : Array[Array[String]] = []
+  let pkg_reach_errs : Array[String] = []
   let mut k = 0
   while k < n {
     obj_paths.push([])
     obj_keys.push([])
     stub_paths.push("")
+    pkg_keys.push("")
+    pkg_chunk_keys.push([])
+    pkg_reach_paths.push([])
+    pkg_reach_errs.push("")
     k = k + 1
   }
   let mut any = false
@@ -36000,6 +36078,11 @@ fn drv_build_needed_objects(
       stub_paths: stub_paths,
       sig_hashes: Map([]),
       stub_hashes: Map([]),
+      pkg_keys: pkg_keys,
+      pkg_chunk_keys: pkg_chunk_keys,
+      pkg_reach_paths: pkg_reach_paths,
+      pkg_reach_errs: pkg_reach_errs,
+      pkg_embed: [],
     })
   }
   let cache_dir = drv_resolve_cache_dir(world)
@@ -36070,6 +36153,7 @@ fn drv_build_needed_objects(
     true,
     qbe_overlap_opt,
     use_ext_simd=use_ext_simd,
+    want_reach=want_reach,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
@@ -36145,6 +36229,42 @@ fn drv_build_needed_objects(
           obj_keys[k] = pk
         }
       }
+      if want_reach {
+        pkg_keys[k] = dag.pkg_keys[k]
+        let p_ckeys = if ckeys.length() > 1 { ckeys } else { [dag.pkg_keys[k]] }
+        pkg_chunk_keys[k] = p_ckeys
+        if dag.pkg_reach_missing[k] {
+          let j2_eff = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
+          match drv_reach_rebuild_pkg_no_qbe(
+            world,
+            cache_dir,
+            nodes,
+            order,
+            trans,
+            stub_paths,
+            k,
+            dag.pkg_keys[k],
+            ckeys,
+            dag.pkg_embed[k],
+            qbe_target,
+            release,
+            j2_eff,
+            chunk_fp,
+            pin,
+            trace_cas,
+          ) {
+            Ok(_) => ()
+            Err(re) => pkg_reach_errs[k] = re
+          }
+        }
+        let rpaths : Array[String] = []
+        let mut rci = 0
+        while rci < p_ckeys.length() {
+          rpaths.push(cache_dir + "/ssa/" + p_ckeys[rci] + ".reach")
+          rci = rci + 1
+        }
+        pkg_reach_paths[k] = rpaths
+      }
     }
     k = k + 1
   }
@@ -36154,6 +36274,11 @@ fn drv_build_needed_objects(
     stub_paths: stub_paths,
     sig_hashes: dag.sig_hashes,
     stub_hashes: dag.stub_hashes,
+    pkg_keys: pkg_keys,
+    pkg_chunk_keys: pkg_chunk_keys,
+    pkg_reach_paths: pkg_reach_paths,
+    pkg_reach_errs: pkg_reach_errs,
+    pkg_embed: dag.pkg_embed,
   })
 }
 
@@ -38012,6 +38137,7 @@ fn drv_ws_test_identity_key(
 fn drv_prepare_ws_tests_loaded(
   world : World,
   ws : DrvWsLoad,
+  ws_root : String,
   as_json : Bool,
   filter : String,
   cli_libs : Array[String],
@@ -38031,6 +38157,11 @@ fn drv_prepare_ws_tests_loaded(
   out_inputs_incomplete : Array[Bool],
   out_trace_ms : Array[Int64],
   out_stub_fallbacks : Array[String],
+  defines~ : Map[String, String] = Map([]),
+  want_reach~ : Bool = false,
+  out_reach_infos~ : Array[DrvReachPkgInfo] = [],
+  shared_cc_ver_cache~ : Option[Map[String, String]] = None,
+  reach_root~ : String = "",
 ) -> Result[Unit, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let src_keyed_memo : Map[String, Bool] = Map([])
@@ -38254,7 +38385,7 @@ fn drv_prepare_ws_tests_loaded(
     return Ok(())
   }
   let t_loaded = clock_now_ms(world)
-  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin) {
+  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach) {
     Err(msg) => return Err(msg)
     Ok(v) => v
   }
@@ -38454,12 +38585,25 @@ fn drv_prepare_ws_tests_loaded(
   let tm_dir = cache_dir + "/testmeta"
   let _ = fs_mkdir_p(world, tb_dir)
   let ws_pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-  let link_cc_ver_cache : Map[String, String] = Map([])
+  let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
+    Some(m) => m
+    None => Map([])
+  }
   let nsel = selected.length()
   let job_slots : Array[Option[DrvTestJob]] = []
+  let sel_reach_errs : Array[String] = []
+  let sel_all_names : Array[Array[String]] = []
+  let sel_cand_idxs : Array[Array[Int]] = []
+  let sel_okeys : Array[String] = []
+  let reach_new_keys : Array[String] = []
+  let reach_new_sizes : Array[Int64] = []
   si = 0
   while si < nsel {
     job_slots.push(None)
+    sel_reach_errs.push("")
+    sel_all_names.push([])
+    sel_cand_idxs.push([])
+    sel_okeys.push("")
     si = si + 1
   }
   let miss_si : Array[Int] = []
@@ -38615,6 +38759,14 @@ fn drv_prepare_ws_tests_loaded(
               tm_pin_paths.push(meta_path)
               tm_pin_keys.push("testbin:" + meta.okey + ".o")
               tm_pin_paths.push(obj_path)
+              if want_reach {
+                let rpath = tb_dir + "/" + meta.okey + ".reach"
+                if drv_is_nonempty_regular_file(world, rpath) {
+                  p_cnt = 3
+                  tm_pin_keys.push("testbin:" + meta.okey + ".reach")
+                  tm_pin_paths.push(rpath)
+                }
+              }
             }
           }
           None => ()
@@ -38674,6 +38826,47 @@ fn drv_prepare_ws_tests_loaded(
                 )
               }
               let run_idx = drv_filter_tests(meta.names, filter)
+              if want_reach {
+                sel_all_names[si] = meta.names
+                sel_cand_idxs[si] = run_idx
+                sel_okeys[si] = meta.okey
+                if run_idx.length() > 0 {
+                  let rpath = tb_dir + "/" + meta.okey + ".reach"
+                  let r_ok = if pin.lock_handle < 0L {
+                    drv_is_nonempty_regular_file(world, rpath)
+                  } else {
+                    p_cnt == 3 && tm_pin_oks[p_start + 2]
+                  }
+                  if !r_ok {
+                    match drv_reach_rebuild_test_no_qbe(
+                      world,
+                      cache_dir,
+                      tb_dir,
+                      nodes,
+                      topo_order,
+                      trans,
+                      built.stub_paths,
+                      tk,
+                      sel_clos[si],
+                      node,
+                      sel_tpaths[si],
+                      sel_tsources[si],
+                      sel_embed[si],
+                      meta.okey,
+                      compiler_fp,
+                      qbe_target,
+                      qbe_macos_ver,
+                      release,
+                      nat_j2_mask,
+                      pin,
+                      trace,
+                    ) {
+                      Ok(_) => ()
+                      Err(re) => sel_reach_errs[si] = re
+                    }
+                  }
+                }
+              }
               if run_idx.length() > 0 {
                 job_slots[si] = Some(
                   drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, sel_deps[si], sel_embed[si], meta.okey, "", "", meta.names, run_idx)?,
@@ -38837,6 +39030,7 @@ fn drv_prepare_ws_tests_loaded(
     let w_rel = release
     let w_j2_mask = nat_j2_mask
     let w_cache_dir = cache_dir
+    let w_want_reach = want_reach
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -39042,7 +39236,7 @@ fn drv_prepare_ws_tests_loaded(
               if w_err.length() > 0 {
                 let _ = res_ch.send(drv_pack_str_list([cur_mi, "E", w_err]))
               } else if tnames.length() == 0 {
-                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey, drv_pack_str_list(drv_imports_from_sources(imports))]))
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey, drv_pack_str_list(drv_imports_from_sources(imports)), embed_res_pack(w_res)]))
               } else if run_idx.length() > 0 {
                 let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask, embed=w_res.table)
                 let cleaned_ssa = if w_rel {
@@ -39060,6 +39254,10 @@ fn drv_prepare_ws_tests_loaded(
                   drv_sha256_str(cleaned_ssa),
                 )
                 let spath = drv_tmp_path(w_tb_dir + "/" + okey + ".ssa", w_stamp + "_" + cur_si)
+                if w_want_reach {
+                  let rpath = w_tb_dir + "/" + okey + ".reach"
+                  let _ = drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names)
+                }
                 if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
                   let _ = res_ch.send(
                     drv_pack_str_list([cur_mi, "E", "failed to write test ssa: " + spath]),
@@ -39080,7 +39278,7 @@ fn drv_prepare_ws_tests_loaded(
                   )
                 }
               } else {
-                let _ = res_ch.send(drv_pack_str_list([cur_mi, "N"]))
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "N", embed_res_pack(w_res)]))
               }
             }
           }
@@ -39140,11 +39338,16 @@ fn drv_prepare_ws_tests_loaded(
       if rf.length() >= 2 && rf[1] == "R" {
         serial_mis.push(mi)
       } else if rf.length() >= 4 && rf[1] == "Z" {
+        if rf.length() >= 5 {
+          sel_embed[cur_si] = embed_res_unpack(rf[4])
+        }
         let fallbacks = drv_test_stub_fallbacks(drv_unpack_str_list(rf[3]), nodes, built.stub_hashes, src_keyed_memo)
         let meta_key = drv_test_meta_key(world, trace, node.declared_name, rf[2], fallbacks, out_stub_fallbacks)
         if meta_key.length() > 0 {
           zero_meta_keys.push(meta_key)
         }
+      } else if rf.length() >= 3 && rf[1] == "N" {
+        sel_embed[cur_si] = embed_res_unpack(rf[2])
       } else if rf.length() >= 9 && rf[1] == "O" {
         let tnames = drv_unpack_str_list(rf[2])
         let run_idx = drv_unpack_int_list(rf[3])
@@ -39152,9 +39355,28 @@ fn drv_prepare_ws_tests_loaded(
         let spath = rf[5]
         miss_src_keys[mi] = rf[6]
         created_ssas.push(spath)
+        if want_reach {
+          sel_all_names[cur_si] = tnames
+          sel_cand_idxs[cur_si] = run_idx
+          sel_okeys[cur_si] = okey
+          let rpath = tb_dir + "/" + okey + ".reach"
+          if drv_is_nonempty_regular_file(world, rpath) {
+            if pin.lock_handle >= 0L {
+              let rkey = "testbin:" + okey + ".reach"
+              drv_cas_pin_add(pin, rkey)
+              let rsz = fs_size(world, rpath)
+              reach_new_keys.push(rkey)
+              reach_new_sizes.push(if rsz > 0L { rsz } else { 0L })
+            }
+          } else {
+            sel_reach_errs[cur_si] = "reach_unavailable"
+          }
+        }
         let fallbacks = drv_test_stub_fallbacks(drv_unpack_str_list(rf[8]), nodes, built.stub_hashes, src_keyed_memo)
         let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
-        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], embed_res_unpack(rf[7]), okey, spath, meta_key, tnames, run_idx) {
+        let w_emb = embed_res_unpack(rf[7])
+        sel_embed[cur_si] = w_emb
+        match drv_test_job(world, cache_dir, qbe_target, apple_tools, pin, node, miss_deps[mi], w_emb, okey, spath, meta_key, tnames, run_idx) {
           Err(e) => {
             drv_remove_temp_files(world, created_ssas)
             return Err(e)
@@ -39234,6 +39456,7 @@ fn drv_prepare_ws_tests_loaded(
         return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, t_res.diags)))
       }
       miss_src_keys[mi] = t_key
+      sel_embed[cur_si] = t_res
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
@@ -39298,6 +39521,23 @@ fn drv_prepare_ws_tests_loaded(
           drv_sha256_str(cleaned_ssa),
         )
         let spath = drv_tmp_path(tb_dir + "/" + okey + ".ssa", ssa_stamp + "_" + cur_si.to_string())
+        if want_reach {
+          sel_all_names[cur_si] = tnames
+          sel_cand_idxs[cur_si] = run_idx
+          sel_okeys[cur_si] = okey
+          let rpath = tb_dir + "/" + okey + ".reach"
+          if drv_reach_write_unit_sidecar(world, rpath, cleaned_ssa, okey, cr.tc.exported_c_sym_names) {
+            if pin.lock_handle >= 0L {
+              let rkey = "testbin:" + okey + ".reach"
+              drv_cas_pin_add(pin, rkey)
+              let rsz = fs_size(world, rpath)
+              reach_new_keys.push(rkey)
+              reach_new_sizes.push(if rsz > 0L { rsz } else { 0L })
+            }
+          } else {
+            sel_reach_errs[cur_si] = "reach_unavailable"
+          }
+        }
         if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
           drv_remove_temp_files(world, created_ssas)
           return Err("failed to write test ssa: " + spath)
@@ -39341,6 +39581,10 @@ fn drv_prepare_ws_tests_loaded(
       )
     }
   }
+  if pin.lock_handle >= 0L && reach_new_keys.length() > 0 {
+    let _ = drv_cas_pin_flush(world, pin)
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, reach_new_keys, reach_new_sizes, pin)
+  }
   let mut ci = 0
   while ci < created_ssas.length() {
     out_temp_ssas.push(created_ssas[ci])
@@ -39348,12 +39592,132 @@ fn drv_prepare_ws_tests_loaded(
   }
   si = 0
   while si < nsel {
-    out_tested.push(nodes[selected[si]].declared_name)
+    let node = nodes[selected[si]]
+    let tk = node_to_topo[selected[si]]
+    out_tested.push(node.declared_name)
     out_tested_slots.push(selected_slots[si])
-    out_tested_dirs.push(nodes[selected[si]].dir)
+    out_tested_dirs.push(node.dir)
     out_native_jobs.push(job_slots[si])
     out_wasm_jobs.push(None)
+    if want_reach {
+      let eff_reach_root = if reach_root.length() > 0 { reach_root } else { ws_root }
+      let sid = drv_reach_stable_pkg_id(world, eff_reach_root, node)
+      let deps = sel_deps[si]
+      let clos = sel_clos[si]
+      let dep_sids : Array[String] = []
+      let dep_lids : Array[String] = []
+      let dep_cidxs : Array[Int] = []
+      let dep_keys : Array[String] = []
+      let dep_rpaths : Array[String] = []
+      let all_cstubs : Array[String] = []
+      let all_cstub_keys : Array[String] = []
+      let all_rcs : Array[String] = []
+      let mut rerr = sel_reach_errs[si]
+      let mut ui = 0
+      while ui < clos.length() {
+        let tu = clos[ui]
+        let dn = nodes[topo_order[tu]]
+        let dsid = drv_reach_stable_pkg_id(world, eff_reach_root, dn)
+        if rerr.length() == 0 && built.pkg_reach_errs[tu].length() > 0 {
+          rerr = built.pkg_reach_errs[tu]
+        }
+        let dkeys = built.pkg_chunk_keys[tu]
+        let drps = built.pkg_reach_paths[tu]
+        let mut dci = 0
+        while dci < dkeys.length() && dci < drps.length() {
+          dep_sids.push(dsid)
+          dep_lids.push("pkg")
+          dep_cidxs.push(dci)
+          dep_keys.push(dkeys[dci])
+          dep_rpaths.push(drps[dci])
+          dci = dci + 1
+        }
+        let mut csi = 0
+        while csi < pkg_cstub_objs[tu].length() {
+          all_cstubs.push(pkg_cstub_objs[tu][csi])
+          all_cstub_keys.push(if csi < pkg_cstub_keys[tu].length() { pkg_cstub_keys[tu][csi] } else { "" })
+          csi = csi + 1
+        }
+        let mut rci = 0
+        while rci < pkg_rc_objs[tu].length() {
+          all_rcs.push(pkg_rc_objs[tu][rci])
+          rci = rci + 1
+        }
+        ui = ui + 1
+      }
+      let mut csi = 0
+      while csi < pkg_cstub_objs[tk].length() {
+        all_cstubs.push(pkg_cstub_objs[tk][csi])
+        all_cstub_keys.push(if csi < pkg_cstub_keys[tk].length() { pkg_cstub_keys[tk][csi] } else { "" })
+        csi = csi + 1
+      }
+      csi = 0
+      while csi < pkg_test_cstub_objs[tk].length() {
+        all_cstubs.push(pkg_test_cstub_objs[tk][csi])
+        all_cstub_keys.push(if csi < pkg_test_cstub_keys[tk].length() { pkg_test_cstub_keys[tk][csi] } else { "" })
+        csi = csi + 1
+      }
+      let mut rci = 0
+      while rci < pkg_rc_objs[tk].length() {
+        all_rcs.push(pkg_rc_objs[tk][rci])
+        rci = rci + 1
+      }
+      rci = 0
+      while rci < pkg_test_rc_objs[tk].length() {
+        all_rcs.push(pkg_test_rc_objs[tk][rci])
+        rci = rci + 1
+      }
+      let (env_base, link_inc) = drv_reach_compute_env_fp_base(
+        world,
+        cache_dir,
+        fps.host,
+        qbe_target,
+        release,
+        defines,
+        cli_libs,
+        all_cstubs,
+        all_cstub_keys,
+        all_rcs,
+        deps.link_opts,
+        file_hash_memo,
+        link_cc_ver_cache,
+      )
+      let has_opaque = drv_reach_has_opaque_native(all_cstubs, deps.link_opts)
+      let has_t = sel_okeys[si].length() > 0 && sel_all_names[si].length() > 0
+      out_reach_infos.push(DrvReachPkgInfo::{
+        pkg_name: node.declared_name,
+        stable_id: sid,
+        pkg_dir: node.dir,
+        has_tests: has_t,
+        all_test_names: sel_all_names[si],
+        candidate_indices: sel_cand_idxs[si],
+        test_okey: sel_okeys[si],
+        test_reach_path: if sel_okeys[si].length() > 0 { tb_dir + "/" + sel_okeys[si] + ".reach" } else { "" },
+        dep_sids: dep_sids,
+        dep_lids: dep_lids,
+        dep_cidxs: dep_cidxs,
+        dep_keys: dep_keys,
+        dep_reach_paths: dep_rpaths,
+        reach_err: rerr,
+        has_opaque_native: has_opaque,
+        opaque_exports_incomplete: false,
+        env_fp_base: env_base,
+        link_input_incomplete: link_inc,
+      })
+    }
     si = si + 1
+  }
+  if out_inputs_incomplete.length() > 0 {
+    let mut ek = 0
+    while ek < n && ek < built.pkg_embed.length() {
+      drv_reach_collect_embed_inputs(world, nodes[topo_order[ek]].dir, built.pkg_embed[ek], out_input_paths)
+      ek = ek + 1
+    }
+    let mut esi = 0
+    while esi < nsel && esi < sel_embed.length() {
+      drv_reach_collect_embed_inputs(world, nodes[selected[esi]].dir, sel_embed[esi], out_input_paths)
+      esi = esi + 1
+    }
   }
   let t_checked = clock_now_ms(world)
   if out_trace_ms.length() >= 3 {
@@ -39771,8 +40135,10 @@ fn drv_run_tests_cmd(
   no_run : Bool,
   out_bin_arg : String,
   defines~ : Map[String, String] = Map([]),
+  reach_opts~ : DrvReachOpts = drv_reach_opts_none(),
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
+  let want_reach = drv_reach_active(reach_opts)
   if !drv_target_is_valid(active_target) {
     return drv_test_fail(
       world,
@@ -39780,6 +40146,13 @@ fn drv_run_tests_cmd(
       "unknown target `" +
       active_target +
       "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32)",
+    )
+  }
+  if want_reach && drv_target_is_wasm(active_target) {
+    return drv_test_fail(
+      world,
+      as_json,
+      "--write-reach and --affected-from are not supported for --target wasm32",
     )
   }
   let host_target = drv_host_native_target(world)
@@ -39896,14 +40269,15 @@ fn drv_run_tests_cmd(
     let prep_dirs : Array[String] = []
     let prep_native_jobs : Array[Option[DrvTestJob]] = []
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
+    let prep_reach_infos : Array[DrvReachPkgInfo] = []
     let prep_temp_ssas : Array[String] = []
     let protected_inputs : Array[String] = []
-    let inputs_incomplete : Array[Bool] = if no_run && out_bin_arg.length() > 0 {
+    let inputs_incomplete : Array[Bool] = if (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 {
       [false]
     } else {
       []
     }
-    if no_run && out_bin_arg.length() > 0 {
+    if (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 {
       drv_collect_toolchain_inputs(world, active_target, release, protected_inputs)
       let mut pgi = 0
       while pgi < groups.length() {
@@ -39938,20 +40312,41 @@ fn drv_run_tests_cmd(
         }
         pgi = pgi + 1
       }
-      match
-        drv_check_test_norun_out_overlap(
-          world,
-          out_bin_arg,
-          active_target,
-          protected_inputs,
-          false,
-        )
-      {
-        Err(e) => {
-          drv_cas_pin_close(world, pin)
-          return drv_test_fail(world, as_json, e)
+      if no_run && out_bin_arg.length() > 0 {
+        match
+          drv_check_test_norun_out_overlap(
+            world,
+            out_bin_arg,
+            active_target,
+            protected_inputs,
+            false,
+          )
+        {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
         }
-        Ok(_) => ()
+      }
+      if reach_opts.write_path.length() > 0 {
+        match
+          drv_reach_check_write_path(
+            world,
+            reach_opts.write_path,
+            active_target,
+            out_bin_arg,
+            cache_dir,
+            protected_inputs,
+            false,
+          )
+        {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
+        }
       }
     }
     // Select every group's packages before building anything. Several
@@ -40033,6 +40428,18 @@ fn drv_run_tests_cmd(
       gi = gi + 1
     }
     let prepared_keys : Map[String, Bool] = Map([])
+    let shared_cc_ver_cache : Map[String, String] = Map([])
+    let multi_reach_root = if want_reach && groups.length() > 1 {
+      let groots : Array[String] = []
+      let mut gri = 0
+      while gri < groups.length() {
+        groots.push(groups[gri].root_dir)
+        gri = gri + 1
+      }
+      drv_reach_common_root_dir(world, groots)
+    } else {
+      ""
+    }
     gi = 0
     while gi < groups.length() {
       match (ws_loads[gi], sels[gi]) {
@@ -40041,6 +40448,7 @@ fn drv_run_tests_cmd(
           match drv_prepare_ws_tests_loaded(
             world,
             ws,
+            groups[gi].root_dir,
             as_json,
             filter,
             cli_libs,
@@ -40060,6 +40468,11 @@ fn drv_run_tests_cmd(
             inputs_incomplete,
             trace_ms,
             stub_fallbacks,
+            defines=defines,
+            want_reach=want_reach,
+            out_reach_infos=prep_reach_infos,
+            shared_cc_ver_cache=Some(shared_cc_ver_cache),
+            reach_root=multi_reach_root,
           ) {
             Err(msg) => {
               if as_json {
@@ -40108,6 +40521,26 @@ fn drv_run_tests_cmd(
         Ok(_) => ()
       }
     }
+    if reach_opts.write_path.length() > 0 && !had_prep_err {
+      match
+        drv_reach_check_write_path(
+          world,
+          reach_opts.write_path,
+          active_target,
+          out_bin_arg,
+          cache_dir,
+          protected_inputs,
+          inputs_incomplete.length() > 0 && inputs_incomplete[0],
+        )
+      {
+        Err(e) => {
+          drv_remove_temp_files(world, prep_temp_ssas)
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+    }
     // `[test] build_bin = true`: build each tested package's own executable
     // (CAS, pinned for this run) and export it before any test process starts.
     let test_bins : Array[(String, String, String, String)] = []
@@ -40142,6 +40575,8 @@ fn drv_run_tests_cmd(
     let all_tested : Array[String] = []
     let ordered_native_jobs : Array[DrvTestJob] = []
     let ordered_wasm_jobs : Array[DrvWasmTestJob] = []
+    let ordered_reach_infos : Array[DrvReachPkgInfo] = []
+    let ordered_job_slots : Array[Option[DrvTestJob]] = []
     si = 0
     while si < n_slots {
       let bucket = slot_items[si]
@@ -40149,9 +40584,14 @@ fn drv_run_tests_cmd(
       while bi < bucket.length() {
         let idx = bucket[bi]
         all_tested.push(prep_tested[idx])
-        match prep_native_jobs[idx] {
-          Some(job) => ordered_native_jobs.push(job)
-          None => ()
+        if want_reach && idx < prep_reach_infos.length() {
+          ordered_reach_infos.push(prep_reach_infos[idx])
+          ordered_job_slots.push(prep_native_jobs[idx])
+        } else {
+          match prep_native_jobs[idx] {
+            Some(job) => ordered_native_jobs.push(job)
+            None => ()
+          }
         }
         match prep_wasm_jobs[idx] {
           Some(wjob) => ordered_wasm_jobs.push(wjob)
@@ -40160,6 +40600,144 @@ fn drv_run_tests_cmd(
         bi = bi + 1
       }
       si = si + 1
+    }
+    let mut selection_json = ""
+    let write_snap_pkgs : Array[ReachSnapPkg] = []
+    let mut write_reach_err = ""
+    if want_reach {
+      if ordered_reach_infos.length() > 1 {
+        drv_reach_disambiguate_stable_ids(ordered_reach_infos)
+      }
+      let reach_hash_memo : Map[String, String] = Map([])
+      let reach_unit_cache : Map[String, Result[ReachUnit, String]] = Map::new()
+      if reach_opts.affected_from.length() > 0 {
+        let mut base_err = ""
+        let mut base_verified = false
+        let mut base_pkg_map : Map[String, ReachSnapPkg] = Map::new()
+        if !drv_is_nonempty_regular_file(world, reach_opts.affected_from) {
+          base_err = "baseline_missing"
+        } else {
+          match fs_read(world, reach_opts.affected_from) {
+            Err(_) => base_err = "baseline_missing"
+            Ok(btxt) =>
+              match reach_decode_snap_json(btxt) {
+                Err(e) => base_err = e
+                Ok(bsnap) => {
+                  base_verified = bsnap.verified
+                  base_pkg_map = reach_index_snap_pkgs(bsnap)
+                }
+              }
+          }
+        }
+        let diff_results : Array[ReachDiffPkgResult] = []
+        let mut ri = 0
+        while ri < ordered_reach_infos.length() {
+          let info = ordered_reach_infos[ri]
+          let (env_fp, env_err) = drv_reach_finalize_env_fp(
+            info.env_fp_base,
+            info.link_input_incomplete,
+            test_bins,
+            reach_hash_memo,
+          )
+          // Early-exit before reading `.reach` / building Tarjan SCC whenever
+          // fallback or empty candidate set is already guaranteed.
+          let skip_eval = !info.has_tests ||
+            info.candidate_indices.length() == 0 ||
+            base_err.length() > 0 ||
+            (!base_verified && !reach_opts.allow_unverified) ||
+            env_err.length() > 0 ||
+            env_fp.length() == 0 ||
+            (match base_pkg_map.get(info.stable_id) {
+              Some(bp) => bp.has_dup_test_name || bp.env_fp != env_fp
+              None => true
+            })
+          let cur_fps_res = if skip_eval {
+            Ok(ReachPkgFingerprints::{
+              test_names: [],
+              test_fps: [],
+              init_order_fp: "",
+              opaque_exports_fp: "",
+            })
+          } else {
+            drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
+          }
+          let d = reach_diff_package(
+            info.pkg_name,
+            info.stable_id,
+            env_fp,
+            env_err,
+            info.all_test_names,
+            info.candidate_indices,
+            cur_fps_res,
+            base_err,
+            base_verified,
+            reach_opts.allow_unverified,
+            base_pkg_map,
+          )
+          diff_results.push(d)
+          match ordered_job_slots[ri] {
+            Some(job) =>
+              if !no_run && d.selected_indices.length() == 0 {
+                // 0-selected short-circuit: skip linking and process startup completely.
+                if job.ssa_path.length() > 0 {
+                  let _ = fs_remove(world, job.ssa_path)
+                }
+              } else {
+                ordered_native_jobs.push(DrvTestJob::{ ..job, run_idx: d.selected_indices })
+              }
+            None => ()
+          }
+          ri = ri + 1
+        }
+        selection_json = reach_format_selection_json(
+          reach_opts.affected_from,
+          diff_results,
+          reach_opts.explain,
+        )
+      } else {
+        let mut ri = 0
+        while ri < ordered_reach_infos.length() {
+          let info = ordered_reach_infos[ri]
+          match ordered_job_slots[ri] {
+            Some(job) => ordered_native_jobs.push(job)
+            None => ()
+          }
+          let (env_fp, env_err) = drv_reach_finalize_env_fp(
+            info.env_fp_base,
+            info.link_input_incomplete,
+            test_bins,
+            reach_hash_memo,
+          )
+          if env_err.length() > 0 {
+            if write_reach_err.length() == 0 {
+              write_reach_err = "cannot write verified reach snapshot for package `" + info.pkg_name + "`: " + env_err
+            }
+          } else {
+            match drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache) {
+              Err(re) =>
+                if write_reach_err.length() == 0 {
+                  write_reach_err = "cannot write verified reach snapshot for package `" + info.pkg_name + "`: " + re
+                }
+              Ok(fps) => {
+                let stests : Array[ReachSnapTest] = []
+                let mut ti2 = 0
+                while ti2 < fps.test_names.length() && ti2 < fps.test_fps.length() {
+                  stests.push(ReachSnapTest::{ name: fps.test_names[ti2], fp: fps.test_fps[ti2] })
+                  ti2 = ti2 + 1
+                }
+                write_snap_pkgs.push(ReachSnapPkg::{
+                  pkg: info.pkg_name,
+                  stable_id: info.stable_id,
+                  env_fp: env_fp,
+                  tests: stests,
+                  has_dup_test_name: false,
+                })
+              }
+            }
+          }
+          ri = ri + 1
+        }
+      }
     }
     let is_wasm = drv_target_is_wasm(active_target)
     let all_pkgs : Array[String] = []
@@ -40229,6 +40807,7 @@ fn drv_run_tests_cmd(
         ws_ephemeral_bins,
         pin,
         test_env,
+        shared_cc_ver_cache=Some(shared_cc_ver_cache),
       ) {
         Err(e) => {
           drv_remove_temp_files(world, ws_ephemeral_bins)
@@ -40275,24 +40854,60 @@ fn drv_run_tests_cmd(
         }
         return 1
       }
+      if reach_opts.write_path.length() > 0 && !had_prep_err {
+        if write_reach_err.length() > 0 {
+          return drv_test_fail(world, as_json, write_reach_err)
+        }
+        if reach_snap_has_dup_stable_id(write_snap_pkgs) {
+          return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
+        }
+        let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
+        match
+          drv_reach_check_write_path(
+            world,
+            reach_opts.write_path,
+            active_target,
+            out_bin_arg,
+            cache_dir,
+            protected_inputs,
+            write_no_clobber,
+          )
+        {
+          Err(e) => return drv_test_fail(world, as_json, e)
+          Ok(_) => ()
+        }
+        let snap_txt = reach_encode_snap_json(ReachSnap::{
+          format: "reach-snap-v1",
+          hash_mode: "noline-v1",
+          verified: false,
+          packages: write_snap_pkgs,
+        })
+        match drv_write_text_atomic_ex(world, reach_opts.write_path, snap_txt, write_no_clobber) {
+          Err(e) => return drv_test_fail(world, as_json, e)
+          Ok(_) => ()
+        }
+      }
       if as_json {
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
         io_println(
           world,
-          drv_json_with_test_bins(
-            drv_json_with_stub_fallbacks(
-              drv_format_test_norun_json(
-                active_target,
-                release,
-                wasm_rt,
-                all_tested,
-                built_bins,
-                total_deps_skipped,
-                test_env,
+          drv_json_with_selection(
+            drv_json_with_test_bins(
+              drv_json_with_stub_fallbacks(
+                drv_format_test_norun_json(
+                  active_target,
+                  release,
+                  wasm_rt,
+                  all_tested,
+                  built_bins,
+                  total_deps_skipped,
+                  test_env,
+                ),
+                stub_fallbacks.length(),
               ),
-              stub_fallbacks.length(),
+              test_bins,
             ),
-            test_bins,
+            selection_json,
           ),
         )
       } else {
@@ -40315,21 +40930,66 @@ fn drv_run_tests_cmd(
         "ms",
       )
     }
+    let mut all_tests_passed = !had_prep_err
+    let mut chk_i = 0
+    while chk_i < all_oks.length() {
+      if !all_oks[chk_i] {
+        all_tests_passed = false
+        break
+      }
+      chk_i = chk_i + 1
+    }
+    if reach_opts.write_path.length() > 0 && all_tests_passed {
+      if write_reach_err.length() > 0 {
+        return drv_test_fail(world, as_json, write_reach_err)
+      }
+      if reach_snap_has_dup_stable_id(write_snap_pkgs) {
+        return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
+      }
+      let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
+      match
+        drv_reach_check_write_path(
+          world,
+          reach_opts.write_path,
+          active_target,
+          out_bin_arg,
+          cache_dir,
+          protected_inputs,
+          write_no_clobber,
+        )
+      {
+        Err(e) => return drv_test_fail(world, as_json, e)
+        Ok(_) => ()
+      }
+      let snap_txt = reach_encode_snap_json(ReachSnap::{
+        format: "reach-snap-v1",
+        hash_mode: "noline-v1",
+        verified: true,
+        packages: write_snap_pkgs,
+      })
+      match drv_write_text_atomic_ex(world, reach_opts.write_path, snap_txt, write_no_clobber) {
+        Err(e) => return drv_test_fail(world, as_json, e)
+        Ok(_) => ()
+      }
+    }
     if as_json {
       io_println(
         world,
-        drv_json_with_test_bins(
-          drv_json_with_stub_fallbacks(
-            format_workspace_test_report_json(
-              all_tested,
-              all_pkgs,
-              all_names,
-              all_oks,
-              total_deps_skipped,
+        drv_json_with_selection(
+          drv_json_with_test_bins(
+            drv_json_with_stub_fallbacks(
+              format_workspace_test_report_json(
+                all_tested,
+                all_pkgs,
+                all_names,
+                all_oks,
+                total_deps_skipped,
+              ),
+              stub_fallbacks.length(),
             ),
-            stub_fallbacks.length(),
+            test_bins,
           ),
-          test_bins,
+          selection_json,
         ),
       )
       let mut fi = 0
@@ -40354,6 +41014,13 @@ fn drv_run_tests_cmd(
       )
     }
     return if had_prep_err { 1 } else { rc }
+  }
+  if want_reach {
+    return drv_test_fail(
+      world,
+      as_json,
+      "--write-reach and --affected-from require a pion.toml package or workspace",
+    )
   }
   if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
@@ -54303,6 +54970,11 @@ fn drv_main_dispatch(world : World) -> Int {
       ji = ji + 1
     }
     let mut filter = ""
+    let mut explicit_filter = false
+    let mut write_reach_path = ""
+    let mut affected_from_path = ""
+    let mut explain_reach = false
+    let mut allow_unverified_baseline = false
     let only_pkgs : Array[String] = []
     let only_pkg_seen : Map[String, Bool] = Map([])
     let exclude_pkgs : Array[String] = []
@@ -54370,7 +55042,36 @@ fn drv_main_dispatch(world : World) -> Int {
           return drv_cmd_fail(world, as_json, "--filter requires a value")
         }
         filter = args[i + 1]
+        explicit_filter = true
         i = i + 1
+      } else if a == "--write-reach" {
+        if i + 1 >= args.length() || args[i + 1].length() == 0 {
+          return drv_cmd_fail(world, as_json, "--write-reach requires a path")
+        }
+        write_reach_path = args[i + 1]
+        i = i + 1
+      } else if drv_starts_with(a, "--write-reach=") {
+        let wp = slice_str(a, 14, a.length())
+        if wp.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--write-reach requires a path")
+        }
+        write_reach_path = wp
+      } else if a == "--affected-from" {
+        if i + 1 >= args.length() || args[i + 1].length() == 0 {
+          return drv_cmd_fail(world, as_json, "--affected-from requires a path")
+        }
+        affected_from_path = args[i + 1]
+        i = i + 1
+      } else if drv_starts_with(a, "--affected-from=") {
+        let ap = slice_str(a, 16, a.length())
+        if ap.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--affected-from requires a path")
+        }
+        affected_from_path = ap
+      } else if a == "--explain" {
+        explain_reach = true
+      } else if a == "--allow-unverified-baseline" {
+        allow_unverified_baseline = true
       } else if a == "--package" || a == "-p" {
         if i + 1 >= args.length() {
           return drv_cmd_fail(world, as_json, "--package requires a package name")
@@ -54494,6 +55195,34 @@ fn drv_main_dispatch(world : World) -> Int {
         "--deps and --package are mutually exclusive",
       )
     }
+    if write_reach_path.length() > 0 && affected_from_path.length() > 0 {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--write-reach and --affected-from are mutually exclusive",
+      )
+    }
+    if write_reach_path.length() > 0 && explicit_filter {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--write-reach and --filter are mutually exclusive",
+      )
+    }
+    if explain_reach && affected_from_path.length() == 0 {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--explain requires --affected-from",
+      )
+    }
+    if allow_unverified_baseline && affected_from_path.length() == 0 {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--allow-unverified-baseline requires --affected-from",
+      )
+    }
     if out_bin_arg.length() > 0 && !no_run {
       return drv_cmd_fail(
         world,
@@ -54544,6 +55273,12 @@ fn drv_main_dispatch(world : World) -> Int {
       no_run,
       out_bin_arg,
       defines=defines,
+      reach_opts=DrvReachOpts::{
+        write_path: write_reach_path,
+        affected_from: affected_from_path,
+        explain: explain_reach,
+        allow_unverified: allow_unverified_baseline,
+      },
     )
   } else if cmd == "doc" {
     let mut as_json = false

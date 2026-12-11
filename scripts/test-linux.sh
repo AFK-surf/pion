@@ -993,6 +993,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC" "$OUT_DIR/qbe"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p110_fnval_flat_and_is_shadow/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_data_ptr_safety/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC"  # shard 1
 # E2E: Native host Linux fast linker (`ld.mold` / `ld.lld`) auto-probe, gating, opt-outs & CAS isolation.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/linux_fast_ld/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC"  # shard 1

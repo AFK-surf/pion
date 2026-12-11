@@ -1992,7 +1992,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [--write-reach <path> | --affected-from <path> [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2071,6 +2071,38 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Package / workspace JSON output: `{"ok":bool,"total":N,"passed":N,"failed":M,"deps_skipped":K,"packages":["..."],"tests":[{"pkg":"...","name":"...","ok":bool}]}` where `deps_skipped` counts skipped local `path` dependency packages (excluding git-cached packages;
   `0` under `--deps` or `--package`), once per canonical directory across all command-line roots and not at all when another root tests that package.
   When `[test] build_bin` built anything, this object and the `--no-run --json` one end with `"test_bins":[{"package":"...","env":"PION_TEST_BIN_<name>","path":"<absolute binary path>","pkg_dir":"<absolute package dir>"}]` (absent otherwise). In human-readable mode, when `deps_skipped > 0`, a trailing line `note: skipped K local path dependency package(s); pass --deps to also test them` is printed.
+- **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>`, `--explain`, `--allow-unverified-baseline`)**:
+  - Supported for native `pion.toml` package and workspace runs only; passing `--write-reach` or `--affected-from` with `--target wasm32` or bare `.pion` file targets fails immediately.
+  - `--write-reach <path>` is mutually exclusive with `--affected-from` and `--filter`, and is compatible with `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
+  - `--explain` and `--allow-unverified-baseline` require `--affected-from`.
+  - Without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur, and normal compilation SSA and `--json` output are byte-for-byte unchanged.
+  - **Sidecars (`reach-v1`) and warm-cache rebuild (`reach_missing`)**: when active, each compiled dependency unit/chunk writes `$PION_CACHE_DIR/ssa/<key>.reach` and each test object writes `$PION_CACHE_DIR/testbin/<okey>.reach`, each carrying its bound object key and a full payload SHA-256 checksum.
+    Local symbols are scoped by the host-path-independent four-tuple `(stable_pkg_id, logical_unit_id, chunk_idx, kind, sym)` (with test objects in `(stable_pkg_id, "testobj", 0)`).
+    When hashing `pion_test_fn_<i>` definitions, the numeric index is stripped so inserting a test above does not disturb existing tests.
+    Strict `noline` normalization (`noline-v1`) strips only the `w <line>` immediate following `$pion_cstr_<id>` on `call $pion_panic(` and `call $pion_debug_assert(` lines;
+    all other calls, data, and comments are hashed verbatim.
+    Each test's fingerprint (`test_fp`) hashes its iterative Tarjan SCC closure (`H_scc`), the ordered `init_consts` root sequence invoked by test `$main` (`init_order_fp`, order-preserving),
+    and when opaque native code is linked, the exported C callback roots (`extern "C" fn`) and non-framework `export data` roots.
+    **FFI boundary contract**: native C code may call back into Pion only through `extern "C" fn` and read exported static data;
+    calling internal mangled Pion symbols directly is outside the supported contract.
+    On a warm CAS `.o` or `testmeta` hit whose `.reach` sidecar is missing, `pionc` re-emits SSA only (skipping QBE) to rebuild `.reach` and reports `reach_missing` in CAS traces;
+    if reconstruction fails or checksums/keys mismatch, the package fails closed and never writes `"verified": true`.
+  - **Overwrite protection and snapshot format (`reach-snap-v1`)**: `--write-reach <path>` refuses to target a directory, any loaded manifest/lockfile/source/embedded/C-header/link/toolchain input, the `--no-run -o <out>` path, or any path inside the active CAS directory;
+    when external native/C/link inputs cannot be exhaustively enumerated, it follows the same fail-closed rule as `--no-run -o` and refuses to overwrite any existing file at `<path>`.
+    Snapshots are written atomically via same-directory temp file and rename:
+    `"verified": true` is written only when all selected tests pass (exit `0`) and all `.reach` sidecars verify,
+    `"verified": false` is written under `--no-run`, and on test failure any existing snapshot file remains byte-for-byte unchanged.
+    Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
+  - **Selection before linking, 0-selected short-circuit, `--filter`, `--no-run`, and `--json`**: `--affected-from <path>` diffs each package before linking its test binary against post-`--filter` `candidates`
+    (`--filter ""` matches all tests; only a non-empty filter with no match yields `0` candidates; fallback restores only `candidates`).
+    When `selected == 0` and `--no-run` is not set, linking and process startup for that package are skipped while its summary still appears in `selection.packages`.
+    Under `--no-run --affected-from --json`, binaries are still built (preserving `-o` semantics) with `binaries[].selected` carrying the selected indices (`[]` when none).
+    Under `--affected-from --json`, a top-level `"selection"` object is appended while keeping top-level `"packages"` as `Array[String]`:
+    `{"mode":"affected","rules":"affected-v1","hash_mode":"noline-v1","baseline":"<path>","packages":[{"package":"...","fallback_reason":null|"<reason>","candidates":N,"selected":M,"skipped":K,"reasons":{"changed":C,"added":A,"fallback":F}}],"why":[{"pkg":"...","name":"...","reason":"changed"|"added"|"fallback"}]}` (`why` is emitted only with `--explain`).
+  - **Fail-closed `fallback_reason` values**: `baseline_missing`, `baseline_corrupt`, `baseline_unverified` (unless `--allow-unverified-baseline` is passed), `package_missing`, `env_changed`,
+    `link_input_incomplete` (any external `[link].objects`, non-system/path `libs`, `search_paths`, non-whitelisted `flags` including `-all_load`, untrackable linker environment variables, or unreadable link inputs),
+    `reach_unavailable`, `reach_corrupt`, `reach_mismatch`, `dup_export`, `dup_test_name`, and `opaque_native_exports`.
+    `env_changed` covers toolchain, `release`, `-D`, `cli_libs`, `[test] build_bin` executables, C/RC objects, link options, and effective link context.
 - **Test process environment**: every test process (native batches, `--isolate` runs and their fallbacks, `--jobs` parallel units, and the Wasm32 `node` runner) starts with stdin on the null device (`/dev/null` / `NUL`, so a test reading stdin gets EOF instead of waiting on the terminal) and, for a `pion.toml` package, with its own `PION_TEST_PKG_DIR` (the absolute directory of the package's `pion.toml`) and `PION_TEST_BIN` (the package's executable when it declares `[test] build_bin = true`;
   removed from the environment otherwise, so a caller's value never reaches another package). These are set per process (`pion_cli_exec_env` in `libpionrt_cli.a`;
   `libpionrt.a` is unchanged), so a test sees the same values whether its package is tested alone or together with others, serially or in parallel.

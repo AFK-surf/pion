@@ -1,0 +1,653 @@
+///| Unit tests for `reach.pion` (`reach-v1` scanner, Tarjan SCC fingerprinting,
+///| strict `noline`, ordered `init_consts`, C export roots, four-tuple local scope,
+///| payload SHA-256 integrity, and `reach-snap-v1` diffing).
+
+///|
+test "reach: streaming sha256 matches sha256_hex" {
+  let samples = [
+    "",
+    "abc",
+    "reach-v1\nobj\tabcdef\n",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "utf8-hello-世界-🦀-test",
+  ]
+  let mut i = 0
+  while i < samples.length() {
+    assert_eq(reach_sha256_hex(samples[i]), sha256_hex(samples[i]))
+    i = i + 1
+  }
+}
+
+///|
+test "reach: strict noline positive and negative controls" {
+  let ssa_base =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_cstr_1, l $pion_cstr_2, w 42)
+    #|    call $pion_panic(l %dyn_msg, l $pion_cstr_2, w 42)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_cstr_3, w 42)
+    #|    call $other(l $pion_cstr_2, w 42)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  // Changing line numbers on pion_panic (static & dynamic) and pion_debug_assert -> unchanged.
+  let ssa_line_moved =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_cstr_1, l $pion_cstr_2, w 108)
+    #|    call $pion_panic(l %dyn_msg, l $pion_cstr_2, w 209)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_cstr_3, w 310)
+    #|    call $other(l $pion_cstr_2, w 42)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  // Negative control: changing `42 -> 43` on `call $other(...)` MUST change hash.
+  let ssa_other_changed =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $pion_panic(l $pion_cstr_1, l $pion_cstr_2, w 42)
+    #|    call $pion_panic(l %dyn_msg, l $pion_cstr_2, w 42)
+    #|    call $pion_debug_assert(w %cond, l %dmsg, l $pion_cstr_3, w 42)
+    #|    call $other(l $pion_cstr_2, w 43)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let u0 = reach_scan_ssa(ssa_base, "k0")
+  let u1 = reach_scan_ssa(ssa_line_moved, "k1")
+  let u2 = reach_scan_ssa(ssa_other_changed, "k2")
+  assert_eq(u0.nodes[0].body_hash, u1.nodes[0].body_hash)
+  assert_true(u0.nodes[0].body_hash != u2.nodes[0].body_hash, "non-panic call arg change must alter hash")
+}
+
+///|
+test "reach: full indirect edges (closure, vtable, global ptr, once, tls, drop)" {
+  let ssa =
+    #|section ".rodata" data $str_ign = { b "not a $fake_sym edge", b 0 }
+    #|data $static_closure = align 8 { l $clos_fn, l 0 }
+    #|data $vtable_impl = align 8 { l $trait_method, l $type_drop }
+    #|data $global_fn_ptr = align 8 { l $indirect_target }
+    #|function $clos_fn() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $trait_method() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $type_drop() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $indirect_target() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $once_cb() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $tls_init() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $fn_wrap() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %a =l copy $static_closure
+    #|    %b =l copy $vtable_impl
+    #|    %c =l copy $global_fn_ptr
+    #|    %d =l copy $fn_wrap
+    #|    call $pion_once_call(l %g, l $once_cb)
+    #|    call $tls_init()
+    #|    %s =l copy $str_ign
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let u = reach_scan_ssa(ssa, "k_ind")
+  // Verify string literal `$fake_sym` did NOT become an edge.
+  assert_eq(u.nodes[0].sym, "str_ign")
+  assert_eq(u.nodes[0].edges.length(), 0)
+  let bu = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u }]
+  let fp0 = match reach_compute_pkg_fingerprints(bu, 0, ["t0"], false, [], false) {
+    Ok(v) => v.test_fps[0]
+    Err(e) => panic("unexpected err: " + e)
+  }
+  // Mutating any indirect target must change test_fp[0].
+  let targets = [
+    ("function $clos_fn() {\n@start\n    ret\n}", "function $clos_fn() {\n@start\n    %x =w copy 1\n    ret\n}"),
+    ("function $trait_method() {\n@start\n    ret\n}", "function $trait_method() {\n@start\n    %x =w copy 2\n    ret\n}"),
+    ("function $type_drop() {\n@start\n    ret\n}", "function $type_drop() {\n@start\n    %x =w copy 3\n    ret\n}"),
+    ("function $indirect_target() {\n@start\n    ret\n}", "function $indirect_target() {\n@start\n    %x =w copy 4\n    ret\n}"),
+    ("function $once_cb() {\n@start\n    ret\n}", "function $once_cb() {\n@start\n    %x =w copy 5\n    ret\n}"),
+    ("function $tls_init() {\n@start\n    ret\n}", "function $tls_init() {\n@start\n    %x =w copy 6\n    ret\n}"),
+    ("function $fn_wrap() {\n@start\n    ret\n}", "function $fn_wrap() {\n@start\n    %x =w copy 7\n    ret\n}"),
+  ]
+  let mut ti = 0
+  while ti < targets.length() {
+    let (old_s, new_s) = targets[ti]
+    let pos = ssa.index_of(old_s)
+    assert_true(pos >= 0, "expected target snippet")
+    let mutated = slice_str(ssa, 0, pos) + new_s + slice_str(ssa, pos + old_s.length(), ssa.length())
+    let um = reach_scan_ssa(mutated, "k_mut")
+    let bum = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: um }]
+    let fpm = match reach_compute_pkg_fingerprints(bum, 0, ["t0"], false, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic("unexpected err: " + e)
+    }
+    assert_true(fpm != fp0, "indirect edge target #" + ti.to_string() + " must affect test_fp")
+    ti = ti + 1
+  }
+}
+
+///|
+test "reach: ordered init_consts common roots and order swap negative" {
+  let dep_a =
+    #|export function $pion_depa_init_consts() {
+    #|@start
+    #|    call $pion_init_const_a0()
+    #|    ret
+    #|}
+    #|function $pion_init_const_a0() {
+    #|@start
+    #|    %x =w copy 1
+    #|    ret
+    #|}
+    #|
+  let dep_b =
+    #|export function $pion_depb_init_consts() {
+    #|@start
+    #|    %y =w copy 2
+    #|    ret
+    #|}
+    #|
+  let test_ab =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    call $pion_depa_init_consts()
+    #|    call $pion_depb_init_consts()
+    #|    ret 0
+    #|}
+    #|
+  let test_ba =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    call $pion_depb_init_consts()
+    #|    call $pion_depa_init_consts()
+    #|    ret 0
+    #|}
+    #|
+  let dep_a_mod =
+    #|export function $pion_depa_init_consts() {
+    #|@start
+    #|    call $pion_init_const_a0()
+    #|    ret
+    #|}
+    #|function $pion_init_const_a0() {
+    #|@start
+    #|    %x =w copy 99
+    #|    ret
+    #|}
+    #|
+  let bu_ab = [
+    ReachBoundUnit::{ stable_pkg_id: "depa", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_a, "ka") },
+    ReachBoundUnit::{ stable_pkg_id: "depb", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_b, "kb") },
+    ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ab, "kt") },
+  ]
+  let bu_ba = [
+    ReachBoundUnit::{ stable_pkg_id: "depa", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_a, "ka") },
+    ReachBoundUnit::{ stable_pkg_id: "depb", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_b, "kb") },
+    ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ba, "kt2") },
+  ]
+  let bu_mod = [
+    ReachBoundUnit::{ stable_pkg_id: "depa", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_a_mod, "ka2") },
+    ReachBoundUnit::{ stable_pkg_id: "depb", logical_unit_id: "pkg", chunk_idx: 0, unit: reach_scan_ssa(dep_b, "kb") },
+    ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ab, "kt") },
+  ]
+  let r_ab = match reach_compute_pkg_fingerprints(bu_ab, 2, ["t0"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  let r_ba = match reach_compute_pkg_fingerprints(bu_ba, 2, ["t0"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  let r_mod = match reach_compute_pkg_fingerprints(bu_mod, 2, ["t0"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  assert_true(r_ab.init_order_fp != r_ba.init_order_fp, "swapping init_consts call order must change init_order_fp")
+  assert_true(r_ab.test_fps[0] != r_ba.test_fps[0], "swapping init_consts call order must change test_fp")
+  assert_true(r_ab.test_fps[0] != r_mod.test_fps[0], "mutating transitive init_consts must change test_fp")
+}
+
+///|
+test "reach: opaque native C export roots (including pion_* prefix) and export data" {
+  let ssa0 =
+    #|export data $pion_const_val = align 8 { l 10 }
+    #|export function w $pion_user_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|export function w $unrelated_export_fn() {
+    #|@start
+    #|    ret 100
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_cb_mod =
+    #|export data $pion_const_val = align 8 { l 10 }
+    #|export function w $pion_user_cb() {
+    #|@start
+    #|    ret 2
+    #|}
+    #|export function w $unrelated_export_fn() {
+    #|@start
+    #|    ret 100
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_data_mod =
+    #|export data $pion_const_val = align 8 { l 20 }
+    #|export function w $pion_user_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|export function w $unrelated_export_fn() {
+    #|@start
+    #|    ret 100
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa_unrel_mod =
+    #|export data $pion_const_val = align 8 { l 10 }
+    #|export function w $pion_user_cb() {
+    #|@start
+    #|    ret 1
+    #|}
+    #|export function w $unrelated_export_fn() {
+    #|@start
+    #|    ret 200
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let csyms = ["pion_user_cb"]
+  let run_fp = fn(ssa : String) -> String {
+    let u = reach_scan_ssa(ssa, "kc", exported_c_syms=csyms)
+    let bu = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u }]
+    match reach_compute_pkg_fingerprints(bu, 0, ["t0"], true, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic(e)
+    }
+  }
+  let fp0 = run_fp(ssa0)
+  let fp_cb = run_fp(ssa_cb_mod)
+  let fp_data = run_fp(ssa_data_mod)
+  let fp_unrel = run_fp(ssa_unrel_mod)
+  assert_true(fp0 != fp_cb, "pion_* extern C callback change must alter test_fp")
+  assert_true(fp0 != fp_data, "export data change under opaque native must alter test_fp")
+  assert_eq(fp0, fp_unrel)
+
+  // Incomplete opaque native exports -> fail-closed.
+  let u0 = reach_scan_ssa(ssa0, "kc", exported_c_syms=csyms)
+  let bu0 = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u0 }]
+  match reach_compute_pkg_fingerprints(bu0, 0, ["t0"], true, [], true) {
+    Err(reason) => assert_eq(reason, "opaque_native_exports")
+    Ok(_) => panic("expected opaque_native_exports")
+  }
+}
+
+///|
+test "reach: four-tuple local scope isolates same-pkg multi-unit local symbols" {
+  let unit_a_v1 =
+    #|function $helper() {
+    #|@start
+    #|    %x =w copy 1
+    #|    ret
+    #|}
+    #|export function $entry_a() {
+    #|@start
+    #|    call $helper()
+    #|    ret
+    #|}
+    #|
+  let unit_a_v2 =
+    #|function $helper() {
+    #|@start
+    #|    %x =w copy 2
+    #|    ret
+    #|}
+    #|export function $entry_a() {
+    #|@start
+    #|    call $helper()
+    #|    ret
+    #|}
+    #|
+  let unit_b =
+    #|function $helper() {
+    #|@start
+    #|    %x =w copy 10
+    #|    ret
+    #|}
+    #|export function $entry_b() {
+    #|@start
+    #|    call $helper()
+    #|    ret
+    #|}
+    #|
+  let test_ssa =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $entry_a()
+    #|    ret
+    #|}
+    #|function $pion_test_fn_1() {
+    #|@start
+    #|    call $entry_b()
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let bu1 = [
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "a.pion", chunk_idx: 0, unit: reach_scan_ssa(unit_a_v1, "ka1") },
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "b.pion", chunk_idx: 0, unit: reach_scan_ssa(unit_b, "kb1") },
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ssa, "kt1") },
+  ]
+  let bu2 = [
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "a.pion", chunk_idx: 0, unit: reach_scan_ssa(unit_a_v2, "ka2") },
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "b.pion", chunk_idx: 0, unit: reach_scan_ssa(unit_b, "kb1") },
+    ReachBoundUnit::{ stable_pkg_id: "same_pkg", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(test_ssa, "kt1") },
+  ]
+  let r1 = match reach_compute_pkg_fingerprints(bu1, 2, ["ta", "tb"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  let r2 = match reach_compute_pkg_fingerprints(bu2, 2, ["ta", "tb"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  assert_true(r1.test_fps[0] != r2.test_fps[0], "test reaching unit_a must change")
+  assert_eq(r1.test_fps[1], r2.test_fps[1])
+}
+
+///|
+test "reach: inserting test at top preserves existing test_fp; dup_test_name and dup_export fail-closed" {
+  let ssa1 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %x =w copy 7
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa2 =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %y =w copy 99
+    #|    ret
+    #|}
+    #|function $pion_test_fn_1() {
+    #|@start
+    #|    %x =w copy 7
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let bu1 = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(ssa1, "k1") }]
+  let bu2 = [ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(ssa2, "k2") }]
+  let r1 = match reach_compute_pkg_fingerprints(bu1, 0, ["old_test"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  let r2 = match reach_compute_pkg_fingerprints(bu2, 0, ["new_top_test", "old_test"], false, [], false) { Ok(v) => v; Err(e) => panic(e) }
+  assert_eq(r1.test_fps[0], r2.test_fps[1])
+
+  // Duplicate test display name -> dup_test_name.
+  match reach_compute_pkg_fingerprints(bu2, 0, ["same", "same"], false, [], false) {
+    Err(reason) => assert_eq(reason, "dup_test_name")
+    Ok(_) => panic("expected dup_test_name")
+  }
+
+  // Duplicate export symbol across units -> dup_export.
+  let dup_u = reach_scan_ssa("export function $dup() {\n@start\n    ret\n}\n", "kd")
+  let bu_dup = [
+    ReachBoundUnit::{ stable_pkg_id: "d1", logical_unit_id: "pkg", chunk_idx: 0, unit: dup_u },
+    ReachBoundUnit::{ stable_pkg_id: "d2", logical_unit_id: "pkg", chunk_idx: 0, unit: dup_u },
+    ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(ssa1, "k1") },
+  ]
+  match reach_compute_pkg_fingerprints(bu_dup, 2, ["old_test"], false, [], false) {
+    Err(reason) => assert_eq(reason, "dup_export")
+    Ok(_) => panic("expected dup_export")
+  }
+}
+
+///|
+test "reach: reach-v1 payload checksum detects deleted line or edge and obj_key mismatch" {
+  let ssa =
+    #|function $callee() {
+    #|@start
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $callee()
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    call $pion_app_init_consts()
+    #|    ret 0
+    #|}
+    #|
+  let u = reach_scan_ssa(ssa, "obj_key_123")
+  let enc = reach_encode_unit(u)
+  let dec = match reach_decode_unit(enc, "obj_key_123") {
+    Ok(v) => v
+    Err(e) => panic("decode failed: " + e)
+  }
+  assert_eq(dec.obj_key, "obj_key_123")
+  assert_eq(dec.nodes.length(), u.nodes.length())
+  assert_eq(dec.init_roots.length(), 1)
+  assert_eq(dec.init_roots[0], "pion_app_init_consts")
+
+  // Wrong expected_obj_key -> reach_mismatch.
+  match reach_decode_unit(enc, "other_key") {
+    Err(e) => assert_eq(e, "reach_mismatch")
+    Ok(_) => panic("expected reach_mismatch")
+  }
+
+  // Delete an edge line `E\tcallee\n` -> reach_corrupt.
+  let e_line = "E\tcallee\n"
+  let epos = enc.index_of(e_line)
+  assert_true(epos >= 0, "expected edge line")
+  let without_edge = slice_str(enc, 0, epos) + slice_str(enc, epos + e_line.length(), enc.length())
+  match reach_decode_unit(without_edge, "obj_key_123") {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("expected reach_corrupt on deleted edge")
+  }
+
+  // Delete `I\t...` line -> reach_corrupt.
+  let i_line = "I\tpion_app_init_consts\n"
+  let ipos = enc.index_of(i_line)
+  assert_true(ipos >= 0, "expected init line")
+  let without_init = slice_str(enc, 0, ipos) + slice_str(enc, ipos + i_line.length(), enc.length())
+  match reach_decode_unit(without_init, "obj_key_123") {
+    Err(e) => assert_eq(e, "reach_corrupt")
+    Ok(_) => panic("expected reach_corrupt on deleted init line")
+  }
+}
+
+///|
+test "reach: mutual recursion SCC and reach-snap-v1 diff with filter and fallback" {
+  let ssa1 =
+    #|function $even() {
+    #|@start
+    #|    call $odd()
+    #|    ret
+    #|}
+    #|function $odd() {
+    #|@start
+    #|    call $even()
+    #|    %k =w copy 1
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $even()
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let ssa2 =
+    #|function $even() {
+    #|@start
+    #|    call $odd()
+    #|    ret
+    #|}
+    #|function $odd() {
+    #|@start
+    #|    call $even()
+    #|    %k =w copy 2
+    #|    ret
+    #|}
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    call $even()
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let r1 = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "m", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(ssa1, "k1") }],
+    0,
+    ["t_rec"],
+    false,
+    [],
+    false,
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let r2 = match reach_compute_pkg_fingerprints(
+    [ReachBoundUnit::{ stable_pkg_id: "m", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(ssa2, "k2") }],
+    0,
+    ["t_rec"],
+    false,
+    [],
+    false,
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  assert_true(r1.test_fps[0] != r2.test_fps[0], "mutual recursion SCC change must propagate")
+
+  // Snapshot round-trip and diff.
+  let env_fp = reach_sha256_hex("env-1")
+  let snap = ReachSnap::{
+    format: "reach-snap-v1",
+    hash_mode: "noline-v1",
+    verified: true,
+    packages: [
+      ReachSnapPkg::{
+        pkg: "m",
+        stable_id: "m",
+        env_fp: env_fp,
+        tests: [ReachSnapTest::{ name: "t_rec", fp: r1.test_fps[0] }],
+        has_dup_test_name: false,
+      },
+    ],
+  }
+  let js = reach_encode_snap_json(snap)
+  let decoded = match reach_decode_snap_json(js) {
+    Ok(v) => v
+    Err(e) => panic("snap decode failed: " + e)
+  }
+  assert_eq(decoded.verified, true)
+  assert_eq(decoded.packages.length(), 1)
+  let pmap = reach_index_snap_pkgs(decoded)
+
+  // Unchanged -> 0 selected.
+  let d_same = reach_diff_package("m", "m", env_fp, "", ["t_rec"], [0], Ok(r1), "", true, false, pmap)
+  assert_eq(d_same.fallback_reason, "")
+  assert_eq(d_same.selected, 0)
+  assert_eq(d_same.skipped, 1)
+
+  // Changed -> 1 selected (reason changed).
+  let d_chg = reach_diff_package("m", "m", env_fp, "", ["t_rec"], [0], Ok(r2), "", true, false, pmap)
+  assert_eq(d_chg.selected, 1)
+  assert_eq(d_chg.changed, 1)
+  assert_eq(d_chg.why_reasons[0], "changed")
+
+  // Fallback respects candidate_indices (e.g. post-`--filter` subset [1] of ["t0", "t1"]).
+  let d_fb = reach_diff_package("m", "m", "other_env", "", ["t0", "t1"], [1], Ok(r2), "", true, false, pmap)
+  assert_eq(d_fb.fallback_reason, "env_changed")
+  assert_eq(d_fb.candidates, 1)
+  assert_eq(d_fb.selected, 1)
+  assert_eq(d_fb.selected_indices[0], 1)
+  assert_eq(d_fb.why_names[0], "t1")
+  assert_eq(d_fb.why_reasons[0], "fallback")
+
+  // Unverified baseline blocked unless allow_unverified=true.
+  let d_unv = reach_diff_package("m", "m", env_fp, "", ["t_rec"], [0], Ok(r1), "", false, false, pmap)
+  assert_eq(d_unv.fallback_reason, "baseline_unverified")
+  let d_unv_ok = reach_diff_package("m", "m", env_fp, "", ["t_rec"], [0], Ok(r1), "", false, true, pmap)
+  assert_eq(d_unv_ok.fallback_reason, "")
+  assert_eq(d_unv_ok.selected, 0)
+
+  // Selection JSON with explain=true.
+  let sel_json = reach_format_selection_json("base.json", [d_chg], true)
+  assert_true(sel_json.contains("\"mode\":\"affected\""), "mode")
+  assert_true(sel_json.contains("\"rules\":\"affected-v1\""), "rules")
+  assert_true(sel_json.contains("\"why\":[{\"pkg\":\"m\",\"name\":\"t_rec\",\"reason\":\"changed\"}]"), "why")
+}
