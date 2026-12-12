@@ -13,8 +13,11 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { probe, moved, contrast, firstLine, multilineCentred, geometry } from './at_work_probe.mjs';
 
-// SITE_LAYOUT_TIMES=1 prints how long each part took, and the whole run from node's start to its exit.
-const TIMES = process.env.SITE_LAYOUT_TIMES === '1';
+// Print each part's time and the total from node's start to exit by default on GitHub Actions.
+// Set SITE_LAYOUT_TIMES=1 to enable timing anywhere, or 0 to turn it off.
+const TIMES = process.env.SITE_LAYOUT_TIMES === undefined
+  ? process.env.GITHUB_ACTIONS === 'true'
+  : process.env.SITE_LAYOUT_TIMES === '1';
 if (TIMES) process.on('exit', (code) => console.error(`time: total ${(performance.now() / 1000).toFixed(1)} s (node start to exit, code ${code})`));
 const dist = path.resolve(process.argv[2] || '');
 if (process.env.SITE_SKIP_LAYOUT === '1') {
@@ -39,7 +42,15 @@ const server = http.createServer((q, s) => {
   if (p.endsWith('/')) p += 'index.html';
   const f = path.join(dist, path.normalize(p));
   if (!f.startsWith(dist)) { s.writeHead(403); s.end(); return; }
-  fs.readFile(f, (e, d) => { if (e) { s.writeHead(404); s.end(); return; } s.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' }); s.end(d); });
+  fs.readFile(f, (e, d) => {
+    if (e) { s.writeHead(404); s.end(); return; }
+    // This server and profile see one fixed dist. Keep documents and the scene module off the
+    // cache so the checks that block its request always measure the window as written.
+    const ext = path.extname(f);
+    const cache = ext === '.html' || path.basename(f) === 'at-work.mjs' ? 'no-store' : 'private, max-age=3600';
+    s.writeHead(200, { 'content-type': types[ext] || 'application/octet-stream', 'cache-control': cache });
+    s.end(d);
+  });
 });
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
 const base = `http://127.0.0.1:${server.address().port}/`;
@@ -214,6 +225,18 @@ const go = async (pg, url, open = false) => {
   await pg.evaluate(`document.documentElement.style.scrollBehavior = 'auto', document.fonts.ready.then(() => true)`);
   if (open) await pg.evaluate(`document.getElementById('aw-live').open = true`);
 };
+// In snap mode the scene is requested immediately. Check for a mount in the very frame we measure.
+const asWritten = async (pg, url, expr) => {
+  await pg.call('Network.setBlockedURLs', { urls: ['*at-work.mjs*'] });
+  try {
+    await go(pg, url, true);
+    const [mounted, result] = await pg.evaluate(settle2(`[!!window.__aw, ${expr}]`));
+    if (mounted) throw new Error(`${pg.name} page: ${url}: the scene mounted despite blocking at-work.mjs`);
+    return result;
+  } finally {
+    await pg.call('Network.setBlockedURLs', { urls: [] });
+  }
+};
 const words = `[...document.querySelectorAll('#aw, #aw-cmp, #ba, #ci, #cs-race, #cs-race2, #cs-size, #cs-size2, #rt-line')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim()).join(' | ')`;
 // The example's end: one line, the corrected word in its own colour and nowhere else, the dash gone, the
 // status line saying the check passed; what a copy gets is the corrected line.
@@ -379,10 +402,8 @@ const layoutChecks = async (pg, fails) => {
   for (const [w, h] of [[360, 740], [320, 640]]) {
     await pg.viewport(w, h, true);
     for (const lang of ['en', 'zh']) {
-      await pg.call('Network.setBlockedURLs', { urls: ['*at-work.mjs*'] });
-      await go(pg, `${base}?snap=1&lang=${lang}`, true);
-      for (const o of (await pg.evaluate(settle2(probe('#aw')))).over) fails.push(`at work ${w}px ${lang}, as written into the page: ${o}`);
-      await pg.call('Network.setBlockedURLs', { urls: [] });
+      const written = await asWritten(pg, `${base}?snap=1&lang=${lang}`, probe('#aw'));
+      for (const o of written.over) fails.push(`at work ${w}px ${lang}, as written into the page: ${o}`);
       if (w === 360) { await load(pg, `${base}?snap=1&capture=1&lang=${lang}`); await narrowModes(w, lang); }
     }
   }
@@ -623,10 +644,13 @@ const readingChecks = async (pg, fails) => {
       if (!(await pg.evaluate(quietScroll))) fails.push(`at work 390×844 zh via #cas: the page's scrolling never came to rest in 6 s`);
       const at = await pg.evaluate(`(() => { const r = document.getElementById('cas').getBoundingClientRect(); return { top: Math.round(r.top), bottom: Math.round(r.bottom), h: innerHeight, open: document.getElementById('aw-live').open }; })()`);
       if (!(at.open && at.top < at.h && at.bottom > 0)) fails.push(`at work 390×844 zh via #cas: the page does not land on the build table: ${JSON.stringify(at)}`);
+      // A smooth scroll can pass the scene on the way to #cas. Let it mount if so, but a
+      // direct landing can miss it entirely. Only the jump to the checks requires a mount.
+      await until(`!!(${S('plan')})`, 3000);
     }
-    await until(`!!(${S('plan')})`, 3000);
+    // The page already has the checks. Jump there even if the scene hasn't loaded yet.
     await pg.evaluate(`(() => { document.documentElement.style.scrollBehavior = 'auto'; const c = document.querySelector('#aw .aw-cnt').getBoundingClientRect(); scrollTo(0, scrollY + c.top - 120); return true; })()`);
-    const got = await until(`(() => { const r = ${checksShown}; return r.end && r.n === '12' && r.shown === r.rows && r.rows === 12; })()`, 3000);
+    const got = await until(`window.__aw && window.__aw.plan && (() => { const r = ${checksShown}; return r.end && r.n === '12' && r.shown === r.rows && r.rows === 12; })()`, 3000);
     if (!got) fails.push(`at work 390×844 zh via ${how}: the checks above a transcript nobody saw play stay empty: ${JSON.stringify(await pg.evaluate(checksShown))}`);
   }
   // Opened above the fold, then one jump to the checks: the transcript never crossed the screen, and the
@@ -634,7 +658,8 @@ const readingChecks = async (pg, fails) => {
   await go(pg, `${base}?lang=zh`);
   await pg.evaluate(`(() => { const r = document.getElementById('aw-live').getBoundingClientRect(); scrollTo(0, scrollY + r.top - 670); return true; })()`);
   await pg.evaluate(`(document.querySelector('#aw-live > summary').click(), true)`);
-  await until(`!!(${S('plan')})`, 3000); await wait(200);
+  if (!(await until(`!!(${S('plan')})`, 3000))) fails.push('at work 390×844 zh, opened then one jump to the checks: the scene did not mount before the jump');
+  await wait(200);
   await pg.evaluate(`(() => { const r = document.querySelector('#aw .aw-ck').getBoundingClientRect(); scrollTo(0, scrollY + r.top - 75); return true; })()`);
   if (!(await until(`(() => { const r = ${checksShown}; return r.end && r.n === '12' && r.shown === 12; })()`, 2200))) fails.push(`at work 390×844 zh, opened then one jump to the checks: they stay empty: ${JSON.stringify(await pg.evaluate(checksShown))}`);
   // The fix example played from its button while still waiting: it plays, stops waiting, and reads out
@@ -678,10 +703,7 @@ const readingChecks = async (pg, fails) => {
   for (const [w, h] of [[390, 844], [320, 640], [1440, 900]]) {
     await pg.viewport(w, h, w < 900);
     for (const lang of ['en', 'zh']) {
-      await pg.call('Network.setBlockedURLs', { urls: ['*at-work.mjs*'] });
-      await go(pg, `${base}?lang=${lang}`, true);
-      const before = await pg.evaluate(settle2(geom));
-      await pg.call('Network.setBlockedURLs', { urls: [] });
+      const before = await asWritten(pg, `${base}?lang=${lang}`, geom);
       await go(pg, `${base}?lang=${lang}`, true);
       await scrollTo('#aw');
       await until(`!!(${S('plan')})`);
