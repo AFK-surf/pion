@@ -40,27 +40,83 @@ jobs:
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Identify toolchain inputs and equivalent main parent
+        id: toolchain
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Use the same paths for both decisions. Tree entries include names and modes.
+          paths=(
+            bootstrap compiler/src runtime std vendor/qbe
+            scripts/install.sh scripts/bootstrap.sh scripts/stage-std.sh
+            scripts/build-pionc-release.sh scripts/build-runtime.sh scripts/build-prof-rt.sh
+            scripts/build-qbe.sh scripts/package-release.sh scripts/ci-toolchain.py
+            scripts/test-linux.sh scripts/bg-lib.sh scripts/core-test.sh
+            scripts/check-example-size.sh benchmarks/example-size.tsv
+            .github/actions/setup-pion .github/workflows/ci.yml
+            LICENSE THIRD_PARTY_NOTICES.md README.md
+          )
+          digest=$(git ls-tree -r -z --full-tree HEAD -- "${paths[@]}" | sha256sum)
+          echo "key=pion-site-tc-v2-linux-x64-${digest%% *}" >> "$GITHUB_OUTPUT"
+
+          # A PR checks out the merge commit. Skip multi-commit pushes and missing parents.
+          if [[ $GITHUB_EVENT_NAME == pull_request && $GITHUB_BASE_REF == main ]]; then
+            BASE=$PR_BASE
+          elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]]; then
+            BASE=$BEFORE
+          else
+            exit 0
+          fi
+          if [[ $BASE =~ ^[0-9a-f]{40}$ ]] &&
+             [[ $BASE == "$(git rev-parse --verify --quiet HEAD^1)" ]] &&
+             git diff --quiet --no-ext-diff --no-renames "$BASE" HEAD -- "${paths[@]}"; then
+            echo "rev=$BASE" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore cached Linux x86_64 pionc
         id: pionc-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: out-site-tc
-          key: pion-site-tc-linux-x64-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'compiler/src/**/*.pion', 'runtime/**', 'scripts/install.sh', 'scripts/bootstrap.sh', 'scripts/build-qbe.sh', 'scripts/build-runtime.sh', 'vendor/qbe/**') }}
+          key: ${{ steps.toolchain.outputs.key }}
 
-      - name: Build pionc toolchain (cache miss only)
+      - name: Discard any partial cache restore
         if: steps.pionc-cache.outputs.cache-hit != 'true'
-        run: sh scripts/install.sh --prefix "$PWD/out-site-tc"
+        run: rm -rf out-site-tc
 
-      - name: Save cached Linux x86_64 pionc
-        if: steps.pionc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Fetch the main parent's prebuilt toolchain
+        id: prebuilt
+        if: steps.pionc-cache.outputs.cache-hit != 'true' && steps.toolchain.outputs.rev != ''
+        uses: ./.github/actions/setup-pion
         with:
-          path: out-site-tc
-          key: ${{ steps.pionc-cache.outputs.cache-primary-key }}
+          mode: fetch
+          pion-rev: ${{ steps.toolchain.outputs.rev }}
+          platform: linux-x86_64
+          toolchain-dir: ${{ github.workspace }}/out-site-tc
+          add-to-path: 'false'
+          fetch-timeout-s: '10'
+          self-test-timeout-s: '5'
+
+      - name: Build pionc toolchain from source
+        if: steps.pionc-cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.toolchain-hit != 'true'
+        run: sh scripts/install.sh --prefix "$PWD/out-site-tc"
 
       - name: Run site E2E (pure-Pion SSG + wasm32 brand_rt ABI)
         run: sh site/run_e2e.sh "$PWD/out-site-tc/bin/pionc"
+
+      - name: Save cached Linux x86_64 pionc
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pionc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out-site-tc
+          key: ${{ steps.toolchain.outputs.key }}
 
       - name: Check 60s duration target
         if: always()
