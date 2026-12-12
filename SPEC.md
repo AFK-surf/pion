@@ -1946,6 +1946,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 
 ## 5. Agent JSON Protocols
 
+- **Command help**: `pionc <command> --help` (or `-h`) prints the command's usage to stdout and exits 0 without running the command, loading the project or touching its caches.
+  With `--json` before or after the help flag, stdout is `{"ok":true,"usage":"..."}` with the same text.
+  A kind or subcommand goes first, as in `pionc query types -h` and `pionc cache key --help --json`.
+  An unknown command or kind is an error.
+  Option values, search terms after `search --` and program arguments after a `run` input, evaluation or `--` retain their meaning.
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
 - **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
   their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` header lines), so they are never accepted as user source.
