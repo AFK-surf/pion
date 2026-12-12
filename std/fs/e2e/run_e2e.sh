@@ -41,6 +41,20 @@ case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;;
 esac
 
+# Native allocation profiling is supported on Linux and macOS.
+if [ "$IS_WIN" = 0 ]; then
+  env -u PION_RT_LIB "$PIONC" bench --filter read_line --profile=alloc --sample-rate 1 --iters 1 --samples 1 --json \
+    "$ROOT_DIR/std/fs/e2e/app" > "$TMP_DIR/lines.json"
+  python3 - "$TMP_DIR/lines.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)["managed"]
+# File + Ok, LineReader + Bytes, EOF Ok and close Ok. Each text line
+# adds only its String, Line::Text and Ok (no intermediate BytesView).
+assert m["alloc_count"] == 6 + 4 * 3 and m["inuse_count"] == 0, m
+PYTHON
+fi
+
 W="$TMP_DIR/w"
 mkdir "$W"
 FIXTURE=$("$APP" mkfixture "$W" | tr -d '\r')

@@ -2225,8 +2225,8 @@ fn pir_try_emit_const_array_lit(
 }
 
 ///|
-/// Lowers `while p < bound && s.code_unit_at(p) != BYTE { p = p + 1 }` on
-/// Native targets to a range-checked `call $memchr` fast path (`@scan_fast`)
+/// Lowers `while p < bound && b[p] != BYTE { p = p + 1 }` on Bytes/ImmBytes
+/// and the equivalent String.code_unit_at loop to a native `$memchr` fast path
 /// with exact scalar fallback (`@scan_scalar`) for out-of-range `p`/`bound`.
 fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
   let g = pe.g
@@ -2237,7 +2237,7 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
     Some(_) => return false
     None => ()
   }
-  let (iv, bound, str_var, needle, cond_v) = match body.stmts[0] {
+  let (iv, bound, source, needle, cond_v) = match body.stmts[0] {
     LSIf(
       LBin("<", LVar(i, TInt), LVar(n, TInt), _),
       tb,
@@ -2256,24 +2256,18 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
         return false
       }
       let (cv, sv) = match tb.stmts[0] {
-        LSCall(
-          c,
-          TInt,
-          CBuiltin("Pion.String.code_unit_at"),
-          args,
-          _,
-          false,
-          _,
-        ) if c.length() > 0 && args.length() == 2 =>
-          match (args[0], args[1]) {
-            (AVal(LVar(s, TString)), AVal(LVar(j, TInt))) if j == i => (c, s)
+        LSCall(c, _, CBuiltin(name), args, _, false, _) if c.length() > 0 && args.length() == 2 =>
+          match (name, args[0], args[1]) {
+            ("Pion.String.code_unit_at", AVal(LVar(s, TString)), AVal(LVar(j, TInt))) if j == i => (c, LVar(s, TString))
+            ("Pion.Bytes.get", AVal(LVar(s, TBytes)), AVal(LVar(j, TInt))) if j == i => (c, LVar(s, TBytes))
+            ("Pion.ImmBytes.get", AVal(LVar(s, TImmBytes)), AVal(LVar(j, TInt))) if j == i => (c, LVar(s, TImmBytes))
             _ => return false
           }
         _ => return false
       }
       let byte_opt : Option[Int] = match tb.tail {
-        Some(LBin("!=", LVar(c2, TInt), rhs, _)) if c2 == cv => pir_eval_const_i32(g, rhs)
-        Some(LBin("!=", lhs, LVar(c2, TInt), _)) if c2 == cv => pir_eval_const_i32(g, lhs)
+        Some(LBin("!=", LVar(c2, _), rhs, _)) if c2 == cv => pir_eval_const_i32(g, rhs)
+        Some(LBin("!=", lhs, LVar(c2, _), _)) if c2 == cv => pir_eval_const_i32(g, lhs)
         _ => None
       }
       match byte_opt {
@@ -2316,8 +2310,7 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
   let stop_temps : Array[(String, Ty)] = []
   let stop_v = pir_emit_expr_borrowed(pe, LVar(bound, TInt), stop_temps)
   let stop = qbe_coerce_val(g, stop_v, TInt)
-  let obj_v = pir_emit_expr_borrowed(pe, LVar(str_var, TString), stop_temps)
-  let obj = obj_v.reg
+  let obj = pir_emit_expr_borrowed(pe, source, stop_temps).reg
   let active = qbe_tmp(g)
   let range = qbe_lbl(g, "scan_range")
   let slow = qbe_lbl(g, "scan_scalar")
@@ -2328,24 +2321,26 @@ fn pir_try_emit_byte_scan_loop(pe : PirEmit, body : LBlock) -> Bool {
   qbe_emit5(g, active, " =w csltw ", first, ", ", stop)
   qbe_emit_term_jnz(g, active, range, done)
   qbe_emit_lbl(g, range)
-  let len = qbe_tmp(g)
+  let len = qbe_load_heap_slot(g, obj, TInt64)
   let lo = qbe_as_l(g, qval(first, TInt))
   let hi = qbe_as_l(g, qval(stop, TInt))
   let nonneg = qbe_tmp(g)
   let fits = qbe_tmp(g)
   let valid = qbe_tmp(g)
-  qbe_emit3(g, len, " =l loadl ", obj)
   qbe_emit3(g, nonneg, " =w csgew ", first + ", 0")
   qbe_emit5(g, fits, " =w culel ", hi, ", ", len)
   qbe_emit5(g, valid, " =w and ", nonneg, ", ", fits)
   qbe_emit_term_jnz(g, valid, fast, slow)
   qbe_emit_lbl(g, fast)
-  let dp = qbe_tmp(g)
+  let dp = if l_expr_ty(source) is TString {
+    pir_off_ptr(g, obj, 8)
+  } else {
+    qbe_load_heap_slot(g, pir_off_ptr(g, obj, 16), TPtr)
+  }
   let begin = qbe_tmp(g)
   let span = qbe_tmp(g)
   let found = qbe_tmp(g)
   let present = qbe_tmp(g)
-  qbe_emit3(g, dp, " =l add ", obj + ", 8")
   qbe_emit5(g, begin, " =l add ", dp, ", ", lo)
   qbe_emit5(g, span, " =l sub ", hi, ", ", lo)
   pir_emit7(
