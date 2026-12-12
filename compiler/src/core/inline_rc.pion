@@ -116,37 +116,12 @@ fn irc_trim_slice(s : String, lo : Int, hi : Int) -> String {
 
 ///|
 fn irc_starts_with(s : String, pre : String) -> Bool {
-  let sl = s.length()
-  let pl = pre.length()
-  if sl < pl {
-    return false
-  }
-  let mut i = 0
-  while i < pl {
-    if s.code_unit_at(i) != pre.code_unit_at(i) {
-      return false
-    }
-    i = i + 1
-  }
-  true
+  s.starts_with(pre)
 }
 
 ///|
 fn irc_ends_with(s : String, suf : String) -> Bool {
-  let sl = s.length()
-  let sufl = suf.length()
-  if sl < sufl {
-    return false
-  }
-  let off = sl - sufl
-  let mut i = 0
-  while i < sufl {
-    if s.code_unit_at(off + i) != suf.code_unit_at(i) {
-      return false
-    }
-    i = i + 1
-  }
-  true
+  s.ends_with(suf)
 }
 
 ///|
@@ -1105,9 +1080,14 @@ fn irc_whitelist_def_lhs_ex(
 /// Parse a standalone `call $pion_rc_inc(l <arg>)` or `call $pion_rc_dec(l <arg>)`.
 /// Returns `1` for inc, `2` for dec, `0` otherwise.
 fn irc_match_rc_call(t : String) -> Int {
-  if irc_starts_with(t, "call $pion_rc_inc(l ") && irc_ends_with(t, ")") {
+  let n = t.length()
+  if n < 21 || t.code_unit_at(n - 1) != 41 {
+    return 0
+  }
+  let c = t.code_unit_at(14)
+  if c == 105 && t.starts_with("call $pion_rc_inc(l ") {
     1
-  } else if irc_starts_with(t, "call $pion_rc_dec(l ") && irc_ends_with(t, ")") {
+  } else if c == 100 && t.starts_with("call $pion_rc_dec(l ") {
     2
   } else {
     0
@@ -1345,6 +1325,33 @@ fn irc_split_stripped_lines_range(
 }
 
 ///|
+/// The outer lexer has already found each newline. A start is the
+/// previous end plus one, including for empty and CRLF lines.
+fn irc_body_spans_from_ends(
+  s : String,
+  start : Int,
+  ends : Array[Int],
+  may_have_hash : Bool,
+) -> (Array[Int], Array[String]) {
+  let starts : Array[Int] = Array::with_capacity(ends.length())
+  let code : Array[String] = Array::with_capacity(ends.length())
+  let mut cur = start
+  let mut i = 0
+  while i < ends.length() {
+    let end = ends[i]
+    starts.push(cur)
+    if may_have_hash {
+      code.push(irc_strip_comment_range(s, cur, end))
+    } else {
+      code.push(irc_trim_slice(s, cur, end))
+    }
+    cur = end + 1
+    i = i + 1
+  }
+  (starts, code)
+}
+
+///|
 fn irc_split_body_spans_and_code_cap(
   s : String,
   start : Int,
@@ -1356,49 +1363,19 @@ fn irc_split_body_spans_and_code_cap(
     return ([], [], [])
   }
   let est = if cap_hint > 0 { cap_hint } else { (end - start) / 28 + 8 }
-  let raw_starts : Array[Int] = Array::with_capacity(est)
-  let raw_ends : Array[Int] = Array::with_capacity(est)
-  let code : Array[String] = Array::with_capacity(est)
-  let mut cur = start
+  let ends : Array[Int] = Array::with_capacity(est)
   let mut i = start
-  while i <= end {
-    let is_end = i == end
-    if is_end || s.code_unit_at(i) == 10 {
-      if is_end && cur >= end {
-        break
-      }
-      raw_starts.push(cur)
-      raw_ends.push(i)
-      if may_have_hash {
-        code.push(irc_strip_comment_range(s, cur, i))
-      } else {
-        let mut ts = cur
-        while ts < i {
-          let c = s.code_unit_at(ts)
-          if c != 32 && c != 9 && c != 13 {
-            break
-          }
-          ts = ts + 1
-        }
-        let mut te = i
-        while te > ts {
-          let c = s.code_unit_at(te - 1)
-          if c != 32 && c != 9 && c != 13 {
-            break
-          }
-          te = te - 1
-        }
-        if te <= ts {
-          code.push("")
-        } else {
-          code.push(s.slice(ts, te))
-        }
-      }
-      cur = i + 1
+  while i < end {
+    if s.code_unit_at(i) == 10 {
+      ends.push(i)
     }
     i = i + 1
   }
-  (raw_starts, raw_ends, code)
+  if s.code_unit_at(end - 1) != 10 {
+    ends.push(end)
+  }
+  let (starts, code) = irc_body_spans_from_ends(s, start, ends, may_have_hash)
+  (starts, ends, code)
 }
 
 ///|
@@ -3998,17 +3975,21 @@ fn irc_is_valid_qbe_tmp_slice(s : String, start : Int, end : Int) -> Bool {
 }
 
 ///|
+fn irc_store_prefix(t : String) -> Bool {
+  if t.length() < 7 || t.code_unit_at(6) != 32 || !t.starts_with("store") {
+    return false
+  }
+  let w = t.code_unit_at(5)
+  w == 108 || w == 119 || w == 100 || w == 115 || w == 104 || w == 98
+}
+
+///|
 /// Conservative zero-allocation subset of `irc_parse_storel(t)` (when `!all_widths`)
 /// or `irc_parse_store_private(t)` (when `all_widths`) for canonical QBE temp
 /// addresses (`%[0-9A-Za-z_.$]+`). Returns the comma index if valid, or `-1`.
 fn irc_store_comma_if_valid(t : String, all_widths : Bool) -> Int {
   let ok_prefix = if all_widths {
-    irc_starts_with(t, "storel ") ||
-    irc_starts_with(t, "storew ") ||
-    irc_starts_with(t, "stored ") ||
-    irc_starts_with(t, "stores ") ||
-    irc_starts_with(t, "storeh ") ||
-    irc_starts_with(t, "storeb ")
+    irc_store_prefix(t)
   } else {
     irc_starts_with(t, "storel ")
   }
@@ -5161,19 +5142,10 @@ fn irc_slot_is_usable(
 
 ///|
 fn irc_parse_store_private(t : String) -> Option[(String, String)] {
-  let prefix_len = if irc_starts_with(t, "storel ") ||
-    irc_starts_with(t, "storew ") ||
-    irc_starts_with(t, "stored ") ||
-    irc_starts_with(t, "stores ") ||
-    irc_starts_with(t, "storeh ") ||
-    irc_starts_with(t, "storeb ") {
-    7
-  } else {
-    0
-  }
-  if prefix_len == 0 {
+  if !irc_store_prefix(t) {
     return None
   }
+  let prefix_len = 7
   let comma = irc_find_char_unquoted(t, prefix_len, 44)
   if comma < 0 {
     return None
@@ -5221,24 +5193,14 @@ fn irc_small_set_add(first : String, extra : Array[String], s : String) -> Strin
 }
 
 ///|
-fn irc_cancel_xblock_rc_dels(
-  code : Array[String],
-  disable_mask : Int,
-  safe_info : IrcSafeInfo,
-  cfg : IrcCfg,
-) -> Array[Bool] {
-  let n = code.length()
-  if (disable_mask & 128) != 0 || n == 0 || cfg.disable_cfg {
-    return []
-  }
+fn irc_has_xblock_candidate(code : Array[String], cfg : IrcCfg) -> Bool {
   let nblk = cfg.blk_starts.length()
-  if nblk < 2 {
-    return []
+  if cfg.disable_cfg || nblk < 2 {
+    return false
   }
   // Quick zero-alloc precheck: skip all slot maps and BFS arrays if no jmp/jnz block has rc_inc.
-  let mut has_cand_inc = false
   let mut cbi = nblk - 1
-  while cbi >= 0 && !has_cand_inc {
+  while cbi >= 0 {
     if cfg.term_kind[cbi] == 1 || cfg.term_kind[cbi] == 2 {
       let cbs = cfg.blk_starts[cbi]
       let cti = cfg.term_idx[cbi]
@@ -5246,17 +5208,38 @@ fn irc_cancel_xblock_rc_dels(
       while ci >= cbs {
         let ct = code[ci]
         if ct.length() > 0 && ct.code_unit_at(0) == 99 && irc_match_rc_call(ct) == 1 {
-          has_cand_inc = true
-          break
+          return true
         }
         ci = ci - 1
       }
     }
     cbi = cbi - 1
   }
-  if !has_cand_inc {
+  false
+}
+
+///|
+fn irc_cancel_xblock_rc_dels(
+  code : Array[String],
+  disable_mask : Int,
+  safe_info : IrcSafeInfo,
+  cfg : IrcCfg,
+) -> Array[Bool] {
+  if (disable_mask & 128) != 0 || code.length() == 0 || !irc_has_xblock_candidate(code, cfg) {
     return []
   }
+  irc_cancel_xblock_candidates(code, disable_mask, safe_info, cfg)
+}
+
+///|
+fn irc_cancel_xblock_candidates(
+  code : Array[String],
+  disable_mask : Int,
+  safe_info : IrcSafeInfo,
+  cfg : IrcCfg,
+) -> Array[Bool] {
+  let n = code.length()
+  let nblk = cfg.blk_starts.length()
   let allow_safe_load = (disable_mask & 4) == 0
   let allow_trap_pen = (disable_mask & 8) == 0
   let safe_load_addrs = safe_info.safe_addrs
@@ -6267,7 +6250,7 @@ fn irc_cleanup_fn_body_spans(
           cur_cfg = irc_build_cfg_code(cur_code)
           has_cfg = true
         }
-        if !cur_cfg.disable_cfg && cur_cfg.blk_starts.length() >= 2 {
+        if irc_has_xblock_candidate(cur_code, cur_cfg) {
           if !has_safe {
             if allow_safe_load {
               cur_safe = irc_collect_safe_load_info_code(fn_hdr, cur_code)
@@ -6282,7 +6265,7 @@ fn irc_cleanup_fn_body_spans(
             }
             has_safe = true
           }
-          let del_x = irc_cancel_xblock_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
+          let del_x = irc_cancel_xblock_candidates(cur_code, disable_mask, cur_safe, cur_cfg)
           if del_x.length() > 0 {
             let tv = irc_tv_check_pair_dels(cur_code, del_x, disable_mask, cur_safe, cur_cfg)
             if metrics.length() >= irc_tv_metrics_len {
@@ -7442,21 +7425,38 @@ fn irc_expand_fn_body_mask_code(
 }
 
 ///|
-struct IrcModFn {
-  line_start : Int
-  body_end : Int
-  close_end : Int
-  fn_end : Int
+let IRC_MAX_HOT_CALLEE_INSTS : Int = 48
+
+///|
+struct IrcExpansion {
   fn_hdr : String
   fn_name : String
-  raw_starts : Array[Int]
-  raw_ends : Array[Int]
   code : Array[String]
   cfg : IrcCfg
   loop_info : IrcLoopInfo
   eff_insts : Int
-  rc_count : Int
-  is_self_rec : Bool
+  hot_self : Bool
+}
+
+///|
+struct IrcModFn {
+  body_start : Int
+  body_end : Int
+  raw_starts : Array[Int]
+  raw_ends : Array[Int]
+  expansion : Option[IrcExpansion]
+}
+
+///|
+fn irc_any_loop(info : IrcLoopInfo) -> Bool {
+  let mut i = 0
+  while i < info.in_loop.length() {
+    if info.in_loop[i] {
+      return true
+    }
+    i = i + 1
+  }
+  false
 }
 
 ///|
@@ -7553,6 +7553,7 @@ fn irc_process_ssa_metrics(
   let mut brace_depth = 0
 
   if !do_inline {
+    let body_ends : Array[Int] = []
     while pos < n {
       let line_start = pos
       let was_top = !in_quote && brace_depth == 0
@@ -7606,7 +7607,7 @@ fn irc_process_ssa_metrics(
         let mut fn_end = n
         let mut body_has_hash = false
         let mut body_has_rc = false
-        let mut body_lines = 0
+        body_ends.clear()
         let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
         while cur < n {
           let ls = cur
@@ -7640,7 +7641,7 @@ fn irc_process_ssa_metrics(
             fn_end = np
             break
           }
-          body_lines = body_lines + 1
+          body_ends.push(le)
           if line_has_rc {
             body_has_rc = true
           }
@@ -7690,19 +7691,9 @@ fn irc_process_ssa_metrics(
           pos = fn_end
           continue
         }
-        if line_start > raw_start {
-          out.write_substring(ssa, raw_start, line_start)
-        }
         let fn_hdr = irc_slice(ssa, line_start, line_end)
-        out.write_string(fn_hdr)
-        out.write_char('\n')
-        let (body_starts, body_ends, body_code) = irc_split_body_spans_and_code_cap(
-          ssa,
-          body_start,
-          body_end,
-          body_has_hash,
-          body_lines,
-        )
+        let body_lines = body_ends.length()
+        let (body_starts, body_code) = irc_body_spans_from_ends(ssa, body_start, body_ends, body_has_hash)
         if track_metrics {
           metrics[1] = metrics[1] + body_code.length().to_int64()
         }
@@ -7716,6 +7707,11 @@ fn irc_process_ssa_metrics(
           disable_mask,
           metrics,
         )
+        if cleaned.raw_starts.length() == body_lines {
+          pos = fn_end
+          continue
+        }
+        out.write_substring(ssa, raw_start, body_start)
         irc_emit_spans(ssa, cleaned.raw_starts, cleaned.raw_ends, out)
         if body_end < n {
           out.write_substring(ssa, body_end, close_end)
@@ -7756,6 +7752,66 @@ fn irc_process_ssa_metrics(
     }
   }
   out.to_string()
+}
+
+///|
+/// With no comments, count exactly the nonempty nonlabel instructions.
+/// Every explicit CFG edge names an @label. A bit per hash of the labels
+/// already seen proves all targets are forward. Collisions, quotes and
+/// ambiguous labels fall back to the full CFG, as do real back edges.
+fn irc_forward_inst_count(s : String, start : Int, ends : Array[Int]) -> Int {
+  let mut seen = 0
+  let mut count = 0
+  let mut lo = start
+  let mut line = 0
+  while line < ends.length() {
+    let end = ends[line]
+    let mut i = lo
+    while i < end && irc_is_ws(s.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i < end {
+      let first = i
+      let label = s.code_unit_at(i) == 64
+      if !label {
+        count = count + 1
+      }
+      while i < end {
+        let c = s.code_unit_at(i)
+        if c == 34 || c == 35 {
+          return -1
+        }
+        if c != 64 {
+          i = i + 1
+          continue
+        }
+        let at = i
+        i = i + 1
+        while i < end && irc_is_label_char(s.code_unit_at(i)) {
+          i = i + 1
+        }
+        if i == at + 1 {
+          return -1
+        }
+        let bit = 1 << (irc_label_hash_range(s, at, i) & 31)
+        if (seen & bit) != 0 {
+          return -1
+        }
+        if at == first {
+          seen = seen | bit
+          while i < end && irc_is_ws(s.code_unit_at(i)) {
+            i = i + 1
+          }
+          if i != end {
+            return -1
+          }
+        }
+      }
+    }
+    lo = end + 1
+    line = line + 1
+  }
+  count
 }
 
 ///|
@@ -7812,6 +7868,7 @@ fn irc_release_pass1(
   let mut escaped = false
   let mut brace_depth = 0
   let mut last_cut = lo
+  let mut body_ends : Array[Int] = []
   while pos < hi {
     if cut_stride > 0 && !in_quote && !escaped && brace_depth == 0 && pos - last_cut >= cut_stride {
       st.cuts.push(pos)
@@ -7865,11 +7922,10 @@ fn irc_release_pass1(
       let body_start = next_pos
       let mut cur = body_start
       let mut body_end = n
-      let mut close_end = n
       let mut fn_end = n
       let mut body_has_hash = false
       let mut body_has_rc = false
-      let mut body_lines = 0
+      body_ends.clear()
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
       while cur < n {
         let ls = cur
@@ -7899,11 +7955,12 @@ fn irc_release_pass1(
         if !in_quote && !plain && brace_depth == 1 && irc_is_close_brace_range(ssa, ls, le) {
           brace_depth = 0
           body_end = ls
-          close_end = le
           fn_end = np
           break
         }
-        body_lines = body_lines + 1
+        if cut_stride == 0 {
+          body_ends.push(le)
+        }
         if line_has_rc {
           body_has_rc = true
         }
@@ -7954,6 +8011,7 @@ fn irc_release_pass1(
         pos = fn_end
         continue
       }
+      let body_lines = body_ends.length()
       let has_rc = body_has_rc
       if !has_rc &&
         (!irc_range_has_call(ssa, body_start, body_end) ||
@@ -7964,13 +8022,19 @@ fn irc_release_pass1(
       let fn_hdr = irc_slice(ssa, line_start, line_end)
       let fn_name = irc_extract_fn_name(fn_hdr)
       if !has_rc {
-        let body_code = irc_split_stripped_lines_range_cap(
-          ssa,
-          body_start,
-          body_end,
-          body_has_hash,
-          body_lines,
-        )
+        let count = if body_has_hash { -1 } else { irc_forward_inst_count(ssa, body_start, body_ends) }
+        if count >= 0 {
+          if track_metrics {
+            metrics[1] = metrics[1] + body_lines.to_int64()
+          }
+          if fn_name.length() > 0 {
+            st.eff_names.push(fn_name)
+            st.eff_vals.push(count)
+          }
+          pos = fn_end
+          continue
+        }
+        let (_, body_code) = irc_body_spans_from_ends(ssa, body_start, body_ends, body_has_hash)
         if track_metrics {
           metrics[1] = metrics[1] + body_code.length().to_int64()
         }
@@ -7990,13 +8054,7 @@ fn irc_release_pass1(
         pos = fn_end
         continue
       }
-      let (body_starts, body_ends, body_code) = irc_split_body_spans_and_code_cap(
-        ssa,
-        body_start,
-        body_end,
-        body_has_hash,
-        body_lines,
-      )
+      let (body_starts, body_code) = irc_body_spans_from_ends(ssa, body_start, body_ends, body_has_hash)
       if track_metrics {
         metrics[1] = metrics[1] + body_code.length().to_int64()
       }
@@ -8030,22 +8088,37 @@ fn irc_release_pass1(
         st.eff_names.push(fn_name)
         st.eff_vals.push(eff_insts)
       }
+      // Pass 2 can select only a compact hot callee, bounded recursion,
+      // or a loop site. Keep just the spans when cleanup alone changed text.
+      let hot_self = is_self_rec && eff_insts <= 128 && rc_count <= 8
+      let can_expand = rc_count > 0 && !cfg.disable_cfg &&
+        (eff_insts <= IRC_MAX_HOT_CALLEE_INSTS || hot_self || irc_any_loop(loop_info))
+      if !can_expand && clean.raw_starts.length() == body_lines {
+        pos = fn_end
+        continue
+      }
+      let expansion : Option[IrcExpansion] = if can_expand {
+        Some(IrcExpansion::{
+          fn_hdr: fn_hdr,
+          fn_name: fn_name,
+          code: cleaned_code,
+          cfg: cfg,
+          loop_info: loop_info,
+          eff_insts: eff_insts,
+          hot_self: hot_self,
+        })
+      } else {
+        None
+      }
       mod_fns.push(IrcModFn::{
-        line_start: line_start,
+        body_start: body_start,
         body_end: body_end,
-        close_end: close_end,
-        fn_end: fn_end,
-        fn_hdr: fn_hdr,
-        fn_name: fn_name,
         raw_starts: clean.raw_starts,
         raw_ends: clean.raw_ends,
-        code: cleaned_code,
-        cfg: cfg,
-        loop_info: loop_info,
-        eff_insts: eff_insts,
-        rc_count: rc_count,
-        is_self_rec: is_self_rec,
+        expansion: expansion,
       })
+      // This function owns its compacted ends until pass 2.
+      body_ends = []
       pos = fn_end
     } else {
       pos = next_pos
@@ -8069,7 +8142,6 @@ pub fn irc_hot_callee_names(
     fn_eff_insts.set(eff_names[ei], eff_vals[ei])
     ei = ei + 1
   }
-  let max_hot_callee_insts = 48
   let hot_callees : Map[String, Bool] = Map::new()
   let names : Array[String] = []
   let mut li = 0
@@ -8078,7 +8150,7 @@ pub fn irc_hot_callee_names(
     if !hot_callees.contains(tgt) {
       match fn_eff_insts.get(tgt) {
         Some(insts) =>
-          if insts <= max_hot_callee_insts {
+          if insts <= IRC_MAX_HOT_CALLEE_INSTS {
             hot_callees.set(tgt, true)
             names.push(tgt)
           }
@@ -8153,40 +8225,31 @@ fn irc_emit_mod_fns(
   init_raw_start : Int,
   out : StringBuilder,
 ) -> Int {
-  let n = ssa.length()
   let mut raw_start = init_raw_start
   let mut mi = 0
   while mi < mod_fns.length() {
     let mf = mod_fns[mi]
-    if mf.line_start > raw_start {
-      out.write_substring(ssa, raw_start, mf.line_start)
-    }
-    out.write_string(mf.fn_hdr)
-    out.write_char('\n')
-    if mf.rc_count == 0 || mf.cfg.disable_cfg {
-      irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
-    } else {
-      let is_hot = (mf.fn_name.length() > 0 && hot_callees.contains(mf.fn_name)) ||
-        (mf.is_self_rec && mf.eff_insts <= 128 && mf.rc_count <= 8)
-      let (expand_mask, sel_count) = irc_build_expand_mask_code(
-        mf.code,
-        mf.cfg,
-        mf.loop_info,
-        is_hot,
-        mf.eff_insts,
-        large_fn_site_cap,
-      )
-      if sel_count > 0 && irc_within_inline_budget_mask_code(mf.fn_hdr, mf.code, expand_mask) {
-        irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, mf.code, expand_mask, out)
-      } else {
-        irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
+    out.write_substring(ssa, raw_start, mf.body_start)
+    match mf.expansion {
+      None => irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
+      Some(ex) => {
+        let is_hot = ex.hot_self || (ex.fn_name.length() > 0 && hot_callees.contains(ex.fn_name))
+        let (expand_mask, sel_count) = irc_build_expand_mask_code(
+          ex.code,
+          ex.cfg,
+          ex.loop_info,
+          is_hot,
+          ex.eff_insts,
+          large_fn_site_cap,
+        )
+        if sel_count > 0 && irc_within_inline_budget_mask_code(ex.fn_hdr, ex.code, expand_mask) {
+          irc_expand_fn_body_mask_spans(ssa, mf.raw_starts, mf.raw_ends, ex.code, expand_mask, out)
+        } else {
+          irc_emit_spans(ssa, mf.raw_starts, mf.raw_ends, out)
+        }
       }
     }
-    if mf.body_end < n {
-      out.write_substring(ssa, mf.body_end, mf.close_end)
-      out.write_char('\n')
-    }
-    raw_start = mf.fn_end
+    raw_start = mf.body_end
     mi = mi + 1
   }
   raw_start

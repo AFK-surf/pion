@@ -479,9 +479,9 @@ test "sd_bucket_key_whitespace_and_linkage_prefilter" {
   let b1 = "@start\n    %r =l add %a, %b\n    ret %r\n"
   let b2 = "@start   \n    %r =l add %a, %b  \t\n    ret %r   \n"
   let b3 = "@start # entry\n    %r =l add %a, %b # sum\n    ret %r # out\n"
-  let k1 = sd_bucket_key("l", ["l", "l"], b1, false)
-  let k2 = sd_bucket_key("l", ["l", "l"], b2, false)
-  let k3 = sd_bucket_key("l", ["l", "l"], b3, true)
+  let k1 = sd_bucket_key("l", ["l", "l"], b1, 0, b1.length(), false)
+  let k2 = sd_bucket_key("l", ["l", "l"], b2, 0, b2.length(), false)
+  let k3 = sd_bucket_key("l", ["l", "l"], b3, 0, b3.length(), true)
   assert_true(k1 == k2, "bucket key invariant under trailing whitespace")
   assert_true(k1 == k3, "bucket key invariant under stripped comments")
 
@@ -490,4 +490,35 @@ test "sd_bucket_key_whitespace_and_linkage_prefilter" {
   assert_true(!sd_is_standalone_linkage_line("  # export", 0, 10), "comment is not linkage")
   assert_true(sd_is_standalone_linkage_line("  export  ", 0, 10), "standalone export is linkage")
   assert_true(!sd_is_standalone_linkage_line("export function w $f() {", 0, 24), "inline export function is not standalone linkage")
+}
+
+///|
+test "ssa_dedup: range boundaries preserve raw bytes and rewritten export" {
+  let raw = "# dbgfile\r\ndata $s = { b \"$b\" }\r\n"
+  let first = "function w $a() {\r\n@a\r\n  ret 7\r\n}\r\n"
+  let second = "function w $b() {\n@b\n  ret 7\n}\n"
+  let caller = "export function w $use() {\n@entry\n  %x =w call $b()\n  ret %x\n}"
+  let metrics = [0L]
+  let input = raw + first + second + caller
+  let output = dedup_pion_native_ssa_metrics(input, metrics)
+  assert_eq(output, raw + first + caller.replace("$b()", "$a()"))
+  assert_eq(metrics[0], 7L)
+  let body = "vaarg\n# dbgfile\n\"dbgloc\"\nvaargx\nvastart"
+  assert_true(!sd_body_range_has_forbidden_op(body, 6, body.length() - 7), "ignore adjacent tokens")
+  assert_true(sd_body_range_has_forbidden_op(body, 6, body.length()), "include final token")
+}
+
+///|
+test "ssa_dedup: forbidden tokens protect only their own functions" {
+  let ops = ["vaarg", "vastart", "dbgloc", "dbgfile"]
+  let mut i = 0
+  while i < ops.length() {
+    let body = "() {\n@start\n  " + ops[i] + " 1\n  ret\n}\n"
+    let fns = "function $first" + body + "function $second" + body
+    assert_eq(dedup_native_ssa(fns), fns)
+    let harmless = "() {\n@start\n  # " + ops[i] + " 1\n  ret\n}\n"
+    let keep = "function $keep" + harmless
+    assert_eq(dedup_native_ssa(fns + keep + "function $drop" + harmless), fns + keep)
+    i = i + 1
+  }
 }

@@ -8,17 +8,15 @@
 ///| removed. Pure Pion, deterministic across hosts, Stage-0 bootstrap safe.
 
 struct SdFunc {
-  seg_idx : Int
   name : String
   ret_abi : String
   param_tys : Array[String]
   param_names : Array[String]
-  hdr_line : String
-  mut body : String
+  body_start : Int
+  body_end : Int
+  mut body_override : String
   body_has_qh : Bool
-  mut has_dollar : Bool
-  close_line : String
-  is_export : Bool
+  has_dollar : Bool
   mut eligible_drop : Bool
   mut eligible_target : Bool
   bkey : Int64
@@ -30,7 +28,8 @@ struct SdFunc {
 struct SdSeg {
   is_fn : Bool
   fn_idx : Int
-  raw : String
+  start : Int
+  end : Int
 }
 
 ///|
@@ -341,12 +340,8 @@ fn sd_line_is_blank_or_comment(s : String, line_start : Int, line_end : Int) -> 
 }
 
 ///|
-fn sd_body_has_forbidden_op(body : String) -> Bool {
-  if !body.contains("vastart") && !body.contains("vaarg") && !body.contains("dbg") {
-    return false
-  }
-  let n = body.length()
-  let mut pos = 0
+fn sd_body_range_has_forbidden_op(body : String, lo : Int, n : Int) -> Bool {
+  let mut pos = lo
   while pos < n {
     let mut eol = pos
     let mut has_qh = false
@@ -385,11 +380,11 @@ fn sd_body_has_forbidden_op(body : String) -> Bool {
           i = i + 1
         }
         let tlen = i - s0
-        if tlen == 5 || tlen == 6 || tlen == 7 {
-          let tok = sd_slice(body, s0, i)
-          if tok == "vastart" || tok == "vaarg" || tok == "dbgloc" || tok == "dbgfile" {
-            return true
-          }
+        if (tlen == 5 && irc_slice_starts_with(body, s0, i, "vaarg")) ||
+          (tlen == 6 && irc_slice_starts_with(body, s0, i, "dbgloc")) ||
+          (tlen == 7 &&
+            (irc_slice_starts_with(body, s0, i, "vastart") || irc_slice_starts_with(body, s0, i, "dbgfile"))) {
+          return true
         }
       } else {
         i = i + 1
@@ -403,11 +398,13 @@ fn sd_body_has_forbidden_op(body : String) -> Bool {
 ///|
 fn sd_parse_fn_header(
   hdr_line : String,
+  lo : Int,
+  hi : Int,
 ) -> (Bool, Bool, String, String, Array[String], Array[String]) {
   let empty_tys : Array[String] = []
   let empty_names : Array[String] = []
-  let cend = sd_strip_comment_end(hdr_line, 0, hdr_line.length())
-  let mut s = 0
+  let cend = sd_strip_comment_end(hdr_line, lo, hi)
+  let mut s = lo
   while s < cend && irc_is_ws(hdr_line.code_unit_at(s)) {
     s = s + 1
   }
@@ -541,6 +538,8 @@ fn sd_bucket_key(
   ret_abi : String,
   param_tys : Array[String],
   body : String,
+  lo : Int,
+  n : Int,
   body_has_qh : Bool,
 ) -> Int64 {
   let mut h : Int64 = SD_FNV_OFFSET
@@ -551,8 +550,7 @@ fn sd_bucket_key(
     h = sd_fnv_mix_str(h, param_tys[pi])
     pi = pi + 1
   }
-  let n = body.length()
-  let mut pos = 0
+  let mut pos = lo
   let mut blk_cnt = 0
   let mut inst_cnt = 0
   while pos < n {
@@ -666,7 +664,12 @@ fn sd_sb_write_uint(sb : StringBuilder, v : Int) -> Unit {
 }
 
 ///|
-fn sd_fingerprint(f : SdFunc) -> String {
+fn sd_current_body(ssa : String, f : SdFunc) -> String {
+  if f.body_override.length() > 0 { f.body_override } else { sd_slice(ssa, f.body_start, f.body_end) }
+}
+
+///|
+fn sd_fingerprint(ssa : String, f : SdFunc) -> String {
   if !f.dirty && f.cached_fp.length() > 0 {
     return f.cached_fp
   }
@@ -687,7 +690,7 @@ fn sd_fingerprint(f : SdFunc) -> String {
   }
   sb.write_string(")\n")
 
-  let body = f.body
+  let body = sd_current_body(ssa, f)
   let body_has_qh = f.body_has_qh
   let n = body.length()
 
@@ -1077,6 +1080,8 @@ fn sd_record_sym_use(
 /// Returns `true` if the module must bail out conservatively.
 fn sd_scan_unsafe_addrs(
   text : String,
+  lo : Int,
+  n : Int,
   is_raw_seg : Bool,
   allow_pion_internal_addrs : Bool,
   fn_names : Map[String, Int],
@@ -1085,8 +1090,7 @@ fn sd_scan_unsafe_addrs(
   cur_idx : Int,
   refs : Map[String, Array[Int]],
 ) -> Bool {
-  let n = text.length()
-  let mut pos = 0
+  let mut pos = lo
   let mut in_quote = false
   let mut escaped = false
   let mut brace_depth = 0
@@ -1345,6 +1349,8 @@ fn sd_scan_unsafe_addrs(
 /// alloc destination on demand only when a defined module symbol hits `fn_bloom`.
 fn sd_scan_unsafe_addrs_plain_fn(
   text : String,
+  lo : Int,
+  n : Int,
   allow_pion_internal_addrs : Bool,
   fn_names : Map[String, Int],
   fn_bloom : Array[Int],
@@ -1352,8 +1358,7 @@ fn sd_scan_unsafe_addrs_plain_fn(
   cur_idx : Int,
   refs : Map[String, Array[Int]],
 ) -> Bool {
-  let n = text.length()
-  let mut p = 0
+  let mut p = lo
   while p < n {
     while p < n && text.code_unit_at(p) != 36 {
       p = p + 1
@@ -1361,11 +1366,13 @@ fn sd_scan_unsafe_addrs_plain_fn(
     if p >= n {
       break
     }
-    if p > 0 {
+    if p > lo {
       let prev = text.code_unit_at(p - 1)
       if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
         return sd_scan_unsafe_addrs(
           text,
+          lo,
+          n,
           false,
           allow_pion_internal_addrs,
           fn_names,
@@ -1398,7 +1405,7 @@ fn sd_scan_unsafe_addrs_plain_fn(
         sd_ref_push(refs, sym, cur_idx)
         if !unsafe_addrs.contains(sym) {
           let mut ls = s0
-          while ls > 0 && text.code_unit_at(ls - 1) != 10 {
+          while ls > lo && text.code_unit_at(ls - 1) != 10 {
             ls = ls - 1
           }
           let mut le = p
@@ -1424,10 +1431,10 @@ fn sd_scan_unsafe_addrs_plain_fn(
             // there are no `#` comment lines here).
             let mut last_clo_alloc_dst = ""
             let mut cur_ls = ls
-            while cur_ls > 0 {
+            while cur_ls > lo {
               let prev_le = cur_ls - 1
               let mut prev_ls = prev_le
-              while prev_ls > 0 && text.code_unit_at(prev_ls - 1) != 10 {
+              while prev_ls > lo && text.code_unit_at(prev_ls - 1) != 10 {
                 prev_ls = prev_ls - 1
               }
               let mut pts = prev_ls
@@ -1767,6 +1774,7 @@ fn dedup_native_ssa_impl(
       let mut close_end = n
       let mut fn_end = n
       let mut body_has_qh = false
+      let mut check_ops = false
       let mut has_dollar = false
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
       while cur < n {
@@ -1786,6 +1794,15 @@ fn dedup_native_ssa_impl(
             plain = false
           } else if b == 123 || b == 125 {
             plain = false
+          } else if (b == 118 || b == 100) && le + 2 < n {
+            // Only vaa[r...], vas[t...] or dbg[...] can start a forbidden
+            // token. A hit in a string or comment just requests a lexical check.
+            let b1 = ssa.code_unit_at(le + 1)
+            let b2 = ssa.code_unit_at(le + 2)
+            if (b == 118 && b1 == 97 && (b2 == 97 || b2 == 115)) ||
+              (b == 100 && b1 == 98 && b2 == 103) {
+              check_ops = true
+            }
           }
           le = le + 1
         }
@@ -1839,30 +1856,22 @@ fn dedup_native_ssa_impl(
         cur = np
       }
       if !had_pending && !has_unclean && brace_depth == 0 && body_end <= close_end && close_end <= fn_end {
-        let hdr_line = irc_slice(ssa, line_start, line_end)
-        let (ok, is_export, ret_abi, fname, param_tys, param_names) = sd_parse_fn_header(hdr_line)
+        let (ok, is_export, ret_abi, fname, param_tys, param_names) = sd_parse_fn_header(ssa, line_start, line_end)
         if ok {
           if line_start > raw_start {
             segs.push(SdSeg::{
               is_fn: false,
               fn_idx: -1,
-              raw: sd_slice(ssa, raw_start, line_start),
+              start: raw_start,
+              end: line_start,
             })
           }
-          let body = sd_slice(ssa, body_start, body_end)
-          let close_line = if body_end + 2 == fn_end &&
-            ssa.code_unit_at(body_end) == 125 &&
-            ssa.code_unit_at(body_end + 1) == 10 {
-            "}\n"
-          } else {
-            irc_slice(ssa, body_end, fn_end)
-          }
-          let prot = sd_is_protected_sym(fname) || sd_body_has_forbidden_op(body)
-          // Never fold local functions into `export` symbols (protects ELF shared-lib interposition).
-          let eligible_target = !prot && !is_export
-          let eligible_drop = !prot && !is_export
+          // Never fold into exports (ELF interposition). Only local candidates
+          // need the forbidden-token walk or structural bucket hash.
+          let eligible_target = !is_export && !sd_is_protected_sym(fname) &&
+            !(check_ops && sd_body_range_has_forbidden_op(ssa, body_start, body_end))
           let bkey = if eligible_target {
-            sd_bucket_key(ret_abi, param_tys, body, body_has_qh)
+            sd_bucket_key(ret_abi, param_tys, ssa, body_start, body_end, body_has_qh)
           } else {
             0L
           }
@@ -1872,27 +1881,24 @@ fn dedup_native_ssa_impl(
           }
           fn_name_count.set(fname, prev_cnt + 1)
           let fi = funcs.length()
-          let si = segs.length()
           funcs.push(SdFunc::{
-            seg_idx: si,
             name: fname,
             ret_abi: ret_abi,
             param_tys: param_tys,
             param_names: param_names,
-            hdr_line: hdr_line,
-            body: body,
+            body_start: body_start,
+            body_end: body_end,
+            body_override: "",
             body_has_qh: body_has_qh,
             has_dollar: has_dollar,
-            close_line: close_line,
-            is_export: is_export,
-            eligible_drop: eligible_drop,
+            eligible_drop: eligible_target,
             eligible_target: eligible_target,
             bkey: bkey,
             cached_fp: "",
             dropped: false,
             dirty: false,
           })
-          segs.push(SdSeg::{ is_fn: true, fn_idx: fi, raw: "" })
+          segs.push(SdSeg::{ is_fn: true, fn_idx: fi, start: line_start, end: fn_end })
           raw_start = fn_end
           pos = fn_end
           continue
@@ -1914,7 +1920,8 @@ fn dedup_native_ssa_impl(
     segs.push(SdSeg::{
       is_fn: false,
       fn_idx: -1,
-      raw: sd_slice(ssa, raw_start, n),
+      start: raw_start,
+      end: n,
     })
   }
   if funcs.length() < 2 {
@@ -1941,7 +1948,9 @@ fn dedup_native_ssa_impl(
       if f.has_dollar {
         let bailed = if !f.body_has_qh {
           sd_scan_unsafe_addrs_plain_fn(
-            f.body,
+            ssa,
+            f.body_start,
+            f.body_end,
             allow_pion_internal_addrs,
             fn_name_count,
             fn_bloom,
@@ -1951,7 +1960,9 @@ fn dedup_native_ssa_impl(
           )
         } else {
           sd_scan_unsafe_addrs(
-            f.body,
+            ssa,
+            f.body_start,
+            f.body_end,
             false,
             allow_pion_internal_addrs,
             fn_name_count,
@@ -1965,9 +1976,11 @@ fn dedup_native_ssa_impl(
           return ssa
         }
       }
-    } else if seg.raw.contains("$") {
+    } else if ssa.view(seg.start, seg.end).index_of_byte(b'$') >= 0 {
       if sd_scan_unsafe_addrs(
-        seg.raw,
+        ssa,
+        seg.start,
+        seg.end,
         true,
         allow_pion_internal_addrs,
         fn_name_count,
@@ -2070,7 +2083,7 @@ fn dedup_native_ssa_impl(
           None => false
         }
         if !dup_name {
-          let fp = sd_fingerprint(f)
+          let fp = sd_fingerprint(ssa, f)
           f.dirty = false
           match seen_fp.get(fp) {
             Some(canon) => {
@@ -2115,7 +2128,7 @@ fn dedup_native_ssa_impl(
                   fn_scans = fn_scans + 1L
                 }
                 let (nb, chg) = sd_rewrite_syms(
-                  uf.body,
+                  sd_current_body(ssa, uf),
                   uf.body_has_qh,
                   round_aliases,
                   round_bloom,
@@ -2123,7 +2136,7 @@ fn dedup_native_ssa_impl(
                   ref_funcs,
                 )
                 if chg {
-                  uf.body = nb
+                  uf.body_override = nb
                   uf.cached_fp = ""
                   uf.dirty = true
                   next_dirty.push(ufi)
@@ -2171,25 +2184,34 @@ fn dedup_native_ssa_impl(
     fi = fi + 1
   }
 
+  // Unchanged adjacent segments (including headers and closing braces)
+  // share one copy. Raw references are rewritten only once, at final emission.
   let out = StringBuilder::with_capacity(n)
+  let mut copy_from = 0
   let mut si = 0
   while si < segs.length() {
     let seg = segs[si]
     if seg.is_fn {
       let f = funcs[seg.fn_idx]
-      if !f.dropped {
-        out.write_string(f.hdr_line)
-        out.write_char('\n')
-        out.write_string(f.body)
-        out.write_string(f.close_line)
+      if f.dropped {
+        out.write_substring(ssa, copy_from, seg.start)
+        copy_from = seg.end
+      } else if f.body_override.length() > 0 {
+        out.write_substring(ssa, copy_from, f.body_start)
+        out.write_string(f.body_override)
+        copy_from = f.body_end
       }
     } else if raw_touched[si] {
-      let (nr, _) = sd_rewrite_syms(seg.raw, true, final_aliases, final_bloom, -1, ref_funcs)
-      out.write_string(nr)
-    } else {
-      out.write_string(seg.raw)
+      let raw = sd_slice(ssa, seg.start, seg.end)
+      let (nr, changed) = sd_rewrite_syms(raw, true, final_aliases, final_bloom, -1, ref_funcs)
+      if changed {
+        out.write_substring(ssa, copy_from, seg.start)
+        out.write_string(nr)
+        copy_from = seg.end
+      }
     }
     si = si + 1
   }
+  out.write_substring(ssa, copy_from, n)
   out.to_string()
 }
