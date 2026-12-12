@@ -770,14 +770,6 @@ fn pir_bind_var(pe : PirEmit, name : String, ty : Ty, reg : String) -> Unit {
 }
 
 ///|
-fn pir_expr_is_nonneg_int(e : LExpr) -> Bool {
-  match e {
-    LLit("int", text, _) => qbe_parse_int64_lit(text) >= 0L
-    _ => false
-  }
-}
-
-///|
 fn pir_is_float_two_lit(e : LExpr) -> Bool {
   match e {
     LLit(kind, text, _) =>
@@ -1148,26 +1140,61 @@ fn pir_cmp_qbe_op(op : String, signed : Bool, is_float : Bool, suf : String) -> 
 }
 
 ///|
-fn pir_emit_cmp_bool(g : QbeGen, cop : String, lreg : String, rreg : String) -> QbeVal {
+fn pir_emit_cmp_w(g : QbeGen, cop : String, lreg : String, rreg : String) -> String {
   let cw = qbe_tmp(g)
-  let r = qbe_tmp(g)
   pir_emit7(g, cw, " =w ", cop, " ", lreg, ", ", rreg)
-  qbe_emit3(g, r, " =l extuw ", cw)
-  qval(r, TBool)
+  cw
 }
 
 ///|
-fn pir_emit_eq_bool(g : QbeGen, op : String, eq : String) -> QbeVal {
-  if op == "==" {
-    let r = qbe_tmp(g)
-    qbe_emit3(g, r, " =l extuw ", eq)
-    return qval(r, TBool)
+fn pir_emit_eq_w(g : QbeGen, op : String, eq : String) -> String {
+  if op == "==" { eq } else { pir_emit_cmp_w(g, "ceqw", eq, "0") }
+}
+
+///|
+/// The comparison result is a QBE word, never a Pion Bool until widened.
+fn pir_emit_cmp_values_w(pe : PirEmit, op : String, lv : QbeVal, rv : QbeVal) -> String {
+  let g = pe.g
+  match lv.ty {
+    TInt | TUInt | TUInt64 | TDouble | TFloat => {
+      let lreg = qbe_coerce_val(g, lv, lv.ty)
+      let rreg = qbe_coerce_val(g, rv, lv.ty)
+      let suf = qbe_abi_ty(lv.ty)
+      let cop = pir_cmp_qbe_op(op, qbe_is_int32_ty(lv.ty), suf == "d" || suf == "s", suf)
+      pir_emit_cmp_w(g, cop, lreg, rreg)
+    }
+    TString => {
+      let lreg = qbe_coerce_val(g, lv, TString)
+      let rreg = qbe_coerce_val(g, rv, TString)
+      if op == "==" || op == "!=" {
+        let eq = qbe_tmp(g)
+        pir_emit6(g, eq, " =w call $pion_str_eq(l ", lreg, ", l ", rreg, ")")
+        return pir_emit_eq_w(g, op, eq)
+      }
+      pir_emit_str_relop_w(g, op, lreg, rreg)
+    }
+    _ => {
+      let target = if qbe_ty_has_untyped_result(lv.ty) || qbe_ty_has_untyped_option(lv.ty) {
+        rv.ty
+      } else {
+        lv.ty
+      }
+      let ty = pir_unqual_local_ty(g, target)
+      let temps : Array[(String, Ty)] = []
+      let lreg = pir_coerce_borrowed(pe, lv, target, temps)
+      let rreg = pir_coerce_borrowed(pe, rv, target, temps)
+      if (op == "==" || op == "!=") && qbe_type_needs_eq_fn(g, ty) {
+        let eq_sym = qbe_ensure_eq_fn(g, ty)
+        let eq = qbe_tmp(g)
+        qbe_emit(g, eq + " =w call " + eq_sym + "(l " + lreg + ", l " + rreg + ")")
+        pir_drop_temps(pe, temps)
+        return pir_emit_eq_w(g, op, eq)
+      }
+      let cw = pir_emit_cmp_w(g, pir_cmp_qbe_op(op, true, false, "l"), lreg, rreg)
+      pir_drop_temps(pe, temps)
+      cw
+    }
   }
-  let ne = qbe_tmp(g)
-  let r = qbe_tmp(g)
-  qbe_emit4(g, ne, " =w ceqw ", eq, ", 0")
-  qbe_emit3(g, r, " =l extuw ", ne)
-  qval(r, TBool)
 }
 
 ///|
@@ -1198,7 +1225,43 @@ fn pir_int_arith_qbe_op(op : String, is_unsigned : Bool) -> String {
 }
 
 ///|
-fn pir_emit_binop_values(
+fn pir_emit_binop(pe : PirEmit, op : String, l : LExpr, r : LExpr, check : Option[Span]) -> QbeVal {
+  let temps : Array[(String, Ty)] = []
+  let lv = pir_emit_expr_borrowed(pe, l, temps)
+  let rv = pir_emit_expr_borrowed(pe, r, temps)
+  let res = if pir_is_cmp_op(op) {
+    let cw = pir_emit_cmp_values_w(pe, op, lv, rv)
+    let reg = qbe_tmp(pe.g)
+    qbe_emit3(pe.g, reg, " =l extuw ", cw)
+    qval(reg, TBool)
+  } else {
+    let rhs = pir_const_i64_of(r)
+    match check {
+      Some(sp) => qbe_emit_verify_arith_check(pe.g, op, lv, rv, rhs, sp)
+      None => ()
+    }
+    let nonneg = match l {
+      LLit("int", text, _) => qbe_parse_int64_lit(text) >= 0L
+      _ => false
+    }
+    pir_emit_arith_values(
+      pe,
+      op,
+      lv,
+      rv,
+      nonneg,
+      pir_expr_is_even_int(l),
+      rhs,
+      op == "*" && pir_is_float_two_lit(l),
+      op == "*" && pir_is_float_two_lit(r),
+    )
+  }
+  pir_drop_temps(pe, temps)
+  res
+}
+
+///|
+fn pir_emit_arith_values(
   pe : PirEmit,
   op : String,
   lv : QbeVal,
@@ -1214,9 +1277,6 @@ fn pir_emit_binop_values(
     TInt => {
       let lw = qbe_coerce_val(g, lv, TInt)
       let rw = qbe_coerce_val(g, rv, TInt)
-      if pir_is_cmp_op(op) {
-        return pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, true, false, "w"), lw, rw)
-      }
       if op == "/" || op == "%" {
         match rhs_const {
           Some(d) =>
@@ -1234,9 +1294,6 @@ fn pir_emit_binop_values(
     TUInt => {
       let lw = qbe_coerce_val(g, lv, TUInt)
       let rw = qbe_coerce_val(g, rv, TUInt)
-      if pir_is_cmp_op(op) {
-        return pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, false, false, "w"), lw, rw)
-      }
       if op == "/" || op == "%" {
         match rhs_const {
           Some(d) =>
@@ -1253,10 +1310,6 @@ fn pir_emit_binop_values(
     }
     TUInt64 => {
       let ll = qbe_coerce_val(g, lv, TUInt64)
-      if pir_is_cmp_op(op) {
-        let rl = qbe_coerce_val(g, rv, TUInt64)
-        return pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, false, false, "l"), ll, rl)
-      }
       if op == "<<" || op == ">>" {
         let rw = qbe_coerce_val(g, rv, TInt)
         let aop = if op == "<<" { "shl" } else { "shr" }
@@ -1282,9 +1335,6 @@ fn pir_emit_binop_values(
     TDouble => {
       let ld = qbe_coerce_val(g, lv, TDouble)
       let rd = qbe_coerce_val(g, rv, TDouble)
-      if pir_is_cmp_op(op) {
-        return pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, false, true, "d"), ld, rd)
-      }
       if op == "%" {
         let ad = qbe_tmp(g)
         pir_emit6(g, ad, " =d call $fmod(d ", ld, ", d ", rd, ")")
@@ -1303,9 +1353,6 @@ fn pir_emit_binop_values(
     TFloat => {
       let lf = qbe_coerce_val(g, lv, TFloat)
       let rf = qbe_coerce_val(g, rv, TFloat)
-      if pir_is_cmp_op(op) {
-        return pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, false, true, "s"), lf, rf)
-      }
       if op == "%" {
         let lt = pir_as_temp(g, lf, "s")
         let rt = pir_as_temp(g, rf, "s")
@@ -1332,17 +1379,9 @@ fn pir_emit_binop_values(
     TString => {
       let lreg = qbe_coerce_val(g, lv, TString)
       let rreg = qbe_coerce_val(g, rv, TString)
-      if op == "+" {
-        let r = qbe_tmp(g)
-        pir_emit6(g, r, " =l call $pion_str_concat(l ", lreg, ", l ", rreg, ")")
-        return qval(r, TString)
-      }
-      if op == "<" || op == "<=" || op == ">" || op == ">=" {
-        return pir_emit_str_relop(g, op, lreg, rreg)
-      }
-      let eq = qbe_tmp(g)
-      pir_emit6(g, eq, " =w call $pion_str_eq(l ", lreg, ", l ", rreg, ")")
-      pir_emit_eq_bool(g, op, eq)
+      let r = qbe_tmp(g)
+      pir_emit6(g, r, " =l call $pion_str_concat(l ", lreg, ", l ", rreg, ")")
+      qval(r, TString)
     }
     _ => {
       let target_cmp_ty = if qbe_ty_has_untyped_result(lv.ty) || qbe_ty_has_untyped_option(lv.ty) {
@@ -1350,22 +1389,9 @@ fn pir_emit_binop_values(
       } else {
         lv.ty
       }
-      let cmp_ty = pir_unqual_local_ty(g, target_cmp_ty)
       let cmp_temps : Array[(String, Ty)] = []
       let lreg = pir_coerce_borrowed(pe, lv, target_cmp_ty, cmp_temps)
       let rreg = pir_coerce_borrowed(pe, rv, target_cmp_ty, cmp_temps)
-      if (op == "==" || op == "!=") && qbe_type_needs_eq_fn(g, cmp_ty) {
-        let eq_sym = qbe_ensure_eq_fn(g, cmp_ty)
-        let eq = qbe_tmp(g)
-        qbe_emit(g, eq + " =w call " + eq_sym + "(l " + lreg + ", l " + rreg + ")")
-        pir_drop_temps(pe, cmp_temps)
-        return pir_emit_eq_bool(g, op, eq)
-      }
-      if pir_is_cmp_op(op) {
-        let res = pir_emit_cmp_bool(g, pir_cmp_qbe_op(op, true, false, "l"), lreg, rreg)
-        pir_drop_temps(pe, cmp_temps)
-        return res
-      }
       pir_drop_temps(pe, cmp_temps)
       if op == "<<" || op == ">>" {
         let rw = qbe_coerce_val(g, rv, TInt)
@@ -2012,11 +2038,7 @@ fn pir_emit_pure_builtin(
     return qval(arr, ty)
   }
   if name == "Pion.Bool.to_string" {
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, args[0], temps)
-    let cw = qbe_tmp(g)
-    qbe_emit3(g, cw, " =w copy ", av.reg)
-    pir_drop_temps(pe, temps)
+    let cw = pir_emit_cond_word(pe, args[0])
     let l_t = qbe_lbl(g, "pir_bs_t")
     let l_f = qbe_lbl(g, "pir_bs_f")
     let l_e = qbe_lbl(g, "pir_bs_e")
@@ -3268,11 +3290,7 @@ fn pir_emit_expr_borrowed(
         return pir_emit_string_add(pe, e, true, temps, -1, [])
       }
       if op == "&&" || op == "||" {
-        let ltemps : Array[(String, Ty)] = []
-        let lv = pir_emit_expr_borrowed(pe, l, ltemps)
-        let cw = qbe_tmp(g)
-        qbe_emit3(g, cw, " =w copy ", lv.reg)
-        pir_drop_temps(pe, ltemps)
+        let cw = pir_emit_cond_word(pe, l)
         let l_pred = g.cur_lbl
         let l_rhs = qbe_lbl(g, "pir_sc_rhs")
         let l_end = qbe_lbl(g, "pir_sc_end")
@@ -3294,21 +3312,7 @@ fn pir_emit_expr_borrowed(
         pir_emit_phi(g, res, "l", l_pred, short_v, r_pred, rreg)
         return qval(res, TBool)
       }
-      let op_temps : Array[(String, Ty)] = []
-      let lv = pir_emit_expr_borrowed(pe, l, op_temps)
-      let rv = pir_emit_expr_borrowed(pe, r, op_temps)
-      let res = pir_emit_binop_values(
-        pe,
-        op,
-        lv,
-        rv,
-        pir_expr_is_nonneg_int(l),
-        pir_expr_is_even_int(l),
-        pir_const_i64_of(r),
-        pir_is_float_two_lit(l),
-        pir_is_float_two_lit(r),
-      )
-      pir_drop_temps(pe, op_temps)
+      let res = pir_emit_binop(pe, op, l, r, None)
       pir_push_temp(pe, temps, res.reg, res.ty)
       res
     }
@@ -3482,22 +3486,7 @@ fn pir_emit_expr_moving(
         pir_drop_temps(pe, temps)
         return v
       }
-      let op_temps : Array[(String, Ty)] = []
-      let lv = pir_emit_expr_borrowed(pe, l, op_temps)
-      let rv = pir_emit_expr_borrowed(pe, r, op_temps)
-      let res = pir_emit_binop_values(
-        pe,
-        op,
-        lv,
-        rv,
-        pir_expr_is_nonneg_int(l),
-        pir_expr_is_even_int(l),
-        pir_const_i64_of(r),
-        pir_is_float_two_lit(l),
-        pir_is_float_two_lit(r),
-      )
-      pir_drop_temps(pe, op_temps)
-      res
+      pir_emit_binop(pe, op, l, r, None)
     }
     LCtor(ek, vname, args, ty) =>
       if ek == "Option" {
@@ -5001,9 +4990,6 @@ fn pir_emit_fallible_builtin(
     return qval("0", TUnit)
   }
   let e1 = pir_arg_expr(args[1])
-  let temps : Array[(String, Ty)] = []
-  let lv = pir_emit_expr_borrowed(pe, e0, temps)
-  let rv = pir_emit_expr_borrowed(pe, e1, temps)
   let op = if bname.ends_with(".div") {
     "/"
   } else if bname.ends_with(".rem") {
@@ -5013,22 +4999,8 @@ fn pir_emit_fallible_builtin(
   } else {
     ">>"
   }
-  let rhs_c = pir_const_i64_of(e1)
-  if pe.g.in_verify {
-    qbe_emit_verify_arith_check(pe.g, op, lv, rv, rhs_c, sp)
-  }
-  let res = pir_emit_binop_values(
-    pe,
-    op,
-    lv,
-    rv,
-    pir_expr_is_nonneg_int(e0),
-    pir_expr_is_even_int(e0),
-    rhs_c,
-    false,
-    false,
-  )
-  pir_drop_temps(pe, temps)
+  let check = if pe.g.in_verify { Some(sp) } else { None }
+  let res = pir_emit_binop(pe, op, e0, e1, check)
   qval(qbe_coerce_val(pe.g, res, ty), ty)
 }
 
@@ -7888,6 +7860,27 @@ fn pir_try_emit_unit_enum_jtbl(
 }
 
 ///|
+/// Strict jnz consumes w. Only a direct comparison already produces a word.
+fn pir_emit_cond_word(pe : PirEmit, cond : LExpr) -> String {
+  let temps : Array[(String, Ty)] = []
+  let cw = match cond {
+    LBin(op, l, r, _) if pir_is_cmp_op(op) => {
+      let lv = pir_emit_expr_borrowed(pe, l, temps)
+      let rv = pir_emit_expr_borrowed(pe, r, temps)
+      pir_emit_cmp_values_w(pe, op, lv, rv)
+    }
+    _ => {
+      let cv = pir_emit_expr_borrowed(pe, cond, temps)
+      let w = qbe_tmp(pe.g)
+      qbe_emit3(pe.g, w, " =w copy ", cv.reg)
+      w
+    }
+  }
+  pir_drop_temps(pe, temps)
+  cw
+}
+
+///|
 /// Branch-mode condition emitter: lowers `&&` (`@and_r_`) and `||` directly into
 /// control-flow jumps to `t_lbl` / `f_lbl` without redundant bool `phi` temps.
 fn pir_emit_cond_branch(
@@ -7914,11 +7907,7 @@ fn pir_emit_cond_branch(
     }
     LUn("!", inner, _) => pir_emit_cond_branch(pe, inner, f_lbl, t_lbl)
     _ => {
-      let ctemps : Array[(String, Ty)] = []
-      let cv = pir_emit_expr_borrowed(pe, cond, ctemps)
-      let cw = qbe_tmp(g)
-      qbe_emit3(g, cw, " =w copy ", cv.reg)
-      pir_drop_temps(pe, ctemps)
+      let cw = pir_emit_cond_word(pe, cond)
       qbe_emit_term_jnz(g, cw, t_lbl, f_lbl)
     }
   }

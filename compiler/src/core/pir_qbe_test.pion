@@ -4299,6 +4299,90 @@ fn pir_test_extract_fn_ssa(ssa : String, hdr : String) -> String {
 }
 
 ///|
+fn pir_cmp_store(bits : Array[Bool], flag : Bool) -> Bool {
+  bits.push(flag)
+  bits[0]
+}
+
+///|
+fn pir_cmp_probe(n : Int, d : Double, s : String, trace : Array[Int]) -> Bool {
+  let mark = fn(i : Int) -> Int {
+    trace.push(i)
+    i
+  }
+  let bits : Array[Bool] = []
+  let saved = pir_cmp_store(bits, n < 0)
+  if !(n >= 0) && (mark(1) < mark(2) || mark(3) == 0) && d != d && !(d < 0.0) {
+    let key = PirEStr(s + "!")
+    if s < s + "!" && key == PirEStr(s + "!") && key != PirEStr(s + "?") {
+      return saved && (bits[0] == (n < 0))
+    }
+  }
+  false
+}
+
+///|
+test "pir_cmp_word branch and Bool value" {
+  let trace : Array[Int] = []
+  let nan = Double::from_bits(0x7ff8000000000042L)
+  assert_eq(pir_cmp_probe(0, nan, "a", trace), false)
+  assert_eq(trace.length(), 0)
+  assert_eq(pir_cmp_probe(-1, nan, "b", trace), true)
+  assert_eq(trace.length(), 2)
+  assert_eq(trace[0], 1)
+  assert_eq(trace[1], 2)
+  assert_eq(pir_cmp_probe(-1, 1.0, "b", trace), false)
+
+  let src =
+  #|#derive(Eq)
+  #|struct Key { name : String }
+  #|pub fn cmp_chain(i : Int, u : UInt, v : UInt64, d : Double, f : Float, x : String, y : String, a : Key, b : Key) -> Int {
+  #|  if !(i < 0) && u > 1U && v <= 3UL && d != 0.0 && f >= 1.0f && (x < y || x == y) && a == b {
+  #|    1
+  #|  } else {
+  #|    2
+  #|  }
+  #|}
+  #|pub fn different(x : String, y : String, a : Key, b : Key) -> Int {
+  #|  if x != y || a != b { 1 } else { 0 }
+  #|}
+  #|pub fn value(i : Int) -> Bool { i < 0 }
+  #|pub fn use_flag(flag : Bool) -> Int { if flag { 1 } else { 2 } }
+  #|pub fn nested(i : Int, flag : Bool) -> Int { if (i < 0) == flag { 1 } else { 0 } }
+  let cr = check_source_files_full("cmp_word", ["cmp_word.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    let cmp_chain = pir_test_extract_fn_ssa(ssa, "fn_cmp_chain(")
+    for op in ["csltw", "cugtw", "culel", "cned", "cges", "call $pion_str_eq", "call $pion_eq_"] {
+      assert_true(cmp_chain.contains(" =w " + op), cmp_chain)
+    }
+    assert_true(cmp_chain.contains("call $pion_str_cmp("), cmp_chain)
+    let different = pir_test_extract_fn_ssa(ssa, "fn_different(")
+    assert_eq(different.split(" =w ceqw ").length(), 3)
+    assert_eq(cmp_chain.split("jnz %").length(), 9)
+    assert_eq(different.split("jnz %").length(), 3)
+    for body in [cmp_chain, different] {
+      assert_true(!body.contains(" =l extuw ") && !body.contains(" =w copy "), body)
+      for line in body.split("\n") {
+        let t = line.trim()
+        if t.starts_with("jnz %") {
+          let reg = t.slice(4, t.index_of(","))
+          assert_true(body.contains(reg + " =w c"), body)
+        }
+      }
+    }
+    let value = pir_test_extract_fn_ssa(ssa, "function l $pion_fn_value(")
+    assert_true(value.contains(" =l extuw "), value)
+    let flag = pir_test_extract_fn_ssa(ssa, "fn_use_flag(")
+    assert_true(flag.contains(" =w copy ") && flag.contains("jnz %"), flag)
+    let nested = pir_test_extract_fn_ssa(ssa, "fn_nested(")
+    assert_eq(nested.split(" =l extuw ").length(), 2)
+    assert_true(nested.contains(" =w ceql ") && !nested.contains(" =w copy "), nested)
+  }
+}
+
+///|
 test "pir_static_imm_arr_bytes_and_pure_extern_init" {
   // 1. All-static package: top-level ImmArray (all 11 elem types + empty + new + from_array)
   //    and ImmBytes (new + ASCII + UTF-8) compile to static immortal descriptors with empty `init_consts`.
