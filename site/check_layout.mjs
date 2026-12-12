@@ -5,7 +5,7 @@
 // The browser is $PION_SITE_CHROME, else the first Chrome or Chromium found on this machine.
 // Set SITE_SKIP_LAYOUT=1 to skip (the run says so); otherwise a missing browser is a failure.
 // Two pages run side by side, each in its own browser context (no shared storage): one lays the page out
-// at its end states (no clock involved), the other scrolls, waits and plays in real time.
+// at its end states, the other scrolls, waits and plays in real time. Both then take fresh page loads.
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
@@ -471,6 +471,13 @@ const playing = async (pg, fails) => {
   if (bad.length) fails.push(`ci, playing: ${bad.join('; ')}`);
 };
 
+const reader = (pg) => {
+  const scrollTo = (sel, where) => pg.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); scrollTo(0, ${where === 'past' ? 'scrollY + r.bottom + 40' : where === 'top' ? '0' : 'scrollY + r.top - 40'}); return true; })()`);
+  const until = (cond, ms = 4000) => pg.evaluate(untilJs(cond, ms));
+  const S = (k) => `window.__aw && window.__aw.plan && window.__aw.${k}`;
+  return { scrollTo, until, S };
+};
+
 // ───────────── The reading page: scrolls, waits and plays as a reader sees it, in real time. ─────────────
 // "At work" opens on one real fix: the misspelled field beside Pion's fix and the measured line. It plays
 // only once the line and its status show below the top bar; the full scene, opened, plays only while its
@@ -479,7 +486,7 @@ const playing = async (pg, fails) => {
 const readingChecks = async (pg, fails) => {
   const lap = lapper('reading:');
   const wait = (ms) => pg.evaluate(`new Promise((ok) => setTimeout(ok, ${ms}))`);
-  const until = (cond, ms = 4000) => pg.evaluate(untilJs(cond, ms));
+  const { scrollTo, until, S } = reader(pg);
   const pairState = `(() => { const e = document.querySelector('#agents .awx'), op = (q) => +getComputedStyle(e.querySelector(q)).opacity, r = e.querySelector('.awx-pair').getBoundingClientRect();
     const moved = [...e.querySelectorAll('.awx-ch')].every((ch) => Math.abs(new DOMMatrixReadOnly(getComputedStyle(ch).transform).e) > 1);
     return { ok: op('.awx-ok'), bad: op('.awx-bad'), task: op('.awx-task'), line: op('.awx-code'), moved, top: r.top, bottom: r.bottom, bar: document.querySelector('.topbar').getBoundingClientRect().bottom, h: innerHeight }; })()`;
@@ -579,8 +586,6 @@ const readingChecks = async (pg, fails) => {
   if (await pg.evaluate(`document.querySelector('#agents .awx').classList.contains('is-armed')`)) fails.push('fix example on a 120px-high screen: armed although it cannot be seen whole');
   lap('fix example frame by frame + short screen');
   // Playback by what shows, on a short phone screen (the window is taller than the screen).
-  const scrollTo = (sel, where) => pg.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); scrollTo(0, ${where === 'past' ? 'scrollY + r.bottom + 40' : where === 'top' ? '0' : 'scrollY + r.top - 40'}); return true; })()`);
-  const S = (k) => `window.__aw && window.__aw.plan && window.__aw.${k}`;
   await pg.viewport(390, 560, true);
   await go(pg, `${base}?lang=en`);
   await scrollTo('#aw-live');
@@ -697,40 +702,6 @@ const readingChecks = async (pg, fails) => {
   if (await pg.evaluate(`document.querySelector('#agents .awx').classList.contains('is-armed')`)) fails.push('fix example: still waiting after a resize left no room for it');
   for (const o of await pg.evaluate(example)) fails.push(`fix example, waiting, then a screen too short for it: ${o}`);
   lap('arrivals below the transcript + fix example button and resize');
-  // The window written into the page is as tall as the one the script mounts over it (in the page's
-  // language), so nothing below it moves when the script arrives (a link to #cas would land off target).
-  const geom = `(() => { const q = (x) => Math.round(document.querySelector(x).getBoundingClientRect().height * 2) / 2; return { win: q('#aw'), ck: q('#aw .aw-ck'), cas: Math.round((document.getElementById('cas').getBoundingClientRect().top + scrollY) * 2) / 2 }; })()`;
-  for (const [w, h] of [[390, 844], [320, 640], [1440, 900]]) {
-    await pg.viewport(w, h, w < 900);
-    for (const lang of ['en', 'zh']) {
-      const before = await asWritten(pg, `${base}?lang=${lang}`, geom);
-      await go(pg, `${base}?lang=${lang}`, true);
-      await scrollTo('#aw');
-      await until(`!!(${S('plan')})`);
-      const after = await pg.evaluate(`(window.__aw.start('pion', false), window.__aw.setT(window.__aw.end), ${settle2(geom)})`);
-      if (JSON.stringify(before) !== JSON.stringify(after)) fails.push(`${w}px ${lang}: the at-work window changes height when its script mounts: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
-    }
-  }
-  lap('written window as tall as the mounted one');
-  // The hero's 0 MB, tapped with the page's own smooth scrolling: once the scroll has come to rest (it
-  // moved, it ended, and three frames passed with no scroll), Pion's 0.00 MB in the build table (folded
-  // twice) is readable below the top bar.
-  for (const [w, h] of [[390, 844], [1440, 900]]) {
-    for (const lang of ['zh', 'en']) {
-      await pg.viewport(w, h, w < 900);
-      await pg.navigate(`${base}?lang=${lang}`);
-      await pg.evaluate('document.fonts.ready.then(() => true)');
-      const rest = await pg.evaluate(`new Promise((ok) => { const y0 = scrollY; let moved = false, ended = false, quiet = 0; const t0 = performance.now();
-        addEventListener('scroll', () => { quiet = 0; ended = false; if (scrollY !== y0) moved = true; }, { passive: true });
-        addEventListener('scrollend', () => { ended = true; });
-        document.querySelector('a.dock-stat[href="#cas"]').click();
-        const f = () => { quiet++; if ((moved && ended && quiet >= 3) || performance.now() - t0 > 6000) { const m = document.querySelector('#cas .cas-row.is-pion .c-mb').getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect();
-          ok({ top: m.top, bottom: m.bottom, bar: bar.bottom, h: innerHeight, text: document.querySelector('#cas .cas-row.is-pion .c-mb').textContent, moved, ended, quiet }); } else requestAnimationFrame(f); };
-        requestAnimationFrame(f); })`);
-      if (!(rest.moved && rest.ended && rest.quiet >= 3 && rest.top >= rest.bar && rest.bottom <= rest.h && rest.text === '0.00 MB')) fails.push(`${w}px ${lang}: after the hero's 0 MB scrolls to rest, Pion's 0.00 MB is not readable below the top bar: ${JSON.stringify(rest)}`);
-    }
-  }
-  lap('hero 0 MB to the build table');
   await pg.viewport(390, 560, true);
   // Reduced motion: the fix example and the opened scene at their end at once, nothing plays.
   await pg.motion('reduce');
@@ -744,13 +715,67 @@ const readingChecks = async (pg, fails) => {
   lap('reduced motion');
 };
 
+// Each case starts at its own viewport and URL. Only the matching script-on load may follow
+// the script-blocked one on this page. Neither page saves a theme preference.
+const windowHeight = async (pg, fails, w, lang) => {
+  const { scrollTo, until, S } = reader(pg);
+  // The window written into the page is as tall as the one the script mounts over it (in the page's
+  // language), so nothing below it moves when the script arrives (a link to #cas would land off target).
+  const geom = `(() => { const q = (x) => Math.round(document.querySelector(x).getBoundingClientRect().height * 2) / 2; return { win: q('#aw'), ck: q('#aw .aw-ck'), cas: Math.round((document.getElementById('cas').getBoundingClientRect().top + scrollY) * 2) / 2 }; })()`;
+  const before = await asWritten(pg, `${base}?lang=${lang}`, geom);
+  await go(pg, `${base}?lang=${lang}`, true);
+  await scrollTo('#aw');
+  await until(`!!(${S('plan')})`);
+  const after = await pg.evaluate(`(window.__aw.start('pion', false), window.__aw.setT(window.__aw.end), ${settle2(geom)})`);
+  if (JSON.stringify(before) !== JSON.stringify(after)) fails.push(`${w}px ${lang}: the at-work window changes height when its script mounts: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
+};
+
+const heroScroll = async (pg, fails, w, lang) => {
+  // The hero's 0 MB, tapped with the page's own smooth scrolling: once the scroll has come to rest (it
+  // moved, it ended, and three frames passed with no scroll), Pion's 0.00 MB in the build table (folded
+  // twice) is readable below the top bar.
+  await pg.navigate(`${base}?lang=${lang}`);
+  await pg.evaluate('document.fonts.ready.then(() => true)');
+  const rest = await pg.evaluate(`new Promise((ok) => { const y0 = scrollY; let moved = false, ended = false, quiet = 0; const t0 = performance.now();
+    addEventListener('scroll', () => { quiet = 0; ended = false; if (scrollY !== y0) moved = true; }, { passive: true });
+    addEventListener('scrollend', () => { ended = true; });
+    document.querySelector('a.dock-stat[href="#cas"]').click();
+    const f = () => { quiet++; if ((moved && ended && quiet >= 3) || performance.now() - t0 > 6000) { const m = document.querySelector('#cas .cas-row.is-pion .c-mb').getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect();
+      ok({ top: m.top, bottom: m.bottom, bar: bar.bottom, h: innerHeight, text: document.querySelector('#cas .cas-row.is-pion .c-mb').textContent, moved, ended, quiet }); } else requestAnimationFrame(f); };
+    requestAnimationFrame(f); })`);
+  if (!(rest.moved && rest.ended && rest.quiet >= 3 && rest.top >= rest.bar && rest.bottom <= rest.h && rest.text === '0.00 MB')) fails.push(`${w}px ${lang}: after the hero's 0 MB scrolls to rest, Pion's 0.00 MB is not readable below the top bar: ${JSON.stringify(rest)}`);
+};
+
+// Both pages consume the same iterators. The next case is taken synchronously, before any
+// await, so neither page waits for the other or takes part of a pair already in progress.
+const cases = (sizes, langs) => sizes.flatMap(([w, h]) => langs.map((lang) => [w, h, lang])).values();
+const shared = [
+  ['written window as tall as the mounted one', windowHeight, cases([[390, 844], [320, 640], [1440, 900]], ['en', 'zh'])],
+  ['hero 0 MB to the build table', heroScroll, cases([[390, 844], [1440, 900]], ['zh', 'en'])],
+];
+const runPage = async (pg, fails, checks) => {
+  await checks(pg, fails);
+  for (const [title, check, remaining] of shared) {
+    const lap = lapper(pg.name + ':');
+    let ran = false;
+    for (const [w, h, lang] of remaining) {
+      const start = performance.now();
+      await pg.viewport(w, h, w < 900);
+      await check(pg, fails, w, lang);
+      if (TIMES) console.error(`case: ${pg.name}: ${title} ${w}×${h} ${lang} ${((performance.now() - start) / 1000).toFixed(3)} s`);
+      ran = true;
+    }
+    if (ran) lap(title);
+  }
+};
+
 const mainLap = lapper('main:');
 let layoutFails = [], readingFails = [];
 try {
   await connect();
   const [a, b] = await Promise.all([openPage('layout'), openPage('reading')]);
   mainLap('chrome up, two pages open');
-  await Promise.all([layoutChecks(a, layoutFails), readingChecks(b, readingFails)]);
+  await Promise.all([runPage(a, layoutFails, layoutChecks), runPage(b, readingFails, readingChecks)]);
 } catch (e) {
   await die(e && e.stack || String(e));
 }
