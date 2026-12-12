@@ -77,8 +77,13 @@ esac
 # text, object and dump output for fixed targets, the same on every host, and
 # run on Linux. PION_P118_ALL=1 runs them on macOS too.
 CROSS=1
-if [ "$HOST_S/$HOST_M" = "Darwin/arm64" ] && [ "${PION_P118_ALL:-0}" != 1 ]; then
-  CROSS=0
+HOST_CHECKS=1
+if [ "$HOST_S/$HOST_M" = "Darwin/arm64" ]; then
+  if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+    HOST_CHECKS=0
+  elif [ "${PION_P118_ALL:-0}" != 1 ]; then
+    CROSS=0
+  fi
 fi
 if [ "$CROSS" = 1 ]; then
 
@@ -195,6 +200,10 @@ echo "p118 gvn checker rejects 2 mutations"
 
 fi # CROSS (1a, 1b)
 
+# The sanitized replay in section 4 also needs the CFG and benchmark SSA.
+mkdir -p "$TMP_DIR/cfg"
+python3 -E "$P114/gen_cfg.py" "$TMP_DIR/cfg"
+if [ "$HOST_CHECKS" = 1 ]; then
 # 1c. Host execution against the C oracles.
 DRV_SAN=""
 if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=undefined,alignment -fno-sanitize-recover=all \
@@ -224,8 +233,6 @@ host_run() { # $1 label, then objects / assembly files
   echo "p118 host $label: 198144 checks, bad 0"
 }
 # 2. p114 loop tables next to sinktablehomes.
-mkdir -p "$TMP_DIR/cfg"
-python3 -E "$P114/gen_cfg.py" "$TMP_DIR/cfg"
 cfg_run() { # $1 label, $2 object or assembly file
   "$CC_BIN" -O1 $DRV_SAN "$TMP_DIR/cfg/check.c" "$2" -o "$TMP_DIR/cfg/check_$1"
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/cfg/check_$1" > "$TMP_DIR/cfg/$1.out" || {
@@ -276,12 +283,19 @@ if len(both) < 4:
 print(f'p118 p114 tables: %r10 selector and sunk homes together in {len(both)} functions ({sum(sunk.values())} homes)')
 PYEOF
 
+fi
+
 # 3. Real programs against C.
 for NAME in bytecode_vm fannkuchredux; do
   case "$NAME" in
     bytecode_vm) SRC="$ROOT_DIR/benchmarks/v2/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/v2/c/$NAME.c" ;;
     *) SRC="$ROOT_DIR/benchmarks/pion/$NAME.pion"; CSRC="$ROOT_DIR/benchmarks/c/$NAME.c" ;;
   esac
+  if [ "$HOST_CHECKS" = 0 ]; then
+    "$PIONC" build --emit-ssa "$F/${NAME}_dev.ssa" -o "$TMP_DIR/${NAME}_dev" "$SRC"
+    "$PIONC" build --release --emit-ssa "$F/${NAME}_release.ssa" -o "$TMP_DIR/${NAME}_release" "$SRC"
+    continue
+  fi
   "$CC_BIN" -O2 -o "$TMP_DIR/c_$NAME" "$CSRC" -lm
   "$TMP_DIR/c_$NAME" > "$TMP_DIR/c_$NAME.out"
   [ -s "$TMP_DIR/c_$NAME.out" ] || fail "C $NAME printed nothing"
@@ -294,6 +308,7 @@ for NAME in bytecode_vm fannkuchredux; do
     echo "p118 $NAME $MODE: output == C"
   done
 done
+if [ "$HOST_CHECKS" = 1 ]; then
 for MODE in dev release; do
   IN="$F/bytecode_vm_$MODE.ssa"
   VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
@@ -311,6 +326,8 @@ for MODE in dev release; do
   [ "$A" -eq 0 ] || fail "fannkuchredux $MODE: $A widened bounds left after GVN"
   echo "p118 fannkuchredux $MODE: 0 widened bounds after GVN"
 done
+
+fi
 
 if [ "$CROSS" = 1 ]; then
 # 4. ASan + UBSan QBE (bounded parallel replay).

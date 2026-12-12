@@ -255,6 +255,34 @@ def plan(rows, n, j, budget=BUDGET):
     return {i: s for i, s in assign.items() if rows[i][3] != s}
 
 
+def site_workflow_runs_layout():
+    # The site job covers site-related pull requests separately from test-linux.sh.
+    # Require its unconditional full step, not a comment or skip-layout command.
+    workflow = os.path.join(ROOT, ".github", "workflows", "site.yml")
+    if not os.path.isfile(workflow):
+        return False
+    with open(workflow) as f:
+        text = "\n".join(re.sub(r"\s+#.*$", "", line.rstrip()) for line in f
+                         if not line.lstrip().startswith("#")) + "\n"
+    if "SITE_SKIP_LAYOUT" in text:
+        return False
+    for event in ("push", "pull_request"):
+        block = re.search(r"^  %s:\n((?:    .*\n|\n)+)" % event, text, re.M)
+        paths = block and re.search(r"^    paths:\n((?:      - .*\n)+)", block[1], re.M)
+        if not paths or "      - 'site/**'" not in paths[1].splitlines():
+            return False
+    job = re.search(r"^  site-e2e:\n((?:    .*\n|\n)+)", text, re.M)
+    if not job or re.search(r"^    (?:if|continue-on-error):", job[1], re.M):
+        return False
+    run = 'run: sh site/run_e2e.sh "$PWD/out-site-tc/bin/pionc"'
+    for step in re.split(r"^      - ", job[1], flags=re.M)[1:]:
+        # Normalize the first key (after "- ") to the indentation of its siblings.
+        keys = [line[8:] for line in ("        " + step).splitlines() if re.match(r"^        \S", line)]
+        if run in keys and not any(re.match(r"(?:if|continue-on-error):", key) for key in keys):
+            return True
+    return False
+
+
 def check():
     table = load_table()
     bad = False
@@ -304,22 +332,43 @@ def check():
                 len(moves), " / ".join("%.0f" % x for x in after), "" if ok_walls(after, BUDGETS[job]) else " (STILL OVER: refresh the times or speed up the slowest suites)"))
             for i, s in sorted(moves.items()):
                 print("    %s (%.1fs): shard %s -> %d" % (rows[i][1], rows[i][2], rows[i][3], s))
-    # Suites moved off the macOS E2E list (verify-all.sh --e2e-offloaded) must stay
-    # covered per PR by both Linux lists; only a split suite (p118 / p120: its native
-    # section stays in the macOS list, the rest runs daily under its PION_<suite>_ALL=1 switch) may
-    # be in the macOS list too.
-    mac = set(name_of(c) for c in ci_list("verify-all", {}))
-    off_cmds = ci_list("verify-all", {"MODE": "e2e-offloaded"})
-    linux = [set(name_of(c) for c in ci_list("test-linux", {"PION_SKIP_WASM_PLUGIN_JS_E2E": "1"})),
-             set(name_of(c) for c in ci_list("test-linux", {}))]
-    lost = [name_of(c) for c in off_cmds if not all(name_of(c) in l for l in linux)]
-    twice = [name_of(c) for c in off_cmds if name_of(c) in mac and not re.match(r"PION_P[0-9]+_ALL=1 ", strip_mark(c))]
-    ok = not lost and not twice
+    # Check both sides of each split, including the actual no-flags list.
+    mac = [strip_mark(c) for c in ci_list("verify-all", {})]
+    off = ci_list("verify-all", {"MODE": "e2e-offloaded"})
+    local = [strip_mark(c) for c in ci_list("verify-all", {"MODE": "full"})]
+    linux = [{name_of(c) for c in ci_list("test-linux", env)}
+             for env in ({"PION_SKIP_WASM_PLUGIN_JS_E2E": "1"}, {})]
+    site = 'sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"'
+    j1 = 'PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"'
+    splits = {site: "SITE_SKIP_LAYOUT=1 " + site, j1: "PION_J1_RC_ONLY=1 " + j1}
+    for cmd in mac:
+        m = re.match(r'sh "\$ROOT_DIR/tests/e2e/(p(?:29a|114|116|118|119|120|130|145))_', cmd)
+        if m:
+            splits["PION_%s_ALL=1 %s" % (m[1].upper(), cmd)] = cmd
+    # The backstop also defines a required merge command. Otherwise removing
+    # just the merge side would silently turn a split into a full offload.
+    for cmd in off:
+        m = re.fullmatch(r"PION_(P[0-9]+[A-Z]?)_ALL=1 (.+)", cmd)
+        if m:
+            splits[cmd] = m[2]
+    off_names = [name_of(c) for c in off]
+    mac_names = [name_of(c) for c in mac]
+    local_names = [name_of(c) for c in local]
+    broken = [name_of(full) for full, part in splits.items()
+              if off.count(full) != 1 or off_names.count(name_of(full)) != 1
+              or mac.count(part) != 1 or mac_names.count(name_of(full)) != 1
+              or local.count(full) != 1 or local_names.count(name_of(full)) != 1]
+    site_ok = site_workflow_runs_layout()
+    lost = [name_of(c) for c in off if c != site and not all(name_of(c) in names for names in linux)]
+    twice = [name_of(c) for c in off if name_of(c) in mac_names and c not in splits]
+    ok = bool(site_ok) and not (lost or twice or broken)
     bad |= not ok
-    print("[%s] %d suites off the macOS E2E list, all in the Linux x86_64 and ARM64 lists%s%s" % (
-        "PASS" if ok else "FAIL", len(off_cmds),
+    print("[%s] %d macOS backstop commands: Linux lists and site workflow, split suites once in full mode%s%s%s%s" % (
+        "PASS" if ok else "FAIL", len(off),
         "; not in both Linux lists: " + ", ".join(lost) if lost else "",
-        "; still in the macOS list: " + ", ".join(twice) if twice else ""))
+        "; still in the macOS list: " + ", ".join(twice) if twice else "",
+        "; incomplete or duplicate split: " + ", ".join(broken) if broken else "",
+        "" if site_ok else "; site.yml must run the complete site/run_e2e.sh"))
     if bad:
         print("FAIL: E2E shards: run `python3 scripts/e2e-shards.py rebalance` "
               "(and refresh the times with `python3 scripts/e2e-shards.py table <run-id>...` when they are stale)")

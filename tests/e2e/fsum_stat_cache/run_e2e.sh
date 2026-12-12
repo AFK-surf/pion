@@ -46,6 +46,9 @@ sha256_of() {
   fi
 }
 
+# Sections 1-11 and 12-14 have separate fixtures. Keep 12 and 13
+# together: they share the checked-input and diagnostic helpers.
+summary_cases() {
 SRC="$TMP_DIR/pkg"
 CAS="$TMP_DIR/cas"
 mkdir -p "$SRC"
@@ -689,6 +692,9 @@ PY
   fi
 done
 echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
+}
+
+checked_input_cases() {
 echo "=== fsum/hstat/osha [12/14]: type-checked input sets for C exports and thread boundaries ==="
 # Legal body-only versions keep the package signature, so units built in
 # different builds can all hit for a combination never checked as a whole.
@@ -1409,4 +1415,7 @@ mg_writer left TABLE 2
 mg_check left 2 1
 mg_writer right TABLE 3
 mg_check restored 3 2
+}
+
+e2e_pair summary_cases checked_input_cases
 echo "[PASS] fsum_stat_cache"

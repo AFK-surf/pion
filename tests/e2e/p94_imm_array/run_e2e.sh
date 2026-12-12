@@ -11,6 +11,7 @@ CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
 export PION_CACHE_DIR="$CAS_DIR"
 
+array_cases() {
 # =====================================================================
 # Part 1: Core ImmArray semantics (Native + Wasm32 parity)
 # =====================================================================
@@ -415,6 +416,9 @@ if "$ASAN_CC" -fsanitize=address "$TMP_DIR/asan_probe.c" -o "$TMP_DIR/asan_probe
   echo "PASS: J3 ASan/LSan (core + multithreaded 0 leaks)"
 fi
 
+}
+
+package_cases() {
 # =====================================================================
 # Part 4: Cross-package .pionsig / .pionstub round-trip (Native + Wasm32)
 # =====================================================================
@@ -1759,6 +1763,9 @@ if command -v node >/dev/null 2>&1; then
 fi
 echo "PASS: J3 R15-R20 cross-pkg mono alias-conflict, strict lexical alias lookup, canonical default-arg priority, value-pos EPath order, scalarization & enum-clash isolation (dev+release, Native + Wasm32 + SSA)"
 
+}
+
+bytes_cases() {
 # =====================================================================
 # Part 5: extract-lean CLI smoke test
 # =====================================================================
@@ -2450,4 +2457,12 @@ if command -v node >/dev/null 2>&1; then
 fi
 echo "PASS: static immortal ImmArray/ImmBytes + pure extern C init_consts elision (Native dev+rel+MT+SSA + Wasm32 0-import)"
 
+}
+
+value_cases() {
+  array_cases
+  bytes_cases
+}
+
+e2e_pair value_cases package_cases
 echo "=== ALL J3 ImmArray E2E CHECKS PASSED ==="

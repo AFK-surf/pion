@@ -45,6 +45,21 @@ if [ ! -x "$QBE" ]; then
   exit 1
 fi
 
+HOST_S="$(uname -s)"
+HOST_M="$(uname -m)"
+HOST_CHECKS=1
+DUMP_TARGETS="amd64_sysv arm64_apple arm64"
+case "$HOST_S/$HOST_M" in
+  Darwin/arm64|Darwin/aarch64)
+    if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+      HOST_CHECKS=0
+      DUMP_TARGETS="amd64_sysv arm64"
+    elif [ "${PION_P114_ALL:-0}" != 1 ]; then
+      DUMP_TARGETS=arm64_apple
+    fi ;;
+esac
+
+if [ "$HOST_CHECKS" = 1 ]; then
 python3 -E "$DIR/ref.py" > "$TMP_DIR/expected.txt"
 LINES=$(wc -l < "$TMP_DIR/expected.txt" | tr -d ' ')
 if [ "$LINES" -ne 36 ]; then
@@ -139,15 +154,11 @@ if [ "$ASAN" = 1 ]; then
   done
 fi
 
+fi
+
 # 4. QBE fixture: -d SR structure on three targets, differential on the host.
 mkdir -p "$TMP_DIR/cfg"
 python3 -E "$DIR/gen_cfg.py" "$TMP_DIR/cfg"
-HOST_S="$(uname -s)"
-HOST_M="$(uname -m)"
-DUMP_TARGETS="amd64_sysv arm64_apple arm64"
-case "$HOST_S/$HOST_M" in
-  Darwin/arm64|Darwin/aarch64) [ "${PION_P114_ALL:-0}" = 1 ] || DUMP_TARGETS=arm64_apple ;;
-esac
 for T in $DUMP_TARGETS; do
   "$QBE" -t "$T" -d SR -o /dev/null "$TMP_DIR/cfg/cfg.ssa" 2> "$TMP_DIR/cfg/sr_$T.txt"
   python3 -E "$DIR/check_dump.py" "$TMP_DIR/cfg/sr_$T.txt" "$TMP_DIR/cfg/expect.txt" "$T"
@@ -155,6 +166,10 @@ done
 # Only the fixed amd64_sysv dump feeds the five checker mutations.
 if [ "$DUMP_TARGETS" != arm64_apple ]; then
   python3 -E "$DIR/mutate_dump.py" "$TMP_DIR/cfg/sr_amd64_sysv.txt" "$TMP_DIR/cfg/expect.txt" "$DIR/check_dump.py" "$TMP_DIR/cfg"
+fi
+if [ "$HOST_CHECKS" = 0 ]; then
+  echo "PASS: p114_qbe_jtbl_edge_spill (non-Apple dumps)"
+  exit 0
 fi
 "$CC_BIN" -O1 -c "$TMP_DIR/cfg/check.c" -o "$TMP_DIR/cfg/check.o"
 fixture_run() { # $1 label, $2 object or assembly file

@@ -11,6 +11,17 @@ mkdir -p "$CAS_DIR"
 CC_BIN="${CC:-cc}"
 RT_LIB="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 UNAME_S=$(uname -s)
+UNAME_M=$(uname -m)
+# Only fixed-target object checks move to Linux and the daily Mac backstop.
+CHECK_OBJECTS=1
+HOST_CHECKS=1
+if [ "$UNAME_S" = Darwin ]; then
+  if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+    HOST_CHECKS=0
+  elif [ "${PION_P29A_ALL:-0}" != 1 ]; then
+    CHECK_OBJECTS=0
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 1. All 9 POSIX / mobile targets: --emit-asm + target ISA signature check
@@ -26,6 +37,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
+if [ "$HOST_CHECKS" = 1 ]; then
 check_asm_target() {
   tgt="$1"
   pat="$2"
@@ -376,10 +388,12 @@ else
   echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple amd64_apple / Xcode SDK link checks"
 fi
 
+fi
+
 # ---------------------------------------------------------------------------
 # 5. Direct ELF64 AArch64 emission for arm64 / android_arm64 (zero assembler)
 # ---------------------------------------------------------------------------
-echo "=== P29-A [5/5] Direct ELF64 AArch64 (arm64 / android_arm64, zero-CC + vararg/TLS/SHN_XINDEX) ==="
+echo "=== P29-A [5/5] AArch64 ELF (workspace archive=$HOST_CHECKS, standalone objects=$CHECK_OBJECTS) ==="
 
 check_arm64_elf() {
   obj_path="$1"
@@ -431,6 +445,7 @@ if exp_d:
 PYEOF
 }
 
+if [ "$CHECK_OBJECTS" = 1 ]; then
 cat > "$TMP_DIR/elf_kernel.pion" <<'EOF'
 pub fn internal_helper(a : Int64, b : Int64) -> Int64 { a + b }
 pub extern "C" fn elf_api_calc(a : Int64, b : Int64) -> Int64 = "elf_api_calc" {
@@ -454,7 +469,10 @@ CC=/nonexistent-cc-must-not-run PION_ANDROID_CC=/nonexistent-ndk-clang-must-not-
   "$PIONC" build --target android_arm64 --emit-obj "$ANDROID_ARM64_ELF_O" "$TMP_DIR/elf_kernel.pion"
 check_arm64_elf "$ANDROID_ARM64_ELF_O" "pion_fn_internal_helper" "elf_api_calc"
 echo "  [direct ELF64 OK] arm64 & android_arm64 --emit-obj with CC=/nonexistent (STV_HIDDEN/DEFAULT + .note.GNU-stack)"
+fi
 
+if [ "$HOST_CHECKS" = 1 ]; then
+# Keep the Darwin AR override below and the archiver used again in section 7.
 FAKE_AND_DIR="$TMP_DIR/fake_android_rt"
 mkdir -p "$FAKE_AND_DIR"
 # A stand-in for llvm-ar emitting a portable GNU ar archive (Apple `ar rcs` runs
@@ -513,6 +531,9 @@ for obj in objects:
 PY
 echo "  [direct ELF64 ws OK] arm64 --jobs 2 workspace ($ELF_WS_COUNT .o objects, CC=/nonexistent)"
 
+fi
+
+if [ "$CHECK_OBJECTS" = 1 ]; then
 # Direct QBE ELF64 edge verification: vararg (192B), TLS (.tdata/.tbss), common, mapping symbols ($x/$d), and 66K-section SHN_XINDEX.
 QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
 if [ ! -x "$QBE_BIN" ]; then
@@ -721,7 +742,6 @@ fi
 echo "  [direct ELF64 amd64_sysv QBE OK] 100K-section + 0xff00-boundary SHN_XINDEX"
 
 # On native Linux AArch64, link and execute the direct-emitted vararg + TLS object with C!
-UNAME_M=$(uname -m)
 if [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
   cat > "$TMP_DIR/a64_edge_main.c" <<'EOF'
 #include <stdint.h>
@@ -901,7 +921,9 @@ EOF
   "$TMP_DIR/x64_jtbl_bin"
 fi
 echo "  [x86-64 compact/jtbl relax OK] relaxed short jae + aligned inline jtbl verified on ELF64 & COFF"
+fi
 
+if [ "$HOST_CHECKS" = 1 ]; then
 echo "=== P29-A [7/7] Cross-target PION_RT_LIB arch/ABI validation & auto cross-rt fallback ==="
 # 7a. Cross --emit-obj / --emit-staticlib with UNSET PION_RT_LIB must NEVER invoke any C compiler
 FAKE_ZERO_LOG="$TMP_DIR/fake_zero_cc.log"
@@ -1206,5 +1228,7 @@ if grep -qE '^(COMPILE|LINK) ' "$FAKE_AND_LOG"; then
 fi
 [ -s "$TMP_DIR/cross_single_bin2" ]
 echo "  [cross PION_RT_LIB OK] zero-CC staticlib/obj/--no-main, auto cross-rt fallback on host PION_RT_LIB, matching PION_RT_LIB reuse, multi-file exe link, warm bin CAS hit, and clear mismatch error"
+
+fi
 
 echo "p29a_multi_target E2E: OK"

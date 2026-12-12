@@ -10,6 +10,7 @@
 #       sign-bit/sNaN bit parity, Double math/NaN comparisons, bottom-tested while
 #       loops with &&/||/break/continue, and integer div/rem/shift edge cases).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -17,6 +18,14 @@ WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Both Linux hosts and the daily macOS backstop compare against Node.
+# Keep every native build and PIR comparison on the macOS merge path.
+RUN_WASM=0
+if [ "$(uname -s)" != Darwin ] || [ "${PION_P145_ALL:-0}" = 1 ]; then
+  if command -v node >/dev/null 2>&1; then RUN_WASM=1; fi
+fi
+
+pilot_and_trap_cases() {
 cat > "$TMP_DIR/pir_diff.pion" <<'PION'
 #derive(Eq)
 val struct Pair32 {
@@ -1442,7 +1451,7 @@ if ! cmp -s "$TMP_DIR/out_dev_0.txt" "$TMP_DIR/out_release_1.txt"; then
 fi
 
 # Wasm32 --release differential parity (when node is available).
-if command -v node >/dev/null 2>&1; then
+if [ "$RUN_WASM" = 1 ]; then
   for PIR in 0 1; do
     WASM="$TMP_DIR/pir_diff_${PIR}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_wasm_${PIR}" PION_PIR="$PIR" \
@@ -1842,7 +1851,7 @@ if ! cmp -s "$TMP_DIR/p33_out_dev_0.txt" "$TMP_DIR/p33_out_release_1.txt"; then
   echo "FAIL: p145_pir_diff P3-3 dev vs release mismatch" >&2
   exit 1
 fi
-if command -v node >/dev/null 2>&1; then
+if [ "$RUN_WASM" = 1 ]; then
   for PIR in 0 1; do
     WASM="$TMP_DIR/p33_wasm_${PIR}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p33_wasm_${PIR}" PION_PIR="$PIR" \
@@ -2003,7 +2012,7 @@ for MODE in dev release; do
     fi
   done
 done
-if command -v node >/dev/null 2>&1; then
+if [ "$RUN_WASM" = 1 ]; then
   for PIR in 0 1; do
     WASM="$TMP_DIR/p34_wasm_${PIR}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p34_wasm_${PIR}" PION_PIR="$PIR" \
@@ -2129,6 +2138,9 @@ for TSPEC in \
   done
 done
 
+}
+
+lowering_cases() {
 # P4 Astra R1 P0 regression: flat-array copy `rows[1] = rows[0]` followed by
 # `rows.push(...)` and a constant tail must execute `rows.push` on both Native
 # and Wasm32 across dev/release and PIR=0/1.
@@ -2166,7 +2178,7 @@ for PIR in 0 1; do
       echo "FAIL: p4_flat_copy_push native PIR=$PIR $MODE got '$POUT', want '7:3:1:10'" >&2
       exit 1
     fi
-    if command -v node >/dev/null 2>&1; then
+    if [ "$RUN_WASM" = 1 ]; then
       PWASM="$TMP_DIR/p4_fcp_${PIR}_${MODE}.wasm"
       PION_CACHE_DIR="$TMP_DIR/cas_fcpw_${PIR}_${MODE}" PION_PIR="$PIR" \
         "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p4_flat_copy_push.pion"
@@ -2298,7 +2310,7 @@ for PIR in 0 1; do
       echo "FAIL: p51_tco_trma_parity native PIR=$PIR $MODE got '$POUT', want '21:44:18:2:7:99:3:3'" >&2
       exit 1
     fi
-    if command -v node >/dev/null 2>&1; then
+    if [ "$RUN_WASM" = 1 ]; then
       PWASM="$TMP_DIR/p51_tco_${PIR}_${MODE}.wasm"
       PION_CACHE_DIR="$TMP_DIR/cas_p51w_${PIR}_${MODE}" PION_PIR="$PIR" \
         "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p51_tco_trma_parity.pion"
@@ -2386,7 +2398,7 @@ for PIR in 0 1; do
       echo "FAIL: p52a_runtime_ops_parity native PIR=$PIR $MODE got '$POUT', want '1:1:1:3:377'" >&2
       exit 1
     fi
-    if command -v node >/dev/null 2>&1; then
+    if [ "$RUN_WASM" = 1 ]; then
       PWASM="$TMP_DIR/p52a_ops_${PIR}_${MODE}.wasm"
       PION_CACHE_DIR="$TMP_DIR/cas_p52aw_${PIR}_${MODE}" PION_PIR="$PIR" \
         "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p52a_runtime_ops_parity.pion"
@@ -2633,7 +2645,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     PWASM="$TMP_DIR/p_pop_1_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_popw_${MODE}" PION_PIR=1 \
       "$PIONC" build $FLAG --target wasm32 -o "$PWASM" "$TMP_DIR/p_array_pop_boxed_none.pion"
@@ -2775,7 +2787,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     VWASM="$TMP_DIR/p52b_1_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p52bw_${MODE}" PION_PIR=1 \
       "$PIONC" build $FLAG --target wasm32 -o "$VWASM" "$TMP_DIR/p52b_vc.pion"
@@ -3154,7 +3166,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     P3WASM="$TMP_DIR/p53a_1_${MODE}.wasm"
     P3WSTATS="$TMP_DIR/p53a_1_${MODE}.wasm.err"
     if ! PION_CACHE_DIR="$TMP_DIR/cas_p53aw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
@@ -3298,7 +3310,7 @@ for MODE in dev rel; do
     echo "FAIL: dyn_trait native $MODE got '$DYN_OUT'" >&2
     exit 1
   fi
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     DYN_WASM="$TMP_DIR/dyn_p53b_${MODE}.wasm"
     DYN_WERR="$TMP_DIR/dyn_p53b_${MODE}.wasm.err"
     PION_CACHE_DIR="$TMP_DIR/cas_dyn_p53bw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
@@ -3486,7 +3498,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     B_WASM="$TMP_DIR/p53b_${MODE}.wasm"
     B_WERR="$TMP_DIR/p53b_${MODE}.wasm.err"
     PION_CACHE_DIR="$TMP_DIR/cas_p53bw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
@@ -3670,7 +3682,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     G_WASM="$TMP_DIR/p54a_${MODE}.wasm"
     G_WERR="$TMP_DIR/p54a_${MODE}.wasm.err"
     PION_CACHE_DIR="$TMP_DIR/cas_p54aw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
@@ -3767,7 +3779,7 @@ for MODE in dev rel; do
     echo "FAIL: p54a_xpkg native $MODE got '$GOT_X', want '$WANT_XPKG'" >&2
     exit 1
   fi
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     X_WASM="$TMP_DIR/p54a_xpkg_${MODE}.wasm"
     X_WERR="$TMP_DIR/p54a_xpkg_${MODE}.wasm.err"
     PION_CACHE_DIR="$TMP_DIR/cas_p54a_xpkgw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
@@ -3785,7 +3797,7 @@ for MODE in dev rel; do
   fi
 done
 
-if command -v node >/dev/null 2>&1; then
+if [ "$RUN_WASM" = 1 ]; then
   PION_CACHE_DIR="$TMP_DIR/cas_p54a_prof" PION_PIR=1 \
     "$PIONC" run --target wasm32 --profile=alloc --retained --sample-rate 1 \
     --profile-out "$TMP_DIR/p54a_wasm_prof.json" "$TMP_DIR/p54a_gaps.pion" > /dev/null
@@ -3900,7 +3912,7 @@ for MODE in dev rel; do
       exit 1
     fi
   done
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     TM_WASM="$TMP_DIR/pir_tm_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_pir_tmw_${MODE}" PION_PIR=1 \
       "$PIONC" build $FLAG --target wasm32 -o "$TM_WASM" "$TMP_DIR/pir_tuple_match_guarded.pion"
@@ -4081,7 +4093,7 @@ for MODE in dev rel; do
     printf 'got:\n%s\nwant:\n%s\n' "$GOT_P54B" "$WANT_P54B" >&2
     exit 1
   fi
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     P54B_WASM="$TMP_DIR/p54b_gaps_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_p54bw_${MODE}" PION_PIR_STATS=1 \
       "$PIONC" build $FLAG --target wasm32 -o "$P54B_WASM" "$TMP_DIR/p54b_gaps/pkg_app"
@@ -4198,7 +4210,7 @@ for MODE in dev rel; do
     echo "FAIL: ptrsem native $MODE mismatch: got=$GOT_PTR want=$WANT_PTRSEM" >&2
     exit 1
   fi
-  if command -v node >/dev/null 2>&1; then
+  if [ "$RUN_WASM" = 1 ]; then
     PTR_WASM="$TMP_DIR/ptrsem_${MODE}.wasm"
     PION_CACHE_DIR="$TMP_DIR/cas_ptrsemw_${MODE}" "$PIONC" build $FLAG --target wasm32 -o "$PTR_WASM" "$TMP_DIR/ptrsem.pion"
     GOT_PTRW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PTR_WASM" | tr -d '\r')"
@@ -4209,4 +4221,7 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag + Track 2B-1 inline ptrsem parity + Ptr/integer as casts)"
+}
+
+e2e_pair pilot_and_trap_cases lowering_cases
+echo "PASS: p145_pir_diff (4x native, Wasm32=$RUN_WASM + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag + Track 2B-1 inline ptrsem parity + Ptr/integer as casts)"

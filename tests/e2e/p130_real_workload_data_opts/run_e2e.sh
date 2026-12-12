@@ -36,6 +36,7 @@
 # through check.py on the .wasm module
 # (PION_NO_WASM_OPT=1). Every build uses its own empty cache directory.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 unset PION_TARGET || true
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -47,7 +48,16 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 GEN="$TMP_DIR/gen"
 mkdir -p "$GEN"
 python3 -E "$DIR/gen.py" "$GEN"
-if ! command -v node >/dev/null 2>&1; then
+RUN_WASM=1
+HOST_CHECKS=1
+if [ "$(uname -s)" = Darwin ]; then
+  if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+    HOST_CHECKS=0
+  elif [ "${PION_P130_ALL:-0}" != 1 ]; then
+    RUN_WASM=0
+  fi
+fi
+if [ "$RUN_WASM" = 1 ] && ! command -v node >/dev/null 2>&1; then
   echo "FAIL: node is required for the Wasm32 leg of P130" >&2
   exit 1
 fi
@@ -84,16 +94,20 @@ case "$(uname -s)" in
   *) ASAN_OPTS="detect_leaks=1:halt_on_error=1" ;;
 esac
 ASAN=0
-if "$CC_BIN" -fsanitize=address -x c - -o "$TMP_DIR/asan_probe" <<'PROBE' >/dev/null 2>&1
+ASAN_LIB="$TMP_DIR/libpionrt_asan.a"
+if [ "$HOST_CHECKS" = 1 ] && "$CC_BIN" -fsanitize=address -x c - -o "$TMP_DIR/asan_probe" <<'PROBE' >/dev/null 2>&1
 int main(void) { return 0; }
 PROBE
 then
-  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"
   ASAN=1
 fi
 
+check_programs() {
+expected_count=$1
+shift
 N=0
-for PROG in strings ints records sparse sparsecap collide edges; do
+for PROG in "$@"; do
   SRC="$GEN/$PROG.pion"
   EXP="$GEN/$PROG.expected"
   [ -s "$EXP" ] || { echo "FAIL: p130 $PROG has no reference output" >&2; exit 1; }
@@ -101,30 +115,36 @@ for PROG in strings ints records sparse sparsecap collide edges; do
     FLAG=""
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${PROG}_$MODE"
-    if [ "$PROG" = "records" ]; then
-      build $FLAG -o "$BASE" "$SRC"
-    else
-      build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
-      python3 -E "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
+    if [ "$HOST_CHECKS" = 1 ]; then
+      if [ "$PROG" = "records" ]; then
+        build $FLAG -o "$BASE" "$SRC"
+      else
+        build $FLAG --emit-ssa "$BASE.ssa" -o "$BASE" "$SRC"
+        python3 -E "$DIR/check.py" ssa "$PROG" "$BASE.ssa" "$GEN"
+      fi
+      "$BASE" > "$BASE.out" 2> "$BASE.err"
+      same_output "$PROG $MODE native" "$EXP" "$BASE.out"
+      no_stderr "$PROG $MODE native" "$BASE.err"
     fi
-    "$BASE" > "$BASE.out" 2> "$BASE.err"
-    same_output "$PROG $MODE native" "$EXP" "$BASE.out"
-    no_stderr "$PROG $MODE native" "$BASE.err"
-    PION_NO_WASM_OPT=1 build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC"
-    case "$PROG" in
-      sparse | sparsecap) python3 -E "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
-    esac
-    node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
-    same_output "$PROG $MODE Wasm32" "$EXP" "$BASE.wout"
-    no_stderr "$PROG $MODE Wasm32" "$BASE.werr"
-    echo "p130 $PROG $MODE: SSA checks, native and Wasm32 output equal the reference"
+    if [ "$RUN_WASM" = 1 ]; then
+      PION_NO_WASM_OPT=1 build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC"
+      case "$PROG" in
+        sparse | sparsecap) python3 -E "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
+      esac
+      node "$WASM_RT" "$BASE.wasm" > "$BASE.wout" 2> "$BASE.werr"
+      same_output "$PROG $MODE Wasm32" "$EXP" "$BASE.wout"
+      no_stderr "$PROG $MODE Wasm32" "$BASE.werr"
+    fi
+    echo "p130 $PROG $MODE: output matches the reference (native=$HOST_CHECKS, Wasm32=$RUN_WASM)"
   done
+  N=$((N + 1))
+  [ "$HOST_CHECKS" = 1 ] || continue
   case "$PROG" in
     ints | records | collide | edges)
       if [ "$ASAN" -eq 1 ]; then
         BASE="$TMP_DIR/${PROG}_asan"
         build --release --emit-asm "$BASE.s" "$SRC"
-        "$CC_BIN" -fsanitize=address -g -O1 "$BASE.s" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$BASE"
+        "$CC_BIN" -fsanitize=address -g -O1 "$BASE.s" "$ASAN_LIB" -lm -lpthread -o "$BASE"
         ASAN_OPTIONS="$ASAN_OPTS" "$BASE" > "$BASE.out" 2> "$BASE.err"
         same_output "$PROG ASan/LSan" "$EXP" "$BASE.out"
         no_stderr "$PROG ASan/LSan" "$BASE.err"
@@ -134,9 +154,19 @@ for PROG in strings ints records sparse sparsecap collide edges; do
       fi
       ;;
   esac
-  N=$((N + 1))
 done
-[ "$N" -eq 7 ]
+[ "$N" -eq "$expected_count" ]
+}
+
+# The generator and ASan archive are read-only. Each group writes to its
+# own directory on Darwin. The entry tests consume ints_dev.ssa.
+data_cases() {
+  check_programs 5 strings records sparse sparsecap edges
+}
+
+entry_cases() {
+check_programs 2 ints collide
+[ "$HOST_CHECKS" = 1 ] || return 0
 
 # --entry-symbol renames the entry point to the names the first word table
 # would take: the tables avoid it, the static library links and runs.
@@ -205,4 +235,7 @@ same_output "twopkg --entry-symbol $DEP_SYM" "$GEN/twopkg.expected" "$TP/host.ou
 no_stderr "twopkg --entry-symbol $DEP_SYM" "$TP/host.err"
 echo "p130 twopkg: --entry-symbol $DEP_SYM warm == cold objects ($(wc -l < "$TP/cold.members" | tr -d ' ')), output equals the reference"
 
+}
+
+e2e_pair data_cases entry_cases
 echo "PASS: p130_real_workload_data_opts"
