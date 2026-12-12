@@ -3299,6 +3299,59 @@ test "sig: emit_file_sig_entries_lite parity and Tier 2 escalation" {
 }
 
 ///|
+test "sig: cfalias data chains stay lite and callable chains escalate" {
+  let a = parse_source("a.pion", "let A : Int = B\nlet V : Box = U\nfn read() -> Int { A + V.n }\n")
+  let b = parse_source("b.pion", "let B : Int = C\nlet C : Int = 41\nstruct Box { n : Int }\nlet U : Box = Box::{ n: 1 }\n")
+  assert_eq(a.diagnostics.length(), 0)
+  assert_eq(b.diagnostics.length(), 0)
+  let lite = [emit_file_sig_entries_lite(a.file), emit_file_sig_entries_lite(b.file)]
+  let full = [emit_file_sig_entries(a.file), emit_file_sig_entries(b.file)]
+  assert_true(lite[0].contains("#cfalias A|B\n"), "expected an alias row")
+  let expected = compute_const_init_plan_from_sigs_full(full)
+  match sig_try_const_plan_from_sigs_fast(lite) {
+    Some(plan) => {
+      assert_true(sig_const_init_plans_equal(plan, expected), "alias order or hash changed")
+      assert_true(sigt_order_before(plan.order, "C", "B") && sigt_order_before(plan.order, "B", "A"), "lost alias edge")
+      assert_true(sigt_order_before(plan.order, "U", "V"), "lost data field alias")
+    }
+    None => assert_true(false, "data-only aliases must stay on Tier 1")
+  }
+  let common = "struct Cb { f : (Int) -> Int }\nfn plus(x : Int) -> Int { x + Z }\nfn apply(f : (Int) -> Int) -> Int { f(1) }\nlet Z : Int = 41\n"
+  let funcs = "let F : (Int) -> Int = plus\nlet G : (Int) -> Int = F\n"
+  let boxes = "let S : Cb = Cb::{ f: plus }\nlet T : Cb = S\n"
+  let cases = [
+    funcs + "let X : Int = G(1)\n",
+    funcs + "let X : Int = apply(G)\n",
+    funcs + "let S : Cb = Cb::{ f: G }\nlet X : Int = (S.f)(1)\n",
+    boxes + "let X : Int = (T.f)(1)\n",
+  ]
+  for src in cases {
+    let p = parse_source("a.pion", src)
+    let q = parse_source("z.pion", common)
+    assert_eq(p.diagnostics.length(), 0)
+    assert_true(
+      summarize_file_sigs_try_lite("aliases", [emit_file_sig_entries_lite(p.file), emit_file_sig_entries_lite(q.file)]) is None,
+      "a callable alias must escalate: " + src,
+    )
+    sigt_assert_cfdef_order("aliases", ["a.pion", "z.pion"], [src, common], "Z", "X")
+  }
+  // Reject callable roots even before a direct call would trigger the call guard.
+  for src in [funcs, boxes, "let A : Int = Z\nlet M : AtomicInt = AtomicInt::new(A)\n"] {
+    let p = parse_source("x.pion", common + src)
+    assert_eq(p.diagnostics.length(), 0)
+    assert_true(summarize_file_sigs_try_lite("esc", [emit_file_sig_entries_lite(p.file)]) is None, src)
+  }
+}
+
+///|
+test "typed feff digest includes empty units and preserves row order" {
+  let rows = [["#feff z||||", "#feff a|A|||"], [], ["#feff m||||"]]
+  let encoded = "tfeff1\nu:0\n#feff z||||\n#feff a|A|||\nu:1\nu:2\n#feff m||||\n"
+  assert_eq(typed_feff_digest(rows), cas_sha256_hex(encoded))
+  assert_eq(parse_typed_feff_per_file(rows).length(), 3)
+}
+
+///|
 /// Plans every planner computes for `sources` (tc demand == tc full, AST-only,
 /// and the warm-build `summarize_file_sigs` over full AST sigs with
 /// `summarize_file_sigs_try_lite` either escalating or agreeing with it), and

@@ -29410,6 +29410,22 @@ fn drv_read_usig_peff(
     !drv_cas_pin_and_verify_ex(world, cache_dir, pin, [uk], [peff_p], false) {
     return None
   }
+  drv_read_pinned_peff(world, peff_p, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
+}
+
+///|
+/// The caller has verified the path under the index lock (or directly for
+/// a read-only cache). Always validate the full contents after opening it.
+fn drv_read_pinned_peff(
+  world : World,
+  peff_p : String,
+  compiler_fp : String,
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  src_hash : String,
+  env_sigs_hash : String,
+) -> Option[Array[String]] {
   match fs_read_if_exists(world, peff_p) {
     Ok(Some(t)) =>
       drv_usig_peff_decode(t, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
@@ -29454,7 +29470,7 @@ fn drv_unit_sigs_hash(obj_sig_base : String, typed_feff_hash : String, n_units :
 ///|
 /// Writes the `.peff` sidecar of every unit selected by `write_unit` from the per-unit
 /// type-checked rows `per_file` (each bound to its source hash and the package
-/// `sigs_hash`), and returns the merged map and digest of all units' rows.
+/// `sigs_hash`), and returns the digest of all units' rows.
 fn drv_write_usig_peffs(
   world : World,
   cache_dir : String,
@@ -29469,7 +29485,7 @@ fn drv_write_usig_peffs(
   write_unit : Array[Bool],
   new_keys : Array[String],
   new_sizes : Array[Int64],
-) -> (Map[String, SigFnEffect], String) {
+) -> String {
   let n_units = paths.length()
   let mut ui = 0
   while n_units > 1 && ui < n_units {
@@ -29482,7 +29498,7 @@ fn drv_write_usig_peffs(
     }
     ui = ui + 1
   }
-  merge_typed_feff_per_file(per_file)
+  typed_feff_digest(per_file)
 }
 
 ///|
@@ -30269,7 +30285,7 @@ fn drv_is_ascii_digits(s : String) -> Bool {
 /// True when `prep`'s resolved constant-initialization summary is guaranteed
 /// to match `summarize_file_sigs` on the per-unit `.sig` texts without running
 /// the full `.sig` planner: either the package has no top-level constants, or
-/// every `#cdep` row in `prep.const_units` has no `#cfalias`/`#cfspread` rows,
+/// the constant units have only data aliases, no spreads or callable fields,
 /// plain identifier name/reads, and strictly allowlisted calls (empty or
 /// unshadowed `ctor?:<builtin>::<ident>`, `<builtin>::<ident>@<digits>`, or
 /// `ctor?:Some|Ok|Err`).
@@ -30286,6 +30302,8 @@ fn drv_cold_fsum_is_sig_safe(
     return true
   }
   let tc = prep.tc
+  let aliases : Array[String] = []
+  let call_reads : Map[String, Bool] = Map([])
   let mut ci = 0
   while ci < prep.const_units.length() {
     let ui = prep.const_units[ci]
@@ -30301,8 +30319,20 @@ fn drv_cold_fsum_is_sig_safe(
     let mut li = 0
     while li < lines.length() {
       let line = lines[li]
-      if drv_starts_with(line, "#cfalias ") ||
-        drv_starts_with(line, "#cfspread ") {
+      if drv_starts_with(line, "#cfalias ") {
+        let pair = slice_str(line, 9, line.length()).split("|")
+        if pair.length() != 2 || !drv_is_plain_ident(pair[0]) || !drv_is_plain_ident(pair[1]) {
+          return false
+        }
+        // Check every hop, including forward references across files.
+        let rhs = pair[1]
+        if !tc.consts.contains(rhs) || tc.fns.contains(rhs) || tc.extern_fns.contains(rhs) ||
+          tc.consts.get(rhs) is Some(TFn(_, _)) {
+          return false
+        }
+        aliases.push(pair[0])
+      }
+      if drv_starts_with(line, "#cfspread ") {
         return false
       }
       if drv_starts_with(line, "#cfdef ") {
@@ -30331,9 +30361,11 @@ fn drv_cold_fsum_is_sig_safe(
             if !drv_is_plain_ident(r) {
               return false
             }
-            if calls_s.length() > 0 &&
-              (tc.fns.contains(r) || tc.extern_fns.contains(r)) {
-              return false
+            if calls_s.length() > 0 {
+              if tc.fns.contains(r) || tc.extern_fns.contains(r) {
+                return false
+              }
+              call_reads.set(r, true)
             }
             ri = ri + 1
           }
@@ -30342,47 +30374,13 @@ fn drv_cold_fsum_is_sig_safe(
           let calls = calls_s.split(",")
           let mut ki = 0
           while ki < calls.length() {
-            let c = calls[ki]
-            let has_ctor_pre = drv_starts_with(c, "ctor?:")
-            let raw = if has_ctor_pre {
-              slice_str(c, 6, c.length())
-            } else {
-              c
+            let (qual, mem) = match sig_simple_const_call(calls[ki]) {
+              Some(call) => call
+              None => return false
             }
-            let csep = drv_find_substr(raw, "::", 0)
-            if csep > 0 && csep + 2 < raw.length() {
-              let qual = slice_str(raw, 0, csep)
-              let tail = slice_str(raw, csep + 2, raw.length())
-              let mem = if has_ctor_pre {
-                tail
-              } else {
-                let at = drv_find_substr(tail, "@", 0)
-                if at <= 0 || at + 1 >= tail.length() {
-                  return false
-                }
-                let arity = slice_str(tail, at + 1, tail.length())
-                if !drv_is_ascii_digits(arity) {
-                  return false
-                }
-                slice_str(tail, 0, at)
-              }
+            if qual != "" {
               let ckey = qual + "::" + mem
-              let is_builtin = qual == "AtomicInt" ||
-                qual == "Mutex" ||
-                is_weak_static_path(qual, mem) ||
-                qual == "FixedArray" ||
-                qual == "Array" ||
-                qual == "ImmArray" ||
-                qual == "Map" ||
-                qual == "Bytes" ||
-                qual == "String" ||
-                qual == "StringBuilder" ||
-                qual == "Channel" ||
-                qual == "Option" ||
-                qual == "Result"
-              if !is_builtin ||
-                !drv_is_plain_ident(mem) ||
-                tc.enums.contains(qual) ||
+              if tc.enums.contains(qual) ||
                 tc.structs.contains(qual) ||
                 tc.traits.contains(qual) ||
                 tc.import_aliases.contains(qual) ||
@@ -30393,15 +30391,10 @@ fn drv_cold_fsum_is_sig_safe(
                 tc.extern_fns.contains(ckey) {
                 return false
               }
-            } else if has_ctor_pre &&
-              (raw == "Some" || raw == "Ok" || raw == "Err") {
-              if tc.consts.contains(raw) ||
-                tc.fns.contains(raw) ||
-                tc.extern_fns.contains(raw) ||
-                tc.variant_to_enum.contains(raw) {
-                return false
-              }
-            } else {
+            } else if tc.consts.contains(mem) ||
+              tc.fns.contains(mem) ||
+              tc.extern_fns.contains(mem) ||
+              tc.variant_to_enum.contains(mem) {
               return false
             }
             ki = ki + 1
@@ -30411,6 +30404,12 @@ fn drv_cold_fsum_is_sig_safe(
       li = li + 1
     }
     ci = ci + 1
+  }
+  // A read alongside a call may pass an alias as a callback.
+  for name in aliases {
+    if call_reads.contains(name) {
+      return false
+    }
   }
   true
 }
@@ -31622,28 +31621,40 @@ fn drv_build_targets_with_pin(
     let has_peff : Array[Bool] = []
     let mut n_peff_missing = 0
     if !need_full && n_units > 1 {
+      // One pin flush and locked lstat wave. Per-path results preserve the
+      // other hits if eviction removed a sidecar before the lock was taken.
+      let peff_idxs : Array[Int] = []
+      let peff_keys : Array[String] = []
+      let peff_paths : Array[String] = []
       ui = 0
       while ui < n_units {
-        let hit_opt = if has_usig[ui] {
-          drv_read_usig_peff(
-            world, cache_dir, pin, usig_bases_all[ui], compiler_fp, pkg_name,
-            ui, paths[ui], src_hashes[ui], sigs_hash,
-          )
-        } else {
-          None
-        }
-        match hit_opt {
-          Some(lines) => {
-            typed_per_file.push(lines)
-            has_peff.push(true)
-          }
-          None => {
-            typed_per_file.push([])
-            has_peff.push(false)
-            n_peff_missing = n_peff_missing + 1
-          }
+        typed_per_file.push([])
+        has_peff.push(false)
+        if has_usig[ui] {
+          peff_idxs.push(ui)
+          peff_keys.push(usig_keys_all[ui])
+          peff_paths.push(drv_usig_peff_path(cache_dir, usig_bases_all[ui]))
         }
         ui = ui + 1
+      }
+      let verified = drv_cas_pin_and_verify_batch(world, cache_dir, pin, peff_keys, peff_paths)
+      n_peff_missing = n_units
+      let mut pi = 0
+      while pi < peff_idxs.length() {
+        let idx = peff_idxs[pi]
+        if verified[pi] {
+          match drv_read_pinned_peff(
+            world, peff_paths[pi], compiler_fp, pkg_name, idx, paths[idx], src_hashes[idx], sigs_hash,
+          ) {
+            Some(lines) => {
+              typed_per_file[idx] = lines
+              has_peff[idx] = true
+              n_peff_missing = n_peff_missing - 1
+            }
+            None => ()
+          }
+        }
+        pi = pi + 1
       }
       need_full = n_peff_missing == n_units
     }
@@ -31791,44 +31802,29 @@ fn drv_build_targets_with_pin(
       }
       None => ""
     }
-    let mut unit_typed_fn_effects : Map[String, SigFnEffect] = Map([])
     let mut typed_feff_hash = ""
     match prep_opt {
       Some(prep) => {
-        let (tm, th) = drv_write_usig_peffs(
+        typed_feff_hash = drv_write_usig_peffs(
           world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
           sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
         )
-        unit_typed_fn_effects = tm
-        typed_feff_hash = th
       }
       None => {
         match pre_sel_opt {
-          Some(pre_sel) => {
-            let (tm, th) = drv_write_usig_peffs(
+          Some(_) => {
+            typed_feff_hash = drv_write_usig_peffs(
               world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
               sigs_hash, typed_per_file, pre_checked, unit_new_keys, unit_new_sizes,
             )
-            unit_typed_fn_effects = tm
-            typed_feff_hash = th
-            pre_sel_opt = Some(PreparedPackage::{
-              ..pre_sel,
-              unit_typed_fn_effects: unit_typed_fn_effects,
-              unit_typed_feff_per_file: typed_per_file,
-            })
           }
-          None => {
-            let (tm, th) = merge_typed_feff_per_file(typed_per_file)
-            unit_typed_fn_effects = tm
-            typed_feff_hash = th
-          }
+          None => typed_feff_hash = typed_feff_digest(typed_per_file)
         }
       }
     }
 
     if n_units <= 1 {
       // Single-unit packages have no sibling files: typed cross-file facts never apply.
-      unit_typed_fn_effects = Map([])
       typed_feff_hash = ""
     }
 
@@ -32125,6 +32121,14 @@ fn drv_build_targets_with_pin(
         Ok(p) => p
       }
     }
+    // Reuse manifest-verified hashes only while every shared object is
+    // pinned. Private copies and regenerated objects use the linker's fresh
+    // memo, including when the early bin lookup falls through to linking.
+    let unit_link_memo = if miss_indices.length() == 0 && pin.lock_handle >= 0L {
+      unit_sha_memo
+    } else {
+      single_file_hash_memo
+    }
     if miss_indices.length() == 0 {
       if usig_todo.length() > 0 {
         match prep_opt {
@@ -32141,14 +32145,19 @@ fn drv_build_targets_with_pin(
           None => ()
         }
       }
-      if unit_new_keys.length() > 0 {
+      if pin.lock_handle >= 0L && (unit_new_keys.length() > 0 || unit_osha_updated.length() > 0) {
         drv_cas_record_batch_and_evict_pinned(
           world,
           cache_dir,
           unit_new_keys,
           unit_new_sizes,
           pin,
+          osha=unit_osha_updated,
         )
+        // A bin miss can still reach the post-emit publication below.
+        while unit_osha_updated.length() > 0 {
+          let _ = unit_osha_updated.pop()
+        }
         while unit_new_keys.length() > 0 {
           let _ = unit_new_keys.pop()
           let _ = unit_new_sizes.pop()
@@ -32174,7 +32183,7 @@ fn drv_build_targets_with_pin(
       let early_pkg_link_key = if prof_mask != 0 {
         pkg_link_key
       } else {
-        drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, single_file_hash_memo, pin)
+        drv_link_content_key(world, cache_dir, pkg_link_key, hit_objs, unit_link_memo, pin)
       }
       match
         drv_try_hit_native_bin(
@@ -32189,7 +32198,7 @@ fn drv_build_targets_with_pin(
           out_bin_arg,
           false,
           single_cc_ver_cache,
-          single_file_hash_memo,
+          unit_link_memo,
           pin,
         )
       {
@@ -32212,6 +32221,9 @@ fn drv_build_targets_with_pin(
       let prep = match prep_opt {
         Some(p) => p
         None => {
+          // Only a selective miss consumes sibling effects. Full preparation
+          // already carries its own map, and a link-only hit needs just the digest.
+          let unit_typed_fn_effects = parse_typed_feff_per_file(typed_per_file)
           let reused_sel = match pre_sel_opt {
             Some(ps) => {
               let mut ok = pre_checked.length() == n_units
@@ -32223,7 +32235,11 @@ fn drv_build_targets_with_pin(
                 ri = ri + 1
               }
               if ok {
-                Some(ps)
+                Some(PreparedPackage::{
+                  ..ps,
+                  unit_typed_fn_effects: unit_typed_fn_effects,
+                  unit_typed_feff_per_file: typed_per_file,
+                })
               } else {
                 None
               }
@@ -33107,7 +33123,7 @@ fn drv_build_targets_with_pin(
       false,
       prof_mask == 0,
       single_cc_ver_cache,
-      single_file_hash_memo,
+      unit_link_memo,
       pin,
     )
     drv_diag_phase(world, diag, "link", unit_link_started)
