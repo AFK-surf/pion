@@ -271,7 +271,7 @@ echo "p116 C driver sanitizers: ${DRV_SAN:-<none>}"
 host_run() { # $1 label, then objects / assembly files
   label=$1
   shift
-  "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN "$F/check.c" "$@" -o "$TMP_DIR/check_$label"
+  "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN "$TMP_DIR/check.o" "$@" -o "$TMP_DIR/check_$label"
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/check_$label" > "$TMP_DIR/check_$label.out" || {
     cat "$TMP_DIR/check_$label.out" >&2
     fail "host $label: C driver reported failures"
@@ -284,6 +284,7 @@ host_run() { # $1 label, then objects / assembly files
   echo "p116 host $label: 14772 checks, bad 0"
 }
 if [ -n "$HT" ]; then
+  "$CC_BIN" -O1 -ffp-contract=off $DRV_SAN -c "$F/check.c" -o "$TMP_DIR/check.o"
   "$QBE" -t "$HT" -o "$TMP_DIR/h_lex.s" "$F/lex.ssa"
   (cd "$F" && "$QBE" -t "$HT" -o "$TMP_DIR/h_mf.s" lexa.ssa lexb.ssa)
   "$QBE" -t "$HT" -o "$TMP_DIR/h_flow.s" "$F/flow.ssa"
@@ -400,7 +401,16 @@ if [ "$ASAN" = 1 ]; then
   echo "p116 prog ASan dev / release: output == ref.py"
 fi
 
-# 3. Checking QBE over every input, four targets.
+# 3. The checking QBE's non-Apple target replays are host independent.
+# Keep the complete Mach-O oracle, both liveness paths, and the system
+# clang assembly checks for *every* target on the macOS merge path.
+TARGETS="amd64_sysv arm64_apple arm64 amd64_win"
+CHECK_TARGETS="$TARGETS"
+EXPECTED=36  # 6 inputs x (4 text + 2 object routes)
+if [ "$HT" = arm64_apple ] && [ "${PION_P116_ALL:-0}" != 1 ]; then
+  CHECK_TARGETS=arm64_apple
+  EXPECTED=12  # 6 inputs x (Apple text + object)
+fi
 mkdir -p "$TMP_DIR/cfg"
 python3 -E "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/gen_cfg.py" "$TMP_DIR/cfg"
 cp "$TMP_DIR/cfg/cfg.ssa" "$F/jtbl_cfg.ssa"
@@ -457,7 +467,7 @@ export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 STATS="$TMP_DIR/stats.txt"
 : > "$STATS"
 NOUT=0
-for T in amd64_sysv arm64_apple arm64 amd64_win; do
+for T in $CHECK_TARGETS; do
   for IN in $INPUTS; do
     B="${IN%.ssa}_$T"
     "$QBE" -t "$T" -o "$TMP_DIR/r_$B.s" "$F/$IN"
@@ -485,13 +495,13 @@ for T in amd64_sysv arm64_apple arm64 amd64_win; do
   [ "$SUNK" -gt 0 ] || fail "$T: jtbl fixture sinks no spill home"
   echo "p116 checking QBE $T: outputs == out/qbe (also with general phi liveness), sunk homes $SUNK"
 done
-[ "$NOUT" -eq 36 ] || fail "compared $NOUT outputs, want 36"
-python3 -E - "$STATS" <<'PYEOF'
+[ "$NOUT" -eq "$EXPECTED" ] || fail "compared $NOUT outputs, want $EXPECTED"
+python3 -E - "$STATS" "$EXPECTED" <<'PYEOF'
 import sys
 tot = {}
 lines = [ln.split() for ln in open(sys.argv[1]).read().split('\n') if ln.strip()]
-if len(lines) != 36:
-    raise SystemExit(f"FAIL: p116 {len(lines)} checking QBE stat lines, want 36")
+if len(lines) != int(sys.argv[2]):
+    raise SystemExit(f"FAIL: p116 {len(lines)} checking QBE stat lines, want {sys.argv[2]}")
 for ln in lines:
     if len(ln) != 18:
         raise SystemExit(f"FAIL: p116 malformed stat line {ln}")
@@ -507,7 +517,7 @@ PYEOF
 # 4. Text outputs assemble for every target clang can assemble for.
 printf '\t.text\n\tnop\n' > "$TMP_DIR/probe.s"
 NASM=0
-for T in amd64_sysv arm64_apple arm64 amd64_win; do
+for T in $TARGETS; do
   case "$T" in
     amd64_sysv) TRIPLE=x86_64-linux-gnu ;;
     arm64_apple) TRIPLE=arm64-apple-macos12 ;;
@@ -517,6 +527,9 @@ for T in amd64_sysv arm64_apple arm64 amd64_win; do
   if command -v clang >/dev/null 2>&1 && clang --target="$TRIPLE" -c "$TMP_DIR/probe.s" -o "$TMP_DIR/probe.o" 2>/dev/null; then
     for IN in $INPUTS; do
       B="${IN%.ssa}_$T"
+      if [ "$CHECK_TARGETS" = arm64_apple ] && [ "$T" != arm64_apple ]; then
+        "$QBE" -t "$T" -o "$TMP_DIR/r_$B.s" "$F/$IN"
+      fi
       clang --target="$TRIPLE" -c "$TMP_DIR/r_$B.s" -o "$TMP_DIR/a_$B.o" || fail "$T $IN: clang --target=$TRIPLE cannot assemble"
       NASM=$((NASM + 1))
     done

@@ -9,6 +9,35 @@ wf() {
   while IFS= read -r _wf_line; do printf '%s\n' "$_wf_line"; done
 }
 
+# Run two independent fixture groups. Keep the Linux pool serial within a
+# suite. On Darwin overlap subprocess waits, with private work and cache
+# directories. Call as a simple command under set -e (never in an if/||).
+e2e_pair() {
+  if [ "$(uname -s)" != Darwin ] || [ "$(/usr/sbin/sysctl -n hw.logicalcpu)" -lt 2 ]; then
+    "$1"
+    "$2"
+    return
+  fi
+  mkdir -p "$TMP_DIR/a/cas" "$TMP_DIR/b/cas"
+  (
+    TMP_DIR="$TMP_DIR/a"
+    export PION_CACHE_DIR="$TMP_DIR/cas"
+    "$1"
+  ) > "$TMP_DIR/a.log" 2>&1 &
+  _pair_a=$!
+  (
+    TMP_DIR="$TMP_DIR/b"
+    export PION_CACHE_DIR="$TMP_DIR/cas"
+    "$2"
+  ) > "$TMP_DIR/b.log" 2>&1 &
+  _pair_b=$!
+  _pair_rc=0
+  wait "$_pair_a" || _pair_rc=$?
+  wait "$_pair_b" || _pair_rc=$?
+  cat "$TMP_DIR/a.log" "$TMP_DIR/b.log"
+  return "$_pair_rc"
+}
+
 # git_fixture_init <dir>: a fixture repository without background maintenance
 # (`git maintenance` / auto-gc), whose lock files come and go under `cp -R` of a
 # fresh repository. Set per repository, not through `GIT_CONFIG_*`: pionc's own

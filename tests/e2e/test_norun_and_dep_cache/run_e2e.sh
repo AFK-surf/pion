@@ -14,8 +14,8 @@ case "$PIONC" in
   *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
 esac
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Helpers in the shell instead of one python3 start-up each (they ran ~30 times;
 # each python3 start costs ~60 ms on the macOS runners). Same bytes, same digests.
@@ -26,6 +26,7 @@ fill_bytes() { # <char> <count> <file>: exactly <count> copies of <char>, no new
   head -c "$2" /dev/zero | tr '\0' "$1" > "$3"
 }
 
+no_run() {
 # ---------------------------------------------------------------------------
 # 1. Single package `--no-run` (dev + --release), failing test NOT executed,
 #    exact ordered test list, direct binary index invocation, warm CAS HIT.
@@ -1035,7 +1036,9 @@ PION_CACHE_DIR="$TMP/cas_xws_iso" PION_GIT_CACHE_DIR="$TMP/iso_git_xws" "$PIONC"
 PION_CACHE_DIR="$TMP/cas_xws_sh" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$OUT_CLIENT/app" -o "$TMP/xws_sh"
 [ "$("$TMP/xws_iso")" = "1" ]
 [ "$("$TMP/xws_sh")" = "1" ]
+}
 
+link_inputs() {
 # `[link.test]` with `search_paths` + `libs` (external static archive `libpayload.a`):
 # 1) Updating `lib/libpayload.a` from returning 7 to returning 8 must invalidate
 #    warm CAS (`testmeta` and `testbin`) so `test --no-run -o` exports a fresh
@@ -1315,7 +1318,9 @@ EOF
     exit 1
   fi
 fi
+}
 
+shared_cache() {
 # `cache prune` and git `fetch` must preserve non-Pion files in `pins/` (`team.pin`,
 # `team.pin.lock`, `team.pin.tmp.1`) AND preserve non-Pion bare repos in `repos-v2/`
 # (`team.git/config` byte-identical), while still reaping stale Pion `<pid>_<ts>_<seq>.pin*`.
@@ -1474,7 +1479,9 @@ import sys
 txt = open(sys.argv[1]).read()
 assert "priv_obj" not in txt and "built good" not in txt, f"printed deleted priv_obj path: {txt!r}"
 PYEOF
+}
 
+link_directives() {
 # R14-1: `[link.test]` and `[link]` `c_sources` containing `#pragma comment(lib, ...)` (`.deplibs`
 # on Linux clang+lld) must bypass binary-level CAS caching so updating the indirectly linked
 # archive invalidates warm `test --no-run -o`, `build -o`, `test` and `bench` binaries (while
@@ -1784,7 +1791,9 @@ EOF
     exit 1
   fi
 fi
+}
 
+testbin_restore() {
 # R15-2: Restoring a normal cached `testbin/<hash>` without execute bits (0664) must NOT
 # produce an unexecutable `ok:true` hit on `--no-run --json`; it must rebuild/repair executable perms.
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
@@ -1819,7 +1828,9 @@ if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
     exit 1
   fi
 fi
+}
 
+link_invalidation() {
 # R16-1: `[link.test] cc_flags = ["@/abs/flags.rsp"]` must bypass cstub/testbin caching so
 # modifying the response file (-DASSET_VALUE=7 -> 8) invalidates warm CAS builds.
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
@@ -2264,5 +2275,23 @@ assert os.path.isabs(b), f"expected abs path for POSIX C:\\suite, got {b!r}"
 assert subprocess.run([b, "0"], cwd=sys.argv[2]).returncode == 0
 PYEOF
 fi
+}
 
+# Keep every cold/warm sequence together. The first group uses PKG1 and
+# the git fixture. The second reuses LIB_PKG and the two payload objects.
+package_cases() {
+  TMP="$TMP_DIR"
+  no_run
+  shared_cache
+  testbin_restore
+}
+
+link_cases() {
+  TMP="$TMP_DIR"
+  link_inputs
+  link_directives
+  link_invalidation
+}
+
+e2e_pair package_cases link_cases
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"

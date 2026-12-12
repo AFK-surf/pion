@@ -46,6 +46,7 @@ run_native_and_wasm() {
   fi
 }
 
+alias_cases() {
 # ============================================================================
 # 1. Diamond same-source dual-alias (lib_a uses `j1`, lib_b uses `j2` -> same
 #    physical `json` package -> `j1::Doc` == `j2::Doc`, Native + Wasm32)
@@ -2143,7 +2144,9 @@ for SYM_NS in checkouts sparse; do
   fi
 done
 echo "20. Legacy writable git checkout repair & symlink fail-closed guard (checkouts+sparse) under fetch --locked --offline -> OK"
+}
 
+monorepo_cases() {
 # 21. Monorepo diamond-dep root_pins convergence (workspace root + explicit member +
 #     cold symlinked PION_CACHE_DIR + aliased local dep isolation) and split-identity
 #     E_TYPE_MISMATCH source-listing fixit across check/build/test.
@@ -3402,6 +3405,11 @@ if [ "$LOCAL_SPLIT_RC" -eq 0 ] || \
   exit 1
 fi
 echo "21. Monorepo diamond same-repo+same-subdir root_pins (URL equivalence, subdir isolation, synthetic tier1>tier2, root package attribution, local-dev fixit) -> OK"
+}
+
+# Section 22 reuses the diamond from section 1. Keep them in one group.
+alias_and_warning_cases() {
+  alias_cases
 
 # ============================================================================
 # 22. W_DUPLICATE_PACKAGE: one package name loaded from several sources (a git
@@ -3628,5 +3636,7 @@ printf '[workspace]\nmembers = ["lib"]\n' > "$DWS/devown/pion.toml"
 dws_warns "own dev copy: lint" "$("$PIONC" lint --json "$DWS/devown")"
 dws_silent "own dev copy: check" "$("$PIONC" check --json "$DWS/devown")"
 echo "23. W_DUPLICATE_PACKAGE per checked closure (disjoint members silent; --package/--exclude/lint/--server) -> OK"
+}
 
+e2e_pair alias_and_warning_cases monorepo_cases
 echo "PASS: wave_j4b_pkg_alias"

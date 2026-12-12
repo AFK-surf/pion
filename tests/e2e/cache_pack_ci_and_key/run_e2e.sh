@@ -35,6 +35,7 @@
 #
 # Usage: sh tests/e2e/cache_pack_ci_and_key/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -63,17 +64,18 @@ fail() {
   exit 1
 }
 
-jget() { # jget <json> <python expr over d>
-  printf '%s' "$1" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$2"
-}
-
-jassert() { # jassert <json> <python expr over d> <what>
-  printf '%s' "$1" | python3 -c '
+jassert() { # jassert <json> <expr over d> <what> [<expr> <what> ...]
+  _json=$1
+  shift
+  printf '%s' "$_json" | python3 -S -c '
 import json, sys
 d = json.load(sys.stdin)
-if not eval(sys.argv[1]):
-    sys.exit("assertion failed: %s\n%s" % (sys.argv[1], json.dumps(d)))
-' "$2" || fail "$3"
+if len(sys.argv) < 3 or len(sys.argv) % 2 != 1:
+    sys.exit("expected expression/description pairs")
+for i in range(1, len(sys.argv), 2):
+    if not eval(sys.argv[i]):
+        sys.exit("assertion failed: %s: %s\n%s" % (sys.argv[i+1], sys.argv[i], json.dumps(d)))
+' "$@"
 }
 
 age_all() { # age_all <dir>: every file one hour old (a restored CI cache)
@@ -100,6 +102,8 @@ echo "=== E2E: cache_pack_ci_and_key ==="
 
 G="git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main -c commit.gpgsign=false"
 
+keys_and_locks() {
+trap cleanup EXIT
 # --- a git library + an app that depends on it (40-hex SHA-1 rev) ------------
 W="$TMP_DIR/w"
 mkdir -p "$W/src/mylib/src" "$W/app"
@@ -128,11 +132,11 @@ KJ1="$(ImageVersion=20240101.1 "$PIONC" cache key --json --locks a.lock)"
 KJ2="$(ImageVersion=20991231.9 ImageOS=other "$PIONC" cache key --json --locks a.lock)"
 [ "$KJ1" = "$KJ2" ] || fail "cache key --json depends on ImageVersion: $KJ1 vs $KJ2"
 echo "cache key -> $KJ1"
-jassert "$KJ1" 'd["ok"] is True and d["key"] == "'"$K_TXT"'"' "text key == JSON key"
-jassert "$KJ1" 'd["os_arch"] in ("linux-x64","linux-arm64","linux-riscv64","darwin-arm64","darwin-x64","win32-x64","win32-arm64")' "os_arch enum"
-jassert "$KJ1" 'all(len(d[k]) == 16 and all(c in "0123456789abcdef" for c in d[k]) for k in ("pion_id","cc_abi","locks_hash"))' "16-hex ids"
-jassert "$KJ1" 'd["key"] == "pion-cas-v1-default-%s-%s-%s-%s" % (d["os_arch"], d["pion_id"], d["cc_abi"], d["locks_hash"])' "key layout"
-jassert "$KJ1" 'd["restore_prefix"] == d["key"][:-len(d["locks_hash"])] and d["restore_prefix"].endswith("-")' "restore_prefix layout"
+jassert "$KJ1" 'd["ok"] is True and d["key"] == "'"$K_TXT"'"' "text key == JSON key" \
+  'd["os_arch"] in ("linux-x64","linux-arm64","linux-riscv64","darwin-arm64","darwin-x64","win32-x64","win32-arm64")' "os_arch enum" \
+  'all(len(d[k]) == 16 and all(c in "0123456789abcdef" for c in d[k]) for k in ("pion_id","cc_abi","locks_hash"))' "16-hex ids" \
+  'd["key"] == "pion-cas-v1-default-%s-%s-%s-%s" % (d["os_arch"], d["pion_id"], d["cc_abi"], d["locks_hash"])' "key layout" \
+  'd["restore_prefix"] == d["key"][:-len(d["locks_hash"])] and d["restore_prefix"].endswith("-")' "restore_prefix layout"
 KN="$("$PIONC" cache key --json)"
 jassert "$KN" 'd["locks_hash"] == "none" and d["key"].endswith("-none")' "no --locks -> none"
 # Order and duplicates of --locks do not matter; content does.
@@ -141,10 +145,16 @@ KBA="$("$PIONC" cache key --json --locks=b.lock,./a.lock,b.lock)"
 [ "$KAB" = "$KBA" ] || fail "--locks order/duplicates changed the key: $KAB vs $KBA"
 printf 'lock-a v2\n' > "$W/a.lock"
 KJ3="$("$PIONC" cache key --json --locks a.lock)"
-R1="$(jget "$KJ1" 'd["restore_prefix"]')"
-jassert "$KJ3" 'd["restore_prefix"] == "'"$R1"'"' "lock edit keeps restore_prefix"
-jassert "$KJ3" 'd["locks_hash"] != "'"$(jget "$KJ1" 'd["locks_hash"]')"'" and d["key"] != "'"$K_TXT"'"' "lock edit changes locks_hash/key"
-jassert "$KJ3" 'd["pion_id"] == "'"$(jget "$KJ1" 'd["pion_id"]')"'" and d["cc_abi"] == "'"$(jget "$KJ1" 'd["cc_abi"]')"'"' "lock edit keeps pion_id/cc_abi"
+python3 -S - "$KJ1" "$KJ3" "$K_TXT" <<'PY'
+import json, sys
+old, new = map(json.loads, sys.argv[1:3])
+if new["restore_prefix"] != old["restore_prefix"]:
+    sys.exit("lock edit changed restore_prefix")
+if new["locks_hash"] == old["locks_hash"] or new["key"] == sys.argv[3]:
+    sys.exit("lock edit did not change locks_hash/key")
+if new["pion_id"] != old["pion_id"] or new["cc_abi"] != old["cc_abi"]:
+    sys.exit("lock edit changed pion_id/cc_abi")
+PY
 KS="$("$PIONC" cache key --json --slot linux-test --prefix my.cache_v2 --locks a.lock)"
 jassert "$KS" 'd["key"].startswith("my.cache_v2-linux-test-") and d["restore_prefix"].startswith("my.cache_v2-linux-test-")' "--slot/--prefix applied"
 for bad in '--slot=a b' '--slot=' '--prefix=x/y' '--prefix=a$b'; do
@@ -246,13 +256,13 @@ age_all "$CAS"
 OUT="$("$PIONC" cache pack-ci --json)"
 echo "pack-ci (default) -> $OUT"
 [ "$(cut -f1,2 "$CAS/index.tsv" | sort)" = "$IDX_BEFORE" ] || fail "adopted index differs from the written one: $(cut -f1,2 "$CAS/index.tsv" | sort | diff - "$(printf '%s\n' "$IDX_BEFORE" > "$TMP_DIR/idx_before"; echo "$TMP_DIR/idx_before")")"
-jassert "$OUT" 'd["adopted_index_rows"] == '"$(printf '%s\n' "$IDX_BEFORE" | grep -c .)" "every row adopted back"
-jassert "$OUT" 'd["ok"] is True and d["action"] == "pack-ci"' "pack-ci ok"
-jassert "$OUT" 'd["cache_dir"] == "'"$CAS"'" and d["git_dir"].endswith("/cas/git")' "pack-ci dirs"
-jassert "$OUT" 'd["after_bytes"] < d["before_bytes"] and d["removed_files"] > 0' "pack-ci shrinks"
-jassert "$OUT" 'all(x in d["removed_dirs"] for x in ("pins","ssa_tmp","ws_stage","inflight","git/repos-v2","git/trash"))' "removed_dirs"
-jassert "$OUT" 'not any(x in d["removed_dirs"] for x in ("ssa","testbin","testmeta","bin"))' "reusable buckets kept"
-jassert "$OUT" 'd["evicted_entries"] == 0 and d["max_mb"] is None and d["kept_git_revs"] == 1 and d["pruned_git_revs"] == 0' "pack-ci counters"
+jassert "$OUT" 'd["adopted_index_rows"] == '"$(printf '%s\n' "$IDX_BEFORE" | grep -c .)" "every row adopted back" \
+  'd["ok"] is True and d["action"] == "pack-ci"' "pack-ci ok" \
+  'd["cache_dir"] == "'"$CAS"'" and d["git_dir"].endswith("/cas/git")' "pack-ci dirs" \
+  'd["after_bytes"] < d["before_bytes"] and d["removed_files"] > 0' "pack-ci shrinks" \
+  'all(x in d["removed_dirs"] for x in ("pins","ssa_tmp","ws_stage","inflight","git/repos-v2","git/trash"))' "removed_dirs" \
+  'not any(x in d["removed_dirs"] for x in ("ssa","testbin","testmeta","bin"))' "reusable buckets kept" \
+  'd["evicted_entries"] == 0 and d["max_mb"] is None and d["kept_git_revs"] == 1 and d["pruned_git_revs"] == 0' "pack-ci counters"
 for p in pins ssa_tmp ws_stage inflight .pion_ld.99999.3 obj/.pion_ld.99999.4 obj/abc.o.tmp.${LEG} index.tsv.tmp.${LEG} ssa/.pion_ld.99999.5 ssa/abc.ssa.tmp.${LEG} "testbin/.pion_uc.${LEG}" "obj/abc.o.s.${LEG}_3" "testbin/abc.ssa.${LEG}" "bin/wasm_${H2}.wasm.tmp.${LEG}.syms"; do
   [ ! -e "$CAS/$p" ] || fail "pack-ci left $p"
 done
@@ -338,8 +348,8 @@ NOWMS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 printf 'fsum:%s\t1\t%s\nusig:%s\t0\t%s\n' "$H1" "$NOWMS" "$H0" "$NOWMS" >> "$CAS/index.tsv"
 OUT="$("$PIONC" cache pack-ci --json --drop-bin --max-mb 0)"
 echo "pack-ci --drop-bin --max-mb 0 (live pin) -> $OUT"
-jassert "$OUT" 'd["max_mb"] == 0 and d["evicted_entries"] > 0 and d["removed_files"] >= d["evicted_entries"]' "--max-mb 0 evicts (counted in removed_files)"
-jassert "$OUT" '"bin" in d["removed_dirs"]' "--drop-bin with a pinned survivor still reports bin"
+jassert "$OUT" 'd["max_mb"] == 0 and d["evicted_entries"] > 0 and d["removed_files"] >= d["evicted_entries"]' "--max-mb 0 evicts (counted in removed_files)" \
+  '"bin" in d["removed_dirs"]' "--drop-bin with a pinned survivor still reports bin"
 [ -f "$CAS/bin/$BIN_FILE" ] || fail "pinned binary removed by pack-ci"
 [ ! -e "$CAS/usig/$H1.fsum" ] && [ ! -e "$CAS/usig/$H0.sig" ] || fail "--max-mb 0 kept a tiny unpinned row's file"
 REMAIN="$(idx_keys)"
@@ -398,8 +408,8 @@ jassert "$OUT" 'd["ok"] is False and "nope/pion.lock" in d["error"]' "missing lo
 # A pion.toml input contributes its sibling pion.lock (the app's V1).
 OUT="$("$PIONC" cache pack-ci --json --locks "$W/app/pion.toml,$W/other/pion.lock")"
 echo "pack-ci --locks -> $OUT"
-jassert "$OUT" 'd["ok"] is True and d["kept_git_revs"] == 3 and d["pruned_git_revs"] == 2' "--locks counters"
-jassert "$OUT" '"git/checkouts" in d["removed_dirs"] and "git/sparse" in d["removed_dirs"]' "--locks removed_dirs"
+jassert "$OUT" 'd["ok"] is True and d["kept_git_revs"] == 3 and d["pruned_git_revs"] == 2' "--locks counters" \
+  '"git/checkouts" in d["removed_dirs"] and "git/sparse" in d["removed_dirs"]' "--locks removed_dirs"
 for r in "$V1" "$K64" "$T64"; do
   [ -d "$GIT/checkouts/$r" ] && [ -f "$GIT/checkouts/$r.ro" ] || fail "--locks pruned referenced rev $r"
 done
@@ -453,6 +463,12 @@ jassert "$OUT" 'd["cache_dir"] == "'"$CAS2"'" and d["git_dir"].endswith("/git2")
 [ ! -e "$TMP_DIR/git2/repos-v2/$(printf '%064d' 1).git" ] || fail "--git-dir bare mirror kept"
 [ ! -e "$TMP_DIR/elsewhere" ] || fail "pack-ci touched \$PION_CACHE_DIR despite --cache-dir"
 echo "[PASS] pack-ci --locks"
+}
+
+# Sections 5-7 build independent profile and test caches. Install the
+# cleanup trap in each subshell so FIFO releases target its own fixtures.
+profile_and_reap() {
+trap cleanup EXIT
 
 # ============================================================================
 # 5. `--drop-ssa` keeps the `.syms` sidecars `--profile` builds need, a unit
@@ -1128,4 +1144,7 @@ assert not os.path.exists(up), f"7e: uctmp survived pack-ci after peer released 
 PY
 echo "[PASS] global LRU budget + workspace test/cstub/dep --used-since warm-hit completeness + uctmp orphan sweep"
 
+}
+
+e2e_pair keys_and_locks profile_and_reap
 echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since, killed-run adoption, global LRU + test/cstub warm-hit refresh) passed"
