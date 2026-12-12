@@ -2290,7 +2290,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `funs`: functions + constants + trait dictionaries).
 
 ### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]`
-- Built-in independent linter enforcing 14 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
+- Built-in independent linter enforcing 16 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
@@ -2381,9 +2381,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     a method a user `trait` adds to a built-in type, operators on user `struct` / `enum` / type-parameter values (a custom `impl Eq`), cycles and call chains deeper than 64 fail closed, and an answer cut off by that depth guard is never memoized, so it does not depend on the order summaries are first asked for.
     So `cmd.about("x")` / `cmd.flag(K)` on a value-semantics builder (`Cmd::{ ..self, args: appended(self.args, a) }`, with `appended` copying into a fresh array) are reported, while a setter writing `self.gap`, `xs.pop()`, `tcp_write(...)` or a call that may panic are not.
     Summaries of a dependency loaded from a `.pionstub` come from its `// @pion-pure` header lines (§6).
+  - `L_MAP_KEYS_LENGTH` flags `m.keys().length()` only on a checked `Map[K, V]` with both zero-argument calls resolved to the built-in `Map::keys` and `Array::length`.
+    `m.length()` counts entries in O(1) without allocating a key array.
+    The `"machine"` edit removes only the first dot through the closing parenthesis of `keys()` when the original tokens after the receiver are exactly `. keys ( ) . length ( )` separated only by optional whitespace, including newlines.
+    Intervening comments or grouping tokens leave the diagnostic and fix-it without an edit.
   - `L_BUILTIN_METHOD_SHADOW` (no edit): a `trait` `impl` for a built-in type (`Int`, `Int8`, `Int64`, `UInt`, `UInt64`, `Byte`, `Float`, `Double`, `String`, `Bytes`, etc.) defining a method whose name collides with a built-in method of that type (where direct calls resolve to the built-in while generic `[T : Trait]` calls dispatch to the `impl`);
     pure single-expression forwards to the same-named built-in (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt because direct and generic calls are equivalent by construction.
-  - Executable `before`/`after` examples for all 15 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 16 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).

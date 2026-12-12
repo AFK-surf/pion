@@ -1,6 +1,6 @@
 ///|
 /// Built-in independent linter module for `pionc lint`.
-/// Enforces 9 mandatory, zero-configuration rules (`L_*`) strictly read-only
+/// Enforces mandatory, zero-configuration rules (`L_*`) strictly read-only
 /// on top of `CheckedPackage` (`pkg`, `tc`) and original on-disk source texts.
 
 ///|
@@ -1514,6 +1514,7 @@ struct LintDeclCtx {
   /// Rule 9 candidates (`L_REDUNDANT_DISCARD`), turned into diagnostics with
   /// source-checked edits by `lint_finalize_decl_locals`.
   discards : Array[LintDiscard]
+  map_lengths : Array[(Span, Span)]
   out : Array[Diagnostic]
 }
 
@@ -3178,6 +3179,9 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
     }
     EMethodCall(obj, mname, args, sp) => {
       lint_walk_expr(ctx, obj)
+      if mname == "length" && args.length() == 0 {
+        lint_note_map_keys_length(ctx, obj, sp)
+      }
       let mut arg0_caps = ctx.no_caps
       let mut arg1_caps = ctx.no_caps
       let mut ai = 0
@@ -3387,6 +3391,78 @@ fn lint_walk_expr(ctx : LintDeclCtx, e : Expr) -> Array[Int] {
       ctx.no_caps
     }
     EUnit(_) => ctx.no_caps
+  }
+}
+
+///|
+/// Keep both dot positions from the checked tree. A user-defined keys()
+/// returning an Array also resolves the outer call to the builtin.
+fn lint_note_map_keys_length(ctx : LintDeclCtx, obj : Expr, length : Span) -> Unit {
+  match obj {
+    EMethodCall(recv, name, args, keys) if name == "keys" && args.length() == 0 => {
+      let sp = expr_span(recv)
+      if keys.file != length.file || keys.file != sp.file ||
+        sp.col >= DERIVE_COL_BASE || keys.col >= DERIVE_COL_BASE || length.col >= DERIVE_COL_BASE {
+        return
+      }
+      let rm = ctx.tc.resolved_method_calls
+      match tc_expr_ty_get(ctx.tc, sp) {
+        Some(TMap(_, _)) =>
+          if rm_get(rm, keys, RM_TAG_BARE) == Some("__builtin__::keys") &&
+            rm_get(rm, length, RM_TAG_BARE) == Some("__builtin__::length") {
+            ctx.map_lengths.push((keys, length))
+          }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Tokenize once per matching file. The parser erases grouping parentheses
+/// and the lexer skips comments. Check all eight tokens and every gap,
+/// including the one after the receiver, before deleting just .keys().
+fn lint_emit_map_keys_lengths(
+  ft : QtFileTokens,
+  sites : Array[(Span, Span)],
+  out : Array[Diagnostic],
+) -> Unit {
+  let chain = [".", "keys", "(", ")", ".", "length", "(", ")"]
+  for site in sites {
+    let (keys, length) = site
+    let k = qt_tok_at_span(ft, keys)
+    let n = qt_tok_at_span(ft, length)
+    if keys.file != ft.path || k < 1 || n <= k ||
+      ft.tokens[k].raw != "." || ft.tokens[n].raw != "." {
+      continue
+    }
+    let mut edit : Option[TextEdit] = None
+    if n == k + 4 && k + chain.length() <= ft.tokens.length() {
+      let mut j = 0
+      while j < chain.length() {
+        let t = k + j
+        if ft.tokens[t].raw != chain[j] || lint_skip_ws(ft.source, ft.ends[t - 1]) != ft.starts[t] {
+          break
+        }
+        j = j + 1
+      }
+      if j == chain.length() {
+        let end = lint_offset_to_line_col(ft.line_offsets, ft.ends[k + 3])
+        edit = Some(text_edit_replace(keys.file, keys.line, keys.col, end.line, end.col, "", "machine"))
+      }
+    }
+    out.push(
+      lint_diag_with_edit(
+        keys,
+        "L_MAP_KEYS_LENGTH",
+        "counting Map entries via keys() allocates a temporary array",
+        "map.length()",
+        "map.keys().length()",
+        "call length() directly on the Map to count entries in constant time",
+        edit,
+      ),
+    )
   }
 }
 
@@ -3821,6 +3897,7 @@ fn lint_check_fn_decl(
   fd : FnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -3848,6 +3925,7 @@ fn lint_check_fn_decl(
     closure_cap_stack: [],
     closure_min_local_id: [],
     discards: [],
+    map_lengths: map_lengths,
     out: out,
   }
   lint_push_scope(ctx)
@@ -3876,6 +3954,7 @@ fn lint_check_extern_fn_decl(
   ef : ExternFnDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
   out : Array[Diagnostic],
 ) -> Unit {
   if !ef.has_body {
@@ -3899,6 +3978,7 @@ fn lint_check_extern_fn_decl(
     closure_cap_stack: [],
     closure_min_local_id: [],
     discards: [],
+    map_lengths: map_lengths,
     out: out,
   }
   lint_push_scope(ctx)
@@ -3927,6 +4007,7 @@ fn lint_check_const_decl(
   cd : ConstDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -3946,6 +4027,7 @@ fn lint_check_const_decl(
     closure_cap_stack: [],
     closure_min_local_id: [],
     discards: [],
+    map_lengths: map_lengths,
     out: out,
   }
   lint_push_scope(ctx)
@@ -3961,6 +4043,7 @@ fn lint_check_test_decl(
   td : TestDecl,
   raw_sources : Map[String, String],
   idx_cache : Map[String, LintFileIndex],
+  map_lengths : Array[(Span, Span)],
   out : Array[Diagnostic],
 ) -> Unit {
   let idents : Map[String, Bool] = Map([])
@@ -3979,6 +4062,7 @@ fn lint_check_test_decl(
     closure_cap_stack: [],
     closure_min_local_id: [],
     discards: [],
+    map_lengths: map_lengths,
     out: out,
   }
   lint_push_scope(ctx)
@@ -4141,7 +4225,7 @@ fn lint_check_impl_builtin_shadow(
 // =============================================================================
 
 ///|
-/// Runs all 14 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
+/// Runs all mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
 /// `raw_sources` maps each file path to its original on-disk source (without any
 /// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
 /// for any additional `.pion` files in the same package (e.g. inactive `[targets]`
@@ -4179,26 +4263,33 @@ pub fn lint_package_full(
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
+    let map_lengths : Array[(Span, Span)] = []
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(_) => ()
-        DFn(fd) => lint_check_fn_decl(tc, has_target_rules, fd, raw_sources, idx_cache, out)
-        DExternFn(ef) => lint_check_extern_fn_decl(tc, has_target_rules, ef, raw_sources, idx_cache, out)
+        DFn(fd) => lint_check_fn_decl(tc, has_target_rules, fd, raw_sources, idx_cache, map_lengths, out)
+        DExternFn(ef) => lint_check_extern_fn_decl(tc, has_target_rules, ef, raw_sources, idx_cache, map_lengths, out)
         DTrait(_) => ()
         DImpl(id) => {
           lint_check_impl_builtin_shadow(tc, id, out)
           let mut mi = 0
           while mi < id.methods.length() {
-            lint_check_fn_decl(tc, has_target_rules, id.methods[mi], raw_sources, idx_cache, out)
+            lint_check_fn_decl(tc, has_target_rules, id.methods[mi], raw_sources, idx_cache, map_lengths, out)
             mi = mi + 1
           }
         }
-        DConst(cd) => lint_check_const_decl(tc, has_target_rules, cd, raw_sources, idx_cache, out)
-        DTest(td) => lint_check_test_decl(tc, has_target_rules, td, raw_sources, idx_cache, out)
+        DConst(cd) => lint_check_const_decl(tc, has_target_rules, cd, raw_sources, idx_cache, map_lengths, out)
+        DTest(td) => lint_check_test_decl(tc, has_target_rules, td, raw_sources, idx_cache, map_lengths, out)
       }
       di = di + 1
+    }
+    if map_lengths.length() > 0 {
+      match raw_sources.get(f.path) {
+        Some(src) => lint_emit_map_keys_lengths(qt_build_file_tokens(f.path, src), map_lengths, out)
+        None => ()
+      }
     }
     fi = fi + 1
   }

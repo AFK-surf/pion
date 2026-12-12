@@ -1029,7 +1029,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 14 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 16 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -1408,6 +1408,22 @@ fn Cmd::with_about(self : Cmd, a : String) -> Cmd {
 pub fn describe(cmd : Cmd) -> String {
   let described = cmd.with_about("Copies files")
   described.about
+}
+```
+
+### L_MAP_KEYS_LENGTH
+
+Replace built-in `m.keys().length()` with `m.length()` to count Map entries in O(1) without allocating a key array. `--fix` drops `.keys()` only on a direct chain without intervening comments.
+
+```pion before
+pub fn count(m : Map[String, Int]) -> Int {
+  m.keys().length()
+}
+```
+
+```pion after
+pub fn count(m : Map[String, Int]) -> Int {
+  m.length()
 }
 ```
 

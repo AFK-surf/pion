@@ -787,6 +787,7 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
     "qbe_mono.pion",
     "qbe_sret_val.pion",
     "query.pion",
+    "query_types.pion",
     "sig.pion",
     "simd_rgba8.pion",
     "simd_strip.pion",
@@ -1213,6 +1214,96 @@ fn lt_codes_only(diags : Array[Diagnostic], code : String) -> Bool {
     i = i + 1
   }
   true
+}
+
+///|
+test "lint: L_MAP_KEYS_LENGTH fixes only the inner call, including nested and multiline receivers" {
+  let src =
+    #|struct Box { items : Map[String, Int] }
+    #|fn make(k : String, v : Int) -> Map[String, Int] { Map([(k, v)]) }
+    #|let N : Int = make("初", 1).keys().length()
+    #|pub fn count(b : Box, m : Map[String, Int]) -> Int {
+    #|  let f = fn() -> Int { m.keys().length() }
+    #|  let mut total = 0
+    #|  for i in 0..<b.items.keys().length() {
+    #|    total += i
+    #|  }
+    #|  let a = (make("雪//", m.keys().length()))
+    #|    . keys ( )
+    #|    .length() // keep 雪
+    #|  if m.keys().length() > 1 {
+    #|    match b.items.keys().length() {
+    #|      0 => f()
+    #|      _ => total
+    #|    }
+    #|  } else { N + a }
+    #|}
+  let d = lt_lint_one(src)
+  lt_assert(d.length() == 7 && lt_codes_only(d, "L_MAP_KEYS_LENGTH"), check_result_to_json(d))
+  for diag in d {
+    assert_eq(diag.edits.length(), 1)
+    assert_eq(diag.edits[0].applicability, "machine")
+    assert_eq(diag.edits[0].replacement, "")
+  }
+  let fixed = lt_apply_machine_edits(src, "main.pion", d)
+  lt_assert(fixed.contains("make(\"初\", 1).length()"), fixed)
+  lt_assert(fixed.contains("0..<b.items.length()"), fixed)
+  lt_assert(fixed.contains("(make(\"雪//\", m.length()))\n    \n    .length() // keep 雪"), fixed)
+  let again = lt_lint_one(fixed)
+  lt_assert(again.length() == 0, check_result_to_json(again))
+  assert_eq(lt_apply_machine_edits(fixed, "main.pion", again), fixed)
+}
+
+///|
+test "lint: L_MAP_KEYS_LENGTH preserves UTF-8 byte positions and CRLF" {
+  let head = "fn n() -> Int { Map([(\"雪\", 1)])"
+  let tail = ".length() } // 保留\r\n"
+  let src = head + ".keys(\r\n  )" + tail
+  let d = lt_lint_one(src)
+  lt_assert(d.length() == 1 && lt_codes_only(d, "L_MAP_KEYS_LENGTH"), check_result_to_json(d))
+  assert_eq(lt_apply_machine_edits(src, "main.pion", d), head + tail)
+}
+
+///|
+test "lint: L_MAP_KEYS_LENGTH leaves comments and grouping intact" {
+  let src =
+    #|fn count(m : Map[Int, Int]) -> Int {
+    #|  let a = m // keep
+    #|    .keys().length()
+    #|  let b = m. // keep
+    #|    keys().length()
+    #|  let c = m.keys( // keep
+    #|  ).length()
+    #|  let d = m.keys() // keep
+    #|    .length()
+    #|  let e = m.keys().length( // keep
+    #|  )
+    #|  a + b + c + d + e + (m.keys()).length()
+    #|}
+  let d = lt_lint_one(src)
+  lt_assert(d.length() == 6 && lt_codes_only(d, "L_MAP_KEYS_LENGTH"), check_result_to_json(d))
+  for diag in d {
+    assert_eq(diag.edits.length(), 0)
+    lt_assert(diag.fixit.contains("length()"), diag.fixit)
+  }
+  assert_eq(lt_apply_machine_edits(src, "main.pion", d), src)
+}
+
+///|
+test "lint: L_MAP_KEYS_LENGTH excludes user keys methods and indirect uses" {
+  let src =
+    #|struct Index { ids : Array[Int] }
+    #|fn Index::keys(self : Index) -> Array[Int] { self.ids }
+    #|trait HasKeys { keys(self : Self) -> Array[Int] }
+    #|struct Other { ids : Array[Int] }
+    #|impl HasKeys for Other { fn keys(self : Other) -> Array[Int] { self.ids } }
+    #|fn generic[T : HasKeys](x : T) -> Int { x.keys().length() }
+    #|fn count(x : Index, y : Other, m : Map[Int, Int]) -> Int {
+    #|  let keys = m.keys()
+    #|  x.keys().length() + y.keys().length() + generic(y) + keys.length() + m.length()
+    #|}
+  let d = lt_lint_one(src)
+  lt_assert(d.length() == 0, check_result_to_json(d))
 }
 
 ///|

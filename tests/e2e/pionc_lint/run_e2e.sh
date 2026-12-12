@@ -31,9 +31,10 @@ file_sha256() {
   fi
 }
 
-# 1. Single file: detect L_UNUSED_LOCAL + L_UNUSED_MUT, --fix, and verify idempotency.
+# 1. Single file: detect L_UNUSED_LOCAL + L_UNUSED_MUT + L_MAP_KEYS_LENGTH, --fix, and verify idempotency.
 SINGLE="$TMP_DIR/single.pion"
 wf > "$SINGLE" <<'EOF'
+pub fn count(m : Map[Int, Int]) -> Int { m.keys().length() }
 pub fn compute(x : Int) -> Int {
   let mut y = x + 1
   let dead = 99
@@ -48,10 +49,13 @@ set -e
 [ "$RC1" -ne 0 ] || { echo "FAIL: expected non-zero rc for single.pion: $OUT1" >&2; exit 1; }
 printf '%s' "$OUT1" | grep -q '"code":"L_UNUSED_MUT"' || { echo "FAIL: missing L_UNUSED_MUT: $OUT1" >&2; exit 1; }
 printf '%s' "$OUT1" | grep -q '"code":"L_UNUSED_LOCAL"' || { echo "FAIL: missing L_UNUSED_LOCAL: $OUT1" >&2; exit 1; }
+printf '%s' "$OUT1" | grep -q '"code":"L_MAP_KEYS_LENGTH"' || { echo "FAIL: missing L_MAP_KEYS_LENGTH: $OUT1" >&2; exit 1; }
 
 FIX1="$("$PIONC" lint --fix --json "$SINGLE")"
 printf '%s' "$FIX1" | grep -q '"ok":true' || { echo "FAIL: single --fix not ok: $FIX1" >&2; exit 1; }
-printf '%s' "$FIX1" | grep -q '"fixed":2' || { echo "FAIL: single --fix expected fixed:2: $FIX1" >&2; exit 1; }
+printf '%s' "$FIX1" | grep -q '"fixed":3' || { echo "FAIL: single --fix expected fixed:3: $FIX1" >&2; exit 1; }
+
+grep -Fqx 'pub fn count(m : Map[Int, Int]) -> Int { m.length() }' "$SINGLE"
 
 FIX2="$("$PIONC" lint --fix --json "$SINGLE")"
 printf '%s' "$FIX2" | grep -q '"ok":true' || { echo "FAIL: single --fix idempotent not ok: $FIX2" >&2; exit 1; }
