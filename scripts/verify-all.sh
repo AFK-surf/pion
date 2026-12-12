@@ -481,14 +481,14 @@ for STD_PKG in $STD_E2E; do
 done
 cat >> "$E2E_CMDS" <<'E2E'
 # Site: pure-Pion SSG, Wasm32 ABI and the full headless Chrome layout/animation check (hoisted to start at t=0s and avoid tail straggler).
-sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 0
+sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 2
 # PR-3: multi-package workspace topological parallel build (hoisted to avoid 22s tail straggler).
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave J4b: Cargo-style package aliases, canonical package IDs, lockfile compat & C-export collision guard.
 sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC2"  # shard 2
 # Compile-time builtins include_str / include_bytes / pkg_version / build_define + -D (Native + Wasm32, both blob paths, error codes, CAS keys, pipeline seams).
 sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC2"  # shard 1
-sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 0
+sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC2"  # shard 1
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
@@ -504,20 +504,15 @@ sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"  # s
 # `{ std = true }` standard library shipped with the toolchain, install layout, `init --template cli`.
 sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
-sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"  # shard 1
-PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
-PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 0
+sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
 # Only what depends on this host (scripts/test-setup-pion-ci.sh host_sections: the unzip shim on its shell and
 # filesystem, a real pionc's cache contract); the logic sections run on Linux (test-linux.sh, CI lint step).
 PION_SETUP_TEST_ONLY=host PION_TEST_REAL_PIONC="$PIONC2" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 0
 # pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
 sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC2"  # shard 1
-# E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
-sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC2"  # shard 0
-PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 0
+PION_SHARD=2/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC2"  # shard 1
-PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave J3: first-class immutable Send sequence type ImmArray[T].
 sh "$ROOT_DIR/tests/e2e/p94_imm_array/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=3/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 0
@@ -535,7 +530,6 @@ sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p90_qbe_far_branch_rega/run_e2e.sh" "$PIONC2"  # shard 2
 # #thread_local let: MT isolation (0 freeze, exit drops), workspace, value kinds, Wasm32, recursive init, ASan/TSan.
 sh "$ROOT_DIR/tests/e2e/thread_local/run_e2e.sh" "$PIONC2"  # shard 2
-PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p117_qbe_counted_loop_unroll/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/wave2f_bytes_be_blit/run_e2e.sh" "$PIONC2"  # shard 0
@@ -559,7 +553,6 @@ sh "$ROOT_DIR/tests/e2e/p93_cli_link_symlink/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p128_binary_size_opts/run_e2e.sh" "$PIONC2"  # shard 0
 # P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors keep the #verify division-by-zero panic and match a variable divisor otherwise), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
 sh "$ROOT_DIR/tests/e2e/p132_mod_pow2_loop_break/run_e2e.sh" "$PIONC2"  # shard 0
-PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 0
 # Wave L1-A: constant patterns, unified EIs scoping + ASan/LSan, closure fail-closed, builtin arity, test --json, struct lit & impl edit.
 sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/run_e2e.sh" "$PIONC2"  # shard 1
 # P121: Opt-Track T byte-identical cold frontend (#fmutlink dedup rows, checked ConstInitPlan reuse, call-free #cdep row replay, carried loop fingerprints; fan-out mut slots, const-init fast/fallback/cycle/type-error plans, 5 loop kinds with multi-pass fixed points + 64-pass fallback, QBE >64-copy parallel move, cold SSA + binary parity).
@@ -583,7 +576,7 @@ sh "$ROOT_DIR/tests/e2e/wave_l1b_eq_targets/run_e2e.sh" "$PIONC2"  # shard 2
 PION_SHARD=4/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p74e_cli_cas_hygiene/run_e2e.sh" "$PIONC2"  # shard 1
 # Built-in independent linter (`pionc lint` + transactional `--fix`).
-sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/pionc_lint/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p_threaded_jtbl/run_e2e.sh" "$PIONC2"  # shard 0
 # P113: AMD64 movaps XMM copies + grouped-conversion xorps + cvtsi2{ss,sd}{l,q} text width (Native + Wasm32 + ASan, --obj == as, C driver).
 sh "$ROOT_DIR/tests/e2e/p113_amd64_fp_dep_and_cvt_width/run_e2e.sh" "$PIONC2"  # shard 2
@@ -602,10 +595,6 @@ sh "$ROOT_DIR/tests/e2e/p75b_simd_primitives/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/channel_try_drain/run_e2e.sh" "$PIONC2"  # shard 2
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).
 sh "$ROOT_DIR/tests/e2e/p_dev_dependencies/run_e2e.sh" "$PIONC2"  # shard 1
-# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
-sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"  # shard 2
-# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
-sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/mut_global_mt_owned/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=2/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/w1b_rgba8_kernels/run_e2e.sh" "$PIONC2"  # shard 2
@@ -644,8 +633,6 @@ sh "$ROOT_DIR/tests/e2e/p_pub_use/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC2" "$OUT_DIR/qbe"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p75a_compact_i8_f32/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC2"  # shard 1
-# P125: native String slice spans + scalar Map[String, Int|Int64] entries + managed String file reads + native Channel[String].send without duplicate deep freeze (6 programs in --release and dev: exact exit status / stdout / stderr, slice-panic side-effect traces, call-mutated map fallback, 5 file kinds vs fs_read_bytes, SSA primitive presence).
-sh "$ROOT_DIR/tests/e2e/p125_string_span_map_entry/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC2"  # shard 0
 # Mutex[MutableStruct] + unlock(v) + update(f) under OS threads (dev, release, Wasm32, ASan, TSan) + L_MUTEX_LOCK_UNBALANCED.
 sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC2"  # shard 0
@@ -768,6 +755,28 @@ cat >> "$E2E_OFFLOAD" <<'E2E'
 # Gate [2/6] step [6/9], deferred by PION_DEFER_CORE_TEST=1: one long single-threaded build.
 # offload S: `pionc test --json compiler/src/core` (core-test.sh:10), the compiler's pure unit tests; arm64_apple code generation of the compiler itself is checked by the macOS bootstrap fixed point
 PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2"; RC=$?; rm -rf "$OUT_DIR/cas_core_test"; exit $RC
+# E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
+# offload S: run_e2e.sh:59-116,207-241,243-292 check dependency order, lock pins and Git checkout dedup by JSON. Lines 90-95 count preparations only.
+sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:52-95,249-258,8257-8304 check short-circuit results and name shadowing via exit codes and diagnostics, independent of the host.
+PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:263-285,5695-5745,8392-8425 check default arguments, deep calls and cycle diagnostics. Source edits change values, no native identity check.
+PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:454-526,7133-7143,8568-8594 check Bool conversions, trait dispatch SSA and shadowed constructor results across edits.
+PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:529-660,2375-2420,8678-8681 check character and closure semantics, a 65-step Wasm dependency chain and enum resolution via program results.
+PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# offload R: run_e2e.sh:8236-8252 use a single-thread AtomicInt to observe initializer order after an edit. Lines 8779-8792 check SSA loop placement.
+PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# P125: native String slice spans + scalar Map[String, Int|Int64] entries + managed String file reads (6 programs in --release and dev: exact exit status / stdout / stderr, slice-panic side-effect traces, call-mutated map fallback, 5 file kinds vs fs_read_bytes, SSA primitive presence).
+# offload R: Channel appears in run_e2e.sh:3 only. Lines 40-48,145-156 and check.py:27-81 check SSA, values, panic order, file bytes and zero live allocations.
+sh "$ROOT_DIR/tests/e2e/p125_string_span_map_entry/run_e2e.sh" "$PIONC2"
+# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
+# offload S: run_e2e.sh:70-124,136-181 check front-end diagnostics and invalidation after edits with pionc check. Cache checks concern the front end only.
+sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"
+# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
+# offload S: run_e2e.sh:37-38,41-72 check CLI flag rejection, text and JSON diagnostics with a trivial test input.
+sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC2"
 # E2E: batched + parallel `pionc test --target wasm32` (fresh instance per test, deterministic order, crash fallback).
 # offload S: Wasm32 only (`--target wasm32` builds and Node runs, run_e2e.sh:184-191,257-298; the extern "C" at :51 binds the Wasm host import); nothing native
 sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC2"
