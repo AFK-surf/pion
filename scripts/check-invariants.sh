@@ -493,7 +493,7 @@ def check_size_rows(text: str) -> list:
     for t in SIZE_CI_TARGETS:
         for ex in SIZE_REQUIRED_EXAMPLES:
             if (ex, t) not in have:
-                errs.append(f"[size-rows] {SIZE_TSV}: no `{ex}` row for CI target {t}; every CI target is gated on {' and '.join(SIZE_REQUIRED_EXAMPLES)} (ceiling = the runner's `[SUMMARY] example-size:` figure + 1%, or + 5% for Windows hello)")
+                errs.append(f"[size-rows] {SIZE_TSV}: no `{ex}` row for CI target {t}; every CI target is gated on {' and '.join(SIZE_REQUIRED_EXAMPLES)} (hello: the runner's `[SUMMARY] example-size:` figure + 1%, or + 5% on Windows; libpionrt: the 48 KiB guardrail, 52 KiB on Windows)")
     return errs
 
 

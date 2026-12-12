@@ -1,18 +1,29 @@
 #!/bin/sh
-# Ratchet gate on the code + read-only data bytes ("text+rodata") of example
+# Size gate on the code + read-only data bytes ("text+rodata") of example
 # binaries and of the runtime object (ceilings in benchmarks/example-size.tsv):
 # ELF / PE the `size -B` text column, Mach-O the sum of the `__TEXT` sections.
+# Linked programs (`hello`, services) are a ratchet whose ceilings follow the
+# binary down; `libpionrt` (the whole pion_rt.o) is a fixed guardrail against
+# runaway runtime growth (48 KiB on Linux / macOS, 52 KiB on Windows).
 #
 #   sh scripts/check-example-size.sh <example> <binary-or-object>
 #   sh scripts/check-example-size.sh --self-test <example> <binary>
 #
 # Fails when the file is over its ceiling, printing the bytes over, how to find
 # what grew, and the C compiler of this host next to the one the ceiling was
-# measured with (a compiler update alone moves the size); prints a hint to
-# lower the ceiling when the file sits more than 3% under it. Targets without a
+# measured with (a compiler update alone moves the size); for a linked program
+# (`hello`, services: a ratchet) prints a hint to lower the ceiling when the file
+# sits more than 3% under it (Windows `hello`: more than 8% under, and only while
+# this sample + 5% stays under the ceiling), never for `libpionrt` (a fixed
+# guardrail on the whole runtime object, see benchmarks/example-size.tsv). Targets without a
 # row print their measurement and are not gated (exit 0).
+# Windows `hello` ceilings are max observed across runner images + 5%, so its
+# hint asks to recheck that maximum instead of naming a figure from one sample.
+# Over its ceiling, `libpionrt` asks to shrink the runtime, never to raise it.
 # --self-test checks the gate itself on a real binary: a ceiling 1 B under the
-# measured value must fail, a ceiling equal to it must pass.
+# measured value must fail, a ceiling equal to it must pass, a ceiling far above
+# it hints to lower it for a linked program but not for `libpionrt`, and the
+# over / under messages of each kind of row (Windows `hello` included) hold.
 # PION_EXAMPLE_SIZE_TSV overrides the table (used by --self-test).
 set -eu
 
@@ -86,6 +97,48 @@ text_rodata() {
   printf '%s\n' "$v"
 }
 
+# Over the ceiling (stderr): <example> <target> <got> <limit> <cc here> <cc of the row>.
+report_over() {
+  echo "FAIL: example-size: $1 ($2) text+rodata $3 B > ceiling $4 B (+$(($3 - $4)) B over)" >&2
+  echo "  Find what grew against a build of the base commit:" >&2
+  echo "    pionc diag native-size <new-binary> --diff <base-binary> [--top 40]" >&2
+  if [ "$1" = libpionrt ]; then
+    echo "  libpionrt is a fixed guardrail against runaway runtime growth (48 KiB on Linux / macOS, 52 KiB on Windows; see benchmarks/example-size.tsv), not a ratchet that follows measurements: shrink the runtime (cold paths under PION_MINSIZE, compiler-only helpers in runtime/pion_cli.c)." >&2
+  else
+    echo "  Shrink it, or raise the ceiling in benchmarks/example-size.tsv with a per-item byte account in the pull request description." >&2
+  fi
+  echo "  C compiler here: $5" >&2
+  echo "  Ceiling measured with: ${6:-(not recorded)}" >&2
+  if [ -n "$6" ] && [ "$6" != "$5" ]; then
+    echo "  The compilers differ: if this change does not touch what is built, the runner's compiler moved the size." >&2
+    if [ "$1" != libpionrt ]; then
+      echo "  Then set the new ceilings in a pull request of their own that changes only benchmarks/example-size.tsv, with the old and new compiler versions and sizes in its description." >&2
+    fi
+  fi
+}
+
+# Hint to lower a ratchet ceiling the binary sits well under:
+# <example> <target> <got> <limit>. Silent for the libpionrt guardrail.
+note_under() {
+  [ "$1" != libpionrt ] || return 0
+  _under=$(($4 - $3))
+  case "$1:$2" in
+    hello:windows-*)
+      # Ceiling = max observed across runner images + 5%: one sample cannot set
+      # it. Hint only when even this sample + 5% leaves more than 3% to spare.
+      _new5=$(( ($3 * 105 + 99) / 100 ))
+      if [ "$_new5" -lt "$4" ] && [ $((_under * 100)) -gt $(($4 * 8)) ]; then
+        echo "[SUMMARY] NOTE: example-size: $1 ($2) is more than 8% under its ceiling; if this is a CI runner, check the max observed across Windows runner images and lower it in benchmarks/example-size.tsv to that max + 5% (this sample + 5%: ${_new5})."
+      fi
+      ;;
+    *)
+      if [ $((_under * 100)) -gt $(($4 * 3)) ]; then
+        echo "[SUMMARY] NOTE: example-size: $1 ($2) is more than 3% under its ceiling; if this is a CI runner, lower it in benchmarks/example-size.tsv to $(( ($3 * 101 + 99) / 100 )) (measured + 1%)."
+      fi
+      ;;
+  esac
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   [ "$#" -eq 3 ] || { echo "usage: $0 --self-test <example> <binary>" >&2; exit 2; }
   ex="$2"
@@ -124,11 +177,70 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "FAIL: check-example-size self-test: a duplicated row did not fail with a clear message" >&2
     exit 1
   fi
+  # Far under the ceiling: a ratchet row (hello, a service) hints to lower it,
+  # the libpionrt guardrail does not (both pass).
+  _ratchet="$ex"
+  [ "$_ratchet" != libpionrt ] || _ratchet=hello
+  for _ex in libpionrt "$_ratchet"; do
+    printf '%s\t%s\t%s\n' "$_ex" "$tgt" "$((got * 2 + 100))" > "$tmp/far.tsv"
+    if ! PION_EXAMPLE_SIZE_TSV="$tmp/far.tsv" sh "$0" "$_ex" "$bin" > "$tmp/far.out" 2>&1; then
+      cat "$tmp/far.out"
+      echo "FAIL: check-example-size self-test: ${_ex} far under its ceiling failed" >&2
+      exit 1
+    fi
+    _hint=no
+    grep -q "lower it in benchmarks/example-size.tsv" "$tmp/far.out" && _hint=yes
+    _want=yes
+    [ "$_ex" != libpionrt ] || _want=no
+    if [ "$_hint" != "$_want" ]; then
+      cat "$tmp/far.out"
+      echo "FAIL: check-example-size self-test: ${_ex} far under its ceiling: hint to lower it printed=${_hint}, want ${_want}" >&2
+      exit 1
+    fi
+  done
+  # Over the ceiling, libpionrt asks to shrink the runtime, never to raise the
+  # guardrail (also when the compilers differ); a ratchet row may be raised.
+  for _ex in libpionrt "$_ratchet"; do
+    report_over "$_ex" "$tgt" 101 100 "cc 2" "cc 1" 2> "$tmp/over.out"
+    _raise=no
+    grep -q "raise the ceiling\|set the new ceilings" "$tmp/over.out" && _raise=yes
+    _want=yes
+    [ "$_ex" != libpionrt ] || _want=no
+    if ! grep -q "(+1 B over)" "$tmp/over.out" || ! grep -q "pionc diag native-size" "$tmp/over.out" || ! grep -q "Ceiling measured with: cc 1" "$tmp/over.out" || [ "$_raise" != "$_want" ]; then
+      cat "$tmp/over.out"
+      echo "FAIL: check-example-size self-test: ${_ex} over its ceiling: advice to raise it printed=${_raise}, want ${_want} (with bytes over, diag command and both compilers)" >&2
+      exit 1
+    fi
+  done
+  # The under-ceiling hint of every kind of row, Windows hello included:
+  # <example> <target> <got> <limit> <want: none, +1% figure, or max-observed>.
+  while read -r _ex _t _got _lim _want; do
+    note_under "$_ex" "$_t" "$_got" "$_lim" > "$tmp/note.out"
+    case "$_want" in
+      none) ! grep -q . "$tmp/note.out" ;;
+      max) grep -q "max observed across Windows runner images" "$tmp/note.out" && ! grep -q "measured + 1%" "$tmp/note.out" ;;
+      *) grep -q "lower it in benchmarks/example-size.tsv to ${_want} (measured + 1%)" "$tmp/note.out" ;;
+    esac || {
+      cat "$tmp/note.out"
+      echo "FAIL: check-example-size self-test: hint for ${_ex} (${_t}) at ${_got} B under ${_lim} B: want ${_want}" >&2
+      exit 1
+    }
+  done <<EOF_NOTES
+libpionrt linux-x86_64 30000 49152 none
+libpionrt windows-x86_64 30000 53248 none
+hello linux-x86_64 9000 9400 9090
+hello linux-x86_64 9000 9200 none
+pion_station windows-x86_64 9000 9400 9090
+hello windows-x86_64 19000 20442 none
+hello windows-x86_64 18000 20442 max
+hello windows-arm64 9684 10597 max
+hello windows-arm64 10092 10597 none
+EOF_NOTES
   if grep -q "Illegal number\|integer expression" "$tmp/missing.out" "$tmp/dup.out"; then
     echo "FAIL: check-example-size self-test: failed on a shell arithmetic error" >&2
     exit 1
   fi
-  echo "[PASS] check-example-size self-test (${ex}: ceiling ${got} - 1 B fails, ${got} B passes; missing binary and duplicated row fail clearly)"
+  echo "[PASS] check-example-size self-test (${ex}: ceiling ${got} - 1 B fails, ${got} B passes; missing binary and duplicated row fail clearly; far under: ${_ratchet} hints to lower, libpionrt does not; over: libpionrt never asks to raise; Windows hello hints from max observed + 5%)"
   exit 0
 fi
 
@@ -162,23 +274,10 @@ case "$limit" in
 esac
 got="$(text_rodata "$bin")" || exit 2
 if [ "$got" -gt "$limit" ]; then
-  echo "FAIL: example-size: ${ex} (${tgt}) text+rodata ${got} B > ceiling ${limit} B (+$((got - limit)) B over)" >&2
-  echo "  Find what grew against a build of the base commit:" >&2
-  echo "    pionc diag native-size <new-binary> --diff <base-binary> [--top 40]" >&2
-  echo "  Shrink it, or raise the ceiling in benchmarks/example-size.tsv with a per-item byte account in the pull request description." >&2
-  echo "  C compiler here: ${cc_now}" >&2
-  echo "  Ceiling measured with: ${cc_row:-(not recorded)}" >&2
-  if [ -n "$cc_row" ] && [ "$cc_row" != "$cc_now" ]; then
-    echo "  The compilers differ: if this change does not touch what is built, the runner's compiler moved the size." >&2
-    echo "  Then set the new ceilings in a pull request of their own that changes only benchmarks/example-size.tsv, with the old and new compiler versions and sizes in its description." >&2
-  fi
+  report_over "$ex" "$tgt" "$got" "$limit" "$cc_now" "$cc_row"
   exit 1
 fi
 under=$((limit - got))
 # `[SUMMARY] ` lines also surface from the parallel E2E pool (run-e2e-parallel.sh).
 echo "[SUMMARY] example-size: ${ex} (${tgt}) text+rodata ${got} B <= ceiling ${limit} B (${under} B under; cc: ${cc_now})"
-# More than 3% under: the ceiling should follow the binary down.
-if [ $((under * 100)) -gt $((limit * 3)) ]; then
-  new=$(( (got * 101 + 99) / 100 ))
-  echo "[SUMMARY] NOTE: example-size: ${ex} (${tgt}) is more than 3% under its ceiling; if this is a CI runner, lower it in benchmarks/example-size.tsv to ${new} (measured + 1%)."
-fi
+note_under "$ex" "$tgt" "$got" "$limit"
