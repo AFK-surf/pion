@@ -341,7 +341,8 @@ CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc 
 
 ### version | - | - | pionc --version
 
-### help | - | - | pionc --help
+### help | - | §5 | pionc --help
+`pionc <command> --help` or `-h` prints usage without running it. Try `pionc query types -h --json` for `{"ok":true,"usage":"..."}`. After a `run` input or `--`, flags go to the program.
 
 ## world — `World`, `#no_io`, threads, Wasm plugins
 

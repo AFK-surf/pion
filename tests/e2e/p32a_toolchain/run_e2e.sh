@@ -56,6 +56,94 @@ mkdir -p "$WORK"
   expect "$HELP_OUT" "pionc doctor" "--help mentions doctor"
   expect "$HELP_OUT" "pionc check \[--fix\]" "--help mentions check --fix"
 
+  # Exercise the installed driver with isolated caches. Ask for every public
+  # command in the banner, including every usage line of multi-form commands.
+  python3 - <<'PY'
+import json, os, pathlib, re, subprocess
+
+root = pathlib.Path("help").resolve()
+root.mkdir()
+env = dict(os.environ, PION_CACHE_DIR=str(root / "cas"), PION_DEP_CACHE_DIR=str(root / "deps"),
+           PION_INSTALL_ROOT=str(root / "install"), PION_REGISTRY="off")
+
+def run(*args, ok=True):
+    p = subprocess.run(["pionc", *args], cwd=root, env=env, capture_output=True, text=True)
+    if ok:
+        assert p.returncode == 0 and not p.stderr, (args, p)
+    else:
+        assert p.returncode == 1 and not p.stdout.startswith("usage:"), (args, p)
+    return p.stdout
+
+banner = run("--help")
+assert banner == run("help") == run("-h")
+commands = {}
+for line in banner.splitlines():
+    if line.startswith("  pionc ") and not line.startswith("  pionc -"):
+        commands.setdefault(line.split()[1], []).append(line.strip())
+assert {"test", "fmt", "build", "query", "init", "cache", "run"} <= commands.keys()
+for cmd, lines in commands.items():
+    usage = run(cmd, "--help").rstrip("\n")
+    if cmd in ("profile", "bench"):
+        assert "examples:" in usage and "pionc " + cmd + " " in usage, usage
+    else:
+        assert usage == ("usage: " + lines[0] if len(lines) == 1 else "usage:\n  " + "\n  ".join(lines)), usage
+    assert json.loads(run(cmd, "--json", "-h")) == {"ok": True, "usage": usage}, cmd
+assert not list(root.iterdir()), list(root.iterdir())
+
+# A broken manifest must not be consulted, fixed, or replaced. Cache cleanup
+# and compilation must not touch existing data either.
+(root / "pion.toml").write_text("[broken")
+(root / "app.pion").write_text("fn foo()->Int{1}")
+(root / "cas" / "obj").mkdir(parents=True)
+(root / "cas" / "obj" / "keep.o").write_bytes(b"keep")
+def snapshot():
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None for p in root.rglob("*")}
+
+before = snapshot()
+for spec in ("test --release", "init --template cli", "fetch --offline", "check --fix", "fmt app.pion",
+             "build -o out", "cache clear", "cache key", "cache pack-ci", "clean --all", "query types",
+             "query analyze", "query defs", "diag wasm-size", "diag deps", "diag native-size",
+             "profile summary", "profile diff", "bench --release", "run --release", "search --offline"):
+    args = spec.split()
+    usage = run(*args, "-h").rstrip("\n")
+    assert "pionc " + args[0] + " " in usage, usage
+    assert json.loads(run(*args, "--help", "--json")) == {"ok": True, "usage": usage}, spec
+test_usage = run("test", "--filter", "--json", "-h")
+for opt in ("--write-reach", "--affected-from", "--explain", "--allow-unverified-baseline"):
+    assert opt in re.split(r"[\s\[\]|]+", test_usage), opt
+assert test_usage.startswith("usage:")
+assert "query types " in run("query", "types", "-h")
+assert "cache key " in run("cache", "key", "-h")
+for spec in ("bogus", "query bogus", "cache bogus", "diag bogus", "profile bogus",
+             "query defs --include-tests", "query analyze --package x", "test --unknown"):
+    run(*spec.split(), "--help", ok=False)
+for flags in (("-h", "--unknown"), ("--unknown", "-h"), ("--diff", "--help"), ("--diff", "-h")):
+    run("diag", "native-size", *flags, ok=False)
+assert run("diag", "deps", "--allow", "--json", "-h").startswith("usage:")
+assert run("install", "--root", "--json", "-h").startswith("usage: pionc install ")
+assert run("search", "--offline", "--", "--help", "--json", ok=False) == ""
+assert snapshot() == before
+PY
+
+  # The driver's options end at a run target, an evaluation or the separator.
+  (
+    mkdir "$WORK/args"
+    cd "$WORK/args"
+    BODY='let a = world_args(world); io_println(world, a[1] + ":" + a[2])'
+    printf 'fn main(world : World) -> Unit { %s }\n' "$BODY" > args.pion
+    [ "$(pionc run args.pion -h --json)" = "-h:--json" ] || fail "run target arguments"
+    [ "$(pionc run -e "$BODY" --help --json)" = "--help:--json" ] || fail "run -e arguments"
+    [ "$(pionc run --eval "$BODY" -- --json -h)" = "--json:-h" ] || fail "run --eval arguments"
+    printf 'test "--help" { debug_assert(true, "ok") }\ntest "other" { debug_assert(false, "filtered") }\n' > args_test.pion
+    expect "$(pionc test --filter --help --json args_test.pion)" '"failed":0' "literal help filter"
+    pionc build -o --help args.pion
+    [ -x ./--help ] && [ "$(./--help one two)" = "one:two" ] || fail "literal -o output"
+    for spec in 'build -D' 'build -l' 'test --link' 'run -e' 'init --template'; do
+      if pionc $spec --help > "$W/value.out" 2>&1; then fail "$spec consumed help as a flag"; fi
+    done
+  )
+  echo "p32a command help, JSON, option values and run arguments: OK"
+
   VER_JSON=$(pionc --version --json)
   echo "p32a --version --json -> $VER_JSON"
   expect "$VER_JSON" '"version":"0.1.0"' "version json"
