@@ -993,6 +993,14 @@ pub fn main() -> Int {
 }
 ```
 
+### Missing delimiter at end of file (`E_PARSE`)
+
+Close a block or declaration body with `}`, a call or tuple with `)`, and an array or type argument list with `]`.
+Keep the closing delimiter after a trailing semicolon or comma.
+For example, if a function ends in `{ f(`, finish the arguments and add `)` before closing the body with `}`.
+The diagnostic points to the end of the file and names the innermost missing delimiter.
+There is no automatic edit because more arguments, elements or statements may be missing too.
+
 ### E_PARSE: nesting budget
 
 The parser would recurse deeper than 256 units in one file (`SPEC.md` §3.3).
