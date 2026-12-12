@@ -3476,6 +3476,14 @@ fn drv_is_cl_exe_driver(driver : String) -> Bool {
 }
 
 ///|
+/// Process-local memo of `$CC -dumpmachine` answers for
+/// `drv_is_windows_msvc_cc`, keyed by `target \0 PION_WIN_ABI \0 cc`.
+/// One `pionc` process asks it at many sites (each link, CAS key, test
+/// binary), but the answer never leaves the process: no disk cache, so a
+/// different `$CC` behind the same path is probed afresh by the next `pionc`.
+let DRV_WIN_MSVC_CC_MEMO : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+///|
 fn drv_is_windows_msvc_cc(
   world : World,
   qbe_target : String,
@@ -3499,6 +3507,18 @@ fn drv_is_windows_msvc_cc(
     // `zig cc -target *-windows-gnu`: MinGW ABI.
     return false
   }
+  let key = qbe_target + "\u{0}" + abi + "\u{0}" + cc_bin
+  let memo = DRV_WIN_MSVC_CC_MEMO.with_lock(fn(m : Map[String, Bool]) -> Int {
+    match m.get(key) {
+      Some(v) => if v { 1 } else { 0 }
+      None => -1
+    }
+  })
+  if memo >= 0 {
+    return memo == 1
+  }
+  // Probe outside the lock: two threads racing on a cold key both run the
+  // probe and store the same answer, which is harmless.
   let dm_argv : Array[String] = []
   let mut dmi = 0
   while dmi < cc_words.length() {
@@ -3506,12 +3526,16 @@ fn drv_is_windows_msvc_cc(
     dmi = dmi + 1
   }
   dm_argv.push("-dumpmachine")
-  match proc_exec_capture(world, dm_argv) {
+  let is_msvc = match proc_exec_capture(world, dm_argv) {
     Ok(out) =>
       drv_find_substr(out, "msvc", 0) >= 0 ||
       drv_find_substr(out, "MSVC", 0) >= 0
     Err(_) => false
   }
+  DRV_WIN_MSVC_CC_MEMO.with_lock(fn(m : Map[String, Bool]) -> Unit {
+    m.set(key, is_msvc)
+  })
+  is_msvc
 }
 
 ///|

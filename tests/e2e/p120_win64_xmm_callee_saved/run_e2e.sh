@@ -50,6 +50,10 @@
 #   5. rega_hint.ssa: cross-target (amd64_win, amd64_win --seh, amd64_sysv,
 #      arm64_apple) regression check verifying zero `endbr64` on amd64_win and
 #      no caller-saved/callee-saved ping-pong moves for call-crossing temps.
+#   6. Automatic Windows ABI: each build below probes `$CC -dumpmachine`
+#      once (single-file --emit-asm / --emit-obj, multi-file --emit-asm).
+#      Explicit PION_WIN_ABI skips the probe. The answer stays process-local
+#      (same `$CC` path and PION_CACHE_DIR switching msvc -> gnu -> msvc).
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -609,6 +613,83 @@ grep -q '^[[:space:]]*\.seh_proc ' "$TMP_DIR/msvc.s" || fail "pionc PION_WIN_ABI
 if grep -q '\.seh_' "$TMP_DIR/mingw.s"; then fail "pionc PION_WIN_ABI=mingw emitted .seh_*"; fi
 python3 -E "$DIR/check_frames.py" "$TMP_DIR/msvc.s" /dev/null --seh
 python3 -E "$DIR/check_frames.py" "$TMP_DIR/mingw.s" /dev/null
+# 6. Repeated ABI queries in each build reuse the driver's answer. The
+# next process must probe again even with the same driver path and CAS.
+# Use a host executable because native Windows cannot launch a shell script.
+DM="$TMP_DIR/dumpmachine"
+DM_NAT="${TMP_NAT}${NAT_SEP}dumpmachine"
+DM_CC=cc
+case "$HOST_S" in MINGW*|MSYS*|CYGWIN*) DM_CC=cc.exe ;; esac
+mkdir -p "$DM/pkg"
+cat > "$DM/cc.c" <<'CCEOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-dumpmachine") == 0) {
+            const char *path = getenv("P120_DM_LOG");
+            const char *triple = getenv("P120_DM_TRIPLE");
+            if (!path || !triple) return 1;
+            FILE *log = fopen(path, "ab");
+            if (!log || fputs("probe\n", log) == EOF || fclose(log)) return 1;
+            puts(triple);
+            return 0;
+        }
+        if (strcmp(argv[i], "--version") == 0) {
+            puts("fake-cc 1.0");
+            return 0;
+        }
+    }
+    fputs("unexpected args\n", stderr);
+    return 1;
+}
+CCEOF
+"$CC_BIN" -std=c99 "$DM/cc.c" -o "$DM/$DM_CC"
+printf 'pub fn main(world : World) -> Int {\n  io_println(world, p120_dm_msg())\n  0\n}\n' > "$DM/pkg/main.pion"
+printf 'fn p120_dm_msg() -> String {\n  "dm"\n}\n' > "$DM/pkg/msg.pion"
+dm_run() { # <want calls> <triple> <label> <emit flag> <output name> <native input>
+  want=$1 label=$3
+  rm -f "$DM/calls"
+  CC="${DM_NAT}${NAT_SEP}$DM_CC" P120_DM_LOG="${DM_NAT}${NAT_SEP}calls" P120_DM_TRIPLE="$2" \
+    PION_NO_DIRECT_OBJ=0 PION_CACHE_DIR="${TMP_NAT}${NAT_SEP}cas" \
+    "$PIONC" build --target amd64_win "$4" "${DM_NAT}${NAT_SEP}$5" "$6" > "$DM/out.log" 2>&1 \
+    || { cat "$DM/out.log" >&2; fail "dumpmachine: $label build failed"; }
+  got=0
+  [ ! -f "$DM/calls" ] || got=$(wc -l < "$DM/calls" | tr -d ' ')
+  [ "$got" -eq "$want" ] || fail "dumpmachine: $label ran -dumpmachine $got times, want $want"
+}
+dm_seh() { grep -q '^[[:space:]]*\.seh_proc ' "$1" || fail "dumpmachine: $2 has no .seh_proc"; }
+dm_noseh() {
+  [ -s "$1" ] || fail "dumpmachine: $2 missing assembly"
+  if grep -q '\.seh_' "$1"; then fail "dumpmachine: $2 has .seh_*"; fi
+}
+(
+  unset PION_WIN_ABI
+  msvc=x86_64-pc-windows-msvc
+  gnu=x86_64-w64-windows-gnu
+  single="${TMP_NAT}${NAT_SEP}seh_main.pion"
+  pkg="${DM_NAT}${NAT_SEP}pkg"
+  dm_run 1 "$msvc" "msvc --emit-asm" --emit-asm m1.s "$single"
+  dm_seh "$DM/m1.s" "msvc --emit-asm"
+  dm_run 1 "$msvc" "msvc --emit-obj" --emit-obj m1.o "$single"
+  python3 -E "$DIR/check_unwind.py" --coff "$DM/m1.s" "$DM/m1.o" || fail "dumpmachine: msvc --emit-obj unwind tables"
+  dm_run 1 "$msvc" "msvc multi-file --emit-asm" --emit-asm pkg.s "$pkg"
+  dm_seh "$DM/pkg.s" "msvc multi-file --emit-asm"
+  dm_run 1 "$gnu" "gnu --emit-asm, same CC and CAS" --emit-asm g1.s "$single"
+  dm_noseh "$DM/g1.s" "gnu --emit-asm"
+  dm_run 1 "$gnu" "gnu --emit-obj, same CC and CAS" --emit-obj g1.o "$single"
+  python3 -E "$DIR/check_unwind.py" --no-unwind "$DM/g1.o" || fail "dumpmachine: gnu --emit-obj has unwind data"
+  dm_run 1 "$gnu" "gnu multi-file --emit-asm" --emit-asm pkg_g.s "$pkg"
+  dm_noseh "$DM/pkg_g.s" "gnu multi-file --emit-asm"
+  dm_run 1 "$msvc" "msvc again, same CC and CAS" --emit-asm m2.s "$single"
+  cmp -s "$DM/m1.s" "$DM/m2.s" || fail "dumpmachine: msvc --emit-asm differs after a gnu run"
+  PION_WIN_ABI=msvc dm_run 0 "$gnu" "PION_WIN_ABI=msvc" --emit-asm e1.s "$pkg"
+  dm_seh "$DM/e1.s" "PION_WIN_ABI=msvc"
+  PION_WIN_ABI=mingw dm_run 0 "$msvc" "PION_WIN_ABI=mingw" --emit-asm e2.s "$pkg"
+  dm_noseh "$DM/e2.s" "PION_WIN_ABI=mingw"
+)
 "$QBE" -t amd64_sysv -o "$TMP_DIR/sysv.s" "$F/fixture.ssa"
 if grep -q 'movups' "$TMP_DIR/sysv.s"; then fail "amd64_sysv text has movups"; fi
 awk '/^p120_vol:/,/end function/' "$TMP_DIR/win.s" > "$TMP_DIR/vol_only.s"
