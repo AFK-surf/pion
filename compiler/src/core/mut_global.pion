@@ -2,20 +2,16 @@
 // =============================================================================
 // Top-level mutable `!Send` global concurrency soundness (Issue #511).
 //
-// Top-level `let` bindings are process-global immortal values shared across all
-// threads. Accessing a `!Send` top-level `let` that is mutated or escapes
+// Accessing a `!Send` top-level `let` that is mutated or escapes
 // mutably (directly, via a helper function, via a top-level function value, via
 // a local/top-level closure, via a trait/inherent method, or cross-package) from
 // `spawn`, or shipping a closure/value that retains such access over `Channel` /
 // `Mutex`, is a data race and is rejected with `E_NOT_SEND`.
 //
-// Private top-level `Array[T]` / `FixedArray[T]` / `Bytes` lookup tables whose
-// element type is `Send` and whose every reference in the package is strictly
-// read-only (`G[i]` rvalue, `.length()`, `.is_empty()`, `.contains(...)`,
-// `.index_of(...)`, `.copy()`, `.to_imm()`, `.to_array()`, `.to_bytes()`,
-// `.slice(...)`, `.get(...)`, or `for x in G`) remain permitted so existing
-// single-threaded code and read-only multi-threaded lookup tables have zero
-// breakage.
+// A private Array[T], FixedArray[T] or Bytes table with Send elements may
+// be shared when every use is a read: indexing as an rvalue, iteration, or
+// a resolved builtin in mg_is_ro_seq_method. A matching name alone does
+// not establish that a user method leaves its receiver unchanged.
 // =============================================================================
 
 ///|
@@ -147,8 +143,9 @@ fn mg_is_ro_seq_method(m : String) -> Bool {
 
 ///|
 struct MgRoState {
+  rm : ResolvedMethodMap
   ro_cands : Map[String, Bool]
-  mut_globals : Map[String, Bool]
+  mut hits : Array[String]
   sh : Map[String, Int]
   stk : Array[String]
 }
@@ -211,7 +208,7 @@ fn mg_ro_scan_expr(e : Expr, st : MgRoState, in_lhs : Bool) -> Unit {
   match e {
     EIdent(name, _) =>
     if mg_ro_is_unshadowed_cand(st, name) {
-      st.mut_globals.set(name, true)
+      st.hits.push(name)
       st.ro_cands.remove(name)
     }
     EIndex(obj, idx, _) => {
@@ -225,9 +222,11 @@ fn mg_ro_scan_expr(e : Expr, st : MgRoState, in_lhs : Bool) -> Unit {
       }
       mg_ro_scan_expr(idx, st, false)
     }
-    EMethodCall(obj, m, args, _) => {
+    EMethodCall(obj, m, args, sp) => {
+      // A user impl can share a name with a read-only sequence builtin.
       match obj {
-        EIdent(name, _) if mg_ro_is_unshadowed_cand(st, name) && mg_is_ro_seq_method(m) => ()
+        EIdent(name, _) if mg_ro_is_unshadowed_cand(st, name) && mg_is_ro_seq_method(m) &&
+          rm_get(st.rm, sp, RM_TAG_BARE) == Some("__builtin__::" + m) => ()
         _ => mg_ro_scan_expr(obj, st, false)
       }
       let mut i = 0
@@ -441,10 +440,8 @@ fn mg_ro_scan_stmts(stmts : Array[Stmt], st : MgRoState) -> Unit {
 /// global (`Send`, closure or thread-local), `1` = private `Send`-element
 /// `Array`/`FixedArray`/`Bytes` read-only lookup candidate (mutable only if
 /// some reference in the package mutates it), `2` = mutable `!Send` global
-/// whatever its uses. Class `2` never depends on other files' bodies, so both
-/// declarations (`qbe.pion`, `pir_decls.pion`) and reads (`pir_qbe.pion`) rely
-/// on this single pure function.
-fn mg_const_class_of(tc : TypeChecker, name : String) -> Int {
+/// whatever its uses. Wasm32 also uses this class for root publication.
+fn mg_decl_class(tc : TypeChecker, name : String) -> Int {
   if tc.thread_local_consts.contains(name) {
     return 0
   }
@@ -469,8 +466,18 @@ fn mg_const_class_of(tc : TypeChecker, name : String) -> Int {
 }
 
 ///|
-fn mg_const_class(tc : TypeChecker, cd : ConstDecl) -> Int {
-  mg_const_class_of(tc, cd.name)
+/// Declarations, publication and reads (including imported generic bodies)
+/// consult the owning package's final class. A private candidate's `c:` mark
+/// records a direct write or escape, never transitive taint of an initializer.
+fn mg_const_class_of(tc : TypeChecker, name : String) -> Int {
+  let k = mg_decl_class(tc, name)
+  if k == 1 && tc.mut_global_exports.contains("c:" + name) { 2 } else { k }
+}
+
+///|
+/// Wasm32 keeps its declaration-based publication and batching decisions.
+fn mg_const_class(tc : TypeChecker, cd : ConstDecl, target_wasm : Bool) -> Int {
+  if target_wasm { mg_decl_class(tc, cd.name) } else { mg_const_class_of(tc, cd.name) }
 }
 
 ///|
@@ -489,7 +496,12 @@ fn mg_const_class_in_pkg(tc : TypeChecker, cpkg : String, name : String) -> Int 
 }
 
 ///|
-fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
+fn mg_find_mut_globals(
+  pkg : Package,
+  tc : TypeChecker,
+  check_file : Array[Bool],
+  cached_peff : Array[Array[String]],
+) -> Map[String, Bool] {
   let mut_globals : Map[String, Bool] = Map([])
   let ro_cands : Map[String, Bool] = Map([])
   let mut fi = 0
@@ -499,7 +511,7 @@ fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
     while di < f.decls.length() {
       match f.decls[di] {
         DConst(cd) => {
-          let k = mg_const_class(tc, cd)
+          let k = mg_decl_class(tc, cd.name)
           if k == 1 {
             ro_cands.set(cd.name, true)
           } else if k == 2 {
@@ -514,13 +526,30 @@ fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
   }
   if ro_cands.length() > 0 {
     let st = MgRoState::{
+      rm: tc.resolved_method_calls,
       ro_cands: ro_cands,
-      mut_globals: mut_globals,
+      hits: [],
       sh: Map([]),
       stk: [],
     }
     fi = 0
-    while fi < pkg.files.length() && st.ro_cands.length() > 0 {
+    while fi < pkg.files.length() {
+      // Unchecked units have declarations but may lack bodies. Recover only
+      // their own sorted suffix from the validated sidecar.
+      if fi < check_file.length() && !check_file[fi] && fi < cached_peff.length() {
+        let rows = cached_peff[fi]
+        let mut j = rows.length()
+        while j > 0 && starts_with_str(rows[j - 1], MUT_GLOBAL_MARK) {
+          j = j - 1
+          let name = slice_str(rows[j], MUT_GLOBAL_MARK.length(), rows[j].length())
+          if ro_cands.contains(name) {
+            mut_globals.set(name, true)
+            tc.mut_global_exports.set("c:" + name, true)
+          }
+        }
+        fi = fi + 1
+        continue
+      }
       let f = pkg.files[fi]
       let mut di = 0
       while di < f.decls.length() && st.ro_cands.length() > 0 {
@@ -575,6 +604,20 @@ fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
         }
         di = di + 1
       }
+      // Removing a hit short-circuits this file only. A sibling may
+      // independently write the same table and outlive an edit to this file.
+      if st.hits.length() > 0 {
+        for name in st.hits {
+          ro_cands.set(name, true)
+          mut_globals.set(name, true)
+          tc.mut_global_exports.set("c:" + name, true)
+        }
+        if pkg.files.length() > 1 {
+          sig_sort_strs_fast(st.hits)
+          tc.mg_unit_hits.set(fi, st.hits)
+        }
+        st.hits = []
+      }
       fi = fi + 1
     }
   }
@@ -609,6 +652,11 @@ fn mg_split_first_qual(s : String) -> (String, String) {
 ///|
 fn mg_decl_key(fi : Int, di : Int, mi : Int) -> Int64 {
   (fi.to_int64() << 40) | ((di.to_int64() & 1048575L) << 20) | (mi.to_int64() & 1048575L)
+}
+
+///|
+fn mg_decl_file(key : Int64) -> Int {
+  (key >> 40).to_int()
 }
 
 ///|
@@ -3159,8 +3207,9 @@ fn tc_check_mut_globals_concurrency(
   pkg : Package,
   tc : TypeChecker,
   check_file : Array[Bool],
+  cached_peff : Array[Array[String]],
 ) -> Unit {
-  let mut_globals = mg_find_mut_globals(pkg, tc)
+  let mut_globals = mg_find_mut_globals(pkg, tc, check_file, cached_peff)
   let mut has_imported_marks = false
   let mut ii = 0
   while ii < tc.all_imported_pkg_names.length() {

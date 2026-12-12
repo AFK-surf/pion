@@ -22011,10 +22011,15 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
 /// read it: the linker drops it (`--gc-sections`, `-dead_strip`, `/OPT:REF`, Wasm32
 /// reachability) when none of them is linked. `fixed` materializes a top-level
 /// `FixedArray[scalar/String]` (`[...]` or `FixedArray::from_array([...])`) the
-/// same way in its own writable, never-shared `.data` words, with the header state
-/// a runtime-initialized one reaches once immortalized (`owner_tid = 0`, `FROZEN |
-/// IMMORTAL`): stores work in place and `pion_arr_set` freezes stored objects.
+/// same way with its own writable words and a frozen immortal header. Public
+/// String tables and native private mutable tables use runtime initialization.
+/// A native public scalar table is static but its slot is owned by tid 1.
 fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, fixed : Bool) -> String {
+  // Native private mutable tables must publish their ownership flag even
+  // when their elements are scalars.
+  if fixed && !cd.is_pub && mg_const_class(g.tc, cd, g.target_wasm) == 2 {
+    return ""
+  }
   if qbe_is_packed_val_ty(g, elem_ty) || qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) {
     return ""
   }
@@ -22232,7 +22237,7 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, 
       // A mutable `!Send` global (`pub` `FixedArray[String]`) stays a plain object of
       // the thread holding tid 1 (#597): a frozen static header would freeze every
       // string stored into it.
-      if fixed && mg_const_class(g.tc, cd) == 2 {
+      if fixed && cd.is_pub && mg_const_class(g.tc, cd, g.target_wasm) == 2 {
         return ""
       }
       let mut vi = 0
@@ -22817,7 +22822,8 @@ fn qbe_emit_const_data_decl(
   match static_rhs {
     Some(rhs) => {
       out.write_string(rhs)
-      if has_mg_flag { out.write_string(", z 8") }
+      // Static tables exist before the host can enter MT.
+      if has_mg_flag { out.write_string(", l 1") }
     }
     None => out.write_string(if has_mg_flag { "z 16" } else { "z 8" })
   }
@@ -22961,7 +22967,7 @@ fn qbe_try_emit_str1_const_batch(
   let cd = runtime_consts[ri]
   match qbe_match_direct_str1_const_init(g, tc, cd) {
     Some((bsym, bstr0)) => {
-      let owned_mut = mg_const_class(tc, cd) == 2
+      let owned_mut = mg_const_class(tc, cd, g.target_wasm) == 2
       let b_names : Array[String] = [cd.name]
       let b_strs : Array[String] = [bstr0]
       let mut bj = ri + 1
@@ -22972,7 +22978,7 @@ fn qbe_try_emit_str1_const_batch(
         }
         match qbe_match_direct_str1_const_init(g, tc, bcd) {
           Some((bsym2, bstr2)) =>
-            if bsym2 == bsym && (mg_const_class(tc, bcd) == 2) == owned_mut {
+            if bsym2 == bsym && (mg_const_class(tc, bcd, g.target_wasm) == 2) == owned_mut {
               b_names.push(bcd.name)
               b_strs.push(bstr2)
               bj = bj + 1
@@ -23499,10 +23505,14 @@ pub fn cli_prepare_qbe_units_selective(
   const_units : Array[Int],
   const_init_order : Array[String],
   unit_fn_effects : Map[String, SigFnEffect],
+  cached_peff : Array[Array[String]],
   unit_typed_fn_effects~ : Map[String, SigFnEffect] = Map([]),
 ) -> Result[PreparedPackage, String] {
+  if files.length() > 1 && cached_peff.length() != files.length() {
+    return Err("missing per-unit effects for selective compilation")
+  }
   let pkg = Package::{ name: pkg_name, files: files }
-  let checked = check_package_selective(pkg, check_file)
+  let checked = check_package_selective(pkg, check_file, cached_peff=cached_peff)
   if checked.diagnostics.length() > 0 {
     return Err(check_result_to_json(checked.diagnostics))
   }
@@ -23654,7 +23664,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
 
   let mut init_consts_code = ""
   // Literal `ImmArray` / `FixedArray` / `ImmBytes` tables are static data here too
-  // (decided from the declaration alone, so per-unit CAS keys stay sound): the
+  // (except owned tables, whose per-file marks enter every unit key): the
   // package-wide init still calls `$pion_init_const_<name>`, now an empty `ret`.
   let unit_static_rhs : Map[String, String] = Map([])
   if const_decls.length() > 0 {

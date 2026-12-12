@@ -46,6 +46,16 @@ while [ "$i" -lt 3 ]; do
 done
 echo "  dev == release x3: $REL_OUT"
 
+# Only a shared root freezes its records on MT entry. Match the value stored in g_shared.
+awk '
+  $1 == "storel" && $3 == "$pion_const_g_shared" {
+    sub(/,$/, "", $2)
+    shared = (prev == "call $pion_rc_immortalize(l " $2 ")")
+  }
+  { prev = $1 " " $2 " " $3 }
+  END { exit !shared }
+' "$TMP_DIR/rel.ssa" || { echo "FAIL: g_shared must be published as a shared root" >&2; exit 1; }
+
 for FN in churn mid_enter; do
   BODY="$(FN_HEAD="\$pion_fn_$FN(" awk 'index($0, "function") && index($0, ENVIRON["FN_HEAD"]) {f=1} f{print} f && /^}/{exit}' "$TMP_DIR/rel.ssa")"
   [ -n "$BODY" ] || { echo "FAIL: $FN missing from release SSA" >&2; exit 1; }
