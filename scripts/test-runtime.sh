@@ -94,6 +94,7 @@ fi
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 "$OUT_DIR/test_rt_reap" --scope-reap
+"$OUT_DIR/test_rt_reap" --slab-short-lived
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
@@ -177,6 +178,7 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan"
+"$OUT_DIR/test_rt_tsan" --scope-reap
 }
 
 step_asan() {
