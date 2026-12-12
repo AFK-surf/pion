@@ -223,7 +223,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### E_PRIVATE_FIELD | - | §3.2 | `priv` field used from another package
 ### E_CROSS_NO_TOOLCHAIN | - | §6.1 | Missing cross/libc-variant C compiler. Install Zig (or set `PION_ZIG`) or distro cross GCC, or set `CC`. Inspect via `pionc doctor --target <t>`
 
-### E_CROSS_RUNTIME_BUILD | - | §6.1 | Target C driver failed on `pion_rt.c` for libc variant. See output above and `pionc doctor --target <t>`
+### E_CROSS_RUNTIME_BUILD | - | §6.1 | Cross runtime build failed. Check `pionc doctor --target <t>` for C errors. For archive errors set `AR` to a target archiver path, e.g. `/usr/bin/ar` for Apple or `zig` for ELF
 
 ### E_CROSS_C_SOURCE | - | §6.1 | Cross/libc-variant compilation failed for a package's `c_sources` file (see output above). Supply non-libc headers via target `--sysroot` or target `CC`. `pionc doctor --target <t> <project>` lists native inputs
 
