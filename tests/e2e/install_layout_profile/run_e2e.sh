@@ -34,6 +34,17 @@ PIONC="$PIONC" PION_CACHE_DIR="$TMP_DIR/cas-install" sh "$ROOT_DIR/scripts/insta
   || { cat "$TMP_DIR/install.log" >&2; fail "install.sh --no-bootstrap failed"; }
 [ -s "$TMP_DIR/tc/lib/libpionrt_prof.a" ] || fail "install.sh did not install lib/libpionrt_prof.a"
 
+# Absolute __FILE__ paths would give the same QBE sources a different host fingerprint per checkout.
+python3 - "$TMP_DIR/tc/bin/qbe" "$ROOT_DIR" <<'PY'
+import os, sys
+with open(sys.argv[1], "rb") as f:
+    qbe = f.read()
+for root in {sys.argv[2], os.path.realpath(sys.argv[2])}:
+    prefix = os.path.join(root, "vendor/qbe/")
+    if os.fsencode(prefix) in qbe:
+        sys.exit(f"FAIL (install_layout_profile): installed qbe embeds {prefix}")
+PY
+
 run_profiled() {  # <label>: init + run --profile=rc of a hello, empty environment, own CAS
   d="$TMP_DIR/$1"
   mkdir -p "$d"
