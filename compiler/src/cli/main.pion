@@ -1198,13 +1198,17 @@ fn drv_ensure_cross_rt_lib(
   // Canonical (pre-probe) runtime flags, the driver's version and
   // `PION_RT_EXTRA_CFLAGS` decide the probed flag list, so they key it.
   let (rt_base_fl, rt_probe_fl) = drv_rt_target_cflags(qbe_target)
+  let ar = drv_resolve_ar_tool(world, qbe_target)
+  let ver_cache : Map[String, String] = Map()
   let key = sha256_hex(
-    "pion-rt-cross-v4|" +
+    "pion-rt-cross-v5|" +
+    drv_ar_tool_id(world, cache_dir, ar, ver_cache) +
+    "|" +
     qbe_target +
     "|" +
     drv_join_char(cc_head, " ") +
     "|" +
-    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, Map([])) +
+    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, ver_cache) +
     "|" +
     tflags_str +
     "|" +
@@ -1224,7 +1228,8 @@ fn drv_ensure_cross_rt_lib(
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
   let ar_path = cache_dir + "/obj/" + cas_key + ".a"
   if drv_is_nonempty_regular_file(world, ar_path) &&
-    drv_cas_pin_and_verify(world, cache_dir, pin, [cas_key], [ar_path]) {
+    drv_cas_pin_and_verify(world, cache_dir, pin, [cas_key], [ar_path]) &&
+    drv_ar_has_member(world, ar_path) {
     return Ok(Some(ar_path))
   }
   let stamp = drv_tmp_tag(world, ar_path)
@@ -1261,7 +1266,7 @@ fn drv_ensure_cross_rt_lib(
       Ok(_) => return Ok(None)
     }
   }
-  let archived = drv_archive_static_lib(world, qbe_target, [obj_tmp], ar_tmp, quiet)
+  let archived = drv_archive_with_tool(world, qbe_target, ar, [obj_tmp], ar_tmp, quiet)
   let dropped = drv_drop_out_stage(world, tmp_dir)
   match dropped {
     Err(e) => {
@@ -1271,13 +1276,17 @@ fn drv_ensure_cross_rt_lib(
     Ok(_) => ()
   }
   match archived {
-    Err(_) => {
+    Err(e) => {
       let _ = fs_remove(world, ar_tmp)
-      return Ok(None)
+      return Err("E_CROSS_RUNTIME_BUILD: " + e)
     }
     Ok(_) => ()
   }
   if drv_cas_publish_file_pinned(world, cache_dir, pin, [cas_key], ar_tmp, ar_path) {
+    // Publication can also adopt an existing file when the rename fails.
+    if !drv_ar_has_member(world, ar_path) {
+      return Err("E_CROSS_RUNTIME_BUILD: invalid cached archive for " + qbe_target + ": " + ar_path)
+    }
     let sz = fs_size(world, ar_path)
     drv_cas_record_and_evict_pinned(
       world,
@@ -1470,75 +1479,128 @@ fn drv_rt_lib_detect_obj(b : Bytes, off : Int, sz : Int) -> String {
 }
 
 ///|
+fn drv_ar_magic(b : Bytes) -> Bool {
+  // "!<arch>\n"
+  b.length() >= 8 && drv_rt_lib_u32_le(b, 0) == 1918975009 && drv_rt_lib_u32_le(b, 4) == 171862115
+}
+
+///|
+fn drv_ar_symdef_width(b : Bytes, name_off : Int, name_len : Int) -> Int {
+  // Only the four `<mach-o/ranlib.h>` index names (space/NUL padded) count;
+  // the `_64` forms use 8-byte words.
+  let mut nl = name_len
+  while nl > 0 {
+    let c = b[name_off + nl - 1].to_int() & 255
+    if c != 32 && c != 0 {
+      break
+    }
+    nl = nl - 1
+  }
+  if drv_ar_name_is(b, name_off, nl, "__.SYMDEF") ||
+    drv_ar_name_is(b, name_off, nl, "__.SYMDEF SORTED") {
+    4
+  } else if drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64") ||
+    drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64 SORTED") {
+    8
+  } else {
+    0
+  }
+}
+
+///|
+/// Decode one ar member from a header plus at least the first 20 bytes
+/// of its data (or all remaining bytes if shorter). The payload excludes
+/// a BSD extended name. GNU /<decimal offset> is a real long-name member.
+fn drv_ar_member(b : Bytes, pos : Int, remaining : Int) -> Option[(Int, Int, Bool)] {
+  if (b[pos + 58].to_int() & 255) != 96 || (b[pos + 59].to_int() & 255) != 10 {
+    return None
+  }
+  let msz = drv_rt_lib_parse_dec(b, pos + 48, 10)
+  if msz < 0 || msz > remaining - 60 {
+    return None
+  }
+  let data = pos + 60
+  let mut ext = 0
+  if drv_ar_name_is(b, pos, 3, "#1/") {
+    ext = drv_rt_lib_parse_dec(b, pos + 3, 13)
+    if ext < 0 || ext > msz {
+      return None
+    }
+  }
+  let name = if ext > 0 { data } else { pos }
+  let nlen = if ext > 0 { ext } else { 16 }
+  let gnu = ext == 0 && (drv_ar_name_is(b, pos, 2, "/ ") ||
+    drv_ar_name_is(b, pos, 2, "//") ||
+    drv_ar_name_is(b, pos, 7, "/SYM64/"))
+  // The longest index name is 19 bytes. cctools pads it to 20.
+  let bsd = drv_ar_symdef_width(b, name, if nlen > 20 { 20 } else { nlen }) > 0 ||
+    (ext == 0 && (drv_ar_name_is(b, name, 10, "__.SYMDEF/") ||
+      drv_ar_name_is(b, name, 13, "__.SYMDEF_64/")))
+  Some((data + ext, msz - ext, gnu || bsd))
+}
+
+///|
+/// Generated archives must contain a nonempty ordinary member. Jump over
+/// indexes and name tables without reading their contents or any full object.
+/// An unknown object format is still a member (e.g. compiler bitcode).
+fn drv_ar_has_member(world : World, path : String) -> Bool {
+  let n = fs_size(world, path)
+  let mut off = 0L
+  while off + 60L <= n {
+    let len = if n - off > 88L { 88 } else { (n - off).to_int() }
+    let b = match fs_read_range_nofollow(world, path, off, len, n) {
+      Err(_) => return false
+      Ok(buf) => buf
+    }
+    let pos = if off == 0L { 8 } else { 0 }
+    if pos > 0 && (len < 68 || !drv_ar_magic(b)) {
+      return false
+    }
+    let (pay, sz, meta) = match drv_ar_member(b, pos, (n - off).to_int() - pos) {
+      None => return false
+      Some(m) => m
+    }
+    if !meta && sz > 0 {
+      return true
+    }
+    let end = pay + sz
+    off = off + (end + end % 2).to_int64()
+  }
+  false
+}
+
+///|
 /// Inspects an archive (`.a`) or single object (`.o`/`.obj`) to identify the
-/// target format/architecture it was built for, returning `""` on unknown or
-/// unreadable inputs (fail-open).
+/// target format/architecture. A well-formed archive with no nonempty
+/// ordinary member returns `"empty archive"`. Unknown object formats and
+/// unreadable inputs still return `""` (fail-open).
 fn drv_rt_lib_detect_target(world : World, path : String) -> String {
   let b = match fs_read_bytes(world, path) {
     Ok(v) => v
     Err(_) => return ""
   }
   let n = b.length()
-  if n < 20 {
-    return ""
+  if !drv_ar_magic(b) {
+    return drv_rt_lib_detect_obj(b, 0, n)
   }
-  // Standard `ar` magic: "!<arch>\n"
-  if (b[0].to_int() & 255) == 33 &&
-    (b[1].to_int() & 255) == 60 &&
-    (b[2].to_int() & 255) == 97 &&
-    (b[3].to_int() & 255) == 114 &&
-    (b[4].to_int() & 255) == 99 &&
-    (b[5].to_int() & 255) == 104 &&
-    (b[6].to_int() & 255) == 62 &&
-    (b[7].to_int() & 255) == 10 {
-    let mut pos = 8
-    while pos + 60 <= n {
-      if (b[pos + 58].to_int() & 255) != 96 || (b[pos + 59].to_int() & 255) != 10 {
-        break
-      }
-      let msz = drv_rt_lib_parse_dec(b, pos + 48, 10)
-      if msz < 0 || msz > n - pos - 60 {
-        break
-      }
-      let mut pay_off = pos + 60
-      let mut pay_sz = msz
-      let mut name_off = pos
-      let mut name_len = 16
-      if (b[pos].to_int() & 255) == 35 &&
-        (b[pos + 1].to_int() & 255) == 49 &&
-        (b[pos + 2].to_int() & 255) == 47 {
-        let ext_len = drv_rt_lib_parse_dec(b, pos + 3, 13)
-        if ext_len >= 0 && ext_len <= msz {
-          name_off = pos + 60
-          name_len = ext_len
-          pay_off = pos + 60 + ext_len
-          pay_sz = msz - ext_len
-        }
-      }
-      let n0 = if name_len >= 1 { b[name_off].to_int() & 255 } else { 0 }
-      let n1 = if name_len >= 2 { b[name_off + 1].to_int() & 255 } else { 0 }
-      let is_gnu_meta = name_off == pos && n0 == 47 && (n1 == 32 || n1 == 47 || n1 == 83)
-      let is_bsd_symdef = name_len >= 6 &&
-        n0 == 95 &&
-        n1 == 95 &&
-        (b[name_off + 2].to_int() & 255) == 46 &&
-        (b[name_off + 3].to_int() & 255) == 83 &&
-        (b[name_off + 4].to_int() & 255) == 89 &&
-        (b[name_off + 5].to_int() & 255) == 77
-      if !is_gnu_meta && !is_bsd_symdef {
-        let tag = drv_rt_lib_detect_obj(b, pay_off, pay_sz)
-        if tag.length() > 0 {
-          return tag
-        }
-      }
-      pos = pos + 60 + msz
-      if (pos & 1) != 0 {
-        pos = pos + 1
+  let mut pos = 8
+  let mut has_member = false
+  while pos + 60 <= n {
+    let (pay, sz, meta) = match drv_ar_member(b, pos, n - pos) {
+      None => return ""
+      Some(m) => m
+    }
+    if !meta && sz > 0 {
+      has_member = true
+      let tag = drv_rt_lib_detect_obj(b, pay, sz)
+      if tag.length() > 0 {
+        return tag
       }
     }
-    return ""
+    let end = pay + sz
+    pos = end + end % 2
   }
-  drv_rt_lib_detect_obj(b, 0, n)
+  if !has_member && pos == n { "empty archive" } else { "" }
 }
 
 ///|
@@ -15542,9 +15604,14 @@ fn drv_cstub_cc_version_info(
   cache_dir : String,
   compiler : String,
   ver_cache : Map[String, String],
+  renamed_zig~ : Bool = false,
 ) -> (String, String, Int) {
-  let fam_key = "__ccfam__:" + compiler
-  match (ver_cache.get(compiler), ver_cache.get(fam_key)) {
+  // An explicitly selected Zig can be installed under another name.
+  // Its `version` probe cannot share a memo with `--version` at that path.
+  let memo_key = if renamed_zig { "__zig_version__:" + compiler } else { compiler }
+  let disk_tag = if renamed_zig { "zigver-v2" } else { "ccver-v2" }
+  let fam_key = "__ccfam__:" + memo_key
+  match (ver_cache.get(memo_key), ver_cache.get(fam_key)) {
     (Some(fp), Some(ftok)) => {
       let (fam, maj) = drv_parse_ccfam_token(ftok)
       return (fp, fam, maj)
@@ -15556,19 +15623,19 @@ fn drv_cstub_cc_version_info(
   let words = drv_cc_words(world, compiler)
   let exe = words[0]
   let disk_path = if words.length() == 1 {
-    drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, "ccver-v2")
+    drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, disk_tag)
   } else {
     ""
   }
   match drv_cstub_cc_version_read_disk_v2(world, disk_path) {
     Some((fp, fam, maj)) => {
-      ver_cache.set(compiler, fp)
+      ver_cache.set(memo_key, fp)
       ver_cache.set(fam_key, fam + ":" + maj.to_string())
       return (fp, fam, maj)
     }
     None => ()
   }
-  let argv : Array[String] = if drv_is_zig_driver(exe) {
+  let argv : Array[String] = if renamed_zig || drv_is_zig_driver(exe) {
     // `zig version`: the bundled Clang, libcs and linker all follow it.
     [exe, "version"]
   } else {
@@ -15626,7 +15693,7 @@ fn drv_cstub_cc_version_info(
     }
   }
   if disk_path.length() > 0 && drv_starts_with(fp, "ver:") {
-    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, "ccver-v2")
+    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, disk_tag)
     if post_disk_path == disk_path {
       let _ = fs_mkdir_p(world, cache_dir + "/ccver")
       let _ = drv_write_cas_text_atomic(
@@ -15636,7 +15703,7 @@ fn drv_cstub_cc_version_info(
       )
     }
   }
-  ver_cache.set(compiler, fp)
+  ver_cache.set(memo_key, fp)
   ver_cache.set(fam_key, fam + ":" + maj.to_string())
   (fp, fam, maj)
 }
@@ -15647,8 +15714,9 @@ fn drv_cstub_cc_version_fp(
   cache_dir : String,
   compiler : String,
   ver_cache : Map[String, String],
+  renamed_zig~ : Bool = false,
 ) -> String {
-  let (fp, _, _) = drv_cstub_cc_version_info(world, cache_dir, compiler, ver_cache)
+  let (fp, _, _) = drv_cstub_cc_version_info(world, cache_dir, compiler, ver_cache, renamed_zig=renamed_zig)
   fp
 }
 
@@ -20530,32 +20598,90 @@ fn drv_compile_ssa_to_obj(
 }
 
 ///|
-fn drv_resolve_ar_tool(world : World, qbe_target : String) -> String {
+/// Keep the invocation mode with the selected executable: a Zig supplied
+/// through PION_ZIG need not have "zig" as its basename.
+struct DrvArTool {
+  bin : String
+  mode : String
+}
+
+///|
+fn drv_ar_tool(world : World, qbe_target : String, bin : String) -> DrvArTool {
+  let base = drv_path_basename(bin)
+  let darwin = drv_target_is_apple(drv_host_native_target(world))
+  let llvm = base == "llvm-ar" || drv_starts_with(base, "llvm-ar-") || drv_ends_with(base, "-llvm-ar")
+  let mode = if drv_is_zig_driver(bin) {
+    "zig"
+  } else if darwin && !drv_target_is_apple(qbe_target) && llvm {
+    "llvm-gnu"
+  } else if (darwin && base == "ar") || (!llvm && drv_find_substr(base, "darwin", 0) >= 0) {
+    "apple"
+  } else if darwin {
+    "probe"
+  } else {
+    "gnu"
+  }
+  DrvArTool::{ bin: bin, mode: mode }
+}
+
+///|
+fn drv_ar_tool_id(
+  world : World,
+  cache_dir : String,
+  ar : DrvArTool,
+  ver_cache : Map[String, String],
+) -> String {
+  let path = drv_find_tool_path(world, ar.bin)
+  if !drv_is_exec_file(path) {
+    return ar.mode + "|missing:" + ar.bin
+  }
+  // A restored tool can have a new inode and ctime. Only the local probe
+  // cache depends on those. Never run an arbitrary wrapper with --version.
+  let real = drv_cstub_canon_path(world, path)
+  let fp = if c_cli_is_native_exe(drv_cpath(real)) == 0 {
+    drv_tool_bin_id(world, path)
+  } else if ar.mode == "apple" || ar.mode == "probe" {
+    // Apple ar prints usage on stderr for --version. Darwin wrappers
+    // can forward that option to Apple ar too, including on a cache hit.
+    "bin:" + fs_size(world, path).to_string() + ":" + fs_mtime_ms(world, path).to_string()
+  } else {
+    drv_cstub_cc_version_fp(
+      world,
+      cache_dir,
+      path,
+      ver_cache,
+      renamed_zig=ar.mode == "zig" && !drv_is_zig_driver(path),
+    )
+  }
+  ar.mode + "|" + path + "|" + real + "|" + fp
+}
+
+///|
+fn drv_resolve_ar_tool(world : World, qbe_target : String) -> DrvArTool {
   let env_ar = drv_env_str(world, "AR")
   if env_ar.length() > 0 {
-    return env_ar
+    return drv_ar_tool(world, qbe_target, env_ar)
   }
-  let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
-  if drv_is_zig_cc(world, cc_bin) {
-    // `zig ar` (llvm-ar); `drv_archive_static_lib` adds the sub-command.
-    return drv_cc_exe(world, cc_bin)
+  let cc_bin = drv_cc_exe(world, drv_resolve_cc_driver(world, qbe_target, false))
+  if drv_is_zig_driver(cc_bin) {
+    return DrvArTool::{ bin: cc_bin, mode: "zig" }
   }
   if drv_find_substr(cc_bin, "/", 0) >= 0 {
     let dir = drv_parent_dir(cc_bin)
     if dir.length() > 0 {
       let llvm_ar = drv_join_path(dir, "llvm-ar")
-      if fs_exists(world, llvm_ar) {
-        return llvm_ar
+      if drv_is_exec_file(llvm_ar) {
+        return drv_ar_tool(world, qbe_target, llvm_ar)
       }
       if drv_ends_with(cc_bin, "-gcc") {
         let cand = slice_str(cc_bin, 0, cc_bin.length() - 3) + "ar"
-        if fs_exists(world, cand) {
-          return cand
+        if drv_is_exec_file(cand) {
+          return drv_ar_tool(world, qbe_target, cand)
         }
       } else if drv_ends_with(cc_bin, "-clang") {
         let cand = slice_str(cc_bin, 0, cc_bin.length() - 5) + "ar"
-        if fs_exists(world, cand) {
-          return cand
+        if drv_is_exec_file(cand) {
+          return drv_ar_tool(world, qbe_target, cand)
         }
       }
     }
@@ -20564,22 +20690,29 @@ fn drv_resolve_ar_tool(world : World, qbe_target : String) -> String {
     let ndk_bin = drv_find_android_ndk_bin_dir(world)
     if ndk_bin.length() > 0 {
       let cand = ndk_bin + "/llvm-ar"
-      if fs_exists(world, cand) {
-        return cand
+      if drv_is_exec_file(cand) {
+        return drv_ar_tool(world, qbe_target, cand)
       }
     }
   }
-  if !drv_target_is_apple(qbe_target) &&
-    !drv_target_is_windows(qbe_target) &&
-    drv_target_is_apple(drv_host_native_target(world)) {
-    if fs_exists(world, "/opt/homebrew/opt/llvm/bin/llvm-ar") {
-      return "/opt/homebrew/opt/llvm/bin/llvm-ar"
+  // Apple ranlib can drop non-Mach-O members and still exit successfully.
+  if !drv_target_is_apple(qbe_target) && drv_target_is_apple(drv_host_native_target(world)) {
+    let zig = drv_find_zig(world)
+    if drv_is_exec_file(zig) {
+      return DrvArTool::{ bin: zig, mode: "zig" }
     }
-    if fs_exists(world, "/usr/local/opt/llvm/bin/llvm-ar") {
-      return "/usr/local/opt/llvm/bin/llvm-ar"
+    let llvm = drv_find_in_path(world, "llvm-ar")
+    if llvm.length() > 0 {
+      return drv_ar_tool(world, qbe_target, llvm)
+    }
+    if drv_is_exec_file("/opt/homebrew/opt/llvm/bin/llvm-ar") {
+      return drv_ar_tool(world, qbe_target, "/opt/homebrew/opt/llvm/bin/llvm-ar")
+    }
+    if drv_is_exec_file("/usr/local/opt/llvm/bin/llvm-ar") {
+      return drv_ar_tool(world, qbe_target, "/usr/local/opt/llvm/bin/llvm-ar")
     }
   }
-  "ar"
+  drv_ar_tool(world, qbe_target, "ar")
 }
 
 ///|
@@ -20766,53 +20899,55 @@ fn drv_archive_static_lib(
   out_path : String,
   quiet : Bool,
 ) -> Result[String, String] {
+  drv_archive_with_tool(world, qbe_target, drv_resolve_ar_tool(world, qbe_target), obj_paths, out_path, quiet)
+}
+
+///|
+fn drv_archive_with_tool(
+  world : World,
+  qbe_target : String,
+  ar : DrvArTool,
+  obj_paths : Array[String],
+  out_path : String,
+  quiet : Bool,
+) -> Result[String, String] {
   drv_ensure_parent_dir(world, out_path)
-  if fs_exists(world, out_path) {
-    let _ = fs_remove(world, out_path)
+  if fs_exists(world, out_path) && !fs_remove(world, out_path) {
+    return Err("failed to remove " + out_path)
   }
-  let ar_bin = drv_resolve_ar_tool(world, qbe_target)
-  let ar_base = drv_path_basename(ar_bin)
-  let is_darwin_host = drv_target_is_apple(drv_host_native_target(world))
-  let is_llvm_ar = drv_find_substr(ar_base, "llvm-ar", 0) >= 0
-  let is_apple_cross_ar = !is_llvm_ar && drv_find_substr(ar_base, "darwin", 0) >= 0
-  let (rc, detail) = if drv_is_zig_driver(ar_bin) {
-    // `zig ar` is llvm-ar: deterministic `D`, and the archive format of the
-    // target (llvm-ar otherwise picks the host's, BSD on macOS).
-    let fmt = if drv_target_is_apple(qbe_target) { "darwin" } else { "gnu" }
-    let argv = [ar_bin, "ar", "--format=" + fmt, "rcsD", out_path]
-    let rsp = drv_append_objs_or_rsp(world, argv, obj_paths, out_path)
-    let rc_ar = drv_exec_tool(world, argv, quiet)
-    if rsp.length() > 0 {
-      let _ = fs_remove(world, rsp)
-    }
-    rc_ar
-  } else if is_darwin_host {
-    if ar_base == "ar" || is_apple_cross_ar {
-      drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
-    } else {
-      // Non-standard archiver on macOS (llvm-ar, gar, cross-ar, or wrapper):
-      // try GNU/LLVM deterministic `rcsD` first; if rejected (e.g. a wrapper
-      // around Apple `ar`), fall back silently to `ZERO_AR_DATE=1 ... rcs`.
-      let argv_d = ["env", "ZERO_AR_DATE=1", ar_bin, "rcsD", out_path]
-      let rsp_d = drv_append_objs_or_rsp(world, argv_d, obj_paths, out_path)
-      let res_d = proc_exec_capture_bytes(world, argv_d)
-      if rsp_d.length() > 0 {
-        let _ = fs_remove(world, rsp_d)
-      }
-      match res_d {
-        Ok(_) => (0, "")
-        Err(_) => {
-          if fs_exists(world, out_path) {
-            let _ = fs_remove(world, out_path)
-          }
-          drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
-        }
-      }
-    }
-  } else if is_apple_cross_ar {
+  let ar_bin = ar.bin
+  let (rc, detail) = if ar.mode == "apple" {
     drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
+  } else if ar.mode == "probe" {
+    // Non-standard archiver on macOS (llvm-ar, gar, cross-ar, or wrapper):
+    // try GNU/LLVM deterministic `rcsD` first; if rejected (e.g. a wrapper
+    // around Apple `ar`), fall back silently to `ZERO_AR_DATE=1 ... rcs`.
+    let argv_d = ["env", "ZERO_AR_DATE=1", ar_bin, "rcsD", out_path]
+    let rsp_d = drv_append_objs_or_rsp(world, argv_d, obj_paths, out_path)
+    let res_d = proc_exec_capture_bytes(world, argv_d)
+    if rsp_d.length() > 0 {
+      let _ = fs_remove(world, rsp_d)
+    }
+    match res_d {
+      Ok(_) => (0, "")
+      Err(_) => {
+        if fs_exists(world, out_path) {
+          let _ = fs_remove(world, out_path)
+        }
+        drv_ar_exec_batched(world, ["env", "ZERO_AR_DATE=1", ar_bin, "rcs", out_path], obj_paths, 131072, quiet)
+      }
+    }
   } else {
-    let argv = [ar_bin, "rcsD", out_path]
+    let argv = [ar_bin]
+    if ar.mode == "zig" {
+      argv.push("ar")
+    }
+    if ar.mode == "zig" || ar.mode == "llvm-gnu" {
+      // llvm-ar otherwise defaults to the host format (BSD on macOS).
+      argv.push(if drv_target_is_apple(qbe_target) { "--format=darwin" } else { "--format=gnu" })
+    }
+    argv.push("rcsD")
+    argv.push(out_path)
     let rsp = drv_append_objs_or_rsp(world, argv, obj_paths, out_path)
     let rc_ar = drv_exec_tool(world, argv, quiet)
     if rsp.length() > 0 {
@@ -20820,18 +20955,23 @@ fn drv_archive_static_lib(
     }
     rc_ar
   }
-  if rc != 0 {
-    Err(drv_tool_err(ar_bin + " failed with exit code " + rc.to_string(), detail))
-  } else if is_darwin_host || is_apple_cross_ar || drv_target_is_apple(qbe_target) {
-    // Only Apple cctools archivers write a BSD `__.SYMDEF*` index with
-    // uninitialized slack; GNU/COFF archives skip the extra read entirely.
-    match drv_ar_zero_symdef_slack(world, out_path) {
-      Ok(_) => Ok(out_path)
-      Err(e) => Err(e)
-    }
-  } else {
-    Ok(out_path)
+  if rc != 0 || !drv_ar_has_member(world, out_path) {
+    let _ = fs_remove(world, out_path)
+    let reason = if rc != 0 { "failed with exit code " + rc.to_string() } else { "produced no object members" }
+    let target = drv_target_spec_name(qbe_target, drv_target_libc(world, qbe_target))
+    let path = drv_find_tool_path(world, ar_bin)
+    let tool = if path.length() > 0 { path } else { ar_bin }
+    return Err(drv_tool_err(tool + " " + reason + " for " + target +
+      "; set AR=zig or AR=/path/to/target-ar", detail))
   }
+  if ar.mode == "apple" || ar.mode == "probe" || drv_target_is_apple(qbe_target) {
+    // Only Apple cctools archivers write a BSD __.SYMDEF index with uninitialized slack.
+    match drv_ar_zero_symdef_slack(world, out_path) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(out_path)
 }
 
 ///|
@@ -20878,7 +21018,7 @@ fn drv_ar_zero_symdef_slack(world : World, path : String) -> Result[Unit, String
     Err(e) => return Err("failed to read " + path + ": " + e)
   }
   let n = b.length()
-  if n < 68 || drv_rt_lib_u32_le(b, 0) != 1918975009 || drv_rt_lib_u32_le(b, 4) != 171862115 {
+  if n < 68 || !drv_ar_magic(b) {
     return Ok(())
   }
   if (b[66].to_int() & 255) != 96 || (b[67].to_int() & 255) != 10 {
@@ -20901,23 +21041,8 @@ fn drv_ar_zero_symdef_slack(world : World, path : String) -> Result[Unit, String
     name_len = ext
     pay = 68 + ext
   }
-  // Only the four `<mach-o/ranlib.h>` index names (space/NUL padded) count;
-  // the `_64` forms use 8-byte words.
-  let mut nl = name_len
-  while nl > 0 {
-    let c = b[name_off + nl - 1].to_int() & 255
-    if c != 32 && c != 0 {
-      break
-    }
-    nl = nl - 1
-  }
-  let w = if drv_ar_name_is(b, name_off, nl, "__.SYMDEF") ||
-    drv_ar_name_is(b, name_off, nl, "__.SYMDEF SORTED") {
-    4
-  } else if drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64") ||
-    drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64 SORTED") {
-    8
-  } else {
+  let w = drv_ar_symdef_width(b, name_off, name_len)
+  if w == 0 {
     return Ok(())
   }
   if pay + w > pay_end {

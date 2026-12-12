@@ -518,6 +518,28 @@ esac
 CXX=c++ "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/cxx-only" "$PKG" 2>"$TMP_DIR/envt.err" || fail "CXX-only cross build: $(tail -5 "$TMP_DIR/envt.err")"
 echo "[PASS] PION_TARGET cross builds and CXX-only environments"
 
+# A wrapper need not reveal its implementation. On Darwin, a bare Apple ar
+# can discard every ELF member with exit status 0. Use even a renamed Zig.
+case "$HOST_TARGET" in
+  *_apple)
+    cat > "$TMP_DIR/wrapped-cc" <<EOF_CC
+#!/bin/sh
+exec "$ZIG" cc -target "$FOREIGN_TRIPLE" "\$@"
+EOF_CC
+    cat > "$TMP_DIR/renamed-zig" <<EOF_ZIG
+#!/bin/sh
+echo "\$*" >> "$TMP_DIR/ar.log"
+exec "$ZIG" "\$@"
+EOF_ZIG
+    chmod +x "$TMP_DIR/wrapped-cc" "$TMP_DIR/renamed-zig"
+    echo 'pub fn main(world : World) -> Int { 0 }' > "$TMP_DIR/wrapped.pion"
+    CC="$TMP_DIR/wrapped-cc" PION_ZIG="$TMP_DIR/renamed-zig" "$PIONC" build --target "$FOREIGN" \
+      --emit-staticlib "$TMP_DIR/wrapped.a" "$TMP_DIR/wrapped.pion"
+    grep -q '^ar --format=gnu rcsD ' "$TMP_DIR/ar.log" || fail "wrapped CC did not use Zig ar"
+    "$ZIG" ar t "$TMP_DIR/wrapped.a" | grep -q '\.o$' || fail "no ELF member in wrapped.a"
+    ;;
+esac
+
 # 4a'. A cross build that fails in a package's c_sources or at the link names
 # the package and its [link.<os>] libs with a stable code.
 set +e

@@ -315,6 +315,21 @@ if [ "$UNAME_S" = "Darwin" ]; then
       cat "$IOS_SIM_LDERR" >&2
       exit 1
     fi
+    # Exercise the driver's runtime archiver on both a miss and a hit.
+    # Apple ar prints usage on --version, even when the actual build succeeds.
+    echo 'pub extern "C" fn add1(x : Int) -> Int { x + 1 }' > "$TMP_DIR/add1.pion"
+    for step in cold warm; do
+      err="$TMP_DIR/iossim_ar_$step.err"
+      env -u PION_RT_LIB -u CC AR=/usr/bin/ar PION_CACHE_DIR="$TMP_DIR/iossim_cas" \
+        "$PIONC" build --release --target ios_sim_arm64 --emit-cdylib "$TMP_DIR/add1.dylib" \
+        "$TMP_DIR/add1.pion" 2>"$err" || { cat "$err" >&2; exit 1; }
+      cat "$err" >&2
+      if grep -Eq '^usage:[[:space:]]+ar[[:space:]]' "$err"; then
+        echo "FAIL: Apple ar usage on $step iOS build" >&2
+        exit 1
+      fi
+      [ -s "$TMP_DIR/add1.dylib" ]
+    done
     # Verify PION_NO_DIRECT_OBJ=1 fallback also works in the same CAS without colliding.
     IOSSIM_FALLBACK_O="$TMP_DIR/kernel_iossim_nodir.o"
     env -u PION_IOS_DEPLOYMENT_TARGET -u IPHONEOS_DEPLOYMENT_TARGET \
@@ -440,12 +455,44 @@ CC=/nonexistent-cc-must-not-run PION_ANDROID_CC=/nonexistent-ndk-clang-must-not-
 check_arm64_elf "$ANDROID_ARM64_ELF_O" "pion_fn_internal_helper" "elf_api_calc"
 echo "  [direct ELF64 OK] arm64 & android_arm64 --emit-obj with CC=/nonexistent (STV_HIDDEN/DEFAULT + .note.GNU-stack)"
 
+FAKE_AND_DIR="$TMP_DIR/fake_android_rt"
+mkdir -p "$FAKE_AND_DIR"
+# A stand-in for llvm-ar emitting a portable GNU ar archive (Apple `ar rcs` runs
+# Apple `ranlib`, which strips non-Mach-O ELF members on macOS).
+cat > "$FAKE_AND_DIR/llvm-ar" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$1" = --format=gnu ]; then shift; fi
+shift
+OUT="$1"
+shift
+python3 - "$OUT" "$@" <<'PY'
+import os, sys
+out, files = sys.argv[1], sys.argv[2:]
+buf = bytearray(b'!<arch>\n')
+for p in files:
+    data = open(p, 'rb').read()
+    name = (os.path.basename(p)[:15] + '/').ljust(16)
+    hdr = f"{name}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode('ascii')
+    buf.extend(hdr)
+    buf.extend(data)
+    if len(data) & 1:
+        buf.append(10)
+open(out, 'wb').write(buf)
+PY
+EOF
+chmod +x "$FAKE_AND_DIR/llvm-ar"
+
 # Multi-package parallel workspace (--jobs 2, DrvWsQbeOverlap + --obj-batch) with zero assembler.
 ELF_WS_CAS="$TMP_DIR/elf_ws_cas"
 mkdir -p "$ELF_WS_CAS"
 ELF_WS_LIB="$TMP_DIR/libelf_ws.a"
-CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$ELF_WS_CAS" \
-  "$PIONC" build --target arm64 --jobs 2 --emit-staticlib "$ELF_WS_LIB" "$IOS_WS/app"
+(
+  # Direct ELF emission needs no installed cross toolchain on macOS.
+  if [ "$UNAME_S" = Darwin ]; then export AR="$FAKE_AND_DIR/llvm-ar"; fi
+  CC=/nonexistent-cc-must-not-run PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$ELF_WS_CAS" \
+    "$PIONC" build --target arm64 --jobs 2 --emit-staticlib "$ELF_WS_LIB" "$IOS_WS/app"
+)
 ELF_WS_COUNT=0
 for o in "$ELF_WS_CAS"/obj/*.o; do
   [ -f "$o" ] || continue
@@ -456,6 +503,14 @@ if [ "$ELF_WS_COUNT" -lt 2 ]; then
   echo "FAIL: expected >= 2 ELF64 AArch64 .o files in $ELF_WS_CAS/obj, got $ELF_WS_COUNT" >&2
   exit 1
 fi
+python3 - "$ELF_WS_LIB" "$ELF_WS_CAS"/obj/*.o <<'PY'
+import pathlib, sys
+archive, *objects = map(pathlib.Path, sys.argv[1:])
+data = archive.read_bytes()
+assert data.startswith(b"!<arch>\n")
+for obj in objects:
+    assert obj.read_bytes() in data, f"missing ELF member: {obj}"
+PY
 echo "  [direct ELF64 ws OK] arm64 --jobs 2 workspace ($ELF_WS_COUNT .o objects, CC=/nonexistent)"
 
 # Direct QBE ELF64 edge verification: vararg (192B), TLS (.tdata/.tbss), common, mapping symbols ($x/$d), and 66K-section SHN_XINDEX.
@@ -882,8 +937,6 @@ fi
 
 # 7b. Cross --emit-cdylib with mismatched host PION_RT_LIB must skip host archive,
 #     auto-build cross runtime via drv_ensure_cross_rt_lib, and link the cross runtime.
-FAKE_AND_DIR="$TMP_DIR/fake_android_rt"
-mkdir -p "$FAKE_AND_DIR"
 FAKE_AND_LOG="$TMP_DIR/fake_android_rt.log"
 FAKE_AND_CC="$FAKE_AND_DIR/x86_64-linux-android21-clang"
 cat > "$FAKE_AND_CC" <<'EOF'
@@ -938,31 +991,6 @@ fi
 exit 1
 EOF
 chmod +x "$FAKE_AND_CC"
-# Sibling llvm-ar emitting a portable GNU ar archive (Apple `ar rcs` runs
-# Apple `ranlib`, which strips non-Mach-O ELF members on macOS).
-cat > "$FAKE_AND_DIR/llvm-ar" <<'EOF'
-#!/bin/sh
-set -eu
-shift
-OUT="$1"
-shift
-python3 - "$OUT" "$@" <<'PY'
-import os, sys
-out, files = sys.argv[1], sys.argv[2:]
-buf = bytearray(b'!<arch>\n')
-for p in files:
-    data = open(p, 'rb').read()
-    name = (os.path.basename(p) + '/')[:16].ljust(16)
-    hdr = f"{name}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode('ascii')
-    buf.extend(hdr)
-    buf.extend(data)
-    if len(data) & 1:
-        buf.append(10)
-open(out, 'wb').write(buf)
-PY
-EOF
-chmod +x "$FAKE_AND_DIR/llvm-ar"
-
 : > "$FAKE_AND_LOG"
 FAKE_AND_LOG="$FAKE_AND_LOG" PION_ANDROID_CC="$FAKE_AND_CC" PION_RT_LIB="$RT_LIB" \
   PION_SRC="$ROOT_DIR" PION_CACHE_DIR="$TMP_DIR/cas_cross_rt" \
@@ -982,6 +1010,95 @@ case "$LINK_LINE" in
     echo "FAIL: expected CAS cross runtime pion_rt_android_x64_*.a in link: $LINK_LINE" >&2
     exit 1 ;;
 esac
+
+# 7b'. An archiver can succeed yet leave just a BSD index. Never publish
+# that result, use it for a link, or let a good cache entry hide a bad AR.
+(
+  export FAKE_AND_LOG PION_ANDROID_CC="$FAKE_AND_CC" PION_SRC="$ROOT_DIR"
+  export PION_CACHE_DIR="$TMP_DIR/cas_cross_rt" AR="$TMP_DIR/index-ar"
+  unset PION_RT_LIB
+  cat > "$AR" <<'SH'
+#!/bin/sh
+echo AR >> "$FAKE_AND_LOG"
+# BSD extended name (20 bytes), followed by two zero-length tables.
+printf '!<arch>\n%-16s%-12s%-6s%-6s%-8s%-10s`\n__.SYMDEF SORTED' '#1/20' 0 0 0 100644 28 > "$2"
+printf '\000\000\000\000\000\000\000\000\000\000\000\000' >> "$2"
+SH
+  chmod +x "$AR"
+  build_android() {
+    "$PIONC" build --release --target android_x64 "$@" "$TMP_DIR/kernel.pion"
+  }
+  : > "$FAKE_AND_LOG"
+  build_android --emit-obj "$TMP_DIR/only.o"
+  [ ! -s "$FAKE_AND_LOG" ] || { echo "FAIL: object-only build touched the runtime"; exit 1; }
+  if build_android --emit-staticlib "$TMP_DIR/bad.a" 2>"$TMP_DIR/ar.err"; then
+    echo "FAIL: accepted index-only static library"; exit 1
+  fi
+  [ ! -e "$TMP_DIR/bad.a" ]
+  grep -q 'index-ar.*android_x64.*AR=' "$TMP_DIR/ar.err" || { cat "$TMP_DIR/ar.err"; exit 1; }
+  # Keep only a host ar reporting success on PATH. Standalone Homebrew
+  # llvm-ar installs are also searched by absolute path, so exclude those hosts.
+  if [ "$UNAME_S" = Darwin ] && [ ! -x /opt/homebrew/opt/llvm/bin/llvm-ar ] &&
+      [ ! -x /usr/local/opt/llvm/bin/llvm-ar ] && [ ! -x /usr/bin/llvm-ar ]; then
+    cp "$AR" "$TMP_DIR/ar"
+    if env -u AR PATH="$TMP_DIR:/usr/bin:/bin" PION_ZIG="$TMP_DIR/no-zig" CC=/nonexistent \
+        "$PIONC" build --target arm64 --emit-staticlib "$TMP_DIR/no-tool.a" "$TMP_DIR/kernel.pion" 2>"$TMP_DIR/ar.err"; then
+      echo "FAIL: accepted index-only host ar fallback"; exit 1
+    fi
+    grep -q 'ar.*arm64.*AR=' "$TMP_DIR/ar.err" || { cat "$TMP_DIR/ar.err"; exit 1; }
+  fi
+  : > "$FAKE_AND_LOG"
+  if build_android --emit-cdylib "$TMP_DIR/bad.so" 2>"$TMP_DIR/ar.err"; then
+    echo "FAIL: accepted index-only runtime or reused another AR's library"; exit 1
+  fi
+  grep -q 'E_CROSS_RUNTIME_BUILD.*index-ar.*android_x64.*AR=' "$TMP_DIR/ar.err" || { cat "$TMP_DIR/ar.err"; exit 1; }
+  grep -q '^AR$' "$FAKE_AND_LOG"
+  if grep -q '^LINK ' "$FAKE_AND_LOG"; then echo "FAIL: linked invalid archive"; exit 1; fi
+  set -- "$PION_CACHE_DIR/obj"/pion_rt_android_x64_*.a
+  [ "$#" = 1 ] || { echo "FAIL: published invalid archive"; exit 1; }
+
+  # Corrupt the original cached archive with a GNU index; repair once, then hit.
+  printf '!<arch>\n%-16s%-12s%-6s%-6s%-8s%-10s`\n\000\000\000\000' / 0 0 0 100644 4 > "$1"
+  unset AR
+  : > "$FAKE_AND_LOG"
+  build_android --emit-cdylib "$TMP_DIR/repaired.so"
+  build_android --emit-cdylib "$TMP_DIR/reused.so"
+  [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" = 1 ] || { cat "$FAKE_AND_LOG"; exit 1; }
+  grep -aq 'pion_rt.o' "$1"
+
+  # Replace the archiver at the same path. First publish with a working
+  # tool, then prove a failing replacement cannot hit the previous key.
+  export AR="$TMP_DIR/index-ar" PION_CACHE_DIR="$TMP_DIR/cas_cross_replaced"
+  cat > "$AR" <<'SH'
+#!/bin/sh
+[ "$1" != --version ] || { echo PROBE >> "$FAKE_AND_LOG"; exit 1; }
+status=00
+[ "$status" = 00 ] || exit "$status"
+exec "$FAKE_AND_DIR/llvm-ar" "$@"
+SH
+  export FAKE_AND_DIR
+  : > "$FAKE_AND_LOG"
+  build_android --emit-cdylib "$TMP_DIR/replaced.so"
+  cp -p "$AR" "$AR.restored"
+  mv "$AR.restored" "$AR"
+  build_android --emit-cdylib "$TMP_DIR/restored.so"
+  if [ "$(grep -c '^COMPILE ' "$FAKE_AND_LOG")" != 1 ] || grep -q '^PROBE' "$FAKE_AND_LOG"; then
+    echo "FAIL: restored script recompiled the runtime or ran --version"; cat "$FAKE_AND_LOG"; exit 1
+  fi
+  # Same path, size and mtime, different contents.
+  : > "$FAKE_AND_LOG"
+  sed 's/^status=00$/status=42/' "$AR" > "$AR.changed"
+  chmod +x "$AR.changed"
+  touch -r "$AR" "$AR.changed"
+  mv "$AR.changed" "$AR"
+  if build_android --emit-cdylib "$TMP_DIR/bad.so" 2>"$TMP_DIR/ar.err"; then
+    echo "FAIL: ignored AR failure"; exit 1
+  fi
+  grep -q 'E_CROSS_RUNTIME_BUILD.*index-ar.*42.*android_x64.*AR=' "$TMP_DIR/ar.err" || { cat "$TMP_DIR/ar.err"; exit 1; }
+
+  if grep -q '^LINK ' "$FAKE_AND_LOG"; then echo "FAIL: linked after AR failure"; exit 1; fi
+)
+echo "[PASS] index-only static library / runtime rejected, cross runtime repaired and reused"
 
 # 7c. Explicit matching android_x64 PION_RT_LIB must be reused directly without compiling pion_rt.c
 CROSS_RT_A="$(ls "$TMP_DIR/cas_cross_rt/obj"/pion_rt_android_x64_*.a | head -n 1)"
