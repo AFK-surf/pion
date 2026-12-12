@@ -2767,6 +2767,16 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   assert_true(md_out.contains("call $pion_rc_inc(l %bad2)"), md_out)
   assert_eq(md_out.contains("call $pion_rc_inc(l %good)"), false)
 
+  let (md_hdr, md_code) = irctv_code(multidef_ssa2)
+  assert_eq(irc_unique_lhs_info(md_code, md_hdr).ends.length(), 0)
+  irctv_accepts(multidef_ssa2, 0, 2, 1)
+  let good = irctv_index(md_code, "call $pion_rc_inc(l %good)")
+  irctv_expect(irc_tv_check_static_dels(md_hdr, md_code, [good]), "")
+  for bad in ["%v", "%bad1", "%bad2"] {
+    let k = irctv_index(md_code, "call $pion_rc_inc(l " + bad + ")")
+    irctv_expect(irc_tv_check_static_dels(md_hdr, md_code, [k, good]), "TV_UNPROVEN_IMMORTAL")
+  }
+
   // 3. O(N) reverse-order 500-level copy chain immortal propagation
   let rev_sb = StringBuilder()
   rev_sb.write_string("export function l $rev_chain(l %slot) {\n@start\n")
@@ -2787,6 +2797,21 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   let rev_out = cleanup_native_rc_ssa(rev_sb.to_string())
   assert_eq(rev_out.contains("call $pion_rc_inc(l %c500)"), false)
   assert_eq(rev_out.contains("call $pion_rc_dec(l %c500)"), false)
+
+  let (rev_hdr, rev_code) = irctv_code(rev_sb.to_string())
+  assert_eq(irc_unique_lhs_info(rev_code, rev_hdr).ends.length(), 0)
+  let rev_mask = [
+    irctv_index(rev_code, "call $pion_rc_inc(l %c500)"),
+    irctv_index(rev_code, "call $pion_rc_dec(l %c500)"),
+  ]
+  irctv_accepts(rev_sb.to_string(), 0, 2, 2)
+  irctv_expect(irc_tv_check_static_dels(rev_hdr, rev_code, rev_mask), "")
+  let seed = irctv_index(rev_code, "%c0 =l add $pion_str_0_hdr, 24")
+  for replacement in ["%c0 =l copy %slot", "%c0 =l copy %c500", "%c0 =l add $pion_str_0_hdr, 8"] {
+    let changed = rev_code.copy()
+    changed[seed] = replacement
+    irctv_expect(irc_tv_check_static_dels(rev_hdr, changed, rev_mask), "TV_UNPROVEN_IMMORTAL")
+  }
 
   // 4. Exact Int64 product budget boundary (inside a loop so selective inline_rc selects all K blocks):
   // For K loop blocks with 1 inc + storel + 1 dec, 2 params, plus @start and @done,
@@ -3230,6 +3255,8 @@ test "p34b_emit_qbe_unit_no_cross_file_inline_or_const_fold" {
     const_init_order: cr.tc.const_init_order,
     has_main: false,
     unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
     embed_units: Map([]),
   }
@@ -8168,6 +8195,39 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
   assert_true(out_loadsw_bad.contains("$pion_rc_inc"), out_loadsw_bad)
   assert_true(out_loadsw_bad.contains("$pion_rc_dec"), out_loadsw_bad)
 
+  // Check the actual deletion masks for the accepted sequences. For the
+  // negative fixtures try deleting all their RC calls directly, so an empty
+  // optimizer mask cannot make the validator pass vacuously.
+  for ssa in [ssa_trap, ssa_bytes_trap, ssa_arr4_ok, ssa_arr4_loadsw_ok] {
+    let (hdr, code) = irctv_code(ssa)
+    let mask = irctv_same_mask(hdr, code, 0)
+    assert_eq(irc_tv_mask_count(mask), 2)
+    irctv_expect(irctv_pair(hdr, code, mask, 0), "")
+    irctv_accepts(ssa, 0, 0, 2)
+    for dm in [4, 8] {
+      assert_true(irctv_pair(hdr, code, mask, dm) != 0, ssa)
+    }
+  }
+  for ssa in [
+    ssa_glob, ssa_neg, ssa_raw, ssa_mpred, ssa_nontrap, ssa_unchecked_tptr,
+    ssa_unchecked_shl, ssa_cross_arr, ssa_off8_cap, ssa_jtbl, ssa_stride_mul,
+    ssa_bytes_bad_stride, ssa_plain_struct, ssa_clear_inval, ssa_panic_probe,
+    ssa_jtbl_comment, ssa_clear_before_jnz, ssa_arr4_bad_stride, ssa_arr_unknown_w,
+    ssa_jtbl_quoted_hash, ssa_jtbl_unresolvable, ssa_multispace_redef, ssa_arr8_loadsw_bad,
+    ssa_trap.replace("add %arr, 24", "add %arr, 8"),
+    ssa_trap.replace("loadl %ep", "loadub %ep"),
+    ssa_trap.replace("panic_oob(l %il,", "panic_oob(l %len,"),
+    ssa_trap.replace("shl %il, 3", "shl %len, 3"),
+  ] {
+    let (hdr, code) = irctv_code(ssa)
+    let mask : Array[Bool] = []
+    for line in code {
+      mask.push(irc_match_rc_call(line) != 0)
+    }
+    assert_true(irc_tv_mask_count(mask) >= 2, ssa)
+    assert_true(irctv_pair(hdr, code, mask, 0) != 0, ssa)
+  }
+
   // 23. Labels containing `$` (`@side$a` vs `@side$b`) MUST stay distinct in `label_to_blk`
   //     so `@side$a` (normal return after rc_dec) is never conflated with `@side$b` (hlt).
   let ssa_dollar_lbls =
@@ -12596,6 +12656,7 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
     prep_stub_full.const_units,
     prep_stub_full.const_init_order,
     prep_stub_full.unit_fn_effects,
+    unit_typed_fn_effects=prep_stub_full.unit_typed_fn_effects,
   ) {
     Ok(p) => p
     Err(e) => {
@@ -15324,11 +15385,12 @@ test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   assert_true(u_cr.diagnostics.length() == 0, "u_cr: " + check_result_to_json(u_cr.diagnostics))
   u_cr.tc.pkg_root = "/host/ws/ulib"
   u_cr.tc.pkg_cwd = "/host/ws/ulib"
-  let u_stub = emit_pion_stub_ex(u_cr.pkg, "/host/ws/ulib", "/host/ws/ulib")
+  let u_stub = emit_pion_stub_ex_tc(u_cr.pkg, u_cr.tc, "/host/ws/ulib", "/host/ws/ulib")
   assert_true(u_stub.length() > 0, "ulib must emit a non-empty .pionstub")
   assert_true(!str_contains(u_stub, "/host/ws"), "stub must never embed host root: " + u_stub)
   let u_stub_cr = check_source_files_with_imports("ulib", ["ulib.pionstub"], [u_stub], [], true)
   assert_true(u_stub_cr.diagnostics.length() == 0, "u_stub_cr: " + check_result_to_json(u_stub_cr.diagnostics))
+  assert_true(u_stub_cr.tc.from_stub && u_stub_cr.tc.xpkg_feff_pir_trusted, "u_stub must carry trusted PIR effects")
   u_stub_cr.tc.pkg_root = "/host/ws/ulib"
   u_stub_cr.tc.pkg_cwd = "/host/ws/ulib"
 
@@ -15336,10 +15398,11 @@ test "xpkg_source_vs_pionstub_ssa_hermeticity" {
   let u_shift_cr = check_source_files_with_imports("ulib", ["/host/ws/ulib/src/lib.pion"], [shifted_src], [], true)
   assert_true(u_shift_cr.diagnostics.length() == 0, "u_shift_cr: " + check_result_to_json(u_shift_cr.diagnostics))
   u_shift_cr.tc.pkg_root = "/host/ws/ulib"
-  let u_shift_stub = emit_pion_stub_ex(u_shift_cr.pkg, "/host/ws/ulib", "")
+  let u_shift_stub = emit_pion_stub_ex_tc(u_shift_cr.pkg, u_shift_cr.tc, "/host/ws/ulib", "")
   assert_true(u_shift_stub != u_stub, "shifting generic_check lines must change .pionstub to invalidate CAS")
   let u_shift_stub_cr = check_source_files_with_imports("ulib", ["ulib.pionstub"], [u_shift_stub], [], true)
   assert_true(u_shift_stub_cr.diagnostics.length() == 0, "u_shift_stub_cr: " + check_result_to_json(u_shift_stub_cr.diagnostics))
+  assert_true(u_shift_stub_cr.tc.from_stub && u_shift_stub_cr.tc.xpkg_feff_pir_trusted, "u_shift_stub must carry trusted PIR effects")
   u_shift_stub_cr.tc.pkg_root = "/host/ws/ulib"
 
   let imp_src = ImportedPkg::{ name: "ulib", tc: u_cr.tc }
@@ -18242,6 +18305,7 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
     prep_full.const_units,
     prep_full.const_init_order,
     prep_full.unit_fn_effects,
+    unit_typed_fn_effects=prep_full.unit_typed_fn_effects,
   ) {
     Ok(p) => p
     Err(e) => { assert_true(false, "prep_stub failed: " + e); return }
@@ -18870,9 +18934,10 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     #|pub fn bar(xs : Array[Item]) -> Int { ext_mut_arr(xs) }
   let ext_cr = check_source_files_with_imports("w3b_ext", ["ext.pion"], [ext_src], [], true)
   assert_true(ext_cr.diagnostics.length() == 0, "ext_cr: " + check_result_to_json(ext_cr.diagnostics))
-  let ext_stub = emit_pion_stub_ex(ext_cr.pkg, "", "")
+  let ext_stub = emit_pion_stub_ex_tc(ext_cr.pkg, ext_cr.tc, "", "")
+  assert_true(ext_stub.contains("// @pion-feff @pir-v1\n"), "ext_stub must carry PIR provenance header:\n" + ext_stub)
   assert_true(ext_stub.contains("// @pion-feff ext_pure_loop|||"), "ext_stub must carry resolved pure #feff:\n" + ext_stub)
-  assert_true(!ext_stub.contains("// @pion-feff ext_mut_arr|"), "ext_stub must omit pure-opaque mutating fn:\n" + ext_stub)
+  assert_true(ext_stub.contains("// @pion-feff ext_mut_arr|A||\n"), "ext_stub must mark array-mutating fn with A:\n" + ext_stub)
   let ext_stub_cr = check_source_files_with_imports("w3b_ext", ["w3b_ext.pionstub"], [ext_stub], [], true)
   assert_true(ext_stub_cr.diagnostics.length() == 0, "ext_stub_cr: " + check_result_to_json(ext_stub_cr.diagnostics))
 
@@ -18918,6 +18983,8 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     #|}
     #|pub fn dep_cyc_a(n : Int) -> Int { if n <= 0 { 0 } else { dep_cyc_b(n - 1) + 1 } }
     #|pub fn dep_cyc_b(n : Int) -> Int { if n <= 0 { 1 } else { dep_cyc_a(n - 1) + 2 } }
+    #|pub fn dep_cyc_mut_a(xs : Array[e::Item], n : Int) -> Int { if n <= 0 { 0 } else { dep_cyc_mut_b(xs, n - 1) + 1 } }
+    #|pub fn dep_cyc_mut_b(xs : Array[e::Item], n : Int) -> Int { if n <= 0 { xs.clear(); 1 } else { dep_cyc_mut_a(xs, n - 1) + 2 } }
     #|pub fn dep_calls_ext(n : Int) -> Int { e::ext_pure_loop(n) }
     #|pub fn spoofed_mut(xs : Array[e::Item]) -> Int { dep_mut_arr(xs) }
     #|pub fn dep_read_view(v : StrView) -> Int {
@@ -19016,7 +19083,8 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   // Normal `.pion` source comment `// @pion-feff spoofed_mut|||` must be ignored.
   assert_true(dep_cr_src.pkg.files[0].stub_feff_lines.length() == 0, "source file must not parse stub_feff_lines")
 
-  let dep_stub = emit_pion_stub_ex(dep_cr_src.pkg, "", "")
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr_src.pkg, dep_cr_src.tc, "", "")
+  assert_true(dep_stub.contains("// @pion-feff @pir-v1\n"), "dep_stub must carry PIR provenance header:\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_trans_pure|||\n"), "dep_stub must transitively resolve priv_pure_leaf:\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_write_other|A|other|\n"), "dep_stub must track arr-mut + written field `other`:\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_read_view||||a1\n"), "dep_stub must carry StrView agg mask:\n" + dep_stub)
@@ -19024,13 +19092,14 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   assert_true(dep_stub.contains("// @pion-feff dep_with_cb|FA|||c2\n"), "dep_stub must carry generic unbounded clo mask:\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_keep_view|||\n"), "escaping view must have NO agg mask:\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_escape_cb|||\n"), "escaping cb must have NO clo mask:\n" + dep_stub)
-  assert_true(!dep_stub.contains("// @pion-feff dep_cyc_a|"), "cyclic fn must fail closed:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_cyc_a|||\n"), "pure SCC cycle resolves via Tarjan:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_cyc_mut_a|A||\n"), "mutating SCC cycle must propagate A:\n" + dep_stub)
   assert_true(!dep_stub.contains("// @pion-feff dep_alias_collide|"), "file-alias shadowed Foo::bar must fail closed:\n" + dep_stub)
-  assert_true(!dep_stub.contains("// @pion-feff spoofed_mut|"), "spoofed source comment must not leak:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff spoofed_mut|A||\n") && !dep_stub.contains("// @pion-feff spoofed_mut|||"), "spoofed source comment must not leak:\n" + dep_stub)
   assert_true(!dep_stub.contains("// @pion-feff dep_calls_ext|"), "call to external pkg fn must fail closed:\n" + dep_stub)
-  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into|"), "caller of `into` param fn must fail closed:\n" + dep_stub)
-  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_chain|"), "2-hop caller of `into` param fn must fail closed:\n" + dep_stub)
-  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_store|"), "caller of optional `into t?` param fn must fail closed:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_wrap_into|A||\n"), "caller of `into` param fn mutating array must record A:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_wrap_into_chain|A||\n"), "2-hop caller of `into` param fn mutating array must record A:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_wrap_into_store||data|\n"), "caller of optional `into t?` param fn writing data must record data:\n" + dep_stub)
 
   // Re-emitting a `.pionstub` from a stub-parsed package must preserve `// @pion-feff`
   // and NEVER mistake `{ panic() }` placeholder bodies for pure functions.
@@ -19043,8 +19112,10 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   )
   assert_true(dep_stub_cr.diagnostics.length() == 0, "dep_stub_cr: " + check_result_to_json(dep_stub_cr.diagnostics))
   let dep_stub2 = emit_pion_stub_ex(dep_stub_cr.pkg, "", "")
+  assert_true(dep_stub2.contains("// @pion-feff @pir-v1\n"), "stub round-trip must preserve PIR provenance header")
   assert_true(dep_stub2.contains("// @pion-feff dep_trans_pure|||"), "stub round-trip must keep dep_trans_pure")
-  assert_true(!dep_stub2.contains("// @pion-feff dep_mut_arr|"), "stub round-trip must NOT treat { panic() } as pure")
+  assert_true(dep_stub2.contains("// @pion-feff dep_mut_arr|A||") && !dep_stub2.contains("// @pion-feff dep_mut_arr|||"), "stub round-trip must NOT treat { panic() } as pure")
+  assert_true(!dep_stub2.contains("// @pion-feff dep_calls_ext|"), "stub round-trip must NOT treat { panic() } of opaque fn as pure")
 
   // An upstream package cannot shadow a built-in type (which the `#feff`
   // summaries once had to fail closed for): both declarations are refused.
@@ -19100,9 +19171,14 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     #|  let k = d::rx_mut(xs)
     #|  it.tag.length() + k
     #|}
-    #|pub fn neg_f3_cyc(xs : Array[e::Item]) -> Int {
+    #|pub fn pos_f3_cyc_pure(xs : Array[e::Item]) -> Int {
     #|  let it = xs[0]
     #|  let k = d::dep_cyc_a(it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_cyc_mut(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_cyc_mut_a(xs, it.x)
     #|  it.tag.length() + k
     #|}
     #|pub fn neg_f3_alias_collide(xs : Array[e::Item]) -> Int {
@@ -19171,7 +19247,7 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
 
   // Verify positive optimizations fired (0 rc_inc / 0 heap alloc).
   let apfx = "$pion_" + qbe_pkg_prefix_for("w3b_app", true) + "fn_"
-  for nm in ["pos_f3_trans", "pos_f3_rx", "pos_f4_diff_field", "pos_f3_req4"] {
+  for nm in ["pos_f3_trans", "pos_f3_rx", "pos_f4_diff_field", "pos_f3_req4", "pos_f3_cyc_pure"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
     assert_true(f.length() > 0 && !f.contains("pion_rc_inc"), nm + " must elide rc_inc across pkg:\n" + f)
   }
@@ -19180,7 +19256,7 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     assert_true(f.length() > 0 && !f.contains("pion_alloc_uninit") && !f.contains("_w_box") && f.contains("alloc8"), nm + " must stack-allocate across pkg:\n" + f)
   }
   // Verify every adversarial negative stayed fail-closed.
-  for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut", "neg_f3_into", "neg_f3_into_chain", "neg_f4_into_store"] {
+  for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc_mut", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut", "neg_f3_into", "neg_f3_into_chain", "neg_f4_into_store"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
     assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
   }
@@ -19294,9 +19370,9 @@ test "sig_feff_scan_fast: 3-segment alias early-exit and undo-log scope shadowin
     true,
   )
   assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
-  let stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  let stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
   assert_true(!stub.contains("// @pion-feff a_first|"), "3-segment alias caller must stay opaque:\n" + stub)
-  assert_true(!stub.contains("// @pion-feff b_x|"), "3-segment alias must early-exit before memoizing c10..c20:\n" + stub)
+  assert_true(stub.contains("// @pion-feff b_x|||\n"), "20-hop pure chain resolves within BORROW_OI_MAX_SUMMARY_DEPTH=64:\n" + stub)
   assert_true(stub.contains("// @pion-feff shadow_block_then_mut|A||\n"), "block shadow must restore xs:Array:\n" + stub)
   assert_true(stub.contains("// @pion-feff shadow_and_then_mut|A|||a2\n"), "&& is-pattern shadow must restore xs:Array:\n" + stub)
   assert_true(stub.contains("// @pion-feff shadow_guard_no_leak|A|||a2\n"), "guard else must still see outer xs:Array:\n" + stub)
@@ -19316,7 +19392,7 @@ test "p474: cross-pkg cold-source vs warm-pionstub inline gate parity & EMPTY_SP
     #|}
   let proto_cr = check_source_files_full("p474_proto", ["lib.pion"], [proto_src])
   assert_true(proto_cr.diagnostics.length() == 0, check_result_to_json(proto_cr.diagnostics))
-  let proto_stub_cr = check_source_files_full("p474_proto", ["p474_proto.pionstub"], [emit_pion_stub_ex(proto_cr.pkg, "", "")])
+  let proto_stub_cr = check_source_files_full("p474_proto", ["p474_proto.pionstub"], [emit_pion_stub_ex_tc(proto_cr.pkg, proto_cr.tc, "", "")])
   assert_true(proto_stub_cr.diagnostics.length() == 0, check_result_to_json(proto_stub_cr.diagnostics))
 
   let sdk_src =
@@ -19340,7 +19416,7 @@ test "p474: cross-pkg cold-source vs warm-pionstub inline gate parity & EMPTY_SP
     true,
   )
   assert_true(sdk_src_cr.diagnostics.length() == 0, check_result_to_json(sdk_src_cr.diagnostics))
-  let sdk_stub = emit_pion_stub_ex(sdk_src_cr.pkg, "", "")
+  let sdk_stub = emit_pion_stub_ex_tc(sdk_src_cr.pkg, sdk_src_cr.tc, "", "")
   let sdk_stub_cr = check_source_files_with_imports(
     "p474_sdk",
     ["p474_sdk.pionstub"],
@@ -20475,6 +20551,8 @@ test "scalar_const_fold_all_types_runtime_ssa_unit_and_wasm" {
     const_init_order: cr.tc.const_init_order,
     has_main: false,
     unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
     embed_units: Map([]),
   }
@@ -20573,7 +20651,7 @@ test "p1_feff_const_pat_and_thread_local_soundness" {
     #|}
   let dep_cr = check_source_files_with_imports("feff_dep", ["dep_a.pion", "dep_b.pion"], [dep_a, dep_b], [], true)
   assert_true(dep_cr.diagnostics.length() == 0, "dep_cr: " + check_result_to_json(dep_cr.diagnostics))
-  let dep_stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
   // Cross-package `.pionstub` fail-closed checks:
   assert_true(dep_stub.contains("// @pion-feff dep_match_eq|FA|"), "xpkg match custom Eq must be opaque (FA):\n" + dep_stub)
   assert_true(dep_stub.contains("// @pion-feff dep_is_eq|FA|"), "xpkg is custom Eq must be opaque (FA):\n" + dep_stub)
@@ -20606,7 +20684,7 @@ test "p1_feff_const_pat_and_thread_local_soundness" {
     true,
   )
   assert_true(safe_dep_cr.diagnostics.length() == 0, "safe_dep_cr: " + check_result_to_json(safe_dep_cr.diagnostics))
-  let safe_stub = emit_pion_stub_ex(safe_dep_cr.pkg, "", "")
+  let safe_stub = emit_pion_stub_ex_tc(safe_dep_cr.pkg, safe_dep_cr.tc, "", "")
   assert_true(
     safe_stub.contains("// @pion-feff safe_match_imp_variant|||"),
     "xpkg imported enum variant pat must stay pure:\n" + safe_stub,
@@ -20858,6 +20936,8 @@ test "p1_feff_const_pat_and_thread_local_soundness" {
     const_init_order: app_cr.tc.const_init_order,
     has_main: false,
     unit_fn_effects: sum_full.unit_fn_effects,
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(app_cr.pkg, app_cr.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(app_cr.pkg),
     embed_units: Map([]),
   }
@@ -20934,7 +21014,7 @@ test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
     #|}
   let up_cr = check_source_files_with_imports("r3_up", ["up.pion"], [up_src], [], true)
   assert_true(up_cr.diagnostics.length() == 0, "up_cr: " + check_result_to_json(up_cr.diagnostics))
-  let up_stub = emit_pion_stub_ex(up_cr.pkg, "", "")
+  let up_stub = emit_pion_stub_ex_tc(up_cr.pkg, up_cr.tc, "", "")
   let up_stub_cr = check_source_files_with_imports("r3_up", ["r3_up.pionstub"], [up_stub], [], true)
   assert_true(up_stub_cr.diagnostics.length() == 0, "up_stub_cr: " + check_result_to_json(up_stub_cr.diagnostics))
 
@@ -20968,7 +21048,7 @@ test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
     true,
   )
   assert_true(mid_cr.diagnostics.length() == 0, "mid_cr: " + check_result_to_json(mid_cr.diagnostics))
-  let mid_stub = emit_pion_stub_ex(mid_cr.pkg, "", "")
+  let mid_stub = emit_pion_stub_ex_tc(mid_cr.pkg, mid_cr.tc, "", "")
   assert_true(mid_stub.contains("// @pion-feff mid_match_up|FA|"), "xpkg sibling-alias match must be FA:\n" + mid_stub)
   assert_true(mid_stub.contains("// @pion-feff mid_is_up|FA|"), "xpkg sibling-alias is must be FA:\n" + mid_stub)
   assert_true(!mid_stub.contains("// @pion-feff mid_read_tl_up|"), "xpkg sibling-alias TL read must be opaque:\n" + mid_stub)
@@ -21103,6 +21183,8 @@ test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
     const_init_order: app_cr.tc.const_init_order,
     has_main: false,
     unit_fn_effects: sum_full.unit_fn_effects,
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(app_cr.pkg, app_cr.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(app_cr.pkg),
     embed_units: Map([]),
   }
@@ -21158,7 +21240,7 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     #|#thread_local pub let TL_DEP : Int = r4_init_tl()
   let dep_cr = check_source_files_with_imports("r4_dep", ["dep.pion"], [dep_src], [], true)
   assert_true(dep_cr.diagnostics.length() == 0, "dep_cr: " + check_result_to_json(dep_cr.diagnostics))
-  let dep_stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
   let dep_stub_cr = check_source_files_with_imports("r4_dep", ["r4_dep.pionstub"], [dep_stub], [], true)
   assert_true(dep_stub_cr.diagnostics.length() == 0, "dep_stub_cr: " + check_result_to_json(dep_stub_cr.diagnostics))
   let deps = [imported_pkg_new("r4_dep", dep_stub_cr.tc)]
@@ -21185,6 +21267,8 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     pkg: cr1.pkg, tc: cr1.tc, sig: "", sigs_hash: "", const_units: [],
     const_init_order: cr1.tc.const_init_order, has_main: false,
     unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr1.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr1.pkg, cr1.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(cr1.pkg), embed_units: Map([]),
   }
   let ssa1 = emit_qbe_unit(p1, 0, true)
@@ -21209,6 +21293,8 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     pkg: cr2.pkg, tc: cr2.tc, sig: "", sigs_hash: "", const_units: [],
     const_init_order: cr2.tc.const_init_order, has_main: false,
     unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr2.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr2.pkg, cr2.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(cr2.pkg), embed_units: Map([]),
   }
   let f2 = j2_extract_fn(emit_qbe_unit(p2, 0, true), "export function w $pion_fn_caller2(")
@@ -21230,8 +21316,175 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     pkg: cr3.pkg, tc: cr3.tc, sig: "", sigs_hash: "", const_units: [],
     const_init_order: cr3.tc.const_init_order, has_main: false,
     unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr3.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr3.pkg, cr3.tc),
+    unit_typed_feff_per_file: [],
     pkg_fn_file: qbe_build_pkg_fn_files(cr3.pkg), embed_units: Map([]),
   }
   let f3 = j2_extract_fn(emit_qbe_unit(p3, 0, true), "export function w $pion_fn_caller3(")
   assert_true(f3.length() > 0 && f3.contains("call $pion_rc_inc"), "import as LocalStruct must retain pion_rc_inc:\n" + f3)
+}
+
+///|
+test "unit_typed_feff_authority_and_borrow_oi_rel" {
+  // Proves:
+  // 1. Old syntactic `#feff` alone (`unit_fn_effects`) NEVER authorizes cross-file
+  //    borrowing when `unit_typed_fn_effects` is missing or incomplete.
+  // 2. Placeholder `{ panic() }` / `.stub` bodies NEVER produce typed PIR entries.
+  // 3. Cycles fail-closed (`false` / `[!T]`).
+  // 4. Genuine type-checked PIR effects authorize pure cross-file functions (0 rc_inc)
+  //    and feed `borrow_oi_rel` with merged `A:*`+`G:*`, `F:*.field`, or `!T`.
+  let a_src =
+    #|pub struct Holder {
+    #|  mut data : String
+    #|  other : String
+    #|}
+    #|pub fn loop_pure(xs : Array[String]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let s = xs[i]
+    #|    let k = mid_pure(i)
+    #|    acc = acc + k + s.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn loop_cyc(xs : Array[String]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let s = xs[i]
+    #|    let k = cyc_b(i)
+    #|    acc = acc + k + s.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn cyc_a(n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { cyc_b(n - 1) }
+    #|}
+  let b_src =
+    #|pub fn mid_pure(n : Int) -> Int {
+    #|  leaf_pure(n) + 1
+    #|}
+    #|pub fn sib_push(xs : Array[Int]) -> Unit {
+    #|  xs.push(1)
+    #|}
+    #|pub fn sib_write_data(h : Holder) -> Unit {
+    #|  h.data = "x"
+    #|}
+    #|pub fn sib_map_set(m : Map[String, Int]) -> Unit {
+    #|  m.set("k", 1)
+    #|}
+    #|pub fn sib_stub_panic() -> Int {
+    #|  panic()
+    #|}
+    #|pub fn cyc_b(n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { cyc_a(n - 1) }
+    #|}
+  let c_src =
+    #|pub fn leaf_pure(n : Int) -> Int {
+    #|  n * 2
+    #|}
+  let prep = match cli_prepare_qbe_units("tfeff_u", ["a.pion", "b.pion", "c.pion"], [a_src, b_src, c_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "cli_prepare_qbe_units failed: " + e)
+      return
+    }
+  }
+  // Placeholder `{ panic() }` must never enter `unit_typed_fn_effects`.
+  assert_true(!prep.unit_typed_fn_effects.contains("sib_stub_panic"), "bare panic() must not authorize")
+
+  // Pure 2-hop cross-file call (`a -> mid_pure -> leaf_pure`) elides `call $pion_rc_inc`.
+  let ssa_ok = emit_qbe_unit(prep, 0, true)
+  let f_pure = j2_extract_fn(ssa_ok, "export function w $pion_fn_loop_pure(")
+  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc"), "pure 2-hop sibling must elide RC:\n" + f_pure)
+
+  // Mutual recursion across files must fail-closed (retain RC).
+  let f_cyc = j2_extract_fn(ssa_ok, "export function w $pion_fn_loop_cyc(")
+  assert_true(f_cyc.length() > 0 && f_cyc.contains("call $pion_rc_inc"), "cross-file cycle must fail-closed:\n" + f_cyc)
+
+  // Missing `unit_typed_fn_effects` MUST fail-closed even when syntactic `unit_fn_effects` is present!
+  let prep_no_typed = PreparedPackage::{ ..prep, unit_typed_fn_effects: Map([]) }
+  let ssa_no_typed = emit_qbe_unit(prep_no_typed, 0, true)
+  let f_no_typed = j2_extract_fn(ssa_no_typed, "export function w $pion_fn_loop_pure(")
+  assert_true(f_no_typed.contains("call $pion_rc_inc"), "old #feff alone must NOT authorize cross-file borrow:\n" + f_no_typed)
+
+  // Incomplete `unit_typed_fn_effects` (mid_pure present, leaf_pure missing) MUST fail-closed!
+  let partial : Map[String, SigFnEffect] = Map([])
+  for k in prep.unit_typed_fn_effects.keys() {
+    if k != "leaf_pure" {
+      match prep.unit_typed_fn_effects.get(k) {
+        Some(v) => partial.set(k, v)
+        None => ()
+      }
+    }
+  }
+  let prep_partial = PreparedPackage::{ ..prep, unit_typed_fn_effects: partial }
+  let ssa_partial = emit_qbe_unit(prep_partial, 0, true)
+  let f_partial = j2_extract_fn(ssa_partial, "export function w $pion_fn_loop_pure(")
+  assert_true(f_partial.contains("call $pion_rc_inc"), "incomplete typed PIR effects must fail-closed:\n" + f_partial)
+
+  // Direct `borrow_oi_rel` checks for same-package sibling files (B1 interface):
+  let g = qbe_new_for_target_name(prep.tc, true, true, false, "")
+  g.unit_typed_fn_effects = prep.unit_typed_fn_effects
+  g.unit_fn_effects = prep.unit_fn_effects
+  g.cur_file_idx = 0
+  g.pkg_fn_file = prep.pkg_fn_file
+  let lg = pir_lg_new(prep.tc, true)
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::mid_pure"), [], "fn:tfeff_u::mid_pure")
+  // The syntactic `#feff` of `xs.push(1)` is opaque, so it vetoes to `!T` ...
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::sib_push"), [BORROW_OI_TOP], "fn:tfeff_u::sib_push")
+  // ... and when both summaries only report an array mutation, both `A:*` and `G:*` come back.
+  let old_arr : Map[String, SigFnEffect] = Map([])
+  old_arr.set("sib_push", SigFnEffect::{
+    writes_any: false,
+    mutates_any_array: true,
+    has_custom_eq_risk: false,
+    has_arg_call: false,
+    written_fields: [],
+    callees: [],
+    agg_noescape_mask: 0L,
+    clo_noescape_mask: 0L,
+  })
+  let g_arr = qbe_new_for_target_name(prep.tc, true, true, false, "")
+  g_arr.unit_typed_fn_effects = old_arr
+  g_arr.unit_fn_effects = old_arr
+  g_arr.cur_file_idx = 0
+  g_arr.pkg_fn_file = prep.pkg_fn_file
+  tfeff_expect(borrow_oi_rel(g_arr, lg, "fn:tfeff_u::sib_push"), ["A:*", "G:*"], "fn:tfeff_u::sib_push arr")
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::sib_write_data"), ["F:*.data"], "fn:tfeff_u::sib_write_data")
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::sib_map_set"), [BORROW_OI_TOP], "fn:tfeff_u::sib_map_set")
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::sib_stub_panic"), [BORROW_OI_TOP], "fn:tfeff_u::sib_stub_panic")
+  tfeff_expect(borrow_oi_rel(g, lg, "fn:tfeff_u::cyc_b"), [BORROW_OI_TOP], "fn:tfeff_u::cyc_b")
+  // Missing typed effects -> `!T`
+  let g_empty = qbe_new_for_target_name(prep.tc, true, true, false, "")
+  g_empty.cur_file_idx = 0
+  g_empty.pkg_fn_file = prep.pkg_fn_file
+  tfeff_expect(borrow_oi_rel(g_empty, lg, "fn:tfeff_u::mid_pure"), [BORROW_OI_TOP], "fn:tfeff_u::mid_pure")
+  // Typed effects present but the syntactic `#feff` record missing -> `!T` (old summary vetoes).
+  let g_veto = qbe_new_for_target_name(prep.tc, true, true, false, "")
+  g_veto.unit_typed_fn_effects = prep.unit_typed_fn_effects
+  g_veto.cur_file_idx = 0
+  g_veto.pkg_fn_file = prep.pkg_fn_file
+  tfeff_expect(borrow_oi_rel(g_veto, lg, "fn:tfeff_u::mid_pure"), [BORROW_OI_TOP], "fn:tfeff_u::mid_pure")
+}
+
+///|
+fn tfeff_expect(got : Array[String], want : Array[String], label : String) -> Unit {
+  let mut same = got.length() == want.length()
+  let mut i = 0
+  while same && i < got.length() {
+    if got[i] != want[i] {
+      same = false
+    }
+    i = i + 1
+  }
+  let sb = StringBuilder()
+  for x in got {
+    sb.write_string(x)
+    sb.write_string(";")
+  }
+  assert_true(same, label + " => " + sb.to_string())
 }

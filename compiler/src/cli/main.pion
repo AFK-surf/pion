@@ -662,7 +662,9 @@ fn drv_env_str(world : World, name : String) -> String {
 /// - bit 4 (16): disable shared early-exit RC cleanup chains (`2a` / `shared_cleanup`)
 /// - bit 6 (64): disable intra-module SSA identical-function dedup (`ssa_dedup`)
 /// - bit 7 (128): disable cross-block pure-read RC pair cancellation (`xblock_rc`)
-/// Accepts comma-separated tokens: `3`, `3a`, `3b`, `all`, `2a`, `shared_cleanup`, `ssa_dedup`, `xblock_rc`.
+/// - bit 9 (512): disable PIR statement-sequence Fusion 2/3/4 borrow elision
+///   including the `borrow_oi_ptr_region` fallback (`pir_borrow`; not in `all`)
+/// Accepts comma-separated tokens: `3`, `3a`, `3b`, `all`, `2a`, `shared_cleanup`, `ssa_dedup`, `xblock_rc`, `pir_borrow`.
 fn drv_j2_disable_mask(world : World) -> Int {
   let raw = drv_env_str(world, "PION_J2_DISABLE")
   if raw.length() == 0 {
@@ -689,6 +691,8 @@ fn drv_j2_disable_mask(world : World) -> Int {
       mask = mask | 64
     } else if tok == "xblock_rc" {
       mask = mask | 128
+    } else if tok == "pir_borrow" {
+      mask = mask | 512
     }
     i = j + 1
   }
@@ -6929,6 +6933,7 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
       drv_ends_with(name, ".sigh") ||
       drv_ends_with(name, ".fsig") ||
       drv_ends_with(name, ".fsigh") ||
+      drv_ends_with(name, ".peff") ||
       drv_ends_with(name, ".fsum")
   }
   if bucket == "rt" {
@@ -28787,6 +28792,295 @@ fn drv_usig_fsigh_path(cache_dir : String, usig_base : String) -> String {
 }
 
 ///|
+fn drv_usig_peff_path(cache_dir : String, usig_base : String) -> String {
+  cache_dir + "/usig/" + usig_base + ".peff"
+}
+
+///|
+fn drv_usig_peff_encode(
+  compiler_fp : String,
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  src_hash : String,
+  env_sigs_hash : String,
+  lines : Array[String],
+) -> String {
+  let body = StringBuilder()
+  body.write_string("peff1\n")
+  body.write_string("fp ")
+  body.write_string(compiler_fp)
+  body.write_string("\n")
+  body.write_string("pkg ")
+  body.write_string(drv_sha256_str(pkg_name))
+  body.write_string("\n")
+  body.write_string("file ")
+  body.write_string(unit_idx.to_string())
+  body.write_string(":")
+  body.write_string(drv_sha256_str(unit_path))
+  body.write_string("\n")
+  body.write_string("src ")
+  body.write_string(src_hash)
+  body.write_string("\n")
+  body.write_string("env ")
+  body.write_string(env_sigs_hash)
+  body.write_string("\n")
+  body.write_string("n ")
+  body.write_string(lines.length().to_string())
+  body.write_string("\n")
+  let mut i = 0
+  while i < lines.length() {
+    body.write_string(lines[i])
+    body.write_string("\n")
+    i = i + 1
+  }
+  let body_s = body.to_string()
+  body_s + "sha " + drv_sha256_str(body_s) + "\n"
+}
+
+///|
+fn drv_usig_peff_decode(
+  text : String,
+  compiler_fp : String,
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  src_hash : String,
+  env_sigs_hash : String,
+) -> Option[Array[String]] {
+  let raw_lines = text.split("\n")
+  let mut n = raw_lines.length()
+  if n > 0 && raw_lines[n - 1] == "" {
+    n = n - 1
+  }
+  if n < 8 {
+    return None
+  }
+  if raw_lines[0] != "peff1" {
+    return None
+  }
+  if raw_lines[1] != "fp " + compiler_fp {
+    return None
+  }
+  if raw_lines[2] != "pkg " + drv_sha256_str(pkg_name) {
+    return None
+  }
+  if raw_lines[3] != "file " + unit_idx.to_string() + ":" + drv_sha256_str(unit_path) {
+    return None
+  }
+  if raw_lines[4] != "src " + src_hash {
+    return None
+  }
+  if raw_lines[5] != "env " + env_sigs_hash {
+    return None
+  }
+  if !drv_starts_with(raw_lines[6], "n ") {
+    return None
+  }
+  let count_s = slice_str(raw_lines[6], 2, raw_lines[6].length())
+  if !drv_is_ascii_digits(count_s) {
+    return None
+  }
+  let count = match count_s.to_int() {
+    Some(v) if v >= 0 => v
+    _ => return None
+  }
+  if n != 8 + count {
+    return None
+  }
+  let sha_line = raw_lines[7 + count]
+  if !drv_starts_with(sha_line, "sha ") {
+    return None
+  }
+  let want_sha = slice_str(sha_line, 4, sha_line.length())
+  if want_sha.length() != 64 || !drv_is_lower_hex_slice(want_sha, 0, 64) {
+    return None
+  }
+  let out : Array[String] = []
+  let body = StringBuilder()
+  let mut i = 0
+  while i < 7 + count {
+    let ln = raw_lines[i]
+    if i >= 7 {
+      if !drv_starts_with(ln, "#feff ") {
+        return None
+      }
+      out.push(ln)
+    }
+    body.write_string(ln)
+    body.write_string("\n")
+    i = i + 1
+  }
+  if drv_sha256_str(body.to_string()) != want_sha || !feff_peff_rows_ok(out) {
+    return None
+  }
+  Some(out)
+}
+
+///|
+fn drv_read_usig_peff(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  usig_base : String,
+  compiler_fp : String,
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  src_hash : String,
+  env_sigs_hash : String,
+) -> Option[Array[String]] {
+  let peff_p = drv_usig_peff_path(cache_dir, usig_base)
+  let uk = "usig:" + usig_base
+  if !drv_is_regular_file(peff_p) ||
+    !drv_cas_pin_and_verify_ex(world, cache_dir, pin, [uk], [peff_p], false) {
+    return None
+  }
+  match fs_read_if_exists(world, peff_p) {
+    Ok(Some(t)) =>
+      drv_usig_peff_decode(t, compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash)
+    _ => None
+  }
+}
+
+///|
+fn drv_write_usig_peff(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  usig_base : String,
+  compiler_fp : String,
+  pkg_name : String,
+  unit_idx : Int,
+  unit_path : String,
+  src_hash : String,
+  env_sigs_hash : String,
+  lines : Array[String],
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> Unit {
+  let peff_p = drv_usig_peff_path(cache_dir, usig_base)
+  let txt = drv_usig_peff_encode(compiler_fp, pkg_name, unit_idx, unit_path, src_hash, env_sigs_hash, lines)
+  if drv_write_cas_text_atomic(world, peff_p, txt) {
+    let uk = "usig:" + usig_base
+    drv_cas_pin_add(pin, uk)
+    new_keys.push(uk)
+    new_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, uk))
+  }
+}
+
+///|
+/// Bind the generic-aware object signature to merged sibling effects and then
+/// the entry tag. Diagnostics reconstruct the same key from the prior inputs.
+fn drv_unit_sigs_hash(obj_sig_base : String, typed_feff_hash : String, n_units : Int, entry_tag : String) -> String {
+  let base = if n_units > 1 { sha256_hex(obj_sig_base + ":peff:" + typed_feff_hash) } else { obj_sig_base }
+  if entry_tag.length() > 0 { sha256_hex(base + entry_tag) } else { base }
+}
+
+///|
+/// Writes the `.peff` sidecar of every unit selected by `write_unit` from the per-unit
+/// type-checked rows `per_file` (each bound to its source hash and the package
+/// `sigs_hash`), and returns the merged map and digest of all units' rows.
+fn drv_write_usig_peffs(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  usig_bases : Array[String],
+  compiler_fp : String,
+  pkg_name : String,
+  paths : Array[String],
+  src_hashes : Array[String],
+  env_sigs_hash : String,
+  per_file : Array[Array[String]],
+  write_unit : Array[Bool],
+  new_keys : Array[String],
+  new_sizes : Array[Int64],
+) -> (Map[String, SigFnEffect], String) {
+  let n_units = paths.length()
+  let mut ui = 0
+  while n_units > 1 && ui < n_units {
+    if write_unit[ui] {
+      let u_lines = if ui < per_file.length() { per_file[ui] } else { [] }
+      drv_write_usig_peff(
+        world, cache_dir, pin, usig_bases[ui], compiler_fp, pkg_name, ui, paths[ui],
+        src_hashes[ui], env_sigs_hash, u_lines, new_keys, new_sizes,
+      )
+    }
+    ui = ui + 1
+  }
+  merge_typed_feff_per_file(per_file)
+}
+
+///|
+/// Stubs lack source positions. Parse clean generic definitions from source
+/// for instantiation without expanding the check mask. For other clean units,
+/// a missing or invalid stub still requires parsing and checking the source.
+/// Returns the files with their `check_file` mask, or the parse diagnostics as JSON.
+fn drv_selective_parse_units(
+  world : World,
+  cache_dir : String,
+  fp_pre : String,
+  paths : Array[String],
+  sources : Array[String],
+  src_hashes : Array[String],
+  parsed_dirty : Array[Option[SourceFile]],
+  generic_units : Array[Int],
+  want_full : Array[Bool],
+) -> Result[(Array[SourceFile], Array[Bool]), String] {
+  let files : Array[SourceFile] = []
+  let check_file : Array[Bool] = []
+  let parse_diags : Array[Diagnostic] = []
+  let mut gi = 0
+  let mut ui = 0
+  while ui < paths.length() {
+    let generic = gi < generic_units.length() && generic_units[gi] == ui
+    if generic {
+      gi = gi + 1
+    }
+    let must_check = want_full[ui]
+    let stub_loaded = if must_check || generic {
+      None
+    } else {
+      let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
+      match fs_read(world, ustub_p) {
+        Ok(stxt) => {
+          let spr = parse_source(paths[ui], stxt)
+          if spr.diagnostics.length() == 0 { Some(spr.file) } else { None }
+        }
+        Err(_) => None
+      }
+    }
+    match stub_loaded {
+      Some(sf) => {
+        files.push(sf)
+        check_file.push(false)
+      }
+      None => {
+        match parsed_dirty[ui] {
+          Some(sf) => files.push(sf)
+          None => {
+            let pr = parse_source(paths[ui], sources[ui])
+            let mut di = 0
+            while di < pr.diagnostics.length() {
+              parse_diags.push(pr.diagnostics[di])
+              di = di + 1
+            }
+            files.push(pr.file)
+            parsed_dirty[ui] = Some(pr.file)
+          }
+        }
+        check_file.push(must_check || !generic)
+      }
+    }
+    ui = ui + 1
+  }
+  if parse_diags.length() > 0 {
+    return Err(check_result_to_json(parse_diags))
+  }
+  Ok((files, check_file))
+}
+
+///|
 fn drv_read_usig_fsigh(world : World, cache_dir : String, usig_base : String) -> Option[String] {
   match fs_read_if_exists(world, drv_usig_fsigh_path(cache_dir, usig_base)) {
     Ok(Some(t)) =>
@@ -30848,6 +31142,37 @@ fn drv_build_targets_with_pin(
         None => need_full = true
       }
     }
+    // An empty effect cache needs the same full preparation as a cold build.
+    // Use the declaration hash for .peff, independently of generic object keys.
+    let typed_per_file : Array[Array[String]] = []
+    let has_peff : Array[Bool] = []
+    let mut n_peff_missing = 0
+    if !need_full && n_units > 1 {
+      ui = 0
+      while ui < n_units {
+        let hit_opt = if has_usig[ui] {
+          drv_read_usig_peff(
+            world, cache_dir, pin, usig_bases_all[ui], compiler_fp, pkg_name,
+            ui, paths[ui], src_hashes[ui], sigs_hash,
+          )
+        } else {
+          None
+        }
+        match hit_opt {
+          Some(lines) => {
+            typed_per_file.push(lines)
+            has_peff.push(true)
+          }
+          None => {
+            typed_per_file.push([])
+            has_peff.push(false)
+            n_peff_missing = n_peff_missing + 1
+          }
+        }
+        ui = ui + 1
+      }
+      need_full = n_peff_missing == n_units
+    }
     if need_full {
       let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
         Err(diag_json) => return Err(diag_json)
@@ -30908,11 +31233,111 @@ fn drv_build_targets_with_pin(
     } else {
       entry_tag_base
     }
-    let unit_sigs_hash = if entry_tag.length() > 0 {
-      sha256_hex(obj_sig_base + entry_tag)
-    } else {
-      obj_sig_base
+    // `--diag-compile`: the prior unit signature hash needs the prior `.peff` rows, which
+    // this build may rewrite in place below (they are stored per source hash), so read
+    // them first, read-only, and only when some unit's source changed since the prior
+    // build (otherwise no miss can be `dep_sig_changed`).
+    let diag_previous_sig = match diag {
+      Some(d) => {
+        let mut changed = d.prior_sources.length() != n_units
+        let mut di = 0
+        while !changed && di < n_units {
+          match d.prior_sources.get(paths[di]) {
+            Some(h) => if h != src_hashes[di] { changed = true }
+            None => changed = true
+          }
+          di = di + 1
+        }
+        if changed {
+          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag, no_inline_rc)
+        } else {
+          ""
+        }
+      }
+      None => ""
     }
+    let mut unit_typed_fn_effects : Map[String, SigFnEffect] = Map([])
+    let mut typed_feff_hash = ""
+    let mut pre_sel_opt : Option[PreparedPackage] = None
+    let mut pre_checked : Array[Bool] = []
+    match prep_opt {
+      Some(prep) => {
+        let (tm, th) = drv_write_usig_peffs(
+          world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
+          sigs_hash, prep.unit_typed_feff_per_file, Array::make(n_units, true), unit_new_keys, unit_new_sizes,
+        )
+        unit_typed_fn_effects = tm
+        typed_feff_hash = th
+      }
+      None => {
+        if n_peff_missing > 0 {
+          // With a bodied C export and a non-thread-local global, cross-file
+          // taint checks need full sibling bodies on both selective paths.
+          let selective_parse_started = drv_diag_now(world, diag)
+          let peff_want : Array[Bool] = []
+          ui = 0
+          while ui < n_units {
+            peff_want.push((has_body_extern && const_units.length() > 0) || !has_peff[ui])
+            ui = ui + 1
+          }
+          let (peff_files, peff_check) = match drv_selective_parse_units(
+            world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, peff_want,
+          ) {
+            Err(diag_json) => return Err(diag_json)
+            Ok(r) => r
+          }
+          drv_diag_phase(world, diag, "parse", selective_parse_started)
+          let check_started = drv_diag_now(world, diag)
+          let pre_sel = match drv_tc_units(fn() {
+            cli_prepare_qbe_units_selective(
+              pkg_name,
+              peff_files,
+              peff_check,
+              sigs_hash,
+              const_units,
+              const_init_order,
+              unit_fn_effects,
+            )
+          }) {
+            Err(diag_json) => return Err(diag_json)
+            Ok(p) => p
+          }
+          drv_diag_phase(world, diag, "typecheck", check_started)
+          let fresh_per_file = collect_pkg_typed_feff_per_file(pre_sel.pkg, pre_sel.tc, peff_check, unit_fn_effects)
+          ui = 0
+          while ui < n_units {
+            if peff_check[ui] {
+              typed_per_file[ui] = fresh_per_file[ui]
+            }
+            ui = ui + 1
+          }
+          let (tm, th) = drv_write_usig_peffs(
+            world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
+            sigs_hash, typed_per_file, peff_check, unit_new_keys, unit_new_sizes,
+          )
+          unit_typed_fn_effects = tm
+          typed_feff_hash = th
+          pre_sel_opt = Some(PreparedPackage::{
+            ..pre_sel,
+            unit_typed_fn_effects: unit_typed_fn_effects,
+            unit_typed_feff_per_file: typed_per_file,
+          })
+          pre_checked = peff_check
+        } else {
+          let (tm, th) = merge_typed_feff_per_file(typed_per_file)
+          unit_typed_fn_effects = tm
+          typed_feff_hash = th
+        }
+      }
+    }
+
+    if n_units <= 1 {
+      // Single-unit packages have no sibling files: typed cross-file facts never apply.
+      unit_typed_fn_effects = Map([])
+      typed_feff_hash = ""
+    }
+
+    let unit_sigs_hash = drv_unit_sigs_hash(obj_sig_base, typed_feff_hash, n_units, entry_tag)
     // Only unit 0 emits the `--init-symbol` wrapper; keep units 1..N-1 cache-shared
     // across `--init-symbol` renames while `pkg_key_sb` incorporates `unit_keys[0]`.
     let unit0_sigs_hash = if init_symbol.length() > 0 {
@@ -31113,9 +31538,7 @@ fn drv_build_targets_with_pin(
     match diag {
       Some(d) => {
         d.cas_scope = "native_units"
-        let previous_sig = if miss_indices.length() > 0 {
-          drv_diag_prior_signature(world, d, cache_dir, compiler_fp, pkg_name, paths, entry_tag, no_inline_rc)
-        } else { "" }
+        let previous_sig = if miss_indices.length() > 0 { diag_previous_sig } else { "" }
         let mut index = 0
         while index < n_units {
           let previous_source = match d.prior_sources.get(paths[index]) { Some(hash) => hash; None => "" }
@@ -31294,91 +31717,62 @@ fn drv_build_targets_with_pin(
       let prep = match prep_opt {
         Some(p) => p
         None => {
-          let selective_parse_started = drv_diag_now(world, diag)
-          // Unit stubs lack source positions. Instantiating a clean generic in
-          // a changed caller needs its real AST but does not expand the check
-          // mask. Unchanged non-generic units use stubs unless the package has a
-          // bodied `extern "C" fn` (`#any_thread` or not, also reached from `spawn` through
-          // plain wrappers) and a non-`#thread_local` top-level `let` (the only taint seeds
-          // of this import-free path), in which case unchanged siblings need full bodies so
-          // cross-file taint checks match a cold build.
-          let files : Array[SourceFile] = []
-          let check_file : Array[Bool] = []
-          let parse_diags : Array[Diagnostic] = []
-          let mut gi = 0
-          ui = 0
-          while ui < n_units {
-            let generic = gi < generic_units.length() && generic_units[gi] == ui
-            if generic {
-              gi = gi + 1
-            }
-            let must_check = (has_body_extern && const_units.length() > 0) || is_miss[ui] || !has_usig[ui]
-            if must_check || generic {
-              match parsed_dirty[ui] {
-                Some(sf) => files.push(sf)
-                None => {
-                  let pr = parse_source(paths[ui], sources[ui])
-                  let mut di = 0
-                  while di < pr.diagnostics.length() {
-                    parse_diags.push(pr.diagnostics[di])
-                    di = di + 1
-                  }
-                  files.push(pr.file)
+          let reused_sel = match pre_sel_opt {
+            Some(ps) => {
+              let mut ok = pre_checked.length() == n_units
+              let mut ri = 0
+              while ok && ri < n_units {
+                if ((has_body_extern && const_units.length() > 0) || is_miss[ri] || !has_usig[ri]) && !pre_checked[ri] {
+                  ok = false
                 }
+                ri = ri + 1
               }
-              check_file.push(must_check)
-            } else {
-              let ustub_p = cache_dir + "/usig/" + fp_pre + "_" + src_hashes[ui] + ".stub"
-              let stub_loaded = match fs_read(world, ustub_p) {
-                Ok(stxt) => {
-                  let spr = parse_source(paths[ui], stxt)
-                  if spr.diagnostics.length() == 0 {
-                    Some(spr.file)
-                  } else {
-                    None
-                  }
-                }
-                Err(_) => None
-              }
-              match stub_loaded {
-                Some(sf) => {
-                  files.push(sf)
-                  check_file.push(false)
-                }
-                None => {
-                  let pr = parse_source(paths[ui], sources[ui])
-                  let mut di = 0
-                  while di < pr.diagnostics.length() {
-                    parse_diags.push(pr.diagnostics[di])
-                    di = di + 1
-                  }
-                  files.push(pr.file)
-                  check_file.push(true)
-                }
+              if ok {
+                Some(ps)
+              } else {
+                None
               }
             }
-            ui = ui + 1
+            None => None
           }
-          if parse_diags.length() > 0 {
-            return Err(check_result_to_json(parse_diags))
+          let sel = match reused_sel {
+            Some(ps) => ps
+            None => {
+              let selective_parse_started = drv_diag_now(world, diag)
+              // Use stubs for cached units only if cross-file taint checks allow it.
+              let want_full : Array[Bool] = []
+              ui = 0
+              while ui < n_units {
+                want_full.push((has_body_extern && const_units.length() > 0) || is_miss[ui] || !has_usig[ui])
+                ui = ui + 1
+              }
+              let (files, check_file) = match drv_selective_parse_units(
+                world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, want_full,
+              ) {
+                Err(diag_json) => return Err(diag_json)
+                Ok(r) => r
+              }
+              drv_diag_phase(world, diag, "parse", selective_parse_started)
+              let check_started = drv_diag_now(world, diag)
+              let built_sel = match drv_tc_units(fn() {
+                cli_prepare_qbe_units_selective(
+                  pkg_name,
+                  files,
+                  check_file,
+                  sigs_hash,
+                  const_units,
+                  const_init_order,
+                  unit_fn_effects,
+                  unit_typed_fn_effects=unit_typed_fn_effects,
+                )
+              }) {
+                Err(diag_json) => return Err(diag_json)
+                Ok(p) => p
+              }
+              drv_diag_phase(world, diag, "typecheck", check_started)
+              built_sel
+            }
           }
-          drv_diag_phase(world, diag, "parse", selective_parse_started)
-          let check_started = drv_diag_now(world, diag)
-          let sel = match drv_tc_units(fn() {
-            cli_prepare_qbe_units_selective(
-              pkg_name,
-              files,
-              check_file,
-              sigs_hash,
-              const_units,
-              const_init_order,
-              unit_fn_effects,
-            )
-          }) {
-            Err(diag_json) => return Err(diag_json)
-            Ok(p) => p
-          }
-          drv_diag_phase(world, diag, "typecheck", check_started)
           has_main = sel.has_main
           // Save newly validated dirty units' .sig and .stub to CAS
           ui = 0
@@ -59410,6 +59804,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             true,
             prof_mask != 0,
             prof_mask != 0,
+            j2_disable_mask=j2_mask,
             embed=k_embed.table,
           )
           if bench_res.error_json != "" {
@@ -59452,6 +59847,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         true,
         prof_mask != 0,
         prof_mask != 0,
+        j2_disable_mask=j2_mask,
         embed=m_embed.table,
       )
       if bench_res.error_json != "" {

@@ -1,4 +1,4 @@
-///| Pure same-file PIR ownership/effect analysis for non-flat RC array-element
+///| PIR ownership/effect analysis for non-flat RC array-element
 ///| borrowing (`let t = P[i]` / `for t in P`).
 ///|
 ///| When existing fusions (2a/2b/3/4) do not borrow an RC pointer element
@@ -11,10 +11,11 @@
 ///| `swap`, `reverse`, builtin `Array.sort`) only moves pointer slots without
 ///| releasing elements, so the borrowed object pointer remains valid.
 ///|
-///| Scope (PR 1, fail-closed, zero `sig.pion` / `#feff` dependency):
-///| only same-file non-generic PIR callees (`pir_same_file_allowed`) are
-///| analyzed via Tarjan SCC summaries memoized on `QbeGen.own_rel`. Unit-mode
-///| sibling-file calls, cross-package calls, generic calls (`targs`/`dicts`),
+///| Tarjan memoizes non-generic same-file PIR summaries on `QbeGen.own_rel`.
+///| Sibling units use checked PIR summaries for both direct and Tarjan edges.
+///| A direct cross-package call can use trusted PIR-backed `#feff` facts. A
+///| cross-package edge reached through Tarjan contributes `!T`. Missing or
+///| opaque summaries, generic calls (`targs`/`dicts`),
 ///| `#thread_local` reads (`CConst`), `*.take*` uniqueness builtins, sync/concurrency
 ///| primitives, closures/dyn calls, `ext:` calls, and custom `Eq` (`==`/`!=`,
 ///| including lowered `match` constant patterns) all map to `!T`.
@@ -135,7 +136,38 @@ fn borrow_oi_hits(e : String, k : String) -> Bool {
   } // 'R': local reassignment, names must match exactly
   let es = e.slice(2, e.length())
   let ks = k.slice(2, k.length())
-  es == "*" || ks == "*"
+  if es == "*" || ks == "*" {
+    return true
+  }
+  if ek == 70 {
+    // 'F': cross-package conservative field atoms use `F:*.<field>`;
+    // match symmetrically against `F:<Type>.<field>`, fail-closed on missing `.` or `*`.
+    if starts_with_str(es, "*.") {
+      let ef = es.slice(2, es.length())
+      let mut dot = ks.length() - 1
+      while dot >= 0 && ks.code_unit_at(dot) != 46 {
+        dot = dot - 1
+      }
+      if dot < 0 || dot + 1 >= ks.length() {
+        return true
+      }
+      let kf = ks.slice(dot + 1, ks.length())
+      return ef == "*" || kf == "*" || ef == kf
+    }
+    if starts_with_str(ks, "*.") {
+      let kf = ks.slice(2, ks.length())
+      let mut dot = es.length() - 1
+      while dot >= 0 && es.code_unit_at(dot) != 46 {
+        dot = dot - 1
+      }
+      if dot < 0 || dot + 1 >= es.length() {
+        return true
+      }
+      let ef = es.slice(dot + 1, es.length())
+      return ef == "*" || kf == "*" || ef == kf
+    }
+  }
+  false
 }
 
 ///|
@@ -300,7 +332,9 @@ fn borrow_oi_builtin_eff(g : QbeGen, b : String, args : Array[LExpr], out : Arra
   starts_with_str(b, "Pion.I8.") || starts_with_str(b, "Pion.Math.") ||
   starts_with_str(b, "Pion.Dyn.box:") || starts_with_str(b, "Pion.Bench.") ||
   b == "Pion.Cast" || b == "Pion.BlackBox" || b == "Pion.DebugAssert" || b == "Pion.Panic" ||
-  b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" {
+  b == "Pion.PhysicalEqual" || b == "Pion.Sha256Hex" || b == "Pion.Ptr.addr" ||
+  b == "Pion.Ptr.str_data_ptr" || b == "Pion.Ptr.bytes_data_ptr" ||
+  b == "Pion.Ptr.array_data_ptr" || b == "Pion.Ptr.fixed_array_data_ptr" {
     return
   }
   borrow_oi_add(out, BORROW_OI_TOP)
@@ -446,7 +480,20 @@ fn borrow_oi_stmt_eff(
                 cs.push(key)
               }
             }
-            _ => borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_rel(g, lg, key))
+            _ =>
+              match pir_lookup_citem_fn(g, lg, key) {
+                Some((cpkg, item, ctc, cfi)) =>
+                  if cpkg != g.tc.pkg_name {
+                    if cfi.decl.type_params.length() != 0 || cfi.decl.type_bounds.length() != 0 {
+                      borrow_oi_set_top(out)
+                    } else {
+                      borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_xpkg_eff(ctc, item))
+                    }
+                  } else {
+                    borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_rel(g, lg, key))
+                  }
+                None => borrow_oi_set_top(out)
+              }
           }
         }
         _ => borrow_oi_set_top(out)
@@ -517,13 +564,14 @@ fn borrow_oi_heap_only(s : Array[String]) -> Array[String] {
 }
 
 ///|
-/// Lowers a same-file non-generic callee to PIR; cross-package, unit sibling-file,
-/// and generic callees return `None` (mapped to `!T` by `borrow_oi_tj`).
+/// Only same-file non-generic bodies are lowered here. On `None`, Tarjan
+/// consults typed sibling summaries for non-generic calls and uses `!T` otherwise.
 fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
-      if cpkg != g.tc.pkg_name || !pir_same_file_allowed(g, cpkg, item) ||
+      if cpkg != g.tc.pkg_name || ctc.from_stub || !pir_same_file_allowed(g, cpkg, item) ||
+      !tc_pir_checked_fn_contains(ctc, cfd.span) ||
       cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 ||
       cfd.body.length() > BORROW_OI_MAX_SUMMARY_NODES {
         return None
@@ -568,7 +616,19 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
   }
   match borrow_oi_lower(g, lg, key) {
     Some(lfn) => borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
-    None => borrow_oi_set_top(eff)
+    None =>
+      match pir_lookup_citem_fn(g, lg, key) {
+        Some((cpkg, item, _, cfi)) =>
+          if cpkg == g.tc.pkg_name &&
+            !pir_same_file_allowed(g, cpkg, item) &&
+            cfi.decl.type_params.length() == 0 &&
+            cfi.decl.type_bounds.length() == 0 {
+            borrow_oi_union_seen(eff, eff_seen, unit_typed_feff_resolve_oi(g, item))
+          } else {
+            borrow_oi_set_top(eff)
+          }
+        None => borrow_oi_set_top(eff)
+      }
   }
   st.eff.set(key, eff)
   for c in cs {
@@ -622,10 +682,62 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
 }
 
 ///|
-/// Release effects of a same-file non-generic user function (memoized per `QbeGen`).
+/// Conservative cross-package release effects for a non-generic callee item,
+/// derived from the trusted PIR-backed `xpkg_fn_effects` summary.
+/// Missing, untrusted, opaque, or malformed entries collapse to `!T`.
+pub fn borrow_oi_xpkg_eff(ctc : TypeChecker, item : String) -> Array[String] {
+  sig_ensure_xpkg_borrow_feff(ctc)
+  if !ctc.xpkg_feff_pir_trusted {
+    return [BORROW_OI_TOP]
+  }
+  match ctc.xpkg_fn_effects.get(item) {
+    None => [BORROW_OI_TOP]
+    Some(eff) => {
+      if eff.callees.length() > 0 || eff.writes_any || eff.has_custom_eq_risk || eff.has_arg_call {
+        return [BORROW_OI_TOP]
+      }
+      let out : Array[String] = []
+      if eff.mutates_any_array {
+        borrow_oi_add(out, "A:*")
+        borrow_oi_add(out, "G:*")
+      }
+      let mut i = 0
+      while i < eff.written_fields.length() {
+        let f = eff.written_fields[i]
+        if f.length() == 0 || f == "*" {
+          return [BORROW_OI_TOP]
+        }
+        borrow_oi_add(out, "F:*." + f)
+        if borrow_oi_is_top(out) {
+          return out
+        }
+        i = i + 1
+      }
+      out
+    }
+  }
+}
+
+///|
+/// Release effects of a same-package non-generic user function (memoized per `QbeGen`).
+/// Same-file callees use Tarjan SCC PIR summaries; same-package sibling-file callees
+/// return the merged type-checked PIR effect array (`A:*`+`G:*`, `F:*.field`, or `!T`).
 fn borrow_oi_rel(g : QbeGen, lg : LG, key : String) -> Array[String] {
   match g.own_rel.get(key) {
     Some(r) => return r
+    None => ()
+  }
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, item, _, cfi)) =>
+      if cpkg == g.tc.pkg_name && !pir_same_file_allowed(g, cpkg, item) {
+        let r = if cfi.decl.type_params.length() != 0 || cfi.decl.type_bounds.length() != 0 {
+          [BORROW_OI_TOP]
+        } else {
+          unit_typed_feff_resolve_oi(g, item)
+        }
+        g.own_rel.set(key, r)
+        return r
+      }
     None => ()
   }
   let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0] }
@@ -949,22 +1061,37 @@ fn borrow_oi_ptr_path(
 }
 
 ///|
-/// Returns the owning variable name to pin in `pe.pinned_borrow_anchors` for `e`,
-/// or `""` when the root is an immortal constant sentinel or not a path.
-fn borrow_oi_path_owner(pe : PirEmit, e : LExpr) -> String {
-  match e {
-    LVar(v, _) =>
-    match pe.borrow_anchors.get(v) {
-      None => v
-      Some(anc) =>
-      if anc == "__const" && !borrow_oi_is_real_var(pe, "__const") {
-        ""
-      } else {
-        anc
+/// Per-block memoized `borrow_oi_stmt_eff` of `stmts[k]`, shared by
+/// `borrow_oi_ptr_region` and the production borrow certificate bridge
+/// (`borrow_cert_bridge.pion`) through the same `eff_cache` (`borrow_oi_effs`).
+fn borrow_oi_stmt_eff_cached(
+  g : QbeGen,
+  lg : LG,
+  stmts : Array[LStmt],
+  k : Int,
+  eff_cache : Array[Map[Int, Array[String]]],
+) -> Array[String] {
+  let emap = if eff_cache.length() > 0 {
+    eff_cache[0]
+  } else {
+    let m : Map[Int, Array[String]] = Map([])
+    eff_cache.push(m)
+    m
+  }
+  match emap.get(k) {
+    Some(cached) => cached
+    None => {
+      let computed : Array[String] = []
+      let sctx = BorrowOiScanCtx::{
+        callees: None,
+        callee_seen: None,
+        eff_seen: Map([]),
+        budget: [BORROW_OI_MAX_SUMMARY_NODES],
       }
+      borrow_oi_stmt_eff(g, lg, stmts[k], computed, sctx, 0)
+      emap.set(k, computed)
+      computed
     }
-    LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_path_owner(pe, x)
-    _ => ""
   }
 }
 
@@ -1015,30 +1142,9 @@ fn borrow_oi_ptr_region(
   if borrow_oi_is_top(kill) {
     return -1
   }
-  let emap = if eff_cache.length() > 0 {
-    eff_cache[0]
-  } else {
-    let m : Map[Int, Array[String]] = Map([])
-    eff_cache.push(m)
-    m
-  }
   let mut k = i + 1
   while k < to_excl {
-    let eff = match emap.get(k) {
-      Some(cached) => cached
-      None => {
-        let computed : Array[String] = []
-        let sctx = BorrowOiScanCtx::{
-          callees: None,
-          callee_seen: None,
-          eff_seen: Map([]),
-          budget: [BORROW_OI_MAX_SUMMARY_NODES],
-        }
-        borrow_oi_stmt_eff(g, pe.lg, stmts[k], computed, sctx, 0)
-        emap.set(k, computed)
-        computed
-      }
-    }
+    let eff = borrow_oi_stmt_eff_cached(g, pe.lg, stmts, k, eff_cache)
     if borrow_oi_set_hits(eff, kill) {
       return -1
     }

@@ -641,6 +641,10 @@ fn drv_diag_number(text : String) -> Int64 {
 
 ///| Reconstruct an older unit action key only from verified source/signature
 ///| sidecars for the same ordered path list, target and compiler fingerprint.
+///| A package of several units also needs every unit's prior `.peff` rows, read
+///| read-only through the usual binding checks (compiler, package, unit, source hash
+///| and the prior `sigs_hash`); a missing or rejected one makes the key unknown (`""`).
+///| Nothing is written to the cache and nothing is recompiled for the diagnosis.
 fn drv_diag_prior_signature(
   world : World,
   d : DrvCompileDiag,
@@ -669,18 +673,38 @@ fn drv_diag_prior_signature(
     }
   }
   let prior_key = drv_fsum_key(compiler_fp, pkg, sig_hashes)
-  match fs_read(world, drv_fsum_path(cache_dir, prior_key)) {
+  let prior = match fs_read(world, drv_fsum_path(cache_dir, prior_key)) {
     Ok(text) =>
     match drv_fsum_decode(text, paths.length()) {
-      Some(prior) => {
-        let base = match drv_unit_input_keys(compiler_fp, pkg, paths, old_sources, prior.generic_units, prior.generic_digests, prior.sigs_hash, false, no_inline_rc) {
-          Some((_, obj)) => obj
-          None => return ""
-        }
-        if entry_tag == "" { base } else { sha256_hex(base + entry_tag) }
-      }
-      None => ""
+      Some(summary) => summary
+      None => return ""
     }
-    Err(_) => ""
+    Err(_) => return ""
   }
+  let obj_sig_base = match drv_unit_input_keys(
+    compiler_fp, pkg, paths, old_sources, prior.generic_units, prior.generic_digests,
+    prior.sigs_hash, false, no_inline_rc,
+  ) {
+    Some((_, obj)) => obj
+    None => return ""
+  }
+  let mut typed_feff_hash = ""
+  if paths.length() > 1 {
+    let per_file : Array[Array[String]] = []
+    let mut ui = 0
+    while ui < paths.length() {
+      let old_source = old_sources[ui]
+      match drv_read_usig_peff(
+        world, cache_dir, drv_cas_pin_none(), prefix + "_" + old_source, compiler_fp, pkg, ui,
+        paths[ui], old_source, prior.sigs_hash,
+      ) {
+        Some(lines) => per_file.push(lines)
+        None => return ""
+      }
+      ui = ui + 1
+    }
+    let (_, th) = merge_typed_feff_per_file(per_file)
+    typed_feff_hash = th
+  }
+  drv_unit_sigs_hash(obj_sig_base, typed_feff_hash, paths.length(), entry_tag)
 }

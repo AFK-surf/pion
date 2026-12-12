@@ -6183,6 +6183,7 @@ fn pir_emit_stmts_seq(
   let mut borrow_vis : Option[Array[String]] = None
   let mut borrow_st : Option[Array[Int]] = None
   let tl_mark = g.tl_regs.length() // `#thread_local` reads reused only in this sequence
+  let pir_borrow_enabled = (g.j2_disable_mask & 512) == 0
   let mut i = 0
   while i < limit {
     if sret_pod_deaths.length() > 0 { qbe_release_sret_pod_deaths(g, sret_pod_deaths, sret_pod_next, i) }
@@ -6201,11 +6202,13 @@ fn pir_emit_stmts_seq(
         continue
       }
     }
-    // Fusion 2: zero-`flat_unbox` borrowed `a[idx].field` read on flat inline `val struct` arrays.
+    // Fusion 2/3/4 (including `borrow_oi_ptr_region` fallback): gated by `pir_borrow_enabled`
+    // (`PION_J2_DISABLE=pir_borrow`, bit 512 on `QbeGen.j2_disable_mask`).
     let mut did_flat_peep = false
     match stmts[i] {
       LSCall(tmp, flat_ty, CBuiltin(bname), args, _, false, _) =>
-        if tmp.length() > 0 &&
+        if pir_borrow_enabled &&
+          tmp.length() > 0 &&
           !pe.mut_vars.contains(tmp) &&
           args.length() == 2 &&
           (bname == "Pion.Array.get" || bname == "Pion.FixedArray.get" || bname == "Pion.ImmArray.get") {
@@ -6240,7 +6243,9 @@ fn pir_emit_stmts_seq(
                       _ => false
                     }) &&
                     pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0
-                  if next_ok {
+                  // Release any slot pin immediately after the adjacent projection.
+                  let slot_pins : Array[String] = []
+                  if next_ok && borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, borrow_oi_defs, borrow_oi_effs, slot_pins) == Approve {
                     let arr_temps : Array[(String, Ty)] = []
                     let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
                     let is_next_ret = match stmts[i + 1] { LSReturn(_) => true; _ => false }
@@ -6254,13 +6259,16 @@ fn pir_emit_stmts_seq(
                     pe.flat_elem_ptrs.set(tmp, ep)
                     pir_emit_stmt(pe, stmts[i + 1])
                     pe.flat_elem_ptrs.remove(tmp)
+                    pir_clear_ephemeral_borrows(pe, slot_pins)
                     if !is_next_ret && !g.block_term { pir_drop_temps(pe, arr_temps) }
                     did_flat_peep = true
                     i = i + 2
                   }
                 } else if limit == stmts.length() {
                   match tail {
-                    Some(te) if pir_collect_field_uses_expr(te, tmp, None, []) => {
+                    // Block cleanup releases the pin after the tail projection.
+                    Some(te) if pir_collect_field_uses_expr(te, tmp, None, []) &&
+                      borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
                       pir_tl_trunc(g, tl_mark)
@@ -6329,14 +6337,12 @@ fn pir_emit_stmts_seq(
                           let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
                           bst[0] = 0; bst[1] = 96; bst[2] = 0
                           if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, bvis, bst) {
-                            if !starts_with_str(anchor, "__") && !pe.pinned_borrow_anchors.contains(anchor) {
-                              pe.pinned_borrow_anchors.set(anchor, true)
-                              eph_cleanup.push("__pin:" + anchor)
+                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                              pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                              eph_cleanup.push(tmp)
+                              did_flat_peep = true
+                              i = i + 1
                             }
-                            pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                            eph_cleanup.push(tmp)
-                            did_flat_peep = true
-                            i = i + 1
                           }
                         }
                       }
@@ -6349,15 +6355,12 @@ fn pir_emit_stmts_seq(
                       match ety2 {
                         Some(ety) if !qbe_needs_untyped_val_norm(g, ety, flat_ty) =>
                           if borrow_oi_ptr_region(pe, stmts, i, limit, tail, tmp, ae, ety, mention_cache, borrow_oi_defs, borrow_oi_effs) > i {
-                            let rn = borrow_oi_path_owner(pe, ae)
-                            if rn.length() > 0 && !pe.pinned_borrow_anchors.contains(rn) {
-                              pe.pinned_borrow_anchors.set(rn, true)
-                              eph_cleanup.push("__pin:" + rn)
+                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                              pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                              eph_cleanup.push(tmp)
+                              did_flat_peep = true
+                              i = i + 1
                             }
-                            pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                            eph_cleanup.push(tmp)
-                            did_flat_peep = true
-                            i = i + 1
                           }
                         _ => ()
                       }
@@ -6371,7 +6374,7 @@ fn pir_emit_stmts_seq(
       LSLet(tmp, ty, e) =>
         // Fusion 4: block-scoped zero-RC borrowed `mut`-field / `mut`-local read
         // (e.g. `let d = alphas.data`) across regions that do not overwrite `mut_field`.
-        if tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
+        if pir_borrow_enabled && tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
           pir_needs_rc(g, ty) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) &&
           (match e { LField(_, _, _, _) | LTupleGet(_, _, _) | LVar(_, _) => true; _ => false }) &&
           (pir_borrowable_let_anchor(pe, e) is None) {
@@ -6388,19 +6391,17 @@ fn pir_emit_stmts_seq(
               let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
               bst[0] = 0; bst[1] = 96; bst[2] = 0
               if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, TUnit, mut_field, bvis, bst) {
-                if !starts_with_str(anchor, "__") && !pe.pinned_borrow_anchors.contains(anchor) {
-                  pe.pinned_borrow_anchors.set(anchor, true)
-                  eph_cleanup.push("__pin:" + anchor)
+                if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, e, FieldOrLocal, None, mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                  let btemps : Array[(String, Ty)] = []
+                  let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
+                  let reg = qbe_coerce_val(g, bv, ty)
+                  pir_drop_temps(pe, btemps)
+                  pir_bind_var(pe, tmp, ty, reg)
+                  pe.ephemeral_borrows.set(tmp, true)
+                  eph_cleanup.push(tmp)
+                  did_flat_peep = true
+                  i = i + 1
                 }
-                let btemps : Array[(String, Ty)] = []
-                let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
-                let reg = qbe_coerce_val(g, bv, ty)
-                pir_drop_temps(pe, btemps)
-                pir_bind_var(pe, tmp, ty, reg)
-                pe.ephemeral_borrows.set(tmp, true)
-                eph_cleanup.push(tmp)
-                did_flat_peep = true
-                i = i + 1
               }
             }
           }

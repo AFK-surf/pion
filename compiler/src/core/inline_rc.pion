@@ -843,8 +843,8 @@ fn irc_may_define_safe(t : String) -> Bool {
 /// - local stack slots (`alloc4`/`alloc8`/`alloc16`),
 /// - proven RC heap object pointers (arguments to `$pion_rc_inc` and copies),
 /// - non-negative literal offsets (`add %rc_obj, K`, `K >= 0`).
-/// Also records `len_load_of`, `dp_addr_of` (only +8/+24 on `valid_rc_objs`),
-/// and `cugel` bounds-check comparisons so `irc_cancel_same_block_rc` can allow
+/// Also records `dp_addr_of` (Bytes +16 or Array +24 on `valid_rc_objs`)
+/// so `irc_cancel_same_block_rc` can allow
 /// data-buffer element loads ONLY inside a trap-penetrated `@ok` block dominated
 /// by a verified `cugel %idx, (loadl %arr)` bounds check.
 /// Global symbols (e.g. `$pion_mt_flag`), negative offsets (`sub`, `-N`),
@@ -6215,6 +6215,7 @@ fn irc_cleanup_fn_body_spans(
   fn_code : Array[String],
   raw_has_hash : Bool,
   disable_mask : Int,
+  metrics : Array[Int64],
 ) -> IrcSpanCleanupResult {
   let cur_starts = raw_starts
   let cur_ends = raw_ends
@@ -6243,9 +6244,16 @@ fn irc_cleanup_fn_body_spans(
       has_cfg = true
       let del_same = irc_cancel_same_block_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
       if del_same.length() > 0 {
-        has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_same, has_cfg, cur_cfg)
-        has_safe = false
-        same_del = true
+        // Translation validation (`inline_rc_tv.pion`): a rejected mask keeps every line.
+        let tv = irc_tv_check_pair_dels(cur_code, del_same, disable_mask, cur_safe, cur_cfg)
+        if metrics.length() >= irc_tv_metrics_len {
+          irc_tv_record(metrics, 0, tv, irc_tv_mask_count(del_same))
+        }
+        if tv == 0 {
+          has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_same, has_cfg, cur_cfg)
+          has_safe = false
+          same_del = true
+        }
       }
     }
     if (disable_mask & 128) == 0 && cur_code.length() > 0 {
@@ -6276,7 +6284,13 @@ fn irc_cleanup_fn_body_spans(
           }
           let del_x = irc_cancel_xblock_rc_dels(cur_code, disable_mask, cur_safe, cur_cfg)
           if del_x.length() > 0 {
-            has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_x, has_cfg, cur_cfg)
+            let tv = irc_tv_check_pair_dels(cur_code, del_x, disable_mask, cur_safe, cur_cfg)
+            if metrics.length() >= irc_tv_metrics_len {
+              irc_tv_record(metrics, 1, tv, irc_tv_mask_count(del_x))
+            }
+            if tv == 0 {
+              has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_x, has_cfg, cur_cfg)
+            }
           }
         }
       }
@@ -6341,7 +6355,11 @@ fn irc_cleanup_fn_body_spans(
       }
     }
   }
-  if del_idxs.length() == 0 {
+  let tv = if del_idxs.length() == 0 { 0 } else { irc_tv_check_static_dels(fn_hdr, cur_code, del_idxs) }
+  if del_idxs.length() > 0 && metrics.length() >= irc_tv_metrics_len {
+    irc_tv_record(metrics, 2, tv, del_idxs.length())
+  }
+  if del_idxs.length() == 0 || tv != 0 {
     return IrcSpanCleanupResult::{
       raw_starts: cur_starts,
       raw_ends: cur_ends,
@@ -7696,6 +7714,7 @@ fn irc_process_ssa_metrics(
           body_code,
           body_has_hash,
           disable_mask,
+          metrics,
         )
         irc_emit_spans(ssa, cleaned.raw_starts, cleaned.raw_ends, out)
         if body_end < n {
@@ -7989,6 +8008,7 @@ fn irc_release_pass1(
         body_code,
         body_has_hash,
         disable_mask,
+        metrics,
       )
       let cleaned_code = clean.code
       let cfg = if clean.has_cfg { clean.cfg } else { irc_build_cfg_code(cleaned_code) }

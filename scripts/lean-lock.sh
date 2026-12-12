@@ -19,7 +19,9 @@ set -eu
 #     (pion.toml and src/** under tests/lean/diff/native_runner,
 #     tests/lean/pr3_soundness/native_runner,
 #     tests/lean/pr3_soundness/neg_sb_write_char,
-#     tests/lean/pr3_soundness/neg_raw_byte);
+#     tests/lean/pr3_soundness/neg_raw_byte) and the borrow certificate
+#     case generator tests/lean/borrow_cert/gen_cases.py with its templates
+#     native_cases.pion.in and Eval.lean.in;
 #   - scripts/test-lean.sh (its AENEAS_REV pins the Aeneas library).
 #
 #   --check   (default, CI) fail when the fingerprint differs from the lock;
@@ -92,7 +94,10 @@ for sub, keep in (("lean/PionLean.lean", every), ("lean/PionLean", every),
                    or rel.startswith("tests/lean/pr3_soundness/neg_sb_write_char/src/")),
                   ("tests/lean/pr3_soundness/neg_raw_byte",
                    lambda rel: rel == "tests/lean/pr3_soundness/neg_raw_byte/pion.toml"
-                   or rel.startswith("tests/lean/pr3_soundness/neg_raw_byte/src/"))):
+                   or rel.startswith("tests/lean/pr3_soundness/neg_raw_byte/src/")),
+                  ("tests/lean/borrow_cert/gen_cases.py", every),
+                  ("tests/lean/borrow_cert/native_cases.pion.in", every),
+                  ("tests/lean/borrow_cert/Eval.lean.in", every)):
     found = walk(root, sub, keep)
     if not found:
         sys.exit("FAIL: Lean input %s missing" % sub)

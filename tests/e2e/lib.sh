@@ -18,3 +18,86 @@ git_fixture_init() {
   git -C "$1" init -q
   printf '[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n' >> "$1/.git/config"
 }
+
+# A Darwin link signs on MISS, while a bin HIT re-signs with codesign.
+# Compare LC_UUID and every file-backed code/data byte outside __LINKEDIT.
+# The Mach-O header and load commands include signature offsets and lengths.
+same_linked_image() {
+  if [ "$(uname -s)" != Darwin ]; then
+    cmp -s "$1" "$2"
+    return $?
+  fi
+  python3 - "$1" "$2" <<'PY'
+import struct, sys
+
+def macho_sig(path):
+    data = open(path, "rb").read()
+    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        sys.exit(2)
+    hdr_end = 32 + sizeofcmds
+    if hdr_end > len(data):
+        sys.exit(2)
+    off = 32
+    uuid = None
+    segs = []
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > hdr_end:
+            sys.exit(2)
+        if cmd == 0x1B:  # LC_UUID
+            if uuid is not None or cmdsize != 24:
+                sys.exit(2)
+            uuid = data[off + 8 : off + 24]
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            if cmdsize < 72:
+                sys.exit(2)
+            name = data[off + 8 : off + 24].split(b"\0", 1)[0]
+            fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
+            if name != b"__LINKEDIT":
+                if fileoff + filesize > len(data):
+                    sys.exit(2)
+                start = max(fileoff, hdr_end)
+                segs.append((name, fileoff, filesize, data[start : fileoff + filesize]))
+        off += cmdsize
+    if off != hdr_end or uuid is None or not any(seg[-1] for seg in segs):
+        sys.exit(2)
+    return (uuid, segs)
+
+sys.exit(0 if macho_sig(sys.argv[1]) == macho_sig(sys.argv[2]) else 1)
+PY
+}
+
+cas_bin_trace_key() {
+  awk -v st="$1" '$1=="[cas]" && $2 ~ /^bin=/ && $3==st { for (i=4; i<=NF; i++) if ($i ~ /^key=/) { sub(/^key=/, "", $i); print $i; exit } }' "$2"
+}
+
+# Capture a signed HIT before switching modes, so both HIT binaries can
+# also be compared in full. Use the same basename for all three outputs.
+record_darwin_bin_hit() (
+  [ "$(uname -s)" = Darwin ] || exit 0
+  cache=$1; out=$2; key=$3; expected=$4; shift 4
+  mkdir -p "$(dirname "$out")"
+  PION_CACHE_DIR="$cache" PION_CAS_TRACE=1 "$PIONC" build --release -o "$out" "$@" 2>"$out.trace" || {
+    cat "$out.trace" >&2
+    exit 1
+  }
+  hit=$(cas_bin_trace_key HIT "$out.trace")
+  [ -n "$key" ] && [ "$hit" = "$key" ] || {
+    echo "FAIL: expected pre-switch bin HIT $key" >&2
+    cat "$out.trace" >&2
+    exit 1
+  }
+  actual=$("$out")
+  [ "$actual" = "$expected" ] || { echo "FAIL: pre-switch bin HIT output: $actual" >&2; exit 1; }
+  echo "Darwin pre-switch bin HIT: $hit"
+)
+
+# Cold default, pre-switch HIT (Darwin only), switch-back HIT.
+same_bin_after_switch() {
+  same_linked_image "$1" "$3" || return 1
+  if [ "$(uname -s)" = Darwin ]; then
+    cmp -s "$2" "$3" || { echo "FAIL: signed HIT binaries differ" >&2; return 1; }
+    echo "Darwin cold/HIT UUID and segments match; both HITs byte-identical"
+  fi
+}

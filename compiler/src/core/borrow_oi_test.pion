@@ -675,3 +675,454 @@ test "borrow_oi_kill_top_and_deep_chain_fail_closed" {
     "helper call chain exceeding BORROW_OI_MAX_SUMMARY_DEPTH must fall back to TOP",
   )
 }
+
+///|
+test "j2_disable_pir_borrow_disables_fusion_2_3_4_and_borrow_oi" {
+  let src =
+    #|pub val struct FlatTri {
+    #|  pub a : Int
+    #|  pub b : Int64
+    #|  pub c : Int
+    #|}
+    #|pub struct Item {
+    #|  pub x : Int
+    #|  pub tag : String
+    #|}
+    #|pub struct Tree {
+    #|  pub mut kids : Array[Item]
+    #|}
+    #|pub struct BoxMut {
+    #|  pub mut label : String
+    #|  pub mut count : Int
+    #|}
+    #|fn pure_bump(v : Int) -> Int {
+    #|  let mut s = v
+    #|  let mut i = 0
+    #|  while i < 4 {
+    #|    s = s + i + 1
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn f2_flat_sum(xs : Array[FlatTri]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let p = xs[i]
+    #|    acc = acc + p.a + p.b.to_int() + p.c
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn f3_arr_borrow(xs : Array[Item]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let it = xs[i]
+    #|    acc = acc + pure_bump(it.x) + it.tag.length()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn f3_borrow_oi_push(t : Tree, extra : Item) -> Int {
+    #|  let mut acc = 0
+    #|  let mut done = false
+    #|  for c in t.kids {
+    #|    if !done {
+    #|      t.kids.push(extra)
+    #|      done = true
+    #|    }
+    #|    acc = acc + pure_bump(c.x) + c.tag.length()
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn f4_mut_field_borrow(b : BoxMut) -> Int {
+    #|  let s = b.label
+    #|  pure_bump(b.count) + s.length()
+    #|}
+  let cr = check_source_files_full("pir_borrow_toggle", ["pb.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Native (amd64_sysv): default (0) vs all (12) vs pir_borrow (512) vs back to default (0).
+  let nat_def1 = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, 0, false,
+  ).ssa
+  let nat_all = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, 12, false,
+  ).ssa
+  let nat_off = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, 512, false,
+  ).ssa
+  let nat_def2 = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], false, "amd64_sysv", "main", true, 0, false,
+  ).ssa
+  assert_true(nat_def1 == nat_all, "PION_J2_DISABLE=all (12) must not alter PIR Fusion 2/3/4 emission")
+  assert_true(nat_def1 == nat_def2, "switching back from pir_borrow (512) to default (0) must be byte-identical")
+  assert_true(borrow_oi_enabled(), "pir_borrow bit 512 must not mutate global BORROW_OI_ENABLED")
+  assert_true(
+    borrow_oi_test_fn_ssa(nat_def1, "f2_flat_sum") != borrow_oi_test_fn_ssa(nat_off, "f2_flat_sum"),
+    "pir_borrow (512) must disable Fusion 2 flat array borrowed field read on native",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_off, "f3_arr_borrow")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_def1, "f3_arr_borrow")),
+    "pir_borrow (512) must increase RC ops in Fusion 3 on native",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_off, "f3_borrow_oi_push")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_def1, "f3_borrow_oi_push")),
+    "pir_borrow (512) must increase RC ops in borrow_oi_ptr_region fallback on native",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_off, "f4_mut_field_borrow")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(nat_def1, "f4_mut_field_borrow")),
+    "pir_borrow (512) must increase RC ops in Fusion 4 on native",
+  )
+
+  // Wasm32: default (0) vs pir_borrow (512) vs back to default (0).
+  let wasm_def1 = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], true, "wasm32", "main", true, 0, false,
+  ).ssa
+  let wasm_off = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], true, "wasm32", "main", true, 512, false,
+  ).ssa
+  let wasm_def2 = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg, cr.tc, true, false, [], true, "wasm32", "main", true, 0, false,
+  ).ssa
+  assert_true(wasm_def1 == wasm_def2, "wasm32 switch-back from pir_borrow (512) to default (0) must be byte-identical")
+  assert_true(
+    borrow_oi_test_fn_ssa(wasm_def1, "f2_flat_sum") != borrow_oi_test_fn_ssa(wasm_off, "f2_flat_sum"),
+    "pir_borrow (512) must disable Fusion 2 on wasm32",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_off, "f3_arr_borrow")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_def1, "f3_arr_borrow")),
+    "pir_borrow (512) must increase RC ops in Fusion 3 on wasm32",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_off, "f3_borrow_oi_push")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_def1, "f3_borrow_oi_push")),
+    "pir_borrow (512) must increase RC ops in borrow_oi_ptr_region fallback on wasm32",
+  )
+  assert_true(
+    borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_off, "f4_mut_field_borrow")) >
+      borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(wasm_def1, "f4_mut_field_borrow")),
+    "pir_borrow (512) must increase RC ops in Fusion 4 on wasm32",
+  )
+}
+
+///|
+test "borrow_oi_xpkg_pir_bridge_and_stub_provenance" {
+  // 1. `borrow_oi_hits` symmetric `F:*.<field>` matching & fail-closed missing-dot / wildcard rules.
+  assert_true(borrow_oi_hits("F:*.data", "F:Store.data"), "F:*.data must hit F:Store.data")
+  assert_true(borrow_oi_hits("F:Store.data", "F:*.data"), "F:Store.data must hit F:*.data")
+  assert_true(!borrow_oi_hits("F:*.other", "F:Store.data"), "F:*.other must not hit F:Store.data")
+  assert_true(!borrow_oi_hits("F:Store.data", "F:*.other"), "F:Store.data must not hit F:*.other")
+  assert_true(borrow_oi_hits("F:*.data", "F:Store"), "missing dot in kill must fail-closed")
+  assert_true(borrow_oi_hits("F:Store", "F:*.data"), "missing dot in eff must fail-closed")
+  assert_true(borrow_oi_hits("F:*.*", "F:Store.data"), "wildcard field must fail-closed")
+  assert_true(borrow_oi_hits("G:*", "G:Int"), "G:* must hit G:Int")
+  assert_true(!borrow_oi_hits("A:*", "F:Store.data"), "A:* must not hit F:Store.data")
+
+  // 2. Build a dependency package covering pure, unrelated-field write, same-field write,
+  //    array growth (`G:`), map mutation (`M:` -> TOP), and noescape mask.
+  let dep_src =
+    #|pub struct Node { v : Int, s : String }
+    #|pub struct Holder { mut kids : Array[Node], mut other : Int }
+    #|fn priv_add(n : Int) -> Int {
+    #|  let mut acc = n
+    #|  let mut i = 0
+    #|  while i < 6 { acc = acc + i; i = i + 1 }
+    #|  acc
+    #|}
+    #|pub fn dep_pure(n : Int) -> Int { priv_add(n) + 1 }
+    #|pub fn dep_write_other(h : Holder) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  h.other = h.other + i
+    #|  h.other
+    #|}
+    #|pub fn dep_write_kids(h : Holder) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  h.kids = []
+    #|  i
+    #|}
+    #|pub fn dep_grow(xs : Array[Node]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  xs.push(Node::{ v: i, s: "g" })
+    #|  xs.length()
+    #|}
+    #|pub fn dep_mut_map(m : Map[Int, Int]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  m.set(i, i)
+    #|  m.length()
+    #|}
+    #|pub fn dep_read_view(v : StrView) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  v.length() + i
+    #|}
+  let dep_cr = check_source_files_with_imports("boi_xdep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+
+  // Unchecked `emit_pion_stub_ex` (no `tc`) MUST NOT emit `@pir-v1` or grant borrow permission,
+  // while still preserving noescape mask.
+  let stub_no_tc = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  assert_true(!stub_no_tc.contains("// @pion-feff @pir-v1"), "no-tc stub must not carry @pir-v1:\n" + stub_no_tc)
+  let no_tc_cr = check_source_files_with_imports("boi_xdep", ["boi_xdep.pionstub"], [stub_no_tc], [], true)
+  assert_true(no_tc_cr.diagnostics.length() == 0, check_result_to_json(no_tc_cr.diagnostics))
+  assert_true(!sig_feff_xpkg_borrow_safe(no_tc_cr.tc, "dep_pure", 0, ""), "no-tc stub must deny borrow permission")
+  assert_true(borrow_oi_is_top(borrow_oi_xpkg_eff(no_tc_cr.tc, "dep_pure")), "no-tc stub must map to TOP in borrow_oi_xpkg_eff")
+  assert_eq(sig_xpkg_agg_noescape_mask(no_tc_cr.tc, "dep_read_view"), 1L)
+
+  // Trusted PIR-backed stub (`emit_pion_stub_ex_tc`).
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(dep_stub.contains("// @pion-feff @pir-v1\n"), "tc stub must carry @pir-v1:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_pure|||\n"), "dep_pure must be pure:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_write_other||other|\n"), "dep_write_other must record other:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_grow|A||\n"), "dep_grow (G:) must set A:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_mut_map|"), "dep_mut_map (M:) must collapse to opaque:\n" + dep_stub)
+
+  let dep_stub_cr = check_source_files_with_imports("boi_xdep", ["boi_xdep.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, check_result_to_json(dep_stub_cr.diagnostics))
+
+  // Check `borrow_oi_xpkg_eff` decoding: `A` decodes to both `A:*` and `G:*`; `M:` is TOP; `other` -> `F:*.other`.
+  let eff_pure = borrow_oi_xpkg_eff(dep_stub_cr.tc, "dep_pure")
+  assert_eq(eff_pure.length(), 0)
+  let eff_other = borrow_oi_xpkg_eff(dep_stub_cr.tc, "dep_write_other")
+  assert_true(eff_other.length() == 1 && eff_other[0] == "F:*.other", "dep_write_other must decode to F:*.other")
+  let eff_grow = borrow_oi_xpkg_eff(dep_stub_cr.tc, "dep_grow")
+  assert_true(str_arr_contains(eff_grow, "A:*") && str_arr_contains(eff_grow, "G:*"), "mutates_any_array must decode to both A:* and G:*")
+  assert_true(borrow_oi_is_top(borrow_oi_xpkg_eff(dep_stub_cr.tc, "dep_mut_map")), "M: must collapse to TOP")
+
+  // Stale/wrong-version/malformed `.pionstub` headers must fail closed on borrow while keeping valid noescape masks.
+  let stale_stub = "// @pion-feff dep_pure|||\n// @pion-feff dep_read_view||||a1\npub fn dep_pure(n : Int) -> Int { panic() }\npub fn dep_read_view(v : StrView) -> Int { panic() }\n"
+  let stale_cr = check_source_files_with_imports("boi_xdep", ["boi_xdep.pionstub"], [stale_stub], [], true)
+  assert_true(stale_cr.diagnostics.length() == 0, check_result_to_json(stale_cr.diagnostics))
+  assert_true(!sig_feff_xpkg_borrow_safe(stale_cr.tc, "dep_pure", 0, ""), "stale stub without @pir-v1 must fail closed")
+  assert_true(borrow_oi_is_top(borrow_oi_xpkg_eff(stale_cr.tc, "dep_pure")), "stale stub must return TOP in borrow_oi_xpkg_eff")
+  assert_eq(sig_xpkg_agg_noescape_mask(stale_cr.tc, "dep_read_view"), 1L)
+  assert_true(!emit_pion_stub_ex(stale_cr.pkg, "", "").contains("@pir-v1"), "re-emitting stale stub must not forge @pir-v1")
+
+  let bad_ver_stub = "// @pion-feff @pir-v0\n// @pion-feff dep_pure|||\npub fn dep_pure(n : Int) -> Int { panic() }\n"
+  let bad_ver_cr = check_source_files_with_imports("boi_xdep", ["boi_xdep.pionstub"], [bad_ver_stub], [], true)
+  assert_true(bad_ver_cr.diagnostics.length() == 0, check_result_to_json(bad_ver_cr.diagnostics))
+  assert_true(!sig_feff_xpkg_borrow_safe(bad_ver_cr.tc, "dep_pure", 0, ""), "wrong-version @pir-v0 must fail closed")
+
+  let malformed_stub = "// @pion-feff @pir-v1\n// @pion-feff dep_pure|||\n// @pion-feff bad|Z||\npub fn dep_pure(n : Int) -> Int { panic() }\n"
+  let malformed_cr = check_source_files_with_imports("boi_xdep", ["boi_xdep.pionstub"], [malformed_stub], [], true)
+  assert_true(malformed_cr.diagnostics.length() == 0, check_result_to_json(malformed_cr.diagnostics))
+  assert_true(!sig_feff_xpkg_borrow_safe(malformed_cr.tc, "dep_pure", 0, ""), "malformed feff line must fail closed for whole stub")
+
+  // 3. End-to-end `borrow_oi` cold-source == warm-pionstub parity across pure, unrelated-field,
+  //    same-field, grow, and map-mutating cross-package calls.
+  let app_src =
+    #|import "boi_xdep" as d
+    #|pub fn xpkg_pos_pure(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::dep_pure(n.v)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn xpkg_pos_other_field(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::dep_write_other(h)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn xpkg_neg_same_field(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::dep_write_kids(h)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn xpkg_neg_grow(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::dep_grow(h.kids)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn xpkg_neg_map(h : d::Holder, m : Map[Int, Int]) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::dep_mut_map(m)
+    #|  n.s.length() + k
+    #|}
+  let dep_cr_cold = check_source_files_with_imports("boi_xdep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr_cold.diagnostics.length() == 0, check_result_to_json(dep_cr_cold.diagnostics))
+  let app_src_cr = check_source_files_with_imports("boi_xapp", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_xdep", tc: dep_cr_cold.tc }], true)
+  let app_stub_cr = check_source_files_with_imports("boi_xapp", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_xdep", tc: dep_stub_cr.tc }], true)
+  assert_true(app_src_cr.diagnostics.length() == 0 && app_stub_cr.diagnostics.length() == 0, "app check failed")
+  let ssa_cold = emit_qbe_package_multi_entry(app_src_cr.pkg, app_src_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_warm = emit_qbe_package_multi_entry(app_stub_cr.pkg, app_stub_cr.tc, true, false, [], true, "", false).ssa
+  assert_true(ssa_cold == ssa_warm, "borrow_oi cross-pkg cold-source SSA != warm-pionstub SSA")
+  let apfx = "$pion_" + qbe_pkg_prefix_for("boi_xapp", true) + "fn_"
+  for nm in ["xpkg_pos_pure", "xpkg_pos_other_field"] {
+    let f = j2_extract_fn(ssa_warm, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && !f.contains("pion_rc_inc"), nm + " must elide rc_inc:\n" + f)
+  }
+  for nm in ["xpkg_neg_same_field", "xpkg_neg_grow", "xpkg_neg_map"] {
+    let f = j2_extract_fn(ssa_warm, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must retain rc_inc:\n" + f)
+  }
+}
+
+///|
+/// `agg * 1000 + clo` noescape masks of `k` (0 when absent).
+fn feff_xstub_mask(m : Map[String, SigFnEffect], k : String) -> Int64 {
+  match m.get(k) {
+    Some(e) => e.agg_noescape_mask * 1000L + e.clo_noescape_mask
+    None => 0L
+  }
+}
+
+///|
+test "feff_xpkg_stub_canonical_parse_positive_and_negative" {
+  let h = "#feff @pir-v1"
+  // Positive: canonical header-first stub is trusted, entries kept verbatim.
+  let (ok_m, ok_t) = parse_xpkg_stub_feff_lines([
+    h, "#feff Store::get||data,kids|", "#feff grow|A|||a1", "#feff opq|FA|||a2,c4",
+  ])
+  assert_true(ok_t, "canonical header-first stub must be trusted")
+  match ok_m.get("Store::get") {
+    Some(e) => {
+      assert_true(!e.writes_any && !e.mutates_any_array, "Store::get must stay field-only")
+      assert_eq(e.written_fields.length(), 2)
+    }
+    None => assert_true(false, "Store::get missing")
+  }
+  assert_eq(feff_xstub_mask(ok_m, "opq"), 2004L)
+  // Positive: empty stub and legacy (no header) canonical stub keep noescape masks only.
+  let (leg_m, leg_t) = parse_xpkg_stub_feff_lines(["#feff pure|||", "#feff view||||a1"])
+  assert_true(!leg_t, "legacy stub without header must not be trusted")
+  assert_true(!leg_m.contains("pure"), "untrusted mask-less entry must be dropped (opaque)")
+  match leg_m.get("view") {
+    Some(e) => assert_true(e.writes_any && e.mutates_any_array && e.agg_noescape_mask == 1L, "legacy mask kept on opaque entry")
+    None => assert_true(false, "legacy canonical mask must survive")
+  }
+  // Negative: header not first, duplicated, or another version.
+  let (_, t1) = parse_xpkg_stub_feff_lines(["#feff pure|||", h])
+  assert_true(!t1, "header not first must not be trusted")
+  let (_, t2) = parse_xpkg_stub_feff_lines([h, h, "#feff pure|||"])
+  assert_true(!t2, "duplicated header must not be trusted")
+  let (_, t3) = parse_xpkg_stub_feff_lines(["#feff @pir-v2", "#feff pure|||"])
+  assert_true(!t3, "other header version must not be trusted")
+  // Negative: non-canonical lines; none of their masks may survive.
+  let bad_lines = [
+    "#feff f|AF|||a1", // flag order
+    "#feff f|AA|||a1", // repeated flag
+    "#feff f|Z|||a1", // unknown flag
+    "#feff f|FA|x||a1", // fields after F
+    "#feff f||x,x||a1", // duplicate field
+    "#feff f||x,,y||a1", // empty field
+    "#feff f||*||a1", // wildcard field
+    "#feff f||1x||a1", // non-identifier field
+    "#feff f|||", // canonical control: no mask part
+    "#feff f||||", // trailing empty mask part
+    "#feff f||||a01", // leading zero
+    "#feff f||||a1,a2", // repeated mask
+    "#feff f||||c1,a1", // mask order
+    "#feff f||||a0", // zero mask
+    "#feff f||||a-1", // negative mask
+    "#feff f||||b1", // unknown mask kind
+    "#feff f||||a1|x", // extra pipe
+    "#feff 9f||||a1", // non-identifier key
+    "#feff A::||||a1", // empty method name
+    "#feff A:b||||a1", // single colon
+    "#feff f||a,b,c,d,e,f,g,h,i,j,k,l,m||a1", // > 12 fields
+    "#feff f|E|||a1", // E flag never emitted for xpkg
+    "#feff f||||a1 ", // trailing space
+    "feff f||||a1", // missing prefix
+  ]
+  let mut bi = 0
+  while bi < bad_lines.length() {
+    let line = bad_lines[bi]
+    let (m, t) = parse_xpkg_stub_feff_lines([h, line])
+    if line == "#feff f|||" {
+      assert_true(t, "canonical mask-less line must stay trusted")
+    } else {
+      assert_true(!t, "non-canonical line must not be trusted: " + line)
+      assert_eq(feff_xstub_mask(m, "f"), 0L)
+    }
+    bi = bi + 1
+  }
+  // Negative: duplicate keys drop every mask of that key, other canonical masks survive.
+  let (dup_m, dup_t) = parse_xpkg_stub_feff_lines([h, "#feff f||||a1", "#feff f||||a3", "#feff g||||c2"])
+  assert_true(!dup_t, "duplicate key must not be trusted")
+  assert_eq(feff_xstub_mask(dup_m, "f"), 0L)
+  assert_eq(feff_xstub_mask(dup_m, "g"), 2L)
+  // Negative: callees are never emitted in xpkg stubs.
+  let (_, cal_t) = parse_xpkg_stub_feff_lines([h, "#feff f|||g"])
+  assert_true(!cal_t, "callee list must not be trusted")
+  // Negative: one canonical and one malformed line of the same key is ambiguous;
+  // the whole stub keeps no mask (not even the other keys').
+  let (amb_m, amb_t) = parse_xpkg_stub_feff_lines([h, "#feff f||||a1", "#feff f||||a01", "#feff g||||c2"])
+  assert_true(!amb_t, "same key good+bad must not be trusted")
+  assert_true(amb_m.length() == 0, "same key good+bad must keep no mask at all")
+  let (amb2_m, _) = parse_xpkg_stub_feff_lines([h, "#feff f||||a01", "#feff f||||a1", "#feff g||||c2"])
+  assert_true(amb2_m.length() == 0, "same key bad+good must keep no mask at all")
+  // Negative: a callee list or an `E`/`C` flag anywhere poisons every mask.
+  let (cal2_m, _) = parse_xpkg_stub_feff_lines([h, "#feff g||||c2", "#feff f|||g"])
+  assert_true(cal2_m.length() == 0, "callee line must drop every mask")
+  let (ec_m, ec_t) = parse_xpkg_stub_feff_lines(["#feff g||||c2", "#feff f|E|||a1"])
+  assert_true(!ec_t && ec_m.length() == 0, "E flag must drop every mask")
+  let (c_m, _) = parse_xpkg_stub_feff_lines([h, "#feff g||||c2", "#feff f|C|||a1"])
+  assert_true(c_m.length() == 0, "C flag must drop every mask")
+  // Negative: a header anywhere but first is a non-canonical line.
+  let (late_m, _) = parse_xpkg_stub_feff_lines(["#feff g||||c2", h])
+  assert_true(late_m.length() == 0, "late header must drop every mask")
+  // Positive: a first-line header of another version with canonical content keeps masks only.
+  let (old_m, old_t) = parse_xpkg_stub_feff_lines(["#feff @pir-v0", "#feff pure|||", "#feff g||||c2"])
+  assert_true(!old_t, "old header version must not be trusted")
+  assert_true(!old_m.contains("pure"), "old-version mask-less entry must be opaque and dropped")
+  assert_eq(feff_xstub_mask(old_m, "g"), 2L)
+}
+
+///|
+test "feff_peff_rows_canonical_unique_local_only" {
+  // Positive: canonical local rows with written fields, `A`, and unique callee keys.
+  assert_true(feff_peff_rows_ok([]), "empty sidecar is valid")
+  assert_true(
+    feff_peff_rows_ok(["#feff Store::get||data,kids|", "#feff grow|A||", "#feff h|||Store::get,g"]),
+    "canonical local rows must be accepted",
+  )
+  // Negative: every one of these rejects the whole sidecar.
+  let bad = [
+    ["#feff f|||", "#feff f|||"], // duplicate key
+    ["#feff f|||", "#feff f|A||"], // duplicate key with other content
+    ["#feff f|||g,g"], // duplicate callee
+    ["#feff f|||9g"], // non-identifier callee
+    ["#feff f|||A:b"], // single-colon callee
+    ["#feff f|FA||"], // F flag
+    ["#feff f|E||"], // E flag
+    ["#feff f|C||"], // C flag
+    ["#feff f||||a1"], // agg noescape mask
+    ["#feff f||||c1"], // closure noescape mask
+    ["#feff f|AF||"], // non-canonical flag order
+    ["#feff f||x,x|"], // duplicate field
+    ["#feff f||a,b,c,d,e,f,g,h,i,j,k,l,m|"], // more than 12 fields
+    ["#feff 9f|||"], // non-identifier key
+    ["#feff f|||", "feff g|||"], // missing prefix
+    ["#feff f||| "], // trailing space
+  ]
+  let mut bi = 0
+  while bi < bad.length() {
+    assert_true(!feff_peff_rows_ok(bad[bi]), "must reject: " + bad[bi].join(" / "))
+    bi = bi + 1
+  }
+}
+
+
+///|
+test "feff: field-independent and combined requests never share cache entries" {
+  let cr = check_source_files_full("feff_keys", ["p.pion"], ["pub fn f() -> Int { 0 }"])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let effects : Map[String, SigFnEffect] = Map([])
+  effects.set("f", SigFnEffect::{ ..sig_feff_opaque(), writes_any: false })
+  for first in [16, 4] {
+    let cache : Map[String, Bool] = Map([])
+    for kind in [first, 20 - first] {
+      let expected = kind == 16
+      assert_true(sig_feff_borrow_safe_vis(effects, cr.tc, cache, "f", kind, "", [], [0]) == expected, "signature request cache")
+      assert_true(unit_typed_feff_borrow_safe_vis(effects, cr.tc, cache, "f", kind, "", [], [0]) == expected, "typed request cache")
+    }
+  }
+}
