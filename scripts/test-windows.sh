@@ -485,13 +485,13 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 # In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
 # kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
 # non-terminating diagnostic watchdog at job_elapsed=170s (~7s before hard
-# cancel) that ONLY dumps active background logs and MSVC traces to stderr
+# cancel) that ONLY dumps active background logs, MSVC traces and test events to stderr
 # without killing the script (eliminating any risk of false-green exit 0 or
 # prematurely killing a slow 171-179s passing run).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
   python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" \
-    win_msvc_cstub_1.trace &
+    win_msvc_cstub_1.trace std_units.events &
   DEADLINE_PID="$!"
 fi
 # PION_WIN_CPU_SAMPLE=1 (off by default): every core's busy share every 2 s
@@ -1142,12 +1142,37 @@ bg_task dial_unit "std/dial unit tests" sh -euc '
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
-for TPKG in examples/text_stats $STD_UNIT; do
-  PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
-  echo "pionc_win test --json $TPKG -> $PKG_JSON"
-  printf '%s' "$PKG_JSON" | grep -q '"ok":true'
-  printf '%s' "$PKG_JSON" | grep -q '"failed":0'
-done
+# Share the test worker pool across roots, keeping the CLI order in the report.
+run_std_units() {
+  _unit_roots=
+  for TPKG in examples/text_stats $STD_UNIT; do
+    set -- "$@" "$ROOT_DIR/$TPKG"
+    _unit_roots="$_unit_roots $TPKG"
+  done
+  _unit_rc=0
+  # --events disables build/run overlap and reports progress only after the build.
+  printf 'Starting unit tests:%s\n' "$_unit_roots" >&2
+  PKG_JSON=$("$PIONC" test --json --events "$TMP_DIR/std_units.events" "$@") || _unit_rc=$?
+  printf 'pionc_win test --json%s -> %s\n' "$_unit_roots" "$PKG_JSON"
+  [ "$_unit_rc" -eq 0 ] || return "$_unit_rc"
+  printf '%s' "$PKG_JSON" | python3 -c '
+import json, sys
+from itertools import groupby
+
+report = json.load(sys.stdin.buffer)
+expected = [root.rsplit("/", 1)[-1] for root in sys.argv[1].split()]
+tests = report["tests"]
+if (report["ok"] is not True or type(tests) is not list
+        or any(type(report[k]) is not int for k in ("failed", "passed", "total"))
+        or report["failed"] != 0 or report["passed"] != len(tests) or report["total"] != len(tests)
+        or any(t["ok"] is not True or not isinstance(t["name"], str) for t in tests)):
+    sys.exit("FAIL: inconsistent or failed unit tests")
+groups = [pkg for pkg, _ in groupby(t["pkg"] for t in tests)]
+if report["packages"] != expected or groups != expected:
+    sys.exit("FAIL: unexpected unit test packages or order")
+' "$_unit_roots"
+}
+run_std_units
 
 seg_mark "[5/5] std unit tests"
 # Launch p144 [0/4] and the pionc CLI checks once the std unit tests are done
