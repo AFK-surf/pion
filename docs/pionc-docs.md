@@ -285,7 +285,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 14 mandatory `L_*` rules, no suppression; codes and fixes in `docs/diagnostics.md`.
 
 ### query | - | §5.2 | pionc query
-`--include-tests` / `--package` belong to `query types`; the other kinds refuse them.
+`--package` is `query types` only; `--include-tests` is `query types`/`analyze` only.
 
 ### emit-sig | - | - | pionc emit-sig
 
