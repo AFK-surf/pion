@@ -34785,6 +34785,14 @@ fn drv_exec_test_unit(
 }
 
 ///|
+/// The scheduler and live event counts must agree about the unstarted
+/// tail. A singleton goes straight to isolation, as does the tail of a
+/// continuation that failed before its first receipt.
+fn drv_test_isolate_tail(remaining : Int, is_cont : Bool, passed : Int) -> Bool {
+  remaining == 1 || (is_cont && passed == 0)
+}
+
+///|
 fn drv_record_test_unit_rc(
   rcs : Array[Int],
   batch_crashed_prior : Array[Int],
@@ -34826,11 +34834,7 @@ fn drv_record_test_unit_rc(
         batch_fail_kind[fail_gi] = fail_kind
       }
       let rem = gis.length() - (m + 1)
-      if is_cont && m == 0 {
-        // Circuit breaker: two consecutive failures with zero passes in
-        // between (e.g. an all-fail batch after breaking a shared helper).
-        // Route the remaining tail straight to Phase 3 parallel isolation
-        // instead of running O(K) sequential continuation rounds.
+      if drv_test_isolate_tail(rem, is_cont, m) {
         let mut tk = m + 1
         while tk < gis.length() {
           let tail_gi = gis[tk]
@@ -34838,11 +34842,6 @@ fn drv_record_test_unit_rc(
             rcs[tail_gi] = -2
           }
           tk = tk + 1
-        }
-      } else if rem == 1 {
-        let tail_gi = gis[m + 1]
-        if tail_gi >= 0 && tail_gi < rcs.length() {
-          rcs[tail_gi] = -2
         }
       } else if rem >= 2 {
         cont_batches.push(DrvContBatch::{
@@ -35492,6 +35491,9 @@ fn drv_exec_test_jobs(
   out_ephemeral_bins : Array[String],
   pin : DrvCasPinSession,
   test_env : Map[String, String],
+  events_path : String,
+  build_start : Int64,
+  events_incomplete : Bool,
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
 ) -> Result[Bool, String] {
   let job_env_a : Array[String] = []
@@ -35499,7 +35501,15 @@ fn drv_exec_test_jobs(
     job_env_a.push(match test_env.get(jb.pkg_dir) { Some(e) => e; None => drv_test_env_default() })
   }
   let job_env = ImmArray::from_array(job_env_a)
+  let streaming = events_path.length() > 0
   if jobs_list.length() == 0 {
+    if streaming {
+      let log = drv_events_start(world, events_path, build_start, events_incomplete, [], "native", par, isolate)?
+      let err = drv_events_summary(world, log, out_oks, true)
+      if err.length() > 0 {
+        return Err(err)
+      }
+    }
     return Ok(false)
   }
   let isolate_eff = isolate || drv_env_str(world, "PION_TEST_ISOLATE") == "1"
@@ -35595,6 +35605,9 @@ fn drv_exec_test_jobs(
   let file_hash_memo : Map[String, String] = Map([])
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
+  // run_start must precede every child and follow the last link. Keep the
+  // existing build/run overlap (including inline u0) for the default path.
+  let overlap = nw_max > 1 && !no_run && !streaming
 
   let usep = drv_unit_sep()
   let rs_sb = StringBuilder()
@@ -35844,12 +35857,12 @@ fn drv_exec_test_jobs(
         job.dep_objs.length().to_int64() * 65536L +
         job_units.length().to_int64() * 16384L,
       )
-      let has_u0 = !no_run && job_units.length() > 0 && nw_max > 1
+      let has_u0 = overlap && job_units.length() > 0
       let u0_args = if has_u0 { job_units[0].args_usep } else { "-" }
       let u0_ji = j.to_string()
       let u0_ui = "0"
       let u0_batch = if has_u0 && job_units[0].is_batch { "1" } else { "0" }
-      let extra_packed = if !no_run && nw_max > 1 && job_units.length() > 1 {
+      let extra_packed = if overlap && job_units.length() > 1 {
         let ep_parts : Array[String] = []
         let mut eui = 1
         while eui < job_units.length() {
@@ -35958,7 +35971,6 @@ fn drv_exec_test_jobs(
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
     }
-    let use_unified_pool = nw_max > 1 && !no_run
     let ordered_build_lines : Array[String] = if nw_max > 1 && nb > 1 {
       let b_ord = drv_sort_idx_desc_i64(build_weights)
       let out_bl : Array[String] = []
@@ -35973,7 +35985,7 @@ fn drv_exec_test_jobs(
     }
     let cached_run_items : Array[String] = []
     let mut total_extra_runs = 0
-    if use_unified_pool {
+    if overlap {
       let cached_jobs : Array[Int] = []
       let cached_weights : Array[Int64] = []
       let mut cj_i = 0
@@ -36019,7 +36031,7 @@ fn drv_exec_test_jobs(
       total_extra_runs = total_extra_runs + cached_run_items.length()
     }
     let spec = drv_join_char(ordered_build_lines, "\n")
-    let nw_need = if use_unified_pool { nb + total_extra_runs } else { nb }
+    let nw_need = if overlap { nb + total_extra_runs } else { nb }
     let nw = if nw_need < nw_max {
       if nw_need > 0 { nw_need } else { 1 }
     } else {
@@ -36032,7 +36044,7 @@ fn drv_exec_test_jobs(
     let first_ch : Channel[String] = Channel::new(nb + 1)
     let run_ch : Channel[String] = Channel::new(total_extra_runs + 1)
     let run_res_ch : Channel[String] = Channel::new(total_extra_runs + 1)
-    if use_unified_pool {
+    if overlap {
       let mut cri = 0
       while cri < cached_run_items.length() {
         let _ = run_ch.send(cached_run_items[cri])
@@ -36066,7 +36078,7 @@ fn drv_exec_test_jobs(
               if as_json {
                 abort_runs.store(1)
               }
-              if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
+              if overlap && builds_remaining.fetch_add(-1) == 1 {
                 run_ch.close()
               }
               continue
@@ -36107,7 +36119,7 @@ fn drv_exec_test_jobs(
                 if as_json {
                   abort_runs.store(1)
                 }
-                if use_unified_pool && builds_remaining.fetch_add(-1) == 1 {
+                if overlap && builds_remaining.fetch_add(-1) == 1 {
                   run_ch.close()
                 }
               }
@@ -36117,7 +36129,7 @@ fn drv_exec_test_jobs(
                 if f.length() > 20 && f[19] != "-" {
                   let _ = fs_rename(world, f[19], f[20])
                 }
-                if use_unified_pool {
+                if overlap {
                   if (!as_json || abort_runs.load() == 0) && f[17] != "-" && f[17].length() > 0 {
                     let extras = drv_split_char(f[17], 30)
                     let mut exi = 0
@@ -36142,7 +36154,7 @@ fn drv_exec_test_jobs(
               }
             }
           }
-          if use_unified_pool {
+          if overlap {
             while true {
               match run_ch.recv() {
                 Some(uitem) => {
@@ -36256,7 +36268,7 @@ fn drv_exec_test_jobs(
       }
     }
     if has_err {
-      if as_json {
+      if as_json || streaming {
         drv_remove_temp_files(world, ephemeral_bins)
         let mut dci = 0
         while dci < dedup_jobs.length() {
@@ -36323,7 +36335,7 @@ fn drv_exec_test_jobs(
                   let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
                 }
                 let err_msg = "failed to publish executable test binary: " + dedup_path
-                if as_json {
+                if as_json || streaming {
                   drv_remove_temp_files(world, ephemeral_bins)
                   let mut rem_i = ddi + 1
                   while rem_i < dedup_jobs.length() {
@@ -36457,6 +36469,21 @@ fn drv_exec_test_jobs(
     }
     return Ok(had_build_err)
   }
+  let events : Option[DrvTestEvents] = if streaming {
+    let packages : Array[DrvEventPackage] = []
+    for job in jobs_list {
+      packages.push(DrvEventPackage::{ label: job.label, names: job.names.to_imm(), count: job.run_idx.length() })
+    }
+    match drv_events_start(world, events_path, build_start, events_incomplete, packages, "native", nw_max, isolate_eff) {
+      Err(e) => {
+        drv_remove_temp_files(world, ephemeral_bins)
+        return Err(e)
+      }
+      Ok(log) => Some(log)
+    }
+  } else {
+    None
+  }
   // Phase 2: run every remaining planned unit (batches in default mode,
   // individual tests in --isolate mode), in parallel. On multi-job runs
   // (`nw_max > 1`), dispatch remaining jobs in descending binary-size LPT
@@ -36523,7 +36550,7 @@ fn drv_exec_test_jobs(
       let ji = drv_msg_idx(f[2] + "\t")
       let ui = drv_msg_idx(f[3] + "\t")
       let is_b = f[4] == "1"
-      let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]))
+      let rc = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
         let ugis = all_units[ji][ui].gis
         drv_record_test_unit_rc(
@@ -36549,7 +36576,7 @@ fn drv_exec_test_jobs(
               let job = jobs_list[cb.job_idx]
               let jgi = job_gis[cb.job_idx]
               let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
-              let crc = drv_exec_test_batch(world, bins[cb.job_idx], c_args, as_json, job_env[cb.job_idx])
+              let crc = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue")
               n_bisects = n_bisects + 1
               drv_record_test_unit_rc(
                 rcs,
@@ -36574,7 +36601,7 @@ fn drv_exec_test_jobs(
             if rcs[gi_cur] == -2 {
               let local_i = gi_cur - jgi
               let t_i0 = clock_now_ms(world)
-              let irc = drv_exec_test_child(world, bins[ji], job.run_idx[local_i].to_string(), as_json, job_env[ji])
+              let irc = drv_run_native_unit(world, bins[ji], job.run_idx[local_i].to_string(), false, as_json, job_env[ji], events, ji.to_string(), "isolate")
               let iso_ms = clock_now_ms(world) - t_i0
               rcs[gi_cur] = if irc == 0 { 0 } else { 1 }
               fb_ms[gi_cur] = if iso_ms >= 0L { iso_ms } else { 0L }
@@ -36603,7 +36630,7 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[ri], 9)
             let is_b = f[4] == "1"
-            let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]))
+            let rc = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
             let _ = res_ch.send(f[2] + "\t" + f[3] + "\t" + f[4] + "\t" + rc.to_string())
           }
         })
@@ -36668,7 +36695,7 @@ fn drv_exec_test_jobs(
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
-        sub_rcs[si] = drv_exec_test_batch(world, f[0], f[1], as_json, drv_job_env(job_env, f[2]))
+        sub_rcs[si] = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue")
         si = si + 1
       }
     } else {
@@ -36687,7 +36714,7 @@ fn drv_exec_test_jobs(
                 break
               }
               let f = drv_split_char(items[idx], 9)
-              let rc = drv_exec_test_batch(world, f[0], f[1], as_json, drv_job_env(job_env, f[2]))
+              let rc = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue")
               let _ = res_ch.send(idx.to_string() + "\t" + rc.to_string())
             }
           })
@@ -36751,7 +36778,7 @@ fn drv_exec_test_jobs(
       let f = drv_split_char(fb_lines[fi], 9)
       let gi = drv_msg_idx(f[2] + "\t")
       let t_i0 = clock_now_ms(world)
-      let rc = drv_exec_test_child(world, f[0], f[1], as_json, drv_job_env(job_env, f[3]))
+      let rc = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
       let iso_ms = clock_now_ms(world) - t_i0
       rcs[gi] = if rc == 0 { 0 } else { 1 }
       fb_ms[gi] = if iso_ms >= 0L { iso_ms } else { 0L }
@@ -36774,7 +36801,7 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[fi], 9)
             let t_i0 = clock_now_ms(world)
-            let rc = drv_exec_test_child(world, f[0], f[1], as_json, drv_job_env(job_env, f[3]))
+            let rc = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
             let iso_ms = clock_now_ms(world) - t_i0
             let ms_v = if iso_ms >= 0L { iso_ms } else { 0L }
             let _ = res_ch.send(f[2] + "\t" + rc.to_string() + "\t" + ms_v.to_string())
@@ -36915,6 +36942,15 @@ fn drv_exec_test_jobs(
     j = j + 1
   }
   drv_remove_temp_files(world, ephemeral_bins)
+  match events {
+    Some(log) => {
+      let err = drv_events_summary(world, log, out_oks, !had_build_err)
+      if err.length() > 0 {
+        return Err(err)
+      }
+    }
+    None => ()
+  }
   Ok(had_build_err)
 }
 
@@ -38743,6 +38779,8 @@ fn drv_run_wasm_test_batch(
   positions : Array[Int],
   out : Channel[DrvWasmTestRes],
   env : String,
+  events : Option[DrvTestEvents],
+  job : Int,
 ) -> Unit {
   let mut rest = positions
   let mut is_cont = false
@@ -38754,6 +38792,16 @@ fn drv_run_wasm_test_batch(
     while k < rest.length() {
       argv.push(run_idx[rest[k]].to_string())
       k = k + 1
+    }
+    let stamp = match events {
+      None => None
+      Some(log) => {
+        let indices : Array[String] = []
+        for pos in rest {
+          indices.push(run_idx[pos].to_string())
+        }
+        Some(drv_event_begin(world, log, job, if is_cont { "continue" } else { "run" }, indices))
+      }
     }
     let raw = match drv_test_exec(argv, env, true).1 {
       Ok(o) => o
@@ -38769,6 +38817,7 @@ fn drv_run_wasm_test_batch(
     let prefix = tok + "\t"
     let lines = drv_split_char(raw, 10)
     let mut got = 0
+    let mut failed = 0
     let mut li = 0
     // The piece after the last `\n` is never a complete receipt.
     while li + 1 < lines.length() && got < rest.length() {
@@ -38781,12 +38830,22 @@ fn drv_run_wasm_test_batch(
       if f.length() != 4 || f[1] != run_idx[rest[got]].to_string() {
         break
       }
+      if f[2] != "0" {
+        failed = failed + 1
+      }
       let _ = out.send(DrvWasmTestRes::{
         pos: rest[got],
         rc: if f[2] == "0" { 0 } else { 1 },
         chunks: f[3],
       })
       got = got + 1
+    }
+    match (events, stamp) {
+      (Some(log), Some(u)) => {
+        let rerun = if got == rest.length() { 0 } else if is_cont && got == 0 { rest.length() } else { 1 }
+        drv_event_done(world, log, u, got - failed, failed, rerun)
+      }
+      _ => ()
     }
     if got >= rest.length() || (is_cont && got == 0) {
       return
@@ -38817,6 +38876,7 @@ fn drv_exec_wasm_test_units(
   out_keep_keys : Array[String],
   pin : DrvCasPinSession,
   env : String,
+  defer_run : Bool,
   embed_blobs~ : Map[String, String] = Map([]),
 ) -> Result[Unit, String] {
   if run_idx.length() == 0 {
@@ -38896,7 +38956,7 @@ fn drv_exec_wasm_test_units(
       active_wasm_path = tmp_path
     }
   }
-  if no_run {
+  if no_run || defer_run {
     out_bins.push(DrvTestBuiltBin::{
       pkg: label,
       pkg_dir: pkg_dir,
@@ -38904,19 +38964,46 @@ fn drv_exec_wasm_test_units(
       tests: tnames,
       selected: run_idx,
     })
-    if !use_priv_tb {
+    if no_run && !use_priv_tb {
       out_keep_keys.push(wasm_tkey)
     }
     return Ok(())
   }
+  let rt_mjs = drv_wasm_test_runner(world)?
+  drv_run_wasm_module(world, rt_mjs, label, active_wasm_path, tnames, run_idx, jobs, isolate, as_json, out_pkgs, out_names, out_oks, env, None, 0)
+  Ok(())
+}
+
+///|
+fn drv_wasm_test_runner(world : World) -> Result[String, String] {
   let rt_mjs = drv_resolve_wasm_rt(world)
-  if !fs_exists(world, rt_mjs) {
+  if !fs_exists(world, rt_mjs) || fs_is_dir(world, rt_mjs) {
     return Err("wasm32 test runner unavailable: missing runtime " + rt_mjs)
   }
   match proc_exec_capture(world, ["node", "--version"]) {
-    Err(e) => return Err("wasm32 test runner unavailable: node not found (" + e + ")")
-    Ok(_) => ()
+    Err(e) => Err("wasm32 test runner unavailable: node not found (" + e + ")")
+    Ok(_) => Ok(rt_mjs)
   }
+}
+
+///|
+fn drv_run_wasm_module(
+  world : World,
+  rt_mjs : String,
+  label : String,
+  active_wasm_path : String,
+  tnames : Array[String],
+  run_idx : Array[Int],
+  jobs : Int,
+  isolate : Bool,
+  as_json : Bool,
+  out_pkgs : Array[String],
+  out_names : Array[String],
+  out_oks : Array[Bool],
+  env : String,
+  events : Option[DrvTestEvents],
+  job : Int,
+) -> Unit {
   let n = run_idx.length()
   // Batched path: every test still runs in its own fresh `WebAssembly.Instance`
   // (see `drv_run_wasm_test_batch`), so batch boundaries never change results
@@ -38954,7 +39041,7 @@ fn drv_exec_wasm_test_units(
     if nw <= 1 {
       let mut ui = 0
       while ui < n_units {
-        drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env)
+        drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env, events, job)
         ui = ui + 1
       }
     } else {
@@ -38968,7 +39055,7 @@ fn drv_exec_wasm_test_units(
               if ui >= n_units {
                 break
               }
-              drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env)
+              drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env, events, job)
             }
           })
           wi = wi + 1
@@ -38994,15 +39081,18 @@ fn drv_exec_wasm_test_units(
     let rc = if res_rc[ri] >= 0 {
       drv_replay_wasm_test_chunks(world, res_chunks[ri], as_json)
       res_rc[ri]
-    } else if as_json {
-      // No batch receipt (single test, `--isolate`, or its batch process
-      // died): run it alone exactly as `node <rt> <wasm> <idx>`.
-      match drv_test_exec(["node", rt_mjs, active_wasm_path, tidx.to_string()], env, true).1 {
-        Ok(_) => 0
-        Err(_) => 1
-      }
     } else {
-      drv_test_exec(["node", rt_mjs, active_wasm_path, tidx.to_string()], env, false).0
+      // No receipt: a single planned test or a missing batch result.
+      let stamp = match events {
+        None => None
+        Some(log) => Some(drv_event_begin(world, log, job, if use_batch { "isolate" } else { "run" }, [tidx.to_string()]))
+      }
+      let code = drv_test_exec(["node", rt_mjs, active_wasm_path, tidx.to_string()], env, as_json).0
+      match (events, stamp) {
+        (Some(log), Some(u)) => drv_event_done(world, log, u, if code == 0 { 1 } else { 0 }, if code == 0 { 0 } else { 1 }, 0)
+        _ => ()
+      }
+      code
     }
     let ok = rc == 0
     out_pkgs.push(label)
@@ -39018,7 +39108,6 @@ fn drv_exec_wasm_test_units(
     }
     ri = ri + 1
   }
-  Ok(())
 }
 
 ///|
@@ -39581,6 +39670,9 @@ fn drv_prepare_ws_tests_loaded(
         if dres.diags.length() > 0 {
           return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, dres.diags)))
         }
+        if out_inputs_incomplete.length() > 0 {
+          drv_reach_collect_embed_inputs(world, node.dir, dres, out_input_paths)
+        }
         dep_blobs[k] = dres
         let res = emit_qbe_package_multi_entry_target_opts_syms(
           cr.pkg,
@@ -39694,6 +39786,9 @@ fn drv_prepare_ws_tests_loaded(
       }
       if tres.diags.length() > 0 {
         return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, tres.diags)))
+      }
+      if out_inputs_incomplete.length() > 0 {
+        drv_reach_collect_embed_inputs(world, node.dir, tres, out_input_paths)
       }
       if run_idx.length() > 0 {
         let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask, embed=tres.table)
@@ -41491,10 +41586,13 @@ fn drv_run_tests_cmd(
   no_run : Bool,
   out_bin_arg : String,
   defines~ : Map[String, String] = Map([]),
+  events_path~ : String = "",
   reach_opts~ : DrvReachOpts = drv_reach_opts_none(),
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
+  let streaming = events_path.length() > 0
+  let build_start = if streaming { clock_now_ms(world) } else { 0L }
   let mut has_filter = false
   let mut filter_i = 0
   while filter_i < filters.length() {
@@ -41638,12 +41736,9 @@ fn drv_run_tests_cmd(
     let prep_reach_infos : Array[DrvReachPkgInfo] = []
     let prep_temp_ssas : Array[String] = []
     let protected_inputs : Array[String] = []
-    let inputs_incomplete : Array[Bool] = if (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 {
-      [false]
-    } else {
-      []
-    }
-    if (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 {
+    let protect = (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 || streaming
+    let inputs_incomplete : Array[Bool] = if protect { [false] } else { [] }
+    if protect {
       drv_collect_toolchain_inputs(world, active_target, release, protected_inputs)
       let mut pgi = 0
       while pgi < groups.length() {
@@ -41713,6 +41808,19 @@ fn drv_run_tests_cmd(
           }
           Ok(_) => ()
         }
+      }
+    }
+    if streaming {
+      // Protect both sides of a rolling snapshot, including canonical aliases.
+      let inputs = protected_inputs.copy()
+      inputs.push(reach_opts.write_path)
+      inputs.push(reach_opts.affected_from)
+      match drv_events_path(world, events_path, active_target, inputs, false, true) {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
       }
     }
     // Select every group's packages before building anything. Several
@@ -41909,6 +42017,25 @@ fn drv_run_tests_cmd(
         Ok(_) => ()
       }
     }
+    if streaming {
+      if had_prep_err {
+        drv_remove_temp_files(world, prep_temp_ssas)
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, "--events cannot verify inputs after preparation failed")
+      }
+      let inputs = protected_inputs.copy()
+      inputs.push(reach_opts.write_path)
+      inputs.push(reach_opts.affected_from)
+      match drv_events_path(world, events_path, active_target, inputs, inputs_incomplete[0], false) {
+        Err(e) => {
+          drv_remove_temp_files(world, prep_temp_ssas)
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+      protected_inputs.push(events_path)
+    }
     // `[test] build_bin = true`: build each tested package's own executable
     // (CAS, pinned for this run) and export it before any test process starts.
     let test_bins : Array[(String, String, String, String)] = []
@@ -41968,6 +42095,11 @@ fn drv_run_tests_cmd(
         bi = bi + 1
       }
       si = si + 1
+    }
+    if streaming && require_match && counts.matched == 0 {
+      drv_remove_temp_files(world, prep_temp_ssas)
+      drv_cas_post_run_evict(world, cache_dir, pin, [])
+      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered))
     }
     let mut selection_json = ""
     let write_snap_pkgs : Array[ReachSnapPkg] = []
@@ -42151,12 +42283,13 @@ fn drv_run_tests_cmd(
             Some(e) => e
             None => drv_test_env_default()
           },
+          streaming,
           embed_blobs=wjob.embed_blobs,
         ) {
           Err(e) => {
-            if as_json {
+            if as_json || streaming {
               drv_cas_pin_close(world, pin)
-              return drv_test_fail(world, true, e)
+              return drv_test_fail(world, as_json, e)
             }
             let _ = drv_test_fail(world, false, e)
             had_prep_err = true
@@ -42164,6 +42297,15 @@ fn drv_run_tests_cmd(
           Ok(_) => ()
         }
         wi = wi + 1
+      }
+      if streaming {
+        match drv_run_wasm_events(world, events_path, build_start, inputs_incomplete[0], built_bins, jobs, isolate, as_json, all_pkgs, all_names, all_oks, test_env) {
+          Err(e) => {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
+        }
       }
     } else {
       match drv_exec_test_jobs(
@@ -42184,6 +42326,9 @@ fn drv_run_tests_cmd(
         ws_ephemeral_bins,
         pin,
         test_env,
+        events_path,
+        build_start,
+        streaming && inputs_incomplete[0],
         shared_cc_ver_cache=Some(shared_cc_ver_cache),
       ) {
         Err(e) => {
@@ -42400,13 +42545,21 @@ fn drv_run_tests_cmd(
   let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
     drv_link_opts_has_external_inputs(world, active_target, single_link_opts)
   let single_protected_inputs : Array[String] = []
-  if no_run && out_bin_arg.length() > 0 {
+  if (no_run && out_bin_arg.length() > 0) || streaming {
     let mut lpi = 0
     while lpi < loaded.paths.length() {
       single_protected_inputs.push(loaded.paths[lpi])
       lpi = lpi + 1
     }
     drv_collect_toolchain_inputs(world, active_target, release, single_protected_inputs)
+  }
+  if streaming {
+    match drv_events_path(world, events_path, active_target, single_protected_inputs, single_inputs_incomplete, true) {
+      Err(e) => return drv_test_fail(world, as_json, e)
+      Ok(_) => ()
+    }
+  }
+  if no_run && out_bin_arg.length() > 0 {
     match drv_check_test_norun_out_overlap(
       world,
       out_bin_arg,
@@ -42431,6 +42584,14 @@ fn drv_run_tests_cmd(
   let out_oks : Array[Bool] = []
   let built_bins : Array[DrvTestBuiltBin] = []
   let keep_keys : Array[String] = []
+  if streaming {
+    let root = drv_embed_env_manifestless(world, targets, false, defines, false).dir
+    drv_reach_collect_embed_inputs(world, root, t_embed, single_protected_inputs)
+    match drv_events_path(world, events_path, active_target, single_protected_inputs, single_inputs_incomplete, false) {
+      Err(e) => return drv_test_fail(world, as_json, e)
+      Ok(_) => ()
+    }
+  }
   let tnames = drv_test_names(cr.pkg)
   let run_idx = drv_filter_tests(tnames, filters)
   if require_match && run_idx.length() == 0 {
@@ -42469,8 +42630,18 @@ fn drv_run_tests_cmd(
         keep_keys,
         pin,
         drv_test_env_default(),
+        streaming,
         embed_blobs=t_blobs,
       ) {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+    }
+    if streaming {
+      match drv_run_wasm_events(world, events_path, build_start, single_inputs_incomplete, built_bins, jobs, isolate, as_json, out_pkgs, out_names, out_oks, Map([])) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
@@ -42571,6 +42742,9 @@ fn drv_run_tests_cmd(
       single_ephemeral_bins,
       pin,
       Map([]),
+      events_path,
+      build_start,
+      single_inputs_incomplete,
     ) {
       Err(e) => {
         drv_remove_temp_files(world, single_ephemeral_bins)
@@ -53884,7 +54058,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
@@ -56467,6 +56641,7 @@ fn drv_main_dispatch(world : World) -> Int {
     }
     let filters : Array[String] = []
     let mut allow_empty = false
+    let mut events_path = ""
     let mut write_reach_path = ""
     let mut affected_from_path = ""
     let mut explain_reach = false
@@ -56543,6 +56718,19 @@ fn drv_main_dispatch(world : World) -> Int {
         filters.push(slice_str(a, 9, a.length()))
       } else if a == "--allow-empty" {
         allow_empty = true
+      } else if a == "--events" || drv_starts_with(a, "--events=") {
+        if a == "--events" {
+          if i + 1 >= args.length() || drv_starts_with(args[i + 1], "-") {
+            return drv_cmd_fail(world, as_json, "--events requires a file path (not -)")
+          }
+          i = i + 1
+          events_path = args[i]
+        } else {
+          events_path = slice_str(a, 9, a.length())
+        }
+        if events_path.length() == 0 || events_path == "-" {
+          return drv_cmd_fail(world, as_json, "--events requires a file path (not -)")
+        }
       } else if a == "--write-reach" {
         if i + 1 >= args.length() || args[i + 1].length() == 0 {
           return drv_cmd_fail(world, as_json, "--write-reach requires a path")
@@ -56673,6 +56861,9 @@ fn drv_main_dispatch(world : World) -> Int {
         "--deps and --no-deps are mutually exclusive",
       )
     }
+    if no_run && events_path.length() > 0 {
+      return drv_cmd_fail(world, as_json, "--events and --no-run are mutually exclusive")
+    }
     if isolate && no_run {
       return drv_cmd_fail(
         world,
@@ -56766,6 +56957,7 @@ fn drv_main_dispatch(world : World) -> Int {
       no_run,
       out_bin_arg,
       defines=defines,
+      events_path=events_path,
       reach_opts=DrvReachOpts::{
         write_path: write_reach_path,
         affected_from: affected_from_path,

@@ -1,0 +1,286 @@
+///|
+/// Probe the output directory before compilation, then recheck all
+/// discovered inputs (test sources, embeds, C headers) after preparation.
+/// Neither check touches the destination.
+fn drv_events_path(
+  world : World,
+  path : String,
+  target : String,
+  inputs : Array[String],
+  incomplete : Bool,
+  probe : Bool,
+) -> Result[Unit, String] {
+  drv_reach_check_write_path(world, path, target, "", drv_resolve_cache_dir(world), inputs, incomplete, flag="--events")?
+  if probe {
+    let tmp = drv_events_stage(world, path, "")?
+    if !fs_remove(world, tmp) {
+      return Err("--events cannot remove probe: " + tmp)
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Recheck the final component at publication, after all builds.
+fn drv_events_stage(world : World, path : String, line : String) -> Result[String, String] {
+  let kind = drv_lstat_kind(path)
+  if kind != 0 && kind != 1 {
+    return Err("--events requires a regular file: " + path)
+  }
+  let tmp = drv_tmp_path(path, drv_tmp_tag(world, path + "|events"))
+  if c_cli_create_file_excl(drv_cpath(tmp), str_data_ptr(line), line.length().to_int64()) != 0 {
+    return Err("--events cannot create file: " + path)
+  }
+  Ok(tmp)
+}
+
+///|
+struct DrvEventPackage {
+  label : String
+  names : ImmArray[String]
+  count : Int
+}
+
+///|
+struct DrvEventState {
+  mut next : Int
+  mut reruns : Int
+  mut written : Int64
+  mut started : Int64
+  mut error : String
+}
+
+///|
+/// Only this immutable view crosses into workers. All writes, including
+/// timestamps and unit number allocation, share one lock.
+struct DrvTestEvents {
+  path : String
+  packages : ImmArray[DrvEventPackage]
+  build_start : Int64
+  state : Mutex[DrvEventState]
+}
+
+///|
+fn drv_event_elapsed(now : Int64, start : Int64) -> String {
+  if now > start { (now - start).to_string() } else { "0" }
+}
+
+///|
+/// fs_append checks both fwrite and fclose, so no progress is buffered in
+/// the driver between events. Stop appending after the first write failure.
+fn drv_event_write(world : World, path : String, state : DrvEventState, fields : String, now : Int64) -> Unit {
+  if state.error.length() > 0 {
+    return
+  }
+  // Stop if the stream disappears, becomes a link or changes length.
+  match drv_lstat_regular_size_allow_empty(world, path) {
+    Some(size) if size == state.written => {
+      let line = fields + ",\"ts_ms\":" + now.to_string() + "}\n"
+      match fs_append(world, path, line) {
+        Ok(_) => {
+          state.written = size + line.length().to_int64()
+          return
+        }
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  state.error = "--events failed to append to " + path
+}
+
+///|
+/// Publish the entire first line atomically. Only a successful publication
+/// creates a stream for workers to append to.
+fn drv_events_start(
+  world : World,
+  path : String,
+  build_start : Int64,
+  incomplete : Bool,
+  packages : Array[DrvEventPackage],
+  target : String,
+  jobs : Int,
+  isolate : Bool,
+) -> Result[DrvTestEvents, String] {
+  let labels : Array[String] = []
+  let mut total = 0
+  for pkg in packages {
+    if pkg.count > 0 {
+      labels.push(pkg.label)
+      total = total + pkg.count
+    }
+  }
+  let sb = StringBuilder()
+  drv_json_write_strs(sb, labels)
+  let isolated = isolate || drv_env_str(world, "PION_TEST_ISOLATE") == "1"
+  let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  let now = clock_now_ms(world)
+  let line = "{\"event\":\"run_start\",\"target\":" + json_quote(target) +
+  ",\"total\":" + total.to_string() + ",\"packages\":" + sb.to_string() +
+  ",\"isolate\":" + (if isolated { "true" } else { "false" }) + ",\"jobs\":" + eff_jobs.to_string() +
+  ",\"build_ms\":" + drv_event_elapsed(now, build_start) + ",\"ts_ms\":" + now.to_string() + "}\n"
+  let tmp = drv_events_stage(world, path, line)?
+  if incomplete {
+    match drv_publish_tmp_excl(world, tmp, path) {
+      Ok(_) => ()
+      Err(e) => return Err("--events " + e)
+    }
+  } else if !drv_publish_tmp(world, tmp, path, false) {
+    return Err("--events cannot publish file: " + path)
+  }
+  Ok(DrvTestEvents::{
+    path: path,
+    packages: packages.to_imm(),
+    build_start: build_start,
+    state: Mutex::new(DrvEventState::{ next: 0, reruns: 0, written: line.length().to_int64(), started: now, error: "" }),
+  })
+}
+
+///|
+struct DrvEventUnit {
+  fields : String
+  started : Int64
+  size : Int
+}
+
+///|
+fn drv_event_begin(
+  world : World,
+  events : DrvTestEvents,
+  job : Int,
+  phase : String,
+  indices : Array[String],
+) -> DrvEventUnit {
+  let pkg = events.packages[job]
+  let names : Array[String] = []
+  for idx in indices {
+    names.push(pkg.names[drv_msg_idx(idx + "\t")])
+  }
+  let sb = StringBuilder()
+  drv_json_write_strs(sb, names)
+  let common = ",\"phase\":" + json_quote(phase) + ",\"pkg\":" + json_quote(pkg.label) +
+  ",\"indices\":[" + drv_join_char(indices, ",") + "],\"tests\":" + sb.to_string()
+  let n = indices.length()
+  events.state.with_lock(fn(s : DrvEventState) -> DrvEventUnit {
+    let fields = common + ",\"unit\":" + s.next.to_string()
+    s.next = s.next + 1
+    if phase == "isolate" {
+      s.reruns = s.reruns + 1
+    }
+    let now = clock_now_ms(world)
+    drv_event_write(world, events.path, s, "{\"event\":\"unit_start\"" + fields, now)
+    DrvEventUnit::{ fields: fields, started: now, size: n }
+  })
+}
+
+///|
+fn drv_event_done(
+  world : World,
+  events : DrvTestEvents,
+  unit : DrvEventUnit,
+  passed : Int,
+  failed : Int,
+  rerun : Int,
+) -> Unit {
+  let fields = "{\"event\":\"unit_done\"" + unit.fields +
+  ",\"ok\":" + (if passed == unit.size { "true" } else { "false" }) +
+  ",\"passed\":" + passed.to_string() + ",\"failed\":" + failed.to_string() +
+  ",\"rerun\":" + rerun.to_string()
+  events.state.with_lock(fn(s : DrvEventState) -> Unit {
+    let now = clock_now_ms(world)
+    drv_event_write(world, events.path, s, fields + ",\"duration_ms\":" + drv_event_elapsed(now, unit.started), now)
+  })
+}
+
+///|
+/// Only settled failures count as failed. A missing receipt queues the
+/// first unresolved test for isolation. Its unstarted tail may continue.
+fn drv_run_native_unit(
+  world : World,
+  bin : String,
+  args : String,
+  batch : Bool,
+  as_json : Bool,
+  env : String,
+  events : Option[DrvTestEvents],
+  job : String,
+  phase : String,
+) -> Int {
+  let log = match events {
+    None => return drv_exec_test_unit(world, bin, args, batch, as_json, env)
+    Some(v) => v
+  }
+  let u = drv_event_begin(world, log, drv_msg_idx(job + "\t"), phase, drv_split_char(args, 31))
+  let rc = drv_exec_test_unit(world, bin, args, batch, as_json, env)
+  if rc == 0 {
+    drv_event_done(world, log, u, u.size, 0, 0)
+  } else if !batch {
+    drv_event_done(world, log, u, 0, 1, 0)
+  } else if rc < 2 {
+    drv_event_done(world, log, u, 0, 0, u.size)
+  } else {
+    let m = (rc - 2) / 2
+    let tail = u.size - m - 1
+    let isolate_tail = drv_test_isolate_tail(tail, phase == "continue", m)
+    drv_event_done(world, log, u, m, 0, if isolate_tail { 1 + tail } else { 1 })
+  }
+  rc
+}
+
+///|
+fn drv_events_summary(world : World, events : DrvTestEvents, oks : Array[Bool], success : Bool) -> String {
+  let mut passed = 0
+  for ok in oks {
+    if ok {
+      passed = passed + 1
+    }
+  }
+  let total = oks.length()
+  let fields = "{\"event\":\"summary\",\"ok\":" + (if success && passed == total { "true" } else { "false" }) +
+  ",\"total\":" + total.to_string() + ",\"passed\":" + passed.to_string() +
+  ",\"failed\":" + (total - passed).to_string()
+  events.state.with_lock(fn(s : DrvEventState) -> String {
+    let now = clock_now_ms(world)
+    drv_event_write(world, events.path, s, fields +
+      ",\"isolated_reruns\":" + s.reruns.to_string() +
+      ",\"build_ms\":" + drv_event_elapsed(s.started, events.build_start) +
+      ",\"run_ms\":" + drv_event_elapsed(now, s.started), now)
+    s.error
+  })
+}
+
+///|
+/// Streaming defers Node execution until all selected modules are pinned.
+fn drv_run_wasm_events(
+  world : World,
+  path : String,
+  start : Int64,
+  incomplete : Bool,
+  bins : Array[DrvTestBuiltBin],
+  jobs : Int,
+  isolate : Bool,
+  as_json : Bool,
+  pkgs : Array[String],
+  names : Array[String],
+  oks : Array[Bool],
+  envs : Map[String, String],
+) -> Result[Unit, String] {
+  let packages : Array[DrvEventPackage] = []
+  for b in bins {
+    packages.push(DrvEventPackage::{ label: b.pkg, names: b.tests.to_imm(), count: b.selected.length() })
+  }
+  let rt_mjs = if bins.length() > 0 { drv_wasm_test_runner(world)? } else { "" }
+  let log = drv_events_start(world, path, start, incomplete, packages, "wasm32", jobs, isolate)?
+  let mut i = 0
+  while i < bins.length() {
+    let b = bins[i]
+    let env = match envs.get(b.pkg_dir) {
+      Some(e) => e
+      None => drv_test_env_default()
+    }
+    drv_run_wasm_module(world, rt_mjs, b.pkg, b.binary, b.tests, b.selected, jobs, isolate, as_json, pkgs, names, oks, env, Some(log), i)
+    i = i + 1
+  }
+  let failure = drv_events_summary(world, log, oks, true)
+  if failure.length() > 0 { Err(failure) } else { Ok(()) }
+}
