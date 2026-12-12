@@ -146,14 +146,370 @@ test "positive: linear move of non-Send Array into spawn and Channel" {
 
 ///|
 test "negative: E_PARSE on invalid syntax with line and fixit" {
-  let src = "pub fn broken(x : Int) -> Int {\n  let y = \n}\n"
+  let src = "pub fn broken(x : Int) -> Int {\n  let y =\n}\n"
   let (ok, json, diags) = check_one(src)
-  assert_true(!ok, "expected parse error")
-  assert_true(diags.length() >= 1, "at least 1 diagnostic")
-  assert_true(diags[0].code == "E_PARSE", "expected E_PARSE")
-  assert_true(diags[0].line == 3, "expected line 3")
-  assert_true(diags[0].fixit.length() > 0, "non-empty fixit")
+  assert_true(!ok && diags.length() == 1, json)
+  let d = diags[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.line, 3)
+  assert_eq(d.col, 1)
+  assert_eq(d.message, "expected expression, found `}`")
+  assert_eq(d.expected, "expression")
+  assert_eq(d.found, "}")
+  assert_true(d.fixit.length() > 0, "non-empty fixit")
   assert_true(str_contains(json, "\"code\":\"E_PARSE\""), "json has E_PARSE")
+}
+
+///|
+test "parser: a missing operand leaves the closing delimiter for its owner" {
+  let call = "fn g() -> Unit { f(1 + )"
+  let closed = parse_source("bad.pion", call + " }\nfn good() -> Int { 1 }")
+  assert_eq(closed.diagnostics.length(), 1)
+  assert_eq(closed.diagnostics[0].expected, "expression")
+  assert_eq(closed.diagnostics[0].found, ")")
+  assert_eq(closed.file.decls.length(), 2)
+  match closed.file.decls[1] {
+    DFn(fd) => assert_eq(fd.name, "good")
+    _ => abort("expected a sibling function")
+  }
+  let array = parse_source("bad.pion", "fn g() -> Unit { [1 + ] }")
+  assert_eq(array.diagnostics.length(), 1)
+  assert_eq(array.diagnostics[0].expected, "expression")
+  assert_eq(array.diagnostics[0].found, "]")
+  let open_block = parse_source("bad.pion", call)
+  assert_eq(open_block.diagnostics.length(), 2)
+  let operand = open_block.diagnostics[0]
+  assert_eq(operand.code, "E_PARSE")
+  assert_eq(operand.line, 1)
+  assert_eq(operand.col, 24)
+  assert_eq(operand.expected, "expression")
+  assert_eq(operand.found, ")")
+  let close = open_block.diagnostics[1]
+  assert_eq(close.code, "E_PARSE")
+  assert_eq(close.line, 1)
+  assert_eq(close.col, 25)
+  assert_eq(close.expected, "`}`")
+  assert_eq(close.found, "end of file")
+}
+
+///|
+test "parser: recovery skips stray delimiters and keeps both errors after if" {
+  let stray = parse_source("bad.pion", "fn g() -> Unit { ) ] }\n}\nfn good() -> Int { 1 }")
+  assert_eq(stray.diagnostics.length(), 3)
+  assert_eq(stray.diagnostics[0].found, ")")
+  assert_eq(stray.diagnostics[1].found, "]")
+  assert_eq(stray.diagnostics[2].found, "}")
+  assert_eq(stray.file.decls.length(), 2)
+  let cond = parse_source("bad.pion", "fn missing() -> Unit { if ")
+  assert_eq(cond.diagnostics.length(), 2)
+  assert_eq(cond.diagnostics[0].expected, "expression")
+  assert_eq(cond.diagnostics[1].expected, "`{`")
+  assert_eq(cond.diagnostics[0].code, "E_PARSE")
+  assert_eq(cond.diagnostics[1].code, "E_PARSE")
+  assert_eq(cond.diagnostics[0].line, 1)
+  assert_eq(cond.diagnostics[1].line, 1)
+  assert_eq(cond.diagnostics[0].col, 27)
+  assert_eq(cond.diagnostics[1].col, 27)
+}
+
+///|
+fn assert_stray_before_body(stmt : String, col : Int, found : String) -> Unit {
+  let src = "fn g() -> Unit {\n" + stmt + "\n}\nfn good() -> Int { 1 }"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.diagnostics.length(), 1)
+  let d = pr.diagnostics[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.line, 2)
+  assert_eq(d.col, col)
+  assert_eq(d.expected, "expression")
+  assert_eq(d.found, found)
+  assert_eq(pr.file.decls.length(), 2)
+  match pr.file.decls[1] {
+    DFn(fd) => assert_eq(fd.name, "good")
+    _ => abort("expected a sibling function after " + stmt)
+  }
+}
+
+///|
+test "parser: a stray delimiter before a body does not hide its opening brace" {
+  assert_stray_before_body("while ) { }", 7, ")")
+  assert_stray_before_body("if a == ] { }", 9, "]")
+  assert_stray_before_body("match ) { }", 7, ")")
+  assert_stray_before_body("for x in ) { }", 10, ")")
+}
+
+///|
+test "parser: recovery advances across stray and matched delimiters in one file" {
+  let src = "let x = )\nlet y = [1 + ]\nlet z = f(2 + )\nfn good() -> Int { 1 }"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.file.decls.length(), 4)
+  assert_eq(pr.diagnostics.length(), 3)
+  let cols = [9, 14, 15]
+  let found = [")", "]", ")"]
+  let mut i = 0
+  while i < 3 {
+    let d = pr.diagnostics[i]
+    assert_eq(d.code, "E_PARSE")
+    assert_eq(d.line, i + 1)
+    assert_eq(d.col, cols[i])
+    assert_eq(d.expected, "expression")
+    assert_eq(d.found, found[i])
+    i = i + 1
+  }
+}
+
+///|
+test "parser: revisiting a missing operand does not consume its delimiter" {
+  let src = "(1 + )"
+  let lr = lex_raw("bad.pion", src)
+  let p = parser_new("bad.pion", src, lr.tokens, lr.diagnostics, PARSE_NEST_LIMIT)
+  p_expect_lparen(p)
+  let _ = p_parse_expr(p)
+  let _ = p_parse_expr(p)
+  assert_true(p_match_kind_rparen(p) && p_is_eof(p), "caller closes the group once")
+  assert_eq(p.diagnostics.length(), 1)
+}
+
+///|
+test "parser: interpolation boundaries isolate expression recovery" {
+  let src = "fn g() -> Unit { f(\"\\{(1}\\{)}\", 1 + ) }"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.diagnostics.length(), 3)
+  assert_eq(pr.diagnostics[0].expected, "`)`")
+  assert_eq(pr.diagnostics[1].expected, "expression")
+  assert_eq(pr.diagnostics[1].found, ")")
+  assert_eq(pr.diagnostics[2].expected, "expression")
+  assert_eq(pr.diagnostics[2].found, ")")
+}
+
+///|
+fn assert_abandoned_list(first : String, close : String, stray : String) -> Unit {
+  let prefix = "fn g() -> Unit {\n  " + first
+  let suffix = "\n}\nfn good() -> Int { 1 }"
+  let cases = [";\n  while " + stray + " { }", "\n  let y ="]
+  let mut i = 0
+  while i < cases.length() {
+    let pr = parse_source("bad.pion", prefix + cases[i] + suffix)
+    assert_eq(pr.diagnostics.length(), 2)
+    let list = pr.diagnostics[0]
+    let operand = pr.diagnostics[1]
+    assert_eq(list.code, "E_PARSE")
+    assert_eq(list.expected, close)
+    assert_eq(operand.code, "E_PARSE")
+    assert_eq(operand.expected, "expression")
+    if i == 0 {
+      assert_eq(list.line, 2)
+      assert_eq(list.col, 8)
+      assert_eq(list.found, ";")
+      assert_eq(operand.line, 3)
+      assert_eq(operand.col, 9)
+      assert_eq(operand.found, stray)
+    } else {
+      assert_eq(list.line, 3)
+      assert_eq(list.col, 3)
+      assert_eq(list.found, "let")
+      assert_eq(operand.line, 4)
+      assert_eq(operand.col, 1)
+      assert_eq(operand.found, "}")
+    }
+    assert_eq(pr.file.decls.length(), 2)
+    match pr.file.decls[0] {
+      DFn(fd) => assert_eq(fd.name, "g")
+      _ => abort("expected the first function")
+    }
+    match pr.file.decls[1] {
+      DFn(fd) => assert_eq(fd.name, "good")
+      _ => abort("expected a sibling function")
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "parser: abandoned calls and indices cannot claim later delimiters" {
+  assert_abandoned_list("foo(1", "`)`", ")")
+  assert_abandoned_list("foo[1", "`]`", "]")
+}
+
+///|
+test "parser: a matching delimiter takes precedence over deleting a stray one" {
+  assert_stray_before_body("if f(1 + ) { }", 10, ")")
+  assert_stray_before_body("if f(1 + ]) { }", 10, "]")
+  assert_stray_before_body("if a[1 + )] { }", 10, ")")
+  let src = "fn g() -> Unit { f(\"\\{]}\\{1}\", 1 + ) }"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.diagnostics.length(), 2)
+  assert_eq(pr.diagnostics[0].expected, "expression")
+  assert_eq(pr.diagnostics[0].found, "]")
+  assert_eq(pr.diagnostics[1].expected, "expression")
+  assert_eq(pr.diagnostics[1].found, ")")
+}
+
+///|
+fn nested_match_source(name : String) -> String {
+  "struct Change {\n  row_ids : Option[Int]\n}\n\n" +
+  "fn inspect(changed : Option[Change]) -> Int {\n  match changed {\n" +
+  "    Some(" + name + ") => match " + name + ".row_ids {\n" +
+  "      Some(set) => set\n      None => 0\n    }\n    None => 0\n  }\n}\n"
+}
+
+///|
+test "parser: recovering a reserved pattern does not invent an open block" {
+  let bad = parse_source("bad.pion", nested_match_source("scope"))
+  assert_true(bad.diagnostics.length() > 0, "reserved pattern")
+  let first = bad.diagnostics[0]
+  assert_eq(first.code, "E_PARSE")
+  assert_eq(first.line, 7)
+  assert_eq(first.col, 10)
+  assert_eq(first.expected, "pattern")
+  assert_eq(first.found, "scope")
+  let mut i = 0
+  while i < bad.diagnostics.length() {
+    let d = bad.diagnostics[i]
+    assert_true(!(d.line == 14 && d.col == 1), "all braces are closed")
+    i = i + 1
+  }
+  let good = parse_source("good.pion", nested_match_source("sc"))
+  assert_eq(good.diagnostics.length(), 0)
+}
+
+///|
+test "parser: a later function still needs a real closing brace after recovery" {
+  let src = "fn bad() -> Unit { let y = }\nfn good() -> Unit {"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.diagnostics.length(), 2)
+  assert_eq(pr.diagnostics[0].expected, "expression")
+  assert_eq(pr.diagnostics[0].found, "}")
+  let d = pr.diagnostics[1]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.line, 2)
+  assert_eq(d.col, 20)
+  assert_eq(d.expected, "`}`")
+  assert_eq(d.found, "end of file")
+}
+
+///|
+test "parser: one-token recovery cannot delete a closing brace" {
+  let src = "1 + })"
+  let lr = lex_raw("bad.pion", src)
+  let p = parser_new("bad.pion", src, lr.tokens, lr.diagnostics, PARSE_NEST_LIMIT)
+  let _ = p_parse_expr(p)
+  p_expect_rparen(p)
+  assert_eq(p.diagnostics.length(), 2)
+  assert_eq(p.diagnostics[0].expected, "expression")
+  assert_eq(p.diagnostics[1].expected, "`)`")
+  assert_true(p_match_kind_rbrace(p) && p_match_kind_rparen(p), "both closers remain")
+  assert_true(p_is_eof(p), "both closers consumed once")
+}
+
+///|
+test "parser: EOF evidence does not escape an interpolation segment" {
+  let src = "{ \"\\{(1}\\{[2}\""
+  let lr = lex_raw("bad.pion", src)
+  let p = parser_new("bad.pion", src, lr.tokens, lr.diagnostics, PARSE_NEST_LIMIT)
+  p_err(p, p_peek_span(p), "earlier error", "expression", "{", "")
+  while !p_is_eof(p) {
+    p_skip(p)
+  }
+  assert_true(p_list_eof(p, TRParen) && p.last_err_suppressed, "first segment ended")
+  assert_true(p_list_eof(p, TRBracket) && p.last_err_suppressed, "second segment ended")
+  assert_true(p_list_eof(p, TRBrace) && !p.last_err_suppressed, "outer block is open")
+  assert_eq(p.diagnostics.length(), 2)
+  assert_eq(p.diagnostics[1].expected, "`}`")
+}
+
+///|
+test "parser: a habit diagnostic at EOF cannot suppress the first parse error" {
+  let src = "f("
+  let lr = lex_raw("bad.pion", src)
+  let p = parser_new("bad.pion", src, lr.tokens, lr.diagnostics, PARSE_NEST_LIMIT)
+  p_skip(p)
+  p_skip(p)
+  p_err_code(p, p_peek_span(p), "E_HABIT_RUST_REF", "habit", "", "", "")
+  assert_true(p_list_eof(p, TRParen) && !p.last_err_suppressed, "real missing delimiter")
+  assert_eq(p.diagnostics.length(), 2)
+  assert_eq(p.diagnostics[1].code, "E_PARSE")
+  assert_eq(p.diagnostics[1].expected, "`)`")
+  assert_true(p.eof_open is None, "first parse error needs no scan")
+}
+
+///|
+fn assert_missing_close(src : String, line : Int, col : Int, expected : String) -> Unit {
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok && diags.length() == 1, src + "\n" + json)
+  let d = diags[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.file, "test.pion")
+  assert_eq(d.line, line)
+  assert_eq(d.col, col)
+  assert_eq(d.expected, expected)
+  assert_eq(d.found, "end of file")
+  assert_eq(d.fixit, "insert matching " + expected)
+  assert_eq(d.edits.length(), 0)
+}
+
+///|
+test "parser: an open block or call ends at the actual EOF position" {
+  let block = "fn noop() -> Unit { ()"
+  let call = "fn f() -> Unit { () }\nfn g() -> Unit { f("
+  assert_missing_close(block, 1, 23, "`}`")
+  assert_missing_close(call, 2, 20, "`)`")
+  assert_missing_close(block + "\n", 2, 1, "`}`")
+  assert_missing_close(call + " // tail", 2, 28, "`)`")
+  assert_missing_close(call + " // tail\n", 3, 1, "`)`")
+  assert_missing_close(block + ";", 1, 24, "`}`")
+  assert_missing_close("fn noop() -> Unit {", 1, 20, "`}`")
+  assert_missing_close("fn noop() -> Unit {;", 1, 21, "`}`")
+  assert_missing_close("fn f(x : Unit) -> Unit { x }\nfn g() -> Unit { f((),", 2, 23, "`)`")
+  let (ok, json, _) = check_one(block + "; }\n" + call + ") }")
+  assert_true(ok, json)
+}
+
+///|
+test "parser: declarations and attributes require their own closing delimiters" {
+  assert_missing_close("struct S { x : Int", 1, 19, "`}`")
+  assert_missing_close("enum E { A", 1, 11, "`}`")
+  assert_missing_close("enum E { A(Int,", 1, 16, "`)`")
+  assert_missing_close("trait T {", 1, 10, "`}`")
+  assert_missing_close("impl T for S {", 1, 15, "`}`")
+  assert_missing_close("extern \"C\" fn f(", 1, 17, "`)`")
+  assert_missing_close("struct S { x : Array[", 1, 22, "`]`")
+  assert_missing_close("struct S { x : (Int,", 1, 21, "`)`")
+  assert_missing_close("#![no_io", 1, 9, "`]`")
+  assert_missing_close("#derive(", 1, 9, "`)`")
+  assert_missing_close("#wasm_import(\"m\"", 1, 17, "`)`")
+}
+
+///|
+test "parser: only the innermost missing delimiter reports at EOF" {
+  assert_missing_close("let a = [", 1, 10, "`]`")
+  assert_missing_close("let a = [1,", 1, 12, "`]`")
+  assert_missing_close("let a = (0,", 1, 12, "`)`")
+  assert_missing_close("let a = S::{", 1, 13, "`}`")
+  assert_missing_close("let a = match 0 {;", 1, 19, "`}`")
+  assert_missing_close("let a = f([0,", 1, 14, "`]`")
+  assert_missing_close("let a = [f(0,", 1, 14, "`)`")
+  assert_missing_close("let a = f([1", 1, 13, "`]`")
+  let bad = parse_source("bad.pion", "let a = [f(0 +")
+  assert_eq(bad.diagnostics.length(), 1)
+  assert_eq(bad.diagnostics[0].expected, "expression")
+  let src = "fn f(x : Array[Int]) -> Unit { }\nfn g() -> Unit { f([1,],) }"
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+}
+
+///|
+test "parser: a lexer diagnostic at EOF suppresses the missing delimiter" {
+  let src = "f(["
+  let lr = lex_raw("bad.pion", src)
+  let sp = span_new("bad.pion", 1, 4)
+  let diags = [diag_new(sp, "E_PARSE", "lexer error", "token", "end of file", "fix token")]
+  let p = parser_new("bad.pion", src, lr.tokens, diags, PARSE_NEST_LIMIT)
+  let _ = p_parse_expr(p)
+  assert_true(p_is_eof(p) && p.last_err_suppressed, "suppressed at EOF")
+  assert_eq(diags.length(), 1)
+  assert_eq(diags[0].message, "lexer error")
+  assert_eq(diags[0].edits.length(), 0)
 }
 
 ///|

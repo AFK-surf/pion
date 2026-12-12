@@ -30,6 +30,12 @@ pub struct Parser {
   mut has_move_or_spawn : Bool
   member_spans : Array[(Span, Span)]
   mut last_err_suppressed : Bool
+  /// An inner rule may report at EOF, then diagnose an earlier token as it unwinds.
+  mut eof_diagnosed : Bool
+  /// Cached raw evidence for a missing brace, parenthesis or bracket, in that order.
+  mut eof_open : Option[(Bool, Bool, Bool)]
+  /// A missing expression left a delimiter for its caller at this token.
+  mut missing_operand_pos : Int
   lex_err_spans : Map[Int64, Bool]
   seen_parse_errs : Map[String, Bool]
   /// `#derive(Json)` / `#derive(Show)` requests seen (`SourceFile.derive_count`).
@@ -85,6 +91,9 @@ fn parser_new(
     has_move_or_spawn: false,
     member_spans: [],
     last_err_suppressed: false,
+    eof_diagnosed: false,
+    eof_open: None,
+    missing_operand_pos: -1,
     lex_err_spans: lex_err_spans,
     seen_parse_errs: Map([]),
     derive_count: 0,
@@ -303,6 +312,102 @@ fn p_is_eof(p : Parser) -> Bool {
 }
 
 ///|
+/// Error recovery may have entered a block without consuming an opening brace.
+/// At EOF only, check the raw tokens once. A closed block or interpolation
+/// discards its own unfinished lists and restores the surrounding counts.
+fn p_scan_eof_open(p : Parser) -> (Bool, Bool, Bool) {
+  let outer : Array[(Int, Int, Bool)] = []
+  let mut parens = 0
+  let mut brackets = 0
+  let mut i = 0
+  while i < p.pos {
+    let tag = p.tokens[i].tag
+    i = i + 1
+    match tag {
+      TLParen => parens = parens + 1
+      TRParen => if parens > 0 { parens = parens - 1 }
+      TLBracket => brackets = brackets + 1
+      TRBracket => if brackets > 0 { brackets = brackets - 1 }
+      TLBrace | TInterpStart => {
+        outer.push((parens, brackets, tag is TLBrace))
+        parens = 0
+        brackets = 0
+      }
+      TInterpMid => {
+        parens = 0
+        brackets = 0
+      }
+      TRBrace | TInterpEnd =>
+      if outer.length() > 0 {
+        let (prev_parens, prev_brackets, block) = outer[outer.length() - 1]
+        if block == (tag is TRBrace) {
+          let _ = outer.pop()
+          parens = prev_parens
+          brackets = prev_brackets
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut brace = false
+  i = 0
+  while i < outer.length() {
+    let (prev_parens, prev_brackets, block) = outer[i]
+    brace = brace || block
+    parens = parens + prev_parens
+    brackets = brackets + prev_brackets
+    i = i + 1
+  }
+  (brace, parens > 0, brackets > 0)
+}
+
+///|
+fn p_eof_has_open(p : Parser, close : TokTag) -> Bool {
+  let (brace, paren, bracket) = match p.eof_open {
+    Some(open) => open
+    None => {
+      let open = p_scan_eof_open(p)
+      p.eof_open = Some(open)
+      open
+    }
+  }
+  match close {
+    TRBrace => brace
+    TRParen => paren
+    TRBracket => bracket
+    _ => false
+  }
+}
+
+///|
+/// The caller consumes the delimiter. At EOF only the innermost
+/// unfinished list reports, even after a trailing separator.
+fn p_list_eof(p : Parser, close : TokTag) -> Bool {
+  if !(p_peek_kind(p) is TEof) {
+    return false
+  }
+  if p.nest_overflow_diag >= 0 || p.eof_diagnosed {
+    p.last_err_suppressed = true
+    return true
+  }
+  let prior_parse_error = p.seen_parse_errs.length() > 0 || p.lex_err_spans.length() > 0
+  if prior_parse_error && !p_eof_has_open(p, close) {
+    p.last_err_suppressed = true
+    return true
+  }
+  let expected = "`" + raw_tok_fixed_str(close) + "`"
+  p_err(
+    p,
+    p_peek_span(p),
+    "expected " + expected + ", found end of file",
+    expected,
+    "end of file",
+    "insert matching " + expected,
+  )
+  true
+}
+
+///|
 fn p_err(
   p : Parser,
   span : Span,
@@ -326,8 +431,7 @@ fn p_err(
     return
   }
   p.seen_parse_errs.set(mk, true)
-  p.last_err_suppressed = false
-  p.diagnostics.push(diag_new(span, "E_PARSE", msg, expected, found, fixit))
+  p_err_code(p, span, "E_PARSE", msg, expected, found, fixit)
 }
 
 ///|
@@ -343,6 +447,12 @@ fn p_err_code(
   if p.nest_overflow_diag >= 0 {
     p.last_err_suppressed = true
     return
+  }
+  if code == "E_PARSE" {
+    let eof = p.tokens[p.tokens.length() - 1].pos_nl
+    if span.line == raw_tok_line(eof) && span.col == raw_tok_col(eof) {
+      p.eof_diagnosed = true
+    }
   }
   p.last_err_suppressed = false
   p.diagnostics.push(diag_new(span, code, msg, expected, found, fixit))
@@ -418,13 +528,40 @@ fn p_expect_ident(p : Parser, what : String) -> String {
 }
 
 ///|
+/// A required token failed to match. Only delete an unclaimed ) or ] if
+/// the very next token satisfies the caller. Never delete a block boundary.
+fn p_stray_operand_close(p : Parser) -> Bool {
+  p.pos == p.missing_operand_pos && !(p_peek_kind(p) is TRBrace)
+}
+
+///|
+fn p_recover_required(p : Parser, expected : TokTag) -> Bool {
+  if !p_stray_operand_close(p) {
+    return false
+  }
+  let next = p_peek_kind_at(p, 1)
+  let matches = match expected {
+    TLBrace => next is TLBrace
+    TRBrace => next is TRBrace
+    TRParen => next is TRParen
+    TRBracket => next is TRBracket
+    _ => false
+  }
+  if matches {
+    p_skip(p)
+    p_skip(p)
+  }
+  matches
+}
+
+///|
 fn p_match_kind_lbrace(p : Parser) -> Bool {
   match p_peek_kind(p) {
     TLBrace => {
       p_skip(p)
       true
     }
-    _ => false
+    _ => p_recover_required(p, TLBrace)
   }
 }
 
@@ -435,7 +572,7 @@ fn p_match_kind_rbrace(p : Parser) -> Bool {
       p_skip(p)
       true
     }
-    _ => false
+    _ => p_recover_required(p, TRBrace)
   }
 }
 
@@ -479,7 +616,7 @@ fn p_match_kind_rbracket(p : Parser) -> Bool {
       p_skip(p)
       true
     }
-    _ => false
+    _ => p_recover_required(p, TRBracket)
   }
 }
 
@@ -566,7 +703,7 @@ fn p_expect_lbrace(p : Parser) -> Unit {
 
 ///|
 fn p_expect_rbrace(p : Parser) -> Unit {
-  if !p_match_kind_rbrace(p) {
+  if !p_match_kind_rbrace(p) && !p_list_eof(p, TRBrace) {
     let tok = p_peek(p)
     p_err(
       p,
@@ -596,7 +733,7 @@ fn p_expect_lparen(p : Parser) -> Unit {
 
 ///|
 fn p_expect_rparen(p : Parser) -> Unit {
-  if !p_match_kind_rparen(p) {
+  if !p_match_kind_rparen(p) && !p_recover_required(p, TRParen) && !p_list_eof(p, TRParen) {
     let tok = p_peek(p)
     p_err(
       p,
@@ -755,7 +892,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
     }
     return params
   }
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRBracket) {
     match p_peek_kind(p) {
       TRBracket => {
         p_skip(p)
@@ -765,7 +902,7 @@ fn p_parse_type_params(p : Parser) -> Array[String] {
         let name = p_expect_ident(p, "type parameter")
         params.push(name)
         if !p_match_kind_comma(p) {
-          if !p_match_kind_rbracket(p) {
+          if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
             let tok = p_peek(p)
             p_err(
               p,
@@ -802,7 +939,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
       p_skip(p)
       let elems : Array[TypeExpr] = []
       if !p_match_kind_rparen(p) {
-        while !p_is_eof(p) {
+        while !p_list_eof(p, TRParen) {
           elems.push(p_parse_type_expr(p))
           if !p_match_kind_comma(p) {
             p_expect_rparen(p)
@@ -850,7 +987,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
       }
       let args : Array[TypeExpr] = []
       if p_match_kind_lbracket(p) {
-        while !p_is_eof(p) {
+        while !p_list_eof(p, TRBracket) {
           match p_peek_kind(p) {
             TRBracket => {
               p_skip(p)
@@ -859,7 +996,7 @@ fn p_parse_type_expr_open(p : Parser) -> TypeExpr {
             _ => {
               args.push(p_parse_type_expr(p))
               if !p_match_kind_comma(p) {
-                if !p_match_kind_rbracket(p) {
+                if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
                   let t2 = p_peek(p)
                   p_err(
                     p,
@@ -1072,7 +1209,7 @@ fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> 
     let mut dflt : Option[Expr] = None
     let mut skip = false
     let mut bad = false
-    while !p_is_eof(p) {
+    while !p_list_eof(p, TRParen) {
       match p_peek_kind(p) {
         TRParen => {
           p_skip(p)
@@ -1313,9 +1450,12 @@ fn p_parse_struct_decl(
   p_expect_lbrace(p)
   let fields : Array[FieldDecl] = []
   let mut end_span = start_span
-  while !p_is_eof(p) {
+  while true {
     let before_pos = p.pos
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         end_span = p_advance_span(p)
@@ -1420,9 +1560,12 @@ fn p_parse_enum_decl(
   p_expect_lbrace(p)
   let variants : Array[VariantDecl] = []
   let mut end_span = start_span
-  while !p_is_eof(p) {
+  while true {
     let before_pos = p.pos
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         end_span = p_advance_span(p)
@@ -1434,7 +1577,7 @@ fn p_parse_enum_decl(
         let vname = p_expect_ident(p, "variant name")
         let vfields : Array[TypeExpr] = []
         if p_match_kind_lparen(p) {
-          while !p_is_eof(p) {
+          while !p_list_eof(p, TRParen) {
             let inner_before = p.pos
             match p_peek_kind(p) {
               TRParen => {
@@ -1533,7 +1676,7 @@ fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
 fn p_parse_params(p : Parser) -> Array[Param] {
   let params : Array[Param] = []
   p_expect_lparen(p)
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRParen) {
     let before_pos = p.pos
     match p_peek_kind(p) {
       TRParen => {
@@ -1765,7 +1908,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
     }
     return ParsedTypeParams::{ names: names, bounds: bounds }
   }
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRBracket) {
     match p_peek_kind(p) {
       TRBracket => {
         p_skip(p)
@@ -1795,7 +1938,7 @@ fn p_parse_fn_type_params(p : Parser) -> ParsedTypeParams {
           }
         }
         if !p_match_kind_comma(p) {
-          if !p_match_kind_rbracket(p) {
+          if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
             let tok = p_peek(p)
             p_err(
               p,
@@ -1870,7 +2013,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
   let params : Array[Param] = []
   let mut vararg_from = -1
   p_expect_lparen(p)
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRParen) {
     let before_pos = p.pos
     match p_peek_kind(p) {
       TRParen => {
@@ -2143,9 +2286,12 @@ fn p_parse_trait_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
   let name = p_expect_ident(p, "trait name")
   p_expect_lbrace(p)
   let methods : Array[TraitMethodDecl] = []
-  while !p_is_eof(p) {
+  while true {
     let before_pos = p.pos
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         p_skip(p)
@@ -2224,7 +2370,7 @@ fn p_parse_impl_decl(
   }
   let target_type_args : Array[TypeExpr] = []
   if p_match_kind_lbracket(p) {
-    while !p_is_eof(p) {
+    while !p_list_eof(p, TRBracket) {
       match p_peek_kind(p) {
         TRBracket => {
           p_skip(p)
@@ -2233,7 +2379,7 @@ fn p_parse_impl_decl(
         _ => {
           target_type_args.push(p_parse_type_expr(p))
           if !p_match_kind_comma(p) {
-            if !p_match_kind_rbracket(p) {
+            if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
               let t2 = p_peek(p)
               p_err(
                 p,
@@ -2252,9 +2398,12 @@ fn p_parse_impl_decl(
   }
   p_expect_lbrace(p)
   let methods : Array[FnDecl] = []
-  while !p_is_eof(p) {
+  while true {
     let before_pos = p.pos
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         p_skip(p)
@@ -2407,8 +2556,11 @@ fn p_parse_block_stmts(p : Parser) -> Array[Stmt] {
 fn p_parse_block_stmts_open(p : Parser) -> Array[Stmt] {
   p_expect_lbrace(p)
   let stmts : Array[Stmt] = []
-  while !p_is_eof(p) {
+  while true {
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         p_skip(p)
@@ -2439,7 +2591,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
         TLParen => {
           p_skip(p)
           let names : Array[String] = []
-          while !p_is_eof(p) {
+          while !p_list_eof(p, TRParen) {
             match p_peek_kind(p) {
               TRParen => {
                 p_skip(p)
@@ -2958,7 +3110,7 @@ fn p_parse_bin_expr_open(p : Parser, init_min_prec : Int) -> Expr {
     if is_paren {
       if p_match_kind_comma(p) {
         let elems : Array[Expr] = [lhs]
-        while !p_is_eof(p) {
+        while !p_list_eof(p, TRParen) {
           match p_peek_kind(p) {
             TRParen => {
               p_skip(p)
@@ -3096,7 +3248,7 @@ fn p_parse_unary_operand(p : Parser) -> Expr {
 fn p_parse_arg_list(p : Parser) -> Array[Expr] {
   let args : Array[Expr] = []
   p_expect_lparen(p)
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRParen) {
     let cur_kind = p_peek_kind(p)
     match cur_kind {
       TRParen => {
@@ -3221,7 +3373,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
         }
         let sp = p_advance_span(p)
         let idx = p_parse_expr(p)
-        if !p_match_kind_rbracket(p) {
+        if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
           p_err(
             p,
             p_peek_span(p),
@@ -3266,7 +3418,7 @@ fn p_parse_struct_lit_fields(p : Parser) -> StructLitParsed {
     _ => ()
   }
   let fields : Array[FieldInit] = []
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRBrace) {
     let before_pos = p.pos
     match p_peek_kind(p) {
       TRBrace => {
@@ -3512,7 +3664,7 @@ fn p_parse_pattern_open(p : Parser) -> Pattern {
     TLParen => {
       p_skip(p)
       let pats : Array[Pattern] = []
-      while !p_is_eof(p) {
+      while !p_list_eof(p, TRParen) {
         match p_peek_kind(p) {
           TRParen => {
             p_skip(p)
@@ -3586,7 +3738,7 @@ fn p_parse_pattern_args(p : Parser) -> Array[Pattern] {
   if !p_match_kind_lparen(p) {
     return sub
   }
-  while !p_is_eof(p) {
+  while !p_list_eof(p, TRParen) {
     match p_peek_kind(p) {
       TRParen => {
         p_skip(p)
@@ -3610,8 +3762,11 @@ fn p_parse_match_expr(p : Parser) -> Expr {
   let scrut = p_parse_expr(p)
   p_expect_lbrace(p)
   let arms : Array[MatchArm] = []
-  while !p_is_eof(p) {
+  while true {
     p_skip_semis(p)
+    if p_list_eof(p, TRBrace) {
+      break
+    }
     match p_peek_kind(p) {
       TRBrace => {
         p_skip(p)
@@ -3750,8 +3905,11 @@ fn p_parse_jsx_children(p : Parser) -> Array[Stmt] {
       }
       TLBrace => {
         p_skip(p)
-        while !p_is_eof(p) {
+        while true {
           p_skip_semis(p)
+          if p_list_eof(p, TRBrace) {
+            break
+          }
           match p_peek_kind(p) {
             TRBrace => {
               p_skip(p)
@@ -4196,6 +4354,12 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       }
       while !p_is_eof(p) {
         parts.push(p_parse_expr(p))
+        if p_stray_operand_close(p) {
+          match p_peek_kind_at(p, 1) {
+            TInterpMid | TInterpEnd => p_skip(p)
+            _ => ()
+          }
+        }
         match p_peek_kind(p) {
           TInterpMid => {
             let mid = p_peek_val(p)
@@ -4315,7 +4479,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
       let first = p_parse_expr(p)
       if p_match_kind_comma(p) {
         let elems : Array[Expr] = [first]
-        while !p_is_eof(p) {
+        while !p_list_eof(p, TRParen) {
           match p_peek_kind(p) {
             TRParen => {
               p_skip(p)
@@ -4339,7 +4503,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     TLBracket => {
       let sp = p_advance_span(p)
       let elems : Array[Expr] = []
-      while !p_is_eof(p) {
+      while !p_list_eof(p, TRBracket) {
         match p_peek_kind(p) {
           TRBracket => {
             p_skip(p)
@@ -4348,7 +4512,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
           _ => {
             elems.push(p_parse_expr(p))
             if !p_match_kind_comma(p) {
-              if !p_match_kind_rbracket(p) {
+              if !p_match_kind_rbracket(p) && !p_list_eof(p, TRBracket) {
                 p_err(
                   p,
                   p_peek_span(p),
@@ -4559,8 +4723,10 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         raw,
         "provide a valid expression",
       )
-      if !p_is_eof(p) {
-        p_skip(p)
+      match p_peek_kind(p) {
+        TEof => ()
+        TRBrace | TRParen | TRBracket => p.missing_operand_pos = p.pos
+        _ => p_skip(p)
       }
       EUnit(sp)
     }
@@ -4950,7 +5116,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             let mut wi_empty_reported = false
             let mut expect_arg = true
             let mut pdepth = 1
-            while !p_is_eof(p) && pdepth > 0 {
+            while pdepth > 0 && !p_list_eof(p, TRParen) {
               let before = p.pos
               match p_peek_kind(p) {
                 TLParen => {
@@ -5031,7 +5197,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
                 "`#wasm_import(...)`",
                 "pass 1 or 2 non-empty string literal arguments: `#wasm_import(\"mod\", \"name\")`",
               )
-            } else if !wi_bad && !is_inner && !has_wasm_import {
+            } else if pdepth == 0 && !wi_bad && !is_inner && !has_wasm_import {
               has_wasm_import = true
               wasm_import_span = hash_sp
               wasm_import_mod = wi_args[0]
@@ -5143,6 +5309,9 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               p_skip(p)
             }
           }
+          if pdepth > 0 && !attr_bad && attr_name == "derive" {
+            let _ = p_list_eof(p, TRParen)
+          }
         } else if attr_bad {
           ()
         } else if attr_name == "derive" {
@@ -5196,8 +5365,14 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               },
             )
           }
-          while !p_is_eof(p) {
+          while true {
             match p_peek_kind(p) {
+              TEof => {
+                if is_known_attr && !attr_bad {
+                  let _ = p_list_eof(p, TRBracket)
+                }
+                break
+              }
               TRBracket => {
                 p_skip(p)
                 break
@@ -5892,6 +6067,10 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
         }
       }
       _ => {
+        if p.pos == p.missing_operand_pos {
+          p_skip(p)
+          continue
+        }
         let tok = p_peek(p)
         p_err(
           p,
