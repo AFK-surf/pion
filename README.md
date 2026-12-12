@@ -222,7 +222,7 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 | Command | Purpose |
 |---|---|
 | `pionc check [--fix] [--json]` | Type, exhaustiveness, `Result`, `Send`, `World`, `#no_io`, and `#verify` checks with machine-applicable `edits` |
-| `pionc lint [--fix] [--json]` | 14 mandatory anti-footgun lint rules (`L_*`, no suppression; [`docs/diagnostics.md`](docs/diagnostics.md)) |
+| `pionc lint [--fix] [--json]` | 16 mandatory anti-footgun lint rules (`L_*`, no suppression; [`docs/diagnostics.md`](docs/diagnostics.md)) |
 | `pionc build [--release] [--target <t>]` | Build native binaries, `.o`, `.a`, `.dylib`/`.so`/`.dll`, `.wasm`, or zero-JS-glue `--wasm-plugin` / `--emit-web-rt` |
 | `pionc run [--release] [-e <code> \| - \| path]` | Build and run a package, workspace member, file, or AOT script (`-e`, stdin `-`, shebang) |
 | `pionc test [--release] [--json] [--filter <s>]` | Parallel CAS-cached workspace/package test runner (`--no-deps`, `--only-pkg`, `--isolate`) |
