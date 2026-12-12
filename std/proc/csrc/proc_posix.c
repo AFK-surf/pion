@@ -1813,6 +1813,10 @@ int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t er
     return 0;
 }
 
+static int pid_exists(pid_t pid) {
+    return kill(pid, 0) == 0 || errno == EPERM;
+}
+
 /* 1 when `pid` is a zombie (exited, not reaped by its parent yet). */
 static int is_zombie(pid_t pid) {
 #if defined(__linux__)
@@ -1851,8 +1855,10 @@ int32_t pion_proc_pid_alive(int32_t pid) {
     if (exited_peek((pid_t)pid, &si) == 0 && si.si_pid == (pid_t)pid) {
         return 0;
     }
-    if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
-    return is_zombie((pid_t)pid) ? 0 : 1;
+    /* Check existence last: a zombie can pass kill(pid, 0) and then be
+     * reaped before we read its state, making it look alive. */
+    if (is_zombie((pid_t)pid)) return 0;
+    return pid_exists((pid_t)pid);
 }
 
 /* Kernel exit notification for `pid` (not necessarily our child): Linux
@@ -2349,12 +2355,6 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int
  * kernel's " (deleted)" suffix); macOS proc_pidpath. NotFound for a missing
  * process and for one without an executable (a kernel thread, a zombie),
  * PermissionDenied when it is not ours to inspect; iOS: Unsupported. */
-#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
-static int pid_exists(pid_t pid) {
-    return kill(pid, 0) == 0 || errno == EPERM;
-}
-#endif
-
 char *pion_proc_pid_exe(int32_t pid, char *err_buf, int32_t err_cap) {
     if (pid <= 0) {
         set_err(err_buf, err_cap, BADARG, "pid must be > 0");

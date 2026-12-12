@@ -15,8 +15,8 @@
  * through signal_kid(), which refuses a PID <= 0 and any PID that is not a
  * child this test created and has not reaped yet. Every call that may reap
  * (waitpid here, reap_now in the library: try_reap) takes the PID off the
- * list as soon as it did; the library's other checks (pid_alive,
- * exited_noreap, pion_proc_test_unreaped) only look (WNOWAIT). signal_kid()
+ * list as soon as it did. The library's exit checks only look (WNOWAIT).
+ * On Linux the test can reap after a probe in step 3. signal_kid()
  * still asks the kernel first: a PID that is no longer a child of ours
  * (ECHILD) is taken off the list and gets no signal, and neither does one
  * the kernel did not confirm (any other error). A failed fork() or a
@@ -24,11 +24,25 @@
  * children not reaped yet are killed by their own PIDs and reaped). alarm(30) bounds every wait: a broken run is
  * killed by SIGALRM and fails; its children are left stopped in groups of
  * their own, which the system ends once those groups are orphaned. */
-/* No header before proc_posix.c: its feature macros (_GNU_SOURCE, ...) must
- * come first. */
+#ifdef __linux__
+/* Match proc_posix.c's feature macros and get the real declarations first. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <signal.h>
+#include <sys/wait.h>
+static int observer_waitid(idtype_t type, id_t id, siginfo_t *si, int options);
+static int observer_kill(pid_t pid, int sig);
+#define waitid observer_waitid
+#define kill observer_kill
+#endif
 static void stop_seen(int pid);
 #define PION_PROC_TEST_STOP_SEEN(pid) stop_seen((int)(pid))
 #include "../csrc/proc_posix.c"
+#ifdef __linux__
+#undef waitid
+#undef kill
+#endif
 
 /* The children this test created (each a positive PID), for signal_kid() and die(). */
 static pid_t g_kids[4];
@@ -130,6 +144,31 @@ static void require(int ok, const char *what) {
     if (!ok) die(what);
     printf("ok   %s\n", what);
 }
+
+#ifdef __linux__
+/* For one pid_alive call, give it a non-parent's view of our zombie.
+ * If it probes existence first, reap before it can read /proc. */
+static pid_t g_zombie, g_probe_reaped;
+static int g_observed;
+
+static int observer_waitid(idtype_t type, id_t id, siginfo_t *si, int options) {
+    if (g_zombie > 0 && type == P_PID && id == (id_t)g_zombie &&
+        options == (WEXITED | WNOHANG | WNOWAIT) && is_our_kid(g_zombie)) {
+        g_observed = 1;
+        errno = ECHILD;
+        return -1;
+    }
+    return waitid(type, id, si, options);
+}
+
+static int observer_kill(pid_t pid, int sig) {
+    if (g_zombie <= 0 || pid != g_zombie) return kill(pid, sig);
+    if (sig != 0 || signal_kid(pid, 0) != 0) die("3: zombie existence probe");
+    int st;
+    g_probe_reaped = reap(pid, &st);
+    return 0; /* the probe succeeded while the zombie still existed */
+}
+#endif
 
 /* A child in a process group of its own that stops itself `stops` times,
  * then exits with `code`; the test ends if fork() fails. */
@@ -257,7 +296,17 @@ int main(void) {
     } while (zw != 0 && errno == EINTR);
     require(zw == 0 && zi.si_pid == z, "3: the other exited");
     check(pion_proc_test_unreaped() == 1, "3: an unreaped exited child is found (P_ALL)");
-    require(reap(z, &st) == z, "3: the exited child reaped");
+    pid_t reaped = 0;
+#ifdef __linux__
+    g_zombie = z;
+    int alive = pion_proc_pid_alive(z);
+    g_zombie = 0;
+    check(g_observed, "3: pid_alive saw ECHILD for the zombie");
+    check(!alive, "3: a zombie reaped after an existence probe is not alive");
+    reaped = g_probe_reaped;
+#endif
+    if (!reaped) reaped = reap(z, &st);
+    require(reaped == z, "3: the exited child reaped");
     check(pion_proc_test_unreaped() == 0, "3: with only a stopped child left, none is unreaped");
     check(take_stop_report(s), "3: the stopped child's report is still there");
     require(signal_kid(s, SIGKILL) == 0 && reap(s, &st) == s, "3: the stopped child killed and reaped");

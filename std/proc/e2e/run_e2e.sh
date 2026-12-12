@@ -79,12 +79,13 @@ APP_START=$(date +%s)
 APP="$TMP_DIR/proc_app_e2e.exe"
 "$PIONC" build -o "$APP" "$ROOT_DIR/std/proc/e2e/app"
 mkdir -p "$TMP_DIR/app"
-APP_OUT=$("$APP" drive "$TMP_DIR/app" </dev/null 2>"$TMP_DIR/app_stderr.txt" | tr -d '\r') || {
+"$APP" drive "$TMP_DIR/app" </dev/null >"$TMP_DIR/app_stdout.txt" 2>"$TMP_DIR/app_stderr.txt" || {
+  rc=$?
   echo "FAIL: std/proc app e2e driver exited non-zero" >&2
-  printf '%s\n' "$APP_OUT" >&2
-  cat "$TMP_DIR/app_stderr.txt" >&2
-  exit 1
+  cat "$TMP_DIR/app_stdout.txt" "$TMP_DIR/app_stderr.txt" >&2
+  exit "$rc"
 }
+APP_OUT=$(tr -d '\r' <"$TMP_DIR/app_stdout.txt")
 if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; then
   echo "FAIL: std/proc app e2e output mismatch (stdout / stderr must hold only the ok line)" >&2
   printf 'stdout:\n%s\nstderr:\n' "$APP_OUT" >&2
@@ -345,6 +346,19 @@ REL_OUT=$("$TMP_DIR/proc_e2e_rel")
 echo "std/proc native release -> $REL_OUT"
 echo "$REL_OUT" | grep -q "^std_proc_e2e ok "
 
+# Reopening /dev/stderr can truncate the parallel runner's log. Write to
+# the inherited descriptor and check the test's status before taking its last line.
+run_last_line() {
+  out="$1.stdout"
+  rc=0
+  "$@" >"$out" || rc=$?
+  log_rc=0
+  cat "$out" >&2 || log_rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  [ "$log_rc" -eq 0 ] || return "$log_rc"
+  tail -n 1 "$out"
+}
+
 echo "=== std/proc E2E: a stopped child's stop report (C, csrc/proc_posix.c) ==="
 # Darwin's waitid() reports a stopped child even when only WEXITED is asked
 # for. std/proc's exit checks neither take that report for an exit nor
@@ -353,7 +367,7 @@ echo "=== std/proc E2E: a stopped child's stop report (C, csrc/proc_posix.c) ===
 # The test includes proc_posix.c for its static functions; alarm(30) inside
 # ends a broken run.
 "$CC_BIN" -pthread -I"$ROOT_DIR/std/ioerr/csrc" "$ROOT_DIR/std/proc/e2e/stop_report.c" -o "$TMP_DIR/stop_report"
-SR_OUT=$("$TMP_DIR/stop_report" | tee /dev/stderr | tail -1)
+SR_OUT=$(run_last_line "$TMP_DIR/stop_report")
 [ "$SR_OUT" = "std/proc stop report ok" ]
 echo "[PASS] std/proc stop report (exit checks leave a stopped child's report; the blocking wait waits past it)"
 echo "=== std/proc E2E: job control (process groups on a terminal, stopped children) ==="
@@ -603,7 +617,7 @@ pub fn main(w : World) -> Int {
 EOF
 "$PIONC" build -o "$TMP_DIR/proc_jobctl" "$JC_DIR"
 mkdir -p "$TMP_DIR/jobctl_run"
-JC_OUT=$("$TMP_DIR/proc_jobctl" "$TMP_DIR/jobctl_run" | tee /dev/stderr | tail -1)
+JC_OUT=$(run_last_line "$TMP_DIR/proc_jobctl" "$TMP_DIR/jobctl_run")
 echo "std/proc job control -> $JC_OUT"
 [ "$JC_OUT" = "std_proc_jobctl ok" ]
 echo "[PASS] std/proc job control (the parent's group reads the terminal; a group of its own stops on SIGTTIN and ends once orphaned; a stopped kill_group_on_reap child stays alive and runs on after SIGCONT)"
