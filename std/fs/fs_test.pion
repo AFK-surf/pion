@@ -394,6 +394,35 @@ test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
   must(remove_all_impl(root), "cleanup")
 }
 
+test "line reader splits CRLF across refills and ignores stale bytes past the last read" {
+  let root = tmp_root("line-refill")
+  let path = join(root, "lines")
+  // A leading LF makes the long line start at a nonzero offset. Its CR is
+  // the last byte of the chunk, so the LF arrives after compaction/growth.
+  let long = Bytes::new(CHUNK - 2).to_string()
+  put_file(path, "\n" + long + "\r\n\nlast\r")
+  let f = must(open_raw(path, O_READ, MODE_FILE), "open")
+  let r = line_reader(f, long.length())
+  for expected in ["", long, "", "last"] {
+    match must(read_line_impl(r), "split CRLF") {
+      Text(s) => check(s == expected, "line bytes")
+      Eof => check(false, "early eof")
+    }
+  }
+  match must(read_line_impl(r), "eof") {
+    Eof => ()
+    Text(_) => check(false, "stale newline")
+  }
+  must(close_impl(f), "close")
+  put_file(path, long + "abc")
+  let g = must(open_raw(path, O_READ, MODE_FILE), "open")
+  let over = line_reader(g, CHUNK)
+  let _ = must_kind(read_line_impl(over), ioerr::ErrorKind::InvalidData, "unterminated overflow")
+  let _ = must_kind(read_line_impl(over), ioerr::ErrorKind::InvalidData, "sticky after eof")
+  must(close_impl(g), "close")
+  must(remove_all_impl(root), "cleanup")
+}
+
 test "stat and lstat return structured metadata" {
   let root = tmp_root("stat")
   let p = join(root, "f.txt")
