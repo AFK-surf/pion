@@ -127,7 +127,7 @@ assert dt < 2000.0, f"Wasm32 Node 16,384-key HashDoS too slow: {dt:.1f} ms (expe
 PYEOF
 
 # Wasm32 Web runtime parity check (pion_wasm_rt_web.mjs)
-node - "$WASM_WEB_RT" "$TMP_DIR/hashdos.wasm" <<'EOF'
+node --input-type=module - "$WASM_WEB_RT" "$TMP_DIR/hashdos.wasm" <<'EOF'
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const [webRtPath, wasmPath] = process.argv.slice(2);
@@ -167,7 +167,7 @@ echo "p71c Bytes::new(-1) wasm32-node rc=$NEG_WASM_RC -> $NEG_WASM_ERR"
 test "$NEG_WASM_RC" -ne 0
 echo "$NEG_WASM_ERR" | grep -q "negative bytes length"
 
-node - "$WASM_WEB_RT" "$TMP_DIR/neg_bytes.wasm" <<'EOF'
+node --input-type=module - "$WASM_WEB_RT" "$TMP_DIR/neg_bytes.wasm" <<'EOF'
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const [webRtPath, wasmPath] = process.argv.slice(2);

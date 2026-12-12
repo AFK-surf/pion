@@ -6374,11 +6374,13 @@ const bytes = fs.readFileSync(wasmPath);
 //    traps immediately without polling performance.now() or Date.now().
 const origSAB = globalThis.SharedArrayBuffer;
 const origWait = Atomics.wait;
-const origPerfNow = performance.now.bind(performance);
+const origPerfNow = performance.now;
+const origPerfDesc = Object.getOwnPropertyDescriptor(performance, "now");
 const origDateNow = Date.now;
 for (const mode of ["no-sab", "main-thread-throw"]) {
   const errs = [];
   let caught = null;
+  let perfInstalled = false;
   let perfCalls = 0;
   let dateCalls = 0;
   try {
@@ -6391,16 +6393,30 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
     const rt = createPionRuntime({ print: () => {}, println: () => {}, eprintln: (s) => errs.push(s) });
     const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
     rt.bindExports(instance.exports);
-    performance.now = () => { perfCalls++; return origPerfNow(); };
-    Date.now = () => { dateCalls++; return origDateNow(); };
-    instance.exports.main(0, 0n);
-  } catch (e) {
-    caught = e;
+    // Node can inherit a read-only now(). Shadow it only on this instance.
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value() { perfCalls++; return origPerfNow.call(this); },
+    });
+    perfInstalled = true;
+    Date.now = function () { dateCalls++; return origDateNow.call(this); };
+    try {
+      instance.exports.main(0, 0n);
+    } catch (e) {
+      caught = e;
+    }
   } finally {
-    performance.now = origPerfNow;
-    Date.now = origDateNow;
+    if (perfInstalled) {
+      if (origPerfDesc) Object.defineProperty(performance, "now", origPerfDesc);
+      else delete performance.now;
+    }
+    if (Date.now !== origDateNow) Date.now = origDateNow;
     globalThis.SharedArrayBuffer = origSAB;
     Atomics.wait = origWait;
+  }
+  if (performance.now !== origPerfNow || Date.now !== origDateNow ||
+      Object.hasOwn(performance, "now") !== !!origPerfDesc) {
+    throw new Error("FAIL (" + rtLabel + "/" + mode + "): clock methods not restored");
   }
   if (!caught || !String(caught.message || caught).includes("Atomics.wait")) {
     console.error("FAIL (" + rtLabel + "/" + mode + "): expected Atomics.wait panic, got:", caught);
@@ -6408,7 +6424,7 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
   }
   // Only the single clock_monotonic_us() call before recv_timeout(80L) may touch
   // performance.now(); a busy-wait loop would poll thousands of times.
-  if (perfCalls > 4 || dateCalls > 0) {
+  if (perfCalls < 1 || perfCalls > 4 || dateCalls !== 0) {
     console.error("FAIL (" + rtLabel + "/" + mode + "): unexpected clock polling (perfCalls=" + perfCalls + ", dateCalls=" + dateCalls + ")");
     process.exit(1);
   }
