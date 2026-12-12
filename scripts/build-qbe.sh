@@ -13,6 +13,10 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
     *Darwin*)
+        if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+          MACOSX_DEPLOYMENT_TARGET=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$ARCH")
+          export MACOSX_DEPLOYMENT_TARGET
+        fi
         case "$ARCH" in
             *arm64*) DEFTGT="T_arm64_apple" ;;
             *)       DEFTGT="T_amd64_apple" ;;

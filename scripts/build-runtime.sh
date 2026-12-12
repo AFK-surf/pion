@@ -224,39 +224,7 @@ case "$UNAME_S:$UNAME_M" in
     # runtime functions (pion_map_set, pion_rc_mask, pion_str_split, ...) by
     # ~0.4 KB without hot-path gains; default stack protection stays on.
     RT_FLAGS="-std=c11 -Os -fno-asynchronous-unwind-tables"
-    _mac_host="$(sw_vers -productVersion 2>/dev/null || true)"
-    _mac_ver="$(_PION_HOST_VER="$_mac_host" _PION_ARCH="$UNAME_M" awk '
-      BEGIN {
-        s = ENVIRON["MACOSX_DEPLOYMENT_TARGET"]
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-        if (length(s) > 0) {
-          keep_patch = 1
-        } else {
-          s = ENVIRON["_PION_HOST_VER"]
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-          keep_patch = 0
-        }
-        arch = ENVIRON["_PION_ARCH"]
-        if (s !~ /^[0-9]+(\.[0-9]+(\.[0-9]+)?)?/) {
-          print "15.0"
-          exit
-        }
-        match(s, /^[0-9]+(\.[0-9]+(\.[0-9]+)?)?/)
-        s = substr(s, RSTART, RLENGTH)
-        n = split(s, a, ".")
-        maj = a[1] + 0
-        min = (n >= 2 ? a[2] + 0 : 0)
-        pat = (keep_patch && n >= 3 ? a[3] + 0 : 0)
-        if ((arch == "arm64" || arch == "aarch64") && maj < 11) {
-          print "11.0"
-          exit
-        }
-        if (pat > 0) printf "%d.%d.%d\n", maj, min, pat
-        else printf "%d.%d\n", maj, min
-        exit
-      }
-    ')"
-    [ -n "$_mac_ver" ] || _mac_ver="15.0"
+    _mac_ver=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$UNAME_M")
     # Normalize MACOSX_DEPLOYMENT_TARGET in the child environment too so raw
     # whitespace/newlines in the caller env never break clang flag probes.
     MACOSX_DEPLOYMENT_TARGET="$_mac_ver"

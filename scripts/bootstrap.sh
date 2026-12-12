@@ -133,8 +133,7 @@ else
   if [ "$UNAME_S" = "Darwin" ]; then
     # Align Stage 0 QBE Mach-O & link deployment version with libpionrt_cli.a so
     # Apple ld never warns about minos mismatch on minor OS updates (e.g. 15.8 vs 15.0).
-    DARWIN_VER="$(CC="$CC_BIN" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags | awk '{for (i=1; i<=NF; i++) if ($i ~ /^-mmacosx-version-min=/) { sub(/^-mmacosx-version-min=/, "", $i); print $i; exit }}')"
-    [ -n "$DARWIN_VER" ] || DARWIN_VER="15.0"
+    DARWIN_VER=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$UNAME_M")
   fi
   if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "x86_64" ]; then
     "$PION_QBE" -t amd64_apple -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
