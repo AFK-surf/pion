@@ -1,5 +1,5 @@
 #!/bin/sh
-# Track 48 Phase 1 E2E suite:
+# Track 48 E2E suite:
 # `reach-v1` sidecars, `--write-reach`, `--affected-from`, `--explain`,
 # `--allow-unverified-baseline`, overwrite protection, `env_fp` fail-closed
 # negatives, opaque native C callback/export-data roots, 0-selected link skip,
@@ -87,8 +87,8 @@ fi
 if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --filter "app" "$WS" >/dev/null 2>&1; then
   echo "FAIL: --write-reach + --filter must fail" >&2; exit 1
 fi
-if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$TMP_DIR/w.json" --affected-from "$TMP_DIR/a.json" "$WS" >/dev/null 2>&1; then
-  echo "FAIL: --write-reach + --affected-from must fail" >&2; exit 1
+if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --allow-unverified-baseline --write-reach "$TMP_DIR/w.json" "$WS" >/dev/null 2>&1; then
+  echo "FAIL: --allow-unverified-baseline without --affected-from must fail" >&2; exit 1
 fi
 if PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --explain "$WS" >/dev/null 2>&1; then
   echo "FAIL: --explain without --affected-from must fail" >&2; exit 1
@@ -149,6 +149,126 @@ rm -f "$WS/app_pkg/fail_tmp_test.pion"
 
 # Normal replacement of existing snapshot succeeds.
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$SNAP" "$WS" >/dev/null
+
+echo "=== Rolling reach snapshots: single package and workspace ==="
+python3 -I - "$PIONC" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+
+def run(*args, base="snap.json", out="snap.json", fail=False):
+    cmd = [pionc, "test", "--json", "--affected-from", base, "--write-reach", out, *args, root]
+    p = subprocess.run(cmd, cwd=work, env=dict(os.environ, PION_CACHE_DIR=str(cache)),
+                       capture_output=True, text=True)
+    assert p.returncode == int(fail), (cmd, p.returncode, p.stdout, p.stderr)
+    result = json.loads(p.stdout)
+    if not fail:
+        assert result["ok"] and result["selection"]["baseline"] == base, result
+    return result
+
+def package(name, text):
+    path = root / name if workspace else root
+    path.mkdir(parents=True)
+    (path / "pion.toml").write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    src = path / "lib.pion"
+    src.write_text(text)
+    return src
+
+for workspace in (False, True):
+    work = tmp / ("multi" if workspace else "single")
+    root, cache, snap = work / "root", work / "cas", work / "snap.json"
+    original = '''pub fn add(x : Int) -> Int { x + 1 }
+test "first" { if add(1) != 2 { panic("bad") } }
+test "second" { if add(2) != 3 { panic("bad") } }
+test "stable" { if 1 != 1 { panic("bad") } }
+'''
+    src = package("alpha", original)
+    sizes = {"alpha": 3}
+    if workspace:
+        (root / "pion.toml").write_text('[workspace]\nmembers = ["alpha", "beta", "empty_pkg"]\n')
+        package("beta", 'test "beta" { if 2 != 2 { panic("bad") } }\n')
+        package("empty_pkg", 'pub fn id(x : Int) -> Int { x }\n')
+        sizes.update(beta=1, empty_pkg=0)
+    cold = run()
+    assert cold["passed"] == sum(sizes.values()), cold
+    assert all(p["fallback_reason"] == "baseline_missing" for p in cold["selection"]["packages"]), cold
+    first = json.loads(snap.read_bytes())
+    assert first["verified"] and {p["package"]: len(p["tests"]) for p in first["packages"]} == sizes, first
+
+    src.write_text(original.replace("x + 1", "x + 2 - 1"))
+    warm = run("--explain")
+    assert warm["passed"] == 2 and [w["name"] for w in warm["selection"]["why"]] == ["first", "second"], warm
+    current = json.loads(snap.read_bytes())
+    assert current["verified"] and current != first, current
+    for f in (cache / "testbin").iterdir():
+        if f.is_file() and f.suffix not in (".o", ".reach"):
+            f.unlink()
+    assert run()["total"] == 0
+    assert not any(f.is_file() and f.suffix not in (".o", ".reach") for f in (cache / "testbin").iterdir())
+    assert json.loads(snap.read_bytes()) == current
+
+    # Both spellings must keep using the same updated file, including through a link.
+    alias = work / "alias.json"
+    alias.symlink_to("snap.json")
+    src.write_text(original)
+    assert run(base="./snap.json", out="alias.json")["passed"] == 2
+    assert alias.is_symlink() and json.loads(snap.read_bytes()) == first
+    assert run(base="alias.json", out="alias.json")["total"] == 0 and alias.is_symlink()
+
+    saved = snap.read_bytes()
+    src.write_text(original.replace("x + 1", "x + 9"))
+    assert run(fail=True)["failed"] == 2 and snap.read_bytes() == saved
+    src.write_text("pub fn broken(")
+    run(fail=True)
+    assert snap.read_bytes() == saved
+    src.write_text(original)
+
+    nr = run("--no-run", out="unverified.json")
+    assert len(nr["binaries"]) == 1 + int(workspace) and all(b["selected"] == [] for b in nr["binaries"]), nr
+    unv = work / "unverified.json"
+    assert json.loads(unv.read_bytes()) == dict(first, verified=False)
+    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["total"] == 0
+    assert not json.loads(unv.read_bytes())["verified"]
+    src.write_text(original.replace("x + 1", "x + 2 - 1"))
+    assert run("--allow-unverified-baseline", base=unv.name, out=unv.name)["passed"] == 2
+    assert not json.loads(unv.read_bytes())["verified"]
+    assert run(base=unv.name, out=unv.name)["passed"] == sum(sizes.values())
+    assert json.loads(unv.read_bytes()) == current
+    src.write_text(original)
+
+    if workspace:
+        stale = json.loads(saved)
+        next(p for p in stale["packages"] if p["package"] == "beta")["env_fp"] = "0" * 64
+        snap.write_text(json.dumps(stale))
+        mixed = run()
+        by_pkg = {p["package"]: p for p in mixed["selection"]["packages"]}
+        assert by_pkg["beta"]["fallback_reason"] == "env_changed" and by_pkg["alpha"]["skipped"] == 3, mixed
+        assert mixed["passed"] == 1 and json.loads(snap.read_bytes()) == first
+
+    for path in (root, root / "pion.toml", src, cache / "bad.json"):
+        assert "--write-reach" in run(out=path, fail=True)["error"]
+    assert "--output" in run("--no-run", "-o", "snap.json", fail=True)["error"]
+    assert "--filter" in run("--filter", "first", fail=True)["error"]
+    assert snap.read_bytes() == saved
+
+    dup = json.loads(saved)
+    tests = next(p for p in dup["packages"] if p["package"] == "alpha")["tests"]
+    tests.append(tests[0])
+    snap.write_text(json.dumps(dup))
+    # Duplicate names in the old snapshot force a full run of that package.
+    # A clean current package can repair it, even in place.
+    repaired = run()
+    alpha = next(p for p in repaired["selection"]["packages"] if p["package"] == "alpha")
+    assert alpha["fallback_reason"] == "dup_test_name" and alpha["selected"] == 3, repaired
+    assert repaired["passed"] == 3 and snap.read_bytes() == saved
+    assert run()["total"] == 0
+
+    # Duplicate names in the current sources make the replacement ambiguous.
+    src.write_text(original.replace('test "second"', 'test "first"'))
+    assert "dup_test_name" in run(fail=True)["error"]
+    assert snap.read_bytes() == saved
+PY
 
 echo "=== [3/6] 0-selected link skip, selective diff, --explain, --no-run, --filter & -p ==="
 # Unchanged -> 0 selected, verify no test binary linked in fresh testbin/!

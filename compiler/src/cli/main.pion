@@ -41972,20 +41972,33 @@ fn drv_run_tests_cmd(
     let mut selection_json = ""
     let write_snap_pkgs : Array[ReachSnapPkg] = []
     let mut write_reach_err = ""
+    let mut write_path = reach_opts.write_path
+    let mut base_verified = false
+    let mut skipped = 0
     if want_reach {
       if ordered_reach_infos.length() > 1 {
         drv_reach_disambiguate_stable_ids(ordered_reach_infos)
       }
       let reach_hash_memo : Map[String, String] = Map([])
       let reach_unit_cache : Map[String, Result[ReachUnit, String]] = Map::new()
-      if reach_opts.affected_from.length() > 0 {
-        let mut base_err = ""
-        let mut base_verified = false
-        let mut base_pkg_map : Map[String, ReachSnapPkg] = Map::new()
-        if !drv_is_nonempty_regular_file(world, reach_opts.affected_from) {
+      let selecting = reach_opts.affected_from.length() > 0
+      let writing = reach_opts.write_path.length() > 0
+      let mut base_err = ""
+      let mut base_pkg_map : Map[String, ReachSnapPkg] = Map::new()
+      if selecting {
+        let base_path = drv_reach_baseline_path(world, reach_opts)
+        if writing && drv_lstat_kind(write_path) == 3 {
+          // In-place refresh through a symlink must replace the snapshot,
+          // not the link. The final overlap check covers this pinned target.
+          match drv_canon_out_path(world, write_path) {
+            Ok(dst) => if drv_canon_path_eq(dst, base_path) { write_path = dst }
+            Err(_) => ()
+          }
+        }
+        if !drv_is_nonempty_regular_file(world, base_path) {
           base_err = "baseline_missing"
         } else {
-          match fs_read(world, reach_opts.affected_from) {
+          match fs_read(world, base_path) {
             Err(_) => base_err = "baseline_missing"
             Ok(btxt) =>
               match reach_decode_snap_json(btxt) {
@@ -41997,38 +42010,42 @@ fn drv_run_tests_cmd(
               }
           }
         }
-        let diff_results : Array[ReachDiffPkgResult] = []
-        let mut ri = 0
-        while ri < ordered_reach_infos.length() {
-          let info = ordered_reach_infos[ri]
-          let (env_fp, env_err) = drv_reach_finalize_env_fp(
-            info.env_fp_base,
-            info.link_input_incomplete,
-            test_bins,
-            reach_hash_memo,
-          )
-          // Early-exit before reading `.reach` / building Tarjan SCC whenever
-          // fallback or empty candidate set is already guaranteed.
-          let skip_eval = !info.has_tests ||
-            info.candidate_indices.length() == 0 ||
-            base_err.length() > 0 ||
-            (!base_verified && !reach_opts.allow_unverified) ||
-            env_err.length() > 0 ||
-            env_fp.length() == 0 ||
-            (match base_pkg_map.get(info.stable_id) {
-              Some(bp) => bp.has_dup_test_name || bp.env_fp != env_fp
-              None => true
-            })
-          let cur_fps_res = if skip_eval {
-            Ok(ReachPkgFingerprints::{
-              test_names: [],
-              test_fps: [],
-              init_order_fp: "",
-              opaque_exports_fp: "",
-            })
-          } else {
-            drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
-          }
+      }
+      let diff_results : Array[ReachDiffPkgResult] = []
+      let mut ri = 0
+      while ri < ordered_reach_infos.length() {
+        let info = ordered_reach_infos[ri]
+        let (env_fp, env_err) = drv_reach_finalize_env_fp(
+          info.env_fp_base,
+          info.link_input_incomplete,
+          test_bins,
+          reach_hash_memo,
+        )
+        // Selection alone can bypass the sidecars and SCCs on fallback.
+        // A writer needs the complete current package even on a cold start.
+        let skip_eval = !writing && (
+          !info.has_tests ||
+          info.candidate_indices.length() == 0 ||
+          base_err.length() > 0 ||
+          (!base_verified && !reach_opts.allow_unverified) ||
+          env_err.length() > 0 ||
+          env_fp.length() == 0 ||
+          (match base_pkg_map.get(info.stable_id) {
+            Some(bp) => bp.has_dup_test_name || bp.env_fp != env_fp
+            None => true
+          })
+        )
+        let cur_fps_res = if skip_eval {
+          Ok(ReachPkgFingerprints::{
+            test_names: [],
+            test_fps: [],
+            init_order_fp: "",
+            opaque_exports_fp: "",
+          })
+        } else {
+          drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache)
+        }
+        if selecting {
           let d = reach_diff_package(
             info.pkg_name,
             info.stable_id,
@@ -42042,6 +42059,7 @@ fn drv_run_tests_cmd(
             reach_opts.allow_unverified,
             base_pkg_map,
           )
+          skipped = skipped + d.skipped
           diff_results.push(d)
           match ordered_job_slots[ri] {
             Some(job) =>
@@ -42055,56 +42073,47 @@ fn drv_run_tests_cmd(
               }
             None => ()
           }
-          ri = ri + 1
+        } else {
+          match ordered_job_slots[ri] {
+            Some(job) => ordered_native_jobs.push(job)
+            None => ()
+          }
         }
+        if writing && write_reach_err.length() == 0 {
+          // Only current inputs can invalidate the replacement snapshot.
+          let result : Result[ReachPkgFingerprints, String] = if env_err.length() > 0 {
+            Err(env_err)
+          } else {
+            cur_fps_res
+          }
+          match result {
+            Err(re) =>
+              write_reach_err = "cannot write reach snapshot for package `" + info.pkg_name + "`: " + re
+            Ok(fps) => {
+              let stests : Array[ReachSnapTest] = Array::with_capacity(fps.test_names.length())
+              let mut ti2 = 0
+              while ti2 < fps.test_names.length() {
+                stests.push(ReachSnapTest::{ name: fps.test_names[ti2], fp: fps.test_fps[ti2] })
+                ti2 = ti2 + 1
+              }
+              write_snap_pkgs.push(ReachSnapPkg::{
+                pkg: info.pkg_name,
+                stable_id: info.stable_id,
+                env_fp: env_fp,
+                tests: stests,
+                has_dup_test_name: false,
+              })
+            }
+          }
+        }
+        ri = ri + 1
+      }
+      if selecting {
         selection_json = reach_format_selection_json(
           reach_opts.affected_from,
           diff_results,
           reach_opts.explain,
         )
-      } else {
-        let mut ri = 0
-        while ri < ordered_reach_infos.length() {
-          let info = ordered_reach_infos[ri]
-          match ordered_job_slots[ri] {
-            Some(job) => ordered_native_jobs.push(job)
-            None => ()
-          }
-          let (env_fp, env_err) = drv_reach_finalize_env_fp(
-            info.env_fp_base,
-            info.link_input_incomplete,
-            test_bins,
-            reach_hash_memo,
-          )
-          if env_err.length() > 0 {
-            if write_reach_err.length() == 0 {
-              write_reach_err = "cannot write verified reach snapshot for package `" + info.pkg_name + "`: " + env_err
-            }
-          } else {
-            match drv_reach_eval_pkg_fingerprints(world, info, reach_unit_cache) {
-              Err(re) =>
-                if write_reach_err.length() == 0 {
-                  write_reach_err = "cannot write verified reach snapshot for package `" + info.pkg_name + "`: " + re
-                }
-              Ok(fps) => {
-                let stests : Array[ReachSnapTest] = []
-                let mut ti2 = 0
-                while ti2 < fps.test_names.length() && ti2 < fps.test_fps.length() {
-                  stests.push(ReachSnapTest::{ name: fps.test_names[ti2], fp: fps.test_fps[ti2] })
-                  ti2 = ti2 + 1
-                }
-                write_snap_pkgs.push(ReachSnapPkg::{
-                  pkg: info.pkg_name,
-                  stable_id: info.stable_id,
-                  env_fp: env_fp,
-                  tests: stests,
-                  has_dup_test_name: false,
-                })
-              }
-            }
-          }
-          ri = ri + 1
-        }
       }
     }
     let is_wasm = drv_target_is_wasm(active_target)
@@ -42222,39 +42231,52 @@ fn drv_run_tests_cmd(
         }
         return 1
       }
-      if reach_opts.write_path.length() > 0 && !had_prep_err {
-        if write_reach_err.length() > 0 {
-          return drv_test_fail(world, as_json, write_reach_err)
-        }
-        if reach_snap_has_dup_stable_id(write_snap_pkgs) {
-          return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
-        }
-        let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
-        match
-          drv_reach_check_write_path(
-            world,
-            reach_opts.write_path,
-            active_target,
-            out_bin_arg,
-            cache_dir,
-            protected_inputs,
-            write_no_clobber,
-          )
-        {
-          Err(e) => return drv_test_fail(world, as_json, e)
-          Ok(_) => ()
-        }
-        let snap_txt = reach_encode_snap_json(ReachSnap::{
-          format: "reach-snap-v1",
-          hash_mode: "noline-v1",
-          verified: false,
-          packages: write_snap_pkgs,
-        })
-        match drv_write_text_atomic_ex(world, reach_opts.write_path, snap_txt, write_no_clobber) {
-          Err(e) => return drv_test_fail(world, as_json, e)
-          Ok(_) => ()
-        }
+    } else {
+      drv_cas_post_run_evict(world, cache_dir, pin, [])
+    }
+    let mut all_tests_passed = !had_prep_err
+    let mut chk_i = 0
+    while chk_i < all_oks.length() {
+      if !all_oks[chk_i] {
+        all_tests_passed = false
+        break
       }
+      chk_i = chk_i + 1
+    }
+    if write_path.length() > 0 && all_tests_passed {
+      if write_reach_err.length() > 0 {
+        return drv_test_fail(world, as_json, write_reach_err)
+      }
+      if reach_snap_has_dup_stable_id(write_snap_pkgs) {
+        return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
+      }
+      let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
+      match
+        drv_reach_check_write_path(
+          world,
+          write_path,
+          active_target,
+          out_bin_arg,
+          cache_dir,
+          protected_inputs,
+          write_no_clobber,
+        )
+      {
+        Err(e) => return drv_test_fail(world, as_json, e)
+        Ok(_) => ()
+      }
+      let snap_txt = reach_encode_snap_json(ReachSnap::{
+        format: "reach-snap-v1",
+        hash_mode: "noline-v1",
+        verified: reach_verified_after_pass(no_run, base_verified, skipped),
+        packages: write_snap_pkgs,
+      })
+      match drv_write_text_atomic_ex(world, write_path, snap_txt, write_no_clobber) {
+        Err(e) => return drv_test_fail(world, as_json, e)
+        Ok(_) => ()
+      }
+    }
+    if no_run {
       if as_json {
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
         io_println(
@@ -42283,7 +42305,6 @@ fn drv_run_tests_cmd(
       }
       return 0
     }
-    drv_cas_post_run_evict(world, cache_dir, pin, [])
     if trace && !is_wasm {
       io_eprintln(
         world,
@@ -42302,48 +42323,6 @@ fn drv_run_tests_cmd(
       return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered))
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
-    let mut all_tests_passed = !had_prep_err
-    let mut chk_i = 0
-    while chk_i < all_oks.length() {
-      if !all_oks[chk_i] {
-        all_tests_passed = false
-        break
-      }
-      chk_i = chk_i + 1
-    }
-    if reach_opts.write_path.length() > 0 && all_tests_passed {
-      if write_reach_err.length() > 0 {
-        return drv_test_fail(world, as_json, write_reach_err)
-      }
-      if reach_snap_has_dup_stable_id(write_snap_pkgs) {
-        return drv_test_fail(world, as_json, "cannot write reach snapshot: duplicate or empty stable_id")
-      }
-      let write_no_clobber = inputs_incomplete.length() > 0 && inputs_incomplete[0]
-      match
-        drv_reach_check_write_path(
-          world,
-          reach_opts.write_path,
-          active_target,
-          out_bin_arg,
-          cache_dir,
-          protected_inputs,
-          write_no_clobber,
-        )
-      {
-        Err(e) => return drv_test_fail(world, as_json, e)
-        Ok(_) => ()
-      }
-      let snap_txt = reach_encode_snap_json(ReachSnap::{
-        format: "reach-snap-v1",
-        hash_mode: "noline-v1",
-        verified: true,
-        packages: write_snap_pkgs,
-      })
-      match drv_write_text_atomic_ex(world, reach_opts.write_path, snap_txt, write_no_clobber) {
-        Err(e) => return drv_test_fail(world, as_json, e)
-        Ok(_) => ()
-      }
-    }
     if as_json {
       io_println(
         world,
@@ -56713,13 +56692,6 @@ fn drv_main_dispatch(world : World) -> Int {
         world,
         as_json,
         "--deps and --package are mutually exclusive",
-      )
-    }
-    if write_reach_path.length() > 0 && affected_from_path.length() > 0 {
-      return drv_cmd_fail(
-        world,
-        as_json,
-        "--write-reach and --affected-from are mutually exclusive",
       )
     }
     if write_reach_path.length() > 0 && filters.length() > 0 {
