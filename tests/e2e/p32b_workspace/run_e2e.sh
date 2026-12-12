@@ -21,6 +21,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
+workspace_cases() {
 # 1. Create a local git repository with a `crates/ext_math` subdir package.
 EXT_REPO="$TMP_DIR/ext_repo"
 mkdir -p "$EXT_REPO/crates/ext_math/src"
@@ -887,6 +888,9 @@ printf '%s' "$BAD_ERR" | grep -q "not found in \[workspace.dependencies\]" || {
   exit 1
 }
 
+}
+
+parallel_checks() {
 # 6. Parallel `pionc check` DAG determinism, `-p`/`--exclude`, multi-dir coalescing,
 #    strict CLI slot order, `--fix --jobs 4`, and CLI flag validation.
 PWS="$TMP_DIR/par_check_ws"
@@ -1497,4 +1501,7 @@ if [ "$DEEP_ERR_J1" != "$DEEP_ERR_J4" ] || [ "$DEEP_ERR_J1" != "$DEEP_ERR_AUTO" 
   exit 1
 fi
 
+}
+
+e2e_pair workspace_cases parallel_checks
 echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"

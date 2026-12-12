@@ -6,6 +6,7 @@
 #    --max-glibc, --static) with its exit status and stable JSON;
 #  - a real host build passes `--allow-system` (and `--max-glibc` on Linux).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -23,7 +24,12 @@ fail() {
   exit 1
 }
 
-python3 "$HERE/gen_bins.py" "$TMP_DIR"
+# Generate the shared inputs once. The host builds use a separate directory.
+FIXTURES="$TMP_DIR"
+python3 "$HERE/gen_bins.py" "$FIXTURES"
+
+format_cases() {
+TMP_DIR="$FIXTURES"
 
 # deps_case <expect_rc> <python assertion on d> <args...>
 deps_case() {
@@ -142,7 +148,6 @@ for args in "--max-bytes 1000 $TMP_DIR/not_a_binary.txt" "--max-bytes 100000 --d
   set -e
   [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q '"ok":false' || fail "native-size $args: rc=$RC $OUT"
 done
-python3 "$HERE/mutate.py" "$PIONC" "$TMP_DIR" || fail "diag mutation test"
 # Structural mutations of real executables against readelf (Linux hosts with
 # readelf and a C compiler; a spread sample here, every variant locally).
 python3 "$HERE/diff_readelf.py" "$PIONC" "$TMP_DIR/diffre" "${PION_DIAG_DIFF_N:-400}" || fail "diag deps vs readelf"
@@ -194,6 +199,10 @@ assert d["ok"] is False and d["code"] == "E_DIAG_SIZE_BUDGET" and d["analysis"] 
 [ "$RC3" = 1 ] && printf '%s' "$ERR3" | grep -q "^error\[E_DIAG_SIZE_BUDGET\]: .* is $PE_SIZE bytes, over --max-bytes 10" || fail "--max-bytes text: $ERR3"
 echo "[PASS] diag native-size --max-bytes gate (symbols present and stripped)"
 
+}
+
+host_cases() {
+python3 "$HERE/mutate.py" "$PIONC" "$FIXTURES" || fail "diag mutation test"
 # A real host executable passes the system-only gate.
 mkdir -p "$TMP_DIR/app"
 printf 'fn main(w : World) -> Unit {\n  io_println(w, "hi")\n}\n' > "$TMP_DIR/app/main.pion"
@@ -281,4 +290,7 @@ print("[PASS] native-size: closures by defining package (%d), std C glue " % len
 PYEOF
     ;;
 esac
+}
+
+e2e_pair format_cases host_cases
 echo "[SUMMARY] diag_deps: all sections PASS"

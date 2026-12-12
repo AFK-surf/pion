@@ -25,12 +25,12 @@
 #       diff; PION_UPDATE_SNAPSHOTS=1 rewrites the file (redactions applied);
 #   (f) a `[verify]` package with a World test extracts to Lean unchanged.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc-bin>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-cd "$TMP_DIR"
 
 fail() {
   echo "FAIL: test_world e2e: $1" >&2
@@ -41,6 +41,8 @@ has() {
   return 1
 }
 
+world_cases() {
+cd "$TMP_DIR"
 # ---------------------------------------------------------------------------
 # (a) mixed World / World-free tests
 # ---------------------------------------------------------------------------
@@ -172,6 +174,11 @@ noio_case "item attribute, IO builtin" lib_test.pion "#no_io\ntest \"t\" {\n$MMA
 noio_case "package, inline test in production source" inline.pion "test \"t\" {\n$MMAP}\n" E_NO_IO_VIOLATION pkg
 noio_case "package, World test in *_test.pion" lib_test.pion 'test "t" (w : World) {\n  io_println(w, "x")\n}\n' ok pkg
 
+snapshot_cases
+}
+
+build_bin_cases() {
+cd "$TMP_DIR"
 # ---------------------------------------------------------------------------
 # (d) [test] build_bin
 # ---------------------------------------------------------------------------
@@ -407,6 +414,9 @@ printf '[package]\nname = "nomain"\n\n[test]\nbuild_bins = true\n' > nomain/pion
 OUT="$("$PIONC" test nomain 2>&1 || true)"
 has "$OUT" 'unknown key `build_bins` in [test]' || fail "unknown [test] key: $OUT"
 
+}
+
+snapshot_cases() {
 # ---------------------------------------------------------------------------
 # (e) std/cmdtest snapshots through pionc test
 # ---------------------------------------------------------------------------
@@ -457,4 +467,7 @@ has "$JSON" '"funs":1' || fail "extract-lean funs: $JSON"
 OUT="$("$PIONC" test vpkg)" || fail "[verify] World test: $OUT"
 has "$OUT" "inline=2" || fail "[verify] World test output: $OUT"
 
+}
+
+e2e_pair world_cases build_bin_cases
 echo "[PASS] test_world e2e (World tests native+wasm32 dev/release, batch/--jobs 1/--filter/--isolate/--no-run -o, World bench, E_TEST_PARAMS + no_io, [test] build_bin env/json/rebuild/release/workspace/no-main/manifest, cmdtest snapshots diff + update, [verify] + World test extract-lean)"

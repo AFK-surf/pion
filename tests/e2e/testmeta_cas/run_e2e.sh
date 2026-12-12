@@ -46,6 +46,8 @@ assert_no_tmp_ssa() {
 
 echo "=== E2E: pionc test --deps testmeta CAS fast path & soundness ==="
 
+# Sections 1-11 mutate a shared workspace. All later cases start fresh.
+workspace_cases() {
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/dep/src" "$WS/dep/csrc" "$WS/mid/src" "$WS/notests/src" "$WS/app/src"
 
@@ -567,6 +569,9 @@ assert "[cas] test=app MISS bin=" in tlm and "obj=HIT" in tlm, tlm
 PYEOF
 echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs relink (testmeta HIT) -> OK"
 
+}
+
+independent_cases() {
 # ----------------------------------------------------------------------------
 # 12. 0-byte `.pionstub` dependencies (empty `lib.pion` + small generic pkg)
 #     under cold parallel `--jobs 4` (nmiss >= 2) vs `--jobs 1` JSON parity
@@ -1029,4 +1034,7 @@ else
   echo "(20) another runtime library (image fp fallback): testmeta MISS, binary relinked -> OK"
 fi
 
+}
+
+e2e_pair workspace_cases independent_cases
 echo "PASS: testmeta_cas"

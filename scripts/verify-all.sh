@@ -465,8 +465,9 @@ for STD_PKG in $STD_E2E; do
   printf 'sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC2"\n' "$STD_PKG" >> "$E2E_CMDS"
 done
 cat >> "$E2E_CMDS" <<'E2E'
-# Site: pure-Pion SSG, Wasm32 ABI and the full headless Chrome layout/animation check (hoisted to start at t=0s and avoid tail straggler).
-sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 2
+# Each static command needs a trailing `# shard K`. e2e-shards.py rebalance adjusts these marks.
+# Site: SSG, page, scene and Wasm32 ABI. Chrome layout runs in site.yml and the daily backstop.
+SITE_SKIP_LAYOUT=1 sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"  # shard 2
 # PR-3: multi-package workspace topological parallel build (hoisted to avoid 22s tail straggler).
 sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC2"  # shard 1
 # Wave J4b: Cargo-style package aliases, canonical package IDs, lockfile compat & C-export collision guard.
@@ -478,17 +479,18 @@ sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"  # s
 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC2"  # shard 1
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"  # shard 2
-sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"  # shard 0
-# P29-A: multi-target (--target all 9 POSIX/mobile targets, --emit-asm, --emit-staticlib, --emit-cdylib, amd64_apple & ios_sim_arm64 cross checks).
+sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"  # shard 1
+# P29-A/B: assembly for all 11 targets, host and Xcode links, Darwin AR and cross-runtime archives.
 sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"  # shard 2
 # pionc install (path / git / registry).
 sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC2"  # shard 1
-# P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
+# P145: PIR -> QBE native (dev/--release) parity and regressions.
 sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"  # shard 0
 # `{ std = true }` standard library shipped with the toolchain, install layout, `init --template cli`.
 sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC2"  # shard 1
-PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
+# Wave J1: 51e links the native ASan objects in both modes.
+PION_J1_RC_ONLY=1 PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"  # shard 0
 PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 2
 # Only what depends on this host (scripts/test-setup-pion-ci.sh host_sections: the unzip shim on its shell and
@@ -503,7 +505,7 @@ sh "$ROOT_DIR/tests/e2e/p94_imm_array/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=3/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 0
 # fsum/hstat/osha: package signature summary CAS (fsum:<key>, .sigh per unit), stat-fingerprint source hash cache and object hash sidecars (cold -> MISS -> HIT, body edit HIT, signature edit MISS, truncated / tampered summaries, same-size same-mtime rewrite, stale sidecars; every incremental binary == cold).
 sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC2"  # shard 0
-# P130: real-workload static data (quoted QBE byte runs for long string literals; 1,024+ element Int literal arrays copied from a private word table, incl. INT32_MIN and side-effecting fallback; all-String record tables stored without row boxes; sparse Wasm32 active data segments; native dev + --release SSA checks and exact output, ASan/LSan, Wasm32 module parse and output).
+# P130: native data layout, SSA, output, ASan and entry-symbol checks.
 sh "$ROOT_DIR/tests/e2e/p130_real_workload_data_opts/run_e2e.sh" "$PIONC2"  # shard 2
 # P97: per-process unique output staging directories (`test --jobs 4` race, same-pid leftovers, fail-fast mkdir errors).
 sh "$ROOT_DIR/tests/e2e/p97_stage_dir_race/run_e2e.sh" "$PIONC2"  # shard 0
@@ -726,148 +728,176 @@ cat >> "$E2E_CMDS" <<'E2E'
 sh "$ROOT_DIR/tests/e2e/p27b_freeze_named_args/run_e2e.sh" "$PIONC2"  # shard 2
 E2E
 # macOS E2E per pull request keeps every suite that can tell something on macOS that the
-# Linux x86_64 and Linux ARM64 lists (which run every suite) cannot (rules in docs/ci-template.md,
+# Linux x86_64 and Linux ARM64 lists cannot (rules in docs/ci-template.md,
 # "which E2E suites run on macOS"). The suites below were read whole and moved off it, each with
 # its reason: `# offload S` (what it checks and why that does not depend on the host), `# offload R`
 # (a runtime word matched, nothing native runs it as the thing under test) or `# offload split`
-# (the non-native sections of a suite whose native section stays in the macOS list). They run on macOS in
+# (the host-independent sections of a suite that stays in the macOS list). They run on macOS in
 # the full local gate (no flags) and in CI once a day (.github/workflows/macos-backstop.yml,
 # `--e2e-offloaded`); a suite red there moves back above. `python3 scripts/e2e-shards.py check`
-# fails when one of them is missing from a Linux list.
+# checks both Linux lists (for site layout, the dedicated Linux site workflow).
+# Start long jobs first in the daily pool. Use hosted run 48925492111
+# and estimates for new commands and the parts left after the merge checks.
 E2E_OFFLOAD="$RT_LOG_DIR/e2e_offload.txt"
 : > "$E2E_OFFLOAD"
 cat >> "$E2E_OFFLOAD" <<'E2E'
+# offload split: Chrome layout and animation (site/check_layout.mjs) also run in the Linux site workflow.
+sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"
+# P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
+# offload R: the Wasm32 target (run_e2e.sh:25-26); its native runs, SIMD / parsing included (:9808-9813), are the reference output for the Wasm32 results
+sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC2"
+# pionc add / update against an offline git-index registry.
+# offload R: package-manager behaviour (run_e2e.sh:2-11); its one runtime feature, sleep_ms (:1526), is in a case that runs only where `unshare` works (:1519, Linux)
+sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC2"
+# offload split: the sections p120 skips in the macOS list (PION_P120_ALL: QBE text / object
+# checks for fixed targets, and the sanitized QBE replay, here on an Apple host); its native
+# arm64_apple section stays in the macOS list
+PION_P120_ALL=1 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC2"
+# offload split: P145 Wasm32 and Node comparisons. Both native modes and PIR settings stay above.
+PION_P145_ALL=1 sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC2"
+# Track 48 Phase 1: reach-v1 sidecars and pionc test --write-reach / --affected-from / --explain.
+sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC2"
+# offload R: `pionc docs --json` and gen-docs-index.py on text (check.py:20-34,42); nothing is built, the runtime words are docs text
+sh "$ROOT_DIR/tests/e2e/pionc_docs/run_e2e.sh" "$PIONC2"
 # Gate [2/6] step [6/9], deferred by PION_DEFER_CORE_TEST=1: one long single-threaded build.
 # offload S: `pionc test --json compiler/src/core` (core-test.sh:10), the compiler's pure unit tests; arm64_apple code generation of the compiler itself is checked by the macOS bootstrap fixed point
 PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2"; RC=$?; rm -rf "$OUT_DIR/cas_core_test"; exit $RC
-# offload split: non-Apple checking QBE replays (Apple oracles and all clang probes stay above)
-PION_P116_ALL=1 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"
-# offload split: non-Apple register dumps and five amd64_sysv dump mutations (all sanitizer replays stay above)
-PION_P114_ALL=1 sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC2"
-# offload split: standalone x86 text and ELF checker cases (Darwin assembler, objdump and sanitizers stay above)
-PION_P119_ALL=1 sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC2"
+# offload split: Wave J1 2/6 checks closure and initializer semantics by output and diagnostics. Keep 51e native + ASan above.
+PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# E2E: batched + parallel `pionc test --target wasm32` (fresh instance per test, deterministic order, crash fallback).
+# offload S: Wasm32 only (`--target wasm32` builds and Node runs, run_e2e.sh:184-191,257-298; the extern "C" at :51 binds the Wasm host import); nothing native
+sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:52-95,249-258,8257-8304 check short-circuit results and name shadowing via exit codes and diagnostics, independent of the host.
+PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
 # offload S: run_e2e.sh:59-116,207-241,243-292 check dependency order, lock pins and Git checkout dedup by JSON. Lines 90-95 count preparations only.
 sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC2"
-# offload S: run_e2e.sh:52-95,249-258,8257-8304 check short-circuit results and name shadowing via exit codes and diagnostics, independent of the host.
-PION_SHARD=0/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
+# offload split: non-Apple checking QBE replays (Apple oracles and all clang probes stay above)
+PION_P116_ALL=1 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"
+# CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
+# offload S: the CLI's `.pionstub` / `.pionsig` input contract (run_e2e.sh:2-13); native builds (:132-171) only show accepted inputs still work
+sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC2"
 # offload S: run_e2e.sh:263-285,5695-5745,8392-8425 check default arguments, deep calls and cycle diagnostics. Source edits change values, no native identity check.
 PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
-# offload S: run_e2e.sh:454-526,7133-7143,8568-8594 check Bool conversions, trait dispatch SSA and shadowed constructor results across edits.
-PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # offload S: run_e2e.sh:529-660,2375-2420,8678-8681 check character and closure semantics, a 65-step Wasm dependency chain and enum resolution via program results.
 PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # offload R: run_e2e.sh:8236-8252 use a single-thread AtomicInt to observe initializer order after an edit. Lines 8779-8792 check SSA loop placement.
 PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
-# P125: native String slice spans + scalar Map[String, Int|Int64] entries + managed String file reads (6 programs in --release and dev: exact exit status / stdout / stderr, slice-panic side-effect traces, call-mutated map fallback, 5 file kinds vs fs_read_bytes, SSA primitive presence).
-# offload R: Channel appears in run_e2e.sh:3 only. Lines 40-48,145-156 and check.py:27-81 check SSA, values, panic order, file bytes and zero live allocations.
-sh "$ROOT_DIR/tests/e2e/p125_string_span_map_entry/run_e2e.sh" "$PIONC2"
-# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
-# offload S: run_e2e.sh:70-124,136-181 check front-end diagnostics and invalidation after edits with pionc check. Cache checks concern the front end only.
-sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"
-# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
-# offload S: run_e2e.sh:37-38,41-72 check CLI flag rejection, text and JSON diagnostics with a trivial test input.
-sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC2"
-# E2E: batched + parallel `pionc test --target wasm32` (fresh instance per test, deterministic order, crash fallback).
-# offload S: Wasm32 only (`--target wasm32` builds and Node runs, run_e2e.sh:184-191,257-298; the extern "C" at :51 binds the Wasm host import); nothing native
-sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC2"
-# offload S: Wasm32 +simd128 only (run_e2e.sh:281-408; the extern "C" at :355 is a Wasm export); nothing native
-sh "$ROOT_DIR/tests/e2e/w1a_wasm_simd128/run_e2e.sh" "$PIONC2"
-# offload S: `pionc diag wasm-size --json` (check.py:66); nothing native
-sh "$ROOT_DIR/tests/e2e/diag_wasm_size/run_e2e.sh" "$PIONC2"
-# offload S: `pionc query analyze --json` only (run_e2e.sh:39,107,140); nothing is built
-sh "$ROOT_DIR/tests/e2e/query_analyze/run_e2e.sh" "$PIONC2"
-# offload S: python3 checks of docs/cli-guide.md and the cli_rosetta sources (run_e2e.sh:12-15); nothing is built (the online tests/e2e/cli_examples runs only in .github/workflows/ecosystem-online.yml)
-sh "$ROOT_DIR/tests/e2e/cli_guide_snippets/run_e2e.sh" "$PIONC2"
+# Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (Native + Wasm32, ASan/LSan, workspace, fail-closed declarations, impls and calls, extract-lean).
+# offload R: trait-default semantics (run_e2e.sh:2-24); `scope` appears only in a program that must fail to check (:96-104,141); ASan parity is a by-the-way memory check
+sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$PIONC2"
 # P108: QbeReadPair hoisted pair headers/bounds & bounded memchr byte scan.
 # offload S: QbeReadPair / memchr byte scan, checked in the SSA and by exact output, native == Wasm32 (run_e2e.sh:2-8; native runs :25,27 only produce the output compared)
 sh "$ROOT_DIR/tests/e2e/p108_read_pair_and_byte_scan/run_e2e.sh" "$PIONC2"
-# CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
-# offload S: the CLI's `.pionstub` / `.pionsig` input contract (run_e2e.sh:2-13); native builds (:132-171) only show accepted inputs still work
-sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC2"
+# offload split: the sections p118 skips in the macOS list (PION_P118_ALL, as for p120)
+PION_P118_ALL=1 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"
+# offload split: P29A fixed-target ELF and COFF objects. Keep the Darwin AR override, cross archives and Xcode links above.
+PION_P29A_ALL=1 sh "$ROOT_DIR/tests/e2e/p29a_multi_target/run_e2e.sh" "$PIONC2"
+# offload S: run_e2e.sh:454-526,7133-7143,8568-8594 check Bool conversions, trait dispatch SSA and shadowed constructor results across edits.
+PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # P134: QBE generic eq/arith single-scan O(V+E) reverse propagation, canonical mono_pkg normalization & fail-closed ICE on unresolved bindings (4-mode native/wasm32 dev/release + frontend diag + backend ICE).
 # offload S: default-argument / alias semantics across packages, by output, native == Wasm32 (run_e2e.sh:13-22; native :361,367,424)
 sh "$ROOT_DIR/tests/e2e/p134_qbe_soundness/run_e2e.sh" "$PIONC2"
+# offload S: the Android TLS backend (std/tls/csrc/tls_android.c) through a host JDK's SSLEngine
+# (run_android_jvm_e2e.sh:1-14); the code under test is Android's, the host only supplies a JVM
+# (it picks the JNI header directory by OS, :61-65); per PR it runs on Linux with a JDK required
+sh "$ROOT_DIR/std/tls/e2e/run_android_jvm_e2e.sh"
 # P124: counted-fill length immediate for fresh local Array[Int] (qbe_record_counted_fill; 18 programs in --release and dev: immediate-only bounds checks for single / multi-array / empty fills, header length kept on alias, push, pop, capturing closure, mut and call arguments, shadowing incl. inside a while body that reads the outer array first; exact exit / stdout / stderr vs a plain-array reference incl. SIGABRT traps at -1, 37, 100 and 0 of 0).
 # offload S: counted-fill length immediates, checked in the SSA (run_e2e.sh:2-27; check.py) plus output (native :46)
 sh "$ROOT_DIR/tests/e2e/p124_counted_array_length/run_e2e.sh" "$PIONC2"
+# Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (Native + Wasm32, ASan/LSan, workspace, mut_global).
+# offload R: static trait methods and E_NOT_SEND (run_e2e.sh:2-16); the one native run of a spawning program (:95-96) only shows it builds and runs
+sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC2"
+# offload S: `pionc query analyze --json` only (run_e2e.sh:39,107,140); nothing is built
+sh "$ROOT_DIR/tests/e2e/query_analyze/run_e2e.sh" "$PIONC2"
 # P115: cross-package struct literal type probe uses canonical package ids (method symbols, SSA + Native + Wasm32).
 # offload S: canonical package ids in method symbols, checked in the SSA text (run_e2e.sh:2-20) plus output, native == Wasm32 (:70,88,105,119)
 sh "$ROOT_DIR/tests/e2e/p115_cross_pkg_struct_lit_probe/run_e2e.sh" "$PIONC2"
+# offload split: P130 Node output and Wasm data segments. Native SSA, ASan, C links and archive comparisons stay above.
+PION_P130_ALL=1 sh "$ROOT_DIR/tests/e2e/p130_real_workload_data_opts/run_e2e.sh" "$PIONC2"
+# P125: native String slice spans + scalar Map[String, Int|Int64] entries + managed String file reads (6 programs in --release and dev: exact exit status / stdout / stderr, slice-panic side-effect traces, call-mutated map fallback, 5 file kinds vs fs_read_bytes, SSA primitive presence).
+# offload R: Channel appears in run_e2e.sh:3 only. Lines 40-48,145-156 and check.py:27-81 check SSA, values, panic order, file bytes and zero live allocations.
+sh "$ROOT_DIR/tests/e2e/p125_string_span_map_entry/run_e2e.sh" "$PIONC2"
+# offload S: the `check --server` protocol and diagnostics (run_e2e.sh:11); native builds (:463-518, ASan :514-520) only confirm checked programs build
+sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC2"
+# offload S: enum / Result SROA by output and the SSA (run_e2e.sh:2-14; native :320-343); ASan is a by-the-way memory check (:338-347)
+sh "$ROOT_DIR/tests/e2e/p85_enum_sroa/run_e2e.sh" "$PIONC2"
+# P123: amd64_sysv release guarded Array[Int] exchange (qbe_emit_guarded_exchange; @exchange_ structure on 6 targets + dev, 614 edge cases vs reference in --release and dev, 4 checked-loop SIGABRT traps with exact index, fannkuchredux = C with one 8-instruction exchange loop).
+# offload S: an amd64_sysv --release rewrite (run_e2e.sh:2-29); its native run happens only on x86-64 Linux (:44-48), elsewhere it checks output
+sh "$ROOT_DIR/tests/e2e/p123_amd64_guarded_exchange/run_e2e.sh" "$PIONC2"
+# offload R: the spawn / scope / Channel / Mutex programs only go through `pionc check` (run_e2e.sh:113-114,125,162,169,209); nothing is built
+sh "$ROOT_DIR/tests/e2e/mut_global_workspace/run_e2e.sh" "$PIONC2"
+# offload split: standalone x86 text and ELF checker cases (Darwin assembler, objdump and sanitizers stay above)
+PION_P119_ALL=1 sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC2"
+# P32-D: external path/git deps inherit `{ workspace = true }` from their own enclosing [workspace], never the consumer's.
+# offload S: `{ workspace = true }` resolution across workspaces (run_e2e.sh:2-14); builds (:103-133) and the symlinked member (:242-249) go through pionc's own path logic, which has no Darwin branch
+sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC2"
 # P126: Opt-Track X1 ecosystem codegen (cross-file immediately consumed Result/Option through scalar slots incl. ByteReader receiver writes, early Err, caller shadowing and argument `?`; immediately destructured 2-5 field primitive tuples in private stack slots, escaping / object-field tuples keep the heap box; fixed FixedArray / ImmArray literal table aliases check bounds against the literal length, shadowing / `let mut` / Array keep the header; native dev + --release SSA guards and exact output, Wasm32 dev + --release output).
 # offload S: Result / tuple / FixedArray unboxing, checked in the SSA and by output, native == Wasm32 (run_e2e.sh:2-25; native :52,101)
 sh "$ROOT_DIR/tests/e2e/p126_ecosystem_unbox_fixed_len/run_e2e.sh" "$PIONC2"
 # offload S: `.to_string(radix=)` output, native == Wasm32 byte for byte (run_e2e.sh:2-10; native :136)
 sh "$ROOT_DIR/tests/e2e/p140_int_to_string_radix/run_e2e.sh" "$PIONC2"
-# P123: amd64_sysv release guarded Array[Int] exchange (qbe_emit_guarded_exchange; @exchange_ structure on 6 targets + dev, 614 edge cases vs reference in --release and dev, 4 checked-loop SIGABRT traps with exact index, fannkuchredux = C with one 8-instruction exchange loop).
-# offload S: an amd64_sysv --release rewrite (run_e2e.sh:2-29); its native run happens only on x86-64 Linux (:44-48), elsewhere it checks output
-sh "$ROOT_DIR/tests/e2e/p123_amd64_guarded_exchange/run_e2e.sh" "$PIONC2"
+# offload split: non-Apple register dumps and five amd64_sysv dump mutations (all sanitizer replays stay above)
+PION_P114_ALL=1 sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC2"
+# offload S: Wasm32 +simd128 only (run_e2e.sh:281-408; the extern "C" at :355 is a Wasm export); nothing native
+sh "$ROOT_DIR/tests/e2e/w1a_wasm_simd128/run_e2e.sh" "$PIONC2"
 # offload S: scalar packing and value identity by output and exact alloc counts, native == Wasm32 (run_e2e.sh:2-5; native :617,621,714,717,767)
 sh "$ROOT_DIR/tests/e2e/p1_packed_val_unbox/run_e2e.sh" "$PIONC2"
-# offload S: enum / Result SROA by output and the SSA (run_e2e.sh:2-14; native :320-343); ASan is a by-the-way memory check (:338-347)
-sh "$ROOT_DIR/tests/e2e/p85_enum_sroa/run_e2e.sh" "$PIONC2"
 # offload S: language and CLI diagnostics (run_e2e.sh:16-18); native runs (:171-253) only confirm accepted programs
 sh "$ROOT_DIR/tests/e2e/p72b_lang_cli/run_e2e.sh" "$PIONC2"
 # offload S: frontend fixes (tuple match, builtin precedence, E_DUP_DEF, panic text), native == Wasm32 (run_e2e.sh:2-4; native :188,230)
 sh "$ROOT_DIR/tests/e2e/p71b_invar_fixes/run_e2e.sh" "$PIONC2"
-# offload S: saturating float-to-int, native == Wasm32 bit for bit (run_e2e.sh:2-7; native :197,201); arm64 lowering is checked natively by Linux ARM64 too
-sh "$ROOT_DIR/tests/e2e/p74d_float_to_int_sat/run_e2e.sh" "$PIONC2"
-# String literal `\xHH` raw bytes never alias `U+E080..U+E0FF` scalars, incl. across `.pionstub` (dev, --release, wasm32).
-# offload S: `\xHH` literal bytes, native == Wasm32 byte for byte (run_e2e.sh:2-6; native :38)
-sh "$ROOT_DIR/tests/e2e/str_lit_raw_bytes/run_e2e.sh" "$PIONC2"
-# offload S: flat-POD zero boxing, checked in the SSA plus checksums (run_e2e.sh:2-12; native :146-402)
-sh "$ROOT_DIR/tests/e2e/p72a_flat_pod_opt/run_e2e.sh" "$PIONC2"
-# `#into` on generic targets (`into key : Live[K]`) and leading-dot variants through one hop.
-# offload S: `#into` conversions, native == Wasm32 (run_e2e.sh:4-14; native :209,217)
-sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC2"
-# Track P3: opt-in single-hop `#into` converters and `into` parameter modifier (Native + Wasm32).
-# offload S: `#into` parameters and `?` conversions, native == Wasm32 (run_e2e.sh:4-12; native :345-362)
-sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC2"
-# P95: Wasm32 nested-loop outlining writes back inner-loop-only read+write slots (Native == Wasm32, Debug + --release).
-# offload S: Wasm32 nested-loop outlining; the native runs (run_e2e.sh:21-22) are the reference output
-sh "$ROOT_DIR/tests/e2e/p95_wasm_nested_loop_liveout/run_e2e.sh" "$PIONC2"
-# offload S: the `check --server` protocol and diagnostics (run_e2e.sh:11); native builds (:463-518, ASan :514-520) only confirm checked programs build
-sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC2"
-# P32-D: external path/git deps inherit `{ workspace = true }` from their own enclosing [workspace], never the consumer's.
-# offload S: `{ workspace = true }` resolution across workspaces (run_e2e.sh:2-14); builds (:103-133) and the symlinked member (:242-249) go through pionc's own path logic, which has no Darwin branch
-sh "$ROOT_DIR/tests/e2e/p32d_external_ws_dep/run_e2e.sh" "$PIONC2"
-# offload R: `pionc docs --json` and gen-docs-index.py on text (check.py:20-34,42); nothing is built, the runtime words are docs text
-sh "$ROOT_DIR/tests/e2e/pionc_docs/run_e2e.sh" "$PIONC2"
-# offload R: the spawn / scope / Channel / Mutex programs only go through `pionc check` (run_e2e.sh:113-114,125,162,169,209); nothing is built
-sh "$ROOT_DIR/tests/e2e/mut_global_workspace/run_e2e.sh" "$PIONC2"
-# pionc add / update against an offline git-index registry.
-# offload R: package-manager behaviour (run_e2e.sh:2-11); its one runtime feature, sleep_ms (:1526), is in a case that runs only where `unshare` works (:1519, Linux)
-sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC2"
-# Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (Native + Wasm32, ASan/LSan, workspace, fail-closed declarations, impls and calls, extract-lean).
-# offload R: trait-default semantics (run_e2e.sh:2-24); `scope` appears only in a program that must fail to check (:96-104,141); ASan parity is a by-the-way memory check
-sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$PIONC2"
-# `# shard K` at the end of a line is its CI shard among the 3 macOS ARM64 E2E shards: `python3 scripts/e2e-shards.py check` (CI policy step) balances them by predicted wall time, `rebalance` fixes them. A new line needs one; a line generated below goes by a hash of its name.
-# P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
-# offload R: the Wasm32 target (run_e2e.sh:25-26); its native runs, SIMD / parsing included (:9808-9813), are the reference output for the Wasm32 results
-sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC2"
-# Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (Native + Wasm32, ASan/LSan, workspace, mut_global).
-# offload R: static trait methods and E_NOT_SEND (run_e2e.sh:2-16); the one native run of a spawning program (:95-96) only shows it builds and runs
-sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC2"
 # Package-level `[no_io]` / `[render_thread] enabled = true` zero-`World` gate (check/fmt/lint/test/run).
 # offload R: `#no_io` packages (run_e2e.sh:4-12); the one native run (:187) only shows the app builds and prints its value
 sh "$ROOT_DIR/tests/e2e/pkg_no_io/run_e2e.sh" "$PIONC2"
-# Track 48 Phase 1: reach-v1 sidecars and pionc test --write-reach / --affected-from / --explain.
-sh "$ROOT_DIR/tests/e2e/p_reach_affected_tests/run_e2e.sh" "$PIONC2"
-# offload S: the Android TLS backend (std/tls/csrc/tls_android.c) through a host JDK's SSLEngine
-# (run_android_jvm_e2e.sh:1-14); the code under test is Android's, the host only supplies a JVM
-# (it picks the JNI header directory by OS, :61-65); per PR it runs on Linux with a JDK required
-sh "$ROOT_DIR/std/tls/e2e/run_android_jvm_e2e.sh"
-# offload split: the sections p120 skips in the macOS list (PION_P120_ALL: QBE text / object
-# checks for fixed targets, and the sanitized QBE replay, here on an Apple host); its native
-# arm64_apple section stays in the macOS list
-PION_P120_ALL=1 sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC2"
-# offload split: the sections p118 skips in the macOS list (PION_P118_ALL, as for p120)
-PION_P118_ALL=1 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"
+# `pionc check --include-tests`: test files checked as `pionc test` compiles them, the unchecked-file count otherwise.
+# offload S: run_e2e.sh:70-124,136-181 check front-end diagnostics and invalidation after edits with pionc check. Cache checks concern the front end only.
+sh "$ROOT_DIR/tests/e2e/check_include_tests/run_e2e.sh" "$PIONC2"
+# offload S: `pionc diag wasm-size --json` (check.py:66); nothing native
+sh "$ROOT_DIR/tests/e2e/diag_wasm_size/run_e2e.sh" "$PIONC2"
+# offload S: saturating float-to-int, native == Wasm32 bit for bit (run_e2e.sh:2-7; native :197,201); arm64 lowering is checked natively by Linux ARM64 too
+sh "$ROOT_DIR/tests/e2e/p74d_float_to_int_sat/run_e2e.sh" "$PIONC2"
+# offload S: flat-POD zero boxing, checked in the SSA plus checksums (run_e2e.sh:2-12; native :146-402)
+sh "$ROOT_DIR/tests/e2e/p72a_flat_pod_opt/run_e2e.sh" "$PIONC2"
+# String literal `\xHH` raw bytes never alias `U+E080..U+E0FF` scalars, incl. across `.pionstub` (dev, --release, wasm32).
+# offload S: `\xHH` literal bytes, native == Wasm32 byte for byte (run_e2e.sh:2-6; native :38)
+sh "$ROOT_DIR/tests/e2e/str_lit_raw_bytes/run_e2e.sh" "$PIONC2"
+# Track P3: opt-in single-hop `#into` converters and `into` parameter modifier (Native + Wasm32).
+# offload S: `#into` parameters and `?` conversions, native == Wasm32 (run_e2e.sh:4-12; native :345-362)
+sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC2"
+# Options a command would ignore are refused (query kinds, check --server, test --isolate --no-run).
+# offload S: run_e2e.sh:37-38,41-72 check CLI flag rejection, text and JSON diagnostics with a trivial test input.
+sh "$ROOT_DIR/tests/e2e/cli_no_silent_flags/run_e2e.sh" "$PIONC2"
+# offload S: python3 checks of docs/cli-guide.md and the cli_rosetta sources (run_e2e.sh:12-15); nothing is built (the online tests/e2e/cli_examples runs only in .github/workflows/ecosystem-online.yml)
+sh "$ROOT_DIR/tests/e2e/cli_guide_snippets/run_e2e.sh" "$PIONC2"
+# `#into` on generic targets (`into key : Live[K]`) and leading-dot variants through one hop.
+# offload S: `#into` conversions, native == Wasm32 (run_e2e.sh:4-14; native :209,217)
+sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC2"
+# P95: Wasm32 nested-loop outlining writes back inner-loop-only read+write slots (Native == Wasm32, Debug + --release).
+# offload S: Wasm32 nested-loop outlining; the native runs (run_e2e.sh:21-22) are the reference output
+sh "$ROOT_DIR/tests/e2e/p95_wasm_nested_loop_liveout/run_e2e.sh" "$PIONC2"
 E2E
+unset PION_OFFLOAD_ONLY
 case "$MODE" in
   e2e) ;;
-  e2e-offloaded) cp "$E2E_OFFLOAD" "$E2E_CMDS" ;;
-  *) cat "$E2E_OFFLOAD" >> "$E2E_CMDS" ;;
+  e2e-offloaded)
+    if [ "$(uname -s)" = Darwin ]; then export PION_OFFLOAD_ONLY=1; fi
+    cp "$E2E_OFFLOAD" "$E2E_CMDS"
+    ;;
+  *)
+    # Use the full version of each split suite once. Match the command
+    # without the split switch or shard mark, keeping PION_SHARD intact.
+    awk '
+      FNR == NR { key = $0; sub(/^PION_P[0-9]+[A-Z]?_ALL=1 /, "", key); full[key] = 1; next }
+      {
+        key = $0
+        sub(/^(SITE_SKIP_LAYOUT|PION_J1_RC_ONLY)=1 /, "", key)
+        sub(/[[:space:]]+# shard [0-9]+$/, "", key)
+        if (!(key in full)) print
+      }
+    ' "$E2E_OFFLOAD" "$E2E_CMDS" > "$RT_LOG_DIR/e2e_local.txt"
+    cat "$RT_LOG_DIR/e2e_local.txt" "$E2E_OFFLOAD" > "$E2E_CMDS"
+    ;;
 esac
 if [ -n "$E2E_SHARD" ]; then
   sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" --shard "$E2E_SHARD" < "$E2E_CMDS"

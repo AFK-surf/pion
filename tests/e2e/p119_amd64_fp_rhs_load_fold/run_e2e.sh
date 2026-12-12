@@ -85,8 +85,14 @@ esac
 # sanitizer comparisons. Only the standalone cross-target checks move to
 # Linux and the full macOS replay.
 CROSS=1
+HOST_CHECKS=1
 case "$HOST" in
-  Darwin/arm64|Darwin/aarch64) [ "${PION_P119_ALL:-0}" = 1 ] || CROSS=0 ;;
+  Darwin/arm64|Darwin/aarch64)
+    if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+      HOST_CHECKS=0
+    elif [ "${PION_P119_ALL:-0}" != 1 ]; then
+      CROSS=0
+    fi ;;
 esac
 "$QBE" -t amd64_sysv -o "$TMP_DIR/sysv.s" "$FOLD"
 if [ "$CROSS" = 1 ]; then
@@ -95,6 +101,7 @@ if [ "$CROSS" = 1 ]; then
   check asm "amd64_win text" "$TMP_DIR/win.s"
 fi
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/sysv.o" "$FOLD"
+if [ "$HOST_CHECKS" = 1 ]; then
 ELF=0
 if [ -n "$OBJDUMP" ] && [ -n "$XAS" ] && $XAS -o "$TMP_DIR/sysv_text.o" "$TMP_DIR/sysv.s" 2> "$TMP_DIR/as.log" \
   && [ ! -s "$TMP_DIR/as.log" ] && "$OBJDUMP" -d --no-show-raw-insn "$TMP_DIR/sysv.o" > "$TMP_DIR/sysv_obj.dis" 2>/dev/null; then
@@ -109,6 +116,8 @@ elif [ "$NEED_ELF" = 1 ]; then
   exit 1
 else
   echo "NOTE: p119 no x86-64 objdump / assembler on $HOST; ELF listings and --obj == text skipped"
+fi
+
 fi
 
 # 2. Checker self-test on QBE output of mutated fixtures.
@@ -160,6 +169,8 @@ for m in missed wrong nospill; do
   if [ "$CROSS" = 1 ]; then
     "$QBE" -t amd64_sysv -o "$TMP_DIR/$m.s" "$TMP_DIR/$m.ssa"
   fi
+  # The standalone ELF comparison below needs only missed.o.
+  [ "$HOST_CHECKS" = 1 ] || [ "$m" = missed ] || continue
   "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/$m.o" "$TMP_DIR/$m.ssa"
 done
 if [ "$CROSS" = 1 ]; then
@@ -221,6 +232,12 @@ done
 check elfeq "$TMP_DIR/datum42.o" "$TMP_DIR/datum42.o" > /dev/null
 reject "objects differing in a global data symbol" "referenced data differs" check elfeq "$TMP_DIR/datum42.o" "$TMP_DIR/datum99.o"
 fi
+NB="$ROOT_DIR/benchmarks/pion/nbody.pion"
+if [ "$HOST_CHECKS" = 0 ]; then
+  # The two release SSA files feed the standalone x86 checks in section 4.
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/p119_release.ssa" -o "$TMP_DIR/p119_release" "$DIR/p119.pion"
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/nbody.ssa" -o "$TMP_DIR/nbody" "$NB"
+else
 if [ "$ELF" = 1 ]; then
   for m in missed wrong nospill; do
     "$OBJDUMP" -d --no-show-raw-insn "$TMP_DIR/$m.o" > "$TMP_DIR/$m.dis"
@@ -297,7 +314,6 @@ for MODE in dev release; do
   fi
   echo "p119.pion $MODE: $(wc -l < "$TMP_DIR/p119_$MODE.out" | tr -d ' ') lines equal pion_ref.c"
 done
-NB="$ROOT_DIR/benchmarks/pion/nbody.pion"
 "$CC_BIN" -O2 -ffp-contract=off -o "$TMP_DIR/nbody_c" "$ROOT_DIR/benchmarks/c/nbody.c" -lm
 "$TMP_DIR/nbody_c" > "$TMP_DIR/nbody_c.out"
 "$PIONC" build --release --emit-ssa "$TMP_DIR/nbody.ssa" -o "$TMP_DIR/nbody" "$NB"
@@ -307,11 +323,17 @@ if ! diff -u "$TMP_DIR/nbody_c.out" "$TMP_DIR/nbody.out" >&2; then
   exit 1
 fi
 echo "p119 nbody --release: $(tr '\n' ' ' < "$TMP_DIR/nbody.out")(= C)"
+fi
 if [ "$CROSS" = 1 ]; then
   "$QBE" -t amd64_sysv -o "$TMP_DIR/p119_release.s" "$TMP_DIR/p119_release.ssa"
   check pion "p119.pion --release amd64_sysv" "$TMP_DIR/p119_release.s" '*:subsd,divsd,subss,divss:1'
   "$QBE" -t amd64_sysv -o "$TMP_DIR/nbody.s" "$TMP_DIR/nbody.ssa"
   check pion "nbody --release amd64_sysv" "$TMP_DIR/nbody.s" 'pion_fn_advance:subsd:3'
+fi
+
+if [ "$HOST_CHECKS" = 0 ]; then
+  echo "PASS: p119_amd64_fp_rhs_load_fold (standalone x86 checks)"
+  exit 0
 fi
 
 # 5. ASan + UBSan QBE.

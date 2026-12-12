@@ -75,6 +75,12 @@ case "$HOST_S/$HOST_M" in
   *) HT="" ;;
 esac
 
+HOST_CHECKS=1
+if [ "$HT" = arm64_apple ] && [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+  HOST_CHECKS=0
+fi
+
+if [ "$HOST_CHECKS" = 1 ]; then
 # 1a. Rejected inputs: exit status 1 and exactly one diagnostic line.
 NERR=0
 while IFS="$(printf '\t')" read -r name want; do
@@ -201,10 +207,12 @@ if host_s in ("Linux", "Darwin"):
 print("p116 extra: adjacent/ws floats, loadopt tmp-reloc alias parity (5 targets), pipe streaming OK")
 PYEOF
 
+fi
+
 # 1b3. >64 live phis on a loop header (union_succ_in fallback) + -d L/-d S/-d R smoke across 5 targets.
-python3 -E - "$QBE" "$TMP_DIR" <<'PYEOF'
+python3 -E - "$QBE" "$TMP_DIR" "$HOST_CHECKS" <<'PYEOF'
 import os, subprocess, sys
-qbe, tmp = sys.argv[1], sys.argv[2]
+qbe, tmp, host_checks = sys.argv[1:]
 lines = [
     "export function l $many_phis(l %n, l %seed) {",
     "@start",
@@ -241,6 +249,8 @@ lines += [
 ]
 p = os.path.join(tmp, "many_phis.ssa")
 open(p, "w").write("\n".join(lines) + "\n")
+if host_checks == "0":
+    sys.exit(0)
 for tgt in ("amd64_sysv", "arm64_apple", "arm64", "amd64_win", "arm64_win"):
     r = subprocess.run([qbe, "-t", tgt, "--obj", p, "-o", os.path.join(tmp, f"mp_{tgt}.o")],
                        capture_output=True, text=True)
@@ -254,6 +264,7 @@ for flag in ("L", "S", "R"):
 print("p116 many_phis: 72 live loop phis (5 --obj targets + -d L/S/R) OK")
 PYEOF
 
+if [ "$HOST_CHECKS" = 1 ]; then
 # 1c + 2. Host execution against the C references.
 EXPECT_RUN="lex 40
 multifile 59
@@ -373,6 +384,12 @@ else
   echo "NOTE: node unavailable; skipping p116 Wasm32 checks"
 fi
 
+else
+  # Section 3 compares these two SSA inputs too, without running the binaries.
+  "$PIONC" build --emit-ssa "$TMP_DIR/prog_dev.ssa" -o "$TMP_DIR/prog_ssa_dev" "$DIR/prog"
+  "$PIONC" build --release --emit-ssa "$TMP_DIR/prog_release.ssa" -o "$TMP_DIR/prog_ssa_release" "$DIR/prog"
+fi
+
 # Sanitizer probes (a missing sanitizer only skips with PION_REQUIRE_SANITIZERS unset).
 ASAN=0
 if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=address -o "$TMP_DIR/asan_probe" 2>/dev/null \
@@ -390,7 +407,7 @@ if [ "$ASAN" = 1 ] && printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -f
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
   fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1) but $CC_BIN cannot build one"
 fi
-if [ "$ASAN" = 1 ]; then
+if [ "$HOST_CHECKS" = 1 ] && [ "$ASAN" = 1 ]; then
   CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
   for MODE in "" --release; do
     "$PIONC" build $MODE --emit-obj "$TMP_DIR/prog.o" "$PROG"
@@ -407,7 +424,10 @@ fi
 TARGETS="amd64_sysv arm64_apple arm64 amd64_win"
 CHECK_TARGETS="$TARGETS"
 EXPECTED=36  # 6 inputs x (4 text + 2 object routes)
-if [ "$HT" = arm64_apple ] && [ "${PION_P116_ALL:-0}" != 1 ]; then
+if [ "$HOST_CHECKS" = 0 ]; then
+  CHECK_TARGETS="amd64_sysv arm64 amd64_win"
+  EXPECTED=24  # 6 inputs x (3 text + 1 object route)
+elif [ "$HT" = arm64_apple ] && [ "${PION_P116_ALL:-0}" != 1 ]; then
   CHECK_TARGETS=arm64_apple
   EXPECTED=12  # 6 inputs x (Apple text + object)
 fi
@@ -496,7 +516,7 @@ for T in $CHECK_TARGETS; do
   echo "p116 checking QBE $T: outputs == out/qbe (also with general phi liveness), sunk homes $SUNK"
 done
 [ "$NOUT" -eq "$EXPECTED" ] || fail "compared $NOUT outputs, want $EXPECTED"
-python3 -E - "$STATS" "$EXPECTED" <<'PYEOF'
+python3 -E - "$STATS" "$EXPECTED" "$CHECK_TARGETS" <<'PYEOF'
 import sys
 tot = {}
 lines = [ln.split() for ln in open(sys.argv[1]).read().split('\n') if ln.strip()]
@@ -507,13 +527,21 @@ for ln in lines:
         raise SystemExit(f"FAIL: p116 malformed stat line {ln}")
     for k, v in zip(ln[0::2], ln[1::2]):
         tot[k] = tot.get(k, 0) + int(v)
-need = ['live_calls', 'live_blocks', 'live_skips', 'phi_fns', 'phi_cands', 'phi_bits', 'gpr_fns', 'gpr_blocks']
+need = ['live_calls', 'live_blocks', 'live_skips', 'phi_fns', 'phi_cands', 'phi_bits']
+# Only arm64/macho.c increments these counters. The daily non-Apple
+# replay must leave both at zero, whereas the merge and full runs exercise both.
+gpr = ['gpr_fns', 'gpr_blocks']
+if 'arm64_apple' in sys.argv[3].split():
+    need += gpr
+elif any(tot.get(k) != 0 for k in gpr):
+    raise SystemExit(f"FAIL: p116 unexpected Mach-O counters in non-Apple replay: {tot}")
 zero = [k for k in need if tot.get(k, 0) <= 0]
 if zero or tot.get('phi_general', -1) != 0:
     raise SystemExit(f"FAIL: p116 checking QBE counters {tot}: {zero} must be > 0, phi_general must be 0")
 print("p116 oracles: " + ", ".join(f"{k} {tot[k]}" for k in need + ['phi_general']))
 PYEOF
 
+if [ "$HOST_CHECKS" = 1 ]; then
 # 4. Text outputs assemble for every target clang can assemble for.
 printf '\t.text\n\tnop\n' > "$TMP_DIR/probe.s"
 NASM=0
@@ -539,5 +567,7 @@ for T in $TARGETS; do
   fi
 done
 echo "p116 assembled $NASM text outputs"
+
+fi
 
 echo "PASS: p116_qbe_compile_speed_parity"

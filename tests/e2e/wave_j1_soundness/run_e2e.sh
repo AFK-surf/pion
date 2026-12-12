@@ -45,7 +45,21 @@ if [ -n "${PION_SHARD:-}" ]; then
   SHARD_IDX="${PION_SHARD%%/*}"
   SHARD_CNT="${PION_SHARD#*/}"
 fi
+# Only 51e in bucket 2/6 links native ASan objects. Keep the other buckets
+# and direct and Linux runs unchanged. The daily replay omits only 51e.
+RC_ONLY=0
+CHECK_RC=1
+if [ "${PION_SHARD:-}" = 2/6 ] && [ "$(uname -s)" = Darwin ]; then
+  if [ "${PION_OFFLOAD_ONLY:-0}" = 1 ]; then
+    CHECK_RC=0
+  elif [ "${PION_J1_RC_ONLY:-0}" = 1 ]; then
+    RC_ONLY=1
+  fi
+fi
 shard_has() {
+  if [ "$RC_ONLY" = 1 ]; then
+    case "$1" in 2|8|14|20|26|32|38|44|56) return 1 ;; esac
+  fi
   [ "$SHARD_CNT" -le 1 ] || [ $(( $1 % SHARD_CNT )) -eq "$SHARD_IDX" ]
 }
 
@@ -7823,10 +7837,11 @@ echo "  R51 ground-truth call_pkg unification (local 42x5, xpkg 10-case matrix, 
 
 fi
 if shard_has 50; then
-echo "=== Wave J1 E2E [51/51]: R52 Astra #1-#5 + Opus Note 2 (Option::None/Some hygiene, call_nonlocal builtin/probe, non-exact hot CAS, const-closure RC guard, q1/q2 & match/is shadow) ==="
+if [ "$RC_ONLY" = 0 ]; then
+echo "=== Wave J1 E2E [51/51]: R52 Astra + Opus Note 2 (Option::None/Some hygiene, call_nonlocal builtin/probe, non-exact hot CAS, const-closure RC guard=$CHECK_RC, q1/q2 & match/is shadow) ==="
 mkdir -p "$TMP_DIR/r52_opt" "$TMP_DIR/r52_bi" "$TMP_DIR/r52_probe" \
   "$TMP_DIR/r52_nonex_cyc" "$TMP_DIR/r52_nonex_cas" \
-  "$TMP_DIR/r52_rc" "$TMP_DIR/r52_q12" \
+  "$TMP_DIR/r52_q12" \
   "$TMP_DIR/r52_mis_cyc" "$TMP_DIR/r52_mis_cas"
 
 # 51a: Astra #1 — local `None` / `Some` must not hijack synthesized optional `Option::None` / `Option::Some`
@@ -7920,6 +7935,9 @@ sed 's/fn make_b() -> Int { 7 }/fn make_b() -> Int { 9 }/' "$TMP_DIR/r52_nonex_c
 PION_CACHE_DIR="$TMP_DIR/cas_r52_nonex" "$PIONC" build -o "$TMP_DIR/r52_nonex_h" "$TMP_DIR/r52_nonex_cas/a.pion" "$TMP_DIR/r52_nonex_cas/b.pion"
 test "$("$TMP_DIR/r52_nonex_h")" = "9"
 
+fi
+if [ "$CHECK_RC" = 1 ]; then
+mkdir -p "$TMP_DIR/r52_rc"
 # 51e: Astra #5 — unqualified `TFn` const call with early-return arg must not leak RC (ASan/LSan clean)
 wf > "$TMP_DIR/r52_rc/main.pion" <<'EOF'
 fn apply_impl(s : String, k : Int) -> Int { s.length() + k }
@@ -7950,11 +7968,15 @@ if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/r52_libpionrt
     r52_out=$("$TMP_DIR/r52_rc_asan")
     test "$r52_out" = "6"
   done
+  echo "  51e: const-closure RC native and ASan dev + release (OK)"
 elif [ "${PION_REQUIRE_SANITIZERS:-0}" = "1" ]; then
   echo "FAIL: PION_REQUIRE_SANITIZERS=1 but cc -fsanitize=address unavailable for [51e]" >&2
   exit 1
 fi
 
+fi
+
+if [ "$RC_ONLY" = 0 ]; then
 # 51f: Opus Note 2 — q1/q2 (generic F instantiated to String-returning & 1-arg closures) + match/is Int shadow cycle & CAS 7->9
 wf > "$TMP_DIR/r52_q12/main.pion" <<'EOF'
 fn READ() -> Int { 42 }
@@ -7997,8 +8019,9 @@ sed 's/fn make_b() -> Int { 7 }/fn make_b() -> Int { 9 }/' "$TMP_DIR/r52_mis_cas
 PION_CACHE_DIR="$TMP_DIR/cas_r52_mis" "$PIONC" build -o "$TMP_DIR/r52_mis_h" "$TMP_DIR/r52_mis_cas/a.pion" "$TMP_DIR/r52_mis_cas/b.pion"
 test "$("$TMP_DIR/r52_mis_h")" = "9:9"
 
-echo "  R52 Astra #1-#5 + Opus Note 2 (Option::None/Some 7:7:5, math_sqrt==3, probe==42, non-exact 7->9, const-clo RC==6, q1/q2==42:42, match/is 7:7->9:9) (OK)"
+echo "  R52 Astra + Opus Note 2 (Option::None/Some 7:7:5, math_sqrt==3, probe==42, non-exact 7->9, q1/q2==42:42, match/is 7:7->9:9) (OK)"
 
+fi
 fi
 if shard_has 51; then
 echo "=== Wave J1 E2E [52/52]: R53 final Astra #1-#2 (xpkg mono_pkg builtin isolation, pkg-const alias & unannotated closure param hot CAS 7->9) ==="
