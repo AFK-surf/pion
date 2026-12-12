@@ -72,7 +72,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      `[no_io] enabled = true` in `pion.toml` (§6) applies it to every production source of a package.
 5. **Agent-First Compiler Interface**:
    - `pionc check --json <path>` — compact JSON diagnostics (`file`, `line`, `col`, `code`, `message`, `expected`, `found`, `fixit`, plus machine-applicable `edits` when an exact patch is known), one object per diagnostic inside `{"ok":bool,"diagnostics":[...]}` (§5.1).
-   - `pionc query defs|sig|callers|deps|analyze --json <path>` — structured symbol table, exported signatures, call graph, package dependency graph, and typed analysis export (`types`, `fns`, `closures`);
+   - `pionc query defs|sig|callers|deps|analyze --json <path>` — structured symbol table, exported signatures, call graph, package dependency graph, and typed analysis export (`types`, `fns`, `closures`, `externs`, `tests`, `consts`);
      `<path>` may be a file, a package directory, or a whole `pion.toml` workspace (§5.2).
    - `pionc test --json <workspace>` runs every local package's tests in one report (§5.3);
      `pionc init <dir>` scaffolds a package that is check/test/run/fmt-clean;
@@ -1967,12 +1967,12 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - See `docs/diagnostics.md` for executable `before`/`after` examples of every core and `E_HABIT_*` diagnostic code (automatically verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### 5.2 `pionc query <kind> --json <path>`
-- `--include-tests` and `--package <name>` belong to `query types` only: every other kind refuses them (exit `1`, `{"ok":false,"error":"... applies to `pionc query types` only, not `pionc query <kind>`"}` under `--json`) rather than ignoring them.
+- `--package <name>` belongs to `query types` only, and `--include-tests` belongs to `query types` and `query analyze` only: every other kind refuses them (exit `1`, `{"ok":false,"error":"..."}` under `--json`) rather than ignoring them.
 - `defs`: `{"defs":[{"pkg":"...","name":"...","kind":"fn|struct|enum","pub":true,"file":"...","line":10,"sig":"..."}]}`
 - `sig`: compact `.pionsig` export table in JSON
 - `callers`: `{"callers":[{"fn":"...","calls":["..."]}]}` (workspace targets add `"pkg"` to every entry)
 - `deps`: `{"packages":[{"name":"...","deps":["..."],"sig_hash":"..."}]}`
-- `analyze`: runs the real `TypeChecker` (in analysis mode, zero overhead on normal `check`/`build`) and exports a typed call graph, struct/enum mutability metadata, and closure capture/call records in deterministic declaration order for external static auditors (such as `invar audit`):
+- `analyze`: `pionc query analyze [--include-tests] [--target <t>] [--locked] [--offline] [--json] <path>` — runs the real `TypeChecker` (in analysis mode, zero overhead on normal `check`/`build`) and exports a typed call graph, struct/enum mutability metadata, closure capture/call records, `extern` declarations, `test`/`bench` blocks, and top-level `let`/`#thread_local` initializers in deterministic declaration order for external static auditors (such as `invar audit`):
   ```json
   {
     "ok": true,
@@ -1990,9 +1990,31 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
         "calls":[{"target":"signals::Signal::get","line":18,"col":30}],
         "capture_uses":[{"name":"count","methods":[],"field_gets":[],"escaped":true}]
       }
+    ],
+    "externs": [
+      {"pkg":"app","name":"c_get","abi":"C","c_symbol":"getenv","wasm_import_mod":"","wasm_import_name":"","has_body":false,"is_pub":false,"no_io":false,"file":"src/main.pion","line":1}
+    ],
+    "tests": [
+      {"pkg":"app","name":"smoke","kind":"test","has_world":true,"no_io":false,"file":"src/main_test.pion","line":1,"calls":[{"target":"std/os::env_get","line":2,"col":11}]}
+    ],
+    "consts": [
+      {"pkg":"app","name":"DEFAULT_ENV","is_pub":false,"is_thread_local":false,"no_io":false,"file":"src/main.pion","line":2,"calls":[{"target":"app::c_get","line":2,"col":20}]}
     ]
   }
   ```
+  - Inputs: a single `pion.toml` package or workspace root, or one or more manifestless `.pion` files or directories analyzed as one package.
+    A single manifestless directory with `src/` reads its root and `src/` files;
+    several manifestless directories read their own files only, not `src/`.
+    Several inputs of which any holds a `pion.toml` are refused (exit `1`, `{"ok":false,"error":"..."}` under `--json`) rather than merged across manifests;
+    so is an input that fails to load (for example a `path` dependency whose directory is missing).
+  - Each workspace package is type-checked against exactly its own production closure (its `[dependencies]` and theirs), never against a package it does not depend on or itself, as `pionc check` does.
+  - With `--include-tests`, every input follows the isolation of `pionc check --include-tests`: production files are checked first, without `*_test.pion` or `[dev-dependencies]`.
+    A local workspace package whose production check passed, and whose test closure (its production closure plus its `[dev-dependencies]` and their production closures) did, and that has `*_test.pion` files, is then analyzed in its test view (`*_test.pion` appended, `[dev-dependencies]` importable from `*_test.pion` only, dev-dependency aliases resolved to canonical package names in `calls[].target`), whose records replace its production ones.
+    Manifestless inputs (a package directory with or without `src/`, several directories, or files) do the same with the `*_test.pion` files of each directory input.
+    A package whose production check fails keeps its production records and diagnostics, and its test files are not analyzed.
+  - `externs` lists every `extern` declaration (both bodyless imports and bodied exports, including `#wasm_import` module/name metadata);
+    `tests` lists every `test` (`"kind":"test"`) and `bench` (`"kind":"bench"`) block with `has_world` and direct `calls` (closures inside `bench` blocks carry `"enclosing_fn":"<pkg>::bench::<name>"`, and inside `test` blocks `"<pkg>::test::<name>"`);
+    `consts` lists every top-level `let` and `#thread_local let` with its initializer `calls`.
   - `has_mut_fields` is true when a `struct`/`enum` directly or transitively contains a `mut` field or mutable container (`Array`, `FixedArray`, `Map`, `Bytes`, `StringBuilder`), with cycle protection for self-referential types.
   - `captures` lists outer lexical variables referenced inside a closure (penetrating nested blocks and nested closures);
     `calls` on a function or closure records only direct canonical calls (`pkg::fn`, `pkg::Type::method`, `Trait::Type::method`, `pkg::Enum::Variant`, `builtin::...`, `closure::name`) without mixing nested closure calls into outer scopes.
@@ -2593,6 +2615,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
       Testing `m2 -> m1` never imports or links `m1`'s dev-dependencies into `m2`'s tests.
       Test and lint graphs are topologically ordered with dev edges included, so a dev-dependency that (transitively) depends on the package under test is `E_IMPORT_CYCLE`.
     - **Never part of production**: `pionc build`, `run`, `check`, `bench`, `doc`, `query`, `extract-lean` and Wasm builds do not read, fetch, type-check, compile or link `[dev-dependencies]` (a missing dev-dependency directory or unreachable git URL does not affect them), so their CAS keys and outputs are identical to a manifest without the table.
+      The exceptions are `pionc check --include-tests` and `pionc query analyze --include-tests`, which load them for the test view of each local package only (§5.2).
     - **Visibility**: in the test compilation a dev edge's alias is `dev:<name>` (`manifest_dev_dep_alias`;
       never a valid dependency name), which the type checker resolves as `<name>` for `*_test.pion` files only: `import "<name>"` from any other file is `E_DEV_DEPENDENCY_IMPORT`, and fix-its never suggest a dev alias for a production file.
       Because import aliases are package-wide, a package with `[dev-dependencies]` also re-checks its production files alone against its production imports during `pionc test` / `pionc lint` (on a `testmeta` miss), so a production file reaching a dev-dependency by an alias a test file imported, or by importing a package only a dev-dependency depends on, fails exactly as under `pionc build` (`E_UNKNOWN_PACKAGE` / unknown symbol). Under production commands every such use is `E_UNKNOWN_PACKAGE`.

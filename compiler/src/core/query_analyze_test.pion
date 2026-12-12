@@ -988,3 +988,211 @@ test "query analyze: capture_uses nested closure isolation, C-style for scoping,
     true,
   )
 }
+
+///|
+test "query analyze: externs, tests/bench, consts/#thread_local, shadowing, and pub use targets" {
+  let base_src =
+    #|pub extern "C" fn raw_env() -> Int = "c_raw_env"
+    #|
+    #|pub fn read_env() -> Int {
+    #|  raw_env()
+    #|}
+  let facade_src =
+    #|import "base"
+    #|
+    #|pub use base::read_env as env_alias
+    #|pub use base::raw_env
+  let app_src =
+    #|import "facade"
+    #|
+    #|extern "C" fn plain_c() -> Int
+    #|extern "C" fn custom_c() -> Int = "my_custom_sym"
+    #|#wasm_import("host_mod", "host_fn")
+    #|extern "C" fn wasm_imp() -> Int
+    #|#no_io
+    #|pub extern "C" fn exported_c(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|
+    #|fn helper() -> Int {
+    #|  plain_c() + custom_c() + wasm_imp()
+    #|}
+    #|
+    #|fn read_env() -> Int {
+    #|  exported_c(1)
+    #|}
+    #|
+    #|pub let TOP_VAL : Int = helper() + facade::env_alias()
+    #|
+    #|#thread_local
+    #|let TL_VAL : Int = facade::raw_env()
+    #|
+    #|test "plain test" {
+    #|  let env_alias = fn() -> Int {
+    #|    1
+    #|  }
+    #|  let _ = env_alias()
+    #|  let _ = read_env()
+    #|  let _ = facade::env_alias()
+    #|}
+    #|
+    #|test "world test" (w : World) {
+    #|  let _ = w
+    #|  let _ = facade::raw_env()
+    #|}
+    #|
+    #|bench "hot bench" {
+    #|  let seed = helper()
+    #|  let run = fn() -> Int {
+    #|    seed + custom_c()
+    #|  }
+    #|  bench_loop {
+    #|    let _ = run()
+    #|    let _ = plain_c()
+    #|  }
+    #|}
+  let cr_base = check_source_files_with_imports_ex(
+    "base",
+    ["base/src/lib.pion"],
+    [base_src],
+    [],
+    true,
+    true,
+  )
+  assert_eq(cr_base.diagnostics.length(), 0)
+  let cr_facade = check_source_files_with_imports_ex(
+    "facade",
+    ["facade/src/lib.pion"],
+    [facade_src],
+    [ImportedPkg::{ name: "base", tc: cr_base.tc }],
+    true,
+    true,
+  )
+  assert_eq(cr_facade.diagnostics.length(), 0)
+  let cr_app = check_source_files_with_imports_ex(
+    "app",
+    ["app/src/main.pion"],
+    [app_src],
+    [
+      ImportedPkg::{ name: "base", tc: cr_base.tc },
+      ImportedPkg::{ name: "facade", tc: cr_facade.tc },
+    ],
+    true,
+    true,
+  )
+  assert_eq(cr_app.diagnostics.length(), 0)
+  let json = query_analyze_packages_json([cr_base, cr_facade, cr_app], [])
+  assert_eq(qa_has(json, "\"ok\":true"), true)
+  assert_eq(qa_has(json, "@canon:"), false)
+
+  // externs: bodyless default, bodyless custom symbol, #wasm_import, bodied pub #no_io
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"base\",\"name\":\"raw_env\",\"abi\":\"C\",\"c_symbol\":\"c_raw_env\",\"wasm_import_mod\":\"\",\"wasm_import_name\":\"\",\"has_body\":false,\"is_pub\":true,\"no_io\":false,\"file\":\"base/src/lib.pion\",\"line\":1}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"plain_c\",\"abi\":\"C\",\"c_symbol\":\"plain_c\",\"wasm_import_mod\":\"\",\"wasm_import_name\":\"\",\"has_body\":false,\"is_pub\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":3}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"custom_c\",\"abi\":\"C\",\"c_symbol\":\"my_custom_sym\",\"wasm_import_mod\":\"\",\"wasm_import_name\":\"\",\"has_body\":false,\"is_pub\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":4}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"wasm_imp\",\"abi\":\"C\",\"c_symbol\":\"wasm_imp\",\"wasm_import_mod\":\"host_mod\",\"wasm_import_name\":\"host_fn\",\"has_body\":false,\"is_pub\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":6}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"exported_c\",\"abi\":\"C\",\"c_symbol\":\"exported_c\",\"wasm_import_mod\":\"\",\"wasm_import_name\":\"\",\"has_body\":true,\"is_pub\":true,\"no_io\":true,\"file\":\"app/src/main.pion\",\"line\":8}",
+    ),
+    true,
+  )
+
+  // a bodied extern is also a fn: both records carry its `#no_io`
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"exported_c\",\"file\":\"app/src/main.pion\",\"line\":8,\"no_io\":true,\"calls\":[]}",
+    ),
+    true,
+  )
+
+  // consts: top-level let and #thread_local let with canonical pub use target
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"TOP_VAL\",\"is_pub\":true,\"is_thread_local\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":20,\"calls\":[{\"target\":\"app::helper\",\"line\":20,\"col\":31},{\"target\":\"base::read_env\",\"line\":20,\"col\":53}]}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"TL_VAL\",\"is_pub\":false,\"is_thread_local\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":23,\"calls\":[{\"target\":\"base::raw_env\",\"line\":23,\"col\":35}]}",
+    ),
+    true,
+  )
+
+  // tests: local closure/fn shadowing vs canonical pub use target, World test, bench + bench_loop
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"plain test\",\"kind\":\"test\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":25,\"calls\":[{\"target\":\"closure::env_alias\",\"line\":29,\"col\":20},{\"target\":\"app::read_env\",\"line\":30,\"col\":19},{\"target\":\"base::read_env\",\"line\":31,\"col\":28}]}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"world test\",\"kind\":\"test\",\"has_world\":true,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":34,\"calls\":[{\"target\":\"base::raw_env\",\"line\":36,\"col\":26}]}",
+    ),
+    true,
+  )
+  assert_eq(
+    qa_has(
+      json,
+      "{\"pkg\":\"app\",\"name\":\"hot bench\",\"kind\":\"bench\",\"has_world\":false,\"no_io\":false,\"file\":\"app/src/main.pion\",\"line\":39,\"calls\":[{\"target\":\"app::helper\",\"line\":40,\"col\":20},{\"target\":\"closure::run\",\"line\":45,\"col\":16},{\"target\":\"app::plain_c\",\"line\":46,\"col\":20}]}",
+    ),
+    true,
+  )
+
+  // closures enclosing_fn distinguishes test vs bench
+  assert_eq(qa_has(json, "\"enclosing_fn\":\"app::test::plain test\""), true)
+  assert_eq(qa_has(json, "\"enclosing_fn\":\"app::bench::hot bench\""), true)
+  assert_eq(qa_has(json, "\"enclosing_fn\":\"app::bench::hot bench\",\"file\":\"app/src/main.pion\",\"line\":41"), true)
+}
+
+///|
+test "query analyze: user strings that contain `@canon:` are kept as written" {
+  let src =
+    #|#wasm_import("mod@canon:123", "fn@canon:x")
+    #|extern "C" fn bridge() -> Int
+    #|
+    #|test "a@canon:b" {
+    #|  let f = fn() -> Int {
+    #|    bridge()
+    #|  }
+    #|  let _ = f()
+    #|}
+  let cr = check_source_files_with_imports_ex("meta", ["meta.pion"], [src], [], true, true)
+  assert_eq(cr.diagnostics.length(), 0)
+  let json = query_analyze_packages_json([cr], [])
+  assert_eq(qa_has(json, "\"wasm_import_mod\":\"mod@canon:123\",\"wasm_import_name\":\"fn@canon:x\""), true)
+  assert_eq(qa_has(json, "\"name\":\"a@canon:b\",\"kind\":\"test\""), true)
+  assert_eq(qa_has(json, "\"enclosing_fn\":\"meta::test::a@canon:b\""), true)
+  assert_eq(qa_has(json, "\"target\":\"meta::bridge\""), true)
+}

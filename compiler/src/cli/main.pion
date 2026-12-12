@@ -35819,6 +35819,59 @@ fn drv_exec_test_jobs(
 }
 
 ///|
+/// `pionc query analyze` of manifestless input, as `pionc check --include-tests`
+/// checks it: the production files first; only when they pass and the directories
+/// of `test_dirs` hold `*_test.pion` files, the production and test files together
+/// (the test view), whose analysis is printed instead. Returns the exit code.
+fn drv_query_analyze_manifestless(
+  world : World,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  test_dirs : Array[String],
+  query_json : Bool,
+) -> Int {
+  let cr = drv_tc_types(fn() {
+    check_source_files_with_imports_ex(pkg_name, paths, sources, [], false, true)
+  })
+  let t_paths : Array[String] = []
+  let t_sources : Array[String] = []
+  let mut i = 0
+  while i < paths.length() {
+    t_paths.push(paths[i])
+    t_sources.push(sources[i])
+    i = i + 1
+  }
+  i = 0
+  while i < test_dirs.length() {
+    match drv_append_test_sources(world, test_dirs[i], t_paths, t_sources) {
+      Err(msg) => return drv_cmd_fail(world, query_json, msg)
+      Ok(_) => ()
+    }
+    i = i + 1
+  }
+  let out = if cr.diagnostics.length() > 0 || t_paths.length() == paths.length() {
+    cr
+  } else {
+    drv_tc_types(fn() {
+      check_source_files_with_imports_ex(pkg_name, t_paths, t_sources, [], false, true)
+    })
+  }
+  io_println(world, query_analyze_packages_json([out], out.diagnostics))
+  if out.diagnostics.length() == 0 { 0 } else { 1 }
+}
+
+///|
+/// The name `pionc query analyze` gives the workspace package `canon` (its declared
+/// name unless two packages declare the same one).
+fn drv_query_aname(canon_to_aname : Map[String, String], canon : String) -> String {
+  match canon_to_aname.get(canon) {
+    Some(v) => v
+    None => canon
+  }
+}
+
+///|
 struct DrvTrans {
   topo : Array[Array[Int]]
   names : Array[Array[String]]
@@ -52657,7 +52710,8 @@ fn drv_usage_text() -> String {
   "usage:\n" +
   "  pionc check [--fix] [--include-tests] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--jobs <n>] [--json] [input1 ...]\n" +
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
-  "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
+  "  pionc query defs|sig|callers|deps [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
+  "  pionc query analyze [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
   "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
@@ -53774,14 +53828,22 @@ fn drv_main_dispatch(world : World) -> Int {
       Err(msg) => return drv_cmd_fail(world, query_json, msg)
       Ok(_) => ()
     }
-    // Only `query types` selects a package or adds the test files; the other kinds would
-    // ignore them, so they are refused instead.
-    if kind != "types" && (include_tests || pkg_given) {
+    // Only `query types` accepts `--package`, and only `query types` / `query analyze`
+    // accept `--include-tests`; the other kinds would ignore them, so they are refused instead.
+    if pkg_given && kind != "types" {
       return drv_cmd_fail(
         world,
         query_json,
-        (if include_tests { "--include-tests" } else { "--package" }) +
-        " applies to `pionc query types` only, not `pionc query " +
+        "--package applies to `pionc query types` only, not `pionc query " +
+        kind +
+        "`",
+      )
+    }
+    if include_tests && kind != "types" && kind != "analyze" {
+      return drv_cmd_fail(
+        world,
+        query_json,
+        "--include-tests applies to `pionc query types` and `pionc query analyze` only, not `pionc query " +
         kind +
         "`",
       )
@@ -53823,13 +53885,41 @@ fn drv_main_dispatch(world : World) -> Int {
       )
     }
     if kind == "analyze" {
+      // A `pion.toml` package or workspace is analyzed alone: several inputs are
+      // manifestless files or directories only, never merged across manifests.
+      if targets.length() > 1 {
+        let mut mi = 0
+        while mi < targets.length() {
+          match drv_detect_manifest_dir(world, targets[mi]) {
+            Some(_) =>
+              return drv_cmd_fail(
+                world,
+                query_json,
+                "pionc query analyze takes a single pion.toml package or workspace root, not multiple inputs",
+              )
+            None => ()
+          }
+          mi = mi + 1
+        }
+      }
       if targets.length() == 1 {
         match drv_detect_manifest_dir(world, targets[0]) {
           Some(root_dir) =>
-            match drv_load_workspace_opts_target(world, root_dir, locked, offline, "", query_target) {
+            match drv_load_workspace_core(
+              world,
+              root_dir,
+              false,
+              "",
+              None,
+              "",
+              locked,
+              offline,
+              query_target,
+              false,
+              if include_tests { 2 } else { 0 },
+            ) {
               Err(msg) => {
-                io_eprintln(world, "error: " + msg)
-                return 1
+                return drv_cmd_fail(world, query_json, msg)
               }
               Ok(ws) => {
                 let nodes = ws.nodes
@@ -53868,24 +53958,28 @@ fn drv_main_dispatch(world : World) -> Int {
                   canon_to_aname.set(nd.name, aname)
                   dci = dci + 1
                 }
-                let imported : Array[ImportedPkg] = []
+                // Each package type-checks against exactly its own production closure
+                // (`trans.topo[k]`), as `pionc check` does: a package never sees a
+                // package it does not depend on, nor itself.
+                let trans = drv_trans_deps(nodes, topo.order)
+                let prod_imp : Array[ImportedPkg] = []
                 let checked_pkgs : Array[CheckedPackage] = []
-                let all_diags : Array[Diagnostic] = []
+                let pkg_diags : Array[Array[Diagnostic]] = []
                 let mut k = 0
                 while k < topo.order.length() {
                   let node = nodes[topo.order[k]]
-                  let aname = match canon_to_aname.get(node.name) {
-                    Some(v) => v
-                    None => node.name
+                  let aname = drv_query_aname(canon_to_aname, node.name)
+                  let imported : Array[ImportedPkg] = []
+                  let tk = trans.topo[k]
+                  let mut ui = 0
+                  while ui < tk.length() {
+                    imported.push(prod_imp[tk[ui]])
+                    ui = ui + 1
                   }
                   let a_dep_targets : Array[String] = []
                   let mut adi = 0
                   while adi < node.deps.length() {
-                    let dt = match canon_to_aname.get(node.deps[adi]) {
-                      Some(v) => v
-                      None => node.deps[adi]
-                    }
-                    a_dep_targets.push(dt)
+                    a_dep_targets.push(drv_query_aname(canon_to_aname, node.deps[adi]))
                     adi = adi + 1
                   }
                   let cr = drv_tc_types(fn() {
@@ -53900,13 +53994,103 @@ fn drv_main_dispatch(world : World) -> Int {
                       true,
                     )
                   })
+                  prod_imp.push(ImportedPkg::{ name: aname, tc: cr.tc })
+                  checked_pkgs.push(cr)
+                  pkg_diags.push(cr.diagnostics)
+                  k = k + 1
+                }
+                // `--include-tests`, as `pionc check --include-tests`: a local package
+                // whose production check passed, and whose whole test closure (its
+                // production closure plus its `[dev-dependencies]` and their production
+                // closures) did, is checked again with its `*_test.pion` files in the
+                // view its test compilation sees (`[dev-dependencies]` importable from
+                // test files only); that view's analysis replaces the production one.
+                if include_tests {
+                  k = 0
+                  while k < topo.order.length() {
+                    let node = nodes[topo.order[k]]
+                    if drv_check_pkg_tests_local(node) && pkg_diags[k].length() == 0 {
+                      let t_paths : Array[String] = []
+                      let t_sources : Array[String] = []
+                      match drv_append_test_sources_for(
+                        world,
+                        node.dir,
+                        node.target_rules,
+                        query_target,
+                        t_paths,
+                        t_sources,
+                      ) {
+                        Err(msg) => {
+                          return drv_cmd_fail(world, query_json, msg)
+                        }
+                        Ok(_) => ()
+                      }
+                      let closure = drv_test_closure(nodes, topo.order, trans, k)
+                      let mut closure_err = false
+                      let mut ci = 0
+                      while ci < closure.length() {
+                        if pkg_diags[closure[ci]].length() > 0 {
+                          closure_err = true
+                        }
+                        ci = ci + 1
+                      }
+                      if t_paths.length() > 0 && !closure_err {
+                        let aname = drv_query_aname(canon_to_aname, node.name)
+                        let tview = drv_node_test_view(node)
+                        let all_paths : Array[String] = []
+                        let all_sources : Array[String] = []
+                        let mut pi = 0
+                        while pi < node.paths.length() {
+                          all_paths.push(node.paths[pi])
+                          all_sources.push(node.sources[pi])
+                          pi = pi + 1
+                        }
+                        pi = 0
+                        while pi < t_paths.length() {
+                          all_paths.push(t_paths[pi])
+                          all_sources.push(t_sources[pi])
+                          pi = pi + 1
+                        }
+                        let t_imported : Array[ImportedPkg] = []
+                        ci = 0
+                        while ci < closure.length() {
+                          t_imported.push(prod_imp[closure[ci]])
+                          ci = ci + 1
+                        }
+                        let t_dep_targets : Array[String] = []
+                        let mut adi = 0
+                        while adi < tview.deps.length() {
+                          t_dep_targets.push(drv_query_aname(canon_to_aname, tview.deps[adi]))
+                          adi = adi + 1
+                        }
+                        let cr_t = drv_tc_types(fn() {
+                          check_source_files_with_imports_mapped(
+                            aname,
+                            all_paths,
+                            all_sources,
+                            t_imported,
+                            tview.dep_aliases,
+                            t_dep_targets,
+                            true,
+                            true,
+                          )
+                        })
+                        checked_pkgs[k] = cr_t
+                        pkg_diags[k] = cr_t.diagnostics
+                      }
+                    }
+                    k = k + 1
+                  }
+                }
+                let all_diags : Array[Diagnostic] = []
+                k = 0
+                while k < pkg_diags.length() {
+                  let pds = pkg_diags[k]
                   let mut di = 0
-                  while di < cr.diagnostics.length() {
-                    all_diags.push(cr.diagnostics[di])
+                  while di < pds.length() {
+                    all_diags.push(pds[di])
                     di = di + 1
                   }
-                  imported.push(ImportedPkg::{ name: aname, tc: cr.tc })
-                  checked_pkgs.push(cr)
                   k = k + 1
                 }
                 io_println(world, query_analyze_packages_json(checked_pkgs, all_diags))
@@ -53919,44 +54103,43 @@ fn drv_main_dispatch(world : World) -> Int {
           fs_is_dir(world, drv_join_path(targets[0], "src")) {
           match drv_load_pkg_dir_sources(world, targets[0]) {
             Err(msg) => {
-              io_eprintln(world, "error: " + msg)
-              return 1
+              return drv_cmd_fail(world, query_json, msg)
             }
-            Ok(pair) => {
-              let cr = drv_tc_types(fn() {
-                check_source_files_with_imports_ex(
-                  drv_basename_pkg(targets[0]),
-                  pair.paths,
-                  pair.sources,
-                  [],
-                  false,
-                  true,
-                )
-              })
-              io_println(world, query_analyze_packages_json([cr], cr.diagnostics))
-              return if cr.diagnostics.length() == 0 { 0 } else { 1 }
-            }
+            Ok(pair) =>
+              return drv_query_analyze_manifestless(
+                world,
+                drv_basename_pkg(targets[0]),
+                pair.paths,
+                pair.sources,
+                if include_tests { [targets[0]] } else { [] },
+                query_json,
+              )
           }
         }
       }
       match drv_load_targets(world, targets) {
         Err(msg) => {
-          io_eprintln(world, "error: " + msg)
-          return 1
+          return drv_cmd_fail(world, query_json, msg)
         }
         Ok(loaded) => {
-          let cr = drv_tc_types(fn() {
-            check_source_files_with_imports_ex(
-              loaded.pkg_name,
-              loaded.paths,
-              loaded.sources,
-              [],
-              false,
-              true,
-            )
-          })
-          io_println(world, query_analyze_packages_json([cr], cr.diagnostics))
-          return if cr.diagnostics.length() == 0 { 0 } else { 1 }
+          let test_dirs : Array[String] = []
+          if include_tests {
+            let mut ti = 0
+            while ti < targets.length() {
+              if fs_is_dir(world, targets[ti]) {
+                test_dirs.push(targets[ti])
+              }
+              ti = ti + 1
+            }
+          }
+          return drv_query_analyze_manifestless(
+            world,
+            loaded.pkg_name,
+            loaded.paths,
+            loaded.sources,
+            test_dirs,
+            query_json,
+          )
         }
       }
     }

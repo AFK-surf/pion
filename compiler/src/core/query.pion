@@ -2071,7 +2071,9 @@ fn analyze_write_calls_json(sb : StringBuilder, calls : Array[AnalyzeCallSite]) 
       sb.write_string(",")
     }
     sb.write_string("{\"target\":")
-    sb.write_string(json_quote(calls[i].target))
+    // Internal `@canon:` markers (`pub use` redirection) never reach the output;
+    // user strings (test names, link names, paths) are written as they are.
+    sb.write_string(json_quote(strip_canon_prefix(calls[i].target)))
     sb.write_string(",\"line\":")
     sb.write_string(calls[i].line.to_string())
     sb.write_string(",\"col\":")
@@ -2080,6 +2082,26 @@ fn analyze_write_calls_json(sb : StringBuilder, calls : Array[AnalyzeCallSite]) 
     i = i + 1
   }
   sb.write_string("]")
+}
+
+///|
+struct AnalyzeExternRec {
+  pkg : String
+  decl : ExternFnDecl
+}
+
+///|
+struct AnalyzeTestRec {
+  pkg : String
+  decl : TestDecl
+  calls : Array[AnalyzeCallSite]
+}
+
+///|
+struct AnalyzeConstRec {
+  pkg : String
+  decl : ConstDecl
+  calls : Array[AnalyzeCallSite]
 }
 
 ///|
@@ -2123,9 +2145,9 @@ pub fn query_analyze_packages_json(
             tcount = tcount + 1
             let has_mut = analyze_struct_has_mut_fields(tc, sd.name, [], Map([]))
             sb.write_string("{\"pkg\":")
-            sb.write_string(json_quote(pkg.name))
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
             sb.write_string(",\"name\":")
-            sb.write_string(json_quote(sd.name))
+            sb.write_string(json_quote(strip_canon_prefix(sd.name)))
             sb.write_string(",\"kind\":\"struct\",\"is_val\":")
             sb.write_string(if sd.is_val { "true" } else { "false" })
             sb.write_string(",\"has_mut_fields\":")
@@ -2143,9 +2165,9 @@ pub fn query_analyze_packages_json(
             tcount = tcount + 1
             let has_mut = analyze_enum_has_mut_fields(tc, ed.name, [], Map([]))
             sb.write_string("{\"pkg\":")
-            sb.write_string(json_quote(pkg.name))
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
             sb.write_string(",\"name\":")
-            sb.write_string(json_quote(ed.name))
+            sb.write_string(json_quote(strip_canon_prefix(ed.name)))
             sb.write_string(",\"kind\":\"enum\",\"is_val\":false,\"has_mut_fields\":")
             sb.write_string(if has_mut { "true" } else { "false" })
             sb.write_string(",\"file\":")
@@ -2164,9 +2186,12 @@ pub fn query_analyze_packages_json(
   }
   sb.write_string("]")
 
-  // 2. fns (and collect closures in deterministic order)
+  // 2. fns (and collect closures, externs, tests, consts in deterministic order)
   let all_closures : Array[AnalyzeClosureRec] = []
   let closure_tcs : Array[TypeChecker] = []
+  let all_externs : Array[AnalyzeExternRec] = []
+  let all_tests : Array[AnalyzeTestRec] = []
+  let all_consts : Array[AnalyzeConstRec] = []
   sb.write_string(",\"fns\":[")
   let mut fcount = 0
   pi = 0
@@ -2187,7 +2212,7 @@ pub fn query_analyze_packages_json(
             } else {
               fd.name
             }
-            let enc = pkg.name + "::" + short_name
+            let enc = strip_canon_prefix(pkg.name + "::" + short_name)
             let calls : Array[AnalyzeCallSite] = []
             analyze_walk_stmts(tc, enc, fd.body, calls, all_closures)
             if fcount > 0 {
@@ -2195,9 +2220,9 @@ pub fn query_analyze_packages_json(
             }
             fcount = fcount + 1
             sb.write_string("{\"pkg\":")
-            sb.write_string(json_quote(pkg.name))
+            sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
             sb.write_string(",\"name\":")
-            sb.write_string(json_quote(short_name))
+            sb.write_string(json_quote(strip_canon_prefix(short_name)))
             sb.write_string(",\"file\":")
             sb.write_string(json_quote(fd.span.file))
             sb.write_string(",\"line\":")
@@ -2223,7 +2248,7 @@ pub fn query_analyze_packages_json(
             while mi < id.methods.length() {
               let md = id.methods[mi]
               let short_name = w_trait + "::" + w_target + "::" + md.name
-              let enc = pkg.name + "::" + short_name
+              let enc = strip_canon_prefix(pkg.name + "::" + short_name)
               let calls : Array[AnalyzeCallSite] = []
               analyze_walk_stmts(tc, enc, md.body, calls, all_closures)
               if fcount > 0 {
@@ -2231,9 +2256,9 @@ pub fn query_analyze_packages_json(
               }
               fcount = fcount + 1
               sb.write_string("{\"pkg\":")
-              sb.write_string(json_quote(pkg.name))
+              sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
               sb.write_string(",\"name\":")
-              sb.write_string(json_quote(short_name))
+              sb.write_string(json_quote(strip_canon_prefix(short_name)))
               sb.write_string(",\"file\":")
               sb.write_string(json_quote(md.span.file))
               sb.write_string(",\"line\":")
@@ -2246,9 +2271,10 @@ pub fn query_analyze_packages_json(
               mi = mi + 1
             }
           }
-          DExternFn(ed) =>
+          DExternFn(ed) => {
+            all_externs.push(AnalyzeExternRec::{ pkg: strip_canon_prefix(pkg.name), decl: ed })
             if ed.has_body {
-              let enc = pkg.name + "::" + ed.name
+              let enc = strip_canon_prefix(pkg.name + "::" + ed.name)
               let calls : Array[AnalyzeCallSite] = []
               analyze_walk_stmts(tc, enc, ed.body, calls, all_closures)
               if fcount > 0 {
@@ -2256,26 +2282,32 @@ pub fn query_analyze_packages_json(
               }
               fcount = fcount + 1
               sb.write_string("{\"pkg\":")
-              sb.write_string(json_quote(pkg.name))
+              sb.write_string(json_quote(strip_canon_prefix(pkg.name)))
               sb.write_string(",\"name\":")
-              sb.write_string(json_quote(ed.name))
+              sb.write_string(json_quote(strip_canon_prefix(ed.name)))
               sb.write_string(",\"file\":")
               sb.write_string(json_quote(ed.span.file))
               sb.write_string(",\"line\":")
               sb.write_string(ed.span.line.to_string())
-              sb.write_string(",\"no_io\":false,\"calls\":")
+              sb.write_string(",\"no_io\":")
+              sb.write_string(if ed.no_io { "true" } else { "false" })
+              sb.write_string(",\"calls\":")
               analyze_write_calls_json(sb, calls)
               sb.write_string("}")
             }
+          }
           DConst(cd) => {
-            let enc = pkg.name + "::" + cd.name
-            let dummy : Array[AnalyzeCallSite] = []
-            analyze_walk_expr(tc, enc, cd.value, dummy, all_closures)
+            let enc = strip_canon_prefix(pkg.name + "::" + cd.name)
+            let calls : Array[AnalyzeCallSite] = []
+            analyze_walk_expr(tc, enc, cd.value, calls, all_closures)
+            all_consts.push(AnalyzeConstRec::{ pkg: strip_canon_prefix(pkg.name), decl: cd, calls: calls })
           }
           DTest(td) => {
-            let enc = pkg.name + "::test::" + td.name
-            let dummy : Array[AnalyzeCallSite] = []
-            analyze_walk_stmts(tc, enc, td.body, dummy, all_closures)
+            // The test name is the user's string, kept as written.
+            let enc = strip_canon_prefix(pkg.name) + (if td.is_bench { "::bench::" } else { "::test::" }) + td.name
+            let calls : Array[AnalyzeCallSite] = []
+            analyze_walk_stmts(tc, enc, td.body, calls, all_closures)
+            all_tests.push(AnalyzeTestRec::{ pkg: strip_canon_prefix(pkg.name), decl: td, calls: calls })
           }
           _ => ()
         }
@@ -2302,7 +2334,7 @@ pub fn query_analyze_packages_json(
     let cl = all_closures[ci]
     let tc = closure_tcs[ci]
     sb.write_string("{\"pkg\":")
-    sb.write_string(json_quote(cl.pkg))
+    sb.write_string(json_quote(strip_canon_prefix(cl.pkg)))
     sb.write_string(",\"enclosing_fn\":")
     sb.write_string(json_quote(cl.enclosing_fn))
     sb.write_string(",\"file\":")
@@ -2312,7 +2344,7 @@ pub fn query_analyze_packages_json(
     sb.write_string(",\"col\":")
     sb.write_string(cl.col.to_string())
     sb.write_string(",\"context_callee\":")
-    sb.write_string(json_quote(cl.context_callee))
+    sb.write_string(json_quote(strip_canon_prefix(cl.context_callee)))
     sb.write_string(",\"context_arg\":")
     sb.write_string(json_quote(cl.context_arg))
     sb.write_string(",\"captures\":[")
@@ -2330,7 +2362,7 @@ pub fn query_analyze_packages_json(
       sb.write_string(",\"is_mut\":")
       sb.write_string(if cap.is_mut { "true" } else { "false" })
       sb.write_string(",\"ty\":")
-      sb.write_string(json_quote(analyze_ty_to_string(tc, cap.ty)))
+      sb.write_string(json_quote(strip_canon_prefix(analyze_ty_to_string(tc, cap.ty))))
       sb.write_string(",\"is_val_struct\":")
       sb.write_string(if is_val { "true" } else { "false" })
       sb.write_string(",\"has_mut_fields\":")
@@ -2349,7 +2381,102 @@ pub fn query_analyze_packages_json(
     sb.write_string("}")
     ci = ci + 1
   }
+  sb.write_string("]")
+
+  // 4. externs
+  sb.write_string(",\"externs\":[")
+  let mut ei = 0
+  while ei < all_externs.length() {
+    if ei > 0 {
+      sb.write_string(",")
+    }
+    let er = all_externs[ei]
+    let ed = er.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(er.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(strip_canon_prefix(ed.name)))
+    sb.write_string(",\"abi\":")
+    sb.write_string(json_quote(ed.abi))
+    sb.write_string(",\"c_symbol\":")
+    sb.write_string(json_quote(ed.c_symbol))
+    sb.write_string(",\"wasm_import_mod\":")
+    sb.write_string(json_quote(ed.wasm_import_mod))
+    sb.write_string(",\"wasm_import_name\":")
+    sb.write_string(json_quote(ed.wasm_import_name))
+    sb.write_string(",\"has_body\":")
+    sb.write_string(if ed.has_body { "true" } else { "false" })
+    sb.write_string(",\"is_pub\":")
+    sb.write_string(if ed.is_pub { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if ed.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(ed.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(ed.span.line.to_string())
+    sb.write_string("}")
+    ei = ei + 1
+  }
+  sb.write_string("]")
+
+  // 5. tests
+  sb.write_string(",\"tests\":[")
+  let mut ti = 0
+  while ti < all_tests.length() {
+    if ti > 0 {
+      sb.write_string(",")
+    }
+    let tr = all_tests[ti]
+    let td = tr.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(tr.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(td.name))
+    sb.write_string(",\"kind\":")
+    sb.write_string(if td.is_bench { "\"bench\"" } else { "\"test\"" })
+    sb.write_string(",\"has_world\":")
+    sb.write_string(if test_decl_world_name(td) != "" { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if td.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(td.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(td.span.line.to_string())
+    sb.write_string(",\"calls\":")
+    analyze_write_calls_json(sb, tr.calls)
+    sb.write_string("}")
+    ti = ti + 1
+  }
+  sb.write_string("]")
+
+  // 6. consts
+  sb.write_string(",\"consts\":[")
+  let mut ki = 0
+  while ki < all_consts.length() {
+    if ki > 0 {
+      sb.write_string(",")
+    }
+    let cr = all_consts[ki]
+    let cd = cr.decl
+    sb.write_string("{\"pkg\":")
+    sb.write_string(json_quote(cr.pkg))
+    sb.write_string(",\"name\":")
+    sb.write_string(json_quote(strip_canon_prefix(cd.name)))
+    sb.write_string(",\"is_pub\":")
+    sb.write_string(if cd.is_pub { "true" } else { "false" })
+    sb.write_string(",\"is_thread_local\":")
+    sb.write_string(if cd.is_thread_local { "true" } else { "false" })
+    sb.write_string(",\"no_io\":")
+    sb.write_string(if cd.no_io { "true" } else { "false" })
+    sb.write_string(",\"file\":")
+    sb.write_string(json_quote(cd.span.file))
+    sb.write_string(",\"line\":")
+    sb.write_string(cd.span.line.to_string())
+    sb.write_string(",\"calls\":")
+    analyze_write_calls_json(sb, cr.calls)
+    sb.write_string("}")
+    ki = ki + 1
+  }
   sb.write_string("]}")
-  // Internal `@canon:` markers (from `pub use` redirection) never reach the output.
-  strip_canon_prefix(sb.to_string())
+  sb.to_string()
 }

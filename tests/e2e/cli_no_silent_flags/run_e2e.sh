@@ -1,7 +1,8 @@
 #!/bin/sh
 # E2E: options a command would ignore are refused, not swallowed (SPEC.md §5).
-#   1. `pionc query analyze|deps|defs|callers` refuse `--include-tests` and `--package`
-#      (only `query types` takes them), as text and as JSON (`--json`), exit 1.
+#   1. `pionc query deps|defs|callers` refuse `--include-tests` and `--package`, and
+#      `pionc query analyze` accepts `--include-tests` while refusing `--package`
+#      (only `query types` takes `--package`), as text and as JSON (`--json`), exit 1.
 #   2. `pionc check --server` refuses `--fix`, `--jobs` and `--json`.
 #   3. `pionc test` refuses `--isolate` with `--no-run`.
 #   The commands without the refused option still work.
@@ -38,11 +39,23 @@ printf 'test "one" {\n  debug_assert(one() == 1)\n}\n' > "$P/lib_test.pion"
 cd "$P"
 
 # 1. query
-for k in analyze deps defs callers; do
-  refused "--include-tests applies to \`pionc query types\` only, not \`pionc query $k\`" "$PIONC" query "$k" --include-tests .
+for k in deps defs callers; do
+  refused "--include-tests applies to \`pionc query types\` and \`pionc query analyze\` only, not \`pionc query $k\`" "$PIONC" query "$k" --include-tests .
   refused "--package applies to \`pionc query types\` only, not \`pionc query $k\`" "$PIONC" query "$k" --package p .
   refused '{"ok":false,"error":"--package applies to' "$PIONC" query "$k" --json -p p .
 done
+refused "--package applies to \`pionc query types\` only, not \`pionc query analyze\`" "$PIONC" query analyze --package p .
+refused '{"ok":false,"error":"--package applies to' "$PIONC" query analyze --json -p p .
+"$PIONC" query analyze --include-tests --json . | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert [(t["name"], t["kind"]) for t in d["tests"]] == [("one", "test")], d["tests"]
+' || fail "query analyze takes --include-tests"
+"$PIONC" query analyze --json . | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["tests"] == [], d["tests"]
+' || fail "query analyze without --include-tests lists no test"
 "$PIONC" query defs --json . | grep -q '"one"' || fail "query defs without the options"
 "$PIONC" query types --json --include-tests --package p . > /dev/null || fail "query types takes them"
 
