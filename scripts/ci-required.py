@@ -3,7 +3,7 @@ branch ruleset (merge queue) requires, on pull_request and merge_group alike.
 
   python3 scripts/ci-required.py verdict
       Reads NEEDS (`${{ toJSON(needs) }}`), EVENT (`github.event_name`),
-      MERGE_QUEUE (`vars.PION_MERGE_QUEUE`) and RUN_ATTEMPT (`github.run_attempt`);
+      REF (`github.ref`), MERGE_QUEUE (`vars.PION_MERGE_QUEUE`) and RUN_ATTEMPT (`github.run_attempt`);
       exits 1 with the reasons unless every job ended as the rules below allow.
   python3 scripts/ci-required.py self-test
 
@@ -13,7 +13,9 @@ Rules (fail-closed: anything not explicitly allowed is red):
     it must never turn into "every heavy job skipped, so green".
   * code_changed=false (only scripts/ci-ignored-paths.txt paths changed): every
     other job must be `skipped`.
-  * code_changed=true: every other job must be `success`, except
+  * A reuse_run_id is legal only on a queue-enabled main push with code_changed=true.
+    Every heavy job must then be skipped, and toolchain-publish must succeed or skip.
+  * Otherwise, code_changed=true: every other job must be `success`, except
       - with MERGE_QUEUE=on on pull_request: the macOS lane (`macos`) and the
         cross-host SSA parity job that needs it may be `skipped` (macOS runs in
         the merge queue, or on demand: ci-macos.yml);
@@ -29,7 +31,7 @@ Rules (fail-closed: anything not explicitly allowed is red):
     platform failure is re-queued (new group, new run) with a PR comment.
   * A job this script does not know is red (add it to JOBS below).
 """
-import json, os, sys
+import json, os, re, sys
 
 # Every job of ci.yml that `CI required` needs, and when it may be skipped
 # with code_changed=true: "pr-queue" (pull_request, MERGE_QUEUE=on),
@@ -50,7 +52,7 @@ JOBS = {
 }
 
 
-def verdict(needs, event, merge_queue, run_attempt):
+def verdict(needs, event, merge_queue, run_attempt, ref=""):
     errs = []
     q = merge_queue == "on"
     if event == "merge_group" and str(run_attempt) != "1":
@@ -64,6 +66,12 @@ def verdict(needs, event, merge_queue, run_attempt):
     if cc not in ("true", "false"):
         errs.append("`changes` gave code_changed=%r (want exactly 'true' or 'false')" % (cc,))
         return errs
+    reuse = ch["outputs"].get("reuse_run_id", "")
+    if reuse != "" and not (event == "push" and ref == "refs/heads/main" and q and cc == "true"
+                            and isinstance(reuse, str)
+                            and re.fullmatch(r"[1-9][0-9]{0,18}", reuse)):
+        errs.append("invalid reuse_run_id=%r for %s on %r (merge queue %s, code_changed=%s)" % (reuse, event, ref, merge_queue, cc))
+        return errs
     for job, info in sorted(needs.items()):
         if job == "changes":
             continue
@@ -71,9 +79,10 @@ def verdict(needs, event, merge_queue, run_attempt):
         if job not in JOBS:
             errs.append("unknown job `%s` (%s): add it to JOBS in scripts/ci-required.py" % (job, res))
             continue
-        if cc == "false":
+        if cc == "false" or (reuse and job != "toolchain-publish"):
             if res != "skipped":
-                errs.append("`%s` is %s although only ignored paths changed (want skipped)" % (job, res))
+                why = "reusing queue run " + reuse if reuse else "only ignored paths changed"
+                errs.append("`%s` is %s although %s (want skipped)" % (job, res, why))
             continue
         allowed = {"success"}
         if "any" in JOBS[job]:
@@ -87,6 +96,19 @@ def verdict(needs, event, merge_queue, run_attempt):
     missing = sorted(set(JOBS) - set(needs))
     if missing:
         errs.append("`CI required` does not need: %s" % ", ".join(missing))
+    return errs
+
+
+def wiring_errors(needs, env_vars):
+    errs = []
+    # The workflow also hands `changes`' result and output explicitly ([required-gate]):
+    # they must agree with NEEDS (a gate wired to the wrong job fails here).
+    ch = needs.get("changes") if isinstance(needs.get("changes"), dict) else {}
+    outputs = ch.get("outputs") or {}
+    for env, got in (("CHANGES_RESULT", ch.get("result")), ("CODE_CHANGED", outputs.get("code_changed")),
+                     ("REUSE_RUN_ID", outputs.get("reuse_run_id") or None)):
+        if env in env_vars and (env_vars[env] or None) != got:
+            errs.append("%s=%r disagrees with needs.changes (%r)" % (env, env_vars[env], got))
     return errs
 
 
@@ -137,15 +159,48 @@ def self_test():
         ("publish job failed on main", needs(over={"toolchain-publish": "failure"}), "push", "on", 1, False),
         ("publish job cancelled", needs(over={"toolchain-publish": "cancelled"}), "push", "", 1, False),
     ]
+    def reused(run="123", cc="true", over=None):
+        n = needs(cc, dict({j: "skipped" for j in JOBS}, **(over or {})))
+        n["changes"]["outputs"]["reuse_run_id"] = run
+        return n
+
+    normal = needs(over=push_skip)
+    normal["changes"]["outputs"]["reuse_run_id"] = ""
+    cases.extend([
+        ("explicit miss", normal, "push", "on", 1, True),
+        ("reuse, publishing off", reused(), "push", "on", 1, True),
+        ("reuse, published", reused("9"*19, over={"toolchain-publish": "success"}), "push", "on", 1, True),
+        ("reuse, queue off", reused(), "push", "off", 1, False),
+        ("reuse, docs only", reused(cc="false"), "push", "on", 1, False),
+        ("reuse, missing job", reused(over={"macos": None}), "push", "on", 1, False),
+        ("reuse, unknown job", reused(over={"unknown": "skipped"}), "push", "on", 1, False),
+    ])
+    for ev in ("pull_request", "merge_group", "workflow_dispatch"):
+        cases.append(("reuse on " + ev, reused(), ev, "on", 1, False))
+    for run in ("", "0", "01", "1 ", "1\n", "1a", "-1", "1"*20, 123, None):
+        cases.append(("bad reuse ID %r" % run, reused(run), "push", "on", 1, False))
+    for job in JOBS:
+        for result in ("success", "failure", "cancelled"):
+            if job != "toolchain-publish" or result != "success":
+                cases.append(("reuse with " + job + " " + result, reused(over={job: result}), "push", "on", 1, False))
     bad = 0
     for name, n, ev, q, att, want in cases:
-        got = not verdict(n, ev, q, att)
+        got = not verdict(n, ev, q, att, "refs/heads/main")
         if got != want:
             bad += 1
-            print("FAIL: ci-required self-test: %s -> %s, want %s (%s)" % (name, got, want, verdict(n, ev, q, att)))
+            print("FAIL: ci-required self-test: %s -> %s, want %s (%s)" % (name, got, want, verdict(n, ev, q, att, "refs/heads/main")))
+    for ref in ("", "refs/heads/dev", "refs/tags/main"):
+        if not verdict(reused(), "push", "on", 1, ref):
+            bad += 1
+            print("FAIL: ci-required accepted reuse on ref %r" % ref)
+    for n, explicit, want in ((reused(), "123", True), (reused(), "", False), (reused(), "124", False),
+                              (normal, "", True), (needs(), "", True), (normal, "123", False)):
+        if (not wiring_errors(n, {"REUSE_RUN_ID": explicit})) != want:
+            bad += 1
+            print("FAIL: ci-required wiring: %s vs %r" % (n["changes"], explicit))
     if bad:
         sys.exit(1)
-    print("[PASS] ci-required self-test (%d cases)" % len(cases))
+    print("[PASS] ci-required self-test (%d verdicts, 3 ref guards, 6 wiring cases)" % len(cases))
 
 
 def main(argv):
@@ -164,13 +219,8 @@ def main(argv):
     for job in sorted(needs):
         info = needs[job] if isinstance(needs[job], dict) else {}
         print("  %-28s %s %s" % (job, info.get("result"), json.dumps(info.get("outputs") or {})))
-    errs = verdict(needs, ev, q, att)
-    # The workflow also hands `changes`' result and output explicitly ([required-gate]):
-    # they must agree with NEEDS (a gate wired to the wrong job fails here).
-    ch = needs.get("changes") if isinstance(needs.get("changes"), dict) else {}
-    for env, got in (("CHANGES_RESULT", ch.get("result")), ("CODE_CHANGED", (ch.get("outputs") or {}).get("code_changed"))):
-        if env in os.environ and (os.environ[env] or None) != got:
-            errs.append("%s=%r disagrees with needs.changes (%r)" % (env, os.environ[env], got))
+    errs = verdict(needs, ev, q, att, os.environ.get("REF", ""))
+    errs.extend(wiring_errors(needs, os.environ))
     for e in errs:
         print("::error title=CI required::%s" % e)
     if errs:

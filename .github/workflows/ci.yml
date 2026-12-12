@@ -48,12 +48,19 @@ jobs:
     timeout-minutes: 3
     permissions:
       contents: read
+      actions: read # main push: check default-branch caches and queue run artifacts
       pull-requests: read # merge_group: the queued pull request's commit count
     outputs:
       code_changed: ${{ steps.decide.outputs.code_changed }}
       # vendor/qbe/** changed (or unknown): the x86_64 bootstrap also runs K1 on arm64_apple.
       qbe_changed: ${{ steps.decide.outputs.qbe_changed }}
       stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
+      reuse_run_id: ${{ steps.decide.outputs.reuse_run_id }}
+      reuse_art_darwin_arm64: ${{ steps.decide.outputs.reuse_art_darwin_arm64 }}
+      reuse_art_linux_x86_64: ${{ steps.decide.outputs.reuse_art_linux_x86_64 }}
+      reuse_art_linux_arm64: ${{ steps.decide.outputs.reuse_art_linux_arm64 }}
+      reuse_art_windows_x86_64: ${{ steps.decide.outputs.reuse_art_windows_x86_64 }}
+      reuse_art_windows_arm64: ${{ steps.decide.outputs.reuse_art_windows_arm64 }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -62,9 +69,14 @@ jobs:
         with:
           persist-credentials: false
           filter: blob:none
-          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /.github/actions/setup-pion/setup-pion-ci.py
+            /compiler/src/cli/cross.pion
+            /examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock
 
-      # Runs no code of the candidate tree: the commit-count rules are shell
+      # On PRs and merge groups, runs no code of the candidate tree: the commit-count rules are shell
       # here, and the ignored-path / stress decision runs the BASE commit's
       # scripts/ci-changes.py on the base's scripts/ci-ignored-paths.txt (a pull
       # request that edits them is judged by the old ones; none on the base:
@@ -80,22 +92,40 @@ jobs:
           MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
           PR_COMMITS: ${{ github.event.pull_request.commits }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
-          QUEUE_TOKEN: ${{ github.token }} # only for the one `gh api` call below, then unset
+          QUEUE_TOKEN: ${{ github.token }} # queue: PR commit count; main: read-only reuse discovery
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          PION_CACHE_PREFIXES: |
+            cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
+          no_reuse() {
+            printf '%s=\n' reuse_run_id reuse_art_darwin_arm64 reuse_art_linux_x86_64 reuse_art_linux_arm64 \
+              reuse_art_windows_x86_64 reuse_art_windows_arm64 >> "$GITHUB_OUTPUT"
+          }
           if [ "$EVENT" = push ]; then
             # push already left out ignored-only changes (on.push.paths-ignore).
             # With the merge queue on, the queue ran the vendor/qbe K1 cross-check
             # on this commit already; direct pushes to main run it fail-safe.
             if [ "$MERGE_QUEUE" = on ]; then
               QBE_CHANGED=false
+              # Bound the whole lookup, including DNS and pagination. Even a failed
+              # Python startup must leave the normal main jobs enabled.
+              if ! GH_TOKEN="$QUEUE_TOKEN" PION_MERGE_QUEUE="$MERGE_QUEUE" timeout 15s python3 -I scripts/ci-toolchain.py discover-reuse; then
+                echo "Queue discovery failed or timed out; running main jobs"
+                no_reuse
+              fi
             else
+              no_reuse
               QBE_CHANGED=true
             fi
             printf 'code_changed=true\nstress_pkgs=\nqbe_changed=%s\n' "$QBE_CHANGED" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
+          no_reuse
           if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = on ] && [ "$PR_COMMITS" != 1 ]; then
             echo "::error title=One commit per pull request::$PR_COMMITS commits: squash them into one (git reset --soft <base> && git commit) and force-push"
             exit 1
@@ -132,13 +162,13 @@ jobs:
 
   # macOS ARM64 bootstrap + 3 E2E shards (macos-lanes.yml). With the merge queue
   # on (repository variable PION_MERGE_QUEUE=on): skipped on pull requests (the
-  # queue runs it; on demand: ci-macos.yml), bootstrap only on a main push (its
-  # toolchain publish step; the queue already ran the E2E on that commit).
+  # queue runs it; on demand: ci-macos.yml), bootstrap only on a main push
+  # that cannot reuse the queue run (the queue already ran E2E).
   # Unset or `off`: exactly what ran before the merge queue (rollback switch).
   macos:
     name: macOS ARM64
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')
     uses: ./.github/workflows/macos-lanes.yml
     with:
       e2e: ${{ !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') }}
@@ -148,7 +178,7 @@ jobs:
     name: Self-hosting SSA macOS ARM64 == Linux x86_64 (byte-for-byte)
     runs-on: ubuntu-latest
     needs: [changes, macos, linux-x86_64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name != 'merge_group' && vars.PION_MERGE_QUEUE == 'on')
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name != 'merge_group' && vars.PION_MERGE_QUEUE == 'on')
     timeout-minutes: 3
     steps:
       - name: Record job start
@@ -185,7 +215,7 @@ jobs:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -222,7 +252,7 @@ jobs:
           TC_PID=$!
           sh scripts/check-ci-policy.sh \
             --default-branch main --forbid-pr-cache-save \
-            --isolate-write-jobs ci.yml:toolchain-publish=fefd82f26f5c7afc708da70c787cefce4a4873914fa158f03622efe1ac35a88b \
+            --isolate-write-jobs ci.yml:toolchain-publish=ee31e9e3e5660fdc6daa17e041f9365ff0a5558ddcc7b2f274bb854004d6b151 \
             --allow-legacy-shard macos-lanes.yml:macos-arm64-e2e=3 \
             --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
           sh scripts/check-ci-policy.sh --self-test
@@ -295,23 +325,29 @@ jobs:
             ~/.cache/pion-ci-zig-libs
           key: cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
           restore-keys: |
+            cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-full-
             cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
             cross-zig-0.17.1-linux-x64-prep-v5-
 
       - name: Zig cross prep (amd64_win executable for the Windows jobs)
+        id: zigprep
         timeout-minutes: 2
         run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
-      # the next run restores by prefix and continues from.
+      # the next run restores by prefix. Prefer full entries even over newer partial fills.
       - name: Digest of the cached Zig libraries (x64-prep)
         id: zigdigest
         if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: sh scripts/ci-zig-cache-digest.sh x64-prep "${{ steps.zigprep.outcome }}"
 
       - name: Save pinned Zig and its libraries (x64-prep, default branch, new entries only)
-        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
+        if: >-
+          ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) &&
+              !(startsWith(steps.zigdigest.outputs.d, 'part-') &&
+                startsWith(steps.zigcache.outputs.cache-matched-key, format('cross-zig-0.17.1-linux-x64-prep-v5-{0}-full-', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion')))) }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -330,20 +366,24 @@ jobs:
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
         continue-on-error: true
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
         run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
 
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
+      - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
         if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
         continue-on-error: true
@@ -369,7 +409,7 @@ jobs:
     name: Linux x86_64 E2E (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     needs: [changes, linux-x86_64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     env:
       # Merge queue on, main push: the queue ran this E2E on this very commit;
@@ -442,6 +482,7 @@ jobs:
             ~/.cache/pion-ci-zig-libs
           key: cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
           restore-keys: |
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-full-
             cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
             cross-zig-0.17.1-linux-x64-e2e-v5-
 
@@ -449,6 +490,7 @@ jobs:
       # first beside the E2E pool instead of after it: it used to add its
       # whole 30-45 s serially to the slowest job of the workflow.
       - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 1 + Zig cross E2E alongside)
+        id: zige2e
         env:
           PION_REQUIRE_SANITIZERS: "1"
           PION_QBE_CHECK: "1"
@@ -482,14 +524,18 @@ jobs:
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
-      # the next run restores by prefix and continues from.
+      # the next run restores by prefix. Prefer full entries even over newer partial fills.
       - name: Digest of the cached Zig libraries (x64-e2e)
         id: zigdigest
         if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: sh scripts/ci-zig-cache-digest.sh x64-e2e "${{ steps.zige2e.outcome }}"
 
       - name: Save pinned Zig and its libraries (x64-e2e, default branch, new entries only)
-        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
+        if: >-
+          ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 &&
+              steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) &&
+              !(startsWith(steps.zigdigest.outputs.d, 'part-') &&
+                startsWith(steps.zigcache.outputs.cache-matched-key, format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-full-', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion')))) }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -510,7 +556,7 @@ jobs:
     name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-24.04-arm
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -563,10 +609,12 @@ jobs:
             ~/.cache/pion-ci-zig-libs
           key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
           restore-keys: |
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-full-
             cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
             cross-zig-0.17.1-linux-arm64-prep-v5-
 
       - name: Zig cross prep (arm64_win executable for the Windows jobs)
+        id: zigprep
         timeout-minutes: 2
         run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
 
@@ -579,19 +627,26 @@ jobs:
           retention-days: 1
 
       - name: Cross toolchain E2E with Zig (ARM64 glibc floor / musl run here)
+        id: zige2e
         timeout-minutes: 2
-        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux
+        run: |
+          set -o pipefail
+          PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux 2>&1 | tee zig-e2e.log
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
-      # the next run restores by prefix and continues from.
+      # the next run restores by prefix. Prefer full entries even over newer partial fills.
       - name: Digest of the cached Zig libraries (arm64-prep)
         id: zigdigest
         if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: sh scripts/ci-zig-cache-digest.sh arm64-prep "${{ steps.zigprep.outcome }}" "${{ steps.zige2e.outcome }}"
 
       - name: Save pinned Zig and its libraries (arm64-prep, default branch, new entries only)
-        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
+        if: >-
+          ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) &&
+              !(startsWith(steps.zigdigest.outputs.d, 'part-') &&
+                startsWith(steps.zigcache.outputs.cache-matched-key, format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-full-', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion')))) }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -602,20 +657,24 @@ jobs:
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
         continue-on-error: true
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
         run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
 
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
+      - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
         if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
         continue-on-error: true
@@ -642,7 +701,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: [changes, linux-arm64-bootstrap]
     # Merge queue on: a main push skips it (the queue ran it on this commit).
-    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on')
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on')
     timeout-minutes: 3
     env:
       PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
@@ -704,7 +763,7 @@ jobs:
     name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
     runs-on: windows-latest
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     defaults:
       run:
@@ -787,13 +846,17 @@ jobs:
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -809,7 +872,7 @@ jobs:
           fi
           python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
 
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
+      - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
         if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
         continue-on-error: true
@@ -836,7 +899,7 @@ jobs:
     name: Windows x86_64 E2E (core, std, p98, p120, tls, benchmarks)
     runs-on: windows-latest
     needs: [changes, windows-x86_64-bootstrap, linux-x86_64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     defaults:
       run:
@@ -927,7 +990,7 @@ jobs:
     name: Windows ARM64 (arm64_win native bootstrap Stage 3 == Stage 4, p124 PE/COFF + unwind + execution)
     runs-on: windows-11-arm
     needs: [changes, linux-x86_64-bootstrap, linux-arm64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true'
+    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
     timeout-minutes: 3
     defaults:
       run:
@@ -1001,13 +1064,17 @@ jobs:
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -1023,7 +1090,7 @@ jobs:
           fi
           python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
 
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
+      - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
         if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
         continue-on-error: true
@@ -1048,25 +1115,24 @@ jobs:
 
   # The workflow's only job with write access (scripts/check-ci-policy.sh [write-isolation] keeps
   # it so): main pushes only, after the five bootstrap jobs whatever their outcome, it publishes
-  # the toolchain packages they staged to the `ci-toolchains-<sha[0]>` prerelease. It runs nothing
+  # the packages staged here or by the same commit's successful merge_group run. It runs nothing
   # but a sparse actions/checkout of its own script and scripts/ci-toolchain.py publish, which takes
-  # each platform's package by the artifact ID its bootstrap job output (an empty output: none this
-  # run), checks the artifact (this run, its exact name, the server's digest of the bytes
+  # each package by ID, independently checks the source run (workflow, event, commit,
+  # queue branch and success), checks the artifact (run, exact name, server's digest of the bytes
   # downloaded), reads the two expected entries of the ZIP in memory (writing no path the archive
   # names), checks the package statically (named and labelled for this commit, size and unpack
   # limits) and executes nothing from it. Fail-open: a failed or partial publish leaves `main`
   # green with a warning and a per-platform table in the job summary (`status` shows what is
-  # published). Re-running only this job reuses the packages of this run's earlier successful
-  # stages (same commit; first write wins).
+  # published). Re-running only this job takes the same artifact IDs again (same commit; first write wins).
   toolchain-publish:
     name: Publish this commit's prebuilt toolchains (main push only, fail-open)
-    needs: [macos, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+    needs: [changes, macos, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.result == 'success' && needs.changes.outputs.code_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
       contents: write # uploads release assets of the ci-toolchains-* prereleases
-      actions: read # reads this run's toolchain artifacts
+      actions: read # verifies the source run and reads its artifacts
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -1079,22 +1145,33 @@ jobs:
             .github/actions/setup-pion
           sparse-checkout-cone-mode: false
 
-      - name: Publish this run's staged toolchains (fail-open)
+      - name: Publish this commit's staged toolchains (fail-open)
         continue-on-error: true
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos.outputs.toolchain-artifact-id }}
-          PION_TOOLCHAIN_ARTIFACT_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-artifact-id }}
-          PION_TOOLCHAIN_ARTIFACT_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-artifact-id }}
-          PION_TOOLCHAIN_ARTIFACT_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-artifact-id }}
-          PION_TOOLCHAIN_ARTIFACT_WINDOWS_ARM64: ${{ needs.windows-arm64.outputs.toolchain-artifact-id }}
-          PION_TOOLCHAIN_STAGE_DARWIN_ARM64: ${{ needs.macos.outputs.toolchain-stage }}
-          PION_TOOLCHAIN_STAGE_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-stage }}
-          PION_TOOLCHAIN_STAGE_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-stage }}
-          PION_TOOLCHAIN_STAGE_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-stage }}
-          PION_TOOLCHAIN_STAGE_WINDOWS_ARM64: ${{ needs.windows-arm64.outputs.toolchain-stage }}
+          PION_TOOLCHAIN_SOURCE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
+          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_darwin_arm64 }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_linux_x86_64 }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_linux_arm64 }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_windows_x86_64 }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_ARM64: ${{ needs.windows-arm64.outputs.toolchain-artifact-id || needs.changes.outputs.reuse_art_windows_arm64 }}
+          PION_TOOLCHAIN_STAGE_DARWIN_ARM64: >-
+            ${{ needs.macos.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_darwin_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_LINUX_X86_64: >-
+            ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_linux_x86_64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_LINUX_ARM64: >-
+            ${{ needs.linux-arm64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_linux_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_WINDOWS_X86_64: >-
+            ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_windows_x86_64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
+          PION_TOOLCHAIN_STAGE_WINDOWS_ARM64: >-
+            ${{ needs.windows-arm64.outputs.toolchain-stage ||
+                (needs.changes.outputs.reuse_art_windows_arm64 != '' && format('handed off: reused from merge_group run {0}', needs.changes.outputs.reuse_run_id) || '') }}
         run: python3 scripts/ci-toolchain.py publish
 
 
@@ -1136,8 +1213,10 @@ jobs:
           EVENT: ${{ github.event_name }}
           MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF: ${{ github.ref }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+          REUSE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}
         run: python3 scripts/ci-required.py verdict
 
       # The one check of README.md / benchmarks/README.md / benchmarks/results/**, which

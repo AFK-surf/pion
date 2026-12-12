@@ -335,6 +335,7 @@ class MockGitHub:
         self.upload_stall = set()
         self.stalled_uploads = 0  # uploads that reached a stall (the case's ready point)
         self.upload_422 = set()  # names whose upload answers 422 without storing anything
+        self.actions = None
         self.api_garbage = False
         self.commits = []
         self.orphan_tags = set()  # tags whose release was deleted (the tag remains)
@@ -399,6 +400,8 @@ class MockGitHub:
                         if rest[:2] == ["releases", "tags"]:
                             rel = mock.releases.get(rest[2])
                             return self.js(200, mock.public(rel)) if rel else self.js(404, {"message": "Not Found"})
+                        if mock.actions and rest[0] == "actions" and rest[1] != "artifacts":
+                            return mock.actions(self, rest[1:], q)
                         if rest[:2] == ["actions", "artifacts"] and len(rest) in (3, 4):
                             art = mock.artifacts.get(rest[2])
                             if art is None:
@@ -895,7 +898,8 @@ def stage_dir(tmp, rev, plat_env, data, label=True, extra_env=None, extra_args=(
     argv = [PY, "-c", AUDIT_BOOT, audit, publisher, "stage", "--pionc", pionc, "--out-dir", os.path.join(work, "out"),
             "--dist", os.path.join(work, "dist"), *extra_args]
     env = publisher_env(plat_env, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", GITHUB_SHA=rev, FAKE_PKG=os.path.join(work, "pkg.bin"),
-                        FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz", **(extra_env or {}))
+                        FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz")
+    env.update(extra_env or {})
     r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
     return work, publisher, r, read_lines(audit), {pionc, os.path.join(work, "out", "pionc_release")}
 
@@ -1295,6 +1299,188 @@ def load_setup_module():
     return load_module(SCRIPT, "setup_pion_ci")
 
 
+def reuse_tests(tmp, mock):
+    """A main push discovers one queue run. The publisher verifies it again from scratch."""
+    rev = "cd" * 20
+    branch = "gh-readonly-queue/main/pr-1-" + "a" * 40
+    queue = dict(id=700, head_sha=rev, workflow_id=42, head_branch=branch, event="merge_group",
+                 status="completed", conclusion="success")
+    ref = "refs/heads/main"
+    pub, _ = pub_repo(tmp, rev)
+    # A real stage hand-off from the queue, with the same stand-in compiler as the push tests.
+    out = os.path.join(tmp, "stage-outputs")
+    work, _, stage, _, _ = stage_dir(tmp, rev, ("Linux", "X64"), commit_pkg(rev, "linux-x86_64"),
+                                    extra_env=dict(GITHUB_EVENT_NAME="merge_group", GITHUB_REF="refs/heads/" + branch, GITHUB_OUTPUT=out))
+    check("tc.queue.stage", stage.returncode == 0 and read_kv(out).get("handoff") == "true", stage.stdout + stage.stderr)
+    denied, children = run_publish(tmp, pub, mock, rev, artifacts={}, extra_env=dict(
+        GITHUB_EVENT_NAME="merge_group", GITHUB_REF="refs/heads/" + branch))
+    check("tc.queue.no_publish", denied.returncode == 0 and "not publishing:" in denied.stdout
+          and not children and not mock.requests, denied.stdout + denied.stderr)
+
+    prefixes = ["cross-zig-0.17.1-linux-" + lane + "-v5-" + "a"*64 + "-" for lane in ("x64-prep", "x64-e2e", "arm64-prep")]
+    wasmi = "wasm-plugin-wasmi-linux-x64-" + "b"*64
+    prefixes.append(wasmi)
+    # Newest first. A partial entry and a longer wasmi key cannot hide the usable entries.
+    caches = {p: [p + "part-" + "0"*16, p + "full-" + "1"*16] for p in prefixes[:-1]}
+    caches[wasmi] = [wasmi + "-newer", wasmi]
+    ids, files = {}, {}
+    for plat in TARGETS:
+        name = f"pion-{rev}-{plat}" + (".zip" if plat.startswith("windows-") else ".tar.gz")
+        pkg = commit_pkg(rev, plat)
+        blob = stage_zip(work) if plat == "linux-x86_64" else zip_of([(name, pkg), (name + ".sha256", sha_line(pkg, name))])
+        ids[plat] = mock.add_artifact("toolchain-" + plat, blob, run_id="700", head_sha=rev)
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            files.update({n: z.read(n) for n in z.namelist()})
+    # One platform on page 2; the first page also has an older copy.
+    listing = [dict(mock.artifacts[ids["linux-arm64"]], id=1)] + [{"name": "unrelated"}]*99 + list(mock.artifacts.values())
+    runs = [queue]
+    fault = None
+
+    def actions(handler, rest, q):
+        if fault == "500":
+            return handler.js(500, {})
+        if fault == "disconnect":
+            handler.close_connection = True
+            return
+        if rest == ["runs", PUBLISH_RUN_ID]:
+            return handler.js(200, {"id": int(PUBLISH_RUN_ID), "workflow_id": 42})
+        if rest == ["runs", "700"]:
+            return handler.js(200, queue)
+        if rest == ["caches"]:
+            key = q["key"][0]
+            if q == {"ref": [ref], "key": [key], "per_page": ["100"]}:
+                items = [dict(key=k, ref=ref) for keys in caches.values() for k in keys if k.startswith(key)]
+                return handler.js(200, dict(total_count=len(items), actions_caches=items))
+        if rest == ["workflows", "42", "runs"] and q == dict(head_sha=[rev], event=["merge_group"], status=["success"], per_page=["10"]):
+            return handler.js(200, dict(workflow_runs=runs))
+        if rest == ["runs", "700", "artifacts"] and q.get("per_page") == ["100"]:
+            start = (int(q.get("page", ["1"])[0]) - 1)*100
+            return handler.js(200, dict(total_count=len(listing), artifacts=listing[start:start+100]))
+        return handler.js(404, {})
+
+    mock.actions = actions
+    def discover(label, hit=False, off=False, **extra):
+        output = os.path.join(tmp, "result-" + label)
+        env = publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF=ref, GITHUB_SHA=rev, GITHUB_RUN_ID=PUBLISH_RUN_ID,
+                            GITHUB_OUTPUT=output, PION_MERGE_QUEUE="on", PION_TOOLCHAIN_PUBLISH=" OFF " if off else "",
+                            PION_CACHE_PREFIXES="\n".join(prefixes))
+        env.update(extra)
+        start = len(mock.requests)
+        r = subprocess.run([PY, "-I", pub, "discover-reuse", "--api", mock.url + "/api", "--repo", "o/r"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        got = read_kv(output)
+        want = {"reuse_run_id": "700" if hit else ""}
+        want.update({"reuse_art_" + p.replace("-", "_"): a if hit and not off else "" for p, a in ids.items()})
+        calls = mock.requests[start:]
+        check("tc.discover." + label, r.returncode == 0 and got == want and len(read_lines(output)) == 6 and
+              all(m == "GET" and auth and (not off or "/artifacts" not in path) for m, path, auth in calls),
+              (got, calls[-2:], r.stdout, r.stderr))
+        return got
+
+    # No queue run: skip all cache lookups. A hit queries only the preferred full prefixes.
+    runs.clear()
+    discover("direct_push")
+    check("tc.discover.no_cache_on_miss", len(mock.requests) == 2 and "/workflows/42/runs?" in mock.requests[1][1], mock.requests)
+    runs.append(queue)
+    runs.extend([dict(queue, id=600), dict(queue, id=800, event="pull_request")])
+    discover("complete", hit=True, PION_CACHE_PREFIXES=",".join(prefixes))
+    queries = [urllib.parse.parse_qs(urllib.parse.urlparse(path).query)["key"][0]
+               for _, path, _ in mock.requests if "/actions/caches?" in path]
+    check("tc.discover.preferred_keys", queries == [p + "full-" for p in prefixes[:-1]] + [wasmi], queries)
+    del runs[1:]
+    listing[0]["expired"] = True  # the older copy must not rescue the missing-platform cases
+    for plat, aid in ids.items():
+        item = mock.artifacts[aid]
+        item["name"] = "wrong"
+        discover("missing_" + plat)
+        item["name"] = "toolchain-" + plat
+    item["expired"] = True
+    discover("expired")
+    discover("disabled", hit=True, off=True)
+    item["expired"] = False
+    digest = item.pop("digest")
+    discover("missing_digest")
+    for i, invalid in enumerate((123, "sha256:" + "a"*63, "sha256:" + "A"*64)):
+        item["digest"] = invalid
+        discover("invalid_digest_" + str(i))
+    item["digest"] = digest
+    for label, expiry, ok in (("soon", iso(time.time() + 299), False), ("bad_expiry", "invalid", False),
+                              ("fresh", iso(time.time() + 3600), True)):
+        item["expires_at"] = expiry
+        discover(label, hit=ok)
+    del item["expires_at"]
+    # A complete set on the first pages must not override the hard listing limit.
+    initial = len(listing)
+    listing.extend([{"name": "unrelated"}] * (2000 - initial))
+    discover("twenty_pages", hit=True)
+    listing.append({"name": "unrelated"})
+    start = len(mock.requests)
+    discover("too_many_pages")
+    check("tc.discover.bounded_listing", sum("/artifacts?" in path for _, path, _ in mock.requests[start:]) <= 20, mock.requests[-1])
+    del listing[initial:]
+    for field, wrong in (("id", 701), ("head_sha", "e"*40)):
+        old = item["workflow_run"][field]
+        item["workflow_run"][field] = wrong
+        discover("artifact_" + field)
+        item["workflow_run"][field] = old
+    for i, key in enumerate(prefixes):
+        saved, caches[key] = caches[key], []
+        discover("cold_" + str(i))
+        caches[key] = [key + "part-" + "0"*16] if key != wasmi else [key + "-other"]
+        discover("partial_" + str(i), off=True)
+        caches[key] = saved
+    discover("empty_hash", PION_CACHE_PREFIXES=",".join(prefixes).replace("a"*64, ""))
+    discover("queue_off", PION_MERGE_QUEUE="off")
+    discover("other_branch", GITHUB_REF="refs/heads/dev")
+    discover("pr", GITHUB_EVENT_NAME="pull_request")
+    discover("bad_sha", GITHUB_SHA="head")
+    discover("bad_id", GITHUB_RUN_ID="0")
+    discover("no_token", GH_TOKEN="")
+    for fault in ("500", "disconnect"):
+        discover(fault)
+    fault = None
+
+    # The outputs are a single record even when discovery misses.
+    from unittest.mock import Mock, mock_open
+    ct = load_module(PUBLISHER, "ci_toolchain_reuse")
+    ct.os = Mock(environ={"GITHUB_OUTPUT": "outputs"})
+    ct.open = mock_open()
+    ct.log = Mock()
+    ct.discover_reuse = Mock(side_effect=ct.Fail("miss"))
+    ct.cmd_discover_reuse(None)
+    writes = ct.open.return_value.write.call_args_list
+    check("tc.discover.single_write", len(writes) == 1 and len(writes[0][0][0].splitlines()) == 6, writes)
+    # Pin the threshold without racing the wall clock.
+    ct.time = Mock()
+    ct.time.time.return_value = 1000000000
+    check("tc.discover.expiry_boundary", ct.usable_artifact(dict(item, expires_at=iso(1000000300)))
+          and not ct.usable_artifact(dict(item, expires_at=iso(1000000299))), item["name"])
+
+    def refuse(label, source="700"):
+        start = len(mock.requests)
+        r, children = run_publish(tmp, pub, mock, rev, artifacts=ids, extra_env={"PION_TOOLCHAIN_SOURCE_RUN_ID": source})
+        check("tc.queue.refuse." + label, r.returncode == 1 and not children and not mock.releases
+              and all(m == "GET" and "/actions/runs/" in path for m, path, _ in mock.requests[start:]),
+              (r.stdout, r.stderr, children, mock.requests[start:]))
+    for field, wrong in (("event", "pull_request"), ("head_sha", "e"*40), ("conclusion", "failure"),
+                         ("status", "in_progress"), ("workflow_id", 41), ("head_branch", "gh-readonly-queue/dev/pr-1"),
+                         ("id", 699)):
+        old, queue[field] = queue[field], wrong
+        discover("wrong_" + field)
+        refuse(field)
+        queue[field] = old
+    for source in ("not-numeric", "0700", "700 ", "9"*20):
+        refuse(source, source)
+    queue["head_branch"] = None
+    discover("null_branch", hit=True)
+    queue["head_branch"] = branch
+    outputs = discover("publish", hit=True)
+    arts = {p: outputs.get("reuse_art_" + p.replace("-", "_"), "") for p in TARGETS}
+    r, children = run_publish(tmp, pub, mock, rev, artifacts=arts, extra_env={"PION_TOOLCHAIN_SOURCE_RUN_ID": outputs.get("reuse_run_id", "")})
+    check("tc.queue.publish_all", r.returncode == 0 and children == [] and len(files) == 10
+          and all(mock.blob(n) == b for n, b in files.items()), (r.stdout, r.stderr, children))
+
+
 def toolchain_tests(tmp):
     """The groups wait on timeouts most of the time: they run side by side, each against its own
     mock servers, so the section costs about its longest group. WIN_SUBSET (PION_SETUP_TEST_ONLY=
@@ -1328,7 +1514,7 @@ def toolchain_tests(tmp):
         return g
 
     # A failure (or crash) in one group never stops or hides the others: parallel() records it.
-    groups = (publisher_run_tests, fetch_tests) if WIN_SUBSET else (publisher_tests, publisher_run_tests, fetch_tests, status_tests)
+    groups = (publisher_run_tests, fetch_tests) if WIN_SUBSET else (publisher_tests, publisher_run_tests, fetch_tests, status_tests, reuse_tests)
     parallel(*(group(fn) for fn in groups))
     if os.environ.get("SETUP_PION_TEST_INJECT") == "group":  # reverse check: must turn the run red
         parallel(lambda: check("tc.injected", False, "injected failure in a worker"))
@@ -1780,7 +1966,7 @@ def publisher_run_tests(tmp, mock):
     check("tc.stage.build_failure_soft", pe.returncode == 1 and "pionc --release build: exit 1" in pe.stdout
           and not os.listdir(os.path.join(probe, "dist")) if os.path.isdir(os.path.join(probe, "dist")) else pe.returncode == 1, pe.stdout + pe.stderr)
 
-    # P9. Only a push to main stages or publishes, decided before anything else: PR, merge queue,
+    # P9. Neither stage nor publish from a PR, a different merge queue,
     # workflow_dispatch (even on main), another branch, PION_TOOLCHAIN_PUBLISH=off -> no build, no
     # API call at all; and no flag overrides it (`--force` is not an option of either).
     for cmd in ("stage", "publish"):
@@ -1788,7 +1974,9 @@ def publisher_run_tests(tmp, mock):
                             env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), capture_output=True, text=True, timeout=30)
         check(f"tc.{cmd}.no_force_flag", rf.returncode == 2 and "unrecognized arguments: --force" in rf.stderr, rf.stdout + rf.stderr)
     for label, extra in (("pr", {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}),
-                         ("merge_group", {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1"}),
+                         ("other_queue", {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/dev/pr-1"}),
+                         ("queue_off", {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1",
+                                        "PION_TOOLCHAIN_PUBLISH": "off"}),
                          ("dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}),
                          ("no_event", {}),
                          ("branch", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev"}),

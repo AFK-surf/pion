@@ -153,10 +153,39 @@ def required_step_order(text):
     return errs
 
 
+def cache_prefix_errors(text):
+    """Compare the literal expressions, including hashFiles arguments and their order.
+    Read the same two-space job / step layout as the other workflow checks above."""
+    changes = re.search(r"^  changes:\n((?:    .*\n|\n)+)", text, re.M)
+    block = re.search(r"^          PION_CACHE_PREFIXES: \|\n((?:            .+\n)+)",
+                      changes[1] if changes else "", re.M)
+    if not block:
+        return ["changes is missing PION_CACHE_PREFIXES"]
+    declared = [line.strip() for line in block[1].splitlines()]
+    producers = []
+    suffix = "${{ steps.zigdigest.outputs.d }}"
+    for step in re.split(r"^      - ", text, flags=re.M)[1:]:
+        if not re.search(r"^(?:        )?uses: actions/cache(?:/save)?@", step, re.M):
+            continue
+        key = re.search(r"^          key: (.+)$", step, re.M)
+        if not key:
+            continue
+        value = key[1].strip()
+        if value.startswith("cross-zig-") and value.endswith(suffix):
+            producers.append(value[:-len(suffix)])
+        elif value.startswith("wasm-plugin-wasmi-"):
+            producers.append(value)
+    if (len(producers) != 4 or len(set(producers)) != 4 or sorted(declared) != sorted(producers)
+            or sum(p.startswith("cross-zig-") for p in producers) != 3):
+        return ["changes.PION_CACHE_PREFIXES must match the three Zig and one wasmi producer keys "
+                "(declared %r, produced %r)" % (declared, producers)]
+    return []
+
+
 def check_workflow(path):
     text = open(path, encoding="utf-8").read()
     f = workflow_filters(text)
-    errs = required_step_order(text)
+    errs = required_step_order(text) + cache_prefix_errors(text)
     got = f.get("push", {}).get("paths-ignore")
     if got != patterns():
         errs.append("on.push.paths-ignore of %s must list exactly scripts/ci-ignored-paths.txt, in order "
@@ -172,7 +201,7 @@ def check_workflow(path):
         print("FAIL: ci-changes: " + e)
     if errs:
         sys.exit(1)
-    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; the verdict runs first in ci-required" % path)
+    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; cache producers match discovery; the verdict runs first in ci-required" % path)
 
 
 def self_test():
@@ -223,6 +252,18 @@ def self_test():
         if (want == [] and got) or (want != [] and len(got) < 1):
             bad += 1
             print("FAIL: ci-changes self-test: step order (%s) -> %s" % (name, got))
+    # A version or input change on just one side must not silently skip a cold producer.
+    zig = ["cross-zig-%s-${{ hashFiles('a', 'b') }}-" % group for group in ("x64-prep", "x64-e2e", "arm64-prep")]
+    wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
+    wf = "  changes:\n          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi])
+    wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
+    wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
+    for sample, want_errors in ((wf, False), (wf.replace("'a', 'b'", "'b', 'a'", 1), True),
+                                (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), True),
+                                (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True)):
+        if bool(cache_prefix_errors(sample)) != want_errors:
+            print("FAIL: ci-changes self-test: cache prefix parity %r" % sample)
+            bad += 1
     # Unsupported GitHub pattern forms are refused, never read literally.
     for pat in ("!site/build.sh", "site/[ab].md", "docs/x]"):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
@@ -273,7 +314,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + 3 + 3 + 2))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + 3 + 4 + 3 + 2))
 
 
 def main(argv):
