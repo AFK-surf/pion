@@ -3,12 +3,12 @@ name: macos-lanes
 # The macOS ARM64 lanes (bootstrap + 3 E2E shards), called by:
 #   - ci.yml (pull_request, merge_group, main push): with the merge queue on
 #     (repository variable PION_MERGE_QUEUE=on) pull requests skip this lane,
-#     the merge queue runs all of it, and a main push runs only the bootstrap
-#     (e2e: false) for its prebuilt-toolchain publish step;
+#     the merge queue runs all of it, and a main push runs the bootstrap
+#     (e2e: false) only if it cannot reuse that queue run;
 #   - ci-macos.yml: on demand for a pull request (label `ci:macos`) while
 #     the queue is on.
 # Read-only everywhere: the bootstrap job only stages this commit's toolchain
-# as an artifact on main pushes and outputs its ID (toolchain-artifact-id);
+# as an artifact on main pushes and their queue runs and outputs its ID (toolchain-artifact-id);
 # ci.yml's toolchain-publish job (the workflow's only write job) takes it by
 # that ID and uploads it.
 # The cross-host SSA parity check runs in ci.yml (stage-ssa-cross-host-parity)
@@ -18,7 +18,7 @@ on:
   workflow_call:
     inputs:
       e2e:
-        description: "Run the E2E shards (false: bootstrap only, nothing uploaded)"
+        description: "Run the E2E shards (false: bootstrap only, no E2E artifacts)"
         type: boolean
         default: true
       stress_pkgs:
@@ -27,10 +27,10 @@ on:
         default: ''
     outputs:
       toolchain-artifact-id:
-        description: "The bootstrap job's staged toolchain artifact ID (main pushes only; empty: none), for ci.yml's toolchain-publish"
+        description: "The bootstrap job's staged toolchain artifact ID (main and its queue; empty: none), for ci.yml's toolchain-publish"
         value: ${{ jobs.macos-arm64-bootstrap.outputs.toolchain-artifact-id }}
       toolchain-stage:
-        description: "What became of the bootstrap job's toolchain stage step (main pushes only), for ci.yml's toolchain-publish"
+        description: "What became of the bootstrap job's toolchain stage step (main and its queue), for ci.yml's toolchain-publish"
         value: ${{ jobs.macos-arm64-bootstrap.outputs.toolchain-stage }}
 
 permissions:
@@ -95,20 +95,24 @@ jobs:
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
       # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # job stays read-only and holds no token). The queue stages for reuse by the main push;
+      # the push stages only on a miss. Keep both within the job budget:
       # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
       # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
       # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+      - name: Stage this commit's prebuilt toolchain (main or its queue, fail-open)
         id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        if: >-
+          vars.PION_TOOLCHAIN_PUBLISH != 'off' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
         continue-on-error: true
         timeout-minutes: 1
         env:
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
         run: python3 scripts/ci-toolchain.py stage --pionc out/pionc2
 
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
+      - name: Hand the staged toolchain to toolchain-publish
         id: hand_toolchain
         if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
         continue-on-error: true

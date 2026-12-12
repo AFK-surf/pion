@@ -183,4 +183,59 @@ EOF2
   [ ! -e "$TMP/dl2-prep/SKIPPED-$ZWIN" ] || fail "a failed step wrote SKIPPED-$ZWIN"
   [ $(( $(date +%s) - T0 )) -lt 20 ] || fail "the deadline did not stop the steps"
 fi
+# 7. A partial cache remains restorable but cannot suppress the next main build.
+(
+  cd "$TMP"
+  export HOME="$TMP" GITHUB_OUTPUT="$TMP/digest"
+  mkdir -p "$HOME/.cache/pion-ci-zig-libs/entry" cross-prep
+  digest_case() {
+    want=$1
+    shift
+    : > "$GITHUB_OUTPUT"
+    sh "$ROOT_DIR/scripts/ci-zig-cache-digest.sh" "$@"
+    grep -Eq "^d=$want-[0-9a-f]{16}$" "$GITHUB_OUTPUT" || fail "$* wanted $want, got $(cat "$GITHUB_OUTPUT")"
+  }
+  digest_case part x64-prep success
+  echo exe > cross-prep/xapp-amd64_win.exe
+  echo exe > cross-prep/xapp-arm64_win.exe
+  digest_case full x64-prep success
+  digest_case part x64-prep failure
+  digest_case part arm64-prep success success
+  digest_case part x64-e2e success
+  echo '[SUMMARY] ci-cross-zig: host' > zig-e2e.log
+  digest_case full x64-e2e success
+  digest_case full arm64-prep success success
+  digest_case part arm64-prep success failure
+  digest_case part x64-e2e failure
+  touch cross-prep/SKIPPED-amd64_win
+  digest_case part x64-prep success
+  rm cross-prep/SKIPPED-amd64_win
+  echo 'SKIPPED: link' >> zig-e2e.log
+  digest_case part x64-e2e success
+  digest_case part arm64-prep success success
+)
+# Restore chooses the first matching prefix, newest entry first within it.
+# Exercise the actual workflow keys so a newer partial cannot mask an older full entry.
+python3 - "$ROOT_DIR/.github/workflows/ci.yml" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"^          restore-keys: \|\n((?:            cross-zig-.+\n)+)", text, re.M)
+assert len(blocks) == 3
+for block in blocks:
+    full, prefix, legacy = (s.strip() for s in block.splitlines())
+    assert full == prefix + "full-" and prefix.startswith(legacy)
+    newer = prefix + "part-" + "2"*16
+    older = prefix + "full-" + "1"*16
+    def restore(keys):
+        return next(k for p in (full, prefix, legacy) for k in keys if k.startswith(p))
+    assert restore([newer, older]) == older
+    assert restore([newer]) == newer
+    assert restore([legacy + "old"]) == legacy + "old"
+    inputs = prefix.split("${{ ", 1)[1].split(" }}", 1)[0]
+    guard = ("!(startsWith(steps.zigdigest.outputs.d, 'part-') && "
+             "startsWith(steps.zigcache.outputs.cache-matched-key, format('%s{0}-full-', %s)))" % (legacy, inputs))
+    assert guard in " ".join(text.split()), guard
+print("[PASS] Zig restore prefers full caches and guards against partial replacement")
+PY
+echo "[PASS] Zig cache keys distinguish complete prep and E2E from partial fills"
 echo "[PASS] ci-zig-libcache self-test: PR skip, budgeted partial fill, completion, full hit without builds, internal linker lines, concurrent stores${ZHOST:+, deadline kill (SKIPPED after a cold build, else FAIL)}"

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Per-commit prebuilt toolchains: package each platform's bootstrapped compiler, publish them.
 
-Two steps in `.github/workflows/ci.yml`, on a push to `main` only:
+In `.github/workflows/ci.yml`, the main queue stages packages for a later main push.
+Only that push can publish. Its read-only discover-reuse step selects the successful
+same-workflow queue run of this commit if every package and main cache is present
+(only caches needed with publishing off). On a miss the push stages its own packages.
 
   stage    in each platform's existing bootstrap job, which is read-only (`contents: read`, no
            token): build the `--release` pionc with the compiler the job just bootstrapped,
@@ -15,9 +18,9 @@ Two steps in `.github/workflows/ci.yml`, on a push to `main` only:
 
            in --dist, which the job uploads as a one-day artifact `toolchain-<platform>`;
   publish  in `toolchain-publish`, the workflow's only job with write access, which needs the
-           five bootstrap jobs and runs whatever they produced: takes each platform's package by
-           the artifact ID its job output (PION_TOOLCHAIN_ARTIFACT_<PLATFORM>), checks the
-           artifact (this run and commit, its exact name, the server's digest of the bytes
+           five bootstrap jobs and independently verifies any queue run it reuses. It takes each
+           platform's package by artifact ID (PION_TOOLCHAIN_ARTIFACT_<PLATFORM>), checks the
+           artifact (verified run and commit, its exact name, the server's digest of the bytes
            fetched without the token), reads the two expected ZIP entries in memory
            (fetch_artifact), checks the package statically (the same function, static tier: size
            and unpack limits, top-level directory, pion-package.json naming GITHUB_SHA and the
@@ -53,14 +56,14 @@ Rules the publisher keeps:
     starts no child process at all; it reads and unpacks packages only through
     unpack_toolchain's limits (entry count, bytes written, path checks before anything is
     written) into its own temporary directories;
-  * only a push to refs/heads/main stages or publishes: no flag or variable does it from any
-    other event (PION_TOOLCHAIN_PUBLISH=off only turns it off); elsewhere only --dry-run, which
+  * only a push to refs/heads/main publishes; its merge_group may also stage
+    (PION_TOOLCHAIN_PUBLISH=off only turns it off); elsewhere only --dry-run, which
     stages without an artifact or checks a --dist without uploading;
   * provenance: `stage` packages the checked-out HEAD (read from .git, no git process; GITHUB_SHA,
     when set, must be it) and assumes the working tree is that commit's clean checkout, which
-    `main` push CI right after actions/checkout guarantees. `publish` accepts only packages named
+    actions/checkout provides on both events. `publish` accepts only packages named
     and labelled (pion-package.json) for GITHUB_SHA, which must also be its own checked-out HEAD,
-    from the --dist its job downloaded from this run's artifacts; there is no other entry point;
+    from this run or a verified queue run for that same commit;
   * the token is read once at start-up and removed from the environment before anything else
     runs; it is used only for HTTPS API / upload requests (plain HTTP only to a loopback test
     server), which never follow redirects; public assets are read anonymously; `stage` needs and
@@ -71,6 +74,7 @@ Rules the publisher keeps:
     writes a per-platform table to the job summary with a warning per missing platform.
 
 Usage (Python 3 stdlib only):
+  discover-reuse [--repo OWNER/REPO] [--api URL]
   stage    --pionc P [--out-dir out] [--dist D] [--dry-run] [--rev SHA]
   publish  [--keep N] | --dry-run --dist D
 """
@@ -833,8 +837,8 @@ def take_token():
 def github_from_env(a):
     token = TOKEN
     repo = a.repo or os.environ.get("GITHUB_REPOSITORY", "")
-    if not token or not repo:
-        raise Fail("GH_TOKEN/GITHUB_TOKEN and --repo/GITHUB_REPOSITORY are required to publish")
+    if not token.strip() or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise Fail("GH_TOKEN/GITHUB_TOKEN and --repo/GITHUB_REPOSITORY are required for GitHub API calls")
     return GitHub(a.api or os.environ.get("GITHUB_API_URL") or "https://api.github.com", repo, token)
 
 
@@ -842,15 +846,162 @@ def github_from_env(a):
 # the CI entry points: stage (bootstrap jobs, read-only) and publish (toolchain-publish)
 # ---------------------------------------------------------------------------
 
+QUEUE_BRANCH = "gh-readonly-queue/main/"
+ID_RE = re.compile(r"[1-9][0-9]{0,18}")
+
+
 def gate(a, env=None):
-    """Why this run must not stage or publish, or "" (a push to refs/heads/main, not turned off)."""
+    """Only main publishes. Its queue may stage artifacts for that later push."""
     env = os.environ if env is None else env
     if env.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off":
         return "PION_TOOLCHAIN_PUBLISH=off"
     ev, ref = env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_REF", "")
-    if ev != "push" or ref != "refs/heads/main":
-        return f"event {ev or '<none>'} on {ref or '<none>'} (only a push to refs/heads/main stages and publishes)"
-    return ""
+    if ev == "push" and ref == "refs/heads/main":
+        return ""
+    if a.cmd == "stage" and ev == "merge_group" and ref.startswith("refs/heads/" + QUEUE_BRANCH):
+        return ""
+    return f"event {ev or '<none>'} on {ref or '<none>'}"
+
+
+def api_id(value):
+    return type(value) is int and 0 < value < 10**19
+
+
+def current_workflow(gh, run_id):
+    run = gh.request("GET", f"/actions/runs/{run_id}")
+    if not isinstance(run, dict) or not api_id(run.get("workflow_id")):
+        raise Fail("missing or invalid workflow_id for the current run")
+    return run["workflow_id"]
+
+
+def queue_run(run, workflow_id, rev):
+    # REST head_branch is e.g. gh-readonly-queue/main/pr-715-<base>, without refs/heads/.
+    # It can be null. Never accept a different branch when GitHub supplies one.
+    if not isinstance(run, dict):
+        return False
+    branch = run.get("head_branch")
+    return (api_id(run.get("id")) and run.get("event") == "merge_group"
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and run.get("head_sha") == rev and api_id(run.get("workflow_id"))
+            and run["workflow_id"] == workflow_id
+            and (branch in (None, "") or isinstance(branch, str) and branch.startswith(QUEUE_BRANCH)))
+
+
+MAX_ARTIFACT_PAGES = 20
+ARTIFACT_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def usable_artifact(art):
+    # Allow time for the push publisher to start and download all five packages.
+    digest = art.get("digest")
+    if art.get("expired") is not False or not isinstance(digest, str) or not ARTIFACT_DIGEST.fullmatch(digest):
+        return False
+    expires = art.get("expires_at")
+    if expires in (None, ""):
+        return True
+    try:
+        return parse_time(expires) - time.time() >= 300
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def queue_artifacts(gh, source, rev):
+    ids = {}
+    names = {"toolchain-" + p: p for p in PLATFORMS}
+    path = f"/actions/runs/{source}/artifacts?per_page=100"
+    for page in range(1, MAX_ARTIFACT_PAGES + 1):
+        data = gh.request("GET", path if page == 1 else f"{path}&page={page}")
+        items = data["artifacts"]
+        total = data["total_count"]
+        if type(total) is not int or not 0 <= total <= 100 * MAX_ARTIFACT_PAGES:
+            raise Fail(f"invalid artifact count or more than {MAX_ARTIFACT_PAGES} pages")
+        for art in items:
+            plat = names.get(art.get("name"))
+            run = art.get("workflow_run")
+            if (plat and usable_artifact(art) and api_id(art.get("id"))
+                    and isinstance(run, dict) and api_id(run.get("id"))
+                    and run["id"] == source and run.get("head_sha") == rev):
+                ids[plat] = max(ids.get(plat, 0), art["id"])
+        if page * 100 >= total:
+            break
+        if not items:
+            raise Fail("empty page in queue artifact listing")
+    missing = [p for p in PLATFORMS if p not in ids]
+    if missing:
+        raise Fail(f"queue run {source} lacks toolchains for {', '.join(missing)}")
+    return ids
+
+
+def check_main_caches(gh, prefixes):
+    # hashFiles returns "" on no match. Never accept a broader prefix, or
+    # four copies of one warm cache in place of four distinct producers.
+    expected = {"x64-prep", "x64-e2e", "arm64-prep", "wasmi"}
+    for prefix in prefixes:
+        zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-prep|x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)
+        if not zig and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
+            raise Fail("invalid cache prefix or missing input hash")
+        group = zig[1] if zig else "wasmi"
+        if group not in expected:
+            raise Fail(f"duplicate cache group {group}")
+        expected.remove(group)
+        # Match the first restore key. A newer partial fill must not hide a full cache.
+        key = prefix + "full-" if zig else prefix
+        query = urllib.parse.urlencode({"ref": "refs/heads/main", "key": key, "per_page": 100})
+        data = gh.request("GET", "/actions/caches?" + query)
+        keys = [c["key"] for c in data["actions_caches"] if c.get("ref") == "refs/heads/main"]
+        hit = any(k.startswith(key) for k in keys) if zig else key in keys
+        if data["total_count"] < 1 or not hit:
+            raise Fail(f"no complete main cache for {prefix}")
+    if expected:
+        raise Fail(f"missing cache prefixes: {', '.join(sorted(expected))}")
+
+
+def discover_reuse(a):
+    env = os.environ
+    if (env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != "refs/heads/main"
+            or env.get("PION_MERGE_QUEUE") != "on"):
+        raise Fail("not a main push in queue mode")
+    rev, run_id = env.get("GITHUB_SHA", "").lower(), env.get("GITHUB_RUN_ID", "")
+    if not SHA_RE.fullmatch(rev) or not ID_RE.fullmatch(run_id):
+        raise Fail("invalid GITHUB_SHA or GITHUB_RUN_ID")
+    prefixes = [s.strip() for s in re.split(r"[,\n]", env.get("PION_CACHE_PREFIXES", "")) if s.strip()]
+    gh = github_from_env(a)
+    workflow_id = current_workflow(gh, run_id)
+    data = gh.request("GET", f"/actions/workflows/{workflow_id}/runs?head_sha={rev}&event=merge_group&status=success&per_page=10")
+    source = max((r["id"] for r in data["workflow_runs"] if queue_run(r, workflow_id, rev)), default=None)
+    if not source or str(source) == run_id:
+        raise Fail(f"no successful merge_group run for {rev}")
+    check_main_caches(gh, prefixes)
+    ids = {} if env.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off" else queue_artifacts(gh, source, rev)
+    return source, ids
+
+
+def cmd_discover_reuse(a):
+    """Only a complete hit may skip the push jobs. Failure always restores the normal path."""
+    try:
+        source, ids = discover_reuse(a)
+        log(f"reusing merge_group run {source} (four main caches present, {len(ids)} toolchains)")
+    except Exception as e:
+        log("running main jobs: " + one_line(e if isinstance(e, Fail) else type(e).__name__))
+        source, ids = "", {}
+    outputs = {"reuse_art_" + p.replace("-", "_"): ids.get(p, "") for p in PLATFORMS}
+    outputs["reuse_run_id"] = source
+    write_outputs(outputs)
+    return 0
+
+
+def publish_source(gh, run_id, rev):
+    """The write job independently verifies any cross-run hand-off before fetching anything."""
+    source = os.environ.get("PION_TOOLCHAIN_SOURCE_RUN_ID", "")
+    if not source or source == run_id:
+        return run_id
+    if not ID_RE.fullmatch(source):
+        raise Fail("invalid PION_TOOLCHAIN_SOURCE_RUN_ID")
+    workflow_id = current_workflow(gh, run_id)
+    run = gh.request("GET", f"/actions/runs/{source}")
+    if not queue_run(run, workflow_id, rev) or str(run["id"]) != source:
+        raise Fail(f"run {source} is not a successful main merge_group run of workflow {workflow_id} for {rev}")
+    return source
 
 
 def job_start():
@@ -866,10 +1017,14 @@ def one_line(text, limit=200):
 
 
 def write_output(name, value):
+    write_outputs({name: value})
+
+
+def write_outputs(outputs):
     path = os.environ.get("GITHUB_OUTPUT", "")
     if path:
         with open(path, "a", encoding="utf-8") as f:
-            f.write(f"{name}={value}\n")
+            f.write("".join(f"{name}={value}\n" for name, value in outputs.items()))
 
 
 def cmd_stage(a):
@@ -961,7 +1116,7 @@ def artifact_env(plat):
 
 def fetch_artifact(gh, plat, art_id, rev, run_id, into):
     """This platform's staged package, from the artifact `art_id` its bootstrap job reported, into
-    the new directory `into`: the artifact must belong to this run and commit, carry exactly the
+    the new directory `into`: the artifact must belong to the selected run and commit, carry exactly the
     name `toolchain-<plat>`, not be expired, and its ZIP (fetched from the store anonymously,
     bounded) must hash to the server's `digest`. The ZIP is read in memory: it must hold exactly
     the two expected entries (compared as strings: no path it names is ever used), regular files,
@@ -988,7 +1143,7 @@ def fetch_artifact(gh, plat, art_id, rev, run_id, into):
     if meta.get("expired") is not False:
         raise Fail(f"artifact {art_id} is expired")
     digest = str(meta.get("digest") or "")
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    if not ARTIFACT_DIGEST.fullmatch(digest):
         raise Fail(f"artifact {art_id} has no sha256 digest in its metadata")
     zpath = os.path.join(into, "artifact.zip")
     with open(zpath, "xb") as f:
@@ -1066,7 +1221,7 @@ def cmd_publish(a):
         log(f"not publishing: {why_not}")
         return 0
     if a.dist and not a.dry_run:
-        raise Fail("--dist is for --dry-run only: publishing takes this run's artifacts, by the IDs its bootstrap jobs output")
+        raise Fail("--dist is for --dry-run only: publishing takes artifacts by ID")
     start = job_start()
     start_watchdog((start + a.deadline_s) if start is not None else time.time() + 120, "toolchain publish")
     rev = os.environ.get("GITHUB_SHA", "").strip().lower()
@@ -1091,9 +1246,10 @@ def cmd_publish(a):
             gh = None
         else:
             run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
-            if not re.fullmatch(r"\d+", run_id):
+            if not ID_RE.fullmatch(run_id):
                 raise Fail("GITHUB_RUN_ID is required to publish")
             gh = github_from_env(a)
+            source = publish_source(gh, run_id, rev)
             staged = {}
             for plat in PLATFORMS:
                 art_id = os.environ.get(artifact_env(plat), "").strip()
@@ -1103,7 +1259,7 @@ def cmd_publish(a):
                 into = os.path.join(work, plat)
                 os.mkdir(into)
                 try:
-                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, run_id, into)
+                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, source, into)
                 except Fail as e:
                     failed.append(plat)
                     result[plat] = f"failed: {e}"
@@ -1215,8 +1371,9 @@ def main(argv):
     q = sub.add_parser("publish")
     q.add_argument("--dist", default="", help="with --dry-run: check the packages of a local stage directory")
     q.add_argument("--keep", type=int, default=KEEP_PER_SHARD)
-    q.add_argument("--repo", default="")
-    q.add_argument("--api", default="")
+    for cmd in (q, sub.add_parser("discover-reuse")):
+        cmd.add_argument("--repo", default="")
+        cmd.add_argument("--api", default="")
     q.add_argument("--dry-run", action="store_true")
     q.add_argument("--deadline-s", type=int, default=DEADLINE, help="watchdog exit this long after JOB_START_EPOCH")
     a = p.parse_args(argv)
@@ -1226,6 +1383,8 @@ def main(argv):
     if getattr(a, "keep", 1) < 1:
         print("error: --keep must be >= 1", file=sys.stderr)
         return 2
+    if a.cmd == "discover-reuse":
+        return cmd_discover_reuse(a)
     try:
         rc = cmd_stage(a) if a.cmd == "stage" else cmd_publish(a)
     except Fail as e:
