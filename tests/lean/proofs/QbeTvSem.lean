@@ -110,6 +110,7 @@ def evalBin (cls : Cls) (op : BinOp) (a0 b0 : BitVec 64) : Option (BitVec 64) :=
   | .Add => some (maskC cls (a + b))
   | .Sub => some (maskC cls (a - b))
   | .Mul => some (maskC cls (a * b))
+  | .UMulH => some (maskC cls (BitVec.ofNat 64 ((a.toNat * b.toNat) / (2 ^ 64))))
   | .And => some (a &&& b)
   | .Or => some (a ||| b)
   | .Xor => some (a ^^^ b)
@@ -613,7 +614,7 @@ theorem eval_bin_const_sound (cls : Cls) (op : BinOp) (a b : Std.U64) :
     eval_bin_const cls op a b = ok ((evalBin cls op a.bv b.bv).map (fun x => (⟨x⟩ : Std.U64))) := by
   cases op <;>
     simp only [eval_bin_const, evalBin, mask_cls_spec, bind_ok, Option.map_some,
-      shift_amount_spec, as_signed_spec, bool_u64_spec, is_safe_div_const_spec, u64_mk_bv]
+      shift_amount_spec, as_signed_spec, bool_u64_spec, is_safe_div_const_spec, Pion.U64.mul_hi, u64_mk_bv]
   case Add | Sub | Mul | And | Or | Xor => simp
   case Shl => rw [shl_sa]; simp
   case Shr => rw [shr_sa]; simp
