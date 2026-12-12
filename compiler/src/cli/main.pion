@@ -8354,26 +8354,32 @@ fn drv_clean_cache_root_nofollow(raw : String) -> String {
 /// `$HOME/.cache/pion/git`. Preserves symlinks and kernel `..` semantics so
 /// `cache stats` and `cache clear --all` never follow a legacy symlink or
 /// lexically mis-fold `..` across symlinks / `ELOOP`.
-fn drv_git_cache_root_raw(world : World) -> String {
+fn drv_git_cache_location_raw(world : World) -> (String, String) {
   let is_win = c_cli_is_windows() != 0
   let custom_git = drv_env_str(world, "PION_GIT_CACHE_DIR")
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
   if custom_git.length() > 0 {
-    return drv_clean_cache_root_nofollow(custom_git)
+    return (drv_clean_cache_root_nofollow(custom_git), "PION_GIT_CACHE_DIR")
   }
   if custom_dep.length() > 0 {
-    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "git"))
+    return (drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "git")), "PION_DEP_CACHE_DIR")
   }
   if custom.length() > 0 {
-    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "git"))
+    return (drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "git")), "PION_CACHE_DIR")
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/git"))
+    (drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/git")), "default, HOME")
   } else {
-    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-git"))
+    (drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-git")), "default, temporary directory")
   }
+}
+
+///|
+fn drv_git_cache_root_raw(world : World) -> String {
+  let (root, _) = drv_git_cache_location_raw(world)
+  root
 }
 
 ///|
@@ -8455,14 +8461,15 @@ fn drv_registry_cache_root_nofollow_checked(world : World) -> Result[String, Str
 /// and `cache prune`: rejects invalid `..` ancestors identically to `cache stats`
 /// and `cache clear --all`, then resolves existing ancestor symlinks (e.g. macOS
 /// `/var -> /private/var`) so `ws.git_root` matches canonical checkout paths.
-fn drv_git_cache_root_checked(world : World) -> Result[String, String] {
-  let valid = match drv_git_cache_root_nofollow_checked(world) {
+fn drv_git_cache_root_checked(world : World) -> Result[(String, String), String] {
+  let (raw, source) = drv_git_cache_location_raw(world)
+  let valid = match drv_validate_cache_root_nofollow(world, raw) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
   match drv_canon_out_path(world, valid) {
-    Ok(cp) => Ok(cp)
-    Err(_) => Ok(valid)
+    Ok(cp) => Ok((cp, source))
+    Err(_) => Ok((valid, source))
   }
 }
 
@@ -8880,7 +8887,7 @@ enum DrvPinOutcome {
 struct DrvGitCtx {
   git_root : String
   git_root_canon : String
-  explicit_git_root : Bool
+  git_root_source : String
   old_lock : Array[LockEntry]
   new_lock : Array[LockEntry]
   fetched : Map[String, Bool]
@@ -10288,6 +10295,41 @@ fn drv_git_orphan_marker_rev(parent_dir : String, name : String) -> String {
 }
 
 ///|
+/// A sparse repair may be the only cached copy of a package even when
+/// checkouts/<rev>.ro exists. Check the sealed subdirs before discarding it.
+fn drv_git_sparse_superseded(world : World, git_root : String, rev : String) -> Bool {
+  let full = git_root + "/checkouts/" + rev
+  let marker = git_root + "/sparse/" + rev + ".ro"
+  if drv_lstat_kind(full) != 2 || drv_lstat_kind(full + ".ro") != 1 || drv_lstat_kind(marker) != 1 {
+    return false
+  }
+  let seal = match fs_read(world, marker) {
+    Err(_) => return false
+    Ok(t) => t
+  }
+  let memo : Map[String, String] = Map([])
+  let mut any = false
+  for raw in drv_split_char(seal, 10) {
+    let line = drv_trim_ws(raw)
+    if line.length() == 0 {
+      continue
+    }
+    if !drv_starts_with(line, "sub:") || line.length() <= 4 {
+      return false
+    }
+    let sub = match drv_git_resolve_in_repo("", slice_str(line, 4, line.length())) {
+      Some(s) => s
+      None => return false
+    }
+    match drv_git_co_has_manifest(world, memo, full, sub) {
+      Ok(true) => any = true
+      _ => return false
+    }
+  }
+  any
+}
+
+///|
 fn drv_git_scan_prune_bucket(
   world : World,
   git_root : String,
@@ -10311,9 +10353,7 @@ fn drv_git_scan_prune_bucket(
     if k == 2 && lock_is_hex_oid(name) {
       let st = drv_dir_stats(world, path)
       let used_ms = drv_git_co_last_used_ms(world, path)
-      let sup = kind == "sparse" &&
-        drv_lstat_kind(git_root + "/checkouts/" + name) == 2 &&
-        drv_lstat_kind(git_root + "/checkouts/" + name + ".ro") == 1
+      let sup = kind == "sparse" && drv_git_sparse_superseded(world, git_root, name)
       cands.push(DrvGitPruneCand::{
         kind: kind,
         co: path,
@@ -10355,7 +10395,7 @@ fn drv_git_scan_prune_bucket(
 ///|
 /// Safely prunes unpinned `$git_root/{checkouts,sparse}` directories to
 /// `git_max_bytes` (plus immediately reclaiming superseded unpinned `sparse/<rev>`
-/// dirs when full `checkouts/<rev>` + `.ro` exists, and stale crash leftovers in
+/// dirs when the full checkout covers their seals, and stale crash leftovers in
 /// `trash/` or `*.tmp.*`). Moves evicted dirs atomically into a locked `trash/`
 /// stage while holding `pins.flock` + non-blocking `trylock(<co>.flock)`, then
 /// recursively deletes read-only trees outside all locks. Never deletes `.flock`
@@ -10505,9 +10545,7 @@ fn drv_git_prune_checkouts(
   let mut idx = 0
   while all_pins_readable && idx < cands.length() {
     let c = cands[idx]
-    let is_sup = c.kind == "sparse" &&
-      drv_lstat_kind(git_root + "/checkouts/" + c.rev) == 2 &&
-      drv_lstat_kind(git_root + "/checkouts/" + c.rev + ".ro") == 1
+    let is_sup = c.superseded && drv_git_sparse_superseded(world, git_root, c.rev)
     let over_budget = match keep_revs {
       Some(k) => !k.contains(c.rev)
       None => remaining_bytes > git_max_bytes
@@ -11220,7 +11258,7 @@ fn drv_git_compute_sparse_plan(
     }
   }
   // Batch valid extra locked subdirs sharing the same (url, rev) into one checkout.
-  let sealed_subs : Array[String] = [req_sub]
+  let sealed_subs : Array[String] = []
   let queue : Array[String] = [req_sub]
   let seen_dirs : Map[String, Bool] = Map([])
   seen_dirs.set(req_sub, true)
@@ -11233,7 +11271,6 @@ fn drv_git_compute_sparse_plan(
       match drv_git_view_toml(world, repo, rev, view, es + "/pion.toml") {
         Ok(Some(t)) => {
           seen_dirs.set(es, true)
-          sealed_subs.push(es)
           queue.push(es)
           mf_text_cache.set(es, t)
         }
@@ -11363,9 +11400,12 @@ fn drv_git_compute_sparse_plan(
       Ok(m) => m
       Err(_) => return full_plan
     }
-    if drv_git_manifest_forces_full(mf) {
+    if !drv_git_sub_sealable(d) || drv_git_manifest_forces_full(mf) {
       return full_plan
     }
+    // Only seal visited packages with a real manifest, including the
+    // transitive path packages that may have no lock entry of their own.
+    sealed_subs.push(d)
     let mut di = 0
     while di < mf.deps.length() {
       let raw_dep = mf.deps[di]
@@ -11860,22 +11900,29 @@ fn drv_git_fetch_locked_revs(
       if pkg_normalize_git_url(e.git) == norm_url &&
         lock_is_hex_oid(e.rev) &&
         !seen.contains(e.rev) {
+        let es = match drv_git_resolve_in_repo("", pkg_normalize_subdir(e.subdir)) {
+          Some(sub) => sub
+          None => {
+            i = i + 1
+            continue
+          }
+        }
         let mut already_ok = false
         let co_full_e = ctx.git_root + "/checkouts/" + e.rev
         if drv_lstat_kind(co_full_e) == 2 && drv_lstat_kind(co_full_e + ".ro") == 1 {
-          already_ok = true
+          already_ok = drv_git_co_has_manifest(world, ctx.canon_memo, co_full_e, es) is Ok(true)
         }
         if !already_ok {
-          let es = pkg_normalize_subdir(e.subdir)
           let co_sp_e = ctx.git_root + "/sparse/" + e.rev
           if es.length() > 0 &&
             drv_lstat_kind(co_sp_e) == 2 &&
             drv_lstat_kind(co_sp_e + ".ro") == 1 {
             match fs_read(world, co_sp_e + ".ro") {
-              Ok(txt) =>
+              Ok(txt) => {
                 if drv_git_seal_covers(txt, es) {
-                  already_ok = true
+                  already_ok = drv_git_co_has_manifest(world, ctx.canon_memo, co_sp_e, es) is Ok(true)
                 }
+              }
               Err(_) => ()
             }
           }
@@ -12153,13 +12200,171 @@ fn drv_git_ensure_full_co_sealed(
 }
 
 ///|
-/// Fast-path checkout lookup without acquiring `<repo>.flock`:
-/// 1. Full checkouts in `checkouts/<rev>` always take priority (reusing full or
-///    legacy pre-upgrade checkouts and repairing missing `.ro` once under
-///    `checkouts/<rev>.flock`, even in `--offline` mode).
-/// 2. When `norm_sub != ""` and no full checkout exists, checks `sparse/<rev>`
-///    and `sparse/<rev>.ro`. A missing `sparse/<rev>.ro` is NEVER repaired to
-///    `"1\n"`; it returns `Ok(None)` so the locked path self-heals cleanly.
+/// Canonicalization can fail for a dangling Windows junction or symlink.
+/// Walk only that exceptional path, expanding each link before processing
+/// the next "..". Only a missing target inside the checkout is repairable.
+fn drv_git_link_target_missing(co : String, path : String) -> Bool {
+  if !drv_starts_with(path, co + "/") {
+    return false
+  }
+  let win = c_cli_is_windows() != 0
+  let mut cur = co
+  let mut rest = slice_str(path, co.length() + 1, path.length())
+  let mut hops = 0
+  let mut missing = false
+  while rest.length() > 0 {
+    let slash = drv_find_substr(rest, "/", 0)
+    let part = if slash < 0 { rest } else { slice_str(rest, 0, slash) }
+    rest = if slash < 0 { "" } else { slice_str(rest, slash + 1, rest.length()) }
+    if part == "" || part == "." {
+      continue
+    }
+    if part == ".." {
+      if cur == co {
+        return false
+      }
+      cur = drv_parent_dir(cur)
+      continue
+    }
+    if win && drv_find_substr(part, ":", 0) >= 0 {
+      return false
+    }
+    let next = drv_join_path(cur, part)
+    let k = drv_lstat_kind(next)
+    if k == 3 {
+      if hops >= 40 {
+        return false
+      }
+      hops = hops + 1
+      let target = match drv_fs_readlink(next) {
+        Some(t) => if win { drv_fwd_slashes(t) } else { t }
+        None => return false
+      }
+      if drv_is_host_abs_path(target) {
+        let prefix = co + "/"
+        let abs = target + "/"
+        let key = if win { drv_ascii_lower(abs) } else { abs }
+        let root = if win { drv_ascii_lower(prefix) } else { prefix }
+        if !drv_starts_with(key, root) {
+          return false
+        }
+        cur = co
+        rest = slice_str(abs, prefix.length(), abs.length()) + rest
+      } else {
+        if drv_starts_with(target, "/") {
+          return false
+        }
+        rest = target + "/" + rest
+      }
+    } else if k == 0 || k == 2 {
+      missing = missing || k == 0
+      cur = next
+    } else {
+      return false
+    }
+  }
+  hops > 0 && missing
+}
+
+///|
+/// POSIX lstat reports ENOTDIR as a query error. A file in the middle
+/// of the requested subdir proves absence, unlike EACCES or an I/O error.
+fn drv_git_dir_missing(co : String, dir : String) -> Result[Bool, String] {
+  let mut cur = dir
+  while cur.length() > co.length() {
+    let k = drv_lstat_kind(cur)
+    if k == 0 || k == 1 || k == 4 {
+      return Ok(true)
+    }
+    if k == 2 {
+      break
+    }
+    if k != -1 {
+      return Err("cannot resolve git package directory " + dir)
+    }
+    cur = drv_parent_dir(cur)
+  }
+  if cur != dir {
+    return Err("cannot access git package directory " + dir)
+  }
+  Ok(false)
+}
+
+///|
+/// A seal describes a checkout when it was published. A restored cache may
+/// contain only part of it. Reuse the resolver's canonical directories, but
+/// never memoize a missing subdir that a repair could populate with a symlink.
+fn drv_git_co_has_manifest(
+  world : World,
+  memo : Map[String, String],
+  co_raw : String,
+  norm_sub : String,
+) -> Result[Bool, String] {
+  let co = drv_canon_dir_cached(world, memo, co_raw)
+  let raw = if norm_sub.length() == 0 { co } else { drv_resolve_rel_path(co, norm_sub) }
+  let dir = match memo.get(raw) {
+    Some(d) => d
+    None => {
+      match drv_canon_out_path(world, raw) {
+        Ok(d) => drv_normalize_path(d)
+        Err(e) => {
+          if drv_git_link_target_missing(co, raw) {
+            return Ok(false)
+          }
+          return Err(e)
+        }
+      }
+    }
+  }
+  if !drv_starts_with(dir + "/", co + "/") {
+    return Err("subdir escapes the repository")
+  }
+  match drv_git_dir_missing(co, dir) {
+    Err(e) => return Err(e)
+    Ok(true) => {
+      memo.remove(raw)
+      return Ok(false)
+    }
+    Ok(false) => ()
+  }
+  let mf = drv_join_path(dir, "pion.toml")
+  let k = drv_lstat_kind(mf)
+  if k == 0 {
+    memo.remove(raw)
+    return Ok(false)
+  }
+  if k == 3 {
+    let target = match drv_canon_out_path(world, mf) {
+      Ok(p) => drv_normalize_path(p)
+      Err(e) => {
+        if drv_git_link_target_missing(co, mf) {
+          return Ok(false)
+        }
+        return Err(e)
+      }
+    }
+    if !drv_starts_with(target, co + "/") {
+      return Err("pion.toml escapes the repository")
+    }
+    let tk = drv_lstat_kind(target)
+    if tk == 0 && drv_git_link_target_missing(co, mf) {
+      return Ok(false)
+    }
+    if tk != 1 {
+      return Err("cannot access a regular git manifest at " + mf)
+    }
+  } else if k != 1 {
+    return Err("cannot access a regular git manifest at " + mf)
+  }
+  memo.set(raw, dir)
+  Ok(true)
+}
+
+///|
+/// Prefer a full checkout with the requested manifest. If a partial cache
+/// restore omitted it, a sealed sparse checkout can still serve this subdir.
+/// Missing full seals are repaired once, missing sparse seals are never
+/// promoted to full.
 fn drv_git_resolve_hot_co(
   world : World,
   ctx : DrvGitCtx,
@@ -12171,10 +12376,14 @@ fn drv_git_resolve_hot_co(
   if k_full == 2 {
     match drv_git_ensure_full_co_sealed(world, ctx, co_full) {
       Err(e) => return Err(e)
-      Ok(_) => return Ok(Some(co_full))
+      Ok(_) => ()
     }
-  }
-  if k_full != 0 {
+    match drv_git_co_has_manifest(world, ctx.canon_memo, co_full, norm_sub) {
+      Err(e) => return Err(e)
+      Ok(true) => return Ok(Some(co_full))
+      Ok(false) => ()
+    }
+  } else if k_full != 0 {
     return Err("refusing non-directory git checkout " + co_full)
   }
   if norm_sub.length() == 0 {
@@ -12196,23 +12405,24 @@ fn drv_git_resolve_hot_co(
   if mk != 1 {
     return Err("refusing non-regular git sparse checkout seal marker " + marker)
   }
-  match ctx.co_seal_memo.get(co_sp) {
-    Some(cached) =>
-      if drv_git_seal_covers(cached, norm_sub) {
-        return Ok(Some(co_sp))
-      }
-    None => ()
+  let covered = match ctx.co_seal_memo.get(co_sp) {
+    Some(cached) => drv_git_seal_covers(cached, norm_sub)
+    None => false
   }
-  match fs_read(world, marker) {
-    Ok(txt) => {
-      ctx.co_seal_memo.set(co_sp, txt)
-      if drv_git_seal_covers(txt, norm_sub) {
-        Ok(Some(co_sp))
-      } else {
-        Ok(None)
+  if !covered {
+    match fs_read(world, marker) {
+      Ok(txt) => {
+        ctx.co_seal_memo.set(co_sp, txt)
+        if !drv_git_seal_covers(txt, norm_sub) {
+          return Ok(None)
+        }
       }
+      Err(e) => return Err("failed to read git sparse checkout seal marker " + marker + ": " + e)
     }
-    Err(e) => Err("failed to read git sparse checkout seal marker " + marker + ": " + e)
+  }
+  match drv_git_co_has_manifest(world, ctx.canon_memo, co_sp, norm_sub) {
+    Err(e) => Err(e)
+    Ok(hit) => Ok(if hit { Some(co_sp) } else { None })
   }
 }
 
@@ -12225,31 +12435,56 @@ fn drv_git_merge_dir_into(
   src_dir : String,
   dst_dir : String,
 ) -> Result[Unit, String] {
-  let entries = fs_list_dir(world, src_dir)
-  let mut i = 0
-  while i < entries.length() {
-    let name = entries[i]
+  // An existing seal lets concurrent readers skip the lock as soon as
+  // their manifest appears. Publish manifests only after *all* subtrees,
+  // including new directories, have their sources in place.
+  let pending : Array[(String, String)] = []
+  match drv_git_merge_sources(world, src_dir, dst_dir, pending) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  for pair in pending {
+    let (s, d) = pair
+    if !fs_rename(world, s, d) {
+      return Err("failed to move " + s + " into " + d)
+    }
+  }
+  Ok(())
+}
+
+///|
+fn drv_git_merge_sources(
+  world : World,
+  src_dir : String,
+  dst_dir : String,
+  pending : Array[(String, String)],
+) -> Result[Unit, String] {
+  let entries = match drv_list_dir_checked_nofollow(world, src_dir) {
+    Some(names) => names
+    None => return Err("cannot list git checkout " + src_dir)
+  }
+  for name in entries {
     let s = drv_join_path(src_dir, name)
     let d = drv_join_path(dst_dir, name)
     let sk = drv_lstat_kind(s)
     let dk = drv_lstat_kind(d)
-    if dk == 0 {
-      if !fs_rename(world, s, d) {
-        if drv_lstat_kind(d) == 0 {
-          return Err("failed to move " + s + " into " + d)
-        }
+    if sk == 2 && (dk == 0 || dk == 2) {
+      if dk == 0 && !fs_mkdir_p(world, d) {
+        return Err("cannot create git checkout directory " + d)
       }
-    } else if dk == 2 && sk == 2 {
-      match drv_git_merge_dir_into(world, s, d) {
+      match drv_git_merge_sources(world, s, d, pending) {
         Err(e) => return Err(e)
         Ok(_) => ()
       }
-    } else if (dk == 1 && sk == 1) || (dk == 3 && sk == 3) {
-      ()
-    } else {
+    } else if dk == 0 && (sk == 1 || sk == 3) {
+      if name == "pion.toml" {
+        pending.push((s, d))
+      } else if !fs_rename(world, s, d) {
+        return Err("failed to move " + s + " into " + d)
+      }
+    } else if !((dk == 1 && sk == 1) || (dk == 3 && sk == 3)) {
       return Err("git checkout merge type conflict at " + d)
     }
-    i = i + 1
   }
   Ok(())
 }
@@ -12337,55 +12572,80 @@ fn drv_git_checkout_into_tmp(
 }
 
 ///|
-/// Materializes a full commit checkout into `checkouts/<rev>` under
-/// `checkouts/<rev>.flock`, backward-compatible with older `pionc` versions.
+/// The checkout lock covers both the recheck and the merge. Only regular
+/// files are made read-only by drv_git_make_tree_readonly, so their parent
+/// directories still accept new entries without changing any existing mode.
+fn drv_git_checkout_full_locked(
+  world : World,
+  ctx : DrvGitCtx,
+  repo : String,
+  rev : String,
+  norm_sub : String,
+  co : String,
+) -> Result[String, String] {
+  let marker = co + ".ro"
+  let k = drv_lstat_kind(co)
+  if k == 2 {
+    let mk = drv_lstat_kind(marker)
+    if mk == 0 {
+      match drv_git_repair_legacy_co_locked(world, ctx, co) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+    } else if mk != 1 {
+      return Err("refusing non-regular git checkout seal marker " + marker)
+    }
+    match drv_git_co_has_manifest(world, ctx.canon_memo, co, norm_sub) {
+      Err(e) => return Err(e)
+      Ok(true) => return Ok(co)
+      Ok(false) => ()
+    }
+  } else if k != 0 {
+    return Err("refusing non-directory git checkout " + co)
+  }
+  let tmp = match drv_git_checkout_into_tmp(world, ctx.git_root + "/checkouts", co, repo, rev, true, [], []) {
+    Err(e) => return Err(e)
+    Ok(t) => t
+  }
+  if k == 2 {
+    let merged = drv_git_merge_dir_into(world, tmp, co)
+    drv_rm_rf(world, tmp)
+    match merged {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
+  if !drv_write_cas_text_atomic(world, marker, "1\n") {
+    if k == 0 {
+      drv_rm_rf(world, tmp)
+    }
+    return Err("failed to seal git checkout marker " + marker)
+  }
+  if k == 0 && !fs_rename(world, tmp, co) {
+    let _ = fs_remove_if_exists(world, marker)
+    drv_rm_rf(world, tmp)
+    return Err("failed to move git checkout into " + co)
+  }
+  ctx.co_seal_memo.set(co, "1\n")
+  Ok(co)
+}
+
+///|
 fn drv_git_checkout_full_into(
   world : World,
   ctx : DrvGitCtx,
   repo : String,
   rev : String,
+  norm_sub : String,
 ) -> Result[String, String] {
   let parent_dir = ctx.git_root + "/checkouts"
-  let co_full = parent_dir + "/" + rev
-  let marker = co_full + ".ro"
-  let lk = drv_git_co_lock(world, parent_dir, co_full)
-  let res = {
-    let k = drv_lstat_kind(co_full)
-    if k == 2 {
-      let mk = drv_lstat_kind(marker)
-      if mk == 1 {
-        Ok(co_full)
-      } else if mk == 0 {
-        match drv_git_repair_legacy_co_locked(world, ctx, co_full) {
-          Err(e) => Err(e)
-          Ok(_) => Ok(co_full)
-        }
-      } else {
-        Err("refusing non-regular git checkout seal marker " + marker)
-      }
-    } else if k != 0 {
-      Err("refusing non-directory git checkout " + co_full)
-    } else {
-      match drv_git_checkout_into_tmp(world, parent_dir, co_full, repo, rev, true, [], []) {
-        Err(e) => Err(e)
-        Ok(tmp) =>
-          if !drv_write_cas_text_atomic(world, marker, "1\n") {
-            drv_rm_rf(world, tmp)
-            Err("failed to seal git checkout marker " + marker)
-          } else if !fs_rename(world, tmp, co_full) {
-            let _ = fs_remove_if_exists(world, marker)
-            drv_rm_rf(world, tmp)
-            Err("failed to move git checkout into " + co_full)
-          } else {
-            ctx.co_seal_memo.set(co_full, "1\n")
-            Ok(co_full)
-          }
-      }
-    }
+  let co = parent_dir + "/" + rev
+  let lk = drv_git_co_lock(world, parent_dir, co)
+  if lk < 0L {
+    return Err("cannot lock git checkout " + co)
   }
-  if lk >= 0L {
-    c_fs_unlock(lk)
-  }
+  let res = drv_git_checkout_full_locked(world, ctx, repo, rev, norm_sub, co)
+  c_fs_unlock(lk)
   res
 }
 
@@ -12407,11 +12667,22 @@ fn drv_git_checkout_sparse_into(
   let co_sp = parent_dir + "/" + rev
   let marker = co_sp + ".ro"
   let lk = drv_git_co_lock(world, parent_dir, co_sp)
-  let mut fell_back_to_full = false
+  let co_full = ctx.git_root + "/checkouts/" + rev
+  let fell_back_to_full = if drv_lstat_kind(co_full) == 2 {
+    match drv_git_co_has_manifest(world, ctx.canon_memo, co_full, norm_sub) {
+      Err(e) => {
+        if lk >= 0L {
+          c_fs_unlock(lk)
+        }
+        return Err(e)
+      }
+      Ok(hit) => hit
+    }
+  } else {
+    false
+  }
   let res = {
-    let co_full = ctx.git_root + "/checkouts/" + rev
-    if drv_lstat_kind(co_full) == 2 {
-      fell_back_to_full = true
+    if fell_back_to_full {
       Ok(co_full)
     } else {
       let k = drv_lstat_kind(co_sp)
@@ -12427,7 +12698,10 @@ fn drv_git_checkout_sparse_into(
               existing_seal = t
               ctx.co_seal_memo.set(co_sp, t)
               if drv_git_seal_covers(t, norm_sub) {
-                already_covered = true
+                match drv_git_co_has_manifest(world, ctx.canon_memo, co_sp, norm_sub) {
+                  Err(e) => pre_err = e
+                  Ok(hit) => already_covered = hit
+                }
               }
             }
             Err(e) =>
@@ -12510,7 +12784,6 @@ fn drv_git_checkout_sparse_into(
     c_fs_unlock(lk)
   }
   if fell_back_to_full {
-    let co_full = ctx.git_root + "/checkouts/" + rev
     match drv_git_ensure_full_co_sealed(world, ctx, co_full) {
       Err(e) => Err(e)
       Ok(_) => Ok(co_full)
@@ -12531,6 +12804,7 @@ fn drv_git_checkout_for_sub(
   url : String,
   rev : String,
   norm_sub : String,
+  workspace_member : String,
 ) -> Result[String, String] {
   if !lock_is_hex_oid(rev) {
     return Err("refusing git revision `" + rev + "`: not a full hex commit id")
@@ -12539,6 +12813,27 @@ fn drv_git_checkout_for_sub(
     Err(e) => return Err(e)
     Ok(Some(co)) => return Ok(co)
     Ok(None) => ()
+  }
+  // Only on a workspace miss: if the pinned tree has no ancestor
+  // manifests, another full checkout cannot recover a workspace.
+  if workspace_member.length() > 0 {
+    let full = ctx.git_root + "/checkouts/" + rev
+    if drv_lstat_kind(full) == 2 {
+      let args : Array[String] = ["--git-dir", repo, "ls-tree", "--name-only", rev, "--", "pion.toml"]
+      let mut anc = drv_git_parent_rel(workspace_member)
+      while anc.length() > 0 {
+        args.push(anc + "/pion.toml")
+        anc = drv_git_parent_rel(anc)
+      }
+      match drv_git(world, args) {
+        Err(e) => return Err(e)
+        Ok(entries) => {
+          if entries.length() == 0 {
+            return Ok(full)
+          }
+        }
+      }
+    }
   }
   // Read existing sparse seal (if any) only to avoid re-batching already-sealed siblings.
   let co_sp = ctx.git_root + "/sparse/" + rev
@@ -12595,7 +12890,7 @@ fn drv_git_checkout_for_sub(
     )
   }
   if plan.is_full {
-    drv_git_checkout_full_into(world, ctx, repo, rev)
+    drv_git_checkout_full_into(world, ctx, repo, rev, norm_sub)
   } else {
     drv_git_checkout_sparse_into(world, ctx, repo, rev, norm_sub, plan)
   }
@@ -12616,6 +12911,7 @@ fn drv_git_materialize_locked(
   reference : String,
   rev_in : String,
   norm_sub : String,
+  workspace_member : String,
 ) -> Result[(String, String), String] {
   let mut rev = rev_in
   if rev.length() > 0 {
@@ -12627,6 +12923,40 @@ fn drv_git_materialize_locked(
     // Locked, but this machine has not materialized `norm_sub` yet: make sure the commit is local.
     let mut have = fs_is_dir(world, repo) && drv_git_has_commit_memo(world, ctx, repo, rev)
     if !have {
+      if ctx.offline {
+        let full = ctx.git_root + "/checkouts/" + rev
+        let sparse = ctx.git_root + "/sparse/" + rev
+        let co = if drv_lstat_kind(full) == 2 {
+          full
+        } else if drv_lstat_kind(sparse) == 2 && drv_lstat_kind(sparse + ".ro") == 1 {
+          match ctx.co_seal_memo.get(sparse) {
+            Some(seal) => if drv_git_seal_covers(seal, norm_sub) { sparse } else { "" }
+            None => ""
+          }
+        } else {
+          ""
+        }
+        let reason = if co.length() > 0 {
+          "incomplete local git checkout " + co + " (missing " + drv_join_path(norm_sub, "pion.toml") + "). "
+        } else {
+          ""
+        }
+        return Err(
+          "git dependency `" +
+          dep.name +
+          "`: " +
+          reason +
+          "Locked rev " +
+          rev +
+          " is unavailable in local mirrors under " +
+          ctx.git_root +
+          " (from " +
+          ctx.git_root_source +
+          "). --offline prevents fetching from " +
+          url +
+          ". Re-run online to repair the cache or select a populated git cache.",
+        )
+      }
       match drv_git_fetch_locked_revs(world, ctx, repo, url, rev) {
         Err(e) => return Err(e)
         Ok(_) => ()
@@ -12674,7 +13004,7 @@ fn drv_git_materialize_locked(
       Ok(None) => ()
     }
   }
-  match drv_git_checkout_for_sub(world, ctx, repo, url, rev, norm_sub) {
+  match drv_git_checkout_for_sub(world, ctx, repo, url, rev, norm_sub, workspace_member) {
     Err(e) => Err("git dependency `" + dep.name + "`: " + e)
     Ok(co) => Ok((rev, co))
   }
@@ -12696,11 +13026,7 @@ fn drv_git_dep_dir(
       "git dependency `" + dep.name + "`: refusing git URL `" + url + "`: it must not start with `-`",
     )
   }
-  let repo_key = sha256_hex(pkg_normalize_git_url(url)) + ".git"
-  let repo = ctx.git_root + "/repos-v2/" + repo_key
-  let legacy_repo = ctx.git_root + "/repos/" + repo_key
-  let reference = manifest_dep_ref(dep)
-  let mut rev = match lock_find_checked(ctx.new_lock, dep) {
+  let rev = match lock_find_checked(ctx.new_lock, dep) {
     Err(e) => return Err(e)
     Ok(Some(e)) => e.rev
     Ok(None) =>
@@ -12739,6 +13065,34 @@ fn drv_git_dep_dir(
   } else {
     ""
   }
+  let resolved = match drv_git_resolve_checkout(world, ctx, dep, rev, norm_sub, "") {
+    Err(e) => return Err(e)
+    Ok(r) => r
+  }
+  let entry = lock_entry_new_pkg(pkg_name, "", url, manifest_dep_ref(dep), resolved.origin.rev, norm_sub)
+  match lock_add(ctx.new_lock, entry) {
+    Err(e) => Err(e)
+    Ok(_) => Ok(resolved)
+  }
+}
+
+///|
+/// A missing path dependency inside a checkout can use the same pinned
+/// revision and mirrors without adding a synthetic entry to pion.lock.
+fn drv_git_resolve_checkout(
+  world : World,
+  ctx : DrvGitCtx,
+  dep : ManifestDep,
+  rev_in : String,
+  norm_sub : String,
+  workspace_member : String,
+) -> Result[DrvGitResolved, String] {
+  let url = dep.git
+  let repo_key = sha256_hex(pkg_normalize_git_url(url)) + ".git"
+  let repo = ctx.git_root + "/repos-v2/" + repo_key
+  let legacy_repo = ctx.git_root + "/repos/" + repo_key
+  let reference = manifest_dep_ref(dep)
+  let mut rev = rev_in
   let mut co_raw = ""
   if rev.length() > 0 {
     drv_git_pin_rev(world, ctx, rev)
@@ -12748,7 +13102,8 @@ fn drv_git_dep_dir(
       Ok(None) => ()
     }
   }
-  if co_raw.length() == 0 && rev.length() > 0 && fs_is_dir(world, legacy_repo) {
+  let hot = co_raw.length() > 0
+  if !hot && rev.length() > 0 && fs_is_dir(world, legacy_repo) {
     // Reuse a pre-existing legacy full mirror read-only when it already holds `rev`,
     // never mutating or shallowing `repos/<hash>.git` (keeps old `pionc` compatible).
     let lk_leg = drv_git_repo_lock(world, ctx.git_root + "/repos", legacy_repo)
@@ -12757,7 +13112,7 @@ fn drv_git_dep_dir(
       Ok(Some(c)) => Ok(Some(c))
       Ok(None) =>
         if fs_is_dir(world, legacy_repo) && drv_git_has_commit_memo(world, ctx, legacy_repo, rev) {
-          match drv_git_checkout_for_sub(world, ctx, legacy_repo, url, rev, norm_sub) {
+          match drv_git_checkout_for_sub(world, ctx, legacy_repo, url, rev, norm_sub, workspace_member) {
             Err(e) => Err("git dependency `" + dep.name + "`: " + e)
             Ok(c) => Ok(Some(c))
           }
@@ -12776,7 +13131,7 @@ fn drv_git_dep_dir(
   }
   if co_raw.length() == 0 {
     let lk = drv_git_repo_lock(world, ctx.git_root + "/repos-v2", repo)
-    let mat_res = drv_git_materialize_locked(world, ctx, dep, repo, url, reference, rev, norm_sub)
+    let mat_res = drv_git_materialize_locked(world, ctx, dep, repo, url, reference, rev, norm_sub, workspace_member)
     if lk >= 0L {
       c_fs_unlock(lk)
     }
@@ -12789,21 +13144,13 @@ fn drv_git_dep_dir(
     }
   }
   drv_git_touch_used(world, ctx, co_raw)
-  match lock_add(ctx.new_lock, lock_entry_new_pkg(pkg_name, "", url, reference, rev, norm_sub)) {
-    Err(e) => return Err(e)
-    Ok(_) => ()
-  }
-  let co = drv_canon_dir_cached(world, ctx.canon_memo, co_raw)
-  let dir_raw = if norm_sub.length() > 0 {
-    drv_resolve_rel_path(co, norm_sub)
-  } else {
-    co
-  }
-  let dir = drv_canon_dir_cached(world, ctx.canon_memo, dir_raw)
-  if !drv_starts_with(dir + "/", co + "/") {
-    return Err("git dependency `" + dep.name + "`: subdir escapes the repository")
-  }
-  if !fs_exists(world, drv_join_path(dir, "pion.toml")) {
+  let present = hot || (match drv_git_co_has_manifest(world, ctx.canon_memo, co_raw, norm_sub) {
+    Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+    Ok(hit) => hit
+  })
+  // A workspace member may inherit from a nested manifest. Only its
+  // repository root manifest is optional. Probe errors still propagate.
+  if !present && workspace_member.length() == 0 {
     return Err(
       "git dependency `" +
       dep.name +
@@ -12815,6 +13162,8 @@ fn drv_git_dep_dir(
       ")",
     )
   }
+  let co = drv_canon_dir_cached(world, ctx.canon_memo, co_raw)
+  let dir = drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(co, norm_sub))
   Ok(DrvGitResolved::{
     dir: dir,
     origin: DrvGitOrigin::{ git_url: url, rev: rev, checkout_root: co, is_std: false },
@@ -12834,11 +13183,74 @@ fn drv_canon_dir_cached(world : World, memo : Map[String, String], p : String) -
   match memo.get(p) {
     Some(v) => v
     None => {
-      let v = drv_canon_dir(world, p)
-      memo.set(p, v)
-      v
+      // A lexical fallback (e.g. a dangling Windows junction) must not
+      // pass as a resolved directory when the git manifest probe runs.
+      match drv_canon_out_path(world, p) {
+        Ok(c) => {
+          let v = drv_normalize_path(c)
+          memo.set(p, v)
+          v
+        }
+        Err(_) => drv_normalize_path(drv_abs_path(world, p))
+      }
     }
   }
+}
+
+///|
+/// A sparse member and its workspace root may survive in different
+/// checkouts of the same revision. Match the declared repository path,
+/// since enumerating the full checkout cannot find a sparse-only member.
+fn drv_git_enclosing_workspace(
+  world : World,
+  ctx : DrvGitCtx,
+  co : String,
+  member_rel : String,
+) -> Result[Option[DrvEnclosingWs], String] {
+  let mut anc = drv_git_parent_rel(member_rel)
+  while true {
+    match drv_git_co_has_manifest(world, ctx.canon_memo, co, anc) {
+      Err(e) => return Err(e)
+      Ok(false) => ()
+      Ok(true) => {
+        let root = drv_resolve_rel_path(co, anc)
+        let rel = pkg_rebase_rel_path(root, drv_resolve_rel_path(co, member_rel))
+        match drv_git_workspace_member(world, root, rel) {
+          Some(ws) => return Ok(Some(ws))
+          None => ()
+        }
+      }
+    }
+    if anc == "" {
+      break
+    }
+    anc = drv_git_parent_rel(anc)
+  }
+  Ok(None)
+}
+
+///|
+fn drv_git_workspace_member(
+  world : World,
+  root : String,
+  member_rel : String,
+) -> Option[DrvEnclosingWs] {
+  let txt = match fs_read(world, drv_join_path(root, "pion.toml")) {
+    Ok(t) => t
+    Err(_) => return None
+  }
+  let mf = match parse_pion_toml(txt) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  if mf.is_workspace {
+    for pat in mf.workspace_members {
+      if manifest_match_member_pattern(drv_normalize_path(pat), member_rel) {
+        return Some(DrvEnclosingWs::{ root_dir: root, manifest: mf, manifest_text: txt })
+      }
+    }
+  }
+  None
 }
 
 ///|
@@ -12872,6 +13284,7 @@ fn drv_load_dep_edges(
   // reuse `ctx.ws_root` (no extra I/O); others are looked up lazily, once.
   let mut pkg_ws_looked_up = false
   let mut pkg_ws : Option[DrvEnclosingWs] = None
+  let mut ws_origin = git_origin
   let mut i = 0
   while i < deps.length() {
     let raw_dep = deps[i]
@@ -12881,6 +13294,47 @@ fn drv_load_dep_edges(
         ctx.ws_root
       } else {
         drv_find_enclosing_workspace(world, display_dir)
+      }
+      // A restored member can outlive its enclosing workspace manifest.
+      // Resolve the pinned root once, without adding a dependency or lock.
+      if pkg_ws is None {
+        match git_origin {
+          Some(go) => {
+            if !go.is_std {
+              let rel = pkg_rebase_rel_path(go.checkout_root, norm_dir)
+              let full = ctx.git_root_canon + "/checkouts/" + go.rev
+              // A sealed full tree can supply a nested workspace even with
+              // no root manifest and no local mirror. Try it before fetching.
+              if full != go.checkout_root && drv_lstat_kind(full) == 2 && drv_lstat_kind(full + ".ro") == 1 {
+                match drv_git_enclosing_workspace(world, ctx, full, rel) {
+                  Err(e) => return Err(e)
+                  Ok(Some(ws)) => {
+                    drv_git_touch_used(world, ctx, full)
+                    pkg_ws = Some(ws)
+                    ws_origin = Some(DrvGitOrigin::{ ..go, checkout_root: full })
+                  }
+                  Ok(None) => ()
+                }
+              }
+              if pkg_ws is None {
+                let pinned = manifest_dep_new(raw_dep.name, "", go.git_url, "", go.rev, "", "")
+                let gr = match drv_git_resolve_checkout(world, ctx, pinned, go.rev, "", rel) {
+                  Err(e) => return Err(e)
+                  Ok(r) => r
+                }
+                pkg_ws = drv_find_enclosing_workspace(world, display_dir)
+                if pkg_ws is None && gr.dir != go.checkout_root {
+                  match drv_git_enclosing_workspace(world, ctx, gr.dir, rel) {
+                    Err(e) => return Err(e)
+                    Ok(ws) => pkg_ws = ws
+                  }
+                  ws_origin = Some(gr.origin)
+                }
+              }
+            }
+          }
+          None => ()
+        }
       }
       match pkg_ws {
         Some(ws) => {
@@ -12998,12 +13452,32 @@ fn drv_load_dep_edges(
       } else {
         phys_dep
       }
-      match git_origin {
+      let path_origin = if raw_dep.workspace { ws_origin } else { git_origin }
+      match path_origin {
         Some(go) => {
           let dep_canon = drv_canon_dir_cached(world, ctx.canon_memo, dep_dir)
           let co_canon = drv_canon_dir_cached(world, ctx.canon_memo, go.checkout_root)
           if drv_starts_with(dep_canon + "/", co_canon + "/") {
             child_git_origin = Some(go)
+            // Probe only the path edge DFS actually follows, after root-pin
+            // redirection. A repair may choose the other checkout bucket.
+            if !go.is_std {
+              let sub = pkg_normalize_subdir(pkg_rebase_rel_path(co_canon, dep_canon))
+              match drv_git_co_has_manifest(world, ctx.canon_memo, co_canon, sub) {
+                Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+                Ok(true) => ()
+                Ok(false) => {
+                  let pinned = manifest_dep_new(dep.name, "", go.git_url, "", go.rev, "", sub)
+                  match drv_git_resolve_checkout(world, ctx, pinned, go.rev, sub, "") {
+                    Err(e) => return Err(e)
+                    Ok(gr) => {
+                      dep_dir = gr.dir
+                      child_git_origin = Some(gr.origin)
+                    }
+                  }
+                }
+              }
+            }
           }
         }
         None => ()
@@ -13069,7 +13543,12 @@ fn drv_load_workspace_dfs(
   let mf_txt = match mf_cached_opt {
     Some(t) => t
     None => {
-      if !fs_exists(world, mf_path) {
+      // Git edges already checked the manifest while selecting the checkout.
+      let checked = match git_origin {
+        Some(go) => !go.is_std
+        None => false
+      }
+      if !checked && !fs_exists(world, mf_path) {
         return Err("missing pion.toml in " + display_dir)
       }
       match fs_read(world, mf_path) {
@@ -14030,17 +14509,15 @@ fn drv_load_workspace_core_ex(
   } else {
     drv_resolve_qbe_target(world)
   }
-  let git_root_resolved = match drv_git_cache_root_checked(world) {
+  let (git_root_resolved, git_root_source) = match drv_git_cache_root_checked(world) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
   let git_root_canon = drv_canon_dir(world, git_root_resolved)
-  let explicit_git_root = drv_env_str(world, "PION_GIT_CACHE_DIR").length() > 0 ||
-    drv_env_str(world, "PION_DEP_CACHE_DIR").length() > 0
   let ctx = DrvGitCtx::{
     git_root: git_root_resolved,
     git_root_canon: git_root_canon,
-    explicit_git_root: explicit_git_root,
+    git_root_source,
     old_lock: old_lock,
     new_lock: [],
     fetched: Map([]),
@@ -14598,7 +15075,7 @@ fn drv_is_external_pkg(world : World, ctx : DrvGitCtx, dir : String) -> Bool {
   if drv_is_pion_git_checkout_path(ng, nd) {
     return true
   }
-  if ctx.explicit_git_root {
+  if ctx.git_root_source == "PION_GIT_CACHE_DIR" || ctx.git_root_source == "PION_DEP_CACHE_DIR" {
     return false
   }
   let na = drv_slash_key(is_win, ctx.anchor_root) + "/"
@@ -51005,7 +51482,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     return 0
   } else if sub == "prune" {
-    let git_root = match drv_git_cache_root_checked(world) {
+    let (git_root, _) = match drv_git_cache_root_checked(world) {
       Ok(v) => v
       Err(e) => return drv_cmd_fail(world, as_json, e)
     }
