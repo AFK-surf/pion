@@ -303,7 +303,8 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
-Repeat `--filter` for literal OR matching; zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`.
+Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`.
+`--affected-from X --write-reach X` runs affected tests and refreshes X on success. Omit `--filter`.
 `--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc

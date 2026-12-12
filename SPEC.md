@@ -2118,7 +2118,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [--write-reach <path> | --affected-from <path> [--explain] [--allow-unverified-baseline]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2209,7 +2209,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   When `[test] build_bin` built anything, this object and the `--no-run --json` one end with `"test_bins":[{"package":"...","env":"PION_TEST_BIN_<name>","path":"<absolute binary path>","pkg_dir":"<absolute package dir>"}]` (absent otherwise). In human-readable mode, when `deps_skipped > 0`, a trailing line `note: skipped K local path dependency package(s); pass --deps to also test them` is printed.
 - **Reachability-based affected test selection (`--write-reach <path>`, `--affected-from <path>`, `--explain`, `--allow-unverified-baseline`)**:
   - Supported for native `pion.toml` package and workspace runs only; passing `--write-reach` or `--affected-from` with `--target wasm32` or bare `.pion` file targets fails immediately.
-  - `--write-reach <path>` is mutually exclusive with `--affected-from` and `--filter`, and is compatible with `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
+  - `--write-reach <path>` cannot be combined with `--filter` and is compatible with `-p` / `--exclude` / `--no-deps` / `--deps` / `--no-run`.
+  - `--affected-from <base> --write-reach <out>` reads the baseline before testing and reuses the current fingerprints to write a complete snapshot of the requested packages, including unchanged tests and packages that fell back to a full run.
+    Both paths may name the same file, including through a symlink.
+    Duplicate test names in the baseline force a full run of that package and allow a clean replacement.
+    A missing baseline selects all candidates and a successful run initializes it when the paths coincide.
   - `--explain` and `--allow-unverified-baseline` require `--affected-from`.
   - Without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur, and normal compilation SSA and `--json` output are byte-for-byte unchanged.
   - **Sidecars (`reach-v1`) and warm-cache rebuild (`reach_missing`)**: when active, each compiled dependency unit/chunk writes `$PION_CACHE_DIR/ssa/<key>.reach` and each test object writes `$PION_CACHE_DIR/testbin/<okey>.reach`, each carrying its bound object key and a full payload SHA-256 checksum.
@@ -2225,9 +2229,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     if reconstruction fails or checksums/keys mismatch, the package fails closed and never writes `"verified": true`.
   - **Overwrite protection and snapshot format (`reach-snap-v1`)**: `--write-reach <path>` refuses to target a directory, any loaded manifest/lockfile/source/embedded/C-header/link/toolchain input, the `--no-run -o <out>` path, or any path inside the active CAS directory;
     when external native/C/link inputs cannot be exhaustively enumerated, it follows the same fail-closed rule as `--no-run -o` and refuses to overwrite any existing file at `<path>`.
-    Snapshots are written atomically via same-directory temp file and rename:
-    `"verified": true` is written only when all selected tests pass (exit `0`) and all `.reach` sidecars verify,
-    `"verified": false` is written under `--no-run`, and on test failure any existing snapshot file remains byte-for-byte unchanged.
+    Snapshots are published atomically by renaming a same-directory temporary file after success.
+    Preparation errors, failed tests, duplicate test names in current sources or incomplete fingerprints leave any existing snapshot byte-for-byte unchanged.
+    A successful run writes `"verified": true` exactly when tests were enabled and either the baseline was verified or no tests were skipped by reachability across all packages.
+    Both `--no-run` and skips based on an unverified baseline write `"verified": false`.
     Format: `{"format":"reach-snap-v1","hash_mode":"noline-v1","verified":bool,"packages":[{"package":"...","stable_id":"...","env_fp":"<sha256>","tests":[{"name":"...","fp":"<sha256>"}]}]}`.
   - **Selection before linking, 0-selected short-circuit, `--filter`, `--no-run`, and `--json`**: `--affected-from <path>` diffs each package before linking its test binary against post-`--filter` `candidates`
     (`--filter ""` matches all tests; only a non-empty filter with no match yields `0` candidates; fallback restores only `candidates`).
