@@ -12,11 +12,12 @@
 #   tcset  a package with a bodied `extern "C" fn` reuses every unit only for
 #          an input set recorded as type-checked as a whole (`fsum:` domain,
 #          `drv_tcset_key`), else it type-checks the package first.
-# Every incremental binary must equal a cold build of the same sources, byte
-# for byte; PION_SIG_VERIFY_DEMAND=1 recomputes the summary on a hit and fails
+# Incremental and cold builds must have the same linked image (see lib.sh).
+# PION_SIG_VERIFY_DEMAND=1 recomputes the summary on a hit and fails
 # on any difference. PION_TEST_STAT_RACY_MS=0 turns the "changed within the
 # timestamp granularity" check off so fresh files are cached at once (no sleep).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 PIONC="${1:-$ROOT_DIR/out/pionc2}"
@@ -93,48 +94,13 @@ expect_run() {
   [ "$got" = "$1" ] || fail "$2: output '$got', want '$1'"
 }
 # same_as_cold <what>: a cold build of the current sources links the same bytes.
-# On Darwin, `ld` linker-signs a MISS while a CAS bin HIT re-signs via
-# `codesign --force --sign -`, changing `LC_CODE_SIGNATURE`/`__LINKEDIT`
-# padding while leaving `LC_UUID` and every code/data segment byte-identical.
 same_as_cold() {
   inc="$BIN"
   build "$TMP_DIR/cold$N" || fail "$1: cold build failed"
-  if [ "$(uname -s)" = "Darwin" ]; then
-    python3 - "$inc" "$BIN" <<'PY' || fail "$1: incremental binary differs from a cold build"
-import struct, sys
-
-def macho_sig(path):
-    data = open(path, "rb").read()
-    magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
-    if magic != 0xFEEDFACF:
-        sys.exit(2)
-    hdr_end = 32 + sizeofcmds
-    off = 32
-    uuid = None
-    segs = []
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, off)
-        if cmd == 0x1B:  # LC_UUID
-            uuid = data[off + 8 : off + 24]
-        elif cmd == 0x19:  # LC_SEGMENT_64
-            name = data[off + 8 : off + 24].split(b"\0", 1)[0]
-            fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
-            if name != b"__LINKEDIT":
-                start = max(fileoff, hdr_end) if fileoff < hdr_end else fileoff
-                segs.append((name, data[start : fileoff + filesize]))
-        off += cmdsize
-    if uuid is None or not segs:
-        sys.exit(2)
-    return (uuid, segs)
-
-sys.exit(0 if macho_sig(sys.argv[1]) == macho_sig(sys.argv[2]) else 1)
-PY
-  else
-    cmp -s "$inc" "$BIN" || fail "$1: incremental binary differs from a cold build"
-  fi
+  same_linked_image "$inc" "$BIN" || fail "$1: incremental binary differs from a cold build"
 }
 
-echo "=== fsum/hstat/osha [1/9]: cold, first incremental (MISS), no-op (HIT) ==="
+echo "=== fsum/hstat/osha [1/14]: cold, first incremental (MISS), no-op (HIT) ==="
 build "$CAS" || fail "cold build failed"
 expect_run "v-21:126" cold
 build "$CAS" || fail "first incremental failed"
@@ -150,7 +116,7 @@ expect_fsum HIT no-op
 expect_run "v-21:126" no-op
 echo "  cold -> MISS (recorded) -> HIT (OK)"
 
-echo "=== fsum/hstat/osha [2/9]: body edit keeps the summary, signature edit replaces it ==="
+echo "=== fsum/hstat/osha [2/14]: body edit keeps the summary, signature edit replaces it ==="
 sed 's/acc = acc + xs\[i\]/acc = acc + xs[i] + 1/' "$SRC/b.pion" > "$SRC/b.new" && mv "$SRC/b.new" "$SRC/b.pion"
 build "$CAS" || fail "body edit failed"
 expect_fsum HIT "body edit"
@@ -165,7 +131,7 @@ expect_run "v-21:129" "signature edit"
 same_as_cold "signature edit"
 echo "  body edit HIT, verify HIT, new pub fn MISS, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [3/9]: damaged and tampered summaries ==="
+echo "=== fsum/hstat/osha [3/14]: damaged and tampered summaries ==="
 build "$CAS" || fail "warm-up failed"
 expect_fsum HIT warm-up
 for f in "$CAS"/usig/*.fsum; do head -c 20 "$f" > "$f.cut" && mv "$f.cut" "$f"; done
@@ -187,7 +153,7 @@ set -e
 grep -q "PION_SIG_VERIFY_DEMAND mismatch" "$TMP_DIR/tamper.out" || fail "tampered summary: $(cat "$TMP_DIR/tamper.out")"
 echo "  truncated -> MISS + re-record, tampered -> verify error (OK)"
 
-echo "=== fsum/hstat/osha [4/9]: stat cache never serves a stale source hash ==="
+echo "=== fsum/hstat/osha [4/14]: stat cache never serves a stale source hash ==="
 CAS2="$TMP_DIR/cas2"
 build "$CAS2" || fail "hstat cold failed"
 build "$CAS2" || fail "hstat warm failed"
@@ -208,7 +174,7 @@ build "$CAS2" env PION_TEST_STAT_RACY_MS=60000 || fail "racy build failed"
 expect_run "v-24:147" "racy window"
 echo "  same-size + same-mtime rewrite rebuilt, binaries == cold (OK)"
 
-echo "=== fsum/hstat/osha [5/9]: object hash sidecars & index.tsv size accounting ==="
+echo "=== fsum/hstat/osha [5/14]: object hash sidecars & index.tsv size accounting ==="
 n_osha=0
 for o in "$CAS2"/obj/*.osha; do
   [ -e "$o" ] || continue
@@ -229,7 +195,7 @@ for h in "$CAS2"/usig/*.sigh; do
   [ -e "$h" ] || continue
   uk="usig:$(basename "$h" .sigh)"
   idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$CAS2/index.tsv" | tail -n 1)
-  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
   [ -n "$idx_sz" ] && [ "$idx_sz" -ge "$want_sz" ] || fail "index.tsv size for $uk ($idx_sz) < .sig+.stub+.sigh ($want_sz)"
 done
 build "$CAS2" || fail "stale osha build failed"
@@ -237,7 +203,7 @@ expect_run "v-24:147" "stale osha"
 same_as_cold "stale osha"
 echo "  $n_osha sidecars hold their object's sha256, index.tsv accounted, stale ignored (OK)"
 
-echo "=== fsum/hstat/osha [6/9]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
+echo "=== fsum/hstat/osha [6/14]: malformed .fsum & FIFO sidecars degrade cleanly to MISS ==="
 # 6a: illegal 4th flag char, old fsum2/fsum3 headers, bad generic units, non-hex sigs_hash, and int32-overflow n_order all MISS & recover.
 for f in "$CAS2"/usig/*.fsum; do
   sed 's/^b .*/b 001x/' "$f" > "$f.m" && mv "$f.m" "$f"
@@ -286,7 +252,7 @@ build "$CAS2" || fail "FIFO sidecar build failed"
 expect_run "v-24:147" "FIFO sidecar"
 echo "  malformed .fsum -> MISS, FIFO sidecars non-blocking (OK)"
 
-echo "=== fsum/hstat/osha [7/9]: ancestor-directory symlink version switching ==="
+echo "=== fsum/hstat/osha [7/14]: ancestor-directory symlink version switching ==="
 CAS3="$TMP_DIR/cas3"
 V1="$TMP_DIR/ver1"
 V2="$TMP_DIR/ver2"
@@ -314,7 +280,7 @@ SRC="$V1"
 same_as_cold "symlink v1 return"
 echo "  ancestor symlink v1 -> v2 -> v1 matches cold builds (OK)"
 
-echo "=== fsum/hstat/osha [8/9]: CoW fork worker crash recovery (after_sig & before_ack) ==="
+echo "=== fsum/hstat/osha [8/14]: CoW fork worker crash recovery (after_sig & before_ack) ==="
 F8="$TMP_DIR/fork8_pkg"
 mkdir -p "$F8"
 for i in 1 2 3 4 5 6 7; do
@@ -351,7 +317,7 @@ for cmode in before_ack after_sig; do
   for h in "$FCAS"/usig/*.sigh; do
     uk="usig:$(basename "$h" .sigh)"
     idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS/index.tsv" | tail -n 1)
-    want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+    want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
     [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
       || fail "fork crash $cmode index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
   done
@@ -416,13 +382,13 @@ n_stub4=$(ls "$FCAS4"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
 for h in "$FCAS4"/usig/*.sigh; do
   uk="usig:$(basename "$h" .sigh)"
   idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS4/index.tsv" | tail -n 1)
-  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "${h%.sigh}.peff" "$h")
   [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
     || fail "fork4 big index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
 done
 echo "  narrow --jobs 4: <16 KiB stays in-process & >=16 KiB forks + recovers 4/4 sidecars (OK)"
 
-echo "=== fsum/hstat/osha [9/9]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
+echo "=== fsum/hstat/osha [9/14]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
 F9="$TMP_DIR/cold_fsum_pkg"
 CAS9="$TMP_DIR/cas_cold_fsum"
 mkdir -p "$F9" "$TMP_DIR/out9a" "$TMP_DIR/out9b"
@@ -558,7 +524,7 @@ env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" b
 [ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
 echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE fail-closed (OK)"
 
-echo "=== fsum/hstat/osha [10/10]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
+echo "=== fsum/hstat/osha [10/14]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
 F10="$TMP_DIR/tier2_cycle_pkg"
 CAS10="$TMP_DIR/cas_tier2_cycle"
 mkdir -p "$F10" "$TMP_DIR/out10a" "$TMP_DIR/out10b" "$TMP_DIR/out10c"
@@ -617,7 +583,7 @@ set -e
 grep -q 'E_CONST_CYCLE' "$TMP_DIR/err10d" || fail "tier2 cycle edit missing E_CONST_CYCLE: $(cat "$TMP_DIR/err10d")"
 echo "  Tier-2 lazy .fsig: cold=0 .fsig -> warm#1 materialize -> warm#2 HIT -> body-only cycle caught (OK)"
 
-echo "=== fsum/hstat/osha [11/11]: #thread_local package never records lite cold .fsum; sibling TL read invalidates ==="
+echo "=== fsum/hstat/osha [11/14]: #thread_local package never records lite cold .fsum; sibling TL read invalidates ==="
 for MODE in zero_const sigsafe_const; do
   F11="$TMP_DIR/tl_$MODE"
   CAS11="$TMP_DIR/cas11_$MODE"
@@ -660,9 +626,61 @@ PION
     "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc verify failed"; }
   grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err11_${MODE}_b" || { cat "$TMP_DIR/err11_${MODE}_b" >&2; fail "tl $MODE inc want MISS"; }
   [ "$("$TMP_DIR/out11_${MODE}_b/app.bin")" = "tl=35" ] || fail "tl $MODE inc wrong output"
+  # #686 dual-mode check on sigsafe_const: calling sib_work (which reads #thread_local SIB_TL)
+  # during `let s = h.s` borrow must retain RC in default mode just like PION_J2_DISABLE=pir_borrow,
+  # while switching default -> pir_borrow -> default in the same CAS uses a new unit and restores the same linked image.
+  if [ "$MODE" = "sigsafe_const" ]; then
+    CAS11_D="$TMP_DIR/cas11_dual"
+    mkdir -p "$CAS11_D" "$TMP_DIR/out11_d1" "$TMP_DIR/out11_d2" "$TMP_DIR/out11_off"
+    env PION_CACHE_DIR="$CAS11_D" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_d1/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d1"
+    [ "$("$TMP_DIR/out11_d1/app.bin")" = "tl=35" ] || fail "tl dual def1 wrong output"
+    K11_DEF1="$(cas_bin_trace_key MISS "$TMP_DIR/err11_d1")"
+    [ -n "$K11_DEF1" ] || fail "tl dual def1 missing bin MISS key"
+    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_d1.list"
+    [ -s "$TMP_DIR/ssa11_d1.list" ] || fail "tl dual def1 wrote no ssa/*.ssa"
+
+    record_darwin_bin_hit "$CAS11_D" "$TMP_DIR/out11_hit/app.bin" "$K11_DEF1" "tl=35" \
+      "$F11/a.pion" "$F11/b.pion" "$F11/c.pion"
+    env PION_CACHE_DIR="$CAS11_D" PION_J2_DISABLE=pir_borrow PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_off/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_off"
+    [ "$("$TMP_DIR/out11_off/app.bin")" = "tl=35" ] || fail "tl dual pir_borrow wrong output"
+    # Under #686, default already fails closed on TLS-in-borrow, so pir_borrow compiles new unit
+    # .ssa entries under j2dis=pir_borrow whose emitted .o bytes match default (bin may HIT K11_DEF1).
+    find "$CAS11_D/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$TMP_DIR/ssa11_after_off.list"
+    comm -13 "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_after_off.list" > "$TMP_DIR/ssa11_off.list"
+    [ -s "$TMP_DIR/ssa11_off.list" ] || fail "tl dual pir_borrow wrote no new ssa/*.ssa"
+
+    python3 - "$TMP_DIR/ssa11_d1.list" "$TMP_DIR/ssa11_off.list" <<'PY'
+import re, sys
+FN_RE = re.compile(r"(?m)^(?:export\s+)?function\b[^\n]*\$pion_fn_caller\([^\n]*\)\s*\{\n(.*?)\n\}(?:\n|$)", re.S)
+def caller_rc(list_path):
+    bodies = []
+    for p in open(list_path, encoding="utf-8").read().splitlines():
+        if not p:
+            continue
+        s = open(p, encoding="utf-8", errors="ignore").read()
+        bodies.extend(FN_RE.findall(s))
+    assert len(bodies) == 1, f"expected unique function def pion_fn_caller in {list_path}, found {len(bodies)}"
+    body = bodies[0]
+    return body.count("$pion_rc_inc("), body.count("$pion_rc_dec(")
+d_inc, d_dec = caller_rc(sys.argv[1])
+o_inc, o_dec = caller_rc(sys.argv[2])
+assert d_inc >= 1 and d_dec >= 1, f"#686 TLS-in-borrow must retain RC in default mode: {d_inc}/{d_dec}"
+assert (d_inc, d_dec) == (o_inc, o_dec), f"default vs pir_borrow caller RC mismatch: {d_inc}/{d_dec} vs {o_inc}/{o_dec}"
+print(f"  #686 TLS-in-borrow dual-mode: caller rc_inc/dec def={d_inc}/{d_dec} == pir_borrow={o_inc}/{o_dec} (PASS)")
+PY
+
+    env PION_CACHE_DIR="$CAS11_D" PION_CAS_TRACE=1 "$PIONC" build --release \
+      -o "$TMP_DIR/out11_d2/app.bin" "$F11/a.pion" "$F11/b.pion" "$F11/c.pion" 2>"$TMP_DIR/err11_d2"
+    [ "$("$TMP_DIR/out11_d2/app.bin")" = "tl=35" ] || fail "tl dual switch-back wrong output"
+    K11_DEF2="$(cas_bin_trace_key HIT "$TMP_DIR/err11_d2")"
+    [ "$K11_DEF2" = "$K11_DEF1" ] || fail "tl dual switch-back did not HIT traced bin key ($K11_DEF2 vs $K11_DEF1)"
+    same_bin_after_switch "$TMP_DIR/out11_d1/app.bin" "$TMP_DIR/out11_hit/app.bin" "$TMP_DIR/out11_d2/app.bin" || fail "tl dual switch-back binary differs"
+  fi
 done
 echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
-echo "=== fsum/hstat/osha [12/12]: C-export packages reuse every unit only for a type-checked input set (tcset) ==="
+echo "=== fsum/hstat/osha [12/14]: C-export packages reuse every unit only for a type-checked input set (tcset) ==="
 # Legal body-only versions keep the package signature, so units built in
 # different builds can all hit for a combination never checked as a whole.
 # The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
@@ -820,7 +838,7 @@ PION
   b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
   echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
 done
-echo "=== fsum/hstat/osha [13/13]: generic packages reuse cached units only for a checked generic input set ==="
+echo "=== fsum/hstat/osha [13/14]: generic packages reuse cached units only for a checked generic input set ==="
 # No C export: units with generic bodies (`#generic-body`) form the set, under
 # the whole package signature hash. Only ordinary finite generic code here.
 F13="$TMP_DIR/tcset_gen"
@@ -1089,4 +1107,126 @@ for R in 1 2; do
   if grep -q '^\[cas\] tcset=' "$TMP_DIR/err13"; then cat "$TMP_DIR/err13" >&2; fail "plain package looked a tcset up"; fi
 done
 echo "  generic: cold RECORD -> HIT; plain-file edit HIT (1 unit re-emitted); signature edit MISS; generic fn/impl/method edit re-emits units, output == cold; G1->G2->G1 reuse; all-hit damaged/lost record MISS -> check -> RECORD -> HIT; forced full MISS; C-export + generic; non-generic package no lookup (OK)"
+
+echo "=== fsum/hstat/osha [14/14]: typed PIR .peff sidecar, leaf-only body edit cold==warm, tamper recovery ==="
+CAS14="$TMP_DIR/cas14"
+F14="$TMP_DIR/peff_pkg"
+mkdir -p "$F14" "$TMP_DIR/out14_1" "$TMP_DIR/out14_2" "$TMP_DIR/out14_3" "$TMP_DIR/out14_4" "$TMP_DIR/out14_cold2" "$TMP_DIR/out14_cold3"
+cat > "$F14/c.pion" <<'PION'
+pub fn leaf_val(xs : Array[String], x : Int) -> Int {
+  x * 2 + xs.length()
+}
+PION
+cat > "$F14/b.pion" <<'PION'
+pub fn mid_step(xs : Array[String], n : Int) -> Int {
+  leaf_val(xs, n) + 1
+}
+PION
+# `s` stays live across the sibling call: borrowing it without RC is only sound
+# while the transitive callee chain (a -> b -> c) never mutates `xs`.
+cat > "$F14/a.pion" <<'PION'
+pub fn sum_lens(xs : Array[String]) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < xs.length() {
+    let s = xs[i]
+    let k = mid_step(xs, i)
+    acc = acc + k + s.length()
+    i = i + 1
+  }
+  acc
+}
+pub fn main(w : World) -> Unit {
+  let xs = ["alpha_" + 1234567890.to_string(), "beta_" + 1234567890.to_string()]
+  io_println(w, "peff=" + sum_lens(xs).to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_1/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff cold failed"
+[ "$("$TMP_DIR/out14_1/app.bin")" = "peff=39" ] || fail "peff cold wrong output: $("$TMP_DIR/out14_1/app.bin")"
+n_peff14=$(ls "$CAS14"/usig/*.peff 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_peff14" -eq 3 ] || fail "want 3 .peff sidecars, got $n_peff14"
+# Edit ONLY the leaf c.pion body so it overwrites xs[0]: a.pion and b.pion are
+# unchanged, but the transitive effect a -> b -> c now kills the borrow of `s`.
+cat > "$F14/c.pion" <<'PION'
+pub fn leaf_val(xs : Array[String], x : Int) -> Int {
+  if xs.length() > 0 { xs[0] = "mutated_" + x.to_string() }
+  x * 2 + xs.length()
+}
+PION
+env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_2/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff leaf-body edit failed"
+env PION_CACHE_DIR="$TMP_DIR/cas14_cold2" "$PIONC" build --release -o "$TMP_DIR/out14_cold2/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff cold2 failed"
+[ "$("$TMP_DIR/out14_2/app.bin")" = "peff=39" ] || fail "peff leaf-body edit wrong output: $("$TMP_DIR/out14_2/app.bin")"
+same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff leaf-body edit warm != cold"
+# Damaged .peff sidecars (foreign header, zero checksum) are never trusted: rebuild matches cold.
+for pf in "$CAS14"/usig/*.peff; do
+  printf 'peff1\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
+done
+env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_3/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff tampered recovery failed"
+same_linked_image "$TMP_DIR/out14_3/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff tampered warm != cold"
+# Leaf back to a pure body: warm must again match cold.
+cat > "$F14/c.pion" <<'PION'
+pub fn leaf_val(xs : Array[String], x : Int) -> Int {
+  x * 3 + xs.length()
+}
+PION
+env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_4/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff pure edit failed"
+env PION_CACHE_DIR="$TMP_DIR/cas14_cold3" "$PIONC" build --release -o "$TMP_DIR/out14_cold3/app.bin" \
+  "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff cold3 failed"
+[ "$("$TMP_DIR/out14_4/app.bin")" = "peff=40" ] || fail "peff pure edit wrong output: $("$TMP_DIR/out14_4/app.bin")"
+same_linked_image "$TMP_DIR/out14_4/app.bin" "$TMP_DIR/out14_cold3/app.bin" || fail "peff pure edit warm != cold"
+echo "  .peff sidecars recorded, leaf-only body edit & damaged sidecar recovery cold==warm (OK)"
+
+# A generic body and a transitive sibling effect both contribute to the caller
+# object. Change one input at a time and restore both in reverse order.
+F14M="$TMP_DIR/generic_peff"
+mkdir -p "$F14M"
+cp "$F14/b.pion" "$F14M/b.pion"
+cat > "$F14M/a.pion" <<'PION'
+pub fn observe(xs : Array[String]) -> Int {
+  let s = xs[0]
+  let k = mid_step(xs, 0)
+  s.length() + k + xs[0].length()
+}
+pub fn main(w : World) -> Unit {
+  let xs = ["alpha_" + 1234567890.to_string()]
+  io_println(w, "mix=" + adjust(observe(xs), "tag").to_string())
+}
+PION
+mixed_generic() {
+  printf 'pub fn adjust[T](n : Int, tag : T) -> Int { n + %s }\n' "$1" > "$F14M/g.pion"
+}
+mixed_leaf() {
+  printf 'pub fn leaf_val(xs : Array[String], x : Int) -> Int {\n  %s\n  x * 2 + xs.length()\n}\n' "$1" > "$F14M/c.pion"
+}
+mixed_check() {
+  stage14="$1"
+  expect14="mix=$2"
+  for cache14 in warm "cold_$stage14"; do
+    dir14="$TMP_DIR/mix_$cache14"
+    mkdir -p "$dir14"
+    env PION_CACHE_DIR="$dir14/cas" "$PIONC" build --release -o "$dir14/app.bin" \
+      "$F14M/a.pion" "$F14M/b.pion" "$F14M/c.pion" "$F14M/g.pion" || fail "mixed $stage14 $cache14 build"
+    got14=$("$dir14/app.bin") || fail "mixed $stage14 $cache14 run"
+    [ "$got14" = "$expect14" ] || fail "mixed $stage14 $cache14: got $got14, want $expect14"
+  done
+  same_linked_image "$TMP_DIR/mix_warm/app.bin" "$TMP_DIR/mix_cold_$stage14/app.bin" || fail "mixed $stage14 warm != cold"
+}
+# Original length 16, mid_step returns 2, and the replacement has length 9.
+mixed_generic 1
+mixed_leaf ''
+mixed_check initial 35
+mixed_generic 2
+mixed_check generic 36
+mixed_leaf 'xs[0] = "mutated_" + x.to_string()'
+mixed_check effect 29
+mixed_leaf ''
+mixed_check effect_back 36
+mixed_generic 1
+mixed_check generic_back 35
+echo "  generic body and transitive effect edits and reverts cold==warm (OK)"
 echo "[PASS] fsum_stat_cache"

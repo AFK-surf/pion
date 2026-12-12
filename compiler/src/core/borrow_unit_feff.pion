@@ -1,0 +1,492 @@
+///| Type-checked PIR local effect collection and bounded transitive resolution
+///| for same-package multi-file borrowing.
+///|
+///| Only genuinely type-checked non-generic function bodies
+///| (`tc_pir_checked_fn_contains`, non-`.stub`, non-placeholder `panic()`,
+///| same-package resolved real items) may emit local `SigFnEffect` facts.
+///| Reuses `borrow_oi_block_eff(callees = Some)` / `borrow_oi_heap_only` and
+///| `pir_lg_new` without recursing into `pir_get_lg`.
+
+///|
+let UNIT_TYPED_FEFF_MAX_AST_STMTS : Int = 64
+
+///|
+let UNIT_TYPED_FEFF_MAX_DEPTH : Int = 16
+
+///|
+/// Same field cap as the cross-package summaries (`sig_feff_from_borrow_oi_heap`,
+/// `feff_canonical_line`): a longer union is never trusted.
+let UNIT_TYPED_FEFF_MAX_FIELDS : Int = 12
+
+///|
+fn unit_typed_feff_ast_is_stub_panic(fd : FnDecl) -> Bool {
+  if fd.body.length() != 1 {
+    return false
+  }
+  match fd.body[0] {
+    SExpr(ECall(EIdent(name, _), args, _), _) => name == "panic" && args.length() == 0
+    _ => false
+  }
+}
+
+///|
+fn unit_typed_feff_pir_is_stub_panic(lfn : LFnDef) -> Bool {
+  if lfn.body.tail is Some(_) || lfn.body.stmts.length() != 1 {
+    return false
+  }
+  match lfn.body.stmts[0] {
+    LSPanic(_, _) => true
+    _ => false
+  }
+}
+
+///|
+/// Converts local PIR `borrow_oi_block_eff` outputs into a canonical `SigFnEffect`.
+/// Returns `None` for top (`!T`), unrepresentable effects (e.g. `M:*`), unknown /
+/// cross-package / generic callees, or overflowed field lists (all fail-closed).
+fn unit_typed_feff_from_oi(
+  g : QbeGen,
+  lg : LG,
+  raw_eff : Array[String],
+  raw_callees : Array[String],
+) -> Option[SigFnEffect] {
+  // Same heap-effect mapping and field cap as the cross-package summaries; an
+  // opaque result (`!T`, `M:`, malformed or over 12 fields) is never trusted.
+  let base = sig_feff_from_borrow_oi_heap(borrow_oi_heap_only(raw_eff))
+  if base.writes_any {
+    return None
+  }
+  let callees : Array[String] = []
+  let callee_seen : Map[String, Bool] = Map([])
+  let mut ci = 0
+  while ci < raw_callees.length() {
+    let ck = raw_callees[ci]
+    match pir_lookup_citem_fn(g, lg, ck) {
+      Some((cpkg, item, _ctc, cfi)) => {
+        if cpkg != g.tc.pkg_name ||
+        cfi.decl.type_params.length() != 0 ||
+        cfi.decl.type_bounds.length() != 0 ||
+        item.length() == 0 {
+          return None
+        }
+        if !callee_seen.contains(item) {
+          callee_seen.set(item, true)
+          callees.push(item)
+        }
+      }
+      None => return None
+    }
+    ci = ci + 1
+  }
+  if callees.length() > 1 {
+    sig_sort_strs_fast(callees)
+  }
+  Some(SigFnEffect::{ ..base, callees: callees })
+}
+
+///|
+fn collect_file_typed_feff_lines_ctx(
+  g : QbeGen,
+  lg : LG,
+  tc : TypeChecker,
+  f : SourceFile,
+  wanted : Map[String, Bool],
+) -> Array[String] {
+  if cas_ends_with(f.path, ".stub") || cas_ends_with(f.path, ".pionstub") {
+    return []
+  }
+  let out : Array[String] = []
+  let mut di = 0
+  while di < f.decls.length() {
+    match f.decls[di] {
+      DFn(fd) =>
+      if wanted.contains(if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }) &&
+      fd.type_params.length() == 0 &&
+      fd.type_bounds.length() == 0 &&
+      fd.body.length() <= UNIT_TYPED_FEFF_MAX_AST_STMTS &&
+      tc_pir_checked_fn_contains(tc, fd.span) &&
+      !unit_typed_feff_ast_is_stub_panic(fd) {
+        let fkey = if fd.receiver_type.length() > 0 {
+          fd.receiver_type + "::" + fd.name
+        } else {
+          fd.name
+        }
+        match lg_find_fn(lg, tc.pkg_name, fkey) {
+          Some(fi) =>
+          if fi.decl.span.line == fd.span.line &&
+          fi.decl.span.col == fd.span.col &&
+          fi.decl.span.file == fd.span.file {
+            match pir_lower_fn(lg, tc, fd, fi) {
+              Some(lfn) =>
+              if !unit_typed_feff_pir_is_stub_panic(lfn) {
+                let raw_eff : Array[String] = []
+                let eff_seen : Map[String, Bool] = Map([])
+                let cs : Array[String] = []
+                let cseen : Map[String, Bool] = Map([])
+                let ctx = BorrowOiScanCtx::{
+                  callees: Some(cs),
+                  callee_seen: Some(cseen),
+                  eff_seen: eff_seen,
+                  budget: [BORROW_OI_MAX_SUMMARY_NODES],
+                }
+                borrow_oi_block_eff(g, lg, lfn.body, raw_eff, ctx, 0)
+                match unit_typed_feff_from_oi(g, lg, raw_eff, cs) {
+                  Some(eff) => out.push(format_feff_effect_line(fkey, eff))
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    di = di + 1
+  }
+  if out.length() > 1 {
+    sig_sort_strs_fast(out)
+  }
+  out
+}
+
+///|
+/// The functions worth a type-checked record: those the syntactic `#feff`
+/// summary (`old_effects`) would itself accept under the most permissive request
+/// (no array / field requirement). Any other function is vetoed by that summary
+/// in both consumers (`pir_fn_no_arr_mut_vis` and `unit_typed_feff_resolve_oi`),
+/// so lowering it could never authorize anything. Depends only on the syntactic
+/// summaries and declarations, which the declaration-environment `sigs_hash`
+/// binds, so per-file results stay cacheable under that hash.
+fn unit_typed_feff_wanted(
+  pkg : Package,
+  tc : TypeChecker,
+  old_effects : Map[String, SigFnEffect],
+) -> Map[String, Bool] {
+  let wanted : Map[String, Bool] = Map([])
+  let cache : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) =>
+        if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 {
+          let fkey = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+          if sig_feff_borrow_safe_vis(old_effects, tc, cache, fkey, 16, "", [], [0]) {
+            wanted.set(fkey, true)
+          }
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  wanted
+}
+
+///|
+/// Collects per-file type-checked PIR `#feff` lines for `pkg`, only for the
+/// functions `unit_typed_feff_wanted` keeps (`old_effects` is the package's
+/// syntactic `#feff` map).
+/// When `include_file` is empty, all files in `pkg` are scanned; otherwise only
+/// files with `include_file[i] == true` are scanned (unchecked files yield `[]`).
+/// Never recurses into `pir_get_lg`.
+pub fn collect_pkg_typed_feff_per_file(
+  pkg : Package,
+  tc : TypeChecker,
+  include_file : Array[Bool],
+  old_effects : Map[String, SigFnEffect],
+) -> Array[Array[String]] {
+  let n = pkg.files.length()
+  let out : Array[Array[String]] = []
+  let mut any = false
+  let mut i = 0
+  while i < n {
+    let want = include_file.length() == 0 || (i < include_file.length() && include_file[i])
+    if want {
+      any = true
+    }
+    out.push([])
+    i = i + 1
+  }
+  if !any || n < 2 {
+    return out
+  }
+  let wanted = unit_typed_feff_wanted(pkg, tc, old_effects)
+  if wanted.length() == 0 {
+    return out
+  }
+  let g = qbe_new_for_target_name(tc, false, false, false, "")
+  let lg = pir_lg_new(tc, false)
+  i = 0
+  while i < n {
+    let want = include_file.length() == 0 || (i < include_file.length() && include_file[i])
+    if want {
+      out[i] = collect_file_typed_feff_lines_ctx(g, lg, tc, pkg.files[i], wanted)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Merges per-file typed PIR `#feff` lines in fixed unit order into a
+/// `(Map[String, SigFnEffect], digest_sha256)` pair.
+pub fn merge_typed_feff_per_file(
+  per_file : Array[Array[String]],
+) -> (Map[String, SigFnEffect], String) {
+  let sb = StringBuilder()
+  sb.write_string("tfeff1\n")
+  let all_lines : Array[String] = []
+  let mut fi = 0
+  while fi < per_file.length() {
+    sb.write_string("u:")
+    sb.write_string(fi.to_string())
+    sb.write_string("\n")
+    let lines = per_file[fi]
+    let mut li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      sb.write_string(line)
+      sb.write_string("\n")
+      all_lines.push(line)
+      li = li + 1
+    }
+    fi = fi + 1
+  }
+  let digest = cas_sha256_hex(sb.to_string())
+  (parse_feff_lines(all_lines), digest)
+}
+
+///|
+/// Collects the merged type-checked PIR effect map for all files of `pkg`.
+pub fn collect_pkg_typed_feff_map(
+  pkg : Package,
+  tc : TypeChecker,
+) -> Map[String, SigFnEffect] {
+  let per_file = collect_pkg_typed_feff_per_file(pkg, tc, [], parse_feff_lines(collect_pkg_feff_lines(pkg)))
+  let (m, _) = merge_typed_feff_per_file(per_file)
+  m
+}
+
+///|
+/// Bounded, cycle-conservative transitive borrow-safety check over type-checked
+/// PIR local effects (`g.unit_typed_fn_effects`). Missing entries, cycles,
+/// depth >= 16, or conflicting effects all fail-closed (`false`).
+fn unit_typed_feff_borrow_safe_vis(
+  effects : Map[String, SigFnEffect],
+  tc : TypeChecker,
+  cache : Map[String, Bool],
+  item : String,
+  req_kind : Int,
+  mut_field : String,
+  vis : Array[String],
+  st : Array[Int],
+) -> Bool {
+  if effects.length() == 0 {
+    return false
+  }
+  if vis.length() >= UNIT_TYPED_FEFF_MAX_DEPTH {
+    st[0] = st[0] | 2
+    return false
+  }
+  let base_key = "@tfeff:fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
+  let key = sig_feff_borrow_cache_key(base_key, req_kind, mut_field)
+  let mut vi = 0
+  while vi < vis.length() {
+    if vis[vi] == key {
+      st[0] = st[0] | 1
+      return false
+    }
+    vi = vi + 1
+  }
+  match cache.get(key) {
+    Some(v) => return v
+    None => ()
+  }
+  match effects.get(item) {
+    None => {
+      cache.set(key, false)
+      false
+    }
+    Some(eff) => {
+      let need_no_arr = (req_kind & 16) == 0
+      let need_no_field = (req_kind & 4) != 0
+      let field_conflict = need_no_field && (if mut_field.length() == 0 || mut_field == "*" {
+        eff.written_fields.length() > 0
+      } else {
+        str_arr_contains(eff.written_fields, mut_field)
+      })
+      if eff.writes_any || eff.has_custom_eq_risk || (need_no_arr && eff.mutates_any_array) || field_conflict {
+        cache.set(key, false)
+        return false
+      }
+      let had_cyc = st[0]
+      st[0] = 0
+      vis.push(key)
+      let mut ok = true
+      let mut ci = 0
+      while ci < eff.callees.length() {
+        if !unit_typed_feff_borrow_safe_vis(effects, tc, cache, eff.callees[ci], req_kind, mut_field, vis, st) {
+          ok = false
+          break
+        }
+        ci = ci + 1
+      }
+      let _ = vis.pop()
+      let sub_cyc = st[0]
+      if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) {
+        cache.set(key, ok)
+      }
+      st[0] = had_cyc | sub_cyc
+      ok
+    }
+  }
+}
+
+///|
+fn unit_typed_feff_collect_oi_dfs(
+  effects : Map[String, SigFnEffect],
+  item : String,
+  depth : Int,
+  vis : Array[String],
+  nodes : Array[Int],
+  out_mut_arr : Array[Bool],
+  out_fields : Array[String],
+  field_seen : Map[String, Bool],
+  skip_missing : Bool,
+) -> Bool {
+  if depth >= UNIT_TYPED_FEFF_MAX_DEPTH || nodes[0] >= BORROW_OI_MAX_TARJAN_NODES {
+    return false
+  }
+  let mut vi = 0
+  while vi < vis.length() {
+    if vis[vi] == item {
+      return false
+    }
+    vi = vi + 1
+  }
+  match effects.get(item) {
+    // `skip_missing`: only after `sig_feff_borrow_safe_vis` accepted the whole
+    // chain, so a callee absent here is a builtin / `cpat?:` / `tl?:` it vetted.
+    None => skip_missing && depth > 0
+    Some(eff) => {
+      if eff.writes_any || eff.has_custom_eq_risk {
+        return false
+      }
+      if eff.mutates_any_array {
+        out_mut_arr[0] = true
+      }
+      let mut fi = 0
+      while fi < eff.written_fields.length() {
+        let fld = eff.written_fields[fi]
+        if fld.length() == 0 || fld == "*" {
+          return false
+        }
+        if !field_seen.contains(fld) {
+          if out_fields.length() >= UNIT_TYPED_FEFF_MAX_FIELDS {
+            return false
+          }
+          field_seen.set(fld, true)
+          out_fields.push(fld)
+        }
+        fi = fi + 1
+      }
+      nodes[0] = nodes[0] + 1
+      vis.push(item)
+      let mut ci = 0
+      while ci < eff.callees.length() {
+        if !unit_typed_feff_collect_oi_dfs(
+          effects,
+          eff.callees[ci],
+          depth + 1,
+          vis,
+          nodes,
+          out_mut_arr,
+          out_fields,
+          field_seen,
+          skip_missing,
+        ) {
+          let _ = vis.pop()
+          return false
+        }
+        ci = ci + 1
+      }
+      let _ = vis.pop()
+      true
+    }
+  }
+}
+
+///|
+/// Transitive effect array for same-package sibling-file `borrow_oi_rel` queries.
+/// Emits both `A:*` and `G:*` when array mutation occurs, `F:*.<field>` for each
+/// written field, and `[!T]` on missing entries, cycles, or budget overflow, in
+/// either the type-checked map or the syntactic `#feff` map (which only vetoes).
+fn unit_typed_feff_resolve_oi(
+  g : QbeGen,
+  item : String,
+) -> Array[String] {
+  if g.unit_typed_fn_effects.length() == 0 {
+    return [BORROW_OI_TOP]
+  }
+  let vis : Array[String] = []
+  let nodes : Array[Int] = [0]
+  let out_mut_arr : Array[Bool] = [false]
+  let out_fields : Array[String] = []
+  let field_seen : Map[String, Bool] = Map([])
+  if !unit_typed_feff_collect_oi_dfs(
+    g.unit_typed_fn_effects,
+    item,
+    0,
+    vis,
+    nodes,
+    out_mut_arr,
+    out_fields,
+    field_seen,
+    false,
+  ) {
+    return [BORROW_OI_TOP]
+  }
+  // The syntactic `#feff` summary (`unit_fn_effects`) may only veto or widen:
+  // a missing, opaque or cyclic old entry collapses to `!T`, and its effects are
+  // unioned into the type-checked result, never subtracted from it.
+  // A private cache keeps this permissive `req_kind` (no array / field
+  // requirement) apart from `no_arr_mut_cache` entries of stricter requests.
+  if !sig_feff_borrow_safe_vis(g.unit_fn_effects, g.tc, Map([]), item, 16, "", [], [0]) {
+    return [BORROW_OI_TOP]
+  }
+  let old_vis : Array[String] = []
+  let old_nodes : Array[Int] = [0]
+  if !unit_typed_feff_collect_oi_dfs(
+    g.unit_fn_effects,
+    item,
+    0,
+    old_vis,
+    old_nodes,
+    out_mut_arr,
+    out_fields,
+    field_seen,
+    true,
+  ) {
+    return [BORROW_OI_TOP]
+  }
+  let res : Array[String] = []
+  if out_mut_arr[0] {
+    res.push("A:*")
+    res.push("G:*")
+  }
+  if out_fields.length() > 1 {
+    sig_sort_strs_fast(out_fields)
+  }
+  let mut fi = 0
+  while fi < out_fields.length() {
+    res.push("F:*." + out_fields[fi])
+    fi = fi + 1
+  }
+  res
+}

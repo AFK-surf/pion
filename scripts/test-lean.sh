@@ -8,7 +8,8 @@ set -eu
 #
 #   1. extract the packages of tests/lean/extract-pkgs.txt (vlib,
 #      tests/lean/{algos,codec,captable}, tests/lean/diff/diff_cases, tools/qbe_tv
-#      (the QBE translation validator), tests/lean/pr3_soundness) into a
+#      (the QBE translation validator), tests/lean/pr3_soundness, the borrow
+#      certificate kernel compiler/src/core/borrow_cert_core.pion) into a
 #      throw-away Lake project next to a copy of lean/;
 #   2. `lake build PionLean` and the extracted libraries (0 errors);
 #   3. `lake build PionProofs`: tests/lean/proofs (`sorry`, `admit`, `bv_decide`
@@ -19,7 +20,10 @@ set -eu
 #      `Classical.choice`, `Quot.sound`;
 #   6. differential gate: every `c_*` of tests/lean/diff/diff_cases runs natively
 #      (one process per case; only SIGABRT counts as a trap) and in Lean, and
-#      `diff -u` of the two outputs must be empty;
+#      `diff -u` of the two outputs must be empty; the borrow certificate cases
+#      (tests/lean/borrow_cert/gen_cases.py, generated into the work directory)
+#      run natively (appended to the kernel) and in Lean, and each output must
+#      equal the verdicts written in the table;
 #   7. the fingerprint of these inputs (scripts/lean-lock.sh) against
 #      tests/lean/inputs.lock; PION_LEAN_STAMP=1 marks a matching lock verified.
 #
@@ -80,7 +84,7 @@ for pkg in $(grep -v '^#' "$ROOT_DIR/tests/lean/extract-pkgs.txt"); do
     exit 1
   fi
 done
-for m in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness; do
+for m in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore; do
   for f in Types Funs FunsExternal FunsExternal_Template; do
     if [ ! -f "$PROJ/$m/$f.lean" ]; then
       echo "FAIL: missing $m/$f.lean" >&2
@@ -93,7 +97,11 @@ cp "$ROOT_DIR"/tests/lean/proofs/*.lean "$PROJ/PionProofs/"
 cp "$ROOT_DIR/tests/lean/Eval.lean" "$PROJ/Eval.lean"
 cp "$ROOT_DIR/tests/lean/diff/DiffEval.lean" "$PROJ/DiffEval.lean"
 cp "$ROOT_DIR/tests/lean/pr3_soundness/Eval.lean" "$PROJ/Pr3Eval.lean"
-for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness PionProofs; do
+BC_OUT="$WORK/borrow_cert"
+rm -rf "$BC_OUT"
+python3 -I "$ROOT_DIR/tests/lean/borrow_cert/gen_cases.py" "$BC_OUT"
+cp "$BC_OUT/BorrowCertEval.lean" "$PROJ/BorrowCertEval.lean"
+for lib in Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore PionProofs; do
   printf '\nlean_lib %s where\n  globs := #[.submodules `%s]\n' "$lib" "$lib" >> "$PROJ/lakefile.lean"
 done
 if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROJ/PionProofs" >/dev/null; then
@@ -107,7 +115,7 @@ lake build PionLean >/dev/null
 
 echo "=== [4/7] lake build extracted libraries and PionProofs ==="
 set +e
-lake build Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness PionProofs > "$WORK/build.log" 2>&1
+lake build Vlib Algos Codec Captable DiffCases QbeTv Pr3Dep Pr3Soundness BorrowCertCore PionProofs > "$WORK/build.log" 2>&1
 RC=$?
 set -e
 grep -v '^✔\|^trace\|^info' "$WORK/build.log" | tail -80
@@ -267,6 +275,29 @@ for neg in neg_sb_write_char neg_raw_byte; do
   fi
 done
 echo "pr3_soundness: $(wc -l < "$PR3_OUT/cases" | tr -d ' ') cases + 2 negative checks passed"
+
+echo "=== [7c/7] borrow certificate cases: native and Lean against the expected verdicts ==="
+cat "$ROOT_DIR/compiler/src/core/borrow_cert_core.pion" "$BC_OUT/native_cases.pion" > "$BC_OUT/main.pion"
+PION_CACHE_DIR="$BC_OUT/cas" "$PIONC" build --release -o "$BC_OUT/runner" "$BC_OUT/main.pion"
+"$BC_OUT/runner" > "$BC_OUT/native.out"
+set +e
+lake env lean BorrowCertEval.lean > "$BC_OUT/lean.out" 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  head -40 "$BC_OUT/lean.out" >&2
+  echo "FAIL: BorrowCertEval.lean (rc=$RC)" >&2
+  exit 1
+fi
+if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/native.out"; then
+  echo "FAIL: native borrow certificate verdicts differ from tests/lean/borrow_cert/gen_cases.py" >&2
+  exit 1
+fi
+if ! diff -u "$BC_OUT/expected.out" "$BC_OUT/lean.out"; then
+  echo "FAIL: Lean borrow certificate verdicts differ from tests/lean/borrow_cert/gen_cases.py" >&2
+  exit 1
+fi
+echo "borrow_cert: $(wc -l < "$BC_OUT/expected.out" | tr -d ' ') cases, native and Lean equal the expected verdicts"
 # The inputs just built and proved, against tests/lean/inputs.lock: with
 # PION_LEAN_STAMP=1 a matching lock becomes `status verified` (commit it).
 if [ "${PION_LEAN_STAMP:-0}" = 1 ]; then

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -7,6 +8,105 @@ TMP_DIR="$(mktemp -d)"
 CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Shared dual-mode helper for PION_J2_DISABLE=pir_borrow (same CAS: default -> pir_borrow -> default):
+# uses PION_KEEP_NATIVE_SSA=1 on real builds (never bypassing unit pipeline via --emit-ssa), verifies
+# distinct bin/unit keys under pir_borrow, RC increase, optional fail-closed negative fn retention,
+# original traced bin key HIT + linked image parity on switch-back, and Wasm32 parity.
+verify_pir_borrow_dual_mode() {
+  _lbl="$1"; _exp="$2"; _neg_fn="$3"; shift 3
+  _d="$TMP_DIR/dual_$_lbl"
+  _c="$_d/cas"
+  mkdir -p "$_c" "$_d/def1" "$_d/def2" "$_d/off"
+  PION_CACHE_DIR="$_c" PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$_d/def1/app.bin" "$@" 2>"$_d/def1.trace"
+  _o1="$("$_d/def1/app.bin")"
+  [ "$_o1" = "$_exp" ] || { echo "FAIL: dual[$_lbl] def1 output ($_o1 vs $_exp)" >&2; exit 1; }
+  _k1="$(cas_bin_trace_key MISS "$_d/def1.trace")"
+  [ -n "$_k1" ] || { echo "FAIL: dual[$_lbl] def1 missing bin MISS key" >&2; cat "$_d/def1.trace" >&2; exit 1; }
+  find "$_c/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$_d/ssa1.list"
+  [ -s "$_d/ssa1.list" ] || { echo "FAIL: dual[$_lbl] def1 wrote no ssa/*.ssa" >&2; exit 1; }
+
+  record_darwin_bin_hit "$_c" "$_d/hit/app.bin" "$_k1" "$_exp" "$@"
+  PION_CACHE_DIR="$_c" PION_J2_DISABLE=pir_borrow PION_KEEP_NATIVE_SSA=1 PION_CAS_TRACE=1 \
+    "$PIONC" build --release -o "$_d/off/app.bin" "$@" 2>"$_d/off.trace"
+  _o2="$("$_d/off/app.bin")"
+  [ "$_o2" = "$_exp" ] || { echo "FAIL: dual[$_lbl] pir_borrow output ($_o2 vs $_exp)" >&2; exit 1; }
+  _k2="$(cas_bin_trace_key MISS "$_d/off.trace")"
+  [ -n "$_k2" ] && [ "$_k2" != "$_k1" ] || { echo "FAIL: dual[$_lbl] pir_borrow did not use distinct bin key ($_k2 vs $_k1)" >&2; exit 1; }
+  find "$_c/ssa" -maxdepth 1 -name '*.ssa' 2>/dev/null | sort > "$_d/ssa_after_off.list"
+  comm -13 "$_d/ssa1.list" "$_d/ssa_after_off.list" > "$_d/ssa2.list"
+  [ -s "$_d/ssa2.list" ] || { echo "FAIL: dual[$_lbl] pir_borrow wrote no new ssa/*.ssa unit" >&2; exit 1; }
+
+  _nat_rc="$(python3 - "$_d/ssa1.list" "$_d/ssa2.list" "$_neg_fn" <<'PY'
+import re, sys
+def totals(lp):
+    inc = dec = 0
+    for p in open(lp, encoding="utf-8").read().splitlines():
+        if not p:
+            continue
+        s = open(p, encoding="utf-8", errors="ignore").read()
+        inc += s.count("$pion_rc_inc(")
+        dec += s.count("$pion_rc_dec(")
+    return inc, dec
+def fn_rc(lp, fn):
+    pat = re.compile(rf"(?m)^(?:export\s+)?function\b[^\n]*\$pion_fn_{re.escape(fn)}\([^\n]*\)\s*\{{\n(.*?)\n\}}(?:\n|$)", re.S)
+    bodies = []
+    for p in open(lp, encoding="utf-8").read().splitlines():
+        if not p:
+            continue
+        s = open(p, encoding="utf-8", errors="ignore").read()
+        bodies.extend(pat.findall(s))
+    assert len(bodies) == 1, f"expected unique function def pion_fn_{fn} in {lp}, found {len(bodies)}"
+    body = bodies[0]
+    return body.count("$pion_rc_inc("), body.count("$pion_rc_dec(")
+d_i, d_d = totals(sys.argv[1])
+o_i, o_d = totals(sys.argv[2])
+assert o_i > d_i and o_d > d_d, f"RC did not increase: def={d_i}/{d_d} vs off={o_i}/{o_d}"
+neg = sys.argv[3]
+neg_s = ""
+if neg != "-":
+    ni1, nd1 = fn_rc(sys.argv[1], neg)
+    ni2, nd2 = fn_rc(sys.argv[2], neg)
+    assert ni1 >= 1 and nd1 >= 1, f"negative fn {neg} lost RC in default mode: {ni1}/{nd1}"
+    assert (ni1, nd1) == (ni2, nd2), f"negative fn {neg} RC differed: def={ni1}/{nd1} vs off={ni2}/{nd2}"
+    neg_s = f" {neg}={ni1}/{nd1}"
+print(f"{d_i}/{d_d}->{o_i}/{o_d}{neg_s}")
+PY
+)"
+
+  PION_CACHE_DIR="$_c" PION_CAS_TRACE=1 "$PIONC" build --release -o "$_d/def2/app.bin" "$@" 2>"$_d/def2.trace"
+  _o3="$("$_d/def2/app.bin")"
+  [ "$_o3" = "$_exp" ] || { echo "FAIL: dual[$_lbl] switch-back output ($_o3 vs $_exp)" >&2; exit 1; }
+  _k3="$(cas_bin_trace_key HIT "$_d/def2.trace")"
+  [ "$_k3" = "$_k1" ] || { echo "FAIL: dual[$_lbl] switch-back did not HIT traced bin key ($_k3 vs $_k1)" >&2; cat "$_d/def2.trace" >&2; exit 1; }
+  same_bin_after_switch "$_d/def1/app.bin" "$_d/hit/app.bin" "$_d/def2/app.bin" || { echo "FAIL: dual[$_lbl] switch-back binary differs" >&2; exit 1; }
+
+  _wasm_s="wasm=SKIP"
+  if command -v node >/dev/null 2>&1; then
+    PION_CACHE_DIR="$_c" "$PIONC" build --release --target wasm32 --emit-ssa "$_d/w1.ssa" -o "$_d/w1.wasm" "$@"
+    [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$_d/w1.wasm")" = "$_exp" ] || { echo "FAIL: dual[$_lbl] wasm def1" >&2; exit 1; }
+    PION_CACHE_DIR="$_c" PION_J2_DISABLE=pir_borrow "$PIONC" build --release --target wasm32 --emit-ssa "$_d/w2.ssa" -o "$_d/w2.wasm" "$@"
+    [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$_d/w2.wasm")" = "$_exp" ] || { echo "FAIL: dual[$_lbl] wasm pir_borrow" >&2; exit 1; }
+    _wasm_rc="$(python3 - "$_d/w1.ssa" "$_d/w2.ssa" <<'PY'
+import sys
+def cnt(p):
+    s = open(p, encoding="utf-8", errors="ignore").read()
+    return s.count("$pion_rc_inc("), s.count("$pion_rc_dec(")
+a_i, a_d = cnt(sys.argv[1])
+b_i, b_d = cnt(sys.argv[2])
+assert b_i > a_i and b_d > a_d, f"wasm RC did not increase: {a_i}/{a_d} vs {b_i}/{b_d}"
+print(f"{a_i}/{a_d}->{b_i}/{b_d}")
+PY
+)"
+    ! cmp -s "$_d/w1.wasm" "$_d/w2.wasm" || { echo "FAIL: dual[$_lbl] wasm pir_borrow identical to default" >&2; exit 1; }
+    PION_CACHE_DIR="$_c" "$PIONC" build --release --target wasm32 --emit-ssa "$_d/w3.ssa" -o "$_d/w3.wasm" "$@"
+    cmp -s "$_d/w1.ssa" "$_d/w3.ssa" || { echo "FAIL: dual[$_lbl] wasm switch-back SSA differs" >&2; exit 1; }
+    cmp -s "$_d/w1.wasm" "$_d/w3.wasm" || { echo "FAIL: dual[$_lbl] wasm switch-back binary differs" >&2; exit 1; }
+    _wasm_s="wasm_rc=$_wasm_rc"
+  fi
+  echo "pir_borrow dual[$_lbl] (bin=$_k1->$_k2->$_k3, nat_rc=$_nat_rc, $_wasm_s, linked image matches) -> PASS"
+}
 
 # Part 1: Single-file runtime E2E covering hot-loop array borrow across
 # write_var_uint_sb / StringBuilder::write_builder / take_bytes and all
@@ -609,6 +709,7 @@ if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asa
   ASAN_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/arr_borrow_asan")"
   echo "p_arr_borrow_unit_cas ASan ($UNAME_S) -> $ASAN_OUT"
   [ "$ASAN_OUT" = "$EXPECTED" ] || { echo "FAIL: ASan mismatch or leak (expected '$EXPECTED')" >&2; exit 1; }
+  verify_pir_borrow_dual_mode part1 "$EXPECTED" "run_adv_custom_eq" "$TMP_DIR/arr_borrow_e2e.pion"
 
   # Part 2: Multi-file unit_mode incremental CAS + ASan adversarial regression
   # (PR #182 mut-field write invalidation + P1 array-mutation invalidation).
@@ -731,6 +832,7 @@ EOF
   echo "inc_cas_reg phase1b (pure edit, a.o cache hit) -> $P1B_OUT (obj=$P1B_OBJS)"
   [ "$P1B_OUT" = "inc_ok f=8 a=11 h=orig_123 n=1" ] || { echo "FAIL: phase1b mismatch ($P1B_OUT)" >&2; exit 1; }
   [ "$P1B_OBJS" = "3" ] || { echo "FAIL: phase1b expected obj=3 (a.o hit), got $P1B_OBJS" >&2; exit 1; }
+  verify_pir_borrow_dual_mode unit_p1 "inc_ok f=8 a=11 h=orig_123 n=1" "-" "$PKG_DIR/src/a.pion" "$PKG_DIR/src/b.pion"
 
   # Phase 2 (PR #182 regression): Modify ONLY b.pion to overwrite h.data (frees old string).
   # Same INC_CAS MUST invalidate a.o via #feff -> sigs_hash: obj count grows from 3 -> 5!
@@ -1087,6 +1189,7 @@ EOF
   [ -n "$DEP_STUB" ] && grep -q "^// @pion-feff touch_arr|||" "$DEP_STUB" || {
     echo "FAIL: w3b phase6 dep .pionstub missing // @pion-feff touch_arr|||" >&2; exit 1
   }
+  verify_pir_borrow_dual_mode xpkg_w3b "w3b=76:0:0" "-" "$W3B_WS/app"
   # Flip ALL FOUR dep functions to mutate/escape without changing any type signature!
   cat > "$W3B_WS/dep/src/lib.pion" <<'EOF'
 pub struct Node { x : Int, tag : String }

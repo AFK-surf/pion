@@ -1,0 +1,1122 @@
+// Translation validation of the SSA RC cleanup in `inline_rc.pion`
+// (`irc_cleanup_fn_body_spans`, the only production cleanup entry).
+//
+// Each phase's real deletion is checked just before it is compacted, against
+// stripped code. Shared assumptions are the CFG edges, unique-definition
+// census and safe-address facts (including the optimizer's offset rules).
+// Bit 4 disables safe loads even with populated facts. The checker computes
+// reachability, private-slot access widths, bounds proofs and RC balances
+// independently. It never uses a cancellation decision as its proof. A
+// rejected phase keeps all of its lines.
+// - Pair phases (same-block, cross-block): every deleted line must be an
+//   `rc_inc` / `rc_dec` of a temporary, inside code the dataflow walks.
+//   Deleted increments open a debt on their root object and deleted
+//   decrements pay it back; a path may never pay before it owes. While any
+//   debt is open, only pure register operations, loads from `safe_addrs` or a
+//   verified native bounds-check sequence (`irc_tv_checked_load`), the
+//   read-only string comparisons, kept increments and private stack-slot
+//   accesses may run: any kept `rc_dec`, other call, write, redefinition of an
+//   indebted root or opaque instruction fails. Debts must be zero at an exit,
+//   on every back edge (block index order) and on entry to a block with a back
+//   edge, and equal on every forward edge into a join. Native targets may
+//   leave a debt open into a `SPEC.md` §1 trap block (panic + `hlt`, which
+//   aborts); Wasm32 (`disable_mask` bit 8) may not, and treats trapping
+//   integer division as a barrier. A deletion on a terminator, in a trap
+//   block, after a terminator or in an unreachable block is never covered.
+// - Aliases across blocks come only from a uniquely defined `copy` of a
+//   uniquely defined temporary, or from `loadl` of a private `alloc8 8` slot
+//   whose single store holds the root on every forward path.
+// - Static phase: trace only deleted nonzero arguments back through unique
+//   definitions. The checker shares lexical parsing, CFG and header names
+//   with production, but neither its fast nor its slow provenance closure.
+// Unknown shapes and exceeded budgets fail: they never count as a pass.
+//
+// A check returns `0` for a pass, else `(line + 1) * 32 + reason` with
+// `reason` one of the `irc_tv_r_*` codes and `line` the stripped-code index
+// (`-1` when none), so the walk allocates no result per line.
+
+///|
+let irc_tv_r_del_non_rc : Int = 1
+
+///|
+let irc_tv_r_del_bad_arg : Int = 2
+
+///|
+let irc_tv_r_budget : Int = 3
+
+///|
+let irc_tv_r_dec_before_inc : Int = 4
+
+///|
+let irc_tv_r_unproven_release : Int = 5
+
+///|
+let irc_tv_r_unproven_write : Int = 6
+
+///|
+let irc_tv_r_unproven_effect : Int = 7
+
+///|
+let irc_tv_r_redef : Int = 8
+
+///|
+let irc_tv_r_alias_conflict : Int = 9
+
+///|
+let irc_tv_r_unproven_op : Int = 10
+
+///|
+let irc_tv_r_open_at_edge : Int = 11
+
+///|
+let irc_tv_r_open_at_exit : Int = 12
+
+///|
+let irc_tv_r_open_at_loop : Int = 13
+
+///|
+let irc_tv_r_open_at_trap : Int = 14
+
+///|
+let irc_tv_r_join_mismatch : Int = 15
+
+///|
+let irc_tv_r_mask_len : Int = 16
+
+///|
+let irc_tv_r_unproven_immortal : Int = 17
+
+///|
+let irc_tv_r_uncovered_del : Int = 18
+
+///|
+/// Stable name of a reason code (for tests and reports).
+fn irc_tv_reason_name(r : Int) -> String {
+  let names = [
+    "", "TV_DEL_NON_RC", "TV_DEL_BAD_ARG", "TV_BUDGET", "TV_DEC_BEFORE_INC", "TV_UNPROVEN_RELEASE",
+    "TV_UNPROVEN_WRITE", "TV_UNPROVEN_EFFECT", "TV_REDEF", "TV_ALIAS_CONFLICT", "TV_UNPROVEN_OP",
+    "TV_OPEN_AT_EDGE", "TV_OPEN_AT_EXIT", "TV_OPEN_AT_LOOP", "TV_OPEN_AT_TRAP", "TV_JOIN_MISMATCH",
+    "TV_MASK_LEN", "TV_UNPROVEN_IMMORTAL", "TV_UNCOVERED_DEL",
+  ]
+  let k = if r <= 0 { 0 } else { r % 32 }
+  if k < names.length() { names[k] } else { "TV_?" }
+}
+
+///|
+fn irc_tv_fail(reason : Int, line : Int) -> Int {
+  (line + 1) * 32 + reason
+}
+
+///|
+/// Stripped-code index of a failed check (`-1` when none).
+fn irc_tv_fail_line(r : Int) -> Int {
+  r / 32 - 1
+}
+
+///|
+/// `metrics` slots filled by `irc_tv_record` when `metrics.length() >=
+/// irc_tv_metrics_len`: for phase `p` (`0` same-block, `1` cross-block,
+/// `2` static) at `2 + 4 * p`: checked phases, rejected phases, deleted lines
+/// accepted, lines kept by a rejection; then at `14 + reason` one count per
+/// rejection reason.
+let irc_tv_metrics_len : Int = 33
+
+///|
+fn irc_tv_record(metrics : Array[Int64], phase : Int, r : Int, ndel : Int) -> Unit {
+  if metrics.length() < irc_tv_metrics_len {
+    return
+  }
+  let b = 2 + 4 * phase
+  metrics[b] = metrics[b] + (1).to_int64()
+  if r == 0 {
+    metrics[b + 2] = metrics[b + 2] + ndel.to_int64()
+  } else {
+    metrics[b + 1] = metrics[b + 1] + (1).to_int64()
+    metrics[b + 3] = metrics[b + 3] + ndel.to_int64()
+    metrics[14 + r % 32] = metrics[14 + r % 32] + (1).to_int64()
+  }
+}
+
+///|
+fn irc_tv_mask_count(m : Array[Bool]) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < m.length() {
+    if m[i] {
+      c = c + 1
+    }
+    i = i + 1
+  }
+  c
+}
+
+///|
+/// At most this many distinct indebted roots / slot facts per program point,
+/// and this many alias hops; beyond it the check fails with `TV_BUDGET`.
+let irc_tv_budget : Int = 64
+
+///|
+/// Abstract state at a program point: open debts (`roots[k]` owes `cnts[k] > 0`
+/// deleted decrements) and private single-store slot facts (`slots[k]` holds
+/// `slot_roots[k]`).
+struct IrcTvState {
+  roots : Array[String]
+  cnts : Array[Int]
+  slots : Array[String]
+  slot_roots : Array[String]
+}
+
+///|
+fn irc_tv_state_empty() -> IrcTvState {
+  IrcTvState::{ roots: [], cnts: [], slots: [], slot_roots: [] }
+}
+
+///|
+fn irc_tv_state_copy(s : IrcTvState) -> IrcTvState {
+  let out = irc_tv_state_empty()
+  let mut i = 0
+  while i < s.roots.length() {
+    out.roots.push(s.roots[i])
+    out.cnts.push(s.cnts[i])
+    i = i + 1
+  }
+  i = 0
+  while i < s.slots.length() {
+    out.slots.push(s.slots[i])
+    out.slot_roots.push(s.slot_roots[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn irc_tv_find(names : Array[String], name : String) -> Int {
+  let mut i = 0
+  while i < names.length() {
+    if names[i] == name {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn irc_tv_remove_at(names : Array[String], vals : Array[String], k : Int) -> Unit {
+  let last = names.length() - 1
+  names[k] = names[last]
+  vals[k] = vals[last]
+  names.pop()
+  let _ = vals.pop()
+}
+
+///|
+/// Open one debt on `root`; `false` when the budget is exceeded.
+fn irc_tv_owe(s : IrcTvState, root : String) -> Bool {
+  let k = irc_tv_find(s.roots, root)
+  if k >= 0 {
+    s.cnts[k] = s.cnts[k] + 1
+    return true
+  }
+  if s.roots.length() >= irc_tv_budget {
+    return false
+  }
+  s.roots.push(root)
+  s.cnts.push(1)
+  true
+}
+
+///|
+/// Pay one debt of `root`; `false` when nothing is owed on this path.
+fn irc_tv_pay(s : IrcTvState, root : String) -> Bool {
+  let k = irc_tv_find(s.roots, root)
+  if k < 0 {
+    return false
+  }
+  if s.cnts[k] > 1 {
+    s.cnts[k] = s.cnts[k] - 1
+  } else {
+    let last = s.roots.length() - 1
+    s.roots[k] = s.roots[last]
+    s.cnts[k] = s.cnts[last]
+    s.roots.pop()
+    s.cnts.pop()
+  }
+  true
+}
+
+///|
+fn irc_tv_same_debts(a : IrcTvState, b : IrcTvState) -> Bool {
+  if a.roots.length() != b.roots.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.roots.length() {
+    let k = irc_tv_find(b.roots, a.roots[i])
+    if k < 0 || b.cnts[k] != a.cnts[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Keep in `into` only the slot facts `other` agrees on.
+fn irc_tv_meet_slots(into : IrcTvState, other : IrcTvState) -> Unit {
+  let mut i = 0
+  while i < into.slots.length() {
+    let k = irc_tv_find(other.slots, into.slots[i])
+    if k < 0 || other.slot_roots[k] != into.slot_roots[i] {
+      irc_tv_remove_at(into.slots, into.slot_roots, i)
+    } else {
+      i = i + 1
+    }
+  }
+}
+
+///|
+/// Facts about one function that do not depend on any deletion decision.
+struct IrcTvCtx {
+  safe : IrcSafeInfo
+  /// Private allocation size in bytes. Zero rules out all access proofs.
+  priv : Map[String, Int]
+  single_storel : Map[String, Bool]
+  allow_safe_load : Bool
+  safe_addrs : Map[String, Bool]
+  /// `copy` aliases between uniquely defined temporaries, plus `loadl` aliases
+  /// of single-store slots recorded during the walk.
+  alias : Map[String, String]
+  allow_trap : Bool
+  empty_blk : Map[String, Int]
+  /// Deleted lines the walk has accepted.
+  mut covered : Int
+}
+
+///|
+fn irc_tv_resolve(ctx : IrcTvCtx, name : String) -> String {
+  let mut cur = name
+  let mut hops = 0
+  while hops < irc_tv_budget {
+    match ctx.alias.get(cur) {
+      Some(next) => cur = next
+      None => return cur
+    }
+    hops = hops + 1
+  }
+  ""
+}
+
+///|
+fn irc_tv_tok_end(t : String, p : Int, hi : Int) -> Int {
+  let mut q = p + 1
+  while q < hi {
+    let ch = t.code_unit_at(q)
+    if !((ch >= 48 && ch <= 57) ||
+      (ch >= 97 && ch <= 122) ||
+      ch == 95 ||
+      (ch >= 65 && ch <= 90) ||
+      ch == 46 ||
+      ch == 36) {
+      break
+    }
+    q = q + 1
+  }
+  q
+}
+
+///|
+/// Any `%tmp` mention in `t[lo..hi)` of a candidate slot makes it non-private.
+fn irc_tv_disqualify_mentions(t : String, lo : Int, hi : Int, cand : Map[String, Int]) -> Unit {
+  let mut p = lo
+  while p < hi {
+    if t.code_unit_at(p) == 37 {
+      let q = irc_tv_tok_end(t, p, hi)
+      if q > p + 1 {
+        let tok = t.slice(p, q)
+        if cand.contains(tok) {
+          cand.set(tok, 0)
+        }
+      }
+      p = q
+    } else {
+      p = p + 1
+    }
+  }
+}
+
+///|
+fn irc_tv_slot_name(name : String) -> Bool {
+  irc_is_valid_qbe_tmp(name) && irc_tv_tok_end(name, 0, name.length()) == name.length()
+}
+
+///|
+/// Only called after irc_parse_store_private accepts one of the six opcodes.
+fn irc_tv_store_width(t : String) -> Int {
+  let c = t.code_unit_at(5)
+  if c == 98 { 1 } else if c == 104 { 2 } else if c == 119 || c == 115 { 4 } else { 8 }
+}
+
+///|
+/// Private slots must be unique entry allocations used only as addresses
+/// of recognized accesses that fit. Retain disqualified names at width zero
+/// so a load cannot regain trust via the general safe-address whitelist.
+fn irc_tv_private_slots(
+  code : Array[String],
+  entry_end : Int,
+  safe : IrcSafeInfo,
+  single : Map[String, Bool],
+) -> Map[String, Int] {
+  let cand : Map[String, Int] = Map::new()
+  let mut i = 0
+  while i < code.length() {
+    if code[i].contains("alloc") {
+      match irc_parse_typed_def(code[i]) {
+        Some((lhs, ty_c, rhs)) =>
+        if ty_c == 108 && irc_is_private_alloc_rhs(rhs) {
+          if i < entry_end && irc_tv_slot_name(lhs) && irc_safe_def_is_unique(safe, lhs) {
+            cand.set(lhs, if rhs == "alloc8 8" { 8 } else { 4 })
+          } else {
+            cand.set(lhs, 0)
+          }
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  if cand.length() == 0 { return cand }
+  for t in code {
+    let tn = t.length()
+    if irc_starts_with(t, "store") {
+      match irc_parse_store_private(t) {
+        Some((v, a)) => {
+          irc_tv_disqualify_mentions(v, 0, v.length(), cand)
+          match cand.get(a) {
+            Some(size) =>
+            if irc_tv_store_width(t) > size {
+              cand.set(a, 0)
+            } else {
+              single.set(a, !single.contains(a) && irc_starts_with(t, "storel "))
+            }
+            None => irc_tv_disqualify_mentions(a, 0, a.length(), cand)
+          }
+        }
+        None => irc_tv_disqualify_mentions(t, 0, tn, cand)
+      }
+    } else {
+      match irc_parse_typed_def(t) {
+        Some((_, _, rhs)) => {
+          let op_end = irc_tv_op_end(rhs)
+          let width = irc_load_op_width(irc_slice(rhs, 0, op_end))
+          let addr = irc_trim_slice(rhs, op_end, rhs.length())
+          match cand.get(addr) {
+            Some(size) =>
+            if width == 0 || width > size { cand.set(addr, 0) }
+            None => irc_tv_disqualify_mentions(rhs, 0, rhs.length(), cand)
+          }
+        }
+        None => irc_tv_disqualify_mentions(t, 0, tn, cand)
+      }
+    }
+  }
+  cand
+}
+
+///|
+/// Trap recognition also consults the whitelist. Never mutate shared facts.
+fn irc_tv_safe_addrs(safe : IrcSafeInfo, priv : Map[String, Int]) -> Map[String, Bool] {
+  for name in priv.keys() {
+    if priv.get(name) == Some(0) && safe.safe_addrs.contains(name) {
+      let out : Map[String, Bool] = Map::new()
+      for addr in safe.safe_addrs.keys() {
+        if priv.get(addr) != Some(0) { out.set(addr, true) }
+      }
+      return out
+    }
+  }
+  safe.safe_addrs
+}
+
+///|
+/// `copy` aliases between uniquely defined `l` temporaries.
+fn irc_tv_copy_aliases(code : Array[String], safe : IrcSafeInfo) -> Map[String, String] {
+  let alias : Map[String, String] = Map::new()
+  let mut i = 0
+  while i < code.length() {
+    let t = code[i]
+    if t.length() > 0 && t.code_unit_at(0) == 37 {
+      match irc_parse_typed_def(t) {
+        Some((lhs, ty_c, rhs)) =>
+        if ty_c == 108 && irc_starts_with(rhs, "copy ") {
+          let src = irc_trim_slice(rhs, 5, rhs.length())
+          if irc_is_valid_qbe_tmp(src) &&
+          src != lhs &&
+          irc_safe_def_is_unique(safe, lhs) &&
+          irc_safe_def_is_unique(safe, src) {
+            alias.set(lhs, src)
+          }
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  alias
+}
+
+///|
+fn irc_tv_new_ctx(code : Array[String], entry_end : Int, disable_mask : Int, safe : IrcSafeInfo) -> IrcTvCtx {
+  let single : Map[String, Bool] = Map::new()
+  let priv = irc_tv_private_slots(code, entry_end, safe, single)
+  IrcTvCtx::{
+    safe: safe,
+    priv: priv,
+    single_storel: single,
+    allow_safe_load: (disable_mask & 4) == 0,
+    safe_addrs: irc_tv_safe_addrs(safe, priv),
+    alias: irc_tv_copy_aliases(code, safe),
+    allow_trap: (disable_mask & 8) == 0,
+    empty_blk: Map::new(),
+    covered: 0,
+  }
+}
+
+///|
+fn irc_tv_op_end(rhs : String) -> Int {
+  let rn = rhs.length()
+  let mut op_end = 0
+  while op_end < rn && !irc_is_ws(rhs.code_unit_at(op_end)) {
+    op_end = op_end + 1
+  }
+  op_end
+}
+
+///|
+/// Transfer one line `t = code[i]` of walked code through `st`.
+fn irc_tv_step(ctx : IrcTvCtx, t : String, i : Int, deleted : Bool, st : IrcTvState) -> Int {
+  let tn = t.length()
+  if tn == 0 || t.code_unit_at(0) == 64 {
+    return if deleted { irc_tv_fail(irc_tv_r_del_non_rc, i) } else { 0 }
+  }
+  let c0 = t.code_unit_at(0)
+  let rk = if c0 == 99 { irc_match_rc_call(t) } else { 0 }
+  if deleted {
+    if rk == 0 {
+      return irc_tv_fail(irc_tv_r_del_non_rc, i)
+    }
+    let arg = irc_extract_rc_arg(t)
+    if !irc_is_valid_qbe_tmp(arg) {
+      return irc_tv_fail(irc_tv_r_del_bad_arg, i)
+    }
+    let root = irc_tv_resolve(ctx, arg)
+    if root.length() == 0 {
+      return irc_tv_fail(irc_tv_r_budget, i)
+    }
+    if rk == 1 {
+      if !irc_tv_owe(st, root) {
+        return irc_tv_fail(irc_tv_r_budget, i)
+      }
+    } else if !irc_tv_pay(st, root) {
+      return irc_tv_fail(irc_tv_r_dec_before_inc, i)
+    }
+    ctx.covered = ctx.covered + 1
+    return 0
+  }
+  let owing = st.roots.length() > 0
+  if rk == 1 {
+    return 0
+  }
+  if rk == 2 || (c0 == 99 && irc_starts_with(t, "call $pion_rc_")) {
+    return if owing { irc_tv_fail(irc_tv_r_unproven_release, i) } else { 0 }
+  }
+  if c0 == 115 && irc_starts_with(t, "store") {
+    let fail = if owing { irc_tv_fail(irc_tv_r_unproven_write, i) } else { 0 }
+    let (v, a) = match irc_parse_store_private(t) {
+      Some(parts) => parts
+      None => return fail
+    }
+    let size = match ctx.priv.get(a) {
+      Some(k) => k
+      None => return fail
+    }
+    if irc_tv_store_width(t) > size { return fail }
+    if ctx.single_storel.get(a) == Some(true) && irc_starts_with(t, "storel ") {
+      let root = if irc_is_valid_qbe_tmp(v) { irc_tv_resolve(ctx, v) } else { "" }
+      let k = irc_tv_find(st.slots, a)
+      if k >= 0 {
+        irc_tv_remove_at(st.slots, st.slot_roots, k)
+      }
+      if root.length() > 0 && irc_safe_def_is_unique(ctx.safe, root) {
+        if st.slots.length() >= irc_tv_budget {
+          return irc_tv_fail(irc_tv_r_budget, i)
+        }
+        st.slots.push(a)
+        st.slot_roots.push(root)
+      }
+    }
+    return 0
+  }
+  if c0 != 37 {
+    // A jump inside a block means the CFG did not see an edge: never trusted.
+    return if owing || irc_tv_is_jump_line(t) { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
+  }
+  match irc_extract_def_lhs(t) {
+    None => if owing { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
+    Some(lhs) => {
+      if owing && irc_tv_find(st.roots, lhs) >= 0 {
+        return irc_tv_fail(irc_tv_r_redef, i)
+      }
+      let mut k = 0
+      while k < st.slots.length() {
+        if st.slot_roots[k] == lhs {
+          irc_tv_remove_at(st.slots, st.slot_roots, k)
+        } else {
+          k = k + 1
+        }
+      }
+      if !owing && ctx.priv.length() == 0 {
+        return 0
+      }
+      match irc_parse_typed_def(t) {
+        None => if owing { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
+        Some((_, ty_c, rhs)) => {
+          let op_end = irc_tv_op_end(rhs)
+          let op = irc_slice(rhs, 0, op_end)
+          if irc_is_load_op(op) {
+            let addr = irc_trim_slice(rhs, op_end, rhs.length())
+            match ctx.priv.get(addr) {
+              None => ()
+              Some(size) => {
+                if !ctx.allow_safe_load || irc_load_op_width(op) > size {
+                  return if owing { irc_tv_fail(irc_tv_r_unproven_effect, i) } else { 0 }
+                }
+                if ty_c == 108 && op == "loadl" && irc_safe_def_is_unique(ctx.safe, lhs) {
+                  let sk = irc_tv_find(st.slots, addr)
+                  if sk >= 0 {
+                    let root = st.slot_roots[sk]
+                    match ctx.alias.get(lhs) {
+                      Some(prev) =>
+                      if prev != root {
+                        return irc_tv_fail(irc_tv_r_alias_conflict, i)
+                      }
+                      None => ctx.alias.set(lhs, root)
+                    }
+                  }
+                }
+                return 0
+              }
+            }
+          }
+          if !owing || op == "phi" {
+            return 0
+          }
+          match irc_whitelist_def_lhs_ex(t, ctx.safe_addrs, ctx.empty_blk, ctx.allow_safe_load, ctx.allow_trap) {
+            Some(_) => 0
+            None => irc_tv_fail(irc_tv_r_unproven_op, i)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn irc_tv_is_jump_line(t : String) -> Bool {
+  irc_has_kw_sep(t, "jmp") ||
+  irc_has_kw_sep(t, "jnz") ||
+  irc_has_kw_sep(t, "jtbl") ||
+  t == "hlt" ||
+  t == "ret" ||
+  irc_has_kw_sep(t, "ret")
+}
+
+///|
+/// First deleted index in `[lo, hi)`, or `-1`.
+fn irc_tv_first_del(deleted : Array[Bool], lo : Int, hi : Int) -> Int {
+  let mut k = lo
+  while k < hi {
+    if deleted[k] {
+      return k
+    }
+    k = k + 1
+  }
+  -1
+}
+
+///|
+/// Extract a unique definition from the small, canonical bounds-check sequence.
+/// The caller matches the operand(s) exactly, including their order.
+fn irc_tv_unique_def(t : String, safe : IrcSafeInfo, ty : Int) -> (String, String) {
+  match irc_parse_typed_def(t) {
+    Some((lhs, k, rhs)) =>
+    if k == ty && irc_is_valid_qbe_tmp(lhs) && irc_safe_def_is_unique(safe, lhs) {
+      return (lhs, rhs)
+    }
+    None => ()
+  }
+  ("", "")
+}
+
+///|
+/// Match only a compiler width tag followed by a numeric label id.
+fn irc_tv_oob_label(label : String, prefix : String) -> Bool {
+  irc_starts_with(label, prefix) && irc_is_nonneg_int_lit_range(label, prefix.length(), label.length())
+}
+
+///|
+/// Cold path for a load not already justified in an open deletion window.
+/// Require the contiguous check / panic / success blocks and exact def-use
+/// chain. This fixed-size slice admits no intervening effects, and needs no
+/// optimizer-local bounds facts, data-pointer map or unbounded predecessor scan.
+fn irc_tv_checked_load(code : Array[String], cfg : IrcCfg, safe : IrcSafeInfo, bi : Int, i : Int) -> Bool {
+  if bi < 2 || cfg.disable_cfg || cfg.pred_count[bi] != 1 || cfg.has_phi[bi] {
+    return false
+  }
+  let pred = bi - 2
+  let trap = bi - 1
+  if cfg.term_kind[pred] != 2 || cfg.term_b1[pred] != trap || cfg.term_b2[pred] != bi {
+    return false
+  }
+  let j = cfg.term_idx[pred]
+  let panic = cfg.blk_starts[trap]
+  let ok = cfg.blk_starts[bi]
+  if j < cfg.blk_starts[pred] + 2 || j + 1 != panic || panic + 3 != ok || code[panic + 2] != "hlt" {
+    return false
+  }
+  let (len, len_rhs) = irc_tv_unique_def(code[j - 2], safe, 108)
+  let (cond, cmp) = irc_tv_unique_def(code[j - 1], safe, 119)
+  if !irc_starts_with(len_rhs, "loadl ") || !irc_starts_with(cmp, "cugel ") || cfg.term_cond[pred] != cond {
+    return false
+  }
+  let obj = len_rhs.slice(6, len_rhs.length())
+  let comma = irc_find_char(cmp, 6, 44)
+  if !safe.valid_rc_objs.contains(obj) || comma <= 6 {
+    return false
+  }
+  let idx = cmp.slice(6, comma)
+  if !irc_is_valid_qbe_tmp(idx) || !irc_safe_def_is_unique(safe, idx) ||
+  cmp != "cugel " + idx + ", " + len ||
+  code[panic + 1] != "call $pion_panic_oob(l " + idx + ", l " + len + ")" {
+    return false
+  }
+  let (ty, rhs) = match irc_parse_typed_def(code[i]) {
+    Some((_, k, r)) => (k, r)
+    None => return false
+  }
+  let op = irc_slice(rhs, 0, irc_tv_op_end(rhs))
+  let width = irc_load_op_width(op)
+  if width == 0 || ty != (if op == "loadl" { 108 } else if op == "loadd" { 100 } else if op == "loads" { 115 } else { 119 }) {
+    return false
+  }
+  let label = code[panic]
+  let bytes = irc_tv_oob_label(label, "@bytes_oob") || irc_tv_oob_label(label, "@bytes_oob_")
+  if bytes {
+    if width != 1 { return false }
+  } else if !irc_tv_oob_label(label, "@arr_oob_w" + width.to_string() + "_") {
+    return false
+  }
+  if i != ok + (if width == 1 { 4 } else { 5 }) {
+    return false
+  }
+  let (field, field_rhs) = irc_tv_unique_def(code[ok + 1], safe, 108)
+  let (data, data_rhs) = irc_tv_unique_def(code[ok + 2], safe, 108)
+  if field_rhs != "add " + obj + (if bytes { ", 16" } else { ", 24" }) || data_rhs != "loadl " + field {
+    return false
+  }
+  let mut offset = idx
+  if width != 1 {
+    let (scaled, shift) = irc_tv_unique_def(code[ok + 3], safe, 108)
+    let bits = if width == 8 { "3" } else if width == 4 { "2" } else { "1" }
+    if shift != "shl " + idx + ", " + bits { return false }
+    offset = scaled
+  }
+  let (addr, add) = irc_tv_unique_def(code[i - 1], safe, 108)
+  add == "add " + data + ", " + offset && rhs == op + " " + addr
+}
+
+///|
+/// Check one pair-cancellation mask (`deleted`, indexed like `code`, as the
+/// same-block or cross-block phase produced it), before compaction, with the
+/// phase's own `safe` facts and `cfg` (which must describe `code`).
+fn irc_tv_check_pair_dels(
+  code : Array[String],
+  deleted : Array[Bool],
+  disable_mask : Int,
+  safe : IrcSafeInfo,
+  cfg : IrcCfg,
+) -> Int {
+  let n = code.length()
+  if deleted.length() != n {
+    return irc_tv_fail(irc_tv_r_mask_len, -1)
+  }
+  let total = irc_tv_mask_count(deleted)
+  if total == 0 {
+    return 0
+  }
+  let nblk = cfg.blk_starts.length()
+  if cfg.disable_cfg || nblk == 0 || cfg.blk_starts[0] != 0 || cfg.blk_ends[nblk - 1] != n {
+    // No trusted CFG: pairs must balance inside straight-line code.
+    let ctx = irc_tv_new_ctx(code, 0, disable_mask, safe)
+    let st = irc_tv_state_empty()
+    let mut i = 0
+    while i < n {
+      let t = code[i]
+      if t.length() > 0 && (t.code_unit_at(0) == 64 || irc_tv_is_jump_line(t)) {
+        if deleted[i] {
+          return irc_tv_fail(irc_tv_r_del_non_rc, i)
+        }
+        if st.roots.length() > 0 {
+          return irc_tv_fail(irc_tv_r_open_at_edge, i)
+        }
+      } else {
+        let r = irc_tv_step(ctx, t, i, deleted[i], st)
+        if r != 0 {
+          return r
+        }
+      }
+      i = i + 1
+    }
+    if st.roots.length() > 0 {
+      return irc_tv_fail(irc_tv_r_open_at_exit, n)
+    }
+    return if ctx.covered == total { 0 } else { irc_tv_fail(irc_tv_r_uncovered_del, -1) }
+  }
+  let ctx = irc_tv_new_ctx(code, cfg.blk_ends[0], disable_mask, safe)
+  let has_back : Array[Bool] = Array::make(nblk, false)
+  // A back edge is not evidence of reachability (e.g. a dead self-loop).
+  let reachable = Array::make(nblk, false)
+  let work = [0]
+  reachable[0] = true
+  let mut pos = 0
+  while pos < work.length() {
+    let u = work[pos]
+    let mut e = cfg.succ_off[u]
+    while e < cfg.succ_off[u + 1] {
+      let v = cfg.succ_dst[e]
+      if v <= u { has_back[v] = true }
+      if !reachable[v] {
+        reachable[v] = true
+        work.push(v)
+      }
+      e = e + 1
+    }
+    pos = pos + 1
+  }
+  let has_in : Array[Bool] = Array::make(nblk, false)
+  let in_st : Array[IrcTvState] = Array::make(nblk, irc_tv_state_empty())
+  has_in[0] = true
+  in_st[0] = irc_tv_state_empty()
+  let mut bi = 0
+  while bi < nblk {
+    let bs = cfg.blk_starts[bi]
+    let be = cfg.blk_ends[bi]
+    if !reachable[bi] {
+      let d = irc_tv_first_del(deleted, bs, be)
+      if d >= 0 {
+        return irc_tv_fail(irc_tv_r_uncovered_del, d)
+      }
+      bi = bi + 1
+      continue
+    }
+    let st = if has_in[bi] { in_st[bi] } else { irc_tv_state_empty() }
+    if has_back[bi] {
+      if st.roots.length() > 0 {
+        return irc_tv_fail(irc_tv_r_open_at_loop, bs)
+      }
+      while st.slots.length() > 0 {
+        st.slots.pop()
+        st.slot_roots.pop()
+      }
+    }
+    if irc_is_trap_block_code(code, bs, be, ctx.safe_addrs, ctx.empty_blk, ctx.allow_safe_load) {
+      let d = irc_tv_first_del(deleted, bs, be)
+      if d >= 0 {
+        return irc_tv_fail(irc_tv_r_uncovered_del, d)
+      }
+      if st.roots.length() > 0 && !ctx.allow_trap {
+        return irc_tv_fail(irc_tv_r_open_at_trap, bs)
+      }
+      bi = bi + 1
+      continue
+    }
+    let ti = cfg.term_idx[bi]
+    let is_jump = ti >= bs && cfg.term_kind[bi] != 4
+    let walk_end = if is_jump { ti } else { be }
+    let mut i = bs
+    while i < walk_end {
+      let r = irc_tv_step(ctx, code[i], i, deleted[i], st)
+      if r != 0 {
+        if r % 32 != irc_tv_r_unproven_op || (disable_mask & 12) != 0 ||
+        !irc_is_load_tmp_line(code[i]) || !irc_tv_checked_load(code, cfg, safe, bi, i) {
+          return r
+        }
+      }
+      i = i + 1
+    }
+    if is_jump {
+      if deleted[ti] {
+        return irc_tv_fail(irc_tv_r_del_non_rc, ti)
+      }
+      let d = irc_tv_first_del(deleted, ti + 1, be)
+      if d >= 0 {
+        return irc_tv_fail(irc_tv_r_uncovered_del, d)
+      }
+    }
+    let e0 = cfg.succ_off[bi]
+    let e1 = cfg.succ_off[bi + 1]
+    if e0 == e1 && st.roots.length() > 0 {
+      return irc_tv_fail(irc_tv_r_open_at_exit, if ti >= 0 { ti } else { be })
+    }
+    let mut e = e0
+    while e < e1 {
+      let v = cfg.succ_dst[e]
+      if v <= bi {
+        if st.roots.length() > 0 {
+          return irc_tv_fail(irc_tv_r_open_at_loop, if ti >= 0 { ti } else { be })
+        }
+      } else if !has_in[v] {
+        has_in[v] = true
+        in_st[v] = irc_tv_state_copy(st)
+      } else {
+        if !irc_tv_same_debts(in_st[v], st) {
+          return irc_tv_fail(irc_tv_r_join_mismatch, cfg.blk_starts[v])
+        }
+        irc_tv_meet_slots(in_st[v], st)
+      }
+      e = e + 1
+    }
+    bi = bi + 1
+  }
+  if ctx.covered == total { 0 } else { irc_tv_fail(irc_tv_r_uncovered_del, -1) }
+}
+
+///|
+/// Built once, only when an actual proof reaches a load. A same-block read
+/// uses the last preceding whole-word store. Other reads require both entry
+/// initialization and a proof of every store, shared across all such reads.
+struct IrcTvSlotIndex {
+  mut entry_end : Int
+  priv : Map[String, Int]
+  local : Map[Int, String]
+  init : Map[String, Bool]
+  writes : Map[String, Array[String]]
+}
+
+///|
+fn irc_tv_index_slots(code : Array[String], defs : Map[String, Int]) -> IrcTvSlotIndex {
+  let slots = IrcTvSlotIndex::{ entry_end: 0, priv: Map::new(), local: Map::new(), init: Map::new(), writes: Map::new() }
+  let cfg = irc_build_cfg_code(code)
+  if cfg.disable_cfg || cfg.blk_starts.length() == 0 { return slots }
+  // The CFG groups leading blank lines in one fallthrough-only block.
+  let mut j = 0
+  while j < code.length() && code[j].length() == 0 {
+    j = j + 1
+  }
+  if j == code.length() || !irc_starts_with(code[j], "@") { return slots }
+  let entry = if j == 0 { 0 } else { 1 }
+  if entry >= cfg.blk_starts.length() || cfg.blk_starts[entry] != j { return slots }
+  slots.entry_end = cfg.blk_ends[entry]
+  while j < slots.entry_end {
+    match irc_parse_typed_def(code[j]) {
+      Some((lhs, k, rhs)) =>
+      if k == 108 && rhs == "alloc8 8" && irc_tv_slot_name(lhs) && defs.get(lhs) == Some(j) {
+        slots.priv.set(lhs, 1)
+        slots.writes.set(lhs, [])
+      }
+      None => ()
+    }
+    j = j + 1
+  }
+  let last : Map[String, (Int, String)] = Map::new()
+  let mut b = 0
+  while b < cfg.blk_starts.length() {
+    let mut i = cfg.blk_starts[b]
+    while i < cfg.blk_ends[b] {
+      let t = code[i]
+      if irc_tv_is_jump_line(t) && i != cfg.term_idx[b] {
+        slots.priv.clear()
+        return slots
+      }
+      match irc_parse_storel(t) {
+        Some((v, a)) => {
+          // A slot passed as the stored value escapes.
+          irc_tv_disqualify_mentions(v, 0, v.length(), slots.priv)
+          match slots.writes.get(a) {
+            Some(values) => {
+              values.push(v)
+              last.set(a, (b, v))
+              if b == entry && cfg.pred_count[entry] == entry {
+                slots.init.set(a, true)
+              }
+            }
+            None => irc_tv_disqualify_mentions(a, 0, a.length(), slots.priv)
+          }
+        }
+        None =>
+        match irc_parse_typed_def(t) {
+          Some((lhs, k, rhs)) =>
+          if slots.writes.contains(lhs) {
+            // An access preceding the allocation cannot initialize it.
+            last.remove(lhs)
+            slots.init.remove(lhs)
+          } else if k == 108 && irc_starts_with(rhs, "loadl ") {
+            let a = irc_trim_slice(rhs, 6, rhs.length())
+            if slots.writes.contains(a) {
+              match last.get(a) {
+                Some((block, value)) =>
+                if block == b { slots.local.set(i, value) }
+                None => ()
+              }
+            } else {
+              irc_tv_disqualify_mentions(rhs, 0, rhs.length(), slots.priv)
+            }
+          } else {
+            irc_tv_disqualify_mentions(rhs, 0, rhs.length(), slots.priv)
+          }
+          None => irc_tv_disqualify_mentions(t, 0, t.length(), slots.priv)
+        }
+      }
+      i = i + 1
+    }
+    b = b + 1
+  }
+  slots
+}
+
+///|
+fn irc_tv_require_value(v : String, defs : Map[String, Int], stack : Array[Int]) -> Bool {
+  if v == "0" { return true }
+  if !irc_is_valid_qbe_tmp(v) { return false }
+  match defs.get(v) {
+    Some(i) =>
+    if i >= 0 {
+      stack.push(i)
+      return true
+    }
+    None => ()
+  }
+  false
+}
+
+///|
+/// Iterative DFS from the nonzero deletions. Nodes [0,n) denote definitions,
+/// [n,2n) the all-writes obligation for a slot, and -1-node finishes a node.
+/// Gray nodes reject cycles. Finished nodes need never be expanded again.
+fn irc_tv_static_roots(fn_hdr : String, code : Array[String], del_idxs : Array[Int]) -> Int {
+  let n = code.length()
+  let defs : Map[String, Int] = Map::new()
+  if irc_scan_fn_params(fn_hdr, defs) < 0 {
+    return irc_tv_fail(irc_tv_r_unproven_immortal, -1)
+  }
+  for p in defs.keys() {
+    defs.set(p, -1)
+  }
+  let mut i = 0
+  while i < n {
+    match irc_extract_def_lhs(code[i]) {
+      Some(lhs) => defs.set(lhs, if defs.contains(lhs) { -1 } else { i })
+      None => ()
+    }
+    i = i + 1
+  }
+  let state = Array::make(2 * n, 0)
+  let stack : Array[Int] = []
+  let mut indexed : Option[IrcTvSlotIndex] = None
+  for d in del_idxs {
+    let fail = irc_tv_fail(irc_tv_r_unproven_immortal, d)
+    if !irc_tv_require_value(irc_extract_rc_arg(code[d]), defs, stack) { return fail }
+    while stack.length() > 0 {
+      let node = match stack.pop() {
+        Some(v) => v
+        None => return fail
+      }
+      if node < 0 {
+        state[-1 - node] = 2
+        continue
+      }
+      if state[node] == 2 { continue }
+      if state[node] == 1 { return fail }
+      state[node] = 1
+      stack.push(-1 - node)
+      let (lhs, k, rhs) = match irc_parse_typed_def(code[node % n]) {
+        Some(def) => def
+        None => return fail
+      }
+      if k != 108 { return fail }
+      if node >= n {
+        let slots = match indexed {
+          Some(s) => s
+          None => return fail
+        }
+        match slots.writes.get(lhs) {
+          Some(values) => {
+            if values.length() == 0 { return fail }
+            for v in values {
+              if !irc_tv_require_value(v, defs, stack) { return fail }
+            }
+          }
+          None => return fail
+        }
+      } else if irc_starts_with(rhs, "add ") && irc_ends_with(rhs, ", 24") {
+        let sym = irc_trim_slice(rhs, 4, rhs.length() - 4)
+        if !irc_is_static_immortal_hdr(sym) || irc_tv_tok_end(sym, 0, sym.length()) != sym.length() {
+          return fail
+        }
+      } else if irc_starts_with(rhs, "copy ") {
+        if !irc_tv_require_value(irc_trim_slice(rhs, 5, rhs.length()), defs, stack) { return fail }
+      } else if irc_has_kw_sep(rhs, "phi") && !irc_ends_with(rhs, ",") {
+        let vals = irc_parse_phi_vals(irc_trim_slice(rhs, 3, rhs.length()))
+        if vals.length() == 0 { return fail }
+        for v in vals {
+          if !irc_tv_require_value(v, defs, stack) { return fail }
+        }
+      } else if irc_starts_with(rhs, "loadl ") {
+        let slots = match indexed {
+          Some(s) => s
+          None => {
+            let s = irc_tv_index_slots(code, defs)
+            indexed = Some(s)
+            s
+          }
+        }
+        let a = irc_trim_slice(rhs, 6, rhs.length())
+        if slots.priv.get(a) != Some(1) { return fail }
+        match slots.local.get(node) {
+          Some(v) =>
+          if !irc_tv_require_value(v, defs, stack) { return fail }
+          None => {
+            if !slots.init.contains(a) || node < slots.entry_end { return fail }
+            match defs.get(a) {
+              Some(j) => stack.push(n + j)
+              None => return fail
+            }
+          }
+        }
+      } else {
+        return fail
+      }
+    }
+  }
+  0
+}
+
+///|
+/// Validate the sparse mask first. Literal zero requires no definition index.
+fn irc_tv_check_static_dels(fn_hdr : String, code : Array[String], del_idxs : Array[Int]) -> Int {
+  let mut prev = -1
+  for i in del_idxs {
+    if i <= prev || i >= code.length() {
+      return irc_tv_fail(irc_tv_r_mask_len, -1)
+    }
+    prev = i
+  }
+  let mut need_index = false
+  for i in del_idxs {
+    if irc_match_rc_call(code[i]) == 0 {
+      return irc_tv_fail(irc_tv_r_del_non_rc, i)
+    }
+    if irc_extract_rc_arg(code[i]) != "0" { need_index = true }
+  }
+  if need_index { irc_tv_static_roots(fn_hdr, code, del_idxs) } else { 0 }
+}

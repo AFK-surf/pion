@@ -8830,13 +8830,10 @@ struct SigFeffAcc {
   mut mutates_any_array : Bool
   mut has_custom_eq_risk : Bool
   mut has_arg_call : Bool
-  mut xpkg_mode : Bool
   mut file_aliases : Option[Map[String, Bool]]
   mut file_enums : Option[Map[String, Bool]]
   mut file_types : Option[Map[String, Bool]]
   mut tl_consts : Option[Map[String, Bool]]
-  mut xpkg_nonprim_consts : Option[Map[String, Bool]]
-  mut xpkg_reexports : Option[Map[String, Bool]]
   written_fields : Map[String, Bool]
   callees : Map[String, Bool]
   local_tys : Map[String, String]
@@ -8851,13 +8848,10 @@ fn sig_feff_acc_new() -> SigFeffAcc {
     mutates_any_array: false,
     has_custom_eq_risk: false,
     has_arg_call: false,
-    xpkg_mode: false,
     file_aliases: None,
     file_enums: None,
     file_types: None,
     tl_consts: None,
-    xpkg_nonprim_consts: None,
-    xpkg_reexports: None,
     written_fields: Map([]),
     callees: Map([]),
     local_tys: Map([]),
@@ -8890,25 +8884,19 @@ fn sig_feff_scope_restore(acc : SigFeffAcc, mark : Int) -> Unit {
 ///|
 fn sig_feff_acc_reset(
   acc : SigFeffAcc,
-  xpkg_mode : Bool,
   file_aliases : Option[Map[String, Bool]],
   file_enums : Option[Map[String, Bool]],
   file_types : Option[Map[String, Bool]],
   tl_consts : Option[Map[String, Bool]],
-  xpkg_nonprim_consts : Option[Map[String, Bool]],
-  xpkg_reexports : Option[Map[String, Bool]],
 ) -> Unit {
   acc.writes_any = false
   acc.mutates_any_array = false
   acc.has_custom_eq_risk = false
   acc.has_arg_call = false
-  acc.xpkg_mode = xpkg_mode
   acc.file_aliases = file_aliases
   acc.file_enums = file_enums
   acc.file_types = file_types
   acc.tl_consts = tl_consts
-  acc.xpkg_nonprim_consts = xpkg_nonprim_consts
-  acc.xpkg_reexports = xpkg_reexports
   if acc.written_fields.length() > 0 { acc.written_fields.clear() }
   if acc.callees.length() > 0 { acc.callees.clear() }
   sig_feff_scope_restore(acc, 0)
@@ -9062,50 +9050,20 @@ fn sig_feff_scan_pat(pat : Pattern, top_known_prim : Bool, acc : SigFeffAcc) -> 
           i = i + 1
         }
       } else if !explicit_ctor && !top_known_prim {
-        if acc.xpkg_mode {
-          if pat_enum.length() == 0 {
-            let is_nonprim = match acc.xpkg_nonprim_consts {
-              Some(m) => m.contains(vname)
-              None => false
-            }
-            let is_reexp = match acc.xpkg_reexports {
-              Some(m) => m.contains(vname)
-              None => false
-            }
-            if is_nonprim || is_reexp {
-              acc.has_custom_eq_risk = true
-              acc.writes_any = true
-              acc.mutates_any_array = true
-            }
-          } else if !has_qual_sep(pat_enum) {
-            let is_reexp = match acc.xpkg_reexports {
-              Some(m) => m.contains(pat_enum)
-              None => false
-            }
-            if starts_with_str(pat_enum, "@canon:") ||
-              sig_feff_is_file_alias(acc.file_aliases, pat_enum) ||
-              is_reexp {
-              acc.has_custom_eq_risk = true
-              acc.writes_any = true
-              acc.mutates_any_array = true
-            }
+        if pat_enum.length() == 0 {
+          if vname != "None" {
+            acc.callees.set("cpat?:" + vname, true)
           }
-        } else {
-          if pat_enum.length() == 0 {
-            if vname != "None" {
-              acc.callees.set("cpat?:" + vname, true)
-            }
-          } else if !has_qual_sep(pat_enum) {
-            let is_alias = starts_with_str(pat_enum, "@canon:") ||
-              sig_feff_is_file_alias(acc.file_aliases, pat_enum)
-            let is_local_enum = !is_alias && (
-              pat_enum == "Option" ||
-              pat_enum == "Result" ||
-              (match acc.file_enums { Some(m) => m.contains(pat_enum); None => false })
-            )
-            if !is_local_enum {
-              acc.callees.set("cpat?:" + pat_enum + "::" + vname, true)
-            }
+        } else if !has_qual_sep(pat_enum) {
+          let is_alias = starts_with_str(pat_enum, "@canon:") ||
+            sig_feff_is_file_alias(acc.file_aliases, pat_enum)
+          let is_local_enum = !is_alias && (
+            pat_enum == "Option" ||
+            pat_enum == "Result" ||
+            (match acc.file_enums { Some(m) => m.contains(pat_enum); None => false })
+          )
+          if !is_local_enum {
+            acc.callees.set("cpat?:" + pat_enum + "::" + vname, true)
           }
         }
       }
@@ -9645,15 +9603,7 @@ fn sig_feff_scan_expr(
           Some(m) => m.contains(name)
           None => false
         }
-        let is_reexp = if acc.xpkg_mode {
-          match acc.xpkg_reexports {
-            Some(m) => m.contains(name)
-            None => false
-          }
-        } else {
-          false
-        }
-        if is_tl || is_reexp {
+        if is_tl {
           acc.writes_any = true
           acc.mutates_any_array = true
         }
@@ -9662,25 +9612,14 @@ fn sig_feff_scan_expr(
       if !has_qual_sep(qual) {
         let is_alias = starts_with_str(qual, "@canon:") ||
           sig_feff_is_file_alias(acc.file_aliases, qual)
-        if acc.xpkg_mode {
-          let is_reexp = match acc.xpkg_reexports {
-            Some(m) => m.contains(qual)
-            None => false
-          }
-          if is_alias || is_reexp {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-          }
-        } else {
-          let is_local_or_builtin_ty = !is_alias && (
-            sig_feff_is_known_prim_ty(qual) ||
-            qual == "Option" ||
-            qual == "Result" ||
-            (match acc.file_types { Some(m) => m.contains(qual); None => false })
-          )
-          if !is_local_or_builtin_ty {
-            acc.callees.set("tl?:" + qual + "::" + mem, true)
-          }
+        let is_local_or_builtin_ty = !is_alias && (
+          sig_feff_is_known_prim_ty(qual) ||
+          qual == "Option" ||
+          qual == "Result" ||
+          (match acc.file_types { Some(m) => m.contains(qual); None => false })
+        )
+        if !is_local_or_builtin_ty {
+          acc.callees.set("tl?:" + qual + "::" + mem, true)
         }
       }
     EMutArg(_, _) => {
@@ -9724,12 +9663,6 @@ fn sig_feff_scan_expr(
           !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, acc.local_tys, tparams)) &&
           !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, acc.local_tys, tparams)) {
           acc.has_custom_eq_risk = true
-          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
-          if acc.xpkg_mode {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-            return
-          }
         }
       } else if op != "&&" && op != "||" {
         if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, acc.local_tys, tparams)) &&
@@ -9777,27 +9710,13 @@ fn sig_feff_scan_expr(
             Some(m) => m.contains(cname)
             None => false
           }
-          let is_reexp = if acc.xpkg_mode {
-            match acc.xpkg_reexports {
-              Some(m) => m.contains(cname)
-              None => false
-            }
-          } else {
-            false
-          }
-          if acc.local_tys.contains(cname) || is_tl || is_reexp {
+          if acc.local_tys.contains(cname) || is_tl {
             acc.writes_any = true
             acc.mutates_any_array = true
             return
           }
         }
-        EPath(qual, _, _) =>
-          if acc.xpkg_mode &&
-            (starts_with_str(qual, "@canon:") || sig_feff_is_file_alias(acc.file_aliases, qual)) {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-            return
-          }
+        EPath(_, _, _) => ()
         _ => {
           acc.writes_any = true
           acc.mutates_any_array = true
@@ -9970,12 +9889,6 @@ fn sig_feff_scan_stmt(
         EIdent(_, _) => ()
         EField(_, fname, _) => {
           acc.written_fields.set(fname, true)
-          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
-          if acc.xpkg_mode && acc.written_fields.length() > 12 {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-            return
-          }
           if sig_feff_place_has_index(lhs) {
             acc.mutates_any_array = true
           }
@@ -10001,12 +9914,6 @@ fn sig_feff_scan_stmt(
         EIdent(_, _) => ()
         EField(_, fname, _) => {
           acc.written_fields.set(fname, true)
-          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
-          if acc.xpkg_mode && acc.written_fields.length() > 12 {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-            return
-          }
           if sig_feff_place_has_index(lhs) {
             acc.mutates_any_array = true
           }
@@ -10107,13 +10014,10 @@ fn sig_compute_borrow_effect_with_acc(
   fd : FnDecl,
   self_ty : String,
   tparams : Array[String],
-  xpkg_mode : Bool,
   file_aliases : Option[Map[String, Bool]],
   file_enums : Option[Map[String, Bool]],
   file_types : Option[Map[String, Bool]],
   tl_consts : Option[Map[String, Bool]],
-  xpkg_nonprim_consts : Option[Map[String, Bool]],
-  xpkg_reexports : Option[Map[String, Bool]],
 ) -> SigFnEffect {
   let mut pi = 0
   while pi < fd.params.length() {
@@ -10124,13 +10028,10 @@ fn sig_compute_borrow_effect_with_acc(
   }
   sig_feff_acc_reset(
     acc,
-    xpkg_mode,
     file_aliases,
     file_enums,
     file_types,
     tl_consts,
-    xpkg_nonprim_consts,
-    xpkg_reexports,
   )
   pi = 0
   while pi < fd.params.length() {
@@ -10217,13 +10118,10 @@ fn sig_compute_fn_effect_with_acc(
     fd,
     self_ty,
     tparams,
-    false,
     file_aliases,
     file_enums,
     file_types,
     tl_consts,
-    None,
-    None,
   )
   let (agg_mask, clo_mask) = sig_feff_compute_noescape_masks(fd, self_ty, tparams, false)
   if agg_mask == 0L && clo_mask == 0L {
@@ -11063,6 +10961,21 @@ fn sig_feff_has_shadowing_import_alias(tc : TypeChecker) -> Bool {
 }
 
 ///|
+/// Separate requests even when the field name is empty. Kind 16 requires
+/// neither array nor field stability but still rejects opaque effects.
+fn sig_feff_borrow_cache_key(base_key : String, req_kind : Int, mut_field : String) -> String {
+  if req_kind == 0 {
+    base_key
+  } else if req_kind == 16 {
+    "@local:" + base_key
+  } else if req_kind == 20 {
+    "@fm:" + mut_field + ":" + base_key
+  } else {
+    "@afm:" + mut_field + ":" + base_key
+  }
+}
+
+///|
 /// Transitive `#feff` sound array/field-mutation check for sibling-file calls
 /// in unit mode (never inspects sibling AST bodies; fail-closed on missing/
 /// external/shadowed callees, cycles, or depth >= 16 without cache poisoning).
@@ -11104,13 +11017,7 @@ pub fn sig_feff_borrow_safe_vis(
   if vis.length() >= 16 { st[0] = st[0] | 2; return false }
   // `@feff:` keeps these coarser summaries apart from `pir_fn_no_arr_mut_vis` entries in the shared cache.
   let base_key = "@feff:fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
-  let key = if req_kind == 0 {
-    base_key
-  } else if req_kind == 20 {
-    "@fm:" + mut_field + ":" + base_key
-  } else {
-    "@afm:" + mut_field + ":" + base_key
-  }
+  let key = sig_feff_borrow_cache_key(base_key, req_kind, mut_field)
   let mut vi = 0
   while vi < vis.length() {
     if vis[vi] == key { st[0] = st[0] | 1; return false }
@@ -11320,6 +11227,11 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
 let FEFF_MARK : String = "// @pion-feff "
 
 ///|
+/// Provenance/version marker emitted at the top of `.pionstub` `// @pion-feff`
+/// headers when cross-package borrow permissions were derived from checked PIR.
+let FEFF_XPKG_PIR_MARK : String = "@pir-v1"
+
+///|
 fn feff_marks_at(path : String, text : String) -> Array[String] {
   if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
     return []
@@ -11348,51 +11260,6 @@ fn feff_marks_at(path : String, text : String) -> Array[String] {
 }
 
 ///|
-struct SigPkgFeffSyms {
-  type_syms : Map[String, Bool]
-  enums : Map[String, Array[String]]
-  val_syms : Map[String, Bool]
-  tl_consts : Option[Map[String, Bool]]
-  nonprim_consts : Option[Map[String, Bool]]
-  reexports_opt : Option[Map[String, Bool]]
-  import_aliases_opt : Option[Map[String, Bool]]
-  variant_to_enum : Map[String, Bool]
-  reexports : Map[String, Bool]
-  import_aliases : Map[String, Bool]
-  local_fns : Map[String, Bool]
-  borrow_shadow : Bool
-}
-
-///|
-fn sig_is_borrow_shadow_name(name : String) -> Bool {
-  name == "StringBuilder" || name == "Array" || name == "FixedArray" ||
-  name == "ImmArray" || name == "String" || name == "StrView" ||
-  name == "Bytes" || name == "ImmBytes" || name == "BytesView" || name == "ImmBytesView" || name == "Map" ||
-  name == "Option" || name == "Result" || name == "Math"
-}
-
-///|
-fn sig_feff_pkg_is_safe_builtin_callee(syms : SigPkgFeffSyms, c : String) -> Bool {
-  if syms.reexports.contains(c) { return false }
-  let qp = split_qual_name(c)
-  if qp.prefix.length() > 0 {
-    let q = qp.prefix
-    let m = qp.name
-    if syms.import_aliases.contains(q) || syms.reexports.contains(q) { return false }
-    match syms.enums.get(q) {
-      Some(vs) => return str_arr_contains(vs, m)
-      None => ()
-    }
-    if syms.type_syms.contains(q) { return false }
-    return sig_feff_is_safe_builtin_qual(q, m)
-  }
-  if syms.val_syms.contains(c) { return false }
-  if c == "Some" || c == "Ok" || c == "Err" || c == "panic" || c == "abort" { return true }
-  if c == "StringBuilder" { return !syms.type_syms.contains("StringBuilder") }
-  syms.variant_to_enum.contains(c)
-}
-
-///|
 fn sig_feff_opaque() -> SigFnEffect {
   SigFnEffect::{
     writes_any: true,
@@ -11407,226 +11274,246 @@ fn sig_feff_opaque() -> SigFnEffect {
 }
 
 ///|
-fn sig_xpkg_get_raw_borrow(
-  acc : SigFeffAcc,
-  fn_decls : Map[String, (FnDecl, Int)],
-  raw_cache : Map[String, SigFnEffect],
-  syms : SigPkgFeffSyms,
-  fkey : String,
-) -> Option[SigFnEffect] {
-  match raw_cache.get(fkey) {
-    Some(e) => return Some(e)
-    None => ()
+/// `true` when `s` is a non-empty identifier (lexer `is_ident_start`/`is_ident_part`).
+fn feff_ident_ok(s : String) -> Bool {
+  if s.length() == 0 || !is_ident_start(s.code_unit_at(0)) {
+    return false
   }
-  match fn_decls.get(fkey) {
-    Some((fd, _)) if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 => {
-      let eff = sig_compute_borrow_effect_with_acc(
-        acc,
-        fd,
-        fd.receiver_type,
-        [],
-        true,
-        syms.import_aliases_opt,
-        None,
-        None,
-        syms.tl_consts,
-        syms.nonprim_consts,
-        syms.reexports_opt,
-      )
-      raw_cache.set(fkey, eff)
-      Some(eff)
+  let mut i = 1
+  while i < s.length() {
+    if !is_ident_part(s.code_unit_at(i)) {
+      return false
     }
-    _ => None
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `true` for a `stub_fn_key` shape: `name` or `Type::name`.
+fn feff_fn_key_ok(k : String) -> Bool {
+  let sep = sig_find_char(k, 58, 0)
+  if sep < 0 {
+    return feff_ident_ok(k)
+  }
+  sep + 1 < k.length() && k.code_unit_at(sep + 1) == 58 &&
+  feff_ident_ok(slice_str(k, 0, sep)) && feff_ident_ok(slice_str(k, sep + 2, k.length()))
+}
+
+///|
+/// Parses one `#feff` line with `parse_feff_lines` and accepts it only when it is
+/// exactly the canonical `format_feff_effect_line` encoding (flag order, masks,
+/// separators), with an identifier key and unique identifier fields (at most 12).
+fn feff_canonical_line(line : String) -> Option[(String, SigFnEffect)] {
+  let m = parse_feff_lines([line])
+  let keys = m.keys()
+  if keys.length() != 1 {
+    return None
+  }
+  let key = keys[0]
+  match m.get(key) {
+    None => None
+    Some(eff) => {
+      if !feff_fn_key_ok(key) || format_feff_effect_line(key, eff) != line || eff.written_fields.length() > 12 {
+        return None
+      }
+      let seen : Map[String, Bool] = Map([])
+      let mut i = 0
+      while i < eff.written_fields.length() {
+        let f = eff.written_fields[i]
+        if !feff_ident_ok(f) || seen.contains(f) {
+          return None
+        }
+        seen.set(f, true)
+        i = i + 1
+      }
+      Some((key, eff))
+    }
   }
 }
 
 ///|
-/// Demand-driven transitive intra-package borrow/field effect resolver.
-/// Bounds DFS depth at 16 and `written_fields` at 12, failing closed on cycles,
-/// external/re-exported/unknown/alias-shadowed callees, `into` parameters, and
-/// shadowed builtins. Depth-16 truncation is deterministic (callers iterate
-/// sorted `export_keys`) though non-monotone on chains > 16 deep depending on
-/// whether an intermediate exported key was memoized earlier.
-fn sig_xpkg_resolve_borrow(
-  acc : SigFeffAcc,
-  fn_decls : Map[String, (FnDecl, Int)],
-  raw_cache : Map[String, SigFnEffect],
-  syms : SigPkgFeffSyms,
-  resolved : Map[String, SigFnEffect],
-  fkey : String,
-  vis : Array[String],
-  st : Array[Int],
-) -> SigFnEffect {
-  let opaque = sig_feff_opaque()
-  if syms.borrow_shadow { return opaque }
-  if vis.length() >= 16 { st[0] = st[0] | 2; return opaque }
-  if str_arr_contains(vis, fkey) { st[0] = st[0] | 1; return opaque }
-  match resolved.get(fkey) { Some(r) => return r; None => () }
-  match sig_xpkg_get_raw_borrow(acc, fn_decls, raw_cache, syms, fkey) {
-    None => opaque
-    Some(eff) => {
-      if eff.writes_any || eff.has_custom_eq_risk || eff.written_fields.length() > 12 {
-        resolved.set(fkey, opaque)
-        return opaque
-      }
-      if eff.callees.length() == 0 {
-        let res = SigFnEffect::{
-          writes_any: false,
-          mutates_any_array: eff.mutates_any_array,
-          has_custom_eq_risk: false,
-          has_arg_call: false,
-          written_fields: eff.written_fields,
-          callees: [],
-          agg_noescape_mask: 0L,
-          clo_noescape_mask: 0L,
+/// Validates the local type-checked rows of one unit's `.peff` sidecar before any of
+/// them is parsed by `parse_feff_lines`: every row is canonical (`feff_canonical_line`),
+/// keys are unique, callee keys are `stub_fn_key`-shaped and unique, and no row carries an `F`/`E`/`C` flag or a noescape mask (local rows only
+/// describe `A` and written fields). Any violation rejects the whole sidecar.
+pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
+  let keys : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < lines.length() {
+    match feff_canonical_line(lines[i]) {
+      None => return false
+      Some((key, eff)) => {
+        if keys.contains(key) || eff.writes_any || eff.has_custom_eq_risk || eff.has_arg_call ||
+          eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L {
+          return false
         }
-        resolved.set(fkey, res)
-        return res
-      }
-      let mut writes_any = false
-      let mut mut_arr = eff.mutates_any_array
-      let fields_map : Map[String, Bool] = Map([])
-      let mut fi = 0
-      while fi < eff.written_fields.length() {
-        fields_map.set(eff.written_fields[fi], true)
-        fi = fi + 1
-      }
-      let had_st = st[0]
-      st[0] = 0
-      vis.push(fkey)
-      let mut ci = 0
-      while ci < eff.callees.length() && !writes_any {
-        let c = eff.callees[ci]
-        if syms.reexports.contains(c) {
-          writes_any = true; mut_arr = true; break
-        } else if fn_decls.contains(c) {
-          let child = sig_xpkg_resolve_borrow(acc, fn_decls, raw_cache, syms, resolved, c, vis, st)
-          if child.writes_any || child.has_custom_eq_risk {
-            writes_any = true; mut_arr = true; break
+        keys.set(key, true)
+        let seen : Map[String, Bool] = Map([])
+        let mut ci = 0
+        while ci < eff.callees.length() {
+          let c = eff.callees[ci]
+          if !feff_fn_key_ok(c) || seen.contains(c) {
+            return false
           }
-          if child.mutates_any_array { mut_arr = true }
-          let mut cfi = 0
-          while cfi < child.written_fields.length() {
-            fields_map.set(child.written_fields[cfi], true)
-            if fields_map.length() > 12 { writes_any = true; mut_arr = true; break }
-            cfi = cfi + 1
-          }
-        } else if syms.local_fns.contains(c) || !sig_feff_pkg_is_safe_builtin_callee(syms, c) {
-          writes_any = true; mut_arr = true; break
-        }
-        ci = ci + 1
-      }
-      let _ = vis.pop()
-      let sub_st = st[0]
-      let res = if writes_any {
-        opaque
-      } else {
-        let res_fields = fields_map.keys()
-        sig_sort_strs_fast(res_fields)
-        SigFnEffect::{
-          writes_any: false,
-          mutates_any_array: mut_arr,
-          has_custom_eq_risk: false,
-          has_arg_call: false,
-          written_fields: res_fields,
-          callees: [],
-          agg_noescape_mask: 0L,
-          clo_noescape_mask: 0L,
+          seen.set(c, true)
+          ci = ci + 1
         }
       }
-      if (sub_st & 2) == 0 && (sub_st == 0 || vis.length() == 0) {
-        resolved.set(fkey, res)
-      }
-      st[0] = had_st | sub_st
-      res
     }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Parses `.pionstub` `// @pion-feff` lines. Borrow permissions are trusted only when
+/// the first line is the current PIR provenance header (`#feff @pir-v1`) and every
+/// other line is canonical (`feff_canonical_line`), uniquely keyed, callee-free and
+/// without `E`/`C` flags.
+/// - A missing header or a first-line header of another version only drops trust:
+///   every entry becomes opaque and the noescape masks of the canonical lines stay.
+/// - Two canonical lines with the same key drop trust and that key alone.
+/// - Any non-canonical line (a header anywhere but first included), callee list or
+///   `E`/`C` flag poisons the whole stub: no entry and no mask is kept, so a key
+///   with one canonical and one malformed line can never keep the canonical mask.
+pub fn parse_xpkg_stub_feff_lines(lines : Array[String]) -> (Map[String, SigFnEffect], Bool) {
+  let pir_mark_line = "#feff " + FEFF_XPKG_PIR_MARK
+  let out : Map[String, SigFnEffect] = Map([])
+  let dup : Map[String, Bool] = Map([])
+  let has_header = lines.length() > 0 && starts_with_str(lines[0], "#feff @")
+  let mut trusted = has_header && lines[0] == pir_mark_line
+  let mut i = if has_header { 1 } else { 0 }
+  while i < lines.length() {
+    match feff_canonical_line(lines[i]) {
+      None => return (Map([]), false)
+      Some((key, eff)) => {
+        if eff.callees.length() > 0 || eff.has_custom_eq_risk || eff.has_arg_call {
+          return (Map([]), false)
+        }
+        if dup.contains(key) || out.contains(key) {
+          trusted = false
+          dup.set(key, true)
+          out.remove(key)
+        } else {
+          out.set(key, eff)
+        }
+      }
+    }
+    i = i + 1
+  }
+  if trusted {
+    return (out, true)
+  }
+  let stripped : Map[String, SigFnEffect] = Map([])
+  for fkey in out.keys() {
+    match out.get(fkey) {
+      Some(eff) if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L =>
+        stripped.set(
+          fkey,
+          SigFnEffect::{
+            ..sig_feff_opaque(),
+            agg_noescape_mask: eff.agg_noescape_mask,
+            clo_noescape_mask: eff.clo_noescape_mask,
+          },
+        )
+      _ => ()
+    }
+  }
+  (stripped, false)
+}
+
+///|
+/// Maps `borrow_oi_heap_only` PIR release effects to the conservative `SigFnEffect`
+/// upper bound:
+/// - `!T` or any unknown/unrepresentable effect (including `M:`) -> opaque (`FA`).
+/// - `A:*` and `G:*` -> `mutates_any_array = true` (`G` is only harmless for
+///   element-pointer borrows, never for slot invariance or `Bytes` stability).
+/// - `F:<Type>.<field>` -> union of concrete field names (capped at 12; missing
+///   `.` or wildcard `*` collapses to opaque).
+fn sig_feff_from_borrow_oi_heap(heap_effs : Array[String]) -> SigFnEffect {
+  if borrow_oi_is_top(heap_effs) {
+    return sig_feff_opaque()
+  }
+  let mut mut_arr = false
+  let fields_map : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < heap_effs.length() {
+    let a = heap_effs[i]
+    if a.length() < 3 || a.code_unit_at(1) != 58 {
+      return sig_feff_opaque()
+    }
+    let tag = a.code_unit_at(0)
+    if tag == 65 || tag == 71 {
+      mut_arr = true
+    } else if tag == 70 {
+      let payload = slice_str(a, 2, a.length())
+      let mut dot = payload.length() - 1
+      while dot >= 0 && payload.code_unit_at(dot) != 46 {
+        dot = dot - 1
+      }
+      if dot < 0 || dot + 1 >= payload.length() {
+        return sig_feff_opaque()
+      }
+      let fname = slice_str(payload, dot + 1, payload.length())
+      if fname.length() == 0 || fname == "*" {
+        return sig_feff_opaque()
+      }
+      fields_map.set(fname, true)
+      if fields_map.length() > 12 {
+        return sig_feff_opaque()
+      }
+    } else {
+      return sig_feff_opaque()
+    }
+    i = i + 1
+  }
+  let written_fields = fields_map.keys()
+  sig_sort_strs_fast(written_fields)
+  SigFnEffect::{
+    writes_any: false,
+    mutates_any_array: mut_arr,
+    has_custom_eq_risk: false,
+    has_arg_call: false,
+    written_fields: written_fields,
+    callees: [],
+    agg_noescape_mask: 0L,
+    clo_noescape_mask: 0L,
   }
 }
 
 ///|
 fn sig_resolve_xpkg_feff_with_priv(
   pkg : Package,
+  tc_opt : Option[TypeChecker],
   keep_priv_fns : Map[String, Bool],
-) -> Map[String, SigFnEffect] {
-  if pkg.files.length() > 0 && pkg.files[0].path.ends_with(".pionstub") {
-    return parse_feff_lines(pkg.files[0].stub_feff_lines)
+  include_borrow : Bool,
+) -> (Map[String, SigFnEffect], Bool) {
+  if pkg.files.length() == 1 && pkg.files[0].path.ends_with(".pionstub") {
+    return parse_xpkg_stub_feff_lines(pkg.files[0].stub_feff_lines)
   }
-  let type_syms : Map[String, Bool] = Map([])
-  let enums : Map[String, Array[String]] = Map([])
-  let val_syms : Map[String, Bool] = Map([])
-  let tl_consts : Map[String, Bool] = Map([])
-  let nonprim_consts : Map[String, Bool] = Map([])
-  let variant_to_enum : Map[String, Bool] = Map([])
-  let reexports : Map[String, Bool] = Map([])
-  let import_aliases : Map[String, Bool] = Map([])
-  let local_fns : Map[String, Bool] = Map([])
   let fn_decls : Map[String, (FnDecl, Int)] = Map([])
   let export_seen : Map[String, Bool] = Map([])
   let export_keys : Array[String] = []
   let mut bt_shadow = false
-  let mut borrow_shadow = false
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
-    let mut ii = 0
-    while ii < f.imports.length() {
-      import_aliases.set(f.imports[ii].alias_name, true)
-      ii = ii + 1
-    }
     let mut ui = 0
     while ui < f.uses.length() {
       let en = f.uses[ui].export_name
-      reexports.set(en, true)
       if en == "StrView" || en == "BytesView" || en == "ImmBytesView" || en == "Option" { bt_shadow = true }
-      if !borrow_shadow && sig_is_borrow_shadow_name(en) { borrow_shadow = true }
       ui = ui + 1
     }
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DStruct(sd) => {
-          type_syms.set(sd.name, true)
+        DStruct(sd) =>
           if sd.name == "StrView" || sd.name == "BytesView" || sd.name == "ImmBytesView" || sd.name == "Option" { bt_shadow = true }
-          if !borrow_shadow && sig_is_borrow_shadow_name(sd.name) { borrow_shadow = true }
-        }
-        DEnum(ed) => {
-          let vs : Array[String] = []
-          let mut vi = 0
-          while vi < ed.variants.length() {
-            let vn = ed.variants[vi].name
-            vs.push(vn)
-            variant_to_enum.set(vn, true)
-            vi = vi + 1
-          }
-          enums.set(ed.name, vs)
+        DEnum(ed) =>
           if ed.name == "Option" { bt_shadow = true }
-          if !borrow_shadow && sig_is_borrow_shadow_name(ed.name) { borrow_shadow = true }
-        }
-        DTrait(td) => {
-          type_syms.set(td.name, true)
-          if !borrow_shadow && sig_is_borrow_shadow_name(td.name) { borrow_shadow = true }
-        }
-        DExternFn(ed) => {
-          val_syms.set(ed.name, true)
-          if !borrow_shadow && sig_is_borrow_shadow_name(ed.name) { borrow_shadow = true }
-        }
-        DConst(cd) => {
-          val_syms.set(cd.name, true)
-          if cd.is_thread_local {
-            tl_consts.set(cd.name, true)
-          }
-          let cty_name = sig_feff_ty_name(cd.ty, [])
-          let is_known_prim = sig_feff_is_known_prim_ty(cty_name) ||
-            (match cd.ty { TyMissing(_) => sig_feff_is_prim_or_str_lit(cd.value); _ => false })
-          if !is_known_prim {
-            nonprim_consts.set(cd.name, true)
-          }
-          if !borrow_shadow && sig_is_borrow_shadow_name(cd.name) { borrow_shadow = true }
-        }
         DFn(fd) => {
           let fkey = stub_fn_key(fd)
-          local_fns.set(fkey, true)
-          if !borrow_shadow && sig_is_borrow_shadow_name(fkey) { borrow_shadow = true }
           if fd.type_bounds.length() == 0 {
             fn_decls.set(fkey, (fd, fi))
             if (fd.is_pub || fd.is_into || keep_priv_fns.contains(fkey)) && !export_seen.contains(fkey) {
@@ -11641,30 +11528,16 @@ fn sig_resolve_xpkg_feff_with_priv(
     }
     fi = fi + 1
   }
+  let can_pir = include_borrow && match tc_opt {
+    Some(tc) => !tc.from_stub
+    None => false
+  }
   if export_keys.length() == 0 {
-    return Map([])
+    return (Map([]), can_pir)
   }
-  let syms = SigPkgFeffSyms::{
-    type_syms: type_syms,
-    enums: enums,
-    val_syms: val_syms,
-    tl_consts: if tl_consts.length() > 0 { Some(tl_consts) } else { None },
-    nonprim_consts: if nonprim_consts.length() > 0 { Some(nonprim_consts) } else { None },
-    reexports_opt: if reexports.length() > 0 { Some(reexports) } else { None },
-    import_aliases_opt: if import_aliases.length() > 0 { Some(import_aliases) } else { None },
-    variant_to_enum: variant_to_enum,
-    reexports: reexports,
-    import_aliases: import_aliases,
-    local_fns: local_fns,
-    borrow_shadow: borrow_shadow,
-  }
-  let acc = sig_feff_acc_new()
-  let raw_cache : Map[String, SigFnEffect] = Map([])
-  let resolved_borrow : Map[String, SigFnEffect] = Map([])
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
-  let vis : Array[String] = []
-  let st : Array[Int] = [0]
+  let mut qbe_opt : Option[(QbeGen, LG)] = None
   let mut ei = 0
   while ei < export_keys.length() {
     let fkey = export_keys[ei]
@@ -11676,11 +11549,28 @@ fn sig_resolve_xpkg_feff_with_priv(
             out.set(fkey, SigFnEffect::{ ..sig_feff_opaque(), clo_noescape_mask: clo_m })
           }
         } else {
-          st[0] = 0
-          let b = if borrow_shadow {
-            sig_feff_opaque()
+          let b = if can_pir {
+            match tc_opt {
+              Some(tc) =>
+                if tc_pir_checked_fn_contains(tc, fd.span) && fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES {
+                  let (g, lg) = match qbe_opt {
+                    Some(pair) => pair
+                    None => {
+                      let g0 = qbe_new(tc, false, false)
+                      let lg0 = pir_lg_new(tc, false)
+                      qbe_opt = Some((g0, lg0))
+                      (g0, lg0)
+                    }
+                  }
+                  let auth_key = "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + fkey } else { fkey })
+                  sig_feff_from_borrow_oi_heap(borrow_oi_rel(g, lg, auth_key))
+                } else {
+                  sig_feff_opaque()
+                }
+              None => sig_feff_opaque()
+            }
           } else {
-            sig_xpkg_resolve_borrow(acc, fn_decls, raw_cache, syms, resolved_borrow, fkey, vis, st)
+            sig_feff_opaque()
           }
           let (agg_m, clo_m) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], bt_shadow)
           if !b.writes_any || agg_m != 0L || clo_m != 0L {
@@ -11695,27 +11585,49 @@ fn sig_resolve_xpkg_feff_with_priv(
     }
     ei = ei + 1
   }
-  out
+  (out, can_pir)
 }
 
 ///|
-fn sig_resolve_xpkg_feff_from_pkg(checked_pkg : Package) -> Map[String, SigFnEffect] {
-  if checked_pkg.files.length() > 0 && checked_pkg.files[0].path.ends_with(".pionstub") {
-    return parse_feff_lines(checked_pkg.files[0].stub_feff_lines)
+fn sig_resolve_xpkg_feff_from_tc(
+  checked_pkg : Package,
+  tc : TypeChecker,
+  include_borrow : Bool,
+) -> (Map[String, SigFnEffect], Bool) {
+  if checked_pkg.files.length() == 1 && checked_pkg.files[0].path.ends_with(".pionstub") {
+    return parse_xpkg_stub_feff_lines(checked_pkg.files[0].stub_feff_lines)
   }
   let pkg = source_view_pkg(checked_pkg)
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, _) = stub_collect_reachable_priv_deps(pkg, Some(syms))
-  sig_resolve_xpkg_feff_with_priv(pkg, keep_priv_fns)
+  sig_resolve_xpkg_feff_with_priv(pkg, Some(tc), keep_priv_fns, include_borrow)
 }
 
 ///|
+/// Ensures noescape masks (`agg_noescape_mask` / `clo_noescape_mask`) are ready
+/// on `ctc` without triggering PIR lowering for packages never queried for
+/// cross-package borrow safety.
 pub fn sig_ensure_xpkg_feff(ctc : TypeChecker) -> Unit {
   if ctc.xpkg_fn_effects_ready { return }
   ctc.xpkg_fn_effects_ready = true
   if ctc.from_stub || ctc.xpkg_src_files.length() == 0 { return }
   let pkg = Package::{ name: ctc.pkg_name, files: ctc.xpkg_src_files }
-  ctc.xpkg_fn_effects = sig_resolve_xpkg_feff_from_pkg(pkg)
+  let (feff_map, _) = sig_resolve_xpkg_feff_from_tc(pkg, ctc, false)
+  ctc.xpkg_fn_effects = feff_map
+}
+
+///|
+/// Ensures PIR-derived cross-package borrow summaries (plus noescape masks) are
+/// ready on `ctc`, lowering only on demand when a cross-package borrow query runs.
+pub fn sig_ensure_xpkg_borrow_feff(ctc : TypeChecker) -> Unit {
+  if ctc.xpkg_borrow_effects_ready { return }
+  ctc.xpkg_borrow_effects_ready = true
+  ctc.xpkg_fn_effects_ready = true
+  if ctc.from_stub || ctc.xpkg_src_files.length() == 0 { return }
+  let pkg = Package::{ name: ctc.pkg_name, files: ctc.xpkg_src_files }
+  let (feff_map, trusted) = sig_resolve_xpkg_feff_from_tc(pkg, ctc, true)
+  ctc.xpkg_fn_effects = feff_map
+  ctc.xpkg_feff_pir_trusted = trusted
   ctc.xpkg_src_files = []
 }
 
@@ -11738,11 +11650,14 @@ pub fn sig_feff_xpkg_borrow_safe(
   req_kind : Int,
   mut_field : String,
 ) -> Bool {
-  sig_ensure_xpkg_feff(ctc)
+  sig_ensure_xpkg_borrow_feff(ctc)
+  if !ctc.xpkg_feff_pir_trusted {
+    return false
+  }
   match ctc.xpkg_fn_effects.get(item) {
     None => false
     Some(eff) => {
-      if eff.callees.length() > 0 || eff.writes_any || eff.has_custom_eq_risk {
+      if eff.callees.length() > 0 || eff.writes_any || eff.has_custom_eq_risk || eff.has_arg_call {
         return false
       }
       let need_no_arr = (req_kind & 16) == 0
@@ -14795,11 +14710,13 @@ fn emit_pion_stub_checked_impl(
   }
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
-  let feff_map = sig_resolve_xpkg_feff_with_priv(pkg, keep_priv_fns)
+  let (feff_map, feff_pir_trusted) = sig_resolve_xpkg_feff_with_priv(pkg, tc_opt, keep_priv_fns, true)
   match tc_opt {
     Some(tc) if !tc.from_stub => {
       tc.xpkg_fn_effects = feff_map
       tc.xpkg_fn_effects_ready = true
+      tc.xpkg_borrow_effects_ready = true
+      tc.xpkg_feff_pir_trusted = feff_pir_trusted
       tc.xpkg_src_files = []
     }
     _ => ()
@@ -14808,6 +14725,11 @@ fn emit_pion_stub_checked_impl(
   sb.write_string(handle_mark_line(pkg_handle_mask(pkg)))
   let feff_keys = feff_map.keys()
   sig_sort_strs_fast(feff_keys)
+  if feff_pir_trusted && feff_keys.length() > 0 {
+    sb.write_string(FEFF_MARK)
+    sb.write_string(FEFF_XPKG_PIR_MARK)
+    sb.write_string("\n")
+  }
   let mut fki = 0
   while fki < feff_keys.length() {
     let fk = feff_keys[fki]

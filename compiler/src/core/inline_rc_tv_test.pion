@@ -1,0 +1,917 @@
+///|
+/// `(header, body)` of the single function in `ssa`.
+fn irctv_split(ssa : String) -> (String, String) {
+  let lines = irc_split_lines(ssa)
+  let body = StringBuilder::new()
+  let mut i = 1
+  while i < lines.length() && irc_trim(lines[i]) != "}" {
+    body.write_string(lines[i])
+    body.write_string("\n")
+    i = i + 1
+  }
+  (lines[0], body.to_string())
+}
+
+///|
+fn irctv_code(ssa : String) -> (String, Array[String]) {
+  let (hdr, body) = irctv_split(ssa)
+  let (_, _, code) = irc_split_body_spans_and_code(body, 0, body.length(), body.contains("#"))
+  (hdr, code)
+}
+
+///|
+/// Real masks of the production producers on unmodified `code`.
+fn irctv_same_mask(hdr : String, code : Array[String], mask : Int) -> Array[Bool] {
+  irc_cancel_same_block_rc_dels(code, mask, irc_collect_safe_load_info_code(hdr, code), irc_build_cfg_code(code))
+}
+
+///|
+fn irctv_x_mask(hdr : String, code : Array[String], mask : Int) -> Array[Bool] {
+  irc_cancel_xblock_rc_dels(code, mask, irc_collect_safe_load_info_code(hdr, code), irc_build_cfg_code(code))
+}
+
+///|
+/// Mask deleting exactly the lines of `code` equal to one of `lines`.
+fn irctv_mask_of(code : Array[String], lines : Array[String]) -> Array[Bool] {
+  let m = Array::make(code.length(), false)
+  let mut i = 0
+  while i < code.length() {
+    if str_arr_contains(lines, code[i]) {
+      m[i] = true
+    }
+    i = i + 1
+  }
+  m
+}
+
+///|
+/// Copy of `m` with every deleted line equal to `line` kept instead.
+fn irctv_undelete(code : Array[String], m : Array[Bool], line : String) -> Array[Bool] {
+  let out = m.copy()
+  let mut i = 0
+  while i < code.length() {
+    if out[i] && code[i] == line {
+      out[i] = false
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Copy of `m` with only the last deleted line equal to `line` kept.
+fn irctv_undelete_last(code : Array[String], m : Array[Bool], line : String) -> Array[Bool] {
+  let out = m.copy()
+  let mut i = code.length() - 1
+  while i >= 0 {
+    if out[i] && code[i] == line {
+      out[i] = false
+      return out
+    }
+    i = i - 1
+  }
+  out
+}
+
+///|
+fn irctv_index(code : Array[String], line : String) -> Int {
+  let mut i = 0
+  while i < code.length() {
+    if code[i] == line {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn irctv_budget_ssa(k : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("export function l $f() {\n@start\n")
+  let mut i = 0
+  while i < k {
+    sb.write_string("    call $pion_rc_inc(l %a" + i.to_string() + ")\n")
+    i = i + 1
+  }
+  i = 0
+  while i < k {
+    sb.write_string("    call $pion_rc_dec(l %a" + i.to_string() + ")\n")
+    i = i + 1
+  }
+  sb.write_string("    ret 0\n}\n")
+  sb.to_string()
+}
+
+///|
+fn irctv_expect(r : Int, reason : String) -> Unit {
+  let got = irc_tv_reason_name(r)
+  assert_true(got == reason, "want " + reason + " got " + got + " @" + irc_tv_fail_line(r).to_string())
+}
+
+///|
+/// Pair check with the facts the production phase would hold for `code`.
+fn irctv_pair(hdr : String, code : Array[String], m : Array[Bool], dm : Int) -> Int {
+  irc_tv_check_pair_dels(code, m, dm, irc_collect_safe_load_info_code(hdr, code), irc_build_cfg_code(code))
+}
+
+///|
+/// Run the production cleanup entry with translation-validation metrics.
+fn irctv_run(ssa : String, dm : Int) -> (String, Array[Int64]) {
+  let m : Array[Int64] = Array::make(irc_tv_metrics_len, (0).to_int64())
+  let out = irc_process_ssa_metrics(ssa, false, dm, m)
+  (out, m)
+}
+
+///|
+fn irctv_stats(m : Array[Int64]) -> String {
+  let sb = StringBuilder::new()
+  let mut k = 2
+  while k < m.length() {
+    sb.write_string(m[k].to_string())
+    sb.write_string(if k == 13 { " | " } else { " " })
+    k = k + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// The production cleanup of `ssa` under `dm` rejects nothing and phase
+/// `phase` (`0` same-block, `1` cross-block, `2` static) deletes `n` lines.
+fn irctv_accepts(ssa : String, dm : Int, phase : Int, n : Int) -> Unit {
+  let (_, m) = irctv_run(ssa, dm)
+  let msg = irctv_stats(m)
+  assert_true(m[3] + m[7] + m[11] == (0).to_int64(), msg)
+  assert_true(m[4 + 4 * phase] == n.to_int64(), msg)
+}
+
+///|
+test "irc_tv_same_block_real_mask_and_single_reversals" {
+  let ssa =
+  #|export function l $f(l %x) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %a =l add %x, 8
+  #|    %v =l loadl %a
+  #|    call $pion_rc_dec(l %x)
+  #|    ret %v
+  #|}
+  irctv_accepts(ssa, 0, 0, 2)
+  let (hdr, code) = irctv_code(ssa)
+  let m = irctv_same_mask(hdr, code, 0)
+  assert_true(irc_tv_mask_count(m) == 2, "mask=" + irc_tv_mask_count(m).to_string())
+  irctv_expect(irctv_pair(hdr, code, m, 0), "")
+  // Withdraw one side of the single match: the kept decrement runs while the
+  // deleted increment is still owed, or a payment comes before anything is owed.
+  irctv_expect(irctv_pair(hdr, code, irctv_undelete(code, m, "call $pion_rc_dec(l %x)"), 0), "TV_UNPROVEN_RELEASE")
+  irctv_expect(irctv_pair(hdr, code, irctv_undelete(code, m, "call $pion_rc_inc(l %x)"), 0), "TV_DEC_BEFORE_INC")
+  // A deleted non-RC line is never accepted.
+  irctv_expect(irctv_pair(hdr, code, irctv_mask_of(code, ["%a =l add %x, 8"]), 0), "TV_DEL_NON_RC")
+}
+
+///|
+test "irc_tv_rejects_barriers_inside_the_window" {
+  let pair = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"]
+  let cases : Array[(String, String)] = [
+    ("    call $use(l %x)", "TV_UNPROVEN_EFFECT"),
+    ("    %r =l call $use(l %x)", "TV_UNPROVEN_OP"),
+    ("    call $pion_rc_dec(l %y)", "TV_UNPROVEN_RELEASE"),
+    ("    call $pion_rc_release(l %y)", "TV_UNPROVEN_RELEASE"),
+    ("    storel 1, %y", "TV_UNPROVEN_WRITE"),
+    ("    %x =l copy %y", "TV_REDEF"),
+    ("    %h =l loadl %y", "TV_UNPROVEN_OP"),
+    ("    %k =w loadw %hdr", "TV_UNPROVEN_OP"),
+  ]
+  for c in cases {
+    let (mid, want) = c
+    let ssa = "export function l $f(l %x, l %y) {\n@start\n    %hdr =l sub %x, 8\n    call $pion_rc_inc(l %x)\n" +
+    mid + "\n    call $pion_rc_dec(l %x)\n    ret 0\n}\n"
+    let (hdr, code) = irctv_code(ssa)
+    // The production cleanup keeps the pair; a mask forcing it must fail.
+    assert_eq(irc_tv_mask_count(irctv_same_mask(hdr, code, 0)), 0)
+    irctv_expect(irctv_pair(hdr, code, irctv_mask_of(code, pair), 0), want)
+  }
+}
+
+///|
+test "irc_tv_branch_exit_join_and_back_edge" {
+  let branch =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|@b
+  #|    ret 1
+  #|}
+  let (h1, c1) = irctv_code(branch)
+  let pair = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"]
+  irctv_expect(irctv_pair(h1, c1, irctv_mask_of(c1, pair), 0), "TV_OPEN_AT_EXIT")
+  let join =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    call $pion_rc_inc(l %x)
+  #|    jmp @m
+  #|@b
+  #|    jmp @m
+  #|@m
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let (h2, c2) = irctv_code(join)
+  irctv_expect(irctv_pair(h2, c2, irctv_mask_of(c2, pair), 0), "TV_JOIN_MISMATCH")
+  let back =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    jmp @loop
+  #|@loop
+  #|    %d =w copy %c
+  #|    jnz %d, @loop, @done
+  #|@done
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let (h3, c3) = irctv_code(back)
+  irctv_expect(irctv_pair(h3, c3, irctv_mask_of(c3, pair), 0), "TV_OPEN_AT_LOOP")
+  // A debt carried round a loop body back edge.
+  let body_back =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    jmp @loop
+  #|@loop
+  #|    call $pion_rc_inc(l %x)
+  #|    jnz %c, @loop, @done
+  #|@done
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let (h4, c4) = irctv_code(body_back)
+  irctv_expect(irctv_pair(h4, c4, irctv_mask_of(c4, pair), 0), "TV_OPEN_AT_LOOP")
+}
+
+///|
+test "irc_tv_xblock_real_masks_copy_and_slot_aliases" {
+  let plain =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    %v =l add %x, 8
+  #|    call $pion_rc_dec(l %x)
+  #|    ret %v
+  #|@b
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let copy_alias =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %y =l copy %x
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    call $pion_rc_dec(l %y)
+  #|    ret 0
+  #|@b
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 1
+  #|}
+  let slot_alias =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    %s =l alloc8 8
+  #|    call $pion_rc_inc(l %x)
+  #|    storel %x, %s
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    %y =l loadl %s
+  #|    call $pion_rc_dec(l %y)
+  #|    ret 0
+  #|@b
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 1
+  #|}
+  for ssa in [plain, copy_alias, slot_alias] {
+    irctv_accepts(ssa, 0, 1, 3)
+    let (hdr, code) = irctv_code(ssa)
+    let m = irctv_x_mask(hdr, code, 0)
+    assert_true(irc_tv_mask_count(m) == 3, "mask=" + irc_tv_mask_count(m).to_string())
+    // Withdrawing the payment of the `@b` path keeps a release inside its debt.
+    irctv_expect(irctv_pair(hdr, code, irctv_undelete_last(code, m, "call $pion_rc_dec(l %x)"), 0), "TV_UNPROVEN_RELEASE")
+    // Withdrawing the increment leaves the `@b` payment with nothing owed.
+    irctv_expect(irctv_pair(hdr, code, irctv_undelete(code, m, "call $pion_rc_inc(l %x)"), 0), "TV_DEC_BEFORE_INC")
+  }
+  let three = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %y)", "call $pion_rc_dec(l %x)"]
+  // A non-unique copy is no alias evidence.
+  let multi_copy =
+  #|export function l $f(l %x, l %z, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %y =l copy %x
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    call $pion_rc_dec(l %y)
+  #|    ret 0
+  #|@b
+  #|    %y =l copy %z
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 1
+  #|}
+  let (h1, c1) = irctv_code(multi_copy)
+  assert_eq(irc_tv_mask_count(irctv_x_mask(h1, c1, 0)), 0)
+  irctv_expect(irctv_pair(h1, c1, irctv_mask_of(c1, three), 0), "TV_DEC_BEFORE_INC")
+  // A slot written twice proves nothing about what a load returns.
+  let multi_store =
+  #|export function l $f(l %x, l %z, w %c) {
+  #|@start
+  #|    %s =l alloc8 8
+  #|    storel %z, %s
+  #|    call $pion_rc_inc(l %x)
+  #|    storel %x, %s
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    %y =l loadl %s
+  #|    call $pion_rc_dec(l %y)
+  #|    ret 0
+  #|@b
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 1
+  #|}
+  let (h2, c2) = irctv_code(multi_store)
+  assert_eq(irc_tv_mask_count(irctv_x_mask(h2, c2, 0)), 0)
+  irctv_expect(irctv_pair(h2, c2, irctv_mask_of(c2, three), 0), "TV_DEC_BEFORE_INC")
+  // An escaping slot is not private: the store is an unproven write.
+  let escaped = slot_alias.replace("    jnz %c, @a, @b", "    call $keep(l %s)\n    jnz %c, @a, @b")
+  let (h3, c3) = irctv_code(escaped)
+  irctv_expect(irctv_pair(h3, c3, irctv_mask_of(c3, three), 0), "TV_UNPROVEN_WRITE")
+}
+
+///|
+test "irc_tv_trap_branch_and_division_native_vs_wasm" {
+  let trap =
+  #|export function l $f(l %x, l %i, l %n) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %c =w csltl %i, 0
+  #|    jnz %c, @oob, @ok
+  #|@oob
+  #|    call $pion_panic_oob(l %i, l %n)
+  #|    hlt
+  #|@ok
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let div =
+  #|export function l $f(l %x, l %a, l %b) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %q =l div %a, %b
+  #|    call $pion_rc_dec(l %x)
+  #|    ret %q
+  #|}
+  let wants = ["TV_OPEN_AT_TRAP", "TV_UNPROVEN_OP"]
+  let mut k = 0
+  for ssa in [trap, div] {
+    irctv_accepts(ssa, 0, 0, 2)
+    // Wasm32 cleanup (bit 8) keeps the pair; the native mask fails under it.
+    irctv_accepts(ssa, 8, 0, 0)
+    irctv_accepts(ssa, 8, 1, 0)
+    let (hdr, code) = irctv_code(ssa)
+    let m = irctv_same_mask(hdr, code, 0)
+    irctv_expect(irctv_pair(hdr, code, m, 0), "")
+    irctv_expect(irctv_pair(hdr, code, m, 8), wants[k])
+    k = k + 1
+  }
+  // A block ending in `hlt` without the SPEC trap shape is an exit.
+  let bare_hlt = trap.replace("    call $pion_panic_oob(l %i, l %n)\n", "    call $log(l %i)\n")
+  let (hb, cb) = irctv_code(bare_hlt)
+  let pair = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"]
+  irctv_expect(irctv_pair(hb, cb, irctv_mask_of(cb, pair), 0), "TV_UNPROVEN_EFFECT")
+}
+
+///|
+test "irc_tv_static_null_and_immortal_against_slow_path" {
+  let ssa =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    %lit =l add $pion_str_0_hdr, 24
+  #|    call $pion_rc_inc(l %lit)
+  #|    call $pion_rc_dec(l 0)
+  #|    jnz %c, @a, @b
+  #|@a
+  #|    jmp @m
+  #|@b
+  #|    jmp @m
+  #|@m
+  #|    %p =l phi @a %lit, @b 0
+  #|    %q =l phi @a %lit, @b %x
+  #|    call $pion_rc_dec(l %p)
+  #|    call $pion_rc_dec(l %q)
+  #|    ret %lit
+  #|}
+  irctv_accepts(ssa, 0, 2, 3)
+  let (hdr, code) = irctv_code(ssa)
+  let zero = irctv_index(code, "call $pion_rc_dec(l 0)")
+  let p = irctv_index(code, "call $pion_rc_dec(l %p)")
+  let q = irctv_index(code, "call $pion_rc_dec(l %q)")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [zero, p]), "")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [zero, q]), "TV_UNPROVEN_IMMORTAL")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [irctv_index(code, "%lit =l add $pion_str_0_hdr, 24")]), "TV_DEL_NON_RC")
+}
+
+///|
+test "irc_tv_budget_is_a_failure" {
+  let ok_pairs : Array[String] = []
+  let mut i = 0
+  while i <= irc_tv_budget {
+    ok_pairs.push("call $pion_rc_inc(l %a" + i.to_string() + ")")
+    ok_pairs.push("call $pion_rc_dec(l %a" + i.to_string() + ")")
+    i = i + 1
+  }
+  let (h1, c1) = irctv_code(irctv_budget_ssa(irc_tv_budget))
+  irctv_expect(irctv_pair(h1, c1, irctv_mask_of(c1, ok_pairs), 0), "")
+  let (h2, c2) = irctv_code(irctv_budget_ssa(irc_tv_budget + 1))
+  irctv_expect(irctv_pair(h2, c2, irctv_mask_of(c2, ok_pairs), 0), "TV_BUDGET")
+}
+
+///|
+/// Verbatim pre-cleanup functions of the compiler's own native SSA (raw
+/// `pionc build --emit-ssa compiler/src/core compiler/src/cli` before the RC
+/// cleanup), one per phase: their real masks pass, a single withdrawn match fails.
+test "irc_tv_real_compiler_functions_and_reversals" {
+  let same_ssa =
+  #|function l $pion_fn_mg_resolve_pkg_alias(l %p0, l %p1) {
+  #|@start
+  #| %t0 =l call $pion_fn_resolve_alias_pkg(l %p0, l %p1)
+  #| %t1 =w cnel %t0, 0
+  #| jnz %t1, @pir_pat_ok_1, @pir_marm_0
+  #|@pir_pat_ok_1
+  #| call $pion_rc_inc(l %t0)
+  #| call $pion_rc_dec(l %t0)
+  #| ret %t0
+  #|@pir_marm_0
+  #| %t2 =w ceql %t0, 0
+  #| jnz %t2, @pir_pat_ok_3, @pir_munreach_2
+  #|@pir_pat_ok_3
+  #| %t3 =l call $pion_fn_lookup_imported_pkg_transitive(l %p0, l %p1)
+  #| %t4 =w cnel %t3, 0
+  #| jnz %t4, @pir_pat_ok_5, @pir_marm_4
+  #|@pir_pat_ok_5
+  #| call $pion_rc_inc(l %t3)
+  #| call $pion_rc_dec(l %t3)
+  #| call $pion_rc_dec(l %t0)
+  #| ret %t3
+  #|@pir_marm_4
+  #| %t5 =w ceql %t3, 0
+  #| jnz %t5, @pir_pat_ok_7, @pir_munreach_6
+  #|@pir_pat_ok_7
+  #| %t6 =l call $pion_fn_resolve_decl_pkg(l %p0, l %p1)
+  #| call $pion_rc_dec(l %t3)
+  #| call $pion_rc_dec(l %t0)
+  #| ret %t6
+  #|@pir_munreach_6
+  #| call $__pion_rtw2_nx_trap()
+  #| hlt
+  #|@pir_munreach_2
+  #| call $__pion_rtw2_nx_trap()
+  #| hlt
+  #|}
+  irctv_accepts(same_ssa, 0, 0, 4)
+  let (h1, c1) = irctv_code(same_ssa)
+  let m1 = irctv_same_mask(h1, c1, 0)
+  irctv_expect(irctv_pair(h1, c1, irctv_undelete(c1, m1, "call $pion_rc_inc(l %t3)"), 0), "TV_DEC_BEFORE_INC")
+  irctv_expect(irctv_pair(h1, c1, irctv_undelete(c1, m1, "call $pion_rc_dec(l %t0)"), 0), "TV_UNPROVEN_RELEASE")
+  // Loop body: the increment is paid on both arms before the back edge.
+  let x_ssa =
+  #|function l $pion_fn_expr_is_unannotated_closure(l %p0) {
+  #|@start
+  #| %t0 =l alloc8 8
+  #| %t6 =l alloc4 4
+  #| storel %p0, %t0
+  #| jmp @wh_b_0
+  #|@wh_b_0
+  #| %t1 =l loadl %t0
+  #| %t3 =l loadl %t1
+  #| %t2 =w ceql %t3, 26
+  #| jnz %t2, @pir_pat_ok_4, @pir_marm_3
+  #|@pir_pat_ok_4
+  #| %t4 =l add %t1, 8
+  #| %t5 =l loadl %t4
+  #| storew 0, %t6
+  #| %t7 =l loadl %t5
+  #| %t8 =l add %t5, 24
+  #| %t9 =l loadl %t8
+  #| %t10 =w copy %t7
+  #| %t11 =w loadsw %t6
+  #| %t12 =w csltw %t11, %t10
+  #| %t13 =l extuw %t12
+  #| %t14 =w copy %t13
+  #| jnz %t14, @wh_fast_6, @wh_e_8
+  #|@wh_fast_6
+  #| %t15 =w loadsw %t6
+  #| %t16 =l extsw %t15
+  #| %t18 =l shl %t16, 3
+  #| %t17 =l add %t9, %t18
+  #| %t19 =l loadl %t17
+  #| %t20 =l add %t19, 24
+  #| %t21 =l loadl %t20
+  #| call $pion_rc_inc(l %t21)
+  #| %t23 =l loadl %t21
+  #| %t22 =w ceql %t23, 4
+  #| jnz %t22, @pir_pat_ok_11, @pir_marm_10
+  #|@pir_pat_ok_11
+  #| call $pion_rc_dec(l %t21)
+  #| ret 1
+  #|@pir_marm_10
+  #| jmp @pir_mend_9
+  #|@pir_mend_9
+  #| %t24 =w loadsw %t6
+  #| %t25 =w add %t24, 1
+  #| storew %t25, %t6
+  #| call $pion_rc_dec(l %t21)
+  #| jmp @wh_fc_7
+  #|@wh_fc_7
+  #| %t26 =w copy %t7
+  #| %t27 =w loadsw %t6
+  #| %t28 =w csltw %t27, %t26
+  #| %t29 =l extuw %t28
+  #| %t30 =w copy %t29
+  #| jnz %t30, @wh_fast_6, @wh_e_8
+  #|@wh_e_8
+  #| ret 0
+  #|@pir_marm_3
+  #| %t32 =l loadl %t1
+  #| %t31 =w ceql %t32, 33
+  #| jnz %t31, @pir_pat_ok_13, @pir_marm_12
+  #|@pir_pat_ok_13
+  #| %t33 =l add %t1, 24
+  #| %t34 =l loadl %t33
+  #| storel %t34, %t0
+  #| jmp @wh_b_0
+  #|@pir_marm_12
+  #| ret 0
+  #|@pir_lbrk_1
+  #| ret 0
+  #|}
+  irctv_accepts(x_ssa, 0, 1, 3)
+  irctv_accepts(x_ssa, 8, 1, 3)
+  let (h2, c2) = irctv_code(x_ssa)
+  let m2 = irctv_x_mask(h2, c2, 0)
+  irctv_expect(irctv_pair(h2, c2, irctv_undelete_last(c2, m2, "call $pion_rc_dec(l %t21)"), 0), "TV_UNPROVEN_RELEASE")
+  irctv_expect(irctv_pair(h2, c2, irctv_undelete(c2, m2, "call $pion_rc_inc(l %t21)"), 0), "TV_DEC_BEFORE_INC")
+  let s_ssa =
+  #|export function l $pion_fn_cas_compute_unit_key(l %p0, w %p1, l %p2, l %p3, l %p4, l %p5, l %p6, l %p7) {
+  #|@start
+  #| %t0 =l loadl %p7
+  #| %t1 =w copy %t0
+  #| %t2 =w csgtw %t1, 0
+  #| %t3 =l extuw %t2
+  #| %t4 =w copy %t3
+  #| jnz %t4, @pir_then_0, @pir_else_1
+  #|@pir_then_0
+  #| call $pion_rc_inc(l %p7)
+  #| jmp @pir_endif_2
+  #|@pir_else_1
+  #| %t5 =l add $pion_str_3342128138_hdr, 24
+  #| jmp @pir_endif_2
+  #|@pir_endif_2
+  #| %t6 =l phi @pir_then_0 %p7, @pir_else_1 %t5
+  #| %t7 =l call $pion_strbuf_new(l 32)
+  #| %t8 =l add $pion_str_3157183060_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t8)
+  #| %t9 =l add $pion_str_185275344_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t9)
+  #| call $pion_strbuf_push_str(l %t7, l %t6)
+  #| %t10 =l add $pion_str_3647894622_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t10)
+  #| call $pion_strbuf_push_str(l %t7, l %p0)
+  #| %t11 =l add $pion_str_2803686855_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t11)
+  #| %t12 =l extsw %p1
+  #| call $pion_strbuf_push_int(l %t7, l %t12)
+  #| %t13 =l add $pion_str_2387038672_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t13)
+  #| call $pion_strbuf_push_str(l %t7, l %p2)
+  #| %t14 =l add $pion_str_2141949207_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t14)
+  #| call $pion_strbuf_push_str(l %t7, l %p4)
+  #| %t15 =l add $pion_str_1003497735_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t15)
+  #| call $pion_strbuf_push_str(l %t7, l %p5)
+  #| %t16 =l add $pion_str_566625222_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t16)
+  #| %t17 =w copy %p6
+  #| jnz %t17, @pir_ite_t_3, @pir_ite_e_4
+  #|@pir_ite_t_3
+  #| %t18 =l add $pion_str_2234970984_hdr, 24
+  #| jmp @pir_ite_end_5
+  #|@pir_ite_e_4
+  #| %t19 =l add $pion_str_1937460700_hdr, 24
+  #| jmp @pir_ite_end_5
+  #|@pir_ite_end_5
+  #| %t20 =l phi @pir_ite_t_3 %t18, @pir_ite_e_4 %t19
+  #| call $pion_strbuf_push_str(l %t7, l %t20)
+  #| call $pion_rc_dec(l %t20)
+  #| %t21 =l add $pion_str_3561490746_hdr, 24
+  #| call $pion_strbuf_push_str(l %t7, l %t21)
+  #| call $pion_strbuf_push_str(l %t7, l %p3)
+  #| call $pion_strbuf_push_byte(l %t7, w 10)
+  #| %t22 =l call $pion_strbuf_to_str(l %t7)
+  #| %t23 =l call $pion_fn_cas_sha256_hex(l %t22)
+  #| call $pion_rc_dec(l %t22)
+  #| %t24 =l call $pion_fn_cas_tag_key(l %p7, l %t23)
+  #| call $pion_rc_dec(l %t23)
+  #| call $pion_rc_dec(l %t7)
+  #| call $pion_rc_dec(l %t6)
+  #| ret %t24
+  #|}
+  irctv_accepts(s_ssa, 0, 2, 1)
+  let (h3, c3) = irctv_code(s_ssa)
+  let lit = irctv_index(c3, "call $pion_rc_dec(l %t20)")
+  let mixed = irctv_index(c3, "call $pion_rc_dec(l %t6)")
+  irctv_expect(irc_tv_check_static_dels(h3, c3, [lit]), "")
+  irctv_expect(irc_tv_check_static_dels(h3, c3, [lit, mixed]), "TV_UNPROVEN_IMMORTAL")
+}
+
+///|
+test "irc_tv_real_production_functions_self_check" {
+  let src =
+  #|pub struct Node { name : String, mut kids : Array[Node], tag : Option[String] }
+  #|pub enum Shape { Dot, Line(String, Int), Group(Array[String]) }
+  #|fn weight(n : Node) -> Int {
+  #|  let mut acc = n.name.length()
+  #|  for k in n.kids {
+  #|    acc = acc + weight(k)
+  #|  }
+  #|  match n.tag {
+  #|    Some(t) => acc + t.length()
+  #|    None => acc
+  #|  }
+  #|}
+  #|pub fn describe(s : Shape) -> String {
+  #|  match s {
+  #|    Dot => "dot"
+  #|    Line(label, w) => if w > 3 { label + "!" } else { label }
+  #|    Group(xs) => {
+  #|      let sb = StringBuilder::new()
+  #|      for x in xs {
+  #|        sb.write_string(x)
+  #|        sb.write_string(",")
+  #|      }
+  #|      sb.to_string()
+  #|    }
+  #|  }
+  #|}
+  #|pub fn pick(xs : Array[String], i : Int, j : Int) -> Int {
+  #|  let a = xs[i]
+  #|  let b = xs[j]
+  #|  if a == b { a.length() } else { a.length() + b.length() / (j + 1) }
+  #|}
+  #|pub fn grow(n : Node, extra : String) -> Int {
+  #|  let first = n.name
+  #|  n.kids.push(Node::{ name: extra, kids: [], tag: Some(first) })
+  #|  weight(n) + first.length()
+  #|}
+  #|pub fn main_like(xs : Array[String]) -> Int {
+  #|  let root = Node::{ name: "root", kids: [], tag: None }
+  #|  let mut total = 0
+  #|  let mut i = 0
+  #|  while i < xs.length() {
+  #|    total = total + grow(root, xs[i]) + pick(xs, i, 0)
+  #|    total = total + describe(Line(xs[i], i)).length()
+  #|    i = i + 1
+  #|  }
+  #|  total + describe(Group(xs)).length() + describe(Dot).length()
+  #|}
+  let cr = check_source_files_full("irc_tv_real", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for release in [false, true] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, "amd64_sysv").ssa
+    for dm in [0, 8] {
+      let (out, m) = irctv_run(ssa, dm)
+      assert_true(m[3] + m[7] + m[11] == (0).to_int64(), irctv_stats(m))
+      // Nothing rejected: byte-identical to the cleanup without validation metrics.
+      assert_eq(out, cleanup_native_rc_ssa_opts(ssa, dm))
+    }
+    let im : Array[Int64] = Array::make(irc_tv_metrics_len, (0).to_int64())
+    let _ = inline_pion_native_rc_ssa_opts_metrics(ssa, 0, im)
+    assert_true(im[3] + im[7] + im[11] == (0).to_int64(), irctv_stats(im))
+  }
+}
+
+///|
+/// Abstract masks over code the walk does not cover: every such deletion fails.
+test "irc_tv_abstract_masks_uncovered_and_malformed" {
+  let pair = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"]
+  let trap =
+  #|export function l $f(l %x, l %i, l %n) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %c =w csltl %i, 0
+  #|    jnz %c, @oob, @ok
+  #|@oob
+  #|    call $pion_panic_oob(l %i, l %n)
+  #|    hlt
+  #|@ok
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let (hdr, code) = irctv_code(trap)
+  let real = irctv_same_mask(hdr, code, 0)
+  irctv_expect(irctv_pair(hdr, code, real, 0), "")
+  // Inside the trap block.
+  let in_trap = real.copy()
+  in_trap[irctv_index(code, "call $pion_panic_oob(l %i, l %n)")] = true
+  irctv_expect(irctv_pair(hdr, code, in_trap, 0), "TV_UNCOVERED_DEL")
+  // On a terminator, and on a label.
+  let on_term = real.copy()
+  on_term[irctv_index(code, "jnz %c, @oob, @ok")] = true
+  irctv_expect(irctv_pair(hdr, code, on_term, 0), "TV_DEL_NON_RC")
+  let on_label = real.copy()
+  on_label[irctv_index(code, "@ok")] = true
+  irctv_expect(irctv_pair(hdr, code, on_label, 0), "TV_DEL_NON_RC")
+  // In a block nothing reaches, even when it balances: the production entry
+  // rejects the phase and keeps the lines.
+  let dead =
+  #|export function l $f(l %x) {
+  #|@start
+  #|    ret 0
+  #|@dead
+  #|    call $pion_rc_inc(l %x)
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 1
+  #|}
+  let (hx, cx) = irctv_code(dead)
+  irctv_expect(irctv_pair(hx, cx, irctv_mask_of(cx, pair), 0), "TV_UNCOVERED_DEL")
+  let loop_body = dead.replace("ret 1", "jmp @dead")
+  let (hu, cu) = irctv_code(loop_body)
+  irctv_expect(irctv_pair(hu, cu, irctv_mask_of(cu, pair), 0), "TV_UNCOVERED_DEL")
+  let (hr, cr) = irctv_code(loop_body.replace("ret 0", "jmp @dead"))
+  irctv_expect(irctv_pair(hr, cr, irctv_mask_of(cr, pair), 0), "")
+  let (dead_out, dm) = irctv_run(dead, 0)
+  assert_true(dm[2] == (1).to_int64() && dm[3] == (1).to_int64() && dm[5] == (2).to_int64(), irctv_stats(dm))
+  assert_true(dm[14 + irc_tv_r_uncovered_del] == (1).to_int64(), irctv_stats(dm))
+  assert_true(dead_out.contains("$pion_rc_inc(l %x)") && dead_out.contains("$pion_rc_dec(l %x)"), dead_out)
+  // A mask of the wrong length.
+  irctv_expect(irctv_pair(hdr, code, [true], 0), "TV_MASK_LEN")
+  // A jump the CFG did not see as a terminator.
+  let mid_jump =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    call $pion_rc_dec(l %x)
+  #|    jmp @b
+  #|    %d =w copy %c
+  #|@b
+  #|    ret 0
+  #|}
+  let (hj, cj) = irctv_code(mid_jump)
+  irctv_expect(irctv_pair(hj, cj, irctv_mask_of(cj, pair), 0), "TV_UNPROVEN_EFFECT")
+  let (hm, cm) = irctv_code(mid_jump.replace("jmp @b", "ret"))
+  irctv_expect(irctv_pair(hm, cm, irctv_mask_of(cm, pair), 0), "TV_UNPROVEN_EFFECT")
+  // Static phase: indices must be in range and strictly increasing.
+  let k = irctv_index(code, "call $pion_rc_dec(l %x)")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [k, k]), "TV_MASK_LEN")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [0, 0]), "TV_MASK_LEN")
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [code.length()]), "TV_MASK_LEN")
+}
+
+///|
+/// Without a trusted CFG (a duplicated label) only straight-line pairs pass;
+/// an empty `IrcSafeInfo` (`disable_mask` bit 4) trusts no load.
+test "irc_tv_linear_fallback_and_no_extra_trust" {
+  let pair = ["call $pion_rc_inc(l %x)", "call $pion_rc_dec(l %x)"]
+  let dup =
+  #|export function l $f(l %x, w %c) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %d =w copy %c
+  #|    call $pion_rc_dec(l %x)
+  #|    jnz %c, @a, @a
+  #|@a
+  #|    call $pion_rc_inc(l %y)
+  #|    jmp @a2
+  #|@a
+  #|    ret 0
+  #|@a2
+  #|    call $pion_rc_dec(l %y)
+  #|    ret 1
+  #|}
+  let (hd, cd) = irctv_code(dup)
+  assert_true(irc_build_cfg_code(cd).disable_cfg, "duplicate label must disable the CFG")
+  irctv_expect(irctv_pair(hd, cd, irctv_mask_of(cd, pair), 0), "")
+  irctv_expect(
+    irctv_pair(hd, cd, irctv_mask_of(cd, ["call $pion_rc_inc(l %y)", "call $pion_rc_dec(l %y)"]), 0),
+    "TV_OPEN_AT_EDGE",
+  )
+  let (hr, cr) = irctv_code(dup.replace("%d =w copy %c", "ret"))
+  irctv_expect(irctv_pair(hr, cr, irctv_mask_of(cr, pair), 0), "TV_OPEN_AT_EDGE")
+  let load =
+  #|export function l $f(l %x) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %a =l add %x, 8
+  #|    %v =l loadl %a
+  #|    call $pion_rc_dec(l %x)
+  #|    ret %v
+  #|}
+  let (hl, cl) = irctv_code(load)
+  let m = irctv_same_mask(hl, cl, 0)
+  irctv_expect(irctv_pair(hl, cl, m, 0), "")
+  assert_true(irc_tv_mask_count(m) == 2, "nonempty load mask")
+  irctv_expect(irctv_pair(hl, cl, m, 4), "TV_UNPROVEN_OP")
+  let empty = IrcSafeInfo::{
+    def_count: Map::new(),
+    unique_seen: [],
+    valid_rc_objs: Map::new(),
+    safe_addrs: Map::new(),
+    dp_addr_of: Map::new(),
+  }
+  irctv_expect(irc_tv_check_pair_dels(cl, m, 4, empty, irc_build_cfg_code(cl)), "TV_UNPROVEN_OP")
+  // The production entry under bit 4 keeps the pair and rejects nothing.
+  irctv_accepts(load, 4, 0, 0)
+  // The Wasm32 entry keeps a pair across a trap branch.
+  let trap =
+  #|export function l $f(l %x, l %i, l %n) {
+  #|@start
+  #|    call $pion_rc_inc(l %x)
+  #|    %c =w csltl %i, 0
+  #|    jnz %c, @oob, @ok
+  #|@oob
+  #|    call $pion_panic_oob(l %i, l %n)
+  #|    hlt
+  #|@ok
+  #|    call $pion_rc_dec(l %x)
+  #|    ret 0
+  #|}
+  let (ht, ct) = irctv_code(trap.replace("@oob\n    call", "@oob\n    %v =l loadl %x\n    call"))
+  let tm = irctv_mask_of(ct, pair)
+  assert_true(irc_tv_mask_count(tm) == 2 && irc_collect_safe_load_info_code(ht, ct).safe_addrs.contains("%x"), "trap facts")
+  irctv_expect(irctv_pair(ht, ct, tm, 0), "")
+  irctv_expect(irctv_pair(ht, ct, tm, 4), "TV_UNPROVEN_OP")
+  let slot_trap = trap.replace("@start", "@start\n    %s =l alloc8 4")
+  let (hs, cs) = irctv_code(slot_trap.replace("@oob\n    call", "@oob\n    %v =l loadl %s\n    call"))
+  irctv_expect(irctv_pair(hs, cs, irctv_mask_of(cs, pair), 0), "TV_UNPROVEN_EFFECT")
+  assert_true(cleanup_wasm32_rc_ssa_opts(trap, 0).contains("$pion_rc_inc(l %x)"), "wasm keeps the pair")
+  assert_true(!cleanup_native_rc_ssa_opts(trap, 0).contains("$pion_rc_inc(l %x)"), "native cancels the pair")
+}
+
+///|
+test "irc_tv_private_slot_widths_and_disqualification" {
+  let hdr = "export function l $f(l %x) {"
+  let inc = "call $pion_rc_inc(l %x)"
+  let dec = "call $pion_rc_dec(l %x)"
+  let m = [false, false, true, false, true, false]
+  let small = "%s =l alloc8 4"
+  let big = "%s =l alloc8 8"
+  for op in ["storeb", "storeh", "storew", "stores", "storel", "stored"] {
+    let code = ["@start", big, inc, op + " 0, %s", dec, "ret"]
+    irctv_expect(irctv_pair(hdr, code, m, 0), "")
+    code[1] = small
+    let want = if op == "storel" || op == "stored" { "TV_UNPROVEN_WRITE" } else { "" }
+    irctv_expect(irctv_pair(hdr, code, m, 0), want)
+  }
+  for bad in ["storex 0, %s", "storel , %s", "storel 0, %s!"] {
+    let code = ["@start", big, inc, bad, dec, "ret"]
+    irctv_expect(irctv_pair(hdr, code, m, 0), "TV_UNPROVEN_WRITE")
+  }
+  let malformed = ["@start", "%s! =l alloc8 8", inc, "storel 0, %s!", dec, "ret"]
+  irctv_expect(irctv_pair(hdr, malformed, m, 0), "TV_UNPROVEN_WRITE")
+  let read = ["@start", small, inc, "%v =w loadw %s", dec, "ret"]
+  irctv_expect(irctv_pair(hdr, read, m, 0), "")
+  read[3] = "%v =l loadl %s"
+  irctv_expect(irctv_pair(hdr, read, m, 0), "TV_UNPROVEN_EFFECT")
+  read[1] = big
+  irctv_expect(irctv_pair(hdr, read, m, 0), "")
+  // An invalid access before the pair disqualifies even a later narrow read.
+  for bad in ["storex 0, %s", "stored 0, %s", "%d =d loadd %s"] {
+    let code = ["@start", small, bad, inc, "%v =w loadw %s", dec, "ret"]
+    let mask = irctv_mask_of(code, [inc, dec])
+    irctv_expect(irctv_pair(hdr, code, mask, 0), "TV_UNPROVEN_EFFECT")
+  }
+}
+
+///|
+test "irc_tv_static_slot_entry_and_terminator" {
+  let hdr = "export function l $f() {"
+  let code = [
+    "", "", "@start", "%s =l alloc8 8", "storel 0, %s", "jmp @read",
+    "@read", "%v =l loadl %s", "call $pion_rc_dec(l %v)", "ret",
+  ]
+  irctv_expect(irc_tv_check_static_dels(hdr, code, [8]), "")
+  let mid = code.copy()
+  mid[4] = "ret"
+  mid[5] = "storel 0, %s"
+  irctv_expect(irc_tv_check_static_dels(hdr, mid, [8]), "TV_UNPROVEN_IMMORTAL")
+  let bad = code.copy()
+  bad[3] = "%s! =l alloc8 8"
+  bad[4] = "storel 0, %s!"
+  bad[7] = "%v =l loadl %s!"
+  irctv_expect(irc_tv_check_static_dels(hdr, bad, [8]), "TV_UNPROVEN_IMMORTAL")
+}

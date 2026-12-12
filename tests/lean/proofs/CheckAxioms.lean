@@ -42,6 +42,7 @@ import PionProofs.QbeRealWorkloadDataOpts
 import PionProofs.WaveAA3Drops
 import PionProofs.WaveAA2InlineRc
 import PionProofs.WaveAA1Wasm
+import PionProofs.BorrowCertProofs
 
 #print axioms PionProofs.CodecP.pack_unpack_roundtrip
 #print axioms PionProofs.CodecP.pack_rejects_invalid
@@ -978,3 +979,14 @@ import PionProofs.WaveAA1Wasm
 #print axioms WaveAA1Wasm.LocalColorAndReorder.remapOp_step_equiv
 #print axioms WaveAA1Wasm.LocalColorAndReorder.local_bijection_run_equiv
 #print axioms WaveAA1Wasm.DisambigFastPath.fast_path_sound
+#print axioms PionProofs.BorrowCertP.denotes_overlap_iff
+#print axioms PionProofs.BorrowCertP.effectPass_disjoint
+#print axioms PionProofs.BorrowCertP.arr_elem_obj_survives_slot_move
+#print axioms PionProofs.BorrowCertP.arr_slot_ptr_clobbered_by_slot_move
+#print axioms PionProofs.BorrowCertP.arr_elem_obj_clobbered_by_obj_release
+#print axioms PionProofs.BorrowCertP.borrow_cert_id_matches_spec
+#print axioms PionProofs.BorrowCertP.borrow_cert_list_matches_false_spec
+#print axioms PionProofs.BorrowCertP.borrow_cert_root_matches_false_spec
+#print axioms PionProofs.BorrowCertP.borrow_cert_check_effect_approve_spec
+#print axioms PionProofs.BorrowCertP.borrow_cert_approves_sound
+#print axioms PionProofs.BorrowCertP.borrow_cert_approves_use_valid
