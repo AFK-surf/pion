@@ -2658,4 +2658,8 @@ PYEOF
 echo "(j) unified build+run pool FIFO u1-before-sibling-link overlap + partial-cache link-fail parity -> OK"
 fi
 
+if shard_has 1; then
+  python3 "$(dirname -- "$0")/events.py" "$PIONC"
+fi
+
 echo "PASS: p91_test_runner_cli"
