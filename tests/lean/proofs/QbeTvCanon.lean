@@ -276,6 +276,7 @@ theorem fits_bits_sound (vg : ValGraph) (hd : ValGraphDAG vg) :
     | Add => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Sub => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Mul => simp only at h; rw [← ok_inj' h] at hr; cases hr
+    | UMulH => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Shl => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Ror => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Div => simp only at h; rw [← ok_inj' h] at hr; cases hr
@@ -976,7 +977,7 @@ theorem liftC_maskR (op : BinOp) (cls : Cls) (x y : BitVec 64) :
   cases cls <;> simp [liftC, maskC, lo32_zx32]
 
 def isComm : BinOp → Bool
-  | .Add | .Mul | .And | .Or | .Xor | .CEq _ | .CNe _ => true
+  | .Add | .Mul | .UMulH | .And | .Or | .Xor | .CEq _ | .CNe _ => true
   | _ => false
 
 theorem binop_commutes_spec (op : BinOp) : binop_commutes op = ok (isComm op) := by
@@ -987,6 +988,7 @@ theorem evalBin_comm {op : BinOp} (h : isComm op = true) (cls : Cls) (x y : BitV
   cases op <;> simp [isComm] at h
   · rw [evalBin_ring rfl, evalBin_ring rfl]; cases cls <;> simp [liftC, ringOp, BitVec.add_comm]
   · rw [evalBin_ring rfl, evalBin_ring rfl]; cases cls <;> simp [liftC, ringOp, BitVec.mul_comm]
+  · simp only [evalBin, Nat.mul_comm]
   · rw [evalBin_ring rfl, evalBin_ring rfl]; cases cls <;> simp [liftC, ringOp, BitVec.and_comm]
   · rw [evalBin_ring rfl, evalBin_ring rfl]; cases cls <;> simp [liftC, ringOp, BitVec.or_comm]
   · rw [evalBin_ring rfl, evalBin_ring rfl]; cases cls <;> simp [liftC, ringOp, BitVec.xor_comm]

@@ -1210,7 +1210,10 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 `tools/qbe_tv` (`[verify] enabled = true`, extracted to Lean as `QbeTv`) checks that a QBE function after the SSA optimisations refines the function before them;
 `tools/qbe_tv_cli` (`qbe-tv`) is the untrusted text front end.
 
-- **Subset.** `ir.pion`: integer `w` / `l` values (a `w` value is kept zero-extended), `par`, unary / binary operators with `vendor/qbe/fold.c` semantics (`div` / `udiv` / `rem` / `urem` trap on 0 and on `MIN / -1`), loads / stores of 1 / 2 / 4 / 8 bytes, calls, `alloc`, phis, `jmp` / `jnz` / `ret` / `hlt`. Anything else makes the front end skip the function.
+- **Subset.** `ir.pion`: integer `w` / `l` values (a `w` value is kept zero-extended), `par`, unary / binary operators with `vendor/qbe/fold.c` semantics (`div` / `udiv` / `rem` / `urem` trap on 0 and on `MIN / -1`), loads / stores of 1 / 2 / 4 / 8 bytes, calls, `alloc`, phis, `jmp` / `jnz` / `ret` / `hlt`.
+  The front end accepts `umulh` only as `=l umulh`, which returns the high 64 bits of the unsigned 128-bit product of two 64-bit operands.
+  The validator folds constants and orders operands by commutativity without reassociating `umulh`.
+  The front end skips functions that use anything outside this subset.
 - **Refinement.** Every terminating execution of the source with a result (return value or `hlt`, plus the final world after its loads / stores / calls / allocs) is matched by an execution of the target with the same result.
   Loads and trapping divisions of the source may be dropped (they do not change the world unless they trap, and a trap is undefined behaviour);
   every other effect is kept in order with equal operands.
