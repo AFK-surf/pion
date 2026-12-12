@@ -237,7 +237,7 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 - **Targets**: macOS (`arm64_apple`, `amd64_apple`), Linux (`amd64_sysv`, `arm64`, `rv64`), Windows (`amd64_win`, `arm64_win`), iOS (`ios_arm64`, `ios_sim_arm64`), Android (`android_arm64`, `android_x64`), and Web (`wasm32` + `runtime/pion_wasm_rt_web.mjs` + `--wasm-plugin`).
 - **Standard library (`std/`)**: ships with `pionc` (`fs = { std = true }` in `pion.toml`, never pinned in `pion.lock`); `pionc docs std` lists the packages with these same summaries and `pionc docs fs::read_file` shows one signature.
   - `std/cmdtest`: End-to-end tests of command-line programs from `test "name" (w : World)` blocks.
-  - `std/dial`: TCP connect with a deadline.
+  - `std/dial`: TCP and Unix-domain socket connections with a deadline.
   - `std/fetch`: Blocking HTTP/1.1 and HTTPS client for CLIs in pure Pion over `std/http`.
   - `std/fmt`: `trait Show { show(self : Self, sb : StringBuilder) -> Unit }`.
   - `std/fs`: Filesystem APIs for CLIs beyond the `World` built-ins.

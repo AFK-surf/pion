@@ -116,7 +116,7 @@ gen_case("a renamed std export", "std/fs/whole.pion", lambda t: t.replace("pub f
 gen_case("a std package missing from SPEC §7", "SPEC.md", lambda t: t.replace("- **`std/rand`**:", "- **`std-rand`**:", 1))
 gen_case("a wrong World builtin return type", "docs/pionc-docs.md", lambda t: t.replace("fs_chmod(world, path : String, mode : Int) -> Bool", "fs_chmod(world, path : String, mode : Int) -> Int", 1))
 gen_case("a World builtin without a signature", "docs/pionc-docs.md", lambda t: t.replace("\nclock_now_ms(world) -> Int64 | Wall-clock ms since the Unix epoch.", "", 1))
-gen_case("a README std summary that drifted", "README.md", lambda t: t.replace("  - `std/dial`: TCP connect with a deadline.", "  - `std/dial`: TCP connect.", 1), "README.md: the `std/<pkg>` list differs")
+gen_case("a README std summary that drifted", "README.md", lambda t: t.replace("  - `std/dial`: ", "  - `std/dial`: Outdated ", 1), "README.md: the `std/<pkg>` list differs")
 gen_case("a std package missing from the README", "README.md", lambda t: t.replace("  - `std/rand`: The operating system's CSPRNG.\n", "", 1), "README.md: the `std/<pkg>` list differs")
 gen_case("hand-written topics over their 45,000 B cap", "docs/pionc-docs.md", lambda t: t.replace("### ffi | extern,c,ptr | §4.2 | C FFI\n", "### ffi | extern,c,ptr | §4.2 | C FFI\n" + ("Padding prose. " * 600) + "\n", 1), "without the std topic is")
 gen_case("a std topic over its 12,000 B cap", "std/json/json.pion", lambda t: t + "".join("\npub fn docs_cap_probe_%04d() -> Int {\n  0\n}\n" % i for i in range(400)), "generated std topic is")
