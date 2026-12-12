@@ -1557,12 +1557,13 @@ static void test_tl_mt(void) {
 }
 
 #ifndef _WIN32
+/* Return a process-lifetime success token. The slot object dies before join. */
 static void *tl_foreign_thread(void *arg) {
     (void)arg;
     /* Second thread touching #thread_local while ST: forces MT with its own tid. */
     TestNode *n = tl_node();
     int good = pion_cur_tid() > 1u && pion_hdr_owner(n) == (uint32_t)pion_cur_tid() && n != g_tl_main_obj;
-    return good ? n : NULL;
+    return good ? &g_tl_cell_obj : NULL;
 }
 #endif
 
@@ -1573,37 +1574,61 @@ static void *tl_enter_thread(void *arg) {
     pion_enter_mt();
     TestNode *n = tl_node();
     int good = pion_cur_tid() > 1u && pion_hdr_owner(n) == (uint32_t)pion_cur_tid();
-    return good ? n : NULL;
+    return good ? &g_tl_cell_obj : NULL;
 }
 #endif
 
 #ifndef _WIN32
 static void *tl_owner_thread(void *arg) {
-    /* arg != NULL: switch to MT first (taking the ST owner identity), else
-     * become the ST owner through #thread_local itself. */
-    if (arg) pion_enter_mt();
+    int mt_first = *(const int *)arg;
+    if (mt_first) pion_enter_mt();
     TestNode *n = tl_node();
-    int good = pion_cur_tid() == 1u && pion_hdr_owner(n) == 1u;
-    return good ? n : NULL;
+    assert(pion_mt_flag == (uint32_t)mt_first);
+    assert(pion_cur_tid() == 1u && pion_hdr_owner(n) == 1u);
+    return NULL;
+}
+
+static void *tl_successor_thread(void *arg) {
+    int mt_first = *(const int *)arg;
+    int64_t drops = atomic_load(&g_drop_count);
+    /* Allocate before touching the same binding as the joined owner. */
+    TestNode *mine = test_node_new(6, NULL);
+    uint32_t tid = (uint32_t)pion_cur_tid();
+    assert(pion_mt_flag == (uint32_t)mt_first);
+    assert(mt_first ? tid > 1u : tid == 1u);
+    assert(pion_hdr_owner(mine) == tid);
+    TestNode *n = tl_node();
+    assert(pion_mt_flag == (uint32_t)mt_first && pion_cur_tid() == tid);
+    assert(pion_hdr_owner(mine) == tid && pion_hdr_owner(n) == tid);
+    pion_enter_mt();
+    assert(pion_mt_flag == 1u && pion_cur_tid() == tid);
+    assert(pion_hdr_owner(mine) == tid && pion_hdr_owner(n) == tid);
+    pion_rc_freeze(mine);
+    assert(pion_hdr_owner(mine) == 0u);
+    pion_rc_dec(mine);
+    assert(atomic_load(&g_drop_count) - drops == 1);
+    return NULL;
 }
 #endif
 
-/* `--tl-owner-exit` / `--tl-mt-first-exit`: a non-main thread that owns the
- * ST identity (via #thread_local, or by entering MT first) still releases its
- * #thread_local objects when it exits. */
+/* Only an owner that exits in ST leaves tid 1 available to its successor. */
 static int test_tl_owner_exit(int mt_first) {
 #ifndef _WIN32
     int64_t drops0 = atomic_load(&g_drop_count);
     pthread_t th;
-    void *res = NULL;
-    assert(pthread_create(&th, NULL, tl_owner_thread, mt_first ? (void *)1 : NULL) == 0);
-    assert(pthread_join(th, &res) == 0);
-    assert(res != NULL);
+    assert(pthread_create(&th, NULL, tl_owner_thread, &mt_first) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load(&g_tl_inits) == 1);
     assert(atomic_load(&g_drop_count) - drops0 == 1);
+    assert(pion_mt_flag == (uint32_t)mt_first);
+    assert(pthread_create(&th, NULL, tl_successor_thread, &mt_first) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load(&g_tl_inits) == 2);
+    assert(atomic_load(&g_drop_count) - drops0 == 3);
     void *s = pion_str_from_cstr("after", 5);
     pion_rc_dec(s);
 #endif
-    printf("[PASS] tl_owner_exit%s (exiting owner thread drops its #thread_local objects)\n", mt_first ? " (MT first)" : "");
+    printf("[PASS] tl_owner_exit%s (exit drops and successor ownership)\n", mt_first ? " (MT first)" : "");
     return 0;
 }
 
@@ -1622,7 +1647,7 @@ static void *tl_handoff_thread(void *arg) {
     pion_rc_freeze(g_tl_handoff_obj);
     pion_rc_freeze(mine);
     pion_rc_dec(mine);
-    return good ? n : NULL;
+    return good ? &g_tl_cell_obj : NULL;
 }
 #endif
 

@@ -1717,8 +1717,8 @@ static PionWorklist g_imm_roots;
 PION_MINSIZE void pion_enter_mt(void) {
     if (atomic_exchange_explicit(&g_pion_mt, 1u, memory_order_acq_rel) == 0u) {
         PionThreadTLS *tls = pion_tls_raw();
-        /* The ST owner (tid 1, main slab) is whoever first used #thread_local,
-         * else the caller; another caller borrows tid 1 only to freeze roots. */
+        /* Keep an existing #thread_local claim on tid 1 and the main slab.
+         * A different caller borrows tid 1 only to freeze roots. */
         uint32_t own = tls->tid == 1u ||
             !atomic_exchange_explicit(&g_tl.st_bound, 1u, memory_order_acq_rel);
         tls->tid = 1u;
@@ -1765,6 +1765,12 @@ static PION_MINSIZE void pion_thread_exit(void *arg) {
     pion_slab_thread_cleanup(ed->slab);
 #endif
     pion_rt_free(ed);
+    /* Later host destructors may still see this TLS block. Clear the ST
+     * identity before releasing it. The host must synchronize with exit. */
+    if (tls->tid == 1u && !atomic_load_explicit(&g_pion_mt, memory_order_acquire)) {
+        tls->tid = 0u;
+        atomic_store_explicit(&g_tl.st_bound, 0u, memory_order_release);
+    }
 }
 
 #ifdef _WIN32
@@ -1800,10 +1806,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_c
     uint32_t cap = tls->tl_cap;
     if ((uintptr_t)s == 1u) PION_FAIL(tl_bad);
     if (id > cap) {
-        /* First use on this thread. The first ST thread takes the ST owner
-         * (tid 1, main slab); any other forces MT (where pion_enter_mt lends
-         * it tid 1 only to freeze the roots). Either way pion_tls_mt then
-         * gives it its tid (if still unset) and its exit hook. */
+        /* First use on this thread. Claim tid 1 and the main slab if still
+         * in ST and unbound, or enter MT if another thread holds the claim.
+         * pion_tls_mt installs the exit hook and assigns a tid if needed. */
         if (!s) {
             if (!atomic_load_explicit(&g_pion_mt, memory_order_acquire) &&
                 !atomic_exchange_explicit(&g_tl.st_bound, 1u, memory_order_acq_rel)) {
