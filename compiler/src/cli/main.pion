@@ -33173,12 +33173,35 @@ fn drv_test_names(pkg : Package) -> Array[String] {
 }
 
 ///|
-fn drv_filter_tests(names : Array[String], filter : String) -> Array[Int] {
+/// Count candidates before affected-test selection, including packages that
+/// never create a job because every test was filtered out.
+struct DrvTestCounts {
+  mut discovered : Int
+  mut matched : Int
+}
+
+///|
+fn drv_add_test_counts(counts : DrvTestCounts, discovered : Int, matched : Int) -> Unit {
+  counts.discovered = counts.discovered + discovered
+  counts.matched = counts.matched + matched
+}
+
+///|
+fn drv_filter_tests(names : Array[String], filters : Array[String]) -> Array[Int] {
   let out : Array[Int] = []
   let mut i = 0
   while i < names.length() {
-    if filter.length() == 0 || drv_find_substr(names[i], filter, 0) >= 0 {
+    if filters.length() == 0 {
       out.push(i)
+    } else {
+      let mut j = 0
+      while j < filters.length() {
+        if filters[j].length() == 0 || drv_find_substr(names[i], filters[j], 0) >= 0 {
+          out.push(i)
+          break
+        }
+        j = j + 1
+      }
     }
     i = i + 1
   }
@@ -36491,7 +36514,38 @@ fn drv_is_ident_ascii(ch : Int) -> Bool {
 }
 
 ///|
-fn drv_print_test_summary(world : World, oks : Array[Bool]) -> Int {
+fn drv_test_filter_error(filters : Array[String], pkgs : Array[String], discovered : Int) -> String {
+  let quoted : Array[String] = []
+  let mut pipe = false
+  let mut i = 0
+  while i < filters.length() {
+    quoted.push(drv_json_q(filters[i]))
+    if drv_find_substr(filters[i], "|", 0) >= 0 {
+      pipe = true
+    }
+    i = i + 1
+  }
+  let scope_name = if pkgs.length() == 0 { "the selected packages" } else { drv_join_comma(pkgs) }
+  let hint = if pipe {
+    " (--filter matches a literal substring, not a regex; repeat --filter <substr> to match any of several substrings)"
+  } else {
+    ""
+  }
+  "0 of " + discovered.to_string() + " tests in " + scope_name +
+  " matched --filter " + drv_join_char(quoted, " --filter ") + hint +
+  "; pass --allow-empty to allow zero matches"
+}
+
+///|
+fn drv_json_with_filtered_out(json : String, filtered_out : Int) -> String {
+  if filtered_out < 0 {
+    return json
+  }
+  slice_str(json, 0, json.length() - 1) + ",\"filtered_out\":" + filtered_out.to_string() + "}"
+}
+
+///|
+fn drv_print_test_summary(world : World, oks : Array[Bool], filtered_out : Int) -> Int {
   let mut passed = 0
   let mut failed = 0
   let mut i = 0
@@ -36511,7 +36565,8 @@ fn drv_print_test_summary(world : World, oks : Array[Bool]) -> Int {
     passed.to_string() +
     " passed; " +
     failed.to_string() +
-    " failed",
+    " failed" +
+    (if filtered_out < 0 { "" } else { "; " + filtered_out.to_string() + " filtered out" }),
   )
   if failed == 0 { 0 } else { 1 }
 }
@@ -38342,7 +38397,7 @@ fn drv_prepare_ws_tests_loaded(
   ws : DrvWsLoad,
   ws_root : String,
   as_json : Bool,
-  filter : String,
+  filters : Array[String],
   cli_libs : Array[String],
   sel : DrvWsTestSel,
   jobs : Int,
@@ -38365,7 +38420,8 @@ fn drv_prepare_ws_tests_loaded(
   out_reach_infos~ : Array[DrvReachPkgInfo] = [],
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
   reach_root~ : String = "",
-) -> Result[Unit, String] {
+) -> Result[DrvTestCounts, String] {
+  let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let src_keyed_memo : Map[String, Bool] = Map([])
   let t_start = clock_now_ms(world)
@@ -38378,7 +38434,7 @@ fn drv_prepare_ws_tests_loaded(
   let selected_slots = sel.selected_slots
   let sel_clos = sel.clos
   if selected.length() == 0 {
-    return Ok(())
+    return Ok(counts)
   }
   let need : Array[Bool] = []
   let mut k = 0
@@ -38550,7 +38606,8 @@ fn drv_prepare_ws_tests_loaded(
       local_dirs.push(node.dir)
       local_slots.push(selected_slots[si])
       let tnames = drv_test_names(cr.pkg)
-      let run_idx = drv_filter_tests(tnames, filter)
+      let run_idx = drv_filter_tests(tnames, filters)
+      drv_add_test_counts(counts, tnames.length(), run_idx.length())
       let tres = match drv_embed_compile(world, cache_dir, "", "", t_res0) {
         Err(e) => return Err(e)
         Ok((_, r)) => r
@@ -38585,7 +38642,7 @@ fn drv_prepare_ws_tests_loaded(
       out_wasm_jobs.push(local_wasm[si])
       si = si + 1
     }
-    return Ok(())
+    return Ok(counts)
   }
   let t_loaded = clock_now_ms(world)
   let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach) {
@@ -39028,7 +39085,8 @@ fn drv_prepare_ws_tests_loaded(
                   drv_prefix16(test_src_key),
                 )
               }
-              let run_idx = drv_filter_tests(meta.names, filter)
+              let run_idx = drv_filter_tests(meta.names, filters)
+              drv_add_test_counts(counts, meta.names.length(), run_idx.length())
               if want_reach {
                 sel_all_names[si] = meta.names
                 sel_cand_idxs[si] = run_idx
@@ -39224,7 +39282,7 @@ fn drv_prepare_ws_tests_loaded(
     let nw = if nmiss < nw_max { nmiss } else { nw_max }
     let cursor = AtomicInt::new(0)
     let res_ch : Channel[String] = Channel::new(nmiss + 1)
-    let flt = filter
+    let filter_spec = drv_pack_str_list(filters)
     let qt = qbe_target
     let qmv = qbe_macos_ver
     let w_cfp = compiler_fp
@@ -39238,6 +39296,7 @@ fn drv_prepare_ws_tests_loaded(
       let mut wi = 0
       while wi < nw {
         spawn(s, fn() -> Unit {
+          let flt = drv_unpack_str_list(filter_spec)
           let w_split_notes : Map[String, String] = Map([])
           if split_notes_spec.length() > 0 {
             let spairs = drv_unpack_str_list(split_notes_spec)
@@ -39481,7 +39540,7 @@ fn drv_prepare_ws_tests_loaded(
                   )
                 }
               } else {
-                let _ = res_ch.send(drv_pack_str_list([cur_mi, "N", embed_res_pack(w_res)]))
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "N", embed_res_pack(w_res), tnames.length().to_string()]))
               }
             }
           }
@@ -39549,11 +39608,13 @@ fn drv_prepare_ws_tests_loaded(
         if meta_key.length() > 0 {
           zero_meta_keys.push(meta_key)
         }
-      } else if rf.length() >= 3 && rf[1] == "N" {
+      } else if rf.length() >= 4 && rf[1] == "N" {
+        drv_add_test_counts(counts, drv_parse_nonneg_decimal(rf[3]), 0)
         sel_embed[cur_si] = embed_res_unpack(rf[2])
       } else if rf.length() >= 9 && rf[1] == "O" {
         let tnames = drv_unpack_str_list(rf[2])
         let run_idx = drv_unpack_int_list(rf[3])
+        drv_add_test_counts(counts, tnames.length(), run_idx.length())
         let okey = rf[4]
         let spath = rf[5]
         miss_src_keys[mi] = rf[6]
@@ -39661,7 +39722,8 @@ fn drv_prepare_ws_tests_loaded(
       miss_src_keys[mi] = t_key
       sel_embed[cur_si] = t_res
       let tnames = drv_test_names(cr.pkg)
-      let run_idx = drv_filter_tests(tnames, filter)
+      let run_idx = drv_filter_tests(tnames, filters)
+      drv_add_test_counts(counts, tnames.length(), run_idx.length())
       let meta_key = drv_test_meta_key(world, trace, node.declared_name, miss_src_keys[mi], fallbacks, out_stub_fallbacks)
       if tnames.length() == 0 {
         if meta_key.length() > 0 {
@@ -39928,7 +39990,7 @@ fn drv_prepare_ws_tests_loaded(
     out_trace_ms[1] = out_trace_ms[1] + (t_built - t_loaded)
     out_trace_ms[2] = out_trace_ms[2] + (t_checked - t_built)
   }
-  Ok(())
+  Ok(counts)
 }
 
 ///|
@@ -40324,7 +40386,8 @@ fn drv_run_tests_cmd(
   world : World,
   targets : Array[String],
   as_json : Bool,
-  filter : String,
+  filters : Array[String],
+  allow_empty : Bool,
   cli_libs : Array[String],
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
@@ -40342,6 +40405,16 @@ fn drv_run_tests_cmd(
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
+  let mut has_filter = false
+  let mut filter_i = 0
+  while filter_i < filters.length() {
+    if filters[filter_i].length() > 0 {
+      has_filter = true
+      break
+    }
+    filter_i = filter_i + 1
+  }
+  let require_match = has_filter && !allow_empty && !no_run && reach_opts.affected_from.length() == 0
   if !drv_target_is_valid(active_target) {
     return drv_test_fail(
       world,
@@ -40630,6 +40703,7 @@ fn drv_run_tests_cmd(
       }
       gi = gi + 1
     }
+    let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
     let prepared_keys : Map[String, Bool] = Map([])
     let shared_cc_ver_cache : Map[String, String] = Map([])
     let multi_reach_root = if want_reach && groups.length() > 1 {
@@ -40653,7 +40727,7 @@ fn drv_run_tests_cmd(
             ws,
             groups[gi].root_dir,
             as_json,
-            filter,
+            filters,
             cli_libs,
             sel,
             jobs,
@@ -40686,7 +40760,8 @@ fn drv_run_tests_cmd(
               let _ = drv_test_fail(world, false, msg)
               had_prep_err = true
             }
-            Ok(_) => {
+            Ok(group_counts) => {
+              drv_add_test_counts(counts, group_counts.discovered, group_counts.matched)
               // Only a successfully prepared group covers its packages: when a
               // text-mode group fails, later roots still test what they share.
               let mut ki = 0
@@ -41133,6 +41208,10 @@ fn drv_run_tests_cmd(
         "ms",
       )
     }
+    if require_match && !had_prep_err && counts.matched == 0 {
+      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered))
+    }
+    let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
     let mut all_tests_passed = !had_prep_err
     let mut chk_i = 0
     while chk_i < all_oks.length() {
@@ -41181,12 +41260,15 @@ fn drv_run_tests_cmd(
         drv_json_with_selection(
           drv_json_with_test_bins(
             drv_json_with_stub_fallbacks(
-              format_workspace_test_report_json(
-                all_tested,
-                all_pkgs,
-                all_names,
-                all_oks,
-                total_deps_skipped,
+              drv_json_with_filtered_out(
+                format_workspace_test_report_json(
+                  all_tested,
+                  all_pkgs,
+                  all_names,
+                  all_oks,
+                  total_deps_skipped,
+                ),
+                filtered_out,
               ),
               stub_fallbacks.length(),
             ),
@@ -41207,7 +41289,7 @@ fn drv_run_tests_cmd(
     if had_prep_err && all_pkgs.length() == 0 {
       return 1
     }
-    let rc = drv_print_test_summary(world, all_oks)
+    let rc = drv_print_test_summary(world, all_oks, filtered_out)
     if total_deps_skipped > 0 {
       io_println(
         world,
@@ -41281,7 +41363,11 @@ fn drv_run_tests_cmd(
   let built_bins : Array[DrvTestBuiltBin] = []
   let keep_keys : Array[String] = []
   let tnames = drv_test_names(cr.pkg)
-  let run_idx = drv_filter_tests(tnames, filter)
+  let run_idx = drv_filter_tests(tnames, filters)
+  if require_match && run_idx.length() == 0 {
+    return drv_test_fail(world, as_json, drv_test_filter_error(filters, [loaded.pkg_name], tnames.length()))
+  }
+  let filtered_out = if has_filter { tnames.length() - run_idx.length() } else { -1 }
   let cache_dir = drv_resolve_cache_dir(world)
   let j2_mask = drv_j2_disable_mask(world)
   let pin = drv_cas_pin_open(world, cache_dir)
@@ -41492,7 +41578,7 @@ fn drv_run_tests_cmd(
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
   if as_json {
-    io_println(world, format_test_report_json(out_names, out_oks))
+    io_println(world, drv_json_with_filtered_out(format_test_report_json(out_names, out_oks), filtered_out))
     let mut fi = 0
     while fi < out_oks.length() {
       if !out_oks[fi] {
@@ -41502,7 +41588,7 @@ fn drv_run_tests_cmd(
     }
     0
   } else {
-    drv_print_test_summary(world, out_oks)
+    drv_print_test_summary(world, out_oks, filtered_out)
   }
 }
 
@@ -52721,7 +52807,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
@@ -55302,8 +55388,8 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       ji = ji + 1
     }
-    let mut filter = ""
-    let mut explicit_filter = false
+    let filters : Array[String] = []
+    let mut allow_empty = false
     let mut write_reach_path = ""
     let mut affected_from_path = ""
     let mut explain_reach = false
@@ -55374,9 +55460,12 @@ fn drv_main_dispatch(world : World) -> Int {
         if i + 1 >= args.length() {
           return drv_cmd_fail(world, as_json, "--filter requires a value")
         }
-        filter = args[i + 1]
-        explicit_filter = true
+        filters.push(args[i + 1])
         i = i + 1
+      } else if drv_starts_with(a, "--filter=") {
+        filters.push(slice_str(a, 9, a.length()))
+      } else if a == "--allow-empty" {
+        allow_empty = true
       } else if a == "--write-reach" {
         if i + 1 >= args.length() || args[i + 1].length() == 0 {
           return drv_cmd_fail(world, as_json, "--write-reach requires a path")
@@ -55535,7 +55624,7 @@ fn drv_main_dispatch(world : World) -> Int {
         "--write-reach and --affected-from are mutually exclusive",
       )
     }
-    if write_reach_path.length() > 0 && explicit_filter {
+    if write_reach_path.length() > 0 && filters.length() > 0 {
       return drv_cmd_fail(
         world,
         as_json,
@@ -55592,7 +55681,8 @@ fn drv_main_dispatch(world : World) -> Int {
       world,
       targets,
       as_json,
-      filter,
+      filters,
+      allow_empty,
       libs,
       only_pkgs,
       exclude_pkgs,

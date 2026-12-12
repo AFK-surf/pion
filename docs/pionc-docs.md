@@ -303,7 +303,8 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
-`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests (not with `--isolate`). `[test] build_bin = true` in `pion.toml` builds the package executable first and exports `PION_TEST_BIN` (`std/cmdtest`).
+Repeat `--filter` for literal OR matching; zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`.
+`--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc
 

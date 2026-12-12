@@ -562,7 +562,7 @@ bench "bench name" {
   `0` RC traffic, compact `1 B`/`4 B`/`8 B` array storage per §4.1 `Array`, and bitwise value identity under `physical_equal`),
   while larger eligible `val struct`s opt into flat inline array storage (`Array[S]` / `FixedArray[S]` / `ImmArray[S]`) when they satisfy the field and RC limits in §4.1 `Array`. Plain `struct` (without `val`) is always a heap reference object stored by pointer in arrays,
   preserving `physical_equal` object identity regardless of field count or `mut` fields.
-- `test "name" { ... }` blocks are type-checked by `pionc check` (those in `*_test.pion` files with `--include-tests`, §5.1), omitted (0 bytes) by `pionc build`, and compiled by `pionc test [--release|--dev] [--json] [--filter <substr>] <path>` (active `debug_assert` by default / `--dev`;
+- `test "name" { ... }` blocks are type-checked by `pionc check` (those in `*_test.pion` files with `--include-tests`, §5.1), omitted (0 bytes) by `pionc build`, and compiled by `pionc test [--release|--dev] [--json] [--filter <substr>]... [--allow-empty] <path>` (active `debug_assert` by default / `--dev`;
   release IL, native RC fast-path inlining, `-Os` on `c_sources` without their own `-O*`, and 0-byte `debug_assert` stripping under `--release`).
 - **`World` in `test` / `bench` blocks**: `test "name" (w : World) { ... }` and `bench "name" (w : World) { ... }` take the test binary's own `World` (the one `main` receives), so a test can do IO directly (files, processes, environment, clock, `io_println`), like a Go test.
   The parameter list is optional;
@@ -2060,7 +2060,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [--write-reach <path> | --affected-from <path> [--explain] [--allow-unverified-baseline]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--json] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [--write-reach <path> | --affected-from <path> [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2085,6 +2085,16 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `pionc` then replays each test's output and its `ok`/`FAIL` line strictly in test order, so text and `--json` output are identical for every `--jobs` value and to per-test execution (stdout is replayed only in text mode, stderr in both). A test whose batch process dies before its receipt is re-run alone as `node pion_wasm_rt.mjs <wasm> <idx>`, and the tests after it resume in a new batch process (after two consecutive deaths before any receipt, every remaining test is re-run alone);
   any other cross-platform target (whether requested by `--target` or `$PION_TARGET`) is explicitly refused with a non-zero exit code (and a single JSON document `{"ok":false,"error":"..."}` under `--json`). `pionc check`, `pionc query`, and `pionc doc` also accept `--target <t>` (defaulting to the host target) to evaluate `[targets]` file filters for that target;
   `pionc fmt [--check] [--json] [--jobs <n>]` always formats all `.pion` files regardless of `[targets]`, defaulting to `min(cpu_count, 16)` native worker threads with deterministic input-order reporting.
+- **Test name filtering**: `--filter <substr>` and `--filter=<substr>` match a case-sensitive literal substring of the test name.
+  Repeat either form to select the union in the original order, running each matching test once even when several filters match.
+  An empty substring matches every test.
+  If at least one substring is non-empty and no test matches across all selected packages or bare inputs, the command exits `1` after successful preparation.
+  The error names the packages, the number of tests discovered and all filters, with a reminder about literal matching when a filter contains `|`.
+  Under `--json` this is a single `{"ok":false,"error":"..."}` document.
+  Pass `--allow-empty` for an intentionally empty shard.
+  This check does not apply to `--no-run` or `--affected-from`.
+  With a non-empty filter, the text result appends `; N filtered out` and the JSON test report adds `"filtered_out":N`, counting tests excluded by name before affected-test selection.
+  The existing `total`, `passed` and `failed` counts cover only tests run.
 - **Build-only test inspection (`--no-run [-o <out>|--output <out>]`)**: compiles and links the selected test binary(ies) (native host or `--target wasm32`, sharing the exact same `testbin` / `testmeta` CAS entries as normal `pionc test` for pure-Pion packages without requiring `node` for `wasm32`;
   packages with native external `[link]`/`[link.test]` inputs — `c_sources`, `rc_sources`, `objects`, `libs` / `-l`, `search_paths`, `flags`, `frameworks`, or external linker search env — still reuse cached Pion `.o`/`.objs`/`.pionstub` artifacts while compiling C/C++/RC inputs and linking the test binary fresh so external preprocessor, precompiled-header, inline-assembly, response-file, autolink, or external-library inputs can never serve a stale binary) and exits without executing any test.
   Under `--json`, prints `{"ok":true,"no_run":true,"target":"...","release":bool[,"wasm_rt":"..."],"packages":[...],"binaries":[{"package":"...","binary":"...","env":{...},"tests":[...],"selected":[...]}],"deps_skipped":N}` where `tests` is the compiler's exact ordered test list matching 0-based argv indices (`<binary> <idx>` or `node <wasm_rt> <binary> <idx>`), `selected` lists the indices matched by `--filter`, `"binary"` and `"wasm_rt"` resolve relative paths against the working directory using host OS path rules so manifest consumers can invoke `<binary> <idx>` or `node <wasm_rt> <binary> <idx>` from any working directory, and `"wasm_rt"` is emitted only when the resolved Wasm runtime script exists on disk.
@@ -2112,7 +2122,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   falling back to `host_fp` when the semantic fingerprint is unavailable), `qbe_target`, `qbe_macos_ver`, package name,
   relative package + `*_test.pion` paths (no absolute directory, so a workspace copied to another path hits) and source content SHA-256s (from the single loaded in-memory snapshot),
   transitive upstream `.pionsig`/`.pionstub` hashes and dependency aliases — not the runtime library, link options, effective link context or linked objects,
-  which decide only the link and are in the test binary's key below — intentionally excluding `--filter` so different `--filter` runs share one cached `testmeta` + `testbin` entry.
+  which decide only the link and are in the test binary's key below — intentionally excluding `--filter` and `--allow-empty` so different `--filter` runs share one cached `testmeta` + `testbin` entry.
   The key hashes an upstream's `.pionstub`, so it describes a test object built against that stub;
   when an upstream's non-empty stub does not load (it does not type-check where it is read) and its sources stand in, the tested package's test object is built and run as usual but no `testmeta` entry is written for the package under that key, a `NONE` entry included (an entry exists only if the same inputs loaded every stub, so a reader need not ask),
   `PION_CAS_TRACE=1` prints `[cas] testmeta=<pkg> NOCACHE stub-fallback=<upstream>,...` and `--json` reports (only when non-zero) `"stub_fallbacks":<packages>`;
