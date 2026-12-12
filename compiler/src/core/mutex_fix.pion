@@ -1,0 +1,725 @@
+///|
+/// The check driver still has the exact source bytes. Remember only
+/// the diagnostic index, keyed by the location of the method call.
+fn mf_record_lock(tc : TypeChecker, env : Env, obj : Expr, recv : Ty, sp : Span) -> Unit {
+  if env.in_verify || sp.col >= DERIVE_COL_BASE {
+    return
+  }
+  let sites = match tc.lock_sites {
+    Some(s) => s
+    None => {
+      let s : Map[String, Int] = Map([])
+      tc.lock_sites = Some(s)
+      s
+    }
+  }
+  sites.set(span_key(sp), tc.diagnostics.length() - 1)
+  // Reuse the per-expression type table for the rest of this erroneous
+  // body even when the declaration isn't a PIR candidate.
+  tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(obj)), recv)
+  env.record_pir_tys = true
+}
+
+///|
+fn mf_send(tc : TypeChecker, ty : Ty) -> Bool {
+  !ty_has_unresolved(ty) && !ty_has_tparam(ty) && !ty_contains_never(ty) && is_send_ty(tc, ty, [])
+}
+
+///|
+/// A conservative summary. Count identifiers even in shadowed scopes:
+/// ambiguity can suppress a fix but must never justify moving a binding.
+/// `writes` are writes to places, `rebinds` require a mutable root binding.
+struct MfWalk {
+  tc : TypeChecker
+  blocks : Array[Array[Stmt]]
+  uses : Map[String, Bool]
+  binds : Map[String, Int]
+  writes : Map[String, Bool]
+  rebinds : Map[String, Bool]
+  captured : Map[String, Bool]
+  scoped : Map[String, Bool]
+  held : Map[String, Bool]
+  double : Map[String, Bool]
+  mut builtin_ignore : Bool
+  mut guard_name : String
+  // During a payload write-back, only this guard may supply a non-Send value.
+  mut payload_owner : String
+  mut unsafe_body : Bool
+  mut closures : Int
+  mut loops : Int
+}
+
+///|
+fn mf_walk(tc : TypeChecker) -> MfWalk {
+  MfWalk::{
+    tc, blocks: [], uses: Map([]), binds: Map([]), writes: Map([]), rebinds: Map([]),
+    captured: Map([]), scoped: Map([]), held: Map([]), double: Map([]),
+    builtin_ignore: false, guard_name: "", payload_owner: "", unsafe_body: false, closures: 0, loops: 0,
+  }
+}
+
+///|
+fn mf_bind(w : MfWalk, n : String) -> Unit {
+  w.binds.set(n, w.binds.get(n).unwrap_or(0) + 1)
+}
+
+///|
+fn mf_pattern(w : MfWalk, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => mf_bind(w, n)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => { for q in ps { mf_pattern(w, q) } }
+    _ => ()
+  }
+}
+
+///|
+fn mf_write(w : MfWalk, place : Expr, rebind : Bool, value : Expr) -> Unit {
+  match lint_place_root_ident(place) {
+    Some(n) => {
+      w.writes.set(n, true)
+      // For plain and compound assignments the checker checks the RHS
+      // against the binding type. In-out calls require exact type equality.
+      // Do not write through other containers or aliasable fields either.
+      if w.guard_name != "" && n != w.guard_name &&
+        (!(place is EIdent(_, _)) || !mf_send(w.tc, tc_expr_ty_get(w.tc, expr_span(value)).unwrap_or(TError))) {
+        w.unsafe_body = true
+      }
+      if rebind { w.rebinds.set(n, true) }
+    }
+    None => w.unsafe_body = true
+  }
+}
+
+///|
+fn mf_block(w : MfWalk, body : Array[Stmt]) -> Unit {
+  w.blocks.push(body)
+  for s in body { mf_stmt(w, s) }
+}
+
+///|
+fn mf_loop(w : MfWalk, body : Array[Stmt]) -> Unit {
+  w.loops = w.loops + 1
+  mf_block(w, body)
+  w.loops = w.loops - 1
+}
+
+///|
+fn mf_stmt(w : MfWalk, s : Stmt) -> Unit {
+  match s {
+    SLet(n, _, _, e, _) => {
+      mf_expr(w, e)
+      // A write before the declaration belongs to a different binding
+      // and cannot justify keeping an inner mut.
+      if w.rebinds.contains(n) { w.unsafe_body = true }
+      mf_bind(w, n)
+    }
+    SLetTuple(ns, _, e, _) => {
+      mf_expr(w, e)
+      for n in ns { mf_bind(w, n) }
+    }
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => {
+      mf_write(w, l, l is EIdent(_, _), r)
+      mf_expr(w, l)
+      mf_expr(w, r)
+    }
+    SGuard(c, b, _) => {
+      // A guard may introduce bindings for the remainder of its block.
+      w.unsafe_body = true
+      mf_expr(w, c)
+      mf_block(w, b)
+    }
+    SWhile(c, b, _) => {
+      mf_expr(w, c)
+      mf_loop(w, b)
+    }
+    SFor(init, c, step, b, _) => {
+      mf_stmt(w, init)
+      mf_expr(w, c)
+      mf_stmt(w, step)
+      mf_loop(w, b)
+    }
+    SForRange(n, a, z, _, b, _) => {
+      mf_bind(w, n)
+      mf_expr(w, a)
+      mf_expr(w, z)
+      mf_loop(w, b)
+    }
+    SForIn(n, v, e, b, _) => {
+      mf_bind(w, n)
+      mf_bind(w, v)
+      mf_expr(w, e)
+      mf_loop(w, b)
+    }
+    SBenchLoop(b, _) => {
+      w.unsafe_body = true
+      mf_loop(w, b)
+    }
+    SReturn(x, _) => {
+      if w.closures == 0 { w.unsafe_body = true }
+      match x { Some(e) => mf_expr(w, e); None => () }
+    }
+    SBreak(_) | SContinue(_) => if w.loops == 0 { w.unsafe_body = true }
+    SDebugAssert(a, b, _) => {
+      mf_expr(w, a)
+      mf_expr(w, b)
+    }
+    SExpr(e, _) => mf_expr(w, e)
+  }
+}
+
+///|
+fn mf_arg(w : MfWalk, a : Expr) -> Unit {
+  // A call could retain a mutable argument (e.g. outer.push(v)). A
+  // synchronous scoped callback is handled separately below.
+  if w.guard_name != "" && !mf_send(w.tc, tc_expr_ty_get(w.tc, expr_span(a)).unwrap_or(TError)) {
+    w.unsafe_body = true
+  }
+  mf_expr(w, a)
+}
+
+///|
+fn mf_expr(w : MfWalk, e : Expr) -> Unit {
+  match e {
+    EIdent(n, sp) => {
+      if w.payload_owner != "" && n != w.payload_owner &&
+        (n == w.guard_name || !mf_send(w.tc, tc_expr_ty_get(w.tc, sp).unwrap_or(TError))) {
+        w.unsafe_body = true
+      }
+      w.uses.set(n, true)
+      if w.closures > 0 { w.captured.set(n, true) }
+    }
+    EMethodCall(obj, m, args, sp) => {
+      mf_expr(w, obj)
+      if tc_mut_recv_contains(w.tc, sp) { mf_write(w, obj, true, obj) }
+      let key = lint_pure_place_path(obj).unwrap_or("")
+      let scoped = m == "with_lock" || m == "update"
+      if m == "lock" || m == "unlock" {
+        w.unsafe_body = true
+        if m == "unlock" { w.held.remove(key) }
+      }
+      if scoped { w.scoped.set(key, true) }
+      if scoped || m == "lock" {
+        if w.held.contains(key) { w.double.set(key, true) }
+        w.held.set(key, true)
+      }
+      for a in args {
+        if !scoped || !(a is EClosure(_, _, _, _)) {
+          mf_arg(w, a)
+          continue
+        }
+        match tc_expr_ty_get(w.tc, expr_span(obj)) {
+          Some(TMutex(elem)) => {
+            // update stores its callback result, even when the call itself
+            // has type Unit. A guard from another lock must not reach it.
+            let owner = w.payload_owner
+            if w.guard_name != "" && m == "update" && !mf_send(w.tc, elem) {
+              match a {
+                EClosure(ps, _, _, _) if ps.length() == 1 => w.payload_owner = ps[0].name
+                _ => w.unsafe_body = true
+              }
+            }
+            mf_expr(w, a)
+            w.payload_owner = owner
+          }
+          _ => mf_arg(w, a)
+        }
+      }
+      if scoped { w.held.remove(key) }
+    }
+    EClosure(ps, _, b, _) => {
+      let loops = w.loops
+      w.loops = 0
+      w.closures = w.closures + 1
+      for p in ps { mf_bind(w, p.name) }
+      mf_block(w, b)
+      w.closures = w.closures - 1
+      w.loops = loops
+    }
+    EBlock(b, _) => mf_block(w, b)
+    EIf(c, b, other, _) => {
+      mf_expr(w, c)
+      mf_block(w, b)
+      match other { Some(x) => mf_expr(w, x); None => () }
+    }
+    EMatch(x, arms, _) => {
+      mf_expr(w, x)
+      for arm in arms {
+        mf_pattern(w, arm.pat)
+        match arm.guard_expr { Some(g) => mf_expr(w, g); None => () }
+        mf_expr(w, arm.body)
+      }
+    }
+    EIs(x, pat, _) => {
+      mf_expr(w, x)
+      mf_pattern(w, pat)
+    }
+    ETry(x, _) => {
+      if w.closures == 0 { w.unsafe_body = true }
+      mf_expr(w, x)
+    }
+    EMove(x, _) => {
+      w.unsafe_body = true
+      mf_expr(w, x)
+    }
+    EMutArg(x, _) => {
+      mf_write(w, x, true, x)
+      mf_expr(w, x)
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) => mf_expr(w, x)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      mf_expr(w, l)
+      mf_expr(w, r)
+    }
+    ECall(f, args, _) => {
+      mf_expr(w, f)
+      for a in args {
+        if w.builtin_ignore && (f is EIdent("ignore", _)) {
+          mf_expr(w, a)
+        } else {
+          mf_arg(w, a)
+        }
+      }
+    }
+    EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) | EDotVariant(_, xs, _) =>
+      { for x in xs { mf_expr(w, x) } }
+    EStructLit(_, base, fields, _) => {
+      match base { Some(x) => mf_expr(w, x); None => () }
+      for f in fields { mf_expr(w, f.value) }
+    }
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
+    | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EPath(_, _, _) | EUnit(_) => ()
+  }
+}
+
+///|
+/// A mutable field can be replaced through an alias even in the absence of
+/// any direct writes to the path. Use the re-read at unlock (typed even
+/// when the original lock turned type recording on).
+fn mf_stable(tc : TypeChecker, obj : Expr) -> Bool {
+  match obj {
+    EIdent(_, _) => true
+    EField(base, name, _) => {
+      if !mf_stable(tc, base) { return false }
+      match tc_expr_ty_get(tc, expr_span(base)) {
+        Some(TTuple(_)) => true
+        Some(TStruct(n, _)) => {
+          match tc_lookup_struct_info(tc, n) {
+            Some(si) => {
+              let mut i = 0
+              while i < si.field_names.length() {
+                if si.field_names[i] == name { return !si.field_muts[i] }
+                i = i + 1
+              }
+            }
+            None => ()
+          }
+          false
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Exactly the code on the line starting at sp. Only indentation may
+/// precede it; trailing blanks and a line comment stay outside the edit.
+/// The caller matches the whole result (including the final parenthesis).
+fn mf_line(ix : LintFileIndex, sp : Span) -> String {
+  let s = ix.src
+  let start = lint_line_col_to_offset(s, ix.starts, sp.line, sp.col)
+  if start < 0 || sp.col >= DERIVE_COL_BASE { return "" }
+  let mut i = ix.starts[sp.line - 1]
+  while i < start {
+    if s.code_unit_at(i) != 32 && s.code_unit_at(i) != 9 { return "" }
+    i = i + 1
+  }
+  while i < s.length() && s.code_unit_at(i) != 10 { i = i + 1 }
+  // Let the lexer distinguish trailing comments from // inside strings,
+  // including escaped quotes. The last span belongs to EOF.
+  let line = s.slice(start, i)
+  if line.contains("//") {
+    let ls = lex_raw_impl("", line, true)
+    if ls.diagnostics.length() != 0 || ls.ends.length() < 2 { return "" }
+    return line.slice(0, ls.ends[ls.ends.length() - 2])
+  }
+  while i > start && (s.code_unit_at(i - 1) == 32 || s.code_unit_at(i - 1) == 9 || s.code_unit_at(i - 1) == 13) {
+    i = i - 1
+  }
+  s.slice(start, i)
+}
+
+///|
+/// The value can itself contain calls, or parentheses in strings. Parse
+/// this isolated line up to EOF so that a later statement ending in ')'
+/// cannot pass as the rest of the argument. Reject a trailing comma.
+fn mf_unlock_value(line : String, key : String) -> String {
+  let prefix = key + ".unlock("
+  if !line.starts_with(prefix) || !line.ends_with(")") || line.length() <= prefix.length() + 1 ||
+    line.contains("#|") || line.contains("$|") || line.contains("@canon:") { return "" }
+  let value = line.slice(prefix.length(), line.length() - 1)
+  let lexed = lex_raw("", value)
+  let p = parser_new("", value, lexed.tokens, lexed.diagnostics, PARSE_NEST_LIMIT)
+  p_parse_expr(p)
+  if p.diagnostics.length() != 0 || !p_is_eof(p) { return "" }
+  value
+}
+
+///|
+struct MfFile {
+  tc : TypeChecker
+  sites : Map[String, Int]
+  ix : LintFileIndex
+  path : String
+  eol : String
+  groups : Array[(Int, Array[TextEdit])]
+}
+
+///|
+fn mf_pair(
+  f : MfFile, all : MfWalk, params : Array[Param], after : MfWalk,
+  body : Array[Stmt], i : Int, j : Int, idx : Int,
+) -> Unit {
+  let tc = f.tc
+  let (v, is_mut, ann, obj, dot, start) = match body[i] {
+    SLet(n, m, t, EMethodCall(o, "lock", args, d), s) if args.length() == 0 => (n, m, t, o, d, s)
+    _ => return
+  }
+  let (other, args, udot, end) = match body[j] {
+    SExpr(EMethodCall(o, "unlock", a, d), s) if a.length() <= 1 => (o, a, d, s)
+    _ => return
+  }
+  let key = lint_pure_place_path(obj).unwrap_or("")
+  let root = lint_place_root_ident(obj).unwrap_or("")
+  if key == "" || root == v || all.double.contains(key) || all.rebinds.contains(root) ||
+    lint_pure_place_path(other).unwrap_or("") != key || !mf_stable(tc, other) { return }
+  match tc_expr_ty_get(tc, expr_span(obj)) {
+    Some(TMutex(t)) if !ty_has_unresolved(t) && !ty_has_tparam(t) => ()
+    _ => return
+  }
+  if !(tc_expr_ty_get(tc, expr_span(other)) is Some(TMutex(_))) { return }
+  let inside = mf_walk(tc)
+  inside.guard_name = v
+  inside.builtin_ignore = !all.binds.contains("ignore") && !tc.fns.contains("ignore") &&
+    !tc.extern_fns.contains("ignore") && !tc.consts.contains("ignore")
+  let mut k = i + 1
+  while k < j {
+    mf_stmt(inside, body[k])
+    k = k + 1
+  }
+  // The innermost pair must be safe on its own, before a later --fix
+  // round can even consider converting an enclosing lock.
+  inside.payload_owner = v
+  for a in args { mf_expr(inside, a) }
+  if inside.unsafe_body || inside.scoped.contains(key) || inside.binds.contains(root) ||
+    inside.writes.contains(root) || inside.rebinds.contains(v) || (v != "_" && inside.binds.contains(v)) { return }
+  // In-out parameters cannot be captured, even for reading. Ordinary
+  // mutable locals share a cell with a non-spawn closure.
+  for p in params {
+    if p.is_mut && inside.uses.contains(p.name) { return }
+  }
+  if after.uses.contains(v) { return }
+
+  // Only a single top-level, unambiguous Send binding can cross the
+  // boundary, and update already needs its one result for the payload.
+  let edits : Array[TextEdit] = []
+  let mut prefix = ""
+  let mut tail = ""
+  k = i + 1
+  while k < j {
+    match body[k] {
+      SLet(x, m, xt, init, sp) if x != "_" && after.uses.contains(x) => {
+        if tail != "" || args.length() > 0 || x == v || str_arr_contains(key.split("."), x) ||
+          inside.binds.get(x).unwrap_or(0) != 1 || after.binds.contains(x) ||
+          (m && inside.captured.contains(x)) { return }
+        let t = tc_expr_ty_get(tc, expr_span(init)).unwrap_or(TError)
+        if (xt is TyMissing(_) && infer_empty_kind(init) != 0) || !mf_send(tc, t) { return }
+        let outer_mut = after.rebinds.contains(x)
+        if outer_mut && !m { return }
+        if m && outer_mut && !inside.rebinds.contains(x) {
+          let line = mf_line(f.ix, sp)
+          let head = "let mut " + x
+          if sp.file != f.path || !line.starts_with(head) || line.length() <= head.length() ||
+            lint_is_ident_char(line.code_unit_at(head.length())) { return }
+          match lint_make_remove_mut_edit(f.ix.src, f.ix.starts, sp) {
+            Some(edit) => edits.push(edit)
+            None => return
+          }
+        }
+        prefix = (if outer_mut { "let mut " } else { "let " }) + x + " = "
+        tail = x
+      }
+      SLetTuple(names, _, _, _) => {
+        for n in names { if after.uses.contains(n) { return } }
+      }
+      _ => ()
+    }
+    k = k + 1
+  }
+  if start.file != f.path || end.file != f.path || dot.file != f.path || udot.file != f.path ||
+    start.line >= end.line || dot.line != start.line || udot.line != end.line ||
+    udot.col != end.col + key.length() { return }
+  let lhs = "let " + (if is_mut { "mut " } else { "" }) + v
+  let lock = mf_line(f.ix, start)
+  let unlock = mf_line(f.ix, end)
+  let ty = match ann { TyMissing(_) => ""; _ => " : " + type_expr_to_string(ann) }
+  if lock != lhs + ty + " = " + key + ".lock()" ||
+    dot.col != start.col + lock.length() - 7 { return }
+  if args.length() == 1 {
+    tail = mf_unlock_value(unlock, key)
+    if tail == "" { return }
+  } else {
+    if unlock != key + ".unlock()" { return }
+    if tail == "" {
+      match body[j - 1] {
+        SExpr(e, _) => if !(tc_expr_ty_get(tc, expr_span(e)) is Some(TUnit)) { tail = "()" }
+        _ => ()
+      }
+    }
+  }
+  let open = prefix + key + (if args.length() == 1 { ".update" } else { ".with_lock" }) + "(fn(" + v + ") {"
+  let base = f.ix.starts[end.line - 1]
+  let close = if tail == "" { "})" } else { tail + f.eol + f.ix.src.slice(base, base + end.col - 1) + "})" }
+  edits.push(text_edit_replace(f.path, start.line, start.col, start.line, start.col + lock.length(), open, "machine"))
+  edits.push(text_edit_replace(f.path, end.line, end.col, end.line, end.col + unlock.length(), close, "machine"))
+  f.groups.push((idx, edits))
+}
+
+///|
+/// Only the innermost consecutive pair of bare calls is eligible. Any
+/// other bare call inside either statement or the body vetoes it too.
+fn mf_body(f : MfFile, params : Array[Param], body : Array[Stmt]) -> Unit {
+  let all = mf_walk(f.tc)
+  for p in params { mf_bind(all, p.name) }
+  mf_block(all, body)
+  for b in all.blocks {
+    // Accumulate suffix facts once, backwards, even for many locks.
+    let mut j = -1
+    let mut k = b.length()
+    let after = mf_walk(f.tc)
+    let mut i = b.length()
+    while i > 0 {
+      i = i - 1
+      match b[i] {
+        SExpr(EMethodCall(_, "unlock", _, _), _) => j = i
+        SLet(_, _, _, EMethodCall(_, "lock", _, sp), _) => {
+          if j > i + 1 {
+            match f.sites.get(span_key(sp)) {
+              Some(idx) => {
+                while k > j + 1 {
+                  k = k - 1
+                  mf_stmt(after, b[k])
+                }
+                mf_pair(f, all, params, after, b, i, j, idx)
+              }
+              None => ()
+            }
+          }
+          j = -1
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+///|
+/// Edits are all single-line, on distinct lines. Build the preview in
+/// source order, copying each unchanged range once. Reject both groups
+/// touching the same line (e.g. a pattern alternative sharing its body).
+fn mf_preview(f : MfFile, accepted : Array[(Int, Array[TextEdit])]) -> String {
+  let counts : Map[Int, Int] = Map([])
+  for group in f.groups {
+    let (_, es) = group
+    for e in es { counts.set(e.line, counts.get(e.line).unwrap_or(0) + 1) }
+  }
+  let edits : Map[Int, TextEdit] = Map([])
+  for group in f.groups {
+    let (_, es) = group
+    let mut ok = true
+    for e in es { if counts.get(e.line).unwrap_or(0) != 1 { ok = false } }
+    if ok {
+      accepted.push(group)
+      for e in es { edits.set(e.line, e) }
+    }
+  }
+  let lines = edits.keys()
+  lines.sort()
+  let buf = StringBuilder()
+  let mut pos = 0
+  for line in lines {
+    match edits.get(line) {
+      Some(e) => {
+        let start = f.ix.starts[line - 1]
+        sb_write_range(buf, f.ix.src, pos, start + e.col - 1)
+        buf.write_string(e.replacement)
+        pos = start + e.end_col - 1
+      }
+      None => ()
+    }
+  }
+  sb_write_range(buf, f.ix.src, pos, f.ix.src.length())
+  buf.to_string()
+}
+
+///|
+/// Compare diagnostics without positions, which may shift in the preview.
+/// Keep multiplicities so that losing or gaining a duplicate also vetoes a file.
+fn mf_other(other : Map[String, Map[String, Int]], d : Diagnostic, delta : Int) -> Unit {
+  let counts = match other.get(d.file) {
+    Some(m) => m
+    None => {
+      let m : Map[String, Int] = Map([])
+      other.set(d.file, m)
+      m
+    }
+  }
+  let key = d.code + "\x00" + d.message
+  let n = counts.get(key).unwrap_or(0) + delta
+  if n == 0 { counts.remove(key) } else { counts.set(key, n) }
+}
+
+///|
+/// Count every diagnostic, including those reported outside edited files
+/// and those with no source path. Only recorded lock errors can disappear.
+fn mf_balance(
+  cr : CheckedPackage, remaining : Map[String, Int],
+  other : Map[String, Map[String, Int]], delta : Int,
+) -> Unit {
+  let mut i = 0
+  while i < cr.diagnostics.length() {
+    let d = cr.diagnostics[i]
+    let lock = match cr.tc.lock_sites {
+      Some(s) => s.get(span_key(span_new(d.file, d.line, d.col))).unwrap_or(-1) == i
+      None => false
+    }
+    if d.code == "E_NOT_SEND" && lock {
+      remaining.set(d.file, remaining.get(d.file).unwrap_or(0) + delta)
+    } else {
+      mf_other(other, d, delta)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Check the exact batch to be applied. The AST entry point never invokes
+/// this edit pass. If a preview fails locally, restore its original bytes
+/// and recheck the survivors together once in that restored context.
+fn mf_validate(
+  cr : CheckedPackage, sources : Array[String], imported : Array[ImportedPkg],
+  aliases : Array[String], targets : Array[String], previews : Map[String, String],
+  removed : Map[String, Int],
+) -> Bool {
+  let mut retry = false
+  while previews.length() > 0 {
+    let bad : Map[String, Bool] = Map([])
+    let parsed : Array[SourceFile] = []
+    let mut i = 0
+    while i < cr.pkg.files.length() {
+      let path = cr.pkg.files[i].path
+      let pr = parse_source(path, previews.get(path).unwrap_or(sources[i]))
+      // Unedited files were parsed from these same bytes in the original.
+      if previews.contains(path) && pr.diagnostics.length() != 0 { bad.set(path, true) }
+      parsed.push(pr.file)
+      i = i + 1
+    }
+    let pkg = Package::{ name: cr.pkg.name, files: parsed }
+    let check = check_package_with_imports_mapped(pkg, [], imported, aliases, targets, cr.tc.multi_pkg, false)
+    let remaining : Map[String, Int] = Map([])
+    let other : Map[String, Map[String, Int]] = Map([])
+    mf_balance(cr, remaining, other, 1)
+    mf_balance(check, remaining, other, -1)
+    for path in previews.keys() {
+      remaining.set(path, remaining.get(path).unwrap_or(0) - removed.get(path).unwrap_or(0))
+    }
+    for path in remaining.keys() {
+      if remaining.get(path).unwrap_or(-1) != 0 { bad.set(path, true) }
+    }
+    for path in other.keys() {
+      match other.get(path) {
+        Some(counts) if counts.length() == 0 => ()
+        _ => bad.set(path, true)
+      }
+    }
+    if bad.length() == 0 { return true }
+    if retry { return false }
+    for path in bad.keys() {
+      if !previews.contains(path) { return false }
+      previews.remove(path)
+    }
+    retry = true
+  }
+  false
+}
+
+///|
+/// Never trust recovered syntax or race another kind of machine edit.
+/// Re-check the indices: speculative inference can roll diagnostics back.
+fn mf_attach(
+  cr : CheckedPackage, sources : Array[String], parse_diags : Array[Diagnostic],
+  imported : Array[ImportedPkg], aliases : Array[String], targets : Array[String],
+) -> Unit {
+  let tc = cr.tc
+  let recorded = match tc.lock_sites { Some(s) => s; None => return }
+  let sites : Map[String, Int] = Map([])
+  if cr.pkg.files.length() != sources.length() { return }
+  let skip : Map[String, Bool] = Map([])
+  let candidates : Map[String, Bool] = Map([])
+  let removed : Map[String, Int] = Map([])
+  for d in parse_diags { skip.set(d.file, true) }
+  let mut i = 0
+  while i < cr.diagnostics.length() {
+    let d = cr.diagnostics[i]
+    for e in d.edits {
+      if e.applicability == "machine" { skip.set(e.file, true) }
+    }
+    let key = span_key(span_new(d.file, d.line, d.col))
+    if recorded.get(key).unwrap_or(-1) == i && d.code == "E_NOT_SEND" && d.edits.length() == 0 {
+      sites.set(key, i)
+      candidates.set(d.file, true)
+    }
+    i = i + 1
+  }
+  let groups : Array[(Int, Array[TextEdit])] = []
+  let previews : Map[String, String] = Map([])
+  i = 0
+  while i < cr.pkg.files.length() {
+    let file = cr.pkg.files[i]
+    let src = sources[i]
+    i = i + 1
+    if skip.contains(file.path) || !candidates.contains(file.path) { continue }
+    let f = MfFile::{
+      tc, sites, ix: LintFileIndex::{ src, starts: lint_line_starts(src) },
+      path: file.path, eol: file.import_eol, groups: [],
+    }
+    for decl in file.decls {
+      match decl {
+        DFn(fd) => mf_body(f, fd.params, fd.body)
+        DImpl(id) => { for md in id.methods { mf_body(f, md.params, md.body) } }
+        DTest(td) => mf_body(f, td.params, td.body)
+        DExternFn(ed) => mf_body(f, ed.params, ed.body)
+        DConst(cd) => mf_body(f, [], [SExpr(cd.value, cd.span)])
+        _ => ()
+      }
+    }
+    if f.groups.length() > 0 {
+      let before = groups.length()
+      let preview = mf_preview(f, groups)
+      let count = groups.length() - before
+      if count > 0 {
+        previews.set(f.path, preview)
+        removed.set(f.path, count)
+      }
+    }
+  }
+  if groups.length() == 0 { return }
+  if !mf_validate(cr, sources, imported, aliases, targets, previews, removed) { return }
+  for group in groups {
+    let (idx, es) = group
+    if previews.contains(cr.diagnostics[idx].file) {
+      for e in es { tc_add_edit_at(tc, idx, e) }
+    }
+  }
+}

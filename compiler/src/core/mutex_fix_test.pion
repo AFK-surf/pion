@@ -1,0 +1,289 @@
+///|
+fn mx_fixed(src : String, count : Int) -> String {
+  let (_, js, ds) = check_one(src)
+  let mut n = 0
+  for d in ds {
+    assert_true(d.code == "E_NOT_SEND" && d.fixit.contains("with_lock"), src + js)
+    for e in d.edits {
+      assert_true(e.applicability == "machine", js)
+      n = n + 1
+    }
+  }
+  assert_true(n == count && ds.length() > 0, src + js)
+  let fixed = lt_apply_machine_edits(src, "test.pion", ds)
+  if count == 0 {
+    assert_eq(fixed, src)
+  } else {
+    let (ok, result, _) = check_one(fixed)
+    assert_true(ok, fixed + result)
+    assert_true(!lt_has_code(lt_lint_one(fixed), "L_UNUSED_MUT"), fixed)
+  }
+  fixed
+}
+
+///|
+test "mutex fix: exact source, comments, nested control and unit tail" {
+  let head = "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n"
+  let body = "  // keep λ\n\n  v.push(1)\n  v.copy()\n"
+  for nl in ["\n", "\r\n"] {
+    let src = head + "  let mut v : Array[Int] = m.lock() // enter\n" + body + "  m.unlock()  // leave\n}"
+    let want = head + "  m.with_lock(fn(v) { // enter\n" + body + "  ()\n  })  // leave\n}"
+    assert_eq(mx_fixed(src.replace("\n", nl), 2), want.replace("\n", nl))
+  }
+  let unit = head + "  let _ = m.lock()\n  ignore(1)\n  m.unlock()\n}"
+  assert_eq(mx_fixed(unit, 2), head + "  m.with_lock(fn(_) {\n  ignore(1)\n  })\n}")
+  let nested =
+    #|struct Box { m : Mutex[Array[Int]] }
+    #|pub fn Box::run(self : Box) -> Unit {
+    #|  let go = fn() -> Unit {
+    #|    while true {
+    #|      if true {
+    #|        match 1 {
+    #|          _ => {
+    #|            let v = self.m.lock()
+    #|            while true { if true { break } else { continue } }
+    #|            let read = fn() -> Int { return 5 }
+    #|            v.push(read())
+    #|            self.m.unlock(v.copy())
+    #|          }
+    #|        }
+    #|      }
+    #|      break
+    #|    }
+    #|  }
+    #|  go()
+    #|}
+  let rewritten = mx_fixed(nested, 2)
+  assert_true(rewritten.contains("self.m.update(fn(v) {") && rewritten.contains("v.copy()\n            })"), rewritten)
+  let tuple = "pub fn f(p : (Mutex[Array[Int]], Int)) -> Unit {\n  let v = p.0.lock()\n  v.push(p.1)\n  p.0.unlock()\n}"
+  assert_true(mx_fixed(tuple, 2).contains("p.0.with_lock(fn(v) {"), tuple)
+}
+
+///|
+test "mutex fix: one Send result, exact mut placement, outer local and in-out captures" {
+  let head = "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n"
+  let enter = "  let v = m.lock()\n"
+  let leave = "  m.unlock()\n"
+  for c in [
+    ("let x = v.length()", "", "", "let x = v.length()", 2),
+    ("let x : Option[Int] = None", "", "", "let x : Option[Int] = None", 2),
+    ("let x = v.to_imm()", "", "", "let x = v.to_imm()", 2),
+    ("let mut x = v.length()", "  x += 1\n", "", "let mut x = v.length()", 2),
+    ("let mut x = v.length()", "  x += 1\n", "  x += 2\n", "let mut x = v.length()", 2),
+    ("let mut x = v.length()", "", "  x += 2\n", "let x = v.length()", 3),
+  ] {
+    let (decl, inner, outer, keep, n) = c
+    let rest = outer + "  ignore(x)\n}"
+    let src = head + enter + "  " + decl + "\n" + inner + leave + rest
+    let prefix = if outer == "" { "  let x" } else { "  let mut x" }
+    assert_eq(mx_fixed(src, n), head + prefix + " = m.with_lock(fn(v) {\n  " + keep + "\n" + inner + "  x\n  })\n" + rest)
+  }
+  let box = "val struct Count { n : Int }\n" + head + enter + "  let x = Count::{ n: v.length() }\n" + leave + "  ignore(x.n)\n}"
+  assert_true(mx_fixed(box, 2).contains("let x = m.with_lock("), box)
+  let local = head + "  let mut total = 0\n" + enter + "  total += v.length()\n" + leave + "  ignore(total)\n}"
+  assert_true(mx_fixed(local, 2).contains("total += v.length()"), local)
+  let param = "pub fn f(m : Mutex[Array[Int]], mut p : Int) -> Unit {\n" + enter
+  let _ = mx_fixed(param + "  p = v.length()\n" + leave + "}", 0)
+  let _ = mx_fixed(param + "  v.push(p)\n" + leave + "}", 0)
+  let _ = mx_fixed(param + "  v.push(1)\n  m.unlock([p])\n}", 0)
+  let _ = mx_fixed(param + "  v.push(1)\n" + leave + "  p = 2\n}", 2)
+}
+
+///|
+test "mutex fix: unsafe control, aliasing, escape, lock order and layouts stay byte-identical" {
+  let head = "pub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]]) -> Unit {\n"
+  let enter = "  let v = m.lock()\n"
+  let leave = "  m.unlock()\n"
+  for code in [
+    enter + leave,
+    enter + "  v.push(1)\n",
+    enter + "  if true { return }\n" + leave,
+    "  while true {\n" + enter + "  break\n" + leave + "  }\n",
+    "  while true {\n" + enter + "  continue\n" + leave + "  }\n",
+    enter + "  let x = v.length()\n  let y = x + 1\n" + leave + "  ignore((x, y))\n",
+    enter + "  let (x, y) = (v.length(), 2)\n" + leave + "  ignore(x)\n",
+    enter + "  let x = v.copy()\n" + leave + "  ignore(x)\n",
+    enter + "  let x = v.length()\n  m.unlock(v)\n  ignore(x)\n",
+    enter + "  v.push(1)\n" + leave + "  ignore(v)\n",
+    "  let mut v = m.lock()\n  v = [1]\n" + leave,
+    "  let mut x = [0]\n" + enter + "  x = v\n" + leave,
+    "  let mut a = m\n  let v = a.lock()\n  a = b\n  a.unlock()\n",
+    enter + "  let m = b\n" + leave,
+    enter + "  m.with_lock(fn(t) { t.push(1) })\n" + leave,
+    enter + "  let q = m.lock()\n  q.push(1)\n" + leave + leave,
+    enter + "  let q = b.lock()\n  q.push(1)\n" + leave + "  b.unlock()\n",
+    enter + "  v.push(1)\n  m.unlock(b.lock())\n",
+    enter + "  v.push(1)\n  m.unlock(v); ignore(1)\n",
+    "  true; let v = m.lock()\n  v.push(1)\n" + leave,
+    "  let v = m\n    .lock()\n  v.push(1)\n" + leave,
+    enter + "  v.push(1)\n  m.unlock(\n    v)\n",
+    enter + "  let mut  x = v.length()\n" + leave + "  x += 1\n",
+  ] {
+    let _ = mx_fixed(head + code + "}", 0)
+  }
+  let opt = "pub fn f(m : Mutex[Array[Int]], r : Option[Int]) -> Option[Int] {\n" + enter
+  let _ = mx_fixed(opt + "  v.push(r?)\n" + leave + "  r\n}", 0)
+  let _ = mx_fixed(opt + "  v.push(1)\n  m.unlock([r?])\n  r\n}", 0)
+  let _ = mx_fixed("pub fn f(m : Mutex[(Array[Int], Int)]) -> Unit {\n  let (v, n) = m.lock()\n  v.push(n)\n" + leave + "}", 0)
+  let src = head + enter + "  v.push(1)\n" + leave + "}\nfn broken(\n"
+  let (_, js, ds) = check_one(src)
+  assert_true(lt_has_code(ds, "E_PARSE") && lt_has_code(ds, "E_NOT_SEND"), js)
+  for d in ds { if d.code == "E_NOT_SEND" { assert_eq(d.edits.length(), 0) } }
+}
+
+///|
+test "mutex fix: package context, imported symbols and inference across the lock boundary" {
+  let dep = lt_make_dep_pkg("dep", "pub fn value() -> Int { 2 }\n")
+  let helper = "fn local(x : Option[Int]) -> Int { x.unwrap_or(0) }\n"
+  let skip =
+    #|pub fn skip(m : Mutex[Array[Int]]) -> Int {
+    #|  let v = m.lock()
+    #|  let x = None
+    #|  m.unlock()
+    #|  local(x)
+    #|}
+  let good =
+    #|import "dep"
+    #|pub fn good(m : Mutex[Array[Int]]) -> Int {
+    #|  let v = m.lock()
+    #|  v.push(local(Some(dep::value())))
+    #|  let x = v.length()
+    #|  m.unlock()
+    #|  x
+    #|}
+  let paths = ["helper.pion", "skip.pion", "good.pion"]
+  let cr = check_source_files_with_imports("app", paths, [helper, skip, good], [dep], true)
+  let ds = cr.diagnostics
+  assert_true(ds.length() == 2 && lt_count_code(ds, "E_NOT_SEND") == 2, check_result_to_json(ds))
+  assert_eq(lt_apply_machine_edits(skip, paths[1], ds), skip)
+  let fixed = lt_apply_machine_edits(good, paths[2], ds)
+  assert_true(fixed.contains("let x = m.with_lock(fn(v) {"), check_result_to_json(ds))
+  let again = check_source_files_with_imports("app", paths, [helper, skip, fixed], [dep], true)
+  assert_true(again.diagnostics.length() == 1 && again.diagnostics[0].file == paths[1], check_result_to_json(again.diagnostics))
+  let clean = check_source_files_full("clean", ["ok.pion"], [helper])
+  assert_true(clean.tc.lock_sites is None, "clean checks never allocate the lock-site table")
+}
+
+///|
+test "mutex fix: no hidden writes, in-out receivers or retained arguments" {
+  let head = "pub fn f(m : Mutex[Array[Int]]) -> Unit {\n"
+  let enter = "  let v = m.lock()\n"
+  let leave = "  m.unlock()\n}"
+  let _ = mx_fixed(head + enter + "  ignore(v)\n" + leave, 2)
+  let _ = mx_fixed(head + "  let sink : Array[Array[Int]] = []\n" + enter + "  sink.push(v)\n" + leave, 0)
+  let _ = mx_fixed(head + "  let sink = [[0]]\n" + enter + "  sink[0] = v\n" + leave, 0)
+  let _ = mx_fixed("fn clear(mut x : Array[Int]) -> Unit { x = [] }\n" + head + "  let mut v = m.lock()\n  clear(mut v)\n" + leave, 0)
+  let _ = mx_fixed("struct Box { mut m : Mutex[Array[Int]] }\npub fn f(s : Box) -> Unit {\n  let v = s.m.lock()\n  v.push(1)\n  s.m.unlock()\n}", 0)
+}
+
+///|
+test "mutex fix: preserve top-level and capture errors including all maybe edits" {
+  let src =
+    #|let G : Array[Int] = []
+    #|pub fn main(w : World) -> Int {
+    #|  let local : Array[Int] = [1]
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { G.push(1) })
+    #|    spawn(s, fn() -> Unit { local.push(2) })
+    #|  })
+    #|  let m = Mutex::new([1])
+    #|  let v = m.lock()
+    #|  v.push(3)
+    #|  m.unlock()
+    #|  0
+    #|}
+  let (_, js, ds) = check_one(src)
+  let keep : Array[Diagnostic] = []
+  let mut suggestions = 0
+  for d in ds {
+    assert_true(d.code == "E_NOT_SEND", js)
+    if d.message.contains("Mutex::lock()") { continue }
+    keep.push(d)
+    for e in d.edits {
+      assert_eq(e.applicability, "maybe")
+      suggestions = suggestions + 1
+    }
+  }
+  assert_eq(keep.length(), 2)
+  assert_eq(suggestions, 4)
+  let fixed = lt_apply_machine_edits(src, "test.pion", ds)
+  assert_eq(fixed, src.replace("let v = m.lock()", "m.with_lock(fn(v) {").replace("m.unlock()", "})"))
+  let (_, again, after) = check_one(fixed)
+  assert_eq(check_result_to_json(after), check_result_to_json(keep))
+  assert_true(lt_apply_machine_edits(fixed, "test.pion", after) == fixed, again)
+}
+
+///|
+test "mutex fix: update and unlock cannot transfer a non-Send payload to another lock" {
+  let head = "pub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]]) -> Unit {\n  let v = m.lock()\n"
+  let end = "\n  m.unlock()\n}"
+  for body in [
+    "  b.update(fn(_) { v })",
+    "  b.update(fn(w) { if true { v } else { w } })",
+    "  let alias = v\n  b.update(fn(_) { alias })",
+    "  let w = b.lock()\n  ignore(w)\n  b.unlock(v)",
+    "  let w = b.lock()\n  ignore(w)\n  b.unlock(if true { v } else { w })",
+  ] {
+    let _ = mx_fixed(head + body + end, 0)
+  }
+  let boxed = "struct Box { xs : Array[Int] }\n" + head.replace("b : Mutex[Array[Int]]", "b : Mutex[Box]")
+  let _ = mx_fixed(boxed + "  b.update(fn(_) { Box::{ xs: v } })" + end, 0)
+  let _ = mx_fixed(head + "  b.update(fn(w) { w.push(1); w })" + end, 2)
+}
+
+///|
+test "mutex fix: quoted slashes and escaped quotes before a real line comment" {
+  let head = "pub fn f(m : Mutex[Array[String]]) -> Unit {\n"
+  for value in ["[\"https://example.com\"]", "[\"a)//b\"]", "[\"a\\\"//b\"]"] {
+    for suffix in ["", " // comment"] {
+      let src = head + "  let v = m.lock()\n  v.clear()\n  m.unlock(" + value + ")" + suffix + "\n}"
+      let want = head + "  m.update(fn(v) {\n  v.clear()\n  " + value + "\n  })" + suffix + "\n}"
+      assert_eq(mx_fixed(src, 2), want)
+    }
+  }
+}
+
+///|
+test "mutex fix: restore a failed file and validate the surviving batch in its original context" {
+  let a = "fn a() -> Int { 1 }\n"
+  let b = "pub fn b() -> Int { a() }\n"
+  let sources = [a, b]
+  let cr = check_source_files_full("app", ["a.pion", "b.pion"], sources)
+  assert_eq(cr.diagnostics.length(), 0)
+  // Inject previews directly so that changes to an unedited sibling,
+  // package-level errors and errors exclusive to the retry are observable.
+  let previews : Map[String, String] = Map([])
+  let counts : Map[String, Int] = Map([])
+  previews.set("a.pion", "fn a() -> String { \"x\" }\n")
+  assert_true(!mf_validate(cr, sources, [], [], [], previews, counts), "unedited b now fails")
+  previews.set("a.pion", "fn a() -> String { 1 }\n")
+  previews.set("b.pion", "pub fn b() -> String { a() }\n")
+  assert_true(!mf_validate(cr, sources, [], [], [], previews, counts), "b fails after restoring a")
+  previews.set("a.pion", "fn a() -> String { 1 }\n")
+  previews.set("b.pion", "pub fn b() -> Int { 2 }\n")
+  assert_true(mf_validate(cr, sources, [], [], [], previews, counts), "independent b survives")
+  assert_true(!previews.contains("a.pion") && previews.contains("b.pion"), "restore only a")
+  previews.set("a.pion", a + ")\n")
+  assert_true(mf_validate(cr, sources, [], [], [], previews, counts), "recover after parse failure")
+  assert_true(!previews.contains("a.pion") && previews.contains("b.pion"), "restore malformed a")
+  cr.diagnostics.push(diag_new(span_new("", 0, 0), "E_CONST_CYCLE", "cycle", "", "", ""))
+  assert_true(!mf_validate(cr, sources, [], [], [], previews, counts), "lost unattributed error")
+
+  let broken = "pub fn b() -> Int { \"x\" }\n"
+  let prior = check_source_files_full("app", ["a.pion", "b.pion"], [a, broken])
+  assert_eq(prior.diagnostics.length(), 1)
+  previews.remove("b.pion")
+  previews.set("a.pion", "fn a() -> Int { 2 }\n")
+  assert_true(mf_validate(prior, [a, broken], [], [], [], previews, counts), "unchanged sibling error")
+  prior.diagnostics.push(prior.diagnostics[0])
+  assert_true(!mf_validate(prior, [a, broken], [], [], [], previews, counts), "lost duplicate in sibling")
+
+  // Real edits in both files. Converting wrong would silently erase its
+  // annotation error. Keep its lock and publish the sibling's two edits.
+  let wrong = "pub fn wrong(m : Mutex[Array[Int]]) -> Unit {\n  let v : String = m.lock()\n  ignore(v)\n  m.unlock()\n}"
+  let good = "pub fn good(m : Mutex[Array[Int]]) -> Unit {\n  let v = m.lock()\n  v.push(1)\n  m.unlock()\n}"
+  let ds = check_source_files("app", ["a.pion", "b.pion"], [wrong, good]).diagnostics
+  assert_eq(lt_count_code(ds, "E_NOT_SEND"), 2)
+  assert_eq(lt_apply_machine_edits(wrong, "a.pion", ds), wrong)
+  assert_eq(lt_apply_machine_edits(good, "b.pion", ds), good.replace("let v = m.lock()", "m.with_lock(fn(v) {").replace("m.unlock()", "})"))
+}

@@ -256,6 +256,20 @@ A thread boundary such as `spawn` or `#any_thread` cannot share mutable `!Send` 
 
 Mutex: a bare `m.lock()` on a `Mutex[T]` whose `T` is `!Send` (a mutable reference would escape past `unlock()`), or a `with_lock` callback returning a `!Send` value that could alias the guarded payload. Access the payload through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`.
 
+`pionc check --fix` can migrate a nonempty same-block pair on a stable path, with the `let v = m.lock()` and `m.unlock(...)` statements each on its own line.
+It keeps the body and trailing comments, uses `update` for `unlock(value)`, and can return one simple `Send` binding through `with_lock` for `unlock()`.
+Use `--include-tests` for test files. Nested pairs are eligible inside out.
+
+When no edit is offered, keep early exits in the caller by returning a decision or a `Result` from the callback.
+Copy an in-out parameter to a local before capturing it, and write back a returned value after the call.
+For several outputs, return a tuple of `Send` values. For mutable data, finish using it under the lock or return an immutable snapshot such as `v.to_imm()`.
+Annotate bindings that rely on later uses for inference (e.g. `let x : Option[Int] = None`), and separate interleaved locks by hand after checking their acquisition order.
+Resolve syntax errors and other machine edits in the file first.
+Keep each mutable payload under its own lock. Avoid returning another lock's payload from `update` or passing it to `unlock`.
+Other errors and `"maybe"` suggestions can coexist with a fix if the entire package retains the same unrelated diagnostics, including their counts.
+When only edited files fail the preview, the checker restores them and rechecks the remaining edits once.
+Changes to diagnostics in unedited files or without a file, or a failed recheck, cancel the batch.
+
 `#any_thread` `extern "C" fn`: its parameters and return value must be `Send`, and it must not reach a mutable `!Send` top-level `let`, directly or through any fn or export it calls (unmarked ones included). Keep such state in `Mutex` / `AtomicInt` / `#thread_local`; `move` does not apply. An unmarked bodied `extern "C" fn` has no static entry check of its own (its host must follow the runtime threading contract), but its body is still traced whenever a `spawn` or an `#any_thread` fn reaches it.
 
 `Strong[T]` / `Weak[T]` belong to one thread: rejected in `spawn`, `Channel`, `Mutex`, and top-level `let` (`move` or not), and in packages using them so are closures, `dyn Trait`, and generic values unless a literal closure captures none.

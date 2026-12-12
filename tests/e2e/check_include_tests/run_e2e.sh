@@ -180,4 +180,223 @@ for src in \
   cmp -s lib.pion "$TMP/remove.orig" || fail "--fix removed a derive name: $(cat lib.pion)"
 done
 
+# 10. Bare non-Send locks. Only the inner pair can change on round one.
+# Keep the test view separate so it also exercises --include-tests.
+MX="$TMP/mutex"
+mkdir -p "$MX"
+cd "$MX"
+printf '[package]\nname = "mx"\n' > pion.toml
+cat > main.pion <<'EOF'
+val struct Count { n : Int }
+
+pub fn main(world : World) -> Int {
+  let a = Mutex::new([1])
+  let b = Mutex::new([2])
+  let va = a.lock() // outer
+  let vb = b.lock()
+  vb.push(va.length())
+  b.unlock()
+  a.unlock() // done
+  let u = a.lock()
+  u.push(2)
+  a.unlock([u.length(), 9])
+  let p = a.lock()
+  let mut x = p[0]
+  a.unlock()
+  x += 1
+  let q = b.lock()
+  let mut y = q.length()
+  y += 1
+  b.unlock()
+  let s = a.lock()
+  let row = Count::{ n: s[1] }
+  a.unlock()
+  let t = b.lock()
+  let snapshot = t.to_imm()
+  b.unlock()
+  let _ = a.lock()
+  let zero : Option[Int] = None
+  a.unlock()
+  let mut total = 0
+  while total == 0 {
+    if x > 0 {
+      match zero {
+        None => {
+          let w = a.lock()
+          total += w.length()
+          w.pop()
+          a.unlock()
+        }
+        Some(n) => { total += n }
+      }
+    }
+  }
+  io_println(world, (x + y + row.n + snapshot[1] + total).to_string())
+  0
+}
+EOF
+cat > "$TMP/manual.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let a = Mutex::new([1])
+  let b = Mutex::new([2])
+  a.with_lock(fn(va) { b.with_lock(fn(vb) { vb.push(va.length()) }) })
+  a.update(fn(u) { u.push(2); [u.length(), 9] })
+  let x = a.with_lock(fn(p) { p[0] }) + 1
+  let y = b.with_lock(fn(q) { q.length() + 1 })
+  let row = a.with_lock(fn(s) { s[1] })
+  let snapshot = b.with_lock(fn(t) { t.to_imm() })
+  let total = a.with_lock(fn(w) { let n = w.length(); w.pop(); n })
+  io_println(world, (x + y + row + snapshot[1] + total).to_string())
+  0
+}
+EOF
+printf 'test "pair" {\r\n  let m = Mutex::new([1])\r\n  let v = m.lock()\r\n  v.push(2)\r\n  m.unlock(v) // keep\r\n}' > main_test.pion
+cp main_test.pion "$TMP/orig"
+run 0 "$PIONC" check --fix --json
+has "$OUT" '"fixed":19'
+cmp main_test.pion "$TMP/orig"
+grep -q 'a.with_lock(fn(va) { // outer' main.pion || fail "lost opening comment"
+grep -q '}) // done' main.pion || fail "lost closing comment"
+run 0 "$PIONC" check --fix --include-tests --json
+has "$OUT" '"fixed":2'
+printf 'test "pair" {\r\n  let m = Mutex::new([1])\r\n  m.update(fn(v) {\r\n  v.push(2)\r\n  v\r\n  }) // keep\r\n}' > "$TMP/want"
+cmp main_test.pion "$TMP/want"
+cp main.pion "$TMP/fixed"
+run 0 "$PIONC" check --include-tests --json
+run 0 "$PIONC" check --fix --include-tests --json
+has "$OUT" '"fixed":0'
+cmp main.pion "$TMP/fixed"
+cmp main_test.pion "$TMP/want"
+run 0 "$PIONC" lint --json
+has "$OUT" '"diagnostics":[]'
+run 0 "$PIONC" run "$TMP/manual.pion"
+[ "$OUT" = 18 ] || fail "manual mutex result: $OUT"
+manual=$OUT
+run 0 "$PIONC" run main.pion
+[ "$OUT" = "$manual" ] || fail "fixed mutex result: $OUT"
+echo "mutex: 9 pairs, 19 edits + 2 test edits, repeat 0, lint clean, run = manual = $OUT"
+
+# 11. Independent refusals. A parse error or a type error in one case
+# must not mask a mistaken edit in another.
+rm main_test.pion
+for body in \
+  'let v = m.lock()\nreturn\nm.unlock()' \
+  'while true {\nlet v = m.lock()\nbreak\nm.unlock()\n}' \
+  'while true {\nlet v = m.lock()\ncontinue\nm.unlock()\n}' \
+  'let v = m.lock()\nlet x = v[0]\nlet y = v.length()\nm.unlock()\nignore((x, y))' \
+  'let v = m.lock()\nlet x = v.copy()\nm.unlock()\nignore(x)' \
+  'let v = m.lock()\nv.push(1)\nm.unlock()\nignore(v)' \
+  'let mut v = m.lock()\nv = [1]\nm.unlock()' \
+  'let mut a = m\nlet v = a.lock()\na = b\na.unlock()' \
+  'let v = m.lock()\nlet w = b.lock()\nw.push(2)\nm.unlock()\nb.unlock()' \
+  'let v = m.lock()\nlet w = m.lock()\nw.push(2)\nm.unlock()\nm.unlock()' \
+  'let mut x = [0]\nlet v = m.lock()\nx = v\nm.unlock()' \
+  'let v = m.lock()\nv.push(p)\nm.unlock()' \
+  'true; let v = m.lock()\nv.push(1)\nm.unlock()' \
+  'let v = m.lock()\nm.unlock()' \
+  'let v = m.lock()\nv.push(1)' \
+  'let v = m.lock()\nv.push(1)\nm.unlock()\n}\nfn bad(\n'; do
+  printf 'pub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]], mut p : Int) -> Unit {\n%b\n}\n' "$body" > main.pion
+  cp main.pion "$TMP/orig"
+  run 1 "$PIONC" check --fix --json
+  has "$OUT" '"fixed":0'
+  has "$OUT" E_NOT_SEND
+  hasnt "$OUT" '"applicability":"machine"'
+  cmp main.pion "$TMP/orig"
+done
+printf 'pub fn f(m : Mutex[Array[Int]], r : Option[Int]) -> Option[Int] {\nlet v = m.lock()\nv.push(r?)\nm.unlock()\nr\n}\n' > main.pion
+printf 'pub fn g(m : Mutex[(Array[Int], Int)]) -> Unit {\nlet (v, n) = m.lock()\nv.push(n)\nm.unlock()\n}\n' >> main.pion
+cp main.pion "$TMP/orig"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":0'
+has "$OUT" E_NOT_SEND
+cmp main.pion "$TMP/orig"
+echo "mutex: 18 refusals, exit 1, zero edits, unchanged bytes"
+
+# 12. Another file's lock can be fixed even when an unannotated None
+# needs a type from outside the proposed callback. Both call a sibling.
+printf 'fn take(x : Option[Int]) -> Int { x.unwrap_or(0) }\n' > helper.pion
+printf 'pub fn skip(m : Mutex[Array[Int]]) -> Int {\nlet v = m.lock()\nlet x = None\nm.unlock()\ntake(x)\n}\n' > main.pion
+printf 'pub fn good(m : Mutex[Array[Int]]) -> Unit {\nlet v = m.lock()\nv.push(take(None))\nm.unlock()\n}\n' > good.pion
+cp main.pion "$TMP/orig"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":2'
+has "$OUT" E_NOT_SEND
+cmp main.pion "$TMP/orig"
+grep -q 'm.with_lock(fn(v) {' good.pion || fail "sibling lock skipped"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":0'
+cmp main.pion "$TMP/orig"
+echo "mutex: package preflight preserved untyped None and fixed sibling"
+
+# 13. The lock is the only machine fix in a file with two unrelated
+# E_NOT_SEND errors. Preserve the global and the suggested local wrapper.
+rm helper.pion good.pion
+cat > main.pion <<'EOF'
+let G : Array[Int] = []
+pub fn main(w : World) -> Int {
+  let local : Array[Int] = [1]
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { G.push(1) })
+    spawn(s, fn() -> Unit { local.push(2) })
+  })
+  let m = Mutex::new([1])
+  let v = m.lock()
+  v.push(3)
+  m.unlock()
+  0
+}
+EOF
+sed -e 's/let v = m\.lock()/m.with_lock(fn(v) {/' -e 's/m\.unlock()/})/' main.pion > "$TMP/want"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":2'
+has "$OUT" 'cannot access mutable top-level'
+has "$OUT" 'cannot capture non-Send'
+has "$OUT" '"applicability":"maybe"'
+hasnt "$OUT" '"applicability":"machine"'
+cmp main.pion "$TMP/want"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":0'
+has "$OUT" 'cannot access mutable top-level'
+has "$OUT" '"applicability":"maybe"'
+cmp main.pion "$TMP/want"
+echo "mutex: fixed only the lock, retained both spawn errors and maybe edits, repeat 0"
+
+# 14. Neither a nested update nor the first pass over an inner unlock
+# may publish another lock's mutable payload.
+for body in \
+  'b.update(fn(_) { v })' \
+  'c.update(fn(_) { Box::{ xs: v } })' \
+  'b.update(fn(w) { if true { v } else { w } })' \
+  'let w = b.lock()\nignore(w)\nb.unlock(v)'; do
+  printf 'struct Box { xs : Array[Int] }\npub fn f(m : Mutex[Array[Int]], b : Mutex[Array[Int]], c : Mutex[Box]) -> Unit {\nlet v = m.lock()\n%b\nm.unlock()\n}\n' "$body" > main.pion
+  cp main.pion "$TMP/orig"
+  run 1 "$PIONC" check --fix --json
+  has "$OUT" '"fixed":0'
+  has "$OUT" E_NOT_SEND
+  hasnt "$OUT" '"applicability":"machine"'
+  cmp main.pion "$TMP/orig"
+done
+echo "mutex: 4 cross-lock aliases rejected, exit 1, zero edits, unchanged bytes"
+
+# 15. Dropping the annotation on v would erase an unrelated error.
+# Restore that file, keep the sibling error and fix only the independent pair.
+printf 'pub fn wrong(m : Mutex[Array[Int]]) -> Unit {\n  let v : String = m.lock()\n  ignore(v)\n  m.unlock()\n}\n' > main.pion
+printf 'pub fn sibling() -> Unit { let x : Int = "unchanged"; ignore(x) }\n' > sibling.pion
+printf 'pub fn good(m : Mutex[Array[String]]) -> Unit {\n  let v = m.lock()\n  v.clear()\n  m.unlock(["https://example.com", "a)//b"]) // keep\n}\n' > good.pion
+cp main.pion "$TMP/orig"
+cp sibling.pion "$TMP/sibling"
+printf 'pub fn good(m : Mutex[Array[String]]) -> Unit {\n  m.update(fn(v) {\n  v.clear()\n  ["https://example.com", "a)//b"]\n  }) // keep\n}\n' > "$TMP/want"
+run 1 "$PIONC" check --fix --json
+has "$OUT" '"fixed":2'
+has "$OUT" E_NOT_SEND
+has "$OUT" E_TYPE_MISMATCH
+has "$OUT" sibling.pion
+has "$OUT" 'type mismatch in `let x`'
+hasnt "$OUT" '"applicability":"machine"'
+cmp main.pion "$TMP/orig"
+cmp sibling.pion "$TMP/sibling"
+cmp good.pion "$TMP/want"
+echo "mutex: restored failed preview, kept sibling diagnostic and fixed quoted slashes"
+
 echo "PASS: check_include_tests"
