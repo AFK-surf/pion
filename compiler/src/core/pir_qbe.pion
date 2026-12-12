@@ -299,11 +299,11 @@ fn pir_lookup_struct_layout(g : QbeGen, name : String) -> Option[StructInfo] {
       Some(si) => return Some(si)
       None => ()
     }
-    let qp = split_qual_name(norm)
-    if qp.prefix != "" && qp.prefix != g.tc.pkg_name {
-      match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
+    let (q_prefix, q_name) = qual_pair(norm)
+    if q_prefix != "" && q_prefix != g.tc.pkg_name {
+      match lookup_imported_pkg_transitive(g.tc, q_prefix) {
         Some(ipkg) =>
-          match ipkg.tc.structs.get(qp.name) {
+          match ipkg.tc.structs.get(q_name) {
             Some(si) => return Some(si)
             None => ()
           }
@@ -337,11 +337,11 @@ fn pir_lookup_enum_layout(g : QbeGen, name : String) -> Option[EnumInfo] {
       Some(ei) => return Some(ei)
       None => ()
     }
-    let qp = split_qual_name(name)
-    if qp.prefix != "" && qp.prefix != g.tc.pkg_name {
-      match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
+    let (q_prefix, q_name) = qual_pair(name)
+    if q_prefix != "" && q_prefix != g.tc.pkg_name {
+      match lookup_imported_pkg_transitive(g.tc, q_prefix) {
         Some(ipkg) =>
-          match ipkg.tc.enums.get(qp.name) {
+          match ipkg.tc.enums.get(q_name) {
             Some(ei) => return Some(ei)
             None => ()
           }
@@ -557,9 +557,7 @@ fn pir_const_sym(g : QbeGen, key : String) -> Option[(String, String, String)] {
     return None
   }
   let rest = slice_str(key, 6, key.length())
-  let qp = split_qual_name(rest)
-  let cpkg = qp.prefix
-  let cname = qp.name
+  let (cpkg, cname) = qual_pair(rest)
   let sym = if cpkg == g.tc.pkg_name {
     qbe_local_const_sym(g, cname)
   } else {
@@ -582,8 +580,8 @@ fn pir_tl_read(pe : PirEmit, key : String, ty : Ty) -> String {
     i = i + 1
   }
   pir_clear_oob_cache(pe) // the first read may run the initializer
-  let qp = split_qual_name(slice_str(key, 6, key.length()))
-  let sym = if qp.prefix == g.tc.pkg_name { qbe_local_tl_sym(g, qp.name) } else { qbe_ext_tl_sym(qp.prefix, qp.name) }
+  let (q_prefix, q_name) = qual_pair(slice_str(key, 6, key.length()))
+  let sym = if q_prefix == g.tc.pkg_name { qbe_local_tl_sym(g, q_name) } else { qbe_ext_tl_sym(q_prefix, q_name) }
   let r = qbe_tmp(g)
   qbe_emit(g, r + " =" + qbe_abi_ty(ty) + " call " + sym + "_borrow()")
   g.tl_regs.push((key, r))
@@ -651,9 +649,9 @@ fn pir_lookup_citem_fn(
     return None
   }
   let rest = slice_str(key, 3, key.length())
-  let qp = split_qual_name(rest)
-  let mut cpkg = qp.prefix
-  let mut item = qp.name
+  let (q_prefix, q_name) = qual_pair(rest)
+  let mut cpkg = q_prefix
+  let mut item = q_name
   if cpkg.length() > 0 && !lg.pkg_idx.contains(cpkg) {
     if g.tc.pkg_name.length() == 0 {
       cpkg = ""
@@ -6159,6 +6157,18 @@ fn pir_clear_ephemeral_borrows(pe : PirEmit, names : Array[String]) -> Unit {
 }
 
 ///|
+fn pir_seq_cache[T](mut cache : Option[Array[T]]) -> Array[T] {
+  match cache {
+    Some(a) => a
+    None => {
+      let a : Array[T] = []
+      cache = Some(a)
+      a
+    }
+  }
+}
+
+///|
 /// Emits statements in `blk` inside an existing RC scope (helper shared by
 /// `pir_emit_block`, `LSMatch` arms, and `pir_try_emit_fn_decl`).
 fn pir_emit_stmts_seq(
@@ -6175,10 +6185,12 @@ fn pir_emit_stmts_seq(
   } else {
     stmts.length()
   }
-  let mention_cache : Array[Map[String, Int]] = []
-  let borrow_oi_defs : Array[Map[String, Int]] = []
-  let borrow_oi_effs : Array[Map[Int, Array[String]]] = []
-  let sret_pod_deaths : Map[Int, Array[Int]] = Map([])
+  // Even a single statement can borrow into the tail. The mention scanner
+  // never touches its cache for short blocks (use full length, not the prefix).
+  let mention_cache = if stmts.length() <= PIR_MENTION_SCAN_LIMIT { pe.lg.empty_mentions } else { [] }
+  let mut borrow_oi_defs : Option[Array[Map[String, Int]]] = None
+  let mut borrow_oi_effs : Option[Array[Map[Int, Array[String]]]] = None
+  let mut sret_pod_deaths : Option[Map[Int, Array[Int]]] = None
   let mut sret_pod_next = 0
   let mut borrow_vis : Option[Array[String]] = None
   let mut borrow_st : Option[Array[Int]] = None
@@ -6186,7 +6198,7 @@ fn pir_emit_stmts_seq(
   let pir_borrow_enabled = (g.j2_disable_mask & 512) == 0
   let mut i = 0
   while i < limit {
-    if sret_pod_deaths.length() > 0 { qbe_release_sret_pod_deaths(g, sret_pod_deaths, sret_pod_next, i) }
+    match sret_pod_deaths { Some(ds) => qbe_release_sret_pod_deaths(g, ds, sret_pod_next, i); None => () }
     sret_pod_next = i + 1
     if g.block_term {
       pir_tl_trunc(g, tl_mark)
@@ -6245,7 +6257,7 @@ fn pir_emit_stmts_seq(
                     pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0
                   // Release any slot pin immediately after the adjacent projection.
                   let slot_pins : Array[String] = []
-                  if next_ok && borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, borrow_oi_defs, borrow_oi_effs, slot_pins) == Approve {
+                  if next_ok && borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), slot_pins) == Approve {
                     let arr_temps : Array[(String, Ty)] = []
                     let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
                     let is_next_ret = match stmts[i + 1] { LSReturn(_) => true; _ => false }
@@ -6268,7 +6280,7 @@ fn pir_emit_stmts_seq(
                   match tail {
                     // Block cleanup releases the pin after the tail projection.
                     Some(te) if pir_collect_field_uses_expr(te, tmp, None, []) &&
-                      borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve => {
+                      borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
                       pir_tl_trunc(g, tl_mark)
@@ -6337,7 +6349,7 @@ fn pir_emit_stmts_seq(
                           let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
                           bst[0] = 0; bst[1] = 96; bst[2] = 0
                           if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, bvis, bst) {
-                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
                               pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
                               eph_cleanup.push(tmp)
                               did_flat_peep = true
@@ -6354,8 +6366,8 @@ fn pir_emit_stmts_seq(
                       }
                       match ety2 {
                         Some(ety) if !qbe_needs_untyped_val_norm(g, ety, flat_ty) =>
-                          if borrow_oi_ptr_region(pe, stmts, i, limit, tail, tmp, ae, ety, mention_cache, borrow_oi_defs, borrow_oi_effs) > i {
-                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                          if borrow_oi_ptr_region(pe, stmts, i, limit, tail, tmp, ae, ety, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs)) > i {
+                            if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(ety), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
                               pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
                               eph_cleanup.push(tmp)
                               did_flat_peep = true
@@ -6391,7 +6403,7 @@ fn pir_emit_stmts_seq(
               let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
               bst[0] = 0; bst[1] = 96; bst[2] = 0
               if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, TUnit, mut_field, bvis, bst) {
-                if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, e, FieldOrLocal, None, mention_cache, borrow_oi_defs, borrow_oi_effs, eph_cleanup) == Approve {
+                if borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, e, FieldOrLocal, None, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve {
                   let btemps : Array[(String, Ty)] = []
                   let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
                   let reg = qbe_coerce_val(g, bv, ty)
@@ -6450,10 +6462,10 @@ fn pir_emit_stmts_seq(
       LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i)
       _ => pir_emit_stmt(pe, stmts[i])
     }
-    qbe_try_schedule_sret_pod_death(pe, stmts, i, limit, tail, mention_cache, sret_pod_deaths)
+    sret_pod_deaths = qbe_try_schedule_sret_pod_death(pe, stmts, i, limit, tail, mention_cache, sret_pod_deaths)
     i = i + 1
   }
-  if sret_pod_deaths.length() > 0 { qbe_release_sret_pod_deaths(g, sret_pod_deaths, sret_pod_next, limit) }
+  match sret_pod_deaths { Some(ds) => qbe_release_sret_pod_deaths(g, ds, sret_pod_next, limit); None => () }
   if emit_limit < 0 { pir_tl_trunc(g, tl_mark) } // a prefix: the caller emits the rest, then truncates
   None
 }

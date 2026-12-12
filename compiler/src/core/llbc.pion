@@ -324,6 +324,13 @@ struct LG {
   diags : Array[Diagnostic]
   pir_mode : Bool
   pir_release : Bool
+  // All input enum tables are final before lowering. Cache successful
+  // lookups per LG so repeated patterns need no more package/name slices.
+  enum_by_global_name : Map[String, EnumInfo]
+  // Read-only sentinels private to this lowering.
+  empty_mentions : Array[Map[String, Int]]
+  empty_targs : Array[Ty]
+  empty_subst : Map[String, Ty]
   pir_fn_cache : Map[String, Option[LFnDef]]
   pir_inline_cand_cache : Map[String, Option[PirInlineCand]]
   pir_noescape_cache : Map[String, Int64]
@@ -342,6 +349,10 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     diags: [],
     pir_mode: false,
     pir_release: false,
+    enum_by_global_name: Map([]),
+    empty_mentions: [],
+    empty_targs: [],
+    empty_subst: Map([]),
     pir_fn_cache: Map([]),
     pir_inline_cand_cache: Map([]),
     pir_noescape_cache: Map([]),
@@ -497,27 +508,33 @@ fn lg_note_ty(g : LG, t : Ty) -> Unit {
 ///|
 /// Looks up a struct by its global name `pkg::Name`.
 fn lg_struct(g : LG, gname : String) -> Option[StructInfo] {
-  let qp = split_qual_name(gname)
-  match lg_tc(g, qp.prefix) {
-    Some(tc) => tc.structs.get(qp.name)
+  let (q_prefix, q_name) = qual_pair(gname)
+  match lg_tc(g, q_prefix) {
+    Some(tc) => tc.structs.get(q_name)
     None => None
   }
 }
 
 ///|
 fn lg_enum(g : LG, gname : String) -> Option[EnumInfo] {
-  let qp = split_qual_name(gname)
-  match lg_tc(g, qp.prefix) {
-    Some(tc) => tc.enums.get(qp.name)
+  match g.enum_by_global_name.get(gname) {
+    Some(ei) => return Some(ei)
+    None => ()
+  }
+  let (pkg, name) = qual_pair(gname)
+  let info = match lg_tc(g, pkg) {
+    Some(tc) => tc.enums.get(name)
     None => None
   }
+  match info { Some(ei) => g.enum_by_global_name.set(gname, ei); None => () }
+  info
 }
 
 ///|
 fn lg_trait(g : LG, gname : String) -> Option[TraitInfo] {
-  let qp = split_qual_name(gname)
-  match lg_tc(g, qp.prefix) {
-    Some(tc) => tc.traits.get(qp.name)
+  let (q_prefix, q_name) = qual_pair(gname)
+  match lg_tc(g, q_prefix) {
+    Some(tc) => tc.traits.get(q_name)
     None => None
   }
 }
@@ -1788,11 +1805,11 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
   let (pkg, item_n, fi_opt) = if q.length() == 0 {
     (b.pkg, n, b.tc.fns.get(n))
   } else {
-    let qp = split_qual_name(q)
+    let (q_prefix, q_name) = qual_pair(q)
     let mut found : (String, String, Option[FnInfo]) = (b.pkg, q + "::" + n, None)
-    if qp.prefix.length() > 0 {
-      match resolve_pkg_for_lookup(b.tc, qp.prefix, false) {
-        Some(ip) => found = (ip.name, qp.name + "::" + n, lg_find_fn(b.g, ip.name, qp.name + "::" + n))
+    if q_prefix.length() > 0 {
+      match resolve_pkg_for_lookup(b.tc, q_prefix, false) {
+        Some(ip) => found = (ip.name, q_name + "::" + n, lg_find_fn(b.g, ip.name, q_name + "::" + n))
         None => ()
       }
     }
@@ -2262,7 +2279,7 @@ fn lb_struct_lit(
   }
   let mut base_v : Option[LExpr] = None
   let snap_mut : Map[String, LExpr] = Map::new()
-  let qp = split_qual_name(gname)
+  let q_prefix = qual_prefix(gname)
   match base {
     Some(bx) => {
       let local_w = l_exprs_write(b.tc, fexprs)
@@ -2289,7 +2306,7 @@ fn lb_struct_lit(
               mj = mj + 1
             }
             if !overridden {
-              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[mi]))
+              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[mi]))
               snap_mut.set(fname, lb_snapshot(b, LField(bv, fname, ty, fty)))
             }
           }
@@ -2313,7 +2330,7 @@ fn lb_struct_lit(
       j = j + 1
     }
     if found >= 0 {
-      let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[i]))
+      let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i]))
       out.push(lb_refine_empty_init(fvals[found], fty))
     } else {
       match snap_mut.get(fname) {
@@ -2321,7 +2338,7 @@ fn lb_struct_lit(
         None =>
           match base_v {
             Some(bv) => {
-              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[i]))
+              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i]))
               out.push(LField(bv, fname, ty, fty))
             }
             None => {
@@ -2378,11 +2395,11 @@ fn lb_field_ty(b : LB, struct_ty : Ty, f : String) -> Ty {
     TStruct(gname, targs) =>
       match lg_struct(b.g, gname) {
         Some(si) => {
-          let qp = split_qual_name(gname)
+          let q_prefix = qual_prefix(gname)
           let mut i = 0
           while i < si.field_names.length() {
             if si.field_names[i] == f {
-              return lb_ty_of(b, l_inst(si.decl.type_params, targs, l_gq_ty(qp.prefix, si.field_tys[i])))
+              return lb_ty_of(b, l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i])))
             }
             i = i + 1
           }
@@ -2618,9 +2635,9 @@ fn lg_find_fn(g : LG, pkg : String, rest : String) -> Option[FnInfo] {
 
 ///|
 fn l_local_name(pkg : String, gname : String) -> String {
-  let qp = split_qual_name(gname)
-  if qp.prefix == pkg {
-    qp.name
+  let (q_prefix, q_name) = qual_pair(gname)
+  if q_prefix == pkg {
+    q_name
   } else {
     gname
   }
@@ -2777,13 +2794,13 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
   let src_ty = l_expr_ty(v)
   let (key, fpkg, fi_opt) : (String, String, Option[FnInfo]) = if conv.kind == 1 {
     let gqual = l_gq(b.pkg, conv.qual)
-    let qp = split_qual_name(gqual)
-    ("fn:" + gqual + "::" + conv.name, qp.prefix, lg_find_fn(b.g, qp.prefix, qp.name + "::" + conv.name))
+    let (q_prefix, q_name) = qual_pair(gqual)
+    ("fn:" + gqual + "::" + conv.name, q_prefix, lg_find_fn(b.g, q_prefix, q_name + "::" + conv.name))
   } else if conv.kind == 2 {
     match src_ty {
       TStruct(gname, _) | TEnum(gname, _) => {
-        let qp = split_qual_name(gname)
-        ("fn:" + gname + "::" + conv.name, qp.prefix, lg_find_fn(b.g, qp.prefix, qp.name + "::" + conv.name))
+        let (q_prefix, q_name) = qual_pair(gname)
+        ("fn:" + gname + "::" + conv.name, q_prefix, lg_find_fn(b.g, q_prefix, q_name + "::" + conv.name))
       }
       _ => ("", "", None)
     }
@@ -2825,18 +2842,31 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
 }
 
 ///|
+/// Avoid constructing span and argument keys when the package has no
+/// implicit conversions. Keys always end in `#`, so the empty prefix is free.
+fn lb_into_prefix(tc : TypeChecker, sp : Span) -> String {
+  if tc.call_into_convs.length() == 0 { "" } else { span_key(sp) + "#" }
+}
+
+///|
+fn lb_convert_arg(b : LB, prefix : String, i : Int, v : LExpr, sp : Span) -> LExpr {
+  if prefix.length() == 0 { return v }
+  match b.tc.call_into_convs.get(prefix + i.to_string()) {
+    Some(conv) => lb_apply_into_conv(b, v, conv, sp)
+    None => v
+  }
+}
+
+///|
 /// Lowers `es` left to right, applying any `#into` conversions recorded for `sp`.
 fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
-  let prefix = span_key(sp) + "#"
+  let prefix = lb_into_prefix(b.tc, sp)
   let out : Array[LExpr] = []
   let (lw, lh) = l_last_writes(b, es)
   let mut i = 0
   while i < es.length() {
     let v0 = lb_expr(b, es[i])
-    let v = match b.tc.call_into_convs.get(prefix + i.to_string()) {
-      Some(conv) => lb_apply_into_conv(b, v0, conv, sp)
-      None => v0
-    }
+    let v = lb_convert_arg(b, prefix, i, v0, sp)
     out.push(lb_snap_last(b, v, lw, lh, i))
     i = i + 1
   }
@@ -2904,6 +2934,31 @@ fn lb_snap_for_args(
 }
 
 ///|
+/// PIR omits the slot map for positional calls. Verification retains an
+/// explicit identity map. Named calls can also have identity order.
+fn lb_is_positional(order : Option[Array[Int]], n : Int) -> Bool {
+  if order is Some(o) {
+    if o.length() != n { return false }
+    let mut i = 0
+    while i < n {
+      if o[i] != i { return false }
+      i = i + 1
+    }
+  }
+  true
+}
+
+///|
+fn lb_append_arg(args : Array[LArg], places : Array[LPlace], v : LExpr, is_mut : Bool, place : Option[LPlace]) -> Unit {
+  if is_mut {
+    args.push(AMut(v))
+    match place { Some(pl) => places.push(pl); None => () }
+  } else {
+    args.push(AVal(v))
+  }
+}
+
+///|
 /// Named/default calls carry a slot map. Positional calls need no array.
 fn lb_raw_arg_index(order : Option[Array[Int]], k : Int, n_raw : Int) -> Int {
   match order {
@@ -2937,27 +2992,30 @@ fn lb_call_user(
   }
   let pir = b.g.pir_mode
   let tparams = finfo.decl.type_params
-  let targs : Array[Ty] = []
-  let subst : Map[String, Ty] = Map([])
-  match tc_call_type_args_get(b.tc, sp) {
-    Some(ts) => {
-      let mut i = 0
-      while i < ts.length() {
-        let t0 = lb_ty_of(b, ts[i])
-        let is_ret_only_err = pir &&
-          (match t0 {
-            TError => i < tparams.length() && !lb_tparam_in_params(finfo, tparams[i])
-            _ => false
-          })
-        let t = if is_ret_only_err { TUnit } else { t0 }
-        targs.push(t)
-        if i < tparams.length() {
-          subst.set(tparams[i], t)
+  let generic = tparams.length() > 0
+  let targs : Array[Ty] = if generic { [] } else { b.g.empty_targs }
+  let subst : Map[String, Ty] = if generic || (self_ty is Some(_)) { Map([]) } else { b.g.empty_subst }
+  if generic {
+    match tc_call_type_args_get(b.tc, sp) {
+      Some(ts) => {
+        let mut i = 0
+        while i < ts.length() {
+          let t0 = lb_ty_of(b, ts[i])
+          let is_ret_only_err = pir &&
+            (match t0 {
+              TError => i < tparams.length() && !lb_tparam_in_params(finfo, tparams[i])
+              _ => false
+            })
+          let t = if is_ret_only_err { TUnit } else { t0 }
+          targs.push(t)
+          if i < tparams.length() {
+            subst.set(tparams[i], t)
+          }
+          i = i + 1
         }
-        i = i + 1
       }
+      None => ()
     }
-    None => ()
   }
   match self_ty {
     Some(st) => subst.set("Self", st)
@@ -2969,40 +3027,44 @@ fn lb_call_user(
     None => 0
   }
   let n = params.length() - offset
-  let slot_tys : Array[Ty] = []
-  let slot_mut : Array[Bool] = []
+  let slot_tys : Array[Ty] = if n > 0 { [] } else { b.g.empty_targs }
+  let needs_subst = subst.length() > 0
   let mut k = offset
   while k < params.length() {
     let pt = if k < finfo.param_tys.length() {
-      subst_ty(l_gq_ty(fpkg, finfo.param_tys[k]), subst)
+      let t = l_gq_ty(fpkg, finfo.param_tys[k])
+      if needs_subst { subst_ty(t, subst) } else { t }
     } else {
       TError
     }
     slot_tys.push(pt)
-    slot_mut.push(params[k].is_mut)
     k = k + 1
   }
+  // Positional arguments map to their own slots in both directions.
   let order = tc_call_arg_order_get(b.tc, sp)
-  let raw_to_slot : Array[Int] = []
-  let mut ri = 0
-  while ri < raw_args.length() {
-    raw_to_slot.push(-1)
-    ri = ri + 1
+  let positional = lb_is_positional(order, n)
+  let direct = positional && raw_args.length() == n
+  let raw_to_slot : Option[Array[Int]] = if positional {
+    None
+  } else {
+    Some(Array::make(raw_args.length(), -1))
   }
   let def_tc = match lg_tc(b.g, fpkg) {
     Some(ftc) => ftc
     None => b.tc
   }
+  let mut last_default_k = -1
   let mut has_default_writes = false
   let mut has_default_heap = false
   k = 0
-  while k < n {
+  while !direct && k < n {
     let idx = lb_raw_arg_index(order, k, raw_args.length())
     if idx >= 0 && idx < raw_args.length() {
-      raw_to_slot[idx] = k
+      match raw_to_slot { Some(slots) => slots[idx] = k; None => () }
     } else {
       match params[offset + k].default_expr {
         Some(d) => {
+          last_default_k = k
           if l_expr_writes(def_tc, d) {
             has_default_writes = true
           } else if b.g.pir_mode && !has_default_heap && l_expr_writes_heap(def_tc, d) {
@@ -3040,43 +3102,55 @@ fn lb_call_user(
     None => ()
   }
   // 2. Evaluate written arguments strictly left-to-right (source order).
-  let into_prefix = span_key(sp) + "#"
-  let raw_vals : Array[LExpr] = []
-  let raw_places : Array[Option[LPlace]] = []
-  ri = 0
+  let into_prefix = lb_into_prefix(b.tc, sp)
+  let args : Array[LArg] = []
+  let places : Array[LPlace] = []
+  // With no omitted or reordered slots, parameter order is source order.
+  // Appending the receiver here emits no code. Snapshots still occur below.
+  let staged : Option[(Array[LExpr], Array[Option[LPlace]])] = if direct {
+    match recv_val {
+      Some(rv) => lb_append_arg(args, places, rv, recv_mut, recv_place)
+      None => ()
+    }
+    None
+  } else {
+    Some(([], []))
+  }
+  let mut ri = 0
   while ri < raw_args.length() {
     let a = raw_args[ri]
-    let (inner0, is_named, fwd) = match a {
-      ENamedArg(_, f, x, _) => (x, true, f)
-      x => (x, false, false)
+    let mut wrap_named = false
+    let inner0 = match a {
+      ENamedArg(_, fwd, x, _) => { wrap_named = !fwd; x }
+      x => x
     }
     let inner = match inner0 {
       EMutArg(p, _) => p
       _ => inner0
     }
-    let sk = raw_to_slot[ri]
-    let is_mut = sk >= 0 && sk < slot_mut.length() && slot_mut[sk]
-    if is_mut {
+    let sk = match raw_to_slot {
+      Some(slots) => slots[ri]
+      None => if ri < n { ri } else { -1 }
+    }
+    let is_mut = sk >= 0 && params[offset + sk].is_mut
+    let mut place : Option[LPlace] = None
+    let value = if is_mut {
       match lb_place(b, inner) {
         Some(pl0) => {
           let pl = lb_snap_place_base(b, pl0, false)
           let v = lb_place_read(b, pl)
-          raw_vals.push(lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap))
-          raw_places.push(Some(pl))
+          place = Some(pl)
+          lb_snap_for_args(b, b.tc, v, raw_args, ri + 1, has_default_writes, has_default_heap)
         }
         None => {
           lb_err(b, expr_span(a), "`mut` argument is not a place", "expression")
-          raw_vals.push(l_unit())
-          raw_places.push(None)
+          l_unit()
         }
       }
     } else {
       let v0 = lb_expr(b, inner)
-      let v1 = match b.tc.call_into_convs.get(into_prefix + ri.to_string()) {
-        Some(conv) => lb_apply_into_conv(b, v0, conv, sp)
-        None => v0
-      }
-      let do_wrap = sk >= 0 && is_named && params[offset + sk].label_kind == 2 && !fwd
+      let v1 = lb_convert_arg(b, into_prefix, ri, v0, sp)
+      let do_wrap = sk >= 0 && wrap_named && params[offset + sk].label_kind == 2
       let v2 = if sk >= 0 && sk < slot_tys.length() {
         lb_refine_empty_init(
           if do_wrap { LCtor("Option", "Some", [v1], slot_tys[sk]) } else { v1 },
@@ -3085,159 +3159,132 @@ fn lb_call_user(
       } else {
         v1
       }
-      raw_vals.push(lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap))
-      raw_places.push(None)
+      lb_snap_for_args(b, b.tc, v2, raw_args, ri + 1, has_default_writes, has_default_heap)
+    }
+    match staged {
+      Some(buf) => { buf.0.push(value); buf.1.push(place) }
+      None => lb_append_arg(args, places, value, is_mut, place)
     }
     ri = ri + 1
   }
-  // 3. Assemble `args` and `places` in parameter order (evaluating omitted defaults).
-  let mut last_default_k = -1
-  k = 0
-  while k < n {
-    let idx = lb_raw_arg_index(order, k, raw_args.length())
-    if !(idx >= 0 && idx < raw_vals.length()) {
-      match params[offset + k].default_expr {
-        Some(_) => last_default_k = k
-        None => ()
-      }
-    }
-    k = k + 1
-  }
-  let has_any_default = last_default_k >= 0
-  let param_bindings : Map[String, String] = Map([])
-  let args : Array[LArg] = []
-  let places : Array[LPlace] = []
-  match recv_val {
-    Some(rv) => {
-      let rv_use = if has_any_default && params.length() > 0 {
-        let a = match rv {
-          LVar(_, _) if !(pir && !recv_mut) => rv
-          _ => {
-            let t = l_expr_ty(rv)
-            let tn = lb_pir_slot(b, t)
-            lb_emit(b, LSLet(tn, t, rv))
-            LVar(tn, t)
-          }
-        }
-        match a {
-          LVar(vn, _) => param_bindings.set(params[0].name, vn)
-          _ => ()
-        }
-        a
-      } else {
-        rv
-      }
-      if recv_mut {
-        args.push(AMut(rv_use))
-        match recv_place {
-          Some(pl) => places.push(pl)
-          None => ()
-        }
-      } else {
-        args.push(AVal(rv_use))
-      }
-    }
-    None => ()
-  }
-  k = 0
-  while k < n {
-    let idx = lb_raw_arg_index(order, k, raw_args.length())
-    let arg_expr = if idx >= 0 && idx < raw_vals.length() {
-      let rv = raw_vals[idx]
-      let rv_use = if has_any_default {
-        match rv {
-          LVar(vn, _) if !(pir && !slot_mut[k] && k < last_default_k) => {
-            param_bindings.set(params[offset + k].name, vn)
-            rv
-          }
-          _ => {
-            let t = l_expr_ty(rv)
-            let tn = lb_pir_slot(b, t)
-            lb_emit(b, LSLet(tn, t, rv))
-            param_bindings.set(params[offset + k].name, tn)
-            LVar(tn, t)
-          }
-        }
-      } else {
-        rv
-      }
-      if slot_mut[k] {
-        args.push(AMut(rv_use))
-        match raw_places[idx] {
-          Some(pl) => places.push(pl)
-          None => ()
-        }
-      } else {
-        args.push(AVal(rv_use))
-      }
-      rv_use
-    } else {
-      match params[offset + k].default_expr {
-        Some(d) => {
-          let mut def_later_writes = false
-          let mut def_later_heap = false
-          let mut k2 = k + 1
-          while k2 < n {
-            let idx2 = lb_raw_arg_index(order, k2, raw_args.length())
-            if idx2 < 0 {
-              match params[offset + k2].default_expr {
-                Some(d2) =>
-                  if l_expr_writes(def_tc, d2) {
-                    def_later_writes = true
-                    break
-                  } else if pir && !def_later_heap && l_expr_writes_heap(def_tc, d2) {
-                    def_later_heap = true
-                  }
-                None => ()
-              }
+  if staged is Some(buf) {
+    // 3. Assemble `args` and `places` in parameter order (evaluating omitted defaults).
+    let (raw_vals, raw_places) = buf
+    let bindings : Option[Map[String, String]] = if last_default_k >= 0 { Some(Map([])) } else { None }
+    match recv_val {
+      Some(rv) => {
+        let rv_use = if bindings is Some(param_bindings) && params.length() > 0 {
+          let a = match rv {
+            LVar(_, _) if !(pir && !recv_mut) => rv
+            _ => {
+              let t = l_expr_ty(rv)
+              let tn = lb_pir_slot(b, t)
+              lb_emit(b, LSLet(tn, t, rv))
+              LVar(tn, t)
             }
-            k2 = k2 + 1
           }
-          // Default argument expressions are evaluated in the callee's package
-          // with prior parameters (j < k) in scope, no caller-local bindings,
-          // and the call's generic type substitution active.
-          let saved_scopes = b.scopes
-          let saved_pkg = b.pkg
-          let saved_tc = b.tc
-          let saved_subst = b.type_subst
-          b.scopes = [param_bindings.copy()]
-          b.pkg = fpkg
-          b.tc = def_tc
-          b.type_subst = subst
-          let want_fn = pir && (match slot_tys[k] { TFn(_, _) => true; _ => false })
-          let dv0 = lb_refine_empty_init(
-            match d {
-              EIdent("None", _) =>
-                if param_bindings.contains("None") {
-                  lb_expr(b, d)
-                } else {
-                  LCtor("Option", "None", [], slot_tys[k])
-                }
-              EIdent(dn, dsp) if want_fn && !param_bindings.contains(dn) =>
-                match lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp) {
-                  Some(fr) => fr
-                  None => lb_expr(b, d)
-                }
-              EPath(dq, dm, dsp) if want_fn =>
-                match lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp) {
-                  Some(fr) => fr
-                  None => lb_expr(b, d)
-                }
-              _ => lb_expr(b, d)
-            },
-            slot_tys[k],
-          )
-          b.scopes = saved_scopes
-          b.pkg = saved_pkg
-          b.tc = saved_tc
-          b.type_subst = saved_subst
-          let dv = if def_later_writes || (def_later_heap && l_lexpr_reads_mut_heap(b, dv0)) {
-            lb_snapshot(b, dv0)
-          } else {
-            dv0
+          match a {
+            LVar(vn, _) => param_bindings.set(params[0].name, vn)
+            _ => ()
           }
-          let dv_use = if has_any_default {
-            match dv {
+          a
+        } else {
+          rv
+        }
+        lb_append_arg(args, places, rv_use, recv_mut, recv_place)
+      }
+      None => ()
+    }
+    k = 0
+    while k < n {
+      let idx = lb_raw_arg_index(order, k, raw_args.length())
+      let arg_expr = if idx >= 0 && idx < raw_vals.length() {
+        let rv = raw_vals[idx]
+        let rv_use = if bindings is Some(param_bindings) {
+          match rv {
+            LVar(vn, _) if !(pir && !params[offset + k].is_mut && k < last_default_k) => {
+              param_bindings.set(params[offset + k].name, vn)
+              rv
+            }
+            _ => {
+              let t = l_expr_ty(rv)
+              let tn = lb_pir_slot(b, t)
+              lb_emit(b, LSLet(tn, t, rv))
+              param_bindings.set(params[offset + k].name, tn)
+              LVar(tn, t)
+            }
+          }
+        } else {
+          rv
+        }
+        lb_append_arg(args, places, rv_use, params[offset + k].is_mut, raw_places[idx])
+        rv_use
+      } else {
+        match (params[offset + k].default_expr, bindings) {
+          (Some(d), Some(param_bindings)) => {
+            let mut def_later_writes = false
+            let mut def_later_heap = false
+            let mut k2 = k + 1
+            while k2 < n {
+              let idx2 = lb_raw_arg_index(order, k2, raw_args.length())
+              if idx2 < 0 {
+                match params[offset + k2].default_expr {
+                  Some(d2) =>
+                    if l_expr_writes(def_tc, d2) {
+                      def_later_writes = true
+                      break
+                    } else if pir && !def_later_heap && l_expr_writes_heap(def_tc, d2) {
+                      def_later_heap = true
+                    }
+                  None => ()
+                }
+              }
+              k2 = k2 + 1
+            }
+            // Default argument expressions are evaluated in the callee's package
+            // with prior parameters (j < k) in scope, no caller-local bindings,
+            // and the call's generic type substitution active.
+            let saved_scopes = b.scopes
+            let saved_pkg = b.pkg
+            let saved_tc = b.tc
+            let saved_subst = b.type_subst
+            b.scopes = [param_bindings.copy()]
+            b.pkg = fpkg
+            b.tc = def_tc
+            b.type_subst = subst
+            let want_fn = pir && (match slot_tys[k] { TFn(_, _) => true; _ => false })
+            let dv0 = lb_refine_empty_init(
+              match d {
+                EIdent("None", _) =>
+                  if param_bindings.contains("None") {
+                    lb_expr(b, d)
+                  } else {
+                    LCtor("Option", "None", [], slot_tys[k])
+                  }
+                EIdent(dn, dsp) if want_fn && !param_bindings.contains(dn) =>
+                  match lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp) {
+                    Some(fr) => fr
+                    None => lb_expr(b, d)
+                  }
+                EPath(dq, dm, dsp) if want_fn =>
+                  match lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp) {
+                    Some(fr) => fr
+                    None => lb_expr(b, d)
+                  }
+                _ => lb_expr(b, d)
+              },
+              slot_tys[k],
+            )
+            b.scopes = saved_scopes
+            b.pkg = saved_pkg
+            b.tc = saved_tc
+            b.type_subst = saved_subst
+            let dv = if def_later_writes || (def_later_heap && l_lexpr_reads_mut_heap(b, dv0)) {
+              lb_snapshot(b, dv0)
+            } else {
+              dv0
+            }
+            let dv_use = match dv {
               LVar(vn, _) if !(pir && k < last_default_k) => {
                 param_bindings.set(params[offset + k].name, vn)
                 dv
@@ -3250,32 +3297,33 @@ fn lb_call_user(
                 LVar(tn, t)
               }
             }
-          } else {
-            dv
+            args.push(AVal(dv_use))
+            dv_use
           }
-          args.push(AVal(dv_use))
-          dv_use
-        }
-        None => {
-          let nv = LCtor("Option", "None", [], slot_tys[k])
-          let nv_use = if has_any_default {
-            let tn = lb_pir_slot(b, slot_tys[k])
-            lb_emit(b, LSLet(tn, slot_tys[k], nv))
-            param_bindings.set(params[offset + k].name, tn)
-            LVar(tn, slot_tys[k])
-          } else {
-            nv
+          _ => {
+            let nv = LCtor("Option", "None", [], slot_tys[k])
+            let nv_use = if bindings is Some(param_bindings) {
+              let tn = lb_pir_slot(b, slot_tys[k])
+              lb_emit(b, LSLet(tn, slot_tys[k], nv))
+              param_bindings.set(params[offset + k].name, tn)
+              LVar(tn, slot_tys[k])
+            } else {
+              nv
+            }
+            args.push(AVal(nv_use))
+            nv_use
           }
-          args.push(AVal(nv_use))
-          nv_use
         }
       }
+      let _ = arg_expr
+      k = k + 1
     }
-    let _ = arg_expr
-    k = k + 1
   }
   let dicts = lb_collect_call_dicts(b, fpkg, finfo, subst, sp)
-  let eff_ret = if pir && (match ret_ty { TError => true; _ => false }) { subst_ty(l_gq_ty(fpkg, finfo.ret_ty), subst) } else { ret_ty }
+  let eff_ret = if pir && (ret_ty is TError) {
+    let rt = l_gq_ty(fpkg, finfo.ret_ty)
+    if needs_subst { subst_ty(rt, subst) } else { rt }
+  } else { ret_ty }
   lb_emit_call(b, eff_ret, match via { Some(c) => c; None => CItem(key, targs, dicts) }, args, places)
 }
 
@@ -3370,11 +3418,10 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
             EIdent(n, _) => b.tc.fns.contains(n)
             EPath(q, m, _) =>
               b.tc.fns.contains(q + "::" + m) ||
-                (target.length() > 0 &&
-                  (match lg_find_fn(b.g, split_qual_name(target).prefix, split_qual_name(target).name) {
-                    Some(_) => true
-                    None => false
-                  }))
+                (target.length() > 0 && {
+                  let (pkg, item) = qual_pair(target)
+                  lg_find_fn(b.g, pkg, item) is Some(_)
+                })
             _ => false
           }
         }
@@ -3723,28 +3770,23 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
       }
     _ => ()
   }
+  // The extern probe and ordinary call share the same resolved target.
+  let item_target = target.length() > 0 && !drv_l_starts_with(target, "builtin::") && !drv_l_starts_with(target, "closure::")
+  let (q_prefix, q_name) = qual_pair(if item_target { target } else { "" })
   // `extern "C"` functions.
   let ext : Option[(String, ExternFnInfo)] = match callee {
     EIdent(n, _) =>
       match b.tc.extern_fns.get(n) {
         Some(ei) => Some((b.pkg, ei))
         None =>
-          if b.g.pir_mode &&
-            target.length() > 0 &&
-            !drv_l_starts_with(target, "builtin::") &&
-            !drv_l_starts_with(target, "closure::") {
-            let qp = split_qual_name(target)
-            if qp.prefix.length() > 0 {
-              match lookup_imported_pkg_transitive(b.tc, qp.prefix) {
-                Some(ip) =>
-                  match ip.tc.extern_fns.get(qp.name) {
-                    Some(ei) => Some((ip.name, ei))
-                    None => None
-                  }
-                None => None
-              }
-            } else {
-              None
+          if b.g.pir_mode && q_prefix.length() > 0 {
+            match lookup_imported_pkg_transitive(b.tc, q_prefix) {
+              Some(ip) =>
+                match ip.tc.extern_fns.get(q_name) {
+                  Some(ei) => Some((ip.name, ei))
+                  None => None
+                }
+              None => None
             }
           } else {
             None
@@ -3790,7 +3832,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
       None => None
     }
   }
-  if target.length() == 0 || drv_l_starts_with(target, "builtin::") || drv_l_starts_with(target, "closure::") {
+  if !item_target {
     match try_clo() { Some(r) => return r; None => () }
     let emsg = match callee {
       EPath(q, m, _) if target.length() == 0 => "unresolved qualified_call qual=" + q + " mem=" + m
@@ -3800,9 +3842,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     return l_unit()
   }
   match callee { EPath(_, m, psp) if lb_tc_trait_at(b.tc, sp) != "" => return lb_static_trait_call(b, m, psp, raw_args, sp, ty); _ => () }
-  let qp = split_qual_name(target)
-  match lg_find_fn(b.g, qp.prefix, qp.name) {
-    Some(fi) => lb_call_user(b, "fn:" + target, qp.prefix, fi, raw_args, None, false, sp, ty)
+  match lg_find_fn(b.g, q_prefix, q_name) {
+    Some(fi) => lb_call_user(b, "fn:" + target, q_prefix, fi, raw_args, None, false, sp, ty)
     None => match try_clo() { Some(r) => r; None => { lb_err(b, sp, "unknown callee `" + target + "`", target); l_unit() } }
   }
 }
@@ -4376,10 +4417,10 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
       }
     TStruct(sname, _) | TEnum(sname, _) if !is_tparam_recv => {
       let gname = l_gq(b.pkg, sname)
-      let qp = split_qual_name(gname)
-      match lg_find_fn(b.g, qp.prefix, qp.name + "::" + m) {
+      let (q_prefix, q_name) = qual_pair(gname)
+      match lg_find_fn(b.g, q_prefix, q_name + "::" + m) {
         Some(fi) =>
-          return lb_call_user(b, "fn:" + gname + "::" + m, qp.prefix, fi, raw_args, Some(obj), recv_mut, sp, ty)
+          return lb_call_user(b, "fn:" + gname + "::" + m, q_prefix, fi, raw_args, Some(obj), recv_mut, sp, ty)
         None => if b.g.pir_mode && (raw_rt is TStruct(_, _)) {
           let oty = lb_ty_of(b, raw_rt)
           let fty = lb_field_ty(b, oty, m)
@@ -4637,14 +4678,14 @@ fn lb_variant_tys(b : LB, st : Ty, v : String) -> Option[(String, Array[Ty])] {
     TEnum(gname, args) =>
       match lg_enum(b.g, gname) {
         Some(ei) => {
-          let qp = split_qual_name(gname)
+          let q_prefix = qual_prefix(gname)
           let mut i = 0
           while i < ei.variants.length() {
             if ei.variants[i].name == v {
               let tys : Array[Ty] = []
               let mut j = 0
               while j < ei.variants[i].field_tys.length() {
-                tys.push(l_inst(ei.decl.type_params, args, l_gq_ty(qp.prefix, ei.variants[i].field_tys[j])))
+                tys.push(l_inst(ei.decl.type_params, args, l_gq_ty(q_prefix, ei.variants[i].field_tys[j])))
                 j = j + 1
               }
               return Some((gname, tys))
@@ -4703,8 +4744,7 @@ fn lb_pat_into(b : LB, p : Pattern, st : Ty, checks : Array[LExpr]) -> LPat {
       match rm_get(b.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) {
         Some(ckey) => {
           let (cq, cn) = if has_qual_sep(ckey) {
-            let qp = split_qual_name(ckey)
-            (qp.prefix, qp.name)
+            qual_pair(ckey)
           } else {
             ("", ckey)
           }
@@ -4789,8 +4829,7 @@ fn l_pat_is_const(b : LB, pat_enum : String, vname : String, subs : Array[Patter
   match rm_get(b.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) {
     Some(ckey) => {
       let (cq, cn) = if has_qual_sep(ckey) {
-        let qp = split_qual_name(ckey)
-        (qp.prefix, qp.name)
+        qual_pair(ckey)
       } else {
         ("", ckey)
       }
@@ -4915,10 +4954,10 @@ fn l_type_ctor_field_tys(b : LB, st : Ty, ek : String, vn : String) -> Array[Ty]
           while i < ei.variants.length() {
             let v = ei.variants[i]
             if v.name == vn {
-              let qp = split_qual_name(gname)
+              let q_prefix = qual_prefix(gname)
               let mut j = 0
               while j < v.field_tys.length() {
-                out.push(l_inst(ei.decl.type_params, args, l_gq_ty(qp.prefix, v.field_tys[j])))
+                out.push(l_inst(ei.decl.type_params, args, l_gq_ty(q_prefix, v.field_tys[j])))
                 j = j + 1
               }
               break
@@ -6771,7 +6810,7 @@ pub fn l_key_pkg(key : String) -> String {
   }
   match l_index_of(rest, "|") {
     Some(bar) => slice_str(rest, 0, bar)
-    None => split_qual_name(rest).prefix
+    None => qual_prefix(rest)
   }
 }
 
@@ -6785,7 +6824,7 @@ fn l_ty_pkgs(t : Ty, out : Array[String]) -> Unit {
       l_ty_pkgs(c, out)
     }
     TStruct(n, args) | TEnum(n, args) => {
-      let p = split_qual_name(n).prefix
+      let p = qual_prefix(n)
       if p.length() > 0 {
         l_push_unique(out, p)
       }
@@ -6809,7 +6848,7 @@ fn l_ty_pkgs(t : Ty, out : Array[String]) -> Unit {
 ///|
 fn l_dict_pkgs(d : LDict, out : Array[String]) -> Unit {
   match d {
-    LDParam(_, tk) => l_push_unique(out, split_qual_name(tk).prefix)
+    LDParam(_, tk) => l_push_unique(out, qual_prefix(tk))
     LDImpl(k, t) => {
       l_push_unique(out, l_key_pkg(k))
       l_ty_pkgs(t, out)
@@ -6968,7 +7007,7 @@ pub fn llbc_build(inputs : Array[LlbcInput]) -> LlbcResult {
     }
     i = 0
     while i < p.impls.length() {
-      l_push_unique(deps, split_qual_name(p.impls[i].trait_key).prefix)
+      l_push_unique(deps, qual_prefix(p.impls[i].trait_key))
       l_ty_pkgs(p.impls[i].self_ty, deps)
       i = i + 1
     }
@@ -6983,7 +7022,7 @@ pub fn llbc_build(inputs : Array[LlbcInput]) -> LlbcResult {
       l_ty_pkgs(f.ret_ty, deps)
       j = 0
       while j < f.bounds.length() {
-        l_push_unique(deps, split_qual_name(f.bounds[j].trait_key).prefix)
+        l_push_unique(deps, qual_prefix(f.bounds[j].trait_key))
         j = j + 1
       }
       l_block_pkgs(f.body, deps)

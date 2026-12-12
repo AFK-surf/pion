@@ -1821,6 +1821,9 @@ fn pir_collect_stmt_mentions(s : LStmt, idx : Int, out : Map[String, Int]) -> Un
 }
 
 ///|
+let PIR_MENTION_SCAN_LIMIT : Int = 16
+
+///|
 /// Lazily cached O(1) last-mention index for `pir_emit_stmts_seq`: returns
 /// `stmts.length()` if `tail` mentions `v`, the largest `k >= start_idx` where
 /// `stmts[k]` mentions `v`, or `-1` if `v` is not mentioned from `start_idx` on.
@@ -1840,7 +1843,7 @@ fn pir_block_last_mention_cached(
       None => -1
     }
   }
-  if n <= 16 {
+  if n <= PIR_MENTION_SCAN_LIMIT {
     match tail {
       Some(e) => if l_expr_mentions(e, v) { return n }
       None => ()
@@ -2961,9 +2964,8 @@ fn pir_try_emit_seq_opts(
   // 2. Native `pion_map_scalar_entry` update fusion (`match m.get(k)` / `if m.contains(k)`)
   if !g.target_wasm {
     let mut step = 0
-    let mut is_get = false
-    let mut pargs : Array[LExpr] = []
-    let mut arms : Array[LArm] = []
+    let mut map_args : Option[Array[LExpr]] = None
+    let mut get_arms : Option[Array[LArm]] = None
     let mut tb_opt : Option[LBlock] = None
     let mut eb_opt : Option[LBlock] = None
     if i + 1 < limit {
@@ -2971,12 +2973,12 @@ fn pir_try_emit_seq_opts(
         (LSLet(tmp, _, LPure("Pion.Map.get", pa, _)), LSMatch(LVar(sv, _), _, a, "", _)) if sv == tmp &&
           pa.length() == 2 && !pe.mut_vars.contains(tmp) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
-          step = 2; is_get = true; pargs = pa; arms = a
+          step = 2; map_args = Some(pa); get_arms = Some(a)
         }
         (LSLet(tmp, _, LPure("Pion.Map.contains", pa, _)), LSIf(LVar(sv, _), tb, eb, "", _)) if sv == tmp &&
           pa.length() == 2 && !pe.mut_vars.contains(tmp) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
-          step = 2; is_get = false; pargs = pa; tb_opt = Some(tb); eb_opt = Some(eb)
+          step = 2; map_args = Some(pa); tb_opt = Some(tb); eb_opt = Some(eb)
         }
         _ => ()
       }
@@ -2984,15 +2986,15 @@ fn pir_try_emit_seq_opts(
     if step == 0 {
       match stmts[i] {
         LSMatch(LPure("Pion.Map.get", pa, _), _, a, "", _) if pa.length() == 2 => {
-          step = 1; is_get = true; pargs = pa; arms = a
+          step = 1; map_args = Some(pa); get_arms = Some(a)
         }
         LSIf(LPure("Pion.Map.contains", pa, _), tb, eb, "", _) if pa.length() == 2 => {
-          step = 1; is_get = false; pargs = pa; tb_opt = Some(tb); eb_opt = Some(eb)
+          step = 1; map_args = Some(pa); tb_opt = Some(tb); eb_opt = Some(eb)
         }
         _ => ()
       }
     }
-    if step > 0 {
+    if map_args is Some(pargs) {
       match (pargs[0], pargs[1]) {
         (LVar(mvar, mty), LVar(kvar, kty)) if mvar != kvar && (!dry_run || (kvar == forbid_k && mvar != forbid_k)) => {
           let (kty_u, vty_u) = pir_map_kv_tys(g, subst_ty(mty, g.cur_type_subst))
@@ -3001,8 +3003,8 @@ fn pir_try_emit_seq_opts(
             let mut some_var = ""
             let mut hb_opt : Option[LBlock] = tb_opt
             let mut mb_opt : Option[LBlock] = eb_opt
-            let mut arms_ok = !is_get
-            if is_get && arms.length() == 2 {
+            let mut arms_ok = get_arms is None
+            if get_arms is Some(arms) && arms.length() == 2 {
               arms_ok = true
               let mut ai = 0
               while ai < 2 && arms_ok {
