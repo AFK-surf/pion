@@ -504,19 +504,37 @@ const readingChecks = async (pg, fails) => {
   const played = (trigger, { peek = 'null', before = 'true', natural = false } = {}) => pg.evaluate(`(async () => { const ex = document.querySelector('#agents .awx');
     const out = [], anims = () => ex.classList.contains('is-play') ? ex.getAnimations({ subtree: true }) : [];
     if (!(${before})) out.push('it had started before it was set off');
-    const t0 = performance.now(); ${trigger}; const seen = ${peek};
-    while (!anims().length && performance.now() - t0 < 2400) await new Promise((ok) => setTimeout(ok, 10));
-    const as = anims();
-    if (!as.length) return [[...out, 'it does not play within 2400 ms'], seen];
-    await Promise.all(as.map((a) => a.ready));
     const name = (a) => a.animationName || a.transitionProperty || 'an animation';
+    // Observe this run when the page sets is-play. By the time every animation is ready,
+    // the short dash may already have ended. A replay must supply new animations.
+    const previous = new Set(anims());
+    let t0, seen;
+    const as = await new Promise((ok) => {
+      const done = (run) => { observer.disconnect(); clearTimeout(timer); ok(run); };
+      const observer = new MutationObserver(() => {
+        const run = anims().filter((a) => !previous.has(a));
+        if (!run.length) return;
+        for (const a of run) {
+          if (a.playState !== 'running' || a.playbackRate !== 1) out.push(name(a) + ' is ' + a.playState + ' at rate ' + a.playbackRate);
+        }
+        done(run);
+      });
+      observer.observe(ex, { attributeFilter: ['class'] });
+      t0 = performance.now();
+      const timer = setTimeout(() => done([]), 2400);
+      ${trigger}; seen = ${peek};
+    });
+    if (!as.length) return [[...out, 'it does not play within 2400 ms'], seen];
+    if (out.length) return [out, seen];
+    const finished = ${natural} && as.map((a) => a.finished.then(() => performance.now() - t0, () => name(a) + ' was cancelled'));
+    await Promise.all(as.map((a) => a.ready));
     for (const a of as) {
-      if (a.playState !== 'running' || a.playbackRate !== 1) { out.push(name(a) + ' is ' + a.playState + ' at rate ' + a.playbackRate); continue; }
+      if (a.startTime === null || !['running', 'finished'].includes(a.playState) || a.playbackRate !== 1) { out.push(name(a) + ' is ' + a.playState + ' at rate ' + a.playbackRate); continue; }
       const end = a.startTime + a.effect.getComputedTiming().endTime - t0;
       if (!(end <= 2400)) out.push(name(a) + ' ends ' + Math.round(end) + ' ms after it was set off, later than 2400 ms'); }
     if (out.length) return [out, seen];
     if (!${natural}) { as.forEach((a) => a.finish()); return [out, seen]; }
-    const ends = await Promise.all(as.map((a) => Promise.race([a.finished.then(() => performance.now() - t0, () => name(a) + ' was cancelled'),
+    const ends = await Promise.all(as.map((a, i) => Promise.race([finished[i],
       new Promise((ok) => setTimeout(() => ok(name(a) + ' is ' + a.playState + ', not over 2400 ms after it was set off'), Math.max(0, t0 + 2400 - performance.now())))])));
     for (const e of ends) {
       if (typeof e === 'string') out.push(e);
@@ -636,19 +654,51 @@ const readingChecks = async (pg, fails) => {
   // Arriving below the transcript (straight to #cas, or a jump that leaves only a sliver of it): the
   // checks show their end, 12 / 12 and every row, not an empty list waiting for a run nobody sees.
   const checksShown = `(() => { const rows = [...document.querySelectorAll('#aw .aw-cr')]; return { n: document.querySelector('#aw .aw-cnt .n').textContent, rows: rows.length, shown: rows.filter((r) => +getComputedStyle(r).opacity === 1).length, end: window.__aw && window.__aw.t === window.__aw.end }; })()`;
-  // The page's own scrolling has come to rest: no scroll event for three frames in a row.
-  const quietScroll = `new Promise((ok) => { let quiet = 0; const t0 = performance.now(); const hit = () => { quiet = 0; }; addEventListener('scroll', hit, { passive: true });
-    const f = () => { if (++quiet >= 3 || performance.now() - t0 > 6000) { removeEventListener('scroll', hit); ok(quiet >= 3); } else requestAnimationFrame(f); }; requestAnimationFrame(f); })`;
+  // A fragment can finish scrolling before load, or pause after its first few pixels.
+  // Observe just this navigation, then require three still frames at the open table.
+  const watchCas = `
+    if (window === top && location.hash === '#cas') {
+      const state = window.__casScroll = { moved: false, ended: false, quiet: 0 };
+      addEventListener('scroll', () => { state.quiet = 0; state.moved = true; state.ended = false; }, { passive: true });
+      addEventListener('scrollend', () => { state.ended = true; }, { passive: true });
+    }`;
+  const quietScroll = `new Promise((ok) => {
+    const state = window.__casScroll;
+    if (!state) throw new Error('missing scroll observer for the direct #cas navigation');
+    const t0 = performance.now();
+    let frame;
+    const sample = () => {
+      const table = document.getElementById('cas'), fold = document.getElementById('aw-live');
+      if (!table || !fold) return { top: null, bottom: null, h: innerHeight, open: false, missing: !table ? '#cas' : '#aw-live' };
+      const r = table.getBoundingClientRect();
+      return { top: Math.round(r.top), bottom: Math.round(r.bottom), h: innerHeight, open: fold.open };
+    };
+    const timer = setTimeout(() => { cancelAnimationFrame(frame); ok({ settled: false, at: sample() }); }, 6000);
+    const check = () => {
+      if (state.moved && state.ended && ++state.quiet >= 3) {
+        const at = sample();
+        if (at.open && at.top < at.h && at.bottom > 0 && performance.now() - t0 <= 6000) {
+          clearTimeout(timer); ok({ settled: true, at }); return;
+        }
+      }
+      frame = requestAnimationFrame(check);
+    };
+    frame = requestAnimationFrame(check);
+  })`;
   await pg.viewport(390, 844, true);
   for (const how of ['#cas', 'jump']) {
-    await pg.navigate(`${base}?lang=zh${how === '#cas' ? '#cas' : ''}`);
+    if (how === '#cas') {
+      const { identifier } = await pg.call('Page.addScriptToEvaluateOnNewDocument', { source: watchCas });
+      try { await pg.navigate(`${base}?lang=zh#cas`); }
+      finally { await pg.call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); }
+    } else await pg.navigate(`${base}?lang=zh`);
     await pg.evaluate(`document.fonts.ready.then(() => true)`);
     if (how === 'jump') await pg.evaluate(`(document.documentElement.style.scrollBehavior = 'auto', document.getElementById('aw-live').open = true, true)`);
     else {
       // Straight to #cas: the page lands on it (its fold opened) before the check scrolls on.
-      if (!(await pg.evaluate(quietScroll))) fails.push(`at work 390×844 zh via #cas: the page's scrolling never came to rest in 6 s`);
-      const at = await pg.evaluate(`(() => { const r = document.getElementById('cas').getBoundingClientRect(); return { top: Math.round(r.top), bottom: Math.round(r.bottom), h: innerHeight, open: document.getElementById('aw-live').open }; })()`);
+      const { settled, at } = await pg.evaluate(quietScroll);
       if (!(at.open && at.top < at.h && at.bottom > 0)) fails.push(`at work 390×844 zh via #cas: the page does not land on the build table: ${JSON.stringify(at)}`);
+      else if (!settled) fails.push(`at work 390×844 zh via #cas: the page's scrolling never came to rest in 6 s`);
       // A smooth scroll can pass the scene on the way to #cas. Let it mount if so, but a
       // direct landing can miss it entirely. Only the jump to the checks requires a mount.
       await until(`!!(${S('plan')})`, 3000);
@@ -715,17 +765,17 @@ const readingChecks = async (pg, fails) => {
   lap('reduced motion');
 };
 
-// Each case starts at its own viewport and URL. Only the matching script-on load may follow
-// the script-blocked one on this page. Neither page saves a theme preference.
+// Each case starts at its own viewport and URL. Neither page saves a theme preference.
 const windowHeight = async (pg, fails, w, lang) => {
   const { scrollTo, until, S } = reader(pg);
   // The window written into the page is as tall as the one the script mounts over it (in the page's
   // language), so nothing below it moves when the script arrives (a link to #cas would land off target).
   const geom = `(() => { const q = (x) => Math.round(document.querySelector(x).getBoundingClientRect().height * 2) / 2; return { win: q('#aw'), ck: q('#aw .aw-ck'), cas: Math.round((document.getElementById('cas').getBoundingClientRect().top + scrollY) * 2) / 2 }; })()`;
+  // On a normal page the scene loads only as it nears the viewport. Once asWritten lifts
+  // the block, scroll it into view and measure the same document again.
   const before = await asWritten(pg, `${base}?lang=${lang}`, geom);
-  await go(pg, `${base}?lang=${lang}`, true);
   await scrollTo('#aw');
-  await until(`!!(${S('plan')})`);
+  if (!(await until(`!!(${S('plan')})`))) throw new Error(`${pg.name} page: ${w}px ${lang}: the at-work scene did not mount in 4 s after scrolling to #aw`);
   const after = await pg.evaluate(`(window.__aw.start('pion', false), window.__aw.setT(window.__aw.end), ${settle2(geom)})`);
   if (JSON.stringify(before) !== JSON.stringify(after)) fails.push(`${w}px ${lang}: the at-work window changes height when its script mounts: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
 };
