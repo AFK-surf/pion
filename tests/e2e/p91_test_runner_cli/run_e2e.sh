@@ -320,6 +320,79 @@ assert d["total"] == 3 and d["passed"] == 3 and d["failed"] == 0, d
 names = [t["name"] for t in d["tests"]]
 assert all("shared_tag" in n for n in names), names
 PYEOF
+# A miss must be visible even when no package produces a test job. Exercise
+# cold workers and hot metadata, then switch filters without rebuilding.
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = sys.argv[1], Path(sys.argv[2])
+ws = tmp / "ws"
+full = json.loads((tmp / "ws_j4.json").read_text())
+bare = tmp / "bare"
+bare.mkdir()
+src = bare / "names.pion"
+src.write_text("".join(f'test "{name}" {{ debug_assert(true, "ok") }}\n'
+                       for name in ("bar", "foo bar", "foo", "a|b")))
+
+def run(path, *args, rc=0, cas="cas_j4"):
+    env = dict(os.environ, PION_CACHE_DIR=str(tmp / cas), PION_CAS_TRACE="1")
+    p = subprocess.run([pionc, "test", "--jobs", "4", *args, str(path)],
+                       env=env, capture_output=True, text=True)
+    assert p.returncode == rc, (path, args, p.returncode, p.stdout, p.stderr)
+    if "--json" in args:
+        assert len(p.stdout.splitlines()) == 1, p.stdout
+        return json.loads(p.stdout), p.stderr
+    return p.stdout, p.stderr
+
+for path, count, pkgs in [(ws, 6, full["packages"]), (src, 4, ["names"]), (bare, 4, ["bare"])]:
+    miss = ["--filter", "foo|bar"]
+    out, err = run(path, *miss, rc=1, cas="cas_cold_miss")
+    report, _ = run(path, "--json", *miss, rc=1)
+    assert report["ok"] is False and "error: " + report["error"] in err, (err, report)
+    for part in [f"0 of {count} tests in " + ", ".join(pkgs), '--filter "foo|bar"',
+                 "literal substring, not a regex; repeat --filter",
+                 "pass --allow-empty"]:
+        assert part in report["error"], (part, report)
+    assert "test result: ok" not in out, out
+    allowed = ["--filter", "__no_such__", "--allow-empty"]
+    out, _ = run(path, *allowed)
+    assert f"0 passed; 0 failed; {count} filtered out" in out, out
+    report, _ = run(path, "--json", *allowed)
+    assert report["ok"] and report["passed"] == report["failed"] == 0, report
+    assert report["filtered_out"] == count and report["tests"] == [], report
+
+terms = ["absent", 'a|"b\nc']
+report, _ = run(ws, "--json", "--filter", terms[0], "--filter=" + terms[1], rc=1)
+assert all("--filter " + json.dumps(t) in report["error"] for t in terms), report
+assert "literal substring" in report["error"], report
+report, trace = run(ws, "--json", "--filter", "shared_tag", "--filter=alpha", "--allow-empty")
+expected = [t for t in full["tests"] if "shared_tag" in t["name"] or "alpha" in t["name"]]
+assert report["ok"] and report["tests"] == expected and report["filtered_out"] == 2, report
+assert "[test] bins built=0" in trace and "MISS" not in trace, trace
+for pkg in full["packages"]:
+    assert f"testmeta={pkg} HIT" in trace, trace
+report, _ = run(ws, "--json", "--filter", "")
+assert report == full, report
+report, _ = run(ws, "--json", "--no-run", "--filter=absent")
+assert report["ok"] and report["no_run"] and report["binaries"] == [], report
+report, _ = run(ws, "--json", "--affected-from", str(tmp / "missing.json"), "--filter=absent")
+assert report["ok"] and report["total"] == 0 and report["filtered_out"] == 6, report
+report, _ = run(ws, "--json", "--write-reach", str(tmp / "out.json"), "--filter=", rc=1)
+assert "--write-reach" in report["error"] and "--filter" in report["error"], report
+
+report, _ = run(src, "--json", "--filter", "foo", "--filter=bar")
+assert report["passed"] == 3 and report["filtered_out"] == 1, report
+assert [t["name"] for t in report["tests"]] == ["bar", "foo bar", "foo"], report
+out, _ = run(bare, "--filter", "a|b")
+assert "a|b" in out and "1 passed; 0 failed; 3 filtered out" in out, out
+report, _ = run(src, "--json", "--filter=absent", "--filter", "")
+assert report["passed"] == 4 and report["filtered_out"] == 0, report
+src.write_text('test "bad" { let _ = missing_filter_symbol() }\n')
+_, err = run(src, "--filter=absent", rc=1)
+assert "missing_filter_symbol" in err and "matched --filter" not in err, err
+PYEOF
+echo "(d) literal filter union, zero-match diagnostics, empty shards and hot CAS -> OK"
 echo "(c)-(e) workspace default, --filter, --jobs 1 vs 4 byte-identical -> OK"
 fi
 
