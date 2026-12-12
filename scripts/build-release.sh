@@ -35,6 +35,10 @@ STAGE1_TARGET=""    # PION_TARGET for the seed-driven stage 1 (seeds may predate
 STAGE1_SPLIT_LINK=0 # 1: the seed's driver cannot link this host, link stage 1 here
 case "$UNAME_S:$UNAME_M" in
   Darwin:arm64)
+    if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+      MACOSX_DEPLOYMENT_TARGET=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$UNAME_M")
+      export MACOSX_DEPLOYMENT_TARGET
+    fi
     CC="${CC:-clang}"
     QBE_TARGET="arm64_apple"
     ;;

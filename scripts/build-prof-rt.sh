@@ -24,7 +24,13 @@ mkdir -p "$OUT_DIR"
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 case "$UNAME_S" in
-  Darwin) CC_BIN="${CC:-clang}" ;;
+  Darwin)
+    CC_BIN="${CC:-clang}"
+    if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+      MACOSX_DEPLOYMENT_TARGET=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$UNAME_M")
+      export MACOSX_DEPLOYMENT_TARGET
+    fi
+    ;;
   *) CC_BIN="${CC:-cc}" ;;
 esac
 FLAGS="-fno-omit-frame-pointer"

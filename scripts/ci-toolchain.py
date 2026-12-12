@@ -99,6 +99,7 @@ import urllib.request
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MACOS_MINOS = "12.0"  # Match the bootstrap job, independently cap what it hands us.
 RELEASE_PREFIX = "ci-toolchains-"
 # Retention. GitHub allows at most 1000 assets per release, and every commit adds
 # 5 platforms x 2 files (archive + .sha256) = 10 assets to the release of its shard.
@@ -396,6 +397,8 @@ def build_package(a):
             "PION_RT_LIB": os.path.join(out_dir, "libpionrt_cli.a"),
             "TMPDIR": sh_path(work),  # its fresh cache lives under the work directory the watchdog cleans
         })
+        if plat == "darwin-arm64":
+            e["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINOS
         run_step("pionc --release build", ["sh", sh_path(os.path.join(ROOT, "scripts", "build-pionc-release.sh")), sh_path(pionc), sh_path(release)],
                  120, cwd=ROOT, env=e)
         rc, out = capture([release, "--version", "--json"], 30)
@@ -416,6 +419,9 @@ def build_package(a):
             pe.pop(k, None)
         if plat == "windows-x86_64":
             pe["PION_REQUIRE_DLL_CHECK"] = "1"  # MinGW objdump is in the UCRT64 gcc package
+        if plat == "darwin-arm64":
+            pe["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINOS
+            pe["PION_MACOS_MINOS_MAX"] = MACOS_MINOS
         run_step("package-release.sh (package + zero-env self-check)",
                  ["sh", sh_path(os.path.join(ROOT, "scripts", "package-release.sh")), sh_path(stage)], 120, cwd=ROOT, env=pe)
         ext = ".zip" if plat.startswith("windows-") else ".tar.gz"

@@ -304,22 +304,7 @@ PROF_FP_FLAGS="-fno-omit-frame-pointer"
 if "$PROF_CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
   PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
 fi
-"$PROF_CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-  -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
-"$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-  -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
-rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-if [ "$(uname -s)" = "Darwin" ]; then
-  ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-  if [ -f "$OUT_DIR/pion_cli.o" ]; then
-    ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
-  fi
-else
-  ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-  if [ -f "$OUT_DIR/pion_cli.o" ]; then
-    ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
-  fi
-fi
+CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
 "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
   "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
 "$OUT_DIR/test_prof"

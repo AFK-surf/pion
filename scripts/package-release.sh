@@ -5,6 +5,8 @@
 # package also holds pion-package.json: {"commit": <sha>, "platform": "<os>-<arch>", "version": ...},
 # which setup-pion's fetch checks against the commit and platform it asked for.
 # Usage: sh scripts/package-release.sh [out_dir]
+# PION_MACOS_MINOS_MAX: require a macOS deployment version at most this high
+# on the unpacked toolchain and the demo it links (mandatory for official builds).
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -199,6 +201,12 @@ for lic in \
   fi
 done
 
+MINOS_MAX=""
+if [ "$OS_NAME" = darwin ] && [ -n "${PION_MACOS_MINOS_MAX:-}" ]; then
+  MINOS_MAX="$PION_MACOS_MINOS_MAX"
+  (cd "$EXTRACTED" && python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" bin/* lib/libpionrt*.a)
+fi
+
 # Windows: the shipped executables may import only Windows system DLLs (no
 # libgcc_s_seh-1.dll / libwinpthread-1.dll / libstdc++-6.dll from MinGW).
 if [ "$IS_WIN" -eq 1 ]; then
@@ -233,7 +241,7 @@ WORK="$VERIFY_DIR/work"
 mkdir -p "$WORK"
 
 (
-  unset PION_QBE PION_RT_LIB PION_WASM_RT PION_SRC PION_TARGET PION_REGISTRY || true
+  unset PION_QBE PION_RT_LIB PION_RT_SIMD_LIB PION_RT_PROF_LIB PION_WASM_RT PION_SRC PION_TARGET PION_REGISTRY || true
   if [ "$IS_WIN" -eq 1 ] && command -v cygpath >/dev/null 2>&1; then
     WIN_VERIFY_DIR="$(cygpath -m "$VERIFY_DIR")"
     export PION_CACHE_DIR="$WIN_VERIFY_DIR/cas"
@@ -275,7 +283,21 @@ mkdir -p "$WORK"
     exit 1
   }
 
-  pionc run >/dev/null
+  if [ -n "$MINOS_MAX" ]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$MINOS_MAX}"
+    # Keep the linked image for inspection. A successful ld can still warn
+    # about a newer input without raising the output's own deployment target.
+    if ! pionc build -o "$VERIFY_DIR/demo" > "$VERIFY_DIR/link.log" 2>&1 ||
+       grep -Eiq 'built for .*newer|built for .*than being linked' "$VERIFY_DIR/link.log"; then
+      cat "$VERIFY_DIR/link.log" >&2
+      echo "FAIL: packaged demo link for macOS $MACOSX_DEPLOYMENT_TARGET" >&2
+      exit 1
+    fi
+    python3 "$ROOT_DIR/scripts/check-macos-minos.py" "$MINOS_MAX" "$VERIFY_DIR/demo"
+    "$VERIFY_DIR/demo" >/dev/null
+  else
+    pionc run >/dev/null
+  fi
   pionc build --target wasm32 -o "$WASM_OUT"
   if [ ! -s "$VERIFY_DIR/demo.wasm" ]; then
     echo "FAIL: packaged pionc build --target wasm32 produced no output" >&2

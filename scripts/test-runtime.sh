@@ -34,10 +34,8 @@ mkdir -p "$OUT_DIR"
 
 DARWIN_MIN_FLAG=""
 if [ "$(uname -s)" = "Darwin" ]; then
-    _darwin_ver="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags | awk '{for (i=1; i<=NF; i++) if ($i ~ /^-mmacosx-version-min=/) { sub(/^-mmacosx-version-min=/, "", $i); print $i; exit }}')"
-    if [ -n "$_darwin_ver" ]; then
-        DARWIN_MIN_FLAG="-mmacosx-version-min=$_darwin_ver"
-    fi
+    _darwin_ver=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$(uname -m)")
+    DARWIN_MIN_FLAG="-mmacosx-version-min=$_darwin_ver"
 fi
 
 MODE="all"
@@ -164,6 +162,7 @@ printf '/* ok */\n' > "$_GLOB_DIR/hooks[1].h"
 printf '#error glob expanded hooks[1].h to hooks1.h\n' > "$_GLOB_DIR/hooks1.h"
 ln -s "$ROOT_DIR/scripts/bootstrap.sh" "$_GLOB_DIR/repo/scripts/bootstrap.sh"
 ln -s "$ROOT_DIR/scripts/build-runtime.sh" "$_GLOB_DIR/repo/scripts/build-runtime.sh"
+ln -s "$ROOT_DIR/scripts/macos-version.sh" "$_GLOB_DIR/repo/scripts/macos-version.sh"
 ln -s "$ROOT_DIR/runtime" "$_GLOB_DIR/repo/runtime"
 printf '#!/bin/sh\nexit 0\n' > "$_GLOB_DIR/repo/out/qbe"
 printf '#!/bin/sh\nexit 99\n' > "$_GLOB_DIR/fake_stage0"
