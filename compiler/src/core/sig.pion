@@ -16226,6 +16226,46 @@ fn sig_has_special_call_char(s : String) -> Bool {
 }
 
 ///|
+/// The call shapes allowed when discarding constant alias metadata. The
+/// caller still checks for shadowing. An empty qualifier denotes Some/Ok/Err.
+pub fn sig_simple_const_call(tok : String) -> Option[(String, String)] {
+  let ctor = starts_with_str(tok, "ctor?:")
+  let start = if ctor { 6 } else { 0 }
+  let sep = sig_find_char(tok, 58, start)
+  if sep < 0 && ctor {
+    let name = slice_str(tok, start, tok.length())
+    if name == "Some" || name == "Ok" || name == "Err" {
+      return Some(("", name))
+    }
+    return None
+  }
+  if sep <= start || sep + 2 >= tok.length() || tok.code_unit_at(sep + 1) != 58 {
+    return None
+  }
+  let qual = slice_str(tok, start, sep)
+  let end = if ctor {
+    tok.length()
+  } else {
+    let at = sig_find_char(tok, 64, sep + 2)
+    if at < 0 || !cas_is_ascii_digits(slice_str(tok, at + 1, tok.length())) {
+      return None
+    }
+    at
+  }
+  let mem = slice_str(tok, sep + 2, end)
+  if !feff_ident_ok(mem) {
+    return None
+  }
+  if qual == "AtomicInt" || qual == "Mutex" || is_weak_static_path(qual, mem) ||
+    qual == "FixedArray" || qual == "Array" || qual == "ImmArray" || qual == "Map" ||
+    qual == "Bytes" || qual == "String" || qual == "StringBuilder" || qual == "Channel" ||
+    qual == "Option" || qual == "Result" {
+    return Some((qual, mem))
+  }
+  None
+}
+
+///|
 /// Demand-pruned fast path for `compute_const_init_plan_from_sigs`:
 /// scans `file_sigs` in-place without slicing `#fmut*`/`#field*`/`#fret`/`#feff`
 /// lines. Returns `Some(plan)` when there are 0 `#cdep` rows (Stage 0) or when
@@ -16234,7 +16274,8 @@ fn sig_has_special_call_char(s : String) -> Bool {
 fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstInitPlan] {
   let type_sb = StringBuilder()
   let cdep_lines : Array[String] = []
-  let const_names : Map[String, Bool] = Map([])
+  let const_names : Map[String, String] = Map([])
+  let aliases : Map[String, String] = Map([])
   let local_fn_names : Map[String, Bool] = Map([])
   let mut fi = 0
   while fi < file_sigs.length() {
@@ -16257,12 +16298,23 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
               let p2 = sig_find_char(line, 124, p1 + 1)
               if p2 > p1 {
                 let cname = slice_str(line, 6, p1)
-                const_names.set(cname, true)
+                const_names.set(cname, line)
                 cdep_lines.push(line)
               }
             }
-          } else if sig_starts_with_at(src, start, nl, "#cfalias ") ||
-            sig_starts_with_at(src, start, nl, "#cfspread ") {
+          } else if sig_starts_with_at(src, start, nl, "#cfalias ") {
+            let bar = sig_find_char_range(src, 124, start + 9, nl)
+            if bar <= start + 9 || bar + 1 >= nl {
+              return None
+            }
+            let lhs = slice_str(src, start + 9, bar)
+            let rhs = slice_str(src, bar + 1, nl)
+            if !feff_ident_ok(lhs) || !feff_ident_ok(rhs) || aliases.contains(lhs) {
+              return None
+            }
+            aliases.set(lhs, rhs)
+            local_fn_names.set(lhs, true)
+          } else if sig_starts_with_at(src, start, nl, "#cfspread ") {
             return None
           } else if sig_starts_with_at(src, start, nl, "#cfdef ") {
             // Allow plain data/opaque `#cfdef C.f|` and `#cfdef C.f|?` (aligned with
@@ -16334,6 +16386,22 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
     fi = fi + 1
   }
 
+  // EIdent emits both #cfalias and #falias (and a synthetic #fdep),
+  // even for integers. Check every edge after scanning all units. An
+  // intermediate alias has its own checked edge, but a terminal must be
+  // a local constant with no callable summary. The #cdep read retains its
+  // ordering edge. Keep alias names in the call/argument guards below.
+  for lhs in aliases.keys() {
+    let rhs = match aliases.get(lhs) { Some(r) => r; None => return None }
+    if !const_names.contains(rhs) || (local_fn_names.contains(rhs) && !aliases.contains(rhs)) {
+      return None
+    }
+    match const_names.get(lhs) {
+      Some(row) if row == "#cdep " + lhs + "|" + rhs + "|" => ()
+      _ => return None
+    }
+  }
+
   if cdep_lines.length() == 0 {
     return Some(ConstInitPlan::{
       order: [],
@@ -16367,6 +16435,9 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
       let mut cj = 0
       while cj < calls.length() {
         let tok = calls[cj]
+        if aliases.length() > 0 && sig_simple_const_call(tok) is None {
+          return None
+        }
         if starts_with_str(tok, "ctor?:") {
           let inner = slice_str(tok, 6, tok.length())
           if local_fn_names.contains(inner) || const_names.contains(inner) {

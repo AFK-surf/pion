@@ -397,11 +397,13 @@ cat > "$F9/consts.pion" <<'PION'
 struct SpanLike { file : String, line : Int }
 let K_SPAN : SpanLike = SpanLike::{ file: "", line: 0 }
 let K_BASE : Int = 40
-let K_SUM : Int = K_BASE + 2
+let K_CHAIN : Int = K_ALIAS
+let K_SUM : Int = K_CHAIN + 2
 let K_ATOM : AtomicInt = AtomicInt::new(0)
 let K_MU : Mutex[Array[Int]] = Mutex::new([])
 PION
 cat > "$F9/main.pion" <<'PION'
+let K_ALIAS : Int = K_BASE
 pub fn main(w : World) -> Unit {
   let _ = K_ATOM.fetch_add(1)
   K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
@@ -422,6 +424,8 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
+grep -q '^#cfalias K_CHAIN|K_ALIAS$' "$CAS9"/usig/*.sig || fail "missing cross-unit alias"
+echo "  cross-unit data alias chain: first warm fsum HIT under demand verification"
 # Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
 # and zero .fsig/.fsigh files are materialized on the fast path (even under verify).
 grep -q '^#sig-lite$' "$CAS9"/usig/*.sig || fail "fast-path package did not emit #sig-lite .sig"
@@ -444,6 +448,7 @@ n_fsig9_sig=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | 
 [ "$n_fsig9_sig" -eq 0 ] || fail "sig edit on struct-literal const package unexpectedly escalated ($n_fsig9_sig .fsig/.fsigh)"
 # Follow-up body edit in extra_sig must HIT Tier-1 fsum and still materialize 0 .fsig/.fsigh.
 cat > "$F9/main.pion" <<'PION'
+let K_ALIAS : Int = K_BASE
 pub fn main(w : World) -> Unit {
   let _ = K_ATOM.fetch_add(1)
   K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
@@ -530,7 +535,8 @@ F10="$TMP_DIR/tier2_cycle_pkg"
 CAS10="$TMP_DIR/cas_tier2_cycle"
 mkdir -p "$F10" "$TMP_DIR/out10a" "$TMP_DIR/out10b" "$TMP_DIR/out10c"
 cat > "$F10/consts.pion" <<'PION'
-let K_A : Int = helper()
+let K_FN : () -> Int = helper
+let K_A : Int = K_FN()
 PION
 cat > "$F10/helper.pion" <<'PION'
 fn helper() -> Int { 7 }
@@ -541,6 +547,8 @@ PION
 env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
 [ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
+# The function alias must not be treated as a data-only chain.
+grep -q '^#cfalias K_FN|helper$' "$CAS10"/usig/*.sig || fail "missing callable alias"
 # Cold build writes lite .sig only (no .fsig yet).
 n_fsig10_cold=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
@@ -551,7 +559,7 @@ grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b"
 n_fsig10_w1=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_fsig10_w1" -ge 1 ] || fail "tier2 warm #1 did not materialize .fsig"
 # Warm #2 hits fsum directly via .fsigh (and trace key matches the Tier-2 .fsum file).
-env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
   "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 want HIT"; }
 t2_fsum_base=$(basename "$(ls "$CAS10"/usig/*.fsum | head -n 1)" .fsum)
@@ -1231,6 +1239,37 @@ env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_1/app.bi
 [ "$("$TMP_DIR/out14_1/app.bin")" = "peff=39" ] || fail "peff cold wrong output: $("$TMP_DIR/out14_1/app.bin")"
 n_peff14=$(ls "$CAS14"/usig/*.peff 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_peff14" -eq 3 ] || fail "want 3 .peff sidecars, got $n_peff14"
+# Verified sidecars alone supply the unit key on a hit. Evict the objects
+# only, so selective emission must reconstruct the same sibling effects.
+peff_build() {
+  env PION_CACHE_DIR="$CAS14" PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP_DIR/out14_2/app.bin" \
+    "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" 2>"$TMP_DIR/peff.trace" ||
+    { cat "$TMP_DIR/peff.trace" >&2; fail "peff warm build failed"; }
+  same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_1/app.bin" || fail "peff warm != cold"
+}
+# The existing batch barrier writes a marker after pin flush. Ordinary
+# files make this a nonblocking observation of the usig wave.
+mkdir -p "$TMP_DIR/peff_bar"
+: > "$TMP_DIR/peff_bar/release.fifo"
+rm -f "$CAS14"/obj/*.osha
+PION_TEST_CAS_BATCH_PIN_BARRIER="$TMP_DIR/peff_bar" PION_TEST_CAS_BATCH_PIN_PREFIX="usig:" peff_build
+[ -s "$TMP_DIR/peff_bar/ready.fifo" ] || fail "no batched peff pin"
+grep -q '^\[cas\] bin=[^ ]* HIT ' "$TMP_DIR/peff.trace" || fail "peff no-op missed bin"
+for obj in "$CAS14"/obj/*.o; do
+  [ "$(cut -f2 "${obj%.o}.osha")" = "$(sha256_of "$obj")" ] || fail "no-op did not republish verified .osha"
+done
+rm -f "$CAS14"/obj/*.o
+peff_build
+# Missing and corrupt peers in the same batch must both be repaired.
+p0=$(grep -l '^file 0:' "$CAS14"/usig/*.peff)
+p2=$(grep -l '^file 2:' "$CAS14"/usig/*.peff)
+cp "$p0" "$TMP_DIR/p0.ok"
+cp "$p2" "$TMP_DIR/p2.ok"
+rm -f "$p0"
+printf 'broken\n' > "$p2"
+peff_build
+cmp "$p0" "$TMP_DIR/p0.ok" && cmp "$p2" "$TMP_DIR/p2.ok" || fail "peff batch repair"
+echo "  .peff no-op, object eviction, missing + corrupt peers repaired (OK)"
 # Edit ONLY the leaf c.pion body so it overwrites xs[0]: a.pion and b.pion are
 # unchanged, but the transitive effect a -> b -> c now kills the borrow of `s`.
 cat > "$F14/c.pion" <<'PION'
