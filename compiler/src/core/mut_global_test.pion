@@ -1299,7 +1299,7 @@ test "mut_global: E_NOT_SEND diagnostic origin is deterministic across multiple 
 
   // Cross-package multi-export case (e.g. `idna`-style library exporting several
   // tainted functions called by a single helper): BFS seeds sorted export keys so
-  // `helper()` deterministically reports `dep_det::f:alpha` across cold & stub imports.
+  // `helper()` deterministically reports `dep_det::alpha` across cold & stub imports.
   let up_src =
   #|let LOG : Array[Int] = []
   #|pub fn zeta() -> Unit { LOG.push(1) }
@@ -1326,10 +1326,140 @@ test "mut_global: E_NOT_SEND diagnostic origin is deterministic across multiple 
   for imp in [ImportedPkg::{ name: "dep_det", tc: up_cr.tc }, ImportedPkg::{ name: "dep_det", tc: up_stub_cr.tc }] {
     let dc = check_source_files_with_imports("det_down", ["down.pion"], [down_src], [imp], false)
     assert_true(mg_test_has_not_send(dc.diagnostics), "down must fail E_NOT_SEND")
-    assert_true(str_contains(dc.diagnostics[0].message, "dep_det::f:alpha"), dc.diagnostics[0].message)
+    assert_true(str_contains(dc.diagnostics[0].message, "dep_det::alpha"), dc.diagnostics[0].message)
     if prev_msg.length() > 0 {
       assert_eq(dc.diagnostics[0].message, prev_msg)
     }
     prev_msg = dc.diagnostics[0].message
   }
+}
+
+///|
+test "mut_global: boundary diagnostics distinguish bindings, calls and default arguments" {
+  let tc = check_source_files_with_imports("app", ["app.pion"], [""], [], false).tc
+  let sp = span_new("app.pion", 1, 1)
+  // A workspace imports by canonical ID but displays the package alias, even
+  // where the package appears on its own in the explanation and fix-it.
+  tc.canon_display_keys.push("dep__12345678")
+  tc.canon_display_vals.push("dep")
+  let cases = [
+    ("LOG", "LOG", "binding"),
+    ("dep::c:LOG", "dep::LOG", "binding"),
+    ("dep__12345678::f:lower", "dep::lower", "function"),
+    ("dep::m:Box::touch", "dep::Box::touch", "method"),
+    ("dep::i:Item::read", "dep::Item::read", "trait method"),
+    ("dep::it:@builtin:Eq|Item|equal", "dep::Item::equal", "trait method"),
+    ("dep::dyn_m:Reader::read", "dyn dep::Reader::read", "trait method"),
+    ("dep::dyn_m:up::Reader::read", "dyn up::Reader::read", "trait method"),
+    ("dep::i:up::Item::ping", "up::Item::ping", "trait method"),
+    ("dep::i:Int::ping", "Int::ping", "trait method"),
+    ("dep::it:Ping|up::Item|ping", "up::Item::ping", "trait method"),
+    ("dep::it:Ping|Int|ping", "Int::ping", "trait method"),
+    ("dep::d:f:pick#0", "dep::pick", "default"),
+    ("dep::d:m:Box::pick#1", "dep::Box::pick", "default"),
+    ("dep::d:i:Item::pick#1", "dep::Item::pick", "default"),
+    ("dep::d:i:up::Item::pick#1", "up::Item::pick", "default"),
+    ("dep::d:i:Int::pick#1", "Int::pick", "default"),
+    ("dep::future:unknown", "", "unknown"),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (origin, sym, kind) = cases[i]
+    mg_report_boundary_err(tc, sp, origin, "`spawn`")
+    let d = tc.diagnostics[i]
+    assert_eq(d.code, "E_NOT_SEND")
+    assert_eq(d.edits.length(), 0)
+    let text = d.message + d.found + d.fixit
+    at_assert_no_internal_keys(origin, text)
+    assert_true(!text.contains("future:") && !text.contains("__12345678"), text)
+    if kind == "binding" {
+      assert_eq(d.message, "cannot access mutable top-level `let " + sym + "` across `spawn`")
+      assert_eq(d.found, "top-level `!Send` binding `" + sym + "`")
+      assert_true(d.fixit.contains("wrap `" + sym + "` in `Mutex::new(...)`"), d.fixit)
+    } else {
+      assert_true(!text.contains("`let ") && !d.fixit.contains("wrap "), text)
+      assert_true(d.fixit.contains("top-level binding in `dep`"), d.fixit)
+      let state = "mutable non-`Send` top-level state in package `dep`"
+      if kind == "unknown" {
+        assert_eq(d.found, state)
+      } else if kind == "default" {
+        assert_eq(d.found, "default argument of `" + sym + "`")
+        assert_true(d.fixit.contains("or pass the argument explicitly"), d.fixit)
+      } else {
+        assert_eq(d.message, "cannot call `" + sym + "` across `spawn`: it accesses " + state)
+        assert_eq(d.found, "call to non-`Send` " + kind + " `" + sym + "`")
+        assert_true(d.fixit.contains("avoid calling `" + sym + "`"), d.fixit)
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "mut_global: imported impl targets and dyn traits keep their own qualifiers across boundaries" {
+  let up = "up__1234abcd"
+  let mid = "mid__5678abcd"
+  let up_src =
+  #|pub trait Reader { fn read(self) -> Int }
+  #|pub struct Item { pub n : Int }
+  let u = check_source_files_with_imports(up, ["up.pion"], [up_src], [], true)
+  assert_true(u.diagnostics.length() == 0, check_result_to_json(u.diagnostics))
+  let ui = imported_pkg_new(up, u.tc)
+  let mid_src =
+  #|import "up"
+  #|let LOG : Array[Int] = []
+  #|pub struct Book { pub n : Int }
+  #|impl up::Reader for Book {
+  #|  fn read(self : Book) -> Int { LOG.push(self.n); LOG.length() }
+  #|}
+  #|pub trait Ping { fn ping(self) -> Int }
+  #|impl Ping for up::Item {
+  #|  fn ping(self : up::Item) -> Int { LOG.push(self.n); LOG.length() }
+  #|}
+  #|impl Ping for Int {
+  #|  fn ping(self : Int) -> Int { LOG.push(self); LOG.length() }
+  #|}
+  #|pub fn values() -> Array[Int] { LOG }
+  #|pub fn pick(x~ : Int = LOG.length()) -> Int { x }
+  let m = check_source_files_with_imports_mapped(mid, ["mid.pion"], [mid_src], [ui], ["up"], [up], true, false)
+  assert_true(m.diagnostics.length() == 0, check_result_to_json(m.diagnostics))
+  let app_src =
+  #|import "up" as u
+  #|import "mid" as mm
+  #|#any_thread
+  #|pub extern "C" fn entry() -> Int {
+  #|  let r : dyn u::Reader = mm::Book::{ n: 1 }
+  #|  r.read()
+  #|}
+  #|#any_thread
+  #|pub extern "C" fn foreign_entry() -> Int { u::Item::{ n: 2 }.ping() }
+  #|#any_thread
+  #|pub extern "C" fn builtin_entry() -> Int { 3.ping() }
+  #|pub fn run(w : World) -> Unit {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = mm::pick() })
+  #|    spawn(s, fn() -> Unit { let _ = u::Item::{ n: 2 }.ping() })
+  #|    spawn(s, fn() -> Unit { let _ = 3.ping() })
+  #|    spawn(s, fn() -> Unit { let r : dyn u::Reader = mm::Book::{ n: 4 }; let _ = r.read() })
+  #|  })
+  #|  let m = Mutex::new(mm::values())
+  #|  m.set(mm::values())
+  #|  m.unlock(mm::values())
+  #|  let ch : Channel[Array[Int]] = Channel::new(1)
+  #|  let _ = ch.send(mm::values())
+  #|}
+  let a = check_source_files_with_imports_mapped(
+    "app", ["app.pion"], [app_src], [ui, imported_pkg_new(mid, m.tc)], ["up", "mid"], [up, mid], true, false,
+  )
+  let js = check_result_to_json(a.diagnostics)
+  assert_true(!js.contains("__1234abcd") && !js.contains("__5678abcd"), js)
+  assert_true(js.contains("default argument of `mm::pick`") && js.contains("pass the argument explicitly"), js)
+  for sym in ["dyn u::Reader::read", "u::Item::ping", "Int::ping"] {
+    assert_true(js.contains("cannot reach `" + sym + "` in `mm`"), js)
+    assert_true(js.contains("cannot call `" + sym + "` across `spawn`"), js)
+  }
+  for boundary in ["Mutex::new", "Mutex::set", "Mutex::unlock", "Channel::send"] {
+    assert_true(js.contains("cannot pass a value from `mm::values` across `" + boundary + "`"), js)
+  }
+  assert_true(!js.contains("call `mm::values`") && !js.contains("avoid calling `mm::values`"), js)
 }

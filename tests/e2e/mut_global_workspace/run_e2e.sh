@@ -42,6 +42,13 @@ base = { path = "$BASE_DIR" }
 mid = { path = "$MID_DIR" }
 EOF
 
+check_public_names() {
+  if printf '%s\n' "$1" | grep -qE '::(c|f|m|i|it|d|dyn_m):|__[0-9a-f]{8}'; then
+    echo "FAIL: internal export tag or canonical ID in diagnostic: $1"
+    exit 1
+  fi
+}
+
 # Step 1: Clean upstream `base::count` -> check must PASS.
 cat > "$BASE_DIR/src/lib.pion" <<'EOF'
 let LOG : Array[Int] = []
@@ -173,6 +180,9 @@ echo "$OUT_COLD_DIRTY" | grep -q '"code":"E_NOT_SEND"' || {
   exit 1
 }
 
+check_public_names "$OUT_WARM_DIRTY"
+check_public_names "$OUT_COLD_DIRTY"
+
 # Step 3: Edit ONLY `base::count` body back to pure `1`. Same CAS must pass again!
 cat > "$BASE_DIR/src/lib.pion" <<'EOF'
 let LOG : Array[Int] = []
@@ -234,6 +244,7 @@ EOF
     echo "$OUT"
     exit 1
   }
+  check_public_names "$OUT"
 }
 
 check_reject "xpkg custom Eq wrapper" "let _ = mid::wrap_eq(a, b)"
@@ -526,6 +537,38 @@ check_r4_reject "instance #into via ?" "let _ = mid::call_converted()"
 check_r4_reject "generic custom Eq Holder[Item]" "let _ = mid::call_holder_bad(hb1, hb2)"
 check_r4_reject "dyn Trait via upstream wrap" "let _ = mid::call_dyn_wrap()"
 check_r4_reject "dyn Trait direct xpkg" "let r : dyn base::Reader = base::BadReader::{ id: 2 }; let _ = mid::call_dyn_direct(r)"
+
+# Check both renderers with a package alias, including the standalone package
+# name after a dynamic method. Reuse the same dependency cache on the second run.
+cat > "$APP_DIR/src/main.pion" <<'EOF'
+import "base" as b
+
+#any_thread
+pub extern "C" fn entry() -> Int {
+  let r : dyn b::Reader = b::BadReader::{ id: 1 }
+  r.read()
+}
+
+pub fn main(w : World) -> Int {
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r : dyn b::Reader = b::BadReader::{ id: 2 }
+      let _ = r.read()
+    })
+  })
+  0
+}
+EOF
+for mode in cold warm; do
+  rc=0
+  out=$(PION_CACHE_DIR="$TMP_DIR/cas_diag" "$PIONC" check --json "$APP_DIR") || rc=$?
+  if [ "$rc" -eq 0 ] || ! echo "$out" | grep -qF 'cannot reach `dyn b::Reader::read` in `b`' ||
+    ! echo "$out" | grep -qF 'cannot call `dyn b::Reader::read` across `spawn`'; then
+    echo "FAIL ($mode): expected both dynamic method diagnostics with alias b: $out"
+    exit 1
+  fi
+  check_public_names "$out"
+done
 
 # Step 7: Upstream `dyn Trait` library with ZERO mutable globals + downstream `impl` (both 2-hop & 3-hop)
 # plus regular recursive `Chain[Array[Int]]` with `Mutex[T]` over `Channel`.
