@@ -1747,29 +1747,75 @@ echo "(O1) sibling creation in ancestor/project/-I dirs -> 100% cstub+nativebin 
 
 # ============================================================================
 # Scenario O2: Native `cc --version` disk memoization in $CAS/ccver/,
-#              TOOLCHAINS fail-closed bypass, and `cache stats` / `clean`
+#              TOOLCHAINS and script bypass, and `cache stats` / `clean`
 # ============================================================================
 CAS_O2="$TMP_DIR/cas_o2"
 mkdir -p "$CAS_O2"
-# Non-empty TOOLCHAINS must fail-closed and NOT write $CAS/ccver/
-TOOLCHAINS=foo PION_CACHE_DIR="$CAS_O2" "$PIONC" build "$WS_O1/proj"
-O2_TC_COUNT="$(find "$CAS_O2/ccver" -maxdepth 1 -name '*.txt' 2>/dev/null | wc -l | tr -d ' ')"
-[ "$O2_TC_COUNT" = "0" ] || fail "Scenario O2 expected 0 ccver files when TOOLCHAINS=foo (got $O2_TC_COUNT)"
+# Fast linker probes also populate ccver/ (ldv1), independently of the CC memo.
+env -u TOOLCHAINS PION_NO_FAST_LD=1 PION_CACHE_DIR="$CAS_O2" \
+  python3 - "$PIONC" "$WS_O1/proj" "$O1_SIB_CC" "$REAL_CC_ABS" <<'PYEOF'
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
 
-# Normal build writes $CAS/ccver/*.txt, counted by `cache stats`, cleared by `clean`
-PION_CACHE_DIR="$CAS_O2" "$PIONC" build "$WS_O1/proj"
-O2_CCVER_COUNT="$(find "$CAS_O2/ccver" -maxdepth 1 -name '*.txt' 2>/dev/null | wc -l | tr -d ' ')"
-[ "$O2_CCVER_COUNT" -ge 1 ] || fail "Scenario O2 expected native cc --version cache file in $CAS_O2/ccver"
-O2_STATS="$(PION_CACHE_DIR="$CAS_O2" "$PIONC" cache stats --json)"
-python3 - "$O2_STATS" <<'PYEOF'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["ccver"]["files"] >= 1 and d["ccver"]["bytes"] > 0, d
+pionc, project, wrapper, real_cc = sys.argv[1:]
+bucket = Path(os.environ["PION_CACHE_DIR"]) / "ccver"
+build = [pionc, "build", project]
+
+# Prefer system drivers. On Darwin bypass the /usr/bin shim before setting TOOLCHAINS.
+if sys.platform == "darwin":
+    if not os.environ.get("SDKROOT"):
+        os.environ["SDKROOT"] = subprocess.check_output(["/usr/bin/xcrun", "--show-sdk-path"], text=True).strip()
+    candidates = [subprocess.check_output(["/usr/bin/xcrun", "--find", "clang"], text=True).strip()]
+else:
+    candidates = ["/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang", real_cc]
+for cc in candidates:
+    path = Path(cc).resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        continue
+    if path.name.lower() in ("ccache", "sccache", "distcc", "xcrun"):
+        continue
+    with path.open("rb") as f:
+        # ELF, 64-bit Mach-O or universal Mach-O on the supported hosts.
+        if f.read(4) in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            break
+else:
+    sys.exit(f"Scenario O2 requires an executable native C compiler, tried {candidates}")
+
+def files():
+    return [p for p in bucket.rglob("*") if not p.is_symlink() and p.is_file()]
+
+def expect_empty(phase):
+    remaining = files()
+    if remaining:
+        sys.exit(f"Scenario O2 expected no ccver files after {phase}, got {remaining}")
+
+native = dict(os.environ, CC=cc)
+subprocess.run(build, env=dict(native, TOOLCHAINS="foo"), check=True)
+expect_empty("TOOLCHAINS=foo")
+# With sibling creation disabled the O1 script just forwards to the same driver.
+subprocess.run(build, env=dict(native, CC=wrapper, REAL_CC_BIN=cc, TOUCH_SIBLINGS="0"), check=True)
+expect_empty("shell wrapper")
+
+subprocess.run(build, env=native, check=True)
+# Hash raw stdout, including its final newline.
+version = subprocess.check_output([cc, "--version"], env=native)
+if not version.strip():
+    sys.exit(f"Scenario O2 got empty stdout from {cc} --version")
+digest = hashlib.sha256(version).hexdigest().encode("ascii")
+record = re.compile(rb"v2\nver:" + digest + rb"\n(?:(?:gcc|clang):[1-9][0-9]*|other:0)\n")
+entries = files()
+memos = [p for p in entries if p.parent == bucket and p.suffix == ".txt"]
+if not any(record.fullmatch(p.read_bytes()) for p in memos):
+    sys.exit(f"Scenario O2 missing v2 memo for {cc} (ver:{digest.decode()}), found {entries}")
+
+stats = json.loads(subprocess.check_output([pionc, "cache", "stats", "--json"], env=native))
+disk = (len(entries), sum(p.stat().st_size for p in entries))
+if stats["ok"] is not True or (stats["ccver"]["files"], stats["ccver"]["bytes"]) != disk:
+    sys.exit(f"Scenario O2 expected ccver (files, bytes) = {disk}, got {stats}")
+subprocess.run([pionc, "clean", "--json"], env=native, stdout=subprocess.DEVNULL, check=True)
+expect_empty("clean")
 PYEOF
-PION_CACHE_DIR="$CAS_O2" "$PIONC" clean --json > /dev/null
-O2_AFTER_CLEAN="$(find "$CAS_O2/ccver" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
-[ "$O2_AFTER_CLEAN" = "0" ] || fail "Scenario O2 expected pionc clean to remove ccver files (found $O2_AFTER_CLEAN)"
-echo "(O2) native cc --version disk memoization + TOOLCHAINS bypass + cache stats/clean -> OK"
+echo "(O2) native cc --version disk memoization + TOOLCHAINS/script bypass + cache stats/clean -> OK"
 
 # ============================================================================
 # Scenario P: Wave-batched CAS pin/verify concurrent partial eviction isolation
