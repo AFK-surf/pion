@@ -33,6 +33,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+unset PION_GIT_CACHE_DIR PION_DEP_CACHE_DIR
 export PION_CACHE_DIR="$W/cache"
 export PION_REGISTRY=off
 G="git -c user.name=pion-e2e -c user.email=e2e@pion.invalid -c init.defaultBranch=main -c commit.gpgsign=false -c tag.gpgsign=false"
@@ -1128,6 +1129,11 @@ OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run "$W/up_root_app")
 [ -f "$FULLUP/sub/pion.toml" ] || fail "full checkout missing sub/"
 grep -qx '1' "$FULLUP.ro" || fail "expected full seal '1' in checkouts/<rev>.ro"
 
+# A missing root manifest must be restored in the full tree, even offline.
+rm -f "$FULLUP/pion.toml"
+OUT=$(PION_CACHE_DIR="$C_SP" "$PIONC" run --locked --offline "$W/up_root_app")
+[ "$OUT" = 55 ] && [ -f "$FULLUP/pion.toml" ] || fail "missing root manifest after repair"
+
 # 6. Batched --depth=1 fetch for 2 locked commits (REV1 + REV2) from the same URL + fallback when remote rejects --depth=1!
 mkdir -p "$W/batch_app/src"
 cat > "$W/batch_app/pion.toml" <<TOML
@@ -1175,6 +1181,11 @@ exec "$REAL_GIT" "\$@"
 WRAP
 chmod +x "$MBAR/bin/git"
 C_BATCH="$W/cache_batch"
+# Two restored seals but neither locked manifest. Both revisions still
+# belong in one fetch, even if the second one also has a stale sparse seal.
+mkdir -p "$C_BATCH/git/sparse/$REV2" "$C_BATCH/git/checkouts/$REV2"
+printf '1\n' > "$C_BATCH/git/checkouts/$REV2.ro"
+printf 'sub:packages/b\n' > "$C_BATCH/git/sparse/$REV2.ro"
 OUT=$(PATH="$MBAR/bin:$PATH" PION_CACHE_DIR="$C_BATCH" "$PIONC" run --locked "$W/batch_app")
 [ "$OUT" = "46" ] || fail "batch_app expected 46, got: $OUT"
 N_BFETCH=$(wc -l < "$MBAR/fetches.log" | tr -d ' ')
@@ -1618,7 +1629,11 @@ name = "unused6"
 version = "0.1.0"
 TOML
 printf 'pub fn u() -> Int { 0 }\n' > "$R6/libs/unused6/src/lib.pion"
+printf 'fixture\n' > "$R6/README.md"
 ln -s libs "$R6/alias"
+mkdir -p "$R6/indirect/src"
+cp "$R6/libs/l6b/src/lib.pion" "$R6/indirect/src/"
+ln -s ../libs/l6b/pion.toml "$R6/indirect/pion.toml"
 $G -C "$R6" init -q
 $G -C "$R6" add .
 $G -C "$R6" commit -q -m g6v1
@@ -1692,6 +1707,248 @@ D_OUT=$(run_fail env PION_CACHE_DIR="$C6D" "$PIONC" build --json -o "$G6/d.bin" 
 expect "$D_OUT" 'no pion.toml at subdir `libs/nope`' "g6 D"
 [ ! -e "$C6D/git/sparse/$R6V1" ] && [ ! -e "$C6D/git/checkouts/$R6V1" ] || fail "g6 D: missing subdir materialized a checkout"
 [ ! -e "$G6/app_d/pion.lock" ] || fail "g6 D: failed resolve wrote pion.lock"
+
+# D2. A restored full seal can outlive some of its packages. Both bare
+# mirrors start empty. Fetch exactly the pin, even though HEAD has moved.
+g6_pin() {
+  g6_app "$1" "git = \"file://$R6\", tag = \"g6-v1\", subdir = \"$2\""
+  printf 'version = 1\n\n[[package]]\nname = "l6a"\ngit = "file://%s"\nref = "tag:g6-v1"\nrev = "%s"\nsubdir = "%s"\n' \
+    "$R6" "$R6V1" "$2" > "$1/pion.lock"
+}
+g6_pin "$G6/partial" libs/l6a
+GC6="$G6/restore/git"
+FC6="$GC6/checkouts/$R6V1"
+SC6="$GC6/sparse/$R6V1"
+mkdir -p "$FC6/libs/unused6"
+printf '1\n' > "$FC6.ro"
+KEY6=$(basename "$C6A"/git/repos-v2/*.git)
+for bucket in repos repos-v2; do
+  $G init -q --bare "$GC6/$bucket/$KEY6"
+done
+for source in PION_GIT_CACHE_DIR PION_DEP_CACHE_DIR PION_CACHE_DIR; do
+  root="$G6/restore"
+  if [ "$source" = PION_GIT_CACHE_DIR ]; then root="$GC6"; fi
+  D_OUT=$(run_fail env "$source=$root" "$PIONC" fetch --locked --offline "$G6/partial" 2>&1)
+  expect "$D_OUT" 'incomplete local git checkout' "g6 D2"
+  expect "$D_OUT" "$FC6" "g6 D2 checkout"
+  expect "$D_OUT" 'libs/l6a/pion.toml' "g6 D2 missing manifest"
+  expect "$D_OUT" "from $source" "g6 D2 cache source"
+  expect "$D_OUT" '--offline prevents fetching' "g6 D2 offline"
+  case "$D_OUT" in *"no pion.toml at"*) fail "g6 D2: blamed upstream: $D_OUT";; esac
+done
+git_runs env PION_GIT_CACHE_DIR="$GC6" "$PIONC" build --locked -o "$G6/repair.bin" "$G6/partial"
+grep -q " fetch .*+$R6V1:refs/pion/keep/$R6V1" "$G6_GIT_LOG" || fail "g6 D2: missing pinned fetch"
+[ "$("$G6/repair.bin")" = 61 ] && [ -f "$SC6/libs/l6a/pion.toml" ] || fail "g6 D2: sparse repair"
+[ ! -e "$FC6/libs/l6a" ] || fail "g6 D2: sparse repair touched the full tree"
+PION_GIT_PRUNE_GRACE_MS=0 PION_GIT_CACHE_DIR="$GC6" "$PIONC" cache prune --git-max-mb 64 >/dev/null
+git_runs env PION_GIT_CACHE_DIR="$GC6" "$PIONC" fetch --locked "$G6/partial" >/dev/null
+[ "$G6_N" = 0 ] || fail "g6 D2: warm sparse repair ran git $G6_N times"
+# Stale sparse seal, then a missing transitive path package, with only
+# the legacy mirror left. Neither recovery may edit the consumer lock.
+mv "$GC6/repos-v2/$KEY6" "$G6/mirror"
+mv "$GC6/repos/$KEY6" "$GC6/repos-v2/$KEY6"
+mv "$G6/mirror" "$GC6/repos/$KEY6"
+cp "$G6/partial/pion.lock" "$G6/saved.lock"
+for sub in l6a l6b; do
+  rm -rf "$SC6/libs/$sub"
+  OUT=$(PION_GIT_CACHE_DIR="$GC6" "$PIONC" run --locked --offline "$G6/partial")
+  [ "$OUT" = 61 ] && [ -f "$SC6/libs/$sub/pion.toml" ] || fail "g6 D2: missing $sub"
+done
+cmp "$G6/partial/pion.lock" "$G6/saved.lock"
+
+# D3. A symlinked ancestor forces a full plan. Restore into the existing
+# directory without replacing even a tracked file held by a concurrent reader.
+g6_pin "$G6/partial_full" alias/l6a
+GC6F="$G6/full_restore"
+FC6F="$GC6F/checkouts/$R6V1"
+mkdir -p "$FC6F"
+# A dangling in-repo directory link becomes valid when its target arrives.
+ln -s libs "$FC6F/alias"
+printf '1\n' > "$FC6F.ro"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC6F" "$PIONC" fetch --locked --offline "$G6/partial_full" 2>&1)
+expect "$D_OUT" 'incomplete local git checkout' "g6 D3: dangling directory symlink"
+OLD6="$FC6F/README.md"
+cp "$R6/README.md" "$OLD6"
+chmod a-w "$OLD6"
+ln "$OLD6" "$G6/reader"
+OUT=$(PION_GIT_CACHE_DIR="$GC6F" "$PIONC" run --locked "$G6/partial_full")
+[ "$OUT" = 61 ] || fail "g6 D3: full repair expected 61, got $OUT"
+python3 - "$OLD6" "$G6/reader" "$FC6F" <<'PY'
+import os, sys
+old, reader, root = sys.argv[1:]
+assert os.path.samefile(old, reader)
+assert open(root + ".ro", "rb").read() == b"1\n"
+for f in (old, root + "/alias/l6a/pion.toml", root + "/libs/l6b/src/lib.pion"):
+    assert not os.stat(f).st_mode & 0o222, f
+PY
+git_runs env PION_GIT_CACHE_DIR="$GC6F" "$PIONC" fetch --locked --offline "$G6/partial_full" >/dev/null
+[ "$G6_N" = 0 ] || fail "g6 D3: warm full repair ran git $G6_N times"
+rm -f "$FC6F/libs/l6b/pion.toml"
+OUT=$(PION_GIT_CACHE_DIR="$GC6F" "$PIONC" run --locked --offline "$G6/partial_full")
+[ "$OUT" = 61 ] || fail "g6 D3: missing path package in a full tree"
+g6_pin "$G6/absent" libs/nope
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC6F" "$PIONC" fetch --locked --offline "$G6/absent" 2>&1)
+expect "$D_OUT" 'no pion.toml at subdir `libs/nope`' "g6 D3: upstream missing with local mirror"
+# An escape remains an error even if another checkout can supply the package.
+ln -s "$R6/libs/l6a" "$FC6/libs/l6a"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC6" "$PIONC" fetch --locked --offline "$G6/partial" 2>&1)
+expect "$D_OUT" 'subdir escapes the repository' "g6 D3: escaped full checkout"
+echo "partial full and sparse restores, locked path repair, cache source and zero-git reuse -> OK"
+
+# D4. A regular file cannot be a package or an ancestor of one. A warm
+# full checkout must give the same upstream error as a clean cold cache.
+for sub in README.md README.md/sub; do
+  g6_pin "$G6/file_app" "$sub"
+  for cache in "$G6/cold-$sub" "$GC6F"; do
+    D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$cache" "$PIONC" fetch --locked "$G6/file_app" 2>&1)
+    expect "$D_OUT" "no pion.toml at subdir \`$sub\`" "g6 D4: $sub"
+  done
+done
+
+# D5. A merge that encounters a type conflict must not have published
+# any new manifest, even in another subtree. Retry with the conflict gone.
+GC5="$G6/conflict"
+FC5="$GC5/checkouts/$R6V1"
+mkdir -p "$FC5/libs/l6a" "$FC5/libs/l6b/src/lib.pion"
+printf '1\n' > "$FC5.ro"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC5" "$PIONC" fetch --locked "$G6/partial_full" 2>&1)
+expect "$D_OUT" 'merge type conflict' "g6 D5: deliberate conflict"
+[ -z "$(find "$FC5" -name pion.toml -print)" ] || fail "g6 D5: published a manifest before all sources"
+rmdir "$FC5/libs/l6b/src/lib.pion"
+OUT=$(PION_GIT_CACHE_DIR="$GC5" "$PIONC" run --locked --offline "$G6/partial_full")
+[ "$OUT" = 61 ] || fail "g6 D5: interrupted merge recovery"
+
+# D6. A package that inherits a workspace dependency survived a restore,
+# but its root workspace manifest did not. Recover it from the pinned root.
+GCW="$G6/workspace"
+FCW="$GCW/checkouts/$R6V1"
+mkdir -p "$FCW/libs"
+cp -R "$R6/libs/l6a" "$FCW/libs/"
+printf '1\n' > "$FCW.ro"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GCW" "$PIONC" fetch --locked --offline "$G6/partial" 2>&1)
+expect "$D_OUT" 'incomplete local git checkout' "g6 D6: missing workspace offline"
+expect "$D_OUT" 'missing pion.toml' "g6 D6: root manifest"
+OUT=$(PION_GIT_CACHE_DIR="$GCW" "$PIONC" run --locked "$G6/partial")
+[ "$OUT" = 61 ] && [ -f "$FCW/pion.toml" ] || fail "g6 D6: workspace recovery"
+
+# The recovered workspace can live in a different bucket from the member.
+SCW="$GCW/sparse/$R6V1"
+mkdir -p "$SCW/libs"
+mv "$FCW/libs/l6a" "$SCW/libs/"
+printf 'sub:libs/l6a\n' > "$SCW.ro"
+OUT=$(PION_GIT_CACHE_DIR="$GCW" "$PIONC" run --locked --offline "$G6/partial")
+[ "$OUT" = 61 ] || fail "g6 D6: workspace recovery across buckets"
+rm -f "$FCW/libs/l6b/pion.toml"
+OUT=$(PION_GIT_CACHE_DIR="$GCW" "$PIONC" run --locked --offline "$G6/partial")
+[ "$OUT" = 61 ] && [ -f "$SCW/libs/l6b/pion.toml" ] || fail "g6 D6: inherited path repair"
+cmp "$G6/partial/pion.lock" "$G6/saved.lock"
+
+# D6b. A repository may have no root manifest. Recover the closest
+# declaring workspace, even if the member survived only in the sparse tree.
+(
+  N="$G6/nested"
+  mkdir -p "$N/subrepo/libs"
+  cp -R "$R6/libs/l6a" "$R6/libs/l6b" "$N/subrepo/libs/"
+  cp "$R6/pion.toml" "$N/subrepo/"
+  R6="$N"
+  $G -C "$N" init -q
+  $G -C "$N" add .
+  $G -C "$N" commit -q -m nested
+  $G -C "$N" tag g6-v1
+  R6V1=$(git -C "$N" rev-parse HEAD)
+  g6_pin "$G6/nested_app" subrepo/libs/l6a
+  cp "$G6/nested_app/pion.lock" "$G6/nested.lock"
+  export PION_GIT_CACHE_DIR="$G6/nested_cache"
+  full="$PION_GIT_CACHE_DIR/checkouts/$R6V1"
+  sparse="$PION_GIT_CACHE_DIR/sparse/$R6V1"
+  mkdir -p "$full/subrepo/libs"
+  cp -R "$N/subrepo/libs/l6a" "$full/subrepo/libs/"
+  printf '1\n' > "$full.ro"
+  D_OUT=$(run_fail "$PIONC" fetch --locked --offline "$G6/nested_app" 2>&1)
+  expect "$D_OUT" 'incomplete local git checkout' "g6 D6b: missing nested workspace offline"
+  expect "$D_OUT" 'from PION_GIT_CACHE_DIR' "g6 D6b: cache source"
+  OUT=$("$PIONC" run --locked "$G6/nested_app")
+  [ "$OUT" = 61 ] && [ -f "$full/subrepo/pion.toml" ] && [ ! -e "$full/pion.toml" ] || fail "g6 D6b: nested repair"
+  mkdir -p "$sparse/subrepo/libs"
+  mv "$full/subrepo/libs/l6a" "$sparse/subrepo/libs/"
+  printf 'sub:subrepo/libs/l6a\n' > "$sparse.ro"
+  mv "$PION_GIT_CACHE_DIR/repos-v2" "$G6/nested_mirror"
+  git_runs "$PIONC" fetch --locked --offline "$G6/nested_app" >/dev/null
+  [ "$G6_N" = 0 ] || fail "g6 D6b: cached nested workspace ran git"
+  cmp "$G6/nested_app/pion.lock" "$G6/nested.lock"
+  echo "nested workspace without root manifest, split cache and offline reuse -> OK"
+)
+
+# D6c. A real missing workspace must retain the workspace diagnostic.
+(
+  N="$G6/no_workspace"
+  mkdir -p "$N/subrepo/libs"
+  cp -R "$R6/libs/l6a" "$N/subrepo/libs/"
+  R6="$N"
+  $G -C "$N" init -q
+  $G -C "$N" add .
+  $G -C "$N" commit -q -m no-workspace
+  $G -C "$N" tag g6-v1
+  R6V1=$(git -C "$N" rev-parse HEAD)
+  g6_pin "$G6/no_ws_app" subrepo/libs/l6a
+  export PION_GIT_CACHE_DIR="$G6/no_ws_cache"
+  full="$PION_GIT_CACHE_DIR/checkouts/$R6V1"
+  mkdir -p "$full"
+  cp -R "$N/subrepo" "$full/"
+  printf '1\n' > "$full.ro"
+  : > "$G6_GIT_LOG"
+  D_OUT=$(run_fail env PATH="$G6/shim:$PATH" "$PIONC" fetch --locked "$G6/no_ws_app" 2>&1)
+  if grep -q ' checkout ' "$G6_GIT_LOG"; then fail "g6 D6c: unnecessary full checkout"; fi
+  expect "$D_OUT" "dependency 'l6b' marked workspace = true but no enclosing \[workspace\] pion.toml found" "g6 D6c"
+  echo "missing workspace diagnostic without root manifest -> OK"
+)
+
+# D7. With no mirrors, preserve a sparse transitive path package until
+# the full checkout actually contains it. Accept both LF and CRLF seals.
+grep -qx 'sub:libs/l6b' "$SP6.ro" || fail "g6 D7: unsealed transitive package"
+C7R="$G6/closure"
+SP7="$C7R/git/sparse/$R6V1"
+FC7="$C7R/git/checkouts/$R6V1"
+mkdir -p "$C7R/git/sparse" "$FC7/libs"
+cp -R "$SP6" "$SP7"
+python3 -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().replace(b"\n", b"\r\n"))' < "$SP6.ro" > "$SP7.ro"
+cp -R "$SP6/libs/l6a" "$FC7/libs/"
+cp "$SP6/pion.toml" "$FC7/pion.toml"
+printf '1\n' > "$FC7.ro"
+PION_CACHE_DIR="$C7R" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 64 >/dev/null
+git_runs env PION_CACHE_DIR="$C7R" "$PIONC" fetch --locked --offline "$G6/app_a" >/dev/null
+[ "$G6_N" = 0 ] && [ -f "$SP7/libs/l6b/pion.toml" ] || fail "g6 D7: lost transitive package"
+cp -R "$SP6/libs/l6b" "$FC7/libs/"
+PION_CACHE_DIR="$C7R" PION_GIT_PRUNE_GRACE_MS=0 "$PIONC" cache prune --git-max-mb 64 >/dev/null
+[ ! -e "$SP7" ] || fail "g6 D7: CRLF seal prevented reclamation"
+
+# D8. Dangling manifest symlink, escape, and cycle, without any mirror.
+GC8="$G6/dangling"
+FC8="$GC8/checkouts/$R6V1"
+mkdir -p "$FC8/indirect"
+printf '1\n' > "$FC8.ro"
+g6_pin "$G6/indirect" indirect
+for f in pion.toml pion.lock src/main.pion; do
+  sed 's/l6a/l6b/g' "$G6/indirect/$f" > "$G6/subst"
+  mv "$G6/subst" "$G6/indirect/$f"
+done
+mkdir "$FC8/indirect/pion.toml"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC8" "$PIONC" fetch --locked --offline "$G6/indirect" 2>&1)
+expect "$D_OUT" 'cannot access a regular git manifest' "g6 D8: directory as manifest"
+rmdir "$FC8/indirect/pion.toml"
+ln -s ../libs/l6b/pion.toml "$FC8/indirect/pion.toml"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC8" "$PIONC" fetch --locked --offline "$G6/indirect" 2>&1)
+expect "$D_OUT" 'incomplete local git checkout' "g6 D8: dangling manifest"
+ln -sf ../../../outside "$FC8/indirect/pion.toml"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC8" "$PIONC" fetch --locked --offline "$G6/indirect" 2>&1)
+expect "$D_OUT" 'escapes the repository' "g6 D8: escaping manifest"
+ln -sf pion.toml "$FC8/indirect/pion.toml"
+D_OUT=$(run_fail env PION_GIT_CACHE_DIR="$GC8" "$PIONC" fetch --locked --offline "$G6/indirect" 2>&1)
+expect "$D_OUT" 'cannot resolve path' "g6 D8: cyclic manifest"
+ln -sf ../libs/l6b/pion.toml "$FC8/indirect/pion.toml"
+OUT=$(PION_GIT_CACHE_DIR="$GC8" "$PIONC" run --locked "$G6/indirect")
+[ "$OUT" = 60 ] && [ -L "$FC8/indirect/pion.toml" ] || fail "g6 D8: manifest symlink recovery"
+echo "file subdirs, deferred manifests, workspace repair, transitive CRLF seals and dangling links -> OK"
 
 # E. Root `pion.toml` is a symlink: an ancestor manifest that is a link forces full.
 R6S="$G6/symroot"

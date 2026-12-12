@@ -1639,6 +1639,38 @@ assert attrs != 0xFFFFFFFF and (attrs & 0x1), f"FAIL: expected FILE_ATTRIBUTE_RE
 PY
 WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
+# A dangling junction makes GetFinalPathNameByHandle unavailable. Only
+# an in-repository missing target can be repaired from the locked commit.
+WIN_PART="$WIN_GIT_DIR/partial"
+WIN_TREE="$WIN_PART/checkouts/$WIN_GIT_REV"
+WIN_MEMBER="$WIN_GIT_DIR/member"
+mkdir -p "$WIN_TREE" "$WIN_MEMBER/src"
+printf '1\n' > "$WIN_TREE.ro"
+sed 's/ }$/, subdir = "alias" }/' "$WIN_GIT_APP/pion.toml" > "$WIN_MEMBER/pion.toml"
+cp "$WIN_GIT_APP/src/main.pion" "$WIN_MEMBER/src/"
+cat > "$WIN_MEMBER/pion.lock" <<EOF
+version = 1
+
+[[package]]
+name = "win_gdep"
+git = "$WIN_GIT_URL"
+ref = "rev:$WIN_GIT_REV"
+rev = "$WIN_GIT_REV"
+subdir = "alias"
+EOF
+WIN_ALIAS="$(cygpath -w "$WIN_TREE/alias")"
+for target in "$WIN_TREE/missing" "$WIN_PART/outside" "$WIN_TREE/alias"; do
+  MSYS_NO_PATHCONV=1 cmd /c mklink /J "$WIN_ALIAS" "$(cygpath -w "$target")" >/dev/null
+  if PION_GIT_CACHE_DIR="$(cygpath -m "$WIN_PART")" "$PIONC" fetch --locked --offline "$WIN_MEMBER" >"$TMP_DIR/partial.log" 2>&1; then
+    echo "FAIL: accepted dangling checkout junction to $target" >&2
+    exit 1
+  fi
+  MSYS_NO_PATHCONV=1 cmd /c rmdir "$WIN_ALIAS" >/dev/null
+  want="cannot resolve path"
+  if [ "$target" = "$WIN_TREE/missing" ]; then want="incomplete local git checkout"; fi
+  grep -qF "$want" "$TMP_DIR/partial.log" || { cat "$TMP_DIR/partial.log" >&2; exit 1; }
+done
+echo "[PASS] Windows git checkout junctions (missing, outside, circular)"
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
 seg_mark "[5/5] locked git dependency"
 

@@ -109,6 +109,20 @@ assert len(d["rev"]) == 40, d
 "$PIONC" install --root "$PFX" "$REPO_URL" --tag v2 --subdir tools/hello >/dev/null
 J5="$("$PIONC" install --root "$PFX" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "offline git reinstall: $J5"
 printf '%s' "$J5" | grep -q '"changed":false' || fail "offline reinstall rewrote the binary: $J5"
+# Keep the recorded install lock but restore only a sparse seal. The
+# diagnostic must identify the incomplete checkout, even under --offline.
+BAD_CACHE="$TMP_DIR/partial_git"
+BAD_CO="$BAD_CACHE/sparse/$(git -C "$REPO" rev-parse v2)"
+mkdir -p "$BAD_CO"
+BAD_CO_CANON="$(cd "$BAD_CO" && pwd -P)"
+printf 'sub:tools/hello\n' > "$BAD_CO.ro"
+if err_out=$(PION_GIT_CACHE_DIR="$BAD_CACHE" "$PIONC" install --root "$PFX" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello 2>&1); then
+  fail "offline install with incomplete git cache succeeded"
+fi
+for want in E_INSTALL_SOURCE "incomplete local git checkout $BAD_CO_CANON" 'missing tools/hello/pion.toml' 'from PION_GIT_CACHE_DIR' '--offline prevents fetching'; do
+  printf '%s' "$err_out" | grep -qF -- "$want" || fail "missing $want in: $err_out"
+done
+case "$err_out" in *install_target*|*"has not been installed"*) fail "wrong source diagnostic: $err_out";; esac
 if find "$PION_GIT_CACHE_DIR" -name pion.lock | grep -q .; then
   fail "install wrote pion.lock into the shared git checkout"
 fi
