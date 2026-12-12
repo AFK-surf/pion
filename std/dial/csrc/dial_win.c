@@ -42,6 +42,15 @@ static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const c
     va_end(ap);
 }
 
+int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeout_ms,
+                               char *err_buf, int32_t err_cap) {
+    (void)path;
+    (void)path_len;
+    (void)timeout_ms;
+    set_errk(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "connect: std/dial does not support AF_UNIX on Windows");
+    return -1;
+}
+
 /* "<text> (wsaerr=N)" for a Winsock / Win32 error code, as UTF-8. */
 static void win_err_text(DWORD err, char *out, size_t cap) {
     WCHAR wmsg[256];

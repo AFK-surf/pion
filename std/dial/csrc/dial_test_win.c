@@ -17,6 +17,21 @@
 
 #include "dial_internal.h"
 
+int32_t pion_dial_test_unix_path_cap(void) {
+    return 0;
+}
+
+int32_t pion_dial_test_unix_listen(char *path, int32_t cap) {
+    (void)path;
+    (void)cap;
+    return -1;
+}
+
+int32_t pion_dial_test_unix_remove(char *path) {
+    (void)path;
+    return -1;
+}
+
 static void wsa_init(void) {
     static int done = 0;
     if (!done) {

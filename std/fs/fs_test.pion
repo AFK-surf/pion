@@ -115,8 +115,7 @@ fn kind_name(k : FileKind) -> String {
   }
 }
 
-// The next three tests take a `World` and drive only the public API (no
-// `*_impl`), the way a downstream package would.
+// Helpers for tests that use the public API with a World.
 
 fn w_root(w : World, tag : String) -> String {
   must(create_temp_dir(w, temp_dir(w), "pion-fs-" + tag + "-*"), "create_temp_dir")
@@ -129,10 +128,13 @@ fn w_write(w : World, path : String, content : String) -> Unit {
 }
 
 fn w_read_all(w : World, path : String) -> String {
-  let f = must(open_read(w, path), "open " + path)
+  w_read_handle(w, must(open_read(w, path), "open " + path))
+}
+
+fn w_read_handle(w : World, f : File) -> String {
   let sb = StringBuilder()
   while true {
-    match must(read(w, f, 7), "read " + path) {
+    match must(read(w, f, 7), "read " + f.path) {
       Data(b) => sb.write_bytes(b)
       Eof => break
     }
@@ -165,6 +167,72 @@ test "open, write, read to EOF, reopen and append" (w : World) {
   must(close(w, r), "close")
   must(remove_all(w, root), "cleanup")
   check(!fs_exists(w, root), "cleanup removed the tree")
+}
+
+test "open_read_nofollow checks and reads the same handle across a name replacement" (w : World) {
+  let root = w_root(w, "nofollow")
+  let p = join(root, "private")
+  let data = "private\u{0}bytes ✓"
+  w_write(w, p, data)
+  must(set_permissions(w, p, 384), "chmod 0600")
+  let f = must(open_read_nofollow(w, p), "open private file")
+  must(rename(w, p, join(root, "moved")), "rename open file")
+  w_write(w, p, "replacement")
+  let m = must(file_metadata(w, f), "file metadata")
+  check(kind_name(m.kind) == "file", "regular file")
+  check((m.mode & 511) == (if is_windows() { 438 } else { 384 }), "0666 on Windows, 0600 on POSIX")
+  check(w_read_handle(w, f) == data, "original bytes through EOF")
+  let d = must(open_read_nofollow(w, root + "//"), "open directory")
+  check(d.path == root + "//", "File.path keeps the original spelling")
+  check(kind_name(must(file_metadata(w, d), "directory metadata").kind) == "dir", "directory")
+  must(close(w, d), "close directory")
+  let _ = must_kind(open_read_nofollow(w, ""), ioerr::ErrorKind::InvalidInput, "empty")
+  let _ = must_kind(open_read_nofollow(w, p + "\u{0}x"), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  let _ = must_kind(open_read_nofollow(w, join(root, "missing")), ioerr::ErrorKind::NotFound, "missing")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "open_read_nofollow rejects final links, including dangling links and Windows junctions" (w : World) {
+  let root = w_root(w, "nofollow-links")
+  let d = join(root, "dir")
+  let _ = must(create_dir(w, d), "mkdir")
+  let p = join(d, "file")
+  w_write(w, p, "contents")
+  let link = join(root, "link")
+  let dirlink = join(root, "dirlink")
+  let dangling = join(root, "dangling")
+  let k = ioerr::ErrorKind::FilesystemLoop
+  if mklink(p, link) {
+    must(symlink(w, d, dirlink), "directory link")
+    must(symlink(w, join(root, "missing"), dangling), "dangling link")
+    let _ = must_kind(open_read_nofollow(w, link), k, "file link")
+    let _ = must_kind(open_read_nofollow(w, dirlink), k, "directory link")
+    let e = must_kind(open_read_nofollow(w, dirlink + "//"), k, "trailing separators")
+    check(e.message.ends_with(dirlink + "//"), "error keeps the original spelling")
+    let _ = must_kind(open_read_nofollow(w, dangling), k, "dangling link")
+    check(w_read_all(w, link) == "contents", "open_read follows file link")
+    let h = must(open_read(w, dirlink), "open_read follows directory link")
+    check(kind_name(must(file_metadata(w, h), "metadata").kind) == "dir", "directory target")
+    must(close(w, h), "close directory")
+    let f = must(open_read_nofollow(w, join(dirlink, "file")), "parent link")
+    check(w_read_handle(w, f) == "contents", "parent link followed")
+  }
+  if is_windows() {
+    let j = join(root, "junction")
+    if c_test_make_junction(d.as_cstr(), j.as_cstr()) == 0 {
+      let _ = must_kind(open_read_nofollow(w, j), k, "junction")
+      let _ = must_kind(open_read_nofollow(w, j + "\\"), k, "junction with trailing separator")
+    } else {
+      note("std/fs test: open_read_nofollow junction SKIPPED (could not create a junction)")
+    }
+  } else {
+    let fifo = join(root, "fifo")
+    check(c_test_mkfifo(fifo.as_cstr()) == 0, "mkfifo")
+    let f = must(open_read_nofollow(w, fifo), "FIFO without a writer")
+    check(kind_name(must(file_metadata(w, f), "FIFO metadata").kind) == "other", "FIFO")
+    must(close(w, f), "close FIFO")
+  }
+  must(remove_all(w, root), "cleanup")
 }
 
 test "zero-byte file reads Eof at once; close is idempotent" (w : World) {

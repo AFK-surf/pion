@@ -67,6 +67,29 @@ else
   FIND_FOLLOW=$(printf 'd .\nf ./a.txt\nf ./empty\nf ./ro.txt\nd ./%s\nf ./%s/b.txt\nd ./%s/deep\nf ./%s/deep/c.txt\nd ./%s/deep/up\nd ./%s/to-outside\nf ./%s/to-outside/keep.txt' "$SUB" "$SUB" "$SUB" "$SUB" "$SUB" "$SUB" "$SUB")
 fi
 
+# Inspect the opened handle. Junctions do not require symlink privilege.
+expect_eq "nofollow file" "$("$APP" nofollow "$W/tree/a.txt" | tr -d '\r')" "f"
+expect_eq "nofollow directory" "$("$APP" nofollow "$W/tree" | tr -d '\r')" "d"
+if [ "$LINKS" = 1 ]; then
+  expect_eq "nofollow symlink" "$("$APP" nofollow "$W/tree/$SUB/to-outside" | tr -d '\r')" "filesystem_loop"
+fi
+if [ "$IS_WIN" = 1 ]; then
+  if command -v cygpath >/dev/null 2>&1; then
+    JUNC_W=$(cygpath -w "$W/junction")
+    TREE_W=$(cygpath -w "$W/tree")
+  else
+    JUNC_W=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$W/junction")
+    TREE_W=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$W/tree")
+  fi
+  MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$JUNC_W" "$TREE_W" >/dev/null
+  OUT=$("$APP" nofollow "$W/junction" | tr -d '\r')
+  # Pass the trailing backslash verbatim, without MSYS argument conversion.
+  TRAILING=$(MSYS_NO_PATHCONV=1 "$APP" nofollow "$JUNC_W\\" | tr -d '\r')
+  MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$JUNC_W" >/dev/null
+  expect_eq "nofollow junction" "$OUT" "filesystem_loop"
+  expect_eq "nofollow junction with trailing separator" "$TRAILING" "filesystem_loop"
+fi
+
 # 7. copy_all (Go os.CopyFS / cp -pPR) over a fresh fixture: the same tree as
 #    cp -r, bytes, read-only bit and link targets kept, nothing from outside
 #    copied; copying again collides (AlreadyExists, nothing overwritten) and a
@@ -177,6 +200,13 @@ if [ "$IS_WIN" = 0 ]; then
   expect_eq "write_atomic failure leaves nothing" "$(ls -A "$W2/lim")" ""
   # 12. read_file of a FIFO reads until the writer closes it.
   mkfifo "$W2/fifo"
+  # No writer: a blocking open would hang. Bound the regression on macOS too.
+  python3 - "$APP" "$W2/fifo" <<'PYTHON'
+import subprocess, sys
+out = subprocess.check_output([sys.argv[1], "nofollow", sys.argv[2]], timeout=10)
+if out != b"o\n":
+    sys.exit(f"expected FIFO metadata Other, got {out!r}")
+PYTHON
   "$APP" readfile "$W2/fifo" > "$W2/fifo.out" &
   P1=$!
   printf 'through a fifo' > "$W2/fifo"

@@ -21,9 +21,46 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "dial_internal.h"
+
+int32_t pion_dial_test_unix_path_cap(void) {
+    struct sockaddr_un sa;
+    return (int32_t)sizeof(sa.sun_path);
+}
+
+/* Bind the longest terminated path, independent of TMPDIR's length. */
+int32_t pion_dial_test_unix_listen(char *path, int32_t cap) {
+    char dir[] = "/tmp/pion-dial-XXXXXX";
+    struct sockaddr_un sa = {0};
+    if (cap < (int32_t)sizeof(sa.sun_path) || !mkdtemp(dir)) return -1;
+    sa.sun_family = AF_UNIX;
+#ifdef __APPLE__
+    sa.sun_len = sizeof(sa);
+#endif
+    memcpy(sa.sun_path, dir, sizeof(dir) - 1);
+    sa.sun_path[sizeof(dir) - 1] = '/';
+    memset(sa.sun_path + sizeof(dir), 's', sizeof(sa.sun_path) - sizeof(dir) - 1);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0 || bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 1) != 0) {
+        if (s >= 0) close(s);
+        unlink(sa.sun_path);
+        rmdir(dir);
+        return -1;
+    }
+    memcpy(path, sa.sun_path, sizeof(sa.sun_path));
+    return s;
+}
+
+int32_t pion_dial_test_unix_remove(char *path) {
+    char *slash = strrchr(path, '/');
+    if (!slash) return -1;
+    int rc = unlink(path);
+    *slash = '\0';
+    return rmdir(path) == 0 ? rc : -1;
+}
 
 /* A listening socket on the loopback address of `v6` (::1) or 127.0.0.1,
  * port chosen by the OS into *port; -1 when that family is unavailable. */

@@ -41,6 +41,7 @@
 #define FS_O_TRUNC 8
 #define FS_O_CREATE 16
 #define FS_O_CREATE_NEW 32
+#define FS_O_NOFOLLOW 64
 
 #define FS_K_FILE 0
 #define FS_K_DIR 1
@@ -294,6 +295,7 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     else if (flags & FS_O_TRUNC) disp = TRUNCATE_EXISTING;
     else disp = OPEN_EXISTING;
     DWORD attrs = FILE_FLAG_BACKUP_SEMANTICS;
+    if (flags & FS_O_NOFOLLOW) attrs |= FILE_FLAG_OPEN_REPARSE_POINT;
     attrs |= (mode & 0200) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     /* A named pipe's server may only identify this client, never act as it
      * (without these flags a server that took the pipe name could). Pipes
@@ -333,8 +335,22 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         return -1;
     }
     free(wp);
-    /* Backup semantics open directories too; for writing, POSIX says EISDIR. */
     FILE_ATTRIBUTE_TAG_INFO ti;
+    if (flags & FS_O_NOFOLLOW) {
+        /* Inspect the opened entry, never a second lookup of its name. */
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+            e = GetLastError();
+            CloseHandle(h);
+            set_win_err(err_buf, err_cap, "open: FileAttributeTagInfo failed", e);
+            return -1;
+        }
+        if (ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            CloseHandle(h);
+            set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "open refused a reparse point");
+            return -1;
+        }
+    }
+    /* Backup semantics open directories too; for writing, POSIX says EISDIR. */
     if ((flags & (FS_O_WRITE | FS_O_APPEND)) &&
         GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) &&
         (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {

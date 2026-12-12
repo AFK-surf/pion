@@ -1,4 +1,5 @@
-///| std/dial: TCP connect with a deadline (Go `net.DialTimeout`): resolves `host` (DNS name, IPv4 or
+///| std/dial: connect to a TCP endpoint or a POSIX Unix-domain socket
+///| with a deadline. TCP connect (Go `net.DialTimeout`): resolves `host` (DNS name, IPv4 or
 ///| IPv6 literal) and connects Happy Eyeballs style (RFC 8305: families
 ///| interleaved, IPv6 first, a new attempt every 250 ms or on a failure, at
 ///| most 8 in flight) with non-blocking `connect` under one shared deadline
@@ -24,6 +25,21 @@ extern "C" fn c_dial_tcp_connect(
   err_cap : Int,
 ) -> Int = "pion_dial_tcp_connect"
 
+extern "C" fn c_dial_unix_connect(path : Ptr, path_len : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_connect"
+
+/// Connects to a POSIX Unix-domain stream socket at a filesystem path.
+/// A nonpositive timeout leaves the wait to the OS. The blocking socket
+/// works with `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_connect_timeout(w : World, path : String, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if path.length() == 0 || path.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "connect: empty path or path with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let fd = c_dial_unix_connect(path.as_cstr(), path.length(), timeout_ms, rec, ioerr::RECORD_CAP)
+  connect_result(fd, rec)
+}
+
 /// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no
 /// deadline beyond the OS's own) and returns the connected socket (close it
 /// with `tcp_close`). IPv6 literals are given without brackets. Errors are
@@ -43,6 +59,10 @@ fn connect_impl(host : String, port : Int, timeout_ms : Int) -> Result[Int, ioer
   }
   let rec = ioerr::record_new()
   let fd = c_dial_tcp_connect(host.as_cstr(), host.length(), port, timeout_ms, rec, ioerr::RECORD_CAP)
+  connect_result(fd, rec)
+}
+
+fn connect_result(fd : Int, rec : Ptr) -> Result[Int, ioerr::IoError] {
   if fd >= 0 {
     ioerr::record_free(rec)
     return Ok(fd)

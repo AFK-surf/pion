@@ -1,5 +1,5 @@
-/* std/dial POSIX (macOS, iOS, Linux, Android) glue: TCP connect with a
- * deadline over every address `getaddrinfo` returns (IPv4 and IPv6), Happy
+/* std/dial POSIX (macOS, iOS, Linux, Android) glue: connect with a deadline
+ * to one AF_UNIX path or to the TCP addresses from `getaddrinfo`, Happy
  * Eyeballs style (RFC 8305): IPv6 and IPv4 interleaved, the next attempt
  * started 250 ms after the previous or as soon as one fails, the first to
  * connect wins; single-threaded over `poll`.
@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <time.h>
@@ -157,15 +158,18 @@ static int attempt_connected(int s, int *err) {
 }
 
 /* The winner: blocking again, TCP_NODELAY, SO_NOSIGPIPE where available. */
-static int finish_winner(int s, int *err) {
+static int finish_winner(int s, int family, int *err) {
     if (net_set_nonblock(s, 0) != 0) {
         *err = errno;
         return -1;
     }
     int one = 1;
-    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (family != AF_UNIX) (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
-    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0 && family == AF_UNIX) {
+        *err = errno;
+        return -1;
+    }
 #endif
     return 0;
 }
@@ -198,6 +202,7 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
     size_t first_err_idx = (size_t)-1;
     int64_t next_start = 0; /* start the first attempt at once */
     int winner = -1;
+    int family = AF_UNSPEC;
 #define NOTE_FAIL(i, e)                                  \
     do {                                                 \
         if (first_err_idx == (size_t)-1 || (i) < first_err_idx) { \
@@ -219,6 +224,7 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
             r->started++;
             if (st == 1) {
                 winner = s;
+                family = t[next].family;
             } else if (st == 0) {
                 fds[active] = s;
                 idx[active] = next;
@@ -271,6 +277,7 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
                 int e = 0;
                 if (attempt_connected(fds[k], &e)) {
                     winner = fds[k];
+                    family = t[idx[k]].family;
                     continue;
                 }
                 NOTE_FAIL(idx[k], e);
@@ -291,7 +298,7 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
     for (size_t k = 0; k < active; k++) close(fds[k]);
     if (winner >= 0) {
         int e = 0;
-        if (finish_winner(winner, &e) != 0) {
+        if (finish_winner(winner, family, &e) != 0) {
             close(winner);
             r->err = e;
             return -1;
@@ -299,6 +306,36 @@ int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int64_t deadlin
         return winner;
     }
     r->err = first_err ? first_err : ECONNREFUSED;
+    return -1;
+}
+
+/* One target uses the same nonblocking connect, poll deadline and SO_ERROR
+ * check as TCP. A full Unix socket backlog (EAGAIN) fails immediately. */
+int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeout_ms,
+                               char *err_buf, int32_t err_cap) {
+    struct sockaddr_un sa = {0};
+    if (!path || path_len <= 0 || (size_t)path_len >= sizeof(sa.sun_path) ||
+        memchr(path, 0, (size_t)path_len)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect: empty, NUL-containing or too long Unix socket path");
+        return -1;
+    }
+    sa.sun_family = AF_UNIX;
+#ifdef __APPLE__
+    sa.sun_len = sizeof(sa);
+#endif
+    memcpy(sa.sun_path, path, (size_t)path_len);
+    DialTarget target = {&sa, (int)sizeof(sa), AF_UNIX, 0};
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets(&target, 1, deadline, &r);
+    if (fd >= 0) return (int32_t)fd;
+    if (r.timed_out) {
+        set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT, "connect to %s timed out after %d ms",
+                 sa.sun_path, (int)timeout_ms);
+        return -2;
+    }
+    int e = (int)r.err;
+    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e, "connect to %s failed: %s", sa.sun_path, strerror(e));
     return -1;
 }
 

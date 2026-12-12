@@ -1,6 +1,6 @@
 ///| std/dial in-process tests: argument checks, a refused port and a name
-///| that does not resolve, asserted by `ioerr::ErrorKind` (`test` blocks
-///| have no `World`, so they drive `connect_impl`). Deadlines against a full
+///| that does not resolve, asserted by `ioerr::ErrorKind` for both TCP and
+///| Unix-domain sockets. Deadlines against a full
 ///| listener run in `std/fetch/e2e`.
 
 import "ioerr"
@@ -67,6 +67,63 @@ test "a host that is not UTF-8: Windows refuses it, POSIX asks the resolver" {
         )
       }
     }
+  }
+}
+
+extern "C" fn c_test_unix_path_cap() -> Int = "pion_dial_test_unix_path_cap"
+
+extern "C" fn c_test_unix_listen(path : Ptr, cap : Int) -> Int = "pion_dial_test_unix_listen"
+
+extern "C" fn c_test_unix_remove(path : Ptr) -> Int = "pion_dial_test_unix_remove"
+
+test "unix_connect_timeout validates paths and reports platform support" (w : World) {
+  let k = ioerr::ErrorKind::InvalidInput
+  let _ = kind_is(unix_connect_timeout(w, "", 0), k, "empty path")
+  let _ = kind_is(unix_connect_timeout(w, "a\u{0}b", 0), k, "path with NUL")
+  if c_dial_is_windows() != 0 {
+    let _ = kind_is(unix_connect_timeout(w, "socket", 1000), ioerr::ErrorKind::Unsupported, "Windows")
+  }
+}
+
+test "unix_connect_timeout returns a blocking close-on-exec stream and closes failed attempts" (w : World) {
+  if c_dial_is_windows() != 0 {
+    return
+  }
+  let before = c_test_open_fds()
+  let cap = c_test_unix_path_cap()
+  let buf = ptr_alloc(cap.to_int64())
+  let listener = c_test_unix_listen(buf, cap)
+  if listener < 0 {
+    panic("Unix socket listener")
+  }
+  let path = bytes_from_ptr(buf, cap - 1).to_string()
+  let _ = kind_is(unix_connect_timeout(w, path + "x", 0), ioerr::ErrorKind::InvalidInput, "no room for terminator")
+  let client = match unix_connect_timeout(w, path, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic(e.message)
+  }
+  debug_assert(c_test_fd_state(client) == 5, "blocking and close-on-exec")
+  let peer = tcp_accept(w, listener)
+  debug_assert(peer >= 0, "accept")
+  let sent = tcp_write(w, client, "a")
+  let request = tcp_read(w, peer, 1)
+  let replied = tcp_write(w, peer, "b")
+  let response = tcp_read(w, client, 1)
+  debug_assert(sent == 1 && request == "a" && replied == 1 && response == "b", "bidirectional I/O")
+  let changed = tcp_set_nonblock(w, client, true)
+  debug_assert(changed && c_test_fd_state(client) == 4, "nonblocking and close-on-exec")
+  tcp_close(w, peer)
+  let broken = tcp_write(w, client, "x")
+  debug_assert(broken == -1, "write after peer close fails without SIGPIPE")
+  tcp_close(w, client)
+  tcp_close(w, listener)
+  let _ = kind_is(unix_connect_timeout(w, path, 0), ioerr::ErrorKind::ConnectionRefused, "stale socket")
+  let removed = c_test_unix_remove(buf)
+  ptr_free(buf)
+  debug_assert(removed == 0, "unlink and rmdir")
+  let _ = kind_is(unix_connect_timeout(w, path, -1), ioerr::ErrorKind::NotFound, "missing socket")
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no descriptor left open")
   }
 }
 

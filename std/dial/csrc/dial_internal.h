@@ -6,6 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Filesystem-path Unix stream socket, or a structured error (Unsupported
+ * on Windows). The caller owns the connected descriptor. */
+int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeout_ms,
+                               char *err_buf, int32_t err_cap);
+
 /* RFC 8305 §5 Connection Attempt Delay: the next address is tried this long
  * after the previous attempt started, or at once when an attempt fails. */
 #define DIAL_FALLBACK_MS 250
@@ -39,7 +44,7 @@ int64_t pion_dial_now_us(void);
  * next one DIAL_FALLBACK_MS after the previous or as soon as one fails, every
  * attempt bounded only by `deadline_us` (pion_dial_now_us() time; 0 = none).
  * No attempt starts at or after the deadline. Returns the connected socket
- * (blocking, TCP_NODELAY, close-on-exec / non-inheritable; every other
+ * (blocking, TCP_NODELAY for TCP, close-on-exec / non-inheritable; every other
  * attempt closed) or -1 with `r` filled: every target failed -> `err` is the
  * first target's error, even when the last failure arrived after the
  * deadline; the deadline came first -> `timed_out`. */

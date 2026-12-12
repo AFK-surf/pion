@@ -50,6 +50,7 @@
 #define FS_O_TRUNC 8
 #define FS_O_CREATE 16
 #define FS_O_CREATE_NEW 32
+#define FS_O_NOFOLLOW 64
 
 /* Kinds (mirrors `FileKind` order). */
 #define FS_K_FILE 0
@@ -99,6 +100,11 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     if (rd && wr) of |= O_RDWR;
     else if (wr) of |= O_WRONLY;
     else of |= O_RDONLY;
+    if (flags & FS_O_NOFOLLOW) {
+        of |= O_NOFOLLOW;
+        /* Let the caller fstat a FIFO without waiting for a writer. */
+        if (rd && !wr) of |= O_NONBLOCK;
+    }
     if (flags & FS_O_APPEND) of |= O_APPEND;
     if (flags & FS_O_TRUNC) of |= O_TRUNC;
     if (flags & FS_O_CREATE_NEW) of |= O_CREAT | O_EXCL;
