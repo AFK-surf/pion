@@ -2585,68 +2585,118 @@ fn mg_boundary_kind(tc : TypeChecker, sp : Span) -> Int {
 }
 
 ///|
+/// An impl can live outside the package that defines its target type.
+fn mg_diag_sym(pkg : String, kind : String, name : String) -> String {
+  if kind == "i" {
+    let (target, _) = mg_split_last_qual(name)
+    if has_qual_sep(target) || mg_is_builtin_ty_name(target) {
+      return name
+    }
+  }
+  if kind == "dyn_m" {
+    return "dyn " + mg_canon_dyn_tail(pkg, name)
+  }
+  pkg + "::" + name
+}
+
+///|
+/// Decode the exporting package, kind and display symbol only on error.
+/// Resolve aliases while the package is still qualified in the origin.
+fn mg_diag_origin(tc : TypeChecker, origin : String) -> (String, String, String) {
+  let (pkg, key) = mg_split_first_qual(tc_display_diag_str(tc, origin))
+  if pkg == "" {
+    return ("", "c", origin)
+  }
+  let (tag, tail) = mg_split_first_colon(key)
+  if tag == "it" {
+    let (_, rest) = mg_split_pipe(tail)
+    let (target, mname) = mg_split_pipe(rest)
+    if target != "" && mname != "" {
+      return (pkg, "i", mg_diag_sym(pkg, "i", target + "::" + mname))
+    }
+  } else if tag == "d" {
+    let (base, _) = mg_split_hash(tail)
+    let (kind, name) = mg_split_first_colon(base)
+    if (kind == "f" || kind == "m" || kind == "i") && name != "" {
+      return (pkg, tag, mg_diag_sym(pkg, kind, name))
+    }
+  } else if (tag == "c" || tag == "f" || tag == "m" || tag == "i" || tag == "dyn_m") && tail != "" {
+    return (pkg, tag, mg_diag_sym(pkg, tag, tail))
+  }
+  (pkg, "", "")
+}
+
+///|
 fn mg_report_boundary_err(
   tc : TypeChecker,
   sp : Span,
   origin : String,
   boundary : String,
+  passing~ : Bool = false,
 ) -> Unit {
-  // Cross-package keys carry the internal `c:` constant tag (`dep::c:T`).
-  let origin = origin.replace("::c:", "::")
+  let (pkg, tag, sym) = mg_diag_origin(tc, origin)
+  let expected = "Send (or synchronized top-level state)"
+  if tag == "c" {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      "cannot access mutable top-level `let " + sym + "` across " + boundary,
+      expected,
+      "top-level `!Send` binding `" + sym + "`",
+      "wrap `" + sym + "` in `Mutex::new(...)`, `AtomicInt::new(...)`, or use an immutable `ImmArray` / `ImmBytes`",
+    )
+    return
+  }
+  let state = "mutable non-`Send` top-level state in package `" + pkg + "`"
+  let hint = "synchronize the mutable top-level binding in `" + pkg + "` with `Mutex::new(...)` or `AtomicInt::new(...)`, or freeze it as `ImmArray` / `ImmBytes`"
+  if tag == "" {
+    tc_err(tc, sp, "E_NOT_SEND", "cannot access " + state + " across " + boundary, expected, state, hint)
+    return
+  }
+  let subject = if tag == "d" { "the default argument of `" + sym + "`" } else { "`" + sym + "`" }
+  let action = if passing { "pass a value from" } else if tag == "d" { "use" } else { "call" }
+  let found = if passing {
+    "value from " + subject
+  } else {
+    let kind = match tag {
+      "f" => "call to non-`Send` function"
+      "m" => "call to non-`Send` method"
+      "d" => "default argument of"
+      _ => "call to non-`Send` trait method"
+    }
+    kind + " `" + sym + "`"
+  }
+  let alternative = if tag == "d" {
+    "pass the argument explicitly"
+  } else if passing {
+    "avoid passing values from `" + sym + "` across the thread boundary"
+  } else {
+    "avoid calling `" + sym + "` across the thread boundary"
+  }
   tc_err(
     tc,
     sp,
     "E_NOT_SEND",
-    "cannot access mutable top-level `let " + origin + "` across " + boundary,
-    "Send (or synchronized top-level state)",
-    "top-level `!Send` binding `" + origin + "`",
-    "wrap `" + origin + "` in `Mutex::new(...)`, `AtomicInt::new(...)`, or use an immutable `ImmArray` / `ImmBytes`",
+    "cannot " + action + " " + subject + " across " + boundary + ": it accesses " + state,
+    expected,
+    found,
+    hint + ", or " + alternative,
   )
 }
 
 ///|
-/// Formats an internal taint origin for `#any_thread` diagnostics without
-/// exposing internal graph key prefixes (`c:`, `f:`, `m:`, `i:`, `it:`, `d:`,
-/// `dyn_m:`, `ext:`).
-fn mg_format_any_thread_origin(origin : String) -> String {
-  let (pkg, rest) = mg_split_first_qual(origin)
-  if pkg.length() == 0 || rest.length() == 0 {
-    return "mutable top-level `let " + origin + "`"
+fn mg_format_any_thread_origin(tc : TypeChecker, origin : String) -> String {
+  let (pkg, tag, sym) = mg_diag_origin(tc, origin)
+  if tag == "c" {
+    return "mutable top-level `let " + sym + "`"
   }
-  if starts_with_str(rest, "c:") {
-    let nm = slice_str(rest, 2, rest.length())
-    return "mutable top-level `let " + pkg + "::" + nm + "`"
-  }
-  if starts_with_str(rest, "f:") || starts_with_str(rest, "m:") || starts_with_str(rest, "i:") {
-    let nm = slice_str(rest, 2, rest.length())
-    return "`" + pkg + "::" + nm + "` (which accesses mutable `!Send` top-level state)"
-  }
-  if starts_with_str(rest, "it:") {
-    let tail = slice_str(rest, 3, rest.length())
-    let (_, rest2) = mg_split_pipe(tail)
-    let (target, mname) = mg_split_pipe(rest2)
-    if target.length() > 0 && mname.length() > 0 {
-      return "`" + pkg + "::" + target + "::" + mname + "` (which accesses mutable `!Send` top-level state)"
-    }
+  if tag == "" {
     return "mutable `!Send` top-level state in `" + pkg + "`"
   }
-  if starts_with_str(rest, "d:") {
-    let (base, _) = mg_split_hash(slice_str(rest, 2, rest.length()))
-    let clean = if starts_with_str(base, "f:") || starts_with_str(base, "m:") || starts_with_str(base, "i:") {
-      slice_str(base, 2, base.length())
-    } else {
-      ""
-    }
-    if clean.length() > 0 {
-      return "default argument of `" + pkg + "::" + clean + "` (which accesses mutable `!Send` top-level state)"
-    }
-    return "mutable `!Send` top-level state in `" + pkg + "`"
-  }
-  if starts_with_str(rest, "dyn_m:") {
-    let dm = slice_str(rest, 6, rest.length())
-    return "`dyn " + dm + "` in `" + pkg + "` (which accesses mutable `!Send` top-level state)"
-  }
-  "mutable `!Send` top-level state in `" + pkg + "`"
+  let prefix = if tag == "d" { "default argument of " } else { "" }
+  let location = if starts_with_str(sym, pkg + "::") { "" } else { " in `" + pkg + "`" }
+  prefix + "`" + sym + "`" + location + " (which accesses mutable `!Send` top-level state)"
 }
 
 ///|
@@ -2656,7 +2706,7 @@ fn mg_report_any_thread_err(
   fn_name : String,
   origin : String,
 ) -> Unit {
-  let desc = mg_format_any_thread_origin(origin)
+  let desc = mg_format_any_thread_origin(tc, origin)
   tc_err(
     tc,
     sp,
@@ -2698,7 +2748,7 @@ fn mg_check_boundaries_expr(
       if bkind == 1 && args.length() >= 1 {
         if !mg_expr_is_send_ty(tc, args[0]) {
           match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
-            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Channel::send`")
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Channel::send`", passing=true)
             None => ()
           }
         }
@@ -2706,7 +2756,7 @@ fn mg_check_boundaries_expr(
       if (bkind == 2 || bkind == 3) && args.length() >= 1 {
         if !mg_expr_is_send_ty(tc, args[0]) {
           match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
-            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::" + m + "`")
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::" + m + "`", passing=true)
             None => ()
           }
         }
@@ -2743,7 +2793,7 @@ fn mg_check_boundaries_expr(
       if mg_boundary_kind(tc, sp) == 4 && args.length() >= 1 {
         if !mg_expr_is_send_ty(tc, args[0]) {
           match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
-            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::new`")
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::new`", passing=true)
             None => ()
           }
         }
