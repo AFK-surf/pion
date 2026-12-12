@@ -101,21 +101,45 @@ rv64/targ rv64/abi rv64/isel rv64/emit"
 
 mkdir -p "$BUILD_DIR/amd64" "$BUILD_DIR/arm64" "$BUILD_DIR/rv64"
 
+# Compile from the checkout so __FILE__ and assert use repo-relative paths.
+# Keep relative CC and PATH entries (including empty ones) caller-relative.
+CALLER_DIR=$PWD
+CALLER_PATH=$PATH
+COMPILE_CC=$CC
+if [ "$PWD" != "$ROOT_DIR" ]; then
+    case "$CC" in
+        /*|[A-Za-z]:*) ;;
+        */*) COMPILE_CC="$PWD/$CC" ;;
+    esac
+    rest=$PATH:
+    PATH=
+    while [ -n "$rest" ]; do
+        dir=${rest%%:*}
+        rest=${rest#*:}
+        case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
+        PATH=${PATH:+$PATH:}$dir
+    done
+    cd "$ROOT_DIR"
+fi
+QBE_DIR=${QBE_DIR#"$ROOT_DIR"/}
+CONFIG_DIR=${BUILD_DIR#"$ROOT_DIR"/}
 PIDS=""
-OBJS=""
+set --
 for s in $SRCS; do
     obj="$BUILD_DIR/$s.o"
-    OBJS="$OBJS $obj"
+    set -- "$@" "$obj"
     if [ "$s" = "main" ] && [ -n "$QBE_ID_DEF" ]; then
-        "$CC" -std=c99 -O2 "$QBE_ID_DEF" -I"$BUILD_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        "$COMPILE_CC" -std=c99 -O2 "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     else
-        "$CC" -std=c99 -O2 -I"$BUILD_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+        "$COMPILE_CC" -std=c99 -O2 -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     fi
     PIDS="$PIDS $!"
 done
 for pid in $PIDS; do
     wait "$pid"
 done
+cd "$CALLER_DIR"
+PATH=$CALLER_PATH
 
 QBE_IS_CL=0
 QBE_LINK_FLAGS=""
@@ -131,9 +155,9 @@ case "$OS" in
 esac
 
 if [ "$QBE_IS_CL" -eq 1 ]; then
-    "$CC" -O2 $OBJS "/Fe:$OUT_BIN" /link /STACK:16777216
+    "$CC" -O2 "$@" "/Fe:$OUT_BIN" /link /STACK:16777216
 else
-    "$CC" -O2 $OBJS $QBE_LINK_FLAGS -o "$OUT_BIN"
+    "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$OUT_BIN"
 fi
 
 T1=$(now_ms)
