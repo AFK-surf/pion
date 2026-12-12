@@ -1990,6 +1990,20 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_PRIVATE_SYMBOL` (`"machine"`) — inserts `pub ` at the target declaration.
   - `E_TRAIT_NOT_IMPLEMENTED` (`"maybe"`) — appends an `impl Trait for Type { ... }` skeleton (every trait method with its signature, `panic("todo")` bodies) after the type's declaration (generic bounds and `dyn Trait` conversions).
   - `E_TRAIT_METHOD_SIGNATURE` (`"machine"`) — rewrites the impl method's return type to the trait's.
+  - `E_NOT_SEND` (bare non-`Send` mutex lock, `"machine"`) — `check --fix` can replace an isolated `let v = m.lock()` and the matching `m.unlock()` in the same block with `m.with_lock(fn(v) { ... })`, or `m.unlock(value)` with `m.update(fn(v) { ...; value })`.
+    The nonempty body stays in place, including its comments.
+    A discarded non-`Unit` tail gets an explicit `()`.
+    Only `unlock()` can carry one simple, concrete `Send` binding out as the result of `with_lock`.
+    Its outer binding has `mut` only for subsequent writes.
+    If those are the only writes, a third edit removes the original inner `mut`.
+    The edits require a stable identifier or field path, canonical single-line boundaries, no other bare lock operations in the region, no control flow out of the callback and no use of the guard after release.
+    Files with parse errors or other machine edits are skipped.
+    A write-back through `unlock(value)` or a nested `update` must not transfer a non-`Send` payload from another lock.
+    A package recheck must leave the expected number of unmatched lock errors per file and preserve all other diagnostics by code, message and multiplicity across the entire package, including diagnostics without a file.
+    If a preview fails only in edited files, the checker restores those files and rechecks the remaining edits together once.
+    Any change in an unedited file or a package-level diagnostic, or any failure on the second check, cancels the batch.
+    Ambiguous captures, escapes, layouts or typing keep just the fix-it.
+    Nested pairs can be fixed inside out on successive rounds.
   - `E_NOT_SEND` (`"maybe"`) — a captured non-`Send` local: wraps its declaration in `Mutex::new(...)` (and its type annotation in `Mutex[...]`), or prefixes the capture with `move` where ownership transfer fits.
     Uses of the binding inside the closure are left as they are and may need a second step (e.g. `with_lock`).
   - `E_UNHANDLED_RESULT` (`"machine"`) — prefixes the discarded statement with `let _ = `.
