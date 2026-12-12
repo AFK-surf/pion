@@ -755,6 +755,12 @@ cat >> "$E2E_OFFLOAD" <<'E2E'
 # Gate [2/6] step [6/9], deferred by PION_DEFER_CORE_TEST=1: one long single-threaded build.
 # offload S: `pionc test --json compiler/src/core` (core-test.sh:10), the compiler's pure unit tests; arm64_apple code generation of the compiler itself is checked by the macOS bootstrap fixed point
 PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2"; RC=$?; rm -rf "$OUT_DIR/cas_core_test"; exit $RC
+# offload split: non-Apple checking QBE replays (Apple oracles and all clang probes stay above)
+PION_P116_ALL=1 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"
+# offload split: non-Apple register dumps and five amd64_sysv dump mutations (all sanitizer replays stay above)
+PION_P114_ALL=1 sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC2"
+# offload split: standalone x86 text and ELF checker cases (Darwin assembler, objdump and sanitizers stay above)
+PION_P119_ALL=1 sh "$ROOT_DIR/tests/e2e/p119_amd64_fp_rhs_load_fold/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
 # offload S: run_e2e.sh:59-116,207-241,243-292 check dependency order, lock pins and Git checkout dedup by JSON. Lines 90-95 count preparations only.
 sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC2"

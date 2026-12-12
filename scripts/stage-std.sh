@@ -14,21 +14,36 @@ DST="$2"
 
 rm -rf "$DST"
 mkdir -p "$DST"
-N=0
-for PKG_DIR in "$SRC"/*/; do
-  PKG_DIR="${PKG_DIR%/}"
-  [ -f "$PKG_DIR/pion.toml" ] || continue
-  PKG="$(basename -- "$PKG_DIR")"
-  # The file list goes through a temporary file, not a pipe, so a failing
-  # `find` fails the script under `set -e`.
-  LIST="$DST/.stage-std.list"
-  (cd "$PKG_DIR" && find . -name e2e -type d -prune -o -type f ! -name '*_test.pion' ! -name '*_test_*' ! -name '.DS_Store' -print) > "$LIST"
-  while IFS= read -r REL; do
-    REL="${REL#./}"
-    mkdir -p "$DST/$PKG/$(dirname -- "$REL")"
-    cp "$PKG_DIR/$REL" "$DST/$PKG/$REL"
-  done < "$LIST"
-  rm -f "$LIST"
-  N=$((N + 1))
+# Collect the eligible packages before walking them. Keep the list on
+# disk so a failing find cannot be masked by the consumer of a pipeline.
+DST="$(CDPATH= cd -- "$DST" && pwd -P)"
+LIST="$DST/.stage-std.list"
+CDPATH= cd -- "$SRC"
+set --
+for PKG_DIR in ./*/; do
+  [ -f "${PKG_DIR}pion.toml" ] || continue
+  set -- "$@" "${PKG_DIR%/}"
 done
-[ "$N" -gt 0 ] || { echo "FAIL: no standard library packages in $SRC" >&2; exit 1; }
+[ "$#" -gt 0 ] || { echo "FAIL: no standard library packages in $SRC" >&2; exit 1; }
+
+# macOS ships BSD cpio. Its pass-through mode creates parent directories
+# and copies all files in one process, including names with newlines.
+PRINT=-print
+if [ "$(uname -s)" = Darwin ]; then PRINT=-print0; fi
+find -H "$@" -name e2e -type d -prune -o -type f ! -name '*_test.pion' ! -name '*_test_*' ! -name '.DS_Store' "$PRINT" > "$LIST"
+if [ "$PRINT" = -print0 ]; then
+  # BSD cpio can report a skipped file on stderr and still exit zero.
+  # In quiet mode a successful pass has no diagnostics.
+  if ! /usr/bin/cpio -0pd --quiet "$DST" < "$LIST" 2> "$LIST.err" || [ -s "$LIST.err" ]; then
+    cat "$LIST.err" >&2
+    rm -f "$LIST" "$LIST.err"
+    exit 1
+  fi
+  rm -f "$LIST.err"
+else
+  while IFS= read -r REL; do
+    mkdir -p "$DST/${REL%/*}"
+    cp "$REL" "$DST/$REL"
+  done < "$LIST"
+fi
+rm -f "$LIST"

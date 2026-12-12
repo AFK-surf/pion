@@ -142,14 +142,23 @@ fi
 # 4. QBE fixture: -d SR structure on three targets, differential on the host.
 mkdir -p "$TMP_DIR/cfg"
 python3 -E "$DIR/gen_cfg.py" "$TMP_DIR/cfg"
-for T in amd64_sysv arm64_apple arm64; do
+HOST_S="$(uname -s)"
+HOST_M="$(uname -m)"
+DUMP_TARGETS="amd64_sysv arm64_apple arm64"
+case "$HOST_S/$HOST_M" in
+  Darwin/arm64|Darwin/aarch64) [ "${PION_P114_ALL:-0}" = 1 ] || DUMP_TARGETS=arm64_apple ;;
+esac
+for T in $DUMP_TARGETS; do
   "$QBE" -t "$T" -d SR -o /dev/null "$TMP_DIR/cfg/cfg.ssa" 2> "$TMP_DIR/cfg/sr_$T.txt"
   python3 -E "$DIR/check_dump.py" "$TMP_DIR/cfg/sr_$T.txt" "$TMP_DIR/cfg/expect.txt" "$T"
 done
-# The checker itself must reject a duplicated, wrong-register, moved or extra store.
-python3 -E "$DIR/mutate_dump.py" "$TMP_DIR/cfg/sr_amd64_sysv.txt" "$TMP_DIR/cfg/expect.txt" "$DIR/check_dump.py" "$TMP_DIR/cfg"
+# Only the fixed amd64_sysv dump feeds the five checker mutations.
+if [ "$DUMP_TARGETS" != arm64_apple ]; then
+  python3 -E "$DIR/mutate_dump.py" "$TMP_DIR/cfg/sr_amd64_sysv.txt" "$TMP_DIR/cfg/expect.txt" "$DIR/check_dump.py" "$TMP_DIR/cfg"
+fi
+"$CC_BIN" -O1 -c "$TMP_DIR/cfg/check.c" -o "$TMP_DIR/cfg/check.o"
 fixture_run() { # $1 label, $2 object or assembly file
-  "$CC_BIN" -O1 "$TMP_DIR/cfg/check.c" "$2" -o "$TMP_DIR/cfg/check_$1"
+  "$CC_BIN" -O1 "$TMP_DIR/cfg/check.o" "$2" -o "$TMP_DIR/cfg/check_$1"
   "$TMP_DIR/cfg/check_$1" > "$TMP_DIR/cfg/$1.out"
   # Every function exactly once with all 10244 inputs, then `total N bad 0`.
   python3 -E - "$TMP_DIR/cfg/expect.txt" "$TMP_DIR/cfg/$1.out" "$1" <<'PYEOF'
@@ -178,8 +187,6 @@ need(want == 133172 and lines[-1] == "total 133172 bad 0", f"last line {lines[-1
 print(f"p114 fixture {sys.argv[3]}: {len(NAMES)} functions x 10244 = {want} inputs equal the C reference")
 PYEOF
 }
-HOST_S="$(uname -s)"
-HOST_M="$(uname -m)"
 "$QBE" -o "$TMP_DIR/cfg/cfg.s" "$TMP_DIR/cfg/cfg.ssa"
 fixture_run text "$TMP_DIR/cfg/cfg.s"
 OBJ=0

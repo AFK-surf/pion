@@ -81,11 +81,19 @@ case "$HOST" in
   Linux/x86_64|Linux/amd64|Darwin/*) NEED_ELF=1 ;;
 esac
 
-# 1. Structure.
+# 1. Keep Darwin clang, objdump (including its negative controls) and all
+# sanitizer comparisons. Only the standalone cross-target checks move to
+# Linux and the full macOS replay.
+CROSS=1
+case "$HOST" in
+  Darwin/arm64|Darwin/aarch64) [ "${PION_P119_ALL:-0}" = 1 ] || CROSS=0 ;;
+esac
 "$QBE" -t amd64_sysv -o "$TMP_DIR/sysv.s" "$FOLD"
-check asm "amd64_sysv text" "$TMP_DIR/sysv.s"
-"$QBE" -t amd64_win -o "$TMP_DIR/win.s" "$FOLD"
-check asm "amd64_win text" "$TMP_DIR/win.s"
+if [ "$CROSS" = 1 ]; then
+  check asm "amd64_sysv text" "$TMP_DIR/sysv.s"
+  "$QBE" -t amd64_win -o "$TMP_DIR/win.s" "$FOLD"
+  check asm "amd64_win text" "$TMP_DIR/win.s"
+fi
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/sysv.o" "$FOLD"
 ELF=0
 if [ -n "$OBJDUMP" ] && [ -n "$XAS" ] && $XAS -o "$TMP_DIR/sysv_text.o" "$TMP_DIR/sysv.s" 2> "$TMP_DIR/as.log" \
@@ -149,9 +157,12 @@ pre = re.sub(r'\t%o\d+ =l add %out, \d+\n\tstored %a\d+, %o\d+\n', '', text[star
 open(dst, 'w').write(text[:start] + pre + text[cut:])
 PYEOF
 for m in missed wrong nospill; do
-  "$QBE" -t amd64_sysv -o "$TMP_DIR/$m.s" "$TMP_DIR/$m.ssa"
+  if [ "$CROSS" = 1 ]; then
+    "$QBE" -t amd64_sysv -o "$TMP_DIR/$m.s" "$TMP_DIR/$m.ssa"
+  fi
   "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/$m.o" "$TMP_DIR/$m.ssa"
 done
+if [ "$CROSS" = 1 ]; then
 reject "missed fold (text)" p_subd_ptr check asm missed "$TMP_DIR/missed.s"
 reject "folded control (text)" n_store_subd check asm wrong "$TMP_DIR/wrong.s"
 reject "high pressure without a spill (text)" p_divd_hp check asm nospill "$TMP_DIR/nospill.s"
@@ -209,6 +220,7 @@ for v in 42 99; do
 done
 check elfeq "$TMP_DIR/datum42.o" "$TMP_DIR/datum42.o" > /dev/null
 reject "objects differing in a global data symbol" "referenced data differs" check elfeq "$TMP_DIR/datum42.o" "$TMP_DIR/datum99.o"
+fi
 if [ "$ELF" = 1 ]; then
   for m in missed wrong nospill; do
     "$OBJDUMP" -d --no-show-raw-insn "$TMP_DIR/$m.o" > "$TMP_DIR/$m.dis"
@@ -295,10 +307,12 @@ if ! diff -u "$TMP_DIR/nbody_c.out" "$TMP_DIR/nbody.out" >&2; then
   exit 1
 fi
 echo "p119 nbody --release: $(tr '\n' ' ' < "$TMP_DIR/nbody.out")(= C)"
-"$QBE" -t amd64_sysv -o "$TMP_DIR/p119_release.s" "$TMP_DIR/p119_release.ssa"
-check pion "p119.pion --release amd64_sysv" "$TMP_DIR/p119_release.s" '*:subsd,divsd,subss,divss:1'
-"$QBE" -t amd64_sysv -o "$TMP_DIR/nbody.s" "$TMP_DIR/nbody.ssa"
-check pion "nbody --release amd64_sysv" "$TMP_DIR/nbody.s" 'pion_fn_advance:subsd:3'
+if [ "$CROSS" = 1 ]; then
+  "$QBE" -t amd64_sysv -o "$TMP_DIR/p119_release.s" "$TMP_DIR/p119_release.ssa"
+  check pion "p119.pion --release amd64_sysv" "$TMP_DIR/p119_release.s" '*:subsd,divsd,subss,divss:1'
+  "$QBE" -t amd64_sysv -o "$TMP_DIR/nbody.s" "$TMP_DIR/nbody.ssa"
+  check pion "nbody --release amd64_sysv" "$TMP_DIR/nbody.s" 'pion_fn_advance:subsd:3'
+fi
 
 # 5. ASan + UBSan QBE.
 SAN_QBE=""

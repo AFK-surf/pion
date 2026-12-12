@@ -7,6 +7,7 @@
 # arguments fail with stable codes. On Windows (MSYS2) the local-path source
 # and the git-free error cases run; git `file://` sources are POSIX-only here.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -217,6 +218,8 @@ cls_case usage --root "$PFX" "$LOCAL"
 echo "[PASS] install source classification table"
 
 if [ -z "$EXE" ]; then
+install_locks() {
+export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache"
 # 5. Lock semantics = `pionc build`'s, on a cold cache: {committed pion.lock,
 # none} x {single package, workspace member} x {--locked, --offline, neither},
 # then a warm --offline reinstall of each. `--locked` governs only the
@@ -285,9 +288,9 @@ for shape in single ws; do
   done
 done
 echo "[PASS] install lock matrix (cold: committed lock / none x single / workspace member x --locked / --offline / neither; warm --offline)"
-fi
+}
 
-if [ -z "$EXE" ]; then
+install_updates() {
 # 6. When the source is resolved again: online, always against the remote
 # (a branch / the default branch follows new commits; a tag is immutable
 # like a git dependency's, --rev exact); --offline reinstalls what the install lock
@@ -376,6 +379,9 @@ for LK in "" --locked; do
   export PION_GIT_CACHE_DIR="$SAVED_GIT_CACHE"
 done
 echo "[PASS] install re-resolution table (branch / default / tag / rev x online / offline x --locked)"
+}
+
+e2e_pair install_locks install_updates
 fi
 
 # 7. Errors.

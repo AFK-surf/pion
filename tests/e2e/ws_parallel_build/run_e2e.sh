@@ -31,6 +31,9 @@ WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 export PION_WS_PAR_MIN_PKG_BYTES=1
 
 TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+workspace_cases() {
 LOCK_HOLDER_PID=""
 cleanup() {
   if [ -n "$LOCK_HOLDER_PID" ]; then
@@ -41,50 +44,37 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sha256_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
-cas_manifest() {
-  _cdir="$1"
-  python3 - "$_cdir" <<'PY'
-import hashlib, os, sys
-root = sys.argv[1]
-rows = []
-for sub in ("sig", "ssa", "obj"):
-    d = os.path.join(root, sub)
-    if not os.path.isdir(d):
-        continue
-    for fn in sorted(os.listdir(d)):
-        if ".tmp." in fn:
-            raise SystemExit(f"FAIL: leftover tmp file in CAS: {sub}/{fn}")
-        if fn.endswith(".osha"):
-            continue
-        p = os.path.join(d, fn)
-        with open(p, "rb") as f:
-            h = hashlib.sha256(f.read()).hexdigest()
-        rows.append(f"{sub}/{fn} {h}")
-print("\n".join(rows))
-PY
-}
-
+# Read both manifests in one interpreter. A single directory checks for
+# leaked temporary files after the shared-CAS race (B.1).
 assert_cas_parity() {
-  _label="$1"
-  _c1="$2"
-  _c4="$3"
-  _m1=$(cas_manifest "$_c1")
-  _m4=$(cas_manifest "$_c4")
-  if [ "$_m1" != "$_m4" ]; then
-    echo "FAIL [$_label]: CAS manifest mismatch between --jobs 1 and --jobs 4" >&2
-    printf '%s\n' "$_m1" > "$TMP_DIR/m1.txt"
-    printf '%s\n' "$_m4" > "$TMP_DIR/m4.txt"
-    diff -u "$TMP_DIR/m1.txt" "$TMP_DIR/m4.txt" >&2 || true
-    exit 1
-  fi
+  python3 -S - "$@" <<'PY'
+import hashlib, os, sys
+
+def manifest(root):
+    rows = []
+    for sub in ("sig", "ssa", "obj"):
+        d = os.path.join(root, sub)
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if ".tmp." in fn:
+                raise SystemExit(f"FAIL: leftover tmp file in CAS: {sub}/{fn}")
+            if fn.endswith(".osha"):
+                continue
+            with open(os.path.join(d, fn), "rb") as f:
+                rows.append(f"{sub}/{fn} {hashlib.sha256(f.read()).hexdigest()}\n")
+    return rows
+
+label, *roots = sys.argv[1:]
+if label == "B.1":
+    manifest(roots[0])
+else:
+    left, right = map(manifest, roots)
+    if left != right:
+        import difflib
+        sys.stderr.writelines(difflib.unified_diff(left, right, *roots))
+        raise SystemExit(f"FAIL [{label}]: CAS manifest mismatch between --jobs 1 and --jobs 4")
+PY
 }
 
 # --- Build diamond workspace fixture ---
@@ -161,8 +151,10 @@ mkdir -p "$CAS_B1" "$CAS_B2"
 PION_CACHE_DIR="$CAS_B1" "$PIONC" build --jobs 1 -o "$TMP_DIR/bin_b1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_B2" "$PIONC" build --jobs 1 -o "$TMP_DIR/bin_b2" "$WS_D/app"
 LINKER_DET=0
-if [ "$(sha256_file "$TMP_DIR/bin_b1")" = "$(sha256_file "$TMP_DIR/bin_b2")" ]; then
+if cmp -s "$TMP_DIR/bin_b1" "$TMP_DIR/bin_b2"; then
   LINKER_DET=1
+else
+  [ "$?" -eq 1 ] || exit 1
 fi
 echo "ws_parallel_build: host linker 1/1 determinism=$LINKER_DET"
 
@@ -174,7 +166,7 @@ PION_CACHE_DIR="$CAS_A1_J1" "$PIONC" build --jobs 1 -o "$TMP_DIR/a1_j1" "$WS_D/a
 PION_CACHE_DIR="$CAS_A1_J4" "$PIONC" build --jobs 4 -o "$TMP_DIR/a1_j4" "$WS_D/app"
 assert_cas_parity "A.1-native-cold" "$CAS_A1_J1" "$CAS_A1_J4"
 if [ "$LINKER_DET" -eq 1 ]; then
-  test "$(sha256_file "$TMP_DIR/a1_j1")" = "$(sha256_file "$TMP_DIR/a1_j4")"
+  cmp "$TMP_DIR/a1_j1" "$TMP_DIR/a1_j4"
 fi
 test "$("$TMP_DIR/a1_j1")" = "diamond=126"
 test "$("$TMP_DIR/a1_j4")" = "diamond=126"
@@ -186,7 +178,7 @@ if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$CAS_W1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/a1_j1.wasm" "$WS_D/app"
   PION_CACHE_DIR="$CAS_W4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/a1_j4.wasm" "$WS_D/app"
   assert_cas_parity "A.1-wasm-cold" "$CAS_W1" "$CAS_W4"
-  test "$(sha256_file "$TMP_DIR/a1_j1.wasm")" = "$(sha256_file "$TMP_DIR/a1_j4.wasm")"
+  cmp "$TMP_DIR/a1_j1.wasm" "$TMP_DIR/a1_j4.wasm"
   test "$(node "$WASM_RT" "$TMP_DIR/a1_j4.wasm")" = "diamond=126"
 fi
 echo "Contract A.1 (cold diamond Native + Wasm32): OK"
@@ -510,12 +502,12 @@ if command -v node >/dev/null 2>&1; then
   mkdir -p "$CAS_WM1" "$CAS_WM4"
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_cold.wasm" "$WS_D/app"
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_cold.wasm" "$WS_D/app"
-  test "$(sha256_file "$TMP_DIR/wm1_cold.wasm")" = "$(sha256_file "$TMP_DIR/wm4_cold.wasm")"
+  cmp "$TMP_DIR/wm1_cold.wasm" "$TMP_DIR/wm4_cold.wasm"
   test "$(node "$WASM_RT" "$TMP_DIR/wm4_cold.wasm")" = "diamond=119"
   # Second build against the 1KB-evicted CAS (partial-hit / re-eviction path)
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM1" "$PIONC" build --jobs 1 --target wasm32 -o "$TMP_DIR/wm1_re.wasm" "$WS_D/app"
   PION_CACHE_MAX_KB=1 PION_CACHE_DIR="$CAS_WM4" "$PIONC" build --jobs 4 --target wasm32 -o "$TMP_DIR/wm4_re.wasm" "$WS_D/app"
-  test "$(sha256_file "$TMP_DIR/wm1_re.wasm")" = "$(sha256_file "$TMP_DIR/wm4_re.wasm")"
+  cmp "$TMP_DIR/wm1_re.wasm" "$TMP_DIR/wm4_re.wasm"
   test "$(node "$WASM_RT" "$TMP_DIR/wm4_re.wasm")" = "diamond=119"
   echo "Contract A.10 (Wasm32 PION_CACHE_MAX_KB=1 cold & partial-hit parity): OK"
 fi
@@ -546,7 +538,7 @@ env["PION_CACHE_DIR"] = cas_dir
 p = subprocess.run([pionc, "build", "--jobs", "4", "--target", "wasm32", "-o", out_wasm, app_dir], env=env, capture_output=True, text=True)
 assert p.returncode == 0, f"FAIL [A.12 SIGCHLD=SIG_IGN]: rc={p.returncode}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}"
 PY
-  test "$(sha256_file "$TMP_DIR/sig1.wasm")" = "$(sha256_file "$TMP_DIR/sig4.wasm")"
+  cmp "$TMP_DIR/sig1.wasm" "$TMP_DIR/sig4.wasm"
   test "$(node "$WASM_RT" "$TMP_DIR/sig4.wasm")" = "diamond=119"
   echo "Contract A.12 (SIGCHLD=SIG_IGN graceful fallback parity): OK"
 fi
@@ -575,7 +567,7 @@ wait "$P_W1" "$P_W2" "$PID_R1" "$PID_R2"
 test "$("$TMP_DIR/race_out_1")" = "empty=42"
 test "$("$TMP_DIR/race_out_2")" = "empty=42"
 # Verify zero .tmp.* leftovers and valid 0-byte .pionsig / .pionstub
-cas_manifest "$CAS_RACE" >/dev/null
+assert_cas_parity B.1 "$CAS_RACE"
 echo "Contract B.1 (dual external process shared CAS race incl. empty sig/stub): OK"
 
 # --- Contract B.2: Parent SIGKILL pre-publish barrier (FIFO, zero sleep) ---
@@ -729,6 +721,7 @@ assert len(live_left) == 1, f"FAIL: flock-held active stage dir was removed: {en
 PY
 printf 'stop\n' > "$BDIR/lock_stop.fifo"
 wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+LOCK_HOLDER_PID=""
 echo "Contract B.2 (parent SIGKILL barrier, zero partial CAS, .lock-based stale stage GC + active kept): OK"
 
 # --- Contract B.3: .gc.lock fail-closed (both stage creation and GC fail closed when .gc.lock is a directory) ---
@@ -1681,6 +1674,11 @@ EOF
   fi
 fi
 
+}
+
+# D.5 through D.8 build their own workspaces and share no CAS or FIFOs
+# with the earlier concurrency tests.
+hermetic_cases() {
 # Contract D.5: Cold-CAS vs Warm-CAS byte-identical determinism after a dependency-graph edit.
 # Building `base` (app -> ulib, extra) warms `ulib` (.pionstub hit) before building `head`
 # (app -> ulib only); `head` built on the warm CAS must be byte-identical to `head` built on
@@ -2425,6 +2423,9 @@ for _a in app_a app_b app_c; do
   fi
 done
 
+}
+
+e2e_pair workspace_cases hermetic_cases
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing + multi-process cold CAS & cwd-agnostic Wasm32 parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"

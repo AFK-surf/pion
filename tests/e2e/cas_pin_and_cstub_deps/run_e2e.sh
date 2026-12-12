@@ -27,6 +27,14 @@ fail() {
 
 echo "=== E2E: CAS runtime pinning + cstub real header deps & compiler version ==="
 
+REAL_CC_ABS="$(command -v "${CC:-cc}")"
+RT_LIB_SRC="${PION_RT_LIB:-}"
+if [ -z "$RT_LIB_SRC" ] || [ ! -f "$RT_LIB_SRC" ]; then
+  RT_LIB_SRC="$(dirname -- "$PIONC")/libpionrt.a"
+fi
+[ -f "$RT_LIB_SRC" ] || fail "Scenario M5: could not locate libpionrt.a (PION_RT_LIB='$RT_LIB_SRC')"
+
+pins_and_headers() {
 # ============================================================================
 # Scenario A (Bug 1): 6-package workspace (with c_sources) under PION_CACHE_MAX_KB=1
 # ============================================================================
@@ -297,7 +305,6 @@ assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
 PYEOF
 
 # 5) Compiler --version change invalidates cstub CAS key even when compiler path is identical!
-REAL_CC_ABS="$(command -v "${CC:-cc}")"
 MOCK_CC="$TMP_DIR/mock_cc.sh"
 wf > "$MOCK_CC" <<'EOF'
 #!/bin/sh
@@ -1272,11 +1279,6 @@ echo "(M4) active sibling creation in \$TMPDIR does not trigger false racy-skip 
 # $PION_CACHE_DIR/obj makes it racy, causing 100% warm MISS and obj/ bloat).
 CAS_M5="$TMP_DIR/cas_m5"
 mkdir -p "$CAS_M5/obj"
-RT_LIB_SRC="${PION_RT_LIB:-}"
-if [ -z "$RT_LIB_SRC" ] || [ ! -f "$RT_LIB_SRC" ]; then
-  RT_LIB_SRC="$(dirname -- "$PIONC")/libpionrt.a"
-fi
-[ -f "$RT_LIB_SRC" ] || fail "Scenario M5: could not locate libpionrt.a (PION_RT_LIB='$RT_LIB_SRC')"
 cp "$RT_LIB_SRC" "$CAS_M5/obj/libpionrt_sim.a"
 
 PION_RT_LIB="$CAS_M5/obj/libpionrt_sim.a" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M5" \
@@ -1300,6 +1302,9 @@ M5_OBJS_HOT="$(find "$CAS_M5/obj" -maxdepth 1 -name 'cstub_*.o' | wc -l | tr -d 
   fail "Scenario M5 warm build bloated CAS/obj cstub_*.o count ($M5_OBJS_COLD -> $M5_OBJS_HOT)"
 echo "(M5) PION_RT_LIB in \$CAS/obj -> cold publish + 100% warm HIT + 0 obj/ bloat -> OK"
 
+}
+
+native_cache() {
 # ============================================================================
 # Scenario N1: `pionc build -o <out>` warm `nativebin:` CAS HIT (0 link calls),
 #              exec mode 0755, invalidation (src/hdr/rt_lib/cc --version), and
@@ -2273,5 +2278,7 @@ EOF
   [ "$("$TMP_DIR/r4_bin2")" = "77" ] || fail "Scenario R4 expected 77 after retargeting symlink"
 fi
 echo "(R) versioned OS/SDK headers omitted w/ sysdirs + full shadow + PION_CSTUB_HASH_SYS_HDRS=1 + CPATH + project-symlink -> OK"
+}
 
+e2e_pair pins_and_headers native_cache
 echo "PASS: cas_pin_and_cstub_deps"
