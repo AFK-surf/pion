@@ -28807,7 +28807,7 @@ fn drv_usig_peff_encode(
   lines : Array[String],
 ) -> String {
   let body = StringBuilder()
-  body.write_string("peff1\n")
+  body.write_string("peff2\n")
   body.write_string("fp ")
   body.write_string(compiler_fp)
   body.write_string("\n")
@@ -28856,7 +28856,7 @@ fn drv_usig_peff_decode(
   if n < 8 {
     return None
   }
-  if raw_lines[0] != "peff1" {
+  if raw_lines[0] != "peff2" {
     return None
   }
   if raw_lines[1] != "fp " + compiler_fp {
@@ -28902,9 +28902,6 @@ fn drv_usig_peff_decode(
   while i < 7 + count {
     let ln = raw_lines[i]
     if i >= 7 {
-      if !drv_starts_with(ln, "#feff ") {
-        return None
-      }
       out.push(ln)
     }
     body.write_string(ln)
@@ -31173,6 +31170,63 @@ fn drv_build_targets_with_pin(
       }
       need_full = n_peff_missing == n_units
     }
+    let mut pre_sel_opt : Option[PreparedPackage] = None
+    let mut pre_checked : Array[Bool] = []
+    // Fill unchecked sidecar gaps in memory. No unit facts or objects may
+    // be published before this combination of source bodies is accepted.
+    if !need_full && n_peff_missing > 0 {
+      let selective_parse_started = drv_diag_now(world, diag)
+      let peff_want : Array[Bool] = []
+      ui = 0
+      while ui < n_units {
+        peff_want.push((has_body_extern && const_units.length() > 0) || !has_peff[ui])
+        ui = ui + 1
+      }
+      let (peff_files, peff_check) = match drv_selective_parse_units(
+        world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, peff_want,
+      ) {
+        Err(diag_json) => return Err(diag_json)
+        Ok(r) => r
+      }
+      drv_diag_phase(world, diag, "parse", selective_parse_started)
+      let check_started = drv_diag_now(world, diag)
+      let pre_sel = match drv_tc_units(fn() {
+        cli_prepare_qbe_units_selective(
+          pkg_name,
+          peff_files,
+          peff_check,
+          sigs_hash,
+          const_units,
+          const_init_order,
+          unit_fn_effects,
+          typed_per_file,
+        )
+      }) {
+        Err(diag_json) => return Err(diag_json)
+        Ok(p) => p
+      }
+      drv_diag_phase(world, diag, "typecheck", check_started)
+      let fresh_per_file = collect_pkg_typed_feff_per_file(pre_sel.pkg, pre_sel.tc, peff_check, unit_fn_effects)
+      ui = 0
+      while ui < n_units {
+        if peff_check[ui] {
+          typed_per_file[ui] = fresh_per_file[ui]
+        }
+        ui = ui + 1
+      }
+      pre_sel_opt = Some(pre_sel)
+      pre_checked = peff_check
+    }
+    // A generic check record covers only the generic bodies. Thread
+    // boundaries reaching mutable globals also need the exact source set.
+    if !need_full && !has_body_extern && peff_needs_mg_tcset(typed_per_file) {
+      let key = drv_tcset_key(compiler_fp, pkg_name, paths, src_hashes, "imports:0")
+      if !drv_tcset_hit(world, cache_dir, pin, pkg_name, key) {
+        need_full = true
+        pre_sel_opt = None
+        pre_checked = []
+      }
+    }
     if need_full {
       let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
         Err(diag_json) => return Err(diag_json)
@@ -31201,6 +31255,10 @@ fn drv_build_targets_with_pin(
       has_body_extern = body_extern
       if check_key != "" {
         drv_tcset_record(world, cache_dir, pin, pkg_name, check_key, unit_new_keys, unit_new_sizes)
+      }
+      if !has_body_extern && peff_needs_mg_tcset(prep.unit_typed_feff_per_file) {
+        let key = drv_tcset_key(compiler_fp, pkg_name, paths, src_hashes, "imports:0")
+        drv_tcset_record(world, cache_dir, pin, pkg_name, key, unit_new_keys, unit_new_sizes)
       }
       prep_opt = Some(prep)
       // Full preparation bypasses selective publication on warm misses too.
@@ -31258,8 +31316,6 @@ fn drv_build_targets_with_pin(
     }
     let mut unit_typed_fn_effects : Map[String, SigFnEffect] = Map([])
     let mut typed_feff_hash = ""
-    let mut pre_sel_opt : Option[PreparedPackage] = None
-    let mut pre_checked : Array[Bool] = []
     match prep_opt {
       Some(prep) => {
         let (tm, th) = drv_write_usig_peffs(
@@ -31270,63 +31326,25 @@ fn drv_build_targets_with_pin(
         typed_feff_hash = th
       }
       None => {
-        if n_peff_missing > 0 {
-          // With a bodied C export and a non-thread-local global, cross-file
-          // taint checks need full sibling bodies on both selective paths.
-          let selective_parse_started = drv_diag_now(world, diag)
-          let peff_want : Array[Bool] = []
-          ui = 0
-          while ui < n_units {
-            peff_want.push((has_body_extern && const_units.length() > 0) || !has_peff[ui])
-            ui = ui + 1
-          }
-          let (peff_files, peff_check) = match drv_selective_parse_units(
-            world, cache_dir, fp_pre, paths, sources, src_hashes, parsed_dirty, generic_units, peff_want,
-          ) {
-            Err(diag_json) => return Err(diag_json)
-            Ok(r) => r
-          }
-          drv_diag_phase(world, diag, "parse", selective_parse_started)
-          let check_started = drv_diag_now(world, diag)
-          let pre_sel = match drv_tc_units(fn() {
-            cli_prepare_qbe_units_selective(
-              pkg_name,
-              peff_files,
-              peff_check,
-              sigs_hash,
-              const_units,
-              const_init_order,
-              unit_fn_effects,
+        match pre_sel_opt {
+          Some(pre_sel) => {
+            let (tm, th) = drv_write_usig_peffs(
+              world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
+              sigs_hash, typed_per_file, pre_checked, unit_new_keys, unit_new_sizes,
             )
-          }) {
-            Err(diag_json) => return Err(diag_json)
-            Ok(p) => p
+            unit_typed_fn_effects = tm
+            typed_feff_hash = th
+            pre_sel_opt = Some(PreparedPackage::{
+              ..pre_sel,
+              unit_typed_fn_effects: unit_typed_fn_effects,
+              unit_typed_feff_per_file: typed_per_file,
+            })
           }
-          drv_diag_phase(world, diag, "typecheck", check_started)
-          let fresh_per_file = collect_pkg_typed_feff_per_file(pre_sel.pkg, pre_sel.tc, peff_check, unit_fn_effects)
-          ui = 0
-          while ui < n_units {
-            if peff_check[ui] {
-              typed_per_file[ui] = fresh_per_file[ui]
-            }
-            ui = ui + 1
+          None => {
+            let (tm, th) = merge_typed_feff_per_file(typed_per_file)
+            unit_typed_fn_effects = tm
+            typed_feff_hash = th
           }
-          let (tm, th) = drv_write_usig_peffs(
-            world, cache_dir, pin, usig_bases_all, compiler_fp, pkg_name, paths, src_hashes,
-            sigs_hash, typed_per_file, peff_check, unit_new_keys, unit_new_sizes,
-          )
-          unit_typed_fn_effects = tm
-          typed_feff_hash = th
-          pre_sel_opt = Some(PreparedPackage::{
-            ..pre_sel,
-            unit_typed_fn_effects: unit_typed_fn_effects,
-            unit_typed_feff_per_file: typed_per_file,
-          })
-          pre_checked = peff_check
-        } else {
-          let (tm, th) = merge_typed_feff_per_file(typed_per_file)
-          unit_typed_fn_effects = tm
-          typed_feff_hash = th
         }
       }
     }
@@ -31763,6 +31781,7 @@ fn drv_build_targets_with_pin(
                   const_units,
                   const_init_order,
                   unit_fn_effects,
+                  typed_per_file,
                   unit_typed_fn_effects=unit_typed_fn_effects,
                 )
               }) {

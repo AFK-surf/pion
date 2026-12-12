@@ -217,20 +217,76 @@ pub fn collect_pkg_typed_feff_per_file(
     return out
   }
   let wanted = unit_typed_feff_wanted(pkg, tc, old_effects)
-  if wanted.length() == 0 {
-    return out
+  if wanted.length() > 0 {
+    let g = qbe_new_for_target_name(tc, false, false, false, "")
+    let lg = pir_lg_new(tc, false)
+    i = 0
+    while i < n {
+      if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
+        out[i] = collect_file_typed_feff_lines_ctx(g, lg, tc, pkg.files[i], wanted)
+      }
+      i = i + 1
+    }
   }
-  let g = qbe_new_for_target_name(tc, false, false, false, "")
-  let lg = pir_lg_new(tc, false)
+  // These local facts also matter in files without eligible PIR functions.
+  // B: a checked thread boundary. D: a declaration always in class 2.
+  let boundary = Array::make(n, false)
+  for key in tc.mg_boundary_decls.keys() {
+    boundary[mg_decl_file(key)] = true
+  }
   i = 0
   while i < n {
-    let want = include_file.length() == 0 || (i < include_file.length() && include_file[i])
-    if want {
-      out[i] = collect_file_typed_feff_lines_ctx(g, lg, tc, pkg.files[i], wanted)
+    if include_file.length() == 0 || (i < include_file.length() && include_file[i]) {
+      let mut declared = false
+      for decl in pkg.files[i].decls {
+        match decl {
+          DConst(cd) if mg_decl_class(tc, cd.name) == 2 => {
+            declared = true
+            break
+          }
+          _ => ()
+        }
+      }
+      if boundary[i] {
+        out[i].push(if declared { "#mg BD" } else { "#mg B" })
+      } else if declared {
+        out[i].push("#mg D")
+      }
+      match tc.mg_unit_hits.get(i) {
+        Some(names) => {
+          for name in names { out[i].push(MUT_GLOBAL_MARK + name) }
+        }
+        None => ()
+      }
     }
     i = i + 1
   }
   out
+}
+
+///|
+/// Read only the validated suffixes. A boundary and a mutable global can
+/// live in different units, including a writer outside the declaring file.
+pub fn peff_needs_mg_tcset(per_file : Array[Array[String]]) -> Bool {
+  let mut boundary = false
+  let mut mutable_global = false
+  for lines in per_file {
+    let mut n = lines.length()
+    while n > 0 && starts_with_str(lines[n - 1], MUT_GLOBAL_MARK) {
+      mutable_global = true
+      n = n - 1
+    }
+    if n > 0 {
+      match lines[n - 1] {
+        "#mg BD" => return true
+        "#mg B" => boundary = true
+        "#mg D" => mutable_global = true
+        _ => ()
+      }
+    }
+    if boundary && mutable_global { return true }
+  }
+  false
 }
 
 ///|
@@ -251,9 +307,13 @@ pub fn merge_typed_feff_per_file(
     let mut li = 0
     while li < lines.length() {
       let line = lines[li]
-      sb.write_string(line)
-      sb.write_string("\n")
-      all_lines.push(line)
+      // Diagnostic bits do not affect objects. Only effects feed the parser;
+      // private writes still bind the object key to their file distribution.
+      if !starts_with_str(line, "#mg ") {
+        sb.write_string(line)
+        sb.write_string("\n")
+        if starts_with_str(line, "#feff ") { all_lines.push(line) }
+      }
       li = li + 1
     }
     fi = fi + 1

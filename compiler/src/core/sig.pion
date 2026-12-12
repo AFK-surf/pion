@@ -733,30 +733,36 @@ pub fn serialize_pionsig(sig : PackageSig) -> String {
 }
 
 ///|
-fn mut_global_mark_lines(pkg : Package, tc_opt : Option[TypeChecker]) -> String {
-  let sb = StringBuilder()
-  match tc_opt {
+fn mut_global_mark_lines(
+  pkg : Package,
+  tc_opt : Option[TypeChecker],
+  syms~ : Option[XpkgPubSyms] = None,
+  keep_priv_consts~ : Option[Map[String, Bool]] = None,
+) -> String {
+  let keys = match tc_opt {
     Some(tc) if tc.mut_global_exports.length() > 0 => {
-      let mg_keys = tc.mut_global_exports.keys()
-      sig_sort_strs_fast(mg_keys)
-      let mut mgi = 0
-      while mgi < mg_keys.length() {
-        sb.write_string(MUT_GLOBAL_MARK)
-        sb.write_string(mg_keys[mgi])
-        sb.write_string("\n")
-        mgi = mgi + 1
-      }
+      let ks = tc.mut_global_exports.keys()
+      sig_sort_strs_fast(ks)
+      ks
     }
-    _ =>
-      if pkg.files.length() == 1 && pkg.files[0].stub_mut_globals.length() > 0 {
-        let mut mgi = 0
-        while mgi < pkg.files[0].stub_mut_globals.length() {
-          sb.write_string(MUT_GLOBAL_MARK)
-          sb.write_string(pkg.files[0].stub_mut_globals[mgi])
-          sb.write_string("\n")
-          mgi = mgi + 1
+    _ => if pkg.files.length() == 1 { pkg.files[0].stub_mut_globals } else { return "" }
+  }
+  let view = XpkgSymView::{ pkg_syms: syms, tc: tc_opt }
+  let sb = StringBuilder()
+  for key in keys {
+    // Private layout facts belong only to stubs retaining the binding.
+    if starts_with_str(key, "c:") {
+      let name = slice_str(key, 2, key.length())
+      if !xpkg_sym_is_pub_const(view, name) {
+        match keep_priv_consts {
+          Some(keep) if keep.contains(name) => ()
+          _ => continue
         }
       }
+    }
+    sb.write_string(MUT_GLOBAL_MARK)
+    sb.write_string(key)
+    sb.write_string("\n")
   }
   sb.to_string()
 }
@@ -11337,10 +11343,33 @@ fn feff_canonical_line(line : String) -> Option[(String, SigFnEffect)] {
 /// them is parsed by `parse_feff_lines`: every row is canonical (`feff_canonical_line`),
 /// keys are unique, callee keys are `stub_fn_key`-shaped and unique, and no row carries an `F`/`E`/`C` flag or a noescape mask (local rows only
 /// describe `A` and written fields). Any violation rejects the whole sidecar.
+/// One optional boundary/declaration row and a strictly increasing suffix
+/// of private global names are separate from
+/// function effects, including when a function has the same name.
 pub fn feff_peff_rows_ok(lines : Array[String]) -> Bool {
   let keys : Map[String, Bool] = Map([])
+  let mut saw_mg = false
+  let mut last_global = ""
   let mut i = 0
   while i < lines.length() {
+    if starts_with_str(lines[i], MUT_GLOBAL_MARK) {
+      let name = slice_str(lines[i], MUT_GLOBAL_MARK.length(), lines[i].length())
+      if !feff_ident_ok(name) || !(last_global < name) {
+        return false
+      }
+      last_global = name
+      i = i + 1
+      continue
+    }
+    if lines[i] == "#mg B" || lines[i] == "#mg D" || lines[i] == "#mg BD" {
+      if saw_mg || last_global != "" { return false }
+      saw_mg = true
+      i = i + 1
+      continue
+    }
+    if saw_mg || last_global != "" || !starts_with_str(lines[i], "#feff ") {
+      return false
+    }
     match feff_canonical_line(lines[i]) {
       None => return false
       Some((key, eff)) => {
@@ -14742,7 +14771,7 @@ fn emit_pion_stub_checked_impl(
     }
     fki = fki + 1
   }
-  let mg_marks = mut_global_mark_lines(pkg, tc_opt)
+  let mg_marks = mut_global_mark_lines(pkg, tc_opt, syms=Some(syms), keep_priv_consts=Some(keep_priv_consts))
   if mg_marks.length() > 0 {
     sb.write_string(mg_marks)
   }

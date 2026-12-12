@@ -9,7 +9,8 @@
 #         owner after `pion_enter_mt()` pass; a host thread after
 #         `pion_enter_mt()` reading it through a scalar export (no RC), a
 #         `c_fn_ptr` callback or an export that retains its `String` child
-#         aborts with "wrong thread for global".
+#         aborts with "wrong thread for global". A private Array[Int] gets
+#         separate owner and foreign reads through an array-only export.
 #   [2/2] borrowed `String` parameters of bodied C exports, owner-checked by
 #         `pion_rc_param_owner`: same thread, sequential handoff and a frozen
 #         handle pass without RC, Int/Ptr/Double are not checked, and a host
@@ -51,7 +52,8 @@ win_host owned_host "$TMP_DIR/owned.o"
 HO_OUT="$(mgo_out "$TMP_DIR/owned_host.exe" handoff)"
 [ "$HO_OUT" = "$MGO_HO_EXPECTED" ] || { echo "FAIL: handoff '$HO_OUT'" >&2; exit 1; }
 echo "  native (handoff+owner): $HO_OUT"
-for MODE in scalar cb touch; do
+mgo_expect_table_owners native "$TMP_DIR/owned_host.exe"
+for MODE in scalar cb touch array_foreign static_foreign; do
   mgo_expect_mg_owner native "$TMP_DIR/owned_host.exe" "$MODE"
 done
 

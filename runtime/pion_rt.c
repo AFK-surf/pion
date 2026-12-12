@@ -2011,9 +2011,9 @@ PION_MINSIZE void pion_rc_immortalize(void *obj) {
 }
 
 /* Native class-2 mutable `!Send` top-level global read guard: `slot[1]` is 1
- * iff the global was published while single-threaded (owned by tid 1).
+ * for static tables and roots published in ST (owned by tid 1).
  * Sequential ST handoffs (`g_pion_mt == 0`), MT owner (`tid == 1`), and
- * MT-initialized or static-table slots (`slot[1] == 0`) load `slot[0]`;
+ * dynamically MT-initialized slots (`slot[1] == 0`) load `slot[0]`;
  * foreign threads in MT mode abort before reading `slot[0]` or any header. */
 PION_HOT uint64_t pion_rc_mg_load(const uint64_t *slot) {
     if (__builtin_expect(

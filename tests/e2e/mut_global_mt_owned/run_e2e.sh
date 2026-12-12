@@ -5,9 +5,9 @@
 #      initialized: Array / Map / `mut`-field struct / `pub` Array globals are
 #      published through `$__pion_mg_imm` (no immortalization while
 #      single-threaded), while `Send`, closure and private `Send`-element
-#      Array globals (read-only lookup tables, or mutated ones whose class
-#      depends on other files) are still immortalized; workers read the frozen
-#      ones concurrently, take `Send` children of mutable globals by capture
+#      Array lookup tables proven read-only are still immortalized.
+#      Workers read the frozen tables concurrently, take `Send` children of
+#      mutable globals by capture
 #      and over a `Channel`, and the main thread later drops them.
 #      dev == release == Wasm32 output, release SSA shape, Wasm32 SSA without
 #      the helper, exact `--profile=rc` atomic counts (the 40 frames after MT
@@ -31,6 +31,9 @@
 #      abort with "wrong thread for global" before
 #      reading its content (native, ASan, TSan), never count the child in
 #      `shared_rc` and free it under its owner (the double free a host app hit).
+#      A separate scalar export only touches a private Array[Int]: its owner
+#      writes and reads after entering MT, and a foreign read must abort.
+#      A public scalar FixedArray is already owned even before the first FFI call.
 #   5. A cross-unit `#any_thread` export called legally by 8 host threads.
 #   6. Borrowed managed-object parameters of bodied C exports (SPEC.md §4.2)
 #      are owner-checked on entry by `pion_rc_param_owner` before the body
@@ -75,13 +78,13 @@ root_call() {
     $1 == "storel" && $3 == slot { print prev; exit }
     { prev = $0 }' "$TMP_DIR/rel.ssa"
 }
-for C in NODES REG UI PUB_LOG HOLD; do
+for C in NODES REG UI PUB_LOG HOLD NAMES; do
   case "$(root_call "$C")" in
     *'call $__pion_mg_imm(l '*) ;;
     *) echo "FAIL: mutable global $C must be published via \$__pion_mg_imm: '$(root_call "$C")'" >&2; exit 1 ;;
   esac
 done
-for C in NAMES LUT SHARED TOTAL; do
+for C in LUT SHARED TOTAL; do
   case "$(root_call "$C")" in
     *'call $pion_rc_immortalize(l '*) ;;
     *) echo "FAIL: $C must stay immortalized: '$(root_call "$C")'" >&2; exit 1 ;;
@@ -101,7 +104,7 @@ if grep -q '__pion_mg_imm\|pion_rc_mg_load' "$TMP_DIR/w.ssa"; then
   echo "FAIL: Wasm32 (one thread) must not emit \$__pion_mg_imm or pion_rc_mg_load" >&2
   exit 1
 fi
-echo "  release SSA: 5 mutable globals via \$__pion_mg_imm, 4 roots immortalized; Wasm32 without helper"
+echo "  release SSA: 6 mutable globals via \$__pion_mg_imm, 3 roots immortalized; Wasm32 without helper"
 
 env -u PION_RT_LIB PION_CACHE_DIR="$CAS_DIR" "$PIONC" run --profile=rc --profile-out "$TMP_DIR/rc.json" "$SRC" >/dev/null
 RC_LINE="$(python3 -c '
@@ -333,10 +336,14 @@ echo "=== [4/6] host thread touching a single-threaded mutable global after pion
 mgo_write_owned "$TMP_DIR"
 PION_CACHE_DIR="$CAS_DIR/owned" "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/owned.o" \
   --emit-ssa "$TMP_DIR/owned.ssa" "$TMP_DIR/owned.pion"
-[ "$(grep -c 'call \$__pion_mg_imm(l ' "$TMP_DIR/owned.ssa")" = 1 ] ||
-  { echo "FAIL: STATE must be published via \$__pion_mg_imm" >&2; exit 1; }
-grep -q 'data \$pion_const_STATE = align 8 { z 16 }' "$TMP_DIR/owned.ssa" ||
-  { echo "FAIL: STATE must have a 16-byte guarded slot" >&2; exit 1; }
+for C in STATE COUNTS; do
+  grep -q 'call \$__pion_mg_imm(l .*l \$pion_const_'"$C"')' "$TMP_DIR/owned.ssa" ||
+    { echo "FAIL: $C must be published via \$__pion_mg_imm" >&2; exit 1; }
+  grep -Fq "call \$pion_rc_mg_load(l \$pion_const_$C)" "$TMP_DIR/owned.ssa" ||
+    { echo "FAIL: $C must use guarded reads" >&2; exit 1; }
+  grep -Fq "data \$pion_const_$C = align 8 { z 16 }" "$TMP_DIR/owned.ssa" ||
+    { echo "FAIL: $C must have a 16-byte guarded slot" >&2; exit 1; }
+done
 # SSA order proof: no raw loadl of $pion_const_STATE, and every matched function
 # that loads STATE via pion_rc_mg_load derives a subsequent field load from the
 # guarded pointer (reset per function).
@@ -372,7 +379,8 @@ END { exit !(checked >= 1 && !bad) }
 HO_OUT="$("$TMP_DIR/owned_host" handoff)"
 [ "$HO_OUT" = "$MGO_HO_EXPECTED" ] || { echo "FAIL: handoff '$HO_OUT'" >&2; exit 1; }
 echo "  native (handoff+owner): $HO_OUT"
-for MODE in scalar cb touch; do
+mgo_expect_table_owners native "$TMP_DIR/owned_host"
+for MODE in scalar cb touch array_foreign static_foreign; do
   mgo_expect_mg_owner native "$TMP_DIR/owned_host" "$MODE"
 done
 for KIND in address thread; do
@@ -384,7 +392,9 @@ for KIND in address thread; do
     { echo "FAIL: -fsanitize=$KIND handoff failed" >&2; exit 1; }
   [ "$SAN_HO" = "$HO_OUT" ] || { echo "FAIL: -fsanitize=$KIND handoff '$SAN_HO'" >&2; exit 1; }
   echo "  -fsanitize=$KIND (handoff+owner): OK"
-  for MODE in scalar cb touch; do
+  mgo_expect_table_owners "-fsanitize=$KIND" "$TMP_DIR/owned_$KIND" \
+    ASAN_OPTIONS=halt_on_error=1:detect_leaks=$LSAN TSAN_OPTIONS=halt_on_error=1
+  for MODE in scalar cb touch array_foreign static_foreign; do
     mgo_expect_mg_owner "-fsanitize=$KIND" "$TMP_DIR/owned_$KIND" "$MODE" \
       ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 TSAN_OPTIONS=halt_on_error=1
   done

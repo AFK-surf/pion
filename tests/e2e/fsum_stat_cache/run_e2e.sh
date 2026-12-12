@@ -9,7 +9,8 @@
 #          size, mtime_ns, ctime_ns) is unchanged (`hstat/<paths>.tsv`);
 #   osha   a CAS object's sha256 for the link-level early cutoff key is
 #          recorded beside it (`obj/<key>.osha`, same fingerprint rule).
-#   tcset  a package with a bodied `extern "C" fn` reuses every unit only for
+#   tcset  a package with a bodied C export, or with both a mutable global
+#          and a checked thread boundary, reuses every unit only for
 #          an input set recorded as type-checked as a whole (`fsum:` domain,
 #          `drv_tcset_key`), else it type-checks the package first.
 # Incremental and cold builds must have the same linked image (see lib.sh).
@@ -680,7 +681,7 @@ PY
   fi
 done
 echo "  #thread_local cold=0 .fsum -> sibling TL read edit MISS + PION_SIG_VERIFY_DEMAND=1 OK"
-echo "=== fsum/hstat/osha [12/14]: C-export packages reuse every unit only for a type-checked input set (tcset) ==="
+echo "=== fsum/hstat/osha [12/14]: type-checked input sets for C exports and thread boundaries ==="
 # Legal body-only versions keep the package signature, so units built in
 # different builds can all hit for a combination never checked as a whole.
 # The `fsum:` tcset record (compiler + pkg + ordered path/source hashes) must
@@ -838,6 +839,90 @@ PION
   b12 "revert to X2Y2"; ok12 "r=8,1"; hits12 3; want12 HIT; no12 RECORD
   echo "  $MODE: cold RECORD -> no-op HIT -> partial/recombined all-hit MISS+full check+RECORD -> HIT; damaged/lost -> re-check; spawn->wrapper->export E_NOT_SEND warm == cold (OK)"
 done
+
+# No C export or generic body. Keep syntactic effects stable: the writer
+# changes a global index read to a store and the reader switches tables.
+# Only one combination of the three units crosses a boundary with a mutable table.
+reader12() {
+  printf 'let TABLE : Array[Int] = [1]\nlet OTHER : Array[Int] = [17]\nfn read_table() -> Int { %s }\n' "$1" > "$F12/e.pion"
+}
+writer12() {
+  printf 'fn update_table() -> Unit { %s }\n' "$1" > "$F12/h.pion"
+}
+caller12() {
+  if [ "$MODE" = spawn ]; then
+    boundary="scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = $1() }) })"
+  else
+    boundary="let _ = Mutex::new(fn() -> Unit { let _ = $1() })"
+  fi
+  cat > "$F12/m.pion" <<PION
+fn idle() -> Int { 0 }
+pub fn main(w : World) -> Unit {
+  update_table()
+  $boundary
+  io_println(w, read_table().to_string())
+}
+PION
+}
+artifacts12() {
+  { tcset_files; find "$CAS12/obj" -type f \( -name '*.objs' -o -name '*.o' \); find "$CAS12/usig" -name '*.peff'; } | sort
+}
+reject12() {
+  artifacts12 > "$TMP_DIR/before12"
+  if env PION_CACHE_DIR="$TMP_DIR/cold_${MODE}_$1" "$PIONC" build -o "$TMP_DIR/cold_${MODE}_$1.bin" \
+    "$F12/e.pion" "$F12/h.pion" "$F12/m.pion" > "$TMP_DIR/chk12" 2>&1; then
+    fail "$MODE $1: cold build accepted mutable table"
+  fi
+  for R in 1 2; do
+    b12 "$MODE $1 #$R"
+    [ "$RC12" -ne 0 ] && [ ! -f "$BIN12" ] || fail "$lbl: warm build accepted mutable table"
+    want12 MISS; no12 RECORD
+    compare_diags "$TMP_DIR/err12" "$TMP_DIR/chk12" E_NOT_SEND || fail "$lbl: diagnostics differ"
+    artifacts12 > "$TMP_DIR/after12"
+    cmp "$TMP_DIR/before12" "$TMP_DIR/after12" || fail "$lbl: published a check record or object"
+    if [ "$1" = writer ]; then unpublished_unit "$CAS12" "$F12/h.pion"; else clean_usigs "$TMP_DIR/err12"; fi
+  done
+}
+for MODE in spawn mutex; do
+  F12="$TMP_DIR/tcset_$MODE"
+  CAS12="$TMP_DIR/cas12_$MODE"
+  mkdir -p "$F12"
+  reader12 'TABLE[0]'; writer12 'let _ = TABLE[0]'; caller12 read_table
+  b12 "$MODE read-only"; ok12 1; want12 none
+  b12 "$MODE warm" PION_SIG_VERIFY_DEMAND=1; ok12 1; want12 none; hits12 3
+  writer12 'TABLE[0] = 2'
+  reject12 writer
+  reader12 'OTHER[0]'
+  b12 "$MODE independent reader"; ok12 17; want12 MISS; want12 RECORD
+  reader12 'TABLE[0]'; caller12 idle
+  b12 "$MODE idle"; ok12 2; want12 MISS; want12 RECORD
+  caller12 read_table
+  reject12 recombined
+  caller12 idle
+  b12 "$MODE revert"; ok12 2; want12 HIT; no12 RECORD; hits12 3
+  echo "  $MODE: writer edit and recombined clean units E_NOT_SEND twice == cold, no new record, sidecar or object, revert 3/3 (OK)"
+done
+
+# A class-2 declaration needs no private writer. Its whole-source record
+# must coexist with the generic record, including on the cold build.
+MODE=generic_boundary
+F12="$TMP_DIR/tcset_$MODE"
+CAS12="$TMP_DIR/cas12_$MODE"
+mkdir -p "$F12"
+printf 'pub let PUBLIC_TABLE : Array[Int] = [1]\n' > "$F12/e.pion"
+printf 'fn gid[T](x : T) -> T { x }\n' > "$F12/h.pion"
+cat > "$F12/m.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let _ = Mutex::new(1)
+  io_println(w, gid(4).to_string())
+}
+PION
+b12 "generic and boundary cold"; ok12 4; want12 RECORD
+[ "$(tcset_files | wc -l | tr -d ' ')" = 2 ] || fail "expected generic and full records"
+b12 "generic and boundary warm"; ok12 4; no12 RECORD; hits12 3
+[ "$(grep -c '^\[cas\] tcset=[^ ]* HIT ' "$TMP_DIR/err12")" = 2 ] || fail "expected both record hits"
+echo "  class-2 declaration and Mutex.new: generic and full records both hit (OK)"
+
 echo "=== fsum/hstat/osha [13/14]: generic packages reuse cached units only for a checked generic input set ==="
 # No C export: units with generic bodies (`#generic-body`) form the set, under
 # the whole package signature hash. Only ordinary finite generic code here.
@@ -1162,7 +1247,7 @@ env PION_CACHE_DIR="$TMP_DIR/cas14_cold2" "$PIONC" build --release -o "$TMP_DIR/
 same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_cold2/app.bin" || fail "peff leaf-body edit warm != cold"
 # Damaged .peff sidecars (foreign header, zero checksum) are never trusted: rebuild matches cold.
 for pf in "$CAS14"/usig/*.peff; do
-  printf 'peff1\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
+  printf 'peff2\nfp bad\npkg bad\nfile 0:bad\nsrc bad\nenv bad\nn 1\n#feff mid_step||||\nsha %s\n' "$(printf '0%.0s' $(seq 64))" > "$pf"
 done
 env PION_CACHE_DIR="$CAS14" "$PIONC" build --release -o "$TMP_DIR/out14_3/app.bin" \
   "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" || fail "peff tampered recovery failed"
@@ -1229,4 +1314,60 @@ mixed_check effect_back 36
 mixed_generic 1
 mixed_check generic_back 35
 echo "  generic body and transitive effect edits and reverts cold==warm (OK)"
+
+# Each writer contributes its own global mark, even if another unit has
+# already written the same table. Keep the array effect in both body variants.
+MG="$TMP_DIR/owned"
+mkdir -p "$MG"
+cat > "$MG/a.pion" <<'PION'
+let TABLE : FixedArray[Int] = [1]
+pub fn main(w : World) -> Unit {
+  let tmp : FixedArray[Int] = [0]
+  left(tmp)
+  right(tmp)
+  io_println(w, TABLE[0].to_string())
+}
+PION
+mg_writer() {
+  printf 'pub fn %s(tmp : FixedArray[Int]) -> Unit { %s[0] = %s }\n' "$1" "$2" "$3" > "$MG/$1.pion"
+}
+mg_check() {
+  for cache in warm "cold_$1"; do
+    dst="$MG/$cache"
+    mkdir -p "$dst"
+    env PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$dst/cas" "$PIONC" build --release -o "$dst/app.bin" \
+      "$MG/a.pion" "$MG/left.pion" "$MG/right.pion" || fail "global $1 $cache build"
+    [ "$("$dst/app.bin")" = "$2" ] || fail "global $1 $cache output"
+  done
+  same_linked_image "$MG/warm/app.bin" "$dst/app.bin" || fail "global $1 warm != cold"
+  for f in "$dst/cas"/usig/*.peff "$dst/cas"/ssa/*.ssa; do
+    cmp "$f" "$MG/warm/cas/${f#"$dst/cas/"}" || fail "global $1 warm != cold for $f"
+  done
+  count=$(grep -hFx '// @pion-mut-global TABLE' "$dst"/cas/usig/*.peff | wc -l | tr -d ' ')
+  [ "$count" = "$3" ] || fail "global $1: found $count writers, want $3"
+  if [ "$3" = 0 ]; then
+    grep -Fq 'data $pion_const_TABLE = align 8 { l $__pion_imm_' "$dst"/cas/ssa/*.ssa || fail "global $1 static table"
+  else
+    grep -Fq 'data $pion_const_TABLE = align 8 { z 16 }' "$dst"/cas/ssa/*.ssa || fail "global $1 owned slot"
+    grep -Fq 'call $pion_rc_mg_load(l $pion_const_TABLE)' "$dst"/cas/ssa/*.ssa || fail "global $1 owned read"
+  fi
+  echo "  global $1: $count writers, warm == cold (sidecars, SSA, linked image)"
+}
+mg_writer left TABLE 2
+mg_writer right TABLE 3
+mg_check both 3 2
+mg_writer left tmp 2
+mg_check right 3 1
+# Repair a single damaged writer, then a missing reader, from the same inputs.
+writer=$(grep -lFx '// @pion-mut-global TABLE' "$MG"/cold_right/cas/usig/*.peff)
+printf 'peff1\n' > "$MG/warm/cas/usig/${writer##*/}"
+mg_check repaired 3 1
+rm "$MG/warm/cas/usig/"*_"$(sha256_of "$MG/a.pion")".peff
+mg_check missing 3 1
+mg_writer right tmp 3
+mg_check neither 1 0
+mg_writer left TABLE 2
+mg_check left 2 1
+mg_writer right TABLE 3
+mg_check restored 3 2
 echo "[PASS] fsum_stat_cache"

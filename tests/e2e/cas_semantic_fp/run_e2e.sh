@@ -190,7 +190,7 @@ echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, 
 ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
 CLI_RT="$(dirname -- "$RT")/libpionrt_cli.a"
 if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/dev/null 2>&1; then
-  mkdir -p "$T/ccl"
+  mkdir -p "$T/ccl" "$TMP_DIR/out_self"
   printf '#!/bin/sh\nexec %s -Wl,--build-id=md5 "$@"\n' "$(command -v cc)" > "$T/ccl/cc"
   chmod +x "$T/ccl/cc"
   # Two links of the same objects (the second build only relinks): `cc`, then `cc -Wl,--build-id=md5`.
@@ -198,9 +198,12 @@ if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/de
     cd "$ROOT_DIR"
     PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
       "$PIONC" build -o "$T/pionc_k" compiler/src/core compiler/src/cli
-    CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
-      "$PIONC" build -o "$T/pionc_l" compiler/src/core compiler/src/cli
-  ) > "$TMP_DIR/self.log" 2>&1 || fail "relink pionc: $(tail -n 20 "$TMP_DIR/self.log")"
+    PION_CAS_TRACE=1 CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
+      "$PIONC" build -o "$T/pionc_l" compiler/src/core compiler/src/cli 2> "$TMP_DIR/out_self/trace"
+  ) > "$TMP_DIR/self.log" 2>&1 || fail "relink pionc: $(tail -n 20 "$TMP_DIR/self.log" "$TMP_DIR/out_self/trace" 2>/dev/null)"
+  # A cold compiler build must seed the package summary for the first unchanged rebuild.
+  need self '^\[cas\] fsum=core HIT '
+  never self '^\[cas\] fsum=.* MISS '
   ! cmp -s "$T/pionc_k" "$T/pionc_l" || fail "the relinked pionc has the same bytes"
   PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_k" doctor --json > "$T/doctor_k.json"
   PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_l" doctor --json > "$T/doctor_l.json"

@@ -70,9 +70,8 @@ static void mgo_host_init(void) {
 EOF
 }
 
-# mgo_write_owned <dir>: owned.pion (a single-threaded `mut`-field struct
-# global read by scalar, callback and object-touching exports) and its host
-# owned_host.c (modes: handoff, scalar, cb, touch).
+# mgo_write_owned <dir>: a struct with a mutable field, a private array and
+# a public static table. The two tables have separate owner/foreign modes.
 mgo_write_owned() {
   mgo_write_thread_h "$1"
   cat > "$1/owned.pion" <<'PION'
@@ -82,6 +81,19 @@ struct State {
 }
 
 let STATE : State = State::{ hits: 0, name: "state_" + (7).to_string() }
+
+pub let TABLE : FixedArray[Int] = [17, 23]
+
+pub extern "C" fn ffi_static() -> Int = "pion_mgo_static" {
+  TABLE[1]
+}
+
+let COUNTS : Array[Int] = [0]
+
+pub extern "C" fn ffi_array(delta : Int) -> Int = "pion_mgo_array" {
+  if delta != 0 { COUNTS[0] = COUNTS[0] + delta }
+  COUNTS[0]
+}
 
 fn private_read_hits() -> Int {
   STATE.hits
@@ -116,6 +128,8 @@ PION
 #include "pion_rt.h"
 #include "mgo_thread.h"
 
+extern int32_t pion_mgo_static(void);
+extern int32_t pion_mgo_array(int32_t delta);
 extern int32_t pion_mgo_state_len(void);
 extern int32_t pion_mgo_state_hits(void);
 extern int32_t pion_mgo_state_touch(void);
@@ -130,6 +144,16 @@ static void st_handoff_thread(void *p) {
     int32_t h = pion_mgo_state_hits();
     int32_t l = pion_mgo_state_len();
     g_res = h + l;
+}
+
+static void host_static_thread(void *p) {
+    (void)p;
+    g_res = pion_mgo_static();
+}
+
+static void host_array_thread(void *p) {
+    (void)p;
+    g_res = pion_mgo_array(0);
 }
 
 static void host_scalar_thread(void *p) {
@@ -150,6 +174,30 @@ static void host_touch_thread(void *p) {
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "touch";
     mgo_host_init();
+    /* Each table mode touches only its own scalar export. */
+    if (strcmp(mode, "static_owner") == 0 || strcmp(mode, "static_foreign") == 0) {
+        pion_enter_mt();
+        if (strcmp(mode, "static_owner") == 0) {
+            if (pion_mgo_static() != 23) return 2;
+            puts("static_owner_ok");
+            return 0;
+        }
+        if (mgo_run_thread(host_static_thread, NULL) != 0) return 1;
+        printf("SURVIVED mode=%s res=%d\n", mode, g_res);
+        return 0;
+    }
+    if (strcmp(mode, "array_owner") == 0 || strcmp(mode, "array_foreign") == 0) {
+        if (pion_mgo_array(1) != 1) return 1;
+        pion_enter_mt();
+        if (strcmp(mode, "array_owner") == 0) {
+            if (pion_mgo_array(2) != 3 || pion_mgo_array(0) != 3) return 2;
+            puts("array_owner_ok");
+            return 0;
+        }
+        if (mgo_run_thread(host_array_thread, NULL) != 0) return 1;
+        printf("SURVIVED mode=%s res=%d\n", mode, g_res);
+        return 0;
+    }
     /* Single-threaded warm-up: STATE belongs to tid 1. */
     if (pion_mgo_state_len() != 7 || pion_mgo_state_hits() != 1) return 1;
     if (strcmp(mode, "handoff") == 0) {
@@ -279,6 +327,18 @@ mgo_expect_abort() {
     return 1
   fi
   echo "  $_ea_label ($_ea_mode): aborted (exit $_ea_rc): $(grep -m1 "$_ea_msg" "$_ea_pre.err" | tr -d '\r')"
+}
+
+# mgo_expect_table_owners <label> <binary> [env...]
+mgo_expect_table_owners() {
+  _ao_label="$1"
+  _ao_bin="$2"
+  shift 2
+  for _ao_mode in array_owner static_owner; do
+    _ao_out="$(mgo_out env "$@" "$_ao_bin" "$_ao_mode")"
+    [ "$_ao_out" = "${_ao_mode}_ok" ] || { echo "FAIL: $_ao_label $_ao_mode '$_ao_out'" >&2; exit 1; }
+    echo "  $_ao_label ($_ao_mode): $_ao_out"
+  done
 }
 
 # mgo_expect_mg_owner <label> <binary> <mode> [env...]: early mutable-global
