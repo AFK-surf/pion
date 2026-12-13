@@ -35008,8 +35008,9 @@ fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Re
 ///|
 /// `pion_cli_exec_env` (stdin on the null device, NUL-separated environment
 /// edits `env`) with capture `mode` 0 (inherit stdout and stderr), 1 (capture
-/// stdout) or 2 (capture stdout and stderr together): the exit code and the
-/// captured text.
+/// stdout), 2 (capture stdout and stderr together, 8 KiB cap) or 3 (capture
+/// stdout unbounded and redirect stderr to the null device): the exit code and
+/// the captured text.
 fn drv_exec_env(argv : Array[String], env : String, mode : Int) -> (Int, String) {
   let ab = drv_nul_blob(argv)
   let ap = str_data_ptr(ab)
@@ -35040,17 +35041,50 @@ fn drv_exec_env(argv : Array[String], env : String, mode : Int) -> (Int, String)
 }
 
 ///|
-fn drv_exec_test_child(world : World, bin : String, idx : String, as_json : Bool, env : String) -> Int {
-  let _ = world
-  let (code, res) = drv_test_exec([bin, idx], env, as_json)
-  if as_json {
-    match res {
-      Ok(_) => 0
-      Err(_) => 1
-    }
-  } else {
-    code
+/// Trims capture-mode-2 overflow (`> 8192` bytes, where byte 8193 is the
+/// truncation sentinel from `pion_cli_exec_env`) at a UTF-8 boundary and
+/// appends a truncation marker.
+fn drv_test_captured_output(out : String) -> String {
+  if out.length() <= 8192 {
+    return out
   }
+  let mut cut = 8192
+  while cut > 0 && str_code_at(out, cut) >= 128 && str_code_at(out, cut) < 192 {
+    cut = cut - 1
+  }
+  let prefix = slice_str(out, 0, cut)
+  if cut > 0 && str_code_at(out, cut - 1) == 10 {
+    prefix + "... [output truncated]\n"
+  } else {
+    prefix + "\n... [output truncated]\n"
+  }
+}
+
+///|
+/// Returns the substring of `s` immediately after the `n`-th ASCII tab (`\t`),
+/// preserving any embedded tabs or newlines verbatim.
+fn drv_nth_tab_tail(s : String, n : Int) -> String {
+  let len = s.length()
+  let mut i = 0
+  let mut seen = 0
+  while i < len {
+    if str_code_at(s, i) == 9 {
+      seen = seen + 1
+      if seen == n {
+        return slice_str(s, i + 1, len)
+      }
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+fn drv_exec_test_child(world : World, bin : String, idx : String, as_json : Bool, env : String) -> (Int, String) {
+  let _ = world
+  let _ = as_json
+  let (code, text) = drv_exec_env([bin, idx], env, 2)
+  (if code == 0 { 0 } else { 1 }, text)
 }
 
 ///|
@@ -35116,9 +35150,10 @@ fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
 /// - `3 + 2 * m` (`0 <= m < K`): tests `0..m-1` passed, test `m` exited `0`
 ///   early (e.g. `_Exit(0)` / `exit(0)`) without returning, and `m+1..K-1`
 ///   did not execute yet.
-/// - `1`: anomalous failure (spawn/pipe failure `exit 127:` / `exit -1:` with
-///   empty output, teardown crash after test `K-1`, or unexpected token count)
-///   — fall back to isolating all `K` tests with no false contamination warning.
+/// - `1`: anomalous failure (spawn/pipe failure with exit code `127` / `-1`
+///   and empty output, teardown crash after test `K-1`, or unexpected token
+///   count) — fall back to isolating all `K` tests with no false contamination
+///   warning.
 fn drv_exec_test_batch(
   world : World,
   bin : String,
@@ -35136,43 +35171,34 @@ fn drv_exec_test_batch(
     argv.push(parts[pi])
     pi = pi + 1
   }
-  match drv_test_exec(argv, env, true).1 {
-    Ok(out) => {
-      let p = drv_parse_batch_tokens(out, tok)
-      if p.count == expected + 1 && p.ended_with_tok {
-        if !as_json && p.clean_prefix.length() > 0 {
-          io_print(world, p.clean_prefix)
-        }
-        0
-      } else if p.count >= 0 && p.count < expected {
-        if !as_json && p.clean_prefix.length() > 0 {
-          io_print(world, p.clean_prefix)
-        }
-        3 + 2 * p.count
-      } else {
-        1
+  let (code, out) = drv_exec_env(argv, env, 3)
+  if code == 0 {
+    let p = drv_parse_batch_tokens(out, tok)
+    if p.count == expected + 1 && p.ended_with_tok {
+      if !as_json && p.clean_prefix.length() > 0 {
+        io_print(world, p.clean_prefix)
       }
+      0
+    } else if p.count >= 0 && p.count < expected {
+      if !as_json && p.clean_prefix.length() > 0 {
+        io_print(world, p.clean_prefix)
+      }
+      3 + 2 * p.count
+    } else {
+      1
     }
-    Err(err_msg) => {
-      let sep = drv_find_substr(err_msg, ": ", 0)
-      if sep < 0 {
-        return 1
+  } else {
+    if out.length() == 0 && (code == 127 || code == -1) {
+      return 1
+    }
+    let p = drv_parse_batch_tokens(out, tok)
+    if p.count >= 0 && p.count < expected {
+      if !as_json && p.clean_prefix.length() > 0 {
+        io_print(world, p.clean_prefix)
       }
-      let code_str = slice_str(err_msg, 0, sep)
-      let raw_out = slice_str(err_msg, sep + 2, err_msg.length())
-      if raw_out.length() == 0 &&
-        (code_str == "exit 127" || code_str == "exit -1") {
-        return 1
-      }
-      let p = drv_parse_batch_tokens(raw_out, tok)
-      if p.count >= 0 && p.count < expected {
-        if !as_json && p.clean_prefix.length() > 0 {
-          io_print(world, p.clean_prefix)
-        }
-        2 + 2 * p.count
-      } else {
-        1
-      }
+      2 + 2 * p.count
+    } else {
+      1
     }
   }
 }
@@ -35192,9 +35218,9 @@ fn drv_exec_test_unit(
   is_batch : Bool,
   as_json : Bool,
   env : String,
-) -> Int {
+) -> (Int, String) {
   if is_batch {
-    drv_exec_test_batch(world, bin, args_usep, as_json, env)
+    (drv_exec_test_batch(world, bin, args_usep, as_json, env), "")
   } else {
     drv_exec_test_child(world, bin, args_usep, as_json, env)
   }
@@ -35902,6 +35928,7 @@ fn drv_exec_test_jobs(
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
+  out_outputs : Array[String],
   out_bins : Array[DrvTestBuiltBin],
   out_keep_keys : Array[String],
   out_ephemeral_bins : Array[String],
@@ -36076,6 +36103,7 @@ fn drv_exec_test_jobs(
   let batch_crashed_prior : Array[Int] = []
   let batch_fail_kind : Array[Int] = []
   let fb_ms : Array[Int64] = []
+  let child_outputs : Array[String] = []
   let mut cont_batches : Array[DrvContBatch] = []
   let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
     Some(m) => m
@@ -36097,6 +36125,7 @@ fn drv_exec_test_jobs(
       batch_crashed_prior.push(-1)
       batch_fail_kind.push(0)
       fb_ms.push(0L)
+      child_outputs.push("")
       ri = ri + 1
     }
     gi_base = gi_base + job.run_idx.length()
@@ -37150,8 +37179,8 @@ fn drv_exec_test_jobs(
                   }
                 }
                 if f[6] != "-" && (!as_json || abort_runs.load() == 0) {
-                  let rc = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]))
-                  let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string())
+                  let (rc, out) = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]))
+                  let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string() + "\t" + out)
                 }
               }
             }
@@ -37165,9 +37194,9 @@ fn drv_exec_test_jobs(
                   }
                   let uf = drv_split_char(uitem, 9)
                   if uf.length() >= 5 {
-                    let rc = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]))
+                    let (rc, out) = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]))
                     let _ = run_res_ch.send(
-                      uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string(),
+                      uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string() + "\t" + out,
                     )
                   }
                 }
@@ -37196,13 +37225,17 @@ fn drv_exec_test_jobs(
             let raw_rc = drv_msg_idx(rf[3] + "\t")
             let rc = if raw_rc >= 0 { raw_rc } else { 1 }
             if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+              let ugis = all_units[ji][ui].gis
+              if !is_b && ugis.length() == 1 {
+                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 4)
+              }
               drv_record_test_unit_rc(
                 rcs,
                 batch_crashed_prior,
                 batch_fail_kind,
                 cont_batches,
                 ji,
-                all_units[ji][ui].gis,
+                ugis,
                 is_b,
                 false,
                 rc,
@@ -37225,13 +37258,17 @@ fn drv_exec_test_jobs(
             let raw_rc = drv_msg_idx(rf[3] + "\t")
             let rc = if raw_rc >= 0 { raw_rc } else { 1 }
             if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+              let ugis = all_units[ji][ui].gis
+              if !is_b && ugis.length() == 1 {
+                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 4)
+              }
               drv_record_test_unit_rc(
                 rcs,
                 batch_crashed_prior,
                 batch_fail_kind,
                 cont_batches,
                 ji,
-                all_units[ji][ui].gis,
+                ugis,
                 is_b,
                 false,
                 rc,
@@ -37562,9 +37599,12 @@ fn drv_exec_test_jobs(
       let ji = drv_msg_idx(f[2] + "\t")
       let ui = drv_msg_idx(f[3] + "\t")
       let is_b = f[4] == "1"
-      let rc = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
+      let (rc, out) = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
         let ugis = all_units[ji][ui].gis
+        if !is_b && ugis.length() == 1 {
+          child_outputs[ugis[0]] = out
+        }
         drv_record_test_unit_rc(
           rcs,
           batch_crashed_prior,
@@ -37588,7 +37628,7 @@ fn drv_exec_test_jobs(
               let job = jobs_list[cb.job_idx]
               let jgi = job_gis[cb.job_idx]
               let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
-              let crc = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue")
+              let (crc, _) = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue")
               n_bisects = n_bisects + 1
               drv_record_test_unit_rc(
                 rcs,
@@ -37613,9 +37653,10 @@ fn drv_exec_test_jobs(
             if rcs[gi_cur] == -2 {
               let local_i = gi_cur - jgi
               let t_i0 = clock_now_ms(world)
-              let irc = drv_run_native_unit(world, bins[ji], job.run_idx[local_i].to_string(), false, as_json, job_env[ji], events, ji.to_string(), "isolate")
+              let (irc, iout) = drv_run_native_unit(world, bins[ji], job.run_idx[local_i].to_string(), false, as_json, job_env[ji], events, ji.to_string(), "isolate")
               let iso_ms = clock_now_ms(world) - t_i0
               rcs[gi_cur] = if irc == 0 { 0 } else { 1 }
+              child_outputs[gi_cur] = iout
               fb_ms[gi_cur] = if iso_ms >= 0L { iso_ms } else { 0L }
               n_inline_fb = n_inline_fb + 1
             }
@@ -37642,8 +37683,8 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[ri], 9)
             let is_b = f[4] == "1"
-            let rc = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
-            let _ = res_ch.send(f[2] + "\t" + f[3] + "\t" + f[4] + "\t" + rc.to_string())
+            let (rc, out) = drv_run_native_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]), events, f[2], "run")
+            let _ = res_ch.send(f[2] + "\t" + f[3] + "\t" + f[4] + "\t" + rc.to_string() + "\t" + out)
           }
         })
         wi = wi + 1
@@ -37661,13 +37702,17 @@ fn drv_exec_test_jobs(
             let raw_rc = drv_msg_idx(rf[3] + "\t")
             let rc = if raw_rc >= 0 { raw_rc } else { 1 }
             if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
+              let ugis = all_units[ji][ui].gis
+              if !is_b && ugis.length() == 1 {
+                child_outputs[ugis[0]] = drv_nth_tab_tail(msg, 4)
+              }
               drv_record_test_unit_rc(
                 rcs,
                 batch_crashed_prior,
                 batch_fail_kind,
                 cont_batches,
                 ji,
-                all_units[ji][ui].gis,
+                ugis,
                 is_b,
                 false,
                 rc,
@@ -37707,7 +37752,7 @@ fn drv_exec_test_jobs(
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
-        sub_rcs[si] = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue")
+        sub_rcs[si] = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue").0
         si = si + 1
       }
     } else {
@@ -37726,7 +37771,7 @@ fn drv_exec_test_jobs(
                 break
               }
               let f = drv_split_char(items[idx], 9)
-              let rc = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue")
+              let (rc, _) = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue")
               let _ = res_ch.send(idx.to_string() + "\t" + rc.to_string())
             }
           })
@@ -37790,9 +37835,10 @@ fn drv_exec_test_jobs(
       let f = drv_split_char(fb_lines[fi], 9)
       let gi = drv_msg_idx(f[2] + "\t")
       let t_i0 = clock_now_ms(world)
-      let rc = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
+      let (rc, out) = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
       let iso_ms = clock_now_ms(world) - t_i0
       rcs[gi] = if rc == 0 { 0 } else { 1 }
+      child_outputs[gi] = out
       fb_ms[gi] = if iso_ms >= 0L { iso_ms } else { 0L }
       fi = fi + 1
     }
@@ -37813,10 +37859,10 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[fi], 9)
             let t_i0 = clock_now_ms(world)
-            let rc = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
+            let (rc, out) = drv_run_native_unit(world, f[0], f[1], false, as_json, drv_job_env(job_env, f[3]), events, f[3], "isolate")
             let iso_ms = clock_now_ms(world) - t_i0
             let ms_v = if iso_ms >= 0L { iso_ms } else { 0L }
-            let _ = res_ch.send(f[2] + "\t" + rc.to_string() + "\t" + ms_v.to_string())
+            let _ = res_ch.send(f[2] + "\t" + rc.to_string() + "\t" + ms_v.to_string() + "\t" + out)
           }
         })
         wi = wi + 1
@@ -37831,6 +37877,7 @@ fn drv_exec_test_jobs(
             let gi = drv_msg_idx(rf[0] + "\t")
             if gi >= 0 && gi < rcs.length() {
               rcs[gi] = if rf[1] == "0" { 0 } else { 1 }
+              child_outputs[gi] = drv_nth_tab_tail(msg, 3)
               fb_ms[gi] = if rf[2] == "0" {
                 0L
               } else {
@@ -37924,6 +37971,27 @@ fn drv_exec_test_jobs(
       n_bisects.to_string(),
     )
   }
+  if !as_json {
+    let mut gi_o = 0
+    j = 0
+    while j < jobs_list.length() {
+      let job = jobs_list[j]
+      if build_failed[j] {
+        gi_o = gi_o + job.run_idx.length()
+        j = j + 1
+        continue
+      }
+      let mut ri = 0
+      while ri < job.run_idx.length() {
+        if rcs[gi_o] == 0 && child_outputs[gi_o].length() > 0 {
+          io_print(world, drv_test_captured_output(child_outputs[gi_o]))
+        }
+        gi_o = gi_o + 1
+        ri = ri + 1
+      }
+      j = j + 1
+    }
+  }
   let mut gi = 0
   j = 0
   while j < jobs_list.length() {
@@ -37937,9 +38005,11 @@ fn drv_exec_test_jobs(
     while ri < job.run_idx.length() {
       let tname = job.names[job.run_idx[ri]]
       let ok = rcs[gi] == 0
+      let fail_out = if ok { "" } else { drv_test_captured_output(child_outputs[gi]) }
       out_pkgs.push(job.label)
       out_names.push(tname)
       out_oks.push(ok)
+      out_outputs.push(fail_out)
       if !as_json {
         let shown = if job.label.length() > 0 {
           job.label + "::" + tname
@@ -37947,6 +38017,14 @@ fn drv_exec_test_jobs(
           tname
         }
         io_println(world, "test " + shown + " ... " + (if ok { "ok" } else { "FAILED" }))
+        if !ok && fail_out.length() > 0 {
+          io_println(world, "--- " + shown + " output ---")
+          if str_code_at(fail_out, fail_out.length() - 1) == 10 {
+            io_print(world, fail_out)
+          } else {
+            io_println(world, fail_out)
+          }
+        }
       }
       gi = gi + 1
       ri = ri + 1
@@ -43299,6 +43377,7 @@ fn drv_run_tests_cmd(
     let all_pkgs : Array[String] = []
     let all_names : Array[String] = []
     let all_oks : Array[Bool] = []
+    let all_outputs : Array[String] = []
     let built_bins : Array[DrvTestBuiltBin] = []
     let keep_keys : Array[String] = []
     let t_exec0 = clock_now_ms(world)
@@ -43368,6 +43447,7 @@ fn drv_run_tests_cmd(
         all_pkgs,
         all_names,
         all_oks,
+        all_outputs,
         built_bins,
         keep_keys,
         ws_ephemeral_bins,
@@ -43522,12 +43602,13 @@ fn drv_run_tests_cmd(
           drv_json_with_test_bins(
             drv_json_with_stub_fallbacks(
               drv_json_with_filtered_out(
-                format_workspace_test_report_json(
+                format_workspace_test_report_json_with_outputs(
                   all_tested,
                   all_pkgs,
                   all_names,
                   all_oks,
                   total_deps_skipped,
+                  all_outputs,
                 ),
                 filtered_out,
               ),
@@ -43629,6 +43710,7 @@ fn drv_run_tests_cmd(
   let out_pkgs : Array[String] = []
   let out_names : Array[String] = []
   let out_oks : Array[Bool] = []
+  let out_outputs : Array[String] = []
   let built_bins : Array[DrvTestBuiltBin] = []
   let keep_keys : Array[String] = []
   if streaming {
@@ -43784,6 +43866,7 @@ fn drv_run_tests_cmd(
       out_pkgs,
       out_names,
       out_oks,
+      out_outputs,
       built_bins,
       keep_keys,
       single_ephemeral_bins,
@@ -43876,7 +43959,7 @@ fn drv_run_tests_cmd(
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
   if as_json {
-    io_println(world, drv_json_with_filtered_out(format_test_report_json(out_names, out_oks), filtered_out))
+    io_println(world, drv_json_with_filtered_out(format_test_report_json_with_outputs(out_names, out_oks, out_outputs), filtered_out))
     let mut fi = 0
     while fi < out_oks.length() {
       if !out_oks[fi] {

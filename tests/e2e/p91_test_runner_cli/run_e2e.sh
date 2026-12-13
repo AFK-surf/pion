@@ -2656,6 +2656,190 @@ assert p_j4_txt.returncode == 1, p_j4_txt.stdout + p_j4_txt.stderr
 assert "19 passed; 0 failed" in p_j4_txt.stdout, p_j4_txt.stdout
 PYEOF
 echo "(j) unified build+run pool FIFO u1-before-sibling-link overlap + partial-cache link-fail parity -> OK"
+
+# (k) Parallel failure output attribution in text and --json modes (#100)
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, subprocess, sys
+
+pionc, tmp_dir = sys.argv[1], sys.argv[2]
+ws = os.path.join(tmp_dir, "fail_attr_ws")
+os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+open(os.path.join(ws, "pion.toml"), "w").write(
+    '[package]\nname = "fail_attr"\nversion = "0.1.0"\n'
+)
+open(os.path.join(ws, "src", "lib.pion"), "w").write(
+    'pub fn ok_val() -> Int { 1 }\n'
+    'test "pass_first" { debug_assert(ok_val() == 1, "ok") }\n'
+    'test "fail_alpha" { panic("ATTR_PANIC_ALPHA_111") }\n'
+    'test "pass_mid" { debug_assert(ok_val() == 1, "ok") }\n'
+    'test "fail_beta" { panic("ATTR_PANIC_BETA_222") }\n'
+    'test "fail_gamma" { panic("ATTR_PANIC_GAMMA_333") }\n'
+    'test "pass_last" { debug_assert(ok_val() == 1, "ok") }\n'
+)
+cas = os.path.join(tmp_dir, "cas_fail_attr")
+os.makedirs(cas, exist_ok=True)
+env = dict(os.environ)
+env["PION_CACHE_DIR"] = cas
+
+modes = [
+    ("j1", ["--jobs", "1"]),
+    ("j4", ["--jobs", "4"]),
+    ("iso", ["--isolate", "--jobs", "4"]),
+]
+json_outs = {}
+for label, flags in modes:
+    p = subprocess.run([pionc, "test", "--json"] + flags + [ws], capture_output=True, text=True, env=env)
+    assert p.returncode == 1, (label, p.returncode, p.stdout, p.stderr)
+    assert p.stderr == "", f"{label} --json leaked stderr: {p.stderr!r}"
+    json_outs[label] = p.stdout
+
+assert json_outs["j1"] == json_outs["j4"] == json_outs["iso"], (
+    f"JSON mismatch across modes:\nj1={json_outs['j1']}\nj4={json_outs['j4']}\niso={json_outs['iso']}"
+)
+rep = json.loads(json_outs["j4"])
+assert rep["ok"] is False and rep["passed"] == 3 and rep["failed"] == 3, rep
+by_name = {t["name"]: t for t in rep["tests"]}
+for ok_name in ("pass_first", "pass_mid", "pass_last"):
+    assert by_name[ok_name]["ok"] is True
+    assert "output" not in by_name[ok_name], by_name[ok_name]
+
+expected_markers = {
+    "fail_alpha": "ATTR_PANIC_ALPHA_111",
+    "fail_beta": "ATTR_PANIC_BETA_222",
+    "fail_gamma": "ATTR_PANIC_GAMMA_333",
+}
+for fname, marker in expected_markers.items():
+    t = by_name[fname]
+    assert t["ok"] is False and "output" in t, t
+    assert marker in t["output"], (fname, t["output"])
+    for other_name, other_marker in expected_markers.items():
+        if other_name != fname:
+            assert other_marker not in t["output"], (fname, other_marker, t["output"])
+
+txt_outs = {}
+for label, flags in modes:
+    p = subprocess.run([pionc, "test"] + flags + [ws], capture_output=True, text=True, env=env)
+    assert p.returncode == 1, (label, p.returncode, p.stdout, p.stderr)
+    assert p.stderr == "", f"{label} text mode leaked raw stderr: {p.stderr!r}"
+    txt_outs[label] = p.stdout
+    for fname, marker in expected_markers.items():
+        hdr = f"test fail_attr::{fname} ... FAILED\n--- fail_attr::{fname} output ---\n"
+        pos = p.stdout.find(hdr)
+        assert pos >= 0, f"{label} missing attributed header {hdr!r} in:\n{p.stdout}"
+        block = p.stdout[pos + len(hdr):]
+        next_test = block.find("\ntest ")
+        if next_test >= 0:
+            block = block[:next_test]
+        assert marker in block, f"{label} missing {marker} in {fname} block:\n{block}"
+        for other_name, other_marker in expected_markers.items():
+            if other_name != fname:
+                assert other_marker not in block, f"{label} cross-talk {other_marker} in {fname} block:\n{block}"
+
+assert txt_outs["j1"] == txt_outs["j4"] == txt_outs["iso"], (
+    f"text output mismatch across modes:\nj1={txt_outs['j1']}\nj4={txt_outs['j4']}\niso={txt_outs['iso']}"
+)
+
+# Batch mode 3 regression guard: >9 KiB passing stdout + non-newline stderr must
+# stay in 1 batch with fallbacks=0, full stdout intact, and zero warnings.
+big_pkg = os.path.join(tmp_dir, "batch_big_out")
+os.makedirs(os.path.join(big_pkg, "src"), exist_ok=True)
+os.makedirs(os.path.join(big_pkg, "csrc"), exist_ok=True)
+open(os.path.join(big_pkg, "pion.toml"), "w").write(
+    '[package]\nname = "batch_big_out"\nversion = "0.1.0"\n\n'
+    '[link]\nc_sources = ["csrc/err.c"]\n'
+)
+open(os.path.join(big_pkg, "csrc", "err.c"), "w").write(
+    '#include <stdio.h>\n'
+    'void p91_nonl_stderr(void) {\n'
+    '    fputs("STDERR_NO_NL_TAG", stderr);\n'
+    '    fflush(stderr);\n'
+    '}\n'
+)
+open(os.path.join(big_pkg, "src", "lib.pion"), "w").write(
+    'extern "C" fn p91_nonl_stderr() -> Unit\n'
+    'pub fn pad() -> String {\n'
+    '  let sb = StringBuilder()\n'
+    '  let mut i = 0\n'
+    '  while i < 160 {\n'
+    '    sb.write_string("BIG_BATCH_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_012345\\n")\n'
+    '    i = i + 1\n'
+    '  }\n'
+    '  sb.to_string()\n'
+    '}\n'
+    'test "big_stdout" (w : World) {\n'
+    '  io_print(w, pad())\n'
+    '  io_println(w, "BIG_BATCH_TAIL_MARKER")\n'
+    '}\n'
+    'test "nonl_stderr" (w : World) {\n'
+    '  io_println(w, "BEFORE_NONL_STDERR")\n'
+    '  p91_nonl_stderr()\n'
+    '}\n'
+)
+env_big = dict(env)
+env_big["PION_CAS_TRACE"] = "1"
+p_big = subprocess.run([pionc, "test", "--jobs", "2", big_pkg], capture_output=True, text=True, env=env_big)
+assert p_big.returncode == 0, (p_big.returncode, p_big.stdout, p_big.stderr)
+assert "fallbacks=0" in p_big.stderr, p_big.stderr
+assert "warning:" not in p_big.stderr, p_big.stderr
+assert "STDERR_NO_NL_TAG" not in p_big.stderr and "STDERR_NO_NL_TAG" not in p_big.stdout, (p_big.stdout, p_big.stderr)
+assert p_big.stdout.count("BIG_BATCH_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_012345") == 160, len(p_big.stdout)
+assert "BIG_BATCH_TAIL_MARKER" in p_big.stdout and "BEFORE_NONL_STDERR" in p_big.stdout, p_big.stdout
+
+# Edge regressions: UTF-8 boundary truncation at 8192 B, embedded tab + no trailing
+# newline across parallel workers, and bare-file silent failure omitting "output".
+edge_pkg = os.path.join(tmp_dir, "edge_attr")
+os.makedirs(os.path.join(edge_pkg, "src"), exist_ok=True)
+open(os.path.join(edge_pkg, "pion.toml"), "w").write(
+    '[package]\nname = "edge_attr"\nversion = "0.1.0"\n'
+)
+open(os.path.join(edge_pkg, "src", "lib.pion"), "w").write(
+    'extern "C" fn exit(code : Int) -> Unit\n'
+    'pub fn make_8191() -> String {\n'
+    '  let sb = StringBuilder()\n'
+    '  let mut i = 0\n'
+    '  while i < 8191 {\n'
+    '    sb.write_string("a")\n'
+    '    i = i + 1\n'
+    '  }\n'
+    '  sb.to_string()\n'
+    '}\n'
+    'test "utf8_trunc" (w : World) {\n'
+    '  io_print(w, make_8191() + "中TAIL")\n'
+    '  exit(5)\n'
+    '}\n'
+    'test "tab_nonl" (w : World) {\n'
+    '  io_print(w, "TAB_COL1\\tTAB_COL2_NO_NL")\n'
+    '  exit(7)\n'
+    '}\n'
+)
+p_ej = subprocess.run([pionc, "test", "--jobs", "4", "--json", edge_pkg], capture_output=True, env=env)
+assert p_ej.returncode == 1, (p_ej.returncode, p_ej.stdout, p_ej.stderr)
+assert p_ej.stderr == b"", p_ej.stderr
+ej_str = p_ej.stdout.decode("utf-8", errors="strict")
+ej = json.loads(ej_str)
+eby = {t["name"]: t for t in ej["tests"]}
+uout = eby["utf8_trunc"]["output"]
+assert uout.startswith("a" * 8191) and uout.endswith("... [output truncated]\n"), (len(uout), uout[-40:])
+assert "中" not in uout and "\ufffd" not in uout, uout[-40:]
+assert eby["tab_nonl"]["output"] == "TAB_COL1\tTAB_COL2_NO_NL", repr(eby["tab_nonl"]["output"])
+
+p_et = subprocess.run([pionc, "test", "--jobs", "4", edge_pkg], capture_output=True, env=env)
+assert p_et.returncode == 1 and p_et.stderr == b"", (p_et.returncode, p_et.stderr)
+et_str = p_et.stdout.decode("utf-8", errors="strict").replace("\r\n", "\n")
+assert "test edge_attr::tab_nonl ... FAILED\n--- edge_attr::tab_nonl output ---\nTAB_COL1\tTAB_COL2_NO_NL\ntest result: FAILED." in et_str, et_str
+
+bare_silent = os.path.join(tmp_dir, "silent_fail.pion")
+open(bare_silent, "w").write(
+    'extern "C" fn exit(code : Int) -> Unit\n'
+    'test "silent_exit" { exit(9) }\n'
+)
+p_bs = subprocess.run([pionc, "test", "--json", bare_silent], capture_output=True, text=True, env=env)
+assert p_bs.returncode == 1 and p_bs.stderr == "", (p_bs.returncode, p_bs.stdout, p_bs.stderr)
+bs = json.loads(p_bs.stdout)
+assert bs["ok"] is False and bs["passed"] == 0 and bs["failed"] == 1, bs
+assert bs["tests"] == [{"name": "silent_exit", "ok": False}], bs
+PYEOF
+echo "(k) parallel failure output attribution + >9 KiB batch mode 3 + UTF-8/tab/bare-silent edges -> OK"
 fi
 
 if shard_has 1; then

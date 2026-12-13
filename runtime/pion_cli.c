@@ -637,11 +637,15 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
      * through an explicit handle list, so concurrent spawns never leak them. */
     HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul_err = capture == 3
+        ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+        : NULL;
     BOOL piped = !capture || CreatePipe(&rd, &wr, &sa, 0);
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    if (piped && nul_in != INVALID_HANDLE_VALUE) {
+    if (piped && nul_in != INVALID_HANDLE_VALUE && (capture != 3 || nul_err != INVALID_HANDLE_VALUE)) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE h_err = capture == 2 ? wr : GetStdHandle(STD_ERROR_HANDLE);
+        HANDLE h_err = capture == 2 ? wr : (capture == 3 ? nul_err : GetStdHandle(STD_ERROR_HANDLE));
         STARTUPINFOEXW siex;
         memset(&siex, 0, sizeof(siex));
         siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
@@ -691,6 +695,7 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         }
     }
     if (wr) CloseHandle(wr);
+    if (nul_err && nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
     if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
     ReleaseSRWLockExclusive(&g_cli_exec_env_lock);
     free(cmd);
@@ -2631,7 +2636,9 @@ char *pion_fs_readlink(const char *path) {
  * 2 pipes stdout and stderr into that one buffer (interleaved as written)
  * but keeps only the first PION_CLI_CAPTURE2_MAX + 1 bytes (one byte past
  * the limit marks dropped output; the rest is read and discarded so the
- * child never blocks), 0 inherits stdout and returns NULL. `*exit_code_out` is the exit code,
+ * child never blocks), 3 pipes stdout unbounded into the returned buffer and
+ * redirects stderr to the null device (`/dev/null` / `NUL`), and 0 inherits
+ * stdout and returns NULL. `*exit_code_out` is the exit code,
  * 128 + signal, or 127 when the child could not be started (then NULL). */
 #if !defined(__linux__) && !defined(__APPLE__)
 static pthread_mutex_t g_cli_exec_env_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2723,13 +2730,14 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
         if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
         for (int fd = 1; fd <= 2 && frc == 0; fd++) {
-            if (capture && (fd == STDOUT_FILENO || capture == 2)) continue;
+            if (capture && (fd == STDOUT_FILENO || capture == 2 || capture == 3)) continue;
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
 #endif
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
         if (frc == 0 && capture == 2) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+        if (frc == 0 && capture == 3) frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
     }
 #if !defined(__linux__) && !defined(__APPLE__)
