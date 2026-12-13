@@ -531,7 +531,62 @@ lines.append("""fn build_tree() -> Tree {
   Tree::{ nodes: [n0, n1, n2, n3] }
 }
 
-pub fn main(world : World) -> Int {
+pub struct GenNode {
+  label : String
+}
+
+struct MiniIntMap[V] {
+  inner : Map[Int, V]
+}
+
+fn MiniIntMap::get_or[V](self : MiniIntMap[V], k : Int, def : V) -> V {
+  match self.inner.get(k) {
+    Some(v) => v
+    None => def
+  }
+}
+
+fn gen_clear_arr[V](xs : Array[V]) -> Unit {
+  xs.clear()
+}
+
+fn local_dfs_sum_nodes(root : GenNode) -> Int {
+  let walk : Array[GenNode] = [root]
+  let mut sum = 0
+  while walk.length() > 0 {
+    match walk.pop() {
+      Some(x) => sum = sum + x.label.length()
+      None => ()
+    }
+  }
+  sum
+}
+
+fn adv_unconstrained_generic_and_fresh_arr(seed : Int) -> Int {
+  let imap = MiniIntMap::{ inner: Map([(0, 11), (1, 22)]) }
+  let xs : Array[GenNode] = [
+    GenNode::{ label: "gen_a_" + seed.to_string() },
+    GenNode::{ label: "gen_b_" + seed.to_string() },
+  ]
+  // 1. Positive: unconstrained generic pure read + fresh local DFS stack across borrow.
+  let n0 = xs[0]
+  let v0 = imap.get_or(0, 0) + local_dfs_sum_nodes(n0)
+  let r0 = n0.label.length() + v0
+  // 2. Negative: unconstrained generic Array[V].clear must retain n1 before clearing xs.
+  let n1 = xs[1]
+  gen_clear_arr(xs)
+  let r1 = n1.label.length()
+  // 3. Negative: intra-procedural fresh local array clear must retain local_n before clearing.
+  let local_xs : Array[GenNode] = [
+    GenNode::{ label: "local_clear_" + seed.to_string() },
+  ]
+  let local_n = local_xs[0]
+  local_xs.clear()
+  let r2 = local_n.label.length()
+  r0 + r1 + r2
+}
+
+fn main(world : World) -> Int {
   let k1 = CustomKey::{ k: 7 }
   let k2 = CustomKey::{ k: 7 }
   if !(k1 == k2) { panic("custom eq failed") }
@@ -558,6 +613,7 @@ pub fn main(world : World) -> Int {
   total = total + adv_chained_subborrow(8)
   total = total + adv_aliased_mut_field(9)
   total = total + adv_niche_opt_mut_match(10)
+  total = total + adv_unconstrained_generic_and_fresh_arr(11)
 
   // 70-field reset test (shared ref + aliased field read before batched reset + heap strings + None + NaN)
   let shared = "shared_val_" + total.to_string()

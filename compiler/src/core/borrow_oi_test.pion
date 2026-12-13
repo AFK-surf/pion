@@ -1296,3 +1296,248 @@ test "borrow_oi_tarjan_xpkg_leaf_positive_and_fail_closed" {
   let f_a3 = j2_extract_fn(app3_ssa, "export function w " + a3pfx + "app_calls_wrap(")
   assert_true(f_a3.length() > 0 && f_a3.contains("pion_rc_inc"), "app must fail closed on transitive dep1::wrap_dep0:\n" + f_a3)
 }
+
+///|
+test "borrow_oi_unconstrained_generic_and_fresh_local_arr_soundness" {
+  // 1. Cross-package unconstrained generic (`IntMap[V]`): pure read (`get_or`/`contains`),
+  //    generic array write (`Array[V].set`/`clear`), generic `==` (`TParam` custom-Eq risk),
+  //    trait-bounded generic (`dicts.length() > 0`), and fresh local DFS array stack vs escaped array.
+  let dep_src =
+    #|pub struct IntMap[V] { pub inner : Map[Int, V] }
+    #|pub struct Node { pub uid : Int; pub s : String; pub mut kids : Array[Node] }
+    #|pub struct Holder { pub mut kids : Array[Node] }
+    #|pub trait HasScore { fn score(self) -> Int }
+    #|impl HasScore for Node { fn score(self) -> Int { self.uid } }
+    #|pub fn IntMap::get_or[V](self : IntMap[V], k : Int, def : V) -> V {
+    #|  match self.inner.get(k) {
+    #|    Some(v) => v
+    #|    None => def
+    #|  }
+    #|}
+    #|pub fn IntMap::contains[V](self : IntMap[V], k : Int) -> Bool {
+    #|  self.inner.contains(k)
+    #|}
+    #|pub fn gen_arr_clear[V](xs : Array[V]) -> Int {
+    #|  xs.clear()
+    #|  0
+    #|}
+    #|pub fn gen_arr_set[V](xs : Array[V], v : V) -> Int {
+    #|  if xs.length() > 0 { xs[0] = v }
+    #|  0
+    #|}
+    #|pub fn gen_eq_risk[V](a : V, b : V, k : Int) -> Bool {
+    #|  if k <= 0 { a == b } else { gen_eq_risk(a, b, k - 1) }
+    #|}
+    #|pub fn gen_opt_eq_risk[V](a : Option[V], b : Option[V]) -> Bool {
+    #|  a == b
+    #|}
+    #|pub fn gen_bounded[T : HasScore](x : T) -> Int {
+    #|  x.score()
+    #|}
+    #|pub fn local_dfs_stack(n : Node) -> Int {
+    #|  let walk : Array[Node] = [n]
+    #|  let mut sum = 0
+    #|  while walk.length() > 0 {
+    #|    match walk.pop() {
+    #|      Some(x) => {
+    #|        sum = sum + x.uid
+    #|        let mut i = 0
+    #|        while i < x.kids.length() {
+    #|          walk.push(x.kids[i])
+    #|          i = i + 1
+    #|        }
+    #|      }
+    #|      None => ()
+    #|    }
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn escaped_local_clear(xs : Array[Node]) -> Int {
+    #|  let a = xs
+    #|  a.clear()
+    #|  0
+    #|}
+    #|pub fn ng_pad1(x : Int) -> Int { x + 1 }
+    #|pub fn ng_pad2(x : Int) -> Int { x + 2 }
+  let dep_cr = check_source_files_with_imports("boi_g_dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  // Pure unconstrained generics export clean `|||` and NEVER set agg_noescape_mask (`a...`).
+  assert_true(dep_stub.contains("// @pion-feff IntMap::get_or|||\n"), "IntMap::get_or must export clean @pir-v1 summary without agg mask:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff IntMap::contains|||\n"), "IntMap::contains must export clean @pir-v1 summary without agg mask:\n" + dep_stub)
+  // Generic Array[V] writes must export `|A||`.
+  assert_true(dep_stub.contains("// @pion-feff gen_arr_clear|A||\n"), "gen_arr_clear must export |A||:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff gen_arr_set|A||\n"), "gen_arr_set must export |A||:\n" + dep_stub)
+  // Generic `==` (TParam / Option[TParam]) and bounded generic must collapse to TOP (omitted from @pion-feff).
+  assert_true(!dep_stub.contains("// @pion-feff gen_eq_risk|"), "gen_eq_risk must collapse to TOP:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff gen_opt_eq_risk|"), "gen_opt_eq_risk must collapse to TOP:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff gen_bounded|"), "gen_bounded must collapse to TOP:\n" + dep_stub)
+  // Fresh local DFS array stack exports clean `|||`, while aliased/param clear exports `|A||`.
+  assert_true(dep_stub.contains("// @pion-feff local_dfs_stack|||\n"), "local_dfs_stack must export clean |||:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff escaped_local_clear|A||\n"), "escaped_local_clear must export |A||:\n" + dep_stub)
+
+  let dep_stub_cr = check_source_files_with_imports("boi_g_dep", ["boi_g_dep.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, check_result_to_json(dep_stub_cr.diagnostics))
+
+  // Build >64 local `if`-dest branches in a mutually recursive SCC to verify `R:` local atoms
+  // do not overflow `BORROW_OI_MAX_SUMMARY_EFFS` during inter-procedural summary construction.
+  let sb_many = StringBuilder()
+  sb_many.write_string("fn big_local_ifs(x : Int, m : d::IntMap[Int], n : d::Node) -> Int {\n")
+  sb_many.write_string("  let mut acc = m.get_or(x, 0) + (if m.contains(x) { 1 } else { 0 }) + d::local_dfs_stack(n)\n")
+  let mut bi = 0
+  while bi < 70 {
+    sb_many.write_string("  let t_" + bi.to_string() + " = if x == " + bi.to_string() + " { 1 } else { 0 }\n")
+    sb_many.write_string("  acc = acc + t_" + bi.to_string() + "\n")
+    bi = bi + 1
+  }
+  sb_many.write_string("  acc\n}\n")
+
+  let app_src =
+    #|import "boi_g_dep" as d
+    #|pub fn pos_generic_and_big_ifs(h : d::Holder, m : d::IntMap[Int]) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = big_local_ifs(n.uid, m, n)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn neg_gen_clear(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::gen_arr_clear(h.kids)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn neg_gen_set(h : d::Holder, repl : d::Node) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::gen_arr_set(h.kids, repl)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn neg_gen_eq(h : d::Holder, other : Int) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = if d::gen_eq_risk(n.uid, other, 1) { 1 } else { 0 }
+    #|  n.s.length() + k
+    #|}
+    #|pub fn neg_gen_bounded(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = d::gen_bounded(n)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn neg_self_local_clear(n0 : d::Node) -> Int {
+    #|  let local_a : Array[d::Node] = [n0]
+    #|  let n = local_a[0]
+    #|  local_a.clear()
+    #|  n.s.length()
+    #|}
+    + "\n" + sb_many.to_string()
+  let app_src_cr = check_source_files_with_imports("boi_g_app", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_g_dep", tc: dep_cr.tc }], true)
+  let app_stub_cr = check_source_files_with_imports("boi_g_app", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_g_dep", tc: dep_stub_cr.tc }], true)
+  assert_true(app_src_cr.diagnostics.length() == 0 && app_stub_cr.diagnostics.length() == 0, check_result_to_json(app_src_cr.diagnostics) + check_result_to_json(app_stub_cr.diagnostics))
+  let ssa_cold = emit_qbe_package_multi_entry(app_src_cr.pkg, app_src_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_warm = emit_qbe_package_multi_entry(app_stub_cr.pkg, app_stub_cr.tc, true, false, [], true, "", false).ssa
+  assert_true(ssa_cold == ssa_warm, "unconstrained generic cold-source SSA != warm-pionstub SSA")
+  let pfx = "$pion_" + qbe_pkg_prefix_for("boi_g_app", true) + "fn_"
+  let f_pos = j2_extract_fn(ssa_warm, "export function w " + pfx + "pos_generic_and_big_ifs(")
+  assert_true(f_pos.length() > 0 && !f_pos.contains("pion_rc_inc"), "pos_generic_and_big_ifs must elide rc_inc:\n" + f_pos)
+  for nm in ["neg_gen_clear", "neg_gen_set", "neg_gen_eq", "neg_gen_bounded", "neg_self_local_clear"] {
+    let f_neg = j2_extract_fn(ssa_warm, "export function w " + pfx + nm + "(")
+    assert_true(f_neg.length() > 0 && f_neg.contains("pion_rc_inc"), nm + " must fail closed and retain rc_inc:\n" + f_neg)
+  }
+
+  // 2. 3-package chain (`app -> dep -> dep0`) isolation for unconstrained generic callee:
+  //    `dep` calling `dep0::g_leaf[V]` must NOT bake `dep0`'s body into `dep.pionstub`.
+  let g0_src =
+    #|pub fn g_leaf[V](x : V, k : Int) -> Int { k + 1 }
+    #|pub fn g0_ng1(x : Int) -> Int { x + 1 }
+    #|pub fn g0_ng2(x : Int) -> Int { x + 2 }
+    #|pub fn g0_ng3(x : Int) -> Int { x + 3 }
+    #|pub fn g0_ng4(x : Int) -> Int { x + 4 }
+  let g0_cr = check_source_files_with_imports("boi_g3_dep0", ["g0.pion"], [g0_src], [], true)
+  assert_true(g0_cr.diagnostics.length() == 0, check_result_to_json(g0_cr.diagnostics))
+  let g0_stub = emit_pion_stub_ex_tc(g0_cr.pkg, g0_cr.tc, "", "")
+  assert_true(g0_stub.contains("// @pion-feff g_leaf|||\n"), "g0_stub must export g_leaf|||:\n" + g0_stub)
+  let g0_stub_cr = check_source_files_with_imports("boi_g3_dep0", ["boi_g3_dep0.pionstub"], [g0_stub], [], true)
+  let g1_src =
+    #|import "boi_g3_dep0" as g0
+    #|pub struct GItem { pub s : String }
+    #|pub struct GHold { pub mut xs : Array[GItem] }
+    #|pub fn wrap_g0[V](x : V, k : Int) -> Int { g0::g_leaf(x, k) }
+    #|pub fn g1_ng1(x : Int) -> Int { x + 1 }
+    #|pub fn g1_ng2(x : Int) -> Int { x + 2 }
+    #|pub fn g1_ng3(x : Int) -> Int { x + 3 }
+    #|pub fn g1_ng4(x : Int) -> Int { x + 4 }
+  let g1_cr = check_source_files_with_imports("boi_g3_dep1", ["g1.pion"], [g1_src], [ImportedPkg::{ name: "boi_g3_dep0", tc: g0_stub_cr.tc }], true)
+  assert_true(g1_cr.diagnostics.length() == 0, check_result_to_json(g1_cr.diagnostics))
+  let g1_stub = emit_pion_stub_ex_tc(g1_cr.pkg, g1_cr.tc, "", "")
+  assert_true(!g1_stub.contains("// @pion-feff wrap_g0|"), "g1_stub must NOT bake g0::g_leaf into wrap_g0:\n" + g1_stub)
+  let g1_stub_cr = check_source_files_with_imports("boi_g3_dep1", ["boi_g3_dep1.pionstub"], [g1_stub], [ImportedPkg::{ name: "boi_g3_dep0", tc: g0_stub_cr.tc }], true)
+  let g2_src =
+    #|import "boi_g3_dep1" as g1
+    #|pub fn app_calls_wrap_g0(h : g1::GHold) -> Int {
+    #|  let it = h.xs[0]
+    #|  let k = g1::wrap_g0(it, 1)
+    #|  it.s.length() + k
+    #|}
+  let g2_cr = check_source_files_with_imports("boi_g3_app", ["g2.pion"], [g2_src], [ImportedPkg::{ name: "boi_g3_dep1", tc: g1_stub_cr.tc }], true)
+  assert_true(g2_cr.diagnostics.length() == 0, check_result_to_json(g2_cr.diagnostics))
+  let g2_ssa = emit_qbe_package_multi_entry(g2_cr.pkg, g2_cr.tc, true, false, [], true, "", false).ssa
+  let g2pfx = "$pion_" + qbe_pkg_prefix_for("boi_g3_app", true) + "fn_"
+  let f_g2 = j2_extract_fn(g2_ssa, "export function w " + g2pfx + "app_calls_wrap_g0(")
+  assert_true(f_g2.length() > 0 && f_g2.contains("pion_rc_inc"), "app must fail closed on transitive generic wrap_g0:\n" + f_g2)
+
+  // 3. Work-budget truncation in an earlier exported fn must NOT pollute `g.own_rel`
+  //    for a clean public callee exported later in the same package.
+  let sb_trunc = StringBuilder::new()
+  sb_trunc.write_string("pub fn a_heavy(x : Int) -> Int {\n  let mut s = x\n")
+  let mut ti = 0
+  while ti < 60 {
+    sb_trunc.write_string("  if s > " + ti.to_string() + " { s = s + 1 } else { s = s + 2 }\n")
+    ti = ti + 1
+  }
+  sb_trunc.write_string("  z_mid(s)\n}\n")
+  sb_trunc.write_string("pub fn z_mid(x : Int) -> Int {\n  let mut s = x\n")
+  let mut tj = 0
+  while tj < 25 {
+    sb_trunc.write_string("  if s > " + tj.to_string() + " { s = s + 1 } else { s = s + 2 }\n")
+    tj = tj + 1
+  }
+  sb_trunc.write_string("  z_clean_leaf(s)\n}\n")
+  sb_trunc.write_string("pub fn z_clean_leaf(x : Int) -> Int { x + 1 }\n")
+  sb_trunc.write_string("pub fn pad1(x : Int) -> Int { x + 1 }\n")
+  sb_trunc.write_string("pub fn pad2(x : Int) -> Int { x + 2 }\n")
+  let tr_cr = check_source_files_with_imports("boi_trunc_dep", ["tr.pion"], [sb_trunc.to_string()], [], true)
+  assert_true(tr_cr.diagnostics.length() == 0, check_result_to_json(tr_cr.diagnostics))
+  let tr_stub = emit_pion_stub_ex_tc(tr_cr.pkg, tr_cr.tc, "", "")
+  assert_true(!tr_stub.contains("// @pion-feff a_heavy|"), "a_heavy should exceed stub work budget:\n" + tr_stub)
+  assert_true(tr_stub.contains("// @pion-feff z_mid|||\n"), "z_mid must not be poisoned by a_heavy truncation:\n" + tr_stub)
+  assert_true(tr_stub.contains("// @pion-feff z_clean_leaf|||\n"), "z_clean_leaf must not be poisoned by a_heavy truncation:\n" + tr_stub)
+
+  // 4. Generic Array::contains / index_of (incl. empty literal `[]` with TParam/TError)
+  //    and unnamed root pkg (`pkg_name == ""`) calling cross-pkg fn under `allow_xpkg = false`.
+  let lit_eq_src =
+    #|pub fn exp_lit_empty_contains[T](x : T) -> Bool { [].contains(x) }
+    #|pub fn exp_lit_empty_index_of[T](x : T) -> Option[Int] { [].index_of(x) }
+    #|pub fn exp_arr_contains[T](xs : Array[T], x : T) -> Bool { xs.contains(x) }
+    #|pub fn pad_le1(x : Int) -> Int { x + 1 }
+    #|pub fn pad_le2(x : Int) -> Int { x + 2 }
+    #|pub fn pad_le3(x : Int) -> Int { x + 3 }
+    #|pub fn pad_le4(x : Int) -> Int { x + 4 }
+  let le_cr = check_source_files_with_imports("boi_lit_eq_dep", ["le.pion"], [lit_eq_src], [], true)
+  assert_true(le_cr.diagnostics.length() == 0, check_result_to_json(le_cr.diagnostics))
+  let le_stub = emit_pion_stub_ex_tc(le_cr.pkg, le_cr.tc, "", "")
+  assert_true(!le_stub.contains("// @pion-feff exp_lit_empty_contains|"), "exp_lit_empty_contains must collapse to !T:\n" + le_stub)
+  assert_true(!le_stub.contains("// @pion-feff exp_lit_empty_index_of|"), "exp_lit_empty_index_of must collapse to !T:\n" + le_stub)
+  assert_true(!le_stub.contains("// @pion-feff exp_arr_contains|"), "exp_arr_contains must collapse to !T:\n" + le_stub)
+
+  // Unnamed root package (`pkg_name == ""`) calling a cross-pkg fn under `allow_xpkg = false`
+  // must short-circuit to `!T` immediately via `pir_lookup_citem_fn` (not treat `"fn:dep::..."`
+  // as same-pkg) and not trigger truncation.
+  let root_src =
+    #|import "boi_g3_dep0" as g0
+    #|pub fn root_calls_xpkg(x : Int) -> Int { g0::g0_ng1(x) }
+    #|pub fn root_local_pure(x : Int) -> Int { x + 1 }
+  let root_cr = check_source_files_with_imports("", ["root.pion"], [root_src], [ImportedPkg::{ name: "boi_g3_dep0", tc: g0_stub_cr.tc }], true)
+  assert_true(root_cr.diagnostics.length() == 0, check_result_to_json(root_cr.diagnostics))
+  let root_g = qbe_new(root_cr.tc, false, false)
+  let root_lg = pir_lg_new(root_cr.tc, false)
+  let r_xpkg = borrow_oi_rel_local(root_g, root_lg, "fn:root_calls_xpkg")
+  assert_true(borrow_oi_is_top(r_xpkg), "unnamed root calling xpkg under allow_xpkg=false must be !T")
+  let r_pure = borrow_oi_rel_local(root_g, root_lg, "fn:root_local_pure")
+  assert_true(r_pure.length() == 0, "unnamed root local pure fn must stay empty effects")
+}
