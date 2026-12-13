@@ -365,11 +365,11 @@ EOF
 WANT="p96=3000,6300,51,7070,9800"
 
 # 1. Precise SSA audit:
-#    - `outer`: dec_cfg arg passed to `mid` traces to `alloc8 48` + immortal header (type_tag=4, flags=11) + `add raw, 24`.
-#    - `view_outer`: BOTH `sv_mid`'s `v` arg AND `bv_mid`'s `v` arg trace independently to DISTINCT `alloc8 48` immortal headers.
+#    - `outer`: dec_cfg arg passed to `mid` traces to headerless `alloc8 24` (0 24B header stores, 0 heap alloc).
+#    - `view_outer`: BOTH `sv_mid`'s `v` arg AND `bv_mid`'s `v` arg trace independently to DISTINCT headerless `alloc8 24` buffers.
 #    - `collect_one_push` / `collect_one_assign`: heap-allocated `$pion_alloc_uninit(w 8, ...)`, NEVER `alloc8 32`.
-#    - `collect_two_flat`: stack-promoted `alloc8 40` + immortal header, 0 `$pion_alloc_uninit(w 16, ...)`.
-#    - `shadow_save_into` / `shadow_save_is_into`: heap-allocated `$pion_alloc_uninit(w 16, ...)`, NEVER `alloc8 40`.
+#    - `collect_two_flat`: stack-promoted headerless `alloc8 16`, 0 `$pion_alloc_uninit(w 16, ...)`, 0 24B header stores.
+#    - `shadow_save_into` / `shadow_save_is_into`: heap-allocated `$pion_alloc_uninit(w 16, ...)`, NEVER `alloc8 16` / `alloc8 40`.
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p96.ssa" "$TMP_DIR/p96_repro.pion"
 python3 - "$TMP_DIR/p96.ssa" <<'PYEOF'
 import sys, re
@@ -381,10 +381,9 @@ def fn_body(name):
     assert m, f"function *{name} not found in SSA"
     return m.group(1)
 
-def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes):
-    # Parse def maps for `add %raw, 24`, `storel/loadl` slots, and `alloc8`.
-    add24 = {}   # %body -> %raw
-    allocs = {}  # %raw -> size
+def trace_headerless_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes):
+    # Parse def maps for headerless `alloc8`, `storel/loadl` slots, and `copy`.
+    allocs = {}  # %obj -> size
     stores = {}  # %slot -> set of stored vals
     loads = {}   # %reg -> %slot
     copies = {}  # %dst -> %src
@@ -393,10 +392,6 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
         m = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(\d+)$", s)
         if m:
             allocs[m.group(1)] = int(m.group(2))
-            continue
-        m = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*24$", s)
-        if m:
-            add24[m.group(1)] = m.group(2)
             continue
         m = re.match(r"^(%\S+)\s*=l\s+copy\s+(%\S+)$", s)
         if m:
@@ -416,7 +411,7 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
     raw_args = [a.strip().split()[-1] for a in m_call.group(1).split(",")]
     arg_reg = raw_args[arg_idx]
 
-    # Walk back through copies/loads/stores to find `%body =l add %raw, 24`.
+    # Walk back through copies/loads/stores to find `%obj =l alloc8 <expected_alloc_bytes>`.
     seen = set()
     work = [arg_reg]
     found_raw = None
@@ -425,8 +420,8 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
         if cur in seen:
             continue
         seen.add(cur)
-        if cur in add24:
-            found_raw = add24[cur]
+        if cur in allocs:
+            found_raw = cur
             break
         if cur in copies:
             work.append(copies[cur])
@@ -434,26 +429,23 @@ def trace_immortal_stack_arg(body, callee_substr, arg_idx, expected_alloc_bytes)
             slot = loads[cur]
             for v in stores.get(slot, ()):
                 work.append(v)
-    assert found_raw is not None, f"arg {arg_idx} ({arg_reg}) of {callee_substr} did not trace to `add %raw, 24`"
+    assert found_raw is not None, f"arg {arg_idx} ({arg_reg}) of {callee_substr} did not trace to `alloc8`"
     assert allocs.get(found_raw) == expected_alloc_bytes, (
         f"{callee_substr} raw {found_raw} alloc size={allocs.get(found_raw)}, expected {expected_alloc_bytes}"
     )
-    # Verify header stores anchored on `found_raw`:
-    assert re.search(rf"storel 0, {re.escape(found_raw)}\b", body), f"missing storel 0 on {found_raw}"
-    m8 = re.search(rf"(%\S+)\s*=l\s+add\s+{re.escape(found_raw)},\s*8\b", body)
     meta_4_11 = (11 << 48) | (4 << 32) | 1
-    assert m8 and re.search(rf"storel {meta_4_11}, {re.escape(m8.group(1))}\b", body), f"missing packed header (tag=4, flags=11) on {found_raw}"
+    assert f"storel {meta_4_11}," not in body, f"unexpected 24B header store on {found_raw}"
     return found_raw
 
 outer_body = fn_body("outer")
-assert "alloc8 24" not in outer_body, "outer must not emit headerless alloc8 24"
+assert "alloc8 48" not in outer_body, "outer must emit headerless alloc8 24, not 48"
 # P1D-2: mid/sv_mid/bv_mid return concrete Result[Bytes, Int] via leading sret arg 0.
-outer_raw = trace_immortal_stack_arg(outer_body, "mid", 2, 48)
+outer_raw = trace_headerless_stack_arg(outer_body, "mid", 2, 24)
 
 vo_body = fn_body("view_outer")
-assert "alloc8 24" not in vo_body, "view_outer must not emit headerless alloc8 24"
-sv_raw = trace_immortal_stack_arg(vo_body, "sv_mid", 2, 48)
-bv_raw = trace_immortal_stack_arg(vo_body, "bv_mid", 2, 48)
+assert "alloc8 48" not in vo_body, "view_outer must emit headerless alloc8 24, not 48"
+sv_raw = trace_headerless_stack_arg(vo_body, "sv_mid", 2, 24)
+bv_raw = trace_headerless_stack_arg(vo_body, "bv_mid", 2, 24)
 assert sv_raw != bv_raw, f"sv_mid and bv_mid must trace to distinct stack buffers (both {sv_raw})"
 
 for name in ("collect_one_push", "collect_one_assign"):
@@ -464,19 +456,20 @@ for name in ("collect_one_push", "collect_one_assign"):
 for name in ("collect_plain_two_push", "collect_plain_two_assign", "collect_plain_two_fixed_assign"):
     b = fn_body(name)
     assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate 2-field plain PlainTwo"
-    assert "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
+    assert "alloc8 16" not in b and "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
 
 two_b = fn_body("collect_two_flat")
-assert "alloc8 40" in two_b and f"storel {(11 << 48) | (4 << 32) | 1}, " in two_b, "collect_two_flat must stack-promote 2-field Two with 24B header"
+assert "alloc8 16" in two_b and f"storel {(11 << 48) | (4 << 32) | 1}, " not in two_b, "collect_two_flat must stack-promote 2-field Two with headerless alloc8 16"
 assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not heap-allocate Two"
 
 for name in ("shadow_save_into", "shadow_save_is_into"):
     b = fn_body(name)
     assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate Two when local `save` shadows top-level fn"
-    # PIR may legitimately stack-promote the non-escaping `Option::Some(closure)` wrapper
-    # (`storeh 5,`, `alloc8 40`) in `shadow_save_is_into`, so check that no struct (`storeh 4,`)
-    # is stack-promoted.
-    assert f"storel {(11 << 48) | (4 << 32) | 1}, " not in b and f"storel {(3 << 48) | (4 << 32) | 1}, " not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
+    # `shadow_save_into` has no other 16 B stack aggregates, so `alloc8 16` must not appear;
+    # `shadow_save_is_into` may legitimately stack-promote the non-escaping `Option::Some(closure)`
+    # wrapper, so the heap-allocation check above guards `Two` there.
+    if name == "shadow_save_into":
+        assert "alloc8 16" not in b and "alloc8 40" not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
 
 print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=flat-stack, shadow_save=heap)")
 PYEOF
@@ -690,11 +683,13 @@ assert m, "keep_view not found in SSA"
 body = m.group(1)
 
 def trace_origin(fn_body, callee_substr, arg_idx):
-    alloc_heap, add24, stores, loads, copies = set(), {}, {}, {}, {}
+    alloc_heap, alloc_stack, add24, stores, loads, copies = set(), set(), {}, {}, {}, {}
     for line in fn_body.splitlines():
         st = line.strip()
         mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st)
         if mh: alloc_heap.add(mh.group(1)); continue
+        ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:24|48)$", st)
+        if ms8: alloc_stack.add(ms8.group(1)); continue
         ma = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*24$", st)
         if ma: add24[ma.group(1)] = ma.group(2); continue
         mc = re.match(r"^(%\S+)\s*=l\s+copy\s+(%\S+)$", st)
@@ -712,7 +707,7 @@ def trace_origin(fn_body, callee_substr, arg_idx):
         if cur in seen: continue
         seen.add(cur)
         if cur in alloc_heap: return "heap"
-        if cur in add24: return "stack"
+        if cur in add24 or cur in alloc_stack: return "stack"
         if cur in copies: work.append(copies[cur])
         if cur in loads:
             for v in stores.get(loads[cur], ()): work.append(v)
@@ -830,11 +825,13 @@ want_safe = sys.argv[3]
 m = re.search(r"function [^\n]*fn_run_fwd\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert m, f"[{lbl}] run_fwd not found in SSA"
 body = m.group(1)
-alloc_heap, add24, stores, loads, copies = set(), {}, {}, {}, {}
+alloc_heap, alloc_stack, add24, stores, loads, copies = set(), set(), {}, {}, {}, {}
 for line in body.splitlines():
     st = line.strip()
     mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st)
     if mh: alloc_heap.add(mh.group(1)); continue
+    ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:24|48)$", st)
+    if ms8: alloc_stack.add(ms8.group(1)); continue
     ma = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*24$", st)
     if ma: add24[ma.group(1)] = ma.group(2); continue
     mc = re.match(r"^(%\S+)\s*=l\s+copy\s+(%\S+)$", st)
@@ -853,7 +850,7 @@ def trace(callee_sub):
         if cur in seen: continue
         seen.add(cur)
         if cur in alloc_heap: return "heap"
-        if cur in add24: return "stack"
+        if cur in add24 or cur in alloc_stack: return "stack"
         if cur in copies: work.append(copies[cur])
         if cur in loads:
             for v in stores.get(loads[cur], ()): work.append(v)
@@ -1192,7 +1189,7 @@ def fn_b(name):
     return m.group(1)
 
 def trace_enum_payload_and_peek(body, peek_sub):
-    alloc_heap24, alloc_heap16, alloc_enum = set(), set(), set()
+    alloc_heap24, alloc_heap16, alloc_enum, alloc_stack = set(), set(), set(), set()
     add24, add8, stores, loads, copies = {}, {}, {}, {}, {}
     ret_regs = []
     for line in body.splitlines():
@@ -1203,6 +1200,8 @@ def trace_enum_payload_and_peek(body, peek_sub):
         if m16: alloc_heap16.add(m16.group(1)); continue
         me = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc(?:_uninit)?\(w \d+, w (?:5|4101),", st)
         if me: alloc_enum.add(me.group(1)); continue
+        ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:16|24|40|48)$", st)
+        if ms8: alloc_stack.add(ms8.group(1)); continue
         ma = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*24$", st)
         if ma: add24[ma.group(1)] = ma.group(2); continue
         m8 = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*8$", st)
@@ -1224,7 +1223,7 @@ def trace_enum_payload_and_peek(body, peek_sub):
             seen.add(cur)
             if cur in alloc_heap24: return "heap24"
             if cur in alloc_heap16: return "heap16"
-            if cur in add24: return "stack"
+            if cur in add24 or cur in alloc_stack: return "stack"
             if cur in copies: work.append(copies[cur])
             if cur in loads:
                 for v in stores.get(loads[cur], ()): work.append(v)
