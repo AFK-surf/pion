@@ -82,6 +82,8 @@ test "render_headers_and_redirects" {
   let h = render_headers()
   debug_assert(h.contains("Content-Type: application/wasm"), "wasm content type")
   debug_assert(!h.contains("/assets/*.wasm"), "avoid overlapping wasm rule that duplicates Content-Type on Cloudflare")
+  debug_assert(h.contains("/*.css\n  Cache-Control: public, max-age=31536000, immutable\n"), "css immutable cache rule")
+  debug_assert(h.contains("/*.mjs\n  Cache-Control: public, max-age=31536000, immutable\n"), "mjs immutable cache rule")
   debug_assert(h.contains("/assets/*.woff2"), "font cache rule")
   debug_assert(!h.contains("/index.html"), "/index.html is redirected to /, so a rule for it never applies")
   debug_assert(h.contains("\n/\n  Cache-Control: no-cache\n"), "the page itself revalidates")
@@ -108,14 +110,23 @@ test "brand_rt_version_tracks_both_files" {
   debug_assert(a != brand_rt_version("wasm!".to_bytes(), "rt".to_bytes()), "wasm change moves the version")
   debug_assert(a != brand_rt_version("wasm".to_bytes(), "rt!".to_bytes()), "runtime change moves the version")
   debug_assert(brand_rt_version("".to_bytes(), "".to_bytes()) == "811c9dc5", "FNV-1a offset basis")
-  match render_site_mjs("u = './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__'", a) {
-    Ok(s) => debug_assert(s == "u = './assets/brand_rt.wasm?v=" + a + "'", "filled")
+  match render_site_mjs("import './a.mjs?v=__ASSETS_VER__'; u = './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__'", a, "cafe1234") {
+    Ok(s) => debug_assert(s == "import './a.mjs?v=cafe1234'; u = './assets/brand_rt.wasm?v=" + a + "'", "filled both placeholders")
     Err(e) => debug_assert(false, e)
   }
-  match render_site_mjs("u = './assets/brand_rt.wasm'", a) {
-    Ok(_) => debug_assert(false, "must insist on the placeholder")
+  match render_site_mjs("u = './assets/brand_rt.wasm'", a, "cafe1234") {
+    Ok(_) => debug_assert(false, "must insist on __BRAND_RT_VERSION__")
     Err(e) => debug_assert(e.contains("__BRAND_RT_VERSION__"), "placeholder error")
   }
+  match render_site_mjs("u = './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__'", a, "cafe1234") {
+    Ok(_) => debug_assert(false, "must insist on __ASSETS_VER__")
+    Err(e) => debug_assert(e.contains("__ASSETS_VER__"), "assets ver placeholder error")
+  }
+  let av1 = assets_version("css".to_bytes(), "site".to_bytes(), "hero".to_bytes(), "aw".to_bytes(), "deadbeef")
+  let av2 = assets_version("css!".to_bytes(), "site".to_bytes(), "hero".to_bytes(), "aw".to_bytes(), "deadbeef")
+  let av3 = assets_version("css".to_bytes(), "site".to_bytes(), "hero!".to_bytes(), "aw".to_bytes(), "deadbeef")
+  let av4 = assets_version("css".to_bytes(), "site".to_bytes(), "hero".to_bytes(), "aw".to_bytes(), "cafebabe")
+  debug_assert(av1.length() == 8 && av1 != av2 && av1 != av3 && av1 != av4, "assets_version tracks every bundle file and rt_version")
 }
 
 fn fake_results() -> String {
@@ -194,7 +205,7 @@ test "at_work_reads_results_and_build_table" {
 }
 
 fn fake_template() -> String {
-  "<title>__TAGLINE_EN__</title><h1 data-zh=\"__TAGLINE_ZH__\"></h1><a href=\"__SIBLING_URL__\" data-w=\"__HAS_WASM__\"></a><b>__HELLO_KB__ __V2_SIZE_RATIO__ __V2_SIZE_PION_KB__ __V2_SIZE_RUST_KB__ __V2_SIZE_PION_PCT__</b><b>__CI_COLD_RATIO__ __CI_COLD_PION__ __CI_COLD_RUST__ __CI_COLD_PION_PCT__ __CI_CACHE_RATIO__ __CI_CACHE_PION__ __CI_CACHE_RUST__ __CI_CACHE_PION_PCT__</b><b>__STARTUP_MS__ __CHECK_MS__ __FIX_BAD__ __FIX_GOOD__ __FIX_CODE__</b><b>__CAS_PION_MS__ __CAS_RUST_MB__ __CAS_RUST_RATIO__</b><div class=\"cas-row is-pion\"><span class=\"c-name\">Pion</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">827 ms</span><span class=\"c-x\">1×</span></div><div class=\"cas-row\"><span class=\"c-name\">MoonBit</span><span class=\"c-mb\">101.40 MB</span><span class=\"c-time\">61,403 ms</span><span class=\"c-x\">74×</span></div><div class=\"cas-row\"><span class=\"c-name\">Rust</span><span class=\"c-mb\">18.34 MB</span><span class=\"c-time\">4,734 ms</span><span class=\"c-x\">5.7×</span></div><div class=\"cas-row\"><span class=\"c-name\">Go</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">1,537 ms</span><span class=\"c-x\">1.9×</span></div><div id=\"ar-checks\">__AR_CHECKS_STATIC__</div><div id=\"ar-bars\">__AR_BARS_STATIC__</div><p>__PACKAGE_COUNT__ packages</p><div>__SHOWCASE__</div><script type=\"application/json\" id=\"aw-data\">__AW_DATA_JSON__</script><script type=\"application/json\" id=\"cs-data\">__CS_DATA_JSON__</script>\n    <script type=\"application/json\" id=\"build-data\">{\"race\":{\"50k-incr\":[[\"Pion\",\"pionc\",74.6],[\"Go\",\"go\",169.3],[\"Rust\",\"cargo\",556.9]],\"50k\":[[\"Go\",\"go\",264.0],[\"Pion\",\"pionc\",355.5],[\"Rust\",\"cargo\",1899.9]]},\"hello_bytes\":51320}</script>\n    <script type=\"application/json\" id=\"showcase-data\">[{\"name\":\"Demo App\",\"href\":\"https://example.org/app\",\"lead\":true,\"en\":\"Does things.\",\"zh\":\"做事情。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"Demo\",\"shot\":{\"dark\":\"d.webp\",\"light\":\"l.webp\"}},{\"name\":\"Tool\",\"href\":\"https://example.org/tool\",\"en\":\"A CLI.\",\"zh\":\"命令行。\",\"platforms_en\":\"Linux\",\"platforms_zh\":\"Linux\",\"terminal\":[\"build\",\"run\"]}]</script>\n<p>end</p>"
+  "<head>__WASM_PRELOAD__<link rel=\"stylesheet\" href=\"./styles.css?v=__ASSETS_VER__\"></head><title>__TAGLINE_EN__</title><h1 data-zh=\"__TAGLINE_ZH__\"></h1><a href=\"__SIBLING_URL__\" data-w=\"__HAS_WASM__\"></a><b>__HELLO_KB__ __V2_SIZE_RATIO__ __V2_SIZE_PION_KB__ __V2_SIZE_RUST_KB__ __V2_SIZE_PION_PCT__</b><b>__CI_COLD_RATIO__ __CI_COLD_PION__ __CI_COLD_RUST__ __CI_COLD_PION_PCT__ __CI_CACHE_RATIO__ __CI_CACHE_PION__ __CI_CACHE_RUST__ __CI_CACHE_PION_PCT__</b><b>__STARTUP_MS__ __CHECK_MS__ __FIX_BAD__ __FIX_GOOD__ __FIX_CODE__</b><b>__CAS_PION_MS__ __CAS_RUST_MB__ __CAS_RUST_RATIO__</b><div class=\"cas-row is-pion\"><span class=\"c-name\">Pion</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">827 ms</span><span class=\"c-x\">1×</span></div><div class=\"cas-row\"><span class=\"c-name\">MoonBit</span><span class=\"c-mb\">101.40 MB</span><span class=\"c-time\">61,403 ms</span><span class=\"c-x\">74×</span></div><div class=\"cas-row\"><span class=\"c-name\">Rust</span><span class=\"c-mb\">18.34 MB</span><span class=\"c-time\">4,734 ms</span><span class=\"c-x\">5.7×</span></div><div class=\"cas-row\"><span class=\"c-name\">Go</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">1,537 ms</span><span class=\"c-x\">1.9×</span></div><div id=\"ar-checks\">__AR_CHECKS_STATIC__</div><div id=\"ar-bars\">__AR_BARS_STATIC__</div><p>__PACKAGE_COUNT__ packages</p><div>__SHOWCASE__</div><script type=\"application/json\" id=\"aw-data\">__AW_DATA_JSON__</script><script type=\"application/json\" id=\"cs-data\">__CS_DATA_JSON__</script>\n    <script type=\"application/json\" id=\"build-data\">{\"race\":{\"50k-incr\":[[\"Pion\",\"pionc\",74.6],[\"Go\",\"go\",169.3],[\"Rust\",\"cargo\",556.9]],\"50k\":[[\"Go\",\"go\",264.0],[\"Pion\",\"pionc\",355.5],[\"Rust\",\"cargo\",1899.9]]},\"hello_bytes\":51320}</script>\n    <script type=\"application/json\" id=\"showcase-data\">[{\"name\":\"Demo App\",\"href\":\"https://example.org/app\",\"lead\":true,\"en\":\"Does things.\",\"zh\":\"做事情。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"Demo\",\"shot\":{\"dark\":\"d.webp\",\"light\":\"l.webp\"}},{\"name\":\"Tool\",\"href\":\"https://example.org/tool\",\"en\":\"A CLI.\",\"zh\":\"命令行。\",\"platforms_en\":\"Linux\",\"platforms_zh\":\"Linux\",\"terminal\":[\"build\",\"run\"]}]</script>\n<p>end</p>"
 }
 
 fn fake_inputs() -> PageInputs {
@@ -239,8 +250,10 @@ test "ci_section_from_the_loop" {
 }
 
 test "render_page_fills_every_part" {
-  match render_page(fake_template(), "https://example.org/sib", true, fake_inputs()) {
+  match render_page(fake_template(), "https://example.org/sib", true, "deadbeef", "cafe1234", fake_inputs()) {
     Ok((html, assets)) => {
+      debug_assert(html.contains("styles.css?v=cafe1234"), "assets version substituted in index.html")
+      debug_assert(html.contains("pion_wasm_rt_web.mjs?v=deadbeef") && html.contains("brand_rt.wasm?v=deadbeef"), "wasm preloads emitted when has_wasm=true")
       debug_assert(!html.contains("showcase-data"), "data block removed")
       debug_assert(!html.contains("id=\"build-data\""), "build data block removed")
       debug_assert(html.contains("<title>" + hero_tagline().0 + "</title><h1 data-zh=\"" + hero_tagline().1 + "\">"), "the hero's line, both languages")
@@ -259,13 +272,19 @@ test "render_page_fills_every_part" {
     }
     Err(e) => debug_assert(false, e)
   }
+  match render_page(fake_template(), "https://example.org/sib", false, "0", "cafe1234", fake_inputs()) {
+    Ok((html, _)) => {
+      debug_assert(!html.contains("brand_rt.wasm") && !html.contains("pion_wasm_rt_web.mjs"), "shell-only emits zero wasm preloads")
+    }
+    Err(e) => debug_assert(false, e)
+  }
   let no_block = fake_template().replace("id=\"showcase-data\"", "id=\"other\"")
-  match render_page(no_block, "https://example.org/sib", true, fake_inputs()) {
+  match render_page(no_block, "https://example.org/sib", true, "deadbeef", "cafe1234", fake_inputs()) {
     Ok(_) => debug_assert(false, "must require the showcase block")
     Err(e) => debug_assert(e.contains("showcase"), e)
   }
   let left = fake_template() + "__LATER_PART__"
-  match render_page(left, "https://example.org/sib", true, fake_inputs()) {
+  match render_page(left, "https://example.org/sib", true, "deadbeef", "cafe1234", fake_inputs()) {
     Ok(_) => debug_assert(false, "must reject a placeholder nobody fills")
     Err(e) => debug_assert(e.contains("__LATER_PART__"), e)
   }

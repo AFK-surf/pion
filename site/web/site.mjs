@@ -1,5 +1,5 @@
-import { mountHeroSculpture } from './sculpture-hero.mjs';
-import { TASKS, EXT, CHECK, plan } from './at-work-scene.mjs';
+import { mountHeroSculpture } from './sculpture-hero.mjs?v=__ASSETS_VER__';
+import { TASKS, EXT, CHECK, plan } from './at-work-scene.mjs?v=__ASSETS_VER__';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -634,10 +634,28 @@ export function initSite() {
   }
   function scrollSwBy(dir) {
     if (!swTrack) return;
-    const card = swTrack.querySelector('.sw-item');
-    const step = (card ? card.offsetWidth : 440) + 22;
+    const cards = Array.from(swTrack.querySelectorAll('.sw-item'));
+    const cur = swTrack.scrollLeft;
+    const maxScroll = Math.max(0, swTrack.scrollWidth - swTrack.clientWidth);
     const instant = !!(reducedMotionMQ && reducedMotionMQ.matches);
-    swTrack.scrollBy({ left: dir * step, behavior: instant ? 'auto' : 'smooth' });
+    let target;
+    if (cards.length) {
+      const baseLeft = cards[0].offsetLeft;
+      const positions = cards.map((c) => Math.max(0, Math.min(maxScroll, c.offsetLeft - baseLeft)));
+      if (dir > 0) {
+        const next = positions.find((p) => p > cur + 8);
+        target = next !== undefined ? next : maxScroll;
+      } else {
+        let prev = 0;
+        for (const p of positions) {
+          if (p < cur - 8) prev = p;
+        }
+        target = prev;
+      }
+    } else {
+      target = Math.max(0, Math.min(maxScroll, cur + dir * 462));
+    }
+    swTrack.scrollTo({ left: target, behavior: instant ? 'auto' : 'smooth' });
   }
   if (swTrack && swPrev && swNext) {
     swPrev.addEventListener('click', () => scrollSwBy(-1));
@@ -646,34 +664,81 @@ export function initSite() {
     window.addEventListener('resize', syncSwNav, { passive: true });
     window.addEventListener('load', syncSwNav, { once: true });
 
-    let swDrag = false, swDragged = false, swStartX = 0, swStartLeft = 0;
+    let swDrag = false, swDragged = false, swCaptured = false, swPointerId = -1, swStartX = 0, swStartLeft = 0;
+    swTrack.addEventListener('dragstart', (e) => e.preventDefault());
     swTrack.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'touch' || e.button !== 0) return;
+      e.preventDefault();
       swDrag = true;
       swDragged = false;
+      swCaptured = false;
+      swPointerId = e.pointerId;
       swStartX = e.clientX;
       swStartLeft = swTrack.scrollLeft;
-      swTrack.classList.add('is-dragging');
     });
-    swTrack.addEventListener('pointermove', (e) => {
-      if (!swDrag) return;
-      const dx = e.clientX - swStartX;
-      if (Math.abs(dx) > 6) swDragged = true;
-      swTrack.scrollLeft = swStartLeft - dx;
-    });
-    const endSwDrag = () => {
-      if (!swDrag) return;
+    const endSwDrag = (e) => {
+      if (!swDrag || (e && e.pointerId !== undefined && e.pointerId !== swPointerId)) return;
       swDrag = false;
+      if (swCaptured) {
+        try { swTrack.releasePointerCapture(swPointerId); } catch {}
+        swCaptured = false;
+      }
+      swPointerId = -1;
       swTrack.classList.remove('is-dragging');
+      if (swDragged) setTimeout(() => { swDragged = false; }, 0);
       syncSwNav();
     };
+    swTrack.addEventListener('pointermove', (e) => {
+      if (!swDrag || e.pointerId !== swPointerId) return;
+      if (!(e.buttons & 1)) { endSwDrag(e); return; }
+      const dx = e.clientX - swStartX;
+      if (!swDragged && Math.abs(dx) > 4) {
+        swDragged = true;
+        swTrack.classList.add('is-dragging');
+        if (!swCaptured) {
+          try { swTrack.setPointerCapture(e.pointerId); swCaptured = true; } catch {}
+        }
+      }
+      if (swDragged) {
+        swTrack.scrollLeft = swStartLeft - dx;
+      }
+    });
     swTrack.addEventListener('pointerup', endSwDrag);
     swTrack.addEventListener('pointercancel', endSwDrag);
-    swTrack.addEventListener('pointerleave', endSwDrag);
+    swTrack.addEventListener('lostpointercapture', endSwDrag);
     swTrack.addEventListener('click', (e) => {
-      if (swDragged) { e.preventDefault(); swDragged = false; }
+      if (swDragged) { e.preventDefault(); e.stopPropagation(); swDragged = false; }
     }, true);
     syncSwNav();
+  }
+
+  // ── Below-the-Fold Background Plate Lazy Loading (saves ~73 KB on cold hero load) ──
+  const lazyBgSections = [$('#workflow'), $('#handoff')].filter(Boolean);
+  if (lazyBgSections.length) {
+    if (typeof IntersectionObserver !== 'undefined') {
+      const bgObs = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('has-bg-loaded');
+            bgObs.unobserve(entry.target);
+          }
+        }
+      }, { rootMargin: '900px 0px' });
+      for (const sec of lazyBgSections) bgObs.observe(sec);
+    } else {
+      for (const sec of lazyBgSections) sec.classList.add('has-bg-loaded');
+    }
+  }
+
+  // ── Command Monolith Subtle Metallic Rim Pointer Tracking (0 rAF, pure CSS vars) ──
+  const monolith = $('#command-monolith');
+  if (monolith) {
+    monolith.addEventListener('pointermove', (e) => {
+      if (isReducedMotion()) return;
+      const r = monolith.getBoundingClientRect();
+      monolith.style.setProperty('--mx', `${(e.clientX - r.left).toFixed(1)}px`);
+      monolith.style.setProperty('--my', `${(e.clientY - r.top).toFixed(1)}px`);
+    }, { passive: true });
   }
 
   // ── Copy Button (Fixed-Width Copy -> Copied, verified write + sr-only status) ──
@@ -699,20 +764,27 @@ export function initSite() {
     }
   }
   const copyBtn = $('#btn-copy');
+  const copyHandBtn = $('#btn-copy-hand');
   const copyStatus = $('#copy-status');
-  let copyTimer = 0;
-  copyBtn.addEventListener('click', async () => {
-    const text = $('#copy-prompt').textContent.trim();
-    const ok = await copyText(text);
-    if (!ok) return;
-    copyBtn.classList.add('is-copied');
-    if (copyStatus) copyStatus.textContent = currentLang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard';
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copyBtn.classList.remove('is-copied');
-      if (copyStatus) copyStatus.textContent = '';
-    }, 1800);
-  });
+  function wireCopyButton(btn, targetSel) {
+    if (!btn) return;
+    let timer = 0;
+    btn.addEventListener('click', async () => {
+      const target = $(targetSel);
+      if (!target) return;
+      const ok = await copyText(target.textContent.trim());
+      if (!ok) return;
+      btn.classList.add('is-copied');
+      if (copyStatus) copyStatus.textContent = currentLang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard';
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        btn.classList.remove('is-copied');
+        if (copyStatus) copyStatus.textContent = '';
+      }, 1800);
+    });
+  }
+  wireCopyButton(copyBtn, '#copy-prompt');
+  wireCopyButton(copyHandBtn, '#hand-install-cmd');
 
   // Initialize language from URL (?lang=en|zh) or localStorage('pi_lang')
   let initLang = 'en';
@@ -743,7 +815,7 @@ export function initSite() {
     warpSettleTimer = setTimeout(() => {
       d.classList.remove('is-warp-landed');
       d.classList.add('is-warp-settled');
-    }, 1850);
+    }, 1300);
   }
 
   function settleWarpNow() {

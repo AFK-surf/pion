@@ -215,7 +215,7 @@ const MEASURE_VIEWPORT = `(async () => {
   }
 
   // Zero text clipping in critical controls (nav items, buttons, laptop bar, pills, metric heads)
-  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-mode, .ar-replay, .ar-title, .win-pill, .copy-btn';
+  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-mode, .ar-replay, .ar-title, .win-pill, .copy-btn, .copy-btn-mini';
   for (const el of document.querySelectorAll(clipSel)) {
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.1) continue;
@@ -264,7 +264,7 @@ const MEASURE_VIEWPORT = `(async () => {
     ['ar-bar', '.ar-bar > *'],
     ['speed-metrics', '.metric-rows > .metric-row'],
     ['handoff', '.handoff-inner > :not(footer):not(.sec-bg-img)'],
-    ['footer', '.site-footer > *'],
+    ['footer', '.footer-inner > *'],
   ];
   const overlap = (a, b) => a.right > b.left + 1 && b.right > a.left + 1 && a.bottom > b.top + 1 && b.bottom > a.top + 1;
   for (const [label, sel] of overlapGroups) {
@@ -315,7 +315,7 @@ const CHECK_CONTRAST = `(() => {
     return bg;
   };
   const decoSel = '.sec-kicker, .ar-col-head, .ar-bar-row, .ar-title, .ar-wt-task, .win-title, .monolith-caption, .tool-cli-strip, .sw-cli-pills, .scale-name, .scale-num, .diff-row span, .ar-step-ms, .footer-links';
-  const roots = ['#tooling', '#speed', '#software', '.wf-window', '.ar-app', '.copy-box', '.handoff-hand', '.site-footer'];
+  const roots = ['#tooling', '#speed', '#software', '.wf-window', '.ar-app', '.command-monolith', '.copy-box', '.handoff-hand', '.site-footer'];
   const out = [];
   for (const rSel of roots) {
     const root = document.querySelector(rSel);
@@ -484,12 +484,74 @@ try {
     document.querySelector('[data-ar-mode="pion"]').click();
     api.setAgentProgress(1);
     document.querySelector('[data-lang-btn="en"]').click();
-    window.scrollTo(0, 0);
+    window.scrollTo({ top: 0, behavior: 'instant' });
     window.dispatchEvent(new Event('scroll'));
 
     return out;
   })()`);
   for (const f of interFails) fails.push(`interactive: ${f}`);
+
+  // 3b. Real desktop mouse drag on Section 04 #sw-track image (CDP Input.dispatchMouseEvent)
+  {
+    const dragInfo = await pg.evaluate(`(async () => {
+      const swTrack = document.getElementById('sw-track');
+      const img = swTrack && swTrack.querySelector('.sw-item img');
+      if (!swTrack || !img) return { err: 'missing #sw-track or .sw-item img' };
+      swTrack.scrollIntoView({ behavior: 'instant', block: 'center' });
+      swTrack.scrollLeft = 0;
+      await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      window.__swDragStartFired = false;
+      const onDragStart = () => { window.__swDragStartFired = true; };
+      swTrack.addEventListener('dragstart', onDragStart);
+      const r = img.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width * 0.55), y: Math.round(r.top + r.height * 0.5) };
+    })()`);
+    if (dragInfo.err) {
+      fails.push(`sw-track drag: ${dragInfo.err}`);
+    } else {
+      const { x, y } = dragInfo;
+      // 3b-1: Plain hover move (buttons: 0) must not scroll #sw-track
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x - 140, y, button: 'none', buttons: 0 });
+      const hoverLeft = await pg.evaluate(`document.getElementById('sw-track').scrollLeft`);
+      if (hoverLeft !== 0) fails.push(`sw-track hover move (buttons: 0) unexpectedly scrolled to ${hoverLeft}`);
+
+      // 3b-2: Plain click (no drag) must NOT be defaultPrevented so card links still open
+      await pg.evaluate(`(() => {
+        window.__swPlainClickPrevented = null;
+        const item = document.querySelector('#sw-track .sw-item');
+        item.addEventListener('click', (e) => { window.__swPlainClickPrevented = e.defaultPrevented; e.preventDefault(); }, { once: true });
+      })()`);
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+      await pg.call('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+      const plainClickPrevented = await pg.evaluate(`window.__swPlainClickPrevented`);
+      if (plainClickPrevented !== false) fails.push(`sw-track plain click was unexpectedly prevented (got ${plainClickPrevented})`);
+
+      // 3b-3: Dragging left 240px scrolls > 80px, fires zero native dragstart, and suppresses the post-drag click
+      await pg.evaluate(`(() => {
+        window.__swPostDragClickReachedItem = false;
+        const item = document.querySelector('#sw-track .sw-item');
+        if (item) item.addEventListener('click', (e) => { window.__swPostDragClickReachedItem = true; e.preventDefault(); }, { once: true });
+      })()`);
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+      await pg.call('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+      for (let step = 1; step <= 8; step++) {
+        await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x - Math.round((240 * step) / 8), y, button: 'left', buttons: 1 });
+      }
+      await pg.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x - 240, y, button: 'left', buttons: 0, clickCount: 1 });
+      const dragRes = await pg.evaluate(`(() => {
+        const swTrack = document.getElementById('sw-track');
+        const left = swTrack ? swTrack.scrollLeft : 0;
+        if (swTrack) swTrack.scrollLeft = 0;
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        return { left, nativeDrag: !!window.__swDragStartFired, postDragClickReachedItem: !!window.__swPostDragClickReachedItem };
+      })()`);
+      if (!(dragRes.left > 80)) fails.push(`sw-track mouse drag did not scroll > 80px (got ${dragRes.left})`);
+      if (dragRes.nativeDrag) fails.push('sw-track mouse drag triggered native HTML5 dragstart');
+      if (dragRes.postDragClickReachedItem) fails.push('sw-track post-drag click was not suppressed');
+    }
+  }
 
   // 4. URL ?lang=zh direct load opens in Chinese.
   await pg.navigate(`${base}?lang=zh`);
