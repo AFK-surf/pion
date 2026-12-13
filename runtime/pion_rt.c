@@ -154,15 +154,15 @@ typedef struct {
 
 /* #thread_local slot; st: 0 unset, 1 initializing, 2 scalar, 3 object. */
 typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
-/* What the thread-exit hook needs, on the heap: macOS may free the
- * _Thread_local block before other pthread key destructors run. */
-typedef struct PionThreadExit {
-    PionTlSlot *tl;
-    uint32_t tl_cap, tid;
-#if PION_USE_SLAB
-    PionSlabTLS *slab;
+/* Lock-free hardware thread-pointer -> PionThreadTLS cache (Android arm64 .so
+ * avoids Bionic's global-dynamic tlsdesc_resolver_dynamic on hot paths). */
+#ifndef PION_TP_CACHE
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define PION_TP_CACHE 1
+#else
+#define PION_TP_CACHE 0
 #endif
-} PionThreadExit;
+#endif
 /* #thread_local slot ids, the ST owner claim, and the thread-exit hook key
  * (created lazily via pthread_once on POSIX; Windows uses a .CRT$XLB TLS callback). */
 static struct {
@@ -184,13 +184,13 @@ static _Atomic uint32_t g_pion_mt = 0;
 static _Atomic uint32_t g_next_tid = 2;
 static _Thread_local PionThreadTLS tls_state;
 
+#if !PION_TP_CACHE
 static PION_NOINLINE PION_MINSIZE PionThreadTLS *pion_tls_raw(void) {
     return &tls_state;
 }
-
-
-
-
+#else
+static PION_NOINLINE PION_HOT PionThreadTLS *pion_tls_raw(void);
+#endif
 static inline PionHeader *pion_hdr(void *obj) {
     return ((PionHeader *)obj) - 1;
 }
@@ -338,6 +338,92 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_free(void *p) {
 }
 #endif
 
+/* What the thread-exit hook needs, on the heap: macOS may free the
+ * _Thread_local block before other pthread key destructors run. */
+typedef struct PionThreadExit {
+    PionTlSlot *tl;
+    uint32_t tl_cap, tid;
+#if PION_USE_SLAB
+    PionSlabTLS *slab;
+#endif
+#if PION_TP_CACHE
+    int32_t tp_slot;
+#endif
+} PionThreadExit;
+
+#if PION_TP_CACHE
+#if defined(__GNUC__) || defined(__clang__)
+#define PION_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define PION_ALWAYS_INLINE inline
+#endif
+
+static PION_ALWAYS_INLINE uintptr_t pion_hw_tp(void) {
+    uintptr_t tp;
+#if defined(__aarch64__) && defined(__linux__)
+    __asm__("mrs %0, tpidr_el0" : "=r"(tp));
+#elif defined(__x86_64__) && defined(__linux__)
+    __asm__("mov %%fs:0, %0" : "=r"(tp));
+#else
+#error "PION_TP_CACHE requires Linux/Android aarch64 or Linux x86_64"
+#endif
+    return tp;
+}
+
+typedef struct {
+    _Atomic uintptr_t tp;   /* 0 = empty, 1 = transitional lock, else live hw TP */
+    PionThreadTLS *tls;     /* written only while tp == 1; read only by thread with hw_tp == tp */
+} PionTpSlot;
+#define PION_TP_SLOTS 64u
+#define PION_TP_MASK  (PION_TP_SLOTS - 1u)
+static PionTpSlot g_tp_cache[PION_TP_SLOTS];
+
+static PION_COLD PION_MINSIZE int32_t pion_tp_cache_attach(PionThreadTLS *tls) {
+    uintptr_t tp = pion_hw_tp();
+    if (tp <= 1u) return -1;
+    size_t h = ((tp >> 12) ^ (tp >> 6)) & PION_TP_MASK;
+    for (size_t p = 0u; p < 4u; p++) {
+        size_t idx = (h + p) & PION_TP_MASK;
+        uintptr_t exp = 0u;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_tp_cache[idx].tp, &exp, (uintptr_t)1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            g_tp_cache[idx].tls = tls;
+            atomic_store_explicit(&g_tp_cache[idx].tp, tp, memory_order_release);
+            return (int32_t)idx;
+        }
+    }
+    return -1;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_slow_addr(void) {
+    return &tls_state;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_raw_slow(uintptr_t tp, size_t h) {
+    if (tp > 1u) {
+        for (size_t p = 1u; p < 4u; p++) {
+            size_t idx = (h + p) & PION_TP_MASK;
+            if (atomic_load_explicit(&g_tp_cache[idx].tp, memory_order_relaxed) == tp) {
+                return g_tp_cache[idx].tls;
+            }
+        }
+    }
+    return pion_tls_slow_addr();
+}
+
+static PION_NOINLINE PION_HOT PionThreadTLS *pion_tls_raw(void) {
+    uintptr_t tp = pion_hw_tp();
+    size_t h = ((tp >> 12) ^ (tp >> 6)) & PION_TP_MASK;
+    if (__builtin_expect(
+            tp > 1u &&
+            atomic_load_explicit(&g_tp_cache[h].tp, memory_order_relaxed) == tp, 1)) {
+        return g_tp_cache[h].tls;
+    }
+    return pion_tls_raw_slow(tp, h);
+}
+#endif
+
 static void pion_thread_exit(void *arg);
 
 #ifndef _WIN32
@@ -361,11 +447,18 @@ static inline void pion_tls_attach(PionThreadTLS *tls) {
     pthread_once(&g_tl.key_once, pion_tl_key_init);
     if (!g_tl.key_ok || pthread_setspecific(g_tl.key, ed) != 0) pion_oom();
 #endif
+#if PION_TP_CACHE
+    ed->tp_slot = ((uintptr_t)tls->tl != 1u) ? pion_tp_cache_attach(tls) : -1;
+#endif
     tls->ed = ed;
 }
 
 static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
+#if PION_TP_CACHE
+    PionThreadTLS *tls = pion_tls_slow_addr();
+#else
     PionThreadTLS *tls = pion_tls_raw();
+#endif
     /* Every thread that runs MT code (or owns #thread_local slots) gets a tid
      * (lazily, foreign threads included) and its exit hook once. */
     if (__builtin_expect(!tls->ed, 0)) {
@@ -381,10 +474,30 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
     return tls;
 }
 
-#if defined(__aarch64__) && defined(__linux__)
+#if PION_TP_CACHE || (defined(__aarch64__) && defined(__linux__))
 #define PION_TLS_HOT() pion_tls_raw()
 #else
 #define PION_TLS_HOT() (&tls_state)
+#endif
+
+#if PION_TP_CACHE
+static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_cur_tid_slow(uintptr_t tp, size_t h) {
+    if (tp > 1u) {
+        for (size_t p = 1u; p < 4u; p++) {
+            size_t idx = (h + p) & PION_TP_MASK;
+            if (atomic_load_explicit(&g_tp_cache[idx].tp, memory_order_relaxed) == tp) {
+                PionThreadTLS *tls = g_tp_cache[idx].tls;
+                if (tls != NULL && tls->tid != 0u) return (uint64_t)tls->tid;
+                break;
+            }
+        }
+    }
+    PionThreadTLS *stls = pion_tls_slow_addr();
+    if (stls->tid != 0u && (uintptr_t)stls->tl == 1u) {
+        return (uint64_t)stls->tid;
+    }
+    return (uint64_t)pion_tls_mt()->tid;
+}
 #endif
 
 /* Hot: inline RC prologues call it once per function in MT mode to cache the
@@ -393,11 +506,26 @@ PION_HOT uint64_t pion_cur_tid(void) {
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
         return 1u;
     }
+#if PION_TP_CACHE
+    uintptr_t tp = pion_hw_tp();
+    size_t h = ((tp >> 12) ^ (tp >> 6)) & PION_TP_MASK;
+    if (__builtin_expect(
+            tp > 1u &&
+            atomic_load_explicit(&g_tp_cache[h].tp, memory_order_relaxed) == tp, 1)) {
+        PionThreadTLS *tls = g_tp_cache[h].tls;
+        if (__builtin_expect(tls != NULL, 1)) {
+            uint32_t t = tls->tid;
+            if (__builtin_expect(t != 0u, 1)) return (uint64_t)t;
+        }
+    }
+    return pion_cur_tid_slow(tp, h);
+#else
     uint32_t t = PION_TLS_HOT()->tid;
     if (__builtin_expect(t == 0u, 0)) {
         t = pion_tls_mt()->tid;
     }
     return (uint64_t)t;
+#endif
 }
 
 
@@ -1944,6 +2072,11 @@ PION_MINSIZE void pion_enter_mt(void) {
 
 static PION_MINSIZE void pion_thread_exit(void *arg) {
     PionThreadExit *ed = (PionThreadExit *)arg;
+#if PION_TP_CACHE
+    if (ed->tp_slot >= 0) {
+        atomic_store_explicit(&g_tp_cache[ed->tp_slot].tp, (uintptr_t)0u, memory_order_release);
+    }
+#endif
     /* Runs on the exiting thread, whose TLS block may already be a fresh one
      * (macOS): restore the owner identity from the hook data. */
     PionThreadTLS *tls = pion_tls_raw();
@@ -1954,11 +2087,18 @@ static PION_MINSIZE void pion_thread_exit(void *arg) {
     /* Drop #thread_local objects while the slab is live; later accesses trap. */
     tls->tl = (PionTlSlot *)(uintptr_t)1u;
     tls->tl_cap = 0u;
+#if PION_TP_CACHE
+    tls->ed = ed;
+#else
     tls->ed = NULL;
+#endif
     for (uint32_t i = 0; i < ed->tl_cap; i++) {
         if (ed->tl[i].st == 3u) pion_rc_dec((void *)(uintptr_t)ed->tl[i].val);
     }
     pion_rt_free(ed->tl);
+#if PION_TP_CACHE
+    tls->ed = NULL;
+#endif
 #if PION_USE_SLAB
     pion_slab_thread_cleanup(ed->slab);
 #endif

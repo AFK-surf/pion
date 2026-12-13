@@ -10021,6 +10021,221 @@ static void test_st_frozen_array_med_trim_drop(void) {
     printf("[PASS] st_frozen_array_med_trim_drop (ST trim + frozen Array[Bytes(16384)] drop)\n");
 }
 
+/* ============================================================================
+ * TP Cache: ST -> MT transition, 80-thread concurrent overflow (>64 slots),
+ * multi-round thread churn (TCB reuse), and pion_cur_tid() during exit drops.
+ * ============================================================================ */
+
+typedef struct TpChurnObj {
+    uint64_t expected_tid;
+} TpChurnObj;
+
+static uint32_t g_tp_churn_tl_cell = 0;
+static _Atomic int64_t g_tp_churn_exit_drops = 0;
+static _Atomic int64_t g_tp_churn_exit_tid_ok = 0;
+static _Atomic uint64_t g_tp_churn_tids[80];
+static _Atomic uint32_t g_tp_churn_idx = 0;
+static void *g_tp_churn_ready_ch = NULL;
+static void *g_tp_churn_go_ch = NULL;
+
+static void tp_churn_obj_drop(void *payload) {
+    TpChurnObj *o = (TpChurnObj *)payload;
+    /* Calling pion_cur_tid() inside a #thread_local exit destructor exercises
+     * the post-slot-clear fallback path in pion_thread_exit(). */
+    uint64_t cur = pion_cur_tid();
+    if (cur == o->expected_tid && cur > 1u) {
+        atomic_fetch_add_explicit(&g_tp_churn_exit_tid_ok, 1, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&g_tp_churn_exit_drops, 1, memory_order_relaxed);
+}
+
+static uint64_t tp_churn_tl_init(void) {
+    TpChurnObj *o = (TpChurnObj *)pion_alloc((uint32_t)sizeof(TpChurnObj), PION_TAG_STRUCT, tp_churn_obj_drop);
+    o->expected_tid = pion_cur_tid();
+    return (uint64_t)(uintptr_t)o;
+}
+
+static void tp_churn_worker(void *env) {
+    (void)env;
+    uint64_t tid0 = pion_cur_tid();
+    assert(tid0 > 1u);
+    for (int i = 0; i < 64; i++) {
+        assert(pion_cur_tid() == tid0);
+    }
+
+    uint32_t slot = atomic_fetch_add_explicit(&g_tp_churn_idx, 1u, memory_order_relaxed);
+    assert(slot < 80u);
+    atomic_store_explicit(&g_tp_churn_tids[slot], tid0, memory_order_relaxed);
+
+    /* Bind a #thread_local RC object whose drop calls pion_cur_tid(). */
+    TpChurnObj *tl_obj = (TpChurnObj *)(uintptr_t)pion_tl_get(&g_tp_churn_tl_cell, tp_churn_tl_init, 1);
+    assert(tl_obj != NULL && tl_obj->expected_tid == tid0);
+    assert(pion_hdr_owner(tl_obj) == (uint32_t)tid0);
+
+    /* Hold all 80 workers live simultaneously to exceed the 64-slot TP cache. */
+    assert(pion_chan_send(g_tp_churn_ready_ch, (int64_t)tid0) == 1);
+    int64_t go_val = 0;
+    assert(pion_chan_recv(g_tp_churn_go_ch, &go_val) == 1 && go_val == 1);
+
+    /* Re-verify tid stability, local RC alloc/freeze/drop, and TLS after barrier. */
+    for (int i = 0; i < 64; i++) {
+        assert(pion_cur_tid() == tid0);
+    }
+    void *n = test_node_new((int64_t)tid0, NULL);
+    assert(pion_hdr_owner(n) == (uint32_t)tid0);
+    pion_rc_freeze(n);
+    assert(pion_hdr_owner(n) == 0u);
+    pion_rc_dec(n);
+    assert((TpChurnObj *)(uintptr_t)pion_tl_get(&g_tp_churn_tl_cell, tp_churn_tl_init, 1) == tl_obj);
+}
+
+static void test_mt_tp_cache_churn(void) {
+    const int kRounds = 3;
+    const int kThreads = 80; /* > 64 TP cache slots to exercise 4-probe overflow */
+    pion_enter_mt();
+    for (int i = 0; i < 1000; i++) {
+        assert(pion_cur_tid() == 1u);
+    }
+
+    for (int r = 0; r < kRounds; r++) {
+        atomic_store_explicit(&g_tp_churn_idx, 0u, memory_order_relaxed);
+        int64_t drops0 = atomic_load_explicit(&g_tp_churn_exit_drops, memory_order_relaxed);
+        int64_t tid_ok0 = atomic_load_explicit(&g_tp_churn_exit_tid_ok, memory_order_relaxed);
+        int64_t node_drops0 = atomic_load_explicit(&g_drop_count, memory_order_relaxed);
+
+        g_tp_churn_ready_ch = pion_chan_new(kThreads, 0);
+        g_tp_churn_go_ch = pion_chan_new(kThreads, 0);
+        void *env = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+        void *sc = pion_scope_begin();
+        for (int i = 0; i < kThreads; i++) {
+            pion_scope_spawn(sc, tp_churn_worker, env);
+        }
+        /* Wait until all 80 threads are live concurrently, then release them. */
+        for (int i = 0; i < kThreads; i++) {
+            int64_t v = 0;
+            assert(pion_chan_recv(g_tp_churn_ready_ch, &v) == 1 && v > 1);
+        }
+        for (int i = 0; i < kThreads; i++) {
+            assert(pion_chan_send(g_tp_churn_go_ch, 1) == 1);
+        }
+        pion_scope_end(sc);
+        pion_rc_dec(env);
+        pion_rc_dec(g_tp_churn_ready_ch);
+        pion_rc_dec(g_tp_churn_go_ch);
+        g_tp_churn_ready_ch = NULL;
+        g_tp_churn_go_ch = NULL;
+
+        /* Verify all 80 worker tids were unique and exit drops completed cleanly. */
+        assert(atomic_load_explicit(&g_tp_churn_idx, memory_order_relaxed) == (uint32_t)kThreads);
+        for (int i = 0; i < kThreads; i++) {
+            uint64_t ti = atomic_load_explicit(&g_tp_churn_tids[i], memory_order_relaxed);
+            assert(ti > 1u);
+            for (int j = i + 1; j < kThreads; j++) {
+                assert(ti != atomic_load_explicit(&g_tp_churn_tids[j], memory_order_relaxed));
+            }
+        }
+        assert(atomic_load_explicit(&g_tp_churn_exit_drops, memory_order_relaxed) - drops0 == kThreads);
+        assert(atomic_load_explicit(&g_tp_churn_exit_tid_ok, memory_order_relaxed) - tid_ok0 == kThreads);
+        assert(atomic_load_explicit(&g_drop_count, memory_order_relaxed) - node_drops0 == kThreads);
+        assert(pion_cur_tid() == 1u);
+    }
+    printf("[PASS] mt_tp_cache_churn (%d rounds x %d live threads, >64 overflow + exit-drop tid)\n",
+           kRounds, kThreads);
+}
+
+#ifndef _WIN32
+static uint32_t g_tp_large_tl_cell = 0;
+static _Atomic int64_t g_tp_large_exit_ok = 0;
+
+typedef struct TpLargeObj {
+    uint64_t expected_tid;
+    uint8_t pad[2048]; /* > 1024 B so worker thread never initializes tls->slab before exit */
+} TpLargeObj;
+
+static void tp_large_obj_drop(void *payload) {
+    TpLargeObj *o = (TpLargeObj *)payload;
+    uint64_t tid = pion_cur_tid();
+    assert(tid == o->expected_tid && tid > 1u);
+    /* Allocate a small slab object for the first time during #thread_local exit drop:
+     * exercises lazy slab init while tls->ed is kept live until pion_slab_thread_cleanup. */
+    void *small = pion_alloc(32u, PION_TAG_STRUCT, NULL);
+    assert(small != NULL && pion_hdr_owner(small) == (uint32_t)tid);
+    pion_rc_dec(small);
+    assert(pion_cur_tid() == tid);
+    atomic_fetch_add_explicit(&g_tp_large_exit_ok, 1, memory_order_relaxed);
+}
+
+static uint64_t tp_large_tl_init(void) {
+    TpLargeObj *o = (TpLargeObj *)pion_alloc((uint32_t)sizeof(TpLargeObj), PION_TAG_STRUCT, tp_large_obj_drop);
+    o->expected_tid = pion_cur_tid();
+    return (uint64_t)(uintptr_t)o;
+}
+
+static void *tp_large_exit_thread(void *arg) {
+    (void)arg;
+    /* Touch only a >1024 B #thread_local object so tls->slab stays NULL until exit drop. */
+    TpLargeObj *o = (TpLargeObj *)(uintptr_t)pion_tl_get(&g_tp_large_tl_cell, tp_large_tl_init, 1);
+    assert(o != NULL && o->expected_tid > 1u && pion_cur_tid() == o->expected_tid);
+    return NULL;
+}
+
+static void *tp_foreign_pthread_worker(void *arg) {
+    uint64_t *out_tid = (uint64_t *)arg;
+    /* Raw external pthread: first runtime entry is pion_cur_tid() directly. */
+    uint64_t t0 = pion_cur_tid();
+    assert(t0 > 1u);
+    for (int i = 0; i < 256; i++) {
+        assert(pion_cur_tid() == t0);
+    }
+    void *n = test_node_new((int64_t)t0, NULL);
+    assert(pion_hdr_owner(n) == (uint32_t)t0);
+    pion_rc_dec(n);
+    assert(pion_cur_tid() == t0);
+    *out_tid = t0;
+    return NULL;
+}
+#endif
+
+static void test_tp_cache_exit_alloc_and_foreign(void) {
+#ifndef _WIN32
+    int64_t ok0 = atomic_load_explicit(&g_tp_large_exit_ok, memory_order_relaxed);
+    for (int i = 0; i < 8; i++) {
+        pthread_t th;
+        assert(pthread_create(&th, NULL, tp_large_exit_thread, NULL) == 0);
+        assert(pthread_join(th, NULL) == 0);
+    }
+    assert(atomic_load_explicit(&g_tp_large_exit_ok, memory_order_relaxed) - ok0 == 8);
+
+    uint64_t tids[16] = {0};
+    for (int i = 0; i < 16; i++) {
+        pthread_t th;
+        assert(pthread_create(&th, NULL, tp_foreign_pthread_worker, &tids[i]) == 0);
+        assert(pthread_join(th, NULL) == 0);
+        assert(tids[i] > 1u);
+        for (int j = 0; j < i; j++) assert(tids[i] != tids[j]);
+    }
+    assert(pion_cur_tid() == 1u);
+#endif
+    printf("[PASS] tp_cache_exit_alloc_and_foreign (large-only #thread_local exit slab alloc + raw pthread attach)\n");
+}
+
+static void test_tp_cache_st_to_mt(void) {
+    /* Fresh process starts in ST mode. */
+    assert(pion_mt_flag == 0u);
+    for (int i = 0; i < 64; i++) {
+        assert(pion_cur_tid() == 1u);
+    }
+    pion_enter_mt();
+    assert(pion_mt_flag == 1u);
+    /* First MT call attaches main thread into TP cache; subsequent calls hit fast path. */
+    for (int i = 0; i < 1000; i++) {
+        assert(pion_cur_tid() == 1u);
+    }
+    test_mt_tp_cache_churn();
+    test_tp_cache_exit_alloc_and_foreign();
+    printf("[PASS] tp_cache_st_to_mt (ST -> MT attach + churn + exit-alloc + foreign pthread)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -10072,6 +10287,9 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--slab-short-lived") == 0) {
             test_mt_slab_short_lived_bounded(10000);
+            return 0;
+        } else if (strcmp(argv[i], "--tp-cache") == 0) {
+            test_tp_cache_st_to_mt();
             return 0;
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
@@ -10162,6 +10380,8 @@ int main(int argc, char **argv) {
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
     test_mt_trim_epoch_and_allocator_stats();
     test_mt_allocator_stats_concurrent_race();
+    test_mt_tp_cache_churn();
+    test_tp_cache_exit_alloc_and_foreign();
 
     if (run_bench) {
         run_slab_bench();

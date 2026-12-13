@@ -95,6 +95,21 @@ fi
 "$OUT_DIR/test_rt_o2" --tl-owner-exit
 "$OUT_DIR/test_rt_o2" --tl-mt-first-exit
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
+"$OUT_DIR/test_rt_o2" --tp-cache
+if [ "$(uname -s)" = "Linux" ]; then
+    case "$(uname -m)" in
+        x86_64|aarch64|arm64)
+            "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+            "$OUT_DIR/test_rt_tpc_o2" --tp-cache
+            "$OUT_DIR/test_rt_tpc_o2" --tl-st-foreign
+            "$OUT_DIR/test_rt_tpc_o2" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_o2" --tl-owner-exit
+            "$OUT_DIR/test_rt_tpc_o2" --tl-mt-first-exit
+            "$OUT_DIR/test_rt_tpc_o2" --tl-seq-handoff
+            ;;
+    esac
+fi
 if "$OUT_DIR/test_rt_o2" --tl-reentry 2>"$OUT_DIR/tl_reentry.err" || ! grep -q '#thread_local reentry' "$OUT_DIR/tl_reentry.err"; then
     echo "FAIL: recursive #thread_local init did not trap" >&2
     exit 1
@@ -203,7 +218,22 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$OUT_DIR/test_rt_tsan" --tl-owner-exit
 "$OUT_DIR/test_rt_tsan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_tsan" --tl-seq-handoff
+"$OUT_DIR/test_rt_tsan" --tp-cache
 "$OUT_DIR/test_rt_tsan" --scope-reap
+if [ "$(uname -s)" = "Linux" ]; then
+    case "$(uname -m)" in
+        x86_64|aarch64|arm64)
+            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
+            "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
+            "$OUT_DIR/test_rt_tpc_tsan" --tl-st-foreign
+            "$OUT_DIR/test_rt_tpc_tsan" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_tsan" --tl-owner-exit
+            "$OUT_DIR/test_rt_tpc_tsan" --tl-mt-first-exit
+            "$OUT_DIR/test_rt_tpc_tsan" --tl-seq-handoff
+            ;;
+    esac
+fi
 }
 
 step_asan() {
@@ -216,6 +246,21 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$OUT_DIR/test_rt_asan" --tl-owner-exit
 "$OUT_DIR/test_rt_asan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_asan" --tl-seq-handoff
+"$OUT_DIR/test_rt_asan" --tp-cache
+if [ "$(uname -s)" = "Linux" ]; then
+    case "$(uname -m)" in
+        x86_64|aarch64|arm64)
+            "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
+            "$OUT_DIR/test_rt_tpc_asan" --tp-cache
+            "$OUT_DIR/test_rt_tpc_asan" --tl-st-foreign
+            "$OUT_DIR/test_rt_tpc_asan" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_asan" --tl-owner-exit
+            "$OUT_DIR/test_rt_tpc_asan" --tl-mt-first-exit
+            "$OUT_DIR/test_rt_tpc_asan" --tl-seq-handoff
+            ;;
+    esac
+fi
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/pion_simd_f32.c" "$RT_DIR/pion_simd_bytes.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
 "$OUT_DIR/test_simd_asan"
