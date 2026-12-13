@@ -372,15 +372,167 @@ export function l $poc_flag_split_diff_cmp(l %x, l %y, l %z, w %take) {
 }
 """)
 
+# 11. zero_struct_ret: 8x storel 0 + 4x storew 0 followed by ret (tests
+#     amd64_share_zero_stores Jret0 dead-register materialization)
+lines = ["export function l $zero_struct_ret(l %p) {", "@start"]
+for off in range(0, 64, 8):
+    lines.append(f"  %q{off} =l add %p, {off}")
+    lines.append(f"  storel 0, %q{off}")
+for off in range(64, 80, 4):
+    lines.append(f"  %w{off} =l add %p, {off}")
+    lines.append(f"  storew 0, %w{off}")
+lines.append("  ret 42")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 12. zero_struct_call: 8x storel 0 followed by Ocall (tests Ocall dead proof
+#     and preservation of call arguments)
+lines = ["export function l $zero_struct_call(l %p, l %x) {", "@start"]
+for off in range(0, 64, 8):
+    lines.append(f"  %q{off} =l add %p, {off}")
+    lines.append(f"  storel 0, %q{off}")
+lines.append("  %r =l call $mix3(l %x, l 13, l 29)")
+lines.append("  ret %r")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 13. zero_live_flags: live EFLAGS across zero stores (must NOT clobber flags)
+out.append("""
+export function l $zero_live_flags(l %p, l %a, l %b) {
+@start
+  %gt =w csgtl %a, %b
+  %p1 =l add %p, 8
+  storel 0, %p
+  storel 0, %p1
+  jnz %gt, @yes, @no
+@yes
+  ret 1
+@no
+  ret 0
+}
+""")
+
+# 14. loop_vs_cold_backjump: true single-depth loop header (1 < loop < 100) vs
+#     non-loop cold-block back-jump (loop == 1) to verify bounded `.p2align 4,,7`
+out.append("""
+export function l $loop_vs_cold_backjump(l %n) {
+@start
+  %neg =w csltl %n, 0
+  jnz %neg, @_rcd_slow_cold, @merge
+@merge
+  %v =l phi @start %n, @_rcd_slow_cold 5
+  jmp @loop
+@loop
+  %i =l phi @merge 0, @loop %i1
+  %s =l phi @merge 0, @loop %s1
+  %s1 =l add %s, %i
+  %i1 =l add %i, 1
+  %c =w csltl %i1, %v
+  jnz %c, @loop, @done
+@done
+  ret %s1
+@_rcd_slow_cold
+  jmp @merge
+}
+""")
+
+# 15. nested_loop_align: outer loop (loop == 10 -> `.p2align 4,,7`) + inner
+#     nested loop (loop >= 100 -> full `.p2align 4`)
+out.append("""
+export function l $nested_loop_align(l %n, l %m) {
+@start
+  jmp @outer
+@outer
+  %i =l phi @start 0, @outer_next %i1
+  %acc =l phi @start 0, @outer_next %acc_in
+  jmp @inner
+@inner
+  %j =l phi @outer 0, @inner %j1
+  %s =l phi @outer %acc, @inner %s1
+  %p =l add %i, %j
+  %s1 =l add %s, %p
+  %j1 =l add %j, 1
+  %cj =w csltl %j1, %m
+  jnz %cj, @inner, @outer_next
+@outer_next
+  %acc_in =l copy %s1
+  %i1 =l add %i, 1
+  %ci =w csltl %i1, %n
+  jnz %ci, @outer, @done
+@done
+  ret %acc_in
+}
+""")
+
+# 16. void_ret_zero_stores: void function ending with 8x storel 0 + 4x storew 0
+#     + ret (verifies Jret0/void RCall guard and zero-register sharing on both
+#     amd64_sysv and amd64_win)
+lines = ["export function $void_ret_zero_stores(l %p) {", "@start"]
+for off in range(0, 64, 8):
+    lines.append(f"  %q{off} =l add %p, {off}")
+    lines.append(f"  storel 0, %q{off}")
+for off in range(64, 80, 4):
+    lines.append(f"  %w{off} =l add %p, {off}")
+    lines.append(f"  storew 0, %w{off}")
+lines.append("  ret")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 17. ret_live_rax_zero_stores: call leaves return value live in %rax across
+#     4x storel 0 before returning (including simpljmp-folded jmp @empty_ret);
+#     must share a zero reg WITHOUT clobbering %rax
+lines = [
+    "export function l $ret_live_rax_zero_stores(l %a, l %b, l %p, w %sel) {",
+    "@start",
+    "  %v =l call $mix3(l %a, l %b, l 91)",
+    "  jnz %sel, @branch_a, @branch_b",
+    "@branch_a",
+]
+for off in range(0, 32, 8):
+    lines.append(f"  %pa{off} =l add %p, {off}")
+    lines.append(f"  storel 0, %pa{off}")
+lines.append("  ret %v")
+lines.append("@branch_b")
+for off in range(0, 32, 8):
+    lines.append(f"  %pb{off} =l add %p, {off}")
+    lines.append(f"  storel 0, %pb{off}")
+lines.append("  %v2 =l add %v, 1")
+lines.append("  ret %v2")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 18. ret_live_pair_zero_stores: 16B struct return (RAX+RDX on amd64_sysv)
+#     live across 4x storel 0 before ret; must preserve both RAX and RDX
+out.append("""
+type :pair16 = { l, l }
+export function :pair16 $ret_live_pair_zero_stores(l %a, l %b, l %p) {
+@start
+  %s =l alloc8 16
+  %x0 =l call $mix3(l %a, l %b, l 17)
+  %x1 =l call $mix3(l %b, l %a, l 31)
+  storel %x0, %s
+  %s1 =l add %s, 8
+  storel %x1, %s1
+  %p1 =l add %p, 8
+  %p2 =l add %p, 16
+  %p3 =l add %p, 24
+  storel 0, %p
+  storel 0, %p1
+  storel 0, %p2
+  storel 0, %p3
+  ret %s
+}
+""")
+
 with open(sys.argv[1], "w") as f:
     f.write("\n".join(out) + "\n")
 PYEOF
 
-# 1. Verify all 6 targets with -K (backend contract check)
-for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+# 1. Verify all 7 targets with -K (backend contract check)
+for TGT in amd64_sysv amd64_apple amd64_win arm64 arm64_apple arm64_win rv64; do
   "$QBE" -K -t "$TGT" -o "$TMP_DIR/$TGT.s" "$TMP_DIR/stress.ssa"
 done
-echo "p160: all 6 targets -K text emit ok"
+echo "p160: all 7 targets -K text emit ok"
 
 # 2. Verify all 5 --obj targets with -K
 for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
@@ -389,10 +541,11 @@ done
 echo "p160: all 5 targets -K --obj emit ok"
 
 # 3. Verify amd64_sysv frame compaction and disp8(%rbp) placement on multi_phase_spill
-python3 - "$TMP_DIR/amd64_sysv.s" <<'PYEOF'
+python3 - "$TMP_DIR/amd64_sysv.s" "$TMP_DIR/amd64_win.s" <<'PYEOF'
 import re, sys
 
 asm = open(sys.argv[1]).read()
+asm_win = open(sys.argv[2]).read()
 m = re.search(r'multi_phase_spill:.*?(?=/\* end function)', asm, re.S)
 assert m, "multi_phase_spill not found"
 body = m.group(0)
@@ -446,6 +599,36 @@ for raw_ln in body_flg.splitlines():
         assert not cur_cmp, f"poc_flag_split_diff_cmp split cmp across jmp:\n{body_flg}"
     elif ln.startswith('xor'):
         assert not cur_cmp, f"poc_flag_split_diff_cmp clobbered live flags with xor between cmp and setg:\n{body_flg}"
+
+# Verify amd64 zero-store sharing on zero_struct_ret, zero_struct_call, void_ret_zero_stores, ret_live_rax_zero_stores
+for fn in ("zero_struct_ret", "zero_struct_call", "void_ret_zero_stores", "ret_live_rax_zero_stores"):
+    mf = re.search(rf'{fn}:.*?(?=/\* end function)', asm, re.S)
+    assert mf, f"{fn} not found"
+    fbody = mf.group(0)
+    assert "xorl " in fbody, f"expected xorl zero materialization in {fn}:\n{fbody}"
+    assert "movq $0," not in fbody, f"unexpected movq $0 in {fn}:\n{fbody}"
+    assert "movl $0," not in fbody, f"unexpected movl $0 in {fn}:\n{fbody}"
+
+# Also verify void_ret_zero_stores on amd64_win
+mfw = re.search(r'void_ret_zero_stores:.*?(?=/\* end function)', asm_win, re.S)
+assert mfw, "void_ret_zero_stores not found in amd64_win"
+wbody = mfw.group(0)
+assert "xorl " in wbody, f"expected xorl in amd64_win void_ret_zero_stores:\n{wbody}"
+assert "movq $0," not in wbody and "movl $0," not in wbody, f"unexpected imm zero store in amd64_win:\n{wbody}"
+
+# Verify tiered loop alignment: single-depth -> `.p2align 4,,7`, cold backjump -> none, nested inner -> `.p2align 4`
+ml = re.search(r'loop_vs_cold_backjump:.*?(?=/\* end function)', asm, re.S)
+assert ml, "loop_vs_cold_backjump not found"
+lbody = ml.group(0)
+p2s = re.findall(r'\.p2align\b[^\n]*', lbody)
+assert p2s == [".p2align 4,,7"], f"expected single '.p2align 4,,7' in loop_vs_cold_backjump, got {p2s}:\n{lbody}"
+
+mn = re.search(r'nested_loop_align:.*?(?=/\* end function)', asm, re.S)
+assert mn, "nested_loop_align not found"
+nbody = mn.group(0)
+np2s = re.findall(r'\.p2align\b[^\n]*', nbody)
+assert ".p2align 4,,7" in np2s and ".p2align 4" in np2s, f"expected both '.p2align 4,,7' (outer) and '.p2align 4' (inner) in nested_loop_align, got {np2s}:\n{nbody}"
+print("p160: amd64 zero-store sharing & tiered loop alignment (.p2align 4,,7 / .p2align 4) verified")
 PYEOF
 
 # 4. Differential execution against C reference on host (Linux x86_64/arm64 or macOS arm64)
@@ -464,6 +647,15 @@ extern int64_t vararg_dyn_div_shift(int64_t a, int64_t b, int32_t sh, int64_t dy
 extern int64_t hot_alloc_vs_cold_spills(int64_t seed);
 extern int64_t hlt_tail_merge_oob(int64_t x, int64_t len);
 extern int64_t poc_flag_split_diff_cmp(int64_t x, int64_t y, int64_t z, int32_t take);
+extern int64_t zero_struct_ret(void *p);
+extern int64_t zero_struct_call(void *p, int64_t x);
+extern int64_t zero_live_flags(void *p, int64_t a, int64_t b);
+extern int64_t loop_vs_cold_backjump(int64_t n);
+extern int64_t nested_loop_align(int64_t n, int64_t m);
+extern void void_ret_zero_stores(void *p);
+extern int64_t ret_live_rax_zero_stores(int64_t a, int64_t b, void *p, int32_t sel);
+typedef struct { int64_t a; int64_t b; } Pair16;
+extern Pair16 ret_live_pair_zero_stores(int64_t a, int64_t b, void *p);
 
 void trap_oob(int64_t idx, int64_t len) {
     fprintf(stderr, "UNEXPECTED trap_oob(%lld, %lld)\n", (long long)idx, (long long)len);
@@ -675,7 +867,73 @@ int main(void) {
         int64_t e10 = ref_poc_flag_split_diff_cmp(s, s + 3, s - 5);
         if (g10 != e10) { fprintf(stderr, "FAIL poc_flag_split_diff_cmp(%lld): got %lld want %lld\n", (long long)s, (long long)g10, (long long)e10); return 1; }
     }
-    puts("p160 differential ok (10 functions x 6 seeds)");
+    {
+        unsigned char buf[80];
+        for (size_t k = 0; k < sizeof(buf); k++) buf[k] = 0xa5;
+        if (zero_struct_ret(buf) != 42) { fprintf(stderr, "FAIL zero_struct_ret rc\n"); return 1; }
+        for (size_t k = 0; k < sizeof(buf); k++)
+            if (buf[k] != 0) { fprintf(stderr, "FAIL zero_struct_ret byte %zu = %u\n", k, buf[k]); return 1; }
+
+        for (size_t k = 0; k < 64; k++) buf[k] = 0x5a;
+        int64_t gc = zero_struct_call(buf, 12345);
+        int64_t ec = ref_mix3(12345, 13, 29);
+        if (gc != ec) { fprintf(stderr, "FAIL zero_struct_call: got %lld want %lld\n", (long long)gc, (long long)ec); return 1; }
+        for (size_t k = 0; k < 64; k++)
+            if (buf[k] != 0) { fprintf(stderr, "FAIL zero_struct_call byte %zu = %u\n", k, buf[k]); return 1; }
+
+        int64_t pairs[][2] = {{10, 5}, {5, 5}, {5, 10}, {-1, -2}, {-2, -1}};
+        for (size_t k = 0; k < sizeof(pairs)/sizeof(pairs[0]); k++) {
+            int64_t zbuf[2] = { -1, -1 };
+            int64_t gf = zero_live_flags(zbuf, pairs[k][0], pairs[k][1]);
+            int64_t ef = pairs[k][0] > pairs[k][1] ? 1 : 0;
+            if (gf != ef || zbuf[0] != 0 || zbuf[1] != 0) {
+                fprintf(stderr, "FAIL zero_live_flags(%lld,%lld): got %lld want %lld z=(%lld,%lld)\n",
+                    (long long)pairs[k][0], (long long)pairs[k][1], (long long)gf, (long long)ef,
+                    (long long)zbuf[0], (long long)zbuf[1]);
+                return 1;
+            }
+        }
+
+        if (loop_vs_cold_backjump(-3) != 10 || loop_vs_cold_backjump(10) != 45) {
+            fprintf(stderr, "FAIL loop_vs_cold_backjump\n");
+            return 1;
+        }
+        /* sum_{i=0..3} sum_{j=0..4} (i + j) = 5*(0+1+2+3) + 4*(0+1+2+3+4) = 30 + 40 = 70 */
+        if (nested_loop_align(4, 5) != 70) {
+            fprintf(stderr, "FAIL nested_loop_align\n");
+            return 1;
+        }
+
+        for (size_t k = 0; k < sizeof(buf); k++) buf[k] = 0x7e;
+        void_ret_zero_stores(buf);
+        for (size_t k = 0; k < sizeof(buf); k++)
+            if (buf[k] != 0) { fprintf(stderr, "FAIL void_ret_zero_stores byte %zu = %u\n", k, buf[k]); return 1; }
+
+        for (int32_t sel = 0; sel <= 1; sel++) {
+            for (size_t k = 0; k < 32; k++) buf[k] = 0x3c;
+            int64_t gr = ret_live_rax_zero_stores(77, 99, buf, sel);
+            int64_t er = ref_mix3(77, 99, 91) + (sel ? 0 : 1);
+            if (gr != er) {
+                fprintf(stderr, "FAIL ret_live_rax_zero_stores(sel=%d): got %lld want %lld\n", sel, (long long)gr, (long long)er);
+                return 1;
+            }
+            for (size_t k = 0; k < 32; k++)
+                if (buf[k] != 0) { fprintf(stderr, "FAIL ret_live_rax_zero_stores byte %zu\n", k); return 1; }
+        }
+
+        for (size_t k = 0; k < 32; k++) buf[k] = 0x99;
+        Pair16 gp = ret_live_pair_zero_stores(123, 456, buf);
+        int64_t ep0 = ref_mix3(123, 456, 17);
+        int64_t ep1 = ref_mix3(456, 123, 31);
+        if (gp.a != ep0 || gp.b != ep1) {
+            fprintf(stderr, "FAIL ret_live_pair_zero_stores: got (%lld,%lld) want (%lld,%lld)\n",
+                (long long)gp.a, (long long)gp.b, (long long)ep0, (long long)ep1);
+            return 1;
+        }
+        for (size_t k = 0; k < 32; k++)
+            if (buf[k] != 0) { fprintf(stderr, "FAIL ret_live_pair_zero_stores byte %zu\n", k); return 1; }
+    }
+    puts("p160 differential ok (18 functions)");
     return 0;
 }
 CEOF
@@ -718,7 +976,7 @@ if [ -n "$QBE_SAN" ] && [ -x "$QBE_SAN" ]; then
     export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
   fi
   export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
-  for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  for TGT in amd64_sysv amd64_apple amd64_win arm64 arm64_apple arm64_win rv64; do
     "$QBE_SAN" -K -t "$TGT" -o /dev/null "$TMP_DIR/stress.ssa" 2>"$TMP_DIR/san.err"
     if [ -s "$TMP_DIR/san.err" ]; then
       echo "FAIL: p160 QBE_SAN -K -t $TGT produced stderr:" >&2
@@ -734,7 +992,7 @@ if [ -n "$QBE_SAN" ] && [ -x "$QBE_SAN" ]; then
       exit 1
     fi
   done
-  echo "p160: ASan+UBSan QBE 6x -K + 5x --obj ok (stderr empty)"
+  echo "p160: ASan+UBSan QBE 7x -K + 5x --obj ok (stderr empty)"
 fi
 
 echo "PASS: p160_qbe_spill_slot_color"

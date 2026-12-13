@@ -146,10 +146,10 @@ export function l $opt3_long_br(l %x) {
   ret %r
 }
 
-# Opt 4: loop with backedge triggering 16-byte alignment (multi-byte NOPs)
+# Opt 4: loop with backedge triggering bounded 16-byte alignment (pad <= 7, multi-byte NOPs)
 export function l $opt4_loop(l %n) {
 @start
-  %z =l copy 0
+  %z =l copy 1
   jmp @loop
 @loop
   %i =l phi @start 0, @loop %i1
@@ -159,7 +159,8 @@ export function l $opt4_loop(l %n) {
   %cond =w csltl %i1, %n
   jnz %cond, @loop, @exit
 @exit
-  ret %acc1
+  %res =l sub %acc1, 1
+  ret %res
 }
 
 # Opt 5: accumulator ALU imm32 short form

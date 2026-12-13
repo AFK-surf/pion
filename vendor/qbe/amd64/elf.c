@@ -2564,8 +2564,13 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 		uint32_t pc = blocks[fn->start->id].before;
 		for (Blk *b = fn->start; b; b = b->link) {
 			LayoutBlock *l = blocks + b->id;
-			if (l->aligned)
+			if (l->aligned == 2) {
 				pc = (uint32_t)align_up(pc, 16);
+			} else if (l->aligned == 1) {
+				uint32_t pad = (16u - (pc & 15u)) & 15u;
+				if (pad <= 7u)
+					pc += pad;
+			}
 			l->new_start = pc;
 			if (l->has_jtbl) {
 				if (l->limit > l->first) {
@@ -2689,9 +2694,17 @@ amd64_elf_fn(Fn *fn)
 	memset(&e, 0, sizeof e);
 	e.fn = fn;
 
-	uint64_t al = fn->lnk.align > 0 ? (uint64_t)fn->lnk.align : 16ULL;
-	if (al < 16)
-		al = 16;
+	uint64_t al;
+	if (E0.is_coff) {
+		al = fn->lnk.align > 0 ? (uint64_t)fn->lnk.align : 16ULL;
+		if (al < 16)
+			al = 16;
+	} else {
+		/* parse.c sets default fn->lnk.align = 16; keep ELF function
+		 * sections byte-aligned by default and promote on demand
+		 * (4 for inline jump tables, 16 for true loop headers). */
+		al = fn->lnk.align > 16 ? (uint64_t)fn->lnk.align : 1ULL;
+	}
 	int fn_sec = SEC_TEXT;
 	int is_coff_comdat = 0;
 	if (E0.is_coff) {
@@ -2798,14 +2811,26 @@ amd64_elf_fn(Fn *fn)
 		memset(l, 0, sizeof *l);
 		l->before = text_pos();
 		l->first = e.nfixups;
-		if (!E0.is_coff && (lbl || b->npred > 1)) {
+		if (!E0.is_coff && b->loop > 1 && (lbl || b->npred > 1)) {
 			uint p;
 			for (p = 0; p < b->npred; p++)
 				if (b->pred[p]->id >= b->id)
 					break;
 			if (p != b->npred) {
-				l->aligned = 1;
-				sec_align(E0.cur_text_sec, 16);
+				Sec *ts = &E0.secs[E0.cur_text_sec];
+				uint64_t cur = sec_size(ts);
+				uint64_t pad = (16ULL - (cur & 15ULL)) & 15ULL;
+				if (ts->align < 16)
+					ts->align = 16;
+				if (b->loop >= 100) {
+					l->aligned = 2;
+					if (pad > 0)
+						emit_nops(&ts->buf, (size_t)pad);
+				} else {
+					l->aligned = 1;
+					if (pad > 0 && pad <= 7ULL)
+						emit_nops(&ts->buf, (size_t)pad);
+				}
 			}
 		}
 		l->start = blk_off[b->id] = text_pos();
