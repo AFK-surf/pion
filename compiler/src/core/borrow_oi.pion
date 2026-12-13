@@ -11,14 +11,16 @@
 ///| `swap`, `reverse`, builtin `Array.sort`) only moves pointer slots without
 ///| releasing elements, so the borrowed object pointer remains valid.
 ///|
-///| Tarjan memoizes non-generic same-file PIR summaries on `QbeGen.own_rel`.
+///| Tarjan memoizes same-file PIR summaries (non-generic and unconstrained generic,
+///| i.e., `cfi.decl.type_bounds.length() == 0`) on `QbeGen.own_rel`.
 ///| Sibling units use checked PIR summaries for both direct and Tarjan edges.
 ///| Cross-package calls (direct and Tarjan leaf edges; package dependencies are
 ///| acyclic) use trusted PIR-backed `@pir-v1` facts via `borrow_oi_xpkg_eff`
-///| and fail closed to `!T` on missing/untrusted/opaque/generic/HOF entries.
-///| Missing or opaque summaries, generic calls (`targs`/`dicts`),
-///| `#thread_local` reads (`CConst`), `*.take*` uniqueness builtins, sync/concurrency
-///| primitives, closures/dyn calls, `ext:` calls, and custom `Eq` (`==`/`!=`,
+///| and fail closed to `!T` on missing/untrusted/opaque/trait-bounded/HOF entries.
+///| Missing or opaque summaries, trait-bounded generic calls (`dicts` / non-empty
+///| `cfi.decl.type_bounds`), `#thread_local` reads (`CConst`), `*.take*` uniqueness
+///| builtins, sync/concurrency primitives, closures/dyn calls, `ext:` calls, and
+///| custom/generic `Eq` (`==`/`!=`, `contains`/`index_of`, `Map` key lookups,
 ///| including lowered `match` constant patterns) all map to `!T`.
 
 ///|
@@ -227,9 +229,324 @@ fn borrow_oi_has_fn_arg(args : Array[LExpr]) -> Bool {
   false
 }
 
+///| Returns true when `e` is a direct reference to a fresh non-escaping local
+///| array of the callee currently being summarized.
+fn borrow_oi_is_fresh_arr(fresh_arrs : Option[Map[String, Bool]], e : LExpr) -> Bool {
+  match (fresh_arrs, e) {
+    (Some(fm), LVar(v, _)) => fm.contains(v)
+    _ => false
+  }
+}
+
+///|
+fn borrow_oi_is_fresh_arr_init_builtin(b : String) -> Bool {
+  b == "Pion.Array.new" || b == "Pion.Array.with_capacity" || b == "Pion.Array.make" ||
+  b == "Pion.Array.copy" || b == "Pion.FixedArray.make" || b == "Pion.FixedArray.copy" ||
+  b == "Pion.FixedArray.from_array"
+}
+
+///|
+fn borrow_oi_is_fresh_arr_recv_builtin(b : String) -> Bool {
+  let m = borrow_oi_after_dot(b)
+  if starts_with_str(b, "Pion.Array.") {
+    m == "get" || m == "length" || m == "is_empty" || m == "first" || m == "last" ||
+    m == "push" || m == "insert" || m == "extend" || m == "reserve" || m == "swap" ||
+    m == "reverse" || m == "sort" || m == "set" || m == "pop" || m == "remove" ||
+    m == "clear" || m == "truncate" || m == "fill" || m == "contains" || m == "index_of"
+  } else if starts_with_str(b, "Pion.FixedArray.") {
+    m == "get" || m == "length" || m == "set" || m == "reverse" || m == "fill" ||
+    m == "swap" || m == "contains" || m == "index_of"
+  } else {
+    false
+  }
+}
+
+///|
+fn borrow_oi_fresh_mark_bad_expr(e : LExpr, bad : Map[String, Bool]) -> Unit {
+  match e {
+    LVar(v, _) => bad.set(v, true)
+    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_fresh_mark_bad_expr(x, bad)
+    LBin(_, l, r, _) => {
+      borrow_oi_fresh_mark_bad_expr(l, bad)
+      borrow_oi_fresh_mark_bad_expr(r, bad)
+    }
+    LIte(c, t, el, _) => {
+      borrow_oi_fresh_mark_bad_expr(c, bad)
+      borrow_oi_fresh_mark_bad_expr(t, bad)
+      borrow_oi_fresh_mark_bad_expr(el, bad)
+    }
+    LPure(b, args, _) => {
+      let start = if borrow_oi_is_fresh_arr_recv_builtin(b) && args.length() > 0 {
+        match args[0] {
+          LVar(_, _) => 1
+          _ => 0
+        }
+      } else {
+        0
+      }
+      let mut i = start
+      while i < args.length() {
+        borrow_oi_fresh_mark_bad_expr(args[i], bad)
+        i = i + 1
+      }
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for a in es {
+        borrow_oi_fresh_mark_bad_expr(a, bad)
+      }
+    }
+    LClosure(_, _, caps, _, _, _) => {
+      for c in caps {
+        bad.set(c.0, true)
+      }
+    }
+  }
+}
+
+///|
+fn borrow_oi_fresh_mark_pat(p : LPat, bad : Map[String, Bool]) -> Unit {
+  match p {
+    LPVar(v, _) => bad.set(v, true)
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => {
+      for sp in ps {
+        borrow_oi_fresh_mark_pat(sp, bad)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn borrow_oi_fresh_scan_block(
+  blk : LBlock,
+  cand : Map[String, Bool],
+  seen : Map[String, Bool],
+  bad : Map[String, Bool],
+  aborted : Array[Bool],
+  allow_ret : Bool,
+  depth : Int,
+) -> Unit {
+  if aborted[0] || depth > BORROW_OI_MAX_SUMMARY_DEPTH {
+    aborted[0] = true
+    return
+  }
+  for s in blk.stmts {
+    match s {
+      LSLet(v, ty, init) => {
+        let is_arr = match ty {
+          TArray(_) | TFixedArray(_) => true
+          _ => false
+        }
+        let is_fresh_init = is_arr && match init {
+          LArrayLit(_, _) => true
+          LPure(b, _, _) => borrow_oi_is_fresh_arr_init_builtin(b)
+          _ => false
+        }
+        if is_fresh_init && !seen.contains(v) && !bad.contains(v) {
+          seen.set(v, true)
+          cand.set(v, true)
+        } else {
+          seen.set(v, true)
+          bad.set(v, true)
+        }
+        borrow_oi_fresh_mark_bad_expr(init, bad)
+      }
+      LSLetTuple(vs, _, e) => {
+        for v in vs {
+          seen.set(v, true)
+          bad.set(v, true)
+        }
+        borrow_oi_fresh_mark_bad_expr(e, bad)
+      }
+      LSAssign(v, e) => {
+        bad.set(v, true)
+        borrow_oi_fresh_mark_bad_expr(e, bad)
+      }
+      LSSetField(root, _, _, _, e) => {
+        bad.set(root, true)
+        borrow_oi_fresh_mark_bad_expr(e, bad)
+      }
+      LSAssert(e, _, _) => borrow_oi_fresh_mark_bad_expr(e, bad)
+      LSReturn(e) => {
+        match e {
+          LVar(_, _) => ()
+          _ => borrow_oi_fresh_mark_bad_expr(e, bad)
+        }
+      }
+      LSCall(dest, ty, callee, args, mut_outs, is_assign, _) => {
+        let is_fresh_call = !is_assign && dest.length() > 0 && (match ty {
+          TArray(_) | TFixedArray(_) => true
+          _ => false
+        }) && (match callee {
+          CBuiltin(b) => borrow_oi_is_fresh_arr_init_builtin(b)
+          _ => false
+        })
+        if is_fresh_call && !seen.contains(dest) && !bad.contains(dest) {
+          seen.set(dest, true)
+          cand.set(dest, true)
+        } else if dest.length() > 0 {
+          seen.set(dest, true)
+          bad.set(dest, true)
+        }
+        for m in mut_outs {
+          if m.length() > 0 {
+            bad.set(m, true)
+          }
+        }
+        let allow_arg0 = match callee {
+          CBuiltin(b) => borrow_oi_is_fresh_arr_recv_builtin(b)
+          _ => false
+        }
+        let mut ai = 0
+        while ai < args.length() {
+          match args[ai] {
+            AVal(x) =>
+              if ai == 0 && allow_arg0 {
+                match x {
+                  LVar(_, _) => ()
+                  _ => borrow_oi_fresh_mark_bad_expr(x, bad)
+                }
+              } else {
+                borrow_oi_fresh_mark_bad_expr(x, bad)
+              }
+            AMut(x) =>
+              if ai == 0 && allow_arg0 {
+                match x {
+                  LVar(_, _) => ()
+                  _ => borrow_oi_fresh_mark_bad_expr(x, bad)
+                }
+              } else {
+                borrow_oi_fresh_mark_bad_expr(x, bad)
+              }
+          }
+          ai = ai + 1
+        }
+        match callee {
+          CClosure(ce) => borrow_oi_fresh_mark_bad_expr(ce, bad)
+          _ => ()
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        if dest.length() > 0 {
+          seen.set(dest, true)
+          bad.set(dest, true)
+        }
+        borrow_oi_fresh_mark_bad_expr(c, bad)
+        borrow_oi_fresh_scan_block(tb, cand, seen, bad, aborted, false, depth + 1)
+        borrow_oi_fresh_scan_block(eb, cand, seen, bad, aborted, false, depth + 1)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        if dest.length() > 0 {
+          seen.set(dest, true)
+          bad.set(dest, true)
+        }
+        borrow_oi_fresh_mark_bad_expr(sc, bad)
+        for a in arms {
+          borrow_oi_fresh_mark_pat(a.pat, bad)
+          borrow_oi_fresh_scan_block(a.body, cand, seen, bad, aborted, false, depth + 1)
+        }
+      }
+      LSLoop(body) => borrow_oi_fresh_scan_block(body, cand, seen, bad, aborted, false, depth + 1)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+  }
+  match blk.tail {
+    Some(t) =>
+      if allow_ret {
+        match t {
+          LVar(_, _) => ()
+          _ => borrow_oi_fresh_mark_bad_expr(t, bad)
+        }
+      } else {
+        borrow_oi_fresh_mark_bad_expr(t, bad)
+      }
+    None => ()
+  }
+}
+
+fn borrow_oi_block_has_fresh_arr_cand(blk : LBlock, depth : Int) -> Bool {
+  if depth > BORROW_OI_MAX_SUMMARY_DEPTH {
+    return false
+  }
+  for s in blk.stmts {
+    match s {
+      LSLet(_, ty, init) => {
+        let is_arr = match ty {
+          TArray(_) | TFixedArray(_) => true
+          _ => false
+        }
+        if is_arr {
+          match init {
+            LArrayLit(_, _) => return true
+            LPure(b, _, _) if borrow_oi_is_fresh_arr_init_builtin(b) => return true
+            _ => ()
+          }
+        }
+      }
+      LSCall(dest, ty, CBuiltin(b), _, _, false, _) =>
+        if dest.length() > 0 && borrow_oi_is_fresh_arr_init_builtin(b) {
+          match ty {
+            TArray(_) | TFixedArray(_) => return true
+            _ => ()
+          }
+        }
+      LSIf(_, tb, eb, _, _) =>
+        if borrow_oi_block_has_fresh_arr_cand(tb, depth + 1) || borrow_oi_block_has_fresh_arr_cand(eb, depth + 1) {
+          return true
+        }
+      LSMatch(_, _, arms, _, _) => {
+        for a in arms {
+          if borrow_oi_block_has_fresh_arr_cand(a.body, depth + 1) {
+            return true
+          }
+        }
+      }
+      LSLoop(body) => if borrow_oi_block_has_fresh_arr_cand(body, depth + 1) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Identifies fresh local `Array`/`FixedArray` variables allocated inside `lfn`
+/// that never alias or escape before `lfn` returns. Only used when building
+/// inter-procedural summaries (never for intra-procedural borrow checking).
+fn borrow_oi_fresh_local_arrs(lfn : LFnDef) -> Option[Map[String, Bool]] {
+  if !borrow_oi_block_has_fresh_arr_cand(lfn.body, 0) {
+    return None
+  }
+  let cand : Map[String, Bool] = Map([])
+  let seen : Map[String, Bool] = Map([])
+  let bad : Map[String, Bool] = Map([])
+  for p in lfn.params {
+    seen.set(p.name, true)
+    bad.set(p.name, true)
+  }
+  let aborted : Array[Bool] = [false]
+  borrow_oi_fresh_scan_block(lfn.body, cand, seen, bad, aborted, true, 0)
+  if aborted[0] || cand.length() == 0 {
+    return None
+  }
+  let out : Map[String, Bool] = Map([])
+  for k in cand.keys() {
+    if !bad.contains(k) {
+      out.set(k, true)
+    }
+  }
+  if out.length() == 0 { None } else { Some(out) }
+}
+
 ///|
 /// Effects of a builtin; anything not explicitly whitelisted is `!T` (fail-closed).
-fn borrow_oi_builtin_eff(g : QbeGen, b : String, args : Array[LExpr], out : Array[String]) -> Unit {
+fn borrow_oi_builtin_eff(
+  g : QbeGen,
+  b : String,
+  args : Array[LExpr],
+  out : Array[String],
+  fresh_arrs : Option[Map[String, Bool]],
+) -> Unit {
   if borrow_oi_has_fn_arg(args) {
     borrow_oi_add(out, BORROW_OI_TOP)
     return
@@ -253,16 +570,22 @@ fn borrow_oi_builtin_eff(g : QbeGen, b : String, args : Array[LExpr], out : Arra
     }
     if m == "contains" || m == "index_of" {
       match borrow_oi_elem_ty(a0) {
-        Some(t) => if qbe_ty_has_custom_eq_fast(g, t, 0) { borrow_oi_add(out, BORROW_OI_TOP) }
+        Some(t) => if qbe_ty_has_param(t) || qbe_ty_has_custom_eq_fast(g, t, 0) { borrow_oi_add(out, BORROW_OI_TOP) }
         None => borrow_oi_add(out, BORROW_OI_TOP)
       }
       return
     }
     if m == "push" || m == "insert" || m == "extend" || m == "reserve" || m == "swap" || m == "reverse" || m == "sort" {
+      if args.length() > 0 && borrow_oi_is_fresh_arr(fresh_arrs, args[0]) {
+        return
+      }
       borrow_oi_add(out, "G:" + e)
       return
     }
     if m == "set" || m == "pop" || m == "remove" || m == "clear" || m == "truncate" || m == "fill" {
+      if args.length() > 0 && borrow_oi_is_fresh_arr(fresh_arrs, args[0]) {
+        return
+      }
       borrow_oi_add(out, "A:" + e)
       borrow_oi_add(out, "G:" + e)
       return
@@ -291,7 +614,7 @@ fn borrow_oi_builtin_eff(g : QbeGen, b : String, args : Array[LExpr], out : Arra
       return
     }
     let key_safe = match a0 {
-      TMap(k, _) => !qbe_ty_has_custom_eq_fast(g, k, 0)
+      TMap(k, _) => !qbe_ty_has_param(k) && !qbe_ty_has_custom_eq_fast(g, k, 0)
       _ => false
     }
     if !key_safe {
@@ -351,7 +674,8 @@ fn borrow_oi_expr_eff(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => borrow_oi_expr_eff(g, x, out)
     LBin(op, l, r, _) => {
       if (op == "==" || op == "!=") &&
-      (qbe_ty_has_custom_eq_fast(g, l_expr_ty(l), 0) || qbe_ty_has_custom_eq_fast(g, l_expr_ty(r), 0)) {
+      (qbe_ty_has_param(l_expr_ty(l)) || qbe_ty_has_param(l_expr_ty(r)) ||
+      qbe_ty_has_custom_eq_fast(g, l_expr_ty(l), 0) || qbe_ty_has_custom_eq_fast(g, l_expr_ty(r), 0)) {
         borrow_oi_add(out, BORROW_OI_TOP)
         return
       }
@@ -364,7 +688,7 @@ fn borrow_oi_expr_eff(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
       borrow_oi_expr_eff(g, el, out)
     }
     LPure(name, args, _) => {
-      borrow_oi_builtin_eff(g, name, args, out)
+      borrow_oi_builtin_eff(g, name, args, out, None)
       for a in args {
         borrow_oi_expr_eff(g, a, out)
       }
@@ -378,7 +702,7 @@ fn borrow_oi_expr_eff(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
 }
 
 ///|
-fn borrow_oi_place_field(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
+fn borrow_oi_place_field(g : QbeGen, e : LExpr, out : Array[String], want_local : Bool) -> Unit {
   match e {
     LField(_, f, sty, _) => {
       let tn = borrow_oi_tn(g, sty)
@@ -388,7 +712,7 @@ fn borrow_oi_place_field(g : QbeGen, e : LExpr, out : Array[String]) -> Unit {
         borrow_oi_add(out, "F:" + tn + "." + f)
       }
     }
-    LVar(v, _) => borrow_oi_add(out, "R:" + v)
+    LVar(v, _) => if want_local { borrow_oi_add(out, "R:" + v) }
     _ => borrow_oi_add(out, BORROW_OI_TOP)
   }
 }
@@ -399,6 +723,8 @@ struct BorrowOiScanCtx {
   callee_seen : Option[Map[String, Bool]]
   eff_seen : Map[String, Bool]
   budget : Array[Int]
+  fresh_arrs : Option[Map[String, Bool]]
+  allow_xpkg : Bool
 }
 
 ///|
@@ -422,15 +748,20 @@ fn borrow_oi_stmt_eff(
     return
   }
   ctx.budget[0] = ctx.budget[0] - 1
+  let want_local = ctx.callees is None
   match s {
     LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssert(e, _, _) | LSReturn(e) => borrow_oi_expr_eff(g, e, out)
     LSAssign(x, e) => {
-      borrow_oi_add_seen(out, ctx.eff_seen, "R:" + x)
+      if want_local {
+        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + x)
+      }
       borrow_oi_expr_eff(g, e, out)
     }
     LSSetField(root, _, path, tys, e) => {
       if path.length() == 0 || tys.length() == 0 {
-        borrow_oi_add_seen(out, ctx.eff_seen, "R:" + root)
+        if want_local {
+          borrow_oi_add_seen(out, ctx.eff_seen, "R:" + root)
+        }
       } else {
         let tn = borrow_oi_tn(g, tys[tys.length() - 1])
         if tn == "*" {
@@ -442,12 +773,14 @@ fn borrow_oi_stmt_eff(
       borrow_oi_expr_eff(g, e, out)
     }
     LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
-      if is_assign && dest.length() > 0 {
+      if want_local && is_assign && dest.length() > 0 {
         borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
       }
-      for m in mut_outs {
-        if m.length() > 0 {
-          borrow_oi_add_seen(out, ctx.eff_seen, "R:" + m)
+      if want_local {
+        for m in mut_outs {
+          if m.length() > 0 {
+            borrow_oi_add_seen(out, ctx.eff_seen, "R:" + m)
+          }
         }
       }
       let plain : Array[LExpr] = []
@@ -459,33 +792,45 @@ fn borrow_oi_stmt_eff(
           }
           AMut(x) => {
             plain.push(x)
-            borrow_oi_place_field(g, x, out)
+            borrow_oi_place_field(g, x, out, want_local)
             borrow_oi_expr_eff(g, x, out)
           }
         }
       }
       match callee {
-        CBuiltin(b) => borrow_oi_builtin_eff(g, b, plain, out)
-        CItem(key, targs, dicts) =>
-        if targs.length() != 0 || dicts.length() != 0 || starts_with_str(key, "ext:") {
+        CBuiltin(b) => borrow_oi_builtin_eff(g, b, plain, out, ctx.fresh_arrs)
+        CItem(key, _targs, dicts) =>
+        if dicts.length() != 0 || starts_with_str(key, "ext:") {
           borrow_oi_set_top(out)
         } else {
           match (ctx.callees, ctx.callee_seen) {
-            (Some(cs), Some(cseen)) =>
-            if !cseen.contains(key) {
-              if cs.length() >= BORROW_OI_MAX_SUMMARY_CALLEES {
+            (Some(cs), Some(cseen)) => {
+              let same_pkg = if ctx.allow_xpkg {
+                true
+              } else {
+                match pir_lookup_citem_fn(g, lg, key) {
+                  Some((cpkg, _, _, _)) => cpkg == g.tc.pkg_name
+                  None => false
+                }
+              }
+              if !ctx.allow_xpkg && !same_pkg {
                 borrow_oi_set_top(out)
                 cs.clear()
-              } else {
-                cseen.set(key, true)
-                cs.push(key)
+              } else if !cseen.contains(key) {
+                if cs.length() >= BORROW_OI_MAX_SUMMARY_CALLEES {
+                  borrow_oi_set_top(out)
+                  cs.clear()
+                } else {
+                  cseen.set(key, true)
+                  cs.push(key)
+                }
               }
             }
             _ =>
               match pir_lookup_citem_fn(g, lg, key) {
                 Some((cpkg, item, ctc, cfi)) =>
                   if cpkg != g.tc.pkg_name {
-                    if cfi.decl.type_params.length() != 0 || cfi.decl.type_bounds.length() != 0 {
+                    if cfi.decl.type_bounds.length() != 0 {
                       borrow_oi_set_top(out)
                     } else {
                       borrow_oi_union_seen(out, ctx.eff_seen, borrow_oi_xpkg_eff(ctc, item))
@@ -501,7 +846,7 @@ fn borrow_oi_stmt_eff(
       }
     }
     LSIf(c, tb, eb, dest, _) => {
-      if dest.length() > 0 {
+      if want_local && dest.length() > 0 {
         borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
       }
       borrow_oi_expr_eff(g, c, out)
@@ -509,7 +854,7 @@ fn borrow_oi_stmt_eff(
       borrow_oi_block_eff(g, lg, eb, out, ctx, depth + 1)
     }
     LSMatch(sc, _, arms, dest, _) => {
-      if dest.length() > 0 {
+      if want_local && dest.length() > 0 {
         borrow_oi_add_seen(out, ctx.eff_seen, "R:" + dest)
       }
       borrow_oi_expr_eff(g, sc, out)
@@ -565,16 +910,18 @@ fn borrow_oi_heap_only(s : Array[String]) -> Array[String] {
 }
 
 ///|
-/// Only same-file non-generic bodies are lowered here. On `None`, Tarjan
-/// consults typed sibling summaries or trusted cross-package `@pir-v1` facts
-/// for non-generic leaf calls, and uses `!T` otherwise.
+/// Only same-file bodies without trait bounds are lowered here (unconstrained
+/// generics lower with empty `type_subst`, so `TParam` writes conservatively
+/// emit `*`/`!T` and `TParam` `==` emits `!T`). On `None`, Tarjan consults
+/// typed sibling summaries or trusted cross-package `@pir-v1` facts, and uses
+/// `!T` otherwise.
 fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
       if cpkg != g.tc.pkg_name || ctc.from_stub || !pir_same_file_allowed(g, cpkg, item) ||
       !tc_pir_checked_fn_contains(ctc, cfd.span) ||
-      cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 ||
+      cfd.type_bounds.length() != 0 ||
       cfd.body.length() > BORROW_OI_MAX_SUMMARY_NODES {
         return None
       }
@@ -596,6 +943,8 @@ struct BorrowOiTarjan {
   on : Map[String, Bool]
   eff : Map[String, Array[String]]
   next : Array[Int]
+  work : Array[Int]
+  truncated : Array[Bool]
 }
 
 ///|
@@ -615,14 +964,22 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
   let eff_seen : Map[String, Bool] = Map([])
   let cs : Array[String] = []
   let cseen : Map[String, Bool] = Map([])
-  let ctx = BorrowOiScanCtx::{
-    callees: Some(cs),
-    callee_seen: Some(cseen),
-    eff_seen,
-    budget: [BORROW_OI_MAX_SUMMARY_NODES],
-  }
   match borrow_oi_lower(g, lg, key) {
-    Some(lfn) => borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
+    Some(lfn) => {
+      let ctx = BorrowOiScanCtx::{
+        callees: Some(cs),
+        callee_seen: Some(cseen),
+        eff_seen,
+        budget: [BORROW_OI_MAX_SUMMARY_NODES],
+        fresh_arrs: borrow_oi_fresh_local_arrs(lfn),
+        allow_xpkg: allow_xpkg,
+      }
+      borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
+      if !allow_xpkg {
+        let used = BORROW_OI_MAX_SUMMARY_NODES - ctx.budget[0]
+        st.work[0] = st.work[0] - (if used > 0 { used } else { 1 })
+      }
+    }
     None =>
       match pir_lookup_citem_fn(g, lg, key) {
         Some((cpkg, item, ctc, cfi)) =>
@@ -633,7 +990,6 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
             borrow_oi_union_seen(eff, eff_seen, unit_typed_feff_resolve_oi(g, item))
           } else if allow_xpkg &&
             cpkg != g.tc.pkg_name &&
-            cfi.decl.type_params.length() == 0 &&
             cfi.decl.type_bounds.length() == 0 {
             borrow_oi_union_seen(eff, eff_seen, borrow_oi_xpkg_eff(ctc, item))
           } else {
@@ -652,11 +1008,20 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
       Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
       None =>
       if !st.idx.contains(c) {
-        if tj_depth >= BORROW_OI_MAX_SUMMARY_DEPTH || st.next[0] >= BORROW_OI_MAX_TARJAN_NODES {
+        if tj_depth >= BORROW_OI_MAX_SUMMARY_DEPTH ||
+          st.next[0] >= BORROW_OI_MAX_TARJAN_NODES ||
+          (!allow_xpkg && st.work[0] <= 0) {
+          if !allow_xpkg && st.work[0] <= 0 {
+            st.truncated[0] = true
+          }
           borrow_oi_set_top(eff)
           break
         }
         borrow_oi_tj(g, lg, c, st, tj_depth + 1, allow_xpkg)
+        if st.truncated[0] {
+          borrow_oi_set_top(eff)
+          break
+        }
         match g.own_rel.get(c_ckey) {
           Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
           None => {
@@ -688,15 +1053,18 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
       }
     }
     let h = borrow_oi_heap_only(all)
-    for m in members {
-      g.own_rel.set(borrow_oi_own_rel_key(m, allow_xpkg), h)
+    if !st.truncated[0] {
+      for m in members {
+        g.own_rel.set(borrow_oi_own_rel_key(m, allow_xpkg), h)
+      }
     }
   }
 }
 
 ///|
-/// Conservative cross-package release effects for a non-generic callee item,
-/// derived from the trusted PIR-backed `xpkg_fn_effects` summary.
+/// Conservative cross-package release effects for a non-generic or unconstrained
+/// generic (`cfi.decl.type_bounds.length() == 0`) callee item, derived from the
+/// trusted PIR-backed `xpkg_fn_effects` summary.
 /// Missing, untrusted, opaque, or malformed entries collapse to `!T`.
 pub fn borrow_oi_xpkg_eff(ctc : TypeChecker, item : String) -> Array[String] {
   sig_ensure_xpkg_borrow_feff(ctc)
@@ -732,7 +1100,8 @@ pub fn borrow_oi_xpkg_eff(ctc : TypeChecker, item : String) -> Array[String] {
 }
 
 ///|
-/// Release effects of a same-package non-generic user function (memoized per `QbeGen`).
+/// Release effects of a same-package non-generic or unconstrained generic user
+/// function (`cfi.decl.type_bounds.length() == 0`), memoized per `QbeGen`.
 /// Same-file callees use Tarjan SCC PIR summaries; same-package sibling-file callees
 /// return the merged type-checked PIR effect array (`A:*`+`G:*`, `F:*.field`, or `!T`).
 /// When `allow_xpkg` is true (codegen), cross-package leaf callees consult trusted
@@ -757,7 +1126,7 @@ fn borrow_oi_rel_ex(g : QbeGen, lg : LG, key : String, allow_xpkg : Bool) -> Arr
       }
     None => ()
   }
-  let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0] }
+  let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0], work: [80], truncated: [false] }
   borrow_oi_tj(g, lg, key, st, 0, allow_xpkg)
   g.own_rel.get(ckey).unwrap_or([BORROW_OI_TOP])
 }
@@ -1114,6 +1483,8 @@ fn borrow_oi_stmt_eff_cached(
         callee_seen: None,
         eff_seen: Map([]),
         budget: [BORROW_OI_MAX_SUMMARY_NODES],
+        fresh_arrs: None,
+        allow_xpkg: true,
       }
       borrow_oi_stmt_eff(g, lg, stmts[k], computed, sctx, 0)
       emap.set(k, computed)
