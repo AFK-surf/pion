@@ -396,3 +396,746 @@ foldref(Fn *fn, Ins *i)
 	}
 	return R;
 }
+
+static uint64_t
+cls_mask(int cls)
+{
+	return cls == Kl ? ~0ULL : 0xffffffffULL;
+}
+
+static uint64_t
+lowbits_cover(uint64_t v)
+{
+	v |= v >> 1;
+	v |= v >> 2;
+	v |= v >> 4;
+	v |= v >> 8;
+	v |= v >> 16;
+	v |= v >> 32;
+	return v;
+}
+
+static uint
+ctz64_nz(uint64_t v)
+{
+	uint n = 0;
+
+	if ((v & 0xffffffffULL) == 0) { n += 32; v >>= 32; }
+	if ((v & 0xffffULL) == 0)     { n += 16; v >>= 16; }
+	if ((v & 0xffULL) == 0)       { n += 8;  v >>= 8;  }
+	if ((v & 0xfULL) == 0)        { n += 4;  v >>= 4;  }
+	if ((v & 0x3ULL) == 0)        { n += 2;  v >>= 2;  }
+	if ((v & 0x1ULL) == 0)        { n += 1;            }
+	return n;
+}
+
+static int
+can_copy_ref(Fn *fn, int cls, Ref r)
+{
+	if (rtype(r) == RTmp && r.val >= Tmp0) {
+		int tc = fn->tmp[r.val].cls;
+		if (KBASE(tc) == 0 && KWIDE(tc) >= KWIDE(cls))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+ref_cbits(Fn *fn, Ref r, uint64_t mask, uint64_t *out)
+{
+	Con *c;
+
+	if (rtype(r) != RCon)
+		return 0;
+	c = &fn->con[r.val];
+	if (c->type != CBits)
+		return 0;
+	*out = (uint64_t)c->bits.i & mask;
+	return 1;
+}
+
+static void
+get_kb(Fn *fn, Ref r, int cls, const uint64_t *zero, const uint64_t *one,
+	uint64_t *rz, uint64_t *ro)
+{
+	uint64_t m, v;
+
+	m = cls_mask(cls);
+	if (ref_cbits(fn, r, m, &v)) {
+		*ro = v;
+		*rz = (~v) & m;
+		return;
+	}
+	if (rtype(r) == RTmp && r.val >= Tmp0) {
+		int tc = fn->tmp[r.val].cls;
+		if (KBASE(tc) == 0) {
+			if (cls == Kw) {
+				*rz = zero[r.val] & 0xffffffffULL;
+				*ro = one[r.val] & 0xffffffffULL;
+				return;
+			}
+			if (tc == Kl) {
+				*rz = zero[r.val];
+				*ro = one[r.val];
+				return;
+			}
+		}
+	}
+	*rz = 0;
+	*ro = 0;
+}
+
+static void
+add_demand(Fn *fn, Ref r, uint64_t d, uint64_t *demand, int *changed)
+{
+	int tc;
+	uint64_t dm;
+
+	if (rtype(r) != RTmp || r.val < Tmp0)
+		return;
+	tc = fn->tmp[r.val].cls;
+	if (KBASE(tc) != 0)
+		return;
+	dm = d & cls_mask(tc);
+	if ((demand[r.val] | dm) != demand[r.val]) {
+		demand[r.val] |= dm;
+		*changed = 1;
+	}
+}
+
+static int
+bitopt_is_pure_int(int op)
+{
+	switch (op) {
+	case Ocopy:
+	case Oand:
+	case Oor:
+	case Oxor:
+	case Oadd:
+	case Osub:
+	case Omul:
+	case Oneg:
+	case Oshl:
+	case Oshr:
+	case Osar:
+	case Oextsb:
+	case Oextub:
+	case Oextsh:
+	case Oextuh:
+	case Oextsw:
+	case Oextuw:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static Ref
+resolve_repl(Ref r, const Ref *repl, int nt)
+{
+	int guard = 0;
+
+	while (rtype(r) == RTmp && r.val < (uint)nt && !req(repl[r.val], R)) {
+		r = repl[r.val];
+		if (++guard > 64)
+			break;
+	}
+	return r;
+}
+
+static void
+count_ref_use(Ref r, uint *usecnt, int nt)
+{
+	if (rtype(r) == RTmp && r.val >= Tmp0 && r.val < (uint)nt)
+		usecnt[r.val]++;
+}
+
+static void
+dec_ref_use(Ref r, uint *usecnt, int nt)
+{
+	if (rtype(r) == RTmp && r.val >= Tmp0 && r.val < (uint)nt
+	&& usecnt[r.val] > 0)
+		usecnt[r.val]--;
+}
+
+/* Linear Known-Bits (Sub-pass 1, forward RPO) followed by Demanded-Bits
+ * (Sub-pass 2, reverse RPO), then copy-replacement and reverse pure-int DCE.
+ * Kept strictly sequential so the two passes cannot mutually eliminate
+ * redundant masks. */
+int
+bitopt(Fn *fn)
+{
+	uint64_t *zero, *one, *demand;
+	unsigned char *visited;
+	Ref *repl;
+	uint *usecnt;
+	uint bi, n, k, w;
+	int nt, iter, iter_changed, converged, changed;
+	Blk *b;
+	Phi *p;
+	Ins *i;
+
+	nt = fn->ntmp;
+	if (nt <= Tmp0 || fn->nblk == 0)
+		return 0;
+
+	changed = 0;
+	zero = emalloc((size_t)nt * sizeof *zero);
+	one = emalloc((size_t)nt * sizeof *one);
+	visited = emalloc((size_t)fn->nblk * sizeof *visited);
+	repl = emalloc((size_t)nt * sizeof *repl);
+	for (iter = 0; iter < nt; iter++)
+		repl[iter] = R;
+
+	/* Sub-pass 1: forward RPO Known-Bits analysis and rewrite. */
+	for (bi = 0; bi < fn->nblk; bi++) {
+		b = fn->rpo[bi];
+		for (p = b->phi; p; p = p->link) {
+			uint64_t m, pz, po, az, ao;
+			int all_vis;
+
+			if (rtype(p->to) != RTmp || p->to.val < Tmp0
+			|| KBASE(p->cls) != 0 || p->narg == 0)
+				continue;
+			m = cls_mask(p->cls);
+			pz = m;
+			po = m;
+			all_vis = 1;
+			for (n = 0; n < p->narg; n++) {
+				if (!p->blk[n] || p->blk[n]->id >= fn->nblk
+				|| !visited[p->blk[n]->id]) {
+					all_vis = 0;
+					break;
+				}
+				get_kb(fn, p->arg[n], p->cls, zero, one, &az, &ao);
+				pz &= az;
+				po &= ao;
+			}
+			if (all_vis) {
+				zero[p->to.val] = pz & m;
+				one[p->to.val] = po & m;
+			}
+		}
+
+		for (i = b->ins; i < &b->ins[b->nins]; i++) {
+			uint64_t m, rz, ro, az, ao, bz, bo, cv;
+			int cx, cc;
+
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0
+			|| KBASE(i->cls) != 0)
+				continue;
+			k = i->cls;
+			m = cls_mask((int)k);
+			w = k == Kl ? 64u : 32u;
+			rz = 0;
+			ro = 0;
+
+			switch (i->op) {
+			case Ocopy:
+				get_kb(fn, i->arg[0], (int)k, zero, one, &rz, &ro);
+				break;
+			case Oand: {
+				Ref x;
+				int has_c = 0;
+
+				get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+				get_kb(fn, i->arg[1], (int)k, zero, one, &bz, &bo);
+				rz = (az | bz) & m;
+				ro = (ao & bo) & m;
+				if (ref_cbits(fn, i->arg[1], m, &cv)) {
+					x = i->arg[0];
+					has_c = 1;
+				} else if (ref_cbits(fn, i->arg[0], m, &cv)) {
+					x = i->arg[1];
+					has_c = 1;
+				}
+				if (has_c) {
+					uint64_t xz, xo;
+					get_kb(fn, x, (int)k, zero, one, &xz, &xo);
+					if (((~xz) & cv & m) == 0) {
+						i->op = Ocopy;
+						i->arg[0] = getcon(0, fn);
+						i->arg[1] = R;
+						rz = m;
+						ro = 0;
+						changed = 1;
+					} else if (((~xz) & (~cv) & m) == 0
+					&& can_copy_ref(fn, (int)k, x)) {
+						i->op = Ocopy;
+						i->arg[0] = x;
+						i->arg[1] = R;
+						repl[i->to.val] = x;
+						rz = xz;
+						ro = xo;
+						changed = 1;
+					}
+				}
+				break;
+			}
+			case Oor: {
+				Ref x;
+				int has_c = 0;
+
+				get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+				get_kb(fn, i->arg[1], (int)k, zero, one, &bz, &bo);
+				rz = (az & bz) & m;
+				ro = (ao | bo) & m;
+				if (ref_cbits(fn, i->arg[1], m, &cv)) {
+					x = i->arg[0];
+					has_c = 1;
+				} else if (ref_cbits(fn, i->arg[0], m, &cv)) {
+					x = i->arg[1];
+					has_c = 1;
+				}
+				if (has_c) {
+					uint64_t xz, xo;
+					get_kb(fn, x, (int)k, zero, one, &xz, &xo);
+					if (cv == m) {
+						i->op = Ocopy;
+						i->arg[0] = getcon((int64_t)cv, fn);
+						i->arg[1] = R;
+						rz = 0;
+						ro = m;
+						changed = 1;
+					} else if ((xo & cv) == cv
+					&& can_copy_ref(fn, (int)k, x)) {
+						i->op = Ocopy;
+						i->arg[0] = x;
+						i->arg[1] = R;
+						repl[i->to.val] = x;
+						rz = xz;
+						ro = xo;
+						changed = 1;
+					}
+				}
+				break;
+			}
+			case Oxor: {
+				Ref x;
+				int has_c = 0;
+
+				get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+				get_kb(fn, i->arg[1], (int)k, zero, one, &bz, &bo);
+				rz = ((az & bz) | (ao & bo)) & m;
+				ro = ((az & bo) | (ao & bz)) & m;
+				if (ref_cbits(fn, i->arg[1], m, &cv)) {
+					x = i->arg[0];
+					has_c = 1;
+				} else if (ref_cbits(fn, i->arg[0], m, &cv)) {
+					x = i->arg[1];
+					has_c = 1;
+				}
+				if (has_c && cv == 0 && can_copy_ref(fn, (int)k, x)) {
+					i->op = Ocopy;
+					i->arg[0] = x;
+					i->arg[1] = R;
+					repl[i->to.val] = x;
+					changed = 1;
+				}
+				break;
+			}
+			case Oshl:
+				if (ref_cbits(fn, i->arg[1], ~0ULL, &cv)) {
+					uint s = (uint)(cv & (w - 1u));
+					get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+					if (s == 0) {
+						rz = az;
+						ro = ao;
+					} else {
+						uint64_t lo_z = (1ULL << s) - 1ULL;
+						rz = ((az << s) | lo_z) & m;
+						ro = (ao << s) & m;
+					}
+				}
+				break;
+			case Oshr:
+				if (ref_cbits(fn, i->arg[1], ~0ULL, &cv)) {
+					uint s = (uint)(cv & (w - 1u));
+					get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+					if (s == 0) {
+						rz = az;
+						ro = ao;
+					} else {
+						uint64_t hi_z = m ^ (m >> s);
+						rz = ((az >> s) | hi_z) & m;
+						ro = (ao >> s) & m;
+					}
+				}
+				break;
+			case Osar:
+				if (ref_cbits(fn, i->arg[1], ~0ULL, &cv)) {
+					uint s = (uint)(cv & (w - 1u));
+					get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+					if (s == 0) {
+						rz = az;
+						ro = ao;
+					} else {
+						uint64_t sbit = 1ULL << (w - 1u);
+						uint64_t hi_fill = m ^ (m >> s);
+						rz = (az >> s) & m;
+						ro = (ao >> s) & m;
+						if (az & sbit)
+							rz |= hi_fill;
+						else if (ao & sbit)
+							ro |= hi_fill;
+					}
+				}
+				break;
+			case Oextub:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = (az & 0xffULL) | (m & ~0xffULL);
+				ro = ao & 0xffULL;
+				break;
+			case Oextuh:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = (az & 0xffffULL) | (m & ~0xffffULL);
+				ro = ao & 0xffffULL;
+				break;
+			case Oextuw:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = (az & 0xffffffffULL) | (m & ~0xffffffffULL);
+				ro = ao & 0xffffffffULL;
+				break;
+			case Oloadub:
+				rz = m & ~0xffULL;
+				break;
+			case Oloaduh:
+				rz = m & ~0xffffULL;
+				break;
+			case Oloaduw:
+				rz = m & ~0xffffffffULL;
+				break;
+			case Oextsb:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = az & 0xffULL;
+				ro = ao & 0xffULL;
+				if (az & 0x80ULL)
+					rz |= m & ~0xffULL;
+				else if (ao & 0x80ULL)
+					ro |= m & ~0xffULL;
+				break;
+			case Oextsh:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = az & 0xffffULL;
+				ro = ao & 0xffffULL;
+				if (az & 0x8000ULL)
+					rz |= m & ~0xffffULL;
+				else if (ao & 0x8000ULL)
+					ro |= m & ~0xffffULL;
+				break;
+			case Oextsw:
+				get_kb(fn, i->arg[0], Kw, zero, one, &az, &ao);
+				rz = az & 0xffffffffULL;
+				ro = ao & 0xffffffffULL;
+				if (az & 0x80000000ULL)
+					rz |= m & ~0xffffffffULL;
+				else if (ao & 0x80000000ULL)
+					ro |= m & ~0xffffffffULL;
+				break;
+			case Oadd: {
+				uint64_t max_a, max_b;
+				get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+				get_kb(fn, i->arg[1], (int)k, zero, one, &bz, &bo);
+				max_a = (~az) & m;
+				max_b = (~bz) & m;
+				if ((max_a & max_b) == 0) {
+					rz = (az & bz) & m;
+					ro = (ao | bo) & m;
+				} else {
+					uint64_t u = max_a | max_b;
+					if (max_a <= m - max_b) {
+						uint64_t hi = max_a + max_b;
+						rz |= (~lowbits_cover(hi)) & m;
+					}
+					if (u != 0)
+						rz |= ((u & (~u + 1ULL)) - 1ULL) & m;
+				}
+				break;
+			}
+			case Omul: {
+				uint64_t max_a, max_b;
+				get_kb(fn, i->arg[0], (int)k, zero, one, &az, &ao);
+				get_kb(fn, i->arg[1], (int)k, zero, one, &bz, &bo);
+				max_a = (~az) & m;
+				max_b = (~bz) & m;
+				if (max_a == 0 || max_b == 0) {
+					rz = m;
+					ro = 0;
+				} else {
+					uint tz = ctz64_nz(max_a) + ctz64_nz(max_b);
+					if (max_a <= m / max_b) {
+						uint64_t hi = max_a * max_b;
+						rz |= (~lowbits_cover(hi)) & m;
+					}
+					if (tz >= w)
+						rz = m;
+					else if (tz > 0)
+						rz |= ((1ULL << tz) - 1ULL) & m;
+				}
+				break;
+			}
+			default:
+				if (iscmp(i->op, &cx, &cc))
+					rz = m & ~1ULL;
+				break;
+			}
+
+			zero[i->to.val] = rz & m;
+			one[i->to.val] = ro & m;
+		}
+		visited[bi] = 1;
+	}
+
+	free(visited);
+	free(one);
+
+	/* Sub-pass 2: reverse-RPO Demanded-Bits fixpoint analysis and rewrite. */
+	demand = zero;
+	memset(demand, 0, (size_t)nt * sizeof *demand);
+	converged = 0;
+	for (iter = 0; iter < 8; iter++) {
+		iter_changed = 0;
+		for (bi = fn->nblk; bi > 0; bi--) {
+			b = fn->rpo[bi - 1];
+			add_demand(fn, b->jmp.arg, ~0ULL, demand, &iter_changed);
+			for (n = b->nins; n > 0; n--) {
+				uint64_t m, d, cv;
+				i = &b->ins[n - 1];
+				if (i->op == Onop)
+					continue;
+				if (rtype(i->to) != RTmp || i->to.val < Tmp0
+				|| KBASE(i->cls) != 0) {
+					switch (i->op) {
+					case Ostoreb:
+						add_demand(fn, i->arg[0], 0xffULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+						break;
+					case Ostoreh:
+						add_demand(fn, i->arg[0], 0xffffULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+						break;
+					case Ostorew:
+						add_demand(fn, i->arg[0], 0xffffffffULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+						break;
+					default:
+						add_demand(fn, i->arg[0], ~0ULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+						break;
+					}
+					continue;
+				}
+				k = i->cls;
+				m = cls_mask((int)k);
+				w = k == Kl ? 64u : 32u;
+				d = demand[i->to.val] & m;
+
+				switch (i->op) {
+				case Ocopy:
+					if (can_copy_ref(fn, (int)k, i->arg[0]))
+						add_demand(fn, i->arg[0], d, demand, &iter_changed);
+					else
+						add_demand(fn, i->arg[0], ~0ULL, demand, &iter_changed);
+					break;
+				case Oand:
+					if (ref_cbits(fn, i->arg[1], m, &cv))
+						add_demand(fn, i->arg[0], d & cv, demand, &iter_changed);
+					else if (ref_cbits(fn, i->arg[0], m, &cv))
+						add_demand(fn, i->arg[1], d & cv, demand, &iter_changed);
+					else {
+						add_demand(fn, i->arg[0], d, demand, &iter_changed);
+						add_demand(fn, i->arg[1], d, demand, &iter_changed);
+					}
+					break;
+				case Oor:
+					if (ref_cbits(fn, i->arg[1], m, &cv))
+						add_demand(fn, i->arg[0], d & ~cv, demand, &iter_changed);
+					else if (ref_cbits(fn, i->arg[0], m, &cv))
+						add_demand(fn, i->arg[1], d & ~cv, demand, &iter_changed);
+					else {
+						add_demand(fn, i->arg[0], d, demand, &iter_changed);
+						add_demand(fn, i->arg[1], d, demand, &iter_changed);
+					}
+					break;
+				case Oxor:
+					add_demand(fn, i->arg[0], d, demand, &iter_changed);
+					add_demand(fn, i->arg[1], d, demand, &iter_changed);
+					break;
+				case Oadd:
+				case Osub:
+				case Omul: {
+					uint64_t low = lowbits_cover(d) & m;
+					add_demand(fn, i->arg[0], low, demand, &iter_changed);
+					add_demand(fn, i->arg[1], low, demand, &iter_changed);
+					break;
+				}
+				case Oneg: {
+					uint64_t low = lowbits_cover(d) & m;
+					add_demand(fn, i->arg[0], low, demand, &iter_changed);
+					break;
+				}
+				case Oshl:
+					if (ref_cbits(fn, i->arg[1], ~0ULL, &cv)) {
+						uint s = (uint)(cv & (w - 1u));
+						add_demand(fn, i->arg[0], d >> s, demand, &iter_changed);
+					} else {
+						add_demand(fn, i->arg[0], ~0ULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+					}
+					break;
+				case Oshr:
+					if (ref_cbits(fn, i->arg[1], ~0ULL, &cv)) {
+						uint s = (uint)(cv & (w - 1u));
+						add_demand(fn, i->arg[0], (d << s) & m, demand, &iter_changed);
+					} else {
+						add_demand(fn, i->arg[0], ~0ULL, demand, &iter_changed);
+						add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+					}
+					break;
+				case Oextub:
+					add_demand(fn, i->arg[0], d & 0xffULL, demand, &iter_changed);
+					break;
+				case Oextuh:
+					add_demand(fn, i->arg[0], d & 0xffffULL, demand, &iter_changed);
+					break;
+				case Oextuw:
+					add_demand(fn, i->arg[0], d & 0xffffffffULL, demand, &iter_changed);
+					break;
+				case Oextsb: {
+					uint64_t req = (d & 0xffULL) | ((d & ~0xffULL) ? 0x80ULL : 0ULL);
+					add_demand(fn, i->arg[0], req, demand, &iter_changed);
+					break;
+				}
+				case Oextsh: {
+					uint64_t req = (d & 0xffffULL) | ((d & ~0xffffULL) ? 0x8000ULL : 0ULL);
+					add_demand(fn, i->arg[0], req, demand, &iter_changed);
+					break;
+				}
+				case Oextsw: {
+					uint64_t req = (d & 0xffffffffULL) | ((d & ~0xffffffffULL) ? 0x80000000ULL : 0ULL);
+					add_demand(fn, i->arg[0], req, demand, &iter_changed);
+					break;
+				}
+				default:
+					add_demand(fn, i->arg[0], ~0ULL, demand, &iter_changed);
+					add_demand(fn, i->arg[1], ~0ULL, demand, &iter_changed);
+					break;
+				}
+			}
+			for (p = b->phi; p; p = p->link) {
+				uint64_t pd;
+				if (rtype(p->to) == RTmp && p->to.val >= Tmp0
+				&& KBASE(p->cls) == 0)
+					pd = demand[p->to.val] & cls_mask(p->cls);
+				else
+					pd = ~0ULL;
+				for (n = 0; n < p->narg; n++)
+					add_demand(fn, p->arg[n], pd, demand, &iter_changed);
+			}
+		}
+		if (!iter_changed) {
+			converged = 1;
+			break;
+		}
+	}
+
+	if (converged) {
+		for (bi = 0; bi < fn->nblk; bi++) {
+			b = fn->rpo[bi];
+			for (i = b->ins; i < &b->ins[b->nins]; i++) {
+				uint64_t m, d, cv;
+				Ref x;
+
+				if (rtype(i->to) != RTmp || i->to.val < Tmp0
+				|| KBASE(i->cls) != 0)
+					continue;
+				if (i->op != Oand && i->op != Oor && i->op != Oxor)
+					continue;
+				m = cls_mask(i->cls);
+				if (ref_cbits(fn, i->arg[1], m, &cv))
+					x = i->arg[0];
+				else if (ref_cbits(fn, i->arg[0], m, &cv))
+					x = i->arg[1];
+				else
+					continue;
+				if (!can_copy_ref(fn, i->cls, x))
+					continue;
+				d = demand[i->to.val] & m;
+				if (i->op == Oand) {
+					if ((d & (~cv) & m) == 0) {
+						i->op = Ocopy;
+						i->arg[0] = x;
+						i->arg[1] = R;
+						repl[i->to.val] = x;
+						changed = 1;
+					}
+				} else {
+					/* Oor / Oxor: bits modified by cv are not demanded. */
+					if ((d & cv & m) == 0) {
+						i->op = Ocopy;
+						i->arg[0] = x;
+						i->arg[1] = R;
+						repl[i->to.val] = x;
+						changed = 1;
+					}
+				}
+			}
+		}
+	}
+
+	free(demand);
+
+	if (changed) {
+		/* Substitute rewritten RTmp copies (repl[] never holds RCon);
+		 * reverse-DCE below drops every Ocopy whose uses were replaced. */
+		for (bi = 0; bi < fn->nblk; bi++) {
+			b = fn->rpo[bi];
+			for (p = b->phi; p; p = p->link)
+				for (n = 0; n < p->narg; n++)
+					p->arg[n] = resolve_repl(p->arg[n], repl, nt);
+			for (i = b->ins; i < &b->ins[b->nins]; i++) {
+				if (i->op == Onop)
+					continue;
+				i->arg[0] = resolve_repl(i->arg[0], repl, nt);
+				i->arg[1] = resolve_repl(i->arg[1], repl, nt);
+			}
+			if (!req(b->jmp.arg, R))
+				b->jmp.arg = resolve_repl(b->jmp.arg, repl, nt);
+		}
+
+		/* One-pass reverse DCE of zero-use pure integer ops. */
+		usecnt = emalloc((size_t)nt * sizeof *usecnt);
+		for (bi = 0; bi < fn->nblk; bi++) {
+			b = fn->rpo[bi];
+			for (p = b->phi; p; p = p->link)
+				for (n = 0; n < p->narg; n++)
+					count_ref_use(p->arg[n], usecnt, nt);
+			for (i = b->ins; i < &b->ins[b->nins]; i++) {
+				if (i->op == Onop)
+					continue;
+				count_ref_use(i->arg[0], usecnt, nt);
+				count_ref_use(i->arg[1], usecnt, nt);
+			}
+			count_ref_use(b->jmp.arg, usecnt, nt);
+		}
+		for (bi = fn->nblk; bi > 0; bi--) {
+			b = fn->rpo[bi - 1];
+			for (n = b->nins; n > 0; n--) {
+				i = &b->ins[n - 1];
+				if (i->op == Onop)
+					continue;
+				if (KBASE(i->cls) == 0 && bitopt_is_pure_int(i->op)
+				&& rtype(i->to) == RTmp && i->to.val >= Tmp0
+				&& i->to.val < (uint)nt && usecnt[i->to.val] == 0) {
+					dec_ref_use(i->arg[0], usecnt, nt);
+					dec_ref_use(i->arg[1], usecnt, nt);
+					*i = (Ins){.op = Onop};
+				}
+			}
+		}
+		free(usecnt);
+	}
+
+	free(repl);
+	return changed;
+}

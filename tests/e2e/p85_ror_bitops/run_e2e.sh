@@ -306,4 +306,45 @@ else
   echo "  8. ARX kernel: checksum OK (asm bounds skipped on $(uname -m))"
 fi
 
+# 9. QBE bitopt (Known-Bits + Demanded-Bits): verify mask elimination counts,
+#    5-target codegen (text + --obj + -K), rv64 shift legality, and bit-exact execution.
+if [ -n "$QT" ] && [ -x "$QBE" ]; then
+  for bt in amd64_sysv amd64_win arm64 arm64_apple; do
+    "$QBE" -K -t "$bt" -o "$TMP_DIR/bitopt.$bt.s" "$HERE/bitopt.ssa"
+    "$QBE" -K -t "$bt" --obj -o "$TMP_DIR/bitopt.$bt.o" "$HERE/bitopt.ssa"
+  done
+  "$QBE" -K -t rv64 -o "$TMP_DIR/bitopt.rv64.s" "$HERE/bitopt.ssa"
+  if grep -E '[[:space:]]sll[iw]?[[:space:]].*,[[:space:]]*-1([^0-9]|$)' "$TMP_DIR/bitopt.rv64.s" >/dev/null 2>&1; then
+    echo "FAIL: rv64 bitopt emitted illegal negative shift count" >&2
+    grep -E '[[:space:]]sll[iw]?[[:space:]].*,[[:space:]]*-1([^0-9]|$)' "$TMP_DIR/bitopt.rv64.s" >&2
+    exit 1
+  fi
+  cp "$TMP_DIR/bitopt.$QT.s" "$TMP_DIR/bitopt.s"
+  check_and_cnt() {
+    f="$1"; want="$2"
+    got=$(fn_asm "$TMP_DIR/bitopt.s" "$f" | grep -cE '[[:space:]]and[lq]?[[:space:]]' || true)
+    [ "$got" -eq "$want" ] || { echo "FAIL: $f: expected $want and insn(s), got $got" >&2; fn_asm "$TMP_DIR/bitopt.s" "$f" >&2; exit 1; }
+  }
+  check_and_cnt bo_fwd_masks 2
+  check_and_cnt bo_fwd_add 2
+  check_and_cnt bo_fwd_mul 2
+  check_and_cnt bo_fwd_extub_shr 0
+  check_and_cnt bo_bwd_chain 1
+  check_and_cnt bo_bwd_loop 1
+  check_and_cnt bo_adv_double_mask 1
+  check_and_cnt bo_adv_multiuse 2
+  check_and_cnt bo_adv_kw_kl 1
+  check_and_cnt bo_bwd_storeb 0
+  "${CC:-cc}" -c "$TMP_DIR/bitopt.s" -o "$TMP_DIR/bitopt.o"
+  "${CC:-cc}" -O1 "$HERE/bitopt_driver.c" "$TMP_DIR/bitopt.o" -o "$TMP_DIR/bitopt"
+  "$TMP_DIR/bitopt" | grep -q '^BITOPT_OK$' || { echo "FAIL: bitopt results differ from C" >&2; "$TMP_DIR/bitopt" >&2; exit 1; }
+  if [ -f "$TMP_DIR/bitopt.$QT.o" ]; then
+    "${CC:-cc}" -O1 "$HERE/bitopt_driver.c" "$TMP_DIR/bitopt.$QT.o" -o "$TMP_DIR/bitopt_obj"
+    "$TMP_DIR/bitopt_obj" | grep -q '^BITOPT_OK$' || { echo "FAIL: bitopt --obj results differ from C" >&2; "$TMP_DIR/bitopt_obj" >&2; exit 1; }
+  fi
+  echo "  9. QBE bitopt (Known-Bits + Demanded-Bits): 15 fixtures, 5 targets (text+--obj+-K), exact C match: OK"
+else
+  echo "  9. QBE bitopt skipped on $(uname -s) $(uname -m)"
+fi
+
 echo "PASS: p85_ror_bitops"

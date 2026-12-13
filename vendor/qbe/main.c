@@ -808,6 +808,10 @@ func(Fn *fn)
 		filldom(fn);
 		ssacheck(fn);
 	}
+	if (bitopt(fn)) {
+		filluse(fn);
+		ssacheck(fn);
+	}
 	if (fuse_rotate(fn))
 		filluse(fn);
 	if (strncmp(T.name, "amd64", 5) == 0)
