@@ -3408,6 +3408,14 @@ export function createPionRuntime(options = {}) {
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_rt_trim: () => {},
+      pion_rt_trim_thread: () => {},
+      pion_rt_allocator_stats: (out, count) => {
+        const p = pNum(out);
+        const n = Number(count);
+        if (!p || n <= 0) return;
+        syncViews();
+        for (let i = 0; i < n; i++) dv.setBigInt64(p + i * 8, 0n, true);
+      },
       pion_panic, pion_panic_oob, pion_debug_assert,
 
       // Math & C libm functions emitted directly by qbe.pion

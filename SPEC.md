@@ -1291,8 +1291,11 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 ## 4. Runtime ABI & Memory Layout (`runtime/pion_rt.h` & `runtime/pion_rt.c`)
 
 Native embedders (and Pion callers via `std/os` `os::trim_memory(w)`) can call
-`void pion_rt_trim(void)` at a phase boundary, outside drop callbacks. It returns fully free native slab pages visible to the calling
-thread and empties its medium-block cache. Each thread issues slots on demand
+`void pion_rt_trim(void)` at a phase boundary, outside drop callbacks.
+It returns fully free native slab pages visible to the calling thread, empties its medium-block cache, and increments a global cross-thread trim epoch (`g_trim_epoch`).
+Other live threads lazily flush their own TLS slab (`local_free`, `remote_head`, partial `bump` pages) and medium-block (`med_free`) caches on their next allocator slow path, or explicitly at idle/wakeup points via `void pion_rt_trim_thread(void)` (`std/os` `os::trim_thread_memory(w)`), which is a single lock-free atomic load when the thread's epoch already matches.
+`void pion_rt_allocator_stats(int64_t *out, int32_t count)` (`std/os` `os::allocator_stats(w)`) snapshots 7 allocator counters (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`) with zero hot-path overhead (zero-filling `out[0..count-1]` on Wasm32 or non-slab runtimes).
+Each thread issues slots on demand
 from its active 64 KiB page per size class. A partially issued page can be
 returned by its owner once all issued slots are free. Exiting threads return their partially issued bump pages and free slab lists to
 the shared pool in O(classes) time (independent of freed slot count) without
@@ -1313,7 +1316,8 @@ native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
 `extern "C" fn ... = "pion_rt_trim"` without target-specific stubs.
-Unlike `pion_rt_trim` (which is a public runtime contract), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
+On Wasm32, `pion_rt_trim_thread` and `pion_rt_allocator_stats` are provided as JS host imports in `pion_wasm_rt*.mjs` (no-op and zero-fill of `out[0..count-1]`, respectively, matching `std/os`).
+Unlike `pion_rt_trim`, `pion_rt_trim_thread`, and `pion_rt_allocator_stats` (which are public runtime contracts), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
 - World/OS I/O and clock entries: `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, and any `world: true` runtime primitive C symbol;
 - private RC, managed object allocation, concurrency, TLS, and raw string construction ABI entries: `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`.
 
@@ -2328,7 +2332,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_DEV_DEPENDENCY_IMPORT`: a non-`*_test.pion` file imports a `[dev-dependencies]` entry (reported by `pionc test` / `pionc lint`; the fix is moving it to `[dependencies]`).
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
   - `E_RESERVED_RUNTIME_SYM`: an `extern "C" fn` declaration (or `#wasm_import("pion_rt", ...)`) attempts to bind or export a reserved `libpionrt.a` World/OS I/O, clock, RC, managed allocation, concurrency, TLS, or raw string ABI symbol (`pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, `pion_chan_*`).
-    `pion_rt_trim`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
+    `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, `pion_ptr_alloc`, and `pion_ptr_free` remain allowed as public runtime contracts.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
 
 ### 5.4 `pionc doc [-p/--pkg/--package <name>]... [--filter <substr>] [--target <t>] [--json] [path...]`
@@ -3959,7 +3963,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `trim_memory(w) -> Unit`: invokes `pion_rt_trim()` (`libpionrt.a` `+0 B`, no-op on Wasm32 or non-slab runtimes;
     call at phase boundaries outside drop callbacks).
     Trims the shared pool even when the calling thread has never allocated a slab object.
-    Returns fully free native slab pages visible to the calling thread and drains the bounded Apple large-VM reuse cache (`> 256 KiB`) back to the OS, and releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident).
+    Returns fully free native slab pages visible to the calling thread and drains the bounded Apple large-VM reuse cache (`> 256 KiB`) back to the OS, releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident), and advances the global cross-thread trim epoch so other live threads lazily flush their TLS caches on slow paths or `trim_thread_memory(w)`.
+  - `trim_thread_memory(w) -> Unit`: invokes `pion_rt_trim_thread()` (no-op on Wasm32 or non-slab runtimes).
+    Call at idle or wakeup points on resident worker threads to flush this thread's TLS slab and medium-block caches when `trim_memory` has advanced the global trim epoch since its last flush;
+    otherwise returns immediately after a single lock-free atomic load.
+  - `AllocatorStats` (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch` : `Int64`) and `allocator_stats(w) -> AllocatorStats`: invokes `pion_rt_allocator_stats` to return a point-in-time snapshot of runtime allocator state with zero hot-path overhead (all fields `0` on Wasm32 or non-slab runtimes).
   - Standard streams: `stdout_write(w, data : Bytes)`, `stdout_write_str(w, s : String)`, `stderr_write(w, data : Bytes)`, `stderr_write_str(w, s : String)` → `Result[Unit, IoError]` write every byte, unchanged (NUL, `\r\n`, `0x1A`;
     no newline added;
     `Bytes` / `String` data are passed zero-copy). Each call takes the C stream's lock (`flockfile` / `_lock_file`), `fflush`es the `FILE *` behind the built-in `io_print*` (which flush on every call, `runtime/pion_rt.c` `pion_write_stream`), then writes fd / handle 1 or 2 directly, so output from both stays in call order.

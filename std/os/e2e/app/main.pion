@@ -645,6 +645,58 @@ pub fn main(w : World) -> Int {
   if mode == "drive" {
     drive(w, args[2], args[3])
     os::trim_memory(w)
+    let st_base = os::allocator_stats(w)
+    if st_base.slab_chunk_bytes == 65536L {
+      let ready : Channel[Int] = Channel::new(2)
+      let wake_trim : Channel[Int] = Channel::new(2)
+      let trimmed : Channel[Int] = Channel::new(2)
+      let done : Channel[Int] = Channel::new(2)
+      scope(w, fn(s : Scope) -> Unit {
+        let mut t = 0
+        while t < 2 {
+          let id = t
+          spawn(s, fn() -> Unit {
+            let meds : Array[Bytes] = []
+            let mut j = 0
+            while j < 4 {
+              meds.push(Bytes::new(16384))
+              j = j + 1
+            }
+            meds.clear()
+            let _ = ready.send(id)
+            let _ = wake_trim.recv()
+            os::trim_thread_memory(w)
+            os::trim_thread_memory(w)
+            let _ = trimmed.send(id)
+            let _ = done.recv()
+          })
+          t = t + 1
+        }
+        let _ = ready.recv()
+        let _ = ready.recv()
+        os::trim_memory(w)
+        let st_mid = os::allocator_stats(w)
+        if st_mid.trim_epoch != st_base.trim_epoch + 1L {
+          panic("std_os_e2e: trim_epoch did not advance by 1")
+        }
+        if st_mid.med_cached_bytes <= 0L {
+          panic("std_os_e2e: sleeping workers should hold med_cached_bytes")
+        }
+        let _ = wake_trim.send(1)
+        let _ = wake_trim.send(2)
+        let _ = trimmed.recv()
+        let _ = trimmed.recv()
+        let st_flushed = os::allocator_stats(w)
+        if st_flushed.med_cached_bytes != 0L {
+          panic("std_os_e2e: med_cached_bytes did not drop to 0 after trim_thread_memory")
+        }
+        let _ = done.send(1)
+        let _ = done.send(2)
+      })
+      os::trim_memory(w)
+    } else {
+      os::trim_thread_memory(w)
+    }
     io_println(w, "std_os_e2e ok")
     return 0
   }
