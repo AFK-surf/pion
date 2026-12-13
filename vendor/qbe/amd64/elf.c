@@ -1969,7 +1969,17 @@ emitins(Ins i, EF *e)
 			int64_t v = is64 ? c->bits.i : (int64_t)(int32_t)(uint32_t)c->bits.i;
 			assert(fits_i32(v));
 			RmOp d = ref_to_rm(i.arg[1], 0, e);
-			emit_modrm(0, is64, 0, 0xf7, -1, 0, d, 4, (uint64_t)v);
+			if (v >= 0 && v <= 0x7f) {
+				if (!d.is_mem && d.reg == 0) {
+					emit_u8(0xa8);
+					emit_u8((uint8_t)v);
+				} else {
+					int frex = (!d.is_mem && needs_byte_rex(d.reg));
+					emit_modrm(0, 0, frex, 0xf6, -1, 0, d, 1, (uint64_t)v);
+				}
+			} else {
+				emit_modrm(0, is64, 0, 0xf7, -1, 0, d, 4, (uint64_t)v);
+			}
 		} else {
 			RmOp a = ref_to_rm(i.arg[0], 0, e);
 			RmOp b = ref_to_rm(i.arg[1], 0, e);

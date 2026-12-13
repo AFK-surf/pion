@@ -325,16 +325,52 @@ if [ -n "$QT" ] && [ -x "$QBE" ]; then
     got=$(fn_asm "$TMP_DIR/bitopt.s" "$f" | grep -cE '[[:space:]]and[lq]?[[:space:]]' || true)
     [ "$got" -eq "$want" ] || { echo "FAIL: $f: expected $want and insn(s), got $got" >&2; fn_asm "$TMP_DIR/bitopt.s" "$f" >&2; exit 1; }
   }
-  check_and_cnt bo_fwd_masks 2
-  check_and_cnt bo_fwd_add 2
+  check_and_cnt bo_fwd_masks 0
+  check_and_cnt bo_fwd_add 0
   check_and_cnt bo_fwd_mul 2
   check_and_cnt bo_fwd_extub_shr 0
   check_and_cnt bo_bwd_chain 1
   check_and_cnt bo_bwd_loop 1
   check_and_cnt bo_adv_double_mask 1
-  check_and_cnt bo_adv_multiuse 2
+  check_and_cnt bo_adv_multiuse 1
   check_and_cnt bo_adv_kw_kl 1
   check_and_cnt bo_bwd_storeb 0
+  check_and_cnt bo_umax_mul3_add1 1
+  check_and_cnt bo_umax_mul3_overflow 2
+  check_and_cnt bo_umax_add_boundary 1
+  check_and_cnt bo_umax_add_overflow 2
+  check_and_cnt bo_umax_udiv_urem 0
+  check_and_cnt bo_umax_kl_to_kw_trunc 1
+  check_and_cnt bo_extub_w 0
+  check_and_cnt bo_extuh_w 0
+  check_and_cnt bo_extub_l 0
+  check_and_cnt bo_extuh_l 0
+  check_and_cnt bo_extuw_l 0
+  if [ "$QT" = "amd64_sysv" ]; then
+    check_insn_cnt() {
+      f="$1"; pat="$2"; want="$3"
+      got=$(fn_asm "$TMP_DIR/bitopt.s" "$f" | grep -cE "$pat" || true)
+      [ "$got" -eq "$want" ] || { echo "FAIL: $f: expected $want matching '$pat', got $got" >&2; fn_asm "$TMP_DIR/bitopt.s" "$f" >&2; exit 1; }
+    }
+    check_and_cnt bo_test_eq_7f_w 0
+    check_insn_cnt bo_test_eq_7f_w '[[:space:]]testb[[:space:]]' 1
+    check_and_cnt bo_test_ne_7f_l 0
+    check_insn_cnt bo_test_ne_7f_l '[[:space:]]testb[[:space:]]' 1
+    check_and_cnt bo_test_eq_80_w 0
+    check_insn_cnt bo_test_eq_80_w '[[:space:]]testb[[:space:]]' 0
+    check_insn_cnt bo_test_eq_80_w '[[:space:]]testl[[:space:]]' 1
+    check_and_cnt bo_test_ne_ff_l 0
+    check_insn_cnt bo_test_ne_ff_l '[[:space:]]testb[[:space:]]' 0
+    check_insn_cnt bo_test_ne_ff_l '[[:space:]]testq[[:space:]]' 1
+    check_and_cnt bo_test_eq_hi32_w 0
+    check_insn_cnt bo_test_eq_hi32_w '[[:space:]]testl[[:space:]]' 1
+    check_and_cnt bo_test_ne_neg32_l 0
+    check_insn_cnt bo_test_ne_neg32_l '[[:space:]]testq[[:space:]]' 1
+    check_and_cnt bo_test_bool_7f_w 0
+    check_insn_cnt bo_test_bool_7f_w '[[:space:]]testb[[:space:]]' 1
+    check_and_cnt bo_test_reg_mask_l 0
+    check_insn_cnt bo_test_reg_mask_l '[[:space:]]testq[[:space:]]' 1
+  fi
   "${CC:-cc}" -c "$TMP_DIR/bitopt.s" -o "$TMP_DIR/bitopt.o"
   "${CC:-cc}" -O1 "$HERE/bitopt_driver.c" "$TMP_DIR/bitopt.o" -o "$TMP_DIR/bitopt"
   "$TMP_DIR/bitopt" | grep -q '^BITOPT_OK$' || { echo "FAIL: bitopt results differ from C" >&2; "$TMP_DIR/bitopt" >&2; exit 1; }
@@ -342,7 +378,7 @@ if [ -n "$QT" ] && [ -x "$QBE" ]; then
     "${CC:-cc}" -O1 "$HERE/bitopt_driver.c" "$TMP_DIR/bitopt.$QT.o" -o "$TMP_DIR/bitopt_obj"
     "$TMP_DIR/bitopt_obj" | grep -q '^BITOPT_OK$' || { echo "FAIL: bitopt --obj results differ from C" >&2; "$TMP_DIR/bitopt_obj" >&2; exit 1; }
   fi
-  echo "  9. QBE bitopt (Known-Bits + Demanded-Bits): 15 fixtures, 5 targets (text+--obj+-K), exact C match: OK"
+  echo "  9. QBE bitopt (Known-Bits + umax + Demanded-Bits + Oextu + Oxtest): 35 fixtures, 5 targets (text+--obj+-K), exact C match: OK"
 else
   echo "  9. QBE bitopt skipped on $(uname -s) $(uname -m)"
 fi

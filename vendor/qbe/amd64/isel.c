@@ -263,8 +263,86 @@ selcmp(Ref arg[2], int k, int swap, Fn *fn)
 	fixarg(&icmp->arg[1], k, icmp, fn);
 }
 
+static int
+is_zero_cbits(Ref r, int k, Fn *fn)
+{
+	Con *con;
+	int64_t v;
+
+	if (rtype(r) != RCon)
+		return 0;
+	con = &fn->con[r.val];
+	if (con->type != CBits)
+		return 0;
+	v = KWIDE(k) ? con->bits.i : (int64_t)(int32_t)(uint32_t)con->bits.i;
+	return v == 0;
+}
+
+static int
+is_test_arg_ok(Ref r, int k, Fn *fn)
+{
+	Con *con;
+
+	if (rtype(r) == RTmp)
+		return !isreg(r);
+	if (rtype(r) == RCon) {
+		con = &fn->con[r.val];
+		if (con->type != CBits)
+			return 0;
+		if (k == Kl && noimm(r, fn))
+			return 0;
+		return 1;
+	}
+	return 0;
+}
+
+static int
+selandtest(Blk *b, Ins *lim, Ref arg[2], int k, int c, Fn *fn)
+{
+	Ref a, a0, a1;
+	Tmp *ta;
+	Ins *fi2, *it;
+
+	if (KBASE(k) != 0 || (c != Cieq && c != Cine))
+		return 0;
+	if (is_zero_cbits(arg[1], k, fn))
+		a = arg[0];
+	else if (is_zero_cbits(arg[0], k, fn))
+		a = arg[1];
+	else
+		return 0;
+	if (rtype(a) != RTmp || isreg(a))
+		return 0;
+	ta = &fn->tmp[a.val];
+	if (ta->nuse != 1 || ta->ndef != 1 || ta->bid != b->id)
+		return 0;
+	fi2 = ta->def;
+	if (!fi2 || fi2 < b->ins || fi2 >= lim)
+		return 0;
+	if (fi2->op != Oand || fi2->cls != k || !req(fi2->to, a))
+		return 0;
+	a0 = fi2->arg[0];
+	a1 = fi2->arg[1];
+	if (!is_test_arg_ok(a0, k, fn) || !is_test_arg_ok(a1, k, fn))
+		return 0;
+	if (rtype(a0) != RTmp && rtype(a1) != RTmp)
+		return 0;
+	if (rtype(a1) == RCon) {
+		Ref t = a0;
+		a0 = a1;
+		a1 = t;
+	}
+	*fi2 = (Ins){.op = Onop};
+	chuse(a, -1, fn);
+	emit(Oxtest, k, R, a0, a1);
+	it = curi;
+	fixarg(&it->arg[0], k, it, fn);
+	fixarg(&it->arg[1], k, it, fn);
+	return 1;
+}
+
 static void
-sel(Ins i, AddrNums *tn, Fn *fn)
+sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 {
 	Ref r0, r1, tmp[7];
 	int x, j, k, kc, sh, swap;
@@ -503,7 +581,7 @@ sel(Ins i, AddrNums *tn, Fn *fn)
 		emit(Osltof, k, r0, tmp[3], R);
 		emit(Oor, Kl, tmp[3], tmp[0], tmp[2]);
 		emit(Oshr, Kl, tmp[2], i.arg[0], tmp[1]);
-		sel(*curi++, 0, fn);
+		sel(*curi++, b, 0, 0, fn);
 		emit(Oshr, Kl, tmp[1], i.arg[0], getcon(63, fn));
 		fixarg(&curi->arg[0], Kl, curi, fn);
 		emit(Oand, Kl, tmp[0], i.arg[0], getcon(1, fn));
@@ -646,7 +724,8 @@ Emit:
 			if (swap)
 				x = cmpop(x);
 			emit(Oflag+x, k, i.to, R, R);
-			selcmp(i.arg, kc, swap, fn);
+			if (!ip || !selandtest(b, ip, i.arg, kc, x, fn))
+				selcmp(i.arg, kc, swap, fn);
 			break;
 		}
 		die("unknown instruction %s", optab[i.op].name);
@@ -677,7 +756,7 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 {
 	Ref r, cr[2];
 	int c, k, dk, dc, swap, gencmp, gencpy;
-	Ins *isel0, *isel1, *fi;
+	Ins *isel0, *isel1, *fi, *cmpfi;
 	Tmp *t;
 
 	assert(i->op == Osel1);
@@ -691,6 +770,7 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 	assert(rtype(r) == RTmp);
 	t = &fn->tmp[r.val];
 	fi = flagi(b->ins, isel0);
+	cmpfi = 0;
 	cr[0] = cr[1] = R;
 	gencmp = gencpy = swap = 0;
 	k = Kw;
@@ -716,6 +796,7 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 			c = cmpop(c);
 		if (t->nuse == 1) {
 			gencmp = 1;
+			cmpfi = fi;
 			cr[0] = fi->arg[0];
 			cr[1] = fi->arg[1];
 			*fi = (Ins){.op = Onop};
@@ -744,11 +825,13 @@ selsel(Fn *fn, Blk *b, Ins *i, AddrNums *tn)
 	/* generate conditional moves */
 	for (isel1=i; isel0<isel1; --isel1) {
 		isel1->op = Oxsel+c;
-		sel(*isel1, tn, fn);
+		sel(*isel1, b, 0, tn, fn);
 	}
 	assert(!gencmp || !gencpy);
-	if (gencmp)
-		selcmp(cr, k, swap, fn);
+	if (gencmp) {
+		if (!cmpfi || !selandtest(b, cmpfi, cr, k, c, fn))
+			selcmp(cr, k, swap, fn);
+	}
 	if (gencpy)
 		emit(Ocopy, Kw, R, r, R);
 	*isel0 = (Ins){.op = Onop};
@@ -799,7 +882,8 @@ seljmp(Blk *b, Fn *fn)
 		if (swap)
 			c = cmpop(c);
 		if (t->nuse == 1) {
-			selcmp(fi->arg, k, swap, fn);
+			if (!selandtest(b, fi, fi->arg, k, c, fn))
+				selcmp(fi->arg, k, swap, fn);
 			*fi = (Ins){.op = Onop};
 		}
 		b->jmp.type = Jjf + c;
@@ -1413,7 +1497,7 @@ amd64_isel(Fn *fn)
 			if (i->op == Osel1)
 				i = selsel(fn, b, i, &num);
 			else
-				sel(*i, &num, fn);
+				sel(*i, b, i, &num, fn);
 		}
 		idup(b, curi, &insb[NIns]-curi);
 	}
