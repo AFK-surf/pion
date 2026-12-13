@@ -1654,3 +1654,92 @@ test "child_communicate C contract, sentence by sentence (table)" (w : World) {
   reap(w, c10)
   test_timing(w, "child_communicate C contract, sentence by sentence (table)", timing_t0)
 }
+
+test "child_terminate on new_process_group + kill_group_on_reap child (zombie group on XNU)" (w : World) {
+  if is_windows() {
+    return
+  }
+  let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: true }
+  let c = match start(w, ["/bin/sh", "-c", "exec sleep 5"], opts) {
+    Ok(c) => c
+    Err(e) => panic("start failed: " + e.message)
+  }
+  let pid = child_pid(c)
+  match child_terminate(w, c, 2000) {
+    Ok(ExitStatus::Signaled(sig)) => debug_assert(sig == SIGTERM || sig == SIGKILL, "expected SIGTERM/SIGKILL, got " + sig.to_string())
+    Ok(ExitStatus::Exited(code)) => panic("expected signaled exit, got Exited(" + code.to_string() + ")")
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_terminate failed: " + e.message)
+    }
+  }
+  debug_assert(!pid_alive(w, pid), "child still alive after child_terminate")
+  child_close(w, c)
+}
+
+test "zombie-only process group accepts child_signal_tree, child_kill_tree and child_terminate" (w : World) {
+  if is_windows() {
+    return
+  }
+  let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: true }
+  let c = match start(w, ["/bin/sh", "-c", "exit 0"], opts) {
+    Ok(c) => c
+    Err(e) => panic("start failed: " + e.message)
+  }
+  let pid = child_pid(c)
+  match wait_exit_noreap(c.handle, 5000) {
+    Ok(state) => debug_assert(state == NOREAP_EXITED, "expected NOREAP_EXITED, got " + state.to_string())
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("wait_exit_noreap failed: " + e.message)
+    }
+  }
+  match child_signal_tree(w, c, SIGKILL) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_signal_tree(SIGKILL) on zombie group failed: " + e.message)
+    }
+  }
+  match child_signal_tree(w, c, SIGTERM) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_signal_tree(SIGTERM) on zombie group failed: " + e.message)
+    }
+  }
+  match child_kill_tree(w, c) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_kill_tree on zombie group failed: " + e.message)
+    }
+  }
+  match child_terminate_tree(w, c) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_terminate_tree on zombie group failed: " + e.message)
+    }
+  }
+  match child_terminate(w, c, 2000) {
+    Ok(ExitStatus::Exited(0)) => ()
+    Ok(other) => {
+      child_close(w, c)
+      panic("expected Exited(0), got status " + other.shell_code().to_string())
+    }
+    Err(e) => {
+      let _ = child_wait(w, c)
+      child_close(w, c)
+      panic("child_terminate on zombie group failed: " + e.message)
+    }
+  }
+  debug_assert(!pid_alive(w, pid), "child still alive after child_terminate")
+  child_close(w, c)
+}

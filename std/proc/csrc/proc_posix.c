@@ -670,6 +670,76 @@ static void record_wait_status(PionProc *p, int status) {
     }
 }
 
+#ifdef __APPLE__
+/* On macOS/XNU, kill(-pgid, sig) returns EPERM (not ESRCH) when the process
+ * group contains only zombie processes. Inspect the process group via sysctl
+ * so that an empty or all-zombie group is treated as already gone while a real
+ * permission error against any live member still fails with EPERM. */
+static int pgrp_has_only_zombies(pid_t pgid) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid};
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t len = 0;
+        if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) {
+            return (errno == ESRCH || errno == ENOENT) ? 1 : 0;
+        }
+        if (len == 0) {
+            return 1;
+        }
+        size_t extra = 4u * sizeof(struct kinfo_proc);
+        size_t cap = (SIZE_MAX - len >= extra) ? (len + extra) : len;
+        struct kinfo_proc *procs = (struct kinfo_proc *)malloc(cap);
+        if (!procs) {
+            return 0;
+        }
+        size_t got = cap;
+        if (sysctl(mib, 4, procs, &got, NULL, 0) != 0) {
+            int serr = errno;
+            free(procs);
+            if (serr == ENOMEM) {
+                continue;
+            }
+            return (serr == ESRCH || serr == ENOENT) ? 1 : 0;
+        }
+        size_t count = got / sizeof(struct kinfo_proc);
+        int only_zombies = 1;
+        for (size_t i = 0; i < count; i++) {
+            if (procs[i].kp_proc.p_stat != SZOMB) {
+                only_zombies = 0;
+                break;
+            }
+        }
+        free(procs);
+        return only_zombies;
+    }
+    return 0;
+}
+#endif
+
+/* Signal a child's process group (when pgid > 0) or the child's PID (when
+ * pgid <= 0 and pid > 0). Never sends a signal to a non-positive PID or
+ * process group id. Returns 0 on success or when no live target remains,
+ * -1 with errno preserved on error. */
+static int pion_proc_kill_target(pid_t pgid, pid_t pid, int sig) {
+    if (pgid <= 0 && pid <= 0) {
+        return 0;
+    }
+    pid_t target = pgid > 0 ? -pgid : pid;
+    if (kill(target, sig) == 0) {
+        return 0;
+    }
+    int err = errno;
+    if (err == ESRCH) {
+        return 0;
+    }
+#ifdef __APPLE__
+    if (pgid > 0 && err == EPERM && pgrp_has_only_zombies(pgid)) {
+        return 0;
+    }
+#endif
+    errno = err;
+    return -1;
+}
+
 /* The one place a Child is reaped: every wait, try-wait and close of a
  * Child comes here (std/proc/e2e/run_e2e.sh checks that `waitpid(` appears
  * elsewhere only in the launch paths that reap a child that never got a
@@ -697,7 +767,7 @@ static int32_t reap_now(PionProc *p, pid_t pid, int block, int32_t *out_kind, in
                 w = block ? exit_waitid_block(pid, &si) : exited_peek(pid, &si);
             } while (w != 0 && errno == EINTR);
             if (w == 0 && si.si_pid != pid) return 0; /* WNOHANG: still running */
-            if (w == 0) (void)kill(-pgid, SIGKILL);
+            if (w == 0) (void)pion_proc_kill_target(pgid, 0, SIGKILL);
             /* w != 0 (ECHILD, ...): the waitpid below reports it. */
         }
         do {
@@ -1424,18 +1494,15 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
     pthread_mutex_unlock(&p->mu);
 
     /* pgid == 0: inherit-mode child sharing the caller's group -> PID only. */
-    pid_t target = pgid > 0 ? -pgid : pid;
-    if (reaped || target == 0) {
+    if (reaped || (pgid <= 0 && pid <= 0)) {
         proc_release(p);
         return 0;
     }
     int sig = force ? SIGKILL : SIGTERM;
-    if (kill(target, sig) != 0) {
-        if (errno != ESRCH) {
-            set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
-            proc_release(p);
-            return -1;
-        }
+    if (pion_proc_kill_target(pgid, pid, sig) != 0) {
+        set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
+        proc_release(p);
+        return -1;
     }
     proc_release(p);
     return 0;
@@ -1459,12 +1526,11 @@ int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t e
     pid_t pgid = p->pgid;
     pid_t pid = p->pid;
     pthread_mutex_unlock(&p->mu);
-    pid_t target = pgid > 0 ? -pgid : pid;
-    if (reaped || target == 0) {
+    if (reaped || (pgid <= 0 && pid <= 0)) {
         proc_release(p);
         return 0;
     }
-    if (kill(target, sig) != 0 && errno != ESRCH) {
+    if (pion_proc_kill_target(pgid, pid, sig) != 0) {
         set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
         proc_release(p);
         return -1;
