@@ -802,6 +802,7 @@ func(Fn *fn)
 		filluse(fn);
 		ssacheck(fn);
 	}
+	threadjmp(fn);
 	if (T.cansel && ifconvert(fn)) {
 		fillcfg(fn);
 		filluse(fn);

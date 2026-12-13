@@ -1247,4 +1247,71 @@ for run in "dev:$TMP_DIR/bitscan_dev" "release:$TMP_DIR/bitscan_rel" "wasm32:nod
   fi
   echo "p100 ctz/clz Pion $label -> $OUT ok"
 done
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz)"
+
+# Multi-slot SROA + Phi-constant jump threading regression suite (6 targets -K asm, 5 targets --obj, host exec).
+SROA_SSA="$BUGS/sroa_jmp.ssa"
+SROA_DRV="$BUGS/sroa_jmp_driver.c"
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -K -t "$t" -o "$TMP_DIR/sroa_jmp_$t.s" "$SROA_SSA"
+done
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
+  "$QBE" -K --obj -t "$t" -o "$TMP_DIR/sroa_jmp_$t.o" "$SROA_SSA"
+done
+"$QBE" -K -o "$TMP_DIR/sroa_jmp_host.s" "$SROA_SSA"
+cc "$TMP_DIR/sroa_jmp_host.s" "$SROA_DRV" -o "$TMP_DIR/sroa_jmp_asm"
+"$TMP_DIR/sroa_jmp_asm"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64|Linux:x86_64|Linux:amd64)
+    "$QBE" -K --obj -o "$TMP_DIR/sroa_jmp_host.o" "$SROA_SSA"
+    cc "$TMP_DIR/sroa_jmp_host.o" "$SROA_DRV" -o "$TMP_DIR/sroa_jmp_obj"
+    "$TMP_DIR/sroa_jmp_obj"
+    ;;
+esac
+# Verify -d M / -d C IR invariants: positive SROA removes alloc8, negative keeps it;
+# positive jump threading removes @dispatch, negative dup-pred keeps @disp's phi.
+"$QBE" -d M -o /dev/null "$SROA_SSA" 2> "$TMP_DIR/sroa_m.txt"
+"$QBE" -d C -o /dev/null "$SROA_SSA" 2> "$TMP_DIR/sroa_c.txt"
+python3 - "$TMP_DIR/sroa_m.txt" "$TMP_DIR/sroa_c.txt" <<'PY'
+import sys
+
+def section(path, fn, header):
+    lines = open(path).read().splitlines()
+    in_fn = False
+    in_sec = False
+    out = []
+    for l in lines:
+        if l.startswith("**** Function "):
+            if in_fn:
+                break
+            in_fn = (l == f"**** Function {fn} ****")
+            in_sec = False
+            continue
+        if in_fn:
+            if l.startswith("> "):
+                in_sec = (l == header)
+                if in_sec:
+                    out = []
+                continue
+            if in_sec:
+                out.append(l)
+    return "\n".join(out)
+
+m_path, c_path = sys.argv[1], sys.argv[2]
+for fn in ["sroa_pos_2field", "sroa_pos_3field_dead", "sroa_pos_copy_chain",
+           "sroa_pos_float_partial", "sroa_pos_storel_narrow_loads", "sroa_pos_storew_kl_ext"]:
+    ir = section(m_path, fn, "> After slot promotion:")
+    assert ir and "alloc" not in ir, f"expected SROA to remove alloc in {fn}:\n{ir}"
+for fn in ["sroa_neg_overlap", "sroa_neg_selfstore", "sroa_neg_float_loadsw",
+           "sroa_neg_float_loaduw", "sroa_neg_double_narrow_int", "sroa_neg_readonly_off"]:
+    ir = section(m_path, fn, "> After slot promotion:")
+    assert "alloc" in ir, f"expected negative SROA to keep alloc in {fn}:\n{ir}"
+
+ir_2way = section(c_path, "jmp_pos_2way_enum", "> After CFG simplification:")
+assert ir_2way and "@dispatch" not in ir_2way, f"expected threadjmp to eliminate @dispatch:\n{ir_2way}"
+ir_dup = section(c_path, "jmp_neg_dup_pred_phi", "> After CFG simplification:")
+assert "@disp" in ir_dup and "phi" in ir_dup, f"expected jmp_neg_dup_pred_phi to keep @disp/@arm1 phi:\n{ir_dup}"
+ir_lh = section(c_path, "crash_cross_phi_partial2", "> After CFG simplification:")
+assert "@h" in ir_lh and "phi" in ir_lh, f"expected loop header @h in crash_cross_phi_partial2 to remain unthreaded:\n{ir_lh}"
+print("p100 sroa_jmp IR assertions (-d M / -d C): OK")
+PY
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp)"

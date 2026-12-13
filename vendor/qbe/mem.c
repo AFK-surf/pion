@@ -4,15 +4,277 @@ typedef struct Range Range;
 typedef struct Store Store;
 typedef struct Slot Slot;
 
-/* require use, maintains use counts */
+typedef struct SroaPtr SroaPtr;
+typedef struct SroaAcc SroaAcc;
+typedef struct SroaField SroaField;
+
+struct SroaPtr {
+	Ref r;
+	int64_t off;
+	Ins *def;
+};
+
+struct SroaAcc {
+	int64_t off;
+	int sz;
+	int k;
+	Ins *ins;
+};
+
+struct SroaField {
+	int64_t off;
+	int store_sz;
+	int k;
+	int nstore;
+	int nload;
+	Ref tmp;
+};
+
+static int
+promote_multislot(Fn *fn, Ins *ai, Ins **start_inits, uint *n_start_inits)
+{
+	SroaPtr work[64];
+	SroaField fields[16];
+	SroaAcc *loads, *stores;
+	uint nwork, head, nloads, nstores, nfields;
+	uint w, a, b, j;
+	int64_t alloc_sz, off, delta;
+	Tmp *t;
+	Use *u;
+	Ins *l;
+	Ref p, other;
+	int ok = 0;
+
+	if (rtype(ai->arg[0]) != RCon || fn->con[ai->arg[0].val].type != CBits)
+		return 0;
+	alloc_sz = fn->con[ai->arg[0].val].bits.i;
+	if (alloc_sz <= 0 || alloc_sz > 128)
+		return 0;
+
+	loads = vnew(0, sizeof loads[0], PHeap);
+	stores = vnew(0, sizeof stores[0], PHeap);
+	nloads = 0;
+	nstores = 0;
+	nfields = 0;
+
+	work[0] = (SroaPtr){.r = ai->to, .off = 0, .def = ai};
+	nwork = 1;
+
+	for (head = 0; head < nwork; head++) {
+		p = work[head].r;
+		off = work[head].off;
+		t = &fn->tmp[p.val];
+		if (t->ndef != 1)
+			goto Fail;
+		for (u = t->use; u < &t->use[t->nuse]; u++) {
+			if (u->type != UIns)
+				goto Fail;
+			l = u->u.ins;
+			if (l->op == Ocopy) {
+				if (l->cls != Kl || !req(l->arg[0], p)
+				|| rtype(l->to) != RTmp || l->to.val < Tmp0
+				|| req(l->to, p)
+				|| fn->tmp[l->to.val].ndef != 1
+				|| fn->tmp[l->to.val].def != l)
+					goto Fail;
+				if (nwork >= 64)
+					goto Fail;
+				work[nwork++] = (SroaPtr){.r = l->to, .off = off, .def = l};
+				continue;
+			}
+			if (l->op == Oadd) {
+				if (l->cls != Kl
+				|| rtype(l->to) != RTmp || l->to.val < Tmp0
+				|| req(l->to, p)
+				|| fn->tmp[l->to.val].ndef != 1
+				|| fn->tmp[l->to.val].def != l
+				|| req(l->arg[0], l->arg[1]))
+					goto Fail;
+				if (req(l->arg[0], p))
+					other = l->arg[1];
+				else if (req(l->arg[1], p))
+					other = l->arg[0];
+				else
+					goto Fail;
+				if (rtype(other) != RCon || fn->con[other.val].type != CBits)
+					goto Fail;
+				delta = fn->con[other.val].bits.i;
+				if (delta < -alloc_sz || delta > alloc_sz
+				|| off + delta < 0 || off + delta > alloc_sz)
+					goto Fail;
+				if (nwork >= 64)
+					goto Fail;
+				work[nwork++] = (SroaPtr){.r = l->to, .off = off + delta, .def = l};
+				continue;
+			}
+			if (isload(l->op)) {
+				int lsz = loadsz(l);
+				if (!req(l->arg[0], p) || off < 0 || off + lsz > alloc_sz)
+					goto Fail;
+				vgrow(&loads, ++nloads);
+				loads[nloads - 1] = (SroaAcc){.off = off, .sz = lsz, .k = l->cls, .ins = l};
+				continue;
+			}
+			if (isstore(l->op)) {
+				int ssz = storesz(l);
+				if (!req(l->arg[1], p) || req(l->arg[0], p)
+				|| off < 0 || off + ssz > alloc_sz)
+					goto Fail;
+				vgrow(&stores, ++nstores);
+				stores[nstores - 1] = (SroaAcc){
+					.off = off,
+					.sz = ssz,
+					.k = optab[l->op].argcls[0][0],
+					.ins = l,
+				};
+				continue;
+			}
+			goto Fail;
+		}
+	}
+
+	/* Ensure no store writes any derived pointer into the aggregate itself. */
+	for (j = 0; j < nstores; j++)
+		for (w = 0; w < nwork; w++)
+			if (req(stores[j].ins->arg[0], work[w].r))
+				goto Fail;
+
+	/* Partition stores by offset. */
+	for (j = 0; j < nstores; j++) {
+		uint fi;
+		for (fi = 0; fi < nfields; fi++)
+			if (fields[fi].off == stores[j].off)
+				break;
+		if (fi == nfields) {
+			if (nfields >= 16)
+				goto Fail;
+			fields[nfields++] = (SroaField){
+				.off = stores[j].off,
+				.store_sz = stores[j].sz,
+				.k = stores[j].k,
+				.nstore = 1,
+				.nload = 0,
+				.tmp = R,
+			};
+		} else {
+			if (fields[fi].store_sz != stores[j].sz
+			|| fields[fi].k != stores[j].k)
+				goto Fail;
+			fields[fi].nstore++;
+		}
+	}
+
+	/* Match loads against store fields and check width/class soundness. */
+	for (j = 0; j < nloads; j++) {
+		uint fi;
+		l = loads[j].ins;
+		for (fi = 0; fi < nfields; fi++)
+			if (fields[fi].off == loads[j].off)
+				break;
+		if (fi == nfields)
+			goto Fail; /* read without any store at this offset */
+		if (loads[j].sz > fields[fi].store_sz)
+			goto Fail;
+		if (loads[j].sz < fields[fi].store_sz) {
+			if (KBASE(fields[fi].k) != 0 || KBASE(l->cls) != 0)
+				goto Fail;
+		}
+		if (KBASE(fields[fi].k) == 1
+		&& (l->op == Oloadsw || l->op == Oloaduw)
+		&& l->cls == Kl)
+			goto Fail;
+		fields[fi].nload++;
+	}
+
+	if (nfields == 0)
+		goto Fail;
+
+	/* Strictly non-overlapping field intervals. */
+	for (a = 0; a < nfields; a++)
+		for (b = a + 1; b < nfields; b++) {
+			if (fields[a].off < fields[b].off) {
+				if (fields[a].off + fields[a].store_sz > fields[b].off)
+					goto Fail;
+			} else {
+				if (fields[b].off + fields[b].store_sz > fields[a].off)
+					goto Fail;
+			}
+		}
+
+	/* Allocate scalar temporaries and zero-initializers for live fields. */
+	for (a = 0; a < nfields; a++) {
+		Ins init;
+		if (fields[a].nload == 0)
+			continue;
+		fields[a].tmp = newtmp("sroa", fields[a].k, fn);
+		init = (Ins){
+			.op = Ocopy,
+			.cls = fields[a].k,
+			.to = fields[a].tmp,
+			.arg = {CON_Z, R},
+		};
+		addins(start_inits, n_start_inits, &init);
+	}
+
+	/* Eliminate alloc and derived pointer arithmetic. */
+	for (w = 0; w < nwork; w++) {
+		*work[w].def = (Ins){.op = Onop};
+		fn->tmp[work[w].r.val].ndef = 0;
+	}
+
+	/* Rewrite stores (dead fields become Onop). */
+	for (j = 0; j < nstores; j++) {
+		uint fi;
+		l = stores[j].ins;
+		for (fi = 0; fi < nfields; fi++)
+			if (fields[fi].off == stores[j].off)
+				break;
+		if (fields[fi].nload == 0) {
+			*l = (Ins){.op = Onop};
+		} else {
+			l->cls = fields[fi].k;
+			l->op = Ocopy;
+			l->to = fields[fi].tmp;
+			l->arg[1] = R;
+		}
+	}
+
+	/* Rewrite loads. */
+	for (j = 0; j < nloads; j++) {
+		uint fi;
+		l = loads[j].ins;
+		for (fi = 0; fi < nfields; fi++)
+			if (fields[fi].off == loads[j].off)
+				break;
+		l->arg[0] = fields[fi].tmp;
+		if (l->op == Oload
+		|| ((l->op == Oloadsw || l->op == Oloaduw) && l->cls == Kw)) {
+			l->op = (KBASE(fields[fi].k) != KBASE(l->cls)) ? Ocast : Ocopy;
+		} else {
+			l->op = Oextsb + (l->op - Oloadsb);
+		}
+	}
+
+	ok = 1;
+Fail:
+	vfree(loads);
+	vfree(stores);
+	return ok;
+}
+
+/* require use; callers must rebuild use when non-zero is returned */
 int
 promote(Fn *fn)
 {
 	Blk *b;
-	Ins *i, *l;
+	Ins *i, *l, *start_inits;
 	Tmp *t;
 	Use *u, *ue;
+	uint n_start_inits;
 	int s, k, changed = 0;
+
+	start_inits = vnew(0, sizeof start_inits[0], PHeap);
+	n_start_inits = 0;
 
 	/* promote uniform stack slots to temporaries */
 	b = fn->start;
@@ -97,8 +359,24 @@ promote(Fn *fn)
 				}
 			}
 		}
-	Skip:;
+		continue;
+	Skip:
+		if (t->ndef == 1 && promote_multislot(fn, i, &start_inits, &n_start_inits))
+			changed = 1;
 	}
+	if (n_start_inits > 0) {
+		uint pos = 0;
+		Ins *nins;
+		while (pos < b->nins && ispar(b->ins[pos].op))
+			pos++;
+		nins = vnew(b->nins + n_start_inits, sizeof *nins, PFn);
+		icpy(nins, b->ins, pos);
+		icpy(nins + pos, start_inits, n_start_inits);
+		icpy(nins + pos + n_start_inits, b->ins + pos, b->nins - pos);
+		b->ins = nins;
+		b->nins += n_start_inits;
+	}
+	vfree(start_inits);
 	if (debug['M']) {
 		fprintf(stderr, "\n> After slot promotion:\n");
 		printfn(fn, stderr);

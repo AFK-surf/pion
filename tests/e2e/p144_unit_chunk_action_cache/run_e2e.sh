@@ -347,7 +347,7 @@ for k in range(n):
     extra = ""
     nx = ""
     if k % 200 == 0:
-        nx = f'  let gs = if x > 1000000000 {{ GB }} else {{ GA }}\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC => 1\n  }}\n'
+        nx = f'  let gs = [GA, GB, GC][if x > 1000000000 {{ 1 }} else {{ 0 }}]\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC => 1\n  }}\n'
     if k == 0 and early != 0:
         extra = f'  let f = fn(z : Int) -> Int {{ z + {early} }}; let _es = "early_edit_str_{early}"; acc = acc + f(_es.length())\n'
     out.append(f"""{vis}fn gen_{k}(x : Int) -> Int {{

@@ -826,6 +826,7 @@ int reaches(Fn *, Blk *, Blk *);
 int reachesnotvia(Fn *, Blk *, Blk *, Blk *);
 int ifgraph(Blk *, Blk **, Blk **, Blk **);
 void simplcfg(Fn *);
+int threadjmp(Fn *);
 
 /* mem.c */
 int promote(Fn *);
