@@ -95,21 +95,19 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		else
 			fprintf(f, ".section .bss.%s,\"aw\",%%nobits", n);
 	} else if (T.windows && !l->thread && n[0] != '"' && n[0] != '\0') {
+		const char *sel = l->weak ? "discard" : "one_only";
 		if (win_seh) {
 			/* MSVC / Clang (`--seh`): emit plain `.text`/`.rdata`/`.data`/`.bss`
-			 * COMDAT sections (`one_only,<sym>`), matching `clang -ffunction-sections`
-			 * and `cl /Gy`, so Clang's COFF writer marks `.pdata`/`.xdata`
-			 * IMAGE_COMDAT_SELECT_ASSOCIATIVE without creating one COFF group
-			 * (`.text$<sym>`) per symbol (which makes MSVC `link.exe` emit a
-			 * multi-hundred-KB `COFFGRP` string table in `.rdata`). Non-exported
-			 * symbols lack `.globl` (`IMAGE_SYM_CLASS_STATIC`, scl 3) so
-			 * same-named locals across `.obj` files stay isolated. */
+			 * COMDAT sections (`one_only,<sym>` or `discard,<sym>` for weak),
+			 * matching `clang -ffunction-sections` and `cl /Gy`, so Clang's COFF
+			 * writer marks `.pdata`/`.xdata` IMAGE_COMDAT_SELECT_ASSOCIATIVE
+			 * without creating one COFF group (`.text$<sym>`) per symbol. */
 			if (s == SecText)
-				fprintf(f, ".section .text,\"xr\",one_only,%s", n);
+				fprintf(f, ".section .text,\"xr\",%s,%s", sel, n);
 			else if (s == SecData)
-				fprintf(f, ".section .data,\"dw\",one_only,%s", n);
+				fprintf(f, ".section .data,\"dw\",%s,%s", sel, n);
 			else
-				fprintf(f, ".section .bss,\"bw\",one_only,%s", n);
+				fprintf(f, ".section .bss,\"bw\",%s,%s", sel, n);
 		} else {
 			if (s == SecText)
 				fprintf(f, ".section .text$%s,\"xr\"", n);
@@ -119,14 +117,27 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 				fprintf(f, ".section .bss$%s,\"bw\"", n);
 			/* MinGW / GNU `as` does not accept the 4-operand COFF
 			 * `.section ...,one_only,<sym>` form and uses `.linkonce`. */
-			fputs("\n.linkonce one_only", f);
+			fprintf(f, "\n.linkonce %s", sel);
 		}
 	} else
 		fputs(sec[l->thread != 0][s], f);
 	fputc('\n', f);
 	if (l->align)
 		fprintf(f, ".balign %d\n", l->align);
-	if (l->export) {
+	if (l->weak) {
+		if (T.apple) {
+			fprintf(f, ".private_extern %s%s\n", pfx, n);
+			fprintf(f, ".globl %s%s\n", pfx, n);
+			fprintf(f, ".weak_definition %s%s\n", pfx, n);
+		} else if (T.windows) {
+			fprintf(f, ".globl %s%s\n", pfx, n);
+		} else {
+			/* ELF64 STB_WEAK + STV_HIDDEN pairs with per-function `.text.<sym>`
+			 * and default `--gc-sections` to reclaim unselected weak copies. */
+			fprintf(f, ".weak %s%s\n", pfx, n);
+			fprintf(f, ".hidden %s%s\n", pfx, n);
+		}
+	} else if (l->export) {
 		fprintf(f, ".globl %s%s\n", pfx, n);
 		if (!T.apple && !T.windows && is_pion_internal_sym(n))
 			fprintf(f, ".hidden %s%s\n", pfx, n);

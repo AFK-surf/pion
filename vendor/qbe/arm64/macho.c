@@ -24,6 +24,7 @@
 #define IMAGE_SYM_DTYPE_FUNCTION         0x20u
 
 #define IMAGE_COMDAT_SELECT_NODUPLICATES 1u
+#define IMAGE_COMDAT_SELECT_ANY          2u
 #define IMAGE_COMDAT_SELECT_ASSOCIATIVE  5u
 
 #define IMAGE_REL_ARM64_ADDR32           1u
@@ -62,6 +63,7 @@
 #define N_EXT  0x01u
 #define N_SECT 0x0eu
 #define N_PEXT 0x10u
+#define N_WEAK_DEF 0x0080u
 
 #define ARM64_RELOC_UNSIGNED            0u
 #define ARM64_RELOC_BRANCH26            2u
@@ -210,6 +212,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 
 #define ELF64_STB_LOCAL   0u
 #define ELF64_STB_GLOBAL  1u
+#define ELF64_STB_WEAK    2u
 
 #define ELF64_STT_NOTYPE  0u
 #define ELF64_STT_OBJECT  1u
@@ -352,6 +355,7 @@ typedef struct {
 	char *name;
 	int defined;
 	int is_export;
+	int is_weak;
 	int is_common;
 	int is_fn;
 	int keep_name;
@@ -361,6 +365,12 @@ typedef struct {
 	uint64_t size;         /* ELF64 st_size */
 	uint32_t common_align; /* log2 alignment if common */
 } SymEnt;
+
+static int
+a64_sym_is_global(const SymEnt *e)
+{
+	return e->is_export || e->is_weak;
+}
 
 typedef struct {
 	uint32_t pc_off;
@@ -2427,7 +2437,8 @@ coff_emit_fn_seh(ME *e, int text_sec)
 	/* Each epilogue emits n_epi_ops instructions plus trailing `ret`. */
 	uint64_t epi_bytes = (uint64_t)(e->n_epi_ops + 1) * 4ULL;
 
-	int is_comdat = (M.secs[text_sec].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES);
+	uint8_t tsel = M.secs[text_sec].coff_comdat_sel;
+	int is_comdat = (tsel == IMAGE_COMDAT_SELECT_NODUPLICATES || tsel == IMAGE_COMDAT_SELECT_ANY);
 	uint32_t aux_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
 		| (is_comdat ? IMAGE_SCN_LNK_COMDAT : 0u);
 	int xdata_sec = add_sec("", ".xdata", aux_flags, 2, 0);
@@ -3146,7 +3157,9 @@ arm64_macho_fn(Fn *fn)
 {
 	M.cur_text_sec = SEC_TEXT;
 	sec_align(SEC_TEXT, 4);
-	sym_define(fn->name, "", SEC_TEXT, sec_size(&M.secs[SEC_TEXT]), fn->lnk.export);
+	uint32_t sym = sym_define(fn->name, "", SEC_TEXT, sec_size(&M.secs[SEC_TEXT]), fn->lnk.export);
+	if (fn->lnk.weak)
+		M.syms[sym].is_weak = 1;
 	size_t len0 = M.secs[SEC_TEXT].buf.len;
 	size_t nrel0 = M.secs[SEC_TEXT].nrelocs;
 	uint64_t *gpr_out = me_compute_gpr_out(fn);
@@ -3167,12 +3180,15 @@ arm64_coff_fn(Fn *fn)
 	int text_sec;
 	if (is_comdat) {
 		text_sec = add_sec("", ".text", text_flags | IMAGE_SCN_LNK_COMDAT, 2, 0);
-		M.secs[text_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+		M.secs[text_sec].coff_comdat_sel = fn->lnk.weak
+			? IMAGE_COMDAT_SELECT_ANY : IMAGE_COMDAT_SELECT_NODUPLICATES;
 	} else {
 		text_sec = add_sec("", ".text", text_flags, 2, 0);
 	}
 	uint32_t sym = sym_define(fn->name, "", text_sec, 0, fn->lnk.export);
 	M.syms[sym].is_fn = 1;
+	if (fn->lnk.weak)
+		M.syms[sym].is_weak = 1;
 	if (is_comdat)
 		M.secs[text_sec].coff_comdat_sym = (int)sym;
 
@@ -3276,6 +3292,8 @@ arm64_elf_fn(Fn *fn)
 	size_t nmaps0 = M.secs[text_sec].n_elf_maps;
 	uint32_t sym = sym_define(fn->name, "", text_sec, (uint64_t)len0, fn->lnk.export);
 	M.syms[sym].is_fn = 1;
+	if (fn->lnk.weak)
+		M.syms[sym].is_weak = 1;
 	M.syms[sym].elf_type = ELF64_STT_FUNC;
 	M.secs[text_sec].elf_has_sym = 1;
 
@@ -3925,14 +3943,14 @@ arm64_macho_finish(FILE *outf)
 	uint32_t pos = 0;
 
 	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && !M.syms[i].is_export) {
+		if (M.syms[i].defined && !a64_sym_is_global(&M.syms[i])) {
 			old_to_new[i] = pos;
 			order[pos++] = (uint32_t)i;
 			nlocal++;
 		}
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && M.syms[i].is_export) {
+		if (M.syms[i].defined && a64_sym_is_global(&M.syms[i])) {
 			old_to_new[i] = pos;
 			order[pos++] = (uint32_t)i;
 			nextdef++;
@@ -3960,7 +3978,7 @@ arm64_macho_finish(FILE *outf)
 		/* Linker-private `l` prefix lets ld64 keep atom boundaries for
 		 * -dead_strip while omitting unnamed compiler literals from the
 		 * linked executable's LC_SYMTAB. */
-		if (e->defined && !e->is_export && !e->is_fn && e->name[0] == '_' &&
+		if (e->defined && !a64_sym_is_global(e) && !e->is_fn && e->name[0] == '_' &&
 		    a64_is_literal_label(e->name + 1)) {
 			char lbuf[24];
 			int ln = snprintf(lbuf, sizeof lbuf, "l.p.%u", lit_seq++);
@@ -3970,10 +3988,10 @@ arm64_macho_finish(FILE *outf)
 		}
 		if (e->defined) {
 			Sec *s = &M.secs[e->sec_idx];
-			nl->n_type = (uint8_t)(N_SECT | (e->is_export ? N_EXT : 0) |
-				(e->is_export && a64_is_unit_chunk_sym(e->name) ? N_PEXT : 0));
+			nl->n_type = (uint8_t)(N_SECT | (a64_sym_is_global(e) ? N_EXT : 0) |
+				((e->is_weak || (e->is_export && a64_is_unit_chunk_sym(e->name))) ? N_PEXT : 0));
 			nl->n_sect = (uint8_t)s->out_sect_num;
-			nl->n_desc = 0;
+			nl->n_desc = e->is_weak ? N_WEAK_DEF : 0;
 			nl->n_value = s->vmaddr + e->offset;
 		} else if (e->is_common) {
 			nl->n_type = N_UNDF | N_EXT;
@@ -4222,23 +4240,25 @@ arm64_coff_finish(FILE *outf)
 		coff_emit_sym(&sym_buf, is_bigobj, sname8, 0, s->out_sect_num, 0, IMAGE_SYM_CLASS_STATIC, 1);
 		n_coff_syms++;
 
+		int is_primary_comdat = (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES ||
+			s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ANY);
 		uint32_t aux_num = 0;
 		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_ASSOCIATIVE)
 			aux_num = (uint32_t)M.secs[s->coff_assoc_sec].out_sect_num;
-		else if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+		else if (is_primary_comdat)
 			aux_num = (uint32_t)s->out_sect_num;
 		uint16_t aux_nrel = s->nrelocs >= 0xffffu ? 0xffffu : (uint16_t)s->nrelocs;
 		coff_emit_aux_sec(&sym_buf, is_bigobj, (uint32_t)sec_size(s), aux_nrel, 0,
 			aux_num, s->coff_comdat_sel);
 		n_coff_syms++;
 
-		if (s->coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES && s->coff_comdat_sym >= 0) {
+		if (is_primary_comdat && s->coff_comdat_sym >= 0) {
 			uint32_t si = (uint32_t)s->coff_comdat_sym;
 			SymEnt *e = &M.syms[si];
 			uint8_t name8[8];
 			const char *cname = e->name;
 			char lbuf[16];
-			if (!e->is_export && !e->is_fn && a64_is_literal_label(e->name)) {
+			if (!a64_sym_is_global(e) && !e->is_fn && a64_is_literal_label(e->name)) {
 				snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
 				cname = lbuf;
 			}
@@ -4246,7 +4266,7 @@ arm64_coff_finish(FILE *outf)
 			sym_to_coff[si] = n_coff_syms;
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
 				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
-				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+				a64_sym_is_global(e) ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
 			n_coff_syms++;
 		}
 	}
@@ -4259,7 +4279,7 @@ arm64_coff_finish(FILE *outf)
 		uint8_t name8[8];
 		const char *cname = e->name;
 		char lbuf[16];
-		if (e->defined && !e->is_export && !e->is_fn && a64_is_literal_label(e->name)) {
+		if (e->defined && !a64_sym_is_global(e) && !e->is_fn && a64_is_literal_label(e->name)) {
 			snprintf(lbuf, sizeof lbuf, ".L%u", lit_seq++);
 			cname = lbuf;
 		}
@@ -4269,7 +4289,7 @@ arm64_coff_finish(FILE *outf)
 			Sec *s = &M.secs[e->sec_idx];
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, s->out_sect_num,
 				e->is_fn ? IMAGE_SYM_DTYPE_FUNCTION : 0u,
-				e->is_export ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
+				a64_sym_is_global(e) ? IMAGE_SYM_CLASS_EXTERNAL : IMAGE_SYM_CLASS_STATIC, 0);
 		} else if (e->is_common) {
 			coff_emit_sym(&sym_buf, is_bigobj, name8, (uint32_t)e->offset, 0,
 				0, IMAGE_SYM_CLASS_EXTERNAL, 0);
@@ -4515,19 +4535,19 @@ arm64_elf_finish(FILE *outf)
 	 * objects with different keys would link into different executables. */
 	uint32_t fsym = n_map_syms > 0 ? 1u : 0u;
 	for (size_t i = 0; i < M.nsyms; i++)
-		if (M.syms[i].defined && !M.syms[i].is_export)
+		if (M.syms[i].defined && !a64_sym_is_global(&M.syms[i]))
 			fsym = 1;
 	uint32_t base = 1u + fsym;
 
 	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && !M.syms[i].is_export) {
+		if (M.syms[i].defined && !a64_sym_is_global(&M.syms[i])) {
 			old_to_new[i] = base + pos;
 			order[pos++] = (uint32_t)i;
 			nlocal++;
 		}
 	}
 	for (size_t i = 0; i < M.nsyms; i++) {
-		if (M.syms[i].defined && M.syms[i].is_export) {
+		if (M.syms[i].defined && a64_sym_is_global(&M.syms[i])) {
 			old_to_new[i] = base + pos + n_map_syms;
 			order[pos++] = (uint32_t)i;
 		}
@@ -4561,7 +4581,7 @@ arm64_elf_finish(FILE *outf)
 		A64Elf64_Sym *es = &esyms[out_idx];
 		/* Mirror amd64/elf.c: a private literal owning its whole input section
 		 * can be referenced via a local STT_SECTION symbol with st_name == 0. */
-		if (e->defined && !e->is_export && !e->keep_name && e->elf_type == ELF64_STT_OBJECT &&
+		if (e->defined && !a64_sym_is_global(e) && !e->keep_name && e->elf_type == ELF64_STT_OBJECT &&
 		    M.secs[e->sec_idx].private_literal && e->offset == 0 &&
 		    e->size == M.secs[e->sec_idx].buf.len) {
 			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
@@ -4577,9 +4597,11 @@ arm64_elf_finish(FILE *outf)
 		es->st_name = elf_strtab_add(&strtab, e->name);
 		if (e->defined) {
 			uint32_t sidx = (uint32_t)M.secs[e->sec_idx].out_sect_num;
-			uint8_t bind = e->is_export ? ELF64_STB_GLOBAL : ELF64_STB_LOCAL;
+			uint8_t bind = e->is_weak ? ELF64_STB_WEAK : (e->is_export ? ELF64_STB_GLOBAL : ELF64_STB_LOCAL);
 			es->st_info = ELF64_ST_INFO(bind, e->elf_type);
-			if (e->is_export && a64_is_pion_internal_sym(e->name))
+			/* ELF64 STB_WEAK + STV_HIDDEN pairs with per-function `.text.<sym>`
+			 * and default `--gc-sections` to reclaim unselected weak copies. */
+			if (e->is_weak || (e->is_export && a64_is_pion_internal_sym(e->name)))
 				es->st_other = ELF64_STV_HIDDEN;
 			if (sidx >= ELF64_SHN_LORESERVE) {
 				es->st_shndx = ELF64_SHN_XINDEX;

@@ -246,6 +246,7 @@ pub fn reach_sha256_hex(s : String) -> String {
 pub struct ReachNode {
   kind : String
   is_export : Bool
+  is_weak : Bool
   sym : String
   body_hash : String
   edges : Array[String]
@@ -712,6 +713,7 @@ pub fn reach_scan_ssa(
   let mut in_main = false
   let mut cur_kind = ""
   let mut cur_export = false
+  let mut cur_weak = false
   let mut cur_sym = ""
   let mut cur_edges : Array[String] = []
   let mut cur_seen : Map[String, Bool] = Map::new()
@@ -736,11 +738,16 @@ pub fn reach_scan_ssa(
       // Optional linkage prefixes in any order: `export`, `thread`, `common`,
       // `section "<name>" ["<flags>"]`.
       let mut is_exp = false
+      let mut is_wk = false
       while p < line_end {
         if reach_slice_starts_with(ssa, p, line_end, "export ") ||
           reach_slice_starts_with(ssa, p, line_end, "export\t") {
           is_exp = true
           p = reach_skip_ws(ssa, p + 7, line_end)
+        } else if reach_slice_starts_with(ssa, p, line_end, "weak ") ||
+          reach_slice_starts_with(ssa, p, line_end, "weak\t") {
+          is_wk = true
+          p = reach_skip_ws(ssa, p + 5, line_end)
         } else if reach_slice_starts_with(ssa, p, line_end, "thread ") ||
           reach_slice_starts_with(ssa, p, line_end, "thread\t") {
           p = reach_skip_ws(ssa, p + 7, line_end)
@@ -810,6 +817,7 @@ pub fn reach_scan_ssa(
             in_main = is_exp && sym == "main"
             cur_kind = "F"
             cur_export = is_exp
+            cur_weak = is_wk && !is_exp
             cur_sym = sym
             cur_edges = []
             cur_seen = Map::new()
@@ -864,6 +872,7 @@ pub fn reach_scan_ssa(
               nodes.push(ReachNode::{
                 kind: "D",
                 is_export: is_exp,
+                is_weak: false,
                 sym: sym,
                 body_hash: bh,
                 edges: edges,
@@ -874,6 +883,7 @@ pub fn reach_scan_ssa(
               in_main = false
               cur_kind = "D"
               cur_export = is_exp
+              cur_weak = false
               cur_sym = sym
               cur_edges = edges
               cur_seen = seen
@@ -922,6 +932,7 @@ pub fn reach_scan_ssa(
         nodes.push(ReachNode::{
           kind: cur_kind,
           is_export: cur_export,
+          is_weak: cur_weak,
           sym: cur_sym,
           body_hash: bh,
           edges: cur_edges,
@@ -967,7 +978,7 @@ pub fn reach_encode_unit(
     pb.write_string("N\t")
     pb.write_string(nd.kind)
     pb.write_char('\t')
-    pb.write_string(if nd.is_export { "E" } else { "L" })
+    pb.write_string(if nd.is_export { "E" } else if nd.is_weak { "W" } else { "L" })
     pb.write_char('\t')
     pb.write_string(nd.sym)
     pb.write_char('\t')
@@ -1143,7 +1154,7 @@ pub fn reach_decode_unit(
         return Err("reach_corrupt")
       }
       let exp_s = cols[2]
-      if exp_s != "E" && exp_s != "L" {
+      if exp_s != "E" && exp_s != "W" && exp_s != "L" {
         return Err("reach_corrupt")
       }
       let sym = cols[3]
@@ -1175,6 +1186,7 @@ pub fn reach_decode_unit(
       nodes.push(ReachNode::{
         kind: kind,
         is_export: exp_s == "E",
+        is_weak: exp_s == "W",
         sym: sym,
         body_hash: bhash,
         edges: edges,
@@ -1291,6 +1303,7 @@ pub fn reach_compute_pkg_fingerprints(
   }
 
   let export_map : Map[String, Int] = Map::new()
+  let weak_map : Map[String, Array[Int]] = Map::new()
   let local_maps : Array[Map[String, Int]] = Array::with_capacity(units.length())
   let node_kind : Array[String] = []
   let node_export : Array[Bool] = []
@@ -1307,6 +1320,7 @@ pub fn reach_compute_pkg_fingerprints(
   while ui < units.length() {
     let bu = units[ui]
     let lmap : Map[String, Int] = Map::new()
+    let unit_weak_seen : Map[String, Bool] = Map::new()
     let mut ni = 0
     while ni < bu.unit.nodes.length() {
       let nd = bu.unit.nodes[ni]
@@ -1322,6 +1336,16 @@ pub fn reach_compute_pkg_fingerprints(
           !reach_is_chunk_promoted_sym(nd.sym) {
           export_data_syms.push(nd.sym)
         }
+      } else if nd.is_weak {
+        if unit_weak_seen.contains(nd.sym) {
+          return Err("reach_corrupt")
+        }
+        unit_weak_seen.set(nd.sym, true)
+        match weak_map.get(nd.sym) {
+          Some(arr) => arr.push(nid)
+          None => weak_map.set(nd.sym, [nid])
+        }
+        node_canon.push("W\t" + nd.kind + "\t" + nd.sym)
       } else {
         if lmap.contains(nd.sym) {
           return Err("reach_corrupt")
@@ -1393,7 +1417,17 @@ pub fn reach_compute_pkg_fingerprints(
         None =>
           match export_map.get(esym) {
             Some(target) => v_adj.push(target)
-            None => v_ext.push(esym)
+            None =>
+              match weak_map.get(esym) {
+                Some(targets) => {
+                  let mut ti = 0
+                  while ti < targets.length() {
+                    v_adj.push(targets[ti])
+                    ti = ti + 1
+                  }
+                }
+                None => v_ext.push(esym)
+              }
           }
       }
       ei = ei + 1

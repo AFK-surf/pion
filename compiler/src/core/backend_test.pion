@@ -1104,7 +1104,7 @@ fn pf_fn_body(ssa : String, name : String) -> String {
   while i < lines.length() {
     let l = lines[i]
     if !inside &&
-      (l.starts_with("function ") || l.starts_with("export function ")) &&
+      (l.starts_with("function ") || l.starts_with("export function ") || l.starts_with("weak function ")) &&
       l.contains(name + "(") {
       inside = true
     }
@@ -9573,7 +9573,7 @@ test "j1.1: strict w-class jnz/jtbl invariant across generic %tp_*, TBool, Int64
   let mut i = 0
   while i < lines.length() {
     let ln = lines[i]
-    if ln.starts_with("function ") || ln.starts_with("export function ") {
+    if ln.starts_with("function ") || ln.starts_with("export function ") || ln.starts_with("weak function ") {
       fn_hdr = ln
       l_tmps = Map([])
       let mut p = p18_find_from(ln, "l %", 0)
@@ -9917,7 +9917,7 @@ fn counted_fn_body(ssa : String, name : String) -> String {
   let mut i = 0
   while i < lines.length() {
     let l = lines[i]
-    if !inside && l.starts_with("function ") && l.contains(head) { inside = true }
+    if !inside && (l.starts_with("function ") || l.starts_with("weak function ")) && l.contains(head) { inside = true }
     if inside {
       out.write_string(l)
       out.write_string("\n")
@@ -22203,4 +22203,36 @@ test "p1c_stack_enum_general_and_if_chain" {
       assert_true(!fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
     }
   }
+}
+
+///|
+test "pir_mono: weak function on multi_pkg/unit_mode native, local on single-pkg and wasm32" {
+  let src =
+    #|pub struct Box[T] {
+    #|  pub item : T
+    #|}
+    #|pub fn Box::has[T : Eq](self : Box[T], want : T) -> Bool { self.item == want }
+    #|pub fn same[T : Eq](a : T, b : T) -> Bool { a == b }
+    #|pub fn main() -> Int {
+    #|  let b = Box::{ item: 42 }
+    #|  if b.has(42) && same(1, 1) { 0 } else { 1 }
+    #|}
+  // 1. Single-package non-unit_mode native keeps local `function` (standalone .o/.a ODR).
+  let cr = check_source_files_full("wmono", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let single_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(single_ssa.contains("\nfunction l $pion_fn_same__mono_Int("), single_ssa)
+  assert_true(single_ssa.contains("\nfunction l $pion_m_Box__has__mono_Int("), single_ssa)
+  assert_true(!single_ssa.contains("weak function "), single_ssa)
+  // 2. Multi-package native emits `weak function` for cross-package link-time dedup.
+  let cr_mp = check_source_files_with_imports("wmono", ["main.pion"], [src], [], true)
+  assert_true(cr_mp.diagnostics.length() == 0, check_result_to_json(cr_mp.diagnostics))
+  let mp_ssa = emit_qbe_package_multi(cr_mp.pkg, cr_mp.tc, false, true, []).ssa
+  assert_true(mp_ssa.contains("weak function l $pion_pkg_wmono_fn_same__mono_Int("), mp_ssa)
+  assert_true(mp_ssa.contains("weak function l $pion_pkg_wmono_m_Box__has__mono_Int("), mp_ssa)
+  assert_true(!mp_ssa.contains("export function l $pion_pkg_wmono_fn_same__mono_Int("), mp_ssa)
+  // 3. Wasm32 always keeps local `function` even in multi_pkg mode.
+  let wasm_ssa = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
+  assert_true(wasm_ssa.contains("\nfunction l $pion_pkg_wmono_fn_same__mono_Int("), wasm_ssa)
+  assert_true(!wasm_ssa.contains("weak function "), wasm_ssa)
 }

@@ -999,3 +999,101 @@ test "reach: opaque native excludes chunk-promoted hidden data roots but preserv
     "chunk-promoted data referenced by real export data must still propagate under opaque native",
   )
 }
+
+///|
+test "reach: weak function round-trip, cross-chunk edge penetration, and cross-unit dedup" {
+  // 1. reach-v1 encode/decode preserves `W` linkage for weak functions.
+  let ssa_w =
+    #|weak function w $lib_fn_id__mono_Int(w %x) {
+    #|@start
+    #|    ret %x
+    #|}
+    #|
+  let u_w = reach_scan_ssa(ssa_w, "kw")
+  assert_eq(u_w.nodes.length(), 1)
+  assert_eq(u_w.nodes[0].is_export, false)
+  assert_eq(u_w.nodes[0].is_weak, true)
+  let enc = reach_encode_unit(u_w)
+  assert_true(enc.contains("N\tF\tW\tlib_fn_id__mono_Int\t"), enc)
+  let dec = match reach_decode_unit(enc, "kw") {
+    Ok(v) => v
+    Err(e) => panic("reach_decode_unit failed: " + e)
+  }
+  assert_eq(dec.nodes.length(), 1)
+  assert_eq(dec.nodes[0].is_export, false)
+  assert_eq(dec.nodes[0].is_weak, true)
+
+  // 2. Cross-chunk weak function edge penetration: caller in chunk 0 calls weak fn
+  //    in chunk 1, which calls helper in chunk 1. Editing either weak fn body or
+  //    helper body must change the test fingerprint.
+  let c0_ssa =
+    #|function $pion_test_fn_0() {
+    #|@start
+    #|    %r =w call $shared_mono__mono_Int(w 1)
+    #|    ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|    ret 0
+    #|}
+    #|
+  let make_c1 = fn(weak_body : String, helper_body : String) -> String {
+    "weak function w $shared_mono__mono_Int(w %x) {\n@start\n" +
+    weak_body +
+    "\n}\nexport function w $pion_pkg_u12345678_helper(w %x) {\n@start\n" +
+    helper_body +
+    "\n}\n"
+  }
+  let c1_base = make_c1("    %r =w call $pion_pkg_u12345678_helper(w %x)\n    ret %r", "    ret %x")
+  let c1_weak_mod = make_c1("    %t =w add %x, 1\n    %r =w call $pion_pkg_u12345678_helper(w %t)\n    ret %r", "    ret %x")
+  let c1_helper_mod = make_c1("    %r =w call $pion_pkg_u12345678_helper(w %x)\n    ret %r", "    %r =w add %x, 2\n    ret %r")
+  let run_chunks = fn(c1 : String) -> String {
+    let u0 = reach_scan_ssa(c0_ssa, "k0")
+    let u1 = reach_scan_ssa(c1, "k1")
+    let units = [
+      ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 0, unit: u0 },
+      ReachBoundUnit::{ stable_pkg_id: "p", logical_unit_id: "testobj", chunk_idx: 1, unit: u1 },
+    ]
+    match reach_compute_pkg_fingerprints(units, 0, ["t0"], false, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic("unexpected err: " + e)
+    }
+  }
+  let fp0 = run_chunks(c1_base)
+  let fp_weak = run_chunks(c1_weak_mod)
+  let fp_helper = run_chunks(c1_helper_mod)
+  assert_true(fp0 != fp_weak, "modifying cross-chunk weak fn body must change test fp")
+  assert_true(fp0 != fp_helper, "modifying transitive helper of cross-chunk weak fn must change test fp")
+
+  // 3. Duplicate same-named weak function across two distinct units must NOT trigger
+  //    `dup_export`, and editing either copy's dependency must change the caller fp.
+  let u_a_ssa =
+    #|weak function w $shared_mono__mono_Int(w %x) {
+    #|@start
+    #|    %r =w call $dep_a(w %x)
+    #|    ret %r
+    #|}
+    #|function w $dep_a(w %x) {
+    #|@start
+    #|    ret %x
+    #|}
+    #|
+  let make_u_b = fn(dep_b_ret : String) -> String {
+    "weak function w $shared_mono__mono_Int(w %x) {\n@start\n    %r =w call $dep_b(w %x)\n    ret %r\n}\n" +
+    "function w $dep_b(w %x) {\n@start\n    " + dep_b_ret + "\n}\n"
+  }
+  let run_multi_unit = fn(u_b_ssa : String) -> String {
+    let units = [
+      ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(c0_ssa, "ka") },
+      ReachBoundUnit::{ stable_pkg_id: "pkg_a", logical_unit_id: "lib", chunk_idx: 0, unit: reach_scan_ssa(u_a_ssa, "kb") },
+      ReachBoundUnit::{ stable_pkg_id: "pkg_b", logical_unit_id: "lib", chunk_idx: 0, unit: reach_scan_ssa(u_b_ssa, "kc") },
+    ]
+    match reach_compute_pkg_fingerprints(units, 0, ["t0"], false, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic("cross-unit duplicate weak fn must not fail: " + e)
+    }
+  }
+  let fp_mu_1 = run_multi_unit(make_u_b("ret %x"))
+  let fp_mu_2 = run_multi_unit(make_u_b("%y =w add %x, 7\n    ret %y"))
+  assert_true(fp_mu_1 != fp_mu_2, "caller fp must cover all cross-unit weak copies' transitive deps")
+}

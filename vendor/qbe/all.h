@@ -408,6 +408,7 @@ struct Addr { /* amd64 addressing */
 
 struct Lnk {
 	char export;
+	char weak;
 	char thread;
 	char common;
 	char align;
