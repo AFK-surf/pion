@@ -1083,23 +1083,165 @@ cs_add_conflict(uint64_t *adj, int nwords, int u, const uint64_t *live)
 		row[w] |= live[w];
 }
 
+typedef struct PackItem PackItem;
+struct PackItem {
+	int kind; /* 0 = alloc, 1 = spill color */
+	int idx;
+	int sz;
+	int align;
+	uint32_t refs;   /* static instruction reference count */
+	uint32_t weight; /* loop-weighted reference count */
+	int tie;
+};
+
+static int
+cs_pack_cmp(const void *pa, const void *pb)
+{
+	const PackItem *a = (const PackItem *)pa;
+	const PackItem *b = (const PackItem *)pb;
+	int a_big = (a->sz > 32);
+	int b_big = (b->sz > 32);
+	uint64_t lhs, rhs;
+
+	/* Objects > 128B cannot fit inside [-128, -1](%rbp); never let them
+	 * block smaller objects from using the disp8 window. */
+	if (a_big != b_big)
+		return a_big ? 1 : -1;
+	lhs = (uint64_t)a->refs * (uint64_t)b->sz;
+	rhs = (uint64_t)b->refs * (uint64_t)a->sz;
+	if (lhs != rhs)
+		return lhs > rhs ? -1 : 1;
+	lhs = (uint64_t)a->weight * (uint64_t)b->sz;
+	rhs = (uint64_t)b->weight * (uint64_t)a->sz;
+	if (lhs != rhs)
+		return lhs > rhs ? -1 : 1;
+	if (a->sz != b->sz)
+		return a->sz < b->sz ? -1 : 1;
+	if (a->refs != b->refs)
+		return a->refs > b->refs ? -1 : 1;
+	return (a->tie > b->tie) - (a->tie < b->tie);
+}
+
+static inline void
+cs_touch_alloc(Ref r, uint32_t bw, int base, const int *alloc_owner,
+	uint32_t *alloc_refs, uint32_t *alloc_freq, int *do_alloc)
+{
+	int s, ai;
+
+	if (!*do_alloc || rtype(r) != RSlot)
+		return;
+	s = rsval(r);
+	if (s < 0 || s >= base)
+		return;
+	ai = alloc_owner[s];
+	if (ai < 0) {
+		*do_alloc = 0;
+		return;
+	}
+	alloc_refs[ai] = cs_sat_add(alloc_refs[ai], 1U);
+	alloc_freq[ai] = cs_sat_add(alloc_freq[ai], bw);
+}
+
+static int
+cs_pack_unified(const PackItem *items, int nitems, int *item_off)
+{
+	enum { MaxHoles = 64 };
+	struct { int s, e; } holes[MaxHoles];
+	int nholes = 0;
+	int cur = 0;
+	int pass, idx;
+
+	for (idx = 0; idx < nitems; idx++)
+		item_off[idx] = -1;
+
+	/* Pass 0: greedily fill the 128B (32-unit) disp8 window with the
+	 * densest items that fit completely inside [0, 32).
+	 * Pass 1: pack all remaining items compactly with hole reuse. */
+	for (pass = 0; pass < 2; pass++) {
+		for (idx = 0; idx < nitems; idx++) {
+			int sz, align, placed;
+
+			if (item_off[idx] >= 0)
+				continue;
+			sz = items[idx].sz;
+			align = items[idx].align;
+			if (pass == 0 && sz > 32)
+				continue;
+			placed = -1;
+
+			/* Holes are only created by align padding (width 1..3 units). */
+			if (sz <= 3 && nholes > 0) {
+				int hi;
+				for (hi = 0; hi < nholes; hi++) {
+					int hs = holes[hi].s;
+					int he = holes[hi].e;
+					int a = (hs + align - 1) & ~(align - 1);
+					if (a + sz <= he) {
+						placed = a;
+						if (a > hs && a + sz < he) {
+							holes[hi].e = a;
+							if (nholes < MaxHoles) {
+								holes[nholes].s = a + sz;
+								holes[nholes].e = he;
+								nholes++;
+							}
+						} else if (a > hs) {
+							holes[hi].e = a;
+						} else if (a + sz < he) {
+							holes[hi].s = a + sz;
+						} else {
+							int mj;
+							for (mj = hi + 1; mj < nholes; mj++)
+								holes[mj - 1] = holes[mj];
+							nholes--;
+						}
+						break;
+					}
+				}
+			}
+			if (placed < 0) {
+				int a = (cur + align - 1) & ~(align - 1);
+				if (pass == 0 && a + sz > 32)
+					continue;
+				if (a > cur && nholes < MaxHoles) {
+					holes[nholes].s = cur;
+					holes[nholes].e = a;
+					nholes++;
+				}
+				placed = a;
+				cur = a + sz;
+			}
+			item_off[idx] = placed;
+		}
+	}
+	return cur;
+}
+
 static void
 color_spill_slots(Fn *fn)
 {
 	enum { MaxSpillSlots = 4096, MaxSlotRange = 32768 };
 	int base, top, range, nsp, nwords, ncolors, color_cap;
 	int off, id, u, v, w, c, s4, s8, base_aligned, total_spill, new_fn_slot;
-	int high_to_low, changed;
+	int high_to_low, changed, is_amd64, do_alloc, has_spill, ai, mi;
 	uint bi, k, nblk;
 	Blk *b;
 	Ins *i;
 	Mem *m;
 
+	int *alloc_owner = NULL;
+	uint32_t *alloc_refs = NULL;
+	uint32_t *alloc_freq = NULL;
+	int *new_alloc_s = NULL;
+	PackItem *items = NULL;
+	int *item_off = NULL;
 	uint8_t *slot_units = NULL;
+	uint32_t *slot_refs = NULL;
 	uint32_t *slot_freq = NULL;
 	int *s2id = NULL;
 	int *orig_s = NULL;
 	uint8_t *units = NULL;
+	uint32_t *refs = NULL;
 	uint32_t *freq = NULL;
 	uint64_t *use_bs = NULL;
 	uint64_t *def_bs = NULL;
@@ -1110,6 +1252,7 @@ color_spill_slots(Fn *fn)
 	int *order = NULL;
 	int *slot_color = NULL;
 	uint8_t *color_units = NULL;
+	uint32_t *color_refs = NULL;
 	uint32_t *color_freq = NULL;
 	uint64_t *color_conflict = NULL;
 	int *corder = NULL;
@@ -1119,16 +1262,69 @@ color_spill_slots(Fn *fn)
 	base = fn->firstspill;
 	top = fn->slot;
 	nblk = fn->nblk;
-	if (top <= base || nblk == 0)
+	if (nblk == 0)
 		return;
-	range = top - base;
-	if (range > MaxSlotRange)
-		return;
+	is_amd64 = (strncmp(T.name, "amd64", 5) == 0);
+	/* amd64_win pins its outgoing call shadow/stack-arg area (winabi.c
+	 * prealloc_outargs) at slot 0 (0(%rsp)), so unified alloc+spill
+	 * reordering is restricted to SysV/Apple amd64 (!T.windows). */
+	do_alloc = (is_amd64 && !T.windows && !fn->vararg && fn->nalloc > 0 && base > 0);
+	has_spill = (top > base);
+	if (!has_spill) {
+		if (!do_alloc || fn->nalloc <= 1 || base <= 32)
+			return;
+		range = 0;
+	} else {
+		range = top - base;
+		if (range > MaxSlotRange)
+			return;
+	}
 
-	slot_units = emalloc((size_t)range * sizeof *slot_units);
-	slot_freq = emalloc((size_t)range * sizeof *slot_freq);
-	memset(slot_units, 0, (size_t)range * sizeof *slot_units);
-	memset(slot_freq, 0, (size_t)range * sizeof *slot_freq);
+	if (do_alloc) {
+		if (base > MaxSlotRange) {
+			do_alloc = 0;
+		} else {
+			alloc_owner = emalloc((size_t)base * sizeof *alloc_owner);
+			alloc_refs = emalloc((size_t)fn->nalloc * sizeof *alloc_refs);
+			alloc_freq = emalloc((size_t)fn->nalloc * sizeof *alloc_freq);
+			for (off = 0; off < base; off++)
+				alloc_owner[off] = -1;
+			memset(alloc_refs, 0, (size_t)fn->nalloc * sizeof *alloc_refs);
+			memset(alloc_freq, 0, (size_t)fn->nalloc * sizeof *alloc_freq);
+			for (ai = 0; ai < fn->nalloc; ai++) {
+				AllocSlot *a = &fn->allocs[ai];
+				if (a->sz <= 0
+				|| (a->align != 1 && a->align != 2 && a->align != 4)
+				|| (a->sz % a->align) != 0
+				|| a->slot < 0 || a->slot > base - a->sz) {
+					do_alloc = 0;
+					break;
+				}
+				for (off = a->slot; off < a->slot + a->sz; off++) {
+					if (alloc_owner[off] != -1) {
+						do_alloc = 0;
+						break;
+					}
+				}
+				if (!do_alloc)
+					break;
+				alloc_owner[a->slot] = ai;
+				for (off = a->slot + 1; off < a->slot + a->sz; off++)
+					alloc_owner[off] = -2;
+			}
+		}
+	}
+	if (!has_spill && !do_alloc)
+		goto bail;
+
+	if (has_spill) {
+		slot_units = emalloc((size_t)range * sizeof *slot_units);
+		slot_refs = emalloc((size_t)range * sizeof *slot_refs);
+		slot_freq = emalloc((size_t)range * sizeof *slot_freq);
+		memset(slot_units, 0, (size_t)range * sizeof *slot_units);
+		memset(slot_refs, 0, (size_t)range * sizeof *slot_refs);
+		memset(slot_freq, 0, (size_t)range * sizeof *slot_freq);
+	}
 
 	/* 1. Pre-scan all instructions and verify safety invariants. */
 	for (bi = 0; bi < nblk; bi++) {
@@ -1141,15 +1337,31 @@ color_spill_slots(Fn *fn)
 			if (i->op == Onop || i->op == Odbgloc)
 				continue;
 
-			/* Reject any RMem referencing a spill slot. */
+			/* Check RMem operands: reject spill slots; track/validate alloc slots. */
 			for (int a = 0; a < 2; a++) {
 				if (rtype(i->arg[a]) == RMem) {
 					m = &fn->mem[i->arg[a].val];
-					if ((rtype(m->base) == RSlot && rsval(m->base) >= base)
-					|| (rtype(m->index) == RSlot && rsval(m->index) >= base))
+					if (has_spill && ((rtype(m->base) == RSlot && rsval(m->base) >= base)
+					|| (rtype(m->index) == RSlot && rsval(m->index) >= base)))
 						goto bail;
+					if (do_alloc) {
+						if (rtype(m->index) == RSlot && rsval(m->index) >= 0 && rsval(m->index) < base)
+							do_alloc = 0;
+						else
+							cs_touch_alloc(m->base, bw, base, alloc_owner, alloc_refs, alloc_freq, &do_alloc);
+					}
 				}
 			}
+
+			/* Track direct RSlot references into [0, base) across all ops. */
+			if (do_alloc) {
+				cs_touch_alloc(i->to, bw, base, alloc_owner, alloc_refs, alloc_freq, &do_alloc);
+				cs_touch_alloc(i->arg[0], bw, base, alloc_owner, alloc_refs, alloc_freq, &do_alloc);
+				cs_touch_alloc(i->arg[1], bw, base, alloc_owner, alloc_refs, alloc_freq, &do_alloc);
+			}
+
+			if (!has_spill)
+				continue;
 
 			/* Reject address-taking, blit, salloc, or Oswap on spill slots. */
 			if (i->op == Oaddr || i->op == Oblit0 || i->op == Oblit1
@@ -1171,6 +1383,7 @@ color_spill_slots(Fn *fn)
 				if (rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base) {
 					if (!cs_record_slot(rsval(i->arg[1]), u_sz, bw, base, range, slot_units, slot_freq))
 						goto bail;
+					slot_refs[rsval(i->arg[1]) - base] = cs_sat_add(slot_refs[rsval(i->arg[1]) - base], 1U);
 				}
 			} else if (isload(i->op)) {
 				int sz = loadsz(i);
@@ -1182,16 +1395,19 @@ color_spill_slots(Fn *fn)
 				if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
 					if (!cs_record_slot(rsval(i->arg[0]), u_sz, bw, base, range, slot_units, slot_freq))
 						goto bail;
+					slot_refs[rsval(i->arg[0]) - base] = cs_sat_add(slot_refs[rsval(i->arg[0]) - base], 1U);
 				}
 			} else if (i->op == Ocopy) {
 				int u_sz = KWIDE(i->cls) ? 2 : 1;
 				if (rtype(i->to) == RSlot && rsval(i->to) >= base) {
 					if (!cs_record_slot(rsval(i->to), u_sz, bw, base, range, slot_units, slot_freq))
 						goto bail;
+					slot_refs[rsval(i->to) - base] = cs_sat_add(slot_refs[rsval(i->to) - base], 1U);
 				}
 				if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
 					if (!cs_record_slot(rsval(i->arg[0]), u_sz, bw, base, range, slot_units, slot_freq))
 						goto bail;
+					slot_refs[rsval(i->arg[0]) - base] = cs_sat_add(slot_refs[rsval(i->arg[0]) - base], 1U);
 				}
 				if (rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base)
 					goto bail;
@@ -1207,294 +1423,432 @@ color_spill_slots(Fn *fn)
 						u_sz = KWIDE(ac) ? 2 : 1;
 						if (!cs_record_slot(rsval(i->arg[a]), u_sz, bw, base, range, slot_units, slot_freq))
 							goto bail;
+						slot_refs[rsval(i->arg[a]) - base] = cs_sat_add(slot_refs[rsval(i->arg[a]) - base], 1U);
 					}
 				}
 			}
 		}
 	}
 
-	/* Check jmp.arg references (must refer to a slot whose width was already seen). */
+	/* Check jmp.arg references. */
 	for (bi = 0; bi < nblk; bi++) {
+		uint32_t bw;
 		b = fn->rpo[bi];
-		if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
-			uint32_t bw = b->loop > 0 ? (uint32_t)b->loop : 1U;
+		bw = b->loop > 0 ? (uint32_t)b->loop : 1U;
+		if (do_alloc)
+			cs_touch_alloc(b->jmp.arg, bw, base, alloc_owner, alloc_refs, alloc_freq, &do_alloc);
+		if (has_spill && rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
 			off = rsval(b->jmp.arg) - base;
 			if (off >= range || slot_units[off] == 0)
 				goto bail;
+			slot_refs[off] = cs_sat_add(slot_refs[off], 1U);
 			slot_freq[off] = cs_sat_add(slot_freq[off], bw);
 		}
 	}
 
-	/* Verify disjoint intervals and assign compact slot IDs 0..nsp-1. */
-	s2id = emalloc((size_t)range * sizeof *s2id);
+	/* Defensive check over fn->mem[] before any alloc rewrite. */
+	if (do_alloc) {
+		for (mi = 0; mi < fn->nmem; mi++) {
+			m = &fn->mem[mi];
+			if (rtype(m->index) == RSlot && rsval(m->index) >= 0 && rsval(m->index) < base) {
+				do_alloc = 0;
+				break;
+			}
+			if (rtype(m->base) == RSlot && rsval(m->base) >= 0 && rsval(m->base) < base) {
+				if (alloc_owner[rsval(m->base)] < 0) {
+					do_alloc = 0;
+					break;
+				}
+			}
+		}
+	}
+
 	nsp = 0;
-	for (off = 0; off < range; off++) {
-		s2id[off] = -1;
-		if (slot_units[off] == 0)
-			continue;
-		if (slot_units[off] == 2) {
-			if (off + 1 >= range || slot_units[off + 1] != 0)
-				goto bail;
-		}
-		s2id[off] = nsp++;
-	}
-	if (nsp == 0 || nsp > MaxSpillSlots)
-		goto bail;
-
-	orig_s = emalloc((size_t)nsp * sizeof *orig_s);
-	units = emalloc((size_t)nsp * sizeof *units);
-	freq = emalloc((size_t)nsp * sizeof *freq);
-	for (off = 0; off < range; off++) {
-		id = s2id[off];
-		if (id >= 0) {
-			orig_s[id] = base + off;
-			units[id] = slot_units[off];
-			freq[id] = slot_freq[off];
-		}
-	}
-
-	/* 2. Exact backward liveness dataflow over nsp slots. */
-	nwords = (nsp + 63) / 64;
-	use_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *use_bs);
-	def_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *def_bs);
-	in_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *in_bs);
-	out_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *out_bs);
-	memset(use_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *use_bs);
-	memset(def_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *def_bs);
-	memset(in_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *in_bs);
-	memset(out_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *out_bs);
-
-	for (bi = 0; bi < nblk; bi++) {
-		uint64_t *ub = use_bs + (size_t)bi * (size_t)nwords;
-		uint64_t *db = def_bs + (size_t)bi * (size_t)nwords;
-		b = fn->rpo[bi];
-		for (k = 0; k < b->nins; k++) {
-			int d = -1;
-			i = &b->ins[k];
-			if (i->op == Onop || i->op == Odbgloc)
+	ncolors = 0;
+	if (has_spill) {
+		/* Verify disjoint intervals and assign compact slot IDs 0..nsp-1. */
+		s2id = emalloc((size_t)range * sizeof *s2id);
+		for (off = 0; off < range; off++) {
+			s2id[off] = -1;
+			if (slot_units[off] == 0)
 				continue;
-			/* Reads first (arg[0], and arg[1] when not a store). */
-			if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
-				u = s2id[rsval(i->arg[0]) - base];
-				if (!(db[u / 64] & (1ULL << (u % 64))))
-					ub[u / 64] |= 1ULL << (u % 64);
+			if (slot_units[off] == 2) {
+				if (off + 1 >= range || slot_units[off + 1] != 0)
+					goto bail;
 			}
-			if (!isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base) {
-				u = s2id[rsval(i->arg[1]) - base];
-				if (!(db[u / 64] & (1ULL << (u % 64))))
-					ub[u / 64] |= 1ULL << (u % 64);
-			}
-			/* Pure write (Kill): only full-width writes kill the slot. */
-			if (isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base
-			&& !req(i->arg[0], i->arg[1])) {
-				int cand = s2id[rsval(i->arg[1]) - base];
-				if (storesz(i) == (int)units[cand] * 4)
-					d = cand;
-			} else if (i->op == Ocopy && rtype(i->to) == RSlot && rsval(i->to) >= base
-			&& !req(i->arg[0], i->to)) {
-				int cand = s2id[rsval(i->to) - base];
-				if ((KWIDE(i->cls) ? 2 : 1) == (int)units[cand])
-					d = cand;
-			}
-			if (d >= 0)
-				db[d / 64] |= 1ULL << (d % 64);
+			s2id[off] = nsp++;
 		}
-		if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
-			u = s2id[rsval(b->jmp.arg) - base];
-			if (!(db[u / 64] & (1ULL << (u % 64))))
-				ub[u / 64] |= 1ULL << (u % 64);
-		}
+		if (nsp > MaxSpillSlots)
+			goto bail;
+		if (nsp == 0 && (!do_alloc || fn->nalloc <= 1 || base <= 32))
+			goto bail;
+	} else if (!do_alloc) {
+		goto bail;
 	}
 
-	do {
-		changed = 0;
-		for (bi = nblk; bi > 0; ) {
-			uint64_t *ob, *ib, *ub, *db;
-			bi--;
-			b = fn->rpo[bi];
-			ob = out_bs + (size_t)bi * (size_t)nwords;
-			ib = in_bs + (size_t)bi * (size_t)nwords;
-			ub = use_bs + (size_t)bi * (size_t)nwords;
-			db = def_bs + (size_t)bi * (size_t)nwords;
+	if (nsp > 0) {
+		orig_s = emalloc((size_t)nsp * sizeof *orig_s);
+		units = emalloc((size_t)nsp * sizeof *units);
+		refs = emalloc((size_t)nsp * sizeof *refs);
+		freq = emalloc((size_t)nsp * sizeof *freq);
+		for (off = 0; off < range; off++) {
+			id = s2id[off];
+			if (id >= 0) {
+				orig_s[id] = base + off;
+				units[id] = slot_units[off];
+				refs[id] = slot_refs[off];
+				freq[id] = slot_freq[off];
+			}
+		}
 
-			memset(ob, 0, (size_t)nwords * sizeof *ob);
-			if (b->s1) {
-				const uint64_t *si = in_bs + (size_t)b->s1->id * (size_t)nwords;
-				for (w = 0; w < nwords; w++)
-					ob[w] |= si[w];
+		/* 2. Exact backward liveness dataflow over nsp slots. */
+		nwords = (nsp + 63) / 64;
+		use_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *use_bs);
+		def_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *def_bs);
+		in_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *in_bs);
+		out_bs = emalloc((size_t)nblk * (size_t)nwords * sizeof *out_bs);
+		memset(use_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *use_bs);
+		memset(def_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *def_bs);
+		memset(in_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *in_bs);
+		memset(out_bs, 0, (size_t)nblk * (size_t)nwords * sizeof *out_bs);
+
+		for (bi = 0; bi < nblk; bi++) {
+			uint64_t *ub = use_bs + (size_t)bi * (size_t)nwords;
+			uint64_t *db = def_bs + (size_t)bi * (size_t)nwords;
+			b = fn->rpo[bi];
+			for (k = 0; k < b->nins; k++) {
+				int d = -1;
+				i = &b->ins[k];
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+				/* Reads first (arg[0], and arg[1] when not a store). */
+				if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
+					u = s2id[rsval(i->arg[0]) - base];
+					if (!(db[u / 64] & (1ULL << (u % 64))))
+						ub[u / 64] |= 1ULL << (u % 64);
+				}
+				if (!isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base) {
+					u = s2id[rsval(i->arg[1]) - base];
+					if (!(db[u / 64] & (1ULL << (u % 64))))
+						ub[u / 64] |= 1ULL << (u % 64);
+				}
+				/* Pure write (Kill): only full-width writes kill the slot. */
+				if (isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base
+				&& !req(i->arg[0], i->arg[1])) {
+					int cand = s2id[rsval(i->arg[1]) - base];
+					if (storesz(i) == (int)units[cand] * 4)
+						d = cand;
+				} else if (i->op == Ocopy && rtype(i->to) == RSlot && rsval(i->to) >= base
+				&& !req(i->arg[0], i->to)) {
+					int cand = s2id[rsval(i->to) - base];
+					if ((KWIDE(i->cls) ? 2 : 1) == (int)units[cand])
+						d = cand;
+				}
+				if (d >= 0)
+					db[d / 64] |= 1ULL << (d % 64);
 			}
-			if (b->s2) {
-				const uint64_t *si = in_bs + (size_t)b->s2->id * (size_t)nwords;
-				for (w = 0; w < nwords; w++)
-					ob[w] |= si[w];
+			if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
+				u = s2id[rsval(b->jmp.arg) - base];
+				if (!(db[u / 64] & (1ULL << (u % 64))))
+					ub[u / 64] |= 1ULL << (u % 64);
 			}
-			if (b->jmp.type == Jjtbl) {
-				uint32_t jk;
-				for (jk = 0; jk < b->njtbl; jk++) {
-					const uint64_t *si = in_bs + (size_t)b->jtbl[jk]->id * (size_t)nwords;
+		}
+
+		do {
+			changed = 0;
+			for (bi = nblk; bi > 0; ) {
+				uint64_t *ob, *ib, *ub, *db;
+				bi--;
+				b = fn->rpo[bi];
+				ob = out_bs + (size_t)bi * (size_t)nwords;
+				ib = in_bs + (size_t)bi * (size_t)nwords;
+				ub = use_bs + (size_t)bi * (size_t)nwords;
+				db = def_bs + (size_t)bi * (size_t)nwords;
+
+				memset(ob, 0, (size_t)nwords * sizeof *ob);
+				if (b->s1) {
+					const uint64_t *si = in_bs + (size_t)b->s1->id * (size_t)nwords;
 					for (w = 0; w < nwords; w++)
 						ob[w] |= si[w];
 				}
+				if (b->s2) {
+					const uint64_t *si = in_bs + (size_t)b->s2->id * (size_t)nwords;
+					for (w = 0; w < nwords; w++)
+						ob[w] |= si[w];
+				}
+				if (b->jmp.type == Jjtbl) {
+					uint32_t jk;
+					for (jk = 0; jk < b->njtbl; jk++) {
+						const uint64_t *si = in_bs + (size_t)b->jtbl[jk]->id * (size_t)nwords;
+						for (w = 0; w < nwords; w++)
+							ob[w] |= si[w];
+					}
+				}
+				for (w = 0; w < nwords; w++) {
+					uint64_t ni = ub[w] | (ob[w] & ~db[w]);
+					if (ni != ib[w]) {
+						ib[w] = ni;
+						changed = 1;
+					}
+				}
 			}
-			for (w = 0; w < nwords; w++) {
-				uint64_t ni = ub[w] | (ob[w] & ~db[w]);
-				if (ni != ib[w]) {
-					ib[w] = ni;
-					changed = 1;
+		} while (changed);
+
+		/* 3. Build conflict graph via backward scan per block. */
+		live = emalloc((size_t)nwords * sizeof *live);
+		adj = emalloc((size_t)nsp * (size_t)nwords * sizeof *adj);
+		memset(adj, 0, (size_t)nsp * (size_t)nwords * sizeof *adj);
+
+		for (bi = 0; bi < nblk; bi++) {
+			b = fn->rpo[bi];
+			memcpy(live, out_bs + (size_t)bi * (size_t)nwords, (size_t)nwords * sizeof *live);
+
+			if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
+				u = s2id[rsval(b->jmp.arg) - base];
+				cs_add_conflict(adj, nwords, u, live);
+				live[u / 64] |= 1ULL << (u % 64);
+			}
+
+			for (k = b->nins; k > 0; ) {
+				int d = -1;
+				k--;
+				i = &b->ins[k];
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+
+				/* Write conflicts with live-out (protects dead stores); only full-width
+				 * pure writes kill the slot. */
+				if (isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base
+				&& !req(i->arg[0], i->arg[1])) {
+					d = s2id[rsval(i->arg[1]) - base];
+					cs_add_conflict(adj, nwords, d, live);
+					if (storesz(i) == (int)units[d] * 4)
+						live[d / 64] &= ~(1ULL << (d % 64));
+				} else if (i->op == Ocopy && rtype(i->to) == RSlot && rsval(i->to) >= base
+				&& !req(i->arg[0], i->to)) {
+					d = s2id[rsval(i->to) - base];
+					cs_add_conflict(adj, nwords, d, live);
+					if ((KWIDE(i->cls) ? 2 : 1) == (int)units[d])
+						live[d / 64] &= ~(1ULL << (d % 64));
+				}
+
+				/* Reads conflict with live and become live. */
+				if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
+					u = s2id[rsval(i->arg[0]) - base];
+					cs_add_conflict(adj, nwords, u, live);
+					live[u / 64] |= 1ULL << (u % 64);
+				}
+				if (!isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base) {
+					u = s2id[rsval(i->arg[1]) - base];
+					cs_add_conflict(adj, nwords, u, live);
+					live[u / 64] |= 1ULL << (u % 64);
 				}
 			}
 		}
-	} while (changed);
 
-	/* 3. Build conflict graph via backward scan per block. */
-	live = emalloc((size_t)nwords * sizeof *live);
-	adj = emalloc((size_t)nsp * (size_t)nwords * sizeof *adj);
-	memset(adj, 0, (size_t)nsp * (size_t)nwords * sizeof *adj);
-
-	for (bi = 0; bi < nblk; bi++) {
-		b = fn->rpo[bi];
-		memcpy(live, out_bs + (size_t)bi * (size_t)nwords, (size_t)nwords * sizeof *live);
-
-		if (rtype(b->jmp.arg) == RSlot && rsval(b->jmp.arg) >= base) {
-			u = s2id[rsval(b->jmp.arg) - base];
-			cs_add_conflict(adj, nwords, u, live);
-			live[u / 64] |= 1ULL << (u % 64);
-		}
-
-		for (k = b->nins; k > 0; ) {
-			int d = -1;
-			k--;
-			i = &b->ins[k];
-			if (i->op == Onop || i->op == Odbgloc)
-				continue;
-
-			/* Write conflicts with live-out (protects dead stores); only full-width
-			 * pure writes kill the slot. */
-			if (isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base
-			&& !req(i->arg[0], i->arg[1])) {
-				d = s2id[rsval(i->arg[1]) - base];
-				cs_add_conflict(adj, nwords, d, live);
-				if (storesz(i) == (int)units[d] * 4)
-					live[d / 64] &= ~(1ULL << (d % 64));
-			} else if (i->op == Ocopy && rtype(i->to) == RSlot && rsval(i->to) >= base
-			&& !req(i->arg[0], i->to)) {
-				d = s2id[rsval(i->to) - base];
-				cs_add_conflict(adj, nwords, d, live);
-				if ((KWIDE(i->cls) ? 2 : 1) == (int)units[d])
-					live[d / 64] &= ~(1ULL << (d % 64));
-			}
-
-			/* Reads conflict with live and become live. */
-			if (rtype(i->arg[0]) == RSlot && rsval(i->arg[0]) >= base) {
-				u = s2id[rsval(i->arg[0]) - base];
-				cs_add_conflict(adj, nwords, u, live);
-				live[u / 64] |= 1ULL << (u % 64);
-			}
-			if (!isstore(i->op) && rtype(i->arg[1]) == RSlot && rsval(i->arg[1]) >= base) {
-				u = s2id[rsval(i->arg[1]) - base];
-				cs_add_conflict(adj, nwords, u, live);
-				live[u / 64] |= 1ULL << (u % 64);
-			}
-		}
-	}
-
-	/* Defensive: any slots live at function entry mutually conflict. */
-	{
-		const uint64_t *ein = in_bs + (size_t)fn->start->id * (size_t)nwords;
-		for (w = 0; w < nwords; w++) {
-			uint64_t bits_w = ein[w];
-			while (bits_w) {
-				int bit = bs_firstbit(bits_w);
-				u = w * 64 + bit;
-				cs_add_conflict(adj, nwords, u, ein);
-				bits_w &= bits_w - 1;
-			}
-		}
-	}
-
-	/* Symmetrize adjacency matrix and clear self-loops. */
-	for (u = 0; u < nsp; u++) {
-		uint64_t *row = adj + (size_t)u * (size_t)nwords;
-		row[u / 64] &= ~(1ULL << (u % 64));
-		for (w = 0; w < nwords; w++) {
-			uint64_t bits_w = row[w];
-			while (bits_w) {
-				int bit = bs_firstbit(bits_w);
-				v = w * 64 + bit;
-				adj[(size_t)v * (size_t)nwords + (size_t)(u / 64)] |= 1ULL << (u % 64);
-				bits_w &= bits_w - 1;
-			}
-		}
-	}
-
-	/* 4. Greedy coloring sorted by static frequency descending. */
-	order = emalloc((size_t)nsp * sizeof *order);
-	for (id = 0; id < nsp; id++)
-		order[id] = id;
-	cs_sort_freq = freq;
-	cs_sort_units = units;
-	cs_sort_tie = orig_s;
-	if (nsp > 1)
-		qsort(order, (size_t)nsp, sizeof order[0], cs_cmp_desc);
-
-	slot_color = emalloc((size_t)nsp * sizeof *slot_color);
-	color_cap = nsp < 32 ? nsp : 32;
-	ncolors = 0;
-	color_units = emalloc((size_t)color_cap * sizeof *color_units);
-	color_freq = emalloc((size_t)color_cap * sizeof *color_freq);
-	color_conflict = emalloc((size_t)color_cap * (size_t)nwords * sizeof *color_conflict);
-
-	for (int idx = 0; idx < nsp; idx++) {
-		int chosen = -1;
-		uint64_t id_bit;
-		int id_word;
-
-		id = order[idx];
-		id_word = id / 64;
-		id_bit = 1ULL << (id % 64);
-
-		for (c = 0; c < ncolors; c++) {
-			if (color_units[c] != units[id])
-				continue;
-			if ((color_conflict[(size_t)c * (size_t)nwords + (size_t)id_word] & id_bit) == 0) {
-				chosen = c;
-				break;
-			}
-		}
-		if (chosen < 0) {
-			if (ncolors == color_cap) {
-				int ncap = color_cap * 2;
-				uint8_t *nu = emalloc((size_t)ncap * sizeof *nu);
-				uint32_t *nf = emalloc((size_t)ncap * sizeof *nf);
-				uint64_t *nc = emalloc((size_t)ncap * (size_t)nwords * sizeof *nc);
-				memcpy(nu, color_units, (size_t)color_cap * sizeof *nu);
-				memcpy(nf, color_freq, (size_t)color_cap * sizeof *nf);
-				memcpy(nc, color_conflict, (size_t)color_cap * (size_t)nwords * sizeof *nc);
-				free(color_units);
-				free(color_freq);
-				free(color_conflict);
-				color_units = nu;
-				color_freq = nf;
-				color_conflict = nc;
-				color_cap = ncap;
-			}
-			chosen = ncolors++;
-			color_units[chosen] = units[id];
-			color_freq[chosen] = 0;
-			memset(color_conflict + (size_t)chosen * (size_t)nwords, 0,
-				(size_t)nwords * sizeof *color_conflict);
-		}
-		slot_color[id] = chosen;
-		color_freq[chosen] = cs_sat_add(color_freq[chosen], freq[id]);
+		/* Defensive: any slots live at function entry mutually conflict. */
 		{
-			uint64_t *cc = color_conflict + (size_t)chosen * (size_t)nwords;
-			const uint64_t *ar = adj + (size_t)id * (size_t)nwords;
-			for (w = 0; w < nwords; w++)
-				cc[w] |= ar[w];
+			const uint64_t *ein = in_bs + (size_t)fn->start->id * (size_t)nwords;
+			for (w = 0; w < nwords; w++) {
+				uint64_t bits_w = ein[w];
+				while (bits_w) {
+					int bit = bs_firstbit(bits_w);
+					u = w * 64 + bit;
+					cs_add_conflict(adj, nwords, u, ein);
+					bits_w &= bits_w - 1;
+				}
+			}
+		}
+
+		/* Symmetrize adjacency matrix and clear self-loops. */
+		for (u = 0; u < nsp; u++) {
+			uint64_t *row = adj + (size_t)u * (size_t)nwords;
+			row[u / 64] &= ~(1ULL << (u % 64));
+			for (w = 0; w < nwords; w++) {
+				uint64_t bits_w = row[w];
+				while (bits_w) {
+					int bit = bs_firstbit(bits_w);
+					v = w * 64 + bit;
+					adj[(size_t)v * (size_t)nwords + (size_t)(u / 64)] |= 1ULL << (u % 64);
+					bits_w &= bits_w - 1;
+				}
+			}
+		}
+
+		/* 4. Greedy coloring sorted by static frequency descending. */
+		order = emalloc((size_t)nsp * sizeof *order);
+		for (id = 0; id < nsp; id++)
+			order[id] = id;
+		cs_sort_freq = freq;
+		cs_sort_units = units;
+		cs_sort_tie = orig_s;
+		if (nsp > 1)
+			qsort(order, (size_t)nsp, sizeof order[0], cs_cmp_desc);
+
+		slot_color = emalloc((size_t)nsp * sizeof *slot_color);
+		color_cap = nsp < 32 ? nsp : 32;
+		color_units = emalloc((size_t)color_cap * sizeof *color_units);
+		color_refs = emalloc((size_t)color_cap * sizeof *color_refs);
+		color_freq = emalloc((size_t)color_cap * sizeof *color_freq);
+		color_conflict = emalloc((size_t)color_cap * (size_t)nwords * sizeof *color_conflict);
+
+		for (int idx = 0; idx < nsp; idx++) {
+			int chosen = -1;
+			uint64_t id_bit;
+			int id_word;
+
+			id = order[idx];
+			id_word = id / 64;
+			id_bit = 1ULL << (id % 64);
+
+			for (c = 0; c < ncolors; c++) {
+				if (color_units[c] != units[id])
+					continue;
+				if ((color_conflict[(size_t)c * (size_t)nwords + (size_t)id_word] & id_bit) == 0) {
+					chosen = c;
+					break;
+				}
+			}
+			if (chosen < 0) {
+				if (ncolors == color_cap) {
+					int ncap = color_cap * 2;
+					uint8_t *nu = emalloc((size_t)ncap * sizeof *nu);
+					uint32_t *nr = emalloc((size_t)ncap * sizeof *nr);
+					uint32_t *nf = emalloc((size_t)ncap * sizeof *nf);
+					uint64_t *nc = emalloc((size_t)ncap * (size_t)nwords * sizeof *nc);
+					memcpy(nu, color_units, (size_t)color_cap * sizeof *nu);
+					memcpy(nr, color_refs, (size_t)color_cap * sizeof *nr);
+					memcpy(nf, color_freq, (size_t)color_cap * sizeof *nf);
+					memcpy(nc, color_conflict, (size_t)color_cap * (size_t)nwords * sizeof *nc);
+					free(color_units);
+					free(color_refs);
+					free(color_freq);
+					free(color_conflict);
+					color_units = nu;
+					color_refs = nr;
+					color_freq = nf;
+					color_conflict = nc;
+					color_cap = ncap;
+				}
+				chosen = ncolors++;
+				color_units[chosen] = units[id];
+				color_refs[chosen] = 0;
+				color_freq[chosen] = 0;
+				memset(color_conflict + (size_t)chosen * (size_t)nwords, 0,
+					(size_t)nwords * sizeof *color_conflict);
+			}
+			slot_color[id] = chosen;
+			color_refs[chosen] = cs_sat_add(color_refs[chosen], refs[id]);
+			color_freq[chosen] = cs_sat_add(color_freq[chosen], freq[id]);
+			{
+				uint64_t *cc = color_conflict + (size_t)chosen * (size_t)nwords;
+				const uint64_t *ar = adj + (size_t)id * (size_t)nwords;
+				for (w = 0; w < nwords; w++)
+					cc[w] |= ar[w];
+			}
 		}
 	}
 
-	/* 5. Pack colors by total frequency descending into short-disp window. */
+	/* 5. Pack slots by density/frequency descending into short-disp window. */
+	if (do_alloc) {
+		int nitems = fn->nalloc + ncolors;
+		int total_units, idx;
+
+		items = emalloc((size_t)nitems * sizeof *items);
+		item_off = emalloc((size_t)nitems * sizeof *item_off);
+		for (ai = 0; ai < fn->nalloc; ai++) {
+			items[ai].kind = 0;
+			items[ai].idx = ai;
+			items[ai].sz = fn->allocs[ai].sz;
+			items[ai].align = fn->allocs[ai].align;
+			items[ai].refs = alloc_refs[ai];
+			items[ai].weight = alloc_freq[ai];
+			items[ai].tie = fn->allocs[ai].slot;
+		}
+		for (c = 0; c < ncolors; c++) {
+			int pos = fn->nalloc + c;
+			items[pos].kind = 1;
+			items[pos].idx = c;
+			items[pos].sz = (int)color_units[c];
+			items[pos].align = (int)color_units[c];
+			items[pos].refs = color_refs[c];
+			items[pos].weight = color_freq[c];
+			items[pos].tie = base + c;
+		}
+		if (nitems > 1)
+			qsort(items, (size_t)nitems, sizeof items[0], cs_pack_cmp);
+
+		total_units = cs_pack_unified(items, nitems, item_off);
+		new_fn_slot = (total_units + 3) & ~3;
+		if (new_fn_slot >= (1 << 28))
+			goto bail;
+
+		high_to_low = (!T.windows && (!fn->leaf || fn->dynalloc));
+		new_alloc_s = emalloc((size_t)fn->nalloc * sizeof *new_alloc_s);
+		if (ncolors > 0)
+			color_off = emalloc((size_t)ncolors * sizeof *color_off);
+		for (idx = 0; idx < nitems; idx++) {
+			int sn = high_to_low
+				? (new_fn_slot - item_off[idx] - items[idx].sz)
+				: item_off[idx];
+			assert(sn >= 0 && sn + items[idx].sz <= new_fn_slot);
+			assert((sn % items[idx].align) == 0);
+			if (items[idx].kind == 0)
+				new_alloc_s[items[idx].idx] = sn;
+			else
+				color_off[items[idx].idx] = sn;
+		}
+		if (nsp > 0) {
+			new_s = emalloc((size_t)nsp * sizeof *new_s);
+			for (id = 0; id < nsp; id++)
+				new_s[id] = color_off[slot_color[id]];
+		}
+
+		/* Rewrite all alloc and spill RSlot operands in instructions and jmp.arg. */
+		for (bi = 0; bi < nblk; bi++) {
+			b = fn->rpo[bi];
+			for (k = 0; k < b->nins; k++) {
+				i = &b->ins[k];
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+				if (rtype(i->to) == RSlot) {
+					int s = rsval(i->to);
+					if (s >= base)
+						i->to = SLOT(new_s[s2id[s - base]]);
+					else if (s >= 0)
+						i->to = SLOT(new_alloc_s[alloc_owner[s]]);
+				}
+				for (int a = 0; a < 2; a++) {
+					if (rtype(i->arg[a]) == RSlot) {
+						int s = rsval(i->arg[a]);
+						if (s >= base)
+							i->arg[a] = SLOT(new_s[s2id[s - base]]);
+						else if (s >= 0)
+							i->arg[a] = SLOT(new_alloc_s[alloc_owner[s]]);
+					}
+				}
+			}
+			if (rtype(b->jmp.arg) == RSlot) {
+				int s = rsval(b->jmp.arg);
+				if (s >= base)
+					b->jmp.arg = SLOT(new_s[s2id[s - base]]);
+				else if (s >= 0)
+					b->jmp.arg = SLOT(new_alloc_s[alloc_owner[s]]);
+			}
+		}
+		/* Rewrite each fn->mem[] entry exactly once (never per instruction). */
+		for (mi = 0; mi < fn->nmem; mi++) {
+			m = &fn->mem[mi];
+			if (rtype(m->base) == RSlot) {
+				int s = rsval(m->base);
+				if (s >= 0 && s < base)
+					m->base = SLOT(new_alloc_s[alloc_owner[s]]);
+			}
+		}
+		fn->slot = new_fn_slot;
+		goto bail;
+	}
+
 	corder = emalloc((size_t)ncolors * sizeof *corder);
 	color_off = emalloc((size_t)ncolors * sizeof *color_off);
 	for (c = 0; c < ncolors; c++)
@@ -1579,11 +1933,18 @@ color_spill_slots(Fn *fn)
 	fn->slot = new_fn_slot;
 
 bail:
+	free(item_off);
+	free(items);
+	free(new_alloc_s);
+	free(alloc_freq);
+	free(alloc_refs);
+	free(alloc_owner);
 	free(new_s);
 	free(color_off);
 	free(corder);
 	free(color_conflict);
 	free(color_freq);
+	free(color_refs);
 	free(color_units);
 	free(slot_color);
 	free(order);
@@ -1594,11 +1955,326 @@ bail:
 	free(def_bs);
 	free(use_bs);
 	free(freq);
+	free(refs);
 	free(units);
 	free(orig_s);
 	free(s2id);
 	free(slot_freq);
+	free(slot_refs);
 	free(slot_units);
+}
+
+/* =========================================================================
+ * Target-independent post-rega cold Jhlt tail merging.
+ * ========================================================================= */
+
+typedef struct HltCand HltCand;
+struct HltCand {
+	Blk *b;
+	uint32_t sym_id;
+	uint32_t sym_type;
+	int64_t sym_off;
+	uint32_t call_val;
+	uint rpo_id;
+};
+
+static int
+hlt_cand_cmp(const void *pa, const void *pb)
+{
+	const HltCand *a = (const HltCand *)pa;
+	const HltCand *b = (const HltCand *)pb;
+
+	if (a->sym_type != b->sym_type)
+		return a->sym_type < b->sym_type ? -1 : 1;
+	if (a->sym_id != b->sym_id)
+		return a->sym_id < b->sym_id ? -1 : 1;
+	if (a->sym_off != b->sym_off)
+		return a->sym_off < b->sym_off ? -1 : 1;
+	if (a->call_val != b->call_val)
+		return a->call_val < b->call_val ? -1 : 1;
+	return (a->rpo_id > b->rpo_id) - (a->rpo_id < b->rpo_id);
+}
+
+static int
+hlt_ref_eq(const Fn *fn, Ref x, Ref y)
+{
+	if (req(x, y))
+		return 1;
+	if (rtype(x) != rtype(y))
+		return 0;
+	if (rtype(x) == RCon) {
+		const Con *cx = &fn->con[x.val];
+		const Con *cy = &fn->con[y.val];
+		if (cx->type != cy->type)
+			return 0;
+		if (cx->type == CBits)
+			return cx->bits.i == cy->bits.i && cx->flt == cy->flt;
+		if (cx->type == CAddr)
+			return symeq(cx->sym, cy->sym) && cx->bits.i == cy->bits.i;
+	}
+	return 0;
+}
+
+static int
+hlt_ins_has_mem(const Ins *i)
+{
+	return rtype(i->to) == RMem || rtype(i->arg[0]) == RMem || rtype(i->arg[1]) == RMem;
+}
+
+static int
+hlt_ins_eq(const Fn *fn, const Ins *a, const Ins *b)
+{
+	if (a->op != b->op || a->cls != b->cls)
+		return 0;
+	if (hlt_ins_has_mem(a) || hlt_ins_has_mem(b))
+		return 0;
+	return hlt_ref_eq(fn, a->to, b->to)
+		&& hlt_ref_eq(fn, a->arg[0], b->arg[0])
+		&& hlt_ref_eq(fn, a->arg[1], b->arg[1]);
+}
+
+/* Return index of the k-th real instruction from the end (k = 0 is the last
+ * non-Onop/non-Odbgloc instruction), or -1 if fewer than k+1 real ins exist. */
+static int
+hlt_nth_from_end(const Blk *b, int k)
+{
+	int idx;
+	int seen = 0;
+
+	for (idx = (int)b->nins - 1; idx >= 0; idx--) {
+		int op = b->ins[idx].op;
+		if (op == Onop || op == Odbgloc)
+			continue;
+		if (seen == k)
+			return idx;
+		seen++;
+	}
+	return -1;
+}
+
+static int
+hlt_count_real(const Blk *b)
+{
+	uint idx;
+	int n = 0;
+
+	for (idx = 0; idx < b->nins; idx++) {
+		int op = b->ins[idx].op;
+		if (op != Onop && op != Odbgloc)
+			n++;
+	}
+	return n;
+}
+
+static int
+hlt_blk_real_eq(const Fn *fn, const Blk *a, const Blk *b)
+{
+	uint ia = 0, ib = 0;
+
+	for (;;) {
+		while (ia < a->nins && (a->ins[ia].op == Onop || a->ins[ia].op == Odbgloc))
+			ia++;
+		while (ib < b->nins && (b->ins[ib].op == Onop || b->ins[ib].op == Odbgloc))
+			ib++;
+		if (ia == a->nins || ib == b->nins)
+			return ia == a->nins && ib == b->nins;
+		if (!hlt_ins_eq(fn, &a->ins[ia], &b->ins[ib]))
+			return 0;
+		ia++;
+		ib++;
+	}
+}
+
+static void
+merge_hlt_tails(Fn *fn)
+{
+	HltCand *cands = NULL;
+	int ncand = 0, cap = 0;
+	int g0, g1, i, j;
+	uint bi, seq = 0;
+	int merged = 0;
+	Blk *link_tail;
+
+	if (fn->nblk < 3)
+		return;
+
+	for (bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		int last_idx;
+		Ins *last;
+		Con *c;
+
+		if (b == fn->start || b->jmp.type != Jhlt || b->nins == 0)
+			continue;
+		last_idx = hlt_nth_from_end(b, 0);
+		if (last_idx < 0)
+			continue;
+		last = &b->ins[last_idx];
+		if (last->op != Ocall || rtype(last->arg[0]) != RCon)
+			continue;
+		c = &fn->con[last->arg[0].val];
+		if (c->type != CAddr || (c->sym.type & SThr))
+			continue;
+		if (ncand == cap) {
+			int ncap = cap ? cap * 2 : 16;
+			HltCand *nc = emalloc((size_t)ncap * sizeof *nc);
+			if (cands) {
+				memcpy(nc, cands, (size_t)ncand * sizeof *nc);
+				free(cands);
+			}
+			cands = nc;
+			cap = ncap;
+		}
+		cands[ncand].b = b;
+		cands[ncand].sym_id = c->sym.id;
+		cands[ncand].sym_type = c->sym.type;
+		cands[ncand].sym_off = c->bits.i;
+		cands[ncand].call_val = last->arg[1].val;
+		cands[ncand].rpo_id = bi;
+		ncand++;
+	}
+	if (ncand < 2) {
+		free(cands);
+		return;
+	}
+
+	qsort(cands, (size_t)ncand, sizeof cands[0], hlt_cand_cmp);
+
+	link_tail = fn->start;
+	while (link_tail->link)
+		link_tail = link_tail->link;
+
+	for (g0 = 0; g0 < ncand; g0 = g1) {
+		Blk *b0 = cands[g0].b;
+		Blk *shared = NULL;
+		int common_k = 0;
+
+		g1 = g0 + 1;
+		while (g1 < ncand
+		&& cands[g1].sym_type == cands[g0].sym_type
+		&& cands[g1].sym_id == cands[g0].sym_id
+		&& cands[g1].sym_off == cands[g0].sym_off
+		&& cands[g1].call_val == cands[g0].call_val)
+			g1++;
+
+		if (g1 - g0 < 2)
+			continue;
+
+		/* Compute longest common real-instruction suffix across the group
+		 * without splitting across live CPU condition flags (Oflag or Oxsel
+		 * vs flag-producing ops) or Oblit0/Oblit1 pairs. */
+		{
+			int need_flags = 0;
+			int need_blit = 0;
+			int best_k = 0;
+
+			for (;;) {
+				int idx0 = hlt_nth_from_end(b0, common_k);
+				int ok = 1;
+				int op;
+				if (idx0 < 0 || hlt_ins_has_mem(&b0->ins[idx0]))
+					break;
+				for (i = g0 + 1; i < g1; i++) {
+					int idxi = hlt_nth_from_end(cands[i].b, common_k);
+					if (idxi < 0 || !hlt_ins_eq(fn, &b0->ins[idx0], &cands[i].b->ins[idxi])) {
+						ok = 0;
+						break;
+					}
+				}
+				if (!ok)
+					break;
+				op = b0->ins[idx0].op;
+				if (INRANGE(op, Oflag, Oflag1) || isxsel(op))
+					need_flags = 1;
+				else if (op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
+				|| op == Oacmp || op == Oacmn || op == Oatst || op == Oafcmp)
+					need_flags = 0;
+				if (op == Oblit1)
+					need_blit = 1;
+				else if (op == Oblit0)
+					need_blit = 0;
+				common_k++;
+				if (!need_flags && !need_blit)
+					best_k = common_k;
+			}
+			common_k = best_k;
+		}
+		if (common_k < 1)
+			continue;
+
+		/* Reuse a block whose entire real body equals the common suffix. */
+		for (i = g0; i < g1; i++) {
+			if (hlt_count_real(cands[i].b) == common_k) {
+				shared = cands[i].b;
+				break;
+			}
+		}
+		if (!shared) {
+			Ins *suf = emalloc((size_t)common_k * sizeof *suf);
+			shared = newblk();
+			shared->name = strf(PFn, "hlt.%u", seq++);
+			for (i = 0; i < common_k; i++) {
+				int idx0 = hlt_nth_from_end(b0, common_k - 1 - i);
+				suf[i] = b0->ins[idx0];
+			}
+			idup(shared, suf, (ulong)common_k);
+			free(suf);
+			shared->jmp.type = Jhlt;
+			shared->jmp.arg = R;
+			shared->s1 = 0;
+			shared->s2 = 0;
+			link_tail->link = shared;
+			link_tail = shared;
+		}
+
+		for (i = g0; i < g1; i++) {
+			Blk *b = cands[i].b;
+			int cut_idx;
+			uint ki;
+
+			if (b == shared)
+				continue;
+			if (hlt_count_real(b) == common_k) {
+				b->nins = 0;
+			} else {
+				cut_idx = hlt_nth_from_end(b, common_k - 1);
+				assert(cut_idx >= 0);
+				for (ki = (uint)cut_idx; ki < b->nins; ki++)
+					b->ins[ki] = (Ins){.op = Onop};
+			}
+			b->jmp.type = Jjmp;
+			b->jmp.arg = R;
+			b->s1 = shared;
+			b->s2 = 0;
+			b->istramp = 1;
+			merged = 1;
+		}
+
+		/* Deduplicate identical non-empty prefixes now jumping to `shared`. */
+		for (i = g0; i < g1; i++) {
+			Blk *bi_blk = cands[i].b;
+			if (bi_blk == shared || bi_blk->nins == 0 || bi_blk->s1 != shared)
+				continue;
+			for (j = i + 1; j < g1; j++) {
+				Blk *bj_blk = cands[j].b;
+				if (bj_blk == shared || bj_blk->nins == 0 || bj_blk->s1 != shared)
+					continue;
+				if (hlt_blk_real_eq(fn, bi_blk, bj_blk)) {
+					bj_blk->nins = 0;
+					bj_blk->s1 = bi_blk;
+					bj_blk->istramp = 1;
+					merged = 1;
+				}
+			}
+		}
+	}
+
+	free(cands);
+	if (merged) {
+		fillcfg(fn);
+		simpljmp(fn);
+		fillcfg(fn);
+	}
 }
 
 void
@@ -1606,4 +2282,5 @@ compact_spill_slots(Fn *fn)
 {
 	fuse_dead_reloads(fn);
 	color_spill_slots(fn);
+	merge_hlt_tails(fn);
 }

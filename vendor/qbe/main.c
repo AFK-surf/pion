@@ -158,10 +158,16 @@ is_cold_rc_or_hlt(const Blk *b)
 static int
 is_cold_block(const Blk *b)
 {
+	const Blk *t = b;
+	int depth;
+
 	if (is_cold_rc_or_hlt(b))
 		return 1;
-	if (b->istramp && b->jmp.type == Jjmp && b->s1 && is_cold_rc_or_hlt(b->s1))
-		return 1;
+	for (depth = 0; depth < 4 && t->istramp && t->jmp.type == Jjmp && t->s1; depth++) {
+		t = t->s1;
+		if (is_cold_rc_or_hlt(t))
+			return 1;
+	}
 	return 0;
 }
 

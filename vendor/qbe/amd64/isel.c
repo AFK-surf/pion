@@ -1413,6 +1413,20 @@ amd64_isel(Fn *fn)
 
 	/* assign slots to fast allocs */
 	b = fn->start;
+	fn->allocs = 0;
+	fn->nalloc = 0;
+	{
+		int na = 0;
+		for (al=Oalloc1, n=16; al>=Oalloc; al--, n/=2)
+			for (i=b->ins; i<&b->ins[b->nins]; i++)
+				if (i->op == al) {
+					if (rtype(i->arg[0]) != RCon)
+						break;
+					na++;
+				}
+		if (na > 0)
+			fn->allocs = alloc((size_t)na * sizeof *fn->allocs);
+	}
 	/* specific to NAlign == 3 */ /* or change n=16 and sz /= 4 below */
 	/* Largest alignment first: every size is rounded to its own
 	 * alignment, so each slot offset stays a multiple of it (an
@@ -1430,6 +1444,12 @@ amd64_isel(Fn *fn)
 				if (sz > INT_MAX - fn->slot)
 					die("alloc too large");
 				fn->tmp[i->to.val].slot = fn->slot;
+				if (fn->allocs) {
+					fn->allocs[fn->nalloc].slot = fn->slot;
+					fn->allocs[fn->nalloc].sz = (int)sz;
+					fn->allocs[fn->nalloc].align = n / 4;
+					fn->nalloc++;
+				}
 				if (n / 4 > maxa)
 					maxa = n / 4;
 				fn->slot += sz;
