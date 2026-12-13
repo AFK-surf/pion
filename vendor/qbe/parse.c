@@ -156,7 +156,7 @@ enum {
 	CC_ID  = 2, /* [A-Za-z0-9._$] */
 	CC_DIG = 4, /* [0-9] */
 
-	K = 1906909731, /* found using tools/lexh.c */
+	K = 1906911047, /* found using tools/lexh.c */
 	M = 22,
 };
 

@@ -1575,6 +1575,20 @@ me_emitins(Ins *i, ME *e)
 			| (greg(i->arg[0].val) << 5) | greg(i->to.val));
 		break;
 
+	case Octz:
+		/* rbit rd, rn; clz rd, rd (ARMv8.0: clz 0 = 32 / 64) */
+		emit_u32(0x5ac00000u | (sf << 31)
+			| (greg(i->arg[0].val) << 5) | greg(i->to.val));
+		emit_u32(0x5ac01000u | (sf << 31)
+			| (greg(i->to.val) << 5) | greg(i->to.val));
+		break;
+
+	case Oclz:
+		/* clz rd, rn */
+		emit_u32(0x5ac01000u | (sf << 31)
+			| (greg(i->arg[0].val) << 5) | greg(i->to.val));
+		break;
+
 	case Odiv:
 		if (KBASE(k) == 1) {
 			emit_u32(0x1e201800u | (ftype << 22) | (freg(i->arg[1].val) << 16)

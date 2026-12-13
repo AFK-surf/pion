@@ -460,6 +460,8 @@ theorem fits_bits_sound (vg : ValGraph) (hd : ValGraphDAG vg) :
     | Neg => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | ExtSW => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | ExtUW => simp only at h; rw [← ok_inj' h] at hr; cases hr
+    | Ctz => simp only at h; rw [← ok_inj' h] at hr; cases hr
+    | Clz => simp only at h; rw [← ok_inj' h] at hr; cases hr
   | SSym _ => simp only at h; rw [← ok_inj' h] at hr; cases hr
   | SParam _ _ => simp only at h; rw [← ok_inj' h] at hr; cases hr
   | SPhi _ _ _ => simp only at h; rw [← ok_inj' h] at hr; cases hr
@@ -621,7 +623,8 @@ def extSigned : UnOp → Bool
 theorem unop_ext_signed_spec (op : UnOp) : unop_ext_signed op = ok (extSigned op) := by
   cases op <;> rfl
 
-theorem ext_pos {op : UnOp} (h1 : op ≠ .Copy) (h2 : op ≠ .Neg) : 0 < extBits op := by
+theorem ext_pos {op : UnOp} (h1 : op ≠ .Copy) (h2 : op ≠ .Neg) (h3 : ¬(op = .Ctz ∨ op = .Clz)) :
+    0 < extBits op := by
   cases op <;> simp_all [extBits]
 
 theorem extBits_le (op : UnOp) : extBits op ≤ 32 := by
@@ -743,9 +746,21 @@ theorem vg_canon_un_sound (vg : ValGraph) (cls : Cls) (op : UnOp) (hd : ValGraph
       | SEffect _ _ _ => have := ok_inj' hs; cases this
       | SBin _ _ _ _ => have := ok_inj' hs; cases this
   have hb2' : (op == UnOp.Neg) = false := beq_false_of_ne hng
-  have hop0 := ext_pos hcp hng
+  simp only [hb2', Bool.false_eq_true, ↓reduceIte] at h
+  by_cases hcz : op = .Ctz ∨ op = .Clz
+  · have hb3 : ((op == UnOp.Ctz) || (op == UnOp.Clz)) = true := by
+      rcases hcz with hc | hc <;> subst hc <;> rfl
+    rw [ite_t hb3] at h
+    exact hint _ (pair_ok h)
+  have hb3 : ¬ ((op == UnOp.Ctz) || (op == UnOp.Clz)) = true := by
+    intro hc
+    apply hcz
+    simp only [Bool.or_eq_true, beq_iff_eq] at hc
+    exact hc
+  rw [ite_f hb3] at h
+  have hop0 := ext_pos hcp hng hcz
   have hopk := extBits_le op
-  simp only [hb2', Bool.false_eq_true, ↓reduceIte, unop_ext_bits_spec, bind_ok] at h
+  simp only [unop_ext_bits_spec, bind_ok] at h
   by_cases hk32c : extBits op = 32 ∧ cls = .W
   · obtain ⟨hk32', hcW0⟩ := hk32c
     have hcond : ((⟨BitVec.ofNat 32 (extBits op)⟩ : Std.I32) == 32#i32 && cls == Cls.W) = true := by
@@ -2565,9 +2580,11 @@ theorem vg_canon_bin_sound {vg : ValGraph} {cls : Cls} {op : BinOp} {a b : Std.I
 
 /-! ## `vg_trunc_w` and `vg_use` -/
 
-theorem maskW_evalUn (c : Cls) (op : UnOp) (y : BitVec 64) :
+theorem maskW_evalUn (c : Cls) {op : UnOp} (h : op ≠ .Ctz ∧ op ≠ .Clz) (y : BitVec 64) :
     maskC .W (evalUn c op y) = evalUn .W op y := by
-  cases op <;> simp only [evalUn, maskW_maskC]
+  cases op <;> try (simp only [evalUn, maskW_maskC]; done)
+  · exact absurd rfl h.1
+  · exact absurd rfl h.2
 
 theorem maskW_ext32 {op : UnOp} (h : extBits op = 32 ∨ op = .Copy) (y : BitVec 64) :
     maskC .W (evalUn .W op y) = maskC .W y := by
@@ -2651,7 +2668,9 @@ theorem vg_trunc_w_sound :
         refine out_refl hd hva hW (fun env => ?_)
         rw [hev env]
         simp only [evalNode]
-        rw [maskW_evalUn, ← evalUn_masked .W op, maskW_ext32 hc32]
+        have hnc : op ≠ .Ctz ∧ op ≠ .Clz := by
+          rcases hc32 with h1 | h1 <;> cases op <;> simp_all [extBits]
+        rw [maskW_evalUn _ hnc, ← evalUn_masked .W op, maskW_ext32 hc32]
         exact (evI_maskW hd env hva hW).symm
       · exact hcopy _ (pair_ok h)
     · have hcond : ¬ ((⟨BitVec.ofNat 32 (extBits op)⟩ : Std.I32) == 32#i32 || op == UnOp.Copy) = true := by
@@ -2676,23 +2695,26 @@ theorem vg_trunc_w_sound :
         have hr := vg_canon_un_sound vg .W op hd a p (pair_ok h) hva
           ⟨fun e => absurd e hcp, fun _ e => absurd (Or.inl (by rcases e with rfl | rfl <;> rfl)) hc32⟩
         refine out_weaken hr (vg_extends_refl _) (fun env => ?_)
-        rw [hev env]
-        simp only [evalNode, maskW_evalUn]
-      · rename_i hk0
-        have hng : op = .Neg := by
-          have : ¬ (0#i32 : Std.I32).val < (⟨BitVec.ofNat 32 (extBits op)⟩ : Std.I32).val := hk0
-          rw [extBits_val] at this
+        have hnc : op ≠ .Ctz ∧ op ≠ .Clz := by
           cases op <;> simp_all [extBits]
-        subst hng
-        obtain ⟨q1, hq1, h⟩ := bind_eq_ok h
-        obtain ⟨ta, vg4⟩ := q1
-        have hr1 := ih vg a _ hq1 hd hva
-        obtain ⟨e4, d4, vt4, ct4, evt4⟩ := hr1
-        have hr2 := vg_canon_un_sound vg4 .W .Neg d4 ta p (pair_ok h) vt4
-          ⟨fun e => (by cases e), fun _ e => (by rcases e with e | e <;> cases e)⟩
-        refine out_weaken hr2 e4 (fun env => ?_)
-        rw [evt4, evalUn_neg_maskW, hev env]
-        simp only [evalNode, maskW_evalUn]
+        rw [hev env]
+        simp only [evalNode, maskW_evalUn _ hnc]
+      · rename_i hk0
+        split at h
+        · rename_i hng
+          simp only [beq_iff_eq] at hng
+          subst hng
+          obtain ⟨q1, hq1, h⟩ := bind_eq_ok h
+          obtain ⟨ta, vg4⟩ := q1
+          have hr1 := ih vg a _ hq1 hd hva
+          obtain ⟨e4, d4, vt4, ct4, evt4⟩ := hr1
+          have hr2 := vg_canon_un_sound vg4 .W .Neg d4 ta p (pair_ok h) vt4
+            ⟨fun e => (by cases e), fun _ e => (by rcases e with e | e <;> cases e)⟩
+          refine out_weaken hr2 e4 (fun env => ?_)
+          rw [evt4, evalUn_neg_maskW, hev env]
+          have hnc : UnOp.Neg ≠ .Ctz ∧ UnOp.Neg ≠ .Clz := ⟨fun e => (by cases e), fun e => (by cases e)⟩
+          simp only [evalNode, maskW_evalUn _ hnc]
+        · exact hcopy _ (pair_ok h)
   | SBin c op a b =>
     have ⟨hva, hvb⟩ := child_bin hd hnode
     simp only [binop_is_cmp_spec, bind_ok] at h

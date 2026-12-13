@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Wave 2 PR F E2E: Bytes / BytesView full LE+BE binary readers + blit_to / copy_from_string
-# (Native dev & release + Wasm32 Node & Web + OOB/overflow/mmap_ro panics + Mutex frozen Bytes).
+# (Native dev & release + Wasm32 Node & Web + OOB/overflow/mmap_ro panics + Mutex frozen Bytes
+# + wide reads in BCE-versioned loops).
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
@@ -479,4 +480,213 @@ check_oob "fa_blit_src_oob" 'let a = FixedArray::make(4, 0); let b = FixedArray:
 check_oob "fa_blit_dst_oob" 'let a = FixedArray::make(8, 0); let b = FixedArray::make(4, 0); a.blit_to(b, len=3, dst_offset=2)'
 check_oob "simd_fill_bytes_oob" 'let b = Bytes::new(12); simd_fill_rgba8_bytes(b, 4, 3, 0U)'
 echo "4. 14 OOB / INT_MAX overflow panic cases (Native + Wasm32) -> OK"
+# 5. Wide reads in versioned loops (PIR loop BCE: `while i + 8 <= len`,
+#    `i <= len - 4`, `let limit = len - 7; while i < limit`, scaled / offset
+#    indices, f32 / f64 NaN bit patterns, ImmBytes): Native dev & release equal
+#    Wasm32 and the reference, and a loop that reads past the end still panics
+#    at the first out-of-range index with the exact index and length.
+cat > "$TMP_DIR/bce_loops.pion" <<'EOF'
+fn mix(acc : Int64, x : Int64) -> Int64 {
+  acc * 1000003L + x
+}
+
+fn u64_le_step8(b : Bytes) -> Int64 {
+  let len = b.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i + 8 <= len {
+    acc = mix(acc, b.read_u64_le(i).reinterpret_as_int64())
+    i = i + 8
+  }
+  acc
+}
+
+fn u32_be_le_minus(b : Bytes) -> Int64 {
+  let len = b.length()
+  let mut acc = 0L
+  let mut i = 1
+  while i <= len - 4 {
+    acc = mix(acc, b.read_u32_be(i).to_int64())
+    i = i + 3
+  }
+  acc
+}
+
+fn i64_be_limit(b : Bytes) -> Int64 {
+  let len = b.length()
+  let limit = len - 7
+  let mut acc = 0L
+  let mut i = 0
+  while i < limit {
+    acc = mix(acc, b.read_i64_be(i))
+    i = i + 1
+  }
+  acc
+}
+
+fn u16_scaled(b : Bytes) -> Int64 {
+  let n = (b.length() - 3) / 2
+  let mut acc = 0L
+  let mut i = 0
+  while i < n {
+    acc = mix(acc, b.read_u16_le(i * 2 + 1).to_int64() + b.read_i16_be(i * 2).to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+fn floats(b : Bytes) -> Int64 {
+  let len = b.length()
+  let mut acc = 0L
+  let mut i = 2
+  while i + 8 < len {
+    acc = mix(acc, b.read_f64_le(i).to_bits() + b.read_f32_be(i + 4).to_bits().to_int64())
+    i = i + 4
+  }
+  acc
+}
+
+fn bytes8(b : Bytes) -> Int64 {
+  let len = b.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i < len {
+    acc = mix(acc, b.read_i8(i).to_int().to_int64() + b.read_u8(i).to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+fn imm_u64_be(ib : ImmBytes) -> Int64 {
+  let len = ib.length()
+  let mut acc = 0L
+  let mut i = 3
+  while i + 8 <= len {
+    acc = mix(acc, ib.read_u64_be(i).reinterpret_as_int64() + ib.read_i32_le(i + 4).to_int64())
+    i = i + 5
+  }
+  acc
+}
+
+fn main(world : World) -> Unit {
+  let n = 203
+  let b = Bytes::new(n)
+  let mut s = 12345
+  let mut i = 0
+  while i < n {
+    s = s * 1103515245 + 12345
+    b[i] = ((s >> 16) & 255).to_byte()
+    i = i + 1
+  }
+  // A quiet NaN with payload, a signalling NaN pattern and -0.0 (f64 LE / f32 BE).
+  b[10] = 1.to_byte(); b[11] = 0.to_byte(); b[12] = 0.to_byte(); b[13] = 0.to_byte()
+  b[14] = 0.to_byte(); b[15] = 0.to_byte(); b[16] = 0xF4.to_byte(); b[17] = 0x7F.to_byte()
+  b[18] = 0xFF.to_byte(); b[19] = 0x80.to_byte(); b[20] = 0.to_byte(); b[21] = 1.to_byte()
+  let ib = b.to_imm()
+  let r = [u64_le_step8(b), u32_be_le_minus(b), i64_be_limit(b), u16_scaled(b), floats(b), bytes8(b), imm_u64_be(ib)]
+  let mut out = ""
+  for x in r {
+    out = out + x.to_string() + " "
+  }
+  io_println(world, out)
+}
+EOF
+WANT_BCE="$(python3 - <<'PY'
+import struct
+M64=(1<<64)-1
+def s64(x):
+    x&=M64; return x-(1<<64) if x>>63 else x
+def s32(x):
+    x&=0xffffffff; return x-(1<<32) if x>>31 else x
+def mix(a,x): return s64(a*1000003+x)
+n=203; b=bytearray(n); s=12345
+for i in range(n):
+    s=s32(s*1103515245+12345); b[i]=(s>>16)&255
+for k,v in zip(range(10,22),[1,0,0,0,0,0,0xF4,0x7F,0xFF,0x80,0,1]): b[k]=v
+L=len(b)
+def rd(fmt,i): return struct.unpack_from(fmt,b,i)[0]
+r=[]
+a=0;i=0
+while i+8<=L: a=mix(a,s64(rd('<Q',i))); i+=8
+r.append(a)
+a=0;i=1
+while i<=L-4: a=mix(a,rd('>I',i)); i+=3
+r.append(a)
+a=0;i=0
+while i<L-7: a=mix(a,rd('>q',i)); i+=1
+r.append(a)
+a=0;i=0;nn=(L-3)//2
+while i<nn: a=mix(a,rd('<H',i*2+1)+rd('>h',i*2)); i+=1
+r.append(a)
+a=0;i=2
+while i+8<L:
+    d=rd('<Q',i); f=rd('>I',i+4)
+    a=mix(a,s64(d)+s32(f)); i+=4
+r.append(a)
+a=0;i=0
+while i<L: a=mix(a,rd('<b',i)+rd('<B',i)); i+=1
+r.append(a)
+a=0;i=3
+while i+8<=L: a=mix(a,s64(rd('>Q',i))+rd('<i',i+4)); i+=5
+r.append(a)
+print(" ".join(str(x) for x in r)+" ")
+PY
+)"
+"$PIONC" build -o "$TMP_DIR/bce_dev" "$TMP_DIR/bce_loops.pion"
+"$PIONC" build --release -o "$TMP_DIR/bce_rel" "$TMP_DIR/bce_loops.pion"
+for run in "dev:$TMP_DIR/bce_dev" "release:$TMP_DIR/bce_rel"; do
+  OUT="$(${run#*:})"
+  [ "$OUT" = "$WANT_BCE" ] || { echo "FAIL: wide-read loops ${run%%:*} printed '$OUT', want '$WANT_BCE'" >&2; exit 1; }
+done
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/bce.wasm" "$TMP_DIR/bce_loops.pion"
+  OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/bce.wasm")"
+  [ "$OUT" = "$WANT_BCE" ] || { echo "FAIL: wide-read loops wasm32 printed '$OUT', want '$WANT_BCE'" >&2; exit 1; }
+fi
+check_oob_at() {
+  LABEL="$1"
+  BODY="$2"
+  IDX="$3"
+  LEN="$4"
+  cat > "$TMP_DIR/oobl_${LABEL}.pion" <<EOF
+pub fn main() -> Int {
+  ${BODY}
+  0
+}
+EOF
+  for mode in dev release; do
+    if [ "$mode" = release ]; then
+      "$PIONC" build --release -o "$TMP_DIR/oobl_${LABEL}" "$TMP_DIR/oobl_${LABEL}.pion"
+    else
+      "$PIONC" build -o "$TMP_DIR/oobl_${LABEL}" "$TMP_DIR/oobl_${LABEL}.pion"
+    fi
+    set +e
+    NERR="$("$TMP_DIR/oobl_${LABEL}" 2>&1)"
+    RC=$?
+    set -e
+    if [ "$RC" -eq 0 ] || ! printf '%s' "$NERR" | grep -qF "index ${IDX} out of bounds (len ${LEN})"; then
+      echo "FAIL: native $mode loop OOB '$LABEL' (rc=$RC, err=$NERR), want index ${IDX} len ${LEN}" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build --target wasm32 -o "$TMP_DIR/oobl_${LABEL}.wasm" "$TMP_DIR/oobl_${LABEL}.pion"
+    set +e
+    WERR="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/oobl_${LABEL}.wasm" 2>&1)"
+    WRC=$?
+    set -e
+    if [ "$WRC" -eq 0 ] || ! printf '%s' "$WERR" | grep -qF "idx=${IDX}, len=${LEN}"; then
+      echo "FAIL: wasm32 loop OOB '$LABEL' (rc=$WRC, err=$WERR), want idx ${IDX} len ${LEN}" >&2
+      exit 1
+    fi
+  fi
+}
+check_oob_at "u64_off1" 'let b = Bytes::new(20); let mut s = 0UL; let mut i = 0; while i + 8 <= b.length() { s = s ^ b.read_u64_le(i + 1); i = i + 4 }; let _ = s' 13 20
+check_oob_at "u32_scaled" 'let b = Bytes::new(10); let mut s = 0U; let mut i = 0; while i <= b.length() - 4 { s = s + b.read_u32_le(i * 2); i = i + 1 }; let _ = s' 8 10
+check_oob_at "u16_neg_start" 'let b = Bytes::new(12); let mut s = 0; let mut i = -3; while i + 2 <= b.length() { s = s + b.read_u16_be(i); i = i + 2 }; let _ = s' -3 12
+check_oob_at "u8_imax" 'let b = Bytes::new(16); let mut s = 0; let mut i = 2147483640; while i < 2147483647 { s = s + b.read_u8(i); i = i + 1 }; let _ = s' 2147483640 16
+check_oob_at "f64_short" 'let b = Bytes::new(7); let mut s = 0.0; let mut i = 0; while i + 7 <= b.length() { s = s + b.read_f64_be(i); i = i + 8 }; let _ = s' 0 7
+check_oob_at "imm_i32_limit" 'let b = Bytes::new(9).to_imm(); let mut s = 0; let lim = b.length() - 2; let mut i = 0; while i < lim { s = s + b.read_i32_le(i); i = i + 3 }; let _ = s' 6 9
+echo "5. Wide-read loop BCE: 7 loop forms (Native dev & release & Wasm32 = reference) + 6 exact loop OOB panics -> OK"
+
 echo "=== Wave 2 PR F E2E: ALL PASSED ==="

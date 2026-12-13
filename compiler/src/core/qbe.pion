@@ -8919,18 +8919,9 @@ fn qbe_emit_bswap32(g : QbeGen, raw : String) -> String {
 }
 
 ///|
-fn qbe_emit_bytes_read_core(
-  g : QbeGen,
-  is_view : Bool,
-  obj_val : String,
-  method_name : String,
-  il : String,
-) -> Option[QbeVal] {
-  let rty = match bytes_read_ret_ty(method_name) {
-    Some(t) => t
-    None => return None
-  }
-  let width = if method_name == "read_i8" || method_name == "read_u8" {
+/// Byte width (1, 2, 4 or 8) read by a `Bytes` / `BytesView` `read_*` method.
+fn bytes_read_width(method_name : String) -> Int {
+  if method_name == "read_i8" || method_name == "read_u8" {
     1
   } else if method_name == "read_i16_le" ||
     method_name == "read_u16_le" ||
@@ -8947,19 +8938,27 @@ fn qbe_emit_bytes_read_core(
   } else {
     8
   }
-  let pfx = if is_view { "bvr" } else { "br" }
+}
+
+///|
+/// Byte width of a `Bytes` / `ImmBytes` `read_*` builtin, `0` for any other.
+fn pir_bytes_read_builtin_width(bname : String) -> Int {
+  let m = if starts_with_str(bname, "Pion.Bytes.read_") {
+    slice_str(bname, 11, bname.length())
+  } else if starts_with_str(bname, "Pion.ImmBytes.read_") {
+    slice_str(bname, 14, bname.length())
+  } else {
+    return 0
+  }
+  if is_bytes_read_method(m) { bytes_read_width(m) } else { 0 }
+}
+
+///|
+/// The exact `read_*` bounds check against a byte length `blen` (`l`):
+/// `il >=u blen` for 1 byte, otherwise `blen < width` or `il >u blen - width`,
+/// each calling `$pion_panic_oob(il, blen)`.
+fn qbe_emit_bytes_read_check(g : QbeGen, pfx : String, width : Int, il : String, blen : String) -> Unit {
   if width == 1 {
-    let blen = if is_view {
-      let lp = qbe_tmp(g)
-      let t = qbe_tmp(g)
-      qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-      qbe_emit(g, t + " =l loadl " + lp)
-      t
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit(g, t + " =l loadl " + obj_val)
-      t
-    }
     let oob = qbe_tmp(g)
     let l_oob = qbe_lbl(g, pfx + "1_oob")
     let l_ok = qbe_lbl(g, pfx + "1_ok")
@@ -8970,17 +8969,6 @@ fn qbe_emit_bytes_read_core(
     qbe_emit_term(g, "hlt")
     qbe_emit_lbl(g, l_ok)
   } else {
-    let blen = if is_view {
-      let lp = qbe_tmp(g)
-      let t = qbe_tmp(g)
-      qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-      qbe_emit(g, t + " =l loadl " + lp)
-      t
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit(g, t + " =l loadl " + obj_val)
-      t
-    }
     let ws = width.to_string()
     let too_short = qbe_tmp(g)
     let l_oob = qbe_lbl(g, pfx + ws + "_oob")
@@ -8999,6 +8987,31 @@ fn qbe_emit_bytes_read_core(
     qbe_emit_term(g, "hlt")
     qbe_emit_lbl(g, l_ok)
   }
+}
+
+///|
+fn qbe_emit_bytes_read_core(
+  g : QbeGen,
+  is_view : Bool,
+  obj_val : String,
+  method_name : String,
+  il : String,
+) -> Option[QbeVal] {
+  if bytes_read_ret_ty(method_name) is None {
+    return None
+  }
+  let blen = if is_view {
+    let lp = qbe_tmp(g)
+    let t = qbe_tmp(g)
+    qbe_emit(g, lp + " =l add " + obj_val + ", 16")
+    qbe_emit(g, t + " =l loadl " + lp)
+    t
+  } else {
+    let t = qbe_tmp(g)
+    qbe_emit(g, t + " =l loadl " + obj_val)
+    t
+  }
+  qbe_emit_bytes_read_check(g, if is_view { "bvr" } else { "br" }, bytes_read_width(method_name), il, blen)
   let dp = if is_view {
     let pp = qbe_tmp(g)
     let t = qbe_tmp(g)
@@ -9011,6 +9024,16 @@ fn qbe_emit_bytes_read_core(
     qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
     qbe_emit(g, t + " =l loadl " + dp_p)
     t
+  }
+  qbe_emit_bytes_read_at(g, dp, method_name, il)
+}
+
+///|
+/// Loads a `read_*` value at `dp + il` (already bounds-checked).
+fn qbe_emit_bytes_read_at(g : QbeGen, dp : String, method_name : String, il : String) -> Option[QbeVal] {
+  let rty = match bytes_read_ret_ty(method_name) {
+    Some(t) => t
+    None => return None
   }
   let ep = qbe_tmp(g)
   qbe_emit(g, ep + " =l add " + dp + ", " + il)

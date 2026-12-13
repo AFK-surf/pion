@@ -987,4 +987,264 @@ for run in "dev:$TMP_DIR/umulh_dev" "release:$TMP_DIR/umulh_rel" "wasm32:node $W
   echo "p100 umulh Pion $label -> $OUT ok"
 done
 
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh)"
+# C4: QBE `ctz` / `clz` (defined at 0: 32 / 64) on every target: baseline
+# x86-64 bsf/bsr + cmov (no BMI1 tzcnt / ABM lzcnt), ARMv8.0 rbit/clz, RV64GC
+# SWAR (no Zbb); text + --obj encodings, constant folding, register pressure,
+# and Pion `trailing_zeros` / `leading_zeros` dev / release / Wasm32 parity.
+cat <<'SSA' > "$TMP_DIR/bitscan.ssa"
+export function w $ctz_w(w %a) {
+@start
+  %r =w ctz %a
+  ret %r
+}
+export function w $clz_w(w %a) {
+@start
+  %r =w clz %a
+  ret %r
+}
+export function l $ctz_l(l %a) {
+@start
+  %r =l ctz %a
+  ret %r
+}
+export function l $clz_l(l %a) {
+@start
+  %r =l clz %a
+  ret %r
+}
+export function w $ctz_w_of_l(l %a) {
+@start
+  %r =w ctz %a
+  ret %r
+}
+export function l $fold() {
+@start
+  %a =w ctz 0
+  %b =w clz 0
+  %c =l ctz 0
+  %d =l clz 0
+  %e =l ctz 9223372036854775808
+  %f =w clz 1
+  %g =l clz 1
+  %h =w ctz 2147483648
+  %s0 =l extuw %a
+  %s1 =l extuw %b
+  %s2 =l extuw %f
+  %s3 =l extuw %h
+  %t0 =l mul %s0, 1
+  %t1 =l mul %s1, 256
+  %t2 =l mul %c, 65536
+  %t3 =l mul %d, 16777216
+  %t4 =l mul %e, 4294967296
+  %t5 =l mul %s2, 1099511627776
+  %t6 =l mul %g, 281474976710656
+  %u0 =l add %t0, %t1
+  %u1 =l add %u0, %t2
+  %u2 =l add %u1, %t3
+  %u3 =l add %u2, %t4
+  %u4 =l add %u3, %t5
+  %u5 =l add %u4, %t6
+  %u6 =l xor %u5, %s3
+  ret %u6
+}
+export function l $press(l %a, l %b, l %c, w %d) {
+@start
+  %q =l udiv %a, %c
+  %x0 =l ctz %a
+  %x1 =l clz %b
+  %x2 =w ctz %d
+  %x3 =w clz %d
+  %x4 =l ctz %q
+  %x5 =l clz %q
+  %y2 =l extuw %x2
+  %y3 =l extuw %x3
+  %s0 =l add %x0, %x1
+  %s1 =l mul %s0, 131
+  %s2 =l add %s1, %y2
+  %s3 =l mul %s2, 131
+  %s4 =l add %s3, %y3
+  %s5 =l mul %s4, 131
+  %s6 =l add %s5, %x4
+  %s7 =l mul %s6, 131
+  %s8 =l add %s7, %x5
+  %c0 =w ceql %a, 0
+  jnz %c0, @z, @nz
+@z
+  ret %s8
+@nz
+  %e =l xor %s8, %q
+  ret %e
+}
+SSA
+
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -K -t "$t" -o "$TMP_DIR/bitscan_$t.s" "$TMP_DIR/bitscan.ssa"
+  test -s "$TMP_DIR/bitscan_$t.s"
+done
+"$QBE" -K -t amd64_sysv --obj -o "$TMP_DIR/bitscan_amd64_sysv.o" "$TMP_DIR/bitscan.ssa"
+"$QBE" -K -t arm64_apple --obj -o "$TMP_DIR/bitscan_arm64_apple.o" "$TMP_DIR/bitscan.ssa"
+python3 - "$TMP_DIR" <<'PY'
+import re, struct, sys
+d = sys.argv[1]
+fold = 17767280054116415  # ctz/clz of 0 = 32 / 64, ctz 2^63 = 63, clz 1 = 31 / 63, ctz 2^31 = 31
+for t in ["amd64_sysv", "amd64_win"]:
+    s = open(f"{d}/bitscan_{t}.s").read()
+    for insn in ["bsfl", "bsfq", "bsrl", "bsrq", "cmov"]:
+        assert re.search(r'(?m)^[ \t]*' + insn, s), f"{t} missing {insn}:\n{s}"
+    assert not re.search(r'tzcnt|lzcnt|popcnt', s), f"{t} uses a non-baseline instruction:\n{s}"
+    assert str(fold) in s, f"{t} did not fold:\n{s}"
+for t in ["arm64", "arm64_apple", "arm64_win"]:
+    s = open(f"{d}/bitscan_{t}.s").read()
+    assert re.search(r'(?m)^[ \t]*rbit[ \t]', s) and re.search(r'(?m)^[ \t]*clz[ \t]', s), f"{t} missing rbit/clz:\n{s}"
+s = open(f"{d}/bitscan_rv64.s").read()
+assert not re.search(r'(?m)^[ \t]*(ctz|clz|cpop)w?[ \t]', s), f"rv64 must not need Zbb:\n{s}"
+assert "srl" in s and "mul" in s, f"rv64 missing the SWAR lowering:\n{s}"
+# amd64 ELF: bsf (0F BC) / bsr (0F BD) and a cmove / cmovne (0F 44 / 0F 45) follow.
+obj = open(f"{d}/bitscan_amd64_sysv.o", "rb").read()
+assert obj.count(b"\x0f\xbc") >= 4 and obj.count(b"\x0f\xbd") >= 4, "amd64 ELF missing bsf/bsr"
+assert obj.count(b"\x0f\x44") + obj.count(b"\x0f\x45") >= 8, "amd64 ELF missing cmov"
+# arm64 Mach-O: RBIT (0x5ac00000) and CLZ (0x5ac01000), either width.
+obj = open(f"{d}/bitscan_arm64_apple.o", "rb").read()
+words = struct.unpack(f"<{len(obj)//4}I", obj[: (len(obj)//4)*4])
+rbit = [w for w in words if (w & 0x7ffffc00) == 0x5ac00000]
+clz = [w for w in words if (w & 0x7ffffc00) == 0x5ac01000]
+assert len(rbit) >= 4 and len(clz) >= 8, f"arm64 Mach-O RBIT={len(rbit)} CLZ={len(clz)}"
+print(f"p100 ctz/clz cross-target asm + amd64 ELF + arm64 Mach-O ({len(rbit)} RBIT, {len(clz)} CLZ) ok")
+PY
+
+python3 - "$TMP_DIR/bitscan_drv.c" <<'PY'
+import sys
+M = (1 << 64) - 1
+def ctz(v, n):
+    v &= (1 << n) - 1
+    return n if v == 0 else (v & -v).bit_length() - 1
+def clz(v, n):
+    v &= (1 << n) - 1
+    return n - v.bit_length()
+edges = [0, 1, 2, 3, 0x80, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x100000000, 0x100000001,
+         0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF00000000,
+         0xF0F0F0F0F0F0F0F0]
+s = 0x9E3779B97F4A7C15
+def nxt():
+    global s
+    s = (s + 0x9E3779B97F4A7C15) & M
+    z = s
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M
+    return z ^ (z >> 31)
+vals = edges + [nxt() >> (k % 64) for k in range(256)]
+fold = ctz(0, 32) | clz(0, 32) << 8 | ctz(0, 64) << 16 | clz(0, 64) << 24 | ctz(1 << 63, 64) << 32 | clz(1, 32) << 40 | clz(1, 64) << 48
+fold ^= ctz(1 << 31, 32)
+def press(a, b, c, d):
+    q = a // c
+    r = ((((((ctz(a, 64) + clz(b, 64)) * 131 + ctz(d, 32)) * 131 + clz(d, 32)) * 131 + ctz(q, 64)) * 131) + clz(q, 64)) & M
+    return r if a == 0 else r ^ q
+with open(sys.argv[1], "w") as o:
+    o.write("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
+    o.write("extern uint32_t ctz_w(uint32_t), clz_w(uint32_t), ctz_w_of_l(uint64_t);\n")
+    o.write("extern uint64_t ctz_l(uint64_t), clz_l(uint64_t), fold(void), press(uint64_t, uint64_t, uint64_t, uint32_t);\n")
+    o.write("static void chk(const char *t, int i, uint64_t g, uint64_t w) {\n")
+    o.write("  if (g != w) { fprintf(stderr, \"FAIL %s %d: got %llu want %llu\\n\", t, i, (unsigned long long)g, (unsigned long long)w); exit(1); }\n}\n")
+    o.write("int main(void) {\n")
+    o.write(f"  chk(\"fold\", 0, fold(), {fold}ULL);\n")
+    for i, v in enumerate(vals):
+        w = v & 0xFFFFFFFF
+        o.write(f"  chk(\"ctz_w\", {i}, ctz_w({w}U), {ctz(v, 32)}); chk(\"clz_w\", {i}, clz_w({w}U), {clz(v, 32)});\n")
+        o.write(f"  chk(\"ctz_l\", {i}, ctz_l({v}ULL), {ctz(v, 64)}); chk(\"clz_l\", {i}, clz_l({v}ULL), {clz(v, 64)}); chk(\"ctz_wl\", {i}, ctz_w_of_l({v}ULL), {ctz(v, 32)});\n")
+    for i in range(48):
+        a, b, c, d = nxt() >> (i % 60), nxt(), nxt() | 1, nxt() & 0xFFFFFFFF
+        if i == 0: a = 0
+        if i == 1: d = 0
+        o.write(f"  chk(\"press\", {i}, press({a}ULL, {b}ULL, {c}ULL, {d}U), {press(a, b, c, d)}ULL);\n")
+    o.write("  return 0;\n}\n")
+PY
+"$QBE" -K -o "$TMP_DIR/bitscan_host.s" "$TMP_DIR/bitscan.ssa"
+cc "$TMP_DIR/bitscan_host.s" "$TMP_DIR/bitscan_drv.c" -o "$TMP_DIR/bitscan_host_asm"
+"$TMP_DIR/bitscan_host_asm"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64|Linux:x86_64|Linux:amd64)
+    "$QBE" -K --obj -o "$TMP_DIR/bitscan_host.o" "$TMP_DIR/bitscan.ssa"
+    cc "$TMP_DIR/bitscan_host.o" "$TMP_DIR/bitscan_drv.c" -o "$TMP_DIR/bitscan_host_obj"
+    "$TMP_DIR/bitscan_host_obj"
+    ;;
+esac
+if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1; then
+  riscv64-linux-gnu-gcc -static "$TMP_DIR/bitscan_rv64.s" "$TMP_DIR/bitscan_drv.c" -o "$TMP_DIR/bitscan_rv64"
+  qemu-riscv64 "$TMP_DIR/bitscan_rv64"
+  echo "p100 ctz/clz rv64 QEMU execution ok"
+fi
+echo "p100 ctz/clz host asm + --obj: 271 values x 5 forms, 48 pressure cases, folding ok"
+
+cat <<'PION' > "$TMP_DIR/bitscan_e2e.pion"
+fn next_u64(s : UInt64) -> UInt64 {
+  let mut z = s + 0x9E3779B97F4A7C15UL
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL
+  z ^ (z >> 31)
+}
+
+fn main(world : World) -> Unit {
+  let edges : Array[UInt64] = [
+    0UL, 1UL, 2UL, 0x80UL, 0x7FFFFFFFUL, 0x80000000UL, 0xFFFFFFFFUL, 0x100000000UL,
+    0x7FFFFFFFFFFFFFFFUL, 0x8000000000000000UL, 0xFFFFFFFFFFFFFFFFUL, 0xFFFFFFFF00000000UL,
+  ]
+  let mut acc = 0
+  let mut s : UInt64 = 0x9E3779B97F4A7C15UL
+  let mut k = 0
+  while k < 268 {
+    let v = if k < edges.length() {
+      edges[k]
+    } else {
+      s = s + 0x9E3779B97F4A7C15UL
+      next_u64(s) >> (k % 64)
+    }
+    let w = v.reinterpret_as_int64().to_int()
+    let u = w.reinterpret_as_uint()
+    acc = acc * 31 + v.trailing_zeros() + v.leading_zeros() * 3 + w.trailing_zeros() * 5 + w.leading_zeros() * 7 +
+      u.trailing_zeros() * 11 + u.leading_zeros() * 13 + v.reinterpret_as_int64().trailing_zeros() * 17
+    k = k + 1
+  }
+  io_println(world, acc.to_string())
+}
+PION
+WANT_BITSCAN=$(python3 - <<'PY'
+M = (1 << 64) - 1
+def ctz(v, n):
+    v &= (1 << n) - 1
+    return n if v == 0 else (v & -v).bit_length() - 1
+def clz(v, n):
+    v &= (1 << n) - 1
+    return n - v.bit_length()
+def nxt(s):
+    z = (s + 0x9E3779B97F4A7C15) & M
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M
+    return z ^ (z >> 31)
+edges = [0, 1, 2, 0x80, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x100000000, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF00000000]
+acc = 0
+s = 0x9E3779B97F4A7C15
+for k in range(268):
+    if k < len(edges):
+        v = edges[k]
+    else:
+        s = (s + 0x9E3779B97F4A7C15) & M
+        v = nxt(s) >> (k % 64)
+    t = ctz(v, 64) + clz(v, 64) * 3 + ctz(v, 32) * 5 + clz(v, 32) * 7 + ctz(v, 32) * 11 + clz(v, 32) * 13 + ctz(v, 64) * 17
+    acc = (acc * 31 + t) & 0xFFFFFFFF
+acc = acc - (1 << 32) if acc >> 31 else acc
+print(acc)
+PY
+)
+"$PIONC" build -o "$TMP_DIR/bitscan_dev" "$TMP_DIR/bitscan_e2e.pion"
+"$PIONC" build --release -o "$TMP_DIR/bitscan_rel" "$TMP_DIR/bitscan_e2e.pion"
+"$PIONC" build --target wasm32 -o "$TMP_DIR/bitscan.wasm" "$TMP_DIR/bitscan_e2e.pion"
+for run in "dev:$TMP_DIR/bitscan_dev" "release:$TMP_DIR/bitscan_rel" "wasm32:node $WASM_RT $TMP_DIR/bitscan.wasm"; do
+  label=${run%%:*}
+  OUT=$(${run#*:})
+  if [ "$OUT" != "$WANT_BITSCAN" ]; then
+    echo "FAIL: p100 ctz/clz Pion $label printed '$OUT', want '$WANT_BITSCAN'" >&2
+    exit 1
+  fi
+  echo "p100 ctz/clz Pion $label -> $OUT ok"
+done
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz)"

@@ -2605,7 +2605,7 @@ fn pir_loop_scan_block(
         match callee {
           CItem(_, _, _) | CClosure(_) => opaque_flag[0] = true
           CBuiltin(bname) => {
-            let is_hdr_use = pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname)
+            let is_hdr_use = pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname) || (args.length() == 2 && pir_bytes_read_builtin_width(bname) > 0)
             let is_arr_resize = (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) || bname == "Pion.Bytes.take_imm"
             if is_hdr_use && args.length() > 0 {
               match args[0] {
@@ -2777,6 +2777,7 @@ struct PirBceGuard {
   arr : String
   scale : Int64
   offset : Int64
+  width : Int64
   key : String
 }
 
@@ -2822,8 +2823,9 @@ fn pir_resolve_lin_idx(
 }
 
 ///|
-fn pir_bce_guard_key(arr : String, iv : String, scale : Int64, offset : Int64) -> String {
-  arr + ":" + iv + ":" + scale.to_string() + ":" + offset.to_string()
+fn pir_bce_guard_key(arr : String, iv : String, scale : Int64, offset : Int64, width : Int64) -> String {
+  let k = arr + ":" + iv + ":" + scale.to_string() + ":" + offset.to_string()
+  if width <= 1L { k } else { k + ":w" + width.to_string() }
 }
 
 ///|
@@ -2864,18 +2866,20 @@ fn pir_collect_bce_guards_block(
             None => ()
           }
         }
-      LSCall(_, _, CBuiltin(bname), args, _, _, _) =>
-        if pir_is_bce_index_builtin(bname) && args.length() >= 2 {
+      LSCall(_, _, CBuiltin(bname), args, _, _, _) => {
+        let rd_w = if args.length() == 2 { pir_bytes_read_builtin_width(bname) } else { 0 }
+        if (rd_w > 0 || pir_is_bce_index_builtin(bname)) && args.length() >= 2 {
+          let width = if rd_w > 0 { rd_w.to_int64() } else { 1L }
           match (args[0], args[1]) {
             (AVal(ae), AVal(idx_e)) => {
               let aname = pir_container_key(ae)
               if aname.length() > 0 && hoisted_arr_hdrs.contains(aname) {
                 match pir_resolve_lin_idx(idx_e, lin_env) {
                   Some((riv, sc, off)) if riv == iv => {
-                    let k = pir_bce_guard_key(aname, iv, sc, off)
+                    let k = pir_bce_guard_key(aname, iv, sc, off, width)
                     if !seen.contains(k) {
                       seen.set(k, true)
-                      guards.push(PirBceGuard::{ arr: aname, scale: sc, offset: off, key: k })
+                      guards.push(PirBceGuard::{ arr: aname, scale: sc, offset: off, width: width, key: k })
                     }
                   }
                   _ => ()
@@ -2885,6 +2889,7 @@ fn pir_collect_bce_guards_block(
             _ => ()
           }
         }
+      }
       LSIf(_, tb, eb, _, _) => {
         pir_collect_bce_guards_block(tb, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)
         pir_collect_bce_guards_block(eb, iv, hoisted_arr_hdrs, mut_vars, lin_env, guards, seen)

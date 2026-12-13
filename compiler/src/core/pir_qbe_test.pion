@@ -5908,3 +5908,184 @@ test "j4_pir_while_and_field_bce" {
   while vbi < vb.items.length() { vbsum = vbsum + vb.items[vbi]; vbi = vbi + 1 }
   assert_eq(vbsum, 21)
 }
+
+///|
+fn bytes_wide_read_bce_w8(b : Bytes) -> UInt64 {
+  let len = b.length()
+  let mut acc = 0UL
+  let mut i = 0
+  while i + 8 <= len {
+    acc = acc.rotate_left(5) ^ b.read_u64_le(i)
+    i = i + 8
+  }
+  acc
+}
+
+///|
+fn bytes_wide_read_bce_w4_minus(b : ImmBytes) -> UInt {
+  let len = b.length()
+  let mut acc = 0U
+  let mut i = 1
+  while i <= len - 4 {
+    acc = acc * 31U + b.read_u32_be(i)
+    i = i + 3
+  }
+  acc
+}
+
+///|
+fn bytes_wide_read_bce_w8_limit(b : Bytes) -> Int64 {
+  let limit = b.length() - 7
+  let mut acc = 0L
+  let mut i = 0
+  while i < limit {
+    acc = acc * 7L + b.read_i64_be(i)
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn bytes_wide_read_bce_ref_u64_le(b : Bytes, at : Int) -> UInt64 {
+  let mut v = 0UL
+  let mut k = 7
+  while k >= 0 {
+    v = (v << 8) | b[at + k].to_int().to_int64().reinterpret_as_uint64()
+    k = k - 1
+  }
+  v
+}
+
+///|
+fn bytes_wide_read_bce_ref_u32_be(b : Bytes, at : Int) -> UInt {
+  let mut v = 0U
+  let mut k = 0
+  while k < 4 {
+    v = (v << 8) | b[at + k].to_int().reinterpret_as_uint()
+    k = k + 1
+  }
+  v
+}
+
+///|
+fn bytes_wide_read_bce_ref_u64_be(b : Bytes, at : Int) -> UInt64 {
+  let mut v = 0UL
+  let mut k = 0
+  while k < 8 {
+    v = (v << 8) | b[at + k].to_int().to_int64().reinterpret_as_uint64()
+    k = k + 1
+  }
+  v
+}
+
+///|
+test "bytes_wide_read_bce_and_bit_scan" {
+  let src =
+    #|pub fn w8(b : Bytes) -> UInt64 {
+    #|  let len = b.length()
+    #|  let mut acc = 0UL
+    #|  let mut i = 0
+    #|  while i + 8 <= len {
+    #|    acc = acc ^ b.read_u64_le(i)
+    #|    i = i + 8
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn w4_minus(b : ImmBytes) -> UInt {
+    #|  let len = b.length()
+    #|  let mut acc = 0U
+    #|  let mut i = 0
+    #|  while i <= len - 4 {
+    #|    acc = acc + b.read_u32_be(i)
+    #|    i = i + 4
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn w8_limit(b : Bytes) -> Int64 {
+    #|  let limit = b.length() - 7
+    #|  let mut acc = 0L
+    #|  let mut i = 0
+    #|  while i < limit {
+    #|    acc = acc + b.read_i64_be(i)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn bits(x : UInt64, y : Int) -> Int {
+    #|  x.trailing_zeros() + x.leading_zeros() + y.trailing_zeros() + y.leading_zeros()
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("bytes_wide_read_bce", ["bytes_wide_read_bce.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let i = pir_test_find_from(ssa, hdr, 0)
+    if i < 0 { return "" }
+    let j = pir_test_find_from(ssa, "\n}\n", i)
+    if j < 0 { ssa.slice(i, ssa.length()) } else { ssa.slice(i, j + 2) }
+  }
+  // The versioned fast loop (`@wh_fast` .. `@wh_slow`) reads through the
+  // hoisted data pointer with no bounds check; the slow loop keeps the exact one.
+  let fast_of = fn(f : String) -> String {
+    let i = pir_test_find_from(f, "\n@wh_fast_", 0)
+    let j = pir_test_find_from(f, "\n@wh_slow_", 0)
+    if i < 0 || j < i { "" } else { f.slice(i, j) }
+  }
+  for name in ["fn_w8(", "fn_w4_minus(", "fn_w8_limit("] {
+    let f = extract_fn(res_nat.ssa, name)
+    assert_true(f.contains("@wh_vchk_") && f.contains("@wh_slow_") && f.contains("pion_panic_oob"), name + " must version its loop:\n" + f)
+    let fast = fast_of(f)
+    assert_true(fast.length() > 20 && !fast.contains("_oob") && !fast.contains("pion_panic_oob"), name + " fast loop must have 0 bounds checks:\n" + f)
+  }
+  let fb = extract_fn(res_nat.ssa, "fn_bits(")
+  assert_true(fb.contains("=l ctz ") && fb.contains("=l clz ") && fb.contains("=w ctz ") && fb.contains("=w clz "), "bits must use QBE ctz / clz:\n" + fb)
+  assert_true(!fb.contains("6148914691236517205") && !fb.contains("1431655765"), "bits must not expand SWAR popcount:\n" + fb)
+  assert_true(!extract_fn(res_wasm.ssa, "fn_w8(").contains("@wh_fast_"), "wasm32 keeps the checked loop")
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([res_wasm.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "wasm32 bytes_wide_read_bce compiles")
+    Err(e) => assert_true(false, "wasm32 bytes_wide_read_bce failed: " + e)
+  }
+
+  // Runtime: the BCE loops equal byte-by-byte reads (lengths around 8).
+  let mut n = 0
+  while n < 27 {
+    let b = Bytes::new(n)
+    let mut i = 0
+    while i < n {
+      b[i] = ((i * 37 + n * 11 + 200) & 255).to_byte()
+      i = i + 1
+    }
+    let mut want8 = 0UL
+    let mut j = 0
+    while j + 8 <= n {
+      want8 = want8.rotate_left(5) ^ bytes_wide_read_bce_ref_u64_le(b, j)
+      j = j + 8
+    }
+    assert_eq(bytes_wide_read_bce_w8(b), want8)
+    let mut want4 = 0U
+    j = 1
+    while j <= n - 4 {
+      want4 = want4 * 31U + bytes_wide_read_bce_ref_u32_be(b, j)
+      j = j + 3
+    }
+    assert_eq(bytes_wide_read_bce_w4_minus(b.to_imm()), want4)
+    let mut want_l = 0L
+    j = 0
+    while j < n - 7 {
+      want_l = want_l * 7L + bytes_wide_read_bce_ref_u64_be(b, j).reinterpret_as_int64()
+      j = j + 1
+    }
+    assert_eq(bytes_wide_read_bce_w8_limit(b), want_l)
+    n = n + 1
+  }
+  assert_eq((0UL).trailing_zeros() + (0UL).leading_zeros(), 128)
+  assert_eq((0).trailing_zeros() + (0).leading_zeros(), 64)
+  assert_eq((0x8000000000000000UL).trailing_zeros(), 63)
+  assert_eq((1UL).leading_zeros(), 63)
+  assert_eq((-2147483648).trailing_zeros(), 31)
+  assert_eq((1).leading_zeros(), 31)
+}

@@ -128,6 +128,8 @@ static struct {
 	{ Oxidiv,   Ki, "idiv%k %0" },
 	{ Oximul,   Ki, "imul%k %0" },
 	{ Oxmul,    Ki, "mul%k %0" },
+	{ Oxbsf,    Ki, "bsf%k %0, %=" },
+	{ Oxbsr,    Ki, "bsr%k %0, %=" },
 	{ Oxcmp,    Ks, "ucomiss %S0, %S1" },
 	{ Oxcmp,    Kd, "ucomisd %D0, %D1" },
 	{ Oxcmp,    Ki, "cmp%k %0, %1" },
