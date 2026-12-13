@@ -277,7 +277,6 @@ fn pir_emit_lfn_into_buffers(
   is_void_ret : Bool,
   ret_ty : Ty,
   ret_abi_ty : Ty,
-  body_flags : Array[Bool],
   preserve_mono : Bool,
   c_abi_ext : Bool,
   ext_init_sym : String,
@@ -323,6 +322,8 @@ fn pir_emit_lfn_into_buffers(
     }
     pi = pi + 1
   }
+  let body_flags : Array[Bool] = [false, false, false]
+  pir_scan_body_flags(lfn.body, body_flags)
   let mut did_inline_any = false
   let inlined_body = if body_flags[0] && self_key.length() > 0 {
     let inl_ctx = pir_new_inline_ctx_for_fn(g, lg, lfn, self_key)
@@ -358,14 +359,22 @@ fn pir_emit_lfn_into_buffers(
   } else {
     inlined_body
   }
-  let borrowed_mut_vars : Map[String, Bool] = Map([])
-  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_param_names.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(rot_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
-    match pir_opt_tco_block(g, lfn, self_key, rot_body, mut_vars, borrowed_mut_vars) {
-      Some(tb) => tb
-      None => rot_body
-    }
+  let tup_body = if !is_verify && (did_inline_any || body_flags[2]) {
+    let def_counts : Map[String, Int] = Map([])
+    for p in lfn.params { pir_bump_def_count(def_counts, Map([]), p.name) }
+    pir_count_defs_block(rot_body, def_counts, Map([]), false)
+    pir_fold_tuple_block(g, rot_body, mut_vars, def_counts, Map([]), Map([]))
   } else {
     rot_body
+  }
+  let borrowed_mut_vars : Map[String, Bool] = Map([])
+  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_param_names.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
+    match pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, borrowed_mut_vars) {
+      Some(tb) => tb
+      None => tup_body
+    }
+  } else {
+    tup_body
   }
   let outer_param_names : Array[String] = []
   let mut opi = 0
@@ -545,12 +554,10 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
     Some(f) => f
     None => panic("ICE: PIR lower failed in " + sym + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let is_sret = qbe_fn_uses_sret_ret(g, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, self_key, sym, fd.span, fd.is_verify, is_sret, false,
-    finfo.ret_ty, finfo.ret_ty, body_flags, is_poly, false, "", "", [], "", 0,
+    finfo.ret_ty, finfo.ret_ty, is_poly, false, "", "", [], "", 0,
   )
   if is_poly { g.cur_tparams = []; g.live_tparams = [] }
   qbe_record_sym(
@@ -588,11 +595,9 @@ fn pir_try_emit_impl_method(
     Some(f) => f
     None => panic("ICE: PIR lower failed in impl " + sym + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, self_key, sym, md.span, md.is_verify, false, false,
-    finfo.ret_ty, finfo.ret_ty, body_flags, false, false, "", "", [], "", 0,
+    finfo.ret_ty, finfo.ret_ty, false, false, "", "", [], "", 0,
   )
   qbe_record_sym(g, sym, c_target + "::" + md.name, "impl", md.span.file, md.span.line)
   pir_write_qbe_fn(
@@ -631,8 +636,6 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
     Some(f) => f
     None => panic("ICE: PIR lower failed in mono " + req.sym + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let saved_mono_pkg = g.mono_pkg
   let saved_canon_sym = g.canon_mono_sym
   let saved_canon_reps = g.canon_mono_rep_tys
@@ -645,7 +648,7 @@ fn pir_try_emit_mono_fn(g : QbeGen, req : QbeMonoReq, out : StringBuilder) -> Bo
   g.canon_mono_rep_tys = req.canon_rep_tys
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, req.sym, req.sym, fd.span, fd.is_verify, false, false,
-    concrete_ret, concrete_ret, body_flags, true, false, "", "", [], "", 0,
+    concrete_ret, concrete_ret, true, false, "", "", [], "", 0,
   )
   g.canon_mono_sym = saved_canon_sym
   g.canon_mono_rep_tys = saved_canon_reps
@@ -685,8 +688,6 @@ fn pir_try_emit_extern_fn_decl(
     Some(f) => f
     None => panic("ICE: PIR lower failed in extern " + ed.c_symbol + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let needs_init = qbe_lblock_needs_init_consts(g, lfn.body)
   let eff_init_sym = if needs_init { ext_init_sym } else { "" }
   let eff_init_guard = if needs_init { ext_init_guard } else { "" }
@@ -698,7 +699,7 @@ fn pir_try_emit_extern_fn_decl(
   let sym = "$" + ed.c_symbol
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, "", sym, ed.span, false, false, is_unit,
-    einfo.ret_ty, ret_abi_ty, body_flags, false, true,
+    einfo.ret_ty, ret_abi_ty, false, true,
     eff_init_sym, eff_init_guard, eff_init_units, eff_init_unit_guard, 0,
   )
   qbe_record_sym(g, sym, ed.name, "extern", ed.span.file, ed.span.line)
@@ -771,11 +772,9 @@ fn pir_try_emit_test_fn(g : QbeGen, td : TestDecl, ti : Int, world_sig : Bool, o
     Some(f) => f
     None => panic("ICE: PIR lower failed in test " + td.name + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, "", "$pion_test_fn:" + td.name, td.span, false, false, true,
-    TUnit, TUnit, body_flags, false, false, "", "", [], "", 0,
+    TUnit, TUnit, false, false, "", "", [], "", 0,
   )
   pir_write_qbe_fn(g, out, false, "", "$pion_test_fn_" + ti.to_string(), if world_sig { "l %p0" } else { "" }, rc_zeros)
   let _ = QBE_PIR_HITS.fetch_add(1)
@@ -801,11 +800,9 @@ fn pir_try_emit_bench_fn(g : QbeGen, td : TestDecl, bsym : String, prof_enabled 
     Some(f) => f
     None => panic("ICE: PIR lower failed in bench " + td.name + ": " + pir_lower_diag_msg(lg))
   }
-  let body_flags : Array[Bool] = [false, false]
-  pir_scan_body_flags(lfn.body, body_flags)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, "", bsym, td.span, false, false, false,
-    TInt, TInt, body_flags, false, false, "", "", [], "", if prof_enabled { 2 } else { 1 },
+    TInt, TInt, false, false, "", "", [], "", if prof_enabled { 2 } else { 1 },
   )
   pir_write_qbe_fn(g, out, false, "w", bsym, if wn != "" { "l %iters, w %prof_win, l %p2" } else { "l %iters, w %prof_win" }, rc_zeros)
   let _ = QBE_PIR_HITS.fetch_add(1)
