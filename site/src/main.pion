@@ -36,6 +36,12 @@ pub fn render_headers() -> String {
   s = s + "  X-Content-Type-Options: nosniff\n"
   s = s + "  Referrer-Policy: strict-origin-when-cross-origin\n"
   s = s + "\n"
+  s = s + "/*.css\n"
+  s = s + "  Cache-Control: public, max-age=31536000, immutable\n"
+  s = s + "\n"
+  s = s + "/*.mjs\n"
+  s = s + "  Cache-Control: public, max-age=31536000, immutable\n"
+  s = s + "\n"
   s = s + "/*.wasm\n"
   s = s + "  Content-Type: application/wasm\n"
   s = s + "  Cache-Control: public, max-age=3600, must-revalidate\n"
@@ -121,11 +127,24 @@ pub struct PageInputs {
   pub ci_loop : String
 }
 
+pub fn render_wasm_preload(has_wasm : Bool, rt_version : String) -> String {
+  if !has_wasm {
+    return ""
+  }
+  "<link rel=\"modulepreload\" href=\"./assets/pion_wasm_rt_web.mjs?v="
+  + rt_version
+  + "\">\n  <link rel=\"preload\" as=\"fetch\" crossorigin href=\"./assets/brand_rt.wasm?v="
+  + rt_version
+  + "\">"
+}
+
 // Fills the data-driven parts of the template. Returns the page and the showcase images it uses.
 pub fn render_page(
   template : String,
   invar_url : String,
   has_wasm : Bool,
+  rt_version : String,
+  assets_ver : String,
   inputs : PageInputs,
 ) -> Result[(String, Array[String]), String] {
   let (show_text, tpl0) = take_showcase_block(template)?
@@ -211,6 +230,8 @@ pub fn render_page(
   .replace("__SHOWCASE__", render_showcase(items))
   .replace("__TAGLINE_EN__", hero_tagline().0)
   .replace("__TAGLINE_ZH__", hero_tagline().1)
+  .replace("__WASM_PRELOAD__", render_wasm_preload(has_wasm, rt_version))
+  .replace("__ASSETS_VER__", assets_ver)
   let html = render_index_html(filled, invar_url, has_wasm)?
   Ok((html, showcase_assets(items)))
 }
@@ -357,12 +378,9 @@ pub fn parse_site_args(args : Array[String]) -> (String, String, String, String,
   (out_dir, wasm_path, resolved_web_rt, invar_url, src_dir, shell_only, "")
 }
 
-// Version of the bundled Wasm runtime pair: FNV-1a (32-bit) over brand_rt.wasm followed by
-// pion_wasm_rt_web.mjs, as 8 hex digits. site.mjs asks for `brand_rt.wasm?v=<version>` and the
-// runtime module inherits the query, so a deploy can never pair a cached old half with a new one.
-pub fn brand_rt_version(wasm : Bytes, web_rt : Bytes) -> String {
+fn fnv1a_32_hex(parts : Array[Bytes]) -> String {
   let mut h : Int64 = 2166136261L
-  for part in [wasm, web_rt] {
+  for part in parts {
     let mut i = 0
     while i < part.length() {
       h = ((h ^ part[i].to_int().to_int64()) * 16777619L) & 4294967295L
@@ -379,12 +397,28 @@ pub fn brand_rt_version(wasm : Bytes, web_rt : Bytes) -> String {
   pad + hex
 }
 
-// site.mjs with its runtime version placeholder filled in ("0" when no runtime is bundled).
-pub fn render_site_mjs(src : String, version : String) -> Result[String, String] {
+// Version of the bundled Wasm runtime pair: FNV-1a (32-bit) over brand_rt.wasm followed by
+// pion_wasm_rt_web.mjs, as 8 hex digits. site.mjs asks for `brand_rt.wasm?v=<version>` and the
+// runtime module inherits the query, so a deploy can never pair a cached old half with a new one.
+pub fn brand_rt_version(wasm : Bytes, web_rt : Bytes) -> String {
+  fnv1a_32_hex([wasm, web_rt])
+}
+
+// Content hash for the versioned CSS/MJS bundle (styles.css, site.mjs, sculpture-hero.mjs,
+// at-work-scene.mjs) plus rt_version (which site.mjs embeds) so /*.css and /*.mjs can safely be cached immutable.
+pub fn assets_version(styles : Bytes, site_mjs : Bytes, hero_mjs : Bytes, aw_mjs : Bytes, rt_version : String) -> String {
+  fnv1a_32_hex([styles, site_mjs, hero_mjs, aw_mjs, rt_version.to_bytes()])
+}
+
+// site.mjs with its runtime and asset version placeholders filled in ("0" when no runtime is bundled).
+pub fn render_site_mjs(src : String, version : String, assets_ver : String) -> Result[String, String] {
   if !src.contains("__BRAND_RT_VERSION__") {
     return Err("site.mjs has no __BRAND_RT_VERSION__ placeholder")
   }
-  Ok(src.replace("__BRAND_RT_VERSION__", version))
+  if !src.contains("__ASSETS_VER__") {
+    return Err("site.mjs has no __ASSETS_VER__ placeholder")
+  }
+  Ok(src.replace("__BRAND_RT_VERSION__", version).replace("__ASSETS_VER__", assets_ver))
 }
 
 pub fn site_web_files() -> Array[String] {
@@ -477,7 +511,32 @@ pub fn build_site(
     classic: read_input(world, src_dir + "/../benchmarks/results/classic.linux-x86_64.json")?,
     ci_loop: read_input(world, src_dir + "/../benchmarks/results/ci-loop.linux-x86_64.json")?,
   }
-  let (html, show_assets) = render_page(template, invar_url, !shell_only, inputs)?
+  let rt_version = if shell_only {
+    "0"
+  } else {
+    match (fs_read_bytes(world, wasm_path), fs_read_bytes(world, web_rt_path)) {
+      (Ok(w), Ok(r)) => brand_rt_version(w, r)
+      _ => return Err("read failed " + wasm_path + " or " + web_rt_path)
+    }
+  }
+  let styles_bytes = match fs_read_bytes(world, src_dir + "/web/styles.css") {
+    Ok(b) => b
+    Err(e) => return Err("read failed " + src_dir + "/web/styles.css: " + e)
+  }
+  let site_mjs_bytes = match fs_read_bytes(world, src_dir + "/web/site.mjs") {
+    Ok(b) => b
+    Err(e) => return Err("read failed " + src_dir + "/web/site.mjs: " + e)
+  }
+  let hero_mjs_bytes = match fs_read_bytes(world, src_dir + "/web/sculpture-hero.mjs") {
+    Ok(b) => b
+    Err(e) => return Err("read failed " + src_dir + "/web/sculpture-hero.mjs: " + e)
+  }
+  let aw_mjs_bytes = match fs_read_bytes(world, src_dir + "/web/at-work-scene.mjs") {
+    Ok(b) => b
+    Err(e) => return Err("read failed " + src_dir + "/web/at-work-scene.mjs: " + e)
+  }
+  let assets_ver = assets_version(styles_bytes, site_mjs_bytes, hero_mjs_bytes, aw_mjs_bytes, rt_version)
+  let (html, show_assets) = render_page(template, invar_url, !shell_only, rt_version, assets_ver, inputs)?
 
   let mut ok = true
   if !write_text(world, out_dir + "/index.html", html) {
@@ -493,20 +552,12 @@ pub fn build_site(
     ok = false
   }
 
-  let rt_version = if shell_only {
-    "0"
-  } else {
-    match (fs_read_bytes(world, wasm_path), fs_read_bytes(world, web_rt_path)) {
-      (Ok(w), Ok(r)) => brand_rt_version(w, r)
-      _ => return Err("read failed " + wasm_path + " or " + web_rt_path)
-    }
-  }
   let mjs_path = src_dir + "/web/site.mjs"
   let site_mjs = match fs_read(world, mjs_path) {
     Ok(s) => s
     Err(e) => return Err("read failed " + mjs_path + ": " + e)
   }
-  if !write_text(world, out_dir + "/site.mjs", render_site_mjs(site_mjs, rt_version)?) {
+  if !write_text(world, out_dir + "/site.mjs", render_site_mjs(site_mjs, rt_version, assets_ver)?) {
     ok = false
   }
   for f in site_web_files() {

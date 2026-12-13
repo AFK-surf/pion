@@ -1,5 +1,5 @@
 // Pion Official Website — Pure Velvet Matte Obsidian Mobius Ring
-// + 2.5D Depth-Integrated Basalt Valley Fusion (ringDepth = 0.20)
+// + 2.5D Depth-Integrated Basalt Valley Fusion (ringDepth = 0.26, coverUV-locked grounding)
 // + Schwarzschild/Kerr Gravitational Lensing & Expanding Deep Void Transition
 //   - Pure 100% Homogeneous Deep Velvet Matte Obsidian (Oren-Nayar 0.84, ZERO clearcoat, ZERO glossy specular)
 //   - Split-pass + tight AABB scissor + zero-ghosting TAAU + terrain-adaptive RCAS
@@ -193,6 +193,8 @@ uniform float u_slitMix;
 uniform float u_dotScale;
 uniform float u_time;
 uniform float u_voidOpen;
+uniform float u_groundY;
+uniform float u_isNarrow;
 ${SHARED_MATH}
 
 float deflectAngle(float b) {
@@ -274,23 +276,34 @@ void main() {
 
   float worldVis = u_dayMix * (1.0 - voidMask);
 
-  const float ringDepth = 0.20;
+  const float ringDepth = 0.26;
   vec2 baseTexUV = coverUV(scrUVBase, viewAspect, u_heroBgAspect);
-  float dRaw = (u_heroBgReady > 0.5) ? texture(u_bgDepthTex, baseTexUV).r : 0.0;
-  vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * worldVis;
+  float dSmoothBg = 0.0;
+  if (u_heroBgReady > 0.5) {
+    vec2 dEps = vec2(1.25 / 1344.0, 1.25 / 756.0);
+    float dC0 = texture(u_bgDepthTex, baseTexUV).r;
+    float dL0 = texture(u_bgDepthTex, clamp(baseTexUV - vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+    float dR0 = texture(u_bgDepthTex, clamp(baseTexUV + vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+    float dU0 = texture(u_bgDepthTex, clamp(baseTexUV - vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+    float dD0 = texture(u_bgDepthTex, clamp(baseTexUV + vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+    dSmoothBg = (dC0 * 2.0 + dL0 + dR0 + dU0 + dD0) / 6.0;
+  }
+  vec2 dlBg = u_light - vec2(0.08, -0.05);
+  vec2 parOff = vec2(-dlBg.x * 0.006, dlBg.y * 0.004) * dSmoothBg * worldVis;
   vec2 pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
   float bgDepth = (u_heroBgReady > 0.5) ? texture(u_bgDepthTex, pTexUV).r : 0.0;
 
-  // Bounded continuous Schwarzschild lensing ONLY for background behind the ring (bgDepth < ringDepth)
-  float dphiBg = 0.30 * tanh(dphi * 0.85);
+  // Bounded continuous Schwarzschild lensing ONLY for background behind the ring (bgDepth < ringDepth).
+  // In daylight, keep deflection subtle so distant misty ridges gently warp behind the core without pulling bright sky down into a white disc.
+  float dphiBg = mix(0.30, 0.035, u_dayMix) * tanh(dphi * 0.85);
   float cdBg = cos(dphiBg), sdBg = sin(dphiBg);
   vec3 dirBg = cdBg * rd - sdBg * ePerp;
   float dzBg = max(dot(dirBg, ww), 0.25);
   vec2 pBg = vec2(dot(dirBg, uu), dot(dirBg, vv)) * (2.62 / dzBg);
   vec2 scrUVLensed = ((pBg * u_zoom + shift) * minDim + 0.5 * u_res) / u_res;
-  // Keep sky-zone lensed rays strictly above mountain horizon (eliminates dark inverted mountain "wings" around distant core!)
-  float skyGuard = smoothstep(0.18, 0.27, scrUVBase.y);
-  scrUVLensed.y = max(scrUVLensed.y, mix(0.02, 0.42, skyGuard));
+  float skyGuard = smoothstep(u_groundY - 0.02, u_groundY + 0.06, scrUVBase.y);
+  float minLensedY = mix(0.42, u_groundY + 0.01, u_dayMix);
+  scrUVLensed.y = max(scrUVLensed.y, mix(0.02, minLensedY, skyGuard));
   vec2 refractedUV = scrUVLensed - radialDir * (rimBand * 0.028) / vec2(viewAspect, 1.0);
 
   // Sample bg-hero-basalt-light.webp with authentic 2.5D depth-aware lensing
@@ -300,7 +313,7 @@ void main() {
     vec2 lensTexUV = clamp(coverUV(refractedUV, viewAspect, u_heroBgAspect) + parOff * 0.5, vec2(0.002), vec2(0.998));
     vec3 colLens = texture(u_heroBgTex, lensTexUV).rgb;
     float behindRing = 1.0 - smoothstep(ringDepth - 0.04, ringDepth + 0.02, bgDepth);
-    float lensBlend = smoothstep(0.015, 0.28, dphi) * behindRing * (1.0 - smoothstep(1.65, 2.55, totalBend) * 0.35);
+    float lensBlend = smoothstep(0.015, 0.28, dphi) * behindRing * (1.0 - smoothstep(1.65, 2.55, totalBend) * 0.35) * mix(1.0, 0.55, u_dayMix);
     lightCol = mix(colBase, colLens, clamp(lensBlend + rimBand, 0.0, 1.0));
   } else {
     float gY = smoothstep(0.0, 0.7, scrUVBase.y);
@@ -318,12 +331,14 @@ void main() {
     vec3 lKey = normalize(vec3(-0.42, 0.86, 0.28));
     float slopeLit = clamp(dot(nTerrain, lKey) * 0.5 + 0.5, 0.25, 1.0);
 
-    // Soft distant atmospheric shadow cast across mid/far valley ridges behind foreground cliffs
-    float dxSh = (scrUVBase.x - (bhCenterUV.x + 0.03)) * viewAspect;
-    float dySh = (scrUVBase.y - 0.16);
-    float ringSh = exp(-(dxSh * dxSh) / (0.34 * 0.34) - (dySh * dySh) / (0.14 * 0.14));
-    float depthBand = smoothstep(0.05, 0.26, bgDepth) * (1.0 - smoothstep(0.45, 0.72, bgDepth) * 0.65);
-    lightCol *= (1.0 - 0.32 * ringSh * depthBand * (0.65 + 0.35 * slopeLit) * u_dayMix);
+    // Physical overcast hemispherical Contact AO shadow pool draped across mid-ground valley & adjacent basalt ridges (desktop grounded only)
+    float dxSh = (scrUVBase.x - (bhCenterUV.x + 0.015)) * viewAspect;
+    float dySh = (scrUVBase.y - (u_groundY - 0.015));
+    float ringShWide = exp(-(dxSh * dxSh) / (0.36 * 0.36) - (dySh * dySh) / (0.14 * 0.14));
+    float ringShCore = exp(-(dxSh * dxSh) / (0.19 * 0.19) - (dySh * dySh) / (0.065 * 0.065));
+    float ringSh = clamp(ringShWide * 0.62 + ringShCore * 0.58, 0.0, 1.0);
+    float depthBand = smoothstep(0.05, 0.22, bgDepth) * (1.0 - smoothstep(0.55, 0.88, bgDepth) * 0.55);
+    lightCol *= (1.0 - 0.48 * ringSh * depthBand * (0.62 + 0.38 * slopeLit) * u_dayMix * (1.0 - u_isNarrow));
   }
 
   // Deep-space micro-dot lattice used in dark void state AND while waiting inside deep space before wormhole exit
@@ -572,8 +587,8 @@ void main() {
     if (t >= tStop) break;
     vec3 ql = roL + rdL * t;
     float d = mapLocal(ql);
-    float pxW = t * pxScale * 1.15;
-    if (d < max(0.00045, pxW * 0.28)) {
+    float pxW = t * pxScale * 1.85;
+    if (d < max(0.00045, pxW * 0.24)) {
       float tMid = 0.5 * (prevT + t);
       if (mapLocal(roL + rdL * tMid) < 0.0) t = tMid;
       hitLp = roL + rdL * t; alpha = 1.0; hit = true;
@@ -585,9 +600,6 @@ void main() {
     }
     prevT = t; prevD = d;
     t += d;
-  }
-  if (!hit && prevD < t * pxScale * 0.9 && t < tStop) {
-    hitLp = roL + rdL * prevT; alpha = 1.0; hit = true;
   }
 
   // Secondary lensed back-arc ONLY in deep space (eliminates hard sticker-like black ring around daylight feathered black hole!)
@@ -676,14 +688,19 @@ void main() {
   }
   ao = clamp(1.0 - 2.45 * ao, 0.07, 1.0);
 
-  vec3 lin = shadeVelvetMatteObsidian(wp, n, hitDir, ao, stoneGrain, effDayMix);
+  // Grounding Contact AO on the lower sculpture arc where it embeds into the basalt valley floor
+  float groundBand = (1.0 - smoothstep(-0.98, -0.10, wp.y)) * smoothstep(0.45, 0.96, effDayMix);
+  float groundContactAO = mix(1.0, 0.26, groundBand * (0.68 + 0.32 * (1.0 - clamp(n.y * 0.5 + 0.5, 0.0, 1.0))));
+  vec3 lin = shadeVelvetMatteObsidian(wp, n, hitDir, ao * groundContactAO, stoneGrain, effDayMix);
   vec3 toned = agxTone(lin, effDayMix);
-  // Multi-km valley aerial perspective (0.18-0.27 vertical haze gradient) matching distant mountain depth
+  // Multi-km valley aerial perspective + grazing overcast atmospheric rim wrap (eliminates hard CG black outline)
   if (effDayMix > 0.005) {
     float dayHazeFade = smoothstep(0.45, 0.96, effDayMix);
     float elevT = clamp((wp.y + 1.05) / 2.1, 0.0, 1.0);
-    float distFog = mix(0.27, 0.18, elevT) * dayHazeFade;
-    toned = mix(toned, vec3(0.875, 0.872, 0.856), distFog);
+    float distFog = mix(0.22, 0.16, elevT) * (1.0 - 0.82 * groundBand) * dayHazeFade;
+    float ndvRim = clamp(dot(n, -hitDir), 0.0, 1.0);
+    float rimWrap = pow(1.0 - ndvRim, 3.2) * dayHazeFade * (1.0 - 0.55 * groundBand);
+    toned = mix(toned, vec3(0.875, 0.872, 0.856), clamp(distFog + rimWrap * 0.22, 0.0, 0.42));
   }
   outColor = vec4(toned, alpha);
 
@@ -859,9 +876,12 @@ out vec4 fragColor;
 uniform sampler2D u_tex;
 uniform sampler2D u_heroBgTex;
 uniform sampler2D u_bgDepthTex;
+uniform sampler2D u_sculpTex;
+uniform sampler2D u_cliffTex;
 uniform float u_heroBgReady;
 uniform float u_heroBgAspect;
 uniform vec2 u_res;
+uniform vec2 u_sculpScale;
 uniform vec4 u_sculpRectUV;
 uniform float u_sharp;
 uniform float u_dayMix;
@@ -870,6 +890,8 @@ uniform float u_time;
 uniform vec2 u_bhCenterUV;
 uniform vec2 u_light;
 uniform float u_swFast;
+uniform float u_groundY;
+uniform float u_isNarrow;
 
 float rcasLuma(vec3 c) { return c.g + 0.5 * (c.r + c.b); }
 float ignDither(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5; }
@@ -909,6 +931,16 @@ vec2 coverUVRcas(vec2 scrUV, float viewAspect, float imgAspect) {
   }
   return vec2(clamp(uv.x, 0.002, 0.998), clamp(1.0 - uv.y, 0.002, 0.998));
 }
+float sampleCliffY(float u) {
+  float fx = clamp(u, 0.0, 1.0) * 1343.0;
+  int i0 = int(floor(fx));
+  int i1 = min(i0 + 1, 1343);
+  vec2 c0 = texelFetch(u_cliffTex, ivec2(i0, 0), 0).rg;
+  vec2 c1 = texelFetch(u_cliffTex, ivec2(i1, 0), 0).rg;
+  float y0 = (c0.r * 255.0 * 256.0 + c0.g * 255.0) / 65535.0;
+  float y1 = (c1.r * 255.0 * 256.0 + c1.g * 255.0) / 65535.0;
+  return mix(y0, y1, fract(fx));
+}
 
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
@@ -926,6 +958,8 @@ void main() {
 
   float dayVis = 0.0;
   float bgDepth = 0.0;
+  float dSmooth = 0.0;
+  float dGrad = 0.0;
   vec2 pTexUV = vec2(0.5);
   if (u_dayMix > 0.005) {
     float maxCorner = length(vec2(max(u_bhCenterUV.x, 1.0 - u_bhCenterUV.x) * viewAspect, max(u_bhCenterUV.y, 1.0 - u_bhCenterUV.y))) + 0.18;
@@ -937,17 +971,48 @@ void main() {
     dayVis = u_dayMix * (1.0 - voidMask);
     if (dayVis > 0.005 && u_heroBgReady > 0.5) {
       vec2 baseTexUV = coverUVRcas(v_uv, viewAspect, u_heroBgAspect);
-      float dRaw = texture(u_bgDepthTex, baseTexUV).r;
-      vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * dayVis;
+      vec2 dEps = vec2(1.25 / 1344.0, 1.25 / 756.0);
+      float dC0 = texture(u_bgDepthTex, baseTexUV).r;
+      float dL0 = texture(u_bgDepthTex, clamp(baseTexUV - vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+      float dR0 = texture(u_bgDepthTex, clamp(baseTexUV + vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+      float dU0 = texture(u_bgDepthTex, clamp(baseTexUV - vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+      float dD0 = texture(u_bgDepthTex, clamp(baseTexUV + vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+      float dPre = (dC0 * 2.0 + dL0 + dR0 + dU0 + dD0) / 6.0;
+      vec2 dlR = u_light - vec2(0.08, -0.05);
+      vec2 parOff = vec2(-dlR.x * 0.006, dlR.y * 0.004) * dPre * dayVis;
       pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
       bgDepth = texture(u_bgDepthTex, pTexUV).r;
+      float dL = texture(u_bgDepthTex, clamp(pTexUV - vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+      float dR = texture(u_bgDepthTex, clamp(pTexUV + vec2(dEps.x, 0.0), vec2(0.002), vec2(0.998))).r;
+      float dU = texture(u_bgDepthTex, clamp(pTexUV - vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+      float dD = texture(u_bgDepthTex, clamp(pTexUV + vec2(0.0, dEps.y), vec2(0.002), vec2(0.998))).r;
+      dSmooth = (bgDepth * 2.0 + dL + dR + dU + dD) / 6.0;
+      dGrad = abs(dR - dL) + abs(dU - dD);
     }
   }
 
+  // Measure sculpture silhouette band (1.5-2.5px) from Pass 2 alpha so we never RCAS-sharpen the ring outline
+  float sculpAlphaC = 0.0;
+  float sculpEdge = 0.0;
+  if (inSculp && dayVis > 0.005) {
+    vec2 sUV = v_uv * u_sculpScale;
+    vec2 sStep = (1.55 / max(u_res, vec2(1.0))) * u_sculpScale;
+    sculpAlphaC = texture(u_sculpTex, sUV).a;
+    float aL = texture(u_sculpTex, sUV - vec2(sStep.x, 0.0)).a;
+    float aR = texture(u_sculpTex, sUV + vec2(sStep.x, 0.0)).a;
+    float aU = texture(u_sculpTex, sUV - vec2(0.0, sStep.y)).a;
+    float aD = texture(u_sculpTex, sUV + vec2(0.0, sStep.y)).a;
+    float aAvg = (sculpAlphaC * 2.0 + aL + aR + aU + aD) / 6.0;
+    float aVar = 4.0 * aAvg * (1.0 - aAvg) + abs(sculpAlphaC - aAvg) * 1.6;
+    sculpEdge = smoothstep(0.03, 0.42, aVar);
+  }
+
+  float edgeSuppress = 1.0 - smoothstep(0.04, 0.16, dGrad);
   float terrainSharp = (u_swFast < 0.5 && dayVis > 0.005 && bgDepth > 0.06)
-    ? mix(0.10, 0.24, smoothstep(0.06, 0.45, bgDepth)) * dayVis
+    ? mix(0.10, 0.24, smoothstep(0.06, 0.45, bgDepth)) * dayVis * edgeSuppress
     : 0.0;
-  float sharpAmt = (u_swFast < 0.5) ? (inSculp ? max(u_sharp, terrainSharp) : terrainSharp) : 0.0;
+  float sculpSharp = inSculp ? (u_sharp * (1.0 - sculpEdge) * mix(1.0, edgeSuppress, smoothstep(0.14, 0.28, dSmooth) * dayVis)) : 0.0;
+  float sharpAmt = (u_swFast < 0.5) ? max(sculpSharp, terrainSharp * (1.0 - sculpEdge)) : 0.0;
 
   if (sharpAmt > 0.01) {
     vec3 b = texelFetch(u_tex, clamp(p + ivec2( 0, -1), ivec2(0), hiIdx), 0).rgb;
@@ -969,44 +1034,89 @@ void main() {
     col = clamp(e + delta * (lobe / (1.0 + 4.0 * lobe)), 0.0, 1.0);
   }
 
+  // Optical lens MTF softening (~1.6px 9-tap Gaussian) + 10% sky/mist Light Wrap strictly along the sculpture silhouette
+  if (sculpEdge > 0.01 && dayVis > 0.005) {
+    vec2 mtfStep = 1.45 / max(u_res, vec2(1.0));
+    vec3 g00 = texture(u_tex, clamp(v_uv, vec2(0.001), vec2(0.999))).rgb;
+    vec3 gL  = texture(u_tex, clamp(v_uv - vec2(mtfStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gR  = texture(u_tex, clamp(v_uv + vec2(mtfStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gU  = texture(u_tex, clamp(v_uv - vec2(0.0, mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gD  = texture(u_tex, clamp(v_uv + vec2(0.0, mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gLU = texture(u_tex, clamp(v_uv + vec2(-mtfStep.x, -mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gRU = texture(u_tex, clamp(v_uv + vec2( mtfStep.x, -mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gLD = texture(u_tex, clamp(v_uv + vec2(-mtfStep.x,  mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 gRD = texture(u_tex, clamp(v_uv + vec2( mtfStep.x,  mtfStep.y), vec2(0.001), vec2(0.999))).rgb;
+    vec3 mtfCol = g00 * 0.25 + (gL + gR + gU + gD) * 0.125 + (gLU + gRU + gLD + gRD) * 0.0625;
+    col = mix(col, mtfCol, sculpEdge * 0.72 * dayVis);
+    vec3 wrapSky = max(vec3(0.0), mtfCol - col);
+    col += wrapSky * (0.14 * sculpEdge * sculpAlphaC * dayVis);
+  }
+
   // 2.5D Depth-Aware Atmospheric Mist + Pixel-Accurate Foreground Basalt Cliff Occlusion
   if (dayVis > 0.005) {
-    // Layer 1: Organic Domain-Warped Wispy Cloud Mist tufts cradling ring base flanks & adjacent mid-ground valley
-    // (NEVER a flat horizontal white bar! Always behind foreground dark basalt cliff bgDepth > 0.44!)
-    float bandLo = isPortrait ? 0.42 : 0.04;
-    float bandPeak = isPortrait ? 0.52 : 0.14;
-    float bandHi = isPortrait ? 0.64 : 0.30;
+    // Layer 1: Restrained domain-warped valley mist cradling the grounded base flanks
+    float bandLo = isPortrait ? 0.42 : max(0.01, u_groundY - 0.05);
+    float bandPeak = isPortrait ? 0.52 : (u_groundY + 0.045);
+    float bandHi = isPortrait ? 0.64 : (u_groundY + 0.18);
     float vEnv = smoothstep(bandLo, bandPeak, v_uv.y) * (1.0 - smoothstep(bandPeak, bandHi, v_uv.y));
 
     vec2 pM = vec2(v_uv.x * viewAspect * 2.8 + u_time * 0.018, v_uv.y * 5.2);
     vec2 warp = vec2(mFbm(pM), mFbm(pM + vec2(5.2, 1.3)));
     float wispField = mFbm(pM + 1.85 * warp - vec2(u_time * 0.010, 0.0));
-    float tufts = smoothstep(0.40, 0.80, wispField);
+    float tufts = smoothstep(0.42, 0.82, wispField);
 
-    // Concentrate organic wispy plumes around the left & right ring-to-valley contact flanks
+    // Concentrate wispy plumes around the left & right ring-to-valley flanks (keep center contact shadow grounded!)
     float dxFlank = (v_uv.x - u_bhCenterUV.x) * viewAspect;
-    float flankMask = exp(-pow((abs(dxFlank) - 0.18) / 0.24, 2.0)) * 0.85 + exp(-pow(dxFlank / 0.36, 2.0)) * 0.35;
-    float mistAlpha = vEnv * tufts * flankMask * 0.34 * dayVis;
+    float flankMask = exp(-pow((abs(dxFlank) - 0.21) / 0.22, 2.0)) * 0.78 + exp(-pow(dxFlank / 0.36, 2.0)) * 0.18;
+    float mistAlpha = vEnv * tufts * flankMask * 0.26 * dayVis;
     vec3 mistCol = mix(vec3(0.86, 0.858, 0.842), vec3(0.915, 0.912, 0.898), wispField);
-    col = mix(col, mistCol, clamp(mistAlpha, 0.0, 0.32));
+    // Split valley mist: ~68% sits behind foreground basalt, ~32% (Layer 1b) drifts softly across the rock-to-ring seam
+    col = mix(col, mistCol, clamp(mistAlpha * 0.68, 0.0, 0.18));
 
-    // Layer 2: Crisp Pixel-Accurate Mid + Foreground Ridge Occlusion (ringDepth = 0.20; 2-3 ridge layers occlude distant ring!)
+    // Layer 2: 100% Geometric 1D Basalt Cliff Heightfield (y_cliff(x)) + Nuke EdgeExtend
+    // Strictly solid rock (fgAlpha === 1.0) for distInRockPx >= 3.3px (zero ring bleed-through!)
+    // and pure interior basalt color along the 2.8px feathered crest (zero bright mist halo!).
     if (u_heroBgReady > 0.5 && !isPortrait) {
-      const float ringDepth = 0.20;
-      float fgOcc = smoothstep(ringDepth - 0.018, ringDepth + 0.018, bgDepth) * dayVis;
-      if (fgOcc > 0.002) {
-        vec3 fgCol = texture(u_heroBgTex, pTexUV).rgb;
-        float dxSh = (v_uv.x - (u_bhCenterUV.x + 0.03)) * viewAspect;
-        float dySh = (v_uv.y - 0.16);
-        float fgSh = exp(-(dxSh * dxSh) / (0.34 * 0.34) - (dySh * dySh) / (0.14 * 0.14));
-        float midOnly = 1.0 - smoothstep(0.45, 0.72, bgDepth) * 0.65;
-        fgCol *= (1.0 - 0.28 * fgSh * midOnly * dayVis);
-        // Let organic wispy mist softly brush mid-ground ridges (0.20..0.44), while foreground cliff (>0.45) stays 100% crisp in front!
-        float midMist = mistAlpha * (1.0 - smoothstep(0.36, 0.48, bgDepth)) * 0.75;
-        fgCol = mix(fgCol, mistCol, clamp(midMist, 0.0, 0.22));
-        col = mix(col, fgCol, fgOcc);
+      float yCliff = sampleCliffY(pTexUV.x);
+      float yCliffL = sampleCliffY(pTexUV.x - 2.0 / 2688.0);
+      float yCliffR = sampleCliffY(pTexUV.x + 2.0 / 2688.0);
+      float cliffSlope = (yCliffR - yCliffL) * (1512.0 / 4.0);
+      float distInRockPx = (pTexUV.y - yCliff) * 1512.0;
+      float signedDistPx = distInRockPx * inversesqrt(1.0 + cliffSlope * cliffSlope);
+      float fgAlpha = smoothstep(0.5, 3.3, signedDistPx) * dayVis;
+
+      // Subtle Ground Contact AO on the sculpture base just above the emerging rock crest (~14px band)
+      if (inSculp && fgAlpha < 0.98) {
+        float crestBand = smoothstep(-16.0, 1.0, signedDistPx) * (1.0 - fgAlpha);
+        col *= (1.0 - 0.14 * crestBand * sculpAlphaC * dayVis * (1.0 - u_isNarrow));
+      }
+
+      if (fgAlpha > 0.002) {
+        vec3 rawFgCol = textureLod(u_heroBgTex, pTexUV, 0.0).rgb;
+        vec3 fgCol = rawFgCol;
+        if (signedDistPx < 5.5) {
+          vec3 in1 = textureLod(u_heroBgTex, vec2(pTexUV.x, clamp(yCliff + 5.0 / 1512.0, 0.002, 0.998)), 0.0).rgb;
+          vec3 in2 = textureLod(u_heroBgTex, vec2(pTexUV.x, clamp(yCliff + 8.5 / 1512.0, 0.002, 0.998)), 0.0).rgb;
+          vec3 fgExt = 0.6 * in1 + 0.4 * in2;
+          fgCol = mix(fgExt, rawFgCol, smoothstep(3.0, 5.5, signedDistPx));
+        }
+
+        float dxSh = (v_uv.x - (u_bhCenterUV.x + 0.015)) * viewAspect;
+        float dySh = (v_uv.y - (u_groundY - 0.015));
+        float fgShWide = exp(-(dxSh * dxSh) / (0.36 * 0.36) - (dySh * dySh) / (0.14 * 0.14));
+        float fgShCore = exp(-(dxSh * dxSh) / (0.19 * 0.19) - (dySh * dySh) / (0.065 * 0.065));
+        float fgSh = clamp(fgShWide * 0.62 + fgShCore * 0.58, 0.0, 1.0);
+        float midContact = 1.0 - smoothstep(0.54, 0.86, dSmooth) * 0.58;
+        fgCol *= (1.0 - 0.46 * fgSh * midContact * dayVis * (1.0 - u_isNarrow));
+        float midMist = mistAlpha * (1.0 - smoothstep(0.38, 0.50, dSmooth)) * 0.62;
+        fgCol = mix(fgCol, mistCol, clamp(midMist, 0.0, 0.16));
+        col = mix(col, fgCol, fgAlpha);
       }
     }
+
+    // Layer 1b: ~32% ground-hugging valley mist drifting softly across the ring-to-basalt seam
+    float postMist = mistAlpha * 0.34 * (1.0 - smoothstep(0.46, 0.78, dSmooth) * 0.58);
+    col = mix(col, mistCol, clamp(postMist, 0.0, 0.11));
 
     // Native pixel-level volcanic basalt micro-grain contrast strictly on near-foreground rock (bgDepth > 0.35; 0% on sky/far ridges)
     if (u_swFast < 0.5 && u_heroBgReady > 0.5 && bgDepth > 0.35) {
@@ -1452,7 +1562,7 @@ export async function mountHeroSculpture({
   const rendererName = dbgExt ? gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   const isSoftwareGL = /swiftshader|llvmpipe|software/i.test(rendererName || '');
   const hasFloat = !!gl.getExtension('EXT_color_buffer_float');
-  gl.getExtension('KHR_parallel_shader_compile');
+  const khrParallel = gl.getExtension('KHR_parallel_shader_compile');
   let W = null;
   const wasmLoad = loadPionWasm(wasmUrl).catch(() => null);
   wasmLoad.then((wasmMod) => { if (wasmMod) W = wasmMod.exports; });
@@ -1471,21 +1581,28 @@ export async function mountHeroSculpture({
     return prog;
   };
 
-  // Kick off shader compilations + links in parallel before checking link status
-  const pEnv = startProg(VS_FULL, FS_ENV);
-  const pBg = startProg(VS_FULL, FS_BG);
-  const pSculp = startProg(VS_RECT, FS_SCULP_PION);
-  const pTaau = startProg(VS_FULL, FS_TAAU);
-  const pRcas = startProg(VS_FULL, FS_RCAS);
-  const pWormRays = (hasFloat && !isSoftwareGL) ? startProg(VS_FULL, FS_WORM_RAYS) : null;
-  const pWormView = (hasFloat && !isSoftwareGL) ? startProg(VS_FULL, FS_WORM_VIEW) : null;
-  const progEnv = finishProg(pEnv);
-  const progBg = finishProg(pBg);
-  const progSculp = finishProg(pSculp);
-  const progTaau = finishProg(pTaau);
-  const progRcas = finishProg(pRcas);
-  const progWormRays = pWormRays ? finishProg(pWormRays) : null;
-  const progWormView = pWormView ? finishProg(pWormView) : null;
+  const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  let reducedMotion = !!(reducedMotionMQ && reducedMotionMQ.matches);
+  const noWarpParam = typeof location !== 'undefined' && location.search.indexOf('no-warp') >= 0;
+  let wantsWormhole = !reducedMotion && !noWarpParam && hasFloat && !isSoftwareGL;
+
+  // Two-stage async shader compilation:
+  // Stage 1 (wormhole path): compile & link only the 2 lightweight wormhole shaders so frame 1 paints 3D starfield immediately.
+  // Stage 2: kick off the 5 heavy raymarching shaders in parallel after frame 1 paints, overlapping GPU compile with image download.
+  let progWormRays = null;
+  let progWormView = null;
+  if (wantsWormhole) {
+    try {
+      const pWormRays = startProg(VS_FULL, FS_WORM_RAYS);
+      const pWormView = startProg(VS_FULL, FS_WORM_VIEW);
+      progWormRays = finishProg(pWormRays);
+      progWormView = finishProg(pWormView);
+    } catch {
+      progWormRays = null;
+      progWormView = null;
+      wantsWormhole = false;
+    }
+  }
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
 
@@ -1494,31 +1611,119 @@ export async function mountHeroSculpture({
     for (const n of names) o[n] = gl.getUniformLocation(prog, n);
     return o;
   };
-  const envL = getLocs(progEnv, ['u_dayMix', 'u_light', 'u_envHdr', 'u_slitMix']);
-  const bgL = getLocs(progBg, [
-    'u_heroBgTex', 'u_bgDepthTex', 'u_heroBgReady', 'u_heroBgAspect',
-    'u_res', 'u_offset', 'u_zoom', 'u_j0', 'u_dayMix', 'u_light', 'u_slitMix',
-    'u_dotScale', 'u_time', 'u_voidOpen',
-  ]);
-  const scL = getLocs(progSculp, [
-    'u_rect', 'u_envTex', 'u_envHdr', 'u_res', 'u_offset', 'u_zoom',
-    'u_prevShift', 'u_prevZoom', 'u_rotMat', 'u_invRotMat', 'u_prevInvRotMat',
-    'u_twistCS', 'u_j0', 'u_zero', 'u_dayMix', 'u_light', 'u_slitMix',
-  ]);
-  const tL = getLocs(progTaau, [
-    'u_bgTex', 'u_sculpTex', 'u_motionTex', 'u_histTex', 'u_traceRes', 'u_capRes', 'u_outRes',
-    'u_sculpRectUV', 'u_j0', 'u_reset', 'u_moving',
-  ]);
-  const rL = getLocs(progRcas, [
-    'u_tex', 'u_heroBgTex', 'u_bgDepthTex', 'u_heroBgReady', 'u_heroBgAspect',
-    'u_res', 'u_sculpRectUV', 'u_sharp',
-    'u_dayMix', 'u_voidOpen', 'u_time', 'u_bhCenterUV', 'u_light', 'u_swFast',
-  ]);
   const wrL = progWormRays ? getLocs(progWormRays, ['uL0', 'uRho', 'uA', 'uM', 'uN']) : null;
   const wvL = progWormView ? getLocs(progWormView, [
     'u_rayTex', 'u_worldTex', 'u_heroBgTex', 'u_n', 'u_tan', 'u_pix', 'u_l0',
     'u_plateMix', 'u_viewAspect', 'u_bgAspect', 'u_time',
   ]) : null;
+
+  let pendingMain = null;
+  let progEnv = null, progBg = null, progSculp = null, progTaau = null, progRcas = null;
+  let envL = null, bgL = null, scL = null, tL = null, rL = null;
+  let contextFailed = false;
+  let portalNotified = false;
+  let rafId = 0;
+  let cliffTex = null;
+  let releaseWormholeTargets = () => {};
+  const stopLoop = () => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+  };
+  const fallbackToStatic = () => {
+    if (contextFailed) return;
+    contextFailed = true;
+    stopLoop();
+    try { releaseWormholeTargets(); } catch {}
+    if (cliffTex) { try { gl.deleteTexture(cliffTex); } catch {} cliffTex = null; }
+    canvas.classList.remove('is-live');
+    const sticky = (canvas.closest && canvas.closest('.hero-sticky')) || document.getElementById('hero-sticky');
+    if (sticky) sticky.classList.add('has-bg-fallback');
+    if (!portalNotified) {
+      portalNotified = true;
+      if (onPortalOpen) onPortalOpen({ webgl: false, reducedMotion });
+    }
+  };
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    fallbackToStatic();
+  });
+
+  const kickMainProgs = () => {
+    if (contextFailed || pendingMain || progEnv) return;
+    if (gl.isContextLost()) { fallbackToStatic(); return; }
+    try {
+      pendingMain = {
+        pEnv: startProg(VS_FULL, FS_ENV),
+        pBg: startProg(VS_FULL, FS_BG),
+        pSculp: startProg(VS_RECT, FS_SCULP_PION),
+        pTaau: startProg(VS_FULL, FS_TAAU),
+        pRcas: startProg(VS_FULL, FS_RCAS),
+      };
+    } catch {
+      pendingMain = null;
+      fallbackToStatic();
+    }
+  };
+  const mainProgsCompiled = () => {
+    if (progEnv) return true;
+    if (!pendingMain) return false;
+    if (!khrParallel) return true;
+    const status = khrParallel.COMPLETION_STATUS_KHR;
+    return !!(
+      gl.getProgramParameter(pendingMain.pEnv.prog, status) &&
+      gl.getProgramParameter(pendingMain.pBg.prog, status) &&
+      gl.getProgramParameter(pendingMain.pSculp.prog, status) &&
+      gl.getProgramParameter(pendingMain.pTaau.prog, status) &&
+      gl.getProgramParameter(pendingMain.pRcas.prog, status)
+    );
+  };
+  const ensureMainProgs = () => {
+    if (contextFailed || gl.isContextLost()) { fallbackToStatic(); return false; }
+    if (progEnv) return true;
+    if (!pendingMain) kickMainProgs();
+    if (!pendingMain) return false;
+    try {
+      progEnv = finishProg(pendingMain.pEnv);
+      progBg = finishProg(pendingMain.pBg);
+      progSculp = finishProg(pendingMain.pSculp);
+      progTaau = finishProg(pendingMain.pTaau);
+      progRcas = finishProg(pendingMain.pRcas);
+      pendingMain = null;
+      envL = getLocs(progEnv, ['u_dayMix', 'u_light', 'u_envHdr', 'u_slitMix']);
+      bgL = getLocs(progBg, [
+        'u_heroBgTex', 'u_bgDepthTex', 'u_heroBgReady', 'u_heroBgAspect',
+        'u_res', 'u_offset', 'u_zoom', 'u_j0', 'u_dayMix', 'u_light', 'u_slitMix',
+        'u_dotScale', 'u_time', 'u_voidOpen', 'u_groundY', 'u_isNarrow',
+      ]);
+      scL = getLocs(progSculp, [
+        'u_rect', 'u_envTex', 'u_envHdr', 'u_res', 'u_offset', 'u_zoom',
+        'u_prevShift', 'u_prevZoom', 'u_rotMat', 'u_invRotMat', 'u_prevInvRotMat',
+        'u_twistCS', 'u_j0', 'u_zero', 'u_dayMix', 'u_light', 'u_slitMix',
+      ]);
+      tL = getLocs(progTaau, [
+        'u_bgTex', 'u_sculpTex', 'u_motionTex', 'u_histTex', 'u_traceRes', 'u_capRes', 'u_outRes',
+        'u_sculpRectUV', 'u_j0', 'u_reset', 'u_moving',
+      ]);
+      rL = getLocs(progRcas, [
+        'u_tex', 'u_heroBgTex', 'u_bgDepthTex', 'u_sculpTex', 'u_cliffTex', 'u_heroBgReady', 'u_heroBgAspect',
+        'u_res', 'u_sculpScale', 'u_sculpRectUV', 'u_sharp',
+        'u_dayMix', 'u_voidOpen', 'u_time', 'u_bhCenterUV', 'u_light', 'u_swFast', 'u_groundY', 'u_isNarrow',
+      ]);
+      return true;
+    } catch {
+      pendingMain = null;
+      fallbackToStatic();
+      return false;
+    }
+  };
+  if (!wantsWormhole) {
+    if (!ensureMainProgs()) {
+      return {
+        setVoidTarget() {}, setPaused() {}, stepDeterministic() {}, replayWarp() {}, settleWarp() {},
+        waitPlates: () => Promise.resolve(),
+        getStats() { return { webgl: false, rafActive: false, reducedMotion, portalOpen: 1 }; },
+      };
+    }
+  }
 
   // Upload bg-hero-basalt-light.webp & bg-hero-basalt-depth.webp to GPU textures
   const makePlaceholderTex = (rgba) => {
@@ -1533,6 +1738,42 @@ export async function mountHeroSculpture({
   };
   const heroBgTex = makePlaceholderTex([242, 241, 237, 255]);
   const bgDepthTex = makePlaceholderTex([0, 0, 0, 255]);
+
+  // 1344-column 16-bit geometric basalt cliff heightfield y_cliff(x) packed as RG8 NEAREST texture
+  const CLIFF_HEIGHT_B64 = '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';
+  const decodeCliffRG8 = (b64, count) => {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const out = new Uint8Array(count * 2);
+    let q = bytes[0] | (bytes[1] << 8);
+    out[0] = (q >> 8) & 255;
+    out[1] = q & 255;
+    let pos = 2;
+    for (let i = 1; i < count; i++) {
+      let zz = 0, shift = 0;
+      while (true) {
+        const b = bytes[pos++];
+        zz |= (b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+      }
+      const d = (zz >>> 1) ^ -(zz & 1);
+      q = Math.max(0, Math.min(65535, q + d));
+      out[i * 2] = (q >> 8) & 255;
+      out[i * 2 + 1] = q & 255;
+    }
+    return out;
+  };
+  cliffTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, cliffTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, 1344, 1, 0, gl.RG, gl.UNSIGNED_BYTE, decodeCliffRG8(CLIFF_HEIGHT_B64, 1344));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
 
   let heroBgReady = 0.0;
   let heroBgAspect = 16 / 9;
@@ -1654,7 +1895,7 @@ export async function mountHeroSculpture({
   const WORM_M = 0.08 / 1.42953;
   const WORM_TAN_Y = Math.tan((25.0 * Math.PI) / 180.0);
 
-  const releaseWormholeTargets = () => {
+  releaseWormholeTargets = () => {
     if (ctx.worldTex) { gl.deleteTexture(ctx.worldTex); ctx.worldTex = null; }
     if (ctx.worldFbo) { gl.deleteFramebuffer(ctx.worldFbo); ctx.worldFbo = null; }
     if (ctx.rayTex) { gl.deleteTexture(ctx.rayTex); ctx.rayTex = null; }
@@ -1694,17 +1935,16 @@ export async function mountHeroSculpture({
   let paused = false;
   let firstFrameMs = 0;
   let deterministicMode = false;
-  const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-  let reducedMotion = !!(reducedMotionMQ && reducedMotionMQ.matches);
-  const canWormhole = !reducedMotion && hasFloat && !isSoftwareGL && !!progWormRays && !!progWormView;
+  const canWormhole = wantsWormhole && !!progWormRays && !!progWormView;
   let wormholeActive = canWormhole;
   let wormFlightStarted = !canWormhole;
   let wormL0 = canWormhole ? -5.8 : 22.0;
   let wormFlightStartL0 = -5.8;
-  let wormElapsed = canWormhole ? 0.0 : 2.0;
+  let wormElapsed = canWormhole ? 0.0 : 1.35;
   let worldReadyMix = canWormhole ? 0.0 : 1.0;
   let lastWormL0 = 1e9;
-  let portalNotified = false;
+  let platesReady = false;
+  let platesReadyAt = 0;
   let dirtyFrames = reducedMotion ? 0 : 2;
 
   const hermite = (p0, p1, m0, m1, u) => {
@@ -1713,17 +1953,17 @@ export async function mountHeroSculpture({
   };
   const evalWormL0 = (t, startL0) => {
     if (t <= 0.0) return startL0;
-    if (t < 0.55) {
-      const u = t / 0.55;
-      return hermite(startL0, -0.85, 0.55 * 0.55, 4.5 * 0.55, u);
+    if (t < 0.36) {
+      const u = t / 0.36;
+      return hermite(startL0, -0.85, 0.55 * 0.36, 6.8 * 0.36, u);
     }
-    if (t < 1.05) {
-      const u = (t - 0.55) / 0.50;
-      return hermite(-0.85, 1.80, 4.5 * 0.50, 10.5 * 0.50, u);
+    if (t < 0.70) {
+      const u = (t - 0.36) / 0.34;
+      return hermite(-0.85, 1.80, 6.8 * 0.34, 15.2 * 0.34, u);
     }
-    if (t < 1.85) {
-      const u = (t - 1.05) / 0.80;
-      return hermite(1.80, 22.0, 10.5 * 0.80, 0.0, u);
+    if (t < 1.25) {
+      const u = (t - 0.70) / 0.55;
+      return hermite(1.80, 22.0, 15.2 * 0.55, 0.0, u);
     }
     return 22.0;
   };
@@ -1735,7 +1975,13 @@ export async function mountHeroSculpture({
   );
 
   const renderStep = (dt) => {
+    if (contextFailed || gl.isContextLost()) { fallbackToStatic(); return; }
     const tStart = performance.now();
+    if (wormholeActive && !wormFlightStarted && platesReady) {
+      if (mainProgsCompiled() || (tStart - platesReadyAt >= 1200)) {
+        triggerPortalExit();
+      }
+    }
     if (reducedMotion) {
       if (wormholeActive) { wormholeActive = false; releaseWormholeTargets(); }
       wormFlightStarted = true;
@@ -1755,8 +2001,8 @@ export async function mountHeroSculpture({
           wormL0 = Math.min(-4.4, wormL0 + 0.55 * dt);
           worldReadyMix = 0.0;
         } else {
-          wormElapsed = Math.min(2.0, wormElapsed + dt);
-          worldReadyMix = heroBgReady > 0.5 ? Math.min(1.0, wormElapsed / 0.28) : 0.0;
+          wormElapsed = Math.min(1.35, wormElapsed + dt);
+          worldReadyMix = heroBgReady > 0.5 ? Math.min(1.0, wormElapsed / 0.22) : 0.0;
           wormL0 = evalWormL0(wormElapsed, wormFlightStartL0);
         }
       }
@@ -1774,12 +2020,19 @@ export async function mountHeroSculpture({
     ensureTargets();
 
     const isNarrow = window.innerWidth <= 820;
+    const viewAspect = ctx.outW / Math.max(1, ctx.outH);
+    const valleyTexY = 0.165;
+    const groundScreenY = viewAspect > heroBgAspect
+      ? valleyTexY * (viewAspect / heroBgAspect)
+      : (valleyTexY - 0.08) / 0.92;
     const baseOffX = isNarrow ? 0.0 : 0.31;
-    const baseOffY = isNarrow ? 0.38 : -0.46;
     const baseZoom = isNarrow ? 0.54 : 0.62;
+    const ringScreenR = 0.335 * baseZoom;
+    // Lock desktop ring base ~24% embedded into the mid-ground basalt valley floor across all widescreen aspect ratios
+    const baseOffY = isNarrow ? 0.38 : ((groundScreenY + ringScreenR * 0.38) - 0.5) * 2.0;
 
     const offX = baseOffX;
-    // Cinematic push-in: glides from nestled deep behind distant valley ridges (-0.46) to centered deep-space poise (0.02)
+    // Cinematic push-in: glides from grounded valley floor to centered deep-space poise (0.02)
     const offY = baseOffY * (1.0 - voidCur) + 0.02 * voidCur;
     // Ring and mountain stay 100% physically locked together during portal exit (ZERO separate zoom/spin!)
     const zoom = baseZoom + (isNarrow ? 0.14 : 0.50) * voidCur;
@@ -1804,25 +2057,6 @@ export async function mountHeroSculpture({
     const scaleChanged = (tw !== ctx.prevTw || th !== ctx.prevTh);
     ctx.prevTw = tw; ctx.prevTh = th;
 
-    // Pass 0: Environment dome
-    const q = (v) => Math.round(v * 80);
-    const envKey = `${q(dayMix)}_${q(effLx)}_${q(effLy)}_${q(slitMix)}`;
-    if (ctx.envKey !== envKey) {
-      ctx.envKey = envKey;
-      gl.disable(gl.SCISSOR_TEST);
-      gl.bindVertexArray(vao);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, envFbo);
-      gl.viewport(0, 0, ENV_W, ENV_H);
-      gl.useProgram(progEnv);
-      gl.uniform1f(envL.u_dayMix, dayMix);
-      gl.uniform2f(envL.u_light, effLx, effLy);
-      gl.uniform1f(envL.u_envHdr, envHdr ? 1.0 : 0.0);
-      gl.uniform1f(envL.u_slitMix, slitMix);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindTexture(gl.TEXTURE_2D, envTex);
-      gl.generateMipmap(gl.TEXTURE_2D);
-    }
-
     const { rot, inv } = buildRotPair(yaw, pitch, spin);
     const minDim = Math.min(tw, th);
     const anchorX = offX - effLx * 0.042;
@@ -1842,8 +2076,29 @@ export async function mountHeroSculpture({
     gl.bindVertexArray(vao);
 
     const useWormhole = wormholeActive && ensureWormholeTargets();
-    const needWorldRender = !useWormhole || heroBgReady > 0.5;
+    const needWorldRender = !useWormhole || (heroBgReady > 0.5 && wormFlightStarted);
     if (needWorldRender) {
+    if (!ensureMainProgs()) return;
+
+    // Pass 0: Environment dome
+    const q = (v) => Math.round(v * 80);
+    const envKey = `${q(dayMix)}_${q(effLx)}_${q(effLy)}_${q(slitMix)}`;
+    if (ctx.envKey !== envKey) {
+      ctx.envKey = envKey;
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindVertexArray(vao);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, envFbo);
+      gl.viewport(0, 0, ENV_W, ENV_H);
+      gl.useProgram(progEnv);
+      gl.uniform1f(envL.u_dayMix, dayMix);
+      gl.uniform2f(envL.u_light, effLx, effLy);
+      gl.uniform1f(envL.u_envHdr, envHdr ? 1.0 : 0.0);
+      gl.uniform1f(envL.u_slitMix, slitMix);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindTexture(gl.TEXTURE_2D, envTex);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
+
     // Pass 1: Basalt horizon + 2.5D depth-aware lensing + SDF ring shadow + singularity void expansion
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, tw, th);
@@ -1868,6 +2123,8 @@ export async function mountHeroSculpture({
     gl.uniform1f(bgL.u_dotScale, 1.0);
     gl.uniform1f(bgL.u_time, ambientT);
     gl.uniform1f(bgL.u_voidOpen, voidCur);
+    gl.uniform1f(bgL.u_groundY, groundScreenY);
+    gl.uniform1f(bgL.u_isNarrow, isNarrow ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // Pass 2: Tight scissored exact v18.0 velvet matte obsidian Mobius ring
@@ -1965,12 +2222,19 @@ export async function mountHeroSculpture({
     gl.bindTexture(gl.TEXTURE_2D, heroBgTex);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, bgDepthTex);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, ctx.sculpTex);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, cliffTex);
     gl.uniform1i(rL.u_tex, 0);
     gl.uniform1i(rL.u_heroBgTex, 1);
     gl.uniform1i(rL.u_bgDepthTex, 2);
+    gl.uniform1i(rL.u_sculpTex, 3);
+    gl.uniform1i(rL.u_cliffTex, 4);
     gl.uniform1f(rL.u_heroBgReady, heroBgReady);
     gl.uniform1f(rL.u_heroBgAspect, heroBgAspect);
     gl.uniform2f(rL.u_res, ctx.outW, ctx.outH);
+    gl.uniform2f(rL.u_sculpScale, tw / Math.max(1, ctx.capW), th / Math.max(1, ctx.capH));
     gl.uniform4f(rL.u_sculpRectUV, sU0, sV0, sU1, sV1);
     gl.uniform1f(rL.u_sharp, 0.12);
     gl.uniform1f(rL.u_dayMix, dayMix);
@@ -1979,6 +2243,8 @@ export async function mountHeroSculpture({
     gl.uniform2f(rL.u_bhCenterUV, bhCx, bhCy);
     gl.uniform2f(rL.u_light, effLx, effLy);
     gl.uniform1f(rL.u_swFast, isSoftwareGL ? 1.0 : 0.0);
+    gl.uniform1f(rL.u_groundY, groundScreenY);
+    gl.uniform1f(rL.u_isNarrow, isNarrow ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     ctx.prevInvRot = inv;
@@ -2038,30 +2304,35 @@ export async function mountHeroSculpture({
       firstFrameMs = Math.round(performance.now() - BOOT_T0);
       canvas.classList.add('is-live');
       if (onReady) onReady({ firstFrameMs, rendererName, outW: ctx.outW, outH: ctx.outH });
+      // Kick off the 5 heavy raymarching shaders in parallel while the hero plates finish downloading
+      kickMainProgs();
     }
   };
 
   let lastT = performance.now();
-  let rafId = 0;
+  let inLoop = false;
   const loop = (now) => {
     rafId = 0;
-    if (deterministicMode || paused || document.hidden) return;
+    if (contextFailed || deterministicMode || paused || document.hidden) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
     lastT = now;
-    renderStep(dt);
+    inLoop = true;
+    try {
+      renderStep(dt);
+    } finally {
+      inLoop = false;
+    }
+    if (contextFailed) return;
     if (dirtyFrames > 0) dirtyFrames--;
-    if (!reducedMotion || dirtyFrames > 0 || !isSettled()) {
+    if (!rafId && (!reducedMotion || dirtyFrames > 0 || !isSettled())) {
       rafId = requestAnimationFrame(loop);
     }
   };
   const wake = (extraFrames = 2) => {
     if (extraFrames > dirtyFrames) dirtyFrames = extraFrames;
-    if (deterministicMode || paused || document.hidden || rafId) return;
+    if (inLoop || contextFailed || deterministicMode || paused || document.hidden || rafId) return;
     lastT = performance.now();
     rafId = requestAnimationFrame(loop);
-  };
-  const stopLoop = () => {
-    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   };
 
   if (reducedMotionMQ && reducedMotionMQ.addEventListener) {
@@ -2098,14 +2369,21 @@ export async function mountHeroSculpture({
 
   if (reducedMotion || !canWormhole) {
     await imgPromise;
+    platesReady = true;
+    platesReadyAt = performance.now();
     triggerPortalExit();
   } else {
     renderStep(0.016);
-    if (!paused && !document.hidden) {
+    if (!contextFailed && !paused && !document.hidden) {
       lastT = performance.now();
       rafId = requestAnimationFrame(loop);
     }
-    imgPromise.then(() => triggerPortalExit());
+    imgPromise.then(() => {
+      platesReady = true;
+      platesReadyAt = performance.now();
+      if (mainProgsCompiled()) triggerPortalExit();
+      else wake(2);
+    });
   }
 
   window.addEventListener('pointermove', (e) => {
