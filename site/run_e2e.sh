@@ -42,9 +42,7 @@ for f in \
   styles.css \
   site.mjs \
   sculpture-hero.mjs \
-  at-work.mjs \
   at-work-scene.mjs \
-  sections.mjs \
   _headers \
   _redirects \
   .nojekyll \
@@ -130,7 +128,7 @@ fi
 
 # 4. Verify --shell-only generates a usable site without brand_rt.wasm or pion_wasm_rt_web.mjs
 (cd "$TMPD" && "$TMPD/pion_site" "$TMPD/dist_shell" --shell-only --src "$ROOT_DIR/site")
-for f in index.html styles.css site.mjs sculpture-hero.mjs at-work.mjs at-work-scene.mjs sections.mjs LICENSE THIRD_PARTY_NOTICES.md LICENSES/OFL-1.1.txt; do
+for f in index.html styles.css site.mjs sculpture-hero.mjs at-work-scene.mjs LICENSE THIRD_PARTY_NOTICES.md LICENSES/OFL-1.1.txt; do
   if [ ! -f "$TMPD/dist_shell/$f" ]; then
     echo "FAIL: --shell-only missing $f" >&2
     exit 1
@@ -146,9 +144,7 @@ if ! grep -q 'data-has-wasm="0"' "$TMPD/dist_shell/index.html"; then
 fi
 node --check "$TMPD/dist_shell/site.mjs"
 node --check "$TMPD/dist_shell/sculpture-hero.mjs"
-node --check "$TMPD/dist_shell/at-work.mjs"
 node --check "$TMPD/dist_shell/at-work-scene.mjs"
-node --check "$TMPD/dist_shell/sections.mjs"
 if grep -qE "^import .*pion_wasm_rt_web" "$TMPD/dist_shell/sculpture-hero.mjs"; then
   echo "FAIL: sculpture-hero.mjs must load pion_wasm_rt_web.mjs dynamically so --shell-only works" >&2
   exit 1

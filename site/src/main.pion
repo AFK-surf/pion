@@ -117,10 +117,7 @@ pub struct PageInputs {
   pub sizes : String
   // benchmarks/results/classic.linux-x86_64.json: the runtime section.
   pub classic : String
-  // data/registry: snapshots of `pionc search quic` and `pionc add quic` (they need the registry).
-  pub search_quic : String
-  pub add_quic : String
-  // benchmarks/results/ci-loop.linux-x86_64.json: the Build & disk (Section 03) comparison.
+  // benchmarks/results/ci-loop.linux-x86_64.json: the Speed & Footprint (Section 03) comparison.
   pub ci_loop : String
 }
 
@@ -146,24 +143,144 @@ pub fn render_page(
   }
   let demo = fix_demo_of(check, inputs.fix_broken)?
   let aw = aw_data_of(results, cas_rows_in(tpl)?, demo)?
-  let at_work = render_at_work(aw)
-  let fix_example = render_aw_fix(aw)?
+  let ci = ci_data_of(inputs.ci_loop)?
+  let rt = runtime_data_of(inputs.classic)?
+  let mut v2_pion_bytes = 0.0
+  let mut v2_rust_bytes = 0.0
+  for srow in builds.sizes {
+    if srow.lang == "Pion" {
+      v2_pion_bytes = srow.bytes
+    } else if srow.lang == "Rust" {
+      v2_rust_bytes = srow.bytes
+    }
+  }
+  if v2_pion_bytes <= 0.0 || v2_rust_bytes <= 0.0 {
+    return Err("v2-sizes: missing Pion or Rust stripped_bytes")
+  }
+  let mut cas_pion_ms = 0.0
+  let mut cas_rust_ms = 0.0
+  let mut cas_rust_mb = -1.0
+  for b in aw.builds {
+    if b.name == "pion" {
+      cas_pion_ms = b.ms
+    } else if b.name == "rust" {
+      cas_rust_ms = b.ms
+      cas_rust_mb = b.mb
+    }
+  }
+  if cas_pion_ms <= 0.0 || cas_rust_ms <= 0.0 || cas_rust_mb < 0.0 {
+    return Err("cas-source: missing Pion or Rust build row")
+  }
+  let v2_size_ratio = fmt_1dp(v2_rust_bytes / v2_pion_bytes)
+  let v2_size_pion_kb = fmt_1dp(v2_pion_bytes / 3.0 / 1024.0)
+  let v2_size_rust_kb = (v2_rust_bytes / 3.0 / 1024.0).round().to_int().to_string()
+  let v2_size_pion_pct = fmt_1dp(v2_pion_bytes * 100.0 / v2_rust_bytes)
+  let ci_cold_pion_pct = fmt_1dp(ci.pion_s * 100.0 / ci.rust_s)
+  let ci_cache_pion_pct = fmt_1dp(ci.pion_bytes * 100.0 / ci.rust_bytes)
+  let cas_pion_ms_str = cas_pion_ms.round().to_int().to_string()
+  let cas_rust_mb_str = fmt_2dp(cas_rust_mb)
+  let cas_rust_ratio_str = fmt_1dp(cas_rust_ms / cas_pion_ms)
+  let ar_checks_static = render_ar_checks_static(aw)
+  let ar_bars_static = render_ar_bars_static(aw)?
   let filled = tpl
-  .replace("__COMPILE__", render_compile(builds))
-  .replace("__TOOLS__", render_tools(fmt_1dp(aw.median_ms[0]), inputs.search_quic, inputs.add_quic)?)
-  .replace("__RUNTIME__", render_runtime(runtime_data_of(inputs.classic)?))
-  .replace("__SIZE__", render_size(builds) + "\n<script type=\"application/json\" id=\"cs-data\">" + build_data_json(builds) + "</script>")
-  .replace("__INCR_MS__", fmt_1dp(race_ms(builds.incr, "Pion").unwrap_or(0.0)))
-  .replace("__COLD_MS__", fmt_1dp(race_ms(builds.cold, "Pion").unwrap_or(0.0)))
   .replace("__HELLO_KB__", fmt_1dp(builds.hello_bytes / 1024.0))
-  .replace("__AGENT_FIX__", fix_example)
-  .replace("__AGENT_RUNTIME__", at_work)
+  .replace("__V2_SIZE_RATIO__", v2_size_ratio)
+  .replace("__V2_SIZE_PION_KB__", v2_size_pion_kb)
+  .replace("__V2_SIZE_RUST_KB__", v2_size_rust_kb)
+  .replace("__V2_SIZE_PION_PCT__", v2_size_pion_pct)
+  .replace("__CI_COLD_PION_PCT__", ci_cold_pion_pct)
+  .replace("__CI_CACHE_PION_PCT__", ci_cache_pion_pct)
+  .replace("__CAS_PION_MS__", cas_pion_ms_str)
+  .replace("__CAS_RUST_MB__", cas_rust_mb_str)
+  .replace("__CAS_RUST_RATIO__", cas_rust_ratio_str)
+  .replace("__AR_CHECKS_STATIC__", ar_checks_static)
+  .replace("__AR_BARS_STATIC__", ar_bars_static)
+  .replace("__CI_COLD_RATIO__", fmt_1dp(ci.rust_s / ci.pion_s))
+  .replace("__CI_COLD_PION__", fmt_2dp(ci.pion_s))
+  .replace("__CI_COLD_RUST__", fmt_1dp(ci.rust_s))
+  .replace("__CI_CACHE_RATIO__", (ci.rust_bytes / ci.pion_bytes).round().to_int().to_string())
+  .replace("__CI_CACHE_PION__", fmt_1dp(ci.pion_bytes / 1000000.0))
+  .replace("__CI_CACHE_RUST__", fmt_1dp(ci.rust_bytes / 1000000000.0))
+  .replace("__STARTUP_MS__", fmt_2dp(rt.startup_pion))
+  .replace("__CHECK_MS__", fmt_1dp(aw.median_ms[0]))
+  .replace("__FIX_BAD__", demo.bad)
+  .replace("__FIX_GOOD__", demo.good)
+  .replace("__FIX_CODE__", demo.code)
+  .replace("__AW_DATA_JSON__", aw_data_json(aw))
+  .replace("__CS_DATA_JSON__", build_data_json(builds))
   .replace("__SHOWCASE__", render_showcase(items))
-  .replace("__CI__", render_ci(ci_data_of(inputs.ci_loop)?))
   .replace("__TAGLINE_EN__", hero_tagline().0)
   .replace("__TAGLINE_ZH__", hero_tagline().1)
   let html = render_index_html(filled, invar_url, has_wasm)?
   Ok((html, showcase_assets(items)))
+}
+
+fn render_ar_checks_static(aw : AwData) -> String {
+  let mut out = ""
+  for c in aw.classes {
+    let num = if c.n < 10 { "0" + c.n.to_string() } else { c.n.to_string() }
+    let o = c.outcomes[0]
+    let st = if o == "fixed" {
+      "fixed"
+    } else if o == "offered" {
+      "offered"
+    } else if o == "missed" {
+      "not caught"
+    } else {
+      "retry"
+    }
+    out = out + "<div class=\"ar-chk mono\" data-ar-class=\"" + c.key + "\" data-ar-outcome=\"" + o + "\"><span class=\"ar-chk-name\">" + num + " " + html_escape(c.short_en) + "</span><span class=\"ar-chk-st is-" + o + "\">" + st + "</span></div>"
+  }
+  out
+}
+
+fn render_ar_bars_static(aw : AwData) -> Result[String, String] {
+  let pion_check = aw.median_ms[0]
+  let mut max_check = pion_check
+  for m in aw.median_ms {
+    if m > max_check {
+      max_check = m
+    }
+  }
+  let mut found_pion = false
+  let mut pion_ms = 0.0
+  let mut pion_mb = 0.0
+  let mut max_ms = 1.0
+  let mut max_mb = 1.0
+  for b in aw.builds {
+    if b.ms > max_ms {
+      max_ms = b.ms
+    }
+    if b.mb > max_mb {
+      max_mb = b.mb
+    }
+    if b.name == "pion" {
+      found_pion = true
+      pion_ms = b.ms
+      pion_mb = b.mb
+    }
+  }
+  if !found_pion {
+    return Err("cas-source: missing pion build row for static bars")
+  }
+  let check_pct = (pion_check * 100.0 / max_check).round().to_int()
+  let check_w = if check_pct < 4 { 4 } else { check_pct }
+  let build_pct = (pion_ms * 100.0 / max_ms).round().to_int()
+  let build_w = if build_pct < 8 { 8 } else { build_pct }
+  let cache_w = if pion_mb > 0.0 {
+    let p = (pion_mb * 100.0 / max_mb).round().to_int()
+    if p < 6 { 6 } else { p }
+  } else {
+    0
+  }
+  let check_ms = fmt_1dp(pion_check) + " ms"
+  let build_ms = pion_ms.round().to_int().to_string() + " ms"
+  let cache_mb = fmt_2dp(pion_mb) + " MB"
+  Ok(
+    "<div class=\"ar-bar-row\"><span>Check</span><span class=\"ar-bar-track\"><i style=\"width:" + check_w.to_string() + "%\"></i></span><span class=\"ar-bar-val\">" + check_ms + "</span></div>"
+    + "<div class=\"ar-bar-row\"><span>5 builds</span><span class=\"ar-bar-track\"><i style=\"width:" + build_w.to_string() + "%\"></i></span><span class=\"ar-bar-val\">" + build_ms + "</span></div>"
+    + "<div class=\"ar-bar-row\"><span>In-tree</span><span class=\"ar-bar-track\"><i style=\"width:" + cache_w.to_string() + "%\"></i></span><span class=\"ar-bar-val\">" + cache_mb + "</span></div>",
+  )
 }
 
 pub fn render_index_html(template : String, invar_url : String, has_wasm : Bool) -> Result[String, String] {
@@ -271,7 +388,7 @@ pub fn render_site_mjs(src : String, version : String) -> Result[String, String]
 }
 
 pub fn site_web_files() -> Array[String] {
-  ["styles.css", "site.mjs", "sculpture-hero.mjs", "at-work.mjs", "at-work-scene.mjs", "sections.mjs"]
+  ["styles.css", "site.mjs", "sculpture-hero.mjs", "at-work-scene.mjs"]
 }
 
 pub fn site_asset_files() -> Array[String] {
@@ -279,8 +396,11 @@ pub fn site_asset_files() -> Array[String] {
     "inter.woff2",
     "jetbrains-mono.woff2",
     "pion-favicon.svg",
-    "pion-mobile-dark.webp",
-    "pion-mobile-light.webp",
+    "bg-hero-basalt-light.webp",
+    "bg-hero-basalt-depth.webp",
+    "bg-workflow-horizon-dark.webp",
+    "bg-footer-ridges-light.webp",
+    "laptop-studio-chassis.webp",
   ]
 }
 
@@ -355,8 +475,6 @@ pub fn build_site(
     packages: read_input(world, src_dir + "/data/packages.json")?,
     sizes: read_input(world, src_dir + "/../benchmarks/results/v2-sizes.darwin-arm64.json")?,
     classic: read_input(world, src_dir + "/../benchmarks/results/classic.linux-x86_64.json")?,
-    search_quic: read_input(world, src_dir + "/data/registry/search-quic.txt")?,
-    add_quic: read_input(world, src_dir + "/data/registry/add-quic.txt")?,
     ci_loop: read_input(world, src_dir + "/../benchmarks/results/ci-loop.linux-x86_64.json")?,
   }
   let (html, show_assets) = render_page(template, invar_url, !shell_only, inputs)?

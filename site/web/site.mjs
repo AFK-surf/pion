@@ -1,392 +1,627 @@
-// The measured numbers live in the page (the build-data block, the five-checkout build table and
-// benchmarks/agent_eval/results.json) and are written into it at build time (site/src); the sections
-// that replay them load their own scripts (at-work.mjs, sections.mjs) when they come near.
-const clamp01 = (v) => Math.max(0, Math.min(1, v));
+import { mountHeroSculpture } from './sculpture-hero.mjs';
+import { TASKS, EXT, CHECK, plan } from './at-work-scene.mjs';
 
-export async function initSite({ sculpture, brandKey }) {
-  const root = document.documentElement;
-  const qs = new URLSearchParams(location.search);
-  const isSnap = qs.has('snap');
-  if (isSnap) {
-    root.classList.add('snap-mode');
-    document.body.classList.add('snap-mode');
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+const WASM_URL = './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__';
+
+function readJsonBlock(id) {
+  const el = document.getElementById(id);
+  if (!el) return null;
+  try { return JSON.parse(el.textContent || ''); } catch { return null; }
+}
+
+function fmtBuildMs(ms) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+}
+
+export function initSite() {
+  const awData = readJsonBlock('aw-data');
+  let currentLang = 'en';
+  let soundPlaying = false;
+  let audioCtx = null;
+  let audioGain = null;
+  let audioFilter = null;
+  let heroCtrl = null;
+  let view3DActive = false;
+  let manualVoidOverride = null;
+  let currentVoidProgress = 0;
+  let arMode = 'pion';
+  let arProgress = 1.0;
+  let arReplayTimer = 0;
+
+  // ── Bilingual EN / ZH Switcher ──────────────────────────────────────────
+  function updateSoundLabel() {
+    const lbl = $('#btn-sound .sound-label');
+    if (!lbl) return;
+    lbl.textContent = soundPlaying
+      ? (currentLang === 'zh' ? '声音已开' : 'Sound off')
+      : (currentLang === 'zh' ? '开启声音' : 'Sound on');
   }
-  const langHooks = [];
-  const themeHooks = [];
 
-  // ── Language (EN default, instant ZH toggle)
-  const savedLang = (() => { try { return localStorage.getItem('pi_lang'); } catch { return null; } })();
-  let lang = qs.get('lang') || savedLang || 'en';
-  if (lang !== 'en' && lang !== 'zh') lang = 'en';
-  const applyLang = (next) => {
-    lang = next;
-    root.lang = lang === 'zh' ? 'zh-CN' : 'en';
-    document.querySelectorAll('[data-en][data-zh]').forEach((el) => {
-      el.textContent = lang === 'zh' ? el.dataset.zh : el.dataset.en;
-    });
-    document.querySelectorAll('[data-lang-btn]').forEach((b) => b.classList.toggle('is-on', b.dataset.langBtn === lang));
-    document.querySelectorAll('[data-title-en][data-title-zh]').forEach((el) => {
-      el.title = lang === 'zh' ? el.dataset.titleZh : el.dataset.titleEn;
-      if (el.hasAttribute('aria-label')) el.setAttribute('aria-label', el.title);
-    });
-    // Screenshots with an English and a Chinese interface follow the page language.
-    document.querySelectorAll('img[data-en-src][data-zh-src]').forEach((img) => {
-      const want = lang === 'zh' ? img.dataset.zhSrc : img.dataset.enSrc;
-      if (img.getAttribute('src') !== want) img.src = want;
-    });
-    try { localStorage.setItem('pi_lang', lang); } catch {}
-    langHooks.forEach((fn) => fn());
-  };
-  applyLang(lang);
-  document.querySelectorAll('[data-lang-btn]').forEach((b) => b.addEventListener('click', () => applyLang(b.dataset.langBtn)));
+  function update3DPolarityLabel() {
+    const b = $('#btn-3d-polarity');
+    if (!b) return;
+    const isDark = (manualVoidOverride ?? currentVoidProgress) > 0.5;
+    b.textContent = isDark
+      ? (currentLang === 'zh' ? '浅色山脊' : 'Light basalt')
+      : (currentLang === 'zh' ? '深空态' : 'Deep void');
+  }
 
-  // ── Theme: auto follows the OS, dark / daylight are explicit. One polarity for the whole page.
-  const qsTheme = qs.get('theme');
-  const savedTheme = (() => { try { return localStorage.getItem('pi_theme'); } catch { return null; } })();
-  const validTheme = (t) => t === 'dark' || t === 'daylight' || t === 'auto';
-  let themeMode = validTheme(qsTheme) ? qsTheme : (validTheme(savedTheme) ? savedTheme : 'auto');
-  const lightMQ = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
-  const resolveLight = (mode) => (mode === 'daylight' ? true : (mode === 'dark' ? false : Boolean(lightMQ && lightMQ.matches)));
-  let currentLightUI = resolveLight(themeMode);
-  let backdropCtrl = null;
-  const themeBtn = document.querySelector('[data-theme-cycle]');
-  const themeLabel = () => {
-    if (!themeBtn) return;
-    const map = lang === 'zh' ? { auto: '主题：跟随系统', dark: '主题：暗场', daylight: '主题：亮场' } : { auto: 'Theme: auto', dark: 'Theme: dark', daylight: 'Theme: light' };
-    themeBtn.setAttribute('aria-label', map[themeMode]);
-    themeBtn.title = map[themeMode];
-  };
-  langHooks.push(themeLabel);
-  const applyThemeMode = (next, persist) => {
-    themeMode = next;
-    currentLightUI = resolveLight(themeMode);
-    root.dataset.themeMode = themeMode;
-    root.classList.toggle('in-light', currentLightUI);
-    // Themed screenshots carry no `src` in the markup: only the file for the current polarity is ever fetched.
-    document.querySelectorAll('img[data-dark-src][data-light-src]').forEach((img) => {
-      const want = currentLightUI ? img.dataset.lightSrc : img.dataset.darkSrc;
-      if (img.getAttribute('src') !== want) img.src = want;
-    });
-    themeLabel();
-    if (persist) { try { localStorage.setItem('pi_theme', themeMode); } catch {} }
-    if (backdropCtrl) backdropCtrl.setTheme(currentLightUI ? 'daylight' : 'dark');
-    themeHooks.forEach((fn) => fn());
-  };
-  applyThemeMode(themeMode, false);
-  if (lightMQ && lightMQ.addEventListener) lightMQ.addEventListener('change', () => { if (themeMode === 'auto') applyThemeMode('auto', false); });
-  let themeVt = null;
-  let themeAsked = themeMode;
-  const reducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  if (themeBtn) {
-    const order = ['auto', 'dark', 'daylight'];
-    themeBtn.addEventListener('click', () => {
-      // Step from the mode already asked for: a second click inside a running reveal must advance, not repeat.
-      const wasLight = resolveLight(themeAsked);
-      const next = order[(order.indexOf(themeAsked) + 1) % order.length];
-      themeAsked = next;
-      // Same polarity (auto -> dark on a dark OS): nothing visible changes, so nothing animates.
-      // Otherwise the new polarity blooms from this button (View Transitions API): the DOM and
-      // the 3D backdrop change as one image. Without the API, or with reduced motion, it is an instant swap.
-      const flips = resolveLight(next) !== wasLight;
-      if (!flips || reducedMotion || isSnap || typeof document.startViewTransition !== 'function') { applyThemeMode(next, true); return; }
-      const r = themeBtn.getBoundingClientRect();
-      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-      const vw = window.innerWidth, vh = window.innerHeight;
-      root.style.setProperty('--vt-x', `${cx.toFixed(1)}px`);
-      root.style.setProperty('--vt-y', `${cy.toFixed(1)}px`);
-      root.style.setProperty('--vt-r', `${Math.ceil(Math.hypot(Math.max(cx, vw - cx), Math.max(cy, vh - cy)))}px`);
-      root.classList.add('is-theme-vt');
-      const vt = document.startViewTransition(async () => {
-        // Apply the latest request, not the one this click captured: a skipped transition still runs its
-        // callback, possibly after a newer click was already applied.
-        applyThemeMode(themeAsked, true);
-        // Images of the other polarity (plates, themed screenshots) are fetched only now. Hold the reveal until
-        // the ones on screen have pixels (600 ms at most), so the front never opens onto an empty frame.
-        const vh = window.innerHeight;
-        const pending = Array.from(document.querySelectorAll('.mobile-plate-img, img[data-dark-src][data-light-src]')).filter((img) => {
-          if (img.offsetParent === null || (img.complete && img.naturalWidth > 0)) return false;
-          const box = img.getBoundingClientRect();
-          return box.bottom > 0 && box.top < vh;
-        });
-        if (pending.length) {
-          pending.forEach((img) => { img.loading = 'eager'; });
-          await Promise.race([Promise.all(pending.map((img) => img.decode().catch(() => {}))), new Promise((done) => setTimeout(done, 600))]);
+  function setLanguage(lang, persist = true) {
+    currentLang = lang === 'zh' ? 'zh' : 'en';
+    document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+    document.documentElement.dataset.lang = currentLang;
+    if (persist) {
+      try { localStorage.setItem('pi_lang', currentLang); } catch {}
+    }
+
+    for (const el of $$('[data-en]')) {
+      el.textContent = currentLang === 'zh' ? el.dataset.zh : el.dataset.en;
+    }
+    for (const img of $$('img[data-src-en]')) {
+      img.src = currentLang === 'zh' ? img.dataset.srcZh : img.dataset.srcEn;
+    }
+    for (const btn of $$('[data-lang-btn]')) {
+      btn.classList.toggle('is-on', btn.dataset.langBtn === currentLang);
+    }
+    updateSoundLabel();
+    update3DPolarityLabel();
+    renderAgentRuntime();
+  }
+
+  for (const btn of $$('[data-lang-btn]')) {
+    btn.addEventListener('click', () => setLanguage(btn.dataset.langBtn, true));
+  }
+
+  // ── Web Audio Procedural Gravity Ambient Synth ──────────────────────────
+  function toggleSound() {
+    const btn = $('#btn-sound');
+    if (!soundPlaying) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!audioCtx) {
+          audioCtx = new AC();
+          const master = audioCtx.createGain();
+          master.gain.value = 0.0001;
+          const filter = audioCtx.createBiquadFilter();
+          filter.type = 'lowpass';
+          filter.frequency.value = 240;
+          filter.Q.value = 1.4;
+          const freqs = [55, 82.41, 110.2, 164.81];
+          const types = ['sine', 'triangle', 'sine', 'sine'];
+          const gains = [0.28, 0.10, 0.09, 0.04];
+          freqs.forEach((f, i) => {
+            const osc = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            osc.type = types[i];
+            osc.frequency.value = f;
+            g.gain.value = gains[i];
+            osc.connect(g);
+            g.connect(filter);
+            osc.start();
+          });
+          const lfo = audioCtx.createOscillator();
+          const lfoGain = audioCtx.createGain();
+          lfo.frequency.value = 0.14;
+          lfoGain.gain.value = 65;
+          lfo.connect(lfoGain);
+          lfoGain.connect(filter.frequency);
+          lfo.start();
+          filter.connect(master);
+          master.connect(audioCtx.destination);
+          audioGain = master;
+          audioFilter = filter;
         }
-      });
-      themeVt = vt;
-      // A second click before the reveal ends skips this transition: that rejects `ready`, which is expected.
-      vt.ready.catch(() => {});
-      vt.finished.finally(() => { if (themeVt === vt) { themeVt = null; root.classList.remove('is-theme-vt'); } });
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        audioGain.gain.cancelScheduledValues(audioCtx.currentTime);
+        audioGain.gain.setTargetAtTime(0.18, audioCtx.currentTime, 0.35);
+      }
+      soundPlaying = true;
+      btn.classList.add('is-playing');
+      btn.setAttribute('aria-pressed', 'true');
+    } else {
+      if (audioCtx && audioGain) {
+        audioGain.gain.cancelScheduledValues(audioCtx.currentTime);
+        audioGain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.22);
+      }
+      soundPlaying = false;
+      btn.classList.remove('is-playing');
+      btn.setAttribute('aria-pressed', 'false');
+    }
+    updateSoundLabel();
+  }
+  $('#btn-sound').addEventListener('click', toggleSound);
+
+  // ── Hero Black Hole Singularity Transition + 3D View ────────────────────
+  function applyHeroVoidState(v, snap = false) {
+    currentVoidProgress = Math.max(0, Math.min(1, v));
+    if (heroCtrl) heroCtrl.setVoidTarget(currentVoidProgress, snap);
+
+    const hideLight = currentVoidProgress > 0.34;
+    const showDark = currentVoidProgress > 0.68;
+    $('#hero-light-layer').classList.toggle('is-hidden', hideLight);
+    $('#hero-dark-layer').classList.toggle('is-visible', showDark);
+    $('#hero-dark-layer').setAttribute('aria-hidden', String(!showDark));
+    $('#hero-bottom').dataset.theme = currentVoidProgress > 0.48 ? 'dark' : 'light';
+    update3DPolarityLabel();
+
+    if (audioFilter && audioCtx && soundPlaying) {
+      audioFilter.frequency.setTargetAtTime(showDark ? 170 : 270, audioCtx.currentTime, 0.3);
+    }
+  }
+
+  function syncScrollState() {
+    const heroStage = $('#hero-stage');
+    const rect = heroStage.getBoundingClientRect();
+    const scrollable = Math.max(1, heroStage.offsetHeight - window.innerHeight);
+    const heroProgress = Math.max(0, Math.min(1, -rect.top / scrollable));
+
+    if (heroCtrl) heroCtrl.setPaused(rect.bottom < -40);
+    if (manualVoidOverride === null) {
+      const voidP = Math.max(0, Math.min(1, (heroProgress - 0.22) / 0.48));
+      applyHeroVoidState(voidP);
+    }
+
+    const nav = $('#site-nav');
+    const wfRect = $('#workflow').getBoundingClientRect();
+    const toolRect = $('#tooling').getBoundingClientRect();
+    const speedRect = $('#speed').getBoundingClientRect();
+    const swRect = $('#software').getBoundingClientRect();
+    let navDark = false;
+    if (rect.bottom > 60) navDark = currentVoidProgress > 0.48;
+    else if (wfRect.bottom > 60) navDark = true;
+    else if (toolRect.bottom > 60) navDark = false;
+    else if (speedRect.bottom > 60) navDark = true;
+    else if (swRect.bottom > 60) navDark = false;
+    nav.dataset.theme = navDark ? 'dark' : 'light';
+  }
+
+  window.addEventListener('scroll', syncScrollState, { passive: true });
+  window.addEventListener('resize', syncScrollState, { passive: true });
+
+  $('#btn-explore').addEventListener('click', () => {
+    if (currentVoidProgress < 0.5) {
+      const heroStage = $('#hero-stage');
+      const targetY = heroStage.offsetTop + (heroStage.offsetHeight - window.innerHeight) * 0.85;
+      window.scrollTo({ top: targetY, behavior: 'smooth' });
+    } else {
+      $('#workflow').scrollIntoView({ behavior: 'smooth' });
+    }
+  });
+
+  function set3DView(active) {
+    view3DActive = !!active;
+    document.body.classList.toggle('is-3d-view', view3DActive);
+    $('#btn-3d-view').setAttribute('aria-pressed', String(view3DActive));
+    $('#view3d-hud').classList.toggle('is-open', view3DActive);
+    $('#view3d-hud').setAttribute('aria-hidden', String(!view3DActive));
+    if (!view3DActive) manualVoidOverride = null;
+    if (heroCtrl) heroCtrl.setView3D(view3DActive);
+    syncScrollState();
+  }
+
+  $('#btn-3d-view').addEventListener('click', () => set3DView(!view3DActive));
+  $('#btn-3d-exit').addEventListener('click', () => set3DView(false));
+  $('#btn-3d-polarity').addEventListener('click', () => {
+    const next = (manualVoidOverride ?? currentVoidProgress) > 0.5 ? 0 : 1;
+    manualVoidOverride = next;
+    applyHeroVoidState(next);
+    syncScrollState();
+  });
+
+  const heroCanvas = $('#hero-canvas');
+  let dragging3D = false, lastDragX = 0, lastDragY = 0;
+  heroCanvas.addEventListener('pointerdown', (e) => {
+    if (!view3DActive) return;
+    dragging3D = true;
+    lastDragX = e.clientX;
+    lastDragY = e.clientY;
+    heroCanvas.setPointerCapture(e.pointerId);
+  });
+  heroCanvas.addEventListener('pointermove', (e) => {
+    if (!dragging3D || !heroCtrl) return;
+    heroCtrl.setOrbitDelta((e.clientX - lastDragX) * 0.011, (e.clientY - lastDragY) * 0.009);
+    lastDragX = e.clientX;
+    lastDragY = e.clientY;
+  });
+  heroCanvas.addEventListener('pointerup', () => { dragging3D = false; });
+  heroCanvas.addEventListener('pointercancel', () => { dragging3D = false; });
+
+  // ── Section 01: Workflow Steps + Split Comparison Slider ────────────────
+  const wfCompare = $('#wf-compare');
+  const wfParallel = $('#wf-parallel');
+  const cmpHandle = $('#cmp-handle');
+  let splitPct = 70;
+
+  function setSplit(pct) {
+    splitPct = Math.max(8, Math.min(92, pct));
+    wfCompare.style.setProperty('--split', `${splitPct.toFixed(1)}%`);
+    cmpHandle.setAttribute('aria-valuenow', String(Math.round(splitPct)));
+  }
+  setSplit(70);
+
+  let draggingSplit = false;
+  function updateSplitFromClientX(clientX) {
+    const r = wfCompare.getBoundingClientRect();
+    if (r.width <= 0) return;
+    setSplit(((clientX - r.left) / r.width) * 100);
+  }
+  wfCompare.addEventListener('pointerdown', (e) => {
+    draggingSplit = true;
+    wfCompare.setPointerCapture(e.pointerId);
+    updateSplitFromClientX(e.clientX);
+  });
+  wfCompare.addEventListener('pointermove', (e) => {
+    if (draggingSplit) updateSplitFromClientX(e.clientX);
+  });
+  wfCompare.addEventListener('pointerup', () => { draggingSplit = false; });
+  wfCompare.addEventListener('pointercancel', () => { draggingSplit = false; });
+  cmpHandle.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); setSplit(splitPct - 4); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); setSplit(splitPct + 4); }
+    else if (e.key === 'Home') { e.preventDefault(); setSplit(8); }
+    else if (e.key === 'End') { e.preventDefault(); setSplit(92); }
+  });
+
+  function selectWorkflowStep(step) {
+    for (const btn of $$('[data-wf-step]')) {
+      const on = btn.dataset.wfStep === step;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-selected', String(on));
+    }
+    const dragHint = $('#wf-drag-hint');
+    const checkMs = `${Number(awData.median_check_ms.pion).toFixed(1)} ms`;
+    const buildMs = fmtBuildMs(awData.build.pion.ms);
+    if (step === 'parallel') {
+      wfCompare.hidden = true;
+      wfParallel.hidden = false;
+      if (dragHint) dragHint.hidden = true;
+      $('#wf-win-title').textContent = 'pionc build --worktrees 5 / global CAS';
+      $('#wf-win-time').textContent = buildMs;
+      requestAnimationFrame(() => wfParallel.classList.add('is-live'));
+    } else {
+      wfParallel.hidden = true;
+      wfParallel.classList.remove('is-live');
+      wfCompare.hidden = false;
+      if (dragHint) dragHint.hidden = false;
+      $('#wf-win-title').textContent = step === 'fix'
+        ? 'pionc check --json / after machine edit'
+        : 'pionc check --json / src/main.pion';
+      $('#wf-win-time').textContent = checkMs;
+      setSplit(step === 'fix' ? 24 : 72);
+    }
+  }
+  for (const btn of $$('[data-wf-step]')) {
+    btn.addEventListener('click', () => selectWorkflowStep(btn.dataset.wfStep));
+  }
+
+  // ── Section 02: 3D Laptop Running 3-Column Agent Runtime (Live from #aw-data + at-work-scene.mjs) ──
+  function modeSummary(mode) {
+    const zh = currentLang === 'zh';
+    const ext = EXT[mode];
+    const cmd = CHECK[mode];
+    const medMs = awData.median_check_ms[mode];
+    const b = awData.build[mode];
+    const classes = awData.classes;
+    const modePlan = plan(awData, mode);
+    const missed = classes.filter((c) => c.by[mode].outcome === 'missed').length;
+    const caught = classes.length - missed;
+    const allMed = Object.values(awData.median_check_ms).filter((v) => typeof v === 'number');
+    const allBuilds = Object.values(awData.build);
+    const maxCheck = Math.max(...allMed, 1);
+    const maxBuild = Math.max(...allBuilds.map((x) => x.ms), 1);
+    const maxMb = Math.max(...allBuilds.map((x) => x.mb), 1);
+    const checkStr = medMs < 20 ? `${Number(medMs).toFixed(1)} ms` : `${Math.round(medMs)} ms`;
+    const cacheLabel = zh ? `源码树 ${Number(b.mb).toFixed(2)} MB` : `${Number(b.mb).toFixed(2)} MB in checkouts`;
+    const cacheShort = `${Number(b.mb).toFixed(2)} MB`;
+    const pill = missed > 0
+      ? (zh ? `${missed} 项漏过` : `${missed} not caught`)
+      : (zh ? `${caught}/${classes.length} 拦住` : `${caught}/${classes.length} caught`);
+    const stepFor = (idx) => {
+      const cls = classes[idx];
+      const label = zh ? cls.zh : cls.en;
+      const o = cls.by[mode].outcome;
+      if (o === 'fixed') return { res: zh ? `${label} → 编译器自动修复（0 次重试）` : `${label} → Fixed by compiler (0 retries)`, cls: 'is-ok' };
+      if (o === 'offered') return { res: zh ? `${label} → 提供改法 / 复查通过` : `${label} → Fix offered / recheck`, cls: 'is-warn' };
+      if (o === 'missed') return { res: zh ? `${label} → 未拦住 / 按原样交付` : `${label} → not caught / ships as written`, cls: 'is-err' };
+      return { res: zh ? `${label} → 无自动改法 / agent 需重试` : `${label} → No machine edit / agent retries`, cls: 'is-warn' };
+    };
+    const buildRes = mode === 'pion'
+      ? { res: zh ? '5 个工作区全绿 / 源码树 0.00 MB 残留' : 'All 5 green / 0.00 MB left in checkouts', cls: 'is-ok' }
+      : mode === 'rust'
+        ? { res: zh ? `工作区残留 ${Number(b.mb).toFixed(2)} MB 构建产物` : `${Number(b.mb).toFixed(2)} MB build artifacts in checkouts`, cls: 'is-warn' }
+        : { res: zh ? `${missed} 类错误未拦住 / 按原样交付` : `${missed} classes not caught / ship as written`, cls: 'is-err' };
+    const runPrefix = zh ? '运行' : 'Ran';
+    const buildCmd = mode === 'pion'
+      ? (zh ? '构建 5 工作区 / 共享 CAS' : 'Built 5 checkouts / shared CAS')
+      : mode === 'rust'
+        ? (zh ? '构建 5 工作区 / 各自 target/' : 'Built 5 checkouts / per-tree target/')
+        : (zh ? '构建 5 工作区 / Go 共享缓存' : 'Built 5 checkouts / shared Go cache');
+    const agentMissed = modePlan.agents.map((ag) => ag.steps.some((s) => s.hides != null));
+    return {
+      ext, cmd, checkStr,
+      checkPct: Math.max(4, Math.round((medMs / maxCheck) * 100)),
+      buildStr: fmtBuildMs(b.ms),
+      buildPct: Math.max(8, Math.round((b.ms / maxBuild) * 100)),
+      cacheLabel, cacheShort,
+      cachePct: b.mb > 0 ? Math.max(6, Math.round((b.mb / maxMb) * 100)) : 0,
+      cacheHeavy: b.mb > 0,
+      pill, pillWarn: missed > 0,
+      agentMissed,
+      steps: [
+        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E01', ...stepFor(0) },
+        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E09', ...stepFor(8) },
+        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E03', ...stepFor(2) },
+        { cmd: buildCmd, ms: fmtBuildMs(b.ms), ...buildRes },
+      ],
+    };
+  }
+
+  function renderAgentRuntime() {
+    if (!awData) return;
+    const m = modeSummary(arMode);
+    for (const b of $$('[data-ar-mode]')) {
+      b.classList.toggle('is-active', b.dataset.arMode === arMode);
+    }
+    $('#ar-feed-file').textContent = `agent-1 / upload.${m.ext}`;
+    const pill = $('#ar-feed-pill');
+    pill.textContent = m.pill;
+    pill.classList.toggle('is-warn', m.pillWarn);
+
+    const cacheVal = $('#ar-cache-val');
+    cacheVal.textContent = m.cacheLabel;
+    cacheVal.classList.toggle('is-heavy', m.cacheHeavy);
+
+    $('#ar-wt-list').innerHTML = TASKS.map((wt, idx) => {
+      const doneAt = 0.22 + idx * 0.16;
+      const isDone = arProgress >= doneAt;
+      const isRun = !isDone && arProgress >= doneAt - 0.18;
+      const hasMiss = isDone && m.agentMissed[idx];
+      const stCls = hasMiss ? 'is-warn' : isDone ? 'is-ok' : isRun ? 'is-run' : '';
+      const sel = idx === 0 ? ' is-selected' : '';
+      const lbl = currentLang === 'zh' ? wt.zh : wt.en;
+      const id = `wt-0${idx + 1}`;
+      return `<div class="ar-wt ${stCls}${sel}">
+        <span class="ar-wt-dot"></span>
+        <div>
+          <div class="ar-wt-name mono">${id} / ${wt.stem}</div>
+          <div class="ar-wt-task">${lbl}</div>
+        </div>
+      </div>`;
+    }).join('');
+
+    const taskTitle = currentLang === 'zh'
+      ? `任务：${TASKS[0].zh} (upload.${m.ext})`
+      : `Task: ${TASKS[0].en} (upload.${m.ext})`;
+    $('#ar-feed').innerHTML = `<div class="ar-task-bubble">${taskTitle}</div>` + m.steps.map((st, idx) => {
+      const shown = arProgress >= 0.15 + idx * 0.22 ? ' is-shown' : '';
+      return `<div class="ar-step${shown}">
+        <div class="ar-step-top mono"><span class="ar-step-cmd">${st.cmd}</span><span class="ar-step-ms">${st.ms}</span></div>
+        <div class="ar-step-res ${st.cls}">${st.res}</div>
+      </div>`;
+    }).join('');
+
+    const stText = currentLang === 'zh'
+      ? { fixed: '已自动修复', offered: '提供改法', nofix: '需重试', missed: '未拦住' }
+      : { fixed: 'fixed', offered: 'offered', nofix: 'retry', missed: 'not caught' };
+    $('#ar-checks').innerHTML = awData.classes.map((cls, idx) => {
+      const o = cls.by[arMode].outcome;
+      const vis = arProgress >= 0.1 + (idx / awData.classes.length) * 0.78;
+      const num = String(cls.n).padStart(2, '0');
+      const label = currentLang === 'zh' ? cls.short_zh : cls.short_en;
+      return `<div class="ar-chk mono" data-ar-class="${cls.key}" data-ar-outcome="${o}">
+        <span class="ar-chk-name">${num} ${label}</span>
+        <span class="ar-chk-st is-${vis ? o : 'pending'}">${vis ? stText[o] : '…'}</span>
+      </div>`;
+    }).join('');
+
+    const isSlow = arMode !== 'pion';
+    const lbls = currentLang === 'zh' ? ['检查', '5 工作区', '源码残留'] : ['Check', '5 builds', 'In-tree'];
+    $('#ar-bars').innerHTML = `
+      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i class="${isSlow ? 'is-slow' : ''}" style="width:${m.checkPct}%"></i></span><span class="ar-bar-val">${m.checkStr}</span></div>
+      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i class="${isSlow ? 'is-slow' : ''}" style="width:${m.buildPct}%"></i></span><span class="ar-bar-val">${m.buildStr}</span></div>
+      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i class="${m.cacheHeavy ? 'is-slow' : ''}" style="width:${m.cachePct}%"></i></span><span class="ar-bar-val">${m.cacheShort}</span></div>
+    `;
+  }
+
+  function setAgentMode(mode, replay = false) {
+    arMode = ['pion', 'rust', 'go'].includes(mode) ? mode : 'pion';
+    clearInterval(arReplayTimer);
+    if (replay) {
+      arProgress = 0.05;
+      renderAgentRuntime();
+      arReplayTimer = setInterval(() => {
+        arProgress = Math.min(1.0, arProgress + 0.12);
+        renderAgentRuntime();
+        if (arProgress >= 1.0) clearInterval(arReplayTimer);
+      }, 180);
+    } else {
+      arProgress = 1.0;
+      renderAgentRuntime();
+    }
+  }
+
+  for (const b of $$('[data-ar-mode]')) {
+    b.addEventListener('click', () => setAgentMode(b.dataset.arMode, false));
+  }
+  $('#btn-ar-replay').addEventListener('click', () => setAgentMode(arMode, true));
+  renderAgentRuntime();
+
+  // ── Exact Projective matrix3d() Screen Mapping onto Studio Laptop Chassis ──
+  // Measured inset black-glass corners [TL, TR, BR, BL] on laptop-studio-chassis.webp (966x674)
+  const SCREEN_UV = [
+    [0.067692, 0.105326],
+    [0.594465, 0.071764],
+    [0.651348, 0.584880],
+    [0.125220, 0.683527],
+  ];
+  const SCREEN_W = 760;
+  const SCREEN_H = 475;
+
+  function solveHomographyMatrix3d(w, h, dst) {
+    const src = [[0, 0], [w, 0], [w, h], [0, h]];
+    const A = [];
+    const b = [];
+    for (let i = 0; i < 4; i++) {
+      const [sx, sy] = src[i];
+      const [dx, dy] = dst[i];
+      A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
+      b.push(dx);
+      A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
+      b.push(dy);
+    }
+    // 8x8 Gaussian elimination with partial pivoting
+    const n = 8;
+    const M = A.map((row, i) => [...row, b[i]]);
+    for (let col = 0; col < n; col++) {
+      let piv = col;
+      for (let r = col + 1; r < n; r++) {
+        if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+      }
+      [M[col], M[piv]] = [M[piv], M[col]];
+      const diag = M[col][col];
+      if (Math.abs(diag) < 1e-12) return null;
+      for (let c = col; c <= n; c++) M[col][c] /= diag;
+      for (let r = 0; r < n; r++) {
+        if (r === col) continue;
+        const f = M[r][col];
+        for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
+      }
+    }
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = M.map((row) => row[n]);
+    // CSS matrix3d is column-major 4x4: [m11,m12,m13,m14, m21,m22,m23,m24, m31,m32,m33,m34, m41,m42,m43,m44]
+    const m = [
+      h0, h3, 0, h6,
+      h1, h4, 0, h7,
+      0,  0,  1, 0,
+      h2, h5, 0, 1,
+    ];
+    return `matrix3d(${m.map((v) => Number(v.toFixed(8))).join(',')})`;
+  }
+
+  const chassisWrap = $('#laptop-chassis-wrap');
+  const arApp = $('#ar-app');
+  const glassGlare = $('#laptop-glass-glare');
+
+  function updateLaptopScreenTransform() {
+    if (!chassisWrap || !arApp) return;
+    if (window.innerWidth <= 860) {
+      arApp.classList.remove('is-mapped');
+      arApp.style.transform = '';
+      return;
+    }
+    const cw = chassisWrap.clientWidth;
+    const ch = chassisWrap.clientHeight;
+    if (cw < 40 || ch < 40) return;
+    const dst = SCREEN_UV.map(([u, v]) => [u * cw, v * ch]);
+    const mat = solveHomographyMatrix3d(SCREEN_W, SCREEN_H, dst);
+    if (mat) {
+      arApp.classList.add('is-mapped');
+      arApp.style.transform = mat;
+    }
+  }
+
+  updateLaptopScreenTransform();
+  if (typeof ResizeObserver !== 'undefined' && chassisWrap) {
+    new ResizeObserver(updateLaptopScreenTransform).observe(chassisWrap);
+  }
+  window.addEventListener('resize', updateLaptopScreenTransform, { passive: true });
+
+  const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  if (chassisWrap && glassGlare) {
+    chassisWrap.addEventListener('pointermove', (e) => {
+      if (reducedMotionMQ && reducedMotionMQ.matches) return;
+      const r = chassisWrap.getBoundingClientRect();
+      const nx = ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1;
+      glassGlare.style.setProperty('--glare-angle', `${(122 + nx * 14).toFixed(1)}deg`);
+    }, { passive: true });
+    chassisWrap.addEventListener('pointerleave', () => {
+      glassGlare.style.setProperty('--glare-angle', '122deg');
     });
   }
 
-  // ── Copy buttons
-  const copyText = async (text) => {
+  // ── Copy Button (Fixed-Width Copy -> Copied, verified write + sr-only status) ──
+  async function copyText(text) {
     try {
-      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
     } catch {}
     try {
-      const back = document.activeElement;
       const ta = document.createElement('textarea');
       ta.value = text;
       ta.setAttribute('readonly', '');
-      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
       document.body.appendChild(ta);
       ta.select();
       const ok = document.execCommand('copy');
-      ta.remove();
-      if (back && typeof back.focus === 'function') back.focus({ preventScroll: true });
-      return ok;
-    } catch { return false; }
-  };
-  // The visible tag swap is decoration (aria-hidden); assistive tech hears it from this status region.
-  const copyStatus = document.createElement('div');
-  copyStatus.className = 'sr-only';
-  copyStatus.setAttribute('role', 'status');
-  document.body.appendChild(copyStatus);
-  // [data-copy-say] copies the paragraph shown in the current language, as plain text.
-  const sayText = (box) => {
-    const p = box.querySelector(`.say-text[lang="${lang === 'zh' ? 'zh-CN' : 'en'}"]`);
-    return p ? p.textContent.replace(/\s+/g, ' ').trim() : '';
-  };
-  document.querySelectorAll('[data-copy], [data-copy-say]').forEach((btn) => {
-    let timer = 0;
-    btn.addEventListener('click', async (ev) => {
-      // A link inside the block is followed, not copied.
-      if (ev.target.closest('a')) return;
-      // A drag-select inside a multi-line block is the reader copying part of it by hand.
-      if (btn.classList.contains('is-multi') && !ev.target.closest('.copy-tag') && String(window.getSelection() || '').length) return;
-      // Only say "Copied" when something reached the clipboard.
-      if (!(await copyText(btn.hasAttribute('data-copy-say') ? sayText(btn) : btn.dataset.copy))) return;
-      btn.classList.add('is-copied');
-      copyStatus.textContent = lang === 'zh' ? '已复制' : 'Copied';
-      clearTimeout(timer);
-      timer = setTimeout(() => { btn.classList.remove('is-copied'); copyStatus.textContent = ''; }, 1400);
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch {
+      return false;
+    }
+  }
+  const copyBtn = $('#btn-copy');
+  const copyStatus = $('#copy-status');
+  let copyTimer = 0;
+  copyBtn.addEventListener('click', async () => {
+    const text = $('#copy-prompt').textContent.trim();
+    const ok = await copyText(text);
+    if (!ok) return;
+    copyBtn.classList.add('is-copied');
+    if (copyStatus) copyStatus.textContent = currentLang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard';
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyBtn.classList.remove('is-copied');
+      if (copyStatus) copyStatus.textContent = '';
+    }, 1800);
+  });
+
+  // Initialize language from URL (?lang=en|zh) or localStorage('pi_lang')
+  let initLang = 'en';
+  try {
+    const qLang = new URLSearchParams(window.location.search).get('lang');
+    if (qLang === 'zh' || qLang === 'en') initLang = qLang;
+    else {
+      const saved = localStorage.getItem('pi_lang');
+      if (saved === 'zh' || saved === 'en') initLang = saved;
+    }
+  } catch {}
+  if (initLang !== 'en') setLanguage(initLang, false);
+
+  const readyPromise = (async () => {
+    heroCtrl = await mountHeroSculpture({
+      canvas: heroCanvas,
+      wasmUrl: WASM_URL,
+      heroBgUrl: './assets/bg-hero-basalt-light.webp',
+      heroDepthUrl: './assets/bg-hero-basalt-depth.webp',
     });
-  });
+    syncScrollState();
+  })();
 
-  // ── Segmented controls: one selection pill that slides between segments (never two pills cross-fading).
-  // A clipped overlay repeats the labels in the selected colours, so text inverts exactly where the pill is.
-  const segs = [];
-  const measureSeg = (seg) => {
-    const on = seg.el.querySelector(':scope > .is-on');
-    if (!on) return;
-    // Fractional boxes: offsetLeft/offsetWidth round each side on its own and leave the pill a pixel off.
-    const box = seg.el.getBoundingClientRect();
-    const r = on.getBoundingClientRect();
-    seg.el.style.setProperty('--seg-l', `${(r.left - box.left).toFixed(2)}px`);
-    seg.el.style.setProperty('--seg-r', `${(box.right - r.right).toFixed(2)}px`);
+  window.__pionSite = {
+    ready: () => readyPromise,
+    setLang: (l) => setLanguage(l, true),
+    setVoid: (v, snap = false) => { manualVoidOverride = v; applyHeroVoidState(v, snap); syncScrollState(); },
+    releaseVoid: () => { manualVoidOverride = null; syncScrollState(); },
+    set3DView: (a) => set3DView(a),
+    orbit: (dyaw, dpitch) => heroCtrl && heroCtrl.setOrbitDelta(dyaw, dpitch),
+    selectWorkflow: (s) => selectWorkflowStep(s),
+    setSplit: (p) => setSplit(p),
+    setAgentMode: (m, replay = false) => setAgentMode(m, replay),
+    setAgentProgress: (p) => { arProgress = Math.max(0, Math.min(1, p)); renderAgentRuntime(); },
+    toggleSound: () => toggleSound(),
+    stepHero: (dt = 1 / 60) => heroCtrl && heroCtrl.stepDeterministic(dt),
+    getStats: () => ({
+      hero: heroCtrl ? heroCtrl.getStats() : null,
+      lang: currentLang,
+      soundPlaying,
+      view3DActive,
+      splitPct,
+      arMode,
+    }),
   };
-  const syncSegs = () => segs.forEach(measureSeg);
-  document.querySelectorAll('.seg').forEach((el) => {
-    const items = Array.from(el.children);
-    const hi = document.createElement('div');
-    hi.className = 'seg-hi';
-    hi.setAttribute('aria-hidden', 'true');
-    for (const it of items) {
-      const sp = document.createElement('span');
-      sp.textContent = it.textContent;
-      if (it.dataset.en && it.dataset.zh) { sp.dataset.en = it.dataset.en; sp.dataset.zh = it.dataset.zh; }
-      hi.appendChild(sp);
-    }
-    el.appendChild(hi);
-    const seg = { el };
-    segs.push(seg);
-    measureSeg(seg);
-    el.classList.add('has-thumb');
-    new MutationObserver(() => measureSeg(seg)).observe(el, { subtree: true, attributes: true, attributeFilter: ['class'] });
-    if ('ResizeObserver' in window) new ResizeObserver(() => measureSeg(seg)).observe(el);
-  });
-  langHooks.push(syncSegs);
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncSegs);
-  // The first placement is a fact, not an event: arm the slide only after it has been painted.
-  requestAnimationFrame(() => requestAnimationFrame(() => segs.forEach((seg) => seg.el.classList.add('is-armed'))));
-
-  // ── Compile speed and binary size: written into the page in their end state; the script replays the
-  // terminal sessions in the page's language as each section comes near.
-  const csCards = ['ba', 'cs-race', 'cs-size', 'rt-line'].map((id) => document.getElementById(id)).filter(Boolean);
-  if (csCards.length) {
-    const loadSections = () => import('./sections.mjs').then((m) => m.initSections({ getLang: () => lang, langHooks, still: isSnap || reducedMotion }));
-    if (isSnap || !('IntersectionObserver' in window)) loadSections();
-    else {
-      const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); loadSections(); } }, { rootMargin: '200px 0px' });
-      csCards.forEach((c) => io.observe(c));
-    }
-  }
-
-  // ── At work: the generator wrote Pion's end state into the page; the scene script loads as the section
-  // comes near, redraws the window in the page's language and plays it (the end state at once when motion is reduced).
-  const awWin = document.getElementById('aw');
-  if (awWin) {
-    const loadAtWork = () => import('./at-work.mjs').then((m) => m.initAtWork({ getLang: () => lang, langHooks, still: isSnap || reducedMotion }));
-    if (isSnap || !('IntersectionObserver' in window)) loadAtWork();
-    else {
-      const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); loadAtWork(); } }, { rootMargin: '200px 0px' });
-      io.observe(awWin);
-    }
-  }
-
-  // The hero's 0 MB links to the build table (#cas), folded inside the at-work scene: open what folds it
-  // (for browsers that do not open <details> for a fragment themselves).
-  const openCas = () => {
-    const t = location.hash === '#cas' && document.getElementById('cas');
-    if (!t) return;
-    let shut = false;
-    for (let d = t.parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS' && !d.open) { d.open = true; shut = true; }
-    if (shut) t.scrollIntoView();
-  };
-  window.addEventListener('hashchange', openCas);
-  openCas();
-
-  // ── The fix example plays once, when its line and the status under it are in view below the top bar
-  // (the task and the word are simply there meanwhile), and again from its button. On a screen too short
-  // to hold them it is simply at its end. The waiting state is armed here,
-  // so a page whose script never got this far shows the end state too.
-  const fixEx = document.querySelector('.awx');
-  if (fixEx) {
-    const pair = fixEx.querySelector('.awx-pair');
-    const bar = document.querySelector('.topbar');
-    const barH = () => (bar ? Math.ceil(bar.getBoundingClientRect().height) : 0);
-    const fits = () => pair.getBoundingClientRect().height <= innerHeight - barH();
-    if (isSnap || reducedMotion || !pair || !('IntersectionObserver' in window) || !fits()) fixEx.classList.add('is-play');
-    else {
-      // Only the status on screen is read out: the mistake while it waits, the passed check once it plays.
-      const say = (passed) => { fixEx.querySelector('.awx-bad').setAttribute('aria-hidden', String(passed)); fixEx.querySelector('.awx-ok').setAttribute('aria-hidden', String(!passed)); };
-      fixEx.classList.add('is-armed');
-      say(false);
-      // While it waits, a new window size or top bar re-aims the observer; no longer fitting, it just shows.
-      let io = null, ro = null;
-      const done = () => { if (io) io.disconnect(); if (ro) ro.disconnect(); removeEventListener('resize', aim); fixEx.classList.add('is-play'); say(true); };
-      function aim() {
-        if (io) io.disconnect();
-        if (!fits()) { fixEx.classList.remove('is-armed'); done(); return; } // no room: the end, at once
-        io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting && e.intersectionRatio >= 0.99)) done(); }, { rootMargin: `-${barH()}px 0px 0px 0px`, threshold: 0.99 });
-        io.observe(pair);
-      }
-      // Play it again: back to the start for one frame, then the same run.
-      const again = fixEx.querySelector('.awx-again');
-      if (again) again.addEventListener('click', () => { fixEx.classList.remove('is-play'); void fixEx.offsetWidth; done(); });
-      addEventListener('resize', aim);
-      if (bar && 'ResizeObserver' in window) { let first = true; ro = new ResizeObserver(() => { if (first) { first = false; return; } aim(); }); ro.observe(bar); }
-      aim();
-    }
-  }
-
-  // ── Scroll-triggered reveals
-  const reveals = Array.from(document.querySelectorAll('.reveal'));
-  if (isSnap || !('IntersectionObserver' in window)) {
-    reveals.forEach((el) => el.classList.add('is-in'));
-  } else {
-    const io = new IntersectionObserver((entries) => {
-      for (const e of entries) if (e.isIntersecting) { e.target.classList.add('is-in'); io.unobserve(e.target); }
-    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.06 });
-    reveals.forEach((el) => io.observe(el));
-  }
-
-  // ── Primary nav: mark the section under the reading line (sections without a nav entry mark nothing)
-  const spyLinks = new Map();
-  document.querySelectorAll('.nav-links a[href^="#"]').forEach((a) => {
-    const sec = document.getElementById(a.getAttribute('href').slice(1));
-    if (sec) spyLinks.set(sec, a);
-  });
-  if (spyLinks.size && 'IntersectionObserver' in window && !isSnap) {
-    const stops = Array.from(document.querySelectorAll('main > section, .mid > section'));
-    const live = new Set();
-    const spy = new IntersectionObserver((es) => {
-      for (const e of es) { if (e.isIntersecting) live.add(e.target); else live.delete(e.target); }
-      let cur = null;
-      for (const sec of stops) if (live.has(sec)) cur = sec;
-      spyLinks.forEach((a, sec) => {
-        const on = sec === cur;
-        a.classList.toggle('is-current', on);
-        if (on) a.setAttribute('aria-current', 'location'); else a.removeAttribute('aria-current');
-      });
-    }, { rootMargin: '-42% 0px -57% 0px' });
-    stops.forEach((sec) => spy.observe(sec));
-  }
-
-  // ── Scroll choreography (rAF-coalesced, zero layout reads during scroll)
-  const heroEl = document.getElementById('top');
-  const progressEl = document.querySelector('.topbar-progress');
-  let lastY = -1, scrollRaf = 0, cachedMaxS = 1;
-  const refreshDocH = () => { cachedMaxS = Math.max(1, root.scrollHeight - (window.innerHeight || 900)); };
-  const updateScrollChoreo = () => {
-    scrollRaf = 0;
-    const sy = window.scrollY;
-    if (Math.abs(sy - lastY) < 0.5) return;
-    lastY = sy;
-    const vh = window.innerHeight || 900;
-    root.classList.toggle('is-scrolled', sy > 24);
-    if (progressEl) progressEl.style.setProperty('--scroll-p', clamp01(sy / cachedMaxS).toFixed(4));
-    if (heroEl && sy < vh * 1.2) heroEl.style.setProperty('--hero-p', clamp01(sy / (vh * 0.9)).toFixed(3));
-  };
-  const scheduleScroll = () => { if (!scrollRaf) scrollRaf = requestAnimationFrame(updateScrollChoreo); };
-  window.addEventListener('scroll', scheduleScroll, { passive: true });
-  window.addEventListener('resize', () => { refreshDocH(); lastY = -1; scheduleScroll(); }, { passive: true });
-  refreshDocH();
-  updateScrollChoreo();
-
-  // ── Backdrop. Phones and narrow windows show the pre-rendered studio plates and never download the WebGL
-  // sculpture module; everything else mounts the live 3D backdrop (locked v18 obsidian sculpture + v24 lensing).
-  // The inline boot script in <head> already made this choice before first paint; the same test runs here
-  // only when that script did not.
-  const bootChoice = root.dataset.backdrop;
-  const coarse = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-  const usePlates = bootChoice ? bootChoice === 'plates' : (qs.get('plate') !== '1' && (coarse || window.innerWidth <= 900));
-  const canvas = document.getElementById('bg-canvas');
-  const mountWebgl = async () => {
-    if (!canvas) return;
-    const { mountSculptureBackdrop } = await import('./sculpture-hero.mjs');
-    const mountedLight = currentLightUI;
-    const ctrl = await mountSculptureBackdrop({
-      canvas,
-      sculpture,
-      wasmUrl: './assets/brand_rt.wasm?v=__BRAND_RT_VERSION__',
-      initialTheme: mountedLight ? 'daylight' : 'dark',
-      onScrollFrame: () => updateScrollChoreo(),
-      onReady: ({ firstFrameMs, sizeKB, wasmActive, mode }) => { window.__siteReady = { brandKey, firstFrameMs, sizeKB, wasmActive, mode }; },
-    });
-    backdropCtrl = ctrl;
-    // The theme may have been switched while the module and its Wasm were still loading.
-    if (currentLightUI !== mountedLight) ctrl.setTheme(currentLightUI ? 'daylight' : 'dark');
-  };
-  if (usePlates) {
-    const t0 = performance.now();
-    root.classList.add('is-mobile-plates');
-    const plateEls = Array.from(document.querySelectorAll('.mobile-plate-img'));
-    let scheduled = false;
-    const drift = () => {
-      scheduled = false;
-      if (reducedMotion) return;
-      const vh = window.innerHeight || 844;
-      for (const img of plateEls) {
-        const r = img.parentElement.getBoundingClientRect();
-        const p = Math.max(-1, Math.min(1, (r.top + r.height * 0.5 - vh * 0.5) / vh));
-        img.style.transform = `translate3d(0, ${(p * -14).toFixed(1)}px, 0) scale(${(1.03 - Math.abs(p) * 0.03).toFixed(3)})`;
-      }
-    };
-    const scheduleDrift = () => { if (!scheduled) { scheduled = true; requestAnimationFrame(drift); } };
-    window.addEventListener('scroll', scheduleDrift, { passive: true });
-    window.addEventListener('resize', scheduleDrift, { passive: true });
-    drift();
-    // A plate that was display:none has no box until its polarity is shown: place it when the theme changes.
-    backdropCtrl = { setTheme() { drift(); } };
-    window.__siteReady = { brandKey, firstFrameMs: Math.round(performance.now() - t0), sizeKB: '0.0', wasmActive: false, mode: 'mobile-plates' };
-    // A desktop window that merely started narrow: once it is widened past the breakpoint the plates give way
-    // to the live backdrop (their <picture> sources go blank there), instead of leaving the hero empty.
-    if (!coarse) {
-      const widen = () => {
-        if (window.innerWidth <= 900) return;
-        window.removeEventListener('resize', widen);
-        window.removeEventListener('scroll', scheduleDrift);
-        window.removeEventListener('resize', scheduleDrift);
-        root.classList.remove('is-mobile-plates');
-        root.dataset.backdrop = 'webgl';
-        mountWebgl();
-      };
-      window.addEventListener('resize', widen, { passive: true });
-    }
-  } else {
-    await mountWebgl();
-  }
 }
