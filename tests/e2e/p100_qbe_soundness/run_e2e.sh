@@ -1314,4 +1314,5 @@ ir_lh = section(c_path, "crash_cross_phi_partial2", "> After CFG simplification:
 assert "@h" in ir_lh and "phi" in ir_lh, f"expected loop header @h in crash_cross_phi_partial2 to remain unthreaded:\n{ir_lh}"
 print("p100 sroa_jmp IR assertions (-d M / -d C): OK")
 PY
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp)"
+sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color)"

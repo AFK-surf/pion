@@ -839,6 +839,7 @@ func(Fn *fn)
 	fillcfg(fn);
 	simpljmp(fn);
 	fillcfg(fn);
+	compact_spill_slots(fn);
 	if (strcmp(T.name, "arm64_apple") == 0)
 		replicatedispatch(fn);
 	assert(fn->rpo[0] == fn->start);
