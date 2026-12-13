@@ -669,3 +669,563 @@ simplcfg(Fn *fn)
 		printfn(fn, stderr);
 	}
 }
+
+static int
+is_pure_int_op(Ins *i)
+{
+	int op = i->op;
+
+	if (optab[op].pinned || KBASE(i->cls) != 0)
+		return 0;
+	if (op == Odiv || op == Orem || op == Oudiv || op == Ourem)
+		return 0;
+	if (op == Ocopy || isext(op))
+		return 1;
+	if (!optab[op].canfold)
+		return 0;
+	if (op == Ostosi || op == Ostoui || op == Odtosi || op == Odtoui
+	|| op == Ocast || (Ocmps <= op && op <= Ocmpd1))
+		return 0;
+	return 1;
+}
+
+static int
+thread_eval_ref(Fn *fn, Blk *b, Blk *P, Ref r, Ref *eref, Con *econ, int neval, Con *out)
+{
+	Phi *q;
+	Ref a;
+	int k;
+
+	if (rtype(r) == RCon) {
+		if (fn->con[r.val].type == CBits) {
+			*out = fn->con[r.val];
+			return 1;
+		}
+		return 0;
+	}
+	if (rtype(r) != RTmp)
+		return 0;
+	for (k = 0; k < neval; k++)
+		if (req(eref[k], r)) {
+			*out = econ[k];
+			return 1;
+		}
+	for (q = b->phi; q; q = q->link)
+		if (req(q->to, r)) {
+			a = phiarg(q, P);
+			if (rtype(a) == RCon && fn->con[a.val].type == CBits) {
+				*out = fn->con[a.val];
+				return 1;
+			}
+			return 0;
+		}
+	return 0;
+}
+
+static void
+phi_append(Phi *p, Blk *bp, Ref arg)
+{
+	vgrow(&p->arg, p->narg + 1);
+	vgrow(&p->blk, p->narg + 1);
+	p->arg[p->narg] = arg;
+	p->blk[p->narg] = bp;
+	p->narg++;
+}
+
+static int
+dom_by_single_pred_succ(Blk *b, Blk *x)
+{
+	uint32_t k;
+
+	if (b->s1 && b->s1->npred == 1 && dom(b->s1, x))
+		return 1;
+	if (b->s2 && b->s2->npred == 1 && dom(b->s2, x))
+		return 1;
+	if (b->jmp.type == Jjtbl)
+		for (k = 0; k < b->njtbl; k++)
+			if (b->jtbl[k]->npred == 1 && dom(b->jtbl[k], x))
+				return 1;
+	return 0;
+}
+
+static int
+threadjmp_round(Fn *fn)
+{
+	Blk **tp_pred, **tp_tgt, **utgt;
+	uint bi, pi, nreal, nt, nu, k, m, ui;
+	int changed = 0;
+
+	tp_pred = vnew(0, sizeof tp_pred[0], PHeap);
+	tp_tgt = vnew(0, sizeof tp_tgt[0], PHeap);
+	utgt = vnew(0, sizeof utgt[0], PHeap);
+
+	for (bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		Ins *i;
+		Phi *q;
+		int ok;
+
+		if (b == fn->start || b->npred == 0 || !b->phi)
+			continue;
+		if (!((b->jmp.type == Jjnz && b->s1 != b->s2) || b->jmp.type == Jjtbl))
+			continue;
+
+		/* Reject self-loops and loop headers (partial threading past a
+		 * loop header creates an irreducible multi-entry loop). */
+		ok = 1;
+		for (pi = 0; pi < b->npred; pi++)
+			if (b->pred[pi] == b || dom(b, b->pred[pi])) {
+				ok = 0;
+				break;
+			}
+		if (!ok || b->s1 == b || b->s2 == b)
+			continue;
+		if (b->jmp.type == Jjtbl) {
+			uint32_t jk;
+			for (jk = 0; jk < b->njtbl; jk++)
+				if (b->jtbl[jk] == b) {
+					ok = 0;
+					break;
+				}
+			if (!ok)
+				continue;
+		}
+
+		/* Check all real instructions in b: <= 8 pure integer ops,
+		 * outputs used strictly inside b (non-Phi). */
+		nreal = 0;
+		for (i = b->ins; i < &b->ins[b->nins]; i++) {
+			Tmp *ti;
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+			if (++nreal > 8 || !is_pure_int_op(i)) {
+				ok = 0;
+				break;
+			}
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0) {
+				ok = 0;
+				break;
+			}
+			ti = &fn->tmp[i->to.val];
+			for (ui = 0; ui < ti->nuse; ui++) {
+				Use *u = &ti->use[ui];
+				if (u->bid != b->id || u->type == UPhi) {
+					ok = 0;
+					break;
+				}
+			}
+			if (!ok)
+				break;
+		}
+		if (!ok)
+			continue;
+
+		/* Evaluate branch target for each threadable predecessor P. */
+		nt = 0;
+		for (pi = 0; pi < b->npred; pi++) {
+			Blk *P = b->pred[pi];
+			Blk *T;
+			Ref eref[8];
+			Con econ[8], cjmp;
+			int neval = 0;
+
+			if (!(P->jmp.type == Jjmp || (P->jmp.type == Jjnz && P->s1 != P->s2)))
+				continue;
+
+			for (i = b->ins; i < &b->ins[b->nins]; i++) {
+				Con c0, c1, res;
+				if (i->op == Onop || i->op == Odbgloc)
+					continue;
+				if (!thread_eval_ref(fn, b, P, i->arg[0], eref, econ, neval, &c0))
+					continue;
+				if (i->op == Ocopy) {
+					res = c0;
+				} else {
+					if (!req(i->arg[1], R)) {
+						if (!thread_eval_ref(fn, b, P, i->arg[1], eref, econ, neval, &c1))
+							continue;
+					} else {
+						c1 = (Con){.type = CBits};
+					}
+					if (foldint(&res, i->op, KWIDE(i->cls), &c0, &c1) != 0
+					|| res.type != CBits)
+						continue;
+				}
+				eref[neval] = i->to;
+				econ[neval] = res;
+				neval++;
+			}
+
+			if (!thread_eval_ref(fn, b, P, b->jmp.arg, eref, econ, neval, &cjmp))
+				continue;
+
+			if (b->jmp.type == Jjnz) {
+				T = ((uint32_t)cjmp.bits.i != 0) ? b->s1 : b->s2;
+			} else {
+				uint32_t idx = (uint32_t)cjmp.bits.i;
+				T = (idx < b->njtbl) ? b->jtbl[idx] : b->s1;
+			}
+			if (!T || T == b || dom(b, P) || dom(T, P))
+				continue;
+			if (T->phi != 0 && issucc(P, T))
+				continue;
+
+			vgrow(&tp_pred, nt + 1);
+			vgrow(&tp_tgt, nt + 1);
+			tp_pred[nt] = P;
+			tp_tgt[nt] = T;
+			nt++;
+		}
+		if (nt == 0)
+			continue;
+
+		/* SSA dominance check for all external uses of b's Phis. */
+		for (q = b->phi; q && ok; q = q->link) {
+			Tmp *tq = &fn->tmp[q->to.val];
+			for (ui = 0; ui < tq->nuse && ok; ui++) {
+				Use *u = &tq->use[ui];
+				if (u->type == UPhi) {
+					Phi *tp = u->u.phi;
+					if (u->bid == b->id) {
+						ok = 0;
+						break;
+					}
+					for (m = 0; m < tp->narg; m++) {
+						if (req(tp->arg[m], q->to)) {
+							if (tp->blk[m] != b
+							&& !dom_by_single_pred_succ(b, tp->blk[m])) {
+								ok = 0;
+								break;
+							}
+						}
+					}
+				} else {
+					if (u->bid == b->id)
+						continue;
+					if (!dom_by_single_pred_succ(b, fn->rpo[u->bid]))
+						ok = 0;
+				}
+			}
+		}
+		if (!ok)
+			continue;
+
+		/* Collect unique target blocks T. */
+		nu = 0;
+		for (k = 0; k < nt; k++) {
+			uint u2;
+			for (u2 = 0; u2 < nu; u2++)
+				if (utgt[u2] == tp_tgt[k])
+					break;
+			if (u2 == nu) {
+				vgrow(&utgt, nu + 1);
+				utgt[nu++] = tp_tgt[k];
+			}
+		}
+
+		/* 1. Update existing Phis in each target T. */
+		for (k = 0; k < nu; k++) {
+			Blk *T = utgt[k];
+			Phi *tp;
+			for (tp = T->phi; tp; tp = tp->link) {
+				Ref v = phiarg(tp, b);
+				Phi *bq = 0;
+				for (q = b->phi; q; q = q->link)
+					if (req(q->to, v)) {
+						bq = q;
+						break;
+					}
+				for (m = 0; m < nt; m++) {
+					if (tp_tgt[m] != T)
+						continue;
+					phi_append(tp, tp_pred[m], bq ? phiarg(bq, tp_pred[m]) : v);
+				}
+			}
+		}
+
+		/* 2. Split b's Phis into each target T with original T->npred == 1. */
+		{
+			int partial = (nt < b->npred);
+			for (k = 0; k < nu; k++) {
+				Blk *T = utgt[k];
+				if (T->npred != 1)
+					continue;
+				for (q = b->phi; q; q = q->link) {
+					Tmp *tq = &fn->tmp[q->to.val];
+					int has_dom_use = 0;
+					for (ui = 0; ui < tq->nuse && !has_dom_use; ui++) {
+						Use *u = &tq->use[ui];
+						if (u->type == UPhi) {
+							Phi *tp = u->u.phi;
+							for (m = 0; m < tp->narg; m++)
+								if (req(tp->arg[m], q->to) && dom(T, tp->blk[m])) {
+									has_dom_use = 1;
+									break;
+								}
+						} else if (u->bid != b->id && dom(T, fn->rpo[u->bid])) {
+							has_dom_use = 1;
+						}
+					}
+					if (!has_dom_use)
+						continue;
+
+					Phi *qT = alloc(sizeof *qT);
+					qT->cls = q->cls;
+					qT->to = newtmp("th", q->cls, fn);
+					qT->narg = 0;
+					qT->arg = vnew(0, sizeof qT->arg[0], PFn);
+					qT->blk = vnew(0, sizeof qT->blk[0], PFn);
+					for (m = 0; m < nt; m++) {
+						if (tp_tgt[m] != T)
+							continue;
+						phi_append(qT, tp_pred[m], phiarg(q, tp_pred[m]));
+					}
+					if (partial)
+						phi_append(qT, b, q->to);
+					qT->link = T->phi;
+					T->phi = qT;
+
+					/* Re-fetch tq after newtmp (fn->tmp may have grown). */
+					tq = &fn->tmp[q->to.val];
+					for (ui = 0; ui < tq->nuse; ui++) {
+						Use *u = &tq->use[ui];
+						if (u->type == UIns) {
+							if (u->bid != b->id && dom(T, fn->rpo[u->bid])) {
+								if (req(u->u.ins->arg[0], q->to))
+									u->u.ins->arg[0] = qT->to;
+								if (req(u->u.ins->arg[1], q->to))
+									u->u.ins->arg[1] = qT->to;
+							}
+						} else if (u->type == UJmp) {
+							if (u->bid != b->id && dom(T, fn->rpo[u->bid])) {
+								if (req(fn->rpo[u->bid]->jmp.arg, q->to))
+									fn->rpo[u->bid]->jmp.arg = qT->to;
+							}
+						} else if (u->type == UPhi) {
+							Phi *tp = u->u.phi;
+							for (m = 0; m < tp->narg; m++)
+								if (req(tp->arg[m], q->to) && dom(T, tp->blk[m]))
+									tp->arg[m] = qT->to;
+						}
+					}
+				}
+			}
+		}
+
+		/* 3. Redirect each threaded predecessor P from b to T(P). */
+		for (k = 0; k < nt; k++) {
+			Blk *P = tp_pred[k];
+			Blk *T = tp_tgt[k];
+			if (P->jmp.type == Jjmp) {
+				assert(P->s1 == b);
+				P->s1 = T;
+			} else {
+				assert(P->jmp.type == Jjnz);
+				if (P->s1 == b)
+					P->s1 = T;
+				else {
+					assert(P->s2 == b);
+					P->s2 = T;
+				}
+				if (P->s1 == P->s2) {
+					P->jmp.type = Jjmp;
+					P->jmp.arg = R;
+					P->s2 = 0;
+				}
+			}
+		}
+		changed = 1;
+		break;
+	}
+
+	vfree(tp_pred);
+	vfree(tp_tgt);
+	vfree(utgt);
+	return changed;
+}
+
+static int
+threadjmp_post_cleanup(Fn *fn)
+{
+	Ref *cmap;
+	uint *cgen;
+	Con *cval;
+	uint bi, n, gen = 0;
+	int t, sub_changed = 0, fold_changed = 0, sweep_changed = 0;
+
+	/* Same-class Ocopy forward propagation (RTmp -> RTmp, single-def). */
+	cmap = emalloc(fn->ntmp * sizeof *cmap);
+	for (t = 0; t < fn->ntmp; t++)
+		cmap[t] = TMP(t);
+
+	for (bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		for (n = 0; n < b->nins; n++) {
+			Ins *i = &b->ins[n];
+			Ref src;
+			if (i->op != Ocopy
+			|| rtype(i->to) != RTmp || i->to.val < Tmp0
+			|| fn->tmp[i->to.val].ndef != 1)
+				continue;
+			src = i->arg[0];
+			if (rtype(src) == RTmp && src.val >= Tmp0)
+				src = cmap[src.val];
+			if (rtype(src) == RTmp && src.val >= Tmp0
+			&& fn->tmp[src.val].cls == i->cls
+			&& !req(src, i->to)) {
+				cmap[i->to.val] = src;
+				*i = (Ins){.op = Onop};
+				sub_changed = 1;
+			}
+		}
+	}
+
+	if (sub_changed) {
+		for (bi = 0; bi < fn->nblk; bi++) {
+			Blk *b = fn->rpo[bi];
+			Phi *p;
+			for (p = b->phi; p; p = p->link)
+				for (n = 0; n < p->narg; n++)
+					if (rtype(p->arg[n]) == RTmp && p->arg[n].val >= Tmp0)
+						p->arg[n] = cmap[p->arg[n].val];
+			for (n = 0; n < b->nins; n++) {
+				Ins *i = &b->ins[n];
+				if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0)
+					i->arg[0] = cmap[i->arg[0].val];
+				if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0)
+					i->arg[1] = cmap[i->arg[1].val];
+			}
+			if (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0)
+				b->jmp.arg = cmap[b->jmp.arg.val];
+		}
+	}
+	free(cmap);
+
+	/* Intra-block constant Ocopy branch folding (Jjnz / Jjtbl -> Jjmp). */
+	cgen = emalloc(fn->ntmp * sizeof *cgen);
+	cval = emalloc(fn->ntmp * sizeof *cval);
+	for (bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		Con cjmp;
+		int has_jmp;
+
+		if (b->jmp.type != Jjnz && b->jmp.type != Jjtbl)
+			continue;
+		gen++;
+		for (n = 0; n < b->nins; n++) {
+			Ins *i = &b->ins[n];
+			Con c0, c1, res;
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0 || !is_pure_int_op(i))
+				continue;
+			if (rtype(i->arg[0]) == RCon && fn->con[i->arg[0].val].type == CBits)
+				c0 = fn->con[i->arg[0].val];
+			else if (rtype(i->arg[0]) == RTmp && cgen[i->arg[0].val] == gen)
+				c0 = cval[i->arg[0].val];
+			else
+				continue;
+
+			if (i->op == Ocopy) {
+				res = c0;
+			} else {
+				if (!req(i->arg[1], R)) {
+					if (rtype(i->arg[1]) == RCon && fn->con[i->arg[1].val].type == CBits)
+						c1 = fn->con[i->arg[1].val];
+					else if (rtype(i->arg[1]) == RTmp && cgen[i->arg[1].val] == gen)
+						c1 = cval[i->arg[1].val];
+					else
+						continue;
+				} else {
+					c1 = (Con){.type = CBits};
+				}
+				if (foldint(&res, i->op, KWIDE(i->cls), &c0, &c1) != 0
+				|| res.type != CBits)
+					continue;
+			}
+			cval[i->to.val] = res;
+			cgen[i->to.val] = gen;
+		}
+
+		has_jmp = 0;
+		if (rtype(b->jmp.arg) == RCon && fn->con[b->jmp.arg.val].type == CBits) {
+			cjmp = fn->con[b->jmp.arg.val];
+			has_jmp = 1;
+		} else if (rtype(b->jmp.arg) == RTmp && cgen[b->jmp.arg.val] == gen) {
+			cjmp = cval[b->jmp.arg.val];
+			has_jmp = 1;
+		}
+		if (has_jmp) {
+			if (b->jmp.type == Jjnz) {
+				b->s1 = ((uint32_t)cjmp.bits.i != 0) ? b->s1 : b->s2;
+				b->s2 = 0;
+				b->jmp.type = Jjmp;
+				b->jmp.arg = R;
+				fold_changed = 1;
+			} else {
+				uint32_t idx = (uint32_t)cjmp.bits.i;
+				b->s1 = (idx < b->njtbl) ? b->jtbl[idx] : b->s1;
+				b->s2 = 0;
+				b->jtbl = 0;
+				b->njtbl = 0;
+				b->jmp.type = Jjmp;
+				b->jmp.arg = R;
+				fold_changed = 1;
+			}
+		}
+	}
+	free(cgen);
+	free(cval);
+
+	if (sub_changed || fold_changed) {
+		fillcfg(fn);
+		simplcfg(fn);
+		filluse(fn);
+		filldom(fn);
+	}
+
+	/* Dead pure instruction sweep. */
+	for (bi = fn->nblk; bi > 0; bi--) {
+		Blk *b = fn->rpo[bi - 1];
+		for (n = b->nins; n > 0; n--) {
+			Ins *i = &b->ins[n - 1];
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+			if (rtype(i->to) == RTmp && i->to.val >= Tmp0
+			&& fn->tmp[i->to.val].nuse == 0 && !optab[i->op].pinned) {
+				if (rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0
+				&& fn->tmp[i->arg[0].val].nuse > 0)
+					fn->tmp[i->arg[0].val].nuse--;
+				if (rtype(i->arg[1]) == RTmp && i->arg[1].val >= Tmp0
+				&& fn->tmp[i->arg[1].val].nuse > 0)
+					fn->tmp[i->arg[1].val].nuse--;
+				*i = (Ins){.op = Onop};
+				sweep_changed = 1;
+			}
+		}
+	}
+	if (sweep_changed)
+		filluse(fn);
+
+	return sub_changed || fold_changed || sweep_changed;
+}
+
+int
+threadjmp(Fn *fn)
+{
+	int round, any = 0;
+
+	for (round = 0; round < 32; round++) {
+		if (!threadjmp_round(fn))
+			break;
+		any = 1;
+		fillcfg(fn);
+		simplcfg(fn);
+		filluse(fn);
+		filldom(fn);
+		threadjmp_post_cleanup(fn);
+	}
+	if (any)
+		ssacheck(fn);
+	return any;
+}
