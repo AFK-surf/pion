@@ -417,6 +417,13 @@ struct Lnk {
 	char *secf;
 };
 
+typedef struct AllocSlot AllocSlot;
+struct AllocSlot {
+	int slot;
+	int sz;
+	int align;
+};
+
 struct Fn {
 	Blk *start;
 	Tmp *tmp;
@@ -436,6 +443,8 @@ struct Fn {
 	bits reg;
 	int slot;
 	int firstspill; /* first compiler-private spill slot */
+	AllocSlot *allocs;
+	int nalloc;
 	int salign;
 	char vararg;
 	char dynalloc;

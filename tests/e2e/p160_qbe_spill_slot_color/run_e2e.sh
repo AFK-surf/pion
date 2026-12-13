@@ -30,6 +30,15 @@ fi
 #    nwords >= 2 bitsets and color_cap growth beyond 32).
 # 7. vararg_dyn_div_shift: vararg (...) + runtime dynalloc + sdiv/rem
 #    (Osign/Oxidiv) + variable shift (RCX count) + ctz/clz + dbgloc.
+# 8. hot_alloc_vs_cold_spills: cold alloc16 256 + 2 hot alloc8 8 in loop +
+#    alloc4 4 + 20 cold spills (tests unified hot alloc+spill disp8 packing
+#    and 16B alignment preservation).
+# 9. hlt_tail_merge_oob: 4 distinct branches to Jhlt blocks calling $trap_oob
+#    (2 sharing identical constant args) + hot return path (tests Jhlt tail
+#    merging + identical prefix dedup).
+# 10. poc_flag_split_diff_cmp: 2 Jhlt blocks with distinct csgtl compares
+#     followed by identical zero-arg copy + $trap_flag call (tests that
+#     merge_hlt_tails never splits across live CPU flags between cmp and setg).
 python3 - "$TMP_DIR/stress.ssa" <<'PYEOF'
 import sys
 
@@ -248,6 +257,121 @@ lines.append("  ret %fin")
 lines.append("}")
 out.append("\n".join(lines))
 
+# 8. hot_alloc_vs_cold_spills: cold alloc16 256 + 2 hot alloc8 8 in loop + alloc4 4 + 20 cold spills
+lines = ["export function l $hot_alloc_vs_cold_spills(l %seed) {", "@start"]
+lines.append("  %cold16 =l alloc16 256")
+lines.append("  %hot0 =l alloc8 8")
+lines.append("  %hot1 =l alloc8 8")
+lines.append("  %a4 =l alloc4 4")
+lines.append("  %al_bad =l and %cold16, 15")
+lines.append("  storel %seed, %cold16")
+lines.append("  %c16_hi =l add %cold16, 240")
+lines.append("  %s_hi =l add %seed, 33")
+lines.append("  storel %s_hi, %c16_hi")
+lines.append("  storel %seed, %hot0")
+lines.append("  %s1 =l xor %seed, 12345")
+lines.append("  storel %s1, %hot1")
+lines.append("  %sw =w copy %seed")
+lines.append("  storew %sw, %a4")
+for i in range(20):
+    lines.append(f"  %cs{i} =l call $mix3(l %seed, l {i+1}, l {i+51})")
+lines.append("  jmp @hloop")
+lines.append("@hloop")
+lines.append("  %hi =w phi @start 0, @hloop %hi1")
+lines.append("  %v0 =l loadl %hot0")
+lines.append("  %v1 =l loadl %hot1")
+lines.append("  %nv0 =l add %v0, %v1")
+lines.append("  %nv1 =l xor %v1, %nv0")
+lines.append("  storel %nv0, %hot0")
+lines.append("  storel %nv1, %hot1")
+lines.append("  %v0b =l loadl %hot0")
+lines.append("  %v1b =l loadl %hot1")
+lines.append("  %nv0b =l add %v0b, 7")
+lines.append("  %nv1b =l xor %v1b, 13")
+lines.append("  storel %nv0b, %hot0")
+lines.append("  storel %nv1b, %hot1")
+lines.append("  %hi1 =w add %hi, 1")
+lines.append("  %hcond =w csltw %hi1, 8")
+lines.append("  jnz %hcond, @hloop, @hdone")
+lines.append("@hdone")
+lines.append("  %fh0 =l loadl %hot0")
+lines.append("  %fh1 =l loadl %hot1")
+lines.append("  %fc0 =l loadl %cold16")
+lines.append("  %fc1 =l loadl %c16_hi")
+lines.append("  %fa4 =l loadsw %a4")
+lines.append("  %r0 =l xor %fh0, %fh1")
+lines.append("  %r1 =l add %r0, %fc0")
+lines.append("  %r2 =l xor %r1, %fc1")
+lines.append("  %r3 =l add %r2, %fa4")
+cur = "%r3"
+for i in range(20):
+    lines.append(f"  %m{i} =l xor {cur}, %cs{i}")
+    cur = f"%m{i}"
+lines.append(f"  %out =l or {cur}, %al_bad")
+lines.append("  ret %out")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 9. hlt_tail_merge_oob: 4 branches to Jhlt blocks calling $trap_oob (2 with identical const args)
+out.append("""
+export function l $hlt_tail_merge_oob(l %x, l %len) {
+@start
+  %c0 =w csltl %x, 0
+  jnz %c0, @oob0, @chk1
+@chk1
+  %c1 =w csgtl %x, %len
+  jnz %c1, @oob1, @chk2
+@chk2
+  %c2 =w ceql %len, 999999
+  jnz %c2, @oob2, @chk3
+@chk3
+  %c3 =w ceql %x, 888888
+  jnz %c3, @oob3, @ok
+@oob0
+  call $trap_oob(l 7, l 10)
+  hlt
+@oob1
+  call $trap_oob(l %x, l %len)
+  hlt
+@oob2
+  call $trap_oob(l 7, l 10)
+  hlt
+@oob3
+  call $trap_oob(l %len, l %x)
+  hlt
+@ok
+  %a =l add %x, %len
+  %b =l xor %a, 42
+  ret %b
+}
+""")
+
+# 10. poc_flag_split_diff_cmp: distinct csgtl compares + shared Ocopy $0 + call $trap_flag; hlt
+out.append("""
+export function l $poc_flag_split_diff_cmp(l %x, l %y, l %z, w %take) {
+@start
+  %is1 =w ceqw %take, 1
+  jnz %is1, @t1, @chk2
+@chk2
+  %is2 =w ceqw %take, 2
+  jnz %is2, @t2, @ok
+@t1
+  %c1 =w csgtl %x, %y
+  %z1 =l copy 0
+  call $trap_flag(l %z1, w %c1)
+  hlt
+@t2
+  %c2 =w csgtl %x, %z
+  %z2 =l copy 0
+  call $trap_flag(l %z2, w %c2)
+  hlt
+@ok
+  %r0 =l add %x, %y
+  %r1 =l xor %r0, %z
+  ret %r1
+}
+""")
+
 with open(sys.argv[1], "w") as f:
     f.write("\n".join(out) + "\n")
 PYEOF
@@ -280,6 +404,48 @@ disp32 = len(re.findall(r'-(129|1[3-9][0-9]|[2-9][0-9]{2,})\(%rbp\)', body))
 print(f"p160: multi_phase_spill amd64_sysv frame={fsz}B, disp8(%rbp)={disp8}, disp32(%rbp)={disp32}")
 assert fsz <= 256, f"expected compacted frame <= 256B, got {fsz}B"
 assert disp8 > disp32, f"expected disp8 ({disp8}) > disp32 ({disp32})"
+
+m_ha = re.search(r'hot_alloc_vs_cold_spills:.*?(?=/\* end function)', asm, re.S)
+assert m_ha, "hot_alloc_vs_cold_spills not found"
+body_ha = m_ha.group(0)
+sm_ha = re.search(r'subq \$(\d+), %rsp', body_ha)
+assert sm_ha, "subq not found in hot_alloc_vs_cold_spills"
+fsz_ha = int(sm_ha.group(1))
+disp8_ha = len(re.findall(r'-([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])\(%rbp\)', body_ha))
+disp32_ha = len(re.findall(r'-(129|1[3-9][0-9]|[2-9][0-9]{2,})\(%rbp\)', body_ha))
+print(f"p160: hot_alloc_vs_cold_spills amd64_sysv frame={fsz_ha}B, disp8(%rbp)={disp8_ha}, disp32(%rbp)={disp32_ha}")
+assert fsz_ha <= 480, f"expected hot_alloc_vs_cold_spills frame <= 480B, got {fsz_ha}B"
+assert disp8_ha > disp32_ha, f"expected hot_alloc_vs_cold_spills disp8 ({disp8_ha}) > disp32 ({disp32_ha})"
+
+m_hlt = re.search(r'hlt_tail_merge_oob:.*?(?=/\* end function)', asm, re.S)
+assert m_hlt, "hlt_tail_merge_oob not found"
+body_hlt = m_hlt.group(0)
+calls_oob = len(re.findall(r'\bcallq?\s+trap_oob\b', body_hlt))
+print(f"p160: hlt_tail_merge_oob amd64_sysv call trap_oob count={calls_oob}")
+assert calls_oob == 1, f"expected call trap_oob count == 1 after Jhlt tail merge, got {calls_oob}"
+
+m_flg = re.search(r'poc_flag_split_diff_cmp:.*?(?=/\* end function)', asm, re.S)
+assert m_flg, "poc_flag_split_diff_cmp not found"
+body_flg = m_flg.group(0)
+calls_flg = len(re.findall(r'\bcallq?\s+trap_flag\b', body_flg))
+setg_cnt = len(re.findall(r'\bsetg\b', body_flg))
+print(f"p160: poc_flag_split_diff_cmp amd64_sysv call trap_flag={calls_flg}, setg={setg_cnt}")
+assert calls_flg == 1, f"expected call trap_flag == 1, got {calls_flg}"
+assert setg_cnt == 2, f"expected 2 local setg (never split across jmp from cmp), got {setg_cnt}"
+# Ensure no basic block ends with cmpq followed by jmp (or xorl between cmpq and setg)
+cur_cmp = False
+for raw_ln in body_flg.splitlines():
+    ln = raw_ln.strip()
+    if ln.startswith('.L') or ln.endswith(':'):
+        assert not cur_cmp, f"poc_flag_split_diff_cmp split cmp across label: {body_flg}"
+    elif ln.startswith('cmpq'):
+        cur_cmp = True
+    elif ln.startswith('setg'):
+        cur_cmp = False
+    elif ln.startswith('jmp'):
+        assert not cur_cmp, f"poc_flag_split_diff_cmp split cmp across jmp:\n{body_flg}"
+    elif ln.startswith('xor'):
+        assert not cur_cmp, f"poc_flag_split_diff_cmp clobbered live flags with xor between cmp and setg:\n{body_flg}"
 PYEOF
 
 # 4. Differential execution against C reference on host (Linux x86_64/arm64 or macOS arm64)
@@ -295,6 +461,19 @@ extern int64_t leaf_spill(int64_t a, int64_t b);
 extern int64_t odd_base_alloc4(int64_t x);
 extern int64_t multiword_80(int64_t seed);
 extern int64_t vararg_dyn_div_shift(int64_t a, int64_t b, int32_t sh, int64_t dyn_sz, ...);
+extern int64_t hot_alloc_vs_cold_spills(int64_t seed);
+extern int64_t hlt_tail_merge_oob(int64_t x, int64_t len);
+extern int64_t poc_flag_split_diff_cmp(int64_t x, int64_t y, int64_t z, int32_t take);
+
+void trap_oob(int64_t idx, int64_t len) {
+    fprintf(stderr, "UNEXPECTED trap_oob(%lld, %lld)\n", (long long)idx, (long long)len);
+    abort();
+}
+
+void trap_flag(int64_t a, int32_t c) {
+    fprintf(stderr, "UNEXPECTED trap_flag(%lld, %d)\n", (long long)a, c);
+    abort();
+}
 
 static int64_t ref_mix3(int64_t a, int64_t b, int64_t c) {
     uint64_t t1 = (uint64_t)a * 1315423911ULL;
@@ -437,6 +616,35 @@ static int64_t ref_vararg_dyn_div_shift(int64_t a, int64_t b, int32_t sh) {
     return (int64_t)cur;
 }
 
+static int64_t ref_hot_alloc_vs_cold_spills(int64_t seed) {
+    uint64_t cs[20];
+    for (int i = 0; i < 20; i++)
+        cs[i] = (uint64_t)ref_mix3(seed, i + 1, i + 51);
+    uint64_t hot0 = (uint64_t)seed;
+    uint64_t hot1 = (uint64_t)seed ^ 12345ULL;
+    for (int hi = 0; hi < 8; hi++) {
+        uint64_t nv0 = hot0 + hot1;
+        uint64_t nv1 = hot1 ^ nv0;
+        hot0 = nv0 + 7ULL;
+        hot1 = nv1 ^ 13ULL;
+    }
+    uint64_t cur = hot0 ^ hot1;
+    cur += (uint64_t)seed;
+    cur ^= (uint64_t)seed + 33ULL;
+    cur += (uint64_t)(int64_t)(int32_t)seed;
+    for (int i = 0; i < 20; i++)
+        cur ^= cs[i];
+    return (int64_t)cur;
+}
+
+static int64_t ref_hlt_tail_merge_oob(int64_t x, int64_t len) {
+    return (int64_t)(((uint64_t)x + (uint64_t)len) ^ 42ULL);
+}
+
+static int64_t ref_poc_flag_split_diff_cmp(int64_t x, int64_t y, int64_t z) {
+    return (int64_t)(((uint64_t)x + (uint64_t)y) ^ (uint64_t)z);
+}
+
 int main(void) {
     const int64_t seeds[] = {0, 1, -1, 42, 0x123456789abcdefLL, -0x76543210fedcba9LL};
     for (size_t i = 0; i < sizeof(seeds)/sizeof(seeds[0]); i++) {
@@ -458,8 +666,16 @@ int main(void) {
         int64_t g7 = vararg_dyn_div_shift(s, s * 5 + 17, (int32_t)(i * 3 + 1), 32, 111LL, 222LL);
         int64_t e7 = ref_vararg_dyn_div_shift(s, s * 5 + 17, (int32_t)(i * 3 + 1));
         if (g7 != e7) { fprintf(stderr, "FAIL vararg_dyn_div_shift(%lld): got %lld want %lld\n", (long long)s, (long long)g7, (long long)e7); return 1; }
+        int64_t g8 = hot_alloc_vs_cold_spills(s), e8 = ref_hot_alloc_vs_cold_spills(s);
+        if (g8 != e8) { fprintf(stderr, "FAIL hot_alloc_vs_cold_spills(%lld): got %lld want %lld\n", (long long)s, (long long)g8, (long long)e8); return 1; }
+        int64_t g9 = hlt_tail_merge_oob((int64_t)(i * 11), (int64_t)(i * 11 + 50));
+        int64_t e9 = ref_hlt_tail_merge_oob((int64_t)(i * 11), (int64_t)(i * 11 + 50));
+        if (g9 != e9) { fprintf(stderr, "FAIL hlt_tail_merge_oob(%zu): got %lld want %lld\n", i, (long long)g9, (long long)e9); return 1; }
+        int64_t g10 = poc_flag_split_diff_cmp(s, s + 3, s - 5, 0);
+        int64_t e10 = ref_poc_flag_split_diff_cmp(s, s + 3, s - 5);
+        if (g10 != e10) { fprintf(stderr, "FAIL poc_flag_split_diff_cmp(%lld): got %lld want %lld\n", (long long)s, (long long)g10, (long long)e10); return 1; }
     }
-    puts("p160 differential ok (7 functions x 6 seeds)");
+    puts("p160 differential ok (10 functions x 6 seeds)");
     return 0;
 }
 CEOF
