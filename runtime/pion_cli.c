@@ -832,6 +832,24 @@ int64_t pion_cli_wait_any_ws_worker(void) {
     return id;
 }
 
+int64_t pion_cli_try_wait_any_ws_worker(void) {
+    if (g_ws_win_count <= 0) return 0;
+    DWORD r = WaitForMultipleObjects((DWORD)g_ws_win_count, g_ws_win_handles, FALSE, 0);
+    if (r == WAIT_TIMEOUT) return 0;
+    if (r >= WAIT_OBJECT_0 + (DWORD)g_ws_win_count) return -1;
+    int idx = (int)(r - WAIT_OBJECT_0);
+    HANDLE h = g_ws_win_handles[idx];
+    int64_t id = g_ws_win_ids[idx];
+    DWORD code = 1;
+    if (!GetExitCodeProcess(h, &code)) code = 1;
+    CloseHandle(h);
+    g_ws_win_count--;
+    g_ws_win_handles[idx] = g_ws_win_handles[g_ws_win_count];
+    g_ws_win_ids[idx] = g_ws_win_ids[g_ws_win_count];
+    g_ws_win_last_rc = (int32_t)code;
+    return id;
+}
+
 int32_t pion_cli_last_ws_worker_rc(void) {
     return g_ws_win_last_rc;
 }
@@ -848,6 +866,9 @@ int32_t pion_cli_wait_worker(int64_t pid) { (void)pid; return -1; }
 int64_t pion_cli_pipe(int32_t nonblock_write) { (void)nonblock_write; return -1; }
 int32_t pion_cli_pipe_put(int64_t fd, int32_t v) { (void)fd; (void)v; return -1; }
 int32_t pion_cli_pipe_get(int64_t fd) { (void)fd; return -1; }
+void    pion_cli_fork_live_clear(void) {}
+void    pion_cli_fork_live_add(int64_t fd) { (void)fd; }
+int32_t pion_cli_pipe_get_watched(int64_t fd) { (void)fd; return -1; }
 void    pion_cli_fd_close(int64_t fd) { (void)fd; }
 
 /* lstat kind without following links: 0 confirmed missing, 1 regular file,
@@ -1590,6 +1611,7 @@ void pion_cli_close_locked_fd(int64_t handle) {
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -2263,6 +2285,34 @@ int64_t pion_cli_wait_any_ws_worker(void) {
     }
 }
 
+int64_t pion_cli_try_wait_any_ws_worker(void) {
+    for (int i = 0; i < g_ws_posix_count; i++) {
+        pid_t target = g_ws_posix_pids[i];
+        int status = 0;
+        pid_t w;
+        do {
+            w = waitpid(target, &status, WNOHANG);
+        } while (w < 0 && errno == EINTR);
+        if (w == target || (w < 0 && errno == ECHILD)) {
+            g_ws_posix_count--;
+            g_ws_posix_pids[i] = g_ws_posix_pids[g_ws_posix_count];
+            if (w == target) {
+                if (WIFEXITED(status)) {
+                    g_ws_posix_last_rc = (int32_t)WEXITSTATUS(status);
+                } else if (WIFSIGNALED(status)) {
+                    g_ws_posix_last_rc = (int32_t)(128 + WTERMSIG(status));
+                } else {
+                    g_ws_posix_last_rc = 1;
+                }
+            } else {
+                g_ws_posix_last_rc = 1;
+            }
+            return (int64_t)target;
+        }
+    }
+    return 0;
+}
+
 int32_t pion_cli_last_ws_worker_rc(void) {
     return g_ws_posix_last_rc;
 }
@@ -2374,15 +2424,44 @@ int64_t pion_cli_pipe(int32_t nonblock_write) {
 }
 
 /* One 4-byte record per write (< PIPE_BUF, so atomic among writers, and
- * readers that only ever read 4 bytes never split one). 0, or -1 (also on
- * a full non-blocking pipe or EPIPE in the worker). */
+ * readers that only ever read 4 bytes never split one).
+ * Returns: 0 on success, 1 on EAGAIN/EWOULDBLOCK (non-blocking pipe full),
+ * -1 on EPIPE or other fatal write error. Blocks SIGPIPE for the duration of
+ * write() and consumes any newly-generated SIGPIPE so callers never die with
+ * SIGPIPE while preserving the process's global SIGPIPE disposition. */
 int32_t pion_cli_pipe_put(int64_t fd, int32_t v) {
+    sigset_t sp_set, old_mask;
+    sigemptyset(&sp_set);
+    sigaddset(&sp_set, SIGPIPE);
+    int blocked = (pthread_sigmask(SIG_BLOCK, &sp_set, &old_mask) == 0);
+    int was_blocked = blocked && (sigismember(&old_mask, SIGPIPE) == 1);
+    int32_t rc = -1;
     for (;;) {
         ssize_t n = write((int)fd, &v, sizeof v);
-        if (n == (ssize_t)sizeof v) return 0;
+        if (n == (ssize_t)sizeof v) {
+            rc = 0;
+            break;
+        }
         if (n < 0 && errno == EINTR) continue;
-        return -1;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            rc = 1;
+            break;
+        }
+        if (n < 0 && errno == EPIPE && blocked && !was_blocked) {
+            sigset_t pend;
+            sigemptyset(&pend);
+            if (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE) == 1) {
+                int sig = 0;
+                (void)sigwait(&sp_set, &sig);
+            }
+        }
+        rc = -1;
+        break;
     }
+    if (blocked) {
+        (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    }
+    return rc;
 }
 
 /* The next non-negative record, or -1 at end of file or on an error. */
@@ -2400,6 +2479,56 @@ int32_t pion_cli_pipe_get(int64_t fd) {
         }
     }
     return v < 0 ? -1 : v;
+}
+
+static int g_ws_fork_live_fds[64];
+static int g_ws_fork_live_count = 0;
+
+void pion_cli_fork_live_clear(void) {
+    g_ws_fork_live_count = 0;
+}
+
+void pion_cli_fork_live_add(int64_t fd) {
+    if (fd >= 0 && g_ws_fork_live_count < 64) {
+        g_ws_fork_live_fds[g_ws_fork_live_count++] = (int)fd;
+    }
+}
+
+/* Waits for either a 4-byte record on `events_rd` or any registered worker
+ * liveness pipe closing (POLLHUP/POLLERR). Returns: >= 0 event value, -1 on
+ * events_rd EOF/error, -2 when a worker liveness pipe closed while events_rd
+ * has no remaining readable data. */
+int32_t pion_cli_pipe_get_watched(int64_t events_rd) {
+    struct pollfd pfds[65];
+    for (;;) {
+        int nfds = 0;
+        pfds[nfds].fd = (int)events_rd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+        for (int i = 0; i < g_ws_fork_live_count && nfds < 65; i++) {
+            pfds[nfds].fd = g_ws_fork_live_fds[i];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int r = poll(pfds, (nfds_t)nfds, -1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pfds[0].revents & POLLIN) {
+            return pion_cli_pipe_get(events_rd);
+        }
+        if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            return -1;
+        }
+        for (int i = 1; i < nfds; i++) {
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                return -2;
+            }
+        }
+    }
 }
 
 void pion_cli_fd_close(int64_t fd) {

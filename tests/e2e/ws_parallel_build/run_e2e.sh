@@ -33,17 +33,6 @@ export PION_WS_PAR_MIN_PKG_BYTES=1
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-workspace_cases() {
-LOCK_HOLDER_PID=""
-cleanup() {
-  if [ -n "$LOCK_HOLDER_PID" ]; then
-    kill "$LOCK_HOLDER_PID" 2>/dev/null || true
-    wait "$LOCK_HOLDER_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-
 # Read both manifests in one interpreter. A single directory checks for
 # leaked temporary files after the shared-CAS race (B.1).
 assert_cas_parity() {
@@ -76,6 +65,17 @@ else:
         raise SystemExit(f"FAIL [{label}]: CAS manifest mismatch between --jobs 1 and --jobs 4")
 PY
 }
+
+workspace_cases() {
+LOCK_HOLDER_PID=""
+cleanup() {
+  if [ -n "$LOCK_HOLDER_PID" ]; then
+    kill "$LOCK_HOLDER_PID" 2>/dev/null || true
+    wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 # --- Build diamond workspace fixture ---
 WS_D="$TMP_DIR/ws_diamond"
@@ -2428,4 +2428,351 @@ done
 e2e_pair workspace_cases hermetic_cases
 echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing + multi-process cold CAS & cwd-agnostic Wasm32 parity): OK"
 
-echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
+# ==============================================================================
+# Contract E: Persistent CoW fork() DAG worker pool (default thresholds, < 16 KB pkgs)
+# ==============================================================================
+WS_FP="$TMP_DIR/ws_fork_pool"
+mkdir -p "$WS_FP"
+python3 - "$WS_FP" <<'PY'
+import os, sys
+root = sys.argv[1]
+
+def write_pkg(name, deps, body_fn):
+    d = os.path.join(root, name)
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    with open(os.path.join(d, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n[dependencies]\n')
+        for dep in deps:
+            f.write(f'{dep} = {{ path = "../{dep}" }}\n')
+    with open(os.path.join(d, "src", "lib.pion"), "w") as f:
+        f.write(body_fn())
+
+write_pkg("fp_core", [], lambda: (
+    "pub struct Acc { pub x : Int, pub y : Int }\n"
+    "pub fn mk(a : Int, b : Int) -> Acc { Acc::{ x: a, y: b } }\n"
+    "pub fn mix(v : Acc, k : Int) -> Int { (v.x * 31 + v.y * 17 + k) & 0x3fffffff }\n"
+))
+
+mids = [f"fp_m{i}" for i in range(8)]
+for i, m in enumerate(mids):
+    def make_body(idx=i):
+        lines = ['import "fp_core" as c']
+        for k in range(6):
+            lines.append(f'fn helper_{k}(n : Int) -> Int {{')
+            lines.append(f'  let a = c::mk(n + {idx + k + 1}, n * 2 + {idx + k + 3})')
+            lines.append(f'  c::mix(a, {idx * 7 + k * 11 + 5})')
+            lines.append('}')
+        lines.append('pub fn compute(n : Int) -> Int {')
+        lines.append('  ' + ' + '.join(f'helper_{k}(n + {k})' for k in range(6)))
+        lines.append('}')
+        return "\n".join(lines) + "\n"
+    write_pkg(m, ["fp_core"], make_body)
+
+adir = os.path.join(root, "fp_app")
+os.makedirs(os.path.join(adir, "src"), exist_ok=True)
+with open(os.path.join(adir, "pion.toml"), "w") as f:
+    f.write('[package]\nname = "fp_app"\nversion = "0.1.0"\n\n[dependencies]\n')
+    for m in mids:
+        f.write(f'{m} = {{ path = "../{m}" }}\n')
+with open(os.path.join(adir, "src", "main.pion"), "w") as f:
+    for m in mids:
+        f.write(f'import "{m}" as {m}\n')
+    f.write('pub fn main(world : World) -> Int {\n')
+    expr = " + ".join(f"{m}::compute({i + 10})" for i, m in enumerate(mids))
+    f.write(f'  let total = {expr}\n')
+    f.write('  io_println(world, total.to_string())\n  0\n}\n')
+PY
+
+CAS_FP_J1="$TMP_DIR/cas_fp_j1"
+CAS_FP_J4="$TMP_DIR/cas_fp_j4"
+METRICS_FP_J4="$TMP_DIR/fp_j4.jsonl"
+mkdir -p "$CAS_FP_J1" "$CAS_FP_J4" "$TMP_DIR/fp_j1" "$TMP_DIR/fp_j4"
+
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_FP_J1" \
+    "$PIONC" build --release --jobs 1 -o "$TMP_DIR/fp_j1/app" "$WS_FP/fp_app"
+FP_OUT_J1="$("$TMP_DIR/fp_j1/app")"
+
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_FP_J4" PION_SCALE_METRICS_OUT="$METRICS_FP_J4" \
+    "$PIONC" build --release --jobs 4 -o "$TMP_DIR/fp_j4/app" "$WS_FP/fp_app"
+FP_OUT_J4="$("$TMP_DIR/fp_j4/app")"
+
+if [ "$FP_OUT_J1" != "$FP_OUT_J4" ]; then
+  echo "FAIL [E.1]: runtime output mismatch j1=$FP_OUT_J1 vs j4=$FP_OUT_J4" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/fp_j1/app" "$TMP_DIR/fp_j4/app"; then
+  echo "FAIL [E.1]: --jobs 1 vs --jobs 4 binary not byte-identical for small-pkg fork pool" >&2
+  exit 1
+fi
+assert_cas_parity "E.1-fork-pool-small-pkgs" "$CAS_FP_J1" "$CAS_FP_J4"
+
+python3 - "$METRICS_FP_J4" "$CAS_FP_J4" <<'PY'
+import json, os, platform, sys
+metrics_path, cas_dir = sys.argv[1:3]
+cpus = os.cpu_count() or 1
+is_posix = platform.system() in ("Linux", "Darwin")
+with open(metrics_path, "r", encoding="utf-8") as f:
+    rows = [json.loads(line) for line in f if line.strip()]
+ws_rows = [r for r in rows if r.get("phase") == "ws_dag"]
+if not ws_rows:
+    raise SystemExit("FAIL [E.1]: missing ws_dag metrics row")
+m = ws_rows[0]
+if is_posix and cpus >= 2:
+    if m.get("serial_fallback_reason") != "none":
+        raise SystemExit(f"FAIL [E.1]: unexpected fallback {m.get('serial_fallback_reason')!r}")
+    if m.get("dag_worker_dispatched", 0) < 8:
+        raise SystemExit(f"FAIL [E.1]: expected dag_worker_dispatched >= 8, got {m.get('dag_worker_dispatched')}")
+    if m.get("dag_parent_small", 0) != 0:
+        raise SystemExit(f"FAIL [E.1]: expected dag_parent_small == 0, got {m.get('dag_parent_small')}")
+stage_root = os.path.join(cas_dir, "ws_stage")
+if os.path.isdir(stage_root):
+    leftovers = [x for x in os.listdir(stage_root) if x.startswith("s_")]
+    if leftovers:
+        raise SystemExit(f"FAIL [E.1]: leftover ws_stage directories: {leftovers}")
+PY
+
+# E.2: Deterministic minimum-topo-index error arbitration under persistent fork pool
+WS_FP_ERR="$TMP_DIR/ws_fork_pool_err"
+cp -R "$WS_FP" "$WS_FP_ERR"
+printf 'pub fn broken_m1() -> Int { "not_an_int" }\n' >> "$WS_FP_ERR/fp_m1/src/lib.pion"
+printf 'pub fn broken_m5() -> Int { "also_not_an_int" }\n' >> "$WS_FP_ERR/fp_m5/src/lib.pion"
+
+CAS_FP_E1="$TMP_DIR/cas_fp_err1"
+CAS_FP_E4="$TMP_DIR/cas_fp_err4"
+mkdir -p "$CAS_FP_E1" "$CAS_FP_E4"
+set +e
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_FP_E1" \
+    "$PIONC" build --release --jobs 1 --json -o "$TMP_DIR/fp_err_out" "$WS_FP_ERR/fp_app" \
+    >"$TMP_DIR/fp_err_j1.out" 2>"$TMP_DIR/fp_err_j1.err"
+RC_E1=$?
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_FP_E4" \
+    "$PIONC" build --release --jobs 4 --json -o "$TMP_DIR/fp_err_out" "$WS_FP_ERR/fp_app" \
+    >"$TMP_DIR/fp_err_j4.out" 2>"$TMP_DIR/fp_err_j4.err"
+RC_E4=$?
+set -e
+if [ "$RC_E1" -eq 0 ] || [ "$RC_E1" -ne "$RC_E4" ]; then
+  echo "FAIL [E.2]: error exit code mismatch j1=$RC_E1 vs j4=$RC_E4" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/fp_err_j1.out" "$TMP_DIR/fp_err_j4.out" || ! cmp -s "$TMP_DIR/fp_err_j1.err" "$TMP_DIR/fp_err_j4.err"; then
+  echo "FAIL [E.2]: --jobs 1 vs --jobs 4 error diagnostics differ under fork pool" >&2
+  diff -u "$TMP_DIR/fp_err_j1.out" "$TMP_DIR/fp_err_j4.out" >&2 || true
+  diff -u "$TMP_DIR/fp_err_j1.err" "$TMP_DIR/fp_err_j4.err" >&2 || true
+  exit 1
+fi
+echo "Contract E.1-E.2 (persistent CoW fork pool small-pkg dispatch + byte-identical binary/CAS parity + min-topo error arbitration + stage cleanup): OK"
+
+# E.3: Wasm32 workspace parallel build under default thresholds (fork pool + byte-identical .wasm)
+CAS_FP_W1="$TMP_DIR/cas_fp_wasm1"
+CAS_FP_W4="$TMP_DIR/cas_fp_wasm4"
+METRICS_FP_W4="$TMP_DIR/fp_wasm4.jsonl"
+mkdir -p "$CAS_FP_W1" "$CAS_FP_W4"
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_NO_WASM_OPT=1 PION_CACHE_DIR="$CAS_FP_W1" \
+    "$PIONC" build --release --target wasm32 --jobs 1 -o "$TMP_DIR/fp_j1.wasm" "$WS_FP/fp_app"
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_NO_WASM_OPT=1 PION_CACHE_DIR="$CAS_FP_W4" PION_SCALE_METRICS_OUT="$METRICS_FP_W4" \
+    "$PIONC" build --release --target wasm32 --jobs 4 -o "$TMP_DIR/fp_j4.wasm" "$WS_FP/fp_app"
+if ! cmp -s "$TMP_DIR/fp_j1.wasm" "$TMP_DIR/fp_j4.wasm"; then
+  echo "FAIL [E.3]: Wasm32 --jobs 1 vs --jobs 4 .wasm not byte-identical under fork pool" >&2
+  exit 1
+fi
+python3 - "$METRICS_FP_W4" <<'PY'
+import json, os, platform, sys
+cpus = os.cpu_count() or 1
+is_posix = platform.system() in ("Linux", "Darwin")
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    rows = [json.loads(line) for line in f if line.strip()]
+ws_rows = [r for r in rows if r.get("phase") == "ws_dag"]
+if not ws_rows:
+    raise SystemExit("FAIL [E.3]: missing Wasm32 ws_dag metrics row")
+m = ws_rows[0]
+if is_posix and cpus >= 2:
+    if m.get("dag_worker_dispatched", 0) < 8:
+        raise SystemExit(f"FAIL [E.3]: Wasm32 expected dag_worker_dispatched >= 8, got {m.get('dag_worker_dispatched')}")
+    if m.get("dag_parent_small", 0) != 0:
+        raise SystemExit(f"FAIL [E.3]: Wasm32 expected dag_parent_small == 0, got {m.get('dag_parent_small')}")
+PY
+
+# E.4: 3-package isolation + E_PRIVATE_SYMBOL --json determinism (--jobs 1 == --jobs 4)
+WS_PRIV="$TMP_DIR/ws_fp_priv_sym"
+mkdir -p "$WS_PRIV"
+python3 - "$WS_PRIV" <<'PY'
+import os, sys
+root = sys.argv[1]
+def wp(name, deps, src):
+    d = os.path.join(root, name)
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    with open(os.path.join(d, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n[dependencies]\n')
+        for dep in deps:
+            f.write(f'{dep} = {{ path = "../{dep}" }}\n')
+    with open(os.path.join(d, "src", "lib.pion"), "w") as f:
+        f.write(src)
+
+pad = "\n".join(f"pub fn pad_{i}(x : Int) -> Int {{ x + {i} }}" for i in range(40)) + "\n"
+wp("ep_core_a", [], "fn secret_helper(x : Int) -> Int { x + 99 }\npub fn pub_ok(x : Int) -> Int { secret_helper(x) }\n" + pad)
+wp("ep_core_b", [], "pub fn pub_b(x : Int) -> Int { x * 3 + 7 }\n" + pad)
+wp("ep_a", ["ep_core_a", "ep_core_b"], 'import "ep_core_a" as ca\nimport "ep_core_b" as cb\npub fn fa(x : Int) -> Int { ca::pub_ok(x) + cb::pub_b(x) }\n' + pad)
+wp("ep_b", ["ep_core_a", "ep_core_b"], 'import "ep_core_a" as ca\nimport "ep_core_b" as cb\npub fn fb(x : Int) -> Int { ca::secret_helper(x) + cb::pub_b(x) }\n' + pad)
+wp("ep_c", ["ep_core_a", "ep_core_b"], 'import "ep_core_a" as ca\nimport "ep_core_b" as cb\npub fn fc(x : Int) -> Int { ca::pub_ok(x + 2) + cb::pub_b(x) }\n' + pad)
+adir = os.path.join(root, "ep_app")
+os.makedirs(os.path.join(adir, "src"), exist_ok=True)
+with open(os.path.join(adir, "pion.toml"), "w") as f:
+    f.write('[package]\nname = "ep_app"\nversion = "0.1.0"\n\n[dependencies]\nep_a = { path = "../ep_a" }\nep_b = { path = "../ep_b" }\nep_c = { path = "../ep_c" }\n')
+with open(os.path.join(adir, "src", "main.pion"), "w") as f:
+    f.write('import "ep_a" as a\nimport "ep_b" as b\nimport "ep_c" as c\npub fn main() -> Int { a::fa(1) + b::fb(2) + c::fc(3) }\n')
+PY
+CAS_PRIV1="$TMP_DIR/cas_fp_priv1"
+CAS_PRIV4="$TMP_DIR/cas_fp_priv4"
+mkdir -p "$CAS_PRIV1" "$CAS_PRIV4"
+set +e
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_PRIV1" \
+    "$PIONC" build --release --jobs 1 --json -o "$TMP_DIR/fp_priv_out" "$WS_PRIV/ep_app" \
+    >"$TMP_DIR/fp_priv_j1.out" 2>"$TMP_DIR/fp_priv_j1.err"
+RC_P1=$?
+env -u PION_WS_PAR_MIN_PKG_BYTES -u PION_WS_PAR_MAX_ANC_BYTES \
+    -u PION_TEST_WS_PRE_PUBLISH_BARRIER -u PION_NO_FORK_EMIT \
+    PION_CACHE_DIR="$CAS_PRIV4" \
+    "$PIONC" build --release --jobs 4 --json -o "$TMP_DIR/fp_priv_out" "$WS_PRIV/ep_app" \
+    >"$TMP_DIR/fp_priv_j4.out" 2>"$TMP_DIR/fp_priv_j4.err"
+RC_P4=$?
+set -e
+if [ "$RC_P1" -eq 0 ] || [ "$RC_P1" -ne "$RC_P4" ]; then
+  echo "FAIL [E.4]: E_PRIVATE_SYMBOL exit code mismatch j1=$RC_P1 vs j4=$RC_P4" >&2
+  exit 1
+fi
+if ! grep -q "E_PRIVATE_SYMBOL" "$TMP_DIR/fp_priv_j1.out"; then
+  echo "FAIL [E.4]: expected E_PRIVATE_SYMBOL diagnostic" >&2
+  cat "$TMP_DIR/fp_priv_j1.out" >&2
+  exit 1
+fi
+if ! cmp -s "$TMP_DIR/fp_priv_j1.out" "$TMP_DIR/fp_priv_j4.out" || ! cmp -s "$TMP_DIR/fp_priv_j1.err" "$TMP_DIR/fp_priv_j4.err"; then
+  echo "FAIL [E.4]: E_PRIVATE_SYMBOL --json differs between --jobs 1 and --jobs 4" >&2
+  diff -u "$TMP_DIR/fp_priv_j1.out" "$TMP_DIR/fp_priv_j4.out" >&2 || true
+  exit 1
+fi
+
+# E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
+python3 - "$PIONC" "$TMP_DIR" <<'PY'
+import os, platform, signal, subprocess, sys, time
+
+pionc, tmp_dir = sys.argv[1:3]
+if platform.system() not in ("Linux", "Darwin") or (os.cpu_count() or 1) < 2:
+    sys.exit(0)
+
+ws = os.path.join(tmp_dir, "ws_fp_fault")
+os.makedirs(ws, exist_ok=True)
+def write_pkg(name, deps, n_fns):
+    d = os.path.join(ws, name)
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    with open(os.path.join(d, "pion.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\n\n[dependencies]\n')
+        for dep in deps:
+            f.write(f'{dep} = {{ path = "../{dep}" }}\n')
+    lines = [f'import "{dep}" as {dep}' for dep in deps]
+    for k in range(n_fns):
+        if deps:
+            lines.append(f'fn f_{k}(x : Int) -> Int {{ {deps[0]}::entry(x + {k}) + {k * 3 + 1} }}')
+        else:
+            lines.append(f'fn f_{k}(x : Int) -> Int {{ (x * 7 + {k * 13 + 5}) & 0x3fffffff }}')
+    lines.append('pub fn entry(x : Int) -> Int { ' + ' + '.join(f'f_{k}(x)' for k in range(min(n_fns, 8))) + ' }')
+    with open(os.path.join(d, "src", "lib.pion"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+write_pkg("fl_core", [], 40)
+mids = [f"fl_m{i}" for i in range(16)]
+for m in mids:
+    write_pkg(m, ["fl_core"], 80)
+adir = os.path.join(ws, "fl_app")
+os.makedirs(os.path.join(adir, "src"), exist_ok=True)
+with open(os.path.join(adir, "pion.toml"), "w") as f:
+    f.write('[package]\nname = "fl_app"\nversion = "0.1.0"\n\n[dependencies]\n')
+    for m in mids:
+        f.write(f'{m} = {{ path = "../{m}" }}\n')
+with open(os.path.join(adir, "src", "main.pion"), "w") as f:
+    for m in mids:
+        f.write(f'import "{m}" as {m}\n')
+    f.write('pub fn main(w : World) -> Int {\n  let s = ' + ' + '.join(f'{m}::entry(3)' for m in mids) + '\n  io_println(w, (s & 0x3fffffff).to_string())\n  0\n}\n')
+
+base_env = dict(os.environ)
+for k in ("PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES", "PION_TEST_WS_PRE_PUBLISH_BARRIER", "PION_NO_FORK_EMIT", "PION_STRICT_PARALLEL"):
+    base_env.pop(k, None)
+
+cas_ref = os.path.join(tmp_dir, "cas_fl_ref")
+ref_dir = os.path.join(tmp_dir, "fl_ref")
+os.makedirs(cas_ref, exist_ok=True)
+os.makedirs(ref_dir, exist_ok=True)
+ref_bin = os.path.join(ref_dir, "app")
+subprocess.run([pionc, "build", "--release", "--jobs", "1", "-o", ref_bin, adir],
+               env=dict(base_env, PION_CACHE_DIR=cas_ref), check=True)
+ref_bytes = open(ref_bin, "rb").read()
+
+def direct_children(ppid):
+    out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True)
+    res = []
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) == ppid:
+            res.append(int(parts[0]))
+    return res
+
+for mode in ("kill_one", "kill_all"):
+    cas = os.path.join(tmp_dir, f"cas_fl_{mode}")
+    out_dir = os.path.join(tmp_dir, f"fl_{mode}")
+    os.makedirs(cas, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    out_bin = os.path.join(out_dir, "app")
+    proc = subprocess.Popen(
+        [pionc, "build", "--release", "--jobs", "4", "-o", out_bin, adir],
+        env=dict(base_env, PION_CACHE_DIR=cas),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    killed = 0
+    deadline = time.time() + 10.0
+    while proc.poll() is None and time.time() < deadline:
+        kids = direct_children(proc.pid)
+        if len(kids) >= 2:
+            targets = [kids[0]] if mode == "kill_one" else kids
+            for kpid in targets:
+                try:
+                    os.kill(kpid, signal.SIGKILL)
+                    killed += 1
+                except ProcessLookupError:
+                    pass
+            break
+    try:
+        out, err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise SystemExit(f"FAIL [E.5-{mode}]: timed out (deadlock after SIGKILLing {killed} worker(s))")
+    if proc.returncode != 0:
+        raise SystemExit(f"FAIL [E.5-{mode}]: rc={proc.returncode} (killed={killed})\n{out}\n{err}")
+    if killed < 1:
+        raise SystemExit(f"FAIL [E.5-{mode}]: failed to observe and SIGKILL any fork worker (killed={killed})")
+    if open(out_bin, "rb").read() != ref_bytes:
+        raise SystemExit(f"FAIL [E.5-{mode}]: output binary differs from --jobs 1 reference after recovery")
+    leftover_kids = direct_children(proc.pid)
+    if leftover_kids:
+        raise SystemExit(f"FAIL [E.5-{mode}]: leftover child processes: {leftover_kids}")
+    print(f"  [E.5-{mode}] SIGKILLed {killed} worker(s) -> recovered cleanly, byte-identical binary, 0 leftovers")
+PY
+
+echo "Contract E (persistent CoW fork pool native+Wasm32 dispatch + byte-identical parity + min-topo & E_PRIVATE_SYMBOL determinism + SIGKILL 1/all fault recovery): OK"
+
+echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C, Contract D & Contract E)"
