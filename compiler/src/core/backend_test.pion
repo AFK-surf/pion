@@ -21614,3 +21614,134 @@ fn tfeff_expect(got : Array[String], want : Array[String], label : String) -> Un
   }
   assert_true(same, label + " => " + sb.to_string())
 }
+
+///|
+test "qbe ty_has_map, ty_has_array, fn_uses_map cycle safety and generic isolation" {
+  let src =
+    #|struct Box[T] { inner : T }
+    #|struct MapA { b : Option[MapB], m : Map[String, Int] }
+    #|struct MapB { a : Option[MapA] }
+    #|struct MapA2 { b : Option[MapB2] }
+    #|struct MapB2 { a : Option[MapA2], m : Map[String, Int] }
+    #|struct ArrA { b : Option[ArrB], xs : Array[Int] }
+    #|struct ArrB { a : Option[ArrA] }
+    #|struct ArrA2 { b : Option[ArrB2] }
+    #|struct ArrB2 { a : Option[ArrA2], xs : Array[Int] }
+    #|struct D0 { a : Option[D1], b : Option[D1], c : Option[D1] }
+    #|struct D1 { a : Option[D2], b : Option[D2], c : Option[D2] }
+    #|struct D2 { a : Option[D3], b : Option[D3], c : Option[D3] }
+    #|struct D3 { a : Option[D4], b : Option[D4], c : Option[D4] }
+    #|struct D4 { a : Option[D5], b : Option[D5], c : Option[D5] }
+    #|struct D5 { a : Option[D6], b : Option[D6], c : Option[D6] }
+    #|struct D6 { a : Option[D7], b : Option[D7], c : Option[D7] }
+    #|struct D7 { a : Option[D8], b : Option[D8], c : Option[D8] }
+    #|struct D8 { a : Option[D9], b : Option[D9], c : Option[D9] }
+    #|struct D9 { a : Option[D10], b : Option[D10], c : Option[D10] }
+    #|struct D10 { a : Option[D11], b : Option[D11], c : Option[D11] }
+    #|struct D11 { a : Option[D12], b : Option[D12], c : Option[D12] }
+    #|struct D12 { a : Option[D13], b : Option[D13], c : Option[D13] }
+    #|struct D13 { back : Option[D0], v : Int }
+    #|fn g_map_a[T](x : T, n : Int) -> T {
+    #|  if n > 0 {
+    #|    let _ = g_map_b(x, n - 1)
+    #|  }
+    #|  let _ : Map[String, Int] = Map::new()
+    #|  x
+    #|}
+    #|fn g_map_b[T](x : T, n : Int) -> T {
+    #|  if n > 0 {
+    #|    g_map_a(x, n - 1)
+    #|  } else {
+    #|    x
+    #|  }
+    #|}
+    #|fn g_clean_a[T](x : T, n : Int) -> T {
+    #|  if n > 0 { g_clean_b(x, n - 1) } else { x }
+    #|}
+    #|fn g_clean_b[T](x : T, n : Int) -> T {
+    #|  if n > 0 { g_clean_a(x, n - 1) } else { x }
+    #|}
+  let cr = check_source_files_full("qbe_memo_cyc", ["qmc.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let g = qbe_new(cr.tc, false, false)
+
+  // Map cycle: MapA -> MapB -> MapA where MapA has Map AFTER MapB
+  assert_eq(qbe_ty_has_map(g, TStruct("MapA", []), 0), true)
+  assert_eq(qbe_ty_has_map(g, TStruct("MapB", []), 0), true)
+  // Reverse order on MapA2/MapB2
+  assert_eq(qbe_ty_has_map(g, TStruct("MapB2", []), 0), true)
+  assert_eq(qbe_ty_has_map(g, TStruct("MapA2", []), 0), true)
+  let g2 = qbe_new(cr.tc, false, false)
+  assert_eq(qbe_ty_has_map(g2, TStruct("MapA2", []), 0), true)
+  assert_eq(qbe_ty_has_map(g2, TStruct("MapB2", []), 0), true)
+
+  // Array cycle: ArrA -> ArrB -> ArrA where ArrA has Array AFTER ArrB
+  assert_eq(qbe_ty_has_array(g, TStruct("ArrA", []), 0), true)
+  assert_eq(qbe_ty_has_array(g, TStruct("ArrB", []), 0), true)
+  // Reverse order on ArrA2/ArrB2
+  assert_eq(qbe_ty_has_array(g, TStruct("ArrB2", []), 0), true)
+  assert_eq(qbe_ty_has_array(g, TStruct("ArrA2", []), 0), true)
+  assert_eq(qbe_ty_has_array(g2, TStruct("ArrA2", []), 0), true)
+  assert_eq(qbe_ty_has_array(g2, TStruct("ArrB2", []), 0), true)
+
+  // Deep 3^14 diamond + cycle with NO Map and NO Array: must return false fast
+  assert_eq(qbe_ty_has_map(g, TStruct("D0", []), 0), false)
+  assert_eq(qbe_ty_has_array(g, TStruct("D0", []), 0), false)
+  assert_eq(qbe_ty_has_map(g, TStruct("D13", []), 0), false)
+  assert_eq(qbe_ty_has_array(g, TStruct("D13", []), 0), false)
+
+  // Generic Box[T]: Box[Int] == false must NEVER poison Box[Map[Int, Int]] or Box[Array[Int]]
+  assert_eq(qbe_ty_has_map(g, TStruct("Box", [TInt]), 0), false)
+  assert_eq(qbe_ty_has_map(g, TStruct("Box", [TMap(TInt, TInt)]), 0), true)
+  assert_eq(qbe_ty_has_array(g, TStruct("Box", [TInt]), 0), false)
+  assert_eq(qbe_ty_has_array(g, TStruct("Box", [TArray(TInt)]), 0), true)
+
+  // Mutually recursive generic functions: g_map_a calls g_map_b BEFORE using Map.
+  // Querying g_map_a first must NOT cache g_map_b as false!
+  match (cr.tc.fns.get("g_map_a"), cr.tc.fns.get("g_map_b")) {
+    (Some(fa), Some(fb)) => {
+      assert_eq(qbe_fn_uses_map(g, fa, ""), true)
+      assert_eq(qbe_fn_uses_map(g, fb, ""), true)
+    }
+    _ => assert_true(false, "missing g_map_a / g_map_b")
+  }
+  match (cr.tc.fns.get("g_clean_a"), cr.tc.fns.get("g_clean_b")) {
+    (Some(fa), Some(fb)) => {
+      assert_eq(qbe_fn_uses_map(g, fa, ""), false)
+      assert_eq(qbe_fn_uses_map(g, fb, ""), false)
+    }
+    _ => assert_true(false, "missing g_clean_a / g_clean_b")
+  }
+
+  // User-shadowable type names (Error / Weak) must NOT be skipped by reserved built-in short-circuit.
+  let shadow_src =
+    #|struct Error { m : Map[String, Int] }
+    #|struct Weak[T] { xs : Array[T] }
+    #|enum RecList[T] { Nil; Cons(T, RecList[T]) }
+    #|fn rec_list_id[T](xs : RecList[T]) -> RecList[T] { xs }
+    #|pub fn run_rec() -> Int {
+    #|  match rec_list_id(RecList::Cons(42, RecList::Nil)) {
+    #|    RecList::Cons(v, _) => v
+    #|    RecList::Nil => 0
+    #|  }
+    #|}
+  let cr_sh = check_source_files_full("qbe_shadow_rec", ["sr.pion"], [shadow_src])
+  assert_true(cr_sh.diagnostics.length() == 0, check_result_to_json(cr_sh.diagnostics))
+  let g_sh = qbe_new(cr_sh.tc, false, false)
+  let zsp = Span::{ file: "sr.pion", line: 1, col: 1 }
+  assert_true(qbe_type_expr_has_map(g_sh, TyName("Error", [], zsp), 0), "shadow Error has_map")
+  assert_true(qbe_type_expr_has_array(g_sh, TyName("Weak", [], zsp), 0), "shadow Weak has_array")
+  assert_true(qbe_type_expr_has_array(g_sh, TyName("Weak", [TyName("Int", [], zsp)], zsp), 0), "shadow Weak[Int] has_array")
+
+  // Recursive generic non-array enum with 4-byte Int type argument:
+  // exact cycle-safe traversal reports false (no legacy depth>8 false positive) and compiles cleanly.
+  assert_true(!qbe_ty_has_array(g_sh, TEnum("RecList", [TInt]), 0), "RecList[Int] has_array == false")
+  match cr_sh.tc.fns.get("rec_list_id") {
+    Some(fi) => assert_true(!qbe_fn_uses_array_layout(g_sh, fi, ""), "rec_list_id uses_array_layout == false")
+    None => assert_true(false, "missing rec_list_id")
+  }
+  match cli_compile_qbe("qbe_shadow_rec", ["sr.pion"], [shadow_src], false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => assert_true(out.ssa.contains("run_rec"), "expected run_rec in emitted SSA")
+  }
+}
