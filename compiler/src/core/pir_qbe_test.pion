@@ -1981,8 +1981,8 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let mut spring_drv_rc = 0
   let mut live_rc_inc = 0
   let mut stack_noesc_alloc = 0
-  let mut stack_noesc_hdr3 = 0
-  let mut stack_noesc_hdr11 = 0
+  let mut stack_noesc_slot = 0
+  let mut stack_noesc_hdr = 0
   let mut esc_alloc = 0
   let mut mut_alloc = 0
   let mut decode_jtbl = 0
@@ -2012,8 +2012,8 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
       }
       if cur_fn.contains("stack_aggs_noescape(") {
         if ln.contains("$pion_alloc_uninit") { stack_noesc_alloc = stack_noesc_alloc + 1 }
-        if ln.contains("storel 844442110001153,") || ln.contains("storel 844446404968449,") || ln.contains("storel 844450699935745,") { stack_noesc_hdr3 = stack_noesc_hdr3 + 1 }
-        if ln.contains("storel 3096241923686401,") || ln.contains("storel 3096246218653697,") { stack_noesc_hdr11 = stack_noesc_hdr11 + 1 }
+        if ln.contains("=l alloc8 ") { stack_noesc_slot = stack_noesc_slot + 1 }
+        if ln.contains("storel 844442110001153,") || ln.contains("storel 844446404968449,") || ln.contains("storel 844450699935745,") || ln.contains("storel 3096241923686401,") || ln.contains("storel 3096246218653697,") { stack_noesc_hdr = stack_noesc_hdr + 1 }
       }
       if cur_fn.contains("stack_agg_escaping(") && ln.contains("$pion_alloc_uninit") {
         esc_alloc = esc_alloc + 1
@@ -2035,7 +2035,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   assert_true(spring_drv_rc == 0, "spring_drv_rc=" + spring_drv_rc.to_string())
   assert_true(live_rc_inc == 1, "live_rc_inc=" + live_rc_inc.to_string())
   assert_true(stack_noesc_alloc == 0, "stack_noesc_alloc=" + stack_noesc_alloc.to_string())
-  assert_true(stack_noesc_hdr3 >= 2 && stack_noesc_hdr11 >= 3, "stack_noesc_hdr3=" + stack_noesc_hdr3.to_string() + " hdr11=" + stack_noesc_hdr11.to_string())
+  assert_true(stack_noesc_slot >= 5 && stack_noesc_hdr == 0, "stack_noesc_slot=" + stack_noesc_slot.to_string() + " hdr=" + stack_noesc_hdr.to_string())
   assert_true(esc_alloc >= 1, "esc_alloc=" + esc_alloc.to_string())
   assert_true(mut_alloc >= 1, "mut_alloc=" + mut_alloc.to_string())
   assert_true(decode_jtbl >= 1, "decode_6way_lite must preserve jtbl, got " + decode_jtbl.to_string())
@@ -2237,8 +2237,9 @@ test "p3_3 pir concrete generic structs enums mono and erased-poly calls" {
   // All 7 concrete functions + DImpl (GItem::gscore) + monomorphized generic instantiations must hit PIR with 0 fallbacks.
   assert_true(hits >= 12, "expected hits>=12 for P3-3 concrete + DImpl + mono generic callers, got hits=" + hits.to_string() + " falls=" + falls.to_string())
   assert_true(falls == 0, "expected falls==0 for P3-3 concrete + DImpl + mono generic callers, got falls=" + falls.to_string())
-  // Verify non-escaping GBox[String] inside use_generic_structs uses 24B immortal stack header (`(3<<48)|(4<<32)|1 = 844442110001153`).
-  assert_true(res_nat.ssa.contains("storel 844442110001153,"), "non-escaping concrete generic struct must get 24B stack header")
+  // Verify non-escaping GBox[String] inside use_generic_structs uses headerless stack slot (0 24B header store).
+  let s_ugs = qso_extract_fn(res_nat.ssa, "$pion_fn_use_generic_structs")
+  assert_true(s_ugs.length() > 0 && s_ugs.contains("=l alloc8 16") && !s_ugs.contains("storel 844442110001153,"), "non-escaping concrete generic struct must get headerless stack slot:\n" + s_ugs)
   // Verify monomorphized symbols were requested by PIR (emit_mono=true).
   assert_true(res_nat.ssa.contains("g_score_sum__mono"), "trait-bounded generic call must request monomorphization")
   assert_true(res_nat.ssa.contains("g_eq_count__mono"), "eq generic call must request monomorphization")
@@ -2549,7 +2550,7 @@ test "p4_pir_default_regressions" {
   assert_true(s_jtbl.contains("jtbl "), "tail_int_jtbl must emit O(1) jtbl:\n" + s_jtbl)
   let s_flat = extract_fn(res.ssa, "fn_flat_stack_copy(")
   assert_true(!s_flat.contains("pion_alloc_uninit"), "flat_stack_copy must have 0 heap allocs:\n" + s_flat)
-  assert_true(s_flat.contains("storel 3096241923686401, "), "flat_stack_copy must stamp POD stack flags=11:\n" + s_flat)
+  assert_true(s_flat.contains("=l alloc8 24") && !s_flat.contains("storel 3096241923686401, "), "flat_stack_copy must use headerless 24B stack slots:\n" + s_flat)
   let s_vmap = extract_fn(res.ssa, "fn_vmap_get_or_hot(")
   assert_true(s_vmap.contains("call $pion_vmap_get_or_"), "vmap_get_or_hot must call $pion_vmap_get_or_:\n" + s_vmap)
   let s_push = extract_fn(res.ssa, "fn_flat_copy_then_push(")
@@ -3401,12 +3402,12 @@ test "pir_string_and_strview_trim_chars" {
   let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   assert_true(res_nat.ssa.contains("function $__pion_trim_chars_bounds("), "native emits trim_chars_bounds")
-  // Verify non-escaping `sv = c.as_view().trim(chars=".,;")` inside `trim_all` uses 24B stack view (`alloc8 48`, 0 heap view allocs).
+  // Verify non-escaping `sv = c.as_view().trim(chars=".,;")` inside `trim_all` uses headerless 24B stack view (`alloc8 24`, 0 heap view allocs).
   let ta_i = res_nat.ssa.index_of("function l $pion_fn_trim_all(")
   assert_true(ta_i >= 0, "found trim_all")
   let ta_e = res_nat.ssa.slice(ta_i, res_nat.ssa.length()).index_of("\n}\n")
   let ta_body = res_nat.ssa.slice(ta_i, ta_i + ta_e)
-  assert_true(ta_body.contains("=l alloc8 48"), "non-escaping StrView::trim(chars) uses 24B stack view")
+  assert_true(ta_body.contains("=l alloc8 24") && !ta_body.contains("=l alloc8 48"), "non-escaping StrView::trim(chars) uses headerless 24B stack view:\n" + ta_body)
   assert_true(!ta_body.contains("call $pion_alloc_uninit(w 24, w 4100,"), "non-escaping StrView::trim(chars) has 0 heap view allocs")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "wasm32 trim_chars compiles")
   // Verify invalid label / type / arity are rejected cleanly at typecheck time.
