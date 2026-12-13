@@ -6089,3 +6089,86 @@ test "bytes_wide_read_bce_and_bit_scan" {
   assert_eq((-2147483648).trailing_zeros(), 31)
   assert_eq((1).leading_zeros(), 31)
 }
+
+///|
+test "pir bce non-static call guard avoids dual-version bloat" {
+  let src =
+    #|fn mix(a : Int, b : Int) -> Int {
+    #|  let mut x = a ^ (b * 31)
+    #|  let mut k = 0
+    #|  while k < 3 {
+    #|    x = (x * 17) ^ (b + k)
+    #|    k = k + 1
+    #|  }
+    #|  x
+    #|}
+    #|pub fn non_static_with_call(xs : FixedArray[Int], start : Int, n : Int) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    acc = mix(acc, xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn non_static_with_map(xs : FixedArray[Int], start : Int, n : Int, m : Map[Int, Int]) -> Int {
+    #|  let mut i = start
+    #|  let mut acc = 0
+    #|  while i < n {
+    #|    let v = xs[i]
+    #|    m.set(i, v)
+    #|    acc = acc + v
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn static_with_call(xs : FixedArray[Int]) -> Int {
+    #|  let mut i = 0
+    #|  let mut acc = 0
+    #|  while i < xs.length() {
+    #|    acc = mix(acc, xs[i])
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn non_static_inline_write(data : Bytes, start : Int, end_o : Int, b : Byte) -> Unit {
+    #|  let mut o = start
+    #|  while o < end_o {
+    #|    data[o] = b
+    #|    data[o + 1] = b
+    #|    o = o + 2
+    #|  }
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("bce_call_guard", ["bce_call_guard.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  qbe_set_pir_enabled(prev)
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let i = pir_test_find_from(ssa, hdr, 0)
+    if i < 0 { return "" }
+    let j = pir_test_find_from(ssa, "\n}\n", i)
+    if j < 0 { ssa.slice(i, ssa.length()) } else { ssa.slice(i, j + 2) }
+  }
+  let f_ns_call = extract_fn(res.ssa, "fn_non_static_with_call(")
+  assert_true(!f_ns_call.contains("@wh_slow_"), "non_static_with_call must not emit @wh_slow_:\n" + f_ns_call)
+  assert_true(!f_ns_call.contains("@wh_fast_"), "non_static_with_call must not emit @wh_fast_:\n" + f_ns_call)
+  let f_ns_map = extract_fn(res.ssa, "fn_non_static_with_map(")
+  assert_true(!f_ns_map.contains("@wh_slow_"), "non_static_with_map must not emit @wh_slow_:\n" + f_ns_map)
+  assert_true(!f_ns_map.contains("@wh_fast_"), "non_static_with_map must not emit @wh_fast_:\n" + f_ns_map)
+  let f_st_call = extract_fn(res.ssa, "fn_static_with_call(")
+  assert_true(f_st_call.contains("@wh_fast_"), "static_with_call must keep zero-dup BCE @wh_fast_:\n" + f_st_call)
+  assert_true(!f_st_call.contains("@wh_slow_"), "static_with_call must not emit @wh_slow_:\n" + f_st_call)
+  assert_true(!f_st_call.contains("pion_panic_oob"), "static_with_call must eliminate OOB check:\n" + f_st_call)
+  let f_ns_wr = extract_fn(res.ssa, "fn_non_static_inline_write(")
+  assert_true(
+    f_ns_wr.contains("@wh_vchk_") && f_ns_wr.contains("@wh_fast_") && f_ns_wr.contains("@wh_slow_"),
+    "non_static_inline_write must keep dual-version BCE:\n" + f_ns_wr,
+  )
+  let fi = pir_test_find_from(f_ns_wr, "\n@wh_fast_", 0)
+  let si = pir_test_find_from(f_ns_wr, "\n@wh_slow_", 0)
+  assert_true(fi >= 0 && si > fi, "expected @wh_fast_ before @wh_slow_")
+  let fast_wr = f_ns_wr.slice(fi, si)
+  assert_true(!fast_wr.contains("pion_panic_oob"), "fast write loop must have 0 OOB checks:\n" + fast_wr)
+}
