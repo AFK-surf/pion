@@ -1007,8 +1007,11 @@ test "p19b: soundness fixes (arr_field UAF, loop unfrozen_local_arrs escape, lea
     !(ln_boxed_none > ln_s && ln_boxed_none < ln_e),
     ssa,
   )
-  // 5. is_set[T](b : OptBox[T]) must be monomorphized for String
-  assert_true(ssa.contains("$pion_fn_is_set__mono_"), ssa)
+  // 5. is_set[T](b : OptBox[T]) must be specialized/inlined for String (never calling erased $pion_fn_is_set)
+  let tb_fn = j2_extract_fn(ssa, "export function w $pion_fn_test_box(")
+  assert_true(tb_fn.length() > 0 && !tb_fn.contains("$pion_fn_is_set("), ssa)
+  let ssa_dev = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(ssa_dev.contains("$pion_fn_is_set__mono_"), ssa_dev)
   // 6. eq_borrowed_obj must NOT rc_dec borrowed operands in fallback ==
   let eq_s = p18_find_from(ssa, "$pion_fn_eq_borrowed_obj(", 0)
   let eq_e = p18_find_from(ssa, "\n}", eq_s)
@@ -6386,13 +6389,21 @@ test "p82e_generic_wrapper_intmap_mono_vmap" {
     fi = fi + 1
   }
   assert_true(main_fn != "", ssa)
-  assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__new__mono_Int("), main_fn)
+  // In release mode, tiny leaf wrappers (`new`/`keys`/`get`) inline directly to concrete vmap symbols;
+  // check dev mode for out-of-line `__mono_*` specialization symbols and release mode for zero erased calls.
+  let ssa_dev = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
+  let dev_main = j2_extract_fn(ssa_dev, "export function w $pion_pkg_p82e_fn_main(")
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__new__mono_Int("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__set__mono_Int("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__keys__mono_Int("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__clear__mono_Int("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__new__mono_String("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__set__mono_String("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__new__mono_Bool("), dev_main)
+  assert_true(dev_main.contains("$pion_pkg_p82e_m_IntMap__set__mono_Bool("), dev_main)
   assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__set__mono_Int("), main_fn)
-  assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__keys__mono_Int("), main_fn)
   assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__clear__mono_Int("), main_fn)
-  assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__new__mono_String("), main_fn)
   assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__set__mono_String("), main_fn)
-  assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__new__mono_Bool("), main_fn)
   assert_true(main_fn.contains("$pion_pkg_p82e_m_IntMap__set__mono_Bool("), main_fn)
   assert_true(!main_fn.contains("$pion_pkg_p82e_m_IntMap__new("), main_fn)
   assert_true(!main_fn.contains("$pion_pkg_p82e_m_IntMap__set("), main_fn)
@@ -6622,9 +6633,12 @@ test "p85_r3a_xpkg_const_bce_and_selective_mono" {
   // Pure scalar generic `id_scalar[T]` with `Int` must share polymorphic impl (no __mono_Int bloat)
   assert_true(!has_id_mono, ssa)
   // Cross-package array-using relay `relay_arr[T]` with `Int` MUST get 4B compact specialization
+  // (in --release, tiny leaf `r3lib::make_and_sum` inlines directly into `relay_arr__mono_Int`).
   assert_true(f_relay_mono != "", ssa)
-  assert_true(f_lib_mono != "", ssa)
-  assert_true(f_lib_mono.contains(", 2\n") && f_lib_mono.contains("loadsw "), f_lib_mono)
+  let compact_body = if f_lib_mono != "" { f_lib_mono } else { f_relay_mono }
+  assert_true(compact_body.contains(", 2\n") && compact_body.contains("loadsw "), compact_body)
+  let ssa_dev = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, []).ssa
+  assert_true(ssa_dev.contains("$pion_pkg_r3lib_fn_make_and_sum__mono_Int("), ssa_dev)
 }
 
 ///|
@@ -22235,4 +22249,243 @@ test "pir_mono: weak function on multi_pkg/unit_mode native, local on single-pkg
   let wasm_ssa = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
   assert_true(wasm_ssa.contains("\nfunction l $pion_pkg_wmono_fn_same__mono_Int("), wasm_ssa)
   assert_true(!wasm_ssa.contains("weak function "), wasm_ssa)
+}
+
+///|
+test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
+  // Positive 1 (same-pkg tiny generic + SROA chain), Positive 3 (nested mono caller),
+  // Negative 1 (trait bound, loop, large body, mut param), Negative 2 (poly recursion).
+  let ssa_src =
+    #|val struct FlatPair { a : Int; b : Int }
+    #|enum WrapE[T] { WSome(T); WPair(T, Int); WNone }
+    #|struct LocalPt { x : Int; y : Int }
+    #|trait Tag { fn tag(self : Self) -> Int }
+    #|impl Tag for Int { fn tag(self : Int) -> Int { self + 1 } }
+    #|fn wrap_tag[T](x : T, tag : Int) -> (T, Int) { (x, tag) }
+    #|fn make_wbox[T](x : T, tag : Int) -> (T, FlatPair) { (x, FlatPair::{ a: tag, b: tag + 1 }) }
+    #|fn wrap_e[T](x : T) -> WrapE[T] { WSome(x) }
+    #|fn outer_gen[T](x : T, tag : Int) -> (T, Int) {
+    #|  let p = wrap_tag(x, tag)
+    #|  (p.0, p.1 + 1)
+    #|}
+    #|fn bounded_gen[T : Tag](x : T) -> Int { x.tag() }
+    #|fn loop_gen[T](x : T, n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n { i = i + 1 }
+    #|  i
+    #|}
+    #|fn big_gen[T](x : T, a : Int, b : Int) -> (T, Int) {
+    #|  let v1 = a + b
+    #|  let v2 = v1 * 3 - a
+    #|  let v3 = v2 ^ (b + 7)
+    #|  let v4 = v3 + v1 - v2
+    #|  let v5 = if v4 > 0 { v4 + a } else { v4 - b }
+    #|  let v6 = v5 + v1 + v2 + v3
+    #|  (x, v6)
+    #|}
+    #|fn mut_gen[T](mut x : T, y : T) -> T { x = y; x }
+    #|fn poly_rec[T](n : Int, x : T) -> Int {
+    #|  if n <= 0 { 0 } else { 1 + poly_rec(n - 1, x) }
+    #|}
+    #|fn poly_swap_a[A, B](n : Int, a : A, b : B) -> Int {
+    #|  if n <= 0 { 0 } else { 1 + poly_swap_b(n - 1, b, a) }
+    #|}
+    #|fn poly_swap_b[A, B](n : Int, a : A, b : B) -> Int {
+    #|  if n <= 0 { 0 } else { 1 + poly_swap_a(n - 1, b, a) }
+    #|}
+    #|fn tiny_mut_a[A, B](a : A, b : B) -> Int { tiny_mut_b(b, a) }
+    #|fn tiny_mut_b[A, B](a : A, b : B) -> Int {
+    #|  if false { tiny_mut_a(b, a) } else { 1 }
+    #|}
+    #|pub fn use_wrap_tuple(a : Int, b : Int) -> Int {
+    #|  let p = wrap_tag(a, b)
+    #|  p.0 + p.1
+    #|}
+    #|pub fn use_wrap_struct(a : Int, b : Int) -> Int {
+    #|  let w = make_wbox(a, b)
+    #|  w.0 + w.1.a + w.1.b
+    #|}
+    #|pub fn use_wrap_enum(a : Int) -> Int {
+    #|  match wrap_e(a) {
+    #|    WSome(v) => v + 1
+    #|    WPair(v, k) => v + k
+    #|    WNone => 0
+    #|  }
+    #|}
+    #|pub fn use_nested_mono(a : Int, b : Int) -> Int {
+    #|  let pt = LocalPt::{ x: a, y: b }
+    #|  let p = outer_gen(pt, b)
+    #|  p.0.x + p.0.y + p.1
+    #|}
+    #|pub fn use_neg_bounded(a : Int) -> Int { bounded_gen(a) }
+    #|pub fn use_neg_loop(a : Int, n : Int) -> Int { loop_gen(a, n) }
+    #|pub fn use_neg_big(a : Int, b : Int) -> Int {
+    #|  let p = big_gen(a, a, b)
+    #|  p.0 + p.1
+    #|}
+    #|pub fn use_neg_mut(a : Int, b : Int) -> Int {
+    #|  let mut m = a
+    #|  mut_gen(mut m, b)
+    #|}
+    #|pub fn use_neg_poly_rec(n : Int, a : Int, b : String) -> Int {
+    #|  poly_rec(n, a) + poly_swap_a(n, a, b) + tiny_mut_a(a, b)
+    #|}
+  match cli_compile_qbe_for_target("p1c2b_rel", ["p1c2b.pion"], [ssa_src], true, false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn_tup = j2_extract_fn(out.ssa, "export function w $pion_fn_use_wrap_tuple(")
+      let fn_str = j2_extract_fn(out.ssa, "export function w $pion_fn_use_wrap_struct(")
+      let fn_enm = j2_extract_fn(out.ssa, "export function w $pion_fn_use_wrap_enum(")
+      let fn_nst = j2_extract_fn(out.ssa, "export function w $pion_fn_use_nested_mono(")
+      let fn_bnd = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_bounded(")
+      let fn_lop = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_loop(")
+      let fn_big = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_big(")
+      let fn_mut = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_mut(")
+      let fn_rec = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_poly_rec(")
+      assert_true(fn_tup.length() > 0 && !fn_tup.contains("$pion_alloc_uninit") && !fn_tup.contains("$pion_rc_dec") && !fn_tup.contains("__mono_"), "use_wrap_tuple:\n" + fn_tup)
+      assert_true(fn_str.length() > 0 && !fn_str.contains("$pion_alloc_uninit") && !fn_str.contains("$pion_rc_dec") && !fn_str.contains("__mono_"), "use_wrap_struct:\n" + fn_str)
+      assert_true(fn_enm.length() > 0 && !fn_enm.contains("$pion_alloc_uninit") && !fn_enm.contains("$pion_rc_dec") && !fn_enm.contains("__mono_"), "use_wrap_enum:\n" + fn_enm)
+      assert_true(fn_nst.length() > 0 && !fn_nst.contains("__mono_"), "use_nested_mono:\n" + fn_nst)
+      assert_true(fn_bnd.length() > 0 && fn_bnd.contains("call $"), "use_neg_bounded must not inline:\n" + fn_bnd)
+      assert_true(fn_lop.length() > 0 && fn_lop.contains("call $"), "use_neg_loop must not inline:\n" + fn_lop)
+      assert_true(fn_big.length() > 0 && fn_big.contains("call $"), "use_neg_big must not inline:\n" + fn_big)
+      assert_true(fn_mut.length() > 0 && fn_mut.contains("call $"), "use_neg_mut must not inline:\n" + fn_mut)
+      assert_true(fn_rec.length() > 0 && fn_rec.contains("call $"), "use_neg_poly_rec must converge and call:\n" + fn_rec)
+      // `tiny_mut_a` / `tiny_mut_b` (!is_pub, has_call, cost <= 6): mutual recursion must converge
+      // and `tiny_mut_a__mono_*` must never re-inline `tiny_mut_a` into itself.
+      let fn_tma = j2_extract_fn(out.ssa, "function w $pion_fn_tiny_mut_a__mono_")
+      assert_true(fn_tma.length() == 0 || fn_tma.split("$pion_fn_tiny_mut_a__mono_").length() - 1 <= 2, "tiny_mut_a__mono_ must not self-re-inline:\n" + fn_tma)
+    }
+  }
+  // Dev mode must NOT inline generic calls (zero dev compile-time regression).
+  match cli_compile_qbe_for_target("p1c2b_dev", ["p1c2b.pion"], [ssa_src], false, false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn_tup = j2_extract_fn(out.ssa, "export function w $pion_fn_use_wrap_tuple(")
+      assert_true(fn_tup.length() > 0 && fn_tup.contains("call $"), "dev use_wrap_tuple must not inline generic:\n" + fn_tup)
+    }
+  }
+  // Positive 2 (cross-pkg tiny leaf generic + SROA, Native + Wasm32) & Negative 3 (xpkg priv struct/fn/const/shadow/match-pat/guard)
+  // plus P2-3 adversarial tests: .pionstub round-trip parity & true g.mono_pkg != "" same-name struct S collision.
+  let lib_src =
+    #|pub struct S { pub tag : Int }
+    #|pub struct PBox[T] { pub v : T }
+    #|pub fn PBox::get[T](self : PBox[T]) -> T { self.v }
+    #|// 4 non-generic fns so emit_pion_stub_checked_tc emits a non-empty .pionstub (ng_count >= 4).
+    #|pub fn ng1() -> Int { 1 }
+    #|pub fn ng2() -> Int { 2 }
+    #|pub fn ng3() -> Int { 3 }
+    #|pub fn ng4() -> Int { 4 }
+    #|pub fn id[T](x : T) -> T { x }
+    #|pub fn wrap_pair[T](x : T, tag : Int) -> (T, Int) { (x, tag) }
+    #|pub fn outer_loop[T](x : T, n : Int) -> (T, Int) {
+    #|  let mut i = 0
+    #|  while i < n { i = i + 1 }
+    #|  let p = wrap_pair(x, i)
+    #|  (p.0, p.1 + 1)
+    #|}
+    #|struct PrivWrap[T] { v : T }
+    #|pub fn xpkg_priv_struct[T](x : T) -> Int {
+    #|  let p = PrivWrap::{ v: x }
+    #|  1
+    #|}
+    #|fn priv_id[T](x : T) -> T { x }
+    #|pub fn xpkg_priv_fn[T](x : T) -> T { priv_id(x) }
+    #|let PRIV_C : Int = 42
+    #|pub fn xpkg_const[T](x : T) -> (T, Int) { (x, PRIV_C) }
+    #|pub fn xpkg_shadow_const[T](x : T) -> (T, Int) {
+    #|  let a = PRIV_C
+    #|  let PRIV_C = 1
+    #|  (x, a + PRIV_C)
+    #|}
+    #|pub fn xpkg_match_pat_const[T](x : T, k : Int) -> (T, Int) {
+    #|  match k {
+    #|    PRIV_C => (x, 1)
+    #|    _ => (x, 0)
+    #|  }
+    #|}
+    #|pub fn xpkg_match_guard_const[T](x : T, k : Int) -> (T, Int) {
+    #|  match k {
+    #|    v if v == PRIV_C => (x, v)
+    #|    _ => (x, 0)
+    #|  }
+    #|}
+  let lib_cr = check_source_files_with_imports("mlib", ["mlib.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let imported = [imported_pkg_new("mlib", lib_cr.tc)]
+  let app_src =
+    #|import "mlib"
+    #|struct S { a : Int; b : Int; c : String }
+    #|struct AppPt { a : Int; b : Int }
+    #|fn app_outer[T](x : T, tag : Int) -> (T, Int) { mlib::wrap_pair(x, tag) }
+    #|pub fn use_xpkg_pos(a : Int, b : Int) -> Int {
+    #|  let x = mlib::id(a)
+    #|  let p = mlib::wrap_pair(x, b)
+    #|  let bx = mlib::PBox::{ v: p.0 + p.1 }
+    #|  bx.get()
+    #|}
+    #|pub fn use_xpkg_nested(a : Int, b : Int) -> Int {
+    #|  let pt = AppPt::{ a: a, b: b }
+    #|  let p = app_outer(pt, b)
+    #|  p.0.a + p.0.b + p.1
+    #|}
+    #|pub fn use_mono_pkg_collision(n : Int) -> Int {
+    #|  let s = S::{ a: 10, b: 20, c: "ok" }
+    #|  let r = mlib::outer_loop(s, n)
+    #|  r.0.a + r.0.b + r.1
+    #|}
+    #|pub fn use_xpkg_neg_struct(a : Int) -> Int { mlib::xpkg_priv_struct(a) }
+    #|pub fn use_xpkg_neg_fn(a : Int) -> Int { mlib::xpkg_priv_fn(a) }
+    #|pub fn use_xpkg_neg_const(a : Int) -> Int {
+    #|  let p = mlib::xpkg_const(a)
+    #|  p.0 + p.1
+    #|}
+    #|pub fn use_xpkg_neg_shadow_const(a : Int) -> Int {
+    #|  let p = mlib::xpkg_shadow_const(a)
+    #|  p.0 + p.1
+    #|}
+    #|pub fn use_xpkg_neg_match_pat(a : Int, k : Int) -> Int {
+    #|  let p = mlib::xpkg_match_pat_const(a, k)
+    #|  p.0 + p.1
+    #|}
+    #|pub fn use_xpkg_neg_match_guard(a : Int, k : Int) -> Int {
+    #|  let p = mlib::xpkg_match_guard_const(a, k)
+    #|  p.0 + p.1
+    #|}
+  let app_cr = check_source_files_with_imports("mapp", ["main.pion"], [app_src], imported, true)
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let nat_ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["mlib"], false).ssa
+  let fn_xpos = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_pos(")
+  let fn_xnst = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_nested(")
+  let fn_xns = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_struct(")
+  let fn_xnf = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_fn(")
+  let fn_xnc = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_const(")
+  let fn_xnsh = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_shadow_const(")
+  let fn_xnmp = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_pat(")
+  let fn_xnmg = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_guard(")
+  let fn_oloop = j2_extract_fn(nat_ssa, "function l $pion_pkg_mlib_fn_outer_loop__mono_")
+  assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
+  assert_true(fn_xnst.length() > 0 && !fn_xnst.contains("__mono_"), "nat use_xpkg_nested:\n" + fn_xnst)
+  assert_true(fn_oloop.length() > 0 && !fn_oloop.contains("wrap_pair__mono_"), "outer_loop__mono_ must inline inner wrap_pair with mapp::S:\n" + fn_oloop)
+  assert_true(fn_xns.length() > 0 && fn_xns.contains("call $"), "nat use_xpkg_neg_struct must not inline:\n" + fn_xns)
+  assert_true(fn_xnf.length() > 0 && fn_xnf.contains("call $"), "nat use_xpkg_neg_fn must not inline:\n" + fn_xnf)
+  assert_true(fn_xnc.length() > 0 && fn_xnc.contains("call $"), "nat use_xpkg_neg_const must not inline:\n" + fn_xnc)
+  assert_true(fn_xnsh.length() > 0 && fn_xnsh.contains("call $"), "nat use_xpkg_neg_shadow_const must not inline:\n" + fn_xnsh)
+  assert_true(fn_xnmp.length() > 0 && fn_xnmp.contains("call $"), "nat use_xpkg_neg_match_pat must not inline:\n" + fn_xnmp)
+  assert_true(fn_xnmg.length() > 0 && fn_xnmg.contains("call $"), "nat use_xpkg_neg_match_guard must not inline:\n" + fn_xnmg)
+  // .pionstub round-trip parity: --release SSA via stub must be byte-identical to source-loaded dep.
+  let lib_stub = match emit_pion_stub_checked_tc(lib_cr.pkg, lib_cr.tc, "", "") {
+    Ok(s) => s
+    Err(e) => { assert_true(false, "emit_pion_stub_checked_tc failed: " + e); "" }
+  }
+  assert_true(lib_stub.length() > 0, "expected non-empty mlib.pionstub")
+  let stub_cr = check_source_files_with_imports("mlib", ["mlib.pionstub"], [lib_stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let app_stub_cr = check_source_files_with_imports("mapp", ["main.pion"], [app_src], [imported_pkg_new("mlib", stub_cr.tc)], true)
+  assert_true(app_stub_cr.diagnostics.length() == 0, check_result_to_json(app_stub_cr.diagnostics))
+  let stub_nat_ssa = emit_qbe_package_multi_for_target(app_stub_cr.pkg, app_stub_cr.tc, true, false, ["mlib"], false).ssa
+  assert_eq(stub_nat_ssa, nat_ssa)
+  let wasm_ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["mlib"], true).ssa
+  let wfn_xpos = j2_extract_fn(wasm_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_pos(")
+  assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
 }
