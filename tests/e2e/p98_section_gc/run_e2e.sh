@@ -1167,4 +1167,202 @@ if [ -n "$BIGOBJ_PID" ]; then
   echo "[PASS] p98: 66,000-section COFF big-obj assembled, archived, and GC-linked"
 fi
 
+# ---------------------------------------------------------------------------
+# Cross-package generic monomorphization weak/COMDAT link-time deduplication
+# ---------------------------------------------------------------------------
+WMONO_WS="$TMP/wmono_ws"
+WMONO_CAS="$TMP/wmono_cas"
+WMONO_CAS_ASM="$TMP/wmono_cas_asm"
+mkdir -p "$WMONO_WS/lib/src" "$WMONO_WS/pkg_a/src" "$WMONO_WS/pkg_b/src" "$WMONO_WS/app/src" "$WMONO_CAS" "$WMONO_CAS_ASM"
+
+cat > "$WMONO_WS/pion.toml" << 'EOF'
+[workspace]
+members = ["lib", "pkg_a", "pkg_b", "app"]
+EOF
+
+cat > "$WMONO_WS/lib/pion.toml" << 'EOF'
+[package]
+name = "lib"
+version = "0.1.0"
+EOF
+
+cat > "$WMONO_WS/lib/src/lib.pion" << 'EOF'
+pub struct Box[T] {
+  pub item : T
+}
+
+pub fn Box::tag_with[T : Eq](self : Box[T], other : T, prefix : String, render : (T) -> String) -> String {
+  let label = if self.item == other { prefix + "=:" } else { prefix + ":" }
+  let f = fn(s : String) -> String { label + s }
+  f(render(self.item))
+}
+
+pub fn pair_eq[T : Eq](a : T, b : T) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 3 {
+    let _note = "pair_eq"
+    if a == b { acc = acc + 1 }
+    i = i + 1
+  }
+  if acc > 0 { 1 } else { 0 }
+}
+EOF
+
+cat > "$WMONO_WS/pkg_a/pion.toml" << 'EOF'
+[package]
+name = "pkg_a"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib" }
+EOF
+
+cat > "$WMONO_WS/pkg_a/src/lib.pion" << 'EOF'
+import "lib"
+
+pub fn run_a(x : String, n : Int) -> String {
+  let b = lib::Box::{ item: x }
+  let s = b.tag_with("other", "A", fn(v : String) -> String { v + "!" })
+  let e1 = lib::pair_eq(s, s)
+  let e2 = lib::pair_eq(n, 7)
+  s + "#" + (e1 + e2).to_string()
+}
+EOF
+
+cat > "$WMONO_WS/pkg_b/pion.toml" << 'EOF'
+[package]
+name = "pkg_b"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib" }
+EOF
+
+cat > "$WMONO_WS/pkg_b/src/lib.pion" << 'EOF'
+import "lib"
+
+pub fn run_b(x : String, n : Int) -> String {
+  let b = lib::Box::{ item: x }
+  let s = b.tag_with("lo", "B", fn(v : String) -> String { v + "?" })
+  let e1 = lib::pair_eq(s, "nope")
+  let e2 = lib::pair_eq(n, 9)
+  s + "#" + (e1 + e2).to_string()
+}
+EOF
+
+cat > "$WMONO_WS/app/pion.toml" << 'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+pkg_a = { path = "../pkg_a" }
+pkg_b = { path = "../pkg_b" }
+EOF
+
+cat > "$WMONO_WS/app/src/main.pion" << 'EOF'
+import "pkg_a"
+import "pkg_b"
+
+pub fn main(world : World) -> Int {
+  let a = pkg_a::run_a("hi", 7)
+  let b = pkg_b::run_b("lo", 9)
+  io_println(world, a + "|" + b)
+  0
+}
+EOF
+
+WMONO_EXPECT="A:hi!#2|B=:lo?#1"
+WMONO_DEV="$TMP/wmono_dev"
+WMONO_REL="$TMP/wmono_rel"
+WMONO_ASM="$TMP/wmono_asm"
+if [ "$IS_NATIVE_WIN" -eq 1 ]; then
+  WMONO_DEV="$WMONO_DEV.exe"
+  WMONO_REL="$WMONO_REL.exe"
+  WMONO_ASM="$WMONO_ASM.exe"
+fi
+
+PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build "$WMONO_WS/app" -o "$WMONO_DEV"
+WMONO_GOT_DEV="$("$WMONO_DEV" | tr -d '\r')"
+if [ "$WMONO_GOT_DEV" != "$WMONO_EXPECT" ]; then
+  echo "FAIL: p98 weak mono dev output: got '$WMONO_GOT_DEV', want '$WMONO_EXPECT'" >&2
+  exit 1
+fi
+
+PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build --release "$WMONO_WS/app" -o "$WMONO_REL"
+WMONO_GOT_REL="$("$WMONO_REL" | tr -d '\r')"
+if [ "$WMONO_GOT_REL" != "$WMONO_EXPECT" ]; then
+  echo "FAIL: p98 weak mono release output: got '$WMONO_GOT_REL', want '$WMONO_EXPECT'" >&2
+  exit 1
+fi
+
+PION_CACHE_DIR="$WMONO_CAS_ASM" PION_NO_DIRECT_OBJ=1 "$PIONC" build "$WMONO_WS/app" -o "$WMONO_ASM"
+WMONO_GOT_ASM="$("$WMONO_ASM" | tr -d '\r')"
+if [ "$WMONO_GOT_ASM" != "$WMONO_EXPECT" ]; then
+  echo "FAIL: p98 weak mono PION_NO_DIRECT_OBJ=1 output: got '$WMONO_GOT_ASM', want '$WMONO_EXPECT'" >&2
+  exit 1
+fi
+
+if [ "$IS_NATIVE_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
+  WMONO_OBJ_CNT=0
+  for obj in "$WMONO_CAS"/obj/*.o; do
+    [ -f "$obj" ] || continue
+    if [ "$UNAME_S" = "Darwin" ]; then
+      if nm -m "$obj" 2>/dev/null | grep -E "weak private external.*__mono_" >/dev/null 2>&1; then
+        WMONO_OBJ_CNT=$((WMONO_OBJ_CNT + 1))
+      fi
+    else
+      if nm "$obj" 2>/dev/null | grep -E " [Ww] .*__mono_" >/dev/null 2>&1; then
+        WMONO_OBJ_CNT=$((WMONO_OBJ_CNT + 1))
+      fi
+    fi
+  done
+  if [ "$WMONO_OBJ_CNT" -lt 2 ]; then
+    echo "FAIL: p98 weak mono expected >= 2 weak .o files, found $WMONO_OBJ_CNT" >&2
+    exit 1
+  fi
+  for bin in "$WMONO_DEV" "$WMONO_REL" "$WMONO_ASM"; do
+    DUP_PREF="$(nm "$bin" 2>/dev/null | grep -E "pion_pkg_u[0-9a-f]+_.*__mono_" | wc -l | tr -d ' ')"
+    if [ "$DUP_PREF" -ne 0 ]; then
+      echo "FAIL: p98 weak mono found $DUP_PREF chunk-prefixed mono syms in $bin" >&2
+      nm "$bin" | grep -E "pion_pkg_u[0-9a-f]+_.*__mono_" >&2 || true
+      exit 1
+    fi
+    for sym in "tag_with__mono_" "pair_eq__mono_Int" "pair_eq__mono_String"; do
+      CNT="$(nm "$bin" 2>/dev/null | grep -E " [TtWw] .*${sym}" | wc -l | tr -d ' ')"
+      if [ "$CNT" -ne 1 ]; then
+        echo "FAIL: p98 weak mono expected 1 definition of '${sym}' in $bin, found $CNT" >&2
+        nm "$bin" | grep "__mono_" >&2 || true
+        exit 1
+      fi
+    done
+  done
+fi
+
+WMONO_ASAN_RT="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-}}"
+if [ "$IS_NATIVE_WIN" -eq 0 ] && [ -n "$WMONO_ASAN_RT" ] && [ -f "$WMONO_ASAN_RT" ]; then
+  WMONO_CC="${CC:-cc}"
+  if [ -f "${WMONO_ASAN_RT}.cc" ]; then
+    WMONO_CC="$(cat "${WMONO_ASAN_RT}.cc")"
+  fi
+  printf '#!/bin/sh\nexec "%s" -fsanitize=address "$@"\n' "$WMONO_CC" > "$TMP/wmono_cc_asan.sh"
+  chmod +x "$TMP/wmono_cc_asan.sh"
+  WMONO_ASAN="$TMP/wmono_asan"
+  CC="$TMP/wmono_cc_asan.sh" PION_RT_LIB="$WMONO_ASAN_RT" PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build "$WMONO_WS/app" -o "$WMONO_ASAN"
+  WMONO_GOT_ASAN="$("$WMONO_ASAN" | tr -d '\r')"
+  if [ "$WMONO_GOT_ASAN" != "$WMONO_EXPECT" ]; then
+    echo "FAIL: p98 weak mono ASan output: got '$WMONO_GOT_ASAN', want '$WMONO_EXPECT'" >&2
+    exit 1
+  fi
+fi
+
+WMONO_WASM="$TMP/wmono.wasm"
+PION_CACHE_DIR="$WMONO_CAS" "$PIONC" build --target wasm32 "$WMONO_WS/app" -o "$WMONO_WASM"
+if [ ! -s "$WMONO_WASM" ]; then
+  echo "FAIL: p98 weak mono wasm32 output missing or empty" >&2
+  exit 1
+fi
+echo "[PASS] p98: cross-package weak mono dedup (dev + --release + PION_NO_DIRECT_OBJ=1 + nm unique + wasm32)"
+
 echo "ALL p98_section_gc CHECKS PASSED!"

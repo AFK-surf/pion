@@ -62,6 +62,7 @@ enum Token {
 	Tret,
 	Thlt,
 	Texport,
+	Tweak,
 	Tthread,
 	Textern,
 	Tcommon,
@@ -123,6 +124,7 @@ static char *kwmap[Ntok] = {
 	[Tret] = "ret",
 	[Thlt] = "hlt",
 	[Texport] = "export",
+	[Tweak] = "weak",
 	[Tthread] = "thread",
 	[Textern] = "extern",
 	[Tcommon] = "common",
@@ -1103,6 +1105,8 @@ parsefn(Lnk *lnk)
 	if (next() != Tglo)
 		err("function name expected");
 	curf->name = pstrdup(PFn, tokval.str);
+	if (lnk->weak && curf->name[0] == '"')
+		err("weak function cannot have quoted name");
 	curf->vararg = parserefl(0);
 	if (nextnl() != Tlbrace)
 		err("function body must start with {");
@@ -1351,6 +1355,9 @@ parselnk(Lnk *lnk)
 		case Texport:
 			lnk->export = 1;
 			break;
+		case Tweak:
+			lnk->weak = 1;
+			break;
 		case Tthread:
 			lnk->thread = 1;
 			break;
@@ -1369,6 +1376,16 @@ parselnk(Lnk *lnk)
 			}
 			break;
 		default:
+			if (lnk->weak && lnk->export)
+				err("cannot combine export and weak linkage");
+			if (lnk->weak && lnk->thread)
+				err("only non-thread symbols may have weak linkage");
+			if (lnk->weak && lnk->common)
+				err("cannot combine common and weak linkage");
+			if (lnk->weak && lnk->sec)
+				err("cannot combine section and weak linkage");
+			if (lnk->weak && t != Tfunc)
+				err("only function may have weak linkage");
 			if (t == Tfunc && lnk->thread)
 				err("only data may have thread linkage");
 			if (haslnk && t != Tdata && t != Tfunc)
