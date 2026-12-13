@@ -856,6 +856,7 @@ Ref phicopyref(Fn *, Blk *, Phi *);
 /* fold.c */
 int foldint(Con *, int, int, Con *, Con *);
 Ref foldref(Fn *, Ins *);
+int bitopt(Fn *);
 
 /* gvn.c */
 extern Ref con01[2];  /* 0 and 1 */

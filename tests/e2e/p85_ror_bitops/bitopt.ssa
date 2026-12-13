@@ -1,0 +1,182 @@
+# Regression fixtures for vendor/qbe/fold.c `bitopt` (Known-Bits + Demanded-Bits).
+
+# 1. Forward Known-Bits: masks ((x & 0xff) | (((x >> 8) & 0xff) << 8)) & 0xffff
+#    Outer & 0xffff is redundant -> 2 ands remain (lo, hi), outer eliminated.
+export function w $bo_fwd_masks(w %x) {
+@start
+	%lo =w and %x, 255
+	%s1 =w shr %x, 8
+	%hi =w and %s1, 255
+	%s2 =w shl %hi, 8
+	%or =w or %lo, %s2
+	%res =w and %or, 65535
+	ret %res
+}
+
+# 2. Forward Known-Bits: add upper bound ((x & 0xff) + (y & 0xff)) & 0x1ff
+#    Sum <= 510 <= 511 -> outer & 0x1ff eliminated (2 ands remain).
+export function w $bo_fwd_add(w %x, w %y) {
+@start
+	%a =w and %x, 255
+	%b =w and %y, 255
+	%s =w add %a, %b
+	%r =w and %s, 511
+	ret %r
+}
+
+# 3. Forward Known-Bits: mul upper bound ((x & 0xf) * (y & 0xf)) & 0xff
+#    Product <= 225 <= 255 -> outer & 0xff eliminated (2 ands remain).
+export function w $bo_fwd_mul(w %x, w %y) {
+@start
+	%a =w and %x, 15
+	%b =w and %y, 15
+	%p =w mul %a, %b
+	%r =w and %p, 255
+	ret %r
+}
+
+# 4. Forward Known-Bits: extub + shr -> redundant mask eliminated (0 ands remain).
+export function l $bo_fwd_extub_shr(w %x) {
+@start
+	%e =l extub %x
+	%s =l shr %e, 4
+	%r =l and %s, 15
+	ret %r
+}
+
+# 5. Backward Demanded-Bits: chain ((x & 0x3fffffff) * 31 + (y & 0x3fffffff)) & 0xfffffff
+#    Both inner 0x3fffffff masks are undemanded -> only outer & 0xfffffff remains (1 and).
+export function l $bo_bwd_chain(l %x, l %y) {
+@start
+	%a =l and %x, 1073741823
+	%b =l and %y, 1073741823
+	%m =l mul %a, 31
+	%s =l add %m, %b
+	%r =l and %s, 268435455
+	ret %r
+}
+
+# 6. Backward Demanded-Bits: loop back-edge acc = (acc * 31 + v) & 0x3fffffff, final & 0xfffffff
+#    Inner mask in loop is undemanded -> only final & 0xfffffff remains (1 and).
+export function l $bo_bwd_loop(l %n, l %v) {
+@start
+	%c0 =w csgtl %n, 0
+	jnz %c0, @loop, @exit
+@loop
+	%i =l phi @start 0, @loop %i1
+	%acc =l phi @start 1, @loop %acc1
+	%m =l mul %acc, 31
+	%s =l add %m, %v
+	%acc1 =l and %s, 1073741823
+	%i1 =l add %i, 1
+	%cond =w csltl %i1, %n
+	jnz %cond, @loop, @done
+@done
+	%res =l and %acc1, 268435455
+	ret %res
+@exit
+	ret 1
+}
+
+# 7. Adversarial: anti-mutual-elimination (a = x & 0x3fffffff; b = a & 0x3fffffff)
+#    Sub-pass 1 removes b; Sub-pass 2 MUST keep a -> exactly 1 and remains.
+export function l $bo_adv_double_mask(l %x) {
+@start
+	%a =l and %x, 1073741823
+	%b =l and %a, 1073741823
+	ret %b
+}
+
+# 8. Adversarial: multi-use OR demand (a = x & 0x3fffffff; u1 = a & 0xff; u2 = a; ret u1 + u2)
+#    u2 demands all bits of a -> a's & 0x3fffffff MUST NOT be eliminated (2 ands remain).
+export function l $bo_adv_multiuse(l %x) {
+@start
+	%a =l and %x, 1073741823
+	%u1 =l and %a, 255
+	%r =l add %u1, %a
+	ret %r
+}
+
+# 9. Adversarial: Kw/Kl width boundary — w mask + extuw must preserve zero-extended upper 32 bits,
+#    while outer & 0xffffffff on extuw is eliminated (0 ands on extuw; 1 and on x).
+export function l $bo_adv_kw_kl(w %x) {
+@start
+	%m =w and %x, 268435455
+	%e =l extuw %m
+	%r =l and %e, 4294967295
+	ret %r
+}
+
+# 10. Backward Demanded-Bits: storeb drops & 0x3fffffff on stored value (0 ands remain).
+export function $bo_bwd_storeb(l %p, w %x) {
+@start
+	%m =w and %x, 1073741823
+	storeb %m, %p
+	ret
+}
+
+# 11. Adversarial (R2): Oand -> 0 feeding extsw/extuw/ceqw/cnew+jnz must not
+#     substitute RCon into post-GVN ops (prevents amd64 --obj ref_to_rm / selcmp aborts).
+export function l $bo_adv_zero_ext_cmp(w %x) {
+@start
+	%m =w and %x, 15
+	%z =w and %m, 16
+	%es =l extsw %z
+	%eu =l extuw %z
+	%eq =w ceqw %z, 0
+	%ne =w cnew %z, 0
+	jnz %ne, @taken, @fall
+@taken
+	ret 999
+@fall
+	%s1 =l add %es, %eu
+	%eq64 =l extuw %eq
+	%res =l add %s1, %eq64
+	ret %res
+}
+
+# 12. Adversarial (R2): Oand -> 0 feeding swtof/uwtof/sltof/cast.
+export function d $bo_adv_zero_fp(w %x) {
+@start
+	%m =w and %x, 15
+	%z =w and %m, 16
+	%d1 =d swtof %z
+	%d2 =d uwtof %z
+	%z64 =l extsw %z
+	%d3 =d sltof %z64
+	%f4 =s cast %z
+	%d4 =d exts %f4
+	%s1 =d add %d1, %d2
+	%s2 =d add %d3, %d4
+	%sum =d add %s1, %s2
+	ret %sum
+}
+
+# 13. Adversarial (R2): Kl Oor -1 feeding shl (rv64 must not emit illegal `sll ..., -1`).
+export function l $bo_adv_allones_shl(l %x, l %y) {
+@start
+	%all =l or %y, -1
+	%r =l shl %x, %all
+	ret %r
+}
+
+# 14. Adversarial (R2): Kl Oor -1 feeding alloc8 in a cold/dead branch.
+export function l $bo_adv_allones_alloc(w %cond, l %y) {
+@start
+	jnz %cond, @dead, @ok
+@dead
+	%all =l or %y, -1
+	%p =l alloc8 %all
+	ret %p
+@ok
+	ret 0
+}
+
+# 15. Adversarial (R2): Oor $g, 0 (CAddr) feeding uwtof must not silently yield 0.0.
+export data $bo_adv_g = { w 42 }
+export function d $bo_adv_caddr_uwtof() {
+@start
+	%a =l or $bo_adv_g, 0
+	%d =d uwtof %a
+	ret %d
+}
