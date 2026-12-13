@@ -1043,8 +1043,10 @@ fi
 #   c) Deleting `testbin/<bkey>` hits `objs-v2` and only relinks (`obj=HIT`, 0 QBE).
 #   d) Editing 1 test function recompiles only affected chunks (`hit > 0`, `miss < total`).
 #   e) Deleting AND corrupting a single chunk `.o` cleanly rebuilds the bad chunk and passes.
+#   e2) Flipping one byte of a chunk `.o` (same length) rebuilds only that chunk.
 #   f) Private / bad `pins` path writes 0 files to shared `obj/`, `testbin/`, `testmeta/`.
 #   g) Large `pionc bench` (>= drv_chunk_min_bytes SSA) compiles via private chunks and passes.
+#   h) A cold `PION_NO_DIRECT_OBJ=1` run chunks through the assembler path.
 QC="$TMP_DIR/qbe_chunks"
 mkdir -p "$QC/pkg/src"
 cat > "$QC/pkg/pion.toml" <<'EOF'
@@ -1176,6 +1178,39 @@ PY
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e.out" 2> "$QC/e.trace" || fail "(21e) self-heal after deleted+corrupt chunks failed: $(cat "$QC/e.trace")"
 grep -q '^\[cas\] test=bigtest chunks=' "$QC/e.trace" || fail "(21e) expected chunk rebuild after corruption: $(cat "$QC/e.trace")"
 
+# 21e2: Flip one byte of one chunk .o (same length, only its SHA-256 changes)
+# -> the testmeta probe misses and only that chunk is recompiled (bad_chunks).
+python3 - "$QCAS" "$QC/e.trace" <<'PY'
+import glob, os, re, sys
+cas, tr_p = sys.argv[1], sys.argv[2]
+m = re.search(r'^\[cas\] test=bigtest chunks=\d+ hit=\d+ miss=\d+ okey=([0-9a-f]+)', open(tr_p, encoding="utf-8").read(), re.M)
+mans = [p for p in glob.glob(os.path.join(cas, "obj", "*.objs")) if os.path.basename(p).startswith(m.group(1))]
+assert len(mans) == 1, f"expected one manifest for okey {m.group(1)}: {mans}"
+ckeys = [ln.split("\t")[0] for ln in open(mans[0], encoding="utf-8").read().splitlines()[1:] if ln]
+assert len(ckeys) >= 2
+obj = os.path.join(cas, "obj", ckeys[-1] + ".o")
+data = bytearray(open(obj, "rb").read())
+data[len(data) // 2] ^= 0xFF
+tmp = obj + ".flip"
+with open(tmp, "wb") as f:
+    f.write(data)
+os.replace(tmp, obj)
+PY
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e2.out" 2> "$QC/e2.trace" || fail "(21e2) bit-flipped chunk run failed: $(cat "$QC/e2.trace")"
+if grep -q '^\[cas\] testmeta=bigtest HIT' "$QC/e2.trace"; then
+  fail "(21e2) testmeta must miss on a bit-flipped chunk: $(cat "$QC/e2.trace")"
+fi
+python3 - "$QC/e2.trace" <<'PY'
+import re, sys
+tr = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr, re.M)
+assert m, f"missing chunks trace after bit flip: {tr}"
+n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+assert n_tot >= 2 and n_miss == 1 and n_hit == n_tot - 1, f"expected exactly the flipped chunk rebuilt, got {m.group(0)}"
+PY
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e3.out" 2> "$QC/e3.trace" || fail "(21e2) rerun after repair failed: $(cat "$QC/e3.trace")"
+grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/e3.trace" || fail "(21e2) expected testmeta HIT after repair: $(cat "$QC/e3.trace")"
+
 # 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
 QCAS_BAD="$QC/cas_badpins"
 mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
@@ -1190,8 +1225,15 @@ for sub in ("obj", "testbin", "testmeta"):
 PY
 
 # 21g: Large `pionc bench` compiles via private chunked path and passes
-PION_CACHE_DIR="$QCAS" "$PIONC" bench --iters 1 --samples 1 --json "$QC/pkg" > "$QC/g.json" 2> "$QC/g.err" || fail "(21g) large chunked bench failed: $(cat "$QC/g.err")"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" bench --iters 1 --samples 1 --json "$QC/pkg" > "$QC/g.json" 2> "$QC/g.err" || fail "(21g) large chunked bench failed: $(cat "$QC/g.err")"
 grep -q '"chunk_bench"' "$QC/g.json" || fail "(21g) missing chunk_bench in bench output: $(cat "$QC/g.json")"
+grep -Eq '^\[cas\] bench=bigtest chunks=([2-9]|[1-9][0-9]+) private([[:space:]]|$)' "$QC/g.err" || fail "(21g) bench did not compile private chunks: $(cat "$QC/g.err")"
+
+# 21h: Cold assembler path (PION_NO_DIRECT_OBJ=1) chunks the test object too
+QCAS_ASM="$QC/cas_asm"
+PION_NO_DIRECT_OBJ=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS_ASM" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/h.out" 2> "$QC/h.trace" || fail "(21h) cold asm chunked test failed: $(cat "$QC/h.trace")"
+grep -Eq '^\[cas\] test=bigtest chunks=([2-9]|[1-9][0-9]+) hit=0 ' "$QC/h.trace" || fail "(21h) expected cold asm chunk trace: $(cat "$QC/h.trace")"
+ls "$QCAS_ASM"/obj/*.objs > /dev/null 2>&1 || fail "(21h) asm path wrote no objs-v2 manifest"
 echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation -> OK"
 
 }
