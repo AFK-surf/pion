@@ -84,24 +84,15 @@ awk -F'\t' '
 same "$E2E/expected.dec.txt" "$W/dec.txt" "decode table differs"
 [ "$(out_of "$APP" keys)" = "keys ok" ] || fail "derived key escaping differs from write_json_string: $(out_of "$APP" keys)"
 # Structured float corpus (every normal power of two, the doubles around each
-# power of ten, range boundaries, seeded random bits): every value round-trips
-# and every serde text parses back exactly (hard); the share of normal values
-# written byte-for-byte as serde_json is reported and must not drop below
-# 7,663 / 7,785; one value of each kind of difference is pinned.
+# power of ten, range boundaries, seeded random bits): every value round-trips,
+# every serde text parses back exactly, and all 7,785 / 7,785 normal values are
+# byte-for-byte identical to serde_json.
 OUT=$(out_of "$APP" floats "$E2E/oracle/serde.floats.txt")
 SUMMARY=$(printf '%s\n' "$OUT" | grep '^floats ' || true)
 echo "json e2e: $SUMMARY"
 expect "$SUMMARY" '^floats ok 7883 round-trip; normal identical to serde [0-9]* / 7785$' "float corpus: $SUMMARY"
 SAME=$(printf '%s\n' "$SUMMARY" | sed 's/.*serde \([0-9]*\) .*/\1/')
-[ "$SAME" -ge 7663 ] || fail "normal floats identical to serde_json dropped to $SAME / 7785"
-# power of two: one digit more than the shortest
-expect "$OUT" '^differs 0060000000000000 pion 7.1202363472230444e-307 serde 7.120236347223045e-307$' "float difference (power of two)"
-# exponent padded to two digits
-expect "$OUT" '^differs 3e20000000000000 pion 1.862645149230957e-09 serde 1.862645149230957e-9$' "float difference (exponent padding)"
-# decimal / exponent switch points
-expect "$OUT" '^differs 3ef0000000000000 pion 1.52587890625e-05 serde 0.0000152587890625$' "float difference (switch to exponent, small values)"
-expect "$OUT" '^differs 430c6bf526340000 pion 1e+15 serde 1000000000000000.0$' "float difference (switch to exponent, large values)"
-expect "$OUT" '^differs 4350000000000000 pion 18014398509481984.0 serde 1.8014398509481984e+16$' "float difference (17 significant digits stay decimal)"
+[ "$SAME" -eq 7785 ] || fail "normal floats identical to serde_json dropped to $SAME / 7785"
 "$APP" show > "$W/show.txt"
 same "$E2E/expected.show.txt" "$W/show.txt" "Show output differs"
 
