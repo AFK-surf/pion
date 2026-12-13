@@ -258,6 +258,38 @@ test "trim_memory is safe and idempotent after small, medium, and large bursts" 
   )
 }
 
+test "allocator_stats and trim_thread_memory snapshot and epoch invariants" {
+  trim_memory_impl()
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    debug_assert(s0.trim_epoch >= 1L, "trim_epoch advances after trim_memory")
+    debug_assert(s0.med_cached_bytes == 0L, "med_cached_bytes == 0 right after trim_memory")
+    let meds : Array[Bytes] = []
+    let mut j = 0
+    while j < 4 {
+      meds.push(Bytes::new(16384))
+      j = j + 1
+    }
+    meds.clear()
+    let s1 = allocator_stats_impl()
+    debug_assert(s1.med_cached_bytes >= 65536L, "med_cached_bytes reflects freed medium blocks")
+    trim_memory_impl()
+    let s2 = allocator_stats_impl()
+    debug_assert(s2.trim_epoch == s1.trim_epoch + 1L, "trim_memory advances trim_epoch by 1")
+    debug_assert(s2.med_cached_bytes == 0L, "med_cached_bytes drops to 0 after trim_memory")
+    // Calling trim_thread_memory when already up-to-date is a lock-free no-op
+    trim_thread_memory_impl()
+    trim_thread_memory_impl()
+    let s3 = allocator_stats_impl()
+    debug_assert(s3.trim_epoch == s2.trim_epoch, "trim_thread_memory does not alter trim_epoch")
+    debug_assert(s3.tls_thread_count >= 1L, "tls_thread_count tracks main thread")
+  } else {
+    // Non-slab (e.g. ASan): all fields zero, calls safe and idempotent.
+    trim_thread_memory_impl()
+    debug_assert(s0.slab_mapped_pages == 0L && s0.med_cached_bytes == 0L, "non-slab stats zero")
+  }
+}
+
 fn env_of(pairs : Array[(String, String)]) -> Map[String, String] {
   let m : Map[String, String] = Map::new()
   let mut i = 0

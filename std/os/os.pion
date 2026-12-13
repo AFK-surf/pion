@@ -43,6 +43,10 @@ extern "C" fn c_os_wait_terminated(timeout_ms : Int) -> Int = "pion_os_wait_term
 
 extern "C" fn c_os_rt_trim() -> Unit = "pion_rt_trim"
 
+extern "C" fn c_os_rt_trim_thread() -> Unit = "pion_rt_trim_thread"
+
+extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt_allocator_stats"
+
 extern "C" fn c_os_signum(which : Int) -> Int = "pion_os_signum"
 
 extern "C" fn c_os_signal_notify(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_notify"
@@ -348,9 +352,11 @@ pub fn exit_code_for_signal(sig : Int) -> Int {
 /// returns fully free native slab pages in the shared pool and those visible
 /// to the calling thread back to the OS (the shared pool is trimmed even when
 /// the calling thread has never allocated a slab object), drains the bounded
-/// Apple large-VM reuse cache (`> 256 KiB`), and releases the calling thread's
+/// Apple large-VM reuse cache (`> 256 KiB`), releases the calling thread's
 /// medium-block cache (`<= 256 KiB`) back to the underlying C allocator
-/// (`free`, which may retain it in its own heap).
+/// (`free`, which may retain it in its own heap), and advances the global
+/// cross-thread trim epoch so other live threads lazily flush their TLS
+/// caches on slow paths or when they call `trim_thread_memory`.
 /// Safe to call at phase boundaries (e.g. after a large parse, import, or
 /// background sweep); must not be called from inside a drop callback. No-op on
 /// Wasm32 or non-slab runtimes.
@@ -361,6 +367,57 @@ pub fn trim_memory(w : World) -> Unit {
 
 fn trim_memory_impl() -> Unit {
   c_os_rt_trim()
+}
+
+/// Invokes `pion_rt_trim_thread()` at an idle or wakeup point of a resident
+/// worker thread: flushes this thread's TLS slab and medium-block caches only
+/// when `trim_memory` has advanced the global trim epoch since this thread
+/// last flushed; otherwise returns immediately after a single lock-free
+/// atomic load. Safe outside drop callbacks; no-op on Wasm32 or non-slab
+/// runtimes.
+pub fn trim_thread_memory(w : World) -> Unit {
+  let _ = w
+  trim_thread_memory_impl()
+}
+
+fn trim_thread_memory_impl() -> Unit {
+  c_os_rt_trim_thread()
+}
+
+/// Snapshot of runtime allocator diagnostics returned by `allocator_stats`.
+/// All fields are `0` on Wasm32 or non-slab runtimes.
+pub struct AllocatorStats {
+  slab_mapped_pages : Int64
+  slab_chunk_bytes : Int64
+  slab_shared_partial_pages : Int64
+  slab_shared_remote_lists : Int64
+  med_cached_bytes : Int64
+  tls_thread_count : Int64
+  trim_epoch : Int64
+}
+
+/// Returns a point-in-time snapshot of runtime allocator state via
+/// `pion_rt_allocator_stats` (zero hot-path overhead; reads cold global
+/// counters and snapshots shared slab lists under the slab lock).
+pub fn allocator_stats(w : World) -> AllocatorStats {
+  let _ = w
+  allocator_stats_impl()
+}
+
+fn allocator_stats_impl() -> AllocatorStats {
+  let buf = ptr_alloc(56L)
+  c_os_rt_allocator_stats(buf, 7)
+  let stats = AllocatorStats::{
+    slab_mapped_pages: ptr_read_i64(buf, 0L),
+    slab_chunk_bytes: ptr_read_i64(buf, 8L),
+    slab_shared_partial_pages: ptr_read_i64(buf, 16L),
+    slab_shared_remote_lists: ptr_read_i64(buf, 24L),
+    med_cached_bytes: ptr_read_i64(buf, 32L),
+    tls_thread_count: ptr_read_i64(buf, 40L),
+    trim_epoch: ptr_read_i64(buf, 48L),
+  }
+  ptr_free(buf)
+  stats
 }
 
 // ---- Standard streams ------------------------------------------------------
