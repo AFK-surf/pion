@@ -76,8 +76,10 @@ fail() {
 # frames of arm64_apple executed natively (text through the system assembler,
 # and `--obj`). Everything else here reads QBE text or object output, which is
 # the same on every host, and runs on Linux (x86-64 hosts also execute the
-# Win64 frames). PION_P120_ALL=1 runs every section on macOS too.
-if [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] && [ "${PION_P120_ALL:-0}" != 1 ]; then
+# Win64 frames). PION_P120_ALL=1 runs every section on macOS too; with
+# PION_OFFLOAD_ONLY=1 (daily backstop) the native arm64_apple mix_alloc
+# execution is skipped because the merge queue already ran it.
+if [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] && [ "${PION_P120_ALL:-0}" != 1 ] && [ "${PION_OFFLOAD_ONLY:-0}" != 1 ]; then
   "$QBE" -t arm64_apple -o "$TMP_DIR/mix_arm64_apple.s" "$DIR/mix_alloc.ssa"
   "$QBE" -t arm64_apple --obj -o "$TMP_DIR/mix_arm64.o" "$DIR/mix_alloc.ssa"
   "$CC_BIN" -std=c99 -O1 "$DIR/mix_drv.c" "$TMP_DIR/mix_arm64_apple.s" -o "$TMP_DIR/mix_txt"
@@ -785,7 +787,7 @@ elif [ "$RUN" = pe ]; then
     "$CC_BIN" -std=c99 -O1 "$TMP_DIR/mix_drv.c" "$TMP_DIR/mix_amd64_win_seh.o" -o "$TMP_DIR/mix_winseh"
     "$TMP_DIR/mix_winseh" || fail "amd64_win --seh mix_alloc alignment"
   fi
-elif [ "$HOST_S/$HOST_M" = "Darwin/arm64" ]; then
+elif [ "$HOST_S/$HOST_M" = "Darwin/arm64" ] && [ "${PION_OFFLOAD_ONLY:-0}" != 1 ]; then
   "$QBE" -t arm64_apple --obj -o "$TMP_DIR/mix_arm64.o" "$TMP_DIR/mix_alloc.ssa"
   "$CC_BIN" -std=c99 -O1 "$TMP_DIR/mix_drv.c" "$TMP_DIR/mix_arm64_apple.s" -o "$TMP_DIR/mix_txt"
   "$TMP_DIR/mix_txt" || fail "arm64_apple text mix_alloc alignment"

@@ -339,8 +339,9 @@ def check():
     linux = [{name_of(c) for c in ci_list("test-linux", env)}
              for env in ({"PION_SKIP_WASM_PLUGIN_JS_E2E": "1"}, {})]
     site = 'sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"'
+    site_part = "SITE_SKIP_LAYOUT=1 " + site
     j1 = 'PION_SHARD=2/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"'
-    splits = {site: "SITE_SKIP_LAYOUT=1 " + site, j1: "PION_J1_RC_ONLY=1 " + j1}
+    splits = {j1: "PION_J1_RC_ONLY=1 " + j1}
     for cmd in mac:
         m = re.match(r'sh "\$ROOT_DIR/tests/e2e/(p(?:29a|114|116|118|119|120|130|145))_', cmd)
         if m:
@@ -358,8 +359,14 @@ def check():
               if off.count(full) != 1 or off_names.count(name_of(full)) != 1
               or mac.count(part) != 1 or mac_names.count(name_of(full)) != 1
               or local.count(full) != 1 or local_names.count(name_of(full)) != 1]
+    site_name = name_of(site)
+    if (mac.count(site_part) != 1 or mac_names.count(site_name) != 1
+            or off_names.count(site_name) != 0
+            or any("/site/run_e2e.sh" in c for c in off)
+            or local.count(site) != 1 or local_names.count(site_name) != 1):
+        broken.append(site_name)
     site_ok = site_workflow_runs_layout()
-    lost = [name_of(c) for c in off if c != site and not all(name_of(c) in names for names in linux)]
+    lost = [name_of(c) for c in off if not all(name_of(c) in names for names in linux)]
     twice = [name_of(c) for c in off if name_of(c) in mac_names and c not in splits]
     ok = bool(site_ok) and not (lost or twice or broken)
     bad |= not ok
