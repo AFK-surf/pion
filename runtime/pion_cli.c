@@ -2,8 +2,14 @@
  * (and runtime tests), never into `libpionrt.a` so user binaries pay 0 bytes. */
 
 /* `pion_cli_exec_env` capture mode 2 (a failing tool's output) keeps at most
- * this many bytes, plus one that marks the rest as dropped. */
+ * this many bytes, plus one that marks the rest as dropped. Capture mode 4
+ * (timed test child) keeps all bytes up to `PION_CLI_CAPTURE4_FULL` (`"F"` +
+ * raw bytes), or on overflow returns `"T256"` + last 256 bytes + first
+ * `PION_CLI_CAPTURE2_MAX + 1` bytes so a huge child never OOMs and its `-3`
+ * timing trailer is never truncated. */
 #define PION_CLI_CAPTURE2_MAX 8192
+#define PION_CLI_CAPTURE4_TAIL 256
+#define PION_CLI_CAPTURE4_FULL (PION_CLI_CAPTURE2_MAX + PION_CLI_CAPTURE4_TAIL + 1)
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -535,6 +541,19 @@ static size_t pion_cli_env_key_len(const wchar_t *e) {
     return eq ? (size_t)(eq - e) : wcslen(e);
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    uint8_t tail[PION_CLI_CAPTURE4_TAIL];
+    size_t tail_pos;
+    int truncated;
+} PionCliCap4;
+
+static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t n);
+static int pion_cli_cap4_feed(PionCliCap4 *c, const uint8_t *data, size_t n);
+static uint8_t *pion_cli_cap4_finish(PionCliCap4 *c, size_t *out_len);
+
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
@@ -645,7 +664,7 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     if (piped && nul_in != INVALID_HANDLE_VALUE && (capture != 3 || nul_err != INVALID_HANDLE_VALUE)) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE h_err = capture == 2 ? wr : (capture == 3 ? nul_err : GetStdHandle(STD_ERROR_HANDLE));
+        HANDLE h_err = (capture == 2 || capture == 4) ? wr : (capture == 3 ? nul_err : GetStdHandle(STD_ERROR_HANDLE));
         STARTUPINFOEXW siex;
         memset(&siex, 0, sizeof(siex));
         siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
@@ -706,7 +725,20 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     }
     uint8_t *buf = NULL;
     size_t len = 0;
-    if (capture) {
+    if (capture == 4) {
+        PionCliCap4 c4;
+        memset(&c4, 0, sizeof(c4));
+        int ok4 = 1;
+        while (ok4) {
+            uint8_t chunk[4096];
+            DWORD got = 0;
+            if (!ReadFile(rd, chunk, (DWORD)sizeof(chunk), &got, NULL) || got == 0) break;
+            ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
+        }
+        CloseHandle(rd);
+        if (ok4) buf = pion_cli_cap4_finish(&c4, &len);
+        else free(c4.buf);
+    } else if (capture) {
         size_t cap = 4096;
         size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
         buf = (uint8_t *)malloc(cap);
@@ -2650,6 +2682,19 @@ static int pion_cli_env_key_match(const char *entry, const char *edit) {
     return strncmp(entry, edit, kl) == 0 && entry[kl] == '=';
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    uint8_t tail[PION_CLI_CAPTURE4_TAIL];
+    size_t tail_pos;
+    int truncated;
+} PionCliCap4;
+
+static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t n);
+static int pion_cli_cap4_feed(PionCliCap4 *c, const uint8_t *data, size_t n);
+static uint8_t *pion_cli_cap4_finish(PionCliCap4 *c, size_t *out_len);
+
 uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
                            int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
@@ -2730,13 +2775,13 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
         if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
         for (int fd = 1; fd <= 2 && frc == 0; fd++) {
-            if (capture && (fd == STDOUT_FILENO || capture == 2 || capture == 3)) continue;
+            if (capture && (fd == STDOUT_FILENO || capture == 2 || capture == 3 || capture == 4)) continue;
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
 #endif
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-        if (frc == 0 && capture == 2) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+        if (frc == 0 && (capture == 2 || capture == 4)) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
         if (frc == 0 && capture == 3) frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
     }
@@ -2755,7 +2800,21 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     }
     uint8_t *buf = NULL;
     size_t len = 0;
-    if (capture) {
+    if (capture == 4) {
+        PionCliCap4 c4;
+        memset(&c4, 0, sizeof(c4));
+        int ok4 = 1;
+        while (ok4) {
+            uint8_t chunk[4096];
+            ssize_t got = read(pfd[0], chunk, sizeof(chunk));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
+        }
+        close(pfd[0]);
+        if (ok4) buf = pion_cli_cap4_finish(&c4, &len);
+        else free(c4.buf);
+    } else if (capture) {
         size_t cap = 4096;
         size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
         buf = (uint8_t *)malloc(cap);
@@ -2796,6 +2855,90 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
 }
 
 #endif /* _WIN32 */
+
+static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t n) {
+    if (n == 0) return;
+    if (n >= PION_CLI_CAPTURE4_TAIL) {
+        memcpy(c->tail, data + (n - PION_CLI_CAPTURE4_TAIL), PION_CLI_CAPTURE4_TAIL);
+        c->tail_pos = 0;
+        return;
+    }
+    size_t first = PION_CLI_CAPTURE4_TAIL - c->tail_pos;
+    if (first >= n) {
+        memcpy(c->tail + c->tail_pos, data, n);
+        c->tail_pos = (c->tail_pos + n) % PION_CLI_CAPTURE4_TAIL;
+    } else {
+        memcpy(c->tail + c->tail_pos, data, first);
+        memcpy(c->tail, data + first, n - first);
+        c->tail_pos = n - first;
+    }
+}
+
+static int pion_cli_cap4_feed(PionCliCap4 *c, const uint8_t *data, size_t n) {
+    if (n == 0) return 1;
+    if (c->truncated) {
+        pion_cli_cap4_tail_push(c, data, n);
+        return 1;
+    }
+    if (c->len + n <= PION_CLI_CAPTURE4_FULL) {
+        if (c->len + n > c->cap) {
+            size_t ncap = c->cap ? c->cap : 4096;
+            while (ncap < c->len + n) ncap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(c->buf, ncap);
+            if (!nb) { free(c->buf); c->buf = NULL; return 0; }
+            c->buf = nb;
+            c->cap = ncap;
+        }
+        memcpy(c->buf + c->len, data, n);
+        c->len += n;
+        return 1;
+    }
+    size_t head_keep = (size_t)PION_CLI_CAPTURE2_MAX + 1;
+    if (c->len > 0) {
+        size_t keep_old = c->len < PION_CLI_CAPTURE4_TAIL ? c->len : PION_CLI_CAPTURE4_TAIL;
+        pion_cli_cap4_tail_push(c, c->buf + (c->len - keep_old), keep_old);
+    }
+    pion_cli_cap4_tail_push(c, data, n);
+    if (c->len < head_keep) {
+        if (c->cap < head_keep) {
+            uint8_t *nb = (uint8_t *)realloc(c->buf, head_keep);
+            if (!nb) { free(c->buf); c->buf = NULL; return 0; }
+            c->buf = nb;
+            c->cap = head_keep;
+        }
+        size_t need = head_keep - c->len;
+        memcpy(c->buf + c->len, data, need);
+    }
+    c->len = head_keep;
+    c->truncated = 1;
+    return 1;
+}
+
+static uint8_t *pion_cli_cap4_finish(PionCliCap4 *c, size_t *out_len) {
+    if (!c->truncated) {
+        uint8_t *res = (uint8_t *)malloc(1 + c->len);
+        if (!res) { free(c->buf); *out_len = 0; return NULL; }
+        res[0] = 'F';
+        if (c->len > 0) memcpy(res + 1, c->buf, c->len);
+        free(c->buf);
+        *out_len = 1 + c->len;
+        return res;
+    }
+    size_t total = 4 + PION_CLI_CAPTURE4_TAIL + c->len;
+    uint8_t *res = (uint8_t *)malloc(total);
+    if (!res) { free(c->buf); *out_len = 0; return NULL; }
+    res[0] = 'T';
+    res[1] = '2';
+    res[2] = '5';
+    res[3] = '6';
+    size_t tail_first = PION_CLI_CAPTURE4_TAIL - c->tail_pos;
+    memcpy(res + 4, c->tail + c->tail_pos, tail_first);
+    if (c->tail_pos > 0) memcpy(res + 4 + tail_first, c->tail, c->tail_pos);
+    memcpy(res + 4 + PION_CLI_CAPTURE4_TAIL, c->buf, c->len);
+    free(c->buf);
+    *out_len = total;
+    return res;
+}
 
 /* Streaming SHA-256 of any file on disk (64 KiB buffer, O(1) memory, raw bytes).
  * Returns a heap-allocated 64-char lowercase hex C string (caller frees via free),

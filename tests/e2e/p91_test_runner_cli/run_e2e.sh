@@ -2842,6 +2842,10 @@ PYEOF
 echo "(k) parallel failure output attribution + >9 KiB batch mode 3 + UTF-8/tab/bare-silent edges -> OK"
 fi
 
+if shard_has 0; then
+  python3 "$(dirname -- "$0")/timings.py" "$PIONC"
+fi
+
 if shard_has 1; then
   python3 "$(dirname -- "$0")/events.py" "$PIONC"
 fi
