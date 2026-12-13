@@ -534,6 +534,47 @@ fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
   }
 }
 
+/// Reads up to `max_bytes` bytes at the current offset straight into
+/// `buf[off .. off + max_bytes)` and returns how many it read: 1..`max_bytes`,
+/// or 0 at end of file (and for `max_bytes == 0`, which reads nothing; a
+/// closed handle is still `Err`). It
+/// allocates nothing, so a loop can reuse one buffer for a whole file. A range
+/// outside `buf` (`off < 0`, `max_bytes < 0` or `off + max_bytes >
+/// buf.length()`) is `InvalidInput`, reported before anything is read. A
+/// read-only `fs_mmap_ro` buffer traps with "cannot mutate read-only mmap
+/// Bytes" before the read, like every other write to such a `Bytes`.
+pub fn read_into(w : World, f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  read_into_impl(f, buf, off, max_bytes)
+}
+
+fn read_into_impl(f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[Int, ioerr::IoError] {
+  let len = buf.length()
+  if off < 0 || max_bytes < 0 || off > len - max_bytes {
+    return Err(
+      invalid(
+        "read_into: range " + off.to_string() + " + " + max_bytes.to_string() + " outside a buffer of " +
+        len.to_string() + " bytes",
+      ),
+    )
+  }
+  // A zero-length write: traps on a read-only mapping, touches nothing else.
+  buf.copy_from_string(off, "", 0, 0)
+  if max_bytes == 0 {
+    if f.handle < 0L {
+      return Err(invalid("read_into: file is closed"))
+    }
+    return Ok(0)
+  }
+  let err_buf = new_err_buf()
+  let n = c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), off.to_int64()), max_bytes, err_buf, ERR_BUF_CAP)
+  if n < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  Ok(n)
+}
+
 /// Writes all of `data` (looping over short writes; one that cannot progress
 /// is `Err`).
 pub fn write_all(w : World, f : File, data : Bytes) -> Result[Unit, ioerr::IoError] {
@@ -871,10 +912,10 @@ fn read_dir_impl(path : String) -> Result[Array[DirEntry], ioerr::IoError] {
     let kind = kind_of(packed[i].to_int() - 48)
     let start = i + 1
     let mut j = start
-    while packed[j].to_int() != 0 {
+    while j < n && packed[j] != b'\x00' {
       j = j + 1
     }
-    out.push(DirEntry::{ name: packed.view(start, j).to_string(), kind })
+    out.push(DirEntry::{ name: packed.slice(start, j).to_string(), kind })
     i = j + 1
   }
   Ok(out)

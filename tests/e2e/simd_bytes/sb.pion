@@ -1,0 +1,182 @@
+// Differential check of the byte / substring search primitives against plain
+// Pion loops; prints one line whose hash must agree on every backend.
+
+fn rng(seed : FixedArray[UInt]) -> UInt {
+  let mut x = seed[0]
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  seed[0] = x
+  x
+}
+
+fn ref_find1(b : Bytes, s : Int, e : Int, c : Int) -> Int {
+  let mut i = s
+  while i < e {
+    if b[i].to_int() == (c & 255) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn ref_find2(b : Bytes, s : Int, e : Int, c0 : Int, c1 : Int) -> Int {
+  let mut i = s
+  while i < e {
+    let v = b[i].to_int()
+    if v == (c0 & 255) || v == (c1 & 255) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn ref_sub(b : Bytes, s : Int, e : Int, nd : Bytes) -> Int {
+  let m = nd.length()
+  if m == 0 {
+    return s
+  }
+  let mut i = s
+  while i + m <= e {
+    let mut k = 0
+    while k < m && b[i + k] == nd[k] {
+      k = k + 1
+    }
+    if k == m {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn mix(h : UInt, v : Int) -> UInt { (h ^ v.reinterpret_as_uint()) * 16777619U }
+
+fn fail(what : String, got : Int, want : Int, n : Int, m : Int) -> Unit {
+  panic(what + ": got " + got.to_string() + " want " + want.to_string() + " n=" + n.to_string() + " m=" + m.to_string())
+}
+
+fn fill(b : Bytes, n : Int, alpha : Int, seed : FixedArray[UInt]) -> Unit {
+  let mut i = 0
+  while i < n {
+    let r = rng(seed)
+    let v = if alpha == 0 {
+      97 + (r % 2U).reinterpret_as_int()
+    } else if alpha == 1 {
+      97 + (r % 4U).reinterpret_as_int()
+    } else {
+      (r % 256U).reinterpret_as_int()
+    }
+    b[i] = v.to_byte()
+    i = i + 1
+  }
+}
+
+fn main(world : World) -> Unit {
+  let seed : FixedArray[UInt] = [0x9E3779B9U]
+  let lens : FixedArray[Int] = [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 257]
+  let mlens : FixedArray[Int] = [0, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 64]
+  let probes : FixedArray[Int] = [97, 98, 99, 100, 0, 255, 353, -1]
+  let mut h : UInt = 2166136261U
+  let mut checks = 0
+  let mut li = 0
+  while li < lens.length() {
+    let n = lens[li]
+    let mut alpha = 0
+    while alpha < 3 {
+      let mut align = 0
+      while align < 3 {
+        let base = align * 7
+        let hay = Bytes::new(base + n)
+        fill(hay, base + n, alpha, seed)
+        let s = base
+        let e = base + n
+        // Strings only over the ASCII alphabets (valid UTF-8).
+        let hs = if alpha < 2 { hay.to_string() } else { "" }
+        let mut pi = 0
+        while pi < probes.length() {
+          let c = probes[pi]
+          let c2 = probes[(pi + 3) % probes.length()]
+          let w1 = ref_find1(hay, s, e, c)
+          let g1 = simd_find_byte_bytes(hay, s, e, c)
+          if g1 != w1 { fail("find_byte_bytes", g1, w1, n, 1) }
+          let w2 = ref_find2(hay, s, e, c, c2)
+          let g2 = simd_find_any2_bytes(hay, s, e, c, c2)
+          if g2 != w2 { fail("find_any2_bytes", g2, w2, n, 2) }
+          if alpha < 2 {
+            let g3 = simd_find_byte_str(hs, s, e, c)
+            if g3 != w1 { fail("find_byte_str", g3, w1, n, 1) }
+            let g4 = simd_find_any2_str(hs, s, e, c, c2)
+            if g4 != w2 { fail("find_any2_str", g4, w2, n, 2) }
+          }
+          h = mix(mix(h, w1), w2)
+          checks = checks + 1
+          pi = pi + 1
+        }
+        let mut mi = 0
+        while mi < mlens.length() {
+          let m = mlens[mi]
+          let nd = Bytes::new(m)
+          if n > 0 && m <= n {
+            let at = s + (rng(seed) % (n - m + 1).reinterpret_as_uint()).reinterpret_as_int()
+            hay.blit_to(nd, at, 0, m)
+          } else {
+            fill(nd, m, alpha, seed)
+          }
+          let mut round = 0
+          while round < 2 {
+            let w = ref_sub(hay, s, e, nd)
+            let g = simd_find_bytes(hay, s, e, nd)
+            if g != w { fail("find_bytes", g, w, n, m) }
+            if alpha < 2 {
+              let gs = simd_find_str(hs, s, e, nd.to_string())
+              if gs != w { fail("find_str", gs, w, n, m) }
+            }
+            h = mix(h, w)
+            checks = checks + 1
+            fill(nd, m, alpha, seed)
+            round = round + 1
+          }
+          mi = mi + 1
+        }
+        align = align + 1
+      }
+      alpha = alpha + 1
+    }
+    li = li + 1
+  }
+  // Adversarial periodic input: every start is a candidate (Two-Way takes over).
+  let big_n = 1 << 18
+  let big = Bytes::new(big_n)
+  let ms : FixedArray[Int] = [2, 3, 17, 64, 1000]
+  let mut k = 0
+  while k < ms.length() {
+    let m = ms[k]
+    let mut i = 0
+    while i < big_n {
+      big[i] = (97).to_byte()
+      i = i + 1
+    }
+    let nd = Bytes::new(m)
+    i = 0
+    while i < m {
+      nd[i] = (97).to_byte()
+      i = i + 1
+    }
+    nd[m - 1] = (98).to_byte()
+    let g0 = simd_find_bytes(big, 0, big_n, nd)
+    if g0 != -1 { fail("adversarial miss", g0, -1, big_n, m) }
+    big[big_n - 1] = (98).to_byte()
+    let g1 = simd_find_bytes(big, 0, big_n, nd)
+    if g1 != big_n - m { fail("adversarial tail hit", g1, big_n - m, big_n, m) }
+    let sbig = big.to_string()
+    let g2 = simd_find_str(sbig, 0, big_n, nd.to_string())
+    if g2 != big_n - m { fail("adversarial tail hit str", g2, big_n - m, big_n, m) }
+    h = mix(mix(h, g0), g1)
+    checks = checks + 3
+    k = k + 1
+  }
+  io_println(world, "SB_OK checks=" + checks.to_string() + " hash=" + h.to_string())
+}

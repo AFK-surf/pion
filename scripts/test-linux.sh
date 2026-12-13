@@ -1004,6 +1004,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"  # shard 1
 # f32 batch lerp / scaled-sum / floor-sum update (Native SIMD + QBE fallback + Wasm32, bit-exact 0-FMA).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/simd_f32v/run_e2e.sh" "$PIONC"  # shard 0
+# Byte / substring search (Native SIMD + QBE fallback + Wasm32 parity, std/fs read_into trap).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/simd_bytes/run_e2e.sh" "$PIONC"  # shard 1
 # P75-A: Signed Int8 + compact 1B/4B arrays + Float32 alias + Bytes::read_i8/read_f32_le (native + ASan + Wasm32 + SSA + RSS).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p75a_compact_i8_f32/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC"  # shard 0

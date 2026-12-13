@@ -2755,3 +2755,118 @@ test "Windows STATUS_DELETE_PENDING retries while genuine STATUS_ACCESS_DENIED d
   must(remove_all_impl(r), "cleanup delpend")
   check(rc == 0, "pion_fs_test_delete_pending_vs_denied failed with rc=" + rc.to_string())
 }
+
+test "read_into fills a caller buffer in place and checks its range" {
+  let root = tmp_root("read-into")
+  let p = join(root, "r.txt")
+  put_file(p, "hello world")
+  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+  let buf = Bytes::new(8)
+  buf[0] = b'X'
+  buf[7] = b'Y'
+  check(must(read_into_impl(f, buf, 2, 5), "read 5 at 2") == 5, "five bytes")
+  check(buf.slice(2, 7).to_string() == "hello", "bytes land at off")
+  check(buf[0] == b'X' && buf[7] == b'Y', "bytes outside the range untouched")
+  check(must(read_into_impl(f, buf, 0, 0), "zero") == 0, "max_bytes 0 reads nothing")
+  check(must(read_into_impl(f, buf, 0, 8), "rest") == 6, "short read at the end")
+  check(buf.slice(0, 6).to_string() == " world", "rest bytes")
+  check(must(read_into_impl(f, buf, 0, 8), "eof") == 0, "0 at end of file")
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(read_into_impl(f, buf, -1, 1), inv, "off < 0")
+  let _ = must_kind(read_into_impl(f, buf, 0, -1), inv, "max_bytes < 0")
+  let _ = must_kind(read_into_impl(f, buf, 4, 5), inv, "off + max_bytes > length")
+  let _ = must_kind(read_into_impl(f, buf, 9, 0), inv, "off > length")
+  let _ = must_kind(read_into_impl(f, buf, 2147483647, 2147483647), inv, "no overflow")
+  must(close_impl(f), "close")
+  let _ = must_kind(read_into_impl(f, buf, 0, 1), inv, "closed handle")
+  let _ = must_kind(read_into_impl(f, buf, 0, 0), inv, "closed handle, max_bytes 0")
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn has_err(r : LineScanner) -> Bool {
+  match line_err(r) {
+    Some(_) => true
+    None => false
+  }
+}
+
+/// Every line of `path` through `scan_line`, copied out as strings.
+fn scan_lines(path : String, max_line : Int) -> Array[String] {
+  let f = must(open_raw(path, O_READ, MODE_FILE), "open " + path)
+  let r = line_scanner(f, max_line)
+  let out : Array[String] = []
+  while scan_line_impl(r) {
+    let b = line_buf(r)
+    let s = line_start(r)
+    let e = line_end(r)
+    check(0 <= s && s <= e && e <= b.length(), "line inside the buffer")
+    out.push(b.slice(s, e).to_string())
+  }
+  match line_err(r) {
+    Some(e) => check(false, "scan_line error: " + e.message)
+    None => ()
+  }
+  check(!scan_line_impl(r), "end of file repeats")
+  must(close_impl(f), "close")
+  out
+}
+
+test "scan_line yields the same lines as read_line with no allocation per line" {
+  let root = tmp_root("scan-line")
+  let p = join(root, "l.txt")
+  put_file(p, "a\r\n\nb\nlast")
+  let got = scan_lines(p, 16)
+  check(got.length() == 4 && got[0] == "a" && got[1] == "" && got[2] == "b" && got[3] == "last", "lines")
+  put_file(p, "")
+  check(scan_lines(p, 16).length() == 0, "empty file")
+  put_file(p, "\n")
+  let one = scan_lines(p, 16)
+  check(one.length() == 1 && one[0] == "", "single LF")
+  put_file(p, "\r")
+  let cr = scan_lines(p, 16)
+  check(cr.length() == 1 && cr[0] == "", "lone CR at EOF is stripped like read_line")
+  put_file(p, "x\r\r\n")
+  let crcr = scan_lines(p, 16)
+  check(crcr.length() == 1 && crcr[0] == "x\r", "only one CR is stripped")
+  // ~ 1 MB across many chunks, CRLF everywhere.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 50000 {
+    sb.write_string("line-" + i.to_string() + "\r\n")
+    i = i + 1
+  }
+  put_file(p, sb.to_string())
+  let big = scan_lines(p, 64)
+  check(big.length() == 50000, "all lines")
+  i = 0
+  while i < 50000 {
+    check(big[i] == "line-" + i.to_string(), "line " + i.to_string())
+    i = i + 1
+  }
+  // A CRLF split across a refill.
+  let long = Bytes::new(CHUNK - 2).to_string()
+  put_file(p, "\n" + long + "\r\n\nlast\r")
+  let split = scan_lines(p, long.length())
+  check(split.length() == 4 && split[0] == "" && split[1] == long && split[2] == "" && split[3] == "last", "split CRLF")
+  // Past max_line: false, line_err is InvalidData, and the reader stays failed.
+  put_file(p, "short\n0123456789abcdef-too-long\nnext\n")
+  let h = must(open_raw(p, O_READ, MODE_FILE), "open long")
+  let lr = line_scanner(h, 16)
+  check(scan_line_impl(lr), "short")
+  check(line_buf(lr).slice(line_start(lr), line_end(lr)).to_string() == "short", "short line")
+  check(!scan_line_impl(lr), "too long stops")
+  match line_err(lr) {
+    Some(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidData), "InvalidData: " + e.message)
+    None => check(false, "line_err must report the long line")
+  }
+  check(!scan_line_impl(lr), "stays false")
+  must(close_impl(h), "close")
+  // An unterminated line past max_line at end of file.
+  put_file(p, long + "abc")
+  let g = must(open_raw(p, O_READ, MODE_FILE), "open over")
+  let over = line_scanner(g, CHUNK)
+  check(!scan_line_impl(over), "unterminated overflow")
+  check(has_err(over), "overflow reported")
+  must(close_impl(g), "close")
+  must(remove_all_impl(root), "cleanup")
+}

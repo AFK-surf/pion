@@ -1,0 +1,1084 @@
+///| Byte / substring search primitives (`simd_find_byte_{bytes,str}`,
+///| `simd_find_any2_{bytes,str}`, `simd_find_{bytes,str}`).
+///|
+///| On-demand emission with zero `libpionrt.a` bloat (`+0 B`):
+///| - Native targets: link the `pion_simd_bytes.o` member of `libpionrt_simd.a`
+///|   (x86_64 SSE2 + runtime AVX2 / ARM64 NEON / scalar) when available, or emit
+///|   the file-local scalar QBE SSA below via `g.extra_fns` (`memchr` for one
+///|   byte, `memcmp` for candidate checks).
+///| - Wasm32: the same SSA (entry points, argument checks and the Two-Way
+///|   fallback) is injected once per module as a Wave P2 runtime template, and
+///|   its three inner loops (`__pion_rtw2_sbv_{f1,f2,pre}`) are `+simd128`
+///|   internal functions with 0 host imports (no `relaxed-simd`).
+///|
+///| Every backend returns the same index (SPEC.md §4.2): the leftmost match in
+///| `[start, end)` or -1, after the same bounds checks. `simd_find_*` with a
+///| needle of 2+ bytes prefilters candidates on the needle's first and last
+///| byte, checks each one exactly, and hands the rest of the range to Two-Way
+///| once candidate checks cost more than `4 * scanned + 256` bytes, so the
+///| worst case stays linear (`runtime/pion_simd_bytes.c` has the C version).
+
+///|
+fn qbe_is_sbytes_sym(sym : String) -> Bool {
+  sym == "pion_simd_find_byte_bytes" ||
+  sym == "pion_simd_find_byte_str" ||
+  sym == "pion_simd_find_any2_bytes" ||
+  sym == "pion_simd_find_any2_str" ||
+  sym == "pion_simd_find_bytes" ||
+  sym == "pion_simd_find_str"
+}
+
+///|
+/// The SSA pieces `sym` needs, entry first. `native` adds the scalar inner
+/// loops that Wasm32 replaces with `+simd128` internal functions.
+fn sb_pieces(sym : String, native : Bool) -> Array[String] {
+  let out : Array[String] = [sym, "__pion_rtw2_sb_chk"]
+  if sym == "pion_simd_find_byte_bytes" || sym == "pion_simd_find_byte_str" {
+    out.push("__pion_rtw2_sb_one")
+    if native {
+      out.push("__pion_rtw2_sbv_f1")
+    }
+  } else if sym == "pion_simd_find_any2_bytes" || sym == "pion_simd_find_any2_str" {
+    out.push("__pion_rtw2_sb_two")
+    if native {
+      out.push("__pion_rtw2_sbv_f2")
+    }
+  } else {
+    out.push("__pion_rtw2_sb_subw")
+    out.push("__pion_rtw2_sb_tw")
+    out.push("__pion_rtw2_sb_msuf")
+    if native {
+      out.push("__pion_rtw2_sbv_f1")
+      out.push("__pion_rtw2_sbv_pre")
+    }
+  }
+  out
+}
+
+///|
+/// Emit the on-demand Native scalar QBE SSA for `sym` into `g.extra_fns`
+/// when compiling without `libpionrt_simd.a` (each piece once per unit).
+fn qbe_ensure_sbytes_native_helper(g : QbeGen, sym : String) -> Unit {
+  if !qbe_is_sbytes_sym(sym) {
+    return
+  }
+  let pieces = sb_pieces(sym, true)
+  let mut i = 0
+  while i < pieces.length() {
+    let name = pieces[i]
+    if !g.rgba8_emitted.contains(name) {
+      g.rgba8_emitted.set(name, true)
+      g.extra_fns.push(sb_piece_ssa(name))
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Wasm32 Wave P2 runtime template for an entry symbol (all its scalar SSA
+/// pieces; pieces already in the module are skipped by the injector), or "".
+fn simd_bytes_ssa_template(sym : String) -> String {
+  if !qbe_is_sbytes_sym(sym) {
+    return ""
+  }
+  let pieces = sb_pieces(sym, false)
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < pieces.length() {
+    sb.write_string(sb_piece_ssa(pieces[i]))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn sb_entry_byte_ssa(name : String, is_str : String, helper : String) -> String {
+  let raw =
+    #|function w $__NAME__(l %b, w %start, w %end, w %c0) {
+    #|@start
+    #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w __STR__)
+    #|    %r =w call $__HELPER__(l %p, w %start, w %end, w %c0)
+    #|    ret %r
+    #|}
+    #|
+    #|
+  raw.replace("__NAME__", name).replace("__STR__", is_str).replace("__HELPER__", helper)
+}
+
+///|
+fn sb_entry_any2_ssa(name : String, is_str : String) -> String {
+  let raw =
+    #|function w $__NAME__(l %b, w %start, w %end, w %c0, w %c1) {
+    #|@start
+    #|    %p =l call $__pion_rtw2_sb_chk(l %b, w %start, w %end, w __STR__)
+    #|    %r =w call $__pion_rtw2_sb_two(l %p, w %start, w %end, w %c0, w %c1)
+    #|    ret %r
+    #|}
+    #|
+    #|
+  raw.replace("__NAME__", name).replace("__STR__", is_str)
+}
+
+///|
+fn sb_entry_find_ssa(name : String, is_str : String, data_off : String, load_data : Bool) -> String {
+  let raw =
+    #|function w $__NAME__(l %hay, w %start, w %end, l %needle) {
+    #|@start
+    #|    %p =l call $__pion_rtw2_sb_chk(l %hay, w %start, w %end, w __STR__)
+    #|    %nn =w ceql %needle, 0
+    #|    jnz %nn, @nnull, @ok
+    #|@nnull
+    #|    call $pion_panic_oob(l 0, l 0)
+    #|    hlt
+    #|@ok
+    #|    %m =l loadl %needle
+    #|    %ndp =l add %needle, __OFF__
+    #|__LOAD__
+    #|    %r =w call $__pion_rtw2_sb_subw(l %p, w %start, w %end, l %nd, l %m)
+    #|    ret %r
+    #|}
+    #|
+    #|
+  let load = if load_data { "    %nd =l loadl %ndp" } else { "    %nd =l copy %ndp" }
+  raw.replace("__NAME__", name).replace("__STR__", is_str).replace("__OFF__", data_off).replace("__LOAD__", load)
+}
+
+///|
+fn sb_piece_ssa(name : String) -> String {
+  if name == "pion_simd_find_byte_bytes" {
+    sb_entry_byte_ssa(name, "0", "__pion_rtw2_sb_one")
+  } else if name == "pion_simd_find_byte_str" {
+    sb_entry_byte_ssa(name, "1", "__pion_rtw2_sb_one")
+  } else if name == "pion_simd_find_any2_bytes" {
+    sb_entry_any2_ssa(name, "0")
+  } else if name == "pion_simd_find_any2_str" {
+    sb_entry_any2_ssa(name, "1")
+  } else if name == "pion_simd_find_bytes" {
+    sb_entry_find_ssa(name, "0", "16", true)
+  } else if name == "pion_simd_find_str" {
+    sb_entry_find_ssa(name, "1", "8", false)
+  } else if name == "__pion_rtw2_sb_chk" {
+    sb_chk_ssa()
+  } else if name == "__pion_rtw2_sb_one" {
+    sb_one_ssa()
+  } else if name == "__pion_rtw2_sb_two" {
+    sb_two_ssa()
+  } else if name == "__pion_rtw2_sb_subw" {
+    sb_subw_ssa()
+  } else if name == "__pion_rtw2_sb_tw" {
+    sb_tw_ssa()
+  } else if name == "__pion_rtw2_sb_msuf" {
+    sb_msuf_ssa()
+  } else if name == "__pion_rtw2_sbv_f1" {
+    sbv_f1_native_ssa()
+  } else if name == "__pion_rtw2_sbv_f2" {
+    sbv_f2_native_ssa()
+  } else if name == "__pion_rtw2_sbv_pre" {
+    sbv_pre_native_ssa()
+  } else {
+    ""
+  }
+}
+
+///|
+/// Bounds checks shared by every entry: returns the data base address
+/// (`String`: `obj + 8`; `Bytes`: `*(obj + 16)`).
+fn sb_chk_ssa() -> String {
+  #|function l $__pion_rtw2_sb_chk(l %obj, w %start, w %end, w %is_str) {
+  #|@start
+  #|    %s64 =l extsw %start
+  #|    %nul =w ceql %obj, 0
+  #|    jnz %nul, @null, @nn
+  #|@null
+  #|    call $pion_panic_oob(l %s64, l 0)
+  #|    hlt
+  #|@nn
+  #|    %len =l loadl %obj
+  #|    %sneg =w csltw %start, 0
+  #|    %sbig =w csgtl %s64, %len
+  #|    %sbad =w or %sneg, %sbig
+  #|    jnz %sbad, @bad_s, @ok_s
+  #|@bad_s
+  #|    call $pion_panic_oob(l %s64, l %len)
+  #|    hlt
+  #|@ok_s
+  #|    %e64 =l extsw %end
+  #|    %elo =w csltw %end, %start
+  #|    %ebig =w csgtl %e64, %len
+  #|    %ebad =w or %elo, %ebig
+  #|    jnz %ebad, @bad_e, @ok_e
+  #|@bad_e
+  #|    call $pion_panic_oob(l %e64, l %len)
+  #|    hlt
+  #|@ok_e
+  #|    jnz %is_str, @str, @bytes
+  #|@str
+  #|    %ds =l add %obj, 8
+  #|    ret %ds
+  #|@bytes
+  #|    %dp =l add %obj, 16
+  #|    %db =l loadl %dp
+  #|    ret %db
+  #|}
+  #|
+  #|
+}
+
+///|
+fn sb_one_ssa() -> String {
+  #|function w $__pion_rtw2_sb_one(l %p, w %start, w %end, w %c) {
+  #|@start
+  #|    %e =w ceqw %start, %end
+  #|    jnz %e, @none, @go
+  #|@go
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %n =l sub %e64, %s64
+  #|    %q =l add %p, %s64
+  #|    %cb =w and %c, 255
+  #|    %o =l call $__pion_rtw2_sbv_f1(l %q, l %n, w %cb)
+  #|    %neg =w csltl %o, 0
+  #|    jnz %neg, @none, @hit
+  #|@hit
+  #|    %r64 =l add %o, %s64
+  #|    %r =w copy %r64
+  #|    ret %r
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+fn sb_two_ssa() -> String {
+  #|function w $__pion_rtw2_sb_two(l %p, w %start, w %end, w %c0, w %c1) {
+  #|@start
+  #|    %e =w ceqw %start, %end
+  #|    jnz %e, @none, @go
+  #|@go
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %n =l sub %e64, %s64
+  #|    %q =l add %p, %s64
+  #|    %a =w and %c0, 255
+  #|    %b =w and %c1, 255
+  #|    %o =l call $__pion_rtw2_sbv_f2(l %q, l %n, w %a, w %b)
+  #|    %neg =w csltl %o, 0
+  #|    jnz %neg, @none, @hit
+  #|@hit
+  #|    %r64 =l add %o, %s64
+  #|    %r =w copy %r64
+  #|    ret %r
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Substring search over `[start, end)` of the checked data `p`:
+/// `m == 0` -> `start`, `m > end - start` -> -1, `m == 1` -> one byte,
+/// otherwise the prefilter, then Two-Way from where it gave up.
+fn sb_subw_ssa() -> String {
+  #|function w $__pion_rtw2_sb_subw(l %p, w %start, w %end, l %nd, l %m) {
+  #|@start
+  #|    %mz =w ceql %m, 0
+  #|    jnz %mz, @empty, @nz
+  #|@empty
+  #|    ret %start
+  #|@nz
+  #|    %s64 =l extsw %start
+  #|    %e64 =l extsw %end
+  #|    %n =l sub %e64, %s64
+  #|    %big =w csgtl %m, %n
+  #|    jnz %big, @none, @go
+  #|@go
+  #|    %h =l add %p, %s64
+  #|    %one =w ceql %m, 1
+  #|    jnz %one, @single, @multi
+  #|@single
+  #|    %c =w loadub %nd
+  #|    %o1 =l call $__pion_rtw2_sbv_f1(l %h, l %n, w %c)
+  #|    jmp @fin
+  #|@multi
+  #|    %pr =l call $__pion_rtw2_sbv_pre(l %h, l %n, l %nd, l %m)
+  #|    %pm =w csgel %pr, -1
+  #|    jnz %pm, @pfin, @tw
+  #|@pfin
+  #|    jmp @fin
+  #|@tw
+  #|    %fx =l xor %pr, -1
+  #|    %from =l sub %fx, 1
+  #|    %h2 =l add %h, %from
+  #|    %n2 =l sub %n, %from
+  #|    %t =l call $__pion_rtw2_sb_tw(l %h2, l %n2, l %nd, l %m)
+  #|    %tneg =w csltl %t, 0
+  #|    jnz %tneg, @none, @twhit
+  #|@twhit
+  #|    %o3 =l add %t, %from
+  #|    jmp @fin
+  #|@fin
+  #|    %o =l phi @single %o1, @pfin %pr, @twhit %o3
+  #|    %neg =w csltl %o, 0
+  #|    jnz %neg, @none, @hit
+  #|@hit
+  #|    %r64 =l add %o, %s64
+  #|    %r =w copy %r64
+  #|    ret %r
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Maximal suffix of `nd[0 .. m)` under `<` (`rev == 0`) or `>` (`rev == 1`),
+/// returned as `((ms + 1) << 32) | period`.
+fn sb_msuf_ssa() -> String {
+  #|function l $__pion_rtw2_sb_msuf(l %nd, l %m, w %rev) {
+  #|@start
+  #|    %nrev =w xor %rev, 1
+  #|    jmp @loop
+  #|@loop
+  #|    %ms =l phi @start -1, @adv %ms, @reset %j, @eqk %ms, @eqp %ms
+  #|    %j =l phi @start 0, @adv %jk, @reset %j1, @eqk %j, @eqp %jp
+  #|    %k =l phi @start 1, @adv 1, @reset 1, @eqk %k1, @eqp 1
+  #|    %p =l phi @start 1, @adv %np, @reset 1, @eqk %p, @eqp %p
+  #|    %jk =l add %j, %k
+  #|    %more =w csltl %jk, %m
+  #|    jnz %more, @body, @done
+  #|@body
+  #|    %pa =l add %nd, %jk
+  #|    %a =w loadub %pa
+  #|    %mk =l add %ms, %k
+  #|    %pb =l add %nd, %mk
+  #|    %b =w loadub %pb
+  #|    %eq =w ceqw %a, %b
+  #|    jnz %eq, @eq, @ne
+  #|@ne
+  #|    %lt0 =w cultw %a, %b
+  #|    %lt1 =w cultw %b, %a
+  #|    %x0 =w and %lt0, %nrev
+  #|    %x1 =w and %lt1, %rev
+  #|    %ltx =w or %x0, %x1
+  #|    jnz %ltx, @adv, @reset
+  #|@adv
+  #|    %np =l sub %jk, %ms
+  #|    jmp @loop
+  #|@reset
+  #|    %j1 =l add %j, 1
+  #|    jmp @loop
+  #|@eq
+  #|    %kp =w ceql %k, %p
+  #|    jnz %kp, @eqp, @eqk
+  #|@eqk
+  #|    %k1 =l add %k, 1
+  #|    jmp @loop
+  #|@eqp
+  #|    %jp =l add %j, %p
+  #|    jmp @loop
+  #|@done
+  #|    %ms1 =l add %ms, 1
+  #|    %hi =l shl %ms1, 32
+  #|    %r =l or %hi, %p
+  #|    ret %r
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Two-Way (Crochemore-Perrin): leftmost match of `nd[0 .. m)` (`m >= 2`)
+/// in `h[0 .. n)` or -1, in O(n + m) time and O(1) memory.
+fn sb_tw_ssa() -> String {
+  #|function l $__pion_rtw2_sb_tw(l %h, l %n, l %nd, l %m) {
+  #|@start
+  #|    %r1 =l call $__pion_rtw2_sb_msuf(l %nd, l %m, w 0)
+  #|    %r2 =l call $__pion_rtw2_sb_msuf(l %nd, l %m, w 1)
+  #|    %m1 =l sar %r1, 32
+  #|    %m2 =l sar %r2, 32
+  #|    %p1 =l and %r1, 4294967295
+  #|    %p2 =l and %r2, 4294967295
+  #|    %use1 =w csgtl %m1, %m2
+  #|    jnz %use1, @c1, @c2
+  #|@c1
+  #|    jmp @crit
+  #|@c2
+  #|    jmp @crit
+  #|@crit
+  #|    %ell =l phi @c1 %m1, @c2 %m2
+  #|    %per =l phi @c1 %p1, @c2 %p2
+  #|    %lim =l sub %n, %m
+  #|    %ep =l add %ell, %per
+  #|    %fits =w cslel %ep, %m
+  #|    jnz %fits, @pc0, @nonper
+  #|@pc0
+  #|    jmp @pcl
+  #|@pcl
+  #|    %ci =l phi @pc0 0, @pcn %ci1
+  #|    %cmore =w csltl %ci, %ell
+  #|    jnz %cmore, @pcb, @per
+  #|@pcb
+  #|    %ca =l add %nd, %ci
+  #|    %cva =w loadub %ca
+  #|    %cpi =l add %ci, %per
+  #|    %cb =l add %nd, %cpi
+  #|    %cvb =w loadub %cb
+  #|    %ceq =w ceqw %cva, %cvb
+  #|    jnz %ceq, @pcn, @nonper
+  #|@pcn
+  #|    %ci1 =l add %ci, 1
+  #|    jmp @pcl
+  #|@per
+  #|    %pmn =l sub %m, %per
+  #|    jmp @ploop
+  #|@ploop
+  #|    %pj =l phi @per 0, @pshift %pj2, @pmiss %pj3
+  #|    %pmem =l phi @per 0, @pshift %pmn, @pmiss 0
+  #|    %pmore =w cslel %pj, %lim
+  #|    jnz %pmore, @pbody, @none
+  #|@pbody
+  #|    %pgt =w csgtl %ell, %pmem
+  #|    jnz %pgt, @pia, @pib
+  #|@pia
+  #|    jmp @pscan
+  #|@pib
+  #|    jmp @pscan
+  #|@pscan
+  #|    %pi =l phi @pia %ell, @pib %pmem, @pinc %pi1
+  #|    %pin =w csltl %pi, %m
+  #|    jnz %pin, @pcmp, @pright
+  #|@pcmp
+  #|    %pa1 =l add %nd, %pi
+  #|    %pva =w loadub %pa1
+  #|    %pij =l add %pi, %pj
+  #|    %pb1 =l add %h, %pij
+  #|    %pvb =w loadub %pb1
+  #|    %peq =w ceqw %pva, %pvb
+  #|    jnz %peq, @pinc, @pmiss
+  #|@pinc
+  #|    %pi1 =l add %pi, 1
+  #|    jmp @pscan
+  #|@pright
+  #|    %pl0 =l sub %ell, 1
+  #|    jmp @plscan
+  #|@plscan
+  #|    %pli =l phi @pright %pl0, @pldec %pli1
+  #|    %plin =w csgel %pli, %pmem
+  #|    jnz %plin, @plcmp, @pret
+  #|@plcmp
+  #|    %pla =l add %nd, %pli
+  #|    %plva =w loadub %pla
+  #|    %plij =l add %pli, %pj
+  #|    %plb =l add %h, %plij
+  #|    %plvb =w loadub %plb
+  #|    %pleq =w ceqw %plva, %plvb
+  #|    jnz %pleq, @pldec, @pshift
+  #|@pldec
+  #|    %pli1 =l sub %pli, 1
+  #|    jmp @plscan
+  #|@pret
+  #|    ret %pj
+  #|@pshift
+  #|    %pj2 =l add %pj, %per
+  #|    jmp @ploop
+  #|@pmiss
+  #|    %pd =l sub %pi, %ell
+  #|    %pd1 =l add %pd, 1
+  #|    %pj3 =l add %pj, %pd1
+  #|    jmp @ploop
+  #|@nonper
+  #|    %nl =l sub %m, %ell
+  #|    %ngt =w csgtl %ell, %nl
+  #|    jnz %ngt, @nsa, @nsb
+  #|@nsa
+  #|    jmp @ns
+  #|@nsb
+  #|    jmp @ns
+  #|@ns
+  #|    %nmx =l phi @nsa %ell, @nsb %nl
+  #|    %shift =l add %nmx, 1
+  #|    jmp @nloop
+  #|@nloop
+  #|    %nj =l phi @ns 0, @nshift %nj2, @nmiss %nj3
+  #|    %nmore =w cslel %nj, %lim
+  #|    jnz %nmore, @nscan0, @none
+  #|@nscan0
+  #|    jmp @nscan
+  #|@nscan
+  #|    %ni =l phi @nscan0 %ell, @ninc %ni1
+  #|    %nin =w csltl %ni, %m
+  #|    jnz %nin, @ncmp, @nright
+  #|@ncmp
+  #|    %na1 =l add %nd, %ni
+  #|    %nva =w loadub %na1
+  #|    %nij =l add %ni, %nj
+  #|    %nb1 =l add %h, %nij
+  #|    %nvb =w loadub %nb1
+  #|    %neq =w ceqw %nva, %nvb
+  #|    jnz %neq, @ninc, @nmiss
+  #|@ninc
+  #|    %ni1 =l add %ni, 1
+  #|    jmp @nscan
+  #|@nright
+  #|    %nl0 =l sub %ell, 1
+  #|    jmp @nlscan
+  #|@nlscan
+  #|    %nli =l phi @nright %nl0, @nldec %nli1
+  #|    %nlin =w csgel %nli, 0
+  #|    jnz %nlin, @nlcmp, @nret
+  #|@nlcmp
+  #|    %nla =l add %nd, %nli
+  #|    %nlva =w loadub %nla
+  #|    %nlij =l add %nli, %nj
+  #|    %nlb =l add %h, %nlij
+  #|    %nlvb =w loadub %nlb
+  #|    %nleq =w ceqw %nlva, %nlvb
+  #|    jnz %nleq, @nldec, @nshift
+  #|@nldec
+  #|    %nli1 =l sub %nli, 1
+  #|    jmp @nlscan
+  #|@nret
+  #|    ret %nj
+  #|@nshift
+  #|    %nj2 =l add %nj, %shift
+  #|    jmp @nloop
+  #|@nmiss
+  #|    %nd0 =l sub %ni, %ell
+  #|    %nd1 =l add %nd0, 1
+  #|    %nj3 =l add %nj, %nd1
+  #|    jmp @nloop
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar: first `c` in `p[0 .. n)` (libc `memchr`), offset or -1.
+fn sbv_f1_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_f1(l %p, l %n, w %c) {
+  #|@start
+  #|    %q =l call $memchr(l %p, w %c, l %n)
+  #|    %z =w ceql %q, 0
+  #|    jnz %z, @none, @hit
+  #|@hit
+  #|    %o =l sub %q, %p
+  #|    ret %o
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar: first `a` or `b` in `p[0 .. n)`, offset or -1.
+fn sbv_f2_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_f2(l %p, l %n, w %a, w %b) {
+  #|@start
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @start 0, @next %i1
+  #|    %more =w csltl %i, %n
+  #|    jnz %more, @body, @none
+  #|@body
+  #|    %pa =l add %p, %i
+  #|    %v =w loadub %pa
+  #|    %h0 =w ceqw %v, %a
+  #|    %h1 =w ceqw %v, %b
+  #|    %hh =w or %h0, %h1
+  #|    jnz %hh, @hit, @next
+  #|@next
+  #|    %i1 =l add %i, 1
+  #|    jmp @loop
+  #|@hit
+  #|    ret %i
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar prefilter for `2 <= m <= n`: the leftmost match, -1, or
+/// `-2 - pos` to finish `[pos, n)` with Two-Way once candidate checks cost
+/// more than `4 * candidate + 256` bytes.
+fn sbv_pre_native_ssa() -> String {
+  #|function l $__pion_rtw2_sbv_pre(l %h, l %n, l %nd, l %m) {
+  #|@start
+  #|    %f =w loadub %nd
+  #|    %lm1 =l sub %m, 1
+  #|    %plast =l add %nd, %lm1
+  #|    %lb =w loadub %plast
+  #|    %last =l sub %n, %m
+  #|    %nd1 =l add %nd, 1
+  #|    %mm2 =l sub %m, 2
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @start 0, @adv %i1, @cfail %i1c
+  #|    %cost =l phi @start 0, @adv %cost, @cfail %cost2
+  #|    %more =w cslel %i, %last
+  #|    jnz %more, @scan, @none
+  #|@scan
+  #|    %pi =l add %h, %i
+  #|    %rem0 =l sub %last, %i
+  #|    %rem =l add %rem0, 1
+  #|    %q =l call $memchr(l %pi, w %f, l %rem)
+  #|    %qz =w ceql %q, 0
+  #|    jnz %qz, @none, @cand
+  #|@cand
+  #|    %ci =l sub %q, %h
+  #|    %qlp =l add %q, %lm1
+  #|    %qlv =w loadub %qlp
+  #|    %leq =w ceqw %qlv, %lb
+  #|    jnz %leq, @mid, @adv
+  #|@adv
+  #|    %i1 =l add %ci, 1
+  #|    jmp @loop
+  #|@mid
+  #|    %q1 =l add %q, 1
+  #|    %c =w call $memcmp(l %q1, l %nd1, l %mm2)
+  #|    %ceq =w ceqw %c, 0
+  #|    jnz %ceq, @found, @cfail
+  #|@found
+  #|    ret %ci
+  #|@cfail
+  #|    %cost2 =l add %cost, %m
+  #|    %ci4 =l mul %ci, 4
+  #|    %bud =l add %ci4, 256
+  #|    %over =w csgtl %cost2, %bud
+  #|    %i1c =l add %ci, 1
+  #|    jnz %over, @handoff, @loop
+  #|@handoff
+  #|    %hx =l xor %i1c, -1
+  #|    %hr =l sub %hx, 1
+  #|    ret %hr
+  #|@none
+  #|    ret -1
+  #|}
+  #|
+  #|
+}
+
+// ── Wasm32 `+simd128` inner loops ─────────────────────────────────────────
+
+///|
+fn wsb_load8u(b : Array[Int]) -> Unit {
+  b.push(0x2D) // i32.load8_u
+  wasm_push_u32(b, 0)
+  wasm_push_u32(b, 0)
+}
+
+///|
+/// `local[dst] = i32.wrap_i64(local[src])`.
+fn wsb_wrap(b : Array[Int], src : Int, dst : Int) -> Unit {
+  wsimd_local_get(b, src)
+  b.push(0xA7)
+  wsimd_local_set(b, dst)
+}
+
+///|
+/// `local[i] += step` (i32).
+fn wsb_inc(b : Array[Int], i_loc : Int, step : Int) -> Unit {
+  wsimd_local_get(b, i_loc)
+  wsimd_i32_const(b, step)
+  b.push(0x6A)
+  wsimd_local_set(b, i_loc)
+}
+
+///|
+/// Push `i64.extend_i32_u(local[x])` and `return`.
+fn wsb_return_u(b : Array[Int], x_loc : Int) -> Unit {
+  wsimd_local_get(b, x_loc)
+  b.push(0xAD) // i64.extend_i32_u
+  b.push(0x0F)
+}
+
+///|
+/// Push `v128.load(local[p] + local[i])`.
+fn wsb_vload(b : Array[Int], p_loc : Int, i_loc : Int) -> Unit {
+  wsimd_local_get(b, p_loc)
+  wsimd_local_get(b, i_loc)
+  b.push(0x6A)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+}
+
+///|
+/// `__pion_rtw2_sbv_f1(p: i64, n: i64, c: i32) -> i64`: first `c & 255` in
+/// `p[0 .. n)` (16-byte `i8x16.eq` + `bitmask` blocks, scalar tail), or -1.
+fn wasm_build_sbv_f1_body() -> Array[Int] {
+  // Params: 0=p, 1=n (i64), 2=c (i32)
+  // Locals: i32 3=pa 4=n32 5=i 6=mask; v128 7=vc
+  let b : Array[Int] = [2, 4, 0x7F, 1, WASM_VALTYPE_V128]
+  wsb_wrap(b, 0, 3)
+  wsb_wrap(b, 1, 4)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_tee(b, 2)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 7)
+  // while i <= n32 - 16
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 4)
+  wsimd_i32_const(b, 16)
+  b.push(0x6B)
+  b.push(0x4A) // i32.gt_s
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_vload(b, 3, 5)
+  wsimd_local_get(b, 7)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+  wsimd_local_tee(b, 6)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 6)
+  b.push(0x68) // i32.ctz
+  b.push(0x6A)
+  wsimd_local_set(b, 5)
+  wsb_return_u(b, 5)
+  b.push(0x0B)
+  wsb_inc(b, 5, 16)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  // scalar tail
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 4)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsimd_local_get(b, 3)
+  wsimd_local_get(b, 5)
+  b.push(0x6A)
+  wsb_load8u(b)
+  wsimd_local_get(b, 2)
+  b.push(0x46) // i32.eq
+  b.push(0x04)
+  b.push(0x40)
+  wsb_return_u(b, 5)
+  b.push(0x0B)
+  wsb_inc(b, 5, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x42)
+  wasm_push_s64(b, -1L)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// `__pion_rtw2_sbv_f2(p: i64, n: i64, a: i32, b: i32) -> i64`: first byte
+/// equal to `a & 255` or `b & 255` in `p[0 .. n)`, or -1.
+fn wasm_build_sbv_f2_body() -> Array[Int] {
+  // Params: 0=p, 1=n (i64), 2=a, 3=b (i32)
+  // Locals: i32 4=pa 5=n32 6=i 7=mask 8=v; v128 9=va 10=vb 11=vx
+  let b : Array[Int] = [2, 5, 0x7F, 3, WASM_VALTYPE_V128]
+  wsb_wrap(b, 0, 4)
+  wsb_wrap(b, 1, 5)
+  wsimd_local_get(b, 2)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_tee(b, 2)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 9)
+  wsimd_local_get(b, 3)
+  wsimd_i32_const(b, 255)
+  b.push(0x71)
+  wsimd_local_tee(b, 3)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 10)
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  wsimd_i32_const(b, 16)
+  b.push(0x6B)
+  b.push(0x4A)
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_vload(b, 4, 6)
+  wsimd_local_tee(b, 11)
+  wsimd_local_get(b, 9)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wsimd_local_get(b, 11)
+  wsimd_local_get(b, 10)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wasm_simd_op(b, WASM_SIMD_V128_OR)
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+  wsimd_local_tee(b, 7)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x68)
+  b.push(0x6A)
+  wsimd_local_set(b, 6)
+  wsb_return_u(b, 6)
+  b.push(0x0B)
+  wsb_inc(b, 6, 16)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 5)
+  b.push(0x4E)
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 6)
+  b.push(0x6A)
+  wsb_load8u(b)
+  wsimd_local_tee(b, 8)
+  wsimd_local_get(b, 2)
+  b.push(0x46)
+  wsimd_local_get(b, 8)
+  wsimd_local_get(b, 3)
+  b.push(0x46)
+  b.push(0x72) // i32.or
+  b.push(0x04)
+  b.push(0x40)
+  wsb_return_u(b, 6)
+  b.push(0x0B)
+  wsb_inc(b, 6, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x42)
+  wasm_push_s64(b, -1L)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Prefilter candidate at `local[pos]` (first and last byte already equal):
+/// return `pos` when `h[pos + 1 .. pos + m - 1) == nd[1 .. m - 1)`; otherwise
+/// add `m` to `cost` and return `-2 - (pos + 1)` once `cost > 4 * pos + 256`.
+fn wsb_emit_candidate(
+  b : Array[Int],
+  ph : Int,
+  pn : Int,
+  m32 : Int,
+  m64 : Int,
+  pos : Int,
+  k : Int,
+  cost : Int,
+) -> Unit {
+  wsimd_i32_const(b, 1)
+  wsimd_local_set(b, k)
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, k)
+  wsimd_local_get(b, m32)
+  wsimd_i32_const(b, 1)
+  b.push(0x6B)
+  b.push(0x4E) // i32.ge_s
+  b.push(0x04)
+  b.push(0x40)
+  wsb_return_u(b, pos)
+  b.push(0x0B)
+  wsimd_local_get(b, ph)
+  wsimd_local_get(b, pos)
+  b.push(0x6A)
+  wsimd_local_get(b, k)
+  b.push(0x6A)
+  wsb_load8u(b)
+  wsimd_local_get(b, pn)
+  wsimd_local_get(b, k)
+  b.push(0x6A)
+  wsb_load8u(b)
+  b.push(0x47) // i32.ne
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_inc(b, k, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  // cost += m; if cost > 4 * pos + 256 { return -2 - (pos + 1) }
+  wsimd_local_get(b, cost)
+  wsimd_local_get(b, m64)
+  b.push(0x7C) // i64.add
+  wsimd_local_tee(b, cost)
+  wsimd_local_get(b, pos)
+  b.push(0xAD)
+  b.push(0x42)
+  wasm_push_s64(b, 4L)
+  b.push(0x7E) // i64.mul
+  b.push(0x42)
+  wasm_push_s64(b, 256L)
+  b.push(0x7C)
+  b.push(0x55) // i64.gt_s
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x42)
+  wasm_push_s64(b, -3L)
+  wsimd_local_get(b, pos)
+  b.push(0xAD)
+  b.push(0x7D) // i64.sub
+  b.push(0x0F)
+  b.push(0x0B)
+}
+
+///|
+/// `__pion_rtw2_sbv_pre(h: i64, n: i64, nd: i64, m: i64) -> i64` for
+/// `2 <= m <= n`: 16-byte first/last-byte prefilter (`i8x16.eq` on `h + i` and
+/// `h + i + m - 1`, `v128.and`, `bitmask`), exact candidate checks, scalar
+/// tail; the leftmost match, -1, or `-2 - pos` to hand `[pos, n)` to Two-Way.
+fn wasm_build_sbv_pre_body() -> Array[Int] {
+  // Params: 0=h, 1=n, 2=nd, 3=m (i64)
+  // Locals: i32 4=ph 5=pn 6=n32 7=m32 8=last 9=i 10=mask 11=pos 12=k 13=f 14=l
+  //         i64 15=cost; v128 16=vf 17=vl
+  let b : Array[Int] = [3, 11, 0x7F, 1, 0x7E, 2, WASM_VALTYPE_V128]
+  wsb_wrap(b, 0, 4)
+  wsb_wrap(b, 2, 5)
+  wsb_wrap(b, 1, 6)
+  wsb_wrap(b, 3, 7)
+  wsimd_local_get(b, 5)
+  wsb_load8u(b)
+  wsimd_local_tee(b, 13)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 16)
+  wsimd_local_get(b, 5)
+  wsimd_local_get(b, 7)
+  b.push(0x6A)
+  wsimd_i32_const(b, 1)
+  b.push(0x6B)
+  wsb_load8u(b)
+  wsimd_local_tee(b, 14)
+  wasm_simd_op(b, WASM_SIMD_I8X16_SPLAT)
+  wsimd_local_set(b, 17)
+  wsimd_local_get(b, 6)
+  wsimd_local_get(b, 7)
+  b.push(0x6B)
+  wsimd_local_set(b, 8)
+  // vector blocks: while i <= last - 15
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 9)
+  wsimd_local_get(b, 8)
+  wsimd_i32_const(b, 15)
+  b.push(0x6B)
+  b.push(0x4A) // i32.gt_s
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsb_vload(b, 4, 9)
+  wsimd_local_get(b, 16)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 9)
+  b.push(0x6A)
+  wsimd_local_get(b, 7)
+  b.push(0x6A)
+  wsimd_i32_const(b, 1)
+  b.push(0x6B)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 0, 0)
+  wsimd_local_get(b, 17)
+  wasm_simd_op(b, WASM_SIMD_I8X16_EQ)
+  wasm_simd_op(b, WASM_SIMD_V128_AND)
+  wasm_simd_op(b, WASM_SIMD_I8X16_BITMASK)
+  wsimd_local_set(b, 10)
+  // while mask != 0
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 10)
+  b.push(0x45) // i32.eqz
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsimd_local_get(b, 9)
+  wsimd_local_get(b, 10)
+  b.push(0x68) // i32.ctz
+  b.push(0x6A)
+  wsimd_local_set(b, 11)
+  wsb_emit_candidate(b, 4, 5, 7, 3, 11, 12, 15)
+  wsimd_local_get(b, 10)
+  wsimd_local_get(b, 10)
+  wsimd_i32_const(b, 1)
+  b.push(0x6B)
+  b.push(0x71) // i32.and
+  wsimd_local_set(b, 10)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  wsb_inc(b, 9, 16)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  // scalar tail: while i <= last
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, 9)
+  wsimd_local_get(b, 8)
+  b.push(0x4A)
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 9)
+  b.push(0x6A)
+  wsb_load8u(b)
+  wsimd_local_get(b, 13)
+  b.push(0x46)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 9)
+  b.push(0x6A)
+  wsimd_local_get(b, 7)
+  b.push(0x6A)
+  wsimd_i32_const(b, 1)
+  b.push(0x6B)
+  wsb_load8u(b)
+  wsimd_local_get(b, 14)
+  b.push(0x46)
+  b.push(0x71)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, 9)
+  wsimd_local_set(b, 11)
+  wsb_emit_candidate(b, 4, 5, 7, 3, 11, 12, 15)
+  b.push(0x0B)
+  wsb_inc(b, 9, 1)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+  b.push(0x42)
+  wasm_push_s64(b, -1L)
+  b.push(0x0B)
+  b
+}

@@ -182,6 +182,10 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 `simd_lerp_f32(dst, a, b, w, n)`: `(a + a * -w) + b * w`; `simd_add_scaled_sum_f32(dst, base, l, r, k, n)`: `base + (l + r) * k`; `simd_floor_sum_update_f32(dst, base, l, r, bias, k, subtract, n)`: `base +/- floor(((l + r) + bias) * k)` (`bias == 0` skips the add).
 Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); every step IEEE-rounded (no FMA), NaN results are `0x7fc00000`; `dst` may equal an input, partial overlap keeps forward order.
 
+### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_bytes,simd_find_str,memchr,memmem,find | §4.2 | SIMD byte and substring search
+`simd_find_byte_bytes(b, start, end, byte)` / `simd_find_byte_str(s, start, end, byte)`: leftmost index of `byte & 0xFF` in `[start, end)` or `-1`; `simd_find_any2_*(.., b0, b1)`: either byte; `simd_find_bytes(hay, start, end, needle)` / `simd_find_str(..)`: leftmost substring start (`start` for an empty needle).
+Bad `start`/`end` panic (index out of bounds) before reading; worst case linear (Two-Way); `Bytes` forms take `ImmBytes` too. Linked on demand (`+0 B` otherwise).
+
 
 ## errors — Diagnostic codes (examples: docs/diagnostics.md)
 

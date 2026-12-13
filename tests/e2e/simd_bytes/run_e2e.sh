@@ -1,0 +1,343 @@
+#!/bin/sh
+# End-to-end verification for the byte / substring search primitives
+# `simd_find_byte_{bytes,str}`, `simd_find_any2_{bytes,str}`, `simd_find_{bytes,str}`
+# (SPEC.md §4.2). Verifies:
+#   1. `sb.pion` (every result checked against a plain Pion loop: lengths
+#      0..257, three alignments, 2- / 4- / 256-letter alphabets, both byte
+#      extremes, needles of 0..64 bytes, periodic inputs that hand over to
+#      Two-Way) prints the same hash on Native libpionrt_simd.a (release),
+#      the Native QBE scalar fallback (PION_RT_SIMD_LIB=0), Native dev, and
+#      Wasm32 dev and --release.
+#   2. A bad range panics with pion_panic_oob before any read (libpionrt_simd.a
+#      and QBE fallback), and traps on Wasm32.
+#   3. Separate archive member: only callers link pion_simd_bytes.o (a binary
+#      without the primitives, and one that only uses std/fs, carry none of
+#      it); Wasm32 0 imports with --wasm-trap-panic, decoded i8x16.eq /
+#      i8x16.bitmask / v128.and / v128.or, no relaxed-simd.
+#   4. std/fs `read_into` on a read-only `fs_mmap_ro` buffer traps before the read.
+set -eu
+
+ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+PIONC="${1:-$ROOT_DIR/out/pionc}"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pion_simd_bytes_e2e.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+SB="$ROOT_DIR/tests/e2e/simd_bytes/sb.pion"
+
+if [ ! -x "$PIONC" ]; then
+  echo "error: pionc binary not found or not executable: $PIONC" >&2
+  exit 1
+fi
+
+echo "=== 1. Native libpionrt_simd.a / QBE scalar fallback / dev + Wasm32 dev / release parity ==="
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$TMP_DIR/cas_simd" "$PIONC" build --release -o "$TMP_DIR/sb_simd" "$SB"
+PION_KEEP_NATIVE_SSA=1 PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_scalar" "$PIONC" build --release -o "$TMP_DIR/sb_scalar" "$SB"
+"$PIONC" build -o "$TMP_DIR/sb_dev" "$SB"
+"$PIONC" build --target wasm32 -o "$TMP_DIR/sb_dev.wasm" "$SB"
+"$PIONC" build --target wasm32 --release -o "$TMP_DIR/sb_rel.wasm" "$SB"
+
+SIMD_OUT="$("$TMP_DIR/sb_simd")"
+SCALAR_OUT="$("$TMP_DIR/sb_scalar")"
+DEV_OUT="$("$TMP_DIR/sb_dev")"
+echo "Native SIMD:   $SIMD_OUT"
+echo "Native Scalar: $SCALAR_OUT"
+echo "Native dev:    $DEV_OUT"
+case "$SIMD_OUT" in
+  SB_OK*) ;;
+  *) echo "FAIL: unexpected simd_bytes output: $SIMD_OUT" >&2; exit 1 ;;
+esac
+[ "$SIMD_OUT" = "$SCALAR_OUT" ] || { echo "FAIL: Native SIMD != Native QBE scalar" >&2; exit 1; }
+[ "$SIMD_OUT" = "$DEV_OUT" ] || { echo "FAIL: Native release != Native dev" >&2; exit 1; }
+
+RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
+SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
+SYMS="find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_bytes find_str"
+if [ -s "$SIMD_LIB_E2E" ]; then
+  if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
+     grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
+    echo "FAIL: default build did not leave pion_simd_find_bytes external for libpionrt_simd.a" >&2
+    exit 1
+  fi
+fi
+for f in $SYMS; do
+  if ! grep -Eq "^function w \\\$pion_simd_$f\\(" "$TMP_DIR/cas_scalar/ssa/"*.ssa 2>/dev/null; then
+    echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_$f fallback" >&2
+    exit 1
+  fi
+done
+
+cat > "$TMP_DIR/plain.pion" <<'EOF'
+fn main(world : World) -> Unit {
+  let b = Bytes::new(4)
+  b[1] = (10).to_byte()
+  let mut i = 0
+  while i < 4 && b[i] != b'\n' {
+    i = i + 1
+  }
+  io_println(world, i.to_string())
+}
+EOF
+if [ -s "$SIMD_LIB_E2E" ] && command -v nm >/dev/null 2>&1; then
+  "$PIONC" build --release -o "$TMP_DIR/plain" "$TMP_DIR/plain.pion"
+  for f in $SYMS; do
+    nm "$TMP_DIR/sb_simd" 2>/dev/null | grep -Eq " [Tt] _?pion_simd_$f\$" ||
+      { echo "FAIL: sb_simd missing linked pion_simd_$f" >&2; exit 1; }
+    if nm "$TMP_DIR/plain" 2>/dev/null | grep -Eq " _?pion_simd_$f\$"; then
+      echo "FAIL: plain binary pulled in pion_simd_$f" >&2
+      exit 1
+    fi
+  done
+  if nm "$TMP_DIR/sb_simd" 2>/dev/null | grep -Eq ' _?pion_simd_(fill_rgba8|strip_line4|f32|lerp_f32)$'; then
+    echo "FAIL: simd_bytes-only binary pulled in other libpionrt_simd.a members" >&2
+    exit 1
+  fi
+  echo "PASS: pion_simd_bytes.o linked only on demand (+0 B elsewhere)"
+fi
+
+if command -v node >/dev/null 2>&1; then
+  WASM_DEV_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/sb_dev.wasm")"
+  WASM_REL_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/sb_rel.wasm")"
+  echo "Wasm32 dev:    $WASM_DEV_OUT"
+  echo "Wasm32 rel:    $WASM_REL_OUT"
+  [ "$WASM_DEV_OUT" = "$SIMD_OUT" ] || { echo "FAIL: Wasm32 dev != Native" >&2; exit 1; }
+  [ "$WASM_REL_OUT" = "$SIMD_OUT" ] || { echo "FAIL: Wasm32 release != Native" >&2; exit 1; }
+  echo "PASS: simd_bytes 5-way parity (Native SIMD == QBE scalar == Native dev == Wasm32 dev == Wasm32 release)"
+fi
+
+echo "=== 2. Bad ranges fail closed ==="
+cat > "$TMP_DIR/sb_oob.pion" <<'EOF'
+fn main(world : World) -> Unit {
+  let b = Bytes::new(10)
+  let nd = Bytes::new(2)
+  io_println(world, "before")
+  let r = simd_find_bytes(b, 3, 11, nd)
+  io_println(world, "after " + r.to_string())
+}
+EOF
+"$PIONC" build -o "$TMP_DIR/sb_oob" "$TMP_DIR/sb_oob.pion"
+PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_oob_scalar" "$PIONC" build -o "$TMP_DIR/sb_oob_scalar" "$TMP_DIR/sb_oob.pion"
+for exe in sb_oob sb_oob_scalar; do
+  if "$TMP_DIR/$exe" > "$TMP_DIR/$exe.out" 2> "$TMP_DIR/$exe.err"; then
+    echo "FAIL: $exe did not panic on end > length" >&2
+    exit 1
+  fi
+  grep -q 'index 11 out of bounds (len 10)' "$TMP_DIR/$exe.err" ||
+    { echo "FAIL: $exe wrong panic: $(cat "$TMP_DIR/$exe.err")" >&2; exit 1; }
+  if grep -q after "$TMP_DIR/$exe.out"; then
+    echo "FAIL: $exe continued after a bad range" >&2
+    exit 1
+  fi
+done
+echo "PASS: end > length -> pion_panic_oob(end, len) (libpionrt_simd.a and QBE fallback)"
+
+echo "=== 3. Wasm32 0-import +simd128 module, no relaxed-simd, traps ==="
+cat > "$TMP_DIR/sb_0imp.pion" <<'EOF'
+pub extern "C" fn run_find(mode : Int) -> Int {
+  let b = Bytes::new(40)
+  let mut i = 0
+  while i < 40 {
+    b[i] = (97 + i % 3).to_byte()
+    i = i + 1
+  }
+  b[33] = (122).to_byte()
+  let nd = Bytes::new(2)
+  nd[0] = (99).to_byte()
+  nd[1] = (122).to_byte()
+  let end = if mode == 1 { 41 } else { 40 }
+  let s = b.to_string()
+  simd_find_byte_bytes(b, 0, end, 122) * 1000000 + simd_find_any2_str(s, 1, 40, 122, 99) * 10000 +
+    simd_find_bytes(b, 0, 40, nd) * 100 + simd_find_str(s, 0, 40, "bc")
+}
+EOF
+cat > "$TMP_DIR/plain_lib.pion" <<'EOF'
+pub extern "C" fn plain(x : Int) -> Int { x + 1 }
+EOF
+"$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/sb_0imp.wasm" "$TMP_DIR/sb_0imp.pion"
+"$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/plain.wasm" "$TMP_DIR/plain_lib.pion"
+WASM_OPT_BIN="${PION_WASM_OPT:-}"
+if [ -z "$WASM_OPT_BIN" ] && command -v wasm-opt >/dev/null 2>&1; then
+  WASM_OPT_BIN="$(command -v wasm-opt)"
+fi
+if [ -n "$WASM_OPT_BIN" ]; then
+  "$WASM_OPT_BIN" -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --disable-relaxed-simd "$TMP_DIR/sb_0imp.wasm" -o "$TMP_DIR/sb_0imp_opt.wasm"
+  echo "PASS: wasm-opt --enable-simd --disable-relaxed-simd -Oz validates"
+fi
+if command -v node >/dev/null 2>&1; then
+  node - "$TMP_DIR/plain.wasm" "$TMP_DIR/sb_0imp.wasm" "$TMP_DIR/sb_0imp_opt.wasm" <<'NODE_EOF'
+const fs = require('fs');
+const [plain, ...mods] = process.argv.slice(2);
+
+// Structured Wasm instruction decoder (same as tests/e2e/simd_f32v):
+// only a real 0xFD opcode counts, never an immediate byte that happens to be 0xFD.
+function readU32(buf, st) {
+  let res = 0, shift = 0;
+  while (true) {
+    const b = buf[st.pos++];
+    res |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return res >>> 0;
+    shift += 7;
+  }
+}
+function skipSleb(buf, st) {
+  while ((buf[st.pos++] & 0x80) !== 0) {}
+}
+function decodeBody(buf, startPos, bodyEnd) {
+  const st = { pos: startPos };
+  const fdOps = [];
+  const relaxedOps = [];
+  while (st.pos < bodyEnd) {
+    const op = buf[st.pos++];
+    if (op === 0x02 || op === 0x03 || op === 0x04) {
+      const bt = buf[st.pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b) st.pos++;
+      else skipSleb(buf, st);
+    } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
+      readU32(buf, st);
+    } else if (op === 0x0e) {
+      const n = readU32(buf, st);
+      for (let i = 0; i <= n; i++) readU32(buf, st);
+    } else if (op === 0x11) {
+      readU32(buf, st); readU32(buf, st);
+    } else if (op >= 0x28 && op <= 0x3e) {
+      readU32(buf, st); readU32(buf, st);
+    } else if (op === 0x3f || op === 0x40) {
+      readU32(buf, st);
+    } else if (op === 0x41 || op === 0x42) {
+      skipSleb(buf, st);
+    } else if (op === 0x43) {
+      st.pos += 4;
+    } else if (op === 0x44) {
+      st.pos += 8;
+    } else if (op === 0xfc) {
+      const sub = readU32(buf, st);
+      if (sub === 8) { readU32(buf, st); readU32(buf, st); }
+      else if (sub === 9 || sub === 11) { readU32(buf, st); }
+      else if (sub === 10) { readU32(buf, st); readU32(buf, st); }
+      else if (sub === 12 || sub === 14) { readU32(buf, st); readU32(buf, st); }
+      else if (sub >= 13 && sub <= 17) { readU32(buf, st); }
+    } else if (op === 0xfd) {
+      const sub = readU32(buf, st);
+      fdOps.push(sub);
+      if (sub >= 256) relaxedOps.push(sub);
+      else if ((sub >= 0 && sub <= 11) || sub === 0x5c || sub === 0x5d) { readU32(buf, st); readU32(buf, st); }
+      else if (sub >= 0x54 && sub <= 0x5b) { readU32(buf, st); readU32(buf, st); st.pos += 1; }
+      else if (sub === 0x0c || sub === 0x0d) st.pos += 16;
+      else if (sub >= 0x15 && sub <= 0x22) st.pos += 1;
+    }
+  }
+  return { fdOps, relaxedOps };
+}
+function inspectWasm(buf) {
+  const mod = new WebAssembly.Module(buf);
+  const imports = WebAssembly.Module.imports(mod);
+  const st = { pos: 8 };
+  let v128Locals = 0;
+  const fdOps = [];
+  const relaxedOps = [];
+  while (st.pos < buf.length) {
+    const secId = buf[st.pos++];
+    const secLen = readU32(buf, st);
+    const secEnd = st.pos + secLen;
+    if (secId === 10) {
+      const nFuncs = readU32(buf, st);
+      for (let f = 0; f < nFuncs; f++) {
+        const bodyLen = readU32(buf, st);
+        const bodyEnd = st.pos + bodyLen;
+        const nLocGroups = readU32(buf, st);
+        for (let g = 0; g < nLocGroups; g++) {
+          const cnt = readU32(buf, st);
+          const vt = buf[st.pos++];
+          if (vt === 0x7b) v128Locals += cnt;
+        }
+        const dec = decodeBody(buf, st.pos, bodyEnd);
+        fdOps.push(...dec.fdOps);
+        relaxedOps.push(...dec.relaxedOps);
+        st.pos = bodyEnd;
+      }
+    }
+    st.pos = secEnd;
+  }
+  return { imports, v128Locals, fdOps, relaxedOps };
+}
+
+const p0 = inspectWasm(fs.readFileSync(plain));
+if (p0.v128Locals !== 0 || p0.fdOps.length !== 0) throw new Error('plain module has SIMD: ' + JSON.stringify(p0));
+// i8x16.splat / eq / bitmask, v128.and (prefilter) / or (any2), v128.load
+const want = { 0x0f: 'i8x16.splat', 0x23: 'i8x16.eq', 0x64: 'i8x16.bitmask', 0x4e: 'v128.and', 0x50: 'v128.or', 0x00: 'v128.load' };
+// b = (abc)* with b[33] = 'z': byte z at 33, any2(z, c) from 1 -> 2, "cz" at 32, "bc" at 1
+const expect = 33 * 1000000 + 2 * 10000 + 32 * 100 + 1;
+for (const p of mods) {
+  if (!fs.existsSync(p)) continue;
+  const bytes = fs.readFileSync(p);
+  const info = inspectWasm(bytes);
+  if (info.imports.length !== 0) throw new Error(p + ': expected 0 imports, got ' + JSON.stringify(info.imports));
+  if (info.relaxedOps.length !== 0) throw new Error(p + ': relaxed-simd ops ' + JSON.stringify(info.relaxedOps));
+  for (const [op, name] of Object.entries(want)) {
+    if (!info.fdOps.includes(Number(op))) throw new Error(p + ': missing ' + name);
+  }
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const r0 = inst.exports.run_find(0);
+  if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
+  let trapped = false;
+  try { inst.exports.run_find(1); } catch (e) { trapped = true; }
+  if (!trapped) throw new Error(p + ': run_find(1) (end > length) did not trap');
+}
+console.log('PASS: simd_bytes Wasm32 0 imports, decoded i8x16.{splat,eq,bitmask} + v128.{and,or,load}, 0 relaxed-simd, run_find(0) == ' + expect + ', end > length traps; plain module 0 v128 locals / 0 SIMD ops');
+NODE_EOF
+fi
+
+echo "=== 4. std/fs: read_into traps on a read-only mapping; std/fs alone links no simd_bytes ==="
+APP="$TMP_DIR/fsapp"
+mkdir -p "$APP/src"
+printf '[package]\nname = "fsapp"\nversion = "0.1.0"\n\n[dependencies]\nfs = { std = true }\n' > "$APP/pion.toml"
+cat > "$APP/src/main.pion" <<'EOF'
+import "fs"
+
+pub fn main(world : World) -> Int {
+  let path = world_args(world)[1]
+  let f = match fs::open_read(world, path) {
+    Ok(f) => f
+    Err(e) => { io_println(world, "open: " + e.message); return 2 }
+  }
+  let r = fs::line_scanner(f, 0)
+  let mut lines = 0
+  while fs::scan_line(world, r) {
+    lines = lines + 1
+  }
+  match fs::line_err(r) {
+    Some(e) => { io_println(world, "read: " + e.message); return 3 }
+    None => ()
+  }
+  let mm = match fs_mmap_ro(path) {
+    Ok(b) => b
+    Err(e) => { io_println(world, "mmap: " + e); return 4 }
+  }
+  io_println(world, "lines " + lines.to_string())
+  let g = match fs::open_read(world, path) {
+    Ok(f) => f
+    Err(e) => { io_println(world, "reopen: " + e.message); return 5 }
+  }
+  let n = fs::read_into(world, g, mm, 0, 1)
+  io_println(world, "after read_into " + (match n { Ok(k) => k.to_string(), Err(e) => e.message }))
+  0
+}
+EOF
+printf 'one\ntwo\r\nthree' > "$TMP_DIR/fs_in.txt"
+"$PIONC" build --offline --release -o "$TMP_DIR/fsapp_bin" "$APP"
+if "$TMP_DIR/fsapp_bin" "$TMP_DIR/fs_in.txt" > "$TMP_DIR/fsapp.out" 2> "$TMP_DIR/fsapp.err"; then
+  echo "FAIL: read_into on a read-only mapping did not trap: $(cat "$TMP_DIR/fsapp.out")" >&2
+  exit 1
+fi
+grep -q '^lines 3$' "$TMP_DIR/fsapp.out" || { echo "FAIL: fsapp output: $(cat "$TMP_DIR/fsapp.out")" >&2; exit 1; }
+grep -q 'cannot mutate read-only mmap Bytes' "$TMP_DIR/fsapp.err" ||
+  { echo "FAIL: fsapp wrong trap: $(cat "$TMP_DIR/fsapp.err")" >&2; exit 1; }
+if grep -q 'after read_into' "$TMP_DIR/fsapp.out"; then
+  echo "FAIL: read_into returned after a read-only mapping" >&2
+  exit 1
+fi
+if command -v nm >/dev/null 2>&1 && nm "$TMP_DIR/fsapp_bin" 2>/dev/null | grep -Eq ' _?pion_simd_find_'; then
+  echo "FAIL: a std/fs-only program linked pion_simd_find_*" >&2
+  exit 1
+fi
+echo "PASS: read_into traps on fs_mmap_ro Bytes before reading; std/fs program links no pion_simd_find_*"
+
+echo "=== SIMD BYTES E2E ALL PASSED ==="

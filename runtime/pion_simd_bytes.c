@@ -1,0 +1,541 @@
+/*
+ * On-demand Native SIMD byte / substring search runtime
+ * (`pion_simd_bytes.o` member inside `libpionrt_simd.a`).
+ *
+ * Compiled as a separate archive member so programs that do not call
+ * `simd_find_byte_{bytes,str}` / `simd_find_any2_{bytes,str}` /
+ * `simd_find_{bytes,str}` (including every other SIMD caller) link +0 B of
+ * this code.
+ *
+ * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
+ * QBE scalar fallback and the Wasm32 `+simd128` kernels in
+ * `compiler/src/core/simd_bytes.pion`):
+ *   - before any access: a null object, `start < 0 || start > len` or
+ *     `end < start || end > len` calls `pion_panic_oob` (null: `(start, 0)`;
+ *     bad `start`: `(start, len)`; bad `end`: `(end, len)`);
+ *   - byte arguments use their low 8 bits;
+ *   - `find_byte` / `find_any2` return the leftmost index in `[start, end)`
+ *     holding `byte` (or `b0` / `b1`), else -1;
+ *   - `find` returns the leftmost `i` in `[start, end - m]` with
+ *     `hay[i .. i + m) == needle`: `start` for an empty needle, -1 when
+ *     `m > end - start` or no match. `m == 1` is `find_byte`; `m >= 2` runs a
+ *     first/last-byte SIMD prefilter with an exact check of each candidate,
+ *     and once the candidate checks cost more than `4 * scanned + 256` bytes
+ *     it finishes the rest with the linear Two-Way algorithm (Crochemore and
+ *     Perrin), so the worst case stays O(n + m) with O(1) extra memory.
+ */
+#include "pion_rt.h"
+
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define PION_SB_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define PION_SB_SSE2 1
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(_WIN32) && !defined(__clang__))
+#include <immintrin.h>
+#define PION_SB_AVX2_RUNTIME 1
+#endif
+#endif
+
+/* Paths that only adversarial or tiny inputs reach: optimized for size. */
+#if defined(__GNUC__) || defined(__clang__)
+#define PION_SB_COLD __attribute__((cold, noinline))
+#else
+#define PION_SB_COLD
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static inline uint32_t pion_sb_ctz32(uint32_t x) {
+    unsigned long r;
+    _BitScanForward(&r, x);
+    return (uint32_t)r;
+}
+static inline uint32_t pion_sb_ctz64(uint64_t x) {
+    unsigned long r;
+    _BitScanForward64(&r, x);
+    return (uint32_t)r;
+}
+#else
+#define pion_sb_ctz32(x) ((uint32_t)__builtin_ctz(x))
+#define pion_sb_ctz64(x) ((uint32_t)__builtin_ctzll(x))
+#endif
+
+/*
+ * Vector level used by the kernels: -1 = detect on first call, 0 = scalar,
+ * 1 = 16-byte SSE2 / NEON, 2 = 32-byte AVX2 (x86_64 with AVX2 only).
+ * `runtime/test_simd.c` lowers it to run every path on one machine.
+ */
+#if defined(PION_SB_AVX2_RUNTIME)
+int32_t pion_simd_bytes_level = -1;
+
+PION_SB_COLD static int32_t pion_sb_probe_avx2(void) {
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7u) return 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    /* Require OSXSAVE (bit 27) and AVX (bit 28). */
+    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return 0;
+    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+    /* xgetbv (0F 01 D0) with ecx=0, encoded raw so baseline -O2 needs no -mxsave. */
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    (void)xcr0_hi;
+    if ((xcr0_lo & 0x6u) != 0x6u) return 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    return (ebx & (1u << 5)) != 0u;
+}
+
+static inline int32_t pion_sb_level(void) {
+    int32_t v = __atomic_load_n(&pion_simd_bytes_level, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = pion_sb_probe_avx2() ? 2 : 1;
+        __atomic_store_n(&pion_simd_bytes_level, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+#elif defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+int32_t pion_simd_bytes_level = -1;
+static inline int32_t pion_sb_level(void) {
+    int32_t v = pion_simd_bytes_level;
+    return v < 0 ? 1 : (v > 1 ? 1 : v);
+}
+#else
+int32_t pion_simd_bytes_level = -1;
+static inline int32_t pion_sb_level(void) {
+    return 0;
+}
+#endif
+
+/* ---- argument checks ------------------------------------------------------ */
+
+static inline const uint8_t *pion_sb_range(const uint8_t *data, int64_t len, int32_t start, int32_t end) {
+    if (start < 0 || (int64_t)start > len) pion_panic_oob((int64_t)start, len);
+    if (end < start || (int64_t)end > len) pion_panic_oob((int64_t)end, len);
+    return data;
+}
+
+static inline const uint8_t *pion_sb_bytes(void *obj, int32_t start, int32_t end) {
+    if (__builtin_expect(!obj, 0)) pion_panic_oob((int64_t)start, 0);
+    const PionBytes *b = (const PionBytes *)obj;
+    return pion_sb_range(b->data, b->len, start, end);
+}
+
+static inline const uint8_t *pion_sb_str(void *obj, int32_t start, int32_t end) {
+    if (__builtin_expect(!obj, 0)) pion_panic_oob((int64_t)start, 0);
+    const PionString *s = (const PionString *)obj;
+    return pion_sb_range((const uint8_t *)s->data, s->len, start, end);
+}
+
+/* ---- single byte / either of two bytes ----------------------------------- */
+
+#if defined(PION_SB_AVX2_RUNTIME)
+__attribute__((target("avx2")))
+static int64_t pion_sb_find1_avx2(const uint8_t *p, int64_t n, uint8_t c) {
+    __m256i vc = _mm256_set1_epi8((char)c);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(p + i)), vc));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c) return i;
+    }
+    return -1;
+}
+
+__attribute__((target("avx2")))
+static int64_t pion_sb_find2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m256i v0 = _mm256_set1_epi8((char)c0);
+    __m256i v1 = _mm256_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v, v0), _mm256_cmpeq_epi8(v, v1)));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+#endif
+
+#if defined(PION_SB_SSE2)
+static int64_t pion_sb_find1_v16(const uint8_t *p, int64_t n, uint8_t c) {
+    __m128i vc = _mm_set1_epi8((char)c);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i)), vc));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m128i v0 = _mm_set1_epi8((char)c0);
+    __m128i v1 = _mm_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1)));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+#elif defined(PION_SB_NEON)
+/* 4 mask bits per byte lane (`shrn` narrowing), so `ctz >> 2` is the lane. */
+static inline uint64_t pion_sb_neon_mask(uint8x16_t eq) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+}
+
+static int64_t pion_sb_find1_v16(const uint8_t *p, int64_t n, uint8_t c) {
+    uint8x16_t vc = vdupq_n_u8(c);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint64_t m = pion_sb_neon_mask(vceqq_u8(vld1q_u8(p + i), vc));
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    uint8x16_t v0 = vdupq_n_u8(c0);
+    uint8x16_t v1 = vdupq_n_u8(c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint64_t m = pion_sb_neon_mask(vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1)));
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+#endif
+
+static int64_t pion_sb_find1_scalar(const uint8_t *p, int64_t n, uint8_t c) {
+    for (int64_t i = 0; i < n; i++) {
+        if (p[i] == c) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find2_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    for (int64_t i = 0; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find1(const uint8_t *p, int64_t n, uint8_t c) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find1_avx2(p, n, c);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find1_v16(p, n, c);
+#endif
+    (void)lv;
+    return pion_sb_find1_scalar(p, n, c);
+}
+
+static int64_t pion_sb_find2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find2_avx2(p, n, c0, c1);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find2_v16(p, n, c0, c1);
+#endif
+    (void)lv;
+    return pion_sb_find2_scalar(p, n, c0, c1);
+}
+
+/* ---- substring: Two-Way fallback ---------------------------------------- */
+
+/*
+ * Critical factorization of `nd[0 .. m)` (m >= 2): returns the split `ell`
+ * (the start of the right half) and its period `*per`, from the maximal
+ * suffixes under `<` and `>` (Crochemore-Perrin 1991, as in glibc
+ * `critical_factorization`).
+ */
+PION_SB_COLD static int64_t pion_sb_crit(const uint8_t *nd, int64_t m, int64_t *per) {
+    int64_t ms = -1, j = 0, k = 1, p = 1;
+    while (j + k < m) {
+        uint8_t a = nd[j + k], b = nd[ms + k];
+        if (a < b) {
+            j += k;
+            k = 1;
+            p = j - ms;
+        } else if (a == b) {
+            if (k != p) {
+                k++;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j++;
+            k = p = 1;
+        }
+    }
+    int64_t ms1 = ms, p1 = p;
+    ms = -1;
+    j = 0;
+    k = p = 1;
+    while (j + k < m) {
+        uint8_t a = nd[j + k], b = nd[ms + k];
+        if (b < a) {
+            j += k;
+            k = 1;
+            p = j - ms;
+        } else if (a == b) {
+            if (k != p) {
+                k++;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j++;
+            k = p = 1;
+        }
+    }
+    if (ms1 > ms) {
+        *per = p1;
+        return ms1 + 1;
+    }
+    *per = p;
+    return ms + 1;
+}
+
+/* Leftmost match of `nd[0 .. m)` (2 <= m <= n) in `h[0 .. n)`, or -1. */
+PION_SB_COLD static int64_t pion_sb_two_way(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m) {
+    int64_t per = 1;
+    int64_t ell = pion_sb_crit(nd, m, &per);
+    int64_t j = 0;
+    if (ell + per <= m && memcmp(nd, nd + per, (size_t)ell) == 0) {
+        /* Periodic needle: remember the matched prefix of the period. */
+        int64_t mem = 0;
+        while (j <= n - m) {
+            int64_t i = ell > mem ? ell : mem;
+            while (i < m && nd[i] == h[i + j]) i++;
+            if (i >= m) {
+                i = ell - 1;
+                while (i >= mem && nd[i] == h[i + j]) i--;
+                if (i < mem) return j;
+                j += per;
+                mem = m - per;
+            } else {
+                j += i - ell + 1;
+                mem = 0;
+            }
+        }
+    } else {
+        int64_t shift = (ell > m - ell ? ell : m - ell) + 1;
+        while (j <= n - m) {
+            int64_t i = ell;
+            while (i < m && nd[i] == h[i + j]) i++;
+            if (i >= m) {
+                i = ell - 1;
+                while (i >= 0 && nd[i] == h[i + j]) i--;
+                if (i < 0) return j;
+                j += shift;
+            } else {
+                j += i - ell + 1;
+            }
+        }
+    }
+    return -1;
+}
+
+/* ---- substring: first/last-byte prefilter ------------------------------- */
+
+/* Candidate check budget before Two-Way takes over at offset `pos`. */
+static inline int pion_sb_over_budget(int64_t cost, int64_t pos) {
+    return cost > 4 * pos + 256;
+}
+
+static inline int pion_sb_mid_eq(const uint8_t *h, const uint8_t *nd, int64_t m) {
+    return m <= 2 || memcmp(h + 1, nd + 1, (size_t)(m - 2)) == 0;
+}
+
+#if defined(PION_SB_AVX2_RUNTIME)
+/* Returns the match, -1, or -2 - pos to hand `[pos, n)` to Two-Way. `*done`
+ * receives the first offset not covered by vector blocks. */
+__attribute__((target("avx2")))
+static int64_t pion_sb_sub_avx2(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m, int64_t *done) {
+    __m256i vf = _mm256_set1_epi8((char)nd[0]);
+    __m256i vl = _mm256_set1_epi8((char)nd[m - 1]);
+    int64_t last = n - m; /* last valid start */
+    int64_t i = 0, cost = 0;
+    for (; i + 32 <= last + 1; i += 32) {
+        __m256i a = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(h + i)), vf);
+        __m256i b = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(h + i + m - 1)), vl);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(a, b));
+        while (mask) {
+            int64_t pos = i + pion_sb_ctz32(mask);
+            if (pion_sb_mid_eq(h + pos, nd, m)) return pos;
+            cost += m;
+            if (pion_sb_over_budget(cost, pos)) return -2 - (pos + 1);
+            mask &= mask - 1;
+        }
+    }
+    *done = i;
+    return -1;
+}
+#endif
+
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+static int64_t pion_sb_sub_v16(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m, int64_t *done) {
+    int64_t last = n - m;
+    int64_t i = 0, cost = 0;
+#if defined(PION_SB_SSE2)
+    __m128i vf = _mm_set1_epi8((char)nd[0]);
+    __m128i vl = _mm_set1_epi8((char)nd[m - 1]);
+    for (; i + 16 <= last + 1; i += 16) {
+        __m128i a = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(h + i)), vf);
+        __m128i b = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(h + i + m - 1)), vl);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_and_si128(a, b));
+        while (mask) {
+            int64_t pos = i + pion_sb_ctz32(mask);
+            if (pion_sb_mid_eq(h + pos, nd, m)) return pos;
+            cost += m;
+            if (pion_sb_over_budget(cost, pos)) return -2 - (pos + 1);
+            mask &= mask - 1;
+        }
+    }
+#else
+    uint8x16_t vf = vdupq_n_u8(nd[0]);
+    uint8x16_t vl = vdupq_n_u8(nd[m - 1]);
+    for (; i + 16 <= last + 1; i += 16) {
+        uint8x16_t a = vceqq_u8(vld1q_u8(h + i), vf);
+        uint8x16_t b = vceqq_u8(vld1q_u8(h + i + m - 1), vl);
+        uint64_t mask = pion_sb_neon_mask(vandq_u8(a, b)) & 0x1111111111111111ull;
+        while (mask) {
+            int64_t pos = i + (pion_sb_ctz64(mask) >> 2);
+            if (pion_sb_mid_eq(h + pos, nd, m)) return pos;
+            cost += m;
+            if (pion_sb_over_budget(cost, pos)) return -2 - (pos + 1);
+            mask &= mask - 1;
+        }
+    }
+#endif
+    *done = i;
+    return -1;
+}
+#endif
+
+/* Scalar prefilter over starts `[from, n - m]`, jumping between first bytes. */
+PION_SB_COLD static int64_t pion_sb_sub_scalar(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m, int64_t from) {
+    int64_t last = n - m;
+    int64_t i = from, cost = 0;
+    uint8_t f = nd[0], l = nd[m - 1];
+    while (i <= last) {
+        if (h[i] == f && h[i + m - 1] == l) {
+            if (pion_sb_mid_eq(h + i, nd, m)) return i;
+            cost += m;
+            if (pion_sb_over_budget(cost, i)) {
+                int64_t r = pion_sb_two_way(h + i + 1, n - i - 1, nd, m);
+                return r < 0 ? -1 : i + 1 + r;
+            }
+        }
+        i++;
+    }
+    return -1;
+}
+
+/* Leftmost match of `nd[0 .. m)` in `h[0 .. n)` (any m, n >= 0), or -1. */
+static int64_t pion_sb_find_sub(const uint8_t *h, int64_t n, const uint8_t *nd, int64_t m) {
+    if (m == 0) return 0;
+    if (m > n) return -1;
+    if (m == 1) return pion_sb_find1(h, n, nd[0]);
+    int64_t done = 0;
+    int64_t r = -1;
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) {
+        r = pion_sb_sub_avx2(h, n, nd, m, &done);
+    } else
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) {
+        r = pion_sb_sub_v16(h, n, nd, m, &done);
+    } else
+#endif
+    {
+        (void)lv;
+        return pion_sb_sub_scalar(h, n, nd, m, 0);
+    }
+    if (r >= 0) return r;
+    if (r <= -2) {
+        int64_t from = -2 - r;
+        int64_t t = pion_sb_two_way(h + from, n - from, nd, m);
+        return t < 0 ? -1 : from + t;
+    }
+    return pion_sb_sub_scalar(h, n, nd, m, done);
+}
+
+/* ---- entry points ------------------------------------------------------- */
+
+static inline int32_t pion_sb_ret(int64_t r, int32_t start) {
+    return r < 0 ? -1 : (int32_t)(start + r);
+}
+
+int32_t pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t byte) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find1(p + start, (int64_t)end - start, (uint8_t)byte), start);
+}
+
+int32_t pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find1(p + start, (int64_t)end - start, (uint8_t)byte), start);
+}
+
+int32_t pion_simd_find_any2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_any2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle) {
+    const uint8_t *p = pion_sb_bytes(hay, start, end);
+    if (__builtin_expect(!needle, 0)) pion_panic_oob(0, 0);
+    const PionBytes *nb = (const PionBytes *)needle;
+    int64_t m = nb->len;
+    if (m == 0) return start;
+    if (m > (int64_t)end - start) return -1;
+    return pion_sb_ret(pion_sb_find_sub(p + start, (int64_t)end - start, nb->data, m), start);
+}
+
+int32_t pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle) {
+    const uint8_t *p = pion_sb_str(hay, start, end);
+    if (__builtin_expect(!needle, 0)) pion_panic_oob(0, 0);
+    const PionString *ns = (const PionString *)needle;
+    int64_t m = ns->len;
+    if (m == 0) return start;
+    if (m > (int64_t)end - start) return -1;
+    return pion_sb_ret(pion_sb_find_sub(p + start, (int64_t)end - start, (const uint8_t *)ns->data, m), start);
+}
