@@ -176,6 +176,26 @@ fn borrow_cert_derived_from(g : QbeGen, e : LExpr, tmp : String) -> Int {
 }
 
 ///|
+/// Returns true iff `p` binds any RC-managed variable (`LPVar(_, ty)` with
+/// `pir_needs_rc(g, ty)`), recursively across constructor, tuple and or-patterns.
+fn borrow_cert_pat_binds_rc(g : QbeGen, p : LPat) -> Bool {
+  match p {
+    LPWild | LPBool(_) => false
+    LPVar(_, ty) => pir_needs_rc(g, ty)
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => {
+      let mut i = 0
+      while i < ps.length() {
+        if borrow_cert_pat_binds_rc(g, ps[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
 /// Checks that a derived alias `alias_name` is never rebound, mut-used, closure-captured,
 /// or further sub-borrowed inside `stmts[from .. to_excl)` and `tail`.
 fn borrow_cert_alias_clean_stmts(
@@ -252,13 +272,13 @@ fn borrow_cert_alias_clean_stmts(
         if dest == alias_name || borrow_oi_cap_expr(sc, alias_name) {
           return false
         }
-        match sc {
-          LVar(sv, _) if sv == alias_name => return false
-          _ => ()
-        }
+        let sc_mentions_alias = l_expr_mentions(sc, alias_name)
         let mut ki = 0
         while ki < arms.length() {
           if pir_pat_binds_var(arms[ki].pat, alias_name) {
+            return false
+          }
+          if sc_mentions_alias && borrow_cert_pat_binds_rc(g, arms[ki].pat) {
             return false
           }
           if !borrow_cert_alias_clean_stmts(g, arms[ki].body.stmts, 0, arms[ki].body.stmts.length(), arms[ki].body.tail, alias_name, false, budget) {

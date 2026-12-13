@@ -911,3 +911,177 @@ fn borrow_cert_test_find_block_opt(b : LBlock) -> Option[LBlock] {
   }
   None
 }
+
+///|
+test "borrow_cert_derived_alias_tag_and_scalar_match" {
+  let src =
+  #|pub enum MyEnum {
+  #|  Opt(String)
+  #|  Num(Int)
+  #|  Wrap(String)
+  #|  AltWrap(String)
+  #|  Pair(MyEnum, Int)
+  #|  Empty
+  #|}
+  #|pub struct Field {
+  #|  pub name : String
+  #|  pub ty : MyEnum
+  #|  pub pair : (MyEnum, Int)
+  #|}
+  #|pub struct InnerBox {
+  #|  pub inner : MyEnum
+  #|}
+  #|pub struct FieldBox {
+  #|  pub box : InnerBox
+  #|  pub flag : Int
+  #|}
+  #|pub fn cert_pos_is_tag(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = if tmp.ty is MyEnum::Opt(_) { 1 } else { 0 }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_pos_match_tag(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Opt(_) => 1
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_pos_match_scalar(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Num(n) => n
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_rc_payload(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Wrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_nested_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Pair(MyEnum::Wrap(s), _) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_lfield_rc(xs : Array[FieldBox], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let b = tmp.box
+  #|  let r = match b.inner {
+  #|    MyEnum::Wrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.flag
+  #|}
+  #|pub fn cert_neg_match_tuple_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.pair {
+  #|    (MyEnum::Wrap(s), _) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_match_or_rc(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let r = match tmp.ty {
+  #|    MyEnum::Wrap(s) | MyEnum::AltWrap(s) => s.length()
+  #|    _ => 0
+  #|  }
+  #|  r + tmp.name.length()
+  #|}
+  #|pub fn cert_neg_tag_match_closure_escape(xs : Array[Field], i : Int) -> Int {
+  #|  let tmp = xs[i]
+  #|  let ty = tmp.ty
+  #|  let f = match ty {
+  #|    MyEnum::Opt(_) => fn() -> Int {
+  #|      if ty is MyEnum::Opt(_) { 1 } else { 0 }
+  #|    }
+  #|    _ => fn() -> Int { 0 }
+  #|  }
+  #|  f() + tmp.name.length()
+  #|}
+  let cr = check_source_files_full("bcert_tag_match", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+
+  // Unit-check `borrow_cert_pat_binds_rc` across all `LPat` shapes.
+  let g = qbe_new(cr.tc, true, false)
+  assert_true(!borrow_cert_pat_binds_rc(g, LPWild), "LPWild does not bind RC")
+  assert_true(!borrow_cert_pat_binds_rc(g, LPBool(true)), "LPBool does not bind RC")
+  assert_true(!borrow_cert_pat_binds_rc(g, LPVar("n", TInt)), "Int LPVar does not bind RC")
+  assert_true(borrow_cert_pat_binds_rc(g, LPVar("s", TString)), "String LPVar binds RC")
+  assert_true(
+    !borrow_cert_pat_binds_rc(g, LPCtor("bcert_tag_match::MyEnum", "Num", [LPVar("n", TInt)])),
+    "scalar ctor payload does not bind RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPCtor("bcert_tag_match::MyEnum", "Pair", [
+      LPCtor("bcert_tag_match::MyEnum", "Wrap", [LPVar("s", TString)]),
+      LPWild,
+    ])),
+    "nested ctor RC payload binds RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPTuple([LPWild, LPVar("s", TString)])),
+    "tuple RC payload binds RC",
+  )
+  assert_true(
+    borrow_cert_pat_binds_rc(g, LPOr([
+      LPCtor("bcert_tag_match::MyEnum", "Num", [LPVar("n", TInt)]),
+      LPCtor("bcert_tag_match::MyEnum", "Wrap", [LPVar("s", TString)]),
+    ])),
+    "or-pattern RC payload binds RC",
+  )
+
+  // Check `borrow_cert_check_current` directly on the lowered `Pion.Array.get` (`tmp = xs[i]`),
+  // and verify emitted SSA elides RC on `tmp` (`%t7`) for pure tag/scalar matches while
+  // retaining RC on `tmp` for all RC-payload-binding or escaping negative cases.
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["cert_pos_is_tag", "cert_pos_match_tag", "cert_pos_match_scalar"] {
+    let pe = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe.lfn.body.stmts)
+    let v = borrow_cert_check_current(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [],
+    )
+    assert_true(v == Approve, nm + " must approve `tmp = xs[i]`, got " + borrow_cert_test_verdict(v))
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      fn_ssa.length() > 0 &&
+      !fn_ssa.contains("$pion_rc_inc(l %t7)") &&
+      !fn_ssa.contains("$pion_rc_dec(l %t7)"),
+      nm + " must elide RC on `tmp` (%t7) for pure tag/scalar match on derived alias:\n" + fn_ssa,
+    )
+  }
+  for nm in [
+    "cert_neg_match_rc_payload",
+    "cert_neg_match_nested_rc",
+    "cert_neg_match_lfield_rc",
+    "cert_neg_match_tuple_rc",
+    "cert_neg_match_or_rc",
+    "cert_neg_tag_match_closure_escape",
+  ] {
+    let pe = borrow_cert_test_pe(cr, nm)
+    let (ai, at, aa, ae) = borrow_cert_test_arr_get(pe.lfn.body.stmts)
+    let v = borrow_cert_check_current(
+      pe, pe.lfn.body.stmts, ai, -1, pe.lfn.body.tail, at, aa, ArrElemObj(0), Some(ae), [], [], [],
+    )
+    assert_true(
+      v == Reject(UnretainedEscape),
+      nm + " must reject `tmp = xs[i]` with UnretainedEscape, got " + borrow_cert_test_verdict(v),
+    )
+    let fn_ssa = borrow_oi_test_fn_ssa(ssa, nm)
+    assert_true(
+      fn_ssa.length() > 0 &&
+      fn_ssa.contains("$pion_rc_inc(l %t7)") &&
+      fn_ssa.contains("$pion_rc_dec(l %t7)"),
+      nm + " must retain conservative RC on `tmp` (%t7):\n" + fn_ssa,
+    )
+  }
+}
