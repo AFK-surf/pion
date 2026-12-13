@@ -962,6 +962,8 @@ pub struct TypeChecker {
   mg_tp_inst_tys : Array[Ty]
   /// Package-wide memo for non-generic `TStruct`/`TEnum` `is_send_ty` during Pass 3.
   send_cache : Map[String, Bool]
+  /// Package-wide memo for nominal `TStruct`/`TEnum` body `World` reachability.
+  world_cache : Map[String, Bool]
   /// Reusable `Env` scope maps shared across Pass 3 declarations.
   env_scope_pool : Array[Map[String, VarBinding]]
   env_moved_shadow_pool : Array[Map[String, Span]]
@@ -3080,6 +3082,9 @@ fn tc_ensure_priv_struct_registered(
     if tc.send_cache.length() > 0 {
       tc.send_cache.clear()
     }
+    if tc.world_cache.length() > 0 {
+      tc.world_cache.clear()
+    }
   }
 }
 
@@ -3110,6 +3115,9 @@ fn tc_ensure_priv_enum_registered(
     tc.priv_imported_types.set(qk, true)
     if tc.send_cache.length() > 0 {
       tc.send_cache.clear()
+    }
+    if tc.world_cache.length() > 0 {
+      tc.world_cache.clear()
     }
   }
 }
@@ -20875,17 +20883,24 @@ fn param_is_into_at(params : Array[Param], idx : Int) -> Bool {
 }
 
 ///|
-fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> Bool {
+fn ty_contains_world_walk(
+  tc : TypeChecker,
+  t : Ty,
+  seen : Map[String, Bool],
+  seen_list : Array[String],
+  mut hit_cycle : Bool,
+) -> Bool {
   match t {
     TWorld => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
-      ty_contains_world_rec(tc, e, visited)
+      ty_contains_world_walk(tc, e, seen, seen_list, mut hit_cycle)
     TResult(a, b) | TMap(a, b) =>
-      ty_contains_world_rec(tc, a, visited) || ty_contains_world_rec(tc, b, visited)
+      ty_contains_world_walk(tc, a, seen, seen_list, mut hit_cycle) ||
+      ty_contains_world_walk(tc, b, seen, seen_list, mut hit_cycle)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if ty_contains_world_rec(tc, es[i], visited) {
+        if ty_contains_world_walk(tc, es[i], seen, seen_list, mut hit_cycle) {
           return true
         }
         i = i + 1
@@ -20895,33 +20910,47 @@ fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> B
     TFn(ps, r) => {
       let mut i = 0
       while i < ps.length() {
-        if ty_contains_world_rec(tc, ps[i], visited) {
+        if ty_contains_world_walk(tc, ps[i], seen, seen_list, mut hit_cycle) {
           return true
         }
         i = i + 1
       }
-      ty_contains_world_rec(tc, r, visited)
+      ty_contains_world_walk(tc, r, seen, seen_list, mut hit_cycle)
     }
     TStruct(sname, sargs) => {
       let mut i = 0
       while i < sargs.length() {
-        if ty_contains_world_rec(tc, sargs[i], visited) {
+        if ty_contains_world_walk(tc, sargs[i], seen, seen_list, mut hit_cycle) {
           return true
         }
         i = i + 1
       }
-      if str_arr_contains(visited, sname) {
+      let ckey = "S:" + sname
+      match tc.world_cache.get(ckey) {
+        Some(cached) => return cached
+        None => ()
+      }
+      if seen.contains(ckey) {
+        hit_cycle = true
         return false
       }
-      visited.push(sname)
       match tc_lookup_struct_info(tc, sname) {
         Some(si) => {
+          seen.set(ckey, true)
+          seen_list.push(ckey)
+          let mut sub_cycle = false
           let mut fi = 0
           while fi < si.field_tys.length() {
-            if ty_contains_world_rec(tc, si.field_tys[fi], visited) {
+            if ty_contains_world_walk(tc, si.field_tys[fi], seen, seen_list, mut sub_cycle) {
+              tc.world_cache.set(ckey, true)
               return true
             }
             fi = fi + 1
+          }
+          if sub_cycle {
+            hit_cycle = true
+          } else {
+            tc.world_cache.set(ckey, false)
           }
           false
         }
@@ -20931,28 +20960,42 @@ fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> B
     TEnum(ename, eargs) => {
       let mut i = 0
       while i < eargs.length() {
-        if ty_contains_world_rec(tc, eargs[i], visited) {
+        if ty_contains_world_walk(tc, eargs[i], seen, seen_list, mut hit_cycle) {
           return true
         }
         i = i + 1
       }
-      if str_arr_contains(visited, ename) {
+      let ckey = "E:" + ename
+      match tc.world_cache.get(ckey) {
+        Some(cached) => return cached
+        None => ()
+      }
+      if seen.contains(ckey) {
+        hit_cycle = true
         return false
       }
-      visited.push(ename)
       match tc.enums.get(ename) {
         Some(ei) => {
+          seen.set(ckey, true)
+          seen_list.push(ckey)
+          let mut sub_cycle = false
           let mut vi = 0
           while vi < ei.variants.length() {
             let v = ei.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
-              if ty_contains_world_rec(tc, v.field_tys[fi], visited) {
+              if ty_contains_world_walk(tc, v.field_tys[fi], seen, seen_list, mut sub_cycle) {
+                tc.world_cache.set(ckey, true)
                 return true
               }
               fi = fi + 1
             }
             vi = vi + 1
+          }
+          if sub_cycle {
+            hit_cycle = true
+          } else {
+            tc.world_cache.set(ckey, false)
           }
           false
         }
@@ -20964,14 +21007,51 @@ fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> B
 }
 
 ///|
+fn ty_contains_world_top(tc : TypeChecker, t : Ty) -> Bool {
+  let seen : Map[String, Bool] = Map::new()
+  let seen_list : Array[String] = []
+  let mut hit_cycle = false
+  let res = ty_contains_world_walk(tc, t, seen, seen_list, mut hit_cycle)
+  if !res {
+    let mut i = 0
+    while i < seen_list.length() {
+      tc.world_cache.set(seen_list[i], false)
+      i = i + 1
+    }
+  }
+  res
+}
+
+///|
 /// `#no_io` boundary: `World` itself or any type that carries one (a struct /
 /// enum field, tuple, container element or callback signature), so wrapping
 /// the capability (`struct Ctx { w : World }`) cannot smuggle it in.
 fn tc_no_io_carries_world(tc : TypeChecker, t : Ty) -> Bool {
   match t {
     TWorld => true
-    TInt | TBool | TString | TUnit | TError => false
-    _ => ty_contains_world_rec(tc, t, [])
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TUnit | TPtr | TStringBuilder | TBytes | TImmBytes | TStrView | TBytesView | TImmBytesView | TScope | TAtomicInt | TDynTrait(_) | TParam(_) | TNever | TError =>
+      false
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      tc_no_io_carries_world(tc, e)
+    TStruct(sname, sargs) => {
+      if sargs.length() == 0 {
+        match tc.world_cache.get("S:" + sname) {
+          Some(cached) => return cached
+          None => ()
+        }
+      }
+      ty_contains_world_top(tc, t)
+    }
+    TEnum(ename, eargs) => {
+      if eargs.length() == 0 {
+        match tc.world_cache.get("E:" + ename) {
+          Some(cached) => return cached
+          None => ()
+        }
+      }
+      ty_contains_world_top(tc, t)
+    }
+    _ => ty_contains_world_top(tc, t)
   }
 }
 
@@ -21113,7 +21193,7 @@ fn validate_into_fn_decl(tc : TypeChecker, fd : FnDecl, finfo : FnInfo) -> Unit 
     )
     return
   }
-  if finfo.param_tys.length() > 0 && ty_contains_world_rec(tc, finfo.param_tys[0], []) {
+  if finfo.param_tys.length() > 0 && tc_no_io_carries_world(tc, finfo.param_tys[0]) {
     tc_err(
       tc,
       p0.span,
@@ -36184,6 +36264,7 @@ fn check_package_with_imports_mapped_plan_qt(
     mg_tp_obligs: Map([]),
     mg_tp_inst_tys: [],
     send_cache: Map([]),
+    world_cache: Map::new(),
     env_scope_pool: [],
     env_moved_shadow_pool: [],
     has_eq_op_infer: false,

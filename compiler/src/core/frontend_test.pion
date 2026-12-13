@@ -23420,3 +23420,88 @@ test "generic call-site expansive: #generic-body marks and summary generic_units
   let chk = check_source_files("gb", paths, srcs)
   assert_true(chk.diagnostics.length() == 0, check_result_to_json(chk.diagnostics))
 }
+
+///|
+test "world_cache cycle safety and generic instantiation isolation" {
+  let src =
+    #|struct Box[T] { inner : T }
+    #|struct CycA { b : Option[CycB], w : World }
+    #|struct CycB { a : Option[CycA] }
+    #|struct CycA2 { b : Option[CycB2] }
+    #|struct CycB2 { a : Option[CycA2], w : World }
+    #|struct Tri1 { next : Option[Tri2], w : World }
+    #|struct Tri2 { next : Option[Tri3] }
+    #|struct Tri3 { next : Option[Tri1] }
+    #|struct TriB1 { next : Option[TriB2] }
+    #|struct TriB2 { next : Option[TriB3] }
+    #|struct TriB3 { next : Option[TriB1], w : World }
+    #|struct CleanA { b : Option[CleanB], n : Int64 }
+    #|struct CleanB { a : Option[CleanA], f : Double }
+    #|fn touch(
+    #|  a : CycA,
+    #|  b : CycB,
+    #|  a2 : CycA2,
+    #|  b2 : CycB2,
+    #|  t1 : Tri1,
+    #|  t2 : Tri2,
+    #|  t3 : Tri3,
+    #|  tb1 : TriB1,
+    #|  tb2 : TriB2,
+    #|  tb3 : TriB3,
+    #|  ca : CleanA,
+    #|  cb : CleanB,
+    #|  bi : Box[Int]
+    #|) -> Int {
+    #|  let _ = a; let _ = b; let _ = a2; let _ = b2
+    #|  let _ = t1; let _ = t2; let _ = t3
+    #|  let _ = tb1; let _ = tb2; let _ = tb3
+    #|  let _ = ca; let _ = cb; let _ = bi
+    #|  0
+    #|}
+  let cr = check_source_files_full("world_cyc", ["wc.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, "world_cyc diags: " + check_result_to_json(cr.diagnostics))
+  // Scalar fast-paths
+  assert_true(!tc_no_io_carries_world(cr.tc, TInt64), "TInt64")
+  assert_true(!tc_no_io_carries_world(cr.tc, TUInt), "TUInt")
+  assert_true(!tc_no_io_carries_world(cr.tc, TUInt64), "TUInt64")
+  assert_true(!tc_no_io_carries_world(cr.tc, TFloat), "TFloat")
+  assert_true(!tc_no_io_carries_world(cr.tc, TDouble), "TDouble")
+  assert_true(!tc_no_io_carries_world(cr.tc, TByte), "TByte")
+  assert_true(!tc_no_io_carries_world(cr.tc, TChar), "TChar")
+  assert_true(!tc_no_io_carries_world(cr.tc, TInt8), "TInt8")
+  assert_true(!tc_no_io_carries_world(cr.tc, TPtr), "TPtr")
+  assert_true(!tc_no_io_carries_world(cr.tc, TNever), "TNever")
+  assert_true(tc_no_io_carries_world(cr.tc, TWorld), "TWorld")
+
+  // Adversarial order 1: CycA -> CycB -> CycA where CycA carries World AFTER CycB.
+  // Querying CycA first visits CycB which hits back-edge to CycA; CycB must NOT be cached false!
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("CycA", [])), "CycA")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("CycB", [])), "CycB")
+
+  // Adversarial order 2: CycA2 -> CycB2 -> CycA2 where CycB2 carries World.
+  // Query CycB2 first, then CycA2; and on fresh check query CycA2 first, then CycB2.
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("CycB2", [])), "CycB2")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("CycA2", [])), "CycA2")
+  let cr2 = check_source_files_full("world_cyc2", ["wc2.pion"], [src])
+  assert_true(cr2.diagnostics.length() == 0, "world_cyc2 diags: " + check_result_to_json(cr2.diagnostics))
+  assert_true(tc_no_io_carries_world(cr2.tc, TStruct("CycA2", [])), "cr2 CycA2")
+  assert_true(tc_no_io_carries_world(cr2.tc, TStruct("CycB2", [])), "cr2 CycB2")
+
+  // 3-node cycles in both orders:
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("Tri1", [])), "Tri1")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("Tri2", [])), "Tri2")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("Tri3", [])), "Tri3")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("TriB1", [])), "TriB1")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("TriB2", [])), "TriB2")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("TriB3", [])), "TriB3")
+
+  // Pure clean cycle caches false for both nodes:
+  assert_true(!tc_no_io_carries_world(cr.tc, TStruct("CleanA", [])), "CleanA")
+  assert_true(!tc_no_io_carries_world(cr.tc, TStruct("CleanB", [])), "CleanB")
+
+  // Generic Box[T]: Box[Int] == false must NEVER poison Box[World] == true
+  assert_true(!tc_no_io_carries_world(cr.tc, TStruct("Box", [TInt])), "Box[Int]")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("Box", [TWorld])), "Box[World]")
+  assert_true(!tc_no_io_carries_world(cr.tc, TStruct("Box", [TStruct("CleanA", [])])), "Box[CleanA]")
+  assert_true(tc_no_io_carries_world(cr.tc, TStruct("Box", [TStruct("CycB", [])])), "Box[CycB]")
+}
