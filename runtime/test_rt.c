@@ -2214,20 +2214,135 @@ static void test_str_to_double(void) {
     PION_STATIC_STRING_DEF(kD1, "3.25");
     PION_STATIC_STRING_DEF(kD2, "-1e3");
     PION_STATIC_STRING_DEF(kD3, "+.5");
+    PION_STATIC_STRING_DEF(kD4, "0.0");
+    PION_STATIC_STRING_DEF(kD5, "-0.0");
+    PION_STATIC_STRING_DEF(kD6, "1.7976931348623157e+308");
+    PION_STATIC_STRING_DEF(kD7, "5e-324");
+    PION_STATIC_STRING_DEF(kD8, "2.2250738585072014e-308");
+    PION_STATIC_STRING_DEF(kD9, "9007199254740992.5"); /* exact halfway: rounds to even 9007199254740992 */
+    PION_STATIC_STRING_DEF(kD10, "9007199254740993.0"); /* exact halfway: rounds to even 9007199254740992 */
+    PION_STATIC_STRING_DEF(kD11, "1.2345678901234567890123456789e10"); /* >19 digits fallback */
+    PION_STATIC_STRING_DEF(kD12, "1e400"); /* overflow -> +inf, ok=1 */
+    PION_STATIC_STRING_DEF(kD13, "1e-400"); /* underflow -> +0.0, ok=1 */
     PION_STATIC_STRING_DEF(kBad1, "");
     PION_STATIC_STRING_DEF(kBad2, " 1.0");
     PION_STATIC_STRING_DEF(kBad3, "1.5x");
     PION_STATIC_STRING_DEF(kBad4, "-inf");
     PION_STATIC_STRING_DEF(kBad5, "nan");
+    PION_STATIC_STRING_DEF(kBad6, "0x1p0");
+    PION_STATIC_STRING_DEF(kBad7, "1.0 ");
+    PION_STATIC_STRING_DEF(kBad8, ".");
+    PION_STATIC_STRING_DEF(kBad9, "1e");
+    PION_STATIC_STRING_DEF(kBad10, "1e+");
     assert(pion_str_to_double(kD1, &ok) == 3.25 && ok == 1);
     assert(pion_str_to_double(kD2, &ok) == -1000.0 && ok == 1);
     assert(pion_str_to_double(kD3, &ok) == 0.5 && ok == 1);
-    void *bads[] = { kBad1, kBad2, kBad3, kBad4, kBad5 };
-    for (int i = 0; i < 5; i++) {
+    assert(pion_str_to_double(kD4, &ok) == 0.0 && ok == 1);
+    {
+        double nz = pion_str_to_double(kD5, &ok);
+        uint64_t nzb = 0;
+        memcpy(&nzb, &nz, 8);
+        assert(ok == 1 && nzb == 0x8000000000000000ULL);
+    }
+    assert(pion_str_to_double(kD6, &ok) == 1.7976931348623157e+308 && ok == 1);
+    assert(pion_str_to_double(kD7, &ok) == 5e-324 && ok == 1);
+    assert(pion_str_to_double(kD8, &ok) == 2.2250738585072014e-308 && ok == 1);
+    assert(pion_str_to_double(kD9, &ok) == strtod("9007199254740992.5", NULL) && ok == 1);
+    assert(pion_str_to_double(kD10, &ok) == strtod("9007199254740993.0", NULL) && ok == 1);
+    assert(pion_str_to_double(kD11, &ok) == strtod("1.2345678901234567890123456789e10", NULL) && ok == 1);
+    assert(isinf(pion_str_to_double(kD12, &ok)) && ok == 1);
+    assert(pion_str_to_double(kD13, &ok) == 0.0 && ok == 1);
+    void *bads[] = { kBad1, kBad2, kBad3, kBad4, kBad5, kBad6, kBad7, kBad8, kBad9, kBad10 };
+    for (int i = 0; i < 10; i++) {
         ok = 7;
         assert(pion_str_to_double(bads[i], &ok) == 0.0 && ok == 0);
     }
-    printf("[PASS] str_to_double\n");
+
+    /* Slice parsing */
+    PION_STATIC_STRING_DEF(kSliceSrc, "xx-123.456e-7yy");
+    assert(pion_str_slice_to_double(kSliceSrc, 2, 13, &ok) == -123.456e-7 && ok == 1);
+    assert(pion_str_slice_to_double(kSliceSrc, 0, 13, &ok) == 0.0 && ok == 0);
+    assert(pion_str_slice_to_double(kSliceSrc, 2, 2, &ok) == 0.0 && ok == 0);
+
+    /* Long literal (>128 B heap fallback via PION_RT_MALLOC/FREE) and huge exponent */
+    {
+        char long_buf[260];
+        long_buf[0] = '3';
+        long_buf[1] = '.';
+        for (int i = 2; i < 200; i++) long_buf[i] = '1';
+        memcpy(long_buf + 200, "e+0", 4);
+        void *ls = pion_str_from_cstr(long_buf, 203);
+        double lv = pion_str_to_double(ls, &ok);
+        assert(ok == 1 && lv == strtod(long_buf, NULL));
+        pion_rc_dec(ls);
+
+        PION_STATIC_STRING_DEF(kHugeExpPos, "1e100000000");
+        PION_STATIC_STRING_DEF(kHugeExpNeg, "1e-100000000");
+        assert(isinf(pion_str_to_double(kHugeExpPos, &ok)) && ok == 1);
+        assert(pion_str_to_double(kHugeExpNeg, &ok) == 0.0 && ok == 1);
+    }
+
+    /* Formatting special values & boundary values */
+    struct { double v; const char *want; } fmt_cases[] = {
+        { 0.0, "0" },
+        { -0.0, "-0" },
+        { INFINITY, "inf" },
+        { -INFINITY, "-inf" },
+        { 0.1, "0.1" },
+        { 0.30000000000000004, "0.30000000000000004" },
+        { 1e-5, "0.00001" },
+        { 1e-6, "1e-6" },
+        { 1e-7, "1e-7" },
+        { 1e15, "1000000000000000" },
+        { 1e16, "1e+16" },
+        { 9007199254740992.0, "9007199254740992" },
+        { 18014398509481984.0, "1.8014398509481984e+16" },
+        { 5e-324, "5e-324" },
+        { 2.2250738585072014e-308, "2.2250738585072014e-308" },
+        { 1.7976931348623157e+308, "1.7976931348623157e+308" },
+    };
+    void *sb = pion_strbuf_new(64);
+    for (size_t i = 0; i < sizeof(fmt_cases) / sizeof(fmt_cases[0]); i++) {
+        void *s = pion_double_to_str(fmt_cases[i].v);
+        assert(strcmp(((PionString *)s)->data, fmt_cases[i].want) == 0);
+        pion_rc_dec(s);
+        pion_strbuf_reset(sb);
+        pion_strbuf_push_double(sb, fmt_cases[i].v);
+        void *s2 = pion_strbuf_to_str(sb);
+        assert(strcmp(((PionString *)s2)->data, fmt_cases[i].want) == 0);
+        pion_rc_dec(s2);
+    }
+    {
+        void *snan = pion_double_to_str(NAN);
+        assert(strcmp(((PionString *)snan)->data, "nan") == 0);
+        pion_rc_dec(snan);
+    }
+    pion_rc_dec(sb);
+
+    /* 100,000 pseudo-random finite IEEE-754 bit patterns: exact bit round-trip
+     * through both strtod(fmt(d)) and pion_str_to_double(fmt(d)). */
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 100000; i++) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t bits = rng * 0x2545f4914f6cdd1dULL;
+        if (((bits >> 52) & 0x7ffu) == 0x7ffu) bits ^= (1ULL << 52);
+        double d = 0.0;
+        memcpy(&d, &bits, 8);
+        void *s = pion_double_to_str(d);
+        const char *cs = ((PionString *)s)->data;
+        double rt_libc = strtod(cs, NULL);
+        uint64_t rt_libc_bits = 0;
+        memcpy(&rt_libc_bits, &rt_libc, 8);
+        assert(rt_libc_bits == bits);
+        double rt_pion = pion_str_to_double(s, &ok);
+        uint64_t rt_pion_bits = 0;
+        memcpy(&rt_pion_bits, &rt_pion, 8);
+        assert(ok == 1 && rt_pion_bits == bits);
+        pion_rc_dec(s);
+    }
+    printf("[PASS] str_to_double (specials, slices, 100k random bit round-trip)\n");
 }
 
 static void nested_leaf(void *arg) {

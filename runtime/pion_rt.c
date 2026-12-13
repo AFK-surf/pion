@@ -2572,15 +2572,299 @@ PION_HOT void *pion_int_to_str(int64_t v) {
     return pion_str_from_cstr(p, (int64_t)(end - p));
 }
 
-PION_MINSIZE void *pion_double_to_str(double v) {
-    if (isnan(v)) return pion_str_from_cstr("nan", 3);
-    char buf[64];
+typedef struct { uint64_t hi; uint64_t lo; } PionU128;
+
+static inline PionU128 pion_umul128(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __uint128_t p = (__uint128_t)a * (__uint128_t)b;
+    PionU128 r = { (uint64_t)(p >> 64), (uint64_t)p };
+    return r;
+#else
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    PionU128 r = {
+        p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32),
+        (mid << 32) | (uint32_t)p00
+    };
+    return r;
+#endif
+}
+
+static inline int pion_clz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(x);
+#else
     int n = 0;
-    for (int prec = 15; prec <= 17; prec++) {
-        n = snprintf(buf, sizeof(buf), "%.*g", prec, v);
-        if (!isfinite(v) || prec == 17 || (n > 0 && strtod(buf, NULL) == v)) break;
+    if ((x >> 32) == 0) { n += 32; x <<= 32; }
+    if ((x >> 48) == 0) { n += 16; x <<= 16; }
+    if ((x >> 56) == 0) { n += 8;  x <<= 8;  }
+    if ((x >> 60) == 0) { n += 4;  x <<= 4;  }
+    if ((x >> 62) == 0) { n += 2;  x <<= 2;  }
+    if ((x >> 63) == 0) { n += 1; }
+    return n;
+#endif
+}
+
+/* Shared compressed 2-level 128-bit 5^q table for q in [-348, 324] (901 B).
+ * Used by both Schubfach shortest formatting and Eisel-Lemire fast parsing. */
+static const uint64_t kPionPow5Coarse[43][2] = {
+    { 0xcd42a11346f34f7dULL, 0x0092757bf2623727ULL }, /* 5^-352 */
+    { 0xe3e27a444d8d98b7ULL, 0xfd1b1b2308169b25ULL }, /* 5^-336 */
+    { 0xfd00b897478238d0ULL, 0x8920b098955522b4ULL }, /* 5^-320 */
+    { 0x8c71dcd9ba0b4925ULL, 0x9ff0c08b7f1d0b14ULL }, /* 5^-304 */
+    { 0x9becce62836ac577ULL, 0x4ee367f9430aec32ULL }, /* 5^-288 */
+    { 0xad1c8eab5ee43b66ULL, 0xda3243650005eecfULL }, /* 5^-272 */
+    { 0xc0314325637a1939ULL, 0xfa911155fefb5308ULL }, /* 5^-256 */
+    { 0xd5605fcdcf32e1d6ULL, 0xfb1e4a9a90880a64ULL }, /* 5^-240 */
+    { 0xece53cec4a314ebdULL, 0xa4f8bf5635246428ULL }, /* 5^-224 */
+    { 0x8380dea93da4bc60ULL, 0x4247cb9e59f71e6dULL }, /* 5^-208 */
+    { 0x91ff83775423cc06ULL, 0x7b6306a34627ddcfULL }, /* 5^-192 */
+    { 0xa21727db38cb002fULL, 0xb8ada00e5a506a7cULL }, /* 5^-176 */
+    { 0xb3f4e093db73a093ULL, 0x59ed216765690f56ULL }, /* 5^-160 */
+    { 0xc7caba6e7c5382c8ULL, 0xfe64a52ee96b8fc0ULL }, /* 5^-144 */
+    { 0xddd0467c64bce4a0ULL, 0xac7cb3f6d05ddbdeULL }, /* 5^-128 */
+    { 0xf64335bcf065d37dULL, 0x4d4617b5ff4a16d5ULL }, /* 5^-112 */
+    { 0x88b402f7fd75539bULL, 0x11dbcb0218ebb414ULL }, /* 5^-96 */
+    { 0x97c560ba6b0919a5ULL, 0xdccd879fc967d41aULL }, /* 5^-80 */
+    { 0xa87fea27a539e9a5ULL, 0x3f2398d747b36224ULL }, /* 5^-64 */
+    { 0xbb127c53b17ec159ULL, 0x5560c018580d5d52ULL }, /* 5^-48 */
+    { 0xcfb11ead453994baULL, 0x67de18eda5814af2ULL }, /* 5^-32 */
+    { 0xe69594bec44de15bULL, 0x4c2ebe687989a9b3ULL }, /* 5^-16 */
+    { 0x8000000000000000ULL, 0x0000000000000000ULL }, /* 5^0 */
+    { 0x8e1bc9bf04000000ULL, 0x0000000000000000ULL }, /* 5^16 */
+    { 0x9dc5ada82b70b59dULL, 0xf020000000000000ULL }, /* 5^32 */
+    { 0xaf298d050e4395d6ULL, 0x9670b12b7f410000ULL }, /* 5^48 */
+    { 0xc2781f49ffcfa6d5ULL, 0x3cbf6b71c76b25fbULL }, /* 5^64 */
+    { 0xd7e77a8f87daf7fbULL, 0xdc33745ec97be906ULL }, /* 5^80 */
+    { 0xefb3ab16c59b14a2ULL, 0xc5cfe94ef3ea101eULL }, /* 5^96 */
+    { 0x850fadc09923329eULL, 0x03e2cf6bc604ddb0ULL }, /* 5^112 */
+    { 0x93ba47c980e98cdfULL, 0xc66f336c36b10137ULL }, /* 5^128 */
+    { 0xa402b9c5a8d3a6e7ULL, 0x5f16206c9c6209a6ULL }, /* 5^144 */
+    { 0xb616a12b7fe617aaULL, 0x577b986b314d6009ULL }, /* 5^160 */
+    { 0xca28a291859bbf93ULL, 0x7d7b8f7503cfdcfeULL }, /* 5^176 */
+    { 0xe070f78d3927556aULL, 0x85bbe253f47b1417ULL }, /* 5^192 */
+    { 0xf92e0c3537826145ULL, 0xa7709a56ccdf8a82ULL }, /* 5^208 */
+    { 0x8a5296ffe33cc92fULL, 0x82bd6b70d99aaa6fULL }, /* 5^224 */
+    { 0x9991a6f3d6bf1765ULL, 0xacca6da1e0a8ef29ULL }, /* 5^240 */
+    { 0xaa7eebfb9df9de8dULL, 0xddbb901b98feeab7ULL }, /* 5^256 */
+    { 0xbd49d14aa79dbc82ULL, 0x4b2d8644d8a74e18ULL }, /* 5^272 */
+    { 0xd226fc195c6a2f8cULL, 0x73832eec6fff3111ULL }, /* 5^288 */
+    { 0xe950df20247c83fdULL, 0x47c6b82ef32a2069ULL }, /* 5^304 */
+    { 0x81842f29f2cce375ULL, 0xe6a1158300d46640ULL }, /* 5^320 */
+};
+
+static const uint64_t kPionPow5Fine[16] = {
+    1ULL, 5ULL, 25ULL, 125ULL,
+    625ULL, 3125ULL, 15625ULL, 78125ULL,
+    390625ULL, 1953125ULL, 9765625ULL, 48828125ULL,
+    244140625ULL, 1220703125ULL, 6103515625ULL, 30517578125ULL,
+};
+
+static const uint8_t kPionPow5Corr[85] = {
+    0x36u, 0x4au, 0x00u, 0xc0u, 0x5eu, 0xccu, 0xefu, 0xe1u, 0xf6u, 0x0eu, 0x00u, 0x80u,
+    0xe1u, 0xa7u, 0xf7u, 0x0bu, 0x00u, 0x43u, 0xa4u, 0x0du, 0xc2u, 0xa0u, 0xffu, 0xaeu,
+    0xe1u, 0x81u, 0x71u, 0xebu, 0x3eu, 0x0bu, 0x88u, 0x0du, 0xe0u, 0x0bu, 0x00u, 0x00u,
+    0x81u, 0x01u, 0x40u, 0x00u, 0x00u, 0xe0u, 0x34u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    0x00u, 0x00u, 0x00u, 0x20u, 0x29u, 0x84u, 0x01u, 0x03u, 0x06u, 0x84u, 0xceu, 0x0fu,
+    0x00u, 0x00u, 0x02u, 0x00u, 0x01u, 0x64u, 0xfbu, 0x49u, 0x08u, 0x80u, 0xa1u, 0xecu,
+    0xffu, 0x05u, 0x00u, 0xe0u, 0xc3u, 0x46u, 0xc6u, 0xa7u, 0xb9u, 0x0fu, 0x34u, 0x0cu,
+    0x00u,
+};
+
+/* Exact floor(5^q * 2^s) normalized to [2^127, 2^128) for q in [-348, 324]. */
+static PION_NOINLINE PION_MINSIZE PionU128 pion_pow5_128_floor(int32_t q) {
+    int32_t idx = q + 352;
+    int32_t ci = idx >> 4;
+    int32_t fi = idx & 15;
+    uint64_t hi = kPionPow5Coarse[ci][0];
+    uint64_t lo = kPionPow5Coarse[ci][1];
+    if (fi != 0) {
+        uint64_t f = kPionPow5Fine[fi];
+        PionU128 ph = pion_umul128(hi, f);
+        PionU128 pl = pion_umul128(lo, f);
+        ph.lo += pl.hi;
+        if (ph.lo < pl.hi) ph.hi++;
+        int sh = 64 - pion_clz64(ph.hi);
+        hi = (ph.hi << (64 - sh)) | (ph.lo >> sh);
+        lo = (ph.lo << (64 - sh)) | (pl.lo >> sh);
+        int32_t qi = q + 348;
+        uint64_t corr = (uint64_t)((kPionPow5Corr[qi >> 3] >> (qi & 7)) & 1u);
+        if (q == -233 || q == -174 || q == 239 || q == 298) corr = 2u;
+        lo += corr;
+        if (lo < corr) hi++;
     }
-    return pion_str_from_cstr(n > 0 ? buf : "", n > 0 ? -1 : 0);
+    PionU128 r = { hi, lo };
+    return r;
+}
+
+static PION_NOINLINE PION_MINSIZE uint64_t pion_schubfach_rop(PionU128 g, uint64_t cp) {
+    PionU128 hi = pion_umul128(g.hi, cp);
+    PionU128 lo = pion_umul128(g.lo, cp);
+    hi.lo += lo.hi;
+    if (hi.lo < lo.hi) hi.hi++;
+    return hi.hi | (uint64_t)(hi.lo != 0u);
+}
+
+/* Shortest round-trip IEEE-754 double formatter (Schubfach).
+ * Writes into `buf` (caller must provide >= 32 bytes), NUL-terminates, returns length. */
+static PION_NOINLINE PION_MINSIZE int pion_fmt_double_buf(double v, char *buf) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    uint64_t neg = bits >> 63;
+    uint64_t abs_bits = bits & 0x7fffffffffffffffULL;
+    uint32_t exp = (uint32_t)(abs_bits >> 52);
+    uint64_t sig = abs_bits & ((1ULL << 52) - 1ULL);
+
+    if (exp == 0x7ffu) {
+        if (sig != 0) { memcpy(buf, "nan", 4); return 3; }
+        if (neg) { memcpy(buf, "-inf", 5); return 4; }
+        memcpy(buf, "inf", 4);
+        return 3;
+    }
+    if (abs_bits == 0) {
+        if (neg) { memcpy(buf, "-0", 3); return 2; }
+        buf[0] = '0';
+        buf[1] = '\0';
+        return 1;
+    }
+
+    uint64_t c;
+    int32_t q;
+    int is_irregular;
+    if (exp != 0) {
+        c = (1ULL << 52) | sig;
+        q = (int32_t)exp - 1075;
+        is_irregular = (sig == 0 && exp > 1u);
+    } else {
+        c = sig;
+        q = -1074;
+        is_irregular = 0;
+    }
+
+    uint64_t cb = c << 2;
+    int c_even = (c & 1ULL) == 0;
+    uint64_t vb_lo = cb - (is_irregular ? 1ULL : 2ULL);
+    uint64_t vb_hi = cb + 2ULL;
+
+    int32_t k = is_irregular
+        ? (int32_t)(((int64_t)q * 1262611 - 524031) >> 22)
+        : (int32_t)(((int64_t)q * 315653) >> 20);
+    int32_t mk = -k;
+    PionU128 g = pion_pow5_128_floor(mk);
+    if (mk < 0 || mk > 55) {
+        if (++g.lo == 0) g.hi++;
+    }
+    int32_t h = q + (int32_t)(((int64_t)mk * 1741647) >> 19) + 1;
+
+    uint64_t vb = pion_schubfach_rop(g, cb << h);
+    uint64_t vbl = pion_schubfach_rop(g, vb_lo << h);
+    uint64_t vbr = pion_schubfach_rop(g, vb_hi << h);
+    uint64_t lower = vbl + (uint64_t)(!c_even);
+    uint64_t upper = vbr - (uint64_t)(!c_even);
+
+    uint64_t s = vb >> 2;
+    uint64_t digits;
+    int32_t exp10 = k;
+    int decided = 0;
+    if (s >= 10ULL) {
+        uint64_t vp = (s / 10ULL) * 10ULL;
+        uint64_t wp = vp + 10ULL;
+        int u_in = (vp << 2) >= lower;
+        int w_in = (wp << 2) <= upper;
+        if (u_in != w_in) {
+            digits = (u_in ? vp : wp) / 10ULL;
+            exp10 = k + 1;
+            decided = 1;
+        }
+    }
+    if (!decided) {
+        uint64_t t = s + 1ULL;
+        int u_in = (s << 2) >= lower;
+        int w_in = (t << 2) <= upper;
+        if (u_in != w_in) {
+            digits = u_in ? s : t;
+        } else {
+            int64_t cmp = (int64_t)vb - (int64_t)((s + t) << 1);
+            digits = (cmp < 0 || (cmp == 0 && (s & 1ULL) == 0)) ? s : t;
+        }
+    }
+
+    char dig[20];
+    int ndig = 0;
+    while (digits > 0) {
+        uint64_t next = digits / 10ULL;
+        uint32_t rem = (uint32_t)(digits - next * 10ULL);
+        digits = next;
+        if (ndig == 0 && rem == 0) {
+            exp10++;
+        } else {
+            dig[19 - ndig++] = (char)('0' + rem);
+        }
+    }
+    const char *dptr = dig + (20 - ndig);
+    int32_t dec_exp = exp10 + ndig - 1;
+
+    char *out = buf;
+    if (neg) *out++ = '-';
+    if (dec_exp >= -5 && dec_exp <= 15) {
+        if (exp10 >= 0) {
+            memcpy(out, dptr, (size_t)ndig);
+            out += ndig;
+            memset(out, '0', (size_t)exp10);
+            out += exp10;
+        } else if (dec_exp >= 0) {
+            int int_len = dec_exp + 1;
+            memcpy(out, dptr, (size_t)int_len);
+            out += int_len;
+            *out++ = '.';
+            memcpy(out, dptr + int_len, (size_t)(ndig - int_len));
+            out += ndig - int_len;
+        } else {
+            int z = -dec_exp - 1;
+            *out++ = '0';
+            *out++ = '.';
+            memset(out, '0', (size_t)z);
+            out += z;
+            memcpy(out, dptr, (size_t)ndig);
+            out += ndig;
+        }
+    } else {
+        *out++ = dptr[0];
+        if (ndig > 1) {
+            *out++ = '.';
+            memcpy(out, dptr + 1, (size_t)(ndig - 1));
+            out += ndig - 1;
+        }
+        *out++ = 'e';
+        int32_t ae = dec_exp;
+        if (ae >= 0) {
+            *out++ = '+';
+        } else {
+            *out++ = '-';
+            ae = -ae;
+        }
+        if (ae >= 100) {
+            *out++ = (char)('0' + ae / 100);
+            ae %= 100;
+            *out++ = (char)('0' + ae / 10);
+            *out++ = (char)('0' + ae % 10);
+        } else if (ae >= 10) {
+            *out++ = (char)('0' + ae / 10);
+            *out++ = (char)('0' + ae % 10);
+        } else {
+            *out++ = (char)('0' + ae);
+        }
+    }
+    *out = '\0';
+    return (int)(out - buf);
+}
+
+PION_MINSIZE void *pion_double_to_str(double v) {
+    char buf[32];
+    int n = pion_fmt_double_buf(v, buf);
+    return pion_str_from_cstr(buf, (int64_t)n);
 }
 
 static inline int pion_is_ascii_ws(char c) {
@@ -2601,19 +2885,166 @@ PION_MINSIZE int64_t pion_str_to_int(void *s, int32_t *ok_out) {
     return (int64_t)v;
 }
 
+static PION_NOINLINE PION_MINSIZE double pion_parse_double_strtod_fallback(
+    const char *p, size_t len, int32_t *ok_out
+) {
+    char stack_buf[128];
+    char *buf = stack_buf;
+    if (len >= sizeof(stack_buf)) {
+        buf = (char *)PION_RT_MALLOC(len + 1);
+        if (!buf) pion_oom();
+    }
+    memcpy(buf, p, len);
+    buf[len] = '\0';
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    int ok = (end == buf + len);
+    if (buf != stack_buf) PION_RT_FREE(buf);
+    if (!ok) return 0.0;
+    if (ok_out) *ok_out = 1;
+    return v;
+}
+
+/* Strict decimal double parser: [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?
+ * Eisel-Lemire 128-bit fast path (sharing kPionPow5*), exact strtod fallback. */
+static PION_NOINLINE PION_MINSIZE double pion_parse_double_span(const char *p, size_t len, int32_t *ok_out) {
+    if (ok_out) *ok_out = 0;
+    if (!p || len == 0) return 0.0;
+
+    size_t i = 0;
+    int neg = 0;
+    if (p[i] == '-') { neg = 1; i++; }
+    else if (p[i] == '+') { i++; }
+    if (i >= len) return 0.0;
+
+    int saw_digit = 0;
+    uint64_t w = 0;
+    int sig_digits = 0;
+    int truncated = 0;
+    int64_t exp_adj = 0;
+
+    while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
+        saw_digit = 1;
+        uint32_t d = (uint32_t)(p[i] - '0');
+        if (sig_digits == 0) {
+            if (d != 0) { w = d; sig_digits = 1; }
+        } else if (sig_digits < 19) {
+            w = w * 10ULL + d;
+            sig_digits++;
+        } else {
+            if (d != 0) truncated = 1;
+            if (exp_adj < 1000000LL) exp_adj++;
+            else truncated = 1;
+        }
+        i++;
+    }
+
+    if (i < len && p[i] == '.') {
+        i++;
+        while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
+            saw_digit = 1;
+            uint32_t d = (uint32_t)(p[i] - '0');
+            if (sig_digits == 0) {
+                if (d != 0) { w = d; sig_digits = 1; exp_adj--; }
+                else if (exp_adj > -1000000LL) { exp_adj--; }
+                else { truncated = 1; }
+            } else if (sig_digits < 19) {
+                w = w * 10ULL + d;
+                sig_digits++;
+                exp_adj--;
+            } else {
+                if (d != 0) truncated = 1;
+            }
+            i++;
+        }
+    }
+
+    if (!saw_digit) return 0.0;
+
+    int64_t exp_val = 0;
+    if (i < len && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        int exp_neg = 0;
+        if (i < len && (p[i] == '+' || p[i] == '-')) {
+            exp_neg = (p[i] == '-');
+            i++;
+        }
+        if (i >= len || (unsigned char)(p[i] - '0') > 9u) return 0.0;
+        while (i < len && (unsigned char)(p[i] - '0') <= 9u) {
+            if (exp_val < 1000000LL) exp_val = exp_val * 10LL + (int64_t)(p[i] - '0');
+            else truncated = 1;
+            i++;
+        }
+        if (exp_neg) exp_val = -exp_val;
+    }
+
+    if (i != len) return 0.0;
+
+    if (sig_digits == 0) {
+        if (ok_out) *ok_out = 1;
+        return neg ? -0.0 : 0.0;
+    }
+
+    int64_t q = exp_val + exp_adj;
+    if (!truncated) {
+        if (q < -342LL) {
+            if (ok_out) *ok_out = 1;
+            return neg ? -0.0 : 0.0;
+        }
+        if (q > 308LL) {
+            if (ok_out) *ok_out = 1;
+            return neg ? -INFINITY : INFINITY;
+        }
+        int lz = pion_clz64(w);
+        uint64_t wn = w << lz;
+        PionU128 p5 = pion_pow5_128_floor((int32_t)q);
+        PionU128 hi = pion_umul128(wn, p5.hi);
+        PionU128 lo = pion_umul128(wn, p5.lo);
+        hi.lo += lo.hi;
+        if (hi.lo < lo.hi) hi.hi++;
+        if (hi.lo < UINT64_MAX - 1ULL) {
+            int upperbit = (int)(hi.hi >> 63);
+            int shift = upperbit + 9;
+            int32_t power2 = (int32_t)((q * 1741647LL) >> 19) + 63 - lz + upperbit + 1023;
+            if (power2 > 0 && power2 < 2047) {
+                uint64_t mant = hi.hi >> shift;
+                uint64_t rem = hi.hi & ((1ULL << shift) - 1ULL);
+                if (!((mant & 1ULL) == 1ULL && rem == 0ULL)) {
+                    mant = (mant + 1ULL) >> 1;
+                    if (mant == (1ULL << 53)) {
+                        mant >>= 1;
+                        power2++;
+                    }
+                    if (power2 < 2047) {
+                        uint64_t bits = ((uint64_t)neg << 63) | ((uint64_t)power2 << 52) | (mant & ((1ULL << 52) - 1ULL));
+                        double out;
+                        memcpy(&out, &bits, sizeof(out));
+                        if (ok_out) *ok_out = 1;
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    return pion_parse_double_strtod_fallback(p, len, ok_out);
+}
+
 PION_MINSIZE double pion_str_to_double(void *s, int32_t *ok_out) {
     PionString *str = (PionString *)s;
-    *ok_out = 0;
-    if (!str || str->len <= 0) return 0.0;
-    const char *p = str->data;
-    char c = p[(p[0] == '-' || p[0] == '+') ? 1 : 0];
-    /* Plain decimal text only: no leading whitespace, no `inf`/`nan` words. */
-    if ((unsigned char)(c - '0') > 9u && c != '.') return 0.0;
-    char *end = NULL;
-    double v = strtod(p, &end);
-    if (end != p + str->len) return 0.0;
-    *ok_out = 1;
-    return v;
+    if (!str || str->len <= 0) {
+        if (ok_out) *ok_out = 0;
+        return 0.0;
+    }
+    return pion_parse_double_span(str->data, (size_t)str->len, ok_out);
+}
+
+PION_MINSIZE double pion_str_slice_to_double(void *s, int64_t start, int64_t end, int32_t *ok_out) {
+    PionString *str = (PionString *)s;
+    if (__builtin_expect(!str || (uint64_t)start > (uint64_t)end || (uint64_t)end > (uint64_t)str->len, 0)) {
+        PION_FAIL(slice);
+    }
+    return pion_parse_double_span(str->data + start, (size_t)(end - start), ok_out);
 }
 
 PION_NOINLINE PION_MINSIZE static const char *pion_memmem(const char *hay, int64_t hlen, const char *ndl, int64_t nlen) {
@@ -3155,6 +3586,15 @@ PION_MINSIZE void pion_strbuf_push_int(void *sb_ptr, int64_t v) {
     char *end = tmp + sizeof(tmp);
     char *p = pion_fmt_i64_end(v, end);
     pion_strbuf_append_raw(sb, p, (int64_t)(end - p));
+}
+
+PION_MINSIZE void pion_strbuf_push_double(void *sb_ptr, double v) {
+    PionStrBuf *sb = (PionStrBuf *)sb_ptr;
+    if (__builtin_expect(!sb, 0)) return;
+    pion_strbuf_reserve(sb, 32);
+    int n = pion_fmt_double_buf(v, sb->data + sb->len);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
 }
 
 PION_MINSIZE void pion_strbuf_reset(void *sb_ptr) {

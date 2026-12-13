@@ -1692,13 +1692,35 @@ export function createPionRuntime(options = {}) {
     return makePionStr(BigInt.asUintN(64, BigInt(v)).toString(10));
   }
 
-  function pion_double_to_str(v) {
-    let s = formatG(v, 15);
-    if (Number.isFinite(v) && Number(s) !== v) {
-      s = formatG(v, 16);
-      if (Number(s) !== v) s = formatG(v, 17);
+  const PION_DEC_DOUBLE_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+  function fmtDoubleShort(v) {
+    if (Number.isNaN(v)) return "nan";
+    if (!Number.isFinite(v)) return v < 0 ? "-inf" : "inf";
+    if (v === 0) return Object.is(v, -0) ? "-0" : "0";
+    const neg = v < 0;
+    const av = neg ? -v : v;
+    let s = av.toString();
+    if (av < 1e-5 || av >= 1e16) {
+      if (!s.includes("e")) {
+        if (av >= 1e16) {
+          const exp = s.length - 1;
+          let end = s.length;
+          while (end > 1 && s.charCodeAt(end - 1) === 48) end--;
+          s = (end === 1 ? s[0] : s[0] + "." + s.slice(1, end)) + "e+" + exp;
+        } else {
+          let k = 2;
+          while (s.charCodeAt(k) === 48) k++;
+          const rest = s.slice(k);
+          s = (rest.length === 1 ? rest : rest[0] + "." + rest.slice(1)) + "e-" + (k - 1);
+        }
+      }
     }
-    return makePionStr(s);
+    return neg ? "-" + s : s;
+  }
+
+  function pion_double_to_str(v) {
+    return makePionStr(fmtDoubleShort(v));
   }
 
   function pion_float_to_str(v) {
@@ -1735,11 +1757,8 @@ export function createPionRuntime(options = {}) {
     return 0n;
   }
 
-  function pion_str_to_double(s, okOut) {
-    const txt = readPionStr(s).trim();
-    const okP = pNum(okOut);
-    syncViews();
-    if (txt.length === 0) {
+  function parseDoubleText(txt, okP) {
+    if (!PION_DEC_DOUBLE_RE.test(txt)) {
       if (okP) dv.setInt32(okP, 0, true);
       return 0.0;
     }
@@ -1750,6 +1769,27 @@ export function createPionRuntime(options = {}) {
     }
     if (okP) dv.setInt32(okP, 1, true);
     return v;
+  }
+
+  function pion_str_to_double(s, okOut) {
+    const txt = readPionStr(s);
+    const okP = pNum(okOut);
+    syncViews();
+    return parseDoubleText(txt, okP);
+  }
+
+  function pion_str_slice_to_double(s, start, end, okOut) {
+    const ps = pNum(s);
+    const okP = pNum(okOut);
+    syncViews();
+    const len = ps ? Number(dv.getBigInt64(ps, true)) : 0;
+    const a = Number(start), b = Number(end);
+    if (!ps || a < 0 || b < a || b > len) {
+      if (okP) dv.setInt32(okP, 0, true);
+      return 0.0;
+    }
+    const txt = textDecoder.decode(u8.subarray(ps + 8 + a, ps + 8 + b));
+    return parseDoubleText(txt, okP);
   }
 
   function pion_str_starts_with(s, prefix) {
@@ -2142,6 +2182,17 @@ export function createPionRuntime(options = {}) {
   function pion_strbuf_push_int(sb, v) {
     const p = pNum(sb);
     const bytes = textEncoder.encode(BigInt(v).toString(10));
+    strbufEnsure(p, bytes.length);
+    syncViews();
+    const len = Number(dv.getBigInt64(p, true));
+    const dp = Number(dv.getBigInt64(p + 16, true));
+    u8.set(bytes, dp + len);
+    dv.setBigInt64(p, BigInt(len + bytes.length), true);
+  }
+
+  function pion_strbuf_push_double(sb, v) {
+    const p = pNum(sb);
+    const bytes = textEncoder.encode(fmtDoubleShort(v));
     strbufEnsure(p, bytes.length);
     syncViews();
     const len = Number(dv.getBigInt64(p, true));
@@ -3449,7 +3500,7 @@ export function createPionRuntime(options = {}) {
       pion_str_concat, pion_str_concat_n, pion_str_eq, pion_str_cmp,
       pion_str_slice, pion_int_to_str, pion_uint64_to_str,
       pion_double_to_str, pion_float_to_str,
-      pion_str_to_int, pion_str_to_double,
+      pion_str_to_int, pion_str_to_double, pion_str_slice_to_double,
       pion_str_starts_with, pion_str_ends_with, pion_str_contains,
       pion_str_index_of, pion_str_trim, pion_str_split, pion_str_replace,
       pion_str_to_bytes, pion_bytes_to_str,
@@ -3460,7 +3511,7 @@ export function createPionRuntime(options = {}) {
 
       // StringBuilder
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte,
-      pion_strbuf_push_char, pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str,
+      pion_strbuf_push_char, pion_strbuf_push_int, pion_strbuf_push_double, pion_strbuf_reset, pion_strbuf_to_str,
       pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
 
       // Array

@@ -377,7 +377,7 @@ compiler/
     `==`/`!=`): zero-copy 24-byte RC slice views (`{ owner, ptr, len }`) over `String` (`as_view()`, `view(start, end)`), `Bytes` (`as_view()`, `view(start, end)`), and `ImmBytes` (`as_view()`,
     `view(start, end)`, with `#into` `ImmBytes -> ImmBytesView`). `subview(start, end)` and `StrView::trim([chars])` (0-arg ASCII whitespace,
     or 1-arg positional / `chars=` / `chars~` UTF-8 codepoint trim matching `String::trim(chars)`) share the original `owner` with zero byte copy (strict `0 <= start <= end <= len` bounds checks). `StrView` provides `length`,
-    `is_empty`, `code_unit_at`/`v[i]`, `subview`, `trim`, `starts_with`, `ends_with`, `eq_str`, `index_of_byte`, `to_string`;
+    `is_empty`, `code_unit_at`/`v[i]`, `subview`, `trim`, `starts_with`, `ends_with`, `eq_str`, `index_of_byte`, `to_double`, `to_string`;
     `BytesView` provides `length`, `is_empty`, `bv[i]`, `read_i8`, `read_u8`, `read_i16_le`/`read_i16_be`, `read_u16_le`/`read_u16_be`, `read_i32_le`/`read_i32_be`, `read_u32_le`/`read_u32_be`, `read_i64_le`/`read_i64_be`, `read_u64_le`/`read_u64_be`, `read_f32_le`/`read_f32_be`, `read_f64_le`/`read_f64_be`, `blit_to(dst, src_off, dst_off, len)`, `subview`, `to_bytes`, `to_string` (all binary reads are overflow-safe bounds-checked;
     `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`, and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`, `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise), `b.take_imm()` (O(1) buffer steal + deterministic receiver reset to `len = 0` when uniquely owned and not heavily over-allocated;
     traps with read-only mmap error on `fs_mmap_ro` `Bytes` — use `to_imm()` for O(1) zero-copy mmap), or `sb.take_imm_bytes()` (O(1) buffer steal from `StringBuilder` via `pion_strbuf_take_bytes`);
@@ -1588,6 +1588,10 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_strbuf_push_byte(void *sb, int32_t b);`
 - `void  pion_strbuf_push_char(void *sb, int32_t cp);`
 - `void  pion_strbuf_push_int(void *sb, int64_t v);`
+- `void  pion_strbuf_push_double(void *sb, double v);` (`StringBuilder::write_double(self, d : Double) -> Unit`;
+  writes the shortest round-trip IEEE-754 decimal form directly into `sb` without allocating a `String`)
+- `double pion_str_slice_to_double(void *s, int64_t start, int64_t end, int32_t *ok_out);` (`StrView::to_double(self) -> Option[Double]`;
+  parses the slice directly using Eisel-Lemire with exact fallback without allocating a substring)
 - `void  pion_strbuf_push_buf(void *sb, void *other);` (`StringBuilder::write_builder(self, other : StringBuilder) -> Unit`;
   appends `other`'s bytes to `sb`, safely handling `sb == other` self-concatenation including reallocation)
 - `void  pion_strbuf_reset(void *sb);`
@@ -1860,7 +1864,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   `Double` values need an explicit `.to_float()` for `ptr_write_float`);
   `Ptr`, `Float` and `Double` arithmetic stay rejected in `#verify`.
 - Direct libm math builtins (inline QBE calls to `$cbrt`, `$tan`, `$asin`, `$acos`, `$atan`, `$atan2`, `$exp`, `$log`, `$round`, `$trunc`, 0 runtime bytes): `math_cbrt`, `math_tan`, `math_asin`, `math_acos`, `math_atan`, `math_atan2(y, x)`, `math_exp`, `math_log`, `math_round`, `math_trunc`.
-- `StringBuilder::write_byte(b : Byte) -> Unit` (calls `$pion_strbuf_push_byte`) and `StringBuilder::write_bytes(bs : Bytes) -> Unit` (inline loop over `bs.data`, 0 runtime bytes).
+- `StringBuilder::write_byte(b : Byte) -> Unit` (calls `$pion_strbuf_push_byte`), `StringBuilder::write_double(d : Double) -> Unit` (calls `$pion_strbuf_push_double`), and `StringBuilder::write_bytes(bs : Bytes) -> Unit` (inline loop over `bs.data`, 0 runtime bytes).
 - `void*   pion_ptr_alloc(int64_t bytes);` (`ptr_alloc(bytes : Int64) -> Ptr`, zeroed; FFI boundary, always uses libc `calloc` regardless of `PION_RT_*` overrides)
 - `void    pion_ptr_free(void *p);` (`ptr_free(p : Ptr) -> Unit`; FFI boundary, always uses libc `free` so host C `malloc`/`strdup` pointers can be freed safely)
 - Optional custom allocator overrides for `runtime/pion_rt.c` (`PION_RT_MALLOC`, `PION_RT_CALLOC`, `PION_RT_REALLOC`, `PION_RT_FREE`, with optional `-include <hdr>` or `-DPION_RT_ALLOC_HEADER="<hdr>"`, passed via whitespace-split `PION_RT_EXTRA_CFLAGS` — e.g. `PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=...'`, with globbing disabled and no shell quote-parsing for spaces — to `scripts/build-runtime.sh`): all four must be defined together (partial definition fails at compile time);

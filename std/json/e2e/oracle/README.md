@@ -36,19 +36,5 @@ boundaries, and 2,000 seeded random bit patterns (7,883 values, 7,785 of them
 normal). The fixture's `floats` mode fails unless every value round-trips
 through Pion's text and every serde text parses back to the same bits; it
 reports how many normal values Pion writes byte-for-byte as serde_json
-(`run_e2e.sh` requires at least 7,663 / 7,785, 98.43%) and prints a `differs`
-line for each of the others. They fall into three kinds, one value of each is
-pinned by `run_e2e.sh`:
-
-- 46 powers of two, where the asymmetric rounding interval makes `%.17g`
-  print 17 digits while ryu finds 16 (`7.1202363472230444e-307`);
-- 52 exponents that `%g` pads to two digits (`1.862645149230957e-09`, serde
-  `e-9`);
-- 24 values on the other side of a decimal / exponent switch point: `%g`
-  uses an exponent below 1e-4 and when the decimal exponent reaches the
-  precision it settled on (15-17 digits), ryu below 1e-5 and from 1e16
-  (`1.52587890625e-05`, serde `0.0000152587890625`; `1e+15`, serde
-  `1000000000000000.0`; `18014398509481984.0`, serde `1.8014398509481984e+16`).
-
-Subnormals are not compared: Pion keeps the 15-17 `%g` digits
-(`4.94065645841247e-324`, ryu `5e-324`), which round-trip.
+(`run_e2e.sh` requires 7,785 / 7,785, 100%, using shortest round-trip
+IEEE-754 formatting matching ryu on both normal and subnormal values).
