@@ -23505,3 +23505,130 @@ test "world_cache cycle safety and generic instantiation isolation" {
   assert_true(!tc_no_io_carries_world(cr.tc, TStruct("Box", [TStruct("CleanA", [])])), "Box[CleanA]")
   assert_true(tc_no_io_carries_world(cr.tc, TStruct("Box", [TStruct("CycB", [])])), "Box[CycB]")
 }
+
+///|
+test "for (...) in: single E_PARSE diagnostic, clean recovery, and C-style for regression" {
+  // 1. Two simple identifiers `for (a, b) in pairs`: exactly 1 E_PARSE, clear fixit,
+  //    no machine edit, zero cascade, and statements after the loop still parse.
+  let src_pair =
+    #|fn f(pairs : Array[(Int, Int)]) -> Int {
+    #|  for (a, b) in pairs {
+    #|    let s = a + b
+    #|    let _ = s
+    #|  }
+    #|  let after = 1 + 2
+    #|  after
+    #|}
+  let cr_pair = check_source_files("for_paren_pair", ["main.pion"], [src_pair])
+  let j_pair = check_result_to_json(cr_pair.diagnostics)
+  assert_true(cr_pair.diagnostics.length() == 1, "pair diag count: " + j_pair)
+  assert_eq(cr_pair.diagnostics[0].code, "E_PARSE")
+  assert_true(
+    str_contains(cr_pair.diagnostics[0].message, "parenthesized or tuple-destructuring"),
+    "pair msg: " + j_pair,
+  )
+  assert_true(
+    str_contains(
+      cr_pair.diagnostics[0].fixit,
+      "write `for a, b in iter { ... }` for index and element, or `for item in iter { let (a, b) = item; ... }` to destructure a tuple",
+    ),
+    "pair fixit: " + j_pair,
+  )
+  assert_true(cr_pair.diagnostics[0].edits.length() == 0, "pair no auto-fix edits: " + j_pair)
+  let pr_pair = parse_source("main.pion", src_pair)
+  assert_true(pr_pair.diagnostics.length() == 1, "pair parse diag count")
+  match pr_pair.file.decls[0] {
+    DFn(fd) =>
+      assert_true(fd.body.length() == 3, "statements after loop must parse: got " + fd.body.length().to_string())
+    _ => assert_true(false, "expected DFn")
+  }
+
+  // 2. 3+ elements and nested tuple patterns: exactly 1 E_PARSE each, destructuring fixit, no cascade.
+  let src_triple =
+    #|fn g(triples : Array[(Int, Int, Int)]) -> Int {
+    #|  for (a, b, c) in triples {
+    #|    let s = a + b + c
+    #|    let _ = s
+    #|  }
+    #|  42
+    #|}
+  let cr_triple = check_source_files("for_paren_triple", ["main.pion"], [src_triple])
+  let j_triple = check_result_to_json(cr_triple.diagnostics)
+  assert_true(cr_triple.diagnostics.length() == 1, "triple diag count: " + j_triple)
+  assert_eq(cr_triple.diagnostics[0].code, "E_PARSE")
+  assert_true(
+    str_contains(
+      cr_triple.diagnostics[0].fixit,
+      "write `for item in iter { let (...) = item; ... }` to destructure each element",
+    ),
+    "triple fixit: " + j_triple,
+  )
+  assert_true(cr_triple.diagnostics[0].edits.length() == 0, "triple no edits")
+
+  let src_nested =
+    #|fn h(nested : Array[((Int, Int), Int)]) -> Int {
+    #|  for ((a, b), c) in nested {
+    #|    let s = a + b + c
+    #|    let _ = s
+    #|  }
+    #|  7
+    #|}
+  let cr_nested = check_source_files("for_paren_nested", ["main.pion"], [src_nested])
+  let j_nested = check_result_to_json(cr_nested.diagnostics)
+  assert_true(cr_nested.diagnostics.length() == 1, "nested diag count: " + j_nested)
+  assert_eq(cr_nested.diagnostics[0].code, "E_PARSE")
+  assert_true(
+    str_contains(
+      cr_nested.diagnostics[0].fixit,
+      "write `for item in iter { let (...) = item; ... }` to destructure each element",
+    ),
+    "nested fixit: " + j_nested,
+  )
+  assert_true(cr_nested.diagnostics[0].edits.length() == 0, "nested no edits")
+
+  // 3. Parenthesized range loop `for (i) in 0..10`: exactly 1 E_PARSE, no cascade.
+  let src_range =
+    #|fn r() -> Int {
+    #|  let mut acc = 0
+    #|  for (i) in 0..10 {
+    #|    acc = acc + 1
+    #|  }
+    #|  acc
+    #|}
+  let cr_range = check_source_files("for_paren_range", ["main.pion"], [src_range])
+  let j_range = check_result_to_json(cr_range.diagnostics)
+  assert_true(cr_range.diagnostics.length() == 1, "range diag count: " + j_range)
+  assert_eq(cr_range.diagnostics[0].code, "E_PARSE")
+  assert_true(cr_range.diagnostics[0].edits.length() == 0, "range no edits")
+
+  // 4. Regression: valid for-in, indexed for-in, and C-style for (including parenthesized init) are unaffected.
+  let src_ok =
+    #|fn step() -> Unit { () }
+    #|fn ok(arr : Array[Int]) -> Int {
+    #|  let mut sum = 0
+    #|  for i, x in arr {
+    #|    sum = sum + i + x
+    #|  }
+    #|  for x in arr {
+    #|    sum = sum + x
+    #|  }
+    #|  for i = 0; i < 3; i = i + 1 {
+    #|    sum = sum + i
+    #|  }
+    #|  let mut x = 0
+    #|  for (step()); x < 3; x = x + 1 {
+    #|    sum = sum + x
+    #|  }
+    #|  sum
+    #|}
+  let cr_ok = check_source_files("for_paren_ok", ["main.pion"], [src_ok])
+  assert_true(cr_ok.diagnostics.length() == 0, "regression diags: " + check_result_to_json(cr_ok.diagnostics))
+  let pr_paren_assign = parse_source(
+    "main.pion",
+    "fn p() -> Unit { let mut x = 0; for (x) = 0; x < 3; x = x + 1 { let _ = x } }\n",
+  )
+  assert_true(
+    pr_paren_assign.diagnostics.length() == 0,
+    "parenthesized C-style for init parse diags: " + check_result_to_json(pr_paren_assign.diagnostics),
+  )
+}
