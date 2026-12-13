@@ -1,16 +1,15 @@
-///| std/dial: connect to a TCP endpoint or a POSIX Unix-domain socket
-///| with a deadline. TCP connect (Go `net.DialTimeout`): resolves `host` (DNS name, IPv4 or
-///| IPv6 literal) and connects Happy Eyeballs style (RFC 8305: families
-///| interleaved, IPv6 first, a new attempt every 250 ms or on a failure, at
-///| most 8 in flight) with non-blocking `connect` under one shared deadline
-///| (POSIX `poll`, Windows `select`). The
-///| socket it returns is blocking, close-on-exec / non-inheritable and has
-///| `TCP_NODELAY` (plus `SO_NOSIGPIPE` on Apple), so it works with the runtime
+///| std/dial: TCP and POSIX Unix-domain stream socket primitives:
+///| `tcp_connect_timeout` (Happy Eyeballs RFC 8305 with a shared deadline),
+///| `unix_connect_timeout`, `unix_listen`, `unix_accept` and `unix_socketpair`.
+///| TCP connect resolves `host` (DNS name, IPv4 or IPv6 literal) and connects
+///| Happy Eyeballs style (families interleaved, IPv6 first, a new attempt every
+///| 250 ms or on a failure, at most 8 in flight) with non-blocking `connect`
+///| under one shared deadline (POSIX `poll`, Windows `select`). Returned
+///| sockets are blocking, close-on-exec / non-inheritable (with `TCP_NODELAY`
+///| for TCP, plus `SO_NOSIGPIPE` on Apple), so they work with the runtime
 ///| `tcp_read` / `tcp_write` / `tcp_close`, `tcp_set_nonblock` + `Poller`, and
 ///| `std/tls` `tls_wrap_fd`. It is its own package so `std/net` stays pure Pion
-///| (no C compiler needed). The deadline runs from the call: name resolution
-///| (`getaddrinfo`) cannot be interrupted and may run past it, but the time
-///| it takes counts against it. Failures are `ioerr::IoError`s.
+///| (no C compiler needed). Failures are `ioerr::IoError`s.
 
 import "ioerr"
 
@@ -27,6 +26,12 @@ extern "C" fn c_dial_tcp_connect(
 
 extern "C" fn c_dial_unix_connect(path : Ptr, path_len : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_connect"
 
+extern "C" fn c_dial_unix_listen(path : Ptr, path_len : Int, backlog : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_listen"
+
+extern "C" fn c_dial_unix_accept(listen_fd : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_accept"
+
+extern "C" fn c_dial_unix_socketpair(out_fds : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_socketpair"
+
 /// Connects to a POSIX Unix-domain stream socket at a filesystem path.
 /// A nonpositive timeout leaves the wait to the OS. The blocking socket
 /// works with `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
@@ -38,6 +43,59 @@ pub fn unix_connect_timeout(w : World, path : String, timeout_ms : Int) -> Resul
   let rec = ioerr::record_new()
   let fd = c_dial_unix_connect(path.as_cstr(), path.length(), timeout_ms, rec, ioerr::RECORD_CAP)
   connect_result(fd, rec)
+}
+
+/// Binds and listens on a POSIX Unix-domain stream socket at a filesystem path.
+/// Never unlinks an existing path (`AlreadyExists` if the path already exists).
+/// `backlog <= 0` defaults to `128`. The returned blocking, close-on-exec
+/// listening descriptor works with `unix_accept`, `tcp_close`, and
+/// `tcp_set_nonblock` + `Poller`. Windows: `Unsupported`.
+pub fn unix_listen(w : World, path : String, backlog : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if path.length() == 0 || path.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "listen: empty path or path with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let fd = c_dial_unix_listen(path.as_cstr(), path.length(), backlog, rec, ioerr::RECORD_CAP)
+  connect_result(fd, rec)
+}
+
+/// Accepts one connection on a listening Unix-domain socket.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds (`TimedOut` on expiry,
+/// retrying `EINTR`, `ECONNABORTED`, and `EAGAIN`/`EWOULDBLOCK` until the
+/// deadline); `timeout_ms <= 0` blocks on a blocking `listen_fd` or returns
+/// `WouldBlock` when a nonblocking `listen_fd` has no pending connection (for
+/// `Poller` drain loops). For strict deadline enforcement under concurrent
+/// acceptors or peer aborts, set `listen_fd` nonblocking via `tcp_set_nonblock`
+/// first. The returned blocking, close-on-exec descriptor works with
+/// `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_accept(w : World, listen_fd : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if listen_fd < 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "accept: invalid listen_fd"))
+  }
+  let rec = ioerr::record_new()
+  let fd = c_dial_unix_accept(listen_fd, timeout_ms, rec, ioerr::RECORD_CAP)
+  connect_result(fd, rec)
+}
+
+/// Creates a connected pair of blocking, close-on-exec POSIX Unix-domain
+/// stream sockets (`AF_UNIX`, `SOCK_STREAM`). Both descriptors work with
+/// `tcp_read`, `tcp_write` and `tcp_close`. Windows: `Unsupported`.
+pub fn unix_socketpair(w : World) -> Result[(Int, Int), ioerr::IoError] {
+  let _ = w
+  let out = ptr_alloc(8L)
+  let rec = ioerr::record_new()
+  let rc = c_dial_unix_socketpair(out, rec, ioerr::RECORD_CAP)
+  if rc == 0 {
+    let fd0 = ptr_read_i32(out, 0L)
+    let fd1 = ptr_read_i32(out, 4L)
+    ptr_free(out)
+    ioerr::record_free(rec)
+    return Ok((fd0, fd1))
+  }
+  ptr_free(out)
+  Err(ioerr::record_take(rec))
 }
 
 /// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no

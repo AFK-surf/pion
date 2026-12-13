@@ -32,6 +32,12 @@ int32_t pion_dial_test_unix_remove(char *path) {
     return -1;
 }
 
+int32_t pion_dial_test_unix_mkpath(char *path, int32_t cap) {
+    (void)path;
+    (void)cap;
+    return -1;
+}
+
 static void wsa_init(void) {
     static int done = 0;
     if (!done) {

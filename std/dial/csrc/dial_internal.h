@@ -7,9 +7,14 @@
 #include <stdint.h>
 
 /* Filesystem-path Unix stream socket, or a structured error (Unsupported
- * on Windows). The caller owns the connected descriptor. */
+ * on Windows). The caller owns the descriptor(s). */
 int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeout_ms,
                                char *err_buf, int32_t err_cap);
+int32_t pion_dial_unix_listen(const char *path, int32_t path_len, int32_t backlog,
+                              char *err_buf, int32_t err_cap);
+int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
+                              char *err_buf, int32_t err_cap);
+int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_cap);
 
 /* RFC 8305 §5 Connection Attempt Delay: the next address is tried this long
  * after the previous attempt started, or at once when an attempt fails. */

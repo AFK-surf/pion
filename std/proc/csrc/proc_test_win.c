@@ -143,3 +143,7 @@ int32_t pion_proc_test_reap_behind(int32_t pid) {
     return 0;
 }
 
+int32_t pion_proc_test_is_apple(void) {
+    return 0;
+}
+

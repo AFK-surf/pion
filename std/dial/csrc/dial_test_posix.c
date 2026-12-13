@@ -62,6 +62,16 @@ int32_t pion_dial_test_unix_remove(char *path) {
     return rmdir(path) == 0 ? rc : -1;
 }
 
+int32_t pion_dial_test_unix_mkpath(char *path, int32_t cap) {
+    char dir[] = "/tmp/pion-dial-XXXXXX";
+    const char suffix[] = "/sock";
+    size_t need = (sizeof(dir) - 1) + (sizeof(suffix) - 1) + 1;
+    if (!path || cap < (int32_t)need || !mkdtemp(dir)) return -1;
+    memcpy(path, dir, sizeof(dir) - 1);
+    memcpy(path + (sizeof(dir) - 1), suffix, sizeof(suffix));
+    return (int32_t)(need - 1);
+}
+
 /* A listening socket on the loopback address of `v6` (::1) or 127.0.0.1,
  * port chosen by the OS into *port; -1 when that family is unavailable. */
 int32_t pion_dial_test_listen(int32_t v6, int32_t *port) {
