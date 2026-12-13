@@ -50,7 +50,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_bytes find_str"
+SYMS="find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -145,6 +145,9 @@ pub extern "C" fn run_find(mode : Int) -> Int {
   let end = if mode == 1 { 41 } else { 40 }
   let s = b.to_string()
   simd_find_byte_bytes(b, 0, end, 122) * 1000000 + simd_find_any2_str(s, 1, 40, 122, 99) * 10000 +
+    simd_find_any3_bytes(b, 3, 40, 122, 99, 120) * 100 +
+    simd_find_any4_str(s, 4, 40, 122, 120, 121, 98) +
+    simd_find_ascii_special2_bytes(b, 0, 40, 122, 120) +
     simd_find_bytes(b, 0, 40, nd) * 100 + simd_find_str(s, 0, 40, "bc")
 }
 EOF
@@ -261,10 +264,10 @@ function inspectWasm(buf) {
 
 const p0 = inspectWasm(fs.readFileSync(plain));
 if (p0.v128Locals !== 0 || p0.fdOps.length !== 0) throw new Error('plain module has SIMD: ' + JSON.stringify(p0));
-// i8x16.splat / eq / bitmask, v128.and (prefilter) / or (any2), v128.load
-const want = { 0x0f: 'i8x16.splat', 0x23: 'i8x16.eq', 0x64: 'i8x16.bitmask', 0x4e: 'v128.and', 0x50: 'v128.or', 0x00: 'v128.load' };
-// b = (abc)* with b[33] = 'z': byte z at 33, any2(z, c) from 1 -> 2, "cz" at 32, "bc" at 1
-const expect = 33 * 1000000 + 2 * 10000 + 32 * 100 + 1;
+// i8x16.splat / eq / lt_s / bitmask, v128.and (prefilter) / or (any2..4, as2), v128.load
+const want = { 0x0f: 'i8x16.splat', 0x23: 'i8x16.eq', 0x25: 'i8x16.lt_s', 0x64: 'i8x16.bitmask', 0x4e: 'v128.and', 0x50: 'v128.or', 0x00: 'v128.load' };
+// b = (abc)* with b[33] = 'z': byte z at 33, any2(z, c) from 1 -> 2, any3(z, c, x) from 3 -> 5, any4(z, x, y, b) from 4 -> 4, as2(z, x) from 0 -> 33, "cz" at 32, "bc" at 1
+const expect = 33 * 1000000 + 2 * 10000 + 5 * 100 + 4 + 33 + 32 * 100 + 1;
 for (const p of mods) {
   if (!fs.existsSync(p)) continue;
   const bytes = fs.readFileSync(p);

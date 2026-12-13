@@ -461,6 +461,12 @@ int32_t  pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t 
 int32_t  pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);
 int32_t  pion_simd_find_any2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);
 int32_t  pion_simd_find_any2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
+int32_t  pion_simd_find_any3_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2);
+int32_t  pion_simd_find_any3_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2);
+int32_t  pion_simd_find_any4_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2, int32_t b3);
+int32_t  pion_simd_find_any4_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2, int32_t b3);
+int32_t  pion_simd_find_ascii_special2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);
+int32_t  pion_simd_find_ascii_special2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
 int32_t  pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
 int32_t  pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
 
