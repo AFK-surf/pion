@@ -375,7 +375,7 @@ fn serve_proxy(w : World, lfd : Int, hits : AtomicInt) -> Unit {
 
 /// Accepts connections and never answers (TLS handshake timeouts) until a
 /// connection sends `QUIT`.
-fn serve_silent(w : World, lfd : Int) -> Unit {
+fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
   while true {
     let fd = tcp_accept(w, lfd)
     if fd < 0 {
@@ -397,6 +397,7 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
       }
     }
     tcp_close(w, fd)
+    let _ = closed.fetch_add(1)
     if quit {
       return
     }
@@ -405,7 +406,7 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
 
 /// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
 /// hangs up, until a connection sends `QUIT`.
-fn serve_garbage(w : World, lfd : Int) -> Unit {
+fn serve_garbage(w : World, lfd : Int, closed : AtomicInt) -> Unit {
   while true {
     let fd = tcp_accept(w, lfd)
     if fd < 0 {
@@ -414,10 +415,12 @@ fn serve_garbage(w : World, lfd : Int) -> Unit {
     let b = tcp_read(w, fd, 65536)
     if b.contains("QUIT") {
       tcp_close(w, fd)
+      let _ = closed.fetch_add(1)
       return
     }
     let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
     tcp_close(w, fd)
+    let _ = closed.fetch_add(1)
   }
 }
 
@@ -774,7 +777,25 @@ fn redirects(w : World, base : String, base2 : String) -> Unit {
   let _ = fails(get(w, base + "/bad/location"), fetch::ErrorKind::Protocol, "unsupported Location scheme")
 }
 
-fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> Unit {
+fn wait_closed(w : World, closed : AtomicInt, want : Int, what : String) -> Unit {
+  let deadline = clock_monotonic_us() + 5000000L
+  while closed.load() < want && clock_monotonic_us() < deadline {
+    sleep_ms(w, 1)
+  }
+  check(
+    closed.load() >= want,
+    what + ": server closed " + closed.load().to_string() + " of " + want.to_string(),
+  )
+}
+
+fn timeouts(
+  w : World,
+  base : String,
+  silent_port : Int,
+  garbage_port : Int,
+  silent_closed : AtomicInt,
+  garbage_closed : AtomicInt,
+) -> Unit {
   let r = direct("GET", base + "/stall")
   r.read_timeout_ms = 200
   let t0 = clock_monotonic_us()
@@ -836,6 +857,7 @@ fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> 
     tt.timeout_ms = 300
     let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
   }
+  let silent_before = silent_closed.load()
   let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
   c.connect_timeout_ms = 300
   let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
@@ -864,13 +886,16 @@ fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> 
   let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
   // A plain HTTP server answering the ClientHello with garbage: Tls, and the
   // socket is closed every time (no descriptor leak, POSIX).
+  wait_closed(w, silent_closed, silent_before + 2, "silent server before fd baseline")
   let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
+  let garbage_before = garbage_closed.load()
   let fds0 = open_fds(w)
   let mut k = 0
   while k < 20 {
     let _ = fails_cause(fetch::send(w, direct("GET", plain)), fetch::ErrorKind::Tls, None, "HTTPS to a plain HTTP server")
     k = k + 1
   }
+  wait_closed(w, garbage_closed, garbage_before + 20, "garbage server after failed handshakes")
   let fds1 = open_fds(w)
   if fds0 >= 0 {
     // Other connections may close meanwhile; 20 leaked sockets cannot hide.
@@ -1547,6 +1572,8 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let pp = tcp_local_port(w, lp)
   let ps = tcp_local_port(w, ls)
   let hits = AtomicInt::new(0)
+  let silent_closed = AtomicInt::new(0)
+  let garbage_closed = AtomicInt::new(0)
   let tls_ready : Channel[Int] = Channel::new(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
@@ -1559,10 +1586,10 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       serve_proxy(w, lp, hits)
     })
     spawn(s, fn() -> Unit {
-      serve_silent(w, ls)
+      serve_silent(w, ls, silent_closed)
     })
     spawn(s, fn() -> Unit {
-      serve_garbage(w, lg)
+      serve_garbage(w, lg, garbage_closed)
     })
     spawn(s, fn() -> Unit {
       serve_tls(w, cert, key, tls_ready, piece)
@@ -1575,7 +1602,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     let base2 = "http://127.0.0.1:" + p2.to_string()
     bodies_and_headers(w, base)
     redirects(w, base, base2)
-    timeouts(w, base, ps, pg)
+    timeouts(w, base, ps, pg, silent_closed, garbage_closed)
     proxies(w, base, pp, tls_port, hits)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
