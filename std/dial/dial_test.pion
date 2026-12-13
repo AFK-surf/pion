@@ -76,12 +76,155 @@ extern "C" fn c_test_unix_listen(path : Ptr, cap : Int) -> Int = "pion_dial_test
 
 extern "C" fn c_test_unix_remove(path : Ptr) -> Int = "pion_dial_test_unix_remove"
 
+extern "C" fn c_test_unix_mkpath(path : Ptr, cap : Int) -> Int = "pion_dial_test_unix_mkpath"
+
 test "unix_connect_timeout validates paths and reports platform support" (w : World) {
   let k = ioerr::ErrorKind::InvalidInput
   let _ = kind_is(unix_connect_timeout(w, "", 0), k, "empty path")
   let _ = kind_is(unix_connect_timeout(w, "a\u{0}b", 0), k, "path with NUL")
+  let _ = kind_is(unix_listen(w, "", 0), k, "listen empty path")
+  let _ = kind_is(unix_listen(w, "a\u{0}b", 0), k, "listen path with NUL")
+  let _ = kind_is(unix_accept(w, -1, 0), k, "accept negative fd")
   if c_dial_is_windows() != 0 {
-    let _ = kind_is(unix_connect_timeout(w, "socket", 1000), ioerr::ErrorKind::Unsupported, "Windows")
+    let _ = kind_is(unix_connect_timeout(w, "socket", 1000), ioerr::ErrorKind::Unsupported, "Windows connect")
+    let _ = kind_is(unix_listen(w, "socket", 0), ioerr::ErrorKind::Unsupported, "Windows listen")
+    let _ = kind_is(unix_accept(w, 0, 100), ioerr::ErrorKind::Unsupported, "Windows accept")
+    match unix_socketpair(w) {
+      Ok(_) => panic("Windows unix_socketpair must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::Unsupported), "Windows socketpair: " + ioerr::kind_name(e.kind))
+    }
+  }
+}
+
+test "unix_listen and unix_accept handle bidirectional I/O, timeout, and existing paths" (w : World) {
+  if c_dial_is_windows() != 0 {
+    return
+  }
+  let before = c_test_open_fds()
+  let cap = c_test_unix_path_cap()
+  let buf = ptr_alloc(cap.to_int64())
+  let n = c_test_unix_mkpath(buf, cap)
+  debug_assert(n > 0, "mkpath")
+  let path = bytes_from_ptr(buf, n).to_string()
+  // Overlong path (>= sizeof(sun_path)) is rejected as InvalidInput.
+  let mut long_path = path
+  while long_path.length() < cap {
+    long_path = long_path + "x"
+  }
+  let _ = kind_is(unix_listen(w, long_path, 0), ioerr::ErrorKind::InvalidInput, "listen overlong path")
+  // Regular file at path: unix_listen must fail with AlreadyExists and never unlink it.
+  debug_assert(fs_write_bytes(w, path, "keep".to_bytes()) is Ok(_), "create existing file")
+  let _ = kind_is(unix_listen(w, path, 0), ioerr::ErrorKind::AlreadyExists, "listen on existing file")
+  match fs_read_bytes(w, path) {
+    Ok(b) => debug_assert(b.to_string() == "keep", "existing file preserved")
+    Err(e) => panic("existing file removed: " + e)
+  }
+  let removed_reg = c_test_unix_remove(buf)
+  debug_assert(removed_reg == 0, "remove regular file and dir")
+
+  // Fresh path for listen + accept + connect.
+  let n2 = c_test_unix_mkpath(buf, cap)
+  debug_assert(n2 > 0, "mkpath 2")
+  let spath = bytes_from_ptr(buf, n2).to_string()
+  let listener = match unix_listen(w, spath, 0) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_listen: " + e.message)
+  }
+  debug_assert(c_test_fd_state(listener) == 5, "listener blocking and close-on-exec")
+  // Second listen on the same path fails with AlreadyExists without unlinking the active socket.
+  let _ = kind_is(unix_listen(w, spath, 16), ioerr::ErrorKind::AlreadyExists, "listen on active socket")
+  // Timeout on idle listener returns TimedOut.
+  let t0 = clock_monotonic_us()
+  let _ = kind_is(unix_accept(w, listener, 40), ioerr::ErrorKind::TimedOut, "accept timeout")
+  debug_assert(elapsed_ms(t0) >= 35L, "accept timeout did not fire early")
+  // Connect + accept + bidirectional I/O.
+  let client = match unix_connect_timeout(w, spath, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_connect_timeout: " + e.message)
+  }
+  let peer = match unix_accept(w, listener, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_accept: " + e.message)
+  }
+  debug_assert(c_test_fd_state(peer) == 5, "accepted fd blocking and close-on-exec")
+  let s1 = tcp_write(w, client, "hello")
+  let r1 = tcp_read(w, peer, 5)
+  let s2 = tcp_write(w, peer, "world")
+  let r2 = tcp_read(w, client, 5)
+  debug_assert(s1 == 5 && r1 == "hello" && s2 == 5 && r2 == "world", "listen/accept bidirectional I/O")
+  tcp_close(w, peer)
+  tcp_close(w, client)
+
+  // Blocking accept (timeout_ms <= 0) path.
+  let client_blk = match unix_connect_timeout(w, spath, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_connect_timeout blocking accept: " + e.message)
+  }
+  let peer_blk = match unix_accept(w, listener, 0) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_accept(0): " + e.message)
+  }
+  debug_assert(c_test_fd_state(peer_blk) == 5, "blocking accept fd is blocking and close-on-exec")
+  debug_assert(tcp_write(w, client_blk, "ok") == 2 && tcp_read(w, peer_blk, 2) == "ok", "blocking accept I/O")
+  tcp_close(w, peer_blk)
+  tcp_close(w, client_blk)
+
+  // Non-blocking listener: idle timeout_ms <= 0 -> WouldBlock; idle timeout_ms > 0 -> TimedOut;
+  // accepted peer is still blocking + close-on-exec and immune to SIGPIPE.
+  debug_assert(tcp_set_nonblock(w, listener, true), "set listener nonblocking")
+  let _ = kind_is(unix_accept(w, listener, 0), ioerr::ErrorKind::WouldBlock, "nonblocking idle accept(0)")
+  let t1 = clock_monotonic_us()
+  let _ = kind_is(unix_accept(w, listener, 40), ioerr::ErrorKind::TimedOut, "nonblocking idle accept(40)")
+  debug_assert(elapsed_ms(t1) >= 35L, "nonblocking accept timeout did not fire early")
+  let client_nb = match unix_connect_timeout(w, spath, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_connect_timeout nonblocking listener: " + e.message)
+  }
+  let peer_nb = match unix_accept(w, listener, 5000) {
+    Ok(fd) => fd
+    Err(e) => panic("unix_accept on nonblocking listener: " + e.message)
+  }
+  debug_assert(c_test_fd_state(peer_nb) == 5, "accepted peer from nonblocking listener is blocking and close-on-exec")
+  tcp_close(w, client_nb)
+  let broken_peer = tcp_write(w, peer_nb, "x")
+  debug_assert(broken_peer == -1, "write to accepted peer after client close fails without SIGPIPE")
+  tcp_close(w, peer_nb)
+
+  // Closed listener fd >= 0 returns an error (no crash, no leak).
+  tcp_close(w, listener)
+  debug_assert(unix_accept(w, listener, 0) is Err(_), "accept(0) on closed listener fails")
+  debug_assert(unix_accept(w, listener, 40) is Err(_), "accept(40) on closed listener fails")
+
+  let removed2 = c_test_unix_remove(buf)
+  ptr_free(buf)
+  debug_assert(removed2 == 0, "remove socket and dir")
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no descriptor leaked by unix_listen/unix_accept")
+  }
+}
+
+test "unix_socketpair returns a blocking close-on-exec connected pair" (w : World) {
+  if c_dial_is_windows() != 0 {
+    return
+  }
+  let before = c_test_open_fds()
+  let (fd0, fd1) = match unix_socketpair(w) {
+    Ok(pair) => pair
+    Err(e) => panic("unix_socketpair: " + e.message)
+  }
+  debug_assert(c_test_fd_state(fd0) == 5, "fd0 blocking and close-on-exec")
+  debug_assert(c_test_fd_state(fd1) == 5, "fd1 blocking and close-on-exec")
+  let w0 = tcp_write(w, fd0, "ping")
+  let r1 = tcp_read(w, fd1, 4)
+  let w1 = tcp_write(w, fd1, "pong")
+  let r0 = tcp_read(w, fd0, 4)
+  debug_assert(w0 == 4 && r1 == "ping" && w1 == 4 && r0 == "pong", "socketpair bidirectional I/O")
+  tcp_close(w, fd1)
+  let broken = tcp_write(w, fd0, "x")
+  debug_assert(broken == -1, "write after peer close fails without SIGPIPE")
+  tcp_close(w, fd0)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no descriptor leaked by unix_socketpair")
   }
 }
 

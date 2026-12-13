@@ -3553,6 +3553,14 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   An expired deadline is `TimedOut`, a missing path `NotFound`, a refused connection `ConnectionRefused` and an immediate `EAGAIN` (e.g. a full Linux listen queue) `WouldBlock`.
   The returned descriptor is blocking and close-on-exec, with `SO_NOSIGPIPE` on Apple and no TCP options.
   Use `tcp_read`, `tcp_write` and `tcp_close` or switch to nonblocking mode with `tcp_set_nonblock` for `std/net`'s `Poller`.
+  `unix_listen(w, path : String, backlog : Int) -> Result[Int, ioerr::IoError]` binds and listens on a POSIX `AF_UNIX` stream socket (`backlog <= 0` defaults to `128`).
+  It validates `path` identically to `unix_connect_timeout` (`InvalidInput`), never unlinks an existing path (mapping `EADDRINUSE` to `AlreadyExists`), returns a blocking close-on-exec descriptor (with `SO_NOSIGPIPE` on Apple) compatible with `unix_accept`, `tcp_close` and `tcp_set_nonblock` + `Poller`, and returns `Unsupported` on Windows.
+  `unix_accept(w, listen_fd : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError]` accepts one connection on `listen_fd` (`InvalidInput` for `listen_fd < 0`).
+  `timeout_ms > 0` waits via `poll` under a monotonic deadline (`TimedOut` on expiry, retrying `EINTR`, `ECONNABORTED`, and `EAGAIN`/`EWOULDBLOCK` until the deadline).
+  `timeout_ms <= 0` blocks on a blocking `listen_fd` (retrying `EINTR` and `ECONNABORTED`), or returns `WouldBlock` when a nonblocking `listen_fd` has no pending connection (suitable for `Poller` drain loops).
+  In multi-acceptor or peer-abort scenarios where `unix_accept` must strictly respect `timeout_ms`, set `listen_fd` nonblocking with `tcp_set_nonblock(w, listen_fd, true)` first.
+  The accepted descriptor is blocking and close-on-exec (`accept4(..., SOCK_CLOEXEC)` on Linux, `FD_CLOEXEC` and `SO_NOSIGPIPE` on Apple), compatible with `tcp_read`, `tcp_write` and `tcp_close`, and returns `Unsupported` on Windows.
+  `unix_socketpair(w) -> Result[(Int, Int), ioerr::IoError]` creates a connected pair of blocking close-on-exec `AF_UNIX` stream sockets (with `SO_NOSIGPIPE` on Apple), returning `Unsupported` on Windows.
   Not available on Wasm32 (the C glue is native-only).
 - **`std/proc`**: subprocesses — the unified `start` / `output` entry points, streaming `Child` management, waiting with timeouts and together with signals, PID operations — and a cross-platform pseudo-terminal (`PtyChild`) with `libpionrt.a` `+0 B` (platform C glue in `std/proc/csrc/proc_posix.c` for macOS/Linux/iOS/Android and `std/proc/csrc/proc_win.c` for Windows — kernel32 + CRT only — via `[link.<os>] c_sources`;
   it depends on `std/ioerr` for its error type and on `std/os` for signals, which costs a program that uses neither `child_wait_event` nor `os` `+96 B`, measured on macOS ARM64 `--release`). Every fallible function fails with `ioerr::IoError` (§7 `std/ioerr`): the original `child_*` / `pty_*` / `exec_inherit` functions moved from `Result[_, String]` in one step, without wrappers, so code that uses an error as a `String` (`"spawn: " + e`) no longer compiles and reads `e.message`, while `?` into a `Result[_, String]` function keeps working through `ioerr`'s `#into`. Provides `SpawnOptions` (`cwd`, `env_set`, `env_unset`, `clear_env`, `new_process_group`, `kill_group_on_reap`, `keep_tree_on_close`, `stdin`, `stdout`, `stderr`;
@@ -3786,6 +3794,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `SIGTERM` / `SIGKILL` both `TerminateProcess` with exit code `128 + sig`, every other signal `Unsupported`;
     `pid <= 0` and an invalid signal are always `InvalidInput`, never a process-group or broadcast signal;
     a missing process is `NotFound` — `ESRCH` / `OpenProcess`'s `ERROR_INVALID_PARAMETER` — and someone else's `PermissionDenied`, with the OS text);
+    `pgid_signal(w, pgid, sig) -> Result[Unit, IoError]` (POSIX `kill(-pgid, sig)`, signal `0` checks existence and permission;
+    `pgid <= 0`, `pgid == 1` (preventing broadcast `kill(-1, ...)`), and `sig < 0 || sig > 64` are always `InvalidInput`;
+    on Apple `EPERM` against an all-zombie process group maps to `NotFound` (`ESRCH`);
+    Windows returns `Unsupported` after validating `pgid` and `sig`);
     `pid_alive(w, pid) -> Bool` (POSIX `kill(pid, 0)` with `EPERM` counting as alive, and a zombie — exited, not yet reaped — counting as dead: our own child through `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)`, which leaves its status to `child_wait`, anyone else's through Linux `/proc/<pid>/stat` state `Z` / `X` or macOS `sysctl(KERN_PROC_PID)` `SZOMB`, so it agrees with `pid_wait_exit` when a subreaper has not reaped the process yet;
     Windows `OpenProcess(SYNCHRONIZE)` + a 0 ms wait, access denied counting as alive;
     `false` for `pid <= 0`);

@@ -120,3 +120,11 @@ int32_t pion_proc_test_reap_behind(int32_t pid) {
     return r == (pid_t)pid ? 1 : 0;
 }
 
+int32_t pion_proc_test_is_apple(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    return 0;
+#endif
+}
+

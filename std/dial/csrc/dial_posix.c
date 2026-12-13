@@ -1,8 +1,8 @@
 /* std/dial POSIX (macOS, iOS, Linux, Android) glue: connect with a deadline
- * to one AF_UNIX path or to the TCP addresses from `getaddrinfo`, Happy
- * Eyeballs style (RFC 8305): IPv6 and IPv4 interleaved, the next attempt
- * started 250 ms after the previous or as soon as one fails, the first to
- * connect wins; single-threaded over `poll`.
+ * to one AF_UNIX path or to the TCP addresses from `getaddrinfo` (Happy
+ * Eyeballs, RFC 8305: IPv6 and IPv4 interleaved, 250 ms fallback, single-
+ * threaded over `poll`), plus POSIX AF_UNIX stream `unix_listen`,
+ * `unix_accept` and `unix_socketpair`.
  * Linked only into programs that import `dial` (`[link.<os>] c_sources`). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -337,6 +337,197 @@ int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeo
     int e = (int)r.err;
     set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e, "connect to %s failed: %s", sa.sun_path, strerror(e));
     return -1;
+}
+
+int32_t pion_dial_unix_listen(const char *path, int32_t path_len, int32_t backlog,
+                              char *err_buf, int32_t err_cap) {
+    struct sockaddr_un sa = {0};
+    if (!path || path_len <= 0 || (size_t)path_len >= sizeof(sa.sun_path) ||
+        memchr(path, 0, (size_t)path_len)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0,
+                 "listen: empty, NUL-containing or too long Unix socket path");
+        return -1;
+    }
+    sa.sun_family = AF_UNIX;
+#ifdef __APPLE__
+    sa.sun_len = sizeof(sa);
+#endif
+    memcpy(sa.sun_path, path, (size_t)path_len);
+    int fd = net_socket(AF_UNIX);
+    if (fd < 0) {
+        int e = errno;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "listen on %s failed: %s", sa.sun_path, strerror(e));
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        int e = errno;
+        close(fd);
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "listen on %s failed: %s", sa.sun_path, strerror(e));
+        return -1;
+    }
+#endif
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        int e = errno;
+        close(fd);
+        int32_t kind = (e == EADDRINUSE) ? PION_IOERR_ALREADY_EXISTS : pion_ioerr_kind_from_errno(e);
+        set_errk(err_buf, err_cap, kind, e, "listen on %s failed: %s", sa.sun_path, strerror(e));
+        return -1;
+    }
+    int bl = backlog > 0 ? (int)backlog : 128;
+    if (listen(fd, bl) != 0) {
+        int e = errno;
+        close(fd);
+        (void)unlink(sa.sun_path);
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "listen on %s failed: %s", sa.sun_path, strerror(e));
+        return -1;
+    }
+    return (int32_t)fd;
+}
+
+int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
+                              char *err_buf, int32_t err_cap) {
+    if (listen_fd < 0) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "accept: invalid listen_fd");
+        return -1;
+    }
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    for (;;) {
+        if (deadline) {
+            int64_t now = net_now_us();
+            if (now >= deadline) {
+                set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT,
+                         "accept timed out after %d ms", (int)timeout_ms);
+                return -2;
+            }
+            struct pollfd pfd;
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, wait_ms_ceil(deadline - now));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "accept failed: %s", strerror(e));
+                return -1;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & POLLNVAL) {
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(EBADF), EBADF,
+                         "accept failed: %s", strerror(EBADF));
+                return -1;
+            }
+        }
+        int fd = -1;
+        int set_cloexec = 0;
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0 && errno == ENOSYS) {
+            fd = accept(listen_fd, NULL, NULL);
+            set_cloexec = 1;
+        }
+#else
+        fd = accept(listen_fd, NULL, NULL);
+        set_cloexec = 1;
+#endif
+        if (fd >= 0) {
+            if (set_cloexec) {
+                int fdfl = fcntl(fd, F_GETFD, 0);
+                if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+                    int e = errno;
+                    close(fd);
+                    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                             "accept failed: %s", strerror(e));
+                    return -1;
+                }
+            }
+            if (net_set_nonblock(fd, 0) != 0) {
+                int e = errno;
+                close(fd);
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "accept failed: %s", strerror(e));
+                return -1;
+            }
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+                int e = errno;
+                close(fd);
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "accept failed: %s", strerror(e));
+                return -1;
+            }
+#endif
+            return (int32_t)fd;
+        }
+        int e = errno;
+        if (e == EINTR) continue;
+        if (e == ECONNABORTED) continue;
+        if (deadline != 0 && (e == EAGAIN || e == EWOULDBLOCK)) continue;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "accept failed: %s", strerror(e));
+        return -1;
+    }
+}
+
+int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_cap) {
+    if (!out_fds) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "socketpair: null output pointer");
+        return -1;
+    }
+    int fds[2] = {-1, -1};
+    int rc = -1;
+    int set_cloexec = 0;
+#if defined(SOCK_CLOEXEC)
+    rc = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
+    if (rc != 0 && errno == EINVAL) {
+        rc = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+        set_cloexec = 1;
+    }
+#else
+    rc = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    set_cloexec = 1;
+#endif
+    if (rc != 0) {
+        int e = errno;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "socketpair failed: %s", strerror(e));
+        return -1;
+    }
+    if (set_cloexec) {
+        for (int i = 0; i < 2; i++) {
+            int fdfl = fcntl(fds[i], F_GETFD, 0);
+            if (fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+                int e = errno;
+                close(fds[0]);
+                close(fds[1]);
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "socketpair failed: %s", strerror(e));
+                return -1;
+            }
+        }
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    for (int i = 0; i < 2; i++) {
+        if (setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+            int e = errno;
+            close(fds[0]);
+            close(fds[1]);
+            set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                     "socketpair failed: %s", strerror(e));
+            return -1;
+        }
+    }
+#endif
+    out_fds[0] = (int32_t)fds[0];
+    out_fds[1] = (int32_t)fds[1];
+    return 0;
 }
 
 /* Returns a connected blocking socket (close-on-exec, TCP_NODELAY, and

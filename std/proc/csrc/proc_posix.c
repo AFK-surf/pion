@@ -1879,6 +1879,34 @@ int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t er
     return 0;
 }
 
+int32_t pion_proc_pgid_signal(int32_t pgid, int32_t sig, char *err_buf, int32_t err_cap) {
+    if (pgid <= 0) {
+        set_err(err_buf, err_cap, BADARG, "pgid must be > 0");
+        return -1;
+    }
+    if (pgid == 1) {
+        set_err(err_buf, err_cap, BADARG, "pgid 1 is rejected (kill(-1) would broadcast)");
+        return -1;
+    }
+    if (sig < 0 || sig > 64) {
+        set_errf(err_buf, err_cap, BADARG, 0, "invalid signal %d", (int)sig);
+        return -1;
+    }
+    if (kill((pid_t)(-pgid), sig) != 0) {
+        int err = errno;
+#ifdef __APPLE__
+        if (err == EPERM && pgrp_has_only_zombies((pid_t)pgid)) {
+            err = ESRCH;
+        }
+#endif
+        char ctx[64];
+        snprintf(ctx, sizeof(ctx), "kill(%d, %d) failed", -(int)pgid, (int)sig);
+        set_errno_err(err_buf, err_cap, ctx, err);
+        return -1;
+    }
+    return 0;
+}
+
 static int pid_exists(pid_t pid) {
     return kill(pid, 0) == 0 || errno == EPERM;
 }

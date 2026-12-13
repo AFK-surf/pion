@@ -51,6 +51,32 @@ int32_t pion_dial_unix_connect(const char *path, int32_t path_len, int32_t timeo
     return -1;
 }
 
+int32_t pion_dial_unix_listen(const char *path, int32_t path_len, int32_t backlog,
+                              char *err_buf, int32_t err_cap) {
+    (void)path;
+    (void)path_len;
+    (void)backlog;
+    set_errk(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "listen: std/dial does not support AF_UNIX on Windows");
+    return -1;
+}
+
+int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
+                              char *err_buf, int32_t err_cap) {
+    (void)timeout_ms;
+    if (listen_fd < 0) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "accept: invalid listen_fd");
+        return -1;
+    }
+    set_errk(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "accept: std/dial does not support AF_UNIX on Windows");
+    return -1;
+}
+
+int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_cap) {
+    (void)out_fds;
+    set_errk(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "socketpair: std/dial does not support AF_UNIX on Windows");
+    return -1;
+}
+
 /* "<text> (wsaerr=N)" for a Winsock / Win32 error code, as UTF-8. */
 static void win_err_text(DWORD err, char *out, size_t cap) {
     WCHAR wmsg[256];

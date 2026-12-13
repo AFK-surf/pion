@@ -1835,6 +1835,24 @@ int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t er
     return 0;
 }
 
+int32_t pion_proc_pgid_signal(int32_t pgid, int32_t sig, char *err_buf, int32_t err_cap) {
+    if (pgid <= 0) {
+        set_err(err_buf, err_cap, BADARG, "pgid must be > 0");
+        return -1;
+    }
+    if (pgid == 1) {
+        set_err(err_buf, err_cap, BADARG, "pgid 1 is rejected (POSIX kill(-1) would broadcast)");
+        return -1;
+    }
+    if (sig < 0 || sig > 64) {
+        set_errf(err_buf, err_cap, BADARG, 0, "invalid signal %d", (int)sig);
+        return -1;
+    }
+    set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED,
+            "pgid_signal is not supported on Windows (no POSIX process group ID)");
+    return -1;
+}
+
 /* 1 when `pid` names a running process. Access denied (exists, not ours to
  * query) counts as alive; an exited process whose object is still held
  * open somewhere is dead. */

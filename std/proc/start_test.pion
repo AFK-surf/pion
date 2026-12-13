@@ -35,6 +35,8 @@ extern "C" fn c_t_getpid() -> Int = "pion_proc_test_getpid"
 
 extern "C" fn c_t_reap_behind(pid : Int) -> Int = "pion_proc_test_reap_behind"
 
+extern "C" fn c_t_is_apple() -> Int = "pion_proc_test_is_apple"
+
 extern "C" fn c_t_os_signal_notify(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_notify"
 
 extern "C" fn c_t_os_signal_reset(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_reset"
@@ -1328,4 +1330,51 @@ test "communicate C layer: an overflow still returns the other stream's waiting 
     c_proc_close(c.handle)
     round = round + 1
   }
+}
+
+test "pgid_signal validates arguments, signals a child process group, and reports platform support" {
+  let e0 = must_kind(pgid_signal_impl(0, SIGTERM), ioerr::ErrorKind::InvalidInput, "pgid 0")
+  check(e0.message.contains("pgid must be > 0"), "pgid 0 message: " + e0.message)
+  let _ = must_kind(pgid_signal_impl(-1, SIGKILL), ioerr::ErrorKind::InvalidInput, "pgid -1")
+  let _ = must_kind(pgid_signal_impl(-42, 0), ioerr::ErrorKind::InvalidInput, "pgid -42")
+  let _ = must_kind(pgid_signal_impl(-2147483647 - 1, 0), ioerr::ErrorKind::InvalidInput, "pgid INT32_MIN")
+  let _ = must_kind(pgid_signal_impl(1, 0), ioerr::ErrorKind::InvalidInput, "pgid 1")
+  let _ = must_kind(pgid_signal_impl(12345, -1), ioerr::ErrorKind::InvalidInput, "sig -1")
+  let _ = must_kind(pgid_signal_impl(12345, 65), ioerr::ErrorKind::InvalidInput, "sig 65")
+  if win() {
+    let _ = must_kind(pgid_signal_impl(12345, SIGTERM), ioerr::ErrorKind::Unsupported, "Windows pgid_signal")
+    return
+  }
+  // Distinguish kill(-pgid) from kill(+pgid): leader traps SIGTERM to wait/reap
+  // its grandchild before exiting, so leader only finishes promptly if SIGTERM
+  // reached the grandchild too (and both are fully reaped before wait_impl returns).
+  let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true }
+  let c = must(start_impl(["/bin/sh", "-c", "trap 'wait; exit 0' TERM; sleep 60 & child=$!; echo $child; wait"], opts), "start pgid tree")
+  let grand = first_line_pid(c.handle)
+  check(grand > 0 && grand != c.pid, "grandchild pid > 0 and != leader: " + grand.to_string())
+  check(pid_alive_impl(grand), "grandchild alive before pgid_signal")
+  must(pgid_signal_impl(c.pid, 0), "pgid_signal(0) on live group")
+  must(pgid_signal_impl(c.pid, SIGTERM), "pgid_signal(SIGTERM) on live group")
+  let st = must(wait_impl(c.handle, 1), "wait terminated pgid leader")
+  check(st is Some(_), "pgid leader exited")
+  c_proc_close(c.handle)
+  check(must(pid_wait_exit_impl(grand, 5000), "wait grandchild exit"), "grandchild terminated by pgid_signal")
+  let _ = must_kind(pgid_signal_impl(c.pid, 0), ioerr::ErrorKind::NotFound, "exited pgid")
+
+  // Unreaped zombie-only process group: Apple maps XNU EPERM to NotFound;
+  // Linux allows Ok(()) or NotFound (never PermissionDenied); after reap, always NotFound.
+  let z = must(start_impl(["/bin/sh", "-c", "exit 0"], SpawnOptions::{ ..quiet(), new_process_group: true }), "start zombie pgid")
+  let zstate = must(wait_exit_noreap(z.handle, 5000), "wait_exit_noreap zombie")
+  check(zstate == NOREAP_EXITED, "expected NOREAP_EXITED, got " + zstate.to_string())
+  if c_t_is_apple() != 0 {
+    let _ = must_kind(pgid_signal_impl(z.pid, 0), ioerr::ErrorKind::NotFound, "Apple zombie-only pgid")
+  } else {
+    match pgid_signal_impl(z.pid, 0) {
+      Ok(_) => ()
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::NotFound), "POSIX zombie pgid must be Ok or NotFound, got " + ioerr::kind_name(e.kind))
+    }
+  }
+  let _ = must(wait_impl(z.handle, 1), "reap zombie pgid")
+  c_proc_close(z.handle)
+  let _ = must_kind(pgid_signal_impl(z.pid, 0), ioerr::ErrorKind::NotFound, "reaped zombie pgid")
 }
