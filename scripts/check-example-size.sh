@@ -97,7 +97,7 @@ text_rodata() {
   printf '%s\n' "$v"
 }
 
-# Over the ceiling (stderr): <example> <target> <got> <limit> <cc here> <cc of the row>.
+# Over the ceiling (stderr): <example> <target> <got> <limit> <cc here> <cc of the row> [binary].
 report_over() {
   echo "FAIL: example-size: $1 ($2) text+rodata $3 B > ceiling $4 B (+$(($3 - $4)) B over)" >&2
   echo "  Find what grew against a build of the base commit:" >&2
@@ -114,6 +114,16 @@ report_over() {
     if [ "$1" != libpionrt ]; then
       echo "  Then set the new ceilings in a pull request of their own that changes only benchmarks/example-size.tsv, with the old and new compiler versions and sizes in its description." >&2
     fi
+  fi
+  _bin="${7:-}"
+  if [ "$1" != libpionrt ] && [ "$2" = linux-arm64 ] && [ -n "$_bin" ] && [ -f "$_bin" ] && command -v readelf >/dev/null 2>&1; then
+    _comment="$(readelf -p .comment "$_bin" 2>/dev/null || true)"
+    case "$_comment" in
+      ''|*LLD*|*mold*) ;;
+      *)
+        echo "  Hint: this binary appears linked with GNU ld (.comment lacks LLD/mold); on Linux ARM64, GNU ld's default --fix-cortex-a53-843419 can insert 4,096 B page-offset-preserving holes in .text. Install lld (pionc auto-selects ld.lld) to avoid 4 KB layout jitter." >&2
+        ;;
+    esac
   fi
 }
 
@@ -212,6 +222,42 @@ if [ "${1:-}" = "--self-test" ]; then
       exit 1
     fi
   done
+  # Linux ARM64 GNU ld Erratum 843419 diagnostic: fires only for linked
+  # programs on linux-arm64 whose .comment lacks LLD/mold.
+  if command -v readelf >/dev/null 2>&1; then
+    _c="$(readelf -p .comment "$bin" 2>/dev/null || true)"
+    if [ -n "$_c" ]; then
+      report_over libpionrt linux-arm64 101 100 "cc 2" "cc 1" "$bin" 2> "$tmp/ld-rt.out"
+      if grep -q "843419" "$tmp/ld-rt.out"; then
+        cat "$tmp/ld-rt.out"
+        echo "FAIL: check-example-size self-test: libpionrt must not print the GNU ld 843419 hint" >&2
+        exit 1
+      fi
+      report_over "$_ratchet" linux-x86_64 101 100 "cc 2" "cc 1" "$bin" 2> "$tmp/ld-x64.out"
+      if grep -q "843419" "$tmp/ld-x64.out"; then
+        cat "$tmp/ld-x64.out"
+        echo "FAIL: check-example-size self-test: linux-x86_64 must not print the GNU ld 843419 hint" >&2
+        exit 1
+      fi
+      report_over "$_ratchet" linux-arm64 101 100 "cc 2" "cc 1" "$bin" 2> "$tmp/ld-arm64.out"
+      case "$_c" in
+        *LLD*|*mold*)
+          if grep -q "843419" "$tmp/ld-arm64.out"; then
+            cat "$tmp/ld-arm64.out"
+            echo "FAIL: check-example-size self-test: linux-arm64 LLD/mold binary must not print the GNU ld 843419 hint" >&2
+            exit 1
+          fi
+          ;;
+        *)
+          if ! grep -q "843419" "$tmp/ld-arm64.out" || ! grep -q "ld\.lld" "$tmp/ld-arm64.out"; then
+            cat "$tmp/ld-arm64.out"
+            echo "FAIL: check-example-size self-test: linux-arm64 non-LLD/mold binary must print the GNU ld 843419 + ld.lld hint" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    fi
+  fi
   # The under-ceiling hint of every kind of row, Windows hello included:
   # <example> <target> <got> <limit> <want: none, +1% figure, or max-observed>.
   while read -r _ex _t _got _lim _want; do
@@ -274,7 +320,7 @@ case "$limit" in
 esac
 got="$(text_rodata "$bin")" || exit 2
 if [ "$got" -gt "$limit" ]; then
-  report_over "$ex" "$tgt" "$got" "$limit" "$cc_now" "$cc_row"
+  report_over "$ex" "$tgt" "$got" "$limit" "$cc_now" "$cc_row" "$bin"
   exit 1
 fi
 under=$((limit - got))
