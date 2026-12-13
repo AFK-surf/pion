@@ -6382,6 +6382,7 @@ fn pir_emit_stmts_seq(
           ty_compat_eq(aty, sty) &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
+          !pe.noescape_local_aggs.contains(dest) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, aname, mention_cache) < 0 &&
           !pir_block_mentions_from(tb.stmts, 0, tb.tail, aname) =>
           if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ity, aname, src) {
@@ -6410,13 +6411,25 @@ fn pir_emit_block(
   dest_name : String,
   dest_ty : Ty,
   want_owned : Bool,
+  stack_enum_obj~ : String = "",
 ) -> Option[QbeVal] {
   let g = pe.g
   pir_clear_oob_cache(pe)
   pir_push_rc_scope(pe)
+  let stack_pod_enum = stack_enum_obj.length() > 0
+  let tail_is_stack_if = stack_pod_enum && blk.stmts.length() > 0 &&
+    (match (blk.tail, blk.stmts[blk.stmts.length() - 1]) {
+      (Some(LVar(vn, _)), LSIf(_, _, _, d2, _)) => d2 == vn
+      _ => false
+    })
   let flat_cleanup : Array[String] = []
   let eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
+  let tl_mark = g.tl_regs.length()
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=if tail_is_stack_if { blk.stmts.length() - 1 } else { -1 })
+  if tail_is_stack_if {
+    if !g.block_term { pir_emit_stmt(pe, blk.stmts[blk.stmts.length() - 1], stack_enum_obj=stack_enum_obj) }
+    pir_tl_trunc(g, tl_mark)
+  }
   if g.block_term {
     pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
@@ -6428,7 +6441,12 @@ fn pir_emit_block(
   let res_opt : Option[QbeVal] = match blk.tail {
     Some(e) =>
       if want_owned {
-        Some(pir_emit_expr_moving(pe, e, top_depth, moved))
+        if stack_pod_enum && !tail_is_stack_if {
+          let so = if stack_enum_obj == "*" { "" } else { stack_enum_obj }
+          Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so))
+        } else {
+          Some(pir_emit_expr_moving(pe, e, top_depth, moved))
+        }
       } else {
         let t : Array[(String, Ty)] = []
         let _ = pir_emit_expr_borrowed(pe, e, t)
@@ -6457,7 +6475,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit {
   let g = pe.g
   if g.block_term {
     return
@@ -6967,20 +6985,26 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
     }
     LSIf(cond, tb, eb, dest, ty) => {
       pir_clear_oob_cache(pe)
-      if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
+      let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest)
+      let stack_pod_enum = use_phi &&
+        (stack_enum_obj.length() > 0 || pe.noescape_local_aggs.contains(dest)) &&
+        qbe_ty_is_stack_enum(g, ty) &&
+        pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(pe.mut_vars)) &&
+        pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(pe.mut_vars))
+      if !stack_pod_enum && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
         pir_clear_oob_cache(pe)
         return
       }
-      let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest)
       if dest.length() > 0 && !use_phi {
         pir_ensure_dest_slot(pe, dest, ty)
       }
+      let cur_stack_obj = if !stack_pod_enum { "" } else if stack_enum_obj.length() > 0 { stack_enum_obj } else if g.target_wasm { "*" } else { qbe_alloc_shared_stack_enum_obj(g, ty) }
       let l_then = qbe_lbl(g, "pir_then")
       let l_else = qbe_lbl(g, "pir_else")
       let l_end = qbe_lbl(g, "pir_endif")
       pir_emit_cond_branch(pe, cond, l_then, l_else)
       qbe_emit_lbl(g, l_then)
-      let tv_opt = pir_emit_block(pe, tb, if use_phi { "" } else { dest }, ty, dest.length() > 0)
+      let tv_opt = pir_emit_block(pe, tb, if use_phi { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj)
       let then_fell = !g.block_term
       let then_pred = g.cur_lbl
       let then_reg = if use_phi && then_fell {
@@ -6995,7 +7019,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         qbe_emit_term2(g, "jmp ", l_end)
       }
       qbe_emit_lbl(g, l_else)
-      let ev_opt = pir_emit_block(pe, eb, if use_phi { "" } else { dest }, ty, dest.length() > 0)
+      let ev_opt = pir_emit_block(pe, eb, if use_phi { "" } else { dest }, ty, dest.length() > 0, stack_enum_obj=cur_stack_obj)
       let else_fell = !g.block_term
       let else_pred = g.cur_lbl
       let else_reg = if use_phi && else_fell {
@@ -7013,16 +7037,24 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         qbe_emit_lbl(g, l_end)
         if use_phi {
           if then_fell && else_fell {
-            let p = qbe_tmp(g)
-            pir_emit_phi(g, p, qbe_abi_ty(ty), then_pred, then_reg, else_pred, else_reg)
+            let p = if stack_pod_enum && cur_stack_obj != "*" && then_reg == cur_stack_obj && else_reg == cur_stack_obj {
+              cur_stack_obj
+            } else {
+              let t = qbe_tmp(g)
+              pir_emit_phi(g, t, qbe_abi_ty(ty), then_pred, then_reg, else_pred, else_reg)
+              t
+            }
+            if stack_pod_enum { g.immortal_regs.set(p, true) }
             pir_bind_var(pe, dest, ty, p)
-            pir_register_rc_local(pe, dest, ty, p)
+            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, p) }
           } else if then_fell {
+            if stack_pod_enum { g.immortal_regs.set(then_reg, true) }
             pir_bind_var(pe, dest, ty, then_reg)
-            pir_register_rc_local(pe, dest, ty, then_reg)
+            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, then_reg) }
           } else {
+            if stack_pod_enum { g.immortal_regs.set(else_reg, true) }
             pir_bind_var(pe, dest, ty, else_reg)
-            pir_register_rc_local(pe, dest, ty, else_reg)
+            if !stack_pod_enum { pir_register_rc_local(pe, dest, ty, else_reg) }
           }
         } else if dest.length() > 0 {
           pir_register_rc_local(pe, dest, ty, "")

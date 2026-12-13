@@ -1023,3 +1023,246 @@ fn qbe_type_expr_has_array(g : QbeGen, te : TypeExpr) -> Bool {
   }
   res
 }
+
+///|
+/// Emits a 24-byte immortal stack object header with `rc = 1`, `tag`, `flags`
+/// (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN | PION_FLAG_DEEP_FROZEN` for
+/// POD aggregates with 0 RC fields, `3` otherwise), `drop = 0`, returning `%obj = %hdr + 24`.
+fn pir_alloc_stack_immortal_obj(g : QbeGen, payload_sz : Int, tag : Int, flags : Int) -> String {
+  let total = 24 + payload_sz
+  let hdr = qbe_tmp(g)
+  if g.target_wasm {
+    let obj = qbe_tmp(g)
+    let tf = (tag & 65535) | ((flags & 65535) << 16)
+    g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
+    qbe_emit(g, obj + " =l call $__pion_rtw2_stk_hdr(l " + hdr + ", w " + tf.to_string() + ")")
+    return obj
+  }
+  let p_meta = qbe_tmp(g)
+  let p_drp = qbe_tmp(g)
+  let obj = qbe_tmp(g)
+  let meta_word : Int64 = 1L | ((tag.to_int64() & 65535L) << 32) | ((flags.to_int64() & 65535L) << 48)
+  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
+  g.fn_allocs.write_string(" " + p_meta + " =l add " + hdr + ", 8\n storel " + meta_word.to_string() + ", " + p_meta + "\n")
+  g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
+  g.fn_allocs.write_string(" " + obj + " =l add " + hdr + ", 24\n")
+  obj
+}
+
+///|
+fn pir_emit_wasm_stk_box(g : QbeGen, tag : Int, flags : Int, lvals : Array[String]) -> String {
+  let n = lvals.length()
+  let hdr = qbe_tmp(g)
+  let obj = qbe_tmp(g)
+  let tf = (tag & 65535) | ((flags & 65535) << 16)
+  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + (24 + n * 8).to_string() + "\n")
+  let mut call_s = obj + " =l call $__pion_rtw2_stk_box" + n.to_string() + "(l " + hdr + ", w " + tf.to_string()
+  let mut i = 0
+  while i < n { call_s = call_s + ", l " + lvals[i]; i = i + 1 }
+  qbe_emit(g, call_s + ")")
+  obj
+}
+
+///|
+fn pir_emit_stack_fields_obj(g : QbeGen, tag : Int, flg : Int, vals : Array[String], tys : Array[Ty]) -> String {
+  let n = vals.length()
+  if g.target_wasm && n >= 2 && n <= 4 {
+    let lvals : Array[String] = []
+    let mut i = 0
+    while i < n { lvals.push(qbe_as_l(g, qval(vals[i], tys[i]))); i = i + 1 }
+    return pir_emit_wasm_stk_box(g, tag, flg, lvals)
+  }
+  let o = pir_alloc_stack_immortal_obj(g, if n == 0 { 8 } else { n * 8 }, tag, flg)
+  let mut i = 0
+  while i < n {
+    let fp = if i == 0 { o } else { let t = qbe_tmp(g); qbe_emit5(g, t, " =l add ", o, ", ", (i * 8).to_string()); t }
+    qbe_store_heap_slot(g, vals[i], fp, tys[i])
+    i = i + 1
+  }
+  o
+}
+
+///|
+/// Returns true iff `ty` is a concrete non-unit-only, non-niche `TEnum` with
+/// standard boxed `[tag: i64, field0: i64, ...]` layout (`payload_offset == 8`).
+fn qbe_ty_is_stack_enum(g : QbeGen, ty : Ty) -> Bool {
+  match ty {
+    TEnum(en, targs) => {
+      if qbe_ty_has_param(ty) {
+        return false
+      }
+      match pir_lookup_enum_layout(g, en) {
+        Some(einfo) => {
+          if einfo.decl.type_params.length() != targs.length() {
+            return false
+          }
+          let layout = qbe_enum_layout_for_info(einfo)
+          !layout.is_unit_only && !layout.is_niche && layout.payload_offset == 8
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn qbe_stack_enum_variant_info(
+  g : QbeGen,
+  ek : String,
+  vname : String,
+  ty : Ty,
+) -> Option[(Int, Array[Ty])] {
+  if !qbe_ty_is_stack_enum(g, ty) {
+    return None
+  }
+  let (ename, eargs) = match ty {
+    TEnum(en, ea) => (en, ea)
+    _ => return None
+  }
+  let found = match pir_lookup_enum_variant_inst(g, ek, eargs, vname) {
+    Some(x) => Some(x)
+    None => pir_lookup_enum_variant_inst(g, ename, eargs, vname)
+  }
+  match found {
+    Some((_, tag, vi)) => {
+      let mut i = 0
+      while i < vi.field_tys.length() {
+        if qbe_ty_has_param(vi.field_tys[i]) {
+          return None
+        }
+        i = i + 1
+      }
+      Some((tag, vi.field_tys))
+    }
+    None => None
+  }
+}
+
+///|
+fn qbe_stack_enum_variant_is_pod(
+  g : QbeGen,
+  ek : String,
+  vname : String,
+  ty : Ty,
+  argc : Int,
+) -> Bool {
+  match qbe_stack_enum_variant_info(g, ek, vname, ty) {
+    Some((_, ftys)) => {
+      if ftys.length() != argc {
+        return false
+      }
+      let mut i = 0
+      while i < ftys.length() {
+        if pir_needs_rc(g, ftys[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+fn qbe_stack_enum_can_alloc_ctor(
+  g : QbeGen,
+  ek : String,
+  vname : String,
+  ty : Ty,
+  argc : Int,
+) -> Bool {
+  if argc <= 0 {
+    return false
+  }
+  match qbe_stack_enum_variant_info(g, ek, vname, ty) {
+    Some((_, ftys)) => {
+      if ftys.length() != argc {
+        return false
+      }
+      // Single-Bool variants already lower to zero-alloc static immortal constants.
+      if argc == 1 {
+        match ftys[0] {
+          TBool => return false
+          _ => ()
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Emits a 24 B immortal stack-allocated standard boxed enum (`type_tag = 5`,
+/// `[tag: i64, field0, ...]`) on both Native and Wasm32.
+fn qbe_emit_stack_enum_obj(
+  g : QbeGen,
+  tag : Int,
+  flg : Int,
+  vals : Array[String],
+  ftys : Array[Ty],
+) -> String {
+  let n = vals.length()
+  let total_slots = 1 + n
+  if g.target_wasm && total_slots >= 2 && total_slots <= 4 {
+    let lvals : Array[String] = [tag.to_string()]
+    let mut i = 0
+    while i < n {
+      lvals.push(qbe_as_l(g, qval(vals[i], ftys[i])))
+      i = i + 1
+    }
+    return pir_emit_wasm_stk_box(g, 5, flg, lvals)
+  }
+  let o = pir_alloc_stack_immortal_obj(g, total_slots * 8, 5, flg)
+  if g.target_wasm {
+    qbe_emit4(g, "storel ", tag.to_string(), ", ", o)
+  } else {
+    g.fn_allocs.write_string(" storel " + tag.to_string() + ", " + o + "\n")
+  }
+  let mut i = 0
+  while i < n {
+    let fp = pir_off_ptr(g, o, (i + 1) * 8)
+    qbe_store_heap_slot(g, vals[i], fp, ftys[i])
+    i = i + 1
+  }
+  o
+}
+
+///|
+fn qbe_stack_enum_payload_sz(g : QbeGen, ty : Ty) -> Int {
+  match ty {
+    TEnum(en, _) =>
+      match pir_lookup_enum_layout(g, en) {
+        Some(einfo) => qbe_enum_layout_for_info(einfo).total_size
+        None => 16
+      }
+    _ => 16
+  }
+}
+
+///|
+fn qbe_emit_stack_enum_into(
+  g : QbeGen,
+  obj : String,
+  tag : Int,
+  vals : Array[String],
+  ftys : Array[Ty],
+) -> String {
+  qbe_emit4(g, "storel ", tag.to_string(), ", ", obj)
+  let mut i = 0
+  while i < vals.length() {
+    let fp = pir_off_ptr(g, obj, (i + 1) * 8)
+    qbe_store_heap_slot(g, vals[i], fp, ftys[i])
+    i = i + 1
+  }
+  obj
+}
+
+///|
+fn qbe_alloc_shared_stack_enum_obj(g : QbeGen, ty : Ty) -> String {
+  let o = pir_alloc_stack_immortal_obj(g, qbe_stack_enum_payload_sz(g, ty), 5, 11)
+  g.immortal_regs.set(o, true)
+  o
+}
