@@ -21747,3 +21747,116 @@ test "qbe ty_has_map, ty_has_array, fn_uses_map cycle safety and generic isolati
     Ok(out) => assert_true(out.ssa.contains("run_rec"), "expected run_rec in emitted SSA")
   }
 }
+
+///|
+test "native zero-runtime-const package skips pion_once_call in init_consts" {
+  let dep_src =
+    #|pub fn ping() -> Int { 7 }
+  let dep_cr = check_source_files_with_imports("zdep", ["zdep.pion"], [dep_src], [], true)
+  assert_eq(dep_cr.diagnostics.length(), 0)
+  let imported = [imported_pkg_new("zdep", dep_cr.tc)]
+
+  // 1. Zero own runtime consts + dep import: direct forwarding init_consts, no pion_once_call/consts_inited,
+  //    and main calls dep init_consts directly without redundant self init_consts call.
+  let zero_src =
+    #|import "zdep"
+    #|pub fn main() -> Int { zdep::ping() }
+  let zero_cr = check_source_files_with_imports("zapp", ["main.pion"], [zero_src], imported, true)
+  assert_eq(zero_cr.diagnostics.length(), 0)
+  let zero_ssa = emit_qbe_package_multi(zero_cr.pkg, zero_cr.tc, true, true, ["zdep"]).ssa
+  assert_true(!zero_ssa.contains("pion_once_call"), "zero-const pkg must not emit pion_once_call:\n" + zero_ssa)
+  assert_true(!zero_ssa.contains("__body"), "zero-const pkg must not emit init_consts__body:\n" + zero_ssa)
+  assert_true(!zero_ssa.contains("consts_inited"), "zero-const pkg must not emit consts_inited:\n" + zero_ssa)
+  assert_true(
+    zero_ssa.contains("export function $pion_pkg_zapp_init_consts() {\n@start\n    call $pion_pkg_zdep_init_consts()\n    ret\n}"),
+    "zero-const pkg init_consts must directly forward to dep init_consts:\n" + zero_ssa,
+  )
+  let main_idx = pir_test_find_from(zero_ssa, "export function w $main(", 0)
+  assert_true(main_idx >= 0, "expected $main in zero_ssa")
+  let main_fn = zero_ssa.slice(main_idx, zero_ssa.length())
+  assert_true(main_fn.contains("call $pion_pkg_zdep_init_consts()"), "main must call dep init_consts:\n" + main_fn)
+  assert_true(!main_fn.contains("call $pion_pkg_zapp_init_consts()"), "main must skip redundant self init_consts:\n" + main_fn)
+
+  // 2. Own runtime const present: keeps pion_once_call, consts_inited, and self call in main.
+  let rt_src =
+    #|import "zdep"
+    #|let RT : Array[Int] = [1, 2, 3]
+    #|pub fn main() -> Int { zdep::ping() + RT.length() }
+  let rt_cr = check_source_files_with_imports("rtapp", ["main.pion"], [rt_src], imported, true)
+  assert_eq(rt_cr.diagnostics.length(), 0)
+  let rt_ssa = emit_qbe_package_multi(rt_cr.pkg, rt_cr.tc, true, true, ["zdep"]).ssa
+  assert_true(rt_ssa.contains("call $pion_once_call(l $pion_pkg_rtapp_consts_inited"), "runtime-const pkg must keep pion_once_call")
+  assert_true(rt_ssa.contains("data $pion_pkg_rtapp_consts_inited = align 4 { z 4 }"), "runtime-const pkg must keep consts_inited")
+  let rt_main_idx = pir_test_find_from(rt_ssa, "export function w $main(", 0)
+  assert_true(rt_main_idx >= 0, "expected $main in rt_ssa")
+  let rt_main_fn = rt_ssa.slice(rt_main_idx, rt_ssa.length())
+  assert_true(rt_main_fn.contains("call $pion_pkg_rtapp_init_consts()"), "runtime-const main must call self init_consts")
+
+  // 3. --init-symbol and extern "C" still invoke init_consts on zero-runtime-const packages.
+  let ext_src =
+    #|import "zdep"
+    #|extern "C" fn c_entry() -> Int { zdep::ping() }
+  let ext_cr = check_source_files_with_imports("extapp", ["lib.pion"], [ext_src], imported, true)
+  assert_eq(ext_cr.diagnostics.length(), 0)
+  let ext_ssa = emit_qbe_package_multi_entry_target_opts_syms(
+    ext_cr.pkg,
+    ext_cr.tc,
+    true,
+    true,
+    ["zdep"],
+    false,
+    "",
+    "",
+    true,
+    0,
+    false,
+    init_symbol="custom_init",
+  ).ssa
+  assert_true(!ext_ssa.contains("pion_once_call"), "ext zero-const pkg must not emit pion_once_call")
+  assert_true(!ext_ssa.contains("consts_inited"), "ext zero-const pkg must not emit consts_inited")
+  assert_true(
+    ext_ssa.contains("export function $custom_init() {\n@start\n    call $pion_pkg_extapp_init_consts()\n    ret\n}"),
+    "--init-symbol must still call package init_consts:\n" + ext_ssa,
+  )
+  let c_idx = pir_test_find_from(ext_ssa, "export function w $c_entry(", 0)
+  assert_true(c_idx >= 0, "expected $c_entry in ext_ssa")
+  let c_fn = ext_ssa.slice(c_idx, ext_ssa.length())
+  assert_true(c_fn.contains("call $pion_pkg_extapp_init_consts()"), "extern C fn must still call package init_consts:\n" + c_fn)
+
+  // 4. Zero own runtime consts with >= 2 transitive deps: keeps pion_once_call and
+  //    consts_inited to prevent O(2^N) transitive init fan-out, while main still
+  //    skips the redundant self init_consts call after invoking all dep init_consts.
+  let dep2_src =
+    #|import "zdep"
+    #|pub fn pong() -> Int { zdep::ping() + 1 }
+  let dep2_cr = check_source_files_with_imports("zdep2", ["zdep2.pion"], [dep2_src], imported, true)
+  assert_eq(dep2_cr.diagnostics.length(), 0)
+  let imported2 = [imported_pkg_new("zdep", dep_cr.tc), imported_pkg_new("zdep2", dep2_cr.tc)]
+  let multi_src =
+    #|import "zdep"
+    #|import "zdep2"
+    #|pub fn main() -> Int { zdep::ping() + zdep2::pong() }
+  let multi_cr = check_source_files_with_imports("mapp", ["main.pion"], [multi_src], imported2, true)
+  assert_eq(multi_cr.diagnostics.length(), 0)
+  let multi_ssa = emit_qbe_package_multi(multi_cr.pkg, multi_cr.tc, true, true, ["zdep", "zdep2"]).ssa
+  assert_true(
+    multi_ssa.contains("call $pion_once_call(l $pion_pkg_mapp_consts_inited, l $pion_pkg_mapp_init_consts__body)"),
+    "multi-dep zero-const pkg must keep pion_once_call guard:\n" + multi_ssa,
+  )
+  assert_true(
+    multi_ssa.contains("data $pion_pkg_mapp_consts_inited = align 4 { z 4 }"),
+    "multi-dep zero-const pkg must emit consts_inited guard:\n" + multi_ssa,
+  )
+  let multi_main_idx = pir_test_find_from(multi_ssa, "export function w $main(", 0)
+  assert_true(multi_main_idx >= 0, "expected $main in multi_ssa")
+  let multi_main_fn = multi_ssa.slice(multi_main_idx, multi_ssa.length())
+  assert_true(
+    multi_main_fn.contains("call $pion_pkg_zdep_init_consts()") &&
+    multi_main_fn.contains("call $pion_pkg_zdep2_init_consts()"),
+    "multi-dep main must call all dep init_consts:\n" + multi_main_fn,
+  )
+  assert_true(
+    !multi_main_fn.contains("call $pion_pkg_mapp_init_consts()"),
+    "multi-dep main must still skip redundant self init_consts:\n" + multi_main_fn,
+  )
+}
