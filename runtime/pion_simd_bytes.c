@@ -3,9 +3,9 @@
  * (`pion_simd_bytes.o` member inside `libpionrt_simd.a`).
  *
  * Compiled as a separate archive member so programs that do not call
- * `simd_find_byte_{bytes,str}` / `simd_find_any2_{bytes,str}` /
- * `simd_find_{bytes,str}` (including every other SIMD caller) link +0 B of
- * this code.
+ * `simd_find_byte_{bytes,str}` / `simd_find_any{2,3,4}_{bytes,str}` /
+ * `simd_find_ascii_special2_{bytes,str}` / `simd_find_{bytes,str}` (including
+ * every other SIMD caller) link +0 B of this code.
  *
  * Contract (SPEC.md §4.2), identical on every backend (this file, the Native
  * QBE scalar fallback and the Wasm32 `+simd128` kernels in
@@ -14,8 +14,10 @@
  *     `end < start || end > len` calls `pion_panic_oob` (null: `(start, 0)`;
  *     bad `start`: `(start, len)`; bad `end`: `(end, len)`);
  *   - byte arguments use their low 8 bits;
- *   - `find_byte` / `find_any2` return the leftmost index in `[start, end)`
- *     holding `byte` (or `b0` / `b1`), else -1;
+ *   - `find_byte` / `find_any{2,3,4}` / `find_ascii_special2` return the
+ *     leftmost matching index in `[start, end)`, else -1;
+ *     `find_ascii_special2` matches `(uint8_t)c < 0x20 || (uint8_t)c >= 0x80 ||
+ *     c == (b0 & 0xFF) || c == (b1 & 0xFF)` (i.e. `(int8_t)c < 32 || c == c0 || c == c1`);
  *   - `find` returns the leftmost `i` in `[start, end - m]` with
  *     `hay[i .. i + m) == needle`: `start` for an empty needle, -1 when
  *     `m > end - start` or no match. `m == 1` is `find_byte`; `m >= 2` runs a
@@ -162,6 +164,64 @@ static int64_t pion_sb_find2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8
     }
     return -1;
 }
+
+__attribute__((target("avx2")))
+static int64_t pion_sb_find3_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+    __m256i v0 = _mm256_set1_epi8((char)c0);
+    __m256i v1 = _mm256_set1_epi8((char)c1);
+    __m256i v2 = _mm256_set1_epi8((char)c2);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i eq = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, v0), _mm256_cmpeq_epi8(v, v1)),
+                                     _mm256_cmpeq_epi8(v, v2));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2) return i;
+    }
+    return -1;
+}
+
+__attribute__((target("avx2")))
+static int64_t pion_sb_find4_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+    __m256i v0 = _mm256_set1_epi8((char)c0);
+    __m256i v1 = _mm256_set1_epi8((char)c1);
+    __m256i v2 = _mm256_set1_epi8((char)c2);
+    __m256i v3 = _mm256_set1_epi8((char)c3);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i eq01 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v0), _mm256_cmpeq_epi8(v, v1));
+        __m256i eq23 = _mm256_or_si256(_mm256_cmpeq_epi8(v, v2), _mm256_cmpeq_epi8(v, v3));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(eq01, eq23));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2 || p[i] == c3) return i;
+    }
+    return -1;
+}
+
+__attribute__((target("avx2")))
+static int64_t pion_sb_find_as2_avx2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m256i v32 = _mm256_set1_epi8(32);
+    __m256i v0 = _mm256_set1_epi8((char)c0);
+    __m256i v1 = _mm256_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        __m256i eq = _mm256_or_si256(_mm256_cmpgt_epi8(v32, v),
+                                     _mm256_or_si256(_mm256_cmpeq_epi8(v, v0), _mm256_cmpeq_epi8(v, v1)));
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
 #endif
 
 #if defined(PION_SB_SSE2)
@@ -189,6 +249,61 @@ static int64_t pion_sb_find2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_
     }
     for (; i < n; i++) {
         if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find3_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+    __m128i v0 = _mm_set1_epi8((char)c0);
+    __m128i v1 = _mm_set1_epi8((char)c1);
+    __m128i v2 = _mm_set1_epi8((char)c2);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i eq = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1)),
+                                  _mm_cmpeq_epi8(v, v2));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find4_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+    __m128i v0 = _mm_set1_epi8((char)c0);
+    __m128i v1 = _mm_set1_epi8((char)c1);
+    __m128i v2 = _mm_set1_epi8((char)c2);
+    __m128i v3 = _mm_set1_epi8((char)c3);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i eq01 = _mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1));
+        __m128i eq23 = _mm_or_si128(_mm_cmpeq_epi8(v, v2), _mm_cmpeq_epi8(v, v3));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_or_si128(eq01, eq23));
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2 || p[i] == c3) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find_as2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    __m128i v32 = _mm_set1_epi8(32);
+    __m128i v0 = _mm_set1_epi8((char)c0);
+    __m128i v1 = _mm_set1_epi8((char)c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i eq = _mm_or_si128(_mm_cmpgt_epi8(v32, v),
+                                  _mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1)));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(eq);
+        if (m) return i + pion_sb_ctz32(m);
+    }
+    for (; i < n; i++) {
+        if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
     }
     return -1;
 }
@@ -225,6 +340,60 @@ static int64_t pion_sb_find2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_
     }
     return -1;
 }
+
+static int64_t pion_sb_find3_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+    uint8x16_t v0 = vdupq_n_u8(c0);
+    uint8x16_t v1 = vdupq_n_u8(c1);
+    uint8x16_t v2 = vdupq_n_u8(c2);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t eq = vorrq_u8(vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1)), vceqq_u8(v, v2));
+        uint64_t m = pion_sb_neon_mask(eq);
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find4_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+    uint8x16_t v0 = vdupq_n_u8(c0);
+    uint8x16_t v1 = vdupq_n_u8(c1);
+    uint8x16_t v2 = vdupq_n_u8(c2);
+    uint8x16_t v3 = vdupq_n_u8(c3);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t eq01 = vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1));
+        uint8x16_t eq23 = vorrq_u8(vceqq_u8(v, v2), vceqq_u8(v, v3));
+        uint64_t m = pion_sb_neon_mask(vorrq_u8(eq01, eq23));
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2 || p[i] == c3) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find_as2_v16(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    int8x16_t v32 = vdupq_n_s8(32);
+    uint8x16_t v0 = vdupq_n_u8(c0);
+    uint8x16_t v1 = vdupq_n_u8(c1);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t v = vld1q_u8(p + i);
+        uint8x16_t lt = vcltq_s8(vreinterpretq_s8_u8(v), v32);
+        uint8x16_t eq = vorrq_u8(lt, vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1)));
+        uint64_t m = pion_sb_neon_mask(eq);
+        if (m) return i + (pion_sb_ctz64(m) >> 2);
+    }
+    for (; i < n; i++) {
+        if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
 #endif
 
 static int64_t pion_sb_find1_scalar(const uint8_t *p, int64_t n, uint8_t c) {
@@ -237,6 +406,27 @@ static int64_t pion_sb_find1_scalar(const uint8_t *p, int64_t n, uint8_t c) {
 static int64_t pion_sb_find2_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
     for (int64_t i = 0; i < n; i++) {
         if (p[i] == c0 || p[i] == c1) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find3_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+    for (int64_t i = 0; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find4_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+    for (int64_t i = 0; i < n; i++) {
+        if (p[i] == c0 || p[i] == c1 || p[i] == c2 || p[i] == c3) return i;
+    }
+    return -1;
+}
+
+static int64_t pion_sb_find_as2_scalar(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    for (int64_t i = 0; i < n; i++) {
+        if ((int8_t)p[i] < 32 || p[i] == c0 || p[i] == c1) return i;
     }
     return -1;
 }
@@ -263,6 +453,42 @@ static int64_t pion_sb_find2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1
 #endif
     (void)lv;
     return pion_sb_find2_scalar(p, n, c0, c1);
+}
+
+static int64_t pion_sb_find3(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find3_avx2(p, n, c0, c1, c2);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find3_v16(p, n, c0, c1, c2);
+#endif
+    (void)lv;
+    return pion_sb_find3_scalar(p, n, c0, c1, c2);
+}
+
+static int64_t pion_sb_find4(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find4_avx2(p, n, c0, c1, c2, c3);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find4_v16(p, n, c0, c1, c2, c3);
+#endif
+    (void)lv;
+    return pion_sb_find4_scalar(p, n, c0, c1, c2, c3);
+}
+
+static int64_t pion_sb_find_as2(const uint8_t *p, int64_t n, uint8_t c0, uint8_t c1) {
+    int32_t lv = pion_sb_level();
+#if defined(PION_SB_AVX2_RUNTIME)
+    if (lv >= 2) return pion_sb_find_as2_avx2(p, n, c0, c1);
+#endif
+#if defined(PION_SB_SSE2) || defined(PION_SB_NEON)
+    if (lv >= 1) return pion_sb_find_as2_v16(p, n, c0, c1);
+#endif
+    (void)lv;
+    return pion_sb_find_as2_scalar(p, n, c0, c1);
 }
 
 /* ---- substring: Two-Way fallback ---------------------------------------- */
@@ -518,6 +744,44 @@ int32_t pion_simd_find_any2_str(void *s, int32_t start, int32_t end, int32_t b0,
     const uint8_t *p = pion_sb_str(s, start, end);
     if (start == end) return -1;
     return pion_sb_ret(pion_sb_find2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_any3_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find3(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1, (uint8_t)b2), start);
+}
+
+int32_t pion_simd_find_any3_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find3(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1, (uint8_t)b2), start);
+}
+
+int32_t pion_simd_find_any4_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2, int32_t b3) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(
+        pion_sb_find4(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1, (uint8_t)b2, (uint8_t)b3), start);
+}
+
+int32_t pion_simd_find_any4_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1, int32_t b2, int32_t b3) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(
+        pion_sb_find4(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1, (uint8_t)b2, (uint8_t)b3), start);
+}
+
+int32_t pion_simd_find_ascii_special2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_bytes(b, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find_as2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
+}
+
+int32_t pion_simd_find_ascii_special2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1) {
+    const uint8_t *p = pion_sb_str(s, start, end);
+    if (start == end) return -1;
+    return pion_sb_ret(pion_sb_find_as2(p + start, (int64_t)end - start, (uint8_t)b0, (uint8_t)b1), start);
 }
 
 int32_t pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle) {
