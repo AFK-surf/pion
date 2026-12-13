@@ -4033,6 +4033,9 @@ extern "C" fn c_cli_spawn_ws_worker(
 extern "C" fn c_cli_wait_any_ws_worker() -> Int64 = "pion_cli_wait_any_ws_worker"
 
 ///|
+extern "C" fn c_cli_try_wait_any_ws_worker() -> Int64 = "pion_cli_try_wait_any_ws_worker"
+
+///|
 extern "C" fn c_cli_last_ws_worker_rc() -> Int = "pion_cli_last_ws_worker_rc"
 
 ///|
@@ -4061,6 +4064,15 @@ extern "C" fn c_cli_pipe_put(fd : Int64, v : Int) -> Int = "pion_cli_pipe_put"
 ///|
 /// Reads the next record, or -1 at end of file.
 extern "C" fn c_cli_pipe_get(fd : Int64) -> Int = "pion_cli_pipe_get"
+
+///|
+extern "C" fn c_cli_fork_live_clear() -> Unit = "pion_cli_fork_live_clear"
+
+///|
+extern "C" fn c_cli_fork_live_add(fd : Int64) -> Unit = "pion_cli_fork_live_add"
+
+///|
+extern "C" fn c_cli_pipe_get_watched(fd : Int64) -> Int = "pion_cli_pipe_get_watched"
 
 ///|
 extern "C" fn c_cli_fd_close(fd : Int64) -> Unit = "pion_cli_fd_close"
@@ -23572,6 +23584,408 @@ fn drv_temp_ssa_path(
 /// in-memory `cr.tc`; P96 Case 6 parity is guaranteed by stub borrow-info
 /// fidelity and `ws_parallel_build` Contract A.6/A.7, alongside exact
 /// topological error arbitration and atomic CAS publishing.
+///|
+/// Persistent copy-on-write forked workspace DAG worker loop.
+/// Reads package indices from `tasks_rd` (EOF exits cleanly), parses the tiny
+/// per-task metadata file `stage_dir/fork_task_<idx>.txt`, incrementally loads
+/// any newly-published ancestor `.pionstub`s into its process-local
+/// `loaded_imported` cache (O(1) reuse for all subsequent packages), runs the
+/// full frontend + SSA emit + CAS `.pionsig`/`.pionstub`/`.ssa` staging, writes
+/// `stage_dir/fork_res_<idx>.txt`, and notifies the parent on `events_wr`.
+fn drv_ws_fork_worker_loop(
+  world : World,
+  parent_pid : Int64,
+  tasks_rd : Int64,
+  events_wr : Int64,
+  stage_dir : String,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  trans_dep_topo : Array[Array[Int]],
+  trans_topo_names : Array[Array[String]],
+  stub_paths : Array[String],
+  stub_texts : Array[Option[String]],
+  was_preexisting_hit : Array[Bool],
+  loaded_imported : Array[Option[ImportedPkg]],
+  pkg_cwd : String,
+  cache_dir : String,
+  ssa_stage_dir : String,
+  is_wasm : Bool,
+  release : Bool,
+  is_lib_only : Bool,
+  qbe_target : String,
+  entry_symbol : String,
+  no_main : Bool,
+  init_symbol : String,
+  j2_mask : Int,
+  emit_syms : Bool,
+  no_inline_rc : Bool,
+  chunk_fp : String,
+  keep_native_ssa : Bool,
+  want_reach : Bool,
+  want_scale : Bool,
+  n : Int,
+) -> Int {
+  while true {
+    let idx = c_cli_pipe_get(tasks_rd)
+    if idx < 0 || idx >= n {
+      break
+    }
+    let task_path = stage_dir + "/fork_task_" + idx.to_string() + ".txt"
+    let res_path = stage_dir + "/fork_res_" + idx.to_string() + ".txt"
+    let finish_notify = fn(body : String) -> Bool {
+      let _ = drv_ws_write_worker_result(world, res_path, body)
+      c_cli_pipe_put(events_wr, idx) == 0
+    }
+    let task_txt = match fs_read(world, task_path) {
+      Ok(t) => t
+      Err(e) => {
+        if !finish_notify("ERR\nfailed to read fork task " + task_path + ": " + e) {
+          return 1
+        }
+        continue
+      }
+    }
+    let mut key = ""
+    let mut k0 = ""
+    let mut ssa_path = ""
+    let mut sig_path = ""
+    let mut use_split = false
+    let mut embed_pre = embed_resolved_empty()
+    let bad_chunks : Map[String, Bool] = Map::new()
+    let lines = drv_split_lines(task_txt)
+    let mut li = 0
+    while li < lines.length() {
+      let ln = lines[li]
+      if ln.length() > 0 {
+        let parts = drv_ws_split_tab(ln)
+        let tag = parts[0]
+        if tag == "KEY" && parts.length() >= 2 {
+          key = parts[1]
+        } else if tag == "K0" && parts.length() >= 2 {
+          k0 = parts[1]
+        } else if tag == "SSA" && parts.length() >= 2 {
+          ssa_path = drv_ws_spec_unescape(parts[1])
+        } else if tag == "SIG" && parts.length() >= 2 {
+          sig_path = drv_ws_spec_unescape(parts[1])
+        } else if tag == "SPLIT" && parts.length() >= 2 {
+          use_split = parts[1] == "1"
+        } else if tag == "EMBED_PRE" && parts.length() >= 2 {
+          embed_pre = match embed_hex_decode(parts[1]) {
+            Some(t) => embed_res_unpack(t)
+            None => embed_resolved_empty()
+          }
+        } else if tag == "BAD_CHUNK" && parts.length() >= 2 {
+          bad_chunks.set(parts[1], true)
+        } else if tag == "DEP" && parts.length() >= 4 {
+          let u = drv_parse_nonneg_int64(parts[1], -1L).to_int()
+          if u >= 0 && u < n {
+            match loaded_imported[u] {
+              Some(_) => ()
+              None => {
+                let new_sp = drv_ws_spec_unescape(parts[3])
+                was_preexisting_hit[u] = parts[2] == "1"
+                if stub_paths[u] != new_sp {
+                  stub_paths[u] = new_sp
+                  stub_texts[u] = None
+                }
+              }
+            }
+          }
+        }
+      }
+      li = li + 1
+    }
+    if key.length() == 0 || ssa_path.length() == 0 || sig_path.length() == 0 {
+      if !finish_notify("RETRY86\n") {
+        return 1
+      }
+      continue
+    }
+    let node = nodes[topo_order[idx]]
+    let is_entry = !is_lib_only && idx == n - 1
+    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    let syms_path = if emit_syms {
+      cache_dir + "/ssa/" + key + ".syms"
+    } else {
+      ""
+    }
+    let k_imports = drv_ensure_ws_imports_mode_ex(
+      world,
+      nodes,
+      topo_order,
+      trans_dep_topo,
+      stub_paths,
+      stub_texts,
+      was_preexisting_hit,
+      loaded_imported,
+      idx,
+      pkg_cwd,
+      None,
+      None,
+    )
+    let (cr, c_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(embed_pre), fn() {
+      check_source_files_with_imports_mapped(
+        node.name,
+        node.paths,
+        node.sources,
+        k_imports,
+        node.dep_aliases,
+        node.deps,
+        true,
+        false,
+      )
+    })
+    if cr.diagnostics.length() > 0 {
+      if !finish_notify("DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))) {
+        return 1
+      }
+      continue
+    }
+    if is_entry && init_symbol.length() > 0 {
+      match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
+        Some(msg) => {
+          if !finish_notify("ERR\n" + msg) {
+            return 1
+          }
+          continue
+        }
+        None => ()
+      }
+    }
+    cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
+    cr.tc.pkg_cwd = pkg_cwd
+    let mut embed_tbl = embed_table_empty()
+    let mut embed_failed = false
+    if k0.length() > 0 {
+      match drv_embed_compile(world, cache_dir, k0, key, c_res) {
+        Err(e) => {
+          embed_failed = true
+          if !finish_notify("ERR\n" + e) {
+            return 1
+          }
+        }
+        Ok((k, res)) => {
+          if res.diags.length() > 0 {
+            embed_failed = true
+            if !finish_notify("DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))) {
+              return 1
+            }
+          } else if k != key {
+            embed_failed = true
+            if !finish_notify("RETRY87\n") {
+              return 1
+            }
+          } else {
+            embed_tbl = res.table
+          }
+        }
+      }
+    }
+    if embed_failed {
+      continue
+    }
+    let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
+    let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
+      Ok(s) => s
+      Err(msg) => {
+        if !finish_notify("ERR\n" + msg) {
+          return 1
+        }
+        continue
+      }
+    }
+    let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
+    let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
+    let res = emit_qbe_package_multi_entry_target_opts_syms(
+      cr.pkg,
+      cr.tc,
+      release,
+      is_entry,
+      trans_topo_names[idx],
+      is_wasm,
+      if is_wasm { "wasm32" } else { qbe_target },
+      entry_symbol,
+      no_main,
+      j2_mask,
+      emit_syms,
+      prof_sites=emit_syms && no_inline_rc && !is_wasm,
+      init_symbol=if is_entry { init_symbol } else { "" },
+      embed=embed_tbl,
+    )
+    if res.error_json != "" {
+      if !finish_notify("DIAG\n" + res.error_json) {
+        return 1
+      }
+      continue
+    }
+    let final_ssa = if is_wasm {
+      let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
+      let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
+        cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask),
+        res.syms_sidecar,
+        ns_prefix,
+      )
+      if emit_syms {
+        let rel_syms = drv_relativize_syms_sidecar(world, ns_syms, node.dir, node.paths)
+        let _ = drv_write_cas_text_atomic(world, syms_path, rel_syms)
+      }
+      ns_ssa
+    } else {
+      if emit_syms && res.syms_sidecar.length() > 0 {
+        let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
+      }
+      if release && !no_inline_rc {
+        inline_pion_native_rc_ssa_opts_metrics(res.ssa, j2_mask, pass_m)
+      } else {
+        let cleaned = drv_cleanup_ssa(world, res.ssa, j2_mask, 1)
+        if no_inline_rc { prof_rewrite_ssa_sites(cleaned) } else { cleaned }
+      }
+    }
+    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+      return 1
+    }
+    let (w_sig_ok, w_stub_ok) = drv_publish_sig_stub(
+      world,
+      if k0.length() > 0 { k0 } else { key },
+      key,
+      cr.tc.embed_reqs.length() > 0,
+      sig_path,
+      pionsig,
+      stub_path,
+      Some(pionstub),
+    )
+    if !w_sig_ok {
+      if !finish_notify("ERR\nfailed to write CAS sig: " + sig_path) {
+        return 1
+      }
+      continue
+    }
+    if !w_stub_ok {
+      if !finish_notify("ERR\nfailed to write CAS stub: " + stub_path) {
+        return 1
+      }
+      continue
+    }
+    let mut chunk_lines = ""
+    let mut staged_split = false
+    let mut stage_err = ""
+    if !is_wasm && use_split && chunk_fp.length() > 0 && final_ssa.length() >= drv_chunk_min_bytes() {
+      match drv_stage_unit_chunks(
+        world,
+        cache_dir,
+        chunk_fp,
+        drv_chunk_prefix(node.name, 0),
+        final_ssa,
+        true,
+        false,
+        stage_dir=ssa_stage_dir,
+        only_if_split=true,
+        bad_chunks=bad_chunks,
+        want_reach=want_reach,
+        exported_c_syms=cr.tc.exported_c_sym_names,
+      ) {
+        Err(e) => stage_err = e
+        Ok(st) =>
+          if st.keys.length() > 1 {
+            staged_split = true
+            if keep_native_ssa && !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+              drv_remove_files(world, st.ssas, 0)
+              stage_err = "failed to write CAS ssa: " + ssa_path
+            } else {
+              let csb = StringBuilder()
+              csb.write_string("CHUNK_SPLIT\t")
+              csb.write_string(st.keys.length().to_string())
+              csb.write_char('\t')
+              csb.write_string(st.ssas.length().to_string())
+              csb.write_char('\n')
+              csb.write_string("CHUNK_KEYS")
+              let mut ci = 0
+              while ci < st.keys.length() {
+                csb.write_char('\t')
+                csb.write_string(st.keys[ci])
+                ci = ci + 1
+              }
+              csb.write_char('\n')
+              ci = 0
+              while ci < st.ssas.length() {
+                csb.write_string("CHUNK_MISS\t")
+                csb.write_string(st.miss_idxs[ci].to_string())
+                csb.write_char('\t')
+                csb.write_string(st.miss_names[ci])
+                csb.write_char('\t')
+                csb.write_string(st.sizes[ci].to_string())
+                csb.write_char('\n')
+                ci = ci + 1
+              }
+              chunk_lines = csb.to_string()
+            }
+          } else {
+            drv_remove_files(world, st.ssas, 0)
+          }
+      }
+    }
+    if stage_err.length() > 0 {
+      if !finish_notify("ERR\n" + stage_err) {
+        return 1
+      }
+      continue
+    }
+    if !staged_split {
+      if !is_wasm && want_reach {
+        let rpath = cache_dir + "/ssa/" + key + ".reach"
+        let _ = drv_reach_write_unit_sidecar(world, rpath, final_ssa, key, cr.tc.exported_c_sym_names)
+      }
+      if !drv_write_cas_text_atomic(world, ssa_path, final_ssa) {
+        if !finish_notify("ERR\nfailed to write CAS ssa: " + ssa_path) {
+          return 1
+        }
+        continue
+      }
+      if !is_wasm {
+        chunk_lines = "NATIVE_SINGLE\t" + final_ssa.length().to_string() + "\n"
+      }
+    }
+    let ok_payload = (if want_scale {
+      let xpkg_delta = drv_tc_xpkg_steps(cr.tc) - xpkg_before
+      let (s_fns, s_max_blk, s_lines) = if is_wasm {
+        (0, 0, 0)
+      } else {
+        scale_scan_ssa_stats(final_ssa)
+      }
+      let m_dedup = if pass_m.length() >= 1 { pass_m[0] } else { 0L }
+      let m_irc = if pass_m.length() >= 2 { pass_m[1] } else { 0L }
+      "OK\nMETRICS\t" +
+      cr.tc.scale_impl_steps.to_string() +
+      "\t" +
+      xpkg_delta.to_string() +
+      "\t" +
+      s_fns.to_string() +
+      "\t" +
+      s_max_blk.to_string() +
+      "\t" +
+      s_lines.to_string() +
+      "\t" +
+      m_dedup.to_string() +
+      "\t" +
+      m_irc.to_string() +
+      "\t" +
+      cr.tc.scale_lower_steps.to_string() +
+      "\n"
+    } else {
+      "OK\n"
+    }) + chunk_lines + "END\n"
+    if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
+      return 1
+    }
+    // Cache this package's TypeChecker only after emit & CAS staging succeed.
+    loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+    if !finish_notify(ok_payload) {
+      return 1
+    }
+  }
+  0
+}
+
 fn drv_ws_run_dag(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -23595,6 +24009,7 @@ fn drv_ws_run_dag(
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
   force_keep_ssa~ : Bool = false,
+  ssa_stage_lock_fd~ : Int64 = -1L,
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -23622,6 +24037,7 @@ fn drv_ws_run_dag(
     init_symbol=init_symbol,
     use_ext_simd=use_ext_simd,
     force_keep_ssa=force_keep_ssa,
+    ssa_stage_lock_fd=ssa_stage_lock_fd,
   )
 }
 
@@ -23653,6 +24069,7 @@ fn drv_ws_run_dag_ex(
   use_ext_simd~ : Bool = false,
   force_keep_ssa~ : Bool = false,
   want_reach~ : Bool = false,
+  ssa_stage_lock_fd~ : Int64 = -1L,
 ) -> Result[DrvWsDagOut, String] {
   let eff_stub_first = stub_first && !emit_syms
   let stage_root = cache_dir + "/ws_stage"
@@ -23748,6 +24165,7 @@ fn drv_ws_run_dag_ex(
   let pkg_sig_paths : Array[String] = []
   let pkg_entry_sizes : Array[Int64] = []
   let fail_diag : Array[String] = []
+  let fail_from_worker : Array[Bool] = []
   let pkg_done : Array[Bool] = []
   let pkg_src_bytes : Array[Int64] = []
   let crit_bytes : Array[Int64] = []
@@ -23778,6 +24196,7 @@ fn drv_ws_run_dag_ex(
     pkg_sig_paths.push("")
     pkg_entry_sizes.push(0L)
     fail_diag.push("")
+    fail_from_worker.push(false)
     pkg_done.push(!is_needed(k))
     pkg_src_bytes.push(drv_ws_pkg_source_bytes(nodes[topo_order[k]]))
     crit_bytes.push(0L)
@@ -23837,6 +24256,18 @@ fn drv_ws_run_dag_ex(
   let inflight_idxs : Array[Int] = []
   let mut pkg_in_flight = 0
   let mut qbe_in_flight = 0
+  let mut use_fork_pool = can_spawn &&
+    c_cli_is_windows() == 0 &&
+    drv_env_str(world, "PION_NO_FORK_EMIT") != "1" &&
+    drv_env_str(world, "PION_WS_PAR_MIN_PKG_BYTES").length() == 0 &&
+    drv_env_str(world, "PION_WS_PAR_MAX_ANC_BYTES").length() == 0 &&
+    drv_env_str(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER").length() == 0
+  let fork_pids : Array[Int64] = []
+  let fork_live_rds : Array[Int64] = []
+  let mut fork_tasks_wr : Int64 = -1L
+  let mut fork_events_rd : Int64 = -1L
+  let fork_inflight_idxs : Array[Int] = []
+  let mut fork_in_flight = 0
   let scale_out = drv_scale_metrics_path(world)
   let want_scale = scale_out.length() > 0
   let strict_par = drv_strict_parallel(world)
@@ -24850,18 +25281,20 @@ fn drv_ws_run_dag_ex(
     dag_miss_pkgs = dag_miss_pkgs + 1
     dag_parent_compiled = dag_parent_compiled + 1
     if want_scale {
-      if pkg_src_bytes[idx] < min_pkg_bytes {
-        dag_parent_small = dag_parent_small + 1
-      } else if drv_ws_should_fallback_parent(
-        world,
-        nodes,
-        topo_order,
-        trans_dep_topo,
-        was_preexisting_hit,
-        idx,
-        max_workers,
-      ) {
-        dag_parent_anc_fallback = dag_parent_anc_fallback + 1
+      if !use_fork_pool {
+        if pkg_src_bytes[idx] < min_pkg_bytes {
+          dag_parent_small = dag_parent_small + 1
+        } else if drv_ws_should_fallback_parent(
+          world,
+          nodes,
+          topo_order,
+          trans_dep_topo,
+          was_preexisting_hit,
+          idx,
+          max_workers,
+        ) {
+          dag_parent_anc_fallback = dag_parent_anc_fallback + 1
+        }
       }
       m_impl_steps = m_impl_steps + cr.tc.scale_impl_steps
       m_lower_steps = m_lower_steps + cr.tc.scale_lower_steps
@@ -25079,160 +25512,7 @@ fn drv_ws_run_dag_ex(
     unlock_dependents(idx)
   }
 
-  let reap_one_worker = fn() -> Bool {
-    let done_h = c_cli_wait_any_ws_worker()
-    if done_h <= 0L {
-      // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
-      // an incomplete DAG; disable spawning and re-queue all in-flight packages.
-      can_spawn = false
-      note_worker_degrade("worker_wait_failed")
-      let mut ri = 0
-      while ri < inflight_idxs.length() {
-        let ridx = inflight_idxs[ri]
-        if ridx >= 0 && ridx < n && ridx < min_fail_idx {
-          drv_ws_insert_sorted(ready_miss, ridx)
-        } else if ridx < 0 {
-          let bid = -(ridx + 1)
-          if bid >= 0 && bid < qbe_batches_tmps.length() {
-            drv_remove_files(world, qbe_batches_tmps[bid], 0)
-            requeue_qbe_batch(bid)
-          }
-        }
-        ri = ri + 1
-      }
-      while inflight_handles.length() > 0 {
-        let _ = inflight_handles.pop()
-        let _ = inflight_idxs.pop()
-      }
-      pkg_in_flight = 0
-      qbe_in_flight = 0
-      return false
-    }
-    let rc = c_cli_last_ws_worker_rc()
-    let mut found_pos = -1
-    let mut fi = 0
-    while fi < inflight_handles.length() {
-      if inflight_handles[fi] == done_h {
-        found_pos = fi
-        break
-      }
-      fi = fi + 1
-    }
-    if found_pos < 0 {
-      return true
-    }
-    let raw_idx = inflight_idxs[found_pos]
-    let last_pos = inflight_handles.length() - 1
-    inflight_handles[found_pos] = inflight_handles[last_pos]
-    inflight_idxs[found_pos] = inflight_idxs[last_pos]
-    let _ = inflight_handles.pop()
-    let _ = inflight_idxs.pop()
-    if raw_idx < 0 {
-      qbe_in_flight = qbe_in_flight - 1
-      let bid = -(raw_idx + 1)
-      if bid < 0 || bid >= qbe_batches_res.length() {
-        return true
-      }
-      if rc == 86 {
-        can_spawn = false
-        drv_remove_files(world, qbe_batches_tmps[bid], 0)
-        requeue_qbe_batch(bid)
-        return true
-      }
-      let res_path = qbe_batches_res[bid]
-      if rc == 0 {
-        let res_ok = match fs_read(world, res_path) {
-          Ok(t) => drv_starts_with(t, "OK")
-          Err(_) => false
-        }
-        if res_ok {
-          if min_fail_idx == n && qbe_err.length() == 0 {
-            let batch_priv : Map[String, String] = Map::new()
-            match drv_publish_unit_objs_pinned(
-              world,
-              qbe_batches_tmps[bid],
-              qbe_batches_objs[bid],
-              pin=Some(pin),
-              sha_memo=Some(dag_sha_memo),
-              priv_objs_out=Some(batch_priv),
-            ) {
-              Err(pub_err) => qbe_err = pub_err
-              Ok(published) => {
-                let b_idxs = qbe_batches_idxs[bid]
-                let b_ssas = qbe_batches_ssas[bid]
-                let b_objs = qbe_batches_objs[bid]
-                let b_chunks = qbe_batches_is_chunk[bid]
-                let mut ji = 0
-                while ji < b_idxs.length() {
-                  if b_chunks[ji] {
-                    let _ = fs_remove(world, b_ssas[ji])
-                  }
-                  let bj = b_idxs[ji]
-                  if !published {
-                    pkg_unpinned[bj] = true
-                    match batch_priv.get(b_objs[ji]) {
-                      Some(priv_p) => {
-                        let olist = pkg_obj_lists[bj]
-                        let mut oi = 0
-                        while oi < olist.length() {
-                          if olist[oi] == b_objs[ji] {
-                            olist[oi] = priv_p
-                          }
-                          oi = oi + 1
-                        }
-                      }
-                      None => ()
-                    }
-                  }
-                  let ferr = finish_pkg_qbe_if_done(bj)
-                  if ferr != "" && qbe_err.length() == 0 {
-                    qbe_err = ferr
-                  }
-                  ji = ji + 1
-                }
-              }
-            }
-          } else {
-            drv_remove_files(world, qbe_batches_tmps[bid], 0)
-            let b_idxs = qbe_batches_idxs[bid]
-            let mut ji = 0
-            while ji < b_idxs.length() {
-              release_pkg_sf_lock(b_idxs[ji])
-              ji = ji + 1
-            }
-          }
-        } else {
-          can_spawn = false
-          drv_remove_files(world, qbe_batches_tmps[bid], 0)
-          requeue_qbe_batch(bid)
-        }
-      } else {
-        drv_remove_files(world, qbe_batches_tmps[bid], 0)
-        if qbe_err.length() == 0 {
-          match fs_read(world, res_path) {
-            Ok(t) =>
-              if drv_starts_with(t, "ERR\n") {
-                qbe_err = slice_str(t, 4, t.length())
-              } else {
-                qbe_err = "qbe --obj-batch failed with exit code " + rc.to_string()
-              }
-            Err(_) => {
-              // Abnormal worker exit without ERR result: degrade gracefully so
-              // drv_compile_missed compiles these items cleanly.
-              can_spawn = false
-              requeue_qbe_batch(bid)
-            }
-          }
-        }
-      }
-      return true
-    }
-    pkg_in_flight = pkg_in_flight - 1
-    let idx = raw_idx
-    if idx < 0 || idx >= n {
-      return true
-    }
-    let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
+  let handle_pkg_worker_result = fn(idx : Int, rc : Int, res_path : String) -> Unit {
     if rc == 87 {
       // The worker recorded the package's compile-time builtin requests
       // (`embed_drv.pion`): build it again under its `K1`, still under its
@@ -25246,7 +25526,7 @@ fn drv_ws_run_dag_ex(
             min_fail_idx = idx
           }
           fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))
-          return true
+          return
         }
         Some((k1, res)) if k1 != pkg_keys[idx] => {
           pkg_embed[idx] = res
@@ -25260,7 +25540,7 @@ fn drv_ws_run_dag_ex(
       if idx < min_fail_idx {
         drv_ws_insert_sorted(ready_miss, idx)
       }
-      return true
+      return
     }
     if rc == 86 {
       // Image identity mismatch or watch_parent failure: degrade deterministically to serial.
@@ -25269,7 +25549,7 @@ fn drv_ws_run_dag_ex(
       if idx < min_fail_idx {
         drv_ws_insert_sorted(ready_miss, idx)
       }
-      return true
+      return
     }
     let node = nodes[topo_order[idx]]
     let key = pkg_keys[idx]
@@ -25624,6 +25904,7 @@ fn drv_ws_run_dag_ex(
               min_fail_idx = idx
             }
             fail_diag[idx] = slice_str(res_txt, 5, res_txt.length())
+            fail_from_worker[idx] = true
             handled_diag_or_err = true
           } else if drv_starts_with(res_txt, "ERR\n") {
             release_pkg_sf_lock(idx)
@@ -25644,10 +25925,483 @@ fn drv_ws_run_dag_ex(
         }
       }
     }
+  }
+
+  let finish_reaped_ws_worker = fn(done_h : Int64, rc : Int) -> Unit {
+    let mut found_pos = -1
+    let mut fi = 0
+    while fi < inflight_handles.length() {
+      if inflight_handles[fi] == done_h {
+        found_pos = fi
+        break
+      }
+      fi = fi + 1
+    }
+    if found_pos < 0 {
+      return
+    }
+    let raw_idx = inflight_idxs[found_pos]
+    let last_pos = inflight_handles.length() - 1
+    inflight_handles[found_pos] = inflight_handles[last_pos]
+    inflight_idxs[found_pos] = inflight_idxs[last_pos]
+    let _ = inflight_handles.pop()
+    let _ = inflight_idxs.pop()
+    if raw_idx < 0 {
+      qbe_in_flight = qbe_in_flight - 1
+      let bid = -(raw_idx + 1)
+      if bid < 0 || bid >= qbe_batches_res.length() {
+        return
+      }
+      if rc == 86 {
+        can_spawn = false
+        drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        requeue_qbe_batch(bid)
+        return
+      }
+      let res_path = qbe_batches_res[bid]
+      if rc == 0 {
+        let res_ok = match fs_read(world, res_path) {
+          Ok(t) => drv_starts_with(t, "OK")
+          Err(_) => false
+        }
+        if res_ok {
+          if min_fail_idx == n && qbe_err.length() == 0 {
+            let batch_priv : Map[String, String] = Map::new()
+            match drv_publish_unit_objs_pinned(
+              world,
+              qbe_batches_tmps[bid],
+              qbe_batches_objs[bid],
+              pin=Some(pin),
+              sha_memo=Some(dag_sha_memo),
+              priv_objs_out=Some(batch_priv),
+            ) {
+              Err(pub_err) => qbe_err = pub_err
+              Ok(published) => {
+                let b_idxs = qbe_batches_idxs[bid]
+                let b_ssas = qbe_batches_ssas[bid]
+                let b_objs = qbe_batches_objs[bid]
+                let b_chunks = qbe_batches_is_chunk[bid]
+                let mut ji = 0
+                while ji < b_idxs.length() {
+                  if b_chunks[ji] {
+                    let _ = fs_remove(world, b_ssas[ji])
+                  }
+                  let bj = b_idxs[ji]
+                  if !published {
+                    pkg_unpinned[bj] = true
+                    match batch_priv.get(b_objs[ji]) {
+                      Some(priv_p) => {
+                        let olist = pkg_obj_lists[bj]
+                        let mut oi = 0
+                        while oi < olist.length() {
+                          if olist[oi] == b_objs[ji] {
+                            olist[oi] = priv_p
+                          }
+                          oi = oi + 1
+                        }
+                      }
+                      None => ()
+                    }
+                  }
+                  let ferr = finish_pkg_qbe_if_done(bj)
+                  if ferr != "" && qbe_err.length() == 0 {
+                    qbe_err = ferr
+                  }
+                  ji = ji + 1
+                }
+              }
+            }
+          } else {
+            drv_remove_files(world, qbe_batches_tmps[bid], 0)
+            let b_idxs = qbe_batches_idxs[bid]
+            let mut ji = 0
+            while ji < b_idxs.length() {
+              release_pkg_sf_lock(b_idxs[ji])
+              ji = ji + 1
+            }
+          }
+        } else {
+          can_spawn = false
+          drv_remove_files(world, qbe_batches_tmps[bid], 0)
+          requeue_qbe_batch(bid)
+        }
+      } else {
+        drv_remove_files(world, qbe_batches_tmps[bid], 0)
+        if qbe_err.length() == 0 {
+          match fs_read(world, res_path) {
+            Ok(t) =>
+              if drv_starts_with(t, "ERR\n") {
+                qbe_err = slice_str(t, 4, t.length())
+              } else {
+                qbe_err = "qbe --obj-batch failed with exit code " + rc.to_string()
+              }
+            Err(_) => {
+              // Abnormal worker exit without ERR result: degrade gracefully so
+              // drv_compile_missed compiles these items cleanly.
+              can_spawn = false
+              requeue_qbe_batch(bid)
+            }
+          }
+        }
+      }
+      return
+    }
+    pkg_in_flight = pkg_in_flight - 1
+    let idx = raw_idx
+    if idx < 0 || idx >= n {
+      return
+    }
+    handle_pkg_worker_result(idx, rc, stage_dir + "/res_" + idx.to_string() + ".txt")
+  }
+
+  let reap_one_worker = fn() -> Bool {
+    let done_h = c_cli_wait_any_ws_worker()
+    if done_h <= 0L {
+      // Wait failure (e.g. ECHILD under SIGCHLD=SIG_IGN): never silently return
+      // an incomplete DAG; disable spawning and re-queue all in-flight packages.
+      can_spawn = false
+      note_worker_degrade("worker_wait_failed")
+      let mut ri = 0
+      while ri < inflight_idxs.length() {
+        let ridx = inflight_idxs[ri]
+        if ridx >= 0 && ridx < n && ridx < min_fail_idx {
+          drv_ws_insert_sorted(ready_miss, ridx)
+        } else if ridx < 0 {
+          let bid = -(ridx + 1)
+          if bid >= 0 && bid < qbe_batches_tmps.length() {
+            drv_remove_files(world, qbe_batches_tmps[bid], 0)
+            requeue_qbe_batch(bid)
+          }
+        }
+        ri = ri + 1
+      }
+      while inflight_handles.length() > 0 {
+        let _ = inflight_handles.pop()
+        let _ = inflight_idxs.pop()
+      }
+      pkg_in_flight = 0
+      qbe_in_flight = 0
+      return false
+    }
+    finish_reaped_ws_worker(done_h, c_cli_last_ws_worker_rc())
+    true
+  }
+
+  let shutdown_fork_pool = fn() -> Unit {
+    c_cli_fork_live_clear()
+    let mut lri = 0
+    while lri < fork_live_rds.length() {
+      if fork_live_rds[lri] >= 0L {
+        c_cli_fd_close(fork_live_rds[lri])
+      }
+      lri = lri + 1
+    }
+    while fork_live_rds.length() > 0 {
+      let _ = fork_live_rds.pop()
+    }
+    if fork_tasks_wr >= 0L {
+      c_cli_fd_close(fork_tasks_wr)
+      fork_tasks_wr = -1L
+    }
+    if fork_events_rd >= 0L {
+      c_cli_fd_close(fork_events_rd)
+      fork_events_rd = -1L
+    }
+    let mut fi = 0
+    while fi < fork_pids.length() {
+      let _ = c_cli_wait_worker(fork_pids[fi])
+      fi = fi + 1
+    }
+    while fork_pids.length() > 0 {
+      let _ = fork_pids.pop()
+    }
+  }
+
+  let abort_fork_pool = fn() -> Unit {
+    shutdown_fork_pool()
+    use_fork_pool = false
+    let mut ri = 0
+    while ri < fork_inflight_idxs.length() {
+      let ridx = fork_inflight_idxs[ri]
+      if ridx >= 0 && ridx < n && ridx < min_fail_idx {
+        drv_ws_insert_sorted(ready_miss, ridx)
+      }
+      ri = ri + 1
+    }
+    while fork_inflight_idxs.length() > 0 {
+      let _ = fork_inflight_idxs.pop()
+    }
+    fork_in_flight = 0
+  }
+
+  let ensure_fork_pool = fn() -> Bool {
+    if fork_pids.length() > 0 {
+      return true
+    }
+    if !use_fork_pool || !can_spawn {
+      return false
+    }
+    let mut rem_pkgs = 0
+    let mut rem_bytes : Int64 = 0L
+    let mut ri = 0
+    while ri < n {
+      if !pkg_done[ri] {
+        rem_pkgs = rem_pkgs + 1
+        rem_bytes = rem_bytes + pkg_src_bytes[ri]
+      }
+      ri = ri + 1
+    }
+    if rem_bytes < 2048L {
+      return false
+    }
+    let cap_w = if max_workers > 12 { 12 } else { max_workers }
+    let nk = if cap_w < rem_pkgs { cap_w } else { rem_pkgs }
+    if nk < 2 {
+      return false
+    }
+    if !ensure_stage() {
+      use_fork_pool = false
+      return false
+    }
+    let tp = c_cli_pipe(1)
+    let ep = if tp < 0L { -1L } else { c_cli_pipe(0) }
+    if ep < 0L {
+      if tp >= 0L {
+        c_cli_fd_close(tp >> 32)
+        c_cli_fd_close(tp & 4294967295L)
+      }
+      use_fork_pool = false
+      return false
+    }
+    let tasks_rd = tp >> 32
+    let tasks_wr = tp & 4294967295L
+    let events_rd = ep >> 32
+    let events_wr = ep & 4294967295L
+    let parent = c_cli_getpid()
+    c_cli_fork_live_clear()
+    while fork_pids.length() < nk {
+      let lp = c_cli_pipe(0)
+      if lp < 0L {
+        break
+      }
+      let live_rd = lp >> 32
+      let live_wr = lp & 4294967295L
+      let pid = c_cli_fork_worker()
+      if pid == 0L {
+        c_cli_fd_close(tasks_wr)
+        c_cli_fd_close(events_rd)
+        c_cli_fd_close(live_rd)
+        let mut pl = 0
+        while pl < fork_live_rds.length() {
+          if fork_live_rds[pl] >= 0L {
+            c_cli_fd_close(fork_live_rds[pl])
+          }
+          pl = pl + 1
+        }
+        // Drop every inherited flock lock fd so parent unlocks release immediately
+        // and no live worker holds any `.lock` fd in `/proc/<pid>/fd`.
+        if stage_lock_fd >= 0L {
+          c_cli_fd_close(stage_lock_fd)
+        }
+        if ssa_stage_lock_fd >= 0L {
+          c_cli_fd_close(ssa_stage_lock_fd)
+        }
+        let mut cur_pin_opt : Option[DrvCasPinSession] = Some(pin)
+        while true {
+          match cur_pin_opt {
+            None => break
+            Some(cp) => {
+              if cp.lock_handle >= 0L {
+                c_cli_fd_close(cp.lock_handle)
+              }
+              if cp.priv_obj_stage.lock_fd >= 0L {
+                c_cli_fd_close(cp.priv_obj_stage.lock_fd)
+              }
+              cur_pin_opt = cp.handoff
+            }
+          }
+        }
+        let mut li = 0
+        while li < pkg_sf_locks.length() {
+          if pkg_sf_locks[li] >= 0L {
+            c_cli_fd_close(pkg_sf_locks[li])
+          }
+          li = li + 1
+        }
+        if c_cli_watch_parent(parent) < 0 {
+          c_cli_exit_worker(86)
+        }
+        let rc = drv_ws_fork_worker_loop(
+          world,
+          parent,
+          tasks_rd,
+          events_wr,
+          stage_dir,
+          nodes,
+          topo_order,
+          trans_dep_topo,
+          trans.topo_names,
+          stub_paths,
+          stub_texts,
+          was_preexisting_hit,
+          loaded_imported,
+          pkg_cwd,
+          cache_dir,
+          ssa_stage_dir,
+          is_wasm,
+          release,
+          is_lib_only,
+          qbe_target,
+          entry_symbol,
+          no_main,
+          init_symbol,
+          j2_mask,
+          emit_syms,
+          no_inline_rc,
+          chunk_fp,
+          keep_native_ssa,
+          want_reach,
+          want_scale,
+          n,
+        )
+        c_cli_exit_worker(rc)
+      }
+      c_cli_fd_close(live_wr)
+      if pid < 0L {
+        c_cli_fd_close(live_rd)
+        break
+      }
+      fork_pids.push(pid)
+      fork_live_rds.push(live_rd)
+      c_cli_fork_live_add(live_rd)
+    }
+    c_cli_fd_close(tasks_rd)
+    c_cli_fd_close(events_wr)
+    if fork_pids.length() == 0 {
+      c_cli_fork_live_clear()
+      c_cli_fd_close(tasks_wr)
+      c_cli_fd_close(events_rd)
+      use_fork_pool = false
+      return false
+    }
+    fork_tasks_wr = tasks_wr
+    fork_events_rd = events_rd
+    true
+  }
+
+  let write_fork_task = fn(idx : Int) -> Bool {
+    let task_path = stage_dir + "/fork_task_" + idx.to_string() + ".txt"
+    let res_path = stage_dir + "/fork_res_" + idx.to_string() + ".txt"
+    let _ = fs_remove(world, res_path)
+    let sb = StringBuilder()
+    sb.write_string("KEY\t")
+    sb.write_string(pkg_keys[idx])
+    sb.write_char('\n')
+    if pkg_k0[idx].length() > 0 {
+      sb.write_string("K0\t")
+      sb.write_string(pkg_k0[idx])
+      sb.write_char('\n')
+    }
+    sb.write_string("SSA\t")
+    sb.write_string(drv_ws_spec_escape(pkg_ssa_paths[idx]))
+    sb.write_char('\n')
+    sb.write_string("SIG\t")
+    sb.write_string(drv_ws_spec_escape(pkg_sig_paths[idx]))
+    sb.write_char('\n')
+    sb.write_string("SPLIT\t")
+    sb.write_string(if allow_split && pin.lock_handle >= 0L && pkg_chunk_retries[idx] < 2 { "1\n" } else { "0\n" })
+    if pkg_embed[idx].reqs_text.length() > 0 {
+      sb.write_string("EMBED_PRE\t")
+      sb.write_string(embed_hex_encode(embed_res_pack(pkg_embed[idx])))
+      sb.write_char('\n')
+    }
+    let bad_keys = dag_bad_chunks.keys()
+    let mut bi = 0
+    while bi < bad_keys.length() {
+      sb.write_string("BAD_CHUNK\t")
+      sb.write_string(bad_keys[bi])
+      sb.write_char('\n')
+      bi = bi + 1
+    }
+    let deps = trans_dep_topo[idx]
+    let mut di = 0
+    while di < deps.length() {
+      let u = deps[di]
+      sb.write_string("DEP\t")
+      sb.write_string(u.to_string())
+      sb.write_char('\t')
+      sb.write_string(if was_preexisting_hit[u] { "1\t" } else { "0\t" })
+      sb.write_string(drv_ws_spec_escape(stub_paths[u]))
+      sb.write_char('\n')
+      di = di + 1
+    }
+    drv_write_text_atomic(world, task_path, sb.to_string())
+  }
+
+  let reap_one_fork_event = fn() -> Bool {
+    if fork_in_flight <= 0 || fork_events_rd < 0L {
+      return false
+    }
+    let done_idx = c_cli_pipe_get_watched(fork_events_rd)
+    if done_idx < 0 || done_idx >= n {
+      abort_fork_pool()
+      note_worker_degrade(if done_idx == -2 { "fork_worker_died" } else { "fork_pool_eof" })
+      return false
+    }
+    let mut found_pos = -1
+    let mut fi = 0
+    while fi < fork_inflight_idxs.length() {
+      if fork_inflight_idxs[fi] == done_idx {
+        found_pos = fi
+        break
+      }
+      fi = fi + 1
+    }
+    if found_pos < 0 {
+      return true
+    }
+    let last_pos = fork_inflight_idxs.length() - 1
+    fork_inflight_idxs[found_pos] = fork_inflight_idxs[last_pos]
+    let _ = fork_inflight_idxs.pop()
+    fork_in_flight = fork_in_flight - 1
+    let res_path = stage_dir + "/fork_res_" + done_idx.to_string() + ".txt"
+    let rc = match fs_read(world, res_path) {
+      Ok(t) =>
+        if drv_starts_with(t, "OK\n") {
+          0
+        } else if drv_starts_with(t, "DIAG\n") {
+          1
+        } else if drv_starts_with(t, "ERR\n") {
+          2
+        } else if drv_starts_with(t, "RETRY87\n") {
+          87
+        } else if drv_starts_with(t, "RETRY86\n") {
+          86
+        } else {
+          255
+        }
+      Err(_) => 255
+    }
+    handle_pkg_worker_result(done_idx, rc, res_path)
+    if !can_spawn {
+      abort_fork_pool()
+      return false
+    }
     true
   }
 
   let reap_ready_qbe_workers = fn() -> Unit {
+    if fork_pids.length() > 0 {
+      // Never call waitpid(-1) while persistent fork workers are alive.
+      while qbe_in_flight > 0 {
+        let done_h = c_cli_try_wait_any_ws_worker()
+        if done_h <= 0L {
+          break
+        }
+        finish_reaped_ws_worker(done_h, c_cli_last_ws_worker_rc())
+      }
+      return
+    }
     while qbe_in_flight > 0 {
       let mut any_ready = false
       let mut fi = 0
@@ -25687,14 +26441,14 @@ fn drv_ws_run_dag_ex(
           // keep at least one worker slot free for package compilation so QBE
           // overlap never fills all `max_workers` slots with `pkg_in_flight == 0`.
           let eff_limit = if reserve_pkg_slot &&
-            pkg_in_flight == 0 &&
+            (pkg_in_flight + fork_in_flight) == 0 &&
             slot_limit >= max_workers &&
             max_workers > 1 {
             max_workers - 1
           } else {
             slot_limit
           }
-          if (pkg_in_flight + qbe_in_flight) >= eff_limit {
+          if (pkg_in_flight + fork_in_flight + qbe_in_flight) >= eff_limit {
             break
           }
           // Avoid spawning a QBE wrapper worker (and creating ws_stage) for tiny workspaces:
@@ -25718,7 +26472,7 @@ fn drv_ws_run_dag_ex(
             rmi = rmi + 1
           }
           let flush_locked = has_locked_pend &&
-            (sf_barrier_pkg.length() > 0 || rem_src_bytes >= 32768L || pkg_in_flight > 0)
+            (sf_barrier_pkg.length() > 0 || rem_src_bytes >= 32768L || pkg_in_flight > 0 || fork_in_flight > 0)
           let min_qbe_bytes = if qbe_overlap_has_env {
             qbe_overlap_env_min
           } else if stage_inited {
@@ -25859,8 +26613,8 @@ fn drv_ws_run_dag_ex(
           inflight_idxs.push(-(bid + 1))
           qbe_in_flight = qbe_in_flight + 1
           dag_qbe_overlapped = dag_qbe_overlapped + b_idxs.length()
-          if pkg_in_flight + qbe_in_flight > dag_max_concurrent_workers {
-            dag_max_concurrent_workers = pkg_in_flight + qbe_in_flight
+          if pkg_in_flight + fork_in_flight + qbe_in_flight > dag_max_concurrent_workers {
+            dag_max_concurrent_workers = pkg_in_flight + fork_in_flight + qbe_in_flight
           }
         }
       }
@@ -25911,6 +26665,9 @@ fn drv_ws_run_dag_ex(
       }
       if found_bp {
         sf_barrier_fired = true
+        if fork_pids.length() > 0 {
+          abort_fork_pool()
+        }
         maybe_spawn_qbe_workers(max_workers, false)
         while qbe_in_flight > 0 {
           if !reap_one_worker() {
@@ -25924,11 +26681,77 @@ fn drv_ws_run_dag_ex(
     while ready_miss.length() > 0 && ready_miss[ready_miss.length() - 1] >= min_fail_idx {
       let _ = ready_miss.pop()
     }
-    if pkg_in_flight == 0 && ready_miss.length() == 0 {
+    if pkg_in_flight == 0 && fork_in_flight == 0 && ready_miss.length() == 0 {
       if qbe_in_flight > 0 && qbe_pend_idxs.length() > 0 {
         maybe_spawn_qbe_workers(max_workers, false)
       }
       break
+    }
+    if use_fork_pool && fork_pids.length() == 0 && pkg_in_flight == 0 && ready_miss.length() >= 2 {
+      let _ = ensure_fork_pool()
+    }
+    if fork_pids.length() > 0 {
+      reap_ready_qbe_workers()
+      while ready_miss.length() > 0 &&
+        fork_in_flight < fork_pids.length() &&
+        (fork_in_flight + qbe_in_flight) < max_workers {
+        let mut pick_pos = -1
+        let mut pick_crit : Int64 = -1L
+        let mut pick_bytes : Int64 = -1L
+        let mut ri = 0
+        while ri < ready_miss.length() {
+          let cand = ready_miss[ri]
+          if cand < min_fail_idx {
+            let cb = crit_bytes[cand]
+            let sz = pkg_src_bytes[cand]
+            if cb > pick_crit || (cb == pick_crit && sz > pick_bytes) {
+              pick_crit = cb
+              pick_bytes = sz
+              pick_pos = ri
+            }
+          }
+          ri = ri + 1
+        }
+        if pick_pos < 0 {
+          break
+        }
+        let idx = drv_ws_remove_at(ready_miss, pick_pos)
+        if !write_fork_task(idx) {
+          drv_ws_insert_sorted(ready_miss, idx)
+          abort_fork_pool()
+          break
+        }
+        let put_rc = c_cli_pipe_put(fork_tasks_wr, idx)
+        if put_rc == 1 {
+          // Non-blocking task pipe full (EAGAIN): re-queue and reap one event first.
+          drv_ws_insert_sorted(ready_miss, idx)
+          break
+        } else if put_rc < 0 {
+          // EPIPE / fatal write error (all workers died): degrade deterministically.
+          drv_ws_insert_sorted(ready_miss, idx)
+          abort_fork_pool()
+          note_worker_degrade("fork_pool_epipe")
+          break
+        }
+        fork_inflight_idxs.push(idx)
+        fork_in_flight = fork_in_flight + 1
+        dag_worker_dispatched = dag_worker_dispatched + 1
+        if pkg_in_flight + fork_in_flight + qbe_in_flight > dag_max_concurrent_workers {
+          dag_max_concurrent_workers = pkg_in_flight + fork_in_flight + qbe_in_flight
+        }
+      }
+      if fork_in_flight > 0 {
+        maybe_spawn_qbe_workers(max_workers, true)
+        let _ = reap_one_fork_event()
+        continue
+      }
+      if ready_miss.length() > 0 {
+        maybe_spawn_qbe_workers(max_workers - 1, true)
+        let idx = drv_ws_pop_front(ready_miss)
+        compile_in_proc(idx)
+        continue
+      }
+      continue
     }
     if pkg_in_flight == 0 && (!can_spawn || ready_miss.length() < 2 || count_worth_ready() == 0) {
       maybe_spawn_qbe_workers(max_workers - 1, true)
@@ -26106,6 +26929,10 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  // Shut down persistent CoW fork workers immediately so their memory and CPUs
+  // are freed for any remaining QBE batches and no children survive cleanup.
+  shutdown_fork_pool()
+
   // Wait for any remaining background QBE workers before publishing or cleaning up.
   while pkg_in_flight > 0 || qbe_in_flight > 0 {
     if !reap_one_worker() {
@@ -26154,6 +26981,51 @@ fn drv_ws_run_dag_ex(
     }
   }
   if min_fail_idx < n {
+    if fail_from_worker[min_fail_idx] && fail_diag[min_fail_idx].contains("E_PRIVATE_SYMBOL") {
+      // Cold error path (0 ms on normal builds): re-check the failing package
+      // in-process against full source-loaded cold-miss ancestors so `--json`
+      // `E_PRIVATE_SYMBOL` edits match `--jobs 1` byte-for-byte.
+      let fdeps = trans_dep_topo[min_fail_idx]
+      let mut fdi = 0
+      while fdi < fdeps.length() {
+        let u = fdeps[fdi]
+        loaded_imported[u] = None
+        if pkg_was_miss[u] {
+          was_preexisting_hit[u] = false
+        }
+        fdi = fdi + 1
+      }
+      let fnode = nodes[topo_order[min_fail_idx]]
+      let f_imports = drv_ensure_ws_imports_mode_ex(
+        world,
+        nodes,
+        topo_order,
+        trans_dep_topo,
+        stub_paths,
+        stub_texts,
+        was_preexisting_hit,
+        loaded_imported,
+        min_fail_idx,
+        pkg_cwd,
+        None,
+        None,
+      )
+      let (fcr, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, fnode) }), Some(pkg_embed[min_fail_idx]), fn() {
+        check_source_files_with_imports_mapped(
+          fnode.name,
+          fnode.paths,
+          fnode.sources,
+          f_imports,
+          fnode.dep_aliases,
+          fnode.deps,
+          true,
+          false,
+        )
+      })
+      if fcr.diagnostics.length() > 0 {
+        fail_diag[min_fail_idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, fcr.diagnostics))
+      }
+    }
     release_all_sf_locks()
     drv_remove_files(world, qbe_all_tmps, 0)
     cleanup_stage_dir()
@@ -27454,6 +28326,7 @@ fn drv_build_nodes_objects_entry(
     init_symbol=init_symbol,
     use_ext_simd=use_ext_simd,
     force_keep_ssa=force_keep_ssa,
+    ssa_stage_lock_fd=ssa_stage.lock_fd,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -38856,6 +39729,7 @@ fn drv_build_needed_objects(
     qbe_overlap_opt,
     use_ext_simd=use_ext_simd,
     want_reach=want_reach,
+    ssa_stage_lock_fd=needed_ssa_stage.lock_fd,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
