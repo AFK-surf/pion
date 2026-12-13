@@ -418,6 +418,41 @@ sel(Ins i, AddrNums *tn, Fn *fn)
 		}
 		break;
 	}
+	case Octz:
+	case Oclz: {
+		/* Baseline x86-64 only (no BMI1 tzcnt / ABM lzcnt).
+		 * bsf/bsr set ZF on a zero source and leave their
+		 * destination undefined, so a cmove supplies the
+		 * defined result for 0 (N = 32 or 64):
+		 *   ctz: n = N;      t = bsf a;  to = ZF ? n : t
+		 *   clz: n = 2N - 1; t = bsr a;  to = (ZF ? n : t) ^ (N - 1)
+		 * For a != 0, bsr is 31 - clz (63 - clz), and xor with
+		 * N - 1 maps it back; 2N - 1 maps to N. Nothing between
+		 * the bsf/bsr and the cmove writes the flags: the
+		 * constant is materialized before them and the
+		 * register allocator only inserts mov/xchg. */
+		int nb = KWIDE(k) ? 64 : 32;
+		Ref a = i.arg[0], n, t, r;
+
+		n = newtmp("isel", k, fn);
+		t = newtmp("isel", k, fn);
+		r = i.to;
+		if (i.op == Oclz) {
+			r = newtmp("isel", k, fn);
+			emit(Oxor, k, i.to, r, getcon(nb - 1, fn));
+		}
+		emit(Oxselieq, k, r, n, t);
+		emit(i.op == Octz ? Oxbsf : Oxbsr, k, t, a, R);
+		i1 = curi;
+		emit(Ocopy, k, n, getcon(i.op == Octz ? nb : 2 * nb - 1, fn), R);
+		if (rtype(a) == RCon || rslot(a, fn) != -1) {
+			r0 = newtmp("isel", k, fn);
+			i1->arg[0] = r0;
+			emit(Ocopy, k, r0, a, R);
+			fixarg(&curi->arg[0], k, curi, fn);
+		}
+		break;
+	}
 	case Osar:
 	case Oshr:
 	case Oshl:
@@ -1465,6 +1500,7 @@ amd64_hoist_consts(Fn *fn)
 			while (pos > 0) {
 				int op = d->ins[pos - 1].op;
 				if (op == Oxcmp || op == Oxtest
+				 || op == Oxbsf || op == Oxbsr
 				 || INRANGE(op, Oflag, Oflag1)
 				 || isxsel(op))
 					pos--;

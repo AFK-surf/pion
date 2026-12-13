@@ -89,6 +89,39 @@ def safeDiv (cls : Cls) (op : BinOp) (a b : BitVec 64) : Prop :=
 instance (cls : Cls) (op : BinOp) (a b : BitVec 64) : Decidable (safeDiv cls op a b) := by
   unfold safeDiv; infer_instance
 
+/-- SWAR population count of all 64 bits (`popcnt64`). -/
+def popcntBV (v : BitVec 64) : BitVec 64 :=
+  let a := v - ((v >>> 1) &&& 6148914691236517205#64)
+  let b := (a &&& 3689348814741910323#64) + ((a >>> 2) &&& 3689348814741910323#64)
+  let c := (b + (b >>> 4)) &&& 1085102592571150095#64
+  (c * 72340172838076673#64) >>> 56
+
+/-- The bit a `W` operand of `ctz` gets above its 32 bits, so that 0 counts 32. -/
+def ctzSent : Cls → BitVec 64
+  | .W => 4294967296#64
+  | .L => 0#64
+
+/-- `ctz`, defined at 0 (32 / 64): the ones of `(x & -x) - 1` (`ctz_cls`). -/
+def ctzC (cls : Cls) (v : BitVec 64) : BitVec 64 :=
+  let x := maskC cls v ||| ctzSent cls
+  popcntBV ((x &&& (0#64 - x)) - 1#64)
+
+/-- The 32 high zeros of a `W` operand of `clz`. -/
+def clzBias : Cls → BitVec 64
+  | .W => 32#64
+  | .L => 0#64
+
+/-- `clz`, defined at 0 (32 / 64): the zeros of `x` smeared right (`clz_cls`). -/
+def clzC (cls : Cls) (v : BitVec 64) : BitVec 64 :=
+  let x0 := maskC cls v
+  let x1 := x0 ||| (x0 >>> 1)
+  let x2 := x1 ||| (x1 >>> 2)
+  let x3 := x2 ||| (x2 >>> 4)
+  let x4 := x3 ||| (x3 >>> 8)
+  let x5 := x4 ||| (x4 >>> 16)
+  let x6 := x5 ||| (x5 >>> 32)
+  popcntBV (x6 ^^^ -1#64) - clzBias cls
+
 /-- QBE unary operators (`vendor/qbe/fold.c`); the result has class `cls`. -/
 def evalUn (cls : Cls) : UnOp → BitVec 64 → BitVec 64
   | .Copy, v => maskC cls v
@@ -99,6 +132,8 @@ def evalUn (cls : Cls) : UnOp → BitVec 64 → BitVec 64
   | .ExtUH, v => maskC cls (extU 16 v)
   | .ExtSW, v => maskC cls (extS 32 v)
   | .ExtUW, v => maskC cls (extU 32 v)
+  | .Ctz, v => maskC cls (ctzC cls v)
+  | .Clz, v => maskC cls (clzC cls v)
 
 /-- QBE binary operators (`vendor/qbe/fold.c`); `none` exactly when the
 operation traps (division by zero, signed `MIN / -1`). Operands are read at
@@ -393,6 +428,26 @@ theorem sar_sa (c : Cls) (a : Std.I64) (b : Std.U64) :
 
 /-! ## The constant evaluator is exact -/
 
+theorem u64_shr_lit (a n : Std.U64) (h : n.val < 64) : Pion.U64.shr a n = ok ⟨a.bv >>> n.val⟩ := by
+  simp only [Pion.U64.shr, h, ↓reduceIte]
+
+theorem popcnt64_spec (v : Std.U64) : popcnt64 v = ok ⟨popcntBV v.bv⟩ := by
+  simp only [popcnt64, u64_shr_lit _ 1#u64 (by decide), u64_shr_lit _ 2#u64 (by decide),
+    u64_shr_lit _ 4#u64 (by decide), u64_shr_lit _ 56#u64 (by decide), bind_ok]
+  rfl
+
+theorem ctz_cls_spec (c : Cls) (v : Std.U64) : ctz_cls c v = ok ⟨ctzC c v.bv⟩ := by
+  cases c <;>
+  · simp only [ctz_cls, mask_cls_spec, bind_ok, popcnt64_spec]
+    rfl
+
+theorem clz_cls_spec (c : Cls) (v : Std.U64) : clz_cls c v = ok ⟨clzC c v.bv⟩ := by
+  cases c <;>
+  · simp only [clz_cls, mask_cls_spec, bind_ok, popcnt64_spec, u64_shr_lit _ 1#u64 (by decide),
+      u64_shr_lit _ 2#u64 (by decide), u64_shr_lit _ 4#u64 (by decide), u64_shr_lit _ 8#u64 (by decide),
+      u64_shr_lit _ 16#u64 (by decide), u64_shr_lit _ 32#u64 (by decide)]
+    rfl
+
 theorem eval_un_const_sound (cls : Cls) (op : UnOp) (v : Std.U64) :
     eval_un_const cls op v = ok ⟨evalUn cls op v.bv⟩ := by
   cases op
@@ -412,6 +467,8 @@ theorem eval_un_const_sound (cls : Cls) (op : UnOp) (v : Std.U64) :
     simp
   · simp only [eval_un_const, evalUn, mask_cls_spec, Pion.U64.band, bv_m32, and_low]
     simp
+  · simp only [eval_un_const, evalUn, ctz_cls_spec, mask_cls_spec, bind_ok]
+  · simp only [eval_un_const, evalUn, clz_cls_spec, mask_cls_spec, bind_ok]
 
 theorem bool_u64_spec (b : Bool) : bool_u64 b = ok ⟨b2v b⟩ := by
   cases b <;> rfl
@@ -1750,7 +1807,7 @@ def binArgCls (op : BinOp) (cls : Cls) (n : Nat) : Cls :=
 /-- Class at which the operand of `cls op a` is read (`unop_arg_cls`). -/
 def unArgCls (op : UnOp) (cls : Cls) : Cls :=
   match op with
-  | .Copy | .Neg => cls
+  | .Copy | .Neg | .Ctz | .Clz => cls
   | _ => .W
 
 def setReg (regs : Nat → BitVec 64) (t : Std.I32) (v : BitVec 64) : Nat → BitVec 64 :=

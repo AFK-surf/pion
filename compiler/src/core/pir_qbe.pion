@@ -2529,7 +2529,8 @@ fn pir_emit_pure_builtin(
       _ => false
     }
     let cls = if is64 { "l" } else { "w" }
-    let res = if g.target_wasm {
+    // `ctz`/`clz` are QBE ops on all targets (defined at 0: 32/64); `popcnt` is Wasm-only.
+    let res = if g.target_wasm || m != "count_ones" {
       let op = if m == "count_ones" { "popcnt" } else if m == "trailing_zeros" { "ctz" } else { "clz" }
       let t = qbe_tmp(g)
       qbe_emit5(g, t, " =", cls, " " + op + " ", oreg)
@@ -2540,48 +2541,8 @@ fn pir_emit_pure_builtin(
       } else {
         qval(t, TInt)
       }
-    } else if m == "count_ones" {
-      qval(qbe_emit_swar_popcnt(g, oreg, is64), TInt)
-    } else if m == "trailing_zeros" {
-      let neg = qbe_tmp(g)
-      qbe_emit5(g, neg, " =", cls, " sub 0, ", oreg)
-      let lsb = qbe_tmp(g)
-      pir_emit7(g, lsb, " =", cls, " and ", oreg, ", ", neg)
-      let mm = qbe_tmp(g)
-      pir_emit6(g, mm, " =", cls, " sub ", lsb, ", 1")
-      qval(qbe_emit_swar_popcnt(g, mm, is64), TInt)
     } else {
-      let sh1 = qbe_tmp(g)
-      pir_emit6(g, sh1, " =", cls, " shr ", oreg, ", 1")
-      let s1 = qbe_tmp(g)
-      pir_emit7(g, s1, " =", cls, " or ", oreg, ", ", sh1)
-      let sh2 = qbe_tmp(g)
-      pir_emit6(g, sh2, " =", cls, " shr ", s1, ", 2")
-      let s2 = qbe_tmp(g)
-      pir_emit7(g, s2, " =", cls, " or ", s1, ", ", sh2)
-      let sh4 = qbe_tmp(g)
-      pir_emit6(g, sh4, " =", cls, " shr ", s2, ", 4")
-      let s3 = qbe_tmp(g)
-      pir_emit7(g, s3, " =", cls, " or ", s2, ", ", sh4)
-      let sh8 = qbe_tmp(g)
-      pir_emit6(g, sh8, " =", cls, " shr ", s3, ", 8")
-      let s4 = qbe_tmp(g)
-      pir_emit7(g, s4, " =", cls, " or ", s3, ", ", sh8)
-      let sh16 = qbe_tmp(g)
-      pir_emit6(g, sh16, " =", cls, " shr ", s4, ", 16")
-      let s5 = qbe_tmp(g)
-      pir_emit7(g, s5, " =", cls, " or ", s4, ", ", sh16)
-      let mut smeared = s5
-      if is64 {
-        let sh32 = qbe_tmp(g)
-        qbe_emit4(g, sh32, " =l shr ", s5, ", 32")
-        let s6 = qbe_tmp(g)
-        qbe_emit5(g, s6, " =l or ", s5, ", ", sh32)
-        smeared = s6
-      }
-      let inv = qbe_tmp(g)
-      pir_emit6(g, inv, " =", cls, " xor ", smeared, ", -1")
-      qval(qbe_emit_swar_popcnt(g, inv, is64), TInt)
+      qval(qbe_emit_swar_popcnt(g, oreg, is64), TInt)
     }
     pir_drop_temps(pe, temps)
     return res
@@ -4001,12 +3962,12 @@ fn pir_oob_expr_key(pe : PirEmit, e : LExpr) -> String {
 }
 
 ///|
-fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr) -> Bool {
+fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr, width : Int64) -> Bool {
   if pe.bce_proven.length() == 0 { return false }
   let ckey = pir_container_key(e0)
   if ckey.length() == 0 { return false }
   match pir_resolve_lin_idx(e1, pe.bce_lin_env) {
-    Some((iv, sc, off)) => pe.bce_proven.contains(pir_bce_guard_key(ckey, iv, sc, off))
+    Some((iv, sc, off)) => pe.bce_proven.contains(pir_bce_guard_key(ckey, iv, sc, off, width))
     None => false
   }
 }
@@ -4029,7 +3990,7 @@ fn pir_emit_container_checked_dp(
   let g = pe.g
   let ckey = pir_container_key(e0)
   let hoisted = if ckey.length() > 0 { pe.hoisted_arr_hdrs.get(ckey) } else { None }
-  if !pir_is_bce_proven(pe, e0, e1) {
+  if !pir_is_bce_proven(pe, e0, e1, 1L) {
     let oob_pfx = if cont_reg.length() > 0 { cont_reg } else { ckey }
     let oob_key = oob_pfx + ":" + il
     let ek = pir_oob_expr_key(pe, e1)
@@ -8245,9 +8206,20 @@ fn pir_try_emit_while_bce(
       other => (other, None)
     }
   }
-  let (cond_is_le, iv, rhs_e) = match lt_cond {
-    LBin(op, LVar(iv_n, TInt), r, _) if op == "<" || op == "<=" => (op == "<=", iv_n, r)
+  let (cond_is_le, iv, rhs_full, cond_k) = match lt_cond {
+    LBin(op, LVar(iv_n, TInt), r, _) if op == "<" || op == "<=" => (op == "<=", iv_n, r, 0L)
+    LBin(op, LBin("+", LVar(iv_n, TInt), kx, _), r, _) if op == "<" || op == "<=" => match pir_const_i64_of(kx) {
+      Some(k) if k >= 0L && k <= 65536L => (op == "<=", iv_n, r, k)
+      _ => return false
+    }
     _ => return false
+  }
+  let (rhs_e, rhs_adj) = match rhs_full {
+    LBin(aop, LVar(bv, TInt), cx, _) if aop == "+" || aop == "-" => match pir_const_i64_of(cx) {
+      Some(c) if c >= 0L && c <= 65536L => (LVar(bv, TInt), if aop == "-" { 0L - c } else { c })
+      _ => return false
+    }
+    other => (other, 0L)
   }
   if !pe.mut_vars.contains(iv) || pe.mut_param_set.contains(iv) || g.boxed_mut_vars.contains(iv) { return false }
   match pe.slot_tys.get(iv) { Some(TInt) => (); _ => return false }
@@ -8357,13 +8329,13 @@ fn pir_try_emit_while_bce(
   }
   pir_collect_bce_guards_block(wm.wbody, iv, pe.hoisted_arr_hdrs, pe.mut_vars, Map([]), guards, seen)
   if guards.length() == 0 { return false }
-  let mut static_proven = const_step == 1L && !cond_is_le && bound_arr.length() > 0 &&
-    pir_iv_is_nonneg_before(outer_stmts, outer_idx, iv)
+  let mut static_proven = const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L &&
+    bound_arr.length() > 0 && pir_iv_is_nonneg_before(outer_stmts, outer_idx, iv)
   if static_proven {
     let mut sgi = 0
     while sgi < guards.length() {
       let gd = guards[sgi]
-      if gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L {
+      if gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L {
         static_proven = false
         break
       }
@@ -8372,6 +8344,7 @@ fn pir_try_emit_while_bce(
   }
   if has_ecb && !static_proven { return false }
   let do_unroll4 = !has_ecb && step_idx == last_idx && const_step == 1L && !cond_is_le &&
+    cond_k == 0L && rhs_adj == 0L &&
     wm.prefix.length() == 0 && (match extra_cond { None => true; Some(_) => false }) &&
     pir_block_can_unroll4(g, wm.wbody)
   if !static_proven || do_unroll4 {
@@ -8427,12 +8400,16 @@ fn pir_try_emit_while_bce(
       qbe_emit3(g, bl, " =l extsw ", bw)
       bl
     }
-    eff_bnd_l = if cond_is_le {
+    let adj_bnd_l = if rhs_adj == 0L { bnd_l } else {
+      let ab = qbe_tmp(g)
+      qbe_emit4(g, ab, " =l add ", bnd_l, ", " + rhs_adj.to_string())
+      ab
+    }
+    let eff_k = (if cond_is_le { 1L } else { 0L }) - cond_k
+    eff_bnd_l = if eff_k == 0L { adj_bnd_l } else {
       let eb = qbe_tmp(g)
-      qbe_emit4(g, eb, " =l add ", bnd_l, ", 1")
+      qbe_emit4(g, eb, " =l add ", adj_bnd_l, ", " + eff_k.to_string())
       eb
-    } else {
-      bnd_l
     }
     let mut all_ok = qbe_tmp(g)
     let c_lt = qbe_tmp(g)
@@ -8440,6 +8417,14 @@ fn pir_try_emit_while_bce(
     qbe_emit4(g, c_0, " =w csgel ", iv0_l, ", 0")
     qbe_emit5(g, c_lt, " =w csltl ", iv0_l, ", ", eff_bnd_l)
     qbe_emit5(g, all_ok, " =w and ", c_0, ", ", c_lt)
+    if rhs_adj != 0L {
+      let (c_hi, c_lo, n1, n2) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+      qbe_emit4(g, c_hi, " =w cslel ", adj_bnd_l, ", 2147483647")
+      qbe_emit4(g, c_lo, " =w csgel ", adj_bnd_l, ", -2147483648")
+      qbe_emit5(g, n1, " =w and ", all_ok, ", ", c_hi)
+      qbe_emit5(g, n2, " =w and ", n1, ", ", c_lo)
+      all_ok = n2
+    }
     if bound_hoisted_len_l.length() > 0 {
       let c_i32 = qbe_tmp(g)
       let nxt = qbe_tmp(g)
@@ -8467,12 +8452,14 @@ fn pir_try_emit_while_bce(
     // When `const_step == 1 && !cond_is_le`, `max_iv_l + 1 == eff_bnd_l` which is
     // already guaranteed `<= INT32_MAX` (either `extsw` of an `Int32`, or checked
     // by `c_i32` above for hoisted `Array.length()`).
-    if !(const_step == 1L && !cond_is_le) {
-      let max_after = if const_step == 1L {
+    // With `iv + k` in the condition, `max_iv_l + const_step + k` (the
+    // condition on the first failing `iv`) must not wrap either.
+    if !(const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L) {
+      let max_after = if const_step == 1L && cond_k == 0L {
         eff_bnd_l
       } else {
         let ma = qbe_tmp(g)
-        qbe_emit5(g, ma, " =l add ", max_iv_l, ", ", const_step.to_string())
+        qbe_emit5(g, ma, " =l add ", max_iv_l, ", ", (const_step + cond_k).to_string())
         ma
       }
       let c_noov = qbe_tmp(g)
@@ -8495,14 +8482,16 @@ fn pir_try_emit_while_bce(
         qbe_emit5(g, sc, " =l mul ", max_iv_l, ", ", gd.scale.to_string())
         sc
       }
-      let max_idx = if gd.offset == 0L {
+      // Last byte touched: `max_iv * scale + offset + width - 1`.
+      let last_off = gd.offset + gd.width - 1L
+      let max_idx = if last_off == 0L {
         scaled
       } else {
         let mi = qbe_tmp(g)
-        qbe_emit5(g, mi, " =l add ", scaled, ", ", gd.offset.to_string())
+        qbe_emit5(g, mi, " =l add ", scaled, ", ", last_off.to_string())
         mi
       }
-      if gd.scale > 1L || gd.offset > 0L {
+      if gd.scale > 1L || last_off > 0L {
         let c_ov = qbe_tmp(g)
         let nxt1 = qbe_tmp(g)
         qbe_emit4(g, c_ov, " =w cslel ", max_idx, ", 2147483647")

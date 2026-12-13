@@ -132,6 +132,20 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 		}
 		break;
 	}
+	case Octz:
+	case Oclz: {
+		/* Defined at zero: ctz/clz of 0 is the class width (32 / 64). */
+		uint n = w ? 64 : 32;
+		uint64_t v = w ? l.u : (uint32_t)l.u;
+		x = 0;
+		if (op == Octz)
+			while (x < n && !(v >> x & 1))
+				x++;
+		else
+			while (x < n && !(v >> (n - 1 - x) & 1))
+				x++;
+		break;
+	}
 	case Oextsb: x = (int8_t)l.u;   break;
 	case Oextub: x = (uint8_t)l.u;  break;
 	case Oextsh: x = (int16_t)l.u;  break;

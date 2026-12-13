@@ -1501,6 +1501,15 @@ emitins(Ins i, EF *e)
 		break;
 	}
 
+	case Oxbsf:
+	case Oxbsr: {
+		/* bsf/bsr r, r/m: [REX.W] 0F BC/BD /r */
+		RmOp s = ref_to_rm(i.arg[0], 0, e);
+		assert(isreg(i.to));
+		emit_modrm(0, is64, 0, 0x0f, i.op == Oxbsf ? 0xbc : 0xbd, hw_reg(i.to.val), s, 0, 0);
+		break;
+	}
+
 	case Ostorel:
 	case Ostorew:
 	case Ostoreh:

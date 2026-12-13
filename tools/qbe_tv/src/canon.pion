@@ -62,6 +62,8 @@ fn unop_tag(op : UnOp) -> Int {
     ExtUH => 6
     ExtSW => 7
     ExtUW => 8
+    Ctz => 9
+    Clz => 10
   }
 }
 
@@ -262,6 +264,44 @@ pub fn shift_amount(cls : Cls, b : UInt64) -> Int {
   }
 }
 
+///| SWAR population count of all 64 bits.
+pub fn popcnt64(v : UInt64) -> UInt64 {
+  let a = v - ((v >> 1) & 0x5555_5555_5555_5555UL)
+  let b = (a & 0x3333_3333_3333_3333UL) + ((a >> 2) & 0x3333_3333_3333_3333UL)
+  let c = (b + (b >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL
+  (c * 0x0101_0101_0101_0101UL) >> 56
+}
+
+///| `fold.c` `ctz`, defined at 0 (32 / 64): the trailing ones of
+///| `(x & -x) - 1`; a `W` operand gets bit 32 set so that 0 counts 32.
+pub fn ctz_cls(cls : Cls, v : UInt64) -> UInt64 {
+  let x = mask_cls(cls, v) | (
+    match cls {
+      W => 0x1_0000_0000UL
+      L => 0UL
+    }
+  )
+  popcnt64((x & (0UL - x)) - 1UL)
+}
+
+///| `fold.c` `clz`, defined at 0 (32 / 64): the zeros of `x` smeared right,
+///| less the 32 high zeros of a `W` operand.
+pub fn clz_cls(cls : Cls, v : UInt64) -> UInt64 {
+  let x0 = mask_cls(cls, v)
+  let x1 = x0 | (x0 >> 1)
+  let x2 = x1 | (x1 >> 2)
+  let x3 = x2 | (x2 >> 4)
+  let x4 = x3 | (x3 >> 8)
+  let x5 = x4 | (x4 >> 16)
+  let x6 = x5 | (x5 >> 32)
+  popcnt64(x6 ^ 0xFFFF_FFFF_FFFF_FFFFUL) - (
+    match cls {
+      W => 32UL
+      L => 0UL
+    }
+  )
+}
+
 pub fn bool_u64(b : Bool) -> UInt64 {
   if b {
     1UL
@@ -300,6 +340,8 @@ pub fn eval_un_const(cls : Cls, op : UnOp, v : UInt64) -> UInt64 {
     ExtUH => mask_cls(cls, v & 0xFFFFUL)
     ExtSW => mask_cls(cls, sext32(v))
     ExtUW => mask_cls(cls, v & 0xFFFF_FFFFUL)
+    Ctz => mask_cls(cls, ctz_cls(cls, v))
+    Clz => mask_cls(cls, clz_cls(cls, v))
   }
 }
 
@@ -511,9 +553,11 @@ pub fn vg_trunc_w(mut vg : ValGraph, v : Int) -> Int {
         }
       } else if k > 0 {
         vg_canon_un(mut vg, W, op, a)
-      } else {
+      } else if op == Neg {
         let ta = vg_trunc_w(mut vg, a)
         vg_canon_un(mut vg, W, op, ta)
+      } else {
+        vg_intern(mut vg, SUn(W, Copy, v))
       }
     }
     SBin(_, op, a, b) =>
@@ -551,6 +595,9 @@ pub fn vg_canon_un(mut vg : ValGraph, cls : Cls, op : UnOp, a : Int) -> Int {
       }
       _ => ()
     }
+    return vg_intern(mut vg, SUn(cls, op, a))
+  }
+  if op == Ctz || op == Clz {
     return vg_intern(mut vg, SUn(cls, op, a))
   }
   let k = unop_ext_bits(op)

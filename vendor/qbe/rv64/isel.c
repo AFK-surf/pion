@@ -172,11 +172,86 @@ selcmp(Ins i, int k, int op, Fn *fn)
 	fixarg(&icmp->arg[1], k, icmp, fn);
 }
 
+static void sel(Ins, Fn *);
+
+static Ref
+bitop(Ins *v, int *n, int op, Ref a, Ref b, Fn *fn)
+{
+	Ref r;
+
+	r = newtmp("isel", Kl, fn);
+	v[(*n)++] = (Ins){.op = op, .cls = Kl, .to = r, .arg = {a, b}};
+	return r;
+}
+
+static Ref
+bitpopcnt(Ins *v, int *n, Ref x, Fn *fn)
+{
+	Ref t;
+
+	t = bitop(v, n, Oshr, x, getcon(1, fn), fn);
+	t = bitop(v, n, Oand, t, getcon(0x5555555555555555LL, fn), fn);
+	x = bitop(v, n, Osub, x, t, fn);
+	t = bitop(v, n, Oshr, x, getcon(2, fn), fn);
+	t = bitop(v, n, Oand, t, getcon(0x3333333333333333LL, fn), fn);
+	x = bitop(v, n, Oand, x, getcon(0x3333333333333333LL, fn), fn);
+	x = bitop(v, n, Oadd, x, t, fn);
+	t = bitop(v, n, Oshr, x, getcon(4, fn), fn);
+	x = bitop(v, n, Oadd, x, t, fn);
+	x = bitop(v, n, Oand, x, getcon(0x0f0f0f0f0f0f0f0fLL, fn), fn);
+	x = bitop(v, n, Omul, x, getcon(0x0101010101010101LL, fn), fn);
+	return bitop(v, n, Oshr, x, getcon(56, fn), fn);
+}
+
+/* Baseline RV64GC has no Zbb ctz/clz: lower them to branch-free SWAR
+ * on 64 bits, keeping the defined results at 0 (32 / 64):
+ *   ctz x = popcount((x & -x) - 1), w: x = extuw x | 2^32
+ *   clz x = popcount(~smear(x)),     w: x = extuw x, result - 32 */
+static void
+selbitcount(Ins i, Fn *fn)
+{
+	Ins v[48];
+	int n, j, w, sh;
+	Ref x, t;
+
+	n = 0;
+	w = !KWIDE(i.cls);
+	x = i.arg[0];
+	if (w)
+		x = bitop(v, &n, Oextuw, x, R, fn);
+	if (i.op == Octz) {
+		if (w)
+			x = bitop(v, &n, Oor, x, getcon(0x100000000LL, fn), fn);
+		t = bitop(v, &n, Oneg, x, R, fn);
+		x = bitop(v, &n, Oand, x, t, fn);
+		x = bitop(v, &n, Osub, x, getcon(1, fn), fn);
+		x = bitpopcnt(v, &n, x, fn);
+	} else {
+		for (sh=1; sh<64; sh*=2) {
+			t = bitop(v, &n, Oshr, x, getcon(sh, fn), fn);
+			x = bitop(v, &n, Oor, x, t, fn);
+		}
+		x = bitop(v, &n, Oxor, x, getcon(-1, fn), fn);
+		x = bitpopcnt(v, &n, x, fn);
+		if (w)
+			x = bitop(v, &n, Osub, x, getcon(32, fn), fn);
+	}
+	v[n++] = (Ins){.op = Ocopy, .cls = i.cls, .to = i.to, .arg = {x, R}};
+	assert(n <= (int)(sizeof v / sizeof v[0]));
+	for (j=n-1; j>=0; j--)
+		sel(v[j], fn);
+}
+
 static void
 sel(Ins i, Fn *fn)
 {
 	Ins *i0;
 	int ck, cc;
+
+	if (i.op == Octz || i.op == Oclz) {
+		selbitcount(i, fn);
+		return;
+	}
 
 	if (INRANGE(i.op, Oalloc, Oalloc1)) {
 		i0 = curi - 1;
