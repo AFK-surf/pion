@@ -662,6 +662,19 @@ emitins(Ins i, E *e)
 			}
 		}
 		goto Table;
+	case Oxtest:
+		if (rtype(i.arg[0]) == RCon) {
+			con = &e->fn->con[i.arg[0].val];
+			if (con->type == CBits) {
+				val = KWIDE(i.cls) ? con->bits.i
+					: (int64_t)(int32_t)(uint32_t)con->bits.i;
+				if (val >= 0 && val <= 0x7f) {
+					emitf("testb %B0, %B1", &i, e);
+					break;
+				}
+			}
+		}
+		goto Table;
 	case Ocall:
 		/* calls simply have a weird syntax in AT&T
 		 * assembly... */
