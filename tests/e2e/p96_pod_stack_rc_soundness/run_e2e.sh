@@ -1293,3 +1293,106 @@ if command -v node >/dev/null 2>&1; then
   test "$WASM_C7" = "c7=enum-var-ok:330:enum-var-ok:440:enum-var-ok:550:enum-var-ok:660:770:23"
 fi
 echo "p96 Case 7 OK (enum variant & qualified/unqualified Option/Result beat aliases/free-fns; exact payload/ret verified)"
+
+# --- Case 8: P1C stack-allocated TEnum (mut-switch nested in LSIf P0 ASan/LSan, RC extract, Wasm32 Wide4) ---
+mkdir -p "$TMP_DIR/c8/src"
+cat <<'P8' > "$TMP_DIR/c8/pion.toml"
+[package]
+name = "p96_c8"
+version = "0.1.0"
+P8
+cat <<'P8' > "$TMP_DIR/c8/src/main.pion"
+enum Op8 {
+  Empty
+  Add(Int)
+  Mix(Int, Int)
+  Scale(Int)
+  Flag(Bool)
+  Wide4(Int, Int, Int, Int)
+}
+
+enum Msg8 {
+  NoMsg
+  Text(String)
+  Pair(String, Int)
+}
+
+fn eval_op8(op : Op8, seed : Int) -> Int {
+  match op {
+    Empty => seed + 1
+    Add(v) => v + seed + 3
+    Mix(u, v) => (u ^ v) + seed + 5
+    Scale(s) => s * 3 + seed + 7
+    Flag(b) => if b { seed + 11 } else { seed - 11 }
+    Wide4(a, b, c, d) => a + b + c + d + seed
+  }
+}
+
+fn extract_msg8(m : Msg8) -> String {
+  match m {
+    NoMsg => ""
+    Text(s) => s
+    Pair(s, _) => s
+  }
+}
+
+fn run_p0_mut_switch(c1 : Bool, code_in : Int) -> Int {
+  let mut code = code_in
+  let op = if c1 {
+    let x = code + 1
+    Add(x)
+  } else {
+    match code {
+      0 => Add(10)
+      1 => Mix(20, 30)
+      2 => Scale(40)
+      3 => Add(50)
+      _ => Empty
+    }
+  }
+  code = code + 1
+  eval_op8(op, code)
+}
+
+pub fn main(w : World) -> Unit {
+  let mut acc = 0
+  let mut i = 0
+  while i < 2000 {
+    let c1 = (i & 7) == 0
+    acc = (acc + run_p0_mut_switch(c1, i % 5)) & 0x3fffffff
+    let wop = Wide4(i & 7, (i + 1) & 7, (i + 2) & 7, (i + 3) & 7)
+    acc = (acc + eval_op8(wop, 1)) & 0x3fffffff
+    let fop = if (i & 1) == 0 { Flag((i & 2) == 0) } else { Empty }
+    acc = (acc + eval_op8(fop, 2)) & 0x3fffffff
+    i = i + 1
+  }
+  let mut rc_len = 0
+  let mut j = 0
+  while j < 200 {
+    let m = Text("p96-c8-" + j.to_string())
+    rc_len = rc_len + extract_msg8(m).length()
+    j = j + 1
+  }
+  io_println(w, "c8=" + acc.to_string() + ":" + rc_len.to_string())
+}
+P8
+CAS_C8="$TMP_DIR/cas_c8"
+PION_CACHE_DIR="$CAS_C8" "$PIONC" build --release -o "$TMP_DIR/c8_rel" "$TMP_DIR/c8"
+OUT_C8=$("$TMP_DIR/c8_rel")
+echo "p96 Case 8 native rel -> $OUT_C8"
+test "$OUT_C8" = "c8=115650:1890"
+if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+  PION_CACHE_DIR="$CAS_C8" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libc8_rel.a" "$TMP_DIR/c8"
+  "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libc8_rel.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c8_asan" 2>/dev/null \
+    || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libc8_rel.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/c8_asan"
+  ASAN_C8=$("$TMP_DIR/c8_asan")
+  echo "p96 Case 8 ASan/LSan rel -> $ASAN_C8"
+  test "$ASAN_C8" = "$OUT_C8"
+fi
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$CAS_C8" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/c8.wasm" "$TMP_DIR/c8"
+  WASM_C8=$(node "$WASM_RT" "$TMP_DIR/c8.wasm")
+  echo "p96 Case 8 wasm32 rel -> $WASM_C8"
+  test "$WASM_C8" = "$OUT_C8"
+fi
+echo "p96 Case 8 OK (P1C stack TEnum mut-switch LSIf + ASan/LSan 0-leak + RC extract + Wasm32 Wide4/Flag)"

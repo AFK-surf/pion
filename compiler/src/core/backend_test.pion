@@ -21860,3 +21860,347 @@ test "native zero-runtime-const package skips pion_once_call in init_consts" {
     "multi-dep main must still skip redundant self init_consts:\n" + multi_main_fn,
   )
 }
+
+///|
+enum P1cOp {
+  Empty
+  Add(Int)
+  Mix(Int, Int)
+  Scale(Int)
+  Flag(Bool)
+}
+
+///|
+fn p1c_eval_op(op : P1cOp, seed : Int) -> Int {
+  match op {
+    Empty => seed + 1
+    Add(v) => v + seed + 11
+    Mix(u, v) => (u ^ v) + seed + 19
+    Scale(s) => s * 3 + seed + 7
+    Flag(b) => if b { seed + 100 } else { seed - 100 }
+  }
+}
+
+///|
+enum P1cMsg {
+  NoMsg
+  Text(String)
+  Pair(String, Int)
+}
+
+///|
+fn p1c_msg_score(m : P1cMsg) -> Int {
+  match m {
+    NoMsg => 0
+    Text(s) => s.length()
+    Pair(s, n) => s.length() * 10 + n
+  }
+}
+
+///|
+fn p1c_msg_extract(m : P1cMsg) -> String {
+  match m {
+    NoMsg => ""
+    Text(s) => s
+    Pair(s, _) => s
+  }
+}
+
+///|
+fn p1c_esc_ret(x : Int) -> P1cOp {
+  if (x & 1) == 0 { Add(x) } else { Scale(x) }
+}
+
+///|
+fn p1c_esc_arr(x : Int) -> Int {
+  let op = if (x & 1) == 0 { Add(x) } else { Mix(x, x + 1) }
+  let xs = [op]
+  p1c_eval_op(xs[0], 5)
+}
+
+///|
+fn p1c_esc_clo(x : Int) -> () -> Int {
+  let op = if (x & 1) == 0 { Add(x) } else { Scale(x) }
+  fn() -> Int { p1c_eval_op(op, 7) }
+}
+
+///|
+test "p1c_stack_enum_general_and_if_chain" {
+  // 1. Runtime soundness: multi-branch LIte + LSIf POD TEnum, mixed unit/payload/bool,
+  //    loop O(1) stack frame (10,000 iterations), RC String fields (borrowed & computed),
+  //    and escaping fallbacks (return, array, closure).
+  let mut acc = 0
+  let mut i = 0
+  while i < 10000 {
+    let op_ite = if (i & 3) == 0 {
+      Add(i)
+    } else if (i & 3) == 1 {
+      Mix(i, i + 3)
+    } else if (i & 3) == 2 {
+      Scale(i)
+    } else {
+      Empty
+    }
+    acc = (acc + p1c_eval_op(op_ite, i)) & 0x3fffffff
+    // LSIf with statements in branches + Flag(Bool) mixed variant
+    let op_stmt = if (i & 3) == 0 {
+      let t = i + 2
+      Add(t)
+    } else if (i & 3) == 1 {
+      let u = i + 5
+      Mix(u, i)
+    } else if (i & 3) == 2 {
+      let f = (i & 4) == 0
+      Flag(f)
+    } else {
+      Empty
+    }
+    acc = (acc + p1c_eval_op(op_stmt, 3)) & 0x3fffffff
+    i = i + 1
+  }
+  assert_true(acc != 0, "loop checksum non-zero")
+
+  // RC String fields in single-point LCtor (borrowed anchor + computed String) + match extraction
+  let base_s = "hello-" + "world"
+  let mut rc_acc = 0
+  let mut j = 0
+  while j < 500 {
+    let m1 = Text(base_s)
+    let m2 = Pair("k=" + j.to_string(), j)
+    let m3 = Text("tmp-" + j.to_string())
+    rc_acc = rc_acc + p1c_msg_score(m1) + p1c_msg_score(m2) + p1c_msg_extract(m3).length()
+    j = j + 1
+  }
+  assert_true(rc_acc > 0, "rc enum loop score")
+  assert_eq(p1c_msg_extract(Text(base_s)), "hello-world")
+  assert_eq(p1c_eval_op(p1c_esc_ret(4), 1), 16)
+  assert_eq(p1c_eval_op(p1c_esc_ret(5), 1), 23)
+  assert_eq(p1c_esc_arr(6), 22)
+  assert_eq(p1c_esc_arr(7), 39)
+  assert_eq((p1c_esc_clo(8))(), 26)
+  assert_eq((p1c_esc_clo(9))(), 41)
+
+  // 2. SSA verification (Native & Wasm32): zero pion_alloc_uninit on non-escaping
+  //    single-point LCtor (POD + RC), LIte if/else-if/else chain, LSIf with
+  //    branch statements (single shared alloc8 & zero redundant phi), P0 mut-switch
+  //    nested in LSIf, Wasm32 >=4 payload fields (stk_hdr) + Flag(Bool)/unit mix,
+  //    direct call-arg LIte/LCtor, RC match-extract return, TEnum == escape,
+  //    generic TEnum[T], and recursive TEnum.
+  let ssa_src =
+    #|#derive(Eq)
+    #|enum Op {
+    #|  Empty
+    #|  Add(Int)
+    #|  Mix(Int, Int)
+    #|  Scale(Int)
+    #|  Flag(Bool)
+    #|  Wide4(Int, Int, Int, Int)
+    #|}
+    #|enum Msg {
+    #|  NoMsg
+    #|  Text(String)
+    #|  Pair(String, Int)
+    #|}
+    #|enum GenBox[T] {
+    #|  GEmpty
+    #|  GVal(T)
+    #|  GPair(T, Int)
+    #|}
+    #|enum RecE {
+    #|  RLit(Int)
+    #|  RAdd(RecE, Int)
+    #|}
+    #|fn eval_op(op : Op, seed : Int) -> Int {
+    #|  match op {
+    #|    Empty => seed
+    #|    Add(v) => v + seed
+    #|    Mix(u, v) => (u ^ v) + seed
+    #|    Scale(s) => s * 3 + seed
+    #|    Flag(b) => if b { seed + 1 } else { seed - 1 }
+    #|    Wide4(a, b, c, d) => a + b + c + d + seed
+    #|  }
+    #|}
+    #|fn msg_len(m : Msg) -> Int {
+    #|  match m {
+    #|    NoMsg => 0
+    #|    Text(s) => s.length()
+    #|    Pair(s, n) => s.length() + n
+    #|  }
+    #|}
+    #|fn gbox_int_score(b : GenBox[Int]) -> Int {
+    #|  match b {
+    #|    GEmpty => 0
+    #|    GVal(x) => x + 1
+    #|    GPair(x, y) => x + y
+    #|  }
+    #|}
+    #|fn rec_eval(e : RecE) -> Int {
+    #|  match e {
+    #|    RLit(n) => n
+    #|    RAdd(inner, k) => rec_eval(inner) + k
+    #|  }
+    #|}
+    #|pub fn noesc_ite(a : Int, b : Int, c : Int) -> Int {
+    #|  let op = if (a & 3) == 0 {
+    #|    Add(a)
+    #|  } else if (a & 3) == 1 {
+    #|    Mix(a, b)
+    #|  } else if (a & 3) == 2 {
+    #|    Scale(b)
+    #|  } else {
+    #|    Empty
+    #|  }
+    #|  eval_op(op, c)
+    #|}
+    #|pub fn noesc_lsif4(a : Int, b : Int, c : Int) -> Int {
+    #|  let op = if (a & 3) == 0 {
+    #|    let x = a + 1
+    #|    Add(x)
+    #|  } else if (a & 3) == 1 {
+    #|    let y = b + 2
+    #|    Mix(a, y)
+    #|  } else if (a & 3) == 2 {
+    #|    let z = c + 3
+    #|    Scale(z)
+    #|  } else {
+    #|    let w = a + b
+    #|    if (w & 1) == 0 { Flag(true) } else { Empty }
+    #|  }
+    #|  eval_op(op, c)
+    #|}
+    #|pub fn noesc_p0_mut_switch(c1 : Bool, code_in : Int) -> Int {
+    #|  let mut code = code_in
+    #|  let op = if c1 {
+    #|    let x = code + 1
+    #|    Add(x)
+    #|  } else if code == 0 {
+    #|    let t = code + 10
+    #|    Add(t)
+    #|  } else if code == 1 {
+    #|    let t = code + 20
+    #|    Mix(t, 30)
+    #|  } else if code == 2 {
+    #|    let t = code + 40
+    #|    Scale(t)
+    #|  } else if code == 3 {
+    #|    let t = code + 50
+    #|    Add(t)
+    #|  } else {
+    #|    Empty
+    #|  }
+    #|  code = code + 1
+    #|  eval_op(op, code)
+    #|}
+    #|pub fn noesc_p0_mut_match(c1 : Bool, code_in : Int) -> Int {
+    #|  let mut code = code_in
+    #|  let op = if c1 {
+    #|    let x = code + 1
+    #|    Add(x)
+    #|  } else {
+    #|    match code {
+    #|      0 => Add(10)
+    #|      1 => Mix(20, 30)
+    #|      2 => Scale(40)
+    #|      3 => Add(50)
+    #|      _ => Empty
+    #|    }
+    #|  }
+    #|  code = code + 1
+    #|  eval_op(op, code)
+    #|}
+    #|pub fn noesc_rc_single(s : String, n : Int) -> Int {
+    #|  let m = Pair(s, n)
+    #|  msg_len(m)
+    #|}
+    #|pub fn noesc_rc_extract(s : String) -> String {
+    #|  let m = Text("hi-" + s)
+    #|  match m {
+    #|    Text(t) => t
+    #|    _ => ""
+    #|  }
+    #|}
+    #|pub fn noesc_call_args(c : Bool, a : Int, b : Int, s : String) -> Int {
+    #|  let r1 = eval_op(if c { Add(a) } else { Empty }, b)
+    #|  let r2 = msg_len(Text("a" + s))
+    #|  r1 + r2
+    #|}
+    #|pub fn noesc_wide4(a : Int, b : Int, c : Int, d : Int) -> Int {
+    #|  let op = Wide4(a, b, c, d)
+    #|  eval_op(op, 1)
+    #|}
+    #|pub fn noesc_gen_rec(a : Int, b : Int) -> Int {
+    #|  let gb = if (a & 1) == 0 { GVal(a) } else { GPair(a, b) }
+    #|  let re = RAdd(RLit(a), b)
+    #|  gbox_int_score(gb) + rec_eval(re)
+    #|}
+    #|pub fn esc_eq(a : Int, b : Int) -> Bool {
+    #|  let o1 = Add(a)
+    #|  let o2 = Add(b)
+    #|  o1 == o2
+    #|}
+    #|pub fn esc_ret(a : Int) -> Op {
+    #|  let op = if (a & 1) == 0 { Add(a) } else { Scale(a) }
+    #|  op
+    #|}
+    #|pub fn esc_arr(a : Int) -> Int {
+    #|  let op = Add(a)
+    #|  let xs = [op]
+    #|  eval_op(xs[0], a)
+    #|}
+    #|pub fn esc_clo(a : Int) -> () -> Int {
+    #|  let op = Add(a)
+    #|  fn() -> Int { eval_op(op, a) }
+    #|}
+  match cli_compile_qbe_for_target("p1c_nat", ["p1c.pion"], [ssa_src], false, false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn_ite = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_ite(")
+      let fn_lsif = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_lsif4(")
+      let fn_p0 = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_p0_mut_switch(")
+      let fn_p0m = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_p0_mut_match(")
+      let fn_rc = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_rc_single(")
+      let fn_rce = j2_extract_fn(out.ssa, "export function l $pion_fn_noesc_rc_extract(")
+      let fn_ca = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_call_args(")
+      let fn_w4 = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_wide4(")
+      let fn_gr = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_gen_rec(")
+      let fn_eeq = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_eq(")
+      let fn_eret = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_ret(")
+      let fn_earr = j2_extract_fn(out.ssa, "export function w $pion_fn_esc_arr(")
+      let fn_eclo = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_clo(")
+      assert_true(fn_ite.length() > 0 && !fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_rc_dec"), "noesc_ite:\n" + fn_ite)
+      assert_true(fn_lsif.length() > 0 && !fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_rc_dec"), "noesc_lsif4:\n" + fn_lsif)
+      assert_eq(fn_lsif.split("alloc8 ").length() - 1, 1)
+      assert_true(!fn_lsif.contains("=l phi "), "noesc_lsif4 must emit 0 redundant phi:\n" + fn_lsif)
+      assert_true(fn_p0.length() > 0 && !fn_p0.contains("$pion_alloc_uninit") && !fn_p0.contains("$pion_rc_dec"), "noesc_p0_mut_switch:\n" + fn_p0)
+      assert_eq(fn_p0.split("alloc8 ").length() - 1, 1)
+      assert_true(!fn_p0.contains("=l phi "), "noesc_p0_mut_switch must emit 0 redundant phi:\n" + fn_p0)
+      assert_true(fn_p0m.length() > 0 && (!fn_p0m.contains("$pion_alloc_uninit") || fn_p0m.contains("$pion_rc_dec")), "noesc_p0_mut_match must not leak:\n" + fn_p0m)
+      assert_true(fn_rc.length() > 0 && !fn_rc.contains("$pion_alloc_uninit"), "noesc_rc_single:\n" + fn_rc)
+      assert_true(fn_rce.length() > 0 && !fn_rce.contains("$pion_alloc_uninit"), "noesc_rc_extract:\n" + fn_rce)
+      assert_true(fn_ca.length() > 0 && !fn_ca.contains("$pion_alloc_uninit"), "noesc_call_args:\n" + fn_ca)
+      assert_true(fn_w4.length() > 0 && !fn_w4.contains("$pion_alloc_uninit"), "noesc_wide4:\n" + fn_w4)
+      assert_true(fn_gr.length() > 0 && fn_gr.split("alloc8 ").length() - 1 == 2 && fn_gr.split("$pion_alloc_uninit").length() - 1 == 1 && fn_gr.contains("$pion_rc_dec"), "noesc_gen_rec:\n" + fn_gr)
+      assert_true(fn_eeq.contains("$pion_alloc_uninit"), "esc_eq must heap-alloc:\n" + fn_eeq)
+      assert_true(fn_eret.contains("$pion_alloc_uninit"), "esc_ret must heap-alloc:\n" + fn_eret)
+      assert_true(fn_earr.contains("$pion_alloc_uninit"), "esc_arr must heap-alloc:\n" + fn_earr)
+      assert_true(fn_eclo.contains("$pion_alloc_uninit"), "esc_clo must heap-alloc:\n" + fn_eclo)
+    }
+  }
+  match cli_compile_qbe_for_target("p1c_wasm", ["p1c.pion"], [ssa_src], false, true) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn_ite = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_ite(")
+      let fn_lsif = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_lsif4(")
+      let fn_rc = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_rc_single(")
+      let fn_w4 = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_wide4(")
+      assert_true(fn_ite.length() > 0 && fn_ite.contains("$__pion_rtw2_stk_box"), "wasm noesc_ite:\n" + fn_ite)
+      assert_true(!fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$__pion_rtw2_box"), "wasm noesc_ite no heap:\n" + fn_ite)
+      assert_true(fn_lsif.length() > 0 && fn_lsif.contains("$__pion_rtw2_stk_box"), "wasm noesc_lsif4:\n" + fn_lsif)
+      assert_true(!fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$__pion_rtw2_box"), "wasm noesc_lsif4 no heap:\n" + fn_lsif)
+      assert_true(fn_rc.length() > 0 && fn_rc.contains("$__pion_rtw2_stk_box"), "wasm noesc_rc_single:\n" + fn_rc)
+      assert_true(!fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$__pion_rtw2_box"), "wasm noesc_rc_single no heap:\n" + fn_rc)
+      assert_true(fn_w4.length() > 0 && fn_w4.contains("$__pion_rtw2_stk_hdr"), "wasm wide4 must use stk_hdr:\n" + fn_w4)
+      assert_true(!fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
+    }
+  }
+}

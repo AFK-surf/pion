@@ -1150,6 +1150,14 @@ pub fn mk_tree(d : Int) -> Tree {
   if d == 0 { Leaf } else { Node(mk_tree(d - 1), mk_tree(d - 1)) }
 }
 
+pub fn mk_rect(w : Int, h : Int) -> Shape {
+  Rect(w, h)
+}
+
+pub fn mk_msg(n : Int, s : String) -> Msg {
+  if n < 0 { Text(s) } else { Ping(n) }
+}
+
 pub fn count(t : Tree) -> Int {
   match t {
     Leaf => 1
@@ -1215,6 +1223,14 @@ pub struct Pair {
 
 pub fn mk_pair(a : String, b : String) -> Pair {
   Pair::{ a: a, b: b }
+}
+
+pub fn mk_lmsg(s : String) -> aa3lib::LMsg {
+  aa3lib::LMsg::LText(s)
+}
+
+pub fn mk_lrect(w : Int, h : Int) -> aa3lib::LShape {
+  aa3lib::LShape::LRect(w, h)
 }
 
 pub enum Shape {
@@ -1327,9 +1343,12 @@ echo "p89 aa3 xpkg symbol audit -> OK"
 python3 - "$TMP_DIR/aa3x_wasm.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
-m = re.search(r"function [^\n]*\$[A-Za-z0-9_]*aa3app[A-Za-z0-9_]*main\(.*?\n\}", ssa, re.S)
-assert m, "aa3app main not found"
-body = m.group(0)
+bodies = []
+for fn in ("main", "mk_lmsg", "mk_lrect"):
+    m = re.search(rf"function [^\n]*\$[A-Za-z0-9_]*aa3app[A-Za-z0-9_]*{fn}\(.*?\n\}}", ssa, re.S)
+    assert m, f"aa3app {fn} not found"
+    bodies.append(m.group(0))
+body = "\n".join(bodies)
 allocs = re.findall(r"\$pion_alloc_uninit\(w (\d+), w (\d+), l ([^)]+)\)", body)
 for k, tag, drop in re.findall(r"__pion_[A-Za-z0-9_]*w_box([234])\(w (\d+), l ([^,)]+),", body):
     allocs.append((str(int(k) * 8), tag, drop))

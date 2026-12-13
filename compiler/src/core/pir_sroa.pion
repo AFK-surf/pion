@@ -473,26 +473,18 @@ fn pir_struct_has_mut_field(si : StructInfo) -> Bool {
 
 ///|
 /// Returns true iff `ty` is a heap-represented immutable aggregate eligible for
-/// 24 B immortal stack allocation (unpacked immutable `TStruct`, unpacked
-/// `> 8 B TTuple`, or boxed `TOption`).
+/// 24 B immortal stack allocation (unpacked immutable `TStruct`, `> 8 B TTuple`,
+/// boxed `TOption`, standard boxed `TEnum`, or view).
 fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
   match ty {
     TStruct(sn, _) =>
       match pir_packed_val_info(g, ty) {
         Some(_) => false
-        None =>
-          match pir_lookup_struct_layout(g, sn) {
-            Some(si) => !pir_struct_has_mut_field(si)
-            None => false
-          }
+        None => match pir_lookup_struct_layout(g, sn) { Some(si) => !pir_struct_has_mut_field(si); None => false }
       }
-    TTuple(es) =>
-      es.length() >= 1 &&
-      (match pir_packed_val_info(g, ty) {
-        Some(_) => false
-        None => true
-      })
+    TTuple(es) => es.length() >= 1 && (match pir_packed_val_info(g, ty) { Some(_) => false; None => true })
     TOption(inner) => !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner)
+    TEnum(_, _) => qbe_ty_is_stack_enum(g, ty)
     TStrView | TBytesView | TImmBytesView => true
     _ => false
   }
@@ -502,11 +494,7 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
 fn pir_fn_has_stack_agg_param(g : QbeGen, finfo : FnInfo) -> Bool {
   let mut i = 0
   while i < finfo.param_tys.length() {
-    if i < finfo.decl.params.length() &&
-      !finfo.decl.params[i].is_mut &&
-      pir_ty_is_stack_agg_param(g, finfo.param_tys[i]) {
-      return true
-    }
+    if i < finfo.decl.params.length() && !finfo.decl.params[i].is_mut && pir_ty_is_stack_agg_param(g, finfo.param_tys[i]) { return true }
     i = i + 1
   }
   false
@@ -642,13 +630,41 @@ fn pir_try_emit_flat_get_stack_agg(
 }
 
 ///|
-/// Returns true iff `e` is a constructor literal eligible for 24 B immortal
-/// stack allocation (`flags = 3` or `11`, `+0 B libpionrt.a`).
-fn pir_can_stack_alloc_agg(g : QbeGen, e : LExpr) -> Bool {
+/// Returns true iff `e` (or `blk_opt` for POD `LSIf` branches) is eligible for
+/// 24 B immortal stack allocation (`flags = 3` RC or `11` POD, `+0 B libpionrt.a`).
+fn pir_can_stack_alloc_agg(
+  g : QbeGen,
+  e : LExpr,
+  pod_only~ : Bool = false,
+  blk_opt~ : Option[LBlock] = None,
+  mut_vars_opt~ : Option[Map[String, Bool]] = None,
+) -> Bool {
+  match blk_opt {
+    Some(blk) =>
+      return match blk.tail {
+        None => true
+        Some(LVar(vn, _)) if blk.stmts.length() > 0 =>
+          match blk.stmts[blk.stmts.length() - 1] {
+            LSIf(_, tb2, eb2, d2, ty2) if d2 == vn && (match mut_vars_opt { Some(mv) => !mv.contains(d2); None => true }) =>
+              qbe_ty_is_stack_enum(g, ty2) &&
+              pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(tb2), mut_vars_opt=mut_vars_opt) &&
+              pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(eb2), mut_vars_opt=mut_vars_opt)
+            _ => false
+          }
+        Some(te) => pir_can_stack_alloc_agg(g, te, pod_only=true)
+      }
+    None => ()
+  }
   match e {
-    LStruct(_, _, ty) => pir_ty_is_stack_agg_param(g, ty)
-    LTuple(_, ty) => pir_ty_is_stack_agg_param(g, ty)
-    LCtor("Option", "Some", args, ty) => args.length() == 1 && pir_ty_is_stack_agg_param(g, ty)
+    LStruct(_, _, ty) | LTuple(_, ty) if !pod_only => pir_ty_is_stack_agg_param(g, ty)
+    LCtor("Option", "Some", args, ty) if !pod_only => args.length() == 1 && pir_ty_is_stack_agg_param(g, ty)
+    LCtor(ek, vname, args, ty) =>
+      if pod_only { qbe_stack_enum_variant_is_pod(g, ek, vname, ty, args.length()) }
+      else { qbe_stack_enum_can_alloc_ctor(g, ek, vname, ty, args.length()) }
+    LIte(_, t, el, ty) =>
+      qbe_ty_is_stack_enum(g, ty) &&
+      pir_can_stack_alloc_agg(g, t, pod_only=true) &&
+      pir_can_stack_alloc_agg(g, el, pod_only=true)
     _ => false
   }
 }
@@ -1020,7 +1036,13 @@ fn pir_collect_agg_cands_pass1(
             _ => ()
           }
         }
-      LSIf(_, tb, eb, _, _) => {
+      LSIf(_, tb, eb, dest, ty) => {
+        if dest.length() > 0 && !mut_vars.contains(dest) && !cand_set.contains(dest) && qbe_ty_is_stack_enum(g, ty) &&
+          pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(mut_vars)) &&
+          pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(mut_vars)) {
+          cand_set.set(dest, true)
+          cand_order.push(dest)
+        }
         pir_collect_agg_cands_pass1(g, tb, mut_vars, bv_cands, cand_order, cand_set)
         pir_collect_agg_cands_pass1(g, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
@@ -1340,64 +1362,6 @@ fn pir_collect_noescape_local_aggs(
 }
 
 ///|
-/// Emits a 24-byte immortal stack object header with `rc = 1`, `tag`, `flags`
-/// (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN | PION_FLAG_DEEP_FROZEN` for
-/// POD aggregates with 0 RC fields, `3` otherwise), `drop = 0`, returning `%obj = %hdr + 24`.
-fn pir_alloc_stack_immortal_obj(g : QbeGen, payload_sz : Int, tag : Int, flags : Int) -> String {
-  let total = 24 + payload_sz
-  let hdr = qbe_tmp(g)
-  if g.target_wasm {
-    let obj = qbe_tmp(g)
-    let tf = (tag & 65535) | ((flags & 65535) << 16)
-    g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
-    qbe_emit(g, obj + " =l call $__pion_rtw2_stk_hdr(l " + hdr + ", w " + tf.to_string() + ")")
-    return obj
-  }
-  let p_meta = qbe_tmp(g)
-  let p_drp = qbe_tmp(g)
-  let obj = qbe_tmp(g)
-  let meta_word : Int64 = 1L | ((tag.to_int64() & 65535L) << 32) | ((flags.to_int64() & 65535L) << 48)
-  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
-  g.fn_allocs.write_string(" " + p_meta + " =l add " + hdr + ", 8\n storel " + meta_word.to_string() + ", " + p_meta + "\n")
-  g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
-  g.fn_allocs.write_string(" " + obj + " =l add " + hdr + ", 24\n")
-  obj
-}
-
-///|
-fn pir_emit_wasm_stk_box(g : QbeGen, tag : Int, flags : Int, lvals : Array[String]) -> String {
-  let n = lvals.length()
-  let hdr = qbe_tmp(g)
-  let obj = qbe_tmp(g)
-  let tf = (tag & 65535) | ((flags & 65535) << 16)
-  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + (24 + n * 8).to_string() + "\n")
-  let mut call_s = obj + " =l call $__pion_rtw2_stk_box" + n.to_string() + "(l " + hdr + ", w " + tf.to_string()
-  let mut i = 0
-  while i < n { call_s = call_s + ", l " + lvals[i]; i = i + 1 }
-  qbe_emit(g, call_s + ")")
-  obj
-}
-
-///|
-fn pir_emit_stack_fields_obj(g : QbeGen, tag : Int, flg : Int, vals : Array[String], tys : Array[Ty]) -> String {
-  let n = vals.length()
-  if g.target_wasm && n >= 2 && n <= 4 {
-    let lvals : Array[String] = []
-    let mut i = 0
-    while i < n { lvals.push(qbe_as_l(g, qval(vals[i], tys[i]))); i = i + 1 }
-    return pir_emit_wasm_stk_box(g, tag, flg, lvals)
-  }
-  let o = pir_alloc_stack_immortal_obj(g, if n == 0 { 8 } else { n * 8 }, tag, flg)
-  let mut i = 0
-  while i < n {
-    let fp = if i == 0 { o } else { let t = qbe_tmp(g); qbe_emit5(g, t, " =l add ", o, ", ", (i * 8).to_string()); t }
-    qbe_store_heap_slot(g, vals[i], fp, tys[i])
-    i = i + 1
-  }
-  o
-}
-
-///|
 /// Evaluates a single field of a stack-allocated aggregate:
 ///   - non-RC fields: borrowed evaluation (0 RC),
 ///   - RC fields with a borrowable immutable anchor: pinned borrowed read (0 RC),
@@ -1429,32 +1393,17 @@ fn pir_emit_stack_agg_field(
       let reg = pir_coerce_borrowed(pe, fv, fty, btemps)
       let mut bi = 0
       while bi < btemps.length() {
-        if use_call_temps {
-          pir_push_temp(pe, call_temps, btemps[bi].0, btemps[bi].1)
-        } else {
-          pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-            name: "__sagg_f",
-            ty: btemps[bi].1,
-            is_slot: false,
-            reg_or_slot: btemps[bi].0,
-          })
+        if use_call_temps { pir_push_temp(pe, call_temps, btemps[bi].0, btemps[bi].1) } else {
+          pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sagg_f", ty: btemps[bi].1, is_slot: false, reg_or_slot: btemps[bi].0 })
         }
         bi = bi + 1
       }
       reg
     }
     None => {
-      let fv = pir_emit_expr_owned(pe, fexpr)
-      let reg = qbe_coerce_val(g, fv, fty)
-      if use_call_temps {
-        pir_push_temp(pe, call_temps, reg, fty)
-      } else {
-        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-          name: "__sagg_f",
-          ty: fty,
-          is_slot: false,
-          reg_or_slot: reg,
-        })
+      let reg = qbe_coerce_val(g, pir_emit_expr_owned(pe, fexpr), fty)
+      if use_call_temps { pir_push_temp(pe, call_temps, reg, fty) } else {
+        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__sagg_f", ty: fty, is_slot: false, reg_or_slot: reg })
       }
       reg
     }
@@ -1462,91 +1411,107 @@ fn pir_emit_stack_agg_field(
 }
 
 ///|
-/// Emits a non-escaping `LStruct` / `> 8 B LTuple` / boxed `Option::Some` into
-/// a 24 B immortal stack header (`flags = 3`, `+0 B` in `libpionrt.a`).
+/// Emits a non-escaping `LStruct` / `> 8 B LTuple` / boxed `Option::Some` /
+/// standard boxed `TEnum` / POD `LIte` chain into a 24 B immortal stack header
+/// (`flags = 11` POD or `3` with RC fields, `+0 B` in `libpionrt.a`).
 fn pir_emit_stack_agg_val(
   pe : PirEmit,
   e : LExpr,
   use_call_temps : Bool,
   call_temps : Array[(String, Ty)],
+  shared_obj~ : String = "",
 ) -> QbeVal {
   let g = pe.g
   match e {
-    LStruct(_, fields, ty) =>
-      match ty {
-        TStruct(sn, targs) =>
-          match pir_lookup_struct_info_inst(g, sn, targs) {
-            Some(sinfo) => {
-              let n_fields = sinfo.field_names.length()
-              let vals : Array[String] = []
-              let mut is_pod = true
-              let mut i = 0
-              while i < n_fields {
-                if pir_needs_rc(g, sinfo.field_tys[i]) {
-                  is_pod = false
-                }
-                vals.push(
-                  pir_emit_stack_agg_field(
-                    pe,
-                    fields[i],
-                    sinfo.field_tys[i],
-                    use_call_temps,
-                    call_temps,
-                  ),
-                )
-                i = i + 1
-              }
-              let flg = if is_pod { 11 } else { 3 }
-              let obj = pir_emit_stack_fields_obj(g, 4, flg, vals, sinfo.field_tys)
-              g.immortal_regs.set(obj, true)
-              qval(obj, ty)
-            }
-            None => pir_emit_expr_owned(pe, e)
-          }
-        _ => pir_emit_expr_owned(pe, e)
-      }
-    LTuple(elems, ty) =>
-      match ty {
-        TTuple(etys) => {
-          let n = etys.length()
+    LStruct(_, fields, TStruct(sn, targs)) =>
+      match pir_lookup_struct_info_inst(g, sn, targs) {
+        Some(sinfo) => {
           let vals : Array[String] = []
           let mut is_pod = true
           let mut i = 0
-          while i < n {
-            if pir_needs_rc(g, etys[i]) {
-              is_pod = false
-            }
-            vals.push(pir_emit_stack_agg_field(pe, elems[i], etys[i], use_call_temps, call_temps))
+          while i < sinfo.field_names.length() {
+            if pir_needs_rc(g, sinfo.field_tys[i]) { is_pod = false }
+            vals.push(pir_emit_stack_agg_field(pe, fields[i], sinfo.field_tys[i], use_call_temps, call_temps))
             i = i + 1
           }
-          let flg = if is_pod { 11 } else { 3 }
-          let obj = pir_emit_stack_fields_obj(g, 4, flg, vals, etys)
+          let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, sinfo.field_tys)
           g.immortal_regs.set(obj, true)
-          qval(obj, ty)
+          qval(obj, TStruct(sn, targs))
         }
-        _ => pir_emit_expr_owned(pe, e)
+        None => pir_emit_expr_owned(pe, e)
       }
-    LCtor("Option", "Some", args, ty) =>
-      match ty {
-        TOption(inner) => {
-          let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
-          let pl = qbe_as_l(g, qval(preg, inner))
-          let flg = if !pir_needs_rc(g, inner) { 11 } else { 3 }
-          let obj = if g.target_wasm {
-            pir_emit_wasm_stk_box(g, 5, flg, ["1", pl])
+    LTuple(elems, TTuple(etys)) => {
+      let vals : Array[String] = []
+      let mut is_pod = true
+      let mut i = 0
+      while i < etys.length() {
+        if pir_needs_rc(g, etys[i]) { is_pod = false }
+        vals.push(pir_emit_stack_agg_field(pe, elems[i], etys[i], use_call_temps, call_temps))
+        i = i + 1
+      }
+      let obj = pir_emit_stack_fields_obj(g, 4, if is_pod { 11 } else { 3 }, vals, etys)
+      g.immortal_regs.set(obj, true)
+      qval(obj, TTuple(etys))
+    }
+    LCtor("Option", "Some", args, TOption(inner)) => {
+      let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
+      let obj = qbe_emit_stack_enum_obj(g, 1, if !pir_needs_rc(g, inner) { 11 } else { 3 }, [preg], [inner])
+      g.immortal_regs.set(obj, true)
+      qval(obj, TOption(inner))
+    }
+    LCtor(ek, vname, args, ty) =>
+      match qbe_stack_enum_variant_info(g, ek, vname, ty) {
+        Some((tag, ftys)) if ftys.length() == args.length() => {
+          if shared_obj.length() == 0 && args.length() == 0 {
+            let ename = match ty { TEnum(en, _) => en; _ => ek }
+            let sym = qbe_register_enum_const(g, pir_strip_local_pkg_name(g, ename), vname, tag)
+            let obj = qbe_tmp(g)
+            qbe_emit4(g, obj, " =l add ", sym, ", 24")
+            g.immortal_regs.set(obj, true)
+            return qval(obj, ty)
+          }
+          let vals : Array[String] = []
+          let mut is_pod = true
+          let mut i = 0
+          while i < args.length() {
+            if pir_needs_rc(g, ftys[i]) { is_pod = false }
+            vals.push(pir_emit_stack_agg_field(pe, args[i], ftys[i], use_call_temps, call_temps))
+            i = i + 1
+          }
+          let obj = if shared_obj.length() > 0 {
+            qbe_emit_stack_enum_into(g, shared_obj, tag, vals, ftys)
           } else {
-            let o = pir_alloc_stack_immortal_obj(g, 16, 5, flg)
-            g.fn_allocs.write_string(" storel 1, " + o + "\n")
-            let p1 = qbe_tmp(g)
-            qbe_emit4(g, p1, " =l add ", o, ", 8")
-            qbe_emit4(g, "storel ", pl, ", ", p1)
-            o
+            qbe_emit_stack_enum_obj(g, tag, if is_pod { 11 } else { 3 }, vals, ftys)
           }
           g.immortal_regs.set(obj, true)
           qval(obj, ty)
         }
         _ => pir_emit_expr_owned(pe, e)
       }
+    LIte(c, t, el, ty) => {
+      let so = if shared_obj.length() > 0 { shared_obj } else if !g.target_wasm { qbe_alloc_shared_stack_enum_obj(g, ty) } else { "" }
+      let l_then = qbe_lbl(g, "pir_ite_t")
+      let l_else = qbe_lbl(g, "pir_ite_e")
+      let l_end = qbe_lbl(g, "pir_ite_end")
+      pir_emit_cond_branch(pe, c, l_then, l_else)
+      qbe_emit_lbl(g, l_then)
+      pir_clear_oob_cache(pe)
+      let treg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, t, use_call_temps, call_temps, shared_obj=so), ty)
+      let t_pred = g.cur_lbl
+      qbe_emit_term2(g, "jmp ", l_end)
+      qbe_emit_lbl(g, l_else)
+      pir_clear_oob_cache(pe)
+      let ereg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, el, use_call_temps, call_temps, shared_obj=so), ty)
+      let e_pred = g.cur_lbl
+      qbe_emit_term2(g, "jmp ", l_end)
+      qbe_emit_lbl(g, l_end)
+      pir_clear_oob_cache(pe)
+      if so.length() > 0 { return qval(so, ty) }
+      let res = qbe_tmp(g)
+      pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
+      g.immortal_regs.set(res, true)
+      qval(res, ty)
+    }
     _ => pir_emit_expr_owned(pe, e)
   }
 }
