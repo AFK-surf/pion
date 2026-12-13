@@ -36730,6 +36730,13 @@ fn drv_exec_test_jobs(
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, [], [], pin, osha=tb_osha_keys)
     tb_osha_keys.clear()
   }
+  // A test SSA at or over the chunk threshold that still plans one chunk opens
+  // the stage without queuing a chunk build: close it before the pool so its
+  // directory and lock fd do not outlive the run.
+  if pending_chunk_builds.length() == 0 && (test_ssa_stage.dir.length() > 0 || test_ssa_stage.lock_fd >= 0L) {
+    drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+    test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+  }
 
   // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && nw_max > 1`): compile
   // and link missing test binaries in LPT (largest-first) order so heavy
@@ -36913,20 +36920,13 @@ fn drv_exec_test_jobs(
               file_hash_memo,
               tb_osha_keys,
             ) {
-              Err(e) => {
-                drv_cleanup_test_job_temps(
-                  world,
-                  cache_dir,
-                  all_temp_ssa,
-                  meta_stages,
-                  [],
-                  [],
-                  test_ssa_stage,
-                  priv_chunk_dirs,
-                  dedup_dirs,
-                )
-                return Err(e)
-              }
+              // A manifest that cannot be written only costs the next run its
+              // warm hit: link from the compiled chunks as the private path
+              // does and publish no `testmeta` naming a missing manifest.
+              Err(e) =>
+                if trace_cas {
+                  io_eprintln(world, "[cas] test=" + cjob.label + " objs-v2 NOCACHE " + e)
+                }
               Ok(man_p) =>
                 if man_p != "" {
                   manifest_ok = true
@@ -62193,6 +62193,9 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
       } else {
         []
+      }
+      if bench_chunk_objs.length() > 0 && drv_env_str(world, "PION_CAS_TRACE") == "1" {
+        io_eprintln(world, "[cas] bench=" + pkg_name + " chunks=" + bench_chunk_objs.length().to_string() + " private")
       }
       let built_res = if bench_chunk_objs.length() > 0 {
         let all_bench_objs : Array[String] = []
