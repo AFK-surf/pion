@@ -34480,7 +34480,9 @@ fn drv_build_test_bin(
     objs.push(deps[i])
     i = i + 1
   }
-  objs.push(obj_path)
+  if obj_path.length() > 0 {
+    objs.push(obj_path)
+  }
   let linked = drv_link_objects(
     world,
     qbe_target,
@@ -34498,6 +34500,262 @@ fn drv_build_test_bin(
   match linked {
     Err(e) => Err(e)
     Ok(_) => Ok(())
+  }
+}
+
+///|
+/// Compiles a large SSA into multiple chunk `.o` files inside a private
+/// directory `chunk_dir` using up to `par` parallel QBE workers.
+/// Returns `Ok([])` when `ssa` is below `drv_chunk_min_bytes()` or does not
+/// split into more than one chunk; never writes to shared CAS `obj/`.
+fn drv_compile_private_ssa_chunks(
+  world : World,
+  apple_tools : AppleTools,
+  qbe_bin : String,
+  qbe_target : String,
+  direct_obj : Bool,
+  qbe_macos_ver : String,
+  cc1as_triple : String,
+  ssa : String,
+  prefix : String,
+  chunk_dir : String,
+  par : Int,
+  quiet : Bool,
+) -> Result[Array[String], String] {
+  if ssa.length() < drv_chunk_min_bytes() {
+    return Ok([])
+  }
+  let plan = drv_ssa_chunk_plan(ssa)
+  if plan.n_chunks <= 1 {
+    return Ok([])
+  }
+  if !fs_mkdir_p(world, chunk_dir) {
+    return Err("failed to create private chunk dir: " + chunk_dir)
+  }
+  let ssas : Array[String] = []
+  let objs : Array[String] = []
+  let sizes : Array[Int] = []
+  let mut c = 0
+  while c < plan.n_chunks {
+    let text = drv_ssa_chunk_text(ssa, plan, c, prefix)
+    let sp = chunk_dir + "/c" + c.to_string() + ".ssa"
+    match fs_write(world, sp, text) {
+      Err(_) => {
+        let _ = fs_remove(world, sp)
+        drv_remove_files(world, ssas, 0)
+        return Err("failed to write private chunk ssa: " + sp)
+      }
+      Ok(_) => ()
+    }
+    ssas.push(sp)
+    objs.push(chunk_dir + "/c" + c.to_string() + ".o")
+    sizes.push(text.length())
+    c = c + 1
+  }
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let eff_par = if par > 0 { par } else { drv_default_jobs(world) }
+  if direct_obj {
+    match drv_compile_chunk_jobs(
+      world,
+      qbe_bin,
+      qbe_target,
+      qbe_macos_ver,
+      qbe_seh,
+      ssas,
+      sizes,
+      eff_par,
+      drv_qbe_slots(eff_par),
+      quiet=quiet,
+    ) {
+      Err(e) => Err(e)
+      Ok(tmps) => Ok(tmps)
+    }
+  } else {
+    let res = drv_compile_missed_asm_pool(
+      world,
+      qbe_bin,
+      qbe_target,
+      apple_tools,
+      cc1as_triple,
+      "",
+      ssas,
+      objs,
+      eff_par,
+      quiet,
+    )
+    drv_remove_files(world, ssas, 0)
+    match res {
+      Err(e) => {
+        drv_remove_files(world, objs, 0)
+        Err(e)
+      }
+      Ok(_) => Ok(objs)
+    }
+  }
+}
+
+///|
+/// Checks whether `okey` has a valid, intact `objs-v2` manifest in
+/// `cache_dir/obj/<okey>.objs` with every chunk object intact, and pins
+/// `okey`, all chunk keys, and any `extra_keys`/`extra_paths` atomically.
+fn drv_test_try_pin_manifest_objs(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  okey : String,
+  extra_keys : Array[String],
+  extra_paths : Array[String],
+  sha_memo : Map[String, String],
+  osha_updated : Array[String],
+  bad_chunks : Map[String, Bool],
+) -> Option[(Array[String], Array[String])] {
+  if pin.lock_handle < 0L {
+    return None
+  }
+  match drv_read_unit_manifest(world, cache_dir, okey) {
+    None => None
+    Some(man) => {
+      if !drv_verify_manifest_chunks(world, cache_dir, man, sha_memo, osha_updated, bad_chunks) {
+        return None
+      }
+      let p_keys : Array[String] = []
+      let p_paths : Array[String] = []
+      let mut ei = 0
+      while ei < extra_keys.length() {
+        p_keys.push(extra_keys[ei])
+        p_paths.push(extra_paths[ei])
+        ei = ei + 1
+      }
+      p_keys.push(okey)
+      p_paths.push(drv_unit_manifest_path(cache_dir, okey))
+      let chunk_objs : Array[String] = []
+      let mut ci = 0
+      while ci < man.keys.length() {
+        let co = cache_dir + "/obj/" + man.keys[ci] + ".o"
+        p_keys.push(man.keys[ci])
+        p_paths.push(co)
+        chunk_objs.push(co)
+        ci = ci + 1
+      }
+      if drv_cas_pin_and_verify(world, cache_dir, pin, p_keys, p_paths) {
+        Some((man.keys, chunk_objs))
+      } else {
+        None
+      }
+    }
+  }
+}
+
+///|
+struct DrvTestPendingChunkBuild {
+  build_idx : Int
+  job_idx : Int
+  okey : String
+  bin_path : String
+  chunk_keys : Array[String]
+  is_private : Bool
+  priv_start : Int
+  priv_count : Int
+  u0_args : String
+  u0_ji : String
+  u0_ui : String
+  u0_batch : String
+  extra_packed : String
+  fast_ld_flag : String
+  meta_stage : String
+  meta_final : String
+}
+
+///|
+fn drv_make_test_build_line(
+  ssa_path : String,
+  obj_path : String,
+  bin_path : String,
+  need_qbe : Bool,
+  link_opts : DrvLinkOpts,
+  dep_objs : Array[String],
+  u0_args : String,
+  u0_ji : String,
+  u0_ui : String,
+  u0_batch : String,
+  orig_bi : Int,
+  extra_packed : String,
+  fast_ld_flag : String,
+  meta_stage : String,
+  meta_final : String,
+  usep : String,
+) -> String {
+  ssa_path +
+  "\t" +
+  obj_path +
+  "\t" +
+  bin_path +
+  "\t" +
+  (if need_qbe { "1" } else { "0" }) +
+  "\t" +
+  drv_join_char(link_opts.libs, usep) +
+  "\t" +
+  drv_join_char(dep_objs, usep) +
+  "\t" +
+  u0_args +
+  "\t" +
+  u0_ji +
+  "\t" +
+  drv_join_char(link_opts.frameworks, usep) +
+  "\t" +
+  drv_join_char(link_opts.search_paths, usep) +
+  "\t" +
+  drv_join_char(link_opts.rpaths, usep) +
+  "\t" +
+  drv_join_char(link_opts.objects, usep) +
+  "\t" +
+  drv_join_char(link_opts.flags, usep) +
+  "\t" +
+  (if link_opts.has_cxx { "1" } else { "0" }) +
+  "\t" +
+  u0_ui +
+  "\t" +
+  u0_batch +
+  "\t" +
+  orig_bi.to_string() +
+  "\t" +
+  extra_packed +
+  "\t" +
+  fast_ld_flag +
+  "\t" +
+  meta_stage +
+  "\t" +
+  meta_final
+}
+
+///|
+/// Cleans up all transient test-build files and private chunk/dedup staging
+/// directories on early error returns inside `drv_exec_test_jobs`.
+fn drv_cleanup_test_job_temps(
+  world : World,
+  cache_dir : String,
+  all_temp_ssa : Array[String],
+  meta_stages : Array[String],
+  shared_chunk_ssas : Array[String],
+  priv_chunk_ssas : Array[String],
+  test_ssa_stage : WsStageHandle,
+  priv_chunk_dirs : Array[String],
+  dedup_dirs : Array[String],
+) -> Unit {
+  drv_remove_temp_files(world, all_temp_ssa)
+  drv_remove_temp_files(world, meta_stages)
+  drv_remove_files(world, shared_chunk_ssas, 0)
+  drv_remove_files(world, priv_chunk_ssas, 0)
+  drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+  let mut pdi = 0
+  while pdi < priv_chunk_dirs.length() {
+    let _ = drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi])
+    pdi = pdi + 1
+  }
+  let mut ddi = 0
+  while ddi < dedup_dirs.length() {
+    let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+    ddi = ddi + 1
   }
 }
 
@@ -35751,9 +36009,27 @@ fn drv_exec_test_jobs(
     qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
     cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   }
-  let file_hash_memo : Map[String, String] = Map([])
+  let file_hash_memo : Map[String, String] = Map::new()
   let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1"
   let nw_max = if par > 0 { par } else { drv_default_jobs(world) }
+  let qbe_seh = drv_win_seh(world, qbe_target)
+  let chunk_fp = if !all_cached {
+    drv_make_chunk_fp(compiler_fp, qbe_target, qbe_macos_ver, qbe_seh, direct_obj)
+  } else {
+    ""
+  }
+  let tb_bad_chunks : Map[String, Bool] = Map::new()
+  let mut test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+  let priv_chunk_dirs : Array[String] = []
+  let pending_chunk_builds : Array[DrvTestPendingChunkBuild] = []
+  let shared_chunk_ssas : Array[String] = []
+  let shared_chunk_objs : Array[String] = []
+  let shared_chunk_sizes : Array[Int] = []
+  let priv_chunk_ssas : Array[String] = []
+  let priv_chunk_objs : Array[String] = []
+  let priv_chunk_sizes : Array[Int] = []
+  let job_chunk_keep_keys : Array[Array[String]] = []
+  let job_meta_skip : Array[Bool] = []
   // run_start must precede every child and follow the last link. Keep the
   // existing build/run overlap (including inline u0) for the default path.
   let overlap = nw_max > 1 && !no_run && !streaming
@@ -35802,6 +36078,8 @@ fn drv_exec_test_jobs(
     let job = jobs_list[j]
     build_failed.push(false)
     job_is_building.push(false)
+    job_chunk_keep_keys.push([])
+    job_meta_skip.push(false)
     let job_gi = gi_base
     job_gis.push(job_gi)
     let mut ri = 0
@@ -35915,14 +36193,71 @@ fn drv_exec_test_jobs(
       pending_meta_okeys.push(okey)
       pending_meta_job_idx.push(j)
     }
-    // A cached binary is reused only with its test object, which the
-    // `testmeta` entry written below names: an object evicted alone (LRU) is
-    // compiled again (and the binary relinked), never left missing behind an
-    // entry that then misses on every run.
-    let bin_hit = job_bin_cache_ok &&
-      drv_is_exec_bin_file(world, bin_path) &&
-      drv_is_nonempty_regular_file(world, obj_path) &&
-      drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + bkey_file, "testbin:" + okey + ".o"], [bin_path, obj_path])
+    // A cached binary is reused only with its test object (or intact `objs-v2`
+    // chunk manifest), which the `testmeta` entry written below names: an
+    // object evicted alone (LRU) is compiled again (and the binary relinked),
+    // never left missing behind an entry that then misses on every run.
+    let has_single_obj = drv_is_nonempty_regular_file(world, obj_path)
+    let mut bin_hit = false
+    let mut obj_hit = false
+    let mut hit_chunk_objs : Array[String] = []
+    if has_single_obj {
+      bin_hit = job_bin_cache_ok &&
+        drv_is_exec_bin_file(world, bin_path) &&
+        drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + bkey_file, "testbin:" + okey + ".o"], [bin_path, obj_path])
+    } else if !use_priv_tb && pin.lock_handle >= 0L {
+      if job_bin_cache_ok && drv_is_exec_bin_file(world, bin_path) {
+        match drv_test_try_pin_manifest_objs(
+          world,
+          cache_dir,
+          pin,
+          okey,
+          ["testbin:" + bkey_file],
+          [bin_path],
+          file_hash_memo,
+          tb_osha_keys,
+          tb_bad_chunks,
+        ) {
+          Some((ckeys, _)) => {
+            bin_hit = true
+            let keeps : Array[String] = [okey]
+            let mut ki2 = 0
+            while ki2 < ckeys.length() {
+              keeps.push(ckeys[ki2])
+              ki2 = ki2 + 1
+            }
+            job_chunk_keep_keys[j] = keeps
+          }
+          None => ()
+        }
+      }
+      if !bin_hit {
+        match drv_test_try_pin_manifest_objs(
+          world,
+          cache_dir,
+          pin,
+          okey,
+          [],
+          [],
+          file_hash_memo,
+          tb_osha_keys,
+          tb_bad_chunks,
+        ) {
+          Some((ckeys, cobjs)) => {
+            obj_hit = true
+            hit_chunk_objs = cobjs
+            let keeps : Array[String] = [okey]
+            let mut ki2 = 0
+            while ki2 < ckeys.length() {
+              keeps.push(ckeys[ki2])
+              ki2 = ki2 + 1
+            }
+            job_chunk_keep_keys[j] = keeps
+          }
+          None => ()
+        }
+      }
+    }
     if bin_hit {
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT bin=" + drv_prefix16(bkey))
@@ -35934,38 +36269,289 @@ fn drv_exec_test_jobs(
         drv_write_testmeta_entry(world, cache_dir, job.test_src_key, okey, job.names, pin, no_keys, no_sizes)
       }
     } else {
-      let obj_hit = !use_priv_tb &&
-        drv_is_nonempty_regular_file(world, obj_path) &&
-        drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + okey + ".o"], [obj_path])
-      let need_qbe = !obj_hit
-      if !use_priv_tb {
-        drv_cas_pin_add(pin, "testbin:" + okey + ".o")
-        if job_bin_cache_ok || !job_dedup {
-          drv_cas_pin_add(pin, "testbin:" + bkey_file)
-        }
+      if !obj_hit && has_single_obj {
+        obj_hit = !use_priv_tb &&
+          drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + okey + ".o"], [obj_path])
       }
+      let need_qbe = !obj_hit
       let mut ssa_path = job.ssa_path
       if need_qbe && ssa_path.length() == 0 && job.ssa.length() == 0 {
         // A `testmeta` HIT reuses the test object without its SSA: if the
         // object is gone there is nothing to compile, never an empty SSA.
-        drv_remove_temp_files(world, all_temp_ssa)
-        let mut ddi_g = 0
-        while ddi_g < dedup_dirs.length() {
-          let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi_g])
-          ddi_g = ddi_g + 1
-        }
+        drv_cleanup_test_job_temps(
+          world,
+          cache_dir,
+          all_temp_ssa,
+          meta_stages,
+          shared_chunk_ssas,
+          priv_chunk_ssas,
+          test_ssa_stage,
+          priv_chunk_dirs,
+          dedup_dirs,
+        )
         return Err("test object of `" + job.label + "` (" + obj_path + ") is gone after its testmeta HIT; run the tests again")
       }
+      let mut is_chunked = false
+      let mut chunk_keys_for_job : Array[String] = []
+      let mut chunk_is_priv = false
+      let mut chunk_priv_start = 0
+      let mut chunk_priv_count = 0
+      let mut ssa_sz_hint = 0L
       if need_qbe {
+        let ssa_len_i64 = if job.ssa.length() > 0 {
+          job.ssa.length().to_int64()
+        } else if ssa_path.length() > 0 && fs_exists(world, ssa_path) {
+          fs_size(world, ssa_path)
+        } else {
+          0L
+        }
+        ssa_sz_hint = ssa_len_i64
+        if ssa_len_i64 >= drv_chunk_min_bytes().to_int64() {
+          let ssa_text = if job.ssa.length() > 0 {
+            job.ssa
+          } else {
+            match fs_read(world, ssa_path) {
+              Ok(t) => t
+              Err(e) => {
+                drv_cleanup_test_job_temps(
+                  world,
+                  cache_dir,
+                  all_temp_ssa,
+                  meta_stages,
+                  shared_chunk_ssas,
+                  priv_chunk_ssas,
+                  test_ssa_stage,
+                  priv_chunk_dirs,
+                  dedup_dirs,
+                )
+                return Err("failed to read test ssa " + ssa_path + ": " + e)
+              }
+            }
+          }
+          let prefix = drv_chunk_prefix("test:" + job.label, 0)
+          if !use_priv_tb && pin.lock_handle >= 0L {
+            if test_ssa_stage.dir.length() == 0 {
+              test_ssa_stage = drv_open_temp_ssa_stage(world, cache_dir)
+            }
+            let _ = fs_mkdir_p(world, cache_dir + "/obj")
+            match drv_stage_unit_chunks(
+              world,
+              cache_dir,
+              chunk_fp,
+              prefix,
+              ssa_text,
+              true,
+              false,
+              stage_dir=test_ssa_stage.dir,
+              only_if_split=true,
+              bad_chunks=tb_bad_chunks,
+              sha_memo=file_hash_memo,
+              osha_updated_keys=tb_osha_keys,
+            ) {
+              Err(e) => {
+                drv_cleanup_test_job_temps(
+                  world,
+                  cache_dir,
+                  all_temp_ssa,
+                  meta_stages,
+                  shared_chunk_ssas,
+                  priv_chunk_ssas,
+                  test_ssa_stage,
+                  priv_chunk_dirs,
+                  dedup_dirs,
+                )
+                return Err(e)
+              }
+              Ok(st0) =>
+                if st0.keys.length() > 1 {
+                  let mut st = st0
+                  let staged_objs : Map[String, Bool] = Map::new()
+                  let mut ci = 0
+                  while ci < st.objs.length() {
+                    staged_objs.set(st.objs[ci], true)
+                    ci = ci + 1
+                  }
+                  let hit_keys : Array[String] = []
+                  let hit_objs : Array[String] = []
+                  ci = 0
+                  while ci < st.keys.length() {
+                    let co = cache_dir + "/obj/" + st.keys[ci] + ".o"
+                    if !staged_objs.contains(co) {
+                      hit_keys.push(st.keys[ci])
+                      hit_objs.push(co)
+                    }
+                    ci = ci + 1
+                  }
+                  if hit_keys.length() > 0 &&
+                    !drv_cas_pin_and_verify(world, cache_dir, pin, hit_keys, hit_objs) {
+                    drv_remove_files(world, st.ssas, 0)
+                    match drv_stage_unit_chunks(
+                      world,
+                      cache_dir,
+                      chunk_fp,
+                      prefix,
+                      ssa_text,
+                      true,
+                      true,
+                      stage_dir=test_ssa_stage.dir,
+                      only_if_split=true,
+                      sha_memo=file_hash_memo,
+                      osha_updated_keys=tb_osha_keys,
+                    ) {
+                      Err(e) => {
+                        drv_cleanup_test_job_temps(
+                          world,
+                          cache_dir,
+                          all_temp_ssa,
+                          meta_stages,
+                          shared_chunk_ssas,
+                          priv_chunk_ssas,
+                          test_ssa_stage,
+                          priv_chunk_dirs,
+                          dedup_dirs,
+                        )
+                        return Err(e)
+                      }
+                      Ok(again) => st = again
+                    }
+                  }
+                  is_chunked = true
+                  chunk_keys_for_job = st.keys
+                  drv_cas_pin_add(pin, okey)
+                  let keeps : Array[String] = [okey]
+                  ci = 0
+                  while ci < st.keys.length() {
+                    drv_cas_pin_add(pin, st.keys[ci])
+                    keeps.push(st.keys[ci])
+                    ci = ci + 1
+                  }
+                  job_chunk_keep_keys[j] = keeps
+                  ci = 0
+                  while ci < st.ssas.length() {
+                    shared_chunk_ssas.push(st.ssas[ci])
+                    shared_chunk_objs.push(st.objs[ci])
+                    shared_chunk_sizes.push(st.sizes[ci])
+                    ci = ci + 1
+                  }
+                  if trace_cas {
+                    let n_tot = st.keys.length()
+                    let n_miss = st.ssas.length()
+                    io_eprintln(
+                      world,
+                      "[cas] test=" +
+                      job.label +
+                      " chunks=" +
+                      n_tot.to_string() +
+                      " hit=" +
+                      (n_tot - n_miss).to_string() +
+                      " miss=" +
+                      n_miss.to_string() +
+                      " okey=" +
+                      drv_prefix16(okey),
+                    )
+                  }
+                } else {
+                  drv_remove_files(world, st0.ssas, 0)
+                }
+            }
+          } else {
+            let plan = drv_ssa_chunk_plan(ssa_text)
+            if plan.n_chunks > 1 {
+              let priv_base = if use_priv_tb {
+                tb_dir
+              } else {
+                match drv_cas_pin_priv_obj_dir(world, pin) {
+                  Ok(d) => d
+                  Err(e) => {
+                    drv_cleanup_test_job_temps(
+                      world,
+                      cache_dir,
+                      all_temp_ssa,
+                      meta_stages,
+                      shared_chunk_ssas,
+                      priv_chunk_ssas,
+                      test_ssa_stage,
+                      priv_chunk_dirs,
+                      dedup_dirs,
+                    )
+                    return Err(e)
+                  }
+                }
+              }
+              let pdir = priv_base + "/" + drv_tmp_path(".pion_uc", drv_tmp_tag(world, okey + "_" + j.to_string()))
+              if !fs_mkdir_p(world, pdir) {
+                drv_cleanup_test_job_temps(
+                  world,
+                  cache_dir,
+                  all_temp_ssa,
+                  meta_stages,
+                  shared_chunk_ssas,
+                  priv_chunk_ssas,
+                  test_ssa_stage,
+                  priv_chunk_dirs,
+                  dedup_dirs,
+                )
+                return Err("failed to create private test chunk dir: " + pdir)
+              }
+              priv_chunk_dirs.push(pdir)
+              chunk_priv_start = priv_chunk_ssas.length()
+              let mut c = 0
+              while c < plan.n_chunks {
+                let text = drv_ssa_chunk_text(ssa_text, plan, c, prefix)
+                let sp = pdir + "/c" + c.to_string() + ".ssa"
+                match fs_write(world, sp, text) {
+                  Err(_) => {
+                    let _ = fs_remove(world, sp)
+                    drv_cleanup_test_job_temps(
+                      world,
+                      cache_dir,
+                      all_temp_ssa,
+                      meta_stages,
+                      shared_chunk_ssas,
+                      priv_chunk_ssas,
+                      test_ssa_stage,
+                      priv_chunk_dirs,
+                      dedup_dirs,
+                    )
+                    return Err("failed to write private test chunk ssa: " + sp)
+                  }
+                  Ok(_) => ()
+                }
+                priv_chunk_ssas.push(sp)
+                priv_chunk_objs.push(pdir + "/c" + c.to_string() + ".o")
+                priv_chunk_sizes.push(text.length())
+                c = c + 1
+              }
+              is_chunked = true
+              chunk_is_priv = true
+              chunk_priv_count = plan.n_chunks
+            }
+          }
+        }
+      }
+      if !use_priv_tb {
+        if !is_chunked && hit_chunk_objs.length() == 0 {
+          drv_cas_pin_add(pin, "testbin:" + okey + ".o")
+        }
+        if job_bin_cache_ok || !job_dedup {
+          drv_cas_pin_add(pin, "testbin:" + bkey_file)
+        }
+      }
+      if need_qbe && !is_chunked {
         if ssa_path.length() == 0 {
           ssa_path = drv_tmp_path(tb_dir + "/" + okey + ".ssa", drv_tmp_tag(world, okey + "_" + j.to_string()))
           if !drv_write_cas_text_atomic(world, ssa_path, job.ssa) {
-            drv_remove_temp_files(world, all_temp_ssa)
-            let mut ddi_e = 0
-            while ddi_e < dedup_dirs.length() {
-              let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi_e])
-              ddi_e = ddi_e + 1
-            }
+            drv_cleanup_test_job_temps(
+              world,
+              cache_dir,
+              all_temp_ssa,
+              meta_stages,
+              shared_chunk_ssas,
+              priv_chunk_ssas,
+              test_ssa_stage,
+              priv_chunk_dirs,
+              dedup_dirs,
+            )
             return Err("failed to write test ssa: " + ssa_path)
           }
           all_temp_ssa.push(ssa_path)
@@ -35994,8 +36580,20 @@ fn drv_exec_test_jobs(
       let orig_bi = build_lines.length()
       build_job_idx.push(j)
       job_is_building[j] = true
-      let sz_hint = if need_qbe && ssa_path.length() > 0 && fs_exists(world, ssa_path) {
+      let sz_hint = if is_chunked {
+        ssa_sz_hint
+      } else if need_qbe && ssa_path.length() > 0 && fs_exists(world, ssa_path) {
         fs_size(world, ssa_path)
+      } else if !need_qbe && hit_chunk_objs.length() > 0 {
+        let mut hsum = 0L
+        let mut hci = 0
+        while hci < hit_chunk_objs.length() {
+          if fs_exists(world, hit_chunk_objs[hci]) {
+            hsum = hsum + fs_size(world, hit_chunk_objs[hci])
+          }
+          hci = hci + 1
+        }
+        hsum
       } else if !need_qbe && fs_exists(world, obj_path) {
         fs_size(world, obj_path)
       } else {
@@ -36047,62 +36645,81 @@ fn drv_exec_test_jobs(
           meta_stages.push(stage_p)
         }
       }
-      build_lines.push(
-        ssa_path +
-        "\t" +
-        obj_path +
-        "\t" +
-        bin_path +
-        "\t" +
-        (if need_qbe { "1" } else { "0" }) +
-        "\t" +
-        drv_join_char(job.link_opts.libs, usep) +
-        "\t" +
-        drv_join_char(job.dep_objs, usep) +
-        "\t" +
-        u0_args +
-        "\t" +
-        u0_ji +
-        "\t" +
-        drv_join_char(job.link_opts.frameworks, usep) +
-        "\t" +
-        drv_join_char(job.link_opts.search_paths, usep) +
-        "\t" +
-        drv_join_char(job.link_opts.rpaths, usep) +
-        "\t" +
-        drv_join_char(job.link_opts.objects, usep) +
-        "\t" +
-        drv_join_char(job.link_opts.flags, usep) +
-        "\t" +
-        (if job.link_opts.has_cxx { "1" } else { "0" }) +
-        "\t" +
-        u0_ui +
-        "\t" +
-        u0_batch +
-        "\t" +
-        orig_bi.to_string() +
-        "\t" +
-        extra_packed +
-        "\t" +
-        drv_probe_linux_fast_ld(
-          world,
-          cache_dir,
-          qbe_target,
-          "",
-          drv_resolve_cc_driver(world, qbe_target, job.link_opts.has_cxx),
-          job.link_opts,
-          link_cc_ver_cache,
-        ).0 +
-        "\t" +
-        meta_stage +
-        "\t" +
-        meta_final,
-      )
+      let fast_ld_flag = drv_probe_linux_fast_ld(
+        world,
+        cache_dir,
+        qbe_target,
+        "",
+        drv_resolve_cc_driver(world, qbe_target, job.link_opts.has_cxx),
+        job.link_opts,
+        link_cc_ver_cache,
+      ).0
+      if is_chunked {
+        build_lines.push("")
+        pending_chunk_builds.push(DrvTestPendingChunkBuild::{
+          build_idx: orig_bi,
+          job_idx: j,
+          okey,
+          bin_path,
+          chunk_keys: chunk_keys_for_job,
+          is_private: chunk_is_priv,
+          priv_start: chunk_priv_start,
+          priv_count: chunk_priv_count,
+          u0_args,
+          u0_ji,
+          u0_ui,
+          u0_batch,
+          extra_packed,
+          fast_ld_flag,
+          meta_stage,
+          meta_final,
+        })
+      } else {
+        let link_deps : Array[String] = if hit_chunk_objs.length() > 0 {
+          let all_d : Array[String] = []
+          let mut di2 = 0
+          while di2 < job.dep_objs.length() {
+            all_d.push(job.dep_objs[di2])
+            di2 = di2 + 1
+          }
+          let mut hci2 = 0
+          while hci2 < hit_chunk_objs.length() {
+            all_d.push(hit_chunk_objs[hci2])
+            hci2 = hci2 + 1
+          }
+          all_d
+        } else {
+          job.dep_objs
+        }
+        let line_obj_path = if hit_chunk_objs.length() > 0 { "-" } else { obj_path }
+        let line_ssa_path = if hit_chunk_objs.length() > 0 { "-" } else { ssa_path }
+        build_lines.push(
+          drv_make_test_build_line(
+            line_ssa_path,
+            line_obj_path,
+            bin_path,
+            need_qbe,
+            job.link_opts,
+            link_deps,
+            u0_args,
+            u0_ji,
+            u0_ui,
+            u0_batch,
+            orig_bi,
+            extra_packed,
+            fast_ld_flag,
+            meta_stage,
+            meta_final,
+            usep,
+          ),
+        )
+      }
     }
     j = j + 1
   }
   if tb_osha_keys.length() > 0 && pin.lock_handle >= 0L {
     drv_cas_record_batch_and_evict_pinned(world, cache_dir, [], [], pin, osha=tb_osha_keys)
+    tb_osha_keys.clear()
   }
 
   // Phase 1 (+ unified Phase 2 overlap when `nb > 0 && nw_max > 1`): compile
@@ -36119,6 +36736,233 @@ fn drv_exec_test_jobs(
     let t_pool0 = clock_now_ms(world)
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
+    }
+    if pending_chunk_builds.length() > 0 {
+      let shared_priv_objs : Map[String, String] = Map::new()
+      if shared_chunk_ssas.length() > 0 {
+        let qbe_err = if direct_obj {
+          drv_run_chunk_jobs(
+            world,
+            qbe_bin,
+            qbe_target,
+            qbe_macos_ver,
+            qbe_seh,
+            shared_chunk_ssas,
+            shared_chunk_objs,
+            shared_chunk_sizes,
+            nw_max,
+            drv_qbe_slots(nw_max),
+            pin=Some(pin),
+            sha_memo=Some(file_hash_memo),
+            priv_objs_out=Some(shared_priv_objs),
+            quiet=as_json,
+          )
+        } else {
+          let res = drv_compile_missed_asm_pool(
+            world,
+            qbe_bin,
+            qbe_target,
+            apple_tools,
+            cc1as_triple,
+            "",
+            shared_chunk_ssas,
+            shared_chunk_objs,
+            nw_max,
+            as_json,
+            pin=Some(pin),
+            sha_memo=Some(file_hash_memo),
+            priv_objs_out=Some(shared_priv_objs),
+          )
+          drv_remove_files(world, shared_chunk_ssas, 0)
+          match res {
+            Err(e) => e
+            Ok(_) => ""
+          }
+        }
+        drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+        test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+        if qbe_err != "" {
+          drv_cleanup_test_job_temps(
+            world,
+            cache_dir,
+            all_temp_ssa,
+            meta_stages,
+            [],
+            priv_chunk_ssas,
+            test_ssa_stage,
+            priv_chunk_dirs,
+            dedup_dirs,
+          )
+          return Err(qbe_err)
+        }
+      } else {
+        drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+        test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+      }
+      let mut priv_compiled_objs : Array[String] = []
+      if priv_chunk_ssas.length() > 0 {
+        let priv_res : Result[Array[String], String] = if direct_obj {
+          drv_compile_chunk_jobs(
+            world,
+            qbe_bin,
+            qbe_target,
+            qbe_macos_ver,
+            qbe_seh,
+            priv_chunk_ssas,
+            priv_chunk_sizes,
+            nw_max,
+            drv_qbe_slots(nw_max),
+            quiet=as_json,
+          )
+        } else {
+          let r = drv_compile_missed_asm_pool(
+            world,
+            qbe_bin,
+            qbe_target,
+            apple_tools,
+            cc1as_triple,
+            "",
+            priv_chunk_ssas,
+            priv_chunk_objs,
+            nw_max,
+            as_json,
+          )
+          drv_remove_files(world, priv_chunk_ssas, 0)
+          match r {
+            Err(e) => Err(e)
+            Ok(_) => Ok(priv_chunk_objs)
+          }
+        }
+        match priv_res {
+          Err(e) => {
+            drv_cleanup_test_job_temps(
+              world,
+              cache_dir,
+              all_temp_ssa,
+              meta_stages,
+              [],
+              [],
+              test_ssa_stage,
+              priv_chunk_dirs,
+              dedup_dirs,
+            )
+            return Err(e)
+          }
+          Ok(po) => priv_compiled_objs = po
+        }
+      }
+      let cas_obj_keys : Array[String] = []
+      let cas_obj_sizes : Array[Int64] = []
+      let seen_cas_ck : Map[String, Bool] = Map::new()
+      let mut pci = 0
+      while pci < pending_chunk_builds.length() {
+        let pcb = pending_chunk_builds[pci]
+        let cjob = jobs_list[pcb.job_idx]
+        let link_deps : Array[String] = []
+        let mut di3 = 0
+        while di3 < cjob.dep_objs.length() {
+          link_deps.push(cjob.dep_objs[di3])
+          di3 = di3 + 1
+        }
+        let mut manifest_ok = false
+        if pcb.is_private {
+          let mut pk = 0
+          while pk < pcb.priv_count {
+            link_deps.push(priv_compiled_objs[pcb.priv_start + pk])
+            pk = pk + 1
+          }
+        } else {
+          let mut has_priv = false
+          let mut ck_i = 0
+          while ck_i < pcb.chunk_keys.length() {
+            let ck = pcb.chunk_keys[ck_i]
+            let co = cache_dir + "/obj/" + ck + ".o"
+            match shared_priv_objs.get(co) {
+              Some(priv_p) => {
+                link_deps.push(priv_p)
+                has_priv = true
+              }
+              None => {
+                link_deps.push(co)
+                if !seen_cas_ck.contains(ck) {
+                  seen_cas_ck.set(ck, true)
+                  let sz_c = drv_cas_key_disk_bytes(world, cache_dir, ck)
+                  cas_obj_keys.push(ck)
+                  cas_obj_sizes.push(if sz_c > 0L { sz_c } else { 0L })
+                }
+              }
+            }
+            ck_i = ck_i + 1
+          }
+          if !has_priv && !use_priv_tb && pin.lock_handle >= 0L && drv_cas_pin_flush(world, pin) {
+            match drv_write_unit_manifest(
+              world,
+              cache_dir,
+              pin,
+              pcb.okey,
+              pcb.chunk_keys,
+              file_hash_memo,
+              tb_osha_keys,
+            ) {
+              Err(e) => {
+                drv_cleanup_test_job_temps(
+                  world,
+                  cache_dir,
+                  all_temp_ssa,
+                  meta_stages,
+                  [],
+                  [],
+                  test_ssa_stage,
+                  priv_chunk_dirs,
+                  dedup_dirs,
+                )
+                return Err(e)
+              }
+              Ok(man_p) =>
+                if man_p != "" {
+                  manifest_ok = true
+                  let sz_m = fs_size(world, man_p)
+                  cas_obj_keys.push(pcb.okey)
+                  cas_obj_sizes.push(if sz_m > 0L { sz_m } else { 0L })
+                }
+            }
+          }
+        }
+        if !manifest_ok {
+          job_meta_skip[pcb.job_idx] = true
+        }
+        build_lines[pcb.build_idx] = drv_make_test_build_line(
+          "-",
+          "-",
+          pcb.bin_path,
+          false,
+          cjob.link_opts,
+          link_deps,
+          pcb.u0_args,
+          pcb.u0_ji,
+          pcb.u0_ui,
+          pcb.u0_batch,
+          pcb.build_idx,
+          pcb.extra_packed,
+          pcb.fast_ld_flag,
+          if manifest_ok { pcb.meta_stage } else { "-" },
+          if manifest_ok { pcb.meta_final } else { "-" },
+          usep,
+        )
+        pci = pci + 1
+      }
+      if !use_priv_tb && pin.lock_handle >= 0L && (cas_obj_keys.length() > 0 || tb_osha_keys.length() > 0) {
+        let valid_osha : Array[String] = []
+        for pend in tb_osha_keys {
+          let tab = drv_find_substr(pend, "\t", 0)
+          let ck = if tab > 0 { slice_str(pend, 0, tab) } else { "" }
+          if ck.length() > 0 && !shared_priv_objs.contains(cache_dir + "/obj/" + ck + ".o") {
+            valid_osha.push(pend)
+          }
+        }
+        drv_cas_record_batch_and_evict_pinned(world, cache_dir, cas_obj_keys, cas_obj_sizes, pin, osha=valid_osha)
+        tb_osha_keys.clear()
+      }
     }
     let ordered_build_lines : Array[String] = if nw_max > 1 && nb > 1 {
       let b_ord = drv_sort_idx_desc_i64(build_weights)
@@ -36253,8 +37097,8 @@ fn drv_exec_test_jobs(
               qmv,
               tr,
               rt,
-              f[0],
-              f[1],
+              if f[0] == "-" { "" } else { f[0] },
+              if f[1] == "-" { "" } else { f[1] },
               f[2],
               f[3] == "1",
               job_opts,
@@ -36390,6 +37234,11 @@ fn drv_exec_test_jobs(
       }
     }
     drv_remove_temp_files(world, all_temp_ssa)
+    let mut pdi_end = 0
+    while pdi_end < priv_chunk_dirs.length() {
+      let _ = drv_remove_tree_nofollow(world, priv_chunk_dirs[pdi_end])
+      pdi_end = pdi_end + 1
+    }
     let build_errs : Array[String] = []
     let mut bi_init = 0
     while bi_init < nb {
@@ -36557,7 +37406,7 @@ fn drv_exec_test_jobs(
     let mut mi = 0
     while mi < pending_meta_keys.length() {
       let mj = pending_meta_job_idx[mi]
-      if !build_failed[mj] {
+      if !build_failed[mj] && !job_meta_skip[mj] {
         drv_write_testmeta_entry(
           world,
           cache_dir,
@@ -36611,6 +37460,11 @@ fn drv_exec_test_jobs(
           }
           if jobs_list[nj].test_src_key.length() > 0 {
             out_keep_keys.push("testmeta:" + jobs_list[nj].test_src_key + ".tsv")
+          }
+          let mut cki = 0
+          while cki < job_chunk_keep_keys[nj].length() {
+            out_keep_keys.push(job_chunk_keep_keys[nj][cki])
+            cki = cki + 1
           }
         }
       }
@@ -40212,9 +41066,13 @@ fn drv_prepare_ws_tests_loaded(
   let sel_meta : Array[Option[DrvTestMeta]] = []
   let sel_pin_start : Array[Int] = []
   let sel_pin_cnt : Array[Int] = []
+  let sel_pin_reach_idx : Array[Int] = []
   let tm_pin_keys : Array[String] = []
   let tm_pin_paths : Array[String] = []
-  let autolink_memo : Map[String, Bool] = Map([])
+  let tm_sha_memo : Map[String, String] = Map::new()
+  let tm_osha_keys : Array[String] = []
+  let tm_bad_chunks : Map[String, Bool] = Map::new()
+  let autolink_memo : Map[String, Bool] = Map::new()
   si = 0
   while si < nsel {
     let node = nodes[selected[si]]
@@ -40322,6 +41180,7 @@ fn drv_prepare_ws_tests_loaded(
     let mut parsed_meta : Option[DrvTestMeta] = None
     let mut p_start = -1
     let mut p_cnt = 0
+    let mut p_reach_idx = -1
     if bin_cache_ok && pin.lock_handle >= 0L &&
       drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
@@ -40335,8 +41194,9 @@ fn drv_prepare_ws_tests_loaded(
             tm_pin_keys.push("testmeta:" + meta_file)
             tm_pin_paths.push(meta_path)
           } else {
-            // The test object is reused; whether the binary is relinked is
-            // decided by the linked objects' content (`testbin` key).
+            // The test object (or intact `objs-v2` chunk manifest) is reused;
+            // whether the binary is relinked is decided by the linked objects'
+            // content (`testbin` key).
             let obj_path = tb_dir + "/" + meta.okey + ".o"
             if drv_is_nonempty_regular_file(world, obj_path) {
               parsed_meta = Some(meta)
@@ -40346,13 +41206,33 @@ fn drv_prepare_ws_tests_loaded(
               tm_pin_paths.push(meta_path)
               tm_pin_keys.push("testbin:" + meta.okey + ".o")
               tm_pin_paths.push(obj_path)
-              if want_reach {
-                let rpath = tb_dir + "/" + meta.okey + ".reach"
-                if drv_is_nonempty_regular_file(world, rpath) {
-                  p_cnt = 3
-                  tm_pin_keys.push("testbin:" + meta.okey + ".reach")
-                  tm_pin_paths.push(rpath)
-                }
+            } else {
+              match drv_read_unit_manifest(world, cache_dir, meta.okey) {
+                Some(man) =>
+                  if drv_verify_manifest_chunks(world, cache_dir, man, tm_sha_memo, tm_osha_keys, tm_bad_chunks) {
+                    parsed_meta = Some(meta)
+                    p_start = tm_pin_keys.length()
+                    p_cnt = 2 + man.keys.length()
+                    tm_pin_keys.push("testmeta:" + meta_file)
+                    tm_pin_paths.push(meta_path)
+                    tm_pin_keys.push(meta.okey)
+                    tm_pin_paths.push(drv_unit_manifest_path(cache_dir, meta.okey))
+                    let mut mci = 0
+                    while mci < man.keys.length() {
+                      tm_pin_keys.push(man.keys[mci])
+                      tm_pin_paths.push(cache_dir + "/obj/" + man.keys[mci] + ".o")
+                      mci = mci + 1
+                    }
+                  }
+                None => ()
+              }
+            }
+            if parsed_meta is Some(_) && want_reach {
+              let rpath = tb_dir + "/" + meta.okey + ".reach"
+              if drv_is_nonempty_regular_file(world, rpath) {
+                p_reach_idx = tm_pin_keys.length()
+                tm_pin_keys.push("testbin:" + meta.okey + ".reach")
+                tm_pin_paths.push(rpath)
               }
             }
           }
@@ -40369,7 +41249,11 @@ fn drv_prepare_ws_tests_loaded(
     sel_meta.push(parsed_meta)
     sel_pin_start.push(p_start)
     sel_pin_cnt.push(p_cnt)
+    sel_pin_reach_idx.push(p_reach_idx)
     si = si + 1
+  }
+  if tm_osha_keys.length() > 0 && pin.lock_handle >= 0L {
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, [], [], pin, osha=tm_osha_keys)
   }
   let tm_pin_oks = drv_cas_pin_and_verify_batch(world, cache_dir, pin, tm_pin_keys, tm_pin_paths)
   si = 0
@@ -40379,12 +41263,17 @@ fn drv_prepare_ws_tests_loaded(
     let test_src_key = sel_src_keys[si]
     let p_start = sel_pin_start[si]
     let p_cnt = sel_pin_cnt[si]
+    let p_reach_idx = sel_pin_reach_idx[si]
     let mut meta_hit = false
     if p_start >= 0 && p_cnt > 0 {
-      let ok = if p_cnt == 1 {
-        tm_pin_oks[p_start]
-      } else {
-        tm_pin_oks[p_start] && tm_pin_oks[p_start + 1]
+      let mut ok = true
+      let mut pk_i = 0
+      while pk_i < p_cnt {
+        if !tm_pin_oks[p_start + pk_i] {
+          ok = false
+          break
+        }
+        pk_i = pk_i + 1
       }
       if ok {
         match sel_meta[si] {
@@ -40423,7 +41312,7 @@ fn drv_prepare_ws_tests_loaded(
                   let r_ok = if pin.lock_handle < 0L {
                     drv_is_nonempty_regular_file(world, rpath)
                   } else {
-                    p_cnt == 3 && tm_pin_oks[p_start + 2]
+                    p_reach_idx >= 0 && tm_pin_oks[p_reach_idx]
                   }
                   if !r_ok {
                     match drv_reach_rebuild_test_no_qbe(
@@ -61258,11 +62147,6 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       let ssa_tmp = bstage + "/" + safe_b_pkg + "_" + bkey + ".ssa"
       let obj_tmp = bstage + "/" + obj_name
       let bin_tmp = bstage + "/" + bin_name
-      if !drv_write_text_atomic(world, ssa_tmp, final_ssa) {
-        let _ = drv_drop_out_stage(world, bstage)
-        drv_cas_pin_close(world, pin)
-        return drv_cmd_fail(world, as_json, "failed to write bench ssa: " + ssa_tmp)
-      }
       let bench_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, "", [bench_embed], pin, dep_objs) {
         Ok(v) => v
         Err(e) => {
@@ -61271,26 +62155,97 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           return drv_cmd_fail(world, as_json, e)
         }
       }
-      let built_res = drv_build_test_bin(
-        world,
-        apple_tools,
-        qbe_bin,
-        qbe_target,
-        direct_obj,
-        qbe_macos_ver,
-        cc1as_triple,
-        rt_lib,
-        ssa_tmp,
-        obj_tmp,
-        bin_tmp,
-        true,
-        link_opts,
-        bench_fast_ld_flag,
-        bench_objs,
-        stamp,
-        as_json,
-      )
-      let _ = fs_remove(world, ssa_tmp)
+      let bench_chunk_dir = bstage + "/chunks"
+      let bench_chunk_objs : Array[String] = if final_ssa.length() >= drv_chunk_min_bytes() {
+        match drv_compile_private_ssa_chunks(
+          world,
+          apple_tools,
+          qbe_bin,
+          qbe_target,
+          direct_obj,
+          qbe_macos_ver,
+          cc1as_triple,
+          final_ssa,
+          drv_chunk_prefix("bench:" + pkg_name, 0),
+          bench_chunk_dir,
+          jobs,
+          as_json,
+        ) {
+          Err(e) => {
+            let _ = drv_remove_tree_nofollow(world, bench_chunk_dir)
+            let drop_res = drv_drop_out_stage(world, bstage)
+            drv_cas_pin_close(world, pin)
+            match drv_staged_result(Err(e), drop_res) {
+              Err(msg) => return drv_cmd_fail(world, as_json, msg)
+              Ok(_) => return drv_cmd_fail(world, as_json, e)
+            }
+          }
+          Ok(cobjs) => cobjs
+        }
+      } else {
+        []
+      }
+      let built_res = if bench_chunk_objs.length() > 0 {
+        let all_bench_objs : Array[String] = []
+        let mut boi = 0
+        while boi < bench_objs.length() {
+          all_bench_objs.push(bench_objs[boi])
+          boi = boi + 1
+        }
+        let mut bci = 0
+        while bci < bench_chunk_objs.length() {
+          all_bench_objs.push(bench_chunk_objs[bci])
+          bci = bci + 1
+        }
+        let lr = drv_build_test_bin(
+          world,
+          apple_tools,
+          qbe_bin,
+          qbe_target,
+          direct_obj,
+          qbe_macos_ver,
+          cc1as_triple,
+          rt_lib,
+          "",
+          "",
+          bin_tmp,
+          false,
+          link_opts,
+          bench_fast_ld_flag,
+          all_bench_objs,
+          stamp,
+          as_json,
+        )
+        let _ = drv_remove_tree_nofollow(world, bench_chunk_dir)
+        lr
+      } else {
+        if !drv_write_text_atomic(world, ssa_tmp, final_ssa) {
+          let _ = drv_drop_out_stage(world, bstage)
+          drv_cas_pin_close(world, pin)
+          return drv_cmd_fail(world, as_json, "failed to write bench ssa: " + ssa_tmp)
+        }
+        let lr = drv_build_test_bin(
+          world,
+          apple_tools,
+          qbe_bin,
+          qbe_target,
+          direct_obj,
+          qbe_macos_ver,
+          cc1as_triple,
+          rt_lib,
+          ssa_tmp,
+          obj_tmp,
+          bin_tmp,
+          true,
+          link_opts,
+          bench_fast_ld_flag,
+          bench_objs,
+          stamp,
+          as_json,
+        )
+        let _ = fs_remove(world, ssa_tmp)
+        lr
+      }
       match built_res {
         Err(e) => {
           let drop_res = drv_drop_out_stage(world, bstage)

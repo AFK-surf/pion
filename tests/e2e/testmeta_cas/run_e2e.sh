@@ -1034,6 +1034,166 @@ else
   echo "(20) another runtime library (image fp fallback): testmeta MISS, binary relinked -> OK"
 fi
 
+# (21) Large test package (>= drv_chunk_min_bytes SSA) multi-core QBE chunking
+# and `objs-v2` cache reuse:
+#   a) Cold run with `--jobs 1` produces `obj/<okey>.objs` + chunk `.o`/`.cmeta`
+#      (no monolith `testbin/<okey>.o`, no leaked `*.ssa.tmp.*`).
+#   b) Switching `--filter` AND `--jobs 4` hits `testmeta` + `testbin`
+#      (`bins built=0`, 0 QBE) — proving both filter reuse and `--jobs 1`<->`4` parity.
+#   c) Deleting `testbin/<bkey>` hits `objs-v2` and only relinks (`obj=HIT`, 0 QBE).
+#   d) Editing 1 test function recompiles only affected chunks (`hit > 0`, `miss < total`).
+#   e) Deleting AND corrupting a single chunk `.o` cleanly rebuilds the bad chunk and passes.
+#   f) Private / bad `pins` path writes 0 files to shared `obj/`, `testbin/`, `testmeta/`.
+#   g) Large `pionc bench` (>= drv_chunk_min_bytes SSA) compiles via private chunks and passes.
+QC="$TMP_DIR/qbe_chunks"
+mkdir -p "$QC/pkg/src"
+cat > "$QC/pkg/pion.toml" <<'EOF'
+[package]
+name = "bigtest"
+version = "0.1.0"
+EOF
+gen_big_test_pkg() {
+  _out_lib="$1"
+  _out_test="$2"
+  _tval="$3"
+  python3 - "$_out_lib" "$_out_test" "$_tval" <<'PY'
+import sys
+lib_p, test_p, tval = sys.argv[1], sys.argv[2], int(sys.argv[3])
+n_fns = 2400
+lines = []
+for i in range(n_fns):
+    vis = "pub " if i % 2 == 0 else ""
+    lines.append(f'{vis}fn helper_{i}(x : Int) -> Int {{')
+    lines.append(f'  let s = "bigtest_fn_{i}_" + x.to_string()')
+    lines.append(f'  let mut acc = x + {i * 7 + 3}')
+    lines.append('  let mut k = 0')
+    lines.append('  while k < 4 {')
+    lines.append('    acc = (acc * 31 + s.length() + k) % 1000003')
+    lines.append(f'    if acc % 7 == 3 {{ acc = acc + "pad_{i}".length() }}')
+    lines.append('    k = k + 1')
+    lines.append('  }')
+    lines.append('  acc')
+    lines.append('}')
+lines.append("pub fn sum_helpers(x : Int) -> Int {")
+lines.append("  let mut s = helper_0(x) & 255")
+lines.append("  if x < 0 {")
+for i in range(1, n_fns):
+    lines.append(f"    s = s + (helper_{i}(x) & 255)")
+lines.append("  }")
+lines.append("  s + 1")
+lines.append("}")
+lines.append('bench "chunk_bench" {')
+lines.append('  let v = sum_helpers(3)')
+lines.append('  debug_assert(v > 0, "bench")')
+lines.append('}')
+with open(lib_p, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+tlines = [
+    'test "chunk_alpha" {',
+    '  let v = sum_helpers(7)',
+    '  debug_assert(v > 0, "alpha")',
+    '}',
+    'test "chunk_beta" {',
+    f'  let expected = {tval}',
+    '  let v = sum_helpers(7)',
+    '  debug_assert(v > 0 && expected > 0, "beta")',
+    '}',
+]
+with open(test_p, "w", encoding="utf-8") as f:
+    f.write("\n".join(tlines) + "\n")
+PY
+}
+gen_big_test_pkg "$QC/pkg/src/lib.pion" "$QC/pkg/src/big_test.pion" 101
+
+# 21a: Cold run with --jobs 1 produces objs-v2 manifest + chunk .o/.cmeta, no testbin/<okey>.o
+QCAS="$QC/cas"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 1 --filter "chunk_alpha" "$QC/pkg" > "$QC/a.out" 2> "$QC/a.trace" || fail "(21a) cold --jobs 1 chunked test failed: $(cat "$QC/a.trace")"
+grep -q '^\[cas\] test=bigtest chunks=' "$QC/a.trace" || fail "(21a) expected chunked QBE trace: $(cat "$QC/a.trace")"
+assert_no_tmp_ssa "$QCAS"
+python3 - "$QCAS" "$QC/a.trace" <<'PY'
+import glob, os, re, sys
+cas, tr_p = sys.argv[1], sys.argv[2]
+tr = open(tr_p, "r", encoding="utf-8").read()
+m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+) okey=([0-9a-f]+)', tr, re.M)
+assert m, f"missing chunks trace: {tr}"
+n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+assert n_tot >= 2 and n_hit == 0 and n_miss == n_tot, f"cold expected all miss, got {m.group(0)}"
+mans = glob.glob(os.path.join(cas, "obj", "*.objs"))
+assert len(mans) == 1, f"expected 1 objs-v2 manifest in obj/, got {mans}"
+lines = open(mans[0], "r", encoding="utf-8").read().splitlines()
+assert lines[0].startswith("objs-v2\t"), f"bad header: {lines[0]}"
+ckeys = [ln.split("\t")[0] for ln in lines[1:] if ln]
+assert len(ckeys) == n_tot, f"manifest chunk count {len(ckeys)} != {n_tot}"
+for ck in ckeys:
+    assert os.path.isfile(os.path.join(cas, "obj", ck + ".o")), f"missing chunk .o: {ck}"
+    assert os.path.isfile(os.path.join(cas, "obj", ck + ".cmeta")), f"missing chunk .cmeta: {ck}"
+tb_objs = glob.glob(os.path.join(cas, "testbin", "*.o"))
+assert len(tb_objs) == 0, f"expected no monolith testbin/*.o for chunked pkg, got {tb_objs}"
+tmps = glob.glob(os.path.join(cas, "ssa_tmp", "**", "*.ssa*"), recursive=True)
+assert len(tmps) == 0, f"leaked temp ssa files: {tmps}"
+PY
+
+# 21b: Switch --filter AND --jobs 4 -> hits --jobs 1 testmeta + testbin (0 QBE, bins built=0)
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_beta" "$QC/pkg" > "$QC/b.out" 2> "$QC/b.trace" || fail "(21b) filter+--jobs 4 switch failed: $(cat "$QC/b.trace")"
+grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/b.trace" || fail "(21b) expected testmeta HIT: $(cat "$QC/b.trace")"
+grep -q '^\[cas\] test=bigtest HIT bin=' "$QC/b.trace" || fail "(21b) expected testbin HIT: $(cat "$QC/b.trace")"
+grep -q '^\[test\] bins built=0 ' "$QC/b.trace" || fail "(21b) expected bins built=0: $(cat "$QC/b.trace")"
+
+# 21c: Delete testbin/<bkey> -> hits objs-v2 manifest and only relinks (obj=HIT, 0 QBE)
+find "$QCAS/testbin" -maxdepth 1 -type f ! -name '*.reach' -exec rm -f {} +
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/c.out" 2> "$QC/c.trace" || fail "(21c) relink from objs-v2 failed: $(cat "$QC/c.trace")"
+grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/c.trace" || fail "(21c) expected testmeta HIT: $(cat "$QC/c.trace")"
+grep -q '^\[cas\] test=bigtest MISS bin=.* obj=HIT' "$QC/c.trace" || fail "(21c) expected obj=HIT relink: $(cat "$QC/c.trace")"
+if grep -q '^\[cas\] test=bigtest chunks=' "$QC/c.trace"; then
+  fail "(21c) must not run QBE when objs-v2 hits: $(cat "$QC/c.trace")"
+fi
+
+# 21d: Edit 1 test function -> incremental chunk hits > 0
+gen_big_test_pkg "$QC/pkg/src/lib.pion" "$QC/pkg/src/big_test.pion" 202
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_beta" "$QC/pkg" > "$QC/d.out" 2> "$QC/d.trace" || fail "(21d) incremental chunked test failed: $(cat "$QC/d.trace")"
+python3 - "$QC/d.trace" <<'PY'
+import re, sys
+tr = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r'^\[cas\] test=bigtest chunks=(\d+) hit=(\d+) miss=(\d+)', tr, re.M)
+assert m, f"missing chunks trace on edit: {tr}"
+n_tot, n_hit, n_miss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+assert n_tot >= 2 and n_hit >= 1 and n_miss < n_tot, f"expected partial chunk reuse, got {m.group(0)}"
+PY
+
+# 21e: Delete one chunk .o AND corrupt another chunk .o -> cleanly self-heals & passes
+python3 - "$QCAS" <<'PY'
+import glob, os, sys
+cas = sys.argv[1]
+mans = sorted(glob.glob(os.path.join(cas, "obj", "*.objs")), key=os.path.getmtime)
+lines = open(mans[-1], "r", encoding="utf-8").read().splitlines()
+ckeys = [ln.split("\t")[0] for ln in lines[1:] if ln]
+assert len(ckeys) >= 2
+os.remove(os.path.join(cas, "obj", ckeys[0] + ".o"))
+# Corrupt second chunk (truncate to 12 bytes)
+with open(os.path.join(cas, "obj", ckeys[1] + ".o"), "wb") as f:
+    f.write(b"corrupt_1234")
+PY
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e.out" 2> "$QC/e.trace" || fail "(21e) self-heal after deleted+corrupt chunks failed: $(cat "$QC/e.trace")"
+grep -q '^\[cas\] test=bigtest chunks=' "$QC/e.trace" || fail "(21e) expected chunk rebuild after corruption: $(cat "$QC/e.trace")"
+
+# 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
+QCAS_BAD="$QC/cas_badpins"
+mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
+printf 'not-a-dir\n' > "$QCAS_BAD/pins"
+PION_CACHE_DIR="$QCAS_BAD" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/f.out" 2> "$QC/f.trace" || fail "(21f) bad-pins chunked test failed: $(cat "$QC/f.trace")"
+python3 - "$QCAS_BAD" <<'PY'
+import os, sys
+cas = sys.argv[1]
+for sub in ("obj", "testbin", "testmeta"):
+    entries = os.listdir(os.path.join(cas, sub))
+    assert len(entries) == 0, f"bad-pins path wrote to shared {sub}/: {entries}"
+PY
+
+# 21g: Large `pionc bench` compiles via private chunked path and passes
+PION_CACHE_DIR="$QCAS" "$PIONC" bench --iters 1 --samples 1 --json "$QC/pkg" > "$QC/g.json" 2> "$QC/g.err" || fail "(21g) large chunked bench failed: $(cat "$QC/g.err")"
+grep -q '"chunk_bench"' "$QC/g.json" || fail "(21g) missing chunk_bench in bench output: $(cat "$QC/g.json")"
+echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation -> OK"
+
 }
 
 e2e_pair workspace_cases independent_cases
