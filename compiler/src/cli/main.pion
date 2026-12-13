@@ -21816,13 +21816,17 @@ fn drv_append_dep_alias_sigs(
 
 ///|
 /// Mode-aware workspace import loader shared by parent and parallel workers:
-/// - `was_preexisting_hit[u] == true`: loads from `stub_paths[u]` (falling back
-///   to immutable snapshot/in-memory source if empty or parse fails), matching
-///   serial CAS-HIT behavior.
-/// - `was_preexisting_hit[u] == false`: always rebuilds full `cr.tc` from
-///   immutable snapshot/in-memory source (and caches into `loaded_imported[u]`),
-///   matching serial CAS-MISS behavior (closing P96 Case 6 parity when an
-///   upstream MISS was compiled in a worker and a downstream runs in the parent).
+/// - `loaded_imported[u]` already populated (e.g. parent-compiled MISS): reused
+///   directly in memory without re-parsing `.pionstub` or source.
+/// - `was_preexisting_hit[u] == true`: loads from in-memory `stub_texts[u]` or
+///   `stub_paths[u]` (falling back to immutable snapshot/in-memory source if
+///   empty or parse fails). Under `eff_stub_first`, worker-compiled MISSes use
+///   this same `.pionstub` path as warm CAS HITs; P96 Case 6 parity is preserved
+///   because stubs faithfully encode borrow metadata and is guarded by
+///   `ws_parallel_build` Contract A.6/A.7.
+/// - `was_preexisting_hit[u] == false`: rebuilds full `cr.tc` from immutable
+///   snapshot/in-memory source (and caches into `loaded_imported[u]`), used when
+///   `eff_stub_first` is disabled (e.g. `emit_syms`).
 fn drv_ensure_ws_imports_mode(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -23557,8 +23561,12 @@ fn drv_temp_ssa_path(
 ///|
 /// Authoritative parent-scheduled workspace DAG compiler (shared by Native and
 /// Wasm32). Dispatches worker processes only when >= 2 MISS packages are ready
-/// simultaneously and `eff_jobs > 1`, preserving P96 Case 6 parity, exact
-/// topological error arbitration, and atomic CAS publishing.
+/// simultaneously and `eff_jobs > 1`. Under `eff_stub_first` (enabled whenever
+/// `!emit_syms`), worker-compiled MISSes are loaded by downstream packages via
+/// `.pionstub` (matching warm CAS HITs) while parent-compiled MISSes reuse their
+/// in-memory `cr.tc`; P96 Case 6 parity is guaranteed by stub borrow-info
+/// fidelity and `ws_parallel_build` Contract A.6/A.7, alongside exact
+/// topological error arbitration and atomic CAS publishing.
 fn drv_ws_run_dag(
   world : World,
   nodes : Array[PkgNodeInput],
@@ -23604,7 +23612,7 @@ fn drv_ws_run_dag(
     emit_syms,
     None,
     false,
-    false,
+    !emit_syms,
     qbe_overlap_opt,
     init_symbol=init_symbol,
     use_ext_simd=use_ext_simd,
@@ -23641,6 +23649,7 @@ fn drv_ws_run_dag_ex(
   force_keep_ssa~ : Bool = false,
   want_reach~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
+  let eff_stub_first = stub_first && !emit_syms
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
 
@@ -23804,7 +23813,7 @@ fn drv_ws_run_dag_ex(
       can_spawn = false
     }
   }
-  let min_pkg_bytes = if stub_first && drv_env_str(world, "PION_WS_PAR_MIN_PKG_BYTES").length() == 0 {
+  let min_pkg_bytes = if is_lib_only && eff_stub_first && drv_env_str(world, "PION_WS_PAR_MIN_PKG_BYTES").length() == 0 {
     16384L
   } else {
     drv_ws_min_pkg_bytes(world)
@@ -24781,9 +24790,7 @@ fn drv_ws_run_dag_ex(
       }
     }
     stub_hashes.set(node.name, drv_stub_hash(pionstub, node, !emit_syms))
-    if !stub_first || pionstub.length() == 0 {
-      loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
-    }
+    loaded_imported[idx] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
     let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
     let res = emit_qbe_package_multi_entry_target_opts_syms(
@@ -25001,7 +25008,7 @@ fn drv_ws_run_dag_ex(
     }
     stub_paths[idx] = stub_path
     stub_texts[idx] = None
-    if stub_first && pionstub.length() > 0 {
+    if eff_stub_first && pionstub.length() > 0 {
       was_preexisting_hit[idx] = true
     }
     pkg_was_miss[idx] = true
@@ -25303,8 +25310,9 @@ fn drv_ws_run_dag_ex(
                   )
                   stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
                   stub_paths[idx] = stub_path
-                  stub_texts[idx] = None
-                  was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
+                  let use_stub = eff_stub_first && stub_text.length() > 0
+                  stub_texts[idx] = if use_stub { Some(stub_text) } else { None }
+                  was_preexisting_hit[idx] = use_stub
                   pkg_was_miss[idx] = true
                   dag_miss_pkgs = dag_miss_pkgs + 1
                   accepted = true
@@ -25500,8 +25508,9 @@ fn drv_ws_run_dag_ex(
                   )
                   stub_hashes.set(node.name, drv_stub_hash(stub_text, node, !emit_syms))
                   stub_paths[idx] = stub_path
-                  stub_texts[idx] = None
-                  was_preexisting_hit[idx] = stub_first && stub_text.length() > 0
+                  let use_stub = eff_stub_first && stub_text.length() > 0
+                  stub_texts[idx] = if use_stub { Some(stub_text) } else { None }
+                  was_preexisting_hit[idx] = use_stub
                   pkg_was_miss[idx] = true
                   dag_miss_pkgs = dag_miss_pkgs + 1
                   accepted = true
