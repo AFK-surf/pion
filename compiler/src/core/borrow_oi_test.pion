@@ -1146,3 +1146,153 @@ test "feff: field-independent and combined requests never share cache entries" {
     }
   }
 }
+
+///|
+test "borrow_oi_tarjan_xpkg_leaf_positive_and_fail_closed" {
+  let dep_src =
+    #|pub struct Node { pub v : Int; pub s : String }
+    #|pub struct Holder { pub mut kids : Array[Node]; pub mut other : Int }
+    #|pub fn dep_pure(n : Int) -> Int { n * 2 + 1 }
+    #|pub fn dep_write_other(h : Holder) -> Int { h.other = h.other + 1; h.other }
+    #|pub fn dep_write_kids(h : Holder) -> Int { h.kids = []; h.kids.length() }
+    #|pub fn dep_grow(a : Array[Node]) -> Int { a.push(Node::{ v: 1, s: "x" }); a.length() }
+    #|pub fn dep_mut_map(m : Map[Int, Int]) -> Int { m.set(1, 2); m.length() }
+    #|pub fn dep_call_cb(f : () -> Int) -> Int { f() }
+  let dep_cr = check_source_files_with_imports("boi_tj_xdep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  let dep_stub_cr = check_source_files_with_imports("boi_tj_xdep", ["boi_tj_xdep.pionstub"], [dep_stub], [], true)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, check_result_to_json(dep_stub_cr.diagnostics))
+  let no_tc_stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  let no_tc_cr = check_source_files_with_imports("boi_tj_xdep", ["boi_tj_xdep.pionstub"], [no_tc_stub], [], true)
+  assert_true(no_tc_cr.diagnostics.length() == 0, check_result_to_json(no_tc_cr.diagnostics))
+
+  // Same-file recursive helpers (Tarjan SCCs) that call cross-package leaf functions.
+  let app_src =
+    #|import "boi_tj_xdep" as d
+    #|fn rec_pure(k : Int) -> Int {
+    #|  if k <= 0 { d::dep_pure(k) } else { rec_pure(k - 1) + d::dep_pure(k) }
+    #|}
+    #|fn rec_other(h : d::Holder, k : Int) -> Int {
+    #|  if k <= 0 { d::dep_write_other(h) } else { rec_other(h, k - 1) }
+    #|}
+    #|fn rec_write_kids(h : d::Holder, k : Int) -> Int {
+    #|  if k <= 0 { d::dep_write_kids(h) } else { rec_write_kids(h, k - 1) }
+    #|}
+    #|fn rec_grow(a : Array[d::Node], k : Int) -> Int {
+    #|  if k <= 0 { d::dep_grow(a) } else { rec_grow(a, k - 1) }
+    #|}
+    #|fn rec_mut_map(m : Map[Int, Int], k : Int) -> Int {
+    #|  if k <= 0 { d::dep_mut_map(m) } else { rec_mut_map(m, k - 1) }
+    #|}
+    #|fn rec_cb(k : Int) -> Int {
+    #|  if k <= 0 { d::dep_call_cb(fn() { 1 }) } else { rec_cb(k - 1) }
+    #|}
+    #|pub fn tj_pos_pure(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_pure(n.v)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn tj_pos_other_field(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_other(h, 2)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn tj_neg_same_field(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_write_kids(h, 2)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn tj_neg_grow(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_grow(h.kids, 2)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn tj_neg_map(h : d::Holder, m : Map[Int, Int]) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_mut_map(m, 2)
+    #|  n.s.length() + k
+    #|}
+    #|pub fn tj_neg_cb(h : d::Holder) -> Int {
+    #|  let n = h.kids[0]
+    #|  let k = rec_cb(2)
+    #|  n.s.length() + k
+    #|}
+  let dep_cr_cold = check_source_files_with_imports("boi_tj_xdep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr_cold.diagnostics.length() == 0, check_result_to_json(dep_cr_cold.diagnostics))
+  let app_src_cr = check_source_files_with_imports("boi_tj_xapp", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_tj_xdep", tc: dep_cr_cold.tc }], true)
+  let app_stub_cr = check_source_files_with_imports("boi_tj_xapp", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_tj_xdep", tc: dep_stub_cr.tc }], true)
+  let app_untrusted_cr = check_source_files_with_imports("boi_tj_xapp", ["app.pion"], [app_src], [ImportedPkg::{ name: "boi_tj_xdep", tc: no_tc_cr.tc }], true)
+  assert_true(app_src_cr.diagnostics.length() == 0 && app_stub_cr.diagnostics.length() == 0 && app_untrusted_cr.diagnostics.length() == 0, "app check failed")
+  let ssa_cold = emit_qbe_package_multi_entry(app_src_cr.pkg, app_src_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_warm = emit_qbe_package_multi_entry(app_stub_cr.pkg, app_stub_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_untrusted = emit_qbe_package_multi_entry(app_untrusted_cr.pkg, app_untrusted_cr.tc, true, false, [], true, "", false).ssa
+  assert_true(ssa_cold == ssa_warm, "tarjan xpkg cold-source SSA != warm-pionstub SSA")
+  let apfx = "$pion_" + qbe_pkg_prefix_for("boi_tj_xapp", true) + "fn_"
+  for nm in ["tj_pos_pure", "tj_pos_other_field"] {
+    let f = j2_extract_fn(ssa_warm, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && !f.contains("pion_rc_inc"), nm + " must elide rc_inc via Tarjan xpkg:\n" + f)
+    // Untrusted stub without @pir-v1 must fail closed and retain rc_inc.
+    let fu = j2_extract_fn(ssa_untrusted, "export function w " + apfx + nm + "(")
+    assert_true(fu.length() > 0 && fu.contains("pion_rc_inc"), nm + " with untrusted stub must fail closed:\n" + fu)
+  }
+  for nm in ["tj_neg_same_field", "tj_neg_grow", "tj_neg_map", "tj_neg_cb"] {
+    let f = j2_extract_fn(ssa_warm, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must fail closed and retain rc_inc:\n" + f)
+  }
+  // Cache namespace isolation on the same `QbeGen`: calling `borrow_oi_rel` (allow_xpkg=true)
+  // then `borrow_oi_rel_local` (allow_xpkg=false) on `rec_pure` must never pollute each other.
+  let g_iso = qbe_new(app_stub_cr.tc, false, false)
+  let lg_iso = pir_lg_new(app_stub_cr.tc, false)
+  let rec_key = "fn:boi_tj_xapp::rec_pure"
+  assert_eq(borrow_oi_rel(g_iso, lg_iso, rec_key).length(), 0)
+  assert_true(borrow_oi_is_top(borrow_oi_rel_local(g_iso, lg_iso, rec_key)), "borrow_oi_rel_local must not inherit allow_xpkg=true cache entry")
+  assert_eq(borrow_oi_rel(g_iso, lg_iso, rec_key).length(), 0)
+
+  // 3-package chain (`app -> dep -> dep0`) `.pionstub` isolation:
+  // `dep` calling `dep0::leaf_pure` MUST NOT bake `dep0`'s body facts into `dep.pionstub`,
+  // so `app` calling `dep::wrap_dep0` fails closed while `dep` codegen itself may read `dep0`'s `@pir-v1`.
+  let dep0_src = "pub fn leaf_pure(x : Int) -> Int { x + 1 }\n"
+  let dep0_cr = check_source_files_with_imports("boi_c_dep0", ["dep0.pion"], [dep0_src], [], true)
+  assert_true(dep0_cr.diagnostics.length() == 0, check_result_to_json(dep0_cr.diagnostics))
+  let dep0_stub = emit_pion_stub_ex_tc(dep0_cr.pkg, dep0_cr.tc, "", "")
+  let dep0_stub_cr = check_source_files_with_imports("boi_c_dep0", ["boi_c_dep0.pionstub"], [dep0_stub], [], true)
+  assert_true(dep0_stub_cr.diagnostics.length() == 0, check_result_to_json(dep0_stub_cr.diagnostics))
+
+  let dep1_src =
+    #|import "boi_c_dep0" as d0
+    #|pub struct CItem { pub s : String }
+    #|pub struct CHold { pub mut xs : Array[CItem] }
+    #|pub fn wrap_dep0(x : Int) -> Int { d0::leaf_pure(x) }
+    #|pub fn dep1_self_uses_dep0(h : CHold) -> Int {
+    #|  let it = h.xs[0]
+    #|  let k = d0::leaf_pure(it.s.length())
+    #|  it.s.length() + k
+    #|}
+  let dep1_cr = check_source_files_with_imports("boi_c_dep1", ["dep1.pion"], [dep1_src], [ImportedPkg::{ name: "boi_c_dep0", tc: dep0_stub_cr.tc }], true)
+  assert_true(dep1_cr.diagnostics.length() == 0, check_result_to_json(dep1_cr.diagnostics))
+  let dep1_stub = emit_pion_stub_ex_tc(dep1_cr.pkg, dep1_cr.tc, "", "")
+  assert_true(!dep1_stub.contains("// @pion-feff wrap_dep0|"), "dep1.pionstub must not bake dep0 facts into wrap_dep0:\n" + dep1_stub)
+  // Codegen of `dep1` itself CAN still borrow across direct `d0::leaf_pure` call.
+  let dep1_ssa = emit_qbe_package_multi_entry(dep1_cr.pkg, dep1_cr.tc, true, false, [], true, "", false).ssa
+  let d1pfx = "$pion_" + qbe_pkg_prefix_for("boi_c_dep1", true) + "fn_"
+  let f_d1 = j2_extract_fn(dep1_ssa, "export function w " + d1pfx + "dep1_self_uses_dep0(")
+  assert_true(f_d1.length() > 0 && !f_d1.contains("pion_rc_inc"), "dep1 codegen must borrow across dep0::leaf_pure:\n" + f_d1)
+  // `app` importing `dep1` (cold source or warm stub) must fail closed on `dep1::wrap_dep0`!
+  let dep1_stub_cr = check_source_files_with_imports("boi_c_dep1", ["boi_c_dep1.pionstub"], [dep1_stub], [ImportedPkg::{ name: "boi_c_dep0", tc: dep0_stub_cr.tc }], true)
+  assert_true(dep1_stub_cr.diagnostics.length() == 0, check_result_to_json(dep1_stub_cr.diagnostics))
+  let app3_src =
+    #|import "boi_c_dep1" as d1
+    #|fn rec_wrap(x : Int) -> Int { if x <= 0 { d1::wrap_dep0(x) } else { rec_wrap(x - 1) } }
+    #|pub fn app_calls_wrap(h : d1::CHold) -> Int {
+    #|  let it = h.xs[0]
+    #|  let k = rec_wrap(2)
+    #|  it.s.length() + k
+    #|}
+  let app3_cr = check_source_files_with_imports("boi_c_app", ["app.pion"], [app3_src], [ImportedPkg::{ name: "boi_c_dep1", tc: dep1_stub_cr.tc }], true)
+  assert_true(app3_cr.diagnostics.length() == 0, check_result_to_json(app3_cr.diagnostics))
+  let app3_ssa = emit_qbe_package_multi_entry(app3_cr.pkg, app3_cr.tc, true, false, [], true, "", false).ssa
+  let a3pfx = "$pion_" + qbe_pkg_prefix_for("boi_c_app", true) + "fn_"
+  let f_a3 = j2_extract_fn(app3_ssa, "export function w " + a3pfx + "app_calls_wrap(")
+  assert_true(f_a3.length() > 0 && f_a3.contains("pion_rc_inc"), "app must fail closed on transitive dep1::wrap_dep0:\n" + f_a3)
+}

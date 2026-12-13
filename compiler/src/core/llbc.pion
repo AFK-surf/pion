@@ -4595,7 +4595,11 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
     EIs(x, pat, _) => {
       let mark0 = lb_cur(b).length()
       let sv0 = lb_expr(b, x)
-      let sv = lb_atom(b, sv0)
+      let sv = if l_pat_simple(b, pat) && lb_is_direct_opt_scrut(b, sv0) {
+        sv0
+      } else {
+        lb_atom(b, sv0)
+      }
       let rel = lb_else_releases(b, mark0)
       let mark = lb_cur(b).length()
       let st = l_expr_ty(sv)
@@ -5734,18 +5738,54 @@ fn l_inline_block(b : LB, blk : LBlock, dest : String, ty : Ty) -> Unit {
 }
 
 ///|
+/// Pure `LField`/`LTupleGet` projection chain rooted at an `LVar` with `Option`
+/// type; safe to pass directly into a single-evaluation `LSMatch` in PIR mode so
+/// `pir_match_enter_scrutinee` can avoid pre-retaining niche `Option` `mut` fields
+/// before the `None`/`Some` branch.
+fn lb_is_direct_opt_scrut(b : LB, e : LExpr) -> Bool {
+  if !b.g.pir_mode {
+    return false
+  }
+  match e {
+    LField(obj, _, _, _) | LTupleGet(obj, _, _) if l_expr_ty(e) is TOption(_) => {
+      let mut cur = obj
+      while true {
+        match cur {
+          LVar(_, root_ty) =>
+            return !(lg_uses_handles(b.g) && (lg_ty_holds_strong(b.g, root_ty) || lg_ty_holds_strong(b.g, l_expr_ty(e))))
+          LField(next, _, _, _) | LTupleGet(next, _, _) => cur = next
+          _ => return false
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
   let mut has_guard = false
+  let mut all_simple = true
   let mut gi = 0
   while gi < arms.length() {
     match arms[gi].guard_expr {
       Some(_) => has_guard = true
       None => ()
     }
+    if !l_pat_simple(b, arms[gi].pat) {
+      all_simple = false
+    }
     gi = gi + 1
   }
   let sv0 = lb_expr(b, scrut)
-  let sv = if has_guard { lb_snapshot(b, sv0) } else { lb_atom(b, sv0) }
+  let sv = if has_guard {
+    lb_snapshot(b, sv0)
+  } else if all_simple && lb_is_direct_opt_scrut(b, sv0) {
+    sv0
+  } else {
+    lb_atom(b, sv0)
+  }
   let st = l_expr_ty(sv)
   let marms : Array[LMArm] = []
   let mut i = 0
@@ -5764,7 +5804,8 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
 /// `e?` on `Option` / `Result`: `match e { Some(x) => x, None => return None }`
 /// / `match e { Ok(x) => x, Err(err) => return Err(err) }`.
 fn lb_try(b : LB, inner : Expr, sp : Span) -> LExpr {
-  let v = lb_atom(b, lb_expr(b, inner))
+  let v0 = lb_expr(b, inner)
+  let v = if lb_is_direct_opt_scrut(b, v0) { v0 } else { lb_atom(b, v0) }
   let it = l_expr_ty(v)
   match it {
     TOption(t) => {
