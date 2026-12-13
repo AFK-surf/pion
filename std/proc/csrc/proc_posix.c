@@ -82,6 +82,12 @@ typedef struct {
 static pthread_mutex_t g_table_mu = PTHREAD_MUTEX_INITIALIZER;
 static PionProcSlot g_slots[PION_PROC_MAX_SLOTS];
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
+/* Isolates non-atomic fd creation (pipe / posix_openpt fallback + set_cloexec)
+ * from concurrent fork() so no child inherits an fd before FD_CLOEXEC is set.
+ * Leaf lock: readers hold rdlock only around fd creation + set_cloexec, and
+ * fork() callers hold wrlock strictly around fork() (parent unlocks right
+ * after fork(); children never touch the lock). */
+static pthread_rwlock_t g_fd_fork_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* Test hooks: make the next children's setpgid(0, 0) fail with EPERM, and
  * remember the PID of the last child whose spawn failed after fork. */
@@ -302,9 +308,9 @@ static int fd_above_std(int fd) {
 }
 
 static int make_pipe_cloexec(int fds[2]) {
-    if (pipe(fds) != 0) return -1;
-    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0 ||
-        (fds[0] = fd_above_std(fds[0])) < 0 || (fds[1] = fd_above_std(fds[1])) < 0) {
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    if ((fds[0] = fd_above_std(fds[0])) < 0 || (fds[1] = fd_above_std(fds[1])) < 0) {
         int e = errno;
         if (fds[0] >= 0) close(fds[0]);
         if (fds[1] >= 0) close(fds[1]);
@@ -313,6 +319,60 @@ static int make_pipe_cloexec(int fds[2]) {
         return -1;
     }
     return 0;
+#else
+    pthread_rwlock_rdlock(&g_fd_fork_rwlock);
+    if (pipe(fds) != 0) {
+        int e = errno;
+        pthread_rwlock_unlock(&g_fd_fork_rwlock);
+        errno = e;
+        return -1;
+    }
+    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0 ||
+        (fds[0] = fd_above_std(fds[0])) < 0 || (fds[1] = fd_above_std(fds[1])) < 0) {
+        int e = errno;
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        pthread_rwlock_unlock(&g_fd_fork_rwlock);
+        fds[0] = fds[1] = -1;
+        errno = e;
+        return -1;
+    }
+    pthread_rwlock_unlock(&g_fd_fork_rwlock);
+    return 0;
+#endif
+}
+
+static int open_pty_master_cloexec(void) {
+    int master = -1;
+#if defined(O_CLOEXEC) && (defined(__linux__) || defined(__APPLE__))
+    master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master >= 0) {
+        return fd_above_std(master);
+    }
+    if (errno != EINVAL) {
+        return -1;
+    }
+#endif
+    pthread_rwlock_rdlock(&g_fd_fork_rwlock);
+    master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) {
+        int e = errno;
+        pthread_rwlock_unlock(&g_fd_fork_rwlock);
+        errno = e;
+        return -1;
+    }
+    if (set_cloexec(master) != 0) {
+        int e = errno;
+        close(master);
+        pthread_rwlock_unlock(&g_fd_fork_rwlock);
+        errno = e;
+        return -1;
+    }
+    master = fd_above_std(master);
+    int e = errno;
+    pthread_rwlock_unlock(&g_fd_fork_rwlock);
+    if (master < 0) errno = e;
+    return master;
 }
 
 static char **get_host_environ(void) {
@@ -943,9 +1003,10 @@ static void *spawn_core(
 
     sigset_t old_mask;
     block_signals(&old_mask);
+    pthread_rwlock_wrlock(&g_fd_fork_rwlock);
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child: strictly async-signal-safe calls only. */
+        /* Child: strictly async-signal-safe calls only. Never touch g_fd_fork_rwlock. */
         /* Only the child sets its group: a parent-side setpgid(pid, pid)
          * racing this one can fail on macOS and leave the exec'd child in
          * the caller's group. The parent waits for exec (or the failure
@@ -962,6 +1023,7 @@ static void *spawn_core(
         child_fail(ctl_p[1], STAGE_EXEC);
     }
     int fork_err = errno;
+    pthread_rwlock_unlock(&g_fd_fork_rwlock);
     unblock_signals(&old_mask);
     if (pid < 0) {
         set_errno_err(err_buf, err_cap, "fork failed", fork_err);
@@ -1128,7 +1190,7 @@ void *pion_proc_pty_spawn(
         return NULL;
     }
 
-    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    int master = open_pty_master_cloexec();
     if (master < 0) {
         set_errno_err(err_buf, err_cap, "posix_openpt failed", errno);
         free(exec_path);
@@ -1136,7 +1198,7 @@ void *pion_proc_pty_spawn(
         free_str_vec(c_argv);
         return NULL;
     }
-    if (set_cloexec(master) != 0 || grantpt(master) != 0 || unlockpt(master) != 0) {
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
         set_errno_err(err_buf, err_cap, "pty setup failed", errno);
         close(master);
         free(exec_path);
@@ -1192,9 +1254,11 @@ void *pion_proc_pty_spawn(
 
     sigset_t old_mask;
     block_signals(&old_mask);
+    pthread_rwlock_wrlock(&g_fd_fork_rwlock);
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child: strictly async-signal-safe calls only. A new terminal
+        /* Child: strictly async-signal-safe calls only. Never touch g_fd_fork_rwlock.
+         * A new terminal
          * session starts with the keyboard signals live: SIGINT / SIGQUIT
          * that the caller inherited as ignored (e.g. run as `cmd &` from a
          * non-interactive shell) go back to the default, as tmux / expect
@@ -1226,6 +1290,7 @@ void *pion_proc_pty_spawn(
         child_fail(ctl_p[1], STAGE_EXEC);
     }
     int fork_err = errno;
+    pthread_rwlock_unlock(&g_fd_fork_rwlock);
     unblock_signals(&old_mask);
     if (pid < 0) {
         set_errno_err(err_buf, err_cap, "fork failed", fork_err);
@@ -1772,9 +1837,10 @@ int32_t pion_proc_spawn_detached(
      * {1, stage, errno} from a failing step. */
     sigset_t old_mask;
     block_signals(&old_mask);
+    pthread_rwlock_wrlock(&g_fd_fork_rwlock);
     pid_t mid = fork();
     if (mid == 0) {
-        /* Intermediate child: async-signal-safe calls only. */
+        /* Intermediate child: async-signal-safe calls only. Never touch g_fd_fork_rwlock. */
         close(ctl_p[0]);
         int32_t rec[3] = {1, STAGE_SETSID, 0};
         if (setsid() < 0) {
@@ -1809,6 +1875,7 @@ int32_t pion_proc_spawn_detached(
         _exit(pid < 0 ? 127 : 0);
     }
     int fork_err = errno;
+    pthread_rwlock_unlock(&g_fd_fork_rwlock);
     unblock_signals(&old_mask);
     close(ctl_p[1]);
     stdio_close(&sio);

@@ -203,7 +203,7 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   })
 
   // 2. Child tree kill (grandchild cleanup)
-  let ct = match proc::child_spawn(w, ["/bin/sh", "-c", "sleep 30 & echo rdy; wait"], proc::spawn_options()) {
+  let ct = match proc::child_spawn(w, ["/bin/sh", "-c", "sleep 30 & echo rdy; exec sleep 30"], proc::spawn_options()) {
     Ok(x) => x
     Err(e) => panic("spawn tree: " + e.message)
   }
@@ -226,7 +226,9 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   let _ = proc::child_kill_tree(w, ct)
   match proc::child_wait(w, ct) {
     Ok(proc::ExitStatus::Signaled(9)) => ()
-    _ => panic("expected Signaled(9)")
+    Ok(proc::ExitStatus::Signaled(s)) => panic("expected Signaled(9), got Signaled(" + s.to_string() + ")")
+    Ok(proc::ExitStatus::Exited(c)) => panic("expected Signaled(9), got Exited(" + c.to_string() + ")")
+    Err(e) => panic("expected Signaled(9), got Err: " + e.message)
   }
   proc::child_close(w, ct)
 
@@ -317,6 +319,154 @@ fn run_failures(w : World) -> Unit {
   proc::child_close(w, c)
 }
 
+// 5. Multithreaded pipe/pty + fork FD_CLOEXEC race regression:
+//    Long-lived `cat` children are spawned concurrently with high-frequency
+//    short-lived piped children and PTY children, and kept alive until all
+//    short-lived/PTY waves finish. Any leaked ctl_p / stdio pipe / pty fd
+//    inherited without FD_CLOEXEC would block EOF / spawn forever.
+fn run_mt_cloexec_stress(w : World) -> Unit {
+  let short_done : Channel[Int] = Channel::new(8)
+  let release_holders : Channel[Int] = Channel::new(8)
+  scope(w, fn(sc : Scope) -> Unit {
+    // 2 holder threads: each spawns 10 long-lived `cat` children while other
+    // threads hammer pipe/pty/fork, then holds them open until all burst
+    // workers finish.
+    let mut h = 0
+    while h < 2 {
+      spawn(sc, fn() -> Unit {
+        let held : Array[proc::Child] = []
+        let mut i = 0
+        while i < 10 {
+          match proc::child_spawn(w, ["cat"], proc::spawn_options()) {
+            Ok(c) => held.push(c)
+            Err(e) => panic("mt holder spawn cat: " + e.message)
+          }
+          i = i + 1
+        }
+        let _ = release_holders.recv()
+        let mut j = 0
+        while j < held.length() {
+          let c = held[j]
+          proc::child_close_stdin(w, c)
+          while true {
+            match proc::child_read_stdout_timeout(w, c, 1024, 5000) {
+              Ok(proc::ReadChunk::Data(_)) => ()
+              Ok(proc::ReadChunk::Eof) => break
+              Ok(proc::ReadChunk::Timeout) => panic("mt holder stdout timeout (possible leaked pipe fd)")
+              Err(e) => panic("mt holder stdout: " + e.message)
+            }
+          }
+          match proc::child_wait_timeout(w, c, 5000) {
+            Ok(Some(proc::ExitStatus::Exited(0))) => ()
+            Ok(Some(st)) => panic("mt holder cat exit: " + st.shell_code().to_string())
+            Ok(None) => {
+              let _ = proc::child_kill_tree(w, c)
+              let _ = proc::child_wait(w, c)
+              panic("mt holder cat wait timeout")
+            }
+            Err(e) => panic("mt holder cat wait: " + e.message)
+          }
+          proc::child_close(w, c)
+          j = j + 1
+        }
+      })
+      h = h + 1
+    }
+
+    // 3 short-lived spawner threads: 25 piped `echo ok` each.
+    let mut t = 0
+    while t < 3 {
+      spawn(sc, fn() -> Unit {
+        let mut i = 0
+        while i < 25 {
+          let c = match proc::child_spawn(w, ["echo", "ok"], proc::spawn_options()) {
+            Ok(ch) => ch
+            Err(e) => panic("mt short spawn: " + e.message)
+          }
+          let sb = StringBuilder()
+          while true {
+            match proc::child_read_stdout_timeout(w, c, 1024, 5000) {
+              Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+              Ok(proc::ReadChunk::Eof) => break
+              Ok(proc::ReadChunk::Timeout) => panic("mt short stdout timeout (possible leaked pipe fd)")
+              Err(e) => panic("mt short stdout: " + e.message)
+            }
+          }
+          while true {
+            match proc::child_read_stderr_timeout(w, c, 1024, 5000) {
+              Ok(proc::ReadChunk::Data(_)) => ()
+              Ok(proc::ReadChunk::Eof) => break
+              Ok(proc::ReadChunk::Timeout) => panic("mt short stderr timeout (possible leaked pipe fd)")
+              Err(e) => panic("mt short stderr: " + e.message)
+            }
+          }
+          if !sb.to_string().contains("ok") {
+            panic("mt short stdout mismatch: " + sb.to_string())
+          }
+          match proc::child_wait_timeout(w, c, 5000) {
+            Ok(Some(proc::ExitStatus::Exited(0))) => ()
+            Ok(Some(st)) => panic("mt short exit: " + st.shell_code().to_string())
+            Ok(None) => panic("mt short wait timeout")
+            Err(e) => panic("mt short wait: " + e.message)
+          }
+          proc::child_close(w, c)
+          i = i + 1
+        }
+        let _ = short_done.send(1)
+      })
+      t = t + 1
+    }
+
+    // 1 PTY spawner thread: 8 concurrent PTY spawns racing with forks.
+    // `read ln` keeps the slave open until the parent observes `pty_ok` and
+    // replies `\n`, avoiding Darwin ttyclose drain races under high load.
+    spawn(sc, fn() -> Unit {
+      let mut i = 0
+      while i < 8 {
+        let p = match proc::pty_spawn(w, ["/bin/sh", "-c", "echo pty_ok; read ln"], 80, 24, proc::spawn_options()) {
+          Ok(x) => x
+          Err(e) => panic("mt pty_spawn: " + e.message)
+        }
+        let sb = StringBuilder()
+        let mut replied = false
+        while true {
+          match proc::pty_read_timeout(w, p, 4096, 5000) {
+            Ok(proc::ReadChunk::Data(b)) => {
+              sb.write_string(b.to_string())
+              if !replied && sb.to_string().contains("pty_ok") {
+                replied = true
+                match proc::pty_write_str(w, p, "\n") {
+                  Ok(_) => ()
+                  Err(e) => panic("mt pty_write_str: " + e.message)
+                }
+              }
+            }
+            Ok(proc::ReadChunk::Eof) => break
+            Ok(proc::ReadChunk::Timeout) => panic("mt pty read timeout (possible leaked pty fd)")
+            Err(e) => panic("mt pty read: " + e.message)
+          }
+        }
+        if !sb.to_string().contains("pty_ok") {
+          panic("mt pty output mismatch: " + sb.to_string())
+        }
+        let _ = proc::pty_wait(w, p)
+        proc::pty_close(w, p)
+        i = i + 1
+      }
+      let _ = short_done.send(1)
+    })
+
+    // Coordinator: wait for all 3 short-lived + 1 PTY workers, then release holders.
+    let mut done_cnt = 0
+    while done_cnt < 4 {
+      let _ = short_done.recv()
+      done_cnt = done_cnt + 1
+    }
+    let _ = release_holders.send(1)
+    let _ = release_holders.send(1)
+  })
+}
+
 pub fn main(world : World) -> Int {
   // Warm up one cycle so any one-time OS/thread state is initialized
   run_cycle(world, 0)
@@ -328,6 +478,7 @@ pub fn main(world : World) -> Int {
     run_failures(world)
     i = i + 1
   }
+  run_mt_cloexec_stress(world)
   let fd_after = count_open_fds(world)
   if fd_before > 0 && fd_after != fd_before {
     panic("fd leak detected: before=" + fd_before.to_string() + " after=" + fd_after.to_string())
