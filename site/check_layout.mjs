@@ -229,15 +229,29 @@ const MEASURE_VIEWPORT = `(async () => {
     }
   }
 
-  // Desktop studio laptop screen containment: mapped #ar-app must sit strictly inside #laptop-chassis-wrap
+  // Desktop studio laptop screen containment: native transform:none #ar-app must sit strictly inside #laptop-chassis-wrap
   if (window.innerWidth > 860) {
     const wrap = document.getElementById('laptop-chassis-wrap');
     const app = document.getElementById('ar-app');
     if (wrap && app) {
       const wr = wrap.getBoundingClientRect(), ar = app.getBoundingClientRect();
-      if (!app.classList.contains('is-mapped')) out.push('desktop #ar-app missing .is-mapped matrix3d class');
+      if (getComputedStyle(app).transform !== 'none') out.push('desktop #ar-app must use native transform:none (no matrix3d blur)');
       if (ar.left < wr.left - 1 || ar.right > wr.right + 1 || ar.top < wr.top - 1 || ar.bottom > wr.bottom + 1) {
         out.push('desktop #ar-app escapes #laptop-chassis-wrap bounds');
+      }
+    }
+  }
+
+  // Section 04 equal-size horizontal carousel: all 5 .sw-item cards must match width & height (<= 2px)
+  const swItems = [...document.querySelectorAll('#sw-track .sw-item')];
+  if (swItems.length !== 5) {
+    out.push('expected 5 .sw-item cards in #sw-track, got ' + swItems.length);
+  } else {
+    const r0 = swItems[0].getBoundingClientRect();
+    for (let i = 1; i < swItems.length; i++) {
+      const ri = swItems[i].getBoundingClientRect();
+      if (Math.abs(ri.width - r0.width) > 2 || Math.abs(ri.height - r0.height) > 2) {
+        out.push('sw-item #' + i + ' size mismatch: ' + Math.round(ri.width) + 'x' + Math.round(ri.height) + ' vs ' + Math.round(r0.width) + 'x' + Math.round(r0.height));
       }
     }
   }
@@ -338,10 +352,28 @@ try {
   await connect();
   const pg = await openPage('layout');
 
-  // 1. Load at 1440x900, verify all images load, then check all 5 viewports x EN & ZH.
+  // 1. Load at 1440x900, verify all images load & warp transit clears, then settle warp and check all 5 viewports x EN & ZH.
   await pg.viewport(1440, 900, false);
   await pg.navigate(base);
-  await pg.evaluate(`document.fonts.ready.then(() => true)`);
+  await pg.evaluate(`(async () => {
+    await document.fonts.ready;
+    if (window.__pionSite) await window.__pionSite.ready();
+    return true;
+  })()`);
+  const transitCleared = await pg.evaluate(`(() => {
+    const d = document.documentElement;
+    const tr = document.getElementById('hero-transit');
+    if (d.classList.contains('is-warp-transit')) return 'is-warp-transit still set after ready()';
+    if (tr) {
+      const cs = getComputedStyle(tr);
+      if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05) {
+        return '#hero-transit still visible after ready()';
+      }
+    }
+    if (window.__pionSite && window.__pionSite.settleWarp) window.__pionSite.settleWarp();
+    return '';
+  })()`);
+  if (transitCleared) fails.push(`warp transit: ${transitCleared}`);
 
   const imgFails = await pg.evaluate(`(async () => {
     const imgs = [...document.querySelectorAll('img')];
@@ -370,17 +402,37 @@ try {
     const api = window.__pionSite;
     if (!api) return ['window.__pionSite API missing'];
 
-    // Hero void + 3D view
+    // Hero void transition + confirm 3D view & sound controls are removed
+    if (document.getElementById('btn-sound') || document.getElementById('btn-3d-view') || document.getElementById('view3d-hud')) {
+      out.push('removed hero controls (#btn-sound / #btn-3d-view / #view3d-hud) still exist');
+    }
     api.setVoid(1);
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
     if (document.getElementById('site-nav').dataset.theme !== 'dark') out.push('hero void=1 did not switch nav to dark');
     api.setVoid(0);
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
     if (document.getElementById('site-nav').dataset.theme !== 'light') out.push('hero void=0 did not switch nav back to light');
-    document.getElementById('btn-3d-view').click();
-    if (!document.getElementById('view3d-hud').classList.contains('is-open')) out.push('3D view button did not open HUD');
-    document.getElementById('btn-3d-exit').click();
-    if (document.getElementById('view3d-hud').classList.contains('is-open')) out.push('Exit 3D view did not close HUD');
+
+    // Section 04 horizontal carousel next/prev scrolling
+    const swTrack = document.getElementById('sw-track');
+    const swNext = document.getElementById('btn-sw-next');
+    if (!swTrack || !swNext) {
+      out.push('missing #sw-track or #btn-sw-next');
+    } else {
+      swTrack.scrollIntoView({ behavior: 'instant', block: 'center' });
+      window.dispatchEvent(new Event('scroll'));
+      await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      swNext.click();
+      const deadline = performance.now() + 2500;
+      while (swTrack.scrollLeft <= 0 && performance.now() < deadline) {
+        await new Promise((ok) => setTimeout(ok, 50));
+      }
+      if (!(swTrack.scrollLeft > 0)) out.push('clicking #btn-sw-next did not scroll #sw-track (scrollLeft=' + swTrack.scrollLeft + ')');
+      if (document.documentElement.scrollWidth > window.innerWidth + 1) out.push('carousel scroll caused horizontal page overflow');
+      swTrack.scrollLeft = 0;
+      window.scrollTo(0, 0);
+      window.dispatchEvent(new Event('scroll'));
+    }
 
     // Section 01 split slider pointer API + keyboard ArrowLeft/ArrowRight + Parallel tab
     api.setSplit(50);
@@ -395,14 +447,27 @@ try {
     document.querySelector('[data-wf-step="check"]').click();
     if (!document.getElementById('wf-parallel').hidden || document.getElementById('wf-compare').hidden) out.push('Check step did not restore compare panel');
 
-    // Section 02 3D Laptop Agent Runtime (Pion / Rust / Go in EN & ZH + Replay)
+    // Section 02 Front Laptop 60fps Live Agent Runtime (auto-play on scroll-in + Pion / Rust / Go in EN & ZH)
+    const laptopWrap = document.getElementById('laptop-chassis-wrap');
+    if (laptopWrap) {
+      laptopWrap.scrollIntoView({ behavior: 'instant', block: 'center' });
+      window.dispatchEvent(new Event('scroll'));
+      await new Promise((ok) => setTimeout(ok, 380));
+      const liveSt = api.getStats();
+      if (!(liveSt.arTime > 0 && liveSt.arTime < liveSt.arEnd)) {
+        out.push('Section 02 live runtime did not advance automatically on scroll-in (arTime=' + liveSt.arTime + ')');
+      }
+    }
     document.querySelector('[data-ar-mode="rust"]').click();
+    api.setAgentProgress(1);
     if (!document.getElementById('ar-cache-val').textContent.includes('18.34 MB')) out.push('Rust cache unexpected');
     if (!document.getElementById('ar-feed-pill').textContent.includes('2 not caught')) out.push('Rust pill unexpected');
     if (!document.getElementById('ar-checks').textContent.includes('not caught')) out.push('Rust checks missing not caught');
     document.querySelector('[data-ar-mode="go"]').click();
+    api.setAgentProgress(1);
     if (!document.getElementById('ar-feed-pill').textContent.includes('4 not caught')) out.push('Go pill unexpected');
     document.querySelector('[data-ar-mode="pion"]').click();
+    api.setAgentProgress(1);
     if (!document.getElementById('ar-feed-pill').textContent.includes('12/12')) out.push('Pion pill unexpected');
     document.getElementById('btn-ar-replay').click();
     api.setAgentProgress(1);
@@ -412,11 +477,15 @@ try {
     if (!document.getElementById('ar-feed-pill').textContent.includes('12/12 拦住')) out.push('ZH Pion pill not localized: ' + document.getElementById('ar-feed-pill').textContent);
     if (!document.getElementById('ar-checks').textContent.includes('已自动修复')) out.push('ZH checks not localized');
     document.querySelector('[data-ar-mode="rust"]').click();
+    api.setAgentProgress(1);
     if (!document.getElementById('ar-feed-pill').textContent.includes('2 项漏过')) out.push('ZH Rust pill not localized: ' + document.getElementById('ar-feed-pill').textContent);
     const pinImg = document.querySelector('img[data-src-zh*="pinshot"]');
     if (!pinImg || !pinImg.getAttribute('src').includes('zh')) out.push('ZH toggle did not swap PinShot image');
     document.querySelector('[data-ar-mode="pion"]').click();
+    api.setAgentProgress(1);
     document.querySelector('[data-lang-btn="en"]').click();
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new Event('scroll'));
 
     return out;
   })()`);
@@ -434,7 +503,8 @@ try {
     if (window.__pionSite) await window.__pionSite.ready();
     await new Promise((ok) => setTimeout(ok, 250));
     const st = window.__pionSite ? window.__pionSite.getStats() : null;
-    return !!(st && st.hero && st.hero.reducedMotion === true && st.hero.rafActive === false);
+    const noTransit = !document.documentElement.classList.contains('is-warp-transit');
+    return !!(noTransit && st && st.hero && st.hero.reducedMotion === true && st.hero.rafActive === false && st.arRafActive === false);
   })()`);
   if (!rmCheck) fails.push('prefers-reduced-motion: reduce left rAF loop running while idle');
   await pg.motion('no-preference');
@@ -451,6 +521,7 @@ try {
     }
     const staticChecks = document.querySelectorAll('#ar-checks .ar-chk').length;
     if (staticChecks !== 12) out.push('no-JS static #ar-checks has ' + staticChecks + ' rows, want 12');
+    if (document.documentElement.classList.contains('is-warp-transit')) out.push('no-JS page must not have is-warp-transit');
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       out.push('no-JS page overflows horizontally: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
     }

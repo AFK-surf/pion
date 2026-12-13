@@ -27,11 +27,11 @@ sh site/run_e2e.sh out/pionc2
 
 The site is structured as a five-screen editorial showcase backed by a real-time WebGL2 hero (`web/sculpture-hero.mjs`):
 
-1. **Hero Stage**: Dual-state gallery-to-void cinema transition. Uses a 2.5D depth-integrated matte obsidian Mobius sculpture with hemispherical overcast sky lighting, 3D local basalt micro-relief, domain-warped valley mist, gravitational lensing, and pixel-accurate foreground cliff occlusion (`assets/bg-hero-basalt-light.webp` + `assets/bg-hero-basalt-depth.webp`), transitioning smoothly into a deep void singularity loop (`Check. Fix. Ship.`) with optional 3D orbit inspection and Web Audio ambient sound.
+1. **Hero Stage**: Dual-state gallery-to-void cinema transition. Uses a 2.5D depth-integrated matte obsidian Mobius sculpture with hemispherical overcast sky lighting, 3D local basalt micro-relief, multi-kilometer valley aerial perspective, domain-warped valley mist, gravitational lensing, and pixel-accurate foreground cliff occlusion (`assets/bg-hero-basalt-light.webp` + `assets/bg-hero-basalt-depth.webp`), revealed in a single unified first frame and transitioning smoothly into a deep void singularity loop (`Check. Fix. Ship.`).
 2. **01 / Workflow**: Deep space horizon (`assets/bg-workflow-horizon-dark.webp`) with a symmetric pixel-aligned split comparison slider (`samples/fix`) and 5-worktree parallel CAS view.
-3. **02 / Agents at Work**: 3D anodized aluminum laptop running an interactive 3-column Agent Runtime across 5 simultaneous checkouts and 12 measured compiler-error classes (`Pion` / `Rust` / `Go`), powered by `#aw-data`.
+3. **02 / Agents at Work**: Front-facing CNC anodized aluminum studio laptop with native axis-aligned (`transform: none`) 3-column Agent Runtime across 5 simultaneous checkouts and 12 measured compiler-error classes (`Pion` / `Rust` / `Go`), powered by `#aw-data`.
 4. **03 / Speed & Footprint**: Architectural obsidian metrics panel with Pion concentric dual-arc scale, driven by `ci-loop.linux-x86_64.json` and `v2-sizes.darwin-arm64.json`.
-5. **04 / Real Software & Hand-off**: Production software gallery (`still.fail`, `PinShot`, `Kozo`, `ScreenReplay`, `Live2D Forge`) and misty ridges finale (`assets/bg-footer-ridges-light.webp`) with copyable agent prompt and manual install command.
+5. **04 / Real Software & Hand-off**: Equal-size horizontal scrolling product gallery (`still.fail`, `PinShot`, `Kozo`, `ScreenReplay`, `Live2D Forge`) and misty ridges finale (`assets/bg-footer-ridges-light.webp`) with copyable agent prompt and manual install command.
 
 ## What the generator fills in
 

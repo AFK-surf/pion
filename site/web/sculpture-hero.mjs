@@ -1,8 +1,8 @@
 // Pion Official Website — Pure Velvet Matte Obsidian Mobius Ring
-// + 2.5D Depth-Integrated Basalt Valley Fusion (ringDepth = 0.28)
+// + 2.5D Depth-Integrated Basalt Valley Fusion (ringDepth = 0.20)
 // + Schwarzschild/Kerr Gravitational Lensing & Expanding Deep Void Transition
 //   - Pure 100% Homogeneous Deep Velvet Matte Obsidian (Oren-Nayar 0.84, ZERO clearcoat, ZERO glossy specular)
-//   - Split-pass + tight AABB scissor + zero-ghosting TAAU + sculpture-scoped RCAS
+//   - Split-pass + tight AABB scissor + zero-ghosting TAAU + terrain-adaptive RCAS
 
 const VS_FULL = `#version 300 es
 out vec2 v_uv;
@@ -272,10 +272,12 @@ void main() {
   float rimBand = (vo > 0.002 && vo < 0.996) ? exp(-pow((rScreen - voidR) / max(edgeWidth * 0.42, 0.014), 2.0)) * sin(vo * PI) : 0.0;
   vec2 radialDir = dCenter / max(rScreen, 1e-4);
 
-  const float ringDepth = 0.28;
+  float worldVis = u_dayMix * (1.0 - voidMask);
+
+  const float ringDepth = 0.20;
   vec2 baseTexUV = coverUV(scrUVBase, viewAspect, u_heroBgAspect);
   float dRaw = (u_heroBgReady > 0.5) ? texture(u_bgDepthTex, baseTexUV).r : 0.0;
-  vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * u_dayMix * (1.0 - voidMask);
+  vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * worldVis;
   vec2 pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
   float bgDepth = (u_heroBgReady > 0.5) ? texture(u_bgDepthTex, pTexUV).r : 0.0;
 
@@ -286,9 +288,9 @@ void main() {
   float dzBg = max(dot(dirBg, ww), 0.25);
   vec2 pBg = vec2(dot(dirBg, uu), dot(dirBg, vv)) * (2.62 / dzBg);
   vec2 scrUVLensed = ((pBg * u_zoom + shift) * minDim + 0.5 * u_res) / u_res;
-  // Keep sky-zone lensed rays strictly above mountain horizon (eliminates symmetric dark "horns" around black hole!)
-  float skyGuard = smoothstep(0.24, 0.36, scrUVBase.y);
-  scrUVLensed.y = max(scrUVLensed.y, mix(0.02, 0.38, skyGuard));
+  // Keep sky-zone lensed rays strictly above mountain horizon (eliminates dark inverted mountain "wings" around distant core!)
+  float skyGuard = smoothstep(0.18, 0.27, scrUVBase.y);
+  scrUVLensed.y = max(scrUVLensed.y, mix(0.02, 0.42, skyGuard));
   vec2 refractedUV = scrUVLensed - radialDir * (rimBand * 0.028) / vec2(viewAspect, 1.0);
 
   // Sample bg-hero-basalt-light.webp with authentic 2.5D depth-aware lensing
@@ -324,9 +326,9 @@ void main() {
     lightCol *= (1.0 - 0.32 * ringSh * depthBand * (0.65 + 0.35 * slopeLit) * u_dayMix);
   }
 
-  // Deep-space micro-dot lattice ONLY used in dark void state (ZERO artificial dots in light landscape!)
+  // Deep-space micro-dot lattice used in dark void state AND while waiting inside deep space before wormhole exit
   float pat = 0.0;
-  if (voidMask > 0.01 || u_dayMix < 0.98) {
+  if (worldVis < 0.99) {
     float tWall = (dirOut.z < -0.10) ? ((-1.32 - posOut.z) / dirOut.z) : -1.0;
     vec2 wp = (tWall > 0.0) ? (posOut + dirOut * tWall).xy : vec2(100.0);
     vec2 wpSample = wp;
@@ -354,34 +356,32 @@ void main() {
     }
   }
 
-  // Daylight feathered gravitational dark core (matching Look-Dev ref: soft feathered dark core + concentric atmospheric halo, ZERO hard icon ring!)
-  // Transitions seamlessly to crisp pitch-black event horizon + Einstein dots in deep space (voidMask -> 1)
-  float dayFogFactor = u_dayMix * (1.0 - voidMask);
+  // Daylight feathered gravitational dark core -> crisp pitch-black event horizon in deep space
+  float dayFogFactor = worldVis;
   float photonRing = exp(-pow((b - (bCrit + 0.010)) / 0.010, 2.0)) * (1.0 - horizonCov);
 
   // Soft concentric atmospheric refraction halo around dark core in daylight
   float halo1 = exp(-pow((b - bCrit * 1.75) / (bCrit * 0.58), 2.0));
   float halo2 = exp(-pow((b - bCrit * 2.45) / (bCrit * 0.85), 2.0));
-  lightCol *= (1.0 - 0.14 * halo1 - 0.055 * halo2);
+  lightCol *= (1.0 - 0.08 * halo1 - 0.03 * halo2);
 
-  // Deep space state (#050507) with faint gravitational micro-dust & curved Einstein arcs
-  vec3 darkCol = vec3(0.0196, 0.0196, 0.0275);
-  float deepGlow = exp(-b * b * 2.6) * 0.016;
+  // Deep space state (#060608) with faint gravitational micro-dust & curved Einstein arcs
+  vec3 darkCol = vec3(0.0235, 0.0235, 0.0314);
+  float deepGlow = exp(-b * b * 2.6) * 0.018;
   darkCol += vec3(0.76, 0.79, 0.86) * deepGlow;
   darkCol += vec3(0.58, 0.61, 0.68) * clamp(pat * 0.85, 0.0, 0.82);
   darkCol += vec3(0.24, 0.26, 0.30) * photonRing * 0.48;
+  // Blend deep space (World A) and daylight basalt valley (World B)
+  vec3 col = mix(darkCol, lightCol, worldVis);
 
-  // Blend light basalt world and deep void through the expanding singularity mask
-  vec3 col = mix(lightCol, darkCol, voidMask);
-
-  // Ultra-restrained gravitational lensing rim along expanding singularity wavefront
+  // Ultra-restrained gravitational lensing rim along expanding deep-void wavefront
   col += vec3(0.36, 0.38, 0.44) * rimBand * 0.28;
 
   // Feathered gravitational dark core in daylight -> crisp pitch-black event horizon in deep void
-  float featheredCore = exp(-pow(b / (bCrit * 1.18), 3.1));
+  float featheredCore = exp(-pow(b / (bCrit * 0.88), 3.1));
   float coreMask = mix(horizonCov, featheredCore, dayFogFactor);
   vec3 coreDark = vec3(0.004, 0.004, 0.006);
-  vec3 coreLight = vec3(0.055, 0.057, 0.062); // deep ~rgb(14-16) feathered gravitational well
+  vec3 coreLight = mix(vec3(0.055, 0.057, 0.062), vec3(0.875, 0.872, 0.856), 0.26); // ~rgb(66-72) aerial-hazed distant gravity core
   vec3 coreCol = mix(coreDark, coreLight, dayFogFactor);
   col = mix(col, coreCol, clamp(coreMask, 0.0, 1.0));
 
@@ -436,12 +436,12 @@ float basaltStoneFbm3(vec3 p) {
   return v;
 }
 
-vec3 shadeVelvetMatteObsidian(vec3 p, vec3 n, vec3 rd, float ao, float stoneGrain) {
+vec3 shadeVelvetMatteObsidian(vec3 p, vec3 n, vec3 rd, float ao, float stoneGrain, float dayMix) {
   vec3 v = -rd;
   float ndv = clamp(dot(n, v), 0.0, 1.0);
-  float gobo = mix(0.35 + 0.65 * slitGoboMask(p, u_light, u_slitMix), 1.0, u_dayMix);
+  float gobo = mix(0.35 + 0.65 * slitGoboMask(p, u_light, u_slitMix), 1.0, dayMix);
 
-  vec3 lKey  = normalize(mix(vec3(-1.15, 4.10, 2.55), vec3(-1.45, 3.85, 1.95), u_dayMix));
+  vec3 lKey  = normalize(mix(vec3(-1.15, 4.10, 2.55), vec3(-1.45, 3.85, 1.95), dayMix));
   vec3 lRimL = normalize(vec3(-5.80, 2.15, -1.75));
   vec3 lRimR = normalize(vec3( 5.60, 1.90, -2.10));
   vec3 lCur  = normalize(vec3(u_light.x * 4.0 - 0.6, 3.1 - u_light.y * 1.8, 2.7));
@@ -455,7 +455,7 @@ vec3 shadeVelvetMatteObsidian(vec3 p, vec3 n, vec3 rd, float ao, float stoneGrai
   float rimSheen = pow4(1.0 - ndv);
 
   // Subtle +/-9% matte volcanic basalt micro-albedo variation in daylight (zero clearcoat!)
-  float grainMod = mix(1.0, 0.91 + 0.18 * stoneGrain, u_dayMix);
+  float grainMod = mix(1.0, 0.91 + 0.18 * stoneGrain, dayMix);
   vec3 alb = vec3(0.014, 0.015, 0.017) * grainMod;
 
   // Dark studio shading (exact locked v18.0)
@@ -477,7 +477,7 @@ vec3 shadeVelvetMatteObsidian(vec3 p, vec3 n, vec3 rd, float ao, float stoneGrai
   float skyWrap = pow(1.0 - ndv, 3.6) * smoothstep(-0.15, 0.65, n.y);
   colDay += vec3(0.052, 0.051, 0.049) * skyWrap;
 
-  vec3 col = mix(colDark, colDay, u_dayMix);
+  vec3 col = mix(colDark, colDay, dayMix);
   return col * ao;
 }
 `;
@@ -654,17 +654,18 @@ void main() {
 
   vec3 n = normalize(u_invRotMat * nl);
   vec3 wp = u_invRotMat * hitLp;
+  float effDayMix = u_dayMix;
 
   // Rigid 3D local-space volcanic basalt micro-relief (normal perturbation + micro-albedo grain in daylight)
   float stoneGrain = 0.5;
-  if (u_dayMix > 0.01) {
+  if (effDayMix > 0.01) {
     stoneGrain = basaltStoneFbm3(hitLp);
     float epsN = 0.006;
     float gx = basaltStoneFbm3(hitLp + vec3(epsN, 0.0, 0.0)) - stoneGrain;
     float gy = basaltStoneFbm3(hitLp + vec3(0.0, epsN, 0.0)) - stoneGrain;
     float gz = basaltStoneFbm3(hitLp + vec3(0.0, 0.0, epsN)) - stoneGrain;
     vec3 bumpW = u_invRotMat * vec3(gx, gy, gz);
-    n = normalize(n - bumpW * (0.042 * u_dayMix));
+    n = normalize(n - bumpW * (0.042 * effDayMix));
   }
 
   float ao = 0.0, sc = 1.0;
@@ -675,13 +676,14 @@ void main() {
   }
   ao = clamp(1.0 - 2.45 * ao, 0.07, 1.0);
 
-  vec3 lin = shadeVelvetMatteObsidian(wp, n, hitDir, ao, stoneGrain);
-  vec3 toned = agxTone(lin, u_dayMix);
-  // Subtle restrained 2km aerial perspective (0.065) so deep undersides stay rich obsidian (24-38) while upward bevels glow (90-130)!
-  if (u_dayMix > 0.005) {
-    float dayHazeFade = smoothstep(0.45, 0.96, u_dayMix);
-    float distFog = 0.065 * dayHazeFade;
-    toned = mix(toned, vec3(0.898, 0.894, 0.875), distFog);
+  vec3 lin = shadeVelvetMatteObsidian(wp, n, hitDir, ao, stoneGrain, effDayMix);
+  vec3 toned = agxTone(lin, effDayMix);
+  // Multi-km valley aerial perspective (0.18-0.27 vertical haze gradient) matching distant mountain depth
+  if (effDayMix > 0.005) {
+    float dayHazeFade = smoothstep(0.45, 0.96, effDayMix);
+    float elevT = clamp((wp.y + 1.05) / 2.1, 0.0, 1.0);
+    float distFog = mix(0.27, 0.18, elevT) * dayHazeFade;
+    toned = mix(toned, vec3(0.875, 0.872, 0.856), distFog);
   }
   outColor = vec4(toned, alpha);
 
@@ -867,6 +869,7 @@ uniform float u_voidOpen;
 uniform float u_time;
 uniform vec2 u_bhCenterUV;
 uniform vec2 u_light;
+uniform float u_swFast;
 
 float rcasLuma(vec3 c) { return c.g + 0.5 * (c.r + c.b); }
 float ignDither(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5; }
@@ -914,7 +917,39 @@ void main() {
   vec3 col = e;
   bool inSculp = v_uv.x >= u_sculpRectUV.x && v_uv.x <= u_sculpRectUV.z &&
                  v_uv.y >= u_sculpRectUV.y && v_uv.y <= u_sculpRectUV.w;
-  if (inSculp && u_sharp > 0.01) {
+
+  // Precompute daylight visibility & depth
+  float viewAspect = u_res.x / max(u_res.y, 1.0);
+  bool isPortrait = viewAspect < 0.85;
+  vec2 dC = (v_uv - u_bhCenterUV) * vec2(viewAspect, 1.0);
+  float rScreen = length(dC);
+
+  float dayVis = 0.0;
+  float bgDepth = 0.0;
+  vec2 pTexUV = vec2(0.5);
+  if (u_dayMix > 0.005) {
+    float maxCorner = length(vec2(max(u_bhCenterUV.x, 1.0 - u_bhCenterUV.x) * viewAspect, max(u_bhCenterUV.y, 1.0 - u_bhCenterUV.y))) + 0.18;
+    float vo = clamp(u_voidOpen, 0.0, 1.0);
+    float voEase = vo * vo * (3.0 - 2.0 * vo);
+    float voidR = mix(0.0, maxCorner, voEase);
+    float edgeW = mix(0.035, 0.11, sin(vo * 3.14159265));
+    float voidMask = (vo <= 0.001) ? 0.0 : (1.0 - smoothstep(voidR - edgeW, voidR + edgeW * 0.65, rScreen));
+    dayVis = u_dayMix * (1.0 - voidMask);
+    if (dayVis > 0.005 && u_heroBgReady > 0.5) {
+      vec2 baseTexUV = coverUVRcas(v_uv, viewAspect, u_heroBgAspect);
+      float dRaw = texture(u_bgDepthTex, baseTexUV).r;
+      vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * dayVis;
+      pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
+      bgDepth = texture(u_bgDepthTex, pTexUV).r;
+    }
+  }
+
+  float terrainSharp = (u_swFast < 0.5 && dayVis > 0.005 && bgDepth > 0.06)
+    ? mix(0.10, 0.24, smoothstep(0.06, 0.45, bgDepth)) * dayVis
+    : 0.0;
+  float sharpAmt = (u_swFast < 0.5) ? (inSculp ? max(u_sharp, terrainSharp) : terrainSharp) : 0.0;
+
+  if (sharpAmt > 0.01) {
     vec3 b = texelFetch(u_tex, clamp(p + ivec2( 0, -1), ivec2(0), hiIdx), 0).rgb;
     vec3 d = texelFetch(u_tex, clamp(p + ivec2(-1,  0), ivec2(0), hiIdx), 0).rgb;
     vec3 f = texelFetch(u_tex, clamp(p + ivec2( 1,  0), ivec2(0), hiIdx), 0).rgb;
@@ -929,73 +964,355 @@ void main() {
     float lb = rcasLuma(b), ld = rcasLuma(d), le = rcasLuma(e), lf = rcasLuma(f), lh = rcasLuma(h);
     float lr = max(max(max(lb, ld), max(lf, lh)), le) - min(min(min(lb, ld), min(lf, lh)), le);
     float nz = clamp(abs(0.25 * ((lb - le) + (ld - le) + (lf - le) + (lh - le))) / max(lr, 1e-5), 0.0, 1.0);
-    float lobe = lim * u_sharp * (1.0 - 0.5 * nz);
+    float lobe = lim * sharpAmt * (1.0 - 0.5 * nz);
     vec3 delta = (b - e) + (d - e) + (f - e) + (h - e);
     col = clamp(e + delta * (lobe / (1.0 + 4.0 * lobe)), 0.0, 1.0);
   }
 
   // 2.5D Depth-Aware Atmospheric Mist + Pixel-Accurate Foreground Basalt Cliff Occlusion
-  if (u_dayMix > 0.005) {
-    float viewAspect = u_res.x / max(u_res.y, 1.0);
-    vec2 dC = (v_uv - u_bhCenterUV) * vec2(viewAspect, 1.0);
-    float rScreen = length(dC);
-    float maxCorner = length(vec2(max(u_bhCenterUV.x, 1.0 - u_bhCenterUV.x) * viewAspect, max(u_bhCenterUV.y, 1.0 - u_bhCenterUV.y))) + 0.18;
-    float vo = clamp(u_voidOpen, 0.0, 1.0);
-    float voEase = vo * vo * (3.0 - 2.0 * vo);
-    float voidR = mix(0.0, maxCorner, voEase);
-    float edgeW = mix(0.035, 0.11, sin(vo * 3.14159265));
-    float voidMask = (vo <= 0.001) ? 0.0 : (1.0 - smoothstep(voidR - edgeW, voidR + edgeW * 0.65, rScreen));
-    float dayVis = u_dayMix * (1.0 - voidMask);
+  if (dayVis > 0.005) {
+    // Layer 1: Organic Domain-Warped Wispy Cloud Mist tufts cradling ring base flanks & adjacent mid-ground valley
+    // (NEVER a flat horizontal white bar! Always behind foreground dark basalt cliff bgDepth > 0.44!)
+    float bandLo = isPortrait ? 0.42 : 0.04;
+    float bandPeak = isPortrait ? 0.52 : 0.14;
+    float bandHi = isPortrait ? 0.64 : 0.30;
+    float vEnv = smoothstep(bandLo, bandPeak, v_uv.y) * (1.0 - smoothstep(bandPeak, bandHi, v_uv.y));
 
-    if (dayVis > 0.005) {
-      // Layer 1: Organic Domain-Warped Wispy Cloud Mist tufts cradling ring base flanks & adjacent mid-ground valley
-      // (NEVER a flat horizontal white bar! Always behind foreground dark basalt cliff bgDepth > 0.44!)
-      bool isPortrait = viewAspect < 0.85;
-      float bandLo = isPortrait ? 0.42 : 0.04;
-      float bandPeak = isPortrait ? 0.52 : 0.14;
-      float bandHi = isPortrait ? 0.64 : 0.30;
-      float vEnv = smoothstep(bandLo, bandPeak, v_uv.y) * (1.0 - smoothstep(bandPeak, bandHi, v_uv.y));
+    vec2 pM = vec2(v_uv.x * viewAspect * 2.8 + u_time * 0.018, v_uv.y * 5.2);
+    vec2 warp = vec2(mFbm(pM), mFbm(pM + vec2(5.2, 1.3)));
+    float wispField = mFbm(pM + 1.85 * warp - vec2(u_time * 0.010, 0.0));
+    float tufts = smoothstep(0.40, 0.80, wispField);
 
-      vec2 pM = vec2(v_uv.x * viewAspect * 2.8 + u_time * 0.018, v_uv.y * 5.2);
-      vec2 warp = vec2(mFbm(pM), mFbm(pM + vec2(5.2, 1.3)));
-      float wispField = mFbm(pM + 1.85 * warp - vec2(u_time * 0.010, 0.0));
-      float tufts = smoothstep(0.40, 0.80, wispField);
+    // Concentrate organic wispy plumes around the left & right ring-to-valley contact flanks
+    float dxFlank = (v_uv.x - u_bhCenterUV.x) * viewAspect;
+    float flankMask = exp(-pow((abs(dxFlank) - 0.18) / 0.24, 2.0)) * 0.85 + exp(-pow(dxFlank / 0.36, 2.0)) * 0.35;
+    float mistAlpha = vEnv * tufts * flankMask * 0.34 * dayVis;
+    vec3 mistCol = mix(vec3(0.86, 0.858, 0.842), vec3(0.915, 0.912, 0.898), wispField);
+    col = mix(col, mistCol, clamp(mistAlpha, 0.0, 0.32));
 
-      // Concentrate organic wispy plumes around the left & right ring-to-valley contact flanks
-      float dxFlank = (v_uv.x - u_bhCenterUV.x) * viewAspect;
-      float flankMask = exp(-pow((abs(dxFlank) - 0.18) / 0.24, 2.0)) * 0.85 + exp(-pow(dxFlank / 0.36, 2.0)) * 0.35;
-      float mistAlpha = vEnv * tufts * flankMask * 0.34 * dayVis;
-      vec3 mistCol = mix(vec3(0.86, 0.858, 0.842), vec3(0.915, 0.912, 0.898), wispField);
-      col = mix(col, mistCol, clamp(mistAlpha, 0.0, 0.32));
-
-      // Layer 2: Crisp Pixel-Accurate Mid + Foreground Ridge Occlusion (ringDepth = 0.28; foreground cliff always crisp in front!)
-      if (u_heroBgReady > 0.5 && !isPortrait) {
-        const float ringDepth = 0.28;
-        vec2 baseTexUV = coverUVRcas(v_uv, viewAspect, u_heroBgAspect);
-        float dRaw = texture(u_bgDepthTex, baseTexUV).r;
-        vec2 parOff = vec2(-u_light.x * 0.014, u_light.y * 0.008) * dRaw * dayVis;
-        vec2 pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
-        float bgDepth = texture(u_bgDepthTex, pTexUV).r;
-        float fgOcc = smoothstep(ringDepth - 0.018, ringDepth + 0.018, bgDepth) * dayVis;
-        if (fgOcc > 0.002) {
-          vec3 fgCol = texture(u_heroBgTex, pTexUV).rgb;
-          float dxSh = (v_uv.x - (u_bhCenterUV.x + 0.03)) * viewAspect;
-          float dySh = (v_uv.y - 0.16);
-          float fgSh = exp(-(dxSh * dxSh) / (0.34 * 0.34) - (dySh * dySh) / (0.14 * 0.14));
-          float midOnly = 1.0 - smoothstep(0.45, 0.72, bgDepth) * 0.65;
-          fgCol *= (1.0 - 0.28 * fgSh * midOnly * dayVis);
-          // Let organic wispy mist softly brush mid-ground ridges (0.28..0.44), while foreground cliff (>0.45) stays 100% crisp in front!
-          float midMist = mistAlpha * (1.0 - smoothstep(0.36, 0.48, bgDepth)) * 0.75;
-          fgCol = mix(fgCol, mistCol, clamp(midMist, 0.0, 0.22));
-          col = mix(col, fgCol, fgOcc);
-        }
+    // Layer 2: Crisp Pixel-Accurate Mid + Foreground Ridge Occlusion (ringDepth = 0.20; 2-3 ridge layers occlude distant ring!)
+    if (u_heroBgReady > 0.5 && !isPortrait) {
+      const float ringDepth = 0.20;
+      float fgOcc = smoothstep(ringDepth - 0.018, ringDepth + 0.018, bgDepth) * dayVis;
+      if (fgOcc > 0.002) {
+        vec3 fgCol = texture(u_heroBgTex, pTexUV).rgb;
+        float dxSh = (v_uv.x - (u_bhCenterUV.x + 0.03)) * viewAspect;
+        float dySh = (v_uv.y - 0.16);
+        float fgSh = exp(-(dxSh * dxSh) / (0.34 * 0.34) - (dySh * dySh) / (0.14 * 0.14));
+        float midOnly = 1.0 - smoothstep(0.45, 0.72, bgDepth) * 0.65;
+        fgCol *= (1.0 - 0.28 * fgSh * midOnly * dayVis);
+        // Let organic wispy mist softly brush mid-ground ridges (0.20..0.44), while foreground cliff (>0.45) stays 100% crisp in front!
+        float midMist = mistAlpha * (1.0 - smoothstep(0.36, 0.48, bgDepth)) * 0.75;
+        fgCol = mix(fgCol, mistCol, clamp(midMist, 0.0, 0.22));
+        col = mix(col, fgCol, fgOcc);
       }
+    }
+
+    // Native pixel-level volcanic basalt micro-grain contrast strictly on near-foreground rock (bgDepth > 0.35; 0% on sky/far ridges)
+    if (u_swFast < 0.5 && u_heroBgReady > 0.5 && bgDepth > 0.35) {
+      float fgRockMask = smoothstep(0.35, 0.58, bgDepth) * dayVis;
+      vec2 rockUV = pTexUV * vec2(1344.0, 756.0);
+      float nFine = mNoise(rockUV * 0.85) * 0.6 + mNoise(rockUV * 2.15 + vec2(17.3, 9.1)) * 0.4 - 0.5;
+      float localLuma = dot(col, vec3(0.299, 0.587, 0.114));
+      col *= (1.0 + nFine * 0.070 * fgRockMask * smoothstep(0.03, 0.24, localLuma));
     }
   }
 
   // Unified 35mm fine monochrome film grain (+/-1.6%) to seamlessly bind 3D sculpture & photographic basalt plate
-  float grain = (mHash(gl_FragCoord.xy * 0.5 + fract(u_time * 0.07) * 13.0) - 0.5) * 0.032 * u_dayMix;
+  float grain = (mHash(gl_FragCoord.xy * 0.5 + fract(u_time * 0.07) * 13.0) - 0.5) * 0.032 * dayVis;
   col += vec3(grain) + ignDither(gl_FragCoord.xy) / 255.0;
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`;
+
+// ============================================================================
+// PASS W1 & W2: MORRIS-THORNE 3D GEODESIC WORMHOLE TRANSIT (James & Thorne 2015)
+// O. James, E. von Tunzelmann, P. Franklin & K. S. Thorne (2015), Am. J. Phys. 83, 486
+// Strictly decoupled from FS_BG/FS_SCULP/FS_RCAS; temporary FBOs freed at l0 >= 22.0.
+// ============================================================================
+const FS_WORM_RAYS = `#version 300 es
+precision highp float;
+out vec4 outRay;
+uniform float uL0, uRho, uA, uM, uN;
+const float PI = 3.14159265;
+float radius(float l) {
+  float d = abs(l) - uA;
+  if (d <= 0.0) return uRho;
+  float x = 2.0 * d / (PI * uM);
+  return uRho + uM * (x * atan(x) - 0.5 * log(1.0 + x * x));
+}
+float dradius(float l) {
+  float d = abs(l) - uA;
+  return d <= 0.0 ? 0.0 : sign(l) * (2.0 / PI) * atan(2.0 * d / (PI * uM));
+}
+vec3 deriv(float l, float pl, float b) {
+  float r = radius(l);
+  return vec3(pl, b / (r * r), b * b * dradius(l) / (r * r * r));
+}
+void main() {
+  float psi = PI * (gl_FragCoord.x - 0.5) / (uN - 1.0);
+  float b = radius(uL0) * sin(psi);
+  float far = max(4.0 * abs(uL0), 50.0);
+  float l = uL0, ph = 0.0, pl = cos(psi);
+  outRay = vec4(ph, 0.0, 0.0, 0.0);
+  for (int i = 0; i < 420; i++) {
+    float r = radius(l);
+    if (abs(l) > far && pl * sign(l) > 0.0) {
+      outRay = vec4(ph + atan(b / r, abs(pl)), sign(l), 0.0, 0.0);
+      return;
+    }
+    float h = 0.012 + 0.12 * max(0.0, abs(l) - uA);
+    vec3 k1 = deriv(l, pl, b);
+    vec3 k2 = deriv(l + 0.5 * h * k1.x, pl + 0.5 * h * k1.z, b);
+    vec3 k3 = deriv(l + 0.5 * h * k2.x, pl + 0.5 * h * k2.z, b);
+    vec3 k4 = deriv(l + h * k3.x, pl + h * k3.z, b);
+    vec3 d = (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+    l += d.x; ph += d.y; pl += d.z;
+  }
+}`;
+
+const FS_WORM_VIEW = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_rayTex;
+uniform sampler2D u_worldTex;
+uniform sampler2D u_heroBgTex;
+uniform float u_n;
+uniform vec2 u_tan;
+uniform float u_pix;
+uniform float u_l0;
+uniform float u_plateMix;
+uniform float u_viewAspect;
+uniform float u_bgAspect;
+uniform float u_time;
+
+const float PI = 3.14159265;
+
+vec2 coverUVWorm(vec2 scrUV, float viewAspect, float imgAspect) {
+  vec2 uv = scrUV;
+  if (viewAspect > imgAspect) {
+    float sc = imgAspect / viewAspect;
+    uv.y = uv.y * sc;
+  } else {
+    float sc = viewAspect / imgAspect;
+    uv.x = (uv.x - 0.5) * sc + 0.5;
+    uv.y = clamp(uv.y * 0.92 + 0.08, 0.0, 1.0);
+  }
+  return vec2(clamp(uv.x, 0.002, 0.998), clamp(1.0 - uv.y, 0.002, 0.998));
+}
+
+float wHash31(vec3 p) {
+  p = fract(p * vec3(443.897, 441.423, 437.195));
+  p += dot(p, p.yzx + 19.19);
+  return fract((p.x + p.y) * p.z);
+}
+vec3 wHash33(vec3 p) {
+  p = fract(p * vec3(443.897, 441.423, 437.195));
+  p += dot(p, p.yxz + 19.19);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float wNoise3(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(wHash31(i), wHash31(i + vec3(1,0,0)), f.x),
+        mix(wHash31(i + vec3(0,1,0)), wHash31(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(wHash31(i + vec3(0,0,1)), wHash31(i + vec3(1,0,1)), f.x),
+        mix(wHash31(i + vec3(0,1,1)), wHash31(i + vec3(1,1,1)), f.x), f.y),
+    f.z
+  );
+}
+float wFbm3(vec3 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * wNoise3(p);
+    p = p * 2.03 + vec3(13.7, 7.3, 19.1);
+    a *= 0.5;
+  }
+  return v;
+}
+
+// Isotropic 3D cube-projected starfield layer (naturally stretches into Einstein arcs under gravitational lensing!)
+vec3 starLayer(vec3 d, float scale, float density, float mu) {
+  vec3 ad = abs(d);
+  float m = max(ad.x, max(ad.y, ad.z));
+  vec2 uv;
+  float face;
+  if (ad.x >= ad.y && ad.x >= ad.z) {
+    uv = d.yz / m;
+    face = d.x > 0.0 ? 1.0 : 2.0;
+  } else if (ad.y >= ad.z) {
+    uv = d.xz / m;
+    face = d.y > 0.0 ? 3.0 : 4.0;
+  } else {
+    uv = d.xy / m;
+    face = d.z > 0.0 ? 5.0 : 6.0;
+  }
+  vec2 g = uv * scale;
+  vec2 id = floor(g);
+  vec2 lv = fract(g) - 0.5;
+  vec3 col = vec3(0.0);
+  for (int oy = -1; oy <= 1; oy++) {
+    for (int ox = -1; ox <= 1; ox++) {
+      vec2 nid = id + vec2(float(ox), float(oy));
+      vec3 rnd = wHash33(vec3(nid, face * 17.3 + scale * 0.13));
+      if (rnd.x > density) continue;
+      vec2 pos = (rnd.yz - 0.5) * 0.72;
+      float dist = length(lv - vec2(float(ox), float(oy)) - pos);
+      float rad = mix(0.038, 0.095, pow(rnd.x / density, 2.2));
+      float core = exp(-pow(dist / rad, 2.0));
+      float mag = mix(0.28, 1.0, pow(1.0 - rnd.x / density, 3.0));
+      vec3 tint = mix(vec3(0.84, 0.88, 0.96), vec3(0.98, 0.96, 0.92), rnd.y);
+      col += tint * core * mag;
+    }
+  }
+  float gain = min(1.0 + 0.35 * max(0.0, mu - 1.0), 4.2);
+  return col * gain;
+}
+
+vec3 sampleDeepSpace(vec3 d, float mu) {
+  vec3 col = vec3(0.018, 0.019, 0.023);
+  float band = exp(-pow((d.z * 0.78 + d.y * 0.36 + 0.08) / 0.34, 2.0));
+  float dust1 = wFbm3(d * 3.0 + vec3(1.2, -0.7, 0.4));
+  float dust2 = wFbm3(d * 6.4 - vec3(0.5, 2.1, 1.3));
+  float neb = band * smoothstep(0.30, 0.82, dust1) * (0.55 + 0.45 * dust2);
+  float nebGain = min(1.0 + 0.12 * max(0.0, mu - 1.0), 2.2);
+  col += vec3(0.11, 0.115, 0.13) * neb * nebGain;
+  col += starLayer(d, 42.0, 0.14, mu) * 0.95;
+  col += starLayer(d, 96.0, 0.09, mu) * 0.62;
+  // Ultra-restrained hairline silver-white lensing refraction sheen right along the wormhole sphere's critical edge
+  float rimSheen = smoothstep(4.5, 28.0, mu) * 0.14;
+  col += vec3(0.78, 0.81, 0.88) * rimSheen;
+  return col;
+}
+
+// Serene luminous atmospheric mist orb while hero basalt plate is still loading (ZERO dark blob!)
+vec3 sampleWaitMistOrb(vec3 d) {
+  float el = asin(clamp(d.z, -1.0, 1.0));
+  float az = atan(d.y, d.x);
+  vec3 azDir = vec3(cos(az), sin(az), 0.0);
+  float c1 = wFbm3(d * 2.4 + vec3(0.0, u_time * 0.045, 0.3));
+  float c2 = wFbm3(d * 5.2 - vec3(u_time * 0.03, 1.2, 0.7));
+  float mist = smoothstep(0.28, 0.82, 0.65 * c1 + 0.35 * c2);
+  // Warm-white to silver-grey flowing overcast clouds (rgb 218..238)
+  vec3 col = mix(vec3(0.855, 0.855, 0.848), vec3(0.935, 0.932, 0.918), mist);
+  // Subtle distant veiled ridge shadow (rgb 162..192) so the sphere has atmospheric horizon depth without any black block
+  float veilH = -0.18 + 0.07 * wFbm3(azDir * 2.2 + vec3(2.1, 1.3, 0.6));
+  float veilMask = (1.0 - smoothstep(veilH - 0.16, veilH + 0.08, el)) * (0.45 + 0.55 * c1);
+  vec3 veilCol = mix(vec3(0.64, 0.65, 0.67), vec3(0.76, 0.765, 0.77), smoothstep(-0.65, veilH, el));
+  return mix(col, veilCol, veilMask * 0.52);
+}
+
+// 360-degree seamless C0 mirror-wrapped sampling of the real 2688x1512 basalt plate (u_heroBgTex)
+// Exact 0.000 px continuity at +-halfFovX with forward frustum u_worldTex (which holds the single obsidian ring!)
+vec3 sampleRealBasalt360(vec3 d) {
+  float halfFovX = atan(u_tan.x);
+  float az = atan(d.y, d.x);
+  float el = asin(clamp(d.z, -1.0, 1.0));
+  float uPin = (d.x > 1e-4) ? (0.5 + 0.5 * (d.y / (d.x * u_tan.x))) : 0.5;
+  float vPin = (d.x > 1e-4) ? (0.5 + 0.5 * (d.z / (d.x * u_tan.y))) : 0.5;
+
+  float uUnwrapped = (az > halfFovX)
+    ? (1.0 + (az - halfFovX) / (2.0 * halfFovX))
+    : (az < -halfFovX)
+      ? ((az + halfFovX) / (2.0 * halfFovX))
+      : uPin;
+  float uTile = 1.0 - abs(mod(abs(uUnwrapped), 2.0) - 1.0);
+
+  float cosAzClamp = cos(min(abs(az), halfFovX));
+  float vSurf = 0.5 + 0.5 * (tan(clamp(el, -1.32, 1.32)) / max(cosAzClamp * u_tan.y, 1e-4));
+
+  // Single branchless textureLod sample eliminates GPU 2x2 quad mipmap-derivative seams
+  float vSample = clamp(vSurf, 0.002, 0.992);
+  vec2 bgUv = coverUVWorm(vec2(uTile, vSample), u_viewAspect, u_bgAspect);
+  vec3 panoCol = textureLod(u_heroBgTex, bgUv, 0.0).rgb;
+
+  // Forward frustum weight (single obsidian ring + foreground cliff occlusion)
+  float inWorld = 0.0;
+  if (d.x > 0.02 && abs(az) <= halfFovX * 1.02) {
+    inWorld = smoothstep(0.0, 0.06, uPin) * smoothstep(1.0, 0.94, uPin)
+            * smoothstep(0.0, 0.06, vPin) * smoothstep(1.0, 0.94, vPin)
+            * smoothstep(0.02, 0.10, d.x);
+  }
+
+  // Smooth out outer-frustum sky vignette ribs above the mountain horizon (vSurf > 0.32)
+  // Average left/right edge sky (u=0.04 & u=0.96) so brightness matches u_worldTex edges 1:1 with zero box outline!
+  if (vSurf > 0.32) {
+    float vSky = clamp(vSurf, 0.32, 0.98);
+    vec3 skyL = textureLod(u_heroBgTex, coverUVWorm(vec2(0.04, vSky), u_viewAspect, u_bgAspect), 3.0).rgb;
+    vec3 skyR = textureLod(u_heroBgTex, coverUVWorm(vec2(0.96, vSky), u_viewAspect, u_bgAspect), 3.0).rgb;
+    vec3 overcastSky = 0.5 * (skyL + skyR);
+    float skySmooth = smoothstep(0.32, 0.62, vSurf) * (1.0 - inWorld * smoothstep(1.02, 0.92, vSurf));
+    panoCol = mix(panoCol, overcastSky, skySmooth);
+  }
+
+  // Blend welded u_worldTex inside forward frustum BEFORE ground-plane feather so bottom edge melts seamlessly
+  if (inWorld > 0.001) {
+    vec3 wCol = textureLod(u_worldTex, clamp(vec2(uPin, vPin), vec2(0.002), vec2(0.998)), 0.0).rgb;
+    panoCol = mix(panoCol, wCol, inWorld);
+  }
+
+  // True 3D perspective horizontal volcanic basalt ground plane for downward rays (vSurf < 0.11)
+  // Reaches floorMix=1.0 strictly at vSurf=0.002 so ZERO clamped bottom row pixels are ever visible!
+  if (vSurf < 0.11) {
+    vec2 gp = vec2(d.y, d.x) / max(-d.z, 0.14);
+    float rLarge = wFbm3(vec3(gp * 1.35, 0.4));
+    float rMed = wFbm3(vec3(gp * 4.8, 1.7));
+    float rFine = wNoise3(vec3(gp * 17.5, 3.1));
+    float rockVal = clamp(0.45 * rLarge + 0.38 * rMed + 0.17 * rFine, 0.0, 1.0);
+    float glint = smoothstep(0.68, 0.92, rMed * 0.6 + rFine * 0.4) * 0.045;
+    vec3 basaltGround = mix(vec3(0.092, 0.095, 0.102), vec3(0.168, 0.172, 0.178), rockVal) + vec3(glint);
+    float nadirFade = smoothstep(-0.35, -0.96, d.z);
+    basaltGround = mix(basaltGround, mix(vec3(0.055, 0.057, 0.062), vec3(0.086, 0.089, 0.095), rockVal), nadirFade);
+    float floorTop = mix(0.11, 0.004, smoothstep(2.0, 10.0, u_l0));
+    float floorMix = smoothstep(floorTop, 0.002, vSurf);
+    panoCol = mix(panoCol, basaltGround, floorMix);
+  }
+  return panoCol;
+}
+
+void main() {
+  vec2 ndc = 2.0 * v_uv - 1.0;
+  vec3 n = normalize(vec3(1.0, ndc.x * u_tan.x, ndc.y * u_tan.y));
+  float psi = acos(clamp(n.x, -1.0, 1.0));
+  vec3 tPerp = n - n.x * vec3(1.0, 0.0, 0.0);
+  float tLen = length(tPerp);
+  vec3 t = (tLen > 1e-6) ? (tPerp / tLen) : vec3(0.0, 1.0, 0.0);
+
+  float fi = clamp(psi / PI * (u_n - 1.0), 0.0, u_n - 1.0001);
+  int i0 = int(floor(fi));
+  int i1 = min(i0 + 1, int(u_n) - 1);
+  float fr = fi - float(i0);
+  vec2 r0 = texelFetch(u_rayTex, ivec2(i0, 0), 0).rg;
+  vec2 r1 = texelFetch(u_rayTex, ivec2(i1, 0), 0).rg;
+  vec2 ray = (abs(r0.y - r1.y) < 0.5) ? mix(r0, r1, fr) : (fr < 0.5 ? r0 : r1);
+
+  vec3 d = cos(ray.x) * vec3(1.0, 0.0, 0.0) + sin(ray.x) * t;
+  vec3 Jx = dFdx(d);
+  vec3 Jy = dFdy(d);
+  float mu = min((u_pix * u_pix) / max(length(cross(Jx, Jy)), 1e-20), 50.0);
+
+  vec3 col;
+  if (ray.y < -0.5) {
+    col = sampleDeepSpace(d, mu);
+  } else if (ray.y > 0.5) {
+    if (u_plateMix <= 0.001) {
+      col = sampleWaitMistOrb(d);
+    } else if (u_plateMix >= 0.999) {
+      col = sampleRealBasalt360(d);
+    } else {
+      col = mix(sampleWaitMistOrb(d), sampleRealBasalt360(d), u_plateMix);
+    }
+    if (u_l0 > 14.0 && u_plateMix > 0.5) {
+      float handoff = smoothstep(14.0, 22.0, u_l0);
+      vec3 exactWorld = texelFetch(u_worldTex, ivec2(gl_FragCoord.xy), 0).rgb;
+      col = mix(col, exactWorld, handoff);
+    }
+  } else {
+    // Throat-trapped critical photon orbit: hairline dark gravity edge
+    col = vec3(0.015, 0.016, 0.020);
+  }
+
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
@@ -1108,6 +1425,7 @@ export async function mountHeroSculpture({
   heroBgUrl = './assets/bg-hero-basalt-light.webp',
   heroDepthUrl = './assets/bg-hero-basalt-depth.webp',
   onReady = null,
+  onPortalOpen = null,
 }) {
   const BOOT_T0 = performance.now();
   const gl = canvas.getContext('webgl2', {
@@ -1119,10 +1437,14 @@ export async function mountHeroSculpture({
     powerPreference: 'high-performance',
   });
   if (!gl) {
+    const sticky = canvas.closest && canvas.closest('.hero-sticky');
+    if (sticky) sticky.classList.add('has-bg-fallback');
+    if (onReady) onReady({ webgl: false });
+    if (onPortalOpen) onPortalOpen({ webgl: false });
     const rm = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     return {
-      setVoidTarget() {}, setView3D() {}, setOrbitDelta() {}, setPaused() {}, stepDeterministic() {},
-      getStats() { return { webgl: false, rafActive: false, reducedMotion: rm }; },
+      setVoidTarget() {}, setPaused() {}, stepDeterministic() {}, replayWarp() {}, settleWarp() {},
+      getStats() { return { webgl: false, rafActive: false, reducedMotion: rm, portalOpen: 1 }; },
     };
   }
 
@@ -1130,13 +1452,18 @@ export async function mountHeroSculpture({
   const rendererName = dbgExt ? gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   const isSoftwareGL = /swiftshader|llvmpipe|software/i.test(rendererName || '');
   const hasFloat = !!gl.getExtension('EXT_color_buffer_float');
+  gl.getExtension('KHR_parallel_shader_compile');
   let W = null;
   const wasmLoad = loadPionWasm(wasmUrl).catch(() => null);
+  wasmLoad.then((wasmMod) => { if (wasmMod) W = wasmMod.exports; });
 
-  const compileProg = (vsSrc, fsSrc) => {
+  const startProg = (vsSrc, fsSrc) => {
     const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, vsSrc); gl.compileShader(vs);
     const fs = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, fsSrc); gl.compileShader(fs);
     const prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    return { prog, vs, fs };
+  };
+  const finishProg = ({ prog, vs, fs }) => {
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       throw new Error(gl.getProgramInfoLog(prog) || gl.getShaderInfoLog(fs) || gl.getShaderInfoLog(vs));
     }
@@ -1144,11 +1471,21 @@ export async function mountHeroSculpture({
     return prog;
   };
 
-  const progEnv = compileProg(VS_FULL, FS_ENV);
-  const progBg = compileProg(VS_FULL, FS_BG);
-  const progSculp = compileProg(VS_RECT, FS_SCULP_PION);
-  const progTaau = compileProg(VS_FULL, FS_TAAU);
-  const progRcas = compileProg(VS_FULL, FS_RCAS);
+  // Kick off shader compilations + links in parallel before checking link status
+  const pEnv = startProg(VS_FULL, FS_ENV);
+  const pBg = startProg(VS_FULL, FS_BG);
+  const pSculp = startProg(VS_RECT, FS_SCULP_PION);
+  const pTaau = startProg(VS_FULL, FS_TAAU);
+  const pRcas = startProg(VS_FULL, FS_RCAS);
+  const pWormRays = (hasFloat && !isSoftwareGL) ? startProg(VS_FULL, FS_WORM_RAYS) : null;
+  const pWormView = (hasFloat && !isSoftwareGL) ? startProg(VS_FULL, FS_WORM_VIEW) : null;
+  const progEnv = finishProg(pEnv);
+  const progBg = finishProg(pBg);
+  const progSculp = finishProg(pSculp);
+  const progTaau = finishProg(pTaau);
+  const progRcas = finishProg(pRcas);
+  const progWormRays = pWormRays ? finishProg(pWormRays) : null;
+  const progWormView = pWormView ? finishProg(pWormView) : null;
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
 
@@ -1175,8 +1512,13 @@ export async function mountHeroSculpture({
   const rL = getLocs(progRcas, [
     'u_tex', 'u_heroBgTex', 'u_bgDepthTex', 'u_heroBgReady', 'u_heroBgAspect',
     'u_res', 'u_sculpRectUV', 'u_sharp',
-    'u_dayMix', 'u_voidOpen', 'u_time', 'u_bhCenterUV', 'u_light',
+    'u_dayMix', 'u_voidOpen', 'u_time', 'u_bhCenterUV', 'u_light', 'u_swFast',
   ]);
+  const wrL = progWormRays ? getLocs(progWormRays, ['uL0', 'uRho', 'uA', 'uM', 'uN']) : null;
+  const wvL = progWormView ? getLocs(progWormView, [
+    'u_rayTex', 'u_worldTex', 'u_heroBgTex', 'u_n', 'u_tan', 'u_pix', 'u_l0',
+    'u_plateMix', 'u_viewAspect', 'u_bgAspect', 'u_time',
+  ]) : null;
 
   // Upload bg-hero-basalt-light.webp & bg-hero-basalt-depth.webp to GPU textures
   const makePlaceholderTex = (rgba) => {
@@ -1242,6 +1584,7 @@ export async function mountHeroSculpture({
     renderScale: 0.96,
     histTex: [null, null], histFbo: [null, null], histIdx: 0,
     bgTex: null, bgFbo: null, sculpTex: null, motionTex: null, sculpFbo: null,
+    rayTex: null, rayFbo: null, worldTex: null, worldFbo: null, worldW: 0, worldH: 0,
     envKey: '', frameIdx: 0, historyValid: false, presented: false,
     prevInvRot: null, prevShift: [0, 0], prevZoom: 1.0, prevRect: null,
     frameTimesMs: [],
@@ -1305,11 +1648,47 @@ export async function mountHeroSculpture({
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   };
 
+  const WORM_N = 512;
+  const WORM_RHO = 1.0;
+  const WORM_A = 0.005;
+  const WORM_M = 0.08 / 1.42953;
+  const WORM_TAN_Y = Math.tan((25.0 * Math.PI) / 180.0);
+
+  const releaseWormholeTargets = () => {
+    if (ctx.worldTex) { gl.deleteTexture(ctx.worldTex); ctx.worldTex = null; }
+    if (ctx.worldFbo) { gl.deleteFramebuffer(ctx.worldFbo); ctx.worldFbo = null; }
+    if (ctx.rayTex) { gl.deleteTexture(ctx.rayTex); ctx.rayTex = null; }
+    if (ctx.rayFbo) { gl.deleteFramebuffer(ctx.rayFbo); ctx.rayFbo = null; }
+    ctx.worldW = 0; ctx.worldH = 0;
+  };
+  const ensureWormholeTargets = () => {
+    if (!progWormRays || !progWormView) return false;
+    if (!ctx.rayTex) {
+      ctx.rayTex = makeTex(WORM_N, 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, gl.NEAREST);
+      ctx.rayFbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, ctx.rayFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ctx.rayTex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        releaseWormholeTargets();
+        return false;
+      }
+    }
+    if (!ctx.worldTex || ctx.worldW !== ctx.outW || ctx.worldH !== ctx.outH) {
+      if (ctx.worldTex) gl.deleteTexture(ctx.worldTex);
+      if (ctx.worldFbo) gl.deleteFramebuffer(ctx.worldFbo);
+      ctx.worldTex = makeTex(ctx.outW, ctx.outH, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gl.LINEAR);
+      ctx.worldFbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, ctx.worldFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ctx.worldTex, 0);
+      ctx.worldW = ctx.outW;
+      ctx.worldH = ctx.outH;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return true;
+  };
+
   // Interactive & cinematic state
   let voidTarget = 0, voidCur = 0, voidVel = 0;
-  let view3DTarget = 0, view3DCur = 0, view3DVel = 0;
-  let orbitYawTarget = 0, orbitYawCur = 0, orbitYawVel = 0;
-  let orbitPitchTarget = 0, orbitPitchCur = 0, orbitPitchVel = 0;
   let lightTarget = [0.08, -0.05], lightCur = [0.08, -0.05], lightVel = [0, 0];
   let ambientT = 0;
   let paused = false;
@@ -1317,23 +1696,53 @@ export async function mountHeroSculpture({
   let deterministicMode = false;
   const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   let reducedMotion = !!(reducedMotionMQ && reducedMotionMQ.matches);
+  const canWormhole = !reducedMotion && hasFloat && !isSoftwareGL && !!progWormRays && !!progWormView;
+  let wormholeActive = canWormhole;
+  let wormFlightStarted = !canWormhole;
+  let wormL0 = canWormhole ? -5.8 : 22.0;
+  let wormFlightStartL0 = -5.8;
+  let wormElapsed = canWormhole ? 0.0 : 2.0;
+  let worldReadyMix = canWormhole ? 0.0 : 1.0;
+  let lastWormL0 = 1e9;
+  let portalNotified = false;
   let dirtyFrames = reducedMotion ? 0 : 2;
 
+  const hermite = (p0, p1, m0, m1, u) => {
+    const u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * p0 + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * p1 + (u3 - u2) * m1;
+  };
+  const evalWormL0 = (t, startL0) => {
+    if (t <= 0.0) return startL0;
+    if (t < 0.55) {
+      const u = t / 0.55;
+      return hermite(startL0, -0.85, 0.55 * 0.55, 4.5 * 0.55, u);
+    }
+    if (t < 1.05) {
+      const u = (t - 0.55) / 0.50;
+      return hermite(-0.85, 1.80, 4.5 * 0.50, 10.5 * 0.50, u);
+    }
+    if (t < 1.85) {
+      const u = (t - 1.05) / 0.80;
+      return hermite(1.80, 22.0, 10.5 * 0.80, 0.0, u);
+    }
+    return 22.0;
+  };
+
   const isSettled = () => (
+    !wormholeActive &&
     Math.abs(voidCur - voidTarget) < 1e-4 && Math.abs(voidVel) < 1e-4 &&
-    Math.abs(view3DCur - view3DTarget) < 1e-4 && Math.abs(view3DVel) < 1e-4 &&
-    Math.abs(orbitYawCur - orbitYawTarget) < 1e-4 && Math.abs(orbitYawVel) < 1e-4 &&
-    Math.abs(orbitPitchCur - orbitPitchTarget) < 1e-4 && Math.abs(orbitPitchVel) < 1e-4 &&
     Math.abs(lightCur[0] - lightTarget[0]) < 1e-4 && Math.abs(lightCur[1] - lightTarget[1]) < 1e-4
   );
 
   const renderStep = (dt) => {
     const tStart = performance.now();
     if (reducedMotion) {
+      if (wormholeActive) { wormholeActive = false; releaseWormholeTargets(); }
+      wormFlightStarted = true;
+      wormL0 = 22.0;
+      wormElapsed = 2.0;
+      worldReadyMix = 1.0;
       voidCur = voidTarget; voidVel = 0;
-      view3DCur = view3DTarget; view3DVel = 0;
-      orbitYawCur = orbitYawTarget; orbitYawVel = 0;
-      orbitPitchCur = orbitPitchTarget; orbitPitchVel = 0;
       lightCur[0] = lightTarget[0]; lightCur[1] = lightTarget[1];
       lightVel[0] = 0; lightVel[1] = 0;
       if (W) {
@@ -1341,10 +1750,17 @@ export async function mountHeroSculpture({
       }
     } else {
       ambientT += dt;
+      if (wormholeActive) {
+        if (!wormFlightStarted) {
+          wormL0 = Math.min(-4.4, wormL0 + 0.55 * dt);
+          worldReadyMix = 0.0;
+        } else {
+          wormElapsed = Math.min(2.0, wormElapsed + dt);
+          worldReadyMix = heroBgReady > 0.5 ? Math.min(1.0, wormElapsed / 0.28) : 0.0;
+          wormL0 = evalWormL0(wormElapsed, wormFlightStartL0);
+        }
+      }
       [voidCur, voidVel] = springStep(voidCur, voidVel, voidTarget, 7.5, dt);
-      [view3DCur, view3DVel] = springStep(view3DCur, view3DVel, view3DTarget, 8.5, dt);
-      [orbitYawCur, orbitYawVel] = springStep(orbitYawCur, orbitYawVel, orbitYawTarget, 10.0, dt);
-      [orbitPitchCur, orbitPitchVel] = springStep(orbitPitchCur, orbitPitchVel, orbitPitchTarget, 10.0, dt);
       if (W) {
         W.brand_tick(dt, voidTarget, lightTarget[0], lightTarget[1], 0);
         lightCur[0] = W.brand_get(3);
@@ -1359,14 +1775,14 @@ export async function mountHeroSculpture({
 
     const isNarrow = window.innerWidth <= 820;
     const baseOffX = isNarrow ? 0.0 : 0.31;
-    const baseOffY = isNarrow ? 0.38 : -0.35;
-    const baseZoom = isNarrow ? 0.62 : 0.94;
+    const baseOffY = isNarrow ? 0.38 : -0.46;
+    const baseZoom = isNarrow ? 0.54 : 0.62;
 
-    const offX = baseOffX * (1.0 - view3DCur);
-    // Cinematic push-in: glides from nestled behind distant ridges (-0.22) to centered deep-space poise (0.02)
-    const offY = (baseOffY * (1.0 - voidCur) + 0.02 * voidCur) * (1.0 - view3DCur) + 0.02 * view3DCur;
-    // Zoom pushes in from distant monolith (0.94) -> close-up singularity (1.12) as void expands!
-    const zoom = baseZoom + 0.14 * view3DCur + (isNarrow ? 0.10 : 0.18) * voidCur * (1.0 - view3DCur);
+    const offX = baseOffX;
+    // Cinematic push-in: glides from nestled deep behind distant valley ridges (-0.46) to centered deep-space poise (0.02)
+    const offY = baseOffY * (1.0 - voidCur) + 0.02 * voidCur;
+    // Ring and mountain stay 100% physically locked together during portal exit (ZERO separate zoom/spin!)
+    const zoom = baseZoom + (isNarrow ? 0.14 : 0.50) * voidCur;
 
     const t = ambientT;
     const ambSpin = t * 0.11 + Math.sin(t * 0.19) * 0.03;
@@ -1375,8 +1791,8 @@ export async function mountHeroSculpture({
 
     const effLx = lightCur[0];
     const effLy = lightCur[1];
-    const yaw = 0.04 + effLx * 0.22 + ambYaw + orbitYawCur;
-    const pitch = 0.02 + effLy * 0.14 + ambPitch + orbitPitchCur;
+    const yaw = 0.04 + effLx * 0.22 + ambYaw;
+    const pitch = 0.02 + effLy * 0.14 + ambPitch;
     const spin = ambSpin + voidCur * 0.85;
 
     // Day/dark lighting transitions smoothly in sync with the black-hole singularity expansion
@@ -1425,6 +1841,9 @@ export async function mountHeroSculpture({
 
     gl.bindVertexArray(vao);
 
+    const useWormhole = wormholeActive && ensureWormholeTargets();
+    const needWorldRender = !useWormhole || heroBgReady > 0.5;
+    if (needWorldRender) {
     // Pass 1: Basalt horizon + 2.5D depth-aware lensing + SDF ring shadow + singularity void expansion
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, tw, th);
@@ -1510,6 +1929,8 @@ export async function mountHeroSculpture({
     const sV1 = Math.min(1, rect[3] / th + padV);
 
     // Pass 3: Zero-ghosting TAAU
+    const bhCx = (shiftX * minDim + 0.5 * tw) / tw;
+    const bhCy = (shiftY * minDim + 0.5 * th) / th;
     const writeHist = 1 - ctx.histIdx;
     gl.bindFramebuffer(gl.FRAMEBUFFER, ctx.histFbo[writeHist]);
     gl.viewport(0, 0, ctx.outW, ctx.outH);
@@ -1533,10 +1954,9 @@ export async function mountHeroSculpture({
     ctx.histIdx = writeHist;
     ctx.historyValid = true;
 
-    // Pass 4: Sculpture-scoped RCAS + Inter-Layer Mist + 2.5D Foreground Cliff Occlusion -> Canvas
-    const bhCx = (shiftX * minDim + 0.5 * tw) / tw;
-    const bhCy = (shiftY * minDim + 0.5 * th) / th;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // Pass 4: Pure Terrain-Adaptive RCAS + Inter-Layer Mist + 2.5D Foreground Cliff Occlusion
+    // Renders into temporary worldFbo during Morris-Thorne wormhole transit (welded 100% before lensing), or directly to screen after handoff.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, useWormhole ? ctx.worldFbo : null);
     gl.viewport(0, 0, ctx.outW, ctx.outH);
     gl.useProgram(progRcas);
     gl.activeTexture(gl.TEXTURE0);
@@ -1558,11 +1978,57 @@ export async function mountHeroSculpture({
     gl.uniform1f(rL.u_time, ambientT);
     gl.uniform2f(rL.u_bhCenterUV, bhCx, bhCy);
     gl.uniform2f(rL.u_light, effLx, effLy);
+    gl.uniform1f(rL.u_swFast, isSoftwareGL ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     ctx.prevInvRot = inv;
     ctx.prevShift = [shiftX, shiftY];
     ctx.prevZoom = zoom;
+    }
+
+    // Pass W1 & W2: Morris-Thorne 3D Geodesic Wormhole (strictly decoupled; freed immediately at l0 >= 22.0)
+    if (useWormhole) {
+      if (Math.abs(wormL0 - lastWormL0) > 1e-5) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, ctx.rayFbo);
+        gl.viewport(0, 0, WORM_N, 1);
+        gl.useProgram(progWormRays);
+        gl.uniform1f(wrL.uL0, wormL0);
+        gl.uniform1f(wrL.uRho, WORM_RHO);
+        gl.uniform1f(wrL.uA, WORM_A);
+        gl.uniform1f(wrL.uM, WORM_M);
+        gl.uniform1f(wrL.uN, WORM_N);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        lastWormL0 = wormL0;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, ctx.outW, ctx.outH);
+      gl.useProgram(progWormView);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, ctx.rayTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, ctx.worldTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, heroBgTex);
+      const aspect = ctx.outW / Math.max(1, ctx.outH);
+      gl.uniform1i(wvL.u_rayTex, 0);
+      gl.uniform1i(wvL.u_worldTex, 1);
+      gl.uniform1i(wvL.u_heroBgTex, 2);
+      gl.uniform1f(wvL.u_n, WORM_N);
+      gl.uniform2f(wvL.u_tan, WORM_TAN_Y * aspect, WORM_TAN_Y);
+      gl.uniform1f(wvL.u_pix, (2.0 * WORM_TAN_Y) / Math.max(1, ctx.outH));
+      gl.uniform1f(wvL.u_l0, wormL0);
+      gl.uniform1f(wvL.u_plateMix, worldReadyMix);
+      gl.uniform1f(wvL.u_viewAspect, aspect);
+      gl.uniform1f(wvL.u_bgAspect, heroBgAspect);
+      gl.uniform1f(wvL.u_time, ambientT);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      if (wormFlightStarted && wormL0 >= 22.0) {
+        wormholeActive = false;
+        releaseWormholeTargets();
+      }
+    }
+
     ctx.frameIdx++;
     ctx.presented = true;
 
@@ -1610,12 +2076,36 @@ export async function mountHeroSculpture({
   });
   window.addEventListener('resize', () => wake(2), { passive: true });
 
-  const [wasmMod] = await Promise.all([wasmLoad, imgPromise]);
-  if (wasmMod) W = wasmMod.exports;
-  renderStep(0.016);
-  if (!reducedMotion && !paused && !document.hidden) {
-    lastT = performance.now();
-    rafId = requestAnimationFrame(loop);
+  // Render immediately at ~40ms in 3D starfield gliding toward the Morris-Thorne wormhole orb (0 KB image dependency!)
+  // Start full throat transit the instant both basalt plates upload to GPU.
+  const triggerPortalExit = () => {
+    if (wormholeActive && !wormFlightStarted) {
+      wormFlightStarted = true;
+      wormFlightStartL0 = wormL0;
+      wormElapsed = 0.0;
+    }
+    ctx.historyValid = false;
+    if (!portalNotified) {
+      portalNotified = true;
+      if (onPortalOpen) onPortalOpen({ webgl: true, reducedMotion: reducedMotion || !canWormhole });
+    }
+    if (reducedMotion || !canWormhole) {
+      renderStep(0.016);
+    } else {
+      wake(2);
+    }
+  };
+
+  if (reducedMotion || !canWormhole) {
+    await imgPromise;
+    triggerPortalExit();
+  } else {
+    renderStep(0.016);
+    if (!paused && !document.hidden) {
+      lastT = performance.now();
+      rafId = requestAnimationFrame(loop);
+    }
+    imgPromise.then(() => triggerPortalExit());
   }
 
   window.addEventListener('pointermove', (e) => {
@@ -1638,19 +2128,6 @@ export async function mountHeroSculpture({
       if (snap) { voidCur = voidTarget; voidVel = 0; }
       wake(reducedMotion ? 1 : 2);
     },
-    setView3D(active, snap = false) {
-      const nt = active ? 1 : 0;
-      if (nt === view3DTarget && (!snap || view3DCur === nt)) return;
-      view3DTarget = nt;
-      if (!active) { orbitYawTarget = 0; orbitPitchTarget = 0; }
-      if (snap) { view3DCur = view3DTarget; view3DVel = 0; }
-      wake(reducedMotion ? 1 : 2);
-    },
-    setOrbitDelta(dyaw, dpitch) {
-      orbitYawTarget += dyaw;
-      orbitPitchTarget = Math.max(-1.1, Math.min(1.1, orbitPitchTarget + dpitch));
-      wake(reducedMotion ? 1 : 2);
-    },
     setPaused(p) {
       const np = !!p;
       if (np === paused) return;
@@ -1663,6 +2140,29 @@ export async function mountHeroSculpture({
       stopLoop();
       renderStep(dt);
     },
+    replayWarp() {
+      if (!canWormhole) return;
+      wormholeActive = true;
+      wormFlightStarted = true;
+      wormL0 = -5.36;
+      wormFlightStartL0 = -5.36;
+      wormElapsed = 0.0;
+      worldReadyMix = 0.0;
+      lastWormL0 = 1e9;
+      ctx.historyValid = false;
+      wake(2);
+    },
+    settleWarp() {
+      wormholeActive = false;
+      wormFlightStarted = true;
+      wormL0 = 22.0;
+      wormElapsed = 2.0;
+      worldReadyMix = 1.0;
+      releaseWormholeTargets();
+      ctx.historyValid = false;
+      renderStep(1 / 60);
+    },
+    waitPlates: () => imgPromise,
     getStats() {
       const arr = ctx.frameTimesMs.slice().sort((a, b) => a - b);
       const med = arr.length ? arr[Math.floor(arr.length / 2)] : 0;
@@ -1677,7 +2177,9 @@ export async function mountHeroSculpture({
         p95FrameMs: +p95.toFixed(2),
         frames: ctx.frameIdx,
         voidCur: +voidCur.toFixed(3),
-        view3DCur: +view3DCur.toFixed(3),
+        wormL0: +wormL0.toFixed(3),
+        wormholeActive,
+        portalOpen: wormholeActive ? +(Math.min(1, wormElapsed / 1.85)).toFixed(3) : 1,
         rafActive: rafId !== 0,
         reducedMotion,
       };
