@@ -262,4 +262,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: page matches its sources (at work: ${errs.length} mistake classes & live fix sample; 7-lib CI build & disk; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 4 WebP plates)`);
+console.log(`PASS: page matches its sources (at work: ${errs.length} mistake classes & live fix sample; 7-lib CI build & disk; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates)`);

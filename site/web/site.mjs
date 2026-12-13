@@ -19,36 +19,22 @@ function fmtBuildMs(ms) {
 export function initSite() {
   const awData = readJsonBlock('aw-data');
   let currentLang = 'en';
-  let soundPlaying = false;
-  let audioCtx = null;
-  let audioGain = null;
-  let audioFilter = null;
   let heroCtrl = null;
-  let view3DActive = false;
   let manualVoidOverride = null;
   let currentVoidProgress = 0;
   let arMode = 'pion';
-  let arProgress = 1.0;
-  let arReplayTimer = 0;
+  let arTime = 0;
+  let arInView = false;
+  let arHasAutoStarted = false;
+  let arManualHold = false;
+  let arRafId = 0;
+  let arLastFrameMs = 0;
+  let arModel = null;
+  let arDom = null;
+  const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  const isReducedMotion = () => !!(reducedMotionMQ && reducedMotionMQ.matches);
 
   // ── Bilingual EN / ZH Switcher ──────────────────────────────────────────
-  function updateSoundLabel() {
-    const lbl = $('#btn-sound .sound-label');
-    if (!lbl) return;
-    lbl.textContent = soundPlaying
-      ? (currentLang === 'zh' ? '声音已开' : 'Sound off')
-      : (currentLang === 'zh' ? '开启声音' : 'Sound on');
-  }
-
-  function update3DPolarityLabel() {
-    const b = $('#btn-3d-polarity');
-    if (!b) return;
-    const isDark = (manualVoidOverride ?? currentVoidProgress) > 0.5;
-    b.textContent = isDark
-      ? (currentLang === 'zh' ? '浅色山脊' : 'Light basalt')
-      : (currentLang === 'zh' ? '深空态' : 'Deep void');
-  }
-
   function setLanguage(lang, persist = true) {
     currentLang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
@@ -60,81 +46,23 @@ export function initSite() {
     for (const el of $$('[data-en]')) {
       el.textContent = currentLang === 'zh' ? el.dataset.zh : el.dataset.en;
     }
+    for (const el of $$('[data-aria-en]')) {
+      el.setAttribute('aria-label', currentLang === 'zh' ? el.dataset.ariaZh : el.dataset.ariaEn);
+    }
     for (const img of $$('img[data-src-en]')) {
       img.src = currentLang === 'zh' ? img.dataset.srcZh : img.dataset.srcEn;
     }
     for (const btn of $$('[data-lang-btn]')) {
       btn.classList.toggle('is-on', btn.dataset.langBtn === currentLang);
     }
-    updateSoundLabel();
-    update3DPolarityLabel();
-    renderAgentRuntime();
+    mountAgentRuntime();
   }
 
   for (const btn of $$('[data-lang-btn]')) {
     btn.addEventListener('click', () => setLanguage(btn.dataset.langBtn, true));
   }
 
-  // ── Web Audio Procedural Gravity Ambient Synth ──────────────────────────
-  function toggleSound() {
-    const btn = $('#btn-sound');
-    if (!soundPlaying) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (AC) {
-        if (!audioCtx) {
-          audioCtx = new AC();
-          const master = audioCtx.createGain();
-          master.gain.value = 0.0001;
-          const filter = audioCtx.createBiquadFilter();
-          filter.type = 'lowpass';
-          filter.frequency.value = 240;
-          filter.Q.value = 1.4;
-          const freqs = [55, 82.41, 110.2, 164.81];
-          const types = ['sine', 'triangle', 'sine', 'sine'];
-          const gains = [0.28, 0.10, 0.09, 0.04];
-          freqs.forEach((f, i) => {
-            const osc = audioCtx.createOscillator();
-            const g = audioCtx.createGain();
-            osc.type = types[i];
-            osc.frequency.value = f;
-            g.gain.value = gains[i];
-            osc.connect(g);
-            g.connect(filter);
-            osc.start();
-          });
-          const lfo = audioCtx.createOscillator();
-          const lfoGain = audioCtx.createGain();
-          lfo.frequency.value = 0.14;
-          lfoGain.gain.value = 65;
-          lfo.connect(lfoGain);
-          lfoGain.connect(filter.frequency);
-          lfo.start();
-          filter.connect(master);
-          master.connect(audioCtx.destination);
-          audioGain = master;
-          audioFilter = filter;
-        }
-        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-        audioGain.gain.cancelScheduledValues(audioCtx.currentTime);
-        audioGain.gain.setTargetAtTime(0.18, audioCtx.currentTime, 0.35);
-      }
-      soundPlaying = true;
-      btn.classList.add('is-playing');
-      btn.setAttribute('aria-pressed', 'true');
-    } else {
-      if (audioCtx && audioGain) {
-        audioGain.gain.cancelScheduledValues(audioCtx.currentTime);
-        audioGain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.22);
-      }
-      soundPlaying = false;
-      btn.classList.remove('is-playing');
-      btn.setAttribute('aria-pressed', 'false');
-    }
-    updateSoundLabel();
-  }
-  $('#btn-sound').addEventListener('click', toggleSound);
-
-  // ── Hero Black Hole Singularity Transition + 3D View ────────────────────
+  // ── Hero Black Hole Singularity Transition ──────────────────────────────
   function applyHeroVoidState(v, snap = false) {
     currentVoidProgress = Math.max(0, Math.min(1, v));
     if (heroCtrl) heroCtrl.setVoidTarget(currentVoidProgress, snap);
@@ -145,11 +73,6 @@ export function initSite() {
     $('#hero-dark-layer').classList.toggle('is-visible', showDark);
     $('#hero-dark-layer').setAttribute('aria-hidden', String(!showDark));
     $('#hero-bottom').dataset.theme = currentVoidProgress > 0.48 ? 'dark' : 'light';
-    update3DPolarityLabel();
-
-    if (audioFilter && audioCtx && soundPlaying) {
-      audioFilter.frequency.setTargetAtTime(showDark ? 170 : 270, audioCtx.currentTime, 0.3);
-    }
   }
 
   function syncScrollState() {
@@ -191,43 +114,7 @@ export function initSite() {
     }
   });
 
-  function set3DView(active) {
-    view3DActive = !!active;
-    document.body.classList.toggle('is-3d-view', view3DActive);
-    $('#btn-3d-view').setAttribute('aria-pressed', String(view3DActive));
-    $('#view3d-hud').classList.toggle('is-open', view3DActive);
-    $('#view3d-hud').setAttribute('aria-hidden', String(!view3DActive));
-    if (!view3DActive) manualVoidOverride = null;
-    if (heroCtrl) heroCtrl.setView3D(view3DActive);
-    syncScrollState();
-  }
-
-  $('#btn-3d-view').addEventListener('click', () => set3DView(!view3DActive));
-  $('#btn-3d-exit').addEventListener('click', () => set3DView(false));
-  $('#btn-3d-polarity').addEventListener('click', () => {
-    const next = (manualVoidOverride ?? currentVoidProgress) > 0.5 ? 0 : 1;
-    manualVoidOverride = next;
-    applyHeroVoidState(next);
-    syncScrollState();
-  });
-
   const heroCanvas = $('#hero-canvas');
-  let dragging3D = false, lastDragX = 0, lastDragY = 0;
-  heroCanvas.addEventListener('pointerdown', (e) => {
-    if (!view3DActive) return;
-    dragging3D = true;
-    lastDragX = e.clientX;
-    lastDragY = e.clientY;
-    heroCanvas.setPointerCapture(e.pointerId);
-  });
-  heroCanvas.addEventListener('pointermove', (e) => {
-    if (!dragging3D || !heroCtrl) return;
-    heroCtrl.setOrbitDelta((e.clientX - lastDragX) * 0.011, (e.clientY - lastDragY) * 0.009);
-    lastDragX = e.clientX;
-    lastDragY = e.clientY;
-  });
-  heroCanvas.addEventListener('pointerup', () => { dragging3D = false; });
-  heroCanvas.addEventListener('pointercancel', () => { dragging3D = false; });
 
   // ── Section 01: Workflow Steps + Split Comparison Slider ────────────────
   const wfCompare = $('#wf-compare');
@@ -297,15 +184,15 @@ export function initSite() {
     btn.addEventListener('click', () => selectWorkflowStep(btn.dataset.wfStep));
   }
 
-  // ── Section 02: 3D Laptop Running 3-Column Agent Runtime (Live from #aw-data + at-work-scene.mjs) ──
-  function modeSummary(mode) {
+  // ── Section 02: 60fps Live Agent Runtime Driven by at-work-scene.mjs plan() ──
+  function buildAgentModel(mode) {
     const zh = currentLang === 'zh';
     const ext = EXT[mode];
     const cmd = CHECK[mode];
     const medMs = awData.median_check_ms[mode];
     const b = awData.build[mode];
     const classes = awData.classes;
-    const modePlan = plan(awData, mode);
+    const sc = plan(awData, mode);
     const missed = classes.filter((c) => c.by[mode].outcome === 'missed').length;
     const caught = classes.length - missed;
     const allMed = Object.values(awData.median_check_ms).filter((v) => typeof v === 'number');
@@ -314,222 +201,415 @@ export function initSite() {
     const maxBuild = Math.max(...allBuilds.map((x) => x.ms), 1);
     const maxMb = Math.max(...allBuilds.map((x) => x.mb), 1);
     const checkStr = medMs < 20 ? `${Number(medMs).toFixed(1)} ms` : `${Math.round(medMs)} ms`;
-    const cacheLabel = zh ? `源码树 ${Number(b.mb).toFixed(2)} MB` : `${Number(b.mb).toFixed(2)} MB in checkouts`;
-    const cacheShort = `${Number(b.mb).toFixed(2)} MB`;
-    const pill = missed > 0
+    const cacheFmt = (mb) => (zh ? `源码树 ${Number(mb).toFixed(2)} MB` : `${Number(mb).toFixed(2)} MB in checkouts`);
+    const finalPill = missed > 0
       ? (zh ? `${missed} 项漏过` : `${missed} not caught`)
       : (zh ? `${caught}/${classes.length} 拦住` : `${caught}/${classes.length} caught`);
-    const stepFor = (idx) => {
-      const cls = classes[idx];
+
+    // Exact per-class reveal timestamps from plan(awData, mode)
+    const classTimeline = {};
+    for (const ag of sc.agents) {
+      for (const n of ag.task.classes) {
+        const caughtStep = ag.steps.find((s) => s.result === 'caught' && s.cls === n);
+        const fixStep = ag.steps.find((s) => s.fixes === n || s.retries === n);
+        const surf = ag.run.surfaces.find((s) => s.cls === n);
+        if (surf) {
+          classTimeline[n] = { showAt: surf.at, outcome: 'missed' };
+        } else if (caughtStep) {
+          const resolveAt = fixStep ? fixStep.at + fixStep.dur * 0.5 : caughtStep.at + 0.18;
+          classTimeline[n] = { showAt: resolveAt, outcome: classes[n - 1].by[mode].outcome };
+        } else {
+          classTimeline[n] = { showAt: sc.Tb, outcome: classes[n - 1].by[mode].outcome };
+        }
+      }
+    }
+
+    const ag0 = sc.agents[0];
+    const stepFor = (clsNum) => {
+      const cls = classes[clsNum - 1];
       const label = zh ? cls.zh : cls.en;
       const o = cls.by[mode].outcome;
-      if (o === 'fixed') return { res: zh ? `${label} → 编译器自动修复（0 次重试）` : `${label} → Fixed by compiler (0 retries)`, cls: 'is-ok' };
-      if (o === 'offered') return { res: zh ? `${label} → 提供改法 / 复查通过` : `${label} → Fix offered / recheck`, cls: 'is-warn' };
-      if (o === 'missed') return { res: zh ? `${label} → 未拦住 / 按原样交付` : `${label} → not caught / ships as written`, cls: 'is-err' };
-      return { res: zh ? `${label} → 无自动改法 / agent 需重试` : `${label} → No machine edit / agent retries`, cls: 'is-warn' };
+      const editStep = ag0.steps.find((s) => s.introduces === clsNum);
+      const caughtStep = ag0.steps.find((s) => s.result === 'caught' && s.cls === clsNum);
+      const hideStep = ag0.steps.find((s) => s.hides === clsNum);
+      const fixStep = ag0.steps.find((s) => s.fixes === clsNum || s.retries === clsNum);
+      const surf = ag0.run.surfaces.find((s) => s.cls === clsNum);
+      const startAt = editStep ? editStep.at : 0.3;
+      const checkEndAt = hideStep ? hideStep.at + hideStep.dur : (caughtStep ? caughtStep.at + caughtStep.dur : sc.Tb);
+      const doneAt = surf ? surf.at : (fixStep ? fixStep.at + fixStep.dur : checkEndAt);
+      let res, clsName;
+      if (o === 'fixed') { res = zh ? `${label} → 编译器自动修复（0 次重试）` : `${label} → Fixed by compiler (0 retries)`; clsName = 'is-ok'; }
+      else if (o === 'offered') { res = zh ? `${label} → 提供改法 / 复查通过` : `${label} → Fix offered / recheck`; clsName = 'is-warn'; }
+      else if (o === 'missed') { res = zh ? `${label} → 未拦住 / 按原样交付` : `${label} → not caught / ships as written`; clsName = 'is-err'; }
+      else { res = zh ? `${label} → 无自动改法 / agent 需重试` : `${label} → No machine edit / agent retries`; clsName = 'is-warn'; }
+      return {
+        cmd: `${zh ? '运行' : 'Ran'} ${cmd} / ${checkStr}`,
+        ms: `E${String(clsNum).padStart(2, '0')}`,
+        res,
+        cls: clsName,
+        startAt,
+        checkEndAt,
+        doneAt,
+        isMissed: o === 'missed',
+        isBuild: false,
+      };
     };
+
     const buildRes = mode === 'pion'
       ? { res: zh ? '5 个工作区全绿 / 源码树 0.00 MB 残留' : 'All 5 green / 0.00 MB left in checkouts', cls: 'is-ok' }
       : mode === 'rust'
         ? { res: zh ? `工作区残留 ${Number(b.mb).toFixed(2)} MB 构建产物` : `${Number(b.mb).toFixed(2)} MB build artifacts in checkouts`, cls: 'is-warn' }
         : { res: zh ? `${missed} 类错误未拦住 / 按原样交付` : `${missed} classes not caught / ship as written`, cls: 'is-err' };
-    const runPrefix = zh ? '运行' : 'Ran';
     const buildCmd = mode === 'pion'
       ? (zh ? '构建 5 工作区 / 共享 CAS' : 'Built 5 checkouts / shared CAS')
       : mode === 'rust'
         ? (zh ? '构建 5 工作区 / 各自 target/' : 'Built 5 checkouts / per-tree target/')
         : (zh ? '构建 5 工作区 / Go 共享缓存' : 'Built 5 checkouts / shared Go cache');
-    const agentMissed = modePlan.agents.map((ag) => ag.steps.some((s) => s.hides != null));
+
     return {
-      ext, cmd, checkStr,
-      checkPct: Math.max(4, Math.round((medMs / maxCheck) * 100)),
-      buildStr: fmtBuildMs(b.ms),
-      buildPct: Math.max(8, Math.round((b.ms / maxBuild) * 100)),
-      cacheLabel, cacheShort,
-      cachePct: b.mb > 0 ? Math.max(6, Math.round((b.mb / maxMb) * 100)) : 0,
+      mode, zh, ext, cmd, sc, b, checkStr, cacheFmt, finalPill,
+      missed, caught,
+      pillWarn: missed > 0,
+      checkFrac: Math.max(0.04, medMs / maxCheck),
+      buildFrac: Math.max(0.08, b.ms / maxBuild),
+      cacheFrac: b.mb > 0 ? Math.max(0.06, b.mb / maxMb) : 0,
       cacheHeavy: b.mb > 0,
-      pill, pillWarn: missed > 0,
-      agentMissed,
+      isSlow: mode !== 'pion',
+      classTimeline,
       steps: [
-        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E01', ...stepFor(0) },
-        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E09', ...stepFor(8) },
-        { cmd: `${runPrefix} ${cmd} / ${checkStr}`, ms: 'E03', ...stepFor(2) },
-        { cmd: buildCmd, ms: fmtBuildMs(b.ms), ...buildRes },
+        stepFor(1),
+        stepFor(9),
+        stepFor(3),
+        { cmd: buildCmd, ms: fmtBuildMs(b.ms), ...buildRes, startAt: sc.Tb, doneAt: sc.Te, isBuild: true },
       ],
     };
   }
 
-  function renderAgentRuntime() {
+  function mountAgentRuntime() {
     if (!awData) return;
-    const m = modeSummary(arMode);
+    arModel = buildAgentModel(arMode);
+    const m = arModel;
     for (const b of $$('[data-ar-mode]')) {
       b.classList.toggle('is-active', b.dataset.arMode === arMode);
     }
     $('#ar-feed-file').textContent = `agent-1 / upload.${m.ext}`;
-    const pill = $('#ar-feed-pill');
-    pill.textContent = m.pill;
-    pill.classList.toggle('is-warn', m.pillWarn);
-
-    const cacheVal = $('#ar-cache-val');
-    cacheVal.textContent = m.cacheLabel;
-    cacheVal.classList.toggle('is-heavy', m.cacheHeavy);
 
     $('#ar-wt-list').innerHTML = TASKS.map((wt, idx) => {
-      const doneAt = 0.22 + idx * 0.16;
-      const isDone = arProgress >= doneAt;
-      const isRun = !isDone && arProgress >= doneAt - 0.18;
-      const hasMiss = isDone && m.agentMissed[idx];
-      const stCls = hasMiss ? 'is-warn' : isDone ? 'is-ok' : isRun ? 'is-run' : '';
       const sel = idx === 0 ? ' is-selected' : '';
-      const lbl = currentLang === 'zh' ? wt.zh : wt.en;
+      const lbl = m.zh ? wt.zh : wt.en;
       const id = `wt-0${idx + 1}`;
-      return `<div class="ar-wt ${stCls}${sel}">
+      return `<div class="ar-wt${sel}" data-wt-idx="${idx}">
         <span class="ar-wt-dot"></span>
         <div>
-          <div class="ar-wt-name mono">${id} / ${wt.stem}</div>
+          <div class="ar-wt-top"><span class="ar-wt-name mono">${id} / ${wt.stem}</span><span class="ar-wt-badge mono"></span></div>
           <div class="ar-wt-task">${lbl}</div>
+          <div class="ar-wt-prog"><i></i></div>
         </div>
       </div>`;
     }).join('');
 
-    const taskTitle = currentLang === 'zh'
+    const taskTitle = m.zh
       ? `任务：${TASKS[0].zh} (upload.${m.ext})`
       : `Task: ${TASKS[0].en} (upload.${m.ext})`;
-    $('#ar-feed').innerHTML = `<div class="ar-task-bubble">${taskTitle}</div>` + m.steps.map((st, idx) => {
-      const shown = arProgress >= 0.15 + idx * 0.22 ? ' is-shown' : '';
-      return `<div class="ar-step${shown}">
+    $('#ar-feed').innerHTML = `<div class="ar-task-bubble">${taskTitle}</div>` + m.steps.map((st, idx) => (
+      `<div class="ar-step" data-step-idx="${idx}">
         <div class="ar-step-top mono"><span class="ar-step-cmd">${st.cmd}</span><span class="ar-step-ms">${st.ms}</span></div>
-        <div class="ar-step-res ${st.cls}">${st.res}</div>
-      </div>`;
-    }).join('');
+        <div class="ar-step-res">${st.res}</div>
+      </div>`
+    )).join('');
 
-    const stText = currentLang === 'zh'
-      ? { fixed: '已自动修复', offered: '提供改法', nofix: '需重试', missed: '未拦住' }
-      : { fixed: 'fixed', offered: 'offered', nofix: 'retry', missed: 'not caught' };
-    $('#ar-checks').innerHTML = awData.classes.map((cls, idx) => {
+    $('#ar-checks').innerHTML = awData.classes.map((cls) => {
       const o = cls.by[arMode].outcome;
-      const vis = arProgress >= 0.1 + (idx / awData.classes.length) * 0.78;
       const num = String(cls.n).padStart(2, '0');
-      const label = currentLang === 'zh' ? cls.short_zh : cls.short_en;
-      return `<div class="ar-chk mono" data-ar-class="${cls.key}" data-ar-outcome="${o}">
+      const label = m.zh ? cls.short_zh : cls.short_en;
+      return `<div class="ar-chk mono" data-ar-class="${cls.key}" data-ar-n="${cls.n}" data-ar-outcome="${o}">
         <span class="ar-chk-name">${num} ${label}</span>
-        <span class="ar-chk-st is-${vis ? o : 'pending'}">${vis ? stText[o] : '…'}</span>
+        <span class="ar-chk-st is-pending">…</span>
       </div>`;
     }).join('');
 
-    const isSlow = arMode !== 'pion';
-    const lbls = currentLang === 'zh' ? ['检查', '5 工作区', '源码残留'] : ['Check', '5 builds', 'In-tree'];
+    const lbls = m.zh ? ['检查', '5 工作区', '源码残留'] : ['Check', '5 builds', 'In-tree'];
     $('#ar-bars').innerHTML = `
-      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i class="${isSlow ? 'is-slow' : ''}" style="width:${m.checkPct}%"></i></span><span class="ar-bar-val">${m.checkStr}</span></div>
-      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i class="${isSlow ? 'is-slow' : ''}" style="width:${m.buildPct}%"></i></span><span class="ar-bar-val">${m.buildStr}</span></div>
-      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i class="${m.cacheHeavy ? 'is-slow' : ''}" style="width:${m.cachePct}%"></i></span><span class="ar-bar-val">${m.cacheShort}</span></div>
+      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.isSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">${m.checkStr}</span></div>
+      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.isSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">${fmtBuildMs(m.b.ms)}</span></div>
+      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.cacheHeavy ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">0.00 MB</span></div>
     `;
+
+    arDom = {
+      clock: $('#ar-clock'),
+      dot: $('#ar-live-dot'),
+      pill: $('#ar-feed-pill'),
+      cache: $('#ar-cache-val'),
+      chkCount: $('#ar-chk-count'),
+      wts: $$('#ar-wt-list .ar-wt').map((el) => ({
+        el,
+        badge: el.querySelector('.ar-wt-badge'),
+        bar: el.querySelector('.ar-wt-prog i'),
+      })),
+      steps: $$('#ar-feed .ar-step').map((el) => ({
+        el,
+        ms: el.querySelector('.ar-step-ms'),
+        res: el.querySelector('.ar-step-res'),
+      })),
+      chks: $$('#ar-checks .ar-chk').map((el) => ({
+        el,
+        n: Number(el.dataset.arN),
+        st: el.querySelector('.ar-chk-st'),
+      })),
+      bars: $$('#ar-bars .ar-bar-row').map((el) => ({
+        fill: el.querySelector('.ar-bar-track i'),
+        val: el.querySelector('.ar-bar-val'),
+      })),
+    };
+
+    arTime = Math.min(arTime, m.sc.end);
+    updateAgentFrame(arTime);
   }
 
-  function setAgentMode(mode, replay = false) {
+  function updateAgentFrame(tRaw) {
+    if (!arModel || !arDom) return;
+    const m = arModel;
+    const sc = m.sc;
+    const zh = m.zh;
+    const t = Math.max(0, Math.min(sc.end, tRaw));
+    const doneAll = t >= sc.end - 0.85;
+
+    if (arDom.clock) arDom.clock.textContent = `${t.toFixed(1)} s / ${sc.end.toFixed(1)} s`;
+    if (arDom.dot) {
+      arDom.dot.className = `ar-live-dot ${doneAll ? (m.pillWarn ? 'is-warn' : 'is-ok') : 'is-run'}`;
+    }
+
+    if (arDom.pill) {
+      let pillText, warn = false;
+      if (t < sc.Tb) {
+        pillText = zh ? '检查并修复' : 'Checking';
+      } else if (t < sc.Te) {
+        pillText = zh ? '并行构建中' : 'Building';
+      } else if (!doneAll) {
+        pillText = zh ? '运行测试' : 'Testing';
+      } else {
+        pillText = m.finalPill;
+        warn = m.pillWarn;
+      }
+      arDom.pill.textContent = pillText;
+      arDom.pill.classList.toggle('is-warn', warn);
+    }
+
+    const buildFrac = Math.max(0, Math.min(1, (t - sc.Tb) / Math.max(0.01, sc.Te - sc.Tb)));
+    const curMb = m.b.mb * buildFrac;
+    if (arDom.cache) {
+      arDom.cache.textContent = m.cacheFmt(curMb);
+      arDom.cache.classList.toggle('is-heavy', curMb > 0.05);
+    }
+
+    // Col 1: 5 parallel worktree lanes with real CAS reuse sweeps
+    for (let idx = 0; idx < sc.agents.length; idx++) {
+      const ag = sc.agents[idx];
+      const w = arDom.wts[idx];
+      if (!w) continue;
+      const startAt = ag.steps[0].at;
+      let prog = 0;
+      let cls = idx === 0 ? 'ar-wt is-selected' : 'ar-wt';
+      let badge = zh ? '排队' : 'queue';
+
+      if (t < startAt) {
+        prog = 0;
+      } else if (t < sc.Tb) {
+        const cf = Math.max(0, Math.min(1, (t - startAt) / Math.max(0.05, ag.writeEnd - startAt)));
+        prog = 0.06 + cf * 0.49;
+        cls += ' is-run';
+        badge = zh ? '检查中' : 'check';
+      } else if (t < ag.built) {
+        // 3 build parts: runtime (0.15), packages (0.15), change (0.15)
+        const weights = [0.15, 0.15, 0.15];
+        let bProg = 0;
+        let casFlash = false;
+        for (let pi = 0; pi < ag.build.length; pi++) {
+          const bp = ag.build[pi];
+          if (bp.kind === 'reused') {
+            if (t >= bp.s) {
+              bProg += weights[pi];
+              if (t < bp.s + 0.52) casFlash = true;
+            }
+          } else if (t >= bp.e) {
+            bProg += weights[pi];
+          } else if (t > bp.s) {
+            bProg += weights[pi] * ((t - bp.s) / Math.max(0.01, bp.e - bp.s));
+          }
+        }
+        prog = 0.55 + bProg;
+        if (casFlash) {
+          cls += ' is-cas';
+          badge = zh ? 'CAS 复用' : 'CAS hit';
+        } else {
+          cls += ' is-build';
+          badge = zh ? '构建中' : 'build';
+        }
+      } else {
+        prog = 1;
+        const surfaced = ag.run.surfaces.some((s) => t >= s.at);
+        if (surfaced) {
+          cls += ' is-warn';
+          badge = '⚠';
+        } else {
+          cls += ' is-ok';
+          badge = '✓';
+        }
+      }
+      w.el.className = cls;
+      w.badge.textContent = badge;
+      w.bar.style.transform = `scaleX(${prog.toFixed(4)})`;
+    }
+
+    // Col 2: Agent 1 live execution feed
+    for (let i = 0; i < m.steps.length; i++) {
+      const st = m.steps[i];
+      const d = arDom.steps[i];
+      if (!d) continue;
+      if (t < st.startAt) {
+        d.el.className = 'ar-step';
+        d.ms.textContent = st.isBuild ? '0 ms' : st.ms;
+        d.res.className = 'ar-step-res is-idle';
+        d.res.textContent = zh ? '等待执行…' : 'Queued…';
+      } else if (st.isMissed && t >= st.checkEndAt && t < st.doneAt) {
+        d.el.className = 'ar-step is-shown';
+        d.ms.textContent = st.ms;
+        d.res.className = 'ar-step-res is-idle';
+        d.res.textContent = zh ? '未报错（静默放行）' : 'No compiler error (slipped past)';
+      } else if (t < st.doneAt) {
+        d.el.className = 'ar-step is-active';
+        if (st.isBuild) {
+          d.ms.textContent = fmtBuildMs(m.b.ms * buildFrac);
+          d.res.className = 'ar-step-res is-live';
+          d.res.textContent = zh
+            ? (m.mode === 'pion' ? '共享全局 CAS 并行构建中…' : '5 个工作区独立编译中…')
+            : (m.mode === 'pion' ? 'Building 5 checkouts via shared CAS…' : 'Compiling 5 checkouts…');
+        } else {
+          d.ms.textContent = st.ms;
+          d.res.className = 'ar-step-res is-live';
+          d.res.textContent = zh ? '编译器检查并生成改法…' : 'Checking & computing fix-it…';
+        }
+      } else {
+        d.el.className = 'ar-step is-shown';
+        d.ms.textContent = st.ms;
+        d.res.className = `ar-step-res ${st.cls}`;
+        d.res.textContent = st.res;
+      }
+    }
+
+    // Col 3: 12 checks synced 1:1 with plan() timestamps + 3 scaleX() comparison bars
+    const stText = zh
+      ? { fixed: '已自动修复', offered: '提供改法', nofix: '需重试', missed: '未拦住' }
+      : { fixed: 'fixed', offered: 'offered', nofix: 'retry', missed: 'not caught' };
+    let caughtNow = 0;
+    for (const row of arDom.chks) {
+      const info = m.classTimeline[row.n];
+      const vis = !!(info && t >= info.showAt);
+      if (vis && info.outcome !== 'missed') caughtNow++;
+      row.el.classList.toggle('is-pending', !vis);
+      row.st.className = `ar-chk-st is-${vis ? info.outcome : 'pending'}`;
+      row.st.textContent = vis ? stText[info.outcome] : '…';
+    }
+    if (arDom.chkCount) arDom.chkCount.textContent = `${caughtNow}/12`;
+
+    const checkGrowth = Math.max(0, Math.min(1, t / Math.max(0.2, sc.Tb)));
+    if (arDom.bars.length === 3) {
+      arDom.bars[0].fill.style.transform = `scaleX(${(m.checkFrac * checkGrowth).toFixed(4)})`;
+      arDom.bars[0].val.textContent = checkGrowth > 0.05 ? m.checkStr : '0 ms';
+      arDom.bars[1].fill.style.transform = `scaleX(${(m.buildFrac * buildFrac).toFixed(4)})`;
+      arDom.bars[1].val.textContent = buildFrac > 0.01 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
+      arDom.bars[2].fill.style.transform = `scaleX(${(m.cacheFrac * buildFrac).toFixed(4)})`;
+      arDom.bars[2].val.textContent = `${curMb.toFixed(2)} MB`;
+    }
+  }
+
+  function stopAgentLoop() {
+    if (arRafId) {
+      cancelAnimationFrame(arRafId);
+      arRafId = 0;
+    }
+  }
+
+  function startAgentLoop() {
+    if (arRafId || !arModel || !arInView || document.hidden || isReducedMotion() || arManualHold) return;
+    arLastFrameMs = performance.now();
+    const tick = (now) => {
+      arRafId = 0;
+      if (!arModel || !arInView || document.hidden || isReducedMotion() || arManualHold) return;
+      const dt = Math.min(0.05, Math.max(0.001, (now - arLastFrameMs) / 1000));
+      arLastFrameMs = now;
+      const loopDur = arModel.sc.end + 0.9;
+      arTime += dt;
+      if (arTime >= loopDur) arTime = 0;
+      updateAgentFrame(arTime);
+      arRafId = requestAnimationFrame(tick);
+    };
+    arRafId = requestAnimationFrame(tick);
+  }
+
+  function setAgentMode(mode, replay = true) {
     arMode = ['pion', 'rust', 'go'].includes(mode) ? mode : 'pion';
-    clearInterval(arReplayTimer);
-    if (replay) {
-      arProgress = 0.05;
-      renderAgentRuntime();
-      arReplayTimer = setInterval(() => {
-        arProgress = Math.min(1.0, arProgress + 0.12);
-        renderAgentRuntime();
-        if (arProgress >= 1.0) clearInterval(arReplayTimer);
-      }, 180);
+    arManualHold = false;
+    stopAgentLoop();
+    mountAgentRuntime();
+    if (isReducedMotion() || !replay) {
+      arTime = arModel ? arModel.sc.end : 0;
+      updateAgentFrame(arTime);
     } else {
-      arProgress = 1.0;
-      renderAgentRuntime();
+      arTime = 0;
+      arHasAutoStarted = true;
+      updateAgentFrame(0);
+      startAgentLoop();
     }
   }
 
   for (const b of $$('[data-ar-mode]')) {
-    b.addEventListener('click', () => setAgentMode(b.dataset.arMode, false));
+    b.addEventListener('click', () => setAgentMode(b.dataset.arMode, true));
   }
   $('#btn-ar-replay').addEventListener('click', () => setAgentMode(arMode, true));
-  renderAgentRuntime();
 
-  // ── Exact Projective matrix3d() Screen Mapping onto Studio Laptop Chassis ──
-  // Measured inset black-glass corners [TL, TR, BR, BL] on laptop-studio-chassis.webp (966x674)
-  const SCREEN_UV = [
-    [0.067692, 0.105326],
-    [0.594465, 0.071764],
-    [0.651348, 0.584880],
-    [0.125220, 0.683527],
-  ];
-  const SCREEN_W = 760;
-  const SCREEN_H = 475;
-
-  function solveHomographyMatrix3d(w, h, dst) {
-    const src = [[0, 0], [w, 0], [w, h], [0, h]];
-    const A = [];
-    const b = [];
-    for (let i = 0; i < 4; i++) {
-      const [sx, sy] = src[i];
-      const [dx, dy] = dst[i];
-      A.push([sx, sy, 1, 0, 0, 0, -dx * sx, -dx * sy]);
-      b.push(dx);
-      A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy]);
-      b.push(dy);
-    }
-    // 8x8 Gaussian elimination with partial pivoting
-    const n = 8;
-    const M = A.map((row, i) => [...row, b[i]]);
-    for (let col = 0; col < n; col++) {
-      let piv = col;
-      for (let r = col + 1; r < n; r++) {
-        if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
-      }
-      [M[col], M[piv]] = [M[piv], M[col]];
-      const diag = M[col][col];
-      if (Math.abs(diag) < 1e-12) return null;
-      for (let c = col; c <= n; c++) M[col][c] /= diag;
-      for (let r = 0; r < n; r++) {
-        if (r === col) continue;
-        const f = M[r][col];
-        for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
-      }
-    }
-    const [h0, h1, h2, h3, h4, h5, h6, h7] = M.map((row) => row[n]);
-    // CSS matrix3d is column-major 4x4: [m11,m12,m13,m14, m21,m22,m23,m24, m31,m32,m33,m34, m41,m42,m43,m44]
-    const m = [
-      h0, h3, 0, h6,
-      h1, h4, 0, h7,
-      0,  0,  1, 0,
-      h2, h5, 0, 1,
-    ];
-    return `matrix3d(${m.map((v) => Number(v.toFixed(8))).join(',')})`;
+  // Initial mount at final state (so pre-scroll contrast/no-JS parity is crisp); starts from 0.0s on scroll into view
+  mountAgentRuntime();
+  if (arModel) {
+    arTime = arModel.sc.end;
+    updateAgentFrame(arTime);
   }
 
   const chassisWrap = $('#laptop-chassis-wrap');
-  const arApp = $('#ar-app');
+  if (chassisWrap && typeof IntersectionObserver !== 'undefined') {
+    const arObs = new IntersectionObserver((entries) => {
+      const vis = entries.some((e) => e.isIntersecting);
+      arInView = vis;
+      if (vis && !isReducedMotion() && !arManualHold) {
+        if (!arHasAutoStarted) {
+          arHasAutoStarted = true;
+          arTime = 0;
+          updateAgentFrame(0);
+        }
+        startAgentLoop();
+      } else {
+        stopAgentLoop();
+      }
+    }, { threshold: 0.2 });
+    arObs.observe(chassisWrap);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopAgentLoop();
+    else startAgentLoop();
+  });
+  if (reducedMotionMQ && reducedMotionMQ.addEventListener) {
+    reducedMotionMQ.addEventListener('change', () => {
+      if (isReducedMotion()) {
+        stopAgentLoop();
+        if (arModel) { arTime = arModel.sc.end; updateAgentFrame(arTime); }
+      } else {
+        startAgentLoop();
+      }
+    });
+  }
+
+  // ── Subtle Anti-Reflective Glass Sheen on Front-Facing Laptop ───────────
   const glassGlare = $('#laptop-glass-glare');
-
-  function updateLaptopScreenTransform() {
-    if (!chassisWrap || !arApp) return;
-    if (window.innerWidth <= 860) {
-      arApp.classList.remove('is-mapped');
-      arApp.style.transform = '';
-      return;
-    }
-    const cw = chassisWrap.clientWidth;
-    const ch = chassisWrap.clientHeight;
-    if (cw < 40 || ch < 40) return;
-    const dst = SCREEN_UV.map(([u, v]) => [u * cw, v * ch]);
-    const mat = solveHomographyMatrix3d(SCREEN_W, SCREEN_H, dst);
-    if (mat) {
-      arApp.classList.add('is-mapped');
-      arApp.style.transform = mat;
-    }
-  }
-
-  updateLaptopScreenTransform();
-  if (typeof ResizeObserver !== 'undefined' && chassisWrap) {
-    new ResizeObserver(updateLaptopScreenTransform).observe(chassisWrap);
-  }
-  window.addEventListener('resize', updateLaptopScreenTransform, { passive: true });
-
-  const reducedMotionMQ = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   if (chassisWrap && glassGlare) {
     chassisWrap.addEventListener('pointermove', (e) => {
       if (reducedMotionMQ && reducedMotionMQ.matches) return;
@@ -540,6 +620,60 @@ export function initSite() {
     chassisWrap.addEventListener('pointerleave', () => {
       glassGlare.style.setProperty('--glare-angle', '122deg');
     });
+  }
+
+  // ── Section 04: Equal-Size Real Software Horizontal Carousel ────────────
+  const swTrack = $('#sw-track');
+  const swPrev = $('#btn-sw-prev');
+  const swNext = $('#btn-sw-next');
+  function syncSwNav() {
+    if (!swTrack || !swPrev || !swNext) return;
+    const maxScroll = Math.max(0, swTrack.scrollWidth - swTrack.clientWidth);
+    swPrev.disabled = swTrack.scrollLeft <= 2;
+    swNext.disabled = swTrack.scrollLeft >= maxScroll - 2;
+  }
+  function scrollSwBy(dir) {
+    if (!swTrack) return;
+    const card = swTrack.querySelector('.sw-item');
+    const step = (card ? card.offsetWidth : 440) + 22;
+    const instant = !!(reducedMotionMQ && reducedMotionMQ.matches);
+    swTrack.scrollBy({ left: dir * step, behavior: instant ? 'auto' : 'smooth' });
+  }
+  if (swTrack && swPrev && swNext) {
+    swPrev.addEventListener('click', () => scrollSwBy(-1));
+    swNext.addEventListener('click', () => scrollSwBy(1));
+    swTrack.addEventListener('scroll', syncSwNav, { passive: true });
+    window.addEventListener('resize', syncSwNav, { passive: true });
+    window.addEventListener('load', syncSwNav, { once: true });
+
+    let swDrag = false, swDragged = false, swStartX = 0, swStartLeft = 0;
+    swTrack.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch' || e.button !== 0) return;
+      swDrag = true;
+      swDragged = false;
+      swStartX = e.clientX;
+      swStartLeft = swTrack.scrollLeft;
+      swTrack.classList.add('is-dragging');
+    });
+    swTrack.addEventListener('pointermove', (e) => {
+      if (!swDrag) return;
+      const dx = e.clientX - swStartX;
+      if (Math.abs(dx) > 6) swDragged = true;
+      swTrack.scrollLeft = swStartLeft - dx;
+    });
+    const endSwDrag = () => {
+      if (!swDrag) return;
+      swDrag = false;
+      swTrack.classList.remove('is-dragging');
+      syncSwNav();
+    };
+    swTrack.addEventListener('pointerup', endSwDrag);
+    swTrack.addEventListener('pointercancel', endSwDrag);
+    swTrack.addEventListener('pointerleave', endSwDrag);
+    swTrack.addEventListener('click', (e) => {
+      if (swDragged) { e.preventDefault(); swDragged = false; }
+    }, true);
+    syncSwNav();
   }
 
   // ── Copy Button (Fixed-Width Copy -> Copied, verified write + sr-only status) ──
@@ -592,36 +726,91 @@ export function initSite() {
   } catch {}
   if (initLang !== 'en') setLanguage(initLang, false);
 
+  let warpSettleTimer = 0;
+  function landWarpFromTransit(info) {
+    if (window.__warpFailOpen) { clearTimeout(window.__warpFailOpen); window.__warpFailOpen = 0; }
+    clearTimeout(warpSettleTimer);
+    const d = document.documentElement;
+    d.classList.remove('is-warp-transit');
+    if (isReducedMotion() || (info && (info.webgl === false || info.reducedMotion))) {
+      d.classList.remove('is-warp-landed');
+      d.classList.add('is-warp-settled');
+      return;
+    }
+    d.classList.remove('is-warp-settled', 'is-warp-landed');
+    void d.offsetWidth;
+    d.classList.add('is-warp-landed');
+    warpSettleTimer = setTimeout(() => {
+      d.classList.remove('is-warp-landed');
+      d.classList.add('is-warp-settled');
+    }, 1850);
+  }
+
+  function settleWarpNow() {
+    if (window.__warpFailOpen) { clearTimeout(window.__warpFailOpen); window.__warpFailOpen = 0; }
+    clearTimeout(warpSettleTimer);
+    const d = document.documentElement;
+    d.classList.remove('is-warp-transit', 'is-warp-landed');
+    d.classList.add('is-warp-settled');
+    if (heroCtrl) heroCtrl.settleWarp();
+  }
+
   const readyPromise = (async () => {
     heroCtrl = await mountHeroSculpture({
       canvas: heroCanvas,
       wasmUrl: WASM_URL,
       heroBgUrl: './assets/bg-hero-basalt-light.webp',
       heroDepthUrl: './assets/bg-hero-basalt-depth.webp',
+      onReady: () => {
+        // WebGL2 live 3D deep space has painted its first frame (~40ms): hide solid #060608 cover immediately
+        document.documentElement.classList.add('is-warp-webgl');
+      },
+      onPortalOpen: (info) => landWarpFromTransit(info),
     });
     syncScrollState();
   })();
 
   window.__pionSite = {
-    ready: () => readyPromise,
+    ready: async () => {
+      await readyPromise;
+      if (heroCtrl && heroCtrl.waitPlates) await heroCtrl.waitPlates();
+    },
     setLang: (l) => setLanguage(l, true),
     setVoid: (v, snap = false) => { manualVoidOverride = v; applyHeroVoidState(v, snap); syncScrollState(); },
     releaseVoid: () => { manualVoidOverride = null; syncScrollState(); },
-    set3DView: (a) => set3DView(a),
-    orbit: (dyaw, dpitch) => heroCtrl && heroCtrl.setOrbitDelta(dyaw, dpitch),
+    replayWarp: () => {
+      if (heroCtrl) heroCtrl.replayWarp();
+      landWarpFromTransit({ webgl: true });
+    },
+    settleWarp: () => settleWarpNow(),
     selectWorkflow: (s) => selectWorkflowStep(s),
     setSplit: (p) => setSplit(p),
-    setAgentMode: (m, replay = false) => setAgentMode(m, replay),
-    setAgentProgress: (p) => { arProgress = Math.max(0, Math.min(1, p)); renderAgentRuntime(); },
-    toggleSound: () => toggleSound(),
+    setAgentMode: (m, replay = true) => setAgentMode(m, replay),
+    setAgentProgress: (p) => {
+      arManualHold = true;
+      stopAgentLoop();
+      if (arModel) {
+        arTime = Math.max(0, Math.min(1, p)) * arModel.sc.end;
+        updateAgentFrame(arTime);
+      }
+    },
+    setAgentTime: (sec) => {
+      arManualHold = true;
+      stopAgentLoop();
+      if (arModel) {
+        arTime = Math.max(0, Math.min(arModel.sc.end, sec));
+        updateAgentFrame(arTime);
+      }
+    },
     stepHero: (dt = 1 / 60) => heroCtrl && heroCtrl.stepDeterministic(dt),
     getStats: () => ({
       hero: heroCtrl ? heroCtrl.getStats() : null,
       lang: currentLang,
-      soundPlaying,
-      view3DActive,
       splitPct,
       arMode,
+      arTime: +arTime.toFixed(3),
+      arEnd: arModel ? arModel.sc.end : 0,
+      arRafActive: arRafId !== 0,
     }),
   };
 }
