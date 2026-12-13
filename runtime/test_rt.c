@@ -10236,6 +10236,436 @@ static void test_tp_cache_st_to_mt(void) {
     printf("[PASS] tp_cache_st_to_mt (ST -> MT attach + churn + exit-alloc + foreign pthread)\n");
 }
 
+typedef struct {
+    void *ready_ch;
+    void *exit_ch;
+    uintptr_t target_page;
+    int64_t on_target;
+    void *pinned_obj;
+} SlabBoundedPopCtx;
+
+static SlabBoundedPopCtx g_bpop_prod;
+static SlabBoundedPopCtx g_bpop_a;
+static SlabBoundedPopCtx g_bpop_b;
+
+static void slab_bounded_pop_prod_worker(void *arg) {
+    (void)arg;
+    SlabBoundedPopCtx *ctx = &g_bpop_prod;
+    /* 160B payload -> 192B slab class (~337 slots per 64 KiB page), untouched by
+     * scope/channel internals so remote[10] holds only our 256-slot list. */
+    const int N = 1000;
+    void **objs = (void **)malloc((size_t)N * sizeof(void *));
+    assert(objs != NULL);
+    for (int i = 0; i < N; i++) {
+        objs[i] = pion_alloc(160u, PION_TAG_STRUCT, NULL);
+    }
+    uintptr_t best_page = 0;
+    int best_cnt = 0;
+    for (int i = 0; i < N; i += 32) {
+        uintptr_t pg = (uintptr_t)objs[i] & ~(uintptr_t)65535u;
+        int cnt = 0;
+        for (int j = 0; j < N; j++) {
+            if (((uintptr_t)objs[j] & ~(uintptr_t)65535u) == pg) cnt++;
+        }
+        if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_page = pg;
+        }
+    }
+    ctx->target_page = best_page;
+    int freed = 0;
+    if (best_cnt >= 257) {
+        /* VM mode: free all objects on non-target pages so those pages (and
+         * any remaining local_free tail slots) reach free_seen == capacity on
+         * pion_rt_trim() and get munmap'd, leaving target_page as the sole list
+         * in remote[10]. */
+        for (int i = 0; i < N; i++) {
+            if (((uintptr_t)objs[i] & ~(uintptr_t)65535u) != best_page) {
+                pion_rc_dec(objs[i]);
+                objs[i] = NULL;
+            }
+        }
+        for (int i = 0; i < N && freed < 256; i++) {
+            if (objs[i]) {
+                pion_rc_dec(objs[i]);
+                objs[i] = NULL;
+                freed++;
+            }
+        }
+    } else {
+        for (int i = 0; i < N && freed < 256; i++) {
+            pion_rc_dec(objs[i]);
+            objs[i] = NULL;
+            freed++;
+        }
+    }
+    assert(freed == 256);
+    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
+    int64_t tok = 0;
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+    pion_rt_trim_thread();
+    assert(pion_chan_send(ctx->ready_ch, 2) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+    for (int i = 0; i < N; i++) {
+        if (objs[i]) pion_rc_dec(objs[i]);
+    }
+    free(objs);
+}
+
+static void slab_bounded_pop_worker_a(void *arg) {
+    (void)arg;
+    SlabBoundedPopCtx *ctx = &g_bpop_a;
+    ctx->pinned_obj = pion_alloc(160u, PION_TAG_STRUCT, NULL);
+    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
+    int64_t tok = 0;
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+    pion_rc_dec(ctx->pinned_obj);
+    ctx->pinned_obj = NULL;
+}
+
+static void slab_bounded_pop_worker_b(void *arg) {
+    (void)arg;
+    SlabBoundedPopCtx *ctx = &g_bpop_b;
+    void *objs[224];
+    int64_t on_target = 0;
+    for (int i = 0; i < 224; i++) {
+        objs[i] = pion_alloc(160u, PION_TAG_STRUCT, NULL);
+        if (((uintptr_t)objs[i] & ~(uintptr_t)65535u) == ctx->target_page) {
+            on_target++;
+        }
+    }
+    ctx->on_target = on_target;
+    for (int i = 0; i < 224; i++) {
+        pion_rc_dec(objs[i]);
+    }
+}
+
+static void test_slab_remote_bounded_pop(int report_only) {
+    void *init_sc = pion_scope_begin();
+    pion_scope_end(init_sc);
+    void *prod_ready = pion_chan_new(4, 0);
+    void *prod_exit = pion_chan_new(4, 0);
+    void *a_ready = pion_chan_new(4, 0);
+    void *a_exit = pion_chan_new(4, 0);
+    pion_rc_freeze(prod_ready);
+    pion_rc_freeze(prod_exit);
+    pion_rc_freeze(a_ready);
+    pion_rc_freeze(a_exit);
+    pion_rt_trim();
+
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    g_bpop_prod = (SlabBoundedPopCtx){ prod_ready, prod_exit, 0, 0, NULL };
+    void *prod_sc = pion_scope_begin();
+    pion_scope_spawn(prod_sc, slab_bounded_pop_prod_worker, NULL);
+
+    int64_t tok = 0;
+    assert(pion_chan_recv(prod_ready, &tok) == 1);
+    pion_rt_trim();
+    assert(pion_chan_send(prod_exit, 1) == 1);
+    assert(pion_chan_recv(prod_ready, &tok) == 1);
+    pion_rt_trim();
+
+    int64_t st_pub[7] = {0};
+    pion_rt_allocator_stats(st_pub, 7);
+    if (has_slab_vm) {
+        assert(st_pub[3] >= 1);
+    }
+
+    g_bpop_a = (SlabBoundedPopCtx){ a_ready, a_exit, g_bpop_prod.target_page, 0, NULL };
+    void *sc_a = pion_scope_begin();
+    pion_scope_spawn(sc_a, slab_bounded_pop_worker_a, NULL);
+    assert(pion_chan_recv(a_ready, &tok) == 1);
+
+    int64_t st_after_a[7] = {0};
+    pion_rt_allocator_stats(st_after_a, 7);
+
+    g_bpop_b = (SlabBoundedPopCtx){ NULL, NULL, g_bpop_prod.target_page, 0, NULL };
+    void *sc_b = pion_scope_begin();
+    pion_scope_spawn(sc_b, slab_bounded_pop_worker_b, NULL);
+    pion_scope_end(sc_b);
+
+    int64_t st_after_b[7] = {0};
+    pion_rt_allocator_stats(st_after_b, 7);
+
+    uintptr_t a_page = (uintptr_t)g_bpop_a.pinned_obj & ~(uintptr_t)65535u;
+    int a_on_target = (a_page == g_bpop_prod.target_page) ? 1 : 0;
+
+    assert(pion_chan_send(a_exit, 1) == 1);
+    pion_scope_end(sc_a);
+    assert(pion_chan_send(prod_exit, 2) == 1);
+    pion_scope_end(prod_sc);
+    pion_rt_trim();
+
+    int64_t st_end[7] = {0};
+    pion_rt_allocator_stats(st_end, 7);
+
+    if (has_slab_vm && !report_only) {
+        assert(a_page == g_bpop_prod.target_page);
+        assert(st_after_a[3] >= 1);
+        assert(g_bpop_b.on_target == 224);
+        assert(st_after_b[0] <= st_after_a[0]);
+        assert(st_end[0] <= st_base[0] + 1);
+    }
+    printf("[PASS] slab_remote_bounded_pop (vm=%d a_on_target=%d on_target=%" PRId64 "/224 remote_after_a=%" PRId64 " mapped_a=%" PRId64 " mapped_b=%" PRId64 " mapped_end=%" PRId64 " base=%" PRId64 ")\n",
+           has_slab_vm, a_on_target, g_bpop_b.on_target, st_after_a[3], st_after_a[0], st_after_b[0], st_end[0], st_base[0]);
+
+    pion_rc_dec(prod_ready);
+    pion_rc_dec(prod_exit);
+    pion_rc_dec(a_ready);
+    pion_rc_dec(a_exit);
+}
+
+#define SLAB_COMPACT_WORKERS 8
+#define SLAB_COMPACT_ROUNDS 60
+#define SLAB_COMPACT_BURST_64 512
+#define SLAB_COMPACT_BURST_128 256
+#define SLAB_COMPACT_STEADY_64 64
+#define SLAB_COMPACT_STEADY_128 32
+#define SLAB_COMPACT_PIN_64 1
+#define SLAB_COMPACT_PIN_128 1
+#define SLAB_COMPACT_MED_64 4
+#define SLAB_COMPACT_MED_128 2
+#define SLAB_COMPACT_MED_WIN 2
+#define SLAB_COMPACT_PIN_PER_WORKER (SLAB_COMPACT_ROUNDS * (SLAB_COMPACT_PIN_64 + SLAB_COMPACT_PIN_128) + 400)
+
+typedef struct {
+    void *handoff_ch;
+    void *round_go_ch;
+    void *phase1_done_ch;
+    void *phase2_go_ch;
+    void *phase2_done_ch;
+    void *exit_ch;
+    int worker_id;
+} SlabCompactWorkerCtx;
+
+static void slab_compact_worker(void *arg) {
+    SlabCompactWorkerCtx *ctx = (SlabCompactWorkerCtx *)arg;
+    void **pinned = (void **)malloc((size_t)SLAB_COMPACT_PIN_PER_WORKER * sizeof(void *));
+    assert(pinned != NULL);
+    int pin_idx = 0;
+    void *med_ring[SLAB_COMPACT_MED_WIN][SLAB_COMPACT_MED_64 + SLAB_COMPACT_MED_128];
+    memset(med_ring, 0, sizeof(med_ring));
+
+    /* Worker 0 seeds a dense (~60% full) resident page of 64B and 128B objects
+     * (models long-lived session/config objects already resident in Station). */
+    if (ctx->worker_id == 0) {
+        for (int i = 0; i < 250; i++) {
+            pinned[pin_idx++] = pion_alloc(32u, PION_TAG_STRUCT, NULL);
+        }
+        for (int i = 0; i < 125; i++) {
+            pinned[pin_idx++] = pion_alloc(96u, PION_TAG_STRUCT, NULL);
+        }
+    }
+
+    for (int r = 0; r < SLAB_COMPACT_ROUNDS; r++) {
+        int64_t tok = 0;
+        assert(pion_chan_recv(ctx->round_go_ch, &tok) == 1);
+
+        /* Expire medium-lived objects from SLAB_COMPACT_MED_WIN rounds ago. */
+        int slot = r % SLAB_COMPACT_MED_WIN;
+        for (int m = 0; m < SLAB_COMPACT_MED_64 + SLAB_COMPACT_MED_128; m++) {
+            if (med_ring[slot][m]) {
+                pion_rc_dec(med_ring[slot][m]);
+                med_ring[slot][m] = NULL;
+            }
+        }
+        int med_idx = 0;
+
+        /* Periodic burst (r % 10 == 0) creates sparse pages pinned only by
+         * medium-lived objects; steady rounds allocate small cross-thread
+         * batches and retain ~1% long-lived objects. */
+        int is_burst = ((r % 10) == 0);
+        int n64 = is_burst ? SLAB_COMPACT_BURST_64 : SLAB_COMPACT_STEADY_64;
+        int n128 = is_burst ? SLAB_COMPACT_BURST_128 : SLAB_COMPACT_STEADY_128;
+        int do_pin = !is_burst;
+        int do_med = is_burst;
+        int pin64_n = do_pin ? SLAB_COMPACT_PIN_64 : 0;
+        int pin128_n = do_pin ? SLAB_COMPACT_PIN_128 : 0;
+        int med64_n = do_med ? SLAB_COMPACT_MED_64 : 0;
+        int med128_n = do_med ? SLAB_COMPACT_MED_128 : 0;
+        int total_handoff = (n64 - pin64_n - med64_n) + (n128 - pin128_n - med128_n);
+
+        void *burst[SLAB_COMPACT_BURST_64 + SLAB_COMPACT_BURST_128];
+        int b_idx = 0;
+        for (int i = 0; i < n64; i++) {
+            void *p = pion_alloc(32u, PION_TAG_STRUCT, NULL);
+            if (do_pin && i == n64 / 2) {
+                pinned[pin_idx++] = p;
+            } else if (do_med && med_idx < SLAB_COMPACT_MED_64 && (i % 101) == 7) {
+                med_ring[slot][med_idx++] = p;
+            } else {
+                burst[b_idx++] = p;
+            }
+        }
+        for (int i = 0; i < n128; i++) {
+            void *p = pion_alloc(96u, PION_TAG_STRUCT, NULL);
+            if (do_pin && i == n128 / 2) {
+                pinned[pin_idx++] = p;
+            } else if (do_med && med_idx < SLAB_COMPACT_MED_64 + SLAB_COMPACT_MED_128 && (i % 97) == 5) {
+                med_ring[slot][med_idx++] = p;
+            } else {
+                burst[b_idx++] = p;
+            }
+        }
+        assert(b_idx == total_handoff);
+        int sent = 0, recvd = 0;
+        for (int i = 0; i < b_idx; i++) {
+            assert(pion_chan_send(ctx->handoff_ch, (int64_t)(uintptr_t)burst[i]) == 1);
+            pion_rc_dec(burst[i]);
+            sent++;
+            if (sent > 4 && recvd < sent - 4) {
+                int64_t rv = 0;
+                assert(pion_chan_recv(ctx->handoff_ch, &rv) == 1);
+                pion_rc_dec((void *)(uintptr_t)rv);
+                recvd++;
+            }
+        }
+        while (recvd < total_handoff) {
+            int64_t rv = 0;
+            assert(pion_chan_recv(ctx->handoff_ch, &rv) == 1);
+            pion_rc_dec((void *)(uintptr_t)rv);
+            recvd++;
+        }
+
+        assert(pion_chan_send(ctx->phase1_done_ch, 1) == 1);
+        assert(pion_chan_recv(ctx->phase2_go_ch, &tok) == 1);
+        pion_rt_trim_thread();
+        assert(pion_chan_send(ctx->phase2_done_ch, 1) == 1);
+    }
+
+    int64_t tok = 0;
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+    for (int s = 0; s < SLAB_COMPACT_MED_WIN; s++) {
+        for (int m = 0; m < SLAB_COMPACT_MED_64 + SLAB_COMPACT_MED_128; m++) {
+            if (med_ring[s][m]) pion_rc_dec(med_ring[s][m]);
+        }
+    }
+    for (int i = 0; i < pin_idx; i++) {
+        pion_rc_dec(pinned[i]);
+    }
+    free(pinned);
+}
+
+static int64_t read_linux_rss_anon_kib(void) {
+#ifdef __linux__
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    int64_t kib = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "RssAnon:", 8) == 0) {
+            long long v = 0;
+            if (sscanf(line + 8, "%lld", &v) == 1) kib = (int64_t)v;
+            break;
+        }
+    }
+    fclose(f);
+    return kib;
+#else
+    return -1;
+#endif
+}
+
+static void test_slab_most_full_first_compaction(int report_only) {
+    void *init_sc = pion_scope_begin();
+    pion_scope_end(init_sc);
+    void *handoff_ch = pion_chan_new(256, 1);
+    void *round_go_ch = pion_chan_new(SLAB_COMPACT_WORKERS * 2, 0);
+    void *phase1_done_ch = pion_chan_new(SLAB_COMPACT_WORKERS * 2, 0);
+    void *phase2_go_ch = pion_chan_new(SLAB_COMPACT_WORKERS * 2, 0);
+    void *phase2_done_ch = pion_chan_new(SLAB_COMPACT_WORKERS * 2, 0);
+    void *exit_ch = pion_chan_new(SLAB_COMPACT_WORKERS * 2, 0);
+    pion_rc_freeze(handoff_ch);
+    pion_rc_freeze(round_go_ch);
+    pion_rc_freeze(phase1_done_ch);
+    pion_rc_freeze(phase2_go_ch);
+    pion_rc_freeze(phase2_done_ch);
+    pion_rc_freeze(exit_ch);
+    pion_rt_trim();
+
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+        SlabCompactWorkerCtx *c = (SlabCompactWorkerCtx *)pion_alloc(
+            (uint32_t)sizeof(SlabCompactWorkerCtx), PION_TAG_STRUCT, NULL);
+        *c = (SlabCompactWorkerCtx){
+            handoff_ch, round_go_ch, phase1_done_ch, phase2_go_ch, phase2_done_ch, exit_ch, w
+        };
+        pion_scope_spawn(sc, slab_compact_worker, c);
+        pion_rc_dec(c);
+    }
+
+    for (int r = 0; r < SLAB_COMPACT_ROUNDS; r++) {
+        int64_t tok = 0;
+        for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+            assert(pion_chan_send(round_go_ch, r) == 1);
+        }
+        for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+            assert(pion_chan_recv(phase1_done_ch, &tok) == 1);
+        }
+        pion_rt_trim();
+        for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+            assert(pion_chan_send(phase2_go_ch, r) == 1);
+        }
+        for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+            assert(pion_chan_recv(phase2_done_ch, &tok) == 1);
+        }
+        pion_rt_trim();
+    }
+
+    int64_t st_pinned[7] = {0};
+    pion_rt_allocator_stats(st_pinned, 7);
+    int64_t rss_pinned_kib = read_linux_rss_anon_kib();
+
+    for (int w = 0; w < SLAB_COMPACT_WORKERS; w++) {
+        assert(pion_chan_send(exit_ch, 1) == 1);
+    }
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    int64_t rss_after_kib = read_linux_rss_anon_kib();
+
+    int64_t steady_rounds = SLAB_COMPACT_ROUNDS - (SLAB_COMPACT_ROUNDS + 9) / 10;
+    int64_t live_objs = 375 + (int64_t)SLAB_COMPACT_WORKERS * steady_rounds *
+                        (SLAB_COMPACT_PIN_64 + SLAB_COMPACT_PIN_128);
+    int64_t delta_pinned_pages = st_pinned[0] - st_base[0];
+    int64_t delta_pinned_remote = st_pinned[3] - st_base[3];
+    int64_t delta_after_pages = st_after[0] - st_base[0];
+    int64_t reclaimed_pages = st_pinned[0] - st_after[0];
+    double reclaim_pct = delta_pinned_pages > 0
+        ? (100.0 * (double)(delta_pinned_pages - (delta_after_pages > 0 ? delta_after_pages : 0)) / (double)delta_pinned_pages)
+        : 100.0;
+
+    printf("[PASS] slab_most_full_first_compaction (vm=%d live=%" PRId64 " pinned: mapped=%" PRId64 "(+%" PRId64 ") partial=%" PRId64 " remote_lists=%" PRId64 "(+%" PRId64 ") rss_kib=%" PRId64 " | after_free: mapped=%" PRId64 "(+%" PRId64 ") reclaimed=%" PRId64 " reclaim=%.1f%% rss_kib=%" PRId64 ")\n",
+           has_slab_vm, live_objs,
+           st_pinned[0], delta_pinned_pages, st_pinned[2], st_pinned[3], delta_pinned_remote, rss_pinned_kib,
+           st_after[0], delta_after_pages, reclaimed_pages, reclaim_pct, rss_after_kib);
+
+    if (has_slab_vm && !report_only) {
+        /* 1239 live objects (682 x 56B [24B hdr + 32B payload] + 557 x 120B [24B hdr + 96B payload])
+         * across 8 workers and 60 cross-thread churn rounds must pack densely instead of
+         * amplifying into dozens of ghost pages, and must reclaim cleanly once freed. */
+        assert(delta_pinned_pages <= 16);
+        assert(delta_pinned_remote <= 24);
+        assert(st_after[0] <= st_base[0] + 1);
+    }
+
+    pion_rc_dec(handoff_ch);
+    pion_rc_dec(round_go_ch);
+    pion_rc_dec(phase1_done_ch);
+    pion_rc_dec(phase2_go_ch);
+    pion_rc_dec(phase2_done_ch);
+    pion_rc_dec(exit_ch);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -10290,6 +10720,14 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--tp-cache") == 0) {
             test_tp_cache_st_to_mt();
+            return 0;
+        } else if (strcmp(argv[i], "--slab-compact") == 0) {
+            test_slab_remote_bounded_pop(0);
+            test_slab_most_full_first_compaction(0);
+            return 0;
+        } else if (strcmp(argv[i], "--slab-compact-report") == 0) {
+            test_slab_remote_bounded_pop(1);
+            test_slab_most_full_first_compaction(1);
             return 0;
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
@@ -10382,6 +10820,8 @@ int main(int argc, char **argv) {
     test_mt_allocator_stats_concurrent_race();
     test_mt_tp_cache_churn();
     test_tp_cache_exit_alloc_and_foreign();
+    test_slab_remote_bounded_pop(0);
+    test_slab_most_full_first_compaction(0);
 
     if (run_bench) {
         run_slab_bench();
