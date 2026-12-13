@@ -20,39 +20,6 @@
 // ---------------------------------------------------------------------------
 
 ///|
-/// Fuses `LSLet(tmp, TTuple(es), LTuple/LIte)` immediately followed by
-/// `LSLetTuple(names, tys, LVar(tmp))` when `tmp` is immutable and dead after
-/// destructuring (e.g. after inlining a pure-`if` tuple helper into a loop),
-/// eliminating intermediate heap tuple allocation and RC ops.
-fn pir_try_emit_let_tuple_forward_fused(
-  pe : PirEmit,
-  s0 : LStmt,
-  s1 : LStmt,
-  stmts : Array[LStmt],
-  next_idx : Int,
-  tail : Option[LExpr],
-  mention_cache : Array[Map[String, Int]],
-) -> Bool {
-  match (s0, s1) {
-    (LSLet(tmp, TTuple(es), rhs), LSLetTuple(names, tys, LVar(vn, _))) if tmp.length() > 0 &&
-      vn == tmp &&
-      names.length() == es.length() &&
-      tys.length() == es.length() &&
-      !pe.mut_vars.contains(tmp) &&
-      (match pir_packed_val_info(pe.g, TTuple(es)) { None => true; Some(_) => false }) &&
-      (match rhs {
-        LTuple(_, _) | LIte(_, _, _, TTuple(_)) => true
-        _ => false
-      }) &&
-      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
-      pir_emit_stmt(pe, LSLetTuple(names, tys, rhs))
-      true
-    }
-    _ => false
-  }
-}
-
-///|
 /// Returns true iff a block's `LSIf` chain starts with an integer-equality test
 /// that `pir_try_emit_int_switch` may turn into an O(1) jump table.
 fn pir_tail_if_is_int_switch_cand(
@@ -977,7 +944,7 @@ fn pir_get_agg_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 
 
 ///|
 fn pir_bump_def_count(counts : Map[String, Int], filter : Map[String, Bool], name : String) -> Unit {
-  if name.length() > 0 && filter.contains(name) {
+  if name.length() > 0 && name != "_" && (filter.length() == 0 || filter.contains(name)) {
     counts.set(name, counts.get(name).unwrap_or(0) + 1)
   }
 }
@@ -996,8 +963,8 @@ fn pir_collect_agg_cands_pass1(
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _, e) =>
-        if n.length() > 0 && !mut_vars.contains(n) && pir_can_stack_alloc_agg(g, e) && !cand_set.contains(n) {
+      LSLet(n, ty, e) =>
+        if n.length() > 0 && !mut_vars.contains(n) && pir_can_stack_alloc_agg(g, e) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) && !cand_set.contains(n) {
           cand_set.set(n, true)
           cand_order.push(n)
         }
@@ -1275,56 +1242,12 @@ fn pir_collect_noescape_local_aggs(
   let raw_cands : Map[String, Bool] = Map([])
   let bv_cands : Array[String] = []
   pir_collect_agg_cands_pass1(g, blk, mut_vars, bv_cands, cand_order, raw_cands)
-  if bv_cands.length() > 0 && pir_block_may_take_imm_bytes(g, lg, blk) {
+  if bv_cands.length() > 0 && !pir_arr_borrow_scan_stmts(g, lg, blk.stmts, 0, blk.stmts.length(), blk.tail, "", "", 32, TUnit, "", [], [0, 4096, 0]) {
     for bv in bv_cands { raw_cands.remove(bv) }
   }
   if raw_cands.length() == 0 { return out }
   let def_counts : Map[String, Int] = Map([])
-  let blk_work : Array[LBlock] = [blk]
-  let pat_work : Array[LPat] = []
-  while blk_work.length() > 0 {
-    match blk_work.pop() {
-      Some(cur) => {
-        let mut si = 0
-        while si < cur.stmts.length() {
-          match cur.stmts[si] {
-            LSLet(n, _, _) | LSAssign(n, _) => pir_bump_def_count(def_counts, raw_cands, n)
-            LSLetTuple(ns, _, _) => {
-              let mut j = 0
-              while j < ns.length() { pir_bump_def_count(def_counts, raw_cands, ns[j]); j = j + 1 }
-            }
-            LSCall(dest, _, _, _, mut_outs, _, _) => {
-              pir_bump_def_count(def_counts, raw_cands, dest)
-              let mut j = 0
-              while j < mut_outs.length() { pir_bump_def_count(def_counts, raw_cands, mut_outs[j]); j = j + 1 }
-            }
-            LSIf(_, tb, eb, dest, _) => {
-              pir_bump_def_count(def_counts, raw_cands, dest); blk_work.push(eb); blk_work.push(tb)
-            }
-            LSMatch(_, _, arms, dest, _) => {
-              pir_bump_def_count(def_counts, raw_cands, dest)
-              let mut j = arms.length() - 1
-              while j >= 0 { pat_work.push(arms[j].pat); blk_work.push(arms[j].body); j = j - 1 }
-            }
-            LSLoop(body) => blk_work.push(body)
-            _ => ()
-          }
-          si = si + 1
-        }
-        while pat_work.length() > 0 {
-          match pat_work.pop() {
-            Some(LPVar(pn, _)) => pir_bump_def_count(def_counts, raw_cands, pn)
-            Some(LPCtor(_, _, ps)) | Some(LPTuple(ps)) | Some(LPOr(ps)) => {
-              let mut pi = 0
-              while pi < ps.length() { pat_work.push(ps[pi]); pi = pi + 1 }
-            }
-            _ => ()
-          }
-        }
-      }
-      None => ()
-    }
-  }
+  pir_count_defs_block(blk, def_counts, raw_cands, false)
   let cands : Map[String, Bool] = Map([])
   let active_order : Array[String] = []
   let mut i = 0

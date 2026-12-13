@@ -595,11 +595,14 @@ fn pir_tl_trunc(g : QbeGen, mark : Int) -> Unit {
 
 ///|
 /// Lightweight single-pass body flag scan (`flags[0]` = has inlinable call,
-/// `flags[1]` = has shift builtin eligible for rotate fusion).
+/// `flags[1]` = has shift builtin eligible for rotate fusion,
+/// `flags[2]` = has tuple/projection/alias binding for tuple-proj folding).
 fn pir_scan_body_flags(blk : LBlock, flags : Array[Bool]) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
+      LSLet(_, _, LTuple(_, _)) | LSLet(_, _, LTupleGet(_, _, _)) | LSLet(_, _, LVar(_, _)) | LSLetTuple(_, _, _) =>
+        flags[2] = true
       LSCall(_, _, callee, args, _, _, _) =>
         match callee {
           CItem(_, _, _) | CClosure(_) => flags[0] = true
@@ -2906,13 +2909,6 @@ fn pir_collect_str_add_parts(e : LExpr, out : Array[LExpr]) -> Unit {
 }
 
 ///|
-/// A built-in `I32`/`I64.to_string()` (no radix, no trait dispatch) part of a
-/// string `+` chain, which native code formats inside the concatenation.
-fn pir_is_int_to_string(name : String, args : Array[LExpr]) -> Bool {
-  (name == "Pion.I32.to_string" || name == "Pion.I64.to_string") && args.length() == 1
-}
-
-///|
 /// Flattens chained `String + String + ...` expressions, folds adjacent string
 /// literals at compile time, drops empty `""` operands, and emits a single
 /// `$pion_str_concat_n` call for `>= 3` runtime parts (`$pion_str_concat_mix`
@@ -2991,7 +2987,7 @@ fn pir_emit_string_add(
     while si < folded.length() {
       match folded[si] {
         LVar(nm, _) if pe.str_spans.contains(nm) => { use_spans = true; break }
-        LPure(pn, pa, _) if pir_is_int_to_string(pn, pa) => use_mix = true
+        LPure(pn, pa, _) if (pn == "Pion.I32.to_string" || pn == "Pion.I64.to_string") && pa.length() == 1 => use_mix = true
         _ => ()
       }
       si = si + 1
@@ -3009,7 +3005,7 @@ fn pir_emit_string_add(
     let mut pi = 0
     while pi < n_parts {
       let reg = match folded[pi] {
-        LPure(pn, pa, _) if pir_is_int_to_string(pn, pa) => {
+        LPure(pn, pa, _) if (pn == "Pion.I32.to_string" || pn == "Pion.I64.to_string") && pa.length() == 1 => {
           int_mask = int_mask | (1L << pi)
           let iv = pir_emit_expr_borrowed(pe, pa[0], op_temps)
           if pn == "Pion.I32.to_string" {
@@ -5839,19 +5835,26 @@ fn pir_try_emit_tuple_pair_fused(
     }
     _ => ()
   }
-  // Pattern 2: `LSLet(tmp, TTuple(es), LTuple(elems, _))` + `LSLetTuple(names, tys, LVar(tmp, _))`
+  // Pattern 2: `LSLet(tmp, TTuple(es), LTuple/LIte)` + `LSLetTuple(names, tys, LVar(tmp, _))`
   match (s0, s1) {
-    (LSLet(tmp, TTuple(es), LTuple(elems, _)), LSLetTuple(names, tys, LVar(vn, _))) if vn == tmp &&
+    (LSLet(tmp, TTuple(es), rhs), LSLetTuple(names, tys, LVar(vn, _))) if vn == tmp &&
       tmp.length() > 0 &&
-      elems.length() == es.length() &&
       names.length() == es.length() &&
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
-      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
-      pir_emit_tuple_bind_direct(pe, elems, names, tys)
-      return true
-    }
+      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 =>
+      match rhs {
+        LTuple(elems, _) if elems.length() == es.length() => {
+          pir_emit_tuple_bind_direct(pe, elems, names, tys)
+          return true
+        }
+        LIte(_, _, _, TTuple(_)) => {
+          pir_emit_stmt(pe, LSLetTuple(names, tys, rhs))
+          return true
+        }
+        _ => ()
+      }
     _ => ()
   }
   // Pattern 3: `LSIf(cond, tb, eb, tmp, TTuple(es))` + `LSLetTuple(names, tys, LVar(tmp, _))`
@@ -6142,8 +6145,7 @@ fn pir_emit_stmts_seq(
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
     if i + 1 < limit {
       if pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) ||
-        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) ||
-        pir_try_emit_let_tuple_forward_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
+        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail, mention_cache) {
         i = i + 2
         continue
       }
@@ -6516,7 +6518,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
             let cv = pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
             pir_bind_var(pe, name, ty, cv.reg)
           }
-          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) => {
+          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) && !qbe_needs_untyped_val_norm(g, let_et, ty) => {
             let av = pir_emit_stack_agg_val(pe, e, false, [])
             pir_bind_var(pe, name, ty, av.reg)
           }
@@ -7982,7 +7984,7 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
             TFixedArray(_) | TImmArray(_) => 1
             TBytes | TImmBytes =>
               if (aty is TImmBytes) || (!resized_etys.contains("Bytes") && {
-                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = pir_block_may_take_imm_bytes(g, pe.lg, body) }
+                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = !pir_arr_borrow_scan_stmts(g, pe.lg, body.stmts, 0, body.stmts.length(), body.tail, "", "", 32, TUnit, "", [], [0, 4096, 0]) }
                 !bytes_may_take
               }) { 2 } else { 0 }
             TString => 3
@@ -8588,7 +8590,7 @@ fn pir_try_emit_while_bce(
   } else {
     []
   }
-  let is_hot = pir_is_hot_inner_loop(wm.wbody)
+  let is_hot = !pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "") && pir_block_cost(wm.wbody) <= 64
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth + 1
   }
@@ -8843,7 +8845,7 @@ fn pir_emit_loop_stmt(
   let l_exit = qbe_lbl(g, "pir_lbrk")
   qbe_emit_term2(g, "jmp ", l_head)
   qbe_emit_lbl(g, l_head)
-  let is_hot = pir_is_hot_inner_loop(body)
+  let is_hot = !pir_block_any_stmt(body, PIR_BLK_HAS_LOOP, "") && pir_block_cost(body) <= 64
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth + 1
   }
@@ -8892,7 +8894,7 @@ fn pir_try_emit_bottom_tested_while(
   let l_body = qbe_lbl(g, "wh_b")
   let l_cond = qbe_lbl(g, "wh_c")
   let l_exit = qbe_lbl(g, "wh_e")
-  let is_hot = pir_is_hot_inner_loop(wm.wbody)
+  let is_hot = !pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "") && pir_block_cost(wm.wbody) <= 64
   match wm.extra_cond_blk {
     Some(tb) => {
       let l_c2 = qbe_lbl(g, "wh_c2")

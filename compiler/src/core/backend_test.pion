@@ -22489,3 +22489,225 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   let wfn_xpos = j2_extract_fn(wasm_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_pos(")
   assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
 }
+
+///|
+struct P1c2cPacket {
+  a : Int
+  b : Int
+  c : String
+}
+
+///|
+struct P1c2cMutBox {
+  mut v : Int
+}
+
+///|
+enum P1c2cErr {
+  Bad
+}
+
+///|
+fn p1c2c_inc_mut(mut x : Int) -> Unit {
+  x = x + 1
+}
+
+///|
+fn p1c2c_wrap_tag[T](x : T, tag : Int) -> (Int, T) {
+  (tag, x)
+}
+
+///|
+fn p1c2c_bump(cnt : P1c2cMutBox, delta : Int) -> Int {
+  cnt.v = cnt.v + delta
+  cnt.v
+}
+
+///|
+test "p1c_2c_tuple_proj_alias_dce_sroa" {
+  // Runtime verification (compiled by bootstrapped pionc itself):
+  // Pos 1: generic wrap_tag + projection + alias + SROA
+  let rec1 = P1c2cPacket::{ a: 10, b: 20, c: "hi" }
+  let wt1 = p1c2c_wrap_tag(rec1, 7)
+  let r2 = wt1.1
+  assert_eq(wt1.0 + r2.a + r2.b + r2.c.length(), 39)
+
+  // Pos 2: nested tuple projection + LSLetTuple chain
+  let rec2 = P1c2cPacket::{ a: 3, b: 4, c: "abc" }
+  let p1 = (5, rec2)
+  let p2 = (p1, 9)
+  let r_nest = p2.0.1
+  let (x1, r3) = p1
+  assert_eq(x1 + p2.1 + r_nest.a + r3.b + r3.c.length(), 24)
+
+  // Neg 1: mut tuple element must NOT fold through mutation
+  let mut mx = 1
+  let mt = (mx, rec2)
+  mx = 2
+  assert_eq(mt.0 + mt.1.a, 4)
+  assert_eq(mx, 2)
+
+  // Neg 2: closure capturing alias must NOT delete alias
+  let b_clo = rec1
+  let f_clo = fn() -> Int { b_clo.a + b_clo.b }
+  assert_eq(f_clo(), 30)
+
+  // Neg 3: LSSetField through alias must keep alias and mutate shared struct
+  let mb = P1c2cMutBox::{ v: 1 }
+  let mb_alias = mb
+  mb_alias.v = 9
+  assert_eq(mb.v, 9)
+
+  // Neg 4: sibling if-branch scope isolation + Option norm + side-effect call in LTuple
+  let mut branch_sum = 0
+  let flag = rec1.a == 10
+  if flag {
+    let bt = (11, rec1)
+    branch_sum = branch_sum + bt.0 + bt.1.a
+  } else {
+    let bt = (22, rec2)
+    branch_sum = branch_sum + bt.0 + bt.1.a
+  }
+  assert_eq(branch_sum, 21)
+  let opt_none : Option[Int] = None
+  let opt_t = (opt_none, 42)
+  let opt_v = match opt_t.0 {
+    Some(n) => n
+    None => opt_t.1
+  }
+  assert_eq(opt_v, 42)
+  let se_box = P1c2cMutBox::{ v: 0 }
+  let se_t = (p1c2c_bump(se_box, 5), rec1)
+  assert_eq(se_t.1.a, 10)
+  assert_eq(se_box.v, 5)
+
+  // Neg 5: borrowed combined (Ok, None) reuse (untyped val norm guard on stack-agg LSLet)
+  let mk_uboth = fn(x : Int) { (Ok(x), None) }
+  let ub8 : (Result[Int, P1c2cErr], Option[Int]) = mk_uboth(8)
+  let ub_check = fn(p : (Result[Int, P1c2cErr], Option[Int])) -> Int {
+    match (p.0, p.1) {
+      (Ok(v), None) => v
+      _ => -1
+    }
+  }
+  assert_eq(ub_check(ub8), 8)
+  assert_eq(ub_check(ub8), 8)
+
+  // Neg 6: LSLoop inner/outer mut tuple + AMut elem/field + TResult untyped norm + LSLetTuple side-effect with _
+  let mut lmut = 10
+  let louter = (lmut, rec1)
+  let mut lsum = 0
+  let mut li = 0
+  while li < 3 {
+    lmut = lmut + 1
+    let linner = (lmut, rec2)
+    lmut = lmut + 10
+    lsum = lsum + louter.0 + linner.0
+    li = li + 1
+  }
+  assert_eq(lsum, 96)
+  let mut amx = 3
+  let amt = (amx, rec1)
+  p1c2c_inc_mut(mut amx)
+  assert_eq(amt.0, 3)
+  assert_eq(amx, 4)
+  let amb = P1c2cMutBox::{ v: 5 }
+  let mut amb_alias = amb
+  p1c2c_inc_mut(mut amb_alias.v)
+  assert_eq(amb.v, 6)
+  let r_ok : Result[Int, P1c2cErr] = Ok(77)
+  let r_t = (r_ok, 1)
+  let r_val = match r_t.0 {
+    Ok(v) => v
+    Err(_) => -1
+  }
+  assert_eq(r_val, 77)
+  let se_box2 = P1c2cMutBox::{ v: 0 }
+  let se_t2 = (p1c2c_bump(se_box2, 7), rec1)
+  let (_, se_r2) = se_t2
+  assert_eq(se_r2.a, 10)
+  assert_eq(se_box2.v, 7)
+
+  // SSA verification (Native --release + Wasm32 --release):
+  let ssa_src =
+    #|struct Packet {
+    #|  a : Int
+    #|  b : Int
+    #|  c : String
+    #|}
+    #|struct MutBox {
+    #|  mut v : Int
+    #|}
+    #|fn wrap_tag[T](x : T, tag : Int) -> (Int, T) { (tag, x) }
+    #|fn bump_se(b : MutBox) -> Int { b.v = b.v + 1; b.v }
+    #|pub fn pos1_direct_sroa(x : Int, y : Int, tag : Int) -> Int {
+    #|  let rec = Packet::{ a: x, b: y, c: "hi" }
+    #|  let wt = (tag, rec)
+    #|  let r2 = wt.1
+    #|  wt.0 + r2.a + r2.b + r2.c.length()
+    #|}
+    #|pub fn pos1b_generic_wrap_sroa(x : Int, y : Int, tag : Int) -> Int {
+    #|  let rec = Packet::{ a: x, b: y, c: "hi" }
+    #|  let wt = wrap_tag(rec, tag)
+    #|  let r2 = wt.1
+    #|  wt.0 + r2.a + r2.b + r2.c.length()
+    #|}
+    #|pub fn pos2_nested_chain(a : Int, k : Int, x : Int, y : Int) -> Int {
+    #|  let rec = Packet::{ a: x, b: y, c: "ok" }
+    #|  let p1 = (a, rec)
+    #|  let p2 = (p1, k)
+    #|  let r = p2.0.1
+    #|  let (x1, r3) = p1
+    #|  x1 + p2.1 + r.a + r3.b + r3.c.length()
+    #|}
+    #|pub fn neg1_mut_elem(x0 : Int) -> Int {
+    #|  let rec = Packet::{ a: x0, b: 2, c: "a" }
+    #|  let mut x = 1
+    #|  let t = (x, rec)
+    #|  x = 2
+    #|  t.0 + t.1.a + x
+    #|}
+    #|pub fn neg2_clo_alias(x : Int) -> Int {
+    #|  let a = Packet::{ a: x, b: 1, c: "z" }
+    #|  let b = a
+    #|  let f = fn() -> Int { b.a }
+    #|  f()
+    #|}
+    #|pub fn neg3_setfield_alias() -> Int {
+    #|  let a = MutBox::{ v: 1 }
+    #|  let b = a
+    #|  b.v = 9
+    #|  a.v
+    #|}
+    #|pub fn neg4_se_in_tuple(b : MutBox, x : Int) -> Int {
+    #|  let rec = Packet::{ a: x, b: 1, c: "k" }
+    #|  let t = (bump_se(b), rec)
+    #|  t.1.a
+    #|}
+  match cli_compile_qbe_for_target("p1c2c_nat", ["p1c2c.pion"], [ssa_src], true, false) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn1 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1_direct_sroa(")
+      let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
+      let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
+      let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_rc_dec"), "pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_rc_dec"), "pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_rc_dec"), "pos2_nested_chain:\n" + fn2)
+      assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "neg4_se_in_tuple must keep side effect:\n" + fn4)
+    }
+  }
+  match cli_compile_qbe_for_target("p1c2c_wasm", ["p1c2c.pion"], [ssa_src], true, true) {
+    Err(e) => assert_true(false, e)
+    Ok(out) => {
+      let fn1 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1_direct_sroa(")
+      let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
+      let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
+      let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$__pion_rtw2_box"), "wasm pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$__pion_rtw2_box"), "wasm pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$__pion_rtw2_box"), "wasm pos2_nested_chain:\n" + fn2)
+      assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "wasm neg4_se_in_tuple must keep side effect:\n" + fn4)
+    }
+  }
+}
