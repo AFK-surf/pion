@@ -36,6 +36,7 @@ extern Target T_arm64;
 extern Target T_arm64_apple;
 extern Target T_arm64_win;
 extern Target T_rv64;
+extern void amd64_share_zero_stores(Fn *);
 
 static Target *tlist[] = {
 	&T_amd64_sysv,
@@ -856,6 +857,8 @@ func(Fn *fn)
 		} else
 			fn->rpo[n]->link = fn->rpo[n+1];
 	layout_cold_blocks(fn);
+	if (strncmp(T.name, "amd64", 5) == 0)
+		amd64_share_zero_stores(fn);
 	if (qbe_check)
 		qbe_check_fn(fn);
 	if (!dbg) {

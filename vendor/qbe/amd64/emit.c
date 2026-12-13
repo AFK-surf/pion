@@ -956,11 +956,13 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
 		if (lbl || b->npred > 1) {
-			for (p=0; p<b->npred; p++)
-				if (b->pred[p]->id >= b->id)
-					break;
-			if (p != b->npred)
-				fprintf(f, ".p2align 4\n");
+			if (b->loop > 1) {
+				for (p=0; p<b->npred; p++)
+					if (b->pred[p]->id >= b->id)
+						break;
+				if (p != b->npred)
+					fprintf(f, b->loop >= 100 ? ".p2align 4\n" : ".p2align 4,,7\n");
+			}
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		}
 		e->grouped_cvt = amd64_grouped_cvt(b);
@@ -1314,4 +1316,384 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 	id0 += fn->nblk;
 	if (e->framed && win_seh)
 		fputs("\t.seh_endproc\n", f);
+}
+
+/* ---- Post-rega intrablock zero-store register sharing ----
+ *
+ * Replaces `storel $0, mem` / `storew $0, mem` (8B / 7B immediate encoding)
+ * with a zero-valued GPR (4B / 3-4B register encoding), using strictly
+ * intrablock proofs (no reliance on potentially stale b->out):
+ *   1. Reuse any GPR already known to hold 64-bit 0 in the current block
+ *      (zero extra instructions).
+ *   2. When >= 2 zero stores appear in a span and arithmetic flags are dead
+ *      before the first one, materialize `copy Kl, TMP(r), $0` (which
+ *      emit_zero_idiom encodes as 2-3B `xorl %r32, %r32`) into a caller-saved
+ *      GPR proven dead within the same block (overwritten without read,
+ *      clobbered by Ocall without being an arg/callee, or dead at Jhlt/Jret0). */
+
+enum {
+	Z_ALL_GPRS = 0xffffu
+};
+
+static inline uint32_t
+z_gpr_bit(int r)
+{
+	if (r >= RAX && r <= R15 && r != RBP && r != RSP)
+		return 1u << (r - RAX);
+	return 0u;
+}
+
+static uint32_t
+z_bits_to_gpr_mask(bits b)
+{
+	uint32_t m = 0;
+	int r;
+
+	for (r = RAX; r <= R15; r++)
+		if (r != RBP && r != RSP && (b & BIT(r)))
+			m |= 1u << (r - RAX);
+	return m;
+}
+
+static int
+z_is_zero_con(const Fn *fn, Ref r)
+{
+	return rtype(r) == RCon
+		&& fn->con[r.val].type == CBits
+		&& fn->con[r.val].bits.i == 0;
+}
+
+static int
+z_is_zero_store(const Fn *fn, const Ins *i)
+{
+	return (i->op == Ostorel || i->op == Ostorew)
+		&& z_is_zero_con(fn, i->arg[0]);
+}
+
+static uint32_t
+z_ref_reads(const Fn *fn, Ref r)
+{
+	uint32_t m = 0;
+
+	if (isreg(r))
+		return z_gpr_bit(r.val);
+	if (rtype(r) == RMem) {
+		const Mem *mem = &fn->mem[r.val];
+		if (isreg(mem->base))
+			m |= z_gpr_bit(mem->base.val);
+		if (isreg(mem->index))
+			m |= z_gpr_bit(mem->index.val);
+	}
+	return m;
+}
+
+static uint32_t
+z_ins_reads(const Fn *fn, const Ins *i)
+{
+	uint32_t m;
+
+	if (i->op == Onop || i->op == Odbgloc)
+		return 0u;
+	m = z_ref_reads(fn, i->arg[0]) | z_ref_reads(fn, i->arg[1]);
+	if (rtype(i->to) == RMem)
+		m |= z_ref_reads(fn, i->to);
+	switch (i->op) {
+	case Ocopy:
+	case Oaddr:
+	case Osalloc:
+	case Oswap:
+	case Oadd: case Osub: case Oneg: case Omul: case Osqrt:
+	case Oand: case Oor: case Oxor:
+	case Oxcmp: case Oxtest:
+	case Oxbsf: case Oxbsr:
+	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
+	case Oloaduh: case Oloadsw: case Oloaduw:
+	case Ostoreb: case Ostoreh: case Ostorew: case Ostorel:
+	case Ostores: case Ostored:
+	case Oextsb: case Oextub: case Oextsh: case Oextuh:
+	case Oextsw: case Oextuw: case Oexts: case Otruncd:
+	case Ostosi: case Odtosi: case Oswtof: case Osltof: case Ocast:
+		return m;
+	case Oshl: case Oshr: case Osar: case Oror:
+		if (rtype(i->arg[1]) != RCon)
+			m |= z_gpr_bit(RCX);
+		return m;
+	case Ocall:
+		m |= rtype(i->arg[1]) == RCall
+			? z_bits_to_gpr_mask(T.argregs(i->arg[1], 0))
+			: Z_ALL_GPRS;
+		return m;
+	case Osign:
+		return m | z_gpr_bit(RAX);
+	case Oxmul: case Oximul:
+		return m | z_gpr_bit(RAX);
+	case Oxdiv: case Oxidiv:
+	case Odiv: case Oudiv: case Orem: case Ourem:
+		if (!KBASE(i->cls))
+			m |= z_gpr_bit(RAX) | z_gpr_bit(RDX);
+		return m;
+	case Oblit0: case Oblit1:
+		return m | z_gpr_bit(RDI) | z_gpr_bit(RSI) | z_gpr_bit(RCX);
+	default:
+		if (INRANGE(i->op, Oflag, Oflag1))
+			return m;
+		if (INRANGE(i->op, Oxsel, Oxsel1))
+			return m | z_ref_reads(fn, i->to);
+		return Z_ALL_GPRS;
+	}
+}
+
+static uint32_t
+z_ins_may_write(const Ins *i, uint32_t caller_mask)
+{
+	uint32_t m = 0;
+
+	if (i->op == Onop || i->op == Odbgloc)
+		return 0u;
+	if (i->op == Ocopy && (req(i->to, R) || req(i->arg[0], R) || req(i->to, i->arg[0])))
+		return 0u;
+	if (i->op == Ocall)
+		return caller_mask;
+	if (i->op == Oswap) {
+		if (isreg(i->arg[0]))
+			m |= z_gpr_bit(i->arg[0].val);
+		if (isreg(i->arg[1]))
+			m |= z_gpr_bit(i->arg[1].val);
+		return m;
+	}
+	if (isreg(i->to))
+		m |= z_gpr_bit(i->to.val);
+	switch (i->op) {
+	case Ocopy:
+	case Oaddr:
+	case Osalloc:
+	case Oadd: case Osub: case Oneg: case Omul: case Osqrt:
+	case Oand: case Oor: case Oxor:
+	case Oshl: case Oshr: case Osar: case Oror:
+	case Oxcmp: case Oxtest:
+	case Oxbsf: case Oxbsr:
+	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
+	case Oloaduh: case Oloadsw: case Oloaduw:
+	case Ostoreb: case Ostoreh: case Ostorew: case Ostorel:
+	case Ostores: case Ostored:
+	case Oextsb: case Oextub: case Oextsh: case Oextuh:
+	case Oextsw: case Oextuw: case Oexts: case Otruncd:
+	case Ostosi: case Odtosi: case Oswtof: case Osltof: case Ocast:
+		return m;
+	case Osign:
+		return m | z_gpr_bit(RDX);
+	case Oxdiv: case Oxidiv: case Oxmul: case Oximul:
+	case Odiv: case Oudiv: case Orem: case Ourem:
+		if (!KBASE(i->cls))
+			m |= z_gpr_bit(RAX) | z_gpr_bit(RDX);
+		return m;
+	case Oblit0: case Oblit1:
+		return m | z_gpr_bit(RDI) | z_gpr_bit(RSI) | z_gpr_bit(RCX);
+	default:
+		if (INRANGE(i->op, Oflag, Oflag1) || INRANGE(i->op, Oxsel, Oxsel1))
+			return m;
+		return Z_ALL_GPRS;
+	}
+}
+
+static uint32_t
+z_ins_must_write(const Ins *i)
+{
+	if (!isreg(i->to) || req(i->to, R) || KBASE(i->cls))
+		return 0u;
+	switch (i->op) {
+	case Ocopy:
+		if (req(i->arg[0], R) || req(i->to, i->arg[0]))
+			return 0u;
+		return z_gpr_bit(i->to.val);
+	case Oload: case Oloadsb: case Oloadub: case Oloadsh:
+	case Oloaduh: case Oloadsw: case Oloaduw:
+	case Oaddr:
+	case Oextsb: case Oextub: case Oextsh: case Oextuh:
+	case Oextsw: case Oextuw: case Ostosi: case Odtosi: case Ocast:
+	case Oadd: case Osub: case Oneg: case Omul:
+	case Oand: case Oor: case Oxor:
+	case Oshl: case Oshr: case Osar: case Oror:
+		return z_gpr_bit(i->to.val);
+	default:
+		return 0u;
+	}
+}
+
+static int
+z_pick_from_mask(uint32_t mask)
+{
+	static const int pref[] = {
+		RAX, RCX, RDX, RSI, RDI, RBX,
+		R8, R9, R10, R11, R12, R13, R14, R15
+	};
+	size_t k;
+
+	for (k = 0; k < sizeof pref / sizeof pref[0]; k++)
+		if (mask & z_gpr_bit(pref[k]))
+			return pref[k];
+	return -1;
+}
+
+typedef struct {
+	uint pos;
+	int reg;
+} ZInsert;
+
+void
+amd64_share_zero_stores(Fn *fn)
+{
+	static const int pool_sysv[] = {
+		RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11
+	};
+	static const int pool_win[] = {
+		RAX, RCX, RDX, R8, R9, R10, R11
+	};
+	const int *pool;
+	size_t npool, k;
+	uint32_t caller_mask = 0;
+	Blk *b;
+
+	if (T.windows) {
+		pool = pool_win;
+		npool = sizeof pool_win / sizeof pool_win[0];
+	} else {
+		pool = pool_sysv;
+		npool = sizeof pool_sysv / sizeof pool_sysv[0];
+	}
+	for (k = 0; k < npool; k++)
+		caller_mask |= z_gpr_bit(pool[k]);
+
+	for (b = fn->start; b; b = b->link) {
+		uint n, has_zero = 0;
+		for (n = 0; n < b->nins; n++) {
+			if (z_is_zero_store(fn, &b->ins[n])) {
+				has_zero = 1;
+				break;
+			}
+		}
+		if (!has_zero)
+			continue;
+
+		uint8_t sbuf[256];
+		uint8_t *dead = b->nins < sizeof sbuf ? sbuf : emalloc(b->nins + 1);
+		dead[b->nins] = (uint8_t)(b->jmp.type == Jret0 || b->jmp.type == Jhlt
+			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl);
+		for (n = b->nins; n > 0; n--)
+			dead[n-1] = (uint8_t)flags_dead_before(&b->ins[n-1], dead[n]);
+
+		ZInsert sins[32];
+		ZInsert *ins_list = sins;
+		uint nins_cap = (uint)(sizeof sins / sizeof sins[0]);
+		uint nins_cnt = 0;
+		uint32_t zmask = 0;
+
+		for (n = 0; n < b->nins; n++) {
+			Ins *i = &b->ins[n];
+			if (z_is_zero_store(fn, i)) {
+				if (zmask != 0) {
+					int r = z_pick_from_mask(zmask);
+					if (r >= 0)
+						i->arg[0] = TMP(r);
+				} else if (dead[n]) {
+					int best_r = -1;
+					uint best_cnt = 1;
+					for (k = 0; k < npool; k++) {
+						int r = pool[k];
+						uint32_t rbit = z_gpr_bit(r);
+						uint j, cnt = 0;
+						int proven_dead = 0;
+
+						if (!rbit || (T.rglob & BIT(r)))
+							continue;
+						for (j = n; j < b->nins; j++) {
+							Ins *ij = &b->ins[j];
+							uint32_t rd = z_ins_reads(fn, ij);
+							if (rd & rbit)
+								break;
+							if (z_is_zero_store(fn, ij))
+								cnt++;
+							uint32_t wr = z_ins_may_write(ij, caller_mask);
+							if (wr & rbit) {
+								if (cnt >= 2 && (ij->op == Ocall || (z_ins_must_write(ij) & rbit)))
+									proven_dead = 1;
+								break;
+							}
+						}
+						if (j == b->nins && cnt >= 2) {
+							if (b->jmp.type == Jhlt) {
+								proven_dead = 1;
+							} else if (b->jmp.type == Jret0
+							|| (b->jmp.type == Jjmp && b->s1 && b->s1->nins == 0
+							    && b->s1->jmp.type == Jret0)) {
+								bits retm;
+								if (rtype(b->jmp.arg) == RCall)
+									retm = T.retregs(b->jmp.arg, 0);
+								else if (b->jmp.type == Jret0 && req(b->jmp.arg, R))
+									retm = 0;
+								else
+									retm = T.windows ? BIT(RAX) : (BIT(RAX) | BIT(RDX));
+								if (!(retm & BIT(r)))
+									proven_dead = 1;
+							}
+						}
+						if (proven_dead && cnt > best_cnt) {
+							best_cnt = cnt;
+							best_r = r;
+						}
+					}
+					if (best_r >= 0) {
+						if (nins_cnt == nins_cap) {
+							uint ncap = nins_cap * 2;
+							ZInsert *nl = emalloc(ncap * sizeof *nl);
+							memcpy(nl, ins_list, nins_cnt * sizeof *nl);
+							if (ins_list != sins)
+								free(ins_list);
+							ins_list = nl;
+							nins_cap = ncap;
+						}
+						ins_list[nins_cnt].pos = n;
+						ins_list[nins_cnt].reg = best_r;
+						nins_cnt++;
+						i->arg[0] = TMP(best_r);
+						zmask |= z_gpr_bit(best_r);
+					}
+				}
+			}
+
+			/* Update zmask after instruction i. */
+			zmask &= ~z_ins_may_write(i, caller_mask);
+			if (i->op == Ocopy && !KBASE(i->cls) && isreg(i->to) && !req(i->to, R)) {
+				if (z_is_zero_con(fn, i->arg[0]))
+					zmask |= z_gpr_bit(i->to.val);
+				else if (isreg(i->arg[0]) && (zmask & z_gpr_bit(i->arg[0].val)))
+					zmask |= z_gpr_bit(i->to.val);
+			}
+		}
+
+		if (nins_cnt > 0) {
+			Ref zero_ref = getcon(0, fn);
+			Ins *nseq = alloc((b->nins + nins_cnt) * sizeof *nseq);
+			uint dst = 0, ik = 0;
+			for (n = 0; n < b->nins; n++) {
+				while (ik < nins_cnt && ins_list[ik].pos == n) {
+					nseq[dst].op = Ocopy;
+					nseq[dst].cls = Kl;
+					nseq[dst].to = TMP(ins_list[ik].reg);
+					nseq[dst].arg[0] = zero_ref;
+					nseq[dst].arg[1] = R;
+					dst++;
+					ik++;
+				}
+				nseq[dst++] = b->ins[n];
+			}
+			b->ins = nseq;
+			b->nins += nins_cnt;
+		}
+
+		if (ins_list != sins)
+			free(ins_list);
+		if (dead != sbuf)
+			free(dead);
+	}
 }
