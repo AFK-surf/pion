@@ -60,10 +60,10 @@ if [ "${1:-}" = "--group" ]; then
           exit 1
         fi
         if [ "$TPKG" = "std/regex" ]; then
-          # std/regex: 9 tests, two of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers).
+          # std/regex: 13 tests, three of them linear-time ReDoS guards ((a?){n}a{n}, nested quantifiers, literal prefixes).
           REGEX_PASSED=$(printf '%s' "$TEST_OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("%d/%d" % (d["passed"], len(d["tests"])))')
-          if [ "$REGEX_PASSED" != "9/9" ] || ! printf '%s' "$TEST_OUT" | grep -q '"name":"ReDoS: (a?){n}a{n} is linear","ok":true'; then
-            echo "FAIL: std/regex expected 9/9 incl. ReDoS guards, got $REGEX_PASSED" >&2
+          if [ "$REGEX_PASSED" != "13/13" ] || ! printf '%s' "$TEST_OUT" | grep -q '"name":"ReDoS: (a?){n}a{n} is linear","ok":true'; then
+            echo "FAIL: std/regex expected 13/13 incl. ReDoS guards, got $REGEX_PASSED" >&2
             exit 1
           fi
           echo "std/regex: $REGEX_PASSED passed (ReDoS guards included)"
@@ -84,7 +84,7 @@ if [ "${1:-}" = "--group" ]; then
       for DPKG in $STD_DOC; do
         "$PIONC2" doc --json "$ROOT_DIR/$DPKG" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)" % (sys.argv[1], len(d["packages"]), sum(len(p["items"]) for p in d["packages"])))' "$DPKG"
       done
-      echo "[SUMMARY] std_tests (std/*, text_stats, regex 9/9 ReDoS, init, doc): OK"
+      echo "[SUMMARY] std_tests (std/*, text_stats, regex 13/13 ReDoS, init, doc): OK"
       ;;
     strict_stub)
       STRICT_OUT="$(PION_STRICT_STUB=1 "$PIONC2" check --json "$ROOT_DIR/examples/pion_station" "$ROOT_DIR/examples/http_kv_service" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/http_loopback")"
@@ -594,7 +594,7 @@ sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC2"  # shard 2
 # P26-A: native link ([link]/[link.macos]/[link.linux], c_sources .c/.cc, objects .a, search_paths, rpaths, frameworks, pionc test).
 sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/p159_sroa_rc_sret_result/run_e2e.sh" "$PIONC2"  # shard 1
-# Folded [4/6] std/* + text_stats + regex 9/9 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.
+# Folded [4/6] std/* + text_stats + regex 13/13 ReDoS + init + doc, strict .pionstub, dogfood release apps, [5/6] standalone e2e, and [6/6] TLS/flagship.
 sh "$ROOT_DIR/scripts/verify-all.sh" --group std_tests  # shard 1
 sh "$ROOT_DIR/scripts/verify-all.sh" --group flagship_https_station  # shard 0
 sh "$ROOT_DIR/scripts/verify-all.sh" --group dogfood_apps  # shard 0
@@ -649,6 +649,7 @@ sh "$ROOT_DIR/tests/e2e/p131_cond_branch_rc_guard/run_e2e.sh" "$PIONC2"  # shard
 sh "$ROOT_DIR/tests/e2e/p101_map_init_arg_order/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p74f_xpkg_pod_borrow_soundness/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/simd_f32v/run_e2e.sh" "$PIONC2"  # shard 2
+sh "$ROOT_DIR/tests/e2e/simd_bytes/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/scope_inline_return/run_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p1d2_sret_tuple_res/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC2"  # shard 0

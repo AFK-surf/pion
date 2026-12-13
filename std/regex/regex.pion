@@ -13,6 +13,18 @@
 ///|   greedy `* + ? {n} {n,} {n,m}` and lazy `*? +? ?? {n,m}?` quantifiers (counts
 ///|   up to 1000), anchors `^` (start of text) and `$` (end of text).
 ///| Matches are leftmost-first (Perl/RE2 order). Groups do not capture.
+///|
+///| Literal prefilter: `compile` records the literal bytes every match starts
+///| with (`fn` for `fn[ ]+x`, the whole pattern for `to_string()`). A pattern
+///| that is only a literal is searched with `simd_find_str` / `simd_find_bytes`
+///| alone; `is_match` of a pattern whose rest can match empty after that
+///| literal (`fn[ ]+` = `fn ` then `[ ]*`) is one literal search; otherwise the
+///| VM jumps to the next occurrence of the literal whenever it has no live
+///| thread. Each text byte is still scanned at most once by the search plus
+///| once by the VM, so matching stays linear. `Matcher` keeps the VM arrays of
+///| one `Regex` for reuse across calls (one per thread; `Regex` stays
+///| immutable and `Send`), and the `*_bytes` entry points match a range of a
+///| `Bytes` without building a `String`.
 
 pub struct Regex {
   pub pattern : String
@@ -21,6 +33,13 @@ pub struct Regex {
   ys : Array[Int]
   bits : Array[Int]
   anchored : Bool
+  // Literal every match starts with ("" = none): as text and as bytes.
+  lit_s : String
+  lit_b : ImmBytes
+  // The whole pattern is `lit_s` (non-empty).
+  exact : Bool
+  // After `lit_s` the pattern can match the empty string.
+  rest_empty : Bool
 }
 
 pub val struct Match {
@@ -653,6 +672,140 @@ fn emit(g : Prog, n : Node) -> Result[Unit, String] {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Literal prefilter analysis.
+
+/// Longest literal prefix kept (bytes).
+let MAX_LITERAL : Int = 256
+
+/// The one byte class `k` contains, or -1.
+fn class_single_byte(bits : Array[Int], k : Int) -> Int {
+  let mut found = -1
+  let mut c = 0
+  while c < 256 {
+    if bits[k * 256 + c] != 0 {
+      if found >= 0 {
+        return -1
+      }
+      found = c
+    }
+    c = c + 1
+  }
+  found
+}
+
+/// True when `n` can match the empty string unconditionally (assertions count
+/// as not empty, which only makes the prefilter more conservative).
+fn nullable(n : Node) -> Bool {
+  match n {
+    NEmpty => true
+    NByte(_) => false
+    NClass(_) => false
+    NBol => false
+    NEol => false
+    NCat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        if !nullable(items[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    NAlt(branches) => {
+      let mut i = 0
+      while i < branches.length() {
+        if nullable(branches[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    NRep(body, lo, _, _) => lo == 0 || nullable(body)
+  }
+}
+
+/// Appends to `out` the literal bytes every match of `n` starts with. Returns
+/// 2 when `n` is exactly that literal, 1 when the rest of `n` after it can
+/// match empty, 0 otherwise.
+fn literal_prefix(n : Node, bits : Array[Int], out : Array[Int]) -> Int {
+  match n {
+    NEmpty => 2
+    NByte(b) => {
+      if out.length() >= MAX_LITERAL {
+        return 0
+      }
+      out.push(b)
+      2
+    }
+    NClass(k) => {
+      let b = class_single_byte(bits, k)
+      if b < 0 {
+        return 0
+      }
+      if out.length() >= MAX_LITERAL {
+        return 0
+      }
+      out.push(b)
+      2
+    }
+    NCat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        let r = literal_prefix(items[i], bits, out)
+        if r != 2 {
+          if r == 0 {
+            return 0
+          }
+          let mut j = i + 1
+          while j < items.length() {
+            if !nullable(items[j]) {
+              return 0
+            }
+            j = j + 1
+          }
+          return 1
+        }
+        i = i + 1
+      }
+      2
+    }
+    NRep(body, lo, hi, _) => {
+      if lo == 0 {
+        return if nullable(n) { 1 } else { 0 }
+      }
+      let mark = out.length()
+      let r = literal_prefix(body, bits, out)
+      if r != 2 {
+        if r == 1 && (lo == 1 || nullable(body)) {
+          return 1
+        }
+        return 0
+      }
+      // A literal body: `lo` copies are required, the rest is optional.
+      let once = out.length() - mark
+      let mut k = 1
+      while k < lo {
+        if out.length() + once > MAX_LITERAL {
+          return 0
+        }
+        let mut t = 0
+        while t < once {
+          out.push(out[mark + t])
+          t = t + 1
+        }
+        k = k + 1
+      }
+      if hi == lo { 2 } else { 1 }
+    }
+    NAlt(_) => if nullable(n) { 1 } else { 0 }
+    NBol => 0
+    NEol => 0
+  }
+}
+
 fn starts_anchored(n : Node) -> Bool {
   match n {
     NBol => true
@@ -683,13 +836,28 @@ pub fn compile(pattern : String) -> Result[Regex, String] {
   if g.ops.length() > MAX_PROGRAM {
     return Err("regex program too large (over " + MAX_PROGRAM.to_string() + " instructions)")
   }
+  let anchored = starts_anchored(node)
+  let lit : Array[Int] = []
+  let kind = if anchored { 0 } else { literal_prefix(node, p.bits, lit) }
+  let lb = Bytes::new(lit.length())
+  let mut i = 0
+  while i < lit.length() {
+    lb[i] = lit[i].to_byte()
+    i = i + 1
+  }
+  let has_lit = lit.length() > 0
   Ok(Regex::{
     pattern: pattern,
     ops: g.ops,
     xs: g.xs,
     ys: g.ys,
     bits: p.bits,
-    anchored: starts_anchored(node),
+    anchored: anchored,
+    // A byte copy both ways (`Bytes::to_string` does not decode).
+    lit_s: lb.to_string(),
+    lit_b: lb.to_imm(),
+    exact: has_lit && kind == 2,
+    rest_empty: has_lit && kind >= 1,
   })
 }
 
@@ -727,6 +895,22 @@ fn new_vm(re : Regex) -> Vm {
   Vm::{ mark: mark, stack: stack, cpc: [], cst: [], npc: [], nst: [], gen: 0 }
 }
 
+/// Makes room for one scan of `span` bytes: a scan advances `vm.gen` by at
+/// most `span + 2`, so when that could pass the `Int` maximum (a `Matcher`
+/// reused over ~2 GiB of text) every mark is cleared and `gen` restarts at 0.
+/// `span >= 0` and `vm.gen >= 0`, so the comparison itself cannot overflow.
+fn vm_prepare(vm : Vm, span : Int) -> Unit {
+  if vm.gen > 2147483644 - span {
+    let mark = vm.mark
+    let mut i = 0
+    while i < mark.length() {
+      mark[i] = -1
+      i = i + 1
+    }
+    vm.gen = 0
+  }
+}
+
 /// Follows the epsilon closure of `pc0` at `pos`, appending the consuming and
 /// MATCH states to (`lpc`, `lst`) in priority order; `gen` marks visited states.
 fn add_thread(
@@ -738,6 +922,7 @@ fn add_thread(
   pc0 : Int,
   st : Int,
   pos : Int,
+  lo : Int,
   n : Int,
   gen : Int,
   lpc : Array[Int],
@@ -761,7 +946,7 @@ fn add_thread(
       stack[sp + 1] = xs[pc]
       sp = sp + 2
     } else if op == OP_ASSERT {
-      let ok = if xs[pc] == 0 { pos == 0 } else { pos == n }
+      let ok = if xs[pc] == 0 { pos == lo } else { pos == n }
       if ok {
         stack[sp] = pc + 1
         sp = sp + 1
@@ -790,13 +975,24 @@ fn pike_with_vm(re : Regex, vm : Vm, text : String, from : Int, any_match : Bool
   let mut nst = vm.nst
   cpc.clear()
   cst.clear()
+  vm_prepare(vm, n - from)
   let mut gen = vm.gen + 1
   let mut best_s = -1
   let mut best_e = -1
   let mut pos = from
+  let lit = re.lit_s
+  let skip = lit.length() > 0
   while true {
     if best_s < 0 && (!anchored || pos == 0) {
-      add_thread(ops, xs, ys, mark, stack, 0, pos, pos, n, gen, cpc, cst)
+      if skip && cpc.length() == 0 {
+        // No live thread: the next match can only start at the next literal.
+        let q = simd_find_str(text, pos, n, lit)
+        if q < 0 {
+          break
+        }
+        pos = q
+      }
+      add_thread(ops, xs, ys, mark, stack, 0, pos, pos, 0, n, gen, cpc, cst)
     }
     let clen = cpc.length()
     if clen == 0 {
@@ -820,10 +1016,10 @@ fn pike_with_vm(re : Regex, vm : Vm, text : String, from : Int, any_match : Bool
         break
       } else if op == OP_BYTE {
         if c == xs[pc] {
-          add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, n, ngen, npc, nst)
+          add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, 0, n, ngen, npc, nst)
         }
       } else if c >= 0 && bits[xs[pc] * 256 + c] != 0 {
-        add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, n, ngen, npc, nst)
+        add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, 0, n, ngen, npc, nst)
       }
       i = i + 1
     }
@@ -859,21 +1055,48 @@ fn char_len_at(text : String, i : Int) -> Int {
 
 /// True when `re` matches anywhere in `text`.
 pub fn is_match(re : Regex, text : String) -> Bool {
+  if re.rest_empty {
+    return simd_find_str(text, 0, text.length(), re.lit_s) >= 0
+  }
   let (s, _) = pike(re, text, 0, true)
   s >= 0
 }
 
-/// Leftmost-first match starting at byte offset `from` or later.
-pub fn find_at(re : Regex, text : String, from : Int) -> Option[Match] {
+/// `find_at` of a pattern that is only its literal (`re.exact`).
+fn find_exact(re : Regex, text : String, from : Int) -> Option[Match] {
+  let s = simd_find_str(text, from, text.length(), re.lit_s)
+  if s < 0 {
+    return None
+  }
+  let e = s + re.lit_s.length()
+  Some(Match::{ start: s, end: e, text: text.slice(s, e) })
+}
+
+/// `find_at` with the VM arrays of `vm`.
+fn find_at_vm(re : Regex, vm : Vm, text : String, from : Int) -> Option[Match] {
   if from < 0 || from > text.length() {
     return None
   }
-  let (s, e) = pike(re, text, from, false)
+  if re.exact {
+    return find_exact(re, text, from)
+  }
+  let (s, e) = pike_with_vm(re, vm, text, from, false)
   if s < 0 {
     None
   } else {
     Some(Match::{ start: s, end: e, text: text.slice(s, e) })
   }
+}
+
+/// Leftmost-first match starting at byte offset `from` or later.
+pub fn find_at(re : Regex, text : String, from : Int) -> Option[Match] {
+  if re.exact {
+    if from < 0 || from > text.length() {
+      return None
+    }
+    return find_exact(re, text, from)
+  }
+  find_at_vm(re, new_vm(re), text, from)
 }
 
 /// Leftmost-first match in `text`.
@@ -930,6 +1153,179 @@ pub fn replace_all(re : Regex, text : String, repl : String) -> String {
   }
   sb.write_string(text.slice(last, text.length()))
   sb.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Bytes ranges and reusable matchers.
+
+/// `pike_with_vm` over `b[lo .. n)` (`^` / `$` at `lo` / `n`), from `from`.
+fn pike_bytes(re : Regex, vm : Vm, b : Bytes, lo : Int, n : Int, from : Int, any_match : Bool) -> (Int, Int) {
+  let ops = re.ops
+  let xs = re.xs
+  let ys = re.ys
+  let bits = re.bits
+  let mark = vm.mark
+  let stack = vm.stack
+  let anchored = re.anchored
+  let mut cpc = vm.cpc
+  let mut cst = vm.cst
+  let mut npc = vm.npc
+  let mut nst = vm.nst
+  cpc.clear()
+  cst.clear()
+  vm_prepare(vm, n - from)
+  let mut gen = vm.gen + 1
+  let mut best_s = -1
+  let mut best_e = -1
+  let mut pos = from
+  let lit = re.lit_b
+  let skip = lit.length() > 0
+  while true {
+    if best_s < 0 && (!anchored || pos == lo) {
+      if skip && cpc.length() == 0 {
+        let q = simd_find_bytes(b, pos, n, lit)
+        if q < 0 {
+          break
+        }
+        pos = q
+      }
+      add_thread(ops, xs, ys, mark, stack, 0, pos, pos, lo, n, gen, cpc, cst)
+    }
+    let clen = cpc.length()
+    if clen == 0 {
+      break
+    }
+    let c = if pos < n { b[pos].to_int() } else { -1 }
+    let ngen = gen + 1
+    npc.clear()
+    nst.clear()
+    let mut i = 0
+    while i < clen {
+      let pc = cpc[i]
+      let op = ops[pc]
+      if op == OP_MATCH {
+        best_s = cst[i]
+        best_e = pos
+        if any_match {
+          vm.gen = ngen
+          return (best_s, best_e)
+        }
+        break
+      } else if op == OP_BYTE {
+        if c == xs[pc] {
+          add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, lo, n, ngen, npc, nst)
+        }
+      } else if c >= 0 && bits[xs[pc] * 256 + c] != 0 {
+        add_thread(ops, xs, ys, mark, stack, pc + 1, cst[i], pos + 1, lo, n, ngen, npc, nst)
+      }
+      i = i + 1
+    }
+    if pos >= n {
+      gen = ngen
+      break
+    }
+    let tpc = cpc
+    let tst = cst
+    cpc = npc
+    cst = nst
+    npc = tpc
+    nst = tst
+    gen = ngen
+    pos = pos + 1
+  }
+  vm.gen = gen
+  (best_s, best_e)
+}
+
+fn check_range(b : Bytes, start : Int, end : Int) -> Unit {
+  if start < 0 || end < start || end > b.length() {
+    panic(
+      "regex: byte range " + start.to_string() + ".." + end.to_string() + " outside " + b.length().to_string() +
+      " bytes",
+    )
+  }
+}
+
+fn is_match_bytes_vm(re : Regex, vm : Vm, b : Bytes, start : Int, end : Int) -> Bool {
+  check_range(b, start, end)
+  if re.rest_empty {
+    return simd_find_bytes(b, start, end, re.lit_b) >= 0
+  }
+  let (s, _) = pike_bytes(re, vm, b, start, end, start, true)
+  s >= 0
+}
+
+fn find_bytes_span_vm(re : Regex, vm : Vm, b : Bytes, start : Int, end : Int) -> Option[(Int, Int)] {
+  check_range(b, start, end)
+  if re.exact {
+    let s = simd_find_bytes(b, start, end, re.lit_b)
+    return if s < 0 { None } else { Some((s, s + re.lit_b.length())) }
+  }
+  let (s, e) = pike_bytes(re, vm, b, start, end, start, false)
+  if s < 0 {
+    None
+  } else {
+    Some((s, e))
+  }
+}
+
+/// True when `re` matches anywhere in `b[start .. end)` (`^` and `$` mean
+/// `start` and `end`). The bytes are not decoded: `.` and the classes see the
+/// same bytes as in a `String`. Panics unless `0 <= start <= end <= b.length()`.
+pub fn is_match_bytes(re : Regex, b : Bytes, start : Int, end : Int) -> Bool {
+  if re.rest_empty {
+    check_range(b, start, end)
+    return simd_find_bytes(b, start, end, re.lit_b) >= 0
+  }
+  is_match_bytes_vm(re, new_vm(re), b, start, end)
+}
+
+/// Leftmost-first match in `b[start .. end)` as absolute `(start, end)`
+/// offsets of `b`, or `None` (same rules as `is_match_bytes`).
+pub fn find_bytes_span(re : Regex, b : Bytes, start : Int, end : Int) -> Option[(Int, Int)] {
+  if re.exact {
+    check_range(b, start, end)
+    let s = simd_find_bytes(b, start, end, re.lit_b)
+    return if s < 0 { None } else { Some((s, s + re.lit_b.length())) }
+  }
+  find_bytes_span_vm(re, new_vm(re), b, start, end)
+}
+
+/// A `Regex` with its own VM state, reused by every call: no allocation per
+/// call beyond a returned `Match`. One `Matcher` per thread (it is not
+/// `Send`); share the `Regex` itself.
+pub struct Matcher {
+  re : Regex
+  vm : Vm
+}
+
+/// A matcher for `re`.
+pub fn new_matcher(re : Regex) -> Matcher {
+  Matcher::{ re: re, vm: new_vm(re) }
+}
+
+/// `is_match(re, text)` reusing this matcher's state.
+pub fn Matcher::is_match(self : Matcher, text : String) -> Bool {
+  if self.re.rest_empty {
+    return simd_find_str(text, 0, text.length(), self.re.lit_s) >= 0
+  }
+  let (s, _) = pike_with_vm(self.re, self.vm, text, 0, true)
+  s >= 0
+}
+
+/// `find_at(re, text, from)` reusing this matcher's state.
+pub fn Matcher::find_at(self : Matcher, text : String, from : Int) -> Option[Match] {
+  find_at_vm(self.re, self.vm, text, from)
+}
+
+/// `is_match_bytes(re, b, start, end)` reusing this matcher's state.
+pub fn Matcher::is_match_bytes(self : Matcher, b : Bytes, start : Int, end : Int) -> Bool {
+  is_match_bytes_vm(self.re, self.vm, b, start, end)
+}
+
+/// `find_bytes_span(re, b, start, end)` reusing this matcher's state.
+pub fn Matcher::find_bytes_span(self : Matcher, b : Bytes, start : Int, end : Int) -> Option[(Int, Int)] {
+  find_bytes_span_vm(self.re, self.vm, b, start, end)
 }
 
 /// Escapes every regex metacharacter of `s`, so `compile(escape(s))` matches `s` literally.

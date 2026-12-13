@@ -672,12 +672,20 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
   # Separate archive members (one per optional kernel family) so a binary
   # links only the members whose symbols it references (+0 B otherwise).
-  for _simd_member in pion_simd_strip pion_simd_f32; do
+  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes; do
     [ -f "$RT_DIR/$_simd_member.c" ] || continue
     _simd_member_obj="$WORK_DIR/$_simd_member.o"
+    # pion_simd_bytes holds six entry points that callers use one or two at a
+    # time (std/regex: the two substring searches): per-function sections let
+    # an ELF link drop the rest (Mach-O dead-strips per symbol already; COFF
+    # keeps one unit, see above).
+    _simd_member_flags=""
+    if [ "$_simd_member" = "pion_simd_bytes" ] && [ "$STRIP_MODE" = "elf" ] && [ "$_simd_is_win" -eq 0 ]; then
+      _simd_member_flags="-ffunction-sections -fdata-sections"
+    fi
     set -f
     # shellcheck disable=SC2086
-    "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/$_simd_member.c" -o "$_simd_member_obj"
+    "$CC" $SIMD_FLAGS $_simd_member_flags $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/$_simd_member.c" -o "$_simd_member_obj"
     set +f
     if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
       strip -x "$_simd_member_obj"

@@ -381,7 +381,7 @@ compiler/
     `BytesView` provides `length`, `is_empty`, `bv[i]`, `read_i8`, `read_u8`, `read_i16_le`/`read_i16_be`, `read_u16_le`/`read_u16_be`, `read_i32_le`/`read_i32_be`, `read_u32_le`/`read_u32_be`, `read_i64_le`/`read_i64_be`, `read_u64_le`/`read_u64_be`, `read_f32_le`/`read_f32_be`, `read_f64_le`/`read_f64_be`, `blit_to(dst, src_off, dst_off, len)`, `subview`, `to_bytes`, `to_string` (all binary reads are overflow-safe bounds-checked;
     `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`, and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`, `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise), `b.take_imm()` (O(1) buffer steal + deterministic receiver reset to `len = 0` when uniquely owned and not heavily over-allocated;
     traps with read-only mmap error on `fs_mmap_ro` `Bytes` — use `to_imm()` for O(1) zero-copy mmap), or `sb.take_imm_bytes()` (O(1) buffer steal from `StringBuilder` via `pion_strbuf_take_bytes`);
-    provides read-only `b[i]`, `length`, `is_empty`, `copy` (O(1) RC retain), `slice`, `concat`, `read_*`, `blit_to`, `as_view`, `view`, `to_bytes` (independent mutable copy), `to_string`, and is accepted directly by read-only consumers `fs_write_bytes`, `fs_write_atomic_bytes`, `StringBuilder::write_bytes`, `bytes_copy_to_ptr`, `simd_dot_i8_bytes`, and `simd_matvec_i8_bytes_f32`;
+    provides read-only `b[i]`, `length`, `is_empty`, `copy` (O(1) RC retain), `slice`, `concat`, `read_*`, `blit_to`, `as_view`, `view`, `to_bytes` (independent mutable copy), `to_string`, and is accepted directly by read-only consumers `fs_write_bytes`, `fs_write_atomic_bytes`, `StringBuilder::write_bytes`, `bytes_copy_to_ptr`, `simd_dot_i8_bytes`, `simd_matvec_i8_bytes_f32`, `simd_find_byte_bytes`, `simd_find_any2_bytes`, and `simd_find_bytes`;
     all in-place mutation (`b[i] = v`, `b[i] += v`, `set`, `copy_from_string`, writable `bytes_data_ptr`) is rejected at compile time.
     `ImmBytesView` mirrors `BytesView` plus `to_imm_bytes() -> ImmBytes` and deep-freezes its `ImmBytes` owner across threads.
   - Library-mode OS primitives (no `World` required;
@@ -1561,6 +1561,18 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   `n < 0` calls `pion_panic_oob(n, 0)` before any access (Wasm32 also for `n > 2^30 - 1`, which no 32-bit memory can hold). Results equal the forward element-by-element loop `i = 0 .. n - 1` under any aliasing: inputs may overlap each other (e.g. `l == r`) and `dst` may equal any input (`dst == base` computes from the old lane values);
   when `dst` partially overlaps an input (`dst != p` and `|dst - p| < 4n`) every backend runs the forward scalar loop instead of the vector path.
   Raw `Ptr` arguments are not bounds-checked (`array_data_ptr` / `fixed_array_data_ptr` caller responsibilities apply). Rejected in `#verify` (`E_VERIFY_UNSUPPORTED`).
+**Byte / Substring Search Primitives (same on-demand zero-`libpionrt.a`-bloat lowering: separate `pion_simd_bytes.o` member (`runtime/pion_simd_bytes.c`) inside `libpionrt_simd.a` — `+0 B` in `libpionrt.a` and `+0 B` in binaries that do not call them — with x86_64 SSE2 16-byte + runtime-detected AVX2 32-byte, ARM64 NEON 16-byte and C11 scalar kernels, plus file-local scalar QBE SSA fallbacks (`memchr` / `memcmp`) on Native; on Wasm32 the same SSA is injected once per module as a Wave P2 runtime template whose inner loops are fixed-width `+simd128` (`i8x16.eq` + `i8x16.bitmask`, no `relaxed-simd`) internal functions with 0 host imports, emitted only when the module calls a primitive):**
+- `simd_find_byte_bytes(b : Bytes, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_bytes`) and `simd_find_byte_str(s : String, start : Int, end : Int, byte : Int) -> Int` (`pion_simd_find_byte_str`): the leftmost index in `[start, end)` holding `byte & 0xFF`, else `-1`.
+- `simd_find_any2_bytes(b : Bytes, start : Int, end : Int, b0 : Int, b1 : Int) -> Int` (`pion_simd_find_any2_bytes`) and `simd_find_any2_str(s : String, start : Int, end : Int, b0 : Int, b1 : Int) -> Int` (`pion_simd_find_any2_str`): the leftmost index holding `b0 & 0xFF` or `b1 & 0xFF`, else `-1`.
+- `simd_find_bytes(hay : Bytes, start : Int, end : Int, needle : Bytes) -> Int` (`pion_simd_find_bytes`) and `simd_find_str(hay : String, start : Int, end : Int, needle : String) -> Int` (`pion_simd_find_str`): the leftmost `i` in `[start, end - m]` with `hay[i .. i + m) == needle` (`m = needle.length()`);
+  `start` for an empty needle, `-1` when `m > end - start` or there is no match.
+  `m == 1` is the single-byte search;
+  `m >= 2` prefilters candidate starts on the needle's first and last byte (32 bytes per step with AVX2, 16 with SSE2 / NEON / `simd128`), checks each candidate exactly, and once those checks have cost more than `4 * offset + 256` bytes finishes the rest of the range with the Two-Way algorithm (Crochemore-Perrin), so every backend is O(`end - start` + `m`) in the worst case (periodic inputs such as `a…a` against `a…ab`) with O(1) extra memory.
+- Every backend returns the same index for the same arguments.
+  Before any access, a null object calls `pion_panic_oob(start, 0)`, `start < 0 || start > len` calls `pion_panic_oob(start, len)` and `end < start || end > len` calls `pion_panic_oob(end, len)` (`len` of the haystack;
+  a null needle `pion_panic_oob(0, 0)`).
+  The `Bytes` forms also accept `ImmBytes` arguments (haystack and needle).
+  Rejected in `#verify` (`E_VERIFY_UNSUPPORTED`).
 - Inline zero-runtime-byte readers: `b.read_i8(off : Int) -> Int8` (bounds-checked `loadsb`) and `b.read_f32_le(off : Int) -> Float` (overflow-safe `len >= 4 && off <=u len - 4` bounds-checked little-endian IEEE-754 `loads`)
 - `void*   pion_bytes_to_str(void *b);` (`b.to_string() -> String`)
 
@@ -2990,7 +3002,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `--json` prints `{"ok":true,"prefix":…,"slot":…,"os_arch":…,"pion_id":…,"cc_abi":…,"locks_hash":…,"key":…,"restore_prefix":…}`.
 - **Relocatable Zero-Env Layout & Default Target `"."`**: `pionc` locates itself via `argv[0]` / `$PATH`, resolves every symlink on that path (`pion_fs_canon_path`, falling back to the path as found;
   relative, absolute and multi-hop links) to the real executable, and resolves `<prefix>/bin/{pionc,qbe}`, `<prefix>/lib/{libpionrt.a,libpionrt_simd.a}`,
-  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_simd.c,pion_simd_strip.c,pion_simd_f32.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`). Optional Native RGBA8 SIMD runtime lookup order (disabled on `wasm32`,
+  and `<prefix>/share/pion/{pion_wasm_rt.mjs,runtime/{pion_rt.{c,h},pion_simd.c,pion_simd_strip.c,pion_simd_f32.c,pion_simd_bytes.c}}` automatically without requiring `PION_*` environment variables (while still honouring explicit env overrides and in-tree `out/`). Optional Native RGBA8 SIMD runtime lookup order (disabled on `wasm32`,
   Windows MSVC ABI, or non-linking `--emit-obj`/`--emit-staticlib`/`--emit-ssa`/`--emit-asm` builds, which emit self-contained scalar QBE SSA fallbacks): `$PION_RT_SIMD_LIB` (`0` or `none` disables) → `dirname(rt_lib)/libpionrt_simd.a` → `dirname($PION_RT_LIB)/libpionrt_simd.a` → (host target only) `<exe_dir>/../lib/libpionrt_simd.a` → `<exe_dir>/libpionrt_simd.a` → `out/libpionrt_simd.a` → `../out/libpionrt_simd.a`,
   verified against the target object format before linking ahead of `libpionrt.a`. When `check`, `build`, `run`, `test`, `fmt`,
   or `doc` is invoked without a path argument and the current directory contains `pion.toml` or `src/`,
@@ -4128,7 +4140,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `read(w, f, max_bytes) -> Result[ReadChunk, IoError]` reads straight into the returned `Bytes` (a short read is cut with one copy) and returns `Data` with `1..max_bytes` bytes or `Eof` (repeatable;
     a pipe whose writer closed — Windows `ERROR_BROKEN_PIPE` / `ERROR_HANDLE_EOF` — is `Eof`);
     `max_bytes <= 0` is `Err`;
-    POSIX retries `EINTR`. `write_all(w, f, data : Bytes)` / `write_str(w, f, s)` write everything (short writes looped, `EINTR` retried, a write that makes no progress is `Err`). `seek(w, f, offset : Int64, whence) -> Result[Int64, IoError]` (`lseek` with 64-bit `off_t` / `SetFilePointerEx`;
+    POSIX retries `EINTR`.
+    `read_into(w, f, buf : Bytes, off, max_bytes) -> Result[Int, IoError]` reads into `buf[off .. off + max_bytes)` with no allocation and returns the count (`0` at end of file and for `max_bytes == 0` on an open file;
+    a closed file is `InvalidInput` even then);
+    `off < 0`, `max_bytes < 0` or `off + max_bytes > buf.length()` is `InvalidInput` before any read, and a read-only `fs_mmap_ro` buffer traps (`cannot mutate read-only mmap Bytes`) like every write to it.
+    `write_all(w, f, data : Bytes)` / `write_str(w, f, s)` write everything (short writes looped, `EINTR` retried, a write that makes no progress is `Err`). `seek(w, f, offset : Int64, whence) -> Result[Int64, IoError]` (`lseek` with 64-bit `off_t` / `SetFilePointerEx`;
     past-EOF seeks allowed, a resulting negative offset is `Err`) and `tell(w, f)`. `set_len(w, f, size : Int64)` (`ftruncate` / `SetFileInformationByHandle(FileEndOfFileInfo)`;
     offset unchanged;
     negative size `Err`). `sync(w, f)` (`fsync` / `FlushFileBuffers`). `file_metadata(w, f) -> Result[Metadata, IoError]` (`fstat` / `GetFileInformationByHandle`). `close(w, f) -> Result[Unit, IoError]` is idempotent across copies (`is_closed(f) -> Bool`);
@@ -4140,6 +4156,9 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     an empty file is `Eof` at once). A line longer than `max_line` bytes (terminator excluded;
     `max_line <= 0` means 1 MiB) is `Err` and the reader stays failed.
     Lines decode as UTF-8 (`Bytes::to_string`).
+    `line_scanner(f, max_line) -> LineScanner` / `scan_line(w, s) -> Bool` is the same scan with no allocation per line (Go `bufio.Scanner.Scan`;
+    a type of its own, so `read_line` programs are unchanged): `true` with the line at `line_buf(s)[line_start(s) .. line_end(s)]` (same terminators and `max_line` limit, not decoded), `false` at end of file or on an error, which `line_err(s) -> Option[IoError]` returns (the scanner then stays failed);
+    the line is valid only until the next `scan_line`.
   - Metadata: `stat(w, path)` follows symbolic links (POSIX `stat`;
     Windows `CreateFileW(FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)` + `GetFileInformationByHandle`, falling back to `FindFirstFileW` data only on `ERROR_SHARING_VIOLATION`, for files the OS keeps open exclusively, and never for a reparse point when following;
     every other error, a symlink loop included, is `Err`);
@@ -4461,6 +4480,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
 - **`std/regex`**: pure-Pion Thompson NFA executed by a Pike VM — linear time in the input for every pattern (no backtracking, no ReDoS). Syntax: literals, `.`, `\d \D \w \W \s \S`, classes `[...]`/`[^...]` with ranges, groups, `|`, greedy and lazy `* + ? {n} {n,} {n,m}`, anchors `^ $`;
   matching is UTF-8 aware.
   API: `compile(pattern) -> Result[Regex, String]` (errors carry the byte offset), `is_match`, `find`, `find_at`, `find_all -> Array[Match]` (byte offsets), `replace_all`, `escape`, `program_size`.
+  `is_match_bytes(re, b : Bytes, start, end) -> Bool` and `find_bytes_span(re, b, start, end) -> Option[(Int, Int)]` match `b[start .. end)` without building a `String` (`^` / `$` at `start` / `end`;
+  a range outside `b` panics).
+  `new_matcher(re) -> Matcher` keeps the VM arrays for reuse (`Matcher::is_match`, `Matcher::find_at`, `Matcher::is_match_bytes`, `Matcher::find_bytes_span`;
+  one per thread, while `Regex` stays immutable and `Send`).
+  `compile` records the literal every match starts with: a pattern that is only that literal is searched with `simd_find_str` / `simd_find_bytes` alone, `is_match` of a pattern that can match empty after its literal (`fn[ ]+` = `fn ` + `[ ]*`) is one literal search, and otherwise the VM jumps to the next occurrence of the literal whenever it has no live thread — still linear in the input.
 - **`std/tls`**: System-native TLS 1.2/1.3 client and server with zero OpenSSL dependency on macOS, iOS, Android, and Windows and no link-time OpenSSL dependency on Linux (the system `libssl` is loaded at run time), implemented via platform-conditional `[link.linux]` / `[link.macos]` / `[link.ios]` / `[link.android]` / `[link.windows]` C shims in `std/tls/csrc/` (`+0 B` in `libpionrt.a`):
   - **macOS**: Apple `Network.framework` + `Security.framework` + `CoreFoundation` (`csrc/tls_macos.c`, `-fblocks`), **opened on first use, not linked**: a program that imports `std/tls` but never uses TLS starts like one that does not (no framework mapped before `main`). The first TLS entry point `dlopen`s the three frameworks by absolute path (`/System/Library/Frameworks/<X>.framework/<X>`) and resolves the 73 symbols the file uses (63 functions, 10 data symbols) into a table whose pointer types are `__typeof__(&symbol)` from the SDK headers — no prototype is written by hand;
     `#define symbol (*p_symbol)` after every SDK header routes the rest of the file through it.

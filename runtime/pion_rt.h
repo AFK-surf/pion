@@ -448,6 +448,12 @@ void     pion_simd_lerp_f32(void *dst, void *a, void *b, void *w, int32_t n);
 void     pion_simd_add_scaled_sum_f32(void *dst, void *base, void *l, void *r, float k, int32_t n);
 void     pion_simd_floor_sum_update_f32(void *dst, void *base, void *l, void *r, float bias, float k,
                                         int32_t subtract, int32_t n);
+int32_t  pion_simd_find_byte_bytes(void *b, int32_t start, int32_t end, int32_t byte);
+int32_t  pion_simd_find_byte_str(void *s, int32_t start, int32_t end, int32_t byte);
+int32_t  pion_simd_find_any2_bytes(void *b, int32_t start, int32_t end, int32_t b0, int32_t b1);
+int32_t  pion_simd_find_any2_str(void *s, int32_t start, int32_t end, int32_t b0, int32_t b1);
+int32_t  pion_simd_find_bytes(void *hay, int32_t start, int32_t end, void *needle);
+int32_t  pion_simd_find_str(void *hay, int32_t start, int32_t end, void *needle);
 
 #ifdef PION_PROF
 #include "pion_prof.h"

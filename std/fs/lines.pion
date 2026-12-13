@@ -135,3 +135,105 @@ fn refill(r : LineReader) -> Result[Unit, ioerr::IoError] {
   }
   Ok(())
 }
+
+// ---- scan_line: Go `bufio.Scanner.Scan` with no allocation per line --------
+
+/// Line scanner over a `File` (Go `bufio.Scanner` with `ScanLines`): the same
+/// buffered reader as `LineReader`, plus the bounds of the current line. A
+/// type of its own, so programs that only use `read_line` stay as they were.
+pub struct LineScanner {
+  r : LineReader
+  mut start : Int
+  mut end : Int
+}
+
+/// A scanner of `f` from its current offset, lines of at most `max_line`
+/// bytes (terminator excluded; `max_line <= 0` means 1 MiB), as `line_reader`.
+pub fn line_scanner(f : File, max_line : Int) -> LineScanner {
+  LineScanner::{ r: line_reader(f, max_line), start: 0, end: 0 }
+}
+
+/// Advances to the next line (Go `Scanner.Scan`): `true` with the line in
+/// `line_buf(s)[line_start(s) .. line_end(s)]` (terminator excluded; the same
+/// lines, `\r\n` handling and `max_line` limit as `read_line`), `false` at end
+/// of file or on an error, which `line_err(s)` then returns (the scanner stays
+/// failed). Nothing is allocated per line: the line lives in the scanner's
+/// buffer and is valid only until the next `scan_line` (copy it out with `slice`).
+pub fn scan_line(w : World, s : LineScanner) -> Bool {
+  let _ = w
+  scan_line_impl(s)
+}
+
+/// The buffer holding the line of the last `scan_line` that returned `true`.
+pub fn line_buf(s : LineScanner) -> Bytes {
+  s.r.buf
+}
+
+/// Start offset of that line in `line_buf(s)`.
+pub fn line_start(s : LineScanner) -> Int {
+  s.start
+}
+
+/// End offset (exclusive, `\n` / `\r\n` removed) of that line in `line_buf(s)`.
+pub fn line_end(s : LineScanner) -> Int {
+  s.end
+}
+
+/// The error that stopped `scan_line`, or `None` at a clean end of file.
+pub fn line_err(s : LineScanner) -> Option[ioerr::IoError] {
+  s.r.failed
+}
+
+fn fail_long(r : LineReader) -> Bool {
+  r.failed = Some(
+    ioerr::new(
+      ioerr::ErrorKind::InvalidData,
+      "read_line: line longer than " + r.max_line.to_string() + " bytes: " + r.file.path,
+    ),
+  )
+  false
+}
+
+/// The scan of `read_line_impl` without building a `String`.
+fn scan_line_impl(s : LineScanner) -> Bool {
+  let r = s.r
+  match r.failed {
+    Some(_) => return false
+    None => ()
+  }
+  while true {
+    let b = r.buf
+    let limit = r.len
+    let mut i = r.scanned
+    while i < limit && b[i] != b'\n' {
+      i = i + 1
+    }
+    if i < limit || r.eof {
+      if r.pos >= limit {
+        return false
+      }
+      let end = strip_cr(b, r.pos, i)
+      if end - r.pos > r.max_line {
+        return fail_long(r)
+      }
+      s.start = r.pos
+      s.end = end
+      r.pos = if i < limit { i + 1 } else { limit }
+      r.scanned = r.pos
+      return true
+    }
+    r.scanned = limit
+    // No terminator yet: a pending line already past max_line + `\r` fails now.
+    if r.len - r.pos - 1 > r.max_line {
+      return fail_long(r)
+    }
+    match refill(r) {
+      Ok(_) => ()
+      Err(e) => {
+        r.failed = Some(e)
+        return false
+      }
+    }
+  }
+  false
+}
