@@ -131,8 +131,15 @@ void     pion_once_call(uint32_t *guard, void (*init_fn)(void));
 uint64_t pion_cur_tid(void);
 void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 /* Release fully free native slab pages visible to this thread and trim its
- * medium-block cache. Call at a quiescent point outside drop callbacks. */
+ * medium-block cache, advancing the cross-thread trim epoch so other live
+ * threads lazily flush their TLS caches on slow paths or pion_rt_trim_thread().
+ * Call at a quiescent point outside drop callbacks. */
 void     pion_rt_trim(void);
+/* Flush the calling thread's TLS slab/medium caches if a newer trim epoch has
+ * been published since this thread last flushed; lock-free no-op otherwise. */
+void     pion_rt_trim_thread(void);
+/* Snapshot allocator diagnostics into out[0..count-1] (zero-initialized). */
+void     pion_rt_allocator_stats(int64_t *out, int32_t count);
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);

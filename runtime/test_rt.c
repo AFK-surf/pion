@@ -8201,6 +8201,279 @@ static void test_bytes_new_zero_page_and_dirty_recycle(void) {
 #endif
 }
 
+typedef struct {
+    void *ready_ch;
+    void *wake_ch;
+    void *trimmed_ch;
+    void *exit_ch;
+    int lazy_mode;
+} TrimEpochWorkerCtx;
+
+static TrimEpochWorkerCtx g_trim_epoch_ctx;
+
+static void trim_epoch_worker(void *arg) {
+    (void)arg;
+    TrimEpochWorkerCtx *ctx = &g_trim_epoch_ctx;
+    /* Populate local_free + bump across multiple slab classes (multi-page batch). */
+    void *smalls[512];
+    const uint32_t payloads[4] = {40u, 100u, 224u, 480u};
+    for (int i = 0; i < 512; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(payloads[i & 3], PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        smalls[i] = p;
+    }
+    for (int i = 0; i < 512; i++) {
+        pion_rc_dec(smalls[i]);
+    }
+    /* Populate med_free across 4K..32K classes. */
+    void *meds[8];
+    const int64_t med_sizes[4] = {4096, 8192, 16384, 32768};
+    for (int i = 0; i < 8; i++) {
+        meds[i] = pion_bytes_new(med_sizes[i & 3]);
+    }
+    void *held_med = NULL;
+    if (ctx->lazy_mode == 1) {
+        held_med = pion_bytes_new(4096);
+    }
+    for (int i = 0; i < 8; i++) {
+        pion_rc_dec(meds[i]);
+    }
+
+    int64_t tok = 0;
+    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->wake_ch, &tok) == 1);
+
+    if (ctx->lazy_mode == 1) {
+        /* Do NOT call pion_rt_trim_thread(): dropping held_med hits pion_med_free(),
+         * which detects the stale trim_epoch, flushes all previously cached med_free
+         * + slab TLS, and then caches only this single 4 KiB block. */
+        pion_rc_dec(held_med);
+    } else if (ctx->lazy_mode == 2) {
+        /* Do NOT call pion_rt_trim_thread(): allocating a new medium block hits
+         * pion_med_alloc(), which detects the stale trim_epoch and flushes all
+         * previously cached med_free + slab TLS (dropping med_cached_bytes to 0). */
+        void *fresh = pion_bytes_new(4096);
+        assert(pion_bytes_len(fresh) == 4096);
+        assert(pion_chan_send(ctx->trimmed_ch, 1) == 1);
+        assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+        pion_rc_dec(fresh);
+        return;
+    } else {
+        pion_rt_trim_thread();
+        /* Second call must hit the lock-free fast path and be idempotent. */
+        pion_rt_trim_thread();
+    }
+
+    assert(pion_chan_send(ctx->trimmed_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+}
+
+static void test_mt_trim_epoch_and_allocator_stats(void) {
+    /* 1. Boundary tests for pion_rt_allocator_stats */
+    pion_rt_allocator_stats(NULL, 7);
+    const int64_t sentinel = (int64_t)0x55AA33CC11EE7799LL;
+    int64_t buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = sentinel;
+    pion_rt_allocator_stats(buf, 0);
+    pion_rt_allocator_stats(buf, -1);
+    for (int i = 0; i < 8; i++) assert(buf[i] == sentinel);
+    pion_rt_allocator_stats(buf, 3);
+    for (int i = 0; i < 3; i++) assert(buf[i] != sentinel);
+    for (int i = 3; i < 8; i++) assert(buf[i] == sentinel);
+
+    /* 2. Multi-thread resident pool (4 workers) + pion_rt_trim_thread() */
+    void *ready_ch = pion_chan_new(8, 0);
+    void *wake_ch = pion_chan_new(8, 0);
+    void *trimmed_ch = pion_chan_new(8, 0);
+    void *exit_ch = pion_chan_new(8, 0);
+    pion_rc_freeze(ready_ch);
+    pion_rc_freeze(wake_ch);
+    pion_rc_freeze(trimmed_ch);
+    pion_rc_freeze(exit_ch);
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+
+#if defined(__SANITIZE_ADDRESS__)
+#define PION_TEST_TRIM_HAS_ASAN 1
+#elif defined(__has_feature)
+#define PION_TEST_TRIM_HAS_ASAN __has_feature(address_sanitizer)
+#else
+#define PION_TEST_TRIM_HAS_ASAN 0
+#endif
+#if PION_TEST_TRIM_HAS_ASAN
+    for (int i = 0; i < 7; i++) assert(st_base[i] == 0);
+    pion_rt_trim_thread();
+    pion_rc_dec(ready_ch);
+    pion_rc_dec(wake_ch);
+    pion_rc_dec(trimmed_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_trim_epoch_and_allocator_stats (ASan non-slab zero/no-op path)\n");
+    return;
+#endif
+#undef PION_TEST_TRIM_HAS_ASAN
+    int has_slab_vm = (st_base[1] == 65536);
+    if (!has_slab_vm) {
+        /* PION_USE_SLAB && !PION_SLAB_VM (e.g. custom allocator): chunk_bytes == 0,
+         * but trim_epoch and med_cached_bytes remain active. */
+        assert(st_base[0] == 0 && st_base[1] == 0 && st_base[2] == 0);
+        assert(st_base[6] >= 1);
+    }
+
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 0 };
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < 4; w++) {
+        pion_scope_spawn(sc, trim_epoch_worker, NULL);
+    }
+    int64_t v = 0;
+    for (int w = 0; w < 4; w++) assert(pion_chan_recv(ready_ch, &v) == 1);
+
+    int64_t st_before_trim[7] = {0};
+    pion_rt_allocator_stats(st_before_trim, 7);
+    pion_rt_trim();
+    int64_t st_after_trim[7] = {0};
+    pion_rt_allocator_stats(st_after_trim, 7);
+    assert(st_after_trim[6] == st_before_trim[6] + 1);
+    assert(st_after_trim[4] > 0); /* 4 sleeping workers still hold med_free */
+    assert(st_after_trim[5] >= st_base[5] + 4);
+
+    for (int w = 0; w < 4; w++) assert(pion_chan_send(wake_ch, 1) == 1);
+    for (int w = 0; w < 4; w++) assert(pion_chan_recv(trimmed_ch, &v) == 1);
+
+    int64_t st_after_thread_trim[7] = {0};
+    pion_rt_allocator_stats(st_after_thread_trim, 7);
+    assert(st_after_thread_trim[4] == 0); /* all worker med_free flushed */
+
+    /* Now monitor trims shared pool: worker slab pages return to OS (VM mode) */
+    pion_rt_trim();
+    int64_t st_reclaimed[7] = {0};
+    pion_rt_allocator_stats(st_reclaimed, 7);
+    if (has_slab_vm) {
+        assert(st_reclaimed[0] < st_after_trim[0]);
+        assert(st_reclaimed[0] <= st_base[0] + 1);
+    }
+
+    for (int w = 0; w < 4; w++) assert(pion_chan_send(exit_ch, 1) == 1);
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    int64_t st_joined[7] = {0};
+    pion_rt_allocator_stats(st_joined, 7);
+    assert(st_joined[5] == st_base[5]); /* tls_thread_count back to baseline */
+    if (has_slab_vm) {
+        assert(st_joined[0] <= st_base[0]); /* mapped pages back to baseline */
+    }
+
+    /* 3a. Slow-path lazy epoch flush via pion_med_free() without pion_rt_trim_thread() */
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 1 };
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, trim_epoch_worker, NULL);
+    assert(pion_chan_recv(ready_ch, &v) == 1);
+
+    pion_rt_trim();
+    int64_t st_lazy_before[7] = {0};
+    pion_rt_allocator_stats(st_lazy_before, 7);
+    assert(st_lazy_before[4] > 0);
+
+    assert(pion_chan_send(wake_ch, 1) == 1);
+    assert(pion_chan_recv(trimmed_ch, &v) == 1);
+
+    int64_t st_lazy_after[7] = {0};
+    pion_rt_allocator_stats(st_lazy_after, 7);
+    assert(st_lazy_after[4] <= 4096 && st_lazy_after[4] < st_lazy_before[4] / 8); /* pion_med_free lazily flushed old med_free */
+
+    assert(pion_chan_send(exit_ch, 1) == 1);
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    /* 3b. Slow-path lazy epoch flush via pion_med_alloc() without pion_rt_trim_thread() */
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 2 };
+    sc = pion_scope_begin();
+    pion_scope_spawn(sc, trim_epoch_worker, NULL);
+    assert(pion_chan_recv(ready_ch, &v) == 1);
+
+    pion_rt_trim();
+    int64_t st_alloc_before[7] = {0};
+    pion_rt_allocator_stats(st_alloc_before, 7);
+    assert(st_alloc_before[4] > 0);
+
+    assert(pion_chan_send(wake_ch, 1) == 1);
+    assert(pion_chan_recv(trimmed_ch, &v) == 1);
+
+    int64_t st_alloc_after[7] = {0};
+    pion_rt_allocator_stats(st_alloc_after, 7);
+    assert(st_alloc_after[4] == 0); /* pion_med_alloc lazily flushed old med_free */
+
+    assert(pion_chan_send(exit_ch, 1) == 1);
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    int64_t st_end[7] = {0};
+    pion_rt_allocator_stats(st_end, 7);
+    assert(st_end[5] == st_base[5]);
+
+    pion_rc_dec(ready_ch);
+    pion_rc_dec(wake_ch);
+    pion_rc_dec(trimmed_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_trim_epoch_and_allocator_stats (4-thread trim_thread + lazy med_free/med_alloc + stats bounds)\n");
+}
+
+static _Atomic(int) g_stats_race_stop;
+
+static void stats_race_reader(void *arg) {
+    (void)arg;
+    int64_t st[7];
+    while (!atomic_load_explicit(&g_stats_race_stop, memory_order_acquire)) {
+        pion_rt_allocator_stats(st, 7);
+        assert(st[4] >= 0 && st[5] >= 0 && st[6] >= 0);
+    }
+}
+
+static void stats_race_churn_worker(void *arg) {
+    (void)arg;
+    void *a = pion_alloc(64u, PION_TAG_STRUCT, NULL);
+    void *b = pion_bytes_new(16384);
+    pion_rc_dec(b);
+    pion_rc_dec(a);
+    pion_rt_trim_thread();
+}
+
+static void test_mt_allocator_stats_concurrent_race(void) {
+    atomic_store_explicit(&g_stats_race_stop, 0, memory_order_relaxed);
+    void *reader_sc = pion_scope_begin();
+    pion_scope_spawn(reader_sc, stats_race_reader, NULL);
+    for (int round = 0; round < 16; round++) {
+        void *sc = pion_scope_begin();
+        for (int w = 0; w < 4; w++) {
+            pion_scope_spawn(sc, stats_race_churn_worker, NULL);
+        }
+        if ((round & 3) == 0) pion_rt_trim();
+        pion_scope_end(sc);
+    }
+    atomic_store_explicit(&g_stats_race_stop, 1, memory_order_release);
+    pion_scope_end(reader_sc);
+    pion_rt_trim();
+    printf("[PASS] mt_allocator_stats_concurrent_race (stats vs thread churn + trim)\n");
+}
+
+static void test_st_frozen_array_med_trim_drop(void) {
+    /* Regression: in ST mode, pion_rt_trim() followed by dropping a frozen Array
+     * holding Bytes(16384) elements must never trigger a lazy slab flush inside
+     * drop or corrupt hdr->flags. */
+    void *arr = pion_arr_new(8, 1);
+    for (int i = 0; i < 8; i++) {
+        void *b = pion_bytes_new(16384);
+        pion_bytes_set(b, 0, i + 1);
+        pion_arr_push_owned(arr, (int64_t)(uintptr_t)b);
+    }
+    pion_rc_freeze(arr);
+    pion_rt_trim();
+    pion_rc_dec(arr);
+    pion_rt_trim();
+    printf("[PASS] st_frozen_array_med_trim_drop (ST trim + frozen Array[Bytes(16384)] drop)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8221,6 +8494,8 @@ int main(int argc, char **argv) {
             test_mt_slab_exit_handoff();
             test_mt_slab_short_lived_bounded(300);
             test_mt_slab_partial_trim_race();
+            test_mt_trim_epoch_and_allocator_stats();
+            test_mt_allocator_stats_concurrent_race();
             return 0;
         } else if (strcmp(argv[i], "--slab-short-lived") == 0) {
             test_mt_slab_short_lived_bounded(10000);
@@ -8264,6 +8539,7 @@ int main(int argc, char **argv) {
     test_w1_string_span_map_entry();
     test_cli_bounded_line_io();
     test_st_slab_parent_first_reuse();
+    test_st_frozen_array_med_trim_drop();
 
     test_st_deferred_immortal_setup();
     test_st_frozen_slab_recycle();
@@ -8304,6 +8580,8 @@ int main(int argc, char **argv) {
     test_mt_slab_partial_trim_race();
     test_large_vm_reclaim_and_mt(argc, argv);
     test_bytes_new_zero_page_and_dirty_recycle();
+    test_mt_trim_epoch_and_allocator_stats();
+    test_mt_allocator_stats_concurrent_race();
 
     if (run_bench) {
         run_slab_bench();

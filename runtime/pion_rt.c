@@ -371,7 +371,10 @@ typedef struct PionSlabTLS {
     void *remote_head[PION_SLAB_CLASSES];
     uint32_t remote_count[PION_SLAB_CLASSES];
     void *med_free[PION_MED_CLASSES];
-    uint8_t med_count[PION_MED_CLASSES];
+    _Atomic(uint8_t) med_count[PION_MED_CLASSES];
+    uint64_t seen_trim_epoch;
+    struct PionSlabTLS *tls_next;
+    struct PionSlabTLS **tls_pprev;
 #ifdef PION_SLAB_VM
     struct PionSlabPage *bump[PION_SLAB_CLASSES];
 #else
@@ -379,6 +382,9 @@ typedef struct PionSlabTLS {
     char *chunk_end;
 #endif
 } PionSlabTLS;
+
+typedef PionSlabTLS *(*PionSlabFlushFn)(void);
+typedef PionSlabTLS *(*PionSlabTlsOpFn)(PionSlabTLS *);
 
 static const uint16_t pion_slab_sizes[PION_SLAB_CLASSES] = {
     32u, 40u, 48u, 56u, 64u, 80u, 96u, 112u, 128u, 160u, 192u, 256u,
@@ -460,6 +466,10 @@ static struct {
     pthread_once_t key_once;
     pthread_key_t key;
 #endif
+    PionSlabTLS *tls_head;
+    _Atomic(uint64_t) trim_epoch;
+    _Atomic(PionSlabFlushFn) trim_flush_fn;
+    _Atomic(PionSlabTlsOpFn) tls_op_fn;
 } g_slab_vm = {
 #ifdef _WIN32
     .lock = SRWLOCK_INIT,
@@ -667,7 +677,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS
     for (uint32_t mcls = 0; mcls < PION_MED_CLASSES; mcls++) {
         void *mcur = s->med_free[mcls];
         s->med_free[mcls] = NULL;
-        s->med_count[mcls] = 0;
+        atomic_store_explicit(&s->med_count[mcls], 0u, memory_order_relaxed);
         while (mcur) {
             void *mnxt = pion_slab_get_next(mcur);
 #ifdef PION_PROF
@@ -679,10 +689,68 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS
     }
 }
 
+static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_flush_tls_cold(PionSlabTLS *s, uint64_t epoch) {
+    s->seen_trim_epoch = epoch;
+    pion_slab_clear_med(s);
+    slab_pages_lock();
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+#ifdef PION_SLAB_VM
+        /* Return partial bump pages for reuse by subsequent threads (and trim). */
+        PionSlabPage *page = s->bump[cls];
+        if (page) {
+            page->partial_next = g_slab_vm.partial[cls];
+            g_slab_vm.partial[cls] = page;
+            s->bump[cls] = NULL;
+        }
+#endif
+        void *loc = s->local_free[cls];
+        void *rem = s->remote_head[cls];
+        if (loc || rem) {
+            s->local_free[cls] = NULL;
+            s->remote_head[cls] = NULL;
+            s->remote_count[cls] = 0;
+            void *head = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
+            for (int k = 0; k < 2; k++) {
+                void *h = k ? rem : loc;
+                if (h) {
+                    pion_slab_set_list_next(h, head);
+                    head = h;
+                }
+            }
+            atomic_store_explicit(&g_slab_vm.remote[cls], head, memory_order_relaxed);
+        }
+    }
+    slab_pages_unlock();
+    return s;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_maybe_flush_cold(void) {
+    PionSlabTLS *s = pion_slab_cur_mt();
+    if (s) {
+        uint64_t ep = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_acquire);
+        if (__builtin_expect(s->seen_trim_epoch != ep, 0)) {
+            return pion_slab_flush_tls_cold(s, ep);
+        }
+    }
+    return s;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_cur_checked(void) {
+    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
+        return &g_main_slab;
+    }
+    PionSlabFlushFn fn = atomic_load_explicit(&g_slab_vm.trim_flush_fn, memory_order_acquire);
+    if (__builtin_expect(fn != NULL, 0)) {
+        return fn();
+    }
+    return pion_slab_cur_mt();
+}
+
 PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
     pion_tls_raw()->slab = NULL;
     PionSlabTLS *s = (PionSlabTLS *)arg;
     if (!s) return;
+    pion_slab_clear_med(s);
     slab_pages_lock();
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
 #ifdef PION_SLAB_VM
@@ -706,13 +774,17 @@ PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
         }
         atomic_store_explicit(&g_slab_vm.remote[cls], head, memory_order_relaxed);
     }
-    slab_pages_unlock();
-    pion_slab_clear_med(s);
     if (s != &g_main_slab) {
-        PION_RT_FREE(s);
-    } else {
-        memset(s, 0, sizeof(*s));
+        (void)atomic_load_explicit(&g_slab_vm.tls_op_fn, memory_order_relaxed)(s);
+        return;
     }
+    memset(s, 0, offsetof(PionSlabTLS, med_free));
+#ifndef PION_SLAB_VM
+    s->chunk_cur = NULL;
+    s->chunk_end = NULL;
+#endif
+    s->seen_trim_epoch = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    slab_pages_unlock();
 }
 
 #ifdef _WIN32
@@ -733,22 +805,51 @@ static PION_COLD PION_MINSIZE void pion_slab_key_init(void) {
 }
 #endif
 
+/* Unified MT worker TLS lifecycle helper (100% dead-stripped in ST programs):
+ *   s == NULL : allocate, initialize, link into g_slab_vm.tls_head, attach TLS
+ *   s != NULL : unlink s under slab_pages_lock, unlock, and free s */
+static PION_NOINLINE PION_COLD PION_MINSIZE PionSlabTLS *pion_slab_tls_op_cold(PionSlabTLS *s) {
+    if (s) {
+        PionSlabTLS *next = s->tls_next;
+        PionSlabTLS **pprev = s->tls_pprev;
+        *pprev = next;
+        if (next) next->tls_pprev = pprev;
+        slab_pages_unlock();
+        PION_RT_FREE(s);
+        return NULL;
+    }
+    s = (PionSlabTLS *)PION_RT_CALLOC(1, sizeof(PionSlabTLS));
+    if (__builtin_expect(!s, 0)) {
+        pion_oom();
+    }
+    slab_pages_lock();
+    PionSlabTLS **headp = &g_slab_vm.tls_head;
+    PionSlabTLS *head = *headp;
+    s->seen_trim_epoch = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    s->tls_next = head;
+    s->tls_pprev = headp;
+    *headp = s;
+    if (head) head->tls_pprev = &s->tls_next;
+    slab_pages_unlock();
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_slab_vm.fls_once, pion_slab_fls_init, NULL, NULL);
+    if (g_slab_vm.fls_idx != FLS_OUT_OF_INDEXES) {
+        (void)FlsSetValue(g_slab_vm.fls_idx, s);
+    }
+#else
+    pthread_once(&g_slab_vm.key_once, pion_slab_key_init);
+    (void)pthread_setspecific(g_slab_vm.key, s);
+#endif
+    pion_tls_mt()->slab = s;
+    return s;
+}
+
 static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(PionSlabTLS *s, uint32_t cls) {
     if (__builtin_expect(!s, 0)) {
-        s = (PionSlabTLS *)PION_RT_CALLOC(1, sizeof(PionSlabTLS));
-        if (__builtin_expect(!s, 0)) {
-            pion_oom();
-        }
-#ifdef _WIN32
-        InitOnceExecuteOnce(&g_slab_vm.fls_once, pion_slab_fls_init, NULL, NULL);
-        if (g_slab_vm.fls_idx != FLS_OUT_OF_INDEXES) {
-            (void)FlsSetValue(g_slab_vm.fls_idx, s);
-        }
-#else
-        pthread_once(&g_slab_vm.key_once, pion_slab_key_init);
-        (void)pthread_setspecific(g_slab_vm.key, s);
-#endif
-        pion_tls_mt()->slab = s;
+        atomic_thread_fence(memory_order_acquire);
+        s = atomic_load_explicit(&g_slab_vm.tls_op_fn, memory_order_relaxed)(NULL);
+    } else {
+        (void)pion_slab_cur_checked();
     }
 #ifndef PION_SLAB_VM
     /* Keep the defensive pop for the non-VM fallback. VM callers arrive
@@ -814,7 +915,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(Pio
 }
 
 static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_free_remote(void *ptr, uint32_t cls) {
-    PionSlabTLS *s = pion_slab_cur();
+    PionSlabTLS *s = pion_slab_cur_checked();
     if (__builtin_expect(s != NULL, 1)) {
         pion_slab_set_next(ptr, s->remote_head[cls]);
         s->remote_head[cls] = ptr;
@@ -831,11 +932,12 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_free_remote(void *ptr
 }
 
 static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
-    PionSlabTLS *s = pion_slab_cur();
+    PionSlabTLS *s = pion_slab_cur_checked();
     if (__builtin_expect(s != NULL && s->med_free[mcls] != NULL, 1)) {
         void *node = s->med_free[mcls];
         s->med_free[mcls] = pion_slab_get_next(node);
-        s->med_count[mcls]--;
+        uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
+        atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt - 1u), memory_order_relaxed);
         return node;
     }
     void *mp = PION_RT_MALLOC((size_t)2048u << mcls);
@@ -849,15 +951,17 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
 }
 
 static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int is_frozen) {
-    int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
-    if (__builtin_expect(!mt || !is_frozen, 1)) {
-        PionSlabTLS *s = mt ? pion_slab_cur_mt() : &g_main_slab;
+    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
+        PionSlabTLS *s = pion_slab_cur_checked();
         uint8_t max_c = (mcls < 4u) ? 16u : ((mcls < 7u) ? 4u : 2u);
-        if (__builtin_expect(s != NULL && s->med_count[mcls] < max_c, 1)) {
-            pion_slab_set_next(ptr, s->med_free[mcls]);
-            s->med_free[mcls] = ptr;
-            s->med_count[mcls]++;
-            return;
+        if (__builtin_expect(s != NULL, 1)) {
+            uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
+            if (__builtin_expect(cnt < max_c, 1)) {
+                pion_slab_set_next(ptr, s->med_free[mcls]);
+                s->med_free[mcls] = ptr;
+                atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt + 1u), memory_order_relaxed);
+                return;
+            }
         }
     }
 #ifdef PION_PROF
@@ -873,6 +977,8 @@ static PionThreadTLS g_main_tls;
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
 #if PION_USE_SLAB
     PionSlabTLS *s = pion_slab_cur();
+    uint64_t new_ep = atomic_fetch_add_explicit(&g_slab_vm.trim_epoch, 1u, memory_order_acq_rel) + 1u;
+    atomic_store_explicit(&g_slab_vm.trim_flush_fn, pion_slab_maybe_flush_cold, memory_order_release);
 #ifdef PION_SLAB_VM
     slab_pages_lock();
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
@@ -944,8 +1050,95 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
     pion_large_vm_drain();
 #endif
     slab_pages_unlock();
+#else
+    if (s) {
+        (void)pion_slab_flush_tls_cold(s, new_ep);
+        return;
+    }
 #endif
-    if (s) pion_slab_clear_med(s);
+    if (s) {
+        pion_slab_clear_med(s);
+        s->seen_trim_epoch = new_ep;
+    }
+#endif
+}
+
+PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim_thread(void) {
+#if PION_USE_SLAB
+    PionSlabTLS *s = pion_slab_cur();
+    if (!s) return;
+    uint64_t ep = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_acquire);
+    if (__builtin_expect(s->seen_trim_epoch == ep, 1)) return;
+    (void)pion_slab_flush_tls_cold(s, ep);
+#endif
+}
+
+PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {
+    if (!out || count <= 0) return;
+    memset(out, 0, (size_t)count * sizeof(int64_t));
+#if PION_USE_SLAB
+    int64_t mapped_pages = 0;
+    int64_t partial_pages = 0;
+    int64_t remote_lists = 0;
+    int64_t med_bytes = 0;
+    int64_t tls_threads = 0;
+    int on_main = (pion_slab_cur() == &g_main_slab);
+    int main_active = 0;
+    if (on_main) {
+#ifndef PION_SLAB_VM
+        if (g_main_slab.chunk_cur != NULL) main_active = 1;
+#endif
+        for (uint32_t cls = 0; !main_active && cls < PION_SLAB_CLASSES; ++cls) {
+            if (g_main_slab.local_free[cls] || g_main_slab.remote_head[cls]
+#ifdef PION_SLAB_VM
+                || g_main_slab.bump[cls]
+#endif
+            ) {
+                main_active = 1;
+            }
+        }
+    }
+    slab_pages_lock();
+#ifdef PION_SLAB_VM
+    for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) {
+        mapped_pages++;
+    }
+#endif
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+#ifdef PION_SLAB_VM
+        for (PionSlabPage *p = g_slab_vm.partial[cls]; p; p = p->partial_next) {
+            partial_pages++;
+        }
+#endif
+        for (void *h = atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed);
+             h; h = pion_slab_get_list_next(h)) {
+            remote_lists++;
+        }
+    }
+    for (PionSlabTLS *cur = g_slab_vm.tls_head; cur; cur = cur->tls_next) {
+        tls_threads++;
+        for (uint32_t m = 0; m < PION_MED_CLASSES; ++m) {
+            med_bytes += (int64_t)atomic_load_explicit(&cur->med_count[m], memory_order_relaxed) * ((int64_t)2048 << m);
+        }
+    }
+    int64_t main_med = 0;
+    for (uint32_t m = 0; m < PION_MED_CLASSES; ++m) {
+        main_med += (int64_t)atomic_load_explicit(&g_main_slab.med_count[m], memory_order_relaxed) * ((int64_t)2048 << m);
+    }
+    med_bytes += main_med;
+    if (main_active || main_med > 0 || (tls_threads == 0 && mapped_pages > 0)) {
+        tls_threads++;
+    }
+    slab_pages_unlock();
+    if (count > 0) out[0] = mapped_pages;
+#ifdef PION_SLAB_VM
+    if (count > 1) out[1] = (int64_t)PION_SLAB_CHUNK_BYTES;
+#endif
+    if (count > 2) out[2] = partial_pages;
+    if (count > 3) out[3] = remote_lists;
+    if (count > 4) out[4] = med_bytes;
+    if (count > 5) out[5] = tls_threads;
+    if (count > 6) out[6] = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
 #endif
 }
 
@@ -1650,6 +1843,9 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
 static PionWorklist g_imm_roots;
 
 PION_MINSIZE void pion_enter_mt(void) {
+#if PION_USE_SLAB
+    atomic_store_explicit(&g_slab_vm.tls_op_fn, pion_slab_tls_op_cold, memory_order_relaxed);
+#endif
     if (atomic_exchange_explicit(&g_pion_mt, 1u, memory_order_acq_rel) == 0u) {
         PionThreadTLS *tls = pion_tls_raw();
         if (tls->tid == 0u) tls->tid = 1u;
