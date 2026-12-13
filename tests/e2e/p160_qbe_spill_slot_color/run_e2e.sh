@@ -1,0 +1,524 @@
+#!/bin/sh
+# P160: Post-rega dead two-step reload fusion + spill-slot liveness graph
+# coloring and hot-slot short-displacement layout (vendor/qbe/spill.c).
+set -eu
+
+PIONC="${1:-}"
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
+CC_BIN="${CC:-cc}"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+if [ ! -x "$QBE" ]; then
+  echo "FAIL: QBE binary not found at $QBE" >&2
+  exit 1
+fi
+
+# Generate adversarial SSA covering:
+# 1. multi_phase_spill: 4 sequential disjoint phases of 12 live-across-call l/w
+#    values + a hot loop referencing 4 spilled values 8x each (tests frame
+#    compaction + hot-slot disp8(%rbp) placement + dead two-step reload fusion).
+# 2. mixed_alloc_and_spill: alloc16 + alloc8 + alloc4 + 16 spilled l/w/s/d
+#    values across calls (tests fn->firstspill boundary and 16B alignment).
+# 3. jtbl_loop_spill: jump-table loop with 18 live-across-call values and
+#    rotated phis (tests Jjtbl liveness, parallel-move slot cycles).
+# 4. leaf_spill: leaf function with 20 live integer values (tests amd64_sysv
+#    fp==RSP low-to-high direction and arm64/rv64).
+# 5. odd_base_alloc4: single alloc4 4 (odd fn->firstspill) + mixed 4B/8B spills.
+# 6. multiword_80: >64 spill slots (2 phases x 45 = 90 spills; exercises
+#    nwords >= 2 bitsets and color_cap growth beyond 32).
+# 7. vararg_dyn_div_shift: vararg (...) + runtime dynalloc + sdiv/rem
+#    (Osign/Oxidiv) + variable shift (RCX count) + ctz/clz + dbgloc.
+python3 - "$TMP_DIR/stress.ssa" <<'PYEOF'
+import sys
+
+out = ['dbgfile "p160.pion"']
+
+# Helper callee: deterministic mix of 3 args
+out.append("""
+export function l $mix3(l %a, l %b, l %c) {
+@start
+  %t1 =l mul %a, 1315423911
+  %t2 =l xor %t1, %b
+  %t3 =l add %t2, %c
+  %t4 =l shr %t3, 7
+  %r =l xor %t3, %t4
+  ret %r
+}
+""")
+
+# 1. multi_phase_spill: 4 sequential phases of 12 spilled values + hot spilled accumulator
+lines = ["export function l $multi_phase_spill(l %seed) {", "@start"]
+lines.append("  %h0 =l call $mix3(l %seed, l 1, l 2)")
+lines.append("  %h1 =l call $mix3(l %seed, l 3, l 4)")
+lines.append("  %h2 =l call $mix3(l %seed, l 5, l 6)")
+lines.append("  %h3 =l call $mix3(l %seed, l 7, l 8)")
+lines.append("  %acc0 =l copy %seed")
+for phase in range(4):
+    base = phase * 100
+    for i in range(12):
+        lines.append(f"  %p{phase}_{i} =l call $mix3(l %acc{phase}, l {base + i}, l {base + i + 17})")
+    lines.append(f"  %m{phase} =l call $mix3(l %h0, l %h1, l %h2)")
+    cur = f"%m{phase}"
+    for i in range(12):
+        nxt = f"%c{phase}_{i}"
+        lines.append(f"  {nxt} =l xor {cur}, %p{phase}_{i}")
+        cur = nxt
+    lines.append(f"  %k{phase} =l call $mix3(l {cur}, l %h3, l %h0)")
+    lines.append(f"  %acc{phase+1} =l add %acc{phase}, %k{phase}")
+
+lines.append("  jmp @loop")
+lines.append("@loop")
+lines.append("  %idx =w phi @start 0, @loop %idx1")
+lines.append("  %lacc =l phi @start %acc4, @loop %lacc4")
+lines.append("  %lacc1 =l call $mix3(l %lacc, l %h0, l %h1)")
+lines.append("  %lacc2 =l call $mix3(l %lacc1, l %h2, l %h3)")
+lines.append("  %lacc3 =l add %lacc2, %h0")
+lines.append("  %lacc4 =l xor %lacc3, %h1")
+lines.append("  %idx1 =w add %idx, 1")
+lines.append("  %cond =w csltw %idx1, 8")
+lines.append("  jnz %cond, @loop, @done")
+lines.append("@done")
+lines.append("  %f1 =l add %lacc4, %h2")
+lines.append("  %f2 =l xor %f1, %h3")
+lines.append("  ret %f2")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 2. mixed_alloc_and_spill: alloc16, alloc8, alloc4 + mixed w/l/s/d spills
+lines = ["export function l $mixed_alloc_and_spill(l %x) {", "@start"]
+lines.append("  %a16 =l alloc16 32")
+lines.append("  %a8 =l alloc8 16")
+lines.append("  %a4 =l alloc4 4")
+lines.append("  storel %x, %a16")
+lines.append("  %a16_hi =l add %a16, 16")
+lines.append("  %x1 =l add %x, 99")
+lines.append("  storel %x1, %a16_hi")
+lines.append("  storel %x, %a8")
+lines.append("  %xw =w copy %x")
+lines.append("  storew %xw, %a4")
+lines.append("  %al_bad =l and %a16, 15")
+for i in range(10):
+    lines.append(f"  %vl{i} =l call $mix3(l %x, l {i+1}, l {i+11})")
+    lines.append(f"  %vw{i} =w copy %vl{i}")
+    lines.append(f"  %vd{i} =d sltof %vl{i}")
+    lines.append(f"  %vs{i} =s swtof %vw{i}")
+lines.append("  %z =l call $mix3(l %x, l 77, l 88)")
+cur = "%z"
+for i in range(10):
+    lines.append(f"  %dl{i} =l dtosi %vd{i}")
+    lines.append(f"  %sw{i} =w stosi %vs{i}")
+    lines.append(f"  %se{i} =l extsw %sw{i}")
+    lines.append(f"  %we{i} =l extsw %vw{i}")
+    lines.append(f"  %t0_{i} =l xor {cur}, %vl{i}")
+    lines.append(f"  %t1_{i} =l add %t0_{i}, %we{i}")
+    lines.append(f"  %t2_{i} =l xor %t1_{i}, %dl{i}")
+    lines.append(f"  %t3_{i} =l add %t2_{i}, %se{i}")
+    cur = f"%t3_{i}"
+lines.append("  %r16 =l loadl %a16")
+lines.append("  %r16h =l loadl %a16_hi")
+lines.append("  %r8 =l loadl %a8")
+lines.append("  %r4 =l loadsw %a4")
+lines.append(f"  %s1 =l add {cur}, %r16")
+lines.append("  %s2 =l xor %s1, %r16h")
+lines.append("  %s3 =l add %s2, %r8")
+lines.append("  %s4 =l xor %s3, %r4")
+lines.append("  %s5 =l or %s4, %al_bad")
+lines.append("  ret %s5")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 3. jtbl_loop_spill: jump-table loop with 18 live-across-call rotated phis
+N = 18
+lines = ["export function l $jtbl_loop_spill(l %seed, w %iters) {", "@start"]
+for i in range(N):
+    lines.append(f"  %init{i} =l call $mix3(l %seed, l {i}, l {i*7+3})")
+lines.append("  jmp @hdr")
+lines.append("@hdr")
+lines.append("  %n =w phi @start 0, @latch %n1")
+for i in range(N):
+    lines.append(f"  %v{i} =l phi @start %init{i}, @latch %nv{i}")
+lines.append("  %done =w csgew %n, %iters")
+lines.append("  jnz %done, @exit, @disp")
+lines.append("@disp")
+lines.append("  %tag =w and %n, 3")
+lines.append("  jtbl %tag, @arm0, @arm0, @arm1, @arm2, @arm3")
+for arm in range(4):
+    lines.append(f"@arm{arm}")
+    lines.append(f"  %a{arm} =l call $mix3(l %v{arm}, l %v{(arm+5)%N}, l {arm+10})")
+    lines.append("  jmp @latch")
+lines.append("@latch")
+lines.append("  %up =l phi @arm0 %a0, @arm1 %a1, @arm2 %a2, @arm3 %a3")
+for i in range(N):
+    if i == 0:
+        lines.append("  %nv0 =l xor %v1, %up")
+    else:
+        lines.append(f"  %nv{i} =l copy %v{(i + 1) % N}")
+lines.append("  %n1 =w add %n, 1")
+lines.append("  jmp @hdr")
+lines.append("@exit")
+cur = "%v0"
+for i in range(1, N):
+    lines.append(f"  %e{i} =l xor {cur}, %v{i}")
+    cur = f"%e{i}"
+lines.append(f"  ret {cur}")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 4. leaf_spill: pure leaf function with 20 simultaneously live values
+lines = ["export function l $leaf_spill(l %a, l %b) {", "@start"]
+for i in range(20):
+    lines.append(f"  %q{i} =l add %a, {i * 13 + 1}")
+    lines.append(f"  %r{i} =l mul %q{i}, %b")
+    lines.append(f"  %s{i} =l xor %r{i}, {i * 31 + 7}")
+cur = "%s0"
+for i in range(1, 20):
+    lines.append(f"  %u{i} =l add {cur}, %s{i}")
+    cur = f"%u{i}"
+lines.append(f"  ret {cur}")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 5. odd_base_alloc4: ONLY alloc4 4 (odd fn->firstspill = 1) + mixed 4B/8B spills
+lines = ["export function l $odd_base_alloc4(l %x) {", "@start"]
+lines.append("  %a4 =l alloc4 4")
+lines.append("  %xw =w copy %x")
+lines.append("  storew %xw, %a4")
+for i in range(12):
+    lines.append(f"  %ol{i} =l call $mix3(l %x, l {i+10}, l {i+20})")
+    lines.append(f"  %ow{i} =w copy %ol{i}")
+lines.append("  %oz =l call $mix3(l %x, l 301, l 302)")
+cur = "%oz"
+for i in range(12):
+    lines.append(f"  %oe{i} =l extsw %ow{i}")
+    lines.append(f"  %ox{i} =l xor {cur}, %ol{i}")
+    lines.append(f"  %oa{i} =l add %ox{i}, %oe{i}")
+    cur = f"%oa{i}"
+lines.append("  %r4 =l loadsw %a4")
+lines.append(f"  %res =l xor {cur}, %r4")
+lines.append("  ret %res")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 6. multiword_80: 2 sequential phases of 45 live-across-call values (= 90 spills)
+#    Exercises nwords >= 2 (>64 slots) and color_cap growth (>32 colors).
+lines = ["export function l $multiword_80(l %seed) {", "@start"]
+lines.append("  %acc0 =l copy %seed")
+for phase in range(2):
+    for i in range(45):
+        lines.append(f"  %w{phase}_{i} =l call $mix3(l %acc{phase}, l {phase*100+i}, l {i*3+5})")
+    cur = f"%acc{phase}"
+    for i in range(45):
+        lines.append(f"  %u{phase}_{i} =l xor {cur}, %w{phase}_{i}")
+        cur = f"%u{phase}_{i}"
+    lines.append(f"  %acc{phase+1} =l call $mix3(l {cur}, l {phase+1}, l 999)")
+lines.append("  ret %acc2")
+lines.append("}")
+out.append("\n".join(lines))
+
+# 7. vararg_dyn_div_shift: vararg + dynalloc + div/rem + variable shift + ctz/clz + dbgloc
+lines = ["export function l $vararg_dyn_div_shift(l %a, l %b, w %sh, l %dyn_sz, ...) {", "@start"]
+lines.append("  dbgloc 10, 1")
+lines.append("  %buf =l alloc8 %dyn_sz")
+lines.append("  storel %a, %buf")
+lines.append("  %dv0 =l and %b, 255")
+lines.append("  %dv =l or %dv0, 3")
+lines.append("  %sh_m =w and %sh, 31")
+for i in range(14):
+    lines.append(f"  dbgloc {20 + i}, 3")
+    lines.append(f"  %k{i} =l call $mix3(l %a, l %b, l {i+1})")
+lines.append("  dbgloc 40, 1")
+lines.append("  %q =l div %a, %dv")
+lines.append("  %rm =l rem %a, %dv")
+lines.append("  %s1 =l shl %q, %sh_m")
+lines.append("  %s2 =l sar %rm, %sh_m")
+lines.append("  %cz =l ctz %dv")
+lines.append("  %lz =l clz %dv")
+lines.append("  %t0 =l xor %s1, %s2")
+lines.append("  %t1 =l add %t0, %cz")
+lines.append("  %t2 =l xor %t1, %lz")
+cur = "%t2"
+for i in range(14):
+    lines.append(f"  %x{i} =l xor {cur}, %k{i}")
+    cur = f"%x{i}"
+lines.append("  %bval =l loadl %buf")
+lines.append(f"  %fin =l add {cur}, %bval")
+lines.append("  ret %fin")
+lines.append("}")
+out.append("\n".join(lines))
+
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+
+# 1. Verify all 6 targets with -K (backend contract check)
+for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -K -t "$TGT" -o "$TMP_DIR/$TGT.s" "$TMP_DIR/stress.ssa"
+done
+echo "p160: all 6 targets -K text emit ok"
+
+# 2. Verify all 5 --obj targets with -K
+for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
+  "$QBE" -K --obj -t "$TGT" -o "$TMP_DIR/$TGT.o" "$TMP_DIR/stress.ssa"
+done
+echo "p160: all 5 targets -K --obj emit ok"
+
+# 3. Verify amd64_sysv frame compaction and disp8(%rbp) placement on multi_phase_spill
+python3 - "$TMP_DIR/amd64_sysv.s" <<'PYEOF'
+import re, sys
+
+asm = open(sys.argv[1]).read()
+m = re.search(r'multi_phase_spill:.*?(?=/\* end function)', asm, re.S)
+assert m, "multi_phase_spill not found"
+body = m.group(0)
+sm = re.search(r'subq \$(\d+), %rsp', body)
+assert sm, "subq not found in multi_phase_spill"
+fsz = int(sm.group(1))
+disp8 = len(re.findall(r'-([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])\(%rbp\)', body))
+disp32 = len(re.findall(r'-(129|1[3-9][0-9]|[2-9][0-9]{2,})\(%rbp\)', body))
+print(f"p160: multi_phase_spill amd64_sysv frame={fsz}B, disp8(%rbp)={disp8}, disp32(%rbp)={disp32}")
+assert fsz <= 256, f"expected compacted frame <= 256B, got {fsz}B"
+assert disp8 > disp32, f"expected disp8 ({disp8}) > disp32 ({disp32})"
+PYEOF
+
+# 4. Differential execution against C reference on host (Linux x86_64/arm64 or macOS arm64)
+cat > "$TMP_DIR/driver.c" <<'CEOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t multi_phase_spill(int64_t seed);
+extern int64_t mixed_alloc_and_spill(int64_t x);
+extern int64_t jtbl_loop_spill(int64_t seed, int32_t iters);
+extern int64_t leaf_spill(int64_t a, int64_t b);
+extern int64_t odd_base_alloc4(int64_t x);
+extern int64_t multiword_80(int64_t seed);
+extern int64_t vararg_dyn_div_shift(int64_t a, int64_t b, int32_t sh, int64_t dyn_sz, ...);
+
+static int64_t ref_mix3(int64_t a, int64_t b, int64_t c) {
+    uint64_t t1 = (uint64_t)a * 1315423911ULL;
+    uint64_t t2 = t1 ^ (uint64_t)b;
+    uint64_t t3 = t2 + (uint64_t)c;
+    uint64_t t4 = t3 >> 7;
+    return (int64_t)(t3 ^ t4);
+}
+
+static int64_t ref_multi_phase_spill(int64_t seed) {
+    int64_t h0 = ref_mix3(seed, 1, 2);
+    int64_t h1 = ref_mix3(seed, 3, 4);
+    int64_t h2 = ref_mix3(seed, 5, 6);
+    int64_t h3 = ref_mix3(seed, 7, 8);
+    int64_t acc = seed;
+    for (int phase = 0; phase < 4; phase++) {
+        int64_t base = phase * 100;
+        int64_t p[12];
+        for (int i = 0; i < 12; i++)
+            p[i] = ref_mix3(acc, base + i, base + i + 17);
+        int64_t cur = ref_mix3(h0, h1, h2);
+        for (int i = 0; i < 12; i++)
+            cur ^= p[i];
+        int64_t k = ref_mix3(cur, h3, h0);
+        acc = (int64_t)((uint64_t)acc + (uint64_t)k);
+    }
+    int64_t lacc = acc;
+    for (int idx = 0; idx < 8; idx++) {
+        lacc = ref_mix3(lacc, h0, h1);
+        lacc = ref_mix3(lacc, h2, h3);
+        lacc = (int64_t)((uint64_t)lacc + (uint64_t)h0);
+        lacc ^= h1;
+    }
+    int64_t f1 = (int64_t)((uint64_t)lacc + (uint64_t)h2);
+    return f1 ^ h3;
+}
+
+static int64_t ref_mixed_alloc_and_spill(int64_t x) {
+    int64_t vl[10];
+    int32_t vw[10];
+    double vd[10];
+    float vs[10];
+    for (int i = 0; i < 10; i++) {
+        vl[i] = ref_mix3(x, i + 1, i + 11);
+        vw[i] = (int32_t)vl[i];
+        vd[i] = (double)vl[i];
+        vs[i] = (float)vw[i];
+    }
+    uint64_t cur = (uint64_t)ref_mix3(x, 77, 88);
+    for (int i = 0; i < 10; i++) {
+        int64_t dl = (int64_t)vd[i];
+        int32_t sw = (int32_t)vs[i];
+        cur ^= (uint64_t)vl[i];
+        cur += (uint64_t)(int64_t)vw[i];
+        cur ^= (uint64_t)dl;
+        cur += (uint64_t)(int64_t)sw;
+    }
+    cur += (uint64_t)x;
+    cur ^= (uint64_t)((uint64_t)x + 99ULL);
+    cur += (uint64_t)x;
+    cur ^= (uint64_t)(int64_t)(int32_t)x;
+    return (int64_t)cur;
+}
+
+static int64_t ref_jtbl_loop_spill(int64_t seed, int32_t iters) {
+    int64_t v[18];
+    for (int i = 0; i < 18; i++)
+        v[i] = ref_mix3(seed, i, i * 7 + 3);
+    for (int32_t n = 0; n < iters; n++) {
+        int arm = n & 3;
+        int64_t up = ref_mix3(v[arm], v[(arm + 5) % 18], arm + 10);
+        int64_t nv[18];
+        nv[0] = v[1] ^ up;
+        for (int i = 1; i < 18; i++)
+            nv[i] = v[(i + 1) % 18];
+        for (int i = 0; i < 18; i++)
+            v[i] = nv[i];
+    }
+    int64_t cur = v[0];
+    for (int i = 1; i < 18; i++)
+        cur ^= v[i];
+    return cur;
+}
+
+static int64_t ref_leaf_spill(int64_t a, int64_t b) {
+    uint64_t cur = 0;
+    for (int i = 0; i < 20; i++) {
+        uint64_t q = (uint64_t)a + (uint64_t)(i * 13 + 1);
+        uint64_t r = q * (uint64_t)b;
+        uint64_t s = r ^ (uint64_t)(i * 31 + 7);
+        cur = (i == 0) ? s : (cur + s);
+    }
+    return (int64_t)cur;
+}
+
+static int64_t ref_odd_base_alloc4(int64_t x) {
+    int64_t ol[12];
+    int32_t ow[12];
+    for (int i = 0; i < 12; i++) {
+        ol[i] = ref_mix3(x, i + 10, i + 20);
+        ow[i] = (int32_t)ol[i];
+    }
+    uint64_t cur = (uint64_t)ref_mix3(x, 301, 302);
+    for (int i = 0; i < 12; i++) {
+        cur ^= (uint64_t)ol[i];
+        cur += (uint64_t)(int64_t)ow[i];
+    }
+    cur ^= (uint64_t)(int64_t)(int32_t)x;
+    return (int64_t)cur;
+}
+
+static int64_t ref_multiword_80(int64_t seed) {
+    int64_t acc = seed;
+    for (int phase = 0; phase < 2; phase++) {
+        int64_t w[45];
+        for (int i = 0; i < 45; i++)
+            w[i] = ref_mix3(acc, phase * 100 + i, i * 3 + 5);
+        int64_t cur = acc;
+        for (int i = 0; i < 45; i++)
+            cur ^= w[i];
+        acc = ref_mix3(cur, phase + 1, 999);
+    }
+    return acc;
+}
+
+static int64_t ref_vararg_dyn_div_shift(int64_t a, int64_t b, int32_t sh) {
+    int64_t dv = (b & 255) | 3;
+    int32_t sh_m = sh & 31;
+    int64_t q = a / dv;
+    int64_t rm = a % dv;
+    uint64_t s1 = (uint64_t)q << sh_m;
+    int64_t s2 = rm >> sh_m;
+    int64_t cz = __builtin_ctzll((unsigned long long)dv);
+    int64_t lz = __builtin_clzll((unsigned long long)dv);
+    uint64_t cur = (s1 ^ (uint64_t)s2) + (uint64_t)cz;
+    cur ^= (uint64_t)lz;
+    for (int i = 0; i < 14; i++)
+        cur ^= (uint64_t)ref_mix3(a, b, i + 1);
+    cur += (uint64_t)a;
+    return (int64_t)cur;
+}
+
+int main(void) {
+    const int64_t seeds[] = {0, 1, -1, 42, 0x123456789abcdefLL, -0x76543210fedcba9LL};
+    for (size_t i = 0; i < sizeof(seeds)/sizeof(seeds[0]); i++) {
+        int64_t s = seeds[i];
+        int64_t g1 = multi_phase_spill(s), e1 = ref_multi_phase_spill(s);
+        if (g1 != e1) { fprintf(stderr, "FAIL multi_phase_spill(%lld): got %lld want %lld\n", (long long)s, (long long)g1, (long long)e1); return 1; }
+        int64_t g2 = mixed_alloc_and_spill(s), e2 = ref_mixed_alloc_and_spill(s);
+        if (g2 != e2) { fprintf(stderr, "FAIL mixed_alloc_and_spill(%lld): got %lld want %lld\n", (long long)s, (long long)g2, (long long)e2); return 1; }
+        for (int32_t it = 0; it <= 25; it += 5) {
+            int64_t g3 = jtbl_loop_spill(s, it), e3 = ref_jtbl_loop_spill(s, it);
+            if (g3 != e3) { fprintf(stderr, "FAIL jtbl_loop_spill(%lld,%d): got %lld want %lld\n", (long long)s, it, (long long)g3, (long long)e3); return 1; }
+        }
+        int64_t g4 = leaf_spill(s, s * 3 + 7), e4 = ref_leaf_spill(s, s * 3 + 7);
+        if (g4 != e4) { fprintf(stderr, "FAIL leaf_spill(%lld): got %lld want %lld\n", (long long)s, (long long)g4, (long long)e4); return 1; }
+        int64_t g5 = odd_base_alloc4(s), e5 = ref_odd_base_alloc4(s);
+        if (g5 != e5) { fprintf(stderr, "FAIL odd_base_alloc4(%lld): got %lld want %lld\n", (long long)s, (long long)g5, (long long)e5); return 1; }
+        int64_t g6 = multiword_80(s), e6 = ref_multiword_80(s);
+        if (g6 != e6) { fprintf(stderr, "FAIL multiword_80(%lld): got %lld want %lld\n", (long long)s, (long long)g6, (long long)e6); return 1; }
+        int64_t g7 = vararg_dyn_div_shift(s, s * 5 + 17, (int32_t)(i * 3 + 1), 32, 111LL, 222LL);
+        int64_t e7 = ref_vararg_dyn_div_shift(s, s * 5 + 17, (int32_t)(i * 3 + 1));
+        if (g7 != e7) { fprintf(stderr, "FAIL vararg_dyn_div_shift(%lld): got %lld want %lld\n", (long long)s, (long long)g7, (long long)e7); return 1; }
+    }
+    puts("p160 differential ok (7 functions x 6 seeds)");
+    return 0;
+}
+CEOF
+
+HOST_S="$(uname -s)"
+HOST_M="$(uname -m)"
+HOST_TGT=""
+case "$HOST_S/$HOST_M" in
+  Linux/x86_64|Linux/amd64)    HOST_TGT="amd64_sysv" ;;
+  Linux/aarch64|Linux/arm64)   HOST_TGT="arm64" ;;
+  Darwin/arm64|Darwin/aarch64) HOST_TGT="arm64_apple" ;;
+esac
+
+if [ -n "$HOST_TGT" ]; then
+  "$CC_BIN" -O2 "$TMP_DIR/driver.c" "$TMP_DIR/$HOST_TGT.o" -o "$TMP_DIR/run_obj"
+  "$TMP_DIR/run_obj"
+  "$CC_BIN" -O2 "$TMP_DIR/driver.c" "$TMP_DIR/$HOST_TGT.s" -o "$TMP_DIR/run_asm"
+  "$TMP_DIR/run_asm"
+fi
+
+# 5. ASan + UBSan QBE replay across all 6 targets (-K) and 5 --obj targets
+QBE_SAN=""
+if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
+  QBE_SAN="$PION_QBE_SAN"
+else
+  SAN_RC=0
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$TMP_DIR/sanq" || SAN_RC=$?
+  if [ "$SAN_RC" -eq 0 ]; then
+    QBE_SAN="$TMP_DIR/sanq/qbe"
+  elif [ "$SAN_RC" -ne 77 ]; then
+    echo "FAIL: p160 ASan+UBSan QBE build failed (exit $SAN_RC)" >&2
+    exit 1
+  fi
+fi
+
+if [ -n "$QBE_SAN" ] && [ -x "$QBE_SAN" ]; then
+  if [ "$HOST_S" = "Darwin" ]; then
+    export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
+  else
+    export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
+  fi
+  export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+  for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win rv64; do
+    "$QBE_SAN" -K -t "$TGT" -o /dev/null "$TMP_DIR/stress.ssa" 2>"$TMP_DIR/san.err"
+    if [ -s "$TMP_DIR/san.err" ]; then
+      echo "FAIL: p160 QBE_SAN -K -t $TGT produced stderr:" >&2
+      cat "$TMP_DIR/san.err" >&2
+      exit 1
+    fi
+  done
+  for TGT in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
+    "$QBE_SAN" -K --obj -t "$TGT" -o /dev/null "$TMP_DIR/stress.ssa" 2>"$TMP_DIR/san.err"
+    if [ -s "$TMP_DIR/san.err" ]; then
+      echo "FAIL: p160 QBE_SAN -K --obj -t $TGT produced stderr:" >&2
+      cat "$TMP_DIR/san.err" >&2
+      exit 1
+    fi
+  done
+  echo "p160: ASan+UBSan QBE 6x -K + 5x --obj ok (stderr empty)"
+fi
+
+echo "PASS: p160_qbe_spill_slot_color"
