@@ -2273,3 +2273,183 @@ test "pir chained ret_epis share prefix drops in O(N) across returns, moves, clo
   let wb = emit_wasm_from_ssa(wasm_ssa)
   assert_true(wb.length() > 8 && wb[0] == b'\x00' && wb[1] == b'a' && wb[2] == b's' && wb[3] == b'm', "wasm32 emit_wasm_from_ssa must produce valid wasm binary")
 }
+
+///|
+test "pir_match_niche_option_mut_field_rc_elision" {
+  let src =
+    #|struct DomNode {
+    #|  tag : String
+    #|  mut parent : Option[DomNode]
+    #|  imm_opt : Option[DomNode]
+    #|  mut int_opt : Option[Int]
+    #|  mut pair_opt : Option[(String, String)]
+    #|}
+    #|
+    #|fn mk_node(t : String) -> DomNode {
+    #|  let p = DomNode::{ tag: t + "_p", parent: None, imm_opt: None, int_opt: Some(7), pair_opt: None }
+    #|  DomNode::{ tag: t, parent: Some(p), imm_opt: Some(p), int_opt: Some(9), pair_opt: Some((t + "_a", t + "_b")) }
+    #|}
+    #|
+    #|pub fn element_parent(n : DomNode) -> Option[DomNode] {
+    #|  let p = match n.parent {
+    #|    Some(p) => p
+    #|    None => return None
+    #|  }
+    #|  Some(p)
+    #|}
+    #|
+    #|pub fn imm_opt_len(n : DomNode) -> Int {
+    #|  match n.imm_opt {
+    #|    Some(p) => p.tag.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn overwrite_in_some(n : DomNode) -> Int {
+    #|  match n.parent {
+    #|    Some(p) => {
+    #|      n.parent = None
+    #|      p.tag.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn temp_host_match(t : String) -> Int {
+    #|  match mk_node(t).parent {
+    #|    Some(p) => p.tag.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn non_niche_int_opt(n : DomNode) -> Int {
+    #|  match n.int_opt {
+    #|    Some(v) => v + 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn nested_pair_opt(n : DomNode) -> Int {
+    #|  match n.pair_opt {
+    #|    Some((a, b)) => {
+    #|      n.pair_opt = None
+    #|      a.length() + b.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|enum EitherStr { Left(String); Right(String) }
+    #|struct OuterDom { mid : DomNode; mut either_opt : Option[EitherStr] }
+    #|struct GBox[T] { mut item : Option[T] }
+    #|
+    #|pub fn eis_parent_len(n : DomNode) -> Int {
+    #|  if n.parent is Some(p) {
+    #|    n.parent = None
+    #|    p.tag.length()
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|pub fn try_parent_opt(n : DomNode) -> Option[DomNode] {
+    #|  let p = n.parent?
+    #|  Some(p)
+    #|}
+    #|
+    #|pub fn two_level_parent_ow(o : OuterDom) -> Int {
+    #|  match o.mid.parent {
+    #|    Some(p) => {
+    #|      o.mid.parent = None
+    #|      p.tag.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|pub fn or_pat_ow(o : OuterDom) -> Int {
+    #|  match o.either_opt {
+    #|    Some(Left(a)) | Some(Right(a)) => {
+    #|      o.either_opt = None
+    #|      a.length()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn gbox_take[T](g : GBox[T]) -> Option[T] {
+    #|  let v = match g.item {
+    #|    Some(x) => x
+    #|    None => return None
+    #|  }
+    #|  Some(v)
+    #|}
+    #|
+    #|pub fn gbox_dom_take(g : GBox[DomNode]) -> Option[DomNode] {
+    #|  gbox_take(g)
+    #|}
+    #|
+    #|pub fn main() -> Int {
+    #|  let n = mk_node("div")
+    #|  let k = match element_parent(n) { Some(p) => p.tag.length(); None => 0 }
+    #|  let o = OuterDom::{ mid: mk_node("mid"), either_opt: Some(Left("hi")) }
+    #|  let gb = GBox::{ item: Some(mk_node("g")) }
+    #|  let k2 = match try_parent_opt(n) { Some(p) => p.tag.length(); None => 0 }
+    #|  let k3 = match gbox_dom_take(gb) { Some(p) => p.tag.length(); None => 0 }
+    #|  k + k2 + k3 + imm_opt_len(n) + overwrite_in_some(n) + temp_host_match("span") + non_niche_int_opt(n) + nested_pair_opt(n) + eis_parent_len(mk_node("e")) + two_level_parent_ow(o) + or_pat_ow(o)
+    #|}
+  let cr = qso_chk("nopt", src, [], [])
+  let ssa = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, true, [], true, "", false).ssa
+  // 1. element_parent: None arm has 0 rc_inc/rc_dec; Some(p) arm has exactly 1 rc_inc and 0 rc_dec (moved into return).
+  let f_ep = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_element_parent")
+  assert_true(f_ep.length() > 0, "missing element_parent")
+  let ep_inc = qso_count_substr(f_ep, "pion_rc_inc")
+  let ep_dec = qso_count_substr(f_ep, "pion_rc_dec")
+  assert_true(ep_inc == 1 && ep_dec == 0, "element_parent expected inc=1 dec=0, got inc=" + ep_inc.to_string() + " dec=" + ep_dec.to_string() + ":\n" + f_ep)
+  // 2. Immutable local's immutable Option field stays 0 rc_inc / 0 rc_dec (no regression).
+  let f_imm = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_imm_opt_len")
+  assert_true(f_imm.length() > 0, "missing imm_opt_len")
+  let imm_inc = qso_count_substr(f_imm, "pion_rc_inc")
+  let imm_dec = qso_count_substr(f_imm, "pion_rc_dec")
+  assert_true(imm_inc == 0 && imm_dec == 0, "imm_opt_len expected inc=0 dec=0, got inc=" + imm_inc.to_string() + " dec=" + imm_dec.to_string() + ":\n" + f_imm)
+  // 3. Overwrite in Some(p): rc_inc(p) happens in Some arm BEFORE `n.parent = None` storel 0, and exactly 1 rc_inc total.
+  let f_ow = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_overwrite_in_some")
+  assert_true(f_ow.length() > 0, "missing overwrite_in_some")
+  let ow_inc = qso_count_substr(f_ow, "pion_rc_inc")
+  assert_true(ow_inc == 1, "overwrite_in_some expected inc=1, got " + ow_inc.to_string() + ":\n" + f_ow)
+  let pos_inc = qso_find_substr(f_ow, "pion_rc_inc")
+  let pos_store = qso_find_substr(f_ow, "storel 0, ")
+  assert_true(pos_inc >= 0 && pos_store >= 0 && pos_inc < pos_store, "overwrite_in_some must retain p before clearing n.parent:\n" + f_ow)
+  // 4. Temp host `mk_node(t).parent`: retains p in Some arm and drops temp host.
+  let f_th = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_temp_host_match")
+  assert_true(f_th.length() > 0, "missing temp_host_match")
+  let th_inc = qso_count_substr(f_th, "pion_rc_inc")
+  let th_dec = qso_count_substr(f_th, "pion_rc_dec")
+  assert_true(th_inc == 1 && th_dec >= 2, "temp_host_match expected inc=1 dec>=2, got inc=" + th_inc.to_string() + " dec=" + th_dec.to_string() + ":\n" + f_th)
+  // 5. Non-niche Option[Int] and nested Some((a, b)) compile cleanly and retain nested bindings.
+  let f_ni = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_non_niche_int_opt")
+  assert_true(f_ni.length() > 0, "missing non_niche_int_opt")
+  let f_np = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_nested_pair_opt")
+  assert_true(f_np.length() > 0, "missing nested_pair_opt")
+  let np_inc = qso_count_substr(f_np, "pion_rc_inc")
+  assert_true(np_inc == 2, "nested_pair_opt expected inc=2, got " + np_inc.to_string() + ":\n" + f_np)
+  // 6. EIs, `?` (lb_try), 2-level `o.mid.parent`, or-pattern, and generic `GBox[DomNode]`.
+  let f_eis = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_eis_parent_len")
+  assert_true(f_eis.length() > 0, "missing eis_parent_len")
+  assert_eq(qso_count_substr(f_eis, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_eis, "pion_rc_inc") < qso_find_substr(f_eis, "storel 0, "), "eis_parent_len must retain p before overwrite:\n" + f_eis)
+  let f_try = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_try_parent_opt")
+  assert_true(f_try.length() > 0, "missing try_parent_opt")
+  assert_eq(qso_count_substr(f_try, "pion_rc_inc"), 1)
+  assert_eq(qso_count_substr(f_try, "pion_rc_dec"), 0)
+  let f_2l = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_two_level_parent_ow")
+  assert_true(f_2l.length() > 0, "missing two_level_parent_ow")
+  assert_eq(qso_count_substr(f_2l, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_2l, "pion_rc_inc") < qso_find_substr(f_2l, "storel 0, "), "two_level_parent_ow must retain p before overwrite:\n" + f_2l)
+  let f_or = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_or_pat_ow")
+  assert_true(f_or.length() > 0, "missing or_pat_ow")
+  assert_eq(qso_count_substr(f_or, "pion_rc_inc"), 1)
+  assert_true(qso_find_substr(f_or, "pion_rc_inc") < qso_find_substr(f_or, "storel 0, "), "or_pat_ow must retain a before overwrite:\n" + f_or)
+  let f_gb = qso_extract_fn(ssa, "$pion_pkg_nopt_fn_gbox_dom_take")
+  assert_true(f_gb.length() > 0, "missing gbox_dom_take")
+}

@@ -296,6 +296,169 @@ fn adv_aliased_mut_field(seed : Int) -> Int {
   let r2 = if k2 == "na_" + seed.to_string() { 2 } else { 0 }
   r1 + r2
 }
+
+struct NicheDom {
+  tag : String
+  mut parent : Option[NicheDom]
+  mut pair : Option[(String, String)]
+}
+
+fn mk_niche_dom(seed : Int) -> NicheDom {
+  let p = NicheDom::{ tag: "par_" + seed.to_string(), parent: None, pair: None }
+  NicheDom::{
+    tag: "cur_" + seed.to_string(),
+    parent: Some(p),
+    pair: Some(("la_" + seed.to_string(), "rb_" + seed.to_string())),
+  }
+}
+
+fn niche_dom_parent(n : NicheDom) -> Option[NicheDom] {
+  let p = match n.parent {
+    Some(p) => p
+    None => return None
+  }
+  Some(p)
+}
+
+// Adversarial UAF #9: niche Option mut-field match with immediate arm overwrite,
+// temporary host, nested tuple payload, and moved return.
+fn adv_niche_opt_mut_match(seed : Int) -> Int {
+  let n = mk_niche_dom(seed)
+  let r0 = match niche_dom_parent(n) {
+    Some(p) => if p.tag == "par_" + seed.to_string() { 1 } else { 0 }
+    None => 0
+  }
+  let r1 = match n.parent {
+    Some(p) => {
+      n.parent = None
+      if p.tag == "par_" + seed.to_string() { 2 } else { 0 }
+    }
+    None => 0
+  }
+  let r2 = match n.parent {
+    Some(_) => 100
+    None => 4
+  }
+  let r3 = match mk_niche_dom(seed + 1).parent {
+    Some(p) => if p.tag == "par_" + (seed + 1).to_string() { 8 } else { 0 }
+    None => 0
+  }
+  let r4 = match n.pair {
+    Some((a, b)) => {
+      n.pair = None
+      if a == "la_" + seed.to_string() && b == "rb_" + seed.to_string() { 16 } else { 0 }
+    }
+    None => 0
+  }
+  // EIs, `?` (lb_try), 2-level `o.mid.parent` overwrite, or-pattern overwrite, and generic `GBox[T]`.
+  let n2 = mk_niche_dom(seed + 2)
+  let r5 = if n2.parent is Some(p) {
+    n2.parent = None
+    if p.tag == "par_" + (seed + 2).to_string() { 32 } else { 0 }
+  } else {
+    0
+  }
+  let r6 = match niche_dom_try_parent(mk_niche_dom(seed + 3)) {
+    Some(p) => if p.tag == "par_" + (seed + 3).to_string() { 64 } else { 0 }
+    None => 0
+  }
+  let o2 = OuterNicheDom::{ mid: mk_niche_dom(seed + 4), eopt: Some(NicheEither::Right("or_" + seed.to_string())) }
+  let r7 = match o2.mid.parent {
+    Some(p) => {
+      o2.mid.parent = None
+      if p.tag == "par_" + (seed + 4).to_string() { 128 } else { 0 }
+    }
+    None => 0
+  }
+  let r8 = match o2.eopt {
+    Some(NicheEither::Left(s)) | Some(NicheEither::Right(s)) => {
+      o2.eopt = None
+      if s == "or_" + seed.to_string() { 256 } else { 0 }
+    }
+    None => 0
+  }
+  let gb = NicheGBox::{ item: Some(mk_niche_dom(seed + 5)) }
+  let r9 = match niche_gbox_get(gb) {
+    Some(p) => if p.tag == "cur_" + (seed + 5).to_string() { 512 } else { 0 }
+    None => 0
+  }
+  // Weak/Strong EIs early-release regressions (w1_field, w2_field_and, w3_boxed_clean).
+  let w1_ok = adv_weak_eis_w1_field()
+  let w2_ok = adv_weak_eis_w2_field_and()
+  let w3_ok = adv_weak_eis_w3_boxed_clean()
+  if !w1_ok { panic("weak EIs early release regression: w1_field") }
+  if !w2_ok { panic("weak EIs early release regression: w2_field_and") }
+  if !w3_ok { panic("weak EIs early release regression: w3_boxed_clean") }
+  r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
+}
+
+enum NicheEither { Left(String); Right(String) }
+struct OuterNicheDom { mid : NicheDom; mut eopt : Option[NicheEither] }
+struct NicheGBox[T] { mut item : Option[T] }
+
+fn niche_dom_try_parent(n : NicheDom) -> Option[NicheDom] {
+  let p = n.parent?
+  Some(p)
+}
+
+fn niche_gbox_get[T](g : NicheGBox[T]) -> Option[T] {
+  let v = match g.item {
+    Some(x) => x
+    None => return None
+  }
+  Some(v)
+}
+
+struct WeakResBox { mut opt : Option[Result[Int, Strong[Int]]] }
+struct WeakOkBox { mut opt : Option[Result[Strong[Int], Int]] }
+struct WeakNicheBox { mut opt : Option[Strong[Int]] }
+
+fn adv_weak_eis_w1_field() -> Bool {
+  let (b, w) = {
+    let s = Strong::new(42)
+    let w = s.downgrade()
+    (WeakResBox::{ opt: Some(Err(s)) }, w)
+  }
+  if b.opt is Some(Ok(x)) {
+    x == -1
+  } else {
+    b.opt = None
+    !w.is_alive()
+  }
+}
+
+fn adv_weak_eis_w2_field_and() -> Bool {
+  let (b, w) = {
+    let s = Strong::new(42)
+    let w = s.downgrade()
+    (WeakOkBox::{ opt: Some(Ok(s)) }, w)
+  }
+  if b.opt is Some(Ok(x)) && x.get() == 999 {
+    false
+  } else {
+    b.opt = None
+    !w.is_alive()
+  }
+}
+
+fn adv_weak_eis_w3_boxed_clean() -> Bool {
+  let mut b = WeakNicheBox::{ opt: None }
+  let w = {
+    let s = Strong::new(77)
+    let w = s.downgrade()
+    b = WeakNicheBox::{ opt: Some(s) }
+    w
+  }
+  let keep = fn() -> Int {
+    if b.opt is Some(_) { 1 } else { 0 }
+  }
+  if b.opt is None {
+    keep() == -1
+  } else {
+    b = WeakNicheBox::{ opt: None }
+    !w.is_alive() && keep() == 0
+  }
+}
 """)
 
 # 70-field struct crossing the 63-slot chunk boundary for batched constant reset.
@@ -394,6 +557,7 @@ pub fn main(world : World) -> Int {
   total = total + adv_forin_local_mut(7)
   total = total + adv_chained_subborrow(8)
   total = total + adv_aliased_mut_field(9)
+  total = total + adv_niche_opt_mut_match(10)
 
   // 70-field reset test (shared ref + aliased field read before batched reset + heap strings + None + NaN)
   let shared = "shared_val_" + total.to_string()

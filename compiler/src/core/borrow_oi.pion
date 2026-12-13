@@ -13,9 +13,10 @@
 ///|
 ///| Tarjan memoizes non-generic same-file PIR summaries on `QbeGen.own_rel`.
 ///| Sibling units use checked PIR summaries for both direct and Tarjan edges.
-///| A direct cross-package call can use trusted PIR-backed `#feff` facts. A
-///| cross-package edge reached through Tarjan contributes `!T`. Missing or
-///| opaque summaries, generic calls (`targs`/`dicts`),
+///| Cross-package calls (direct and Tarjan leaf edges; package dependencies are
+///| acyclic) use trusted PIR-backed `@pir-v1` facts via `borrow_oi_xpkg_eff`
+///| and fail closed to `!T` on missing/untrusted/opaque/generic/HOF entries.
+///| Missing or opaque summaries, generic calls (`targs`/`dicts`),
 ///| `#thread_local` reads (`CConst`), `*.take*` uniqueness builtins, sync/concurrency
 ///| primitives, closures/dyn calls, `ext:` calls, and custom `Eq` (`==`/`!=`,
 ///| including lowered `match` constant patterns) all map to `!T`.
@@ -565,7 +566,8 @@ fn borrow_oi_heap_only(s : Array[String]) -> Array[String] {
 
 ///|
 /// Only same-file non-generic bodies are lowered here. On `None`, Tarjan
-/// consults typed sibling summaries for non-generic calls and uses `!T` otherwise.
+/// consults typed sibling summaries or trusted cross-package `@pir-v1` facts
+/// for non-generic leaf calls, and uses `!T` otherwise.
 fn borrow_oi_lower(g : QbeGen, lg : LG, key : String) -> Option[LFnDef] {
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
@@ -597,7 +599,12 @@ struct BorrowOiTarjan {
 }
 
 ///|
-fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth : Int) -> Unit {
+fn borrow_oi_own_rel_key(key : String, allow_xpkg : Bool) -> String {
+  if allow_xpkg { key } else { "L|" + key }
+}
+
+///|
+fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth : Int, allow_xpkg : Bool) -> Unit {
   let n = st.next[0]
   st.next[0] = n + 1
   st.idx.set(key, n)
@@ -618,12 +625,17 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
     Some(lfn) => borrow_oi_block_eff(g, lg, lfn.body, eff, ctx, 0)
     None =>
       match pir_lookup_citem_fn(g, lg, key) {
-        Some((cpkg, item, _, cfi)) =>
+        Some((cpkg, item, ctc, cfi)) =>
           if cpkg == g.tc.pkg_name &&
             !pir_same_file_allowed(g, cpkg, item) &&
             cfi.decl.type_params.length() == 0 &&
             cfi.decl.type_bounds.length() == 0 {
             borrow_oi_union_seen(eff, eff_seen, unit_typed_feff_resolve_oi(g, item))
+          } else if allow_xpkg &&
+            cpkg != g.tc.pkg_name &&
+            cfi.decl.type_params.length() == 0 &&
+            cfi.decl.type_bounds.length() == 0 {
+            borrow_oi_union_seen(eff, eff_seen, borrow_oi_xpkg_eff(ctc, item))
           } else {
             borrow_oi_set_top(eff)
           }
@@ -635,7 +647,8 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
     if borrow_oi_is_top(eff) {
       break
     }
-    match g.own_rel.get(c) {
+    let c_ckey = borrow_oi_own_rel_key(c, allow_xpkg)
+    match g.own_rel.get(c_ckey) {
       Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
       None =>
       if !st.idx.contains(c) {
@@ -643,8 +656,8 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
           borrow_oi_set_top(eff)
           break
         }
-        borrow_oi_tj(g, lg, c, st, tj_depth + 1)
-        match g.own_rel.get(c) {
+        borrow_oi_tj(g, lg, c, st, tj_depth + 1, allow_xpkg)
+        match g.own_rel.get(c_ckey) {
           Some(r) => borrow_oi_union_seen(eff, eff_seen, r)
           None => {
             let lc = st.low.get(c).unwrap_or(n)
@@ -676,7 +689,7 @@ fn borrow_oi_tj(g : QbeGen, lg : LG, key : String, st : BorrowOiTarjan, tj_depth
     }
     let h = borrow_oi_heap_only(all)
     for m in members {
-      g.own_rel.set(m, h)
+      g.own_rel.set(borrow_oi_own_rel_key(m, allow_xpkg), h)
     }
   }
 }
@@ -722,8 +735,12 @@ pub fn borrow_oi_xpkg_eff(ctc : TypeChecker, item : String) -> Array[String] {
 /// Release effects of a same-package non-generic user function (memoized per `QbeGen`).
 /// Same-file callees use Tarjan SCC PIR summaries; same-package sibling-file callees
 /// return the merged type-checked PIR effect array (`A:*`+`G:*`, `F:*.field`, or `!T`).
-fn borrow_oi_rel(g : QbeGen, lg : LG, key : String) -> Array[String] {
-  match g.own_rel.get(key) {
+/// When `allow_xpkg` is true (codegen), cross-package leaf callees consult trusted
+/// `@pir-v1` facts via `borrow_oi_xpkg_eff`; `.pionstub` export passes `false` so
+/// exported stub summaries never bake in upstream package body facts.
+fn borrow_oi_rel_ex(g : QbeGen, lg : LG, key : String, allow_xpkg : Bool) -> Array[String] {
+  let ckey = borrow_oi_own_rel_key(key, allow_xpkg)
+  match g.own_rel.get(ckey) {
     Some(r) => return r
     None => ()
   }
@@ -735,14 +752,24 @@ fn borrow_oi_rel(g : QbeGen, lg : LG, key : String) -> Array[String] {
         } else {
           unit_typed_feff_resolve_oi(g, item)
         }
-        g.own_rel.set(key, r)
+        g.own_rel.set(ckey, r)
         return r
       }
     None => ()
   }
   let st = BorrowOiTarjan::{ idx: Map([]), low: Map([]), stack: [], on: Map([]), eff: Map([]), next: [0] }
-  borrow_oi_tj(g, lg, key, st, 0)
-  g.own_rel.get(key).unwrap_or([BORROW_OI_TOP])
+  borrow_oi_tj(g, lg, key, st, 0, allow_xpkg)
+  g.own_rel.get(ckey).unwrap_or([BORROW_OI_TOP])
+}
+
+///|
+fn borrow_oi_rel(g : QbeGen, lg : LG, key : String) -> Array[String] {
+  borrow_oi_rel_ex(g, lg, key, true)
+}
+
+///|
+fn borrow_oi_rel_local(g : QbeGen, lg : LG, key : String) -> Array[String] {
+  borrow_oi_rel_ex(g, lg, key, false)
 }
 
 ///|
