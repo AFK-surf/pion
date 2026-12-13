@@ -2080,3 +2080,196 @@ test "qbe_size_opt_headerless_stack_aggs" {
   let fw = qso_extract_fn(wasm_ssa, "$pion_pkg_app_fn_use_struct_local")
   assert_true(fw.length() > 0 && (fw.contains("__pion_rtw2_stk_box") || fw.contains("__pion_rtw2_stk_hdr")), "wasm32 must keep 24B stack header:\n" + fw)
 }
+
+///|
+test "pir chained ret_epis share prefix drops in O(N) across returns, moves, closures, sret and unit" {
+  let src =
+    #|val struct BigBox {
+    #|  a : String
+    #|  b : String
+    #|  c : String
+    #|  d : String
+    #|}
+    #|
+    #|fn mk(tag : String, n : Int) -> String {
+    #|  tag + "_" + n.to_string()
+    #|}
+    #|
+    #|fn ladder_let_mut(k : Int) -> Int {
+    #|  let s0 = mk("a", k)
+    #|  let mut s1 = mk("b", k)
+    #|  if k == 2 { return s0.length() + s1.length() }
+    #|  let s2 = mk("c", k)
+    #|  let s3 = mk("d", k)
+    #|  let mut s4 = mk("e", k)
+    #|  if k == 5 { s1 = mk("b2", k); return s2.length() + s4.length() }
+    #|  let s5 = mk("f", k)
+    #|  let s6 = mk("g", k)
+    #|  let s7 = mk("h", k)
+    #|  let s8 = mk("i", k)
+    #|  let mut s9 = mk("j", k)
+    #|  if k == 10 { s4 = mk("e2", k); return s5.length() + s9.length() }
+    #|  let s10 = mk("k", k)
+    #|  let s11 = mk("l", k)
+    #|  let s12 = mk("m", k)
+    #|  let s13 = mk("n", k)
+    #|  let s14 = mk("o", k)
+    #|  let s15 = mk("p", k)
+    #|  let s16 = mk("q", k)
+    #|  let s17 = mk("r", k)
+    #|  let s18 = mk("s", k)
+    #|  let s19 = mk("t", k)
+    #|  if k == 20 { s9 = mk("j2", k); return s10.length() + s19.length() }
+    #|  s0.length() + s1.length() + s2.length() + s3.length() + s4.length() +
+    #|  s5.length() + s6.length() + s7.length() + s8.length() + s9.length() +
+    #|  s10.length() + s11.length() + s12.length() + s13.length() + s14.length() +
+    #|  s15.length() + s16.length() + s17.length() + s18.length() + s19.length()
+    #|}
+    #|
+    #|fn move_last_and_mid(k : Int) -> String {
+    #|  let a = mk("m0", k)
+    #|  let b = mk("m1", k)
+    #|  let c = mk("m2", k)
+    #|  if k == 1 { return c }
+    #|  let d = mk("m3", k)
+    #|  let e = mk("m4", k)
+    #|  let f = mk("m5", k)
+    #|  if k == 2 { return c }
+    #|  if k == 3 { return f }
+    #|  let g = mk("m6", k)
+    #|  let h = mk("m7", k)
+    #|  if k == 4 { return d }
+    #|  let res = a + b + g + h + e
+    #|  res
+    #|}
+    #|
+    #|fn make_closure_early_ret() -> (Int) -> Int {
+    #|  fn(x : Int) -> Int {
+    #|    let a = mk("c0", x)
+    #|    let b = mk("c1", x)
+    #|    if x == 1 { return a.length() + b.length() }
+    #|    let c = mk("c2", x)
+    #|    let d = mk("c3", x)
+    #|    if x == 2 { return c.length() + d.length() }
+    #|    let e = mk("c4", x)
+    #|    let g = mk("c5", x)
+    #|    a.length() + b.length() + c.length() + d.length() + e.length() + g.length()
+    #|  }
+    #|}
+    #|
+    #|fn sret_res_early(k : Int) -> Result[String, String] {
+    #|  let a = mk("r0", k)
+    #|  let b = mk("r1", k)
+    #|  if k == 1 { return Err(a) }
+    #|  let c = mk("r2", k)
+    #|  let d = mk("r3", k)
+    #|  if k == 2 { return Ok(d) }
+    #|  let e = mk("r4", k)
+    #|  let f = mk("r5", k)
+    #|  Ok(b + c + e + f)
+    #|}
+    #|
+    #|fn sret_big_early(k : Int) -> BigBox {
+    #|  let a = mk("b0", k)
+    #|  let b = mk("b1", k)
+    #|  if k == 1 { return BigBox::{ a: mk("x", k), b: mk("y", k), c: mk("z", k), d: mk("w", k) } }
+    #|  let c = mk("b2", k)
+    #|  let d = mk("b3", k)
+    #|  if k == 2 { return BigBox::{ a: mk("p", k), b: mk("q", k), c: mk("r", k), d: mk("s", k) } }
+    #|  let e = mk("b4", k)
+    #|  let f = mk("b5", k)
+    #|  BigBox::{ a: a + e, b: b + f, c: c, d: d }
+    #|}
+    #|
+    #|fn unit_early(k : Int, acc : Array[Int]) -> Unit {
+    #|  let a = mk("u0", k)
+    #|  let b = mk("u1", k)
+    #|  if k == 1 { acc.push(a.length() + b.length()); return }
+    #|  let c = mk("u2", k)
+    #|  let d = mk("u3", k)
+    #|  if k == 2 { acc.push(c.length() + d.length()); return }
+    #|  let e = mk("u4", k)
+    #|  let f = mk("u5", k)
+    #|  acc.push(a.length() + b.length() + c.length() + d.length() + e.length() + f.length())
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let acc : Array[Int] = []
+    #|  unit_early(1, acc)
+    #|  let r = sret_res_early(2)
+    #|  let bx = sret_big_early(1)
+    #|  let cf = make_closure_early_ret()
+    #|  ladder_let_mut(5) + move_last_and_mid(3).length() + cf(2) + acc.length() + bx.a.length() + match r { Ok(s) => s.length(); Err(s) => s.length() }
+    #|}
+  let app = qso_chk("app", src, [], [])
+  let nat_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], false, "", "", false).ssa
+  // Helper: verify every `jmp @pir_repi_*` is strictly forward (`target_pos > cur_pos`)
+  // and return the count of chained epilogue-to-epilogue forward jumps.
+  let check_repi_forward_chain = fn(fn_ssa : String, label : String) -> Int {
+    let lines = qso_split_lines(fn_ssa)
+    let lbl_line : Map[String, Int] = Map([])
+    let mut li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      if line.length() > 1 && str_code_at(line, 0) == 64 {
+        lbl_line.set(line, li)
+      }
+      li = li + 1
+    }
+    let mut in_repi = false
+    let mut chain_jmps = 0
+    li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      if line.length() > 1 && str_code_at(line, 0) == 64 {
+        in_repi = line.starts_with("@pir_repi_")
+      } else if line.starts_with("  jmp @pir_repi_") || line.starts_with(" jmp @pir_repi_") {
+        let jpos = qso_find_substr(line, "@pir_repi_")
+        let target = slice_str(line, jpos, line.length())
+        match lbl_line.get(target) {
+          Some(tline) =>
+            assert_true(tline > li, label + " has backward @pir_repi_ jump to " + target + ":\n" + fn_ssa)
+          None =>
+            assert_true(false, label + " missing target " + target + ":\n" + fn_ssa)
+        }
+        if in_repi {
+          chain_jmps = chain_jmps + 1
+        }
+      }
+      li = li + 1
+    }
+    chain_jmps
+  }
+  let f_lad = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_ladder_let_mut")
+  assert_true(f_lad.length() > 0, "missing ladder_let_mut")
+  assert_true(check_repi_forward_chain(f_lad, "ladder_let_mut") >= 3, "ladder_let_mut must have >=3 forward chained @pir_repi_ jumps:\n" + f_lad)
+  // Without chaining, 5 return points at depths 2+5+10+20+20 would emit 57+ rc_decs;
+  // with prefix chaining, each of the 20 locals + 3 mut reassignments is dec'd once (<= 28).
+  let lad_decs = qso_count_substr(f_lad, "pion_rc_dec(")
+  assert_true(lad_decs > 0 && lad_decs <= 28, "ladder_let_mut must stay O(N), got " + lad_decs.to_string() + ":\n" + f_lad)
+  let f_mov = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_move_last_and_mid")
+  assert_true(f_mov.length() > 0 && check_repi_forward_chain(f_mov, "move_last_and_mid") >= 2, "move_last_and_mid must forward-chain @pir_repi_:\n" + f_mov)
+  let mov_decs = qso_count_substr(f_mov, "pion_rc_dec(")
+  assert_true(mov_decs > 0 && mov_decs <= 20, "move_last_and_mid must stay O(N), got " + mov_decs.to_string() + ":\n" + f_mov)
+  let f_res = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_sret_res_early")
+  assert_true(f_res.length() > 0 && check_repi_forward_chain(f_res, "sret_res_early") >= 1, "sret_res_early must forward-chain @pir_repi_:\n" + f_res)
+  let f_big = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_sret_big_early")
+  assert_true(f_big.length() > 0 && check_repi_forward_chain(f_big, "sret_big_early") >= 1, "sret_big_early (val struct sret_val) must forward-chain @pir_repi_:\n" + f_big)
+  let f_unit = qso_extract_fn(nat_ssa, "$pion_pkg_app_fn_unit_early")
+  assert_true(f_unit.length() > 0 && check_repi_forward_chain(f_unit, "unit_early") >= 2, "unit_early must forward-chain @pir_repi_:\n" + f_unit)
+  let clo_pos = qso_find_substr(nat_ssa, "function l $pion_clo_")
+  assert_true(clo_pos >= 0, "missing emitted closure function in SSA")
+  let clo_tail = slice_str(nat_ssa, clo_pos, nat_ssa.length())
+  let clo_end = qso_find_substr(clo_tail, "}\n")
+  let f_clo = if clo_end >= 0 { slice_str(clo_tail, 0, clo_end + 1) } else { clo_tail }
+  assert_true(check_repi_forward_chain(f_clo, "closure_early_ret") >= 2, "closure_early_ret closure must forward-chain @pir_repi_:\n" + f_clo)
+  // Wasm32 target also emits strictly forward chained @pir_repi_ in O(N) and lowers cleanly to valid Wasm.
+  let wasm_ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, [], true, "wasm32", "", false).ssa
+  let fw_lad = qso_extract_fn(wasm_ssa, "$pion_pkg_app_fn_ladder_let_mut")
+  assert_true(fw_lad.length() > 0 && check_repi_forward_chain(fw_lad, "wasm32 ladder_let_mut") >= 3, "wasm32 ladder_let_mut must forward-chain @pir_repi_:\n" + fw_lad)
+  let fw_lad_decs = qso_count_substr(fw_lad, "pion_rc_dec(")
+  // On Wasm32, `mk` is inlined (23 temp decs) + 3 mut-reassign decs + 20 chained epilogue decs = 46 (vs 83 unchained).
+  assert_true(fw_lad_decs > 0 && fw_lad_decs <= 48, "wasm32 ladder_let_mut must stay O(N), got " + fw_lad_decs.to_string() + ":\n" + fw_lad)
+  let wb = emit_wasm_from_ssa(wasm_ssa)
+  assert_true(wb.length() > 8 && wb[0] == b'\x00' && wb[1] == b'a' && wb[2] == b's' && wb[3] == b'm', "wasm32 emit_wasm_from_ssa must produce valid wasm binary")
+}

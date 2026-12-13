@@ -4992,27 +4992,32 @@ fn pir_emit_mut_param_writebacks(pe : PirEmit) -> Unit {
 }
 
 ///|
-fn pir_find_or_add_ret_epi(pe : PirEmit) -> String {
+fn pir_rc_vars_prefix_eq(a : Array[PirRcVar], b : Array[PirRcVar], n : Int) -> Bool {
+  let mut i = 0
+  while i < n {
+    if a[i].name != b[i].name ||
+      a[i].is_slot != b[i].is_slot ||
+      a[i].reg_or_slot != b[i].reg_or_slot {
+      return false
+    }
+    match (a[i].ty, b[i].ty) {
+      (TParam(na), TParam(nb)) => if na != nb { return false }
+      (TParam(_), _) | (_, TParam(_)) => return false
+      _ => ()
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn pir_find_or_add_ret_epi_n(pe : PirEmit, n0 : Int) -> String {
   let sc0 = pe.rc_scopes[0]
-  let n0 = sc0.length()
   let mut ei = 0
   while ei < pe.ret_epis.length() {
     let ep = pe.ret_epis[ei]
-    if ep.vars.length() == n0 {
-      let mut same = true
-      let mut i = 0
-      while i < n0 {
-        if ep.vars[i].name != sc0[i].name ||
-          ep.vars[i].is_slot != sc0[i].is_slot ||
-          ep.vars[i].reg_or_slot != sc0[i].reg_or_slot {
-          same = false
-          break
-        }
-        i = i + 1
-      }
-      if same {
-        return ep.lbl
-      }
+    if ep.vars.length() == n0 && pir_rc_vars_prefix_eq(ep.vars, sc0, n0) {
+      return ep.lbl
     }
     ei = ei + 1
   }
@@ -5028,15 +5033,53 @@ fn pir_find_or_add_ret_epi(pe : PirEmit) -> String {
 }
 
 ///|
-fn pir_moved_has_scope0(moved : Array[(Int, Int)]) -> Bool {
-  let mut i = 0
-  while i < moved.length() {
-    if moved[i].0 == 0 {
-      return true
+fn pir_emit_ret_epis(pe : PirEmit, is_void : Bool, ret_abi_ty : Ty) -> Unit {
+  let g = pe.g
+  let n_epis = pe.ret_epis.length()
+  let emitted = Array::make(n_epis, false)
+  let mut round = 0
+  while round < n_epis {
+    let mut ei = -1
+    let mut max_n = -1
+    let mut cj = 0
+    while cj < n_epis {
+      if !emitted[cj] && pe.ret_epis[cj].vars.length() > max_n {
+        max_n = pe.ret_epis[cj].vars.length()
+        ei = cj
+      }
+      cj = cj + 1
     }
-    i = i + 1
+    emitted[ei] = true
+    let ep = pe.ret_epis[ei]
+    let ep_n = ep.vars.length()
+    let mut best_len = 0
+    let mut best_lbl = ""
+    let mut pj = 0
+    while pj < n_epis {
+      let p = pe.ret_epis[pj]
+      let pn = p.vars.length()
+      if pn > best_len && pn < ep_n && pir_rc_vars_prefix_eq(p.vars, ep.vars, pn) {
+        best_len = pn
+        best_lbl = p.lbl
+      }
+      pj = pj + 1
+    }
+    qbe_emit_lbl(g, ep.lbl)
+    let mut i = ep_n - 1
+    while i >= best_len {
+      pir_emit_rc_drop_var(pe, ep.vars[i], false)
+      i = i - 1
+    }
+    if best_len > 0 {
+      qbe_emit_term2(g, "jmp ", best_lbl)
+    } else if is_void {
+      qbe_emit_term(g, "ret")
+    } else {
+      let rv = pir_load_slot(g, pe.ret_slot, ret_abi_ty)
+      qbe_emit_term2(g, "ret ", rv)
+    }
+    round = round + 1
   }
-  false
 }
 
 ///|
@@ -5185,21 +5228,36 @@ fn pir_emit_ret_epilogue(
 ) -> Unit {
   let g = pe.g
   pir_emit_mut_param_writebacks(pe)
-  if pe.rc_scopes.length() >= 1 &&
-    pe.rc_scopes[0].length() >= 4 &&
-    !pir_moved_has_scope0(moved) &&
-    (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
-    if pe.rc_scopes.length() >= 2 {
-      pir_emit_rc_drops_down_to_skip(pe, 1, false, moved)
-    }
-    if ret_reg.length() > 0 {
-      if pe.ret_slot.length() == 0 {
-        pe.ret_slot = qbe_alloc_slot(g)
+  if pe.rc_scopes.length() >= 1 {
+    let sc0 = pe.rc_scopes[0]
+    let mut share_n = sc0.length()
+    let mut mi = 0
+    while mi < moved.length() {
+      if moved[mi].0 == 0 && moved[mi].1 < share_n {
+        share_n = moved[mi].1
       }
-      pir_store_slot(g, pe.ret_slot, slot_ret_ty, ret_reg)
+      mi = mi + 1
     }
-    qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi(pe))
-    return
+    if share_n >= 2 && (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
+      if ret_reg.length() > 0 {
+        if pe.ret_slot.length() == 0 {
+          pe.ret_slot = qbe_alloc_slot(g)
+        }
+        pir_store_slot(g, pe.ret_slot, slot_ret_ty, ret_reg)
+      }
+      if pe.rc_scopes.length() >= 2 {
+        pir_emit_rc_drops_down_to_skip(pe, 1, false, moved)
+      }
+      let mut i = sc0.length() - 1
+      while i >= share_n {
+        if !pir_moved_contains(moved, 0, i) {
+          pir_emit_rc_drop_var(pe, sc0[i], false)
+        }
+        i = i - 1
+      }
+      qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi_n(pe, share_n))
+      return
+    }
   }
   pir_emit_rc_drops_down_to_skip(pe, 0, false, moved)
   if ret_reg.length() > 0 {
