@@ -741,8 +741,6 @@ E2E
 E2E_OFFLOAD="$RT_LOG_DIR/e2e_offload.txt"
 : > "$E2E_OFFLOAD"
 cat >> "$E2E_OFFLOAD" <<'E2E'
-# offload split: Chrome layout and animation (site/check_layout.mjs) also run in the Linux site workflow.
-sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"
 # P29-C: zero-toolchain WebAssembly (--target wasm32 + runtime/pion_wasm_rt.mjs + 4 V1 benchmarks in Node.js).
 # offload R: the Wasm32 target (run_e2e.sh:25-26); its native runs, SIMD / parsing included (:9808-9813), are the reference output for the Wasm32 results
 sh "$ROOT_DIR/tests/e2e/p29c_wasm32/run_e2e.sh" "$PIONC2"
@@ -887,13 +885,17 @@ case "$MODE" in
   *)
     # Use the full version of each split suite once. Match the command
     # without the split switch or shard mark, keeping PION_SHARD intact.
+    # site/run_e2e.sh is not in E2E_OFFLOAD (Chrome layout runs in site.yml),
+    # so drop SITE_SKIP_LAYOUT=1 here to run the full site suite locally.
     awk '
       FNR == NR { key = $0; sub(/^PION_P[0-9]+[A-Z]?_ALL=1 /, "", key); full[key] = 1; next }
       {
-        key = $0
-        sub(/^(SITE_SKIP_LAYOUT|PION_J1_RC_ONLY)=1 /, "", key)
+        line = $0
+        sub(/^SITE_SKIP_LAYOUT=1 /, "", line)
+        key = line
+        sub(/^PION_J1_RC_ONLY=1 /, "", key)
         sub(/[[:space:]]+# shard [0-9]+$/, "", key)
-        if (!(key in full)) print
+        if (!(key in full)) print line
       }
     ' "$E2E_OFFLOAD" "$E2E_CMDS" > "$RT_LOG_DIR/e2e_local.txt"
     cat "$RT_LOG_DIR/e2e_local.txt" "$E2E_OFFLOAD" > "$E2E_CMDS"
