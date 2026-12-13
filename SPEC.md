@@ -102,7 +102,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - Package-level separate compilation via `.pionsig` compact interface files: editing a function body without changing its `pub` signature yields 100% cache hit on downstream packages.
    - **Global Content-Addressed Cache** (`$PION_CACHE_DIR`, default `~/.cache/pion/cas`), LRU-evicted (`$PION_CACHE_MAX_MB`,
      default 2048). **NEVER writes a `target/` or `_build/` directory inside the source tree.** Every CAS bucket (`sig/`, `usig/`, `ssa/`, `obj/`, `rt/`, `bin/`, `testbin/`, `testmeta/`,
-     `benchbin/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `benchbin:`, `usig:`, `fsum:`,
+     `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `benchbin:`, `usig:`, `fsum:`, `lean:`,
      or bare hash keys) and cleaned by `pionc cache clear`/`clean`.
      When total indexed bytes stay within `$PION_CACHE_MAX_MB` (`total <= max_bytes`), eviction is a no-op (zero entries removed).
      When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
@@ -2355,14 +2355,21 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Not to be confused with `pionc docs` (§5.11), the built-in language quick reference.
 
 
-### 5.5 `pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [<path>]`
+### 5.5 `pionc extract-lean --out <dir> [--pkg <name>]... [--locked] [--offline] [--json] [<path>]`
 - `<path>`: a file, a package directory or a workspace root (default `.` when it has `pion.toml` / `src/`);
-  `--out` is required (exit 1 otherwise). `--pkg <name>` (`--pkg=<name>`, `--package`, `-p`) extracts only the closure of that package (and the items of its dependencies it reaches);
-  when `<path>` is a workspace root and `<name>` uniquely matches a local workspace member (by canonical ID or declared name), only that member and its transitive dependency closure are loaded (unrelated workspace members and their git dependencies are not fetched, while existing `pion.lock` entries for other members are preserved). `--locked` and `--offline` follow standard workspace lockfile/network rules.
+  `--out` is required (exit 1 otherwise).
+  `--pkg <name>` (`--pkg=<name>`, `--package`, `-p`) may be repeated (preserving order and deduplicating identical names;
+  an empty value such as `--pkg=` exits 1) to extract the union of those packages' `#verify` closures (and the items of their transitive dependencies they reach) in a single process.
+  When `<path>` is a workspace root and every requested `--pkg` uniquely matches a local workspace member (by canonical ID or declared name), only those members and their union transitive dependency closure are loaded (unrelated workspace members and their git dependencies are not fetched, while existing `pion.lock` entries for other members are preserved).
+  `--locked` and `--offline` follow standard workspace lockfile/network rules.
 - The sources are fully type-checked, including the `#verify` rules (§3.4);
   any diagnostic — or an `E_EXTRACT_UNSUPPORTED` construct (§3.5) — is printed (`check --json` format with `--json`, `file:line:col: CODE: message` otherwise), nothing is written, and the exit code is 1.
+- Successful extractions (zero diagnostics) are cached in `$PION_CACHE_DIR/lean/<key>.lcache` (indexed as `lean:<key>`, subject to standard CAS pinning, LRU eviction, `pionc cache stats`/`clear`/`pack-ci`, and `$PION_CACHE_SALT`), keyed by the SHA-256 of the format version, the compiler's semantic fingerprint (`drv_compute_self_fp`), and the ordered selected package closure (`lean_name`, root-extraction flag, dependency aliases/mappings, and ordered `(rel_path, sha256(source))` pairs;
+  single-file/directory targets are cached by `pkg_name` and ordered `(path, sha256(source))` pairs).
+  A cache hit skips parsing, type-checking, LLBC lowering, and Lean emission, verifies the trailing payload SHA-256 (silently failing open to full recomputation on any corruption), and runs the identical disk-writing (`FunsExternal.lean` protection included) and stdout / `--json` reporting path.
 - Writes `<dir>/<Pkg>/{Types,Funs,FunsExternal_Template}.lean` (and `FunsExternal.lean` when absent or unmodified since the last extraction) for every package with something in the closure, upstream first;
-  build them with a Lake library per package next to `lean/` (`scripts/test-lean.sh`). Packages whose `lean_module_name` is unique within the extracted subgraph keep their clean declared module name (e.g. `Vlib`), while colliding Lean module names (e.g. two distinct `json` sources or `my_pkg` vs `my__pkg`) are disambiguated using their canonical package ID.
+  build them with a Lake library per package next to `lean/` (`scripts/test-lean.sh`).
+  Packages whose `lean_module_name` is unique within the extracted subgraph keep their clean declared module name (e.g. `Vlib`), while colliding Lean module names (e.g. two distinct `json` sources or `my_pkg` vs `my__pkg`) are disambiguated using their canonical package ID.
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
   `funs`: functions + constants + trait dictionaries).
 
@@ -3302,6 +3309,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `bin/wasm_<sha256>.wasm` (indexed as `wasmbin:<sha256>`)
   - `testbin/<sha256>` (`pionc test` objects and binaries, indexed as `testbin:<file>`, §5.3)
   - `testmeta/<sha256>.tsv` (`pionc test` source-hash metadata fast path mapping `test_src_key` to `NONE` or the test object key `<okey>` + escaped test names, indexed as `testmeta:<sha256>.tsv`, §5.3)
+  - `lean/<sha256>.lcache` (`pionc extract-lean` cached extracted package files and metadata with trailing SHA-256 integrity digest, indexed as `lean:<sha256>`, §5.5)
   - `pins/<pid>_<seq>.pin` + `.pin.lock` (kernel-locked per-process live CAS pin files; automatically released on crash/SIGKILL and cleaned by subsequent runs)
   - `index.tsv` (`<key>\t<bytes>\t<last_access_ms>`, keys whitelist-validated via `cas_is_safe_key`; bucket removals verify real directories via `lstat`)
 - Eviction: during a command (`build`/`test`/`check`), all HIT/MISS CAS keys are pinned both in-memory and in `$PION_CACHE_DIR/pins/`, preventing intra-batch, cross-phase, and cross-process self-eviction;

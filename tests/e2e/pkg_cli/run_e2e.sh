@@ -773,6 +773,192 @@ OUT=$(PION_CACHE_DIR="$C_EX" run_fail "$PIONC" extract-lean --out "$W/ex_out3" -
 expect "$OUT" 'does_not_exist_960mb.git' "negative control: selecting heavy_ui tries to fetch its git dep"
 OUT=$(PION_CACHE_DIR="$C_EX" run_fail "$PIONC" extract-lean --out "$W/ex_out4" --json "$W/exws")
 expect "$OUT" 'does_not_exist_960mb.git' "negative control: full workspace extract-lean visits heavy_ui"
+
+# Multi-pkg repeatable `--pkg` + CAS cache hit/invalidation/FunsExternal protection/corruption fail-open
+mkdir -p "$W/exws2/shared_c/src" "$W/exws2/pkg_a/src" "$W/exws2/pkg_b/src" "$W/exws2/heavy_d/src"
+cat > "$W/exws2/pion.toml" <<'TOML'
+[workspace]
+members = ["shared_c", "pkg_a", "pkg_b", "heavy_d"]
+TOML
+cat > "$W/exws2/shared_c/pion.toml" <<'TOML'
+[package]
+name = "shared_c"
+version = "0.1.0"
+TOML
+cat > "$W/exws2/shared_c/src/lib.pion" <<'PION'
+#verify
+pub fn bump(x : Int) -> Int {
+  x + 10
+}
+PION
+cat > "$W/exws2/pkg_a/pion.toml" <<'TOML'
+[package]
+name = "pkg_a"
+version = "0.1.0"
+
+[dependencies]
+shared_c = { path = "../shared_c" }
+TOML
+cat > "$W/exws2/pkg_a/src/lib.pion" <<'PION'
+import "shared_c"
+
+#verify
+pub fn a_fn(x : Int) -> Int {
+  shared_c::bump(x) + 1
+}
+PION
+cat > "$W/exws2/pkg_b/pion.toml" <<'TOML'
+[package]
+name = "pkg_b"
+version = "0.1.0"
+
+[dependencies]
+shared_c = { path = "../shared_c" }
+TOML
+cat > "$W/exws2/pkg_b/src/lib.pion" <<'PION'
+import "shared_c"
+
+#verify
+pub fn b_fn(x : Int) -> Int {
+  shared_c::bump(x) + 2
+}
+PION
+cat > "$W/exws2/heavy_d/pion.toml" <<TOML
+[package]
+name = "heavy_d"
+version = "0.1.0"
+
+[dependencies]
+missing_d = { git = "$W/does_not_exist_heavy_d.git", branch = "main" }
+TOML
+cat > "$W/exws2/heavy_d/src/lib.pion" <<'PION'
+pub fn d_stub() -> Int { 0 }
+PION
+
+C_EX2="$W/cache_ex_multi"
+# Cold multi-pkg extract (skips heavy_d)
+OUT_MULTI_COLD=$(PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi" --pkg pkg_a --pkg pkg_b --json "$W/exws2" 2>"$W/ex2_cold.trace")
+expect "$OUT_MULTI_COLD" '"ok":true' "multi-pkg extract-lean succeeds without loading heavy_d"
+grep -q '\[cas\] extract-lean MISS' "$W/ex2_cold.trace" || fail "cold multi-pkg extract-lean must MISS: $(cat "$W/ex2_cold.trace")"
+[ -f "$W/ex2_multi/PkgA/Funs.lean" ] && [ -f "$W/ex2_multi/PkgB/Funs.lean" ] && [ -f "$W/ex2_multi/SharedC/Funs.lean" ] || fail "multi-pkg missing expected .lean outputs"
+[ ! -d "$W/ex2_multi/HeavyD" ] || fail "multi-pkg must not emit unselected heavy_d"
+
+# Compare against two separate single-pkg runs: every emitted .lean file must be byte-identical
+PION_CACHE_DIR="$W/cache_ex_sep" "$PIONC" extract-lean --out "$W/ex2_sep" --pkg pkg_a --json "$W/exws2" >/dev/null
+PION_CACHE_DIR="$W/cache_ex_sep" "$PIONC" extract-lean --out "$W/ex2_sep" --pkg pkg_b --json "$W/exws2" >/dev/null
+for rel in SharedC/Types.lean SharedC/Funs.lean SharedC/FunsExternal_Template.lean SharedC/FunsExternal.lean \
+           PkgA/Types.lean PkgA/Funs.lean PkgA/FunsExternal_Template.lean PkgA/FunsExternal.lean \
+           PkgB/Types.lean PkgB/Funs.lean PkgB/FunsExternal_Template.lean PkgB/FunsExternal.lean; do
+  cmp -s "$W/ex2_multi/$rel" "$W/ex2_sep/$rel" || fail "multi-pkg output differs from separate single-pkg runs at $rel"
+done
+
+# Duplicate `--pkg pkg_a --pkg pkg_a` is idempotent
+OUT_DUP_A=$(PION_CACHE_DIR="$W/cache_ex_sep" "$PIONC" extract-lean --out "$W/ex2_dup_a" --pkg pkg_a --pkg pkg_a --json "$W/exws2")
+OUT_ONE_A=$(PION_CACHE_DIR="$W/cache_ex_sep" "$PIONC" extract-lean --out "$W/ex2_dup_a" --pkg pkg_a --json "$W/exws2")
+[ "$OUT_DUP_A" = "$OUT_ONE_A" ] || fail "duplicate --pkg pkg_a --pkg pkg_a not idempotent"
+
+# Empty / missing / flag-swallowing / unknown `--pkg` must fail with exit 1 and valid JSON when `--json` is passed
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" --pkg= --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "--pkg= --json must emit JSON error even when --json follows --pkg="
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" --package= --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "--package= --json must emit JSON error"
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" -p= --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "-p= --json must emit JSON error"
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" --pkg "" --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "--pkg empty --json must emit JSON error"
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" --pkg --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "--pkg --json must not swallow --json as package name"
+run_fail "$PIONC" extract-lean --out "$W/ex2_err" "$W/exws2" --pkg >/dev/null
+OUT_ERR=$(run_fail "$PIONC" extract-lean --out "$W/ex2_err" --pkg pkg_a --pkg no_such_pkg --json "$W/exws2")
+expect "$OUT_ERR" '"ok":false' "unknown --pkg must emit JSON error"
+
+# Warm CAS hit into cleaned out_dir (and reversed `--pkg` order shares same CAS entry)
+rm -rf "$W/ex2_multi"
+OUT_MULTI_WARM=$(PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi" --pkg pkg_b --pkg pkg_a --json "$W/exws2" 2>"$W/ex2_warm.trace")
+grep -q '\[cas\] extract-lean HIT' "$W/ex2_warm.trace" || fail "warm multi-pkg extract-lean must HIT: $(cat "$W/ex2_warm.trace")"
+[ "$OUT_MULTI_WARM" = "$OUT_MULTI_COLD" ] || fail "warm CAS --json output differs from cold"
+for rel in SharedC/Funs.lean PkgA/Funs.lean PkgB/Funs.lean; do
+  cmp -s "$W/ex2_multi/$rel" "$W/ex2_sep/$rel" || fail "warm CAS output differs at $rel"
+done
+
+# User edits to FunsExternal.lean must be preserved on CAS HIT
+printf '\n-- user custom external proof\n' >> "$W/ex2_multi/PkgA/FunsExternal.lean"
+cp "$W/ex2_multi/PkgA/FunsExternal.lean" "$W/ex2_user_ext.orig"
+PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi" --pkg pkg_a --pkg pkg_b --json "$W/exws2" >/dev/null 2>"$W/ex2_ext.trace"
+grep -q '\[cas\] extract-lean HIT' "$W/ex2_ext.trace" || fail "FunsExternal preservation run must HIT"
+cmp -s "$W/ex2_multi/PkgA/FunsExternal.lean" "$W/ex2_user_ext.orig" || fail "CAS HIT overwrote user-edited FunsExternal.lean"
+
+# Corrupting the .lcache file silently fails open, recomputes, and heals the cache
+for f in "$C_EX2"/lean/*.lcache; do
+  [ -f "$f" ] || fail "expected .lcache file in $C_EX2/lean"
+  printf 'CORRUPTED_CACHE_DATA\n' > "$f"
+done
+rm -rf "$W/ex2_multi_heal"
+OUT_HEAL=$(PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi_heal" --pkg pkg_a --pkg pkg_b --json "$W/exws2" 2>"$W/ex2_heal.trace")
+grep -q '\[cas\] extract-lean MISS' "$W/ex2_heal.trace" || fail "corrupted .lcache must fail open (MISS): $(cat "$W/ex2_heal.trace")"
+expect "$OUT_HEAL" '"ok":true' "corrupted .lcache recovery succeeds"
+cmp -s "$W/ex2_multi_heal/PkgA/Funs.lean" "$W/ex2_sep/PkgA/Funs.lean" || fail "healed output differs"
+PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi_heal" --pkg pkg_a --pkg pkg_b --json "$W/exws2" >/dev/null 2>"$W/ex2_healed_hit.trace"
+grep -q '\[cas\] extract-lean HIT' "$W/ex2_healed_hit.trace" || fail "healed .lcache must HIT on next run"
+
+# Modifying a transitive dependency source immediately invalidates the CAS entry
+cat > "$W/exws2/shared_c/src/lib.pion" <<'PION'
+#verify
+pub fn bump(x : Int) -> Int {
+  x + 42
+}
+PION
+PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_multi_inv" --pkg pkg_a --pkg pkg_b --json "$W/exws2" >/dev/null 2>"$W/ex2_inv.trace"
+grep -q '\[cas\] extract-lean MISS' "$W/ex2_inv.trace" || fail "edited dep must invalidate extract-lean CAS"
+grep -q '42' "$W/ex2_multi_inv/SharedC/Funs.lean" || fail "invalidated extraction did not reflect edited dep"
+
+# Single-file raw mode also uses CAS
+cat > "$W/raw_v.pion" <<'PION'
+#verify
+pub fn raw_id(x : Int) -> Int { x }
+PION
+OUT_RAW1=$(PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_raw" --json "$W/raw_v.pion" 2>"$W/ex2_raw1.trace")
+grep -q '\[cas\] extract-lean MISS' "$W/ex2_raw1.trace" || fail "raw mode first run must MISS"
+rm -rf "$W/ex2_raw"
+OUT_RAW2=$(PION_CACHE_DIR="$C_EX2" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex2_raw" --json "$W/raw_v.pion" 2>"$W/ex2_raw2.trace")
+grep -q '\[cas\] extract-lean HIT' "$W/ex2_raw2.trace" || fail "raw mode second run must HIT"
+[ "$OUT_RAW1" = "$OUT_RAW2" ] || fail "raw mode warm CAS --json differs from cold"
+# Passing `--pkg` on a bare file (no pion.toml) must fail closed with JSON error
+OUT_RAW_PKG=$(run_fail "$PIONC" extract-lean --out "$W/ex2_raw_err" --pkg nonexistent_pkg --json "$W/raw_v.pion")
+expect "$OUT_RAW_PKG" '"ok":false' "bare file with --pkg must fail closed with JSON error"
+
+# Two completely independent workspace members: `-p indep_a -p indep_b` vs `-p indep_b -p indep_a`
+# must share the same canonical root order, JSON output, and CAS entry.
+mkdir -p "$W/exws_indep/indep_a/src" "$W/exws_indep/indep_b/src"
+cat > "$W/exws_indep/pion.toml" <<'TOML'
+[workspace]
+members = ["indep_a", "indep_b"]
+TOML
+cat > "$W/exws_indep/indep_a/pion.toml" <<'TOML'
+[package]
+name = "indep_a"
+version = "0.1.0"
+TOML
+cat > "$W/exws_indep/indep_a/src/lib.pion" <<'PION'
+#verify
+pub fn fa(x : Int) -> Int { x + 1 }
+PION
+cat > "$W/exws_indep/indep_b/pion.toml" <<'TOML'
+[package]
+name = "indep_b"
+version = "0.1.0"
+TOML
+cat > "$W/exws_indep/indep_b/src/lib.pion" <<'PION'
+#verify
+pub fn fb(x : Int) -> Int { x + 2 }
+PION
+C_INDEP="$W/cache_ex_indep"
+OUT_AB=$(PION_CACHE_DIR="$C_INDEP" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex_indep" -p indep_a -p indep_b --json "$W/exws_indep" 2>"$W/ex_ab.trace")
+grep -q '\[cas\] extract-lean MISS' "$W/ex_ab.trace" || fail "indep -p a -p b must MISS"
+rm -rf "$W/ex_indep"
+OUT_BA=$(PION_CACHE_DIR="$C_INDEP" PION_CAS_TRACE=1 "$PIONC" extract-lean --out "$W/ex_indep" -p indep_b -p indep_a --json "$W/exws_indep" 2>"$W/ex_ba.trace")
+grep -q '\[cas\] extract-lean HIT' "$W/ex_ba.trace" || fail "indep -p b -p a must HIT same CAS entry: $(cat "$W/ex_ba.trace")"
+[ "$OUT_AB" = "$OUT_BA" ] || fail "indep -p a -p b vs -p b -p a JSON output differs"
 ) > "$W/group3.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 

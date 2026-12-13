@@ -3776,3 +3776,292 @@ pub fn lean_extract(inputs : Array[LlbcInput], diags : Array[Diagnostic]) -> Arr
   }
   lean_emit(res, diags)
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic CAS serialization for `pionc extract-lean`.
+// ---------------------------------------------------------------------------
+
+///|
+fn lc_write_lstr(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s.length().to_string())
+  sb.write_string(":")
+  sb.write_string(s)
+  sb.write_string("\n")
+}
+
+///|
+fn lc_read_line(s : String, pos : Int) -> Option[(String, Int)] {
+  let n = s.length()
+  if pos >= n {
+    return None
+  }
+  let mut i = pos
+  while i < n && s.code_unit_at(i) != 10 {
+    i = i + 1
+  }
+  if i >= n {
+    return None
+  }
+  Some((slice_str(s, pos, i), i + 1))
+}
+
+///|
+fn lc_parse_nonneg_int(s : String) -> Option[Int] {
+  let n = s.length()
+  if n == 0 || n > 9 {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///|
+fn lc_read_int(s : String, pos : Int) -> Option[(Int, Int)] {
+  match lc_read_line(s, pos) {
+    None => None
+    Some((line, next)) =>
+      match lc_parse_nonneg_int(line) {
+        None => None
+        Some(v) => Some((v, next))
+      }
+  }
+}
+
+///|
+fn lc_read_lstr(s : String, pos : Int) -> Option[(String, Int)] {
+  let n = s.length()
+  if pos >= n {
+    return None
+  }
+  let mut colon = pos
+  while colon < n && s.code_unit_at(colon) != 58 && s.code_unit_at(colon) != 10 {
+    colon = colon + 1
+  }
+  if colon >= n || s.code_unit_at(colon) != 58 {
+    return None
+  }
+  let len = match lc_parse_nonneg_int(slice_str(s, pos, colon)) {
+    None => return None
+    Some(v) => v
+  }
+  let start = colon + 1
+  if len > n - start - 1 {
+    return None
+  }
+  let end = start + len
+  if s.code_unit_at(end) != 10 {
+    return None
+  }
+  Some((slice_str(s, start, end), end + 1))
+}
+
+///|
+/// Serializes `Array[LeanPkgOut]` into a self-checksummed CAS payload.
+pub fn lean_cache_encode(outs : Array[LeanPkgOut]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("PION_LEAN_CACHE_V1\n")
+  sb.write_string(outs.length().to_string())
+  sb.write_string("\n")
+  let mut i = 0
+  while i < outs.length() {
+    let o = outs[i]
+    lc_write_lstr(sb, o.name)
+    lc_write_lstr(sb, o.lean_mod)
+    sb.write_string(o.types.to_string())
+    sb.write_string("\n")
+    sb.write_string(o.funs.to_string())
+    sb.write_string("\n")
+    sb.write_string(o.externals.length().to_string())
+    sb.write_string("\n")
+    let mut ei = 0
+    while ei < o.externals.length() {
+      lc_write_lstr(sb, o.externals[ei])
+      ei = ei + 1
+    }
+    sb.write_string(o.files.length().to_string())
+    sb.write_string("\n")
+    let mut fi = 0
+    while fi < o.files.length() {
+      let f = o.files[fi]
+      lc_write_lstr(sb, f.path)
+      sb.write_string(if f.only_if_absent { "1\n" } else { "0\n" })
+      lc_write_lstr(sb, f.content)
+      fi = fi + 1
+    }
+    i = i + 1
+  }
+  let body = sb.to_string()
+  body + "sha256:" + sha256_hex(body) + "\n"
+}
+
+///|
+/// Validates that a cached relative path (`o.lean_mod` or `f.path`) cannot escape
+/// `out_dir`: non-empty, no leading `/` or `\`, no `\`, NUL, or `:` (Windows drive),
+/// no empty segments, and no `.` or `..` segments. When `allow_slash` is false,
+/// `/` is also rejected (single directory component such as `o.lean_mod`).
+fn lc_is_safe_rel_path(p : String, allow_slash : Bool) -> Bool {
+  let n = p.length()
+  if n == 0 {
+    return false
+  }
+  let c0 = p.code_unit_at(0)
+  if c0 == 47 || c0 == 92 {
+    return false
+  }
+  let mut seg_start = 0
+  let mut i = 0
+  while i <= n {
+    let at_end = i == n
+    let c = if at_end { 47 } else { p.code_unit_at(i) }
+    if !at_end && (c == 0 || c == 92 || c == 58) {
+      return false
+    }
+    if c == 47 {
+      if !at_end && !allow_slash {
+        return false
+      }
+      let seg_len = i - seg_start
+      if seg_len == 0 {
+        return false
+      }
+      if seg_len == 1 && p.code_unit_at(seg_start) == 46 {
+        return false
+      }
+      if seg_len == 2 && p.code_unit_at(seg_start) == 46 && p.code_unit_at(seg_start + 1) == 46 {
+        return false
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Verifies integrity and decodes a payload produced by `lean_cache_encode`.
+/// Returns `None` on any corruption, truncation, or format mismatch.
+pub fn lean_cache_decode(raw : String) -> Option[Array[LeanPkgOut]] {
+  let n = raw.length()
+  if n < 72 || raw.code_unit_at(n - 1) != 10 {
+    return None
+  }
+  let tail_start = n - 72
+  if slice_str(raw, tail_start, tail_start + 7) != "sha256:" {
+    return None
+  }
+  let expected = slice_str(raw, tail_start + 7, n - 1)
+  let body = slice_str(raw, 0, tail_start)
+  if sha256_hex(body) != expected {
+    return None
+  }
+  let (hdr, pos0) = match lc_read_line(body, 0) {
+    Some(p) => p
+    None => return None
+  }
+  if hdr != "PION_LEAN_CACHE_V1" {
+    return None
+  }
+  let (n_pkgs, pos1) = match lc_read_int(body, pos0) {
+    Some(p) => p
+    None => return None
+  }
+  let mut pos = pos1
+  let outs : Array[LeanPkgOut] = []
+  let mut pi = 0
+  while pi < n_pkgs {
+    let (name, p1) = match lc_read_lstr(body, pos) {
+      Some(p) => p
+      None => return None
+    }
+    let (lean_mod, p2) = match lc_read_lstr(body, p1) {
+      Some(p) => p
+      None => return None
+    }
+    if !lc_is_safe_rel_path(lean_mod, false) {
+      return None
+    }
+    let (types, p3) = match lc_read_int(body, p2) {
+      Some(p) => p
+      None => return None
+    }
+    let (funs, p4) = match lc_read_int(body, p3) {
+      Some(p) => p
+      None => return None
+    }
+    let (n_exts, p5) = match lc_read_int(body, p4) {
+      Some(p) => p
+      None => return None
+    }
+    pos = p5
+    let externals : Array[String] = []
+    let mut ei = 0
+    while ei < n_exts {
+      let (ext, pe) = match lc_read_lstr(body, pos) {
+        Some(p) => p
+        None => return None
+      }
+      externals.push(ext)
+      pos = pe
+      ei = ei + 1
+    }
+    let (n_files, p6) = match lc_read_int(body, pos) {
+      Some(p) => p
+      None => return None
+    }
+    pos = p6
+    let files : Array[LeanFile] = []
+    let mut fi = 0
+    while fi < n_files {
+      let (fpath, pf1) = match lc_read_lstr(body, pos) {
+        Some(p) => p
+        None => return None
+      }
+      let mod_prefix = lean_mod + "/"
+      if !lc_is_safe_rel_path(fpath, true) ||
+        fpath.length() <= mod_prefix.length() ||
+        slice_str(fpath, 0, mod_prefix.length()) != mod_prefix {
+        return None
+      }
+      let (oia_s, pf2) = match lc_read_line(body, pf1) {
+        Some(p) => p
+        None => return None
+      }
+      let only_if_absent = if oia_s == "1" {
+        true
+      } else if oia_s == "0" {
+        false
+      } else {
+        return None
+      }
+      let (content, pf3) = match lc_read_lstr(body, pf2) {
+        Some(p) => p
+        None => return None
+      }
+      files.push(LeanFile::{ path: fpath, content: content, only_if_absent: only_if_absent })
+      pos = pf3
+      fi = fi + 1
+    }
+    outs.push(LeanPkgOut::{
+      name: name,
+      lean_mod: lean_mod,
+      files: files,
+      types: types,
+      funs: funs,
+      externals: externals,
+    })
+    pi = pi + 1
+  }
+  if pos != body.length() {
+    return None
+  }
+  Some(outs)
+}
