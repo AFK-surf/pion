@@ -2741,13 +2741,74 @@ fn p_parse_stmt(p : Parser) -> Stmt {
           SForIn("", var_name, first_expr, body, tok_span)
         }
       } else {
-        let init_stmt = p_parse_for_init_stmt(p)
-        p_skip_semis(p)
-        let cond = p_parse_expr(p)
-        p_skip_semis(p)
-        let step_stmt = p_parse_for_clause_stmt(p)
-        let body = p_parse_block_stmts(p)
-        SFor(init_stmt, cond, step_stmt, body, tok_span)
+        let paren_in_end = p_for_paren_in_end(p)
+        if paren_in_end >= 0 {
+          let paren_span = p_peek_span(p)
+          let is_two_idents = if paren_in_end == 4 {
+            match (p_peek_kind_at(p, 1), p_peek_kind_at(p, 2), p_peek_kind_at(p, 3)) {
+              (TIdent, TComma, TIdent) => true
+              _ => false
+            }
+          } else {
+            false
+          }
+          let found_text = if is_two_idents {
+            "(" + p_peek_val_at(p, 1) + ", " + p_peek_val_at(p, 3) + ")"
+          } else {
+            "(...)"
+          }
+          let fixit = if is_two_idents {
+            let a_name = p_peek_val_at(p, 1)
+            let b_name = p_peek_val_at(p, 3)
+            "write `for " +
+            a_name +
+            ", " +
+            b_name +
+            " in iter { ... }` for index and element, or `for item in iter { let (" +
+            a_name +
+            ", " +
+            b_name +
+            ") = item; ... }` to destructure a tuple"
+          } else {
+            "write `for item in iter { let (...) = item; ... }` to destructure each element (or `for i, x in iter { ... }` for index and element)"
+          }
+          p_err(
+            p,
+            paren_span,
+            "`for` loop does not support parenthesized or tuple-destructuring bindings",
+            "`for x in iter { ... }` or `for i, x in iter { ... }`",
+            found_text,
+            fixit,
+          )
+          let mut skip_n = paren_in_end + 2
+          while skip_n > 0 {
+            p_skip(p)
+            skip_n = skip_n - 1
+          }
+          let first_expr = p_parse_expr(p)
+          let range_mode = match p_peek_kind(p) {
+            TDotDot | TDotDotLt => 1
+            TDotDotEq => 2
+            _ => 0
+          }
+          if range_mode > 0 {
+            p_skip(p) // consume '..', '..<', or '..='
+            let end_expr = p_parse_expr(p)
+            let body = p_parse_block_stmts(p)
+            SForRange("_", first_expr, end_expr, range_mode == 2, body, tok_span)
+          } else {
+            let body = p_parse_block_stmts(p)
+            SForIn("", "_", first_expr, body, tok_span)
+          }
+        } else {
+          let init_stmt = p_parse_for_init_stmt(p)
+          p_skip_semis(p)
+          let cond = p_parse_expr(p)
+          p_skip_semis(p)
+          let step_stmt = p_parse_for_clause_stmt(p)
+          let body = p_parse_block_stmts(p)
+          SFor(init_stmt, cond, step_stmt, body, tok_span)
+        }
       }
     }
     TKwReturn => {
@@ -2913,6 +2974,40 @@ fn p_match_compound_assign_op(p : Parser) -> String {
     p_skip(p)
   }
   op
+}
+
+///|
+/// Zero-side-effect lookahead right after `for`: if `p.pos` is `(` with a
+/// balanced `)` immediately followed by `in`, return the token offset of that
+/// matching `)` from `p.pos`; otherwise return `-1`.
+fn p_for_paren_in_end(p : Parser) -> Int {
+  match p_peek_kind(p) {
+    TLParen => ()
+    _ => return -1
+  }
+  let mut off = 1
+  let mut depth = 1
+  while depth > 0 {
+    match p_peek_kind_at(p, off) {
+      TLParen => {
+        depth = depth + 1
+        off = off + 1
+      }
+      TRParen => {
+        depth = depth - 1
+        if depth == 0 {
+          break
+        }
+        off = off + 1
+      }
+      TLBrace | TRBrace | TSemi | TEof => return -1
+      _ => off = off + 1
+    }
+  }
+  match p_peek_kind_at(p, off + 1) {
+    TKwIn => off
+    _ => -1
+  }
 }
 
 ///|
