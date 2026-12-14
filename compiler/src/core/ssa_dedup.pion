@@ -19,7 +19,7 @@ struct SdFunc {
   has_dollar : Bool
   mut eligible_drop : Bool
   mut eligible_target : Bool
-  bkey : Int64
+  mut bkey : Int64
   mut cached_fp : String
   mut dropped : Bool
   mut dirty : Bool
@@ -657,6 +657,133 @@ fn sd_bucket_key(
   }
   h = (h ^ blk_cnt.to_int64()) * 1099511628211L
   (h ^ inst_cnt.to_int64()) * 1099511628211L
+}
+
+///|
+/// Lazy second-level bucket refinement called only on coarse-bucket collisions
+/// (`coarse_cnt > 1`): mixes numeric/float literals from operands into `h0`.
+/// Literals are invariant under `%temp`/`@label` alpha-renaming and `$sym`
+/// bottom-up rewriting, splitting constant-differing clones at zero cost to
+/// unique-bucket functions.
+fn sd_bucket_mix_literals(
+  h0 : Int64,
+  body : String,
+  lo : Int,
+  n : Int,
+  body_has_qh : Bool,
+) -> Int64 {
+  let mut h = h0
+  let mut pos = lo
+  while pos < n {
+    let mut eol = pos
+    let cend = if body_has_qh {
+      let mut has_qh = false
+      while eol < n {
+        let b = body.code_unit_at(eol)
+        if b == 10 {
+          break
+        }
+        if b == 34 || b == 35 {
+          has_qh = true
+        }
+        eol = eol + 1
+      }
+      if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
+    } else {
+      while eol < n && body.code_unit_at(eol) != 10 {
+        eol = eol + 1
+      }
+      eol
+    }
+    let mut i = pos
+    while i < cend {
+      let c = body.code_unit_at(i)
+      if c != 32 && c != 9 && c != 13 {
+        break
+      }
+      i = i + 1
+    }
+    if i < cend && body.code_unit_at(i) != 64 {
+      while i < cend {
+        let c = body.code_unit_at(i)
+        if c == 34 {
+          i = i + 1
+          let mut esc = false
+          while i < cend {
+            let qc = body.code_unit_at(i)
+            i = i + 1
+            if esc {
+              esc = false
+            } else if qc == 92 {
+              esc = true
+            } else if qc == 34 {
+              break
+            }
+          }
+        } else if c == 37 || c == 64 || c == 58 {
+          i = i + 1
+          while i < cend && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+        } else if c == 36 {
+          i = i + 1
+          if i < cend && body.code_unit_at(i) == 34 {
+            i = i + 1
+            let mut esc = false
+            while i < cend {
+              let qc = body.code_unit_at(i)
+              i = i + 1
+              if esc {
+                esc = false
+              } else if qc == 92 {
+                esc = true
+              } else if qc == 34 {
+                break
+              }
+            }
+          } else {
+            while i < cend && sd_is_ident_char(body.code_unit_at(i)) {
+              i = i + 1
+            }
+          }
+        } else if (c == 100 || c == 115) && i + 1 < cend && body.code_unit_at(i + 1) == 95 {
+          let f_end = sd_skip_float_tok(body, i, cend)
+          h = (h ^ 3L) * 1099511628211L
+          let mut k = i
+          while k < f_end {
+            h = (h ^ body.code_unit_at(k).to_int64()) * 1099511628211L
+            k = k + 1
+          }
+          h = (h ^ 4L) * 1099511628211L
+          i = f_end
+        } else if sd_is_alpha_start(c) {
+          i = i + 1
+          while i < cend && sd_is_ident_char(body.code_unit_at(i)) {
+            i = i + 1
+          }
+        } else if (c >= 48 && c <= 57) ||
+          (c == 45 && i + 1 < cend && body.code_unit_at(i + 1) >= 48 && body.code_unit_at(i + 1) <= 57) {
+          h = (h ^ 5L) * 1099511628211L
+          h = (h ^ c.to_int64()) * 1099511628211L
+          i = i + 1
+          while i < cend {
+            let dc = body.code_unit_at(i)
+            if dc < 48 || dc > 57 {
+              break
+            }
+            h = (h ^ dc.to_int64()) * 1099511628211L
+            i = i + 1
+          }
+          h = (h ^ 6L) * 1099511628211L
+        } else {
+          i = i + 1
+        }
+      }
+      h = (h ^ 10L) * 1099511628211L
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  h
 }
 
 ///|
@@ -2014,6 +2141,24 @@ fn dedup_native_ssa_impl(
     fi = fi + 1
   }
 
+  let coarse_cnt : Map[Int64, Int] = Map::new()
+  fi = 0
+  while fi < funcs.length() {
+    let f = funcs[fi]
+    let dup_name = match fn_name_count.get(f.name) {
+      Some(c) => c > 1
+      None => false
+    }
+    if f.eligible_target && !dup_name {
+      let prev = match coarse_cnt.get(f.bkey) {
+        Some(c) => c
+        None => 0
+      }
+      coarse_cnt.set(f.bkey, prev + 1)
+    }
+    fi = fi + 1
+  }
+
   let bucket_cnt : Map[Int64, Int] = Map::new()
   fi = 0
   while fi < funcs.length() {
@@ -2023,11 +2168,19 @@ fn dedup_native_ssa_impl(
       None => false
     }
     if f.eligible_target && !dup_name {
-      let prev = match bucket_cnt.get(f.bkey) {
+      let cc = match coarse_cnt.get(f.bkey) {
         Some(c) => c
         None => 0
       }
-      bucket_cnt.set(f.bkey, prev + 1)
+      if cc > 1 {
+        let rk = sd_bucket_mix_literals(f.bkey, ssa, f.body_start, f.body_end, f.body_has_qh)
+        f.bkey = rk
+        let prev = match bucket_cnt.get(rk) {
+          Some(c) => c
+          None => 0
+        }
+        bucket_cnt.set(rk, prev + 1)
+      }
     }
     fi = fi + 1
   }

@@ -2131,3 +2131,117 @@ test "lint: L_MUTEX_LOCK_UNBALANCED flags unlock without lock and unlock inside 
   let ds_ok = lt_lint_one(ok)
   assert_eq(lt_count_code(ds_ok, "L_MUTEX_LOCK_UNBALANCED"), 0)
 }
+
+///|
+test "types: map key check bounded on Q12 4-tuple chain with Map and rejects custom Eq key in generic Box" {
+  // 1. Non-recursive 12-layer 4-tuple chain ending in `Map[T, Int]` must reject
+  // `E_MAP_KEY_TYPE` in milliseconds without O(4^N) AST/string blowup.
+  let q12_map_bad =
+    #|struct Q0[T] { m : Map[T, Int] }
+    #|struct Q1[T] { a : Q0[(T, T, T, T)] }
+    #|struct Q2[T] { a : Q1[(T, T, T, T)] }
+    #|struct Q3[T] { a : Q2[(T, T, T, T)] }
+    #|struct Q4[T] { a : Q3[(T, T, T, T)] }
+    #|struct Q5[T] { a : Q4[(T, T, T, T)] }
+    #|struct Q6[T] { a : Q5[(T, T, T, T)] }
+    #|struct Q7[T] { a : Q6[(T, T, T, T)] }
+    #|struct Q8[T] { a : Q7[(T, T, T, T)] }
+    #|struct Q9[T] { a : Q8[(T, T, T, T)] }
+    #|struct Q10[T] { a : Q9[(T, T, T, T)] }
+    #|struct Q11[T] { a : Q10[(T, T, T, T)] }
+    #|struct Q12[T] { a : Q11[(T, T, T, T)] }
+    #|pub fn f(_x : Q12[Int]) -> Int { 0 }
+  let (ok_q12, js_q12, _) = check_one(q12_map_bad)
+  assert_true(!ok_q12, "Q12[Int] containing Map[T, Int] must be rejected")
+  assert_true(js_q12.contains("E_MAP_KEY_TYPE"), js_q12)
+
+  // 2. Custom `impl Eq` POD struct passed through generic `Box[MyKey]` containing
+  // `Map[T, Int]` must still be rejected with exact single `E_MAP_KEY_TYPE` (zero trait errors).
+  let custom_eq_box_bad =
+    #|struct MyKey { x : Int }
+    #|impl Eq for MyKey {
+    #|  fn equal(self : MyKey, other : MyKey) -> Bool { self.x == other.x }
+    #|}
+    #|struct Box[T] { m : Map[T, Int] }
+    #|pub fn f(_b : Box[MyKey]) -> Int { 0 }
+  let (ok_box, js_box, ds_box) = check_one(custom_eq_box_bad)
+  assert_true(!ok_box, "Box[MyKey] with custom impl Eq must be rejected")
+  assert_true(ds_box.length() == 1 && ds_box[0].code == "E_MAP_KEY_TYPE", js_box)
+
+  // 3. Nested generic struct `Q12[Wrap[T, T, T, T]]` with `TParam` must stay bounded
+  // (no O(4^N) blowup on `TStruct` arguments).
+  let q12_wrap_tparam =
+    #|struct Wrap[A, B, C, D] { a : A, b : B, c : C, d : D }
+    #|struct Q0[T] { m : Map[T, Int] }
+    #|struct Q1[T] { a : Q0[Wrap[T, T, T, T]] }
+    #|struct Q2[T] { a : Q1[Wrap[T, T, T, T]] }
+    #|struct Q3[T] { a : Q2[Wrap[T, T, T, T]] }
+    #|struct Q4[T] { a : Q3[Wrap[T, T, T, T]] }
+    #|struct Q5[T] { a : Q4[Wrap[T, T, T, T]] }
+    #|struct Q6[T] { a : Q5[Wrap[T, T, T, T]] }
+    #|struct Q7[T] { a : Q6[Wrap[T, T, T, T]] }
+    #|struct Q8[T] { a : Q7[Wrap[T, T, T, T]] }
+    #|struct Q9[T] { a : Q8[Wrap[T, T, T, T]] }
+    #|struct Q10[T] { a : Q9[Wrap[T, T, T, T]] }
+    #|struct Q11[T] { a : Q10[Wrap[T, T, T, T]] }
+    #|struct Q12[T] { a : Q11[Wrap[T, T, T, T]] }
+    #|pub fn f[U](_x : Q12[U]) -> Int { 0 }
+  let (ok_qw, js_qw, _) = check_one(q12_wrap_tparam)
+  assert_true(ok_qw, "generic Q12[Wrap[...]] definition must check cleanly in ms: " + js_qw)
+
+  // 4. Non-Map generic function `pub fn f[U](_x : Q12[U])` must be bounded in
+  // `record_map_key_tparams_in_ty_rec` too.
+  let q12_nomap_gen =
+    #|struct Q0[T] { v : T }
+    #|struct Q1[T] { a : Q0[(T, T, T, T)] }
+    #|struct Q2[T] { a : Q1[(T, T, T, T)] }
+    #|struct Q3[T] { a : Q2[(T, T, T, T)] }
+    #|struct Q4[T] { a : Q3[(T, T, T, T)] }
+    #|struct Q5[T] { a : Q4[(T, T, T, T)] }
+    #|struct Q6[T] { a : Q5[(T, T, T, T)] }
+    #|struct Q7[T] { a : Q6[(T, T, T, T)] }
+    #|struct Q8[T] { a : Q7[(T, T, T, T)] }
+    #|struct Q9[T] { a : Q8[(T, T, T, T)] }
+    #|struct Q10[T] { a : Q9[(T, T, T, T)] }
+    #|struct Q11[T] { a : Q10[(T, T, T, T)] }
+    #|struct Q12[T] { a : Q11[(T, T, T, T)] }
+    #|pub fn f[U](_x : Q12[U]) -> Int { 0 }
+  let (ok_qg, js_qg, _) = check_one(q12_nomap_gen)
+  assert_true(ok_qg, "generic Q12[U] without Map must pass in ms: " + js_qg)
+
+  // 5. 33-tuple containing `TParam` passed into `Box[T]` with `Map[T, Int]` must
+  // preserve deferred obligation (no spurious `got Array[Int]` at generic def).
+  let sb33 = StringBuilder()
+  sb33.write_string("struct Box[T] { m : Map[T, Int] }\n")
+  sb33.write_string("pub fn f[T](_b : Box[(")
+  let mut k33 = 0
+  while k33 < 33 {
+    if k33 > 0 {
+      sb33.write_string(", ")
+    }
+    sb33.write_string("T")
+    k33 = k33 + 1
+  }
+  sb33.write_string(")]) -> Int { 0 }\n")
+  let (ok_t33, js_t33, _) = check_one(sb33.to_string())
+  assert_true(ok_t33, "33-tuple with TParam in Box[T] must defer obligation cleanly: " + js_t33)
+
+  // 6. Expansive recursion whose abstracted arg collides with a visited entry
+  // must still fire `E_MAP_KEY_TYPE` via raw capped size check before `visited`.
+  let sb_exp = StringBuilder()
+  sb_exp.write_string("struct Tag[T] { x : Int }\n")
+  sb_exp.write_string("struct Grow[T] { m : Map[T, Int], next : Option[Grow[Tag[(")
+  let mut k32 = 0
+  while k32 < 32 {
+    if k32 > 0 {
+      sb_exp.write_string(", ")
+    }
+    sb_exp.write_string("T")
+    k32 = k32 + 1
+  }
+  sb_exp.write_string(")]]] }\n")
+  sb_exp.write_string("pub fn f(_g : Grow[(Int, Int)]) -> Int { 0 }\n")
+  let (ok_exp, js_exp, ds_exp) = check_one(sb_exp.to_string())
+  assert_true(!ok_exp, "expansive Grow[(Int, Int)] -> Grow[Tag[(T*32)]] must be rejected")
+  assert_true(ds_exp.length() >= 1 && ds_exp[0].code == "E_MAP_KEY_TYPE", js_exp)
+}

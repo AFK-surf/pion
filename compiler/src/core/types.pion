@@ -807,6 +807,7 @@ pub struct TypeChecker {
   mut expansive_ready : Bool
   expansive_defs : Map[String, Bool]
   expansive_params : Map[String, Bool]
+  nominal_mentions_map : Map[String, Bool]
   eq_uses : Array[EqUse]
   /// Shared compact Int64 encoder for `(Span, tag)` side-table keys.
   span_idx : SpanIndex
@@ -2783,6 +2784,7 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
   tc.expansive_ready = false
   tc.expansive_defs.clear()
   tc.expansive_params.clear()
+  tc.nominal_mentions_map.clear()
   let mut ei = 0
   while ei < ipkg.tc.eq_keys.length() {
     let ek = ipkg.tc.eq_keys[ei]
@@ -6466,6 +6468,57 @@ fn ty_ast_size(t : Ty) -> Int {
 }
 
 ///|
+/// Bounded AST node count: stops traversing as soon as the count reaches `cap`,
+/// preventing O(4^N) walks on huge unabstracted types.
+fn ty_ast_size_capped(t : Ty, cap : Int) -> Int {
+  if cap <= 0 {
+    return 0
+  }
+  match t {
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => {
+      let s = 1 + ty_ast_size_capped(e, cap - 1)
+      if s >= cap { cap } else { s }
+    }
+    TResult(a, b) | TMap(a, b) => {
+      let s1 = 1 + ty_ast_size_capped(a, cap - 1)
+      if s1 >= cap {
+        return cap
+      }
+      let s2 = s1 + ty_ast_size_capped(b, cap - s1)
+      if s2 >= cap { cap } else { s2 }
+    }
+    TTuple(es) => {
+      let mut s = 1
+      let mut i = 0
+      while i < es.length() && s < cap {
+        s = s + ty_ast_size_capped(es[i], cap - s)
+        i = i + 1
+      }
+      if s >= cap { cap } else { s }
+    }
+    TFn(ps, ret) => {
+      let mut s = 1 + ty_ast_size_capped(ret, cap - 1)
+      let mut i = 0
+      while i < ps.length() && s < cap {
+        s = s + ty_ast_size_capped(ps[i], cap - s)
+        i = i + 1
+      }
+      if s >= cap { cap } else { s }
+    }
+    TStruct(_, args) | TEnum(_, args) => {
+      let mut s = 1
+      let mut i = 0
+      while i < args.length() && s < cap {
+        s = s + ty_ast_size_capped(args[i], cap - s)
+        i = i + 1
+      }
+      if s >= cap { cap } else { s }
+    }
+    _ => 1
+  }
+}
+
+///|
 fn tc_expansive_proj_key(tc : TypeChecker, is_struct : Bool, name : String, args : Array[Ty]) -> String {
   if !tc.expansive_ready {
     tc_build_expansive_cache(tc)
@@ -6685,28 +6738,33 @@ fn record_map_key_tparams_in_ty_rec(
         record_map_key_tparams_in_ty_rec(tc, fn_key, args[i], visited, active_exp_sz)
         i = i + 1
       }
-      if args.length() > 0 {
-        let vk = "S:" + ty_to_string(t)
+      if args.length() > 0 && tc_nominal_mentions_map(tc, true, name) {
+        let is_exp = tc_def_is_expansive(tc, true, name)
+        let mut pk = ""
+        let mut prev_sz = -1
+        let mut raw_sz = 0
+        let abs_args = tc_map_key_abstract_args(tc, args)
+        let abs_t = TStruct(name, abs_args)
+        if is_exp {
+          pk = tc_expansive_proj_key(tc, true, name, abs_args)
+          raw_sz = ty_ast_size_capped(t, 65)
+          prev_sz = match active_exp_sz.get(pk) {
+            Some(v) => v
+            None => -1
+          }
+          if prev_sz >= 0 && raw_sz >= prev_sz {
+            return
+          }
+        }
+        let vk = "S:" + ty_to_string(abs_t)
         if !visited.contains(vk) {
-          let is_exp = tc_def_is_expansive(tc, true, name)
-          let mut pk = ""
-          let mut prev_sz = -1
           if is_exp {
-            pk = tc_expansive_proj_key(tc, true, name, args)
-            let sz = ty_ast_size(t)
-            prev_sz = match active_exp_sz.get(pk) {
-              Some(v) => v
-              None => -1
-            }
-            if prev_sz >= 0 && sz >= prev_sz {
-              return
-            }
-            active_exp_sz.set(pk, sz)
+            active_exp_sz.set(pk, raw_sz)
           }
           visited.set(vk, true)
           match tc_lookup_struct_info(tc, name) {
             Some(sinfo) => {
-              let subst = make_subst(sinfo.decl.type_params, args)
+              let subst = make_subst(sinfo.decl.type_params, abs_args)
               let mut fi = 0
               while fi < sinfo.field_tys.length() {
                 record_map_key_tparams_in_ty_rec(tc, fn_key, subst_ty(sinfo.field_tys[fi], subst), visited, active_exp_sz)
@@ -6731,28 +6789,33 @@ fn record_map_key_tparams_in_ty_rec(
         record_map_key_tparams_in_ty_rec(tc, fn_key, args[i], visited, active_exp_sz)
         i = i + 1
       }
-      if args.length() > 0 {
-        let vk = "E:" + ty_to_string(t)
+      if args.length() > 0 && tc_nominal_mentions_map(tc, false, name) {
+        let is_exp = tc_def_is_expansive(tc, false, name)
+        let mut pk = ""
+        let mut prev_sz = -1
+        let mut raw_sz = 0
+        let abs_args = tc_map_key_abstract_args(tc, args)
+        let abs_t = TEnum(name, abs_args)
+        if is_exp {
+          pk = tc_expansive_proj_key(tc, false, name, abs_args)
+          raw_sz = ty_ast_size_capped(t, 65)
+          prev_sz = match active_exp_sz.get(pk) {
+            Some(v) => v
+            None => -1
+          }
+          if prev_sz >= 0 && raw_sz >= prev_sz {
+            return
+          }
+        }
+        let vk = "E:" + ty_to_string(abs_t)
         if !visited.contains(vk) {
-          let is_exp = tc_def_is_expansive(tc, false, name)
-          let mut pk = ""
-          let mut prev_sz = -1
           if is_exp {
-            pk = tc_expansive_proj_key(tc, false, name, args)
-            let sz = ty_ast_size(t)
-            prev_sz = match active_exp_sz.get(pk) {
-              Some(v) => v
-              None => -1
-            }
-            if prev_sz >= 0 && sz >= prev_sz {
-              return
-            }
-            active_exp_sz.set(pk, sz)
+            active_exp_sz.set(pk, raw_sz)
           }
           visited.set(vk, true)
           match tc_lookup_enum_info_qualified(tc, name) {
             Some(einfo) => {
-              let subst = make_subst(einfo.decl.type_params, args)
+              let subst = make_subst(einfo.decl.type_params, abs_args)
               let mut vi = 0
               while vi < einfo.variants.length() {
                 let v = einfo.variants[vi]
@@ -9925,6 +9988,282 @@ fn is_valid_map_key_ty(tc : TypeChecker, k : Ty) -> Bool {
 }
 
 ///|
+fn tc_ty_mentions_map_rec(tc : TypeChecker, t : Ty, visiting : Map[String, Bool]) -> Bool {
+  match t {
+    TMap(_, _) => true
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      tc_ty_mentions_map_rec(tc, e, visiting)
+    TResult(ok, err) =>
+      tc_ty_mentions_map_rec(tc, ok, visiting) || tc_ty_mentions_map_rec(tc, err, visiting)
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        if tc_ty_mentions_map_rec(tc, es[i], visiting) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, ret) => {
+      let mut i = 0
+      while i < ps.length() {
+        if tc_ty_mentions_map_rec(tc, ps[i], visiting) {
+          return true
+        }
+        i = i + 1
+      }
+      tc_ty_mentions_map_rec(tc, ret, visiting)
+    }
+    TStruct(name, args) => {
+      let mut i = 0
+      while i < args.length() {
+        if tc_ty_mentions_map_rec(tc, args[i], visiting) {
+          return true
+        }
+        i = i + 1
+      }
+      tc_nominal_mentions_map_rec(tc, true, name, visiting)
+    }
+    TEnum(name, args) => {
+      let mut i = 0
+      while i < args.length() {
+        if tc_ty_mentions_map_rec(tc, args[i], visiting) {
+          return true
+        }
+        i = i + 1
+      }
+      tc_nominal_mentions_map_rec(tc, false, name, visiting)
+    }
+    _ => false
+  }
+}
+
+///|
+fn tc_nominal_mentions_map_rec(
+  tc : TypeChecker,
+  is_struct : Bool,
+  name : String,
+  visiting : Map[String, Bool],
+) -> Bool {
+  let dk = eq_nominal_key(tc, is_struct, name)
+  match tc.nominal_mentions_map.get(dk) {
+    Some(b) => return b
+    None => ()
+  }
+  if visiting.contains(dk) {
+    return false
+  }
+  visiting.set(dk, true)
+  let mut found = false
+  if is_struct {
+    match tc_lookup_struct_info(tc, name) {
+      Some(sinfo) => {
+        let mut fi = 0
+        while fi < sinfo.field_tys.length() {
+          if tc_ty_mentions_map_rec(tc, sinfo.field_tys[fi], visiting) {
+            found = true
+            break
+          }
+          fi = fi + 1
+        }
+      }
+      None => ()
+    }
+  } else {
+    match tc_lookup_enum_info_qualified(tc, name) {
+      Some(einfo) => {
+        let mut vi = 0
+        while vi < einfo.variants.length() && !found {
+          let v = einfo.variants[vi]
+          let mut fi = 0
+          while fi < v.field_tys.length() {
+            if tc_ty_mentions_map_rec(tc, v.field_tys[fi], visiting) {
+              found = true
+              break
+            }
+            fi = fi + 1
+          }
+          vi = vi + 1
+        }
+      }
+      None => ()
+    }
+  }
+  if found {
+    tc.nominal_mentions_map.set(dk, true)
+  }
+  found
+}
+
+///|
+/// Lazily cached declaration-graph reachability check: returns `true` iff
+/// `name` or any struct/enum reachable through its fields/variants mentions
+/// `TMap`. Cycle-safe: `true` is monotone and cached immediately, while `false`
+/// is cached only for the root after its full reachable closure is explored.
+fn tc_nominal_mentions_map(tc : TypeChecker, is_struct : Bool, name : String) -> Bool {
+  let dk = eq_nominal_key(tc, is_struct, name)
+  match tc.nominal_mentions_map.get(dk) {
+    Some(b) => return b
+    None => ()
+  }
+  let res = tc_nominal_mentions_map_rec(tc, is_struct, name, Map([]))
+  tc.nominal_mentions_map.set(dk, res)
+  res
+}
+
+///|
+fn tc_first_tparam(t : Ty) -> Option[String] {
+  match t {
+    TParam(p) => Some(p)
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      tc_first_tparam(e)
+    TResult(a, b) | TMap(a, b) =>
+      match tc_first_tparam(a) {
+        Some(p) => Some(p)
+        None => tc_first_tparam(b)
+      }
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        match tc_first_tparam(es[i]) {
+          Some(p) => return Some(p)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    TFn(ps, ret) => {
+      let mut i = 0
+      while i < ps.length() {
+        match tc_first_tparam(ps[i]) {
+          Some(p) => return Some(p)
+          None => ()
+        }
+        i = i + 1
+      }
+      tc_first_tparam(ret)
+    }
+    TStruct(_, args) | TEnum(_, args) => {
+      let mut i = 0
+      while i < args.length() {
+        match tc_first_tparam(args[i]) {
+          Some(p) => return Some(p)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn tc_invalid_map_key_placeholder(arg : Ty) -> Ty {
+  match tc_first_tparam(arg) {
+    Some(tp) => TArray(TParam(tp))
+    None => TArray(TInt)
+  }
+}
+
+///|
+/// Bounds generic argument AST growth before `subst_ty` inside
+/// `tc_check_map_keys_in_ty_rec` and `record_map_key_tparams_in_ty_rec`
+/// (preventing `O(4^N)` blowup on deep tuple or struct chains like `Q12[Int]`
+/// and `Q12[Wrap[T,T,T,T]]`). Any `TMap` inside `arg` itself has already been
+/// processed by the caller; small arguments (<= 32 AST nodes) stay verbatim
+/// for exact diagnostics, while oversized arguments collapse to a bounded
+/// `Map`-key equivalence representative that preserves `TParam` presence.
+fn tc_map_key_abstract_arg(tc : TypeChecker, arg : Ty) -> Ty {
+  if ty_ast_size_capped(arg, 33) <= 32 {
+    return arg
+  }
+  match arg {
+    TStruct(sname, sargs) => {
+      match tc_lookup_builtin_eq_impl(tc, sname) {
+        Some(_) => return tc_invalid_map_key_placeholder(arg)
+        None => ()
+      }
+      match tc_lookup_struct_info(tc, sname) {
+        Some(sinfo) => {
+          let nf = sinfo.field_tys.length()
+          if nf < 1 || nf > 6 {
+            return tc_invalid_map_key_placeholder(arg)
+          }
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let used_tparams : Map[String, Bool] = Map([])
+          let mut fi = 0
+          while fi < nf {
+            if sinfo.field_muts[fi] {
+              return tc_invalid_map_key_placeholder(arg)
+            }
+            match sinfo.field_tys[fi] {
+              TParam(tp) => used_tparams.set(tp, true)
+              _ => ()
+            }
+            let fty = subst_ty(sinfo.field_tys[fi], subst)
+            let ok_field = match fty {
+              TParam(_) => true
+              _ => tc_is_hashable_scalar_ty(tc, fty)
+            }
+            if !ok_field {
+              return tc_invalid_map_key_placeholder(arg)
+            }
+            fi = fi + 1
+          }
+          let abs_sargs : Array[Ty] = []
+          let mut pi = 0
+          while pi < sargs.length() {
+            let is_used = pi < sinfo.decl.type_params.length() &&
+              used_tparams.contains(sinfo.decl.type_params[pi])
+            if !is_used {
+              abs_sargs.push(TInt)
+            } else {
+              let sa = sargs[pi]
+              let keep = match sa {
+                TParam(_) => true
+                _ => tc_is_hashable_scalar_ty(tc, sa)
+              }
+              if keep {
+                abs_sargs.push(sa)
+              } else {
+                abs_sargs.push(tc_invalid_map_key_placeholder(sa))
+              }
+            }
+            pi = pi + 1
+          }
+          TStruct(sname, abs_sargs)
+        }
+        None => tc_invalid_map_key_placeholder(arg)
+      }
+    }
+    _ =>
+      if !ty_has_tparam(arg) {
+        if is_valid_map_key_ty(tc, arg) {
+          TString
+        } else {
+          TArray(TInt)
+        }
+      } else {
+        tc_invalid_map_key_placeholder(arg)
+      }
+  }
+}
+
+///|
+fn tc_map_key_abstract_args(tc : TypeChecker, args : Array[Ty]) -> Array[Ty] {
+  let out : Array[Ty] = []
+  let mut i = 0
+  while i < args.length() {
+    out.push(tc_map_key_abstract_arg(tc, args[i]))
+    i = i + 1
+  }
+  out
+}
+
+///|
 /// Re-checks `TMap(k, v)` types resolved during Pass 2 (before Pass 2.2
 /// registers local `impl Eq` declarations) so custom-`Eq` keys in struct
 /// fields, enum variants, function signatures, consts, aliases, traits, and
@@ -9999,39 +10338,44 @@ fn tc_check_map_keys_in_ty_rec(
         tc_check_map_keys_in_ty_rec(tc, fn_key, args[i], sp, check_all_invalid, visited, active_exp_sz)
         i = i + 1
       }
-      if args.length() > 0 {
-        let vk = "S:" + ty_to_string(t)
+      if args.length() > 0 && tc_nominal_mentions_map(tc, true, name) {
+        let is_exp = tc_def_is_expansive(tc, true, name)
+        let mut pk = ""
+        let mut prev_sz = -1
+        let mut raw_sz = 0
+        let abs_args = tc_map_key_abstract_args(tc, args)
+        let abs_t = TStruct(name, abs_args)
+        if is_exp {
+          pk = tc_expansive_proj_key(tc, true, name, abs_args)
+          raw_sz = ty_ast_size_capped(t, 65)
+          prev_sz = match active_exp_sz.get(pk) {
+            Some(v) => v
+            None => -1
+          }
+          if prev_sz >= 0 && raw_sz >= prev_sz {
+            if tc_expansive_def_mentions_param_map(tc, true, name) {
+              tc_err(
+                tc,
+                sp,
+                "E_MAP_KEY_TYPE",
+                "non-regular polymorphic recursion in `" + ty_to_string(abs_t) + "` prevents validating nested `Map` key types",
+                "regular generic type",
+                ty_to_string(abs_t),
+                "avoid expansive polymorphic recursion around `Map` keys",
+              )
+            }
+            return
+          }
+        }
+        let vk = "S:" + ty_to_string(abs_t)
         if !visited.contains(vk) {
-          let is_exp = tc_def_is_expansive(tc, true, name)
-          let mut pk = ""
-          let mut prev_sz = -1
           if is_exp {
-            pk = tc_expansive_proj_key(tc, true, name, args)
-            let sz = ty_ast_size(t)
-            prev_sz = match active_exp_sz.get(pk) {
-              Some(v) => v
-              None => -1
-            }
-            if prev_sz >= 0 && sz >= prev_sz {
-              if tc_expansive_def_mentions_param_map(tc, true, name) {
-                tc_err(
-                  tc,
-                  sp,
-                  "E_MAP_KEY_TYPE",
-                  "non-regular polymorphic recursion in `" + ty_to_string(t) + "` prevents validating nested `Map` key types",
-                  "regular generic type",
-                  ty_to_string(t),
-                  "avoid expansive polymorphic recursion around `Map` keys",
-                )
-              }
-              return
-            }
-            active_exp_sz.set(pk, sz)
+            active_exp_sz.set(pk, raw_sz)
           }
           visited.set(vk, true)
           match tc_lookup_struct_info(tc, name) {
             Some(sinfo) => {
-              let subst = make_subst(sinfo.decl.type_params, args)
+              let subst = make_subst(sinfo.decl.type_params, abs_args)
               let mut fi = 0
               while fi < sinfo.field_tys.length() {
                 tc_check_map_keys_in_ty_rec(tc, fn_key, subst_ty(sinfo.field_tys[fi], subst), sp, true, visited, active_exp_sz)
@@ -10056,39 +10400,44 @@ fn tc_check_map_keys_in_ty_rec(
         tc_check_map_keys_in_ty_rec(tc, fn_key, args[i], sp, check_all_invalid, visited, active_exp_sz)
         i = i + 1
       }
-      if args.length() > 0 {
-        let vk = "E:" + ty_to_string(t)
+      if args.length() > 0 && tc_nominal_mentions_map(tc, false, name) {
+        let is_exp = tc_def_is_expansive(tc, false, name)
+        let mut pk = ""
+        let mut prev_sz = -1
+        let mut raw_sz = 0
+        let abs_args = tc_map_key_abstract_args(tc, args)
+        let abs_t = TEnum(name, abs_args)
+        if is_exp {
+          pk = tc_expansive_proj_key(tc, false, name, abs_args)
+          raw_sz = ty_ast_size_capped(t, 65)
+          prev_sz = match active_exp_sz.get(pk) {
+            Some(v) => v
+            None => -1
+          }
+          if prev_sz >= 0 && raw_sz >= prev_sz {
+            if tc_expansive_def_mentions_param_map(tc, false, name) {
+              tc_err(
+                tc,
+                sp,
+                "E_MAP_KEY_TYPE",
+                "non-regular polymorphic recursion in `" + ty_to_string(abs_t) + "` prevents validating nested `Map` key types",
+                "regular generic type",
+                ty_to_string(abs_t),
+                "avoid expansive polymorphic recursion around `Map` keys",
+              )
+            }
+            return
+          }
+        }
+        let vk = "E:" + ty_to_string(abs_t)
         if !visited.contains(vk) {
-          let is_exp = tc_def_is_expansive(tc, false, name)
-          let mut pk = ""
-          let mut prev_sz = -1
           if is_exp {
-            pk = tc_expansive_proj_key(tc, false, name, args)
-            let sz = ty_ast_size(t)
-            prev_sz = match active_exp_sz.get(pk) {
-              Some(v) => v
-              None => -1
-            }
-            if prev_sz >= 0 && sz >= prev_sz {
-              if tc_expansive_def_mentions_param_map(tc, false, name) {
-                tc_err(
-                  tc,
-                  sp,
-                  "E_MAP_KEY_TYPE",
-                  "non-regular polymorphic recursion in `" + ty_to_string(t) + "` prevents validating nested `Map` key types",
-                  "regular generic type",
-                  ty_to_string(t),
-                  "avoid expansive polymorphic recursion around `Map` keys",
-                )
-              }
-              return
-            }
-            active_exp_sz.set(pk, sz)
+            active_exp_sz.set(pk, raw_sz)
           }
           visited.set(vk, true)
           match tc_lookup_enum_info_qualified(tc, name) {
             Some(einfo) => {
-              let subst = make_subst(einfo.decl.type_params, args)
+              let subst = make_subst(einfo.decl.type_params, abs_args)
               let mut vi = 0
               while vi < einfo.variants.length() {
                 let v = einfo.variants[vi]
@@ -36244,6 +36593,7 @@ fn check_package_with_imports_mapped_plan_qt(
     expansive_ready: false,
     expansive_defs: Map([]),
     expansive_params: Map([]),
+    nominal_mentions_map: Map([]),
     eq_uses: [],
     span_idx: span_idx,
     resolved_trait_methods: Map([]),
