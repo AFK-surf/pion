@@ -1940,3 +1940,72 @@ test "inline_rc: weak function RC cleanup and inlining" {
   assert_eq(fn_cnt, 2)
   assert_eq(max_blks, 2)
 }
+
+///|
+test "inline_rc: plain function bodies jump to their closing line" {
+  let hdr = "function $f(l %x) {\n"
+  let body = "@s\n    call $pion_rc_inc(l %x)\n    ret\n"
+  let src = hdr + body + "}\nfunction $g() {\n}\n"
+  let start = hdr.length()
+  let close = start + body.length()
+  assert_eq(irc_plain_body_close(src, start, src.length()), close)
+  // An empty body closes on its first line; a body at the end of the text has no close.
+  let g_start = close + "}\nfunction $g() {\n".length()
+  assert_eq(irc_plain_body_close(src, g_start, src.length()), g_start)
+  assert_eq(irc_plain_body_close(src, src.length(), src.length()), -1)
+  // A comment after the brace and no final newline keep the jump.
+  let tail = hdr + body + "  } # end \" {"
+  assert_eq(irc_plain_body_close(tail, start, tail.length()), close)
+  // A string, a brace or a comment before the closing line, or a first `}`
+  // that is not alone on its line, leave the body to the line-by-line lexer.
+  let lines = [
+    "    %s =l copy \"a}b\"\n", "    {\n", "    # note \" { }\n", "    ret }\n", "\t# c\n",
+  ]
+  let mut i = 0
+  while i < lines.length() {
+    let s = hdr + body + lines[i] + "}\n"
+    assert_eq(irc_plain_body_close(s, start, s.length()), -1)
+    i = i + 1
+  }
+  // RC markers: `$` hops, the marker may end the text, a prefix is not one.
+  assert_eq(irc_range_has_pion_rc(src, start, close), true)
+  assert_eq(irc_range_has_pion_rc(src, close, src.length()), false)
+  assert_eq(irc_range_has_pion_rc("$$pion_rc_", 0, 10), true)
+  assert_eq(irc_range_has_pion_rc("$pion_rc$pion_r", 0, 15), false)
+  assert_eq(irc_range_has_pion_rc("$pion_rc_inc", 1, 12), false)
+  let ends : Array[Int] = []
+  irc_push_line_ends(src, start, close, ends)
+  assert_eq(ends, [start + 2, start + 30, start + 38])
+  assert_eq(irc_range_has_byte(tail, close, tail.length(), b'#'), true)
+  assert_eq(irc_range_has_byte(src, start, close, b'#'), false)
+  assert_eq(irc_range_has_byte(src, 3, 3, b'f'), false)
+}
+
+///|
+test "inline_rc: strings, comments, cut points and no final newline around plain bodies" {
+  let pair = "    call $pion_rc_inc(l %x)\n    call $pion_rc_dec(l %x)\n"
+  let data = "data $s = { b \"x} {# \\\" \\\\ $pion_rc_inc\", b 0 }\n"
+  let f = "function $f(l %x) {\n@start\n"
+  let src0 = data + f + pair + "    ret\n} # end"
+  let exp0 = data + f + "    ret\n} # end\n"
+  let g = "function $g(l %x) {\n@start\n    # keep \" { } $pion_rc_inc(l %x)\n"
+  let e = "function $e() {\n}\n"
+  let src1 = g + pair + "    ret\n}\n" + e
+  let exp1 = g + "    ret\n}\n" + e
+  let h = "function $h(l %x) {\n@start\n    %s =l copy \"a}b\\\"c\\\\\"\n"
+  let src2 = h + pair + "    ret\n}\n"
+  let exp2 = h + "    ret\n}\n"
+  let srcs = [src0, src1, src2]
+  let exps = [exp0, exp1, exp2]
+  let lines = [4L, 5L, 5L]
+  let cuts = [[0, 48, 146], [0, 129, 147], [0, 119]]
+  let mut i = 0
+  while i < srcs.length() {
+    assert_eq(cleanup_native_rc_ssa_opts(srcs[i], 0), exps[i])
+    let metrics = [0L, 0L]
+    assert_eq(irc_process_ssa_metrics(srcs[i], true, 0, metrics), exps[i])
+    assert_eq(metrics[1], lines[i])
+    assert_eq(irc_release_cuts(srcs[i], 0, 3), cuts[i])
+    i = i + 1
+  }
+}
