@@ -16,6 +16,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -691,6 +692,50 @@ void pion_os_exit(int32_t code) {
     fflush(stdout);
     fflush(stderr);
     exit(code);
+}
+
+char *pion_os_user_home_dir(char *err_buf, int32_t err_cap) {
+    const size_t max_sz = (size_t)1u << 20;
+    long init = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t sz = (init > 0 && (size_t)init <= max_sz) ? (size_t)init : 16384u;
+    for (;;) {
+        char *buf = (char *)malloc(sz);
+        if (!buf) {
+            set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
+            return NULL;
+        }
+        struct passwd pwd;
+        struct passwd *res = NULL;
+        errno = 0;
+        int rc = getpwuid_r(getuid(), &pwd, buf, sz, &res);
+        int err = rc < 0 ? errno : rc;
+        if (err == EINTR) {
+            free(buf);
+            continue;
+        }
+        if (err == ERANGE) {
+            free(buf);
+            if (sz >= max_sz) {
+                set_err_k(err_buf, err_cap, PION_IOERR_NOT_FOUND, ERANGE,
+                          "user_home_dir: passwd entry exceeds buffer limit");
+                return NULL;
+            }
+            sz = (sz > max_sz / 2u) ? max_sz : sz * 2u;
+            continue;
+        }
+        if (rc == 0 && res && res->pw_dir && res->pw_dir[0] != '\0') {
+            char *out = strdup(res->pw_dir);
+            free(buf);
+            if (!out) {
+                set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
+            }
+            return out;
+        }
+        free(buf);
+        set_err_k(err_buf, err_cap, PION_IOERR_NOT_FOUND, err > 0 ? err : 0,
+                  "user_home_dir: home directory not found");
+        return NULL;
+    }
 }
 
 /* ---- System information --------------------------------------------------- */

@@ -30,7 +30,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pion_ioerr.h"
@@ -38,6 +40,7 @@
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <sys/clonefile.h>
+#include <sys/mount.h>
 #endif
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -226,6 +229,27 @@ int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_
 
 /* ---- metadata ---------------------------------------------------------- */
 
+/* Overflow-safe conversion of `(tv_sec, tv_nsec)` to Unix epoch milliseconds,
+ * saturated to `[INT64_MIN, INT64_MAX]`. */
+static int64_t timespec_to_ms_sat(time_t tv_sec, long tv_nsec) {
+    int64_t sec = (int64_t)tv_sec;
+    int64_t ms_part = (int64_t)(tv_nsec / 1000000L);
+    if (sec > INT64_MAX / 1000) return INT64_MAX;
+    if (sec < INT64_MIN / 1000) {
+        if (sec == (INT64_MIN / 1000) - 1) {
+            int64_t base = (INT64_MIN / 1000) * 1000;
+            int64_t adj = ms_part - 1000;
+            if (adj < INT64_MIN - base) return INT64_MIN;
+            return base + adj;
+        }
+        return INT64_MIN;
+    }
+    int64_t prod = sec * 1000;
+    if (ms_part > 0 && prod > INT64_MAX - ms_part) return INT64_MAX;
+    if (ms_part < 0 && prod < INT64_MIN - ms_part) return INT64_MIN;
+    return prod + ms_part;
+}
+
 /* `out` (8 x int64): kind, size, mode bits, mtime ms, dev, ino, nlink, 0. */
 static void fill_meta(const struct stat *st, int64_t *out) {
     int k = FS_K_OTHER;
@@ -236,9 +260,9 @@ static void fill_meta(const struct stat *st, int64_t *out) {
     out[1] = (int64_t)st->st_size;
     out[2] = (int64_t)(st->st_mode & 07777);
 #ifdef __APPLE__
-    out[3] = (int64_t)st->st_mtimespec.tv_sec * 1000 + (int64_t)(st->st_mtimespec.tv_nsec / 1000000);
+    out[3] = timespec_to_ms_sat(st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec);
 #else
-    out[3] = (int64_t)st->st_mtim.tv_sec * 1000 + (int64_t)(st->st_mtim.tv_nsec / 1000000);
+    out[3] = timespec_to_ms_sat(st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
 #endif
     out[4] = (int64_t)st->st_dev;
     out[5] = (int64_t)st->st_ino;
@@ -285,6 +309,109 @@ int32_t pion_fs_std_mkdir(const char *path, int32_t len, int32_t mode, char *err
     int e = errno;
     set_errno_err(err_buf, err_cap, "mkdir failed", e);
     return e == EEXIST ? 1 : -1;
+}
+
+/* 0 created, 1 directory already exists at `path`, -1 error (including
+ * AlreadyExists when a non-directory occupies `path`, or InvalidInput when
+ * `mode` is outside `0..0o7777`). */
+int32_t pion_fs_std_mkdir_mode(const char *path, int32_t len, int32_t mode, char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+    if (mode < 0 || mode > 07777) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
+    if (mkdir(path, (mode_t)mode) == 0) return 0;
+    int e = errno;
+    if (e == EEXIST) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    }
+    set_errno_err(err_buf, err_cap, "mkdir failed", e);
+    return -1;
+}
+
+/* Converts Unix epoch milliseconds to `struct timespec` with floor division
+ * so `tv_nsec` is always in `[0, 999_999_999]`, even for negative timestamps.
+ * Returns 0 if `sec` overflows `time_t`, 1 on success. */
+static int ms_to_timespec(int64_t ms, struct timespec *ts) {
+    int64_t sec = ms / 1000;
+    int64_t rem = ms % 1000;
+    if (rem < 0) {
+        rem += 1000;
+        sec -= 1;
+    }
+    time_t tsec = (time_t)sec;
+    if ((int64_t)tsec != sec) return 0;
+    ts->tv_sec = tsec;
+    ts->tv_nsec = (long)(rem * 1000000LL);
+    return 1;
+}
+
+int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
+                              char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+    struct timespec ts[2];
+    if (!ms_to_timespec(atime_ms, &ts[0]) || !ms_to_timespec(mtime_ms, &ts[1])) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
+        return -1;
+    }
+    int rc;
+    do {
+        rc = utimensat(AT_FDCWD, path, ts, 0);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        set_errno_err(err_buf, err_cap, "utimensat failed", errno);
+        return -1;
+    }
+    return 0;
+}
+
+static int64_t sat_mul_i64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > (uint64_t)INT64_MAX / b) return INT64_MAX;
+    return (int64_t)(a * b);
+}
+
+/* `out` (3 x int64): available_bytes, free_bytes, total_bytes. */
+int32_t pion_fs_std_disk_free(const char *path, int32_t len, int64_t *out,
+                              char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+#ifdef __APPLE__
+    /* macOS statvfs truncates block counts to 32-bit fsblkcnt_t (>16 TiB);
+     * statfs reports 64-bit f_bavail/f_bfree/f_blocks with f_bsize. */
+    struct statfs st;
+    int rc;
+    do {
+        rc = statfs(path, &st);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        set_errno_err(err_buf, err_cap, "statfs failed", errno);
+        return -1;
+    }
+    uint64_t unit = (uint64_t)st.f_bsize;
+    out[0] = sat_mul_i64((uint64_t)st.f_bavail, unit);
+    out[1] = sat_mul_i64((uint64_t)st.f_bfree, unit);
+    out[2] = sat_mul_i64((uint64_t)st.f_blocks, unit);
+#else
+    struct statvfs st;
+    int rc;
+    do {
+        rc = statvfs(path, &st);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        set_errno_err(err_buf, err_cap, "statvfs failed", errno);
+        return -1;
+    }
+    uint64_t unit = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    /* Guard against root-reserved overcommit wraparound on ext4/etc. */
+    uint64_t bavail = ((int64_t)st.f_bavail < 0 || (st.f_blocks > 0 && (uint64_t)st.f_bavail > (uint64_t)st.f_blocks))
+                          ? 0ULL
+                          : (uint64_t)st.f_bavail;
+    out[0] = sat_mul_i64(bavail, unit);
+    out[1] = sat_mul_i64((uint64_t)st.f_bfree, unit);
+    out[2] = sat_mul_i64((uint64_t)st.f_blocks, unit);
+#endif
+    return 0;
 }
 
 int32_t pion_fs_std_rmdir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {

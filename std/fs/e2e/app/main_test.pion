@@ -5,6 +5,7 @@
 ///| the tree and into a loop, and races itself for file locks.
 import "cmdtest"
 import "fs"
+import "ioerr"
 
 let SUB : String = "数据 ✓"
 
@@ -154,5 +155,70 @@ test "? on fs:: calls inside a Result[_, String] caller" (w : World) {
   let line = o.stdout_text()
   debug_assert(line.starts_with("upcase error: ") && line.trim().ends_with("missing.txt"), line)
   debug_assert(!fs_exists(w, d.join("out2.txt")), "upcase created the output before failing on the input")
+  d.close(w)
+}
+
+test "create_dir_mode, set_times and disk_free" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-extras")
+  let secret = d.join("secret")
+  match fs::create_dir_mode(w, secret, 448) {
+    Ok(created) => debug_assert(created, "expected created=true")
+    Err(e) => panic("create_dir_mode: " + e.message)
+  }
+  if !fs::is_windows() {
+    match fs::stat(w, secret) {
+      Ok(m) => debug_assert((m.mode & 511) == 448, "mode=" + m.mode.to_string())
+      Err(e) => panic("stat secret: " + e.message)
+    }
+  }
+  match fs::create_dir_mode(w, secret, 448) {
+    Ok(created) => debug_assert(!created, "expected created=false on existing dir")
+    Err(e) => panic("create_dir_mode existing: " + e.message)
+  }
+  let f = d.write(w, "file.txt", "hello")
+  match fs::create_dir_mode(w, f, 448) {
+    Ok(_) => panic("create_dir_mode on existing file must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists), e.message)
+  }
+  match fs::create_dir_mode(w, d.join("bad"), 5000) {
+    Ok(_) => panic("create_dir_mode invalid mode must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), e.message)
+  }
+  let ts = 1700000000456L
+  debug_assert(fs::set_times(w, f, ts, ts) is Ok(_), "set_times pos")
+  match fs::stat(w, f) {
+    Ok(m) => debug_assert(m.mtime_ms == ts, "pos mtime=" + m.mtime_ms.to_string())
+    Err(e) => panic("stat pos: " + e.message)
+  }
+  let neg = -3600123L
+  debug_assert(fs::set_times(w, f, neg, neg) is Ok(_), "set_times neg")
+  match fs::stat(w, f) {
+    Ok(m) => debug_assert(m.mtime_ms == neg, "neg mtime=" + m.mtime_ms.to_string())
+    Err(e) => panic("stat neg: " + e.message)
+  }
+  match fs::disk_free(w, d.path) {
+    Ok(ds) => {
+      debug_assert(ds.total_bytes > 0L, "total > 0")
+      debug_assert(ds.available_bytes >= 0L, "avail >= 0")
+      debug_assert(ds.free_bytes >= ds.available_bytes, "free >= avail")
+      debug_assert(ds.total_bytes >= ds.free_bytes, "total >= free")
+    }
+    Err(e) => panic("disk_free: " + e.message)
+  }
+  match fs::disk_free(w, f) {
+    Ok(ds) => {
+      debug_assert(ds.total_bytes > 0L && ds.available_bytes >= 0L, "file disk_free")
+      debug_assert(ds.free_bytes >= ds.available_bytes && ds.total_bytes >= ds.free_bytes, "file disk_free order")
+    }
+    Err(e) => panic("disk_free file: " + e.message)
+  }
+  match fs::disk_free(w, f + "/") {
+    Ok(_) => panic("disk_free on file/ must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::NotADirectory), e.message)
+  }
+  match fs::disk_free(w, d.join("does-not-exist")) {
+    Ok(_) => panic("disk_free on missing path must fail")
+    Err(e) => debug_assert(ioerr::is_not_found(e), e.message)
+  }
   d.close(w)
 }

@@ -81,6 +81,8 @@ extern "C" fn c_os_environ(len_out : Ptr) -> Ptr = "pion_os_environ"
 
 extern "C" fn c_os_utc_offset(secs : Int64, off_out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_utc_offset"
 
+extern "C" fn c_os_user_home_dir(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_user_home_dir"
+
 let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
 
 /// `SIGHUP`: POSIX hangup (controlling terminal closed).
@@ -746,6 +748,30 @@ fn known_dir_impl(kind : Int, os : String, env : Map[String, String]) -> Result[
 /// `NotFound` when the variable is unset or empty; nothing is guessed.
 pub fn home_dir(w : World) -> Result[String, ioerr::IoError] {
   known_dir_impl(0, os_name(), dir_env(w))
+}
+
+/// The current user's home directory with an OS fallback when the environment
+/// variable is unset or empty: prefers non-empty `$HOME` (Windows
+/// `%USERPROFILE%`), then falls back to `getpwuid_r(getuid(), ...)` on POSIX
+/// or `SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, ...)`
+/// (resolved once via `InitOnceExecuteOnce` + `LoadLibraryExW` with
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` on `shell32.dll` / `ole32.dll`, zero static
+/// imports) on Windows. `NotFound` when neither yields a non-empty path.
+pub fn user_home_dir(w : World) -> Result[String, ioerr::IoError] {
+  let key = if is_windows() { "USERPROFILE" } else { "HOME" }
+  match env_get(w, key) {
+    Some(v) =>
+    if v.length() > 0 {
+      return Ok(v)
+    }
+    None => ()
+  }
+  user_home_dir_os_impl()
+}
+
+fn user_home_dir_os_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  take_owned_io(c_os_user_home_dir(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// The per-user configuration directory (Go `os.UserConfigDir`): Linux /

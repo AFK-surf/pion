@@ -2870,3 +2870,146 @@ test "scan_line yields the same lines as read_line with no allocation per line" 
   must(close_impl(g), "close")
   must(remove_all_impl(root), "cleanup")
 }
+
+test "create_dir_mode: explicit mode, existing dir vs file, symlinks, boundary modes" {
+  let root = tmp_root("mkdir-mode")
+  let d = join(root, "secret")
+  check(must(create_dir_mode_impl(d, 448), "create 0o700"), "created new dir")
+  if !is_windows() {
+    let m = must(stat_raw(d, false).1, "stat secret")
+    check((m.mode & 511) == 448, "expected 0o700, got " + m.mode.to_string())
+  }
+  check(!must(create_dir_mode_impl(d, 448), "existing dir"), "existing dir returns Ok(false)")
+  // Boundary modes: 0 and 0o7777 (4095) are valid.
+  let d0 = join(root, "mode-zero")
+  check(must(create_dir_mode_impl(d0, 0), "create mode 0"), "created mode 0 dir")
+  if !is_windows() {
+    let m0 = must(stat_raw(d0, false).1, "stat mode 0")
+    check((m0.mode & 511) == 0, "expected 0o000, got " + m0.mode.to_string())
+    must(set_permissions_impl(d0, 448), "restore mode-zero perms for cleanup")
+  }
+  let dmax = join(root, "mode-max")
+  check(must(create_dir_mode_impl(dmax, 4095), "create mode 0o7777"), "created mode 0o7777 dir")
+  let f = join(root, "plain")
+  put_file(f, "hi")
+  match create_dir_mode_impl(f, 448) {
+    Ok(_) => check(false, "existing file must return Err(AlreadyExists)")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists), "file collision: " + e.message)
+  }
+  // Symlink cases: link to dir -> Ok(false), link to file -> AlreadyExists, dangling -> AlreadyExists.
+  let link_dir = join(root, "link-dir")
+  if mklink(d, link_dir) {
+    check(!must(create_dir_mode_impl(link_dir, 448), "link to dir"), "symlink to dir returns Ok(false)")
+    let link_file = join(root, "link-file")
+    check(mklink(f, link_file), "link to file")
+    match create_dir_mode_impl(link_file, 448) {
+      Ok(_) => check(false, "symlink to file must return Err(AlreadyExists)")
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists), "link-file: " + e.message)
+    }
+    let dangling = join(root, "link-dangling")
+    check(mklink(join(root, "does-not-exist"), dangling), "dangling link")
+    match create_dir_mode_impl(dangling, 448) {
+      Ok(_) => check(false, "dangling symlink must return Err(AlreadyExists)")
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists), "dangling: " + e.message)
+    }
+  }
+  match create_dir_mode_impl(join(root, "bad-neg"), -1) {
+    Ok(_) => check(false, "negative mode must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "neg mode: " + e.message)
+  }
+  match create_dir_mode_impl(join(root, "bad-hi"), 4096) {
+    Ok(_) => check(false, "mode > 0o7777 must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "high mode: " + e.message)
+  }
+  match create_dir_mode_impl("", 448) {
+    Ok(_) => check(false, "empty path must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "empty path: " + e.message)
+  }
+  match create_dir_mode_impl(join(root, "no-parent/sub"), 448) {
+    Ok(_) => check(false, "missing parent must fail")
+    Err(e) => check(ioerr::is_not_found(e), "missing parent: " + e.message)
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "set_times: positive, negative, distinct atime/mtime, symlinks and boundaries" {
+  let root = tmp_root("set-times")
+  let f = join(root, "t.txt")
+  put_file(f, "x")
+  let t1 = 1700000000123L
+  let a1 = 1690000000456L
+  must(set_times_impl(f, a1, t1), "set_times distinct atime/mtime")
+  let m1 = must(stat_raw(f, true).1, "stat t1")
+  check(m1.mtime_ms == t1, "mtime t1: got " + m1.mtime_ms.to_string())
+  let t2 = -86400123L
+  must(set_times_impl(f, t2, t2), "set_times negative sub-second")
+  let m2 = must(stat_raw(f, true).1, "stat t2")
+  check(m2.mtime_ms == t2, "mtime t2: got " + m2.mtime_ms.to_string())
+  let t3 = -1000L
+  must(set_times_impl(f, t3, t3), "set_times negative exact second")
+  let m3 = must(stat_raw(f, true).1, "stat t3")
+  check(m3.mtime_ms == t3, "mtime t3: got " + m3.mtime_ms.to_string())
+  let link = join(root, "link-t")
+  if mklink(f, link) {
+    let t4 = 1710000000789L
+    must(set_times_impl(link, a1, t4), "set_times via symlink")
+    let m4 = must(stat_raw(f, true).1, "stat target after symlink set_times")
+    check(m4.mtime_ms == t4, "symlink target mtime: got " + m4.mtime_ms.to_string())
+  }
+  if is_windows() {
+    // Windows rejects <= -11644473600000L (FILETIME ticks == 0 sentinel or earlier).
+    match set_times_impl(f, -11644473600000L, 0L) {
+      Ok(_) => check(false, "1601 epoch boundary must fail on Windows")
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "win boundary: " + e.message)
+    }
+    match set_times_impl(f, 0L, -11644473600001L) {
+      Ok(_) => check(false, "before 1601 must fail on Windows")
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "win pre-1601: " + e.message)
+    }
+  }
+  let d = join(root, "sub")
+  let _ = must(create_dir_impl(d, MODE_DIR), "mkdir sub")
+  must(set_times_impl(d, a1, t1), "set_times dir")
+  let md = must(stat_raw(d, true).1, "stat dir")
+  check(md.mtime_ms == t1, "dir mtime: got " + md.mtime_ms.to_string())
+  match set_times_impl(join(root, "missing"), t1, t1) {
+    Ok(_) => check(false, "missing path must fail")
+    Err(e) => check(ioerr::is_not_found(e), "missing: " + e.message)
+  }
+  match set_times_impl(f + "/", t1, t1) {
+    Ok(_) => check(false, "trailing slash on file must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::NotADirectory), "file/: " + e.message)
+  }
+  match set_times_impl("", t1, t1) {
+    Ok(_) => check(false, "empty path must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "empty path: " + e.message)
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "disk_free: dir and regular file succeed, file/ is NotADirectory, missing is NotFound" {
+  let root = tmp_root("disk-free")
+  let ds = must(disk_free_impl(root), "disk_free dir")
+  check(ds.total_bytes > 0L, "total_bytes > 0: " + ds.total_bytes.to_string())
+  check(ds.available_bytes >= 0L, "available_bytes >= 0: " + ds.available_bytes.to_string())
+  check(ds.free_bytes >= ds.available_bytes, "free >= available")
+  check(ds.total_bytes >= ds.free_bytes, "total >= free")
+  let f = join(root, "regular.txt")
+  put_file(f, "data")
+  let dsf = must(disk_free_impl(f), "disk_free regular file")
+  check(dsf.total_bytes > 0L && dsf.available_bytes >= 0L, "file disk_free positive")
+  check(dsf.free_bytes >= dsf.available_bytes && dsf.total_bytes >= dsf.free_bytes, "file disk_free order")
+  match disk_free_impl(f + "/") {
+    Ok(_) => check(false, "file/ must fail with NotADirectory")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::NotADirectory), "file/: " + e.message)
+  }
+  match disk_free_impl(join(root, "no-such-path")) {
+    Ok(_) => check(false, "missing path must fail")
+    Err(e) => check(ioerr::is_not_found(e), "missing: " + e.message)
+  }
+  match disk_free_impl("") {
+    Ok(_) => check(false, "empty path must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "empty: " + e.message)
+  }
+  must(remove_all_impl(root), "cleanup")
+}

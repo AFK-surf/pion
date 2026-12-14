@@ -34,6 +34,19 @@ extern "C" fn c_fs_fstat(h : Int64, out : Ptr, err_buf : Ptr, err_cap : Int) -> 
 
 extern "C" fn c_fs_mkdir(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mkdir"
 
+extern "C" fn c_fs_mkdir_mode(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mkdir_mode"
+
+extern "C" fn c_fs_set_times(
+  path : Ptr,
+  len : Int,
+  atime_ms : Int64,
+  mtime_ms : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_set_times"
+
+extern "C" fn c_fs_disk_free(path : Ptr, len : Int, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_disk_free"
+
 extern "C" fn c_fs_rmdir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_rmdir"
 
 extern "C" fn c_fs_unlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlink"
@@ -253,6 +266,18 @@ pub enum Whence {
 pub struct DirEntry {
   pub name : String
   pub kind : FileKind
+}
+
+/// Filesystem capacity and free space reported by `disk_free` (saturated at
+/// `Int64::max_value()`). `available_bytes` is the space available to
+/// unprivileged callers (POSIX `f_bavail * f_frsize`, Windows
+/// `GetDiskFreeSpaceExW` caller-available bytes), `free_bytes` is total free
+/// space (`f_bfree * f_frsize`), and `total_bytes` is total capacity
+/// (`f_blocks * f_frsize`).
+pub struct DiskSpace {
+  pub available_bytes : Int64
+  pub free_bytes : Int64
+  pub total_bytes : Int64
 }
 
 fn ok_unit(rc : Int, err_buf : Ptr) -> Result[Unit, ioerr::IoError] {
@@ -820,6 +845,85 @@ fn create_dir_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
   } else {
     Err(ctx(take_err(err_buf), ": " + path))
   }
+}
+
+/// Creates the single directory `path` with explicit POSIX permission bits
+/// `mode` (`0..=0o7777`, narrowed by the umask; `InvalidInput` outside that
+/// range) in a single `mkdir(path, mode)` call (no post-create `chmod` race).
+/// Returns `Ok(true)` when created, `Ok(false)` when a directory already
+/// exists at `path`, and `AlreadyExists` when a non-directory (file or
+/// dangling link) occupies `path`. Windows validates `mode` and creates the
+/// directory with `CreateDirectoryW`.
+pub fn create_dir_mode(w : World, path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  create_dir_mode_impl(path, mode)
+}
+
+fn create_dir_mode_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = c_fs_mkdir_mode(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(true)
+  } else if rc == 1 {
+    ptr_free(err_buf)
+    Ok(false)
+  } else {
+    Err(ctx(take_err(err_buf), ": " + path))
+  }
+}
+
+/// Sets the access and modification timestamps of `path` (`atime_ms`,
+/// `mtime_ms` in Unix epoch milliseconds, matching `Metadata.mtime_ms`;
+/// negative timestamps before 1970 are supported). Follows a final symbolic
+/// link (POSIX `utimensat(AT_FDCWD, path, ts, 0)`, Windows `CreateFileW` +
+/// `SetFileTime` for both files and directories). A trailing separator
+/// requires a directory (`NotADirectory` otherwise).
+pub fn set_times(w : World, path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  set_times_impl(path, atime_ms, mtime_ms)
+}
+
+fn set_times_impl(path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_set_times(path.as_cstr(), path.length(), atime_ms, mtime_ms, err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// Returns capacity and free space for the filesystem containing `path`
+/// (POSIX `statvfs`, Windows `GetDiskFreeSpaceExW`), with byte counts
+/// saturated at `Int64::max_value()`.
+pub fn disk_free(w : World, path : String) -> Result[DiskSpace, ioerr::IoError] {
+  let _ = w
+  disk_free_impl(path)
+}
+
+fn disk_free_impl(path : String) -> Result[DiskSpace, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let out = ptr_alloc(24L)
+  let err_buf = new_err_buf()
+  let rc = c_fs_disk_free(path.as_cstr(), path.length(), out, err_buf, ERR_BUF_CAP)
+  if rc != 0 {
+    ptr_free(out)
+    return Err(ctx(take_err(err_buf), ": " + path))
+  }
+  let ds = DiskSpace::{
+    available_bytes: ptr_read_i64(out, 0L),
+    free_bytes: ptr_read_i64(out, 8L),
+    total_bytes: ptr_read_i64(out, 16L),
+  }
+  ptr_free(out)
+  ptr_free(err_buf)
+  Ok(ds)
 }
 
 /// Removes the empty directory `path` (`rmdir`; Windows also when it is
