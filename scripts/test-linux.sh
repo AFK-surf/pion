@@ -252,8 +252,16 @@ FP_ASM_PID=""
 K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
+CC_PROF_PID=""
+CC_RT_PID=""
+CC_REAP_PID=""
+CC_HOOKS_PID=""
+CC_ADJ_PID=""
+CC_HOOKS_AR_PID=""
+CC_SIMD_PID=""
 cleanup() {
-  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID"
+  bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
+    "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -309,13 +317,71 @@ export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
 export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 
 echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + test_prof.c) ==="
-"$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$RT_DIR" \
+# The seven test binaries are independent: build them all at once (bounded: 7
+# jobs), join every build, then run the tests in order.
+_T3_START="$(now_ms)"
+_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
+# shellcheck disable=SC2086
+bg_start "$TMP_DIR/cc_prof.log" "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$RT_DIR" \
   "$RT_DIR/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof_linux"
+CC_PROF_PID="$BG_PID"
+bg_start "$TMP_DIR/cc_rt.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
+CC_RT_PID="$BG_PID"
+# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+CC_REAP_PID="$BG_PID"
+# Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
+bg_start "$TMP_DIR/cc_hooks.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+  -DPION_RT_MALLOC=pion_test_hook_malloc \
+  -DPION_RT_CALLOC=pion_test_hook_calloc \
+  -DPION_RT_REALLOC=pion_test_hook_realloc \
+  -DPION_RT_FREE=pion_test_hook_free \
+  "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_linux"
+CC_HOOKS_PID="$BG_PID"
+# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
+# no slab + gap-free bump hooks put the buffer right after its PionBytes.
+bg_start "$TMP_DIR/cc_adj.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
+  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+  -DPION_RT_MALLOC=pion_test_hook_malloc \
+  -DPION_RT_CALLOC=pion_test_hook_calloc \
+  -DPION_RT_REALLOC=pion_test_hook_realloc \
+  -DPION_RT_FREE=pion_test_hook_free \
+  "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent_linux"
+CC_ADJ_PID="$BG_PID"
+bg_start "$TMP_DIR/cc_hooks_ar.log" env CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" ROOT_DIR="$ROOT_DIR" RT_DIR="$RT_DIR" OUT_DIR="$OUT_DIR" \
+  sh -euc 'sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_linux.a" --no-size-gate
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+      "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"'
+CC_HOOKS_AR_PID="$BG_PID"
+bg_start "$TMP_DIR/cc_simd.log" "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
+CC_SIMD_PID="$BG_PID"
+# Join one build: print its log, stop at the first failure (cleanup stops the rest).
+t3_join() {
+  _t3_pid="$1"
+  _t3_log="$2"
+  bg_join "$_t3_pid" "$_t3_log" || { echo "FAIL: [3/6] build ($_t3_log)" >&2; exit 1; }
+  eval "$3="
+}
+
+# Barrier: every build is joined before any test runs, so no compiler is left
+# running behind a test or competes with the SIGPROF and MT tests for CPU.
+t3_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
+t3_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
+t3_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
+t3_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
+t3_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
+t3_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
+t3_join "$CC_SIMD_PID" "$TMP_DIR/cc_simd.log" CC_SIMD_PID
 "$OUT_DIR/test_prof_linux"
 sh "$RT_DIR/test_prof_signal.sh" "$OUT_DIR/test_prof_linux"
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
-if ! "$OUT_DIR/test_rt_linux" > "$TMP_DIR/test_rt.out" 2>&1; then
+# test_rt links pion_cli.c, whose constructor opts the process into THP as it
+# does pionc: the functional runs take the user-program default
+# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
+if ! PION_NO_THP=1 "$OUT_DIR/test_rt_linux" > "$TMP_DIR/test_rt.out" 2>&1; then
   cat "$TMP_DIR/test_rt.out"
   exit 1
 fi
@@ -327,57 +393,32 @@ grep -q 'tcp_loopback_mt (4 concurrent TCP clients on 127.0.0.1' "$TMP_DIR/test_
 }
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK
 # (glibc would otherwise size thread stacks from it).
-(ulimit -s 1024 && "$OUT_DIR/test_rt_linux" --spawn-stack)
-"$OUT_DIR/test_rt_linux" --slab-subpage
-# pion_cli.c's constructor opts test_rt into THP like pionc: also cover the
-# user-program default and the advised mappings.
+(ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --spawn-stack)
+PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-subpage
+# pion_cli.c's constructor opts test_rt into THP like pionc: cover the advised
+# mappings and the user-program default.
 PION_NO_THP=0 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_linux" --slab-thp-rlimit
-# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
-"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
-"$OUT_DIR/test_rt_reap_linux" --scope-reap
-"$OUT_DIR/test_rt_reap_linux" --slab-subpage
-# Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-  -DPION_RT_MALLOC=pion_test_hook_malloc \
-  -DPION_RT_CALLOC=pion_test_hook_calloc \
-  -DPION_RT_REALLOC=pion_test_hook_realloc \
-  -DPION_RT_FREE=pion_test_hook_free \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_linux"
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap_linux" --slab-subpage
 "$OUT_DIR/test_alloc_hooks_linux"
-# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
-# no slab + gap-free bump hooks put the buffer right after its PionBytes.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
-  '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-  -DPION_RT_MALLOC=pion_test_hook_malloc \
-  -DPION_RT_CALLOC=pion_test_hook_calloc \
-  -DPION_RT_REALLOC=pion_test_hook_realloc \
-  -DPION_RT_FREE=pion_test_hook_free \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent_linux"
 "$OUT_DIR/test_bytes_adjacent_linux"
-_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
-CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
-  sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_linux.a" --no-size-gate
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"
 "$OUT_DIR/test_alloc_hooks_archive_linux"
-"$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
 "$OUT_DIR/test_simd_linux"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
   echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
   exit 1
 fi
+# The functional suite ran above: --bench-only runs only the benchmarks.
 set +e
-stdbuf -oL "$OUT_DIR/test_rt_linux" --bench
+PION_NO_THP=1 stdbuf -oL "$OUT_DIR/test_rt_linux" --bench-only
 BENCH_RC=$?
 set -e
 if [ "$BENCH_RC" -ne 0 ]; then
-  echo "NOTE: test_rt --bench returned $BENCH_RC (paravirtualized vCPU jitter); continuing functional & MT checks"
+  echo "NOTE: test_rt --bench-only returned $BENCH_RC (paravirtualized vCPU jitter); continuing functional & MT checks"
 fi
+echo "[3/6] duration: $(($(now_ms) - _T3_START))ms"
 
 # One ASan/TSan build of the runtime + ASan+UBSan QBE for all E2E suites (see scripts/san-rt.sh),
 # while `as` is still reachable. In --bootstrap-only mode, overlap it with Stage 0/3/4!
