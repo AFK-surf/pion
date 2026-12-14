@@ -1864,7 +1864,11 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
     returns `NULL` on Windows for fail-closed handling;
     used by `cstub` multi-hop symlink chain race checking)
   - `int64_t pion_cli_fork_worker(void);` / `void pion_cli_exit_worker(int32_t code);` / `int32_t pion_cli_wait_worker(int64_t pid);` / `int64_t pion_cli_pipe(int32_t nonblock_write);` / `int32_t pion_cli_pipe_put(int64_t fd, int32_t v);` / `int32_t pion_cli_pipe_get(int64_t fd);` / `void pion_cli_fd_close(int64_t fd);` (POSIX copy-on-write unit-emit worker pool helpers used on multi-file builds with `nw >= 2` — gated on `>= 16 KiB` missed source when `nw < 8` to keep tiny builds fork-free — strictly gated on single-thread verification via `/proc/self/stat` field 20 on Linux or Mach `task_threads` on macOS, `fflush(NULL)`, `_exit()`, `FD_CLOEXEC` pipes, and fail-open serial fallback;
-    disabled under `PION_NO_FORK_EMIT=1` and stubbed out on Windows)
+    disabled under `PION_NO_FORK_EMIT=1` and stubbed out on Windows;
+    a full multi-file preparation (cold or unrecorded source set) forks the same workers before Pass 3 when they will emit the units anyway: each checks the bodies of its own files (and every file's generic declarations) on a copy-on-write snapshot of the Pass 1+2 checker, the build process merges their per-file facts (mutable-global writes, typed `#feff` rows, method-call resolutions, builtin requests), and each then emits the units it checked;
+    while the workers check (before any unit is emitted or anything is published), any diagnostic, dead worker, constant cycle, or a thread boundary meeting a mutable global sends the build to the serial check, which reports exactly what it reports alone;
+    once emission is handed to the workers, a unit a worker does not report is emitted by the build process from its own full check, as with the plain emit workers;
+    disabled under `PION_NO_PAR_PASS3=1`)
 - `void*   pion_world_fs_list_dir(void *w, void *path_str);` (MUST return entries sorted lexicographically for deterministic builds!)
 - `int32_t pion_world_fs_remove(void *w, void *path_str);` (for CAS LRU eviction; returns 1 on success)
 - `void*   pion_world_fs_remove_strict(void *w, void *path_str, int32_t *status_out);` (`fs_remove_if_exists(world, path) -> Result[Bool, String]`;

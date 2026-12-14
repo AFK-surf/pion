@@ -2866,6 +2866,945 @@ fn drv_unit_emit_worker(
 }
 
 ///|
+/// Forked Pass 3 workers of a full multi-file build (`drv_p3_pool_check`).
+/// Each worker checks the bodies of its own files on a private copy-on-write
+/// snapshot of the Pass 1+2 type checker, reports the per-file facts the
+/// package needs, and later emits those same units from the checker it
+/// already holds (`drv_p3_pool_emit`): nothing of a checked body crosses a
+/// process boundary.
+struct DrvP3Pool {
+  cache_dir : String
+  pids : Array[Int64]
+  /// Per worker: the write end of its control pipe (-1 once closed).
+  ctl : Array[Int64]
+  /// Per worker: the read end of its liveness pipe (`c_cli_pipe_get_watched`).
+  live : Array[Int64]
+  mut events : Int64
+  mut stage : WsStageHandle
+  /// Per file: the worker that checked it.
+  owner : Array[Int]
+  /// The emission step took the pids, events and stage over (and reaps them).
+  mut handed : Bool
+  mut closed : Bool
+  /// The build process's own fully checked package, made on first need
+  /// (`drv_p3_parent_prep`).
+  full : Array[PreparedPackage]
+}
+
+///|
+fn drv_p3_put(sb : StringBuilder, t : String) -> Unit {
+  sb.write_string(t.length().to_string())
+  sb.write_string(":")
+  sb.write_string(t)
+}
+
+///|
+/// A cursor over `drv_p3_put` fields; `ok` turns false on any malformed or
+/// missing field, and every later read then yields "" / 0.
+struct DrvP3Rd {
+  text : String
+  mut pos : Int
+  mut ok : Bool
+}
+
+///|
+fn drv_p3_str(r : DrvP3Rd) -> String {
+  if !r.ok {
+    return ""
+  }
+  let s = r.text
+  let mut n = 0
+  let mut digits = 0
+  while r.pos < s.length() && s.code_unit_at(r.pos) != 58 {
+    let c = s.code_unit_at(r.pos)
+    if c < 48 || c > 57 || digits > 9 {
+      r.ok = false
+      return ""
+    }
+    n = n * 10 + (c - 48)
+    digits = digits + 1
+    r.pos = r.pos + 1
+  }
+  if digits == 0 || r.pos >= s.length() || r.pos + 1 + n > s.length() {
+    r.ok = false
+    return ""
+  }
+  let v = slice_str(s, r.pos + 1, r.pos + 1 + n)
+  r.pos = r.pos + 1 + n
+  v
+}
+
+///|
+fn drv_p3_int(r : DrvP3Rd) -> Int {
+  match drv_p3_str(r).to_int() {
+    Some(v) => v
+    None => {
+      r.ok = false
+      0
+    }
+  }
+}
+
+///|
+fn drv_p3_read(world : World, path : String) -> DrvP3Rd {
+  match fs_read(world, path) {
+    Ok(t) => DrvP3Rd::{ text: t, pos: 0, ok: true }
+    Err(_) => DrvP3Rd::{ text: "", pos: 0, ok: false }
+  }
+}
+
+///|
+fn drv_p3_bool(b : Bool) -> String {
+  if b { "1" } else { "0" }
+}
+
+///|
+/// Files to workers, largest source first onto the least loaded worker
+/// (longest-processing-time), so each worker checks and later emits about
+/// the same amount of source.
+fn drv_p3_assign(sources : Array[String], nw : Int) -> Array[Int] {
+  let n = sources.length()
+  let order : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    order.push(i)
+    i = i + 1
+  }
+  let mut a = 1
+  while a < n {
+    let x = order[a]
+    let xs = sources[x].length()
+    let mut b = a - 1
+    while b >= 0 && sources[order[b]].length() < xs {
+      order[b + 1] = order[b]
+      b = b - 1
+    }
+    order[b + 1] = x
+    a = a + 1
+  }
+  let load = Array::make(nw, 0)
+  let owner = Array::make(n, 0)
+  for fi in order {
+    let mut best = 0
+    let mut w = 1
+    while w < nw {
+      if load[w] < load[best] {
+        best = w
+      }
+      w = w + 1
+    }
+    owner[fi] = best
+    load[best] = load[best] + sources[fi].length() + 1
+  }
+  owner
+}
+
+///|
+/// Stops the workers that have not been handed to emission: closes their
+/// control pipes (a waiting worker reads end of file and exits), reaps them,
+/// and removes the private stage directory. Idempotent.
+fn drv_p3_pool_close(world : World, pool : DrvP3Pool) -> Unit {
+  if pool.closed {
+    return
+  }
+  pool.closed = true
+  let mut w = 0
+  while w < pool.ctl.length() {
+    if pool.ctl[w] >= 0L {
+      c_cli_fd_close(pool.ctl[w])
+      pool.ctl[w] = -1L
+    }
+    w = w + 1
+  }
+  if !pool.handed {
+    // Close the events pipe first: a worker still reporting then fails its
+    // write and exits instead of waiting for a reader.
+    if pool.events >= 0L {
+      c_cli_fd_close(pool.events)
+      pool.events = -1L
+    }
+    for pid in pool.pids {
+      let _ = c_cli_wait_worker(pid)
+    }
+    drv_close_temp_ssa_stage(world, pool.cache_dir, pool.stage)
+    pool.stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+  }
+  for fd in pool.live {
+    if fd >= 0L {
+      c_cli_fd_close(fd)
+    }
+  }
+  c_cli_fork_live_clear()
+}
+
+///|
+/// Closes every pool a build left open (`drv_build_targets_with_pin`).
+fn drv_p3_pools_close(world : World, pools : Array[DrvP3Pool]) -> Unit {
+  for pool in pools {
+    drv_p3_pool_close(world, pool)
+  }
+}
+
+///|
+/// Waits for one report of each worker (`events` record = worker index,
+/// result in `<stage>/<prefix><w>`). None when a worker died, reported
+/// twice, or its report is malformed or names a diagnostic.
+fn drv_p3_collect(world : World, pool : DrvP3Pool, prefix : String) -> Option[Array[DrvP3Rd]] {
+  let nw = pool.pids.length()
+  let got : Array[Option[DrvP3Rd]] = Array::make(nw, None)
+  let mut left = nw
+  while left > 0 {
+    let w = c_cli_pipe_get_watched(pool.events)
+    if w < 0 || w >= nw || got[w] is Some(_) {
+      return None
+    }
+    let r = drv_p3_read(world, pool.stage.dir + "/" + prefix + w.to_string())
+    if drv_p3_str(r) != "OK" || !r.ok {
+      return None
+    }
+    got[w] = Some(r)
+    left = left - 1
+  }
+  let out : Array[DrvP3Rd] = []
+  for g in got {
+    match g {
+      Some(r) => out.push(r)
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+///|
+fn drv_p3_signal(pool : DrvP3Pool, v : Int) -> Bool {
+  for fd in pool.ctl {
+    if fd < 0L || c_cli_pipe_put(fd, v) != 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn drv_p3_report(world : World, dir : String, prefix : String, w : Int, text : String, events : Int64) -> Bool {
+  match fs_write(world, dir + "/" + prefix + w.to_string(), text) {
+    Ok(_) => c_cli_pipe_put(events, w) == 0
+    Err(_) => false
+  }
+}
+
+///|
+/// Full multi-file preparation with the bodies checked in parallel: Pass 1+2
+/// here once, then `nw` copy-on-write workers each run Pass 3 and the
+/// per-file steps after it on their own files (`drv_p3_worker`), with one
+/// barrier for the mutable-global writes every worker's concurrency check
+/// needs. Some(prepared package) when every worker passed and the package
+/// facts are settled (`qbe_par_finish_prepare`); the pool then waits in
+/// `pools` to emit the same units. None on any diagnostic, failure or
+/// unsupported case, with nothing left running: the caller then runs the
+/// serial `cli_prepare_qbe_units`, which reports exactly what a serial build
+/// reports (nothing is published before this returns).
+fn drv_p3_pool_check(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+  nw : Int,
+  on_phase : Option[(String) -> Unit],
+  pools : Array[DrvP3Pool],
+) -> Option[PreparedPackage] {
+  let n = paths.length()
+  let feff_lines : Array[String] = []
+  let prep = match drv_tc_units(fn() { cli_prepare_qbe_units_pass12(pkg_name, paths, sources, feff_lines, on_phase=on_phase) }) {
+    Ok(p) => p
+    Err(_) => {
+      if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+        io_eprintln(world, "[cas] par_pass3 fallback=pass12")
+      }
+      return None
+    }
+  }
+  let stage = drv_open_temp_ssa_stage(world, cache_dir)
+  if stage.dir.length() == 0 {
+    return None
+  }
+  let ep = c_cli_pipe(0)
+  if ep < 0L {
+    drv_close_temp_ssa_stage(world, cache_dir, stage)
+    return None
+  }
+  let events_rd = ep >> 32
+  let events_wr = ep & 4294967295L
+  let pool = DrvP3Pool::{
+    cache_dir,
+    pids: [],
+    ctl: [],
+    live: [],
+    events: events_rd,
+    stage,
+    owner: drv_p3_assign(sources, nw),
+    handed: false,
+    closed: false,
+    full: [],
+  }
+  let parent = c_cli_getpid()
+  c_cli_fork_live_clear()
+  while pool.pids.length() < nw {
+    let w = pool.pids.length()
+    let cp = c_cli_pipe(1)
+    let lp = if cp < 0L { -1L } else { c_cli_pipe(0) }
+    if lp < 0L {
+      if cp >= 0L {
+        c_cli_fd_close(cp >> 32)
+        c_cli_fd_close(cp & 4294967295L)
+      }
+      break
+    }
+    let ctl_rd = cp >> 32
+    let ctl_wr = cp & 4294967295L
+    let live_rd = lp >> 32
+    let live_wr = lp & 4294967295L
+    let pid = c_cli_fork_worker()
+    if pid == 0L {
+      // Keep only this worker's ends: a sibling's control pipe must reach
+      // end of file when the build process closes it, and no inherited lock
+      // may outlive the build process's own release.
+      c_cli_fd_close(events_rd)
+      c_cli_fd_close(ctl_wr)
+      c_cli_fd_close(live_rd)
+      for fd in pool.ctl {
+        c_cli_fd_close(fd)
+      }
+      for fd in pool.live {
+        c_cli_fd_close(fd)
+      }
+      if stage.lock_fd >= 0L {
+        c_cli_fd_close(stage.lock_fd)
+      }
+      let mut cur_pin : Option[DrvCasPinSession] = Some(pin)
+      while true {
+        match cur_pin {
+          None => break
+          Some(cp2) => {
+            if cp2.lock_handle >= 0L {
+              c_cli_fd_close(cp2.lock_handle)
+            }
+            if cp2.priv_obj_stage.lock_fd >= 0L {
+              c_cli_fd_close(cp2.priv_obj_stage.lock_fd)
+            }
+            cur_pin = cp2.handoff
+          }
+        }
+      }
+      if c_cli_watch_parent(parent) < 0 {
+        c_cli_exit_worker(86)
+      }
+      let own : Array[Bool] = []
+      let mut fi = 0
+      while fi < n {
+        own.push(pool.owner[fi] == w)
+        fi = fi + 1
+      }
+      let rc = drv_p3_worker(world, prep, w, own, ctl_rd, events_wr, stage.dir)
+      c_cli_exit_worker(rc)
+    }
+    c_cli_fd_close(ctl_rd)
+    c_cli_fd_close(live_wr)
+    if pid < 0L {
+      c_cli_fd_close(ctl_wr)
+      c_cli_fd_close(live_rd)
+      break
+    }
+    pool.pids.push(pid)
+    pool.ctl.push(ctl_wr)
+    pool.live.push(live_rd)
+    c_cli_fork_live_add(live_rd)
+  }
+  c_cli_fd_close(events_wr)
+  // Every file needs its worker: a partial pool is no pool.
+  if pool.pids.length() < nw {
+    drv_p3_pool_close(world, pool)
+    if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+      io_eprintln(world, "[cas] par_pass3 fallback=fork")
+    }
+    return None
+  }
+  let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let abort = fn(why : String) -> Option[PreparedPackage] {
+    drv_p3_pool_close(world, pool)
+    if trace {
+      io_eprintln(world, "[cas] par_pass3 fallback=" + why)
+    }
+    None
+  }
+  // Declaration signatures need no body: made here while the workers check.
+  let all_sigs = emit_all_sigs(prep.pkg)
+  // Barrier 1: every file's mutable-global writes, as `.peff` rows.
+  let p1 = match drv_p3_collect(world, pool, "p1_") {
+    Some(r) => r
+    None => return abort("barrier1")
+  }
+  let peff : Array[Array[String]] = []
+  let mut fi = 0
+  while fi < n {
+    peff.push([])
+    fi = fi + 1
+  }
+  for r in p1 {
+    let k = drv_p3_int(r)
+    let mut j = 0
+    while r.ok && j < k {
+      let f = drv_p3_int(r)
+      let m = drv_p3_int(r)
+      if f < 0 || f >= n {
+        return abort("barrier1")
+      }
+      let mut h = 0
+      while r.ok && h < m {
+        peff[f].push(qbe_par_mg_row(drv_p3_str(r)))
+        h = h + 1
+      }
+      j = j + 1
+    }
+    if !r.ok {
+      return abort("barrier1")
+    }
+  }
+  let hits_sb = StringBuilder()
+  fi = 0
+  while fi < n {
+    drv_p3_put(hits_sb, peff[fi].length().to_string())
+    for row in peff[fi] {
+      drv_p3_put(hits_sb, row)
+    }
+    fi = fi + 1
+  }
+  match fs_write(world, pool.stage.dir + "/hits", hits_sb.to_string()) {
+    Ok(_) => ()
+    Err(_) => return abort("barrier1")
+  }
+  if !drv_p3_signal(pool, 0) {
+    return abort("barrier1")
+  }
+  // Barrier 2: typed `#feff` rows, method-call resolutions, builtin requests.
+  let p2 = match drv_p3_collect(world, pool, "p2_") {
+    Some(r) => r
+    None => return abort("barrier2")
+  }
+  let typed : Array[Array[String]] = []
+  let reqs : Array[Array[EmbedReq]] = []
+  fi = 0
+  while fi < n {
+    typed.push([])
+    reqs.push([])
+    fi = fi + 1
+  }
+  let seen = Array::make(n, false)
+  for r in p2 {
+    let k = drv_p3_int(r)
+    let mut j = 0
+    while r.ok && j < k {
+      let f = drv_p3_int(r)
+      if f < 0 || f >= n || seen[f] {
+        return abort("barrier2")
+      }
+      seen[f] = true
+      let m = drv_p3_int(r)
+      let mut h = 0
+      while r.ok && h < m {
+        typed[f].push(drv_p3_str(r))
+        h = h + 1
+      }
+      let nrm = drv_p3_int(r)
+      let rm_rows : Array[String] = []
+      h = 0
+      while r.ok && h < nrm {
+        rm_rows.push(drv_p3_str(r))
+        h = h + 1
+      }
+      if r.ok && !qbe_par_rm_import(prep, paths[f], rm_rows) {
+        return abort("barrier2")
+      }
+      let e = drv_p3_int(r)
+      h = 0
+      while r.ok && h < e {
+        let kind = drv_p3_int(r)
+        let arg = drv_p3_str(r)
+        let span = Span::{ file: drv_p3_str(r), line: drv_p3_int(r), col: drv_p3_int(r) }
+        let at = Span::{ file: drv_p3_str(r), line: drv_p3_int(r), col: drv_p3_int(r) }
+        reqs[f].push(EmbedReq::{ kind, arg, span, at })
+        h = h + 1
+      }
+      j = j + 1
+    }
+    if !r.ok {
+      return abort("barrier2")
+    }
+  }
+  for s in seen {
+    if !s {
+      return abort("barrier2")
+    }
+  }
+  // A thread boundary and a mutable global (possibly in different files)
+  // need the complete source set checked at once (`peff_needs_mg_tcset`).
+  if peff_needs_mg_tcset(typed) {
+    return abort("mg_tcset")
+  }
+  // Pass 3 appends the builtin requests file by file.
+  for list in reqs {
+    for q in list {
+      prep.tc.embed_reqs.push(q)
+    }
+  }
+  match on_phase {
+    Some(observe) => observe("typecheck")
+    None => ()
+  }
+  let done = match drv_tc_units(fn() { qbe_par_finish_prepare(prep, all_sigs, feff_lines, typed) }) {
+    Ok(p) => p
+    Err(_) => return abort("const_plan")
+  }
+  match on_phase {
+    Some(observe) => observe("sig")
+    None => ()
+  }
+  if trace {
+    io_eprintln(world, "[cas] par_pass3 workers=" + nw.to_string())
+  }
+  pools.push(pool)
+  Some(done)
+}
+
+///|
+/// The body of one forked Pass 3 worker (`drv_p3_pool_check`): Pass 3 of its
+/// own files, its files' mutable-global writes (report `p1_<w>`), then on
+/// `0` the package-wide concurrency check with every file's writes, its
+/// files' typed `#feff` rows, method-call resolutions and builtin requests
+/// (report `p2_<w>`), then on `1` its share of the unit emission
+/// (`drv_unit_emit_worker`, tasks following on the same control pipe).
+/// End of file on the control pipe at any wait ends it.
+fn drv_p3_worker(
+  world : World,
+  prep : PreparedPackage,
+  w : Int,
+  own : Array[Bool],
+  ctl : Int64,
+  events : Int64,
+  dir : String,
+) -> Int {
+  let n = prep.pkg.files.length()
+  let embed_base = prep.tc.embed_reqs.length()
+  let sb = StringBuilder()
+  let p1_ok = match drv_tc_units(fn() { cli_prepare_qbe_units_pass3(prep, own) }) {
+    Ok(_) => true
+    Err(_) => false
+  }
+  if p1_ok {
+    drv_p3_put(sb, "OK")
+    let mut k = 0
+    for o in own {
+      if o {
+        k = k + 1
+      }
+    }
+    drv_p3_put(sb, k.to_string())
+    let mut fi = 0
+    while fi < n {
+      if own[fi] {
+        let hits = qbe_par_mg_hits(prep, fi)
+        drv_p3_put(sb, fi.to_string())
+        drv_p3_put(sb, hits.length().to_string())
+        for h in hits {
+          drv_p3_put(sb, h)
+        }
+      }
+      fi = fi + 1
+    }
+  } else {
+    drv_p3_put(sb, "DIAG")
+  }
+  if !drv_p3_report(world, dir, "p1_", w, sb.to_string(), events) || !p1_ok {
+    return 0
+  }
+  if c_cli_pipe_get(ctl) != 0 {
+    return 0
+  }
+  let hr = drv_p3_read(world, dir + "/hits")
+  let peff : Array[Array[String]] = []
+  let mut fi = 0
+  while fi < n {
+    let rows : Array[String] = []
+    let m = drv_p3_int(hr)
+    let mut h = 0
+    while hr.ok && h < m {
+      rows.push(drv_p3_str(hr))
+      h = h + 1
+    }
+    peff.push(rows)
+    fi = fi + 1
+  }
+  if !hr.ok {
+    return 1
+  }
+  let sb2 = StringBuilder()
+  let p2_ok = match drv_tc_units(fn() { cli_prepare_qbe_units_pass3_mg(prep, own, peff) }) {
+    Ok(_) => true
+    Err(_) => false
+  }
+  if p2_ok {
+    let typed = qbe_par_typed_feff(prep, own)
+    let rm_rows = match qbe_par_rm_export_all(prep) {
+      Some(m) => m
+      None => return 1
+    }
+    let reqs_by_file : Map[String, Array[EmbedReq]] = Map([])
+    let mut q = embed_base
+    while q < prep.tc.embed_reqs.length() {
+      let req = prep.tc.embed_reqs[q]
+      match reqs_by_file.get(req.span.file) {
+        Some(list) => list.push(req)
+        None => reqs_by_file.set(req.span.file, [req])
+      }
+      q = q + 1
+    }
+    drv_p3_put(sb2, "OK")
+    let mut k = 0
+    for o in own {
+      if o {
+        k = k + 1
+      }
+    }
+    drv_p3_put(sb2, k.to_string())
+    fi = 0
+    while fi < n {
+      if own[fi] {
+        drv_p3_put(sb2, fi.to_string())
+        drv_p3_put(sb2, typed[fi].length().to_string())
+        for row in typed[fi] {
+          drv_p3_put(sb2, row)
+        }
+        let path = prep.pkg.files[fi].path
+        let rows = qbe_par_rm_rows_of(prep, rm_rows, fi)
+        drv_p3_put(sb2, rows.length().to_string())
+        for row in rows {
+          drv_p3_put(sb2, row)
+        }
+        let mine = match reqs_by_file.get(path) {
+          Some(list) => list
+          None => []
+        }
+        drv_p3_put(sb2, mine.length().to_string())
+        for req in mine {
+          drv_p3_put(sb2, req.kind.to_string())
+          drv_p3_put(sb2, req.arg)
+          drv_p3_put(sb2, req.span.file)
+          drv_p3_put(sb2, req.span.line.to_string())
+          drv_p3_put(sb2, req.span.col.to_string())
+          drv_p3_put(sb2, req.at.file)
+          drv_p3_put(sb2, req.at.line.to_string())
+          drv_p3_put(sb2, req.at.col.to_string())
+        }
+      }
+      fi = fi + 1
+    }
+  } else {
+    drv_p3_put(sb2, "DIAG")
+  }
+  if !drv_p3_report(world, dir, "p2_", w, sb2.to_string(), events) || !p2_ok {
+    return 0
+  }
+  if c_cli_pipe_get(ctl) != 1 {
+    return 0
+  }
+  // Emission: the settled package facts and the unit step's parameters.
+  let r = drv_p3_read(world, dir + "/go")
+  let sigs_hash = drv_p3_str(r)
+  let order : Array[String] = []
+  let n_order = drv_p3_int(r)
+  let mut i = 0
+  while r.ok && i < n_order {
+    order.push(drv_p3_str(r))
+    i = i + 1
+  }
+  let typed_all : Array[Array[String]] = []
+  i = 0
+  while r.ok && i < n {
+    let rows : Array[String] = []
+    let m = drv_p3_int(r)
+    let mut h = 0
+    while r.ok && h < m {
+      rows.push(drv_p3_str(r))
+      h = h + 1
+    }
+    typed_all.push(rows)
+    i = i + 1
+  }
+  let eprep = qbe_par_emit_prepare(prep, sigs_hash, order, typed_all)
+  let n_embed = drv_p3_int(r)
+  i = 0
+  while r.ok && i < n_embed {
+    let idx = drv_p3_int(r)
+    let res = embed_res_unpack(drv_p3_str(r))
+    eprep.embed_units.set(idx, res.table)
+    i = i + 1
+  }
+  let miss_indices : Array[Int] = []
+  let n_miss = drv_p3_int(r)
+  i = 0
+  while r.ok && i < n_miss {
+    miss_indices.push(drv_p3_int(r))
+    i = i + 1
+  }
+  let unit_keys : Array[String] = []
+  i = 0
+  while r.ok && i < n {
+    unit_keys.push(drv_p3_str(r))
+    i = i + 1
+  }
+  let release = drv_p3_str(r) == "1"
+  let target = drv_p3_str(r)
+  let entry_symbol = drv_p3_str(r)
+  let no_main = drv_p3_str(r) == "1"
+  let mask = drv_p3_int(r)
+  let emit_syms = drv_p3_str(r) == "1"
+  let no_inline_rc = drv_p3_str(r) == "1"
+  let keep_unit_ssa = drv_p3_str(r) == "1"
+  let ssa_paths : Array[String] = []
+  let prefixes : Array[String] = []
+  i = 0
+  while r.ok && i < n_miss {
+    ssa_paths.push(drv_p3_str(r))
+    prefixes.push(drv_p3_str(r))
+    i = i + 1
+  }
+  let cache_dir = drv_p3_str(r)
+  let chunk_fp = drv_p3_str(r)
+  let allow_split = drv_p3_str(r) == "1"
+  let heavy_mi = drv_p3_int(r)
+  let nw = drv_p3_int(r)
+  let usig_bases : Array[String] = []
+  i = 0
+  while r.ok && i < n {
+    usig_bases.push(drv_p3_str(r))
+    i = i + 1
+  }
+  let usig_todo : Array[(Int, String)] = []
+  let n_todo = drv_p3_int(r)
+  i = 0
+  while r.ok && i < n_todo {
+    let ui = drv_p3_int(r)
+    usig_todo.push((ui, drv_p3_str(r)))
+    i = i + 1
+  }
+  let measure = drv_p3_str(r) == "1"
+  let init_symbol = drv_p3_str(r)
+  if !r.ok {
+    return 1
+  }
+  drv_unit_emit_worker(
+    world, eprep, ctl, events, dir, miss_indices, unit_keys, release, target,
+    entry_symbol, no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa,
+    ssa_paths.to_imm(), prefixes.to_imm(), cache_dir, chunk_fp, allow_split,
+    heavy_mi, nw, usig_bases, usig_todo, measure,
+    init_symbol=init_symbol,
+  )
+}
+
+///|
+/// Hands the missed units to the pool's workers, each emitting the units it
+/// checked (largest first) and the `.sig` / `.stub` writes of its files,
+/// with the same reports as `drv_fork_unit_emitters` (whose gates it keeps).
+/// The pool's pids, events pipe and stage become the returned forks; none
+/// (and the pool stopped) when the gates refuse or a write fails, and the
+/// build process then emits from its own fully checked package
+/// (`drv_p3_parent_prep`).
+fn drv_p3_pool_emit(
+  world : World,
+  pool : DrvP3Pool,
+  prep : PreparedPackage,
+  unit_embed : Array[EmbedResolved],
+  order : Array[Int],
+  miss_indices : Array[Int],
+  unit_keys : Array[String],
+  release : Bool,
+  target : String,
+  entry_symbol : String,
+  no_main : Bool,
+  mask : Int,
+  emit_syms : Bool,
+  no_inline_rc : Bool,
+  keep_unit_ssa : Bool,
+  ssa_paths : ImmArray[String],
+  prefixes : ImmArray[String],
+  cache_dir : String,
+  chunk_fp : String,
+  allow_split : Bool,
+  heavy_mi : Int,
+  miss_bytes : Int,
+  n : Int,
+  usig_bases : Array[String],
+  usig_todo : Array[(Int, String)],
+  measure : Bool,
+  init_symbol~ : String = "",
+) -> DrvEmitForks {
+  let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
+  let n_miss = order.length()
+  if pool.closed || n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || c_cli_is_windows() != 0 ||
+    drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || c_cli_can_reap_children() == 0 {
+    drv_p3_pool_close(world, pool)
+    drv_p3_trace_emit(world, "refused")
+    return none
+  }
+  let nf = prep.pkg.files.length()
+  let sb = StringBuilder()
+  drv_p3_put(sb, prep.sigs_hash)
+  drv_p3_put(sb, prep.const_init_order.length().to_string())
+  for s in prep.const_init_order {
+    drv_p3_put(sb, s)
+  }
+  let mut i = 0
+  while i < nf {
+    let rows = if i < prep.unit_typed_feff_per_file.length() { prep.unit_typed_feff_per_file[i] } else { [] }
+    drv_p3_put(sb, rows.length().to_string())
+    for row in rows {
+      drv_p3_put(sb, row)
+    }
+    i = i + 1
+  }
+  let emb_idx = prep.embed_units.keys()
+  drv_p3_put(sb, emb_idx.length().to_string())
+  for idx in emb_idx {
+    drv_p3_put(sb, idx.to_string())
+    drv_p3_put(sb, embed_res_pack(unit_embed[idx]))
+  }
+  drv_p3_put(sb, miss_indices.length().to_string())
+  for idx in miss_indices {
+    drv_p3_put(sb, idx.to_string())
+  }
+  i = 0
+  while i < nf {
+    drv_p3_put(sb, unit_keys[i])
+    i = i + 1
+  }
+  drv_p3_put(sb, drv_p3_bool(release))
+  drv_p3_put(sb, target)
+  drv_p3_put(sb, entry_symbol)
+  drv_p3_put(sb, drv_p3_bool(no_main))
+  drv_p3_put(sb, mask.to_string())
+  drv_p3_put(sb, drv_p3_bool(emit_syms))
+  drv_p3_put(sb, drv_p3_bool(no_inline_rc))
+  drv_p3_put(sb, drv_p3_bool(keep_unit_ssa))
+  i = 0
+  while i < n_miss {
+    drv_p3_put(sb, ssa_paths[i])
+    drv_p3_put(sb, prefixes[i])
+    i = i + 1
+  }
+  drv_p3_put(sb, cache_dir)
+  drv_p3_put(sb, chunk_fp)
+  drv_p3_put(sb, drv_p3_bool(allow_split))
+  drv_p3_put(sb, heavy_mi.to_string())
+  drv_p3_put(sb, n.to_string())
+  i = 0
+  while i < nf {
+    drv_p3_put(sb, usig_bases[i])
+    i = i + 1
+  }
+  drv_p3_put(sb, usig_todo.length().to_string())
+  for t in usig_todo {
+    let (ui, digest) = t
+    drv_p3_put(sb, ui.to_string())
+    drv_p3_put(sb, digest)
+  }
+  drv_p3_put(sb, drv_p3_bool(measure))
+  drv_p3_put(sb, init_symbol)
+  let wrote = match fs_write(world, pool.stage.dir + "/go", sb.to_string()) {
+    Ok(_) => true
+    Err(_) => false
+  }
+  if !wrote || !drv_p3_signal(pool, 1) {
+    drv_p3_pool_close(world, pool)
+    drv_p3_trace_emit(world, "refused")
+    return none
+  }
+  // Each worker's tasks follow on its own control pipe: its units largest
+  // first, then its files' `.sig` / `.stub` writes; end of file ends them.
+  let mut ok = true
+  let mut w = 0
+  while w < pool.ctl.length() {
+    for mi in order {
+      if ok && pool.owner[miss_indices[mi]] == w && c_cli_pipe_put(pool.ctl[w], mi) != 0 {
+        ok = false
+      }
+    }
+    let mut j = 0
+    while j < usig_todo.length() {
+      let (ui, _) = usig_todo[j]
+      if ok && pool.owner[ui] == w && c_cli_pipe_put(pool.ctl[w], n_miss + j) != 0 {
+        ok = false
+      }
+      j = j + 1
+    }
+    c_cli_fd_close(pool.ctl[w])
+    pool.ctl[w] = -1L
+    w = w + 1
+  }
+  if !ok {
+    // Workers already emitting exit at end of file; their reports are
+    // dropped with the stage.
+    drv_p3_pool_close(world, pool)
+    drv_p3_trace_emit(world, "refused")
+    return none
+  }
+  drv_p3_trace_emit(world, "workers")
+  pool.handed = true
+  let forks = DrvEmitForks::{ pids: pool.pids, events: pool.events, stage: pool.stage }
+  pool.events = -1L
+  pool.stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+  forks
+}
+
+///|
+fn drv_p3_trace_emit(world : World, how : String) -> Unit {
+  if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+    io_eprintln(world, "[cas] par_pass3 emit=" + how)
+  }
+}
+
+///|
+/// The package the build process emits from itself. With a Pass 3 pool its
+/// own type checker holds Pass 1+2 only, so the first unit it emits (a lone
+/// missed unit, refused or crashed workers) costs one serial full check;
+/// the package facts stay the ones the pool settled.
+fn drv_p3_parent_prep(
+  world : World,
+  pools : Array[DrvP3Pool],
+  prep : PreparedPackage,
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> Result[PreparedPackage, String] {
+  if pools.length() == 0 {
+    return Ok(prep)
+  }
+  let pool = pools[0]
+  if pool.full.length() == 0 {
+    if drv_env_str(world, "PION_CAS_TRACE") == "1" {
+      io_eprintln(world, "[cas] par_pass3 parent_check=1")
+    }
+    match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources) }) {
+      Ok(p) => pool.full.push(p)
+      Err(e) => return Err(e)
+    }
+  }
+  let full = pool.full[0]
+  Ok(PreparedPackage::{ ..prep, pkg: full.pkg, tc: full.tc })
+}
+
+///|
 fn drv_build_targets(
   world : World,
   targets : Array[String],
@@ -2925,6 +3864,8 @@ fn drv_build_targets(
 }
 
 ///|
+/// `drv_build_targets_with_pin_pools`, then stops any Pass 3 worker pool it
+/// left waiting (`DrvP3Pool`), whichever way the build ended.
 fn drv_build_targets_with_pin(
   world : World,
   targets : Array[String],
@@ -2954,6 +3895,56 @@ fn drv_build_targets_with_pin(
   defines~ : Map[String, String] = Map([]),
   // A one-shot command's `main` (`drv_cli_fast_exit`): receives the package's
   // front-end results so they are not freed when this returns.
+  exit_keep~ : Option[Array[PreparedPackage]] = None,
+) -> Result[String, String] {
+  let pools : Array[DrvP3Pool] = []
+  let res = drv_build_targets_with_pin_pools(
+    world, targets, release, emit_ssa_path, emit_asm_path, out_bin_arg, jobs, picked_target,
+    emit_obj_path, emit_staticlib_path, emit_cdylib_path, sysroot, cli_libs, wasm_names, wasm_flags,
+    entry_symbol, no_main, web_rt_dst, locked, offline, prof_mask, caller_pin, inline_loaded, pools,
+    diag=diag, init_symbol=init_symbol, defines=defines, exit_keep=exit_keep,
+  )
+  drv_p3_pools_close(world, pools)
+  // The build process's own full check (`drv_p3_parent_prep`) is kept too.
+  if exit_keep is Some(k) {
+    for pool in pools {
+      for full in pool.full {
+        k.push(full)
+      }
+    }
+  }
+  res
+}
+
+///|
+fn drv_build_targets_with_pin_pools(
+  world : World,
+  targets : Array[String],
+  release : Bool,
+  emit_ssa_path : String,
+  emit_asm_path : String,
+  out_bin_arg : String,
+  jobs : Int,
+  picked_target : String,
+  emit_obj_path : String,
+  emit_staticlib_path : String,
+  emit_cdylib_path : String,
+  sysroot : String,
+  cli_libs : Array[String],
+  wasm_names : Bool,
+  wasm_flags : Int,
+  entry_symbol : String,
+  no_main : Bool,
+  web_rt_dst : String,
+  locked : Bool,
+  offline : Bool,
+  prof_mask : Int,
+  caller_pin : Option[DrvCasPinSession],
+  inline_loaded : Option[DrvLoaded],
+  p3_pools : Array[DrvP3Pool],
+  diag~ : Option[DrvCompileDiag] = None,
+  init_symbol~ : String = "",
+  defines~ : Map[String, String] = Map([]),
   exit_keep~ : Option[Array[PreparedPackage]] = None,
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
@@ -3641,9 +4632,36 @@ fn drv_build_targets_with_pin(
       if pre_sel_opt is Some(ps) { k.push(ps) }
     }
     if need_full {
-      let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
-        Err(diag_json) => return Err(diag_json)
-        Ok(p) => p
+      let on_phase = drv_diag_frontend(world, diag)
+      // Cold (or unrecorded) source sets check their bodies in parallel when
+      // the units will be emitted by forked workers anyway; those workers
+      // then emit the units they checked (`drv_p3_pool_check`).
+      // The fork emitters' gate (`drv_fork_unit_emitters`) on all units.
+      let p3_nw = if n_units < jobs { n_units } else { jobs }
+      // On wide hosts one slot stays with QBE from the start: the workers
+      // become the emitters, so emitters plus initial QBE tokens stay
+      // `<= jobs` (`pre_tokens` below); at most 16 workers.
+      let p3_cap0 = if jobs >= 8 { jobs - 1 } else { jobs }
+      let p3_cap = if p3_cap0 > 16 { 16 } else { p3_cap0 }
+      let p3_pool_n = if n_units < p3_cap { n_units } else { p3_cap }
+      let mut p3_bytes = 0
+      for src in sources {
+        p3_bytes = p3_bytes + src.length()
+      }
+      let par = if direct_obj && p3_nw >= 2 && (p3_nw >= 8 || p3_bytes >= 16384) &&
+        c_cli_is_windows() == 0 && c_cli_can_reap_children() != 0 &&
+        drv_env_str(world, "PION_NO_FORK_EMIT") != "1" && drv_env_str(world, "PION_NO_PAR_PASS3") != "1" {
+        drv_p3_pool_check(world, cache_dir, pin, pkg_name, paths, sources, p3_pool_n, on_phase, p3_pools)
+      } else {
+        None
+      }
+      let prep = match par {
+        Some(p) => p
+        None =>
+          match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=on_phase) }) {
+            Err(diag_json) => return Err(diag_json)
+            Ok(p) => p
+          }
       }
       let body_extern = drv_pkg_has_body_extern(prep.pkg.files)
       if obj_sig_base == "" {
@@ -4312,6 +5330,13 @@ fn drv_build_targets_with_pin(
       if direct_obj && jobs > 1 && miss_indices.length() > 0 {
         prep_opt = Some(prep)
       } else {
+        let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
+          Ok(p) => p
+          Err(e) => {
+            cleanup_unit_ssas()
+            return Err(e)
+          }
+        }
         let serial_emit_started = drv_diag_now(world, diag)
         let mut mi = 0
         while mi < miss_indices.length() {
@@ -4533,16 +5558,19 @@ fn drv_build_targets_with_pin(
         let emit_started = drv_diag_clock(measure_units)
         let rc_measure = if measure_units { Some([0L]) } else { None }
         let mut emit_ms = 0L
-        let job : Result[DrvUnitChunks, String] = {
-          let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
-          emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
-          if ures.error_json != "" {
-            Err(ures.error_json)
-          } else {
-            if emit_syms && ures.syms_sidecar.length() > 0 {
-              let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+        let job : Result[DrvUnitChunks, String] = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
+          Err(e) => Err(e)
+          Ok(prep) => {
+            let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
+            emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
+            if ures.error_json != "" {
+              Err(ures.error_json)
+            } else {
+              if emit_syms && ures.syms_sidecar.length() > 0 {
+                let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
+              }
+              drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
             }
-            drv_finish_and_stage_unit(world, ures.ssa, jobs, release, mask, no_inline_rc, if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_ssa_stage.dir, rc_measure=rc_measure, force_all=pin.lock_handle < 0L, bad_chunks=unit_bad_chunks, sha_memo=unit_sha_memo, osha_updated_keys=unit_osha_updated)
           }
         }
         match job {
@@ -4576,6 +5604,14 @@ fn drv_build_targets_with_pin(
         // BEFORE renaming any `.o` into shared `obj/`.
         let forks = if unit_bad_chunks.length() > 0 || pin.lock_handle < 0L {
           DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
+        } else if p3_pools.length() > 0 {
+          drv_p3_pool_emit(
+            world, p3_pools[0], prep, unit_embed, order, miss_indices, unit_keys, release, qt, entry_symbol,
+            no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
+            prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, total_miss_bytes, nw,
+            usig_bases_all, usig_todo, measure_units,
+            init_symbol=init_symbol,
+          )
         } else {
           drv_fork_unit_emitters(
             world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
@@ -4591,7 +5627,8 @@ fn drv_build_targets_with_pin(
         // (`jobs >= 8`): reserve one token per live CoW emit worker while
         // keeping at least 1 QBE token ready at t=0 (`heavy_mi`'s `cleanup_par`
         // threads and the fail-open crash-retry path are outside the QBE token
-        // budget); narrow hosts (`jobs < 8`) keep full `jobs`.
+        // budget); narrow hosts (`jobs < 8`) keep full `jobs`. Pass 3 pool
+        // workers (at most `jobs - 1` there) emit in the same budget.
         let pre_tokens = if forked && jobs >= 8 {
           if jobs > nk_actual { jobs - nk_actual } else { 1 }
         } else {
@@ -4742,6 +5779,13 @@ fn drv_build_targets_with_pin(
           while oi < n_miss {
             let mi = order[oi]
             if !reported[mi] {
+              let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
+                Ok(p) => p
+                Err(e) => {
+                  let _ = err_ch.send(e)
+                  break
+                }
+              }
               let emit_started = drv_diag_clock(measure_units)
               let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
               let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
@@ -4902,6 +5946,13 @@ fn drv_build_targets_with_pin(
         k = k + 1
       }
       if redo.length() > 0 {
+        let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
+          Ok(p) => p
+          Err(e) => {
+            cleanup_unit_ssas()
+            return Err(e)
+          }
+        }
         let mut r = 0
         while r < redo.length() {
           let idx = miss_indices[redo[r]]
