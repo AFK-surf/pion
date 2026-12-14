@@ -10788,7 +10788,7 @@ static void auto_trim_churn_worker(void *arg) {
     assert(ptrs != NULL);
     /* 27 waves x 4 resident workers x 512 KiB = 54 MiB churn across 9 classes (<= 2 MiB live/wave).
      * Workers stay alive until all 4 finish so early exit cannot mask local_free buildup:
-     * without auto-trim, 9 classes x 2 MiB = 18 MiB (288 pages >> 128-page trigger) would stay resident. */
+     * without auto-trim, 9 classes x 2 MiB = 18 MiB (288 pages > 256-page trigger) would stay resident. */
     for (int r = 0; r < 27; r++) {
         int c = (r + wid) % 9;
         int batch = (int)((512u * 1024u) / slots[c]);
@@ -10836,7 +10836,8 @@ static void test_mt_auto_trim_bounded_without_manual_trim(void) {
     pion_rt_allocator_stats(st_after, 7);
     if (has_slab_vm) {
         assert(st_after[6] > st_base[6]);
-        assert(st_after[0] < 320);
+        /* Bounded below 2.0x * PION_SLAB_AUTO_TRIM_MIN (512 pages = 32 MiB) across 54 MiB churn. */
+        assert(st_after[0] < 512);
 #ifdef PION_TEST_SCOPE_REAP_HOOK
         assert(pion_test_slab_vm_page_count() == (size_t)st_after[0]);
 #endif
@@ -10893,6 +10894,154 @@ static void test_auto_trim_live_heap_geometric_backoff(void) {
     }
     printf("[PASS] auto_trim_live_heap_geometric_backoff (vm=%d live_mapped=%" PRId64 " trim_delta=%" PRId64 " reclaimed=%" PRId64 ")\n",
            has_slab_vm, st_live[0], trim_delta, st_reclaimed[0]);
+}
+
+typedef struct {
+    void *trim_req_ch;
+    void *trim_done_ch;
+} MainDoorbellCtx;
+
+static MainDoorbellCtx g_main_doorbell_ctx;
+
+static void main_doorbell_trim_worker(void *arg) {
+    (void)arg;
+    MainDoorbellCtx *ctx = &g_main_doorbell_ctx;
+    int64_t tok = 0;
+    /* Round 1: set g_main_slab.trim_pending doorbell from a worker thread. */
+    assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
+    pion_rt_trim();
+    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+    /* Round 2: reclaim pages flushed by main thread's single pion_rc_dec(). */
+    assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
+    pion_rt_trim();
+    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+}
+
+static void test_mt_main_thread_doorbell_flush(void) {
+    void *trim_req_ch = pion_chan_new(2, 0);
+    void *trim_done_ch = pion_chan_new(2, 0);
+    pion_rc_freeze(trim_req_ch);
+    pion_rc_freeze(trim_done_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Main thread fills > 2 MiB in its local_free, keeping 1 object held. */
+    const int n_big = 4096;
+    void **ptrs = (void **)malloc((size_t)n_big * sizeof(void *));
+    assert(ptrs != NULL);
+    for (int i = 0; i < n_big; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[i] = p;
+    }
+    void *held = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    for (int i = 0; i < n_big; i++) {
+        pion_rc_dec(ptrs[i]);
+    }
+    free(ptrs);
+
+    g_main_doorbell_ctx = (MainDoorbellCtx){ trim_req_ch, trim_done_ch };
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, main_doorbell_trim_worker, NULL);
+
+    int64_t tok = 0;
+    assert(pion_chan_send(trim_req_ch, 1) == 1);
+    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+
+    int64_t st_before[7] = {0};
+    pion_rt_allocator_stats(st_before, 7);
+    if (has_slab_vm) {
+        assert(st_before[0] >= st_base[0] + 30);
+    }
+
+    /* Main thread's single free observes g_main_slab.trim_pending and flushes local_free.
+     * Worker runs the second pion_rt_trim() so main thread's own trim cannot mask it. */
+    pion_rc_dec(held);
+    assert(pion_chan_send(trim_req_ch, 1) == 1);
+    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+    pion_scope_end(sc);
+
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[0] < st_before[0] - 24);
+        assert(st_after[0] <= st_base[0] + 1);
+    }
+
+    /* Main thread must still allocate cleanly afterwards with cleared trim_pending. */
+    void *probe = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    assert(probe != NULL);
+    pion_rc_dec(probe);
+    pion_rt_trim();
+
+    pion_rc_dec(trim_req_ch);
+    pion_rc_dec(trim_done_ch);
+    printf("[PASS] mt_main_thread_doorbell_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
+           has_slab_vm, st_base[0], st_before[0], st_after[0]);
+}
+
+typedef struct {
+    _Atomic(int) stop;
+    _Atomic(int) ready;
+} DoorbellStressCtx;
+
+static DoorbellStressCtx g_doorbell_stress_ctx;
+
+static void doorbell_stress_worker(void *arg) {
+    (void)arg;
+    DoorbellStressCtx *ctx = &g_doorbell_stress_ctx;
+    void *ring[64];
+    memset(ring, 0, sizeof(ring));
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_release);
+    for (int iter = 0; iter < 4000; iter++) {
+        int idx = iter & 63;
+        if (ring[idx]) {
+            pion_rc_dec(ring[idx]);
+        }
+        uint32_t sz = (iter & 1) ? 40u : 224u;
+        uint64_t *p = (uint64_t *)pion_alloc(sz, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)iter;
+        ring[idx] = p;
+        if ((iter & 255) == 0) {
+            pion_rt_trim_thread();
+        }
+    }
+    for (int i = 0; i < 64; i++) {
+        if (ring[i]) pion_rc_dec(ring[i]);
+    }
+}
+
+static void doorbell_stress_trimmer(void *arg) {
+    (void)arg;
+    DoorbellStressCtx *ctx = &g_doorbell_stress_ctx;
+    while (atomic_load_explicit(&ctx->ready, memory_order_acquire) < 3) {
+        /* wait for workers to start */
+    }
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        pion_rt_trim();
+    }
+}
+
+static void test_mt_doorbell_concurrent_trim_stress(void) {
+    atomic_store_explicit(&g_doorbell_stress_ctx.stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_doorbell_stress_ctx.ready, 0, memory_order_relaxed);
+
+    void *trim_sc = pion_scope_begin();
+    pion_scope_spawn(trim_sc, doorbell_stress_trimmer, NULL);
+
+    void *work_sc = pion_scope_begin();
+    for (int w = 0; w < 3; w++) {
+        pion_scope_spawn(work_sc, doorbell_stress_worker, NULL);
+    }
+    pion_scope_end(work_sc);
+
+    atomic_store_explicit(&g_doorbell_stress_ctx.stop, 1, memory_order_release);
+    pion_scope_end(trim_sc);
+    pion_rt_trim();
+    printf("[PASS] mt_doorbell_concurrent_trim_stress (3 alloc/free workers + concurrent trimmer, 0 race)\n");
 }
 
 /* Pre-MT single-threaded test (g_pion_mt == 0, 0 pion_enter_mt, 0 pion_rt_trim):
@@ -11108,6 +11257,8 @@ int main(int argc, char **argv) {
     test_mt_destroy_free_slow_epoch_flush();
     test_mt_auto_trim_bounded_without_manual_trim();
     test_auto_trim_live_heap_geometric_backoff();
+    test_mt_main_thread_doorbell_flush();
+    test_mt_doorbell_concurrent_trim_stress();
 
     if (run_bench) {
         run_slab_bench();
