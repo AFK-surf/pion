@@ -841,6 +841,8 @@ fn pir_emit_rc_drop_var(pe : PirEmit, rv : PirRcVar, zero_slots : Bool) -> Unit 
       qbe_emit2(g, "storel 0, ", rv.reg_or_slot)
     }
     qbe_rc_dec(g, v, rv.ty)
+  } else if rv.name == "__ssum" {
+    qbe_rc_dec_nullable(g, rv.reg_or_slot, rv.ty)
   } else {
     qbe_rc_dec(g, rv.reg_or_slot, rv.ty)
   }
@@ -860,6 +862,9 @@ fn pir_sret_result_rc_payload(g : QbeGen, buf : String, ok_ty : Ty, err_ty : Ty)
   let err_obj = pir_needs_rc(g, err_ty)
   if !ok_obj && !err_obj {
     return None
+  }
+  if !ok_obj && ok_ty is TUnit {
+    return Some((qbe_sret_option_payload(g, buf), err_ty)) // `None` has no payload word to read
   }
   let p1 = qbe_tmp(g)
   let pay = qbe_tmp(g)
@@ -1841,57 +1846,7 @@ fn pir_emit_pure_builtin(
     let mv = qbe_emit_map_new(g, kty_u, vty_u)
     return qval(mv.reg, ty)
   }
-  if name == "Pion.Map.get" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    let out_slot = qbe_alloc_slot(g)
-    let hw = qbe_tmp(g)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      let vka = pir_emit_vmap_key_args(pe, args[1], kty_u, temps)
-      qbe_emit(
-        g,
-        hw +
-        " =w call $pion_vmap_try_get_" +
-        m +
-        "(l " +
-        ov.reg +
-        qbe_vmap_key_call_args(vka) +
-        ", l " +
-        out_slot +
-        ")",
-      )
-    } else {
-      let kv = pir_emit_expr_borrowed(pe, args[1], temps)
-      let kl = qbe_as_l(g, kv)
-      qbe_emit(
-        g,
-        hw + " =w call $pion_map_try_get(l " + ov.reg + ", l " + kl + ", l " + out_slot + ")",
-      )
-    }
-    let res_slot = qbe_alloc_slot(g)
-    let l_hit = qbe_lbl(g, "pir_mget_h")
-    let l_miss = qbe_lbl(g, "pir_mget_m")
-    let l_end = qbe_lbl(g, "pir_mget_e")
-    qbe_emit_term_jnz(g, hw, l_hit, l_miss)
-    qbe_emit_lbl(g, l_hit)
-    let mv = qbe_tmp(g)
-    qbe_emit3(g, mv, " =l loadl ", out_slot)
-    qbe_rc_inc(g, mv, vty_u)
-    let some_obj = qbe_emit_some(g, mv, vty_u)
-    qbe_emit4(g, "storel ", some_obj, ", ", res_slot)
-    qbe_emit_term2(g, "jmp ", l_end)
-    qbe_emit_lbl(g, l_miss)
-    let none_obj = qbe_emit_none(g, vty_u)
-    qbe_emit4(g, "storel ", none_obj, ", ", res_slot)
-    qbe_emit_term2(g, "jmp ", l_end)
-    qbe_emit_lbl(g, l_end)
-    pir_drop_temps(pe, temps)
-    let r = qbe_tmp(g)
-    qbe_emit3(g, r, " =l loadl ", res_slot)
-    return qval(r, ty)
-  }
+  if name == "Pion.Map.get" { return qbe_emit_map_get(pe, args, ty, false, []) }
   if name == "Pion.Map.contains" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
@@ -5020,17 +4975,21 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
           }
           None => ()
         }
-      Some(LCtor("Result", vname, args, _)) =>
+      Some(LCtor(ek, vname, args, _)) if ek == "Result" || ek == "Option" =>
         match qbe_sret_result_tys(g, ret_ty) {
           Some((ok_ty, err_ty)) => {
-            let is_err = vname == "Err"
+            let is_err = vname == "Err" || vname == "Some" // `Option` rides the `Result` layout as `(TUnit, T)`
             let active_ty = if is_err { err_ty } else { ok_ty }
-            let pv = pir_emit_expr_moving(pe, args[0], 0, moved)
-            let pl = qbe_as_l(g, qval(qbe_coerce_val(g, pv, active_ty), active_ty))
-            let dp1 = qbe_tmp(g)
+            let pl = if args.length() > 0 {
+              let pv = pir_emit_expr_moving(pe, args[0], 0, moved)
+              qbe_as_l(g, qval(qbe_coerce_val(g, pv, active_ty), active_ty))
+            } else { "" }
             qbe_emit3(g, "storel ", (if is_err { "1" } else { "0" }), ", %__sret")
-            qbe_emit2(g, dp1, " =l add %__sret, 8")
-            qbe_emit4(g, "storel ", pl, ", ", dp1)
+            if pl.length() > 0 {
+              let dp1 = qbe_tmp(g)
+              qbe_emit2(g, dp1, " =l add %__sret, 8")
+              qbe_emit4(g, "storel ", pl, ", ", dp1)
+            }
           }
           None => ()
         }
@@ -5068,10 +5027,12 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
             pir_emit_ret_epilogue(pe, dst, ret_ty, moved)
             return
           }
-          None => {
-            let rv = pir_emit_expr_moving(pe, e, 0, moved)
-            qbe_emit_store_sret_val(g, rv, ret_ty, "%__sret")
-          }
+          None =>
+            if e is LPure("Pion.Map.get", margs, mty) && qbe_sret_result_tys(g, ret_ty) is Some(_) {
+              let _ = qbe_emit_map_get(pe, margs, mty, true, [], sret_dst="%__sret")
+            } else {
+              qbe_emit_store_sret_val(g, pir_emit_expr_moving(pe, e, 0, moved), ret_ty, "%__sret")
+            }
         }
       None => ()
     }
@@ -6422,7 +6383,7 @@ fn pir_emit_block(
       if want_owned {
         if stack_pod_enum && !tail_is_stack_if {
           let so = if stack_enum_obj == "*" { "" } else { stack_enum_obj }
-          Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so))
+          Some(pir_emit_stack_agg_val(pe, e, false, [], shared_obj=so, in_branch=true))
         } else {
           Some(pir_emit_expr_moving(pe, e, top_depth, moved))
         }
@@ -6862,7 +6823,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
                   match qbe_sret_result_tys(g, spec.ret_ty) {
                     Some((ok_ty, err_ty)) =>
                       if dest.length() > 0 && !sret_res_stack {
-                        qval(qbe_box_sret_result(g, sret_target, ok_ty, err_ty), spec.ret_ty)
+                        qval(qbe_box_sret_result(g, sret_target, spec.ret_ty), spec.ret_ty)
                       } else {
                         match pir_sret_result_rc_payload(g, sret_target, ok_ty, err_ty) {
                           Some((pr, pt)) =>
@@ -6959,7 +6920,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
       let use_phi = dest.length() > 0 && !pe.mut_vars.contains(dest)
       let stack_pod_enum = use_phi &&
         (stack_enum_obj.length() > 0 || pe.noescape_local_aggs.contains(dest)) &&
-        qbe_ty_is_stack_enum(g, ty) &&
+        qbe_ty_is_stack_sum(g, ty) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(pe.mut_vars)) &&
         pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(pe.mut_vars))
       if !stack_pod_enum && pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ty, "", "") {
@@ -7030,6 +6991,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
         } else if dest.length() > 0 {
           pir_register_rc_local(pe, dest, ty, "")
         }
+        if stack_pod_enum && stack_enum_obj.length() == 0 { qbe_stack_sum_release(pe, pe.ssa_vals.get(dest).unwrap_or(""), ty, false, []) }
       } else {
         g.block_term = true
       }

@@ -281,6 +281,8 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
         ty_compat_eq(mty, pe.lfn.ret_ty) &&
         !pir_tail_match_prefer_jtbl(pe, scrut, sty, arms) =>
         if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) { 3 } else { 0 }
+      // `let x = e; x` in a sret fn returns `e` directly (per-branch `%__sret` writes, no box to copy).
+      (LSLet(x, lty, _), Some(LVar(tn, _))) if pe.is_sret && tn == x && !pe.mut_vars.contains(x) && ty_compat_eq(lty, pe.lfn.ret_ty) => 4
       _ => 0
     }
   }
@@ -357,6 +359,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
           g.block_term = true
           pir_pop_rc_scope_skip(pe, [])
         }
+        LSLet(_, _, e) => pir_emit_tail_return_expr_opt(pe, Some(e))
         _ => ()
       }
     }
@@ -614,7 +617,7 @@ fn pir_can_stack_alloc_agg(
         Some(LVar(vn, _)) if blk.stmts.length() > 0 =>
           match blk.stmts[blk.stmts.length() - 1] {
             LSIf(_, tb2, eb2, d2, ty2) if d2 == vn && (match mut_vars_opt { Some(mv) => !mv.contains(d2); None => true }) =>
-              qbe_ty_is_stack_enum(g, ty2) &&
+              qbe_ty_is_stack_sum(g, ty2) &&
               pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(tb2), mut_vars_opt=mut_vars_opt) &&
               pir_can_stack_alloc_agg(g, e, pod_only=true, blk_opt=Some(eb2), mut_vars_opt=mut_vars_opt)
             _ => false
@@ -626,11 +629,12 @@ fn pir_can_stack_alloc_agg(
   match e {
     LStruct(_, _, ty) | LTuple(_, ty) if !pod_only => pir_ty_is_stack_agg_param(g, ty)
     LCtor("Option", "Some", args, ty) if !pod_only => args.length() == 1 && pir_ty_is_stack_agg_param(g, ty)
+    LPure("Pion.Map.get", args, ty) if !pod_only => args.length() == 2 && qbe_sret_result_tys(g, ty) is Some(_)
     LCtor(ek, vname, args, ty) =>
       if pod_only { qbe_stack_enum_variant_is_pod(g, ek, vname, ty, args.length()) }
       else { qbe_stack_enum_can_alloc_ctor(g, ek, vname, ty, args.length()) }
     LIte(_, t, el, ty) =>
-      qbe_ty_is_stack_enum(g, ty) &&
+      qbe_ty_is_stack_sum(g, ty) &&
       pir_can_stack_alloc_agg(g, t, pod_only=true) &&
       pir_can_stack_alloc_agg(g, el, pod_only=true)
     _ => false
@@ -1006,7 +1010,7 @@ fn pir_collect_agg_cands_pass1(
           }
         }
       LSIf(_, tb, eb, dest, ty) => {
-        if dest.length() > 0 && !mut_vars.contains(dest) && !cand_set.contains(dest) && qbe_ty_is_stack_enum(g, ty) &&
+        if dest.length() > 0 && !mut_vars.contains(dest) && !cand_set.contains(dest) && qbe_ty_is_stack_sum(g, ty) &&
           pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(tb), mut_vars_opt=Some(mut_vars)) &&
           pir_can_stack_alloc_agg(g, LVar("", ty), pod_only=true, blk_opt=Some(eb), mut_vars_opt=Some(mut_vars)) {
           cand_set.set(dest, true)
@@ -1336,15 +1340,16 @@ fn pir_emit_stack_agg_field(
 }
 
 ///|
-/// Emits a non-escaping `LStruct` / `> 8 B LTuple` / boxed `Option::Some` /
-/// standard boxed `TEnum` / POD `LIte` chain into a headerless native (or 24 B
-/// immortal Wasm32) stack slot (`+0 B` in `libpionrt.a`).
+/// Emits a non-escaping `LStruct` / `> 8 B LTuple` / boxed `Option` / `Result` / `Map::get` /
+/// standard boxed `TEnum` / `LIte` chain into a headerless native (or 24 B immortal Wasm32)
+/// stack slot (`+0 B` in `libpionrt.a`); `in_branch` moves a `Result`/`Option` RC payload in.
 fn pir_emit_stack_agg_val(
   pe : PirEmit,
   e : LExpr,
   use_call_temps : Bool,
   call_temps : Array[(String, Ty)],
   shared_obj~ : String = "",
+  in_branch~ : Bool = false,
 ) -> QbeVal {
   let g = pe.g
   match e {
@@ -1378,7 +1383,8 @@ fn pir_emit_stack_agg_val(
       g.immortal_regs.set(obj, true)
       qval(obj, TTuple(etys))
     }
-    LCtor("Option", "Some", args, TOption(inner)) => {
+    LPure("Pion.Map.get", args, ty) => qbe_emit_map_get(pe, args, ty, true, call_temps, use_call_temps=use_call_temps)
+    LCtor("Option", "Some", args, TOption(inner)) if shared_obj.length() == 0 && !in_branch => {
       let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
       let obj = qbe_emit_stack_enum_obj(g, 1, if !pir_needs_rc(g, inner) { 11 } else { 3 }, [preg], [inner])
       g.immortal_regs.set(obj, true)
@@ -1388,6 +1394,7 @@ fn pir_emit_stack_agg_val(
       match qbe_stack_enum_variant_info(g, ek, vname, ty) {
         Some((tag, ftys)) if ftys.length() == args.length() => {
           if shared_obj.length() == 0 && args.length() == 0 {
+            if ty is TOption(it) { return qval(qbe_emit_none(g, it), ty) }
             let ename = match ty { TEnum(en, _) => en; _ => ek }
             let sym = qbe_register_enum_const(g, pir_strip_local_pkg_name(g, ename), vname, tag)
             let obj = qbe_tmp(g)
@@ -1400,7 +1407,9 @@ fn pir_emit_stack_agg_val(
           let mut i = 0
           while i < args.length() {
             if pir_needs_rc(g, ftys[i]) { is_pod = false }
-            vals.push(pir_emit_stack_agg_field(pe, args[i], ftys[i], use_call_temps, call_temps))
+            vals.push(if in_branch && pir_needs_rc(g, ftys[i]) { qbe_coerce_val(g, pir_emit_expr_owned(pe, args[i]), ftys[i]) } else {
+              pir_emit_stack_agg_field(pe, args[i], ftys[i], use_call_temps, call_temps)
+            })
             i = i + 1
           }
           let obj = if shared_obj.length() > 0 {
@@ -1421,20 +1430,23 @@ fn pir_emit_stack_agg_val(
       pir_emit_cond_branch(pe, c, l_then, l_else)
       qbe_emit_lbl(g, l_then)
       pir_clear_oob_cache(pe)
-      let treg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, t, use_call_temps, call_temps, shared_obj=so), ty)
+      let treg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, t, use_call_temps, call_temps, shared_obj=so, in_branch=true), ty)
       let t_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_else)
       pir_clear_oob_cache(pe)
-      let ereg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, el, use_call_temps, call_temps, shared_obj=so), ty)
+      let ereg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, el, use_call_temps, call_temps, shared_obj=so, in_branch=true), ty)
       let e_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_end)
       pir_clear_oob_cache(pe)
-      if so.length() > 0 { return qval(so, ty) }
-      let res = qbe_tmp(g)
-      pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
-      g.immortal_regs.set(res, true)
+      let res = if so.length() > 0 { so } else {
+        let r = qbe_tmp(g)
+        pir_emit_phi(g, r, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
+        g.immortal_regs.set(r, true)
+        r
+      }
+      if !in_branch { qbe_stack_sum_release(pe, res, ty, use_call_temps, call_temps) }
       qval(res, ty)
     }
     _ => pir_emit_expr_owned(pe, e)
