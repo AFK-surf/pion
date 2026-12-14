@@ -227,8 +227,10 @@ test "any sequence of Reader calls on any text returns, never panics" {
     let r = reader_with_depth(base.slice(0, cut), 1 + rng_next(rng) % 4)
     let mut k = 0
     while k < 24 {
-      let op = rng_next(rng) % 23
-      if op == 22 {
+      let op = rng_next(rng) % 24
+      if op == 23 {
+        let _ = r.peek()
+      } else if op == 22 {
         let _ = r.peek_object_tag("a")
       } else if op == 0 {
         let _ = r.begin_object()
@@ -662,5 +664,257 @@ test "write_tagged_object takes one object only" {
   }
   for bad in ["{\"a\":1}{\"b\":2}", "{}{}", "{\"a\":\"}", "{\"a\":{}", "{\"a\":1}}"] {
     debug_assert(!json_one_object(bad, 0, bad.length()), bad)
+  }
+}
+
+fn st_kind(k : ValueKind) -> String {
+  match k {
+    Null => "null"
+    Bool => "bool"
+    Number => "number"
+    String => "string"
+    Array => "array"
+    Object => "object"
+  }
+}
+
+fn st_peek(text : String) -> String {
+  let r = reader(text)
+  match r.peek() {
+    Ok(k) => st_kind(k)
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+/// Rebuilds a value through `peek` alone deciding what to read next.
+fn st_walk(r : Reader, sb : StringBuilder) -> Result[Unit, DecodeError] {
+  match r.peek()? {
+    Null => {
+      r.expect_null()?
+      sb.write_string("null")
+    }
+    Bool => sb.write_string(if r.read_bool()? { "true" } else { "false" })
+    Number => {
+      let d = r.read_double()?
+      sb.write_string(d.to_string())
+    }
+    String => write_json_string(sb, r.read_string()?)
+    Array => {
+      r.begin_array()?
+      sb.write_char('[')
+      let mut first = true
+      while r.next_element()? {
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        st_walk(r, sb)?
+      }
+      sb.write_char(']')
+    }
+    Object => {
+      r.begin_object()?
+      sb.write_char('{')
+      let mut first = true
+      while r.next_key()? {
+        if !first {
+          sb.write_char(',')
+        }
+        first = false
+        write_json_string(sb, r.key())
+        sb.write_char(':')
+        st_walk(r, sb)?
+      }
+      sb.write_char('}')
+    }
+  }
+  Ok(())
+}
+
+fn st_walk_str(text : String) -> String {
+  let r = reader(text)
+  let sb = StringBuilder()
+  match finish(r, st_walk(r, sb)) {
+    Ok(_) => sb.to_string()
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+test "peek tells the six kinds without consuming" {
+  let cases = [
+    ("null", "null"), ("true", "bool"), ("false", "bool"), ("0", "number"), ("-1.5e3", "number"), ("7", "number"),
+    ("\"s\"", "string"), ("[]", "array"), ("{}", "object"), (" \t\r\n {\"a\":1}", "object"), ("\n\n[1]", "array"),
+    // Only the first byte is looked at: a malformed value is the next read's error.
+    ("nul", "null"), ("tru", "bool"), ("-", "number"), ("\"open", "string"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_peek(text)
+    debug_assert(got == want, text + " -> " + got)
+  }
+  // Idempotent and non-consuming: the value is still there to read.
+  let r = reader("   \"hi\"  ")
+  debug_assert(st_kind(r.peek().unwrap_or(Null)) == "string", "first peek")
+  debug_assert(st_kind(r.peek().unwrap_or(Null)) == "string", "second peek")
+  debug_assert(r.read_string().unwrap_or("") == "hi", "read after peek")
+  let r2 = reader(" 42 ")
+  debug_assert(r2.peek().is_ok() && r2.peek().is_ok(), "peek twice")
+  debug_assert(finish(r2, r2.read_int_in(0L, 100L, "Int")).unwrap_or(0L) == 42L, "int after peek")
+}
+
+test "peek errors: end of input and bytes no value starts with" {
+  let cases = [
+    ("", "err $: unexpected end of input (byte 0)"),
+    ("   ", "err $: unexpected end of input (byte 3)"),
+    ("  }", "err $: unexpected character '}' (byte 2)"),
+    ("]", "err $: unexpected character ']' (byte 0)"),
+    (",1", "err $: unexpected character ',' (byte 0)"),
+    ("+1", "err $: unexpected character '+' (byte 0)"),
+    (" x", "err $: unexpected character 'x' (byte 1)"),
+    ("\xff", "err $: unexpected byte 255 (byte 0)"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_peek(text)
+    debug_assert(got == want, text + " -> " + got)
+  }
+  match reader("  ").peek() {
+    Err(e) => debug_assert(e.kind is Syntax, "kind")
+    Ok(_) => debug_assert(false, "peek at end")
+  }
+  // At the end of a container the next byte is the closer: an error, not a kind.
+  let r = reader("[1]")
+  debug_assert(r.begin_array().is_ok() && r.next_element().unwrap_or(false), "elem")
+  debug_assert(r.read_double().unwrap_or(0.0) == 1.0, "1")
+  match r.peek() {
+    Err(e) => debug_assert(e.offset == 2, e.to_string())
+    Ok(_) => debug_assert(false, "peek at ]")
+  }
+  debug_assert(!r.next_element().unwrap_or(true), "array still closes")
+}
+
+test "peek drives a decode inside objects and arrays" {
+  let doc = " { \"a\" : [ 1 , -2.5 , true , false , null , \"x\\u00e9\" , [ ] , { } ] , \"b\\n\" : { \"c\" : { \"d\" : [ [ null ] ] } } } "
+  let got = st_walk_str(doc)
+  let want = "{\"a\":[1,-2.5,true,false,null,\"x\u{e9}\",[],{}],\"b\\n\":{\"c\":{\"d\":[[null]]}}}"
+  debug_assert(got == want, got)
+  debug_assert(st_walk_str(ST_DOC).length() > 0 && !st_walk_str(ST_DOC).starts_with("err"), st_walk_str(ST_DOC))
+  debug_assert(st_walk_str("[1,]") == "err $: trailing comma in array (byte 3)", st_walk_str("[1,]"))
+  debug_assert(st_walk_str("{\"a\":}") == "err $: unexpected character '}' (byte 5)", st_walk_str("{\"a\":}"))
+}
+
+/// `ok <content>` or `err <kind> <offset>` for the string literal `text`.
+fn st_str(text : String) -> String {
+  let r = reader(text)
+  match finish(r, r.read_string()) {
+    Ok(s) => "ok " + s
+    Err(e) => "err " + (if e.kind is Utf8 { "utf8" } else if e.kind is Syntax { "syntax" } else { "other" }) + " " + e.offset.to_string()
+  }
+}
+
+fn st_run(n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_char((97 + i % 26).unsafe_to_char())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "string scanner: every position of every special byte across block boundaries" {
+  let mut len = 0
+  while len < 80 {
+    let body = st_run(len)
+    debug_assert(st_str("\"" + body + "\"") == "ok " + body, "plain " + len.to_string())
+    debug_assert(st_str("\"" + body) == "err syntax " + (len + 1).to_string(), "unterminated " + len.to_string())
+    let mut k = 0
+    while k <= len {
+      let a = body.slice(0, k)
+      let b = body.slice(k, len)
+      let at = (k + 1).to_string()
+      debug_assert(st_str("\"" + a + "\x01" + b + "\"") == "err syntax " + at, "ctrl " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\x1f" + b + "\"") == "err syntax " + at, "0x1f " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\xff" + b + "\"") == "err utf8 " + at, "0xff " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\xc3" + b + "\"") == "err utf8 " + at, "trunc " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\xed\xa0\x80" + b + "\"") == "err utf8 " + at, "surrogate " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\\q" + b + "\"") == "err syntax " + (k + 2).to_string(), "esc " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\\n" + b + "\"") == "ok " + a + "\n" + b, "\\n " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\\\"" + b + "\"") == "ok " + a + "\"" + b, "\\\" " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\u{e9}\u{4e2d}\u{1f600}" + b + "\"") == "ok " + a + "\u{e9}\u{4e2d}\u{1f600}" + b, "utf8 " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\x7f" + b + "\"") == "ok " + a + "\x7f" + b, "DEL " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\x00" + b + "\"") == "err syntax " + at, "NUL " + len.to_string() + "/" + k.to_string())
+      debug_assert(st_str("\"" + a + "\\u0000" + b + "\"") == "ok " + a + "\x00" + b, "\\u0000 " + len.to_string() + "/" + k.to_string())
+      k = k + 1
+    }
+    len = len + 1
+  }
+  // Non-ASCII runs: valid up to the end of the input, then cut in the middle.
+  debug_assert(st_str("\"\u{4e2d}\u{6587}\u{5b57}\"") == "ok \u{4e2d}\u{6587}\u{5b57}", "cjk run")
+  debug_assert(st_str("\"\u{4e2d}\u{6587}") == "err syntax 7", "cjk run, unterminated")
+  debug_assert(st_str("\"\u{4e2d}\xe6\x96") == "err utf8 4", "cjk run, cut sequence")
+  debug_assert(st_str("\"\u{4e2d}\x80\"") == "err utf8 4", "stray continuation after a run")
+  debug_assert(st_str("\"\u{e9}\x01\"") == "err syntax 3", "control after a run")
+  debug_assert(st_str("\"\\") == "err syntax 2", "lone backslash at the end")
+  debug_assert(st_str("\"\\u00e9\\") == "err syntax 8", "backslash at the end after an escape")
+  // A long string with escapes spread through it decodes like the plain one.
+  let sb = StringBuilder()
+  let want = StringBuilder()
+  sb.write_char('"')
+  let mut i = 0
+  while i < 3000 {
+    sb.write_string(st_run(i % 41))
+    want.write_string(st_run(i % 41))
+    if i % 5 == 0 {
+      sb.write_string("\\t\\u00e9")
+      want.write_string("\t\u{e9}")
+    } else if i % 5 == 1 {
+      sb.write_string("\u{4e2d}")
+      want.write_string("\u{4e2d}")
+    }
+    i = i + 1
+  }
+  sb.write_char('"')
+  debug_assert(st_str(sb.to_string()) == "ok " + want.to_string(), "long mixed string")
+}
+
+test "integer digits around the 19-digit no-overflow-check limit" {
+  let ok_u : Array[(String, UInt64)] = [
+    ("9999999999999999999", 9999999999999999999UL), ("10000000000000000000", 10000000000000000000UL),
+    ("18446744073709551609", 18446744073709551609UL), ("18446744073709551615", 18446744073709551615UL),
+    ("1844674407370955161", 1844674407370955161UL), ("0", 0UL),
+  ]
+  for c in ok_u {
+    let (text, want) = c
+    let got : Result[UInt64, DecodeError] = from_str(text)
+    debug_assert(got.unwrap_or(1UL) == want, text)
+  }
+  for text in [
+    "18446744073709551616", "18446744073709551620", "99999999999999999999", "184467440737095516150",
+    // 21 digits: the overflow stays set; 20 digits with bit 63 set compared unsigned.
+    "184467440737095516160", "99999999999999999990",
+  ] {
+    let got : Result[UInt64, DecodeError] = from_str(text)
+    match got {
+      Err(e) => debug_assert(e.kind is Range, text + ": " + e.to_string())
+      Ok(_) => debug_assert(false, text)
+    }
+  }
+  let i_min : Result[Int64, DecodeError] = from_str("-9223372036854775808")
+  debug_assert(i_min.unwrap_or(0L) == -9223372036854775807L - 1L, "Int64 min")
+  let i_big : Result[Int64, DecodeError] = from_str("9223372036854775808")
+  debug_assert(i_big.is_err(), "Int64 max + 1")
+  let i_19 : Result[Int64, DecodeError] = from_str("9999999999999999999")
+  match i_19 {
+    Err(e) => debug_assert(e.kind is Range, e.to_string())
+    Ok(_) => debug_assert(false, "19 nines fit no Int64")
+  }
+  match parse("[-9223372036854775808,9223372036854775807,9223372036854775808,18446744073709551616]") {
+    Ok(JArr(xs)) => {
+      debug_assert(xs.length() == 4, "four numbers")
+      debug_assert(json_equal(xs[0], JInt(-9223372036854775807L - 1L)) && json_equal(xs[1], JInt(9223372036854775807L)), "ints")
+      debug_assert(json_equal(xs[2], JFloat(9223372036854775808.0)) && json_equal(xs[3], JFloat(18446744073709551616.0)), "floats")
+    }
+    _ => debug_assert(false, "parse")
   }
 }

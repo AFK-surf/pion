@@ -264,14 +264,16 @@ fn rd_top(r : Reader, object : Bool) -> Result[Int, DecodeError] {
   Ok(top)
 }
 
-fn rd_hex4(r : Reader) -> Result[Int, DecodeError] {
-  if r.pos + 4 > r.src.length() {
-    return Err(rd_err(r, Syntax, "truncated \\u escape"))
+/// The value of the four hex digits at `i`; -1 when fewer than four bytes
+/// are left, `-2 - k` when byte `i + k` is not a hex digit.
+fn rd_hex4_at(src : String, i : Int, n : Int) -> Int {
+  if i + 4 > n {
+    return -1
   }
   let mut v = 0
-  let mut i = 0
-  while i < 4 {
-    let c = r.src.code_unit_at(r.pos + i)
+  let mut k = 0
+  while k < 4 {
+    let c = src.code_unit_at(i + k)
     let h = if c >= 48 && c <= 57 {
       c - 48
     } else if c >= 97 && c <= 102 {
@@ -279,29 +281,35 @@ fn rd_hex4(r : Reader) -> Result[Int, DecodeError] {
     } else if c >= 65 && c <= 70 {
       c - 55
     } else {
-      -1
-    }
-    if h < 0 {
-      r.pos = r.pos + i
-      return Err(rd_err(r, Syntax, "invalid hex digit in \\u escape"))
+      return -2 - k
     }
     v = v * 16 + h
-    i = i + 1
+    k = k + 1
   }
-  r.pos = r.pos + 4
-  Ok(v)
+  v
 }
 
 /// Validates the string starting at the opening quote and steps past it:
 /// the content span goes to `r.sstart..r.send`, the result says whether it
-/// holds escapes. O(length), no allocation.
+/// holds escapes. O(length), no allocation. Runs of printable ASCII are
+/// skipped by `simd_find_ascii_special2_str` (stops at `"`, `\`, a control
+/// character or a byte >= 0x80); only those bytes are looked at one by one.
+/// Every failure leaves the loop with its offset in `i` and its reason in
+/// `msg`: one error exit keeps the function small.
 fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
   let src = r.src
   let n = src.length()
   let start = r.pos + 1
   let mut i = start
   let mut escaped = false
-  while i < n {
+  let mut utf8 = false
+  let mut msg = "unterminated string"
+  while true {
+    i = simd_find_ascii_special2_str(src, i, n, 34, 92)
+    if i < 0 {
+      i = n
+      break
+    }
     let c = src.code_unit_at(i)
     if c == 34 {
       r.sstart = start
@@ -309,66 +317,78 @@ fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
       r.pos = i + 1
       return Ok(escaped)
     }
-    if c < 32 {
-      r.pos = i
-      return Err(rd_err(r, Syntax, "unescaped control character in string"))
-    }
     if c >= 0x80 {
-      let len = utf8_seq_len(src, i)
-      if len == 0 {
-        r.pos = i
-        return Err(rd_err(r, Utf8, "invalid UTF-8 in string"))
+      // Non-ASCII text comes in runs: step over the whole run here.
+      let mut d = c
+      while d >= 0x80 {
+        let len = utf8_seq_len(src, i)
+        if len == 0 {
+          break
+        }
+        i = i + len
+        d = if i < n { src.code_unit_at(i) } else { 0 }
       }
-      i = i + len
-      continue
+      if d < 0x80 {
+        continue
+      }
+      utf8 = true
+      msg = "invalid UTF-8 in string"
+      break
     }
-    if c != 92 {
-      i = i + 1
-      continue
+    if c < 32 {
+      msg = "unescaped control character in string"
+      break
     }
     escaped = true
     i = i + 1
     if i >= n {
-      r.pos = i
-      return Err(rd_err(r, Syntax, "unterminated string"))
+      break
     }
     let e = src.code_unit_at(i)
     i = i + 1
-    // `rd_hex4` / `rd_word` and the errors below work on `r.pos`.
-    r.pos = i
     if e == 117 {
-      let hi = rd_hex4(r)?
-      if hi >= 0xD800 && hi <= 0xDBFF {
-        if !rd_word(r, "\\u") {
-          return Err(rd_err(r, Utf8, "unpaired surrogate in \\u escape"))
+      let mut cp = rd_hex4_at(src, i, n)
+      if cp >= 0 {
+        i = i + 4
+      }
+      if cp >= 0xD800 && cp <= 0xDBFF {
+        if i + 2 > n || src.code_unit_at(i) != 92 || src.code_unit_at(i + 1) != 117 {
+          utf8 = true
+          msg = "unpaired surrogate in \\u escape"
+          break
         }
-        let lo = rd_hex4(r)?
-        if lo < 0xDC00 || lo > 0xDFFF {
-          return Err(rd_err(r, Utf8, "invalid low surrogate in \\u escape"))
+        i = i + 2
+        cp = rd_hex4_at(src, i, n)
+        if cp >= 0 {
+          i = i + 4
+          if cp < 0xDC00 || cp > 0xDFFF {
+            utf8 = true
+            msg = "invalid low surrogate in \\u escape"
+            break
+          }
         }
-      } else if hi >= 0xDC00 && hi <= 0xDFFF {
-        return Err(rd_err(r, Utf8, "unpaired surrogate in \\u escape"))
+      } else if cp >= 0xDC00 && cp <= 0xDFFF {
+        utf8 = true
+        msg = "unpaired surrogate in \\u escape"
+        break
+      }
+      if cp == -1 {
+        msg = "truncated \\u escape"
+        break
+      }
+      if cp < 0 {
+        i = i - 2 - cp
+        msg = "invalid hex digit in \\u escape"
+        break
       }
     } else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 {
-      r.pos = r.pos - 1
-      return Err(rd_err(r, Syntax, "invalid escape character"))
+      i = i - 1
+      msg = "invalid escape character"
+      break
     }
-    i = r.pos
   }
   r.pos = i
-  Err(rd_err(r, Syntax, "unterminated string"))
-}
-
-fn rd_hex_at(s : String, i : Int) -> Int {
-  let mut v = 0
-  let mut k = 0
-  while k < 4 {
-    let c = s.code_unit_at(i + k)
-    let h = if c <= 57 { c - 48 } else if c >= 97 { c - 87 } else { c - 55 }
-    v = v * 16 + h
-    k = k + 1
-  }
-  v
+  Err(rd_err(r, if utf8 { Utf8 } else { Syntax }, msg))
 }
 
 /// Decodes the escapes of the already validated content `src[start..end)`.
@@ -385,10 +405,10 @@ fn rd_unescape(src : String, start : Int, end : Int) -> String {
     let e = src.code_unit_at(i + 1)
     i = i + 2
     if e == 117 {
-      let mut cp = rd_hex_at(src, i)
+      let mut cp = rd_hex4_at(src, i, end)
       i = i + 4
       if cp >= 0xD800 && cp <= 0xDBFF {
-        let lo = rd_hex_at(src, i + 2)
+        let lo = rd_hex4_at(src, i + 2, end)
         i = i + 6
         cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
       }
@@ -540,6 +560,42 @@ pub fn tuple_elem[T : FromJson](r : Reader, i : Int, n : Int) -> Result[T, Decod
     return Err(rd_err(r, Type, "expected an array of " + n.to_string() + " elements, found " + i.to_string()))
   }
   at_index(T::read_json(r), i)
+}
+
+/// The type of a JSON value, as `Reader::peek` tells it from the first byte.
+pub enum ValueKind {
+  Null
+  Bool
+  Number
+  String
+  Array
+  Object
+}
+
+/// The kind of the next value, from its first byte after whitespace; nothing
+/// is consumed (the reader stays at that byte, so a second call returns the
+/// same) and the value itself is not validated. `Syntax` error at the end of
+/// the input or at a byte no JSON value starts with.
+pub fn Reader::peek(self : Reader) -> Result[ValueKind, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c == 34 {
+    Ok(ValueKind::String)
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    Ok(ValueKind::Number)
+  } else if c == 123 {
+    Ok(ValueKind::Object)
+  } else if c == 91 {
+    Ok(ValueKind::Array)
+  } else if c == 116 || c == 102 {
+    Ok(ValueKind::Bool)
+  } else if c == 110 {
+    Ok(ValueKind::Null)
+  } else if c < 0 {
+    Err(rd_err(self, Syntax, "unexpected end of input"))
+  } else {
+    Err(rd_err(self, Syntax, "unexpected " + rd_found(self)))
+  }
 }
 
 /// Whether the next value is a string (nothing consumed).
