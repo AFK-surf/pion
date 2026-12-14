@@ -54,6 +54,8 @@ jobs:
       code_changed: ${{ steps.decide.outputs.code_changed }}
       # vendor/qbe/** changed (or unknown): the x86_64 bootstrap also runs K1 on arm64_apple.
       qbe_changed: ${{ steps.decide.outputs.qbe_changed }}
+      win_sensitive: ${{ steps.decide.outputs.win_sensitive }}
+      arm64_sensitive: ${{ steps.decide.outputs.arm64_sensitive }}
       stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
       reuse_run_id: ${{ steps.decide.outputs.reuse_run_id }}
       reuse_art_darwin_arm64: ${{ steps.decide.outputs.reuse_art_darwin_arm64 }}
@@ -101,6 +103,8 @@ jobs:
             wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
+          PR_LABEL_ARM64: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:arm64') && 'true' || 'false' }}
         run: |
           no_reuse() {
             printf '%s=\n' reuse_run_id reuse_art_darwin_arm64 reuse_art_linux_x86_64 reuse_art_linux_arm64 \
@@ -122,7 +126,7 @@ jobs:
               no_reuse
               QBE_CHANGED=true
             fi
-            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=%s\n' "$QBE_CHANGED" | tee -a "$GITHUB_OUTPUT"
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=%s\nwin_sensitive=true\narm64_sensitive=true\n' "$QBE_CHANGED" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           no_reuse
@@ -143,13 +147,28 @@ jobs:
           git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
           BASE_CI="$RUNNER_TEMP/base-ci"
           mkdir -p "$BASE_CI"
+          DECIDE_OUT="$RUNNER_TEMP/decide.out"
+          : > "$DECIDE_OUT"
           if git show "$BASE_SHA:scripts/ci-changes.py" > "$BASE_CI/ci-changes.py" 2>/dev/null &&
              git show "$BASE_SHA:scripts/ci-ignored-paths.txt" > "$BASE_CI/ci-ignored-paths.txt" 2>/dev/null; then
-            python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
+            GITHUB_OUTPUT="$DECIDE_OUT" python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
           else
             echo "The base commit has no scripts/ci-changes.py + ci-ignored-paths.txt: every job runs, no stress loops"
-            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=true\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'code_changed=true\nstress_pkgs=\nqbe_changed=true\nwin_sensitive=true\narm64_sensitive=true\n' | tee -a "$DECIDE_OUT"
           fi
+          if [ "$PR_LABEL_WIN" = true ]; then
+            echo "label ci:windows -> win_sensitive=true"
+            grep -v '^win_sensitive=' "$DECIDE_OUT" > "$DECIDE_OUT.tmp" || true
+            mv "$DECIDE_OUT.tmp" "$DECIDE_OUT"
+            echo "win_sensitive=true" >> "$DECIDE_OUT"
+          fi
+          if [ "$PR_LABEL_ARM64" = true ]; then
+            echo "label ci:arm64 -> arm64_sensitive=true"
+            grep -v '^arm64_sensitive=' "$DECIDE_OUT" > "$DECIDE_OUT.tmp" || true
+            mv "$DECIDE_OUT.tmp" "$DECIDE_OUT"
+            echo "arm64_sensitive=true" >> "$DECIDE_OUT"
+          fi
+          cat "$DECIDE_OUT" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -162,13 +181,16 @@ jobs:
 
   # macOS ARM64 bootstrap + 3 E2E shards (macos-lanes.yml). With the merge queue
   # on (repository variable PION_MERGE_QUEUE=on): skipped on pull requests (the
-  # queue runs it; on demand: ci-macos.yml), bootstrap only on a main push
-  # that cannot reuse the queue run (the queue already ran E2E).
-  # Unset or `off`: exactly what ran before the merge queue (rollback switch).
+  # queue runs it; on demand: ci-macos.yml), and on a main push runs bootstrap
+  # only when reuse missed or its staged darwin-arm64 package is missing (the
+  # queue already ran E2E). Unset or `off`: pre-queue CI (rollback switch).
   macos:
     name: macOS ARM64
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')) ||
+       (needs.changes.outputs.reuse_run_id != '' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_darwin_arm64 == ''))
     uses: ./.github/workflows/macos-lanes.yml
     with:
       e2e: ${{ !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') }}
@@ -215,7 +237,10 @@ jobs:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      (needs.changes.outputs.reuse_run_id == '' ||
+       (vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_x86_64 == ''))
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -556,7 +581,11 @@ jobs:
     name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-24.04-arm
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_linux_arm64 == ''))
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -706,8 +735,13 @@ jobs:
     name: Linux ARM64 E2E
     runs-on: ubuntu-24.04-arm
     needs: [changes, linux-arm64-bootstrap]
-    # Merge queue on: a main push skips it (the queue ran it on this commit).
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == '' && !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on')
+    # Merge queue on: a main push skips it (the queue ran it on this commit),
+    # and non-arm64-sensitive pull requests defer it to the queue.
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      needs.changes.outputs.reuse_run_id == '' &&
+      !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') &&
+      !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.arm64_sensitive == 'false')
     timeout-minutes: 3
     env:
       PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
@@ -772,7 +806,11 @@ jobs:
     name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
     runs-on: windows-latest
     needs: [changes]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_x86_64 == ''))
     timeout-minutes: 3
     defaults:
       run:
@@ -908,7 +946,10 @@ jobs:
     name: Windows x86_64 E2E (core, std, p98, p120, tls, benchmarks)
     runs-on: windows-latest
     needs: [changes, windows-x86_64-bootstrap, linux-x86_64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
+    if: >-
+      needs.changes.outputs.code_changed == 'true' &&
+      needs.changes.outputs.reuse_run_id == '' &&
+      !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')
     timeout-minutes: 3
     defaults:
       run:
@@ -999,7 +1040,15 @@ jobs:
     name: Windows ARM64 (arm64_win native bootstrap Stage 3 == Stage 4, p124 PE/COFF + unwind + execution)
     runs-on: windows-11-arm
     needs: [changes, linux-x86_64-bootstrap, linux-arm64-bootstrap]
-    if: needs.changes.outputs.code_changed == 'true' && needs.changes.outputs.reuse_run_id == ''
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.linux-x86_64-bootstrap.result == 'success' || (needs.changes.outputs.reuse_run_id != '' && needs.linux-x86_64-bootstrap.result == 'skipped')) &&
+      (needs.linux-arm64-bootstrap.result == 'success' || needs.linux-arm64-bootstrap.result == 'skipped') &&
+      needs.changes.outputs.code_changed == 'true' &&
+      ((needs.changes.outputs.reuse_run_id == '' &&
+        !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on' && needs.changes.outputs.win_sensitive == 'false')) ||
+       (needs.changes.outputs.reuse_run_id != '' && vars.PION_TOOLCHAIN_PUBLISH != 'off' && needs.changes.outputs.reuse_art_windows_arm64 == ''))
     timeout-minutes: 3
     defaults:
       run:
@@ -1060,6 +1109,7 @@ jobs:
           sh scripts/test-windows.sh --bootstrap-only
 
       - name: Download the Zig-cross-compiled Windows executables
+        if: needs.changes.outputs.reuse_run_id == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: cross-win-*
@@ -1067,8 +1117,14 @@ jobs:
           path: cross-win
 
       - name: Cross-compiled arm64_win (and emulated amd64_win) executables run (output == native build)
+        if: needs.changes.outputs.reuse_run_id == ''
         timeout-minutes: 1
-        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+        run: |
+          if [ "${{ needs.linux-arm64-bootstrap.result }}" = "success" ]; then
+            sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+          else
+            sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-amd64_win.exe
+          fi
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
@@ -1223,6 +1279,7 @@ jobs:
           MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REF: ${{ github.ref }}
+          TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
           REUSE_RUN_ID: ${{ needs.changes.outputs.reuse_run_id }}

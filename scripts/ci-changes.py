@@ -11,12 +11,15 @@ means "everything runs, no stress loops".
 
   python3 scripts/ci-changes.py decide --base <sha> --list <patterns file> [--head <rev>]
       `git diff --name-only -z <base> <head>` (trees only); prints and appends
-      `code_changed=true|false` and `stress_pkgs=<names>` to $GITHUB_OUTPUT.
+      `code_changed=true|false`, `stress_pkgs=<names>`, `qbe_changed=true|false`,
+      `win_sensitive=true|false` and `arm64_sensitive=true|false` to $GITHUB_OUTPUT.
       No changed file counts as a code change (fail-safe). stress_pkgs names
       std-os / std-term / std-proc when files under std/os/, std/term/,
       std/proc/ changed (scripts/e2e-stress-env.sh). qbe_changed=true when a
       file under vendor/qbe/ changed, or none did (fail-safe): the Linux x86_64
       bootstrap then runs `qbe -K -t arm64_apple` over the whole compiler (K1).
+      win_sensitive / arm64_sensitive gate pull-request deferral of the Windows
+      and Linux ARM64 jobs to the merge queue when PION_MERGE_QUEUE=on.
   python3 scripts/ci-changes.py check-workflow <ci.yml>
       on.push.paths-ignore lists exactly the patterns of scripts/ci-ignored-paths.txt,
       in order; pull_request and merge_group carry no path filter.
@@ -27,6 +30,28 @@ import os, re, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "scripts", "ci-ignored-paths.txt")
 STRESS = (("std/os/", "std-os"), ("std/term/", "std-term"), ("std/proc/", "std-proc"))
+WIN_PREFIXES = (
+    "runtime/",
+    "vendor/qbe/",
+    ".github/workflows/",
+    "scripts/ci-",
+    "scripts/test-windows",
+    "scripts/build-runtime.sh",
+    "scripts/check-example-size.sh",
+    "benchmarks/example-size.tsv",
+)
+WIN_TOKEN_RE = re.compile(r"(?:^|[^a-z])(?:win(?:32|64|dows)?|coff|msvc|mingw)(?:[^a-z]|$)")
+ARM64_PREFIXES = (
+    "runtime/",
+    "vendor/qbe/",
+    ".github/workflows/",
+    "scripts/ci-",
+    "scripts/test-linux.sh",
+    "scripts/build-runtime.sh",
+    "scripts/check-example-size.sh",
+    "benchmarks/example-size.tsv",
+)
+ARM64_TOKENS = ("arm64", "aarch64")
 
 
 def patterns(path=LIST):
@@ -74,6 +99,30 @@ def qbe_changed(paths):
     return not paths or any(p.startswith("vendor/qbe/") for p in paths)
 
 
+def win_sensitive(paths):
+    if not paths:
+        return True
+    for p in paths:
+        if p.startswith(WIN_PREFIXES):
+            return True
+        low = p.lower()
+        if WIN_TOKEN_RE.search(low):
+            return True
+    return False
+
+
+def arm64_sensitive(paths):
+    if not paths:
+        return True
+    for p in paths:
+        if p.startswith(ARM64_PREFIXES):
+            return True
+        low = p.lower()
+        if any(t in low for t in ARM64_TOKENS):
+            return True
+    return False
+
+
 def stress_pkgs(paths):
     return sorted({name for p in paths for pre, name in STRESS if p.startswith(pre)})
 
@@ -93,7 +142,9 @@ def decide(base, head, lst):
     for p in paths:
         print("  %s %r" % ("ignored" if not code_changed([p], pats) else "code   ", p))
     lines = ["code_changed=%s" % ("true" if cc else "false"), "stress_pkgs=%s" % " ".join(stress_pkgs(paths)),
-             "qbe_changed=%s" % ("true" if qbe_changed(paths) else "false")]
+             "qbe_changed=%s" % ("true" if qbe_changed(paths) else "false"),
+             "win_sensitive=%s" % ("true" if win_sensitive(paths) else "false"),
+             "arm64_sensitive=%s" % ("true" if arm64_sensitive(paths) else "false")]
     print("\n".join(lines))
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
@@ -241,6 +292,52 @@ def self_test():
         if qbe_changed(paths) != want:
             bad += 1
             print("FAIL: ci-changes self-test: qbe_changed(%r) = %s, want %s" % (paths, not want, want))
+    win_cases = (
+        ([], True),
+        (["runtime/pion_rt.c"], True),
+        (["vendor/qbe/amd64/emit.c"], True),
+        ([".github/workflows/ci.yml"], True),
+        (["scripts/ci-required.py"], True),
+        (["scripts/test-windows.sh"], True),
+        (["scripts/build-runtime.sh"], True),
+        (["scripts/check-example-size.sh"], True),
+        (["benchmarks/example-size.tsv"], True),
+        (["std/fs/csrc/fs_win.c"], True),
+        (["tests/e2e/p120_win64_xmm_callee_saved/driver.c"], True),
+        (["tests/e2e/p124_arm64_win/driver.c"], True),
+        (["compiler/src/core/COFF_emit.pion"], True),
+        (["docs/msvc-notes.md"], True),
+        (["scripts/mingw-check.sh"], True),
+        (["std/os/csrc/os_darwin.c"], False),
+        (["compiler/src/core/unwind.pion"], False),
+        (["examples/window.pion"], False),
+        (["tests/scope_test.pion", "std/fs/e2e/pipe_server.py"], False),
+        (["compiler/src/core/types.pion", "std/json/json.pion"], False),
+        (["scripts/test-linux.sh", "tests/e2e/p105_arm64_spill_pairs/driver.c"], False),
+    )
+    for paths, want in win_cases:
+        if win_sensitive(paths) != want:
+            bad += 1
+            print("FAIL: ci-changes self-test: win_sensitive(%r) = %s, want %s" % (paths, not want, want))
+    arm64_cases = (
+        ([], True),
+        (["runtime/pion_rt.c"], True),
+        (["vendor/qbe/arm64/isel.c"], True),
+        ([".github/workflows/ci.yml"], True),
+        (["scripts/ci-changes.py"], True),
+        (["scripts/test-linux.sh"], True),
+        (["scripts/build-runtime.sh"], True),
+        (["scripts/check-example-size.sh"], True),
+        (["benchmarks/example-size.tsv"], True),
+        (["tests/e2e/p105_arm64_spill_pairs/driver.c"], True),
+        (["compiler/src/core/AARCH64_reloc.pion"], True),
+        (["compiler/src/core/types.pion", "std/fs/csrc/fs_win.c"], False),
+        (["scripts/test-windows.sh", "tests/e2e/p120_win64_xmm_callee_saved/driver.c"], False),
+    )
+    for paths, want in arm64_cases:
+        if arm64_sensitive(paths) != want:
+            bad += 1
+            print("FAIL: ci-changes self-test: arm64_sensitive(%r) = %s, want %s" % (paths, not want, want))
     # The verdict runs before any other candidate-tree script of `ci-required`.
     job = ("jobs:\n  ci-required:\n    steps:\n      - name: Record job start\n        run: true\n"
            "      - name: %s\n        run: python3 scripts/%s\n      - name: %s\n        run: python3 scripts/%s\n"
@@ -314,7 +411,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + 3 + 4 + 3 + 2))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 4 + 3 + 2))
 
 
 def main(argv):

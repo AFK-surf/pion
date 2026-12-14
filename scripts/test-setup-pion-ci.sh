@@ -1222,7 +1222,7 @@ t0 = time.time()
 def report():
     print("MISS %.3f" % (time.time() - t0), flush=True)
     reported.set()
-w = m.Watchdog(report, 0, grace_s=3)
+w = m.Watchdog(report, 0, grace_s=8)
 w.arm(0.15)
 try:
     w.guard.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -1359,7 +1359,7 @@ def reuse_tests(tmp, mock):
         return handler.js(404, {})
 
     mock.actions = actions
-    def discover(label, hit=False, off=False, **extra):
+    def discover(label, hit=False, off=False, missing=(), **extra):
         output = os.path.join(tmp, "result-" + label)
         env = publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF=ref, GITHUB_SHA=rev, GITHUB_RUN_ID=PUBLISH_RUN_ID,
                             GITHUB_OUTPUT=output, PION_MERGE_QUEUE="on", PION_TOOLCHAIN_PUBLISH=" OFF " if off else "",
@@ -1370,7 +1370,7 @@ def reuse_tests(tmp, mock):
                            capture_output=True, text=True, env=env, timeout=30)
         got = read_kv(output)
         want = {"reuse_run_id": "700" if hit else ""}
-        want.update({"reuse_art_" + p.replace("-", "_"): a if hit and not off else "" for p, a in ids.items()})
+        want.update({"reuse_art_" + p.replace("-", "_"): a if hit and not off and p not in missing else "" for p, a in ids.items()})
         calls = mock.requests[start:]
         check("tc.discover." + label, r.returncode == 0 and got == want and len(read_lines(output)) == 6 and
               all(m == "GET" and auth and (not off or "/artifacts" not in path) for m, path, auth in calls),
@@ -1392,22 +1392,27 @@ def reuse_tests(tmp, mock):
     for plat, aid in ids.items():
         item = mock.artifacts[aid]
         item["name"] = "wrong"
-        discover("missing_" + plat)
+        discover("missing_" + plat, hit=True, missing=(plat,))
         item["name"] = "toolchain-" + plat
+    # Zero staged artifacts still reuses the queue run's E2E/parity when caches are warm.
+    saved_listing = list(listing)
+    listing[:] = [{"name": "unrelated"}]
+    discover("missing_all", hit=True, missing=tuple(ids))
+    listing[:] = saved_listing
     item["expired"] = True
-    discover("expired")
+    discover("expired", hit=True, missing=(plat,))
     discover("disabled", hit=True, off=True)
     item["expired"] = False
     digest = item.pop("digest")
-    discover("missing_digest")
+    discover("missing_digest", hit=True, missing=(plat,))
     for i, invalid in enumerate((123, "sha256:" + "a"*63, "sha256:" + "A"*64)):
         item["digest"] = invalid
-        discover("invalid_digest_" + str(i))
+        discover("invalid_digest_" + str(i), hit=True, missing=(plat,))
     item["digest"] = digest
     for label, expiry, ok in (("soon", iso(time.time() + 299), False), ("bad_expiry", "invalid", False),
                               ("fresh", iso(time.time() + 3600), True)):
         item["expires_at"] = expiry
-        discover(label, hit=ok)
+        discover(label, hit=True, missing=() if ok else (plat,))
     del item["expires_at"]
     # A complete set on the first pages must not override the hard listing limit.
     initial = len(listing)
@@ -1421,7 +1426,7 @@ def reuse_tests(tmp, mock):
     for field, wrong in (("id", 701), ("head_sha", "e"*40)):
         old = item["workflow_run"][field]
         item["workflow_run"][field] = wrong
-        discover("artifact_" + field)
+        discover("artifact_" + field, hit=True, missing=(plat,))
         item["workflow_run"][field] = old
     for i, key in enumerate(prefixes):
         saved, caches[key] = caches[key], []
@@ -1476,9 +1481,25 @@ def reuse_tests(tmp, mock):
     queue["head_branch"] = branch
     outputs = discover("publish", hit=True)
     arts = {p: outputs.get("reuse_art_" + p.replace("-", "_"), "") for p in TARGETS}
-    r, children = run_publish(tmp, pub, mock, rev, artifacts=arts, extra_env={"PION_TOOLCHAIN_SOURCE_RUN_ID": outputs.get("reuse_run_id", "")})
-    check("tc.queue.publish_all", r.returncode == 0 and children == [] and len(files) == 10
-          and all(mock.blob(n) == b for n, b in files.items()), (r.stdout, r.stderr, children))
+    # Mixed-source publish: 4 platforms from verified merge_group run 700, 1 re-staged in this main push run.
+    rerun_plat = "windows-arm64"
+    rerun_name = f"pion-{rev}-{rerun_plat}.zip"
+    rerun_pkg = commit_pkg(rev, rerun_plat, tag="rerun")
+    rerun_blob = zip_of([(rerun_name, rerun_pkg), (rerun_name + ".sha256", sha_line(rerun_pkg, rerun_name))])
+    rerun_art = mock.add_artifact("toolchain-" + rerun_plat, rerun_blob, run_id=PUBLISH_RUN_ID, head_sha=rev)
+    rogue_art = mock.add_artifact("toolchain-" + rerun_plat, rerun_blob, run_id="701", head_sha=rev)
+    rogue_arts = dict(arts, **{rerun_plat: rogue_art})
+    r_rogue, children_rogue = run_publish(tmp, pub, mock, rev, artifacts=rogue_arts, extra_env={"PION_TOOLCHAIN_SOURCE_RUN_ID": "700"})
+    check("tc.queue.refuse_third_run", r_rogue.returncode == 1 and children_rogue == []
+          and mock.blob(rerun_name) is None and mock.blob(f"pion-{rev}-linux-x86_64.tar.gz") == files[f"pion-{rev}-linux-x86_64.tar.gz"],
+          (r_rogue.stdout, r_rogue.stderr, children_rogue))
+    mixed_arts = dict(arts, **{rerun_plat: rerun_art})
+    r, children = run_publish(tmp, pub, mock, rev, artifacts=mixed_arts, extra_env={"PION_TOOLCHAIN_SOURCE_RUN_ID": outputs.get("reuse_run_id", "")})
+    want_files = dict(files)
+    want_files[rerun_name] = rerun_pkg
+    want_files[rerun_name + ".sha256"] = sha_line(rerun_pkg, rerun_name)
+    check("tc.queue.publish_mixed", r.returncode == 0 and children == [] and len(want_files) == 10
+          and all(mock.blob(n) == b for n, b in want_files.items()), (r.stdout, r.stderr, children))
 
 
 def toolchain_tests(tmp):
