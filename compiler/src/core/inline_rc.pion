@@ -1263,6 +1263,91 @@ fn irc_at_pion_rc(s : String, i : Int, end : Int) -> Bool {
 }
 
 ///|
+/// The start of the line holding the `}` that closes a function body starting
+/// at `start`, or `-1`. Takes the first `}` at or after `start` (one `memchr`
+/// over the rest of `s`) and requires every byte before its line to be free of
+/// `"`, `{` and `#` (three `memchr`s) and the line itself to be a lone `}`
+/// (`irc_is_close_brace_range`). Outside a string at brace depth 1, such lines
+/// are exactly the lines the line-by-line body lexers see as plain: the lexer
+/// state does not change until this line closes the function, so these
+/// lexers may jump straight to it. `-1` means they take the line-by-line path.
+fn irc_plain_body_close(s : String, start : Int, n : Int) -> Int {
+  if start >= n {
+    return -1
+  }
+  let k = s.view(start, n).index_of_byte(b'}')
+  if k < 0 {
+    return -1
+  }
+  let mut ls = start + k
+  while ls > start && s.code_unit_at(ls - 1) != 10 {
+    ls = ls - 1
+  }
+  if ls > start {
+    let v = s.view(start, ls)
+    if v.index_of_byte(b'"') >= 0 || v.index_of_byte(b'{') >= 0 || v.index_of_byte(b'#') >= 0 {
+      return -1
+    }
+  }
+  if !irc_is_close_brace_range(s, ls, irc_line_end(s, ls, n)) {
+    return -1
+  }
+  ls
+}
+
+///|
+/// The index of the first newline at or after `i` in `s[..n)`, or `n`.
+fn irc_line_end(s : String, i : Int, n : Int) -> Int {
+  let mut le = i
+  while le < n && s.code_unit_at(le) != 10 {
+    le = le + 1
+  }
+  le
+}
+
+///|
+/// Whether `s[start..end)` holds a `$pion_rc_` marker (`irc_at_pion_rc`
+/// against `s.length()`, as the line-by-line body lexers check it), jumping
+/// from `$` to `$` with `memchr`.
+fn irc_range_has_pion_rc(s : String, start : Int, end : Int) -> Bool {
+  let n = s.length()
+  let mut i = start
+  while i < end {
+    let k = s.view(i, end).index_of_byte(b'$')
+    if k < 0 {
+      return false
+    }
+    i = i + k
+    if irc_at_pion_rc(s, i, n) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Appends to `ends` the index of every newline in `s[start..end)`, one
+/// `memchr` per line.
+fn irc_push_line_ends(s : String, start : Int, end : Int, ends : Array[Int]) -> Unit {
+  let mut i = start
+  while i < end {
+    let k = s.view(i, end).index_of_byte(b'\n')
+    if k < 0 {
+      return
+    }
+    ends.push(i + k)
+    i = i + k + 1
+  }
+}
+
+///|
+/// Whether `s[start..end)` holds byte `b`.
+fn irc_range_has_byte(s : String, start : Int, end : Int, b : Byte) -> Bool {
+  start < end && s.view(start, end).index_of_byte(b) >= 0
+}
+
+///|
 fn irc_strip_comment_range(s : String, lo : Int, hi : Int) -> String {
   let mut in_quote = false
   let mut escaped = false
@@ -7618,6 +7703,19 @@ fn irc_process_ssa_metrics(
         let mut body_has_rc = false
         body_ends.clear()
         let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
+        let fast_ls = if in_quote || brace_depth != 1 { -1 } else { irc_plain_body_close(ssa, body_start, n) }
+        if fast_ls >= 0 {
+          // Every line before `fast_ls` is plain: no lexer change, so only
+          // the RC marker and the line ends are left to find (below).
+          let fast_le = irc_line_end(ssa, fast_ls, n)
+          brace_depth = 0
+          body_end = fast_ls
+          close_end = fast_le
+          fn_end = if fast_le < n { fast_le + 1 } else { n }
+          body_has_hash = irc_range_has_byte(ssa, fast_ls, fast_le, b'#')
+          body_has_rc = irc_range_has_pion_rc(ssa, body_start, body_end)
+          cur = n
+        }
         while cur < n {
           let ls = cur
           let mut le = cur
@@ -7699,6 +7797,9 @@ fn irc_process_ssa_metrics(
         if !body_has_rc {
           pos = fn_end
           continue
+        }
+        if fast_ls >= 0 {
+          irc_push_line_ends(ssa, body_start, body_end, body_ends)
         }
         let fn_hdr = irc_slice(ssa, line_start, line_end)
         let body_lines = body_ends.length()
@@ -7936,6 +8037,17 @@ fn irc_release_pass1(
       let mut body_has_rc = false
       body_ends.clear()
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
+      let fast_ls = if in_quote || brace_depth != 1 { -1 } else { irc_plain_body_close(ssa, body_start, n) }
+      if fast_ls >= 0 {
+        // Every line before `fast_ls` is plain: no lexer change, so the RC
+        // marker and the line ends are found only once they are needed.
+        let fast_le = irc_line_end(ssa, fast_ls, n)
+        brace_depth = 0
+        body_end = fast_ls
+        fn_end = if fast_le < n { fast_le + 1 } else { n }
+        body_has_hash = irc_range_has_byte(ssa, fast_ls, fast_le, b'#')
+        cur = n
+      }
       while cur < n {
         let ls = cur
         let mut le = cur
@@ -8020,14 +8132,17 @@ fn irc_release_pass1(
         pos = fn_end
         continue
       }
-      let body_lines = body_ends.length()
-      let has_rc = body_has_rc
+      let has_rc = if fast_ls >= 0 { irc_range_has_pion_rc(ssa, body_start, body_end) } else { body_has_rc }
       if !has_rc &&
         (!irc_range_has_call(ssa, body_start, body_end) ||
           (!track_metrics && !irc_range_has_jump(ssa, body_start, body_end))) {
         pos = fn_end
         continue
       }
+      if fast_ls >= 0 {
+        irc_push_line_ends(ssa, body_start, body_end, body_ends)
+      }
+      let body_lines = body_ends.length()
       let fn_hdr = irc_slice(ssa, line_start, line_end)
       let fn_name = irc_extract_fn_name(fn_hdr)
       if !has_rc {
