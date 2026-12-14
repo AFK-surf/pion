@@ -30,7 +30,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Before each phase commits, `inline_rc_tv.pion` checks its proposed deletions using the optimizer's CFG, unique-definition and safe-address facts.
      On rejection, the compiler keeps every line of the current phase and preserves all changes accepted in earlier phases.
    - **Typed mid-end PIR codegen (`pir_opt.pion` + `pir_closure.pion` + `pir_sroa.pion` + `pir_generics.pion` + `pir_tco.pion` + `pir_runtime_ops.pion` + `pir_qbe.pion`, P2–P5)**: sole QBE codegen backend (legacy AST codegen in `qbe.pion` deleted and `PION_PIR=0` retired in P5-4B;
-     `qbe.pion` retains only shared runtime/ABI/layout/driver helpers under `MAX_QBE_LOC = 25000`). All functions, methods, `impl` methods, `extern "C"` bodies, monomorphized specializations,
+     `qbe.pion` retains only shared runtime/ABI/layout/driver helpers under `MAX_QBE_LOC = 25000`, a budget on the sum of `qbe.pion` and all its `qbe_p<N>.pion` parts). All functions, methods, `impl` methods, `extern "C"` bodies, monomorphized specializations,
      erased-polymorphic generic bodies, top-level constants, and `test`/`bench` blocks lower through the shared `llbc.pion` IR, run pure PIR-to-PIR optimization,
      HOF & local non-escaping closure beta-reduction, IR-level TCO/TRMA (`pir_tco.pion`), and loop/BCE analysis passes in `pir_opt.pion` + `pir_closure.pion` + `pir_tco.pion`,
      and emit QBE SSA directly in `pir_qbe.pion` + `pir_closure.pion` + `pir_sroa.pion` + `pir_generics.pion` + `pir_decls.pion` (on both native and `wasm32` targets). `PION_PIR_STATS=1` prints `[pir] hits=<N> fallbacks=0` to stderr after codegen commands (`build`,
@@ -307,6 +307,7 @@ compiler/
       lean.pion            # functional lowering + Lean 4 emitter of `pionc extract-lean` (§3.5)
       mutarg.pion          # codegen lowering of `mut self` receivers to in-out places
       qbe.pion             # QBE IL emitter (arm64_apple & amd64_sysv)
+      *_p<N>.pion          # `sig`/`types`/`wasm`/`qbe.pion` continued: split at `///|` blocks so the parallel build compiles each as its own unit
       cas.pion             # Global CAS hashing & LRU cache manager
       diag.pion            # JSON diagnostics
       query.pion           # Symbol/signature/call-graph/workspace query engine
