@@ -1729,3 +1729,187 @@ fn pir_aval_needs_mut_pin(pe : PirEmit, ae : LExpr, args : Array[LArg], mut_outs
     _ => true
   }
 }
+
+///|
+/// Emits argument `ae` of a direct call to `key` in pinned borrowed mode, first
+/// arming the call's release effects (`QbeGen.pin_call_eff`) so a `mut` RC field
+/// read is retained only when the callee may release it (`bo_pin_field_hit`).
+/// `mut` arguments, trait dictionaries and unknown summaries keep every pin: a
+/// `mut` callee may replace the very root the field hangs off.
+fn bo_emit_call_arg(
+  pe : PirEmit,
+  args : Array[LArg],
+  i : Int,
+  temps : Array[(String, Ty)],
+  key : String,
+  dicts : Array[LDict],
+  has_mut_arg : Bool,
+) -> QbeVal {
+  let ae = match args[i] {
+    AVal(x) | AMut(x) => x
+  }
+  if !has_mut_arg && dicts.length() == 0 && borrow_oi_enabled() && bo_reads_mut_rc_field(pe.g, ae) {
+    pe.g.pin_call_eff = bo_direct_call_eff(pe, key, args, i)
+  }
+  pir_emit_expr_borrowed_pin(pe, ae, temps, true)
+}
+
+///|
+/// Release effects of a direct call to `key` plus those of evaluating its
+/// arguments `args[i..]` (argument `i` and every later one runs before the call
+/// while the read of argument `i` is live: custom `==`, non-whitelisted
+/// builtins), or `None` when any is unknown (`!T`): same-package summaries via
+/// `borrow_oi_rel`, cross-package via trusted `@pir-v1` facts
+/// (`borrow_oi_xpkg_eff`), fail-closed otherwise.
+fn bo_direct_call_eff(pe : PirEmit, key : String, args : Array[LArg], i : Int) -> Option[Array[String]] {
+  let g = pe.g
+  if starts_with_str(key, "ext:") {
+    return None
+  }
+  let out = match pir_lookup_citem_fn(g, pe.lg, key) {
+    Some((cpkg, item, ctc, cfi)) =>
+      if cpkg != g.tc.pkg_name {
+        if cfi.decl.type_bounds.length() != 0 { return None }
+        borrow_oi_xpkg_eff(ctc, item).copy()
+      } else {
+        borrow_oi_rel(g, pe.lg, key).copy()
+      }
+    None => return None
+  }
+  let mut j = i
+  while j < args.length() {
+    match args[j] {
+      AVal(x) | AMut(x) => borrow_oi_expr_eff(g, x, out)
+    }
+    j = j + 1
+  }
+  if borrow_oi_is_top(out) { None } else { Some(out) }
+}
+
+///|
+/// Whether `e` reads a `mut` RC struct field (the only reads a call pins).
+fn bo_reads_mut_rc_field(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LField(x, f, TStruct(sn, _), fty) => {
+      let is_mut = match pir_lookup_struct_layout(g, sn) {
+        Some(si) => {
+          let i = l_field_index(si, f)
+          i >= 0 && si.field_muts[i]
+        }
+        None => false
+      }
+      (is_mut && pir_needs_rc(g, fty)) || bo_reads_mut_rc_field(g, x)
+    }
+    LField(x, _, _, _) | LTupleGet(x, _, _) | LUn(_, x, _) => bo_reads_mut_rc_field(g, x)
+    LBin(_, l, r, _) => bo_reads_mut_rc_field(g, l) || bo_reads_mut_rc_field(g, r)
+    LIte(c, a, b, _) => bo_reads_mut_rc_field(g, c) || bo_reads_mut_rc_field(g, a) || bo_reads_mut_rc_field(g, b)
+    LPure(_, es, _) | LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      for x in es {
+        if bo_reads_mut_rc_field(g, x) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a pinned read of `mut` RC field `f` of `sty` must be retained under the
+/// armed call effects `g.pin_eff`: unknown effects, a write to that field (`F:`),
+/// or any array/map slot release (`A:`/`M:`) on a path that may own the object.
+/// Growth (`G:`) only moves slots, and writes to other fields leave it alive.
+fn bo_pin_field_hit(g : QbeGen, sty : Ty, f : String) -> Bool {
+  match g.pin_eff {
+    None => true
+    Some(effs) => {
+      let tn = borrow_oi_tn(g, sty)
+      if tn == "*" {
+        return true
+      }
+      let k = "F:" + tn + "." + f
+      for e in effs {
+        if starts_with_str(e, "A:") || starts_with_str(e, "M:") || borrow_oi_hits(e, k) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Anchor for the pattern bindings of `match scrut` (and `if scrut is ..`):
+/// `pir_borrowable_let_anchor`, else a plain owned `let mut` local `r` (no
+/// closure cell, `mut` parameter, flat/ephemeral borrow or own anchor) that no
+/// arm can reassign or hand out as `mut`, and that is not the match's own `dest`.
+/// `r` keeps its `+1` for every arm, and the pin on the returned anchor stops
+/// moves out of it, so bindings borrow its payload with no retain.
+fn bo_match_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], dest : String) -> Option[String] {
+  match pir_borrowable_let_anchor(pe, scrut) {
+    Some(a) => return Some(a)
+    None => ()
+  }
+  let r = match scrut {
+    LVar(v, _) => v
+    _ => return None
+  }
+  if r == dest || !pe.mut_vars.contains(r) || pe.mut_param_set.contains(r) || pe.g.boxed_mut_vars.contains(r) ||
+    pe.borrowed_mut_vars.contains(r) || pe.flat_elem_ptrs.contains(r) || pe.ephemeral_borrows.contains(r) ||
+    pe.borrow_anchors.contains(r) || !(pe.slots.contains(r) || pe.ssa_vals.contains(r)) {
+    return None
+  }
+  let budget = [BORROW_OI_MAX_REGION_STMTS]
+  for a in arms {
+    if bo_block_writes_root(a.body, r, budget) {
+      return None
+    }
+  }
+  Some(r)
+}
+
+///|
+/// Whether `blk` may rebind root `r`: assignment, field write, call destination
+/// or `mut` output, `mut` argument mentioning it, a `take*` builtin over it, or an
+/// `if`/`match` destination; fail-closed once `budget` statements are spent.
+fn bo_block_writes_root(blk : LBlock, r : String, budget : Array[Int]) -> Bool {
+  for s in blk.stmts {
+    budget[0] = budget[0] - 1
+    if budget[0] < 0 {
+      return true
+    }
+    let hit = match s {
+      LSLet(n, _, _) | LSAssign(n, _) | LSSetField(n, _, _, _, _) => n == r
+      LSLetTuple(ns, _, _) => str_arr_contains(ns, r)
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        let is_take = match callee {
+          CBuiltin(b) => starts_with_str(borrow_oi_after_dot(b), "take")
+          _ => false
+        }
+        let mut w = dest == r || str_arr_contains(mut_outs, r)
+        for a in args {
+          match a {
+            AMut(x) => w = w || l_expr_mentions(x, r)
+            AVal(x) => w = w || (is_take && l_expr_mentions(x, r))
+          }
+        }
+        w
+      }
+      LSIf(_, tb, eb, dest, _) => dest == r || bo_block_writes_root(tb, r, budget) || bo_block_writes_root(eb, r, budget)
+      LSMatch(_, _, arms, dest, _) => {
+        let mut w = dest == r
+        for a in arms {
+          w = w || bo_block_writes_root(a.body, r, budget)
+        }
+        w
+      }
+      LSLoop(body) => bo_block_writes_root(body, r, budget)
+      LSReturn(_) | LSAssert(_, _, _) | LSBreak | LSContinue | LSPanic(_, _) => false
+    }
+    if hit {
+      return true
+    }
+  }
+  false
+}

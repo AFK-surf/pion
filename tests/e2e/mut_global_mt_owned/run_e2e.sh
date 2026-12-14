@@ -111,11 +111,11 @@ RC_LINE="$(python3 -c '
 import json, sys
 rc = json.load(open(sys.argv[1]))["rc"]
 print("%d %d %d" % (rc["atomic_inc"], rc["atomic_dec"], rc["destroy"]))' "$TMP_DIR/rc.json")"
-[ "$RC_LINE" = "16 32 59960" ] || {
-  echo "FAIL: --profile=rc atomic_inc/atomic_dec/destroy '$RC_LINE' (expected '16 32 59960')" >&2
+[ "$RC_LINE" = "16 32 59959" ] || {
+  echo "FAIL: --profile=rc atomic_inc/atomic_dec/destroy '$RC_LINE' (expected '16 32 59959')" >&2
   exit 1
 }
-echo "  --profile=rc: atomic_inc=16 atomic_dec=32 destroy=59960"
+echo "  --profile=rc: atomic_inc=16 atomic_dec=32 destroy=59959"
 
 # Sanitizer runtimes: reuse the gate's prebuilt archives (built by the same
 # compiler), else build them here; only an unsupported sanitizer may skip.
