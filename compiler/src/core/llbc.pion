@@ -1258,11 +1258,19 @@ fn l_is_pure_ctor_callee(tc : TypeChecker, call_sp : Span) -> Bool {
 }
 
 ///|
+/// Zero-arg builtins that only read their receiver: container size queries and
+/// scalar conversions (`to_string` / `to_bytes` allocate and are not listed).
+fn l_is_pure_builtin_query(m : String) -> Bool {
+  m == "length" || m == "is_empty" || m == "to_int" || m == "to_byte" || m == "to_int8" || m == "to_uint" ||
+    m == "to_int64" || m == "to_uint64" || m == "to_float" || m == "to_double" || m == "to_bits"
+}
+
+///|
 /// Whether `EMethodCall` at `call_sp` was resolved by the typechecker to a
-/// pure builtin zero-arg query (`__builtin__::length` / `__builtin__::is_empty`),
+/// pure builtin zero-arg query (`l_is_pure_builtin_query`),
 /// never a user struct/enum/trait method that may mutate heap fields.
 fn l_is_pure_builtin_method(tc : TypeChecker, call_sp : Span, m : String, args : Array[Expr]) -> Bool {
-  if args.length() != 0 || (m != "length" && m != "is_empty") {
+  if args.length() != 0 || !l_is_pure_builtin_query(m) {
     return false
   }
   match rm_get(tc.resolved_method_calls, call_sp, RM_TAG_BARE) {
@@ -2571,7 +2579,7 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
       bt => l_container_ns(bt) + ".set"
     }
     let get_fn = match ip.base_ty {
-      TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
+      TMap(_, _) => "Pion.Map.index_get"
       bt => l_container_ns(bt) + ".get"
     }
     if last_idx + 1 == pl.projs.length() {
@@ -2688,7 +2696,9 @@ fn lb_emit_call(
   let outs : Array[String] = []
   let mut i = 0
   while i < places.length() {
-    outs.push(lb_temp(b, l_place_ty(places[i])))
+    // PIR: a whole-variable `mut x` place receives the final value directly
+    // (no out temp + `x := tmp` copy, which costs an RC inc/dec pair per call).
+    outs.push(if lb_out_is_root(b, places, i) { places[i].root } else { lb_temp(b, l_place_ty(places[i])) })
     i = i + 1
   }
   let has_val = l_wants_value(ret_ty)
@@ -2696,7 +2706,9 @@ fn lb_emit_call(
   lb_emit(b, LSCall(dest, ret_ty, callee, args, outs, false, EMPTY_SPAN))
   i = 0
   while i < places.length() {
-    lb_place_write(b, places[i], LVar(outs[i], l_place_ty(places[i])))
+    if outs[i] != places[i].root {
+      lb_place_write(b, places[i], LVar(outs[i], l_place_ty(places[i])))
+    }
     i = i + 1
   }
   if has_val {
@@ -2704,6 +2716,23 @@ fn lb_emit_call(
   } else {
     l_unit()
   }
+}
+
+///|
+/// Whether `places[i]` is a whole variable named by no other `mut` place of
+/// the same call, so (PIR only) the call writes it back directly.
+fn lb_out_is_root(b : LB, places : Array[LPlace], i : Int) -> Bool {
+  if !b.g.pir_mode || places[i].projs.length() != 0 {
+    return false
+  }
+  let mut j = 0
+  while j < places.length() {
+    if j != i && places[j].root == places[i].root {
+      return false
+    }
+    j = j + 1
+  }
+  true
 }
 
 ///|

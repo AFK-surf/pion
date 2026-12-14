@@ -4879,6 +4879,7 @@ fn pir_emit_mut_param_writebacks(pe : PirEmit) -> Unit {
   while i < pe.mut_param_names.length() {
     let mname = pe.mut_param_names[i]
     let mty = pe.mut_param_tys[i]
+    if pir_mut_param_is_direct(pe, i) { i = i + 1; continue }
     let cur_reg = if g.boxed_mut_vars.contains(mname) {
       let cv = pir_load_boxed_cell(pe, mname, mty)
       if pir_needs_rc(g, mty) {
@@ -5463,7 +5464,7 @@ fn pir_try_emit_sret_tuple_let_fused(
   while i < args.length() {
     match args[i] {
       AVal(ae) => {
-        let av = if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
+        let av = if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) && pir_aval_needs_mut_pin(pe, ae, args, mut_outs) {
           let ov = pir_emit_expr_owned(pe, ae)
           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
           ov
@@ -5474,10 +5475,11 @@ fn pir_try_emit_sret_tuple_let_fused(
         arg_regs.push(pir_coerce_borrowed(pe, av, spec.param_tys[i], call_temps))
       }
       AMut(ae) => {
-        let av = pir_emit_expr_owned(pe, ae)
-        let reg = qbe_coerce_val(g, av, spec.param_tys[i])
-        let slot = qbe_alloc_slot(g)
-        qbe_store_heap_slot(g, reg, slot, spec.param_tys[i])
+        let ds = pir_mut_arg_direct_slot(pe, ae, spec.param_tys[i], spec.param_abi_tys[i], args, mut_outs, mut_slots.length())
+        let slot = if ds.length() > 0 { ds } else { qbe_alloc_slot(g) }
+        if ds.length() == 0 {
+          qbe_store_heap_slot(g, qbe_coerce_val(g, pir_emit_expr_owned(pe, ae), spec.param_tys[i]), slot, spec.param_tys[i])
+        }
         arg_abis.push("l")
         arg_regs.push(slot)
         mut_slots.push(slot)
@@ -5516,6 +5518,8 @@ fn pir_writeback_call_mut_outs_abi(
     let mname = mut_outs[mi]
     let mty = mut_slot_tys[mi]
     let abi_ty = mut_slot_abi_tys[mi]
+    pir_invalidate_bce_lin(pe, mname)
+    if pe.slots.get(mname) == Some(mut_slots[mi]) { mi = mi + 1; continue } // passed in place
     let raw = qbe_load_heap_slot(g, mut_slots[mi], abi_ty)
     let loaded = qbe_coerce_val(g, qval(raw, abi_ty), mty)
     if g.boxed_mut_vars.contains(mname) {
@@ -6640,17 +6644,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
         }
       }
       pir_clear_oob_cache(pe)
-      if pe.bce_lin_env.length() > 0 {
-        let keys = pe.bce_lin_env.keys()
-        let mut ki = 0
-        while ki < keys.length() {
-          match pe.bce_lin_env.get(keys[ki]) {
-            Some((lin_iv, _, _)) if lin_iv == name => pe.bce_lin_env.remove(keys[ki])
-            _ => ()
-          }
-          ki = ki + 1
-        }
-      }
+      pir_invalidate_bce_lin(pe, name)
     }
     LSSetField(root, rty, path, stys, e) => {
       pir_clear_oob_cache(pe)
@@ -6815,7 +6809,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
                           pir_can_stack_alloc_agg(g, ae) &&
                           ((pir_get_agg_noescape_mask(g, pe.lg, key) >> i.to_int64()) & 1L) != 0L {
                           pir_emit_stack_agg_val(pe, ae, true, call_temps)
-                        } else if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
+                        } else if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) && pir_aval_needs_mut_pin(pe, ae, args, mut_outs) {
                           let ov = pir_emit_expr_owned(pe, ae)
                           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
                           ov
@@ -6828,11 +6822,12 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
                     arg_regs.push(pir_coerce_borrowed(pe, av, p_abi, call_temps))
                   }
                   AMut(ae) => {
-                    let av = pir_emit_expr_owned(pe, ae)
                     let p_abi = spec.param_abi_tys[i]
-                    let reg = qbe_coerce_val(g, av, p_abi)
-                    let slot = qbe_alloc_slot(g)
-                    qbe_store_heap_slot(g, reg, slot, p_abi)
+                    let ds = pir_mut_arg_direct_slot(pe, ae, spec.param_tys[i], p_abi, args, mut_outs, mut_slots.length())
+                    let slot = if ds.length() > 0 { ds } else { qbe_alloc_slot(g) }
+                    if ds.length() == 0 {
+                      qbe_store_heap_slot(g, qbe_coerce_val(g, pir_emit_expr_owned(pe, ae), p_abi), slot, p_abi)
+                    }
                     arg_abis.push("l")
                     arg_regs.push(slot)
                     mut_slots.push(slot)
@@ -6936,6 +6931,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
       if dest.length() > 0 {
         if is_assign || pe.mut_vars.contains(dest) {
           pir_clear_oob_cache(pe)
+          pir_invalidate_bce_lin(pe, dest)
         }
         let reg = qbe_coerce_val(g, res, ty)
         if g.boxed_mut_vars.contains(dest) {

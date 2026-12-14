@@ -1560,3 +1560,172 @@ fn borrow_oi_ptr_region(
   }
   j
 }
+
+// ---------------------------------------------------------------------------
+// `mut` argument passing without RC traffic (#811).
+//
+// A `mut` parameter slot (`%pN`) always holds a reference owned by the caller
+// side, so the callee reads, rebinds (`old = load; store new; dec old`) and
+// forwards it in place: no entry `inc` / local copy / exit write-back. A caller
+// passes the address of a plain `mut` local's own slot (no out temp), and pins
+// a borrowed argument only when the callee could release its value: it reads
+// (or is anchored at) a variable passed `mut`, or its owner is not provably
+// held for the whole call.
+// ---------------------------------------------------------------------------
+
+///|
+/// Binds `mut` parameter `name` to the caller's slot `preg` in place; false when
+/// it needs the classic local copy (closure-captured, non-8-byte slot layout, or
+/// not an ordinary `%pN` parameter). A parameter the body never redefines is
+/// read once into an SSA value. Sound only because no closure may capture a
+/// `mut` parameter (`E_TYPE_MISMATCH` in `types_p4.pion`), so nothing but this
+/// frame reads or rebinds the caller's slot during the call.
+fn pir_bind_mut_param_direct(pe : PirEmit, body : LBlock, name : String, ty : Ty, preg : String) -> Bool {
+  let g = pe.g
+  if qbe_abi_ty(ty) != "l" || g.boxed_mut_vars.contains(name) || !pe.mut_param_pregs.contains(preg) {
+    return false
+  }
+  if pir_count_var_defs_block(body, name) == 0 {
+    pe.ssa_vals.set(name, qbe_load_heap_slot(g, preg, ty))
+  } else {
+    pe.slots.set(name, preg)
+  }
+  pe.slot_tys.set(name, ty)
+  true
+}
+
+///|
+/// Drops the BCE linear facts derived from variable `name` once it is rebound
+/// (`x = e`, an assigning call, a `mut` write-back).
+fn pir_invalidate_bce_lin(pe : PirEmit, name : String) -> Unit {
+  if pe.bce_lin_env.length() == 0 {
+    return
+  }
+  for k in pe.bce_lin_env.keys() {
+    match pe.bce_lin_env.get(k) {
+      Some((lin_iv, _, _)) if lin_iv == name => pe.bce_lin_env.remove(k)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Whether `mut` parameter `i` was bound in place (nothing to write back).
+fn pir_mut_param_is_direct(pe : PirEmit, i : Int) -> Bool {
+  let name = pe.mut_param_names[i]
+  !pe.g.boxed_mut_vars.contains(name) &&
+    (pe.ssa_vals.contains(name) || pe.slots.get(name) == Some(pe.mut_param_pregs[i]))
+}
+
+///|
+/// The root variable of a place chain (`v`, `v.f`, `v.0`), or `""`.
+fn bo_place_root(e : LExpr) -> String {
+  match e {
+    LVar(v, _) => v
+    LField(x, _, _, _) | LTupleGet(x, _, _) => bo_place_root(x)
+    _ => ""
+  }
+}
+
+///|
+/// How many `mut` arguments / write-back targets of one call name `v`
+/// (an unanalyzable `mut` argument counts as every variable).
+fn bo_mut_root_count(args : Array[LArg], mut_outs : Array[String], v : String) -> Int {
+  let mut n = 0
+  for a in args {
+    match a {
+      AMut(ae) => {
+        let r = bo_place_root(ae)
+        if r == v || r.length() == 0 { n = n + 1 }
+      }
+      AVal(_) => ()
+    }
+  }
+  for mo in mut_outs {
+    if mo == v { n = n + 1 }
+  }
+  n
+}
+
+///|
+/// The address of `v`'s own slot when `AMut(LVar(v))` (the call's `mi`-th
+/// `mut` argument, written back to `v` itself) can be passed directly; `""`
+/// for the classic owned temp slot + write-back.
+fn pir_mut_arg_direct_slot(
+  pe : PirEmit,
+  ae : LExpr,
+  pty : Ty,
+  pabi : Ty,
+  args : Array[LArg],
+  mut_outs : Array[String],
+  mi : Int,
+) -> String {
+  let g = pe.g
+  match ae {
+    LVar(v, vty) =>
+      if mi < mut_outs.length() && mut_outs[mi] == v && pe.mut_vars.contains(v) &&
+        !g.boxed_mut_vars.contains(v) && !pe.borrowed_mut_vars.contains(v) &&
+        !pe.pinned_borrow_anchors.contains(v) && !pe.ssa_vals.contains(v) &&
+        !pe.ephemeral_borrows.contains(v) && !pe.flat_elem_ptrs.contains(v) && !pe.str_spans.contains(v) &&
+        qbe_abi_ty(vty) == "l" && ty_compat_eq(vty, pty) && ty_compat_eq(pty, pabi) &&
+        bo_mut_root_count(args, mut_outs, v) == 2 {
+        pe.slots.get(v).unwrap_or("")
+      } else {
+        ""
+      }
+    _ => ""
+  }
+}
+
+///|
+/// Whether variable `x` holds a reference that outlives the call without a pin:
+/// a non-`mut` parameter, a `mut` parameter or `mut` local slot, an owned RC
+/// local, or a borrowed `let` whose anchor is itself held (never a variable the
+/// call writes).
+fn bo_var_held(pe : PirEmit, x : String, args : Array[LArg], mut_outs : Array[String], depth : Int) -> Bool {
+  let g = pe.g
+  if depth > 8 || bo_mut_root_count(args, mut_outs, x) != 0 || g.boxed_mut_vars.contains(x) ||
+    pe.borrowed_mut_vars.contains(x) || pe.ephemeral_borrows.contains(x) || pe.flat_elem_ptrs.contains(x) ||
+    pe.str_spans.contains(x) {
+    return false
+  }
+  match pe.borrow_anchors.get(x) {
+    Some(anc) =>
+      return (anc == "__const" && !borrow_oi_is_real_var(pe, "__const")) ||
+        (!starts_with_str(anc, "__") && bo_var_held(pe, anc, args, mut_outs, depth + 1))
+    None => ()
+  }
+  if pe.mut_param_set.contains(x) || (pe.mut_vars.contains(x) && pe.slots.contains(x)) {
+    return true
+  }
+  let reg = match pe.ssa_vals.get(x) {
+    Some(r) => r
+    None => return false
+  }
+  for p in pe.lfn.params {
+    if p.name == x { return !p.is_mut }
+  }
+  if g.immortal_regs.contains(reg) {
+    return true
+  }
+  for sc in pe.rc_scopes {
+    for rv in sc {
+      if rv.name == x && !rv.is_slot && rv.reg_or_slot == reg { return true }
+    }
+  }
+  false
+}
+
+///|
+/// Whether RC argument `AVal(ae)` of a call with `mut` arguments must be pinned
+/// (owned) for the call: anything but a literal / constant / field or tuple
+/// projection of held variables (`bo_var_held`).
+fn pir_aval_needs_mut_pin(pe : PirEmit, ae : LExpr, args : Array[LArg], mut_outs : Array[String]) -> Bool {
+  match ae {
+    LLit(_, _, _) | LConstRef(_, _) => false
+    LVar(x, _) => !bo_var_held(pe, x, args, mut_outs, 0)
+    LField(LVar(vn, _), f, _, _) if pe.flat_field_vals.contains(vn + "." + f) => true
+    LField(x, _, _, _) | LTupleGet(x, _, _) => pir_aval_needs_mut_pin(pe, x, args, mut_outs)
+    _ => true
+  }
+}
