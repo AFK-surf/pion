@@ -510,6 +510,7 @@ extern int win_seh; /* amd64_win: emit .seh_* unwind directives */
 
 /* check.c (K1: -K / PION_QBE_CHECK=1) */
 extern int qbe_check;
+extern int objmode;
 extern int qbe_check_sp; /* the stack pointer, set by <target>_check_abi */
 void qbe_check_init(void);
 void qbe_check_fn(Fn *);

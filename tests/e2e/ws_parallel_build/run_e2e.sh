@@ -2667,7 +2667,7 @@ fi
 
 # E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
 python3 - "$PIONC" "$TMP_DIR" <<'PY'
-import os, platform, signal, subprocess, sys, time
+import ctypes, os, platform, signal, subprocess, sys, time
 
 pionc, tmp_dir = sys.argv[1:3]
 if platform.system() not in ("Linux", "Darwin") or (os.cpu_count() or 1) < 2:
@@ -2695,7 +2695,7 @@ def write_pkg(name, deps, n_fns):
 write_pkg("fl_core", [], 40)
 mids = [f"fl_m{i}" for i in range(16)]
 for m in mids:
-    write_pkg(m, ["fl_core"], 80)
+    write_pkg(m, ["fl_core"], 160)
 adir = os.path.join(ws, "fl_app")
 os.makedirs(os.path.join(adir, "src"), exist_ok=True)
 with open(os.path.join(adir, "pion.toml"), "w") as f:
@@ -2720,7 +2720,41 @@ subprocess.run([pionc, "build", "--release", "--jobs", "1", "-o", ref_bin, adir]
                env=dict(base_env, PION_CACHE_DIR=cas_ref), check=True)
 ref_bytes = open(ref_bin, "rb").read()
 
+_darwin_proc_listpids = None
+if platform.system() == "Darwin":
+    try:
+        _lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        _fn = _lib.proc_listpids
+        _fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        _fn.restype = ctypes.c_int
+        _darwin_proc_listpids = _fn
+    except Exception:
+        _darwin_proc_listpids = None
+
 def direct_children(ppid):
+    if _darwin_proc_listpids is not None:
+        buf = (ctypes.c_int32 * 256)()
+        nbytes = _darwin_proc_listpids(6, ppid, buf, ctypes.sizeof(buf))
+        if nbytes > 0:
+            n = nbytes // ctypes.sizeof(ctypes.c_int32)
+            return [int(buf[i]) for i in range(n) if buf[i] > 0 and int(buf[i]) != ppid]
+        return []
+    if platform.system() == "Linux":
+        res = []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                st = open(f"/proc/{name}/stat", "rb").read()
+            except OSError:
+                continue
+            rp = st.rfind(b")")
+            if rp < 0:
+                continue
+            fields = st[rp + 2:].split()
+            if len(fields) >= 2 and fields[1].isdigit() and int(fields[1]) == ppid:
+                res.append(int(name))
+        return res
     out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True)
     res = []
     for ln in out.splitlines():

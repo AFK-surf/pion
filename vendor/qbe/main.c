@@ -50,7 +50,6 @@ static Target *tlist[] = {
 };
 static FILE *outf;
 static int dbg;
-static int objmode;
 static int objbatch;
 
 static uint32_t
@@ -656,7 +655,8 @@ rewrite_const_rem(Fn *fn)
 	}
 	if (changed) {
 		filluse(fn);
-		ssacheck(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
 	}
 }
 
@@ -783,7 +783,8 @@ func(Fn *fn)
 	if (coalesce(fn))
 		filluse(fn);
 	filldom(fn);
-	ssacheck(fn);
+	if (qbe_check || !objmode)
+		ssacheck(fn);
 	rewrite_const_rem(fn);
 	gvn(fn);
 	fillcfg(fn);
@@ -792,7 +793,8 @@ func(Fn *fn)
 	filldom(fn);
 	gcm(fn);
 	filluse(fn);
-	ssacheck(fn);
+	if (qbe_check || !objmode)
+		ssacheck(fn);
 	/* At most two rounds (a nested loop can become a single block after
 	 * the first), sharing one budget of 2 * MaxExpanded instructions. */
 	int budget = 2 * MaxExpanded;
@@ -807,18 +809,21 @@ func(Fn *fn)
 		filldom(fn);
 		gcm(fn);
 		filluse(fn);
-		ssacheck(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
 	}
 	threadjmp(fn);
 	if (T.cansel && ifconvert(fn)) {
 		fillcfg(fn);
 		filluse(fn);
 		filldom(fn);
-		ssacheck(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
 	}
 	if (bitopt(fn)) {
 		filluse(fn);
-		ssacheck(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
 	}
 	if (fuse_rotate(fn))
 		filluse(fn);

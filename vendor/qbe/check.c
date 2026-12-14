@@ -20,6 +20,7 @@
  * object bytes are the same with it on or off. */
 
 int qbe_check;
+int objmode;
 int qbe_check_sp = -1;
 
 enum {

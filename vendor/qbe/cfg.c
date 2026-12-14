@@ -752,38 +752,47 @@ static int
 threadjmp_round(Fn *fn)
 {
 	Blk **tp_pred, **tp_tgt, **utgt;
-	uint bi, pi, nreal, nt, nu, k, m, ui;
-	int changed = 0;
+	uchar *touched;
+	uint orig_nblk, bi, pi, nreal, nt, nu, k, m, ui;
+	int orig_ntmp, changed = 0;
 
+	orig_nblk = fn->nblk;
+	orig_ntmp = fn->ntmp;
+	touched = emalloc(orig_nblk ? orig_nblk : 1);
 	tp_pred = vnew(0, sizeof tp_pred[0], PHeap);
 	tp_tgt = vnew(0, sizeof tp_tgt[0], PHeap);
 	utgt = vnew(0, sizeof utgt[0], PHeap);
 
-	for (bi = 0; bi < fn->nblk; bi++) {
+	for (bi = 0; bi < orig_nblk; bi++) {
 		Blk *b = fn->rpo[bi];
 		Ins *i;
 		Phi *q;
 		int ok;
 
+		if (touched[b->id])
+			continue;
 		if (b == fn->start || b->npred == 0 || !b->phi)
 			continue;
 		if (!((b->jmp.type == Jjnz && b->s1 != b->s2) || b->jmp.type == Jjtbl))
 			continue;
 
-		/* Reject self-loops and loop headers (partial threading past a
-		 * loop header creates an irreducible multi-entry loop). */
+		/* Reject self-loops, loop headers (partial threading past a
+		 * loop header creates an irreducible multi-entry loop), and
+		 * blocks adjacent to already-threaded regions in this round. */
 		ok = 1;
 		for (pi = 0; pi < b->npred; pi++)
-			if (b->pred[pi] == b || dom(b, b->pred[pi])) {
+			if (b->pred[pi] == b || touched[b->pred[pi]->id] || dom(b, b->pred[pi])) {
 				ok = 0;
 				break;
 			}
 		if (!ok || b->s1 == b || b->s2 == b)
 			continue;
+		if ((b->s1 && touched[b->s1->id]) || (b->s2 && touched[b->s2->id]))
+			continue;
 		if (b->jmp.type == Jjtbl) {
 			uint32_t jk;
 			for (jk = 0; jk < b->njtbl; jk++)
-				if (b->jtbl[jk] == b) {
+				if (b->jtbl[jk] == b || touched[b->jtbl[jk]->id]) {
 					ok = 0;
 					break;
 				}
@@ -802,14 +811,14 @@ threadjmp_round(Fn *fn)
 				ok = 0;
 				break;
 			}
-			if (rtype(i->to) != RTmp || i->to.val < Tmp0) {
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0 || i->to.val >= orig_ntmp) {
 				ok = 0;
 				break;
 			}
 			ti = &fn->tmp[i->to.val];
 			for (ui = 0; ui < ti->nuse; ui++) {
 				Use *u = &ti->use[ui];
-				if (u->bid != b->id || u->type == UPhi) {
+				if (u->bid != b->id || u->type == UPhi || touched[u->bid]) {
 					ok = 0;
 					break;
 				}
@@ -881,9 +890,18 @@ threadjmp_round(Fn *fn)
 
 		/* SSA dominance check for all external uses of b's Phis. */
 		for (q = b->phi; q && ok; q = q->link) {
-			Tmp *tq = &fn->tmp[q->to.val];
+			Tmp *tq;
+			if (rtype(q->to) != RTmp || q->to.val >= orig_ntmp) {
+				ok = 0;
+				break;
+			}
+			tq = &fn->tmp[q->to.val];
 			for (ui = 0; ui < tq->nuse && ok; ui++) {
 				Use *u = &tq->use[ui];
+				if (touched[u->bid]) {
+					ok = 0;
+					break;
+				}
 				if (u->type == UPhi) {
 					Phi *tp = u->u.phi;
 					if (u->bid == b->id) {
@@ -892,8 +910,9 @@ threadjmp_round(Fn *fn)
 					}
 					for (m = 0; m < tp->narg; m++) {
 						if (req(tp->arg[m], q->to)) {
-							if (tp->blk[m] != b
-							&& !dom_by_single_pred_succ(b, tp->blk[m])) {
+							if (touched[tp->blk[m]->id]
+							|| (tp->blk[m] != b
+							&& !dom_by_single_pred_succ(b, tp->blk[m]))) {
 								ok = 0;
 								break;
 							}
@@ -922,6 +941,14 @@ threadjmp_round(Fn *fn)
 				utgt[nu++] = tp_tgt[k];
 			}
 		}
+
+		/* Mark this region touched before mutating IR so subsequent
+		 * candidates in the same round stay strictly disjoint. */
+		touched[b->id] = 1;
+		for (k = 0; k < nt; k++)
+			touched[tp_pred[k]->id] = 1;
+		for (k = 0; k < nu; k++)
+			touched[utgt[k]->id] = 1;
 
 		/* 1. Update existing Phis in each target T. */
 		for (k = 0; k < nu; k++) {
@@ -991,21 +1018,30 @@ threadjmp_round(Fn *fn)
 						Use *u = &tq->use[ui];
 						if (u->type == UIns) {
 							if (u->bid != b->id && dom(T, fn->rpo[u->bid])) {
-								if (req(u->u.ins->arg[0], q->to))
+								if (req(u->u.ins->arg[0], q->to)) {
 									u->u.ins->arg[0] = qT->to;
-								if (req(u->u.ins->arg[1], q->to))
+									touched[u->bid] = 1;
+								}
+								if (req(u->u.ins->arg[1], q->to)) {
 									u->u.ins->arg[1] = qT->to;
+									touched[u->bid] = 1;
+								}
 							}
 						} else if (u->type == UJmp) {
 							if (u->bid != b->id && dom(T, fn->rpo[u->bid])) {
-								if (req(fn->rpo[u->bid]->jmp.arg, q->to))
+								if (req(fn->rpo[u->bid]->jmp.arg, q->to)) {
 									fn->rpo[u->bid]->jmp.arg = qT->to;
+									touched[u->bid] = 1;
+								}
 							}
 						} else if (u->type == UPhi) {
 							Phi *tp = u->u.phi;
 							for (m = 0; m < tp->narg; m++)
-								if (req(tp->arg[m], q->to) && dom(T, tp->blk[m]))
+								if (req(tp->arg[m], q->to) && dom(T, tp->blk[m])) {
 									tp->arg[m] = qT->to;
+									touched[u->bid] = 1;
+									touched[tp->blk[m]->id] = 1;
+								}
 						}
 					}
 				}
@@ -1035,9 +1071,9 @@ threadjmp_round(Fn *fn)
 			}
 		}
 		changed = 1;
-		break;
 	}
 
+	free(touched);
 	vfree(tp_pred);
 	vfree(tp_tgt);
 	vfree(utgt);
@@ -1207,25 +1243,32 @@ threadjmp_post_cleanup(Fn *fn)
 	if (sweep_changed)
 		filluse(fn);
 
-	return sub_changed || fold_changed || sweep_changed;
+	return sub_changed || fold_changed;
 }
 
 int
 threadjmp(Fn *fn)
 {
-	int round, any = 0;
+	int outer, round, any = 0;
 
-	for (round = 0; round < 32; round++) {
-		if (!threadjmp_round(fn))
+	for (outer = 0; outer < 2; outer++) {
+		int inner = 0;
+		for (round = 0; round < 16; round++) {
+			if (!threadjmp_round(fn))
+				break;
+			any = 1;
+			inner = 1;
+			fillcfg(fn);
+			simplcfg(fn);
+			filluse(fn);
+			filldom(fn);
+		}
+		if (!inner)
 			break;
-		any = 1;
-		fillcfg(fn);
-		simplcfg(fn);
-		filluse(fn);
-		filldom(fn);
-		threadjmp_post_cleanup(fn);
+		if (!threadjmp_post_cleanup(fn))
+			break;
 	}
-	if (any)
+	if (any && (qbe_check || !objmode))
 		ssacheck(fn);
 	return any;
 }

@@ -1314,5 +1314,433 @@ ir_lh = section(c_path, "crash_cross_phi_partial2", "> After CFG simplification:
 assert "@h" in ir_lh and "phi" in ir_lh, f"expected loop header @h in crash_cross_phi_partial2 to remain unthreaded:\n{ir_lh}"
 print("p100 sroa_jmp IR assertions (-d M / -d C): OK")
 PY
+
+# Disjoint + cascading threadjmp batching + shared Phi dominator-tree boundary
+# (7 targets -K asm, 5 targets -K --obj, host asm + --obj exec, -d C IR check).
+cat <<'SSA' > "$TMP_DIR/threadjmp_batch.ssa"
+export function l $tj_disjoint_and_cascade(w %sel1, w %sel2, w %sel3, l %a, l %b, l %c) {
+@start
+	jnz %sel1, @r1_t, @r1_f
+@r1_t
+	%a1 =l add %a, 10
+	jmp @r1_disp
+@r1_f
+	%b1 =l add %b, 20
+	jmp @r1_disp
+@r1_disp
+	%t1 =w phi @r1_t 1, @r1_f 0
+	%v1 =l phi @r1_t %a1, @r1_f %b1
+	jnz %t1, @r1_arm1, @r1_arm0
+@r1_arm1
+	%r1_1 =l add %v1, 100
+	jmp @r1_join
+@r1_arm0
+	%r1_0 =l sub %v1, 50
+	jmp @r1_join
+@r1_join
+	%out1 =l phi @r1_arm1 %r1_1, @r1_arm0 %r1_0
+	jtbl %sel2, @r2_p2, @r2_p0, @r2_p1
+@r2_p0
+	%w0 =l mul %a, 3
+	jmp @r2_disp
+@r2_p1
+	%w1 =l mul %b, 5
+	jmp @r2_disp
+@r2_p2
+	%w2 =l mul %c, 7
+	jmp @r2_disp
+@r2_disp
+	%t2 =w phi @r2_p0 0, @r2_p1 1, @r2_p2 2
+	%v2 =l phi @r2_p0 %w0, @r2_p1 %w1, @r2_p2 %w2
+	%idx2 =w add %t2, 0
+	jtbl %idx2, @r2_c2, @r2_c0, @r2_c1
+@r2_c0
+	%o2_0 =l add %v2, 11
+	jmp @r2_join
+@r2_c1
+	%o2_1 =l add %v2, 22
+	jmp @r2_join
+@r2_c2
+	%o2_2 =l add %v2, 33
+	jmp @r2_join
+@r2_join
+	%out2 =l phi @r2_c0 %o2_0, @r2_c1 %o2_1, @r2_c2 %o2_2
+	jnz %sel3, @r3_a, @r3_b
+@r3_a
+	%v3a =l add %c, 3
+	jmp @r3_disp1
+@r3_b
+	%v3b =l sub %c, 7
+	jmp @r3_disp1
+@r3_disp1
+	%k1 =w phi @r3_a 1, @r3_b 0
+	%p1 =l phi @r3_a %v3a, @r3_b %v3b
+	jnz %k1, @r3_m1, @r3_m0
+@r3_m1
+	%p1m =l add %p1, 13
+	jmp @r3_disp2
+@r3_m0
+	%p0m =l sub %p1, 17
+	jmp @r3_disp2
+@r3_disp2
+	%k2 =w phi @r3_m1 0, @r3_m0 1
+	%p2 =l phi @r3_m1 %p1m, @r3_m0 %p0m
+	jnz %k2, @r3_end1, @r3_end0
+@r3_end1
+	%s12a =l sub %out1, %out2
+	%p2a =l mul %p2, 3
+	%res1 =l add %s12a, %p2a
+	ret %res1
+@r3_end0
+	%s12b =l add %out1, %out2
+	%p2b =l mul %p2, 5
+	%res0a =l add %s12b, %p2b
+	%res0 =l add %res0a, 1
+	ret %res0
+}
+
+export function l $tj_shared_phi_dom_boundary(w %c1, w %c2, w %c3, l %x, l %y) {
+@start
+	jnz %c1, @p_const, @p_var
+@p_const
+	%vx =l add %x, 5
+	jmp @d1
+@p_var
+	%vy =l add %y, 9
+	jmp @d1
+@d1
+	%tag1 =w phi @p_const 1, @p_var %c2
+	%val1 =l phi @p_const %vx, @p_var %vy
+	jnz %tag1, @arm_t, @arm_f
+@arm_t
+	%t_sub =l mul %val1, 2
+	jnz %c3, @deep_a, @deep_b
+@deep_a
+	%da =l add %t_sub, %val1
+	jmp @merge1
+@deep_b
+	%db =l sub %t_sub, %val1
+	jmp @merge1
+@arm_f
+	%af =l add %val1, 41
+	jmp @merge1
+@merge1
+	%m1 =l phi @deep_a %da, @deep_b %db, @arm_f %af
+	%m1_raw =l phi @deep_a %val1, @deep_b %val1, @arm_f 7
+	%sum1 =l add %m1, %m1_raw
+	jnz %c3, @q_const, @q_var
+@q_const
+	%qx =l add %sum1, 100
+	jmp @d2
+@q_var
+	%qy =l sub %sum1, 200
+	jmp @d2
+@d2
+	%tag2 =w phi @q_const 0, @q_var %c2
+	%val2 =l phi @q_const %qx, @q_var %qy
+	jnz %tag2, @d2_t, @d2_f
+@d2_t
+	%r2t =l add %val2, 19
+	ret %r2t
+@d2_f
+	%r2f =l sub %val2, 23
+	ret %r2f
+}
+SSA
+
+cat <<'C' > "$TMP_DIR/threadjmp_batch_drv.c"
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t tj_disjoint_and_cascade(int32_t s1, int32_t s2, int32_t s3, int64_t a, int64_t b, int64_t c);
+int64_t tj_shared_phi_dom_boundary(int32_t c1, int32_t c2, int32_t c3, int64_t x, int64_t y);
+
+static int64_t ref_dc(int32_t s1, int32_t s2, int32_t s3, int64_t a, int64_t b, int64_t c) {
+	int64_t out1 = s1 ? ((a + 10) + 100) : ((b + 20) - 50);
+	int64_t out2 = (s2 == 0) ? (a * 3 + 11) : (s2 == 1 ? (b * 5 + 22) : (c * 7 + 33));
+	int64_t p2 = s3 ? ((c + 3) + 13) : ((c - 7) - 17);
+	int32_t k2 = s3 ? 0 : 1;
+	return k2 ? ((out1 - out2) + p2 * 3) : ((out1 + out2) + p2 * 5 + 1);
+}
+
+static int64_t ref_dom(int32_t c1, int32_t c2, int32_t c3, int64_t x, int64_t y) {
+	int32_t tag1 = c1 ? 1 : c2;
+	int64_t val1 = c1 ? (x + 5) : (y + 9);
+	int64_t m1, m1_raw;
+	if (tag1) {
+		int64_t t_sub = val1 * 2;
+		m1 = c3 ? (t_sub + val1) : (t_sub - val1);
+		m1_raw = val1;
+	} else {
+		m1 = val1 + 41;
+		m1_raw = 7;
+	}
+	int64_t sum1 = m1 + m1_raw;
+	int32_t tag2 = c3 ? 0 : c2;
+	int64_t val2 = c3 ? (sum1 + 100) : (sum1 - 200);
+	return tag2 ? (val2 + 19) : (val2 - 23);
+}
+
+int main(void) {
+	for (int s1 = 0; s1 < 2; s1++)
+		for (int s2 = 0; s2 < 4; s2++)
+			for (int s3 = 0; s3 < 2; s3++) {
+				int64_t got = tj_disjoint_and_cascade(s1, s2, s3, 17, -29, 43);
+				int64_t want = ref_dc(s1, s2, s3, 17, -29, 43);
+				if (got != want) {
+					fprintf(stderr, "FAIL tj_disjoint_and_cascade(%d,%d,%d): got %lld want %lld\n",
+					        s1, s2, s3, (long long)got, (long long)want);
+					return 1;
+				}
+			}
+	for (int c1 = 0; c1 < 2; c1++)
+		for (int c2 = 0; c2 < 2; c2++)
+			for (int c3 = 0; c3 < 2; c3++) {
+				int64_t got = tj_shared_phi_dom_boundary(c1, c2, c3, 131, -73);
+				int64_t want = ref_dom(c1, c2, c3, 131, -73);
+				if (got != want) {
+					fprintf(stderr, "FAIL tj_shared_phi_dom_boundary(%d,%d,%d): got %lld want %lld\n",
+					        c1, c2, c3, (long long)got, (long long)want);
+					return 1;
+				}
+			}
+	return 0;
+}
+C
+
+for t in amd64_sysv amd64_apple amd64_win arm64 arm64_apple arm64_win rv64; do
+  "$QBE" -K -t "$t" -o "$TMP_DIR/tj_batch_$t.s" "$TMP_DIR/threadjmp_batch.ssa"
+  test -s "$TMP_DIR/tj_batch_$t.s"
+done
+for t in amd64_sysv amd64_win arm64 arm64_apple arm64_win; do
+  "$QBE" -K --obj -t "$t" -o "$TMP_DIR/tj_batch_$t.o" "$TMP_DIR/threadjmp_batch.ssa"
+  test -s "$TMP_DIR/tj_batch_$t.o"
+done
+"$QBE" -K -o "$TMP_DIR/tj_batch_host.s" "$TMP_DIR/threadjmp_batch.ssa"
+cc "$TMP_DIR/tj_batch_host.s" "$TMP_DIR/threadjmp_batch_drv.c" -o "$TMP_DIR/tj_batch_asm"
+"$TMP_DIR/tj_batch_asm"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64|Linux:x86_64|Linux:amd64)
+    "$QBE" -K --obj -o "$TMP_DIR/tj_batch_host.o" "$TMP_DIR/threadjmp_batch.ssa"
+    cc "$TMP_DIR/tj_batch_host.o" "$TMP_DIR/threadjmp_batch_drv.c" -o "$TMP_DIR/tj_batch_obj"
+    "$TMP_DIR/tj_batch_obj"
+    ;;
+esac
+"$QBE" -d C -o /dev/null "$TMP_DIR/threadjmp_batch.ssa" 2> "$TMP_DIR/tj_batch_c.txt"
+python3 - "$TMP_DIR/tj_batch_c.txt" <<'PY'
+import sys
+txt = open(sys.argv[1]).read()
+fn_start = txt.index("**** Function tj_disjoint_and_cascade ****")
+fn_end = txt.index("**** Function tj_shared_phi_dom_boundary ****")
+sec = txt[fn_start:fn_end]
+for lbl in ("@r1_disp", "@r2_disp", "@r3_disp1", "@r3_disp2"):
+    # Check only the last "> After CFG simplification:" section in this function
+    idx = sec.rfind("> After CFG simplification:")
+    assert idx >= 0
+    tail = sec[idx:]
+    assert lbl not in tail, f"expected batched threadjmp to eliminate {lbl}:\n{tail}"
+print("p100 threadjmp_batch (7-target -K + 5-target --obj + exec + IR): OK")
+PY
+
+# parse.c 64 KiB buffer boundary + float literals + --obj-batch multi-file test.
+python3 - "$TMP_DIR/parse_64k_a.ssa" "$TMP_DIR/parse_64k_b.ssa" <<'PY'
+import sys
+
+def pad_to(buf, target_pos, prefix="# "):
+    cur = len(buf.encode("utf-8"))
+    assert cur < target_pos, f"already past {target_pos}: {cur}"
+    rem = target_pos - cur
+    lines = []
+    while rem > 80:
+        lines.append("# " + "x" * 77 + "\n")
+        rem -= 80
+    if rem > 3:
+        lines.append("# " + "y" * (rem - 3) + "\n")
+    else:
+        lines.append(" " * rem)
+    return buf + "".join(lines)
+
+# File A: tokens intentionally straddling 65536, 131072, 196608, 262144, 327680, 393216 byte offsets.
+s = ""
+# Boundary 1 (65536): long comment crossing 65536
+s = pad_to(s, 65536 - 40)
+s += "# comment_crossing_64k_boundary_" + "z" * 100 + "\n"
+assert len(s.encode()) > 65536
+
+s += "export function l $parse_64k_int_and_ident(l %x) {\n@start\n"
+# Boundary 2 (131072): identifier straddling 131072
+s = pad_to(s, 131072 - 15)
+s += "\t%ident_cross_64k_boundary_alpha =l add %x, 12345\n"
+assert len(s.encode()) > 131072
+
+# Boundary 3 (196608): negative integer literal straddling 196608
+s = pad_to(s, 196608 - 80)
+s += "\t%v_int =l add %ident_cross_64k_boundary_alpha, "
+cur = len(s.encode())
+pad = 196608 - cur - 8
+assert pad >= 0
+s += " " * pad + "-987654321012345\n"
+assert len(s.encode()) > 196608
+s += "\tret %v_int\n}\n"
+
+# Boundary 4 (262144): string literal straddling 262144
+s = pad_to(s, 262144 - 30)
+s += 'export data $parse_64k_str = { b "hello_64k_boundary_world_0123456789_abcdef", b 0 }\n'
+assert len(s.encode()) > 262144
+
+# Boundary 5 (327680): scientific-notation double literal straddling 327680
+s += "export function d $parse_64k_dbl_sci(d %a) {\n@start\n"
+s = pad_to(s, 327680 - 60)
+s += "\t%r =d add %a, "
+cur = len(s.encode())
+pad = 327680 - cur - 10
+assert pad >= 0
+s += " " * pad + "d_-1.23456789012345e-10\n\tret %r\n}\n"
+assert len(s.encode()) > 327680
+
+# Boundary 6 (393216): hex float literal straddling 393216 + tight punctuation (no spaces before , / ))
+s += "export function s $parse_64k_flt_hex(s %a) {\n@start\n"
+s = pad_to(s, 393216 - 60)
+s += "\t%r =s add %a, "
+cur = len(s.encode())
+pad = 393216 - cur - 6
+assert pad >= 0
+s += " " * pad + "s_0x1.8p+4\n\tret %r\n}\n"
+assert len(s.encode()) > 393216
+
+open(sys.argv[1], "w").write(s)
+
+# File B: edge-case float/double literals (neg-zero, DBL_MAX, subnormal/min, inf, -inf, nan, no-space comma/paren)
+b = """export data $parse_64k_flt_tbl = align 8 {
+\td d_-0.0, d d_0x1.fffffffffffffp+1023, d d_0x1p-1022, d d_inf, d d_-inf, d d_nan
+}
+export data $parse_64k_s_tbl = align 4 {
+\ts s_-0.0, s s_0x1.fffffep+127, s s_inf, s s_-inf, s s_nan
+}
+export function d $parse_64k_edge_d(d %x) {
+@start
+\t%a =d add %x,d_1.5e+2
+\t%b =d sub %a,d_-0.0
+\tret %b
+}
+export function s $parse_64k_edge_s(s %x) {
+@start
+\t%a =s add %x,s_2.5e-1
+\tret %a
+}
+"""
+open(sys.argv[2], "w").write(b)
+PY
+
+cat <<'C' > "$TMP_DIR/parse_64k_drv.c"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int64_t parse_64k_int_and_ident(int64_t x);
+extern const char parse_64k_str[];
+extern double parse_64k_dbl_sci(double a);
+extern float parse_64k_flt_hex(float a);
+extern const double parse_64k_flt_tbl[6];
+extern const float parse_64k_s_tbl[5];
+extern double parse_64k_edge_d(double x);
+extern float parse_64k_edge_s(float x);
+
+static uint64_t dbits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+
+int main(void) {
+	if (parse_64k_int_and_ident(1000000LL) != (1000000LL + 12345LL - 987654321012345LL)) {
+		fprintf(stderr, "FAIL parse_64k_int_and_ident\n");
+		return 1;
+	}
+	if (strcmp(parse_64k_str, "hello_64k_boundary_world_0123456789_abcdef") != 0) {
+		fprintf(stderr, "FAIL parse_64k_str: %s\n", parse_64k_str);
+		return 1;
+	}
+	if (dbits(parse_64k_dbl_sci(0.0)) != dbits(-1.23456789012345e-10)) {
+		fprintf(stderr, "FAIL parse_64k_dbl_sci\n");
+		return 1;
+	}
+	if (fbits(parse_64k_flt_hex(0.0f)) != fbits(24.0f)) {
+		fprintf(stderr, "FAIL parse_64k_flt_hex\n");
+		return 1;
+	}
+	if (dbits(parse_64k_flt_tbl[0]) != 0x8000000000000000ULL) {
+		fprintf(stderr, "FAIL d_-0.0 bits=0x%llx\n", (unsigned long long)dbits(parse_64k_flt_tbl[0]));
+		return 1;
+	}
+	if (dbits(parse_64k_flt_tbl[1]) != dbits(0x1.fffffffffffffp+1023)) {
+		fprintf(stderr, "FAIL d_DBL_MAX\n");
+		return 1;
+	}
+	if (dbits(parse_64k_flt_tbl[2]) != dbits(0x1p-1022)) {
+		fprintf(stderr, "FAIL d_DBL_MIN\n");
+		return 1;
+	}
+	if (!isinf(parse_64k_flt_tbl[3]) || signbit(parse_64k_flt_tbl[3])) {
+		fprintf(stderr, "FAIL d_inf\n");
+		return 1;
+	}
+	if (!isinf(parse_64k_flt_tbl[4]) || !signbit(parse_64k_flt_tbl[4])) {
+		fprintf(stderr, "FAIL d_-inf\n");
+		return 1;
+	}
+	if (!isnan(parse_64k_flt_tbl[5])) {
+		fprintf(stderr, "FAIL d_nan\n");
+		return 1;
+	}
+	if (fbits(parse_64k_s_tbl[0]) != 0x80000000U) {
+		fprintf(stderr, "FAIL s_-0.0 bits=0x%x\n", fbits(parse_64k_s_tbl[0]));
+		return 1;
+	}
+	if (fbits(parse_64k_s_tbl[1]) != fbits(0x1.fffffep+127f)) {
+		fprintf(stderr, "FAIL s_FLT_MAX\n");
+		return 1;
+	}
+	if (!isinf(parse_64k_s_tbl[2]) || signbit(parse_64k_s_tbl[2])) {
+		fprintf(stderr, "FAIL s_inf\n");
+		return 1;
+	}
+	if (!isinf(parse_64k_s_tbl[3]) || !signbit(parse_64k_s_tbl[3])) {
+		fprintf(stderr, "FAIL s_-inf\n");
+		return 1;
+	}
+	if (!isnan(parse_64k_s_tbl[4])) {
+		fprintf(stderr, "FAIL s_nan\n");
+		return 1;
+	}
+	if (parse_64k_edge_d(1.0) != 151.0 || parse_64k_edge_s(1.0f) != 1.25f) {
+		fprintf(stderr, "FAIL parse_64k_edge_d/s\n");
+		return 1;
+	}
+	return 0;
+}
+C
+
+"$QBE" -K -o "$TMP_DIR/parse_64k_a.s" "$TMP_DIR/parse_64k_a.ssa"
+"$QBE" -K -o "$TMP_DIR/parse_64k_b.s" "$TMP_DIR/parse_64k_b.ssa"
+cc "$TMP_DIR/parse_64k_a.s" "$TMP_DIR/parse_64k_b.s" "$TMP_DIR/parse_64k_drv.c" -lm -o "$TMP_DIR/parse_64k_asm"
+"$TMP_DIR/parse_64k_asm"
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64|Linux:x86_64|Linux:amd64)
+    "$QBE" -K --obj-batch \
+      "$TMP_DIR/parse_64k_a.ssa" "$TMP_DIR/parse_64k_a.o" \
+      "$TMP_DIR/parse_64k_b.ssa" "$TMP_DIR/parse_64k_b.o"
+    cc "$TMP_DIR/parse_64k_a.o" "$TMP_DIR/parse_64k_b.o" "$TMP_DIR/parse_64k_drv.c" -lm -o "$TMP_DIR/parse_64k_obj"
+    "$TMP_DIR/parse_64k_obj"
+    ;;
+esac
+echo "p100 parse_64k_boundary + --obj-batch: OK"
+# Negative floating-point literal regressions (must fail non-zero, never misparse as Td/Ts).
+for bad_flt in "d_f" "d_1.0e" "d_0x" "d_+" "d_infx" "d_nan(abc" "d_," "d_  foo"; do
+  printf 'export function d $bad() {\n@start\n\tret %s\n}\n' "$bad_flt" > "$TMP_DIR/bad_flt.ssa"
+  if "$QBE" -o /dev/null "$TMP_DIR/bad_flt.ssa" 2>/dev/null; then
+    echo "FAIL: QBE accepted malformed float literal '$bad_flt'" >&2
+    exit 1
+  fi
+done
+echo "p100 parse_bad_float_literals (8 negative cases): OK"
 sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
 echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color)"
