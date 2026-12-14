@@ -12,6 +12,9 @@ name: reusable-ci-policy
 # When pinning `@<sha>`, pass the same `policy-ref: <sha>` so the linter matches the workflow.
 # It checks out the caller's .github/workflows plus scripts/check-ci-policy.sh from AFK-surf/pion@policy-ref
 # and runs it against the caller's .github/workflows. Inputs reach the shell only through `env:`.
+# Opt-in source rules widen the caller checkout: `check-path-deps` adds every pion.toml ([path-dep-escape]);
+# `check-native-glue` or a `native-allowlist` path (relative to the caller root) checks out the whole
+# tree at depth 1 ([native-std-bypass]). With both off the checkout stays .github/workflows only.
 
 on:
   workflow_call:
@@ -44,6 +47,18 @@ on:
         description: Whitespace/comma-separated <workflow>:<job> notarization timeout allowances
         type: string
         default: ''
+      check-path-deps:
+        description: Reject pion.toml path dependencies and workspace members outside the repository ([path-dep-escape])
+        type: boolean
+        default: false
+      check-native-glue:
+        description: Reject native C/C++/ObjC/Swift calls that std/* or pion-native cover ([native-std-bypass]; application repos)
+        type: boolean
+        default: false
+      native-allowlist:
+        description: Caller-relative path of the shrink-only <rel_path>:<rule>=<max_count> allowlist (implies check-native-glue)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -57,13 +72,33 @@ jobs:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Check out caller repository
+      - name: Check out caller repository (workflows)
+        if: ${{ !inputs.check-native-glue && inputs.native-allowlist == '' && !inputs.check-path-deps }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: caller
           persist-credentials: false
           sparse-checkout: |
             .github/workflows
+
+      - name: Check out caller repository (workflows + pion.toml)
+        if: ${{ !inputs.check-native-glue && inputs.native-allowlist == '' && inputs.check-path-deps }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: caller
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/workflows/
+            /pion.toml
+            **/pion.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Check out caller repository (full tree)
+        if: ${{ inputs.check-native-glue || inputs.native-allowlist != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: caller
+          persist-credentials: false
 
       - name: Check out CI policy linter
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -84,6 +119,9 @@ jobs:
           IN_FORBID_PR_CACHE_SAVE: ${{ inputs.forbid-pr-cache-save }}
           IN_ALLOW_LEGACY_SHARDS: ${{ inputs.allow-legacy-shards }}
           IN_ALLOW_NOTARIZE_TIMEOUTS: ${{ inputs.allow-notarize-timeouts }}
+          IN_CHECK_PATH_DEPS: ${{ inputs.check-path-deps }}
+          IN_CHECK_NATIVE_GLUE: ${{ inputs.check-native-glue }}
+          IN_NATIVE_ALLOWLIST: ${{ inputs.native-allowlist }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, sys
@@ -105,6 +143,23 @@ jobs:
               argv += ["--allow-legacy-shard", spec]
           for spec in items("IN_ALLOW_NOTARIZE_TIMEOUTS"):
               argv += ["--allow-notarize-timeout", spec]
+          if os.environ.get("IN_CHECK_PATH_DEPS", "false").strip().lower() != "true":
+              argv.append("--no-check-path-deps")
+          if os.environ.get("IN_CHECK_NATIVE_GLUE", "false").strip().lower() == "true":
+              argv.append("--check-native-glue")
+          raw_allow = os.environ.get("IN_NATIVE_ALLOWLIST", "")
+          allow = raw_allow.strip()
+          if raw_allow and not allow:
+              print("::error title=ci-policy::native-allowlist is blank; pass a caller-relative file path or leave it empty")
+              sys.exit(2)
+          if allow:
+              root = os.path.realpath("caller")
+              target = os.path.realpath(os.path.join(root, allow))
+              if (os.path.isabs(allow) or "\\" in allow or ".." in allow.split("/")
+                      or os.path.commonpath([root, target]) != root or not os.path.isfile(target)):
+                  print(f"::error title=ci-policy::native-allowlist must be an existing file inside the caller repository, got {allow!r}")
+                  sys.exit(2)
+              argv += ["--native-allowlist", os.path.join("caller", os.path.relpath(target, root))]
           argv.append("caller")
           print("+ " + " ".join(argv), flush=True)
           sys.exit(subprocess.call(argv))
