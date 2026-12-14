@@ -3304,7 +3304,9 @@ static void test_win_mt_fs_write_rename_with_exec(int argc, char **argv) {
 }
 #endif
 
-static void run_slab_bench(void) {
+/* mode: "st" in a fresh single-threaded process (--bench-only), "mt" after
+ * the suite has put the process in MT mode (--bench): different alloc paths. */
+static void run_slab_bench(const char *mode) {
     const int64_t N = 1000000;
     void *ring[64];
     memset(ring, 0, sizeof(ring));
@@ -3333,8 +3335,8 @@ static void run_slab_bench(void) {
     }
     double t1 = monotonic_sec();
     double ms = (t1 - t0) * 1000.0;
-    printf("[BENCH] slab 1M pion_alloc+free (24B payload / 64B class): %.2f ms (%.1f ns/op)\n",
-           ms, (ms * 1e6) / (double)N);
+    printf("[BENCH] slab 1M pion_alloc+free (24B payload / 64B class, %s): %.2f ms (%.1f ns/op)\n",
+           mode, ms, (ms * 1e6) / (double)N);
 
     double t2 = monotonic_sec();
     for (int64_t i = 0; i < N; i++) {
@@ -3354,8 +3356,8 @@ static void run_slab_bench(void) {
     }
     double t3 = monotonic_sec();
     double ms_uninit = (t3 - t2) * 1000.0;
-    printf("[BENCH] slab 1M pion_alloc_uninit+free (24B payload / 64B class): %.2f ms (%.1f ns/op)\n",
-           ms_uninit, (ms_uninit * 1e6) / (double)N);
+    printf("[BENCH] slab 1M pion_alloc_uninit+free (24B payload / 64B class, %s): %.2f ms (%.1f ns/op)\n",
+           mode, ms_uninit, (ms_uninit * 1e6) / (double)N);
 }
 
 /* ============================================================================
@@ -11815,6 +11817,12 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--bench") == 0) {
             run_bench = 1;
+        } else if (strcmp(argv[i], "--bench-only") == 0) {
+            /* Only the benchmarks, for a gate that has already run the
+             * functional suite above in a separate process. */
+            run_slab_bench("st");
+            run_multicore_bench();
+            return 0;
         } else if (strcmp(argv[i], "--spawn-stack") == 0) {
             /* Run under a small RLIMIT_STACK (`ulimit -s 1024`): spawn
              * workers must still get their explicit 8 MiB stacks. */
@@ -11986,7 +11994,7 @@ int main(int argc, char **argv) {
     test_mt_doorbell_concurrent_trim_stress();
 
     if (run_bench) {
-        run_slab_bench();
+        run_slab_bench("mt");
         run_multicore_bench();
     }
 

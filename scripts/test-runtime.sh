@@ -78,16 +78,19 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 
 echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
+# test_rt links pion_cli.c, whose constructor opts the process into THP as it
+# does pionc: the functional runs take the user-program default
+# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
 if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
     echo "runtime bench skipped (PION_SKIP_BENCH=1)"
-    "$OUT_DIR/test_rt_o2"
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
 else
-    "$OUT_DIR/test_rt_o2" --bench
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
 fi
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
-(ulimit -s 1024 && "$OUT_DIR/test_rt_o2" --spawn-stack)
+(ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --spawn-stack)
 # #thread_local: a foreign thread in a fresh ST process forces MT without
 # stealing tid 1, and a recursive initializer traps with its diagnostic.
 "$OUT_DIR/test_rt_o2" --tl-st-foreign
@@ -96,7 +99,7 @@ fi
 "$OUT_DIR/test_rt_o2" --tl-mt-first-exit
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
 "$OUT_DIR/test_rt_o2" --tp-cache
-"$OUT_DIR/test_rt_o2" --slab-subpage
+PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-subpage
 if [ "$(uname -s)" = "Linux" ]; then
     # test_rt links pion_cli.c, whose constructor opts into THP like pionc:
     # cover the user-program default (no THP) and the advised mappings.
@@ -132,9 +135,9 @@ done
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
-"$OUT_DIR/test_rt_reap" --scope-reap
-"$OUT_DIR/test_rt_reap" --slab-subpage
-"$OUT_DIR/test_rt_reap" --slab-short-lived
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
@@ -231,15 +234,15 @@ step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
-"$OUT_DIR/test_rt_tsan"
+PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-st-foreign
 "$OUT_DIR/test_rt_tsan" --tl-st-enter
 "$OUT_DIR/test_rt_tsan" --tl-owner-exit
 "$OUT_DIR/test_rt_tsan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_tsan" --tl-seq-handoff
 "$OUT_DIR/test_rt_tsan" --tp-cache
-"$OUT_DIR/test_rt_tsan" --scope-reap
-"$OUT_DIR/test_rt_tsan" --slab-subpage
+PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-subpage
 PION_NO_THP=0 "$OUT_DIR/test_rt_tsan" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-thp
 if [ "$(uname -s)" = "Linux" ]; then
@@ -262,7 +265,7 @@ step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
-"$OUT_DIR/test_rt_asan"
+PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-st-foreign
 "$OUT_DIR/test_rt_asan" --tl-st-enter
 "$OUT_DIR/test_rt_asan" --tl-owner-exit
