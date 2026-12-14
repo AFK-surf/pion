@@ -5206,6 +5206,7 @@ fn check_package_with_imports_mapped_plan_qt(
   qt_filter_files : Map[String, Bool],
   skip_const_plan : Bool,
   cached_peff~ : Array[Array[String]] = [],
+  stop_before_pass3~ : Bool = false,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -7214,6 +7215,33 @@ fn check_package_with_imports_mapped_plan_qt(
     fi = fi + 1
   }
 
+  if stop_before_pass3 {
+    return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
+  }
+  tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, false)
+}
+
+///|
+/// Pass 3 (function bodies, constant initializers, impls, tests and trait
+/// defaults of the files `check_file` selects) and the package-wide steps
+/// after it. `par_worker` is a forked Pass 3 worker of a full unit build
+/// (`cli_prepare_qbe_units_pass3`): it checks its own files (`check_file`)
+/// and, of every other file, the generic declarations (functions, impls and
+/// trait defaults with type parameters, `generic_decls_only`), whose bodies
+/// its units instantiate and whose `==` / trait uses reach its callers; it
+/// leaves the mutable-global concurrency check to its second step.
+fn tc_check_pass3_and_finish(
+  pkg : Package,
+  tc : TypeChecker,
+  check_file : Array[Bool],
+  is_stub : Bool,
+  skip_const_plan : Bool,
+  plan_out : Option[Array[ConstInitPlan]],
+  const_spans : Map[String, Span],
+  cached_peff : Array[Array[String]],
+  par_worker : Bool,
+) -> CheckedPackage {
+  let generic_decls_only = par_worker
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
   tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
@@ -7227,9 +7255,10 @@ fn check_package_with_imports_mapped_plan_qt(
     !tc.fns.contains("panic") &&
     !tc.consts.contains("panic") &&
     !tc.extern_fns.contains("panic")
-  fi = 0
+  let mut fi = 0
   while fi < pkg.files.length() {
-    if fi < check_file.length() && !check_file[fi] {
+    let gen_only = fi < check_file.length() && !check_file[fi]
+    if gen_only && !generic_decls_only {
       fi = fi + 1
       continue
     }
@@ -7237,6 +7266,10 @@ fn check_package_with_imports_mapped_plan_qt(
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
+        DFn(fd) if gen_only && fd.type_params.length() == 0 => ()
+        DExternFn(_) if gen_only => ()
+        DConst(_) if gen_only => ()
+        DTest(_) if gen_only => ()
         DFn(fd) => {
           if dep_stub_fast &&
             fd.type_params.length() == 0 &&
@@ -7501,6 +7534,10 @@ fn check_package_with_imports_mapped_plan_qt(
               let mut mi = 0
               while mi < id.methods.length() {
                 let md = id.methods[mi]
+                if gen_only && id.type_params.length() == 0 && md.type_params.length() == 0 {
+                  mi = mi + 1
+                  continue
+                }
                 if dep_stub_fast &&
                   id.type_params.length() == 0 &&
                   md.type_params.length() == 0 &&
@@ -7790,7 +7827,10 @@ fn check_package_with_imports_mapped_plan_qt(
   resolve_pending_gcalls(tc)
   resolve_unres_closures(tc)
   resolve_eq_uses(tc)
-  if !is_stub {
+  // A Pass 3 worker (`par_worker`) runs this package-wide check later, once
+  // every worker's per-file mutable-global hits are known
+  // (`cli_prepare_qbe_units_pass3_mg`).
+  if !is_stub && !par_worker {
     tc_check_mut_globals_concurrency(pkg, tc, check_file, cached_peff)
   }
   // Verify that generic built-in `impl Eq` bodies do not compare unbounded type parameters.
