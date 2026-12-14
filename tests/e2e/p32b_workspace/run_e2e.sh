@@ -1503,5 +1503,637 @@ fi
 
 }
 
+default_members_cases() {
+  # 1. Virtual workspace with [workspace].default-members excluding broken_c.
+  DM_WS="$TMP_DIR/dm_ws"
+  mkdir -p "$DM_WS/shared/src" "$DM_WS/a/src" "$DM_WS/b/src" "$DM_WS/broken_c/src"
+  cat > "$DM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["shared", "a", "b", "broken_c"]
+default-members = ["a", "b"]
+
+[workspace.dependencies]
+shared = { path = "shared" }
+EOF
+  cat > "$DM_WS/shared/pion.toml" <<'EOF'
+[package]
+name = "shared"
+version = "0.1.0"
+EOF
+  cat > "$DM_WS/shared/src/lib.pion" <<'EOF'
+pub fn magic() -> Int {
+  42
+}
+EOF
+  cat > "$DM_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+shared = { workspace = true }
+EOF
+  cat > "$DM_WS/a/src/lib.pion" <<'EOF'
+import "shared"
+
+pub fn from_a() -> Int {
+  shared::magic()
+}
+
+test "a_ok" {
+  debug_assert(from_a() == 42, "a")
+}
+EOF
+  cat > "$DM_WS/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+EOF
+  cat > "$DM_WS/b/src/lib.pion" <<'EOF'
+pub fn from_b() -> Int {
+  7
+}
+
+test "b_ok" {
+  debug_assert(from_b() == 7, "b")
+}
+EOF
+  cat > "$DM_WS/broken_c/pion.toml" <<'EOF'
+[package]
+name = "broken_c"
+version = "0.1.0"
+
+[dependencies]
+shared = { workspace = true }
+EOF
+  cat > "$DM_WS/broken_c/src/lib.pion" <<'EOF'
+import "shared"
+
+pub fn broken_fn() -> Int {
+  let _ = shared::magic()
+  "intentional_type_error"
+}
+EOF
+
+  # Default root test/check/lint only touch default-members (a, b) and pass cleanly.
+  DM_TEST_OUT="$("$PIONC" test --json "$DM_WS")"
+  echo "$DM_TEST_OUT" | grep -q '"ok":true' || { echo "FAIL: default-members test failed: $DM_TEST_OUT" >&2; exit 1; }
+  echo "$DM_TEST_OUT" | grep -q '"a_ok"' || { echo "FAIL: default-members test missing a_ok: $DM_TEST_OUT" >&2; exit 1; }
+  echo "$DM_TEST_OUT" | grep -q '"b_ok"' || { echo "FAIL: default-members test missing b_ok: $DM_TEST_OUT" >&2; exit 1; }
+  if echo "$DM_TEST_OUT" | grep -q 'broken_c'; then
+    echo "FAIL: default-members test unexpectedly touched broken_c: $DM_TEST_OUT" >&2
+    exit 1
+  fi
+
+  DM_CHECK_OUT="$("$PIONC" check --json "$DM_WS")"
+  echo "$DM_CHECK_OUT" | grep -q '"ok":true' || { echo "FAIL: default-members check failed: $DM_CHECK_OUT" >&2; exit 1; }
+
+  DM_LINT_OUT="$("$PIONC" lint --json "$DM_WS")"
+  echo "$DM_LINT_OUT" | grep -q '"ok":true' || { echo "FAIL: default-members lint failed: $DM_LINT_OUT" >&2; exit 1; }
+
+  # Explicit -p broken_c inherits [workspace.dependencies] and fails with broken_c's type error (not missing shared dep).
+  set +e
+  DM_CHK_C="$("$PIONC" check -p broken_c --json "$DM_WS" 2>&1)"
+  DM_CHK_C_RC=$?
+  DM_TST_C="$("$PIONC" test -p broken_c --json "$DM_WS" 2>&1)"
+  DM_TST_C_RC=$?
+  DM_TST_ALL="$("$PIONC" test --workspace --json "$DM_WS" 2>&1)"
+  DM_TST_ALL_RC=$?
+  DM_CHK_ALL="$("$PIONC" check --workspace --json "$DM_WS" 2>&1)"
+  DM_CHK_ALL_RC=$?
+  DM_LNT_ALL="$("$PIONC" lint --workspace --json "$DM_WS" 2>&1)"
+  DM_LNT_ALL_RC=$?
+  DM_TST_CONFLICT="$("$PIONC" test --workspace -p a --json "$DM_WS" 2>&1)"
+  DM_TST_CONFLICT_RC=$?
+  DM_CHK_CONFLICT="$("$PIONC" check --workspace -p a --json "$DM_WS" 2>&1)"
+  DM_CHK_CONFLICT_RC=$?
+  DM_SRV_CONFLICT="$("$PIONC" check --server --workspace "$DM_WS" 2>&1)"
+  DM_SRV_CONFLICT_RC=$?
+  set -e
+  [ "$DM_CHK_C_RC" -ne 0 ] || { echo "FAIL: check -p broken_c must fail" >&2; exit 1; }
+  echo "$DM_CHK_C" | grep -q 'E_TYPE_MISMATCH' || { echo "FAIL: check -p broken_c should report E_TYPE_MISMATCH (proving workspace dep inheritance): $DM_CHK_C" >&2; exit 1; }
+  [ "$DM_TST_C_RC" -ne 0 ] || { echo "FAIL: test -p broken_c must fail" >&2; exit 1; }
+  [ "$DM_TST_ALL_RC" -ne 0 ] || { echo "FAIL: test --workspace must fail on broken_c" >&2; exit 1; }
+  [ "$DM_CHK_ALL_RC" -ne 0 ] || { echo "FAIL: check --workspace must fail on broken_c" >&2; exit 1; }
+  [ "$DM_LNT_ALL_RC" -ne 0 ] || { echo "FAIL: lint --workspace must fail on broken_c" >&2; exit 1; }
+  [ "$DM_TST_CONFLICT_RC" -ne 0 ] || { echo "FAIL: test --workspace -p must fail" >&2; exit 1; }
+  echo "$DM_TST_CONFLICT" | grep -q 'mutually exclusive' || { echo "FAIL: test --workspace -p error text: $DM_TST_CONFLICT" >&2; exit 1; }
+  [ "$DM_CHK_CONFLICT_RC" -ne 0 ] || { echo "FAIL: check --workspace -p must fail" >&2; exit 1; }
+  echo "$DM_CHK_CONFLICT" | grep -q 'mutually exclusive' || { echo "FAIL: check --workspace -p error text: $DM_CHK_CONFLICT" >&2; exit 1; }
+  [ "$DM_SRV_CONFLICT_RC" -ne 0 ] || { echo "FAIL: check --server --workspace must fail" >&2; exit 1; }
+
+  # --workspace --exclude broken_c passes for both test and check.
+  DM_TST_EXCL="$("$PIONC" test --workspace --exclude broken_c --json "$DM_WS")"
+  echo "$DM_TST_EXCL" | grep -q '"ok":true' || { echo "FAIL: test --workspace --exclude broken_c failed: $DM_TST_EXCL" >&2; exit 1; }
+  DM_CHK_EXCL="$("$PIONC" check --workspace --exclude broken_c --json "$DM_WS")"
+  echo "$DM_CHK_EXCL" | grep -q '"ok":true' || { echo "FAIL: check --workspace --exclude broken_c failed: $DM_CHK_EXCL" >&2; exit 1; }
+
+  # 2. Hybrid workspace with default-members = ["."] vs ["sub"], plus fail-closed non-member / zero-match glob.
+  HYB_WS="$TMP_DIR/hyb_dm_ws"
+  mkdir -p "$HYB_WS/src" "$HYB_WS/sub/src" "$HYB_WS/outside/src"
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["."]
+EOF
+  cat > "$HYB_WS/src/lib.pion" <<'EOF'
+test "hyb_root_ok" {
+  debug_assert(1 + 1 == 2, "root")
+}
+EOF
+  cat > "$HYB_WS/sub/pion.toml" <<'EOF'
+[package]
+name = "hyb_sub"
+version = "0.1.0"
+EOF
+  cat > "$HYB_WS/sub/src/lib.pion" <<'EOF'
+test "hyb_sub_ok" {
+  debug_assert(2 + 2 == 4, "sub")
+}
+EOF
+  cat > "$HYB_WS/outside/pion.toml" <<'EOF'
+[package]
+name = "outside"
+version = "0.1.0"
+EOF
+  cat > "$HYB_WS/outside/src/lib.pion" <<'EOF'
+pub fn x() -> Int { 1 }
+EOF
+
+  HYB_DOT="$("$PIONC" test --json "$HYB_WS")"
+  echo "$HYB_DOT" | grep -q '"hyb_root_ok"' || { echo "FAIL: hybrid default-members [\".\"] missing root test: $HYB_DOT" >&2; exit 1; }
+  if echo "$HYB_DOT" | grep -q '"hyb_sub_ok"'; then
+    echo "FAIL: hybrid default-members [\".\"] unexpectedly ran sub test: $HYB_DOT" >&2
+    exit 1
+  fi
+  HYB_ALL="$("$PIONC" test --workspace --json "$HYB_WS")"
+  echo "$HYB_ALL" | grep -q '"hyb_root_ok"' && echo "$HYB_ALL" | grep -q '"hyb_sub_ok"' || { echo "FAIL: hybrid --workspace missing tests: $HYB_ALL" >&2; exit 1; }
+
+  # Switch default-members to ["sub"] (excluding hybrid root ".").
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["sub"]
+EOF
+  HYB_SUB="$("$PIONC" test --json "$HYB_WS")"
+  echo "$HYB_SUB" | grep -q '"hyb_sub_ok"' || { echo "FAIL: hybrid default-members [\"sub\"] missing sub test: $HYB_SUB" >&2; exit 1; }
+  if echo "$HYB_SUB" | grep -q '"hyb_root_ok"'; then
+    echo "FAIL: hybrid default-members [\"sub\"] unexpectedly ran root test: $HYB_SUB" >&2
+    exit 1
+  fi
+
+  # Non-member path in default-members must fail-closed.
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["outside"]
+EOF
+  set +e
+  HYB_NONMEM="$("$PIONC" check --json "$HYB_WS" 2>&1)"
+  HYB_NONMEM_RC=$?
+  set -e
+  [ "$HYB_NONMEM_RC" -ne 0 ] || { echo "FAIL: non-member default-members must fail" >&2; exit 1; }
+  echo "$HYB_NONMEM" | grep -q 'not a member of \[workspace\].members' || { echo "FAIL: unexpected non-member error: $HYB_NONMEM" >&2; exit 1; }
+
+  # Zero-match glob in default-members must fail-closed.
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["nomatch/*"]
+EOF
+  set +e
+  HYB_ZERO="$("$PIONC" check --json "$HYB_WS" 2>&1)"
+  HYB_ZERO_RC=$?
+  set -e
+  [ "$HYB_ZERO_RC" -ne 0 ] || { echo "FAIL: zero-match glob default-members must fail" >&2; exit 1; }
+  echo "$HYB_ZERO" | grep -q 'matched no workspace members' || { echo "FAIL: unexpected zero-match error: $HYB_ZERO" >&2; exit 1; }
+
+  # 3. Virtual workspace pionc build auto-selects unique fn main within default-members.
+  BIN_WS="$TMP_DIR/bin_dm_ws"
+  mkdir -p "$BIN_WS/app_default/src" "$BIN_WS/app_other/src"
+  cat > "$BIN_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["app_default", "app_other"]
+default-members = ["app_default"]
+EOF
+  cat > "$BIN_WS/app_default/pion.toml" <<'EOF'
+[package]
+name = "app_default"
+version = "0.1.0"
+EOF
+  cat > "$BIN_WS/app_default/src/main.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, "from_app_default")
+}
+EOF
+  cat > "$BIN_WS/app_other/pion.toml" <<'EOF'
+[package]
+name = "app_other"
+version = "0.1.0"
+EOF
+  cat > "$BIN_WS/app_other/src/main.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, "from_app_other")
+}
+EOF
+  "$PIONC" build "$BIN_WS" -o "$TMP_DIR/dm_default_bin"
+  [ "$("$TMP_DIR/dm_default_bin")" = "from_app_default" ] || { echo "FAIL: virtual workspace build did not pick default-member main" >&2; exit 1; }
+  "$PIONC" build -p app_other "$BIN_WS" -o "$TMP_DIR/dm_other_bin"
+  [ "$("$TMP_DIR/dm_other_bin")" = "from_app_other" ] || { echo "FAIL: build -p app_other failed" >&2; exit 1; }
+
+  # 4. [P0-1] Partial default-members load preserves non-default git deps in pion.lock and passes --locked / --offline.
+  DM_GIT_SRC="$TMP_DIR/dm_git_src"
+  mkdir -p "$DM_GIT_SRC/src"
+  cat > "$DM_GIT_SRC/pion.toml" <<'EOF'
+[package]
+name = "gdep"
+version = "0.1.0"
+EOF
+  cat > "$DM_GIT_SRC/src/lib.pion" <<'EOF'
+pub fn gval() -> Int { 99 }
+EOF
+  (cd "$DM_GIT_SRC" && git init -q && git config user.email "test@example.com" && git config user.name "Test" && git add -A && git commit -q -m "init")
+  LOCK_WS="$TMP_DIR/lock_dm_ws"
+  mkdir -p "$LOCK_WS/a/src" "$LOCK_WS/b/src"
+  cat > "$LOCK_WS/pion.toml" <<EOF
+[workspace]
+members = ["a", "b"]
+default-members = ["a"]
+EOF
+  cat > "$LOCK_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+  cat > "$LOCK_WS/a/src/lib.pion" <<'EOF'
+test "lock_a_ok" { debug_assert(1 == 1, "a") }
+EOF
+  cat > "$LOCK_WS/b/pion.toml" <<EOF
+[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+gdep = { git = "file://$DM_GIT_SRC" }
+EOF
+  cat > "$LOCK_WS/b/src/lib.pion" <<'EOF'
+import "gdep"
+pub fn use_gdep() -> Int { gdep::gval() }
+EOF
+  "$PIONC" fetch "$LOCK_WS" >/dev/null
+  cp "$LOCK_WS/pion.lock" "$TMP_DIR/lock_dm_before.lock"
+  grep -q 'gdep' "$TMP_DIR/lock_dm_before.lock" || { echo "FAIL: pion.lock missing gdep after fetch" >&2; exit 1; }
+  "$PIONC" test --json "$LOCK_WS" | grep -q '"ok":true' || { echo "FAIL: lock_ws default test failed" >&2; exit 1; }
+  cmp -s "$LOCK_WS/pion.lock" "$TMP_DIR/lock_dm_before.lock" || { echo "FAIL: default-members test mutated pion.lock" >&2; exit 1; }
+  "$PIONC" check --locked --offline --json "$LOCK_WS" | grep -q '"ok":true' || { echo "FAIL: lock_ws check --locked --offline failed" >&2; exit 1; }
+  "$PIONC" test --locked --offline --json "$LOCK_WS" | grep -q '"ok":true' || { echo "FAIL: lock_ws test --locked --offline failed" >&2; exit 1; }
+
+  # 5. [P0-2] check --fix --workspace and lint --fix --workspace verify across all members.
+  FIX_WS="$TMP_DIR/fix_dm_ws"
+  mkdir -p "$FIX_WS/a/src" "$FIX_WS/b/src"
+  cat > "$FIX_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a", "b"]
+default-members = ["a"]
+EOF
+  cat > "$FIX_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+  cat > "$FIX_WS/a/src/lib.pion" <<'EOF'
+pub fn ok_a() -> Int { 1 }
+EOF
+  cat > "$FIX_WS/b/pion.toml" <<'EOF'
+[package]
+name = "b"
+version = "0.1.0"
+EOF
+  cat > "$FIX_WS/b/src/lib.pion" <<'EOF'
+pub fn fix_me() -> String {
+  1
+}
+pub fn still_bad() -> Int {
+  unknown_sym_xyz
+}
+EOF
+  set +e
+  FIX_CHK_OUT="$("$PIONC" check --fix --workspace --json "$FIX_WS" 2>&1)"
+  FIX_CHK_RC=$?
+  set -e
+  [ "$FIX_CHK_RC" -ne 0 ] || { echo "FAIL: check --fix --workspace must not report fake green when b still has error: $FIX_CHK_OUT" >&2; exit 1; }
+  echo "$FIX_CHK_OUT" | grep -q '"ok":false' || { echo "FAIL: check --fix --workspace should have ok:false: $FIX_CHK_OUT" >&2; exit 1; }
+  grep -q 'pub fn fix_me() -> Int' "$FIX_WS/b/src/lib.pion" || { echo "FAIL: check --fix --workspace did not apply machine fix in b" >&2; exit 1; }
+
+  cat > "$FIX_WS/b/src/lib.pion" <<'EOF'
+pub fn lint_b(m : Map[String, Int]) -> Int {
+  let mut s = ""
+  let mut i = 0
+  while i < 3 {
+    s = s + "x"
+    i = i + 1
+  }
+  s.length() + m.keys().length()
+}
+EOF
+  set +e
+  FIX_LNT_OUT="$("$PIONC" lint --fix --workspace --json "$FIX_WS" 2>&1)"
+  FIX_LNT_RC=$?
+  set -e
+  [ "$FIX_LNT_RC" -ne 0 ] || { echo "FAIL: lint --fix --workspace must not report fake green when b still has L_STRING_CONCAT_IN_LOOP: $FIX_LNT_OUT" >&2; exit 1; }
+  echo "$FIX_LNT_OUT" | grep -q 'L_STRING_CONCAT_IN_LOOP' || { echo "FAIL: lint --fix --workspace missing L_STRING_CONCAT_IN_LOOP from b: $FIX_LNT_OUT" >&2; exit 1; }
+  grep -q 'm.length()' "$FIX_WS/b/src/lib.pion" || { echo "FAIL: lint --fix --workspace did not apply L_MAP_KEYS_LENGTH fix in b" >&2; exit 1; }
+
+  # 6. [P1-3] test/check -p a isolates broken/offline non-default member.
+  ISO_WS="$TMP_DIR/iso_dm_ws"
+  mkdir -p "$ISO_WS/a/src" "$ISO_WS/bad_dep_c/src"
+  cat > "$ISO_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a", "bad_dep_c"]
+default-members = ["a"]
+EOF
+  cat > "$ISO_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+  cat > "$ISO_WS/a/src/lib.pion" <<'EOF'
+test "iso_a_ok" { debug_assert(1 == 1, "iso") }
+EOF
+  cat > "$ISO_WS/bad_dep_c/pion.toml" <<'EOF'
+[package]
+name = "bad_dep_c"
+version = "0.1.0"
+
+[dependencies]
+missing_dep = { path = "../no_such_dep_dir_xyz" }
+EOF
+  cat > "$ISO_WS/bad_dep_c/src/lib.pion" <<'EOF'
+pub fn c() -> Int { 0 }
+EOF
+  "$PIONC" test -p a --json "$ISO_WS" | grep -q '"ok":true' || { echo "FAIL: test -p a was broken by unrelated non-default member" >&2; exit 1; }
+  "$PIONC" check -p a --json "$ISO_WS" | grep -q '"ok":true' || { echo "FAIL: check -p a was broken by unrelated non-default member" >&2; exit 1; }
+  set +e
+  "$PIONC" test -p bad_dep_c --json "$ISO_WS" >/dev/null 2>&1
+  ISO_C_RC=$?
+  set -e
+  [ "$ISO_C_RC" -ne 0 ] || { echo "FAIL: test -p bad_dep_c must fail" >&2; exit 1; }
+
+  # 7. [P1-4] Multi-target (ws ws/extra and ws/extra ws) in both orders.
+  mkdir -p "$DM_WS/extra_d/src"
+  cat > "$DM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["shared", "a", "b", "broken_c", "extra_d"]
+default-members = ["a", "b"]
+
+[workspace.dependencies]
+shared = { path = "shared" }
+EOF
+  cat > "$DM_WS/extra_d/pion.toml" <<'EOF'
+[package]
+name = "extra_d"
+version = "0.1.0"
+EOF
+  cat > "$DM_WS/extra_d/src/lib.pion" <<'EOF'
+test "extra_d_ok" { debug_assert(3 == 3, "d") }
+EOF
+  MT_AB_D="$("$PIONC" test --json "$DM_WS" "$DM_WS/extra_d")"
+  echo "$MT_AB_D" | grep -q '"a_ok"' && echo "$MT_AB_D" | grep -q '"b_ok"' && echo "$MT_AB_D" | grep -q '"extra_d_ok"' || { echo "FAIL: multi-target (ws ws/extra_d) missed tests: $MT_AB_D" >&2; exit 1; }
+  MT_D_AB="$("$PIONC" test --json "$DM_WS/extra_d" "$DM_WS")"
+  echo "$MT_D_AB" | grep -q '"a_ok"' && echo "$MT_D_AB" | grep -q '"b_ok"' && echo "$MT_D_AB" | grep -q '"extra_d_ok"' || { echo "FAIL: multi-target (ws/extra_d ws) missed tests: $MT_D_AB" >&2; exit 1; }
+  set +e
+  "$PIONC" test --json "$DM_WS" "$DM_WS/broken_c" >/dev/null 2>&1
+  MT_BROKEN_1=$?
+  "$PIONC" test --json "$DM_WS/broken_c" "$DM_WS" >/dev/null 2>&1
+  MT_BROKEN_2=$?
+  "$PIONC" check --json "$DM_WS" "$DM_WS/broken_c" >/dev/null 2>&1
+  MT_BROKEN_3=$?
+  "$PIONC" check --json "$DM_WS/broken_c" "$DM_WS" >/dev/null 2>&1
+  MT_BROKEN_4=$?
+  set -e
+  [ "$MT_BROKEN_1" -ne 0 ] && [ "$MT_BROKEN_2" -ne 0 ] && [ "$MT_BROKEN_3" -ne 0 ] && [ "$MT_BROKEN_4" -ne 0 ] || { echo "FAIL: multi-target with broken_c must fail in both orders" >&2; exit 1; }
+
+  # 8. [P1-5] Single glob zero-match alongside valid entry + parent/abs path rejection.
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["sub", "nomatch/*"]
+EOF
+  set +e
+  HYB_ONE_ZERO="$("$PIONC" check --json "$HYB_WS" 2>&1)"
+  HYB_ONE_ZERO_RC=$?
+  set -e
+  [ "$HYB_ONE_ZERO_RC" -ne 0 ] || { echo "FAIL: single zero-match glob in default-members must fail" >&2; exit 1; }
+  echo "$HYB_ONE_ZERO" | grep -q 'matched no workspace members' || { echo "FAIL: unexpected single-glob error: $HYB_ONE_ZERO" >&2; exit 1; }
+
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["../outside"]
+EOF
+  set +e
+  HYB_DOTDOT="$("$PIONC" check --json "$HYB_WS" 2>&1)"
+  HYB_DOTDOT_RC=$?
+  set -e
+  [ "$HYB_DOTDOT_RC" -ne 0 ] || { echo "FAIL: .. in default-members must fail" >&2; exit 1; }
+  echo "$HYB_DOTDOT" | grep -q 'relative path inside the workspace' || { echo "FAIL: unexpected .. error: $HYB_DOTDOT" >&2; exit 1; }
+
+  # 9. [P1-6] --workspace elevates from member subdir and fails closed on standalone package.
+  SUB_WS_EXCL="$("$PIONC" test --workspace --exclude broken_c --json "$DM_WS/a")"
+  echo "$SUB_WS_EXCL" | grep -q '"a_ok"' && echo "$SUB_WS_EXCL" | grep -q '"b_ok"' && echo "$SUB_WS_EXCL" | grep -q '"extra_d_ok"' || { echo "FAIL: test --workspace from member subdir did not elevate: $SUB_WS_EXCL" >&2; exit 1; }
+  set +e
+  "$PIONC" test --workspace --json "$DM_WS/a" >/dev/null 2>&1
+  SUB_T_RC=$?
+  "$PIONC" check --workspace --json "$DM_WS/a" >/dev/null 2>&1
+  SUB_C_RC=$?
+  "$PIONC" lint --workspace --json "$DM_WS/a" >/dev/null 2>&1
+  SUB_L_RC=$?
+  set -e
+  [ "$SUB_T_RC" -ne 0 ] && [ "$SUB_C_RC" -ne 0 ] && [ "$SUB_L_RC" -ne 0 ] || { echo "FAIL: --workspace from member subdir must elevate and hit broken_c" >&2; exit 1; }
+
+  SOLO_PKG="$TMP_DIR/solo_dm_pkg"
+  mkdir -p "$SOLO_PKG/src"
+  cat > "$SOLO_PKG/pion.toml" <<'EOF'
+[package]
+name = "solo"
+version = "0.1.0"
+EOF
+  cat > "$SOLO_PKG/src/lib.pion" <<'EOF'
+test "solo_ok" { debug_assert(1 == 1, "solo") }
+EOF
+  set +e
+  SOLO_T="$("$PIONC" test --workspace --json "$SOLO_PKG" 2>&1)"
+  SOLO_T_RC=$?
+  SOLO_C="$("$PIONC" check --workspace --json "$SOLO_PKG" 2>&1)"
+  SOLO_C_RC=$?
+  SOLO_L="$("$PIONC" lint --workspace --json "$SOLO_PKG" 2>&1)"
+  SOLO_L_RC=$?
+  set -e
+  [ "$SOLO_T_RC" -ne 0 ] && [ "$SOLO_C_RC" -ne 0 ] && [ "$SOLO_L_RC" -ne 0 ] || { echo "FAIL: --workspace on standalone package must fail closed" >&2; exit 1; }
+  echo "$SOLO_T" | grep -q -- '--workspace needs a pion.toml workspace' || { echo "FAIL: solo test --workspace msg: $SOLO_T" >&2; exit 1; }
+  echo "$SOLO_C" | grep -q -- '--workspace needs a pion.toml workspace' || { echo "FAIL: solo check --workspace msg: $SOLO_C" >&2; exit 1; }
+  echo "$SOLO_L" | grep -q -- '--workspace needs a pion.toml workspace' || { echo "FAIL: solo lint --workspace msg: $SOLO_L" >&2; exit 1; }
+
+  # 10. [P2-7] Hybrid workspace build omits "." when default-members = ["sub_bin"].
+  HYB_BIN_WS="$TMP_DIR/hyb_bin_dm_ws"
+  mkdir -p "$HYB_BIN_WS/src" "$HYB_BIN_WS/sub_bin/src"
+  cat > "$HYB_BIN_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root_bin"
+version = "0.1.0"
+
+[workspace]
+members = ["sub_bin"]
+default-members = ["sub_bin"]
+EOF
+  cat > "$HYB_BIN_WS/src/main.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, "from_hyb_root")
+}
+EOF
+  cat > "$HYB_BIN_WS/sub_bin/pion.toml" <<'EOF'
+[package]
+name = "sub_bin"
+version = "0.1.0"
+EOF
+  cat > "$HYB_BIN_WS/sub_bin/src/main.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, "from_sub_bin")
+}
+EOF
+  "$PIONC" build "$HYB_BIN_WS" -o "$TMP_DIR/hyb_sub_out"
+  [ "$("$TMP_DIR/hyb_sub_out")" = "from_sub_bin" ] || { echo "FAIL: hybrid build omitting '.' did not build sub_bin" >&2; exit 1; }
+  cat > "$HYB_BIN_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root_bin"
+version = "0.1.0"
+
+[workspace]
+members = ["sub_bin"]
+default-members = ["."]
+EOF
+  "$PIONC" build "$HYB_BIN_WS" -o "$TMP_DIR/hyb_root_out"
+  [ "$("$TMP_DIR/hyb_root_out")" = "from_hyb_root" ] || { echo "FAIL: hybrid build with '.' did not build root" >&2; exit 1; }
+
+  # 11. [P2-8] Invalid default-members is rejected even under --workspace and -p.
+  cat > "$HYB_WS/pion.toml" <<'EOF'
+[package]
+name = "hyb_root"
+version = "0.1.0"
+
+[workspace]
+members = ["sub"]
+default-members = ["outside"]
+EOF
+  set +e
+  BAD_DM_WS_T="$("$PIONC" test --workspace --json "$HYB_WS" 2>&1)"
+  BAD_DM_WS_T_RC=$?
+  BAD_DM_WS_C="$("$PIONC" check --workspace --json "$HYB_WS" 2>&1)"
+  BAD_DM_WS_C_RC=$?
+  BAD_DM_P_T="$("$PIONC" test -p hyb_sub --json "$HYB_WS" 2>&1)"
+  BAD_DM_P_T_RC=$?
+  BAD_DM_P_B="$("$PIONC" build -p hyb_sub "$HYB_WS" -o "$TMP_DIR/bad_dm_b" 2>&1)"
+  BAD_DM_P_B_RC=$?
+  set -e
+  [ "$BAD_DM_WS_T_RC" -ne 0 ] && [ "$BAD_DM_WS_C_RC" -ne 0 ] && [ "$BAD_DM_P_T_RC" -ne 0 ] && [ "$BAD_DM_P_B_RC" -ne 0 ] || { echo "FAIL: invalid default-members must be rejected under --workspace and -p" >&2; exit 1; }
+  echo "$BAD_DM_WS_T" | grep -q 'not a member of \[workspace\].members' || { echo "FAIL: --workspace bad default-members error: $BAD_DM_WS_T" >&2; exit 1; }
+
+  # 12. [R2-1] Standalone package build --locked rejects stale pion.lock after removing a git dep, and build prunes it.
+  SOLO_LOCK_PKG="$TMP_DIR/solo_lock_pkg"
+  mkdir -p "$SOLO_LOCK_PKG/src"
+  cat > "$SOLO_LOCK_PKG/pion.toml" <<EOF
+[package]
+name = "solo_lock"
+version = "0.1.0"
+
+[dependencies]
+gdep = { git = "file://$DM_GIT_SRC" }
+EOF
+  cat > "$SOLO_LOCK_PKG/src/main.pion" <<'EOF'
+import "gdep"
+fn main(w : World) -> Unit {
+  io_println(w, gdep::gval().to_string())
+}
+EOF
+  "$PIONC" build "$SOLO_LOCK_PKG" -o "$TMP_DIR/solo_lock_bin1"
+  grep -q 'gdep' "$SOLO_LOCK_PKG/pion.lock" || { echo "FAIL: solo_lock pion.lock missing gdep" >&2; exit 1; }
+  # Remove git dep from standalone package.
+  cat > "$SOLO_LOCK_PKG/pion.toml" <<'EOF'
+[package]
+name = "solo_lock"
+version = "0.1.0"
+EOF
+  cat > "$SOLO_LOCK_PKG/src/main.pion" <<'EOF'
+fn main(w : World) -> Unit {
+  io_println(w, "no_dep")
+}
+EOF
+  set +e
+  SOLO_LOCKED_OUT="$("$PIONC" build --locked "$SOLO_LOCK_PKG" -o "$TMP_DIR/solo_lock_bin2" 2>&1)"
+  SOLO_LOCKED_RC=$?
+  set -e
+  [ "$SOLO_LOCKED_RC" -ne 0 ] || { echo "FAIL: standalone build --locked must fail after removing dep" >&2; exit 1; }
+  echo "$SOLO_LOCKED_OUT" | grep -q 'pion.lock is out of date' || { echo "FAIL: standalone build --locked error: $SOLO_LOCKED_OUT" >&2; exit 1; }
+  "$PIONC" build "$SOLO_LOCK_PKG" -o "$TMP_DIR/solo_lock_bin2"
+  if grep -q 'gdep' "$SOLO_LOCK_PKG/pion.lock"; then
+    echo "FAIL: standalone build did not prune stale gdep from pion.lock" >&2
+    exit 1
+  fi
+
+  # 13. [R2-2] Workspace with default-members = [] surfaces exact manifest line error under --workspace (not "needs a pion.toml workspace").
+  EMPTY_DM_WS="$TMP_DIR/empty_dm_ws"
+  mkdir -p "$EMPTY_DM_WS/a/src"
+  cat > "$EMPTY_DM_WS/pion.toml" <<'EOF'
+[workspace]
+members = ["a"]
+default-members = []
+EOF
+  cat > "$EMPTY_DM_WS/a/pion.toml" <<'EOF'
+[package]
+name = "a"
+version = "0.1.0"
+EOF
+  cat > "$EMPTY_DM_WS/a/src/lib.pion" <<'EOF'
+pub fn ok() -> Int { 1 }
+EOF
+  set +e
+  EDM_C="$("$PIONC" check --workspace --json "$EMPTY_DM_WS" 2>&1)"
+  EDM_C_RC=$?
+  EDM_T="$("$PIONC" test --workspace --json "$EMPTY_DM_WS" 2>&1)"
+  EDM_T_RC=$?
+  EDM_L="$("$PIONC" lint --workspace --json "$EMPTY_DM_WS" 2>&1)"
+  EDM_L_RC=$?
+  set -e
+  [ "$EDM_C_RC" -ne 0 ] && [ "$EDM_T_RC" -ne 0 ] && [ "$EDM_L_RC" -ne 0 ] || { echo "FAIL: empty default-members --workspace must fail" >&2; exit 1; }
+  echo "$EDM_C" | grep -q 'pion.toml line 3' || { echo "FAIL: check --workspace swallowed parse error: $EDM_C" >&2; exit 1; }
+  echo "$EDM_T" | grep -q 'pion.toml line 3' || { echo "FAIL: test --workspace swallowed parse error: $EDM_T" >&2; exit 1; }
+  echo "$EDM_L" | grep -q 'pion.toml line 3' || { echo "FAIL: lint --workspace swallowed parse error: $EDM_L" >&2; exit 1; }
+}
+
 e2e_pair workspace_cases parallel_checks
-echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, negative check)"
+default_members_cases
+echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, default-members/--workspace, negative check)"
