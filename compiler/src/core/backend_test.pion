@@ -6370,15 +6370,15 @@ test "p82e_generic_wrapper_intmap_mono_vmap" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, true, false, []).ssa
   // Concrete monomorphized vmap symbols must be generated for all 3 value types
-  assert_true(ssa.contains("$pion_vmap_new_pkg_p82e_vm_Int_Int"), ssa)
-  assert_true(ssa.contains("$pion_vmap_set_pkg_p82e_vm_Int_Int"), ssa)
-  assert_true(ssa.contains("$pion_vmap_drop_pkg_p82e_vm_Int_Int"), ssa)
-  assert_true(ssa.contains("$pion_vmap_new_pkg_p82e_vm_Int_String"), ssa)
-  assert_true(ssa.contains("$pion_vmap_set_pkg_p82e_vm_Int_String"), ssa)
-  assert_true(ssa.contains("$pion_vmap_drop_pkg_p82e_vm_Int_String"), ssa)
-  assert_true(ssa.contains("$pion_vmap_new_pkg_p82e_vm_Int_Bool"), ssa)
-  assert_true(ssa.contains("$pion_vmap_set_pkg_p82e_vm_Int_Bool"), ssa)
-  assert_true(ssa.contains("$pion_vmap_drop_pkg_p82e_vm_Int_Bool"), ssa)
+  assert_true(ssa.contains("weak function l $pion_vmap_new_vm_Int_Int("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_set_vm_Int_Int("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_drop_vm_Int_Int("), ssa)
+  assert_true(ssa.contains("weak function l $pion_vmap_new_vm_Int_String("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_set_vm_Int_String("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_drop_vm_Int_String("), ssa)
+  assert_true(ssa.contains("weak function l $pion_vmap_new_vm_Int_Bool("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_set_vm_Int_Bool("), ssa)
+  assert_true(ssa.contains("weak function $pion_vmap_drop_vm_Int_Bool("), ssa)
   // Every call from main must target a concrete __mono_* specialization, never the erased wrapper
   let funcs = ssa.split("function ")
   let mut main_fn = ""
@@ -22307,6 +22307,117 @@ test "string literals: weak content-named rodata on multi_pkg/unit_mode native, 
   let wasm_ssa = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
   assert_true(wasm_ssa.contains("\nsection \".rodata\" data $pion_str_"), wasm_ssa)
   assert_true(!wasm_ssa.contains("weak section") && !wasm_ssa.contains("$pion_str_h"), wasm_ssa)
+}
+
+///|
+/// Text of the function whose header contains `head` (header line to its `}`).
+fn wsynth_fn_text(ssa : String, head : String) -> String {
+  let lines = ssa.split("\n")
+  let sb = StringBuilder()
+  let mut inside = false
+  let mut i = 0
+  while i < lines.length() {
+    let l = lines[i]
+    if !inside && l.contains(head) && l.ends_with("{") {
+      inside = true
+    }
+    if inside {
+      sb.write_string(l)
+      sb.write_string("\n")
+      if l == "}" {
+        break
+      }
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+test "synth helpers: weak canonical vmap / int_to_str_radix on multi_pkg/unit_mode native, local on single-pkg and wasm32" {
+  let src_a =
+    #|pub struct Pt {
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|pub fn main() -> Int {
+    #|  let m : Map[Int, Int] = Map::new()
+    #|  m.set(1, 2)
+    #|  let k : Map[Pt, Int] = Map::new()
+    #|  k.set(Pt::{ x: 1, y: 2 }, 3)
+    #|  let s = (255).to_string(radix=16)
+    #|  if m.get(1).unwrap_or(0) == 2 && k.contains(Pt::{ x: 1, y: 2 }) && s == "ff" { 0 } else { 1 }
+    #|}
+  let src_b =
+    #|pub struct Pt {
+    #|  x : Int
+    #|}
+    #|pub fn main() -> Int {
+    #|  let m : Map[Int, Int] = Map::new()
+    #|  m.set(3, 4)
+    #|  let k : Map[Pt, Int] = Map::new()
+    #|  k.set(Pt::{ x: 1 }, 3)
+    #|  let s = (8).to_string(radix=2)
+    #|  if m.contains(3) && k.contains(Pt::{ x: 1 }) && s == "1000" { 0 } else { 1 }
+    #|}
+  let ops = ["get_or", "drop", "new", "grow", "set", "try_get", "get", "has", "remove", "clear", "copy", "keys"]
+  // 1. Single-package non-unit native keeps local helpers and the local names.
+  let cr = check_source_files_full("wsa", ["main.pion"], [src_a])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let single_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(single_ssa.contains("\nfunction $pion_vmap_set_vm_Int_Int("), single_ssa)
+  assert_true(single_ssa.contains("\nfunction l $__pion_int_to_str_radix("), single_ssa)
+  assert_true(!single_ssa.contains("weak function "), single_ssa)
+  // 2. Two native packages: every helper is `weak`, package-independent for the same
+  //    `Map[K, V]` (byte-identical bodies, so the linker may keep either copy),
+  //    and package-qualified for each package's own key type.
+  let cr_a = check_source_files_with_imports("wsa", ["main.pion"], [src_a], [], true)
+  let cr_b = check_source_files_with_imports("wsb", ["main.pion"], [src_b], [], true)
+  assert_true(cr_a.diagnostics.length() == 0 && cr_b.diagnostics.length() == 0, check_result_to_json(cr_b.diagnostics))
+  let a_ssa = emit_qbe_package_multi(cr_a.pkg, cr_a.tc, false, true, []).ssa
+  let b_ssa = emit_qbe_package_multi(cr_b.pkg, cr_b.tc, true, true, []).ssa
+  let a_rel = emit_qbe_package_multi(cr_a.pkg, cr_a.tc, true, true, []).ssa
+  let mut oi = 0
+  while oi < ops.length() {
+    let head = "$pion_vmap_" + ops[oi] + "_vm_Int_Int("
+    if ops[oi] != "get_or" {
+      let ta = wsynth_fn_text(a_rel, head)
+      assert_true(ta.starts_with("weak function "), a_rel)
+      assert_true(ta == wsynth_fn_text(b_ssa, head), ta + "\n---\n" + b_ssa)
+      assert_true(wsynth_fn_text(a_ssa, head).starts_with("weak function "), a_ssa)
+    }
+    oi = oi + 1
+  }
+  assert_true(!a_ssa.contains("vm_pkg_") && !b_ssa.contains("$pion_vmap_set_pkg_"), a_ssa)
+  assert_true(!a_ssa.contains("\nfunction $pion_vmap_") && !a_ssa.contains("\nfunction l $pion_vmap_"), a_ssa)
+  assert_true(a_ssa.contains("weak function $pion_vmap_set_vm_0L7_wsa__Pt_Int("), a_ssa)
+  assert_true(b_ssa.contains("weak function $pion_vmap_set_vm_0L7_wsb__Pt_Int("), b_ssa)
+  let ra = wsynth_fn_text(a_rel, "$__pion_int_to_str_radix(")
+  assert_true(ra.starts_with("weak function l $__pion_int_to_str_radix("), a_rel)
+  assert_true(ra == wsynth_fn_text(b_ssa, "$__pion_int_to_str_radix("), b_ssa)
+  // 3. Unit mode (one object per file) emits the same weak helpers.
+  let prep = PreparedPackage::{
+    pkg: cr.pkg,
+    tc: cr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0],
+    const_init_order: cr.tc.const_init_order,
+    has_main: true,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
+    embed_units: Map([]),
+  }
+  let unit_ssa = emit_qbe_unit(prep, 0, false)
+  assert_true(unit_ssa.contains("weak function $pion_vmap_set_vm_Int_Int("), unit_ssa)
+  assert_true(unit_ssa.contains("weak function l $__pion_int_to_str_radix("), unit_ssa)
+  // 4. Wasm32 keeps local helpers and package-prefixed names even in multi_pkg mode.
+  let wasm_ssa = emit_qbe_package_multi_for_target(cr_a.pkg, cr_a.tc, false, true, [], true).ssa
+  assert_true(wasm_ssa.contains("\nfunction $pion_vmap_set_pkg_wsa_vm_Int_Int("), wasm_ssa)
+  assert_true(wasm_ssa.contains("\nfunction l $__pion_int_to_str_radix("), wasm_ssa)
+  assert_true(!wasm_ssa.contains("weak function "), wasm_ssa)
 }
 
 ///|

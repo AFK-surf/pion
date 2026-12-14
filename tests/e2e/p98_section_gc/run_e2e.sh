@@ -1226,7 +1226,19 @@ pub fn run_a(x : String, n : Int) -> String {
   let s = b.tag_with("other", "A", fn(v : String) -> String { v + "!" })
   let e1 = lib::pair_eq(s, s)
   let e2 = lib::pair_eq(n, 7)
-  s + "#" + (e1 + e2).to_string()
+  s + "#" + (e1 + e2).to_string() + "#" + tally(n, 2)
+}
+EOF
+
+# A second unit of pkg_a: synthesized `Map[Int, Int]` / radix helpers used from
+# several objects and packages (weak, one copy after the link).
+cat > "$WMONO_WS/pkg_a/src/tally.pion" << 'EOF'
+pub fn tally(n : Int, mul : Int) -> String {
+  let m : Map[Int, Int] = Map::new()
+  m.set(n, n * mul)
+  m.set(n + 1, 1)
+  m.remove(n + 1)
+  m.get(n).unwrap_or(-1).to_string() + ":" + (n + 8).to_string(radix=16) + ":" + m.keys().length().to_string()
 }
 EOF
 
@@ -1247,7 +1259,9 @@ pub fn run_b(x : String, n : Int) -> String {
   let s = b.tag_with("lo", "B", fn(v : String) -> String { v + "?" })
   let e1 = lib::pair_eq(s, "nope")
   let e2 = lib::pair_eq(n, 9)
-  s + "#" + (e1 + e2).to_string()
+  let m : Map[Int, Int] = Map::new()
+  m.set(n, n * 3)
+  s + "#" + (e1 + e2).to_string() + "#" + m.get(n).unwrap_or(-1).to_string() + ":" + (n + 8).to_string(radix=16)
 }
 EOF
 
@@ -1273,7 +1287,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-WMONO_EXPECT="A:hi!#2|B=:lo?#1"
+WMONO_EXPECT="A:hi!#2#14:f:1|B=:lo?#1#27:11"
 WMONO_DEV="$TMP/wmono_dev"
 WMONO_REL="$TMP/wmono_rel"
 WMONO_ASM="$TMP/wmono_asm"
@@ -1306,6 +1320,7 @@ fi
 
 if [ "$IS_NATIVE_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
   WMONO_OBJ_CNT=0
+  WVMAP_OBJ_CNT=0
   for obj in "$WMONO_CAS"/obj/*.o; do
     [ -f "$obj" ] || continue
     if [ "$UNAME_S" = "Darwin" ]; then
@@ -1317,7 +1332,23 @@ if [ "$IS_NATIVE_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
         WMONO_OBJ_CNT=$((WMONO_OBJ_CNT + 1))
       fi
     fi
+    if [ "$UNAME_S" = "Darwin" ]; then
+      if nm -m "$obj" 2>/dev/null | grep -E "weak private external _pion_vmap_set_vm_Int_Int$" >/dev/null 2>&1; then
+        WVMAP_OBJ_CNT=$((WVMAP_OBJ_CNT + 1))
+      fi
+    elif nm "$obj" 2>/dev/null | grep -E " [Ww] pion_vmap_set_vm_Int_Int$" >/dev/null 2>&1; then
+      WVMAP_OBJ_CNT=$((WVMAP_OBJ_CNT + 1))
+    fi
+    if nm "$obj" 2>/dev/null | grep -E " t _?pion_vmap_" >/dev/null 2>&1; then
+      echo "FAIL: p98 weak vmap: local vmap helper in $obj" >&2
+      nm "$obj" | grep pion_vmap_ >&2
+      exit 1
+    fi
   done
+  if [ "$WVMAP_OBJ_CNT" -lt 2 ]; then
+    echo "FAIL: p98 weak vmap expected >= 2 .o files with a weak pion_vmap_set_vm_Int_Int, found $WVMAP_OBJ_CNT" >&2
+    exit 1
+  fi
   if [ "$WMONO_OBJ_CNT" -lt 2 ]; then
     echo "FAIL: p98 weak mono expected >= 2 weak .o files, found $WMONO_OBJ_CNT" >&2
     exit 1
@@ -1329,7 +1360,7 @@ if [ "$IS_NATIVE_WIN" -eq 0 ] && command -v nm >/dev/null 2>&1; then
       nm "$bin" | grep -E "pion_pkg_u[0-9a-f]+_.*__mono_" >&2 || true
       exit 1
     fi
-    for sym in "tag_with__mono_" "pair_eq__mono_Int" "pair_eq__mono_String"; do
+    for sym in "tag_with__mono_" "pair_eq__mono_Int" "pair_eq__mono_String" "pion_vmap_set_vm_Int_Int$" "__pion_int_to_str_radix$"; do
       CNT="$(nm "$bin" 2>/dev/null | grep -E " [TtWw] .*${sym}" | wc -l | tr -d ' ')"
       if [ "$CNT" -ne 1 ]; then
         echo "FAIL: p98 weak mono expected 1 definition of '${sym}' in $bin, found $CNT" >&2
@@ -1363,6 +1394,6 @@ if [ ! -s "$WMONO_WASM" ]; then
   echo "FAIL: p98 weak mono wasm32 output missing or empty" >&2
   exit 1
 fi
-echo "[PASS] p98: cross-package weak mono dedup (dev + --release + PION_NO_DIRECT_OBJ=1 + nm unique + wasm32)"
+echo "[PASS] p98: cross-package weak mono + vmap/radix helper dedup (dev + --release + PION_NO_DIRECT_OBJ=1 + nm unique + wasm32)"
 
 echo "ALL p98_section_gc CHECKS PASSED!"
