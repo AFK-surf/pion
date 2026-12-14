@@ -1,0 +1,170 @@
+///| std/fetch cancellation: an `Abort` handle another thread cancels
+///| (`abort_cancel`) to end a request blocked on the network at once.
+///|
+///| A request takes the handle with `set_abort`, which registers the waits
+///| below as function values (`AbortOps`), so a program that never calls it
+///| links none of this. Each blocking wait binds a waker to the handle for its
+///| own duration: the TLS connection's `tls::TlsWaker` around a TLS read, a
+///| `net::WakeHandle` attached to the plain socket's poller around a poll. The
+///| order that keeps `abort_cancel` from waking a closed or reused descriptor:
+///| the waker is bound under the handle's lock, the flag is read after it (so
+///| a cancel either sees the waker or was seen first), and the waker is
+///| unbound under the lock before it (or its connection) is closed.
+
+import "tls"
+import "net"
+
+/// A cancellation handle, `Send`: share it with the thread that may cancel.
+/// One handle may be given to any number of requests, one after another or
+/// at the same time (`abort_cancel` ends all of them); once cancelled it
+/// stays cancelled, and a request given it later fails with `Aborted` before
+/// connecting.
+pub struct Abort {
+  priv cancelled : AtomicInt
+  priv wakers : Mutex[AbortWakers]
+}
+
+/// The wakers of the waits blocked right now, `ids[i]` naming `ws[i]`.
+struct AbortWakers {
+  mut next : Int
+  ids : Array[Int]
+  ws : Array[AbortWaker]
+}
+
+enum AbortWaker {
+  Tls(tls::TlsWaker)
+  Net(net::WakeHandle)
+}
+
+/// `set_abort`'s handle and the two blocking waits run with a waker bound:
+/// a TLS read (`ms` as for `tls_read_bytes_result`; `Woken` once the handle
+/// is cancelled) and a poll of a plain socket's poller (`Ready(0)` once
+/// cancelled); either way the caller's next budget check reports `Aborted`.
+/// The other checks
+/// are the time budget's, a cancelled request having none left (`aborting`),
+/// and the stream and file sinks' (`live`).
+struct AbortOps {
+  a : Abort
+  tls : (World, tls::TlsConn, Int) -> tls::TlsReadResult
+  wait : (World, net::Poller, Int) -> net::WaitResult
+}
+
+/// A new, not cancelled handle.
+pub fn abort_new() -> Abort {
+  Abort::{ cancelled: AtomicInt::new(0), wakers: Mutex::new(AbortWakers::{ next: 0, ids: [], ws: [] }) }
+}
+
+/// Cancels every request using `a`, from any thread: sets the flag, then wakes
+/// the waits blocked right now. A request then fails with `Aborted` at its
+/// next check: before connecting (each redirect included), before each read
+/// or write and each round of a plain-socket read or write, before and
+/// after each piece handed to `send_stream`'s callback or `download`'s file,
+/// at the end of the body, and between closing `download`'s file and
+/// renaming it into place (it removes its temporary instead); and at once
+/// out of a blocked TLS read or a blocked plain-socket poll. Not
+/// interrupted: a TCP connect or TLS handshake in progress, and a blocking
+/// TLS write; they end within their timeouts and, whatever they returned,
+/// the request is `Aborted` (no `cause`) right after. Idempotent: any number
+/// of calls from any number of threads.
+pub fn abort_cancel(w : World, a : Abort) -> Unit {
+  a.cancelled.store(1)
+  a.wakers.with_lock(fn(v : AbortWakers) -> Unit {
+    let mut i = 0
+    while i < v.ws.length() {
+      match v.ws[i] {
+        AbortWaker::Tls(t) => {
+          let _ = tls::tls_waker_wake(w, t)
+        }
+        AbortWaker::Net(h) => {
+          let _ = net::waker_wake(w, h)
+        }
+      }
+      i = i + 1
+    }
+  })
+}
+
+/// True once `abort_cancel(a)` ran (lock-free).
+pub fn abort_is_cancelled(a : Abort) -> Bool {
+  a.cancelled.load() != 0
+}
+
+/// Makes `req` end with `Aborted` when `a` is cancelled (see `abort_cancel`).
+/// A program that never calls it links none of the cancellation code.
+pub fn set_abort(req : Request, a : Abort) -> Unit {
+  req.abort = Some(AbortOps::{
+    a: a,
+    tls: fn(w : World, t : tls::TlsConn, ms : Int) -> tls::TlsReadResult { abort_tls_read(w, a, t, ms) },
+    wait: fn(w : World, p : net::Poller, ms : Int) -> net::WaitResult { abort_wait(w, a, p, ms) },
+  })
+}
+
+/// Detaches `req` from its `Abort` (undoes `set_abort`).
+pub fn clear_abort(req : Request) -> Unit {
+  req.abort = None
+}
+
+fn abort_bind(a : Abort, wk : AbortWaker) -> Int {
+  a.wakers.with_lock(fn(v : AbortWakers) -> Int {
+    v.next = v.next + 1
+    v.ids.push(v.next)
+    v.ws.push(wk)
+    v.next
+  })
+}
+
+fn abort_unbind(a : Abort, id : Int) -> Unit {
+  a.wakers.with_lock(fn(v : AbortWakers) -> Unit {
+    match v.ids.index_of(id) {
+      Some(i) => {
+        let _ = v.ids.remove(i)
+        let _ = v.ws.remove(i)
+      }
+      None => ()
+    }
+  })
+}
+
+/// A TLS read with `t`'s waker bound to `a` (unbound before returning, so
+/// before the caller can close `t`); `Woken` once `a` is cancelled, whatever
+/// the read returned (the caller's budget check then reports `Aborted`).
+fn abort_tls_read(w : World, a : Abort, t : tls::TlsConn, ms : Int) -> tls::TlsReadResult {
+  let id = abort_bind(a, AbortWaker::Tls(tls::tls_waker(t)))
+  // A cancel before the bind was not seen by it: read the flag after.
+  let r = if a.cancelled.load() != 0 {
+    tls::TlsReadResult::Woken
+  } else {
+    tls::tls_read_bytes_result(w, t, READ_CHUNK, ms)
+  }
+  abort_unbind(a, id)
+  if a.cancelled.load() != 0 {
+    return tls::TlsReadResult::Woken
+  }
+  r
+}
+
+/// A poll of `p` with a waker attached for its duration and bound to `a`;
+/// the waker is unbound, then detached and closed before returning.
+/// `Ready(0)` once `a` is cancelled; `Error` (a failed poll) when no waker
+/// can be opened.
+fn abort_wait(w : World, a : Abort, p : net::Poller, ms : Int) -> net::WaitResult {
+  if a.cancelled.load() != 0 {
+    return net::WaitResult::Ready(0)
+  }
+  let h = match net::poller_waker_new(w, p) {
+    Ok(h) => h
+    Err(_) => return net::WaitResult::Error
+  }
+  let id = abort_bind(a, AbortWaker::Net(h))
+  let r = if a.cancelled.load() != 0 {
+    net::WaitResult::Timeout
+  } else {
+    net::poller_wait_result(w, p, ms)
+  }
+  abort_unbind(a, id)
+  net::waker_close(w, p, h)
+  if a.cancelled.load() != 0 {
+    return net::WaitResult::Ready(0)
+  }
+  r
+}

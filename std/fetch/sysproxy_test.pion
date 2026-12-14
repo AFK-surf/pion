@@ -1,0 +1,191 @@
+///| std/fetch pure tests of `use_system_proxy`'s parsing (WinHTTP proxy and
+///| bypass lists, the macOS form) and its order (environment first), and of
+///| the `Abort` handle without a network. Blocked requests cancelled from
+///| another thread run in `e2e/run_e2e.sh`.
+
+fn surl(s : String) -> Url {
+  match parse_url(s) {
+    Ok(u) => u
+    Err(e) => panic("parse_url " + s + ": " + e)
+  }
+}
+
+fn opt(o : Option[String]) -> String {
+  match o {
+    Some(s) => s
+    None => "-"
+  }
+}
+
+fn picked(r : Result[Option[Url], String]) -> String {
+  match r {
+    Ok(Some(u)) => u.host + ":" + u.port.to_string()
+    Ok(None) => "direct"
+    Err(e) => "error: " + e
+  }
+}
+
+test "parse_winhttp_proxy_list: one proxy, per-scheme lists, prefixes and ports" {
+  let cases = [
+    ("proxy.corp:8080", "http", "proxy.corp:8080"),
+    ("proxy.corp:8080", "https", "proxy.corp:8080"),
+    ("proxy.corp", "https", "proxy.corp:80"),
+    ("http=h1:81;https=h2:82", "http", "h1:81"),
+    ("http=h1:81;https=h2:82", "https", "h2:82"),
+    ("https=h2:82;http=h1:81", "https", "h2:82"),
+    ("HTTPS=h2:82", "https", "h2:82"),
+    ("http=h1:81", "https", "-"),
+    ("ftp=f:21;socks=s:1080", "http", "-"),
+    ("all:3128;https=sec:443", "https", "sec:443"),
+    ("https=sec:443 all:3128", "http", "all:3128"),
+    ("  http=h1:81 ;; https=h2:82  ", "https", "h2:82"),
+    ("http=http://h1:81/", "http", "h1:81"),
+    ("https://tls-proxy:443", "https", "-"),
+    ("socks=s:1080;fallback:8000", "https", "fallback:8000"),
+    ("[2001:db8::1]:8080", "http", "[2001:db8::1]:8080"),
+    ("[2001:db8::1]", "http", "[2001:db8::1]:80"),
+    ("http=;https=", "http", "-"),
+    ("", "http", "-"),
+    (":8080", "http", "-"),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (list, scheme, want) = cases[i]
+    let got = opt(parse_winhttp_proxy_list(list, scheme))
+    debug_assert(got == want, "`" + list + "` " + scheme + ": " + got + ", want " + want)
+    i = i + 1
+  }
+}
+
+test "sysproxy_bypass_matches: <local>, wildcards, suffixes, CIDR, exact" {
+  let yes = [
+    ("<local>", "intranet"),
+    ("*.corp.example", "a.corp.example"),
+    ("*.corp.example", "a.b.corp.example"),
+    (".corp.example", "corp.example"),
+    (".corp.example", "x.corp.example"),
+    ("10.*", "10.1.2.3"),
+    ("*", "anything.example"),
+    ("192.168.0.0/16", "192.168.4.5"),
+    ("169.254/16", "169.254.1.1"),
+    ("10/8", "10.200.0.1"),
+    ("fd00::/8", "fd12::1"),
+    ("[::1]", "::1"),
+    ("::1", "::1"),
+    ("Host.Example", "host.example"),
+    ("a.example; b.example", "b.example"),
+    ("a.example,b.example", "b.example"),
+    ("*.local, 169.254/16", "printer.local"),
+    ("*ample.com", "example.com"),
+  ]
+  let no = [
+    ("<local>", "intranet.corp"),
+    ("<local>", "::1"),
+    ("<local>", "10.0.0.1"),
+    ("*.corp.example", "corp.example"),
+    ("*.corp.example", "corp.example.evil"),
+    (".corp.example", "xcorp.example"),
+    ("10.*", "110.1.2.3"),
+    ("192.168.0.0/16", "192.169.0.1"),
+    ("169.254/16", "169.255.0.1"),
+    ("host.example", "sub.host.example"),
+    ("", "host.example"),
+    ("fd00::/8", "fe80::1"),
+  ]
+  let mut i = 0
+  while i < yes.length() {
+    debug_assert(sysproxy_bypass_matches(yes[i].0, yes[i].1), "`" + yes[i].0 + "` should exempt " + yes[i].1)
+    i = i + 1
+  }
+  i = 0
+  while i < no.length() {
+    debug_assert(!sysproxy_bypass_matches(no[i].0, no[i].1), "`" + no[i].0 + "` should not exempt " + no[i].1)
+    i = i + 1
+  }
+}
+
+test "system_proxy_impl: settings text, bypass, scheme" {
+  let mac = "http=webproxy:8080;https=secproxy:8443;\n<local>;*.local;169.254/16;"
+  debug_assert(picked(system_proxy_impl(surl("http://api.example/x"), mac)) == "webproxy:8080", "macOS http")
+  debug_assert(picked(system_proxy_impl(surl("https://api.example/x"), mac)) == "secproxy:8443", "macOS https")
+  debug_assert(picked(system_proxy_impl(surl("https://printer.local/"), mac)) == "direct", "exception list")
+  debug_assert(picked(system_proxy_impl(surl("http://intranet/"), mac)) == "direct", "simple host names")
+  debug_assert(picked(system_proxy_impl(surl("http://169.254.3.4/"), mac)) == "direct", "short CIDR")
+  let win = "corp-proxy:3128\n<local>;*.corp.example"
+  debug_assert(picked(system_proxy_impl(surl("https://www.example.com/"), win)) == "corp-proxy:3128", "WinHTTP single proxy")
+  debug_assert(picked(system_proxy_impl(surl("https://git.corp.example/"), win)) == "direct", "WinHTTP bypass")
+  debug_assert(picked(system_proxy_impl(surl("https://www.example.com/"), "")) == "direct", "no settings")
+  debug_assert(picked(system_proxy_impl(surl("https://www.example.com/"), "http=h:1")) == "direct", "no https entry, no bypass line")
+  debug_assert(picked(system_proxy_impl(surl("http://www.example.com/"), "http=h:1")) == "h:1", "no bypass line")
+  debug_assert(picked(system_proxy_impl(surl("http://www.example.com/"), "http=h:99999")).starts_with("error: "), "a bad port is an error")
+}
+
+test "proxy_from_system_impl: the environment first, the system only when it is silent" {
+  let calls = [0]
+  let sys = fn() -> String {
+    calls[0] = calls[0] + 1
+    "http=sys:1;https=sys:2\n<local>"
+  }
+  let u = surl("https://api.example/")
+  let h = surl("http://api.example/")
+  debug_assert(picked(proxy_from_system_impl(u, env_of([]), sys)) == "sys:2", "no variables: system")
+  debug_assert(picked(proxy_from_system_impl(h, env_of([]), sys)) == "sys:1", "no variables: system (http)")
+  debug_assert(calls[0] == 2, "system read when the environment is silent")
+  debug_assert(picked(proxy_from_system_impl(u, env_of([("https_proxy", "envp:3")]), sys)) == "envp:3", "https_proxy wins")
+  debug_assert(picked(proxy_from_system_impl(u, env_of([("ALL_PROXY", "allp:4")]), sys)) == "allp:4", "ALL_PROXY wins")
+  debug_assert(picked(proxy_from_system_impl(u, env_of([("https_proxy", "")]), sys)) == "direct", "an empty variable disables")
+  debug_assert(picked(proxy_from_system_impl(u, env_of([("no_proxy", ".example")]), sys)) == "direct", "no_proxy exempts")
+  debug_assert(calls[0] == 2, "system not read when the environment decides")
+  // no_proxy that does not match, and a variable for the other scheme only,
+  // leave the decision to the system.
+  debug_assert(picked(proxy_from_system_impl(u, env_of([("no_proxy", "other.test"), ("http_proxy", "envp:5")]), sys)) == "sys:2", "silent for https")
+  debug_assert(picked(proxy_from_system_impl(surl("http://intranet/"), env_of([]), sys)) == "direct", "system bypass")
+  debug_assert(calls[0] == 4, "system read twice more")
+  match proxy_from_system_impl(u, env_of([("https_proxy", "socks5://s:1")]), sys) {
+    Ok(_) => debug_assert(false, "socks proxy accepted")
+    Err(e) => debug_assert(e.contains("socks5"), e)
+  }
+  // proxy_from_env_impl kept its answers (it shares the selection).
+  debug_assert(picked(proxy_from_env_impl(u, env_of([("https_proxy", ""), ("all_proxy", "a:1")]))) == "direct", "env: empty disables")
+  debug_assert(picked(proxy_from_env_impl(u, env_of([("no_proxy", "api.example"), ("https_proxy", "p:1")]))) == "direct", "env: no_proxy")
+  debug_assert(picked(proxy_from_env_impl(u, env_of([("all_proxy", "a:1")]))) == "a:1", "env: all_proxy")
+  debug_assert(picked(proxy_from_env_impl(u, env_of([]))) == "direct", "env: none")
+}
+
+test "Abort: idempotent cancel from many threads, then every request fails before connecting" (w : World) {
+  let a = abort_new()
+  debug_assert(!abort_is_cancelled(a), "new handle")
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < 16 {
+      spawn(s, fn() -> Unit {
+        abort_cancel(w, a)
+        abort_cancel(w, a)
+      })
+      k = k + 1
+    }
+  })
+  debug_assert(abort_is_cancelled(a), "cancelled")
+  // Port 1 refuses connections: Aborted (not Connect) proves no connect ran.
+  let urls = ["https://127.0.0.1:1/", "http://127.0.0.1:1/"]
+  let mut i = 0
+  while i < urls.length() {
+    let r = request("GET", urls[i])
+    no_proxy(r)
+    set_abort(r, a)
+    match send(w, r) {
+      Ok(_) => debug_assert(false, "sent although cancelled")
+      Err(e) => debug_assert(e.kind == ErrorKind::Aborted && e.message == "request aborted" && e.cause is None, urls[i] + ": " + e.to_string())
+    }
+    i = i + 1
+  }
+  let m = minimal("GET", "https://127.0.0.1:1/")
+  set_abort(m, a)
+  debug_assert(send(w, m) is Err(_), "minimal() too")
+  clear_abort(m)
+  match send(w, m) {
+    Ok(_) => debug_assert(false, "port 1 answered")
+    Err(e) => debug_assert(e.kind != ErrorKind::Aborted, "clear_abort detaches: " + e.to_string())
+  }
+  debug_assert(kind_name(ErrorKind::Aborted) == "aborted", "kind name")
+}

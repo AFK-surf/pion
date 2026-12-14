@@ -10,8 +10,10 @@
 ///| `GET` without a body, 307/308 keep both, credentials dropped across
 ///| origins, loops refused); connect / total / read-idle timeouts reported as
 ///| distinct errors; curl-style proxy environment (`use_env_proxy`) or an
-///| explicit proxy (`set_proxy`), `CONNECT` for HTTPS; and bounded-memory
-///| streaming to a callback or to a file (temporary file, then rename).
+///| explicit proxy (`set_proxy`), or the system's settings (`use_system_proxy`),
+///| `CONNECT` for HTTPS; bounded-memory streaming to a callback or to a file
+///| (temporary file, then rename); and cancellation from another thread
+///| (`Abort`, `set_abort`).
 ///|
 ///| `request()` has the same defaults as `get` (plain HTTP allowed, redirects
 ///| followed, proxy environment read). `minimal()` is not an alias of it: HTTPS
@@ -84,6 +86,8 @@ pub struct Request {
   /// `minimal()`, which hands a body over as it came; `request()` refuses a
   /// coded 2xx body it did not ask for; `accept_gzip` decodes gzip.
   priv mut coded : Option[(Request, Int, Headers, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]]
+  /// The cancellation handle and its blocking waits (`set_abort`).
+  priv mut abort : Option[AbortOps]
 }
 
 /// The final response. `headers` keeps wire order, case and repeated names;
@@ -132,7 +136,8 @@ pub enum ErrorKind {
   Protocol
   /// Socket or file I/O failed.
   Io
-  /// A `send_stream` callback returned `Err`.
+  /// A `send_stream` callback returned `Err`, or the request's `Abort`
+  /// (`set_abort`) was cancelled.
   Aborted
   /// A plain `http://` URL (or a redirect to one) without `allow_http`.
   HttpNotAllowed
@@ -279,6 +284,7 @@ pub fn minimal(method : String, url : String) -> Request {
     proxy: None,
     plain: None,
     coded: None,
+    abort: None,
   }
 }
 
@@ -601,18 +607,39 @@ pub fn format_request_head_impl(
 
 // ---------------------------------------------------------------- deadlines
 
+/// The time budget of an exchange, and the request's abort hooks
+/// (`set_abort`), which every wait for the network consults.
 struct Deadline {
   start_us : Int64
   total_ms : Int
   idle_ms : Int
+  ab : Option[AbortOps]
 }
 
-fn deadline_new(total_ms : Int, idle_ms : Int) -> Deadline {
-  Deadline::{ start_us: clock_monotonic_us(), total_ms: total_ms, idle_ms: idle_ms }
+fn deadline_new(total_ms : Int, idle_ms : Int, ab : Option[AbortOps]) -> Deadline {
+  Deadline::{ start_us: clock_monotonic_us(), total_ms: total_ms, idle_ms: idle_ms, ab: ab }
+}
+
+/// True once the request's `Abort` was cancelled (a lock-free read; false
+/// without `set_abort`). A cancelled request has no time left: every check
+/// of the budget (`remaining_ms` is `0`) fails, and `total_expired` names
+/// it `Aborted`.
+fn aborting(d : Deadline) -> Bool {
+  match d.ab {
+    Some(o) => o.a.cancelled.load() != 0
+    None => false
+  }
+}
+
+fn aborted() -> FetchError {
+  ferr(ErrorKind::Aborted, "request aborted")
 }
 
 /// Milliseconds left of the total budget (`-1` = unlimited, `0` = expired).
 fn remaining_ms(d : Deadline) -> Int {
+  if aborting(d) {
+    return 0
+  }
   if d.total_ms <= 0 {
     return -1
   }
@@ -626,6 +653,9 @@ fn remaining_ms(d : Deadline) -> Int {
 }
 
 fn total_expired(d : Deadline) -> FetchError {
+  if aborting(d) {
+    return aborted()
+  }
   ferr(ErrorKind::Timeout, "request did not complete within " + d.total_ms.to_string() + " ms")
 }
 
@@ -723,6 +753,16 @@ fn plain_open(w : World, host : String, port : Int, d : Deadline, cto : Int, wha
   Ok(plain_conn(w, plain_setup(w, fd)?))
 }
 
+/// A finished handshake: the connection, or (after a cancel) closed again
+/// and `Aborted`.
+fn tls_ready(w : World, t : tls::TlsConn, d : Deadline) -> Result[Conn, FetchError] {
+  if aborting(d) {
+    tls::tls_close(w, t)
+    return Err(total_expired(d))
+  }
+  Ok(tls_conn(w, t))
+}
+
 fn tls_conn(w : World, t : tls::TlsConn) -> Conn {
   Conn::{
     fd: t.fd,
@@ -744,7 +784,7 @@ fn connect_budget(d : Deadline, connect_timeout_ms : Int) -> Result[(Int, Bool),
 }
 
 fn connect_timed_out(d : Deadline, by_total : Bool, what : String, cto : Int, detail : String) -> FetchError {
-  if by_total {
+  if by_total || aborting(d) {
     total_expired(d)
   } else {
     ferr(
@@ -767,13 +807,24 @@ fn tcp_open(
   what : ErrorKind,
 ) -> Result[Int, FetchError] {
   let (ms, by_total) = connect_budget(d, cto)?
-  match dial::tcp_connect_timeout(w, host, port, ms) {
+  let r = dial::tcp_connect_timeout(w, host, port, ms)
+  // A cancel during the connect: `Aborted` (without the dial's cause), a
+  // socket that connected meanwhile closed again.
+  if aborting(d) {
+    match r {
+      Ok(fd) => tcp_close(w, fd)
+      Err(_) => ()
+    }
+    return Err(total_expired(d))
+  }
+  match r {
     Ok(fd) => Ok(fd)
     Err(e) => {
       if ioerr::is_timed_out(e) && ms > 0 {
         let shown = if host.contains(":") { "[" + host + "]" } else { host }
         let t = connect_timed_out(d, by_total, shown + ":" + port.to_string(), cto, "")
-        return Err(FetchError::{ ..t, cause: Some(e) })
+        // (`Aborted` never carries a cause: a cancel may land right here)
+        return Err(if t.kind == ErrorKind::Aborted { t } else { FetchError::{ ..t, cause: Some(e) } })
       }
       Err(ferr_io(what, e.message, e))
     }
@@ -783,7 +834,14 @@ fn tcp_open(
 fn tls_read(w : World, t : tls::TlsConn, d : Deadline) -> Result[Chunk, FetchError] {
   while true {
     let (ms, idle) = read_budget(d)?
-    match tls::tls_read_bytes_result(w, t, READ_CHUNK, ms) {
+    // With `set_abort` the read runs with the connection's waker bound to the
+    // `Abort`, so `abort_cancel` ends it at once (`Woken`, then
+    // `read_budget` reports `Aborted`).
+    let r = match d.ab {
+      Some(o) => (o.tls)(w, t, ms)
+      None => tls::tls_read_bytes_result(w, t, READ_CHUNK, ms)
+    }
+    match r {
       tls::TlsReadResult::Data(b) => return Ok(Chunk::Data(b.to_string()))
       tls::TlsReadResult::Eof => return Ok(Chunk::Eof)
       tls::TlsReadResult::Timeout => return Err(read_timed_out(d, idle))
@@ -794,8 +852,20 @@ fn tls_read(w : World, t : tls::TlsConn, d : Deadline) -> Result[Chunk, FetchErr
   Err(unreachable())
 }
 
+/// The next bytes of a plain socket; whatever the read gave, `Aborted` once
+/// the request was cancelled (data from a peer that keeps sending, its
+/// hang-up, a failed call, a wake).
 fn plain_read(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] {
-  while true {
+  let r = plain_read_raw(w, pl, d)
+  if aborting(d) {
+    return Err(aborted())
+  }
+  r
+}
+
+fn plain_read_raw(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] {
+  // (each round, also after a wake, ends the loop once cancelled)
+  while !aborting(d) {
     pl.rbuf.reset()
     match net::tcp_read_nb_result(w, pl.fd, pl.rbuf, READ_CHUNK) {
       net::IoResult::Bytes(_) => return Ok(Chunk::Data(pl.rbuf.to_string()))
@@ -803,7 +873,7 @@ fn plain_read(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] 
       net::IoResult::Error => return Err(ferr(ErrorKind::Io, "socket read failed"))
       net::IoResult::WouldBlock => {
         let (ms, idle) = read_budget(d)?
-        match net::poller_wait_result(w, pl.poller, ms) {
+        match plain_wait(w, pl, ms, d) {
           net::WaitResult::Ready(_) => ()
           net::WaitResult::Timeout => return Err(read_timed_out(d, idle))
           net::WaitResult::Error => return Err(ferr(ErrorKind::Io, "socket poll failed"))
@@ -814,6 +884,16 @@ fn plain_read(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] 
   Err(unreachable())
 }
 
+/// One wait on the plain socket's poller: with `set_abort`, with a waker
+/// attached for the wait so `abort_cancel` ends it at once (`Ready(0)`, then
+/// the budget check reports `Aborted`).
+fn plain_wait(w : World, pl : Plain, ms : Int, d : Deadline) -> net::WaitResult {
+  match d.ab {
+    Some(o) => (o.wait)(w, pl.poller, ms)
+    None => net::poller_wait_result(w, pl.poller, ms)
+  }
+}
+
 /// Waits until the plain socket accepts more bytes, within the total budget.
 fn wait_writable(w : World, pl : Plain, d : Deadline) -> Result[Unit, FetchError] {
   let rem = remaining_ms(d)
@@ -821,7 +901,7 @@ fn wait_writable(w : World, pl : Plain, d : Deadline) -> Result[Unit, FetchError
     return Err(total_expired(d))
   }
   let _ = net::poller_mod(w, pl.poller, pl.fd, net::EV_READ | net::EV_WRITE)
-  let r = net::poller_wait_result(w, pl.poller, rem)
+  let r = plain_wait(w, pl, rem, d)
   let _ = net::poller_mod(w, pl.poller, pl.fd, net::EV_READ)
   match r {
     net::WaitResult::Ready(_) => Ok(())
@@ -830,9 +910,21 @@ fn wait_writable(w : World, pl : Plain, d : Deadline) -> Result[Unit, FetchError
   }
 }
 
+/// Writes the request on a plain socket; whatever the writes gave,
+/// `Aborted` once the request was cancelled.
 fn plain_write(w : World, pl : Plain, head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
+  let r = plain_write_raw(w, pl, head, body, d)
+  if aborting(d) {
+    return Err(aborted())
+  }
+  r
+}
+
+fn plain_write_raw(w : World, pl : Plain, head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
   let mut off = 0
-  while off < head.length() {
+  // (each round, also after a wait for writability, ends the loop once
+  // cancelled)
+  while off < head.length() && !aborting(d) {
     match net::tcp_write_nb_result(w, pl.fd, head, off) {
       net::IoResult::Bytes(n) => if n > 0 { off = off + n } else { wait_writable(w, pl, d)? }
       net::IoResult::WouldBlock => wait_writable(w, pl, d)?
@@ -840,7 +932,7 @@ fn plain_write(w : World, pl : Plain, head : String, body : Bytes, d : Deadline)
     }
   }
   off = 0
-  while off < body.length() {
+  while off < body.length() && !aborting(d) {
     match net::tcp_write_bytes_nb_result(w, pl.fd, body, off) {
       net::IoResult::Bytes(n) => if n > 0 { off = off + n } else { wait_writable(w, pl, d)? }
       net::IoResult::WouldBlock => wait_writable(w, pl, d)?
@@ -870,6 +962,10 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
     Ok(_) => ()
     Err(e) => return Err(tls_write_err(d, e))
   }
+  // (no large body after a cancel; after it, the next read's budget check)
+  if aborting(d) {
+    return Err(total_expired(d))
+  }
   if body.length() > 65536 {
     match tls::tls_write_bytes(w, t, body) {
       Ok(_) => ()
@@ -880,7 +976,7 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
 }
 
 fn tls_write_err(d : Deadline, e : String) -> FetchError {
-  if e.contains("timed out") {
+  if aborting(d) || e.contains("timed out") {
     total_expired(d)
   } else {
     ferr(ErrorKind::Tls, e)
@@ -917,10 +1013,11 @@ fn tls_over(
     alpn: [],
   }
   match tls::tls_wrap_fd_with(w, fd, u.host, u.port, cfg) {
-    Ok(t) => Ok(tls_conn(w, t))
+    Ok(t) => tls_ready(w, t, d)
     Err(e) => {
       tcp_close(w, fd)
-      if rem > 0 && e.contains("timed out") {
+      // (a cancel during the handshake: `connect_timed_out` says `Aborted`)
+      if aborting(d) || (rem > 0 && e.contains("timed out")) {
         Err(connect_timed_out(d, by_total, what, cto, e))
       } else {
         Err(ferr(ErrorKind::Tls, e))
@@ -942,16 +1039,16 @@ fn tls_open(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Resul
   if tls::tls_prefers_native_connect() {
     let cfg = tls::TlsConfig::{ verify_cert: verify, connect_timeout_ms: ms, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
     return match tls::tls_connect_with(w, u.host, u.port, cfg) {
-      Ok(t) => Ok(tls_conn(w, t))
+      Ok(t) => tls_ready(w, t, d)
       Err(e) =>
-      if e.contains("timed out") {
+      if aborting(d) || e.contains("timed out") {
         Err(connect_timed_out(d, by_total, url_host_header(u), cto, e))
       } else {
         Err(ferr(tls_connect_error_kind(e), e))
       }
     }
   }
-  let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
+  let cd = if ms > 0 { deadline_new(ms, d.idle_ms, d.ab) } else { d }
   let fd = tcp_open(w, u.host, u.port, d, cto, ErrorKind::Connect)?
   tls_over(w, fd, u, verify, cto, d, cd, by_total, url_host_header(u))
 }
@@ -999,13 +1096,15 @@ fn route_via(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Dead
 /// tunnel share the connect budget.
 fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Conn, FetchError] {
   let (ms, by_total) = connect_budget(d, cto)?
-  let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
+  let cd = if ms > 0 { deadline_new(ms, d.idle_ms, d.ab) } else { d }
   let shown = url_host_header(proxy)
   // A new error built from `e` keeps `e.cause` (the dial error of a timed-out
   // TCP connect to the proxy).
   let lift_budget = fn(e : FetchError) -> FetchError {
     if ms > 0 && e.kind == ErrorKind::Timeout {
-      FetchError::{ ..connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT"), cause: e.cause }
+      let t = connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT")
+      // (`Aborted` never carries a cause)
+      if t.kind == ErrorKind::Aborted { t } else { FetchError::{ ..t, cause: e.cause } }
     } else {
       e
     }
@@ -1330,6 +1429,11 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
       }
     }
   }
+  // (a cancel that came with the last bytes: no response, and `download`
+  // removes its temporary)
+  if aborting(d) {
+    return Err(total_expired(d))
+  }
   Ok(received)
 }
 
@@ -1437,6 +1541,9 @@ fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, 
       ),
     )
   }
+  if aborting(d) {
+    return Err(total_expired(d))
+  }
   match req.proxy {
     Some(pick) =>
     match pick(w, u, req.tls.verify_cert, req.connect_timeout_ms, d)? {
@@ -1456,7 +1563,7 @@ fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, 
 /// the final body to the sink `open_sink(status, total)` returns.
 fn perform(w : World, req : Request, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Response, FetchError] {
   validate(req)?
-  let d = deadline_new(req.timeout_ms, req.read_timeout_ms)
+  let d = deadline_new(req.timeout_ms, req.read_timeout_ms, req.abort)
   let u0 = lift(parse_url(req.url), ErrorKind::InvalidUrl)?
   let h = headers_clone(req.headers)
   if u0.has_userinfo && !headers_has(h, "Authorization") {
@@ -1560,6 +1667,17 @@ pub fn send(w : World, req : Request) -> Result[Response, FetchError] {
   })
 }
 
+/// True once the `Abort` of `set_abort` (`ab`, taken from the request) was
+/// cancelled: checked by the stream and file sinks around the caller's
+/// callbacks and before a download is renamed into place (the other checks
+/// are the time budget's, see `aborting`).
+fn cancelled(ab : Option[AbortOps]) -> Bool {
+  match ab {
+    Some(o) => o.a.cancelled.load() != 0
+    None => false
+  }
+}
+
 /// Sends `req` and hands the final body to `on_chunk` piece by piece (at most
 /// 64 KiB each, memory bounded); `Response.body` stays empty and
 /// `Response.received` counts the bytes. An `Err` from `on_chunk` stops the
@@ -1569,6 +1687,7 @@ pub fn send_stream(
   req : Request,
   on_chunk : (Bytes) -> Result[Unit, String],
 ) -> Result[Response, FetchError] {
+  let ab = req.abort
   perform(w, req, fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
     let _ = status
     let _ = total
@@ -1576,8 +1695,11 @@ pub fn send_stream(
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
         let _ = received
         let _ = t
+        if cancelled(ab) {
+          return Err(aborted())
+        }
         match on_chunk(data.to_bytes()) {
-          Ok(_) => Ok(())
+          Ok(_) => if cancelled(ab) { Err(aborted()) } else { Ok(()) }
           Err(e) => Err(ferr(ErrorKind::Aborted, e))
         }
       },
@@ -1628,6 +1750,7 @@ pub fn download(
     return Err(ferr(ErrorKind::InvalidRequest, "empty download path"))
   }
   let limit = req.max_body_bytes
+  let ab = req.abort
   perform(w, req, fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
     if status < 200 || status > 299 {
       return memory_sink(limit, total)
@@ -1642,6 +1765,9 @@ pub fn download(
     }
     Ok(Sink::{
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+        if cancelled(ab) {
+          return Err(aborted())
+        }
         let len = data.length()
         let mut off = 0
         while off < len {
@@ -1658,7 +1784,7 @@ pub fn download(
           }
         }
         on_progress(received, t)
-        Ok(())
+        if cancelled(ab) { Err(aborted()) } else { Ok(()) }
       },
       finish: fn() -> Result[Unit, FetchError] {
         if pend.used > 0 {
@@ -1674,7 +1800,11 @@ pub fn download(
           Ok(_) => ()
           Err(e) => return Err(fail_write(e))
         }
-        // On failure the common exit (`fail`) removes the temporary.
+        // The last moment a cancel can still leave `path` as it was. On
+        // failure the common exit (`fail`) removes the temporary.
+        if cancelled(ab) {
+          return Err(aborted())
+        }
         if fs_rename(w, af.path, path) {
           Ok(())
         } else {

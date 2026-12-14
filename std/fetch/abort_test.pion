@@ -1,0 +1,62 @@
+///| std/fetch `Abort` over loopback: two requests blocked on one handle at
+///| the same time, both waits provably bound before the cancel (the handle's
+///| waker list is read here), both ended by one `abort_cancel`. The TLS,
+///| download and handshake cases run in `e2e/run_e2e.sh`.
+
+/// Waits blocked on `a` right now (its bound wakers).
+fn waiting(a : Abort) -> Int {
+  a.wakers.with_lock(fn(v : AbortWakers) -> Int { v.ws.length() })
+}
+
+test "Abort: one cancel ends two requests blocked on plain sockets" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(l >= 0, "listen")
+  let port = tcp_local_port(w, l)
+  let a = abort_new()
+  let aborted_n = AtomicInt::new(0)
+  let t_cancel : Array[Int64] = [0L]
+  scope(w, fn(s : Scope) -> Unit {
+    // The server takes both requests and answers neither; it lets go once
+    // each client hung up.
+    spawn(s, fn() -> Unit {
+      let f1 = tcp_accept(w, l)
+      let f2 = tcp_accept(w, l)
+      while f1 >= 0 && tcp_read(w, f1, 4096).length() > 0 {
+      }
+      while f2 >= 0 && tcp_read(w, f2, 4096).length() > 0 {
+      }
+      tcp_close(w, f1)
+      tcp_close(w, f2)
+    })
+    let mut k = 0
+    while k < 2 {
+      spawn(s, fn() -> Unit {
+        let r = request("GET", "http://127.0.0.1:" + port.to_string() + "/held")
+        no_proxy(r)
+        r.read_timeout_ms = 30000
+        set_abort(r, a)
+        match send(w, r) {
+          Ok(_) => debug_assert(false, "a held request answered")
+          Err(e) => {
+            debug_assert(e.kind == ErrorKind::Aborted && e.cause is None, e.to_string())
+            let _ = aborted_n.fetch_add(1)
+          }
+        }
+      })
+      k = k + 1
+    }
+    // Both requests are inside their poll with a waker bound to `a`.
+    let deadline = clock_monotonic_us() + 20000000L
+    while waiting(a) < 2 && clock_monotonic_us() < deadline {
+    }
+    debug_assert(waiting(a) == 2, "both waits bound: " + waiting(a).to_string())
+    t_cancel[0] = clock_monotonic_us()
+    abort_cancel(w, a)
+  })
+  // (long before the 30 s read timeout)
+  let ms = (clock_monotonic_us() - t_cancel[0]) / 1000L
+  debug_assert(ms < 5000L, "ended " + ms.to_string() + " ms after the cancel")
+  tcp_close(w, l)
+  debug_assert(aborted_n.load() == 2, "both Aborted: " + aborted_n.load().to_string())
+  debug_assert(waiting(a) == 0, "every waker unbound")
+}

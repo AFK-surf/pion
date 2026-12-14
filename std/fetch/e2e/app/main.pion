@@ -20,6 +20,10 @@ let KEEP_GOING : AtomicInt = AtomicInt::new(0)
 
 let FAILURES : Mutex[String] = Mutex::new("")
 
+/// Requests a server is holding open right now or held so far (`/stall`,
+/// `/stall-body`, TLS `/stall`): the abort cases cancel once it moved.
+let STALLS : AtomicInt = AtomicInt::new(0)
+
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     if KEEP_GOING.load() == 0 {
@@ -205,10 +209,12 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
     let n = parse_i64(p.slice(6, p.length()))
     out = http_resp("302 Found", "Location: /many/" + (n + 1L).to_string() + "\r\n", "")
   } else if p == "/stall" {
+    let _ = STALLS.fetch_add(1)
     wait_eof(w, fd)
     return true
   } else if p == "/stall-body" {
     let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+    let _ = STALLS.fetch_add(1)
     wait_eof(w, fd)
     return true
   } else if p == "/big" || p == "/bigchunked" {
@@ -445,6 +451,12 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
       if req.path == "/quit" {
         more = false
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "bye"))
+      } else if req.path == "/stall" {
+        // Half a body, then nothing until the client hangs up.
+        let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+        let _ = STALLS.fetch_add(1)
+        while tls::tls_read(w, c, 4096).length() > 0 {
+        }
       } else if req.path == "/hello" {
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "hello-tls " + hdr(req, "host")))
       } else if req.path == "/down" {
@@ -1558,6 +1570,297 @@ fn io_mixed(w : World, dir : String, base : String) -> Unit {
   }
 }
 
+// ---------------------------------------------------------------- abort
+
+/// Once a server holds a request beyond `seen` (`STALLS`), cancels `a`.
+fn cancel_when_stalled(w : World, a : fetch::Abort, seen : Int) -> Unit {
+  let deadline = clock_monotonic_us() + 10000000L
+  while STALLS.load() <= seen && clock_monotonic_us() < deadline {
+    sleep_ms(w, 1)
+  }
+  check(STALLS.load() > seen, "the server never held the request")
+  fetch::abort_cancel(w, a)
+}
+
+/// `send(req)` with `a` set, cancelled from another thread once the server
+/// holds it: `Aborted` well before the 30 s read timeout.
+fn abort_blocked(w : World, req : fetch::Request, what : String) -> Unit {
+  let a = fetch::abort_new()
+  fetch::set_abort(req, a)
+  req.read_timeout_ms = 30000
+  let seen = STALLS.load()
+  let t0 = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      cancel_when_stalled(w, a, seen)
+    })
+    let e = fails(fetch::send(w, req), fetch::ErrorKind::Aborted, what)
+    check(e == "fetch aborted: request aborted", what + ": " + e)
+  })
+  let dt = (clock_monotonic_us() - t0) / 1000L
+  check(dt < 5000L, what + ": took " + dt.to_string() + " ms")
+  check(fetch::abort_is_cancelled(a), what + ": flag set")
+}
+
+/// No download temporary left in `dir`.
+fn no_part(w : World, dir : String, what : String) -> Unit {
+  let names = fs_list_dir(w, dir)
+  let mut i = 0
+  while i < names.length() {
+    check(!names[i].ends_with(".part"), what + ": temporary left behind: " + names[i])
+    i = i + 1
+  }
+}
+
+fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : String, cert : String, key : String) -> Unit {
+  let fds0 = open_fds(w)
+  let a0 = fetch::abort_new()
+  check(!fetch::abort_is_cancelled(a0), "a new handle is not cancelled")
+  // Not cancelled: no effect; clear_abort detaches a cancelled one.
+  let r0 = direct("GET", base + "/cl")
+  fetch::set_abort(r0, a0)
+  check(fetch::text(ok(fetch::send(w, r0), "send with a live abort")) == "hello-cl", "live abort body")
+  // A blocked plain read (no response head yet), a blocked read mid-body.
+  abort_blocked(w, direct("GET", base + "/stall"), "abort a plain read waiting for the head")
+  abort_blocked(w, direct("GET", base + "/stall-body"), "abort a plain read mid-body")
+  if tls_port > 0 {
+    abort_blocked(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/stall"), "abort a blocked TLS read")
+  }
+  // Cancelled before the request: Aborted before any connection (port 1
+  // would be Connect), also for a handle reused from a finished request.
+  fetch::abort_cancel(w, a0)
+  fetch::abort_cancel(w, a0)
+  let pre = direct("GET", "http://127.0.0.1:1/")
+  fetch::set_abort(pre, a0)
+  let _ = fails(fetch::send(w, pre), fetch::ErrorKind::Aborted, "pre-cancelled request")
+  let pre_tls = fetch::minimal("GET", "https://127.0.0.1:1/")
+  fetch::set_abort(pre_tls, a0)
+  let _ = fails(fetch::send(w, pre_tls), fetch::ErrorKind::Aborted, "pre-cancelled minimal() request")
+  fetch::clear_abort(r0)
+  check(fetch::text(ok(fetch::send(w, r0), "clear_abort")) == "hello-cl", "clear_abort detaches the handle")
+  // A download stopped mid-body: Aborted, the target untouched, no temporary.
+  let path = dir + "/abort.bin"
+  check(fs_write(w, path, "old") is Ok(_), "seed abort target")
+  let da = fetch::abort_new()
+  let dr = direct("GET", base + "/stall-body")
+  dr.read_timeout_ms = 30000
+  fetch::set_abort(dr, da)
+  let seen = STALLS.load()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      cancel_when_stalled(w, da, seen)
+    })
+    let _ = fails(fetch::download(w, dr, path, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Aborted, "abort a download")
+  })
+  check(fs_read(w, path) == Ok("old"), "target untouched after an aborted download")
+  no_part(w, dir, "download aborted while blocked")
+  // Cancelled once the temporary holds the first bytes (from the progress
+  // callback): neither a new target nor an old one is written, the
+  // temporary is removed.
+  for target in [dir + "/abort-new.bin", path] {
+    let pa = fetch::abort_new()
+    let pr = direct("GET", base + "/stall-body")
+    pr.read_timeout_ms = 30000
+    fetch::set_abort(pr, pa)
+    let saw_part = AtomicInt::new(0)
+    let _ = fails(fetch::download(w, pr, target, fn(g : Int64, t : Int64) -> Unit {
+      let names = fs_list_dir(w, dir)
+      let mut i = 0
+      while i < names.length() {
+        if names[i].ends_with(".part") {
+          let _ = saw_part.fetch_add(1)
+        }
+        i = i + 1
+      }
+      fetch::abort_cancel(w, pa)
+    }), fetch::ErrorKind::Aborted, "abort a download from its progress callback")
+    check(saw_part.load() > 0, "the temporary existed when the cancel came")
+    no_part(w, dir, "download aborted from its progress callback")
+  }
+  check(fs_read(w, path) == Ok("old"), "old target untouched by a cancelled download")
+  check(fs_read(w, dir + "/abort-new.bin") is Err(_), "no new target from a cancelled download")
+  // Cancelled while the TLS handshake is under way (the server got the
+  // ClientHello and hangs up only after the cancel): Aborted, not Tls, and
+  // no cause.
+  let lh = tcp_listen(w, "127.0.0.1", 0)
+  let hport = tcp_local_port(w, lh)
+  let ha = fetch::abort_new()
+  let hseen = STALLS.load()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lh)
+      if fd >= 0 {
+        let _ = tcp_read(w, fd, 65536)
+        let _ = STALLS.fetch_add(1)
+        let deadline = clock_monotonic_us() + 10000000L
+        while !fetch::abort_is_cancelled(ha) && clock_monotonic_us() < deadline {
+          sleep_ms(w, 1)
+        }
+        tcp_close(w, fd)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      cancel_when_stalled(w, ha, hseen)
+    })
+    let hr = direct("GET", "https://localhost:" + hport.to_string() + "/")
+    hr.connect_timeout_ms = 30000
+    fetch::set_abort(hr, ha)
+    let he = fails_cause(fetch::send(w, hr), fetch::ErrorKind::Aborted, None, "cancel during a TLS handshake")
+    check(he == "fetch aborted: request aborted", "handshake cancel: " + he)
+  })
+  tcp_close(w, lh)
+  // Cancelled while an 8 MiB HTTPS body is being written to a server that
+  // finished the handshake but reads nothing (it hangs up after the
+  // cancel): Aborted without a cause, and no rest of the body is sent
+  // after the cancel (the large body is checked before and after).
+  if tls_port > 0 {
+    let wa2 = fetch::abort_new()
+    let wseen = STALLS.load()
+    let ready : Channel[Int] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let tl = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
+          Ok(tl) => tl
+          Err(_) => {
+            let _ = ready.send(-1)
+            return
+          }
+        }
+        let _ = ready.send(tl.port)
+        match tls::tls_accept(w, tl) {
+          Ok(c) => {
+            let _ = STALLS.fetch_add(1)
+            let deadline = clock_monotonic_us() + 10000000L
+            while !fetch::abort_is_cancelled(wa2) && clock_monotonic_us() < deadline {
+              sleep_ms(w, 1)
+            }
+            tls::tls_close(w, c)
+          }
+          Err(_) => ()
+        }
+        tls::tls_listener_close(w, tl)
+      })
+      let lport = match ready.recv() {
+        Some(p) => p
+        None => -1
+      }
+      check(lport > 0, "TLS listener for the large-body cancel")
+      if lport > 0 {
+        spawn(s, fn() -> Unit {
+          // (the head is written by then and the body fills the buffers; a
+          // cancel before either is Aborted too)
+          cancel_when_stalled(w, wa2, wseen)
+        })
+        let pr = direct("POST", "https://localhost:" + lport.to_string() + "/")
+        fetch::set_body(pr, Bytes::new(8 * 1048576))
+        pr.timeout_ms = 30000
+        fetch::set_abort(pr, wa2)
+        let t0 = clock_monotonic_us()
+        let pe = fails_cause(fetch::send(w, pr), fetch::ErrorKind::Aborted, None, "cancel a large HTTPS body write")
+        check(pe == "fetch aborted: request aborted", "large TLS write cancel: " + pe)
+        check((clock_monotonic_us() - t0) / 1000L < 15000L, "large TLS write cancel took too long")
+      }
+    })
+  }
+  // Cancelled inside the body callback: the request ends right after it.
+  let sa = fetch::abort_new()
+  let sr = direct("GET", base + "/big?n=3000000")
+  fetch::set_abort(sr, sa)
+  let calls = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, sr, fn(b : Bytes) -> Result[Unit, String] {
+    let _ = calls.fetch_add(1)
+    fetch::abort_cancel(w, sa)
+    Ok(())
+  }), fetch::ErrorKind::Aborted, "abort from the body callback")
+  check(calls.load() == 1, "no piece after the cancel: " + calls.load().to_string())
+  // Eight threads cancel one handle at once while two requests wait on it.
+  let ma = fetch::abort_new()
+  let seen2 = STALLS.load()
+  let done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let q = direct("GET", base + "/stall")
+      q.read_timeout_ms = 30000
+      fetch::set_abort(q, ma)
+      let _ = fails(fetch::send(w, q), fetch::ErrorKind::Aborted, "shared handle, request 1")
+      let _ = done.fetch_add(1)
+    })
+    spawn(s, fn() -> Unit {
+      let q = direct("GET", base2 + "/stall-body")
+      q.read_timeout_ms = 30000
+      fetch::set_abort(q, ma)
+      let _ = fails(fetch::send_stream(w, q, fn(b : Bytes) -> Result[Unit, String] { Ok(()) }), fetch::ErrorKind::Aborted, "shared handle, request 2")
+      let _ = done.fetch_add(1)
+    })
+    // (two origins, so both requests are held at once)
+    let deadline = clock_monotonic_us() + 10000000L
+    while STALLS.load() < seen2 + 2 && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    check(STALLS.load() >= seen2 + 2, "both shared-handle requests held at once")
+    let mut k = 0
+    while k < 8 {
+      spawn(s, fn() -> Unit {
+        fetch::abort_cancel(w, ma)
+      })
+      k = k + 1
+    }
+  })
+  check(done.load() == 2, "both requests on the shared handle ended")
+  // A write blocked on a peer that never reads (a listener that never
+  // accepts): the poll for writability is woken too.
+  let lw = tcp_listen(w, "127.0.0.1", 0)
+  let wa = fetch::abort_new()
+  let wr = direct("POST", "http://127.0.0.1:" + tcp_local_port(w, lw).to_string() + "/")
+  fetch::set_body(wr, Bytes::new(64 * 1048576))
+  fetch::set_abort(wr, wa)
+  let t0 = clock_monotonic_us()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // (whether it is cancelled in the wait or before a write, it is Aborted)
+      sleep_ms(w, 300)
+      fetch::abort_cancel(w, wa)
+    })
+    let _ = fails(fetch::send(w, wr), fetch::ErrorKind::Aborted, "abort a blocked write")
+  })
+  check((clock_monotonic_us() - t0) / 1000L < 5000L, "blocked write aborted promptly")
+  tcp_close(w, lw)
+  // Every aborted connection was closed (POSIX descriptor count).
+  if fds0 >= 0 {
+    let deadline = clock_monotonic_us() + 5000000L
+    while open_fds(w) > fds0 && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    check(open_fds(w) <= fds0, "no descriptor leaked by aborted requests: " + fds0.to_string() + " -> " + open_fds(w).to_string())
+  }
+}
+
+// ---------------------------------------------------------------- system proxy
+
+/// `use_system_proxy`: the environment decides when it speaks for the URL;
+/// on Linux there is no system setting, so without the variables it connects
+/// directly.
+fn system_proxy_cases(w : World, base : String, proxy_port : Int, hits : AtomicInt) -> Unit {
+  let target = "http://sysproxy.example/x"
+  check(os::env_set(w, "http_proxy", "http://127.0.0.1:" + proxy_port.to_string()) is Ok(_), "set http_proxy")
+  let before = hits.load()
+  let r = fetch::request("GET", target)
+  fetch::use_system_proxy(r)
+  let resp = ok(fetch::send(w, r), "use_system_proxy with http_proxy set")
+  check(hits.load() == before + 1 && fetch::text(resp).contains("GET " + target), "through the environment's proxy: " + fetch::text(resp))
+  check(os::env_set(w, "http_proxy", "") is Ok(_), "empty http_proxy")
+  let d = fetch::request("GET", base + "/cl")
+  fetch::use_system_proxy(d)
+  check(fetch::text(ok(fetch::send(w, d), "use_system_proxy with an empty http_proxy")) == "hello-cl", "empty variable: direct")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "unset http_proxy")
+  if !os::is_windows() && !tls::tls_prefers_native_connect() {
+    // Linux / Android have no system setting: direct.
+    let n = fetch::request("GET", base + "/cl")
+    fetch::use_system_proxy(n)
+    check(fetch::text(ok(fetch::send(w, n), "use_system_proxy without settings")) == "hello-cl", "no system proxy: direct")
+  }
+}
+
 fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let piece = filler(65536)
   let l1 = tcp_listen(w, "127.0.0.1", 0)
@@ -1610,6 +1913,8 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     binary_bodies(w, base, dir)
     secrets_stay_hidden(w, base)
     io_mixed(w, dir, base)
+    abort_cases(w, base, base2, tls_port, dir, cert, key)
+    system_proxy_cases(w, base, pp, hits)
     if tls_port > 0 {
       https_cases(w, tls_port, dir, base)
       let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))
