@@ -13,6 +13,48 @@ fn check_bytes_eq(got : Bytes, expected : String, label : String) -> Unit {
   }
 }
 
+fn make_pattern_bytes(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((i * 31 + n) % 256).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn check_pattern_at(got : Bytes, off : Int, n : Int, label : String) -> Unit {
+  let mut i = 0
+  while i < n {
+    if got[off + i].to_int() != (i * 31 + n) % 256 {
+      panic(label + ": byte mismatch at " + i.to_string())
+    }
+    i = i + 1
+  }
+}
+
+// The mapping is released when `mm` leaves this function, before the caller removes the file.
+fn check_write_bytes_mmap(mm_path : String) -> Unit {
+  if fs_write_atomic_bytes(mm_path, make_pattern_bytes(4096)).is_err() {
+    panic("write_bytes mmap fixture write failed")
+  }
+  let mm = match fs_mmap_ro(mm_path) {
+    Ok(b) => b
+    Err(e) => panic("fs_mmap_ro: " + e)
+  }
+  let mm_sb = StringBuilder()
+  mm_sb.write_string("<")
+  mm_sb.write_bytes(mm)
+  mm_sb.write_bytes(mm)
+  mm_sb.write_string(">")
+  let mm_out = mm_sb.to_bytes()
+  if mm_out.length() != 2 + 2 * 4096 || mm_out[0].to_int() != 60 || mm_out[mm_out.length() - 1].to_int() != 62 {
+    panic("write_bytes mmap framing mismatch")
+  }
+  check_pattern_at(mm_out, 1, 4096, "write_bytes mmap #1")
+  check_pattern_at(mm_out, 1 + 4096, 4096, "write_bytes mmap #2")
+}
+
 fn make_alias_and_take(sb : StringBuilder, alias_ref : StringBuilder) -> Bytes {
   let out = sb.take_bytes()
   if alias_ref.length() != 0 {
@@ -159,6 +201,53 @@ pub fn main(world : World) -> Int {
   if g_sb.length() != 0 {
     panic("module-level immortal reset failed")
   }
+
+  // 8. write_bytes (one bulk copy): empty, inline (<= 464 B) and out-of-line Bytes,
+  // ImmBytes and read-only fs_mmap_ro Bytes, across repeated growth from a tiny builder
+  let wb = StringBuilder::with_capacity(4)
+  let sizes = [0, 1, 64, 464, 465, 4096, 70000]
+  let mut wb_total = 0
+  let mut si = 0
+  while si < sizes.length() {
+    let n = sizes[si]
+    if si % 2 == 0 {
+      wb.write_bytes(make_pattern_bytes(n))
+    } else {
+      wb.write_bytes(ImmBytes::from_bytes(make_pattern_bytes(n)))
+    }
+    wb_total = wb_total + n
+    if wb.length() != wb_total {
+      panic("write_bytes len mismatch at size " + n.to_string())
+    }
+    si = si + 1
+  }
+  let wb_out = wb.to_bytes()
+  let wb_str = wb.to_string()
+  if wb_out.length() != wb_total || wb_str.length() != wb_total {
+    panic("write_bytes to_bytes/to_string len mismatch")
+  }
+  let mut off = 0
+  si = 0
+  while si < sizes.length() {
+    check_pattern_at(wb_out, off, sizes[si], "write_bytes size " + sizes[si].to_string())
+    off = off + sizes[si]
+    si = si + 1
+  }
+  let tmp_dir = match env_get(world, "TMPDIR") {
+    Some(d) => d
+    None =>
+      match env_get(world, "TEMP") {
+        Some(d) => d
+        None =>
+          match env_get(world, "TMP") {
+            Some(d) => d
+            None => "/tmp"
+          }
+      }
+  }
+  let mm_path = tmp_dir + "/pion_sb_write_bytes_\{clock_now_ms(world)}.bin"
+  check_write_bytes_mmap(mm_path)
+  let _ = fs_remove_if_exists(world, mm_path)
 
   io_println(world, "p_strbuf_bytes_and_write_builder ok")
   0

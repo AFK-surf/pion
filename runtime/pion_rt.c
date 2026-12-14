@@ -4178,14 +4178,22 @@ PION_MINSIZE void *pion_strbuf_take_bytes(void *sb_ptr) {
     return out;
 }
 
+/* `other` is a StringBuilder (`write_builder`) or a `Bytes` / `ImmBytes` (`write_bytes`): the
+ * layouts match but the types differ, so its `len` / `data` are read with memcpy (character
+ * access, C11 6.5p7) rather than through a `PionStrBuf` lvalue; its `cap` is never read. */
 PION_MINSIZE void pion_strbuf_push_buf(void *sb_ptr, void *other_ptr) {
     PionStrBuf *sb = (PionStrBuf *)sb_ptr;
-    PionStrBuf *other = (PionStrBuf *)other_ptr;
-    if (__builtin_expect(!sb || !other || other->len <= 0 || !other->data, 0)) return;
-    int64_t n = other->len;
+    const char *other = (const char *)other_ptr;
+    if (__builtin_expect(!sb || !other, 0)) return;
+    int64_t n;
+    const char *src;
+    memcpy(&n, other + offsetof(PionStrBuf, len), sizeof n);
+    memcpy(&src, other + offsetof(PionStrBuf, data), sizeof src);
+    if (__builtin_expect(n <= 0 || !src, 0)) return;
     int64_t old_len = sb->len;
     pion_strbuf_reserve(sb, n);
-    memmove(sb->data + old_len, other->data, (size_t)n);
+    if (other_ptr == sb_ptr) src = sb->data; /* self-append: reserve may have moved the buffer */
+    memmove(sb->data + old_len, src, (size_t)n);
     sb->len = old_len + n;
     sb->data[sb->len] = '\0';
 }

@@ -1639,8 +1639,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   writes the shortest round-trip IEEE-754 decimal form directly into `sb` without allocating a `String`)
 - `double pion_str_slice_to_double(void *s, int64_t start, int64_t end, int32_t *ok_out);` (`StrView::to_double(self) -> Option[Double]`;
   parses the slice directly using Eisel-Lemire with exact fallback without allocating a substring)
-- `void  pion_strbuf_push_buf(void *sb, void *other);` (`StringBuilder::write_builder(self, other : StringBuilder) -> Unit`;
-  appends `other`'s bytes to `sb`, safely handling `sb == other` self-concatenation including reallocation)
+- `void  pion_strbuf_push_buf(void *sb, void *other);` (`StringBuilder::write_builder(self, other : StringBuilder) -> Unit` and `StringBuilder::write_bytes(self, bs : Bytes | ImmBytes) -> Unit`;
+  appends `other`'s bytes to `sb` in one bulk copy, safely handling `sb == other` self-concatenation including reallocation;
+  `other` may be a `PionStrBuf` or a `PionBytes`, whose `{ len, cap, data }` layouts match, and only its `len` and `data` are read, so read-only `fs_mmap_ro` `Bytes` with `cap < 0` are accepted)
 - `void  pion_strbuf_reset(void *sb);`
 - `void* pion_strbuf_to_str(void *sb);`
 - `void* pion_strbuf_to_bytes(void *sb);` (`StringBuilder::to_bytes(self) -> Bytes`; non-destructive copy directly into a fresh `Bytes` without an intermediate `String`)
@@ -1911,7 +1912,7 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
   `Double` values need an explicit `.to_float()` for `ptr_write_float`);
   `Ptr`, `Float` and `Double` arithmetic stay rejected in `#verify`.
 - Direct libm math builtins (inline QBE calls to `$cbrt`, `$tan`, `$asin`, `$acos`, `$atan`, `$atan2`, `$exp`, `$log`, `$round`, `$trunc`, 0 runtime bytes): `math_cbrt`, `math_tan`, `math_asin`, `math_acos`, `math_atan`, `math_atan2(y, x)`, `math_exp`, `math_log`, `math_round`, `math_trunc`.
-- `StringBuilder::write_byte(b : Byte) -> Unit` (calls `$pion_strbuf_push_byte`), `StringBuilder::write_double(d : Double) -> Unit` (calls `$pion_strbuf_push_double`), and `StringBuilder::write_bytes(bs : Bytes) -> Unit` (inline loop over `bs.data`, 0 runtime bytes).
+- `StringBuilder::write_byte(b : Byte) -> Unit` (calls `$pion_strbuf_push_byte`), `StringBuilder::write_double(d : Double) -> Unit` (calls `$pion_strbuf_push_double`), and `StringBuilder::write_bytes(bs : Bytes | ImmBytes) -> Unit` (calls `$pion_strbuf_push_buf`, one bulk copy).
 - `void*   pion_ptr_alloc(int64_t bytes);` (`ptr_alloc(bytes : Int64) -> Ptr`, zeroed; FFI boundary, always uses libc `calloc` regardless of `PION_RT_*` overrides)
 - `void    pion_ptr_free(void *p);` (`ptr_free(p : Ptr) -> Unit`; FFI boundary, always uses libc `free` so host C `malloc`/`strdup` pointers can be freed safely)
 - Optional custom allocator overrides for `runtime/pion_rt.c` (`PION_RT_MALLOC`, `PION_RT_CALLOC`, `PION_RT_REALLOC`, `PION_RT_FREE`, with optional `-include <hdr>` or `-DPION_RT_ALLOC_HEADER="<hdr>"`, passed via whitespace-split `PION_RT_EXTRA_CFLAGS` — e.g. `PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=...'`, with globbing disabled and no shell quote-parsing for spaces — to `scripts/build-runtime.sh`): all four must be defined together (partial definition fails at compile time);
