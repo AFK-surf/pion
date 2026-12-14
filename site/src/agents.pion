@@ -1,181 +1,77 @@
-// "At work": five agents in one repository, replayed with Pion, Rust or Go. Everything the section
-// states comes from two places: benchmarks/agent_eval/results.json (what each compiler says about the
-// 12 kinds of mistake, and how long that check took) and the five-checkout build table on the page
-// (how long all five builds took, and what they left in the checkouts).
+// "At work": five agents in five git worktrees of one repository, replayed with Pion, Rust or Go.
+// Everything the section states comes from two tables on the page: the five-checkout build table
+// (#cas-source: how long all five builds took together, and what they left in the checkouts) and the
+// 50k-line build race (#build-data: a cold build and a one-line edit of the same project).
 //
 // The generator writes the facts as JSON (#aw-data) for site.mjs + at-work-scene.mjs and renders
-// Pion's 12 static check rows + summary bars into the page for no-JS readability.
+// Pion's final cache and speed rows + summary bars into the page for no-JS readability.
 
 import "json"
 
 // ── Facts ───────────────────────────────────────────────────────────────────
 
-// One kind of mistake, and what each compiler made of it.
-pub struct AwClass {
-  pub n : Int
-  pub key : String
-  pub title : String
-  pub en : String
-  pub zh : String
-  pub short_en : String
-  pub short_zh : String
-  // Per language (aw_langs order): fixed, offered, nofix, missed or inexpressible.
-  pub outcomes : Array[String]
-  // The check's median time in ms, and the raw JSON value it came from (null when not measured).
-  pub ms : Array[Double]
-  pub ms_json : Array[json::JsonValue]
-  pub notes : Array[String]
-}
-
 pub struct AwBuild {
   pub name : String
+  // Build output left inside the five checkouts.
   pub mb : Double
+  // Wall time of all five builds at once.
   pub ms : Double
+  // One-line edit and cold build of the 50k-line project (release).
+  pub incr_ms : Double
+  pub cold_ms : Double
 }
 
 pub struct AwData {
-  pub classes : Array[AwClass]
-  // Per language (aw_langs order).
-  pub median_ms : Array[Double]
-  pub median_json : Array[json::JsonValue]
-  pub check_commands : json::JsonValue
+  // Per language, in aw_langs() order.
   pub builds : Array[AwBuild]
-  pub source : String
-  // The one compiler edit shown with real text: site/samples/fix, as `pionc check --json` reports it.
-  pub fix : FixDemo
 }
 
 pub fn aw_langs() -> Array[String] {
-  ["pion", "rust", "go", "moonbit"]
+  ["pion", "rust", "go"]
 }
 
-fn lang_index(lang : String) -> Int {
-  let ls = aw_langs()
-  let mut i = 0
-  while i < ls.length() {
-    if ls[i] == lang {
-      return i
-    }
-    i += 1
-  }
-  -1
-}
-
-// fixed: a machine-applicable edit, and the check is clean after it; offered: an edit, then one
-// more step; nofix: caught before running, no edit; missed: not caught before running;
-// inexpressible: the mistake cannot be written in that language.
-pub fn aw_outcome(r : json::JsonValue) -> String {
-  if !get_bool(r, "applicable") {
-    "inexpressible"
-  } else if !get_bool(r, "caught_compile_time") {
-    "missed"
-  } else if get_bool(r, "machine_applicable_fix") {
-    if get_bool(r, "edit_recheck_clean") { "fixed" } else { "offered" }
+// The race's language names, as the page labels them.
+fn race_name(lang : String) -> String {
+  if lang == "pion" {
+    "Pion"
+  } else if lang == "rust" {
+    "Rust"
   } else {
-    "nofix"
+    "Go"
   }
 }
 
-pub fn aw_data_of(results : json::JsonValue, rows : Array[CasRow], fix : FixDemo) -> Result[AwData, String] {
-  let d2 = match json::obj_get(results, "dim2_diagnostics") {
-    Some(d) => d
-    None => return Err("results.json: missing dim2_diagnostics")
-  }
-  let errs = match json::obj_get(d2, "errors") {
-    Some(json::JObj(fields)) => fields
-    _ => return Err("results.json: dim2_diagnostics.errors is not an object")
-  }
-  if errs.length() != 12 {
-    return Err("results.json: the scene needs exactly 12 error classes, found " + errs.length().to_string())
-  }
-  let names = class_names()
-  let shorts = class_short_names()
-  let classes : Array[AwClass] = []
-  let mut n = 1
-  for e in errs {
-    let (en, zh) = match names.get(e.key) {
-      Some(p) => p
-      None => return Err("results.json: no plain name for " + e.key)
-    }
-    let (short_en, short_zh) = match shorts.get(e.key) {
-      Some(p) => p
-      None => return Err("results.json: no short name for " + e.key)
-    }
-    let outcomes : Array[String] = []
-    let ms : Array[Double] = []
-    let ms_json : Array[json::JsonValue] = []
-    let notes : Array[String] = []
-    for lang in aw_langs() {
-      let r = match json::obj_get(e.value, lang) {
-        Some(r) => r
-        None => return Err("results.json: " + e.key + " has no " + lang)
-      }
-      outcomes.push(aw_outcome(r))
-      let mj = match json::obj_get(r, "latency") {
-        Some(l) =>
-        match json::obj_get(l, "median_ms") {
-          Some(v) => v
-          None => json::JNull
-        }
-        None => json::JNull
-      }
-      ms_json.push(mj)
-      ms.push(match mj {
-        json::JFloat(d) => d
-        json::JInt(i) => i.to_double()
-        _ => -1.0
-      })
-      notes.push(get_str(r, "note"))
-    }
-    classes.push(AwClass::{ n, key: e.key, title: get_str(e.value, "title"), en, zh, short_en, short_zh, outcomes, ms, ms_json, notes })
-    n += 1
-  }
-  let summary = match json::obj_get(results, "summary") {
-    Some(s) =>
-    match json::obj_get(s, "dim2") {
-      Some(d) => d
-      None => return Err("results.json: missing summary.dim2")
-    }
-    None => return Err("results.json: missing summary")
-  }
-  let median_ms : Array[Double] = []
-  let median_json : Array[json::JsonValue] = []
+pub fn aw_data_of(rows : Array[CasRow], builds : BuildData) -> Result[AwData, String] {
+  let out : Array[AwBuild] = []
   for lang in aw_langs() {
-    let v = match json::obj_get(summary, lang) {
-      Some(s) =>
-      match json::obj_get(s, "median_check_ms") {
-        Some(v) => v
-        None => return Err("results.json: summary.dim2." + lang + " has no median_check_ms")
+    let mut row : Option[CasRow] = None
+    for r in rows {
+      if ascii_lower(r.name) == lang {
+        row = Some(r)
       }
-      None => return Err("results.json: summary.dim2 has no " + lang)
     }
-    median_json.push(v)
-    median_ms.push(match v {
-      json::JFloat(d) => d
-      json::JInt(i) => i.to_double()
-      _ => 0.0
-    })
-  }
-  let check_commands = match json::obj_get(d2, "check_commands") {
-    Some(c) => c
-    None => json::JObj([])
-  }
-  let builds : Array[AwBuild] = []
-  for r in rows {
-    builds.push(AwBuild::{ name: ascii_lower(r.name), mb: r.mb, ms: r.ms })
-  }
-  for want in ["pion", "rust", "go"] {
-    match aw_build(builds, want) {
-      Some(_) => ()
-      None => return Err("five-checkout build table: no " + want + " row")
+    let r = match row {
+      Some(r) => r
+      None => return Err("five-checkout build table: no " + lang + " row")
     }
+    let incr = match race_ms(builds.incr, race_name(lang)) {
+      Some(v) => v
+      None => return Err("build data: race.50k-incr has no " + race_name(lang))
+    }
+    let cold = match race_ms(builds.cold, race_name(lang)) {
+      Some(v) => v
+      None => return Err("build data: race.50k has no " + race_name(lang))
+    }
+    if r.ms <= 0.0 || incr <= 0.0 || cold <= 0.0 {
+      return Err("at work: " + lang + " has a time that is not positive")
+    }
+    out.push(AwBuild::{ name: lang, mb: r.mb, ms: r.ms, incr_ms: incr, cold_ms: cold })
   }
-  let env = match json::obj_get(results, "environment") {
-    Some(e) => get_str(e, "repo_commit")
-    None => ""
+  let pion = aw_build_of(AwData::{ builds: out }, "pion")
+  if pion.mb != 0.0 {
+    return Err("five-checkout build table: Pion leaves " + fmt_2dp(pion.mb) + " MB in the checkouts; the scene says 0.00 MB")
   }
-  let source = "benchmarks/agent_eval/results.json @ " + env + " (" + get_str(results, "generated_at_utc") + ")"
-  Ok(AwData::{ classes, median_ms, median_json, check_commands, builds, source, fix })
+  Ok(AwData::{ builds: out })
 }
 
 fn ascii_lower(s : String) -> String {
@@ -189,67 +85,107 @@ fn ascii_lower(s : String) -> String {
   sb.to_string()
 }
 
-pub fn aw_build(builds : Array[AwBuild], name : String) -> Option[AwBuild] {
-  for b in builds {
+pub fn aw_build_of(d : AwData, name : String) -> AwBuild {
+  for b in d.builds {
     if b.name == name {
-      return Some(b)
+      return b
     }
   }
-  None
-}
-
-pub fn aw_outcome_of(d : AwData, n : Int, lang : String) -> String {
-  d.classes[n - 1].outcomes[lang_index(lang)]
+  AwBuild::{ name, mb: 0.0, ms: 0.0, incr_ms: 0.0, cold_ms: 0.0 }
 }
 
 // The facts the page script reads (#aw-data), in the shape at-work-scene.mjs expects.
 pub fn aw_data_json(d : AwData) -> String {
-  let classes : Array[json::JsonValue] = []
-  for c in d.classes {
-    let by : Array[json::JsonField] = []
-    let mut i = 0
-    for lang in aw_langs() {
-      by.push(json::field(lang, json::JObj([
-        json::field("outcome", json::JStr(c.outcomes[i])),
-        json::field("check_ms", c.ms_json[i]),
-        json::field("note", json::JStr(c.notes[i])),
-      ])))
-      i += 1
-    }
-    classes.push(json::JObj([
-      json::field("n", json::JInt(c.n.to_int64())),
-      json::field("key", json::JStr(c.key)),
-      json::field("title", json::JStr(c.title)),
-      json::field("en", json::JStr(c.en)),
-      json::field("zh", json::JStr(c.zh)),
-      json::field("short_en", json::JStr(c.short_en)),
-      json::field("short_zh", json::JStr(c.short_zh)),
-      json::field("by", json::JObj(by)),
-    ]))
-  }
-  let median : Array[json::JsonField] = []
-  let mut i = 0
-  for lang in aw_langs() {
-    median.push(json::field(lang, d.median_json[i]))
-    i += 1
-  }
   let build : Array[json::JsonField] = []
+  let incr : Array[json::JsonField] = []
+  let cold : Array[json::JsonField] = []
   for b in d.builds {
     build.push(json::field(b.name, json::JObj([json::field("mb", json::JFloat(b.mb)), json::field("ms", json::JFloat(b.ms))])))
+    incr.push(json::field(b.name, json::JFloat(b.incr_ms)))
+    cold.push(json::field(b.name, json::JFloat(b.cold_ms)))
   }
   let v = json::JObj([
-    json::field("sources", json::JObj([json::field("results", json::JStr(d.source)), json::field("build", json::JStr("site/web/index.html #cas"))])),
-    json::field("check_commands", d.check_commands),
-    json::field("median_check_ms", json::JObj(median)),
-    json::field("classes", json::JArr(classes)),
-    json::field("build", json::JObj(build)),
-    json::field("fix", json::JObj([
-      json::field("prefix", json::JStr(d.fix.prefix)),
-      json::field("bad", json::JStr(d.fix.bad)),
-      json::field("good", json::JStr(d.fix.good)),
-      json::field("code", json::JStr(d.fix.code)),
+    json::field("sources", json::JObj([
+      json::field("build", json::JStr("site/web/index.html #cas-source (5 checkouts built at once)")),
+      json::field("race", json::JStr("site/web/index.html, the 50k-line build race (50k-incr, 50k)")),
     ])),
+    json::field("build", json::JObj(build)),
+    json::field("incr_ms", json::JObj(incr)),
+    json::field("cold_ms", json::JObj(cold)),
   ])
   // Inside <script>: no "<" may close it early.
   json::stringify(v).replace("<", "\\u003c")
+}
+
+// ── Static (no-JS) final state of the laptop's right column, for Pion ───────
+
+fn ms_text(ms : Double) -> String {
+  if ms >= 1000.0 {
+    fmt_2dp(ms / 1000.0) + " s"
+  } else {
+    fmt_1dp(ms) + " ms"
+  }
+}
+
+// Whole milliseconds for the five-checkout build, as the build table prints it.
+pub fn build_ms_text(ms : Double) -> String {
+  if ms >= 1000.0 {
+    fmt_2dp(ms / 1000.0) + " s"
+  } else {
+    ms.round().to_int().to_string() + " ms"
+  }
+}
+
+// The six cache and speed rows (Pion's final state). site.mjs redraws them per language.
+pub fn render_ar_rows_static(d : AwData) -> String {
+  let p = aw_build_of(d, "pion")
+  let rows = [
+    ("runtime", "Runtime build", "1 built / 4 hit"),
+    ("pkgs", "Shared pkgs", "1 built / 4 hit"),
+    ("lock", "Lock wait", "lock-free"),
+    ("target", "target/ dirs", "0 (" + fmt_2dp(p.mb) + " MB)"),
+    ("incr", "1-line edit", ms_text(p.incr_ms)),
+    ("cold", "50k cold", ms_text(p.cold_ms)),
+  ]
+  let mut out = ""
+  for r in rows {
+    let (key, name, value) = r
+    out = out + "<div class=\"ar-chk mono\" data-ar-row=\"" + key + "\"><span class=\"ar-chk-name\">" + name + "</span><span class=\"ar-chk-st is-good\">" + html_escape(value) + "</span></div>"
+  }
+  out
+}
+
+fn pct_of(v : Double, max : Double, floor : Int) -> Int {
+  if v <= 0.0 {
+    return 0
+  }
+  let p = (v * 100.0 / max).round().to_int()
+  if p < floor { floor } else { p }
+}
+
+// Three bars: five builds at once, a one-line edit, and the build output left in the checkouts,
+// each against the largest of the three languages.
+pub fn render_ar_bars_static(d : AwData) -> String {
+  let p = aw_build_of(d, "pion")
+  let mut max_ms = 0.0
+  let mut max_incr = 0.0
+  let mut max_mb = 0.0
+  for b in d.builds {
+    if b.ms > max_ms {
+      max_ms = b.ms
+    }
+    if b.incr_ms > max_incr {
+      max_incr = b.incr_ms
+    }
+    if b.mb > max_mb {
+      max_mb = b.mb
+    }
+  }
+  let mb_max = if max_mb > 0.0 { max_mb } else { 1.0 }
+  let row = fn(name : String, w : Int, value : String) -> String {
+    "<div class=\"ar-bar-row\"><span>" + name + "</span><span class=\"ar-bar-track\"><i style=\"width:" + w.to_string() + "%\"></i></span><span class=\"ar-bar-val\">" + value + "</span></div>"
+  }
+  row("5 builds", pct_of(p.ms, max_ms, 6), build_ms_text(p.ms))
+  + row("1-line edit", pct_of(p.incr_ms, max_incr, 6), ms_text(p.incr_ms))
+  + row("In-tree", pct_of(p.mb, mb_max, 6), fmt_2dp(p.mb) + " MB")
 }

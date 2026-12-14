@@ -1,6 +1,7 @@
 // Checks the "at work" scene's timeline against the facts it plays, for Pion, Rust and Go
-// (verify() in at-work-scene.mjs: each mistake once, results as results.json has them, the build
-// played at its measured length, the caught counter's end value). Used by site/run_e2e.sh.
+// (verify() in at-work-scene.mjs: five worktrees, no overlapping steps, the five-checkout build and the
+// one-line incremental build played at their measured length, shared-cache reuse for Pion and none
+// across Rust's separate target/ dirs). Used by site/run_e2e.sh.
 //   node site/check_scene.mjs <dist>
 import fs from 'fs';
 import path from 'path';

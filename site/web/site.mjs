@@ -1,5 +1,5 @@
 import { mountHeroSculpture } from './sculpture-hero.mjs?v=__ASSETS_VER__';
-import { TASKS, EXT, CHECK, plan } from './at-work-scene.mjs?v=__ASSETS_VER__';
+import { TASKS, EXT, BUILD_CMD, plan } from './at-work-scene.mjs?v=__ASSETS_VER__';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -18,6 +18,7 @@ function fmtBuildMs(ms) {
 
 export function initSite() {
   const awData = readJsonBlock('aw-data');
+  const wtData = readJsonBlock('wt-data');
   let currentLang = 'en';
   let heroCtrl = null;
   let manualVoidOverride = null;
@@ -56,6 +57,7 @@ export function initSite() {
       btn.classList.toggle('is-on', btn.dataset.langBtn === currentLang);
     }
     mountAgentRuntime();
+    renderWorktrees(wtStep);
   }
 
   for (const btn of $$('[data-lang-btn]')) {
@@ -116,41 +118,90 @@ export function initSite() {
 
   const heroCanvas = $('#hero-canvas');
 
-  // ── Section 01: Workflow Steps + Split Comparison Slider ────────────────
-  const wfCompare = $('#wf-compare');
-  const wfParallel = $('#wf-parallel');
-  const cmpHandle = $('#cmp-handle');
-  let splitPct = 70;
+  // ── Section 01: Parallel worktrees against one global CAS (#wt-data) ─────
+  const wtWindow = $('#wf-window');
+  const wtPanel = $('#wt-panel');
+  let wtStep = 'wt5';
+  const gb = (bytes) => `${(bytes / 1e9).toFixed(2)} GB`;
+  const mb1 = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+  const wtBytes = (c) => c.in_tree + c.shared;
+  const wtS = (key, c) => (key === 'pion' ? `${c.s.toFixed(2)} s` : `${c.s.toFixed(1)} s`);
+  const wtB = (key, c) => (key === 'pion' ? mb1(wtBytes(c)) : gb(wtBytes(c)));
+  const pad2 = (n) => String(n).padStart(2, '0');
 
-  function setSplit(pct) {
-    splitPct = Math.max(8, Math.min(92, pct));
-    wfCompare.style.setProperty('--split', `${splitPct.toFixed(1)}%`);
-    cmpHandle.setAttribute('aria-valuenow', String(Math.round(splitPct)));
-  }
-  setSplit(70);
+  function renderWorktrees(step) {
+    if (!wtData || !wtPanel) return;
+    wtStep = ['wt5', 'wt10', 'lock'].includes(step) ? step : 'wt5';
+    const zh = currentLang === 'zh';
+    const dirs = wtStep === 'wt5' ? 5 : 10;
+    const row = wtData.dirs[String(dirs)];
+    const pion = row.pion, cargo = row.cargo, shared = row.shared;
+    const libs = wtData.libraries;
+    const pionS = wtS('pion', pion);
+    const inTree = gb(pion.in_tree);
 
-  let draggingSplit = false;
-  function updateSplitFromClientX(clientX) {
-    const r = wfCompare.getBoundingClientRect();
-    if (r.width <= 0) return;
-    setSplit(((clientX - r.left) / r.width) * 100);
+    if (wtStep === 'lock') {
+      $('#wf-win-title').textContent = zh
+        ? `全局 CAS 对比共享 CARGO_TARGET_DIR / ${dirs} 工作区`
+        : `global CAS vs one CARGO_TARGET_DIR / ${dirs} worktrees`;
+    } else {
+      $('#wf-win-title').textContent = zh
+        ? `pionc test --no-run / ${libs} 个开源库 × ${dirs} 工作区`
+        : `pionc test --no-run / ${libs} libraries × ${dirs} worktrees`;
+    }
+    $('#wf-win-time').textContent = zh ? `${pionS} / 源码树 ${inTree}` : `${pionS} / ${inTree} in-tree`;
+    $('#wt-metric').textContent = pionS;
+    const vs = wtStep === 'lock' ? shared : cargo;
+    const x = (vs.s / pion.s).toFixed(1);
+    $('#wt-sub').textContent = wtStep === 'lock'
+      ? (zh ? `比共享 TARGET_DIR 快 ${x} 倍` : `${x}× faster than one shared TARGET_DIR`)
+      : (zh ? `比 Cargo 快 ${x} 倍` : `${x}× faster than Cargo`);
+    $('#wt-intree').textContent = inTree;
+    $('#wt-cas').textContent = mb1(pion.shared);
+
+    const lanes = $('#wt-lanes');
+    lanes.dataset.layout = wtStep;
+    if (wtStep === 'lock') {
+      const cells = (cls) => Array.from({ length: dirs }, (_, i) => `<i class="${cls(i)}" style="--d:${i * 45}ms"></i>`).join('');
+      lanes.innerHTML = `
+        <div class="lk-group is-pion">
+          <div class="lk-head mono"><span>${zh ? 'Pion / 全局 CAS' : 'Pion / global CAS'}</span><b>${zh ? `${dirs} 路并行 / 无锁` : `${dirs} building / lock-free`}</b></div>
+          <div class="lk-cells">${cells(() => 'is-ok')}</div>
+        </div>
+        <div class="lk-group is-cargo">
+          <div class="lk-head mono"><span>${zh ? 'Cargo / 共享 CARGO_TARGET_DIR' : 'Cargo / shared CARGO_TARGET_DIR'}</span><b>${zh ? `1 路构建 / ${dirs - 1} 路等锁` : `1 building / ${dirs - 1} waiting for lock`}</b></div>
+          <div class="lk-cells">${cells((i) => (i === 0 ? 'is-run' : 'is-wait'))}</div>
+        </div>`;
+    } else {
+      const per = gb(pion.in_tree / dirs);
+      lanes.innerHTML = Array.from({ length: dirs }, (_, i) => (
+        `<div class="wt-lane"><span class="mono wt-id">wt-${pad2(i + 1)}</span><span class="wt-track"><i style="--d:${i * 40}ms"></i></span><span class="mono wt-val">${per}</span></div>`
+      )).join('');
+    }
+
+    const keys = ['pion', 'shared', 'cargo'];
+    const maxS = Math.max(...keys.map((k) => row[k].s));
+    const maxB = Math.max(...keys.map((k) => wtBytes(row[k])));
+    const pct = (v, m) => Math.max(1.5, (v * 100) / m).toFixed(1);
+    for (const el of $$('#wt-bars .wt-bar-row')) {
+      const k = el.dataset.wtKey;
+      const c = row[k];
+      const [tTime, tDisk] = el.querySelectorAll('.wt-bar-track i');
+      tTime.style.width = `${pct(c.s, maxS)}%`;
+      tDisk.style.width = `${pct(wtBytes(c), maxB)}%`;
+      el.querySelector('.wt-bar-val b').textContent = wtS(k, c);
+      el.querySelector('.wt-bar-val span').textContent = wtB(k, c);
+    }
+
+    if (wtWindow) wtWindow.dataset.wtStep = wtStep;
+    wtPanel.classList.remove('is-live');
+    if (isReducedMotion()) {
+      wtPanel.classList.add('is-live');
+    } else {
+      void wtPanel.offsetWidth;
+      requestAnimationFrame(() => wtPanel.classList.add('is-live'));
+    }
   }
-  wfCompare.addEventListener('pointerdown', (e) => {
-    draggingSplit = true;
-    wfCompare.setPointerCapture(e.pointerId);
-    updateSplitFromClientX(e.clientX);
-  });
-  wfCompare.addEventListener('pointermove', (e) => {
-    if (draggingSplit) updateSplitFromClientX(e.clientX);
-  });
-  wfCompare.addEventListener('pointerup', () => { draggingSplit = false; });
-  wfCompare.addEventListener('pointercancel', () => { draggingSplit = false; });
-  cmpHandle.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowLeft') { e.preventDefault(); setSplit(splitPct - 4); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); setSplit(splitPct + 4); }
-    else if (e.key === 'Home') { e.preventDefault(); setSplit(8); }
-    else if (e.key === 'End') { e.preventDefault(); setSplit(92); }
-  });
 
   function selectWorkflowStep(step) {
     for (const btn of $$('[data-wf-step]')) {
@@ -158,130 +209,86 @@ export function initSite() {
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-selected', String(on));
     }
-    const dragHint = $('#wf-drag-hint');
-    const checkMs = `${Number(awData.median_check_ms.pion).toFixed(1)} ms`;
-    const buildMs = fmtBuildMs(awData.build.pion.ms);
-    if (step === 'parallel') {
-      wfCompare.hidden = true;
-      wfParallel.hidden = false;
-      if (dragHint) dragHint.hidden = true;
-      $('#wf-win-title').textContent = 'pionc build --worktrees 5 / global CAS';
-      $('#wf-win-time').textContent = buildMs;
-      requestAnimationFrame(() => wfParallel.classList.add('is-live'));
-    } else {
-      wfParallel.hidden = true;
-      wfParallel.classList.remove('is-live');
-      wfCompare.hidden = false;
-      if (dragHint) dragHint.hidden = false;
-      $('#wf-win-title').textContent = step === 'fix'
-        ? 'pionc check --json / after machine edit'
-        : 'pionc check --json / src/main.pion';
-      $('#wf-win-time').textContent = checkMs;
-      setSplit(step === 'fix' ? 24 : 72);
-    }
+    renderWorktrees(step);
   }
   for (const btn of $$('[data-wf-step]')) {
     btn.addEventListener('click', () => selectWorkflowStep(btn.dataset.wfStep));
   }
 
-  // ── Section 02: 60fps Live Agent Runtime Driven by at-work-scene.mjs plan() ──
+  // ── Section 02: 60fps live run of 5 parallel worktrees driven by at-work-scene.mjs plan() ──
+  const fmtMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`);
+  const clamp01 = (x) => Math.max(0, Math.min(1, x));
+
   function buildAgentModel(mode) {
     const zh = currentLang === 'zh';
-    const ext = EXT[mode];
-    const cmd = CHECK[mode];
-    const medMs = awData.median_check_ms[mode];
-    const b = awData.build[mode];
-    const classes = awData.classes;
     const sc = plan(awData, mode);
-    const missed = classes.filter((c) => c.by[mode].outcome === 'missed').length;
-    const caught = classes.length - missed;
-    const allMed = Object.values(awData.median_check_ms).filter((v) => typeof v === 'number');
-    const allBuilds = Object.values(awData.build);
-    const maxCheck = Math.max(...allMed, 1);
-    const maxBuild = Math.max(...allBuilds.map((x) => x.ms), 1);
-    const maxMb = Math.max(...allBuilds.map((x) => x.mb), 1);
-    const checkStr = medMs < 20 ? `${Number(medMs).toFixed(1)} ms` : `${Math.round(medMs)} ms`;
-    const cacheFmt = (mb) => (zh ? `源码树 ${Number(mb).toFixed(2)} MB` : `${Number(mb).toFixed(2)} MB in checkouts`);
-    const finalPill = missed > 0
-      ? (zh ? `${missed} 项漏过` : `${missed} not caught`)
-      : (zh ? `${caught}/${classes.length} 拦住` : `${caught}/${classes.length} caught`);
+    const b = awData.build[mode];
+    const pion = awData.build.pion;
+    const incr = awData.incr_ms[mode];
+    const cold = awData.cold_ms[mode];
+    const langs = ['pion', 'rust', 'go'];
+    const maxBuild = Math.max(...langs.map((l) => awData.build[l].ms));
+    const maxIncr = Math.max(...langs.map((l) => awData.incr_ms[l]));
+    const maxMb = Math.max(...langs.map((l) => awData.build[l].mb), 0.01);
+    const shared = mode !== 'rust';
+    const mbStr = `${b.mb.toFixed(2)} MB`;
+    const slower = (b.ms / pion.ms).toFixed(1);
 
-    // Exact per-class reveal timestamps from plan(awData, mode)
-    const classTimeline = {};
-    for (const ag of sc.agents) {
-      for (const n of ag.task.classes) {
-        const caughtStep = ag.steps.find((s) => s.result === 'caught' && s.cls === n);
-        const fixStep = ag.steps.find((s) => s.fixes === n || s.retries === n);
-        const surf = ag.run.surfaces.find((s) => s.cls === n);
-        if (surf) {
-          classTimeline[n] = { showAt: surf.at, outcome: 'missed' };
-        } else if (caughtStep) {
-          const resolveAt = fixStep ? fixStep.at + fixStep.dur * 0.5 : caughtStep.at + 0.18;
-          classTimeline[n] = { showAt: resolveAt, outcome: classes[n - 1].by[mode].outcome };
-        } else {
-          classTimeline[n] = { showAt: sc.Tb, outcome: classes[n - 1].by[mode].outcome };
-        }
-      }
-    }
+    let finalPill, pillWarn = false;
+    if (b.mb > 0) { finalPill = zh ? `残留 ${mbStr}` : `${mbStr} target/`; pillWarn = true; }
+    else if (mode !== 'pion') finalPill = zh ? `慢 ${slower} 倍` : `${slower}× slower`;
+    else finalPill = zh ? `源码树 ${mbStr}` : `${mbStr} in-tree`;
 
-    const ag0 = sc.agents[0];
-    const stepFor = (clsNum) => {
-      const cls = classes[clsNum - 1];
-      const label = zh ? cls.zh : cls.en;
-      const o = cls.by[mode].outcome;
-      const editStep = ag0.steps.find((s) => s.introduces === clsNum);
-      const caughtStep = ag0.steps.find((s) => s.result === 'caught' && s.cls === clsNum);
-      const hideStep = ag0.steps.find((s) => s.hides === clsNum);
-      const fixStep = ag0.steps.find((s) => s.fixes === clsNum || s.retries === clsNum);
-      const surf = ag0.run.surfaces.find((s) => s.cls === clsNum);
-      const startAt = editStep ? editStep.at : 0.3;
-      const checkEndAt = hideStep ? hideStep.at + hideStep.dur : (caughtStep ? caughtStep.at + caughtStep.dur : sc.Tb);
-      const doneAt = surf ? surf.at : (fixStep ? fixStep.at + fixStep.dur : checkEndAt);
-      let res, clsName;
-      if (o === 'fixed') { res = zh ? `${label} → 编译器自动修复（0 次重试）` : `${label} → Fixed by compiler (0 retries)`; clsName = 'is-ok'; }
-      else if (o === 'offered') { res = zh ? `${label} → 提供改法 / 复查通过` : `${label} → Fix offered / recheck`; clsName = 'is-warn'; }
-      else if (o === 'missed') { res = zh ? `${label} → 未拦住 / 按原样交付` : `${label} → not caught / ships as written`; clsName = 'is-err'; }
-      else { res = zh ? `${label} → 无自动改法 / agent 需重试` : `${label} → No machine edit / agent retries`; clsName = 'is-warn'; }
-      return {
-        cmd: `${zh ? '运行' : 'Ran'} ${cmd} / ${checkStr}`,
-        ms: `E${String(clsNum).padStart(2, '0')}`,
-        res,
-        cls: clsName,
-        startAt,
-        checkEndAt,
-        doneAt,
-        isMissed: o === 'missed',
-        isBuild: false,
-      };
+    // When the shared parts are in place in every worktree.
+    const partsDone = Math.max(...sc.agents.flatMap((ag) => ag.build.filter((p) => p.part !== 'change').map((p) => p.e)));
+    const builtOnce = (part) => sc.agents.filter((ag) => ag.build.some((p) => p.part === part && p.kind === 'built')).length;
+    const reusedOf = (part) => sc.agents.filter((ag) => ag.build.some((p) => p.part === part && p.kind === 'reused')).length;
+    const partValue = (part) => {
+      if (mode === 'rust') return zh ? `重复编 ${builtOnce(part)} 次` : `${builtOnce(part)}× rebuilt`;
+      if (mode === 'go') return zh ? '已缓存' : 'cached';
+      return zh ? `${builtOnce(part)} 编 / ${reusedOf(part)} 复用` : `${builtOnce(part)} built / ${reusedOf(part)} hit`;
     };
+    const dirsLeft = b.mb > 0 ? sc.agents.length : 0;
+    const rows = [
+      { key: 'runtime', name: zh ? '运行库编译' : 'Runtime build', value: partValue('runtime'), cls: shared ? 'is-good' : 'is-warn', at: partsDone },
+      { key: 'pkgs', name: zh ? '公共依赖' : 'Shared pkgs', value: partValue('packages'), cls: shared ? 'is-good' : 'is-warn', at: partsDone },
+      { key: 'lock', name: zh ? '构建锁等待' : 'Lock wait', value: mode === 'rust' ? (zh ? '各自目录' : 'per-tree') : mode === 'go' ? (zh ? '共享缓存' : 'shared') : (zh ? '无锁' : 'lock-free'), cls: mode === 'rust' ? 'is-mid' : 'is-good', at: sc.Tb },
+      { key: 'target', name: zh ? '工作区产物' : 'target/ dirs', value: `${dirsLeft} (${mbStr})`, cls: b.mb > 0 ? 'is-warn' : 'is-good', at: sc.Te },
+      { key: 'incr', name: zh ? '5 万行改一行' : '1-line edit', value: fmtMs(incr), cls: incr > awData.incr_ms.pion ? 'is-warn' : 'is-good', at: sc.Tie },
+      { key: 'cold', name: zh ? '5 万行冷构建' : '50k cold', value: fmtMs(cold), cls: cold > awData.cold_ms.pion ? 'is-warn' : 'is-good', at: sc.Tie },
+    ];
 
-    const buildRes = mode === 'pion'
-      ? { res: zh ? '5 个工作区全绿 / 源码树 0.00 MB 残留' : 'All 5 green / 0.00 MB left in checkouts', cls: 'is-ok' }
+    const partRes = mode === 'pion'
+      ? (zh ? 'CAS 只编一次 / 4 个工作区无锁复用' : 'Built once in CAS / 4 worktrees reuse lock-free')
       : mode === 'rust'
-        ? { res: zh ? `工作区残留 ${Number(b.mb).toFixed(2)} MB 构建产物` : `${Number(b.mb).toFixed(2)} MB build artifacts in checkouts`, cls: 'is-warn' }
-        : { res: zh ? `${missed} 类错误未拦住 / 按原样交付` : `${missed} classes not caught / ship as written`, cls: 'is-err' };
-    const buildCmd = mode === 'pion'
-      ? (zh ? '构建 5 工作区 / 共享 CAS' : 'Built 5 checkouts / shared CAS')
-      : mode === 'rust'
-        ? (zh ? '构建 5 工作区 / 各自 target/' : 'Built 5 checkouts / per-tree target/')
-        : (zh ? '构建 5 工作区 / Go 共享缓存' : 'Built 5 checkouts / shared Go cache');
+        ? (zh ? '在 5 个独立 target/ 中重复编译 5 次' : 'Rebuilt 5× in separate target/ dirs')
+        : (zh ? '共享 GOCACHE / 跨工作区复用' : 'Shared GOCACHE / reused across checkouts');
+    const buildRes = b.mb > 0
+      ? (zh ? `5 个全部完成 / target/ 残留 ${mbStr}` : `All 5 built / ${mbStr} in target/ dirs`)
+      : mode === 'pion'
+        ? (zh ? `5 个全部完成 / 源码树 ${mbStr} 残留` : `All 5 built / ${mbStr} left in checkouts`)
+        : (zh ? `5 个全部完成 / 比 Pion 慢 ${slower} 倍` : `All 5 built / ${slower}× slower than Pion`);
+    const steps = [
+      { cmd: zh ? '5 个 git 工作区就绪' : '5 git worktrees active', startAt: sc.agents[0].steps[0].at, doneAt: Math.max(...sc.agents.map((ag) => ag.writeEnd)), kind: 'edit',
+        live: zh ? '5 个模块并行修改中…' : 'Editing 5 modules in parallel…', res: zh ? '5 个模块并行修改完成' : '5 modules edited in parallel', cls: 'is-ok' },
+      { cmd: zh ? '共享运行库与依赖' : 'Shared runtime & packages', startAt: sc.Tb, doneAt: partsDone, kind: 'parts',
+        tag: mode === 'pion' ? 'CAS' : mode === 'rust' ? 'target/' : 'GOCACHE',
+        live: shared ? (zh ? '内容寻址复用中…' : 'Reusing by content hash…') : (zh ? '每个工作区各编一遍…' : 'Every worktree compiles its own copy…'),
+        res: partRes, cls: shared ? 'is-ok' : 'is-warn' },
+      { cmd: zh ? '5 工作区并行构建' : '5-checkout parallel build', startAt: sc.Tb, doneAt: sc.Te, kind: 'build',
+        live: zh ? '5 个工作区同时构建中…' : 'Building 5 checkouts at once…', res: buildRes, cls: b.mb > 0 ? 'is-warn' : 'is-ok' },
+      { cmd: zh ? '5 万行改一行增量构建' : '50k-LOC 1-line incremental', startAt: sc.Ti, doneAt: sc.Tie, kind: 'incr',
+        live: zh ? `${BUILD_CMD[mode]} 增量重建中…` : `${BUILD_CMD[mode]}…`, res: zh ? 'release 二进制已重建 / 可进 CI' : 'Release binary rebuilt / Ready for CI', cls: 'is-ok' },
+    ];
 
     return {
-      mode, zh, ext, cmd, sc, b, checkStr, cacheFmt, finalPill,
-      missed, caught,
-      pillWarn: missed > 0,
-      checkFrac: Math.max(0.04, medMs / maxCheck),
-      buildFrac: Math.max(0.08, b.ms / maxBuild),
+      mode, zh, sc, b, incr, rows, steps, finalPill, pillWarn,
+      buildFrac: Math.max(0.06, b.ms / maxBuild),
+      incrFrac: Math.max(0.06, incr / maxIncr),
       cacheFrac: b.mb > 0 ? Math.max(0.06, b.mb / maxMb) : 0,
-      cacheHeavy: b.mb > 0,
-      isSlow: mode !== 'pion',
-      classTimeline,
-      steps: [
-        stepFor(1),
-        stepFor(9),
-        stepFor(3),
-        { cmd: buildCmd, ms: fmtBuildMs(b.ms), ...buildRes, startAt: sc.Tb, doneAt: sc.Te, isBuild: true },
-      ],
+      buildSlow: b.ms > pion.ms,
+      incrSlow: incr > awData.incr_ms.pion,
+      casWin: Math.min(0.35, sc.dur * 0.4),
     };
   }
 
@@ -292,47 +299,35 @@ export function initSite() {
     for (const b of $$('[data-ar-mode]')) {
       b.classList.toggle('is-active', b.dataset.arMode === arMode);
     }
-    $('#ar-feed-file').textContent = `agent-1 / upload.${m.ext}`;
+    $('#ar-feed-file').textContent = m.zh ? `5 工作区 / .${EXT[arMode]}` : `5 worktrees / .${EXT[arMode]}`;
 
-    $('#ar-wt-list').innerHTML = TASKS.map((wt, idx) => {
-      const sel = idx === 0 ? ' is-selected' : '';
-      const lbl = m.zh ? wt.zh : wt.en;
-      const id = `wt-0${idx + 1}`;
-      return `<div class="ar-wt${sel}" data-wt-idx="${idx}">
+    $('#ar-wt-list').innerHTML = TASKS.map((wt, idx) => (
+      `<div class="ar-wt" data-wt-idx="${idx}">
         <span class="ar-wt-dot"></span>
         <div>
-          <div class="ar-wt-top"><span class="ar-wt-name mono">${id} / ${wt.stem}</span><span class="ar-wt-badge mono"></span></div>
-          <div class="ar-wt-task">${lbl}</div>
+          <div class="ar-wt-top"><span class="ar-wt-name mono">wt-0${idx + 1} / ${wt.stem}</span><span class="ar-wt-badge mono"></span></div>
+          <div class="ar-wt-task">${m.zh ? wt.zh : wt.en}</div>
           <div class="ar-wt-prog"><i></i></div>
         </div>
-      </div>`;
-    }).join('');
-
-    const taskTitle = m.zh
-      ? `任务：${TASKS[0].zh} (upload.${m.ext})`
-      : `Task: ${TASKS[0].en} (upload.${m.ext})`;
-    $('#ar-feed').innerHTML = `<div class="ar-task-bubble">${taskTitle}</div>` + m.steps.map((st, idx) => (
-      `<div class="ar-step" data-step-idx="${idx}">
-        <div class="ar-step-top mono"><span class="ar-step-cmd">${st.cmd}</span><span class="ar-step-ms">${st.ms}</span></div>
-        <div class="ar-step-res">${st.res}</div>
       </div>`
     )).join('');
 
-    $('#ar-checks').innerHTML = awData.classes.map((cls) => {
-      const o = cls.by[arMode].outcome;
-      const num = String(cls.n).padStart(2, '0');
-      const label = m.zh ? cls.short_zh : cls.short_en;
-      return `<div class="ar-chk mono" data-ar-class="${cls.key}" data-ar-n="${cls.n}" data-ar-outcome="${o}">
-        <span class="ar-chk-name">${num} ${label}</span>
-        <span class="ar-chk-st is-pending">…</span>
-      </div>`;
-    }).join('');
+    $('#ar-feed').innerHTML = m.steps.map((st, idx) => (
+      `<div class="ar-step" data-step-idx="${idx}">
+        <div class="ar-step-top mono"><span class="ar-step-cmd">${st.cmd}</span><span class="ar-step-ms"></span></div>
+        <div class="ar-step-res"></div>
+      </div>`
+    )).join('');
 
-    const lbls = m.zh ? ['检查', '5 工作区', '源码残留'] : ['Check', '5 builds', 'In-tree'];
+    $('#ar-checks').innerHTML = m.rows.map((r) => (
+      `<div class="ar-chk mono" data-ar-row="${r.key}"><span class="ar-chk-name">${r.name}</span><span class="ar-chk-st"></span></div>`
+    )).join('');
+
+    const lbls = m.zh ? ['5 工作区', '改一行', '源码残留'] : ['5 builds', '1-line edit', 'In-tree'];
     $('#ar-bars').innerHTML = `
-      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.isSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">${m.checkStr}</span></div>
-      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.isSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">${fmtBuildMs(m.b.ms)}</span></div>
-      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.cacheHeavy ? 'is-slow' : ''}"></i></span><span class="ar-bar-val">0.00 MB</span></div>
+      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.buildSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
+      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.incrSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
+      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.cacheFrac > 0 ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
     `;
 
     arDom = {
@@ -340,26 +335,10 @@ export function initSite() {
       dot: $('#ar-live-dot'),
       pill: $('#ar-feed-pill'),
       cache: $('#ar-cache-val'),
-      chkCount: $('#ar-chk-count'),
-      wts: $$('#ar-wt-list .ar-wt').map((el) => ({
-        el,
-        badge: el.querySelector('.ar-wt-badge'),
-        bar: el.querySelector('.ar-wt-prog i'),
-      })),
-      steps: $$('#ar-feed .ar-step').map((el) => ({
-        el,
-        ms: el.querySelector('.ar-step-ms'),
-        res: el.querySelector('.ar-step-res'),
-      })),
-      chks: $$('#ar-checks .ar-chk').map((el) => ({
-        el,
-        n: Number(el.dataset.arN),
-        st: el.querySelector('.ar-chk-st'),
-      })),
-      bars: $$('#ar-bars .ar-bar-row').map((el) => ({
-        fill: el.querySelector('.ar-bar-track i'),
-        val: el.querySelector('.ar-bar-val'),
-      })),
+      wts: $$('#ar-wt-list .ar-wt').map((el) => ({ el, badge: el.querySelector('.ar-wt-badge'), bar: el.querySelector('.ar-wt-prog i') })),
+      steps: $$('#ar-feed .ar-step').map((el) => ({ el, ms: el.querySelector('.ar-step-ms'), res: el.querySelector('.ar-step-res') })),
+      rows: $$('#ar-checks .ar-chk').map((el) => ({ el, st: el.querySelector('.ar-chk-st') })),
+      bars: $$('#ar-bars .ar-bar-row').map((el) => ({ fill: el.querySelector('.ar-bar-track i'), val: el.querySelector('.ar-bar-val') })),
     };
 
     arTime = Math.min(arTime, m.sc.end);
@@ -372,152 +351,109 @@ export function initSite() {
     const sc = m.sc;
     const zh = m.zh;
     const t = Math.max(0, Math.min(sc.end, tRaw));
-    const doneAll = t >= sc.end - 0.85;
+    const done = t >= sc.Tie;
+    const buildFrac = clamp01((t - sc.Tb) / Math.max(0.001, sc.Te - sc.Tb));
+    const incrFrac = clamp01((t - sc.Ti) / Math.max(0.001, sc.Tie - sc.Ti));
 
     if (arDom.clock) arDom.clock.textContent = `${t.toFixed(1)} s / ${sc.end.toFixed(1)} s`;
-    if (arDom.dot) {
-      arDom.dot.className = `ar-live-dot ${doneAll ? (m.pillWarn ? 'is-warn' : 'is-ok') : 'is-run'}`;
-    }
-
+    if (arDom.dot) arDom.dot.className = `ar-live-dot ${done ? (m.pillWarn ? 'is-warn' : 'is-ok') : 'is-run'}`;
     if (arDom.pill) {
-      let pillText, warn = false;
-      if (t < sc.Tb) {
-        pillText = zh ? '检查并修复' : 'Checking';
-      } else if (t < sc.Te) {
-        pillText = zh ? '并行构建中' : 'Building';
-      } else if (!doneAll) {
-        pillText = zh ? '运行测试' : 'Testing';
-      } else {
-        pillText = m.finalPill;
-        warn = m.pillWarn;
-      }
-      arDom.pill.textContent = pillText;
+      let text, warn = false;
+      if (t < sc.Tb) text = zh ? '编辑中' : 'Editing';
+      else if (t < sc.Te) text = zh ? '并行构建中' : 'Building';
+      else if (!done) text = zh ? '增量构建' : 'Incremental';
+      else { text = m.finalPill; warn = m.pillWarn; }
+      arDom.pill.textContent = text;
       arDom.pill.classList.toggle('is-warn', warn);
     }
-
-    const buildFrac = Math.max(0, Math.min(1, (t - sc.Tb) / Math.max(0.01, sc.Te - sc.Tb)));
     const curMb = m.b.mb * buildFrac;
     if (arDom.cache) {
-      arDom.cache.textContent = m.cacheFmt(curMb);
+      arDom.cache.textContent = `${curMb.toFixed(2)} MB`;
       arDom.cache.classList.toggle('is-heavy', curMb > 0.05);
     }
 
-    // Col 1: 5 parallel worktree lanes with real CAS reuse sweeps
+    // Col 1: the five worktrees
     for (let idx = 0; idx < sc.agents.length; idx++) {
       const ag = sc.agents[idx];
       const w = arDom.wts[idx];
       if (!w) continue;
-      const startAt = ag.steps[0].at;
-      let prog = 0;
-      let cls = idx === 0 ? 'ar-wt is-selected' : 'ar-wt';
-      let badge = zh ? '排队' : 'queue';
-
-      if (t < startAt) {
+      const edit = ag.steps[0];
+      const incrStep = ag.steps.find((s) => s.kind === 'incr');
+      let prog = 0, cls = 'ar-wt', badge = zh ? '排队' : 'queue';
+      if (t < edit.at) {
         prog = 0;
       } else if (t < sc.Tb) {
-        const cf = Math.max(0, Math.min(1, (t - startAt) / Math.max(0.05, ag.writeEnd - startAt)));
-        prog = 0.06 + cf * 0.49;
+        prog = 0.04 + 0.36 * clamp01((t - edit.at) / edit.dur);
         cls += ' is-run';
-        badge = zh ? '检查中' : 'check';
+        badge = zh ? '编辑' : 'edit';
       } else if (t < ag.built) {
-        // 3 build parts: runtime (0.15), packages (0.15), change (0.15)
-        const weights = [0.15, 0.15, 0.15];
-        let bProg = 0;
-        let casFlash = false;
-        for (let pi = 0; pi < ag.build.length; pi++) {
-          const bp = ag.build[pi];
-          if (bp.kind === 'reused') {
-            if (t >= bp.s) {
-              bProg += weights[pi];
-              if (t < bp.s + 0.52) casFlash = true;
-            }
-          } else if (t >= bp.e) {
-            bProg += weights[pi];
-          } else if (t > bp.s) {
-            bProg += weights[pi] * ((t - bp.s) / Math.max(0.01, bp.e - bp.s));
-          }
+        let bp = 0, hit = false;
+        for (const part of ag.build) {
+          if (part.kind === 'reused') {
+            if (t >= part.s) { bp += 1 / 3; if (t < part.s + m.casWin) hit = true; }
+          } else if (t >= part.e) bp += 1 / 3;
+          else if (t > part.s) bp += (t - part.s) / Math.max(0.001, part.e - part.s) / 3;
         }
-        prog = 0.55 + bProg;
-        if (casFlash) {
-          cls += ' is-cas';
-          badge = zh ? 'CAS 复用' : 'CAS hit';
-        } else {
-          cls += ' is-build';
-          badge = zh ? '构建中' : 'build';
-        }
+        prog = 0.4 + 0.45 * bp;
+        cls += hit ? ' is-cas' : ' is-build';
+        badge = hit
+          ? (m.mode === 'pion' ? (zh ? 'CAS 命中' : 'CAS hit') : (zh ? '缓存命中' : 'cache hit'))
+          : (zh ? '构建' : 'build');
+      } else if (incrStep && t >= incrStep.at && t < incrStep.at + incrStep.dur) {
+        prog = 0.85 + 0.15 * clamp01((t - incrStep.at) / Math.max(0.001, incrStep.dur));
+        cls += ' is-run';
+        badge = zh ? '增量' : 'incr';
       } else {
-        prog = 1;
-        const surfaced = ag.run.surfaces.some((s) => t >= s.at);
-        if (surfaced) {
-          cls += ' is-warn';
-          badge = '⚠';
-        } else {
-          cls += ' is-ok';
-          badge = '✓';
-        }
+        prog = incrStep && t < incrStep.at ? 0.85 : 1;
+        cls += ' is-ok';
+        badge = '✓';
       }
       w.el.className = cls;
       w.badge.textContent = badge;
       w.bar.style.transform = `scaleX(${prog.toFixed(4)})`;
     }
 
-    // Col 2: Agent 1 live execution feed
+    // Col 2: the four stages of the run
     for (let i = 0; i < m.steps.length; i++) {
       const st = m.steps[i];
       const d = arDom.steps[i];
       if (!d) continue;
+      let msText;
+      if (st.kind === 'edit') msText = `${sc.agents.filter((ag) => t >= ag.writeEnd).length}/5`;
+      else if (st.kind === 'parts') msText = st.tag;
+      else if (st.kind === 'build') msText = buildFrac > 0 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
+      else msText = incrFrac > 0 ? fmtMs(m.incr * incrFrac) : '0.0 ms';
+      d.ms.textContent = msText;
       if (t < st.startAt) {
         d.el.className = 'ar-step';
-        d.ms.textContent = st.isBuild ? '0 ms' : st.ms;
         d.res.className = 'ar-step-res is-idle';
-        d.res.textContent = zh ? '等待执行…' : 'Queued…';
-      } else if (st.isMissed && t >= st.checkEndAt && t < st.doneAt) {
-        d.el.className = 'ar-step is-shown';
-        d.ms.textContent = st.ms;
-        d.res.className = 'ar-step-res is-idle';
-        d.res.textContent = zh ? '未报错（静默放行）' : 'No compiler error (slipped past)';
+        d.res.textContent = zh ? '等待中…' : 'Queued…';
       } else if (t < st.doneAt) {
         d.el.className = 'ar-step is-active';
-        if (st.isBuild) {
-          d.ms.textContent = fmtBuildMs(m.b.ms * buildFrac);
-          d.res.className = 'ar-step-res is-live';
-          d.res.textContent = zh
-            ? (m.mode === 'pion' ? '共享全局 CAS 并行构建中…' : '5 个工作区独立编译中…')
-            : (m.mode === 'pion' ? 'Building 5 checkouts via shared CAS…' : 'Compiling 5 checkouts…');
-        } else {
-          d.ms.textContent = st.ms;
-          d.res.className = 'ar-step-res is-live';
-          d.res.textContent = zh ? '编译器检查并生成改法…' : 'Checking & computing fix-it…';
-        }
+        d.res.className = 'ar-step-res is-live';
+        d.res.textContent = st.live;
       } else {
         d.el.className = 'ar-step is-shown';
-        d.ms.textContent = st.ms;
         d.res.className = `ar-step-res ${st.cls}`;
         d.res.textContent = st.res;
       }
     }
 
-    // Col 3: 12 checks synced 1:1 with plan() timestamps + 3 scaleX() comparison bars
-    const stText = zh
-      ? { fixed: '已自动修复', offered: '提供改法', nofix: '需重试', missed: '未拦住' }
-      : { fixed: 'fixed', offered: 'offered', nofix: 'retry', missed: 'not caught' };
-    let caughtNow = 0;
-    for (const row of arDom.chks) {
-      const info = m.classTimeline[row.n];
-      const vis = !!(info && t >= info.showAt);
-      if (vis && info.outcome !== 'missed') caughtNow++;
-      row.el.classList.toggle('is-pending', !vis);
-      row.st.className = `ar-chk-st is-${vis ? info.outcome : 'pending'}`;
-      row.st.textContent = vis ? stText[info.outcome] : '…';
+    // Col 3: six cache and speed rows + three scaleX() bars
+    for (let i = 0; i < m.rows.length; i++) {
+      const r = m.rows[i];
+      const d = arDom.rows[i];
+      if (!d) continue;
+      const vis = t >= r.at;
+      d.el.classList.toggle('is-pending', !vis);
+      d.st.className = `ar-chk-st ${vis ? r.cls : 'is-pending'}`;
+      d.st.textContent = vis ? r.value : '…';
     }
-    if (arDom.chkCount) arDom.chkCount.textContent = `${caughtNow}/12`;
-
-    const checkGrowth = Math.max(0, Math.min(1, t / Math.max(0.2, sc.Tb)));
     if (arDom.bars.length === 3) {
-      arDom.bars[0].fill.style.transform = `scaleX(${(m.checkFrac * checkGrowth).toFixed(4)})`;
-      arDom.bars[0].val.textContent = checkGrowth > 0.05 ? m.checkStr : '0 ms';
-      arDom.bars[1].fill.style.transform = `scaleX(${(m.buildFrac * buildFrac).toFixed(4)})`;
-      arDom.bars[1].val.textContent = buildFrac > 0.01 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
+      arDom.bars[0].fill.style.transform = `scaleX(${(m.buildFrac * buildFrac).toFixed(4)})`;
+      arDom.bars[0].val.textContent = buildFrac > 0 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
+      arDom.bars[1].fill.style.transform = `scaleX(${(m.incrFrac * incrFrac).toFixed(4)})`;
+      arDom.bars[1].val.textContent = incrFrac > 0 ? fmtMs(m.incr * incrFrac) : '0.0 ms';
       arDom.bars[2].fill.style.transform = `scaleX(${(m.cacheFrac * buildFrac).toFixed(4)})`;
       arDom.bars[2].val.textContent = `${curMb.toFixed(2)} MB`;
     }
@@ -856,7 +792,6 @@ export function initSite() {
     },
     settleWarp: () => settleWarpNow(),
     selectWorkflow: (s) => selectWorkflowStep(s),
-    setSplit: (p) => setSplit(p),
     setAgentMode: (m, replay = true) => setAgentMode(m, replay),
     setAgentProgress: (p) => {
       arManualHold = true;
@@ -878,7 +813,7 @@ export function initSite() {
     getStats: () => ({
       hero: heroCtrl ? heroCtrl.getStats() : null,
       lang: currentLang,
-      splitPct,
+      wtStep,
       arMode,
       arTime: +arTime.toFixed(3),
       arEnd: arModel ? arModel.sc.end : 0,

@@ -199,6 +199,32 @@ const openPage = async (name) => {
 
 const SIZES = [[1440, 900], [1024, 768], [390, 844], [375, 812], [320, 640]];
 
+// Zero truncation in the dense rows: every child stays inside its row and siblings never overlap.
+const CONTAIN = `(() => {
+  const out = [];
+  const rowsSel = '#ar-app .ar-chk, #ar-app .ar-step-top, #ar-app .ar-wt-top, #ar-app .ar-bar-row, #ar-app .ar-col-head, #ar-app .ar-cache-foot, #wf-window .wf-win-bar, #wt-panel .wt-bar-row, #wt-panel .wt-lane, #wt-panel .lk-head, #wt-panel .par-head, #ci-gate .gate-row, #speed .metric-head, #speed .scale-line';
+  const vis = (el) => { const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0.5 && r.height > 0.5; };
+  for (const row of document.querySelectorAll(rowsSel)) {
+    if (!vis(row)) continue;
+    const rr = row.getBoundingClientRect();
+    const kids = [...row.children].filter(vis);
+    for (const k of kids) {
+      const kr = k.getBoundingClientRect();
+      if (kr.left < rr.left - 1 || kr.right > rr.right + 1) out.push('truncated ' + JSON.stringify(k.textContent.trim().slice(0, 28)) + ' runs out of its row (' + Math.round(kr.right - rr.right) + 'px)');
+      if (k.scrollWidth > k.clientWidth + 1 && getComputedStyle(k).overflow !== 'visible') out.push('clipped text ' + JSON.stringify(k.textContent.trim().slice(0, 28)));
+    }
+    for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
+      const a = kids[i].getBoundingClientRect(), b = kids[j].getBoundingClientRect();
+      if (a.right > b.left + 1 && b.right > a.left + 1 && a.bottom > b.top + 1 && b.bottom > a.top + 1) out.push('overlap in row: ' + JSON.stringify(kids[i].textContent.trim().slice(0, 20)) + ' & ' + JSON.stringify(kids[j].textContent.trim().slice(0, 20)));
+    }
+  }
+  for (const col of document.querySelectorAll('#ar-app .ar-col')) {
+    if (!vis(col)) continue;
+    if (col.scrollHeight > col.clientHeight + 1) out.push('laptop column ' + col.className + ' overflows vertically: ' + col.scrollHeight + ' > ' + col.clientHeight);
+  }
+  return out;
+})()`;
+
 const MEASURE_VIEWPORT = `(async () => {
   await document.fonts.ready;
   await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
@@ -215,7 +241,7 @@ const MEASURE_VIEWPORT = `(async () => {
   }
 
   // Zero text clipping in critical controls (nav items, buttons, laptop bar, pills, metric heads)
-  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-mode, .ar-replay, .ar-title, .win-pill, .copy-btn, .copy-btn-mini';
+  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-mode, .ar-replay, .ar-title, .win-pill, .copy-btn, .copy-btn-mini, .ar-feed-pill, .wt-bar-name, .lk-head b';
   for (const el of document.querySelectorAll(clipSel)) {
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.1) continue;
@@ -263,6 +289,12 @@ const MEASURE_VIEWPORT = `(async () => {
     ['hero-bottom', '.hero-bottom > *'],
     ['ar-bar', '.ar-bar > *'],
     ['speed-metrics', '.metric-rows > .metric-row'],
+    ['wt-lanes', '#wt-lanes > *'],
+    ['wt-bars', '#wt-bars > *'],
+    ['par-head', '#wt-panel .par-head > *'],
+    ['ci-gate', '#ci-gate > *'],
+    ['ar-rows', '#ar-checks > *'],
+    ['ar-feed', '#ar-feed > *'],
     ['handoff', '.handoff-inner > :not(footer):not(.sec-bg-img)'],
     ['footer', '.footer-inner > *'],
   ];
@@ -284,7 +316,7 @@ const MEASURE_VIEWPORT = `(async () => {
       }
     }
   }
-  return out;
+  return out.concat(${CONTAIN});
 })()`;
 
 const CHECK_CONTRAST = `(() => {
@@ -314,8 +346,8 @@ const CHECK_CONTRAST = `(() => {
     for (let i = stack.length - 1; i >= 0; i--) bg = blend(stack[i], bg);
     return bg;
   };
-  const decoSel = '.sec-kicker, .ar-col-head, .ar-bar-row, .ar-title, .ar-wt-task, .win-title, .monolith-caption, .tool-cli-strip, .sw-cli-pills, .scale-name, .scale-num, .diff-row span, .ar-step-ms, .footer-links';
-  const roots = ['#tooling', '#speed', '#software', '.wf-window', '.ar-app', '.command-monolith', '.copy-box', '.handoff-hand', '.site-footer'];
+  const decoSel = '.sec-kicker, .ar-col-head, .ar-bar-row, .ar-title, .ar-wt-task, .win-title, .monolith-caption, .tool-cli-strip, .sw-cli-pills, .scale-name, .scale-num, .ar-step-ms, .footer-links, .gate-title, .gate-note, .par-foot';
+  const roots = ['#tooling', '#speed', '#software', '.wf-copy', '.wf-window', '.ar-app', '.command-monolith', '.copy-box', '.handoff-hand', '.site-footer'];
   const out = [];
   for (const rSel of roots) {
     const root = document.querySelector(rSel);
@@ -388,12 +420,26 @@ try {
     for (const lang of ['en', 'zh']) {
       await pg.evaluate(`document.querySelector('[data-lang-btn="${lang}"]').click(), true`);
       for (const f of await pg.evaluate(MEASURE_VIEWPORT)) fails.push(`${w}px ${lang}: ${f}`);
+      // The longest states too: every language's final laptop screen and every worktree tab.
+      for (const [mode, step] of [['rust', 'wt10'], ['go', 'lock']]) {
+        const f2 = await pg.evaluate(`(async () => {
+          const api = window.__pionSite;
+          api.setAgentMode('${mode}', false);
+          api.setAgentProgress(1);
+          api.selectWorkflow('${step}');
+          await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+          return ${CONTAIN};
+        })()`);
+        for (const f of f2) fails.push(`${w}px ${lang} ${mode}/${step}: ${f}`);
+      }
+      await pg.evaluate(`(() => { const api = window.__pionSite; api.setAgentMode('pion', false); api.selectWorkflow('wt5'); return true; })()`);
     }
   }
 
   // 2. WCAG 2.1 contrast gate at 1440x900 EN.
   await pg.viewport(1440, 900, false);
   await pg.evaluate(`document.querySelector('[data-lang-btn="en"]').click(), true`);
+  await pg.evaluate(`new Promise((ok) => setTimeout(() => ok(true), 400))`);
   for (const f of await pg.evaluate(CHECK_CONTRAST)) fails.push(`contrast: ${f}`);
 
   // 3. Full interactive checks at 1440x900 (EN & ZH).
@@ -434,18 +480,31 @@ try {
       window.dispatchEvent(new Event('scroll'));
     }
 
-    // Section 01 split slider pointer API + keyboard ArrowLeft/ArrowRight + Parallel tab
-    api.setSplit(50);
-    const handle = document.getElementById('cmp-handle');
-    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
-    if (handle.getAttribute('aria-valuenow') !== '46') out.push('ArrowLeft expected 46, got ' + handle.getAttribute('aria-valuenow'));
-    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-    if (handle.getAttribute('aria-valuenow') !== '50') out.push('ArrowRight expected 50, got ' + handle.getAttribute('aria-valuenow'));
-    document.querySelector('[data-wf-step="parallel"]').click();
-    if (document.getElementById('wf-parallel').hidden || !document.getElementById('wf-compare').hidden) out.push('Parallel step did not toggle panel');
-    if (document.getElementById('wf-win-time').textContent.trim() !== '827 ms') out.push('Parallel pill expected 827 ms, got ' + document.getElementById('wf-win-time').textContent);
-    document.querySelector('[data-wf-step="check"]').click();
-    if (!document.getElementById('wf-parallel').hidden || document.getElementById('wf-compare').hidden) out.push('Check step did not restore compare panel');
+    // Section 01: the three worktree tabs redraw the window from #wt-data (EN & ZH), and wt5 redraws exactly the static HTML
+    const staticBars = document.getElementById('wt-bars').textContent.replace(/\s+/g, ' ').trim();
+    const staticPill = document.getElementById('wf-win-time').textContent;
+    const tab = (k) => document.querySelector('[data-wf-step="' + k + '"]').click();
+    tab('wt10');
+    if (document.querySelectorAll('#wt-lanes .wt-lane').length !== 10) out.push('wt10 tab did not draw 10 lanes');
+    if (!document.getElementById('wf-win-time').textContent.startsWith(document.getElementById('wt-metric').textContent)) out.push('wt10 pill and metric disagree');
+    if (document.querySelector('[data-wf-step="wt10"]').getAttribute('aria-selected') !== 'true') out.push('wt10 tab not selected');
+    tab('lock');
+    if (document.querySelectorAll('#wt-lanes .lk-cells i').length !== 20) out.push('lock tab did not draw 10 + 10 cells');
+    if (document.querySelectorAll('#wt-lanes .lk-cells i.is-wait').length !== 9) out.push('lock tab must show 9 worktrees waiting for the lock');
+    if (!document.getElementById('wt-lanes').textContent.includes('waiting for lock')) out.push('lock tab does not say waiting for lock');
+    if (!/faster than one shared TARGET_DIR$/.test(document.getElementById('wt-sub').textContent)) out.push('lock tab sub line: ' + document.getElementById('wt-sub').textContent);
+    document.querySelector('[data-lang-btn="zh"]').click();
+    if (!document.getElementById('wt-lanes').textContent.includes('路等锁')) out.push('ZH lock tab not localized');
+    tab('wt10');
+    if (!document.getElementById('wf-win-title').textContent.includes('× 10 工作区')) out.push('ZH wt10 title not localized: ' + document.getElementById('wf-win-title').textContent);
+    document.querySelector('[data-lang-btn="en"]').click();
+    tab('wt5');
+    if (document.getElementById('wt-bars').textContent.replace(/\s+/g, ' ').trim() !== staticBars) out.push('wt5 tab redraws bars differently from the static HTML');
+    if (document.getElementById('wf-win-time').textContent !== staticPill) out.push('wt5 pill differs from static: ' + document.getElementById('wf-win-time').textContent + ' vs ' + staticPill);
+
+    // Section 03: three static rows, Pion / Go / Rust each
+    if (document.querySelectorAll('#ci-rows .metric-row').length !== 3 || document.querySelectorAll('#ci-rows .scale-line').length !== 9) out.push('Section 03 must show 3 rows of Pion / Go / Rust bars');
+    if (document.querySelector('[data-speed-ref]')) out.push('the vs Rust / vs Go switch must be gone');
 
     // Section 02 Front Laptop 60fps Live Agent Runtime (auto-play on scroll-in + Pion / Rust / Go in EN & ZH)
     const laptopWrap = document.getElementById('laptop-chassis-wrap');
@@ -458,27 +517,39 @@ try {
         out.push('Section 02 live runtime did not advance automatically on scroll-in (arTime=' + liveSt.arTime + ')');
       }
     }
+    const arText = (id) => document.getElementById(id).textContent;
     document.querySelector('[data-ar-mode="rust"]').click();
     api.setAgentProgress(1);
-    if (!document.getElementById('ar-cache-val').textContent.includes('18.34 MB')) out.push('Rust cache unexpected');
-    if (!document.getElementById('ar-feed-pill').textContent.includes('2 not caught')) out.push('Rust pill unexpected');
-    if (!document.getElementById('ar-checks').textContent.includes('not caught')) out.push('Rust checks missing not caught');
+    if (arText('ar-cache-val') !== '18.34 MB') out.push('Rust in-tree clutter: ' + arText('ar-cache-val'));
+    if (arText('ar-feed-pill') !== '18.34 MB target/') out.push('Rust pill: ' + arText('ar-feed-pill'));
+    if (!arText('ar-checks').includes('5× rebuilt') || !arText('ar-checks').includes('5 (18.34 MB)') || !arText('ar-checks').includes('556.9 ms')) out.push('Rust rows: ' + arText('ar-checks'));
+    if (!arText('ar-feed').includes('4.73 s')) out.push('Rust 5-checkout build does not end at 4.73 s');
     document.querySelector('[data-ar-mode="go"]').click();
     api.setAgentProgress(1);
-    if (!document.getElementById('ar-feed-pill').textContent.includes('4 not caught')) out.push('Go pill unexpected');
+    if (arText('ar-feed-pill') !== '1.9× slower') out.push('Go pill: ' + arText('ar-feed-pill'));
+    if (!arText('ar-checks').includes('cached') || !arText('ar-feed').includes('169.3 ms')) out.push('Go rows/feed: ' + arText('ar-checks'));
+    if (!arText('ar-feed').includes('Shared GOCACHE / reused across checkouts') || arText('ar-feed').includes('rebuilding')) out.push('Go shared-parts step: ' + arText('ar-feed'));
+    api.setAgentTime(1.95);
+    if (/CAS/.test(document.getElementById('ar-wt-list').textContent)) out.push('Go worktrees must not be labeled CAS hits: ' + document.getElementById('ar-wt-list').textContent);
+    if (!/cache hit/.test(document.getElementById('ar-wt-list').textContent)) out.push('Go mid-run shows no cache hit: ' + document.getElementById('ar-wt-list').textContent);
+    api.setAgentProgress(1);
     document.querySelector('[data-ar-mode="pion"]').click();
     api.setAgentProgress(1);
-    if (!document.getElementById('ar-feed-pill').textContent.includes('12/12')) out.push('Pion pill unexpected');
+    if (arText('ar-feed-pill') !== '0.00 MB in-tree') out.push('Pion pill: ' + arText('ar-feed-pill'));
+    if (!arText('ar-checks').includes('1 built / 4 hit') || !arText('ar-feed').includes('827 ms') || !arText('ar-feed').includes('74.6 ms') || !arText('ar-feed').includes('Ready for CI')) out.push('Pion rows/feed: ' + arText('ar-checks') + ' / ' + arText('ar-feed'));
+    // Mid-run: the build counts up and the worktrees take shared parts from the CAS.
+    api.setAgentTime(1.5);
+    if (!document.querySelector('#ar-wt-list .ar-wt.is-cas, #ar-wt-list .ar-wt.is-build')) out.push('Pion mid-run shows no building or CAS-hit worktree');
     document.getElementById('btn-ar-replay').click();
     api.setAgentProgress(1);
 
     // ZH localization + dynamic laptop strings + localized screenshot
     document.querySelector('[data-lang-btn="zh"]').click();
-    if (!document.getElementById('ar-feed-pill').textContent.includes('12/12 拦住')) out.push('ZH Pion pill not localized: ' + document.getElementById('ar-feed-pill').textContent);
-    if (!document.getElementById('ar-checks').textContent.includes('已自动修复')) out.push('ZH checks not localized');
+    if (arText('ar-feed-pill') !== '源码树 0.00 MB') out.push('ZH Pion pill not localized: ' + arText('ar-feed-pill'));
+    if (!arText('ar-checks').includes('1 编 / 4 复用')) out.push('ZH rows not localized: ' + arText('ar-checks'));
     document.querySelector('[data-ar-mode="rust"]').click();
     api.setAgentProgress(1);
-    if (!document.getElementById('ar-feed-pill').textContent.includes('2 项漏过')) out.push('ZH Rust pill not localized: ' + document.getElementById('ar-feed-pill').textContent);
+    if (arText('ar-feed-pill') !== '残留 18.34 MB') out.push('ZH Rust pill not localized: ' + arText('ar-feed-pill'));
     const pinImg = document.querySelector('img[data-src-zh*="pinshot"]');
     if (!pinImg || !pinImg.getAttribute('src').includes('zh')) out.push('ZH toggle did not swap PinShot image');
     document.querySelector('[data-ar-mode="pion"]').click();
@@ -555,7 +626,7 @@ try {
 
   // 4. URL ?lang=zh direct load opens in Chinese.
   await pg.navigate(`${base}?lang=zh`);
-  const zhUrlOk = await pg.evaluate(`document.documentElement.dataset.lang === 'zh' && document.getElementById('ar-feed-pill').textContent.includes('12/12 拦住')`);
+  const zhUrlOk = await pg.evaluate(`document.documentElement.dataset.lang === 'zh' && document.getElementById('ar-feed-pill').textContent === '源码树 0.00 MB' && document.getElementById('wt-sub').textContent.startsWith('比 Cargo 快')`);
   if (!zhUrlOk) fails.push('?lang=zh did not initialize page and laptop runtime in Chinese');
 
   // 5. prefers-reduced-motion: reduce stops continuous rAF after initial settle.
@@ -566,23 +637,32 @@ try {
     await new Promise((ok) => setTimeout(ok, 250));
     const st = window.__pionSite ? window.__pionSite.getStats() : null;
     const noTransit = !document.documentElement.classList.contains('is-warp-transit');
-    return !!(noTransit && st && st.hero && st.hero.reducedMotion === true && st.hero.rafActive === false && st.arRafActive === false);
+    window.__pionSite.selectWorkflow('lock');
+    const run = document.querySelector('#wt-lanes .lk-cells i.is-run');
+    const cssStill = !!run && getComputedStyle(run, '::after').animationName === 'none'
+      && [...document.querySelectorAll('#wt-lanes .lk-cells i')].every((i) => getComputedStyle(i, '::after').transitionDuration === '0s');
+    window.__pionSite.selectWorkflow('wt5');
+    const lanesStill = [...document.querySelectorAll('#wt-lanes .wt-track i, #wt-bars .wt-bar-track i')].every((i) => getComputedStyle(i).transitionDuration === '0s');
+    return !!(cssStill && lanesStill && noTransit && st && st.hero && st.hero.reducedMotion === true && st.hero.rafActive === false && st.arRafActive === false);
   })()`);
-  if (!rmCheck) fails.push('prefers-reduced-motion: reduce left rAF loop running while idle');
+  if (!rmCheck) fails.push('prefers-reduced-motion: reduce left a rAF loop or a Section 01 CSS animation/transition running');
   await pg.motion('no-preference');
 
-  // 6. Static no-JS check: page renders complete real numbers and all 12 static check rows without JS.
+  // 6. Static no-JS check: page renders complete real numbers and all 6 static cache and speed rows without JS.
   await pg.scripts(false);
   await pg.viewport(1440, 900, false);
   await pg.navigate(base);
   const noJsFails = await pg.evaluate(`(() => {
     const out = [];
     const body = document.body.textContent;
-    for (const token of ['Pion', '5.2×', '72.9 KB', '380 KB', '50.1 KB', '28.4×', '275×', '0.75 ms', '147 pure-Pion packages', 'Hand it', 'E_TYPE_MISMATCH']) {
+    for (const token of ['Pion', '2.93 s', '69.6×', '10.3 MB', '13.84 GB', '204.1 s', '27.67 GB', '5.2×', '72.9 KB', '50.1 KB', '28.4×', '58.4×', '568×', '7.5×', '74.6 ms', '827 ms', '9,275', '21.8 s', '0.75 ms', '147 pure-Pion packages', 'Hand it', '1 built / 4 hit', 'Go 169.3 ms (2.3×)', '32× Go', 'Go 8.09 s (30.0×)', 'Rust 802.7 MB', '1.9× faster than Go']) {
       if (!body.includes(token)) out.push('no-JS static HTML missing ' + JSON.stringify(token));
     }
-    const staticChecks = document.querySelectorAll('#ar-checks .ar-chk').length;
-    if (staticChecks !== 12) out.push('no-JS static #ar-checks has ' + staticChecks + ' rows, want 12');
+    const staticRows = document.querySelectorAll('#ar-checks .ar-chk').length;
+    if (staticRows !== 6) out.push('no-JS static #ar-checks has ' + staticRows + ' rows, want 6');
+    if (document.querySelectorAll('#wt-lanes .wt-lane').length !== 5) out.push('no-JS Section 01 must show 5 worktree lanes');
+    const t0 = document.querySelector('#wt-lanes .wt-track i');
+    if (!t0 || getComputedStyle(t0).transform === 'matrix(0, 0, 0, 1, 0, 0)') out.push('no-JS worktree lanes are empty (panel not in its final state)');
     if (document.documentElement.classList.contains('is-warp-transit')) out.push('no-JS page must not have is-warp-transit');
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       out.push('no-JS page overflows horizontally: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
@@ -605,4 +685,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: layout, contrast, overlap, no-JS (12 static checks), reduced-motion idle, ?lang=zh, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);
+console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, 6 static rows), reduced-motion idle, ?lang=zh, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);

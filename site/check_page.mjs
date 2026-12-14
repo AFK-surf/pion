@@ -1,10 +1,10 @@
 // Checks the generated page against its sources. Used by site/run_e2e.sh.
-//   node site/check_page.mjs <dist> <site dir> <live check.json> <results.json> <tool outputs dir>
+//   node site/check_page.mjs <dist> <site dir> <tool outputs dir>
 // Fails (exit 1) when any visible copy of a source drifts from the source itself.
 import fs from 'fs';
 import path from 'path';
 
-const [dist, siteDir, liveCheckPath, resultsPath, toolsDir] = process.argv.slice(2);
+const [dist, siteDir, toolsDir] = process.argv.slice(2);
 const html = fs.readFileSync(path.join(dist, 'index.html'), 'utf8');
 const fails = [];
 const fail = (msg) => fails.push(msg);
@@ -16,84 +16,82 @@ const byIdText = (id) => {
   return m ? text(m[1]).trim() : null;
 };
 
-// 1. "At work" & Section 01/02: #aw-data matches benchmarks/agent_eval/results.json, #cas-source, and live fix sample.
-const results = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-const errs = Object.entries(results.dim2_diagnostics.errors);
+// 1. "At work" (Section 02): #aw-data matches the five-checkout table (#cas-source) and the 50k build race (#build-data).
+const tplSrc = fs.readFileSync(path.join(siteDir, 'web/index.html'), 'utf8');
+const BD = JSON.parse((tplSrc.match(/<script type="application\/json" id="build-data">([\s\S]*?)<\/script>/) || [, '{}'])[1]);
 const casTable = {};
 for (const m of html.matchAll(/<div class="cas-row[^"]*"><span class="c-name">([^<]*)<\/span>[\s\S]*?class="c-mb[^"]*">([^<]*)<\/span>[\s\S]*?class="c-time[^"]*">([^<]*)<\/span>/g)) {
   casTable[m[1].toLowerCase()] = { mb: parseFloat(m[2]), ms: parseFloat(m[3].replace(/,/g, '')) };
 }
+const race = (key, lang) => ((BD.race && BD.race[key]) || []).find((r) => r[0] === lang)?.[2];
+const LANG = { pion: 'Pion', rust: 'Rust', go: 'Go' };
+const fmtMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`);
+let aw = null;
 {
   const dm = html.match(/<script type="application\/json" id="aw-data">([\s\S]*?)<\/script>/);
   if (!dm) fail('no #aw-data on the page');
-  const data = dm ? JSON.parse(dm[1]) : { classes: [], build: {}, fix: {} };
-  const outcome = (x) => (!x.applicable ? 'inexpressible' : !x.caught_compile_time ? 'missed' : x.machine_applicable_fix ? (x.edit_recheck_clean ? 'fixed' : 'offered') : 'nofix');
-  if (data.classes.length !== errs.length) fail(`#aw-data has ${data.classes.length} classes, results.json has ${errs.length}`);
-  errs.forEach(([key, e], i) => {
-    const c = data.classes[i];
-    if (!c || c.key !== key || c.n !== i + 1) { fail(`#aw-data class ${i + 1} is ${c && c.key}, results.json has ${key}`); return; }
-    for (const lang of ['pion', 'rust', 'go', 'moonbit']) {
-      const want = outcome(e[lang]), got = c.by[lang];
-      if (got.outcome !== want) fail(`${key} ${lang}: the scene says ${got.outcome}, results.json says ${want}`);
-      const ms = e[lang].latency ? e[lang].latency.median_ms : null;
-      if (got.check_ms !== ms) fail(`${key} ${lang}: the scene's check time ${got.check_ms} ms, results.json ${ms} ms`);
-    }
-  });
-  for (const lang of ['pion', 'rust', 'go', 'moonbit']) {
-    if (data.median_check_ms[lang] !== results.summary.dim2[lang].median_check_ms) {
-      fail(`median check time of ${lang} differs from results.json`);
-    }
-  }
+  aw = dm ? JSON.parse(dm[1]) : { build: {}, incr_ms: {}, cold_ms: {} };
   for (const lang of ['pion', 'rust', 'go']) {
-    const b = data.build[lang], t = casTable[lang];
-    if (!b || !t || b.ms !== t.ms || b.mb !== t.mb) {
-      fail(`${lang} build in the scene (${JSON.stringify(b)}) differs from the build table (${JSON.stringify(t)})`);
+    const b = aw.build[lang], t = casTable[lang];
+    if (!b || !t || b.ms !== t.ms || b.mb !== t.mb) fail(`${lang} build in the scene (${JSON.stringify(b)}) differs from the build table (${JSON.stringify(t)})`);
+    if (aw.incr_ms[lang] !== race('50k-incr', LANG[lang])) fail(`${lang} 1-line edit in the scene (${aw.incr_ms[lang]}) differs from build-data (${race('50k-incr', LANG[lang])})`);
+    if (aw.cold_ms[lang] !== race('50k', LANG[lang])) fail(`${lang} 50k cold build in the scene (${aw.cold_ms[lang]}) differs from build-data (${race('50k', LANG[lang])})`);
+  }
+  if (aw.build.pion.mb !== 0) fail('Pion leaves build output in the checkouts, the page says 0.00 MB');
+  // Static (no-JS) rows and bars show Pion's final state.
+  const rows = [...html.matchAll(/<div class="ar-chk mono" data-ar-row="(\w+)"><span class="ar-chk-name">([^<]*)<\/span><span class="ar-chk-st[^"]*">([^<]*)<\/span>/g)].map((m) => [m[1], m[3]]);
+  const wantRows = [['runtime', '1 built / 4 hit'], ['pkgs', '1 built / 4 hit'], ['lock', 'lock-free'], ['target', `0 (${aw.build.pion.mb.toFixed(2)} MB)`], ['incr', fmtMs(aw.incr_ms.pion)], ['cold', fmtMs(aw.cold_ms.pion)]];
+  if (JSON.stringify(rows) !== JSON.stringify(wantRows)) fail(`Section 02 static rows are ${JSON.stringify(rows)}, want ${JSON.stringify(wantRows)}`);
+  const pionMs = `${Math.round(casTable.pion.ms)} ms`;
+  const incrStr = `${aw.incr_ms.pion.toFixed(1)} ms`;
+  const tool = html.slice(html.indexOf('id="tooling"'), html.indexOf('id="speed"'));
+  if (aw.build.go.mb !== 0) fail('the page says Go leaves 0.00 MB in the checkouts, the build table differs');
+  for (const want of [pionMs, incrStr, `(${(casTable.go.ms / casTable.pion.ms).toFixed(1)}× faster than Go, ${(casTable.rust.ms / casTable.pion.ms).toFixed(1)}× faster than Rust)`, `vs ${casTable.rust.mb.toFixed(2)} MB across 5 Rust checkouts`, `${(aw.incr_ms.go / aw.incr_ms.pion).toFixed(1)}× faster than Go and ${(aw.incr_ms.rust / aw.incr_ms.pion).toFixed(1)}× faster than Rust`]) {
+    if (!tool.includes(want)) fail(`Section 02 does not say ${JSON.stringify(want)}`);
+  }
+}
+
+// 1b. Parallel worktrees (Section 01): #wt-data and every number in the section match ci-loop worktrees_build_only.
+const loopJson = JSON.parse(fs.readFileSync(path.join(siteDir, '../benchmarks/results/ci-loop.linux-x86_64.json'), 'utf8'));
+{
+  const wb = loopJson.worktrees_build_only;
+  const CFG = { pion: 'one shared CAS (the default)', shared: 'one shared CARGO_TARGET_DIR', cargo: 'default: target/ in each crate directory' };
+  const cell = (dirs, key) => {
+    const rows = wb.rows.filter((r) => r.concurrent === true && r.dirs === dirs && r.config === CFG[key]);
+    if (rows.length !== 1) { fail(`worktrees_build_only: ${rows.length} concurrent rows for ${dirs} dirs, ${key}`); return { wall_s: 1, bytes_in_working_dirs: 0, bytes_shared_cache: 0 }; }
+    if (rows[0].failed.length) fail(`worktrees_build_only: ${dirs} dirs ${key} has failed builds`);
+    return rows[0];
+  };
+  const wm = html.match(/<script type="application\/json" id="wt-data">([\s\S]*?)<\/script>/);
+  if (!wm) fail('no #wt-data on the page');
+  const wt = wm ? JSON.parse(wm[1]) : { dirs: {} };
+  for (const dirs of [1, 5, 10]) {
+    for (const key of ['pion', 'shared', 'cargo']) {
+      const r = cell(dirs, key), d = (wt.dirs[String(dirs)] || {})[key];
+      if (!d || d.s !== r.wall_s || d.in_tree !== r.bytes_in_working_dirs || d.shared !== r.bytes_shared_cache) fail(`#wt-data ${dirs}/${key} is ${JSON.stringify(d)}, the result file has ${r.wall_s} s ${r.bytes_in_working_dirs}+${r.bytes_shared_cache} B`);
     }
   }
-  // Verify the live fix sample matches the split comparison slider in Section 01.
-  const live = JSON.parse(fs.readFileSync(liveCheckPath, 'utf8'));
-  const committed = JSON.parse(fs.readFileSync(path.join(siteDir, 'samples/fix/check.json'), 'utf8'));
-  const broken = fs.readFileSync(path.join(siteDir, 'samples/fix/broken/src/main.pion'), 'utf8').split('\n');
-  for (const [name, rep] of [['live', live], ['check.json', committed]]) {
-    const d = rep.diagnostics && rep.diagnostics[0];
-    const e = d && d.edits && d.edits[0];
-    if (!e) { fail(`${name}: no diagnostic with an edit`); continue; }
-    const word = broken[e.line - 1].slice(e.col - 1, e.end_col - 1);
-    if (word !== data.fix.bad) fail(`the scene's fix replaces ${JSON.stringify(data.fix.bad)}, ${name} points at ${JSON.stringify(word)}`);
-    if (e.replacement !== data.fix.good) fail(`the scene's fix writes ${JSON.stringify(data.fix.good)}, ${name} says ${JSON.stringify(e.replacement)}`);
-    if (d.code !== data.fix.code) fail(`the scene's fix is for ${data.fix.code}, ${name} says ${d.code}`);
-  }
-  if (!html.includes(`<mark>${data.fix.good}</mark>`) || !html.includes(`<mark>${data.fix.bad}</mark>`)) {
-    fail(`Section 01 split slider must show <mark>${data.fix.bad}</mark> and <mark>${data.fix.good}</mark>`);
-  }
-  if (!html.includes(`<span class="meta-err">${data.fix.code}</span>`)) {
-    fail(`Section 01 split slider missing diagnostic code ${data.fix.code}`);
-  }
-  const medStr = `${results.summary.dim2.pion.median_check_ms.toFixed(1)} ms`;
-  if (byIdText('wf-win-time') !== medStr) {
-    fail(`Section 01 pill #wf-win-time is ${JSON.stringify(byIdText('wf-win-time'))}, want ${JSON.stringify(medStr)}`);
-  }
-  // Verify Section 01 Parallel panel (#wf-parallel) numbers strictly match #cas-source.
-  const wantParMs = `${Math.round(casTable.pion.ms)} ms`;
-  const wantParRatio = `${(casTable.rust.ms / casTable.pion.ms).toFixed(1)}× faster than Rust`;
-  const wantRustMb = `${casTable.rust.mb.toFixed(2)} MB`;
-  if (byIdText('par-total-ms') !== wantParMs) fail(`#par-total-ms is ${JSON.stringify(byIdText('par-total-ms'))}, want ${JSON.stringify(wantParMs)}`);
-  if (byIdText('par-rust-ratio') !== wantParRatio) fail(`#par-rust-ratio is ${JSON.stringify(byIdText('par-rust-ratio'))}, want ${JSON.stringify(wantParRatio)}`);
-  const parFoot = byIdText('par-foot') || '';
-  if (!parFoot.includes(wantRustMb)) fail(`#par-foot (${JSON.stringify(parFoot)}) missing Rust ${wantRustMb}`);
-  // Verify Section 02 static no-JS #ar-checks lists all 12 classes matching results.json.
-  const arStaticRows = [...html.matchAll(/<div class="ar-chk mono" data-ar-class="([^"]+)" data-ar-outcome="(\w+)">/g)];
-  if (arStaticRows.length !== errs.length) {
-    fail(`Section 02 static #ar-checks has ${arStaticRows.length} rows, want ${errs.length}`);
-  } else {
-    arStaticRows.forEach(([, key, gotOut], idx) => {
-      const [wantKey, wantEntry] = errs[idx];
-      const wantOut = outcome(wantEntry.pion);
-      if (key !== wantKey || gotOut !== wantOut) {
-        fail(`Section 02 static check ${idx + 1}: got ${key}/${gotOut}, want ${wantKey}/${wantOut}`);
-      }
-    });
-  }
+  if (wt.libraries !== wb.libraries.length || wt.cores !== wb.host.cores) fail('#wt-data libraries/cores differ from worktrees_build_only');
+  const bytes = (r) => r.bytes_in_working_dirs + r.bytes_shared_cache;
+  const p5 = cell(5, 'pion'), c5 = cell(5, 'cargo'), s5 = cell(5, 'shared');
+  const p10 = cell(10, 'pion'), c10 = cell(10, 'cargo'), s10 = cell(10, 'shared');
+  const sec = html.slice(html.indexOf('id="workflow"'), html.indexOf('id="tooling"'));
+  const want = [
+    `in ${p5.wall_s.toFixed(2)} s against a ${(p5.bytes_shared_cache / 1e6).toFixed(1)} MB global CAS — ${(c5.wall_s / p5.wall_s).toFixed(1)}× faster than Cargo’s ${(bytes(c5) / 1e9).toFixed(2)} GB.`,
+    `stays flat at ${p10.wall_s.toFixed(2)} s and ${(p10.bytes_shared_cache / 1e6).toFixed(1)} MB shared CAS — while per-tree Cargo balloons to ${(bytes(c10) / 1e9).toFixed(2)} GB and ${c10.wall_s.toFixed(1)} s.`,
+    `still weighs ${(bytes(s10) / 1e9).toFixed(2)} GB and serializes behind one build lock (${s10.wall_s.toFixed(1)} s)`,
+    `${wb.libraries.length} OSS libraries built concurrently from clean / ${wb.host.cores}-core Linux x86_64`,
+  ];
+  for (const w of want) if (!sec.includes(w)) fail(`Section 01 does not say ${JSON.stringify(w)}`);
+  const pill = `${p5.wall_s.toFixed(2)} s / ${(p5.bytes_in_working_dirs / 1e9).toFixed(2)} GB in-tree`;
+  if (byIdText('wf-win-time') !== pill) fail(`#wf-win-time is ${JSON.stringify(byIdText('wf-win-time'))}, want ${JSON.stringify(pill)}`);
+  if (byIdText('wt-metric') !== `${p5.wall_s.toFixed(2)} s`) fail(`#wt-metric is ${byIdText('wt-metric')}`);
+  if (byIdText('wt-sub') !== `${(c5.wall_s / p5.wall_s).toFixed(1)}× faster than Cargo`) fail(`#wt-sub is ${byIdText('wt-sub')}`);
+  if (byIdText('wt-cas') !== `${(p5.bytes_shared_cache / 1e6).toFixed(1)} MB`) fail(`#wt-cas is ${byIdText('wt-cas')}`);
+  const bars = [...sec.matchAll(/data-wt-key="(\w+)"[\s\S]*?<span class="wt-bar-val mono"><b>([^<]*)<\/b><span>([^<]*)<\/span>/g)].map((m) => [m[1], m[2], m[3]]);
+  const wantBars = [['pion', `${p5.wall_s.toFixed(2)} s`, `${(bytes(p5) / 1e6).toFixed(1)} MB`], ['shared', `${s5.wall_s.toFixed(1)} s`, `${(bytes(s5) / 1e9).toFixed(2)} GB`], ['cargo', `${c5.wall_s.toFixed(1)} s`, `${(bytes(c5) / 1e9).toFixed(2)} GB`]];
+  if (JSON.stringify(bars) !== JSON.stringify(wantBars)) fail(`Section 01 static bars are ${JSON.stringify(bars)}, want ${JSON.stringify(wantBars)}`);
+  if ((sec.match(/class="wt-lane"/g) || []).length !== 5) fail('Section 01 static panel must show 5 worktree lanes');
 }
 
 // 2. Compile speed & binary size: #cs-data matches v2-sizes.darwin-arm64.json and build-data hello_bytes.
@@ -101,8 +99,7 @@ for (const m of html.matchAll(/<div class="cas-row[^"]*"><span class="c-name">([
   const m = html.match(/<script type="application\/json" id="cs-data">([\s\S]*?)<\/script>/);
   if (!m) fail('no #cs-data on the page');
   const D = m ? JSON.parse(m[1]) : { race: { '50k': [], '50k-incr': [] }, sizes: [], hello_bytes: 0 };
-  const tpl = fs.readFileSync(path.join(siteDir, 'web/index.html'), 'utf8');
-  const B = JSON.parse((tpl.match(/<script type="application\/json" id="build-data">([\s\S]*?)<\/script>/) || [, '{}'])[1]);
+  const B = BD;
   const V2 = JSON.parse(fs.readFileSync(path.join(siteDir, '../benchmarks/results/v2-sizes.darwin-arm64.json'), 'utf8'));
   const names = { c: 'C', moonbit: 'MoonBit', zig: 'Zig', rust: 'Rust', go: 'Go', pion: 'Pion' };
   const sum = {};
@@ -111,38 +108,68 @@ for (const m of html.matchAll(/<div class="cas-row[^"]*"><span class="c-name">([
     if (b !== sum[lang]) fail(`${lang}: #cs-data has ${b} bytes, v2-sizes adds up to ${sum[lang]}`);
   }
   if (D.hello_bytes !== B.hello_bytes) fail(`hello_bytes: #cs-data has ${D.hello_bytes}, build-data has ${B.hello_bytes}`);
-  const wantRatio = `${(sum.Rust / sum.Pion).toFixed(1)}×`;
-  const wantPionAvg = `${(sum.Pion / 3 / 1024).toFixed(1)} KB`;
-  const wantRustAvg = `${Math.round(sum.Rust / 3 / 1024)} KB`;
-  const wantHelloKb = `${(D.hello_bytes / 1024).toFixed(1)} KB`;
-  if (byIdText('m-bin-size') !== wantRatio) fail(`Section 03 #m-bin-size is ${JSON.stringify(byIdText('m-bin-size'))}, want ${JSON.stringify(wantRatio)}`);
-  if (byIdText('b-bin-pion') !== wantPionAvg) fail(`Section 03 #b-bin-pion is ${JSON.stringify(byIdText('b-bin-pion'))}, want ${JSON.stringify(wantPionAvg)}`);
-  if (byIdText('b-bin-rust') !== wantRustAvg) fail(`Section 03 #b-bin-rust is ${JSON.stringify(byIdText('b-bin-rust'))}, want ${JSON.stringify(wantRustAvg)}`);
-  const binDetail = byIdText('m-bin-detail') || '';
-  if (!binDetail.includes(wantPionAvg) || !binDetail.includes(wantRustAvg) || !binDetail.includes(`hello: ${wantHelloKb}`)) {
-    fail(`Section 03 #m-bin-detail (${JSON.stringify(binDetail)}) must cite ${wantPionAvg}, ${wantRustAvg}, and hello: ${wantHelloKb}`);
-  }
+  const wantBin = `${(sum.Pion / 3 / 1024).toFixed(1)} KB (${(sum.Rust / sum.Pion).toFixed(1)}× Rust / ${Math.round(sum.Go / sum.Pion)}× Go)`;
+  if (byIdText('g-bin') !== wantBin) fail(`Section 03 #g-bin is ${JSON.stringify(byIdText('g-bin'))}, want ${JSON.stringify(wantBin)}`);
+  const note = `hello ${(D.hello_bytes / 1024).toFixed(1)} KB`;
+  if (!(html.match(/<div class="gate-note"[^>]*>([^<]*)</) || [])[1]?.includes(note)) fail(`CI gate note does not say ${note}`);
 }
 
 // 3. Build & disk (Section 03): matches benchmarks/results/ci-loop.linux-x86_64.json totals.rust_7.
 {
-  const loop = JSON.parse(fs.readFileSync(path.join(siteDir, '../benchmarks/results/ci-loop.linux-x86_64.json'), 'utf8'));
+  const loop = loopJson;
   if (fs.existsSync(path.join(dist, 'assets/ci-day.json'))) fail('obsolete assets/ci-day.json was still emitted');
   const t = loop.totals.rust_7;
   const bx = t.build_only_cold.cargo / t.build_only_cold.pion;
-  const dx = t.build_bytes.cargo / t.build_bytes.pion;
-  const wantColdRatio = `${bx.toFixed(1)}×`;
-  const wantCacheRatio = `${Math.round(dx)}×`;
-  const wantColdPion = `${t.build_only_cold.pion.toFixed(2)} s`;
-  const wantColdRust = `${t.build_only_cold.cargo.toFixed(1)} s`;
-  const wantCachePion = `${(t.build_bytes.pion / 1e6).toFixed(1)} MB`;
-  const wantCacheRust = `${(t.build_bytes.cargo / 1e9).toFixed(1)} GB`;
-  if (byIdText('m-cold-ratio') !== wantColdRatio) fail(`#m-cold-ratio is ${byIdText('m-cold-ratio')}, want ${wantColdRatio}`);
-  if (byIdText('b-cold-pion') !== wantColdPion) fail(`#b-cold-pion is ${byIdText('b-cold-pion')}, want ${wantColdPion}`);
-  if (byIdText('b-cold-rust') !== wantColdRust) fail(`#b-cold-rust is ${byIdText('b-cold-rust')}, want ${wantColdRust}`);
-  if (byIdText('m-cache-ratio') !== wantCacheRatio) fail(`#m-cache-ratio is ${byIdText('m-cache-ratio')}, want ${wantCacheRatio}`);
-  if (byIdText('b-cache-pion') !== wantCachePion) fail(`#b-cache-pion is ${byIdText('b-cache-pion')}, want ${wantCachePion}`);
-  if (byIdText('b-cache-rust') !== wantCacheRust) fail(`#b-cache-rust is ${byIdText('b-cache-rust')}, want ${wantCacheRust}`);
+  // The 7-library totals live in the CI gate readout.
+  const wantLibs = `${t.build_only_cold.pion.toFixed(2)} s vs ${t.build_only_cold.cargo.toFixed(1)} s (${bx.toFixed(1)}×)`;
+  if (byIdText('g-libs') !== wantLibs) fail(`#g-libs is ${JSON.stringify(byIdText('g-libs'))}, want ${JSON.stringify(wantLibs)}`);
+  // The three rows: one toml library (toml_go + toml_rs, the same Pion run) and the 50k-line edit, Pion / Go / Rust each.
+  const pair = (id, lang) => {
+    const ps = loop.per_library.pairs.filter((p) => p.id === id);
+    if (ps.length !== 1 || ps[0].package !== 'toml' || ps[0].language !== lang) { fail(`per_library must hold exactly one ${id} toml pair in ${lang}`); return null; }
+    return ps[0];
+  };
+  const tg = pair('toml_go', 'go'), tr = pair('toml_rs', 'rust');
+  const ip = race('50k-incr', 'Pion'), ig = race('50k-incr', 'Go'), ir = race('50k-incr', 'Rust');
+  if (tg && tr) {
+    const P = tg.pion, G = tg.other, R = tr.other;
+    if (P.build_only_cold.median_s !== tr.pion.build_only_cold.median_s || P.build_bytes_cold !== tr.pion.build_bytes_cold) fail('toml_go and toml_rs hold different Pion runs');
+    const ps = P.build_only_cold.median_s, gs = G.build_only_cold.median_s, rs = R.build_only_cold.median_s;
+    const pb = P.build_bytes_cold, gb = G.build_bytes_cold, rb = R.build_bytes_cold;
+    const pct = (v, m) => (Math.round(v * 1000 / m) / 10).toFixed(1);
+    const mb = (b) => `${(b / 1e6).toFixed(1)} MB`;
+    const want = {
+      cold: { value: `${(rs / ps).toFixed(1)}×`, en: `toml from clean (empty cache) / ${ps.toFixed(2)} s vs Go ${gs.toFixed(2)} s (${(gs / ps).toFixed(1)}×) & Rust ${rs.toFixed(1)} s`,
+        bars: [['Pion', 'is-pion', pct(ps, rs), `${ps.toFixed(2)} s`], ['Go', 'is-go', pct(gs, rs), `${gs.toFixed(2)} s`], ['Rust', 'is-other', '100.0', `${rs.toFixed(1)} s`]] },
+      cache: { value: `${Math.round(rb / pb)}×`, en: `toml cold cache / ${mb(pb)} CAS vs Go ${mb(gb)} (${(gb / pb).toFixed(1)}×) & Rust ${mb(rb)}`,
+        bars: [['Pion', 'is-pion', pct(pb, rb), mb(pb)], ['Go', 'is-go', pct(gb, rb), mb(gb)], ['Rust', 'is-other', '100.0', mb(rb)]] },
+      incr: { value: `${(ir / ip).toFixed(1)}×`, en: `50k-LOC 1-line edit / ${ip.toFixed(1)} ms vs Go ${ig.toFixed(1)} ms (${(ig / ip).toFixed(1)}×) & Rust ${ir.toFixed(1)} ms`,
+        bars: [['Pion', 'is-pion', pct(ip, ir), `${ip.toFixed(1)} ms`], ['Go', 'is-go', pct(ig, ir), `${ig.toFixed(1)} ms`], ['Rust', 'is-other', '100.0', `${ir.toFixed(1)} ms`]] },
+    };
+    for (const [k, w] of Object.entries(want)) {
+      if (byIdText(`m-${k}-ratio`) !== w.value) fail(`Section 03 #m-${k}-ratio is ${byIdText(`m-${k}-ratio`)}, want ${w.value}`);
+      if (byIdText(`m-${k}-detail`) !== w.en) fail(`Section 03 #m-${k}-detail is ${JSON.stringify(byIdText(`m-${k}-detail`))}, want ${JSON.stringify(w.en)}`);
+      const bi = html.indexOf(`id="bars-${k}">`);
+      const got = [...html.slice(bi, html.indexOf('</div></div>', bi)).matchAll(/<span class="scale-name mono">(\w+)<\/span><span class="scale-track"><i class="(is-\w+)" style="width:([\d.]+)%"><\/i><\/span><span class="scale-num mono"[^>]*>([^<]*)</g)].map((m) => [m[1], m[2], m[3], m[4]]);
+      if (JSON.stringify(got) !== JSON.stringify(w.bars)) fail(`Section 03 ${k} bars are ${JSON.stringify(got)}, want ${JSON.stringify(w.bars)}`);
+    }
+  }
+  if (html.includes('ci-go-data') || html.includes('data-speed-ref') || html.includes('speed-ref')) fail('the vs Rust / vs Go switch is gone; its markup must not come back');
+  // The full pion-packages gate, 12 jobs: one empty-CAS run and one warm run.
+  const g = loop.package_gate;
+  const runs = g.runs.filter((r) => r.jobs === 12);
+  const cold = runs.filter((r) => r.cache === 'empty'), warm = runs.filter((r) => r.cache === 'warm');
+  if (cold.length !== 1 || warm.length !== 1) fail(`package_gate: ${cold.length} empty and ${warm.length} warm runs with 12 jobs`);
+  else {
+    for (const r of [cold[0], warm[0]]) if (r.passed !== r.tests || r.packages !== 160 || r.tests !== 9275) fail(`package_gate run ${r.cache}: ${r.passed}/${r.tests} tests, ${r.packages} packages`);
+    if (g.checkout.files_changed_by_the_runs !== 0) fail('package_gate changed files in the checkout');
+    const tests = cold[0].tests.toLocaleString('en-US');
+    const gate = html.slice(html.indexOf('id="ci-gate"'), html.indexOf('</aside>', html.indexOf('id="ci-gate"')));
+    for (const w of [`FULL CI GATE / ${cold[0].packages} PACKAGES`, `${tests} tests (cold)`, `${tests} tests (warm)`, `pionc check (${cold[0].packages} pkgs)`]) if (!gate.includes(w)) fail(`CI gate readout does not say ${JSON.stringify(w)}`);
+    if (byIdText('g-cold') !== `${cold[0].test_s.toFixed(1)} s`) fail(`#g-cold is ${byIdText('g-cold')}, want ${cold[0].test_s.toFixed(1)} s`);
+    if (byIdText('g-warm') !== `${warm[0].test_s.toFixed(1)} s`) fail(`#g-warm is ${byIdText('g-warm')}, want ${warm[0].test_s.toFixed(1)} s`);
+    if (byIdText('g-check') !== `${cold[0].check_s.toFixed(2)} s / ${warm[0].check_s.toFixed(2)} s`) fail(`#g-check is ${byIdText('g-check')}`);
+  }
 }
 
 // 4. Runtime startup (Section 04): matches benchmarks/results/classic.linux-x86_64.json hello_startup.
@@ -217,8 +244,6 @@ for (const m of html.matchAll(/<div class="cas-row[^"]*"><span class="c-name">([
   const callers = JSON.parse(read('query-callers.json')).callers || [];
   if (!callers.length) fail('pionc query callers examples/text_stats returned no callers');
   if (!/^== world\/fs_read/.test(read('docs-fs_read.txt'))) fail('pionc docs fs_read no longer starts with == world/fs_read');
-  const e10 = JSON.parse(read('check-e10.json'));
-  if (((e10.diagnostics || [])[0] || {}).code !== 'E_CAPABILITY_MISSING') fail('pionc check . on agent_eval e10 no longer reports E_CAPABILITY_MISSING');
   const found = (fs.readFileSync(path.join(siteDir, 'data/registry/search-quic.txt'), 'utf8').match(/^(\d+) packages/m) || [])[1];
   if (!found) fail('data/registry/search-quic.txt missing package count');
   if (!/^added `quic`/.test(fs.readFileSync(path.join(siteDir, 'data/registry/add-quic.txt'), 'utf8'))) fail('data/registry/add-quic.txt does not say added');
@@ -245,6 +270,14 @@ for (const banned of ['5.99', '80.6', '13.5×']) {
   if (html.includes(banned)) fail(`unsourced number ${JSON.stringify(banned)} found in dist/index.html`);
   if (siteJs.includes(banned)) fail(`unsourced number ${JSON.stringify(banned)} found in dist/site.mjs`);
 }
+// 10. The page no longer tells the error-fixing story: none of its words survive in the page or its scripts.
+{
+  const banned = ['E_TYPE_MISMATCH', 'retires', '12/12', 'not caught', 'machine-applicable', 'Machine-applicable', 'fix-it', 'fixit', 'Check. Fix. Ship.', 'wf-compare', 'agent_eval', '修报错', '修复前', '编译器自动修复'];
+  for (const f of ['index.html', 'site.mjs', 'at-work-scene.mjs']) {
+    const body = fs.readFileSync(path.join(dist, f), 'utf8');
+    for (const w of banned) if (body.includes(w)) fail(`${f} still says ${JSON.stringify(w)} (the error-fixing story was removed)`);
+  }
+}
 for (const [, src] of html.matchAll(/(?:src|data-src-[a-z]+)="\.\/(assets\/[^"]+)"/g)) {
   if (!fs.existsSync(path.join(dist, src))) fail(`page names ${src}, which is not in the build`);
 }
@@ -262,4 +295,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: page matches its sources (at work: ${errs.length} mistake classes & live fix sample; 7-lib CI build & disk; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates)`);
+console.log(`PASS: page matches its sources (parallel worktrees 1/5/10 x 3 set-ups; at work: 5-checkout build & 50k race; 7-lib CI build & disk; full CI gate; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates)`);

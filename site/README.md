@@ -27,19 +27,22 @@ sh site/run_e2e.sh out/pionc2
 
 The site is structured as a five-screen editorial showcase backed by a real-time WebGL2 hero (`web/sculpture-hero.mjs`):
 
-1. **Hero Stage**: Dual-state gallery-to-void cinema transition with a 1.25 s Morris-Thorne 3D geodesic wormhole entry (`?no-warp` or `prefers-reduced-motion: reduce` skips directly to the settled gallery). Uses a 2.5D depth-integrated matte obsidian Mobius sculpture grounded into the mid-ground basalt valley floor (`ringDepth = 0.26`, `coverUV`-locked contact AO shadow pool & base occlusion) with hemispherical overcast sky lighting, 3D local basalt micro-relief, valley mist, gravitational lensing, and foreground cliff occlusion (`assets/bg-hero-basalt-light.webp` + `assets/bg-hero-basalt-depth.webp`), transitioning smoothly into a deep void singularity loop (`Check. Fix. Ship.`).
-2. **01 / Workflow**: Deep space horizon (`assets/bg-workflow-horizon-dark.webp`) with a symmetric pixel-aligned split comparison slider (`samples/fix`) and 5-worktree parallel CAS view.
-3. **02 / Agents at Work**: Front-facing CNC anodized aluminum studio laptop with native axis-aligned (`transform: none`) 3-column Agent Runtime across 5 simultaneous checkouts and 12 measured compiler-error classes (`Pion` / `Rust` / `Go`), powered by `#aw-data`.
-4. **03 / Speed & Footprint**: Architectural obsidian metrics panel with Pion concentric dual-arc scale, driven by `ci-loop.linux-x86_64.json` and `v2-sizes.darwin-arm64.json`.
+1. **Hero Stage**: Dual-state gallery-to-void cinema transition with a 1.25 s Morris-Thorne 3D geodesic wormhole entry (`?no-warp` or `prefers-reduced-motion: reduce` skips directly to the settled gallery). Uses a 2.5D depth-integrated matte obsidian Mobius sculpture grounded into the mid-ground basalt valley floor (`ringDepth = 0.26`, `coverUV`-locked contact AO shadow pool & base occlusion) with hemispherical overcast sky lighting, 3D local basalt micro-relief, valley mist, gravitational lensing, and foreground cliff occlusion (`assets/bg-hero-basalt-light.webp` + `assets/bg-hero-basalt-depth.webp`), transitioning smoothly into a deep void singularity loop (`Build. Share. Ship.`).
+2. **01 / Parallel Agents**: Deep space horizon (`assets/bg-workflow-horizon-dark.webp`) with a three-tab worktree window (5 worktrees, 10 worktrees, no directory lock): live lanes plus time and disk bars for Pion's global CAS, one shared `CARGO_TARGET_DIR` and Cargo's default `target/` per checkout, driven by `#wt-data`.
+3. **02 / Agents at Work**: Front-facing CNC anodized aluminum studio laptop with native axis-aligned (`transform: none`) 3-column live run of 5 agent worktrees (edit, shared-cache build, one-line incremental build) in `Pion` / `Rust` / `Go`, powered by `#aw-data`.
+4. **03 / CI & Build Speed**: Architectural obsidian metrics panel: three static rows of Pion / Go / Rust bars (cold CI build and cold build cache of the same toml library, incremental release build), with Pion concentric dual-arc scale and the full pion-packages CI gate readout, driven by `ci-loop.linux-x86_64.json`, the 50k build race and `v2-sizes.darwin-arm64.json`.
 5. **04 / Real Software & Hand-off**: Equal-size horizontal scrolling product gallery (`still.fail`, `PinShot`, `Kozo`, `ScreenReplay`, `Live2D Forge`) and misty ridges finale (`assets/bg-footer-ridges-light.webp`) with copyable agent prompt and manual install command.
 
 ## What the generator fills in
 
 `web/index.html` is a template; `site/src/` fills these parts at build time, so nothing on the page is a hand-kept copy:
 
-- `__AW_DATA_JSON__`, `__AR_CHECKS_STATIC__`, `__AR_BARS_STATIC__`, `__CAS_PION_MS__`, `__CAS_RUST_MB__`, `__CAS_RUST_RATIO__`, `__CHECK_MS__`, `__FIX_BAD__`, `__FIX_GOOD__`, `__FIX_CODE__` (`src/agents.pion`, `src/main.pion`): driven by `../benchmarks/agent_eval/results.json`, `#cas-source`, and `samples/fix` (`check.json` is real `pionc check --json` output; after a deliberate change run `sh site/samples/fix/bless.sh <pionc>`). The live 3D laptop runtime imports `web/at-work-scene.mjs` (`TASKS`, `EXT`, `CHECK`, `plan`).
-- `__CS_DATA_JSON__`, `__V2_SIZE_RATIO__`, `__V2_SIZE_PION_KB__`, `__V2_SIZE_RUST_KB__`, `__V2_SIZE_PION_PCT__`, `__HELLO_KB__` (`src/sections.pion`, `src/main.pion`): equal-basis 3-program stripped binary sizes from `../benchmarks/results/v2-sizes.darwin-arm64.json` and `hello_bytes` from `build-data` (stripped from the output).
-- `__CI_COLD_RATIO__`, `__CI_COLD_PION__`, `__CI_COLD_RUST__`, `__CI_COLD_PION_PCT__`, `__CI_CACHE_RATIO__`, `__CI_CACHE_PION__`, `__CI_CACHE_RUST__`, `__CI_CACHE_PION_PCT__` (`src/ci.pion`, `src/main.pion`): 7-library cold build and disk footprint from `../benchmarks/results/ci-loop.linux-x86_64.json` (`totals.rust_7`).
+- `__WT_DATA_JSON__`, `__WT_LANES_STATIC__`, `__WT_BARS_STATIC__`, `__WT5_*__`, `__WT10_*__`, `__WT_LIBS__`, `__WT_CORES__` (`src/ci.pion`): Section 01 from `../benchmarks/results/ci-loop.linux-x86_64.json` `worktrees_build_only` (concurrent rows for 1, 5 and 10 working directories, three set-ups each, no failed builds). The page ships the 5-worktree state as static HTML; `site.mjs` redraws the window per tab from `#wt-data`.
+- `__AW_DATA_JSON__`, `__AR_ROWS_STATIC__`, `__AR_BARS_STATIC__`, `__CAS_PION_MS__`, `__CAS_RUST_MB__`, `__CAS_RUST_RATIO__`, `__CAS_GO_RATIO__`, `__INCR_PION_MS__`, `__INCR_RUST_RATIO__`, `__INCR_GO_RATIO__` (`src/agents.pion`, `src/main.pion`): driven by `#cas-source` (5 checkouts built at once) and `#build-data` (`50k-incr`, `50k`). The live laptop run imports `web/at-work-scene.mjs` (`TASKS`, `EXT`, `BUILD_CMD`, `plan`, `verify`).
+- `__CI_GATE_*__` (`src/ci.pion`): the full pion-packages gate (`package_gate`, 12 jobs, empty and warm CAS; every test passed, no file changed in the checkout).
+- `__CS_DATA_JSON__`, `__V2_SIZE_RATIO__`, `__V2_SIZE_GO_RATIO__`, `__V2_SIZE_PION_KB__`, `__HELLO_KB__` (`src/sections.pion`, `src/main.pion`): equal-basis 3-program stripped binary sizes from `../benchmarks/results/v2-sizes.darwin-arm64.json` and `hello_bytes` from `build-data` (stripped from the output).
+- `__CI_ROWS_STATIC__` (`src/ci.pion`): Section 03's three rows from `per_library` `toml_go` + `toml_rs` (one toml library, the same Pion run against Go and Rust) and the 50k build race.
+- `__CI_COLD_RATIO__`, `__CI_COLD_PION__`, `__CI_COLD_RUST__` (`src/ci.pion`, `src/main.pion`): the 7-library cold build in the CI gate readout, from `totals.rust_7`.
 - `__SHOWCASE__` (`src/render.pion`): frameless software gallery generated from `#showcase-data` (stripped from the output; its `.webp` images are copied from `web/assets/`).
 - `__STARTUP_MS__` (`src/main.pion`): `hello_startup` minimum latency from `../benchmarks/results/classic.linux-x86_64.json`.
 - `__PACKAGE_COUNT__` (`src/packages.pion`): count from `data/packages.json` (registry snapshot; `node site/check_catalog.mjs` compares with live catalog).
@@ -48,9 +51,9 @@ The site is structured as a five-screen editorial showcase backed by a real-time
 
 `site/run_e2e.sh` checks all of it:
 
-- `site/check_page.mjs`: verifies every number, fix sample, package count, README agent section, install command, and bundled asset against its source.
-- `site/check_scene.mjs`: verifies the "At work" timeline invariants for Pion, Rust, and Go.
-- `site/check_layout.mjs`: lays out the generated page in headless Chrome/Chromium across 5 widths (`1440`, `1024`, `390`, `375`, `320` px) in EN and ZH, checking zero horizontal overflow, static no-JS completeness, image loading, and interactive controls. It uses `$PION_SITE_CHROME` or the first Chrome/Chromium it finds; `SITE_SKIP_LAYOUT=1` skips it.
+- `site/check_page.mjs`: verifies every number, package count, README agent section, install command, and bundled asset against its source, and that no words of the removed error-fixing story remain.
+- `site/check_scene.mjs`: verifies the "At work" timeline invariants for Pion, Rust, and Go (measured build and incremental lengths, CAS reuse).
+- `site/check_layout.mjs`: lays out the generated page in headless Chrome/Chromium across 5 widths (`1440`, `1024`, `390`, `375`, `320` px) in EN and ZH, checking zero horizontal overflow, zero truncation in the dense rows (every language and tab), static no-JS completeness, image loading, and interactive controls. It uses `$PION_SITE_CHROME` or the first Chrome/Chromium it finds; `SITE_SKIP_LAYOUT=1` skips it.
 
 ## Options
 
