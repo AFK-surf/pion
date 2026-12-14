@@ -129,38 +129,6 @@ test "brand_rt_version_tracks_both_files" {
   debug_assert(av1.length() == 8 && av1 != av2 && av1 != av3 && av1 != av4, "assets_version tracks every bundle file and rt_version")
 }
 
-fn fake_results() -> String {
-  let cell = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":true,\"latency\":{\"median_ms\":9.71}}"
-  let miss = "{\"applicable\":true,\"caught_compile_time\":false,\"machine_applicable_fix\":false}"
-  let row = "{\"title\":\"T\",\"pion\":" + cell + ",\"rust\":" + miss + ",\"moonbit\":" + cell + ",\"go\":{\"applicable\":false}}"
-  let sum = "{\"median_check_ms\":12.25}"
-  "{\"dim2_diagnostics\":{\"errors\":{\"e01_alpha_beta\":" + row + "}},\"summary\":{\"dim2\":{\"pion\":" + sum + ",\"rust\":" + sum + ",\"moonbit\":" + sum + ",\"go\":{\"median_check_ms\":3}}}}"
-}
-
-fn fake_fix() -> FixDemo {
-  FixDemo::{ prefix: "job.", bad: "retires", good: "retries", code: "E_TYPE_MISMATCH", fixit: "" }
-}
-
-// Twelve classes: class 1 is fixed by Pion and missed by Rust, the rest are caught everywhere without a fix.
-fn twelve_results() -> String {
-  let fixed = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":true,\"latency\":{\"median_ms\":9.71}}"
-  let offered = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":true,\"edit_recheck_clean\":false,\"latency\":{\"median_ms\":13.5}}"
-  let nofix = "{\"applicable\":true,\"caught_compile_time\":true,\"machine_applicable_fix\":false,\"latency\":{\"median_ms\":120.0}}"
-  let miss = "{\"applicable\":true,\"caught_compile_time\":false,\"machine_applicable_fix\":false}"
-  let na = "{\"applicable\":false}"
-  let ids = ["e01_type_mismatch", "e02_wrong_arity", "e03_unknown_field", "e04_non_exhaustive_match", "e05_private_symbol", "e06_missing_trait_impl", "e07_trait_sig_mismatch", "e08_data_race_send", "e09_unhandled_result", "e10_missing_capability", "e11_missing_annotation", "e12_use_after_move_or_mut"]
-  let parts : Array[String] = []
-  let mut i = 0
-  for id in ids {
-    let pion = if i == 9 { offered } else { fixed }
-    let rust = if i == 0 { miss } else { nofix }
-    parts.push("\"" + id + "\":{\"title\":\"T\",\"pion\":" + pion + ",\"rust\":" + rust + ",\"go\":" + nofix + ",\"moonbit\":" + na + "}")
-    i += 1
-  }
-  let sum = "{\"median_check_ms\":10.6}"
-  "{\"generated_at_utc\":\"2026-12-09\",\"environment\":{\"repo_commit\":\"abc\"},\"dim2_diagnostics\":{\"check_commands\":{},\"errors\":{" + parts.join(",") + "}},\"summary\":{\"dim2\":{\"pion\":" + sum + ",\"rust\":" + sum + ",\"go\":" + sum + ",\"moonbit\":" + sum + "}}}"
-}
-
 fn three_builds() -> Array[CasRow] {
   [
     CasRow::{ name: "Pion", mb: 0.0, ms: 827.0, x: "1×" },
@@ -169,50 +137,48 @@ fn three_builds() -> Array[CasRow] {
   ]
 }
 
-test "at_work_reads_results_and_build_table" {
-  match json::parse(twelve_results()) {
-    Ok(v) => {
-      match aw_data_of(v, three_builds(), fake_fix()) {
-        Ok(d) => {
-          debug_assert(d.classes.length() == 12 && d.classes[0].en == "Returns the wrong type", "plain names")
-          debug_assert(d.classes[0].short_en == "Type mismatch" && d.classes[0].short_zh == "类型不匹配", "short names")
-          debug_assert(aw_outcome_of(d, 1, "pion") == "fixed" && aw_outcome_of(d, 10, "pion") == "offered", "Pion outcomes")
-          debug_assert(aw_outcome_of(d, 1, "rust") == "missed" && aw_outcome_of(d, 2, "rust") == "nofix", "Rust outcomes")
-          debug_assert(aw_outcome_of(d, 1, "moonbit") == "inexpressible", "cannot be written")
-          debug_assert(d.classes[0].ms[0] == 9.71, "check time from latency.median_ms")
-          let js = aw_data_json(d)
-          debug_assert(js.contains("\"build\":{\"pion\":{\"mb\":0") && js.contains("\"rust\":{\"mb\":18.34,\"ms\":4734"), "build table in the data: " + js)
-          debug_assert(js.contains("\"fix\":{\"prefix\":\"job.\",\"bad\":\"retires\",\"good\":\"retries\""), "the real fix")
-          debug_assert(js.contains("\"short_en\":\"Type mismatch\"") && js.contains("\"short_zh\":\"类型不匹配\""), "short labels in #aw-data")
-        }
-        Err(e) => debug_assert(false, e)
-      }
-      match aw_data_of(v, [CasRow::{ name: "Pion", mb: 0.0, ms: 827.0, x: "1×" }], fake_fix()) {
-        Ok(_) => debug_assert(false, "must insist on every compiler's build row")
-        Err(e) => debug_assert(e.contains("no rust row"), e)
-      }
+fn race_builds() -> BuildData {
+  BuildData::{
+    incr: [RaceRow::{ lang: "Pion", tool: "pionc", ms: 74.6 }, RaceRow::{ lang: "Go", tool: "go", ms: 169.3 }, RaceRow::{ lang: "Rust", tool: "cargo", ms: 556.9 }],
+    cold: [RaceRow::{ lang: "Go", tool: "go", ms: 264.0 }, RaceRow::{ lang: "Pion", tool: "pionc", ms: 355.5 }, RaceRow::{ lang: "Rust", tool: "cargo", ms: 899.9 }],
+    sizes: [],
+    hello_bytes: 51320.0,
+  }
+}
+
+test "at_work_reads_the_build_table_and_race" {
+  match aw_data_of(three_builds(), race_builds()) {
+    Ok(d) => {
+      let p = aw_build_of(d, "pion")
+      let r = aw_build_of(d, "rust")
+      debug_assert(p.ms == 827.0 && p.incr_ms == 74.6 && p.cold_ms == 355.5, "Pion facts")
+      debug_assert(r.mb == 18.34 && r.incr_ms == 556.9, "Rust facts")
+      let js = aw_data_json(d)
+      debug_assert(js.contains("\"build\":{\"pion\":{\"mb\":0") && js.contains("\"rust\":{\"mb\":18.34,\"ms\":4734"), "build table in the data: " + js)
+      debug_assert(js.contains("\"incr_ms\":{\"pion\":74.6,\"rust\":556.9,\"go\":169.3}"), "one-line edit times: " + js)
+      let rows = render_ar_rows_static(d)
+      debug_assert(rows.contains("data-ar-row=\"runtime\"") && rows.contains("1 built / 4 hit") && rows.contains("0 (0.00 MB)") && rows.contains("74.6 ms") && rows.contains("355.5 ms"), rows)
+      let bars = render_ar_bars_static(d)
+      debug_assert(bars.contains("827 ms") && bars.contains("width:17%") && bars.contains("width:13%") && bars.contains("width:0%"), bars)
     }
     Err(e) => debug_assert(false, e)
   }
-  match json::parse(fake_results()) {
-    Ok(v) =>
-    match aw_data_of(v, three_builds(), fake_fix()) {
-      Ok(_) => debug_assert(false, "must insist on twelve classes")
-      Err(e) => debug_assert(e.contains("exactly 12"), e)
-    }
-    Err(e) => debug_assert(false, e)
+  match aw_data_of([CasRow::{ name: "Pion", mb: 0.0, ms: 827.0, x: "1×" }], race_builds()) {
+    Ok(_) => debug_assert(false, "must insist on every compiler's build row")
+    Err(e) => debug_assert(e.contains("no rust row"), e)
+  }
+  match aw_data_of([CasRow::{ name: "Pion", mb: 1.0, ms: 827.0, x: "1×" }, CasRow::{ name: "Rust", mb: 1.0, ms: 1.0, x: "" }, CasRow::{ name: "Go", mb: 0.0, ms: 1.0, x: "" }], race_builds()) {
+    Ok(_) => debug_assert(false, "Pion must leave nothing in the checkouts")
+    Err(e) => debug_assert(e.contains("0.00 MB"), e)
   }
 }
 
 fn fake_template() -> String {
-  "<head>__WASM_PRELOAD__<link rel=\"stylesheet\" href=\"./styles.css?v=__ASSETS_VER__\"></head><title>__TAGLINE_EN__</title><h1 data-zh=\"__TAGLINE_ZH__\"></h1><a href=\"__SIBLING_URL__\" data-w=\"__HAS_WASM__\"></a><b>__HELLO_KB__ __V2_SIZE_RATIO__ __V2_SIZE_PION_KB__ __V2_SIZE_RUST_KB__ __V2_SIZE_PION_PCT__</b><b>__CI_COLD_RATIO__ __CI_COLD_PION__ __CI_COLD_RUST__ __CI_COLD_PION_PCT__ __CI_CACHE_RATIO__ __CI_CACHE_PION__ __CI_CACHE_RUST__ __CI_CACHE_PION_PCT__</b><b>__STARTUP_MS__ __CHECK_MS__ __FIX_BAD__ __FIX_GOOD__ __FIX_CODE__</b><b>__CAS_PION_MS__ __CAS_RUST_MB__ __CAS_RUST_RATIO__</b><div class=\"cas-row is-pion\"><span class=\"c-name\">Pion</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">827 ms</span><span class=\"c-x\">1×</span></div><div class=\"cas-row\"><span class=\"c-name\">MoonBit</span><span class=\"c-mb\">101.40 MB</span><span class=\"c-time\">61,403 ms</span><span class=\"c-x\">74×</span></div><div class=\"cas-row\"><span class=\"c-name\">Rust</span><span class=\"c-mb\">18.34 MB</span><span class=\"c-time\">4,734 ms</span><span class=\"c-x\">5.7×</span></div><div class=\"cas-row\"><span class=\"c-name\">Go</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">1,537 ms</span><span class=\"c-x\">1.9×</span></div><div id=\"ar-checks\">__AR_CHECKS_STATIC__</div><div id=\"ar-bars\">__AR_BARS_STATIC__</div><p>__PACKAGE_COUNT__ packages</p><div>__SHOWCASE__</div><script type=\"application/json\" id=\"aw-data\">__AW_DATA_JSON__</script><script type=\"application/json\" id=\"cs-data\">__CS_DATA_JSON__</script>\n    <script type=\"application/json\" id=\"build-data\">{\"race\":{\"50k-incr\":[[\"Pion\",\"pionc\",74.6],[\"Go\",\"go\",169.3],[\"Rust\",\"cargo\",556.9]],\"50k\":[[\"Go\",\"go\",264.0],[\"Pion\",\"pionc\",355.5],[\"Rust\",\"cargo\",1899.9]]},\"hello_bytes\":51320}</script>\n    <script type=\"application/json\" id=\"showcase-data\">[{\"name\":\"Demo App\",\"href\":\"https://example.org/app\",\"lead\":true,\"en\":\"Does things.\",\"zh\":\"做事情。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"Demo\",\"shot\":{\"dark\":\"d.webp\",\"light\":\"l.webp\"}},{\"name\":\"Tool\",\"href\":\"https://example.org/tool\",\"en\":\"A CLI.\",\"zh\":\"命令行。\",\"platforms_en\":\"Linux\",\"platforms_zh\":\"Linux\",\"terminal\":[\"build\",\"run\"]}]</script>\n<p>end</p>"
+  "<head>__WASM_PRELOAD__<link rel=\"stylesheet\" href=\"./styles.css?v=__ASSETS_VER__\"></head><title>__TAGLINE_EN__</title><h1 data-zh=\"__TAGLINE_ZH__\"></h1><a href=\"__SIBLING_URL__\" data-w=\"__HAS_WASM__\"></a><b>__HELLO_KB__ __V2_SIZE_RATIO__ __V2_SIZE_PION_KB__</b><b>__CI_COLD_RATIO__ __CI_COLD_PION__ __CI_COLD_RUST__</b><b>__STARTUP_MS__ __INCR_PION_MS__ __INCR_RUST_RATIO__</b><b>__CAS_PION_MS__ __CAS_RUST_MB__ __CAS_RUST_RATIO__</b><b>__WT5_PION_S__ __WT5_PION_CAS_MB__ __WT5_PION_INTREE_GB__ __WT5_SPEEDUP__ __WT5_CARGO_GB__ __WT5_CARGO_S__ __WT5_SHARED_S__ __WT5_SHARED_GB__</b><b>__WT10_PION_S__ __WT10_PION_CAS_MB__ __WT10_CARGO_GB__ __WT10_CARGO_S__ __WT10_SHARED_GB__ __WT10_SHARED_S__ __WT_LIBS__ __WT_CORES__</b><b>__CAS_GO_RATIO__ __INCR_GO_RATIO__ __V2_SIZE_GO_RATIO__</b><div id=\"ci-rows\">__CI_ROWS_STATIC__</div><b>__CI_GATE_PKGS__ __CI_GATE_TESTS__ __CI_GATE_JOBS__ __CI_GATE_COLD_S__ __CI_GATE_WARM_S__ __CI_GATE_CHECK_COLD__ __CI_GATE_CHECK_WARM__</b><div id=\"wt-lanes\">__WT_LANES_STATIC__</div><div id=\"wt-bars\">__WT_BARS_STATIC__</div><div class=\"cas-row is-pion\"><span class=\"c-name\">Pion</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">827 ms</span><span class=\"c-x\">1×</span></div><div class=\"cas-row\"><span class=\"c-name\">MoonBit</span><span class=\"c-mb\">101.40 MB</span><span class=\"c-time\">61,403 ms</span><span class=\"c-x\">74×</span></div><div class=\"cas-row\"><span class=\"c-name\">Rust</span><span class=\"c-mb\">18.34 MB</span><span class=\"c-time\">4,734 ms</span><span class=\"c-x\">5.7×</span></div><div class=\"cas-row\"><span class=\"c-name\">Go</span><span class=\"c-mb\">0.00 MB</span><span class=\"c-time\">1,537 ms</span><span class=\"c-x\">1.9×</span></div><div id=\"ar-checks\">__AR_ROWS_STATIC__</div><div id=\"ar-bars\">__AR_BARS_STATIC__</div><p>__PACKAGE_COUNT__ packages</p><div>__SHOWCASE__</div><script type=\"application/json\" id=\"aw-data\">__AW_DATA_JSON__</script><script type=\"application/json\" id=\"wt-data\">__WT_DATA_JSON__</script><script type=\"application/json\" id=\"cs-data\">__CS_DATA_JSON__</script>\n    <script type=\"application/json\" id=\"build-data\">{\"race\":{\"50k-incr\":[[\"Pion\",\"pionc\",74.6],[\"Go\",\"go\",169.3],[\"Rust\",\"cargo\",556.9]],\"50k\":[[\"Go\",\"go\",264.0],[\"Pion\",\"pionc\",355.5],[\"Rust\",\"cargo\",1899.9]]},\"hello_bytes\":51320}</script>\n    <script type=\"application/json\" id=\"showcase-data\">[{\"name\":\"Demo App\",\"href\":\"https://example.org/app\",\"lead\":true,\"en\":\"Does things.\",\"zh\":\"做事情。\",\"platforms_en\":\"Web\",\"platforms_zh\":\"网页\",\"alt\":\"Demo\",\"shot\":{\"dark\":\"d.webp\",\"light\":\"l.webp\"}},{\"name\":\"Tool\",\"href\":\"https://example.org/tool\",\"en\":\"A CLI.\",\"zh\":\"命令行。\",\"platforms_en\":\"Linux\",\"platforms_zh\":\"Linux\",\"terminal\":[\"build\",\"run\"]}]</script>\n<p>end</p>"
 }
 
 fn fake_inputs() -> PageInputs {
   PageInputs::{
-    fix_broken: "a\n  x.colour = 1\n",
-    fix_check: "{\"ok\":false,\"diagnostics\":[{\"line\":2,\"code\":\"E_X\",\"fixit\":\"did you mean `color`?\",\"edits\":[{\"line\":2,\"col\":5,\"end_line\":2,\"end_col\":11,\"replacement\":\"color\"}]}]}",
-    results: twelve_results(),
     packages: "{\"commit\":\"abc\",\"catalog\":{\"package_count\":3,\"packages\":[{\"name\":\"fts\",\"category\":\"query-lang\",\"subdir\":\"packages/fts\"},{\"name\":\"texmath\",\"category\":\"markup-docs\",\"subdir\":\"packages/texmath\"},{\"name\":\"argp\",\"category\":\"core-utils\",\"subdir\":\"packages/argp\"}]}}",
     sizes: "{\"binary_sizes\":[{\"lang\":\"go\",\"bench\":\"a\",\"stripped_bytes\":2380696},{\"lang\":\"go\",\"bench\":\"b\",\"stripped_bytes\":2380952},{\"lang\":\"go\",\"bench\":\"c\",\"stripped_bytes\":2397496},{\"lang\":\"rust\",\"bench\":\"a\",\"stripped_bytes\":377736},{\"lang\":\"rust\",\"bench\":\"b\",\"stripped_bytes\":376408},{\"lang\":\"rust\",\"bench\":\"c\",\"stripped_bytes\":413704},{\"lang\":\"pion\",\"bench\":\"a\",\"stripped_bytes\":68968},{\"lang\":\"pion\",\"bench\":\"b\",\"stripped_bytes\":84904},{\"lang\":\"pion\",\"bench\":\"c\",\"stripped_bytes\":70120},{\"lang\":\"c\",\"bench\":\"a\",\"stripped_bytes\":34376},{\"lang\":\"c\",\"bench\":\"b\",\"stripped_bytes\":34200},{\"lang\":\"c\",\"bench\":\"c\",\"stripped_bytes\":35000}]}",
     classic: "{\"host\":{\"cpu\":\"Test CPU\",\"os\":\"Linux\"},\"method\":{\"warmup_rounds\":1,\"timed_rounds\":15},\"execution\":[{\"bench\":\"nbody\",\"lang\":\"c\",\"min_ms\":429.66},{\"bench\":\"nbody\",\"lang\":\"pion\",\"min_ms\":613.8},{\"bench\":\"binarytrees\",\"lang\":\"c\",\"min_ms\":100.0},{\"bench\":\"binarytrees\",\"lang\":\"pion\",\"min_ms\":97.1},{\"bench\":\"spectralnorm\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"spectralnorm\",\"lang\":\"pion\",\"min_ms\":11.5},{\"bench\":\"fannkuchredux\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"fannkuchredux\",\"lang\":\"pion\",\"min_ms\":13.2},{\"bench\":\"mandelbrot_1t\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"mandelbrot_1t\",\"lang\":\"pion\",\"min_ms\":11.2},{\"bench\":\"mandelbrot_4t\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"mandelbrot_4t\",\"lang\":\"pion\",\"min_ms\":10.9},{\"bench\":\"hashmap_str\",\"lang\":\"c\",\"min_ms\":10.0},{\"bench\":\"hashmap_str\",\"lang\":\"pion\",\"min_ms\":11.1},{\"bench\":\"hello_startup\",\"lang\":\"c\",\"min_ms\":0.72},{\"bench\":\"hello_startup\",\"lang\":\"pion\",\"min_ms\":0.75}]}",
@@ -220,17 +186,126 @@ fn fake_inputs() -> PageInputs {
   }
 }
 
+// worktrees_build_only: 1, 5 and 10 working directories, run one after another and at once, for the
+// three set-ups (the values of the real result file). `pion_in_tree` is what Pion leaves in the checkouts.
+fn fake_worktrees(pion_in_tree : Int) -> String {
+  let rows : Array[String] = []
+  let cells = [
+    (1, false, 2.612, 72.037, 68.673),
+    (1, true, 2.631, 71.937, 67.606),
+    (5, false, 8.539, 363.25, 70.539),
+    (5, true, 2.933, 204.056, 69.361),
+    (10, false, 15.936, 731.429, 72.536),
+    (10, true, 3.684, 394.854, 70.135),
+  ]
+  for c in cells {
+    let (dirs, conc, ps, cs, ss) = c
+    let cas = if dirs == 1 { "10126561" } else if dirs == 5 { "10289653" } else { "10493518" }
+    let tgt = if dirs == 1 { "2767048164" } else if dirs == 5 { "13835240195" } else { "27670480511" }
+    let d = dirs.to_string()
+    let cc = if conc { "true" } else { "false" }
+    rows.push("{\"who\":\"pion\",\"config\":\"one shared CAS (the default)\",\"dirs\":" + d + ",\"concurrent\":" + cc + ",\"wall_s\":" + ps.to_string() + ",\"bytes_in_working_dirs\":" + pion_in_tree.to_string() + ",\"bytes_shared_cache\":" + cas + ",\"failed\":[]}")
+    rows.push("{\"who\":\"cargo\",\"config\":\"default: target/ in each crate directory\",\"dirs\":" + d + ",\"concurrent\":" + cc + ",\"wall_s\":" + cs.to_string() + ",\"bytes_in_working_dirs\":" + tgt + ",\"bytes_shared_cache\":0,\"failed\":[]}")
+    rows.push("{\"who\":\"cargo\",\"config\":\"one shared CARGO_TARGET_DIR\",\"dirs\":" + d + ",\"concurrent\":" + cc + ",\"wall_s\":" + ss.to_string() + ",\"bytes_in_working_dirs\":0,\"bytes_shared_cache\":2574995634,\"failed\":[]}")
+  }
+  "\"worktrees_build_only\":{\"host\":{\"cores\":12},\"libraries\":[\"semver\",\"csv\",\"glob\",\"toml_rs\",\"unicode_segment\",\"url\",\"markdown\"],\"rows\":[" + rows.join(",") + "]}"
+}
+
+fn fake_gate(passed : Int) -> String {
+  let run = fn(cache : String, jobs : Int, check : String, test : String) -> String {
+    "{\"cache\":\"" + cache + "\",\"jobs\":" + jobs.to_string() + ",\"check_s\":" + check + ",\"test_s\":" + test + ",\"packages\":160,\"tests\":9275,\"passed\":" + passed.to_string() + "}"
+  }
+  "\"package_gate\":{\"checkout\":{\"files_changed_by_the_runs\":0},\"runs\":[" + run("empty", 4, "0.829", "27.006") + "," + run("warm", 4, "0.236", "17.863") + "," + run("empty", 12, "0.803", "21.76") + "," + run("warm", 12, "0.234", "15.565") + "]}"
+}
+
 fn fake_ci_loop(first_run : String) -> String {
   let pairs = [
     "{\"id\":\"semver\",\"package\":\"semver\",\"pion\":{\"build_only_cold\":{\"median_s\":0.1398},\"build_bytes_cold\":416217},\"other\":{\"build_only_cold\":{\"median_s\":13.0099},\"build_bytes_cold\":309912347}}",
     "{\"id\":\"glob\",\"package\":\"glob\",\"pion\":{\"build_only_cold\":{\"median_s\":0.1966},\"build_bytes_cold\":584271},\"other\":{\"build_only_cold\":{\"median_s\":5.9701},\"build_bytes_cold\":143350725}}",
     "{\"id\":\"csv\",\"package\":\"csv\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2512},\"build_bytes_cold\":661739},\"other\":{\"build_only_cold\":{\"median_s\":8.1838},\"build_bytes_cold\":451344110}}",
-    "{\"id\":\"toml_rs\",\"package\":\"toml\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2696},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":15.7544},\"build_bytes_cold\":802731703}}",
+    "{\"id\":\"toml_rs\",\"package\":\"toml\",\"language\":\"rust\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2696},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":15.7544},\"build_bytes_cold\":802731703}}",
     "{\"id\":\"url\",\"package\":\"url\",\"pion\":{\"build_only_cold\":{\"median_s\":0.3925},\"build_bytes_cold\":1878063},\"other\":{\"build_only_cold\":{\"median_s\":10.5518},\"build_bytes_cold\":257169395}}",
     "{\"id\":\"markdown\",\"package\":\"markdown\",\"pion\":{\"build_only_cold\":{\"median_s\":0.6540},\"build_bytes_cold\":3320246},\"other\":{\"build_only_cold\":{\"median_s\":7.1647},\"build_bytes_cold\":401136670}}",
+    "{\"id\":\"toml_go\",\"package\":\"toml\",\"against\":\"BurntSushi/toml v1.4.0\",\"language\":\"go\",\"pion\":{\"build_only_cold\":{\"median_s\":0.2696},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":8.086},\"build_bytes_cold\":79703339}}",
     "{\"id\":\"unicode_segment\",\"package\":\"unicode_segment\",\"pion\":{\"build_only_cold\":{\"median_s\":0.7662},\"build_bytes_cold\":1802639},\"other\":{\"build_only_cold\":{\"median_s\":15.3146},\"build_bytes_cold\":401164474}}",
   ]
-  "{\"totals\":{\"rust_7\":{\"libraries\":[\"semver\",\"url\",\"toml_rs\",\"markdown\",\"unicode_segment\",\"csv\",\"glob\"],\"build_only_cold\":{\"pion\":2.6699,\"cargo\":75.9493},\"build_bytes\":{\"pion\":10077223,\"cargo\":2766809424}}},\"per_library\":{\"pairs\":[" + pairs.join(",") + "]},\"run_like_for_like\":{\"pairs\":[{\"id\":\"toml\",\"like_for_like\":false,\"runs\":[]},{\"id\":\"semver\",\"like_for_like\":true,\"runs\":[{\"name\":\"" + first_run + "\",\"rust_over_pion\":0.55},{\"name\":\"match 2,000 requirements against 500 versions; 25 times\",\"rust_over_pion\":0.43},{\"name\":\"parse, match and print 20,000 requirements of 32 comparators; 4 times\",\"rust_over_pion\":1.03},{\"name\":\"reject 100,000 invalid inputs with both parsers; 10 times\",\"rust_over_pion\":2.5}]}]}}"
+  "{" + fake_worktrees(0) + "," + fake_gate(9275) + ",\"totals\":{\"rust_7\":{\"libraries\":[\"semver\",\"url\",\"toml_rs\",\"markdown\",\"unicode_segment\",\"csv\",\"glob\"],\"build_only_cold\":{\"pion\":2.6699,\"cargo\":75.9493},\"build_bytes\":{\"pion\":10077223,\"cargo\":2766809424}}},\"per_library\":{\"pairs\":[" + pairs.join(",") + "]},\"run_like_for_like\":{\"pairs\":[{\"id\":\"toml\",\"like_for_like\":false,\"runs\":[]},{\"id\":\"semver\",\"like_for_like\":true,\"runs\":[{\"name\":\"" + first_run + "\",\"rust_over_pion\":0.55},{\"name\":\"match 2,000 requirements against 500 versions; 25 times\",\"rust_over_pion\":0.43},{\"name\":\"parse, match and print 20,000 requirements of 32 comparators; 4 times\",\"rust_over_pion\":1.03},{\"name\":\"reject 100,000 invalid inputs with both parsers; 10 times\",\"rust_over_pion\":2.5}]}]}}"
+}
+
+test "worktrees_and_gate_from_the_loop" {
+  let text = fake_ci_loop("parse 20,000 versions, sort them, print them; 40 times")
+  match wt_data_of(text) {
+    Ok(d) => {
+      debug_assert(d.cells.length() == 9 && d.libraries == 7 && d.cores == 12, "3 counts x 3 set-ups")
+      let p5 = wt_cell(d, 5, "pion")
+      let c5 = wt_cell(d, 5, "cargo")
+      debug_assert(p5.wall_s == 2.933 && c5.wall_s == 204.056, "concurrent runs only")
+      debug_assert(fmt_1dp(c5.wall_s / p5.wall_s) == "69.6" && gb_text(wt_bytes(c5)) == "13.84 GB" && mb_text(wt_bytes(p5)) == "10.3 MB", "5-worktree numbers")
+      let p10 = wt_cell(d, 10, "pion")
+      debug_assert(fmt_1dp(wt_cell(d, 10, "cargo").wall_s / p10.wall_s) == "107.2" && fmt_1dp(wt_cell(d, 10, "shared").wall_s / p10.wall_s) == "19.0", "10-worktree ratios")
+      let lanes = render_wt_lanes_static(d, 5)
+      debug_assert(lanes.contains("wt-05") && !lanes.contains("wt-06") && lanes.contains("0.00 GB"), lanes)
+      let bars = render_wt_bars_static(d, 5)
+      debug_assert(bars.contains("<b>2.93 s</b><span>10.3 MB</span>") && bars.contains("<b>69.4 s</b><span>2.57 GB</span>") && bars.contains("<b>204.1 s</b><span>13.84 GB</span>") && bars.contains("width:100.0%") && bars.contains("width:1.5%"), bars)
+      let js = wt_data_json(d)
+      debug_assert(js.contains("\"5\":{\"pion\":{\"s\":2.933,\"in_tree\":0.0,\"shared\":10289653.0}"), js)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match wt_data_of(fake_ci_loop("parse 20,000 versions, sort them, print them; 40 times").replace("\"dirs\":10,\"concurrent\":true,\"wall_s\":3.684,\"bytes_in_working_dirs\":0,\"bytes_shared_cache\":10493518,\"failed\":[]", "\"dirs\":10,\"concurrent\":true,\"wall_s\":3.684,\"bytes_in_working_dirs\":0,\"bytes_shared_cache\":10493518,\"failed\":[\"url\"]")) {
+    Ok(_) => debug_assert(false, "a failed build must fail the page")
+    Err(e) => debug_assert(e.contains("failed"), e)
+  }
+  match gate_data_of(text) {
+    Ok(g) => debug_assert(g.packages == 160 && g.tests == 9275 && g.cold_test_s == 21.76 && g.warm_check_s == 0.234 && fmt_thousands(g.tests) == "9,275", "12-job gate runs")
+    Err(e) => debug_assert(false, e)
+  }
+  match gate_data_of(text.replace("\"passed\":9275", "\"passed\":9274")) {
+    Ok(_) => debug_assert(false, "a failing test must fail the page")
+    Err(e) => debug_assert(e.contains("tests passed"), e)
+  }
+  debug_assert(fmt_thousands(7) == "7" && fmt_thousands(1000) == "1,000" && fmt_thousands(123456) == "123,456", "thousands")
+}
+
+test "toml_triplet_and_section_03_rows" {
+  let text = fake_ci_loop("parse 20,000 versions, sort them, print them; 40 times")
+  match toml_triplet_of(text) {
+    Ok(t) => {
+      debug_assert(t.pion_s == 0.2696 && t.go_s == 8.086 && t.rust_s == 15.7544 && t.rust_bytes == 802731703.0, "toml numbers")
+      let rows = ci_rows(t, (74.6, 169.3, 556.9))
+      debug_assert(rows.length() == 3 && rows[0].value == "58.4×" && rows[1].value == "568×" && rows[2].value == "7.5×", rows[0].value + " " + rows[1].value + " " + rows[2].value)
+      for r in rows {
+        debug_assert(r.bars.length() == 3 && r.bars[0].name == "Pion" && r.bars[1].name == "Go" && r.bars[2].name == "Rust" && r.bars[2].pct == 100.0, r.key)
+      }
+      debug_assert(rows[0].bars[0].pct == 1.7 && rows[0].bars[1].pct == 51.3 && rows[1].bars[0].pct == 0.2 && rows[1].bars[1].pct == 9.9 && rows[2].bars[1].pct == 30.4, "bar widths")
+      debug_assert(rows[0].en == "toml from clean (empty cache) / 0.27 s vs Go 8.09 s (30.0×) & Rust 15.8 s", rows[0].en)
+      debug_assert(rows[1].en == "toml cold cache / 1.4 MB CAS vs Go 79.7 MB (56.4×) & Rust 802.7 MB", rows[1].en)
+      let html = render_ci_rows_static(rows)
+      debug_assert(html.split("class=\"scale-line\"").length() == 10, "9 bars in all")
+      debug_assert(html.contains("id=\"b-cold-go\">8.09 s") && html.contains("class=\"is-go\" style=\"width:9.9%\""), html)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match toml_triplet_of(text.replace("\"id\":\"toml_go\"", "\"id\":\"toml_gone\"")) {
+    Ok(_) => debug_assert(false, "a missing toml_go pair must fail")
+    Err(e) => debug_assert(e.contains("exactly one toml_go"), e)
+  }
+  match toml_triplet_of(text.replace("\"id\":\"toml_rs\"", "\"id\":\"toml_rust\"")) {
+    Ok(_) => debug_assert(false, "a missing toml_rs pair must fail")
+    Err(e) => debug_assert(e.contains("exactly one toml_rs"), e)
+  }
+  match toml_triplet_of(text.replace("\"median_s\":8.086", "\"median_s\":0")) {
+    Ok(_) => debug_assert(false, "a zero Go time must fail")
+    Err(e) => debug_assert(e.contains("not positive"), e)
+  }
+  match toml_triplet_of(text.replace("\"language\":\"go\"", "\"language\":\"rust\"")) {
+    Ok(_) => debug_assert(false, "toml_go must be a Go pair")
+    Err(e) => debug_assert(e.contains("expected \"go\""), e)
+  }
+  match toml_triplet_of(text.replace("{\"median_s\":0.2696},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":15.7544}", "{\"median_s\":0.27},\"build_bytes_cold\":1414048},\"other\":{\"build_only_cold\":{\"median_s\":15.7544}")) {
+    Ok(_) => debug_assert(false, "two different Pion runs must fail")
+    Err(e) => debug_assert(e.contains("Pion side"), e)
+  }
 }
 
 test "ci_section_from_the_loop" {
@@ -258,13 +333,19 @@ test "render_page_fills_every_part" {
       debug_assert(!html.contains("id=\"build-data\""), "build data block removed")
       debug_assert(html.contains("<title>" + hero_tagline().0 + "</title><h1 data-zh=\"" + hero_tagline().1 + "\">"), "the hero's line, both languages")
       debug_assert(html.ends_with("</script>\n<p>end</p>"), "block and its line removed: " + html)
-      debug_assert(html.contains("<b>50.1 5.2 72.9 380 19.2</b>"), "equal-basis binary size numbers from v2-sizes")
-      debug_assert(html.contains("<b>28.4 2.67 75.9 3.5 275 10.1 2.8 0.4</b>"), "CI numbers and bar widths from ci-loop")
-      debug_assert(html.contains("<b>0.75 10.6 colour color E_X</b>"), "startup, check ms, and live fix sample")
+      debug_assert(html.contains("<b>50.1 5.2 72.9</b>"), "equal-basis binary size numbers from v2-sizes")
+      debug_assert(html.contains("<b>28.4 2.67 75.9</b>"), "7-library CI numbers from ci-loop")
+      debug_assert(html.contains("<b>0.75 74.6 7.5</b>"), "startup and the 50k one-line edit")
       debug_assert(html.contains("<b>827 18.34 5.7</b>"), "5-checkout CAS numbers")
+      debug_assert(html.contains("<b>2.93 10.3 0.00 69.6 13.84 204.1 69.4 2.57</b>"), "5 worktrees: " + html)
+      debug_assert(html.contains("<b>3.68 10.5 27.67 394.9 2.57 70.1 7 12</b>"), "10 worktrees")
+      debug_assert(html.contains("<b>160 9,275 12 21.8 15.6 0.80 0.23</b>"), "full CI gate")
+      debug_assert(html.contains("<b>1.9 2.3 32</b>"), "Go ratios")
+      debug_assert(html.contains("id=\"m-cold-ratio\">58.4×") && html.contains("id=\"m-cache-ratio\">568×") && !html.contains("ci-go-data"), "Section 03 static rows")
       debug_assert(html.contains("<p>3 packages</p>"), "the package count from the catalog")
-      debug_assert(html.contains("data-ar-class=\"e01_type_mismatch\" data-ar-outcome=\"fixed\""), "static no-JS check rows")
-      debug_assert(html.contains("width:0%") && html.contains("0.00 MB"), "static 0.00 MB bar has 0% width")
+      debug_assert(html.contains("data-ar-row=\"runtime\"") && html.contains("data-ar-row=\"cold\""), "static no-JS cache and speed rows")
+      debug_assert(html.contains("class=\"wt-lane\"") && html.contains("data-wt-key=\"cargo\""), "static worktree lanes and bars")
+      debug_assert(html.contains("id=\"wt-data\">{\"dirs\""), "worktree data block")
       debug_assert(html.contains("<script type=\"application/json\" id=\"aw-data\">") && html.contains("<script type=\"application/json\" id=\"cs-data\">"), "runtime JSON blocks")
       debug_assert(html.contains("<a class=\"sw-item\"") && html.contains("src=\"./assets/l.webp\""), "uniform showcase item with light shot")
       debug_assert(html.contains("sw-figure sw-terminal") && html.contains("build -&gt; run"), "uniform CLI terminal showcase card")
@@ -321,27 +402,6 @@ test "showcase_card_puts_the_arrow_on_the_title_row" {
       debug_assert(html.contains("<p data-en=\"e\" data-zh=\"z\">e</p>"), html)
     }
     Err(e) => debug_assert(false, e)
-  }
-}
-
-test "fix_demo_rejects_what_it_cannot_show" {
-  let check = fn(j : String) -> Result[FixDemo, String] {
-    match json::parse(j) {
-      Ok(v) => fix_demo_of(v, "line one\n")
-      Err(e) => Err(e)
-    }
-  }
-  match check("{\"diagnostics\":[]}") {
-    Ok(_) => debug_assert(false, "no diagnostic")
-    Err(e) => debug_assert(e.contains("no diagnostic"), e)
-  }
-  match check("{\"diagnostics\":[{\"edits\":[{\"line\":3,\"col\":1,\"end_line\":3,\"end_col\":2,\"replacement\":\"x\"}]}]}") {
-    Ok(_) => debug_assert(false, "edit outside the file")
-    Err(e) => debug_assert(e.contains("within one line"), e)
-  }
-  match check("{\"diagnostics\":[{\"edits\":[{\"line\":1,\"col\":6,\"end_line\":1,\"end_col\":9,\"replacement\":\"one\"}]}]}") {
-    Ok(_) => debug_assert(false, "an edit that changes nothing")
-    Err(e) => debug_assert(e.contains("does not replace"), e)
   }
 }
 
