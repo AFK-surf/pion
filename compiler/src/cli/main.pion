@@ -4329,6 +4329,35 @@ fn drv_verify_cached_chunk_obj(
 }
 
 ///|
+/// Whether `h` is a SHA-256 digest as `drv_cas_sha256_file_uncached` renders
+/// it: exactly 64 lowercase hex digits.
+fn drv_is_obj_sha256_hex(h : String) -> Bool {
+  h.length() == 64 && drv_is_lower_hex_slice(h, 0, 64)
+}
+
+///|
+/// Size and SHA-256 of a freshly compiled private object temporary `tmp`,
+/// measured exactly as `drv_publish_unit_objs_pinned` measures it, so the QBE
+/// worker thread that wrote `tmp` can hash it in parallel and the publisher
+/// need not rehash every object serially. `(0L, "")` when `tmp` is missing,
+/// truncated (`< 64` bytes) or unreadable: the publisher then measures it
+/// itself and reports the failure.
+fn drv_obj_tmp_digest(world : World, tmp : String) -> (Int64, String) {
+  match drv_lstat_regular_size(world, tmp) {
+    Some(sz) =>
+      if sz >= 64L {
+        match drv_cas_sha256_file_uncached(tmp) {
+          Some(h) => (sz, h)
+          None => (0L, "")
+        }
+      } else {
+        (0L, "")
+      }
+    None => (0L, "")
+  }
+}
+
+///|
 /// Publishes finished unit/chunk objects `tmps[j]` into CAS `objs[j]` (writing
 /// each `obj/<64hex>.o`'s `.cmeta` sidecar and refreshing `sha_memo`) ONLY when
 /// `pin` (if provided) has flushed persistently and acquired `index.tsv.lock`
@@ -4338,6 +4367,12 @@ fn drv_verify_cached_chunk_obj(
 /// under its canonical `<key>.o` basename (recording `objs[j] -> priv_path` in
 /// `priv_objs_out`) and returns `Ok(false)` without publishing unpinned shared
 /// CAS entries. Returns `Ok(true)` when published into shared CAS.
+///
+/// `pre_sizes` / `pre_shas` (aligned with `tmps`, from `drv_obj_tmp_digest`
+/// on the worker thread that compiled each private temporary) replace this
+/// thread's `lstat` + SHA-256 of `tmps[j]` when they hold a well-formed digest
+/// (`>= 64` bytes, 64 lowercase hex digits); any other entry, or arrays of
+/// another length, are measured here as before.
 fn drv_publish_unit_objs_pinned(
   world : World,
   tmps : Array[String],
@@ -4345,16 +4380,33 @@ fn drv_publish_unit_objs_pinned(
   pin~ : Option[DrvCasPinSession] = None,
   sha_memo~ : Option[Map[String, String]] = None,
   priv_objs_out~ : Option[Map[String, String]] = None,
+  pre_sizes~ : Option[Array[Int64]] = None,
+  pre_shas~ : Option[Array[String]] = None,
 ) -> Result[Bool, String] {
   let n = tmps.length()
   if n == 0 {
     return Ok(true)
   }
+  let pre_sz : Array[Int64] = match pre_sizes {
+    Some(a) => if a.length() == n { a } else { [] }
+    None => []
+  }
+  let pre_sh : Array[String] = match pre_shas {
+    Some(a) => if a.length() == n { a } else { [] }
+    None => []
+  }
+  let use_pre = pre_sz.length() == n && pre_sh.length() == n
   let sizes : Array[Int64] = []
   let shas : Array[String] = []
   let mut j = 0
   while j < n {
     let tmp = tmps[j]
+    if use_pre && pre_sz[j] >= 64L && drv_is_obj_sha256_hex(pre_sh[j]) {
+      sizes.push(pre_sz[j])
+      shas.push(pre_sh[j])
+      j = j + 1
+      continue
+    }
     let sz = match drv_lstat_regular_size(world, tmp) {
       Some(v) =>
         if v >= 64L {
@@ -5467,9 +5519,43 @@ fn drv_compile_chunk_jobs(
   slots : Channel[Bool],
   quiet~ : Bool = false,
 ) -> Result[Array[String], String] {
+  match drv_compile_chunk_jobs_digest(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots, false, quiet=quiet) {
+    Ok(c) => Ok(c.tmps)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Private object temporaries from `drv_compile_chunk_jobs_digest`, with each
+/// one's `drv_obj_tmp_digest` (aligned with `tmps`; empty when not requested)
+/// for `drv_publish_unit_objs_pinned`'s `pre_sizes` / `pre_shas`.
+struct DrvCompiledChunks {
+  tmps : Array[String]
+  sizes : Array[Int64]
+  shas : Array[String]
+}
+
+///|
+/// `drv_compile_chunk_jobs`; with `digest`, the thread that ran each QBE batch
+/// also takes `drv_obj_tmp_digest` of the objects it wrote, so the objects of
+/// concurrent batches are hashed in parallel rather than serially by the
+/// publisher.
+fn drv_compile_chunk_jobs_digest(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  qbe_seh : Bool,
+  ssas : Array[String],
+  sizes : Array[Int],
+  par : Int,
+  slots : Channel[Bool],
+  digest : Bool,
+  quiet~ : Bool = false,
+) -> Result[DrvCompiledChunks, String] {
   let n = ssas.length()
   if n == 0 {
-    return Ok([])
+    return Ok(DrvCompiledChunks::{ tmps: [], sizes: [], shas: [] })
   }
   let tmps : Array[String] = []
   let mut i = 0
@@ -5514,48 +5600,74 @@ fn drv_compile_chunk_jobs(
   }
   let g_ssas : Array[Array[String]] = []
   let g_tmps : Array[Array[String]] = []
+  let g_idxs : Array[Array[Int]] = []
   let mut g = 0
   while g < ng {
     let gs : Array[String] = []
     let gt : Array[String] = []
+    let gx : Array[Int] = []
     i = 0
     while i < n {
       if group_of[i] == g {
         gs.push(ssas[i])
         gt.push(tmps[i])
+        gx.push(i)
       }
       i = i + 1
     }
     g_ssas.push(gs)
     g_tmps.push(gt)
+    g_idxs.push(gx)
     g = g + 1
   }
   let err_ch : Channel[String] = Channel::new(ng + 1)
+  let out_sizes : Array[Int64] = []
+  let out_shas : Array[String] = []
+  if digest {
+    i = 0
+    while i < n {
+      out_sizes.push(0L)
+      out_shas.push("")
+      i = i + 1
+    }
+  }
   if ng == 1 {
     let _ = slots.recv()
     let (rc, detail) = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, quiet, g_ssas[0], g_tmps[0])
     let _ = slots.send(true)
     if rc != 0 {
       let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
+    } else if digest {
+      i = 0
+      while i < n {
+        let (dsz, dsha) = drv_obj_tmp_digest(world, tmps[i])
+        out_sizes[i] = dsz
+        out_shas[i] = dsha
+        i = i + 1
+      }
     }
   } else {
     let frozen_s : Array[ImmArray[String]] = []
     let frozen_t : Array[ImmArray[String]] = []
+    let frozen_x : Array[ImmArray[Int]] = []
     g = 0
     while g < ng {
       frozen_s.push(g_ssas[g].to_imm())
       frozen_t.push(g_tmps[g].to_imm())
+      frozen_x.push(g_idxs[g].to_imm())
       g = g + 1
     }
     let qb = qbe_bin
     let qt = qbe_target
     let qmv = qbe_macos_ver
     let qseh = qbe_seh
+    let digest_ch : Channel[(Int, Int64, String)] = Channel::new(if digest { n + 1 } else { 1 })
     scope(world, fn(s : Scope) -> Unit {
       let mut gi = 0
       while gi < ng {
         let fs = frozen_s[gi]
         let ft = frozen_t[gi]
+        let fx = frozen_x[gi]
         spawn(s, fn() -> Unit {
           let ls : Array[String] = []
           let lt : Array[String] = []
@@ -5570,11 +5682,28 @@ fn drv_compile_chunk_jobs(
           let _ = slots.send(true)
           if rc != 0 {
             let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
+          } else if digest {
+            k = 0
+            while k < lt.length() {
+              let (dsz, dsha) = drv_obj_tmp_digest(world, lt[k])
+              let _ = digest_ch.send((fx[k], dsz, dsha))
+              k = k + 1
+            }
           }
         })
         gi = gi + 1
       }
     })
+    digest_ch.close()
+    while true {
+      match digest_ch.recv() {
+        Some((di, dsz, dsha)) => {
+          out_sizes[di] = dsz
+          out_shas[di] = dsha
+        }
+        None => break
+      }
+    }
   }
   drv_remove_files(world, ssas, 0)
   err_ch.close()
@@ -5583,7 +5712,7 @@ fn drv_compile_chunk_jobs(
       drv_remove_files(world, tmps, 0)
       Err(msg)
     }
-    None => Ok(tmps)
+    None => Ok(DrvCompiledChunks::{ tmps: tmps, sizes: out_sizes, shas: out_shas })
   }
 }
 
@@ -5608,10 +5737,10 @@ fn drv_run_chunk_jobs(
   priv_objs_out~ : Option[Map[String, String]] = None,
   quiet~ : Bool = false,
 ) -> String {
-  match drv_compile_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots, quiet=quiet) {
+  match drv_compile_chunk_jobs_digest(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots, true, quiet=quiet) {
     Err(msg) => msg
-    Ok(tmps) =>
-      match drv_publish_unit_objs_pinned(world, tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+    Ok(c) =>
+      match drv_publish_unit_objs_pinned(world, c.tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out, pre_sizes=Some(c.sizes), pre_shas=Some(c.shas)) {
         Ok(_) => ""
         Err(e) => e
       }

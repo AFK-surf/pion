@@ -4593,7 +4593,7 @@ fn drv_build_targets_with_pin(
         let fork_stage_dir = forks.stage.dir
         let unit_stage_dir_imm = unit_ssa_stage.dir
         let unit_force_bad = unit_bad_chunks.length() > 0 || pin.lock_handle < 0L
-        let compiled_ch : Channel[(ImmArray[String], ImmArray[String])] = Channel::new(n_miss + 1)
+        let compiled_ch : Channel[(ImmArray[String], ImmArray[String], ImmArray[Int64], ImmArray[String])] = Channel::new(n_miss + 1)
         let queue : Channel[(Int, Bool, String)] = Channel::new(if forked { n_miss + 1 } else { 1 })
         scope(world, fn(s : Scope) -> Unit {
           let mut wi = 0
@@ -4663,10 +4663,13 @@ fn drv_build_targets_with_pin(
                 // The unit's SSA texts are gone; compile its staged chunks into
                 // private temporaries (parent pins before publishing).
                 let qbe_started = drv_diag_clock(measure_units)
-                match drv_compile_chunk_jobs(world, qb, qt, qmv, qseh, job.ssas, job.sizes, par_cap, qbe_slots) {
-                  Ok(tmps) => {
-                    if tmps.length() > 0 {
-                      let _ = compiled_ch.send((job.objs.to_imm(), tmps.to_imm()))
+                // Each worker also hashes the objects it compiled
+                // (`drv_obj_tmp_digest`), so publication below does not
+                // rehash every new `.o` serially on this thread.
+                match drv_compile_chunk_jobs_digest(world, qb, qt, qmv, qseh, job.ssas, job.sizes, par_cap, qbe_slots, true) {
+                  Ok(cc) => {
+                    if cc.tmps.length() > 0 {
+                      let _ = compiled_ch.send((job.objs.to_imm(), cc.tmps.to_imm(), cc.sizes.to_imm(), cc.shas.to_imm()))
                     }
                     if measure_units && unit >= 0 {
                       let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
@@ -4750,13 +4753,18 @@ fn drv_build_targets_with_pin(
         compiled_ch.close()
         let par_objs : Array[String] = []
         let par_tmps : Array[String] = []
+        let par_sizes : Array[Int64] = []
+        let par_shas : Array[String] = []
         while true {
           match compiled_ch.recv() {
-            Some((o_imm, t_imm)) => {
+            Some((o_imm, t_imm, z_imm, h_imm)) => {
+              let digested = z_imm.length() == t_imm.length() && h_imm.length() == t_imm.length()
               let mut ci = 0
               while ci < t_imm.length() {
                 par_objs.push(o_imm[ci])
                 par_tmps.push(t_imm[ci])
+                par_sizes.push(if digested { z_imm[ci] } else { 0L })
+                par_shas.push(if digested { h_imm[ci] } else { "" })
                 ci = ci + 1
               }
             }
@@ -4778,7 +4786,7 @@ fn drv_build_targets_with_pin(
         // Pin & flush all newly compiled chunks on the parent thread BEFORE
         // publishing any `.o` into shared CAS `obj/`.
         if par_tmps.length() > 0 {
-          match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs)) {
+          match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), pre_sizes=Some(par_sizes), pre_shas=Some(par_shas)) {
             Err(pub_err) => {
               if forked {
                 drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
@@ -5051,6 +5059,18 @@ fn drv_build_targets_with_pin(
       }
       Ok(v) => v
     }
+    // Every shared object linked here is pinned by `pin` and was either
+    // verified against its recorded digest (manifest / cached chunk) or
+    // published by this run from the digest it was renamed under, which is
+    // what `unit_sha_memo` holds; reuse those digests for the link content key
+    // instead of rehashing every just-published `.o` (all inside the racy
+    // window, so without a `.osha`). Private copies (or no pin) keep the
+    // linker's fresh memo.
+    let unit_final_link_memo = if pin.lock_handle >= 0L && unit_priv_objs.length() == 0 {
+      unit_sha_memo
+    } else {
+      unit_link_memo
+    }
     let unit_link_started = drv_diag_now(world, diag)
     let unit_linked = drv_link_native_bin_cached(
       world,
@@ -5068,7 +5088,7 @@ fn drv_build_targets_with_pin(
       false,
       prof_mask == 0,
       single_cc_ver_cache,
-      unit_link_memo,
+      unit_final_link_memo,
       pin,
     )
     drv_diag_phase(world, diag, "link", unit_link_started)

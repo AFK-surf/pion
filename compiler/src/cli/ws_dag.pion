@@ -5609,11 +5609,13 @@ fn drv_compile_missed(
       }
       let bucket_ssas : Array[Array[String]] = []
       let bucket_tmps : Array[Array[String]] = []
+      let bucket_pos : Array[Array[Int]] = []
       let bucket_loads : Array[Int64] = []
       let mut bi = 0
       while bi < nw {
         bucket_ssas.push([])
         bucket_tmps.push([])
+        bucket_pos.push([])
         bucket_loads.push(0L)
         bi = bi + 1
       }
@@ -5637,6 +5639,7 @@ fn drv_compile_missed(
         let u_tmp = drv_tmp_path(u_obj, stamp_base + "_" + idx.to_string())
         bucket_ssas[best].push(u_ssa)
         bucket_tmps[best].push(u_tmp)
+        bucket_pos[best].push(all_tmps.length())
         bucket_loads[best] = bucket_loads[best] + ssa_sizes[idx]
         all_tmps.push(u_tmp)
         all_objs.push(u_obj)
@@ -5644,12 +5647,17 @@ fn drv_compile_missed(
       }
       let frozen_ssas : Array[ImmArray[String]] = []
       let frozen_tmps : Array[ImmArray[String]] = []
+      let frozen_pos : Array[ImmArray[Int]] = []
       bi = 0
       while bi < nw {
         frozen_ssas.push(bucket_ssas[bi].to_imm())
         frozen_tmps.push(bucket_tmps[bi].to_imm())
+        frozen_pos.push(bucket_pos[bi].to_imm())
         bi = bi + 1
       }
+      // Each batch's thread also hashes the objects it wrote
+      // (`drv_obj_tmp_digest`) so publication does not rehash them serially.
+      let digest_ch : Channel[(Int, Int64, String)] = Channel::new(n_miss + 1)
       let qmv = qbe_macos_ver
       let qseh = qbe_seh
       let qb = qbe_bin
@@ -5659,6 +5667,7 @@ fn drv_compile_missed(
         while wi < nw {
           let fs = frozen_ssas[wi]
           let ft = frozen_tmps[wi]
+          let fp = frozen_pos[wi]
           if fs.length() > 0 {
           spawn(s, fn() -> Unit {
             let ls : Array[String] = []
@@ -5674,6 +5683,13 @@ fn drv_compile_missed(
               let _ = err_ch.send(
                 drv_tool_err("qbe --obj-batch failed with exit code " + rc_qbe.to_string(), detail),
               )
+            } else {
+              li = 0
+              while li < lt.length() {
+                let (dsz, dsha) = drv_obj_tmp_digest(world, lt[li])
+                let _ = digest_ch.send((fp[li], dsz, dsha))
+                li = li + 1
+              }
             }
           })
           }
@@ -5689,7 +5705,25 @@ fn drv_compile_missed(
         }
         None => ()
       }
-      match drv_publish_unit_objs_pinned(world, all_tmps, all_objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
+      digest_ch.close()
+      let pre_sizes : Array[Int64] = []
+      let pre_shas : Array[String] = []
+      mi = 0
+      while mi < all_tmps.length() {
+        pre_sizes.push(0L)
+        pre_shas.push("")
+        mi = mi + 1
+      }
+      while true {
+        match digest_ch.recv() {
+          Some((di, dsz, dsha)) => {
+            pre_sizes[di] = dsz
+            pre_shas[di] = dsha
+          }
+          None => break
+        }
+      }
+      match drv_publish_unit_objs_pinned(world, all_tmps, all_objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out, pre_sizes=Some(pre_sizes), pre_shas=Some(pre_shas)) {
         Err(pub_err) => return Err(pub_err)
         Ok(_) => ()
       }
@@ -6387,6 +6421,34 @@ fn drv_build_nodes_objects_entry(
   let cstub_new_sizes : Array[Int64] = []
   let cc_ver_cache : Map[String, String] = Map([])
   let file_hash_memo : Map[String, String] = Map([])
+  // While every linked package is pinned by `pin` (none fell back to private
+  // copies or lost its pin), seed the link memo with the digests this run
+  // verified or published its shared CAS objects under (`dag.sha_memo`), so
+  // the link content key does not rehash every just-published `.o`.
+  if pin.lock_handle >= 0L {
+    let obj_pre = cache_dir + "/obj/"
+    let mut shared_pinned = true
+    k = 0
+    while k < n && shared_pinned {
+      let is_entry = k == n - 1
+      if !(is_entry && !include_entry) && dag.pkg_unpinned[k] {
+        shared_pinned = false
+      }
+      k = k + 1
+    }
+    if shared_pinned && drv_cas_pin_flush(world, pin) {
+      let mut oi = 0
+      while oi < obj_paths.length() {
+        if drv_starts_with(obj_paths[oi], obj_pre) {
+          match dag.sha_memo.get(obj_paths[oi]) {
+            Some(h) => file_hash_memo.set(obj_paths[oi], h)
+            None => ()
+          }
+        }
+        oi = oi + 1
+      }
+    }
+  }
   let absent_memo : Map[String, Bool] = Map([])
   let mut has_local_cstub = false
   if !skip_link_inputs {

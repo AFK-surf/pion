@@ -1173,6 +1173,9 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p72b_lang_cli/run_e2e.sh" "$PIONC"  # 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC"  # shard 1
 # Supplementary objects (`--profile` build modes) key like QBE objects: another qbe never reuses one.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_supplement_obj/run_e2e.sh" "$PIONC"  # shard 0
+# Object digests taken by the QBE workers feed `.cmeta` and the link content key; a digest
+# that cannot be taken falls back to the publisher's own measurement.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_publish_digest/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71b_invar_fixes/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p88_borrow_moveout/run_e2e.sh" "$PIONC"  # shard 1
