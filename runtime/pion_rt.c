@@ -2688,10 +2688,19 @@ PION_HOT void *pion_str_concat(void *a, void *b) {
     return out;
 }
 
+/* Bulk byte copies of unknown length: GCC's optimize("Os") (PION_MINSIZE) lowers
+ * memcpy / memset to an inline `rep movsb` / `rep stosb` on x86, far slower than libc's
+ * vector copy on many CPUs; Clang's minsize keeps the libc call, so only GCC drops it. */
+#if defined(__clang__)
+#define PION_MINSIZE_BULK PION_MINSIZE
+#else
+#define PION_MINSIZE_BULK
+#endif
+
 /* One-allocation concatenation of n parts: PionString pointers (NULL = empty) or, with
  * spans, PionStrSpan pairs. Reads only each part's len bytes and never changes a part's
  * reference count; the aggregate length is checked before allocating. */
-static PION_NOINLINE PION_MINSIZE void *pion_concat_parts(int64_t n, const void *parts, int spans) {
+static PION_NOINLINE PION_MINSIZE_BULK void *pion_concat_parts(int64_t n, const void *parts, int spans) {
     int64_t total = 0;
     char *dst = NULL;
     PionString *out = NULL;
@@ -3601,7 +3610,7 @@ static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_uninit
     return b;
 }
 
-PION_MINSIZE void *pion_bytes_new(int64_t len) {
+PION_MINSIZE_BULK void *pion_bytes_new(int64_t len) {
     if (__builtin_expect(len < 0, 0)) {
         PION_FAIL(bytes_length);
     }
@@ -3647,7 +3656,7 @@ PION_MINSIZE void pion_bytes_set(void *b_ptr, int64_t idx, int32_t val) {
     b->data[idx] = (uint8_t)(val & 0xFF);
 }
 
-PION_MINSIZE void *pion_bytes_from_ptr(void *p, int64_t len) {
+PION_MINSIZE_BULK void *pion_bytes_from_ptr(void *p, int64_t len) {
     if (len < 0 || !p) len = 0;
     PionBytes *out = pion_bytes_alloc_uninit(len);
     if (len > 0) memcpy(out->data, p, (size_t)len);
@@ -3701,7 +3710,7 @@ PION_MINSIZE void *pion_bytes_slice(void *b_ptr, int64_t start, int64_t end) {
     return pion_bytes_from_ptr(b ? b->data + start : NULL, end - start);
 }
 
-PION_MINSIZE void *pion_bytes_concat(void *a_ptr, void *b_ptr) {
+PION_MINSIZE_BULK void *pion_bytes_concat(void *a_ptr, void *b_ptr) {
     PionBytes *a = (PionBytes *)a_ptr;
     PionBytes *b = (PionBytes *)b_ptr;
     int64_t la = a ? a->len : 0;
@@ -3722,7 +3731,7 @@ PION_MINSIZE void *pion_bytes_to_str(void *b_ptr) {
     return pion_str_from_cstr(b ? (const char *)b->data : NULL, b ? b->len : 0);
 }
 
-PION_MINSIZE void pion_bytes_copy_to_ptr(void *b_ptr, int64_t src_off, void *dst, int64_t len) {
+PION_MINSIZE_BULK void pion_bytes_copy_to_ptr(void *b_ptr, int64_t src_off, void *dst, int64_t len) {
     PionBytes *b = (PionBytes *)b_ptr;
     int64_t blen = b ? b->len : 0;
     if ((uint64_t)src_off > (uint64_t)blen || (uint64_t)len > (uint64_t)(blen - src_off)) {
@@ -3819,7 +3828,7 @@ PION_HOT void pion_strbuf_push_str(void *sb_ptr, void *s_ptr) {
     sb->data[sb->len] = '\0';
 }
 
-static PION_NOINLINE PION_MINSIZE void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n) {
+static PION_NOINLINE PION_MINSIZE_BULK void pion_strbuf_append_raw(PionStrBuf *sb, const char *p, int64_t n) {
     pion_strbuf_reserve(sb, n);
     memcpy(sb->data + sb->len, p, (size_t)n);
     sb->len += n;
@@ -6398,7 +6407,7 @@ PION_IO_FN int64_t pion_world_clock_ms(void *w_ptr) {
     (void)w_ptr;
 #ifdef _WIN32
     FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
+    GetSystemTimePreciseAsFileTime(&ft);
     return pion_win_filetime_to_ms(ft);
 #else
     struct timespec ts;
