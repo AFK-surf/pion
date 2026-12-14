@@ -4051,6 +4051,12 @@ extern "C" fn c_cli_fork_worker() -> Int64 = "pion_cli_fork_worker"
 extern "C" fn c_cli_exit_worker(code : Int) -> Unit = "pion_cli_exit_worker"
 
 ///|
+/// C `exit`: flushes stdio and runs `atexit` handlers (a profiled `pionc`'s
+/// report) exactly as returning from `main` does, without first unwinding the
+/// caller's heap. Only `main` calls it (`drv_cli_fast_exit`).
+extern "C" fn c_libc_exit(code : Int) -> Unit = "exit"
+
+///|
 extern "C" fn c_cli_wait_worker(pid : Int64) -> Int = "pion_cli_wait_worker"
 
 ///|
@@ -7296,8 +7302,11 @@ fn drv_cas_sweep_orphans_ex(
     let mut ei = 0
     while ei < entries.length() {
       let name = entries[ei]
-      if drv_cas_is_sweepable_orphan_name(bucket, name) &&
-        !live.contains(bucket + "/" + name) {
+      // The live set first: almost every file is owned by a row, and the
+      // name rules (`cas_is_transient_name` scans the whole name for each
+      // temporary shape) cost more than one lookup.
+      if !live.contains(bucket + "/" + name) &&
+        drv_cas_is_sweepable_orphan_name(bucket, name) {
         let fp = bdir + "/" + name
         if drv_lstat_kind(fp) == 1 {
           let mt = fs_mtime_ms(world, fp)
@@ -8593,7 +8602,10 @@ pub fn main(world : World) -> Int {
   if trace_demand {
     sig_set_trace_demand(true)
   }
-  let rc = drv_main_dispatch(world)
+  // Front-end results a one-shot `build` hands back instead of freeing them
+  // (`drv_build_targets_with_pin`'s `exit_keep`): see `drv_cli_fast_exit`.
+  let exit_keep : Array[PreparedPackage] = []
+  let rc = drv_main_dispatch(world, exit_keep)
   if pir_stats {
     let (phits, pfall) = qbe_pir_stats()
     io_eprintln(
@@ -8609,11 +8621,31 @@ pub fn main(world : World) -> Int {
       ti = ti + 1
     }
   }
+  if exit_keep.length() > 0 && drv_cli_fast_exit(world) {
+    c_libc_exit(rc)
+  }
   rc
 }
 
 ///|
-fn drv_main_dispatch(world : World) -> Int {
+/// Whether `main` may end a one-shot `build` with `exit` instead of returning.
+/// Everything the command does (linking, CAS eviction and sweeps, pin release,
+/// `--diag-compile` report, every message) is finished by then; what remains is
+/// freeing the package's syntax trees and type-check results (`exit_keep`),
+/// node by node on the main thread (~110 ms for the compiler's own 87 units on
+/// a 12-vCPU host), which the process exit reclaims at once. They stay
+/// reachable from `main`'s frame, so a leak checker reports nothing either way.
+/// `PION_CLI_CLEAN_EXIT=1`, or a non-empty `ASAN_OPTIONS`, `LSAN_OPTIONS` or
+/// `TSAN_OPTIONS`, keeps the full teardown.
+fn drv_cli_fast_exit(world : World) -> Bool {
+  drv_env_str(world, "PION_CLI_CLEAN_EXIT") != "1" &&
+  drv_env_str(world, "ASAN_OPTIONS") == "" &&
+  drv_env_str(world, "LSAN_OPTIONS") == "" &&
+  drv_env_str(world, "TSAN_OPTIONS") == ""
+}
+
+///|
+fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
   let args = drv_cli_args(world)
   drv_init_target_env(world)
   drv_init_link_env(world)
@@ -10251,6 +10283,7 @@ fn drv_main_dispatch(world : World) -> Int {
       diag=diag,
       init_symbol=init_symbol,
       defines=defines,
+      exit_keep=Some(exit_keep),
     )
     let mut final_ok = true
     let mut final_err = ""
