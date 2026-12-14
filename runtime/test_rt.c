@@ -455,6 +455,65 @@ static void test_string_and_strbuf(void) {
         pion_rc_dec(self_b);
         pion_rc_dec(sb1);
         pion_rc_dec(sb2);
+
+        /* 6. write_bytes lowers to pion_strbuf_push_buf(sb, Bytes): empty, inline (<= 464 B),
+         * out-of-line and read-only mmap (cap < 0) Bytes, each NUL-terminated after the copy. */
+        static const int64_t wb_sizes[] = {0, 1, 64, 464, 465, 4096, 70000};
+        void *sbw = pion_strbuf_new(0);
+        int64_t wb_total = 0;
+        for (size_t si = 0; si < sizeof(wb_sizes) / sizeof(wb_sizes[0]); si++) {
+            int64_t n = wb_sizes[si];
+            void *bw = pion_bytes_new(n);
+            for (int64_t i = 0; i < n; i++) pion_bytes_set(bw, i, (int32_t)((i * 31 + n) & 0xFF));
+            int64_t saved_cap = ((PionBytes *)bw)->cap;
+            if (si & 1) ((PionBytes *)bw)->cap = -n; /* fs_mmap_ro shape: cap is never read */
+            pion_strbuf_push_buf(sbw, bw);
+            ((PionBytes *)bw)->cap = saved_cap;
+            PionStrBuf *s = (PionStrBuf *)sbw;
+            assert(s->len == wb_total + n);
+            assert(s->data[s->len] == '\0');
+            for (int64_t i = 0; i < n; i++) {
+                assert((uint8_t)s->data[wb_total + i] == (uint8_t)((i * 31 + n) & 0xFF));
+            }
+            wb_total += n;
+            pion_rc_dec(bw);
+        }
+        void *wb_tk = pion_strbuf_take_bytes(sbw);
+        assert(pion_bytes_len(wb_tk) == wb_total);
+        /* After take_bytes (data == NULL, cap == 0) write_bytes must grow from scratch. */
+        void *wb_small = pion_bytes_new(3);
+        pion_bytes_set(wb_small, 0, 'x');
+        pion_bytes_set(wb_small, 1, 0);
+        pion_bytes_set(wb_small, 2, 'y');
+        pion_strbuf_push_buf(sbw, wb_small);
+        assert(((PionStrBuf *)sbw)->len == 3);
+        assert(((PionStrBuf *)sbw)->data[0] == 'x' && ((PionStrBuf *)sbw)->data[1] == 0);
+        assert(((PionStrBuf *)sbw)->data[2] == 'y' && ((PionStrBuf *)sbw)->data[3] == '\0');
+        pion_rc_dec(wb_small);
+        pion_rc_dec(wb_tk);
+        pion_rc_dec(sbw);
+
+        /* Strict aliasing (C11 6.5p7): push_buf must see a PionBytes' len / data written
+         * through PionBytes lvalues right before the call, rewritten between two calls. */
+        {
+            PionBytes *ab = (PionBytes *)pion_bytes_new(8);
+            void *asb = pion_strbuf_new(0);
+            for (int i = 0; i < 8; i++) ab->data[i] = (uint8_t)('a' + i);
+            ab->len = 3;
+            pion_strbuf_push_buf(asb, ab);
+            ab->len = 5;
+            ab->data[0] = 'Z';
+            pion_strbuf_push_buf(asb, ab);
+            PionStrBuf *as = (PionStrBuf *)asb;
+            assert(as->len == 8 && memcmp(as->data, "abcZbcde", 8) == 0 && as->data[8] == '\0');
+            /* sb == other: self-append across a reallocation keeps the old bytes. */
+            for (int k = 0; k < 6; k++) pion_strbuf_push_buf(asb, asb);
+            assert(as->len == 8 * 64 && as->data[as->len] == '\0');
+            for (int64_t off = 0; off < as->len; off += 8) assert(memcmp(as->data + off, "abcZbcde", 8) == 0);
+            ab->len = 8;
+            pion_rc_dec(ab);
+            pion_rc_dec(asb);
+        }
     }
 
     pion_rc_dec(a);
