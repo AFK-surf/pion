@@ -1125,6 +1125,12 @@ fn qbe_ty_is_stack_enum(g : QbeGen, ty : Ty) -> Bool {
 }
 
 ///|
+/// A stack-allocatable tagged sum: a standard boxed `TEnum`, or a boxed concrete `Result` / `Option`.
+fn qbe_ty_is_stack_sum(g : QbeGen, ty : Ty) -> Bool {
+  qbe_ty_is_stack_enum(g, ty) || qbe_sret_result_tys(g, ty) is Some(_)
+}
+
+///|
 fn qbe_stack_enum_variant_info(
   g : QbeGen,
   ek : String,
@@ -1132,7 +1138,12 @@ fn qbe_stack_enum_variant_info(
   ty : Ty,
 ) -> Option[(Int, Array[Ty])] {
   if !qbe_ty_is_stack_enum(g, ty) {
-    return None
+    // Boxed `Result` / `Option`: the same `[tag, payload]` layout (`Ok`/`None` = 0, `Err`/`Some` = 1).
+    return match qbe_sret_result_tys(g, ty) {
+      Some((ok_ty, err_ty)) if ek == "Result" || ek == "Option" =>
+        if vname == "Ok" { Some((0, [ok_ty])) } else if vname == "Err" || vname == "Some" { Some((1, [err_ty])) } else if vname == "None" { Some((0, [])) } else { None }
+      _ => None
+    }
   }
   let (ename, eargs) = match ty {
     TEnum(en, ea) => (en, ea)
@@ -1169,6 +1180,9 @@ fn qbe_stack_enum_variant_is_pod(
     Some((_, ftys)) => {
       if ftys.length() != argc {
         return false
+      }
+      if !qbe_ty_is_stack_enum(g, ty) {
+        return true // `Result`/`Option`: an RC payload is moved in and released by tag (`qbe_stack_sum_release`)
       }
       let mut i = 0
       while i < ftys.length() {

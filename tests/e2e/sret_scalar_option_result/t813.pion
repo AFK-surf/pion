@@ -1,0 +1,322 @@
+// Issue #813: scalar `Result[T, E]` / boxed `Option[T]` returns, branchy locals and
+// `Map::get` results stay on the stack when they do not escape (0 heap allocations),
+// while escaping values keep a real heap box.
+
+enum E {
+  Bad(Int)
+  Worse
+}
+
+trait Router {
+  fn route(self : Self, k : UInt64) -> Option[UInt64]
+}
+
+struct Tbl {
+  base : UInt64
+}
+
+impl Router for Tbl {
+  fn route(self : Tbl, k : UInt64) -> Option[UInt64] {
+    if k < 64UL { Some(k * 3UL + self.base) } else { None }
+  }
+}
+
+// ---- user functions returning sret `Option` / `Result` ----
+
+fn route(k : UInt64) -> Option[UInt64] {
+  if k < 64UL { Some(k * 3UL) } else { None }
+}
+
+fn stamp(k : Int64) -> Option[Int64] {
+  if k % 3L == 0L { None } else { Some(k * 7L) }
+}
+
+fn ratio(k : Int) -> Option[Double] {
+  if k % 5 == 0 { None } else { Some(k.to_double() * 0.5) }
+}
+
+fn flag(k : Int) -> Option[Bool] {
+  if k % 4 == 0 { None } else { Some(k % 3 == 0) }
+}
+
+fn label(k : Int) -> Option[String] {
+  if k % 3 == 0 { None } else { Some("l" + k.to_string()) }
+}
+
+fn checked(x : Int) -> Result[Int, E] {
+  if x < 0 { Err(E::Bad(x)) } else if x % 7 == 6 { Err(E::Worse) } else { Ok(x + 1) }
+}
+
+fn rs(x : Int) -> Result[String, E] {
+  if x % 4 == 1 { Err(E::Bad(x)) } else { Ok("r" + x.to_string()) }
+}
+
+fn ri(x : Int) -> Result[Int, String] {
+  if x % 5 == 2 { Err("e" + x.to_string()) } else { Ok(x * 2) }
+}
+
+// Nested `if`/`match`, early returns and `?` through sret `Option`.
+fn nested(k : Int) -> Option[UInt64] {
+  if k < 0 { return None }
+  match k % 4 {
+    0 => Some(1UL)
+    1 => {
+      let s = stamp(k.to_int64())?
+      if s > 100L { Some(s.to_uint64()) } else { None }
+    }
+    2 => route((k % 70).to_int64().to_uint64())
+    _ => if k % 8 == 3 { None } else { Some(k.to_int64().to_uint64()) }
+  }
+}
+
+fn depth(k : Int, d : Int) -> Option[Int64] {
+  if d == 0 { stamp(k.to_int64()) } else { depth(k + 1, d - 1) }
+}
+
+fn mixed(x : Int) -> Result[Int, E] {
+  let a = checked(x)?
+  let b = checked(x + 1)?
+  Ok(a + b)
+}
+
+fn wrap_gen[T](x : T) -> T { x }
+
+fn call_ptr(f : (UInt64) -> Option[UInt64], k : UInt64) -> UInt64 {
+  match f(k) { Some(v) => v; None => 9UL }
+}
+
+fn call_dyn(r : dyn Router, k : UInt64) -> UInt64 {
+  match r.route(k) { Some(v) => v; None => 5UL }
+}
+
+// A local `Result` / `Option` built by branches whose RC payload is moved in.
+fn local_branch(k : Int) -> Int {
+  let r : Result[String, E] = if k % 3 == 0 { Ok("ok" + k.to_string()) } else if k % 3 == 1 { Err(E::Bad(k)) } else { Err(E::Worse) }
+  let o : Option[String] = if k % 2 == 0 { Some("s" + k.to_string()) } else { None }
+  let mut n = 0
+  match r { Ok(s) => n = n + s.length(); Err(E::Bad(v)) => n = n + v; Err(E::Worse) => n = n + 100 }
+  match o { Some(s) => n = n + s.length(); None => n = n + 1 }
+  n
+}
+
+fn local_loop(n : Int) -> Int {
+  let mut acc = 0
+  for i in 0..<n {
+    let r = if i % 2 == 0 { Ok(i) } else { Err(E::Worse) }
+    let o = if i % 3 == 0 { Some(i.to_int64()) } else { None }
+    match r { Ok(v) => acc = acc + v; Err(_) => acc = acc + 1 }
+    if i == n - 3 { break }
+    match o { Some(v) => acc = acc + v.to_int(); None => continue }
+  }
+  acc
+}
+
+// A sret function returning a non-escaping local `Option` copies it into `%__sret`.
+fn keep_local(m : Map[Int64, String], k : Int64) -> Option[String] {
+  let o = m.get(k)
+  let alt = m.get(k + 1L)
+  if alt is Some(s) && s.length() > 1 { return alt }
+  o
+}
+
+fn tail_get(m : Map[UInt64, UInt64], k : UInt64) -> Option[UInt64] {
+  m.get(k)
+}
+
+// Boxed `Option` copies read the payload word only for `Some` (a `None` is the 32 B shared
+// header or an unwritten `%__sret + 8`).
+fn id_opt(x : Option[UInt64]) -> Option[UInt64] {
+  x
+}
+
+fn keep_miss(m : Map[UInt64, UInt64], k : UInt64) -> Option[UInt64] {
+  let o = m.get(k)
+  if o.is_none() { return None }
+  o
+}
+
+// Boxed `Option[RC]` / RC `Result` values (none of them null-niche or packed).
+fn oos(k : Int) -> Option[Option[String]] {
+  if k % 3 == 0 { None } else if k % 3 == 1 { Some(None) } else { Some(Some("n" + k.to_string())) }
+}
+
+fn ors(k : Int) -> Option[Result[String, Int]] {
+  if k % 2 == 0 { Some(Ok("r" + k.to_string())) } else if k % 5 == 0 { None } else { Some(Err(k)) }
+}
+
+fn ofn(k : Int) -> Option[() -> Int] {
+  if k % 2 == 0 { None } else { Some(fn() -> Int { k * 3 }) }
+}
+
+fn rss(k : Int) -> Result[String, String] {
+  if k % 2 == 0 { Ok("a" + k.to_string()) } else { Err("b" + k.to_string()) }
+}
+
+fn rsa(k : Int) -> Result[String, Array[Int]] {
+  if k % 3 == 0 { Err([k, k + 1]) } else { Ok("c" + k.to_string()) }
+}
+
+fn depth2(o : Option[Option[String]]) -> Int {
+  match o { Some(Some(s)) => s.length(); Some(None) => 1; None => 0 }
+}
+
+// A branchy local `Option[Option[String]]` (RC payload moved in, `None` without a payload word).
+fn wrap_some(k : Int) -> Int {
+  let o = if k % 2 == 0 { Some(Some("w" + k.to_string())) } else { None }
+  match o { Some(Some(s)) => s.length(); _ => 0 }
+}
+
+fn rc_mix(k : Int) -> Int {
+  let mut n = 0
+  let mm : Map[Int, Option[String]] = Map::new()
+  let md : Map[Int, Option[Double]] = Map::new()
+  mm.set(1, Some("one"))
+  mm.set(2, None)
+  md.set(1, Some(1.5))
+  md.set(2, None)
+  for i in 0..<k {
+    n = n + depth2(oos(i)) + wrap_some(i)
+    match ors(i) { Some(Ok(s)) => n = n + s.length(); Some(Err(v)) => n = n + v; None => n = n + 2 }
+    match ofn(i) { Some(f) => n = n + f(); None => n = n + 1 }
+    match rss(i) { Ok(s) => n = n + s.length(); Err(e) => n = n + e.length() * 2 }
+    match rsa(i) { Ok(s) => n = n + s.length(); Err(a) => n = n + a[1] + a.length() }
+    n = n + depth2(mm.get(i % 4))
+    n = n + depth2(if i % 3 == 0 { Some(Some("d" + i.to_string())) } else { None })
+    match md.get(i % 4) { Some(Some(d)) => n = n + d.to_int(); Some(None) => n = n + 5; None => n = n + 7 }
+    match id_opt(if i % 2 == 0 { Some(i.to_int64().to_uint64()) } else { None }) { Some(v) => n = n + v.to_int64().to_int(); None => n = n + 3 }
+  }
+  n
+}
+
+fn pair(x : Int) -> Int {
+  let (a, b) = match x & 1 {
+    0 => (x, 1)
+    _ => (x + 1, 2)
+  }
+  a + b
+}
+
+fn pair64_if(x : UInt64) -> UInt64 {
+  let (a, b) = if (x & 1UL) == 0UL { (x, 1UL) } else { (x + 1UL, 2UL) }
+  a + b
+}
+
+// A > 8 B tuple bound from `match` arms is still boxed (outside #813; checked for output only).
+fn pair64(x : UInt64) -> UInt64 {
+  let (a, b) = match (x & 1UL) == 0UL {
+    true => (x, 1UL)
+    false => (x + 1UL, 2UL)
+  }
+  a + b
+}
+
+pub fn main(world : World) -> Int {
+  // Issue repro (boxed vs flat must agree).
+  let m : Map[UInt64, UInt64] = Map::new()
+  for i in 0..<64 { m.set(i.to_int64().to_uint64(), (i * 3).to_int64().to_uint64()) }
+  let mut acc = 0UL
+  let mut flat = 0UL
+  for i in 0..<5000 {
+    match checked(i) { Ok(v) => acc = acc + v.to_int64().to_uint64(); Err(_) => () }
+    match m.get((i & 63).to_int64().to_uint64()) { Some(v) => acc = acc + v; None => () }
+    acc = acc + pair(i).to_int64().to_uint64()
+    let v = if i % 7 == 6 { -1 } else { i + 1 }
+    if v >= 0 { flat = flat + v.to_int64().to_uint64() }
+    let key = (i & 63).to_int64().to_uint64()
+    if m.contains(key) { flat = flat + key * 3UL }
+    let a = if (i & 1) == 0 { i + 1 } else { i + 3 }
+    flat = flat + a.to_int64().to_uint64()
+  }
+  io_println(world, "repro=" + acc.to_string() + " flat=" + flat.to_string())
+
+  // Scalar / RC Option and Result returns.
+  let mut s1 = 0UL
+  let mut s2 = 0L
+  let mut s3 = 0.0
+  let mut s4 = 0
+  for k in 0..<300 {
+    match route((k & 127).to_int64().to_uint64()) { Some(v) => s1 = s1 + v; None => s1 = s1 + 1UL }
+    match stamp(k.to_int64()) { Some(v) => s2 = s2 + v; None => () }
+    match ratio(k) { Some(v) => s3 = s3 + v; None => () }
+    match flag(k) { Some(true) => s4 = s4 + 3; Some(false) => s4 = s4 + 1; None => () }
+    match label(k) { Some(s) => s4 = s4 + s.length(); None => () }
+    match rs(k) { Ok(s) => s4 = s4 + s.length(); Err(E::Bad(v)) => s4 = s4 + v; Err(E::Worse) => () }
+    match ri(k) { Ok(v) => s4 = s4 + v; Err(e) => s4 = s4 + e.length() }
+    match nested(k - 3) { Some(v) => s1 = s1 + v; None => s1 = s1 + 2UL }
+    match depth(k, 3) { Some(v) => s2 = s2 + v; None => s2 = s2 - 1L }
+    match mixed(k) { Ok(v) => s4 = s4 + v; Err(_) => s4 = s4 - 1 }
+    if stamp(k.to_int64()) is Some(v) { s2 = s2 + v * 2L }
+    s1 = s1 + route(k.to_int64().to_uint64()).unwrap_or(7UL)
+    if ratio(k).is_some() { s4 = s4 + 1 }
+    s4 = s4 + local_branch(k)
+  }
+  io_println(world, "ret s1=" + s1.to_string() + " s2=" + s2.to_string() + " s3=" + s3.to_string() + " s4=" + s4.to_string())
+  io_println(world, "loop=" + local_loop(50).to_string())
+
+  // Escaping values keep a heap box: arrays, maps, closures, generics, indirect and dyn calls.
+  let keep : Array[Option[UInt64]] = []
+  let keep_s : Array[Option[String]] = []
+  let keep_r : Array[Result[Int, E]] = []
+  let om : Map[Int, Option[Double]] = Map::new()
+  for k in 0..<40 {
+    keep.push(route((k * 5).to_int64().to_uint64()))
+    keep_s.push(label(k))
+    keep_r.push(checked(k - 2))
+    om.set(k, ratio(k))
+  }
+  let o9 = stamp(11L)
+  let clo = fn() -> Int64 { match o9 { Some(v) => v; None => 0L } }
+  let g1 = wrap_gen(route(9UL))
+  let g2 = wrap_gen(label(4))
+  let mut e1 = 0UL
+  let mut e2 = 0
+  for o in keep { match o { Some(v) => e1 = e1 + v; None => e1 = e1 + 1UL } }
+  for o in keep_s { match o { Some(s) => e2 = e2 + s.length(); None => e2 = e2 + 1 } }
+  for r in keep_r { match r { Ok(v) => e2 = e2 + v; Err(E::Bad(v)) => e2 = e2 - v; Err(E::Worse) => e2 = e2 + 50 } }
+  match om.get(7) { Some(Some(d)) => e2 = e2 + d.to_int(); _ => () }
+  e1 = e1 + clo().to_uint64() + g1.unwrap_or(0UL) + call_ptr(route, 3UL) + call_ptr(route, 99UL)
+  e1 = e1 + call_dyn(Tbl::{ base: 1000UL }, 4UL) + call_dyn(Tbl::{ base: 1000UL }, 400UL)
+  match g2 { Some(s) => e2 = e2 + s.length(); None => () }
+  io_println(world, "esc e1=" + e1.to_string() + " e2=" + e2.to_string())
+
+  // `Map::get` with scalar, RC keys and RC values; mutate the map inside the arm.
+  let mi : Map[Int64, String] = Map::new()
+  let ms : Map[String, UInt64] = Map::new()
+  let ma : Map[UInt64, Array[Int]] = Map::new()
+  for k in 0..<20 {
+    mi.set(k.to_int64(), "v" + k.to_string())
+    ms.set("k" + k.to_string(), (k * k).to_int64().to_uint64())
+    ma.set(k.to_int64().to_uint64(), [k, k + 1])
+  }
+  let mut g = 0
+  let saved : Array[Option[String]] = []
+  for k in 0..<25 {
+    match mi.get(k.to_int64()) {
+      Some(s) => {
+        mi.set(k.to_int64(), "w")
+        mi.remove(k.to_int64() + 1L)
+        g = g + s.length()
+      }
+      None => g = g + 1
+    }
+    match ms.get("k" + k.to_string()) { Some(v) => g = g + v.to_int64().to_int(); None => () }
+    match ma.get(k.to_int64().to_uint64()) {
+      Some(a) => { ma.remove(k.to_int64().to_uint64()); g = g + a[0] + a.length() }
+      None => ()
+    }
+    let o = mi.get(k.to_int64())
+    if o is Some(v) { g = g + v.length() }
+    if k % 3 == 0 { saved.push(o) }
+    let p = m.get((k * 9).to_int64().to_uint64())
+    if p.is_some() { g = g + p.unwrap_or(0UL).to_int64().to_int() }
+    g = g + pair64(k.to_int64().to_uint64()).to_int64().to_int() + pair64_if(k.to_int64().to_uint64()).to_int64().to_int() * 2
+    match keep_local(mi, k.to_int64()) { Some(s) => g = g + s.length() * 3; None => g = g + 2 }
+    match tail_get(m, (k * 3).to_int64().to_uint64()) { Some(v) => g = g + v.to_int64().to_int(); None => g = g + 4 }
+  }
+  for o in saved { match o { Some(s) => g = g + s.length() * 10; None => g = g + 3 } }
+  match keep_miss(m, 7UL) { Some(v) => g = g + v.to_int64().to_int(); None => g = g + 1 }
+  match keep_miss(m, 700UL) { Some(v) => g = g + v.to_int64().to_int(); None => g = g + 1 }
+  io_println(world, "map g=" + g.to_string())
+  io_println(world, "rc=" + rc_mix(60).to_string())
+  0
+}

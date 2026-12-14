@@ -4344,6 +4344,16 @@ fn qbe_sret_result_tys(g : QbeGen, ty : Ty) -> Option[(Ty, Ty)] {
       } else {
         None
       }
+    // A boxed `Option[T]` shares the `(tag, payload)` sret layout as `(TUnit, T)`: `None` = 0, `Some` = 1.
+    TOption(inner) =>
+      if !ty_has_unresolved(ty) &&
+        !qbe_ty_has_param(ty) &&
+        !qbe_is_niche_opt_inner(g, inner) &&
+        !qbe_is_packed_opt_inner(g, inner) {
+        Some((TUnit, inner))
+      } else {
+        None
+      }
     _ => None
   }
 }
@@ -4422,12 +4432,11 @@ fn qbe_alloc_sret_tuple_box(g : QbeGen, elems : Array[Ty]) -> String {
 }
 
 ///|
-fn qbe_box_sret_result(
-  g : QbeGen,
-  sret_buf : String,
-  ok_ty : Ty,
-  err_ty : Ty,
-) -> String {
+fn qbe_box_sret_result(g : QbeGen, sret_buf : String, ret_ty : Ty) -> String {
+  let (ok_ty, err_ty) = qbe_sret_result_tys(g, ret_ty).unwrap_or((TUnit, TUnit))
+  if ret_ty is TOption(inner) {
+    return qbe_box_sret_option(g, sret_buf, inner)
+  }
   let tag = qbe_tmp(g)
   let p1 = qbe_tmp(g)
   let pay = qbe_tmp(g)
@@ -4495,6 +4504,10 @@ fn qbe_emit_store_sret_val(
     None => ()
   }
   match qbe_sret_result_tys(g, ret_ty) {
+    Some((_, err_ty)) if ret_ty is TOption(_) => {
+      qbe_copy_sret_option(g, reg, err_ty, sret_ptr)
+      qbe_rc_dec(g, reg, ret_ty) // a stack local (immortal reg) is copied, never released
+    }
     Some((ok_ty, err_ty)) => {
       let tag = qbe_tmp(g)
       let p1 = qbe_tmp(g)
@@ -4521,7 +4534,7 @@ fn qbe_emit_store_sret_val(
       qbe_emit(g, "storel " + tag + ", " + sret_ptr)
       qbe_emit(g, dp1 + " =l add " + sret_ptr + ", 8")
       qbe_emit(g, "storel " + pay + ", " + dp1)
-      qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+      qbe_rc_dec(g, reg, ret_ty) // a stack local (immortal reg) is copied, never released
       return
     }
     None => ()

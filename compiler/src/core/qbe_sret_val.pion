@@ -307,3 +307,196 @@ fn qbe_finish_sret_val_struct_call(
     qval(r, ret_ty)
   }
 }
+
+///|
+/// `Pion.Map.get`: `$pion_*map_try_get` fills `out_slot`; a hit boxes `Some(v)` on the heap, or with `stk`
+/// (a non-escaping local or call argument, `pir_can_stack_alloc_agg`) into a stack slot: 0 heap allocations.
+fn qbe_emit_map_get(
+  pe : PirEmit,
+  args : Array[LExpr],
+  ty : Ty,
+  stk : Bool,
+  call_temps : Array[(String, Ty)],
+  use_call_temps~ : Bool = false,
+  sret_dst~ : String = "",
+) -> QbeVal {
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let ov = pir_emit_expr_borrowed(pe, args[0], temps)
+  let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
+  let out_slot = qbe_alloc_slot(g)
+  let hw = qbe_tmp(g)
+  if qbe_is_vmap_key_ty(g, kty_u) {
+    let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
+    let vka = pir_emit_vmap_key_args(pe, args[1], kty_u, temps)
+    qbe_emit(g, hw + " =w call $pion_vmap_try_get_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", l " + out_slot + ")")
+  } else {
+    let kl = qbe_as_l(g, pir_emit_expr_borrowed(pe, args[1], temps))
+    qbe_emit(g, hw + " =w call $pion_map_try_get(l " + ov.reg + ", l " + kl + ", l " + out_slot + ")")
+  }
+  let l_hit = qbe_lbl(g, "pir_mget_h")
+  let l_miss = qbe_lbl(g, "pir_mget_m")
+  let l_end = qbe_lbl(g, "pir_mget_e")
+  qbe_emit_term_jnz(g, hw, l_hit, l_miss)
+  qbe_emit_lbl(g, l_hit)
+  let mv = qbe_tmp(g)
+  qbe_emit3(g, mv, " =l loadl ", out_slot)
+  qbe_rc_inc(g, mv, vty_u)
+  let rc_val = pir_needs_rc(g, vty_u)
+  if sret_dst.length() > 0 { // tail `m.get(k)` of a sret `Option` fn: `(1, +1 value)` or `(0, _)`
+    qbe_emit3(g, "storel 1, ", sret_dst, "")
+    qbe_emit4(g, "storel ", mv, ", ", pir_off_ptr(g, sret_dst, 8))
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_miss)
+    qbe_emit3(g, "storel 0, ", sret_dst, "")
+    qbe_emit_term2(g, "jmp ", l_end)
+    qbe_emit_lbl(g, l_end)
+    pir_drop_temps(pe, temps)
+    return qval("0", TUnit)
+  }
+  let res_slot = qbe_alloc_slot(g)
+  let some_obj = if stk {
+    qbe_emit_stack_enum_obj(g, 1, if rc_val { 3 } else { 11 }, [mv], [if rc_val { vty_u } else { TInt64 }]) // raw `l` word
+  } else {
+    qbe_emit_some(g, mv, vty_u)
+  }
+  qbe_emit4(g, "storel ", some_obj, ", ", res_slot)
+  let hit_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_miss)
+  let none_obj = qbe_emit_none(g, vty_u)
+  qbe_emit4(g, "storel ", none_obj, ", ", res_slot)
+  let miss_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  if stk && rc_val {
+    // The stack `Some` owns its +1 value: released at scope exit (`0` on a miss).
+    let rel = qbe_tmp(g)
+    pir_emit_phi(g, rel, "l", hit_pred, mv, miss_pred, "0")
+    if use_call_temps {
+      pir_push_temp(pe, call_temps, rel, vty_u)
+    } else {
+      pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: vty_u, is_slot: false, reg_or_slot: rel })
+    }
+  }
+  pir_drop_temps(pe, temps)
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, " =l loadl ", res_slot)
+  if stk {
+    g.immortal_regs.set(r, true)
+  }
+  qval(r, ty)
+}
+
+///|
+/// After a branchy stack `Result` / `Option` (`LIte` / `LSIf`) merges into `obj`, its RC payload
+/// (moved in by the taken branch) is released by tag at scope exit, or with the call's temporaries.
+fn qbe_stack_sum_release(
+  pe : PirEmit,
+  obj : String,
+  ty : Ty,
+  use_call_temps : Bool,
+  call_temps : Array[(String, Ty)],
+) -> Unit {
+  if obj.length() == 0 || qbe_ty_is_stack_enum(pe.g, ty) {
+    return
+  }
+  match qbe_sret_result_tys(pe.g, ty) {
+    Some((ok_ty, err_ty)) =>
+      match pir_sret_result_rc_payload(pe.g, obj, ok_ty, err_ty) {
+        Some((pr, pt)) =>
+          if use_call_temps {
+            pir_push_temp(pe, call_temps, pr, pt)
+          } else {
+            pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ssum", ty: pt, is_slot: false, reg_or_slot: pr })
+          }
+        None => ()
+      }
+    None => ()
+  }
+}
+
+///|
+/// Releases a branchy stack `Result` / `Option` / `Map::get` payload (`__ssum`), `0` whenever the
+/// active variant carries no RC value: the branch skips the runtime call on the common scalar path.
+fn qbe_rc_dec_nullable(g : QbeGen, reg : String, ty : Ty) -> Unit {
+  if reg == "0" || g.immortal_regs.contains(reg) {
+    return
+  }
+  let l_do = qbe_lbl(g, "sres_do")
+  let l_sk = qbe_lbl(g, "sres_sk")
+  qbe_emit_jnz_l(g, reg, l_do, l_sk)
+  qbe_emit_lbl(g, l_do)
+  qbe_rc_dec(g, reg, ty)
+  qbe_emit_term2(g, "jmp ", l_sk)
+  qbe_emit_lbl(g, l_sk)
+}
+
+///|
+/// The payload word of a `[tag, payload]` `Option` at `obj`, read only when `tag == 1` (`0`
+/// otherwise): a `None` (the 32 B `$pion_none_hdr` or a stack / `%__sret` slot) has no payload word.
+fn qbe_sret_option_payload(g : QbeGen, obj : String) -> String {
+  let tag = qbe_tmp(g)
+  let v = qbe_tmp(g)
+  let r = qbe_tmp(g)
+  let l_ld = qbe_lbl(g, "opt_pl")
+  let l_z = qbe_lbl(g, "opt_pz")
+  let l_j = qbe_lbl(g, "opt_pj")
+  qbe_emit3(g, tag, " =l loadl ", obj)
+  qbe_emit_jnz_l(g, tag, l_ld, l_z)
+  qbe_emit_lbl(g, l_ld)
+  qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, obj, 8))
+  let ld_pred = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_j)
+  qbe_emit_lbl(g, l_z)
+  qbe_emit_term2(g, "jmp ", l_j)
+  qbe_emit_lbl(g, l_j)
+  pir_emit_phi(g, r, "l", ld_pred, v, l_z, "0")
+  r
+}
+
+///|
+/// Copies a boxed `Option` value `reg` into `(tag, payload)` at `dst` (+1 on an RC payload),
+/// touching `reg + 8` only for `Some`.
+fn qbe_copy_sret_option(g : QbeGen, reg : String, inner : Ty, dst : String) -> Unit {
+  let tag = qbe_tmp(g)
+  let l_pay = qbe_lbl(g, "opt_cp")
+  let l_done = qbe_lbl(g, "opt_cd")
+  qbe_emit3(g, tag, " =l loadl ", reg)
+  qbe_emit4(g, "storel ", tag, ", ", dst)
+  qbe_emit_jnz_l(g, tag, l_pay, l_done)
+  qbe_emit_lbl(g, l_pay)
+  let v = qbe_tmp(g)
+  qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, reg, 8))
+  if qbe_is_obj_ty(g, inner) {
+    qbe_emit3(g, "call $pion_rc_inc(l ", v, ")")
+  }
+  qbe_emit4(g, "storel ", v, ", ", pir_off_ptr(g, dst, 8))
+  qbe_emit_term2(g, "jmp ", l_done)
+  qbe_emit_lbl(g, l_done)
+}
+
+///|
+/// Boxes a `(tag, payload)` sret `Option` buffer: the shared `None`, or `Some` of the payload
+/// (read only on the `Some` path; a callee returning `None` leaves `+8` unwritten).
+fn qbe_box_sret_option(g : QbeGen, buf : String, inner : Ty) -> String {
+  let tag = qbe_tmp(g)
+  let slot = qbe_alloc_slot(g)
+  let l_some = qbe_lbl(g, "sret_osome")
+  let l_none = qbe_lbl(g, "sret_onone")
+  let l_end = qbe_lbl(g, "sret_oend")
+  qbe_emit3(g, tag, " =l loadl ", buf)
+  qbe_emit_jnz_l(g, tag, l_some, l_none)
+  qbe_emit_lbl(g, l_some)
+  let pay = qbe_tmp(g)
+  qbe_emit3(g, pay, " =l loadl ", pir_off_ptr(g, buf, 8))
+  qbe_emit4(g, "storel ", qbe_emit_some(g, pay, inner), ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_none)
+  qbe_emit4(g, "storel ", qbe_emit_none(g, inner), ", ", slot)
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, " =l loadl ", slot)
+  r
+}
