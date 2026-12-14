@@ -7,7 +7,7 @@ PIONC="${1:?usage: run_e2e.sh <pionc>}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-exec python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
 from __future__ import annotations
 import hashlib
 import http.server

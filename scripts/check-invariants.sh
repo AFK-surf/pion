@@ -532,6 +532,159 @@ def size_rows_self_test() -> list:
     return errs
 
 
+# 15. A shell script that sets `trap ... EXIT` must not `exec` another program: `exec`
+# replaces the shell, so the trap never runs (its `mktemp -d` leaks on every run) and a
+# heredoc feeding the new program is written by a child nobody reaps. Only the script's own
+# top-level code counts: heredoc bodies (wrapper scripts it writes), quoted strings
+# (`sh -c '...; exec x'`), comments, `( exec x )` subshells and fd-only `exec 3<> f` are not
+# the script replacing itself.
+TRAP_EXEC_DIRS = ("scripts/", "tests/")
+_SH_CMD_POS = r"(?:^|[;&|{]|\b(?:then|do|else)\b)\s*"
+TRAP_EXIT_RE = re.compile(_SH_CMD_POS + r"trap\s+\S.*?\s(?:EXIT|0)(?=\s|;|$)")
+SH_EXEC_RE = re.compile(_SH_CMD_POS + r"exec\s+(\S+)")
+
+
+def _sh_top_level_lines(text: str) -> list:
+    """Each line's top-level shell code: quoted text, command substitutions and comments
+    become `_`, heredoc bodies become empty lines."""
+    out = []
+    stack = []  # "'", '"', "`", or "(" (command substitution; with its paren depth)
+    depth = []
+    heredocs = []  # (delimiter, strip_tabs) pending for the lines after this one
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        buf = []
+        j = 0
+        n = len(line)
+        while j < n:
+            c = line[j]
+            top = stack[-1] if stack else ""
+            if top == "'":
+                if c == "'":
+                    stack.pop()
+                buf.append("_")
+                j += 1
+                continue
+            if c == "\\" and top != "'":
+                buf.append("__"[: min(2, n - j)])
+                j += 2
+                continue
+            if top == '"':
+                if c == '"':
+                    stack.pop()
+                elif line.startswith("$(", j):
+                    stack.append("(")
+                    depth.append(0)
+                    buf.append("__")
+                    j += 2
+                    continue
+                elif c == "`":
+                    stack.append("`")
+                buf.append("_")
+                j += 1
+                continue
+            if top == "`" and c == "`":
+                stack.pop()
+                buf.append("_")
+                j += 1
+                continue
+            # normal code (top level, `$(...)` or backticks)
+            if c == "#" and (j == 0 or line[j - 1] in " \t;&|("):
+                break
+            if c in "'\"`":
+                stack.append(c)
+                buf.append("_")
+                j += 1
+                continue
+            if line.startswith("$(", j):
+                stack.append("(")
+                depth.append(0)
+                buf.append("__")
+                j += 2
+                continue
+            if top == "(":
+                if c == "(":
+                    depth[-1] += 1
+                elif c == ")":
+                    if depth[-1] == 0:
+                        stack.pop()
+                        depth.pop()
+                    else:
+                        depth[-1] -= 1
+            if line.startswith("<<", j) and not line.startswith("<<<", j):
+                m = re.match(r"<<(-?)\s*(['\"]?)\\?([A-Za-z_][A-Za-z0-9_]*)\2", line[j:])
+                if m:
+                    heredocs.append((m.group(3), m.group(1) == "-"))
+                    buf.append("_" * len(m.group(0)))
+                    j += len(m.group(0))
+                    continue
+            buf.append(c if not stack else "_")
+            j += 1
+        out.append("".join(buf))
+        i += 1
+        for delim, strip_tabs in heredocs:
+            while i < len(lines):
+                body = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                out.append("")
+                i += 1
+                if body == delim:
+                    break
+        heredocs = []
+    return out
+
+
+def check_trap_exec(files: dict) -> list:
+    """`files`: repository path -> text of a `.sh` file. Top-level `trap ... EXIT` plus a
+    top-level `exec <program>` in the same file is an error."""
+    errs = []
+    for path, text in sorted(files.items()):
+        code = _sh_top_level_lines(text)
+        trap_at = next((k for k, l in enumerate(code, 1) if TRAP_EXIT_RE.search(l)), 0)
+        if not trap_at:
+            continue
+        for k, l in enumerate(code, 1):
+            for m in SH_EXEC_RE.finditer(l):
+                if not re.match(r"\d*[<>]", m.group(1)):  # `exec 3<> f`, `exec >log`: no new program
+                    errs.append(
+                        f"[trap-exec] {path}:{k}: `exec` replaces the shell, so the `trap ... EXIT` at line "
+                        f"{trap_at} never runs (temp dir leaked, heredoc writer left unreaped); drop the `exec`"
+                    )
+    return errs
+
+
+def trap_exec_self_test() -> list:
+    good = {
+        "tests/e2e/wrap/run_e2e.sh": (
+            "TMP_DIR=$(mktemp -d)\ntrap 'rm -rf \"$TMP_DIR\"' EXIT\n"
+            "cat > \"$TMP_DIR/cc\" <<EOF\n#!/bin/sh\nexec python3 - \"$CC\" \"\\$@\" <<'PYW'\nimport os\nPYW\nEOF\n"
+            "cat > \"$TMP_DIR/ld\" <<'EOF'\nexec \"$REAL_LD\" \"$@\"\nEOF\n"
+            "\tcat <<-EOF\n\texec x\n\tEOF\n"
+            "exec 3<> \"$TMP_DIR/fifo\"\nexec >\"$TMP_DIR/log\" 2>&1\n"
+            "( exec \"$BIN\" > out ) 2> /dev/null\n"
+            "sh -c 'echo $$; exec sleep 1'\nline=$(\"$M\" exec 0 1 -- x)\n\"$M\" exec 0 1\n"
+            "X=\"$(cd a; exec b)\"\n# exec python3 - <<'PYEOF'\npython3 - \"$TMP_DIR\" <<'PYEOF'\nexec(code)\nPYEOF\n"
+        ),
+        "scripts/no-trap.sh": "set -eu\nexec python3 - \"$@\" <<'PYEOF'\nprint(1)\nPYEOF\n",
+        "scripts/trap-in-string.sh": "echo \"trap 'x' EXIT\"\nexec python3 -c 'pass'\n",
+    }
+    bad = {
+        "exec python3 heredoc": ("tests/e2e/x/run_e2e.sh", "TMP_DIR=$(mktemp -d)\ntrap 'rm -rf \"$TMP_DIR\"' EXIT\n\nexec python3 - \"$TMP_DIR\" <<'PYEOF'\nprint(1)\nPYEOF\n"),
+        "exec python3 -c multi-line": ("scripts/x.sh", "trap cleanup EXIT INT TERM\nexec python3 -c '\nimport os\n' \"$@\"\n"),
+        "then exec": ("scripts/x.sh", "trap 'rm -f \"$f\"' 0\nif [ -n \"$X\" ]; then exec \"$X\" \"$@\"; fi\n"),
+        "exec after heredoc": ("scripts/x.sh", "trap 'x' EXIT\ncat > f <<'EOF'\nexec y\nEOF\nexec \"$CC\" \"$@\"\n"),
+        "|| exec": ("tests/x.sh", "  trap \"rm -rf $d\" EXIT\ntest -x a || exec b\n"),
+    }
+    errs = []
+    if check_trap_exec(good):
+        errs.append(f"trap exec self-test: false positive: {check_trap_exec(good)}")
+    for label, (path, text) in bad.items():
+        if not any("[trap-exec]" in e for e in check_trap_exec({path: text})):
+            errs.append(f"trap exec self-test: not caught: {label}")
+    return errs
+
+
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
     errors: list[str] = []
 
@@ -789,6 +942,21 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
     elif os.path.isfile(os.path.join(repo_root, "scripts", "check-example-size.sh")):
         errors.append(f"[size-rows] {SIZE_TSV} is missing")
 
+    # 15. No `exec` in a shell script whose `trap ... EXIT` it would skip.
+    sh_files = {}
+    for top in TRAP_EXEC_DIRS:
+        for dp, dns, fns in os.walk(os.path.join(repo_root, top)):
+            dns[:] = [d for d in dns if d not in ("node_modules", ".git")]
+            for fn in fns:
+                if fn.endswith(".sh"):
+                    full = os.path.join(dp, fn)
+                    try:
+                        with open(full, encoding="utf-8") as f:
+                            sh_files[os.path.relpath(full, repo_root).replace(os.sep, "/")] = f.read()
+                    except (OSError, UnicodeDecodeError):
+                        pass
+    errors.extend(check_trap_exec(sh_files))
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -965,12 +1133,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations)")
     return 0
 
 
