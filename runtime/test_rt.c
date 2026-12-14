@@ -62,6 +62,7 @@ static const char *pion_test_tmpdir(void) {
 #include <sys/stat.h>
 #endif
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -11543,6 +11544,131 @@ static void test_slab_subpage_reclaim(void) {
            SUBPAGE_MT_WORKERS, SUBPAGE_MT_ROUNDS, (size_t)atomic_load(&g_subpage_mt_advised), st6[0], st7[0]);
 }
 
+#if defined(__linux__)
+/* VmFlags of the mapping holding `addr` carry `hg` (MADV_HUGEPAGE): 1 = yes,
+ * 0 = no, -1 = /proc/self/smaps unreadable (some containers). */
+static int thp_vma_advised(uintptr_t addr, uintptr_t *lo_out) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return -1;
+    char line[512];
+    int in = 0, hg = -1;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
+            in = addr >= lo && addr < hi;
+            if (in) *lo_out = lo;
+        } else if (in && strncmp(line, "VmFlags:", 8) == 0) {
+            hg = strstr(line, " hg") != NULL;
+            break;
+        }
+    }
+    fclose(f);
+    return hg;
+}
+
+/* The kernel accepts MADV_HUGEPAGE (EINVAL without CONFIG_TRANSPARENT_HUGEPAGE). */
+static int thp_kernel_supported(void) {
+    size_t n = (size_t)2u << 20;
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    int ok = madvise(p, n, MADV_HUGEPAGE) == 0;
+    munmap(p, n);
+    return ok;
+}
+#endif
+
+/* test_rt links runtime/pion_cli.c, whose constructor opts the process into
+ * transparent huge pages as it does `pionc` (PION_NO_THP=1 opts out): slab
+ * reservations land on 2 MiB boundaries advised MADV_HUGEPAGE (no `hg` with
+ * PION_NO_THP=1), and either way the 8 KiB granule reclaim of pion_rt_trim()
+ * hands pages back and unmaps every page at the end. The `hg` and alignment
+ * checks need a THP kernel and a readable /proc/self/smaps; the reclaim runs
+ * regardless. Run in a fresh process: `--slab-thp`. */
+static void test_slab_thp(void) {
+#if defined(__linux__)
+    const char *off = getenv("PION_NO_THP");
+    /* The constructor maps the region only where pion_rt_enable_thp() allows. */
+    struct rlimit rl;
+    char oc = 0;
+    int fd = open("/proc/sys/vm/overcommit_memory", O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, &oc, 1) != 1) oc = 0;
+        close(fd);
+    }
+    int want = !(off && strcmp(off, "1") == 0) && getrlimit(RLIMIT_AS, &rl) == 0 &&
+               rl.rlim_cur == RLIM_INFINITY && (oc == '0' || oc == '1');
+    int64_t st[7] = {0};
+    pion_rt_allocator_stats(st, 7);
+    if (st[1] != 65536) {
+        printf("[SKIP] slab_thp (no VM slab pages)\n");
+        return;
+    }
+    void *o = pion_alloc_uninit(40, PION_TAG_STRUCT, NULL);
+    uintptr_t lo = 0;
+    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)o, &lo) : -1;
+    if (hg >= 0) {
+        assert(hg == want);
+        if (want) assert((lo & (((uintptr_t)2u << 20) - 1u)) == 0);
+    }
+    pion_rc_dec(o);
+    test_slab_subpage_reclaim();
+    printf("[PASS] slab_thp (%s; %s)\n", want ? "constructor on" : "THP off (PION_NO_THP=1, RLIMIT_AS or overcommit)",
+           hg < 0 ? "hg not observable here" : want ? "reservation 2 MiB-aligned, VmFlags hg" : "no hg");
+#else
+    printf("[SKIP] slab_thp (Linux only)\n");
+#endif
+}
+
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+static long thp_statm_bytes(void) {
+    long pages = -1;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f && fscanf(f, "%ld", &pages) != 1) pages = -1;
+    if (f) fclose(f);
+    return pages < 0 ? -1 : pages * sysconf(_SC_PAGESIZE);
+}
+#endif
+
+/* Under a finite address-space limit, pion_rt_enable_thp() maps no THP region
+ * even when the limit leaves room for one (here: what is mapped + 32 MiB,
+ * enough for the smallest 8 MiB region), and slab pages come from the default
+ * reservation. Needs PION_NO_THP=1, so that the constructor has not mapped the
+ * region already. Run in a fresh process: `--slab-thp-rlimit`. */
+static void test_slab_thp_rlimit(void) {
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    const char *off = getenv("PION_NO_THP");
+    int64_t st[7] = {0};
+    pion_rt_allocator_stats(st, 7);
+    long vm0 = thp_statm_bytes();
+    if (!off || strcmp(off, "1") != 0 || st[1] != 65536 || vm0 < 0) {
+        printf("[SKIP] slab_thp_rlimit (needs PION_NO_THP=1, VM slab pages and /proc/self/statm)\n");
+        return;
+    }
+    struct rlimit rl;
+    assert(getrlimit(RLIMIT_AS, &rl) == 0);
+    rl.rlim_cur = (rlim_t)vm0 + ((rlim_t)32u << 20);
+    assert(setrlimit(RLIMIT_AS, &rl) == 0);
+    pion_rt_enable_thp();
+    long vm1 = thp_statm_bytes();
+    assert(vm1 >= 0 && vm1 - vm0 < (8L << 20)); /* no THP region was mapped */
+    void *objs[64];
+    for (int i = 0; i < 64; i++) {
+        objs[i] = pion_alloc_uninit(40, PION_TAG_STRUCT, NULL);
+        memset(objs[i], i, 40);
+    }
+    uintptr_t lo = 0;
+    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)objs[0], &lo) : -1;
+    if (hg >= 0) assert(hg == 0);
+    for (int i = 0; i < 64; i++) pion_rc_dec(objs[i]);
+    pion_rt_allocator_stats(st, 7);
+    assert(st[0] >= 1);
+    printf("[PASS] slab_thp_rlimit (RLIMIT_AS = mapped + 32 MiB: no THP region, VmSize +%ld KiB, default reservation, %" PRId64 " page(s)%s)\n",
+           (vm1 - vm0) >> 10, st[0], hg < 0 ? "" : ", no hg");
+#else
+    printf("[SKIP] slab_thp_rlimit (Linux, no sanitizer)\n");
+#endif
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -11594,6 +11720,12 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
             test_slab_subpage_reclaim();
+            return 0;
+        } else if (strcmp(argv[i], "--slab-thp") == 0) {
+            test_slab_thp();
+            return 0;
+        } else if (strcmp(argv[i], "--slab-thp-rlimit") == 0) {
+            test_slab_thp_rlimit();
             return 0;
         } else if (strcmp(argv[i], "--slab-short-lived") == 0) {
             test_mt_slab_short_lived_bounded(10000);

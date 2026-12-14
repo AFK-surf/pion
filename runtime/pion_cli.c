@@ -1721,6 +1721,16 @@ extern char **environ;
 #include <sys/event.h>
 #endif
 
+#ifdef __linux__
+/* `pionc` is short-lived and allocation-heavy: huge pages cut its page faults
+ * (SPEC.md §4). Runs before main, while the process has one thread.
+ * PION_NO_THP=1 uses the default slab mmap reservation without MADV_HUGEPAGE. */
+__attribute__((constructor)) static void pion_cli_thp_init(void) {
+    const char *off = getenv("PION_NO_THP");
+    if (!off || strcmp(off, "1") != 0) pion_rt_enable_thp();
+}
+#endif
+
 static char *pion_cli_strdup(const char *s) {
     size_t n = strlen(s);
     char *p = (char *)malloc(n + 1);
