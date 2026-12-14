@@ -98,6 +98,13 @@ fi
 "$OUT_DIR/test_rt_o2" --tp-cache
 "$OUT_DIR/test_rt_o2" --slab-subpage
 if [ "$(uname -s)" = "Linux" ]; then
+    # test_rt links pion_cli.c, whose constructor opts into THP like pionc:
+    # cover the user-program default (no THP) and the advised mappings.
+    PION_NO_THP=0 "$OUT_DIR/test_rt_o2" --slab-thp
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp-rlimit
+fi
+if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
             "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -223,6 +230,8 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$OUT_DIR/test_rt_tsan" --tp-cache
 "$OUT_DIR/test_rt_tsan" --scope-reap
 "$OUT_DIR/test_rt_tsan" --slab-subpage
+PION_NO_THP=0 "$OUT_DIR/test_rt_tsan" --slab-thp
+PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-thp
 if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
@@ -250,6 +259,7 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$OUT_DIR/test_rt_asan" --tl-mt-first-exit
 "$OUT_DIR/test_rt_asan" --tl-seq-handoff
 "$OUT_DIR/test_rt_asan" --tp-cache
+PION_NO_THP=0 "$OUT_DIR/test_rt_asan" --slab-thp
 if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)

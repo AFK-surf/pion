@@ -151,6 +151,11 @@ void     pion_rt_trim(void);
 /* Flush the calling thread's TLS slab/medium caches if a newer trim epoch has
  * been published since this thread last flushed; lock-free no-op otherwise. */
 void     pion_rt_trim_thread(void);
+#ifdef __linux__
+/* Opt this process into transparent huge pages for slab pages (SPEC.md §4).
+ * Call before the first slab allocation; only `pionc` calls it. */
+void     pion_rt_enable_thp(void);
+#endif
 /* Snapshot allocator diagnostics into out[0..count-1] (zero-initialized). */
 void     pion_rt_allocator_stats(int64_t *out, int32_t count);
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);

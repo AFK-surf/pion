@@ -326,6 +326,15 @@ PION_MINSIZE double pion_math_pow(double x, double y) {
 #define PION_RT_FREE    free
 #endif
 
+#ifdef __linux__
+#if defined(MADV_HUGEPAGE) && defined(PION_SLAB_VM) && PION_USE_SLAB
+#include <sys/resource.h>
+#define PION_THP 1 /* pion_rt_enable_thp() is defined next to pion_slab_grow() */
+#else
+void pion_rt_enable_thp(void) {}
+#endif
+#endif
+
 /* Cold paths free through one local call site: ELF and COFF objects keep a
  * relocation (24 / 10 bytes) per external call site, none for a call to a
  * local function in the same section. Mach-O relocates every call either way
@@ -826,6 +835,70 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
 }
 #define pion_large_vm_free(p) ((void)pion_large_vm_op((p), 0))
 #define pion_large_vm_drain() ((void)pion_large_vm_op(PION_LVM_OP_DRAIN, 0))
+#endif
+
+#ifdef PION_THP
+/* Transparent huge pages for slab pages, opt-in per process: only `pionc`
+ * calls this, from a constructor in runtime/pion_cli.c, before any slab page
+ * exists. A short-lived compiler gains from fewer page faults, while a
+ * long-lived service keeps the default reservation without MADV_HUGEPAGE so
+ * pion_rt_trim() returns exact 8 KiB granules. One slab region of up to 1 GiB
+ * of address space (MAP_NORESERVE; halved down to 8 MiB until the kernel
+ * accepts it) is mapped on 2 MiB boundaries, advised MADV_HUGEPAGE and handed
+ * over under slab_pages_lock(); pion_slab_grow() carves pages from it
+ * unchanged and maps its default reservations once it is used up. Nothing is
+ * mapped under a finite RLIMIT_AS or unless vm.overcommit_memory reads 0 or 1
+ * (mode 2 charges the whole region, again at each fork), and the region is
+ * unmapped again when it cannot be trimmed or advised (a kernel without THP)
+ * or a reservation is already being carved.
+ * Programs that never call this pay nothing: pion_slab_grow() is untouched. */
+PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
+    const size_t huge = (size_t)2u << 20;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) != 0 || rl.rlim_cur != RLIM_INFINITY) return;
+    static const char overcommit[] = "/proc/sys/vm/overcommit_memory";
+    char oc = 0;
+    int fd = open(overcommit, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (read(fd, &oc, 1) != 1) oc = 0;
+    (void)close(fd);
+    if (oc != '0' && oc != '1') return; /* strict or unknown: never assume room */
+    for (size_t n = (size_t)1u << 30; n >= 4u * huge; n >>= 1) {
+        char *base = mmap(NULL, n + huge, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (base == MAP_FAILED) continue;
+        size_t prefix = (-(uintptr_t)base) & (huge - 1u);
+        char *p = base + prefix;
+        if (prefix && munmap(base, prefix) != 0) {
+            (void)munmap(base, n + huge);
+            return;
+        }
+        if (munmap(p + n, huge - prefix) != 0) {
+            (void)munmap(p, n + (huge - prefix));
+            return;
+        }
+        if (madvise(p, n, MADV_HUGEPAGE) != 0) {
+            (void)munmap(p, n);
+            return;
+        }
+        slab_pages_lock();
+        int fresh = g_slab_vm.map_cur == g_slab_vm.map_end;
+        if (fresh) {
+            g_slab_vm.map_cur = p;
+            g_slab_vm.map_end = p + n;
+        }
+        slab_pages_unlock();
+        if (!fresh) {
+            (void)munmap(p, n);
+            return;
+        }
+#ifdef PION_PROF
+        pion_prof_init(); /* idempotent: the accounting must not depend on constructor order */
+        pion_prof_on_reserved_add(n);
+#endif
+        return;
+    }
+}
 #endif
 
 static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
