@@ -77,6 +77,14 @@ const cleanup = () => cleaning || (cleaning = (async () => {
   try { await Promise.race([exited, new Promise((ok) => { t = setTimeout(ok, 3000); })]); } finally { clearTimeout(t); }
   try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
 })());
+// Ends the current browser (the page server keeps running for the next one).
+const closeBrowser = async () => {
+  try { if (ws) ws.close(); } catch {}
+  try { if (proc) proc.kill('SIGKILL'); } catch {}
+  let t = null;
+  try { await Promise.race([exited, new Promise((ok) => { t = setTimeout(ok, 3000); })]); } finally { clearTimeout(t); }
+  ws = null; proc = null;
+};
 const die = async (msg) => { console.error(`FAIL: ${msg}`); await cleanup(); process.exit(1); };
 const watchdog = setTimeout(() => die('layout check timed out'), 120000);
 
@@ -88,12 +96,13 @@ const cdp = (sessionId, method, params = {}) => new Promise((ok, fail) => {
   ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
 });
 
-const connect = async () => {
+// webgl: software WebGL 2 (SwiftShader) for the hero scene; every other check runs without a GPU, which keeps it fast.
+const connect = async ({ webgl = false } = {}) => {
   const isHeadlessShell = path.basename(chrome).includes('headless-shell');
   const args = [
     ...(isHeadlessShell ? [] : ['--headless=new']),
     '--no-sandbox',
-    '--disable-gpu',
+    ...(webgl ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--disable-gpu']),
     '--hide-scrollbars',
     '--no-first-run',
     '--no-default-browser-check',
@@ -102,7 +111,7 @@ const connect = async () => {
     '--disable-backgrounding-occluded-windows',
     '--remote-debugging-port=0',
     '--use-mock-keychain',
-    `--user-data-dir=${profile}`,
+    `--user-data-dir=${path.join(profile, webgl ? 'webgl' : 'plain')}`,
     'about:blank',
   ];
   proc = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -624,6 +633,67 @@ try {
     }
   }
 
+  // 3c. Hero CTAs take real pointer hits and clicks once landed (desktop + phone, EN + ZH): no invisible layer
+  // (the hidden State B column above all) may sit on top of "Get started", "GitHub" or "Explore".
+  const landHero = async (pg) => {
+    await pg.navigate(base);
+    await pg.evaluate(`(async () => {
+      await document.fonts.ready;
+      if (window.__pionSite) await window.__pionSite.ready();
+      window.__pionSite.settleWarp();
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      // The landing drop-in of the hero copy, buttons and nav (finite animations only; the scene loops forever).
+      const landing = document.getAnimations().filter((a) => {
+        const t = a.effect && a.effect.getComputedTiming();
+        return t && Number.isFinite(t.endTime);
+      });
+      await Promise.race([Promise.all(landing.map((a) => a.finished.catch(() => {}))), new Promise((ok) => setTimeout(ok, 3000))]);
+      await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      return true;
+    })()`);
+  };
+  for (const [w, h] of [[1440, 900], [390, 844]]) {
+    await pg.viewport(w, h, w < 900);
+    await landHero(pg);
+    for (const lang of ['en', 'zh']) {
+      const hit = await pg.evaluate(`(() => {
+        document.querySelector('[data-lang-btn="${lang}"]').click();
+        const out = [];
+        for (const sel of ['#hero-light-layer .btn-primary', '#hero-light-layer .btn-ghost', '#btn-explore']) {
+          const el = document.querySelector(sel);
+          if (!el) { out.push('missing ' + sel); continue; }
+          const r = el.getBoundingClientRect();
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          const top = document.elementFromPoint(x, y);
+          if (!top || !(top === el || el.contains(top))) {
+            out.push(sel + ' is covered by ' + (top ? top.tagName.toLowerCase() + (top.id ? '#' + top.id : '') + (top.className && typeof top.className === 'string' ? '.' + top.className.trim().split(/\s+/).join('.') : '') : 'nothing'));
+          }
+        }
+        return out;
+      })()`);
+      for (const f of hit) fails.push(`${w}px ${lang} hero hit-test: ${f}`);
+    }
+    const btn = await pg.evaluate(`(() => {
+      const r = document.querySelector('#hero-light-layer .btn-primary').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: btn.x, y: btn.y, button: 'none', buttons: 0 });
+    await pg.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: btn.x, y: btn.y, button: 'left', buttons: 1, clickCount: 1 });
+    await pg.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: btn.x, y: btn.y, button: 'left', buttons: 0, clickCount: 1 });
+    const scrolled = await pg.evaluate(`(async () => {
+      const target = document.getElementById('handoff');
+      const deadline = performance.now() + 6000;
+      const inView = () => { const r = target.getBoundingClientRect(); return r.top < window.innerHeight * 0.5 && r.bottom > 0; };
+      while (!(window.scrollY > window.innerHeight && inView()) && performance.now() < deadline) {
+        await new Promise((ok) => setTimeout(ok, 50));
+      }
+      const res = { y: Math.round(window.scrollY), top: Math.round(target.getBoundingClientRect().top), ok: window.scrollY > window.innerHeight && inView() };
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      return res;
+    })()`);
+    if (!scrolled.ok) fails.push(`${w}px hero "Get started" real click did not scroll to #handoff (scrollY=${scrolled.y}, #handoff top=${scrolled.top})`);
+  }
+
   // 4. URL ?lang=zh direct load opens in Chinese.
   await pg.navigate(`${base}?lang=zh`);
   const zhUrlOk = await pg.evaluate(`document.documentElement.dataset.lang === 'zh' && document.getElementById('ar-feed-pill').textContent === '源码树 0.00 MB' && document.getElementById('wt-sub').textContent.startsWith('比 Cargo 快')`);
@@ -674,6 +744,91 @@ try {
 
   for (const e of pg.pageErrors) fails.push(`console/runtime error: ${e}`);
   for (const r of pg.badResponses) fails.push(`failed request: ${r}`);
+
+  // 7. Grounded in the daylight valley the sculpture is part of the landscape: sweeping the pointer must neither
+  // move nor turn it. Frames are stepped deterministically, so the only pixels allowed to change are the valley
+  // mist and the singularity ripple. In deep space the same sweep must still turn the ring.
+  {
+    await closeBrowser();
+    await connect({ webgl: true });
+    const pg = await openPage('hero');
+    // The smallest desktop layout (wider than 820 px) keeps software rendering cheap.
+    const [VW, VH] = [960, 600];
+    await pg.viewport(VW, VH, false);
+    await landHero(pg);
+    const stepAndPose = (frames) => pg.evaluate(`(() => {
+      const api = window.__pionSite;
+      for (let i = 0; i < ${frames}; i++) api.stepHero(0.075);
+      const st = api.getStats().hero;
+      const c = document.getElementById('hero-canvas');
+      const cr = c ? c.getBoundingClientRect() : null;
+      return { ring: st && st.ring, canvas: cr && { x: cr.left, y: cr.top, w: cr.width, h: cr.height } };
+    })()`);
+    const sweep = async () => {
+      for (let i = 0; i <= 16; i++) {
+        const t = i / 16;
+        const x = Math.round(VW * (0.03 + 0.94 * (i % 2 ? 1 - t : t)));
+        const y = Math.round(VH * (0.07 + 0.86 * t));
+        await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+      }
+    };
+    const shot = async (clip) => (await pg.call('Page.captureScreenshot', { format: 'png', clip: { ...clip, scale: 1 } })).data;
+    await pg.evaluate(`(window.__pionSite.setVoid(0, true), true)`);
+    const a = await stepAndPose(6);
+    if (!a.ring || !a.canvas) {
+      fails.push('hero ground lock: no hero canvas or ring pose in __pionSite.getStats().hero: ' + JSON.stringify(await pg.evaluate(`JSON.stringify(window.__pionSite.getStats().hero)`)));
+    } else {
+      const { canvas: cv, ring } = a;
+      const minDim = Math.min(cv.w, cv.h);
+      const cx = cv.x + (ring.anchorX + 1) * 0.5 * cv.w;
+      const cy = cv.y + cv.h * 0.5 - ring.anchorY * 0.5 * minDim;
+      const half = 0.36 * minDim;
+      const x0 = Math.max(0, Math.round(cx - half)), y0 = Math.max(0, Math.round(cy - half));
+      const clip = { x: x0, y: y0, width: Math.min(VW - x0, Math.round(2 * half)), height: Math.min(VH - y0, Math.round(2 * half)) };
+      const imgA = await shot(clip);
+      await sweep();
+      const b = await stepAndPose(20);
+      const imgB = await shot(clip);
+      if (process.env.SITE_LAYOUT_SHOTS) {
+        fs.writeFileSync(path.join(process.env.SITE_LAYOUT_SHOTS, 'ground-a.png'), Buffer.from(imgA, 'base64'));
+        fs.writeFileSync(path.join(process.env.SITE_LAYOUT_SHOTS, 'ground-b.png'), Buffer.from(imgB, 'base64'));
+      }
+      const keys = ['anchorX', 'anchorY', 'yaw', 'pitch', 'spin'];
+      const drift = keys.filter((k) => Math.abs(b.ring[k] - a.ring[k]) > 1e-9);
+      if (drift.length) fails.push(`hero ground lock: grounded ring pose changed under the pointer: ${drift.map((k) => `${k} ${a.ring[k].toFixed(5)} -> ${b.ring[k].toFixed(5)}`).join(', ')}`);
+      const diff = await pg.evaluate(`(async () => {
+        const load = async (b64) => {
+          const bmp = await createImageBitmap(await (await fetch('data:image/png;base64,' + b64)).blob());
+          const c = new OffscreenCanvas(bmp.width, bmp.height);
+          const g = c.getContext('2d');
+          g.drawImage(bmp, 0, 0);
+          return g.getImageData(0, 0, bmp.width, bmp.height).data;
+        };
+        const [p, q] = await Promise.all([load(${JSON.stringify(imgA)}), load(${JSON.stringify(imgB)})]);
+        let strong = 0, sum = 0;
+        const n = p.length / 4;
+        for (let i = 0; i < p.length; i += 4) {
+          const d = Math.max(Math.abs(p[i] - q[i]), Math.abs(p[i + 1] - q[i + 1]), Math.abs(p[i + 2] - q[i + 2]));
+          sum += d;
+          if (d > 48) strong++;
+        }
+        return { strongPct: 100 * strong / n, mean: sum / n };
+      })()`);
+      // A ring that slides or turns repaints its whole silhouette edge (several % of the box at > 48 levels).
+      if (diff.strongPct > 0.4 || diff.mean > 6) fails.push(`hero ground lock: ring area changed under the pointer (${diff.strongPct.toFixed(2)}% of pixels by > 48 levels, mean ${diff.mean.toFixed(2)})`);
+      if (TIMES) console.error(`hero ground lock: ${diff.strongPct.toFixed(3)}% strong, mean ${diff.mean.toFixed(2)}`);
+    }
+    await pg.evaluate(`(window.__pionSite.setVoid(1, true), true)`);
+    const v0 = await stepAndPose(4);
+    await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: VW - 40, y: 40, button: 'none', buttons: 0 });
+    const v1 = await stepAndPose(12);
+    const turned = v0.ring && v1.ring ? Math.abs(v1.ring.pitch - v0.ring.pitch) + Math.abs(v1.ring.yaw - v0.ring.yaw) : 0;
+    if (!v1.ring || !(v1.ring.floatSpace > 0.999) || turned < 0.03) {
+      fails.push(`hero deep space: the floating ring no longer follows the pointer (yaw + pitch moved ${turned.toFixed(4)} rad)`);
+    }
+    for (const e of pg.pageErrors) fails.push(`hero page console/runtime error: ${e}`);
+    for (const r of pg.badResponses) fails.push(`hero page failed request: ${r}`);
+  }
 } catch (err) {
   fails.push(err.message || String(err));
 } finally {
@@ -685,4 +840,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, 6 static rows), reduced-motion idle, ?lang=zh, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);
+console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, 6 static rows), reduced-motion idle, ?lang=zh, hero CTA hits and real click, grounded ring lock, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);
