@@ -2,7 +2,8 @@
 # Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a, libpionrt_simd.a).
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
-# and the < 65,536 B (64 KB) runtime size gate across macOS ARM64, Linux
+# and the runtime size gate (code + read-only data of pion_rt.o: <= 48 KiB on
+# Linux / macOS, <= 52 KiB on Windows) across macOS ARM64, Linux
 # x86_64/aarch64/riscv64, and Windows MSYS2/MinGW x86_64 / ARM64.
 #
 # Usage:
@@ -15,7 +16,7 @@
 #   --cli-lib <path>   Output path for libpionrt_cli.a (implies --cli; default: <out-dir>/libpionrt_cli.a)
 #   --simd             Also build pion_simd.o and libpionrt_simd.a (auto-enabled with --out-dir/default out/)
 #   --simd-lib <path>  Output path for libpionrt_simd.a (implies --simd; default: <out-dir>/libpionrt_simd.a)
-#   --no-size-gate     Skip the < 65,536 B libpionrt.a size gate
+#   --no-size-gate     Skip the pion_rt.o text+rodata size gate
 #   --print-flags      Print resolved host C compiler flags for pion_rt.c and exit
 #   -h, --help         Show this help
 #
@@ -180,12 +181,15 @@ UNAME_M="$(uname -m)"
 
 STRIP_MODE="elf"
 RT_PROBE_FLAGS=""
-RT_BUDGET=65536
+RT_BUDGET=49152
 AR_FORMAT=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
-    RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
+    # -Os like Linux ARM64 / Windows ARM64: Apple Clang -O2 over-expands ~15
+    # runtime functions (pion_map_set, pion_rc_mask, pion_str_split, ...) by
+    # ~0.4 KB without hot-path gains; default stack protection stays on.
+    RT_FLAGS="-std=c11 -Os -fno-asynchronous-unwind-tables"
     _mac_host="$(sw_vers -productVersion 2>/dev/null || true)"
     _mac_ver="$(_PION_HOST_VER="$_mac_host" _PION_ARCH="$UNAME_M" awk '
       BEGIN {
@@ -268,19 +272,17 @@ case "$UNAME_S:$UNAME_M" in
     RT_FLAGS="-std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     STRIP_MODE="coff"
+    RT_BUDGET=53248
     # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`
     # cannot tell, the toolchain in use decides (scripts/win-arch.sh).
     . "$ROOT_DIR/scripts/win-arch.sh"
     case "$(pion_win_arch "$CC")" in
       aarch64)
         UNAME_M="aarch64"
-        # -Os like Linux ARM64; the COFF ARM64 object keeps one relocation
-        # per inter-function call and per adrp/add pair (LLVM never folds
-        # them on COFF), so it carries ~12 KB of relocations: its own budget.
+        # -Os like Linux ARM64.
         RT_FLAGS="-std=c11 -Os -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
         RT_PROBE_FLAGS="-fno-jump-tables -falign-functions=1 -fno-addrsig"
         STRIP_MODE="none"
-        RT_BUDGET=73728
         ;;
     esac
     # llvm-ar writes COFF members into a COFF-format archive with a second
@@ -546,10 +548,34 @@ rm -f "$RT_LIB_TMP"
 pion_ar "$RT_LIB_TMP" "$RT_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
+# The archive size is printed, not gated: its section headers, symbol table and
+# relocations are never linked into a program. The gate is what a program can
+# pay for: the code + read-only data ("text+rodata") of pion_rt.o, ELF / COFF
+# the `size -B` text column, Mach-O the sum of its `__TEXT` sections.
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
-if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge "$RT_BUDGET" ]; then
-  echo "FAIL: libpionrt.a (${LIB_SIZE} bytes) exceeds the $((RT_BUDGET / 1024)) KB budget (${RT_BUDGET} bytes)" >&2
-  exit 1
+if [ "$SIZE_GATE" -eq 1 ]; then
+  _size=size
+  command -v size >/dev/null 2>&1 || _size=llvm-size
+  if [ "$UNAME_S" = "Darwin" ]; then
+    RT_TEXT="$("$_size" -m "$RT_OBJ" 2>/dev/null | awk '
+      /Section \(__TEXT, / { gsub(/[():]/, ""); s += $NF; n++ }
+      END { if (n) print s }')"
+  else
+    RT_TEXT="$("$_size" -B "$RT_OBJ" 2>/dev/null | awk 'NR == 2 { print $1 }')"
+  fi
+  case "$RT_TEXT" in
+    ''|*[!0-9]*)
+      echo "FAIL: \`$_size\` gave no text+rodata figure for pion_rt.o (got '${RT_TEXT}')" >&2
+      rm -f "$RT_LIB_TMP"
+      exit 1
+      ;;
+  esac
+  echo "pion_rt.o text+rodata (${UNAME_S}/${UNAME_M}): ${RT_TEXT} bytes (ceiling ${RT_BUDGET})"
+  if [ "$RT_TEXT" -gt "$RT_BUDGET" ]; then
+    echo "FAIL: pion_rt.o text+rodata ${RT_TEXT} B > ceiling ${RT_BUDGET} B (+$((RT_TEXT - RT_BUDGET)) B over): shrink the runtime (cold paths under PION_MINSIZE, compiler-only helpers in runtime/pion_cli.c)" >&2
+    rm -f "$RT_LIB_TMP"
+    exit 1
+  fi
 fi
 
 CLI_OBJ=""

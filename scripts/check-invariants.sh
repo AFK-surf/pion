@@ -42,7 +42,6 @@ BANNED_RT_CLI_RE = re.compile(
     r"\b(?:pion_cli_getpid|pion_cli_next_seq|pion_cli_is_windows|pion_cli_uname_sm|pion_cli_linux_host_arch|pion_cli_sha256_file|pion_fs_lock|pion_fs_trylock|pion_fs_unlock|pion_fs_mkdir_excl)\b"
 )
 
-MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
@@ -140,15 +139,9 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
 
     # 4. Optional built artifact size checks (fail-closed if expected artifacts are missing).
     if out_dir:
-        rt_lib = os.path.join(out_dir, "libpionrt.a")
-        if not os.path.isfile(rt_lib):
-            errors.append(f"[size-budget] required artifact missing: {rt_lib}")
-        else:
-            sz = os.path.getsize(rt_lib)
-            if sz >= MAX_LIBPIONRT_BYTES:
-                errors.append(
-                    f"[size-budget] {rt_lib} is {sz} bytes (limit < {MAX_LIBPIONRT_BYTES} bytes / 64 KB)"
-                )
+        # libpionrt.a has no archive-size gate: scripts/build-runtime.sh gates the
+        # code + read-only data of pion_rt.o (section headers, symbol table and
+        # relocations of the archive are never linked into a program).
         found_compiler = False
         for cand in ("pionc", "pionc2", "pionc_linux", "pionc_stage4"):
             p = os.path.join(out_dir, cand)
@@ -315,14 +308,6 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch .mbt in compiler/src", file=sys.stderr)
             return 1
 
-        # Case 5: oversized libpionrt.a must fail.
-        with open(os.path.join(tmp, "out", "libpionrt.a"), "wb") as f:
-            f.write(b"\0" * 66000)
-        errs = check_repo(tmp, os.path.join(tmp, "out"))
-        if not any("[size-budget]" in e for e in errs):
-            print("FAIL self-test: failed to catch oversized libpionrt.a", file=sys.stderr)
-            return 1
-
         # Case 6: missing compiler binary in --out-dir must fail closed.
         os.unlink(os.path.join(tmp, "out", "pionc_linux"))
         errs = check_repo(tmp, os.path.join(tmp, "out"))
@@ -371,7 +356,7 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch split untyped norm predicate in pir_*.pion", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 10 violation gates)")
+    print("[PASS] check-invariants.sh --self-test (clean + 9 violation gates)")
     return 0
 
 
