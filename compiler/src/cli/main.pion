@@ -23323,6 +23323,8 @@ struct DrvWsDagOut {
   /// Compile-time builtin resolution of each package (blob objects, Wasm data).
   pkg_embed : Array[EmbedResolved]
   pkg_keys : Array[String]
+  pkg_k0 : Array[String]
+  rcas : DrvRemoteCas
   pkg_was_miss : Array[Bool]
   /// Missed only because a profiled build found the cached artifact without
   /// its `ssa/<key>.syms` sidecar (`--diag-compile` reason `profile_syms_missing`).
@@ -24010,6 +24012,7 @@ fn drv_ws_run_dag(
   use_ext_simd~ : Bool = false,
   force_keep_ssa~ : Bool = false,
   ssa_stage_lock_fd~ : Int64 = -1L,
+  offline~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -24038,6 +24041,7 @@ fn drv_ws_run_dag(
     use_ext_simd=use_ext_simd,
     force_keep_ssa=force_keep_ssa,
     ssa_stage_lock_fd=ssa_stage_lock_fd,
+    offline=offline,
   )
 }
 
@@ -24070,7 +24074,9 @@ fn drv_ws_run_dag_ex(
   force_keep_ssa~ : Bool = false,
   want_reach~ : Bool = false,
   ssa_stage_lock_fd~ : Int64 = -1L,
+  offline~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
+  let rcas = drv_remote_cas_init(world, offline, trace_cas)
   let eff_stub_first = stub_first && !emit_syms
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -24141,6 +24147,7 @@ fn drv_ws_run_dag_ex(
   let stub_texts : Array[Option[String]] = []
   let preverified_hit_key : Array[String] = []
   let batch_checked : Array[Bool] = []
+  let remote_checked : Array[Bool] = []
   let was_preexisting_hit : Array[Bool] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
   let pkg_keys : Array[String] = []
@@ -24176,6 +24183,7 @@ fn drv_ws_run_dag_ex(
     stub_texts.push(None)
     preverified_hit_key.push("")
     batch_checked.push(false)
+    remote_checked.push(false)
     was_preexisting_hit.push(false)
     loaded_imported.push(None)
     pkg_keys.push("")
@@ -24698,9 +24706,64 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  let remote_fetch_ready_wave = fn() -> Unit {
+    if !rcas.enabled || rcas.circuit_open || ready_queue.length() == 0 {
+      return
+    }
+    let first_idx = ready_queue[0]
+    if first_idx < min_fail_idx && remote_checked[first_idx] {
+      return
+    }
+    let r_keys : Array[String] = []
+    let mut ri = 0
+    while ri < ready_queue.length() {
+      let idx = ready_queue[ri]
+      if idx < min_fail_idx && !remote_checked[idx] {
+        remote_checked[idx] = true
+        let is_entry = !is_lib_only && idx == n - 1
+        if !(!is_wasm && is_entry && !include_entry) {
+          let key = if pkg_keys[idx].length() > 0 {
+            pkg_keys[idx]
+          } else {
+            let k_val = compute_pkg_key(idx)
+            pkg_keys[idx] = k_val
+            k_val
+          }
+          // Skip compile-time embed redirected packages.
+          if pkg_k0[idx] == key && pkg_embed[idx].reqs_text.length() == 0 && pkg_embed[idx].diags.length() == 0 {
+            let primary_path = if is_wasm {
+              cache_dir + "/ssa/" + key + ".ssa"
+            } else {
+              cache_dir + "/obj/" + key + ".o"
+            }
+            let sig_path = cache_dir + "/sig/" + key + ".pionsig"
+            let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+            let local_mono = preverified_hit_key[idx] == key ||
+              cas_hit_files_present(key, primary_path, sig_path, stub_path)
+            let local_split = !is_wasm &&
+              allow_split &&
+              cas_syms_ok(key) &&
+              drv_is_regular_file(sig_path) &&
+              drv_is_regular_file(stub_path) &&
+              (!keep_native_ssa || drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".ssa")) &&
+              drv_is_regular_file(drv_unit_manifest_path(cache_dir, key))
+            if !local_mono && !local_split {
+              r_keys.push(key)
+            }
+          }
+        }
+      }
+      ri = ri + 1
+    }
+    if r_keys.length() > 0 {
+      drv_remote_cas_fetch_batch(world, rcas, cache_dir, pin, is_wasm, allow_split, r_keys)
+    }
+  }
+
   let drain_ready = fn() -> Unit {
     while ready_queue.length() > 0 {
       batch_pin_ready_wave()
+      remote_fetch_ready_wave()
       let idx = drv_ws_pop_front(ready_queue)
       if idx >= min_fail_idx {
         continue
@@ -27129,6 +27192,8 @@ fn drv_ws_run_dag_ex(
   Ok(DrvWsDagOut::{
     pkg_embed: pkg_embed,
     pkg_keys: pkg_keys,
+    pkg_k0: pkg_k0,
+    rcas: rcas,
     pkg_was_miss: pkg_was_miss,
     pkg_syms_missing: pkg_syms_missing,
     pkg_reach_missing: pkg_reach_missing,
@@ -27215,6 +27280,7 @@ fn drv_build_workspace_objects_entry(
     will_link=will_link,
     force_keep_ssa=force_keep_ssa,
     skip_link_inputs=skip_link_inputs,
+    offline=offline,
   )
 }
 
@@ -28072,6 +28138,7 @@ fn drv_finalize_ws_native_dag(
   all_miss_ssa_paths : Array[String],
   miss_pkg_idxs : Array[Int],
   pin : DrvCasPinSession,
+  emit_syms~ : Bool = false,
 ) -> Result[Unit, String] {
   let rem_priv_objs : Map[String, String] = Map::new()
   let compile_miss_res = drv_compile_missed(
@@ -28192,6 +28259,24 @@ fn drv_finalize_ws_native_dag(
       )
     }
   }
+  if dag.rcas.enabled && !dag.rcas.readonly && !dag.rcas.circuit_open && miss_pkg_idxs.length() > 0 {
+    let up_keys : Array[String] = []
+    let up_chunks : Array[Array[String]] = []
+    let mut ui = 0
+    while ui < miss_pkg_idxs.length() {
+      let mk = miss_pkg_idxs[ui]
+      if !dag.pkg_unpinned[mk] &&
+        dag.pkg_k0[mk] == dag.pkg_keys[mk] &&
+        dag.pkg_embed[mk].reqs_text.length() == 0 {
+        up_keys.push(dag.pkg_keys[mk])
+        up_chunks.push(dag.pkg_chunk_keys[mk])
+      }
+      ui = ui + 1
+    }
+    if up_keys.length() > 0 {
+      drv_remote_cas_upload_batch(world, dag.rcas, cache_dir, false, emit_syms, keep_native_ssa, up_keys, up_chunks)
+    }
+  }
   Ok(())
 }
 
@@ -28217,6 +28302,7 @@ fn drv_build_nodes_objects_entry(
   will_link~ : Bool = true,
   force_keep_ssa~ : Bool = false,
   skip_link_inputs~ : Bool = false,
+  offline~ : Bool = false,
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -28327,6 +28413,7 @@ fn drv_build_nodes_objects_entry(
     use_ext_simd=use_ext_simd,
     force_keep_ssa=force_keep_ssa,
     ssa_stage_lock_fd=ssa_stage.lock_fd,
+    offline=offline,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -28405,6 +28492,7 @@ fn drv_build_nodes_objects_entry(
     all_miss_ssa_paths,
     miss_pkg_idxs,
     pin,
+    emit_syms=emit_syms,
   ) {
     Err(e) => return Err(e)
     Ok(_) => ()
@@ -29267,6 +29355,7 @@ fn drv_build_wasm_targets_ex(
           prof_mask != 0,
           None,
           init_symbol=init_symbol,
+          offline=offline,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -29281,6 +29370,8 @@ fn drv_build_wasm_targets_ex(
         let wasm_syms_paths : Array[String] = []
         let wasm_roots_sb = StringBuilder()
         let link_key_sb = StringBuilder()
+        let wasm_up_keys : Array[String] = []
+        let wasm_up_chunks : Array[Array[String]] = []
         let mut k = 0
         while k < n {
           if diag is Some(d) {
@@ -29295,6 +29386,14 @@ fn drv_build_wasm_targets_ex(
           if dag.pkg_was_miss[k] {
             new_keys.push(dag.pkg_keys[k])
             new_sizes.push(dag.pkg_entry_sizes[k])
+            if dag.rcas.enabled &&
+              !dag.rcas.readonly &&
+              !dag.rcas.circuit_open &&
+              dag.pkg_k0[k] == dag.pkg_keys[k] &&
+              dag.pkg_embed[k].reqs_text.length() == 0 {
+              wasm_up_keys.push(dag.pkg_keys[k])
+              wasm_up_chunks.push([])
+            }
           }
           if prof_mask != 0 && dag.pkg_keys[k].length() > 0 {
             wasm_syms_paths.push(cache_dir + "/ssa/" + dag.pkg_keys[k] + ".syms")
@@ -29353,6 +29452,9 @@ fn drv_build_wasm_targets_ex(
               new_sizes,
               pin,
             )
+          }
+          if wasm_up_keys.length() > 0 {
+            drv_remote_cas_upload_batch(world, dag.rcas, cache_dir, true, prof_mask != 0, false, wasm_up_keys, wasm_up_chunks)
           }
           if trace_cas {
             io_eprintln(
@@ -29417,6 +29519,9 @@ fn drv_build_wasm_targets_ex(
             new_sizes,
             pin,
           )
+        }
+        if wasm_up_keys.length() > 0 {
+          drv_remote_cas_upload_batch(world, dag.rcas, cache_dir, true, prof_mask != 0, false, wasm_up_keys, wasm_up_chunks)
         }
         let t_ns_done = if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }
         if trace_time {
@@ -39618,6 +39723,7 @@ fn drv_build_needed_objects(
   release : Bool,
   pin : DrvCasPinSession,
   want_reach~ : Bool = false,
+  offline~ : Bool = false,
 ) -> Result[DrvNeededObjs, String] {
   let n = order.length()
   let obj_paths : Array[Array[String]] = []
@@ -39730,6 +39836,7 @@ fn drv_build_needed_objects(
     use_ext_simd=use_ext_simd,
     want_reach=want_reach,
     ssa_stage_lock_fd=needed_ssa_stage.lock_fd,
+    offline=offline,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
@@ -41993,6 +42100,7 @@ fn drv_prepare_ws_tests_loaded(
   out_reach_infos~ : Array[DrvReachPkgInfo] = [],
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
   reach_root~ : String = "",
+  offline~ : Bool = false,
 ) -> Result[DrvTestCounts, String] {
   let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
@@ -42230,7 +42338,7 @@ fn drv_prepare_ws_tests_loaded(
     return Ok(counts)
   }
   let t_loaded = clock_now_ms(world)
-  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach) {
+  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach, offline=offline) {
     Err(msg) => return Err(msg)
     Ok(v) => v
   }
@@ -44391,6 +44499,7 @@ fn drv_run_tests_cmd(
             out_reach_infos=prep_reach_infos,
             shared_cc_ver_cache=Some(shared_cc_ver_cache),
             reach_root=multi_reach_root,
+            offline=offline,
           ) {
             Err(msg) => {
               if as_json {

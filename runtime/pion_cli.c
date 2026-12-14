@@ -554,11 +554,35 @@ static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t 
 static int pion_cli_cap4_feed(PionCliCap4 *c, const uint8_t *data, size_t n);
 static uint8_t *pion_cli_cap4_finish(PionCliCap4 *c, size_t *out_len);
 
-uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
-                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+typedef struct {
+    HANDLE h;
+    const char *data;
+    size_t len;
+} PionCliWinStdinWriter;
+
+static DWORD WINAPI pion_cli_win_stdin_thread(LPVOID arg) {
+    PionCliWinStdinWriter *w = (PionCliWinStdinWriter *)arg;
+    size_t off = 0;
+    while (off < w->len) {
+        DWORD chunk = (w->len - off > 65536u) ? 65536u : (DWORD)(w->len - off);
+        DWORD wrote = 0;
+        if (!WriteFile(w->h, w->data + off, chunk, &wrote, NULL) || wrote == 0) {
+            break;
+        }
+        off += (size_t)wrote;
+    }
+    CloseHandle(w->h);
+    return 0;
+}
+
+static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                                       const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
+                                       int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
+    if (stdin_len < 0) stdin_len = 0;
+    if (stdin_len > 0 && !stdin_data) return NULL;
     /* Command line: every NUL-terminated argv item quoted. */
     wchar_t *cmd = NULL;
     size_t clen = 0, ccap = 0;
@@ -648,31 +672,43 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
 
     SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
     HANDLE rd = NULL, wr = NULL;
+    HANDLE in_rd = NULL, in_wr = NULL;
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     BOOL ok = FALSE;
     AcquireSRWLockExclusive(&g_cli_exec_env_lock);
     /* Inheritable handles live only inside this lock and reach the child
      * through an explicit handle list, so concurrent spawns never leak them. */
-    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h_in = INVALID_HANDLE_VALUE;
+    BOOL in_ok = TRUE;
+    if (use_stdin_pipe) {
+        in_ok = CreatePipe(&in_rd, &in_wr, &sa, 0);
+        if (in_ok) {
+            SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+            h_in = in_rd;
+        }
+    } else {
+        h_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        in_ok = (h_in != INVALID_HANDLE_VALUE);
+    }
     HANDLE nul_err = capture == 3
         ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
         : NULL;
     BOOL piped = !capture || CreatePipe(&rd, &wr, &sa, 0);
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    if (piped && nul_in != INVALID_HANDLE_VALUE && (capture != 3 || nul_err != INVALID_HANDLE_VALUE)) {
+    if (piped && in_ok && (capture != 3 || nul_err != INVALID_HANDLE_VALUE)) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
         HANDLE h_err = (capture == 2 || capture == 4) ? wr : (capture == 3 ? nul_err : GetStdHandle(STD_ERROR_HANDLE));
         STARTUPINFOEXW siex;
         memset(&siex, 0, sizeof(siex));
         siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
         siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        siex.StartupInfo.hStdInput = nul_in;
+        siex.StartupInfo.hStdInput = h_in;
         siex.StartupInfo.hStdOutput = h_out;
         siex.StartupInfo.hStdError = h_err;
-        HANDLE raw[3] = { nul_in, h_out, h_err };
+        HANDLE raw[3] = { h_in, h_out, h_err };
         HANDLE list[3];
         DWORD n = 0;
         for (int i = 0; i < 3; i++) {
@@ -715,13 +751,37 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     }
     if (wr) CloseHandle(wr);
     if (nul_err && nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
-    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (use_stdin_pipe) {
+        if (in_rd) CloseHandle(in_rd);
+    } else if (h_in != INVALID_HANDLE_VALUE) {
+        CloseHandle(h_in);
+    }
     ReleaseSRWLockExclusive(&g_cli_exec_env_lock);
     free(cmd);
     free(block);
     if (!ok) {
+        if (in_wr) CloseHandle(in_wr);
         if (rd) CloseHandle(rd);
         return NULL;
+    }
+    HANDLE writer_th = NULL;
+    PionCliWinStdinWriter wctx;
+    if (use_stdin_pipe && in_wr) {
+        if (stdin_len > 0) {
+            wctx.h = in_wr;
+            wctx.data = stdin_data;
+            wctx.len = (size_t)stdin_len;
+            writer_th = CreateThread(NULL, 0, pion_cli_win_stdin_thread, &wctx, 0, NULL);
+            if (!writer_th) {
+                /* Fail-open: never block synchronously writing stdin while stdout
+                 * is unread (would deadlock when both pipes fill). */
+                CloseHandle(in_wr);
+            }
+            in_wr = NULL;
+        } else {
+            CloseHandle(in_wr);
+            in_wr = NULL;
+        }
     }
     uint8_t *buf = NULL;
     size_t len = 0;
@@ -762,6 +822,10 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         }
         CloseHandle(rd);
     }
+    if (writer_th) {
+        WaitForSingleObject(writer_th, INFINITE);
+        CloseHandle(writer_th);
+    }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     (void)GetExitCodeProcess(pi.hProcess, &code);
@@ -770,6 +834,17 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     if (exit_code_out) *exit_code_out = (int32_t)code;
     if (out_len) *out_len = (int64_t)len;
     return buf;
+}
+
+uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                             const char *stdin_data, int64_t stdin_len,
+                             int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
 }
 
 int64_t pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
@@ -2824,11 +2899,59 @@ static void pion_cli_cap4_tail_push(PionCliCap4 *c, const uint8_t *data, size_t 
 static int pion_cli_cap4_feed(PionCliCap4 *c, const uint8_t *data, size_t n);
 static uint8_t *pion_cli_cap4_finish(PionCliCap4 *c, size_t *out_len);
 
-uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
-                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+static int pion_cli_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static ssize_t pion_cli_write_nosigpipe(int fd, const void *buf, size_t count) {
+#ifdef F_SETNOSIGPIPE
+    /* Caller sets F_SETNOSIGPIPE on fd; write() returns EPIPE directly with no SIGPIPE. */
+    ssize_t n;
+    for (;;) {
+        n = write(fd, buf, count);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    return n;
+#else
+    sigset_t sp_set, old_mask;
+    sigemptyset(&sp_set);
+    sigaddset(&sp_set, SIGPIPE);
+    int blocked = (pthread_sigmask(SIG_BLOCK, &sp_set, &old_mask) == 0);
+    int was_blocked = blocked && (sigismember(&old_mask, SIGPIPE) == 1);
+    ssize_t n;
+    for (;;) {
+        n = write(fd, buf, count);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    int saved_errno = errno;
+    if (n < 0 && saved_errno == EPIPE && blocked && !was_blocked) {
+        /* Non-blocking zero-timeout drain: never blocks even if another thread
+         * consumed a process-directed SIGPIPE concurrently. */
+        struct timespec zero_ts;
+        zero_ts.tv_sec = 0;
+        zero_ts.tv_nsec = 0;
+        while (sigtimedwait(&sp_set, NULL, &zero_ts) < 0 && errno == EINTR) {}
+    }
+    if (blocked) {
+        (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    }
+    errno = saved_errno;
+    return n;
+#endif
+}
+
+static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                                         const char *stdin_data, int64_t stdin_len, int use_stdin_pipe,
+                                         int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
     if (exit_code_out) *exit_code_out = 127;
     if (out_len) *out_len = 0;
     if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
+    if (stdin_len < 0) stdin_len = 0;
+    if (stdin_len > 0 && !stdin_data) return NULL;
     size_t argc = 0;
     for (int64_t i = 0; i < argv_len; i++) {
         if (argv_blob[i] == '\0') argc++;
@@ -2866,6 +2989,7 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         if (strchr(edits[k], '=')) envp[ne++] = (char *)edits[k];
     }
     int pfd[2] = {-1, -1};
+    int in_pfd[2] = {-1, -1};
     pid_t pid = 0;
     int rc = -1;
     posix_spawn_file_actions_t fa;
@@ -2887,7 +3011,18 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     pthread_mutex_lock(&g_cli_exec_env_mu);
 #endif
     int prc = 0;
-    if (capture) {
+    if (use_stdin_pipe) {
+#ifdef __linux__
+        prc = pipe2(in_pfd, O_CLOEXEC);
+#else
+        prc = pipe(in_pfd);
+        if (prc == 0) {
+            (void)fcntl(in_pfd[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(in_pfd[1], F_SETFD, FD_CLOEXEC);
+        }
+#endif
+    }
+    if (prc == 0 && capture) {
 #ifdef __linux__
         prc = pipe2(pfd, O_CLOEXEC);
 #else
@@ -2899,7 +3034,9 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
 #endif
     }
     if (prc == 0) {
-        int frc = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        int frc = use_stdin_pipe
+            ? posix_spawn_file_actions_adddup2(&fa, in_pfd[0], STDIN_FILENO)
+            : posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
 #ifdef __APPLE__
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
         if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
@@ -2922,53 +3059,156 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     free(argv);
     free(envp);
     free(edits);
+    if (in_pfd[0] >= 0) close(in_pfd[0]);
     if (pfd[1] >= 0) close(pfd[1]);
     if (prc != 0 || rc != 0) {
+        if (in_pfd[1] >= 0) close(in_pfd[1]);
         if (pfd[0] >= 0) close(pfd[0]);
         return NULL;
     }
     uint8_t *buf = NULL;
     size_t len = 0;
-    if (capture == 4) {
+    if (use_stdin_pipe && in_pfd[1] >= 0 && stdin_len > 0) {
+        /* Concurrent non-blocking stdin write + stdout read via poll() to avoid
+         * bidirectional pipe deadlock when stdin > PIPE_BUF. */
+        (void)pion_cli_set_nonblock(in_pfd[1]);
+#ifdef F_SETNOSIGPIPE
+        (void)fcntl(in_pfd[1], F_SETNOSIGPIPE, 1);
+#endif
+        if (capture && pfd[0] >= 0) (void)pion_cli_set_nonblock(pfd[0]);
+        size_t in_off = 0;
+        size_t in_total = (size_t)stdin_len;
         PionCliCap4 c4;
-        memset(&c4, 0, sizeof(c4));
         int ok4 = 1;
-        while (ok4) {
-            uint8_t chunk[4096];
-            ssize_t got = read(pfd[0], chunk, sizeof(chunk));
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) break;
-            ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
-        }
-        close(pfd[0]);
-        if (ok4) buf = pion_cli_cap4_finish(&c4, &len);
-        else free(c4.buf);
-    } else if (capture) {
         size_t cap = 4096;
         size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
-        buf = (uint8_t *)malloc(cap);
-        while (buf) {
-            if (len >= keep) {
-                /* Drain to EOF so the child never blocks on a full pipe. */
-                uint8_t sink[4096];
-                ssize_t got = read(pfd[0], sink, sizeof(sink));
+        if (capture == 4) {
+            memset(&c4, 0, sizeof(c4));
+        } else if (capture) {
+            buf = (uint8_t *)malloc(cap);
+        }
+        int out_fd = capture ? pfd[0] : -1;
+        int in_fd = in_pfd[1];
+        while (in_fd >= 0 || out_fd >= 0) {
+            struct pollfd pfds[2];
+            nfds_t nf = 0;
+            int in_idx = -1, out_idx = -1;
+            if (in_fd >= 0) {
+                in_idx = (int)nf;
+                pfds[nf].fd = in_fd;
+                pfds[nf].events = POLLOUT;
+                pfds[nf].revents = 0;
+                nf++;
+            }
+            if (out_fd >= 0) {
+                out_idx = (int)nf;
+                pfds[nf].fd = out_fd;
+                pfds[nf].events = POLLIN;
+                pfds[nf].revents = 0;
+                nf++;
+            }
+            int pr = poll(pfds, nf, -1);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
+                if (pfds[in_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    close(in_fd);
+                    in_fd = -1;
+                } else {
+                    ssize_t w = pion_cli_write_nosigpipe(in_fd, stdin_data + in_off, in_total - in_off);
+                    if (w > 0) {
+                        in_off += (size_t)w;
+                        if (in_off >= in_total) {
+                            close(in_fd);
+                            in_fd = -1;
+                        }
+                    } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        close(in_fd);
+                        in_fd = -1;
+                    }
+                }
+            }
+            if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+                uint8_t chunk[4096];
+                ssize_t got = read(out_fd, chunk, sizeof(chunk));
+                if (got > 0) {
+                    if (capture == 4) {
+                        if (ok4) ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
+                    } else if (buf && len < keep) {
+                        size_t take = (size_t)got;
+                        if (take > keep - len) take = keep - len;
+                        if (len + take > cap) {
+                            while (len + take > cap) cap *= 2;
+                            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                            if (!nb) {
+                                free(buf);
+                                buf = NULL;
+                            } else {
+                                buf = nb;
+                            }
+                        }
+                        if (buf) {
+                            memcpy(buf + len, chunk, take);
+                            len += take;
+                        }
+                    }
+                } else if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                    close(out_fd);
+                    out_fd = -1;
+                }
+            }
+        }
+        if (in_fd >= 0) close(in_fd);
+        if (out_fd >= 0) close(out_fd);
+        if (capture == 4) {
+            if (ok4) buf = pion_cli_cap4_finish(&c4, &len);
+            else free(c4.buf);
+        }
+    } else {
+        if (in_pfd[1] >= 0) close(in_pfd[1]);
+        if (capture == 4) {
+            PionCliCap4 c4;
+            memset(&c4, 0, sizeof(c4));
+            int ok4 = 1;
+            while (ok4) {
+                uint8_t chunk[4096];
+                ssize_t got = read(pfd[0], chunk, sizeof(chunk));
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) break;
-                continue;
+                ok4 = pion_cli_cap4_feed(&c4, chunk, (size_t)got);
             }
-            if (len + 4096 > cap) {
-                cap *= 2;
-                uint8_t *nb = (uint8_t *)realloc(buf, cap);
-                if (!nb) { free(buf); buf = NULL; break; }
-                buf = nb;
+            close(pfd[0]);
+            if (ok4) buf = pion_cli_cap4_finish(&c4, &len);
+            else free(c4.buf);
+        } else if (capture) {
+            size_t cap = 4096;
+            size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
+            buf = (uint8_t *)malloc(cap);
+            while (buf) {
+                if (len >= keep) {
+                    /* Drain to EOF so the child never blocks on a full pipe. */
+                    uint8_t sink[4096];
+                    ssize_t got = read(pfd[0], sink, sizeof(sink));
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) break;
+                    continue;
+                }
+                if (len + 4096 > cap) {
+                    cap *= 2;
+                    uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                    if (!nb) { free(buf); buf = NULL; break; }
+                    buf = nb;
+                }
+                size_t want = cap - len < keep - len ? cap - len : keep - len;
+                ssize_t got = read(pfd[0], buf + len, want);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                len += (size_t)got;
             }
-            size_t want = cap - len < keep - len ? cap - len : keep - len;
-            ssize_t got = read(pfd[0], buf + len, want);
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) break;
-            len += (size_t)got;
+            close(pfd[0]);
         }
-        close(pfd[0]);
     }
     int status = 0;
     int32_t code = -1;
@@ -2981,6 +3221,17 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     if (exit_code_out) *exit_code_out = code;
     if (out_len) *out_len = (int64_t)len;
     return buf;
+}
+
+uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, NULL, 0, 0, capture, exit_code_out, out_len);
+}
+
+uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                             const char *stdin_data, int64_t stdin_len,
+                             int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    return pion_cli_exec_core_posix(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
 }
 
 #endif /* _WIN32 */

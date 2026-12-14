@@ -3259,6 +3259,19 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   registry index mirrors resolve in order `$PION_REGISTRY_CACHE_DIR` → `$PION_DEP_CACHE_DIR/registry` → `$PION_CACHE_DIR/registry` → `$HOME/.cache/pion/registry`. `pionc cache stats` reports `git_cache_dir` and `registry_cache_dir`;
   `pionc cache clear` (without `--all`) wipes only build CAS buckets while preserving the decoupled dependency cache, whereas `--all` clears both.
   Because every CAS bucket and git checkout uses atomic staging + kernel file locks (`index.tsv.lock`, `pins/`, `*.flock`), concurrent `pionc` processes safely share `$PION_CACHE_DIR` and `$PION_DEP_CACHE_DIR` directly without per-job symlink directories.
+- **Opt-in HTTP remote shared CAS (`$PION_REMOTE_CAS_URL`)**:
+  - When `PION_REMOTE_CAS_URL` is unset or empty, remote CAS is 100% disabled (zero network calls, zero `curl` invocations).
+  - When set to an `http://` or `https://` base URL (trailing `/` trimmed;
+    URLs containing whitespace, quotes, backslashes, `?`, `#`, or control characters fail-open and disable remote CAS), multi-package workspace builds (Native and Wasm32) batch-fetch locally missing packages from `<base_url>/v1/pkg/<key>.pcas` and batch-upload newly built non-`embed` packages on completion.
+  - Optional environment variables: `PION_REMOTE_CAS_TOKEN` (attaches `Authorization: Bearer <token>` exclusively via `curl -q --globoff --config -` over stdin so `~/.curlrc` is ignored, URL globbing is disabled, and the token never appears in `argv`, `ps`, temporary files, stderr, or traces;
+    tokens containing control characters, quotes, or backslashes fail-open and disable remote CAS), `PION_REMOTE_CAS_READONLY=1` (permits `GET`, disables all `PUT` uploads), and `PION_REMOTE_CAS_TIMEOUT_MS` (per-request timeout in ms, default `5000`, clamped to `500..60000`, connect timeout `min(2000, timeout)`).
+  - Any command invoked with `--offline` completely disables remote CAS (zero HTTP requests);
+    sessions without an active local CAS pin lock (`pin.lock_handle < 0`) also skip remote fetches so unpinned files are never published into shared `$PION_CACHE_DIR`.
+  - Each `.pcas` payload is a self-verifying binary bundle (`PIONCAS1\n`, `key <cas_key>\n`, `count <N>\n`, followed by `N` `<bucket> <filename> <byte_len> <sha256_hex>\n<raw bytes>\n` records, capped at 128 members and 128 MiB).
+  - Before writing any file into `$PION_CACHE_DIR`, `pionc` verifies the magic header, exact key match, strict bucket (`sig`/`obj`/`ssa`) and filename whitelist (forbidding `.cmeta`/`.osha`, rejecting self-referential or duplicate chunk keys and `objs-v2` manifests when splitting is disabled, and verifying every chunk's size/SHA-256 without overwriting conflicting local chunk objects), and every member's SHA-256;
+    corrupted or untrusted bundles are discarded fail-open and compiled locally.
+  - All transport errors, timeouts, HTTP 5xx, 429, and 401/403 responses are fail-open and trip an in-process circuit breaker after 3 consecutive failures (HTTP 404 is a normal cache miss and never trips the breaker).
+  - `PION_CAS_TRACE=1` emits `[cas-remote] GET HIT|MISS|ERR`, `PUT OK|ERR`, and `circuit-open` diagnostics without ever printing tokens.
 - Layout:
   - `sig/<sha256>.pionsig`, `sig/<sha256>.pionstub`
   - `ssa/<sha256>.ssa` (persisted for Wasm32 targets and when `--emit-ssa` / `--emit-asm` or `PION_KEEP_NATIVE_SSA=1` is active;
