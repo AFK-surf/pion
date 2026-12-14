@@ -59,6 +59,7 @@ static const char *pion_test_tmpdir(void) {
 #ifdef __linux__
 #include <sys/stat.h>
 #endif
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -7296,6 +7297,7 @@ static void test_st_slab_parent_first_reuse(void) {
 
 #ifdef PION_TEST_SCOPE_REAP_HOOK
 extern size_t pion_test_slab_vm_page_count(void);
+extern size_t pion_test_slab_advised_granules(void);
 extern int pion_test_slab_tls_is_null(void);
 #endif
 
@@ -8904,6 +8906,802 @@ static void test_slab_most_full_first_compaction(int report_only) {
     pion_rc_dec(exit_ch);
 }
 
+typedef struct {
+    void *ready_ch;
+    void *wake_ch;
+    void *flushed_ch;
+    void *exit_ch;
+} DestroyEpochFlushCtx;
+
+static DestroyEpochFlushCtx g_destroy_epoch_ctx;
+
+static void destroy_epoch_flush_worker(void *arg) {
+    (void)arg;
+    DestroyEpochFlushCtx *ctx = &g_destroy_epoch_ctx;
+    /* Allocate > 2 MiB of small slab objects, keep 1 held, free the rest into local_free. */
+    const int n_big = 4096;
+    const int n_small = 4096;
+    void **ptrs = (void **)malloc((size_t)(n_big + n_small) * sizeof(void *));
+    assert(ptrs != NULL);
+    for (int i = 0; i < n_big; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[i] = p;
+    }
+    for (int i = 0; i < n_small; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(40u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[n_big + i] = p;
+    }
+    void *held = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    for (int i = 0; i < n_big + n_small; i++) {
+        pion_rc_dec(ptrs[i]);
+    }
+    free(ptrs);
+
+    int64_t tok = 0;
+    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->wake_ch, &tok) == 1);
+
+    /* Never call pion_rt_trim_thread() and never exhaust local_free: dropping just
+     * this single object hits pion_destroy_free_slow(), which observes the bumped
+     * trim_epoch and flushes all local_free + bump + med_free back to global pools. */
+    pion_rc_dec(held);
+
+    assert(pion_chan_send(ctx->flushed_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+}
+
+static void test_mt_destroy_free_slow_epoch_flush(void) {
+    void *ready_ch = pion_chan_new(4, 0);
+    void *wake_ch = pion_chan_new(4, 0);
+    void *flushed_ch = pion_chan_new(4, 0);
+    void *exit_ch = pion_chan_new(4, 0);
+    pion_rc_freeze(ready_ch);
+    pion_rc_freeze(wake_ch);
+    pion_rc_freeze(flushed_ch);
+    pion_rc_freeze(exit_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    g_destroy_epoch_ctx = (DestroyEpochFlushCtx){ ready_ch, wake_ch, flushed_ch, exit_ch };
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, destroy_epoch_flush_worker, NULL);
+
+    int64_t tok = 0;
+    assert(pion_chan_recv(ready_ch, &tok) == 1);
+
+    /* First trim bumps trim_epoch while worker still sits on > 2 MiB in local_free. */
+    pion_rt_trim();
+    int64_t st_before[7] = {0};
+    pion_rt_allocator_stats(st_before, 7);
+    if (has_slab_vm) {
+        assert(st_before[0] >= st_base[0] + 30);
+    }
+
+    assert(pion_chan_send(wake_ch, 1) == 1);
+    assert(pion_chan_recv(flushed_ch, &tok) == 1);
+
+    /* Second trim reclaims all pages flushed by worker's single pion_rc_dec(). */
+    pion_rt_trim();
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[0] < st_before[0] - 24);
+        assert(st_after[0] <= st_base[0] + 1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_after[0]);
+#endif
+    }
+
+    assert(pion_chan_send(exit_ch, 1) == 1);
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    pion_rc_dec(ready_ch);
+    pion_rc_dec(wake_ch);
+    pion_rc_dec(flushed_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_destroy_free_slow_epoch_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
+           has_slab_vm, st_base[0], st_before[0], st_after[0]);
+}
+
+typedef struct {
+    void *done_ch;
+    void *exit_ch;
+    _Atomic(int) wid;
+} AutoTrimChurnCtx;
+
+static AutoTrimChurnCtx g_auto_trim_ctx;
+
+static void auto_trim_churn_worker(void *arg) {
+    (void)arg;
+    AutoTrimChurnCtx *ctx = &g_auto_trim_ctx;
+    int wid = atomic_fetch_add(&ctx->wid, 1);
+    static const uint32_t payloads[9] = { 40u, 72u, 100u, 160u, 224u, 296u, 360u, 480u, 960u };
+    static const uint32_t slots[9]    = { 64u, 96u, 128u, 192u, 256u, 320u, 384u, 512u, 1024u };
+    const int max_batch = 8192;
+    void **ptrs = (void **)malloc((size_t)max_batch * sizeof(void *));
+    assert(ptrs != NULL);
+    /* 27 waves x 4 resident workers x 512 KiB = 54 MiB churn across 9 classes (<= 2 MiB live/wave).
+     * Workers stay alive until all 4 finish so early exit cannot mask local_free buildup:
+     * without auto-trim, 9 classes x 2 MiB = 18 MiB (288 pages > 256-page trigger) would stay resident. */
+    for (int r = 0; r < 27; r++) {
+        int c = (r + wid) % 9;
+        int batch = (int)((512u * 1024u) / slots[c]);
+        if (batch > max_batch) batch = max_batch;
+        for (int i = 0; i < batch; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(r * max_batch + i);
+            ptrs[i] = p;
+        }
+        for (int i = 0; i < batch; i++) {
+            pion_rc_dec(ptrs[i]);
+        }
+    }
+    free(ptrs);
+    int64_t tok = 0;
+    assert(pion_chan_send(ctx->done_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+}
+
+static void test_mt_auto_trim_bounded_without_manual_trim(void) {
+    void *done_ch = pion_chan_new(8, 0);
+    void *exit_ch = pion_chan_new(8, 0);
+    pion_rc_freeze(done_ch);
+    pion_rc_freeze(exit_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Zero manual pion_rt_trim() calls during the entire 4-thread >40 MiB churn. */
+    g_auto_trim_ctx.done_ch = done_ch;
+    g_auto_trim_ctx.exit_ch = exit_ch;
+    atomic_store(&g_auto_trim_ctx.wid, 0);
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < 4; w++) {
+        pion_scope_spawn(sc, auto_trim_churn_worker, NULL);
+    }
+    int64_t tok = 0;
+    for (int w = 0; w < 4; w++) {
+        assert(pion_chan_recv(done_ch, &tok) == 1);
+    }
+
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[6] > st_base[6]);
+        /* Bounded below 2.0x * PION_SLAB_AUTO_TRIM_MIN (512 pages = 32 MiB) across 54 MiB churn. */
+        assert(st_after[0] < 512);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_after[0]);
+#endif
+    }
+
+    for (int w = 0; w < 4; w++) {
+        assert(pion_chan_send(exit_ch, 1) == 1);
+    }
+    pion_scope_end(sc);
+    pion_rt_trim();
+    pion_rc_dec(done_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_auto_trim_bounded_without_manual_trim (vm=%d epoch_delta=%" PRId64 " mapped=%" PRId64 ")\n",
+           has_slab_vm, st_after[6] - st_base[6], st_after[0]);
+}
+
+static void test_auto_trim_live_heap_geometric_backoff(void) {
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Allocate 24 MiB of 100% live 1024-byte slab objects without freeing any. */
+    const int n_live = 24 * 1024;
+    void **live = (void **)malloc((size_t)n_live * sizeof(void *));
+    assert(live != NULL);
+    for (int i = 0; i < n_live; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        live[i] = p;
+    }
+
+    int64_t st_live[7] = {0};
+    pion_rt_allocator_stats(st_live, 7);
+    int64_t trim_delta = st_live[6] - st_base[6];
+    if (has_slab_vm) {
+        assert(st_live[0] >= 380);
+        assert(trim_delta >= 1 && trim_delta <= 5);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_live[0]);
+#endif
+    }
+
+    for (int i = 0; i < n_live; i++) {
+        pion_rc_dec(live[i]);
+    }
+    free(live);
+    pion_rt_trim();
+
+    int64_t st_reclaimed[7] = {0};
+    pion_rt_allocator_stats(st_reclaimed, 7);
+    if (has_slab_vm) {
+        assert(st_reclaimed[0] <= st_base[0] + 1);
+    }
+    printf("[PASS] auto_trim_live_heap_geometric_backoff (vm=%d live_mapped=%" PRId64 " trim_delta=%" PRId64 " reclaimed=%" PRId64 ")\n",
+           has_slab_vm, st_live[0], trim_delta, st_reclaimed[0]);
+}
+
+typedef struct {
+    void *trim_req_ch;
+    void *trim_done_ch;
+} MainDoorbellCtx;
+
+static MainDoorbellCtx g_main_doorbell_ctx;
+
+static void main_doorbell_trim_worker(void *arg) {
+    (void)arg;
+    MainDoorbellCtx *ctx = &g_main_doorbell_ctx;
+    int64_t tok = 0;
+    /* Round 1: set g_main_slab.trim_pending doorbell from a worker thread. */
+    assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
+    pion_rt_trim();
+    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+    /* Round 2: reclaim pages flushed by main thread's single pion_rc_dec(). */
+    assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
+    pion_rt_trim();
+    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+}
+
+static void test_mt_main_thread_doorbell_flush(void) {
+    void *trim_req_ch = pion_chan_new(2, 0);
+    void *trim_done_ch = pion_chan_new(2, 0);
+    pion_rc_freeze(trim_req_ch);
+    pion_rc_freeze(trim_done_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Main thread fills > 2 MiB in its local_free, keeping 1 object held. */
+    const int n_big = 4096;
+    void **ptrs = (void **)malloc((size_t)n_big * sizeof(void *));
+    assert(ptrs != NULL);
+    for (int i = 0; i < n_big; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[i] = p;
+    }
+    void *held = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    for (int i = 0; i < n_big; i++) {
+        pion_rc_dec(ptrs[i]);
+    }
+    free(ptrs);
+
+    g_main_doorbell_ctx = (MainDoorbellCtx){ trim_req_ch, trim_done_ch };
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, main_doorbell_trim_worker, NULL);
+
+    int64_t tok = 0;
+    assert(pion_chan_send(trim_req_ch, 1) == 1);
+    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+
+    int64_t st_before[7] = {0};
+    pion_rt_allocator_stats(st_before, 7);
+    if (has_slab_vm) {
+        assert(st_before[0] >= st_base[0] + 30);
+    }
+
+    /* Main thread's single free observes g_main_slab.trim_pending and flushes local_free.
+     * Worker runs the second pion_rt_trim() so main thread's own trim cannot mask it. */
+    pion_rc_dec(held);
+    assert(pion_chan_send(trim_req_ch, 1) == 1);
+    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+    pion_scope_end(sc);
+
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[0] < st_before[0] - 24);
+        assert(st_after[0] <= st_base[0] + 1);
+    }
+
+    /* Main thread must still allocate cleanly afterwards with cleared trim_pending. */
+    void *probe = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    assert(probe != NULL);
+    pion_rc_dec(probe);
+    pion_rt_trim();
+
+    pion_rc_dec(trim_req_ch);
+    pion_rc_dec(trim_done_ch);
+    printf("[PASS] mt_main_thread_doorbell_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
+           has_slab_vm, st_base[0], st_before[0], st_after[0]);
+}
+
+typedef struct {
+    _Atomic(int) stop;
+    _Atomic(int) ready;
+} DoorbellStressCtx;
+
+static DoorbellStressCtx g_doorbell_stress_ctx;
+
+static void doorbell_stress_worker(void *arg) {
+    (void)arg;
+    DoorbellStressCtx *ctx = &g_doorbell_stress_ctx;
+    void *ring[64];
+    memset(ring, 0, sizeof(ring));
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_release);
+    for (int iter = 0; iter < 4000; iter++) {
+        int idx = iter & 63;
+        if (ring[idx]) {
+            pion_rc_dec(ring[idx]);
+        }
+        uint32_t sz = (iter & 1) ? 40u : 224u;
+        uint64_t *p = (uint64_t *)pion_alloc(sz, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)iter;
+        ring[idx] = p;
+        if ((iter & 255) == 0) {
+            pion_rt_trim_thread();
+        }
+    }
+    for (int i = 0; i < 64; i++) {
+        if (ring[i]) pion_rc_dec(ring[i]);
+    }
+}
+
+static void doorbell_stress_trimmer(void *arg) {
+    (void)arg;
+    DoorbellStressCtx *ctx = &g_doorbell_stress_ctx;
+    while (atomic_load_explicit(&ctx->ready, memory_order_acquire) < 3) {
+        /* wait for workers to start */
+    }
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        pion_rt_trim();
+    }
+}
+
+static void test_mt_doorbell_concurrent_trim_stress(void) {
+    atomic_store_explicit(&g_doorbell_stress_ctx.stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_doorbell_stress_ctx.ready, 0, memory_order_relaxed);
+
+    void *trim_sc = pion_scope_begin();
+    pion_scope_spawn(trim_sc, doorbell_stress_trimmer, NULL);
+
+    void *work_sc = pion_scope_begin();
+    for (int w = 0; w < 3; w++) {
+        pion_scope_spawn(work_sc, doorbell_stress_worker, NULL);
+    }
+    pion_scope_end(work_sc);
+
+    atomic_store_explicit(&g_doorbell_stress_ctx.stop, 1, memory_order_release);
+    pion_scope_end(trim_sc);
+    pion_rt_trim();
+    printf("[PASS] mt_doorbell_concurrent_trim_stress (3 alloc/free workers + concurrent trimmer, 0 race)\n");
+}
+
+/* pion_rt_trim() OS-page reclaim: each 64 KiB slab page keeps one live object
+ * in OS page 0 (which holds the page header), every other slot is freed.
+ * Trim must hand the other OS pages back to the kernel without unmapping the
+ * page or touching the live object, refill from those pages before mapping new
+ * ones (slots straddling OS pages included), and unmap the whole page once its
+ * last object goes. Run in a fresh process: `--slab-subpage`. */
+enum { SUBPAGE_CLASSES = 6, SUBPAGE_PAGES = 48, SUBPAGE_MT_WORKERS = 4, SUBPAGE_MT_ROUNDS = 6 };
+static const uint32_t g_subpage_slots[SUBPAGE_CLASSES] = { 32u, 48u, 64u, 96u, 320u, 1024u };
+
+static uint32_t subpage_os_page(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (uint32_t)si.dwPageSize;
+#else
+    return (uint32_t)sysconf(_SC_PAGESIZE);
+#endif
+}
+
+static void subpage_fill(void *p, uint32_t payload, uint64_t tag) {
+    memset(p, (int)(tag * 13u + 5u), payload);
+    memcpy(p, &tag, sizeof(tag));
+    memcpy((char *)p + payload - sizeof(tag), &tag, sizeof(tag));
+}
+
+static void subpage_check(const void *p, uint32_t payload, uint64_t tag) {
+    uint64_t a = 0, b = 0;
+    memcpy(&a, p, sizeof(a));
+    memcpy(&b, (const char *)p + payload - sizeof(b), sizeof(b));
+    assert(a == tag && b == tag);
+    for (uint32_t k = sizeof(tag); k + sizeof(tag) < payload; k++) {
+        assert(((const unsigned char *)p)[k] == (unsigned char)(tag * 13u + 5u));
+    }
+}
+
+/* Resident bytes of the given 64 KiB pages (-1 where the OS cannot say). */
+static int64_t subpage_resident(uintptr_t *pages, size_t n) {
+#if defined(__linux__)
+    unsigned char vec[16];
+    long os_pg = sysconf(_SC_PAGESIZE);
+    int64_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        assert(65536 / os_pg <= 16);
+        assert(mincore((void *)pages[i], 65536, vec) == 0);
+        for (long k = 0; k < 65536 / os_pg; k++) total += (vec[k] & 1) ? os_pg : 0;
+    }
+    return total;
+#elif defined(__APPLE__) && !defined(PION_RT_MALLOC) && !defined(PION_TEST_HAS_SAN)
+    (void)pages;
+    (void)n;
+    return (int64_t)pion_test_apple_phys_footprint();
+#else
+    (void)pages;
+    (void)n;
+    return -1;
+#endif
+}
+
+static atomic_uint g_subpage_worker_id;
+static atomic_size_t g_subpage_mt_advised;
+
+static void subpage_mt_worker(void *arg) {
+    (void)arg;
+    uint64_t w = atomic_fetch_add(&g_subpage_worker_id, 1u);
+    enum { N = 12000, KEEP = 61 };
+    void **objs = (void **)malloc(N * sizeof(void *));
+    assert(objs);
+    for (int r = 0; r < SUBPAGE_MT_ROUNDS; r++) {
+        for (int i = 0; i < N; i++) {
+            uint32_t payload = g_subpage_slots[1 + i % 4] - (uint32_t)sizeof(PionHeader);
+            objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+            subpage_fill(objs[i], payload, ((uint64_t)w << 40) | ((uint64_t)r << 20) | (uint64_t)i);
+        }
+        for (int i = 0; i < N; i++) {
+            if (i % KEEP) {
+                pion_rc_dec(objs[i]);
+                objs[i] = NULL;
+            }
+        }
+        pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        size_t adv = pion_test_slab_advised_granules();
+        size_t seen = atomic_load(&g_subpage_mt_advised);
+        while (adv > seen && !atomic_compare_exchange_weak(&g_subpage_mt_advised, &seen, adv)) {
+        }
+#endif
+        for (int i = 0; i < N; i += KEEP) {
+            uint32_t payload = g_subpage_slots[1 + i % 4] - (uint32_t)sizeof(PionHeader);
+            subpage_check(objs[i], payload, ((uint64_t)w << 40) | ((uint64_t)r << 20) | (uint64_t)i);
+            pion_rc_dec(objs[i]);
+        }
+        if (r & 1) pion_rt_trim_thread();
+    }
+    free(objs);
+}
+
+/* A retired 1 KiB-class page whose live slots all sit inside granule 0: trim
+ * hides every free slot (no visible free slot left on the page). After the
+ * hidden slots are handed out again and a few freed, the next trim must count
+ * only those few, never unmap the page under its live objects. */
+static void test_slab_subpage_all_hidden(uint32_t gran) {
+    enum { CAP = 63, N = 4 * CAP };
+    const uint32_t payload = 1024u - (uint32_t)sizeof(PionHeader);
+    const uintptr_t first = 32u + 15u * 64u; /* sizeof(PionSlabPage) + cls * 64 */
+    void *objs[N];
+    pion_rt_trim();
+    int64_t st0[7] = {0};
+    pion_rt_allocator_stats(st0, 7);
+    for (int i = 0; i < N; i++) {
+        objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+        subpage_fill(objs[i], payload, 0x5100u + (uint64_t)i);
+    }
+    /* A page whose 63 slots are all ours is fully issued (retired). */
+    uintptr_t page = 0;
+    for (int i = 0; i < N && !page; i++) {
+        uintptr_t pg = (uintptr_t)objs[i] & ~(uintptr_t)65535u;
+        int n = 0;
+        for (int j = 0; j < N; j++) n += ((uintptr_t)objs[j] & ~(uintptr_t)65535u) == pg;
+        if (n == CAP) page = pg;
+    }
+    assert(page);
+    int kept = 0;
+    for (int i = 0; i < N; i++) {
+        uintptr_t lo = (uintptr_t)objs[i] - sizeof(PionHeader) - page;
+        if (((uintptr_t)objs[i] & ~(uintptr_t)65535u) == page && lo + 1024u <= gran) {
+            kept++;
+            continue;
+        }
+        pion_rc_dec(objs[i]);
+        objs[i] = NULL;
+    }
+    assert(kept == (int)((gran - first) / 1024u));
+    pion_rt_trim();
+    int64_t st1[7] = {0};
+    pion_rt_allocator_stats(st1, 7);
+    assert(st1[0] >= 1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_slab_advised_granules() == 65536u / gran - 1u);
+#endif
+    /* Every hidden slot comes back from this page before a new one is mapped. */
+    void *again[CAP];
+    int hidden = CAP - kept;
+    for (int i = 0; i < hidden; i++) {
+        again[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+        assert(((uintptr_t)again[i] & ~(uintptr_t)65535u) == page);
+        subpage_fill(again[i], payload, 0x5200u + (uint64_t)i);
+    }
+    /* Free as many as stay pinned: a stale free_seen (hidden) plus these would
+     * add up to the capacity. */
+    for (int i = hidden - kept; i < hidden; i++) {
+        pion_rc_dec(again[i]);
+    }
+    pion_rt_trim();
+    int64_t st2[7] = {0};
+    pion_rt_allocator_stats(st2, 7);
+    assert(st2[0] == st1[0]);
+    for (int i = 0; i < N; i++) {
+        if (objs[i]) subpage_check(objs[i], payload, 0x5100u + (uint64_t)i);
+    }
+    for (int i = 0; i < hidden - kept; i++) {
+        subpage_check(again[i], payload, 0x5200u + (uint64_t)i);
+        pion_rc_dec(again[i]);
+    }
+    for (int i = 0; i < N; i++) {
+        if (objs[i]) pion_rc_dec(objs[i]);
+    }
+    pion_rt_trim();
+    int64_t st3[7] = {0};
+    pion_rt_allocator_stats(st3, 7);
+    assert(st3[0] <= st0[0]);
+    printf("[PASS] slab_subpage_all_hidden (granule=%u kept=%d refilled=%d mapped %" PRId64 "->%" PRId64 "->%" PRId64 ")\n",
+           gran, kept, hidden, st1[0], st2[0], st3[0]);
+}
+
+/* A later trim adds a granule that became free to an advised page: pin one
+ * 1 KiB slot inside granule 0 and one inside granule 2, trim, free the granule
+ * 2 pin, trim again; then the last pins go and the page is unmapped. */
+static void test_slab_subpage_incremental(uint32_t gran) {
+    enum { CAP = 63, N = 4 * CAP };
+    const uint32_t payload = 1024u - (uint32_t)sizeof(PionHeader);
+    void *objs[N];
+    pion_rt_trim();
+    int64_t st0[7] = {0};
+    pion_rt_allocator_stats(st0, 7);
+    for (int i = 0; i < N; i++) {
+        objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+        subpage_fill(objs[i], payload, 0x5300u + (uint64_t)i);
+    }
+    uintptr_t page = 0;
+    for (int i = 0; i < N && !page; i++) {
+        uintptr_t pg = (uintptr_t)objs[i] & ~(uintptr_t)65535u;
+        int n = 0;
+        for (int j = 0; j < N; j++) n += ((uintptr_t)objs[j] & ~(uintptr_t)65535u) == pg;
+        if (n == CAP) page = pg;
+    }
+    assert(page);
+    int g2 = -1;
+    for (int i = 0; i < N; i++) {
+        uintptr_t lo = (uintptr_t)objs[i] - sizeof(PionHeader) - page;
+        if (((uintptr_t)objs[i] & ~(uintptr_t)65535u) == page) {
+            if (lo + 1024u <= gran) continue;
+            if (g2 < 0 && lo >= 2u * gran && lo + 1024u <= 3u * gran) {
+                g2 = i;
+                continue;
+            }
+        }
+        pion_rc_dec(objs[i]);
+        objs[i] = NULL;
+    }
+    assert(g2 >= 0);
+    pion_rt_trim();
+    size_t adv1 = 0, adv2 = 0;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    adv1 = pion_test_slab_advised_granules();
+    assert(adv1 == 65536u / gran - 2u);
+#endif
+    pion_rc_dec(objs[g2]);
+    objs[g2] = NULL;
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    adv2 = pion_test_slab_advised_granules();
+    assert(adv2 == adv1 + 1u);
+#endif
+    int64_t st1[7] = {0};
+    pion_rt_allocator_stats(st1, 7);
+    assert(st1[0] >= 1);
+    for (int i = 0; i < N; i++) {
+        if (!objs[i]) continue;
+        subpage_check(objs[i], payload, 0x5300u + (uint64_t)i);
+        pion_rc_dec(objs[i]);
+    }
+    pion_rt_trim();
+    int64_t st2[7] = {0};
+    pion_rt_allocator_stats(st2, 7);
+    assert(st2[0] <= st0[0]);
+    printf("[PASS] slab_subpage_incremental (granule=%u advised %zu->%zu mapped %" PRId64 "->%" PRId64 ")\n",
+           gran, adv1, adv2, st1[0], st2[0]);
+}
+
+static void test_slab_subpage_reclaim(void) {
+    pion_rt_trim();
+    int64_t st0[7] = {0};
+    pion_rt_allocator_stats(st0, 7);
+    if (st0[1] != 65536) {
+        printf("[SKIP] slab_subpage_reclaim (no VM slab pages)\n");
+        return;
+    }
+    {
+        uint32_t pg = subpage_os_page();
+        if (pg >= 4096u && pg <= 32768u && (pg & (pg - 1u)) == 0u) {
+            test_slab_subpage_all_hidden(pg < 8192u ? 8192u : pg);
+            test_slab_subpage_incremental(pg < 8192u ? 8192u : pg);
+        }
+        pion_rt_allocator_stats(st0, 7);
+    }
+    uint32_t os_pg = subpage_os_page();
+    int sub = os_pg >= 4096u && os_pg <= 32768u && (os_pg & (os_pg - 1u)) == 0u;
+    uint32_t gran = os_pg < 8192u ? 8192u : os_pg; /* trim's reclaim unit */
+    (void)sub;
+    (void)gran;
+    size_t counts[SUBPAGE_CLASSES], total = 0;
+    for (int c = 0; c < SUBPAGE_CLASSES; c++) {
+        counts[c] = (size_t)SUBPAGE_PAGES * 65536u / g_subpage_slots[c];
+        total += counts[c];
+    }
+    void **objs = (void **)malloc(total * sizeof(void *));
+    uintptr_t *pages = (uintptr_t *)malloc(SUBPAGE_CLASSES * (SUBPAGE_PAGES + 2) * sizeof(uintptr_t));
+    size_t *pins = (size_t *)malloc(SUBPAGE_CLASSES * (SUBPAGE_PAGES + 2) * sizeof(size_t));
+    assert(objs && pages && pins);
+    size_t npages = 0;
+    int64_t res_base = subpage_resident(NULL, 0);
+
+    /* 1. Fill ~18 MiB of slab pages; pin the first object of every page. */
+    for (size_t c = 0, at = 0; c < SUBPAGE_CLASSES; c++) {
+        uint32_t payload = g_subpage_slots[c] - (uint32_t)sizeof(PionHeader);
+        uintptr_t last = 0;
+        for (size_t i = 0; i < counts[c]; i++, at++) {
+            objs[at] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+            subpage_fill(objs[at], payload, at);
+            uintptr_t pg = (uintptr_t)objs[at] & ~(uintptr_t)65535u;
+            if (pg != last) {
+                last = pg;
+                assert(npages < SUBPAGE_CLASSES * (SUBPAGE_PAGES + 2));
+                /* Every page here is fresh: its first slot sits in OS page 0. */
+                assert((uintptr_t)objs[at] - pg + payload <= 4096u);
+                pages[npages] = pg;
+                pins[npages++] = at;
+            }
+        }
+    }
+    for (size_t at = 0, p = 0; at < total; at++) {
+        if (p < npages && pins[p] == at) {
+            p++;
+            continue;
+        }
+        pion_rc_dec(objs[at]);
+        objs[at] = NULL;
+    }
+    int64_t res_before = subpage_resident(pages, npages);
+    int64_t st1[7] = {0};
+    pion_rt_allocator_stats(st1, 7);
+    pion_rt_trim();
+    int64_t st2[7] = {0};
+    pion_rt_allocator_stats(st2, 7);
+    int64_t res_after = subpage_resident(pages, npages);
+    assert(st2[0] == st1[0]); /* pinned pages stay mapped */
+    size_t advised = 0;
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    advised = pion_test_slab_advised_granules();
+    /* All but granule 0 of every pinned page that is no class's bump page. */
+    if (sub) assert(advised >= (npages - SUBPAGE_CLASSES) * (65536u / gran - 1u));
+#endif
+    for (size_t p = 0; p < npages; p++) {
+        size_t at = pins[p];
+        size_t c = 0, base = 0;
+        while (at >= base + counts[c]) base += counts[c++];
+        subpage_check(objs[at], g_subpage_slots[c] - (uint32_t)sizeof(PionHeader), at);
+    }
+    /* A second trim re-scans pages that already have advised granules: it
+     * keeps them hidden, releases nothing twice and unmaps nothing. */
+    pion_rt_trim();
+    int64_t st2b[7] = {0};
+    pion_rt_allocator_stats(st2b, 7);
+    assert(st2b[0] == st2[0]);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_slab_advised_granules() == advised);
+#endif
+    double drop = res_before > res_base && res_after >= 0
+        ? 100.0 * (double)(res_before - res_after) / (double)(res_before - res_base) : -1.0;
+#if defined(__linux__)
+    /* 7 of 8 granules (8 KiB) per pinned page come back (87.5%), minus each
+     * class's still-active bump page. */
+    if (sub) assert(drop > 70.0);
+#elif defined(__APPLE__) && !defined(PION_RT_MALLOC) && !defined(PION_TEST_HAS_SAN)
+    /* Process footprint growth: 3 of 4 16 KiB pages per pinned page (75%)
+     * leave it. */
+    if (sub) assert(drop > 60.0);
+#endif
+
+    /* 2. Allocating again refills from the advised pages before mapping, even
+     *    after a freeze re-armed the plain remote pop. */
+    void *frozen = pion_alloc(8, PION_TAG_STRUCT, NULL);
+    pion_rc_freeze(frozen);
+    pion_rc_dec(frozen);
+    for (size_t c = 0, at = 0; c < SUBPAGE_CLASSES; c++) {
+        uint32_t payload = g_subpage_slots[c] - (uint32_t)sizeof(PionHeader);
+        for (size_t i = 0; i < counts[c]; i++, at++) {
+            if (objs[at]) continue;
+            objs[at] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+            subpage_fill(objs[at], payload, at + (1u << 30));
+        }
+    }
+    int64_t st3[7] = {0};
+    pion_rt_allocator_stats(st3, 7);
+    /* At most one new page per class (the old bump pages may have filled). */
+    assert(st3[0] <= st2[0] + SUBPAGE_CLASSES);
+    for (size_t c = 0, at = 0, p = 0; c < SUBPAGE_CLASSES; c++) {
+        uint32_t payload = g_subpage_slots[c] - (uint32_t)sizeof(PionHeader);
+        for (size_t i = 0; i < counts[c]; i++, at++) {
+            int pinned = p < npages && pins[p] == at;
+            if (pinned) p++;
+            subpage_check(objs[at], payload, pinned ? at : at + (1u << 30));
+        }
+    }
+
+    /* 3. Free the refill, advise again, then free the pins: every page goes. */
+    for (size_t at = 0, p = 0; at < total; at++) {
+        if (p < npages && pins[p] == at) {
+            p++;
+            continue;
+        }
+        pion_rc_dec(objs[at]);
+        objs[at] = NULL;
+    }
+    pion_rt_trim();
+    int64_t st4[7] = {0};
+    pion_rt_allocator_stats(st4, 7);
+    for (size_t p = 0; p < npages; p++) {
+        size_t at = pins[p];
+        size_t c = 0, base = 0;
+        while (at >= base + counts[c]) base += counts[c++];
+        subpage_check(objs[at], g_subpage_slots[c] - (uint32_t)sizeof(PionHeader), at);
+        pion_rc_dec(objs[at]);
+    }
+    pion_rt_trim();
+    int64_t st5[7] = {0};
+    pion_rt_allocator_stats(st5, 7);
+    assert(st5[0] <= st0[0]);
+    printf("[PASS] slab_subpage_reclaim (os_page=%u granule=%u pinned_pages=%zu advised_granules=%zu mapped=%" PRId64 "->%" PRId64
+           " resident base=%" PRId64 " %" PRId64 "->%" PRId64 " B (-%.1f%%) refill_mapped=%" PRId64
+           " re-advised_mapped=%" PRId64 " final_mapped=%" PRId64 ")\n",
+           os_pg, gran, npages, advised, st1[0], st2[0], res_base, res_before, res_after, drop, st3[0], st4[0], st5[0]);
+    free(objs);
+    free(pages);
+    free(pins);
+
+    /* 4. Workers allocate, free, trim and check their live objects while
+     *    others trim the same classes. */
+    pion_rt_trim();
+    int64_t st6[7] = {0};
+    pion_rt_allocator_stats(st6, 7);
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < SUBPAGE_MT_WORKERS; w++) {
+        pion_scope_spawn(sc, subpage_mt_worker, NULL);
+    }
+    pion_scope_end(sc);
+    pion_rt_trim();
+    int64_t st7[7] = {0};
+    pion_rt_allocator_stats(st7, 7);
+    assert(st7[0] <= st6[0] + 1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    if (sub) assert(atomic_load(&g_subpage_mt_advised) > 0);
+#endif
+    printf("[PASS] slab_subpage_reclaim_mt (%d workers x %d rounds, max advised_granules=%zu, mapped %" PRId64 "->%" PRId64 ")\n",
+           SUBPAGE_MT_WORKERS, SUBPAGE_MT_ROUNDS, (size_t)atomic_load(&g_subpage_mt_advised), st6[0], st7[0]);
+}
+
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8926,6 +9724,9 @@ int main(int argc, char **argv) {
             test_mt_slab_partial_trim_race();
             test_mt_trim_epoch_and_allocator_stats();
             test_mt_allocator_stats_concurrent_race();
+            return 0;
+        } else if (strcmp(argv[i], "--slab-subpage") == 0) {
+            test_slab_subpage_reclaim();
             return 0;
         } else if (strcmp(argv[i], "--slab-short-lived") == 0) {
             test_mt_slab_short_lived_bounded(10000);
@@ -9022,6 +9823,11 @@ int main(int argc, char **argv) {
     test_mt_allocator_stats_concurrent_race();
     test_slab_remote_bounded_pop(0);
     test_slab_most_full_first_compaction(0);
+    test_mt_destroy_free_slow_epoch_flush();
+    test_mt_auto_trim_bounded_without_manual_trim();
+    test_auto_trim_live_heap_geometric_backoff();
+    test_mt_main_thread_doorbell_flush();
+    test_mt_doorbell_concurrent_trim_stress();
 
     if (run_bench) {
         run_slab_bench();

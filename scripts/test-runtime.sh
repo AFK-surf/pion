@@ -90,10 +90,12 @@ else
 fi
 # spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
 (ulimit -s 1024 && "$OUT_DIR/test_rt_o2" --spawn-stack)
+"$OUT_DIR/test_rt_o2" --slab-subpage
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 "$OUT_DIR/test_rt_reap" --scope-reap
+"$OUT_DIR/test_rt_reap" --slab-subpage
 "$OUT_DIR/test_rt_reap" --slab-short-lived
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -179,6 +181,7 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --scope-reap
+"$OUT_DIR/test_rt_tsan" --slab-subpage
 }
 
 step_asan() {
