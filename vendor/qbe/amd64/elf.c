@@ -2687,6 +2687,8 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 	free(next);
 }
 
+enum { FN_ALIGN_MIN = 64 };
+
 void
 amd64_elf_fn(Fn *fn)
 {
@@ -2694,16 +2696,23 @@ amd64_elf_fn(Fn *fn)
 	memset(&e, 0, sizeof e);
 	e.fn = fn;
 
-	uint64_t al;
-	if (E0.is_coff) {
-		al = fn->lnk.align > 0 ? (uint64_t)fn->lnk.align : 16ULL;
-		if (al < 16)
-			al = 16;
-	} else {
-		/* parse.c sets default fn->lnk.align = 16; keep ELF function
-		 * sections byte-aligned by default and promote on demand
-		 * (4 for inline jump tables, 16 for true loop headers). */
-		al = fn->lnk.align > 16 ? (uint64_t)fn->lnk.align : 1ULL;
+	/* Function entries are 16-byte aligned (parse.c's default
+	 * fn->lnk.align), as COFF and the text-asm path's `.balign 16` do,
+	 * except a short straight-line ELF64 function: a byte-aligned entry
+	 * lets the same body land at any offset inside its fetch and uop-cache
+	 * windows after an unrelated edit elsewhere, which moves hot calls by
+	 * several percent between builds of the same source. A function with
+	 * a conditional branch or jump table is aligned here; a straight-line
+	 * one once emitted if it reaches FN_ALIGN_MIN bytes (below), so short
+	 * stubs, getters and `main` of a tiny program carry no padding. */
+	uint64_t al = fn->lnk.align > 16 ? (uint64_t)fn->lnk.align : 16ULL;
+	if (!E0.is_coff && fn->lnk.align <= 16) {
+		al = 1;
+		for (Blk *b = fn->start; b; b = b->link)
+			if (b->s2 || b->jmp.type == Jjtbl) {
+				al = 16;
+				break;
+			}
 	}
 	int fn_sec = SEC_TEXT;
 	int is_coff_comdat = 0;
@@ -2989,6 +2998,11 @@ amd64_elf_fn(Fn *fn)
 
 	uint64_t fn_size = sec_size(&E0.secs[E0.cur_text_sec]) - fn_start;
 	E0.syms[fn_sym].size = fn_size;
+	/* Align a long straight-line function in its own section without
+	 * moving a byte of it: its section starts at offset 0. */
+	if (!E0.is_coff && exclusive_sec && fn_size >= FN_ALIGN_MIN
+	&& E0.secs[E0.cur_text_sec].align < 16)
+		E0.secs[E0.cur_text_sec].align = 16;
 	if (E0.is_coff && e.framed && win_seh)
 		coff_emit_fn_seh(&e, E0.cur_text_sec, fn_start, fn_size);
 
