@@ -1369,6 +1369,10 @@ Payload immediately follows `PionHeader`: `void* obj = (char*)hdr + sizeof(PionH
 Header recovery: `PionHeader* hdr = ((PionHeader*)obj) - 1`.
 
 **Immortal static strings** (`.rodata` string literals): `flags = PION_FLAG_IMMORTAL | PION_FLAG_FROZEN`, `owner_tid = 0`. `pion_rc_inc` / `pion_rc_dec` return immediately in 1 branch — **ZERO heap allocation and ZERO `init` code for string literals!**
+Each object names its literals `$pion_str_<key>_hdr` (the header) and `$pion_cstr_<key>` (NUL-terminated C strings, e.g. panic messages and file names).
+Single-package and Wasm32 builds use a decimal 32-bit FNV-1a `<key>` and keep the data local to the object.
+Native multi-package and per-unit builds emit it as `weak section ".rodata" data` with `<key> = h<32 lowercase hex>`, the first 128 bits of the SHA-256 of the literal's bytes, so the linker keeps one copy of each distinct literal across all objects: ELF `STB_WEAK` + `STV_HIDDEN` in its own `.rodata.<sym>` section (the other copies are reclaimed by `--gc-sections`), a Mach-O private-extern weak definition in `__TEXT,__const`, or a COFF `.rdata` COMDAT with `IMAGE_COMDAT_SELECT_ANY`.
+`vendor/qbe` accepts `weak` data only in the default or a flagless `.rodata` section, never with `export`, `thread`, `common` or a quoted name.
 
 ### 4.1.1 `dyn Trait` Layout (compiler-emitted, no runtime symbols)
 - A `dyn Trait` value is one 64-bit pointer (`l`) to a **16-byte fat-pointer box**, an ordinary RC object whose payload is `{ l data, l vtable }`: `data` is the concrete value in its uniform 64-bit slot (an object pointer, or an `Int`/`Bool`/`Double` bit pattern), `vtable` points to static read-only data.

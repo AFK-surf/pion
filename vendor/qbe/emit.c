@@ -71,10 +71,11 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 			fputs(".section __TEXT,__const", f);
 		} else if (T.windows) {
 			if (n[0] != '"' && n[0] != '\0') {
+				const char *sel = l->weak ? "discard" : "one_only";
 				if (win_seh)
-					fprintf(f, ".section .rdata,\"dr\",one_only,%s", n);
+					fprintf(f, ".section .rdata,\"dr\",%s,%s", sel, n);
 				else
-					fprintf(f, ".section .rdata$%s,\"dr\"\n.linkonce one_only", n);
+					fprintf(f, ".section .rdata$%s,\"dr\"\n.linkonce %s", n, sel);
 			} else {
 				fputs(".section .rdata,\"dr\"", f);
 			}

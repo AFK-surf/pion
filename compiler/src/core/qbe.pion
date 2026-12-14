@@ -132,12 +132,12 @@ pub struct QbeGen {
   vmap_get_or_seen : Map[String, Bool]
   eq_fn_seen : Map[String, Bool]
   strings : Array[String]
-  string_keys : Array[Int64]
-  string_ids : Map[String, Int64]
+  string_keys : Array[String]
+  string_ids : Map[String, String]
   string_used_ids : Map[Int64, Bool]
   cstrings : Array[String]
-  cstring_keys : Array[Int64]
-  cstring_ids : Map[String, Int64]
+  cstring_keys : Array[String]
+  cstring_ids : Map[String, String]
   cstring_used_ids : Map[Int64, Bool]
   enum_consts : Array[QbeEnumConst]
   enum_const_seen : Map[String, Bool]
@@ -10396,41 +10396,98 @@ fn qbe_next_clo_tag(g : QbeGen) -> String {
 }
 
 ///|
-/// Content-addressed non-negative 32-bit decimal ID for `$pion_str_<id>_hdr`
-/// (pure ASCII digits so QBE direct object emitters omit private literal names).
-fn qbe_intern_string(g : QbeGen, s : String) -> Int64 {
+/// Native multi-package / unit builds emit string literals as `weak` read-only
+/// data named by content, so the linker keeps one copy per distinct literal
+/// across all objects. Single-package and Wasm builds keep TU-local literals.
+fn qbe_use_weak_str_lits(g : QbeGen) -> Bool {
+  !g.target_wasm && (g.tc.multi_pkg || g.unit_mode)
+}
+
+///|
+/// Content-addressed literal key: `h<32 lowercase hex>` (128 bits of the
+/// SHA-256 of `s`) for weak literals; otherwise a non-negative 32-bit decimal
+/// FNV-1a ID, probed past collisions (pure ASCII digits so QBE direct object
+/// emitters omit private literal names).
+fn qbe_intern_lit_key(g : QbeGen, s : String, used : Map[Int64, Bool]) -> String {
+  if qbe_use_weak_str_lits(g) {
+    return "h" + slice_str(cas_sha256_hex(s), 0, 32)
+  }
+  let mut id = qbe_fnv1a64(s) & 4294967295L
+  while used.contains(id) {
+    id = (id + 1L) & 4294967295L
+  }
+  used.set(id, true)
+  id.to_string()
+}
+
+///|
+/// Key of `$pion_str_<key>_hdr` for `s` (see `qbe_intern_lit_key`).
+fn qbe_intern_string(g : QbeGen, s : String) -> String {
   match g.string_ids.get(s) {
     Some(id) => id
     None => {
-      let mut id = qbe_fnv1a64(s) & 4294967295L
-      while g.string_used_ids.contains(id) {
-        id = (id + 1L) & 4294967295L
-      }
+      let id = qbe_intern_lit_key(g, s, g.string_used_ids)
       g.strings.push(s)
       g.string_keys.push(id)
       g.string_ids.set(s, id)
-      g.string_used_ids.set(id, true)
       id
     }
   }
 }
 
 ///|
-/// Content-addressed non-negative 32-bit decimal ID for `$pion_cstr_<id>`.
-fn qbe_intern_cstring(g : QbeGen, s : String) -> Int64 {
+/// Key of `$pion_cstr_<key>` for `s` (see `qbe_intern_lit_key`).
+fn qbe_intern_cstring(g : QbeGen, s : String) -> String {
   match g.cstring_ids.get(s) {
     Some(id) => id
     None => {
-      let mut id = qbe_fnv1a64(s) & 4294967295L
-      while g.cstring_used_ids.contains(id) {
-        id = (id + 1L) & 4294967295L
-      }
+      let id = qbe_intern_lit_key(g, s, g.cstring_used_ids)
       g.cstrings.push(s)
       g.cstring_keys.push(id)
       g.cstring_ids.set(s, id)
-      g.cstring_used_ids.set(id, true)
       id
     }
+  }
+}
+
+///|
+/// Emits every interned `$pion_str_<key>_hdr` / `$pion_cstr_<key>` literal
+/// (`weak` when `qbe_use_weak_str_lits`).
+fn qbe_emit_string_tables(out : StringBuilder, g : QbeGen) -> Unit {
+  let lnk = if qbe_use_weak_str_lits(g) {
+    "weak section \".rodata\" data $pion_"
+  } else {
+    "section \".rodata\" data $pion_"
+  }
+  let mut si = 0
+  while si < g.strings.length() {
+    let s = g.strings[si]
+    out.write_string(lnk)
+    out.write_string("str_")
+    out.write_string(g.string_keys[si])
+    out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
+    if qbe_str_is_ascii(s) {
+      out.write_string(s.length().to_string())
+      out.write_string(", ")
+      qbe_emit_ascii_bytes_data(out, s)
+    } else {
+      let bytes = str_to_utf8_ints(s)
+      out.write_string(bytes.length().to_string())
+      out.write_string(", ")
+      qbe_emit_bytes_data(out, bytes)
+    }
+    out.write_string(" }\n")
+    si = si + 1
+  }
+  let mut csi = 0
+  while csi < g.cstrings.length() {
+    out.write_string(lnk)
+    out.write_string("cstr_")
+    out.write_string(g.cstring_keys[csi])
+    out.write_string(" = { ")
+    qbe_emit_str_bytes_data(out, g.cstrings[csi])
+    out.write_string(" }\n")
+    csi = csi + 1
   }
 }
 
@@ -10806,7 +10863,7 @@ fn qbe_resolve_loc(g : QbeGen, sp : Span, what : String) -> (String, Int) {
 }
 
 ///|
-fn qbe_panic_loc(g : QbeGen, sp : Span, what : String) -> (Int64, Int) {
+fn qbe_panic_loc(g : QbeGen, sp : Span, what : String) -> (String, Int) {
   let (file, line) = qbe_resolve_loc(g, sp, what)
   (qbe_intern_cstring(g, file), line)
 }
@@ -16466,7 +16523,7 @@ fn qbe_lookup_expected_trait(g : QbeGen, sp : Span) -> Option[String] {
 }
 
 ///|
-fn qbe_build_int_to_str_radix_fn(msg_id : Int64, file_id : Int64) -> String {
+fn qbe_build_int_to_str_radix_fn(msg_id : String, file_id : String) -> String {
   let sb = StringBuilder()
   sb.write_string("function l $__pion_int_to_str_radix(l %v, l %radix, w %is_signed) {\n")
   sb.write_string("@start\n")
@@ -21220,35 +21277,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
     eci = eci + 1
   }
 
-  let mut si = 0
-  while si < g.strings.length() {
-    let s = g.strings[si]
-    out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(g.string_keys[si].to_string())
-    out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    if qbe_str_is_ascii(s) {
-      out.write_string(s.length().to_string())
-      out.write_string(", ")
-      qbe_emit_ascii_bytes_data(out, s)
-    } else {
-      let bytes = str_to_utf8_ints(s)
-      out.write_string(bytes.length().to_string())
-      out.write_string(", ")
-      qbe_emit_bytes_data(out, bytes)
-    }
-    out.write_string(" }\n")
-    si = si + 1
-  }
-
-  let mut csi = 0
-  while csi < g.cstrings.length() {
-    out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(g.cstring_keys[csi].to_string())
-    out.write_string(" = { ")
-    qbe_emit_str_bytes_data(out, g.cstrings[csi])
-    out.write_string(" }\n")
-    csi = csi + 1
-  }
+  qbe_emit_string_tables(out, g)
 
   if has_init && needs_guard {
     out.write_string("data ")
@@ -23286,35 +23315,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     eci = eci + 1
   }
 
-  let mut si = 0
-  while si < g.strings.length() {
-    let s = g.strings[si]
-    out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(g.string_keys[si].to_string())
-    out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    if qbe_str_is_ascii(s) {
-      out.write_string(s.length().to_string())
-      out.write_string(", ")
-      qbe_emit_ascii_bytes_data(out, s)
-    } else {
-      let bytes = str_to_utf8_ints(s)
-      out.write_string(bytes.length().to_string())
-      out.write_string(", ")
-      qbe_emit_bytes_data(out, bytes)
-    }
-    out.write_string(" }\n")
-    si = si + 1
-  }
-
-  let mut csi = 0
-  while csi < g.cstrings.length() {
-    out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(g.cstring_keys[csi].to_string())
-    out.write_string(" = { ")
-    qbe_emit_str_bytes_data(out, g.cstrings[csi])
-    out.write_string(" }\n")
-    csi = csi + 1
-  }
+  qbe_emit_string_tables(out, g)
 
   if emit_pkg_unit_init_all {
     out.write_string("data ")
@@ -23769,35 +23770,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     eci = eci + 1
   }
 
-  let mut si = 0
-  while si < g.strings.length() {
-    let s = g.strings[si]
-    out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(g.string_keys[si].to_string())
-    out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    if qbe_str_is_ascii(s) {
-      out.write_string(s.length().to_string())
-      out.write_string(", ")
-      qbe_emit_ascii_bytes_data(out, s)
-    } else {
-      let bytes = str_to_utf8_ints(s)
-      out.write_string(bytes.length().to_string())
-      out.write_string(", ")
-      qbe_emit_bytes_data(out, bytes)
-    }
-    out.write_string(" }\n")
-    si = si + 1
-  }
-
-  let mut csi = 0
-  while csi < g.cstrings.length() {
-    out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(g.cstring_keys[csi].to_string())
-    out.write_string(" = { ")
-    qbe_emit_str_bytes_data(out, g.cstrings[csi])
-    out.write_string(" }\n")
-    csi = csi + 1
-  }
+  qbe_emit_string_tables(out, g)
 
   if has_init && needs_guard {
     out.write_string("data ")
@@ -24193,7 +24166,7 @@ pub fn emit_qbe_benches_target(
   let sid_run = qbe_intern_string(g, "--run")
   let sid_prof = qbe_intern_string(g, "--prof-win")
   let sid_prefix = qbe_intern_string(g, "PION_BENCH_US ")
-  let bench_line_sids : Array[Int64] = []
+  let bench_line_sids : Array[String] = []
   bi = 0
   while bi < bench_names.length() {
     bench_line_sids.push(qbe_intern_string(g, bi.to_string() + "\t" + bench_names[bi]))
@@ -24229,35 +24202,7 @@ pub fn emit_qbe_benches_target(
     eci = eci + 1
   }
 
-  let mut si = 0
-  while si < g.strings.length() {
-    let s = g.strings[si]
-    out.write_string("section \".rodata\" data $pion_str_")
-    out.write_string(g.string_keys[si].to_string())
-    out.write_string("_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l ")
-    if qbe_str_is_ascii(s) {
-      out.write_string(s.length().to_string())
-      out.write_string(", ")
-      qbe_emit_ascii_bytes_data(out, s)
-    } else {
-      let bytes = str_to_utf8_ints(s)
-      out.write_string(bytes.length().to_string())
-      out.write_string(", ")
-      qbe_emit_bytes_data(out, bytes)
-    }
-    out.write_string(" }\n")
-    si = si + 1
-  }
-
-  let mut csi = 0
-  while csi < g.cstrings.length() {
-    out.write_string("section \".rodata\" data $pion_cstr_")
-    out.write_string(g.cstring_keys[csi].to_string())
-    out.write_string(" = { ")
-    qbe_emit_str_bytes_data(out, g.cstrings[csi])
-    out.write_string(" }\n")
-    csi = csi + 1
-  }
+  qbe_emit_string_tables(out, g)
 
   if has_init && needs_guard {
     out.write_string("data ")

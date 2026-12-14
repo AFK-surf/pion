@@ -1097,3 +1097,60 @@ test "reach: weak function round-trip, cross-chunk edge penetration, and cross-u
   let fp_mu_2 = run_multi_unit(make_u_b("%y =w add %x, 7\n    ret %y"))
   assert_true(fp_mu_1 != fp_mu_2, "caller fp must cover all cross-unit weak copies' transitive deps")
 }
+
+///|
+test "reach: weak content-named rodata literals (W data nodes, h<32 hex> noline, cross-unit dedup)" {
+  let key = "0123456789abcdef0123456789abcdef"
+  // 1. Single-line and multi-line `weak section ".rodata" data` are W data nodes.
+  let ssa_d =
+    "weak section \".rodata\" data $pion_str_h" + key + "_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 2, b \"hi\" }\n" +
+    "weak section \".rodata\" data $pion_cstr_h" + key + " = {\n  b \"x\", b 0\n}\n" +
+    "export section \".rodata\" data $pion_pub = { l $pion_str_h" + key + "_hdr + 24 }\n"
+  let u_d = reach_scan_ssa(ssa_d, "kd")
+  assert_eq(u_d.nodes.length(), 3)
+  assert_eq(u_d.nodes[0].kind, "D")
+  assert_eq(u_d.nodes[0].is_weak, true)
+  assert_eq(u_d.nodes[0].is_export, false)
+  assert_eq(u_d.nodes[1].kind, "D")
+  assert_eq(u_d.nodes[1].is_weak, true)
+  assert_eq(u_d.nodes[2].is_weak, false)
+  assert_eq(u_d.nodes[2].is_export, true)
+  let enc = reach_encode_unit(u_d)
+  assert_true(enc.contains("N\tD\tW\tpion_str_h" + key + "_hdr\t"), enc)
+  assert_true(enc.contains("N\tD\tW\tpion_cstr_h" + key + "\t"), enc)
+  // 2. `noline`: the panic line number after a `h<32 hex>` cstring key (plain and
+  //    chunk-promoted) is erased; a malformed key keeps the line in the hash.
+  let mk = fn(file_sym : String, line : String) -> String {
+    "function $pion_test_fn_0() {\n@start\n    call $pion_panic(l $pion_cstr_1, l " + file_sym + ", w " + line + ")\n    ret\n}\n"
+  }
+  let plain = "$pion_cstr_h" + key
+  let promoted = "$pion_pkg_u0badf00d_pion_cstr_h" + key
+  let bad = "$pion_cstr_h" + slice_str(key, 0, 31) + "g"
+  let h = fn(ssa : String) -> String { reach_scan_ssa(ssa, "k").nodes[0].body_hash }
+  assert_true(h(mk(plain, "42")) == h(mk(plain, "108")), "plain h-key noline")
+  assert_true(h(mk(promoted, "42")) == h(mk(promoted, "108")), "promoted h-key noline")
+  assert_true(h(mk(bad, "42")) != h(mk(bad, "108")), "malformed key must not erase the line")
+  // 3. The same weak literal defined in two units is not a duplicate export, and
+  //    a function referencing it reaches every copy.
+  let lit = "weak section \".rodata\" data $pion_str_h" + key + "_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 2, b \"hi\" }\n"
+  let u_a = lit + "function $pion_test_fn_0() {\n@start\n    %s =l add $pion_str_h" + key + "_hdr, 24\n    ret\n}\nexport function w $main(w %argc, l %argv) {\n@start\n    ret 0\n}\n"
+  let units = [
+    ReachBoundUnit::{ stable_pkg_id: "app", logical_unit_id: "testobj", chunk_idx: 0, unit: reach_scan_ssa(u_a, "ka") },
+    ReachBoundUnit::{ stable_pkg_id: "lib", logical_unit_id: "lib", chunk_idx: 0, unit: reach_scan_ssa(lit, "kb") },
+  ]
+  let fp_of = fn(us : Array[ReachBoundUnit]) -> String {
+    match reach_compute_pkg_fingerprints(us, 0, ["t0"], false, [], false) {
+      Ok(v) => v.test_fps[0]
+      Err(e) => panic("duplicate weak literal across units must not fail: " + e)
+    }
+  }
+  let fp_two = fp_of(units)
+  // 4. Another identical copy in an unrelated unit leaves the caller's fp alone;
+  //    a copy with different bytes under the same name changes it.
+  let lit_other = "weak section \".rodata\" data $pion_str_h" + key + "_hdr = align 8 { w 0, w 0, w 1, h 1, h 3, l 0, l 2, b \"hj\" }\n"
+  let bound = fn(pkg : String, ssa : String) -> ReachBoundUnit {
+    ReachBoundUnit::{ stable_pkg_id: pkg, logical_unit_id: "lib", chunk_idx: 0, unit: reach_scan_ssa(ssa, "k" + pkg) }
+  }
+  assert_eq(fp_of([units[0], units[1], bound("lib2", lit)]), fp_two)
+  assert_true(fp_of([units[0], units[1], bound("lib2", lit_other)]) != fp_two, "a differing weak copy must change the fp")
+}

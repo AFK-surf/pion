@@ -1743,4 +1743,5 @@ for bad_flt in "d_f" "d_1.0e" "d_0x" "d_+" "d_infx" "d_nan(abc" "d_," "d_  foo";
 done
 echo "p100 parse_bad_float_literals (8 negative cases): OK"
 sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color)"
+PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata)"

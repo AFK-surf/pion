@@ -1512,6 +1512,8 @@ parsedat(void cb(Dat *), Lnk *lnk)
 	if (nextnl() != Tglo || nextnl() != Teq)
 		err("data name, then = expected");
 	name = pstrdup(PFn, tokval.str);
+	if (lnk->weak && name[0] == '"')
+		err("weak data cannot have quoted name");
 	t = nextnl();
 	lnk->align = 8;
 	if (t == Talign) {
@@ -1609,10 +1611,17 @@ parselnk(Lnk *lnk)
 				err("only non-thread symbols may have weak linkage");
 			if (lnk->weak && lnk->common)
 				err("cannot combine common and weak linkage");
-			if (lnk->weak && lnk->sec)
+			if (lnk->weak && t != Tfunc && t != Tdata)
+				err("only function and data may have weak linkage");
+			if (lnk->weak && t == Tfunc && lnk->sec)
 				err("cannot combine section and weak linkage");
-			if (lnk->weak && t != Tfunc)
-				err("only function may have weak linkage");
+			/* Weak data: identical read-only literals defined in several
+			 * objects (one copy kept by the linker), so only the default
+			 * sections or a flagless `.rodata`. */
+			if (lnk->weak && t == Tdata && lnk->sec
+			&& (lnk->secf || (strcmp(lnk->sec, ".rodata") != 0
+			&& strcmp(lnk->sec, "\".rodata\"") != 0)))
+				err("weak data must use the default or .rodata section");
 			if (t == Tfunc && lnk->thread)
 				err("only data may have thread linkage");
 			if (haslnk && t != Tdata && t != Tfunc)

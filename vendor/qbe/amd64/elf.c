@@ -3181,6 +3181,14 @@ coff_resolve_custom_sec(const char *sec_str, const char *secf_str, int is_code)
 	return idx;
 }
 
+/* A weak data definition is one of several identical copies across objects:
+ * the linker keeps any one (IMAGE_COMDAT_SELECT_ANY). */
+static uint8_t
+coff_dat_comdat_sel(void)
+{
+	return E0.dat_lnk.weak ? IMAGE_COMDAT_SELECT_ANY : IMAGE_COMDAT_SELECT_NODUPLICATES;
+}
+
 static int
 coff_dat_open_sec(int default_sec)
 {
@@ -3195,7 +3203,7 @@ coff_dat_open_sec(int default_sec)
 		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 		if (is_named) {
 			sec_idx = coff_add_sec(".rdata", fl | IMAGE_SCN_LNK_COMDAT, al, 0);
-			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+			E0.secs[sec_idx].coff_comdat_sel = coff_dat_comdat_sel();
 		} else {
 			sec_idx = coff_shared_sec(&E0.coff_rdata_sec, ".rdata", fl, al, 0);
 		}
@@ -3205,7 +3213,7 @@ coff_dat_open_sec(int default_sec)
 		uint32_t fl = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 		if (is_named) {
 			sec_idx = coff_add_sec(".bss", fl | IMAGE_SCN_LNK_COMDAT, al, 1);
-			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+			E0.secs[sec_idx].coff_comdat_sel = coff_dat_comdat_sel();
 		} else {
 			sec_idx = coff_shared_sec(&E0.coff_bss_sec, ".bss", fl, al, 1);
 		}
@@ -3213,7 +3221,7 @@ coff_dat_open_sec(int default_sec)
 		uint32_t fl = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 		if (is_named) {
 			sec_idx = coff_add_sec(".data", fl | IMAGE_SCN_LNK_COMDAT, al, 0);
-			E0.secs[sec_idx].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
+			E0.secs[sec_idx].coff_comdat_sel = coff_dat_comdat_sel();
 		} else {
 			sec_idx = coff_shared_sec(&E0.coff_data_sec, ".data", fl, al, 0);
 		}
@@ -3222,7 +3230,10 @@ coff_dat_open_sec(int default_sec)
 	sec_align(sec_idx, al);
 	E0.dat_start_off = sec_size(&E0.secs[sec_idx]);
 	E0.dat_sym_idx = sym_define(E0.dat_name, sec_idx, E0.dat_start_off, E0.dat_lnk.export, STT_OBJECT);
-	if (E0.secs[sec_idx].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES)
+	if (E0.dat_lnk.weak)
+		E0.syms[E0.dat_sym_idx].is_weak = 1;
+	if (E0.secs[sec_idx].coff_comdat_sel == IMAGE_COMDAT_SELECT_NODUPLICATES ||
+	    E0.secs[sec_idx].coff_comdat_sel == IMAGE_COMDAT_SELECT_ANY)
 		E0.secs[sec_idx].coff_comdat_sym = (int)E0.dat_sym_idx;
 	return sec_idx;
 }
@@ -3260,7 +3271,8 @@ dat_open_sec(int default_sec)
 			make_subsec_name(sname, sizeof sname, ".bss.", E0.dat_name);
 			sec_idx = add_sec(sname, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, al, 1);
 		}
-		if ((default_sec == SEC_RODATA || default_sec == SEC_DATA) && !E0.dat_lnk.export)
+		if ((default_sec == SEC_RODATA || default_sec == SEC_DATA) &&
+		    !E0.dat_lnk.export && !E0.dat_lnk.weak)
 			E0.secs[sec_idx].private_literal = is_literal_label(E0.dat_name);
 	}
 
@@ -3268,6 +3280,8 @@ dat_open_sec(int default_sec)
 	E0.dat_start_off = sec_size(&E0.secs[sec_idx]);
 	uint8_t st_type = E0.dat_lnk.thread ? STT_TLS : STT_OBJECT;
 	E0.dat_sym_idx = sym_define(E0.dat_name, sec_idx, E0.dat_start_off, E0.dat_lnk.export, st_type);
+	if (E0.dat_lnk.weak)
+		E0.syms[E0.dat_sym_idx].is_weak = 1;
 	return sec_idx;
 }
 
