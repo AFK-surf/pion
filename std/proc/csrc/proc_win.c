@@ -49,7 +49,7 @@ typedef struct {
     int is_pty;
     int new_group; /* CREATE_NEW_PROCESS_GROUP: Ctrl+Break can target it */
     int term_reported; /* child_wait_event returned the termination signal */
-    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn` / `start`). */
+    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn` / `start` / PTY input). */
     int stdin_ovl;
     int reaped;
     int exit_kind;
@@ -1216,7 +1216,7 @@ void *pion_proc_pty_spawn(
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
     const char *const *env_unset_keys, int32_t env_unset_count,
-    int32_t clear_env,
+    int32_t clear_env, int32_t kill_group_on_reap,
     char *err_buf, int32_t err_cap) {
 
     ensure_init();
@@ -1248,8 +1248,10 @@ void *pion_proc_pty_spawn(
 
     HANDLE pty_in_rd = NULL, pty_in_wr = NULL;
     HANDLE pty_out_rd = NULL, pty_out_wr = NULL;
-    int piped = CreatePipe(&pty_in_rd, &pty_in_wr, NULL, 0);
-    if (!piped) set_win_err(err_buf, err_cap, "conpty pipe failed", GetLastError());
+    /* Input: our write end is an overlapped named pipe (pty_write_timeout
+     * waits on it and cancels), ConPTY's read end an ordinary synchronous
+     * handle, as for a child_spawn child's stdin. */
+    int piped = create_overlapped_write_pipe(&pty_in_wr, &pty_in_rd, err_buf, err_cap);
     if (!piped || !create_overlapped_read_pipe(&pty_out_rd, &pty_out_wr, err_buf, err_cap)) {
         if (pty_in_rd) CloseHandle(pty_in_rd); if (pty_in_wr) CloseHandle(pty_in_wr);
         if (pty_out_rd) CloseHandle(pty_out_rd); if (pty_out_wr) CloseHandle(pty_out_wr);
@@ -1320,11 +1322,24 @@ void *pion_proc_pty_spawn(
     }
 
     HANDLE job = create_kill_job();
+    DWORD job_err = job ? 0 : GetLastError();
     if (job) {
         if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            job_err = GetLastError();
             CloseHandle(job);
             job = NULL;
         }
+    }
+    if (!job && kill_group_on_reap) {
+        /* As register_child: no handle without the guarantee asked for; the
+         * child is still suspended, so it is ended before it ran. */
+        TerminateProcess(pi.hProcess, 137);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
+        g_close_conpty(hpc);
+        set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
+        return NULL;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -1349,6 +1364,8 @@ void *pion_proc_pty_spawn(
     p->h_stderr = NULL;
     p->h_pty = hpc;
     p->is_pty = 1;
+    p->stdin_ovl = 1;
+    p->kill_group_on_reap = kill_group_on_reap != 0;
 
     void *handle = slot_register(p);
     if (!handle) {
@@ -1455,8 +1472,15 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
     return -2;
 }
 
-int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
-                        char *err_buf, int32_t err_cap) {
+/* Writes to the child's stdin pipe or the ConPTY input (both our overlapped
+ * named-pipe ends). `timeout_ms < 0` blocks until the write completes.
+ * `timeout_ms >= 0` (PTY only) waits at most that long; past it the write is
+ * cancelled (CancelIoEx) and GetOverlappedResult(..., TRUE) waits for the
+ * kernel to give `ov` and `buf` back before anything is freed: bytes it took
+ * before the cancel are returned as written, none is a `TimedOut` record.
+ * -1 with a record in `err_buf` on error. */
+int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
+                                char *err_buf, int32_t err_cap) {
     if (len < 0) { set_err(err_buf, err_cap, BADARG, "negative write length"); return -1; }
     if (len == 0) return 0;
     if (!buf) { set_err(err_buf, err_cap, BADARG, "null write buffer"); return -1; }
@@ -1467,16 +1491,21 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
     EnterCriticalSection(&p->cs);
     HANDLE fh = p->h_stdin;
     int ovl = p->stdin_ovl;
+    int is_pty = p->is_pty;
     LeaveCriticalSection(&p->cs);
 
     if (!fh) {
-        set_err(err_buf, err_cap, BADARG, "stdin is closed");
+        set_err(err_buf, err_cap, BADARG, is_pty ? "pty is closed" : "stdin is closed");
+        proc_release(p);
+        return -1;
+    }
+    if (timeout_ms >= 0 && (!is_pty || !ovl)) {
+        set_err(err_buf, err_cap, BADARG, "a write timeout is only for a PTY");
         proc_release(p);
         return -1;
     }
     DWORD written = 0;
     if (ovl) {
-        /* Blocking write on the overlapped stdin pipe: issue, then wait. */
         OVERLAPPED ov;
         memset(&ov, 0, sizeof(ov));
         ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -1486,11 +1515,41 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
             return -1;
         }
         BOOL ok = WriteFile(fh, buf, (DWORD)len, &written, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(fh, &ov, &written, TRUE);
         DWORD e = ok ? 0 : GetLastError();
+        int timed_out = 0;
+        if (!ok && e == ERROR_IO_PENDING) {
+            if (timeout_ms < 0) {
+                ok = GetOverlappedResult(fh, &ov, &written, TRUE);
+                e = ok ? 0 : GetLastError();
+            } else {
+                DWORD wr = WaitForSingleObject(ov.hEvent, (DWORD)timeout_ms);
+                if (wr == WAIT_OBJECT_0) {
+                    ok = GetOverlappedResult(fh, &ov, &written, FALSE);
+                    e = ok ? 0 : GetLastError();
+                } else {
+                    /* WAIT_TIMEOUT, or a failed wait (its own error is the one
+                     * reported): either way cancel, then wait until the kernel
+                     * is done with `ov` and `buf`. */
+                    DWORD wait_err = wr == WAIT_TIMEOUT ? 0 : GetLastError();
+                    if (wr != WAIT_TIMEOUT && wait_err == 0) wait_err = ERROR_GEN_FAILURE;
+                    (void)CancelIoEx(fh, &ov);
+                    ok = GetOverlappedResult(fh, &ov, &written, TRUE);
+                    e = ok ? 0 : GetLastError();
+                    if (!ok && e == ERROR_OPERATION_ABORTED) {
+                        if (wr == WAIT_TIMEOUT) timed_out = 1;
+                        else e = wait_err;
+                    }
+                }
+            }
+        }
         CloseHandle(ov.hEvent);
+        if (!ok && written > 0) ok = TRUE; /* taken before the cancel */
         if (!ok) {
-            set_win_err(err_buf, err_cap, "WriteFile failed", e);
+            if (timed_out) {
+                set_errf(err_buf, err_cap, PION_IOERR_TIMED_OUT, 0, "pty write timed out after %d ms", (int)timeout_ms);
+            } else {
+                set_win_err(err_buf, err_cap, "WriteFile failed", e);
+            }
             proc_release(p);
             return -1;
         }
@@ -1501,6 +1560,11 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
     }
     proc_release(p);
     return (int32_t)written;
+}
+
+int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
+                        char *err_buf, int32_t err_cap) {
+    return pion_proc_write_timeout(h, buf, len, -1, err_buf, err_cap);
 }
 
 void pion_proc_close_stdin(void *h) {

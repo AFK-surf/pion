@@ -1159,7 +1159,7 @@ void *pion_proc_pty_spawn(
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
     const char *const *env_unset_keys, int32_t env_unset_count,
-    int32_t clear_env,
+    int32_t clear_env, int32_t kill_group_on_reap,
     char *err_buf, int32_t err_cap) {
 
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
@@ -1198,7 +1198,13 @@ void *pion_proc_pty_spawn(
         free_str_vec(c_argv);
         return NULL;
     }
-    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+    /* Our end is non-blocking, so pty_write_timeout / pty_read_timeout can
+     * bound a call; the blocking calls wait in poll() on EAGAIN (never a busy
+     * loop). The flag is on the master's open file description only: the
+     * child's terminal (the slave) is not affected. */
+    int mfl = fcntl(master, F_GETFL);
+    if (mfl < 0 || fcntl(master, F_SETFL, mfl | O_NONBLOCK) != 0 ||
+        grantpt(master) != 0 || unlockpt(master) != 0) {
         set_errno_err(err_buf, err_cap, "pty setup failed", errno);
         close(master);
         free(exec_path);
@@ -1334,6 +1340,8 @@ void *pion_proc_pty_spawn(
     p->pid = pid;
     p->pgid = pid;
     p->is_pty = 1;
+    /* The child leads its own session and process group (setsid above). */
+    p->kill_group_on_reap = kill_group_on_reap != 0;
     p->stdin_fd = -1;
     p->stdout_fd = -1;
     p->stderr_fd = -1;
@@ -1436,6 +1444,24 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
                     proc_release(p);
                     return -1;
                 }
+                if (timeout_ms < 0) {
+                    /* A non-blocking fd (the PTY master) read without a
+                     * deadline: wait for data in poll(), never spin. */
+                    struct pollfd pfd;
+                    pfd.fd = fd;
+                    pfd.events = POLLIN;
+                    pfd.revents = 0;
+                    int pr = poll(&pfd, 1, -1);
+                    if (pr < 0 && errno != EINTR) {
+                        set_errno_err(err_buf, err_cap, "poll failed", errno);
+                        proc_release(p);
+                        return -2;
+                    }
+                    if (pr > 0 && !(pfd.revents & POLLIN) && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                        proc_release(p);
+                        return 0; /* EOF */
+                    }
+                }
                 continue;
             }
             set_errno_err(err_buf, err_cap, "read failed", errno);
@@ -1447,8 +1473,22 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
     }
 }
 
-int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
-                        char *err_buf, int32_t err_cap) {
+/* Writes to the child's stdin (a pipe) or to the PTY.
+ * stdin pipe (a blocking fd): one write(), retried on EINTR; `timeout_ms`
+ * must be < 0 (a deadline is only for a PTY).
+ * PTY (the master is non-blocking): poll() comes before every write(), so a
+ * hang-up is seen before anything is written. POLLHUP (with or without
+ * POLLOUT: Linux reports both once nothing holds the slave, and a write()
+ * then "succeeds" into a terminal nobody reads, or says EAGAIN) is `EIO`;
+ * POLLERR / POLLNVAL go to write(), which reports the kernel's error.
+ * `timeout_ms < 0` waits in poll() as long as it takes and writes all of
+ * `buf`. `timeout_ms >= 0` waits at most that long on the monotonic clock
+ * (0, or a deadline already passed: one look) and returns what fits then
+ * (1..len) without waiting again; no room is a `TimedOut` record.
+ * Bytes written before an error or the deadline are returned as the count
+ * (the error comes back on the next call). -1 with a record in `err_buf`. */
+int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
+                                char *err_buf, int32_t err_cap) {
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     if (len < 0) {
         set_err(err_buf, err_cap, BADARG, "negative write length");
@@ -1467,26 +1507,105 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
     }
 
     pthread_mutex_lock(&p->mu);
-    int fd = p->is_pty ? p->pty_fd : p->stdin_fd;
+    int is_pty = p->is_pty;
+    int fd = is_pty ? p->pty_fd : p->stdin_fd;
     pthread_mutex_unlock(&p->mu);
 
     if (fd < 0) {
-        set_err(err_buf, err_cap, BADARG, "stdin is closed");
+        set_err(err_buf, err_cap, BADARG, is_pty ? "pty is closed" : "stdin is closed");
         proc_release(p);
         return -1;
     }
-
-    while (1) {
-        ssize_t n = write(fd, buf, (size_t)len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            set_errno_err(err_buf, err_cap, "write failed", errno);
+    if (!is_pty) {
+        if (timeout_ms >= 0) {
+            set_err(err_buf, err_cap, BADARG, "a write timeout is only for a PTY");
             proc_release(p);
             return -1;
         }
-        proc_release(p);
-        return (int32_t)n;
+        for (;;) {
+            ssize_t n = write(fd, buf, (size_t)len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                set_errno_err(err_buf, err_cap, "write failed", errno);
+                proc_release(p);
+                return -1;
+            }
+            proc_release(p);
+            return (int32_t)n;
+        }
     }
+
+    int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
+    int32_t done = 0;
+    int err = 0;              /* errno to report (0: none) */
+    const char *what = NULL;  /* its context */
+    int last_look = 0;        /* the deadline has passed: the next poll() is the last */
+    for (;;) {
+        int rem = -1;
+        if (timeout_ms >= 0) {
+            if (done > 0 || timeout_ms == 0 || last_look) {
+                rem = 0;
+            } else {
+                int64_t left = deadline - monotonic_ms();
+                rem = left <= 0 ? 0 : (left > (int64_t)INT_MAX ? INT_MAX : (int)left);
+            }
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            err = errno;
+            what = "poll failed";
+            break;
+        }
+        if (pfd.revents & POLLHUP) {
+            err = EIO;
+            what = "write failed: the terminal was hung up";
+            break;
+        }
+        if (pr == 0) break; /* no room by the deadline */
+        ssize_t n = write(fd, buf + done, (size_t)(len - done));
+        if (n > 0) {
+            done += (int32_t)n;
+            if (done == len) break;
+            continue; /* a bounded call takes what fits now (rem 0), then returns */
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            err = errno;
+            what = "write failed";
+            break;
+        }
+        if (!(pfd.revents & POLLOUT)) {
+            /* POLLERR / POLLNVAL and still EAGAIN: never a wait or a loop. */
+            err = EIO;
+            what = "write failed";
+            break;
+        }
+        /* EAGAIN although poll() said POLLOUT (a race with another writer, or
+         * room smaller than asked for). Without time left: one more look
+         * (rem 0), which tells a hang-up from a full terminal, then stop. */
+        if (timeout_ms >= 0) {
+            if (last_look || done > 0) break;
+            if (timeout_ms == 0 || deadline - monotonic_ms() <= 0) last_look = 1;
+        }
+    }
+    proc_release(p);
+    if (done > 0) return done;
+    if (err != 0) {
+        set_errno_err(err_buf, err_cap, what, err);
+        return -1;
+    }
+    set_errf(err_buf, err_cap, PION_IOERR_TIMED_OUT, 0, "pty write timed out after %d ms", (int)timeout_ms);
+    return -1;
+}
+
+int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
+                        char *err_buf, int32_t err_cap) {
+    return pion_proc_write_timeout(h, buf, len, -1, err_buf, err_cap);
 }
 
 void pion_proc_close_stdin(void *h) {

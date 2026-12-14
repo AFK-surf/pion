@@ -183,6 +183,7 @@ extern "C" fn c_proc_pty_spawn(
   env_unset_keys : Ptr,
   env_unset_count : Int,
   clear_env : Int,
+  kill_group_on_reap : Int,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_proc_pty_spawn"
@@ -199,13 +200,14 @@ extern "C" fn c_proc_read(
   err_cap : Int,
 ) -> Int = "pion_proc_read"
 
-extern "C" fn c_proc_write(
+extern "C" fn c_proc_write_timeout(
   h : Ptr,
   buf : Ptr,
   len : Int,
+  timeout_ms : Int,
   err_buf : Ptr,
   err_cap : Int,
-) -> Int = "pion_proc_write"
+) -> Int = "pion_proc_write_timeout"
 
 extern "C" fn c_proc_close_stdin(h : Ptr) -> Unit = "pion_proc_close_stdin"
 
@@ -307,9 +309,10 @@ pub enum Stdio {
 /// `SIGKILL` to the group while the child is still an unreaped zombie, so the
 /// group id cannot belong to anyone else; Windows `TerminateJobObject` on
 /// its Job Object. The status reported is the child's own. It needs a group
-/// of its own (`new_process_group: true`, or `child_spawn`, which always
-/// makes one) and a `Child` (`start`, `output`, `child_spawn`,
-/// `child_spawn_inherit`, `exec_inherit`); anything else is `InvalidInput`.
+/// of its own (`new_process_group: true`, or `child_spawn` / `pty_spawn`,
+/// which always make one) and a handle this process reaps (`start`,
+/// `output`, `child_spawn`, `child_spawn_inherit`, `exec_inherit`,
+/// `pty_spawn`); anything else is `InvalidInput`.
 /// A child reaped by someone else (`SIGCHLD` ignored, another `waitpid(-1)`)
 /// gets nothing sent. A stopped child (`SIGSTOP`, or `SIGTTIN` reading a
 /// terminal it does not own) has not exited: it is not reaped and its group
@@ -502,6 +505,12 @@ fn read_stream_impl(
 }
 
 fn write_stream_impl(handle : Ptr, data : Bytes) -> Result[Int, ioerr::IoError] {
+  write_timeout_impl(handle, data, -1)
+}
+
+/// `timeout_ms < 0`: blocks until all of `data` is written. `>= 0` (PTY
+/// only): what fits by the deadline, at least 1 byte, else `TimedOut`.
+fn write_timeout_impl(handle : Ptr, data : Bytes, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
   let len = data.length()
   if len == 0 {
     return Ok(0)
@@ -509,7 +518,7 @@ fn write_stream_impl(handle : Ptr, data : Bytes) -> Result[Int, ioerr::IoError] 
   let buf = ptr_alloc(len.to_int64())
   bytes_copy_to_ptr(data, 0, buf, len)
   let err_buf = new_err_buf()
-  let n = c_proc_write(handle, buf, len, err_buf, ERR_BUF_CAP)
+  let n = c_proc_write_timeout(handle, buf, len, timeout_ms, err_buf, ERR_BUF_CAP)
   if n >= 0 {
     ptr_free(buf)
     ptr_free(err_buf)
@@ -680,7 +689,7 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   }
   if opts.kill_group_on_reap {
     if mode == LAUNCH_EXEC || mode == LAUNCH_DETACHED {
-      return Err(invalid("kill_group_on_reap is only for a Child this process reaps (start, output, child_spawn, child_spawn_inherit, exec_inherit)"))
+      return Err(invalid("kill_group_on_reap is only for a child this process reaps (start, output, child_spawn, child_spawn_inherit, exec_inherit, pty_spawn)"))
     }
     if mode != LAUNCH_PIPED && !opts.new_process_group {
       return Err(invalid("kill_group_on_reap needs new_process_group: true (the child would share this process's group)"))
@@ -1977,9 +1986,6 @@ fn pty_spawn_impl(
   if has_redirect(opts) {
     return Err(invalid("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported"))
   }
-  if opts.kill_group_on_reap {
-    return Err(invalid("kill_group_on_reap is not supported for pty_spawn"))
-  }
   if opts.keep_tree_on_close {
     return Err(invalid("keep_tree_on_close is not supported for pty_spawn"))
   }
@@ -2001,6 +2007,7 @@ fn pty_spawn_impl(
   let unset_ptr = alloc_cstr_array(opts.env_unset)
   let err_buf = new_err_buf()
   let clear_flag = if opts.clear_env { 1 } else { 0 }
+  let kill_flag = if opts.kill_group_on_reap { 1 } else { 0 }
   let h = c_proc_pty_spawn(
     argv_ptr,
     argv.length(),
@@ -2013,6 +2020,7 @@ fn pty_spawn_impl(
     unset_ptr,
     opts.env_unset.length(),
     clear_flag,
+    kill_flag,
     err_buf,
     ERR_BUF_CAP,
   )
@@ -2029,6 +2037,11 @@ fn pty_spawn_impl(
 }
 
 /// Spawns a child process attached to a new pseudo-terminal (PTY / ConPTY).
+/// The child leads a new session and process group (POSIX) and runs in a
+/// kill-on-close Job Object (Windows), so `SpawnOptions.kill_group_on_reap`
+/// applies as for a `Child`: whatever is left of that group / job is killed
+/// when `pty_wait`, `pty_try_wait` or `pty_close` reaps the child.
+/// `keep_tree_on_close` and any `Stdio` but `Inherit` are `InvalidInput`.
 pub fn pty_spawn(
   w : World,
   argv : Array[String],
@@ -2066,6 +2079,24 @@ pub fn pty_write(w : World, pty : PtyChild, data : Bytes) -> Result[Int, ioerr::
 
 pub fn pty_write_str(w : World, pty : PtyChild, data : String) -> Result[Int, ioerr::IoError] {
   pty_write(w, pty, data.to_bytes())
+}
+
+/// `pty_write` with a deadline, for a child that may not be reading its
+/// terminal: waits at most `timeout_ms` (monotonic clock) for room in the
+/// PTY's input, writes what fits and returns that count (`1..data.length()`;
+/// call again for the rest). No room by then is `Err` with kind `TimedOut`
+/// (`timeout_ms == 0`: no room right now), and nothing was written. Empty
+/// `data` is `Ok(0)`; `timeout_ms < 0` is `pty_write` (blocks until all is
+/// written). A closed terminal or a child gone is that error (`EIO`,
+/// `BrokenPipe`, ...), never `TimedOut`. Windows: the pending write is
+/// cancelled at the deadline (bytes the pipe took before are counted).
+pub fn pty_write_timeout(w : World, pty : PtyChild, data : Bytes, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  write_timeout_impl(pty.handle, data, timeout_ms)
+}
+
+pub fn pty_write_str_timeout(w : World, pty : PtyChild, data : String, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  pty_write_timeout(w, pty, data.to_bytes(), timeout_ms)
 }
 
 fn pty_resize_impl(handle : Ptr, cols : Int, rows : Int) -> Result[Unit, ioerr::IoError] {

@@ -3712,7 +3712,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `OutputOptions` works the same way from `output_options()`), `ReadChunk` (`Data(Bytes)` / `Timeout` / `Eof`), `ExitStatus` (`Exited(Int)` / `Signaled(Int)`), `child_spawn` + independent piped `stdin`/`stdout`/`stderr` streaming & timeout reads, `child_try_wait`/`child_wait`, process-tree cleanup (`child_terminate_tree`/`child_kill_tree` via POSIX `-pgid` and Windows Job Objects), inherit mode — `child_spawn_inherit(w, argv, opts) -> Result[Child, IoError]` and `exec_inherit(w, argv, opts) -> Result[ExitStatus, IoError]` (spawn + blocking wait + close) run the child on the caller's own `stdin`/`stdout`/`stderr` with no pipes (POSIX `fork` + `execve` without `dup2`;
   Windows inheritable duplicates of the three `GetStdHandle` handles whitelisted through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `CREATE_NO_WINDOW` only when the caller has no console) with the same `PATH`/`PATHEXT` resolution, `.cmd`/`.bat` `cmd.exe /d /s /c` quoting, environment block and `cwd` as `child_spawn`;
   on POSIX the inherit child stays in the caller's process group (a terminal Ctrl+C reaches both, a foreground child may read the terminal) so `child_terminate_tree`/`child_kill_tree` signal its PID only, while on Windows it shares the caller's console (console Ctrl+C / Ctrl+Break reach both) inside a kill-on-close Job Object;
-  an inherit `Child` reads `Eof` and rejects `child_write_stdin*`, and `pty_spawn`/`pty_read`/`pty_read_timeout`/`pty_write`/`pty_resize`/`pty_wait`/`pty_terminate_tree`/`pty_kill_tree`/`pty_close` (POSIX `posix_openpt` with Linux `EIO -> Eof` handling;
+  an inherit `Child` reads `Eof` and rejects `child_write_stdin*`, and `pty_spawn`/`pty_read`/`pty_read_timeout`/`pty_write`/`pty_write_timeout`/`pty_resize`/`pty_wait`/`pty_terminate_tree`/`pty_kill_tree`/`pty_close` (POSIX `posix_openpt` with Linux `EIO -> Eof` handling;
   Windows dynamic ConPTY + overlapped named pipes + `.cmd`/`.bat` quoting). All OS side-effect APIs take `World`.
   - `Stdio` (`Inherit` / `Null` / `File(path)` / `Append(path)` / `Pipe`) for `SpawnOptions.stdin` / `stdout` / `stderr` (default `Inherit`): `Null` is `/dev/null` / `NUL`;
     `Pipe` connects the stream to this process (`start` / `output` only — POSIX a close-on-exec `pipe` moved above fd 2, Windows an overlapped named pipe for each stream — the child sees an ordinary pipe —, our ends not inheritable;
@@ -3749,9 +3749,29 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Killing the group is best effort for members the caller may not signal (POSIX `EPERM`;
     Windows a failing `TerminateJobObject`): the reap still reports the child's status, and that failure is not reported.
     Windows: a child that asked for it and cannot be put in a Job Object is ended and the spawn fails, never a handle without the guarantee.
-    It needs a group of its own (`new_process_group: true`, or `child_spawn`) and a `Child` (`start`, `output`, `child_spawn`, `child_spawn_inherit`, `exec_inherit`): without a group, or with `exec_replace`, `spawn_detached` or `pty_spawn`, it is `InvalidInput`.
+    It needs a group of its own (`new_process_group: true`, or `child_spawn` / `pty_spawn`, which always make one) and a handle this process reaps (`start`, `output`, `child_spawn`, `child_spawn_inherit`, `exec_inherit`, `pty_spawn`): without a group, or with `exec_replace` or `spawn_detached`, it is `InvalidInput`.
+    `pty_spawn`: the PTY child leads its own session and process group (POSIX) and runs in a kill-on-close Job Object (Windows), so `pty_wait`, `pty_try_wait` and `pty_close` reap it through the same `reap_now` / `record_exit` and end what is left of the group, e.g. a grandchild that ignores `SIGTERM` and the `SIGHUP` of the session leader's exit;
+    `keep_tree_on_close` beside it stays `InvalidInput`.
     Windows `std/proc` Job Objects carry `JOB_OBJECT_LIMIT_BREAKAWAY_OK` next to `KILL_ON_JOB_CLOSE` (never `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`), so a descendant may leave the job only by asking for `CREATE_BREAKAWAY_FROM_JOB` explicitly (`spawn_detached`);
     the cost is that `child_terminate_tree` / `child_kill_tree` and the job's kill-on-close at handle close or parent exit no longer reach such a descendant, while every descendant that did not ask (e.g. a grandchild started by a shell) still ends with the tree.
+  - PTY writes with a deadline: `pty_write_timeout(w, pty, data, timeout_ms) -> Result[Int, IoError]` and `pty_write_str_timeout(w, pty, s, timeout_ms)` never hold the caller longer than `timeout_ms` when the child does not read its terminal (a PTY's input buffer is bounded, from a few KiB to several hundred KiB depending on the system).
+    `timeout_ms >= 0` waits at most that long on the monotonic clock for room, writes what fits and returns the count (`1..data.length()`;
+    the caller writes the rest with another call);
+    no room by the deadline is `TimedOut` with nothing written (`timeout_ms == 0`: no room right now).
+    Empty `data` is `Ok(0)` (as `pty_write`, before the handle is looked at);
+    `timeout_ms < 0` is `pty_write`, which blocks until all of `data` is written.
+    A terminal closed on the child's side or a child gone is the write's own error (Linux `EIO`, `BrokenPipe`, ...), never `TimedOut`;
+    a closed `PtyChild` is `InvalidInput`.
+    POSIX: the master is `O_NONBLOCK` (the child's slave is not) and the blocking `pty_read` waits in `poll()` on `EAGAIN` (no busy loop).
+    Every PTY write calls `poll()` before `write()` (`timeout_ms < 0`: as long as it takes;
+    `0` or a passed deadline: one look);
+    `POLLHUP`, with or without `POLLOUT`, is `EIO` ("the terminal was hung up") even when the input is not full (Linux then reports `POLLOUT | POLLHUP` and a `write()` would succeed into a terminal nobody reads), so a write after the terminal's last holder exited is never `Ok` and never `TimedOut`, and a `pty_write` blocked in another thread returns `EIO` once it exits;
+    `POLLERR` / `POLLNVAL` go to `write()`, whose own error is reported.
+    Bytes written before an error or the deadline are returned as the count (the error comes back on the next call).
+    `child_write_stdin` on a pipe stays one `write()` retried on `EINTR`.
+    Windows: the ConPTY input is an overlapped named pipe on our side (ConPTY reads an ordinary synchronous end);
+    at the deadline the pending `WriteFile` is cancelled with `CancelIoEx` and `GetOverlappedResult(..., TRUE)` waits until the kernel gives the `OVERLAPPED` and the buffer back, bytes taken before the cancel are returned as written, none is `TimedOut`.
+    ConPTY's host may keep reading input into its own buffer, so on Windows a child that does not read may not fill it.
   - Signals in children (POSIX): every launch (`start`, `output`, `child_spawn`, `child_spawn_inherit`, `exec_inherit`, `pty_spawn`, `spawn_detached`) blocks all signals in the calling thread around `fork` (`pthread_sigmask`, restored before the call returns, so the caller's mask is unchanged), and the child, before `execve`, resets every caught signal to `SIG_DFL` (as glibc `posix_spawn` and Rust do): a signal arriving between `fork` and `execve` can never run a handler of the parent's (e.g. `std/os` writing its self-pipe) in the child.
     Then the child restores the caller's mask (`spawn_detached`: an empty mask). Children keep the caller's ignored signals (a background job started with `SIGINT` / `SIGQUIT` ignored stays so — POSIX shell semantics);
     `pty_spawn` children start a new terminal session with `SIGINT` and `SIGQUIT` reset to `SIG_DFL` (as tmux / expect do), so Ctrl+C on the PTY reaches the program even when the caller runs with them ignored.

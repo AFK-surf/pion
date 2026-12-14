@@ -14,7 +14,9 @@ set -eu
 #    child's status, child_wait_event (PION_PROC_E2E_REPEAT rounds of its
 #    exit / signal / timeout races, 1 unless set; see scripts/e2e-stress-env.sh).
 # 2. (POSIX) streaming Child + PtyChild + kill_tree + ASan/LSan + fd-leak
-#    conservation regression.
+#    conservation regression; a PTY child that never reads (pty_write_timeout
+#    ends TimedOut, a blocked pty_write is released, kill_group_on_reap ends
+#    the grandchild on the reap).
 # 3. (POSIX) job control: a command in its parent's process group reads the
 #    terminal, one in a group of its own stops (SIGTTIN) and ends once its
 #    group is orphaned; a stopped kill_group_on_reap child is alive, not exited.
@@ -115,10 +117,12 @@ version = "0.1.0"
 
 [dependencies]
 proc = { path = "$ROOT_DIR/std/proc" }
+ioerr = { path = "$ROOT_DIR/std/ioerr" }
 EOF
 
 cat > "$APP_DIR/src/main.pion" <<'EOF'
 import "proc"
+import "ioerr"
 
 fn count_open_fds(w : World) -> Int {
   let linux_fds = fs_list_dir(w, "/proc/self/fd")
@@ -272,6 +276,111 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   let _ = proc::pty_wait(w, p)
   proc::pty_close(w, p)
   proc::pty_close(w, p)
+  run_pty_bounded(w)
+}
+
+fn pty_until(w : World, p : proc::PtyChild, needle : String) -> String {
+  let sb = StringBuilder()
+  while !sb.to_string().contains(needle) {
+    match proc::pty_read_timeout(w, p, 4096, 5000) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => panic("pty eof before " + needle + ": " + sb.to_string())
+      Ok(proc::ReadChunk::Timeout) => panic("pty timeout before " + needle + ": " + sb.to_string())
+      Err(e) => panic("pty read: " + e.message)
+    }
+  }
+  sb.to_string()
+}
+
+// 3b. A PTY child that never reads its terminal (a stuck child):
+//     pty_write_timeout ends with TimedOut instead of hanging, and the
+//     reap (kill_group_on_reap) ends the TERM/HUP-ignoring grandchild the
+//     killed session leader left. Then a plain pty_write blocked on a
+//     full PTY in another thread is released (an error or a short count,
+//     never a hang) once the child, the terminal's only holder, is killed.
+fn fill_pty(w : World, p : proc::PtyChild) -> Unit {
+  let chunk = Bytes::new(65536)
+  let mut rounds = 0
+  while rounds < 64 {
+    match proc::pty_write_timeout(w, p, chunk, 20) {
+      Ok(_) => ()
+      Err(e) =>
+        if e.kind == ioerr::ErrorKind::TimedOut {
+          return
+        } else {
+          panic("pty_write_timeout: " + e.message)
+        }
+    }
+    rounds = rounds + 1
+  }
+  panic("pty_write_timeout never timed out on a child that does not read")
+}
+
+fn run_pty_bounded(w : World) -> Unit {
+  let kg = proc::SpawnOptions::{ ..proc::spawn_options(), kill_group_on_reap: true }
+  // The grandchild prints its pid only after its traps are set, and the
+  // command substitution returns once it has closed that pipe (exec with
+  // stdout on /dev/null): no window where it could die of the HUP first.
+  let script = "g=$( (trap '' TERM HUP; sh -c 'echo $PPID'; exec sleep 30 >/dev/null 2>&1) & ) && echo gc=$g && stty raw -echo && echo raw_rdy && exec sleep 30"
+  let p = match proc::pty_spawn(w, ["/bin/sh", "-c", script], 80, 24, kg) {
+    Ok(x) => x
+    Err(e) => panic("pty_spawn kill_group_on_reap: " + e.message)
+  }
+  let head = pty_until(w, p, "raw_rdy")
+  let at = head.index_of("gc=")
+  let gc = if at >= 0 { head.slice(at + 3, head.length()).split("\n")[0].trim().to_int().unwrap_or(0) } else { 0 }
+  if gc <= 0 {
+    panic("grandchild pid missing: " + head)
+  }
+  fill_pty(w, p)
+  match proc::pid_signal(w, proc::pty_pid(p), 9) {
+    Ok(_) => ()
+    Err(e) => panic("kill the session leader: " + e.message)
+  }
+  match proc::pty_wait(w, p) {
+    Ok(proc::ExitStatus::Signaled(9)) => ()
+    Ok(st) => panic("leader status: " + st.shell_code().to_string())
+    Err(e) => panic("pty_wait: " + e.message)
+  }
+  match proc::pid_wait_exit(w, gc, 5000) {
+    Ok(true) => ()
+    Ok(false) => panic("grandchild " + gc.to_string() + " survived the reap")
+    Err(e) => panic("pid_wait_exit: " + e.message)
+  }
+  proc::pty_close(w, p)
+
+  let b = match proc::pty_spawn(w, ["/bin/sh", "-c", "stty raw -echo && echo raw_rdy && exec sleep 30"], 80, 24, proc::spawn_options()) {
+    Ok(x) => x
+    Err(e) => panic("pty_spawn: " + e.message)
+  }
+  let _ = pty_until(w, b, "raw_rdy")
+  fill_pty(w, b)
+  let leader = proc::pty_pid(b)
+  let ch : Channel[Int] = Channel::new(2)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let q = move b
+      let _ = ch.send(0)
+      // Waits in poll() (the PTY is full) until the terminal goes.
+      let _ = proc::pty_write(w, q, Bytes::new(65536))
+      match proc::pty_wait(w, q) {
+        Ok(proc::ExitStatus::Signaled(9)) => ()
+        Ok(st) => panic("blocked writer's child status: " + st.shell_code().to_string())
+        Err(e) => panic("pty_wait: " + e.message)
+      }
+      proc::pty_close(w, q)
+      let _ = ch.send(1)
+    })
+    let _ = ch.recv()
+    match proc::pid_signal(w, leader, 9) {
+      Ok(_) => ()
+      Err(e) => panic("kill the blocked writer's child: " + e.message)
+    }
+    match ch.recv() {
+      Some(_) => ()
+      None => panic("blocked pty_write never returned")
+    }
+  })
 }
 
 extern "C" fn c_unreaped() -> Int = "pion_proc_test_unreaped"

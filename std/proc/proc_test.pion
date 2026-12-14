@@ -1743,3 +1743,228 @@ test "zombie-only process group accepts child_signal_tree, child_kill_tree and c
   debug_assert(!pid_alive(w, pid), "child still alive after child_terminate")
   child_close(w, c)
 }
+
+extern "C" fn c_test_thread_cpu_ms() -> Int64 = "pion_proc_test_thread_cpu_ms"
+
+/// Reads the PTY until `needle` shows up (10 s at most); everything read.
+fn pty_read_until(pty : PtyChild, needle : String) -> String {
+  let sb = StringBuilder()
+  let deadline = now_ms() + 10000L
+  while !sb.to_string().contains(needle) && now_ms() < deadline {
+    match read_stream_impl(pty.handle, 0, 4096, 200) {
+      Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(ReadChunk::Timeout) => ()
+      Ok(ReadChunk::Eof) => break
+      Err(e) => {
+        debug_assert(false, "pty read: " + e.message)
+        break
+      }
+    }
+  }
+  sb.to_string()
+}
+
+fn pty_or_die(w : World, argv : Array[String]) -> PtyChild {
+  match pty_spawn(w, argv, 80, 24, spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+}
+
+fn pty_end(w : World, p : PtyChild) -> Unit {
+  let _ = pty_kill_tree(w, p)
+  match pty_wait(w, p) {
+    Ok(ExitStatus::Signaled(sig)) => debug_assert(sig == 9 || is_windows(), "pty child SIGKILL(9), got " + sig.to_string())
+    Ok(ExitStatus::Exited(code)) => debug_assert(is_windows(), "pty child exited " + code.to_string() + " before the kill")
+    Err(e) => debug_assert(false, "pty_wait: " + e.message)
+  }
+  pty_close(w, p)
+}
+
+/// Every write to a PTY whose terminal is gone is an error at once: never
+/// `Ok`, never `TimedOut`, never a wait, whatever the deadline.
+fn expect_hung_up(w : World, p : PtyChild, data : Bytes, what : String) -> Unit {
+  let t0 = now_ms()
+  for ms in [0, 1, 100, 5000] {
+    match pty_write_timeout(w, p, data, ms) {
+      Ok(n) => debug_assert(false, what + " hung-up PTY, timeout " + ms.to_string() + ": wrote " + n.to_string())
+      Err(e) => debug_assert(e.kind != ioerr::ErrorKind::TimedOut, what + " hung-up PTY, timeout " + ms.to_string() + ": " + e.message)
+    }
+  }
+  match pty_write(w, p, data) {
+    Ok(n) => debug_assert(false, what + " hung-up PTY, blocking: wrote " + n.to_string())
+    Err(e) => debug_assert(e.kind != ioerr::ErrorKind::TimedOut, what + " hung-up PTY, blocking: " + e.message)
+  }
+  debug_assert(now_ms() - t0 < 2000L, what + " hung-up PTY writes return at once")
+}
+
+test "pty_write_timeout: a child that does not read its terminal never holds the writer" (w : World) {
+  let chunk = Bytes::new(65536)
+  if is_windows() {
+    // ConPTY's host may keep taking input into its own buffer: the bound
+    // (each call returns by its deadline) is what holds here, and a
+    // cancelled write is a TimedOut, never another error.
+    let p = pty_or_die(w, ["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >NUL"])
+    let t0 = now_ms()
+    let mut rounds = 0
+    let mut timed_out = false
+    while !timed_out && rounds < 32 {
+      match pty_write_timeout(w, p, chunk, 50) {
+        Ok(n) => debug_assert(n >= 1 && n <= 65536, "win write count " + n.to_string())
+        Err(e) => {
+          debug_assert(e.kind == ioerr::ErrorKind::TimedOut, "win write error kind: " + e.message)
+          timed_out = true
+        }
+      }
+      rounds = rounds + 1
+    }
+    debug_assert(now_ms() - t0 < 30000L, "win bounded writes")
+    match pty_write_timeout(w, p, Bytes::new(0), 0) {
+      Ok(n) => debug_assert(n == 0, "empty write")
+      Err(e) => debug_assert(false, "empty write: " + e.message)
+    }
+    pty_end(w, p)
+    return
+  }
+  // Raw mode, no echo, and the child never reads: the PTY's input fills.
+  let p = pty_or_die(w, ["/bin/sh", "-c", "stty raw -echo && echo pty_raw_ready && exec sleep 30"])
+  debug_assert(pty_read_until(p, "pty_raw_ready").contains("pty_raw_ready"), "raw child ready")
+  let t0 = now_ms()
+  let mut total = 0
+  let mut rounds = 0
+  let mut timed_out = false
+  while !timed_out && rounds < 64 {
+    match pty_write_timeout(w, p, chunk, 50) {
+      Ok(n) => {
+        debug_assert(n >= 1 && n <= 65536, "write count " + n.to_string())
+        total = total + n
+      }
+      Err(e) => {
+        debug_assert(e.kind == ioerr::ErrorKind::TimedOut, "full PTY: TimedOut, got " + ioerr::kind_name(e.kind) + ": " + e.message)
+        timed_out = true
+      }
+    }
+    rounds = rounds + 1
+  }
+  debug_assert(timed_out, "the PTY input filled after " + total.to_string() + " bytes")
+  debug_assert(total > 0, "something was written before it filled")
+  debug_assert(now_ms() - t0 < 10000L, "bounded: " + (now_ms() - t0).to_string() + " ms")
+  // timeout 0: no room now, so TimedOut at once.
+  let t1 = now_ms()
+  match pty_write_timeout(w, p, chunk, 0) {
+    Ok(n) => debug_assert(false, "full PTY with timeout 0 wrote " + n.to_string())
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::TimedOut, "timeout 0: " + e.message)
+  }
+  match pty_write_str_timeout(w, p, "x", 0) {
+    Ok(n) => debug_assert(false, "full PTY, string, timeout 0 wrote " + n.to_string())
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::TimedOut, "string timeout 0: " + e.message)
+  }
+  debug_assert(now_ms() - t1 < 2000L, "timeout 0 returns at once")
+  // Empty data: Ok(0) without waiting.
+  match pty_write_timeout(w, p, Bytes::new(0), 0) {
+    Ok(n) => debug_assert(n == 0, "empty write")
+    Err(e) => debug_assert(false, "empty write: " + e.message)
+  }
+  // The same thread still reads and ends the child.
+  match pty_read_timeout(w, p, 4096, 0) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "read after a timed-out write: " + e.message)
+  }
+  let _ = pty_kill_tree(w, p)
+  match pty_wait(w, p) {
+    Ok(ExitStatus::Signaled(sig)) => debug_assert(sig == 9, "SIGKILL(9), got " + sig.to_string())
+    _ => debug_assert(false, "pty_wait after kill")
+  }
+  // The terminal is gone (nobody holds the slave) while its input is full.
+  expect_hung_up(w, p, chunk, "full")
+  pty_close(w, p)
+  // The same once a child that never filled it has exited (Linux: poll()
+  // says POLLOUT | POLLHUP and a write() would "succeed").
+  let q = pty_or_die(w, ["/bin/sh", "-c", "exit 0"])
+  match pty_wait(w, q) {
+    Ok(ExitStatus::Exited(code)) => debug_assert(code == 0, "exit 0, got " + code.to_string())
+    _ => debug_assert(false, "pty_wait of an exiting child")
+  }
+  expect_hung_up(w, q, "x".to_bytes(), "not full")
+  pty_close(w, q)
+  match pty_write_timeout(w, p, chunk, 0) {
+    Ok(_) => debug_assert(false, "write on a closed PtyChild")
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::InvalidInput, "closed handle: " + e.message)
+  }
+}
+
+test "pty_write_timeout writes to a reading child; blocking pty_read / pty_write wait without spinning" (w : World) {
+  if is_windows() {
+    let p = pty_or_die(w, ["cmd.exe", "/d", "/v:on", "/c", "set /p L= & echo GOT:!L!"])
+    match pty_write_str_timeout(w, p, "hello_wt\r\n", 5000) {
+      Ok(n) => debug_assert(n >= 1 && n <= 10, "win write_timeout count " + n.to_string())
+      Err(e) => debug_assert(false, "win write_timeout: " + e.message)
+    }
+    debug_assert(pty_read_until(p, "GOT:hello_wt").contains("GOT:hello_wt"), "win echo")
+    pty_end(w, p)
+    return
+  }
+  // A canonical-mode child reading a line: the whole line goes in one call.
+  let p = pty_or_die(w, ["/bin/sh", "-c", "stty -echo && echo ready && read line && echo \"GOT:$line\""])
+  debug_assert(pty_read_until(p, "ready").contains("ready"), "reader ready")
+  match pty_write_str_timeout(w, p, "hello_wt\n", 5000) {
+    Ok(n) => debug_assert(n == 9, "write_timeout wrote " + n.to_string() + " of 9")
+    Err(e) => debug_assert(false, "write_timeout: " + e.message)
+  }
+  debug_assert(pty_read_until(p, "GOT:hello_wt").contains("GOT:hello_wt"), "echo of the line")
+  match pty_wait(w, p) {
+    Ok(ExitStatus::Exited(code)) => debug_assert(code == 0, "reader exit 0")
+    _ => debug_assert(false, "reader wait")
+  }
+  pty_close(w, p)
+  // The master is non-blocking: a blocking pty_read with nothing to read yet
+  // waits in poll(). The child starts its 0.3 s pause only once told `go`
+  // after `ready` was read, so `late` cannot come with `ready`; the pause is
+  // the wait measured (it orders nothing: the read returns `late` whenever
+  // it comes), and a busy loop would burn it as CPU time of this thread.
+  let r = pty_or_die(w, ["/bin/sh", "-c", "stty raw -echo && echo ready && read go && sleep 0.3 && echo late && exec sleep 30"])
+  debug_assert(pty_read_until(r, "ready").contains("ready"), "late child ready")
+  match pty_write_str(w, r, "go\n") {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "go: " + e.message)
+  }
+  let cpu0 = c_test_thread_cpu_ms()
+  let sb = StringBuilder()
+  while !sb.to_string().contains("late") {
+    match pty_read(w, r, 4096) {
+      Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(_) => break
+      Err(e) => {
+        debug_assert(false, "blocking pty_read: " + e.message)
+        break
+      }
+    }
+  }
+  let cpu_read = c_test_thread_cpu_ms() - cpu0
+  // End the child before any check, so a failing one leaves nothing behind.
+  pty_end(w, r)
+  debug_assert(sb.to_string().contains("late"), "blocking read got: " + sb.to_string())
+  debug_assert(cpu_read < 150L, "blocking pty_read spun: " + cpu_read.to_string() + " ms CPU")
+  // A blocking pty_write larger than the PTY's input buffer: it waits in
+  // poll() until the child (after its 0.3 s pause) reads, and writes it all.
+  // Sized per system: macOS buffers 1 KiB (32 KiB is 32 fills, while each
+  // fill costs a poll() + write() pair of CPU time, so megabytes would
+  // measure the system calls, not a spin), Linux up to 640 KiB.
+  let big_len = if c_t_is_apple() != 0 { 32768 } else { 1048576 }
+  let big = Bytes::new(big_len)
+  let drain = "stty raw -echo && echo ready && sleep 0.3 && head -c " + big_len.to_string() + " >/dev/null && echo drained && exec sleep 30"
+  let c = pty_or_die(w, ["/bin/sh", "-c", drain])
+  let drain_ready = pty_read_until(c, "ready").contains("ready")
+  let cpu1 = c_test_thread_cpu_ms()
+  let wrote = match pty_write(w, c, big) {
+    Ok(n) => n.to_string()
+    Err(e) => "error: " + e.message
+  }
+  let cpu_write = c_test_thread_cpu_ms() - cpu1
+  let drained = pty_read_until(c, "drained").contains("drained")
+  pty_end(w, c)
+  debug_assert(drain_ready, "drain child ready")
+  debug_assert(wrote == big_len.to_string(), "blocking pty_write wrote " + wrote + " of " + big_len.to_string())
+  debug_assert(drained, "child read it all")
+  debug_assert(cpu_write < 150L, "blocking pty_write spun: " + cpu_write.to_string() + " ms CPU")
+}
