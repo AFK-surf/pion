@@ -54,7 +54,8 @@ ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
-MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling (post P5-4B retirement)
+MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
+QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
 MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
 MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
@@ -716,14 +717,18 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 errors.append(
                     f"[pir-budget] compiler/src/core/llbc.pion has {pir_mode_cnt} pir_mode refs (limit <= {MAX_LLBC_PIR_MODE})"
                 )
-        qbe_p = os.path.join(core_dir, "qbe.pion")
-        if os.path.isfile(qbe_p):
-            with open(qbe_p, "r", encoding="utf-8", errors="replace") as f:
-                qbe_loc = sum(1 for _ in f)
-            if qbe_loc > MAX_QBE_LOC:
-                errors.append(
-                    f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC (limit <= {MAX_QBE_LOC})"
-                )
+        # `qbe.pion` is split into `qbe.pion` + `qbe_p<N>.pion` only so the parallel
+        # build compiles it as several units; the ceiling covers their sum.
+        qbe_loc = 0
+        qbe_files = sorted(f for f in os.listdir(core_dir) if QBE_LEGACY_FILE_RE.match(f))
+        for fname in qbe_files:
+            with open(os.path.join(core_dir, fname), "r", encoding="utf-8", errors="replace") as f:
+                qbe_loc += sum(1 for _ in f)
+        if qbe_loc > MAX_QBE_LOC:
+            errors.append(
+                f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC summed over "
+                f"{', '.join(qbe_files)} (limit <= {MAX_QBE_LOC})"
+            )
 
     # 8.-10. compiler/src/cli seams of the compile-time builtins (SPEC.md §3.3, §6).
     cli_dir = os.path.join(repo_root, "compiler", "src", "cli")
@@ -904,6 +909,23 @@ def run_self_test() -> int:
         if not any("qbe.pion is" in e for e in errs):
             print("FAIL self-test: failed to catch qbe.pion LOC overflow", file=sys.stderr)
             return 1
+        # Case 8b: the ceiling covers the sum of qbe.pion and its split parts.
+        qbe_p2_f = os.path.join(tmp, "compiler", "src", "core", "qbe_p2.pion")
+        with open(qbe_test_f, "w") as f:
+            f.write("\n" * (MAX_QBE_LOC // 2))
+        with open(qbe_p2_f, "w") as f:
+            f.write("\n" * (MAX_QBE_LOC - MAX_QBE_LOC // 2))
+        errs = check_repo(tmp)
+        if any("qbe.pion is" in e for e in errs):
+            print("FAIL self-test: rejected split qbe.pion at exactly MAX_QBE_LOC", file=sys.stderr)
+            return 1
+        with open(qbe_p2_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any("qbe.pion is" in e for e in errs):
+            print("FAIL self-test: failed to catch split qbe.pion LOC overflow", file=sys.stderr)
+            return 1
+        os.remove(qbe_p2_f)
 
         # Case 9: direct `.pin_mut_fields =` write outside pir_emit_expr_borrowed_pin must fail.
         with open(os.path.join(tmp, "compiler", "src", "core", "pir_bad_pin.pion"), "w") as f:
