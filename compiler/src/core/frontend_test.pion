@@ -19538,7 +19538,7 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
   assert_eq(eq_comparable(tc, plain_ty), true)
   assert_eq(eq_comparable(tc, plain_ty), true)
 
-  // 2. Env pooled scopes clear bindings and moved_shadows across push/pop cycles
+  // 2. Env flat scope table restores bindings and moved_shadows across push/pop cycles
   let env = env_new(TInt, [])
   env_define(env, "x", TInt, false)
   env.moved.set("x", span_empty())
@@ -19553,9 +19553,11 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
   }
   env_pop(env)
   assert_eq(env.moved.contains("x"), true)
-  assert_true(env.scope_pool.length() >= 1, "scope map should be pooled")
+  assert_eq(env.sc.binds.length(), 1)
+  assert_eq(env.sc.vars.length(), 1)
+  assert_eq(env_lookup_depth(env, "x"), 0)
 
-  // Re-enter a new scope reusing the pooled maps: stale inner_only and shadow state must not leak
+  // Re-enter a new scope: stale inner_only and shadow state must not leak
   env_push(env)
   match env_lookup(env, "inner_only") {
     None => ()
@@ -19568,18 +19570,91 @@ test "eq_comparable cache stamp invalidation and Env pooled scope isolation" {
   env_pop(env)
   assert_eq(env.moved.contains("x"), true)
 
-  // 3. Oversized scopes (>32 bindings) are dropped instead of pooled so Map::clear stays O(1)
-  while env.scope_pool.length() > 0 {
-    let _ = env.scope_pool.pop()
-  }
+  // 3. Nested shadowing (same scope redefinition, three depths) unwinds to the outer bindings
   env_push(env)
   let mut bi = 0
   while bi < 40 {
     env_define(env, "big_" + bi.to_string(), TInt, false)
     bi = bi + 1
   }
+  env_define(env, "x", TString, false)
+  env_define(env, "x", TBool, false)
+  env_push(env)
+  env_define(env, "x", TDouble, false)
+  assert_eq(env_lookup_depth(env, "x"), 2)
   env_pop(env)
-  assert_eq(env.scope_pool.length(), 0)
+  match env_lookup(env, "x") {
+    Some(b) => assert_eq(ty_to_string(b.ty), "Bool")
+    None => assert_true(false, "middle x missing")
+  }
+  assert_eq(env_lookup_depth(env, "x"), 1)
+  env_pop(env)
+  match env_lookup(env, "x") {
+    Some(b) => assert_eq(ty_to_string(b.ty), "Int")
+    None => assert_true(false, "outer x missing after nested pops")
+  }
+  assert_eq(env_lookup_depth(env, "big_0"), -1)
+  assert_eq(env.sc.binds.length(), 1)
+  assert_eq(env_depth(env), 1)
+
+  // 3b. A pooled table whose peak passed 32 slots is dropped on release even
+  // after its inner scopes emptied, so its large `vars` never reaches later envs.
+  let pool_cr = check_source_files_with_imports(
+    "env_pool_peak",
+    ["t.pion"],
+    ["fn f() -> Int { 1 }"],
+    [],
+    true,
+  )
+  let ptc = pool_cr.tc
+  while ptc.env_scope_pool.length() > 0 {
+    let _ = ptc.env_scope_pool.pop()
+  }
+  let big_env = env_new_pooled(ptc, TInt, [])
+  env_define(big_env, "p", TInt, false)
+  env_push(big_env)
+  let mut pbi = 0
+  while pbi < 40 {
+    env_define(big_env, "blk_" + pbi.to_string(), TInt, false)
+    pbi = pbi + 1
+  }
+  env_pop(big_env)
+  assert_eq(big_env.sc.binds.length(), 1)
+  assert_eq(big_env.sc.peak, 41)
+  env_release(ptc, big_env)
+  assert_eq(ptc.env_scope_pool.length(), 0)
+  let small_env = env_new_pooled(ptc, TInt, [])
+  env_define(small_env, "p", TInt, false)
+  env_release(ptc, small_env)
+  assert_eq(ptc.env_scope_pool.length(), 1)
+  let reused = ptc.env_scope_pool[0]
+  assert_eq(reused.peak, 0)
+  assert_eq(reused.vars.length(), 0)
+  assert_eq(reused.binds.length(), 0)
+  assert_eq(reused.marks.length(), 1)
+
+  // 3c. ExprTyMap: dense file ids get their own table; a sparse id shares `other`.
+  let etm = expr_ty_map_new()
+  let k_sparse = (131071L << 45) | (7L << 23) | (3L << 4)
+  etm.set(k_sparse, TInt)
+  assert_eq(etm.files.length(), 0)
+  assert_eq(etm.other.length(), 1)
+  assert_true(etm.contains(k_sparse), "sparse key missing")
+  match etm.get(k_sparse) {
+    Some(t) => assert_eq(ty_to_string(t), "Int")
+    None => assert_true(false, "sparse key get")
+  }
+  let k_dense = span_idx_pack_base(2, 5, 9)
+  etm.set(k_dense, TBool)
+  etm.set(k_dense, TString)
+  assert_eq(etm.files.length(), 3)
+  assert_eq(etm.length(), 2)
+  match etm.get(k_dense) {
+    Some(t) => assert_eq(ty_to_string(t), "String")
+    None => assert_true(false, "dense key get")
+  }
+  assert_true(!etm.contains(span_idx_pack_base(1, 5, 9)), "absent dense key")
+  assert_true(!etm.contains(span_idx_pack_base(9, 5, 9)), "key past files")
 
   // 4. Generic TParam sharing a name with a concrete struct must never collide in eq cache
   let src_gen_first =
