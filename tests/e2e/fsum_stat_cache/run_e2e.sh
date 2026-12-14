@@ -328,6 +328,41 @@ for cmode in before_ack after_sig; do
 done
 echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
 
+# The Pass 3 pool hands each worker every task in its `go` file, so the only
+# write to a worker's control pipe is `1`: a worker exiting right after its
+# first task (before_ack) never turns the build process's next write into
+# EPIPE, which once threw away the whole pool (and its exit status) at random.
+rep=1
+while [ "$rep" -le 10 ]; do
+  FCAS="$TMP_DIR/cas_fork_rep$rep"
+  FOUT="$TMP_DIR/out_fork_rep$rep/app.bin"
+  FLOG="$TMP_DIR/fork_rep$rep.log"
+  mkdir -p "$TMP_DIR/out_fork_rep$rep"
+  env PION_CACHE_DIR="$FCAS" PION_TRACE_CAS=1 PION_CAS_TRACE=1 PION_TEST_FORK_USIG_CRASH=before_ack \
+    "$PIONC" build --jobs 8 -o "$FOUT" \
+    "$F8/u1.pion" "$F8/u2.pion" "$F8/u3.pion" "$F8/u4.pion" \
+    "$F8/u5.pion" "$F8/u6.pion" "$F8/u7.pion" "$F8/main.pion" \
+    2>"$FLOG" || { cat "$FLOG" >&2; fail "fork crash repeat $rep build failed"; }
+  case "$(uname -s)" in
+    Linux|Darwin)
+      grep -q 'par_pass3 emit=workers' "$FLOG" \
+        || { cat "$FLOG" >&2; fail "fork crash repeat $rep did not hand emission to the Pass 3 pool"; }
+      grep -q 'emit worker exited with status 72' "$FLOG" \
+        || { cat "$FLOG" >&2; fail "fork crash repeat $rep did not observe worker exit 72"; }
+      ;;
+  esac
+  [ "$("$FOUT")" = "fork8=35" ] || fail "fork crash repeat $rep wrong output"
+  n_sig=$(ls "$FCAS"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
+  n_sigh=$(ls "$FCAS"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+  n_stub=$(ls "$FCAS"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+  [ "$n_sig" -eq 8 ] && [ "$n_sigh" -eq 8 ] && [ "$n_stub" -eq 8 ] \
+    || fail "fork crash repeat $rep sidecar counts: sig=$n_sig sigh=$n_sigh stub=$n_stub (want 8/8/8)"
+  left=$(find "$FCAS/ssa_tmp" -mindepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
+  [ "$left" -eq 0 ] || fail "fork crash repeat $rep left $left stage directories"
+  rep=$((rep + 1))
+done
+echo "  Pass 3 pool before_ack x10: exit 72 seen, 8/8 sidecars, no stage left (OK)"
+
 # Also verify narrow `--jobs 4`: >= 16 KiB missed source uses CoW fork workers
 # and recovers from worker crash, while tiny < 16 KiB stays in-process (no fork).
 F4_TINY="$TMP_DIR/fork_j4_tiny"
