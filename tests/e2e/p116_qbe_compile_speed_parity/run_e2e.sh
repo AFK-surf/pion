@@ -9,7 +9,7 @@
 #   rega.c    block snapshots copy the active bindings, entry registers in one
 #             word (next to sinktablehomes);
 #   arm64/macho.c  me_compute_gpr_out composes per-block keep / gen masks;
-#   cli/main.pion  the first unit of the largest batch is emitted on the main
+#   cli/unit_build.pion  the first unit of the largest batch is emitted on the main
 #             thread before the workers start; source hashes stay serial.
 # Verifies:
 #   1. Lexer: gen_il.py fixtures (s / d words, s_ / d_ floats, names > 127
