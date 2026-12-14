@@ -775,22 +775,6 @@ fn pir_store_boxed_cell(pe : PirEmit, name : String, ty : Ty, reg : String) -> U
 }
 
 ///|
-fn pir_build_boxed_mut_vars(
-  base : Map[String, Bool],
-  mut_vars : Map[String, Bool],
-  clo_caps : Map[String, Bool],
-) -> Map[String, Bool] {
-  let out : Map[String, Bool] = Map([])
-  let bks = base.keys()
-  let mut i = 0
-  while i < bks.length() { out.set(bks[i], true); i = i + 1 }
-  let cks = clo_caps.keys()
-  i = 0
-  while i < cks.length() { if mut_vars.contains(cks[i]) { out.set(cks[i], true) }; i = i + 1 }
-  out
-}
-
-///|
 /// Emits the QBE function `function l $pion_clo_<tag>(l %env, l %p0, ...)`
 /// through the full PIR pipeline and appends it to `g.extra_fns`.
 fn pir_emit_closure_body(
@@ -800,7 +784,7 @@ fn pir_emit_closure_body(
   caps : Array[(String, Ty)],
   body : LBlock,
   sp : Span,
-) -> String {
+) -> (String, Array[String]) {
   let g = pe.g
   let clo_tag = qbe_next_clo_tag(g)
   let fn_sym = "$pion_clo_" + clo_tag
@@ -898,13 +882,9 @@ fn pir_emit_closure_body(
     }
     cni = cni + 1
   }
-  g.boxed_mut_vars = pir_build_boxed_mut_vars(cap_boxed, mut_vars, clo_caps)
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
-  let noesc_locals = if g.live_tparams.length() == 0 {
-    pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
-  } else {
-    Map([])
-  }
+  g.boxed_mut_vars = ca_build_boxed_mut_vars(g, pe.lg, opt_body, cap_boxed, mut_vars, clo_caps)
+  let noesc_locals = pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
   let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars, false)
 
   let c_lparams : Array[LParam] = []
@@ -954,13 +934,6 @@ fn pir_emit_closure_body(
     }
     ci = ci + 1
   }
-  let mut tpi = 0
-  while tpi < g.live_tparams.length() {
-    let p = qbe_tmp(g)
-    qbe_emit3(g, p, " =l add %env, ", ((1 + caps.length() + tpi) * 8).to_string())
-    qbe_emit3(g, "%tp_" + g.live_tparams[tpi], " =l loadl ", p)
-    tpi = tpi + 1
-  }
   // Unpack uniform `l` closure parameters `%p0, %p1, ...`.
   pi = 0
   while pi < params.length() {
@@ -974,6 +947,8 @@ fn pir_emit_closure_body(
   pir_emit_ret_epis(cpe, false, TInt64)
   let _ = cpe.rc_scopes.pop()
 
+  let body_str = g.fn_body.to_string()
+  let used_tparams = ca_collect_used_tparams(body_str, g.live_tparams)
   let fn_sb = StringBuilder()
   fn_sb.write_string("function l ")
   fn_sb.write_string(fn_sym)
@@ -987,7 +962,13 @@ fn pir_emit_closure_body(
   fn_sb.write_string(") {\n@start\n")
   fn_sb.write_string(g.fn_allocs.to_string())
   fn_sb.write_string(cpe.rc_slot_zeros.to_string())
-  fn_sb.write_string(g.fn_body.to_string())
+  let mut tpi = 0
+  while tpi < used_tparams.length() {
+    let p = qbe_tmp(g)
+    fn_sb.write_string("  " + p + " =l add %env, " + ((1 + caps.length() + tpi) * 8).to_string() + "\n  %tp_" + used_tparams[tpi] + " =l loadl " + p + "\n")
+    tpi = tpi + 1
+  }
+  fn_sb.write_string(body_str)
   fn_sb.write_string("}\n\n")
   g.extra_fns.push(fn_sb.to_string())
 
@@ -1020,19 +1001,15 @@ fn pir_emit_closure_body(
   g.inline_ret_ty = saved_inline_ret_ty
   g.boxed_mut_vars = saved_boxed_mut
 
-  fn_sym
+  (fn_sym, used_tparams)
 }
 
 ///|
 /// Emits a closure value `LClosure(...)`:
-///   - 0 captures: `.rodata` immortal static header (0 alloc, 0 stack, 0 RC).
-///   - `is_noescape && caps > 0 && g.live_tparams.length() == 0`: 24 B immortal
-///     stack header initialized once in `@start` (`flags = IMMORTAL | FROZEN = 3`)
-///     with borrowed capture stores (0 heap alloc, 0 RC, `+0 B` in `libpionrt.a`).
-///   - escaping `caps > 0` OR `g.live_tparams.length() > 0`: heap-allocated owned
-///     (`+1`) closure (Native `DROP_MASK`; Wasm32 `w_clo1..4` / `w_box2..4`).
-///     Callers MUST gate `is_noescape = true` on `g.live_tparams.length() == 0`
-///     (otherwise the returned `+1` heap closure is untracked and leaks).
+///   - 0 captures & 0 used tparams: `.rodata` immortal static header (0 alloc).
+///   - `is_noescape`: 24 B immortal stack header (`flags = IMMORTAL | FROZEN = 3`)
+///     with borrowed captures and used `%tp_*` words (0 heap alloc, 0 RC).
+///   - escaping: heap-allocated owned (`+1`) closure.
 fn pir_emit_closure_val(
   pe : PirEmit,
   params : Array[(String, Ty)],
@@ -1044,8 +1021,7 @@ fn pir_emit_closure_val(
   is_noescape : Bool,
 ) -> QbeVal {
   let g = pe.g
-  let fn_sym = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
-  let cap_tparams = g.live_tparams
+  let (fn_sym, cap_tparams) = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
   if caps.length() == 0 && cap_tparams.length() == 0 {
     let env_obj = qbe_tmp(g)
     let clo_tag = slice_str(fn_sym, 10, fn_sym.length())
@@ -1061,10 +1037,11 @@ fn pir_emit_closure_val(
     g.immortal_regs.set(env_obj, true)
     return qval(env_obj, fn_ty)
   }
-  if is_noescape && cap_tparams.length() == 0 {
-    let total = 24 + 8 * (1 + caps.length())
+  if is_noescape {
+    let n_slots = 1 + caps.length() + cap_tparams.length()
+    let total = 24 + 8 * n_slots
     let nat_obj = if !g.target_wasm {
-      let o = pir_alloc_stack_immortal_obj(g, 8 * (1 + caps.length()), 6, 3)
+      let o = pir_alloc_stack_immortal_obj(g, 8 * n_slots, 6, 3)
       g.fn_allocs.write_string(" storel " + fn_sym + ", " + o + "\n")
       o
     } else { "" }
@@ -1088,8 +1065,18 @@ fn pir_emit_closure_val(
       } else { cap_lvs.push(lv) }
       ci = ci + 1
     }
-    if !g.target_wasm { g.immortal_regs.set(nat_obj, true); return qval(nat_obj, fn_ty) }
-    if caps.length() >= 1 && caps.length() <= 4 {
+    if !g.target_wasm {
+      let mut tpi = 0
+      while tpi < cap_tparams.length() {
+        let p = qbe_tmp(g)
+        qbe_emit5(g, p, " =l add ", nat_obj, ", ", ((1 + caps.length() + tpi) * 8).to_string())
+        qbe_emit4(g, "storel %tp_", cap_tparams[tpi], ", ", p)
+        tpi = tpi + 1
+      }
+      g.immortal_regs.set(nat_obj, true)
+      return qval(nat_obj, fn_ty)
+    }
+    if cap_tparams.length() == 0 && caps.length() >= 1 && caps.length() <= 4 {
       let hdr = qbe_tmp(g)
       let env_obj = qbe_tmp(g)
       g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
@@ -1100,7 +1087,7 @@ fn pir_emit_closure_val(
       g.immortal_regs.set(env_obj, true)
       return qval(env_obj, fn_ty)
     }
-    let obj = pir_alloc_stack_immortal_obj(g, 8 * (1 + caps.length()), 6, 3)
+    let obj = pir_alloc_stack_immortal_obj(g, 8 * n_slots, 6, 3)
     qbe_emit4(g, "storel ", fn_sym, ", ", obj)
     ci = 0
     while ci < cap_lvs.length() {
@@ -1108,6 +1095,13 @@ fn pir_emit_closure_val(
       qbe_emit5(g, p, " =l add ", obj, ", ", ((ci + 1) * 8).to_string())
       qbe_emit4(g, "storel ", cap_lvs[ci], ", ", p)
       ci = ci + 1
+    }
+    let mut tpi = 0
+    while tpi < cap_tparams.length() {
+      let p = qbe_tmp(g)
+      qbe_emit5(g, p, " =l add ", obj, ", ", ((1 + caps.length() + tpi) * 8).to_string())
+      qbe_emit4(g, "storel %tp_", cap_tparams[tpi], ", ", p)
+      tpi = tpi + 1
     }
     g.immortal_regs.set(obj, true)
     return qval(obj, fn_ty)
@@ -1125,7 +1119,7 @@ fn pir_emit_closure_val(
   let (drop_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, cap_drop_tys, 1)
   let payload_sz = n_slots * 8
   let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, payload_sz, drop_slots, tp_names, tp_slots)
-  if g.target_wasm && cap_tparams.length() == 0 && caps.length() >= 1 && caps.length() <= 4 {
+  if g.target_wasm && cap_tparams.length() == 0 && tp_names.length() == 0 && drop_arg.tail_words.length() == 0 && caps.length() >= 1 && caps.length() <= 4 {
     let cap_vals : Array[String] = []
     let mut rc_mask = 0
     ci = 0
@@ -1236,7 +1230,7 @@ fn pir_emit_closure_call(
   let g = pe.g
   let temps : Array[(String, Ty)] = []
   let cv = match callee_e {
-    LClosure(ps, rt, caps, b, sp, fty) if g.live_tparams.length() == 0 =>
+    LClosure(ps, rt, caps, b, sp, fty) =>
       pir_emit_closure_val(pe, ps, rt, caps, b, sp, fty, true)
     _ => pir_emit_expr_borrowed_pin(pe, callee_e, temps, true)
   }
@@ -1244,13 +1238,9 @@ fn pir_emit_closure_call(
     TFn(ps, _) => ps
     _ => []
   }
-  let noesc_mask = if g.live_tparams.length() == 0 {
-    match callee_e {
-      LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
-      _ => 0L
-    }
-  } else {
-    0L
+  let noesc_mask = match callee_e {
+    LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
+    _ => 0L
   }
   let l_args : Array[String] = []
   let mut i = 0

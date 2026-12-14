@@ -1,0 +1,670 @@
+///| Closure capture & type-parameter liveness analysis (0 PIR LOC).
+///|
+///| Provides:
+///|   1. `ca_collect_used_tparams`: exact token-boundary filter of `%tp_<T>`
+///|      references inside an emitted closure body, so closures in generic
+///|      functions only capture type-descriptor words they actually read.
+///|   2. `ca_build_boxed_mut_vars`: flow-sensitive boxed-cell necessity analysis
+///|      (Rule W: closure-body writes; Rule E1: forward control-flow 2-pass loop
+///|      fixed point; Rule E2: synchronous non-escaping closure call exemption).
+
+///|
+fn ca_is_ident_cu(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+fn ca_find_tp_token(body_str : String, pat : String) -> Bool {
+  let blen = body_str.length()
+  let plen = pat.length()
+  let first = body_str.index_of(pat)
+  if first < 0 {
+    return false
+  }
+  let end0 = first + plen
+  if end0 == blen || !ca_is_ident_cu(body_str.code_unit_at(end0)) {
+    return true
+  }
+  let p0 = pat.code_unit_at(0)
+  let mut pos = first + 1
+  let limit = blen - plen
+  while pos <= limit {
+    if body_str.code_unit_at(pos) == p0 {
+      let mut j = 1
+      while j < plen && body_str.code_unit_at(pos + j) == pat.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == plen {
+        let end_i = pos + plen
+        if end_i == blen || !ca_is_ident_cu(body_str.code_unit_at(end_i)) {
+          return true
+        }
+      }
+    }
+    pos = pos + 1
+  }
+  false
+}
+
+///|
+fn ca_collect_used_tparams(body_str : String, live : Array[String]) -> Array[String] {
+  if live.length() == 0 {
+    return []
+  }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < live.length() {
+    let tp = live[i]
+    if ca_find_tp_token(body_str, "%tp_" + tp) {
+      out.push(tp)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn ca_clone_map(src : Map[String, Bool]) -> Map[String, Bool] {
+  let dst : Map[String, Bool] = Map([])
+  let ks = src.keys()
+  let mut i = 0
+  while i < ks.length() {
+    dst.set(ks[i], true)
+    i = i + 1
+  }
+  dst
+}
+
+///|
+fn ca_merge_into(dst : Map[String, Bool], src : Map[String, Bool]) -> Unit {
+  let ks = src.keys()
+  let mut i = 0
+  while i < ks.length() {
+    dst.set(ks[i], true)
+    i = i + 1
+  }
+}
+
+///|
+fn ca_inlined_scope_body(callee : LCallee, args : Array[LArg]) -> Option[LBlock] {
+  match callee {
+    CBuiltin(bn) if args.length() == 2 &&
+    (bn == "Pion.Scope" || bn == "Pion.Mutex.with_lock" || bn == "Pion.Mutex.update") =>
+    match args[1] {
+      AVal(LClosure(cp, _, _, cbody, _, _)) if (bn == "Pion.Scope" && cp.length() <= 1) ||
+      cp.length() == 1 => Some(cbody)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+fn ca_mark_write_in_clo(
+  name : String,
+  cands : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  if name.length() > 0 && cands.contains(name) {
+    out.set(name, true)
+  }
+}
+
+///|
+fn ca_scan_writes_expr(
+  e : LExpr,
+  in_clo : Bool,
+  cands : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+    ca_scan_writes_expr(x, in_clo, cands, out)
+    LBin(_, l, r, _) => {
+      ca_scan_writes_expr(l, in_clo, cands, out)
+      ca_scan_writes_expr(r, in_clo, cands, out)
+    }
+    LIte(c, t, el, _) => {
+      ca_scan_writes_expr(c, in_clo, cands, out)
+      ca_scan_writes_expr(t, in_clo, cands, out)
+      ca_scan_writes_expr(el, in_clo, cands, out)
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        ca_scan_writes_expr(es[i], in_clo, cands, out)
+        i = i + 1
+      }
+    }
+    LClosure(_, _, _, cbody, _, _) =>
+    ca_scan_writes_block(cbody, true, cands, out)
+  }
+}
+
+///|
+fn ca_scan_writes_block(
+  blk : LBlock,
+  in_clo : Bool,
+  cands : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      ca_scan_writes_expr(e, in_clo, cands, out)
+      LSAssign(name, e) => {
+        if in_clo {
+          ca_mark_write_in_clo(name, cands, out)
+        }
+        ca_scan_writes_expr(e, in_clo, cands, out)
+      }
+      LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
+        if in_clo {
+          if is_assign {
+            ca_mark_write_in_clo(dest, cands, out)
+          }
+          let mut mi = 0
+          while mi < mut_outs.length() {
+            ca_mark_write_in_clo(mut_outs[mi], cands, out)
+            mi = mi + 1
+          }
+        }
+        match callee {
+          CClosure(ce) => ca_scan_writes_expr(ce, in_clo, cands, out)
+          _ => ()
+        }
+        match ca_inlined_scope_body(callee, args) {
+          Some(cbody) => {
+            match args[0] {
+              AVal(ae) | AMut(ae) => ca_scan_writes_expr(ae, in_clo, cands, out)
+            }
+            ca_scan_writes_block(cbody, in_clo, cands, out)
+          }
+          None => {
+            let mut ai = 0
+            while ai < args.length() {
+              match args[ai] {
+                AVal(ae) | AMut(ae) => ca_scan_writes_expr(ae, in_clo, cands, out)
+              }
+              ai = ai + 1
+            }
+          }
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        ca_scan_writes_expr(c, in_clo, cands, out)
+        if in_clo {
+          ca_mark_write_in_clo(dest, cands, out)
+        }
+        ca_scan_writes_block(tb, in_clo, cands, out)
+        ca_scan_writes_block(eb, in_clo, cands, out)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        ca_scan_writes_expr(sc, in_clo, cands, out)
+        if in_clo {
+          ca_mark_write_in_clo(dest, cands, out)
+        }
+        let mut aj = 0
+        while aj < arms.length() {
+          ca_scan_writes_block(arms[aj].body, in_clo, cands, out)
+          aj = aj + 1
+        }
+      }
+      LSLoop(body) => ca_scan_writes_block(body, in_clo, cands, out)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(te) => ca_scan_writes_expr(te, in_clo, cands, out)
+    None => ()
+  }
+}
+
+///|
+fn ca_expr_has_closure_capturing(e : LExpr, target : String) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+    ca_expr_has_closure_capturing(x, target)
+    LBin(_, l, r, _) =>
+    ca_expr_has_closure_capturing(l, target) || ca_expr_has_closure_capturing(r, target)
+    LIte(c, t, el, _) =>
+    ca_expr_has_closure_capturing(c, target) ||
+    ca_expr_has_closure_capturing(t, target) ||
+    ca_expr_has_closure_capturing(el, target)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if ca_expr_has_closure_capturing(es[i], target) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    LClosure(_, _, caps, cbody, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        if caps[i].0 == target {
+          return true
+        }
+        i = i + 1
+      }
+      ca_block_has_closure_capturing(cbody, target)
+    }
+  }
+}
+
+///|
+fn ca_block_has_closure_capturing(blk : LBlock, target : String) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      if ca_expr_has_closure_capturing(e, target) {
+        return true
+      }
+      LSCall(_, _, callee, args, _, _, _) => {
+        match callee {
+          CClosure(ce) =>
+          if ca_expr_has_closure_capturing(ce, target) {
+            return true
+          }
+          _ => ()
+        }
+        match ca_inlined_scope_body(callee, args) {
+          Some(cbody) => {
+            let a0_hit = match args[0] {
+              AVal(ae) | AMut(ae) => ca_expr_has_closure_capturing(ae, target)
+            }
+            if a0_hit || ca_block_has_closure_capturing(cbody, target) {
+              return true
+            }
+          }
+          None => {
+            let mut ai = 0
+            while ai < args.length() {
+              let hit = match args[ai] {
+                AVal(ae) | AMut(ae) => ca_expr_has_closure_capturing(ae, target)
+              }
+              if hit {
+                return true
+              }
+              ai = ai + 1
+            }
+          }
+        }
+      }
+      LSIf(c, tb, eb, _, _) =>
+      if ca_expr_has_closure_capturing(c, target) ||
+      ca_block_has_closure_capturing(tb, target) ||
+      ca_block_has_closure_capturing(eb, target) {
+        return true
+      }
+      LSMatch(sc, _, arms, _, _) => {
+        if ca_expr_has_closure_capturing(sc, target) {
+          return true
+        }
+        let mut aj = 0
+        while aj < arms.length() {
+          if ca_block_has_closure_capturing(arms[aj].body, target) {
+            return true
+          }
+          aj = aj + 1
+        }
+      }
+      LSLoop(body) =>
+      if ca_block_has_closure_capturing(body, target) {
+        return true
+      }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(te) => ca_expr_has_closure_capturing(te, target)
+    None => false
+  }
+}
+
+///|
+fn ca_scan_expr_captures(
+  e : LExpr,
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+) -> Unit {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => ()
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+    ca_scan_expr_captures(x, cands, captured)
+    LBin(_, l, r, _) => {
+      ca_scan_expr_captures(l, cands, captured)
+      ca_scan_expr_captures(r, cands, captured)
+    }
+    LIte(c, t, el, _) => {
+      ca_scan_expr_captures(c, cands, captured)
+      ca_scan_expr_captures(t, cands, captured)
+      ca_scan_expr_captures(el, cands, captured)
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        ca_scan_expr_captures(es[i], cands, captured)
+        i = i + 1
+      }
+    }
+    LClosure(_, _, caps, cbody, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        let cname = caps[i].0
+        if cands.contains(cname) {
+          captured.set(cname, true)
+        }
+        i = i + 1
+      }
+      ca_scan_block_captures(cbody, cands, captured)
+    }
+  }
+}
+
+///|
+fn ca_scan_block_captures(
+  blk : LBlock,
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+      ca_scan_expr_captures(e, cands, captured)
+      LSCall(_, _, callee, args, _, _, _) => {
+        match callee {
+          CClosure(ce) => ca_scan_expr_captures(ce, cands, captured)
+          _ => ()
+        }
+        match ca_inlined_scope_body(callee, args) {
+          Some(cbody) => {
+            match args[0] {
+              AVal(ae) | AMut(ae) => ca_scan_expr_captures(ae, cands, captured)
+            }
+            ca_scan_block_captures(cbody, cands, captured)
+          }
+          None => {
+            let mut ai = 0
+            while ai < args.length() {
+              match args[ai] {
+                AVal(ae) | AMut(ae) => ca_scan_expr_captures(ae, cands, captured)
+              }
+              ai = ai + 1
+            }
+          }
+        }
+      }
+      LSIf(c, tb, eb, _, _) => {
+        ca_scan_expr_captures(c, cands, captured)
+        ca_scan_block_captures(tb, cands, captured)
+        ca_scan_block_captures(eb, cands, captured)
+      }
+      LSMatch(sc, _, arms, _, _) => {
+        ca_scan_expr_captures(sc, cands, captured)
+        let mut aj = 0
+        while aj < arms.length() {
+          ca_scan_block_captures(arms[aj].body, cands, captured)
+          aj = aj + 1
+        }
+      }
+      LSLoop(body) => ca_scan_block_captures(body, cands, captured)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(te) => ca_scan_expr_captures(te, cands, captured)
+    None => ()
+  }
+}
+
+///|
+fn ca_expr_root_var(e : LExpr) -> String {
+  match e {
+    LVar(n, _) => n
+    LField(inner, _, _, _) | LTupleGet(inner, _, _) => ca_expr_root_var(inner)
+    _ => ""
+  }
+}
+
+///|
+fn ca_args_has_mut_var(args : Array[LArg], target : String) -> Bool {
+  let mut i = 0
+  while i < args.length() {
+    match args[i] {
+      AMut(ae) =>
+      if ca_expr_root_var(ae) == target {
+        return true
+      }
+      AVal(_) => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn ca_scan_noesc_closure(
+  caps : Array[(String, Ty)],
+  cbody : LBlock,
+  args : Array[LArg],
+  mut_outs : Array[String],
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+) -> Unit {
+  let mut ci = 0
+  while ci < caps.length() {
+    let v = caps[ci].0
+    if cands.contains(v) {
+      if str_arr_contains(mut_outs, v) ||
+      ca_args_has_mut_var(args, v) ||
+      ca_block_has_closure_capturing(cbody, v) {
+        captured.set(v, true)
+      }
+    }
+    ci = ci + 1
+  }
+  // Any nested closure inside `cbody` may escape `cbody`; mark its captures.
+  ca_scan_block_captures(cbody, cands, captured)
+}
+
+///|
+fn ca_mark_write_if_captured(
+  name : String,
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  if name.length() > 0 && cands.contains(name) && captured.contains(name) {
+    out.set(name, true)
+  }
+}
+
+///|
+fn ca_mark_writes_in_block(
+  blk : LBlock,
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSAssign(name, _) => ca_mark_write_if_captured(name, cands, captured, out)
+      LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
+        match ca_inlined_scope_body(callee, args) {
+          Some(cbody) => ca_mark_writes_in_block(cbody, cands, captured, out)
+          None => ()
+        }
+        let mut mi = 0
+        while mi < mut_outs.length() {
+          ca_mark_write_if_captured(mut_outs[mi], cands, captured, out)
+          mi = mi + 1
+        }
+        if is_assign {
+          ca_mark_write_if_captured(dest, cands, captured, out)
+        }
+      }
+      LSIf(_, tb, eb, dest, _) => {
+        ca_mark_writes_in_block(tb, cands, captured, out)
+        ca_mark_writes_in_block(eb, cands, captured, out)
+        ca_mark_write_if_captured(dest, cands, captured, out)
+      }
+      LSMatch(_, _, arms, dest, _) => {
+        let mut aj = 0
+        while aj < arms.length() {
+          ca_mark_writes_in_block(arms[aj].body, cands, captured, out)
+          aj = aj + 1
+        }
+        ca_mark_write_if_captured(dest, cands, captured, out)
+      }
+      LSLoop(body) => ca_mark_writes_in_block(body, cands, captured, out)
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn ca_flow_block(
+  g : QbeGen,
+  lg : LG,
+  blk : LBlock,
+  cands : Map[String, Bool],
+  captured : Map[String, Bool],
+  out : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    match blk.stmts[i] {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSSetField(_, _, _, _, e) | LSAssert(e, _, _) | LSReturn(e) =>
+      ca_scan_expr_captures(e, cands, captured)
+      LSAssign(name, e) => {
+        ca_scan_expr_captures(e, cands, captured)
+        ca_mark_write_if_captured(name, cands, captured, out)
+      }
+      LSCall(dest, _, callee, args, mut_outs, is_assign, _) => {
+        match ca_inlined_scope_body(callee, args) {
+          Some(cbody) => {
+            match args[0] {
+              AVal(ae) | AMut(ae) => ca_scan_expr_captures(ae, cands, captured)
+            }
+            ca_flow_block(g, lg, cbody, cands, captured, out)
+          }
+          None => {
+            let noesc_mask = match callee {
+              CItem(key, _, dicts) if dicts.length() == 0 =>
+              pir_get_noescape_mask(g, lg, key)
+              CBuiltin(bn) if bn == "Pion.FixedArray.makei" => 2L
+              _ => 0L
+            }
+            match callee {
+              CClosure(LClosure(_, _, caps, cbody, _, _)) =>
+              ca_scan_noesc_closure(caps, cbody, args, mut_outs, cands, captured)
+              CClosure(ce) => ca_scan_expr_captures(ce, cands, captured)
+              _ => ()
+            }
+            let mut ai = 0
+            while ai < args.length() {
+              match args[ai] {
+                AVal(LClosure(_, _, caps, cbody, _, _)) if ai < 62 &&
+                ((noesc_mask >> ai.to_int64()) & 1L) != 0L =>
+                ca_scan_noesc_closure(caps, cbody, args, mut_outs, cands, captured)
+                AVal(ae) | AMut(ae) => ca_scan_expr_captures(ae, cands, captured)
+              }
+              ai = ai + 1
+            }
+          }
+        }
+        let mut mi = 0
+        while mi < mut_outs.length() {
+          ca_mark_write_if_captured(mut_outs[mi], cands, captured, out)
+          mi = mi + 1
+        }
+        if is_assign {
+          ca_mark_write_if_captured(dest, cands, captured, out)
+        }
+      }
+      LSIf(c, tb, eb, dest, _) => {
+        ca_scan_expr_captures(c, cands, captured)
+        let tb_cap = ca_clone_map(captured)
+        ca_flow_block(g, lg, tb, cands, tb_cap, out)
+        let eb_cap = ca_clone_map(captured)
+        ca_flow_block(g, lg, eb, cands, eb_cap, out)
+        ca_merge_into(captured, tb_cap)
+        ca_merge_into(captured, eb_cap)
+        ca_mark_write_if_captured(dest, cands, captured, out)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        ca_scan_expr_captures(sc, cands, captured)
+        let merged = ca_clone_map(captured)
+        let mut aj = 0
+        while aj < arms.length() {
+          let arm_cap = ca_clone_map(captured)
+          ca_flow_block(g, lg, arms[aj].body, cands, arm_cap, out)
+          ca_merge_into(merged, arm_cap)
+          aj = aj + 1
+        }
+        ca_merge_into(captured, merged)
+        ca_mark_write_if_captured(dest, cands, captured, out)
+      }
+      LSLoop(body) => {
+        let before = captured.length()
+        ca_flow_block(g, lg, body, cands, captured, out)
+        if captured.length() > before {
+          ca_mark_writes_in_block(body, cands, captured, out)
+        }
+      }
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(te) => ca_scan_expr_captures(te, cands, captured)
+    None => ()
+  }
+}
+
+///|
+fn ca_build_boxed_mut_vars(
+  g : QbeGen,
+  lg : LG,
+  blk : LBlock,
+  base : Map[String, Bool],
+  mut_vars : Map[String, Bool],
+  clo_caps : Map[String, Bool],
+) -> Map[String, Bool] {
+  let out = ca_clone_map(base)
+  let cands : Map[String, Bool] = Map([])
+  let cks = clo_caps.keys()
+  let mut i = 0
+  while i < cks.length() {
+    let k = cks[i]
+    if mut_vars.contains(k) && !base.contains(k) {
+      cands.set(k, true)
+    }
+    i = i + 1
+  }
+  if cands.length() == 0 {
+    return out
+  }
+  // Rule W: any write to a candidate inside a closure body forces boxing.
+  ca_scan_writes_block(blk, false, cands, out)
+  if out.length() == base.length() + cands.length() {
+    return out
+  }
+  // Rule E1 + E2: forward control-flow 2-pass loop fixed point with noescape exemption.
+  let captured : Map[String, Bool] = Map([])
+  ca_flow_block(g, lg, blk, cands, captured, out)
+  out
+}

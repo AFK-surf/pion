@@ -801,4 +801,47 @@ if [ "$OUT_REL" != "P141_CLOSURE_DEEP_FREEZE_PASS" ]; then
   exit 1
 fi
 
-echo "PASS: p141_closure_deep_freeze (dev + release, 17/17 cross-thread closure scenarios)"
+# 18. Polymorphic escaping closure capturing TParam(s) without reading %tp_* (Native + Wasm32 Node)
+cat > "$TMP_DIR/defer_apply.pion" <<'EOF'
+fn defer_apply[T](x : T, g : (T) -> Int) -> () -> Int {
+  fn() -> Int { g(x) }
+}
+
+fn defer_apply3[A, B, C](a : A, b : B, c : C, g : (A, B, C) -> Int) -> () -> Int {
+  fn() -> Int { g(a, b, c) }
+}
+
+fn main(w : World) -> Unit {
+  let f1 = defer_apply(2147483647L, fn(v : Int64) -> Int { if v == 2147483647L { 11 } else { 0 } })
+  let f2 = defer_apply("ok" + "_s", fn(s : String) -> Int { s.length() })
+  let g1 = defer_apply3(1000000000L, 2000000000L, 3000000000L, fn(a : Int64, b : Int64, c : Int64) -> Int {
+    if a + b == c { 33 } else { 0 }
+  })
+  let g2 = defer_apply3("a" + "1", "b" + "2", "c" + "3", fn(a : String, b : String, c : String) -> Int {
+    a.length() + b.length() + c.length()
+  })
+  let tot = f1() + f2() + g1() + g2()
+  if tot != 54 {
+    panic("defer_apply bad: " + tot.to_string())
+  }
+  io_println(w, "DEFER_APPLY_OK:" + tot.to_string())
+}
+EOF
+
+"$PIONC" build --release "$TMP_DIR/defer_apply.pion" -o "$TMP_DIR/defer_apply_nat"
+OUT_DA_NAT="$("$TMP_DIR/defer_apply_nat")"
+if [ "$OUT_DA_NAT" != "DEFER_APPLY_OK:54" ]; then
+  echo "FAIL defer_apply native: got '$OUT_DA_NAT'" >&2
+  exit 1
+fi
+
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 "$TMP_DIR/defer_apply.pion" -o "$TMP_DIR/defer_apply.wasm"
+  OUT_DA_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/defer_apply.wasm")"
+  if [ "$OUT_DA_WASM" != "DEFER_APPLY_OK:54" ]; then
+    echo "FAIL defer_apply wasm32: got '$OUT_DA_WASM'" >&2
+    exit 1
+  fi
+fi
+
+echo "PASS: p141_closure_deep_freeze (dev + release + defer_apply Native/Wasm32)"
