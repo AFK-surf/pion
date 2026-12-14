@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -726,4 +727,70 @@ with tempfile.TemporaryDirectory() as temp:
                 for u in doc["top_units"]:
                     assert len(u["unit"].encode("utf-8")) <= 512 and u["unit"].startswith("...") and u["unit"].endswith(".pion"), u
 
-print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, closed-world ownership guards, web-rt failure, racy stat, identical native/Wasm and bounded report PASS")
+    # A one-shot `build` ends with `exit` once everything is done (`drv_cli_fast_exit`):
+    # the package's syntax trees and type-check results are left to the process exit.
+    # PION_CLI_CLEAN_EXIT=1 keeps the full teardown. Both must link the same bytes, write
+    # the same complete report and streams, and leave the CAS in the same state: the
+    # over-budget LRU eviction and the end-of-run orphan sweep both ran, and a failed
+    # link (after type checking) still exits non-zero with its report.
+    def exit_mode_run(mode):
+        # One CAS path and one output name for both modes: Apple ld puts the
+        # output's name into the ad-hoc code signature (as `build()` notes).
+        cas = root / "cas_exit"
+        shutil.rmtree(cas, ignore_errors=True)
+        (cas / "obj").mkdir(parents=True)
+        old_t = 1_000_000_000
+        orphan = cas / "obj" / "exit_empty_orphan.o"
+        orphan.write_bytes(b"")
+        os.utime(orphan, (old_t, old_t))
+        old_obj = cas / "obj" / "exit_quota_old.o"
+        old_obj.write_bytes(b"Q" * 65536)
+        (cas / "index.tsv").write_text("exit_quota_old\t65536\t100\n")
+        mode_env = dict(env, PION_CACHE_DIR=str(cas), PION_CACHE_MAX_KB="64")
+        if mode == "clean":
+            mode_env["PION_CLI_CLEAN_EXIT"] = "1"
+        else:
+            # Any of these keeps the full teardown: drop them so this run takes the fast exit.
+            for var in ("PION_CLI_CLEAN_EXIT", "ASAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
+                mode_env.pop(var, None)
+        rep = root / f"exit_{mode}.json"
+        exe = root / ("exit_built" + (".exe" if sys.platform == "win32" else ""))
+        exe.unlink(missing_ok=True)
+        ok = subprocess.run(
+            [pionc, "build", f"--diag-compile={rep}", "-o", exe, src],
+            env=mode_env, capture_output=True, check=False, timeout=60,
+        )
+        assert ok.returncode == 0, (mode, ok.stderr)
+        linked = normalize_native_bytes(exe.read_bytes())
+        doc = json.loads(rep.read_text(encoding="utf-8"))
+        assert doc["ok"] is True and doc["cas"]["miss"] == count, (mode, doc)
+        assert doc["critical_path"]["link"] is not None, (mode, doc)
+        assert not orphan.exists(), f"{mode}: end-of-run sweep kept a stale orphan"
+        assert not old_obj.exists(), f"{mode}: over-budget eviction kept the oldest entry"
+        rows = sorted(line.split("\t")[0] for line in (cas / "index.tsv").read_text().splitlines() if line)
+        assert rows and "exit_quota_old" not in rows, (mode, rows)
+        def no_pins(c):
+            pins = c / "pins"
+            return not (pins.is_dir() and any(".pin" in p.name for p in pins.iterdir()))
+
+        assert no_pins(cas), f"{mode}: pin left behind"
+        # A cold CAS, so the link fails after a full type check (the package is kept for the exit).
+        bad_cas = root / "cas_exit_fail"
+        shutil.rmtree(bad_cas, ignore_errors=True)
+        bad_rep = root / f"exit_{mode}_fail.json"
+        bad = subprocess.run(
+            [pionc, "build", f"--diag-compile={bad_rep}", "-l", "pion_no_such_lib_e2e", "-o", root / f"exit_{mode}_fail", src],
+            env=dict(mode_env, PION_CACHE_DIR=str(bad_cas)), capture_output=True, check=False, timeout=60,
+        )
+        assert bad.returncode != 0 and bad.stderr, (mode, bad.returncode, bad.stderr)
+        bad_doc = json.loads(bad_rep.read_text(encoding="utf-8"))
+        assert bad_doc["ok"] is False and bad_doc["cas"]["miss"] == count, (mode, bad_doc)
+        assert no_pins(bad_cas), f"{mode}: pin left behind after a failed link"
+        return linked, ok.stdout, ok.stderr, rows, bad.returncode
+
+    fast = exit_mode_run("fast")
+    clean = exit_mode_run("clean")
+    assert fast[0] == clean[0], "PION_CLI_CLEAN_EXIT changed the linked bytes"
+    assert fast[1:] == clean[1:], (fast[1:], clean[1:])
+
+print("diag compile: cold/warm, threaded, ssa/ws scopes, case-sensitivity, closed-world ownership guards, web-rt failure, racy stat, identical native/Wasm, bounded report and fast/clean exit parity PASS")
