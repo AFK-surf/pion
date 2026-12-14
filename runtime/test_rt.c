@@ -4414,6 +4414,36 @@ static void test_p22a_systems_io(int argc, char **argv) {
     pion_ptr_free(p);
     pion_rc_dec(b);
 
+    /* Bulk copies past the inline sizes: 64 KiB (medium cache) and 300000 B (past the
+     * medium classes): zeroed new, from_ptr, concat, overlapping blit, copy_to_ptr. */
+    static const int64_t big_lens[2] = {65536, 300000};
+    for (int k = 0; k < 2; k++) {
+        int64_t n = big_lens[k];
+        uint8_t *src = (uint8_t *)malloc((size_t)n);
+        uint8_t *out = (uint8_t *)malloc((size_t)n);
+        assert(src && out);
+        for (int64_t i = 0; i < n; i++) src[i] = (uint8_t)(i * 131 + 7);
+        PionBytes *z = (PionBytes *)pion_bytes_new(n);
+        assert(z->len == n);
+        for (int64_t i = 0; i < n; i++) assert(z->data[i] == 0);
+        PionBytes *fp = (PionBytes *)pion_bytes_from_ptr(src, n);
+        assert(fp->len == n && memcmp(fp->data, src, (size_t)n) == 0);
+        PionBytes *cat = (PionBytes *)pion_bytes_concat(fp, fp);
+        assert(cat->len == 2 * n);
+        assert(memcmp(cat->data, src, (size_t)n) == 0 && memcmp(cat->data + n, src, (size_t)n) == 0);
+        pion_bytes_blit(fp->data, fp->len, 0, z, 0, n);
+        assert(memcmp(z->data, src, (size_t)n) == 0);
+        pion_bytes_blit(z->data, z->len, 0, z, 1, n - 1); /* overlapping: memmove semantics */
+        assert(z->data[0] == src[0] && memcmp(z->data + 1, src, (size_t)(n - 1)) == 0);
+        pion_bytes_copy_to_ptr(cat, n, out, n);
+        assert(memcmp(out, src, (size_t)n) == 0);
+        pion_rc_dec(cat);
+        pion_rc_dec(fp);
+        pion_rc_dec(z);
+        free(out);
+        free(src);
+    }
+
     /* 2. fs_symlink / fs_lstat / fs_readlink / fs_chmod / fs_read_range_nofollow */
     char dirbuf[256];
     snprintf(dirbuf, sizeof(dirbuf), "%s/pion_rt_p22a_%lld_%lld",
