@@ -3,8 +3,11 @@
 
 In `.github/workflows/ci.yml`, the main queue stages packages for a later main push.
 Only that push can publish. Its read-only discover-reuse step selects the successful
-same-workflow queue run of this commit if every package and main cache is present
-(only caches needed with publishing off). On a miss the push stages its own packages.
+same-workflow queue run of this commit whenever every main cache is present, returning
+whichever platforms have a valid staged package (none needed with publishing off). On a
+partial hit the push skips E2E/parity and every reused platform's bootstrap, re-running
+only the missing platforms' bootstraps and publishing the combined set; on a cache or
+queue-run miss the push runs the full main path.
 
   stage    in each platform's existing bootstrap job, which is read-only (`contents: read`, no
            token): build the `--release` pionc with the compiler the job just bootstrapped,
@@ -926,9 +929,6 @@ def queue_artifacts(gh, source, rev):
             break
         if not items:
             raise Fail("empty page in queue artifact listing")
-    missing = [p for p in PLATFORMS if p not in ids]
-    if missing:
-        raise Fail(f"queue run {source} lacks toolchains for {', '.join(missing)}")
     return ids
 
 
@@ -977,10 +977,18 @@ def discover_reuse(a):
 
 
 def cmd_discover_reuse(a):
-    """Only a complete hit may skip the push jobs. Failure always restores the normal path."""
+    """Reuse the completed merge_group run's E2E/parity and any valid staged toolchains;
+    missing platforms re-run only their own bootstrap. Failure restores the full main path."""
     try:
         source, ids = discover_reuse(a)
-        log(f"reusing merge_group run {source} (four main caches present, {len(ids)} toolchains)")
+        off = os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off"
+        if off:
+            log(f"reusing merge_group run {source} (four main caches present, publishing off)")
+        else:
+            reused = [p for p in PLATFORMS if p in ids]
+            missing = [p for p in PLATFORMS if p not in ids]
+            log(f"reusing merge_group run {source} (four main caches present; "
+                f"reused: {', '.join(reused) or 'none'}; missing: {', '.join(missing) or 'none'})")
     except Exception as e:
         log("running main jobs: " + one_line(e if isinstance(e, Fail) else type(e).__name__))
         source, ids = "", {}
@@ -1114,14 +1122,16 @@ def artifact_env(plat):
     return ARTIFACT_ENV + plat.upper().replace("-", "_")
 
 
-def fetch_artifact(gh, plat, art_id, rev, run_id, into):
+def fetch_artifact(gh, plat, art_id, rev, allowed_runs, into):
     """This platform's staged package, from the artifact `art_id` its bootstrap job reported, into
-    the new directory `into`: the artifact must belong to the selected run and commit, carry exactly the
+    the new directory `into`: the artifact must belong to an allowed run (this run, or the
+    independently verified merge_group run) and commit, carry exactly the
     name `toolchain-<plat>`, not be expired, and its ZIP (fetched from the store anonymously,
     bounded) must hash to the server's `digest`. The ZIP is read in memory: it must hold exactly
     the two expected entries (compared as strings: no path it names is ever used), regular files,
     not encrypted, each read to its size limit + 1; the bytes go to files this process creates
     itself (O_EXCL) under the names it computed. Raises Fail; nothing is written elsewhere."""
+    allowed = {allowed_runs} if isinstance(allowed_runs, str) else set(allowed_runs)
     if not re.fullmatch(r"[1-9]\d{0,18}", art_id):
         raise Fail(f"artifact ID {art_id[:40]!r} is not a number")
     meta = gh.request("GET", f"/actions/artifacts/{art_id}")
@@ -1134,8 +1144,10 @@ def fetch_artifact(gh, plat, art_id, rev, run_id, into):
             raise Fail(f"artifact {art_id}: metadata field {field} is {type(value).__name__}, not {types[0].__name__}")
     if not isinstance(wr.get("id"), int) or isinstance(wr.get("id"), bool) or not isinstance(wr.get("head_sha"), str):
         raise Fail(f"artifact {art_id}: workflow_run.id / head_sha have the wrong types")
-    if str(wr.get("id")) != run_id:
-        raise Fail(f"artifact {art_id} belongs to run {wr.get('id')}, not this run {run_id}")
+    if str(wr.get("id")) not in allowed:
+        if len(allowed) == 1:
+            raise Fail(f"artifact {art_id} belongs to run {wr.get('id')}, not this run {next(iter(allowed))}")
+        raise Fail(f"artifact {art_id} belongs to run {wr.get('id')}, not allowed runs {', '.join(sorted(allowed))}")
     if wr.get("head_sha") != rev:
         raise Fail(f"artifact {art_id} was made for {wr.get('head_sha')}, not {rev}")
     if meta.get("name") != "toolchain-" + plat:
@@ -1250,6 +1262,7 @@ def cmd_publish(a):
                 raise Fail("GITHUB_RUN_ID is required to publish")
             gh = github_from_env(a)
             source = publish_source(gh, run_id, rev)
+            allowed_runs = {run_id, source}
             staged = {}
             for plat in PLATFORMS:
                 art_id = os.environ.get(artifact_env(plat), "").strip()
@@ -1259,7 +1272,7 @@ def cmd_publish(a):
                 into = os.path.join(work, plat)
                 os.mkdir(into)
                 try:
-                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, source, into)
+                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, allowed_runs, into)
                 except Fail as e:
                     failed.append(plat)
                     result[plat] = f"failed: {e}"

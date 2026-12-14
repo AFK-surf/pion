@@ -3,7 +3,8 @@ branch ruleset (merge queue) requires, on pull_request and merge_group alike.
 
   python3 scripts/ci-required.py verdict
       Reads NEEDS (`${{ toJSON(needs) }}`), EVENT (`github.event_name`),
-      REF (`github.ref`), MERGE_QUEUE (`vars.PION_MERGE_QUEUE`) and RUN_ATTEMPT (`github.run_attempt`);
+      REF (`github.ref`), MERGE_QUEUE (`vars.PION_MERGE_QUEUE`),
+      TOOLCHAIN_PUBLISH (`vars.PION_TOOLCHAIN_PUBLISH`) and RUN_ATTEMPT (`github.run_attempt`);
       exits 1 with the reasons unless every job ended as the rules below allow.
   python3 scripts/ci-required.py self-test
 
@@ -14,11 +15,16 @@ Rules (fail-closed: anything not explicitly allowed is red):
   * code_changed=false (only scripts/ci-ignored-paths.txt paths changed): every
     other job must be `skipped`.
   * A reuse_run_id is legal only on a queue-enabled main push with code_changed=true.
-    Every heavy job must then be skipped, and toolchain-publish must succeed or skip.
+    All E2E and parity jobs must then be `skipped`; each bootstrap job must be
+    `skipped` when publishing is off or its `reuse_art_<plat>` is a valid artifact ID,
+    and `success` otherwise (missing platforms re-run only their own bootstrap);
+    toolchain-publish must be `skipped` when publishing is off, else `success` or `skipped`.
   * Otherwise, code_changed=true: every other job must be `success`, except
       - with MERGE_QUEUE=on on pull_request: the macOS lane (`macos`) and the
         cross-host SSA parity job that needs it may be `skipped` (macOS runs in
-        the merge queue, or on demand: ci-macos.yml);
+        the merge queue, or on demand: ci-macos.yml); the three Windows jobs may
+        be `skipped` only when `win_sensitive == "false"`, and the two Linux
+        ARM64 jobs may be `skipped` only when `arm64_sensitive == "false"`;
       - with MERGE_QUEUE=on on push (main): parity and Linux ARM64 E2E may be
         `skipped` (the merge queue ran them on this very commit; Linux x64 and
         Windows x64 E2E run reduced: cache producers, native run of the
@@ -35,26 +41,39 @@ import json, os, re, sys
 
 # Every job of ci.yml that `CI required` needs, and when it may be skipped
 # with code_changed=true: "pr-queue" (pull_request, MERGE_QUEUE=on),
+# "pr-win-defer" (pull_request, MERGE_QUEUE=on, win_sensitive == "false"),
+# "pr-arm64-defer" (pull_request, MERGE_QUEUE=on, arm64_sensitive == "false"),
 # "push-queue" (push, MERGE_QUEUE=on).
 JOBS = {
     "macos": {"pr-queue"},
     "stage-ssa-cross-host-parity": {"pr-queue", "push-queue"},
     "linux-x86_64-bootstrap": set(),
     "linux-x86_64-e2e": set(),
-    "linux-arm64-bootstrap": set(),
-    "linux-arm64-e2e": {"push-queue"},
-    "windows-x86_64-bootstrap": set(),
-    "windows-x86_64-e2e": set(),  # main push in queue mode: runs its cross-compiled-executable check
-    "windows-arm64": set(),
+    "linux-arm64-bootstrap": {"pr-arm64-defer"},
+    "linux-arm64-e2e": {"push-queue", "pr-arm64-defer"},
+    "windows-x86_64-bootstrap": {"pr-win-defer"},
+    "windows-x86_64-e2e": {"pr-win-defer"},  # main push in queue mode: runs its cross-compiled-executable check
+    "windows-arm64": {"pr-win-defer"},
     # main pushes only (vars.PION_TOOLCHAIN_PUBLISH != 'off'), skipped everywhere else; its
     # publish steps are continue-on-error, so a failed publish still ends the job `success`.
     "toolchain-publish": {"any"},
 }
 
+BOOTSTRAP_REUSE_ART = {
+    "macos": "reuse_art_darwin_arm64",
+    "linux-x86_64-bootstrap": "reuse_art_linux_x86_64",
+    "linux-arm64-bootstrap": "reuse_art_linux_arm64",
+    "windows-x86_64-bootstrap": "reuse_art_windows_x86_64",
+    "windows-arm64": "reuse_art_windows_arm64",
+}
 
-def verdict(needs, event, merge_queue, run_attempt, ref=""):
+ID_RE = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def verdict(needs, event, merge_queue, run_attempt, ref="", toolchain_publish=""):
     errs = []
     q = merge_queue == "on"
+    publish_off = str(toolchain_publish or "").strip().lower() == "off"
     if event == "merge_group" and str(run_attempt) != "1":
         errs.append("merge_group run attempt %s: queue runs are never re-run; push a fix and re-queue "
                     "(a platform failure: re-queue with a PR comment naming the run and the error)" % run_attempt)
@@ -62,16 +81,28 @@ def verdict(needs, event, merge_queue, run_attempt, ref=""):
     if not isinstance(ch, dict) or ch.get("result") != "success":
         errs.append("`changes` did not succeed (%s)" % (ch.get("result") if isinstance(ch, dict) else "missing"))
         return errs
-    cc = (ch.get("outputs") or {}).get("code_changed")
+    outputs = ch.get("outputs") or {}
+    cc = outputs.get("code_changed")
     if cc not in ("true", "false"):
         errs.append("`changes` gave code_changed=%r (want exactly 'true' or 'false')" % (cc,))
         return errs
-    reuse = ch["outputs"].get("reuse_run_id", "")
-    if reuse != "" and not (event == "push" and ref == "refs/heads/main" and q and cc == "true"
-                            and isinstance(reuse, str)
-                            and re.fullmatch(r"[1-9][0-9]{0,18}", reuse)):
-        errs.append("invalid reuse_run_id=%r for %s on %r (merge queue %s, code_changed=%s)" % (reuse, event, ref, merge_queue, cc))
-        return errs
+    reuse = outputs.get("reuse_run_id", "")
+    if reuse != "":
+        if not (event == "push" and ref == "refs/heads/main" and q and cc == "true"
+                and isinstance(reuse, str) and ID_RE.fullmatch(reuse)):
+            errs.append("invalid reuse_run_id=%r for %s on %r (merge queue %s, code_changed=%s)" % (reuse, event, ref, merge_queue, cc))
+            return errs
+        for art_key in sorted(BOOTSTRAP_REUSE_ART.values()):
+            art_id = outputs.get(art_key, "")
+            if art_id != "":
+                if publish_off:
+                    errs.append("unexpected %s=%r when PION_TOOLCHAIN_PUBLISH=off" % (art_key, art_id))
+                elif not (isinstance(art_id, str) and ID_RE.fullmatch(art_id)):
+                    errs.append("invalid %s=%r for reuse_run_id=%s" % (art_key, art_id, reuse))
+        if errs:
+            return errs
+    win_defer = q and event == "pull_request" and outputs.get("win_sensitive") == "false"
+    arm64_defer = q and event == "pull_request" and outputs.get("arm64_sensitive") == "false"
     for job, info in sorted(needs.items()):
         if job == "changes":
             continue
@@ -79,10 +110,27 @@ def verdict(needs, event, merge_queue, run_attempt, ref=""):
         if job not in JOBS:
             errs.append("unknown job `%s` (%s): add it to JOBS in scripts/ci-required.py" % (job, res))
             continue
-        if cc == "false" or (reuse and job != "toolchain-publish"):
+        if cc == "false":
             if res != "skipped":
-                why = "reusing queue run " + reuse if reuse else "only ignored paths changed"
-                errs.append("`%s` is %s although %s (want skipped)" % (job, res, why))
+                errs.append("`%s` is %s although only ignored paths changed (want skipped)" % (job, res))
+            continue
+        if reuse:
+            if job == "toolchain-publish":
+                allowed = {"skipped"} if publish_off else {"success", "skipped"}
+                if res not in allowed:
+                    errs.append("`%s` is %s (allowed: %s)" % (job, res, "/".join(sorted(allowed))))
+            elif job in BOOTSTRAP_REUSE_ART:
+                art_id = outputs.get(BOOTSTRAP_REUSE_ART[job], "")
+                if publish_off or art_id != "":
+                    if res != "skipped":
+                        why = "publishing is off" if publish_off else "reusing artifact %s from queue run %s" % (art_id, reuse)
+                        errs.append("`%s` is %s although %s (want skipped)" % (job, res, why))
+                else:
+                    if res != "success":
+                        errs.append("`%s` is %s although its staged toolchain was missing from queue run %s (want success)" % (job, res, reuse))
+            else:
+                if res != "skipped":
+                    errs.append("`%s` is %s although reusing queue run %s (want skipped)" % (job, res, reuse))
             continue
         allowed = {"success"}
         if "any" in JOBS[job]:
@@ -90,6 +138,10 @@ def verdict(needs, event, merge_queue, run_attempt, ref=""):
         if q and event == "pull_request" and "pr-queue" in JOBS[job]:
             allowed.add("skipped")
         if q and event == "push" and "push-queue" in JOBS[job]:
+            allowed.add("skipped")
+        if win_defer and "pr-win-defer" in JOBS[job]:
+            allowed.add("skipped")
+        if arm64_defer and "pr-arm64-defer" in JOBS[job]:
             allowed.add("skipped")
         if res not in allowed:
             errs.append("`%s` is %s (allowed: %s)" % (job, res, "/".join(sorted(allowed))))
@@ -159,16 +211,21 @@ def self_test():
         ("publish job failed on main", needs(over={"toolchain-publish": "failure"}), "push", "on", 1, False),
         ("publish job cancelled", needs(over={"toolchain-publish": "cancelled"}), "push", "", 1, False),
     ]
-    def reused(run="123", cc="true", over=None):
+    def reused(run="123", cc="true", over=None, arts="all"):
         n = needs(cc, dict({j: "skipped" for j in JOBS}, **(over or {})))
         n["changes"]["outputs"]["reuse_run_id"] = run
+        if arts == "all":
+            for i, k in enumerate(sorted(BOOTSTRAP_REUSE_ART.values()), 1):
+                n["changes"]["outputs"][k] = str(100 + i)
+        elif isinstance(arts, dict):
+            n["changes"]["outputs"].update(arts)
         return n
 
     normal = needs(over=push_skip)
     normal["changes"]["outputs"]["reuse_run_id"] = ""
     cases.extend([
         ("explicit miss", normal, "push", "on", 1, True),
-        ("reuse, publishing off", reused(), "push", "on", 1, True),
+        ("reuse, full arts", reused(), "push", "on", 1, True),
         ("reuse, published", reused("9"*19, over={"toolchain-publish": "success"}), "push", "on", 1, True),
         ("reuse, queue off", reused(), "push", "off", 1, False),
         ("reuse, docs only", reused(cc="false"), "push", "on", 1, False),
@@ -183,12 +240,62 @@ def self_test():
         for result in ("success", "failure", "cancelled"):
             if job != "toolchain-publish" or result != "success":
                 cases.append(("reuse with " + job + " " + result, reused(over={job: result}), "push", "on", 1, False))
+
+    # Partial per-platform reuse on push: main
+    partial_arts = {k: str(200 + i) for i, k in enumerate(sorted(BOOTSTRAP_REUSE_ART.values()), 1)}
+    partial_arts["reuse_art_windows_arm64"] = ""
+    cases.extend([
+        ("partial reuse: missing win-arm64 ran", reused(arts=partial_arts, over={"windows-arm64": "success", "toolchain-publish": "success"}), "push", "on", 1, True),
+        ("partial reuse: missing win-arm64 skipped", reused(arts=partial_arts, over={"windows-arm64": "skipped"}), "push", "on", 1, False),
+        ("partial reuse: missing win-arm64 failed", reused(arts=partial_arts, over={"windows-arm64": "failure"}), "push", "on", 1, False),
+        ("partial reuse: 0 arts all 5 bootstraps ran", reused(arts={}, over={j: "success" for j in BOOTSTRAP_REUSE_ART}), "push", "on", 1, True),
+        ("partial reuse: 0 arts but macos skipped", reused(arts={}, over={j: "success" for j in BOOTSTRAP_REUSE_ART if j != "macos"}), "push", "on", 1, False),
+        ("partial reuse: bad art id", reused(arts=dict(partial_arts, reuse_art_darwin_arm64="0")), "push", "on", 1, False),
+        ("partial reuse: non-numeric art id", reused(arts=dict(partial_arts, reuse_art_darwin_arm64="abc")), "push", "on", 1, False),
+    ])
+
+    # PR deferral of Windows 3 + Linux ARM64 2 when PION_MERGE_QUEUE=on
+    def pr_needs(win_s=None, arm64_s=None, over=None):
+        n = needs(over=over)
+        if win_s is not None:
+            n["changes"]["outputs"]["win_sensitive"] = win_s
+        if arm64_s is not None:
+            n["changes"]["outputs"]["arm64_sensitive"] = arm64_s
+        return n
+
+    win_jobs = {"windows-x86_64-bootstrap": "skipped", "windows-x86_64-e2e": "skipped", "windows-arm64": "skipped"}
+    arm64_jobs = {"linux-arm64-bootstrap": "skipped", "linux-arm64-e2e": "skipped"}
+    cases.extend([
+        ("PR defer both win & arm64", pr_needs("false", "false", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, True),
+        ("PR win_sensitive=true, arm64 deferred", pr_needs("true", "false", dict(mac_skip, **arm64_jobs)), "pull_request", "on", 1, True),
+        ("PR win_sensitive=true, win skipped -> red", pr_needs("true", "false", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, False),
+        ("PR arm64_sensitive=true, win deferred", pr_needs("false", "true", dict(mac_skip, **win_jobs)), "pull_request", "on", 1, True),
+        ("PR arm64_sensitive=true, arm64 skipped -> red", pr_needs("false", "true", dict(mac_skip, **win_jobs, **arm64_jobs)), "pull_request", "on", 1, False),
+        ("PR old base (outputs absent), win skipped -> red", pr_needs(None, None, dict(mac_skip, **win_jobs)), "pull_request", "on", 1, False),
+        ("PR old base (outputs absent), arm64 skipped -> red", pr_needs(None, None, dict(mac_skip, **arm64_jobs)), "pull_request", "on", 1, False),
+        ("PR queue off, defer flags ignored -> red", pr_needs("false", "false", dict(win_jobs)), "pull_request", "", 1, False),
+        ("merge_group ignores defer flags (win) -> red", pr_needs("false", "false", dict(win_jobs)), "merge_group", "on", 1, False),
+        ("merge_group ignores defer flags (arm64) -> red", pr_needs("false", "false", dict(arm64_jobs)), "merge_group", "on", 1, False),
+    ])
+
     bad = 0
     for name, n, ev, q, att, want in cases:
         got = not verdict(n, ev, q, att, "refs/heads/main")
         if got != want:
             bad += 1
             print("FAIL: ci-required self-test: %s -> %s, want %s (%s)" % (name, got, want, verdict(n, ev, q, att, "refs/heads/main")))
+    # Publishing-off reuse cases
+    pub_off_cases = [
+        ("reuse, publishing off, all skipped", reused(arts={}), True),
+        ("reuse, publishing off, unexpected art id", reused(arts={"reuse_art_darwin_arm64": "101"}), False),
+        ("reuse, publishing off, bootstrap ran", reused(arts={}, over={"macos": "success"}), False),
+        ("reuse, publishing off, publish ran", reused(arts={}, over={"toolchain-publish": "success"}), False),
+    ]
+    for name, n, want in pub_off_cases:
+        got = not verdict(n, "push", "on", 1, "refs/heads/main", "off")
+        if got != want:
+            bad += 1
+            print("FAIL: ci-required self-test: %s -> %s, want %s (%s)" % (name, got, want, verdict(n, "push", "on", 1, "refs/heads/main", "off")))
     for ref in ("", "refs/heads/dev", "refs/tags/main"):
         if not verdict(reused(), "push", "on", 1, ref):
             bad += 1
@@ -200,7 +307,7 @@ def self_test():
             print("FAIL: ci-required wiring: %s vs %r" % (n["changes"], explicit))
     if bad:
         sys.exit(1)
-    print("[PASS] ci-required self-test (%d verdicts, 3 ref guards, 6 wiring cases)" % len(cases))
+    print("[PASS] ci-required self-test (%d verdicts, %d publish-off, 3 ref guards, 6 wiring cases)" % (len(cases), len(pub_off_cases)))
 
 
 def main(argv):
@@ -219,7 +326,7 @@ def main(argv):
     for job in sorted(needs):
         info = needs[job] if isinstance(needs[job], dict) else {}
         print("  %-28s %s %s" % (job, info.get("result"), json.dumps(info.get("outputs") or {})))
-    errs = verdict(needs, ev, q, att, os.environ.get("REF", ""))
+    errs = verdict(needs, ev, q, att, os.environ.get("REF", ""), os.environ.get("TOOLCHAIN_PUBLISH", ""))
     errs.extend(wiring_errors(needs, os.environ))
     for e in errs:
         print("::error title=CI required::%s" % e)

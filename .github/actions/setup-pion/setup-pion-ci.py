@@ -799,10 +799,47 @@ def popen_group(argv, **kw):
     handle = ctypes.c_void_p(int(p._handle))
     job = None
     try:
+        class _BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):  # IO_COUNTERS
+            _fields_ = [(f"c{i}", ctypes.c_uint64) for i in range(6)]
+
+        class _ExtLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimits),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
         job = k32.CreateJobObjectW(None, None)
-        assigned = bool(job) and bool(k32.AssignProcessToJobObject(ctypes.c_void_p(job), handle))
+        ext = _ExtLimits()
+        ext.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        assigned = (
+            bool(job)
+            and bool(k32.SetInformationJobObject(ctypes.c_void_p(job), 9, ctypes.byref(ext), ctypes.sizeof(ext)))
+            and bool(k32.AssignProcessToJobObject(ctypes.c_void_p(job), handle))
+        )
         err = ctypes.get_last_error()
     except (OSError, AttributeError) as e:
         assigned, err = False, e
