@@ -1000,6 +1000,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC"  
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p146_fp_round_native_wasm/run_e2e.sh" "$PIONC"  # shard 1
 # Cross-process CAS flock singleflight & large-ancestor parallel sibling dispatch.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_singleflight/run_e2e.sh" "$PIONC"  # shard 0
+# Opt-in fail-open HTTP remote shared CAS (PION_REMOTE_CAS_URL).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/remote_cas/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"  # shard 1
 # f32 batch lerp / scaled-sum / floor-sum update (Native SIMD + QBE fallback + Wasm32, bit-exact 0-FMA).

@@ -1,0 +1,724 @@
+///|
+/// Pure-client, opt-in, fail-open HTTP remote shared CAS (`PION_REMOTE_CAS_URL`).
+///
+/// Pure protocol, config validation, circuit-breaker, and `.pcas` codec live in
+/// `compiler/src/core/remote_cas_proto.pion` (tested across all platforms by
+/// `core-test.sh`). This file owns only host I/O: `pion_cli_exec_stdin`, `curl`,
+/// atomic pinned CAS publication, and package bundling/unbundling.
+
+///|
+extern "C" fn c_cli_exec_stdin(
+  argv : Ptr,
+  argv_len : Int64,
+  env : Ptr,
+  env_len : Int64,
+  stdin_data : Ptr,
+  stdin_len : Int64,
+  capture : Int,
+  code_slot : Ptr,
+  len_slot : Ptr,
+) -> Ptr = "pion_cli_exec_stdin"
+
+///|
+fn drv_exec_stdin(
+  argv : Array[String],
+  env : String,
+  stdin_data : String,
+  mode : Int,
+) -> (Int, String) {
+  let ab = drv_nul_blob(argv)
+  let ap = str_data_ptr(ab)
+  let ep = str_data_ptr(env)
+  let sp = str_data_ptr(stdin_data)
+  let slots = ptr_alloc(16L)
+  ptr_write_i64(slots, 0L, 0L)
+  ptr_write_i64(slots, 8L, 0L)
+  let out = c_cli_exec_stdin(
+    ap,
+    ab.length().to_int64(),
+    ep,
+    env.length().to_int64(),
+    sp,
+    stdin_data.length().to_int64(),
+    mode,
+    slots,
+    ptr_offset(slots, 8L),
+  )
+  let code = ptr_read_i32(slots, 0L)
+  let n = ptr_read_i64(slots, 8L)
+  ptr_free(slots)
+  let text = if ptr_is_null(out) {
+    ""
+  } else {
+    let b = bytes_from_ptr(out, n.to_int())
+    c_cli_free_buf(out)
+    b.to_string()
+  }
+  (code, text)
+}
+
+///|
+fn drv_remote_cas_init(world : World, offline : Bool, trace : Bool) -> DrvRemoteCas {
+  if offline {
+    return drv_remote_cas_disabled(trace)
+  }
+  let raw_url = drv_env_str(world, "PION_REMOTE_CAS_URL")
+  if raw_url.length() == 0 {
+    return drv_remote_cas_disabled(trace)
+  }
+  let raw_token = drv_env_str(world, "PION_REMOTE_CAS_TOKEN")
+  let raw_readonly = drv_env_str(world, "PION_REMOTE_CAS_READONLY")
+  let raw_timeout = drv_env_str(world, "PION_REMOTE_CAS_TIMEOUT_MS")
+  let (cfg, warn) = rcas_parse_config(raw_url, raw_token, raw_readonly, raw_timeout, offline, trace)
+  if warn.length() > 0 && trace {
+    io_eprintln(world, "[cas-remote] disabled: " + warn)
+  }
+  cfg
+}
+
+///|
+fn rcas_sha256_bytes(data : Bytes) -> String {
+  let b = data
+  let n = b.length()
+  if n == 0 {
+    return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+  let ptr = c_cli_sha256_bytes(bytes_data_ptr(b), n.to_int64())
+  if ptr_is_null(ptr) {
+    return cas_sha256_bytes(b)
+  }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() == 64 { hex } else { cas_sha256_bytes(b) }
+}
+
+///|
+fn rcas_curl_bin() -> String {
+  if c_cli_is_windows() != 0 { "curl.exe" } else { "curl" }
+}
+
+///|
+/// Executes a batch of GET or PUT requests via `curl -q --globoff --config -`
+/// over stdin. Returns `(http_codes, executed_count)` where `executed_count`
+/// may be `< keys.length()` if the sequential fallback tripped the 3-error
+/// circuit breaker early or if any path contained a disallowed control char.
+fn rcas_run_curl_batch(
+  world : World,
+  rcas : DrvRemoteCas,
+  is_put : Bool,
+  keys : Array[String],
+  paths : Array[String],
+) -> (Array[Int], Int) {
+  let n = keys.length()
+  if n == 0 {
+    return ([], 0)
+  }
+  let is_win = c_cli_is_windows() != 0
+  let curl_bin = rcas_curl_bin()
+  if n > 1 && rcas.parallel_supported {
+    match rcas_build_curl_config(rcas, is_put, keys, paths, is_win) {
+      None => {
+        if rcas.trace {
+          io_eprintln(world, "[cas-remote] skipped: disallowed control char in path/config")
+        }
+        return ([], 0)
+      }
+      Some(cfg) => {
+        // `-q` MUST be argv[1] so `~/.curlrc` is never read; `--globoff` disables `[...]`/`{...}` expansion.
+        let argv = [
+          curl_bin,
+          "-q",
+          "--globoff",
+          "--silent",
+          "--show-error",
+          "--parallel",
+          "--parallel-max",
+          "8",
+          "--config",
+          "-",
+        ]
+        let (rc, out) = drv_exec_stdin(argv, "", cfg, 3)
+        if rc == 2 && out.length() == 0 {
+          // Older curl without --parallel: fall back to single-request mode.
+          rcas.parallel_supported = false
+        } else {
+          return (rcas_parse_curl_statuses(out, n), n)
+        }
+      }
+    }
+  }
+  let codes : Array[Int] = []
+  let mut local_consec = rcas.consec_errors
+  let mut executed = 0
+  let mut i = 0
+  while i < n {
+    if local_consec >= 3 {
+      break
+    }
+    match rcas_build_curl_config(rcas, is_put, [keys[i]], [paths[i]], is_win) {
+      None => {
+        if rcas.trace {
+          io_eprintln(world, "[cas-remote] skipped: disallowed control char in path/config")
+        }
+        break
+      }
+      Some(cfg) => {
+        let argv = [curl_bin, "-q", "--globoff", "--silent", "--show-error", "--config", "-"]
+        let (_, out) = drv_exec_stdin(argv, "", cfg, 3)
+        let one = rcas_parse_curl_statuses(out, 1)
+        let code = one[0]
+        codes.push(code)
+        executed = executed + 1
+        let ok_or_miss = (code >= 200 && code < 300) || (!is_put && code == 404)
+        if ok_or_miss {
+          local_consec = 0
+        } else if rcas_is_trip_error(code) {
+          local_consec = local_consec + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  (codes, executed)
+}
+
+///|
+fn rcas_publish_bytes_atomic(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  pin_keys : Array[String],
+  dst_path : String,
+  data : Bytes,
+) -> Bool {
+  if pin.lock_handle < 0L {
+    return false
+  }
+  let tmp = drv_tmp_path(dst_path, drv_tmp_tag(world, dst_path + "|" + c_cli_next_seq().to_string()))
+  match fs_write_bytes(world, tmp, data) {
+    Err(_) => {
+      let _ = fs_remove(world, tmp)
+      return false
+    }
+    Ok(_) => ()
+  }
+  if drv_cas_publish_file_pinned(world, cache_dir, pin, pin_keys, tmp, dst_path) {
+    true
+  } else {
+    let _ = fs_remove(world, tmp)
+    false
+  }
+}
+
+///|
+/// Atomically installs a verified `.pcas` bundle into the local CAS and records
+/// its keys in `index.tsv` under pin protection.
+///
+/// Safety invariants:
+/// - Requires `pin.lock_handle >= 0L` (never writes unpinned files into shared CAS).
+/// - Before publishing any split-chunk object `obj/<ck>.o`, checks whether
+///   `obj/<ck>.o` already exists locally; if it exists with different content,
+///   aborts the entire bundle fail-open to prevent cross-key CAS poisoning.
+fn rcas_install_bundle(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  key : String,
+  is_wasm : Bool,
+  members : Array[RcasMember],
+) -> Bool {
+  if pin.lock_handle < 0L {
+    return false
+  }
+  let _ = fs_mkdir_p(world, cache_dir + "/sig")
+  let _ = fs_mkdir_p(world, cache_dir + "/ssa")
+  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  let all_keys : Array[String] = [key]
+  let mut sig_text = ""
+  let mut stub_text = ""
+  let mut primary_obj_idx = -1
+  let mut primary_objs_idx = -1
+  let mut primary_ssa_idx = -1
+  let chunk_obj_idxs : Array[Int] = []
+  let sidecar_idxs : Array[Int] = []
+  let sig_name = key + ".pionsig"
+  let stub_name = key + ".pionstub"
+  let obj_name = key + ".o"
+  let objs_name = key + ".objs"
+  let ssa_name = key + ".ssa"
+  let mut i = 0
+  while i < members.length() {
+    let m = members[i]
+    if m.bucket == "sig" && m.filename == sig_name {
+      sig_text = m.data.to_string()
+    } else if m.bucket == "sig" && m.filename == stub_name {
+      stub_text = m.data.to_string()
+    } else if m.bucket == "obj" && m.filename == objs_name {
+      primary_objs_idx = i
+      match rcas_parse_objs_manifest_text(key, m.data.to_string()) {
+        Some(man) => {
+          let mut ci = 0
+          while ci < man.keys.length() {
+            all_keys.push(man.keys[ci])
+            ci = ci + 1
+          }
+        }
+        None => return false
+      }
+    } else if m.bucket == "obj" && m.filename == obj_name {
+      primary_obj_idx = i
+    } else if m.bucket == "obj" && drv_ends_with(m.filename, ".o") {
+      chunk_obj_idxs.push(i)
+    } else if m.bucket == "ssa" && m.filename == ssa_name {
+      primary_ssa_idx = i
+    } else {
+      sidecar_idxs.push(i)
+    }
+    i = i + 1
+  }
+  // Pre-flight anti-poisoning check:
+  // 1) Reject any chunk key `ck` that collides with an existing local package's
+  //    primary artifacts (`.objs`, `.pionsig`, `.pionstub`, `.ssa`) so an
+  //    attacker cannot plant a forged `obj/<K_B>.o` beside a cached split-chunk
+  //    package `B` (`obj/<K_B>.objs`) and hijack `probe_cas_hit`.
+  // 2) Never overwrite an existing local `obj/<ck>.o` whose content differs.
+  let reuse_existing_chunk : Map[String, Bool] = Map::new()
+  i = 0
+  while i < chunk_obj_idxs.length() {
+    let m = members[chunk_obj_idxs[i]]
+    let ck = slice_str(m.filename, 0, m.filename.length() - 2)
+    if drv_lstat_kind(cache_dir + "/obj/" + ck + ".objs") != 0 ||
+    drv_lstat_kind(cache_dir + "/sig/" + ck + ".pionsig") != 0 ||
+    drv_lstat_kind(cache_dir + "/sig/" + ck + ".pionstub") != 0 ||
+    drv_lstat_kind(cache_dir + "/ssa/" + ck + ".ssa") != 0 {
+      return false
+    }
+    let dst = cache_dir + "/obj/" + m.filename
+    match drv_lstat_regular_size(world, dst) {
+      Some(existing_sz) => {
+        if existing_sz != m.data.length().to_int64() {
+          return false
+        }
+        let remote_sha = rcas_sha256_bytes(m.data)
+        match drv_cas_sha256_file_uncached(dst) {
+          Some(local_sha) =>
+          if local_sha == remote_sha {
+            reuse_existing_chunk.set(m.filename, true)
+          } else {
+            return false
+          }
+          None => return false
+        }
+      }
+      None =>
+      if drv_lstat_kind(dst) != 0 {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  // Pin all keys before publishing any files so concurrent GC cannot evict them.
+  i = 0
+  while i < all_keys.length() {
+    drv_cas_pin_add(pin, all_keys[i])
+    i = i + 1
+  }
+  if !drv_cas_pin_flush(world, pin) {
+    return false
+  }
+  // 1. Publish new chunk objects and derive their local `.cmeta` sidecars.
+  i = 0
+  while i < chunk_obj_idxs.length() {
+    let m = members[chunk_obj_idxs[i]]
+    let ck = slice_str(m.filename, 0, m.filename.length() - 2)
+    if !reuse_existing_chunk.contains(m.filename) {
+      let dst = cache_dir + "/obj/" + m.filename
+      if !rcas_publish_bytes_atomic(world, cache_dir, pin, [ck], dst, m.data) {
+        return false
+      }
+      let sha = rcas_sha256_bytes(m.data)
+      let _ = drv_write_chunk_meta_at(
+        world,
+        drv_chunk_meta_path(cache_dir, ck),
+        ck,
+        m.data.length().to_int64(),
+        sha,
+      )
+    }
+    i = i + 1
+  }
+  // 2. Publish verified sidecars (`.syms`, `.reach`).
+  i = 0
+  while i < sidecar_idxs.length() {
+    let m = members[sidecar_idxs[i]]
+    let dst = cache_dir + "/" + m.bucket + "/" + m.filename
+    if !rcas_publish_bytes_atomic(world, cache_dir, pin, [key], dst, m.data) {
+      return false
+    }
+    i = i + 1
+  }
+  // 3. Publish `.pionsig` and `.pionstub` strictly through `drv_publish_sig_stub`.
+  let sig_path = cache_dir + "/sig/" + sig_name
+  let stub_path = cache_dir + "/sig/" + stub_name
+  let (sig_ok, stub_ok) = drv_publish_sig_stub(
+    world,
+    key,
+    key,
+    false,
+    sig_path,
+    sig_text,
+    stub_path,
+    Some(stub_text),
+  )
+  if !sig_ok || !stub_ok {
+    return false
+  }
+  // 4. Publish primary artifact last.
+  if is_wasm {
+    if primary_ssa_idx < 0 {
+      return false
+    }
+    let m = members[primary_ssa_idx]
+    let dst = cache_dir + "/ssa/" + m.filename
+    if !rcas_publish_bytes_atomic(world, cache_dir, pin, [key], dst, m.data) {
+      return false
+    }
+  } else {
+    if primary_ssa_idx >= 0 {
+      let m = members[primary_ssa_idx]
+      let dst = cache_dir + "/ssa/" + m.filename
+      if !rcas_publish_bytes_atomic(world, cache_dir, pin, [key], dst, m.data) {
+        return false
+      }
+    }
+    if primary_objs_idx >= 0 {
+      let m = members[primary_objs_idx]
+      let dst = cache_dir + "/obj/" + m.filename
+      if !rcas_publish_bytes_atomic(world, cache_dir, pin, all_keys, dst, m.data) {
+        return false
+      }
+    } else if primary_obj_idx >= 0 {
+      let m = members[primary_obj_idx]
+      let dst = cache_dir + "/obj/" + m.filename
+      if !rcas_publish_bytes_atomic(world, cache_dir, pin, [key], dst, m.data) {
+        return false
+      }
+      let sha = rcas_sha256_bytes(m.data)
+      let _ = drv_write_chunk_meta_at(
+        world,
+        drv_chunk_meta_path(cache_dir, key),
+        key,
+        m.data.length().to_int64(),
+        sha,
+      )
+    } else {
+      return false
+    }
+  }
+  // 5. Record installed keys in local CAS `index.tsv` for LRU accounting.
+  let rec_sizes : Array[Int64] = []
+  i = 0
+  while i < all_keys.length() {
+    rec_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, all_keys[i]))
+    i = i + 1
+  }
+  drv_cas_record_batch_and_evict_pinned(world, cache_dir, all_keys, rec_sizes, pin)
+  true
+}
+
+///|
+/// Batch-fetches missing package keys from the remote HTTP CAS into the local
+/// CAS. Any fetched bundle that passes full SHA-256 and whitelist verification
+/// is atomically installed so `probe_cas_hit()` hits immediately afterward.
+fn drv_remote_cas_fetch_batch(
+  world : World,
+  rcas : DrvRemoteCas,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  is_wasm : Bool,
+  allow_split : Bool,
+  keys : Array[String],
+) -> Unit {
+  if !rcas.enabled || rcas.circuit_open || keys.length() == 0 || pin.lock_handle < 0L {
+    return
+  }
+  if rcas_has_ctrl_char(cache_dir) {
+    if rcas.trace {
+      io_eprintln(world, "[cas-remote] skipped: disallowed control char in cache_dir")
+    }
+    return
+  }
+  let valid_keys : Array[String] = []
+  let tmp_paths : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut i = 0
+  while i < keys.length() {
+    let k = keys[i]
+    if drv_is_cas_hex_key(k) && !seen.contains(k) {
+      seen.set(k, true)
+      valid_keys.push(k)
+      let tp = drv_tmp_path(
+        cache_dir + "/obj/" + k + ".pcas",
+        drv_tmp_tag(world, "rcas_get_" + c_cli_next_seq().to_string()),
+      )
+      tmp_paths.push(tp)
+    }
+    i = i + 1
+  }
+  if valid_keys.length() == 0 {
+    return
+  }
+  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  let (codes, executed) = rcas_run_curl_batch(world, rcas, false, valid_keys, tmp_paths)
+  let max_sz = rcas_max_bundle_bytes().to_int64()
+  i = 0
+  while i < executed {
+    let k = valid_keys[i]
+    let tp = tmp_paths[i]
+    let code = codes[i]
+    let tripped = rcas_record_http_status(rcas, code, true)
+    if code == 200 {
+      let mut ok = false
+      let mut err_reason = ""
+      match drv_lstat_regular_size(world, tp) {
+        Some(sz) =>
+        if sz <= 0L || sz > max_sz {
+          err_reason = "bundle_size_out_of_range"
+        } else {
+          match fs_read_bytes(world, tp) {
+            Ok(raw) =>
+            match rcas_decode_and_verify_with(k, raw, is_wasm, allow_split, rcas_sha256_bytes) {
+              Ok(members) =>
+              if rcas_install_bundle(world, cache_dir, pin, k, is_wasm, members) {
+                ok = true
+              } else {
+                err_reason = "install_failed"
+              }
+              Err(reason) => err_reason = reason
+            }
+            Err(_) => err_reason = "read_failed"
+          }
+        }
+        None => err_reason = "missing_download"
+      }
+      if rcas.trace {
+        if ok {
+          io_eprintln(world, "[cas-remote] GET HIT key=" + drv_prefix16(k))
+        } else {
+          io_eprintln(world, "[cas-remote] GET ERR key=" + drv_prefix16(k) + " reason=" + err_reason)
+        }
+      }
+    } else if code == 404 {
+      if rcas.trace {
+        io_eprintln(world, "[cas-remote] GET MISS key=" + drv_prefix16(k))
+      }
+    } else if rcas.trace {
+      io_eprintln(world, "[cas-remote] GET ERR key=" + drv_prefix16(k) + " http=" + code.to_string())
+    }
+    if tripped && rcas.trace {
+      io_eprintln(world, "[cas-remote] circuit-open")
+    }
+    i = i + 1
+  }
+  // Always clean up all temporary download paths, including any unexecuted items.
+  i = 0
+  while i < tmp_paths.length() {
+    let _ = fs_remove(world, tmp_paths[i])
+    i = i + 1
+  }
+}
+
+///|
+/// Packs a locally built package into a temporary `.pcas` file for upload.
+fn rcas_pack_pkg_to_tmp(
+  world : World,
+  cache_dir : String,
+  key : String,
+  chunk_keys : Array[String],
+  is_wasm : Bool,
+  emit_syms : Bool,
+  keep_native_ssa : Bool,
+) -> Option[String] {
+  if !drv_is_cas_hex_key(key) {
+    return None
+  }
+  let sig_b = match fs_read_bytes(world, cache_dir + "/sig/" + key + ".pionsig") {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let stub_b = match fs_read_bytes(world, cache_dir + "/sig/" + key + ".pionstub") {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let members : Array[RcasMember] = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: sig_b },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: stub_b },
+  ]
+  if is_wasm {
+    let ssa_b = match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".ssa") {
+      Ok(b) => if b.length() > 0 { b } else { return None }
+      Err(_) => return None
+    }
+    members.push(RcasMember::{ bucket: "ssa", filename: key + ".ssa", data: ssa_b })
+    if emit_syms {
+      match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".syms") {
+        Ok(b) => members.push(RcasMember::{ bucket: "ssa", filename: key + ".syms", data: b })
+        Err(_) => ()
+      }
+    }
+  } else if chunk_keys.length() > 1 {
+    let man_b = match fs_read_bytes(world, drv_unit_manifest_path(cache_dir, key)) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+    match rcas_parse_objs_manifest_text(key, man_b.to_string()) {
+      Some(man) => {
+        members.push(RcasMember::{ bucket: "obj", filename: key + ".objs", data: man_b })
+        let mut ci = 0
+        while ci < man.keys.length() {
+          let ck = man.keys[ci]
+          let cb = match fs_read_bytes(world, cache_dir + "/obj/" + ck + ".o") {
+            Ok(b) => if b.length().to_int64() == man.sizes[ci] { b } else { return None }
+            Err(_) => return None
+          }
+          members.push(RcasMember::{ bucket: "obj", filename: ck + ".o", data: cb })
+          match fs_read_bytes(world, cache_dir + "/ssa/" + ck + ".reach") {
+            Ok(rb) =>
+            if rb.length() > 0 {
+              members.push(RcasMember::{ bucket: "ssa", filename: ck + ".reach", data: rb })
+            }
+            Err(_) => ()
+          }
+          ci = ci + 1
+        }
+      }
+      None => return None
+    }
+    if keep_native_ssa {
+      match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".ssa") {
+        Ok(b) =>
+        if b.length() > 0 {
+          members.push(RcasMember::{ bucket: "ssa", filename: key + ".ssa", data: b })
+        }
+        Err(_) => ()
+      }
+    }
+    if emit_syms {
+      match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".syms") {
+        Ok(b) => members.push(RcasMember::{ bucket: "ssa", filename: key + ".syms", data: b })
+        Err(_) => ()
+      }
+    }
+  } else {
+    let obj_b = match fs_read_bytes(world, cache_dir + "/obj/" + key + ".o") {
+      Ok(b) => if b.length() >= 64 { b } else { return None }
+      Err(_) => return None
+    }
+    members.push(RcasMember::{ bucket: "obj", filename: key + ".o", data: obj_b })
+    if keep_native_ssa {
+      match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".ssa") {
+        Ok(b) =>
+        if b.length() > 0 {
+          members.push(RcasMember::{ bucket: "ssa", filename: key + ".ssa", data: b })
+        }
+        Err(_) => ()
+      }
+    }
+    if emit_syms {
+      match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".syms") {
+        Ok(b) => members.push(RcasMember::{ bucket: "ssa", filename: key + ".syms", data: b })
+        Err(_) => ()
+      }
+    }
+    match fs_read_bytes(world, cache_dir + "/ssa/" + key + ".reach") {
+      Ok(rb) =>
+      if rb.length() > 0 {
+        members.push(RcasMember::{ bucket: "ssa", filename: key + ".reach", data: rb })
+      }
+      Err(_) => ()
+    }
+  }
+  let bundle = match rcas_encode_bundle_with(key, members, rcas_sha256_bytes) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let tmp = drv_tmp_path(
+    cache_dir + "/obj/" + key + ".pcas",
+    drv_tmp_tag(world, "rcas_put_" + c_cli_next_seq().to_string()),
+  )
+  match fs_write_bytes(world, tmp, bundle) {
+    Ok(_) => Some(tmp)
+    Err(_) => {
+      let _ = fs_remove(world, tmp)
+      None
+    }
+  }
+}
+
+///|
+/// Batch-uploads newly built packages to the remote HTTP CAS (fail-open).
+fn drv_remote_cas_upload_batch(
+  world : World,
+  rcas : DrvRemoteCas,
+  cache_dir : String,
+  is_wasm : Bool,
+  emit_syms : Bool,
+  keep_native_ssa : Bool,
+  keys : Array[String],
+  chunk_keys_list : Array[Array[String]],
+) -> Unit {
+  if !rcas.enabled || rcas.readonly || rcas.circuit_open || keys.length() == 0 {
+    return
+  }
+  if rcas_has_ctrl_char(cache_dir) {
+    if rcas.trace {
+      io_eprintln(world, "[cas-remote] skipped: disallowed control char in cache_dir")
+    }
+    return
+  }
+  let up_keys : Array[String] = []
+  let tmp_paths : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut i = 0
+  while i < keys.length() {
+    let k = keys[i]
+    if !seen.contains(k) {
+      seen.set(k, true)
+      let cks = if i < chunk_keys_list.length() { chunk_keys_list[i] } else { [] }
+      match rcas_pack_pkg_to_tmp(world, cache_dir, k, cks, is_wasm, emit_syms, keep_native_ssa) {
+        Some(tp) => {
+          up_keys.push(k)
+          tmp_paths.push(tp)
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  if up_keys.length() == 0 {
+    return
+  }
+  let (codes, executed) = rcas_run_curl_batch(world, rcas, true, up_keys, tmp_paths)
+  i = 0
+  while i < executed {
+    let k = up_keys[i]
+    let code = codes[i]
+    let tripped = rcas_record_http_status(rcas, code, false)
+    if rcas.trace {
+      if code >= 200 && code < 300 {
+        io_eprintln(world, "[cas-remote] PUT OK key=" + drv_prefix16(k))
+      } else {
+        io_eprintln(world, "[cas-remote] PUT ERR key=" + drv_prefix16(k) + " http=" + code.to_string())
+      }
+    }
+    if tripped && rcas.trace {
+      io_eprintln(world, "[cas-remote] circuit-open")
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < tmp_paths.length() {
+    let _ = fs_remove(world, tmp_paths[i])
+    i = i + 1
+  }
+}

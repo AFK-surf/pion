@@ -1,0 +1,876 @@
+///|
+/// Pure, I/O-free protocol and validation layer for the opt-in HTTP remote
+/// shared CAS (`PION_REMOTE_CAS_URL`).
+///
+/// Lives in `compiler/src/core/` (strictly 0 PIR LOC) so `core-test.sh` runs
+/// every protocol and adversarial unit test automatically on all 4 platforms.
+
+///|
+pub struct DrvRemoteCas {
+  pub enabled : Bool
+  pub base_url : String
+  pub token : String
+  pub readonly : Bool
+  pub timeout_ms : Int
+  pub connect_timeout_ms : Int
+  pub trace : Bool
+  pub mut consec_errors : Int
+  pub mut circuit_open : Bool
+  pub mut parallel_supported : Bool
+}
+
+///|
+pub struct RcasMember {
+  pub bucket : String
+  pub filename : String
+  pub data : Bytes
+}
+
+///|
+pub struct RcasManifest {
+  pub keys : Array[String]
+  pub sizes : Array[Int64]
+  pub shas : Array[String]
+}
+
+///|
+pub fn rcas_max_members() -> Int {
+  128
+}
+
+///|
+pub fn rcas_max_bundle_bytes() -> Int {
+  134217728
+}
+
+///|
+pub fn drv_remote_cas_disabled(trace : Bool) -> DrvRemoteCas {
+  DrvRemoteCas::{
+    enabled: false,
+    base_url: "",
+    token: "",
+    readonly: false,
+    timeout_ms: 5000,
+    connect_timeout_ms: 2000,
+    trace: trace,
+    consec_errors: 0,
+    circuit_open: false,
+    parallel_supported: true,
+  }
+}
+
+///|
+/// Saturating non-negative 64-bit decimal integer parser.
+/// Returns `None` if `s` is empty or contains any non-ASCII-digit byte;
+/// saturates at `Int64::MAX` (`9223372036854775807L`) instead of wrapping on
+/// >19-digit inputs.
+pub fn rcas_parse_nonneg_i64(s : String) -> Option[Int64] {
+  if s.length() == 0 {
+    return None
+  }
+  let max_i64 = 9223372036854775807L
+  let mut acc = 0L
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    let d = (c - 48).to_int64()
+    if acc > (max_i64 - d) / 10L {
+      acc = max_i64
+    } else {
+      acc = acc * 10L + d
+    }
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///|
+fn rcas_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
+  if end <= start || start < 0 || end > s.length() {
+    return false
+  }
+  let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// A valid CAS content key: 64 lowercase hex digits, or a 65-byte portable
+/// key validated through `cas_fp_is_semantic`.
+pub fn rcas_is_cas_key(k : String) -> Bool {
+  (k.length() == 64 && rcas_is_lower_hex_slice(k, 0, 64)) ||
+  (k.length() == 65 && cas_fp_is_semantic(k))
+}
+
+///|
+fn rcas_starts_with(s : String, pref : String) -> Bool {
+  let pn = pref.length()
+  if s.length() < pn {
+    return false
+  }
+  let mut i = 0
+  while i < pn {
+    if s.code_unit_at(i) != pref.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn rcas_ends_with(s : String, suf : String) -> Bool {
+  let sn = suf.length()
+  let n = s.length()
+  if n < sn {
+    return false
+  }
+  let base = n - sn
+  let mut i = 0
+  while i < sn {
+    if s.code_unit_at(base + i) != suf.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn rcas_find_byte(s : String, byte_val : Int, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() {
+    if s.code_unit_at(i) == byte_val {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn rcas_split_byte(s : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i <= s.length() {
+    if i == s.length() || s.code_unit_at(i) == sep {
+      out.push(slice_str(s, start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+pub fn rcas_has_ctrl_char(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 32 || c == 127 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+pub fn rcas_has_bad_url_char(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    // Reject control chars, space, DEL, `"`, `\`, `?` (63), `#` (35).
+    if c <= 32 || c == 127 || c == 34 || c == 92 || c == 63 || c == 35 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+pub fn rcas_has_bad_token_char(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 32 || c == 127 || c == 34 || c == 92 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Validates and normalizes remote CAS configuration.
+/// Returns `(config, warn_msg)` where `warn_msg` is non-empty on invalid input
+/// (never containing the token value).
+pub fn rcas_parse_config(
+  raw_url : String,
+  raw_token : String,
+  raw_readonly : String,
+  raw_timeout : String,
+  offline : Bool,
+  trace : Bool,
+) -> (DrvRemoteCas, String) {
+  if offline || raw_url.length() == 0 {
+    return (drv_remote_cas_disabled(trace), "")
+  }
+  if rcas_has_bad_url_char(raw_url) {
+    return (
+      drv_remote_cas_disabled(trace),
+      "invalid PION_REMOTE_CAS_URL (control/whitespace/quote/query/fragment char)",
+    )
+  }
+  let scheme_len = if rcas_starts_with(raw_url, "https://") {
+    8
+  } else if rcas_starts_with(raw_url, "http://") {
+    7
+  } else {
+    return (
+      drv_remote_cas_disabled(trace),
+      "invalid PION_REMOTE_CAS_URL (must start with http:// or https://)",
+    )
+  }
+  let mut end = raw_url.length()
+  while end > scheme_len && raw_url.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  if end <= scheme_len {
+    return (drv_remote_cas_disabled(trace), "invalid PION_REMOTE_CAS_URL (empty host)")
+  }
+  let base_url = slice_str(raw_url, 0, end)
+  if raw_token.length() > 0 && rcas_has_bad_token_char(raw_token) {
+    return (
+      drv_remote_cas_disabled(trace),
+      "invalid PION_REMOTE_CAS_TOKEN (control/quote/backslash char)",
+    )
+  }
+  let mut timeout_ms = 5000
+  if raw_timeout.length() > 0 {
+    match rcas_parse_nonneg_i64(raw_timeout) {
+      Some(parsed) =>
+      if parsed > 0L {
+        if parsed < 500L {
+          timeout_ms = 500
+        } else if parsed > 60000L {
+          timeout_ms = 60000
+        } else {
+          timeout_ms = parsed.to_int()
+        }
+      }
+      None => ()
+    }
+  }
+  let connect_ms = if timeout_ms < 2000 { timeout_ms } else { 2000 }
+  let cfg = DrvRemoteCas::{
+    enabled: true,
+    base_url: base_url,
+    token: raw_token,
+    readonly: raw_readonly == "1",
+    timeout_ms: timeout_ms,
+    connect_timeout_ms: connect_ms,
+    trace: trace,
+    consec_errors: 0,
+    circuit_open: false,
+    parallel_supported: true,
+  }
+  (cfg, "")
+}
+
+///|
+/// Returns `true` if `http_code` is a circuit-breaker-tripping failure
+/// (transport/timeout 0, 5xx, 429, or 401/403 auth error).
+pub fn rcas_is_trip_error(http_code : Int) -> Bool {
+  http_code == 0 ||
+  http_code >= 500 ||
+  http_code == 429 ||
+  http_code == 401 ||
+  http_code == 403
+}
+
+///|
+/// Updates the remote CAS circuit breaker given an HTTP status code.
+/// 2xx and GET 404 (normal cache miss) reset `consec_errors`;
+/// transport errors (0), timeouts, 5xx, 429, and 401/403 increment it and
+/// trip `circuit_open` after 3 consecutive failures.
+/// Returns `true` if this call transitioned `circuit_open` from false to true.
+pub fn rcas_record_http_status(rcas : DrvRemoteCas, http_code : Int, is_get : Bool) -> Bool {
+  let ok_or_miss = (http_code >= 200 && http_code < 300) || (is_get && http_code == 404)
+  if ok_or_miss {
+    rcas.consec_errors = 0
+    return false
+  }
+  if rcas_is_trip_error(http_code) {
+    rcas.consec_errors = rcas.consec_errors + 1
+    if rcas.consec_errors >= 3 && !rcas.circuit_open {
+      rcas.circuit_open = true
+      return true
+    }
+  }
+  false
+}
+
+///|
+pub fn rcas_is_safe_filename(name : String) -> Bool {
+  if name.length() == 0 || name == "." || name == ".." {
+    return false
+  }
+  let mut i = 0
+  while i < name.length() {
+    let c = name.code_unit_at(i)
+    if c <= 32 || c >= 127 || c == 47 || c == 92 {
+      return false
+    }
+    if c == 46 && i + 1 < name.length() && name.code_unit_at(i + 1) == 46 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+pub fn rcas_is_valid_bucket(bucket : String) -> Bool {
+  bucket == "sig" || bucket == "obj" || bucket == "ssa"
+}
+
+///|
+/// Encodes a list of CAS members into the self-verifying binary `.pcas` format
+/// using `hash_fn` to compute per-member SHA-256 digests.
+pub fn rcas_encode_bundle_with(
+  key : String,
+  members : Array[RcasMember],
+  hash_fn : (Bytes) -> String,
+) -> Result[Bytes, String] {
+  if !rcas_is_cas_key(key) {
+    return Err("invalid CAS key")
+  }
+  if members.length() == 0 || members.length() > rcas_max_members() {
+    return Err("invalid member count")
+  }
+  let preamble = "PIONCAS1\nkey " + key + "\ncount " + members.length().to_string() + "\n"
+  let hdrs : Array[String] = []
+  let mut total = preamble.length()
+  let mut i = 0
+  while i < members.length() {
+    let m = members[i]
+    if !rcas_is_valid_bucket(m.bucket) || !rcas_is_safe_filename(m.filename) {
+      return Err("invalid member bucket or filename")
+    }
+    let sha = hash_fn(m.data)
+    if sha.length() != 64 {
+      return Err("failed to hash member")
+    }
+    let h = m.bucket + " " + m.filename + " " + m.data.length().to_string() + " " + sha + "\n"
+    hdrs.push(h)
+    let add = h.length() + m.data.length() + 1
+    if add < 0 || total > rcas_max_bundle_bytes() - add {
+      return Err("bundle exceeds size limit")
+    }
+    total = total + add
+    i = i + 1
+  }
+  let out = Bytes::new(total)
+  out.copy_from_string(0, preamble, 0, preamble.length())
+  let mut off = preamble.length()
+  i = 0
+  while i < members.length() {
+    let h = hdrs[i]
+    out.copy_from_string(off, h, 0, h.length())
+    off = off + h.length()
+    let d = members[i].data
+    if d.length() > 0 {
+      d.blit_to(out, 0, off, d.length())
+      off = off + d.length()
+    }
+    out[off] = (10).to_byte()
+    off = off + 1
+    i = i + 1
+  }
+  Ok(out)
+}
+
+///|
+pub fn rcas_encode_bundle(key : String, members : Array[RcasMember]) -> Result[Bytes, String] {
+  rcas_encode_bundle_with(key, members, cas_sha256_bytes)
+}
+
+///|
+fn rcas_read_line(raw : Bytes, pos : Int) -> Option[(String, Int)] {
+  let n = raw.length()
+  if pos < 0 || pos >= n {
+    return None
+  }
+  let max_end = if pos + 4096 < n { pos + 4096 } else { n }
+  let mut i = pos
+  while i < max_end {
+    if raw[i].to_int() == 10 {
+      let line = raw.slice(pos, i).to_string()
+      return Some((line, i + 1))
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// Verifies an in-memory `objs-v2` manifest text bound to `expected_key`.
+/// Rejects self-referential chunks (`ck == expected_key`), duplicate chunk keys,
+/// invalid sizes, or checksum mismatches.
+pub fn rcas_parse_objs_manifest_text(expected_key : String, txt : String) -> Option[RcasManifest] {
+  let nl = rcas_find_byte(txt, 10, 0)
+  if nl <= 0 {
+    return None
+  }
+  let hdr = slice_str(txt, 0, nl)
+  let body = slice_str(txt, nl + 1, txt.length())
+  let hcols = rcas_split_byte(hdr, 9)
+  if hcols.length() != 3 ||
+  hcols[0] != "objs-v2" ||
+  hcols[1] != expected_key ||
+  hcols[2].length() != 64 ||
+  !rcas_is_lower_hex_slice(hcols[2], 0, 64) {
+    return None
+  }
+  if cas_sha256_hex("objs-v2|" + expected_key + "|" + body) != hcols[2] {
+    return None
+  }
+  if body.length() == 0 || body.code_unit_at(body.length() - 1) != 10 {
+    return None
+  }
+  let lines = rcas_split_byte(slice_str(body, 0, body.length() - 1), 10)
+  let keys : Array[String] = []
+  let sizes : Array[Int64] = []
+  let shas : Array[String] = []
+  let seen_ck : Map[String, Bool] = Map::new()
+  let max_sz = rcas_max_bundle_bytes().to_int64()
+  let mut i = 0
+  while i < lines.length() {
+    let cols = rcas_split_byte(lines[i], 9)
+    if cols.length() != 3 {
+      return None
+    }
+    let k = cols[0]
+    let sz = match rcas_parse_nonneg_i64(cols[1]) {
+      Some(v) => v
+      None => return None
+    }
+    let sha = cols[2]
+    if !rcas_is_cas_key(k) ||
+    k == expected_key ||
+    seen_ck.contains(k) ||
+    sz < 64L ||
+    sz > max_sz ||
+    sha.length() != 64 ||
+    !rcas_is_lower_hex_slice(sha, 0, 64) {
+      return None
+    }
+    seen_ck.set(k, true)
+    keys.push(k)
+    sizes.push(sz)
+    shas.push(sha)
+    i = i + 1
+  }
+  if keys.length() == 0 {
+    None
+  } else {
+    Some(RcasManifest::{ keys, sizes, shas })
+  }
+}
+
+///|
+/// Decodes and strictly verifies a `.pcas` bundle against `expected_key`,
+/// `is_wasm`, and `allow_split`.
+///
+/// Security invariants:
+/// - `.cmeta` and `.osha` are strictly forbidden in `.pcas` (`.cmeta` is
+///   derived locally from verified `.o` bytes; `.osha` is host-inode-bound).
+/// - When `!allow_split` or `is_wasm`, `obj/<key>.objs` is rejected.
+/// - Every member's SHA-256 must match its header digest; every chunk listed in
+///   `objs-v2` must be present with exact matching size and SHA-256.
+pub fn rcas_decode_and_verify_with(
+  expected_key : String,
+  raw : Bytes,
+  is_wasm : Bool,
+  allow_split : Bool,
+  hash_fn : (Bytes) -> String,
+) -> Result[Array[RcasMember], String] {
+  if !rcas_is_cas_key(expected_key) {
+    return Err("invalid expected key")
+  }
+  if raw.length() == 0 || raw.length() > rcas_max_bundle_bytes() {
+    return Err("bundle empty or exceeds size limit")
+  }
+  let (magic, p1) = match rcas_read_line(raw, 0) {
+    Some(v) => v
+    None => return Err("truncated magic line")
+  }
+  if magic != "PIONCAS1" {
+    return Err("bad magic")
+  }
+  let (key_line, p2) = match rcas_read_line(raw, p1) {
+    Some(v) => v
+    None => return Err("truncated key line")
+  }
+  if key_line != "key " + expected_key {
+    return Err("key mismatch")
+  }
+  let (cnt_line, p3) = match rcas_read_line(raw, p2) {
+    Some(v) => v
+    None => return Err("truncated count line")
+  }
+  if !rcas_starts_with(cnt_line, "count ") {
+    return Err("bad count line")
+  }
+  let cnt64 = match rcas_parse_nonneg_i64(slice_str(cnt_line, 6, cnt_line.length())) {
+    Some(v) => v
+    None => return Err("bad count value")
+  }
+  if cnt64 < 1L || cnt64 > rcas_max_members().to_int64() {
+    return Err("member count out of range")
+  }
+  let count = cnt64.to_int()
+  let members : Array[RcasMember] = []
+  let seen : Map[String, Bool] = Map::new()
+  let member_shas : Map[String, String] = Map::new()
+  let member_sizes : Map[String, Int64] = Map::new()
+  let mut pos = p3
+  let mut i = 0
+  while i < count {
+    let (hdr, next_pos) = match rcas_read_line(raw, pos) {
+      Some(v) => v
+      None => return Err("truncated member header")
+    }
+    let cols = rcas_split_byte(hdr, 32)
+    if cols.length() != 4 {
+      return Err("malformed member header")
+    }
+    let bucket = cols[0]
+    let filename = cols[1]
+    let len64 = match rcas_parse_nonneg_i64(cols[2]) {
+      Some(v) => v
+      None => return Err("invalid member length")
+    }
+    let sha_hex = cols[3]
+    if !rcas_is_valid_bucket(bucket) {
+      return Err("disallowed bucket")
+    }
+    if !rcas_is_safe_filename(filename) {
+      return Err("unsafe filename")
+    }
+    if len64 < 0L || len64 > rcas_max_bundle_bytes().to_int64() {
+      return Err("invalid member length")
+    }
+    if sha_hex.length() != 64 || !rcas_is_lower_hex_slice(sha_hex, 0, 64) {
+      return Err("invalid member sha256")
+    }
+    let mlen = len64.to_int()
+    if next_pos + mlen + 1 > raw.length() || raw[next_pos + mlen].to_int() != 10 {
+      return Err("truncated member payload")
+    }
+    let id = bucket + "/" + filename
+    if seen.contains(id) {
+      return Err("duplicate member")
+    }
+    seen.set(id, true)
+    let data = raw.slice(next_pos, next_pos + mlen)
+    let actual_sha = hash_fn(data)
+    if actual_sha != sha_hex {
+      return Err("sha256 mismatch")
+    }
+    member_shas.set(id, actual_sha)
+    member_sizes.set(id, mlen.to_int64())
+    members.push(RcasMember::{ bucket: bucket, filename: filename, data: data })
+    pos = next_pos + mlen + 1
+    i = i + 1
+  }
+  if pos != raw.length() {
+    return Err("trailing bytes in bundle")
+  }
+  // Check for split-chunk manifest (Native + allow_split only).
+  let mut manifest_opt : Option[RcasManifest] = None
+  let allowed_chunks : Map[String, Bool] = Map::new()
+  let objs_name = expected_key + ".objs"
+  i = 0
+  while i < members.length() {
+    if members[i].bucket == "obj" && members[i].filename == objs_name {
+      if is_wasm {
+        return Err("obj manifest not allowed for wasm32")
+      }
+      if !allow_split {
+        return Err("split objs manifest not allowed in single-object mode")
+      }
+      match rcas_parse_objs_manifest_text(expected_key, members[i].data.to_string()) {
+        Some(man) => {
+          manifest_opt = Some(man)
+          let mut ci = 0
+          while ci < man.keys.length() {
+            allowed_chunks.set(man.keys[ci], true)
+            ci = ci + 1
+          }
+        }
+        None => return Err("invalid objs-v2 manifest")
+      }
+      break
+    }
+    i = i + 1
+  }
+  // Strict per-member whitelist check (.cmeta and .osha are strictly forbidden).
+  let sig_name = expected_key + ".pionsig"
+  let stub_name = expected_key + ".pionstub"
+  let ssa_name = expected_key + ".ssa"
+  let syms_name = expected_key + ".syms"
+  let reach_name = expected_key + ".reach"
+  let obj_name = expected_key + ".o"
+  let mut has_sig = false
+  let mut has_stub = false
+  let mut has_ssa = false
+  let mut has_single_obj = false
+  i = 0
+  while i < members.length() {
+    let m = members[i]
+    if m.bucket == "sig" {
+      if m.filename == sig_name {
+        has_sig = true
+      } else if m.filename == stub_name {
+        has_stub = true
+      } else {
+        return Err("unexpected sig member")
+      }
+    } else if m.bucket == "ssa" {
+      if m.filename == ssa_name {
+        if m.data.length() > 0 {
+          has_ssa = true
+        } else {
+          return Err("empty ssa member")
+        }
+      } else if m.filename == syms_name || m.filename == reach_name {
+        ()
+      } else if !is_wasm && rcas_ends_with(m.filename, ".reach") {
+        let stem = slice_str(m.filename, 0, m.filename.length() - 6)
+        if !allowed_chunks.contains(stem) {
+          return Err("unexpected chunk reach member")
+        }
+      } else {
+        return Err("unexpected ssa member")
+      }
+    } else if m.bucket == "obj" {
+      if is_wasm {
+        return Err("obj member not allowed for wasm32")
+      }
+      match manifest_opt {
+        Some(_) =>
+        if m.filename == objs_name {
+          ()
+        } else if rcas_ends_with(m.filename, ".o") {
+          let stem = slice_str(m.filename, 0, m.filename.length() - 2)
+          if !allowed_chunks.contains(stem) {
+            return Err("unexpected chunk obj member")
+          }
+        } else {
+          return Err("unexpected obj member")
+        }
+        None =>
+        if m.filename == obj_name {
+          if m.data.length() < 64 {
+            return Err("truncated object member")
+          }
+          has_single_obj = true
+        } else {
+          return Err("unexpected obj member")
+        }
+      }
+    }
+    i = i + 1
+  }
+  if !has_sig || !has_stub {
+    return Err("missing required .pionsig or .pionstub")
+  }
+  if is_wasm {
+    if !has_ssa {
+      return Err("missing required wasm .ssa")
+    }
+  } else {
+    match manifest_opt {
+      Some(man) => {
+        let mut ci = 0
+        while ci < man.keys.length() {
+          let ck = man.keys[ci]
+          let cid = "obj/" + ck + ".o"
+          match (member_sizes.get(cid), member_shas.get(cid)) {
+            (Some(sz), Some(sh)) =>
+            if sz != man.sizes[ci] || sh != man.shas[ci] {
+              return Err("chunk mismatch against objs-v2 manifest: " + ck)
+            }
+            _ => return Err("missing chunk object from objs-v2 manifest: " + ck)
+          }
+          ci = ci + 1
+        }
+      }
+      None =>
+      if !has_single_obj {
+        return Err("missing primary .o or .objs")
+      }
+    }
+  }
+  Ok(members)
+}
+
+///|
+pub fn rcas_decode_and_verify(
+  expected_key : String,
+  raw : Bytes,
+  is_wasm : Bool,
+  allow_split : Bool,
+) -> Result[Array[RcasMember], String] {
+  rcas_decode_and_verify_with(expected_key, raw, is_wasm, allow_split, cas_sha256_bytes)
+}
+
+///|
+/// Quotes a value for `curl --config -`, rejecting any string containing ASCII
+/// control characters (`< 0x20` or `0x7F`) to prevent config-directive injection.
+pub fn rcas_curl_quote(s : String) -> Option[String] {
+  if rcas_has_ctrl_char(s) {
+    return None
+  }
+  let sb = StringBuilder()
+  sb.write_char('"')
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 || c == 92 {
+      sb.write_char('\\')
+    }
+    sb.write_string(slice_str(s, i, i + 1))
+    i = i + 1
+  }
+  sb.write_char('"')
+  Some(sb.to_string())
+}
+
+///|
+pub fn rcas_ms_to_sec_str(ms : Int) -> String {
+  let sec = ms / 1000
+  let rem = ms % 1000
+  let pad = if rem < 10 {
+    "00"
+  } else if rem < 100 {
+    "0"
+  } else {
+    ""
+  }
+  sec.to_string() + "." + pad + rem.to_string()
+}
+
+///|
+/// Builds the `curl --config -` stdin payload for a batch of GET or PUT
+/// requests. Returns `None` if any URL, token, or file path contains a control
+/// character (fail-open against config injection).
+pub fn rcas_build_curl_config(
+  rcas : DrvRemoteCas,
+  is_put : Bool,
+  keys : Array[String],
+  paths : Array[String],
+  is_win : Bool,
+) -> Option[String] {
+  if keys.length() != paths.length() {
+    return None
+  }
+  let sb = StringBuilder()
+  let max_t = rcas_ms_to_sec_str(rcas.timeout_ms)
+  let conn_t = rcas_ms_to_sec_str(rcas.connect_timeout_ms)
+  let nul = if is_win { "NUL" } else { "/dev/null" }
+  let q_nul = match rcas_curl_quote(nul) {
+    Some(q) => q
+    None => return None
+  }
+  let q_auth = if rcas.token.length() > 0 {
+    match rcas_curl_quote("Authorization: Bearer " + rcas.token) {
+      Some(q) => q
+      None => return None
+    }
+  } else {
+    ""
+  }
+  let mut i = 0
+  while i < keys.length() {
+    if i > 0 {
+      sb.write_string("next\n")
+    }
+    let url = rcas.base_url + "/v1/pkg/" + keys[i] + ".pcas"
+    let q_url = match rcas_curl_quote(url) {
+      Some(q) => q
+      None => return None
+    }
+    let q_path = match rcas_curl_quote(paths[i]) {
+      Some(q) => q
+      None => return None
+    }
+    sb.write_string("url = " + q_url + "\n")
+    sb.write_string("max-time = " + max_t + "\n")
+    sb.write_string("connect-timeout = " + conn_t + "\n")
+    if q_auth.length() > 0 {
+      sb.write_string("header = " + q_auth + "\n")
+    }
+    if is_put {
+      sb.write_string("request = \"PUT\"\n")
+      sb.write_string("header = \"Expect:\"\n")
+      sb.write_string("upload-file = " + q_path + "\n")
+      sb.write_string("output = " + q_nul + "\n")
+    } else {
+      sb.write_string("max-filesize = " + rcas_max_bundle_bytes().to_string() + "\n")
+      sb.write_string("output = " + q_path + "\n")
+    }
+    sb.write_string("write-out = \"RCAS\\t" + i.to_string() + "\\t%{http_code}\\n\"\n")
+    i = i + 1
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// Parses `RCAS\t<idx>\t<http_code>` lines emitted by `curl --write-out`.
+/// Strips trailing `\r` (CRLF on Windows `curl.exe`) before splitting fields.
+pub fn rcas_parse_curl_statuses(stdout : String, count : Int) -> Array[Int] {
+  let codes : Array[Int] = []
+  let mut i = 0
+  while i < count {
+    codes.push(0)
+    i = i + 1
+  }
+  let lines = rcas_split_byte(stdout, 10)
+  i = 0
+  while i < lines.length() {
+    let raw_ln = lines[i]
+    let ln = if raw_ln.length() > 0 && raw_ln.code_unit_at(raw_ln.length() - 1) == 13 {
+      slice_str(raw_ln, 0, raw_ln.length() - 1)
+    } else {
+      raw_ln
+    }
+    if rcas_starts_with(ln, "RCAS\t") {
+      let cols = rcas_split_byte(ln, 9)
+      if cols.length() >= 3 {
+        match (rcas_parse_nonneg_i64(cols[1]), rcas_parse_nonneg_i64(cols[2])) {
+          (Some(idx64), Some(code64)) =>
+          if idx64 >= 0L && idx64 < count.to_int64() && code64 <= 999L {
+            codes[idx64.to_int()] = code64.to_int()
+          }
+          _ => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+  codes
+}

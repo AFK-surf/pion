@@ -626,6 +626,8 @@ sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC2"  # shard 1
 # Cross-process CAS flock singleflight & large-ancestor parallel sibling dispatch.
 sh "$ROOT_DIR/tests/e2e/cas_singleflight/run_e2e.sh" "$PIONC2"  # shard 2
+# Opt-in fail-open HTTP remote shared CAS (PION_REMOTE_CAS_URL).
+sh "$ROOT_DIR/tests/e2e/remote_cas/run_e2e.sh" "$PIONC2"  # shard 2
 # P33-B: multi-package incremental CAS for `pionc check` (.pionsig/.pionstub) & `pionc build --target wasm32` (.ssa/.wasm).
 sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC2"  # shard 1
 sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC2"  # shard 2

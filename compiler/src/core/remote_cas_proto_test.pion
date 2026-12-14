@@ -1,0 +1,305 @@
+///|
+fn rcas_test_bytes(s : String) -> Bytes {
+  let b = Bytes::new(s.length())
+  b.copy_from_string(0, s, 0, s.length())
+  b
+}
+
+///|
+fn rcas_test_dummy_obj(fill : Int, n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((fill + i) & 255).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+///|
+test "rcas_config_validation" {
+  // Unset or offline -> disabled with no warning
+  let (c0, w0) = rcas_parse_config("", "", "", "", false, false)
+  debug_assert(!c0.enabled && w0 == "", "empty url should disable silently")
+  let (c1, w1) = rcas_parse_config("https://cas.example.com", "tok", "", "", true, false)
+  debug_assert(!c1.enabled && w1 == "", "offline must disable remote cas")
+
+  // Valid URL normalization & timeout clamping (including >19-digit saturating overflow)
+  let (c2, w2) = rcas_parse_config("https://cas.example.com/pion///", "my-token-123", "1", "100", false, false)
+  debug_assert(c2.enabled && w2 == "", "valid config should enable")
+  debug_assert(c2.base_url == "https://cas.example.com/pion", "trailing slashes stripped")
+  debug_assert(c2.token == "my-token-123", "token preserved")
+  debug_assert(c2.readonly, "readonly=1")
+  debug_assert(c2.timeout_ms == 500 && c2.connect_timeout_ms == 500, "min timeout clamp")
+
+  let (c3, _) = rcas_parse_config(
+    "http://127.0.0.1:8787/",
+    "",
+    "0",
+    "99999999999999999999999999999",
+    false,
+    false,
+  )
+  debug_assert(c3.enabled && c3.base_url == "http://127.0.0.1:8787", "http url valid")
+  debug_assert(!c3.readonly, "readonly=0")
+  debug_assert(c3.timeout_ms == 60000 && c3.connect_timeout_ms == 2000, "saturating max timeout clamp")
+
+  // Invalid URLs fail-open (scheme, space, CRLF, empty host, ? query, # fragment)
+  let (b1, bw1) = rcas_parse_config("ftp://cas.example.com", "", "", "", false, false)
+  debug_assert(!b1.enabled && bw1.length() > 0, "non-http scheme rejected")
+  let (b2, bw2) = rcas_parse_config("https://cas.example.com/a b", "", "", "", false, false)
+  debug_assert(!b2.enabled && bw2.length() > 0, "space in url rejected")
+  let (b3, bw3) = rcas_parse_config("https://cas.example.com/\r\nX: y", "", "", "", false, false)
+  debug_assert(!b3.enabled && bw3.length() > 0, "CRLF in url rejected")
+  let (b4, bw4) = rcas_parse_config("https:///", "", "", "", false, false)
+  debug_assert(!b4.enabled && bw4.length() > 0, "empty host rejected")
+  let (b5, bw5) = rcas_parse_config("https://cas.example.com/p?x=1", "", "", "", false, false)
+  debug_assert(!b5.enabled && bw5.length() > 0, "query ? in url rejected")
+  let (b6, bw6) = rcas_parse_config("https://cas.example.com/p#frag", "", "", "", false, false)
+  debug_assert(!b6.enabled && bw6.length() > 0, "fragment # in url rejected")
+
+  // Invalid tokens (CRLF, quote, backslash) fail-open and never leak token into warning
+  let (t1, tw1) = rcas_parse_config("https://cas.example.com", "abc\r\nEvil: 1", "", "", false, false)
+  debug_assert(!t1.enabled && tw1.length() > 0 && !tw1.contains("abc"), "CRLF token rejected without leak")
+  let (t2, tw2) = rcas_parse_config("https://cas.example.com", "abc\"def", "", "", false, false)
+  debug_assert(!t2.enabled && tw2.length() > 0 && !tw2.contains("abc"), "quote token rejected")
+  let (t3, tw3) = rcas_parse_config("https://cas.example.com", "abc\\def", "", "", false, false)
+  debug_assert(!t3.enabled && tw3.length() > 0 && !tw3.contains("abc"), "backslash token rejected")
+}
+
+///|
+test "rcas_circuit_breaker" {
+  let (rcas, _) = rcas_parse_config("http://127.0.0.1:1", "", "", "", false, false)
+  debug_assert(rcas.enabled && !rcas.circuit_open, "starts closed")
+
+  // 404 on GET is a normal cache miss and must never trip the breaker
+  let mut i = 0
+  while i < 10 {
+    let tripped = rcas_record_http_status(rcas, 404, true)
+    debug_assert(!tripped && !rcas.circuit_open && rcas.consec_errors == 0, "404 never trips")
+    i = i + 1
+  }
+
+  // Two 500s followed by a 404 resets error count
+  debug_assert(!rcas_record_http_status(rcas, 500, true), "1st 500")
+  debug_assert(!rcas_record_http_status(rcas, 503, true), "2nd 5xx")
+  debug_assert(rcas.consec_errors == 2 && !rcas.circuit_open, "2 errors not tripped")
+  debug_assert(!rcas_record_http_status(rcas, 404, true), "404 resets")
+  debug_assert(rcas.consec_errors == 0, "consec_errors reset by 404")
+
+  // Three consecutive transport/5xx errors trip the circuit breaker
+  debug_assert(!rcas_record_http_status(rcas, 0, true), "err 1")
+  debug_assert(!rcas_record_http_status(rcas, 502, true), "err 2")
+  debug_assert(rcas_record_http_status(rcas, 0, true), "err 3 trips")
+  debug_assert(rcas.circuit_open, "circuit is open")
+}
+
+///|
+test "rcas_curl_statuses_crlf_and_config_injection" {
+  // Windows curl.exe emits CRLF lines; must parse 200 and 404 accurately
+  let codes = rcas_parse_curl_statuses("RCAS\t0\t200\r\nRCAS\t1\t404\r\nRCAS\t2\t503\n", 3)
+  debug_assert(codes[0] == 200 && codes[1] == 404 && codes[2] == 503, "CRLF statuses parsed")
+
+  // Config quoting rejects control chars (newline injection in cache_dir path)
+  debug_assert(rcas_curl_quote("/tmp/safe/path").is_some(), "normal path quoted")
+  debug_assert(rcas_curl_quote("/tmp/evil\nurl = \"http://attacker\"").is_none(), "newline in path rejected")
+  debug_assert(rcas_curl_quote("/tmp/evil\rpath").is_none(), "CR in path rejected")
+
+  let (rcas, _) = rcas_parse_config("https://cas.example.com", "tok", "", "", false, false)
+  let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  debug_assert(
+    rcas_build_curl_config(rcas, false, [key], ["/tmp/bad\npath"], false).is_none(),
+    "build_curl_config rejects control char in path",
+  )
+  match rcas_build_curl_config(rcas, false, [key], ["/tmp/ok.pcas"], false) {
+    Some(cfg) => debug_assert(cfg.contains("max-filesize = 134217728"), "GET includes max-filesize")
+    None => debug_assert(false, "valid GET config failed")
+  }
+  match rcas_build_curl_config(rcas, true, [key], ["/tmp/ok.pcas"], false) {
+    Some(cfg) => debug_assert(cfg.contains("header = \"Expect:\""), "PUT includes Expect: header")
+    None => debug_assert(false, "valid PUT config failed")
+  }
+}
+
+///|
+test "rcas_bundle_roundtrip_tamper_and_forbid_cmeta_osha" {
+  let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let obj = rcas_test_dummy_obj(42, 128)
+  let members = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: rcas_test_bytes("sig-body\n") },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: rcas_test_bytes("stub-body\n") },
+    RcasMember::{ bucket: "obj", filename: key + ".o", data: obj },
+  ]
+  let encoded = match rcas_encode_bundle(key, members) {
+    Ok(b) => b
+    Err(e) => {
+      debug_assert(false, "encode failed: " + e)
+      Bytes::new(0)
+    }
+  }
+  match rcas_decode_and_verify(key, encoded, false, true) {
+    Ok(dec) => debug_assert(dec.length() == 3, "decoded 3 members")
+    Err(e) => debug_assert(false, "decode failed: " + e)
+  }
+
+  // Tamper 1 byte in the middle of the payload -> must reject
+  let tampered = encoded.slice(0, encoded.length())
+  let flip_idx = tampered.length() - 10
+  tampered[flip_idx] = ((tampered[flip_idx].to_int() ^ 1) & 255).to_byte()
+  match rcas_decode_and_verify(key, tampered, false, true) {
+    Ok(_) => debug_assert(false, "tampered bundle must be rejected")
+    Err(_) => ()
+  }
+
+  // Wrong expected key -> must reject
+  let other_key = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  match rcas_decode_and_verify(other_key, encoded, false, true) {
+    Ok(_) => debug_assert(false, "key mismatch must be rejected")
+    Err(_) => ()
+  }
+
+  // Native bundle rejected in wasm mode
+  match rcas_decode_and_verify(key, encoded, true, true) {
+    Ok(_) => debug_assert(false, "native obj bundle must be rejected in wasm mode")
+    Err(_) => ()
+  }
+
+  // Forged .cmeta and .osha must be strictly rejected
+  let with_cmeta = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: rcas_test_bytes("sig\n") },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: rcas_test_bytes("stub\n") },
+    RcasMember::{ bucket: "obj", filename: key + ".o", data: obj },
+    RcasMember::{ bucket: "obj", filename: key + ".cmeta", data: rcas_test_bytes("fake") },
+  ]
+  match rcas_encode_bundle(key, with_cmeta) {
+    Ok(b) =>
+    match rcas_decode_and_verify(key, b, false, true) {
+      Ok(_) => debug_assert(false, "forged .cmeta must be rejected")
+      Err(_) => ()
+    }
+    Err(_) => debug_assert(false, "encode with_cmeta failed")
+  }
+  let with_osha = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: rcas_test_bytes("sig\n") },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: rcas_test_bytes("stub\n") },
+    RcasMember::{ bucket: "obj", filename: key + ".o", data: obj },
+    RcasMember::{ bucket: "obj", filename: key + ".osha", data: rcas_test_bytes("fake") },
+  ]
+  match rcas_encode_bundle(key, with_osha) {
+    Ok(b) =>
+    match rcas_decode_and_verify(key, b, false, true) {
+      Ok(_) => debug_assert(false, "forged .osha must be rejected")
+      Err(_) => ()
+    }
+    Err(_) => debug_assert(false, "encode with_osha failed")
+  }
+}
+
+///|
+test "rcas_bundle_adversarial_manifest_and_overflow" {
+  let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let evil_payload = rcas_test_bytes("boom")
+  let evil_sha = cas_sha256_bytes(evil_payload)
+
+  // Path traversal
+  let evil_raw = rcas_test_bytes(
+    "PIONCAS1\nkey " + key + "\ncount 1\nobj ../evil.o 4 " + evil_sha + "\nboom\n",
+  )
+  debug_assert(rcas_decode_and_verify(key, evil_raw, false, true).is_err(), "path traversal rejected")
+
+  // Disallowed bucket
+  let bad_bucket = rcas_test_bytes(
+    "PIONCAS1\nkey " + key + "\ncount 1\nbin " + key + ".o 4 " + evil_sha + "\nboom\n",
+  )
+  debug_assert(rcas_decode_and_verify(key, bad_bucket, false, true).is_err(), "disallowed bucket rejected")
+
+  // Non-ASCII / invalid UTF-8 byte (0xCE) in filename and bucket must be rejected with pure-ASCII error
+  let is_pure_ascii = fn(s : String) -> Bool {
+    let mut k = 0
+    while k < s.length() {
+      let c = s.code_unit_at(k)
+      if c < 32 || c >= 127 {
+        return false
+      }
+      k = k + 1
+    }
+    true
+  }
+  let non_ascii_fname = rcas_test_bytes(
+    "PIONCAS1\nkey " + key + "\ncount 1\nobj X" + key + ".o 4 " + evil_sha + "\nboom\n",
+  )
+  let x_pos = ("PIONCAS1\nkey " + key + "\ncount 1\nobj ").length()
+  non_ascii_fname[x_pos] = (206).to_byte() // 0xCE
+  match rcas_decode_and_verify(key, non_ascii_fname, false, true) {
+    Ok(_) => debug_assert(false, "non-ASCII 0xCE filename must be rejected")
+    Err(msg) => debug_assert(is_pure_ascii(msg), "error message for non-ASCII filename must be pure ASCII")
+  }
+  let non_ascii_bucket = rcas_test_bytes(
+    "PIONCAS1\nkey " + key + "\ncount 1\nXbj " + key + ".o 4 " + evil_sha + "\nboom\n",
+  )
+  let bx_pos = ("PIONCAS1\nkey " + key + "\ncount 1\n").length()
+  non_ascii_bucket[bx_pos] = (206).to_byte() // 0xCE
+  match rcas_decode_and_verify(key, non_ascii_bucket, false, true) {
+    Ok(_) => debug_assert(false, "non-ASCII 0xCE bucket must be rejected")
+    Err(msg) => debug_assert(is_pure_ascii(msg), "error message for non-ASCII bucket must be pure ASCII")
+  }
+
+  // >19-digit overflowing length must saturate and be rejected (never wrap)
+  let overflow_raw = rcas_test_bytes(
+    "PIONCAS1\nkey " + key + "\ncount 1\nobj " + key + ".o 18446744073709551620 " + evil_sha + "\nboom\n",
+  )
+  debug_assert(rcas_decode_and_verify(key, overflow_raw, false, true).is_err(), "overflowing len rejected")
+
+  // Split-chunk bundle with valid objs-v2 manifest
+  let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let c1_obj = rcas_test_dummy_obj(1, 96)
+  let c2_obj = rcas_test_dummy_obj(2, 112)
+  let c1_sha = cas_sha256_bytes(c1_obj)
+  let c2_sha = cas_sha256_bytes(c2_obj)
+  let body = c1 + "\t96\t" + c1_sha + "\n" + c2 + "\t112\t" + c2_sha + "\n"
+  let csum = cas_sha256_hex("objs-v2|" + key + "|" + body)
+  let man_txt = "objs-v2\t" + key + "\t" + csum + "\n" + body
+  let split_members = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: rcas_test_bytes("sig\n") },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: rcas_test_bytes("stub\n") },
+    RcasMember::{ bucket: "obj", filename: key + ".objs", data: rcas_test_bytes(man_txt) },
+    RcasMember::{ bucket: "obj", filename: c1 + ".o", data: c1_obj },
+    RcasMember::{ bucket: "obj", filename: c2 + ".o", data: c2_obj },
+  ]
+  match rcas_encode_bundle(key, split_members) {
+    Ok(b) => {
+      debug_assert(rcas_decode_and_verify(key, b, false, true).is_ok(), "valid split bundle accepted")
+      // Reject split manifest when allow_split == false
+      debug_assert(rcas_decode_and_verify(key, b, false, false).is_err(), "split bundle rejected when !allow_split")
+    }
+    Err(e) => debug_assert(false, "split encode failed: " + e)
+  }
+
+  // Self-referential chunk (ck == expected_key) must be rejected
+  let self_body = key + "\t96\t" + c1_sha + "\n"
+  let self_csum = cas_sha256_hex("objs-v2|" + key + "|" + self_body)
+  let self_man = "objs-v2\t" + key + "\t" + self_csum + "\n" + self_body
+  debug_assert(rcas_parse_objs_manifest_text(key, self_man).is_none(), "self-referential ck rejected")
+
+  // Duplicate chunk key in objs-v2 must be rejected
+  let dup_body = c1 + "\t96\t" + c1_sha + "\n" + c1 + "\t96\t" + c1_sha + "\n"
+  let dup_csum = cas_sha256_hex("objs-v2|" + key + "|" + dup_body)
+  let dup_man = "objs-v2\t" + key + "\t" + dup_csum + "\n" + dup_body
+  debug_assert(rcas_parse_objs_manifest_text(key, dup_man).is_none(), "duplicate ck rejected")
+
+  // Wasm bundle round-trip
+  let wasm_members = [
+    RcasMember::{ bucket: "sig", filename: key + ".pionsig", data: rcas_test_bytes("sig\n") },
+    RcasMember::{ bucket: "sig", filename: key + ".pionstub", data: rcas_test_bytes("stub\n") },
+    RcasMember::{
+      bucket: "ssa",
+      filename: key + ".ssa",
+      data: rcas_test_bytes("export function w $f() {\n@start\n  ret 0\n}\n"),
+    },
+  ]
+  match rcas_encode_bundle(key, wasm_members) {
+    Ok(b) => debug_assert(rcas_decode_and_verify(key, b, true, false).is_ok(), "wasm bundle accepted")
+    Err(e) => debug_assert(false, "wasm encode failed: " + e)
+  }
+}
