@@ -111,7 +111,7 @@ extern char **environ;
  * 1. Memory & Biased RC
  * ============================================================================ */
 
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__) || defined(PION_TEST_NO_SLAB)
 #define PION_USE_SLAB 0
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -3822,18 +3822,34 @@ PION_MINSIZE static void pion_bytes_drop(void *payload) {
     }
 }
 
+/* Bytes of up to PION_BYTES_INLINE_MAX bytes live in the same allocation as
+ * their PionBytes (data == (uint8_t *)(b + 1), drop_fn NULL): one allocation
+ * and one free instead of two. The bound keeps header + PionBytes + data within
+ * the 512 B slab class: the next class is 1 KiB, where a 512 B payload would
+ * take twice its memory. Longer Bytes keep a separate buffer released by
+ * pion_bytes_drop, which take_imm can steal. */
+#define PION_BYTES_INLINE_MAX \
+    (512u - (uint32_t)sizeof(PionHeader) - (uint32_t)sizeof(PionBytes))
+#if PION_USE_SLAB
+_Static_assert(sizeof(PionHeader) + sizeof(PionBytes) + PION_BYTES_INLINE_MAX == 512u,
+               "inline Bytes must fill exactly the 512 B slab class");
+#endif
+
 static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_uninit(int64_t len) {
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
-    PionBytes *b = (PionBytes *)pion_alloc_uninit((uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
+    PionBytes *b;
+    if ((uint64_t)len <= (uint64_t)PION_BYTES_INLINE_MAX) {
+        b = (PionBytes *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionBytes) + (size_t)len), PION_TAG_BYTES, NULL);
+        b->data = len > 0 ? (uint8_t *)(b + 1) : NULL;
+    } else {
+        b = (PionBytes *)pion_alloc_uninit((uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
+        b->data = (uint8_t *)pion_slab_raw_alloc((size_t)len);
+    }
     b->len = len;
     b->cap = len;
-    if (len > 0) {
-        b->data = (uint8_t *)pion_slab_raw_alloc((size_t)len);
-    } else {
-        b->data = NULL;
-    }
     return b;
 }
 
@@ -3843,20 +3859,22 @@ PION_MINSIZE_BULK void *pion_bytes_new(int64_t len) {
     }
 #if PION_USE_SLAB
     if (__builtin_expect(len <= (int64_t)PION_MED_MAX_BYTES, 1)) {
+#else
+    if (len <= (int64_t)PION_BYTES_INLINE_MAX) {
+#endif
         PionBytes *b = pion_bytes_alloc_uninit(len);
         if (len > 0) memset(b->data, 0, (size_t)len);
         return b;
     }
-#endif
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
-    PionBytes *b = pion_bytes_alloc_uninit(0);
-    if (len > 0) {
-        b->len = len;
-        b->cap = len;
-        b->data = (uint8_t *)pion_slab_raw_alloc_zero((size_t)len);
-    }
+    /* len > PION_BYTES_INLINE_MAX: a separate zeroed buffer (calloc / zeroed
+     * pages for large sizes), released by pion_bytes_drop. */
+    PionBytes *b = (PionBytes *)pion_alloc_uninit((uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
+    b->len = len;
+    b->cap = len;
+    b->data = (uint8_t *)pion_slab_raw_alloc_zero((size_t)len);
     return b;
 }
 
@@ -3910,7 +3928,9 @@ PION_MINSIZE void *pion_bytes_take_imm(void *b_ptr) {
     int uniq = !(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
         hdr->owner_tid == cur_tid && cur_tid != 0u && hdr->local_rc == 1u &&
         atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u;
-    if (uniq && b->len > 0 && b->data &&
+    /* Only a separate buffer (drop_fn pion_bytes_drop) can be stolen: inline
+     * data (drop_fn NULL) dies with b, so it is copied. */
+    if (uniq && b->len > 0 && b->data && hdr->drop_fn == pion_bytes_drop &&
         b->cap > 0 && !(b->cap > 64 && b->cap > b->len * 2)) {
         PionBytes *out = (PionBytes *)pion_alloc_uninit(
             (uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);

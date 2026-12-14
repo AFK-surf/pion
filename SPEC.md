@@ -380,7 +380,11 @@ compiler/
     or 1-arg positional / `chars=` / `chars~` UTF-8 codepoint trim matching `String::trim(chars)`) share the original `owner` with zero byte copy (strict `0 <= start <= end <= len` bounds checks). `StrView` provides `length`,
     `is_empty`, `code_unit_at`/`v[i]`, `subview`, `trim`, `starts_with`, `ends_with`, `eq_str`, `index_of_byte`, `to_double`, `to_string`;
     `BytesView` provides `length`, `is_empty`, `bv[i]`, `read_i8`, `read_u8`, `read_i16_le`/`read_i16_be`, `read_u16_le`/`read_u16_be`, `read_i32_le`/`read_i32_be`, `read_u32_le`/`read_u32_be`, `read_i64_le`/`read_i64_be`, `read_u64_le`/`read_u64_be`, `read_f32_le`/`read_f32_be`, `read_f64_le`/`read_f64_be`, `blit_to(dst, src_off, dst_off, len)`, `subview`, `to_bytes`, `to_string` (all binary reads are overflow-safe bounds-checked;
-    `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`, and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`, `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise), `b.take_imm()` (O(1) buffer steal + deterministic receiver reset to `len = 0` when uniquely owned and not heavily over-allocated;
+    `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`,
+    and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`,
+    `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise),
+    `b.take_imm()` (deterministic receiver reset to `len = 0` and an O(1) buffer steal when uniquely owned and not heavily over-allocated;
+    on the native runtime the steal also needs a separate `pion_bytes_drop` buffer (a `Bytes` longer than 464 bytes, or one stolen from a uniquely owned `StringBuilder`), so an inline `Bytes` of at most 464 bytes is copied once instead;
     traps with read-only mmap error on `fs_mmap_ro` `Bytes` — use `to_imm()` for O(1) zero-copy mmap), or `sb.take_imm_bytes()` (O(1) buffer steal from `StringBuilder` via `pion_strbuf_take_bytes`);
     provides read-only `b[i]`, `length`, `is_empty`, `copy` (O(1) RC retain), `slice`, `concat`, `read_*`, `blit_to`, `as_view`, `view`, `to_bytes` (independent mutable copy), `to_string`, and is accepted directly by read-only consumers `fs_write_bytes`, `fs_write_atomic_bytes`, `StringBuilder::write_bytes`, `bytes_copy_to_ptr`, `simd_dot_i8_bytes`, `simd_matvec_i8_bytes_f32`, `simd_find_byte_bytes`, `simd_find_any2_bytes`, `simd_find_any3_bytes`, `simd_find_any4_bytes`, `simd_find_ascii_special2_bytes`, and `simd_find_bytes`;
     all in-place mutation (`b[i] = v`, `b[i] += v`, `set`, `copy_from_string`, writable `bytes_data_ptr`) is rejected at compile time.
@@ -1539,6 +1543,11 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void*   pion_str_to_bytes(void *s);` (`s.to_bytes() -> Bytes`)
 
 **Bytes (`PionBytes`: `{ int64_t len; int64_t cap; uint8_t *data; }` — mutable `!Send` heap byte buffer):**
+- Storage (native C runtime): a `Bytes` the runtime allocates with at most `464` bytes (`512 - sizeof(PionHeader) - sizeof(PionBytes)`, the 512 B slab class) holds them in the same allocation, right after the `PionBytes` (`data == (uint8_t *)(b + 1)`, `drop_fn = NULL`, one allocation and one free);
+  a longer one and one stolen from a uniquely owned `StringBuilder` (`pion_strbuf_take_bytes`;
+  a shared builder's bytes are copied like any new `Bytes`) point `data` at a separate buffer released by `drop_fn = pion_bytes_drop`, and one mapped by `fs_mmap_ro` on POSIX points it at the mapping, released by its own `drop_fn`.
+  A new `Bytes` of length `0` has `data = NULL`;
+  a `take_imm` receiver that is copied rather than stolen (an inline one included) keeps its `data` with `len = 0`.
 - `void*   pion_bytes_new(int64_t len);` (`Bytes::new(len) -> Bytes`)
 - `int64_t pion_bytes_len(void *b);` (`b.length() -> Int`)
 - `int32_t pion_bytes_get(void *b, int64_t idx);` (`b[i] -> Byte`, bounds-checked)
@@ -1643,7 +1652,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   O(1) `pion_rc_inc` zero-copy when `b->cap < 0` (`fs_mmap_ro`), single `pion_bytes_from_ptr` copy otherwise)
 - `void* pion_bytes_take_imm(void *b);` (`Bytes::take_imm(self) -> ImmBytes`;
   traps with read-only mmap error if `b->cap < 0` (`fs_mmap_ro` — use `to_imm()` for O(1) zero-copy);
-  otherwise deterministically resets `self.length() == 0` on mutable `Bytes`, O(1)-stealing the backing buffer when uniquely owned on current thread (`owner_tid == cur_tid`, `local_rc == 1`, `shared_rc == 0`, not `FROZEN`/`IMMORTAL`, `len > 0`, and `!(cap > 64 && cap > 2 * len)`), else copying via `pion_bytes_from_ptr` and clearing `b->len = 0`;
+  otherwise deterministically resets `self.length() == 0` on mutable `Bytes`, O(1)-stealing the backing buffer when uniquely owned on current thread (`owner_tid == cur_tid`, `local_rc == 1`, `shared_rc == 0`, not `FROZEN`/`IMMORTAL`, `len > 0`, `!(cap > 64 && cap > 2 * len)`, and a separate buffer: `drop_fn == pion_bytes_drop`, never an inline `Bytes` of at most 464 bytes, whose `drop_fn` is `NULL`), else copying via `pion_bytes_from_ptr` and clearing `b->len = 0`;
   raw `Ptr`s obtained earlier via `bytes_data_ptr(b)` must not be used after `take_imm()`)
 - `StringBuilder::length() -> Int` (reads `PionStrBuf.len` at offset 0)
 

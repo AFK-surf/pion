@@ -144,6 +144,16 @@ done
     -DPION_RT_FREE=pion_test_hook_free \
     "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
 "$OUT_DIR/test_alloc_hooks"
+# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
+# no slab + gap-free bump hooks put the buffer right after its PionBytes.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
+    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+    -DPION_RT_MALLOC=pion_test_hook_malloc \
+    -DPION_RT_CALLOC=pion_test_hook_calloc \
+    -DPION_RT_REALLOC=pion_test_hook_realloc \
+    -DPION_RT_FREE=pion_test_hook_free \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent"
+"$OUT_DIR/test_bytes_adjacent"
 # Verify single-entrypoint `build-runtime.sh` PION_RT_EXTRA_CFLAGS pass-through.
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
 _PF_EXTRA="$(CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
