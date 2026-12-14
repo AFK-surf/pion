@@ -2,7 +2,8 @@
 # End-to-end verification & benchmark script for examples/pion_station:
 #   1. Release cold build timing + stripped binary size (< 250 KB) + text+rodata ratchet (benchmarks/example-size.tsv)
 #   2. Incremental single-Handler edit -> `pionc test --json` timing
-#   3. --self-test (4 concurrent pure-Pion std/tls clients, 40 jobs, SSE, wrong-host rejection)
+#   3. --self-test (4 concurrent pure-Pion std/tls clients, 40 jobs, SSE, wrong-host rejection),
+#      with a decoy listener on [::1]:<port> where the host has IPv6 loopback
 #   4. Crash/restart SQLite persistence recovery + cross-check with `sqlite3` CLI (100% row-for-row match)
 #   5. Concurrent HTTPS + SQLite + job scheduling load test (4 threads, QPS, P50/P99, 0 errors, Peak RSS < 30 MB)
 #
@@ -22,7 +23,9 @@ now_ms() {
 TMP="$(mktemp -d)"
 SRV1_PID=""
 SRV2_PID=""
+DECOY_PID=""
 cleanup() {
+  if [ -n "$DECOY_PID" ]; then kill "$DECOY_PID" 2>/dev/null || true; fi
   if [ -n "$SRV1_PID" ]; then kill "$SRV1_PID" 2>/dev/null || true; fi
   if [ -n "$SRV2_PID" ]; then kill "$SRV2_PID" 2>/dev/null || true; fi
   rm -rf "$TMP"
@@ -94,8 +97,57 @@ echo "=== [3/5] Self-Signed Cert & --self-test (4 TLS Clients + 40 Jobs + SSE) =
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost -addext extendedKeyUsage=serverAuth \
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
-SSL_CERT_FILE="$TMP/cert.pem" "$TMP/pion_station" --self-test \
+# The self-test server listens on 127.0.0.1 only, and its clients must dial
+# 127.0.0.1 too: "localhost" can resolve to [::1] first, where on a shared host
+# another process may own the same port number. A decoy owns [::1]:<port> and
+# answers garbage, so a client that resolves "localhost" fails here every time.
+# Hosts without IPv6 loopback run the self-test on an ephemeral port instead.
+mkfifo "$TMP/decoy.fifo"
+"$PYTHON" - "$TMP/decoy.fifo" <<'PYEOF' &
+import socket, sys
+port = 0
+decoy = None
+for _ in range(5):
+    d = probe = None
+    try:
+        d = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        d.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        d.bind(("::1", 0))
+        d.listen(16)
+        p = d.getsockname()[1]
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", p))
+        probe.close()
+        decoy, port = d, p
+        break
+    except OSError:
+        for sock in (probe, d):
+            if sock is not None:
+                sock.close()
+with open(sys.argv[1], "w") as f:
+    f.write(f"{port}\n")
+if port == 0:
+    sys.exit(0)
+while True:
+    c, _ = decoy.accept()
+    try:
+        c.sendall(b"HTTP/1.1 502 decoy\r\nContent-Length: 0\r\n\r\n")
+    except OSError:
+        pass
+    c.close()
+PYEOF
+DECOY_PID=$!
+read DECOY_PORT < "$TMP/decoy.fifo"
+if [ "$DECOY_PORT" = 0 ]; then
+  echo "no IPv6 loopback: self-test on an ephemeral port without the [::1] decoy"
+else
+  echo "decoy listening on [::1]:$DECOY_PORT; self-test server on 127.0.0.1:$DECOY_PORT"
+fi
+SSL_CERT_FILE="$TMP/cert.pem" "$TMP/pion_station" --self-test --port "$DECOY_PORT" \
   --cert "$TMP/cert.pem" --key "$TMP/key.pem" --db "$TMP/selftest.db" --expect-proto TLSv1.3
+kill "$DECOY_PID" 2>/dev/null || true
+wait "$DECOY_PID" 2>/dev/null || true
+DECOY_PID=""
 
 echo "=== [4/5] Restart Persistence Recovery & sqlite3 CLI Cross-Check ==="
 PERSIST_DB="$TMP/persist.db"

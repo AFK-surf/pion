@@ -2,7 +2,7 @@
 ///| session & job scheduling station.
 ///|
 ///|   pion_station --cert <pem> --key <pem> [--db <path>] [--port <p>] [--port-file <fifo>] [--workers <n>]
-///|   pion_station --self-test --cert <pem> --key <pem> [--db <path>] [--expect-proto TLSv1.3]
+///|   pion_station --self-test --cert <pem> --key <pem> [--db <path>] [--port <p>] [--expect-proto TLSv1.3]
 
 import "store"
 import "router"
@@ -364,9 +364,70 @@ fn count_occurrences(text : String, needle : String) -> Int {
   count
 }
 
+// Self-test clients dial the IPv4 loopback the server listens on and verify
+// the certificate against "localhost" through SNI. Resolving "localhost"
+// instead may yield [::1] first, and on a shared host another process can own
+// [::1]:port: the client would then reach the wrong server.
+fn self_test_tls_connect(world : World, port : Int, sni_host : String) -> Result[tls::TlsConn, String] {
+  let fd = tcp_connect(world, "127.0.0.1", port)
+  if fd < 0 {
+    return Err("connect to 127.0.0.1:" + port.to_string() + " failed")
+  }
+  match tls::tls_wrap_fd(world, fd, sni_host, true) {
+    Ok(c) => Ok(c)
+    Err(e) => {
+      tcp_close(world, fd)
+      Err(e)
+    }
+  }
+}
+
+// tls::https_request over self_test_tls_connect: one request with
+// `Connection: close`, one response read through http::HttpFramer.
+fn self_test_https(
+  world : World,
+  port : Int,
+  method : String,
+  path : String,
+  body : String,
+) -> Result[http::HttpResponse, String] {
+  let conn = self_test_tls_connect(world, port, "localhost")?
+  match tls::tls_write(world, conn, http::format_request(method, "localhost", port, path, body)) {
+    Ok(_) => ()
+    Err(e) => {
+      tls::tls_close(world, conn)
+      return Err(e)
+    }
+  }
+  let framer = http::http_framer_new(false)
+  while true {
+    let chunk = tls::tls_read(world, conn, 65536)
+    if chunk.length() == 0 {
+      break
+    }
+    match http::http_framer_feed(framer, chunk) {
+      http::HttpFrameStep::NeedMore => ()
+      http::HttpFrameStep::Complete(raw, _) => {
+        tls::tls_close(world, conn)
+        return http::parse_response(raw)
+      }
+      http::HttpFrameStep::Error(e) => {
+        tls::tls_close(world, conn)
+        return Err(e)
+      }
+    }
+  }
+  tls::tls_close(world, conn)
+  match http::http_framer_finish_eof(framer) {
+    http::HttpEof::Empty => Err("connection closed before response")
+    http::HttpEof::Complete(raw) => http::parse_response(raw)
+    http::HttpEof::Truncated(raw) => http::parse_response(raw)
+  }
+}
+
 fn self_test_client(world : World, failures : AtomicInt, port : Int, cid : Int, want_proto : String) -> Unit {
   // 1. Verify /health
-  match tls::https_request(world, "localhost", port, "GET", "/health", "", true) {
+  match self_test_https(world, port, "GET", "/health", "") {
     Ok(resp) =>
     expect(
       world,
@@ -385,7 +446,7 @@ fn self_test_client(world : World, failures : AtomicInt, port : Int, cid : Int, 
       json::field("id", json::JStr(sid)),
       json::field("title", json::JStr("Agent Session " + sid)),
     ]))
-    match tls::https_request(world, "localhost", port, "POST", "/sessions", sbody, true) {
+    match self_test_https(world, port, "POST", "/sessions", sbody) {
       Ok(resp) => expect(world, failures, resp.status == 201 && json_str(resp.body, "id") == sid, "create " + sid)
       Err(e) => expect(world, failures, false, "create " + sid + " err: " + e)
     }
@@ -395,13 +456,13 @@ fn self_test_client(world : World, failures : AtomicInt, port : Int, cid : Int, 
         json::field("role", json::JStr(if mi == 0 { "user" } else { "agent" })),
         json::field("body", json::JStr("msg-" + sid + "-" + mi.to_string())),
       ]))
-      match tls::https_request(world, "localhost", port, "POST", "/sessions/" + sid + "/messages", mbody, true) {
+      match self_test_https(world, port, "POST", "/sessions/" + sid + "/messages", mbody) {
         Ok(resp) => expect(world, failures, resp.status == 201, "post msg " + sid)
         Err(e) => expect(world, failures, false, "post msg err: " + e)
       }
       mi = mi + 1
     }
-    match tls::https_request(world, "localhost", port, "GET", "/sessions/" + sid + "/messages", "", true) {
+    match self_test_https(world, port, "GET", "/sessions/" + sid + "/messages", "") {
       Ok(resp) => expect(world, failures, resp.status == 200 && json_int(resp.body, "count") == 2, "list msgs " + sid)
       Err(e) => expect(world, failures, false, "list msgs err: " + e)
     }
@@ -431,7 +492,7 @@ fn self_test_client(world : World, failures : AtomicInt, port : Int, cid : Int, 
       json::field("kind", json::JStr(kind)),
       json::field("payload", json::JStr(payload)),
     ]))
-    match tls::https_request(world, "localhost", port, "POST", "/jobs", jbody, true) {
+    match self_test_https(world, port, "POST", "/jobs", jbody) {
       Ok(resp) => expect(world, failures, resp.status == 202 && json_str(resp.body, "id") == jid, "submit " + jid)
       Err(e) => expect(world, failures, false, "submit " + jid + " err: " + e)
     }
@@ -447,7 +508,7 @@ fn self_test_sse_reader(
   sse_ready : Channel[Int],
   sse_count : AtomicInt,
 ) -> Unit {
-  let conn = match tls::tls_connect(world, "localhost", port, true) {
+  let conn = match self_test_tls_connect(world, port, "localhost") {
     Ok(c) => c
     Err(e) => {
       expect(world, failures, false, "sse tls_connect: " + e)
@@ -511,10 +572,11 @@ fn self_test(world : World, opts : Options) -> Int {
   let workers = opts.workers
   let want_proto = opts.expect_proto
   let total_jobs = ST_CLIENTS * ST_JOBS_PER_CLIENT
+  let listen_port = opts.port
 
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      match tls::tls_listen(world, "127.0.0.1", 0, cert, key) {
+      match tls::tls_listen(world, "127.0.0.1", listen_port, cert, key) {
         Ok(l) => {
           let _ = ready.send(l.port)
           server_rc.store(run_server(world, st, hub, l, workers))
@@ -564,7 +626,7 @@ fn self_test(world : World, opts : Options) -> Int {
     io_println(world, "SSE stream received " + sse_count.load().to_string() + "/" + total_jobs.to_string() + " job_done events")
 
     // Verify a hash job result directly via GET /jobs/job-0-0
-    match tls::https_request(world, "localhost", port, "GET", "/jobs/job-0-0", "", true) {
+    match self_test_https(world, port, "GET", "/jobs/job-0-0", "") {
       Ok(resp) => {
         let want_hash = sha256_hex("payload-job-0-0")
         expect(
@@ -578,7 +640,7 @@ fn self_test(world : World, opts : Options) -> Int {
     }
 
     // Verify regex_extract job result via GET /jobs/job-0-1
-    match tls::https_request(world, "localhost", port, "GET", "/jobs/job-0-1", "", true) {
+    match self_test_https(world, port, "GET", "/jobs/job-0-1", "") {
       Ok(resp) =>
       expect(
         world,
@@ -590,7 +652,7 @@ fn self_test(world : World, opts : Options) -> Int {
     }
 
     // Verify /stats matches exact SQLite + AtomicInt counts
-    match tls::https_request(world, "localhost", port, "GET", "/stats", "", true) {
+    match self_test_https(world, port, "GET", "/stats", "") {
       Ok(resp) => {
         expect(world, failures, resp.status == 200, "stats status")
         expect(world, failures, json_int(resp.body, "sessions") == ST_CLIENTS * 2, "stats sessions: " + resp.body)
@@ -617,17 +679,17 @@ fn self_test(world : World, opts : Options) -> Int {
     }
 
     // 404 / 405 error routes over TLS
-    match tls::https_request(world, "localhost", port, "GET", "/no-such-route", "", true) {
+    match self_test_https(world, port, "GET", "/no-such-route", "") {
       Ok(resp) => expect(world, failures, resp.status == 404, "404 check: " + resp.body)
       Err(e) => expect(world, failures, false, "404 err: " + e)
     }
-    match tls::https_request(world, "localhost", port, "DELETE", "/health", "", true) {
+    match self_test_https(world, port, "DELETE", "/health", "") {
       Ok(resp) => expect(world, failures, resp.status == 405, "405 check: " + resp.body)
       Err(e) => expect(world, failures, false, "405 err: " + e)
     }
 
     // Graceful shutdown via POST /quit
-    match tls::https_request(world, "localhost", port, "POST", "/quit", "", true) {
+    match self_test_https(world, port, "POST", "/quit", "") {
       Ok(resp) => expect(world, failures, resp.status == 200 && resp.body.contains("\"quit\":true"), "quit: " + resp.body)
       Err(e) => expect(world, failures, false, "quit err: " + e)
     }
