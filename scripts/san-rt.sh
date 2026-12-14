@@ -3,7 +3,8 @@
 #
 #   sh scripts/san-rt.sh <address|thread> <out.a>
 #
-# Writes <out.a>, runtime/pion_rt.c built by ${CC:-cc} with -fsanitize=<kind>.
+# Writes <out.a>, runtime/pion_rt.c + runtime/pion_math.c built by ${CC:-cc} with
+# -fsanitize=<kind> (two members, as in libpionrt.a).
 # verify-all.sh / test-linux.sh build each archive once and export its path as
 # PION_ASAN_RT_LIB / PION_TSAN_RT_LIB; then this only copies it (dozens of suites
 # would otherwise each recompile the same file). Without them it builds it here,
@@ -38,10 +39,12 @@ rm -f "$OUT.probe"
 # the plain runtime builds (test_rt, libpionrt.a) already gate warnings.
 "$CC" -std=c11 -O1 -ffp-contract=off -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
   -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT.o"
+"$CC" -std=c11 -O1 -ffp-contract=off -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
+  -c "$ROOT_DIR/runtime/pion_math.c" -o "$OUT.math.o"
 rm -f "$OUT"
 if [ "$(uname -s)" = "Darwin" ]; then
-  ZERO_AR_DATE=1 ar rcs "$OUT" "$OUT.o"
+  ZERO_AR_DATE=1 ar rcs "$OUT" "$OUT.o" "$OUT.math.o"
 else
-  ar rcsD "$OUT" "$OUT.o"
+  ar rcsD "$OUT" "$OUT.o" "$OUT.math.o"
 fi
-rm -f "$OUT.o"
+rm -f "$OUT.o" "$OUT.math.o"

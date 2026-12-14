@@ -258,7 +258,7 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   }
   "$OUT_DIR/test_rt_win.exe" --slab-subpage
   "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lws2_32 -o "$OUT_DIR/test_rt_reap_win.exe"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lws2_32 -o "$OUT_DIR/test_rt_reap_win.exe"
   "$OUT_DIR/test_rt_reap_win.exe" --scope-reap
   "$OUT_DIR/test_rt_reap_win.exe" --slab-subpage
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \

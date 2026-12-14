@@ -3499,7 +3499,12 @@ fn drv_effective_link_context_key(
       eff.push(opts.flags[i])
       i = i + 1
     }
-    eff.push("-lm")
+    // The runtime archive's rescan (`drv_push_rt_rescan`) whenever the
+    // package's inputs ask for one, under a stable placeholder: the runtime's
+    // content (an archive or one object, which decides whether the link
+    // really repeats it) is keyed on its own (`|rt:`).
+    drv_push_rt_rescan(eff, qbe_target, "<libpionrt.a>", true, opts)
+    drv_push_libm(eff, qbe_target)
     if drv_target_is_windows(qbe_target) {
       eff.push("-lws2_32")
       eff.push("-Wl,--stack,16777216")
@@ -6057,7 +6062,8 @@ fn drv_link_shared_lib(
       fli = fli + 1
     }
     if !drv_target_is_apple(qbe_target) {
-      ld_argv.push("-lm")
+      drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
+      drv_push_libm(ld_argv, qbe_target)
       if drv_target_is_windows(qbe_target) {
         ld_argv.push("-lws2_32")
       } else if !drv_target_is_android(qbe_target) {
@@ -6570,7 +6576,8 @@ fn drv_link_objects_to(
         fli = fli + 1
       }
       if !drv_target_is_apple(qbe_target) {
-        ld_argv.push("-lm")
+        drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
+        drv_push_libm(ld_argv, qbe_target)
         if drv_target_is_windows(qbe_target) {
           ld_argv.push("-lws2_32")
           // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
@@ -6983,4 +6990,76 @@ fn drv_ws_spec_unescape(s : String) -> String {
     sb.write_string(slice_str(s, run_start, n))
   }
   sb.to_string()
+}
+
+///|
+/// Appends libm to a GNU-style (non-Apple, non-MSVC) link line. ELF targets
+/// link it as needed inside a pushed linker state: `libpionrt.a` keeps its
+/// libm callers in their own member `pion_math.o` (`runtime/pion_math.c`), so a
+/// program that reaches no libm function gets no `DT_NEEDED libm.so.6`, and the
+/// `--as-needed` state of the user's `flags` and of the libraries after it is
+/// left as it was. MinGW's `libm.a` is a static stub: a plain `-lm`.
+fn drv_push_libm(argv : Array[String], qbe_target : String) -> Unit {
+  if drv_target_is_windows(qbe_target) {
+    argv.push("-lm")
+  } else {
+    argv.push("-Wl,--push-state,--as-needed")
+    argv.push("-lm")
+    argv.push("-Wl,--pop-state")
+  }
+}
+
+///|
+/// Names the runtime archive again after the package's own link inputs on a
+/// GNU-style (non-Apple, non-MSVC) link line. `libpionrt.a` is scanned before
+/// `objects`, `libs` and `flags`, and a single-pass archive linker (GNU
+/// `ld.bfd`) takes only the members referenced so far: a C object or library
+/// that calls a runtime function no Pion code reached (the `pion_math_*`
+/// wrappers, their own member `pion_math.o`) needs this second scan. Only an
+/// archive is repeated (an object runtime would be defined twice), inside a
+/// pushed `--no-whole-archive` state on ELF so a `--whole-archive` left open by
+/// `flags` cannot pull in every member. Without such inputs the line is
+/// unchanged. `is_archive` comes from the file's magic (`drv_file_is_archive`),
+/// never its name: a `PION_RT_LIB` archive may have any suffix.
+fn drv_push_rt_rescan(
+  argv : Array[String],
+  qbe_target : String,
+  rt_lib : String,
+  is_archive : Bool,
+  opts : DrvLinkOpts,
+) -> Unit {
+  if !is_archive {
+    return
+  }
+  if opts.objects.length() == 0 && opts.libs.length() == 0 && opts.flags.length() == 0 {
+    return
+  }
+  if drv_target_is_windows(qbe_target) {
+    argv.push(rt_lib)
+  } else {
+    argv.push("-Wl,--push-state,--no-whole-archive")
+    argv.push(rt_lib)
+    argv.push("-Wl,--pop-state")
+  }
+}
+
+///|
+/// Whether `path` is a static archive, by its magic (`!<arch>\n`, or GNU's
+/// thin `!<thin>\n`): 8 bytes read, the whole file only when the path is a
+/// symlink the no-follow read refuses.
+fn drv_file_is_archive(world : World, path : String) -> Bool {
+  let n = fs_size(world, path)
+  if n < 8L {
+    return false
+  }
+  let b = match fs_read_range_nofollow(world, path, 0L, 8, n) {
+    Ok(v) => v
+    Err(_) =>
+      match fs_read_bytes(world, path) {
+        Ok(v) => v
+        Err(_) => return false
+      }
+  }
+  drv_ar_magic(b) ||
+  (b.length() >= 8 && drv_rt_lib_u32_le(b, 0) == 1752448033 && drv_rt_lib_u32_le(b, 4) == 171863657)
 }

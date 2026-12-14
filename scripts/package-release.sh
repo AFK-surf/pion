@@ -79,6 +79,7 @@ RT_PROF_LIB="${PION_RT_PROF_LIB:-$OUT_DIR/libpionrt_prof.a}"
 WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 WASM_WEB_RT="$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"
 RT_C="$ROOT_DIR/runtime/pion_rt.c"
+MATH_C="$ROOT_DIR/runtime/pion_math.c"
 RT_H="$ROOT_DIR/runtime/pion_rt.h"
 PROF_C="$ROOT_DIR/runtime/pion_prof.c"
 PROF_H="$ROOT_DIR/runtime/pion_prof.h"
@@ -86,7 +87,7 @@ LICENSE_FILE="$ROOT_DIR/LICENSE"
 NOTICES_FILE="$ROOT_DIR/THIRD_PARTY_NOTICES.md"
 QBE_LICENSE="$ROOT_DIR/vendor/qbe/LICENSE"
 
-for req in "$QBE_BIN" "$RT_LIB" "$WASM_RT" "$WASM_WEB_RT" "$RT_C" "$RT_H" "$PROF_C" "$PROF_H" "$LICENSE_FILE" "$NOTICES_FILE" "$QBE_LICENSE"; do
+for req in "$QBE_BIN" "$RT_LIB" "$WASM_RT" "$WASM_WEB_RT" "$RT_C" "$MATH_C" "$RT_H" "$PROF_C" "$PROF_H" "$LICENSE_FILE" "$NOTICES_FILE" "$QBE_LICENSE"; do
   if [ ! -s "$req" ]; then
     echo "FAIL: missing or empty required release file: $req" >&2
     exit 1
@@ -118,6 +119,7 @@ fi
 cp "$WASM_RT" "$STAGE/share/pion/pion_wasm_rt.mjs"
 cp "$WASM_WEB_RT" "$STAGE/share/pion/pion_wasm_rt_web.mjs"
 cp "$RT_C" "$STAGE/share/pion/runtime/pion_rt.c"
+cp "$MATH_C" "$STAGE/share/pion/runtime/pion_math.c"
 cp "$RT_H" "$STAGE/share/pion/runtime/pion_rt.h"
 cp "$PROF_C" "$STAGE/share/pion/runtime/pion_prof.c"
 cp "$PROF_H" "$STAGE/share/pion/runtime/pion_prof.h"

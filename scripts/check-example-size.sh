@@ -3,10 +3,13 @@
 # binaries and of the runtime object (ceilings in benchmarks/example-size.tsv):
 # ELF / PE the `size -B` text column, Mach-O the sum of the `__TEXT` sections.
 # Linked programs (`hello`, services) are a ratchet whose ceilings follow the
-# binary down; `libpionrt` (the whole pion_rt.o) is a fixed guardrail against
-# runaway runtime growth (48 KiB on Linux / macOS, 52 KiB on Windows).
+# binary down; `libpionrt` (the whole runtime: pion_rt.o + pion_math.o) is a
+# fixed guardrail against runaway runtime growth (48 KiB on Linux / macOS,
+# 52 KiB on Windows).
 #
-#   sh scripts/check-example-size.sh <example> <binary-or-object>
+#   sh scripts/check-example-size.sh <example> <binary-or-object> [<object>...]
+#
+# Several files (the members of libpionrt.a) are gated on the sum of their figures.
 #   sh scripts/check-example-size.sh --self-test <example> <binary>
 #
 # Fails when the file is over its ceiling, printing the bytes over, how to find
@@ -290,9 +293,20 @@ EOF_NOTES
   exit 0
 fi
 
-[ "$#" -eq 2 ] || { echo "usage: $0 [--self-test] <example> <binary>" >&2; exit 2; }
+[ "$#" -ge 2 ] || { echo "usage: $0 [--self-test] <example> <binary-or-object> [<object>...]" >&2; exit 2; }
 ex="$1"
 bin="$2"
+shift 2
+# text+rodata of $bin plus that of each further object ("$@": the other
+# members of libpionrt.a).
+text_rodata_all() {
+  _sum="$(text_rodata "$bin")" || exit 2
+  for _o in "$@"; do
+    _v="$(text_rodata "$_o")" || exit 2
+    _sum=$((_sum + _v))
+  done
+  printf '%s\n' "$_sum"
+}
 tsv="${PION_EXAMPLE_SIZE_TSV:-$ROOT_DIR/benchmarks/example-size.tsv}"
 tgt="$(host_target)"
 if [ ! -f "$tsv" ]; then
@@ -302,7 +316,7 @@ fi
 cc_now="$(host_cc_version)"
 rows="$(awk -F '\t' -v e="$ex" -v t="$tgt" '$1 == e && $2 == t' "$tsv" | wc -l | tr -d ' ')"
 if [ "$rows" -eq 0 ]; then
-  got="$(text_rodata "$bin")" || exit 2
+  got="$(text_rodata_all "$@")" || exit 2
   echo "[SUMMARY] example-size: ${ex} (${tgt}) text+rodata ${got} B, no ceiling for this target in $(basename "$tsv"): not gated (cc: ${cc_now})"
   exit 0
 fi
@@ -318,7 +332,7 @@ case "$limit" in
     exit 2
     ;;
 esac
-got="$(text_rodata "$bin")" || exit 2
+got="$(text_rodata_all "$@")" || exit 2
 if [ "$got" -gt "$limit" ]; then
   report_over "$ex" "$tgt" "$got" "$limit" "$cc_now" "$cc_row" "$bin"
   exit 1

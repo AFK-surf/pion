@@ -38,6 +38,7 @@ chmod +x "$PREFIX/bin/pionc" "$PREFIX/bin/qbe"
 cp "$OUT_DIR/libpionrt.a" "$PREFIX/lib/libpionrt.a"
 cp "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PREFIX/share/pion/pion_wasm_rt.mjs"
 cp "$ROOT_DIR/runtime/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
+cp "$ROOT_DIR/runtime/pion_math.c" "$PREFIX/share/pion/runtime/pion_math.c"
 cp "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
 sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$PREFIX/share/pion/std"
 
