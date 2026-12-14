@@ -10666,6 +10666,285 @@ static void test_slab_most_full_first_compaction(int report_only) {
     pion_rc_dec(exit_ch);
 }
 
+typedef struct {
+    void *ready_ch;
+    void *wake_ch;
+    void *flushed_ch;
+    void *exit_ch;
+} DestroyEpochFlushCtx;
+
+static DestroyEpochFlushCtx g_destroy_epoch_ctx;
+
+static void destroy_epoch_flush_worker(void *arg) {
+    (void)arg;
+    DestroyEpochFlushCtx *ctx = &g_destroy_epoch_ctx;
+    /* Allocate > 2 MiB of small slab objects, keep 1 held, free the rest into local_free. */
+    const int n_big = 4096;
+    const int n_small = 4096;
+    void **ptrs = (void **)malloc((size_t)(n_big + n_small) * sizeof(void *));
+    assert(ptrs != NULL);
+    for (int i = 0; i < n_big; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[i] = p;
+    }
+    for (int i = 0; i < n_small; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(40u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        ptrs[n_big + i] = p;
+    }
+    void *held = pion_alloc(40u, PION_TAG_STRUCT, NULL);
+    for (int i = 0; i < n_big + n_small; i++) {
+        pion_rc_dec(ptrs[i]);
+    }
+    free(ptrs);
+
+    int64_t tok = 0;
+    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->wake_ch, &tok) == 1);
+
+    /* Never call pion_rt_trim_thread() and never exhaust local_free: dropping just
+     * this single object hits pion_destroy_free_slow(), which observes the bumped
+     * trim_epoch and flushes all local_free + bump + med_free back to global pools. */
+    pion_rc_dec(held);
+
+    assert(pion_chan_send(ctx->flushed_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+}
+
+static void test_mt_destroy_free_slow_epoch_flush(void) {
+    void *ready_ch = pion_chan_new(4, 0);
+    void *wake_ch = pion_chan_new(4, 0);
+    void *flushed_ch = pion_chan_new(4, 0);
+    void *exit_ch = pion_chan_new(4, 0);
+    pion_rc_freeze(ready_ch);
+    pion_rc_freeze(wake_ch);
+    pion_rc_freeze(flushed_ch);
+    pion_rc_freeze(exit_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    g_destroy_epoch_ctx = (DestroyEpochFlushCtx){ ready_ch, wake_ch, flushed_ch, exit_ch };
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, destroy_epoch_flush_worker, NULL);
+
+    int64_t tok = 0;
+    assert(pion_chan_recv(ready_ch, &tok) == 1);
+
+    /* First trim bumps trim_epoch while worker still sits on > 2 MiB in local_free. */
+    pion_rt_trim();
+    int64_t st_before[7] = {0};
+    pion_rt_allocator_stats(st_before, 7);
+    if (has_slab_vm) {
+        assert(st_before[0] >= st_base[0] + 30);
+    }
+
+    assert(pion_chan_send(wake_ch, 1) == 1);
+    assert(pion_chan_recv(flushed_ch, &tok) == 1);
+
+    /* Second trim reclaims all pages flushed by worker's single pion_rc_dec(). */
+    pion_rt_trim();
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[0] < st_before[0] - 24);
+        assert(st_after[0] <= st_base[0] + 1);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_after[0]);
+#endif
+    }
+
+    assert(pion_chan_send(exit_ch, 1) == 1);
+    pion_scope_end(sc);
+    pion_rt_trim();
+
+    pion_rc_dec(ready_ch);
+    pion_rc_dec(wake_ch);
+    pion_rc_dec(flushed_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_destroy_free_slow_epoch_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
+           has_slab_vm, st_base[0], st_before[0], st_after[0]);
+}
+
+typedef struct {
+    void *done_ch;
+    void *exit_ch;
+    _Atomic(int) wid;
+} AutoTrimChurnCtx;
+
+static AutoTrimChurnCtx g_auto_trim_ctx;
+
+static void auto_trim_churn_worker(void *arg) {
+    (void)arg;
+    AutoTrimChurnCtx *ctx = &g_auto_trim_ctx;
+    int wid = atomic_fetch_add(&ctx->wid, 1);
+    static const uint32_t payloads[9] = { 40u, 72u, 100u, 160u, 224u, 296u, 360u, 480u, 960u };
+    static const uint32_t slots[9]    = { 64u, 96u, 128u, 192u, 256u, 320u, 384u, 512u, 1024u };
+    const int max_batch = 8192;
+    void **ptrs = (void **)malloc((size_t)max_batch * sizeof(void *));
+    assert(ptrs != NULL);
+    /* 27 waves x 4 resident workers x 512 KiB = 54 MiB churn across 9 classes (<= 2 MiB live/wave).
+     * Workers stay alive until all 4 finish so early exit cannot mask local_free buildup:
+     * without auto-trim, 9 classes x 2 MiB = 18 MiB (288 pages >> 128-page trigger) would stay resident. */
+    for (int r = 0; r < 27; r++) {
+        int c = (r + wid) % 9;
+        int batch = (int)((512u * 1024u) / slots[c]);
+        if (batch > max_batch) batch = max_batch;
+        for (int i = 0; i < batch; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(payloads[c], PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(r * max_batch + i);
+            ptrs[i] = p;
+        }
+        for (int i = 0; i < batch; i++) {
+            pion_rc_dec(ptrs[i]);
+        }
+    }
+    free(ptrs);
+    int64_t tok = 0;
+    assert(pion_chan_send(ctx->done_ch, 1) == 1);
+    assert(pion_chan_recv(ctx->exit_ch, &tok) == 1);
+}
+
+static void test_mt_auto_trim_bounded_without_manual_trim(void) {
+    void *done_ch = pion_chan_new(8, 0);
+    void *exit_ch = pion_chan_new(8, 0);
+    pion_rc_freeze(done_ch);
+    pion_rc_freeze(exit_ch);
+
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Zero manual pion_rt_trim() calls during the entire 4-thread >40 MiB churn. */
+    g_auto_trim_ctx.done_ch = done_ch;
+    g_auto_trim_ctx.exit_ch = exit_ch;
+    atomic_store(&g_auto_trim_ctx.wid, 0);
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < 4; w++) {
+        pion_scope_spawn(sc, auto_trim_churn_worker, NULL);
+    }
+    int64_t tok = 0;
+    for (int w = 0; w < 4; w++) {
+        assert(pion_chan_recv(done_ch, &tok) == 1);
+    }
+
+    int64_t st_after[7] = {0};
+    pion_rt_allocator_stats(st_after, 7);
+    if (has_slab_vm) {
+        assert(st_after[6] > st_base[6]);
+        assert(st_after[0] < 320);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_after[0]);
+#endif
+    }
+
+    for (int w = 0; w < 4; w++) {
+        assert(pion_chan_send(exit_ch, 1) == 1);
+    }
+    pion_scope_end(sc);
+    pion_rt_trim();
+    pion_rc_dec(done_ch);
+    pion_rc_dec(exit_ch);
+    printf("[PASS] mt_auto_trim_bounded_without_manual_trim (vm=%d epoch_delta=%" PRId64 " mapped=%" PRId64 ")\n",
+           has_slab_vm, st_after[6] - st_base[6], st_after[0]);
+}
+
+static void test_auto_trim_live_heap_geometric_backoff(void) {
+    pion_rt_trim();
+    int64_t st_base[7] = {0};
+    pion_rt_allocator_stats(st_base, 7);
+    int has_slab_vm = (st_base[1] == 65536);
+
+    /* Allocate 24 MiB of 100% live 1024-byte slab objects without freeing any. */
+    const int n_live = 24 * 1024;
+    void **live = (void **)malloc((size_t)n_live * sizeof(void *));
+    assert(live != NULL);
+    for (int i = 0; i < n_live; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(960u, PION_TAG_STRUCT, NULL);
+        p[0] = (uint64_t)i;
+        live[i] = p;
+    }
+
+    int64_t st_live[7] = {0};
+    pion_rt_allocator_stats(st_live, 7);
+    int64_t trim_delta = st_live[6] - st_base[6];
+    if (has_slab_vm) {
+        assert(st_live[0] >= 380);
+        assert(trim_delta >= 1 && trim_delta <= 5);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(pion_test_slab_vm_page_count() == (size_t)st_live[0]);
+#endif
+    }
+
+    for (int i = 0; i < n_live; i++) {
+        pion_rc_dec(live[i]);
+    }
+    free(live);
+    pion_rt_trim();
+
+    int64_t st_reclaimed[7] = {0};
+    pion_rt_allocator_stats(st_reclaimed, 7);
+    if (has_slab_vm) {
+        assert(st_reclaimed[0] <= st_base[0] + 1);
+    }
+    printf("[PASS] auto_trim_live_heap_geometric_backoff (vm=%d live_mapped=%" PRId64 " trim_delta=%" PRId64 " reclaimed=%" PRId64 ")\n",
+           has_slab_vm, st_live[0], trim_delta, st_reclaimed[0]);
+}
+
+/* Pre-MT single-threaded test (g_pion_mt == 0, 0 pion_enter_mt, 0 pion_rt_trim):
+ * runs at the start of main() (and standalone via --st-frozen-recycle) to verify
+ * both non-frozen local_free reuse (incl. !PION_DESTROY_LEAF paths) and ST frozen
+ * reuse without leaking or unbounded page growth. */
+static void test_st_fresh_frozen_and_local_recycle(void) {
+    assert(pion_mt_flag == 0u);
+    int64_t st0[7] = {0};
+    pion_rt_allocator_stats(st0, 7);
+    int has_slab_vm = (st0[1] == 65536);
+
+    /* Phase 1: > 8 MiB of non-frozen small objects allocated & freed in 64-object waves. */
+    void *batch[64];
+    for (int r = 0; r < 256; r++) {
+        for (int i = 0; i < 64; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(r * 64 + i);
+            batch[i] = p;
+        }
+        for (int i = 0; i < 64; i++) {
+            pion_rc_dec(batch[i]);
+        }
+    }
+    int64_t st_local[7] = {0};
+    pion_rt_allocator_stats(st_local, 7);
+    if (has_slab_vm) {
+        assert(st_local[0] < 16);
+    }
+
+    /* Phase 2: > 8 MiB of ST frozen small objects allocated, frozen, & freed in 64-object waves. */
+    for (int r = 0; r < 256; r++) {
+        for (int i = 0; i < 64; i++) {
+            uint64_t *p = (uint64_t *)pion_alloc(480u, PION_TAG_STRUCT, NULL);
+            p[0] = (uint64_t)(r * 64 + i);
+            pion_rc_freeze(p);
+            batch[i] = p;
+        }
+        for (int i = 0; i < 64; i++) {
+            pion_rc_dec(batch[i]);
+        }
+    }
+    int64_t st_frozen[7] = {0};
+    pion_rt_allocator_stats(st_frozen, 7);
+    if (has_slab_vm) {
+        assert(st_frozen[0] < 32);
+    }
+    assert(pion_mt_flag == 0u);
+    printf("[PASS] st_fresh_frozen_and_local_recycle (vm=%d local_pages=%" PRId64 " frozen_pages=%" PRId64 ")\n",
+           has_slab_vm, st_local[0], st_frozen[0]);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -10729,6 +11008,9 @@ int main(int argc, char **argv) {
             test_slab_remote_bounded_pop(1);
             test_slab_most_full_first_compaction(1);
             return 0;
+        } else if (strcmp(argv[i], "--st-frozen-recycle") == 0) {
+            test_st_fresh_frozen_and_local_recycle();
+            return 0;
 #ifdef _WIN32
         } else if (strcmp(argv[i], "--win-exec-hold") == 0 && i + 2 < argc) {
             win_touch_file(argv[i + 1]);
@@ -10741,6 +11023,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    test_st_fresh_frozen_and_local_recycle();
     test_tl_st();
     test_biased_rc_and_immortal();
     test_rc_batch_mask_phase("st");
@@ -10822,6 +11105,9 @@ int main(int argc, char **argv) {
     test_tp_cache_exit_alloc_and_foreign();
     test_slab_remote_bounded_pop(0);
     test_slab_most_full_first_compaction(0);
+    test_mt_destroy_free_slow_epoch_flush();
+    test_mt_auto_trim_bounded_without_manual_trim();
+    test_auto_trim_live_heap_geometric_backoff();
 
     if (run_bench) {
         run_slab_bench();
