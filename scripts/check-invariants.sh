@@ -246,14 +246,26 @@ CAS_KEY_FNS = {"cas_compute_key", "cas_compute_unit_key", "drv_chunk_key", "drv_
 CAS_FALLBACK_FP_FNS = {"cas_compute_key", "cas_compute_unit_key"}
 
 
+# The CAS key builders are the whole cli package (split across files) and core/cas.pion.
+# Exempt: the generated docs index (prose text) and the Wasm reader, whose 112 is the
+# funcref valtype byte 0x70, not the class tag.
+CAS_TAG_LITERAL_EXEMPT = {"cli/docs_index.pion"}
+CAS_TAG_READ_EXEMPT = {"cli/docs_index.pion", "cli/diag_wasm.pion"}
+
+
+def _cas_tag_scope(fname: str, exempt: set) -> bool:
+    return fname == "core/cas.pion" or (fname.startswith("cli/") and fname not in exempt)
+
+
 def check_cas_class(files: dict) -> list:
     """`files`: path under compiler/src -> text (non-test `.pion` only).
     11. The tag literal lives only in `cas_portable_tag` (among the key
-        builders `main.pion` and `cas.pion`), which only the semantic
-        fingerprints and `cas_tag_key` call; only `cas_fp_is_semantic` and
-        `drv_is_cas_hex_key` compare a code unit with it (`main.pion`,
-        `cas.pion`); `cas_tag_key` decides through `cas_fp_is_semantic` (a
-        verified `p<64 hex>` fingerprint, not a first letter); every
+        builders: every `cli/*.pion` and `core/cas.pion`), which only the
+        semantic fingerprints and `cas_tag_key` call; only
+        `cas_fp_is_semantic` and `drv_is_cas_hex_key` compare a code unit
+        with it (every `cli/*.pion` and `core/cas.pion`); `cas_tag_key`
+        decides through `cas_fp_is_semantic` (a verified `p<64 hex>`
+        fingerprint, not a first letter); every
         sig/usig/ssa/obj/bin key function derives through `cas_tag_key`, and
         the ones with an ABI fallback pass the caller's fingerprint, never it."""
     errs = []
@@ -264,14 +276,14 @@ def check_cas_class(files: dict) -> list:
         line_of = lambda pos: code.count("\n", 0, pos) + 1
         for nm, st, en in spans:
             bodies.setdefault(nm, code[st:en])
-        for m in re.finditer(r'"p"', text if fname in ("cli/main.pion", "core/cas.pion") else ""):
+        for m in re.finditer(r'"p"', text if _cas_tag_scope(fname, CAS_TAG_LITERAL_EXEMPT) else ""):
             if code[m.start():m.end()] == '" "' and _fn_at(spans, m.start()) != "cas_portable_tag":
                 errs.append(f"[cas-class] compiler/src/{fname}:{line_of(m.start())} (fn `{_fn_at(spans, m.start())}`) spells the class tag; call `cas_tag_key`")
         for m in re.finditer(r"\bcas_portable_tag\s*\(", code):
             fn = _fn_at(spans, m.start())
             if fn not in CAS_TAG_CALLERS:
                 errs.append(f"[cas-class] compiler/src/{fname}:{line_of(m.start())} (fn `{fn}`) tags a key itself; only the semantic fingerprint carries the tag")
-        if fname in ("cli/main.pion", "core/cas.pion"):
+        if _cas_tag_scope(fname, CAS_TAG_READ_EXEMPT):
             for m in re.finditer(r"[!=]=\s*112\b", code):
                 fn = _fn_at(spans, m.start())
                 if fn not in CAS_TAG_READERS:
@@ -439,6 +451,8 @@ def cas_class_self_test() -> list:
         "tag literal": ("cli/main.pion", 'fn drv_obj_key() -> String {\n  "p" + h\n}\n', False),
         "tag call": ("cli/main.pion", 'fn drv_obj_key() -> String {\n  cas_portable_tag() + h\n}\n', False),
         "tag read": ("cli/main.pion", 'fn drv_is_portable(k : String) -> Bool {\n  str_code_at(k, 0) == 112\n}\n', False),
+        "tag literal outside main.pion": ("cli/unit_build.pion", 'fn drv_obj_key() -> String {\n  "p" + h\n}\n', False),
+        "tag read outside main.pion": ("cli/ws_dag.pion", 'fn drv_is_portable(k : String) -> Bool {\n  str_code_at(k, 0) != 112\n}\n', False),
         "untagged key fn": ("core/cas.pion", 'pub fn cas_compute_unit_key() -> String {\n  cas_sha256_hex(s)\n}\n', True),
         "first-letter tag check": ("core/cas.pion", 'pub fn cas_tag_key(fp : String, h : String) -> String {\n  if fp.code_unit_at(0) == 112 { cas_portable_tag() + h } else { h }\n}\n', True),
         "ABI fallback tagged": ("core/cas.pion", 'pub fn cas_compute_key() -> String {\n  cas_tag_key(fp, h)\n}\n', True),
@@ -457,7 +471,7 @@ def cas_class_self_test() -> list:
             files[fname] = re.sub(r"(pub )?fn " + name + r"\(.*?\n}\n", lambda _m: extra, files[fname], flags=re.S)
             assert extra in files[fname], label
         else:
-            files[fname] = files[fname] + "\n" + extra
+            files[fname] = files.get(fname, "") + "\n" + extra
         if not any("[cas-class]" in e for e in check_cas_class(files)):
             errs.append(f"cas class self-test: not caught: {label}")
     return errs
@@ -934,7 +948,7 @@ def run_self_test() -> int:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations)")
     return 0
 
 
