@@ -658,6 +658,7 @@ pub struct Empty {}
 ### E_DERIVE_ATTR
 
 A `#json(...)` attribute on a struct field or enum variant is not applied as written: an unknown key (`rename`, `default` and `skip` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
+Two members whose keys meet after the type's `rename_all` are the same error, and so is the container attribute above the type, `#json(rename_all = "...", tag = "...", content = "...")`: an unknown key or `rename_all` case (did-you-mean among serde's eight), a repeated key or a second `#json(...)`, an empty or non-literal value, `tag` / `content` on a struct, `content` without `tag`, `tag` equal to `content`, `#json(...)` above a function, `let`, `trait`, `impl` or method, and an internally tagged enum (`tag` without `content`) with a variant of two or more payloads (give it one struct payload, or add `content`).
 
 ```pion before
 // @pkg fmt
@@ -701,6 +702,7 @@ pub struct Point {
 ### E_DERIVE_UNSUPPORTED
 
 `#derive(Json)` cannot represent a field or payload type: `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` / `ImmArray` (use `Array[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
+Under `#json(tag = "...")` without `content` (internally tagged), the single payload of a variant must encode as a JSON object the tag goes into: a primitive, `String`, `Option[_]`, an array or a tuple is rejected (wrap it in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = "..."` for adjacent tagging).
 
 ```pion before
 // @pkg json

@@ -16,7 +16,9 @@ Where the outputs are declared identical:
 - serde_json: every encode case (structs with `rename` / `default` / `skip`,
   externally tagged enums with and without payloads, recursive and generic
   types, `Option`, nested arrays, `Map[String, V]` (keys in byte order, as
-  `BTreeMap`), tuples, `Char`, `UInt64` max, `Int8`) except the doubles
+  `BTreeMap`), tuples, `Char`, `UInt64` max, `Int8`, the eight `rename_all`
+  cases, internally (`tag`) and adjacently (`tag` + `content`) tagged enums,
+  generic ones included: the `ca_*` ids) except the doubles
   (`f_*`). Pion writes a double as `Double::to_string` (+ `.0`), which differs
   from ryu in a few layouts (see below), so `run_e2e.sh` compares the `f_*`
   ids with Pion's own output in `../expected.enc.floats.txt`.

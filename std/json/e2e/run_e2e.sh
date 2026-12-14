@@ -141,6 +141,13 @@ pub struct Box[T] {
   pub vs : Array[Option[T]]
 }
 
+#derive(Json, Show)
+#json(tag = "kind", rename_all = "snake_case")
+pub enum Ev[T] {
+  GotValue(Box[T])
+  Idle
+}
+
 pub fn f1() -> Int { 1 }
 pub fn f2() -> Int { 2 }
 pub fn f3() -> Int { 3 }
@@ -200,13 +207,20 @@ pub fn main(world : World) -> Int {
     Err(e) => io_println(world, e.to_string())
   }
   io_println(world, roundtrip_box("{\"v\":{\"rec-id\":1,\"tags\":[\"t\"],\"n\":3},\"all\":[null]}"))
+  let ev : lib::Ev[Int] = lib::Ev::GotValue(lib::Box::{ v: 1, vs: [] })
+  let er : Result[lib::Ev[Int], json::DecodeError] = lib::Ev::from_json_str("{\"all\":[2],\"kind\":\"idle\"}")
+  match er {
+    Ok(e2) => io_println(world, ev.to_json_string() + " " + e2.show_string())
+    Err(e) => io_println(world, e.to_string())
+  }
   0
 }
 EOF
 XP_WANT='{"r":{"rec-id":1,"tags":["b"],"n":2},"b":{"v":{"rec-id":1,"tags":["b"],"n":2},"all":[null,{"rec-id":1,"tags":["b"],"n":2}]}}
 {"r":{"rec-id":1,"tags":["c"],"n":2},"b":{"v":{"rec-id":1,"tags":["c"],"n":2},"all":[null,{"rec-id":1,"tags":["c"],"n":2}]}}
 Rec { id: 9, tags: [], n: 5 }
-{"v":{"rec-id":1,"tags":["t"],"n":3},"all":[null]} Box { v: Rec { id: 1, tags: ["t"], n: 3 }, vs: [None] }'
+{"v":{"rec-id":1,"tags":["t"],"n":3},"all":[null]} Box { v: Rec { id: 1, tags: ["t"], n: 3 }, vs: [None] }
+{"kind":"got_value","v":1,"all":[]} Idle'
 "$PIONC" build -o "$W/xp_app.exe" "$W/xp/app" || fail "cross-package build"
 [ "$(out_of "$W/xp_app.exe")" = "$XP_WANT" ] || fail "cross-package output: $(out_of "$W/xp_app.exe")"
 if command -v nm >/dev/null 2>&1; then
@@ -223,6 +237,7 @@ STUB=$(grep -l 'struct Rec' "$PION_CACHE_DIR"/sig/*.pionstub 2>/dev/null | head 
 expect "$(cat "$STUB")" '#derive(Json, Show)' "stub keeps the derive"
 expect "$(cat "$STUB")" '#json(rename = "rec-id")' "stub keeps #json attributes"
 expect "$(cat "$STUB")" '#json(default = 5)' "stub keeps #json default"
+expect "$(cat "$STUB")" '#json(rename_all = "snake_case", tag = "kind")' "stub keeps the container #json"
 # Rebuild after touching only `b`: `lib` comes from its `.pionstub`.
 printf '\n// touched\n' >> "$W/xp/b/b.pion"
 "$PIONC" build -o "$W/xp_app2.exe" "$W/xp/app" || fail "cross-package rebuild"
@@ -232,6 +247,11 @@ sed 's/rename = "rec-id"/rename = "rid"/' "$W/xp/lib/lib.pion" > "$W/xp/lib/lib.
 mv "$W/xp/lib/lib.pion.new" "$W/xp/lib/lib.pion"
 "$PIONC" build -o "$W/xp_app3.exe" "$W/xp/app" || fail "rebuild after #json change"
 expect "$(out_of "$W/xp_app3.exe")" '"rid":1' "dependents see the new key"
+# So does changing a container #json (rename_all of a generic tagged enum).
+sed 's/rename_all = "snake_case"/rename_all = "kebab-case"/' "$W/xp/lib/lib.pion" > "$W/xp/lib/lib.pion.new"
+mv "$W/xp/lib/lib.pion.new" "$W/xp/lib/lib.pion"
+"$PIONC" build -o "$W/xp_app4.exe" "$W/xp/app" || fail "rebuild after container #json change"
+expect "$(out_of "$W/xp_app4.exe")" '"kind":"got-value"' "dependents see the new rename_all"
 # A small library (no stub: dependents read its source).
 write_toml tiny
 cat > "$W/xp/tiny/tiny.pion" <<'EOF'

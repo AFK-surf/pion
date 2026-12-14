@@ -1369,7 +1369,16 @@ fn p_type_expr_is_option(t : TypeExpr) -> Bool {
 ///|
 /// Per-type `#json` checks that need every member: `skip` without a value,
 /// and two members serialized under the same JSON key.
-fn p_check_json_keys_unique(p : Parser, fields : Array[FieldDecl], variants : Array[VariantDecl]) -> Unit {
+fn p_check_json_keys_unique(
+  p : Parser,
+  cattr : Option[JsonContainerAttr],
+  fields : Array[FieldDecl],
+  variants : Array[VariantDecl],
+) -> Unit {
+  let case = match cattr {
+    Some(ca) => ca.rename_all
+    None => ""
+  }
   let seen : Map[String, Bool] = Map([])
   let mut i = 0
   while i < fields.length() + variants.length() {
@@ -1380,7 +1389,7 @@ fn p_check_json_keys_unique(p : Parser, fields : Array[FieldDecl], variants : Ar
       (v.name, v.json, v.span)
     }
     i = i + 1
-    let mut key = name
+    let mut key = json_rename_case(name, case)
     match ja {
       Some(a) => {
         if a.skip {
@@ -1409,14 +1418,346 @@ fn p_check_json_keys_unique(p : Parser, fields : Array[FieldDecl], variants : Ar
           Some(a) => a.span
           None => sp
         },
-        "two members of this type are serialized under the same JSON key `" + key + "`",
+        "two members of this type are serialized under the same JSON key `" + key + "`" +
+        (if case.length() > 0 { " (after `rename_all = \"" + case + "\"`)" } else { "" }),
         "duplicate JSON key `" + key + "`",
-        "change one `#json(rename = ...)` so every key is unique",
+        if case.length() > 0 {
+          "add or change a `#json(rename = ...)` on one of them so every key is unique"
+        } else {
+          "change one `#json(rename = ...)` so every key is unique"
+        },
       )
     } else {
       seen.set(key, true)
     }
   }
+}
+
+///|
+/// The `rename_all` cases `#json(...)` accepts (serde's names, exact case).
+fn json_rename_cases() -> Array[String] {
+  [
+    "lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE",
+    "kebab-case", "SCREAMING-KEBAB-CASE",
+  ]
+}
+
+///|
+fn json_ascii_upper(c : Int) -> Bool {
+  c >= 65 && c <= 90
+}
+
+///|
+fn json_ascii_lower_or_digit(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+///|
+/// Writes `s[st..en)` ASCII-lowercased (`mode` 0), uppercased (1) or with
+/// only its first byte uppercased (2); other bytes as they are.
+fn json_write_word(sb : StringBuilder, s : String, st : Int, en : Int, mode : Int) -> Unit {
+  let mut i = st
+  while i < en {
+    let c = s.code_unit_at(i)
+    let up = mode == 1 || (mode == 2 && i == st)
+    if up && c >= 97 && c <= 122 {
+      sb.write_char((c - 32).unsafe_to_char())
+    } else if !up && json_ascii_upper(c) {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_substring(s, i, i + 1)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// `name` under `#json(rename_all = case)` (`""`: unchanged). `lowercase` /
+/// `UPPERCASE` change only the ASCII letters' case; the other cases split
+/// the name into words at `_` and at ASCII case boundaries (`fooBar`,
+/// `HTTPRequest` = `HTTP` + `Request`, `Http2Url` = `Http2` + `Url`) and
+/// join them again; leading and trailing `_` are kept as they are, bytes
+/// outside ASCII stay inside their word unchanged.
+fn json_rename_case(name : String, case : String) -> String {
+  if case.length() == 0 {
+    return name
+  }
+  let n = name.length()
+  let sb = StringBuilder()
+  if case == "lowercase" || case == "UPPERCASE" {
+    json_write_word(sb, name, 0, n, if case == "lowercase" { 0 } else { 1 })
+    return sb.to_string()
+  }
+  let mut lo = 0
+  while lo < n && name.code_unit_at(lo) == 95 {
+    lo = lo + 1
+  }
+  let mut hi = n
+  while hi > lo && name.code_unit_at(hi - 1) == 95 {
+    hi = hi - 1
+  }
+  sb.write_substring(name, 0, lo)
+  let sep = if case == "snake_case" || case == "SCREAMING_SNAKE_CASE" {
+    "_"
+  } else if case == "kebab-case" || case == "SCREAMING-KEBAB-CASE" {
+    "-"
+  } else {
+    ""
+  }
+  let mut nw = 0
+  let mut st = lo
+  let mut i = lo
+  while i <= hi {
+    let c = if i < hi { name.code_unit_at(i) } else { 95 }
+    let mut cut = c == 95
+    if !cut && i > st && json_ascii_upper(c) {
+      let prev = name.code_unit_at(i - 1)
+      let next = if i + 1 < hi { name.code_unit_at(i + 1) } else { -1 }
+      // `fooBar` / `v2Api`, and the last capital of an acronym before a
+      // lowercase run (`HTTPRequest`).
+      cut = json_ascii_lower_or_digit(prev) || (json_ascii_upper(prev) && next >= 97 && next <= 122)
+    }
+    if cut {
+      if i > st {
+        if nw > 0 {
+          sb.write_string(sep)
+        }
+        let mode = if case == "SCREAMING_SNAKE_CASE" || case == "SCREAMING-KEBAB-CASE" {
+          1
+        } else if case == "PascalCase" || (case == "camelCase" && nw > 0) {
+          2
+        } else {
+          0
+        }
+        json_write_word(sb, name, st, i, mode)
+        nw = nw + 1
+      }
+      st = if c == 95 { i + 1 } else { i }
+    }
+    i = i + 1
+  }
+  sb.write_substring(name, hi, n)
+  sb.to_string()
+}
+
+///|
+fn p_json_cattr_err(p : Parser, sp : Span, msg : String, found : String, fixit : String) -> Unit {
+  p_err_code(
+    p,
+    sp,
+    "E_DERIVE_ATTR",
+    msg,
+    "`#json(rename_all = \"...\", tag = \"...\", content = \"...\")` above a `#derive(Json)` struct or enum",
+    found,
+    fixit,
+  )
+}
+
+///|
+/// Skips the rest of a malformed value up to the next top-level `,` or `)`
+/// of `#json(...)` (an interpolated string or a call counts as one value).
+fn p_json_cattr_sync(p : Parser) -> Unit {
+  let mut depth = 0
+  while !p_is_eof(p) {
+    match p_peek_kind(p) {
+      TLParen | TLBracket | TLBrace | TInterpStart => depth = depth + 1
+      TRParen | TRBracket | TRBrace | TInterpEnd => {
+        if depth == 0 {
+          match p_peek_kind(p) {
+            TRParen => break
+            _ => ()
+          }
+        } else {
+          depth = depth - 1
+        }
+      }
+      TComma => if depth == 0 {
+        break
+      }
+      _ => ()
+    }
+    p_skip(p)
+  }
+}
+
+///|
+/// The arguments of a container-level `#json(...)` (`#json` already read,
+/// `hash_sp` its `#`): `rename_all`, `tag` and `content`, each a non-empty
+/// plain UTF-8 string literal at most once. Fails closed: `None` after
+/// reporting anything else. Whether the keys fit the declaration (`tag` /
+/// `content` only on an enum) is checked once it is known.
+fn p_parse_container_json_attr(p : Parser, hash_sp : Span) -> Option[JsonContainerAttr] {
+  if !p_match_kind_lparen(p) {
+    p_json_cattr_err(
+      p,
+      hash_sp,
+      "`#json` above a type requires arguments such as `#json(rename_all = \"camelCase\")`",
+      "`#json`",
+      "write `#json(rename_all = \"...\")` (and on an enum `tag = \"...\"`, `content = \"...\"`) or remove `#json`",
+    )
+    return None
+  }
+  let allowed = ["rename_all", "tag", "content"]
+  let mut rename_all = ""
+  let mut tag = ""
+  let mut content = ""
+  let mut bad = false
+  let mut n = 0
+  while !p_list_eof(p, TRParen) {
+    match p_peek_kind(p) {
+      TRParen => {
+        p_skip(p)
+        break
+      }
+      _ => ()
+    }
+    let ksp = p_peek_span(p)
+    let key = match p_peek_kind(p) {
+      TIdent => {
+        let v = p_peek_val(p)
+        p_skip(p)
+        v
+      }
+      _ => {
+        let raw = p_peek_raw(p)
+        p_skip(p)
+        "`" + raw
+      }
+    }
+    n = n + 1
+    if !allowed.contains(key) {
+      bad = true
+      let hint = if key == "rename" || key == "default" || key == "skip" {
+        "`" + key + "` is a field / variant key: write `#json(" + key + " ...)` on the line above the member, or use `rename_all` here"
+      } else {
+        match find_closest_name(key, allowed, 2) {
+          Some(c) => "did you mean `" + c + "`?"
+          None => "use `rename_all`, `tag` or `content`"
+        }
+      }
+      p_json_cattr_err(p, ksp, "unknown `#json` key `" + key + "` on a type", "`" + key + "`", hint)
+      let mut depth = 0
+      while !p_is_eof(p) {
+        match p_peek_kind(p) {
+          TLParen | TLBracket | TLBrace => depth = depth + 1
+          TRParen | TRBracket | TRBrace => {
+            if depth == 0 {
+              break
+            }
+            depth = depth - 1
+          }
+          TComma => if depth == 0 {
+            break
+          }
+          _ => ()
+        }
+        p_skip(p)
+      }
+    } else {
+      let prev = if key == "rename_all" { rename_all } else if key == "tag" { tag } else { content }
+      if prev.length() > 0 {
+        bad = true
+        p_json_cattr_err(p, ksp, "duplicate `#json` key `" + key + "`", "`" + key + "`", "remove the repeated `" + key + "`")
+      }
+      let mut v = ""
+      // `key` alone (`,` or `)` next): one diagnostic, no value to read.
+      let mut no_value = false
+      match p_peek_kind(p) {
+        TEq => p_skip(p)
+        _ => {
+          bad = true
+          no_value = p_peek_kind(p) is TComma || p_peek_kind(p) is TRParen
+          p_json_cattr_err(
+            p,
+            ksp,
+            "`#json` key `" + key + "` needs a value: `" + key + " = \"...\"`",
+            "`" + key + "` without `=`",
+            "write `" + key + " = \"...\"`",
+          )
+        }
+      }
+      match p_peek_kind(p) {
+        _ if no_value => ()
+        TStringLit => {
+          v = p_peek_val(p)
+          let vsp = p_peek_span(p)
+          p_skip(p)
+          if v.length() == 0 {
+            bad = true
+            p_json_cattr_err(p, vsp, "`#json(" + key + " = ...)` must not be empty", "`\"\"`", "give a non-empty value")
+          } else if !str_is_valid_utf8(v) {
+            bad = true
+            p_json_cattr_err(p, vsp, "`#json(" + key + " = ...)` must be valid UTF-8", "non-UTF-8 string literal", "remove raw `\\x` byte escapes")
+          } else if key == "rename_all" && !json_rename_cases().contains(v) {
+            bad = true
+            let cases = "`" + json_rename_cases().join("`, `") + "`"
+            let hint = match find_closest_name(v, json_rename_cases(), 3) {
+              Some(cand) => "did you mean `\"" + cand + "\"`? the cases are " + cases
+              None => "use one of " + cases
+            }
+            p_json_cattr_err(p, vsp, "unknown `rename_all` case `\"" + v + "\"`", "`\"" + v + "\"`", hint)
+          }
+        }
+        _ => {
+          bad = true
+          p_json_cattr_err(
+            p,
+            p_peek_span(p),
+            "`#json(" + key + " = ...)` takes a plain string literal",
+            "`" + p_peek_raw(p) + "`",
+            "write `" + key + " = \"...\"` (no interpolation)",
+          )
+          p_json_cattr_sync(p)
+        }
+      }
+      if key == "rename_all" {
+        rename_all = v
+      } else if key == "tag" {
+        tag = v
+      } else {
+        content = v
+      }
+    }
+    match p_peek_kind(p) {
+      TComma => p_skip(p)
+      TRParen => ()
+      _ => {
+        if !p_is_eof(p) {
+          bad = true
+          p_json_cattr_err(p, p_peek_span(p), "expected `,` or `)` in `#json(...)`", "`" + p_peek_raw(p) + "`", "separate keys with `,`")
+          p_skip(p)
+        }
+      }
+    }
+  }
+  if n == 0 {
+    p_json_cattr_err(p, hash_sp, "empty `#json()` would be ignored", "`#json()`", "write a key (`rename_all = \"...\"`, `tag = \"...\"`, `content = \"...\"`) or remove `#json()`")
+    return None
+  }
+  if bad {
+    return None
+  }
+  if content.length() > 0 && tag.length() == 0 {
+    p_json_cattr_err(
+      p,
+      hash_sp,
+      "`#json(content = ...)` needs `tag = \"...\"` too (an adjacently tagged enum names both keys)",
+      "`content` without `tag`",
+      "add `tag = \"type\"` or remove `content`",
+    )
+    return None
+  }
+  if tag.length() > 0 && tag == content {
+    p_json_cattr_err(
+      p,
+      hash_sp,
+      "`#json(tag = ...)` and `content` name the same key `" + tag + "`",
+      "`tag == content`",
+      "give `tag` and `content` different keys",
+    )
+    return None
+  }
+  Some(JsonContainerAttr::{ rename_all, tag, content, span: hash_sp })
 }
 
 ///|
@@ -1525,8 +1866,23 @@ fn p_parse_struct_decl(
       p_skip(p)
     }
   }
+  let mut cjson = if attrs.derive_json { attrs.json } else { None }
+  match cjson {
+    Some(ca) =>
+    if ca.tag.length() > 0 || ca.content.length() > 0 {
+      p_json_cattr_err(
+        p,
+        ca.span,
+        "`#json(" + (if ca.tag.length() > 0 { "tag" } else { "content" }) + " = ...)` only applies to an enum; a struct takes `rename_all`",
+        "`tag` / `content` on struct `" + name + "`",
+        "remove `tag` / `content` (an enum variant with this struct as payload can be tagged instead)",
+      )
+      cjson = None
+    }
+    None => ()
+  }
   if attrs.derive_json {
-    p_check_json_keys_unique(p, fields, [])
+    p_check_json_keys_unique(p, cjson, fields, [])
   }
   DStruct(StructDecl::{
     is_pub: is_pub,
@@ -1535,6 +1891,7 @@ fn p_parse_struct_decl(
     derive_json: attrs.derive_json,
     derive_show: attrs.derive_show,
     derive_span: attrs.derive_span,
+    json: cjson,
     name: name,
     type_params: tparams,
     fields: fields,
@@ -1611,8 +1968,9 @@ fn p_parse_enum_decl(
       p_skip(p)
     }
   }
+  let cjson = if attrs.derive_json { attrs.json } else { None }
   if attrs.derive_json {
-    p_check_json_keys_unique(p, [], variants)
+    p_check_json_keys_unique(p, cjson, [], variants)
   }
   DEnum(EnumDecl::{
     is_pub: is_pub,
@@ -1620,6 +1978,7 @@ fn p_parse_enum_decl(
     derive_json: attrs.derive_json,
     derive_show: attrs.derive_show,
     derive_span: attrs.derive_span,
+    json: cjson,
     name: name,
     type_params: tparams,
     variants: variants,
@@ -2411,6 +2770,15 @@ fn p_parse_impl_decl(
       }
       _ => {
         let m_attrs = p_parse_decl_attrs(p)
+        if m_attrs.json_span.line != 0 {
+          p_json_cattr_err(
+            p,
+            m_attrs.json_span,
+            "`#json(...)` only applies to a `#derive(Json)` `struct` or `enum` declaration",
+            "`#json` above a method",
+            "remove `#json(...)`",
+          )
+        }
         if m_attrs.file_no_io || m_attrs.file_verify {
           p_err(
             p,
@@ -5049,6 +5417,10 @@ pub struct DeclAttrs {
   derive_json : Bool
   derive_show : Bool
   derive_span : Span
+  /// Container-level `#json(...)` (`None` when absent or malformed);
+  /// `json_span` is its `#` whenever one was written.
+  json : Option[JsonContainerAttr]
+  json_span : Span
   no_io : Bool
   into_attr : Bool
   verify : Bool
@@ -5075,12 +5447,12 @@ pub struct DeclAttrs {
 ///|
 /// Names accepted by `p_parse_decl_attrs` (did-you-mean candidates).
 fn p_supported_attr_names() -> Array[String] {
-  ["derive", "no_io", "render_thread", "any_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
+  ["derive", "json", "no_io", "render_thread", "any_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
 }
 
 ///|
 fn p_supported_attrs_msg() -> String {
-  "Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
+  "Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
 }
 
 ///|
@@ -5089,6 +5461,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut derive_json = false
   let mut derive_show = false
   let mut derive_span = EMPTY_SPAN
+  let mut json : Option[JsonContainerAttr] = None
+  let mut json_span = EMPTY_SPAN
   let mut no_io = false
   let mut into_attr = false
   let mut verify = false
@@ -5127,6 +5501,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           _ => ""
         }
         let is_known_attr = attr_name == "derive" ||
+          attr_name == "json" ||
           attr_name == "no_io" ||
           attr_name == "render_thread" ||
           attr_name == "any_thread" ||
@@ -5171,7 +5546,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             hint,
           )
         } else if is_inner &&
-        (attr_name == "derive" || attr_name == "into" || attr_name == "verify_opaque" || attr_name == "any_thread") {
+        (attr_name == "derive" || attr_name == "json" || attr_name == "into" || attr_name == "verify_opaque" || attr_name == "any_thread") {
           attr_bad = true
           p_err(
             p,
@@ -5349,6 +5724,22 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             thread_local = true
             thread_local_span = hash_sp
           }
+        } else if attr_name == "json" && !attr_bad {
+          if json_span.line != 0 {
+            p_json_cattr_err(
+              p,
+              hash_sp,
+              "duplicate `#json(...)` on the same declaration",
+              "second `#json(...)`",
+              "merge the keys into one `#json(...)`",
+            )
+            if p_match_kind_lparen(p) {
+              p_skip_paren_args(p)
+            }
+          } else {
+            json_span = hash_sp
+            json = p_parse_container_json_attr(p, hash_sp)
+          }
         } else if p_match_kind_lparen(p) {
           if !attr_bad && is_known_attr && attr_name != "derive" {
             // `#no_io(...)`, `#verify(...)`, ...: the attribute would be dropped.
@@ -5450,7 +5841,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
+              "]`; Pion supports `#derive(Eq)`, `#json(...)` (with `#derive(Json)`), `#no_io`, `#render_thread`, `#any_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -5504,6 +5895,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     derive_json: derive_json,
     derive_show: derive_show,
     derive_span: derive_span,
+    json: json,
+    json_span: json_span,
     no_io: no_io,
     into_attr: into_attr,
     verify: verify,
@@ -5866,6 +6259,19 @@ fn parse_source_nest_limit(path : String, source : String, nest_limit : Int) -> 
         "`struct` or `enum` after `#derive(...)`",
         "`" + p_peek_raw(p) + "`",
         "move `#derive(...)` directly above a `struct` or `enum`",
+      )
+    }
+    if attrs.json_span.line != 0 && (!attrs.derive_json || !p_peek_is_type_decl(p)) {
+      p_json_cattr_err(
+        p,
+        attrs.json_span,
+        if p_peek_is_type_decl(p) {
+          "`#json(...)` on a type without `#derive(Json)` would be ignored"
+        } else {
+          "`#json(...)` only applies to a `#derive(Json)` `struct` or `enum` declaration"
+        },
+        "`#json` above `" + p_peek_raw(p) + "`",
+        "add `#derive(Json)` to the type, or remove `#json(...)`",
       )
     }
     if attrs.file_verify {

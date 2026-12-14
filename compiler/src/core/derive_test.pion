@@ -367,3 +367,213 @@ test "derive: E_DERIVE_NO_PROVIDER's import edit is exact or absent" {
     }
   }
 }
+
+///|
+test "derive: json_rename_case splits words like serde / heck" {
+  let cases = [
+    ("user_id", "camelCase", "userId"),
+    ("user_id", "PascalCase", "UserId"),
+    ("user_id", "snake_case", "user_id"),
+    ("user_id", "SCREAMING_SNAKE_CASE", "USER_ID"),
+    ("user_id", "kebab-case", "user-id"),
+    ("user_id", "SCREAMING-KEBAB-CASE", "USER-ID"),
+    ("user_id", "lowercase", "user_id"),
+    ("user_id", "UPPERCASE", "USER_ID"),
+    ("MessageCreated", "snake_case", "message_created"),
+    ("MessageCreated", "camelCase", "messageCreated"),
+    ("MessageCreated", "kebab-case", "message-created"),
+    ("MessageCreated", "lowercase", "messagecreated"),
+    ("MessageCreated", "UPPERCASE", "MESSAGECREATED"),
+    ("HTTPRequest", "snake_case", "http_request"),
+    ("HTTPRequest", "camelCase", "httpRequest"),
+    ("HTTPRequest", "kebab-case", "http-request"),
+    ("HTTPRequest", "PascalCase", "HttpRequest"),
+    ("GetURL", "snake_case", "get_url"),
+    ("GetURL", "camelCase", "getUrl"),
+    ("v2_api", "camelCase", "v2Api"),
+    ("v2_api", "SCREAMING-KEBAB-CASE", "V2-API"),
+    ("Http2Url", "snake_case", "http2_url"),
+    ("a__b", "camelCase", "aB"),
+    ("a__b", "kebab-case", "a-b"),
+    ("_private", "camelCase", "_private"),
+    ("_two_words_", "PascalCase", "_TwoWords_"),
+    ("__x__", "SCREAMING_SNAKE_CASE", "__X__"),
+    ("fooBar", "snake_case", "foo_bar"),
+    ("x", "PascalCase", "X"),
+    ("caf\u{e9}_au_lait", "camelCase", "caf\u{e9}AuLait"),
+    ("\u{4e2d}_\u{6587}", "kebab-case", "\u{4e2d}-\u{6587}"),
+    ("user_id", "", "user_id"),
+  ]
+  for c in cases {
+    let (name, case, want) = c
+    assert_eq(json_rename_case(name, case), want)
+  }
+}
+
+///|
+test "derive: container #json(...) fails closed with E_DERIVE_ATTR" {
+  let s = "struct S {\n  user_id : Int\n}\n"
+  let e = "enum E {\n  A\n  B(Int)\n}\n"
+  let d = "#derive(Json)\n"
+  dt_expect("unknown key", d + "#json(rename_al = \"camelCase\")\n" + s, "E_DERIVE_ATTR", "did you mean `rename_all`?")
+  dt_expect("member key", d + "#json(rename = \"x\")\n" + s, "E_DERIVE_ATTR", "is a field / variant key")
+  dt_expect("unknown case", d + "#json(rename_all = \"camelcase\")\n" + s, "E_DERIVE_ATTR", "did you mean `\\\"camelCase\\\"`?")
+  dt_expect("unknown case far", d + "#json(rename_all = \"Title Case\")\n" + s, "E_DERIVE_ATTR", "unknown `rename_all` case")
+  dt_expect("duplicate key", d + "#json(rename_all = \"camelCase\", rename_all = \"snake_case\")\n" + s, "E_DERIVE_ATTR", "duplicate `#json` key `rename_all`")
+  dt_expect("missing value", d + "#json(rename_all)\n" + s, "E_DERIVE_ATTR", "needs a value")
+  dt_expect("non-literal", d + "#json(rename_all = camelCase)\n" + s, "E_DERIVE_ATTR", "plain string literal")
+  dt_expect("interpolated", d + "#json(tag = \"a\\{1}\")\n" + e, "E_DERIVE_ATTR", "plain string literal")
+  dt_expect("empty tag", d + "#json(tag = \"\")\n" + e, "E_DERIVE_ATTR", "must not be empty")
+  dt_expect("non-utf8", d + "#json(tag = \"\\xff\")\n" + e, "E_DERIVE_ATTR", "valid UTF-8")
+  dt_expect("empty", d + "#json()\n" + s, "E_DERIVE_ATTR", "empty `#json()`")
+  dt_expect("bare", d + "#json\n" + s, "E_DERIVE_ATTR", "requires arguments")
+  dt_expect("two", d + "#json(rename_all = \"camelCase\")\n#json(rename_all = \"snake_case\")\n" + s, "E_DERIVE_ATTR", "duplicate `#json(...)` on the same declaration")
+  dt_expect("struct tag", d + "#json(tag = \"t\")\n" + s, "E_DERIVE_ATTR", "only applies to an enum")
+  dt_expect("struct content", d + "#json(content = \"c\", tag = \"t\")\n" + s, "E_DERIVE_ATTR", "only applies to an enum")
+  dt_expect("content alone", d + "#json(content = \"c\")\n" + e, "E_DERIVE_ATTR", "needs `tag = ")
+  dt_expect("tag == content", d + "#json(tag = \"x\", content = \"x\")\n" + e, "E_DERIVE_ATTR", "name the same key `x`")
+  dt_expect("no derive", "#json(rename_all = \"camelCase\")\n" + s, "E_DERIVE_ATTR", "without `#derive(Json)`")
+  dt_expect("show only", "#derive(Show)\n#json(rename_all = \"camelCase\")\n" + s, "E_DERIVE_ATTR", "without `#derive(Json)`")
+  dt_expect("on fn", "#json(rename_all = \"camelCase\")\nfn f() -> Int {\n  1\n}\n", "E_DERIVE_ATTR", "only applies to a `#derive(Json)`")
+  dt_expect("on let", "#json(rename_all = \"camelCase\")\nlet x : Int = 1\n", "E_DERIVE_ATTR", "only applies to a `#derive(Json)`")
+  dt_expect("on trait", "#json(tag = \"t\")\ntrait T {\n  m(self : Self) -> Int\n}\n", "E_DERIVE_ATTR", "only applies to a `#derive(Json)`")
+  dt_expect("on impl method", "struct P {\n  a : Int\n}\nimpl P {\n  #json(rename_all = \"camelCase\")\n  fn get(self : P) -> Int {\n    self.a\n  }\n}\n", "E_DERIVE_ATTR", "above a method")
+  dt_expect("inner", "\n#!json(rename_all = \"camelCase\")\n" + d + s, "E_PARSE", "inner attribute `#!json` is not supported")
+  // Collisions on the effective key.
+  dt_expect("collision", d + "#json(rename_all = \"camelCase\")\nstruct S {\n  foo_bar : Int\n  fooBar : Int\n}\n", "E_DERIVE_ATTR", "same JSON key `fooBar` (after `rename_all")
+  dt_expect("collision vs rename", d + "#json(rename_all = \"snake_case\")\nenum E {\n  #json(rename = \"ar_b\")\n  X\n  ArB\n}\n", "E_DERIVE_ATTR", "same JSON key `ar_b`")
+  // A `rename` wins over `rename_all`, so these do not collide.
+  let ok = dt_diags(d + "#json(rename_all = \"camelCase\")\nstruct S {\n  foo_bar : Int\n  #json(rename = \"other\")\n  fooBar : Int\n}\n")
+  for x in ok {
+    assert_true(x.code != "E_DERIVE_ATTR", check_result_to_json(ok))
+  }
+  // Either order with `#derive(Json)`, and next to `#derive(Eq)`.
+  for src in [
+    "#json(tag = \"t\", content = \"c\", rename_all = \"kebab-case\")\n#derive(Json)\n" + e,
+    "#derive(Eq)\n#json(tag = \"t\")\n#derive(Json, Show)\nenum E {\n  A\n}\n",
+  ] {
+    let pr = parse_source("dt.pion", src)
+    assert_true(pr.diagnostics.length() == 0, check_result_to_json(pr.diagnostics))
+    match pr.file.decls[0] {
+      DEnum(ed) => assert_true(ed.json is Some(_), src)
+      _ => assert_true(false, src)
+    }
+  }
+}
+
+///|
+fn dt_json_provider_diags(src : String) -> Array[Diagnostic] {
+  let prov = "pub trait WriteJson {\n  write_json(self : Self, sb : StringBuilder) -> Unit\n}\npub trait FromJson {\n  fn read_json(r : Reader) -> Result[Self, DecodeError]\n}\npub struct Reader {\n  n : Int\n}\npub struct DecodeError {\n  n : Int\n}\n"
+  let p = check_source_files_with_imports("json", ["lib.pion"], [prov], [], true)
+  assert_true(p.diagnostics.length() == 0, check_result_to_json(p.diagnostics))
+  check_source_files_with_imports("dt", ["dt.pion"], ["import \"json\"\n" + src], [imported_pkg_new("json", p.tc)], true).diagnostics
+}
+
+///|
+test "derive: internally tagged enums take only object payloads" {
+  let has = fn(src : String, code : String, needle : String) {
+    let ds = dt_json_provider_diags(src)
+    let js = check_result_to_json(ds)
+    let mut found = false
+    for d in ds {
+      if d.code == code && str_contains(d.message, needle) {
+        found = true
+      }
+    }
+    assert_true(found, src + ": no " + code + " `" + needle + "` in " + js)
+  }
+  let h = "#derive(Json)\n#json(tag = \"t\")\nenum E {\n  A\n"
+  has(h + "  B(Int, Int)\n}\n", "E_DERIVE_ATTR", "has 2 payloads")
+  for t in ["Int", "Int64", "UInt", "UInt64", "Byte", "Char", "Bool", "Double", "String", "Option[Int]", "Array[Int]", "(Int, String)"] {
+    has(h + "  B(" + t + ")\n}\n", "E_DERIVE_UNSUPPORTED", "cannot put the tag `t` into variant `B`")
+  }
+  // Adjacent tagging takes all of them.
+  let ok = dt_json_provider_diags("#derive(Json)\n#json(tag = \"t\", content = \"c\")\nenum E {\n  A\n  B(Int, Int)\n  C(String)\n  D(Option[Int])\n}\n")
+  for d in ok {
+    assert_true(d.code != "E_DERIVE_UNSUPPORTED" && d.code != "E_DERIVE_ATTR", check_result_to_json(ok))
+  }
+}
+
+///|
+test "derive: stubs and .pionsig carry the container #json(...)" {
+  let src = "#derive(Json)\n#json(content = \"c\", rename_all = \"camelCase\", tag = \"t\")\npub enum E[T] {\n  #json(rename = \"on\")\n  On\n  Off(T)\n}\n#json(rename_all = \"kebab-case\")\n#derive(Json, Show)\npub struct S {\n  a_b : Int\n}\n"
+  let pr = parse_source("dt.pion", src)
+  assert_true(pr.diagnostics.length() == 0, check_result_to_json(pr.diagnostics))
+  let stub = emit_file_stub(pr.file)
+  assert_true(str_contains(stub, "#derive(Json)\n#json(rename_all = \"camelCase\", tag = \"t\", content = \"c\")\npub enum E[T] {\n  #json(rename = \"on\")\n  On\n"), stub)
+  assert_true(str_contains(stub, "#derive(Json, Show)\n#json(rename_all = \"kebab-case\")\npub struct S {\n"), stub)
+  let again = parse_source("dt.pion", stub)
+  assert_true(again.diagnostics.length() == 0, check_result_to_json(again.diagnostics))
+  assert_eq(emit_file_stub(again.file), stub)
+  match pr.file.decls[0] {
+    DEnum(ed) => {
+      let sig = format_enum_sig(ed)
+      assert_true(str_contains(sig, "} #derive(Json) #json(rename_all = \"camelCase\", tag = \"t\", content = \"c\") On=#json(rename = \"on\")"), sig)
+      // A different container attribute is a different `.pionsig` line.
+      let pr2 = parse_source("dt.pion", "#derive(Json)\n#json(tag = \"t\")\npub enum E[T] {\n  #json(rename = \"on\")\n  On\n  Off(T)\n}\n")
+      match pr2.file.decls[0] {
+        DEnum(ed2) => assert_true(format_enum_sig(ed2) != sig, sig)
+        _ => assert_true(false, "enum")
+      }
+    }
+    _ => assert_true(false, "enum")
+  }
+  match pr.file.decls[1] {
+    DStruct(sd) => {
+      let sig = format_struct_sig(sd)
+      assert_true(str_contains(sig, "} #derive(Json, Show) #json(rename_all = \"kebab-case\")"), sig)
+    }
+    _ => assert_true(false, "struct")
+  }
+}
+
+///|
+test "derive: pionc fmt keeps a container #json(...) as written, idempotently" {
+  let src = "#derive(Json)\n#json(rename_all = \"camelCase\", tag = \"t\", content = \"c\")\npub enum E {\n  #json(rename = \"on\")\n  On\n  Off(Int)\n}\n\n#json(rename_all = \"SCREAMING-KEBAB-CASE\")\n#derive(Json, Show)\nstruct S {\n  a_b : Int\n}\n"
+  assert_eq(format_source(src), src)
+  let messy = "#derive(Json)\n   #json( rename_all = \"camelCase\" ,tag=\"t\")\nenum E {\n    A\n}\n"
+  let once = format_source(messy)
+  assert_eq(format_source(once), once)
+  let pr = parse_source("dt.pion", once)
+  assert_true(pr.diagnostics.length() == 0, once + check_result_to_json(pr.diagnostics))
+  match pr.file.decls[0] {
+    DEnum(ed) =>
+    match ed.json {
+      Some(a) => assert_true(a.rename_all == "camelCase" && a.tag == "t" && a.content == "", once)
+      None => assert_true(false, once)
+    }
+    _ => assert_true(false, once)
+  }
+}
+
+///|
+test "derive: one diagnostic per malformed container #json value" {
+  let e = "enum E {\n  A\n}\n"
+  for src in [
+    "#derive(Json)\n#json(tag)\n" + e,
+    "#derive(Json)\n#json(tag, rename_all = \"camelCase\")\n" + e,
+    "#derive(Json)\n#json(tag = \"a\\{f(1, 2)}\", rename_all = \"camelCase\")\n" + e,
+    "#derive(Json)\n#json(tag = f(1, 2), rename_all = \"camelCase\")\n" + e,
+  ] {
+    let ds = dt_diags(src)
+    let mut n = 0
+    for d in ds {
+      if d.code == "E_DERIVE_ATTR" || d.code == "E_PARSE" {
+        n = n + 1
+      }
+    }
+    assert_true(n == 1, src + check_result_to_json(ds))
+  }
+  // An internally tagged payload `#derive(Json)` cannot encode at all is
+  // reported once (by the general check).
+  for t in ["Float", "FixedArray[Int]", "ImmArray[Int]"] {
+    let ds = dt_json_provider_diags("#derive(Json)\n#json(tag = \"t\")\nenum E {\n  A(" + t + ")\n}\n")
+    let mut n = 0
+    for d in ds {
+      if d.code == "E_DERIVE_UNSUPPORTED" {
+        n = n + 1
+      }
+    }
+    assert_true(n == 1, t + check_result_to_json(ds))
+  }
+}

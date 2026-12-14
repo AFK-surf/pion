@@ -77,6 +77,107 @@ struct Conf {
     verbose: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct User {
+    user_id: i32,
+    #[serde(rename = "NAME")]
+    display_name: String,
+    http_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Kb {
+    a_b: i32,
+    #[serde(rename = "x")]
+    c_d: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+struct CLower {
+    user_id: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+struct CUpper {
+    user_id: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct CPascal {
+    user_id: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+struct CSnake {
+    user_id: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct CScreaming {
+    user_id: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+struct CScreamingKebab {
+    user_id: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Msg {
+    id: i32,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Ev {
+    MessageCreated(Msg),
+    Ping,
+    Meta(BTreeMap<String, i32>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", content = "c", rename_all = "SCREAMING_SNAKE_CASE")]
+enum Adj {
+    Unit,
+    One(i32),
+    Pair(String, bool),
+    Obj(Msg),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Holder<T> {
+    v: T,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum G<T> {
+    Wrap(Holder<T>),
+    Empty,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "k", content = "v")]
+enum GA<T> {
+    A(T),
+    B(T, i32),
+    N,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InAdj {
+    ev: Adj,
+}
+
 impl Clone for Item {
     fn clone(&self) -> Self {
         Item { id: self.id, name: self.name.clone(), tags: self.tags.clone(), qty: self.qty, note: self.note.clone(), score: self.score }
@@ -145,6 +246,33 @@ fn main() {
         emit(id, j(&F { v }));
     }
     emit("arr_top", j(&vec![item(4, "w", None)]));
+    emit("ca_user", j(&User { user_id: 1, display_name: "x".into(), http_url: None }));
+    emit("ca_user_url", j(&User { user_id: 2, display_name: "y".into(), http_url: Some("u".into()) }));
+    emit("ca_kebab", j(&Kb { a_b: 1, c_d: 2 }));
+    emit("ca_lower", j(&CLower { user_id: 1 }));
+    emit("ca_upper", j(&CUpper { user_id: 1 }));
+    emit("ca_pascal", j(&CPascal { user_id: 1 }));
+    emit("ca_snake", j(&CSnake { user_id: 1 }));
+    emit("ca_screaming", j(&CScreaming { user_id: 1 }));
+    emit("ca_screaming_kebab", j(&CScreamingKebab { user_id: 1 }));
+    emit("ca_ev_msg", j(&Ev::MessageCreated(Msg { id: 1, text: "hi".into() })));
+    emit("ca_ev_ping", j(&Ev::Ping));
+    let mut em = BTreeMap::new();
+    em.insert("b".to_string(), 2);
+    em.insert("a".to_string(), 1);
+    emit("ca_ev_meta", j(&Ev::Meta(em)));
+    emit("ca_ev_meta_empty", j(&Ev::Meta(BTreeMap::new())));
+    emit("ca_adj_unit", j(&Adj::Unit));
+    emit("ca_adj_one", j(&Adj::One(5)));
+    emit("ca_adj_pair", j(&Adj::Pair("s".into(), true)));
+    emit("ca_adj_obj", j(&Adj::Obj(Msg { id: 2, text: "o".into() })));
+    emit("ca_adj_in", j(&InAdj { ev: Adj::One(7) }));
+    emit("ca_g_wrap", j(&G::Wrap(Holder { v: 3 })));
+    emit("ca_g_empty", j(&G::<i32>::Empty));
+    emit("ca_ga_a", j(&GA::<String>::A("x".into())));
+    emit("ca_ga_b", j(&GA::<String>::B("y".into(), 2)));
+    emit("ca_ga_n", j(&GA::<String>::N));
+    emit("ca_ev_arr", j(&vec![Ev::Ping, Ev::MessageCreated(Msg { id: 3, text: "t".into() })]));
 }
 
 fn res<T: Serialize>(id: &str, r: Result<T, serde_json::Error>) {
@@ -168,6 +296,18 @@ fn dec() {
         ("str_bad_utf8", "str", b"\"a\xffb\""),
         ("map_dup", "map", br#"{"a":1,"a":2}"#),
         ("trailing", "int", b"1 2"),
+        ("ca_ev_msg", "ev", br#"{"id":1,"type":"message_created","text":"hi"}"#),
+        ("ca_ev_meta_dup", "ev", br#"{"a":2,"type":"meta","a":1}"#),
+        ("ca_ev_dup_tag", "ev", br#"{"type":"ping","type":"ping"}"#),
+        ("ca_ev_no_tag", "ev", br#"{"id":1,"text":"hi"}"#),
+        ("ca_ev_string", "ev", br#""ping""#),
+        ("ca_adj_one_rev", "adj", br#"{"c":5,"t":"ONE"}"#),
+        ("ca_adj_unit_null", "adj", br#"{"c":null,"t":"UNIT"}"#),
+        ("ca_adj_unit_content", "adj", br#"{"t":"UNIT","c":1}"#),
+        ("ca_adj_unit_two_null", "adj", br#"{"t":"UNIT","c":null,"c":null}"#),
+        ("ca_adj_unit_null_one", "adj", br#"{"t":"UNIT","c":null,"c":1}"#),
+        ("ca_adj_no_content", "adj", br#"{"t":"ONE"}"#),
+        ("ca_adj_dup_content", "adj", br#"{"t":"ONE","c":1,"c":2}"#),
     ];
     let at = format!("{}{}", "[".repeat(128), "]".repeat(128));
     let over = format!("{}{}", "[".repeat(129), "]".repeat(129));
@@ -180,6 +320,8 @@ fn dec() {
             "int" => res(id, serde_json::from_slice::<i32>(text)),
             "f64" => res(id, serde_json::from_slice::<f64>(text)),
             "str" => res(id, serde_json::from_slice::<String>(text)),
+            "ev" => res(id, serde_json::from_slice::<Ev>(text)),
+            "adj" => res(id, serde_json::from_slice::<Adj>(text)),
             "map" => res(id, serde_json::from_slice::<std::collections::HashMap<String, i32>>(text)),
             _ => res(id, serde_json::from_slice::<serde_json::Value>(text).map(|_| "parsed")),
         }

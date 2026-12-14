@@ -626,6 +626,87 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
   }
 }
 
+/// The string value of key `tag_key` in the object that comes next, which is
+/// then left unread (the reader is back at its `{`): the tag of an internally
+/// or adjacently tagged enum (`#json(tag = ...)`), wherever it is in the
+/// object. The whole object is validated on the way. Errors: not an object
+/// (`Type`), malformed JSON, the key twice (`Duplicate`), a non-string value
+/// (`Type`, at `.tag_key`) or no such key (`Missing`); after an error the
+/// reader is not to be used any further, as after any other.
+pub fn Reader::peek_object_tag(self : Reader, tag_key : String) -> Result[String, DecodeError] {
+  rd_skip_ws(self)
+  let start = self.pos
+  let depth = self.depth
+  let open = self.kinds.length()
+  // The enclosing object's current key (`key` / `key_is` / `duplicate_key`
+  // of a caller in the middle of one) survives the scan.
+  let ks = self.kstart
+  let ke = self.kend
+  let kesc = self.kesc
+  let kbuf = self.kbuf
+  self.begin_object()?
+  let mut tag : Option[String] = None
+  let mut ts = 0
+  let mut te = 0
+  let mut err : Option[DecodeError] = None
+  while err is None {
+    match self.next_key() {
+      Ok(true) =>
+      if self.key_is(tag_key) {
+        if tag is Some(_) {
+          err = Some(self.duplicate_key())
+        } else {
+          match self.read_string() {
+            Ok(v) => {
+              tag = Some(v)
+              ts = self.sstart
+              te = self.send
+            }
+            Err(e) => err = Some(key_error(e, tag_key))
+          }
+        }
+      } else {
+        match self.skip_value() {
+          Ok(_) => ()
+          Err(e) => err = Some(e)
+        }
+      }
+      Ok(false) => break
+      Err(e) => err = Some(e)
+    }
+  }
+  match err {
+    Some(e) => {
+      // Back to the container stack the call started with.
+      while self.kinds.length() > open {
+        self.firsts.pop()
+        let _ = self.kinds.pop()
+      }
+      self.depth = depth
+      self.kstart = ks
+      self.kend = ke
+      self.kesc = kesc
+      self.kbuf = kbuf
+      return Err(e)
+    }
+    None => ()
+  }
+  self.kstart = ks
+  self.kend = ke
+  self.kesc = kesc
+  self.kbuf = kbuf
+  match tag {
+    Some(t) => {
+      self.pos = start
+      // `unknown_variant_named` reports at the tag's value.
+      self.sstart = ts
+      self.send = te
+      Ok(t)
+    }
+    None => Err(self.missing_key(tag_key))
+  }
+}
+
 /// `Duplicate` error for the current key.
 pub fn Reader::duplicate_key(self : Reader) -> DecodeError {
   rd_err(self, Duplicate, "duplicate key `" + self.key() + "`")
@@ -927,6 +1008,74 @@ pub fn write_map[V : WriteJson](sb : StringBuilder, m : Map[String, V]) -> Unit 
     i = i + 1
   }
   sb.write_char('}')
+}
+
+/// Writes `body`, the JSON object a payload encoded to, with `head` (the
+/// already escaped `{"<tag>":"<variant>"`) in front of its first key: the
+/// output of an internally tagged enum variant (`#json(tag = ...)`).
+/// Whitespace around `body` and an empty `{ }` are accepted; a `body` that is
+/// not an object panics (`#derive(Json)` rejects the payload types it can
+/// tell; this catches a hand-written `WriteJson` that writes something else).
+pub fn write_tagged_object(sb : StringBuilder, head : String, body : String) -> Unit {
+  let n = body.length()
+  let mut a = 0
+  while a < n && json_is_ws(body.code_unit_at(a)) {
+    a = a + 1
+  }
+  let mut b = n
+  while b > a && json_is_ws(body.code_unit_at(b - 1)) {
+    b = b - 1
+  }
+  let mut k = a + 1
+  while k < b - 1 && json_is_ws(body.code_unit_at(k)) {
+    k = k + 1
+  }
+  if b - a < 2 || body.code_unit_at(a) != 123 || body.code_unit_at(b - 1) != 125 || (k < b - 1 && body.code_unit_at(k) != 34) ||
+  !json_one_object(body, a, b) {
+    panic("json::write_tagged_object: internally tagged variant payload must serialize to a JSON object")
+  }
+  sb.write_string(head)
+  if k < b - 1 {
+    sb.write_char(',')
+    sb.write_substring(body, k, b)
+  } else {
+    sb.write_char('}')
+  }
+}
+
+/// Whether `{` at `a` closes exactly at `b - 1` (brackets counted outside
+/// strings, escapes skipped): one object, not `{..}{..}` nor unbalanced.
+fn json_one_object(body : String, a : Int, b : Int) -> Bool {
+  let mut depth = 0
+  let mut i = a
+  while i < b {
+    let c = body.code_unit_at(i)
+    if c == 34 {
+      i = i + 1
+      while i < b && body.code_unit_at(i) != 34 {
+        if body.code_unit_at(i) == 92 {
+          i = i + 1
+        }
+        i = i + 1
+      }
+      if i >= b {
+        return false
+      }
+    } else if c == 123 || c == 91 {
+      depth = depth + 1
+    } else if c == 125 || c == 93 {
+      depth = depth - 1
+      if depth == 0 && i < b - 1 {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  depth == 0
+}
+
+fn json_is_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13
 }
 
 /// Reads an object into a `Map[String, V]`; a repeated key is a `Duplicate` error.

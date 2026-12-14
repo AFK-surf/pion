@@ -227,8 +227,10 @@ test "any sequence of Reader calls on any text returns, never panics" {
     let r = reader_with_depth(base.slice(0, cut), 1 + rng_next(rng) % 4)
     let mut k = 0
     while k < 24 {
-      let op = rng_next(rng) % 22
-      if op == 0 {
+      let op = rng_next(rng) % 23
+      if op == 22 {
+        let _ = r.peek_object_tag("a")
+      } else if op == 0 {
         let _ = r.begin_object()
       } else if op == 1 {
         let _ = r.next_key()
@@ -567,5 +569,98 @@ test "num_scan exponent Int64 saturation does not cancel with long fractions" {
   match reader(syn).read_double() {
     Ok(d) => debug_assert(false, "expected Range error, got " + d.to_string())
     Err(e) => debug_assert(e.kind == Range, "expected Range, got " + e.to_string())
+  }
+}
+
+fn st_tag(text : String, key : String) -> String {
+  let r = reader(text)
+  match r.peek_object_tag(key) {
+    Ok(t) => {
+      // The reader is back at `{`: the whole object still reads.
+      let v : Result[JsonValue, DecodeError] = finish(r, JsonValue::read_json(r))
+      match v {
+        Ok(j) => "ok " + t + " " + to_string(j)
+        Err(e) => "reread " + e.to_string()
+      }
+    }
+    Err(e) => "err " + e.to_string()
+  }
+}
+
+test "peek_object_tag finds the tag anywhere and rewinds" {
+  debug_assert(st_tag("{\"t\":\"A\",\"x\":1}", "t") == "ok A {\"t\":\"A\",\"x\":1}", st_tag("{\"t\":\"A\",\"x\":1}", "t"))
+  let late = st_tag(" { \"x\" : [1,{\"t\":2}] , \"t\" : \"B\\u0021\" } ", "t")
+  debug_assert(late == "ok B! {\"x\":[1,{\"t\":2}],\"t\":\"B!\"}", late)
+  let cases = [
+    ("{\"x\":1}", "err $: missing key `t` (byte 7)"),
+    ("{\"t\":\"A\",\"t\":\"B\"}", "err $: duplicate key `t` (byte 13)"),
+    ("{\"t\":1}", "err $.t: expected string, found number (byte 5)"),
+    ("[1]", "err $: expected object, found array (byte 0)"),
+    ("{\"t\":\"A\",\"x\":[1,}", "err $: unexpected character '}' (byte 16)"),
+    ("{\"t\":\"A\"", "err $: expected ',' or '}' in object (byte 8)"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    let got = st_tag(text, "t")
+    debug_assert(got == want, text + " -> " + got)
+  }
+  // Inside an array and an outer object: the container stack is untouched.
+  let r = reader("[{\"a\":1,\"k\":\"v\"},{\"k\":\"w\"}]")
+  debug_assert(r.begin_array().is_ok(), "begin_array")
+  let mut got = ""
+  while r.next_element().unwrap_or(false) {
+    match r.peek_object_tag("k") {
+      Ok(t) => got = got + t
+      Err(e) => got = got + e.to_string()
+    }
+    debug_assert(r.skip_value().is_ok(), "skip")
+  }
+  debug_assert(got == "vw", got)
+  // An error leaves the outer containers as they were (depth limit included).
+  let r2 = reader_with_depth("[{\"x\":[[1]],\"k\":\"v\"},2]", 3)
+  debug_assert(r2.begin_array().is_ok(), "begin_array")
+  debug_assert(r2.next_element().unwrap_or(false), "elem")
+  match r2.peek_object_tag("k") {
+    Ok(_) => debug_assert(false, "depth")
+    Err(e) => debug_assert(e.kind is Depth, e.to_string())
+  }
+}
+
+test "write_tagged_object splices the tag into an object" {
+  let w = fn(body : String) -> String {
+    let sb = StringBuilder()
+    write_tagged_object(sb, "{\"t\":\"A\"", body)
+    sb.to_string()
+  }
+  debug_assert(w("{\"x\":1}") == "{\"t\":\"A\",\"x\":1}", w("{\"x\":1}"))
+  debug_assert(w("{}") == "{\"t\":\"A\"}", w("{}"))
+  debug_assert(w(" { \n } ") == "{\"t\":\"A\"}", w(" { \n } "))
+  debug_assert(w("\n{ \"x\" : 1 }\t") == "{\"t\":\"A\",\"x\" : 1 }", w("\n{ \"x\" : 1 }\t"))
+}
+
+test "peek_object_tag keeps the enclosing object's current key" {
+  for outer in ["{\"ev\":{\"x\":1,\"t\":\"A\"}}", "{\"e\\u0076\":{\"x\\u0031\":1,\"t\":\"A\"}}"] {
+    let r = reader(outer)
+    debug_assert(r.begin_object().is_ok(), "begin")
+    debug_assert(r.next_key().unwrap_or(false), "key")
+    debug_assert(r.key() == "ev" && r.key_is("ev"), outer)
+    debug_assert(r.peek_object_tag("t").unwrap_or("") == "A", outer)
+    debug_assert(r.key() == "ev" && r.key_is("ev"), outer + " -> " + r.key())
+    debug_assert(r.duplicate_key().reason == "duplicate key `ev`", outer)
+    // and after an error
+    let r2 = reader(outer)
+    let _ = r2.begin_object()
+    let _ = r2.next_key()
+    debug_assert(r2.peek_object_tag("zz").is_err(), outer)
+    debug_assert(r2.key() == "ev", outer + " (err) -> " + r2.key())
+  }
+}
+
+test "write_tagged_object takes one object only" {
+  for ok in ["{}", " { } ", "{\"a\":{\"b\":[1,{}]},\"s\":\"}{\\\"\"}", "{\"x\":\"]\"}"] {
+    debug_assert(json_one_object(ok.trim(), 0, ok.trim().length()), ok)
+  }
+  for bad in ["{\"a\":1}{\"b\":2}", "{}{}", "{\"a\":\"}", "{\"a\":{}", "{\"a\":1}}"] {
+    debug_assert(!json_one_object(bad, 0, bad.length()), bad)
   }
 }

@@ -41,6 +41,9 @@ struct DvCtx {
   mut n_local : Int
   /// Nested decode helpers already generated for the type (type text -> name).
   helpers : Map[String, String]
+  /// The `StringBuilder` local `dv_enc` / `dv_wstr` write into (`sb`, or a
+  /// scratch one for an internally tagged payload).
+  mut sbv : String
 }
 
 ///|
@@ -170,7 +173,7 @@ fn dv_pvar(c : DvCtx, qual : String, name : String, subs : Array[Pattern], has_p
 
 ///|
 fn dv_wstr(c : DvCtx, s : String) -> Stmt {
-  dv_x(c, dv_m(c, dv_id(c, "sb"), "write_string", [dv_str(c, s)]))
+  dv_x(c, dv_m(c, dv_id(c, c.sbv), "write_string", [dv_str(c, s)]))
 }
 
 ///|
@@ -462,7 +465,8 @@ fn dv_json_key(k : String) -> String {
 /// Statements writing `v` (of type `t`) as JSON into `sb`.
 fn dv_enc(c : DvCtx, t : TypeExpr, v : Expr, out : Array[Stmt]) -> Unit {
   let (k, args) = dv_container(t)
-  let sb = fn() { dv_id(c, "sb") }
+  let sbn = c.sbv
+  let sb = fn() { dv_id(c, sbn) }
   if k == "" {
     out.push(dv_x(c, dv_m(c, v, "write_json", [sb()])))
     return
@@ -717,15 +721,26 @@ fn dv_default_fn(c : DvCtx, field : String, t : TypeExpr, e : Expr) -> Expr {
 }
 
 ///|
-fn dv_field_key(f : FieldDecl) -> String {
-  match f.json {
-    Some(a) =>
-    match a.rename {
-      Some(r) => r
-      None => f.name
-    }
-    None => f.name
+/// The JSON key of a member: its `#json(rename = ...)`, else its name under
+/// the type's `#json(rename_all = ...)`, else its name.
+fn dv_member_key(ca : Option[JsonContainerAttr], name : String, ja : Option[JsonAttr]) -> String {
+  let r = match ja {
+    Some(a) => a.rename
+    None => None
   }
+  match r {
+    Some(k) => k
+    None =>
+    match ca {
+      Some(a) => json_rename_case(name, a.rename_all)
+      None => name
+    }
+  }
+}
+
+///|
+fn dv_field_key(ca : Option[JsonContainerAttr], f : FieldDecl) -> String {
+  dv_member_key(ca, f.name, f.json)
 }
 
 ///|
@@ -744,7 +759,7 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
   let mut first = true
   for f in sd.fields {
     let skip = dv_field_skip(f)
-    let key = dv_field_key(f)
+    let key = dv_field_key(sd.json, f)
     if skip {
       continue
     }
@@ -791,7 +806,7 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
     let f = sd.fields[fi]
     if !dv_field_skip(f) {
       c.origin = f.span
-      let key = dv_field_key(f)
+      let key = dv_field_key(sd.json, f)
       let s = slots[fi]
       let br : Array[Stmt] = []
       let dup = [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "duplicate_key", [])]))]
@@ -825,7 +840,7 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
     c.origin = f.span
     let s = slots[fi]
     let skip = dv_field_skip(f)
-    let key = dv_field_key(f)
+    let key = dv_field_key(sd.json, f)
     let dflt = match f.json {
       Some(a) => a.default_expr
       None => None
@@ -874,33 +889,100 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
 }
 
 ///|
-fn dv_variant_key(v : VariantDecl) -> String {
-  match v.json {
-    Some(a) =>
-    match a.rename {
-      Some(r) => r
-      None => v.name
-    }
-    None => v.name
+fn dv_variant_key(ca : Option[JsonContainerAttr], v : VariantDecl) -> String {
+  dv_member_key(ca, v.name, v.json)
+}
+
+///|
+/// `(tag, content)` keys of the enum's `#json(...)` (`""` when not given).
+fn dv_enum_tagging(ed : EnumDecl) -> (String, String) {
+  match ed.json {
+    Some(a) => (a.tag, a.content)
+    None => ("", "")
   }
+}
+
+///|
+/// `fn Name::d__read_variant_<vi>(r) -> Result[Self, DecodeError]` reading
+/// the JSON array `[a, b, ...]` of a variant with several payloads.
+fn dv_variant_array_helper(c : DvCtx, v : VariantDecl, vi : Int) -> String {
+  let j = c.json
+  let r = fn() { dv_id(c, "r") }
+  let hname = "d__read_variant_" + vi.to_string()
+  let hb : Array[Stmt] = []
+  hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_array", []))))
+  let n = v.fields.length()
+  let xs : Array[Expr] = []
+  let mut i = 0
+  while i < n {
+    let ii = i
+    hb.push(
+      dv_x(
+        c,
+        dv_if(
+          c,
+          dv_not(c, dv_try(c, dv_m(c, r(), "next_element", []))),
+          [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "short_array", [dv_int(c, ii), dv_int(c, n)])]))],
+          None,
+        ),
+      ),
+    )
+    let x = dv_local(c, "x")
+    dv_read_into(c, dv_rty(c, v.fields[i]), x, Some(fn(e) { dv_path(c, j, "index_error", [e, dv_int(c, ii)]) }), hb)
+    xs.push(dv_id(c, x))
+    i = i + 1
+  }
+  hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "end_array", [dv_int(c, n)]))))
+  hb.push(dv_x(c, dv_call(c, "Ok", [ECall(EPath(c.ty_name, v.name, dv_s(c)), xs, dv_s(c))])))
+  c.out.push(
+    DFn(
+      dv_fn(
+        c,
+        false,
+        c.ty_name,
+        hname,
+        if c.tparams.length() > 0 { j + "::FromJson" } else { "" },
+        [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
+        dv_result_ty(c, dv_self_ty(c)),
+        hb,
+      ),
+    ),
+  )
+  hname
+}
+
+///|
+/// `while r.next_key()? { <body> }` where `body` handles the key `ckey` (when
+/// not `""`) and skips every other one.
+fn dv_scan_object(c : DvCtx, ckey : String, on_key : Array[Stmt], out : Array[Stmt]) -> Unit {
+  let r = fn() { dv_id(c, "r") }
+  let skip = [dv_x(c, dv_try(c, dv_m(c, r(), "skip_value", [])))]
+  let body = if ckey.length() == 0 {
+    skip
+  } else {
+    [dv_x(c, dv_if(c, dv_m(c, r(), "key_is", [dv_str(c, ckey)]), on_key, Some(dv_block(c, skip))))]
+  }
+  out.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_object", []))))
+  out.push(SWhile(dv_try(c, dv_m(c, r(), "next_key", [])), body, dv_s(c)))
 }
 
 ///|
 fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
   let j = c.json
+  let (tag, content) = dv_enum_tagging(ed)
   let names = StringBuilder()
   for v in ed.variants {
     if names.length() > 0 {
       names.write_string(", ")
     }
-    names.write_string(dv_variant_key(v))
+    names.write_string(dv_variant_key(ed.json, v))
   }
   let names_s = names.to_string()
   // encode
   let arms : Array[MatchArm] = []
   for v in ed.variants {
     c.origin = v.span
-    let key = dv_variant_key(v)
+    let key = dv_variant_key(ed.json, v)
     let body : Array[Stmt] = []
     let subs : Array[Pattern] = []
     let vars : Array[String] = []
@@ -909,7 +991,34 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
       vars.push(a)
       subs.push(PIdent(a, dv_s(c)))
     }
-    if v.fields.length() == 0 {
+    if tag.length() > 0 {
+      // `{"<tag>":"<key>"` written as one literal.
+      let head = "{" + dv_json_key(tag) + ":" + dv_json_key(key)
+      if v.fields.length() == 0 {
+        body.push(dv_wstr(c, head + "}"))
+      } else if content.length() > 0 {
+        body.push(dv_wstr(c, head + "," + dv_json_key(content) + ":" + (if v.fields.length() > 1 { "[" } else { "" })))
+        let mut i = 0
+        while i < v.fields.length() {
+          if i > 0 {
+            body.push(dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar(",", dv_s(c))])))
+          }
+          dv_enc(c, dv_rty(c, v.fields[i]), dv_id(c, vars[i]), body)
+          i = i + 1
+        }
+        body.push(dv_wstr(c, if v.fields.length() > 1 { "]}" } else { "}" }))
+      } else {
+        // Internally tagged: the payload's object gets the tag spliced in.
+        let lsb = dv_local(c, "sb")
+        body.push(dv_let(c, lsb, false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])))
+        c.sbv = lsb
+        dv_enc(c, dv_rty(c, v.fields[0]), dv_id(c, vars[0]), body)
+        c.sbv = "sb"
+        body.push(
+          dv_x(c, dv_path(c, j, "write_tagged_object", [dv_id(c, "sb"), dv_str(c, head), dv_m(c, dv_id(c, lsb), "to_string", [])])),
+        )
+      }
+    } else if v.fields.length() == 0 {
       body.push(dv_wstr(c, dv_json_key(key)))
     } else if v.fields.length() == 1 {
       body.push(dv_wstr(c, "{" + dv_json_key(key) + ":"))
@@ -940,6 +1049,122 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
     [dv_x(c, EMatch(dv_id(c, "self"), arms, dv_s(c)))],
   )
   // decode
+  let dec = if tag.length() > 0 { dv_json_enum_dec_tagged(c, ed, tag, content, names_s) } else { dv_json_enum_dec_external(c, ed, names_s) }
+  c.origin = ed.derive_span
+  dv_emit_method(
+    c,
+    ed.is_pub,
+    j + "::FromJson",
+    "read_json",
+    [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
+    dv_result_ty(c, dv_self_ty(c)),
+    dec,
+  )
+}
+
+///|
+/// Decoder body of an internally (`#json(tag = ...)`) or adjacently (`tag` +
+/// `content`) tagged enum: `Reader::peek_object_tag` finds the tag wherever
+/// it is in the object and rewinds, then the variant's branch reads it.
+fn dv_json_enum_dec_tagged(c : DvCtx, ed : EnumDecl, tag : String, content : String, names_s : String) -> Array[Stmt] {
+  let j = c.json
+  let r = fn() { dv_id(c, "r") }
+  let dec : Array[Stmt] = []
+  let tv = dv_local(c, "tag")
+  dec.push(dv_let(c, tv, false, TyMissing(dv_s(c)), dv_try(c, dv_m(c, r(), "peek_object_tag", [dv_str(c, tag)]))))
+  let mut vi = 0
+  while vi < ed.variants.length() {
+    let v = ed.variants[vi]
+    c.origin = v.span
+    let key = dv_variant_key(ed.json, v)
+    let br : Array[Stmt] = []
+    if v.fields.length() == 0 {
+      // The whole object is consumed; an adjacent `content` may only be
+      // `null`, once.
+      let on_c : Array[Stmt] = []
+      if content.length() > 0 {
+        let ck = content
+        let seen = dv_local(c, "seen")
+        br.push(dv_let(c, seen, true, TyMissing(dv_s(c)), EBool(false, dv_s(c))))
+        on_c.push(dv_x(c, dv_if(c, dv_id(c, seen), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "duplicate_key", [])]))], None)))
+        on_c.push(dv_set(c, seen, EBool(true, dv_s(c))))
+        on_c.push(dv_x(c, dv_unwrap(c, dv_m(c, r(), "expect_null", []), Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, ck)]) }))))
+      }
+      dv_scan_object(c, content, on_c, br)
+      br.push(dv_ret(c, dv_call(c, "Ok", [EPath(c.ty_name, v.name, dv_s(c))])))
+    } else if content.length() > 0 {
+      let slot = dv_local(c, "slot")
+      br.push(dv_let(c, slot, true, dv_ty(c, "Option", [dv_self_ty(c)]), dv_id(c, "None")))
+      let on_c : Array[Stmt] = []
+      on_c.push(
+        dv_x(c, dv_if(c, EIs(dv_id(c, slot), dv_pvar(c, "", "Some", [PWild(dv_s(c))], true), dv_s(c)), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "duplicate_key", [])]))], None)),
+      )
+      let ck = content
+      let wrap : Option[(Expr) -> Expr] = Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, ck)]) })
+      if v.fields.length() == 1 {
+        let x = dv_local(c, "x")
+        dv_read_into(c, dv_rty(c, v.fields[0]), x, wrap, on_c)
+        on_c.push(dv_set(c, slot, dv_call(c, "Some", [ECall(EPath(c.ty_name, v.name, dv_s(c)), [dv_id(c, x)], dv_s(c))])))
+      } else {
+        let hname = dv_variant_array_helper(c, v, vi)
+        let hv = dv_local(c, "v")
+        on_c.push(dv_let(c, hv, false, dv_result_ty(c, dv_self_ty(c)), dv_path(c, c.ty_name, hname, [r()])))
+        on_c.push(dv_set(c, slot, dv_call(c, "Some", [dv_unwrap(c, dv_id(c, hv), wrap)])))
+      }
+      dv_scan_object(c, content, on_c, br)
+      let x = dv_local(c, "x")
+      br.push(
+        dv_ret(
+          c,
+          EMatch(
+            dv_id(c, slot),
+            [
+              dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_call(c, "Ok", [dv_id(c, x)])),
+              dv_arm(c, dv_pvar(c, "", "None", [], false), dv_call(c, "Err", [dv_m(c, r(), "missing_key", [dv_str(c, content)])])),
+            ],
+            dv_s(c),
+          ),
+        ),
+      )
+    } else {
+      // Internally tagged: the payload reads the same object (the tag is one
+      // more key, which a derived struct skips; a `Map` payload leaves it out).
+      let t = dv_rty(c, v.fields[0])
+      let (k, margs) = dv_container(t)
+      let x = dv_local(c, "x")
+      if k == "Map" {
+        let key_v = dv_local(c, "k")
+        br.push(dv_let(c, x, false, t, dv_call(c, "Map", [EArrayLit([], dv_s(c))])))
+        let on_k : Array[Stmt] = []
+        on_k.push(dv_let(c, key_v, false, TyMissing(dv_s(c)), dv_m(c, r(), "key", [])))
+        on_k.push(
+          dv_x(c, dv_if(c, dv_m(c, dv_id(c, x), "contains", [dv_id(c, key_v)]), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "duplicate_key", [])]))], None)),
+        )
+        let y = dv_local(c, "x")
+        dv_read_into(c, margs[1], y, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_id(c, key_v)]) }), on_k)
+        on_k.push(dv_x(c, dv_m(c, dv_id(c, x), "set", [dv_id(c, key_v), dv_id(c, y)])))
+        let skip = [dv_x(c, dv_try(c, dv_m(c, r(), "skip_value", [])))]
+        br.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_object", []))))
+        br.push(
+          SWhile(dv_try(c, dv_m(c, r(), "next_key", [])), [dv_x(c, dv_if(c, dv_m(c, r(), "key_is", [dv_str(c, tag)]), skip, Some(dv_block(c, on_k))))], dv_s(c)),
+        )
+      } else {
+        dv_read_into(c, t, x, None, br)
+      }
+      br.push(dv_ret(c, dv_call(c, "Ok", [ECall(EPath(c.ty_name, v.name, dv_s(c)), [dv_id(c, x)], dv_s(c))])))
+    }
+    dec.push(dv_x(c, dv_if(c, dv_bin(c, "==", dv_id(c, tv), dv_str(c, key)), br, None)))
+    vi = vi + 1
+  }
+  c.origin = ed.derive_span
+  dec.push(dv_x(c, dv_call(c, "Err", [dv_m(c, r(), "unknown_variant_named", [dv_id(c, tv), dv_str(c, names_s)])])))
+  dec
+}
+
+///|
+/// Decoder body of an externally tagged enum (the default).
+fn dv_json_enum_dec_external(c : DvCtx, ed : EnumDecl, names_s : String) -> Array[Stmt] {
+  let j = c.json
   let r = fn() { dv_id(c, "r") }
   let dec : Array[Stmt] = []
   // String form: payload-less variants. The string is read once (a long
@@ -955,7 +1180,7 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
           c,
           dv_if(
             c,
-            dv_bin(c, "==", dv_id(c, sv), dv_str(c, dv_variant_key(v))),
+            dv_bin(c, "==", dv_id(c, sv), dv_str(c, dv_variant_key(ed.json, v))),
             [dv_ret(c, dv_call(c, "Ok", [EPath(c.ty_name, v.name, dv_s(c))]))],
             None,
           ),
@@ -979,7 +1204,7 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
   while vi >= 0 {
     let v = ed.variants[vi]
     c.origin = v.span
-    let key = dv_variant_key(v)
+    let key = dv_variant_key(ed.json, v)
     let br : Array[Stmt] = []
     if v.fields.length() == 0 {
       br.push(dv_x(c, dv_try(c, dv_m(c, r(), "expect_null", []))))
@@ -990,46 +1215,7 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
       br.push(dv_x(c, ECall(EPath(c.ty_name, v.name, dv_s(c)), [dv_id(c, x)], dv_s(c))))
     } else {
       // `{"V":[a, b]}`: one helper per variant reads the array.
-      let hname = "d__read_variant_" + vi.to_string()
-      let hb : Array[Stmt] = []
-      hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_array", []))))
-      let n = v.fields.length()
-      let xs : Array[Expr] = []
-      let mut i = 0
-      while i < n {
-        let ii = i
-        hb.push(
-          dv_x(
-            c,
-            dv_if(
-              c,
-              dv_not(c, dv_try(c, dv_m(c, r(), "next_element", []))),
-              [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "short_array", [dv_int(c, ii), dv_int(c, n)])]))],
-              None,
-            ),
-          ),
-        )
-        let x = dv_local(c, "x")
-        dv_read_into(c, dv_rty(c, v.fields[i]), x, Some(fn(e) { dv_path(c, j, "index_error", [e, dv_int(c, ii)]) }), hb)
-        xs.push(dv_id(c, x))
-        i = i + 1
-      }
-      hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "end_array", [dv_int(c, n)]))))
-      hb.push(dv_x(c, dv_call(c, "Ok", [ECall(EPath(c.ty_name, v.name, dv_s(c)), xs, dv_s(c))])))
-      c.out.push(
-        DFn(
-          dv_fn(
-            c,
-            false,
-            c.ty_name,
-            hname,
-            if c.tparams.length() > 0 { j + "::FromJson" } else { "" },
-            [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
-            dv_result_ty(c, dv_self_ty(c)),
-            hb,
-          ),
-        ),
-      )
+      let hname = dv_variant_array_helper(c, v, vi)
       let hv = dv_local(c, "v")
       br.push(dv_let(c, hv, false, dv_result_ty(c, dv_self_ty(c)), dv_path(c, c.ty_name, hname, [r()])))
       br.push(dv_x(c, dv_unwrap(c, dv_id(c, hv), Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }))))
@@ -1047,15 +1233,7 @@ fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
     dv_x(c, dv_if(c, dv_try(c, dv_m(c, r(), "next_key", [])), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "extra_variant_key", [])]))], None)),
   )
   dec.push(dv_x(c, dv_call(c, "Ok", [dv_id(c, out)])))
-  dv_emit_method(
-    c,
-    ed.is_pub,
-    j + "::FromJson",
-    "read_json",
-    [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
-    dv_result_ty(c, dv_self_ty(c)),
-    dec,
-  )
+  dec
 }
 
 ///|
@@ -1532,6 +1710,81 @@ fn dv_check_unsupported(tc : TypeChecker, name : String, tys : Array[TypeExpr]) 
 }
 
 ///|
+/// Why an internally tagged variant's single payload `t` cannot carry the tag
+/// (it does not encode as a JSON object), `""` when it can (or may: a
+/// type of the user's is checked when encoded).
+fn dv_internal_payload_unsupported(t : TypeExpr) -> String {
+  match t {
+    TyName(n, args, _) =>
+    if n == "Option" && args.length() == 1 {
+      "`Option[_]` encodes as the value or `null`, not always an object"
+    } else if (n == "Array" || n == "FixedArray" || n == "ImmArray") && args.length() == 1 {
+      "`" + n + "[_]` encodes as a JSON array"
+    } else if args.length() == 0 &&
+      [
+        "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Byte", "Char", "Bool", "Double",
+        "Float", "String", "Unit",
+      ].contains(n) {
+      "`" + n + "` encodes as a JSON " + (if n == "String" || n == "Char" { "string" } else if n == "Bool" { "boolean" } else if n == "Unit" { "null" } else { "number" })
+    } else {
+      ""
+    }
+    TyTuple(_, _) => "a tuple encodes as a JSON array"
+    _ => ""
+  }
+}
+
+///|
+/// `#json(tag = ...)` without `content` (internally tagged) needs every
+/// variant's payload to be one JSON object the tag is spliced into.
+fn dv_check_tagged(tc : TypeChecker, name : String, ed : EnumDecl) -> Bool {
+  let (tag, content) = match ed.json {
+    Some(a) => (a.tag, a.content)
+    None => ("", "")
+  }
+  if tag.length() == 0 || content.length() > 0 {
+    return true
+  }
+  let mut ok = true
+  for v in ed.variants {
+    if v.fields.length() >= 2 {
+      ok = false
+      tc_err(
+        tc,
+        v.span,
+        "E_DERIVE_ATTR",
+        "variant `" + v.name + "` of internally tagged `" + name + "` (`#json(tag = \"" + tag + "\")`) has " + v.fields.length().to_string() +
+        " payloads, which encode as a JSON array the tag cannot be put into",
+        "a variant with no payload or one object payload",
+        "`" + v.name + "(...)` with " + v.fields.length().to_string() + " payloads",
+        "give the variant one struct payload, or add `content = \"...\"` to the enum's `#json(...)` (adjacent tagging)",
+      )
+    } else if v.fields.length() == 1 && dv_json_unsupported(v.fields[0]).length() == 0 {
+      // (A type `#derive(Json)` cannot encode at all is reported once, by
+      // `dv_check_unsupported`.)
+      let why = dv_internal_payload_unsupported(v.fields[0])
+      if why.length() > 0 {
+        ok = false
+        let t = v.fields[0]
+        tc_err(
+          tc,
+          type_expr_span(t),
+          "E_DERIVE_UNSUPPORTED",
+          "`#derive(Json)` on internally tagged `" + name + "` cannot put the tag `" + tag + "` into variant `" + v.name + "`'s payload `" +
+          type_expr_to_string(t) +
+          "`: " +
+          why,
+          "a struct or `Map[String, V]` payload",
+          type_expr_to_string(t),
+          "wrap the value in a `#derive(Json)` struct or a `Map[String, V]`, or add `content = \"...\"` to the enum's `#json(...)` (adjacent tagging)",
+        )
+      }
+    }
+  }
+  ok
+}
+
+///|
 /// Compiler-only `.pionstub` header prefix: `// @pion-derive-imports
 /// <Type>|<alias>,...` names the imports of the file a derived type was
 /// declared in when the merged single-file stub of a multi-file package has
@@ -1647,6 +1900,7 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
       origin: EMPTY_SPAN,
       n_local: 0,
       helpers: Map([]),
+      sbv: "sb",
     }
     let mut di = 0
     while di < user {
@@ -1713,7 +1967,11 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
           }
           _ => ()
         }
-        if dv_check_unsupported(tc, name, tys) {
+        let tagged_ok = match d {
+          DEnum(ed) => dv_check_tagged(tc, name, ed)
+          _ => true
+        }
+        if dv_check_unsupported(tc, name, tys) && tagged_ok {
           match d {
             DStruct(sd) => dv_json_struct(c2, sd)
             DEnum(ed) => dv_json_enum(c2, ed)

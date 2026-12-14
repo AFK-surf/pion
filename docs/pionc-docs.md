@@ -101,7 +101,7 @@ Impls repeat trait labels and `opt?` (`fn fmt(self : Self, width~ : Int, pre? : 
   import "json"   // json = { std = true }; `#derive(Show)` needs `import "fmt"`
   #derive(Json, Show)
   pub struct Conf { #json(rename = "listen-addr") addr : String  #json(default = 8080) port : Int  verbose : Option[Bool] }
-`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (errors: `$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field attrs: `rename`, `default = <expr>`, `skip`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic types use `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `json::array_from_str`. `E_DERIVE_*`.
+`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (`$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field `rename`, `default = <expr>`, `skip`; type `rename_all`, `tag`, `content`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic: `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `array_from_str`. `E_DERIVE_*`.
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
