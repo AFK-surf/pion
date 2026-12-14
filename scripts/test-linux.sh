@@ -1042,6 +1042,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_counted_array_length/run_e2e.sh" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"  # shard 0
 # Parallel Pass 3 of a full multi-file unit build: pool vs --jobs 1 vs serial (bytes, diagnostics, no publication on errors, incremental edit).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/parallel_pass3_parity/run_e2e.sh" "$PIONC"  # shard 1
+# Selective warm rebuilds: clean files' generic bodies (trait bounds, static trait methods, inherent generic methods, `impl[T : Eq] Eq`, cross-file generic chains) monomorphized in dirty units, binary = fresh --jobs 1 build.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/selective_generic_warm/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC"  # shard 1
 # Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (single package + 3-package workspace, Native + Wasm32 dev / --release, ASan/LSan, strict stubs, mut_global E_NOT_SEND).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC"  # shard 1

@@ -1082,6 +1082,8 @@ bench "bench name" {
     editing non-generic code, even in a file that declares generics, re-emits only that unit;
     a package without generic bodies keeps its keys unchanged.
     When recompiling a caller, the compiler reads the original source of its package’s generic units to preserve these positions, even when the units themselves need no new type check.
+    That check of the changed units also checks the generic function, method and `impl` bodies of every unchanged unit, and no other body of it:
+    a changed unit that instantiates one needs the method resolutions and types recorded from that body.
     CPU and allocation profiles share release SSA and object keys and regenerate missing symbol sidecars on first use.
     Only RC instrumentation disables inline reference counting and keys generic units by source hash instead.
     The generic type-check record keeps the body digests in every build.

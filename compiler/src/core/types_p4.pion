@@ -5207,6 +5207,7 @@ fn check_package_with_imports_mapped_plan_qt(
   skip_const_plan : Bool,
   cached_peff~ : Array[Array[String]] = [],
   stop_before_pass3~ : Bool = false,
+  generic_decls_only~ : Bool = false,
 ) -> CheckedPackage {
   let dep_map : Map[String, String] = Map([])
   // `[dev-dependencies]` edges (`pionc test` / `pionc lint` graphs only) carry a
@@ -7218,18 +7219,36 @@ fn check_package_with_imports_mapped_plan_qt(
   if stop_before_pass3 {
     return CheckedPackage::{ pkg: pkg, tc: tc, diagnostics: tc.diagnostics }
   }
-  tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, false)
+  tc_check_pass3_and_finish(pkg, tc, check_file, is_stub, skip_const_plan, plan_out, const_spans, cached_peff, generic_decls_only, false)
+}
+
+///|
+/// Whether an impl block has a method with type parameters (its own or the
+/// block's): the impl methods a `generic_decls_only` Pass 3 checks.
+fn impl_decl_is_generic(id : ImplDecl) -> Bool {
+  if id.type_params.length() > 0 {
+    return true
+  }
+  for md in id.methods {
+    if md.type_params.length() > 0 {
+      return true
+    }
+  }
+  false
 }
 
 ///|
 /// Pass 3 (function bodies, constant initializers, impls, tests and trait
 /// defaults of the files `check_file` selects) and the package-wide steps
-/// after it. `par_worker` is a forked Pass 3 worker of a full unit build
-/// (`cli_prepare_qbe_units_pass3`): it checks its own files (`check_file`)
-/// and, of every other file, the generic declarations (functions, impls and
-/// trait defaults with type parameters, `generic_decls_only`), whose bodies
-/// its units instantiate and whose `==` / trait uses reach its callers; it
-/// leaves the mutable-global concurrency check to its second step.
+/// after it. With `generic_decls_only`, it also checks, of every other file,
+/// the generic declarations (functions and impl methods with type
+/// parameters), whose bodies the checked units instantiate
+/// and whose method resolutions, `==` and trait uses reach their callers:
+/// a forked Pass 3 worker of a full unit build and a selective check of the
+/// dirty units of an incremental build (`check_package_selective`) both
+/// need them. `par_worker` is such a forked worker
+/// (`cli_prepare_qbe_units_pass3`): it leaves the mutable-global concurrency
+/// check to its second step.
 fn tc_check_pass3_and_finish(
   pkg : Package,
   tc : TypeChecker,
@@ -7239,9 +7258,9 @@ fn tc_check_pass3_and_finish(
   plan_out : Option[Array[ConstInitPlan]],
   const_spans : Map[String, Span],
   cached_peff : Array[Array[String]],
+  generic_decls_only : Bool,
   par_worker : Bool,
 ) -> CheckedPackage {
-  let generic_decls_only = par_worker
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
   tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
@@ -7270,6 +7289,7 @@ fn tc_check_pass3_and_finish(
         DExternFn(_) if gen_only => ()
         DConst(_) if gen_only => ()
         DTest(_) if gen_only => ()
+        DImpl(id) if gen_only && !impl_decl_is_generic(id) => ()
         DFn(fd) => {
           if dep_stub_fast &&
             fd.type_params.length() == 0 &&
@@ -7912,13 +7932,17 @@ fn tc_check_pass3_and_finish(
 }
 
 ///|
+/// Selective check: Pass 3 of the files `check_file` selects, and of every
+/// other file its generic declarations (`tc_check_pass3_and_finish`), whose
+/// bodies the selected units instantiate: without their method resolutions
+/// and recorded types, monomorphizing them in a dirty unit fails.
 pub fn check_package_selective(
   pkg : Package,
   check_file : Array[Bool],
   cached_peff~ : Array[Array[String]] = [],
 ) -> CheckedPackage {
   check_package_with_imports_mapped_plan_qt(
-    pkg, check_file, [], [], [], false, false, None, false, 0, Map([]), false, cached_peff=cached_peff,
+    pkg, check_file, [], [], [], false, false, None, false, 0, Map([]), false, cached_peff=cached_peff, generic_decls_only=true,
   )
 }
 
