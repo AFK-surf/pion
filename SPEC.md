@@ -1164,6 +1164,10 @@ A whole `let mut` or `mut`-parameter variable whose stack slot already has that 
 An `l`-typed `mut` parameter of a native (non-C-ABI) function is used in place: reads load the slot, `p = v` stores `v` into it and releases the previous value, and `mut p` forwards the same address, so entry and exit cost no RC operation (one the body never reassigns is loaded once).
 Other `mut` parameters (`w` / `s` / `d` slots, C-ABI exports) are copied into an ordinary owned local (retained) and, on every exit path, stored back into the slot, releasing the slot's previous value.
 A plain argument of a call with `mut` arguments is retained for the call unless it is a literal, a constant, or an immutable field / tuple projection of a variable the call cannot release (a non-`mut` parameter, an owned local or a `mut` slot that is not one of the call's `mut` places).
+A `mut` RC field read in an argument of a direct call without `mut` arguments is retained for the call only when the callee's release summary (`borrow_oi_rel`, or the `@pir-v1` facts of another package) may write that field (`F:`), releases an array or map slot (`A:` / `M:`), or is unknown (`!T`, trait-bounded and `ext:` callees).
+Indirect calls retain every such read.
+A `let mut` local that no closure captures is never snapshotted before a later argument that may write heap memory: only an assignment or a `mut` argument can change it, and those are ordered by the rule above.
+`match` / `is` over a `let mut` local (no closure cell, not a `mut` parameter) binds its payload without a retain when no arm assigns it, passes it as `mut`, hands it to a `take*` builtin or receives the match's value in it, and the local cannot be moved out while the arm runs.
 Functions with `mut` parameters are never inlined.
 The emitted IL is plain QBE (the Wasm32 backend treats the passed slot as escaping);
 this ABI is part of `PION_COMPILER_ABI_REV` `pionc-v0.17`.

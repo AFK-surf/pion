@@ -1225,7 +1225,7 @@ fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
       }
       false
     }
-    EDotVariant(_, es, _) => l_exprs_write(tc, es)
+    EDotVariant(_, es, _) | EInterp(es, _) => l_exprs_write(tc, es)
     EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => true
     EScope(x, y, _) | ESpawn(x, y, _) => l_expr_writes(tc, x) || l_expr_writes(tc, y)
     EIs(x, _, _) => l_expr_writes(tc, x)
@@ -1295,9 +1295,11 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
       l_exprs_write_heap(tc, args)
     EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | ETry(x, _) | EMove(x, _) | EAs(x, _, _) | ENamedArg(_, _, x, _) =>
       l_expr_writes_heap(tc, x)
-    EBinary(_, x, y, _) | EIndex(x, y, _) =>
+    EBinary(op, x, y, _) =>
+      ((op == "==" || op == "!=") && l_eq_may_call_user(tc, x)) ||
       l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
-    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) =>
+    EIndex(x, y, _) => l_expr_writes_heap(tc, x) || l_expr_writes_heap(tc, y)
+    EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) | EInterp(es, _) =>
       l_exprs_write_heap(tc, es)
     EStructLit(_, base, fs, _) => {
       let bw = match base {
@@ -1322,6 +1324,18 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
 }
 
 ///|
+/// Whether `==` / `!=` on operand `x` may run user code (a custom `Eq`, or an
+/// aggregate whose elements may have one): anything but a builtin scalar or
+/// `String`, and an operand the checker has no type for.
+fn l_eq_may_call_user(tc : TypeChecker, x : Expr) -> Bool {
+  match tc_expr_ty_get(tc, expr_span(x)) {
+    Some(TInt) | Some(TUInt) | Some(TInt64) | Some(TUInt64) | Some(TByte) | Some(TBool) | Some(TChar) |
+    Some(TDouble) | Some(TFloat) | Some(TString) | Some(TUnit) => false
+    _ => true
+  }
+}
+
+///|
 fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
   let mut i = 0
   while i < es.length() {
@@ -1334,14 +1348,24 @@ fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
 }
 
 ///|
-/// Whether deferred emission of `v` reads mutable state (`mut` locals that may
-/// be captured and mutated by a closure, `mut` struct fields, or
+/// Whether a call could write the `let mut` binding declared at `sp` behind the
+/// caller's back: only through a closure capturing it (`tc_note_mut_captures`).
+/// Direct writes (`x = ..`, `mut x` arguments) are `l_expr_writes`' job, and a
+/// binding the checker has no record of counts as captured.
+fn lb_mut_let_captured(b : LB, sp : Span) -> Bool {
+  let k = span_idx_lookup_base(b.tc.span_idx, sp)
+  k < 0L || b.tc.mut_captured_lets.get(k).unwrap_or(true)
+}
+
+///|
+/// Whether deferred emission of `v` reads mutable state (`mut` parameters and
+/// `let mut` locals a closure may capture and mutate, `mut` struct fields, or
 /// mutable-container `LPure` queries) that a later heap-mutating call could
 /// overwrite in place. Immutable locals and literals return `false` in O(1).
 fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
   b.tc.scale_lower_steps = b.tc.scale_lower_steps + 1L
   match v {
-    LVar(name, _) => b.mut_locals.contains(name)
+    LVar(name, _) => b.mut_locals.get(name).unwrap_or(false)
     LLit(_, _, _) | LConstRef(_, _) | LClosure(_, _, _, _, _, _) | LFnRef(_, _, _) => false
     LField(obj, fname, sty, _) => {
       let is_mut_field = match sty {
@@ -5974,7 +5998,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let ty = lb_default_unres_res_pir(b, if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) })
       let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
-      if is_mut { b.mut_locals.set(n, true) }
+      if is_mut { b.mut_locals.set(n, lb_mut_let_captured(b, sp)) }
       if b.g.pir_mode && sp.line > 0 { b.var_spans.set(n, sp) }
       lb_bind(b, n, ty, v)
     }

@@ -3079,9 +3079,13 @@ fn pir_emit_expr_borrowed_pin(
   pin : Bool,
 ) -> QbeVal {
   let saved_pin = pe.pin_mut_fields
+  let saved_eff = pe.g.pin_eff
   pe.pin_mut_fields = pin
+  pe.g.pin_eff = pe.g.pin_call_eff
+  pe.g.pin_call_eff = None
   let v = pir_emit_expr_borrowed(pe, e, temps)
   pe.pin_mut_fields = saved_pin
+  pe.g.pin_eff = saved_eff
   v
 }
 
@@ -3278,7 +3282,7 @@ fn pir_emit_expr_borrowed(
           let fp = pir_off_ptr(g, ov.reg, fidx * 8)
           let fv = qbe_load_heap_slot(g, fp, fty)
           // Guard against UAF only when a `mut` RC field crosses a user call or match scrutinee.
-          if pe.pin_mut_fields && is_mut_field && pir_needs_rc(g, fty) {
+          if pe.pin_mut_fields && is_mut_field && pir_needs_rc(g, fty) && bo_pin_field_hit(g, sty, fname) {
             qbe_rc_inc(g, fv, fty)
             pir_push_temp(pe, temps, fv, fty)
           }
@@ -5178,6 +5182,7 @@ fn pir_match_enter_scrutinee(
   scrut : LExpr,
   sty : Ty,
   arms : Array[LArm],
+  dest : String,
 ) -> (String, String, Bool, Bool) {
   let g = pe.g
   pir_push_rc_scope(pe)
@@ -5193,7 +5198,7 @@ fn pir_match_enter_scrutinee(
     }
     mbi = mbi + 1
   }
-  let borrow_anchor = if match_binds_any { pir_borrowable_let_anchor(pe, scrut) } else { None }
+  let borrow_anchor = if match_binds_any { bo_match_anchor(pe, scrut, arms, dest) } else { None }
   let pin_scrut = match_binds_any &&
     !(borrow_anchor is None &&
       (scrut is LField(_, _, _, _) || scrut is LTupleGet(_, _, _)) &&
@@ -5430,7 +5435,7 @@ fn pir_try_emit_sret_tuple_let_fused(
           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
           ov
         } else {
-          pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
+          bo_emit_call_arg(pe, args, i, call_temps, key, dicts, has_mut_arg)
         }
         arg_abis.push(qbe_abi_ty(spec.param_tys[i]))
         arg_regs.push(pir_coerce_borrowed(pe, av, spec.param_tys[i], call_temps))
@@ -6775,7 +6780,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
                           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
                           ov
                         } else {
-                          pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
+                          bo_emit_call_arg(pe, args, i, call_temps, key, dicts, has_mut_arg)
                         }
                     }
                     let p_abi = spec.param_abi_tys[i]
@@ -7023,6 +7028,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
         scrut,
         sty,
         arms,
+        dest,
       )
       let l_end = qbe_lbl(g, "pir_mend")
       let phi_preds : Array[String] = []
