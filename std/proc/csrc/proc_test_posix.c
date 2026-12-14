@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -128,3 +129,11 @@ int32_t pion_proc_test_is_apple(void) {
 #endif
 }
 
+
+/* CPU time this thread has used, in ms (-1 if unknown): a blocking call that
+ * waits in poll() uses next to none, a busy loop uses all of its wait. */
+int64_t pion_proc_test_thread_cpu_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+}

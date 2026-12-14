@@ -135,6 +135,15 @@ int32_t pion_proc_test_block(int32_t sig, int32_t block) {
     (void)block;
     return -1;
 }
+/* See the POSIX file. */
+int64_t pion_proc_test_thread_cpu_ms(void) {
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return -1;
+    uint64_t kt = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime;
+    uint64_t ut = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;
+    return (int64_t)((kt + ut) / 10000u);
+}
+
 #endif /* _WIN32 */
 
 /* See the POSIX file; Windows has nothing like reaping a child elsewhere. */

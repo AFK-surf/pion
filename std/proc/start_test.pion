@@ -1049,15 +1049,94 @@ test "kill_group_on_reap needs a Child in a group of its own" {
   let _ = must_kind(spawn_detached_impl(sleeper(), kg), ioerr::ErrorKind::InvalidInput, "spawn_detached")
   let _ = must_kind(exec_replace_impl(sleeper(), kg), ioerr::ErrorKind::InvalidInput, "exec_replace")
   let _ = must_kind(
-    pty_spawn_impl(sleeper(), 80, 24, SpawnOptions::{ ..spawn_options(), kill_group_on_reap: true }),
+    pty_spawn_impl(sleeper(), 80, 24, SpawnOptions::{ ..spawn_options(), kill_group_on_reap: true, keep_tree_on_close: true }),
     ioerr::ErrorKind::InvalidInput,
-    "pty_spawn",
+    "pty_spawn with keep_tree_on_close beside it",
   )
-  // child_spawn always makes a group of its own: accepted.
+  // child_spawn and pty_spawn always make a group of their own: accepted.
   let c = must(child_spawn_impl(sleeper(), SpawnOptions::{ ..spawn_options(), kill_group_on_reap: true }), "child_spawn")
   let _ = must(signal_tree_sig_impl(c.handle, SIGKILL), "kill")
   check(reaped_str(wait_timeout_impl(c.handle, 10000)) != "running", "child_spawn child reaped")
   c_proc_close(c.handle)
+  let p = must(pty_spawn_impl(sleeper(), 80, 24, SpawnOptions::{ ..spawn_options(), kill_group_on_reap: true }), "pty_spawn")
+  let _ = must(signal_tree_sig_impl(p.handle, SIGKILL), "kill pty")
+  check(reaped_str(wait_timeout_impl(p.handle, 10000)) != "running", "pty_spawn child reaped")
+  c_proc_close(p.handle)
+}
+
+test "kill_group_on_reap on a PTY: a TERM/HUP-ignoring grandchild dies when the session leader is reaped" {
+  if win() {
+    // The ConPTY child's Job Object: a background `ping` is still in it after
+    // `cmd` exits unless kill_group_on_reap ended it at the reap.
+    for kill in [true, false] {
+      let row = "Windows PTY, kill_group_on_reap " + kill.to_string()
+      let opts = SpawnOptions::{ ..spawn_options(), kill_group_on_reap: kill }
+      let p = must(pty_spawn_impl(["cmd.exe", "/d", "/c", "start /b ping -n 30 127.0.0.1 >NUL & exit 3"], 80, 24, opts), row)
+      let st = reaped_str(wait_timeout_impl(p.handle, 15000))
+      if st == "running" {
+        let _ = signal_tree_sig_impl(p.handle, SIGKILL)
+      }
+      check(st == "exited 3", row + ": the child's own status, got " + st)
+      let deadline = now_ms() + 5000L
+      let mut active = c_test_job_query(p.handle, 1)
+      while kill && active != 0 && now_ms() < deadline {
+        nap(20)
+        active = c_test_job_query(p.handle, 1)
+      }
+      check(if kill { active == 0 } else { active >= 1 }, row + ": processes left in the job: " + active.to_string())
+      c_proc_close(p.handle)
+    }
+    return
+  }
+  // The grandchild ignores TERM and HUP (the session leader's exit hangs up
+  // the terminal: the HUP goes to the foreground group, the grandchild's),
+  // prints its pid on the PTY and stays in the leader's process group. The
+  // leader exits 3 once the grandchild says so through a FIFO, written after
+  // its traps are set: no sleep orders anything here.
+  let gc = "mkfifo f || exit 9; (trap '' TERM HUP; exec /bin/sh -c 'echo $$; echo go > f; " + holder() + "') & read x < f; exit 3"
+  // (row, kill_group_on_reap, how the child is reaped, grandchild killed)
+  let rows : Array[(String, Bool, String, Bool)] = [
+    ("pty_wait", true, "wait", true),
+    ("pty_wait_timeout", true, "wait_timeout", true),
+    ("pty_try_wait once it exited", true, "try_wait", true),
+    ("pty_close without a wait", true, "close", true),
+    ("off, the default: the grandchild runs on", false, "wait", false),
+  ]
+  for r in rows {
+    let dir = tmp_dir("kpty")
+    let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, kill_group_on_reap: r.1 }
+    let p = must(pty_spawn_impl(["/bin/sh", "-c", gc], 80, 24, opts), r.0)
+    let pid = first_line_pid(p.handle)
+    check(pid > 0, r.0 + ": grandchild pid")
+    // Seen exited (not reaped) first, so the blocking reaps return at once.
+    if r.2 != "wait_timeout" {
+      check(must(wait_exit_noreap(p.handle, 10000), r.0 + ": exit") == NOREAP_EXITED, r.0 + ": the leader exited")
+    }
+    let st = if r.2 == "wait" {
+      reaped_str(wait_impl(p.handle, 1))
+    } else if r.2 == "wait_timeout" {
+      reaped_str(wait_timeout_impl(p.handle, 10000))
+    } else if r.2 == "try_wait" {
+      reaped_str(wait_impl(p.handle, 0))
+    } else {
+      c_proc_close(p.handle)
+      ""
+    }
+    check(r.2 == "close" || st == "exited 3", r.0 + ": the leader's own status, got " + st)
+    if r.3 {
+      check(gone_within(pid, 5000), r.0 + ": grandchild " + pid.to_string() + " killed")
+    } else {
+      check(pid_alive_impl(pid), r.0 + ": grandchild alive")
+      write_file(dir + "/stop", Bytes::new(0), 420)
+      check(gone_within(pid, 5000), r.0 + ": grandchild gone after `stop`")
+    }
+    if r.2 != "close" {
+      c_proc_close(p.handle)
+    }
+    remove(dir + "/stop")
+    remove(dir + "/f")
+    remove(dir)
+  }
 }
 
 test "pid_exe and pid_start_time" {
