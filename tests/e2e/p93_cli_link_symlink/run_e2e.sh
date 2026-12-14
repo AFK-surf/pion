@@ -74,7 +74,7 @@ cp "$OUT_DIR/qbe" "$PREFIX/bin/qbe"
 chmod +x "$PREFIX/bin/pionc" "$PREFIX/bin/qbe"
 cp "$OUT_DIR/libpionrt.a" "$PREFIX/lib/libpionrt.a"
 cp "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PREFIX/share/pion/pion_wasm_rt.mjs"
-cp "$ROOT_DIR/runtime/pion_rt.c" "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/"
+cp "$ROOT_DIR/runtime/pion_rt.c" "$ROOT_DIR/runtime/pion_math.c" "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/"
 PREFIX_REAL=$(cd -P "$PREFIX" && pwd)
 mkdir -p "$W/l1" "$W/l2" "$W/l3"
 ln -s ../prefix/bin/pionc "$W/l1/pionc"   # relative, 1 hop

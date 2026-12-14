@@ -956,6 +956,21 @@ fn drv_find_pion_rt_c(world : World) -> String {
 }
 
 ///|
+/// `pion_math.c` beside `rt_c` (the `pion_math_*` libm wrappers, archived as
+/// their own member `pion_math.o` next to `pion_rt.o`, SPEC.md §4.2) and the
+/// SHA-256 of its text, or `("", "")` when that runtime tree has none.
+fn drv_find_pion_math_c(world : World, rt_c : String) -> (String, String) {
+  let math_c = drv_join_path(drv_parent_dir(rt_c), "pion_math.c")
+  if !fs_exists(world, math_c) {
+    return ("", "")
+  }
+  match fs_read(world, math_c) {
+    Ok(t) => (math_c, sha256_hex(t))
+    Err(_) => ("", "")
+  }
+}
+
+///|
 /// The standard library root `{ std = true }` dependencies resolve in, searched
 /// in the same order as `drv_find_pion_rt_c`: `$PION_SRC/std` (a source
 /// checkout), `<exe>/../share/pion/std` (an installed prefix or release
@@ -1105,11 +1120,13 @@ fn drv_ensure_msvc_rt_obj(
   } else {
     ""
   }
+  // One object: the math wrappers are compiled into it (`PION_RT_WITH_MATH`).
+  let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
   let cache_dir = drv_resolve_cache_dir(world)
   // `cl.exe`'s real identity (its binary, `drv_cstub_cc_version_fp`) and the
   // Windows SDK / include environment, not only its path.
   let key = sha256_hex(
-    "pion-rt-msvc-v3|" +
+    "pion-rt-msvc-v4|" +
     qbe_target +
     "|" +
     cc_bin +
@@ -1120,7 +1137,9 @@ fn drv_ensure_msvc_rt_obj(
     "|" +
     c_hash +
     "|" +
-    h_hash,
+    h_hash +
+    "|" +
+    math_hash,
   )
   let cas_key = "pion_rt_msvc_" + key
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -1138,11 +1157,14 @@ fn drv_ensure_msvc_rt_obj(
     "-ffp-contract=off",
     "-fno-asynchronous-unwind-tables",
     "-D_CRT_SECURE_NO_WARNINGS",
-    "-c",
-    rt_c,
-    "-o",
-    obj_tmp,
   ]
+  if math_c.length() > 0 {
+    argv.push("-DPION_RT_WITH_MATH")
+  }
+  argv.push("-c")
+  argv.push(rt_c)
+  argv.push("-o")
+  argv.push(obj_tmp)
   let rc = drv_exec_quiet(world, argv, quiet)
   if rc != 0 {
     let _ = fs_remove(world, obj_tmp)
@@ -1198,10 +1220,11 @@ fn drv_ensure_cross_rt_lib(
   // Canonical (pre-probe) runtime flags, the driver's version and
   // `PION_RT_EXTRA_CFLAGS` decide the probed flag list, so they key it.
   let (rt_base_fl, rt_probe_fl) = drv_rt_target_cflags(qbe_target)
+  let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
   let ar = drv_resolve_ar_tool(world, qbe_target)
   let ver_cache : Map[String, String] = Map()
   let key = sha256_hex(
-    "pion-rt-cross-v5|" +
+    "pion-rt-cross-v6|" +
     drv_ar_tool_id(world, cache_dir, ar, ver_cache) +
     "|" +
     qbe_target +
@@ -1222,7 +1245,9 @@ fn drv_ensure_cross_rt_lib(
     "|" +
     c_hash +
     "|" +
-    h_hash,
+    h_hash +
+    "|" +
+    math_hash,
   )
   let cas_key = "pion_rt_" + qbe_target + "_" + key
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -1233,32 +1258,42 @@ fn drv_ensure_cross_rt_lib(
     return Ok(Some(ar_path))
   }
   let stamp = drv_tmp_tag(world, ar_path)
-  // Compile in a private staging directory (drv_make_out_stage) under a fixed
-  // file name, so the archive member is always `pion_rt.o` and two cold CAS
-  // produce the same archive.
+  // Compile in a private staging directory (drv_make_out_stage) under fixed
+  // file names, so the archive members are always `pion_rt.o` (+ `pion_math.o`)
+  // and two cold CAS produce the same archive.
   let tmp_dir = match drv_make_out_stage(world, cache_dir + "/obj") {
     Err(e) => return Err(e)
     Ok(d) => d
   }
   let obj_tmp = tmp_dir + "/pion_rt.o"
   let ar_tmp = drv_tmp_path(ar_path, stamp)
-  let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
-  let mut fi = 0
-  while fi < tflags.length() {
-    argv.push(tflags[fi])
-    fi = fi + 1
-  }
   let rt_flags = drv_rt_resolve_cflags(world, qbe_target, cc_head, tflags, tmp_dir)
-  fi = 0
-  while fi < rt_flags.length() {
-    argv.push(rt_flags[fi])
-    fi = fi + 1
+  // The same flags for both members (`-ffp-contract=off` included).
+  let compile_one = fn(src : String, dst : String) -> Int {
+    let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
+    let mut fi = 0
+    while fi < tflags.length() {
+      argv.push(tflags[fi])
+      fi = fi + 1
+    }
+    fi = 0
+    while fi < rt_flags.length() {
+      argv.push(rt_flags[fi])
+      fi = fi + 1
+    }
+    argv.push("-c")
+    argv.push(src)
+    argv.push("-o")
+    argv.push(dst)
+    drv_exec_quiet(world, argv, quiet)
   }
-  argv.push("-c")
-  argv.push(rt_c)
-  argv.push("-o")
-  argv.push(obj_tmp)
-  let rc = drv_exec_quiet(world, argv, quiet)
+  let objs = [obj_tmp]
+  let mut rc = compile_one(rt_c, obj_tmp)
+  if rc == 0 && math_c.length() > 0 {
+    let math_obj = tmp_dir + "/pion_math.o"
+    rc = compile_one(math_c, math_obj)
+    objs.push(math_obj)
+  }
   if rc != 0 {
     // No usable cross compiler: fall back, but only after a clean stage.
     match drv_drop_out_stage(world, tmp_dir) {
@@ -1266,7 +1301,7 @@ fn drv_ensure_cross_rt_lib(
       Ok(_) => return Ok(None)
     }
   }
-  let archived = drv_archive_with_tool(world, qbe_target, ar, [obj_tmp], ar_tmp, quiet)
+  let archived = drv_archive_with_tool(world, qbe_target, ar, objs, ar_tmp, quiet)
   let dropped = drv_drop_out_stage(world, tmp_dir)
   match dropped {
     Err(e) => {
@@ -1909,11 +1944,12 @@ fn drv_ensure_prof_rt_lib(
   } else {
     ""
   }
+  let (math_c, math_hash) = drv_find_pion_math_c(world, rt_c)
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
   let tflags_str = drv_join_char(tflags, "\n")
   let key = sha256_hex(
-    "rt_prof_v3|" +
+    "rt_prof_v4|" +
     qbe_target +
     "|" +
     drv_c_toolchain_id(world, drv_resolve_cache_dir(world), qbe_target, sysroot, cc_bin, false, Map([])) +
@@ -1928,7 +1964,9 @@ fn drv_ensure_prof_rt_lib(
     "|" +
     sha256_hex(prof_c_txt) +
     "|" +
-    prof_h_hash,
+    prof_h_hash +
+    "|" +
+    math_hash,
   )
   let cas_key = "pion_rt_prof_" + qbe_target + "_" + key
   let cache_dir = drv_resolve_cache_dir(world)
@@ -1975,20 +2013,30 @@ fn drv_ensure_prof_rt_lib(
   }
   let (rc_rt, rt_detail) = compile_one(rt_c, obj_rt)
   let (rc_prof, prof_detail) = if rc_rt == 0 { compile_one(prof_c, obj_prof) } else { (0, "") }
-  if rc_rt != 0 || rc_prof != 0 {
+  let objs = [obj_rt, obj_prof]
+  let obj_math = tmp_dir + "/pion_math_prof.o"
+  let (rc_math, math_detail) = if rc_rt == 0 && rc_prof == 0 && math_c.length() > 0 {
+    compile_one(math_c, obj_math)
+  } else {
+    (0, "")
+  }
+  if math_c.length() > 0 {
+    objs.push(obj_math)
+  }
+  if rc_rt != 0 || rc_prof != 0 || rc_math != 0 {
     match drv_drop_out_stage(world, tmp_dir) {
       Err(e) => return Err(e)
       Ok(_) =>
         return Err(
           drv_tool_err(
             "failed to compile profiled runtime library (libpionrt_prof.a), exit code " +
-            (if rc_rt != 0 { rc_rt } else { rc_prof }).to_string(),
-            if rc_rt != 0 { rt_detail } else { prof_detail },
+            (if rc_rt != 0 { rc_rt } else if rc_prof != 0 { rc_prof } else { rc_math }).to_string(),
+            if rc_rt != 0 { rt_detail } else if rc_prof != 0 { prof_detail } else { math_detail },
           ),
         )
     }
   }
-  let archived = drv_archive_static_lib(world, qbe_target, [obj_rt, obj_prof], ar_tmp, quiet)
+  let archived = drv_archive_static_lib(world, qbe_target, objs, ar_tmp, quiet)
   match drv_drop_out_stage(world, tmp_dir) {
     Err(e) => {
       let _ = fs_remove(world, ar_tmp)

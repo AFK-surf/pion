@@ -2,8 +2,9 @@
 # Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a, libpionrt_simd.a).
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
-# and the runtime size gate (the code + read-only data of pion_rt.o against its
-# per-platform ceiling in benchmarks/example-size.tsv, scripts/check-example-size.sh)
+# and the runtime size gate (the code + read-only data of pion_rt.o + pion_math.o
+# against its per-platform ceiling in benchmarks/example-size.tsv,
+# scripts/check-example-size.sh)
 # across macOS ARM64, Linux x86_64/aarch64/riscv64, and Windows MSYS2/MinGW
 # x86_64 / ARM64. ELF and COFF objects put every function in its own section
 # (-ffunction-sections; ELF also -fdata-sections) so a program links only the
@@ -550,33 +551,40 @@ pion_ar() {
 }
 
 RT_OBJ="$WORK_DIR/pion_rt.o"
+# The `pion_math_*` libm wrappers are their own member, linked only by programs
+# that call one: on ELF, the rest get no `DT_NEEDED libm.so.6` (pionc links
+# `-lm` as needed). Same flags as pion_rt.o.
+MATH_OBJ="$WORK_DIR/pion_math.o"
 set -f
 # shellcheck disable=SC2086
 "$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$RT_OBJ"
+# shellcheck disable=SC2086
+"$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$MATH_OBJ"
 set +f
 
-if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
-  strip -x "$RT_OBJ"
-elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "$RT_OBJ"
-fi
-
-# Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
-# headers are deterministic regardless of the caller's umask, while output files
-# still respect the caller's umask.
-chmod 0644 "$RT_OBJ"
+for _rt_member in "$RT_OBJ" "$MATH_OBJ"; do
+  if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+    strip -x "$_rt_member"
+  elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$_rt_member"
+  fi
+  # Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
+  # headers are deterministic regardless of the caller's umask, while output files
+  # still respect the caller's umask.
+  chmod 0644 "$_rt_member"
+done
 
 RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
 rm -f "$RT_LIB_TMP"
-pion_ar "$RT_LIB_TMP" "$RT_OBJ"
+pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$MATH_OBJ"
 
 LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
 # The archive size is printed, not gated: its section headers, symbol table and
 # relocations are never linked into a program. What a program pays for is gated
-# below (the runtime's code + read-only data) and by the `hello` row.
+# below (the runtime's code + read-only data: both members) and by the `hello` row.
 echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
 if [ "$SIZE_GATE" -eq 1 ]; then
-  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" || {
+  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$MATH_OBJ" || {
     rm -f "$RT_LIB_TMP"
     exit 1
   }
@@ -608,7 +616,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_SRC_ID=""
   if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
     CLI_SRC_ID="$(
-      for _f in pion_rt.h pion_prof.h pion_rt.c pion_cli.c; do
+      for _f in pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_cli.c; do
         printf '%s %s\n' "$_f" "$(wc -c < "$RT_DIR/$_f" | tr -d ' ')"
         cat "$RT_DIR/$_f"
       done | pion_sha256_stdin
@@ -626,7 +634,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
-  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$CLI_OBJ"
+  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
 fi
 
 SIMD_OBJ=""

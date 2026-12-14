@@ -310,9 +310,10 @@ if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
 fi
 "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
 "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
+"$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"
 rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
+ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
 export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
 export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
 
@@ -330,7 +331,7 @@ bg_start "$TMP_DIR/cc_rt.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DI
 CC_RT_PID="$BG_PID"
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
 CC_REAP_PID="$BG_PID"
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 bg_start "$TMP_DIR/cc_hooks.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \

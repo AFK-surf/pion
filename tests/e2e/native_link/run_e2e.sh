@@ -279,4 +279,115 @@ if [ "$OUT4" != "native_link ok: c=52 cxx=11 obj=200 search=77 plat=1" ]; then
   exit 1
 fi
 
+# libm only as needed (Linux ELF): the runtime's libm wrappers are their own
+# member pion_math.o of libpionrt.a and pionc links
+# `-Wl,--push-state,--as-needed -lm -Wl,--pop-state`, so a program (or a
+# cdylib) that reaches no libm function records no `DT_NEEDED libm.so.6`, while
+# one that does (the runtime's `math_*` builtins, or a direct libm call such as
+# `Double::pow`) links and runs with it.
+if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
+  LM_DIR="$TMP_DIR/libm"
+  mkdir -p "$LM_DIR"
+  printf 'pub fn main(world : World) -> Int {\n  io_println(world, "no libm")\n  0\n}\n' > "$LM_DIR/nomath.pion"
+  cat > "$LM_DIR/math.pion" <<'PION'
+pub fn main(world : World) -> Int {
+  let a = math_floor(math_sin(1.0) * 1000000.0)
+  let b = math_ceil(math_cos(1.0) * 1000000.0)
+  let c = math_pow(2.0, 10.0) + math_sqrt(1764.0)
+  let two : Double = 2.0
+  let d = two.pow(0.5)
+  io_println(world, a.to_string() + " " + b.to_string() + " " + c.to_string() + " " + math_floor(d * 1000.0).to_string())
+  0
+}
+PION
+  printf 'pub extern "C" fn lm_add(a : Int, b : Int) -> Int {\n  a + b\n}\n' > "$LM_DIR/lib.pion"
+  needs_libm() {
+    readelf -d "$1" | grep 'NEEDED' | grep -q 'libm\.so'
+  }
+  for LM_MODE in "" "--release"; do
+    # shellcheck disable=SC2086
+    PION_CACHE_DIR="$CAS_DIR" "$PIONC" build $LM_MODE -o "$LM_DIR/nomath" "$LM_DIR/nomath.pion"
+    [ "$("$LM_DIR/nomath")" = "no libm" ] || { echo "FAIL: libm-free program output" >&2; exit 1; }
+    if needs_libm "$LM_DIR/nomath"; then
+      echo "FAIL: program without libm calls records DT_NEEDED libm (${LM_MODE:-dev}):" >&2
+      readelf -d "$LM_DIR/nomath" | grep NEEDED >&2
+      exit 1
+    fi
+    # shellcheck disable=SC2086
+    PION_CACHE_DIR="$CAS_DIR" "$PIONC" build $LM_MODE -o "$LM_DIR/math" "$LM_DIR/math.pion"
+    LM_OUT="$("$LM_DIR/math")"
+    if [ "$LM_OUT" != "841470 540303 1066 1414" ]; then
+      echo "FAIL: libm program output (${LM_MODE:-dev}): $LM_OUT" >&2
+      exit 1
+    fi
+    # A dynamic glibc program names libm.so.6; a static or musl one has none to name.
+    if readelf -d "$LM_DIR/math" | grep 'NEEDED' | grep -q 'libc\.so\.6' && ! needs_libm "$LM_DIR/math"; then
+      echo "FAIL: program calling libm lacks DT_NEEDED libm (${LM_MODE:-dev})" >&2
+      exit 1
+    fi
+  done
+  PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --no-main --emit-cdylib "$LM_DIR/liblm.so" "$LM_DIR/lib.pion"
+  if needs_libm "$LM_DIR/liblm.so"; then
+    echo "FAIL: cdylib without libm calls records DT_NEEDED libm:" >&2
+    readelf -d "$LM_DIR/liblm.so" | grep NEEDED >&2
+    exit 1
+  fi
+  # Only a package's C inputs call the runtime's libm wrapper (pion_math.o):
+  # `objects` and `libs` come after libpionrt.a on the link line, so a
+  # single-pass archive linker (GNU ld.bfd: PION_NO_FAST_LD=1 keeps the system
+  # default) needs pionc's rescan of the runtime archive. Both linkers, exe and
+  # cdylib (whose wrapper must be defined, not left to the loader).
+  cat > "$LM_DIR/ext.c" <<'C'
+#include <stdint.h>
+double pion_math_sin(double x);
+int64_t lm_ext_sin(void) { return (int64_t)(pion_math_sin(1.0) * 1000000.0); }
+C
+  "$CC_BIN" -O2 -fPIC -c "$LM_DIR/ext.c" -o "$LM_DIR/ext.o"
+  for LM_KIND in objects libs; do
+    LM_PKG="$LM_DIR/pkg_$LM_KIND"
+    mkdir -p "$LM_PKG/src" "$LM_PKG/vendor"
+    if [ "$LM_KIND" = objects ]; then
+      cp "$LM_DIR/ext.o" "$LM_PKG/vendor/ext.o"
+      LM_LINK='objects = ["vendor/ext.o"]'
+    else
+      rm -f "$LM_PKG/vendor/liblmext.a"
+      ar rcs "$LM_PKG/vendor/liblmext.a" "$LM_DIR/ext.o"
+      LM_LINK='libs = ["lmext"]
+search_paths = ["vendor"]'
+    fi
+    printf '[package]\nname = "lm_%s"\nversion = "0.1.0"\n\n[link]\n%s\n' "$LM_KIND" "$LM_LINK" > "$LM_PKG/pion.toml"
+    printf 'extern "C" fn lm_ext_sin() -> Int64 = "lm_ext_sin"\n\npub fn main(world : World) -> Int {\n  io_println(world, lm_ext_sin().to_string())\n  0\n}\n\npub extern "C" fn lm_ext_call() -> Int64 {\n  lm_ext_sin()\n}\n' > "$LM_PKG/src/main.pion"
+    for LM_LD in system auto; do
+      if [ "$LM_LD" = system ]; then LM_NOFAST=1; else LM_NOFAST=0; fi
+      PION_NO_FAST_LD=$LM_NOFAST PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release -o "$LM_PKG/app" "$LM_PKG" || {
+        echo "FAIL: [link] $LM_KIND calling pion_math_sin did not link ($LM_LD linker)" >&2
+        exit 1
+      }
+      [ "$("$LM_PKG/app")" = "841470" ] || { echo "FAIL: [link] $LM_KIND libm program output ($LM_LD linker)" >&2; exit 1; }
+      PION_NO_FAST_LD=$LM_NOFAST PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --no-main --emit-cdylib "$LM_PKG/liblmext.so" "$LM_PKG" || {
+        echo "FAIL: [link] $LM_KIND cdylib calling pion_math_sin did not link ($LM_LD linker)" >&2
+        exit 1
+      }
+      if nm -D --undefined-only "$LM_PKG/liblmext.so" | grep -q 'pion_math_sin'; then
+        echo "FAIL: [link] $LM_KIND cdylib left pion_math_sin undefined ($LM_LD linker)" >&2
+        exit 1
+      fi
+    done
+  done
+  # The rescan goes by the runtime file's archive magic, not its name: a
+  # PION_RT_LIB archive without the `.a` suffix is repeated too.
+  LM_RT_LIB="${PION_RT_LIB:-}"
+  [ -n "$LM_RT_LIB" ] && [ -f "$LM_RT_LIB" ] || LM_RT_LIB="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/out/libpionrt.a"
+  if [ -f "$LM_RT_LIB" ]; then
+    cp "$LM_RT_LIB" "$LM_DIR/rt_ar"
+    PION_RT_LIB="$LM_DIR/rt_ar" PION_NO_FAST_LD=1 PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --release -o "$LM_DIR/pkg_objects/app_noext" "$LM_DIR/pkg_objects" || {
+      echo "FAIL: suffix-less PION_RT_LIB archive was not rescanned for pion_math_sin" >&2
+      exit 1
+    }
+    [ "$("$LM_DIR/pkg_objects/app_noext")" = "841470" ] || { echo "FAIL: suffix-less PION_RT_LIB program output" >&2; exit 1; }
+  fi
+  echo "native_link libm as needed: OK"
+fi
+
+
 echo "native_link multi-pkg workspace E2E: OK"

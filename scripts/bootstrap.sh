@@ -72,38 +72,43 @@ else
 fi
 RT_SRC="$ROOT_DIR/runtime/pion_rt.c"
 RT_HDR="$ROOT_DIR/runtime/pion_rt.h"
+MATH_SRC="$ROOT_DIR/runtime/pion_math.c"
 CLI_SRC="$ROOT_DIR/runtime/pion_cli.c"
 # PION_SKIP_RT_TEST=1 reuses a libpionrt.a that test-runtime.sh or build-runtime.sh
 # already built and size-gated, but only while it is newer than the runtime sources;
 # otherwise the full test-runtime.sh (flags, strip, runtime size gate) runs.
 if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
-  [ ! "$RT_SRC" -nt "$PION_RT_LIB" ] && [ ! "$RT_HDR" -nt "$PION_RT_LIB" ]; then
+  [ ! "$RT_SRC" -nt "$PION_RT_LIB" ] && [ ! "$RT_HDR" -nt "$PION_RT_LIB" ] &&
+  [ ! "$MATH_SRC" -nt "$PION_RT_LIB" ]; then
   echo "Using pre-verified $PION_RT_LIB (PION_SKIP_RT_TEST=1)"
   if [ -f "$PION_RT_CLI_LIB" ] &&
     [ ! "$RT_SRC" -nt "$PION_RT_CLI_LIB" ] &&
     [ ! "$RT_HDR" -nt "$PION_RT_CLI_LIB" ] &&
+    [ ! "$MATH_SRC" -nt "$PION_RT_CLI_LIB" ] &&
     [ ! "$CLI_SRC" -nt "$PION_RT_CLI_LIB" ] &&
     [ ! "$PION_RT_LIB" -nt "$PION_RT_CLI_LIB" ]; then
     echo "Using pre-built $PION_RT_CLI_LIB (PION_SKIP_RT_TEST=1)"
   else
-    # libpionrt_cli.a = the verified pion_rt.o extracted directly from $PION_RT_LIB
-    # (never trusting a loose out/pion_rt.o that another build may have written) +
-    # a fresh pion_cli.o built with canonical host flags from scripts/build-runtime.sh.
+    # libpionrt_cli.a = the verified pion_rt.o and pion_math.o extracted directly
+    # from $PION_RT_LIB (never trusting a loose out/pion_rt.o that another build
+    # may have written) + a fresh pion_cli.o built with canonical host flags from
+    # scripts/build-runtime.sh.
     RT_OBJ="$TMP_DIR/pion_rt.o"
-    (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o)
+    MATH_OBJ="$TMP_DIR/pion_math.o"
+    (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o pion_math.o)
     RT_FLAGS="$(CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
     set -f
     # shellcheck disable=SC2086
     "${CC:-cc}" $RT_FLAGS -Wall -Wextra -Werror -c "$CLI_SRC" -o "$TMP_DIR/pion_cli.o"
     set +f
-    chmod 0644 "$RT_OBJ" "$TMP_DIR/pion_cli.o"
+    chmod 0644 "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
     cat "$TMP_DIR/pion_cli.o" > "$OUT_DIR/pion_cli.o.tmp.$$"
     mv -f "$OUT_DIR/pion_cli.o.tmp.$$" "$OUT_DIR/pion_cli.o"
     rm -f "$PION_RT_CLI_LIB.tmp.$$"
     if [ "$(uname -s)" = "Darwin" ]; then
-      ZERO_AR_DATE=1 ar rcs "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$TMP_DIR/pion_cli.o"
+      ZERO_AR_DATE=1 ar rcs "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
     else
-      ar rcsD "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$TMP_DIR/pion_cli.o"
+      ar rcsD "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
     fi
     mv -f "$PION_RT_CLI_LIB.tmp.$$" "$PION_RT_CLI_LIB"
   fi

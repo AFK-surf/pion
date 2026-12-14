@@ -92,6 +92,7 @@ for req in "$PIONC_BIN" "$QBE_BIN" "$RT_LIB" \
   "$ROOT_DIR/runtime/pion_wasm_rt.mjs" \
   "$ROOT_DIR/runtime/pion_wasm_rt_web.mjs" \
   "$ROOT_DIR/runtime/pion_rt.c" \
+  "$ROOT_DIR/runtime/pion_math.c" \
   "$ROOT_DIR/runtime/pion_rt.h" \
   "$ROOT_DIR/runtime/pion_prof.c" \
   "$ROOT_DIR/runtime/pion_prof.h"; do
@@ -117,6 +118,7 @@ fi
 cp "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PREFIX/share/pion/pion_wasm_rt.mjs"
 cp "$ROOT_DIR/runtime/pion_wasm_rt_web.mjs" "$PREFIX/share/pion/pion_wasm_rt_web.mjs"
 cp "$ROOT_DIR/runtime/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
+cp "$ROOT_DIR/runtime/pion_math.c" "$PREFIX/share/pion/runtime/pion_math.c"
 cp "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
 cp "$ROOT_DIR/runtime/pion_prof.c" "$PREFIX/share/pion/runtime/pion_prof.c"
 cp "$ROOT_DIR/runtime/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"

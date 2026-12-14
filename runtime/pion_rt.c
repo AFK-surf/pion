@@ -274,34 +274,6 @@ PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *fil
     }
 }
 
-PION_MINSIZE double pion_math_sqrt(double x) {
-    return sqrt(x);
-}
-
-PION_MINSIZE double pion_math_abs(double x) {
-    return fabs(x);
-}
-
-PION_MINSIZE double pion_math_floor(double x) {
-    return floor(x);
-}
-
-PION_MINSIZE double pion_math_ceil(double x) {
-    return ceil(x);
-}
-
-PION_MINSIZE double pion_math_sin(double x) {
-    return sin(x);
-}
-
-PION_MINSIZE double pion_math_cos(double x) {
-    return cos(x);
-}
-
-PION_MINSIZE double pion_math_pow(double x, double y) {
-    return pow(x, y);
-}
-
 /* Optional allocator overrides for runtime-owned allocations (slab chunks,
  * large RC objects, container backings, drop queues, scope/channel internals,
  * and internal I/O scratch). FFI raw pointers (`pion_ptr_alloc`/`pion_ptr_free`)
@@ -8291,4 +8263,13 @@ PION_IO_FN void pion_sleep_ms(void *w_ptr, int32_t ms) {
 
 #if defined(__clang__)
 #pragma clang attribute pop
+#endif
+
+/* The `pion_math_*` wrappers, the runtime's only libm users, live in
+ * pion_math.c: libpionrt.a archives them as their own member pion_math.o, so a
+ * program that never calls one links no libm (no ELF `DT_NEEDED libm.so.6`).
+ * A runtime built as one object (pionc's MSVC runtime object) defines
+ * PION_RT_WITH_MATH to compile them in here instead. */
+#ifdef PION_RT_WITH_MATH
+#include "pion_math.c"
 #endif

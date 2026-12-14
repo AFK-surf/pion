@@ -13,7 +13,7 @@ mkdir -p scripts runtime out bootstrap vendor/qbe
 for f in install package-release build-release build-pionc-release python win-arch toolchain; do
   [ ! -f "$root/scripts/$f.sh" ] || cp "$root/scripts/$f.sh" scripts/
 done
-for f in runtime/pion_wasm_rt.mjs runtime/pion_wasm_rt_web.mjs runtime/pion_rt.c runtime/pion_rt.h \
+for f in runtime/pion_wasm_rt.mjs runtime/pion_wasm_rt_web.mjs runtime/pion_rt.c runtime/pion_math.c runtime/pion_rt.h \
     runtime/pion_prof.c runtime/pion_prof.h LICENSE THIRD_PARTY_NOTICES.md vendor/qbe/LICENSE; do
   echo fixture > "$f"
 done

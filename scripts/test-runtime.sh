@@ -111,7 +111,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
             "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
             "$OUT_DIR/test_rt_tpc_o2" --tp-cache
             "$OUT_DIR/test_rt_tpc_o2" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_o2" --tl-st-enter
@@ -134,7 +134,7 @@ for f in --mix-over64 --mix-neg; do
 done
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
 PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
@@ -233,7 +233,7 @@ fi
 step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan" --tl-st-foreign
 "$OUT_DIR/test_rt_tsan" --tl-st-enter
@@ -249,7 +249,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
             "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_tsan" --tl-st-enter
@@ -264,7 +264,7 @@ fi
 step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-st-foreign
 "$OUT_DIR/test_rt_asan" --tl-st-enter
@@ -277,7 +277,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
             "$OUT_DIR/test_rt_tpc_asan" --tp-cache
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-foreign
             "$OUT_DIR/test_rt_tpc_asan" --tl-st-enter

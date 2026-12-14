@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the profiling runtime (SPEC.md §5.9): <out>/libpionrt_prof.a = pion_rt.c with
-# -DPION_PROF=1 + pion_prof.c, and <out>/libpionrt_cli_prof.a (the same plus <out>/pion_cli.o,
+# -DPION_PROF=1 + pion_prof.c + pion_math.c (the libm wrappers, their own member), and <out>/libpionrt_cli_prof.a (the same plus <out>/pion_cli.o,
 # when scripts/build-runtime.sh --cli left one there). One definition of its flags for
 # scripts/build-release.sh (every release package carries it) and scripts/install.sh.
 # Usage: sh scripts/build-prof-rt.sh --out-dir <dir> [--optional]
@@ -54,15 +54,17 @@ pion_ar() {
 }
 
 # What a failed (optional) build leaves must not be an older build's archive.
-rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
 # shellcheck disable=SC2086
 if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
      -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" &&
    "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
-     -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
-  pion_ar "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
+     -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o" &&
+   "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
+     -c "$ROOT_DIR/runtime/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"; then
+  pion_ar "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
   if [ -f "$OUT_DIR/pion_cli.o" ]; then
-    pion_ar "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
+    pion_ar "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
   fi
 elif [ "$OPTIONAL" -eq 1 ]; then
   echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
