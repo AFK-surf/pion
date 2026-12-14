@@ -1,0 +1,238 @@
+///| std/fetch system proxy (`use_system_proxy`): the proxy environment when it
+///| speaks for the URL, else the operating system's manual proxy settings,
+///| read by `csrc/sysproxy.c` (macOS `CFNetworkCopySystemProxySettings`,
+///| Windows `WinHttpGetIEProxyConfigForCurrentUser`, both loaded at run time;
+///| nothing elsewhere) as one text, `<proxy list>\n<bypass list>` in WinHTTP
+///| syntax, which the pure functions here parse.
+
+import "http"
+
+extern "C" fn c_fetch_sysproxy() -> Ptr = "pion_fetch_sysproxy"
+
+/// Picks the proxy like `use_env_proxy` when the environment speaks for the
+/// URL (a proxy variable for its scheme or `all_proxy` is set, empty
+/// included, or `no_proxy` exempts the host: see `proxy_from_system_impl`),
+/// else from the operating system's manual proxy settings: on macOS the
+/// HTTP / HTTPS proxies of the active network service and their exceptions
+/// list (System Settings, Network, Proxies), on Windows the current user's
+/// proxy (Internet Options) or, without one, WinHTTP's default
+/// (`netsh winhttp set proxy`); elsewhere no system proxy (a direct
+/// connection). Automatic configuration (PAC scripts, WPAD) is not
+/// evaluated. The settings are read at each `send`, loaded at run time
+/// (`dlopen` / `LoadLibraryExW`), so a program links no system framework
+/// and one that never calls this links none of it. Undo with `no_proxy`.
+pub fn use_system_proxy(req : Request) -> Unit {
+  req.proxy = Some(
+    fn(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Option[Route], FetchError] {
+      let sys = proxy_from_system_impl(u, fn(k : String) -> Option[String] { env_get(w, k) }, system_proxy_settings)
+      match lift(sys, ErrorKind::Proxy)? {
+        Some(px) => Ok(Some(route_via(w, u, px, verify, cto, d)?))
+        None => Ok(None)
+      }
+    },
+  )
+}
+
+/// The operating system's settings as `<proxy list>\n<bypass list>` (`""`
+/// when there are none or they cannot be read).
+fn system_proxy_settings() -> String {
+  let p = c_fetch_sysproxy()
+  if ptr_is_null(p) {
+    return ""
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  s
+}
+
+/// `use_system_proxy`'s choice for `target` (pure): the environment decides
+/// when it speaks for the URL (`proxy_from_env_impl`: a proxy variable for
+/// the scheme or `all_proxy`, an empty one meaning a direct connection, and
+/// `no_proxy` exempting the host); only when none is set is `system()`
+/// called and its settings used (`system_proxy_impl`).
+pub fn proxy_from_system_impl(
+  target : Url,
+  env : (String) -> Option[String],
+  system : () -> String,
+) -> Result[Option[Url], String] {
+  match env_choice(target, env) {
+    EnvSetting::Value(v) => Ok(Some(parse_proxy_url(v)?))
+    EnvSetting::Disabled => Ok(None)
+    EnvSetting::Unset => system_proxy_impl(target, system())
+  }
+}
+
+/// The proxy for `target` from system settings `settings` =
+/// `<proxy list>\n<bypass list>` (pure): `None` when the bypass list matches
+/// the host (`sysproxy_bypass_matches`) or the list names no proxy for the
+/// URL's scheme (`parse_winhttp_proxy_list`).
+pub fn system_proxy_impl(target : Url, settings : String) -> Result[Option[Url], String] {
+  let nl = settings.index_of("\n")
+  let list = if nl >= 0 { settings.slice(0, nl) } else { settings }
+  let bypass = if nl >= 0 { settings.slice(nl + 1, settings.length()) } else { "" }
+  if sysproxy_bypass_matches(bypass, target.host) {
+    return Ok(None)
+  }
+  match parse_winhttp_proxy_list(list, target.scheme) {
+    Some(hp) => Ok(Some(parse_proxy_url(hp)?))
+    None => Ok(None)
+  }
+}
+
+/// The entries of a WinHTTP list: separated by `;` or blanks.
+fn sysproxy_entries(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let parts = s.replace("\t", ";").replace(" ", ";").replace("\r", ";").replace("\n", ";").split(";")
+  let mut i = 0
+  while i < parts.length() {
+    let e = parts[i].trim()
+    if e.length() > 0 {
+      out.push(e)
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// The `host:port` a WinHTTP proxy list gives for `scheme` (pure): entries
+/// separated by `;` or blanks, each `scheme=host[:port]` for one scheme or a
+/// bare `host[:port]` for every scheme, the scheme's own entry winning
+/// whatever the order (`http=p1:8080;https=p2:8443`, `p:3128`). A value may
+/// carry an `http://` prefix; other prefixes (`socks=`, `https://`) are
+/// skipped, as are empty values. A missing port is 80 (WinHTTP's default).
+/// macOS settings arrive in the same form.
+pub fn parse_winhttp_proxy_list(list : String, scheme : String) -> Option[String] {
+  let es = sysproxy_entries(list)
+  let mut own : Option[String] = None
+  let mut any : Option[String] = None
+  let mut i = 0
+  while i < es.length() {
+    let e = es[i]
+    let eq = e.index_of("=")
+    if eq >= 0 {
+      if own is None && http::ascii_lower(e.slice(0, eq).trim()) == scheme {
+        own = proxy_hostport(e.slice(eq + 1, e.length()).trim())
+      }
+    } else if any is None {
+      any = proxy_hostport(e)
+    }
+    i = i + 1
+  }
+  match own {
+    Some(hp) => Some(hp)
+    None => any
+  }
+}
+
+/// `host[:port]` of one WinHTTP proxy value, the port defaulting to 80.
+fn proxy_hostport(v : String) -> Option[String] {
+  let mut t = v
+  let sep = t.index_of("://")
+  if sep >= 0 {
+    if http::ascii_lower(t.slice(0, sep)) != "http" {
+      return None
+    }
+    t = t.slice(sep + 3, t.length())
+  }
+  while t.ends_with("/") {
+    t = t.slice(0, t.length() - 1)
+  }
+  if t.length() == 0 || t.starts_with(":") {
+    return None
+  }
+  let has_port = if t.starts_with("[") {
+    t.contains("]") && t.slice(t.index_of("]"), t.length()).contains(":")
+  } else {
+    t.contains(":")
+  }
+  Some(if has_port { t } else { t + ":80" })
+}
+
+/// True when a system bypass list (WinHTTP `lpszProxyBypass`, the macOS
+/// exceptions list) exempts `host` (pure; case ignored). Entries are
+/// separated by `;`, `,` or blanks: `<local>` matches a host name without a
+/// dot (not an IP literal); an entry with `*` is a pattern in which `*`
+/// matches any run of characters (`*.example.com`: its subdomains only,
+/// `10.*`, `*`); `.example.com` matches the name and its subdomains; an
+/// entry with `/` is an IPv4 or IPv6 CIDR range, a short IPv4 network padded
+/// with zeros (macOS `169.254/16`); anything else matches the host exactly
+/// (an IPv6 literal with or without brackets).
+pub fn sysproxy_bypass_matches(bypass : String, host : String) -> Bool {
+  let h = http::ascii_lower(host)
+  let es = sysproxy_entries(bypass.replace(",", ";"))
+  let mut i = 0
+  while i < es.length() {
+    let mut e = http::ascii_lower(es[i])
+    if e == "<local>" {
+      if !h.contains(".") && !h.contains(":") {
+        return true
+      }
+    } else {
+      if e.starts_with("[") && e.contains("]") {
+        e = e.slice(1, e.index_of("]")) + e.slice(e.index_of("]") + 1, e.length())
+      }
+      if e.contains("*") {
+        if glob_match(e, h) {
+          return true
+        }
+      } else if e.contains("/") {
+        if cidr_match(h, pad_ipv4_net(e)) {
+          return true
+        }
+      } else if e.starts_with(".") {
+        if h == e.slice(1, e.length()) || h.ends_with(e) {
+          return true
+        }
+      } else if h == e {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// `a.b/n` -> `a.b.0.0/n` (an IPv4 network written short); other entries as
+/// they are.
+fn pad_ipv4_net(e : String) -> String {
+  let slash = e.index_of("/")
+  let mut net = e.slice(0, slash)
+  if net.contains(":") || net.length() == 0 {
+    return e
+  }
+  let mut dots = net.split(".").length()
+  while dots < 4 {
+    net = net + ".0"
+    dots = dots + 1
+  }
+  net + e.slice(slash, e.length())
+}
+
+/// `*` matches any run of characters (none included); every other character
+/// itself.
+fn glob_match(p : String, s : String) -> Bool {
+  let mut pi = 0
+  let mut si = 0
+  let mut star = -1
+  let mut mark = 0
+  while si < s.length() {
+    if pi < p.length() && p.code_unit_at(pi) == 42 {
+      star = pi
+      pi = pi + 1
+      mark = si
+    } else if pi < p.length() && p.code_unit_at(pi) == s.code_unit_at(si) {
+      pi = pi + 1
+      si = si + 1
+    } else if star >= 0 {
+      pi = star + 1
+      mark = mark + 1
+      si = mark
+    } else {
+      return false
+    }
+  }
+  while pi < p.length() && p.code_unit_at(pi) == 42 {
+    pi = pi + 1
+  }
+  pi == p.length()
+}
