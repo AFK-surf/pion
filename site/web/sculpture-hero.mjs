@@ -1426,6 +1426,11 @@ void main() {
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
+function smoothstep01(e0, e1, x) {
+  const k = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return k * k * (3 - 2 * k);
+}
+
 function halton(index, base) {
   let f = 1.0, r = 0.0, i = index;
   while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
@@ -1930,8 +1935,11 @@ export async function mountHeroSculpture({
 
   // Interactive & cinematic state
   let voidTarget = 0, voidCur = 0, voidVel = 0;
-  let lightTarget = [0.08, -0.05], lightCur = [0.08, -0.05], lightVel = [0, 0];
+  const REST_LIGHT = [0.08, -0.05];
+  let lightTarget = [REST_LIGHT[0], REST_LIGHT[1]], lightCur = [REST_LIGHT[0], REST_LIGHT[1]], lightVel = [0, 0];
   let ambientT = 0;
+  // Ambient clock of the floating sculpture: it only advances in deep space, so the grounded ring never drifts.
+  let floatT = 0;
   let paused = false;
   let firstFrameMs = 0;
   let deterministicMode = false;
@@ -2007,6 +2015,7 @@ export async function mountHeroSculpture({
         }
       }
       [voidCur, voidVel] = springStep(voidCur, voidVel, voidTarget, 7.5, dt);
+      floatT += dt * smoothstep01(0.18, 0.88, voidCur);
       if (W) {
         W.brand_tick(dt, voidTarget, lightTarget[0], lightTarget[1], 0);
         lightCur[0] = W.brand_get(3);
@@ -2037,16 +2046,24 @@ export async function mountHeroSculpture({
     // Ring and mountain stay 100% physically locked together during portal exit (ZERO separate zoom/spin!)
     const zoom = baseZoom + (isNarrow ? 0.14 : 0.50) * voidCur;
 
-    const t = ambientT;
-    const ambSpin = t * 0.11 + Math.sin(t * 0.19) * 0.03;
+    // Grounded in the daylight valley (voidCur 0) the ring is part of the landscape: no ambient sway, no pointer
+    // rotation or translation, no light sweep. floatSpace eases the floating, pointer-reactive sculpture back in
+    // only as the scene rolls into deep space.
+    const floatSpace = smoothstep01(0.18, 0.88, voidCur);
+    const t = floatT;
+    // Wrapped so easing back from a long deep-space visit turns the ring at most half a revolution.
+    const ambSpinRaw = t * 0.11 + Math.sin(t * 0.19) * 0.03;
+    const ambSpin = ambSpinRaw - 2.0 * Math.PI * Math.round(ambSpinRaw / (2.0 * Math.PI));
     const ambYaw = Math.sin(t * 0.17) * 0.11 + Math.sin(t * 0.26 + 1.4) * 0.04;
     const ambPitch = Math.sin(t * 0.13 + 0.6) * 0.055;
 
-    const effLx = lightCur[0];
-    const effLy = lightCur[1];
-    const yaw = 0.04 + effLx * 0.22 + ambYaw;
-    const pitch = 0.02 + effLy * 0.14 + ambPitch;
-    const spin = ambSpin + voidCur * 0.85;
+    // Every pass reads this one stage light, so the ring anchor (Pass 1 and Pass 2), the background parallax,
+    // the environment dome and the sculpture shading all hold the resting light while grounded.
+    const effLx = REST_LIGHT[0] + (lightCur[0] - REST_LIGHT[0]) * floatSpace;
+    const effLy = REST_LIGHT[1] + (lightCur[1] - REST_LIGHT[1]) * floatSpace;
+    const yaw = 0.04 + effLx * 0.22 + ambYaw * floatSpace;
+    const pitch = 0.02 + effLy * 0.14 + ambPitch * floatSpace;
+    const spin = (ambSpin + voidCur * 0.85) * floatSpace;
 
     // Day/dark lighting transitions smoothly in sync with the black-hole singularity expansion
     const dayMix = Math.max(0.0, Math.min(1.0, 1.0 - voidCur));
@@ -2063,6 +2080,7 @@ export async function mountHeroSculpture({
     const anchorY = offY + effLy * 0.030;
     const shiftX = anchorX * (tw / minDim) * 0.5;
     const shiftY = anchorY * 0.5;
+    ctx.ringPose = { anchorX, anchorY, yaw, pitch, spin, floatSpace };
     if (!ctx.prevInvRot) {
       ctx.prevInvRot = inv;
       ctx.prevShift = [shiftX, shiftY];
@@ -2455,6 +2473,7 @@ export async function mountHeroSculpture({
         p95FrameMs: +p95.toFixed(2),
         frames: ctx.frameIdx,
         voidCur: +voidCur.toFixed(3),
+        ring: ctx.ringPose ? { ...ctx.ringPose } : null,
         wormL0: +wormL0.toFixed(3),
         wormholeActive,
         portalOpen: wormholeActive ? +(Math.min(1, wormElapsed / 1.85)).toFixed(3) : 1,
