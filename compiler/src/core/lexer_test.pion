@@ -433,3 +433,55 @@ test "lexer: \\xHH is one raw byte and never aliases U+E080..U+E0FF scalars" {
   ]
   assert_eq(got.join(" "), want.join(" "))
 }
+
+///|
+test "lexer: class-table dispatch keeps prefixes, interpolation braces and blank runs" {
+  // `b'` starts a byte literal while `b` / `bx` stay identifiers; blanks of
+  // every kind advance the column (counted in bytes); `.` / `:` split from
+  // `..` / `::`; a `{` / `}` pair inside an interpolation stays a block before
+  // its closing `}`.
+  let src = "b'x' bx b.c\t \r::\n  x.y..z \"a\\{ {1} }b\" é"
+  let lr = lex("cls.pion", src)
+  let got : Array[String] = []
+  for t in lr.tokens {
+    got.push(t.span.line.to_string() + ":" + t.span.col.to_string() + ":" + t.raw)
+  }
+  let want = [
+    "1:1:b'x'", "1:6:bx", "1:9:b", "1:10:.", "1:11:c", "1:15:::",
+    "2:3:x", "2:4:.", "2:5:y", "2:6:..", "2:8:z", "2:10:\"a\\{", "2:15:{",
+    "2:16:1", "2:17:}", "2:19:}b\"", "2:23:é", "2:25:",
+  ]
+  assert_eq(got.join(" "), want.join(" "))
+  assert_eq(lr.diagnostics.length(), 1)
+  // Equal identifiers lex to equal text however often they repeat.
+  let rep = lex_raw("rep.pion", "alpha beta alpha beta_2 alpha")
+  assert_eq(rep.tokens[0].val_str, "alpha")
+  assert_eq(rep.tokens[2].val_str, "alpha")
+  assert_eq(rep.tokens[3].val_str, "beta_2")
+  assert_eq(rep.tokens[4].val_str, "alpha")
+}
+
+///|
+test "lexer: repeated identifiers keep their own text and empty input lexes to EOF" {
+  // 3000 distinct names, twice: every token carries its own text.
+  let sb = StringBuilder()
+  let mut round = 0
+  while round < 2 {
+    let mut i = 0
+    while i < 3000 {
+      sb.write_string("name_" + i.to_string() + " ")
+      i = i + 1
+    }
+    round = round + 1
+  }
+  let r = lex_raw("evict.pion", sb.to_string())
+  assert_eq(r.tokens.length(), 6001)
+  let mut j = 0
+  while j < 6000 {
+    assert_eq(r.tokens[j].val_str, "name_" + (j % 3000).to_string())
+    j = j + 1
+  }
+  // No identifier at all: only the end-of-file token.
+  assert_eq(lex_raw("empty.pion", "").tokens.length(), 1)
+  assert_eq(lex_raw("blank.pion", "  \n\t// only a comment\n").tokens.length(), 1)
+}
