@@ -769,6 +769,82 @@ void pion_os_exit(int32_t code) {
     exit(code);
 }
 
+/* ---- User home directory (dynamic shell32/ole32 lookup) ------------------- */
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#define PION_KF_FLAG_DONT_VERIFY 0x00004000u
+
+typedef struct {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t Data4[8];
+} PionKnownFolderGuid;
+
+typedef HRESULT(WINAPI *sh_get_known_folder_path_fn)(const void *rfid, DWORD dwFlags, HANDLE hToken,
+                                                     WCHAR **ppszPath);
+typedef void(WINAPI *co_task_mem_free_fn)(void *pv);
+
+static INIT_ONCE g_known_folder_once = INIT_ONCE_STATIC_INIT;
+static sh_get_known_folder_path_fn g_sh_get_known_folder_path = NULL;
+static co_task_mem_free_fn g_co_task_mem_free = NULL;
+static DWORD g_known_folder_err = 0;
+
+static BOOL CALLBACK known_folder_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    HMODULE shell32 = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!shell32) {
+        g_known_folder_err = GetLastError();
+        return TRUE;
+    }
+    HMODULE ole32 = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ole32) {
+        g_known_folder_err = GetLastError();
+        return TRUE;
+    }
+    FARPROC p_sh = GetProcAddress(shell32, "SHGetKnownFolderPath");
+    FARPROC p_free = GetProcAddress(ole32, "CoTaskMemFree");
+    if (!p_sh || !p_free) {
+        g_known_folder_err = GetLastError();
+        return TRUE;
+    }
+    g_sh_get_known_folder_path = (sh_get_known_folder_path_fn)(void (*)(void))p_sh;
+    g_co_task_mem_free = (co_task_mem_free_fn)(void (*)(void))p_free;
+    return TRUE;
+}
+
+char *pion_os_user_home_dir(char *err_buf, int32_t err_cap) {
+    /* FOLDERID_Profile = {5E6C858F-0E22-4760-9AFE-EA3317B67173} */
+    static const PionKnownFolderGuid kFolderIdProfile = {
+        0x5E6C858Fu, 0x0E22u, 0x4760u, {0x9Au, 0xFEu, 0xEAu, 0x33u, 0x17u, 0xB6u, 0x71u, 0x73u}
+    };
+    (void)InitOnceExecuteOnce(&g_known_folder_once, known_folder_init, NULL, NULL);
+    if (!g_sh_get_known_folder_path || !g_co_task_mem_free) {
+        set_err_k(err_buf, err_cap, PION_IOERR_NOT_FOUND, (int64_t)g_known_folder_err,
+                  "user_home_dir: SHGetKnownFolderPath unavailable");
+        return NULL;
+    }
+    WCHAR *wpath = NULL;
+    HRESULT hr = g_sh_get_known_folder_path(&kFolderIdProfile, PION_KF_FLAG_DONT_VERIFY, NULL, &wpath);
+    if (FAILED(hr) || !wpath || wpath[0] == L'\0') {
+        if (wpath) g_co_task_mem_free(wpath);
+        set_err_k(err_buf, err_cap, PION_IOERR_NOT_FOUND, (int64_t)(uint32_t)hr,
+                  "user_home_dir: home directory not found");
+        return NULL;
+    }
+    char *out = wide_to_utf8(wpath);
+    g_co_task_mem_free(wpath);
+    if (!out) {
+        set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
+        return NULL;
+    }
+    return out;
+}
+
 /* ---- System information --------------------------------------------------- */
 int32_t pion_os_name_id(void) {
     return 4;

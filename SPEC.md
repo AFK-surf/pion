@@ -4052,6 +4052,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `home_dir` returns `$HOME` as set.
     A non-empty `$XDG_*_HOME` that is not absolute is `InvalidInput` ("path in $XDG_CONFIG_HOME is relative");
     with neither it is `NotFound` ("neither $XDG_CONFIG_HOME nor $HOME are defined").
+  - `user_home_dir(w) -> Result[String, IoError]` prefers non-empty `$HOME` (Windows `%USERPROFILE%`) and falls back to the OS user profile when unset or empty: POSIX `getpwuid_r(getuid(), ...)` (initial size `sysconf(_SC_GETPW_R_SIZE_MAX)` or 16 KiB, doubling on `ERANGE` up to 1 MiB);
+    Windows `SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, ...)` + `CoTaskMemFree` resolved once via `InitOnceExecuteOnce` + `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` / `GetProcAddress` on `shell32.dll` and `ole32.dll` (zero static imports).
+    Returns `NotFound` when neither yields a non-empty path;
+    `home_dir` keeps its pure environment-variable contract.
   - System information: `os_name() -> String` (pure, compile target: `"linux"` / `"macos"` / `"windows"` / `"ios"` / `"android"`), `arch() -> String` (pure: `"x86_64"` / `"aarch64"` / `"riscv64"`), `os_version(w) -> Result[String, IoError]` (macOS / iOS `sysctlbyname("kern.osproductversion")`, e.g. `"15.2"`, falling back to `uname` release;
     Linux / Android `uname` release, the kernel version;
     Windows `"<major>.<minor>.<build>"` from `RtlGetVersion`, looked up with `GetProcAddress(GetModuleHandleW(L"ntdll.dll"))` so the import table does not grow), `hostname(w) -> Result[String, IoError]` (`gethostname` / `GetComputerNameExW(ComputerNameDnsHostname)`), `cpu_count(w) -> Int` (≥ 1: Linux / Android `sched_getaffinity` + `CPU_COUNT`, falling back to `sysconf(_SC_NPROCESSORS_ONLN)`, which macOS / iOS use;
@@ -4250,7 +4254,9 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     other reparse points, e.g. cloud placeholders, report their file / directory kind). A missing path is `Err`;
     directories report `size = 0` on Windows.
   - Directories: `create_dir(w, path) -> Result[Bool, IoError]` creates one level (`mkdir(path, MODE_DIR)` / `CreateDirectoryW`): `Ok(true)` created by this call, `Ok(false)` something — directory, file or link — already exists there (`EEXIST` / `ERROR_ALREADY_EXISTS`;
-    the `pion_fs_mkdir_excl_status` contract), `Err` otherwise (missing parent, permission, ...). `remove_dir(w, path)` removes an empty directory (`rmdir`;
+    the `pion_fs_mkdir_excl_status` contract), `Err` otherwise (missing parent, permission, ...).
+    `create_dir_mode(w, path, mode : Int) -> Result[Bool, IoError]` validates `mode` in `0..=0o7777` (else `InvalidInput`) and creates one directory with that mode in a single `mkdir(path, mode)` call (Windows validates `mode` and calls `CreateDirectoryW`): `Ok(true)` created, `Ok(false)` a directory already exists there, `AlreadyExists` when a non-directory occupies `path`.
+    `remove_dir(w, path)` removes an empty directory (`rmdir`;
     Windows opens the entry with `FILE_FLAG_OPEN_REPARSE_POINT` and deletes it through the handle, read-only included). `remove_file(w, path)` removes a file or a symlink, never its target (`unlink`;
     Windows deletes through a handle with `FileDispositionInfoEx` `DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE` — the name goes away at once even while others hold the file open — falling back on older systems to clearing `FILE_ATTRIBUTE_READONLY` and `FileDispositionInfo`;
     directory symlinks and junctions are removed too);
@@ -4297,6 +4303,15 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     | every other bit: group / other, execute, setuid / setgid / sticky | ignored | — |
 
     Making a file executable (`0o755`) is therefore a no-op on Windows beyond clearing read-only: executability there comes from the name (`stat(...).is_exec`). A read-only directory attribute does not stop Windows from creating or deleting entries in it.
+  - `set_times(w, path, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, IoError]` sets access and modification timestamps in Unix epoch milliseconds (aligned with `Metadata.mtime_ms`;
+    negative timestamps before 1970 use floor division so `tv_nsec` stays in `0..999_999_999`), following a final symlink: POSIX `utimensat(AT_FDCWD, path, ts, 0)`;
+    Windows `CreateFileW(FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)` + `SetFileTime` (works for both files and directories;
+    timestamps `<= -11644473600000` or past the `FILETIME` upper bound return `InvalidInput`).
+    A trailing separator requires a directory (`NotADirectory` otherwise).
+  - `disk_free(w, path) -> Result[DiskSpace, IoError]` returns `DiskSpace { available_bytes : Int64, free_bytes : Int64, total_bytes : Int64 }` for the filesystem containing `path` (saturated at `Int64::max_value()`): macOS / iOS `statfs` (64-bit block counts);
+    other POSIX `statvfs` (`unit = f_frsize ? f_frsize : f_bsize`, clamping negative / wrapped `f_bavail` to `0`);
+    Windows `GetDiskFreeSpaceExW` (resolving regular files, cross-volume symlinks and UNC roots via `GetFinalPathNameByHandleW` + `GetVolumePathNameW`).
+    A trailing separator on a non-directory returns `NotADirectory`.
   - `read_link(w, path) -> Result[String, IoError]` (Go `os.Readlink`, Rust `fs::read_link`) returns a symlink's target exactly as stored (one hop, not resolved;
     relative targets stay relative), acting on the link itself (trailing separators dropped). Not a link (a file, a directory) is `InvalidInput` (POSIX `EINVAL`;
     Windows `ERROR_NOT_A_REPARSE_POINT`, reclassified). POSIX `readlink` with a growing buffer (up to 1 MiB). Windows opens the entry with `FILE_FLAG_OPEN_REPARSE_POINT` and reads it with `FSCTL_GET_REPARSE_POINT`: symlinks (`IO_REPARSE_TAG_SYMLINK`) and directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) both answer, as in Go: a relative symlink's substitute name as stored, an absolute one or a junction without the NT prefix (`\??\C:\x` → `C:\x`, `\??\UNC\host\share` → `\\host\share`);

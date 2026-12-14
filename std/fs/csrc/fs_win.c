@@ -685,6 +685,198 @@ int32_t pion_fs_std_mkdir(const char *path, int32_t len, int32_t mode, char *err
     return rc;
 }
 
+/* Resolves `wp` (when it exists and may be a reparse point) to whether its
+ * target is a real directory: 1 if directory (or link to directory), 0 if
+ * non-directory or dangling link. */
+static int wpath_target_is_dir(const WCHAR *wp) {
+    DWORD a = GetFileAttributesW(wp);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    int is_dir = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) &&
+                 (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    CloseHandle(h);
+    return is_dir;
+}
+
+int32_t pion_fs_std_mkdir_mode(const char *path, int32_t len, int32_t mode, char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    if (mode < 0 || mode > 07777) {
+        free(wp);
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mode must be within 0..0o7777");
+        return -1;
+    }
+    int32_t rc = 0;
+    if (!CreateDirectoryW(wp, NULL)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_ALREADY_EXISTS && wpath_target_is_dir(wp)) {
+            rc = 1;
+        } else {
+            set_win_err(err_buf, err_cap, "CreateDirectoryW failed", e);
+            fix_below_file(err_buf, err_cap, wp, e);
+            rc = -1;
+        }
+    }
+    free(wp);
+    return rc;
+}
+
+/* Milliseconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
+ * `ms <= -FS_EPOCH_DIFF_MS` is rejected so `ticks` is always >= 10000 (> 0)
+ * and never hits NT's 0-means-unchanged sentinel in SetFileTime. */
+#define FS_EPOCH_DIFF_MS 11644473600000LL
+#define FS_MAX_UNIX_MS ((INT64_MAX / 10000LL) - FS_EPOCH_DIFF_MS)
+
+static int ms_to_filetime(int64_t ms, FILETIME *ft) {
+    if (ms <= -FS_EPOCH_DIFF_MS || ms > FS_MAX_UNIX_MS) return 0;
+    uint64_t ticks = (uint64_t)(ms + FS_EPOCH_DIFF_MS) * 10000ULL;
+    ft->dwLowDateTime = (DWORD)(ticks & 0xFFFFFFFFULL);
+    ft->dwHighDateTime = (DWORD)(ticks >> 32);
+    return 1;
+}
+
+int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
+                              char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    FILETIME aft, mft;
+    if (!ms_to_filetime(atime_ms, &aft) || !ms_to_filetime(mtime_ms, &mft)) {
+        free(wp);
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
+        return -1;
+    }
+    HANDLE h = CreateFileW(wp, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "open failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
+        return -1;
+    }
+    free(wp);
+    BOOL ok = SetFileTime(h, NULL, &aft, &mft);
+    DWORD e = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        set_win_err(err_buf, err_cap, "SetFileTime failed", e);
+        return -1;
+    }
+    return 0;
+}
+
+static int64_t clamp_u64_i64(uint64_t v) {
+    return v > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)v;
+}
+
+/* Queries GetDiskFreeSpaceExW for the volume containing an opened handle `h`
+ * (following symlinks / mount points / UNC shares via GetFinalPathNameByHandleW
+ * + GetVolumePathNameW, falling back to parent directory if GetVolumePathNameW
+ * fails). Returns 1 on success, 0 on failure (leaving `*err` updated if a
+ * Win32 call failed). */
+static int disk_free_from_handle(HANDLE h, ULARGE_INTEGER *avail, ULARGE_INTEGER *total,
+                                 ULARGE_INTEGER *free_bytes, DWORD *err) {
+    DWORD cap = 260;
+    WCHAR *wbuf = NULL;
+    DWORD n = 0;
+    for (;;) {
+        WCHAR *nb = (WCHAR *)realloc(wbuf, (size_t)cap * sizeof(WCHAR));
+        if (!nb) {
+            free(wbuf);
+            *err = ERROR_NOT_ENOUGH_MEMORY;
+            return 0;
+        }
+        wbuf = nb;
+        n = GetFinalPathNameByHandleW(h, wbuf, cap, FILE_NAME_NORMALIZED);
+        if (n == 0) {
+            *err = GetLastError();
+            free(wbuf);
+            return 0;
+        }
+        if (n < cap) break;
+        if (n > (1u << 20)) {
+            free(wbuf);
+            return 0;
+        }
+        cap = n + 1;
+    }
+    WCHAR *src = wbuf;
+    DWORD slen = n;
+    if (slen >= 8 && memcmp(src, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR)) == 0) {
+        src += 6;
+        slen -= 6;
+        src[0] = L'\\';
+    } else if (slen >= 4 && memcmp(src, L"\\\\?\\", 4 * sizeof(WCHAR)) == 0) {
+        src += 4;
+        slen -= 4;
+    }
+    int ok = 0;
+    DWORD vcap = slen + 2;
+    if (vcap < MAX_PATH + 2) vcap = MAX_PATH + 2;
+    WCHAR *vol = (WCHAR *)malloc((size_t)vcap * sizeof(WCHAR));
+    if (vol) {
+        if (GetVolumePathNameW(src, vol, vcap) && GetDiskFreeSpaceExW(vol, avail, total, free_bytes)) {
+            ok = 1;
+        }
+        free(vol);
+    }
+    if (!ok) {
+        /* Fallback: parent directory (with trailing backslash). */
+        DWORD p = slen;
+        while (p > 0 && src[p - 1] != L'\\' && src[p - 1] != L'/') p--;
+        if (p > 0) {
+            src[p] = L'\0';
+            if (GetDiskFreeSpaceExW(src, avail, total, free_bytes)) {
+                ok = 1;
+            } else {
+                *err = GetLastError();
+            }
+        }
+    }
+    free(wbuf);
+    return ok;
+}
+
+/* `out` (3 x int64): available_bytes, free_bytes, total_bytes. */
+int32_t pion_fs_std_disk_free(const char *path, int32_t len, int64_t *out,
+                              char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    ULARGE_INTEGER avail, total, free_bytes;
+    int ok = GetDiskFreeSpaceExW(wp, &avail, &total, &free_bytes) ? 1 : 0;
+    DWORD e = ok ? 0 : GetLastError();
+    int has_trailing_sep = (len > 0 && (path[len - 1] == '/' || path[len - 1] == '\\'));
+    if (!ok && !has_trailing_sep) {
+        HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD fe = e;
+            ok = disk_free_from_handle(h, &avail, &total, &free_bytes, &fe);
+            CloseHandle(h);
+            if (!ok) e = fe;
+        }
+    }
+    if (!ok) {
+        set_win_err(err_buf, err_cap, "GetDiskFreeSpaceExW failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
+        return -1;
+    }
+    free(wp);
+    out[0] = clamp_u64_i64((uint64_t)avail.QuadPart);
+    out[1] = clamp_u64_i64((uint64_t)free_bytes.QuadPart);
+    out[2] = clamp_u64_i64((uint64_t)total.QuadPart);
+    return 0;
+}
+
 int32_t pion_fs_std_rmdir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     return delete_path(path, len, 1, err_buf, err_cap);
 }
