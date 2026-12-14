@@ -561,7 +561,48 @@ pub fn cas_is_safe_key(ek : String) -> Bool {
 
 ///|
 fn cas_starts_with(s : String, pref : String) -> Bool {
-  s.length() >= pref.length() && slice_str(s, 0, pref.length()) == pref
+  cas_region_eq(s, 0, pref)
+}
+
+///|
+/// `s[at, at + lit.length())` equals `lit`, compared code unit by code unit
+/// without slicing (false when the range runs past either end of `s`).
+fn cas_region_eq(s : String, at : Int, lit : String) -> Bool {
+  let m = lit.length()
+  if at < 0 || at + m > s.length() {
+    return false
+  }
+  let mut i = 0
+  while i < m {
+    if s.code_unit_at(at + i) != lit.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `s[at, s.length())` equals `lit` (no slicing).
+fn cas_tail_is(s : String, at : Int, lit : String) -> Bool {
+  s.length() - at == lit.length() && cas_region_eq(s, at, lit)
+}
+
+///|
+/// `s[start, end)` is non-empty and all ASCII digits (no slicing).
+fn cas_is_ascii_digit_range(s : String, start : Int, end : Int) -> Bool {
+  if start < 0 || end > s.length() || end <= start {
+    return false
+  }
+  let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 ///|
@@ -582,7 +623,7 @@ fn cas_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
 
 ///|
 fn cas_ends_with(s : String, suf : String) -> Bool {
-  s.length() >= suf.length() && slice_str(s, s.length() - suf.length(), s.length()) == suf
+  cas_region_eq(s, s.length() - suf.length(), suf)
 }
 
 ///|
@@ -709,7 +750,7 @@ pub fn cas_key_buckets(ek : String) -> Array[String] {
 /// finished artifact whose name merely contains `.tmp.` (a package
 /// `report.tmp.old` gives `bin/report.tmp.old_<16 hex>`) is never taken for
 /// one: `<final>.tmp.<tag>` (`drv_tmp_path`, `<tag>` a `drv_tmp_tag` with its
-/// optional suffix, `cas_is_tmp_tag_tail`), the staging directories
+/// optional suffix, `cas_is_tmp_tag_tail_from`), the staging directories
 /// `.pion_ld.<pid>.<seq>` / `.pion_ws.<pid>.<seq>` / `.reaping.<n>[.<n>...]`,
 /// and the names older compilers wrote before every temporary went through
 /// `drv_tmp_path` (`<x>.s.<tag>`, `<x>.ssa.<tag>`, `<x>.raw.<tag>`,
@@ -719,7 +760,7 @@ pub fn cas_is_transient_name(name : String) -> Bool {
   cas_is_dotted_digits_after(name, ".pion_ld.", 2) ||
   cas_is_dotted_digits_after(name, ".pion_ws.", 2) ||
   cas_is_dotted_digits_after(name, ".reaping.", 0) ||
-  (cas_starts_with(name, ".pion_uc.") && cas_is_tmp_tag_tail(slice_str(name, 9, name.length()))) ||
+  (cas_starts_with(name, ".pion_uc.") && cas_is_tmp_tag_tail_from(name, 9)) ||
   cas_is_tmp_name_with(name, ".tmp.") ||
   cas_is_tmp_name_with(name, ".s.") ||
   cas_is_tmp_name_with(name, ".ssa.") ||
@@ -758,13 +799,13 @@ fn cas_is_dotted_digits_after(name : String, prefix : String, groups : Int) -> B
   if !cas_starts_with(name, prefix) {
     return false
   }
-  let rest = slice_str(name, prefix.length(), name.length())
+  let len = name.length()
   let mut n = 0
-  let mut start = 0
-  let mut i = 0
-  while i <= rest.length() {
-    if i == rest.length() || rest.code_unit_at(i) == 46 {
-      if !cas_is_ascii_digits(slice_str(rest, start, i)) {
+  let mut start = prefix.length()
+  let mut i = start
+  while i <= len {
+    if i == len || name.code_unit_at(i) == 46 {
+      if !cas_is_ascii_digit_range(name, start, i) {
         return false
       }
       n = n + 1
@@ -776,13 +817,16 @@ fn cas_is_dotted_digits_after(name : String, prefix : String, groups : Int) -> B
 }
 
 ///|
-/// `name` is `<x><mid><tag tail>` for its last `mid` (`x` non-empty).
+/// `name` is `<x><mid><tag tail>` for its last `mid` (`x` non-empty). Every
+/// `mid` starts with `.`, so a position is compared in full only at a dot;
+/// nothing is sliced (the end-of-run sweep runs this on every orphan candidate).
 fn cas_is_tmp_name_with(name : String, mid : String) -> Bool {
   let m = mid.length()
+  let c0 = mid.code_unit_at(0)
   let mut at = name.length() - m
   while at > 0 {
-    if slice_str(name, at, at + m) == mid {
-      return cas_is_tmp_tag_tail(slice_str(name, at + m, name.length()))
+    if name.code_unit_at(at) == c0 && cas_region_eq(name, at, mid) {
+      return cas_is_tmp_tag_tail_from(name, at + m)
     }
     at = at - 1
   }
@@ -794,28 +838,38 @@ fn cas_is_tmp_name_with(name : String, mid : String) -> Bool {
 /// suffix the compiler appends to a temporary name: `_<1..6 digits>`,
 /// `.<1..6 digits>`, `.filelist`, `.rsp`, or a derived sidecar `.syms` (a
 /// profiled Wasm32 link's symbols) / `.s` (an embedded blob's assembly).
-fn cas_is_tmp_tag_tail(t : String) -> Bool {
+/// Checks `t[b, t.length())` in place.
+fn cas_is_tmp_tag_tail_from(t : String, b : Int) -> Bool {
+  let n = t.length()
+  // `<1..16 digits>_`: stop at the first `_`, a non-digit or a 17th digit.
   let mut us = -1
-  let mut i = 0
-  while i < t.length() && us < 0 {
-    if t.code_unit_at(i) == 95 {
+  let mut i = b
+  while i < n && us < 0 {
+    let c = t.code_unit_at(i)
+    if c == 95 {
       us = i
+    } else if c < 48 || c > 57 || i - b >= 16 {
+      return false
     }
     i = i + 1
   }
-  if us < 1 || us > 16 || !cas_is_ascii_digits(slice_str(t, 0, us)) {
+  if us <= b {
     return false
   }
   let h = us + 1
-  if t.length() < h + 12 || !cas_is_lower_hex_slice(t, h, h + 12) {
+  if n < h + 12 || !cas_is_lower_hex_slice(t, h, h + 12) {
     return false
   }
-  let rest = slice_str(t, h + 12, t.length())
-  if rest.length() == 0 || rest == ".filelist" || rest == ".rsp" || rest == ".syms" || rest == ".s" {
+  let r = h + 12
+  let rl = n - r
+  if rl == 0 {
     return true
   }
-  let c0 = rest.code_unit_at(0)
-  (c0 == 95 || c0 == 46) && rest.length() >= 2 && rest.length() <= 7 && cas_is_ascii_digits(slice_str(rest, 1, rest.length()))
+  if cas_tail_is(t, r, ".filelist") || cas_tail_is(t, r, ".rsp") || cas_tail_is(t, r, ".syms") || cas_tail_is(t, r, ".s") {
+    return true
+  }
+  let c0 = t.code_unit_at(r)
+  (c0 == 95 || c0 == 46) && rl >= 2 && rl <= 7 && cas_is_ascii_digit_range(t, r + 1, n)
 }
 
 ///|

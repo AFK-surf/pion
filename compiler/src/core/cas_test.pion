@@ -861,6 +861,143 @@ test "cas_is_transient_name: exact temporary shapes only; doctor's probe directo
 }
 
 ///|
+/// The slicing recogniser `cas_is_transient_name` replaced (kept verbatim as
+/// the oracle of the zero-allocation one below).
+fn ref_transient_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn ref_transient_starts(s : String, pref : String) -> Bool {
+  s.length() >= pref.length() && slice_str(s, 0, pref.length()) == pref
+}
+
+///|
+fn ref_transient_dotted(name : String, prefix : String, groups : Int) -> Bool {
+  if !ref_transient_starts(name, prefix) {
+    return false
+  }
+  let rest = slice_str(name, prefix.length(), name.length())
+  let mut n = 0
+  let mut start = 0
+  let mut i = 0
+  while i <= rest.length() {
+    if i == rest.length() || rest.code_unit_at(i) == 46 {
+      if !ref_transient_digits(slice_str(rest, start, i)) {
+        return false
+      }
+      n = n + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  groups == 0 || n == groups
+}
+
+///|
+fn ref_transient_tail(t : String) -> Bool {
+  let mut us = -1
+  let mut i = 0
+  while i < t.length() && us < 0 {
+    if t.code_unit_at(i) == 95 {
+      us = i
+    }
+    i = i + 1
+  }
+  if us < 1 || us > 16 || !ref_transient_digits(slice_str(t, 0, us)) {
+    return false
+  }
+  let h = us + 1
+  if t.length() < h + 12 {
+    return false
+  }
+  let mut j = h
+  while j < h + 12 {
+    let c = t.code_unit_at(j)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    j = j + 1
+  }
+  let rest = slice_str(t, h + 12, t.length())
+  if rest.length() == 0 || rest == ".filelist" || rest == ".rsp" || rest == ".syms" || rest == ".s" {
+    return true
+  }
+  let c0 = rest.code_unit_at(0)
+  (c0 == 95 || c0 == 46) && rest.length() >= 2 && rest.length() <= 7 && ref_transient_digits(slice_str(rest, 1, rest.length()))
+}
+
+///|
+fn ref_transient_with(name : String, mid : String) -> Bool {
+  let m = mid.length()
+  let mut at = name.length() - m
+  while at > 0 {
+    if slice_str(name, at, at + m) == mid {
+      return ref_transient_tail(slice_str(name, at + m, name.length()))
+    }
+    at = at - 1
+  }
+  false
+}
+
+///|
+fn ref_transient_name(name : String) -> Bool {
+  ref_transient_dotted(name, ".pion_ld.", 2) ||
+  ref_transient_dotted(name, ".pion_ws.", 2) ||
+  ref_transient_dotted(name, ".reaping.", 0) ||
+  (ref_transient_starts(name, ".pion_uc.") && ref_transient_tail(slice_str(name, 9, name.length()))) ||
+  ref_transient_with(name, ".tmp.") ||
+  ref_transient_with(name, ".s.") ||
+  ref_transient_with(name, ".ssa.") ||
+  ref_transient_with(name, ".raw.")
+}
+
+///|
+test "cas_is_transient_name: zero-allocation scan agrees with the slicing oracle" {
+  let heads = ["", "x", "a.b", ".pion_uc.", ".pion_ld.", ".pion_ws.", ".reaping.", "1.2", "k.o"]
+  let mids = [".tmp.", ".s.", ".ssa.", ".raw.", ".", "_", "", ".tmp", "tmp."]
+  let tags = [
+    "1796000000000_0123456789ab", "1_abcdef012345", "12345678901234567_0123456789ab",
+    "1234567890123456_0123456789ab", "_0123456789ab", "1_0123456789aB", "1_0123456789a",
+    "17x_0123456789ab", "", "12", "3.4", "1_0123456789ab_", "12_0123456789abc",
+  ]
+  let tails = [
+    "", "_3", ".7", "_1234567", ".123456", ".1234567", ".filelist", ".rsp", ".syms", ".s", ".x",
+    "_", ".", ".s.", ".filelistx", "1.2", ".3.4", ".tmp.1_0123456789ab", ".ssa.",
+  ]
+  let mut n = 0
+  let mut hits = 0
+  for h in heads {
+    for m in mids {
+      for t in tags {
+        for s in tails {
+          let name = h + m + t + s
+          let want = ref_transient_name(name)
+          assert_true(cas_is_transient_name(name) == want, name)
+          if want {
+            hits = hits + 1
+          }
+          n = n + 1
+        }
+      }
+    }
+  }
+  assert_eq(n, 9 * 9 * 13 * 19)
+  assert_true(hits > 100, "oracle accepts a real share of the corpus: " + hits.to_string())
+}
+
+///|
 /// A minimal 64-bit Mach-O object: header, one `LC_SEGMENT_64`-sized filler
 /// command, `LC_BUILD_VERSION` (platform 1, `minos`, `sdk`, 0 tools), then
 /// "code" bytes.
