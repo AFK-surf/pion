@@ -2024,6 +2024,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - `warnings` (optional, present only when non-empty, never affecting `ok` or the exit code): package-graph warnings (§6), first every `W_STD_DUPLICATE` object `{"code","package","dir","message","fixit"}`, then every `W_DUPLICATE_PACKAGE` object `{"code","package","sources","message","fixit"}`;
   with several targets (separate package graphs) all `W_STD_DUPLICATE` objects of every graph come first (target-group order, then package order), then all `W_DUPLICATE_PACKAGE` objects (target-group order, then byte order of the name).
   `pionc lint` and `pionc check --server` (§5.7) report the same field.
+- `--workspace`: on a `[workspace]` root or any member subdirectory (elevated to the enclosing workspace root), overrides `[workspace].default-members` (§6) to check all `[workspace].members`.
+  It is mutually exclusive with `--package` / `-p`, compatible with `--exclude`, rejected by `--server`, and fails closed on standalone packages without an enclosing `[workspace]` or bare file targets (`--workspace needs a pion.toml workspace`).
 - `--include-tests`: the `*_test.pion` files are checked too, as `pionc test` (without `--no-deps`) compiles them: those of every selected local package (`--package` / `--exclude` select, without filters every package but git and standard library ones and those reached only through a `[dev-dependencies]` edge), seeing the package's `[dev-dependencies]` (loaded as `pionc test` loads them;
   still importable from test files only), and of each directory target without `pion.toml`.
   A package's test files are checked after its production files and its test closure (`[dev-dependencies]` and their production closures) check clean, so a production error is reported once, without the tests behind it.
@@ -2166,7 +2168,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Exits `0` iff `diagnostics` is empty, else `1` while still emitting best-effort JSON. Virtual workspaces require `--package <name>`.
 - `<path>` may be a file, a package directory (its `src/` included) or a `pion.toml` workspace root: `defs`/`sig`/`callers`/`analyze` then cover every package in one call.
 
-### 5.3 `pionc test [--release|--dev] [--json] [--timings] [--target <t>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [path1 ...]`
+### 5.3 `pionc test [--release|--dev] [--json] [--timings] [--target <t>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [path1 ...]`
 - Runs all `test "name" { ... }` blocks (active `debug_assert` by default / `--dev`). Passing `--release` (mutually exclusive with `--dev`) compiles both dependency packages and test binaries in release mode — stripping `debug_assert` to 0 bytes (while keeping `panic`,
   `abort`, and explicit test assertions active), applying release QBE IL optimizations and native RC fast-path inlining (`inline_pion_native_rc_ssa_opts`),
   and passing `-Os` (`/O1` for `cl.exe` / `clang-cl`) to `[link] c_sources` unless `cc_flags` already specifies `-O*`/`/O*`. Release dependency `.o` and `cstub_*.o` artifacts use the exact same CAS keys as default native executable `pionc build --release` (same target,
@@ -2234,7 +2236,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - Single package target (a directory with `pion.toml` that is not a `[workspace]` root): defaults to testing only that package itself (`--no-deps` behavior);
     local `path` dependencies are built/checked as needed but their own `test` blocks are skipped unless `--deps` is passed.
     `--no-deps` and `--only-pkg` remain accepted as explicit aliases.
-  - `[workspace]` root target: defaults to testing all workspace members (hybrid roots include themselves); local `path` dependencies outside the workspace are skipped unless `--deps` is passed.
+  - `[workspace]` root target: defaults to testing `[workspace].default-members` when declared, or all workspace members otherwise (hybrid roots include themselves unless `default-members` omits `"."`);
+    non-default members are not loaded unless reached as a dependency or explicitly selected.
+    Local `path` dependencies outside the selected member set are skipped unless `--deps` is passed.
+    `--workspace` overrides `default-members` to load and test all `[workspace].members` (from a workspace root or any member subdirectory;
+    mutually exclusive with `--package` / `-p`, compatible with `--exclude`, and fails closed on standalone packages without an enclosing `[workspace]` or bare file targets).
   - `--deps` recursively tests every local `path` dependency in the resolved graph (packages from the git cache are always excluded). `--package <name>` / `-p <name>` may be repeated to restrict testing to the named packages (mutually exclusive with `--deps` / `--no-deps`). `--exclude <name>` may be repeated to subtract named packages from the selected set (compatible with default selection, `--deps`, `--no-deps`, and `--package`);
     unknown `--package` or `--exclude` names fail immediately before compilation.
     Multiple member directories belonging to the same enclosing `[workspace]` (`pionc test ws/pkg_a ws/pkg_b ...`) coalesce into one workspace load, parallel DAG build, and unified test worker pool while preserving CLI package order.
@@ -2381,14 +2387,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - JSON output: `{"ok":true,"out":"<dir>","packages":[{"name":"vlib","lean_mod":"Vlib","files":["Vlib/Types.lean",...],"types":N,"funs":N,"externals":["opaque_len",...]}]}` (`types`: structs + enums + traits;
   `funs`: functions + constants + trait dictionaries).
 
-### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]`
+### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
 - Built-in independent linter enforcing 16 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
-  - Manifest root (single package or `[workspace]`): loads the dependency graph with `--locked`/`--offline`/`--target` in lockfile read-only mode (neither `pionc lint` nor `pionc lint --fix` ever creates or modifies `pion.lock`), then selects packages strictly by `--no-deps` canonical directory semantics (virtual workspace → expanded `members`;
-    hybrid workspace → root + `members`;
-    single package → that package only). External git/registry dependencies and non-member `../path` dependencies are never linted or modified by `--fix`.
+  - Manifest root (single package or `[workspace]`): loads the dependency graph with `--locked`/`--offline`/`--target` in lockfile read-only mode (neither `pionc lint` nor `pionc lint --fix` ever creates or modifies `pion.lock`), then selects packages strictly by `--no-deps` canonical directory semantics (`[workspace]` root → expanded `default-members` when declared, else all `members`, with hybrid roots including themselves unless `default-members` omits `"."`;
+    `--workspace` overrides `default-members` to load and lint all `members` (elevating from any member subdirectory to the enclosing workspace root, and failing closed on standalone packages without an enclosing `[workspace]` or bare file targets);
+    single package → that package only).
+    External git/registry dependencies and non-member `../path` dependencies are never linted or modified by `--fix`.
   - Selected packages always type-check real bodies on the exact same file set as `pionc check` / `pionc test` (never skipped via `.pionsig`). Production sources are checked first;
     if any `E_*` diagnostic occurs anywhere in the graph or selected package (production or `*_test.pion`), `pionc lint` prints the `E_*` diagnostics and exits `1` without running lint or writing disk.
   - Semantic lint rules and `--fix` edits apply strictly to active files physically owned by the selected package for the selected `--target`. Inactive `[targets]` `.pion` files in the selected package are only scanned to protect active `L_UNUSED_IMPORT` declarations from unsafe deletion (the diagnostic `fixit` names the inactive file and advises `pionc lint --target <target>`) and to enforce physical line limits (`L_FILE_TOO_LONG`);
@@ -2816,8 +2823,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `pionc lint` measures and edits the on-disk text with both suffixes stripped.
   - **Multi-Package Workspaces (`[workspace]` & `[workspace.dependencies]`)**:
     - A root `pion.toml` may declare `[workspace]` with `members = ["packages/*", "cmd/*"]` (exact paths or single-segment wildcards, multiline arrays and singular `member` supported;
-      unknown keys rejected with line number) and `[workspace.dependencies]` (same `path` / `git`+`tag|rev|branch|subdir` / `registry` / `std` syntax;
+      unknown keys rejected with line number), optional Cargo-style `default-members = [...]`, and `[workspace.dependencies]` (same `path` / `git`+`tag|rev|branch|subdir` / `registry` / `std` syntax;
       `workspace = true` forbidden inside `[workspace.dependencies]`).
+    - When `[workspace].default-members` is declared, it accepts relative in-workspace paths, single-segment wildcards (`packages/*`), or `"."` (for hybrid roots).
+      Duplicate `default-members` keys, non-array values, an empty array `[]`, empty entries, non-string elements, absolute or `..` paths, any expanded path without `pion.toml` or outside `[workspace].members`, or any wildcard entry matching zero members all fail closed with an explicit error (validated on every workspace load, including `--workspace` and `-p`).
+      Default workspace-root invocations of `test`, `check`, and `lint` (without `-p` / `--package` or `--workspace`) load and operate only on `default-members` and their transitive dependencies while preserving non-default members' existing `pion.lock` entries (`--locked` / `--offline` safe), and `build` / `run` without `-p` searches for the unique `fn main` within `default-members` (including hybrid roots whose `default-members` explicitly omits `"."`).
+      Passing `--workspace` to `test`, `check`, or `lint` elevates from any member subdirectory to the enclosing workspace root and covers all `[workspace].members` (failing closed on standalone packages without an enclosing `[workspace]`).
+      Enclosing workspace discovery, Tier-1 pin collection, explicit `-p` / `--package` lookups, `fmt`, and `cache gc --locks` always resolve against the full `[workspace].members` set.
     - Both **virtual roots** (`[workspace]` without `[package]`) and **hybrid roots** (`[package]` + `[workspace]`) are supported; hybrid roots include themselves as a member.
     - Member packages inherit dependencies via `foo = { workspace = true }` in `[dependencies]` (combining `workspace = true` with `path`/`git`/`registry` is an error with line number). `pionc` walks up to 16 parent directories from any member package (checking literal ancestors first,
       then canonical physical ancestors) to discover the nearest enclosing `[workspace]` whose declared `members` (or hybrid root itself) includes that package's canonical physical directory — packages not listed in `members` stay standalone — rewrites inherited `path` dependencies relative to the workspace root,

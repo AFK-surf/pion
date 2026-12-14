@@ -9676,6 +9676,309 @@ fn drv_expand_workspace_members(
 }
 
 ///|
+fn drv_ws_pat_has_parent_or_abs(raw : String) -> Bool {
+  let n = raw.length()
+  if n == 0 {
+    return true
+  }
+  let c0 = str_code_at(raw, 0)
+  if c0 == 47 || c0 == 92 {
+    return true
+  }
+  if n >= 2 && str_code_at(raw, 1) == 58 {
+    return true
+  }
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    let is_sep = i == n || str_code_at(raw, i) == 47 || str_code_at(raw, i) == 92
+    if is_sep {
+      if i - start == 2 &&
+        str_code_at(raw, start) == 46 &&
+        str_code_at(raw, start + 1) == 46 {
+        return true
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Expands `[workspace] default-members` patterns against `[workspace] members`.
+/// When `default-members` is omitted, returns all `[workspace] members`.
+/// Every expanded default-member must be a relative in-workspace path belonging
+/// to `[workspace] members` (hybrid roots include `"."`), every glob entry must
+/// match at least one member, and the final set must be non-empty.
+fn drv_expand_workspace_default_members(
+  world : World,
+  ws_root_dir : String,
+  ws_mf : PackageManifest,
+) -> Result[Array[String], String] {
+  let all_members = match drv_expand_workspace_members(world, ws_root_dir, ws_mf) {
+    Err(e) => return Err(e)
+    Ok(ms) => ms
+  }
+  if !ws_mf.has_workspace_default_members {
+    return Ok(all_members)
+  }
+  let norm_root = drv_normalize_path(ws_root_dir)
+  let all_canon_to_path : Map[String, String] = Map([])
+  let mut ai = 0
+  while ai < all_members.length() {
+    let m = all_members[ai]
+    all_canon_to_path.set(drv_canon_dir(world, m), m)
+    ai = ai + 1
+  }
+  let seen_canon : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let mut i = 0
+  while i < ws_mf.workspace_default_members.length() {
+    let pat = ws_mf.workspace_default_members[i]
+    if drv_ws_pat_has_parent_or_abs(pat) {
+      return Err(
+        "workspace default-member `" +
+        pat +
+        "` must be a relative path inside the workspace",
+      )
+    }
+    let norm_pat = drv_normalize_path(pat)
+    if drv_str_has_star(norm_pat) {
+      let gseen : Map[String, Bool] = Map([])
+      let gmatched : Array[String] = []
+      let pat_segs = drv_split_rel_segs(norm_pat)
+      drv_glob_member_dirs(
+        world,
+        norm_root,
+        "",
+        0,
+        pat_segs,
+        norm_pat,
+        gseen,
+        gmatched,
+      )
+      if gmatched.length() == 0 {
+        return Err(
+          "workspace default-member `" + pat + "` matched no workspace members",
+        )
+      }
+      let mut gi = 0
+      while gi < gmatched.length() {
+        let gm = gmatched[gi]
+        let gc = drv_canon_dir(world, gm)
+        match all_canon_to_path.get(gc) {
+          None =>
+            return Err(
+              "workspace default-member `" +
+              pat +
+              "` matched `" +
+              gm +
+              "`, which is not a member of [workspace].members",
+            )
+          Some(canon_member) =>
+            if !seen_canon.contains(gc) {
+              seen_canon.set(gc, true)
+              out.push(canon_member)
+            }
+        }
+        gi = gi + 1
+      }
+    } else {
+      let cand = drv_resolve_rel_path(norm_root, norm_pat)
+      if !fs_exists(world, drv_join_path(cand, "pion.toml")) {
+        return Err(
+          "workspace default-member `" + pat + "` has no pion.toml at " + cand,
+        )
+      }
+      let cc = drv_canon_dir(world, cand)
+      match all_canon_to_path.get(cc) {
+        None =>
+          return Err(
+            "workspace default-member `" +
+            pat +
+            "` is not a member of [workspace].members",
+          )
+        Some(canon_member) =>
+          if !seen_canon.contains(cc) {
+            seen_canon.set(cc, true)
+            out.push(canon_member)
+          }
+      }
+    }
+    i = i + 1
+  }
+  if out.length() == 0 {
+    return Err("[workspace].default-members matched no workspace members")
+  }
+  drv_sort_strings(out)
+  Ok(out)
+}
+
+///|
+/// Resolves a target directory for `--workspace`: if `dir` is a `[workspace]`
+/// root, returns `Ok(dir)`; otherwise walks enclosing directories via
+/// `drv_find_enclosing_workspace` and returns the enclosing workspace root; if
+/// none exists (standalone package), fails closed.
+fn drv_resolve_workspace_root_for_flag(
+  world : World,
+  dir : String,
+) -> Result[String, String] {
+  let mf_path = drv_join_path(drv_normalize_path(dir), "pion.toml")
+  if fs_exists(world, mf_path) {
+    let mf_txt = match fs_read(world, mf_path) {
+      Err(e) => return Err("failed to read " + mf_path + ": " + e)
+      Ok(t) => t
+    }
+    let mf = match parse_pion_toml(mf_txt) {
+      Err(e) => return Err(e)
+      Ok(m) => m
+    }
+    if mf.is_workspace {
+      return Ok(dir)
+    }
+  }
+  match drv_find_enclosing_workspace(world, dir) {
+    Some(ws) => Ok(ws.root_dir)
+    None => Err("--workspace needs a pion.toml workspace")
+  }
+}
+
+///|
+/// Computes the explicit DFS root directories to load for a workspace group `g`
+/// when `all_workspace == false`:
+/// - `!g.all_members`: returns `Ok(g.explicit_root_dirs)`.
+/// - `g.all_members` + non-empty `only_pkgs`: resolves requested `-p` packages
+///   against `[workspace].members` manifests without loading unrelated
+///   non-default members (adding `default-members` only if a `-p` name is not a
+///   direct member, e.g. a transitive local dep or unknown name), unioned with
+///   any `g.explicit_root_dirs`.
+/// - `g.all_members` + empty `only_pkgs` + non-empty `g.explicit_root_dirs`:
+///   returns `default-members ∪ g.explicit_root_dirs`.
+/// - Otherwise: returns `Ok([])` so `drv_load_workspace_core_ex` loads
+///   `default-members` directly.
+fn drv_ws_group_load_roots(
+  world : World,
+  g : DrvTestDirGroup,
+  only_pkgs : Array[String],
+  all_workspace : Bool,
+) -> Result[Array[String], String] {
+  if all_workspace {
+    return Ok([])
+  }
+  if !g.all_members {
+    return Ok(g.explicit_root_dirs)
+  }
+  if only_pkgs.length() == 0 && g.explicit_root_dirs.length() == 0 {
+    return Ok([])
+  }
+  let ws_abs = drv_abs_path(world, g.root_dir)
+  let root_mf_path = drv_join_path(ws_abs, "pion.toml")
+  if !fs_exists(world, root_mf_path) {
+    return Ok([])
+  }
+  let root_txt = match fs_read(world, root_mf_path) {
+    Err(e) => return Err("failed to read " + root_mf_path + ": " + e)
+    Ok(t) => t
+  }
+  let root_mf = match parse_pion_toml(root_txt) {
+    Err(e) => return Err(e)
+    Ok(m) => m
+  }
+  if !root_mf.is_workspace {
+    return Ok([])
+  }
+  let default_members = match drv_expand_workspace_default_members(world, ws_abs, root_mf) {
+    Err(e) => return Err(e)
+    Ok(ms) => ms
+  }
+  let roots : Array[String] = []
+  let seen_canon : Map[String, Bool] = Map([])
+  let add_root = fn(dir : String) -> Unit {
+    let c = drv_canon_dir(world, dir)
+    if !seen_canon.contains(c) {
+      seen_canon.set(c, true)
+      roots.push(dir)
+    }
+  }
+  if only_pkgs.length() > 0 {
+    let all_members = match drv_expand_workspace_members(world, ws_abs, root_mf) {
+      Err(e) => return Err(e)
+      Ok(ms) => ms
+    }
+    let ws_canon = drv_canon_dir(world, ws_abs)
+    let by_cid : Map[String, String] = Map([])
+    let by_name : Map[String, Array[String]] = Map([])
+    let mut mi = 0
+    while mi < all_members.length() {
+      let mdir = all_members[mi]
+      let mf_path = drv_join_path(mdir, "pion.toml")
+      if fs_exists(world, mf_path) {
+        match fs_read(world, mf_path) {
+          Ok(mt) =>
+            match parse_pion_toml(mt) {
+              Ok(mmf) =>
+                if mmf.name.length() > 0 {
+                  let norm_dir = drv_canon_dir(world, mdir)
+                  let rel_loc = pkg_rebase_rel_path(ws_canon, norm_dir)
+                  let src_id = pkg_source_id_path(rel_loc, mmf.name)
+                  let cid = pkg_canon_id(mmf.name, src_id, rel_loc == ".")
+                  by_cid.set(cid, mdir)
+                  match by_name.get(mmf.name) {
+                    Some(arr) => arr.push(mdir)
+                    None => by_name.set(mmf.name, [mdir])
+                  }
+                }
+              Err(_) => ()
+            }
+          Err(_) => ()
+        }
+      }
+      mi = mi + 1
+    }
+    let mut need_defaults = false
+    let mut pi = 0
+    while pi < only_pkgs.length() {
+      let p = only_pkgs[pi]
+      match by_cid.get(p) {
+        Some(mdir) => add_root(mdir)
+        None =>
+          match by_name.get(p) {
+            Some(arr) => {
+              let mut ai = 0
+              while ai < arr.length() {
+                add_root(arr[ai])
+                ai = ai + 1
+              }
+            }
+            None => need_defaults = true
+          }
+      }
+      pi = pi + 1
+    }
+    if need_defaults {
+      let mut di = 0
+      while di < default_members.length() {
+        add_root(default_members[di])
+        di = di + 1
+      }
+    }
+  } else {
+    let mut di = 0
+    while di < default_members.length() {
+      add_root(default_members[di])
+      di = di + 1
+    }
+  }
+  let mut ei = 0
+  while ei < g.explicit_root_dirs.length() {
+    add_root(g.explicit_root_dirs[ei])
+    ei = ei + 1
+  }
+  Ok(roots)
+}
+
+///|
 fn drv_pkg_dir_has_main(
   world : World,
   pkg_dir : String,
@@ -9743,6 +10046,12 @@ fn drv_resolve_build_pkg_dir(
   if only_pkg.length() > 0 {
     if mf.is_workspace {
       let ws_abs = drv_abs_path(world, root_dir)
+      if mf.has_workspace_default_members {
+        match drv_expand_workspace_default_members(world, ws_abs, mf) {
+          Err(e) => return Err(e)
+          Ok(_) => ()
+        }
+      }
       let members = match drv_expand_workspace_members(world, ws_abs, mf) {
         Err(e) => return Err(e)
         Ok(ms) => ms
@@ -9788,14 +10097,28 @@ fn drv_resolve_build_pkg_dir(
         return Err("no package `" + only_pkg + "` in " + root_dir)
     }
   }
-  if !mf.is_workspace || mf.name.length() > 0 {
+  if !mf.is_workspace {
     return Ok(root_dir)
   }
-  // Pure virtual workspace root without --package: pick the unique member with `fn main`.
   let ws_abs = drv_abs_path(world, root_dir)
-  let members = match drv_expand_workspace_members(world, ws_abs, mf) {
+  let members = match drv_expand_workspace_default_members(world, ws_abs, mf) {
     Err(e) => return Err(e)
     Ok(ms) => ms
+  }
+  if mf.name.length() > 0 {
+    // Hybrid workspace root: build the root package unless `default-members`
+    // explicitly omits `"."`.
+    if !mf.has_workspace_default_members {
+      return Ok(root_dir)
+    }
+    let ws_canon = drv_canon_dir(world, ws_abs)
+    let mut ri = 0
+    while ri < members.length() {
+      if drv_canon_dir(world, members[ri]) == ws_canon {
+        return Ok(root_dir)
+      }
+      ri = ri + 1
+    }
   }
   let main_dirs : Array[String] = []
   let main_names : Array[String] = []
@@ -13919,6 +14242,7 @@ fn drv_load_workspace_opts_target_ro(
   offline : Bool,
   web_rt_dst : String,
   active_target : String,
+  all_ws_members~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core(
     world,
@@ -13932,6 +14256,7 @@ fn drv_load_workspace_opts_target_ro(
     active_target,
     true,
     1,
+    all_ws_members=all_ws_members,
   )
 }
 
@@ -13977,6 +14302,7 @@ fn drv_load_workspace_roots_target(
   web_rt_dst : String,
   active_target : String,
   dev_mode : Int,
+  all_ws_members~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -13991,6 +14317,7 @@ fn drv_load_workspace_roots_target(
     active_target,
     false,
     dev_mode,
+    all_ws_members=all_ws_members,
   )
 }
 
@@ -14007,6 +14334,7 @@ fn drv_load_workspace_core(
   active_target_in : String,
   no_write_lock : Bool,
   dev_mode : Int,
+  all_ws_members~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   drv_load_workspace_core_ex(
     world,
@@ -14021,6 +14349,7 @@ fn drv_load_workspace_core(
     active_target_in,
     no_write_lock,
     dev_mode,
+    all_ws_members=all_ws_members,
   )
 }
 
@@ -14528,6 +14857,7 @@ fn drv_load_workspace_core_ex(
   active_target_in : String,
   no_write_lock : Bool,
   dev_mode : Int,
+  all_ws_members~ : Bool = true,
 ) -> Result[DrvWsLoad, String] {
   let root_mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
   if !fs_exists(world, root_mf_path) {
@@ -14835,8 +15165,15 @@ fn drv_load_workspace_core_ex(
       }
     } else if root_mf.is_workspace {
       let ws_abs = drv_abs_path(world, root_dir)
-      ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, ws_abs), true)
-      match drv_expand_workspace_members(world, ws_abs, root_mf) {
+      if all_ws_members {
+        ctx.dev_roots.set(drv_canon_dir_cached(world, ctx.canon_memo, ws_abs), true)
+      }
+      let dev_members_res = if all_ws_members {
+        drv_expand_workspace_members(world, ws_abs, root_mf)
+      } else {
+        drv_expand_workspace_default_members(world, ws_abs, root_mf)
+      }
+      match dev_members_res {
         Ok(ms) => {
           let mut dri = 0
           while dri < ms.length() {
@@ -14853,6 +15190,13 @@ fn drv_load_workspace_core_ex(
   let visited_canon : Map[String, String] = Map([])
   let visited_declared : Map[String, String] = Map([])
   let out : Array[PkgNodeInput] = []
+  if root_mf.is_workspace && root_mf.has_workspace_default_members {
+    let ws_abs_chk = drv_abs_path(world, root_dir)
+    match drv_expand_workspace_default_members(world, ws_abs_chk, root_mf) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
   if explicit_roots.length() > 0 {
     let mut eri = 0
     while eri < explicit_roots.length() {
@@ -14881,7 +15225,12 @@ fn drv_load_workspace_core_ex(
     }
   } else if root_mf.is_workspace {
     let ws_abs = drv_abs_path(world, root_dir)
-    let members = match drv_expand_workspace_members(world, ws_abs, root_mf) {
+    let members_res = if all_ws_members {
+      drv_expand_workspace_members(world, ws_abs, root_mf)
+    } else {
+      drv_expand_workspace_default_members(world, ws_abs, root_mf)
+    }
+    let members = match members_res {
       Err(e) => return Err(e)
       Ok(ms) => ms
     }
@@ -15000,13 +15349,14 @@ fn drv_load_workspace_core_ex(
     final_lock.push(ctx.new_lock[nl_i])
     nl_i = nl_i + 1
   }
-  let partial_member_load = explicit_roots.length() > 0 ||
-    ctx.dev_skipped ||
-    (!root_mf.is_workspace &&
-      (match enclosing_ws {
-        Some(_) => true
-        None => false
-      }))
+  let in_enclosing_ws = match enclosing_ws {
+    Some(_) => true
+    None => false
+  }
+  let partial_member_load = ctx.dev_skipped ||
+    (explicit_roots.length() > 0 && (root_mf.is_workspace || in_enclosing_ws)) ||
+    (root_mf.is_workspace && !all_ws_members && root_mf.has_workspace_default_members) ||
+    (!root_mf.is_workspace && in_enclosing_ws)
   if partial_member_load {
     let mut ol_i = 0
     while ol_i < ctx.old_lock.length() {
@@ -27247,13 +27597,20 @@ fn drv_build_workspace_objects_entry(
   defines~ : Map[String, String] = Map([]),
   embed_inline~ : Bool = false,
 ) -> Result[DrvWsBuilt, String] {
-  let ws = match drv_load_workspace_opts_target(
+  let build_roots : Array[String] = if drv_dir_is_workspace_root(world, root_dir) {
+    [root_dir]
+  } else {
+    []
+  }
+  let ws = match drv_load_workspace_roots_target(
     world,
     root_dir,
+    build_roots,
     locked,
     offline,
     "",
     drv_pick_target(world, target_override),
+    0,
   ) {
     Err(e) => return Err(e)
     Ok(v) => v
@@ -29301,7 +29658,12 @@ fn drv_build_wasm_targets_ex(
     match drv_detect_manifest_dir(world, targets[0]) {
       Some(root_dir) => {
         handled_ws = true
-        let ws = match drv_load_workspace_opts_target(world, root_dir, locked, offline, web_rt_dst, "wasm32") {
+        let wasm_roots : Array[String] = if drv_dir_is_workspace_root(world, root_dir) {
+          [root_dir]
+        } else {
+          []
+        }
+        let ws = match drv_load_workspace_roots_target(world, root_dir, wasm_roots, locked, offline, web_rt_dst, "wasm32", 0) {
           Err(e) => return Err(e)
           Ok(v) => v
         }
@@ -41663,6 +42025,8 @@ fn drv_select_ws_tests(
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
   no_deps : Bool,
+  all_workspace~ : Bool = false,
+  extra_member_dirs~ : Array[String] = [],
 ) -> Result[DrvWsTestSel, String] {
   let nodes = ws.nodes
   let names : Array[String] = []
@@ -41835,7 +42199,12 @@ fn drv_select_ws_tests(
               Ok(mf) =>
                 if mf.is_workspace {
                   is_virtual_ws = true
-                  match drv_expand_workspace_members(world, root_abs, mf) {
+                  let exp_res = if all_workspace {
+                    drv_expand_workspace_members(world, root_abs, mf)
+                  } else {
+                    drv_expand_workspace_default_members(world, root_abs, mf)
+                  }
+                  match exp_res {
                     Ok(ms) => {
                       let mut mi = 0
                       while mi < ms.length() {
@@ -41856,6 +42225,11 @@ fn drv_select_ws_tests(
       }
       if !is_virtual_ws {
         no_deps_dirs.set(root_abs, true)
+      }
+      let mut xdi = 0
+      while xdi < extra_member_dirs.length() {
+        no_deps_dirs.set(extra_member_dirs[xdi], true)
+        xdi = xdi + 1
       }
     }
     ni = 0
@@ -43865,7 +44239,7 @@ fn drv_group_test_manifest_dirs(
           g.slot_indices.push(i)
           g.slot_member_canons.push("")
         } else {
-          if !g.all_members && !g.explicit_seen.contains(member_canon) {
+          if !g.explicit_seen.contains(member_canon) {
             g.explicit_seen.set(member_canon, true)
             g.explicit_root_dirs.push(dir)
             g.explicit_member_dirs.push(member_canon)
@@ -44139,6 +44513,7 @@ fn drv_run_tests_cmd(
   events_path~ : String = "",
   reach_opts~ : DrvReachOpts = drv_reach_opts_none(),
   timings~ : Bool = false,
+  all_workspace~ : Bool = false,
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   let want_reach = drv_reach_active(reach_opts)
@@ -44211,11 +44586,35 @@ fn drv_run_tests_cmd(
     )
   }
   if n_manifest == targets.length() {
+    let eff_manifest_dirs : Array[String] = []
+    if all_workspace {
+      let seen_ws : Map[String, Bool] = Map([])
+      let mut mdi = 0
+      while mdi < manifest_dirs.length() {
+        match drv_resolve_workspace_root_for_flag(world, manifest_dirs[mdi]) {
+          Err(msg) => return drv_test_fail(world, as_json, msg)
+          Ok(ws_dir) => {
+            let norm_ws = drv_normalize_path(ws_dir)
+            if !seen_ws.contains(norm_ws) {
+              seen_ws.set(norm_ws, true)
+              eff_manifest_dirs.push(ws_dir)
+            }
+          }
+        }
+        mdi = mdi + 1
+      }
+    } else {
+      let mut mdi = 0
+      while mdi < manifest_dirs.length() {
+        eff_manifest_dirs.push(manifest_dirs[mdi])
+        mdi = mdi + 1
+      }
+    }
     let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
-    let coalesce_enclosing = manifest_dirs.length() > 1
+    let coalesce_enclosing = eff_manifest_dirs.length() > 1
     let groups = drv_group_test_manifest_dirs(
       world,
-      manifest_dirs,
+      eff_manifest_dirs,
       coalesce_enclosing,
     )
     let cache_dir = drv_resolve_cache_dir(world)
@@ -44228,7 +44627,20 @@ fn drv_run_tests_cmd(
     let mut gi = 0
     while gi < groups.length() {
       let g = groups[gi]
-      let load_roots : Array[String] = if g.all_members { [] } else { g.explicit_root_dirs }
+      let load_roots = match drv_ws_group_load_roots(world, g, only_pkgs, all_workspace) {
+        Err(msg) => {
+          if as_json {
+            drv_cas_pin_close(world, pin)
+            return drv_test_fail(world, true, msg)
+          }
+          let _ = drv_test_fail(world, false, msg)
+          had_prep_err = true
+          ws_loads.push(None)
+          gi = gi + 1
+          continue
+        }
+        Ok(rs) => rs
+      }
       let t_load0 = clock_now_ms(world)
       match drv_load_workspace_roots_target(
         world,
@@ -44239,6 +44651,7 @@ fn drv_run_tests_cmd(
         "",
         active_target,
         if no_deps && only_pkgs.length() == 0 { 1 } else { 2 },
+        all_ws_members=all_workspace,
       ) {
         Err(msg) => {
           if as_json {
@@ -44401,6 +44814,8 @@ fn drv_run_tests_cmd(
             only_pkgs,
             exclude_pkgs,
             no_deps,
+            all_workspace=all_workspace,
+            extra_member_dirs=if g.all_members && !all_workspace { g.explicit_member_dirs } else { [] },
           ) {
             Err(msg) => {
               if as_json {
@@ -45108,6 +45523,9 @@ fn drv_run_tests_cmd(
       as_json,
       "--write-reach and --affected-from require a pion.toml package or workspace",
     )
+  }
+  if all_workspace {
+    return drv_test_fail(world, as_json, "--workspace needs a pion.toml workspace")
   }
   if only_pkgs.length() > 0 {
     return drv_test_fail(world, as_json, "--package needs a pion.toml workspace")
@@ -50925,6 +51343,7 @@ fn drv_collect_check_diags(
   warnings_out : Array[String],
   include_tests : Bool,
   unchecked_tests_out : Array[Int],
+  all_workspace~ : Bool = false,
 ) -> Result[Array[Diagnostic], String] {
   let manifest_dirs : Array[String] = []
   let mut n_manifest = 0
@@ -50943,11 +51362,35 @@ fn drv_collect_check_diags(
     return Err("cannot mix pion.toml package directories with bare .pion files in `pionc check`")
   }
   if n_manifest == targets.length() {
+    let eff_manifest_dirs : Array[String] = []
+    if all_workspace {
+      let seen_ws : Map[String, Bool] = Map([])
+      let mut mdi = 0
+      while mdi < manifest_dirs.length() {
+        match drv_resolve_workspace_root_for_flag(world, manifest_dirs[mdi]) {
+          Err(msg) => return Err(msg)
+          Ok(ws_dir) => {
+            let norm_ws = drv_normalize_path(ws_dir)
+            if !seen_ws.contains(norm_ws) {
+              seen_ws.set(norm_ws, true)
+              eff_manifest_dirs.push(ws_dir)
+            }
+          }
+        }
+        mdi = mdi + 1
+      }
+    } else {
+      let mut mdi = 0
+      while mdi < manifest_dirs.length() {
+        eff_manifest_dirs.push(manifest_dirs[mdi])
+        mdi = mdi + 1
+      }
+    }
     let active_target = drv_pick_target(world, target_override)
-    let coalesce_enclosing = manifest_dirs.length() > 1
+    let coalesce_enclosing = eff_manifest_dirs.length() > 1
     let groups = drv_group_test_manifest_dirs(
       world,
-      manifest_dirs,
+      eff_manifest_dirs,
       coalesce_enclosing,
     )
     let ws_loads : Array[Option[DrvWsLoad]] = []
@@ -50959,7 +51402,10 @@ fn drv_collect_check_diags(
     let mut gi = 0
     while gi < groups.length() {
       let g = groups[gi]
-      let load_roots : Array[String] = if g.all_members { [] } else { g.explicit_root_dirs }
+      let load_roots = match drv_ws_group_load_roots(world, g, only_pkgs, all_workspace) {
+        Err(msg) => return Err(msg)
+        Ok(rs) => rs
+      }
       match drv_load_workspace_roots_target(
         world,
         g.root_dir,
@@ -50971,6 +51417,7 @@ fn drv_collect_check_diags(
         // With the tests: every local package's `[dev-dependencies]`, as
         // `pionc test` loads them.
         if include_tests { 2 } else { 0 },
+        all_ws_members=all_workspace,
       ) {
         Err(msg) => return Err(msg)
         Ok(ws) => {
@@ -51351,6 +51798,9 @@ fn drv_collect_check_diags(
     }
     return Ok(out)
   }
+  if all_workspace {
+    return Err("--workspace needs a pion.toml workspace")
+  }
   if only_pkgs.length() > 0 {
     return Err("--package needs a pion.toml workspace")
   }
@@ -51428,6 +51878,7 @@ fn drv_run_check_fix_cmd(
   offline : Bool,
   target_override : String,
   include_tests : Bool,
+  all_workspace~ : Bool = false,
 ) -> Int {
   let modified_files : Array[String] = []
   let mut total_applied = 0
@@ -51445,6 +51896,7 @@ fn drv_run_check_fix_cmd(
       [],
       include_tests,
       [],
+      all_workspace=all_workspace,
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(ds) => ds
@@ -51568,6 +52020,7 @@ fn drv_run_check_fix_cmd(
     [],
     include_tests,
     [],
+    all_workspace=all_workspace,
   ) {
     Err(msg) => return drv_cmd_fail(world, as_json, msg)
     Ok(ds) => ds
@@ -51880,7 +52333,11 @@ fn drv_lint_strip_disallowed_edits(
 }
 
 ///|
-fn drv_lint_select_pkg_dirs(world : World, root_dir : String) -> Map[String, Bool] {
+fn drv_lint_select_pkg_dirs(
+  world : World,
+  root_dir : String,
+  all_workspace~ : Bool = false,
+) -> Map[String, Bool] {
   let no_deps_dirs : Map[String, Bool] = Map([])
   let root_abs = drv_canon_dir(world, root_dir)
   let root_mf_path = drv_join_path(root_abs, "pion.toml")
@@ -51892,7 +52349,12 @@ fn drv_lint_select_pkg_dirs(world : World, root_dir : String) -> Map[String, Boo
           Ok(mf) =>
             if mf.is_workspace {
               is_virtual_ws = true
-              match drv_expand_workspace_members(world, root_abs, mf) {
+              let exp_res = if all_workspace {
+                drv_expand_workspace_members(world, root_abs, mf)
+              } else {
+                drv_expand_workspace_default_members(world, root_abs, mf)
+              }
+              match exp_res {
                 Ok(ms) => {
                   let mut mi = 0
                   while mi < ms.length() {
@@ -52000,6 +52462,7 @@ fn drv_lint_eval(
   offline : Bool,
   target_override : String,
   overrides : Map[String, String],
+  all_workspace~ : Bool = false,
 ) -> Result[DrvLintEval, String] {
   let allowed_files : Map[String, Bool] = Map([])
   let owned_pkg_dir : Map[String, String] = Map([])
@@ -52028,7 +52491,15 @@ fn drv_lint_eval(
   }
   if targets.length() == 1 {
     match drv_detect_manifest_dir(world, targets[0]) {
-      Some(root_dir) => {
+      Some(raw_root_dir) => {
+        let root_dir = if all_workspace {
+          match drv_resolve_workspace_root_for_flag(world, raw_root_dir) {
+            Err(msg) => return Err(msg)
+            Ok(ws_dir) => ws_dir
+          }
+        } else {
+          raw_root_dir
+        }
         let active_target = drv_pick_target(world, target_override)
         let ws = match drv_load_workspace_opts_target_ro(
           world,
@@ -52037,6 +52508,7 @@ fn drv_lint_eval(
           offline,
           "",
           active_target,
+          all_ws_members=all_workspace,
         ) {
           Err(msg) => return Err(msg)
           Ok(v) => v
@@ -52119,7 +52591,11 @@ fn drv_lint_eval(
             scanned_dirs: scanned_dirs,
           })
         }
-        let selected_dirs = drv_lint_select_pkg_dirs(world, root_dir)
+        let selected_dirs = drv_lint_select_pkg_dirs(
+          world,
+          root_dir,
+          all_workspace=all_workspace,
+        )
         let n = topo.order.length()
         let trans = drv_trans_deps(nodes, topo.order)
         let trans_dep_topo = trans.topo
@@ -52670,6 +53146,9 @@ fn drv_lint_eval(
     }
   }
   // Standalone file(s) or directory without pion.toml.
+  if all_workspace {
+    return Err("--workspace needs a pion.toml workspace")
+  }
   let loaded = match drv_load_targets_with_snaps(
     world,
     targets,
@@ -52925,6 +53404,7 @@ fn drv_run_lint_fix_cmd(
   locked : Bool,
   offline : Bool,
   target_override : String,
+  all_workspace~ : Bool = false,
 ) -> Int {
   let acc_overrides : Map[String, String] = Map([])
   let modified_files : Array[String] = []
@@ -52947,6 +53427,7 @@ fn drv_run_lint_fix_cmd(
       offline,
       target_override,
       acc_overrides,
+      all_workspace=all_workspace,
     ) {
       Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
       Ok(v) => v
@@ -53089,6 +53570,7 @@ fn drv_run_lint_fix_cmd(
     offline,
     target_override,
     acc_overrides,
+    all_workspace=all_workspace,
   ) {
     Err(msg) => return drv_lint_fix_fail(world, as_json, msg)
     Ok(v) => v
@@ -56730,9 +57212,9 @@ fn drv_is_valid_c_ident(s : String) -> Bool {
 ///|
 fn drv_usage_text() -> String {
   "usage:\n" +
-  "  pionc check [--fix] [--include-tests] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--jobs <n>] [--json] [input1 ...]\n" +
+  "  pionc check [--fix] [--include-tests] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--jobs <n>] [--json] [input1 ...]\n" +
   "  pionc check --server [--include-tests] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>] [input]\n" +
-  "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
+  "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query analyze [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query types [--package <name>|-p <name>] [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input]\n" +
@@ -56745,7 +57227,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--locked] [--offline] [--jobs <n>] [-l <lib>|--link <lib>] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--timings] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--timings] [--locked] [--offline] [--target <target>] [--workspace] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--jobs <n>] [--isolate] [--events <path>] [--no-run [-o <out>|--output <out>]] [--write-reach <out>] [--affected-from <base> [--explain] [--allow-unverified-baseline]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>|--pkg <pkg>|--package <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>|--package <name>|-p <name>]... [--locked] [--offline] [--json] [input]\n" +
@@ -57524,6 +58006,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut include_tests = false
     let mut locked = false
     let mut offline = false
+    let mut all_workspace = false
     let mut target_override = ""
     let mut jobs = 0
     let mut jobs_given = false
@@ -57551,6 +58034,8 @@ fn drv_main_dispatch(world : World) -> Int {
         locked = true
       } else if a == "--offline" {
         offline = true
+      } else if a == "--workspace" {
+        all_workspace = true
       } else if a == "--package" || a == "-p" {
         if i + 1 >= args.length() || args[i + 1].length() == 0 {
           if parse_err.length() == 0 {
@@ -57681,6 +58166,13 @@ fn drv_main_dispatch(world : World) -> Int {
         )
       }
     }
+    if all_workspace && only_pkgs.length() > 0 {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--workspace and --package are mutually exclusive",
+      )
+    }
     if do_server {
       // The server answers each request in JSON on stdout and checks one package at a time:
       // these options would do nothing there, so they are refused instead of ignored.
@@ -57705,10 +58197,10 @@ fn drv_main_dispatch(world : World) -> Int {
         io_eprintln(world, "error: `pionc check --server` accepts a single target")
         return 1
       }
-      if only_pkgs.length() > 1 || exclude_pkgs.length() > 0 {
+      if only_pkgs.length() > 1 || exclude_pkgs.length() > 0 || all_workspace {
         io_eprintln(
           world,
-          "error: `pionc check --server` supports at most one --package and does not support --exclude",
+          "error: `pionc check --server` supports at most one --package and does not support --exclude or --workspace",
         )
         return 1
       }
@@ -57735,6 +58227,7 @@ fn drv_main_dispatch(world : World) -> Int {
         offline,
         target_override,
         include_tests,
+        all_workspace=all_workspace,
       )
     }
     let check_warnings : Array[String] = []
@@ -57751,6 +58244,7 @@ fn drv_main_dispatch(world : World) -> Int {
       check_warnings,
       include_tests,
       unchecked_tests,
+      all_workspace=all_workspace,
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(all_diags) => {
@@ -57782,6 +58276,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut do_fix = false
     let mut locked = false
     let mut offline = false
+    let mut all_workspace = false
     let mut target_override = ""
     let mut parse_err = ""
     let targets : Array[String] = []
@@ -57798,6 +58293,8 @@ fn drv_main_dispatch(world : World) -> Int {
         locked = true
       } else if args[i] == "--offline" {
         offline = true
+      } else if args[i] == "--workspace" {
+        all_workspace = true
       } else if args[i] == "--target" {
         if i + 1 >= args.length() {
           if parse_err.length() == 0 {
@@ -57860,9 +58357,25 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
     if do_fix {
-      return drv_run_lint_fix_cmd(world, targets, as_json, locked, offline, target_override)
+      return drv_run_lint_fix_cmd(
+        world,
+        targets,
+        as_json,
+        locked,
+        offline,
+        target_override,
+        all_workspace=all_workspace,
+      )
     }
-    match drv_lint_eval(world, targets, locked, offline, target_override, Map([])) {
+    match drv_lint_eval(
+      world,
+      targets,
+      locked,
+      offline,
+      target_override,
+      Map([]),
+      all_workspace=all_workspace,
+    ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(ev) => {
         io_println(world, drv_json_with_warnings(check_result_to_json(ev.diagnostics), ev.warnings))
@@ -59457,6 +59970,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut explicit_dev = false
     let mut locked = false
     let mut offline = false
+    let mut all_workspace = false
     let mut isolate = false
     let mut timings = false
     let mut no_run = false
@@ -59495,6 +60009,8 @@ fn drv_main_dispatch(world : World) -> Int {
         locked = true
       } else if a == "--offline" {
         offline = true
+      } else if a == "--workspace" {
+        all_workspace = true
       } else if a == "--isolate" {
         isolate = true
       } else if a == "--timings" {
@@ -59701,6 +60217,13 @@ fn drv_main_dispatch(world : World) -> Int {
         "--deps and --package are mutually exclusive",
       )
     }
+    if all_workspace && only_pkgs.length() > 0 {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--workspace and --package are mutually exclusive",
+      )
+    }
     if write_reach_path.length() > 0 && filters.length() > 0 {
       return drv_cmd_fail(
         world,
@@ -59787,6 +60310,7 @@ fn drv_main_dispatch(world : World) -> Int {
         allow_unverified: allow_unverified_baseline,
       },
       timings=timings,
+      all_workspace=all_workspace,
     )
   } else if cmd == "doc" {
     let mut as_json = false
@@ -63495,7 +64019,12 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let mut bench_res = qbe_bench_emit_empty()
     let mut pkg_name = "bench"
     if is_ws {
-      let ws = match drv_load_workspace_opts_target(world, ws_root, locked, offline, "", "wasm32") {
+      let bench_roots : Array[String] = if drv_dir_is_workspace_root(world, ws_root) {
+        [ws_root]
+      } else {
+        []
+      }
+      let ws = match drv_load_workspace_roots_target(world, ws_root, bench_roots, locked, offline, "", "wasm32", 0) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
           return drv_cmd_fail(world, as_json, e)
