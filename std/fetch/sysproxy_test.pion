@@ -57,6 +57,122 @@ test "parse_winhttp_proxy_list: one proxy, per-scheme lists, prefixes and ports"
   }
 }
 
+test "sysproxy_pac_pick: the first usable PAC entry decides" {
+  let cases = [
+    ("PROXY pac-proxy:8080", "pac-proxy:8080"),
+    ("PROXY pac-proxy:8080; DIRECT", "pac-proxy:8080"),
+    ("proxy p1:3128;PROXY p2:3129", "p1:3128"),
+    ("HTTP backup:81", "backup:81"),
+    ("PROXY pac-proxy", "pac-proxy:80"),
+    ("PROXY [2001:db8::2]:8080", "2001:db8::2:8080"),
+    ("PROXY ; PROXY backup:81", "backup:81"),
+    ("PROXY p:bad; PROXY backup:81", "backup:81"),
+    ("PROXY p:99999; PROXY backup:81", "backup:81"),
+    ("PROXY p?query; PROXY backup:81", "backup:81"),
+    ("PROXY p#frag; PROXY backup:81", "backup:81"),
+    ("PROXY p:; PROXY backup:81", "backup:81"),
+    ("PROXY [:::]:8080; PROXY backup:81", "backup:81"),
+    ("PROXY [2001:db8::2]; PROXY backup:81", "2001:db8::2:80"),
+    ("PROXY [2001:db8::2]x; PROXY backup:81", "backup:81"),
+    ("PROXY [2001:db8::2:8080; PROXY backup:81", "backup:81"),
+    ("PROXY p:80:81; PROXY backup:81", "backup:81"),
+    ("PROXY 10.0.0.1:3128", "10.0.0.1:3128"),
+    ("PROXY u:pw@p:1; PROXY backup:81", "backup:81"),
+    ("PROXY https://p:1; PROXY backup:81", "backup:81"),
+    ("PROXY a b; PROXY backup:81", "backup:81"),
+    ("SOCKS s:1080; PROXY backup:81", "backup:81"),
+    ("SOCKS5 s:1080;HTTPS tls:443;QUIC q:443;PROXY backup:81", "backup:81"),
+    (";;  ; PROXY backup:81", "backup:81"),
+    ("DIRECT", "direct"),
+    ("direct", "direct"),
+    ("DIRECT; PROXY late:8080", "direct"),
+    ("SOCKS s:1080; DIRECT; PROXY late:1", "direct"),
+    ("SOCKS s:1080", "direct"),
+    ("", "direct"),
+    ("bare:3128", "direct"),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (list, want) = cases[i]
+    let got = match sysproxy_pac_pick(list) {
+      Some(u) => u.host + ":" + u.port.to_string()
+      None => "direct"
+    }
+    debug_assert(got == want, "`" + list + "`: " + got + ", want " + want)
+    i = i + 1
+  }
+  // Through the settings text: `!` marks an automatic configuration answer,
+  // and the manual list keeps its own syntax (`HTTP backup:81` there is two
+  // bare hosts, the first one winning).
+  let u = surl("https://www.example.com/x")
+  debug_assert(picked(system_proxy_impl(u, "!PROXY pac-proxy:8080; DIRECT\n")) == "pac-proxy:8080", "PAC proxy")
+  debug_assert(picked(system_proxy_impl(u, "!DIRECT\n")) == "direct", "PAC direct")
+  debug_assert(picked(system_proxy_impl(u, "!\n")) == "direct", "PAC without entries")
+  debug_assert(picked(system_proxy_impl(u, "HTTP backup:81\n")) == "http:80", "manual list unchanged")
+  debug_assert(picked(system_proxy_impl(u, "!HTTP backup:81\n")) == "backup:81", "PAC HTTP entry")
+}
+
+/// A fake monotonic clock (`t[0]`, ms) and a wait that advances it by what
+/// it was asked for, finishing on call `done_at`.
+fn fake_wait(done_at : Int, calls : Array[Int], t : Array[Int64]) -> (Int) -> Bool {
+  fn(ms : Int) -> Bool {
+    calls.push(ms)
+    t[0] = t[0] + ms.to_int64()
+    calls.length() >= done_at
+  }
+}
+
+test "sysproxy_await: a slow lookup ends at its cap, the deadline or a cancel" {
+  // Finished on the 3rd wait.
+  let t1 : Array[Int64] = [1000L]
+  let c1 : Array[Int] = []
+  let r1 = sysproxy_await(fake_wait(3, c1, t1), fn() -> Int { -1 }, fn() -> Int64 { t1[0] }, 5000)
+  debug_assert(r1 == SysproxyWait::Done, "done")
+  debug_assert(c1.length() == 3 && c1[0] == 25 && c1[2] == 25, "three 25 ms steps")
+  // Never finishing: the cap on the clock, in steps of at most 25 ms (the
+  // last one cut).
+  let t2 : Array[Int64] = [0L]
+  let c2 : Array[Int] = []
+  let r2 = sysproxy_await(fake_wait(1000000, c2, t2), fn() -> Int { -1 }, fn() -> Int64 { t2[0] }, 110)
+  debug_assert(r2 == SysproxyWait::TooSlow, "cap")
+  debug_assert(c2.length() == 5 && c2[4] == 10 && t2[0] == 110L, "4 x 25 + 10 ms: " + c2.length().to_string())
+  // A wait that returns late (the clock jumped 4 s at once): the cap is the
+  // clock's, not the steps'.
+  let t3 : Array[Int64] = [0L]
+  let c3 : Array[Int] = []
+  let slow = fn(ms : Int) -> Bool {
+    c3.push(ms)
+    t3[0] = t3[0] + 4000L
+    false
+  }
+  debug_assert(sysproxy_await(slow, fn() -> Int { -1 }, fn() -> Int64 { t3[0] }, 5000) == SysproxyWait::TooSlow, "late wakeups")
+  debug_assert(c3.length() == 2, "two late steps reach the 5 s cap: " + c3.length().to_string())
+  // The request's deadline: steps cut to what is left, then Expired.
+  let t4 : Array[Int64] = [0L]
+  let c4 : Array[Int] = []
+  let rem4 = fn() -> Int {
+    let left = 40L - t4[0]
+    if left <= 0L { 0 } else { left.to_int() }
+  }
+  debug_assert(sysproxy_await(fake_wait(1000000, c4, t4), rem4, fn() -> Int64 { t4[0] }, 5000) == SysproxyWait::Expired, "deadline")
+  debug_assert(c4.length() == 2 && c4[0] == 25 && c4[1] == 15, "25 + 15 ms then expired")
+  // A cancel (remaining 0) seen before the next step.
+  let t5 : Array[Int64] = [0L]
+  let c5 : Array[Int] = []
+  let n = [0]
+  let rem5 = fn() -> Int {
+    n[0] = n[0] + 1
+    if n[0] > 2 { 0 } else { -1 }
+  }
+  debug_assert(sysproxy_await(fake_wait(1000000, c5, t5), rem5, fn() -> Int64 { t5[0] }, 5000) == SysproxyWait::Expired, "cancel")
+  debug_assert(c5.length() == 2, "cancelled after two steps")
+  // Cancelled or expired before any wait: no wait at all.
+  let t6 : Array[Int64] = [0L]
+  let c6 : Array[Int] = []
+  let r6 = sysproxy_await(fake_wait(1, c6, t6), fn() -> Int { 0 }, fn() -> Int64 { t6[0] }, 5000)
+  debug_assert(r6 == SysproxyWait::Expired && c6.length() == 0, "expired up front")
+}
+
 test "sysproxy_bypass_matches: <local>, wildcards, suffixes, CIDR, exact" {
   let yes = [
     ("<local>", "intranet"),
