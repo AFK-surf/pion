@@ -2746,7 +2746,7 @@ fn drv_fork_unit_emitters(
           c_cli_exit_worker(86)
         }
         let rc = drv_unit_emit_worker(
-          world, prep, tasks_rd, events_wr, stage.dir, miss_indices, unit_keys,
+          world, prep, tasks_rd, [], events_wr, stage.dir, miss_indices, unit_keys,
           release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
           keep_unit_ssa, ssa_paths, prefixes, cache_dir, chunk_fp, allow_split,
           heavy_mi, n, usig_bases, usig_todo, measure,
@@ -2772,7 +2772,8 @@ fn drv_fork_unit_emitters(
 
 ///|
 /// The body of a copy-on-write emit worker: takes missed-unit indices from
-/// `tasks` until it is empty, emits, finishes and stages each unit like the
+/// the `tasks` pipe until it is empty (or, with `tasks < 0`, from the fixed
+/// list `task_list`, `drv_p3_worker`), emits, finishes and stages each unit like the
 /// pipelined unit step, writes its `drv_unit_stage_text` into `stage_dir`
 /// and reports it on `events` (task `n_miss + j` writes the CAS `.sig` /
 /// `.stub` of `usig_todo[j]`, reported as `n_miss + 2 * j + <created>`). A
@@ -2782,6 +2783,7 @@ fn drv_unit_emit_worker(
   world : World,
   prep : PreparedPackage,
   tasks : Int64,
+  task_list : Array[Int],
   events : Int64,
   stage_dir : String,
   miss_indices : Array[Int],
@@ -2807,8 +2809,16 @@ fn drv_unit_emit_worker(
   init_symbol~ : String = "",
 ) -> Int {
   let n_miss = miss_indices.length()
+  let mut ti = 0
   while true {
-    let mi = c_cli_pipe_get(tasks)
+    let mi = if tasks >= 0L {
+      c_cli_pipe_get(tasks)
+    } else if ti < task_list.length() {
+      task_list[ti]
+    } else {
+      -1
+    }
+    ti = ti + 1
     if mi < 0 || mi >= n_miss + usig_todo.length() {
       break
     }
@@ -3384,7 +3394,9 @@ fn drv_p3_pool_check(
 /// `0` the package-wide concurrency check with every file's writes, its
 /// files' typed `#feff` rows, method-call resolutions and builtin requests
 /// (report `p2_<w>`), then on `1` its share of the unit emission
-/// (`drv_unit_emit_worker`, tasks following on the same control pipe).
+/// (`drv_unit_emit_worker`): the tasks of its own files, in the order the
+/// `go` file lists. `1` is the last thing its control pipe carries, so the
+/// build process never writes to a worker that may already have exited.
 /// End of file on the control pipe at any wait ends it.
 fn drv_p3_worker(
   world : World,
@@ -3519,6 +3531,7 @@ fn drv_p3_worker(
   if c_cli_pipe_get(ctl) != 1 {
     return 0
   }
+  c_cli_fd_close(ctl)
   // Emission: the settled package facts and the unit step's parameters.
   let r = drv_p3_read(world, dir + "/go")
   let sigs_hash = drv_p3_str(r)
@@ -3601,11 +3614,31 @@ fn drv_p3_worker(
   }
   let measure = drv_p3_str(r) == "1"
   let init_symbol = drv_p3_str(r)
+  // This worker's tasks: its units largest first, then its files' `.sig` /
+  // `.stub` writes (task `n_miss + j` for `usig_todo[j]`).
+  let tasks : Array[Int] = []
+  let n_ord = drv_p3_int(r)
+  i = 0
+  while r.ok && i < n_ord {
+    let mi = drv_p3_int(r)
+    if mi >= 0 && mi < n_miss && own[miss_indices[mi]] {
+      tasks.push(mi)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < usig_todo.length() {
+    let (ui, _) = usig_todo[i]
+    if own[ui] {
+      tasks.push(n_miss + i)
+    }
+    i = i + 1
+  }
   if !r.ok {
     return 1
   }
   drv_unit_emit_worker(
-    world, eprep, ctl, events, dir, miss_indices, unit_keys, release, target,
+    world, eprep, -1L, tasks, events, dir, miss_indices, unit_keys, release, target,
     entry_symbol, no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa,
     ssa_paths.to_imm(), prefixes.to_imm(), cache_dir, chunk_fp, allow_split,
     heavy_mi, nw, usig_bases, usig_todo, measure,
@@ -3721,40 +3754,37 @@ fn drv_p3_pool_emit(
   }
   drv_p3_put(sb, drv_p3_bool(measure))
   drv_p3_put(sb, init_symbol)
+  // The task order (units largest first); each worker takes its own files'.
+  drv_p3_put(sb, n_miss.to_string())
+  for mi in order {
+    drv_p3_put(sb, mi.to_string())
+  }
   let wrote = match fs_write(world, pool.stage.dir + "/go", sb.to_string()) {
     Ok(_) => true
     Err(_) => false
   }
-  if !wrote || !drv_p3_signal(pool, 1) {
+  if !wrote {
     drv_p3_pool_close(world, pool)
     drv_p3_trace_emit(world, "refused")
     return none
   }
-  // Each worker's tasks follow on its own control pipe: its units largest
-  // first, then its files' `.sig` / `.stub` writes; end of file ends them.
-  let mut ok = true
+  // `1` is the only write after the barriers: every task is in `go`, so a
+  // worker that finishes (or dies) early never leaves the build process
+  // writing into a closed pipe. A worker that cannot take `1` is already
+  // gone; the units it would have reported are emitted here (`reported`).
+  let mut started = 0
   let mut w = 0
   while w < pool.ctl.length() {
-    for mi in order {
-      if ok && pool.owner[miss_indices[mi]] == w && c_cli_pipe_put(pool.ctl[w], mi) != 0 {
-        ok = false
+    if pool.ctl[w] >= 0L {
+      if c_cli_pipe_put(pool.ctl[w], 1) == 0 {
+        started = started + 1
       }
+      c_cli_fd_close(pool.ctl[w])
+      pool.ctl[w] = -1L
     }
-    let mut j = 0
-    while j < usig_todo.length() {
-      let (ui, _) = usig_todo[j]
-      if ok && pool.owner[ui] == w && c_cli_pipe_put(pool.ctl[w], n_miss + j) != 0 {
-        ok = false
-      }
-      j = j + 1
-    }
-    c_cli_fd_close(pool.ctl[w])
-    pool.ctl[w] = -1L
     w = w + 1
   }
-  if !ok {
-    // Workers already emitting exit at end of file; their reports are
-    // dropped with the stage.
+  if started == 0 {
     drv_p3_pool_close(world, pool)
     drv_p3_trace_emit(world, "refused")
     return none
