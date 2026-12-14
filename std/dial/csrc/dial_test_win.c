@@ -38,6 +38,21 @@ int32_t pion_dial_test_unix_mkpath(char *path, int32_t cap) {
     return -1;
 }
 
+int32_t pion_dial_test_local_mkendpoint(char *buf, int32_t cap) {
+    static volatile LONG seq = 0;
+    if (!buf || cap <= 0) return -1;
+    LONG s = InterlockedIncrement(&seq);
+    DWORD pid = GetCurrentProcessId();
+    int n = snprintf(buf, (size_t)cap, "\\\\.\\pipe\\pion_test_%lu_%ld", (unsigned long)pid, (long)s);
+    if (n <= 0 || n >= cap) return -1;
+    return (int32_t)n;
+}
+
+int32_t pion_dial_test_local_cleanup(char *buf) {
+    (void)buf;
+    return 0;
+}
+
 static void wsa_init(void) {
     static int done = 0;
     if (!done) {

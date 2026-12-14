@@ -16,6 +16,24 @@ int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
                               char *err_buf, int32_t err_cap);
 int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_cap);
 
+/* Cross-platform local stream IPC (POSIX AF_UNIX, Windows Named Pipe).
+ * Returns an opaque non-negative / non-(-1) int64_t handle on success, or -1
+ * on error (with `err_buf` filled). */
+int64_t pion_dial_local_listen(const char *endpoint, int32_t endpoint_len,
+                               char *err_buf, int32_t err_cap);
+int64_t pion_dial_local_accept(int64_t listener_handle, int32_t timeout_ms,
+                               char *err_buf, int32_t err_cap);
+int64_t pion_dial_local_connect(const char *endpoint, int32_t endpoint_len, int32_t timeout_ms,
+                                char *err_buf, int32_t err_cap);
+int32_t pion_dial_local_read(int64_t conn_handle, void *buf, int32_t max_bytes, int32_t timeout_ms,
+                             char *err_buf, int32_t err_cap);
+int32_t pion_dial_local_write(int64_t conn_handle, const void *buf, int32_t len,
+                              char *err_buf, int32_t err_cap);
+int32_t pion_dial_local_write_all(int64_t conn_handle, const void *buf, int32_t len,
+                                  char *err_buf, int32_t err_cap);
+void pion_dial_local_close(int64_t conn_handle);
+void pion_dial_local_listener_close(int64_t listener_handle);
+
 /* RFC 8305 §5 Connection Attempt Delay: the next address is tried this long
  * after the previous attempt started, or at once when an attempt fails. */
 #define DIAL_FALLBACK_MS 250

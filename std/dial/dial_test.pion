@@ -463,3 +463,516 @@ test "deadline contract: no attempt after it; every target failed is their first
   let (started3, timed_out3, err3) = budget(3, 0)
   debug_assert(timed_out3 == 0 && started3 == 3 && err3 == err2, "no deadline")
 }
+
+// ---- Cross-platform Local IPC (POSIX AF_UNIX / Windows Named Pipe) ----------
+
+extern "C" fn c_test_local_mkendpoint(buf : Ptr, cap : Int) -> Int = "pion_dial_test_local_mkendpoint"
+
+extern "C" fn c_test_local_cleanup(buf : Ptr) -> Int = "pion_dial_test_local_cleanup"
+
+fn make_local_endpoint() -> (Ptr, String) {
+  let cap = 256
+  let buf = ptr_alloc(cap.to_int64())
+  let n = c_test_local_mkendpoint(buf, cap)
+  debug_assert(n > 0, "mkendpoint")
+  (buf, bytes_from_ptr(buf, n).to_string())
+}
+
+fn cleanup_local_endpoint(buf : Ptr) -> Unit {
+  let rc = c_test_local_cleanup(buf)
+  ptr_free(buf)
+  debug_assert(rc == 0, "cleanup local endpoint")
+}
+
+fn fill_pattern(n : Int, seed : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((i * 31 + seed) & 255).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn read_exact_local(w : World, conn : LocalConn, total : Int, timeout_ms : Int) -> Bytes {
+  let out = Bytes::new(total)
+  let mut got = 0
+  while got < total {
+    let want = total - got
+    let chunk_max = if want > 8192 { 8192 } else { want }
+    match local_read(w, conn, chunk_max, timeout_ms) {
+      Ok(chunk) => {
+        let clen = chunk.length()
+        if clen == 0 {
+          panic("unexpected EOF after " + got.to_string() + " of " + total.to_string() + " bytes")
+        }
+        let mut i = 0
+        while i < clen {
+          out[got + i] = chunk[i]
+          i = i + 1
+        }
+        got = got + clen
+      }
+      Err(e) => panic("local_read failed at " + got.to_string() + ": " + e.message)
+    }
+  }
+  out
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn warm_up_local(w : World) -> Unit {
+  // Warm up thread runtime and Windows lazy advapi32/TokenUser/SDDL
+  // initialization before taking process handle/fd baselines.
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit { () })
+  })
+  let (ep_buf, ep) = make_local_endpoint()
+  match local_listen(w, ep) {
+    Ok(l) => local_listener_close(w, l)
+    Err(_) => ()
+  }
+  cleanup_local_endpoint(ep_buf)
+}
+
+test "local IPC bidirectional 128 KiB streaming across threads and clean EOF" (w : World) {
+  warm_up_local(w)
+  let before = c_test_open_fds()
+  let (ep_buf, ep) = make_local_endpoint()
+  let listener = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("local_listen: " + e.message)
+  }
+  debug_assert(!local_listener_is_closed(listener), "listener open")
+  let size = 131072
+  let c2s = fill_pattern(size, 17)
+  let s2c = fill_pattern(size, 93)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let c2s_cli = fill_pattern(size, 17)
+      let s2c_cli = fill_pattern(size, 93)
+      let client = match local_connect_timeout(w, ep, 5000) {
+        Ok(c) => c
+        Err(e) => panic("local_connect_timeout: " + e.message)
+      }
+      debug_assert(!local_is_closed(client), "client open")
+      match local_write_all(w, client, c2s_cli) {
+        Ok(_) => ()
+        Err(e) => panic("client local_write_all: " + e.message)
+      }
+      let reply = read_exact_local(w, client, size, 5000)
+      debug_assert(bytes_equal(reply, s2c_cli), "client received exact 128 KiB reply")
+      // Server closes after sending reply -> client sees clean EOF (empty Bytes).
+      match local_read(w, client, 64, 5000) {
+        Ok(eof_chunk) => debug_assert(eof_chunk.length() == 0, "client EOF length 0")
+        Err(e) => panic("client EOF read failed: " + e.message)
+      }
+      local_close(w, client)
+      debug_assert(local_is_closed(client), "client closed")
+    })
+    let server = match local_accept(w, listener, 5000) {
+      Ok(c) => c
+      Err(e) => panic("local_accept: " + e.message)
+    }
+    let req = read_exact_local(w, server, size, 5000)
+    debug_assert(bytes_equal(req, c2s), "server received exact 128 KiB request")
+    match local_write_all(w, server, s2c) {
+      Ok(_) => ()
+      Err(e) => panic("server local_write_all: " + e.message)
+    }
+    local_close(w, server)
+  })
+  local_listener_close(w, listener)
+  debug_assert(local_listener_is_closed(listener), "listener closed")
+  cleanup_local_endpoint(ep_buf)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no handle/fd leaked by local IPC streaming test")
+  }
+}
+
+test "local IPC handles multiple sequential and concurrent clients" (w : World) {
+  warm_up_local(w)
+  let before = c_test_open_fds()
+  let (ep_buf, ep) = make_local_endpoint()
+  let listener = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("local_listen: " + e.message)
+  }
+  let n_clients = 8
+  scope(w, fn(sc : Scope) -> Unit {
+    let mut i = 0
+    while i < n_clients {
+      let id = i
+      spawn(sc, fn() -> Unit {
+        let c = match local_connect_timeout(w, ep, 5000) {
+          Ok(conn) => conn
+          Err(e) => panic("client " + id.to_string() + " connect: " + e.message)
+        }
+        let msg = ("hello-" + id.to_string()).to_bytes()
+        match local_write_all(w, c, msg) {
+          Ok(_) => ()
+          Err(e) => panic("client " + id.to_string() + " write: " + e.message)
+        }
+        let got = read_exact_local(w, c, msg.length(), 5000)
+        debug_assert(bytes_equal(got, msg), "client " + id.to_string() + " echo mismatch")
+        local_close(w, c)
+      })
+      i = i + 1
+    }
+    let mut accepted = 0
+    while accepted < n_clients {
+      let peer = match local_accept(w, listener, 5000) {
+        Ok(conn) => conn
+        Err(e) => panic("accept " + accepted.to_string() + ": " + e.message)
+      }
+      let req = read_exact_local(w, peer, 7, 5000)
+      match local_write_all(w, peer, req) {
+        Ok(_) => ()
+        Err(e) => panic("server echo: " + e.message)
+      }
+      local_close(w, peer)
+      accepted = accepted + 1
+    }
+  })
+  local_listener_close(w, listener)
+  cleanup_local_endpoint(ep_buf)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no handle/fd leaked by multi-client local IPC")
+  }
+}
+
+test "local IPC timeouts, AlreadyExists, missing endpoint, and closed/invalid checks" (w : World) {
+  warm_up_local(w)
+  let before = c_test_open_fds()
+  // Empty and NUL endpoints are InvalidInput before any syscall.
+  match local_listen(w, "") {
+    Ok(_) => panic("empty listen must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "empty listen: " + e.message)
+  }
+  match local_listen(w, "a\u{0}b") {
+    Ok(_) => panic("NUL listen must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "NUL listen: " + e.message)
+  }
+  match local_connect_timeout(w, "", 100) {
+    Ok(_) => panic("empty connect must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "empty connect: " + e.message)
+  }
+  match local_connect_timeout(w, "a\u{0}b", 100) {
+    Ok(_) => panic("NUL connect must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "NUL connect: " + e.message)
+  }
+  if c_dial_is_windows() != 0 {
+    match local_listen(w, "/bad/prefix") {
+      Ok(_) => panic("Windows slash prefix must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows slash prefix: " + e.message)
+    }
+    match local_listen(w, "\\\\other\\pipe\\x") {
+      Ok(_) => panic("Windows remote pipe must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows remote pipe: " + e.message)
+    }
+    match local_listen(w, "\\\\.\\pipe\\") {
+      Ok(_) => panic("Windows empty pipe name must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows empty pipe name: " + e.message)
+    }
+    match local_listen(w, ".") {
+      Ok(_) => panic("Windows dot pipe name must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows dot pipe name: " + e.message)
+    }
+    match local_listen(w, "..") {
+      Ok(_) => panic("Windows dotdot pipe name must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows dotdot pipe name: " + e.message)
+    }
+    match local_listen(w, "a\\b") {
+      Ok(_) => panic("Windows embedded backslash must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows backslash: " + e.message)
+    }
+    match local_listen(w, "a/b") {
+      Ok(_) => panic("Windows embedded slash must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows slash: " + e.message)
+    }
+    match local_listen(w, "\\\\.\\pipe\\a\\b") {
+      Ok(_) => panic("Windows prefixed embedded backslash must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows prefixed backslash: " + e.message)
+    }
+    let mut overlong = "p"
+    while overlong.length() < 260 {
+      overlong = overlong + "x"
+    }
+    match local_listen(w, overlong) {
+      Ok(_) => panic("Windows overlong pipe name must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "Windows overlong pipe: " + e.message)
+    }
+  }
+
+  let (ep_buf, ep) = make_local_endpoint()
+  // Connecting to a non-existent endpoint fails (NotFound).
+  match local_connect_timeout(w, ep, 200) {
+    Ok(c) => {
+      local_close(w, c)
+      panic("connect to missing endpoint must fail")
+    }
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::NotFound), "missing endpoint: " + ioerr::kind_name(e.kind))
+  }
+
+  let listener = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("local_listen: " + e.message)
+  }
+  // Duplicate listen on the same endpoint returns AlreadyExists.
+  match local_listen(w, ep) {
+    Ok(l2) => {
+      local_listener_close(w, l2)
+      panic("duplicate local_listen must fail")
+    }
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists), "duplicate listen: " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
+  }
+  // Idle local_accept times out with TimedOut.
+  let t0 = clock_monotonic_us()
+  match local_accept(w, listener, 40) {
+    Ok(c) => {
+      local_close(w, c)
+      panic("idle local_accept must time out")
+    }
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::TimedOut), "accept timeout: " + ioerr::kind_name(e.kind))
+  }
+  debug_assert(elapsed_ms(t0) >= 35L, "local_accept timeout did not fire early")
+
+  // Connect one pair to test read timeout, max_bytes <= 0, and closed-handle errors.
+  let mut accepted_conn : Option[LocalConn] = None
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let c = match local_connect_timeout(w, ep, 5000) {
+        Ok(conn) => conn
+        Err(e) => panic("connect for read timeout: " + e.message)
+      }
+      // Wait for server to finish timeout test and send 1 byte before closing.
+      match local_read(w, c, 1, 5000) {
+        Ok(_) => ()
+        Err(_) => ()
+      }
+      local_close(w, c)
+    })
+    let s = match local_accept(w, listener, 5000) {
+      Ok(conn) => conn
+      Err(e) => panic("accept for read timeout: " + e.message)
+    }
+    // max_bytes <= 0 -> InvalidInput.
+    match local_read(w, s, 0, 40) {
+      Ok(_) => panic("local_read(0) must fail")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "max_bytes 0: " + e.message)
+    }
+    // Idle local_read times out with TimedOut.
+    let t1 = clock_monotonic_us()
+    match local_read(w, s, 16, 40) {
+      Ok(_) => panic("idle local_read must time out")
+      Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::TimedOut), "read timeout: " + ioerr::kind_name(e.kind))
+    }
+    debug_assert(elapsed_ms(t1) >= 35L, "local_read timeout did not fire early")
+    // Unblock client and close.
+    let _ = local_write(w, s, "!".to_bytes())
+    accepted_conn = Some(s)
+  })
+
+  match accepted_conn {
+    Some(s) => {
+      local_close(w, s)
+      local_close(w, s) // idempotent double close
+      debug_assert(local_is_closed(s), "conn is closed")
+      match local_read(w, s, 16, 100) {
+        Ok(_) => panic("read on closed conn must fail")
+        Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed read: " + e.message)
+      }
+      match local_write(w, s, "x".to_bytes()) {
+        Ok(_) => panic("write on closed conn must fail")
+        Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed write: " + e.message)
+      }
+      match local_write_all(w, s, "x".to_bytes()) {
+        Ok(_) => panic("write_all on closed conn must fail")
+        Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed write_all: " + e.message)
+      }
+    }
+    None => panic("missing accepted_conn")
+  }
+
+  local_listener_close(w, listener)
+  local_listener_close(w, listener) // idempotent double close
+  debug_assert(local_listener_is_closed(listener), "listener is closed")
+  match local_accept(w, listener, 100) {
+    Ok(_) => panic("accept on closed listener must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "closed accept: " + e.message)
+  }
+
+  cleanup_local_endpoint(ep_buf)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no handle/fd leaked by local IPC error/timeout tests")
+  }
+}
+
+test "local IPC recovers after connect-and-drop, re-listens on same endpoint, and reports BrokenPipe" (w : World) {
+  warm_up_local(w)
+  let before = c_test_open_fds()
+  let (ep_buf, ep) = make_local_endpoint()
+  let listener = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("local_listen: " + e.message)
+  }
+
+  // 1. Accept timeout followed by real client + connect-and-drop recovery (P0-1).
+  match local_accept(w, listener, 25) {
+    Ok(c) => {
+      local_close(w, c)
+      panic("idle accept before connect-and-drop must time out")
+    }
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::TimedOut), "pre-recovery timeout: " + e.message)
+  }
+
+  // Connect and immediately close before server accepts, then connect a real client.
+  let dropper = match local_connect_timeout(w, ep, 5000) {
+    Ok(c) => c
+    Err(e) => panic("dropper connect: " + e.message)
+  }
+  local_close(w, dropper)
+
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let real_cli = match local_connect_timeout(w, ep, 5000) {
+        Ok(c) => c
+        Err(e) => panic("real client connect: " + e.message)
+      }
+      match local_write_all(w, real_cli, "ping".to_bytes()) {
+        Ok(_) => ()
+        Err(e) => panic("real client write: " + e.message)
+      }
+      let got = read_exact_local(w, real_cli, 4, 5000)
+      debug_assert(got.to_string() == "pong", "real client reply")
+      local_close(w, real_cli)
+    })
+    // Accept until we receive "ping" (on POSIX the dropped socket may be accepted
+    // and read immediate EOF; on Windows ERROR_NO_DATA is recycled internally).
+    let mut served = false
+    let mut tries = 0
+    while !served && tries < 4 {
+      let peer = match local_accept(w, listener, 5000) {
+        Ok(c) => c
+        Err(e) => panic("accept during recovery: " + e.message)
+      }
+      match local_read(w, peer, 4, 5000) {
+        Ok(b) =>
+        if b.length() == 0 {
+          local_close(w, peer)
+        } else {
+          debug_assert(b.to_string() == "ping", "expected ping, got " + b.to_string())
+          match local_write_all(w, peer, "pong".to_bytes()) {
+            Ok(_) => ()
+            Err(e) => panic("server pong write: " + e.message)
+          }
+          local_close(w, peer)
+          served = true
+        }
+        Err(e) => {
+          local_close(w, peer)
+          panic("read during recovery: " + e.message)
+        }
+      }
+      tries = tries + 1
+    }
+    debug_assert(served, "served real client after connect-and-drop")
+  })
+
+  // 2. Peer close -> local_write returns BrokenPipe.
+  let cli_bp = match local_connect_timeout(w, ep, 5000) {
+    Ok(c) => c
+    Err(e) => panic("connect for BrokenPipe: " + e.message)
+  }
+  let srv_bp = match local_accept(w, listener, 5000) {
+    Ok(c) => c
+    Err(e) => panic("accept for BrokenPipe: " + e.message)
+  }
+  local_close(w, cli_bp)
+  match local_write(w, srv_bp, "x".to_bytes()) {
+    Ok(_) => panic("write after peer close must fail")
+    Err(e) => debug_assert(ioerr::is_kind(e, ioerr::ErrorKind::BrokenPipe), "expected BrokenPipe: " + ioerr::kind_name(e.kind))
+  }
+  local_close(w, srv_bp)
+
+  // 3. Close listener and immediately re-listen on the exact same endpoint (P1-2).
+  local_listener_close(w, listener)
+  let listener2 = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("re-listen on same endpoint failed: " + e.message)
+  }
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let c = match local_connect_timeout(w, ep, 5000) {
+        Ok(conn) => conn
+        Err(e) => panic("re-listen client connect: " + e.message)
+      }
+      match local_write_all(w, c, "again".to_bytes()) {
+        Ok(_) => ()
+        Err(e) => panic("re-listen client write: " + e.message)
+      }
+      local_close(w, c)
+    })
+    let s = match local_accept(w, listener2, 5000) {
+      Ok(conn) => conn
+      Err(e) => panic("re-listen accept: " + e.message)
+    }
+    let got = read_exact_local(w, s, 5, 5000)
+    debug_assert(got.to_string() == "again", "re-listen payload")
+    local_close(w, s)
+  })
+  local_listener_close(w, listener2)
+
+  cleanup_local_endpoint(ep_buf)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no handle/fd leaked by recovery/re-listen/BrokenPipe tests")
+  }
+}
+
+test "local IPC preserves buffered data when client writes and closes before accept" (w : World) {
+  warm_up_local(w)
+  let before = c_test_open_fds()
+  let (ep_buf, ep) = make_local_endpoint()
+  let listener = match local_listen(w, ep) {
+    Ok(l) => l
+    Err(e) => panic("local_listen: " + e.message)
+  }
+  let cli = match local_connect_timeout(w, ep, 5000) {
+    Ok(c) => c
+    Err(e) => panic("connect before write+close: " + e.message)
+  }
+  match local_write_all(w, cli, "hi".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("write before close: " + e.message)
+  }
+  local_close(w, cli)
+
+  let peer = match local_accept(w, listener, 5000) {
+    Ok(c) => c
+    Err(e) => panic("accept after client write+close: " + e.message)
+  }
+  let got = read_exact_local(w, peer, 2, 5000)
+  debug_assert(got.to_string() == "hi", "received buffered bytes before EOF: " + got.to_string())
+  match local_read(w, peer, 16, 5000) {
+    Ok(eof_chunk) => debug_assert(eof_chunk.length() == 0, "clean EOF after buffered bytes")
+    Err(e) => panic("EOF read after buffered bytes failed: " + e.message)
+  }
+  local_close(w, peer)
+  local_listener_close(w, listener)
+  cleanup_local_endpoint(ep_buf)
+  if before >= 0 {
+    debug_assert(c_test_open_fds() == before, "no handle/fd leaked by write+close before accept test")
+  }
+}

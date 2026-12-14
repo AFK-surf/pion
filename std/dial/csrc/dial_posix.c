@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -457,10 +458,14 @@ int32_t pion_dial_unix_accept(int32_t listen_fd, int32_t timeout_ms,
             int one = 1;
             if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
                 int e = errno;
-                close(fd);
-                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
-                         "accept failed: %s", strerror(e));
-                return -1;
+                int cur = 0;
+                socklen_t clen = sizeof(cur);
+                if (!(e == EINVAL && getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &cur, &clen) == 0 && cur != 0)) {
+                    close(fd);
+                    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                             "accept failed: %s", strerror(e));
+                    return -1;
+                }
             }
 #endif
             return (int32_t)fd;
@@ -528,6 +533,289 @@ int32_t pion_dial_unix_socketpair(int32_t *out_fds, char *err_buf, int32_t err_c
     out_fds[0] = (int32_t)fds[0];
     out_fds[1] = (int32_t)fds[1];
     return 0;
+}
+
+/* ---- Cross-platform Local IPC (POSIX AF_UNIX) ---------------------------- */
+
+typedef struct {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+    char *path;
+} PionPosixLocalListener;
+
+int64_t pion_dial_local_listen(const char *endpoint, int32_t endpoint_len,
+                               char *err_buf, int32_t err_cap) {
+    if (!endpoint || endpoint_len <= 0 || memchr(endpoint, 0, (size_t)endpoint_len)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0,
+                 "local_listen: empty, NUL-containing or too long Unix socket path");
+        return -1;
+    }
+    char *path_copy = (char *)malloc((size_t)endpoint_len + 1);
+    if (!path_copy) {
+        set_errk(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, ENOMEM, "local_listen: out of memory");
+        return -1;
+    }
+    memcpy(path_copy, endpoint, (size_t)endpoint_len);
+    path_copy[endpoint_len] = '\0';
+    int32_t fd = pion_dial_unix_listen(path_copy, endpoint_len, 128, err_buf, err_cap);
+    if (fd < 0) {
+        free(path_copy);
+        return -1;
+    }
+    struct stat st;
+    if (lstat(path_copy, &st) != 0) {
+        int e = errno;
+        close(fd);
+        (void)unlink(path_copy);
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "local_listen: lstat %s failed: %s", path_copy, strerror(e));
+        free(path_copy);
+        return -1;
+    }
+    if (net_set_nonblock(fd, 1) != 0) {
+        int e = errno;
+        close(fd);
+        (void)unlink(path_copy);
+        free(path_copy);
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "local_listen: fcntl O_NONBLOCK failed: %s", strerror(e));
+        return -1;
+    }
+    PionPosixLocalListener *lst = (PionPosixLocalListener *)malloc(sizeof(PionPosixLocalListener));
+    if (!lst) {
+        close(fd);
+        (void)unlink(path_copy);
+        free(path_copy);
+        set_errk(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, ENOMEM, "local_listen: out of memory");
+        return -1;
+    }
+    lst->fd = (int)fd;
+    lst->dev = st.st_dev;
+    lst->ino = st.st_ino;
+    lst->path = path_copy;
+    return (int64_t)(uintptr_t)lst;
+}
+
+int64_t pion_dial_local_accept(int64_t listener_handle, int32_t timeout_ms,
+                               char *err_buf, int32_t err_cap) {
+    if (listener_handle == -1 || listener_handle == 0) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_accept: invalid listener handle");
+        return -1;
+    }
+    PionPosixLocalListener *lst = (PionPosixLocalListener *)(uintptr_t)listener_handle;
+    int listen_fd = lst->fd;
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    for (;;) {
+        int wait_ms = -1;
+        if (deadline) {
+            int64_t now = net_now_us();
+            if (now >= deadline) {
+                set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT,
+                         "local_accept timed out after %d ms", (int)timeout_ms);
+                return -1;
+            }
+            wait_ms = wait_ms_ceil(deadline - now);
+        }
+        struct pollfd pfd;
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                     "local_accept failed: %s", strerror(e));
+            return -1;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & POLLNVAL) {
+            set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(EBADF), EBADF,
+                     "local_accept failed: %s", strerror(EBADF));
+            return -1;
+        }
+        int fd = -1;
+        int set_cloexec = 0;
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0 && errno == ENOSYS) {
+            fd = accept(listen_fd, NULL, NULL);
+            set_cloexec = 1;
+        }
+#else
+        fd = accept(listen_fd, NULL, NULL);
+        set_cloexec = 1;
+#endif
+        if (fd >= 0) {
+            if (set_cloexec) {
+                int fdfl = fcntl(fd, F_GETFD, 0);
+                if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+                    int e = errno;
+                    close(fd);
+                    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                             "local_accept failed: %s", strerror(e));
+                    return -1;
+                }
+            }
+            if (net_set_nonblock(fd, 0) != 0) {
+                int e = errno;
+                close(fd);
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "local_accept failed: %s", strerror(e));
+                return -1;
+            }
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+                int e = errno;
+                int cur = 0;
+                socklen_t clen = sizeof(cur);
+                if (!(e == EINVAL && getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &cur, &clen) == 0 && cur != 0)) {
+                    close(fd);
+                    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                             "local_accept failed: %s", strerror(e));
+                    return -1;
+                }
+            }
+#endif
+            return (int64_t)fd;
+        }
+        int e = errno;
+        if (e == EINTR || e == ECONNABORTED || e == EAGAIN || e == EWOULDBLOCK) continue;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "local_accept failed: %s", strerror(e));
+        return -1;
+    }
+}
+
+int64_t pion_dial_local_connect(const char *endpoint, int32_t endpoint_len, int32_t timeout_ms,
+                                char *err_buf, int32_t err_cap) {
+    int32_t fd = pion_dial_unix_connect(endpoint, endpoint_len, timeout_ms, err_buf, err_cap);
+    return fd >= 0 ? (int64_t)fd : -1;
+}
+
+int32_t pion_dial_local_read(int64_t conn_handle, void *buf, int32_t max_bytes, int32_t timeout_ms,
+                             char *err_buf, int32_t err_cap) {
+    if (conn_handle < 0 || conn_handle > 0x7fffffff) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_read: invalid connection handle");
+        return -1;
+    }
+    if (!buf || max_bytes <= 0) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_read: max_bytes must be > 0");
+        return -1;
+    }
+    int fd = (int)conn_handle;
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    for (;;) {
+        if (deadline) {
+            int64_t now = net_now_us();
+            if (now >= deadline) {
+                set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT,
+                         "local_read timed out after %d ms", (int)timeout_ms);
+                return -2;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, wait_ms_ceil(deadline - now));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                         "local_read failed: %s", strerror(e));
+                return -1;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & POLLNVAL) {
+                set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(EBADF), EBADF,
+                         "local_read failed: %s", strerror(EBADF));
+                return -1;
+            }
+        }
+        ssize_t n = read(fd, buf, (size_t)max_bytes);
+        if (n >= 0) return (int32_t)n;
+        int e = errno;
+        if (e == EINTR) continue;
+        if (deadline != 0 && (e == EAGAIN || e == EWOULDBLOCK)) continue;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "local_read failed: %s", strerror(e));
+        return -1;
+    }
+}
+
+int32_t pion_dial_local_write(int64_t conn_handle, const void *buf, int32_t len,
+                              char *err_buf, int32_t err_cap) {
+    if (conn_handle < 0 || conn_handle > 0x7fffffff) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_write: invalid connection handle");
+        return -1;
+    }
+    if (len < 0 || (len > 0 && !buf)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_write: invalid buffer or length");
+        return -1;
+    }
+    if (len == 0) return 0;
+    int fd = (int)conn_handle;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    for (;;) {
+        ssize_t n = send(fd, buf, (size_t)len, flags);
+        if (n >= 0) return (int32_t)n;
+        int e = errno;
+        if (e == EINTR) continue;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e,
+                 "local_write failed: %s", strerror(e));
+        return -1;
+    }
+}
+
+int32_t pion_dial_local_write_all(int64_t conn_handle, const void *buf, int32_t len,
+                                  char *err_buf, int32_t err_cap) {
+    if (conn_handle < 0 || conn_handle > 0x7fffffff) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_write_all: invalid connection handle");
+        return -1;
+    }
+    if (len < 0 || (len > 0 && !buf)) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "local_write_all: invalid buffer or length");
+        return -1;
+    }
+    const uint8_t *p = (const uint8_t *)buf;
+    int32_t off = 0;
+    while (off < len) {
+        int32_t n = pion_dial_local_write(conn_handle, p + off, len - off, err_buf, err_cap);
+        if (n < 0) return -1;
+        if (n == 0) {
+            set_errk(err_buf, err_cap, PION_IOERR_BROKEN_PIPE, EPIPE, "local_write_all: write returned 0 bytes");
+            return -1;
+        }
+        off += n;
+    }
+    return 0;
+}
+
+void pion_dial_local_close(int64_t conn_handle) {
+    if (conn_handle >= 0 && conn_handle <= 0x7fffffff) {
+        close((int)conn_handle);
+    }
+}
+
+void pion_dial_local_listener_close(int64_t listener_handle) {
+    if (listener_handle != -1 && listener_handle != 0) {
+        PionPosixLocalListener *lst = (PionPosixLocalListener *)(uintptr_t)listener_handle;
+        if (lst->fd >= 0) close(lst->fd);
+        if (lst->path) {
+            struct stat cur;
+            if (lstat(lst->path, &cur) == 0 && S_ISSOCK(cur.st_mode) &&
+                cur.st_dev == lst->dev && cur.st_ino == lst->ino) {
+                (void)unlink(lst->path);
+            }
+            free(lst->path);
+        }
+        free(lst);
+    }
 }
 
 /* Returns a connected blocking socket (close-on-exec, TCP_NODELAY, and

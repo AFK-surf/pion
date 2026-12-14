@@ -1126,8 +1126,10 @@ PION_PROC_TEST_TIMING=1; export PION_PROC_TEST_TIMING
 # shares the CPUs with the other packages' tests): watch it in
 # `[BG_TIME] std/proc unit tests` and the PION_PROC_TEST_TIMING lines.
 bg_task proc_unit "std/proc unit tests" sh -euc '
-  J="$("$1" test --json "$2/std/proc")"
+  _rc=0
+  J="$("$1" test --json "$2/std/proc")" || _rc=$?
   echo "pionc_win test --json std/proc -> $J"
+  [ "$_rc" -eq 0 ] || exit "$_rc"
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
@@ -1137,8 +1139,10 @@ bg_task proc_unit "std/proc unit tests" sh -euc '
 # other packages' instead of on the foreground path (9.7 s there on the
 # 107 s run of ed295f4).
 bg_task dial_unit "std/dial unit tests" sh -euc '
-  J="$("$1" test --json "$2/std/dial")"
+  _rc=0
+  J="$("$1" test --json "$2/std/dial")" || _rc=$?
   echo "pionc_win test --json std/dial -> $J"
+  [ "$_rc" -eq 0 ] || exit "$_rc"
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"
