@@ -604,7 +604,8 @@ gvn(Fn *fn)
 	fillloop(fn);
 	if (narrowpars(fn)) {
 		filluse(fn);
-		ssacheck(fn);
+		if (qbe_check || !objmode)
+			ssacheck(fn);
 	}
 
 	for (n=0; n<(uint)fn->ntmp; n++)

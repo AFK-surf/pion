@@ -1,8 +1,12 @@
-#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L /* getc_unlocked under -std=c99 */
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* fileno, read under -std=c99 */
 #endif
 #include "all.h"
 #include <stdarg.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 int strict_jnz;
 int win_seh;
@@ -165,6 +169,8 @@ enum {
 static uchar lexh[1 << (32-M)];
 static uchar cclass[256];
 static FILE *inf;
+static uchar inbuf[65536];
+static uchar *incur, *inend;
 static int lookbyte;
 static char *inpath;
 static int thead;
@@ -238,16 +244,173 @@ lexinit()
 }
 
 /* parse() owns its input stream until the end of this unit. */
+static int
+refill(void)
+{
+#if defined(__linux__) || defined(__APPLE__)
+	ssize_t nr;
+	int fd = fileno(inf);
+
+	do {
+		nr = read(fd, inbuf, sizeof inbuf);
+	} while (nr < 0 && errno == EINTR);
+	if (nr <= 0) {
+		incur = inend = inbuf;
+		return EOF;
+	}
+	incur = inbuf + 1;
+	inend = inbuf + (size_t)nr;
+	return inbuf[0];
+#else
+	size_t n;
+
+	n = fread(inbuf, 1, sizeof inbuf, inf);
+	if (n == 0) {
+		incur = inend = inbuf;
+		return EOF;
+	}
+	incur = inbuf + 1;
+	inend = inbuf + n;
+	return inbuf[0];
+#endif
+}
+
 static inline int
 nextbyte(void)
 {
-/* POSIX.1c introduced getc_unlocked; an explicit lower level hides it. */
-#if (defined(__linux__) || defined(__APPLE__)) && \
-	(!defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE + 0) >= 199506L)
-	return getc_unlocked(inf);
-#else
-	return fgetc(inf);
-#endif
+	return incur < inend ? *incur++ : refill();
+}
+
+static void
+fbuf_push(int *n, int c)
+{
+	if (*n >= 127)
+		vgrow(&tokval.str, *n + 2);
+	tokval.str[(*n)++] = (char)c;
+}
+
+static int
+is_xdig(int c)
+{
+	return (unsigned)(c - '0') < 10u
+		|| (unsigned)((c | 32) - 'a') < 6u;
+}
+
+static int
+is_alp(int c)
+{
+	return (unsigned)((c | 32) - 'a') < 26u;
+}
+
+/* Returns:
+ *   1  valid floating-point literal parsed into tokval.flts / tokval.fltd
+ *   0  no whitespace skipped, no float chars consumed, and lookbyte is CC_ID
+ *      (caller falls back to identifier/keyword scan, e.g. s_foo -> unknown keyword sfoo)
+ *  -1  malformed floating-point literal (caller must reject immediately) */
+static int
+parseflt(int is_double)
+{
+	int c, n, is_hex, skipped_ws;
+	char *end;
+
+	n = 0;
+	skipped_ws = 0;
+	c = nextbyte();
+	while (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f' || c == '\n') {
+		if (c == '\n')
+			lnum++;
+		skipped_ws = 1;
+		c = nextbyte();
+	}
+	if (c == '+' || c == '-') {
+		fbuf_push(&n, c);
+		c = nextbyte();
+	}
+	if (c == 'i' || c == 'I' || c == 'n' || c == 'N') {
+		int is_nan = (c == 'n' || c == 'N');
+		while (is_alp(c)) {
+			fbuf_push(&n, c);
+			c = nextbyte();
+		}
+		if (is_nan && c == '(') {
+			fbuf_push(&n, c);
+			c = nextbyte();
+			while (is_alp(c) || (unsigned)(c - '0') < 10u || c == '_') {
+				fbuf_push(&n, c);
+				c = nextbyte();
+			}
+			if (c == ')') {
+				fbuf_push(&n, c);
+				c = nextbyte();
+			}
+		}
+	} else {
+		is_hex = 0;
+		if (c == '0') {
+			fbuf_push(&n, c);
+			c = nextbyte();
+			if (c == 'x' || c == 'X') {
+				is_hex = 1;
+				fbuf_push(&n, c);
+				c = nextbyte();
+			}
+		}
+		if (is_hex) {
+			int seen_dot = 0;
+			while (is_xdig(c) || (c == '.' && !seen_dot)) {
+				if (c == '.')
+					seen_dot = 1;
+				fbuf_push(&n, c);
+				c = nextbyte();
+			}
+			if (c == 'p' || c == 'P') {
+				fbuf_push(&n, c);
+				c = nextbyte();
+				if (c == '+' || c == '-') {
+					fbuf_push(&n, c);
+					c = nextbyte();
+				}
+				while ((unsigned)(c - '0') < 10u) {
+					fbuf_push(&n, c);
+					c = nextbyte();
+				}
+			}
+		} else {
+			while ((unsigned)(c - '0') < 10u) {
+				fbuf_push(&n, c);
+				c = nextbyte();
+			}
+			if (c == '.') {
+				fbuf_push(&n, c);
+				c = nextbyte();
+				while ((unsigned)(c - '0') < 10u) {
+					fbuf_push(&n, c);
+					c = nextbyte();
+				}
+			}
+			if (c == 'e' || c == 'E') {
+				fbuf_push(&n, c);
+				c = nextbyte();
+				if (c == '+' || c == '-') {
+					fbuf_push(&n, c);
+					c = nextbyte();
+				}
+				while ((unsigned)(c - '0') < 10u) {
+					fbuf_push(&n, c);
+					c = nextbyte();
+				}
+			}
+		}
+	}
+	tokval.str[n] = 0;
+	lookbyte = c;
+	if (n == 0)
+		return (!skipped_ws && c != EOF && (cclass[(uchar)c] & CC_ID)) ? 0 : -1;
+	if (is_double)
+		tokval.fltd = strtod(tokval.str, &end);
+	else
+		tokval.flts = strtof(tokval.str, &end);
+	return end == tokval.str + n ? 1 : -1;
 }
 
 static int64_t
@@ -256,18 +419,30 @@ getint(int c)
 	uint64_t n;
 	int m;
 
-	n = 0;
 	m = (c == '-');
 	if (m) {
 		c = nextbyte();
 		if ((unsigned)(c - '0') >= 10u)
 			err("integer expected");
 	}
-	do {
+	n = (unsigned)(c - '0');
+	for (;;) {
+		uchar *p = incur;
+		uchar *e = inend;
+		while (p < e && (unsigned)(*p - '0') < 10u) {
+			n = 10*n + (unsigned)(*p - '0');
+			p++;
+		}
+		incur = p;
+		if (p < e)
+			break;
+		c = refill();
+		if ((unsigned)(c - '0') >= 10u) {
+			lookbyte = c;
+			break;
+		}
 		n = 10*n + (unsigned)(c - '0');
-		c = nextbyte();
-	} while ((unsigned)(c - '0') < 10u);
-	lookbyte = c;
+	}
 	if (m)
 		n = 1 + ~n;
 	return *(int64_t *)&n;
@@ -282,8 +457,15 @@ lex()
 
 	c = lookbyte == EOF ? nextbyte() : lookbyte;
 	lookbyte = EOF;
-	while (c == ' ' || c == '\t')
-		c = nextbyte();
+	if (c == ' ' || c == '\t') {
+		for (;;) {
+			while (incur < inend && (*incur == ' ' || *incur == '\t'))
+				incur++;
+			c = nextbyte();
+			if (c != ' ' && c != '\t')
+				break;
+		}
+	}
 	t = Txxx;
 	tokval.chr = c;
 	switch (c) {
@@ -313,12 +495,20 @@ lex()
 			i = 1;
 			goto More;
 		}
-		if (c == 's') {
-			if (fscanf(inf, "%f", &tokval.flts) == 1)
-				return Tflts;
-		} else if (fscanf(inf, "%lf", &tokval.fltd) == 1)
-			return Tfltd;
-		break;
+		{
+			int prev_c = c;
+			int fr = parseflt(prev_c == 'd');
+			if (fr > 0)
+				return prev_c == 's' ? Tflts : Tfltd;
+			if (fr < 0)
+				err("invalid floating-point literal");
+			tokval.str[0] = prev_c;
+			h = (uint32_t)(uchar)prev_c;
+			i = 1;
+			c = lookbyte;
+			lookbyte = EOF;
+			goto More;
+		}
 	case '%':
 		t = Ttmp;
 		c = nextbyte();
@@ -337,8 +527,19 @@ lex()
 		c = nextbyte();
 		goto Alpha;
 	case '#':
-		while ((c=nextbyte()) != '\n' && c != EOF)
-			;
+		for (;;) {
+			if (incur < inend) {
+				uchar *p = memchr(incur, '\n', (size_t)(inend - incur));
+				if (p) {
+					incur = p + 1;
+					break;
+				}
+				incur = inend;
+			}
+			c = refill();
+			if (c == '\n' || c == EOF)
+				break;
+		}
 		/* fall through */
 	case '\n':
 		lnum++;
@@ -374,14 +575,40 @@ Alpha:
 	tokval.str[0] = c;
 	h = (uint32_t)(uchar)c;
 	i = 1;
-	c = nextbyte();
+	goto MoreBuf;
 More:
-	while (c != EOF && (cclass[(uchar)c] & CC_ID)) {
+	if (c != EOF && (cclass[(uchar)c] & CC_ID)) {
 		if (i >= 127)
 			vgrow(&tokval.str, i+2);
 		tokval.str[i++] = c;
 		h = (uint32_t)(uchar)c + 17u * h;
-		c = nextbyte();
+	MoreBuf:
+		for (;;) {
+			uchar *p = incur;
+			uchar *e = inend;
+			char *s = tokval.str;
+			while (p < e && (cclass[*p] & CC_ID)) {
+				if (i >= 127) {
+					vgrow(&tokval.str, i+2);
+					s = tokval.str;
+				}
+				s[i++] = (char)*p;
+				h = (uint32_t)*p + 17u * h;
+				p++;
+			}
+			incur = p;
+			if (p < e) {
+				c = EOF;
+				break;
+			}
+			c = refill();
+			if (c == EOF || !(cclass[(uchar)c] & CC_ID))
+				break;
+			if (i >= 127)
+				vgrow(&tokval.str, i+2);
+			tokval.str[i++] = c;
+			h = (uint32_t)(uchar)c + 17u * h;
+		}
 	}
 	tokval.str[i] = 0;
 	tokval.len = (size_t)i;
@@ -1402,6 +1629,7 @@ parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn 
 
 	lexinit();
 	inf = f;
+	incur = inend = inbuf;
 	lookbyte = EOF;
 	inpath = path;
 	lnum = 1;
