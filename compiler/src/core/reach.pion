@@ -554,9 +554,36 @@ fn reach_match_noline_cstr_end(ssa : String, p : Int, line_end : Int) -> Int {
 }
 
 ///|
+/// End of the literal key at `p`: `<digits>` (TU-local literal) or
+///| `h<32 lowercase hex>` (weak content-named literal). Returns `p` when
+///| neither matches.
+fn reach_cstr_key_end(ssa : String, p : Int, line_end : Int) -> Int {
+  if p < line_end && ssa.code_unit_at(p) == 104 {
+    let e = p + 33
+    if e > line_end {
+      return p
+    }
+    let mut k = p + 1
+    while k < e {
+      if !reach_is_lower_hex(ssa.code_unit_at(k)) {
+        return p
+      }
+      k = k + 1
+    }
+    return e
+  }
+  let mut q = p
+  while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
+    q = q + 1
+  }
+  q
+}
+
+///|
 /// Locates the start offset of `<line>` in the last
-///| `, l $pion_cstr_<digits>, w <line>)` or
-///| `, l $pion_pkg_u<8 lowercase hex>_pion_cstr_<digits>, w <line>)`
+///| `, l $pion_cstr_<key>, w <line>)` or
+///| `, l $pion_pkg_u<8 lowercase hex>_pion_cstr_<key>, w <line>)`
+///| (`<key>` per `reach_cstr_key_end`)
 ///| on a `call $pion_panic(` / `call $pion_debug_assert(` line, or -1.
 fn reach_find_noline_num_start(ssa : String, t0 : Int, line_end : Int) -> Int {
   let mut match_num_start = -1
@@ -564,10 +591,7 @@ fn reach_find_noline_num_start(ssa : String, t0 : Int, line_end : Int) -> Int {
   while p + 15 < line_end {
     let id_start = reach_match_noline_cstr_end(ssa, p, line_end)
     if id_start >= 0 {
-      let mut q = id_start
-      while q < line_end && reach_is_digit(ssa.code_unit_at(q)) {
-        q = q + 1
-      }
+      let q = reach_cstr_key_end(ssa, id_start, line_end)
       if q > id_start && reach_slice_starts_with(ssa, q, line_end, ", w ") {
         let ns = q + 4
         let mut ne = ns
@@ -872,7 +896,7 @@ pub fn reach_scan_ssa(
               nodes.push(ReachNode::{
                 kind: "D",
                 is_export: is_exp,
-                is_weak: false,
+                is_weak: is_wk && !is_exp,
                 sym: sym,
                 body_hash: bh,
                 edges: edges,
@@ -883,7 +907,7 @@ pub fn reach_scan_ssa(
               in_main = false
               cur_kind = "D"
               cur_export = is_exp
-              cur_weak = false
+              cur_weak = is_wk && !is_exp
               cur_sym = sym
               cur_edges = edges
               cur_seen = seen
@@ -1559,6 +1583,21 @@ pub fn reach_compute_pkg_fingerprints(
     }
     sig_sort_strs_fast(succ_hashes)
     sig_sort_strs_fast(exts)
+    // Identical copies of one weak symbol in several units (content-named
+    // literals, weak monomorphs) hash alike: count each digest once, so adding
+    // or removing an identical copy elsewhere never changes this SCC.
+    let mut uniq = 0
+    let mut di = 0
+    while di < succ_hashes.length() {
+      if uniq == 0 || succ_hashes[uniq - 1] != succ_hashes[di] {
+        succ_hashes[uniq] = succ_hashes[di]
+        uniq = uniq + 1
+      }
+      di = di + 1
+    }
+    while succ_hashes.length() > uniq {
+      let _ = succ_hashes.pop()
+    }
 
     reach_sha256_reset(h)
     reach_sha256_update_lp(h, "scc-v1")

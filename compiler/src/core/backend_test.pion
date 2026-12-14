@@ -22258,6 +22258,58 @@ test "pir_mono: weak function on multi_pkg/unit_mode native, local on single-pkg
 }
 
 ///|
+test "string literals: weak content-named rodata on multi_pkg/unit_mode native, local on single-pkg and wasm32" {
+  let src =
+    #|pub fn greet() -> String { "weak literal dedup" }
+    #|pub fn main() -> Int {
+    #|  if greet().length() != 18 { panic("bad greet") }
+    #|  0
+    #|}
+  let key = "h" + slice_str(cas_sha256_hex("weak literal dedup"), 0, 32)
+  let ckey = "h" + slice_str(cas_sha256_hex("bad greet"), 0, 32)
+  let weak_hdr = "weak section \".rodata\" data $pion_str_" + key + "_hdr = align 8 { "
+  let weak_cstr = "weak section \".rodata\" data $pion_cstr_" + ckey + " = { "
+  // 1. Single-package non-unit native keeps TU-local decimal literals.
+  let cr = check_source_files_full("wstr", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let single_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_true(single_ssa.contains("\nsection \".rodata\" data $pion_str_"), single_ssa)
+  assert_true(!single_ssa.contains("weak section"), single_ssa)
+  assert_true(!single_ssa.contains("$pion_str_h") && !single_ssa.contains("$pion_cstr_h"), single_ssa)
+  // 2. Multi-package native: `weak` `.rodata` named by 128 bits of SHA-256.
+  let cr_mp = check_source_files_with_imports("wstr", ["main.pion"], [src], [], true)
+  assert_true(cr_mp.diagnostics.length() == 0, check_result_to_json(cr_mp.diagnostics))
+  let mp_ssa = emit_qbe_package_multi(cr_mp.pkg, cr_mp.tc, false, true, []).ssa
+  assert_true(mp_ssa.contains(weak_hdr), mp_ssa)
+  assert_true(mp_ssa.contains(weak_cstr), mp_ssa)
+  assert_true(mp_ssa.contains("$pion_str_" + key + "_hdr, 24"), mp_ssa)
+  assert_true(!mp_ssa.contains("\nsection \".rodata\" data $pion_str_"), mp_ssa)
+  assert_true(!mp_ssa.contains("\nsection \".rodata\" data $pion_cstr_"), mp_ssa)
+  // 3. Unit mode (one object per file) emits the same weak names.
+  let prep = PreparedPackage::{
+    pkg: cr.pkg,
+    tc: cr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0],
+    const_init_order: cr.tc.const_init_order,
+    has_main: true,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    unit_typed_fn_effects: collect_pkg_typed_feff_map(cr.pkg, cr.tc),
+    unit_typed_feff_per_file: [],
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
+    embed_units: Map([]),
+  }
+  let unit_ssa = emit_qbe_unit(prep, 0, false)
+  assert_true(unit_ssa.contains(weak_hdr), unit_ssa)
+  assert_true(unit_ssa.contains(weak_cstr), unit_ssa)
+  // 4. Wasm32 keeps TU-local literals even in multi_pkg mode.
+  let wasm_ssa = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
+  assert_true(wasm_ssa.contains("\nsection \".rodata\" data $pion_str_"), wasm_ssa)
+  assert_true(!wasm_ssa.contains("weak section") && !wasm_ssa.contains("$pion_str_h"), wasm_ssa)
+}
+
+///|
 test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   // Positive 1 (same-pkg tiny generic + SROA chain), Positive 3 (nested mono caller),
   // Negative 1 (trait bound, loop, large body, mut param), Negative 2 (poly recursion).
