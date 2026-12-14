@@ -5429,16 +5429,24 @@ fn drv_exec_qbe_obj_batches(
 }
 
 ///|
-/// A budget of `n` (at least 1) concurrent QBE processes for `drv_run_chunk_jobs`.
-fn drv_qbe_slots(n : Int) -> Channel[Bool] {
-  let k = if n < 1 { 1 } else { n }
+/// A budget of `cap` (at least 1) concurrent QBE processes for
+/// `drv_run_chunk_jobs`, pre-filled with `init` (clamped to `0..=cap`) tokens.
+fn drv_qbe_slots_prefilled(cap : Int, init : Int) -> Channel[Bool] {
+  let k = if cap < 1 { 1 } else { cap }
+  let n = if init < 0 { 0 } else if init > k { k } else { init }
   let ch : Channel[Bool] = Channel::new(k)
   let mut i = 0
-  while i < k {
+  while i < n {
     let _ = ch.send(true)
     i = i + 1
   }
   ch
+}
+
+///|
+/// A budget of `n` (at least 1) concurrent QBE processes for `drv_run_chunk_jobs`.
+fn drv_qbe_slots(n : Int) -> Channel[Bool] {
+  drv_qbe_slots_prefilled(n, n)
 }
 
 ///|
@@ -32280,6 +32288,7 @@ fn drv_fork_unit_emitters(
   heavy_mi : Int,
   miss_bytes : Int,
   n : Int,
+  jobs : Int,
   usig_bases : Array[String],
   usig_todo : Array[(Int, String)],
   measure : Bool,
@@ -32324,8 +32333,16 @@ fn drv_fork_unit_emitters(
   let pids : Array[Int64] = []
   if oi == n_tasks {
     let parent = c_cli_getpid()
-    // Limit independent CoW heaps even when --jobs is larger.
-    let slots = if n > 16 { 16 } else { n }
+    // Limit independent CoW heaps even when --jobs is larger. On wide hosts
+    // (`jobs >= 8`), cap forked emitters to `jobs / 2` so active emit workers
+    // plus QBE processes share a `<= jobs` budget without SMT oversubscription
+    // while leaving half the slots ready for QBE at t=0 (`heavy_mi`'s
+    // `cleanup_par = n / 2` threads and the fail-open crash-retry path are
+    // accounted outside the QBE token budget). Narrow hosts (`jobs < 8`) keep
+    // full `n` emitters to avoid serializing multi-file emission.
+    let slots0 = if n > 16 { 16 } else { n }
+    let budget_cap = if jobs >= 8 { jobs / 2 } else { jobs }
+    let slots = if slots0 < budget_cap { slots0 } else { budget_cap }
     let nk = if slots < n_tasks { slots } else { n_tasks }
     while pids.length() < nk {
       let pid = c_cli_fork_worker()
@@ -32424,8 +32441,10 @@ fn drv_unit_emit_worker(
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
     }
     // Keep forked children strictly single-threaded biased-RC for `n < 8`
-    // so narrow-core hosts avoid MT atomic-RC and thread oversubscription.
-    let cleanup_par = if mi == heavy_mi && n >= 8 { n } else { 0 }
+    // so narrow-core hosts avoid MT atomic-RC and thread oversubscription;
+    // cap `heavy_mi` cleanup threads to `n / 2` on wider hosts to avoid
+    // oversubscribing concurrent emit + QBE workers.
+    let cleanup_par = if mi == heavy_mi && n >= 8 { n / 2 } else { 0 }
     let keep = if keep_unit_ssa { ssa_paths[mi] } else { "" }
     let rc_measure = if measure { Some([0L]) } else { None }
     match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir, rc_measure=rc_measure) {
@@ -32448,6 +32467,7 @@ fn drv_unit_emit_worker(
       Err(_) => ()
     }
   }
+  let _ = c_cli_pipe_put(events, n_miss + 2 * usig_todo.length())
   0
 }
 
@@ -34075,12 +34095,13 @@ fn drv_build_targets_with_pin(
       }
       let ssa_paths_imm = mp.to_imm()
       let prefix_imm = mx.to_imm()
-      // Emit the largest units first into a one-slot queue that the `nw`
-      // workers drain: each finishes and chunks a unit, writes the chunks it
-      // has to compile and drops the unit's SSA texts before running QBE on
-      // them, so the big units' QBE chunks overlap the emission of the small
-      // ones while at most `nw + 1` unit texts are alive besides the one being
-      // emitted.
+      // Emit the largest units first into `queue` for the `nw` workers to drain:
+      // when emitting in-process (`!forked`), `queue` has capacity 1 so each
+      // worker finishes, chunks, and drops a unit's SSA text before QBE while at
+      // most `nw + 1` unit texts stay alive besides the one being emitted; when
+      // CoW emit workers are forked (`forked`), `queue` carries compact staged
+      // manifests with capacity `n_miss + 1` so draining `forks.events` never
+      // blocks on QBE backpressure.
       let order : Array[Int] = []
       mi = 0
       while mi < n_miss {
@@ -34100,9 +34121,9 @@ fn drv_build_targets_with_pin(
         oa = oa + 1
       }
       let heavy_mi = heavy
-      // All workers' QBE processes share one budget of `jobs`.
-      let qbe_slots = drv_qbe_slots(jobs)
       if nw == 1 {
+        // All workers' QBE processes share one budget of `jobs`.
+        let qbe_slots = drv_qbe_slots(jobs)
         // A lone unit: emit, finish, stage and compile on this thread, as
         // the file path did (no second heap growing beside the emitter's).
         let mi = order[0]
@@ -34157,16 +34178,29 @@ fn drv_build_targets_with_pin(
             world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
             no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
             prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, total_miss_bytes, nw,
-            usig_bases_all, usig_todo, measure_units,
+            jobs, usig_bases_all, usig_todo, measure_units,
             init_symbol=init_symbol,
           )
         }
-        let forked = forks.pids.length() > 0
+        let nk_actual = forks.pids.length()
+        let forked = nk_actual > 0
+        // Unified emit-worker + QBE-process budget (`<= jobs`) on wide hosts
+        // (`jobs >= 8`): reserve one token per live CoW emit worker while
+        // keeping at least 1 QBE token ready at t=0 (`heavy_mi`'s `cleanup_par`
+        // threads and the fail-open crash-retry path are outside the QBE token
+        // budget); narrow hosts (`jobs < 8`) keep full `jobs`.
+        let pre_tokens = if forked && jobs >= 8 {
+          if jobs > nk_actual { jobs - nk_actual } else { 1 }
+        } else {
+          jobs
+        }
+        let mut pending_tokens = jobs - pre_tokens
+        let qbe_slots = drv_qbe_slots_prefilled(jobs, pre_tokens)
         let fork_stage_dir = forks.stage.dir
         let unit_stage_dir_imm = unit_ssa_stage.dir
         let unit_force_bad = unit_bad_chunks.length() > 0 || pin.lock_handle < 0L
         let compiled_ch : Channel[(ImmArray[String], ImmArray[String])] = Channel::new(n_miss + 1)
-        let queue : Channel[(Int, Bool, String)] = Channel::new(1)
+        let queue : Channel[(Int, Bool, String)] = Channel::new(if forked { n_miss + 1 } else { 1 })
         scope(world, fn(s : Scope) -> Unit {
           let mut wi = 0
           while wi < nw {
@@ -34214,7 +34248,7 @@ fn drv_build_targets_with_pin(
                           slice_str(payload, split + 1, payload.length())
                         }
                       } else { payload }
-                      let cleanup_par = if mi == heavy_mi && nw >= 8 { nw } else { 0 }
+                      let cleanup_par = if mi == heavy_mi && nw >= 8 { nw / 2 } else { 0 }
                       let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
                       let rc_measure = if measure_units { Some([0L]) } else { None }
                       match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_stage_dir_imm, rc_measure=rc_measure, force_all=unit_force_bad) {
@@ -34257,10 +34291,18 @@ fn drv_build_targets_with_pin(
           }
           let reported : Array[Bool] = Array::make(n_miss, false)
           if forked {
+            let worker_exit_event = n_miss + 2 * usig_todo.length()
             while true {
               let mi = c_cli_pipe_get(forks.events)
-              if mi < 0 || mi >= n_miss + 2 * usig_todo.length() {
+              if mi < 0 || mi > worker_exit_event {
                 break
+              }
+              if mi == worker_exit_event {
+                if pending_tokens > 0 {
+                  let _ = qbe_slots.send(true)
+                  pending_tokens = pending_tokens - 1
+                }
+                continue
               }
               if mi >= n_miss {
                 usig_state[(mi - n_miss) / 2] = 1 + (mi - n_miss) % 2
@@ -34282,6 +34324,12 @@ fn drv_build_targets_with_pin(
                 io_eprintln(world, "emit worker exited with status " + rc.to_string() + "; retrying unreported work")
               }
               ki = ki + 1
+            }
+            // Fail-open: release any remaining QBE tokens if a worker exited
+            // without sending `worker_exit_event`, preventing any deadlock.
+            while pending_tokens > 0 {
+              let _ = qbe_slots.send(true)
+              pending_tokens = pending_tokens - 1
             }
           }
           let mut oi = 0
