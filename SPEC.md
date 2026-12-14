@@ -924,7 +924,8 @@ bench "bench name" {
     `UInt64` methods `to_int()`, `to_uint()`, `to_int64()`, `reinterpret_as_int64()`, `to_double()`, `reinterpret_as_double()`, `to_string([radix=<Int>])`, and `mul_hi(other : UInt64) -> UInt64` (unsigned 64×64→128-bit high half `floor((self * other) / 2^64)`;
     lowers to a single QBE `=l umulh` instruction — ARM64 `umulh`, x86_64 `mulq`, RV64 `mulhu` — on Native and zero-import pure 32×32 arithmetic on Wasm32)
   - Integer radix formatting (`Int`, `Int64`, `UInt`, `UInt64`, `Int8`, 0-byte runtime): `.to_string(radix=<Int>)` (or shorthand `.to_string(radix~)`) formats signed (`Int`, `Int64`, `Int8`) and unsigned (`UInt`, `UInt64`) integers in lowercase base `2..=36` (panicking at runtime if `radix < 2 || radix > 36`);
-    lowers lazily to a module-local QBE helper `$__pion_int_to_str_radix` (Native + Wasm32 parity, omitted when unused). Only the labeled argument `radix=<Int>` is accepted;
+    lowers lazily to a QBE helper `$__pion_int_to_str_radix` (Native + Wasm32 parity, omitted when unused;
+    module-local, or `weak` like the `vmap` helpers in native multi-package and per-unit builds, §4.1). Only the labeled argument `radix=<Int>` is accepted;
     positional arguments, unknown labels, `radix?=`, non-`Int` values, or extra arguments are rejected at compile time.
   - `FixedArray[T]` (fixed-length heap array backed by `PionArray`, distinct from `Array[T]`, 0-byte runtime) & `Array::make(len, init)`: `FixedArray::make(len, init)`, `FixedArray::makei(len, f)`, `FixedArray::from_array(a)`, `[...]` when expected type is `FixedArray[T]`, indexing `a[i]` / `a[i] = v` / compound assign, `length()`, `contains(v)`, `index_of(v) -> Option[Int]`, `fill(v)`, `copy()`, `blit_to(dst, len~, src_offset~=0, dst_offset~=0)`, `for [i,] x in a`, and `array_data_ptr(a)` / `fixed_array_data_ptr(a)`
   - `ImmArray[T]` (shallowly immutable `Send` sequence type backed by `PionArray`, distinct from `Array[T]` / `FixedArray[T]`, 0-byte runtime): `ImmArray::new()`, `ImmArray::make(n, val)`, `ImmArray::from_array(a)` / `a.to_imm()` (on `Array[T]` and `FixedArray[T]`;
@@ -1375,6 +1376,10 @@ Each object names its literals `$pion_str_<key>_hdr` (the header) and `$pion_cst
 Single-package and Wasm32 builds use a decimal 32-bit FNV-1a `<key>` and keep the data local to the object.
 Native multi-package and per-unit builds emit it as `weak section ".rodata" data` with `<key> = h<32 lowercase hex>`, the first 128 bits of the SHA-256 of the literal's bytes, so the linker keeps one copy of each distinct literal across all objects: ELF `STB_WEAK` + `STV_HIDDEN` in its own `.rodata.<sym>` section (the other copies are reclaimed by `--gc-sections`), a Mach-O private-extern weak definition in `__TEXT,__const`, or a COFF `.rdata` COMDAT with `IMAGE_COMDAT_SELECT_ANY`.
 `vendor/qbe` accepts `weak` data only in the default or a flagless `.rodata` section, never with `export`, `thread`, `common` or a quoted name.
+The same builds emit the deterministic compiler-synthesized helpers as `weak function` (same linkage per object format), so a program carries one copy however many objects use them:
+the value-key map helpers `$pion_vmap_{get_or,drop,freeze,new,grow,set,try_get,get,has,remove,clear,copy,keys}_vm_<K>_<V>`, named by the package-qualified key and value types alone (no package prefix), and `$__pion_int_to_str_radix`.
+Their bodies are a function of that name, so every object's copy is interchangeable;
+single-package, Wasm32 and RC-site profiled (`--profile=rc`) builds keep them module-local, with the package prefix (`vm_` after `pkg_<name>_`) in multi-package Wasm32 builds.
 
 ### 4.1.1 `dyn Trait` Layout (compiler-emitted, no runtime symbols)
 - A `dyn Trait` value is one 64-bit pointer (`l`) to a **16-byte fat-pointer box**, an ordinary RC object whose payload is `{ l data, l vtable }`: `data` is the concrete value in its uniform 64-bit slot (an object pointer, or an `Int`/`Bool`/`Double` bit pattern), `vtable` points to static read-only data.

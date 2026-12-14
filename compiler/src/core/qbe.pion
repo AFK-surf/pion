@@ -6663,7 +6663,7 @@ fn qbe_ensure_vmap_get_or_fn(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let ksig = qbe_vmap_param_sig(kfields)
   let vabi = qbe_abi_ty(vty)
   let sb = StringBuilder()
-  sb.write_string("function " + vabi + " $pion_vmap_get_or_" + m + "(l %m" + ksig + ", " + vabi + " %def) {\n@start\n")
+  sb.write_string(qbe_synth_fn_kw(g) + vabi + " $pion_vmap_get_or_" + m + "(l %m" + ksig + ", " + vabi + " %def) {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
   qbe_vmap_emit_hash(sb, kfields, kregs, "go")
@@ -6682,10 +6682,30 @@ fn qbe_ensure_vmap_get_or_fn(g : QbeGen, kty : Ty, vty : Ty) -> String {
 }
 
 ///|
+/// Native multi-package / unit builds emit the deterministic synthesized
+/// helpers (the `$pion_vmap_*_<m>` family, `$__pion_int_to_str_radix`) as
+/// `weak function`, so the linker keeps one copy across objects instead of one
+/// local copy per unit. Same predicate as weak monomorphs; single-package,
+/// Wasm32 and RC-site profiled (`--profile=rc`) builds keep local copies.
+fn qbe_weak_synth(g : QbeGen) -> Bool {
+  !g.target_wasm && !g.prof_sites && (g.tc.multi_pkg || g.unit_mode)
+}
+
+///|
+fn qbe_synth_fn_kw(g : QbeGen) -> String {
+  if qbe_weak_synth(g) { "weak function " } else { "function " }
+}
+
+///|
+/// `m` of `$pion_vmap_*_<m>`. Where those helpers can be weak, `m` is the
+/// package-independent canonical name (nominal types are already qualified by
+/// their package), so every package and unit using one `Map[K, V]` names the
+/// same helpers; elsewhere it keeps the package prefix of local helpers.
 fn qbe_vmap_sym_base(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let qk = qbe_qualify_nominal_ty(g, kty)
   let qv = qbe_qualify_nominal_ty(g, vty)
-  g.pkg_prefix + "vm_" + qbe_mangle_ty(qk) + "_" + qbe_mangle_ty(qv)
+  let pfx = if qbe_use_weak_str_lits(g) { "" } else { g.pkg_prefix }
+  pfx + "vm_" + qbe_mangle_ty(qk) + "_" + qbe_mangle_ty(qv)
 }
 
 ///|
@@ -6724,10 +6744,11 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let per_slot = 1 + lay.slot_bytes
   let msg_id = qbe_intern_cstring(g, "key not found in Map")
   let file_id = qbe_intern_cstring(g, "<vmap>")
+  let fkw = qbe_synth_fn_kw(g)
   let sb = StringBuilder()
 
   // 1. drop
-  sb.write_string("function $pion_vmap_drop_" + m + "(l %m) {\n@start\n")
+  sb.write_string(fkw + "$pion_vmap_drop_" + m + "(l %m) {\n@start\n")
   sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
   if v_is_obj {
     sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n    %slots =l add %buf, %cap\n    %i_sl =l alloc8 8\n    storel 0, %i_sl\n    jmp @loop\n@loop\n")
@@ -6739,7 +6760,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   }
   sb.write_string("    call $pion_ptr_free(l %buf)\n@done\n    ret\n}\n\n")
   if !g.target_wasm && v_is_obj {
-    sb.write_string("function $pion_vmap_freeze_" + m + "(l %m) {\n@start\n")
+    sb.write_string(fkw + "$pion_vmap_freeze_" + m + "(l %m) {\n@start\n")
     sb.write_string("    %bp =l add %m, 16\n    %buf =l loadl %bp\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
     sb.write_string("    %cp =l add %m, 8\n    %cap =l loadl %cp\n    %slots =l add %buf, %cap\n    %i_sl =l alloc8 8\n    storel 0, %i_sl\n    jmp @loop\n@loop\n")
     sb.write_string("    %i =l loadl %i_sl\n    %lt =w csltl %i, %cap\n    jnz %lt, @step, @done\n@step\n")
@@ -6751,7 +6772,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   }
 
   // 2. new(init_cap)
-  sb.write_string("function l $pion_vmap_new_" + m + "(l %init_cap) {\n@start\n")
+  sb.write_string(fkw + "l $pion_vmap_new_" + m + "(l %init_cap) {\n@start\n")
   if !g.target_wasm && v_is_obj {
     sb.write_string("    %m =l call $pion_alloc_uninit(w 24, w 8196, l $pion_vmap_ops_" + m + ")\n")
   } else {
@@ -6766,7 +6787,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    storel %c, %p8\n    storel %buf, %p16\n@done\n    ret %m\n}\n\n")
 
   // 3. grow(m, new_cap)
-  sb.write_string("function $pion_vmap_grow_" + m + "(l %m, l %ncap) {\n@start\n")
+  sb.write_string(fkw + "$pion_vmap_grow_" + m + "(l %m, l %ncap) {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %ocap =l loadl %p8\n    %p16 =l add %m, 16\n    %obuf =l loadl %p16\n")
   sb.write_string("    %tot =l mul %ncap, " + per_slot.to_string() + "\n    %nbuf =l call $pion_ptr_alloc(l %tot)\n")
   sb.write_string("    storel %ncap, %p8\n    storel %nbuf, %p16\n    %obuf_nz =w cnel %obuf, 0\n    jnz %obuf_nz, @rehash, @done\n@rehash\n")
@@ -6817,7 +6838,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("@next\n    %ni =l add %i, 1\n    storel %ni, %i_sl\n    jmp @loop\n@free_old\n    call $pion_ptr_free(l %obuf)\n@done\n    ret\n}\n\n")
 
   // 4. set(m, k0.., val)
-  sb.write_string("function $pion_vmap_set_" + m + "(l %m" + ksig + ", " + vabi + " %val) {\n@start\n")
+  sb.write_string(fkw + "$pion_vmap_set_" + m + "(l %m" + ksig + ", " + vabi + " %val) {\n@start\n")
   sb.write_string("    %len =l loadl %m\n    %p8 =l add %m, 8\n    %cap0 =l loadl %p8\n    %cap0_nz =w cnel %cap0, 0\n    jnz %cap0_nz, @chk_load, @grow_init\n@grow_init\n")
   sb.write_string("    call $pion_vmap_grow_" + m + "(l %m, l 16)\n    jmp @ready\n@chk_load\n")
   sb.write_string("    %lp1 =l add %len, 1\n    %lhs =l shl %lp1, 2\n    %rhs =l mul %cap0, 3\n    %needg =w csgtl %lhs, %rhs\n    %eqg =w ceql %lhs, %rhs\n    %dog =w or %needg, %eqg\n    jnz %dog, @grow_dbl, @ready\n@grow_dbl\n")
@@ -6860,7 +6881,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %nlen =l add %len, 1\n    storel %nlen, %m\n    ret\n}\n\n")
 
   // 5. try_get(m, k0.., out_slot) -> w (stores 64-bit l repr into out_slot)
-  sb.write_string("function w $pion_vmap_try_get_" + m + "(l %m" + ksig + ", l %out_slot) {\n@start\n")
+  sb.write_string(fkw + "w $pion_vmap_try_get_" + m + "(l %m" + ksig + ", l %out_slot) {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
   qbe_vmap_emit_hash(sb, kfields, kregs, "tg")
@@ -6877,7 +6898,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    storel %vl, %out_slot\n    ret 1\n@miss\n    ret 0\n}\n\n")
 
   // 6. get(m, k0..) -> vabi
-  sb.write_string("function " + vabi + " $pion_vmap_get_" + m + "(l %m" + ksig + ") {\n@start\n")
+  sb.write_string(fkw + vabi + " $pion_vmap_get_" + m + "(l %m" + ksig + ") {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
   qbe_vmap_emit_hash(sb, kfields, kregs, "gt")
@@ -6893,7 +6914,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    ret %vv\n@miss\n    call $pion_panic(l $pion_cstr_" + msg_id.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w 0)\n    hlt\n}\n\n")
 
   // 7. has(m, k0..) -> w
-  sb.write_string("function w $pion_vmap_has_" + m + "(l %m" + ksig + ") {\n@start\n")
+  sb.write_string(fkw + "w $pion_vmap_has_" + m + "(l %m" + ksig + ") {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
   qbe_vmap_emit_hash(sb, kfields, kregs, "hs")
@@ -6906,7 +6927,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    storel %n2, %idx_sl\n    jmp @probe\n@hit\n    ret 1\n@miss\n    ret 0\n}\n\n")
 
   // 8. remove(m, k0..) with backward-shift deletion
-  sb.write_string("function $pion_vmap_remove_" + m + "(l %m" + ksig + ") {\n@start\n")
+  sb.write_string(fkw + "$pion_vmap_remove_" + m + "(l %m" + ksig + ") {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
   qbe_vmap_emit_hash(sb, kfields, kregs, "rm")
@@ -6970,7 +6991,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %c1 =l add %cur, 1\n    %c2 =l and %c1, %mask\n    storel %c2, %cur_sl\n    jmp @shift\n@done\n    ret\n}\n\n")
 
   // 9. clear(m)
-  sb.write_string("function $pion_vmap_clear_" + m + "(l %m) {\n@start\n")
+  sb.write_string(fkw + "$pion_vmap_clear_" + m + "(l %m) {\n@start\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
   sb.write_string("    %i_sl =l alloc8 8\n")
@@ -6987,7 +7008,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %zp =l add %buf, %zi\n    storel 0, %zp\n    %zni =l add %zi, 8\n    storel %zni, %i_sl\n    jmp @zloop\n@zdone\n    storel 0, %m\n@done\n    ret\n}\n\n")
 
   // 10. copy(m) -> l
-  sb.write_string("function l $pion_vmap_copy_" + m + "(l %m) {\n@start\n")
+  sb.write_string(fkw + "l $pion_vmap_copy_" + m + "(l %m) {\n@start\n")
   sb.write_string("    %nm =l call $pion_vmap_new_" + m + "(l 0)\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
   sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %buf_nz =w cnel %buf, 0\n    jnz %buf_nz, @has_buf, @done\n@has_buf\n")
@@ -7032,7 +7053,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   // 11. keys(m) -> l (Array[K])
   let arr_flags = qbe_arr_new_flags_w(g, kty)
   let flat_stride = qbe_flat_pod_stride(g, kty)
-  sb.write_string("function l $pion_vmap_keys_" + m + "(l %m) {\n@start\n")
+  sb.write_string(fkw + "l $pion_vmap_keys_" + m + "(l %m) {\n@start\n")
   sb.write_string("    %len =l loadl %m\n    %arr =l call $pion_arr_new(l %len, w " + arr_flags + ")\n")
   sb.write_string("    %len_nz =w cnel %len, 0\n    jnz %len_nz, @has_len, @done\n@has_len\n")
   sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n")
