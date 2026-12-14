@@ -854,16 +854,32 @@ static void test_array_and_map(void) {
         pion_rc_dec(b1);
         pion_rc_dec(im1);
 
-        /* 2. Unique heap Bytes::take_imm -> O(1) zero-copy steal */
-        void *b2 = pion_bytes_new(16);
+        /* 2. Unique heap Bytes::take_imm with a separate buffer (> 464 B) -> O(1) zero-copy steal */
+        void *b2 = pion_bytes_new(8192);
         pion_bytes_set(b2, 3, 0x77);
+        pion_bytes_set(b2, 8191, 0x78);
         uint8_t *orig_p = ((PionBytes *)b2)->data;
+        assert(((PionHeader *)b2 - 1)->drop_fn != NULL);
         void *im2 = pion_bytes_take_imm(b2);
         assert(((PionBytes *)im2)->data == orig_p);
-        assert(pion_bytes_len(im2) == 16 && pion_bytes_get(im2, 3) == 0x77);
+        assert(pion_bytes_len(im2) == 8192 && pion_bytes_get(im2, 3) == 0x77 && pion_bytes_get(im2, 8191) == 0x78);
         assert(pion_bytes_len(b2) == 0 && ((PionBytes *)b2)->data == NULL && ((PionBytes *)b2)->cap == 0);
         pion_rc_dec(b2);
         pion_rc_dec(im2);
+
+        /* 2b. Unique inline Bytes::take_imm (<= 464 B) -> copy + clear: the inline
+         * data dies with the receiver, so it is never handed to the result. */
+        void *b2i = pion_bytes_new(16);
+        pion_bytes_set(b2i, 3, 0x77);
+        uint8_t *orig_i = ((PionBytes *)b2i)->data;
+        assert(orig_i == (uint8_t *)((PionBytes *)b2i + 1) && ((PionHeader *)b2i - 1)->drop_fn == NULL);
+        void *im2i = pion_bytes_take_imm(b2i);
+        assert(((PionBytes *)im2i)->data != orig_i);
+        assert(((PionBytes *)im2i)->data == (uint8_t *)((PionBytes *)im2i + 1));
+        assert(pion_bytes_len(b2i) == 0);
+        pion_rc_dec(b2i); /* frees the receiver and its inline data */
+        assert(pion_bytes_len(im2i) == 16 && pion_bytes_get(im2i, 3) == 0x77);
+        pion_rc_dec(im2i);
 
         /* 3. Heavily over-allocated heap Bytes (cap > 64 && cap > 2*len) -> copy+clear shrinks cap */
         void *sb = pion_strbuf_new(256);
@@ -944,6 +960,131 @@ static void test_array_and_map(void) {
         pion_rc_dec(imt);
         pion_rc_dec(imn1);
         pion_rc_dec(imn2);
+    }
+
+    /* Bytes storage boundaries: <= 464 B inline in the object (data == b + 1,
+     * drop_fn NULL, one allocation in the 512 B slab class), > 464 B a separate
+     * buffer freed by drop_fn (take_imm steals it in O(1)). Inline vs separate is
+     * told by drop_fn, never by address: an allocator may place a separate buffer
+     * right after its PionBytes. */
+    {
+        static const int64_t lens[] = {0, 1, 16, 232, 233, 464, 465, 512, 1024, 2048, 8192, 300000};
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            int64_t n = lens[li];
+            int inl = n <= 464;
+            uint8_t *src = (uint8_t *)malloc((size_t)n + 1);
+            assert(src);
+            for (int64_t i = 0; i < n; i++) src[i] = (uint8_t)(i * 37 + 11);
+
+            PionBytes *z = (PionBytes *)pion_bytes_new(n);
+            assert(z->len == n && z->cap == n);
+            assert((((PionHeader *)z - 1)->drop_fn == NULL) == inl);
+            if (n == 0) {
+                assert(z->data == NULL);
+            } else if (inl) {
+                assert(z->data == (uint8_t *)(z + 1));
+            }
+            for (int64_t i = 0; i < n; i++) assert(z->data[i] == 0);
+            if (n > 0) {
+                pion_bytes_set(z, 0, 0xA5);
+                pion_bytes_set(z, n - 1, 0x5A);
+                assert(pion_bytes_get(z, 0) == (n == 1 ? 0x5A : 0xA5) && pion_bytes_get(z, n - 1) == 0x5A);
+            }
+
+            PionBytes *fp = (PionBytes *)pion_bytes_from_ptr(src, n);
+            assert(fp->len == n && fp->cap == n);
+            assert((((PionHeader *)fp - 1)->drop_fn == NULL) == inl);
+            assert(!inl || n == 0 || fp->data == (uint8_t *)(fp + 1));
+            assert(n == 0 || memcmp(fp->data, src, (size_t)n) == 0);
+            assert(n > 0 || fp->data == NULL);
+
+            /* concat crosses the boundary (2n), slice comes back under it. */
+            PionBytes *cat = (PionBytes *)pion_bytes_concat(fp, fp);
+            assert(cat->len == 2 * n);
+            assert((((PionHeader *)cat - 1)->drop_fn == NULL) == (2 * n <= 464));
+            assert(n == 0 || (memcmp(cat->data, src, (size_t)n) == 0 && memcmp(cat->data + n, src, (size_t)n) == 0));
+            PionBytes *sl = (PionBytes *)pion_bytes_slice(cat, n, 2 * n);
+            assert(sl->len == n && (n == 0 || memcmp(sl->data, src, (size_t)n) == 0));
+
+            /* take_imm: inline data is copied (receiver reset to len 0), a
+             * separate buffer is stolen in O(1). */
+            uint8_t *fp_data = fp->data;
+            PionBytes *ti = (PionBytes *)pion_bytes_take_imm(fp);
+            assert(ti->len == n && fp->len == 0);
+            if (n > 0) {
+                if (inl) {
+                    assert(ti->data != fp_data && ti->data == (uint8_t *)(ti + 1));
+                    assert(fp->data == fp_data);
+                } else {
+                    assert(ti->data == fp_data && fp->data == NULL && fp->cap == 0);
+                }
+            }
+            pion_rc_dec(fp); /* the receiver dies before the result is read */
+            assert(n == 0 || memcmp(ti->data, src, (size_t)n) == 0);
+
+            /* to_imm of a read-only (cap < 0) Bytes: the Windows fs_mmap_ro shape
+             * (read into an ordinary Bytes, then cap = -len) shares the object. */
+            if (n > 0) {
+                sl->cap = -sl->len;
+                PionBytes *ro = (PionBytes *)pion_bytes_to_imm(sl);
+                assert(ro == sl);
+                pion_rc_dec(ro);
+            }
+
+            pion_rc_dec(ti);
+            pion_rc_dec(sl);
+            pion_rc_dec(cat);
+            pion_rc_dec(z);
+            free(src);
+        }
+#ifndef _WIN32
+        /* A write into a read-only Bytes (inline or separate buffer) panics with the
+         * mmap_write message and aborts; freeing it afterwards is clean (inline: no
+         * drop_fn; separate: drop frees |cap| bytes). */
+        for (int big = 0; big < 2; big++) {
+            PionBytes *ro = (PionBytes *)pion_bytes_new(big ? 8192 : 64);
+            ro->cap = -ro->len;
+            int errp[2];
+            assert(pipe(errp) == 0);
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                close(errp[0]);
+                if (dup2(errp[1], 2) < 0) _exit(90);
+                pion_bytes_set(ro, 0, 1);
+                _exit(0);
+            }
+            close(errp[1]);
+            char ebuf[1024];
+            size_t en = 0;
+            for (;;) {
+                ssize_t r = read(errp[0], ebuf + en, sizeof(ebuf) - 1 - en);
+                if (r > 0) {
+                    en += (size_t)r;
+                    if (en == sizeof(ebuf) - 1) break;
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            ebuf[en] = 0;
+            close(errp[0]);
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid);
+            if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
+                !strstr(ebuf, "cannot mutate read-only mmap Bytes")) {
+                fprintf(stderr, "FAIL read-only Bytes write (%s): status=%d stderr:\n%s\n",
+                        big ? "separate" : "inline", st, ebuf);
+                exit(1);
+            }
+            assert(pion_bytes_get(ro, 0) == 0);
+            pion_rc_dec(ro);
+        }
+#endif
+        printf("[PASS] Bytes inline (<= 464 B) / separate-buffer storage boundaries\n");
     }
 
     /* pion_arr_extend: 8B POD, 4B compact, 1B compact, RC objects, flat RC struct,

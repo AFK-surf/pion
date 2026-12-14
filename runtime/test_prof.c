@@ -407,6 +407,25 @@ static int run_sub_conservation(void) {
     pion_scope_end(scope);
     pion_rc_dec(env);
 
+    /* 9. Bytes: inline (<= 464 B, one allocation) and separate-buffer (> 464 B)
+     * new / from_ptr / concat / slice / take_imm (copy and steal) / to_imm. */
+    static const int64_t bytes_lens[] = {0, 1, 16, 232, 233, 464, 465, 512, 1024, 2048, 8192, 300000};
+    for (size_t i = 0; i < sizeof(bytes_lens) / sizeof(bytes_lens[0]); i++) {
+        int64_t n = bytes_lens[i];
+        void *bn = pion_bytes_new(n);
+        void *cat = pion_bytes_concat(bn, bn);
+        void *sl = pion_bytes_slice(cat, 1, n);
+        void *fp2 = pion_bytes_from_ptr(((PionBytes *)cat)->data, n);
+        void *ti = pion_bytes_take_imm(fp2);
+        void *im = pion_bytes_to_imm(sl);
+        pion_rc_dec(im);
+        pion_rc_dec(ti);
+        pion_rc_dec(fp2);
+        pion_rc_dec(sl);
+        pion_rc_dec(cat);
+        pion_rc_dec(bn);
+    }
+
     return 0;
 }
 
@@ -855,6 +874,7 @@ int main(int argc, char **argv) {
     assert(p.tag_seen[PION_TAG_MAP]);
     assert(p.tag_seen[PION_TAG_STRBUF]);
     assert(p.tag_seen[PION_TAG_SCOPE]);
+    assert(p.tag_seen[PION_TAG_BYTES]);
     assert(p.tag_rc_immortal[PION_TAG_STRING] >= 3);
     assert(p.tag_rc_atomic_inc[PION_TAG_STRING] > 0);
     assert(p.tag_rc_atomic_dec[PION_TAG_STRING] > 0);
@@ -870,7 +890,7 @@ int main(int argc, char **argv) {
     assert(p.stack_alloc_lines > 0 && p.stack_rc_lines > 0 && p.stack_backing_lines > 0);
     assert(p.stack_inuse_lines == 0);
     unlink(path);
-    printf("[1/10] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT): PASS\n");
+    printf("[1/10] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT, bytes): PASS\n");
 
     /* 2. Retained live-object test */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t2_%ld.raw", (long)getpid());
