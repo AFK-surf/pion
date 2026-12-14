@@ -548,8 +548,27 @@ pub struct VarBinding {
 }
 
 ///|
+/// Lexical scope stack of an `Env` as one flat binding table plus an undo log:
+/// every binding lives in a slot of `binds` (keyed by its `name`), `vars` maps
+/// each visible name to its innermost slot, `prev` links a slot to the outer
+/// slot of the same name it shadows (-1 if none), and `marks[d]` is the first
+/// slot of scope depth `d` (`marks.length()` is the scope count). A lookup is one
+/// hash probe, `env_push` is one `Array::push`, and `env_pop` replays its own
+/// slots to restore the shadowed outer bindings. `peak` is the most slots ever
+/// live at once: `env_release` pools only tables that never grew past 32, so one
+/// huge block cannot leave a huge `vars` for every later function to clear.
+pub struct EnvScopes {
+  vars : Map[String, Int]
+  binds : Array[VarBinding]
+  prev : Array[Int]
+  marks : Array[Int]
+  mut peak : Int
+}
+
+///|
 pub struct Env {
-  scopes : Array[Map[String, VarBinding]]
+  /// Lexical scopes as one flat table (see `EnvScopes`).
+  sc : EnvScopes
   moved : Map[String, Span]
   mut has_world : Bool
   mut ret_ty : Ty
@@ -586,10 +605,9 @@ pub struct Env {
   mut record_pir_tys : Bool
   /// Names of the enclosing function's `mut` parameters.
   mut_params : Map[String, Bool]
-  /// Outer moved bindings shadowed by each lexical scope (1:1 with `scopes`).
+  /// Outer moved bindings shadowed by each lexical scope (1:1 with `sc.marks`).
   moved_shadow_stack : Array[Map[String, Span]]
-  /// Reusable cleared scope maps popped by `env_pop` (avoids per-block Map alloc/grow).
-  scope_pool : Array[Map[String, VarBinding]]
+  /// Reusable cleared moved-shadow maps popped by `env_pop` (avoids per-block Map alloc/grow).
   moved_shadow_pool : Array[Map[String, Span]]
   /// Unique-ownership tracking for cross-thread `move !Send` (enabled only in bodies containing `EMove`/`ESpawn`).
   mut track_unique : Bool
@@ -857,7 +875,7 @@ pub struct TypeChecker {
   /// ResolvedInfo side tables, recorded for every expression / call inside a
   /// `#verify` or PIR-eligible function (consumed by the Lean extractor & PIR):
   /// `span_idx(expr_span(e))` -> the expression's final type.
-  expr_tys : Map[Int64, Ty]
+  expr_tys : ExprTyMap
   /// `span_idx(fn.span)` -> true for functions whose bodies had PIR side tables
   /// recorded during type-checking.
   pir_checked_fns : Map[Int64, Bool]
@@ -965,8 +983,8 @@ pub struct TypeChecker {
   send_cache : Map[String, Bool]
   /// Package-wide memo for nominal `TStruct`/`TEnum` body `World` reachability.
   world_cache : Map[String, Bool]
-  /// Reusable `Env` scope maps shared across Pass 3 declarations.
-  env_scope_pool : Array[Map[String, VarBinding]]
+  /// Reusable `Env` scope tables shared across Pass 3 declarations.
+  env_scope_pool : Array[EnvScopes]
   env_moved_shadow_pool : Array[Map[String, Span]]
   /// Fast-path flags for `mut_global` edge collection.
   mut has_eq_op_infer : Bool
@@ -1000,11 +1018,14 @@ fn str_arr_contains(arr : Array[String], target : String) -> Bool {
 }
 
 ///|
+fn env_scopes_new() -> EnvScopes {
+  EnvScopes::{ vars: Map([]), binds: [], prev: [], marks: [0], peak: 0 }
+}
+
+///|
 fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
-  let scopes : Array[Map[String, VarBinding]] = []
-  scopes.push(Map([]))
   Env::{
-    scopes: scopes,
+    sc: env_scopes_new(),
     moved: Map([]),
     has_world: false,
     ret_ty: ret_ty,
@@ -1028,7 +1049,6 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     record_pir_tys: false,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
-    scope_pool: [],
     moved_shadow_pool: [],
     track_unique: false,
     last_expr_fresh: true,
@@ -1050,15 +1070,15 @@ fn env_new_pooled(
   type_params : Array[String],
 ) -> Env {
   let sc0 = match tc.env_scope_pool.pop() {
-    Some(m) => m
-    None => Map([])
+    Some(t) => t
+    None => env_scopes_new()
   }
   let sh0 = match tc.env_moved_shadow_pool.pop() {
     Some(m) => m
     None => Map([])
   }
   Env::{
-    scopes: [sc0],
+    sc: sc0,
     moved: Map([]),
     has_world: false,
     ret_ty: ret_ty,
@@ -1082,7 +1102,6 @@ fn env_new_pooled(
     record_pir_tys: false,
     mut_params: Map([]),
     moved_shadow_stack: [sh0],
-    scope_pool: tc.env_scope_pool,
     moved_shadow_pool: tc.env_moved_shadow_pool,
     track_unique: false,
     last_expr_fresh: true,
@@ -1099,19 +1118,16 @@ fn env_new_pooled(
 
 ///|
 fn env_release(tc : TypeChecker, env : Env) -> Unit {
-  while env.scopes.length() > 0 {
-    match env.scopes.pop() {
-      Some(m) => {
-        let slen = m.length()
-        if slen <= 32 && tc.env_scope_pool.length() < 16 {
-          if slen > 0 {
-            m.clear()
-          }
-          tc.env_scope_pool.push(m)
-        }
-      }
-      None => ()
+  let sc = env.sc
+  if sc.peak <= 32 && tc.env_scope_pool.length() < 16 {
+    if sc.binds.length() > 0 {
+      sc.vars.clear()
+      sc.binds.truncate(0)
+      sc.prev.truncate(0)
     }
+    sc.marks.truncate(1)
+    sc.peak = 0
+    tc.env_scope_pool.push(sc)
   }
   while env.moved_shadow_stack.length() > 0 {
     match env.moved_shadow_stack.pop() {
@@ -1192,37 +1208,78 @@ fn env_for_default_arg_callee(
 
 ///|
 fn env_push(env : Env) -> Unit {
-  let sc = match env.scope_pool.pop() {
-    Some(m) => m
-    None => Map([])
-  }
   let sh = match env.moved_shadow_pool.pop() {
     Some(m) => m
     None => Map([])
   }
-  env.scopes.push(sc)
+  env.sc.marks.push(env.sc.binds.length())
   env.moved_shadow_stack.push(sh)
 }
 
 ///|
+/// Number of lexical scopes (the old `scopes.length()`).
+fn env_depth(env : Env) -> Int {
+  env.sc.marks.length()
+}
+
+///|
+/// One past the last slot of scope depth `d`.
+fn env_scope_end(env : Env, d : Int) -> Int {
+  if d + 1 < env.sc.marks.length() { env.sc.marks[d + 1] } else { env.sc.binds.length() }
+}
+
+///|
+/// Binds `name` to `b` in the innermost scope, replacing a binding of the same
+/// name in that scope; returns whether such a binding existed.
+fn env_bind_top(env : Env, name : String, b : VarBinding) -> Bool {
+  env_scopes_bind_top(env.sc, name, b)
+}
+
+///|
+fn env_scopes_bind_top(sc : EnvScopes, name : String, b : VarBinding) -> Bool {
+  let prev = match sc.vars.get(name) {
+    Some(s) => s
+    None => -1
+  }
+  // Slots at or past the innermost mark belong to the innermost scope.
+  if prev >= sc.marks[sc.marks.length() - 1] {
+    sc.binds[prev] = b
+    return true
+  }
+  sc.vars.set(name, sc.binds.length())
+  sc.binds.push(b)
+  sc.prev.push(prev)
+  if sc.binds.length() > sc.peak {
+    sc.peak = sc.binds.length()
+  }
+  false
+}
+
+///|
 fn env_pop(env : Env) -> Unit {
-  if env.scopes.length() > 1 {
-    match env.scopes.pop() {
-      Some(popped_scope) => {
-        if env.moved.length() > 0 && popped_scope.length() > 0 {
-          let ks = popped_scope.keys()
-          let mut i = 0
-          while i < ks.length() {
-            env.moved.remove(ks[i])
-            i = i + 1
+  let sc = env.sc
+  if sc.marks.length() > 1 {
+    match sc.marks.pop() {
+      Some(m) => {
+        let n = sc.binds.length()
+        if n > m {
+          let clear_moved = env.moved.length() > 0
+          let mut i = n - 1
+          while i >= m {
+            let name = sc.binds[i].name
+            if clear_moved {
+              env.moved.remove(name)
+            }
+            let p = sc.prev[i]
+            if p >= 0 {
+              sc.vars.set(name, p)
+            } else {
+              sc.vars.remove(name)
+            }
+            i = i - 1
           }
-        }
-        let slen = popped_scope.length()
-        if slen <= 32 && env.scope_pool.length() < 16 {
-          if slen > 0 {
-            popped_scope.clear()
-          }
-          env.scope_pool.push(popped_scope)
+          sc.binds.truncate(m)
+          sc.prev.truncate(m)
         }
       }
       None => ()
@@ -1283,10 +1340,8 @@ fn env_define_line(
   is_mut : Bool,
   decl_line : Int,
 ) -> Unit {
-  let top = env.scopes[env.scopes.length() - 1]
   let has_moved = env.moved.length() > 0
-  let already_in_top = if has_moved { top.contains(name) } else { false }
-  top.set(name, VarBinding::{
+  let already_in_top = env_bind_top(env, name, VarBinding::{
     name: name,
     ty: ty,
     is_mut: is_mut,
@@ -1335,10 +1390,8 @@ fn env_define_param(
   is_mut : Bool,
   decl_line : Int,
 ) -> Unit {
-  let top = env.scopes[env.scopes.length() - 1]
   let has_moved = env.moved.length() > 0
-  let already_in_top = if has_moved { top.contains(name) } else { false }
-  top.set(name, VarBinding::{
+  let already_in_top = env_bind_top(env, name, VarBinding::{
     name: name,
     ty: ty,
     is_mut: is_mut,
@@ -1371,10 +1424,8 @@ fn env_define_param_at(
   is_mut : Bool,
   decl_span : Span,
 ) -> Unit {
-  let top = env.scopes[env.scopes.length() - 1]
   let has_moved = env.moved.length() > 0
-  let already_in_top = if has_moved { top.contains(name) } else { false }
-  top.set(name, VarBinding::{
+  let already_in_top = env_bind_top(env, name, VarBinding::{
     name: name,
     ty: ty,
     is_mut: is_mut,
@@ -1407,33 +1458,29 @@ fn env_update_closure_param_ty(
   new_ty : Ty,
 ) -> Unit {
   let want_key = span_key(decl_span)
-  let mut i = env.scopes.length() - 1
-  while i >= 0 {
-    match env.scopes[i].get(name) {
-      Some(b) => {
-        if span_key(b.decl_span) == want_key {
-          env.scopes[i].set(name, VarBinding::{
-            name: b.name,
-            ty: new_ty,
-            is_mut: b.is_mut,
-            is_param: b.is_param,
-            decl_span: b.decl_span,
-            decl_line: b.decl_line,
-            ty_span: b.ty_span,
-            ty_end_col: b.ty_end_col,
-            init_span: b.init_span,
-            init_end_col: b.init_end_col,
-            is_unique: b.is_unique,
-            is_send_clo: b.is_send_clo,
-            is_escaped: b.is_escaped,
-            repeat_depth: b.repeat_depth,
-          })
+  match env.sc.vars.get(name) {
+    Some(slot) => {
+      let b = env.sc.binds[slot]
+      if span_key(b.decl_span) == want_key {
+        env.sc.binds[slot] = VarBinding::{
+          name: b.name,
+          ty: new_ty,
+          is_mut: b.is_mut,
+          is_param: b.is_param,
+          decl_span: b.decl_span,
+          decl_line: b.decl_line,
+          ty_span: b.ty_span,
+          ty_end_col: b.ty_end_col,
+          init_span: b.init_span,
+          init_end_col: b.init_end_col,
+          is_unique: b.is_unique,
+          is_send_clo: b.is_send_clo,
+          is_escaped: b.is_escaped,
+          repeat_depth: b.repeat_depth,
         }
-        return
       }
-      None => ()
     }
-    i = i - 1
+    None => ()
   }
 }
 
@@ -1470,10 +1517,8 @@ fn env_define_let(
   init_span : Span,
   init_end_col : Int,
 ) -> Unit {
-  let top = env.scopes[env.scopes.length() - 1]
   let has_moved = env.moved.length() > 0
-  let already_in_top = if has_moved { top.contains(name) } else { false }
-  top.set(name, VarBinding::{
+  let already_in_top = env_bind_top(env, name, VarBinding::{
     name: name,
     ty: ty,
     is_mut: is_mut,
@@ -1525,15 +1570,10 @@ fn tc_data_ptr_arg_is_owned_place(
 
 ///|
 fn env_lookup(env : Env, name : String) -> Option[VarBinding] {
-  let mut i = env.scopes.length() - 1
-  while i >= 0 {
-    match env.scopes[i].get(name) {
-      Some(b) => return Some(b)
-      None => ()
-    }
-    i = i - 1
+  match env.sc.vars.get(name) {
+    Some(slot) => Some(env.sc.binds[slot])
+    None => None
   }
-  None
 }
 
 ///|
@@ -1584,14 +1624,24 @@ fn shift_rhs_ty_hint(tc : TypeChecker, env : Env, e : Expr) -> Option[Ty] {
 
 ///|
 fn env_lookup_depth(env : Env, name : String) -> Int {
-  let mut i = env.scopes.length() - 1
-  while i >= 0 {
-    if env.scopes[i].contains(name) {
-      return i
+  match env.sc.vars.get(name) {
+    Some(slot) => {
+      // The scope of `slot`: the last depth whose first slot is <= `slot`.
+      let marks = env.sc.marks
+      let mut lo = 0
+      let mut hi = marks.length() - 1
+      while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if marks[mid] <= slot {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      lo
     }
-    i = i - 1
+    None => -1
   }
-  -1
 }
 
 ///|
@@ -3285,6 +3335,74 @@ pub struct SpanIndex {
   mut last_file : String
   mut last_fid : Int
   overflow_ids : Map[String, Int]
+}
+
+///|
+/// `TypeChecker.expr_tys`: expression type by packed span key, one hash map per
+/// source file (`span_idx_pack_base` puts the file id in bits 45..61) so a
+/// package's writes land in small per-file tables instead of one large table
+/// probed at random; see `expr_ty_file_idx` for the keys that share `other`.
+pub struct ExprTyMap {
+  files : Array[Map[Int64, Ty]]
+  other : Map[Int64, Ty]
+  mut count : Int
+}
+
+///|
+fn expr_ty_map_new() -> ExprTyMap {
+  ExprTyMap::{ files: [], other: Map([]), count: 0 }
+}
+
+///|
+/// Index into `ExprTyMap.files` for span key `k`, or -1 for `other`: a key whose
+/// file id `fid` satisfies `0 <= fid < 4096` (a package's own files, numbered
+/// densely from 0) uses the dense slot `files[fid]`; any other key (a larger or
+/// negative `fid`, or an overflow key) shares `other`, so one sparse key never
+/// allocates thousands of empty tables.
+fn expr_ty_file_idx(k : Int64) -> Int {
+  let f = k >> 45
+  if f >= 0L && f < 4096L { f.to_int() } else { -1 }
+}
+
+///|
+pub fn ExprTyMap::get(self : ExprTyMap, k : Int64) -> Option[Ty] {
+  let fi = expr_ty_file_idx(k)
+  if fi >= 0 {
+    if fi < self.files.length() { self.files[fi].get(k) } else { None }
+  } else {
+    self.other.get(k)
+  }
+}
+
+///|
+pub fn ExprTyMap::contains(self : ExprTyMap, k : Int64) -> Bool {
+  let fi = expr_ty_file_idx(k)
+  if fi >= 0 {
+    fi < self.files.length() && self.files[fi].contains(k)
+  } else {
+    self.other.contains(k)
+  }
+}
+
+///|
+pub fn ExprTyMap::length(self : ExprTyMap) -> Int {
+  self.count
+}
+
+///|
+pub fn ExprTyMap::set(self : ExprTyMap, k : Int64, v : Ty) -> Unit {
+  let fi = expr_ty_file_idx(k)
+  let m = if fi >= 0 {
+    while self.files.length() <= fi {
+      self.files.push(Map([]))
+    }
+    self.files[fi]
+  } else {
+    self.other
+  }
+  let before = m.length()
+  m.set(k, v)
+  self.count = self.count + m.length() - before
 }
 
 ///|

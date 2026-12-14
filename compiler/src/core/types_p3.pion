@@ -3726,12 +3726,13 @@ fn make_default_arg_env(
   is_imported : Bool,
 ) -> Env {
   let params = decl.params
-  let def_scope : Map[String, VarBinding] = Map([])
+  let def_scope = env_scopes_new()
   let mut j = 0
   while j < up_to && j < params.length() && j < param_tys.length() {
     let pj = params[j]
     let pty = param_tys[j]
-    def_scope.set(
+    let _ = env_scopes_bind_top(
+      def_scope,
       pj.name,
       VarBinding::{
         name: pj.name,
@@ -3792,7 +3793,7 @@ fn make_default_arg_env(
     bi = bi + 1
   }
   Env::{
-    scopes: [def_scope],
+    sc: def_scope,
     moved: Map([]),
     has_world: env.has_world,
     ret_ty: env.ret_ty,
@@ -3816,7 +3817,6 @@ fn make_default_arg_env(
     record_pir_tys: env.record_pir_tys,
     mut_params: Map([]),
     moved_shadow_stack: [Map([])],
-    scope_pool: [],
     moved_shadow_pool: [],
     track_unique: false,
     last_expr_fresh: true,
@@ -5503,14 +5503,7 @@ fn move_state_new() -> MoveState {
 
 ///|
 fn env_binding_depth(env : Env, name : String) -> Int {
-  let mut i = env.scopes.length() - 1
-  while i >= 0 {
-    if env.scopes[i].contains(name) {
-      return i
-    }
-    i = i - 1
-  }
-  -1
+  env_lookup_depth(env, name)
 }
 
 ///|
@@ -5519,17 +5512,14 @@ fn env_binding_depth(env : Env, name : String) -> Int {
 /// restoring shadowed outer moved bindings.
 fn moved_snapshot_to_depth(env : Env, target_len : Int) -> Map[String, Span] {
   let out = moved_clone(env.moved)
-  let mut idx = env.scopes.length() - 1
+  let mut idx = env_depth(env) - 1
   while idx >= target_len && idx >= 0 {
     if out.length() > 0 {
-      let sc = env.scopes[idx]
-      if sc.length() > 0 {
-        let ks = sc.keys()
-        let mut i = 0
-        while i < ks.length() {
-          out.remove(ks[i])
-          i = i + 1
-        }
+      let mut i = env.sc.marks[idx]
+      let iend = env_scope_end(env, idx)
+      while i < iend {
+        out.remove(env.sc.binds[i].name)
+        i = i + 1
       }
     }
     if idx < env.moved_shadow_stack.length() {
@@ -5554,7 +5544,7 @@ fn moved_snapshot_to_depth(env : Env, target_len : Int) -> Map[String, Span] {
 
 ///|
 fn moved_outer_snapshot(env : Env) -> Map[String, Span] {
-  moved_snapshot_to_depth(env, env.scopes.length() - 1)
+  moved_snapshot_to_depth(env, env_depth(env) - 1)
 }
 
 ///|
@@ -5619,7 +5609,7 @@ fn ms_push_loop(ms : MoveState) -> Int {
   ms.loop_had_cont.push(false)
   ms.loop_break_moved.push(Map([]))
   ms.loop_had_break.push(false)
-  ms.loop_scope_depth.push(ms.env.scopes.length())
+  ms.loop_scope_depth.push(env_depth(ms.env))
   ms.loop_cont_moved.length() - 1
 }
 
@@ -5667,7 +5657,7 @@ fn tc_check_moves_in_cond(
           tc_check_moves_in_cond(tc, ms, r, false_depth, false_out, false_live)
         }
       } else if op == "||" {
-        let l_depth = ms.env.scopes.length()
+        let l_depth = env_depth(ms.env)
         let l_false : Map[String, Span] = Map([])
         let l_fl : Array[Bool] = [false]
         env_push(ms.env)
@@ -5706,7 +5696,7 @@ fn tc_check_moves_in_cond(
       }
     EUnary(uop, inner, _) =>
       if uop == "!" {
-        let cur_depth = ms.env.scopes.length()
+        let cur_depth = env_depth(ms.env)
         let sub_false : Map[String, Span] = Map([])
         let sub_fl : Array[Bool] = [false]
         env_push(ms.env)
@@ -5812,7 +5802,7 @@ fn tc_check_moves_in_stmts(
       SGuard(cond, els, _) => {
         let cond_bs : Array[String] = []
         recheck_cond_is_bindings(cond, cond_bs)
-        let outer_depth = ms.env.scopes.length()
+        let outer_depth = env_depth(ms.env)
         let false_m : Map[String, Span] = Map([])
         let false_live : Array[Bool] = [false]
         env_push(ms.env)
@@ -5858,7 +5848,7 @@ fn tc_check_moves_in_stmts(
         }
         let lidx = ms_push_loop(ms)
         let m_entry = moved_clone(ms.env.moved)
-        let outer_depth = ms.env.scopes.length()
+        let outer_depth = env_depth(ms.env)
         let false0 : Map[String, Span] = Map([])
         let false0_live : Array[Bool] = [false]
         env_push(ms.env)
@@ -5949,7 +5939,7 @@ fn tc_check_moves_in_stmts(
         if !ms.diverged {
           let lidx = ms_push_loop(ms)
           let m_entry = moved_clone(ms.env.moved)
-          let outer_depth = ms.env.scopes.length()
+          let outer_depth = env_depth(ms.env)
           let false0 : Map[String, Span] = Map([])
           let false0_live : Array[Bool] = [false]
           env_push(ms.env)
@@ -6266,7 +6256,7 @@ fn tc_check_moves_in_expr(
       tc_check_moves_in_expr(tc, ms, inner)
     EBinary(op, l, r, _) =>
       if op == "&&" || op == "||" {
-        let outer_depth = ms.env.scopes.length()
+        let outer_depth = env_depth(ms.env)
         let false_m : Map[String, Span] = Map([])
         let false_live : Array[Bool] = [false]
         env_push(ms.env)
@@ -6350,7 +6340,7 @@ fn tc_check_moves_in_expr(
       env_pop(ms.env)
     }
     EIf(cond, then_ss, else_opt, _) => {
-      let outer_depth = ms.env.scopes.length()
+      let outer_depth = env_depth(ms.env)
       let false_m : Map[String, Span] = Map([])
       let false_live : Array[Bool] = [false]
       env_push(ms.env)
@@ -6402,7 +6392,7 @@ fn tc_check_moves_in_expr(
           }
           moved_set_from(ms.env.moved, entry)
           ms.diverged = false
-          let match_outer_depth = ms.env.scopes.length()
+          let match_outer_depth = env_depth(ms.env)
           env_push(ms.env)
           let pbs : Array[String] = []
           recheck_pat_bindings(arm.pat, pbs)
@@ -6457,7 +6447,7 @@ fn tc_check_moves_in_expr(
       let saved_div = ms.diverged
       ms.diverged = false
       ms.closure_moved_stack.push(Map([]))
-      ms.closure_scope_depth.push(ms.env.scopes.length())
+      ms.closure_scope_depth.push(env_depth(ms.env))
       env_push(ms.env)
       let mut pi = 0
       while pi < params.length() {
@@ -8815,21 +8805,13 @@ fn uniq_snapshot_active(env : Env) -> (Array[VarBinding], Array[Bool]) {
   if !env.track_unique {
     return (bs, inv)
   }
+  let binds = env.sc.binds
   let mut si = 0
-  while si < env.scopes.length() {
-    let sc = env.scopes[si]
-    let ks = sc.keys()
-    let mut ki = 0
-    while ki < ks.length() {
-      match sc.get(ks[ki]) {
-        Some(b) =>
-          if b.is_unique {
-            bs.push(b)
-            inv.push(false)
-          }
-        None => ()
-      }
-      ki = ki + 1
+  while si < binds.length() {
+    let b = binds[si]
+    if b.is_unique {
+      bs.push(b)
+      inv.push(false)
     }
     si = si + 1
   }
