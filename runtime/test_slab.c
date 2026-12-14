@@ -1,6 +1,6 @@
 /* Native slab stress probe. Link with libpionrt.a for timing or compile
  * pion_rt.c and pion_prof.c with -DPION_PROF for reserved-byte measurements.
- * Modes: memory, scattered, threads, hot, batch, mount, sparse.
+ * Modes: memory, scattered, threads, hot, batch, mount, sparse, pinned.
  * Run each in a fresh process.
  * Define PION_TEST_BASELINE to link against a runtime predating pion_rt_trim. */
 #define _DEFAULT_SOURCE
@@ -71,6 +71,21 @@ static size_t resident_bytes(void) {
 #endif
 }
 
+/* What the kernel charges the process: Apple counts pages handed back with
+ * MADV_FREE_REUSABLE out of phys_footprint at once, while they stay resident
+ * until memory pressure. Elsewhere the resident size. */
+static size_t charged_bytes(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        abort();
+    return info.phys_footprint;
+#else
+    return resident_bytes();
+#endif
+}
+
 static void mount_batch(void) {
     enum { count = 42000 };
     void **nodes = malloc(count * sizeof(*nodes));
@@ -125,6 +140,48 @@ static void sparse(void) {
     printf("rss_start_bytes=%zu rss_after_bytes=%zu slab_rss_bytes=%zu\n", before, after, slab_rss);
 }
 #endif
+
+/* One live object in OS page 0 of every 64 KiB page, all other slots freed:
+ * trim hands the other OS pages of each page back to the kernel. */
+static void pinned(void) {
+    enum { classes = 16, pages = 32 };
+    size_t count = 0;
+    for (unsigned c = 0; c < classes; ++c) count += pages * 65536u / slot_sizes[c];
+    void **objects = malloc(count * sizeof(*objects));
+    assert(objects);
+    size_t before = charged_bytes(), at = 0, kept = 0;
+    for (unsigned c = 0; c < classes; ++c) {
+        uintptr_t last = 0;
+        for (unsigned i = 0; i < pages * 65536u / slot_sizes[c]; ++i, ++at) {
+            unsigned bytes = slot_sizes[c] - sizeof(PionHeader);
+            void *p = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
+            memset(p, (int)(at & 0xff), bytes);
+            objects[at] = p;
+            uintptr_t page = (uintptr_t)p & ~(uintptr_t)65535u;
+            if (page == last) continue;
+            last = page;
+            objects[at] = (void *)((uintptr_t)p | 1u);
+            kept++;
+        }
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (!((uintptr_t)objects[i] & 1u)) pion_rc_dec(objects[i]);
+    size_t peak = charged_bytes();
+    double trim_ms = trim();
+    size_t after = charged_bytes();
+    for (size_t i = 0; i < count; ++i) {
+        if (!((uintptr_t)objects[i] & 1u)) continue;
+        unsigned char *p = (void *)((uintptr_t)objects[i] & ~(uintptr_t)1u);
+        assert(*p == (unsigned char)(i & 0xff));
+        pion_rc_dec(p);
+    }
+    trim();
+    printf("pinned_pages=%zu charged_start_bytes=%zu charged_freed_bytes=%zu charged_trimmed_bytes=%zu "
+           "charged_final_bytes=%zu slab_drop=%.1f%% trim_ms=%.3f\n",
+           kept, before, peak, after, charged_bytes(),
+           peak > before ? 100.0 * ((double)peak - (double)after) / (double)(peak - before) : 0.0, trim_ms);
+    free(objects);
+}
 
 static void memory(int scattered) {
     enum { cycles = 20, count = 471040 };
@@ -288,6 +345,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "hot") == 0) bench(1, 9);
     else if (strcmp(argv[1], "batch") == 0) bench(2048, 9);
     else if (strcmp(argv[1], "mount") == 0) mount_batch();
+    else if (strcmp(argv[1], "pinned") == 0) pinned();
 #if defined(__APPLE__) || defined(__linux__)
     else if (strcmp(argv[1], "sparse") == 0) sparse();
 #endif
