@@ -47,16 +47,17 @@ if [ "${1:-}" = "--group" ]; then
       . "$ROOT_DIR/scripts/e2e-stress-env.sh"
       pion_e2e_stress_env
       for TPKG in examples/text_stats $STD_UNIT; do
+        _rc=0
         if [ "$TPKG" = "examples/text_stats" ]; then
-          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG") || _rc=$?
         elif [ "$TPKG" = "std/tls" ] || [ "$TPKG" = "std/fetch" ]; then
-          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG") || _rc=$?
         else
-          TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG")
+          TEST_OUT=$("$PIONC2" test --json "$ROOT_DIR/$TPKG") || _rc=$?
         fi
         printf 'pionc2 test --json %s -> %s\n' "$TPKG" "$TEST_OUT"
-        if ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
-          echo "FAIL: pionc2 test --json $TPKG failed" >&2
+        if [ "$_rc" -ne 0 ] || ! printf '%s' "$TEST_OUT" | grep -q '"ok":true' || ! printf '%s' "$TEST_OUT" | grep -q '"failed":0'; then
+          echo "FAIL: pionc2 test --json $TPKG failed (rc=$_rc)" >&2
           exit 1
         fi
         if [ "$TPKG" = "std/regex" ]; then

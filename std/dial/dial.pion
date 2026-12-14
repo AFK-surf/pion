@@ -1,6 +1,10 @@
-///| std/dial: TCP and POSIX Unix-domain stream socket primitives:
-///| `tcp_connect_timeout` (Happy Eyeballs RFC 8305 with a shared deadline),
-///| `unix_connect_timeout`, `unix_listen`, `unix_accept` and `unix_socketpair`.
+///| std/dial: TCP, POSIX Unix-domain stream socket, and cross-platform local
+///| IPC primitives: `tcp_connect_timeout` (Happy Eyeballs RFC 8305 with a
+///| shared deadline), `unix_connect_timeout`, `unix_listen`, `unix_accept`,
+///| `unix_socketpair`, and `LocalListener` / `LocalConn` (`local_listen`,
+///| `local_accept`, `local_connect_timeout`, `local_read`, `local_write`,
+///| `local_write_all`, `local_close`, `local_listener_close`, backed by
+///| POSIX `AF_UNIX` stream sockets and Windows overlapped Named Pipes).
 ///| TCP connect resolves `host` (DNS name, IPv4 or IPv6 literal) and connects
 ///| Happy Eyeballs style (families interleaved, IPv6 first, a new attempt every
 ///| 250 ms or on a failure, at most 8 in flight) with non-blocking `connect`
@@ -31,6 +35,226 @@ extern "C" fn c_dial_unix_listen(path : Ptr, path_len : Int, backlog : Int, err_
 extern "C" fn c_dial_unix_accept(listen_fd : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_accept"
 
 extern "C" fn c_dial_unix_socketpair(out_fds : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_unix_socketpair"
+
+extern "C" fn c_dial_local_listen(endpoint : Ptr, endpoint_len : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_dial_local_listen"
+
+extern "C" fn c_dial_local_accept(listener : Int64, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_dial_local_accept"
+
+extern "C" fn c_dial_local_connect(
+  endpoint : Ptr,
+  endpoint_len : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_dial_local_connect"
+
+extern "C" fn c_dial_local_read(
+  conn : Int64,
+  buf : Ptr,
+  max_bytes : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_dial_local_read"
+
+extern "C" fn c_dial_local_write(conn : Int64, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_local_write"
+
+extern "C" fn c_dial_local_write_all(conn : Int64, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_dial_local_write_all"
+
+extern "C" fn c_dial_local_close(conn : Int64) -> Unit = "pion_dial_local_close"
+
+extern "C" fn c_dial_local_listener_close(listener : Int64) -> Unit = "pion_dial_local_listener_close"
+
+/// An opaque cross-platform local stream IPC listener (POSIX `AF_UNIX`
+/// listening socket or Windows Named Pipe server). Close with
+/// `local_listener_close`.
+pub struct LocalListener {
+  mut handle : Int64
+  mut closed : Bool
+}
+
+/// An opaque cross-platform local stream IPC connection (POSIX `AF_UNIX`
+/// stream socket or Windows overlapped Named Pipe handle). Close with
+/// `local_close`.
+pub struct LocalConn {
+  mut handle : Int64
+  mut closed : Bool
+}
+
+/// Listens on a cross-platform local stream IPC endpoint.
+/// On POSIX, `endpoint` is a filesystem Unix-domain socket path (never unlinks
+/// an existing path; returns `AlreadyExists` if it already exists, sets
+/// close-on-exec and `SO_NOSIGPIPE` on Apple; `local_listener_close` unlinks
+/// the bound socket file only when `lstat` still matches its recorded
+/// `(st_dev, st_ino)` and `S_ISSOCK`).
+/// On Windows, `endpoint` is either `\\.\pipe\<name>` or a shorthand `<name>`
+/// (normalized to `\\.\pipe\<name>`), created with `FILE_FLAG_OVERLAPPED`,
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` (`AlreadyExists` if already bound), and
+/// `PIPE_REJECT_REMOTE_CLIENTS`.
+pub fn local_listen(w : World, endpoint : String) -> Result[LocalListener, ioerr::IoError] {
+  let _ = w
+  if endpoint.length() == 0 || endpoint.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_listen: empty endpoint or endpoint with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let h = c_dial_local_listen(endpoint.as_cstr(), endpoint.length(), rec, ioerr::RECORD_CAP)
+  if h != -1L {
+    ioerr::record_free(rec)
+    return Ok(LocalListener::{ handle: h, closed: false })
+  }
+  Err(ioerr::record_take(rec))
+}
+
+/// Accepts one client connection on `listener`.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds and returns
+/// `TimedOut` on expiry; `timeout_ms <= 0` blocks until a client connects.
+/// A closed `listener` returns `InvalidInput`.
+pub fn local_accept(w : World, listener : LocalListener, timeout_ms : Int) -> Result[LocalConn, ioerr::IoError] {
+  let _ = w
+  if listener.closed || listener.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_accept: listener is closed"))
+  }
+  let rec = ioerr::record_new()
+  let h = c_dial_local_accept(listener.handle, timeout_ms, rec, ioerr::RECORD_CAP)
+  if h != -1L {
+    ioerr::record_free(rec)
+    return Ok(LocalConn::{ handle: h, closed: false })
+  }
+  Err(ioerr::record_take(rec))
+}
+
+/// Connects to a cross-platform local stream IPC endpoint within `timeout_ms`
+/// milliseconds (`<= 0`: no deadline beyond the OS's own).
+/// On POSIX, `endpoint` is a filesystem `AF_UNIX` path; on Windows,
+/// `\\.\pipe\<name>` or `<name>` (retrying `ERROR_PIPE_BUSY` via
+/// `WaitNamedPipeW` under the shared deadline, with `SECURITY_IDENTIFICATION`).
+pub fn local_connect_timeout(w : World, endpoint : String, timeout_ms : Int) -> Result[LocalConn, ioerr::IoError] {
+  let _ = w
+  if endpoint.length() == 0 || endpoint.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_connect: empty endpoint or endpoint with NUL"))
+  }
+  let rec = ioerr::record_new()
+  let h = c_dial_local_connect(endpoint.as_cstr(), endpoint.length(), timeout_ms, rec, ioerr::RECORD_CAP)
+  if h != -1L {
+    ioerr::record_free(rec)
+    return Ok(LocalConn::{ handle: h, closed: false })
+  }
+  Err(ioerr::record_take(rec))
+}
+
+/// Reads up to `max_bytes` bytes from `conn`.
+/// Returns an empty `Bytes` (`length() == 0`) on clean EOF.
+/// `timeout_ms > 0` waits up to `timeout_ms` milliseconds (`TimedOut` on
+/// expiry); `timeout_ms <= 0` blocks. `max_bytes <= 0` or a closed `conn`
+/// returns `InvalidInput`.
+pub fn local_read(w : World, conn : LocalConn, max_bytes : Int, timeout_ms : Int) -> Result[Bytes, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_read: connection is closed"))
+  }
+  if max_bytes <= 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_read: max_bytes must be > 0"))
+  }
+  let buf = ptr_alloc(max_bytes.to_int64())
+  let rec = ioerr::record_new()
+  let n = c_dial_local_read(conn.handle, buf, max_bytes, timeout_ms, rec, ioerr::RECORD_CAP)
+  if n > 0 {
+    let out = bytes_from_ptr(buf, n)
+    ptr_free(buf)
+    ioerr::record_free(rec)
+    return Ok(out)
+  }
+  if n == 0 {
+    ptr_free(buf)
+    ioerr::record_free(rec)
+    return Ok(Bytes::new(0))
+  }
+  ptr_free(buf)
+  Err(ioerr::record_take(rec))
+}
+
+/// Writes up to `data.length()` bytes to `conn`, returning the number of bytes
+/// written (POSIX uses `MSG_NOSIGNAL`/`SO_NOSIGPIPE` to suppress `SIGPIPE`).
+/// A closed `conn` returns `InvalidInput`.
+pub fn local_write(w : World, conn : LocalConn, data : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_write: connection is closed"))
+  }
+  let len = data.length()
+  if len == 0 {
+    return Ok(0)
+  }
+  let buf = ptr_alloc(len.to_int64())
+  bytes_copy_to_ptr(data, 0, buf, len)
+  let rec = ioerr::record_new()
+  let n = c_dial_local_write(conn.handle, buf, len, rec, ioerr::RECORD_CAP)
+  ptr_free(buf)
+  if n >= 0 {
+    ioerr::record_free(rec)
+    return Ok(n)
+  }
+  Err(ioerr::record_take(rec))
+}
+
+/// Writes all bytes of `data` to `conn`, looping on partial writes until the
+/// whole buffer is sent or an error occurs.
+/// A closed `conn` returns `InvalidInput`.
+pub fn local_write_all(w : World, conn : LocalConn, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "local_write_all: connection is closed"))
+  }
+  let len = data.length()
+  if len == 0 {
+    return Ok(())
+  }
+  let buf = ptr_alloc(len.to_int64())
+  bytes_copy_to_ptr(data, 0, buf, len)
+  let rec = ioerr::record_new()
+  let rc = c_dial_local_write_all(conn.handle, buf, len, rec, ioerr::RECORD_CAP)
+  ptr_free(buf)
+  if rc == 0 {
+    ioerr::record_free(rec)
+    return Ok(())
+  }
+  Err(ioerr::record_take(rec))
+}
+
+/// Closes `conn`. Idempotent: calling `local_close` more than once is a no-op.
+pub fn local_close(w : World, conn : LocalConn) -> Unit {
+  let _ = w
+  if conn.closed || conn.handle == -1L {
+    return
+  }
+  let h = conn.handle
+  conn.closed = true
+  conn.handle = -1L
+  c_dial_local_close(h)
+}
+
+/// Returns `true` if `conn` has been closed.
+pub fn local_is_closed(conn : LocalConn) -> Bool {
+  conn.closed || conn.handle == -1L
+}
+
+/// Closes `listener`. Idempotent: calling `local_listener_close` more than
+/// once is a no-op.
+pub fn local_listener_close(w : World, listener : LocalListener) -> Unit {
+  let _ = w
+  if listener.closed || listener.handle == -1L {
+    return
+  }
+  let h = listener.handle
+  listener.closed = true
+  listener.handle = -1L
+  c_dial_local_listener_close(h)
+}
+
+/// Returns `true` if `listener` has been closed.
+pub fn local_listener_is_closed(listener : LocalListener) -> Bool {
+  listener.closed || listener.handle == -1L
+}
 
 /// Connects to a POSIX Unix-domain stream socket at a filesystem path.
 /// A nonpositive timeout leaves the wait to the OS. The blocking socket

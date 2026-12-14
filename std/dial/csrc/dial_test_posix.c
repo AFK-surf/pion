@@ -72,6 +72,21 @@ int32_t pion_dial_test_unix_mkpath(char *path, int32_t cap) {
     return (int32_t)(need - 1);
 }
 
+int32_t pion_dial_test_local_mkendpoint(char *buf, int32_t cap) {
+    return pion_dial_test_unix_mkpath(buf, cap);
+}
+
+int32_t pion_dial_test_local_cleanup(char *buf) {
+    if (!buf || !buf[0]) return -1;
+    char *slash = strrchr(buf, '/');
+    if (!slash) return -1;
+    int rc = unlink(buf);
+    if (rc != 0 && errno != ENOENT) return -1;
+    *slash = '\0';
+    int dr = rmdir(buf);
+    return (dr == 0 || errno == ENOENT) ? 0 : -1;
+}
+
 /* A listening socket on the loopback address of `v6` (::1) or 127.0.0.1,
  * port chosen by the OS into *port; -1 when that family is unavailable. */
 int32_t pion_dial_test_listen(int32_t v6, int32_t *port) {
