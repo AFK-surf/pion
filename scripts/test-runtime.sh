@@ -96,6 +96,7 @@ fi
 "$OUT_DIR/test_rt_o2" --tl-mt-first-exit
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
 "$OUT_DIR/test_rt_o2" --tp-cache
+"$OUT_DIR/test_rt_o2" --slab-subpage
 if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
@@ -125,6 +126,7 @@ done
 "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
 "$OUT_DIR/test_rt_reap" --scope-reap
+"$OUT_DIR/test_rt_reap" --slab-subpage
 "$OUT_DIR/test_rt_reap" --slab-short-lived
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -220,6 +222,7 @@ echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
 "$OUT_DIR/test_rt_tsan" --tl-seq-handoff
 "$OUT_DIR/test_rt_tsan" --tp-cache
 "$OUT_DIR/test_rt_tsan" --scope-reap
+"$OUT_DIR/test_rt_tsan" --slab-subpage
 if [ "$(uname -s)" = "Linux" ]; then
     case "$(uname -m)" in
         x86_64|aarch64|arm64)
