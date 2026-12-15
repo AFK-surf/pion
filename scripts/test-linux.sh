@@ -252,6 +252,7 @@ FP_ASM_PID=""
 K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
+QBE_PID=""
 RT_PROF_PID=""
 PROF_OBJ_PID=""
 MATH_PROF_PID=""
@@ -264,7 +265,7 @@ CC_HOOKS_AR_PID=""
 CC_SIMD_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
-    "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
+    "$QBE_PID" "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
     "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
 }
@@ -300,7 +301,8 @@ MULTIARCH_LIB_DIR="/usr/lib/${UNAME_M}-linux-gnu"
 if [ "$MODE" != "e2e" ]; then
 echo "=== [1/6] Linux ${LINUX_ARCH_LABEL} Environment & QBE (${LINUX_TARGET}) Build ==="
 uname -a
-CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
+bg_start "$TMP_DIR/qbe.log" env CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
+QBE_PID="$BG_PID"
 
 echo "=== [2/6] Build libpionrt.a / libpionrt_cli.a ==="
 # Join one build and clear its PID before cleanup can stop the rest.
@@ -337,6 +339,8 @@ ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_pro
 ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
 export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
 export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
+
+build_join "$QBE_PID" "$TMP_DIR/qbe.log" QBE_PID
 
 echo "=== [3/6] Runtime Unit + MT + 4-Core Speedup + P6-A Stdlib (test_rt.c + test_prof.c) ==="
 # The seven test binaries are independent: build them all at once (bounded: 7

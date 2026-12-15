@@ -232,23 +232,79 @@ seg_mark "bg-lib Job Object probes"
 echo "=== [1/5] Windows ${WIN_ARCH} Environment & QBE (T_${WIN_QBE_T}) Build ==="
 uname -a
 "$CC" --version | head -n 1
-CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
-[ -s "$OUT_DIR/qbe.exe" ] || { echo "FAIL: [1/5] build-qbe.sh exited 0 without producing $OUT_DIR/qbe.exe" >&2; exit 1; }
+bg_task qbe_build "QBE build" env CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
+SEED_SSA="$TMP_DIR/pionc-seed.ssa"
+bg_task seed "unpack seed" sh -euc 'gzip -dc "$1" > "$2"' seed "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" "$SEED_SSA"
 
-seg_mark "[1/5] QBE build"
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 
 seg_mark "[2/5] runtime build"
-# test_rt only depends on libpionrt.a: overlap it with the Stage 0 bootstrap below.
+bg_task_join qbe_build
+[ -s "$OUT_DIR/qbe.exe" ] || { echo "FAIL: [1/5] build-qbe.sh exited 0 without producing $OUT_DIR/qbe.exe" >&2; exit 1; }
+
+seg_mark "[1/5] QBE build"
+bg_task_join seed
+
+# Overlap the runtime tests with the seed bootstrap.
 bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   CC="$1"
   RT_DIR="$2"
   OUT_DIR="$3"
-  TMP_DIR="$4"
+  TMP_DIR="$4/test_rt"
+  mkdir -p "$TMP_DIR"
+  # All children belong to the test_rt Job Object. On a failed wait the
+  # wrapper tears down any outstanding builds before reporting the failure.
+  join_build() {
+    rc=0
+    wait "$1" || rc=$?
+    cat "$TMP_DIR/$2.log"
+    if [ "$rc" -ne 0 ]; then
+      echo "FAIL: compiling $2 (exit $rc)" >&2
+      exit "$rc"
+    fi
+  }
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lws2_32 -o "$OUT_DIR/test_rt_win.exe"
-  if ! "$OUT_DIR/test_rt_win.exe" > "$TMP_DIR/test_rt.out" 2>&1; then
+    "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lws2_32 -o "$TMP_DIR/test_rt_win.exe" > "$TMP_DIR/rt.log" 2>&1 &
+  rt_pid=$!
+  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lws2_32 -o "$TMP_DIR/test_rt_reap_win.exe" > "$TMP_DIR/reap.log" 2>&1 &
+  reap_pid=$!
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+    '\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"'\'' \
+    -DPION_RT_MALLOC=pion_test_hook_malloc \
+    -DPION_RT_CALLOC=pion_test_hook_calloc \
+    -DPION_RT_REALLOC=pion_test_hook_realloc \
+    -DPION_RT_FREE=pion_test_hook_free \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lws2_32 -o "$TMP_DIR/test_alloc_hooks_win.exe" > "$TMP_DIR/hooks.log" 2>&1 &
+  hooks_pid=$!
+  (
+    _EXTRA_HOOK_FLAGS='\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'\''
+    CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
+      sh "$RT_DIR/../scripts/build-runtime.sh" --rt-lib "$TMP_DIR/libpionrt_hooks_win.a" --no-size-gate
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+      "$RT_DIR/test_alloc_hooks.c" "$TMP_DIR/libpionrt_hooks_win.a" -lm -lws2_32 -o "$TMP_DIR/test_alloc_hooks_archive_win.exe"
+  ) > "$TMP_DIR/archive.log" 2>&1 &
+  archive_pid=$!
+  "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$TMP_DIR/test_simd_win.exe" > "$TMP_DIR/simd.log" 2>&1 &
+  simd_pid=$!
+  (
+    if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
+      echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
+      exit 1
+    fi
+  ) > "$TMP_DIR/negative.log" 2>&1 &
+  negative_pid=$!
+
+  join_build "$rt_pid" rt
+  join_build "$reap_pid" reap
+  join_build "$hooks_pid" hooks
+  join_build "$archive_pid" archive
+  join_build "$simd_pid" simd
+  join_build "$negative_pid" negative
+
+  if ! "$TMP_DIR/test_rt_win.exe" > "$TMP_DIR/test_rt.out" 2>&1; then
     cat "$TMP_DIR/test_rt.out"
     exit 1
   fi
@@ -257,38 +313,15 @@ bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
     echo "FAIL: tcp_loopback_mt did not run the real 127.0.0.1 TCP loopback on Windows" >&2
     exit 1
   }
-  "$OUT_DIR/test_rt_win.exe" --slab-subpage
-  "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lws2_32 -o "$OUT_DIR/test_rt_reap_win.exe"
-  "$OUT_DIR/test_rt_reap_win.exe" --scope-reap
-  "$OUT_DIR/test_rt_reap_win.exe" --slab-subpage
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-    '\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"'\'' \
-    -DPION_RT_MALLOC=pion_test_hook_malloc \
-    -DPION_RT_CALLOC=pion_test_hook_calloc \
-    -DPION_RT_REALLOC=pion_test_hook_realloc \
-    -DPION_RT_FREE=pion_test_hook_free \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lws2_32 -o "$OUT_DIR/test_alloc_hooks_win.exe"
-  "$OUT_DIR/test_alloc_hooks_win.exe"
-  _EXTRA_HOOK_FLAGS='\''-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'\''
-  CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
-    sh "$RT_DIR/../scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks_win.a" --no-size-gate
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_win.a" -lm -lws2_32 -o "$OUT_DIR/test_alloc_hooks_archive_win.exe"
-  "$OUT_DIR/test_alloc_hooks_archive_win.exe"
-  "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_win.exe"
-  "$OUT_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
-  if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
-    echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
-    exit 1
-  fi
+  "$TMP_DIR/test_rt_win.exe" --slab-subpage
+  "$TMP_DIR/test_rt_reap_win.exe" --scope-reap
+  "$TMP_DIR/test_rt_reap_win.exe" --slab-subpage
+  "$TMP_DIR/test_alloc_hooks_win.exe"
+  "$TMP_DIR/test_alloc_hooks_archive_win.exe"
+  "$TMP_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
 
 echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
-SEED_SSA="$TMP_DIR/pionc-seed.ssa"
-gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$SEED_SSA"
-
 T_B0="$(now_ms)"
 # Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
 "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
@@ -299,9 +332,6 @@ PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
 "$OUT_DIR/pionc_win.exe" --version
 seg_mark "[3/5] Stage 0 from the seed"
-# test_rt (about 12-17 s, mostly one core) keeps running through Stage 3/4 and
-# is joined after the fixed-point check below.
-
 export PION_QBE="$OUT_DIR/qbe.exe"
 export PION_RT_LIB="$OUT_DIR/libpionrt.a"
 export PION_CACHE_DIR="$TMP_DIR/cas_win"
@@ -332,22 +362,27 @@ S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
 seg_mark "[4/5] Stage 3"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 
-# This tree's driver links Windows with `-lws2_32 -Wl,--stack,16777216`: prove `run` end to end.
-HELLO_OUT="$("$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/hello.pion" | tr -d '\r')"
-echo "pionc_win_s3 run hello -> $HELLO_OUT"
-case "$HELLO_OUT" in
-  *hello*) ;;
-  *) echo "FAIL: pionc_win_s3 run hello.pion output mismatch: '$HELLO_OUT'" >&2; exit 1 ;;
-esac
-# Size ratchet (benchmarks/example-size.tsv): the floor every program pays here.
-"$TMP_DIR/pionc_win_s3.exe" build --release -o "$TMP_DIR/hello_size.exe" "$ROOT_DIR/benchmarks/pion/hello.pion"
-CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$TMP_DIR/hello_size.exe"
-FSTRI_OUT="$(PION_FS_TRISTATE_DIR="$TMP_DIR" "$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion" | tr -d '\r')"
-[ "$FSTRI_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io Windows native mismatch: '$FSTRI_OUT'" >&2; exit 1; }
-if command -v node >/dev/null 2>&1; then
-  FSTRI_W_OUT="$(PION_FS_TRISTATE_DIR="$TMP_DIR" "$TMP_DIR/pionc_win_s3.exe" run --target wasm32 "$ROOT_DIR/tests/e2e/fs_tristate_io.pion" | tr -d '\r')"
-  [ "$FSTRI_W_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io Windows wasm32 mismatch: '$FSTRI_W_OUT'" >&2; exit 1; }
-fi
+bg_task s3_smoke "Stage 3 smoke" env PION_CACHE_DIR="$TMP_DIR/cas_s3_smoke" PION_FS_TRISTATE_DIR="$TMP_DIR/s3_smoke_fs" sh -euc '
+  ROOT_DIR="$1"
+  TMP_DIR="$2"
+  CC="$3"
+  mkdir -p "$PION_CACHE_DIR" "$PION_FS_TRISTATE_DIR"
+  HELLO_OUT="$("$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/hello.pion" | tr -d '\''\r'\'')"
+  echo "pionc_win_s3 run hello -> $HELLO_OUT"
+  case "$HELLO_OUT" in
+    *hello*) ;;
+    *) echo "FAIL: pionc_win_s3 run hello.pion output mismatch: '\''$HELLO_OUT'\''" >&2; exit 1 ;;
+  esac
+  # Size ratchet (benchmarks/example-size.tsv): the floor every program pays here.
+  "$TMP_DIR/pionc_win_s3.exe" build --release -o "$TMP_DIR/hello_size.exe" "$ROOT_DIR/benchmarks/pion/hello.pion"
+  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$TMP_DIR/hello_size.exe"
+  FSTRI_OUT="$("$TMP_DIR/pionc_win_s3.exe" run "$ROOT_DIR/tests/e2e/fs_tristate_io.pion" | tr -d '\''\r'\'')"
+  [ "$FSTRI_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io Windows native mismatch: '\''$FSTRI_OUT'\''" >&2; exit 1; }
+  if command -v node >/dev/null 2>&1; then
+    FSTRI_W_OUT="$("$TMP_DIR/pionc_win_s3.exe" run --target wasm32 "$ROOT_DIR/tests/e2e/fs_tristate_io.pion" | tr -d '\''\r'\'')"
+    [ "$FSTRI_W_OUT" = "fs_tristate_io ok" ] || { echo "FAIL: fs_tristate_io Windows wasm32 mismatch: '\''$FSTRI_W_OUT'\''" >&2; exit 1; }
+  fi
+' s3_smoke "$ROOT_DIR" "$TMP_DIR" "$CC"
 
 if [ "$WIN_QBE_T" = arm64_win ]; then
   # p124 (arm64_win PE/COFF, unwind and native execution, incl. C++
@@ -392,10 +427,6 @@ if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   FP_B=5
 fi
 cmp "$TMP_DIR/win_stage${FP_A}.ssa" "$TMP_DIR/win_stage${FP_B}.ssa"
-seg_mark "[4/5] Stage 4 (+ Stage 5 when the seed is stale)"
-echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
-bg_task_join test_rt
-seg_mark "test_rt join"
 # The text assembly of both stages must be identical too: two more QBE runs over
 # the whole compiler, overlapped with [5/5] and joined at its end.
 bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
@@ -408,6 +439,12 @@ bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
   test -s "$2.s"
   cmp "$2.s" "$3.s"
 ' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
+
+seg_mark "[4/5] Stage 4 (+ Stage 5 when the seed is stale)"
+echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
+bg_task_join test_rt
+seg_mark "test_rt join"
+bg_task_join s3_smoke
 
 # p124 (arm64_win) joins here on both the --bootstrap-only and the full path
 bg_task_join p124
