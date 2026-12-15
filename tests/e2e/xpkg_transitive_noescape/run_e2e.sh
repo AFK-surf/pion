@@ -4,9 +4,14 @@
 #    callee that hands them two calls down to private readers: the app SSA keeps them on the
 #    stack, and `--profile=alloc` counts no `alloc:val_struct` for the 1,000-call loop or for
 #    `set_insert(out, Key::{ .. })` (flat `Array.insert` copies the slots).
-# 2. Negatives (escape into a heap struct, a returned closure, a non-flat array element, a
+# 2. `Router::receive`, a cross-package method over 16 statements, hands its key to a long
+#    private method that builds an inline enum payload (`Action::Send`) and a flat array
+#    literal: the typed PIR mask of the `.pionstub` keeps all 1,000 keys on the stack.
+# 3. Negatives (escape into a heap struct, a returned closure, a non-flat array element, a
 #    local closure shadowing the private reader, a function-typed package constant named
-#    like a package reader, `Some(..)` / `Ok(..)` next to a package `fn Some` / `fn Ok`)
+#    like a package reader, `Some(..)` / `Ok(..)` next to a package `fn Some` / `fn Ok`,
+#    long methods storing the key in a heap struct, a kept closure, through mutual
+#    recursion, or returning it in `Some`)
 #    stay heap values and are read after the calls return: same output in dev, --release,
 #    ASan+LSan and Wasm32 dev / --release.
 set -eu
@@ -20,7 +25,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 CAS_DIR="$TMP_DIR/cas"
 APP="$DIR/ws/app"
-EXPECT="xtn h=735376 n=200 ks=71420 neg=2170205185142300248"
+EXPECT="xtn h=735376 n=200 ks=71420 r=5969 neg=2748926567846914797"
 
 check() {
   if [ "$2" != "$EXPECT" ]; then
@@ -42,8 +47,9 @@ assert m, "main not found"
 body = m.group(1)
 fills = re.findall(r"call \$\S*Key__fill\((l [^,]+),", body)
 heap = [a for a in fills if a == "l 0"]
-# An sret `l 0` makes `Key::fill` heap-box its result: only the seven negatives may do that.
-assert len(fills) >= 8 and len(heap) == 7, "Key::fill sret args %s:\n%s" % (fills, body)
+# An sret `l 0` makes `Key::fill` heap-box its result: only the eleven negatives and the
+# key `Router::new` keeps may do that (not the one `Router::receive` gets).
+assert len(fills) >= 13 and len(heap) == 12, "Key::fill sret args %s:\n%s" % (fills, body)
 assert "_fn_address(" in body, "address call not found:\n" + body
 print("xpkg_transitive_noescape SSA: %d Key::fill calls, %d heap sret (negatives only)" % (len(fills), len(heap)))
 PY
@@ -61,10 +67,11 @@ d = json.load(open(sys.argv[1]))
 m = d["managed"]
 reasons = {r["reason"]: r["count"] for r in d.get("alloc_reasons", [])}
 vs = reasons.get("alloc:val_struct", 0)
-# 8 rounds x (wrap + later + stash + shadowed + poison + trap_some + trap_ok) escaping keys
-# + 8 non-flat `Wide` elements; the 3,000 `address` keys and the 200 `sorted_keys`
+# 8 rounds x (wrap + later + stash + shadowed + poison + trap_some + trap_ok + keep +
+# Router::later + ping + maybe) escaping keys + 8 non-flat `Wide` elements + the router's
+# own key; the 3,000 `address` keys, the 1,000 `receive` keys and the 200 `sorted_keys`
 # literals box nothing.
-assert vs == 64, "expected exactly 64 alloc:val_struct (the escaping negatives), got %d: %s" % (vs, reasons)
+assert vs == 97, "expected exactly 97 alloc:val_struct (the escaping negatives), got %d: %s" % (vs, reasons)
 assert m["inuse_count"] == 0 and m["alloc_count"] == m["free_count"], "leak: %s" % m
 print("xpkg_transitive_noescape profile: alloc:val_struct=%d (negatives only), %d allocs, inuse=0 ok" % (vs, m["alloc_count"]))
 PY
