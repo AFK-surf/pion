@@ -3948,7 +3948,7 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
     tail: None,
   }
   let disq : Map[String, Bool] = Map([])
-  pir_loop_scan_block(pe, loop_blk, [], Map([]), Map([]), disq, Map([]), Map([]), [false], 16)
+  pir_loop_scan_block(pe, loop_blk, [], Map([]), Map([]), disq, Map([]), Map([]), [false], 16, true)
   assert_true(disq.contains("outer_arr"), "shadowed outer ssa_vals array must be disqualified")
   assert_true(!disq.contains("__t_local"), "loop-local temp absent from ssa_vals skipped")
 }
@@ -6283,4 +6283,89 @@ test "pir bce non-static call guard avoids dual-version bloat" {
   assert_true(fi >= 0 && si > fi, "expected @wh_fast_ before @wh_slow_")
   let fast_wr = f_ns_wr.slice(fi, si)
   assert_true(!fast_wr.contains("pion_panic_oob"), "fast write loop must have 0 OOB checks:\n" + fast_wr)
+}
+
+///|
+test "pir counted loop terminal calls and header lifetime" {
+  let src =
+    #|let dgram_size : Int = 1000
+    #|pub fn fail_cb(s : Bytes, i : Int) -> Int {
+    #|  if s.length() > 0 {
+    #|    for j in 0..<s.length() { s[j] = i.to_byte() }
+    #|    let _ = s.take_imm()
+    #|    return i
+    #|  }
+    #|  -2
+    #|}
+    #|pub fn on_datagram(d : Bytes, want : Bytes, s : Bytes) -> Int {
+    #|  for i in 0..<dgram_size {
+    #|    if d[i] != want[i] { return fail_cb(s, i) }
+    #|  }
+    #|  1
+    #|}
+    #|pub fn stop_at(a : Array[Int], s : Bytes) -> Int {
+    #|  for i in 0..<1000 {
+    #|    if a[i] < 0 { let _ = fail_cb(s, i); break }
+    #|  }
+    #|  1
+    #|}
+    #|pub fn stop_match(d : Bytes, s : Bytes) -> Int {
+    #|  for i in 0..<1000 {
+    #|    match d[i].to_int() {
+    #|      42 => return fail_cb(s, i)
+    #|      _ => ()
+    #|    }
+    #|  }
+    #|  1
+    #|}
+    #|pub fn reset_read(d : Bytes) -> Int {
+    #|  for i in 0..<1000 {
+    #|    if d[i].to_int() == 42 {
+    #|      let _ = d.take_imm()
+    #|      return d[i].to_int()
+    #|    }
+    #|  }
+    #|  1
+    #|}
+    #|pub fn fallthrough(d : Bytes) -> Int {
+    #|  for i in 0..<1000 {
+    #|    if d[i].to_int() == 42 { let _ = fail_cb(d, i) }
+    #|  }
+    #|  1
+    #|}
+    #|pub fn inner_break(d : Bytes) -> Int {
+    #|  for i in 0..<1000 {
+    #|    if d[i].to_int() == 42 {
+    #|      for j in 0..<4 {
+    #|        if j == i { let _ = fail_cb(d, j); break }
+    #|      }
+    #|    }
+    #|  }
+    #|  1
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("terminal", ["terminal.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let native = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  for name in ["on_datagram", "stop_at", "stop_match"] {
+    let hdr = "fn_" + name + "("
+    let f = pir_test_extract_fn_ssa(native.ssa, hdr)
+    let fi = f.index_of("\n@wh_fast_")
+    let si = f.index_of("\n@wh_slow_")
+    assert_true(fi >= 0 && si > fi, "expected fast and slow loops:\n" + f)
+    let fast = f.slice(fi, si)
+    assert_true(fast.contains("fn_fail_cb(") && !fast.contains("_oob") && !fast.contains(" =l loadl "), "unchecked fast loop:\n" + fast)
+    assert_true(f.slice(si, f.length()).contains("pion_panic_oob"), "expected checked slow loop:\n" + f)
+    let w = pir_test_extract_fn_ssa(wasm.ssa, hdr)
+    let checked = if name == "stop_at" { "__pion_w_arr_get4" } else { "pion_panic_oob" }
+    assert_true(!w.contains("@wh_fast_") && w.contains(checked), "wasm keeps bounds checks:\n" + w)
+  }
+  for name in ["reset_read", "fallthrough", "inner_break"] {
+    let f = pir_test_extract_fn_ssa(native.ssa, "fn_" + name + "(")
+    let body = f.index_of("\n@wh_b_")
+    assert_true(body >= 0 && !f.contains("@wh_fast_") && f.slice(body, f.length()).contains(" =l loadl %p0") && f.contains("pion_panic_oob"), "must reload header and check bounds:\n" + f)
+  }
 }
