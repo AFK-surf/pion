@@ -1191,6 +1191,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_param_forward/run_e2e.sh" "$PIO
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_borrow_elision/run_e2e.sh" "$PIONC"  # shard 1
 # `match obj.mut_field` anchored at an immutable root and `mut`-field arguments beside plain `mut` locals (SSA, --profile=rc, ASan/LSan, Wasm32, cross-package).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_match_mut_field/run_e2e.sh" "$PIONC"  # shard 1
+# Builtin calls reading `mut` RC fields keep a pin only when the builtin or a later argument may release it (SSA, --profile=rc, ASan/LSan, Wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_builtin_pin_eff/run_e2e.sh" "$PIONC"  # shard 0
 # Last-use moves of dead same-scope RC locals into `let` aggregates and array literals (--profile=rc, ASan/LSan, Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_last_use_move/run_e2e.sh" "$PIONC"  # shard 1
 # P32-C: amd64_sysv direct ELF64 XMM stack-arg encoding (>8 Double/Float + mixed GPR/XMM).

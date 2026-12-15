@@ -1829,6 +1829,61 @@ fn bo_direct_call_eff(pe : PirEmit, key : String, args : Array[LArg], i : Int) -
 }
 
 ///|
+/// Release effects of builtin `bname` plus those of evaluating `args[i..]`
+/// (argument `i` and every later one runs while the read of argument `i` is
+/// live), or `None` when any is unknown (`!T`) or any argument is `mut`
+/// (a builtin `mut` slot may rebind the place it names). The builtin's own
+/// effects come from `borrow_oi_builtin_eff` with no fresh-array facts, so
+/// callbacks, custom `Eq`, `take*`, sync/concurrency and every builtin it does
+/// not whitelist stay `!T`.
+fn bo_builtin_call_eff(pe : PirEmit, bname : String, args : Array[LArg], i : Int) -> Option[Array[String]] {
+  let g = pe.g
+  let arg_exprs : Array[LExpr] = []
+  for a in args {
+    match a {
+      AVal(x) => arg_exprs.push(x)
+      AMut(_) => return None
+    }
+  }
+  let out : Array[String] = []
+  borrow_oi_builtin_eff(g, bname, arg_exprs, out, None)
+  let mut j = i
+  while j < arg_exprs.length() {
+    borrow_oi_expr_eff(g, arg_exprs[j], out)
+    j = j + 1
+  }
+  if borrow_oi_is_top(out) { None } else { Some(out) }
+}
+
+///|
+/// `pir_emit_pinned_args` for a builtin call: each argument that reads a `mut`
+/// RC field is emitted under the builtin's release effects
+/// (`bo_builtin_call_eff`), so the field is retained only when the builtin or a
+/// later argument may release it (`bo_pin_field_hit`); unknown effects keep
+/// every pin.
+fn bo_emit_builtin_pinned_args(
+  pe : PirEmit,
+  bname : String,
+  args : Array[LArg],
+) -> (Array[(String, Ty)], Array[String], Array[Ty]) {
+  let call_temps : Array[(String, Ty)] = []
+  let arg_vals : Array[String] = []
+  let arg_tys : Array[Ty] = []
+  let mut i = 0
+  while i < args.length() {
+    let ae = pir_arg_expr(args[i])
+    if borrow_oi_enabled() && bo_reads_mut_rc_field(pe.g, ae) {
+      pe.g.pin_call_eff = bo_builtin_call_eff(pe, bname, args, i)
+    }
+    let av = pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
+    arg_vals.push(av.reg)
+    arg_tys.push(av.ty)
+    i = i + 1
+  }
+  (call_temps, arg_vals, arg_tys)
+}
+
+///|
 /// Whether `e` reads a `mut` RC struct field (the only reads a call pins).
 fn bo_reads_mut_rc_field(g : QbeGen, e : LExpr) -> Bool {
   match e {
