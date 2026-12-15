@@ -1,0 +1,202 @@
+#!/bin/sh
+# Run both MinGW cstub suites in one Wave 2 worker, with separate cold caches.
+set -eu
+PIONC=$1
+TMP_DIR=$2
+# Count without spawning find, wc and tr on each cold/warm assertion.
+count_cstub_objects() {
+  set -- "$1"/obj/cstub_*.o
+  if [ -f "$1" ]; then echo "$#"; else echo 0; fi
+}
+
+# Lightweight Windows cstub CAS (cold -> warm HIT with 0 obj/ bloat -> header edit MISS) + extern "C" fn value smoke
+WIN_CSTUB_WS="$TMP_DIR/win_cstub_ws"
+WIN_CSTUB_CAS="$TMP_DIR/cas_win_cstub"
+mkdir -p "$WIN_CSTUB_WS/pkg/src" "$WIN_CSTUB_WS/pkg/csrc" "$WIN_CSTUB_CAS"
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/csrc/win_hdr.h"
+#define WIN_CSTUB_BASE 100
+EOF
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/csrc/win_stub.c"
+#include <stdint.h>
+#include "win_hdr.h"
+static int32_t g_win_acc = 0;
+int32_t win_cstub_base(void) { return WIN_CSTUB_BASE; }
+int32_t win_add_i32(int32_t a, int32_t b) { return a + b; }
+void win_bump_void(int32_t d) { g_win_acc += d; }
+int32_t win_get_acc(void) { return g_win_acc; }
+double win_half_f64(double x) { return x * 0.5; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/pion.toml"
+[package]
+name = "win_cstub_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/win_stub.c"]
+EOF
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/src/main.pion"
+extern "C" fn win_cstub_base() -> Int = "win_cstub_base"
+extern "C" fn win_add_i32(a : Int, b : Int) -> Int = "win_add_i32"
+extern "C" fn win_bump_void(d : Int) -> Unit = "win_bump_void"
+extern "C" fn win_get_acc() -> Int = "win_get_acc"
+extern "C" fn win_half_f64(x : Double) -> Double = "win_half_f64"
+
+fn apply2(f : (Int, Int) -> Int, a : Int, b : Int) -> Int { f(a, b) }
+fn apply_v(f : (Int) -> Unit, d : Int) -> Unit { f(d) }
+
+pub fn main(w : World) -> Int {
+  let f_add : (Int, Int) -> Int = win_add_i32
+  let f_half : (Double) -> Double = win_half_f64
+  apply_v(win_bump_void, 7)
+  let sum = apply2(f_add, win_cstub_base(), win_get_acc())
+  let h = f_half(10.0)
+  io_println(w, "win_cstub=" + sum.to_string() + ",half=" + h.to_int().to_string())
+  0
+}
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" build -o "$TMP_DIR/win_cstub_1.exe" "$WIN_CSTUB_WS/pkg" 2>"$TMP_DIR/win_cstub_1.trace"
+WIN_CSTUB_OUT1="$("$TMP_DIR/win_cstub_1.exe" | tr -d '\r')"
+[ "$WIN_CSTUB_OUT1" = "win_cstub=107,half=5" ] || { echo "FAIL: Windows cstub cold output mismatch: '$WIN_CSTUB_OUT1'" >&2; exit 1; }
+if grep -q "(local:" "$TMP_DIR/win_cstub_1.trace"; then
+  echo "FAIL: Windows cstub cold build fell back to local:" >&2
+  cat "$TMP_DIR/win_cstub_1.trace" >&2
+  exit 1
+fi
+WIN_CSTUB_OBJS_1="$(count_cstub_objects "$WIN_CSTUB_CAS")"
+[ "$WIN_CSTUB_OBJS_1" = "1" ] || { echo "FAIL: Windows cstub cold expected 1 cstub_*.o, got $WIN_CSTUB_OBJS_1" >&2; exit 1; }
+
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" build -o "$TMP_DIR/win_cstub_2.exe" "$WIN_CSTUB_WS/pkg" 2>"$TMP_DIR/win_cstub_2.trace"
+grep -q "cstub=.*win_stub\.c HIT key=" "$TMP_DIR/win_cstub_2.trace" || { echo "FAIL: Windows cstub warm build did not HIT:" >&2; cat "$TMP_DIR/win_cstub_2.trace" >&2; exit 1; }
+WIN_CSTUB_OBJS_2="$(count_cstub_objects "$WIN_CSTUB_CAS")"
+[ "$WIN_CSTUB_OBJS_2" = "1" ] || { echo "FAIL: Windows cstub warm build bloated obj/ ($WIN_CSTUB_OBJS_1 -> $WIN_CSTUB_OBJS_2)" >&2; exit 1; }
+
+cat <<'EOF' > "$WIN_CSTUB_WS/pkg/csrc/win_hdr.h"
+#define WIN_CSTUB_BASE 200
+EOF
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_CAS" "$PIONC" build -o "$TMP_DIR/win_cstub_3.exe" "$WIN_CSTUB_WS/pkg" 2>"$TMP_DIR/win_cstub_3.trace"
+grep -q "cstub=.*win_stub\.c MISS key=" "$TMP_DIR/win_cstub_3.trace" || { echo "FAIL: Windows cstub header-edit build did not MISS:" >&2; cat "$TMP_DIR/win_cstub_3.trace" >&2; exit 1; }
+WIN_CSTUB_OUT3="$("$TMP_DIR/win_cstub_3.exe" | tr -d '\r')"
+[ "$WIN_CSTUB_OUT3" = "win_cstub=207,half=5" ] || { echo "FAIL: Windows cstub header-edit output mismatch: '$WIN_CSTUB_OUT3'" >&2; exit 1; }
+echo "[PASS] Windows cstub CAS (cold -> warm HIT -> header edit MISS) + extern \"C\" fn value smoke"
+
+# Multi-file parallel (--jobs 2) Windows cstub CAS E2E:
+#   MSYS2 gcc/g++: par_lib (2 .c + 2 .cpp + par_hdr.h) + par_app (1 .c + test)
+#   The MSVC variant runs separately in Wave 1.
+WIN_CSTUB_PAR_WS="$TMP_DIR/win_cstub_par_ws"
+WIN_CSTUB_PAR_CAS="$TMP_DIR/cas_win_cstub_par"
+mkdir -p "$WIN_CSTUB_PAR_WS/par_lib/src" "$WIN_CSTUB_PAR_WS/par_lib/csrc" \
+         "$WIN_CSTUB_PAR_WS/par_app/src" "$WIN_CSTUB_PAR_WS/par_app/csrc" \
+         "$WIN_CSTUB_PAR_CAS"
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/par_hdr.h"
+#define PAR_BASE 100
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/c1.c"
+#include <stdint.h>
+#include "par_hdr.h"
+int32_t par_c1(void) { return PAR_BASE + 1; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/c2.c"
+#include <stdint.h>
+#include "par_hdr.h"
+int32_t par_c2(void) { return PAR_BASE + 2; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/p1.cpp"
+#include <cstdint>
+#include "par_hdr.h"
+extern "C" int32_t par_p1(void) { return PAR_BASE + 3; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/csrc/p2.cpp"
+#include <cstdint>
+#include "par_hdr.h"
+extern "C" int32_t par_p2(void) { return PAR_BASE + 4; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/pion.toml"
+[package]
+name = "par_lib"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/c1.c", "csrc/c2.c", "csrc/p1.cpp", "csrc/p2.cpp"]
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_lib/src/lib.pion"
+extern "C" fn par_c1() -> Int = "par_c1"
+extern "C" fn par_c2() -> Int = "par_c2"
+extern "C" fn par_p1() -> Int = "par_p1"
+extern "C" fn par_p2() -> Int = "par_p2"
+
+pub fn lib_sum() -> Int {
+  par_c1() + par_c2() + par_p1() + par_p2()
+}
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_app/csrc/app_c.c"
+#include <stdint.h>
+int32_t par_app_c(void) { return 12; }
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_app/pion.toml"
+[package]
+name = "par_app"
+version = "0.1.0"
+
+[dependencies]
+par_lib = { path = "../par_lib" }
+
+[link]
+c_sources = ["csrc/app_c.c"]
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_app/src/main.pion"
+import "par_lib"
+
+extern "C" fn par_app_c() -> Int = "par_app_c"
+
+pub fn par_total() -> Int {
+  par_lib::lib_sum() + par_app_c()
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, "par_cstub=" + par_total().to_string())
+  0
+}
+EOF
+cat <<'EOF' > "$WIN_CSTUB_PAR_WS/par_app/src/app_test.pion"
+test "par_cstub_ok" {
+  debug_assert(par_total() == 422, "par_cstub_ok")
+}
+EOF
+
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_PAR_CAS" "$PIONC" build --jobs 2 -o "$TMP_DIR/win_cstub_par_1.exe" "$WIN_CSTUB_PAR_WS/par_app" 2>"$TMP_DIR/win_cstub_par_1.trace"
+WIN_PAR_CS_OUT1="$("$TMP_DIR/win_cstub_par_1.exe" | tr -d '\r')"
+[ "$WIN_PAR_CS_OUT1" = "par_cstub=422" ] || { echo "FAIL: WIN_CSTUB_PAR cold output mismatch: '$WIN_PAR_CS_OUT1'" >&2; cat "$TMP_DIR/win_cstub_par_1.trace" >&2; exit 1; }
+if grep -q "(local:" "$TMP_DIR/win_cstub_par_1.trace"; then
+  echo "FAIL: WIN_CSTUB_PAR cold build fell back to local:" >&2
+  cat "$TMP_DIR/win_cstub_par_1.trace" >&2
+  exit 1
+fi
+WIN_PAR_CS_OBJS_1="$(count_cstub_objects "$WIN_CSTUB_PAR_CAS")"
+if [ "$WIN_PAR_CS_OBJS_1" != "5" ]; then
+  echo "FAIL: WIN_CSTUB_PAR cold expected 5 cstub_*.o, got $WIN_PAR_CS_OBJS_1" >&2
+  cat "$TMP_DIR/win_cstub_par_1.trace" >&2
+  exit 1
+fi
+
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_PAR_CAS" "$PIONC" build --jobs 2 -o "$TMP_DIR/win_cstub_par_2.exe" "$WIN_CSTUB_PAR_WS/par_app" 2>"$TMP_DIR/win_cstub_par_2.trace"
+WIN_PAR_CS_HITS_2="$(grep -c '\[cas\] cstub=.* HIT ' "$TMP_DIR/win_cstub_par_2.trace" || true)"
+if [ "$WIN_PAR_CS_HITS_2" != "5" ] || grep -q '\[cas\] cstub=.* MISS ' "$TMP_DIR/win_cstub_par_2.trace" || grep -q "(local:" "$TMP_DIR/win_cstub_par_2.trace"; then
+  echo "FAIL: WIN_CSTUB_PAR warm build expected 5 HIT and 0 MISS/local (got hits=$WIN_PAR_CS_HITS_2):" >&2
+  cat "$TMP_DIR/win_cstub_par_2.trace" >&2
+  exit 1
+fi
+WIN_PAR_CS_OBJS_2="$(count_cstub_objects "$WIN_CSTUB_PAR_CAS")"
+if [ "$WIN_PAR_CS_OBJS_2" != "5" ]; then
+  echo "FAIL: WIN_CSTUB_PAR warm build bloated obj/ ($WIN_PAR_CS_OBJS_1 -> $WIN_PAR_CS_OBJS_2)" >&2
+  cat "$TMP_DIR/win_cstub_par_2.trace" >&2
+  exit 1
+fi
+
+PION_CAS_TRACE=1 PION_CACHE_DIR="$WIN_CSTUB_PAR_CAS" "$PIONC" test --jobs 2 "$WIN_CSTUB_PAR_WS/par_app" > "$TMP_DIR/win_cstub_par_test.out" 2>"$TMP_DIR/win_cstub_par_test.trace"
+WIN_PAR_CS_HITS_T="$(grep -c '\[cas\] cstub=.* HIT ' "$TMP_DIR/win_cstub_par_test.trace" || true)"
+if [ "$WIN_PAR_CS_HITS_T" != "5" ] || grep -q '\[cas\] cstub=.* MISS ' "$TMP_DIR/win_cstub_par_test.trace" || grep -q "(local:" "$TMP_DIR/win_cstub_par_test.trace"; then
+  echo "FAIL: WIN_CSTUB_PAR warm test expected 5 HIT and 0 MISS/local (got hits=$WIN_PAR_CS_HITS_T):" >&2
+  cat "$TMP_DIR/win_cstub_par_test.trace" >&2
+  exit 1
+fi
+echo "[PASS] Windows parallel cstub CAS (MSYS2 --jobs 2: 2 .c + 2 .cpp + app .c, cold -> warm build HIT -> warm test HIT)"
