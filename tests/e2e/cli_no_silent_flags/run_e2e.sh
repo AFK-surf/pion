@@ -89,4 +89,25 @@ case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
 refused "path does not exist: packages/hostapi" "$PIONC" test --only-pkg packages/hostapi
 case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
 
+# A package directory alongside a mistaken selector reaches the mixed-target error.
+mixed="cannot mix pion.toml package directories with bare .pion files"
+hint=" (hint: '--only-pkg' takes no value and disables testing dependencies; use '--package sync' / '-p sync' to select a workspace package)"
+refused "$mixed" "$PIONC" test --only-pkg sync .
+case "$out" in *"$hint") ;; *) fail "missing selector hint: $out" ;; esac
+message=${out#error: }
+refused "$mixed" "$PIONC" test --json --only-pkg sync .
+printf '%s' "$out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is False and d["error"] == sys.argv[1], d
+' "$message"
+refused "$hint" "$PIONC" test --only-pkg a.pion b.pion c.pion d.pion sync .
+refused "$mixed" "$PIONC" test --no-deps sync .
+case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
+touch existing existing.pion
+for path in packages/sync missing.pion existing.pion existing; do
+  refused "$mixed" "$PIONC" test --only-pkg "$path" .
+  case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
+done
+
 echo "PASS: cli_no_silent_flags"
