@@ -1,0 +1,259 @@
+// Loop-invariant view headers + loop BCE (`pir_hoist_loop_arr_hdrs`,
+// `pir_try_emit_while_bce`) and the writable-`Bytes` fast loop. Prints one
+// checksum line; `app <case>` runs one out-of-range / read-only case alone.
+import "vkern"
+
+///|
+struct Pkt {
+  data : BytesView
+  tag : Int
+}
+
+///|
+fn pat(i : Int, seed : Int) -> Byte {
+  ((i * 7 + seed) & 255).to_byte()
+}
+
+///|
+/// `Bytes::set` loop bounded by a parameter (versioned fast / slow loops).
+fn pattern(n : Int, seed : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = pat(i, seed)
+    i = i + 1
+  }
+  b
+}
+
+///|
+/// `Bytes::set` loop bounded by `b.length()` (statically proven).
+fn fill_len(b : Bytes, x : Int) -> Unit {
+  let mut i = 0
+  while i < b.length() {
+    b[i] = ((i ^ x) & 255).to_byte()
+    i = i + 1
+  }
+}
+
+///|
+/// `Bytes::set` from `start` to `end` (the out-of-range and read-only cases).
+fn set_range(b : Bytes, start : Int, end : Int) -> Unit {
+  let mut i = start
+  while i < end {
+    b[i] = 1.to_byte()
+    i = i + 1
+  }
+}
+
+///|
+/// Early-exit compare loops over `Bytes` and `BytesView`.
+fn bytes_eq_pat(b : Bytes, n : Int, seed : Int) -> Bool {
+  let mut i = 0
+  while i < n {
+    if b[i] != pat(i, seed) { return false }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn bv_eq_pat(v : BytesView, n : Int, seed : Int) -> Bool {
+  let mut i = 0
+  while i < n {
+    if v[i] != pat(i, seed) { return false }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn ibv_sum(v : ImmBytesView) -> Int64 {
+  let mut acc = 0L
+  let mut i = 0
+  while i < v.length() {
+    acc = vkern::mix(acc, v[i].to_int().to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn ibv_i32(v : ImmBytesView) -> Int64 {
+  let n = v.length()
+  let mut acc = 0L
+  let mut i = 0
+  while i + 4 <= n {
+    acc = vkern::mix(acc, v.read_i32_le(i).to_int64())
+    i = i + 4
+  }
+  acc
+}
+
+///|
+/// `StrView` `v[i]`.
+fn sv_get_sum(v : StrView) -> Int64 {
+  let mut acc = 0L
+  let mut i = 0
+  while i < v.length() {
+    acc = vkern::mix(acc, v[i].to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+/// A view held in an immutable struct field.
+fn pkt_sum(p : Pkt) -> Int64 {
+  let mut acc = p.tag.to_int64()
+  let mut i = 0
+  while i < p.data.length() {
+    acc = vkern::mix(acc, p.data[i].to_int().to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+/// The viewed `Bytes` written and `take_imm`-ed inside the loop: the view
+/// keeps its own `{ ptr, len }` and sees the written content.
+fn mutate_while_viewing(n : Int) -> Int64 {
+  let b = pattern(n, 3)
+  let v = b.view(0, n)
+  let mut acc = 0L
+  let mut keep = 0L
+  let mut i = 0
+  while i < v.length() {
+    acc = vkern::mix(acc, v[i].to_int().to_int64())
+    if i + 1 < b.length() { b[i + 1] = (i & 255).to_byte() }
+    if i == n / 2 {
+      let t = b.take_imm()
+      keep = t.length().to_int64()
+    }
+    i = i + 1
+  }
+  vkern::mix(acc, keep * 1000L + b.length().to_int64())
+}
+
+///|
+/// A `let mut` view rebound inside the loop: never hoisted.
+fn rebind_view(b : Bytes) -> Int64 {
+  let mut v = b.as_view()
+  let mut acc = 0L
+  while v.length() > 0 {
+    acc = vkern::mix(acc, v[0].to_int().to_int64() + v.length().to_int64())
+    v = v.subview(1, v.length())
+  }
+  acc
+}
+
+///|
+fn bv_range(v : BytesView, start : Int, end : Int) -> Int64 {
+  let mut acc = 0L
+  let mut i = start
+  while i < end {
+    acc = vkern::mix(acc, v[i].to_int().to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn bv_u64_range(v : BytesView, start : Int, end : Int) -> Int64 {
+  let mut acc = 0L
+  let mut i = start
+  while i < end {
+    acc = vkern::mix(acc, v.read_u64_be(i).reinterpret_as_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn sv_range(v : StrView, start : Int, end : Int) -> Int64 {
+  let mut acc = 0L
+  let mut i = start
+  while i < end {
+    acc = vkern::mix(acc, v.code_unit_at(i).to_int64())
+    i = i + 1
+  }
+  acc
+}
+
+///|
+fn run_case(c : String, path : String) -> Int64 {
+  let b = pattern(64, 5)
+  let v = b.view(8, 40)
+  let s = "0123456789abcdef".as_view()
+  let e = b.view(10, 10)
+  let max = 2147483647
+  let min = -2147483647 - 1
+  if c == "bv_end" { bv_range(v, 0, v.length() + 1) }
+  else if c == "bv_neg" { bv_range(v, -1, 4) }
+  else if c == "bv_empty" { bv_range(e, 0, 1) }
+  else if c == "bv_min" { bv_range(v, min, min + 2) }
+  else if c == "bv_max" { bv_range(v, max - 1, max) }
+  else if c == "u64_end" { bv_u64_range(v, 0, v.length() - 6) }
+  else if c == "u64_neg" { bv_u64_range(v, -1, 2) }
+  else if c == "u64_empty" { bv_u64_range(e, 0, 1) }
+  else if c == "sv_end" { sv_range(s, 0, 17) }
+  else if c == "sv_neg" { sv_range(s, -3, 2) }
+  else if c == "set_end" { set_range(b, 0, 65); 0L }
+  else if c == "set_neg" { set_range(b, -1, 3); 0L }
+  else if c == "eq_end" { if bytes_eq_pat(b, 65, 5) { 1L } else { 0L } }
+  else if c == "veq_end" { if bv_eq_pat(b.as_view(), 65, 5) { 1L } else { 0L } }
+  else if c == "ro_set" {
+    if fs_write_atomic_bytes(path, pattern(16, 1)).is_err() { panic("fixture write failed") }
+    let mm = match fs_mmap_ro(path) {
+      Ok(m) => m
+      Err(err) => panic("fs_mmap_ro: " + err)
+    }
+    set_range(mm, 0, 16)
+    0L
+  } else { -1L }
+}
+
+///|
+pub fn main(w : World) -> Int {
+  let args = args_get(w)
+  if args.length() > 1 {
+    let path = if args.length() > 2 { args[2] } else { "" }
+    io_println(w, "case " + args[1] + " " + run_case(args[1], path).to_string())
+    return 0
+  }
+  let b = pattern(1000, 7)
+  let f = Bytes::new(333)
+  fill_len(f, 90)
+  let im = b.to_imm()
+  let text = "The quick brown fox jumps over the lazy dog; 0123456789."
+  let r = [
+    if bytes_eq_pat(b, 1000, 7) { 1L } else { 0L },
+    if bytes_eq_pat(b, 1000, 8) { 1L } else { 0L },
+    if bv_eq_pat(b.as_view(), 1000, 7) { 1L } else { 0L },
+    if bv_eq_pat(b.view(1, 1000), 999, 14) { 1L } else { 0L },
+    vkern::bv_sum(b.as_view()),
+    vkern::bv_sum(b.view(3, 900).subview(5, 700)),
+    vkern::bv_sum(f.view(0, 0)),
+    vkern::bv_u64(b.view(1, 1000)),
+    vkern::bv_u64(b.view(0, 7)),
+    vkern::sv_sum(text.as_view()),
+    vkern::sv_sum(text.view(4, 19)),
+    sv_get_sum(text.as_view().subview(10, 40)),
+    ibv_sum(im.as_view()),
+    ibv_sum(im.view(500, 503)),
+    ibv_i32(im.view(2, 999)),
+    pkt_sum(Pkt::{ data: b.view(100, 228), tag: 9 }),
+    vkern::bv_sum(f.as_view()),
+    mutate_while_viewing(200),
+    rebind_view(pattern(50, 2)),
+    bv_range(b.as_view(), 10, 20),
+    bv_u64_range(b.as_view(), 990, 992),
+    sv_range(text.as_view(), 0, 5),
+  ]
+  let mut acc = 0L
+  for x in r { acc = vkern::mix(acc, x) }
+  let mut line = ""
+  for x in r { line = line + x.to_string() + " " }
+  io_println(w, line + acc.to_string())
+  0
+}

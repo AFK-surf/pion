@@ -4344,21 +4344,22 @@ fn pir_emit_fallible_builtin(
     let bv = pir_emit_expr_borrowed(pe, e0, temps)
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
     let vw = pir_emit_storeb_rhs(pe, e2, temps)
-    let cap_p = qbe_tmp(g)
-    let cap_v = qbe_tmp(g)
-    let is_ro = qbe_tmp(g)
-    let l_ro = qbe_lbl(g, "bytes_ro")
-    let l_rw = qbe_lbl(g, "bytes_rw")
-    qbe_emit4(g, cap_p, " =l add ", bv.reg, ", 8")
-    qbe_emit3(g, cap_v, " =l loadl ", cap_p)
-    qbe_emit4(g, is_ro, " =w csltl ", cap_v, ", 0")
-    qbe_emit_term_jnz(g, is_ro, l_ro, l_rw)
-    qbe_emit_lbl(g, l_ro)
-    let ro_mid = qbe_intern_cstring(g, "cannot mutate read-only mmap Bytes")
-    let ro_fid = qbe_intern_cstring(g, "bytes")
-    qbe_emit5(g, "call $pion_panic(l $pion_cstr_", ro_mid.to_string(), ", l $pion_cstr_", ro_fid.to_string(), ", w 0)")
-    qbe_emit_term(g, "hlt")
-    qbe_emit_lbl(g, l_rw)
+    // Read-only (mmap, `cap < 0`) test, except in a fast loop that proved `cap >= 0`.
+    if !pe.bce_proven.contains(pir_container_key(e0) + "#cap") {
+      let cap_v = qbe_tmp(g)
+      qbe_emit3(g, cap_v, " =l loadl ", pir_off_ptr(g, bv.reg, 8))
+      let is_ro = qbe_tmp(g)
+      let l_ro = qbe_lbl(g, "bytes_ro")
+      let l_rw = qbe_lbl(g, "bytes_rw")
+      qbe_emit4(g, is_ro, " =w csltl ", cap_v, ", 0")
+      qbe_emit_term_jnz(g, is_ro, l_ro, l_rw)
+      qbe_emit_lbl(g, l_ro)
+      let ro_mid = qbe_intern_cstring(g, "cannot mutate read-only mmap Bytes")
+      let ro_fid = qbe_intern_cstring(g, "bytes")
+      qbe_emit5(g, "call $pion_panic(l $pion_cstr_", ro_mid.to_string(), ", l $pion_cstr_", ro_fid.to_string(), ", w 0)")
+      qbe_emit_term(g, "hlt")
+      qbe_emit_lbl(g, l_rw)
+    }
     let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
     let ep = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", dp, ", ", il)
@@ -7864,7 +7865,7 @@ fn pir_emit_cond_branch(
 /// Hoists loop-invariant `(len, data_ptr)` container headers into SSA registers
 /// before entering `LSLoop` on Native targets, eliminating repeated dependent
 /// header loads across store-containing loops (QBE has no alias analysis).
-/// Immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`)
+/// Immutable-header containers (`FixedArray`, `ImmArray`, `Bytes`, `String`, views)
 /// hoist even across opaque calls / `LSSetField`; mutable `Array` hoists only
 /// when `!opaque_flag[0]` and no non-fresh resize of its element type occurs.
 fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
@@ -7930,8 +7931,10 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
       }
       match cand_ty_opt {
         Some(aty) => {
-          // 1 = Array/Fixed/ImmArray (, 24), 2 = Bytes/ImmBytes (, 16), 3 = String (+8)
+          // 1 = Array/Fixed/ImmArray (, 24), 2 = Bytes/ImmBytes (, 16), 3 = String (+8),
+          // 4 = views (`{ owner, ptr, len }` never change after creation)
           let kind = match aty {
+            TStrView | TBytesView | TImmBytesView => 4
             TFixedArray(_) | TImmArray(_) => 1
             TBytes | TImmBytes =>
               if (aty is TImmBytes) || (!resized_etys.contains("Bytes") && {
@@ -7956,6 +7959,12 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
               pir_hoist_arr_hdr_pair(pe, aname, areg, ", 24", hoisted)
             } else if kind == 2 {
               pir_hoist_arr_hdr_pair(pe, aname, areg, ", 16", hoisted)
+              // `b[i] = v` target: a versioned loop tests `cap >= 0` (not read-only mmap) once before its fast loop.
+              if (aty is TBytes) && used_counts.contains(aname + "#set") { pe.hoisted_arr_hdrs.set(aname + "#cap", (areg, "")) }
+            } else if kind == 4 {
+              let (vp, vl) = pir_view_load_ptr_len(g, areg)
+              pe.hoisted_arr_hdrs.set(aname, (vl, vp))
+              hoisted.push(aname)
             } else {
               let hlen = qbe_tmp(g)
               let hdp = qbe_tmp(g)
@@ -7998,6 +8007,7 @@ fn pir_unhoist_loop_arr_hdrs(pe : PirEmit, hoisted : Array[String]) -> Unit {
   let mut i = 0
   while i < hoisted.length() {
     pe.hoisted_arr_hdrs.remove(hoisted[i])
+    pe.hoisted_arr_hdrs.remove(hoisted[i] + "#cap")
     i = i + 1
   }
 }
@@ -8321,7 +8331,7 @@ fn pir_try_emit_while_bce(
     let mut sgi = 0
     while sgi < guards.length() {
       let gd = guards[sgi]
-      if gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L {
+      if gd.width != 0L && (gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L) {
         static_proven = false
         break
       }
@@ -8458,6 +8468,18 @@ fn pir_try_emit_while_bce(
     let mut gi = 0
     while gi < guards.length() {
       let gd = guards[gi]
+      if gd.width == 0L {
+        // `Bytes::set` target: the fast loop also needs `cap >= 0` (writable).
+        let c_rw = qbe_tmp(g)
+        let nxt_rw = qbe_tmp(g)
+        let cap = qbe_tmp(g)
+        qbe_emit3(g, cap, " =l loadl ", pir_off_ptr(g, match pe.hoisted_arr_hdrs.get(gd.arr) { Some((r, _)) => r; None => "0" }, 8))
+        qbe_emit4(g, c_rw, " =w csgel ", cap, ", 0")
+        qbe_emit5(g, nxt_rw, " =w and ", all_ok, ", ", c_rw)
+        all_ok = nxt_rw
+        gi = gi + 1
+        continue
+      }
       let alen = match pe.hoisted_arr_hdrs.get(gd.arr) {
         Some((hl, _)) => hl
         None => "0"
@@ -8504,7 +8526,7 @@ fn pir_try_emit_while_bce(
   let mut gi = 0
   while gi < guards.length() {
     let k = guards[gi].key
-    if !pe.bce_proven.contains(k) {
+    if !pe.bce_proven.contains(k) && !(static_proven && guards[gi].width == 0L) {
       pe.bce_proven.set(k, true)
       added_keys.push(k)
     }

@@ -498,6 +498,7 @@ fn pir_is_inline_op_builtin(bn : String) -> Bool {
   bn == "Pion.ImmBytes.get" ||
   bn == "Pion.StrView.length" ||
   bn == "Pion.StrView.code_unit_at" ||
+  bn == "Pion.StrView.get" ||
   bn == "Pion.BytesView.length" ||
   bn == "Pion.BytesView.get" ||
   bn == "Pion.ImmBytesView.length" ||
@@ -2409,6 +2410,7 @@ fn pir_loop_scan_block(
                   let prev = used_counts.get(aname).unwrap_or(0)
                   if prev == 0 { used_arrs.push(aname) }
                   used_counts.set(aname, prev + weight)
+                  if bname == "Pion.Bytes.set" { used_counts.set(aname + "#set", 1) }
                 }
                 AVal(LField(LVar(vname, _), fname, sty, fty)) if sty is TStruct(_, _) => {
                   let k = vname + "." + fname
@@ -2478,7 +2480,8 @@ fn pir_loop_scan_block(
 fn pir_is_container_len_builtin(bname : String) -> Bool {
   bname == "Pion.Array.length" || bname == "Pion.FixedArray.length" ||
   bname == "Pion.ImmArray.length" || bname == "Pion.Bytes.length" ||
-  bname == "Pion.ImmBytes.length" || bname == "Pion.String.length"
+  bname == "Pion.ImmBytes.length" || bname == "Pion.String.length" ||
+  bname == "Pion.StrView.length" || bname == "Pion.BytesView.length" || bname == "Pion.ImmBytesView.length"
 }
 
 ///|
@@ -2634,7 +2637,14 @@ fn pir_is_bce_index_builtin(bname : String) -> Bool {
   bname == "Pion.Bytes.get" ||
   bname == "Pion.Bytes.set" ||
   bname == "Pion.ImmBytes.get" ||
-  bname == "Pion.String.code_unit_at"
+  bname == "Pion.String.code_unit_at" ||
+  pir_is_view_get_builtin(bname)
+}
+
+///|
+fn pir_is_view_get_builtin(bname : String) -> Bool {
+  bname == "Pion.BytesView.get" || bname == "Pion.ImmBytesView.get" ||
+  bname == "Pion.StrView.get" || bname == "Pion.StrView.code_unit_at"
 }
 
 ///|
@@ -2672,6 +2682,12 @@ fn pir_collect_bce_guards_block(
               if aname.length() > 0 && hoisted_arr_hdrs.contains(aname) {
                 match pir_resolve_lin_idx(idx_e, lin_env) {
                   Some((riv, sc, off)) if riv == iv => {
+                    // A writable-`Bytes` guard (`width = 0`): the fast loop drops `b[i] = v`'s read-only test.
+                    let rw_k = aname + "#cap"
+                    if bname == "Pion.Bytes.set" && hoisted_arr_hdrs.contains(rw_k) && !seen.contains(rw_k) {
+                      seen.set(rw_k, true)
+                      guards.push(PirBceGuard::{ arr: rw_k, scale: 1L, offset: 0L, width: 0L, key: rw_k })
+                    }
                     let k = pir_bce_guard_key(aname, iv, sc, off, width)
                     if !seen.contains(k) {
                       seen.set(k, true)
@@ -2831,7 +2847,7 @@ fn pir_block_can_unroll4(g : QbeGen, blk : LBlock) -> Bool {
           bn != "Pion.ImmArray.get" &&
           bn != "Pion.Bytes.get" &&
           bn != "Pion.Bytes.set" &&
-          bn != "Pion.ImmBytes.get" {
+          bn != "Pion.ImmBytes.get" && !pir_is_view_get_builtin(bn) {
           return false
         }
         let mut j = 0
