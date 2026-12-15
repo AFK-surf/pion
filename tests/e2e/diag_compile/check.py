@@ -34,6 +34,9 @@ with tempfile.TemporaryDirectory() as temp:
         (src / f"unit{i}.pion").write_text(f"pub fn unit{i}() -> Int {{ {i} }}\n")
     env = dict(os.environ, PION_CACHE_DIR=str(root / "cas"), PION_TEST_STAT_RACY_MS="0")
     env.pop("PION_DIAG_COMPILE", None)
+    # The emit mode and worker count come only from each build's own arguments.
+    env.pop("PION_NO_FORK_EMIT", None)
+    env.pop("PION_JOBS", None)
 
     def build(label, *, diag=None, by_env=False, wasm=False, racy=False, no_fork=False, cas_dir=None, extra_args=(), target_path=None):
         extension = ".wasm" if wasm else (".exe" if sys.platform == "win32" else "")
@@ -51,6 +54,8 @@ with tempfile.TemporaryDirectory() as temp:
             call_env["PION_NO_FORK_EMIT"] = "1"
         if wasm:
             argv += ["--target", "wasm32"]
+        # Never read the previous build's output back as this one's.
+        output.unlink(missing_ok=True)
         if diag:
             if by_env:
                 call_env["PION_DIAG_COMPILE"] = str(diag)
@@ -67,7 +72,43 @@ with tempfile.TemporaryDirectory() as temp:
         assert document["schema"] == "pionc.diag.compile.v1", document
         assert document["ok"] and document["wall_ms"] >= 0
         assert sum(document["cas"]["miss_reasons"].values()) == document["cas"]["miss"]
+        check_timeline(document)
         return dest, document
+
+    # The critical path tiles the driver's wall time: measured serial stages, the
+    # driver gaps (`cas_prep` / `cas_post`) and, when units compiled in parallel,
+    # the wave (`parallel_wave`). The last unit's emit/inline_rc/qbe lie inside
+    # the wave and are not counted again, so `covered + unattributed == wall`.
+    def check_timeline(doc, want_mode=None):
+        crit = doc["critical_path"]
+        wall = doc["wall_ms"]
+        unattributed = crit["unattributed_ms"]
+        assert isinstance(unattributed, int) and 0 <= unattributed <= wall, doc
+        wave = crit["parallel_wave"]
+        stages = [k for k, v in crit.items() if isinstance(v, dict) and k != "parallel_wave"]
+        skip = {"emit", "inline_rc", "qbe"} if wave is not None else set()
+        covered = sum(crit[k]["ms"] for k in stages if k not in skip)
+        if wave is not None:
+            covered += wave["ms"]
+        assert covered <= wall and covered + unattributed == wall, (covered, doc)
+        if want_mode is not None:
+            assert wave is not None and wave["mode"] == want_mode, (want_mode, doc)
+        if wave is None:
+            return
+        assert wave["mode"] in ("fork", "thread", "serial"), doc
+        assert wave["units"] >= 1 and wave["workers"] >= 1, doc
+        assert (wave["emitters"] > 0) == (wave["mode"] == "fork"), doc
+        assert 0 <= wave["start_ms"] <= wave["end_ms"] <= wall, doc
+        assert wave["ms"] == wave["end_ms"] - wave["start_ms"], doc
+        assert wave["fork_setup_ms"] >= 0 and wave["pin_ms"] >= 0, doc
+        assert wave["fork_setup_ms"] + wave["pin_ms"] <= wave["ms"], doc
+        assert wave["measured_units"] <= wave["units"], doc
+        for key, unit_key in (("cpu_emit_ms", "emit_ms"), ("cpu_rc_ms", "inline_rc_ms"), ("cpu_qbe_ms", "qbe_ms")):
+            assert wave[key] >= sum(u[unit_key] for u in doc["top_units"]), (key, doc)
+        for u in doc["top_units"]:
+            assert wave["start_ms"] <= u["start_ms"] <= u["end_ms"] <= wave["end_ms"], (u, doc)
+            # Emission ends before QBE starts on every path (whole-ms clock readings).
+            assert u["end_ms"] - u["start_ms"] >= u["emit_ms"] + u["qbe_ms"], (u, doc)
 
     cold_on, report = build("cold_on", diag=root / "cold.json")
     assert report["cas"]["miss_reasons"] == {"cold": count}, report
@@ -89,9 +130,40 @@ with tempfile.TemporaryDirectory() as temp:
         assert normalize_native_bytes(cold_on.read_bytes()) == normalize_native_bytes(warm_on.read_bytes()), "cold vs warm native output bytes changed"
 
     # Explicit threaded unit path (`PION_NO_FORK_EMIT=1`): must still emit per-unit timings.
-    _, thread_report = build("thread_cold", diag=root / "thread.json", no_fork=True, cas_dir=root / "cas_thread")
+    thread_on, thread_report = build("thread_cold", diag=root / "thread.json", no_fork=True, cas_dir=root / "cas_thread")
     assert len(thread_report["top_units"]) == 5, thread_report
     assert thread_report["critical_path"]["tail_unit"], thread_report
+    multi_core = (os.cpu_count() or 1) >= 2
+    if multi_core:
+        check_timeline(thread_report, "thread")
+    thread_off, _ = build("thread_cold_off", no_fork=True, cas_dir=root / "cas_thread_off")
+    assert normalize_native_bytes(thread_on.read_bytes()) == normalize_native_bytes(thread_off.read_bytes()), "threaded output bytes changed under --diag-compile"
+
+    # Forked emit workers need >= 16 KiB of missed source on narrow hosts
+    # (`drv_fork_unit_emitters`): a larger package takes the fork path on POSIX,
+    # the same package under `PION_NO_FORK_EMIT=1` the threaded one, all four
+    # builds (fork/thread x diagnostics on/off) link the same bytes.
+    big = root / "big_src"
+    big.mkdir()
+    (big / "main.pion").write_text("pub fn main(world : World) -> Int { 0 }\n")
+    for i in range(6):
+        body = "".join(
+            f"pub fn big{i}_f{j}() -> Int {{\n  let mut acc = {j}\n  let mut k = 0\n  while k < {j + 3} {{\n    acc = acc + k * {i + 1}\n    k = k + 1\n  }}\n  acc\n}}\n"
+            for j in range(40)
+        )
+        (big / f"big{i}.pion").write_text(body)
+    big_fork_on, big_fork = build("big_fork_on", diag=root / "big_fork.json", cas_dir=root / "cas_big_fork", target_path=big)
+    big_fork_off, _ = build("big_fork_off", cas_dir=root / "cas_big_fork_off", target_path=big)
+    big_thread_on, big_thread = build("big_thread_on", diag=root / "big_thread.json", no_fork=True, cas_dir=root / "cas_big_thread", target_path=big)
+    big_thread_off, _ = build("big_thread_off", no_fork=True, cas_dir=root / "cas_big_thread_off", target_path=big)
+    if multi_core:
+        check_timeline(big_fork, "fork" if sys.platform != "win32" else "thread")
+        check_timeline(big_thread, "thread")
+        for doc in (big_fork, big_thread):
+            assert doc["critical_path"]["parallel_wave"]["measured_units"] == 7, doc
+            assert len(doc["top_units"]) == 5, doc
+    big_bytes = {normalize_native_bytes(p.read_bytes()) for p in (big_fork_on, big_fork_off, big_thread_on, big_thread_off)}
+    assert len(big_bytes) == 1, "fork/thread x diagnostics on/off linked different bytes"
 
     changed = src / "unit0.pion"
     changed.write_text("pub fn unit0() -> Int { 5 }\npub fn added() -> Int { 1 }\n")

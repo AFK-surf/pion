@@ -2855,7 +2855,7 @@ fn drv_unit_emit_worker(
       Ok(st) => {
         if rc_measure is Some(clock) {
           let _ = fs_write(world, drv_unit_stage_path(stage_dir, mi) + ".diag",
-            emit_ms.to_string() + "\t" + clock[0].to_string())
+            emit_ms.to_string() + "\t" + clock[0].to_string() + "\t" + emit_started.to_string())
         }
         let wrote = match fs_write(world, drv_unit_stage_path(stage_dir, mi), drv_unit_stage_text(mi, st, cache_dir, stage_dir)) {
           Ok(_) => true
@@ -4290,6 +4290,9 @@ fn drv_build_targets_with_pin_pools(
   }
 
   let cache_dir = drv_resolve_cache_dir(world)
+  // `--diag-compile`: loading, prehashing and CAS work between the measured
+  // stages up to the unit wave count as `cas_prep`.
+  drv_diag_gaps(diag, "cas_prep")
   let diag_cold = diag is Some(_) && !fs_is_dir(world, cache_dir + "/obj")
   // Keep parsing and type checking on the single-thread RC path.
   // Only multi-file unit builds use `hstat/` (single-file and `-e`/stdin
@@ -5514,6 +5517,7 @@ fn drv_build_targets_with_pin_pools(
       // threads; otherwise (Windows, tiny narrow builds, `PION_NO_FORK_EMIT=1`,
       // or fork fallback) this thread emits missed units directly while `nw`
       // workers finish (inline-RC cleanup), chunk, and compile them.
+      drv_diag_wave_begin(diag, drv_diag_now(world, diag), n_miss)
       let nw = if n_miss < jobs { n_miss } else { jobs }
       let err_ch : Channel[String] = Channel::new(n_miss)
       let measure_units = diag is Some(_)
@@ -5585,12 +5589,14 @@ fn drv_build_targets_with_pin_pools(
         // A lone unit: emit, finish, stage and compile on this thread, as
         // the file path did (no second heap growing beside the emitter's).
         let mi = order[0]
-        let emit_started = drv_diag_clock(measure_units)
+        let mut emit_started = 0L
         let rc_measure = if measure_units { Some([0L]) } else { None }
         let mut emit_ms = 0L
         let job : Result[DrvUnitChunks, String] = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
           Err(e) => Err(e)
           Ok(prep) => {
+            // Same span as the other in-process emitters: after preparation.
+            emit_started = drv_diag_clock(measure_units)
             let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
             emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
             if ures.error_json != "" {
@@ -5614,7 +5620,7 @@ fn drv_build_targets_with_pin_pools(
             let qbe_started = drv_diag_clock(measure_units)
             let err = drv_run_chunk_jobs(world, qb, qt, qmv, qseh, st.ssas, st.objs, st.sizes, par_cap, qbe_slots, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs))
             if rc_measure is Some(t) {
-              let _ = plan_ch.send(drv_diag_unit_wire(mi, emit_ms, t[0], qbe_started))
+              let _ = plan_ch.send(drv_diag_unit_wire(mi, emit_ms, t[0], qbe_started, emit_started))
             }
             if err != "" {
               let _ = err_ch.send(err)
@@ -5632,6 +5638,7 @@ fn drv_build_targets_with_pin_pools(
         // into private `.o` temporaries and hand `(objs, tmps)` back on
         // `compiled_ch` so the parent thread pins & flushes EVERY chunk key
         // BEFORE renaming any `.o` into shared `obj/`.
+        let fork_started = drv_diag_now(world, diag)
         let forks = if unit_bad_chunks.length() > 0 || pin.lock_handle < 0L {
           DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
         } else if p3_pools.length() > 0 {
@@ -5653,6 +5660,10 @@ fn drv_build_targets_with_pin_pools(
         }
         let nk_actual = forks.pids.length()
         let forked = nk_actual > 0
+        drv_diag_wave_mode(
+          diag, if forked { "fork" } else { "thread" }, nw, nk_actual,
+          drv_diag_elapsed(fork_started, drv_diag_now(world, diag)),
+        )
         // Unified emit-worker + QBE-process budget (`<= jobs`) on wide hosts
         // (`jobs >= 8`): reserve one token per live CoW emit worker while
         // keeping at least 1 QBE token ready at t=0 (`heavy_mi`'s `cleanup_par`
@@ -5681,6 +5692,7 @@ fn drv_build_targets_with_pin_pools(
                 let mut unit = -1
                 let mut emit_ms = 0L
                 let mut rc_ms = 0L
+                let mut emit_at = 0L
                 match inbox.recv() {
                   Some((mi, staged, payload)) => {
                     unit = mi
@@ -5693,9 +5705,14 @@ fn drv_build_targets_with_pin_pools(
                             match fs_read(world, drv_unit_stage_path(fork_stage_dir, mi) + ".diag") {
                               Ok(line) => {
                                 let parts = line.split("\t")
-                                if parts.length() == 2 {
+                                // A malformed sample is dropped, never reported as zeros.
+                                if parts.length() == 3 && drv_diag_valid(parts[0]) && drv_diag_valid(parts[1]) &&
+                                  drv_diag_valid(parts[2]) {
                                   emit_ms = drv_diag_number(parts[0])
                                   rc_ms = drv_diag_number(parts[1])
+                                  emit_at = drv_diag_number(parts[2])
+                                } else {
+                                  unit = -1
                                 }
                               }
                               Err(_) => unit = -1
@@ -5714,7 +5731,13 @@ fn drv_build_targets_with_pin_pools(
                           unit = -1
                           payload
                         } else {
-                          emit_ms = drv_diag_number(slice_str(payload, 0, split))
+                          let head = slice_str(payload, 0, split).split("\t")
+                          if head.length() == 2 && drv_diag_valid(head[0]) && drv_diag_valid(head[1]) {
+                            emit_ms = drv_diag_number(head[0])
+                            emit_at = drv_diag_number(head[1])
+                          } else {
+                            unit = -1
+                          }
                           slice_str(payload, split + 1, payload.length())
                         }
                       } else { payload }
@@ -5748,12 +5771,12 @@ fn drv_build_targets_with_pin_pools(
                       let _ = compiled_ch.send((job.objs.to_imm(), cc.tmps.to_imm(), cc.sizes.to_imm(), cc.shas.to_imm()))
                     }
                     if measure_units && unit >= 0 {
-                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
+                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started, emit_at))
                     }
                   }
                   Err(err) => {
                     if measure_units && unit >= 0 {
-                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started))
+                      let _ = plan_ch.send(drv_diag_unit_wire(unit, emit_ms, rc_ms, qbe_started, emit_at))
                     }
                     let _ = err_ch.send(err)
                   }
@@ -5825,7 +5848,11 @@ fn drv_build_targets_with_pin_pools(
                 if emit_syms && ures.syms_sidecar.length() > 0 {
                   let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
                 }
-                let payload = if measure_units { emit_ms.to_string() + "\n" + ures.ssa } else { ures.ssa }
+                let payload = if measure_units {
+                  emit_ms.to_string() + "\t" + emit_started.to_string() + "\n" + ures.ssa
+                } else {
+                  ures.ssa
+                }
                 let _ = queue.send((mi, false, payload))
               }
             }
@@ -5869,6 +5896,7 @@ fn drv_build_targets_with_pin_pools(
         // Pin & flush all newly compiled chunks on the parent thread BEFORE
         // publishing any `.o` into shared CAS `obj/`.
         if par_tmps.length() > 0 {
+          let publish_started = drv_diag_now(world, diag)
           match drv_publish_unit_objs_pinned(world, par_tmps, par_objs, pin=Some(pin), sha_memo=Some(unit_sha_memo), priv_objs_out=Some(unit_priv_objs), pre_sizes=Some(par_sizes), pre_shas=Some(par_shas)) {
             Err(pub_err) => {
               if forked {
@@ -5879,6 +5907,7 @@ fn drv_build_targets_with_pin_pools(
             }
             Ok(_) => ()
           }
+          drv_diag_wave_pin(diag, drv_diag_elapsed(publish_started, drv_diag_now(world, diag)))
         }
         if forked {
           drv_close_temp_ssa_stage(world, cache_dir, forks.stage)
@@ -5922,6 +5951,7 @@ fn drv_build_targets_with_pin_pools(
       // Pin every chunk the workers used or produced in one batched check
       // (skipping chunks kept privately when persistent pinning was unavailable),
       // falling back per-unit only if a concurrent process evicted a reused chunk.
+      let pin_started = drv_diag_now(world, diag)
       let flat_p_keys : Array[String] = []
       let flat_p_objs : Array[String] = []
       let mut k = 0
@@ -5975,6 +6005,9 @@ fn drv_build_targets_with_pin_pools(
         }
         k = k + 1
       }
+      // `pin_ms` ends with the batched pin/verify; the redo after a concurrent
+      // eviction re-emits and recompiles, and stays in the wave only.
+      drv_diag_wave_pin(diag, drv_diag_elapsed(pin_started, drv_diag_now(world, diag)))
       if redo.length() > 0 {
         let prep = match drv_p3_parent_prep(world, p3_pools, prep, pkg_name, paths, sources) {
           Ok(p) => p
@@ -5999,6 +6032,7 @@ fn drv_build_targets_with_pin_pools(
           return Err(err)
         }
       }
+      drv_diag_wave_end(diag, "cas_post")
     } else if n_miss > 0 {
       let all_mis : Array[Int] = []
       let mut k = 0
@@ -6009,6 +6043,7 @@ fn drv_build_targets_with_pin_pools(
       let serial_qbe_started = drv_diag_now(world, diag)
       let err = compile_from_files(all_mis)
       drv_diag_phase(world, diag, "qbe", serial_qbe_started)
+      drv_diag_gaps_next(diag, "cas_post")
       if err != "" {
         cleanup_unit_ssas()
         return Err(err)

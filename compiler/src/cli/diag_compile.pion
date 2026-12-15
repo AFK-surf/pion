@@ -12,6 +12,26 @@ struct DrvCompileDiag {
   prior_sources : Map[String, String]
   protected_outputs : Map[String, Bool]
   mut uncertain_input_name : Bool
+  /// End (ms) of the last driver-thread span (`drv_diag_span`); 0 while the
+  /// driver does not account the time between spans.
+  mut mark : Int64
+  /// Phase that receives the driver time between two spans ("" for none).
+  mut gap_phase : String
+  wave : DrvCompileWave
+}
+
+///| The parallel unit wave of a multi-unit native build, as the driver saw it.
+struct DrvCompileWave {
+  mut seen : Bool
+  mut start : Int64
+  mut end : Int64
+  mut mode : String
+  mut workers : Int
+  /// Forked emit processes (0 when units emit on the driver thread).
+  mut emitters : Int
+  mut units : Int
+  mut fork_setup : Int64
+  mut pin : Int64
 }
 
 ///|
@@ -21,6 +41,8 @@ struct DrvCompileUnitDiag {
   rc : Int64
   qbe : Int64
   completed : Int64
+  /// Monotonic ms at which the unit's emission started (0 if unknown).
+  start : Int64
 }
 
 ///|
@@ -31,7 +53,10 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
   Some(DrvCompileDiag::{
     started: clock_monotonic_us() / 1000L, phases: Map([]), units: [], reasons: Map([]),
     hits: 0, misses: 0, cas_scope: "", racy_stat_reads: 0, prior_sources: Map([]),
-    protected_outputs: Map([]), uncertain_input_name: false,
+    protected_outputs: Map([]), uncertain_input_name: false, mark: 0L, gap_phase: "",
+    wave: DrvCompileWave::{
+      seen: false, start: 0L, end: 0L, mode: "", workers: 0, emitters: 0, units: 0, fork_setup: 0L, pin: 0L,
+    },
   })
 }
 
@@ -440,9 +465,39 @@ fn drv_diag_add(diag : DrvCompileDiag, phase : String, ms : Int64) -> Unit {
 }
 
 ///|
+/// Records the driver-thread span `[start, end]` as `phase`. While a gap phase
+/// is set (`drv_diag_gaps`), the driver time since the previous span's end is
+/// added to that phase first, so consecutive spans and their gaps tile the
+/// driver's timeline without overlap.
+fn drv_diag_span(d : DrvCompileDiag, phase : String, start : Int64, end : Int64) -> Unit {
+  if d.gap_phase != "" && d.mark > 0L && start > d.mark {
+    drv_diag_add(d, d.gap_phase, start - d.mark)
+  }
+  drv_diag_add(d, phase, drv_diag_elapsed(start, end))
+  if d.mark > 0L && end > d.mark {
+    d.mark = end
+  }
+}
+
+///|
+/// From now on the driver time between spans goes to `phase`. The first call
+/// starts the accounting at the driver's start (`started`).
+fn drv_diag_gaps(diag : Option[DrvCompileDiag], phase : String) -> Unit {
+  match diag {
+    Some(d) => {
+      if d.mark == 0L {
+        d.mark = d.started
+      }
+      d.gap_phase = phase
+    }
+    None => ()
+  }
+}
+
+///|
 fn drv_diag_phase(world : World, diag : Option[DrvCompileDiag], phase : String, start : Int64) -> Unit {
   match diag {
-    Some(d) => drv_diag_add(d, phase, drv_diag_elapsed(start, clock_monotonic_us() / 1000L))
+    Some(d) => drv_diag_span(d, phase, start, clock_monotonic_us() / 1000L)
     None => ()
   }
 }
@@ -455,10 +510,77 @@ fn drv_diag_frontend(world : World, diag : Option[DrvCompileDiag]) -> Option[(St
       let time = [clock_monotonic_us() / 1000L]
       Some(fn(phase : String) -> Unit {
         let now = clock_monotonic_us() / 1000L
-        drv_diag_add(d, phase, drv_diag_elapsed(time[0], now))
+        drv_diag_span(d, phase, time[0], now)
         time[0] = now
       })
     }
+  }
+}
+
+///|
+/// Opens the parallel unit wave at `start` (`drv_diag_now`).
+fn drv_diag_wave_begin(diag : Option[DrvCompileDiag], start : Int64, units : Int) -> Unit {
+  match diag {
+    Some(d) => {
+      d.wave.seen = true
+      d.wave.start = start
+      d.wave.units = units
+      d.wave.mode = "serial"
+      d.wave.workers = 1
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_wave_mode(
+  diag : Option[DrvCompileDiag],
+  mode : String,
+  workers : Int,
+  emitters : Int,
+  fork_setup : Int64,
+) -> Unit {
+  match diag {
+    Some(d) => {
+      d.wave.mode = mode
+      d.wave.workers = workers
+      d.wave.emitters = emitters
+      d.wave.fork_setup = d.wave.fork_setup + fork_setup
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_diag_wave_pin(diag : Option[DrvCompileDiag], ms : Int64) -> Unit {
+  match diag {
+    Some(d) => d.wave.pin = d.wave.pin + ms
+    None => ()
+  }
+}
+
+///|
+/// Closes the wave as one driver span (`parallel_wave`); the driver time after
+/// it goes to `next_gap` (`cas_post`).
+fn drv_diag_wave_end(diag : Option[DrvCompileDiag], next_gap : String) -> Unit {
+  match diag {
+    Some(d) => {
+      d.wave.end = clock_monotonic_us() / 1000L
+      drv_diag_span(d, "parallel_wave", d.wave.start, d.wave.end)
+      if d.gap_phase != "" {
+        d.gap_phase = next_gap
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Moves an active gap accounting on to `phase` (no-op while it is off).
+fn drv_diag_gaps_next(diag : Option[DrvCompileDiag], phase : String) -> Unit {
+  match diag {
+    Some(d) => if d.gap_phase != "" { d.gap_phase = phase }
+    None => ()
   }
 }
 
@@ -535,7 +657,11 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
   let names : Array[String] = [
     "parse", "typecheck", "sig", "emit", "inline_rc", "qbe",
     "wasm_prepare", "wasm_outline", "wasm_compile", "workspace_objects", "serial_emit_and_rc", "link",
+    "cas_prep", "cas_post",
   ]
+  // A measured wave already holds every unit's emit, inline-RC and QBE time:
+  // the last unit's phases stay visible but are not counted a second time.
+  let wave = d.wave.seen
   let out = StringBuilder()
   out.write_string("{\"schema\":\"pionc.diag.compile.v1\",\"ok\":" + (if ok { "true" } else { "false" }) +
     ",\"target\":" + json_quote(drv_diag_cap_label(target, 512)) + ",\"wall_ms\":" + wall.to_string() +
@@ -556,10 +682,13 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
         None => None
       }
     }
+    let from_tail = !d.phases.contains(phase)
     out.write_string("\n    " + json_quote(phase) + ":")
     match value {
       Some(ms) => {
-        covered = covered + ms
+        if !(wave && from_tail) {
+          covered = covered + ms
+        }
         let pct = if wall > 0L { ms * 100L / wall } else { 0L }
         out.write_string("{\"ms\":" + ms.to_string() + ",\"wall_pct\":" + pct.to_string() + "}")
       }
@@ -567,17 +696,51 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     }
     i = i + 1
   }
+  out.write_string(",\n    \"parallel_wave\":")
+  if wave {
+    // A build that failed inside the wave never closed it.
+    let wave_end = if d.wave.end > 0L { d.wave.end } else { d.started + wall }
+    let ms = drv_diag_elapsed(d.wave.start, wave_end)
+    covered = covered + ms
+    let pct = if wall > 0L { ms * 100L / wall } else { 0L }
+    let mut cpu_emit = 0L
+    let mut cpu_rc = 0L
+    let mut cpu_qbe = 0L
+    for unit in d.units {
+      cpu_emit = cpu_emit + unit.emit
+      cpu_rc = cpu_rc + unit.rc
+      cpu_qbe = cpu_qbe + unit.qbe
+    }
+    out.write_string("{\"ms\":" + ms.to_string() + ",\"wall_pct\":" + pct.to_string() +
+      ",\"start_ms\":" + drv_diag_elapsed(d.started, d.wave.start).to_string() +
+      ",\"end_ms\":" + drv_diag_elapsed(d.started, wave_end).to_string() +
+      ",\"mode\":" + json_quote(d.wave.mode) + ",\"workers\":" + d.wave.workers.to_string() +
+      ",\"emitters\":" + d.wave.emitters.to_string() +
+      ",\"units\":" + d.wave.units.to_string() + ",\"measured_units\":" + d.units.length().to_string() +
+      ",\"fork_setup_ms\":" + d.wave.fork_setup.to_string() + ",\"pin_ms\":" + d.wave.pin.to_string() +
+      ",\"cpu_emit_ms\":" + cpu_emit.to_string() + ",\"cpu_rc_ms\":" + cpu_rc.to_string() +
+      ",\"cpu_qbe_ms\":" + cpu_qbe.to_string() + "}")
+  } else {
+    out.write_string("null")
+  }
   if tail is Some(unit) {
     out.write_string(",\n    \"tail_unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)))
   }
+  let model = if wave {
+    "observed serial stages, driver gaps (cas_prep, cas_post) and the parallel unit wave; tail unit phases lie inside the wave; null is unobserved"
+  } else {
+    "observed serial stages plus last completed measured unit; null is unobserved"
+  }
   out.write_string(",\n    \"unattributed_ms\":" + drv_diag_elapsed(covered, wall).to_string() +
-    ",\"model\":\"observed serial stages plus last completed measured unit; null is unobserved\"},\n  \"top_units\":[")
+    ",\"model\":" + json_quote(model) + "},\n  \"top_units\":[")
   i = 0
   for unit in top {
     if i > 0 { out.write_string(",") }
     out.write_string("\n    {\"unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)) + ",\"ms\":" + drv_diag_unit_ms(unit).to_string() +
       ",\"emit_ms\":" + unit.emit.to_string() + ",\"inline_rc_ms\":" + unit.rc.to_string() +
-      ",\"qbe_ms\":" + unit.qbe.to_string() + "}")
+      ",\"qbe_ms\":" + unit.qbe.to_string() +
+      ",\"start_ms\":" + (if unit.start > 0L { drv_diag_elapsed(d.started, unit.start) } else { 0L }).to_string() +
+      ",\"end_ms\":" + drv_diag_elapsed(d.started, unit.completed / 1000L).to_string() + "}")
     i = i + 1
   }
   out.write_string("],\n  \"cas\":{\"scope\":" + json_quote(d.cas_scope) +
@@ -601,18 +764,26 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
 }
 
 ///|
-fn drv_diag_unit_wire(mi : Int, emit_ms : Int64, rc_ms : Int64, qbe_started : Int64) -> String {
+fn drv_diag_unit_wire(mi : Int, emit_ms : Int64, rc_ms : Int64, qbe_started : Int64, emit_started : Int64) -> String {
   let completed_us = clock_monotonic_us()
   let completed_ms = completed_us / 1000L
   let qbe_ms = drv_diag_elapsed(qbe_started, completed_ms)
   "diag\t" + mi.to_string() + "\t" + emit_ms.to_string() + "\t" + rc_ms.to_string() +
-  "\t" + qbe_ms.to_string() + "\t" + completed_us.to_string()
+  "\t" + qbe_ms.to_string() + "\t" + completed_us.to_string() + "\t" + emit_started.to_string()
 }
 
 ///|
 fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : Array[Int], paths : Array[String]) -> Unit {
-  if parts.length() != 6 {
+  if parts.length() != 7 {
     return
+  }
+  // A malformed or negative field drops the whole sample (the build is unaffected).
+  let mut f = 1
+  while f < 7 {
+    if !drv_diag_valid(parts[f]) {
+      return
+    }
+    f = f + 1
   }
   match parts[1].to_int() {
     Some(mi) =>
@@ -620,6 +791,7 @@ fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : A
       d.units.push(DrvCompileUnitDiag::{
         name: paths[misses[mi]], emit: drv_diag_number(parts[2]), rc: drv_diag_number(parts[3]),
         qbe: drv_diag_number(parts[4]), completed: drv_diag_number(parts[5]),
+        start: drv_diag_number(parts[6]),
       })
     }
     None => ()
@@ -629,6 +801,15 @@ fn drv_diag_read_unit_wire(d : DrvCompileDiag, parts : Array[String], misses : A
 ///|
 fn drv_diag_clock(enabled : Bool) -> Int64 {
   if enabled { clock_monotonic_us() / 1000L } else { 0L }
+}
+
+///|
+/// A non-negative decimal timing field of a unit diagnostic sample.
+fn drv_diag_valid(text : String) -> Bool {
+  match text.to_int64() {
+    Some(n) => n >= 0L
+    None => false
+  }
 }
 
 ///|

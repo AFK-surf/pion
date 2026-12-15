@@ -3197,8 +3197,13 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   The option takes precedence over the environment.
   `wall_ms` covers the driver build.
   The critical-path view reports observed serial phases and the phases of the last completed measured native unit.
+  On the native unit paths the gaps between adjacent measured phases on the driver thread are recorded as `cas_prep` before the unit wave and `cas_post` after it;
+  they hold path checks, source prehashing, CAS lookups and CAS writes (signature sidecars and package summaries).
+  A multi-unit native build that compiles missed units in parallel reports `parallel_wave`: its wall time and offsets (`ms`, `start_ms`, `end_ms`), the mode (`fork` for copy-on-write emit processes, `thread` when units emit on the driver thread, including `PION_NO_FORK_EMIT=1`, `serial` for a lone unit), the QBE worker count (`workers`), forked emitters (`emitters`), missed and measured units, the fork setup and chunk pin/publish time inside the wave (`fork_setup_ms`, `pin_ms`), and the emit, inline-RC and QBE time summed over every measured unit (`cpu_emit_ms`, `cpu_rc_ms`, `cpu_qbe_ms`);
+  otherwise it is null.
+  With a wave, the last unit's `emit`/`inline_rc`/`qbe` lie inside it and are shown but not counted again, so the counted phases, `cas_prep`, `cas_post` and the wave never exceed `wall_ms`.
   Unattributed wall time includes scheduling, CAS, and boundaries without measurements.
-  The top five units are ranked by measured work.
+  The top five units are ranked by measured work; each also reports when its emission started and its QBE finished (`start_ms`, `end_ms`, from the driver's start).
   Package-mode paths expose package-level CAS decisions;
   the monolithic Wasm path reports that it runs codegen before its final artifact check.
   A null phase indicates it was skipped or not measured on that path.
