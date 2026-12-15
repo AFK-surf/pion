@@ -1178,6 +1178,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/borrow_oi_nonflat/run_e2e.sh" "$PIONC"
 # `let (a, b, ...) = match` arms writing their tail tuples into stack slots (borrowed-payload escape, early exits, >62 arms; ASan/LSan + Wasm32 + 0 per-arm heap tuples).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/match_let_tuple_fusion/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/flat_array_tuples/run_e2e.sh" "$PIONC"  # shard 0
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/xpkg_transitive_noescape/run_e2e.sh" "$PIONC"  # shard 0
 # #811: in-place `mut` arguments / parameters (zero RC on forwarding; aliasing, rebinding and evaluation-order matrix under ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_arg_inplace/run_e2e.sh" "$PIONC"  # shard 0
 # `mut` parameters forwarded through layers with borrowed lets / match bindings beside them (SSA, --profile=rc, aliasing matrix under ASan/LSan + Wasm32).

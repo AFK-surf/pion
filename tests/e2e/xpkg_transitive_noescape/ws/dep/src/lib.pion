@@ -1,0 +1,161 @@
+///| Four-word key (a `val struct` returned through `%__sret`).
+#derive(Eq)
+pub val struct Key {
+  pub w0 : UInt64
+  pub w1 : UInt64
+  pub w2 : UInt64
+  pub w3 : UInt64
+}
+
+pub fn Key::fill(b : Int) -> Key {
+  let mut w = 0UL
+  for _ in 0..<8 {
+    w = (w << 8) | (b & 255).to_int64().to_uint64()
+  }
+  Key::{ w0: w, w1: w ^ 1UL, w2: w ^ 2UL, w3: w ^ 3UL }
+}
+
+fn put_word(sb : StringBuilder, w : UInt64) -> Unit {
+  for i in 0..<8 {
+    sb.write_byte(((w >> ((7 - i) * 8)) & 255UL).to_int().to_byte())
+  }
+}
+
+fn put_key(sb : StringBuilder, k : Key) -> Unit {
+  put_word(sb, k.w0)
+  put_word(sb, k.w1)
+  put_word(sb, k.w2)
+  put_word(sb, k.w3)
+}
+
+fn put_pair(sb : StringBuilder, a : Key, b : Key) -> Unit {
+  put_key(sb, a)
+  put_key(sb, b)
+}
+
+///| Positive, two hops: every key only reaches `put_key` / `put_word`.
+pub fn address(realm : Key, peer : Key, circuit : Key) -> Bytes {
+  let sb = StringBuilder::with_capacity(96)
+  put_pair(sb, realm, peer)
+  put_key(sb, circuit)
+  sb.to_bytes()
+}
+
+pub struct Holder {
+  pub k : Key
+  pub n : Int
+}
+
+fn hold(k : Key, n : Int) -> Holder {
+  Holder::{ k: k, n: n }
+}
+
+///| Negative: the key escapes into a heap struct one call down.
+pub fn wrap(k : Key, n : Int) -> Holder {
+  hold(k, n)
+}
+
+fn defer(k : Key) -> () -> UInt64 {
+  fn() { k.w1 }
+}
+
+///| Negative: the key escapes into a returned closure one call down.
+pub fn later(k : Key) -> () -> UInt64 {
+  defer(k)
+}
+
+pub val struct Wide {
+  pub k : Key
+  pub tag : String
+  pub a : Int
+  pub b : Int
+  pub c : Int
+  pub d : Int
+  pub e : Int
+}
+
+fn keep_wide(s : Array[Wide], k : Key, i : Int) -> Unit {
+  s.insert(0, Wide::{ k: k, tag: "w" + i.to_string(), a: i, b: i, c: i, d: i, e: i })
+}
+
+///| Negative: the key is stored inside a non-flat element of an array one call down.
+pub fn stash(s : Array[Wide], k : Key, i : Int) -> Unit {
+  keep_wide(s, k, i)
+}
+
+///| Negative: a local closure shadows `put_key`; the key escapes into `kept`.
+pub fn shadowed(kept : Array[Key], k : Key) -> Int {
+  let put_key = fn(sb : StringBuilder, q : Key) -> Unit {
+    kept.push(q)
+    sb.write_byte(1.to_byte())
+  }
+  let sb = StringBuilder()
+  put_key(sb, k)
+  sb.to_bytes().length()
+}
+
+///| Word order.
+pub fn Key::compare(self : Key, o : Key) -> Int {
+  if self.w0 != o.w0 {
+    return if self.w0 < o.w0 { -1 } else { 1 }
+  }
+  if self.w1 != o.w1 {
+    return if self.w1 < o.w1 { -1 } else { 1 }
+  }
+  0
+}
+
+///| Ordered set insert (flat `Array[Key]`: `insert` copies the slots).
+pub fn set_insert(s : Array[Key], k : Key) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s[i].compare(k)
+    if c == 0 {
+      return false
+    }
+    if c > 0 {
+      break
+    }
+    i = i + 1
+  }
+  s.insert(i, k)
+  true
+}
+
+pub fn sorted_keys(keys : Array[(UInt64, UInt64)]) -> Array[Key] {
+  let out : Array[Key] = []
+  for k in keys {
+    let _ = set_insert(out, Key::{ w0: k.0, w1: k.1, w2: k.0 ^ k.1, w3: 7UL })
+  }
+  out
+}
+
+///| Negative: a function-typed package constant wins over the function of the same
+///| name in a bare call, so `poison` reaches the storing closure, not the reader.
+fn mkhold(k : Key, n : Int) -> Int {
+  k.w0.to_int() + n
+}
+
+let mkhold : (Key, Int) -> Holder = fn(k : Key, n : Int) -> Holder { Holder::{ k: k, n: n } }
+
+pub fn poison(k : Key, n : Int) -> Holder {
+  mkhold(k, n)
+}
+
+///| Negative: `Some(..)` / `Ok(..)` build the variant even next to a package `fn Some` /
+///| `fn Ok` that only reads its argument.
+fn Some(k : Key) -> Int {
+  k.w1.to_int()
+}
+
+fn Ok(k : Key) -> Int {
+  k.w2.to_int()
+}
+
+pub fn trap_some(k : Key) -> Option[Key] {
+  Some(k)
+}
+
+pub fn trap_ok(k : Key) -> Result[Key, Int] {
+  Ok(k)
+}
