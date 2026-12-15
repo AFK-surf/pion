@@ -3,7 +3,8 @@
 # needed): a cold cache with a tiny time budget stores the entries it can and
 # declines the rest (exit 75, `.skipped`), a second run completes it, and a
 # fully cached run with an empty Zig cache never makes Zig build a library;
-# pull requests (PION_CI_ZIG_MISS=skip) never build one either; the final
+# pull requests (PION_CI_ZIG_MISS=skip) never build one either, and link a
+# changed link line from the entry with the same libraries; the final
 # link's line is found after Zig's own linker runs, and concurrent stores of
 # one key all succeed.
 # usage: sh scripts/test-ci-zig-libcache.sh
@@ -27,6 +28,8 @@ if a == ["version"]:
     print("0.0.0-fake"); sys.exit(0)
 assert a[0] in ("cc", "c++"), a
 a = a[1:]
+if "-Wl,--bogus" in a:
+    print("error: unsupported linker arg: --bogus", file=sys.stderr); sys.exit(1)
 nostd = "-nostdlib" in a
 out = a[a.index("-o") + 1]
 target = a[a.index("-target") + 1]
@@ -47,7 +50,7 @@ if not nostd:
     d = os.path.join(gc, "o", "fake-" + target)
     if not os.path.isdir(d):
         time.sleep(float(os.environ.get("FAKE_BUILD_SECONDS", "0")))
-        os.makedirs(d, exist_ok=True)  # (concurrent links: case 5)
+        os.makedirs(d, exist_ok=True)  # (concurrent links: case 6)
         for n in ("crt1.o", "libc.a"):
             open(os.path.join(d, n), "w").write("%s %s\n" % (target, n))
         open(os.environ["FAKE_BUILDS"], "a").write(target + "\n")
@@ -127,7 +130,35 @@ link PION_CI_ZIG_MISS=skip t-b "$TMP/b4" 2>"$TMP/err" || fail "full hit b: $(cat
 cmp -s "$TMP/a2" "$TMP/a4" && cmp -s "$TMP/b3" "$TMP/b4" || fail "cached outputs differ"
 [ ! -d "$ZIG_GLOBAL_CACHE_DIR/o" ] || fail "Zig cache written on a full hit"
 
-# 5. Several links store the same key at once (parallel targets): all
+# 5. Pull request, the link line changed (linker flags only): no exact
+# entry, so it links from the entry with the same libraries (not SKIPPED);
+# a flag Zig rejects fails the link and marks the step failed; other
+# libraries still skip.
+export ZIG_GLOBAL_CACHE_DIR="$TMP/zc5"
+B0="$(builds)"
+link_flags() {
+  # link_flags <flag> <target> <out>
+  env PION_CI_ZIG_MISS=skip python3 -I "$ROOT_DIR/scripts/ci-zig-libcache.py" "$TMP/zig" "$CACHE" cc -target "$2" "$TMP/main.o" "$1" -lm -o "$3"
+}
+link_flags -Wl,--as-needed t-a "$TMP/a5" 2>"$TMP/err" || fail "same-libs link: $(cat "$TMP/err")"
+grep -q 'linked from entry .* with the same libraries' "$TMP/err" || fail "want a same-libs link: $(cat "$TMP/err")"
+cmp -s "$TMP/a2" "$TMP/a5" || fail "same-libs link output differs"
+set +e
+link_flags -Wl,--bogus t-a "$TMP/a5b" 2>"$TMP/err"
+rc=$?
+set -e
+[ "$rc" = 1 ] && grep -q 'unsupported linker arg: --bogus' "$TMP/err" || fail "rejected flag: exit $rc $(cat "$TMP/err")"
+grep -q 'failed (exit 1) from entry' "$CACHE/.same-libs-failed" || fail "no .same-libs-failed marker"
+[ ! -e "$CACHE/.skipped" ] || fail "a same-libs failure wrote .skipped"
+set +e
+link_flags -Wl,--as-needed t-c "$TMP/c5" 2>"$TMP/err"
+rc=$?
+set -e
+[ "$rc" = 75 ] || fail "other libraries: exit $rc $(cat "$TMP/err")"
+[ "$(builds)" = "$B0" ] || fail "a same-libs link built a library"
+rm -f "$CACHE/.skipped" "$CACHE/.same-libs-failed"
+
+# 6. Several links store the same key at once (parallel targets): all
 # succeed, one entry is kept.
 export ZIG_GLOBAL_CACHE_DIR="$TMP/zc4"
 CACHE="$TMP/libcache-race"
@@ -144,7 +175,7 @@ done
 [ "$(grep -l 'stored .*verified' "$TMP"/err-r* | wc -l | tr -d ' ')" = 1 ] || fail "want exactly one store: $(cat "$TMP"/err-r*)"
 for i in 2 3 4; do cmp -s "$TMP/r1" "$TMP/r$i" || fail "concurrent outputs differ"; done
 
-# 6. scripts/ci-cross-zig.sh at PION_CI_ZIG_DEADLINE (Linux hosts: it skips
+# 7. scripts/ci-cross-zig.sh at PION_CI_ZIG_DEADLINE (Linux hosts: it skips
 # elsewhere): a step still running is killed; after a cold library build in
 # the job it is SKIPPED (and leaves no half-made entry), otherwise it fails.
 case "$(uname -s):$(uname -m)" in
@@ -183,7 +214,7 @@ EOF2
   [ ! -e "$TMP/dl2-prep/SKIPPED-$ZWIN" ] || fail "a failed step wrote SKIPPED-$ZWIN"
   [ $(( $(date +%s) - T0 )) -lt 20 ] || fail "the deadline did not stop the steps"
 fi
-# 7. A partial cache remains restorable but cannot suppress the next main build.
+# 8. A partial cache remains restorable but cannot suppress the next main build.
 (
   cd "$TMP"
   export HOME="$TMP" GITHUB_OUTPUT="$TMP/digest"
@@ -238,4 +269,4 @@ for block in blocks:
 print("[PASS] Zig restore prefers full caches and guards against partial replacement")
 PY
 echo "[PASS] Zig cache keys distinguish complete prep and E2E from partial fills"
-echo "[PASS] ci-zig-libcache self-test: PR skip, budgeted partial fill, completion, full hit without builds, internal linker lines, concurrent stores${ZHOST:+, deadline kill (SKIPPED after a cold build, else FAIL)}"
+echo "[PASS] ci-zig-libcache self-test: PR skip, budgeted partial fill, completion, full hit without builds, same-libs link of a changed link line, internal linker lines, concurrent stores${ZHOST:+, deadline kill (SKIPPED after a cold build, else FAIL)}"

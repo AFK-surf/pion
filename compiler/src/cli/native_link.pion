@@ -3504,7 +3504,7 @@ fn drv_effective_link_context_key(
     // content (an archive or one object, which decides whether the link
     // really repeats it) is keyed on its own (`|rt:`).
     drv_push_rt_rescan(eff, qbe_target, "<libpionrt.a>", true, opts)
-    drv_push_libm(eff, qbe_target)
+    drv_push_libm(eff, qbe_target, opts.flags)
     if drv_target_is_windows(qbe_target) {
       eff.push("-lws2_32")
       eff.push("-Wl,--stack,16777216")
@@ -6063,7 +6063,7 @@ fn drv_link_shared_lib(
     }
     if !drv_target_is_apple(qbe_target) {
       drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
-      drv_push_libm(ld_argv, qbe_target)
+      drv_push_libm(ld_argv, qbe_target, opts.flags)
       if drv_target_is_windows(qbe_target) {
         ld_argv.push("-lws2_32")
       } else if !drv_target_is_android(qbe_target) {
@@ -6577,7 +6577,7 @@ fn drv_link_objects_to(
       }
       if !drv_target_is_apple(qbe_target) {
         drv_push_rt_rescan(ld_argv, qbe_target, rt_lib, drv_file_is_archive(world, rt_lib), opts)
-        drv_push_libm(ld_argv, qbe_target)
+        drv_push_libm(ld_argv, qbe_target, opts.flags)
         if drv_target_is_windows(qbe_target) {
           ld_argv.push("-lws2_32")
           // MinGW-w64 defaults the main thread to a 1 MB stack (macOS/Linux: 8 MB);
@@ -6994,18 +6994,23 @@ fn drv_ws_spec_unescape(s : String) -> String {
 
 ///|
 /// Appends libm to a GNU-style (non-Apple, non-MSVC) link line. ELF targets
-/// link it as needed inside a pushed linker state: `libpionrt.a` keeps its
-/// libm callers in their own member `pion_math.o` (`runtime/pion_math.c`), so a
-/// program that reaches no libm function gets no `DT_NEEDED libm.so.6`, and the
-/// `--as-needed` state of the user's `flags` and of the libraries after it is
-/// left as it was. MinGW's `libm.a` is a static stub: a plain `-lm`.
-fn drv_push_libm(argv : Array[String], qbe_target : String) -> Unit {
+/// link it as needed: `libpionrt.a` keeps its libm callers in their own member
+/// `pion_math.o` (`runtime/pion_math.c`), so a program that reaches no libm
+/// function gets no `DT_NEEDED libm.so.6`. Only `-lpthread` and the driver's
+/// own libraries follow, and they see the `--as-needed` state the user's
+/// `flags` left: it is restored by hand rather than with
+/// `--push-state`/`--pop-state`, which Zig's linker driver rejects
+/// (`zig cc`, `SPEC.md` §6.1). MinGW's `libm.a` is a static stub: a plain
+/// `-lm`.
+fn drv_push_libm(argv : Array[String], qbe_target : String, flags : Array[String]) -> Unit {
   if drv_target_is_windows(qbe_target) {
     argv.push("-lm")
-  } else {
-    argv.push("-Wl,--push-state,--as-needed")
+  } else if drv_flags_wl_last_on(flags, "as-needed", "no-as-needed") {
     argv.push("-lm")
-    argv.push("-Wl,--pop-state")
+  } else {
+    argv.push("-Wl,--as-needed")
+    argv.push("-lm")
+    argv.push("-Wl,--no-as-needed")
   }
 }
 
@@ -7016,10 +7021,11 @@ fn drv_push_libm(argv : Array[String], qbe_target : String) -> Unit {
 /// `ld.bfd`) takes only the members referenced so far: a C object or library
 /// that calls a runtime function no Pion code reached (the `pion_math_*`
 /// wrappers, their own member `pion_math.o`) needs this second scan. Only an
-/// archive is repeated (an object runtime would be defined twice), inside a
-/// pushed `--no-whole-archive` state on ELF so a `--whole-archive` left open by
-/// `flags` cannot pull in every member. Without such inputs the line is
-/// unchanged. `is_archive` comes from the file's magic (`drv_file_is_archive`),
+/// archive is repeated (an object runtime would be defined twice); a
+/// `--whole-archive` left open by `flags` is closed around it on ELF, so it
+/// cannot pull in every member, and reopened after it, as `--push-state` /
+/// `--pop-state` would (Zig's linker driver rejects those). Without such
+/// inputs the line is unchanged. `is_archive` comes from the file's magic (`drv_file_is_archive`),
 /// never its name: a `PION_RT_LIB` archive may have any suffix.
 fn drv_push_rt_rescan(
   argv : Array[String],
@@ -7036,11 +7042,54 @@ fn drv_push_rt_rescan(
   }
   if drv_target_is_windows(qbe_target) {
     argv.push(rt_lib)
-  } else {
-    argv.push("-Wl,--push-state,--no-whole-archive")
+  } else if drv_flags_wl_last_on(opts.flags, "whole-archive", "no-whole-archive") {
+    argv.push("-Wl,--no-whole-archive")
     argv.push(rt_lib)
-    argv.push("-Wl,--pop-state")
+    argv.push("-Wl,--whole-archive")
+  } else {
+    argv.push(rt_lib)
   }
+}
+
+///|
+/// Whether the user's link `flags` leave the linker option `on` in force: its
+/// last occurrence among their linker tokens (`-Wl,a,b` and `-Xlinker a`,
+/// spelled `--on` or `-on`) comes after the last `off`. Neither means off,
+/// the linker's default for `as-needed` and `whole-archive`.
+fn drv_flags_wl_last_on(flags : Array[String], on : String, off : String) -> Bool {
+  let mut state = false
+  let mut i = 0
+  while i < flags.length() {
+    let fl = flags[i]
+    if fl == "-Xlinker" && i + 1 < flags.length() {
+      i = i + 1
+      let tok = flags[i]
+      if tok == "--" + on || tok == "-" + on {
+        state = true
+      } else if tok == "--" + off || tok == "-" + off {
+        state = false
+      }
+    } else if drv_starts_with(fl, "-Wl,") {
+      let body = slice_str(fl, 4, fl.length())
+      let n = body.length()
+      let mut start = 0
+      let mut j = 0
+      while j <= n {
+        if j == n || str_code_at(body, j) == 44 {
+          let tok = slice_str(body, start, j)
+          if tok == "--" + on || tok == "-" + on {
+            state = true
+          } else if tok == "--" + off || tok == "-" + off {
+            state = false
+          }
+          start = j + 1
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  state
 }
 
 ///|
