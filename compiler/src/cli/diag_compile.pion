@@ -18,6 +18,10 @@ struct DrvCompileDiag {
   /// Phase that receives the driver time between two spans ("" for none).
   mut gap_phase : String
   wave : DrvCompileWave
+  /// A manifest workspace build (`drv_diag_workspace_begin`): the report adds
+  /// the `ws_*` stages and `workspace_objects` becomes an overview total that
+  /// `unattributed_ms` does not count.
+  mut workspace : Bool
 }
 
 ///| The parallel unit wave of a multi-unit native build, as the driver saw it.
@@ -57,6 +61,7 @@ fn drv_diag_compile_new(world : World, path : String) -> Option[DrvCompileDiag] 
     wave: DrvCompileWave::{
       seen: false, start: 0L, end: 0L, mode: "", workers: 0, emitters: 0, units: 0, fork_setup: 0L, pin: 0L,
     },
+    workspace: false,
   })
 }
 
@@ -503,6 +508,132 @@ fn drv_diag_phase(world : World, diag : Option[DrvCompileDiag], phase : String, 
 }
 
 ///|
+/// Adds the elapsed time since `start` to `phase` as an overview total: it
+/// neither takes the gap before it nor moves the span mark, so a total that
+/// encloses measured spans (`workspace_objects`) never swallows their gaps.
+fn drv_diag_total(world : World, diag : Option[DrvCompileDiag], phase : String, start : Int64) -> Unit {
+  match diag {
+    Some(d) => drv_diag_add(d, phase, drv_diag_elapsed(start, clock_monotonic_us() / 1000L))
+    None => ()
+  }
+}
+
+///|
+/// Starts the accounting of a manifest workspace build: driver gaps up to the
+/// package wave go to `cas_prep`, and the report lists the `ws_*` stages.
+fn drv_diag_workspace_begin(diag : Option[DrvCompileDiag]) -> Unit {
+  match diag {
+    Some(d) => d.workspace = true
+    None => ()
+  }
+  drv_diag_gaps(diag, "cas_prep")
+}
+
+///|
+/// `--diag-compile` state of a workspace package wave, built only when
+/// `--diag-compile` is on (`drv_diag_ws_begin`). Per package in topological
+/// order, the monotonic ms of its first dispatch, of its SSA being ready (its
+/// dependents unlocked) and of its last object (0 when unseen); the emit mode
+/// (`ws_fork_pool`, `ws_workers`, `ws_serial`), the fork pool size and the peak
+/// of concurrent workers over the DAG and the QBE after it (1 for the driver
+/// thread alone).
+struct DrvWsDiagState {
+  t_start : Array[Int64]
+  t_ssa : Array[Int64]
+  t_obj : Array[Int64]
+  mut mode : String
+  mut emitters : Int
+  mut workers : Int
+}
+
+///|
+/// Stamps package `idx` now (`first`: only when not stamped yet).
+fn drv_ws_diag_mark(times : Array[Int64], idx : Int, first : Bool) -> Unit {
+  if idx >= 0 && idx < times.length() && (!first || times[idx] == 0L) {
+    times[idx] = clock_monotonic_us() / 1000L
+  }
+}
+
+///|
+/// Opens the package wave of a workspace build of `n` packages: None (and
+/// nothing timed) without `--diag-compile`.
+fn drv_diag_ws_begin(world : World, diag : Option[DrvCompileDiag], n : Int) -> Option[DrvWsDiagState] {
+  match diag {
+    None => None
+    Some(_) => {
+      drv_diag_wave_begin(diag, drv_diag_now(world, diag), 0)
+      drv_diag_wave_mode(diag, "ws_serial", 1, 0, 0L)
+      let st = DrvWsDiagState::{ t_start: [], t_ssa: [], t_obj: [], mode: "ws_serial", emitters: 0, workers: 1 }
+      let mut i = 0
+      while i < n {
+        st.t_start.push(0L)
+        st.t_ssa.push(0L)
+        st.t_obj.push(0L)
+        i = i + 1
+      }
+      Some(st)
+    }
+  }
+}
+
+///|
+/// Closes the package wave (success or failure): every package that compiled
+/// (dispatched, then its SSA ready) becomes a unit whose `emit` is dispatch to
+/// SSA ready (front end, emission and inline RC, as the driver observed them)
+/// and whose `qbe` is SSA ready to its last object (0 when none was recorded);
+/// the driver time after the wave goes to `cas_post`.
+fn drv_diag_ws_close(
+  diag : Option[DrvCompileDiag],
+  ws : Option[DrvWsDiagState],
+  nodes : Array[PkgNodeInput],
+  order : Array[Int],
+) -> Unit {
+  let st = match ws {
+    Some(v) => v
+    None => return
+  }
+  let d = match diag {
+    Some(v) => v
+    None => return
+  }
+  let mut units = 0
+  let mut i = 0
+  while i < order.length() && i < st.t_start.length() {
+    let t0 = st.t_start[i]
+    let t1 = st.t_ssa[i]
+    if t0 > 0L && t1 >= t0 {
+      units = units + 1
+      let t2 = if st.t_obj[i] > t1 { st.t_obj[i] } else { t1 }
+      d.units.push(DrvCompileUnitDiag::{
+        name: nodes[order[i]].declared_name, emit: t1 - t0, rc: 0L, qbe: t2 - t1, completed: t2 * 1000L,
+        start: t0,
+      })
+    }
+    i = i + 1
+  }
+  d.wave.units = units
+  drv_diag_wave_mode(diag, st.mode, if st.workers > 0 { st.workers } else { 1 }, st.emitters, 0L)
+  drv_diag_wave_end(diag, "cas_post")
+}
+
+///|
+/// Adds the driver time since the last span to the active gap phase and moves
+/// the gap accounting on to `next` ("" ends it).
+fn drv_diag_gap_close(diag : Option[DrvCompileDiag], next : String) -> Unit {
+  match diag {
+    Some(d) => {
+      let now = clock_monotonic_us() / 1000L
+      if d.gap_phase != "" && d.mark > 0L && now > d.mark {
+        drv_diag_add(d, d.gap_phase, now - d.mark)
+        d.mark = now
+      }
+      d.gap_phase = next
+    }
+    None => ()
+  }
+}
+
+///|
 fn drv_diag_frontend(world : World, diag : Option[DrvCompileDiag]) -> Option[(String) -> Unit] {
   match diag {
     None => None
@@ -659,6 +790,12 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     "wasm_prepare", "wasm_outline", "wasm_compile", "workspace_objects", "serial_emit_and_rc", "link",
     "cas_prep", "cas_post",
   ]
+  if d.workspace {
+    names.push("ws_load")
+    names.push("ws_cstub_plan")
+    names.push("ws_embed")
+    names.push("ws_cstub_finish")
+  }
   // A measured wave already holds every unit's emit, inline-RC and QBE time:
   // the last unit's phases stay visible but are not counted a second time.
   let wave = d.wave.seen
@@ -686,7 +823,9 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
     out.write_string("\n    " + json_quote(phase) + ":")
     match value {
       Some(ms) => {
-        if !(wave && from_tail) {
+        // `workspace_objects` of a workspace build encloses the `ws_*`
+        // stages and the wave: an overview total, never counted twice.
+        if !(wave && from_tail) && !(d.workspace && phase == "workspace_objects") {
           covered = covered + ms
         }
         let pct = if wall > 0L { ms * 100L / wall } else { 0L }
@@ -726,7 +865,9 @@ fn drv_diag_compile_report(world : World, d : DrvCompileDiag, target : String, o
   if tail is Some(unit) {
     out.write_string(",\n    \"tail_unit\":" + json_quote(drv_diag_cap_label(unit.name, 512)))
   }
-  let model = if wave {
+  let model = if d.workspace {
+    "workspace: observed stages (ws_*, link or the Wasm stages), driver gaps (cas_prep, cas_post) and the package wave (DAG plus remaining QBE); workspace_objects is their overview total and not counted; units are compiled packages; null is unobserved"
+  } else if wave {
     "observed serial stages, driver gaps (cas_prep, cas_post) and the parallel unit wave; tail unit phases lie inside the wave; null is unobserved"
   } else {
     "observed serial stages plus last completed measured unit; null is unobserved"

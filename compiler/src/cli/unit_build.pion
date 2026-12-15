@@ -65,8 +65,15 @@ fn drv_build_wasm_targets_ex(
         } else {
           []
         }
+        // `--diag-compile`: `ws_load`, the package wave and the driver gaps
+        // around them tile the build up to the Wasm stages, which follow.
+        drv_diag_workspace_begin(diag)
+        let load_started = drv_diag_now(world, diag)
         let ws = match drv_load_workspace_roots_target(world, root_dir, wasm_roots, locked, offline, web_rt_dst, "wasm32", 0) {
-          Err(e) => return Err(e)
+          Err(e) => {
+            drv_diag_phase(world, diag, "ws_load", load_started)
+            return Err(e)
+          }
           Ok(v) => v
         }
         let nodes = ws.nodes
@@ -75,12 +82,16 @@ fn drv_build_wasm_targets_ex(
           let mut ci = 0
           while ci < nodes.length() {
             match drv_check_web_rt_loaded_paths(world, web_rt_dst, nodes[ci].paths) {
-              Err(e) => return Err(e)
+              Err(e) => {
+                drv_diag_phase(world, diag, "ws_load", load_started)
+                return Err(e)
+              }
               Ok(_) => ()
             }
             ci = ci + 1
           }
         }
+        drv_diag_phase(world, diag, "ws_load", load_started)
         let names : Array[String] = []
         let dep_lists : Array[Array[String]] = []
         let mut ni = 0
@@ -98,6 +109,7 @@ fn drv_build_wasm_targets_ex(
         let wasm_fp = drv_compute_self_fp(world, "wasm32-v3")
         let pin = drv_cas_pin_open(world, cache_dir)
         pin.handoff = caller_pin
+        let diag_ws = drv_diag_ws_begin(world, diag, n)
         let dag = match drv_ws_run_dag(
           world,
           nodes,
@@ -120,13 +132,16 @@ fn drv_build_wasm_targets_ex(
           None,
           init_symbol=init_symbol,
           offline=offline,
+          diag_ws=diag_ws,
         ) {
           Err(e) => {
+            drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
             drv_cas_pin_close(world, pin)
             return Err(e)
           }
           Ok(v) => v
         }
+        drv_diag_ws_close(diag, diag_ws, nodes, topo.order)
         let pkg_ssa_paths = dag.pkg_ssa_paths
         let pkg_ssa_mem = dag.pkg_ssa_mem
         let new_keys : Array[String] = []
@@ -351,6 +366,10 @@ fn drv_build_wasm_targets_ex(
           drv_embed_wasm_blobs(dag.pkg_embed[wbi], ws_blobs)
           wbi = wbi + 1
         }
+        // The driver time since the wave is `cas_post`; the Wasm stages below
+        // are measured on their own (`drv_diag_wasm_stage`), so the gap
+        // accounting stops here and never counts them a second time.
+        drv_diag_gap_close(diag, "")
         let t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
         let wasm_res = if trace_time || diag is Some(_) {
           emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
@@ -4029,6 +4048,10 @@ fn drv_build_targets_with_pin_pools(
         let cache_dir = drv_resolve_cache_dir(world)
         let pin = drv_cas_pin_open(world, cache_dir)
         pin.handoff = caller_pin
+        // `--diag-compile`: the workspace stages (`ws_*`), the package wave and
+        // the driver gaps between them tile the build; `workspace_objects`
+        // stays their overview total (`drv_diag_total`).
+        drv_diag_workspace_begin(diag)
         let workspace_started = drv_diag_now(world, diag)
         let built = match drv_build_workspace_objects_entry(
           world,
@@ -4062,7 +4085,7 @@ fn drv_build_targets_with_pin_pools(
           }
           Ok(v) => v
         }
-        drv_diag_phase(world, diag, "workspace_objects", workspace_started)
+        drv_diag_total(world, diag, "workspace_objects", workspace_started)
         if emit_obj_path != "" && built.obj_paths.length() != 1 {
           drv_cas_pin_close(world, pin)
           return Err(

@@ -1048,6 +1048,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$
 # P124: counted-fill length immediate for fresh local Array[Int] (qbe_record_counted_fill; 18 programs in --release and dev: immediate-only bounds checks for single / multi-array / empty fills, header length kept on alias, push, pop, capturing closure, mut and call arguments, shadowing incl. inside a while body that reads the outer array first; exact exit / stdout / stderr vs a plain-array reference incl. SIGABRT traps at -1, 37, 100 and 0 of 0).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_counted_array_length/run_e2e.sh" "$PIONC"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC"  # shard 0
+# `--diag-compile` on a manifest workspace with c_sources: ws_* stages, package wave and compiled packages as units (cold --jobs 1 / 4, warm).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile_workspace/run_e2e.sh" "$PIONC"  # shard 1
 # Parallel Pass 3 of a full multi-file unit build: pool vs --jobs 1 vs serial (bytes, diagnostics, no publication on errors, incremental edit).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/parallel_pass3_parity/run_e2e.sh" "$PIONC"  # shard 1
 # Selective warm rebuilds: clean files' generic bodies (trait bounds, static trait methods, inherent generic methods, `impl[T : Eq] Eq`, cross-file generic chains) monomorphized in dirty units, binary = fresh --jobs 1 build.

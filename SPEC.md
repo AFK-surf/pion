@@ -3243,6 +3243,17 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   A multi-unit native build that compiles missed units in parallel reports `parallel_wave`: its wall time and offsets (`ms`, `start_ms`, `end_ms`), the mode (`fork` for copy-on-write emit processes, `thread` when units emit on the driver thread, including `PION_NO_FORK_EMIT=1`, `serial` for a lone unit), the QBE worker count (`workers`), forked emitters (`emitters`), missed and measured units, the fork setup and chunk pin/publish time inside the wave (`fork_setup_ms`, `pin_ms`), and the emit, inline-RC and QBE time summed over every measured unit (`cpu_emit_ms`, `cpu_rc_ms`, `cpu_qbe_ms`);
   otherwise it is null.
   With a wave, the last unit's `emit`/`inline_rc`/`qbe` lie inside it and are shown but not counted again, so the counted phases, `cas_prep`, `cas_post` and the wave never exceed `wall_ms`.
+  A manifest workspace build adds the stage `ws_load` (loading the workspace and its dependency graph) and, on native targets, `ws_cstub_plan` (the `c_sources` CAS lookups and the start of their parallel runner before the package DAG), `ws_embed` (the objects of compile-time blobs) and `ws_cstub_finish` (waiting for or compiling the `c_sources` and resource objects);
+  stages a build did not run are null, and a stage that fails is still recorded up to the failure.
+  Its `parallel_wave` is the package DAG plus, on native targets, the QBE left after it, closed on success and on failure alike.
+  `mode` says how packages were emitted: `ws_fork_pool` when any went to the copy-on-write fork pool, otherwise `ws_workers` when any went to a spawned worker process, otherwise `ws_serial` (all on the driver thread, including a warm build that compiles nothing);
+  `workers` is the peak of concurrent package and QBE workers over the DAG and the QBE after it, and 1 when only the driver thread worked;
+  `emitters` is the largest fork pool size (0 without one).
+  Its units are the packages that compiled (dispatched and their SSA ready), each with `emit_ms` from dispatch to SSA ready (front end, emission and inline RC as the driver observed them, `inline_rc_ms` 0) and `qbe_ms` from SSA ready to its last object: when that object came from the QBE after the DAG, its end is when the sequential QBE published it, or when the whole parallel QBE pool did;
+  a Wasm package has `qbe_ms` 0.
+  Driver gaps before the wave count as `cas_prep` and after it as `cas_post` (on Wasm up to the Wasm stages, which are measured on their own);
+  `workspace_objects` (native only) remains the overview total of the native stages and the wave and is not counted, so the counted phases still never exceed `wall_ms`.
+  Without `--diag-compile` none of this is timed or allocated.
   Unattributed wall time includes scheduling, CAS, and boundaries without measurements.
   The top five units are ranked by measured work; each also reports when its emission started and its QBE finished (`start_ms`, `end_ms`, from the driver's start).
   Package-mode paths expose package-level CAS decisions;
