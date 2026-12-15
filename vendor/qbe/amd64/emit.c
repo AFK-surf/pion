@@ -511,6 +511,14 @@ emitins(Ins i, E *e)
 			break;
 		}
 		goto Table;
+	case Obswap:
+		/* bswap is 2-address: copy the source first, so a
+		 * source register still live after it is untouched. */
+		assert(isreg(i.to));
+		if (!req(i.to, i.arg[0]))
+			emitcopy(i.to, i.arg[0], i.cls, e);
+		emitf("bswap%k %=", &i, e);
+		break;
 	case Oneg:
 		if (!req(i.to, i.arg[0]))
 			emitcopy(i.to, i.arg[0], i.cls, e);
@@ -1403,6 +1411,7 @@ z_ins_reads(const Fn *fn, const Ins *i)
 	case Osalloc:
 	case Oswap:
 	case Oadd: case Osub: case Oneg: case Omul: case Osqrt:
+	case Obswap:
 	case Oand: case Oor: case Oxor:
 	case Oxcmp: case Oxtest:
 	case Oxbsf: case Oxbsr:
@@ -1468,6 +1477,7 @@ z_ins_may_write(const Ins *i, uint32_t caller_mask)
 	case Oaddr:
 	case Osalloc:
 	case Oadd: case Osub: case Oneg: case Omul: case Osqrt:
+	case Obswap:
 	case Oand: case Oor: case Oxor:
 	case Oshl: case Oshr: case Osar: case Oror:
 	case Oxcmp: case Oxtest:
@@ -1511,7 +1521,7 @@ z_ins_must_write(const Ins *i)
 	case Oaddr:
 	case Oextsb: case Oextub: case Oextsh: case Oextuh:
 	case Oextsw: case Oextuw: case Ostosi: case Odtosi: case Ocast:
-	case Oadd: case Osub: case Oneg: case Omul:
+	case Oadd: case Osub: case Oneg: case Omul: case Obswap:
 	case Oand: case Oor: case Oxor:
 	case Oshl: case Oshr: case Osar: case Oror:
 		return z_gpr_bit(i->to.val);

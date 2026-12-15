@@ -662,6 +662,7 @@ sel(Ins i, Blk *b, Ins *ip, AddrNums *tn, Fn *fn)
 	case Oadd:
 	case Osub:
 	case Oneg:
+	case Obswap:
 	case Omul:
 	case Oand:
 	case Oor:

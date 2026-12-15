@@ -146,6 +146,15 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 				x++;
 		break;
 	}
+	case Obswap: {
+		/* Byte reversal of the low 4 (w) or 8 (l) bytes. */
+		uint n = w ? 8 : 4, j;
+		uint64_t v = l.u;
+		x = 0;
+		for (j = 0; j < n; j++, v >>= 8)
+			x = x << 8 | (v & 0xff);
+		break;
+	}
 	case Oextsb: x = (int8_t)l.u;   break;
 	case Oextub: x = (uint8_t)l.u;  break;
 	case Oextsh: x = (int16_t)l.u;  break;

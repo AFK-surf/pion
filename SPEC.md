@@ -382,6 +382,7 @@ compiler/
     or 1-arg positional / `chars=` / `chars~` UTF-8 codepoint trim matching `String::trim(chars)`) share the original `owner` with zero byte copy (strict `0 <= start <= end <= len` bounds checks). `StrView` provides `length`,
     `is_empty`, `code_unit_at`/`v[i]`, `subview`, `trim`, `starts_with`, `ends_with`, `eq_str`, `index_of_byte`, `to_double`, `to_string`;
     `BytesView` provides `length`, `is_empty`, `bv[i]`, `read_i8`, `read_u8`, `read_i16_le`/`read_i16_be`, `read_u16_le`/`read_u16_be`, `read_i32_le`/`read_i32_be`, `read_u32_le`/`read_u32_be`, `read_i64_le`/`read_i64_be`, `read_u64_le`/`read_u64_be`, `read_f32_le`/`read_f32_be`, `read_f64_le`/`read_f64_be`, `blit_to(dst, src_off, dst_off, len)`, `subview`, `to_bytes`, `to_string` (all binary reads are overflow-safe bounds-checked;
+    a wide read's check is one branch, out of range iff the sign bit of `idx | (len - w) | (len - w - idx)` is set, and on Native a big-endian read is one QBE `bswap` (`w` / `l`: amd64 `bswap`, ARM64 `rev`, RV64 a SWAR sequence) after the load, while Wasm32 keeps a shift / mask swap;
     `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`,
     and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`,
     `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise),
@@ -1259,6 +1260,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 
 - **Subset.** `ir.pion`: integer `w` / `l` values (a `w` value is kept zero-extended), `par`, unary / binary operators with `vendor/qbe/fold.c` semantics (`div` / `udiv` / `rem` / `urem` trap on 0 and on `MIN / -1`), loads / stores of 1 / 2 / 4 / 8 bytes, calls, `alloc`, phis, `jmp` / `jnz` / `ret` / `hlt`.
   The front end accepts `umulh` only as `=l umulh`, which returns the high 64 bits of the unsigned 128-bit product of two 64-bit operands.
+  It reads `bswap` (`w` / `l`, the low 4 / 8 bytes reversed) as that definition written out in shifts, `and`s and `or`s into temporaries that QBE text cannot name, so the validator has no byte-swap operator of its own.
   The validator folds constants and orders operands by commutativity without reassociating `umulh`.
   The front end skips functions that use anything outside this subset.
 - **Refinement.** Every terminating execution of the source with a result (return value or `hlt`, plus the final world after its loads / stores / calls / allocs) is matched by an execution of the target with the same result.

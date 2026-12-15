@@ -163,6 +163,7 @@ amd64_w32_update(const Ins *i, uint32_t mask)
 	case Oadd:
 	case Osub:
 	case Oneg:
+	case Obswap:
 	case Oand:
 	case Oor:
 	case Oxor:

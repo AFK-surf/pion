@@ -386,7 +386,15 @@ fn is_bytes_read_method(method_name : String) -> Bool {
 }
 
 ///|
+/// Byte-reverses the `w` value `raw`: one QBE `bswap` (amd64 `bswap`, arm64
+/// `rev`) natively; Wasm32 has no byte-swap instruction, so it keeps the
+/// shift / mask form.
 fn qbe_emit_bswap32(g : QbeGen, raw : String) -> String {
+  if !g.target_wasm {
+    let sw = qbe_tmp(g)
+    qbe_emit(g, sw + " =w bswap " + raw)
+    return sw
+  }
   let b0 = qbe_tmp(g)
   let t1 = qbe_tmp(g)
   let b1 = qbe_tmp(g)
@@ -472,9 +480,14 @@ fn qbe_is_bce_inline_builtin(bn : String) -> Bool {
 }
 
 ///|
-/// The exact `read_*` bounds check against a byte length `blen` (`l`):
-/// `il >=u blen` for 1 byte, otherwise `blen < width` or `il >u blen - width`,
-/// each calling `$pion_panic_oob(il, blen)`.
+/// The exact `read_*` bounds check against a byte length `blen` (`l`, a
+/// length in `[0, 2^62]`), one branch calling `$pion_panic_oob(il, blen)`:
+/// `il >=u blen` for 1 byte; otherwise, with `max = blen - width`, the offset
+/// is out of bounds iff `il < 0`, `max < 0` or `max - il < 0`, so iff the sign
+/// bit of `(il | max) | (max - il)` is set. `max` cannot overflow, and once
+/// `il` and `max` are non-negative neither can `max - il`, whatever the width
+/// of `il`. `il | max` and `max - il` are independent, so the dependency chain
+/// to the branch is two operations deep.
 fn qbe_emit_bytes_read_check(g : QbeGen, pfx : String, width : Int, il : String, blen : String) -> Unit {
   if width == 1 {
     let oob = qbe_tmp(g)
@@ -488,17 +501,18 @@ fn qbe_emit_bytes_read_check(g : QbeGen, pfx : String, width : Int, il : String,
     qbe_emit_lbl(g, l_ok)
   } else {
     let ws = width.to_string()
-    let too_short = qbe_tmp(g)
     let l_oob = qbe_lbl(g, pfx + ws + "_oob")
-    let l_chk = qbe_lbl(g, pfx + ws + "_chk")
     let l_ok = qbe_lbl(g, pfx + ws + "_ok")
-    qbe_emit(g, too_short + " =w csltl " + blen + ", " + ws)
-    qbe_emit_term(g, "jnz " + too_short + ", " + l_oob + ", " + l_chk)
-    qbe_emit_lbl(g, l_chk)
     let max_off = qbe_tmp(g)
+    let rem = qbe_tmp(g)
+    let c0 = qbe_tmp(g)
+    let comb = qbe_tmp(g)
     let oob = qbe_tmp(g)
     qbe_emit(g, max_off + " =l sub " + blen + ", " + ws)
-    qbe_emit(g, oob + " =w cugtl " + il + ", " + max_off)
+    qbe_emit(g, rem + " =l sub " + max_off + ", " + il)
+    qbe_emit(g, c0 + " =l or " + il + ", " + max_off)
+    qbe_emit(g, comb + " =l or " + c0 + ", " + rem)
+    qbe_emit(g, oob + " =w csltl " + comb + ", 0")
     qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
     qbe_emit_lbl(g, l_oob)
     qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + blen + ")")
@@ -573,6 +587,15 @@ fn qbe_emit_bytes_read_at(g : QbeGen, dp : String, method_name : String, il : St
     let vw = qbe_tmp(g)
     qbe_emit(g, vw + " =w loaduh " + ep)
     vw
+  } else if (method_name == "read_i16_be" || method_name == "read_u16_be") && !g.target_wasm {
+    // `bswap` moves the two loaded bytes, swapped, to the top 16 bits.
+    let raw = qbe_tmp(g)
+    let sw = qbe_tmp(g)
+    let vw = qbe_tmp(g)
+    qbe_emit(g, raw + " =w loaduh " + ep)
+    qbe_emit(g, sw + " =w bswap " + raw)
+    qbe_emit(g, vw + (if method_name == "read_i16_be" { " =w sar " } else { " =w shr " }) + sw + ", 16")
+    vw
   } else if method_name == "read_i16_be" || method_name == "read_u16_be" {
     let raw = qbe_tmp(g)
     let hi = qbe_tmp(g)
@@ -616,6 +639,18 @@ fn qbe_emit_bytes_read_at(g : QbeGen, dp : String, method_name : String, il : St
     let dv = qbe_tmp(g)
     qbe_emit(g, dv + " =d loadd " + ep)
     dv
+  } else if !g.target_wasm {
+    let raw = qbe_tmp(g)
+    let sw64 = qbe_tmp(g)
+    qbe_emit(g, raw + " =l loadl " + ep)
+    qbe_emit(g, sw64 + " =l bswap " + raw)
+    if method_name == "read_f64_be" {
+      let dv = qbe_tmp(g)
+      qbe_emit(g, dv + " =d cast " + sw64)
+      dv
+    } else {
+      sw64
+    }
   } else {
     let lo32 = qbe_tmp(g)
     let ep4 = qbe_tmp(g)

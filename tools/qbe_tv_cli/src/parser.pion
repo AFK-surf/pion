@@ -480,6 +480,11 @@ fn parse_inst(nm : Names, fb : FnBuild, blk : Int, dst_s : String, cls_s : Strin
     }
     None => ()
   }
+  if op == "bswap" {
+    let a = parse_atom(nm, rest)?
+    push_bswap(nm, fb, blk, d, cls, a)
+    return Ok(())
+  }
   match un_op(op) {
     Some(u) => {
       let a = parse_atom(nm, rest)?
@@ -502,6 +507,52 @@ fn parse_inst(nm : Names, fb : FnBuild, blk : Int, dst_s : String, cls_s : Strin
     None => ()
   }
   Err(unsupported("instruction " + op))
+}
+
+///| A temporary of a `bswap` expansion: `#` starts a comment in QBE text, so no
+///| parsed temporary can have its name.
+fn bswap_tmp(nm : Names) -> Int {
+  temp_id(nm, "%#bswap" + nm.temp_names.length().to_string())
+}
+
+///| `t = a op b` into a fresh expansion temporary (or into `d` when `d >= 0`).
+fn bswap_bin(nm : Names, fb : FnBuild, blk : Int, d : Int, cls : tv::Cls, op : tv::BinOp, a : tv::Atom, b : tv::Atom) -> tv::Atom {
+  let t = if d >= 0 { d } else { bswap_tmp(nm) }
+  fb.insts[blk].push(.Bin(t, cls, op, a, b))
+  .Temp(t)
+}
+
+///| `d =w bswap a` / `d =l bswap a` (`fold.c`: the low 4 / 8 bytes reversed) as
+///| shifts and masks: w `(a << 24) | ((a & 0xff00) << 8) | ((a >> 8) & 0xff00) | (a >> 24)`,
+///| l three swaps (bytes, halfwords, words) of `x = ((x >> s) & m) | ((x & m) << s)`.
+fn push_bswap(nm : Names, fb : FnBuild, blk : Int, d : Int, cls : tv::Cls, a : tv::Atom) -> Unit {
+  match cls {
+    .W => {
+      let b0 = bswap_bin(nm, fb, blk, -1, cls, .Shl, a, .Const(24UL))
+      let t1 = bswap_bin(nm, fb, blk, -1, cls, .And, a, .Const(0xff00UL))
+      let b1 = bswap_bin(nm, fb, blk, -1, cls, .Shl, t1, .Const(8UL))
+      let t2 = bswap_bin(nm, fb, blk, -1, cls, .Shr, a, .Const(8UL))
+      let b2 = bswap_bin(nm, fb, blk, -1, cls, .And, t2, .Const(0xff00UL))
+      let b3 = bswap_bin(nm, fb, blk, -1, cls, .Shr, a, .Const(24UL))
+      let p01 = bswap_bin(nm, fb, blk, -1, cls, .Or, b0, b1)
+      let p23 = bswap_bin(nm, fb, blk, -1, cls, .Or, b2, b3)
+      let _ = bswap_bin(nm, fb, blk, d, cls, .Or, p01, p23)
+    }
+    .L => {
+      let mut x = a
+      for step in [(8UL, 0x00ff00ff00ff00ffUL), (16UL, 0x0000ffff0000ffffUL)] {
+        let (sh, m) = step
+        let hi = bswap_bin(nm, fb, blk, -1, cls, .Shr, x, .Const(sh))
+        let hm = bswap_bin(nm, fb, blk, -1, cls, .And, hi, .Const(m))
+        let lm = bswap_bin(nm, fb, blk, -1, cls, .And, x, .Const(m))
+        let lo = bswap_bin(nm, fb, blk, -1, cls, .Shl, lm, .Const(sh))
+        x = bswap_bin(nm, fb, blk, -1, cls, .Or, hm, lo)
+      }
+      let hw = bswap_bin(nm, fb, blk, -1, cls, .Shr, x, .Const(32UL))
+      let lw = bswap_bin(nm, fb, blk, -1, cls, .Shl, x, .Const(32UL))
+      let _ = bswap_bin(nm, fb, blk, d, cls, .Or, hw, lw)
+    }
+  }
 }
 
 fn set_term(fb : FnBuild, blk : Int, t : tv::Term) -> Unit {
