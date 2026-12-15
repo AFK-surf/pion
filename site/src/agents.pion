@@ -4,7 +4,7 @@
 // 50k-line build race (#build-data: a cold build and a one-line edit of the same project).
 //
 // The generator writes the facts as JSON (#aw-data) for site.mjs + at-work-scene.mjs and renders
-// Pion's final cache and speed rows + summary bars into the page for no-JS readability.
+// the three languages' final timeline into the page for no-JS readability.
 
 import "json"
 
@@ -117,7 +117,12 @@ pub fn aw_data_json(d : AwData) -> String {
   json::stringify(v).replace("<", "\\u003c")
 }
 
-// ── Static (no-JS) final state of the laptop's right column, for Pion ───────
+// ── Static (no-JS) final state of the run window: Pion, Go and Rust on one time axis ──
+//
+// The three languages build the same five worktrees side by side, on one axis from 0 to the next whole
+// second past the slowest build. Each part's start and end below mirror plan() in web/at-work-scene.mjs
+// (the build part of the scene); site/check_scene.mjs fails when a part on the page differs from plan().
+// site.mjs keeps this markup and only plays it: fills, hits, counters and the playhead.
 
 fn ms_text(ms : Double) -> String {
   if ms >= 1000.0 {
@@ -136,56 +141,219 @@ pub fn build_ms_text(ms : Double) -> String {
   }
 }
 
-// The six cache and speed rows (Pion's final state). site.mjs redraws them per language.
-pub fn render_ar_rows_static(d : AwData) -> String {
-  let p = aw_build_of(d, "pion")
-  let rows = [
-    ("runtime", "Runtime build", "1 built / 4 hit"),
-    ("pkgs", "Shared pkgs", "1 built / 4 hit"),
-    ("lock", "Lock wait", "lock-free"),
-    ("target", "target/ dirs", "0 (" + fmt_2dp(p.mb) + " MB)"),
-    ("incr", "1-line edit", ms_text(p.incr_ms)),
-    ("cold", "50k cold", ms_text(p.cold_ms)),
+// Three decimals, for positions and times on the page (non-negative).
+fn fmt_3dp(x : Double) -> String {
+  let th = (x * 1000.0).round().to_int()
+  let frac = th % 1000
+  let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+  (th / 1000).to_string() + "." + pad + frac.to_string()
+}
+
+pub struct TlPart {
+  // "runtime", "packages" or "change"
+  pub part : String
+  // Seconds after the build starts.
+  pub s : Double
+  pub e : Double
+  // Taken from the shared cache the moment another worktree built it.
+  pub reused : Bool
+}
+
+// The worktrees' stems, in at-work-scene.mjs TASKS order.
+pub fn aw_stems() -> Array[String] {
+  ["upload", "config", "thumbs", "billing", "storage"]
+}
+
+// Worktree a's build parts for `mode` (plan() in at-work-scene.mjs: SHARED_SPLIT, OWN, Cargo's jitter).
+pub fn tl_parts(mode : String, dur : Double, a : Int) -> Array[TlPart] {
+  let own_s = [0.36, 0.06, 0.53, 0.06, 0.06]
+  let own_e = [0.86, 0.7, 1.0, 0.76, 0.66]
+  let lag = 0.045
+  let ad = a.to_double()
+  if mode != "rust" {
+    let r_end = dur * 0.36
+    let p_end = dur * 0.53
+    let mut rt = TlPart::{ part: "runtime", s: 0.0, e: r_end, reused: false }
+    if a != 0 {
+      let x = r_end + ad * lag
+      rt = TlPart::{ part: "runtime", s: x, e: x, reused: true }
+    }
+    let mut pk = TlPart::{ part: "packages", s: 0.0, e: p_end, reused: false }
+    if a != 2 {
+      let d2 = if a > 2 { a - 2 } else { 2 - a }
+      let x = p_end + d2.to_double() * lag
+      pk = TlPart::{ part: "packages", s: x, e: x, reused: true }
+    }
+    return [rt, pk, TlPart::{ part: "change", s: dur * own_s[a], e: dur * own_e[a], reused: false }]
+  }
+  let jit = [0.0, 0.03, -0.02, 0.05, 0.01]
+  let j = jit[a]
+  let f1 = 0.33 + j
+  let f2 = 0.66 + j / 2.0
+  let f3 = if a == 3 { 1.0 } else { 0.97 + 0.006 * ad }
+  [
+    TlPart::{ part: "runtime", s: 0.0, e: dur * f1, reused: false },
+    TlPart::{ part: "packages", s: dur * f1, e: dur * f2, reused: false },
+    TlPart::{ part: "change", s: dur * f2, e: dur * f3, reused: false },
   ]
-  let mut out = ""
-  for r in rows {
-    let (key, name, value) = r
-    out = out + "<div class=\"ar-chk mono\" data-ar-row=\"" + key + "\"><span class=\"ar-chk-name\">" + name + "</span><span class=\"ar-chk-st is-good\">" + html_escape(value) + "</span></div>"
-  }
-  out
 }
 
-fn pct_of(v : Double, max : Double, floor : Int) -> Int {
-  if v <= 0.0 {
-    return 0
-  }
-  let p = (v * 100.0 / max).round().to_int()
-  if p < floor { floor } else { p }
-}
-
-// Three bars: five builds at once, a one-line edit, and the build output left in the checkouts,
-// each against the largest of the three languages.
-pub fn render_ar_bars_static(d : AwData) -> String {
-  let p = aw_build_of(d, "pion")
+// The axis: whole seconds up to the slowest five-checkout build.
+pub fn tl_span(d : AwData) -> Int {
   let mut max_ms = 0.0
-  let mut max_incr = 0.0
-  let mut max_mb = 0.0
   for b in d.builds {
     if b.ms > max_ms {
       max_ms = b.ms
     }
-    if b.incr_ms > max_incr {
-      max_incr = b.incr_ms
-    }
-    if b.mb > max_mb {
-      max_mb = b.mb
+  }
+  let whole = (max_ms / 1000.0).to_int()
+  let span = if whole.to_double() * 1000.0 < max_ms { whole + 1 } else { whole }
+  if span < 1 { 1 } else { span }
+}
+
+fn tl_pct(sec : Double, span : Int) -> String {
+  let v = sec / span.to_double() * 100.0
+  fmt_3dp(if v < 0.0 { 0.0 } else if v > 100.0 { 100.0 } else { v }) + "%"
+}
+
+fn tl_row_cls(part : String) -> String {
+  if part == "runtime" { " is-rt" } else if part == "packages" { " is-pk" } else { "" }
+}
+
+// One worktree's parts as segments (built) and dots (reused), in plan() order.
+fn tl_marks(mode : String, dur : Double, a : Int, span : Int) -> String {
+  let mut out = ""
+  for p in tl_parts(mode, dur, a) {
+    let at = " data-s=\"" + fmt_3dp(p.s * 1000.0) + "\" data-e=\"" + fmt_3dp(p.e * 1000.0) + "\""
+    if p.reused {
+      out = out + "<span class=\"ar-tl-hit" + tl_row_cls(p.part) + " is-on\" style=\"left:" + tl_pct(p.s, span) + "\"" + at + "></span>"
+    } else {
+      let kind = if p.part == "change" { "is-own" } else if mode == "rust" { "is-dup" } else { "is-once" }
+      out = out + "<span class=\"ar-tl-seg " + kind + tl_row_cls(p.part) + "\" style=\"left:" + tl_pct(p.s, span) + ";width:" + tl_pct(p.e - p.s, span) + "\"" + at + "><i></i></span>"
     }
   }
-  let mb_max = if max_mb > 0.0 { max_mb } else { 1.0 }
-  let row = fn(name : String, w : Int, value : String) -> String {
-    "<div class=\"ar-bar-row\"><span>" + name + "</span><span class=\"ar-bar-track\"><i style=\"width:" + w.to_string() + "%\"></i></span><span class=\"ar-bar-val\">" + value + "</span></div>"
+  out
+}
+
+fn tl_lane_end(mode : String, dur : Double, a : Int) -> Double {
+  let mut e = 0.0
+  for p in tl_parts(mode, dur, a) {
+    if p.e > e {
+      e = p.e
+    }
   }
-  row("5 builds", pct_of(p.ms, max_ms, 6), build_ms_text(p.ms))
-  + row("1-line edit", pct_of(p.incr_ms, max_incr, 6), ms_text(p.incr_ms))
-  + row("In-tree", pct_of(p.mb, mb_max, 6), fmt_2dp(p.mb) + " MB")
+  e
+}
+
+// A span in both languages; `attrs` starts with a space when given.
+fn bi(cls : String, attrs : String, en : String, zh : String) -> String {
+  "<span class=\"" + cls + "\"" + attrs + " data-en=\"" + html_escape(en) + "\" data-zh=\"" + html_escape(zh) + "\">" + html_escape(en) + "</span>"
+}
+
+fn tl_band_lanes(mode : String, dur : Double, first_row : Int, span : Int) -> String {
+  let stems = aw_stems()
+  let mut out = ""
+  let mut a = 0
+  while a < stems.length() {
+    let row = " style=\"grid-row:" + (first_row + a).to_string() + "\""
+    out = out
+    + "<span class=\"ar-tl-name mono\"" + row + ">wt-0" + (a + 1).to_string() + " <b>" + stems[a] + "</b></span>"
+    + "<span class=\"ar-tl-track\"" + row + " data-mode=\"" + mode + "\" data-wt=\"" + a.to_string() + "\">" + tl_marks(mode, dur, a, span) + "</span>"
+    + "<span class=\"ar-tl-val mono\"" + row + " data-mode=\"" + mode + "\" data-wt=\"" + a.to_string() + "\">" + build_ms_text(tl_lane_end(mode, dur, a) * 1000.0) + "</span>"
+    a += 1
+  }
+  out
+}
+
+fn count_hits(mode : String, dur : Double) -> Int {
+  let mut n = 0
+  let mut a = 0
+  while a < 5 {
+    for p in tl_parts(mode, dur, a) {
+      if p.reused {
+        n += 1
+      }
+    }
+    a += 1
+  }
+  n
+}
+
+// The whole timeline: band heads, ten lanes, Go's compact row, the axis rail and the legend + 50k line.
+pub fn render_ar_timeline_static(d : AwData) -> String {
+  let p = aw_build_of(d, "pion")
+  let r = aw_build_of(d, "rust")
+  let g = aw_build_of(d, "go")
+  let span = tl_span(d)
+  let pd = p.ms / 1000.0
+  let rd = r.ms / 1000.0
+  let gd = g.ms / 1000.0
+  let hits = count_hits("pion", pd).to_string()
+  let pmb = fmt_2dp(p.mb) + " MB"
+  let rmb = fmt_2dp(r.mb) + " MB"
+
+  let mut rail = ""
+  let mut k = 0
+  while k <= span {
+    rail = rail + "<i class=\"ar-tl-tick\" style=\"left:" + tl_pct(k.to_double(), span) + "\"></i>"
+    k += 1
+  }
+  rail = rail
+  + "<i class=\"ar-tl-mk is-pion\" style=\"left:" + tl_pct(pd, span) + "\"></i>"
+  + "<i class=\"ar-tl-mk is-go\" style=\"left:" + tl_pct(gd, span) + "\"></i>"
+  + "<i class=\"ar-tl-mk is-rust\" style=\"left:" + tl_pct(rd, span) + "\"></i>"
+  + "<i class=\"ar-tl-head-line\"></i>"
+
+  let mut axis = ""
+  k = 0
+  while k <= span {
+    let edge = if k == 0 { " is-first" } else if k == span { " is-last" } else { "" }
+    let odd = if k % 2 == 1 { " is-odd" } else { "" }
+    axis = axis + "<span class=\"ar-tl-tl" + edge + odd + "\" style=\"left:" + tl_pct(k.to_double(), span) + "\">" + (if k == 0 { "0" } else { k.to_string() + " s" }) + "</span>"
+    k += 1
+  }
+
+  let mut go = ""
+  let mut a = 0
+  while a < 5 {
+    go = go + "<span class=\"ar-go-line\" data-wt=\"" + a.to_string() + "\">"
+    for part in tl_parts("go", gd, a) {
+      if !part.reused {
+        let kind = if part.part == "change" { "is-own" } else { "is-once" }
+        go = go + "<span class=\"ar-tl-seg " + kind + "\" style=\"left:" + tl_pct(part.s, span) + ";width:" + tl_pct(part.e - part.s, span) + "\" data-s=\"" + fmt_3dp(part.s * 1000.0) + "\" data-e=\"" + fmt_3dp(part.e * 1000.0) + "\"><i></i></span>"
+      }
+    }
+    go = go + "</span>"
+    a += 1
+  }
+
+  let key = fn(cls : String, en : String, zh : String) -> String {
+    "<span class=\"ar-tl-key\"><i class=\"ar-tl-sw " + cls + "\"></i>" + bi("", "", en, zh) + "</span>"
+  }
+  let pion_ms = build_ms_text(p.ms)
+
+  "<div class=\"ar-tl-grid\" id=\"ar-tl-grid\">"
+  + "<span class=\"ar-tl-rail\" style=\"grid-row:2 / 15\">" + rail + "</span>"
+  + "<div class=\"ar-band-head is-pion\" style=\"grid-row:1\"><span class=\"ar-band-name\"><b>Pion</b>" + bi("ar-band-tag", "", "global CAS", "全局 CAS") + "</span>"
+  + "<span class=\"ar-band-stats mono\"><b class=\"is-ok\" data-stat=\"pion-ms\">" + pion_ms + "</b>"
+  + bi("is-ok", " data-stat=\"pion-mb\"", pmb + " in-tree", "源码树 " + pmb)
+  + bi("", " data-stat=\"pion-hits\"", hits + " CAS hits", hits + " 次复用")
+  + "</span></div>"
+  + tl_band_lanes("pion", pd, 2, span)
+  + "<span class=\"ar-tl-note is-on\" style=\"grid-row:2 / 7\"><span class=\"mono\" style=\"left:" + tl_pct(pd, span) + "\" data-en=\"✓ 5/5 done / " + pion_ms + "\" data-zh=\"✓ 5/5 完成 / " + pion_ms + "\">✓ 5/5 done / " + pion_ms + "</span></span>"
+  + "<span class=\"ar-tl-name ar-go-name\" style=\"grid-row:7\"><b>Go</b><i class=\"ar-band-tag\">GOCACHE</i></span>"
+  + "<span class=\"ar-tl-track ar-go-track\" style=\"grid-row:7\" data-mode=\"go\">" + go + "</span>"
+  + "<span class=\"ar-tl-val ar-go-val mono\" style=\"grid-row:7\"><b data-stat=\"go-ms\">" + build_ms_text(g.ms) + "</b><span class=\"ar-go-mb\">" + fmt_2dp(g.mb) + " MB</span></span>"
+  + "<div class=\"ar-band-head is-rust\" style=\"grid-row:8\"><span class=\"ar-band-name\"><b>Rust</b><i class=\"ar-band-tag\">5× target/</i></span>"
+  + "<span class=\"ar-band-stats mono\"><b class=\"is-warn\" data-stat=\"rust-ms\">" + build_ms_text(r.ms) + "</b>"
+  + bi("is-warn", " data-stat=\"rust-mb\"", rmb + " in target/", "残留 " + rmb)
+  + bi("", "", "0 shared", "0 复用")
+  + "</span></div>"
+  + tl_band_lanes("rust", rd, 9, span)
+  + "<span class=\"ar-tl-axis mono\" style=\"grid-row:14\">" + axis + "</span>"
+  + "</div>"
+  + "<div class=\"ar-tl-foot mono\"><span class=\"ar-tl-legend\">"
+  + key("is-once", "Built once", "只编一次") + key("is-hit", "CAS hit", "CAS 复用") + key("is-dup", "Rebuilt per worktree", "每个工作区重编") + key("is-own", "Own change", "各自改动")
+  + "</span><span class=\"ar-tl-incr\">" + bi("", "", "50k-LOC 1-line edit:", "5 万行改一行：")
+  + " <b>Pion " + ms_text(p.incr_ms) + "</b> / <span class=\"ar-nw\">Go " + ms_text(g.incr_ms) + "</span> / <span class=\"ar-nw\">Rust " + ms_text(r.incr_ms) + "</span></span></div>"
 }

@@ -214,7 +214,7 @@ const SIZES = [[1440, 900], [1024, 768], [390, 844], [375, 812], [320, 640]];
 // Zero truncation in the dense rows: every child stays inside its row and siblings never overlap.
 const CONTAIN = `(() => {
   const out = [];
-  const rowsSel = '#ar-app .ar-chk, #ar-app .ar-step-top, #ar-app .ar-wt-top, #ar-app .ar-bar-row, #ar-app .ar-col-head, #ar-app .ar-cache-foot, #wf-window .wf-win-bar, #wt-panel .wt-bar-row, #wt-panel .wt-lane, #wt-panel .lk-head, #wt-panel .par-head, #ci-gate .gate-row, #speed .metric-head, #speed .scale-line, #software .sw-name-row';
+  const rowsSel = '#ar-app .ar-band-head, #ar-app .ar-tl-foot, #ar-app .ar-bar, #wf-window .wf-win-bar, #wt-panel .wt-bar-row, #wt-panel .wt-lane, #wt-panel .lk-head, #wt-panel .par-head, #ci-gate .gate-row, #speed .metric-head, #speed .scale-line, #software .sw-name-row';
   const vis = (el) => { const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0.5 && r.height > 0.5; };
   for (const row of document.querySelectorAll(rowsSel)) {
     if (!vis(row)) continue;
@@ -229,10 +229,6 @@ const CONTAIN = `(() => {
       const a = kids[i].getBoundingClientRect(), b = kids[j].getBoundingClientRect();
       if (a.right > b.left + 1 && b.right > a.left + 1 && a.bottom > b.top + 1 && b.bottom > a.top + 1) out.push('overlap in row: ' + JSON.stringify(kids[i].textContent.trim().slice(0, 20)) + ' & ' + JSON.stringify(kids[j].textContent.trim().slice(0, 20)));
     }
-  }
-  for (const col of document.querySelectorAll('#ar-app .ar-col')) {
-    if (!vis(col)) continue;
-    if (col.scrollHeight > col.clientHeight + 1) out.push('laptop column ' + col.className + ' overflows vertically: ' + col.scrollHeight + ' > ' + col.clientHeight);
   }
   return out;
 })()`;
@@ -252,8 +248,8 @@ const MEASURE_VIEWPORT = `(async () => {
     if (r.width < 100 || r.height < 100) out.push('section #' + id + ' collapsed: ' + Math.round(r.width) + 'x' + Math.round(r.height));
   }
 
-  // Zero text clipping in critical controls (nav items, buttons, laptop bar, pills, metric heads)
-  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-mode, .ar-replay, .ar-title, .win-pill, .copy-btn, .copy-btn-mini, .ar-feed-pill, .wt-bar-name, .lk-head b';
+  // Zero text clipping in critical controls (nav items, buttons, run window bar, pills, metric heads)
+  const clipSel = '#site-nav a, #site-nav button, .btn-pill, .hero-ctrl, .ar-replay, .ar-title, .win-pill, .copy-btn, .copy-btn-mini, .ar-band-tag, .wt-bar-name, .lk-head b';
   for (const el of document.querySelectorAll(clipSel)) {
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.1) continue;
@@ -267,15 +263,44 @@ const MEASURE_VIEWPORT = `(async () => {
     }
   }
 
-  // Desktop studio laptop screen containment: native transform:none #ar-app must sit strictly inside #laptop-chassis-wrap
-  if (window.innerWidth > 860) {
-    const wrap = document.getElementById('laptop-chassis-wrap');
+  // Section 02 run window: native (transform:none, no device photo), as wide as the section's
+  // content column (1240 px at 1440), inside the viewport, and its timeline fills the window width.
+  {
     const app = document.getElementById('ar-app');
-    if (wrap && app) {
-      const wr = wrap.getBoundingClientRect(), ar = app.getBoundingClientRect();
-      if (getComputedStyle(app).transform !== 'none') out.push('desktop #ar-app must use native transform:none (no matrix3d blur)');
-      if (ar.left < wr.left - 1 || ar.right > wr.right + 1 || ar.top < wr.top - 1 || ar.bottom > wr.bottom + 1) {
-        out.push('desktop #ar-app escapes #laptop-chassis-wrap bounds');
+    const inner = document.querySelector('#tooling .sec-inner');
+    if (app && inner) {
+      const ar = app.getBoundingClientRect();
+      const cs = getComputedStyle(inner);
+      const content = inner.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      if (getComputedStyle(app).transform !== 'none') out.push('#ar-app must use native transform:none (no matrix3d blur)');
+      if (document.querySelector('#tooling img')) out.push('Section 02 must not frame the run window in a device photo');
+      if (Math.abs(ar.width - content) > 1) out.push('#ar-app is ' + Math.round(ar.width) + 'px wide, the section content is ' + Math.round(content) + 'px');
+      if (window.innerWidth >= 1440 && ar.width < 1239) out.push('#ar-app is narrower than 1240px at ' + window.innerWidth + 'px: ' + Math.round(ar.width));
+      if (ar.left < -0.5 || ar.right > window.innerWidth + 0.5) out.push('#ar-app runs off the viewport');
+      const tl = document.getElementById('ar-tl');
+      if (tl && !tl.hidden) {
+        const tr = tl.getBoundingClientRect();
+        // Two CAS / cache hits in one lane never cover each other (centres at least a diameter apart).
+        for (const [li, lane] of [...tl.querySelectorAll('.ar-tl-track')].entries()) {
+          const dots = [...lane.querySelectorAll('.ar-tl-hit')].map((d) => d.getBoundingClientRect()).filter((r) => r.width > 0.5);
+          for (let i = 0; i < dots.length; i++) for (let j = i + 1; j < dots.length; j++) {
+            const a = dots[i], b = dots[j];
+            const d = Math.hypot(a.left + a.width / 2 - b.left - b.width / 2, a.top + a.height / 2 - b.top - b.height / 2);
+            if (d < Math.min(a.width, b.width) - 0.5) out.push('timeline lane ' + (li + 1) + ': two hits overlap (' + d.toFixed(1) + 'px apart)');
+          }
+        }
+        if (Math.abs(tr.width - ar.width) > 1) out.push('#ar-tl does not span the run window');
+        // Phones: the whole section in about one screen.
+        if (window.innerWidth === 390) {
+          const sec = document.getElementById('tooling').getBoundingClientRect();
+          if (ar.height >= 460) out.push('#ar-app is ' + Math.round(ar.height) + 'px tall at 390px (budget < 460)');
+          if (sec.height >= 900) out.push('#tooling is ' + Math.round(sec.height) + 'px tall at 390px (budget < 900)');
+        }
+        for (const n of tl.querySelectorAll('.ar-tl-tl, .ar-tl-note > span')) {
+          const r = n.getBoundingClientRect();
+          if (r.width < 0.5) continue; // hidden on narrow screens
+          if (r.left < tr.left - 0.5 || r.right > tr.right + 0.5) out.push('timeline label ' + JSON.stringify(n.textContent) + ' runs out of the window');
+        }
       }
     }
   }
@@ -346,8 +371,9 @@ const MEASURE_VIEWPORT = `(async () => {
     ['par-head', '#wt-panel .par-head > *'],
     ['sw-nav', '#software .sw-nav > *'],
     ['ci-gate', '#ci-gate > *'],
-    ['ar-rows', '#ar-checks > *'],
-    ['ar-feed', '#ar-feed > *'],
+    ['ar-band-pion', '#ar-tl .ar-band-head.is-pion > *'],
+    ['ar-band-rust', '#ar-tl .ar-band-head.is-rust > *'],
+    ['ar-foot', '#ar-tl .ar-tl-foot > *'],
     ['handoff', '.handoff-inner > :not(footer):not(.sec-bg-img)'],
     ['footer', '.footer-inner > *'],
   ];
@@ -399,7 +425,7 @@ const CHECK_CONTRAST = `(() => {
     for (let i = stack.length - 1; i >= 0; i--) bg = blend(stack[i], bg);
     return bg;
   };
-  const decoSel = '.sec-kicker, .ar-col-head, .ar-bar-row, .ar-title, .ar-wt-task, .win-title, .monolith-caption, .tool-cli-strip, .sw-cli-pills, .scale-name, .scale-num, .ar-step-ms, .footer-links, .gate-title, .gate-note, .par-foot';
+  const decoSel = '.sec-kicker, .ar-title, .ar-tl-name, .ar-tl-tl, .win-title, .monolith-caption, .tool-cli-strip, .sw-cli-pills, .scale-name, .scale-num, .footer-links, .gate-title, .gate-note, .par-foot, .ar-tl-legend';
   const roots = ['#tooling', '#speed', '#software', '.wf-copy', '.wf-window', '.ar-app', '.command-monolith', '.copy-box', '.handoff-hand', '.site-footer'];
   const out = [];
   for (const rSel of roots) {
@@ -536,19 +562,18 @@ try {
     for (const lang of ['en', 'zh']) {
       await pg.evaluate(`document.querySelector('[data-lang-btn="${lang}"]').click(), true`);
       for (const f of await pg.evaluate(MEASURE_VIEWPORT)) fails.push(`${w}px ${lang}: ${f}`);
-      // The longest states too: every language's final laptop screen and every worktree tab.
-      for (const [mode, step] of [['rust', 'wt10'], ['go', 'lock']]) {
+      // The longest states too: every language's final run window and every worktree tab.
+      for (const [moment, step] of [['1.0', 'wt10'], ['end', 'lock']]) {
         const f2 = await pg.evaluate(`(async () => {
           const api = window.__pionSite;
-          api.setAgentMode('${mode}', false);
-          api.setAgentProgress(1);
+          if ('${moment}' === 'end') api.setAgentProgress(1); else api.setAgentTime(${moment === 'end' ? 0 : 1});
           api.selectWorkflow('${step}');
           await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
           return ${CONTAIN};
         })()`);
-        for (const f of f2) fails.push(`${w}px ${lang} ${mode}/${step}: ${f}`);
+        for (const f of f2) fails.push(`${w}px ${lang} ${moment}/${step}: ${f}`);
       }
-      await pg.evaluate(`(() => { const api = window.__pionSite; api.setAgentMode('pion', false); api.selectWorkflow('wt5'); return true; })()`);
+      await pg.evaluate(`(() => { const api = window.__pionSite; api.resumeAgents(); api.selectWorkflow('wt5'); return true; })()`);
     }
   }
 
@@ -622,50 +647,44 @@ try {
     if (document.querySelectorAll('#ci-rows .metric-row').length !== 3 || document.querySelectorAll('#ci-rows .scale-line').length !== 9) out.push('Section 03 must show 3 rows of Pion / Go / Rust bars');
     if (document.querySelector('[data-speed-ref]')) out.push('the vs Rust / vs Go switch must be gone');
 
-    // Section 02 Front Laptop 60fps Live Agent Runtime (auto-play on scroll-in + Pion / Rust / Go in EN & ZH)
-    const laptopWrap = document.getElementById('laptop-chassis-wrap');
-    if (laptopWrap) {
-      laptopWrap.scrollIntoView({ behavior: 'instant', block: 'center' });
+    // Section 02 run window 60fps Live Agent Runtime (auto-play on scroll-in + Pion / Rust / Go in EN & ZH)
+    const runWindow = document.getElementById('ar-app');
+    if (runWindow) {
+      runWindow.scrollIntoView({ behavior: 'instant', block: 'center' });
       window.dispatchEvent(new Event('scroll'));
       await new Promise((ok) => setTimeout(ok, 380));
       const liveSt = api.getStats();
-      if (!(liveSt.arTime > 0 && liveSt.arTime < liveSt.arEnd)) {
+      if (!(liveSt.arTime > liveSt.arStart && liveSt.arTime < liveSt.arEnd)) {
         out.push('Section 02 live runtime did not advance automatically on scroll-in (arTime=' + liveSt.arTime + ')');
       }
     }
-    const arText = (id) => document.getElementById(id).textContent;
-    document.querySelector('[data-ar-mode="rust"]').click();
+    // No language switch: Pion, Go and Rust play side by side, every number visible without a click.
+    if (document.querySelector('#tooling [data-ar-mode], #tooling [role="tablist"]')) out.push('Section 02 must not have a language switch');
     api.setAgentProgress(1);
-    if (arText('ar-cache-val') !== '18.34 MB') out.push('Rust in-tree clutter: ' + arText('ar-cache-val'));
-    if (arText('ar-feed-pill') !== '18.34 MB target/') out.push('Rust pill: ' + arText('ar-feed-pill'));
-    if (!arText('ar-checks').includes('5× rebuilt') || !arText('ar-checks').includes('5 (18.34 MB)') || !arText('ar-checks').includes('556.9 ms')) out.push('Rust rows: ' + arText('ar-checks'));
-    if (!arText('ar-feed').includes('4.73 s')) out.push('Rust 5-checkout build does not end at 4.73 s');
-    document.querySelector('[data-ar-mode="go"]').click();
-    api.setAgentProgress(1);
-    if (arText('ar-feed-pill') !== '1.9× slower') out.push('Go pill: ' + arText('ar-feed-pill'));
-    if (!arText('ar-checks').includes('cached') || !arText('ar-feed').includes('169.3 ms')) out.push('Go rows/feed: ' + arText('ar-checks'));
-    if (!arText('ar-feed').includes('Shared GOCACHE / reused across checkouts') || arText('ar-feed').includes('rebuilding')) out.push('Go shared-parts step: ' + arText('ar-feed'));
-    api.setAgentTime(1.95);
-    if (/CAS/.test(document.getElementById('ar-wt-list').textContent)) out.push('Go worktrees must not be labeled CAS hits: ' + document.getElementById('ar-wt-list').textContent);
-    if (!/cache hit/.test(document.getElementById('ar-wt-list').textContent)) out.push('Go mid-run shows no cache hit: ' + document.getElementById('ar-wt-list').textContent);
-    api.setAgentProgress(1);
-    document.querySelector('[data-ar-mode="pion"]').click();
-    api.setAgentProgress(1);
-    if (arText('ar-feed-pill') !== '0.00 MB in-tree') out.push('Pion pill: ' + arText('ar-feed-pill'));
-    if (!arText('ar-checks').includes('1 built / 4 hit') || !arText('ar-feed').includes('827 ms') || !arText('ar-feed').includes('74.6 ms') || !arText('ar-feed').includes('Ready for CI')) out.push('Pion rows/feed: ' + arText('ar-checks') + ' / ' + arText('ar-feed'));
-    // Mid-run: the build counts up and the worktrees take shared parts from the CAS.
-    api.setAgentTime(1.5);
-    if (!document.querySelector('#ar-wt-list .ar-wt.is-cas, #ar-wt-list .ar-wt.is-build')) out.push('Pion mid-run shows no building or CAS-hit worktree');
+    const stat = (k) => (document.querySelector('#ar-tl [data-stat="' + k + '"]') || {}).textContent;
+    const tlText = document.getElementById('ar-tl').textContent;
+    if (stat('pion-ms') !== '827 ms' || stat('pion-mb') !== '0.00 MB in-tree' || stat('pion-hits') !== '8 CAS hits') out.push('Pion band: ' + stat('pion-ms') + ' / ' + stat('pion-mb') + ' / ' + stat('pion-hits'));
+    if (stat('go-ms') !== '1.54 s') out.push('Go row: ' + stat('go-ms'));
+    if (stat('rust-ms') !== '4.73 s' || stat('rust-mb') !== '18.34 MB in target/') out.push('Rust band: ' + stat('rust-ms') + ' / ' + stat('rust-mb'));
+    if (!tlText.includes('Pion 74.6 ms') || !tlText.includes('Go 169.3 ms') || !tlText.includes('Rust 556.9 ms')) out.push('50k one-line edit line: ' + tlText);
+    const lanes = (mode) => [...document.querySelectorAll('#ar-tl .ar-tl-track[data-mode="' + mode + '"][data-wt]')];
+    const bandEnd = (mode) => Math.max(...lanes(mode).flatMap((l) => [...l.querySelectorAll('.ar-tl-seg')].map((x) => x.getBoundingClientRect().right)));
+    if (lanes('pion').length !== 5 || lanes('rust').length !== 5 || document.querySelectorAll('#ar-tl .ar-go-line').length !== 5) out.push('Section 02 must show 5 Pion lanes, 5 Go lines and 5 Rust lanes');
+    if (document.querySelectorAll('#ar-tl .ar-tl-hit.is-on').length !== 8 || document.querySelectorAll('#ar-tl .ar-tl-seg.is-once[class*="is-rt"], #ar-tl .ar-tl-seg.is-once[class*="is-pk"]').length !== 2) out.push('Pion must build runtime and packages once and show 8 CAS hits');
+    if (lanes('rust').some((l) => l.querySelector('.ar-tl-hit')) || document.querySelectorAll('#ar-tl .ar-tl-seg.is-dup').length !== 10) out.push('Rust must rebuild runtime and packages in all 5 lanes');
+    if (!(bandEnd('pion') < bandEnd('rust') - 100)) out.push('Pion does not end visibly before Rust on the shared axis');
+    // Mid-run at 1.0 s: Pion done, Go still building, Rust in its first quarter.
+    api.setAgentTime(1.0);
+    if (stat('pion-ms') !== '827 ms' || stat('go-ms') !== '1.00 s' || stat('rust-ms') !== '1.00 s') out.push('mid-run clocks: ' + stat('pion-ms') + ' / ' + stat('go-ms') + ' / ' + stat('rust-ms'));
+    if (!document.querySelector('#ar-tl .ar-tl-head-line.is-on')) out.push('mid-run shows no playhead');
+    api.setAgentTime(0.2);
+    if (document.querySelector('#ar-tl .ar-tl-note.is-on') || document.querySelectorAll('#ar-tl .ar-tl-hit.is-on').length !== 0) out.push('at 0.2 s Pion must not be done nor have taken any CAS hit');
     document.getElementById('btn-ar-replay').click();
     api.setAgentProgress(1);
 
-    // ZH localization + dynamic laptop strings + localized screenshot
+    // ZH localization + dynamic run window strings + localized screenshot
     document.querySelector('[data-lang-btn="zh"]').click();
-    if (arText('ar-feed-pill') !== '源码树 0.00 MB') out.push('ZH Pion pill not localized: ' + arText('ar-feed-pill'));
-    if (!arText('ar-checks').includes('1 编 / 4 复用')) out.push('ZH rows not localized: ' + arText('ar-checks'));
-    document.querySelector('[data-ar-mode="rust"]').click();
-    api.setAgentProgress(1);
-    if (arText('ar-feed-pill') !== '残留 18.34 MB') out.push('ZH Rust pill not localized: ' + arText('ar-feed-pill'));
+    if (stat('pion-mb') !== '源码树 0.00 MB' || stat('pion-hits') !== '8 次复用' || stat('rust-mb') !== '残留 18.34 MB') out.push('ZH band stats not localized: ' + stat('pion-mb') + ' / ' + stat('pion-hits') + ' / ' + stat('rust-mb'));
     const pinImg = document.querySelector('img[data-src-zh*="pinshot"]');
     if (!pinImg || !pinImg.getAttribute('src').includes('zh')) out.push('ZH toggle did not swap PinShot image');
     const prismImg = document.querySelector('img[data-src-zh*="prismvr"]');
@@ -676,8 +695,6 @@ try {
     if (!srVid || !srVid.getAttribute('src')) out.push('ScreenReplay clip is not mounted for the language check');
     if (!srVid || srVid.getAttribute('poster') !== srZh || srVid.dataset.poster !== srZh) out.push('ZH toggle did not swap the ScreenReplay video poster: ' + (srVid && srVid.getAttribute('poster')) + ' / ' + (srVid && srVid.dataset.poster));
     if (!srPoster || srPoster.getAttribute('src') !== srZh) out.push('ZH toggle did not swap the ScreenReplay poster image: ' + (srPoster && srPoster.getAttribute('src')));
-    document.querySelector('[data-ar-mode="pion"]').click();
-    api.setAgentProgress(1);
     document.querySelector('[data-lang-btn="en"]').click();
     if (!pinImg || !pinImg.getAttribute('src').includes('-en')) out.push('EN toggle did not swap PinShot image back');
     if (!prismImg || !prismImg.getAttribute('src').includes('prismvr-en')) out.push('EN toggle did not swap PrismVR image back');
@@ -689,6 +706,42 @@ try {
     return out;
   })()`);
   for (const f of interFails) fails.push(`interactive: ${f}`);
+
+  // 3a. Section 02 runs on the real clock (no slow motion at a low frame rate), plays once and stops
+  // its rAF on the final state, and Replay works from the keyboard.
+  {
+    const clock = await pg.evaluate(`(() => { const api = window.__pionSite; return [api.stepAgentFrames(10, 100), api.stepAgentFrames(30, 33.3)]; })()`);
+    if (Math.abs(clock[0] - 1.0) > 1e-6) fails.push(`Section 02: 10 frames 100 ms apart advanced the clock ${clock[0]} s, want 1.000 s`);
+    if (Math.abs(clock[1] - 0.999) > 1e-6) fails.push(`Section 02: 30 frames 33.3 ms apart advanced the clock ${clock[1]} s, want 0.999 s`);
+    const focused = await pg.evaluate(`(() => {
+      window.__pionSite.resumeAgents();
+      const b = document.getElementById('btn-ar-replay');
+      b.scrollIntoView({ block: 'center', behavior: 'instant' });
+      window.dispatchEvent(new Event('scroll'));
+      b.focus();
+      return document.activeElement === b && b.tagName === 'BUTTON';
+    })()`);
+    if (!focused) fails.push('Section 02: Replay is not a focusable button');
+    await pg.evaluate(`new Promise((ok) => setTimeout(() => ok(true), 300))`);
+    await pg.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await pg.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    const run = await pg.evaluate(`(async () => {
+      const api = window.__pionSite;
+      const st0 = api.getStats();
+      const t0 = performance.now();
+      while (api.getStats().arRafActive && performance.now() - t0 < 9000) await new Promise((ok) => setTimeout(ok, 100));
+      const ms = Math.round(performance.now() - t0);
+      const done = api.getStats();
+      await new Promise((ok) => setTimeout(ok, 400));
+      const later = api.getStats();
+      return { started: st0.arRafActive && st0.arTime < 1, ms, done, later };
+    })()`);
+    if (!run.started) fails.push('Section 02: Enter on Replay did not start the run');
+    if (run.done.arRafActive || run.done.arTime !== run.done.arEnd) fails.push(`Section 02: the run did not settle on its final state with rAF stopped (arTime=${run.done.arTime}, rAF ${run.done.arRafActive})`);
+    if (run.later.arRafActive || run.later.arTime !== run.done.arTime) fails.push('Section 02: the run started again by itself after it ended');
+    if (run.ms < 4000 || run.ms > 8000) fails.push(`Section 02: the run took ${run.ms} ms of real time, want the measured 4.73 s plus the lead-in`);
+    await pg.evaluate(`(window.scrollTo({ top: 0, behavior: 'instant' }), true)`);
+  }
 
   // 3b. Real desktop mouse drag on Section 04 #sw-track (CDP Input.dispatchMouseEvent), from an image card and from a clip card
   for (const [kind, sel] of [['image', '.sw-item img'], ['video', '.sw-item video']]) {
@@ -821,8 +874,8 @@ try {
 
   // 4. URL ?lang=zh direct load opens in Chinese.
   await pg.navigate(`${base}?lang=zh`);
-  const zhUrlOk = await pg.evaluate(`document.documentElement.dataset.lang === 'zh' && document.getElementById('ar-feed-pill').textContent === '源码树 0.00 MB' && document.getElementById('wt-sub').textContent.startsWith('比 Cargo 快')`);
-  if (!zhUrlOk) fails.push('?lang=zh did not initialize page and laptop runtime in Chinese');
+  const zhUrlOk = await pg.evaluate(`document.documentElement.dataset.lang === 'zh' && document.querySelector('#ar-tl [data-stat="pion-mb"]').textContent === '源码树 0.00 MB' && document.getElementById('wt-sub').textContent.startsWith('比 Cargo 快')`);
+  if (!zhUrlOk) fails.push('?lang=zh did not initialize page and run window runtime in Chinese');
 
   // 5. prefers-reduced-motion: reduce stops continuous rAF after initial settle.
   await pg.motion('reduce');
@@ -919,11 +972,11 @@ try {
   const noJsFails = await pg.evaluate(`(() => {
     const out = [];
     const body = document.body.textContent;
-    for (const token of ['Pion', '2.93 s', '69.6×', '10.3 MB', '13.84 GB', '204.1 s', '27.67 GB', '5.2×', '72.9 KB', '50.1 KB', '28.4×', '58.4×', '568×', '7.5×', '74.6 ms', '827 ms', '9,275', '21.8 s', '0.75 ms', '147 pure-Pion packages', 'Hand it', '1 built / 4 hit', 'Go 169.3 ms (2.3×)', '32× Go', 'Go 8.09 s (30.0×)', 'Rust 802.7 MB', '1.9× faster than Go']) {
+    for (const token of ['Pion', '2.93 s', '69.6×', '10.3 MB', '13.84 GB', '204.1 s', '27.67 GB', '5.2×', '72.9 KB', '50.1 KB', '28.4×', '58.4×', '568×', '7.5×', '74.6 ms', '827 ms', '9,275', '21.8 s', '0.75 ms', '147 pure-Pion packages', 'Hand it', '8 CAS hits', '18.34 MB in target/', '1.54 s', '4.73 s', 'Go 169.3 ms (2.3×)', '32× Go', 'Go 8.09 s (30.0×)', 'Rust 802.7 MB', '1.9× faster than Go']) {
       if (!body.includes(token)) out.push('no-JS static HTML missing ' + JSON.stringify(token));
     }
-    const staticRows = document.querySelectorAll('#ar-checks .ar-chk').length;
-    if (staticRows !== 6) out.push('no-JS static #ar-checks has ' + staticRows + ' rows, want 6');
+    if (document.querySelectorAll('#ar-tl .ar-tl-track[data-wt]').length !== 10 || document.querySelectorAll('#ar-tl .ar-go-line').length !== 5) out.push('no-JS Section 02 must show 5 Pion lanes, 5 Go lines and 5 Rust lanes');
+    if (document.querySelectorAll('#ar-tl .ar-tl-hit.is-on').length !== 8) out.push('no-JS Section 02 must show the 8 Pion CAS hits');
     if (document.querySelectorAll('#wt-lanes .wt-lane').length !== 5) out.push('no-JS Section 01 must show 5 worktree lanes');
     const t0 = document.querySelector('#wt-lanes .wt-track i');
     if (!t0 || getComputedStyle(t0).transform === 'matrix(0, 0, 0, 1, 0, 0)') out.push('no-JS worktree lanes are empty (panel not in its final state)');
@@ -1034,4 +1087,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, 6 static rows), reduced-motion idle, ?lang=zh, hero CTA hits and real click, grounded ring lock, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);
+console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, Pion / Go / Rust timeline), reduced-motion idle, Section 02 real clock / play once / keyboard Replay, ?lang=zh, hero CTA hits and real click, grounded ring lock, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);

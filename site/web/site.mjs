@@ -1,5 +1,5 @@
 import { mountHeroSculpture } from './sculpture-hero.mjs?v=__ASSETS_VER__';
-import { TASKS, EXT, BUILD_CMD, plan } from './at-work-scene.mjs?v=__ASSETS_VER__';
+import { plan } from './at-work-scene.mjs?v=__ASSETS_VER__';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -23,7 +23,6 @@ export function initSite() {
   let heroCtrl = null;
   let manualVoidOverride = null;
   let currentVoidProgress = 0;
-  let arMode = 'pion';
   let arTime = 0;
   let arInView = false;
   let arHasAutoStarted = false;
@@ -219,247 +218,88 @@ export function initSite() {
     btn.addEventListener('click', () => selectWorkflowStep(btn.dataset.wfStep));
   }
 
-  // ── Section 02: 60fps live run of 5 parallel worktrees driven by at-work-scene.mjs plan() ──
-  const fmtMs = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(1)} ms`);
   const clamp01 = (x) => Math.max(0, Math.min(1, x));
 
-  function buildAgentModel(mode) {
-    const zh = currentLang === 'zh';
-    const sc = plan(awData, mode);
-    const b = awData.build[mode];
-    const pion = awData.build.pion;
-    const incr = awData.incr_ms[mode];
-    const cold = awData.cold_ms[mode];
-    const langs = ['pion', 'rust', 'go'];
-    const maxBuild = Math.max(...langs.map((l) => awData.build[l].ms));
-    const maxIncr = Math.max(...langs.map((l) => awData.incr_ms[l]));
-    const maxMb = Math.max(...langs.map((l) => awData.build[l].mb), 0.01);
-    const shared = mode !== 'rust';
-    const mbStr = `${b.mb.toFixed(2)} MB`;
-    const slower = (b.ms / pion.ms).toFixed(1);
+  // ── Section 02: Pion, Go and Rust build the same 5 worktrees side by side on one clock ──
+  // The page ships the final timeline (site/src/agents.pion); every part's timing comes from
+  // at-work-scene.mjs plan() (check_scene.mjs keeps the two equal). This only plays it.
+  const AR_LEAD = 0.35;
+  const AR_HOLD = 1.6;
 
-    let finalPill, pillWarn = false;
-    if (b.mb > 0) { finalPill = zh ? `残留 ${mbStr}` : `${mbStr} target/`; pillWarn = true; }
-    else if (mode !== 'pion') finalPill = zh ? `慢 ${slower} 倍` : `${slower}× slower`;
-    else finalPill = zh ? `源码树 ${mbStr}` : `${mbStr} in-tree`;
-
-    // When the shared parts are in place in every worktree.
-    const partsDone = Math.max(...sc.agents.flatMap((ag) => ag.build.filter((p) => p.part !== 'change').map((p) => p.e)));
-    const builtOnce = (part) => sc.agents.filter((ag) => ag.build.some((p) => p.part === part && p.kind === 'built')).length;
-    const reusedOf = (part) => sc.agents.filter((ag) => ag.build.some((p) => p.part === part && p.kind === 'reused')).length;
-    const partValue = (part) => {
-      if (mode === 'rust') return zh ? `重复编 ${builtOnce(part)} 次` : `${builtOnce(part)}× rebuilt`;
-      if (mode === 'go') return zh ? '已缓存' : 'cached';
-      return zh ? `${builtOnce(part)} 编 / ${reusedOf(part)} 复用` : `${builtOnce(part)} built / ${reusedOf(part)} hit`;
-    };
-    const dirsLeft = b.mb > 0 ? sc.agents.length : 0;
-    const rows = [
-      { key: 'runtime', name: zh ? '运行库编译' : 'Runtime build', value: partValue('runtime'), cls: shared ? 'is-good' : 'is-warn', at: partsDone },
-      { key: 'pkgs', name: zh ? '公共依赖' : 'Shared pkgs', value: partValue('packages'), cls: shared ? 'is-good' : 'is-warn', at: partsDone },
-      { key: 'lock', name: zh ? '构建锁等待' : 'Lock wait', value: mode === 'rust' ? (zh ? '各自目录' : 'per-tree') : mode === 'go' ? (zh ? '共享缓存' : 'shared') : (zh ? '无锁' : 'lock-free'), cls: mode === 'rust' ? 'is-mid' : 'is-good', at: sc.Tb },
-      { key: 'target', name: zh ? '工作区产物' : 'target/ dirs', value: `${dirsLeft} (${mbStr})`, cls: b.mb > 0 ? 'is-warn' : 'is-good', at: sc.Te },
-      { key: 'incr', name: zh ? '5 万行改一行' : '1-line edit', value: fmtMs(incr), cls: incr > awData.incr_ms.pion ? 'is-warn' : 'is-good', at: sc.Tie },
-      { key: 'cold', name: zh ? '5 万行冷构建' : '50k cold', value: fmtMs(cold), cls: cold > awData.cold_ms.pion ? 'is-warn' : 'is-good', at: sc.Tie },
-    ];
-
-    const partRes = mode === 'pion'
-      ? (zh ? 'CAS 只编一次 / 4 个工作区无锁复用' : 'Built once in CAS / 4 worktrees reuse lock-free')
-      : mode === 'rust'
-        ? (zh ? '在 5 个独立 target/ 中重复编译 5 次' : 'Rebuilt 5× in separate target/ dirs')
-        : (zh ? '共享 GOCACHE / 跨工作区复用' : 'Shared GOCACHE / reused across checkouts');
-    const buildRes = b.mb > 0
-      ? (zh ? `5 个全部完成 / target/ 残留 ${mbStr}` : `All 5 built / ${mbStr} in target/ dirs`)
-      : mode === 'pion'
-        ? (zh ? `5 个全部完成 / 源码树 ${mbStr} 残留` : `All 5 built / ${mbStr} left in checkouts`)
-        : (zh ? `5 个全部完成 / 比 Pion 慢 ${slower} 倍` : `All 5 built / ${slower}× slower than Pion`);
-    const steps = [
-      { cmd: zh ? '5 个 git 工作区就绪' : '5 git worktrees active', startAt: sc.agents[0].steps[0].at, doneAt: Math.max(...sc.agents.map((ag) => ag.writeEnd)), kind: 'edit',
-        live: zh ? '5 个模块并行修改中…' : 'Editing 5 modules in parallel…', res: zh ? '5 个模块并行修改完成' : '5 modules edited in parallel', cls: 'is-ok' },
-      { cmd: zh ? '共享运行库与依赖' : 'Shared runtime & packages', startAt: sc.Tb, doneAt: partsDone, kind: 'parts',
-        tag: mode === 'pion' ? 'CAS' : mode === 'rust' ? 'target/' : 'GOCACHE',
-        live: shared ? (zh ? '内容寻址复用中…' : 'Reusing by content hash…') : (zh ? '每个工作区各编一遍…' : 'Every worktree compiles its own copy…'),
-        res: partRes, cls: shared ? 'is-ok' : 'is-warn' },
-      { cmd: zh ? '5 工作区并行构建' : '5-checkout parallel build', startAt: sc.Tb, doneAt: sc.Te, kind: 'build',
-        live: zh ? '5 个工作区同时构建中…' : 'Building 5 checkouts at once…', res: buildRes, cls: b.mb > 0 ? 'is-warn' : 'is-ok' },
-      { cmd: zh ? '5 万行改一行增量构建' : '50k-LOC 1-line incremental', startAt: sc.Ti, doneAt: sc.Tie, kind: 'incr',
-        live: zh ? `${BUILD_CMD[mode]} 增量重建中…` : `${BUILD_CMD[mode]}…`, res: zh ? 'release 二进制已重建 / 可进 CI' : 'Release binary rebuilt / Ready for CI', cls: 'is-ok' },
-    ];
-
-    return {
-      mode, zh, sc, b, incr, rows, steps, finalPill, pillWarn,
-      buildFrac: Math.max(0.06, b.ms / maxBuild),
-      incrFrac: Math.max(0.06, incr / maxIncr),
-      cacheFrac: b.mb > 0 ? Math.max(0.06, b.mb / maxMb) : 0,
-      buildSlow: b.ms > pion.ms,
-      incrSlow: incr > awData.incr_ms.pion,
-      casWin: Math.min(0.35, sc.dur * 0.4),
-    };
+  function buildAgentModel() {
+    if (!awData) return null;
+    const modes = {};
+    for (const mode of ['pion', 'go', 'rust']) {
+      const sc = plan(awData, mode);
+      const agents = sc.agents.map((ag) => ({
+        parts: ag.build.map((b) => ({ kind: b.kind, s: b.s - sc.Tb, e: b.e - sc.Tb })),
+        end: ag.built - sc.Tb,
+      }));
+      modes[mode] = { agents, dur: sc.dur, mb: awData.build[mode].mb };
+    }
+    const maxDur = Math.max(...Object.values(modes).map((x) => x.dur));
+    return { modes, maxDur, span: Math.max(1, Math.ceil(maxDur)), end: maxDur + AR_HOLD };
   }
 
   function mountAgentRuntime() {
-    if (!awData) return;
-    arModel = buildAgentModel(arMode);
-    const m = arModel;
-    for (const b of $$('[data-ar-mode]')) {
-      b.classList.toggle('is-active', b.dataset.arMode === arMode);
+    arModel = buildAgentModel();
+    if (!arModel) return;
+    const bind = [];
+    for (const track of $$('#ar-tl .ar-tl-track[data-wt]')) {
+      const ag = arModel.modes[track.dataset.mode].agents[+track.dataset.wt];
+      [...track.children].forEach((el, k) => bind.push({ el, fill: el.querySelector('i'), p: ag.parts[k] }));
     }
-    $('#ar-feed-file').textContent = m.zh ? `5 工作区 / .${EXT[arMode]}` : `5 worktrees / .${EXT[arMode]}`;
-
-    $('#ar-wt-list').innerHTML = TASKS.map((wt, idx) => (
-      `<div class="ar-wt" data-wt-idx="${idx}">
-        <span class="ar-wt-dot"></span>
-        <div>
-          <div class="ar-wt-top"><span class="ar-wt-name mono">wt-0${idx + 1} / ${wt.stem}</span><span class="ar-wt-badge mono"></span></div>
-          <div class="ar-wt-task">${m.zh ? wt.zh : wt.en}</div>
-          <div class="ar-wt-prog"><i></i></div>
-        </div>
-      </div>`
-    )).join('');
-
-    $('#ar-feed').innerHTML = m.steps.map((st, idx) => (
-      `<div class="ar-step" data-step-idx="${idx}">
-        <div class="ar-step-top mono"><span class="ar-step-cmd">${st.cmd}</span><span class="ar-step-ms"></span></div>
-        <div class="ar-step-res"></div>
-      </div>`
-    )).join('');
-
-    $('#ar-checks').innerHTML = m.rows.map((r) => (
-      `<div class="ar-chk mono" data-ar-row="${r.key}"><span class="ar-chk-name">${r.name}</span><span class="ar-chk-st"></span></div>`
-    )).join('');
-
-    const lbls = m.zh ? ['5 工作区', '改一行', '源码残留'] : ['5 builds', '1-line edit', 'In-tree'];
-    $('#ar-bars').innerHTML = `
-      <div class="ar-bar-row"><span>${lbls[0]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.buildSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
-      <div class="ar-bar-row"><span>${lbls[1]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.incrSlow ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
-      <div class="ar-bar-row"><span>${lbls[2]}</span><span class="ar-bar-track"><i style="width:100%" class="${m.cacheFrac > 0 ? 'is-slow' : ''}"></i></span><span class="ar-bar-val"></span></div>
-    `;
-
+    for (const line of $$('#ar-tl .ar-go-line')) {
+      const built = arModel.modes.go.agents[+line.dataset.wt].parts.filter((p) => p.kind === 'built');
+      [...line.children].forEach((el, k) => bind.push({ el, fill: el.querySelector('i'), p: built[k] }));
+    }
+    const vals = $$('#ar-tl .ar-tl-val[data-wt]').map((el) => ({ el, end: arModel.modes[el.dataset.mode].agents[+el.dataset.wt].end }));
+    const stat = (k) => $(`#ar-tl [data-stat="${k}"]`);
     arDom = {
+      bind: bind.filter((b) => b.p),
+      vals,
       clock: $('#ar-clock'),
       dot: $('#ar-live-dot'),
-      pill: $('#ar-feed-pill'),
-      cache: $('#ar-cache-val'),
-      wts: $$('#ar-wt-list .ar-wt').map((el) => ({ el, badge: el.querySelector('.ar-wt-badge'), bar: el.querySelector('.ar-wt-prog i') })),
-      steps: $$('#ar-feed .ar-step').map((el) => ({ el, ms: el.querySelector('.ar-step-ms'), res: el.querySelector('.ar-step-res') })),
-      rows: $$('#ar-checks .ar-chk').map((el) => ({ el, st: el.querySelector('.ar-chk-st') })),
-      bars: $$('#ar-bars .ar-bar-row').map((el) => ({ fill: el.querySelector('.ar-bar-track i'), val: el.querySelector('.ar-bar-val') })),
+      head: $('#ar-tl .ar-tl-head-line'),
+      note: $('#ar-tl .ar-tl-note'),
+      pionMs: stat('pion-ms'), pionMb: stat('pion-mb'), pionHits: stat('pion-hits'),
+      goMs: stat('go-ms'), rustMs: stat('rust-ms'), rustMb: stat('rust-mb'),
     };
-
-    arTime = Math.min(arTime, m.sc.end);
+    arTime = Math.min(arTime, arModel.end);
     updateAgentFrame(arTime);
   }
 
   function updateAgentFrame(tRaw) {
     if (!arModel || !arDom) return;
     const m = arModel;
-    const sc = m.sc;
-    const zh = m.zh;
-    const t = Math.max(0, Math.min(sc.end, tRaw));
-    const done = t >= sc.Tie;
-    const buildFrac = clamp01((t - sc.Tb) / Math.max(0.001, sc.Te - sc.Tb));
-    const incrFrac = clamp01((t - sc.Ti) / Math.max(0.001, sc.Tie - sc.Ti));
+    const zh = currentLang === 'zh';
+    const t = Math.max(-AR_LEAD, Math.min(m.end, tRaw));
+    const running = t < m.maxDur;
+    const upTo = (dur) => fmtBuildMs(Math.max(0, Math.min(t, dur)) * 1000);
+    const mbAt = (x) => (x.mb * clamp01(t / x.dur)).toFixed(2);
 
-    if (arDom.clock) arDom.clock.textContent = `${t.toFixed(1)} s / ${sc.end.toFixed(1)} s`;
-    if (arDom.dot) arDom.dot.className = `ar-live-dot ${done ? (m.pillWarn ? 'is-warn' : 'is-ok') : 'is-run'}`;
-    if (arDom.pill) {
-      let text, warn = false;
-      if (t < sc.Tb) text = zh ? '编辑中' : 'Editing';
-      else if (t < sc.Te) text = zh ? '并行构建中' : 'Building';
-      else if (!done) text = zh ? '增量构建' : 'Incremental';
-      else { text = m.finalPill; warn = m.pillWarn; }
-      arDom.pill.textContent = text;
-      arDom.pill.classList.toggle('is-warn', warn);
+    if (arDom.clock) arDom.clock.textContent = `${Math.max(0, Math.min(t, m.maxDur)).toFixed(2)} s`;
+    if (arDom.dot) arDom.dot.className = `ar-live-dot ${running ? 'is-run' : 'is-ok'}`;
+    for (const b of arDom.bind) {
+      if (b.p.kind === 'reused') b.el.classList.toggle('is-on', t >= b.p.s);
+      else b.fill.style.transform = `scaleX(${clamp01((t - b.p.s) / Math.max(0.001, b.p.e - b.p.s)).toFixed(4)})`;
     }
-    const curMb = m.b.mb * buildFrac;
-    if (arDom.cache) {
-      arDom.cache.textContent = `${curMb.toFixed(2)} MB`;
-      arDom.cache.classList.toggle('is-heavy', curMb > 0.05);
+    for (const v of arDom.vals) {
+      v.el.textContent = t <= 0 ? '' : fmtBuildMs(Math.min(t, v.end) * 1000);
+      v.el.classList.toggle('is-done', t >= v.end);
     }
-
-    // Col 1: the five worktrees
-    for (let idx = 0; idx < sc.agents.length; idx++) {
-      const ag = sc.agents[idx];
-      const w = arDom.wts[idx];
-      if (!w) continue;
-      const edit = ag.steps[0];
-      const incrStep = ag.steps.find((s) => s.kind === 'incr');
-      let prog = 0, cls = 'ar-wt', badge = zh ? '排队' : 'queue';
-      if (t < edit.at) {
-        prog = 0;
-      } else if (t < sc.Tb) {
-        prog = 0.04 + 0.36 * clamp01((t - edit.at) / edit.dur);
-        cls += ' is-run';
-        badge = zh ? '编辑' : 'edit';
-      } else if (t < ag.built) {
-        let bp = 0, hit = false;
-        for (const part of ag.build) {
-          if (part.kind === 'reused') {
-            if (t >= part.s) { bp += 1 / 3; if (t < part.s + m.casWin) hit = true; }
-          } else if (t >= part.e) bp += 1 / 3;
-          else if (t > part.s) bp += (t - part.s) / Math.max(0.001, part.e - part.s) / 3;
-        }
-        prog = 0.4 + 0.45 * bp;
-        cls += hit ? ' is-cas' : ' is-build';
-        badge = hit
-          ? (m.mode === 'pion' ? (zh ? 'CAS 命中' : 'CAS hit') : (zh ? '缓存命中' : 'cache hit'))
-          : (zh ? '构建' : 'build');
-      } else if (incrStep && t >= incrStep.at && t < incrStep.at + incrStep.dur) {
-        prog = 0.85 + 0.15 * clamp01((t - incrStep.at) / Math.max(0.001, incrStep.dur));
-        cls += ' is-run';
-        badge = zh ? '增量' : 'incr';
-      } else {
-        prog = incrStep && t < incrStep.at ? 0.85 : 1;
-        cls += ' is-ok';
-        badge = '✓';
-      }
-      w.el.className = cls;
-      w.badge.textContent = badge;
-      w.bar.style.transform = `scaleX(${prog.toFixed(4)})`;
-    }
-
-    // Col 2: the four stages of the run
-    for (let i = 0; i < m.steps.length; i++) {
-      const st = m.steps[i];
-      const d = arDom.steps[i];
-      if (!d) continue;
-      let msText;
-      if (st.kind === 'edit') msText = `${sc.agents.filter((ag) => t >= ag.writeEnd).length}/5`;
-      else if (st.kind === 'parts') msText = st.tag;
-      else if (st.kind === 'build') msText = buildFrac > 0 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
-      else msText = incrFrac > 0 ? fmtMs(m.incr * incrFrac) : '0.0 ms';
-      d.ms.textContent = msText;
-      if (t < st.startAt) {
-        d.el.className = 'ar-step';
-        d.res.className = 'ar-step-res is-idle';
-        d.res.textContent = zh ? '等待中…' : 'Queued…';
-      } else if (t < st.doneAt) {
-        d.el.className = 'ar-step is-active';
-        d.res.className = 'ar-step-res is-live';
-        d.res.textContent = st.live;
-      } else {
-        d.el.className = 'ar-step is-shown';
-        d.res.className = `ar-step-res ${st.cls}`;
-        d.res.textContent = st.res;
-      }
-    }
-
-    // Col 3: six cache and speed rows + three scaleX() bars
-    for (let i = 0; i < m.rows.length; i++) {
-      const r = m.rows[i];
-      const d = arDom.rows[i];
-      if (!d) continue;
-      const vis = t >= r.at;
-      d.el.classList.toggle('is-pending', !vis);
-      d.st.className = `ar-chk-st ${vis ? r.cls : 'is-pending'}`;
-      d.st.textContent = vis ? r.value : '…';
-    }
-    if (arDom.bars.length === 3) {
-      arDom.bars[0].fill.style.transform = `scaleX(${(m.buildFrac * buildFrac).toFixed(4)})`;
-      arDom.bars[0].val.textContent = buildFrac > 0 ? fmtBuildMs(m.b.ms * buildFrac) : '0 ms';
-      arDom.bars[1].fill.style.transform = `scaleX(${(m.incrFrac * incrFrac).toFixed(4)})`;
-      arDom.bars[1].val.textContent = incrFrac > 0 ? fmtMs(m.incr * incrFrac) : '0.0 ms';
-      arDom.bars[2].fill.style.transform = `scaleX(${(m.cacheFrac * buildFrac).toFixed(4)})`;
-      arDom.bars[2].val.textContent = `${curMb.toFixed(2)} MB`;
+    const P = m.modes.pion, R = m.modes.rust, G = m.modes.go;
+    const hits = P.agents.reduce((n, ag) => n + ag.parts.filter((p) => p.kind === 'reused' && t >= p.s).length, 0);
+    if (arDom.pionMs) arDom.pionMs.textContent = upTo(P.dur);
+    if (arDom.pionMb) arDom.pionMb.textContent = zh ? `源码树 ${mbAt(P)} MB` : `${mbAt(P)} MB in-tree`;
+    if (arDom.pionHits) arDom.pionHits.textContent = zh ? `${hits} 次复用` : `${hits} CAS hits`;
+    if (arDom.goMs) arDom.goMs.textContent = upTo(G.dur);
+    if (arDom.rustMs) arDom.rustMs.textContent = upTo(R.dur);
+    if (arDom.rustMb) arDom.rustMb.textContent = zh ? `残留 ${mbAt(R)} MB` : `${mbAt(R)} MB in target/`;
+    if (arDom.note) arDom.note.classList.toggle('is-on', t >= P.dur);
+    if (arDom.head) {
+      arDom.head.style.left = `${(clamp01(t / m.span) * 100).toFixed(3)}%`;
+      arDom.head.classList.toggle('is-on', t > 0 && running);
     }
   }
 
@@ -468,70 +308,70 @@ export function initSite() {
       cancelAnimationFrame(arRafId);
       arRafId = 0;
     }
+    arLastFrameMs = 0;
+  }
+
+  // One frame: advance by the real time since the previous visible frame (nothing on the first one,
+  // so time spent hidden or scrolled away is not played). The run plays once and settles on its end.
+  function agentFrame(now) {
+    const dt = arLastFrameMs ? Math.max(0, now - arLastFrameMs) / 1000 : 0;
+    arLastFrameMs = now;
+    arTime += dt;
+    if (arTime >= arModel.maxDur) {
+      arTime = arModel.end;
+      updateAgentFrame(arTime);
+      return false;
+    }
+    updateAgentFrame(arTime);
+    return true;
   }
 
   function startAgentLoop() {
-    if (arRafId || !arModel || !arInView || document.hidden || isReducedMotion() || arManualHold) return;
-    arLastFrameMs = performance.now();
+    if (arRafId || !arModel || !arInView || document.hidden || isReducedMotion() || arManualHold || arTime >= arModel.maxDur) return;
+    arLastFrameMs = 0;
     const tick = (now) => {
       arRafId = 0;
-      if (!arModel || !arInView || document.hidden || isReducedMotion() || arManualHold) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - arLastFrameMs) / 1000));
-      arLastFrameMs = now;
-      const loopDur = arModel.sc.end + 0.9;
-      arTime += dt;
-      if (arTime >= loopDur) arTime = 0;
-      updateAgentFrame(arTime);
-      arRafId = requestAnimationFrame(tick);
+      if (!arModel || !arInView || document.hidden || isReducedMotion() || arManualHold) { arLastFrameMs = 0; return; }
+      if (agentFrame(now)) arRafId = requestAnimationFrame(tick);
     };
     arRafId = requestAnimationFrame(tick);
   }
 
-  function setAgentMode(mode, replay = true) {
-    arMode = ['pion', 'rust', 'go'].includes(mode) ? mode : 'pion';
+  function replayAgents() {
     arManualHold = false;
     stopAgentLoop();
-    mountAgentRuntime();
-    if (isReducedMotion() || !replay) {
-      arTime = arModel ? arModel.sc.end : 0;
-      updateAgentFrame(arTime);
-    } else {
-      arTime = 0;
-      arHasAutoStarted = true;
-      updateAgentFrame(0);
-      startAgentLoop();
-    }
+    if (!arModel) return;
+    arTime = isReducedMotion() ? arModel.end : -AR_LEAD;
+    arHasAutoStarted = true;
+    updateAgentFrame(arTime);
+    startAgentLoop();
   }
+  $('#btn-ar-replay').addEventListener('click', replayAgents);
 
-  for (const b of $$('[data-ar-mode]')) {
-    b.addEventListener('click', () => setAgentMode(b.dataset.arMode, true));
-  }
-  $('#btn-ar-replay').addEventListener('click', () => setAgentMode(arMode, true));
-
-  // Initial mount at final state (so pre-scroll contrast/no-JS parity is crisp); starts from 0.0s on scroll into view
+  // Mounted at the final state (as the static page shows it); plays from the start on scroll into view.
   mountAgentRuntime();
   if (arModel) {
-    arTime = arModel.sc.end;
+    arTime = arModel.end;
     updateAgentFrame(arTime);
   }
 
-  const chassisWrap = $('#laptop-chassis-wrap');
-  if (chassisWrap && typeof IntersectionObserver !== 'undefined') {
+  const arWindow = $('#ar-app');
+  if (arWindow && typeof IntersectionObserver !== 'undefined') {
     const arObs = new IntersectionObserver((entries) => {
       const vis = entries.some((e) => e.isIntersecting);
       arInView = vis;
       if (vis && !isReducedMotion() && !arManualHold) {
         if (!arHasAutoStarted) {
           arHasAutoStarted = true;
-          arTime = 0;
-          updateAgentFrame(0);
+          arTime = -AR_LEAD;
+          updateAgentFrame(arTime);
         }
         startAgentLoop();
       } else {
         stopAgentLoop();
       }
     }, { threshold: 0.2 });
-    arObs.observe(chassisWrap);
+    arObs.observe(arWindow);
   }
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopAgentLoop();
@@ -541,24 +381,10 @@ export function initSite() {
     reducedMotionMQ.addEventListener('change', () => {
       if (isReducedMotion()) {
         stopAgentLoop();
-        if (arModel) { arTime = arModel.sc.end; updateAgentFrame(arTime); }
+        if (arModel) { arTime = arModel.end; updateAgentFrame(arTime); }
       } else {
         startAgentLoop();
       }
-    });
-  }
-
-  // ── Subtle Anti-Reflective Glass Sheen on Front-Facing Laptop ───────────
-  const glassGlare = $('#laptop-glass-glare');
-  if (chassisWrap && glassGlare) {
-    chassisWrap.addEventListener('pointermove', (e) => {
-      if (reducedMotionMQ && reducedMotionMQ.matches) return;
-      const r = chassisWrap.getBoundingClientRect();
-      const nx = ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1;
-      glassGlare.style.setProperty('--glare-angle', `${(122 + nx * 14).toFixed(1)}deg`);
-    }, { passive: true });
-    chassisWrap.addEventListener('pointerleave', () => {
-      glassGlare.style.setProperty('--glare-angle', '122deg');
     });
   }
 
@@ -868,12 +694,32 @@ export function initSite() {
     },
     settleWarp: () => settleWarpNow(),
     selectWorkflow: (s) => selectWorkflowStep(s),
-    setAgentMode: (m, replay = true) => setAgentMode(m, replay),
+    // Seconds on the shared build clock: 0 = all three start building, arEnd = the held final state.
     setAgentProgress: (p) => {
       arManualHold = true;
       stopAgentLoop();
       if (arModel) {
-        arTime = Math.max(0, Math.min(1, p)) * arModel.sc.end;
+        arTime = Math.max(0, Math.min(1, p)) * arModel.end;
+        updateAgentFrame(arTime);
+      }
+    },
+    // Plays n frames dt ms apart through the real frame step from 0 s; returns the clock (s).
+    stepAgentFrames: (n, dtMs) => {
+      arManualHold = true;
+      stopAgentLoop();
+      if (!arModel) return 0;
+      arTime = 0;
+      let now = 1000;
+      agentFrame(now);
+      for (let i = 0; i < n && arTime < arModel.maxDur; i++) { now += dtMs; agentFrame(now); }
+      return arTime;
+    },
+    // Back to the final state with the scroll-in autoplay armed again (after setAgentProgress / setAgentTime).
+    resumeAgents: () => {
+      arManualHold = false;
+      stopAgentLoop();
+      if (arModel) {
+        arTime = arModel.end;
         updateAgentFrame(arTime);
       }
     },
@@ -881,7 +727,7 @@ export function initSite() {
       arManualHold = true;
       stopAgentLoop();
       if (arModel) {
-        arTime = Math.max(0, Math.min(arModel.sc.end, sec));
+        arTime = Math.max(-AR_LEAD, Math.min(arModel.end, sec));
         updateAgentFrame(arTime);
       }
     },
@@ -890,9 +736,9 @@ export function initSite() {
       hero: heroCtrl ? heroCtrl.getStats() : null,
       lang: currentLang,
       wtStep,
-      arMode,
       arTime: +arTime.toFixed(3),
-      arEnd: arModel ? arModel.sc.end : 0,
+      arStart: -AR_LEAD,
+      arEnd: arModel ? arModel.end : 0,
       arRafActive: arRafId !== 0,
     }),
   };

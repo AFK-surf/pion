@@ -38,13 +38,18 @@ let aw = null;
     if (aw.cold_ms[lang] !== race('50k', LANG[lang])) fail(`${lang} 50k cold build in the scene (${aw.cold_ms[lang]}) differs from build-data (${race('50k', LANG[lang])})`);
   }
   if (aw.build.pion.mb !== 0) fail('Pion leaves build output in the checkouts, the page says 0.00 MB');
-  // Static (no-JS) rows and bars show Pion's final state.
-  const rows = [...html.matchAll(/<div class="ar-chk mono" data-ar-row="(\w+)"><span class="ar-chk-name">([^<]*)<\/span><span class="ar-chk-st[^"]*">([^<]*)<\/span>/g)].map((m) => [m[1], m[3]]);
-  const wantRows = [['runtime', '1 built / 4 hit'], ['pkgs', '1 built / 4 hit'], ['lock', 'lock-free'], ['target', `0 (${aw.build.pion.mb.toFixed(2)} MB)`], ['incr', fmtMs(aw.incr_ms.pion)], ['cold', fmtMs(aw.cold_ms.pion)]];
-  if (JSON.stringify(rows) !== JSON.stringify(wantRows)) fail(`Section 02 static rows are ${JSON.stringify(rows)}, want ${JSON.stringify(wantRows)}`);
   const pionMs = `${Math.round(casTable.pion.ms)} ms`;
   const incrStr = `${aw.incr_ms.pion.toFixed(1)} ms`;
   const tool = html.slice(html.indexOf('id="tooling"'), html.indexOf('id="speed"'));
+  // No language switch: the three languages' final timeline ships in the page, every number in it.
+  if (/data-ar-mode=|role="tablist"/.test(tool)) fail('Section 02 must not have a language switch');
+  const fmtBuild = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`);
+  const tl = text(tool.slice(tool.indexOf('id="ar-tl"')));
+  for (const want of [`${fmtBuild(aw.build.pion.ms)}0.00 MB in-tree8 CAS hits`, `${fmtBuild(aw.build.go.ms)}0.00 MB`, `${fmtBuild(aw.build.rust.ms)}${aw.build.rust.mb.toFixed(2)} MB in target/0 shared`,
+    `Pion ${fmtMs(aw.incr_ms.pion)} / Go ${fmtMs(aw.incr_ms.go)} / Rust ${fmtMs(aw.incr_ms.rust)}`, `5/5 done / ${fmtBuild(aw.build.pion.ms)}`]) {
+    if (!tl.includes(want)) fail(`Section 02 timeline does not say ${JSON.stringify(want)}`);
+  }
+  if ((tool.match(/class="ar-tl-track" [^>]*data-mode="(pion|rust)"/g) || []).length !== 10 || (tool.match(/class="ar-go-line"/g) || []).length !== 5) fail('Section 02 timeline must ship 5 Pion lanes, 5 Go lines and 5 Rust lanes');
   if (aw.build.go.mb !== 0) fail('the page says Go leaves 0.00 MB in the checkouts, the build table differs');
   for (const want of [pionMs, incrStr, `(${(casTable.go.ms / casTable.pion.ms).toFixed(1)}× faster than Go, ${(casTable.rust.ms / casTable.pion.ms).toFixed(1)}× faster than Rust)`, `vs ${casTable.rust.mb.toFixed(2)} MB across 5 Rust checkouts`, `${(aw.incr_ms.go / aw.incr_ms.pion).toFixed(1)}× faster than Go and ${(aw.incr_ms.rust / aw.incr_ms.pion).toFixed(1)}× faster than Rust`]) {
     if (!tool.includes(want)) fail(`Section 02 does not say ${JSON.stringify(want)}`);
@@ -311,7 +316,6 @@ for (const plate of [
   'assets/bg-hero-basalt-depth.webp',
   'assets/bg-workflow-horizon-dark.webp',
   'assets/bg-footer-ridges-light.webp',
-  'assets/laptop-studio-chassis.webp',
 ]) {
   if (!fs.existsSync(path.join(dist, plate))) fail(`required visual plate ${plate} is missing from dist`);
 }
@@ -320,4 +324,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: page matches its sources (parallel worktrees 1/5/10 x 3 set-ups; at work: 5-checkout build & 50k race; 7-lib CI build & disk; full CI gate; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates; 3 lazy clips within budget)`);
+console.log(`PASS: page matches its sources (parallel worktrees 1/5/10 x 3 set-ups; at work: 5-checkout build & 50k race; 7-lib CI build & disk; full CI gate; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 4 WebP plates; 3 lazy clips within budget)`);
