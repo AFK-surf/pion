@@ -103,8 +103,8 @@ if [ "$RC" -ne 0 ] || [ "$(printf '%s' "$SUM" | sed -n 's/.*rejected=\([0-9]*\).
   exit 1
 fi
 
-# Byte swaps (tests/e2e/qbe_bswap_bytes/bswap.ssa): the front end reads `bswap`
-# as its shift / mask definition, so the whole trace validates.
+# Byte swaps (tests/e2e/qbe_bswap_bytes/bswap.ssa): `bswap` is the validator
+# operator `UnOp.Bswap`, and the whole trace validates.
 "$QBE" -d MG -o /dev/null "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/bswap.ssa" 2> "$WORK/bswap.mg"
 set +e
 OUT=$("$TV" --trace "$WORK/bswap.mg" --strict)

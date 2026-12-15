@@ -122,6 +122,22 @@ def clzC (cls : Cls) (v : BitVec 64) : BitVec 64 :=
   let x6 := x5 ||| (x5 >>> 32)
   popcntBV (x6 ^^^ -1#64) - clzBias cls
 
+/-- The low 4 bytes of `v` reversed (`bswap32`; bits 32-63 of `v` are not read). -/
+def bswap32BV (v : BitVec 64) : BitVec 64 :=
+  ((v >>> 24) &&& 255#64) ||| ((v >>> 8) &&& 65280#64) ||| ((v &&& 65280#64) <<< 8) |||
+    ((v &&& 255#64) <<< 24)
+
+/-- `bswap`: the low 4 (`W`) or 8 (`L`) bytes reversed (`bswap_cls`). -/
+def bswapC (cls : Cls) (v : BitVec 64) : BitVec 64 :=
+  let x := maskC cls v
+  match cls with
+  | .W => bswap32BV x
+  | .L => (bswap32BV (x &&& 4294967295#64) <<< 32) ||| bswap32BV (x >>> 32)
+
+/-- `bswapC` is `fold.c`'s byte reversal on a sample of each class. -/
+example : bswapC .W 0x1122334455667788#64 = 0x88776655#64 := by decide
+example : bswapC .L 0x0102030405060708#64 = 0x0807060504030201#64 := by decide
+
 /-- QBE unary operators (`vendor/qbe/fold.c`); the result has class `cls`. -/
 def evalUn (cls : Cls) : UnOp → BitVec 64 → BitVec 64
   | .Copy, v => maskC cls v
@@ -134,6 +150,7 @@ def evalUn (cls : Cls) : UnOp → BitVec 64 → BitVec 64
   | .ExtUW, v => maskC cls (extU 32 v)
   | .Ctz, v => maskC cls (ctzC cls v)
   | .Clz, v => maskC cls (clzC cls v)
+  | .Bswap, v => maskC cls (bswapC cls v)
 
 /-- QBE binary operators (`vendor/qbe/fold.c`); `none` exactly when the
 operation traps (division by zero, signed `MIN / -1`). Operands are read at
@@ -448,6 +465,20 @@ theorem clz_cls_spec (c : Cls) (v : Std.U64) : clz_cls c v = ok ⟨clzC c v.bv�
       u64_shr_lit _ 16#u64 (by decide), u64_shr_lit _ 32#u64 (by decide)]
     rfl
 
+theorem u64_shl_lit (a n : Std.U64) (h : n.val < 64) : Pion.U64.shl a n = ok ⟨a.bv <<< n.val⟩ := by
+  simp only [Pion.U64.shl, h, ↓reduceIte]
+
+theorem bswap32_spec (v : Std.U64) : bswap32 v = ok ⟨bswap32BV v.bv⟩ := by
+  simp only [bswap32, u64_shr_lit _ 24#u64 (by decide), u64_shr_lit _ 8#u64 (by decide),
+    u64_shl_lit _ 8#u64 (by decide), u64_shl_lit _ 24#u64 (by decide), bind_ok]
+  rfl
+
+theorem bswap_cls_spec (c : Cls) (v : Std.U64) : bswap_cls c v = ok ⟨bswapC c v.bv⟩ := by
+  cases c <;>
+  · simp only [bswap_cls, mask_cls_spec, bind_ok, bswap32_spec, u64_shr_lit _ 32#u64 (by decide),
+      u64_shl_lit _ 32#u64 (by decide)]
+    rfl
+
 theorem eval_un_const_sound (cls : Cls) (op : UnOp) (v : Std.U64) :
     eval_un_const cls op v = ok ⟨evalUn cls op v.bv⟩ := by
   cases op
@@ -469,6 +500,7 @@ theorem eval_un_const_sound (cls : Cls) (op : UnOp) (v : Std.U64) :
     simp
   · simp only [eval_un_const, evalUn, ctz_cls_spec, mask_cls_spec, bind_ok]
   · simp only [eval_un_const, evalUn, clz_cls_spec, mask_cls_spec, bind_ok]
+  · simp only [eval_un_const, evalUn, bswap_cls_spec, mask_cls_spec, bind_ok]
 
 theorem bool_u64_spec (b : Bool) : bool_u64 b = ok ⟨b2v b⟩ := by
   cases b <;> rfl
@@ -1807,7 +1839,7 @@ def binArgCls (op : BinOp) (cls : Cls) (n : Nat) : Cls :=
 /-- Class at which the operand of `cls op a` is read (`unop_arg_cls`). -/
 def unArgCls (op : UnOp) (cls : Cls) : Cls :=
   match op with
-  | .Copy | .Neg | .Ctz | .Clz => cls
+  | .Copy | .Neg | .Ctz | .Clz | .Bswap => cls
   | _ => .W
 
 def setReg (regs : Nat → BitVec 64) (t : Std.I32) (v : BitVec 64) : Nat → BitVec 64 :=

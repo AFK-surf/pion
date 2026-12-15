@@ -1217,6 +1217,7 @@ theorem evalUn_argmask (c : Cls) (op : UnOp) (x : BitVec 64) :
   | Neg => simp only [unArgCls, evalUn, maskC_neg_maskC]
   | Ctz => simp only [unArgCls, evalUn, ctzC, maskC_idem]
   | Clz => simp only [unArgCls, evalUn, clzC, maskC_idem]
+  | Bswap => simp only [unArgCls, evalUn, bswapC, maskC_idem]
   | _ =>
     simp only [unArgCls]
     exact evalUn_low c _ (by simp [extBits]) (fun i hi => maskC_low .W x i
