@@ -796,8 +796,9 @@ static void test_array_and_map(void) {
 
     /* pion_arr_take_imm: O(1) zero-copy steal when uniquely owned, copy+clear fallback otherwise. */
     {
-        /* 1. Uniquely owned 4B Int array: O(1) backing steal + safe reuse after clear */
-        void *ai = pion_arr_new(8, 4);
+        /* 1. Uniquely owned 4B Int array with a separate buffer (grown from empty):
+         * O(1) backing steal + safe reuse after clear */
+        void *ai = pion_arr_new(0, 4);
         for (int64_t k = 0; k < 8; k++) pion_arr_push(ai, k * 10 + 1);
         void *orig_ptr = ((PionArray *)ai)->data;
         void *imm = pion_arr_take_imm(ai);
@@ -811,8 +812,11 @@ static void test_array_and_map(void) {
         pion_rc_dec(imm);
         pion_rc_dec(ai);
 
-        /* 2. Uniquely owned 1B Byte array: O(1) steal preserves elem_stride == 1 */
-        void *ab = pion_arr_new(4, 2);
+        /* 2. Uniquely owned 1B Byte array (separate buffer: grown past its 8
+         * inline slots, then cleared): O(1) steal preserves elem_stride == 1 */
+        void *ab = pion_arr_new(0, 2);
+        for (int64_t k = 0; k < 9; k++) pion_arr_push(ab, k);
+        pion_arr_clear(ab);
         pion_arr_push(ab, 10);
         pion_arr_push(ab, 255);
         void *orig_b = ((PionArray *)ab)->data;
@@ -825,8 +829,8 @@ static void test_array_and_map(void) {
         pion_rc_dec(immb);
         pion_rc_dec(ab);
 
-        /* 3. Uniquely owned Object array (Strings): O(1) steal conserves element RC */
-        void *ao = pion_arr_new(2, 1);
+        /* 3. Uniquely owned Object array (Strings, separate buffer): O(1) steal conserves element RC */
+        void *ao = pion_arr_new(0, 1);
         void *s0 = pion_str_from_cstr("alpha", 5);
         void *s1 = pion_str_from_cstr("beta", 4);
         pion_arr_push(ao, (int64_t)(uintptr_t)s0);
@@ -842,10 +846,46 @@ static void test_array_and_map(void) {
         pion_rc_dec(ao);
         pion_rc_dec(immo);
 
+        /* 3b. Inline elements (data == a + 1) are never stolen: copy + clear, the
+         * receiver keeps its inline buffer, outlives or dies before the result. */
+        {
+            void *ain = pion_arr_new(8, 4);
+            for (int64_t k = 0; k < 8; k++) pion_arr_push(ain, k + 100);
+            assert(((PionArray *)ain)->data == (int64_t *)((PionArray *)ain + 1));
+            void *immin = pion_arr_take_imm(ain);
+            assert(((PionArray *)immin)->data == (int64_t *)((PionArray *)immin + 1));
+            assert(((PionArray *)ain)->data == (int64_t *)((PionArray *)ain + 1));
+            assert(pion_arr_len(ain) == 0 && pion_arr_len(immin) == 8);
+            pion_arr_push(ain, 5);
+            assert(pion_arr_get(ain, 0) == 5 && pion_arr_get(immin, 0) == 100);
+            pion_rc_dec(ain);
+            for (int64_t k = 0; k < 8; k++) assert(pion_arr_get(immin, k) == k + 100);
+            pion_rc_dec(immin);
+
+            void *aino = pion_arr_new(2, 1);
+            void *t0 = pion_str_from_cstr("gamma", 5);
+            pion_arr_push(aino, (int64_t)(uintptr_t)t0);
+            void *immino = pion_arr_take_imm(aino);
+            assert(((PionArray *)immino)->data != ((PionArray *)aino)->data);
+            assert((((PionHeader *)t0) - 1)->local_rc == 2u); /* t0 + immino; aino was cleared */
+            pion_rc_dec(aino);
+            assert(strcmp(((PionString *)(uintptr_t)pion_arr_get(immino, 0))->data, "gamma") == 0);
+            pion_rc_dec(immino);
+            assert((((PionHeader *)t0) - 1)->local_rc == 1u);
+            pion_rc_dec(t0);
+        }
+
+        /* 4-5. The guards below are checked on arrays with a separate buffer
+         * (empty 4 B array: 2 inline slots, the third push grows to cap 4),
+         * so take_imm reaches them instead of stopping at the inline check. */
+
         /* 4. Aliased (local_rc == 2): copy + clear fallback */
-        void *al = pion_arr_new(4, 4);
+        void *al = pion_arr_new(0, 4);
         pion_arr_push(al, 11);
         pion_arr_push(al, 22);
+        pion_arr_push(al, 0);
+        pion_arr_truncate(al, 2);
+        assert(((PionArray *)al)->data != (int64_t *)((PionArray *)al + 1) && ((PionArray *)al)->cap == 4);
         pion_rc_inc(al);
         void *orig_al = ((PionArray *)al)->data;
         void *immal = pion_arr_take_imm(al);
@@ -857,8 +897,12 @@ static void test_array_and_map(void) {
         pion_rc_dec(immal);
 
         /* 5. Frozen & immortal arrays: copy + clear fallback */
-        void *af = pion_arr_new(2, 4);
+        void *af = pion_arr_new(0, 4);
         pion_arr_push(af, 33);
+        pion_arr_push(af, 0);
+        pion_arr_push(af, 0);
+        pion_arr_truncate(af, 1);
+        assert(((PionArray *)af)->data != (int64_t *)((PionArray *)af + 1) && ((PionArray *)af)->cap == 4);
         pion_rc_freeze(af);
         void *orig_af = ((PionArray *)af)->data;
         void *immaf = pion_arr_take_imm(af);
@@ -867,8 +911,12 @@ static void test_array_and_map(void) {
         pion_rc_dec(af);
         pion_rc_dec(immaf);
 
-        void *aimm = pion_arr_new(2, 4);
+        void *aimm = pion_arr_new(0, 4);
         pion_arr_push(aimm, 44);
+        pion_arr_push(aimm, 0);
+        pion_arr_push(aimm, 0);
+        pion_arr_truncate(aimm, 1);
+        assert(((PionArray *)aimm)->data != (int64_t *)((PionArray *)aimm + 1) && ((PionArray *)aimm)->cap == 4);
         pion_rc_immortalize(aimm);
         void *orig_aimm = ((PionArray *)aimm)->data;
         void *out_aimm = pion_arr_take_imm(aimm);
@@ -2264,6 +2312,310 @@ static void deep_worker(void *arg) {
         pion_rc_dec(v);
         pion_rc_dec(key);
     }
+}
+
+/* Array storage: empty arrays and arrays of at most 456 B of elements are one
+ * allocation (data == a + 1 when cap > 0) with no drop_fn unless the elements
+ * hold RC; growth moves inline elements to a separate buffer released by
+ * pion_arr_drop. Run under ASan/LSan this also checks the inline bytes are
+ * never freed on their own and the separate buffer is never leaked. */
+static PionDropFn test_arr_drop_fn(void *a) {
+    return (((PionHeader *)a) - 1)->drop_fn;
+}
+
+static int test_arr_inline(void *a) {
+    return ((PionArray *)a)->data == (int64_t *)((PionArray *)a + 1);
+}
+
+static void test_arr_inline_storage(void) {
+    void *gdrop = NULL; /* pion_arr_drop, read from an array that must carry it */
+    {
+        void *g = pion_arr_new(600, 0); /* 4800 B: separate buffer */
+        assert(!test_arr_inline(g) && test_arr_drop_fn(g) != NULL);
+        gdrop = (void *)test_arr_drop_fn(g);
+        pion_rc_dec(g);
+    }
+    /* 1. Empty arrays: <= 8 B elements get the 8 inline bytes as first slots
+     * (pion_arr_drop only for RC elements); wider ones no buffer, no drop_fn. */
+    static const int32_t kinds[] = {0, 1, 2, 4, 16 | (2 << 8), 24};
+    static const int64_t kcaps[] = {1, 1, 8, 2, 0, 0};
+    for (size_t ki = 0; ki < sizeof(kinds) / sizeof(kinds[0]); ki++) {
+        PionArray *e = (PionArray *)pion_arr_new(0, kinds[ki]);
+        assert(e->len == 0 && e->cap == kcaps[ki]);
+        assert(kcaps[ki] ? test_arr_inline(e) : e->data == NULL);
+        assert((void *)test_arr_drop_fn(e) == (kinds[ki] == 1 ? gdrop : NULL));
+        pion_rc_dec(e);
+    }
+    /* An empty array of wide RC-bearing elements (stride 16, slot 1 RC) has
+     * no inline slots: its first write grows a separate buffer and installs
+     * pion_arr_drop, which releases the element. */
+    {
+        PionArray *w = (PionArray *)pion_arr_new(0, 16 | (2 << 8));
+        assert(w->cap == 0 && w->data == NULL && test_arr_drop_fn(w) == NULL);
+        void *ws = pion_str_from_cstr("wide-rc-element-xxxxxxxxxxxxxxx", 31);
+        int64_t *slot = (int64_t *)pion_arr_push_flat_grow(w);
+        assert(w->cap == 4 && !test_arr_inline(w) && (void *)test_arr_drop_fn(w) == gdrop);
+        slot[0] = 7;
+        slot[1] = (int64_t)(uintptr_t)ws; /* the array takes this reference */
+        w->len = 1;
+        pion_rc_inc(ws);
+        assert((((PionHeader *)ws) - 1)->local_rc == 2u);
+        pion_rc_dec(w);
+        assert((((PionHeader *)ws) - 1)->local_rc == 1u);
+        pion_rc_dec(ws);
+    }
+    /* `let xs = []; xs.push(x)`: one allocation, no grow; the second push
+     * grows 1 -> 4 (not 2). */
+    {
+        PionArray *one = (PionArray *)pion_arr_new(0, 1);
+        void *s1 = pion_str_from_cstr("only-one-element-xxxxxxxxxxxxxx", 31);
+        pion_arr_push(one, (int64_t)(uintptr_t)s1);
+        assert(one->len == 1 && one->cap == 1 && test_arr_inline(one));
+        pion_arr_push(one, (int64_t)(uintptr_t)s1);
+        assert(one->len == 2 && one->cap == 4 && !test_arr_inline(one));
+        assert((((PionHeader *)s1) - 1)->local_rc == 3u);
+        pion_rc_dec(one);
+        assert((((PionHeader *)s1) - 1)->local_rc == 1u);
+        pion_rc_dec(s1);
+        PionArray *b8 = (PionArray *)pion_arr_new(0, 2);
+        for (int64_t i = 0; i < 8; i++) pion_arr_push(b8, i + 1);
+        assert(b8->cap == 8 && test_arr_inline(b8) && test_arr_drop_fn(b8) == NULL);
+        pion_arr_push(b8, 9);
+        assert(b8->cap == 16 && !test_arr_inline(b8) && (void *)test_arr_drop_fn(b8) == gdrop);
+        for (int64_t i = 0; i < 9; i++) assert(pion_arr_get(b8, i) == i + 1);
+        pion_rc_dec(b8);
+    }
+
+    /* 2. Empty arrays that grow get a separate buffer and pion_arr_drop. */
+    {
+        void *e = pion_arr_new(0, 0);
+        for (int64_t i = 0; i < 1000; i++) pion_arr_push(e, i * 3);
+        assert(!test_arr_inline(e) && (void *)test_arr_drop_fn(e) == gdrop);
+        for (int64_t i = 0; i < 1000; i++) assert(pion_arr_get(e, i) == i * 3);
+        pion_rc_dec(e);
+
+        void *eo = pion_arr_new(0, 1);
+        void *s = pion_str_from_cstr("empty-then-obj", 14);
+        pion_arr_push(eo, (int64_t)(uintptr_t)s);
+        assert((void *)test_arr_drop_fn(eo) == gdrop);
+        assert((((PionHeader *)s) - 1)->local_rc == 2u);
+        pion_rc_dec(eo);
+        assert((((PionHeader *)s) - 1)->local_rc == 1u);
+        pion_rc_dec(s);
+    }
+
+    /* 3. Inline boundary per stride: cap * stride <= 456 B inline, one more
+     * element is a separate buffer; zeroed arrays (bit 30) start at len == cap. */
+    static const int32_t strides[][2] = {{0, 8}, {2, 1}, {4, 4}, {16, 16}, {24, 24}, {32, 32}};
+    for (size_t si = 0; si < sizeof(strides) / sizeof(strides[0]); si++) {
+        int32_t fl = strides[si][0];
+        int64_t st = strides[si][1];
+        int64_t max_inl = 456 / st;
+        int64_t caps[] = {1, max_inl, max_inl + 1};
+        for (size_t ci = 0; ci < 3; ci++) {
+            int64_t cap = caps[ci];
+            int inl = cap * st <= 456;
+            PionArray *a = (PionArray *)pion_arr_new(cap, fl);
+            assert(a->cap == cap && a->len == 0);
+            assert(test_arr_inline(a) == inl);
+            assert(((uintptr_t)a->data & 7u) == 0);
+            assert((test_arr_drop_fn(a) == NULL) == inl);
+            pion_rc_dec(a);
+
+            PionArray *z = (PionArray *)pion_arr_new(cap, fl | 0x40000000);
+            assert(z->cap == cap && z->len == cap && test_arr_inline(z) == inl);
+            for (int64_t b = 0; b < cap * st; b++) assert(((uint8_t *)z->data)[b] == 0);
+            pion_rc_dec(z);
+        }
+    }
+
+    /* 4. Inline scalar arrays grow out of their inline buffer with every
+     * element preserved (1/4/8-byte and flat 24-byte strides). */
+    {
+        void *a8 = pion_arr_new(4, 0);
+        void *a1 = pion_arr_new(4, 2);
+        void *a4 = pion_arr_new(4, 4);
+        assert(test_arr_inline(a8) && test_arr_inline(a1) && test_arr_inline(a4));
+        assert(test_arr_drop_fn(a8) == NULL && test_arr_drop_fn(a1) == NULL && test_arr_drop_fn(a4) == NULL);
+        for (int64_t i = 0; i < 3000; i++) {
+            pion_arr_push(a8, i * 7 - 5);
+            pion_arr_push(a1, (i * 13) & 0xFF);
+            pion_arr_push(a4, (i * 11) & 0x7FFFFFFF);
+        }
+        assert(!test_arr_inline(a8) && !test_arr_inline(a1) && !test_arr_inline(a4));
+        assert((void *)test_arr_drop_fn(a8) == gdrop && (void *)test_arr_drop_fn(a1) == gdrop &&
+               (void *)test_arr_drop_fn(a4) == gdrop);
+        for (int64_t i = 0; i < 3000; i++) {
+            assert(pion_arr_get(a8, i) == i * 7 - 5);
+            assert(pion_arr_get(a1, i) == ((i * 13) & 0xFF));
+            assert(pion_arr_get(a4, i) == ((i * 11) & 0x7FFFFFFF));
+        }
+        pion_rc_dec(a8);
+        pion_rc_dec(a1);
+        pion_rc_dec(a4);
+
+        PionArray *f = (PionArray *)pion_arr_new(2, 24);
+        assert(test_arr_inline(f) && test_arr_drop_fn(f) == NULL);
+        for (int64_t i = 0; i < 40; i++) {
+            if (f->len == f->cap) {
+                assert(i >= 2); /* the first two fit inline */
+                int64_t *g = (int64_t *)pion_arr_push_flat_grow(f);
+                assert(g == f->data + 3 * f->len);
+            }
+            int64_t *slot = f->data + 3 * f->len;
+            slot[0] = i;
+            slot[1] = -i;
+            slot[2] = i * i;
+            f->len++;
+        }
+        assert(!test_arr_inline(f) && (void *)test_arr_drop_fn(f) == gdrop);
+        for (int64_t i = 0; i < 40; i++) {
+            int64_t *slot = f->data + 3 * i;
+            assert(slot[0] == i && slot[1] == -i && slot[2] == i * i);
+        }
+        pion_rc_dec(f);
+
+        /* extend / copy / self-extend across the inline boundary */
+        void *src = pion_arr_new(50, 0);
+        for (int64_t i = 0; i < 50; i++) pion_arr_push(src, i);
+        assert(test_arr_inline(src));
+        void *cp = pion_arr_copy(src);
+        assert(test_arr_inline(cp) && pion_arr_len(cp) == 50);
+        pion_arr_extend(cp, cp); /* 100 slots: leaves the inline buffer */
+        assert(!test_arr_inline(cp) && pion_arr_len(cp) == 100);
+        for (int64_t i = 0; i < 100; i++) assert(pion_arr_get(cp, i) == i % 50);
+        pion_rc_dec(cp);
+        pion_rc_dec(src);
+    }
+
+    /* 5. Inline object arrays keep pion_arr_drop: elements are released, the
+     * inline bytes are freed only with the object, before and after growth. */
+    {
+        void *s = pion_str_from_cstr("inline-element-xxxxxxxxxxxxxxxx", 31);
+        void *ao = pion_arr_new(4, 1);
+        assert(test_arr_inline(ao) && (void *)test_arr_drop_fn(ao) == gdrop);
+        for (int i = 0; i < 4; i++) pion_arr_push(ao, (int64_t)(uintptr_t)s);
+        assert((((PionHeader *)s) - 1)->local_rc == 5u);
+        pion_rc_dec(ao);
+        assert((((PionHeader *)s) - 1)->local_rc == 1u);
+
+        void *ag = pion_arr_new(2, 1);
+        for (int i = 0; i < 70; i++) pion_arr_push(ag, (int64_t)(uintptr_t)s);
+        assert(!test_arr_inline(ag) && (((PionHeader *)s) - 1)->local_rc == 71u);
+        pion_arr_truncate(ag, 10);
+        assert((((PionHeader *)s) - 1)->local_rc == 11u);
+        pion_rc_dec(ag);
+        assert((((PionHeader *)s) - 1)->local_rc == 1u);
+
+        /* flat RC struct (stride 16, slot 1 holds RC) inline */
+        PionArray *fo = (PionArray *)pion_arr_new(3, 16 | (2 << 8));
+        assert(test_arr_inline(fo) && (void *)test_arr_drop_fn(fo) == gdrop);
+        for (int64_t i = 0; i < 3; i++) {
+            int64_t *slot = (int64_t *)((char *)fo->data + (size_t)fo->len * 16);
+            slot[0] = i;
+            pion_rc_inc(s);
+            slot[1] = (int64_t)(uintptr_t)s;
+            fo->len++;
+        }
+        assert((((PionHeader *)s) - 1)->local_rc == 4u);
+        pion_rc_dec(fo);
+        assert((((PionHeader *)s) - 1)->local_rc == 1u);
+        pion_rc_dec(s);
+    }
+
+    /* 6. Freeze of empty and inline arrays (drop_fn NULL: no
+     * children to visit) and of an inline object array (its elements freeze). */
+    {
+        void *fe = pion_arr_new(0, 1);
+        pion_rc_freeze(fe);
+        assert(pion_hdr_owner(fe) == 0);
+        pion_rc_dec(fe);
+
+        void *fi = pion_arr_new(8, 0);
+        for (int64_t i = 0; i < 8; i++) pion_arr_push(fi, i);
+        pion_rc_freeze(fi);
+        assert(pion_hdr_owner(fi) == 0 && test_arr_inline(fi));
+        void *fic = pion_arr_take_imm(fi); /* frozen: copy, never steal */
+        assert(test_arr_inline(fic) && pion_arr_len(fic) == 8 && pion_arr_get(fic, 7) == 7);
+        pion_rc_dec(fic);
+        pion_rc_dec(fi);
+
+        void *s = pion_str_from_cstr("freeze-me-please-xxxxxxxxxxxxxxx", 32);
+        void *fo = pion_arr_new(2, 1);
+        pion_arr_push(fo, (int64_t)(uintptr_t)s);
+        pion_rc_dec(s);
+        pion_rc_freeze(fo);
+        assert(pion_hdr_owner(fo) == 0 && pion_hdr_owner(s) == 0);
+        pion_rc_dec(fo);
+    }
+    printf("[PASS] arr_inline_storage (empty / inline / grown, drop_fn, take_imm, freeze)\n");
+}
+
+/* Mutex[Array[T]] across threads: an empty object array, an inline object
+ * array and an inline scalar array live frozen in mutexes; workers push past
+ * the inline capacity (pion_arr_reserve sets drop_fn under the lock) and pop
+ * strings other workers created. TSan: no race on drop_fn or data; ASan/LSan:
+ * no UAF of the inline bytes and no leaked separate buffer. */
+typedef struct ArrInlEnv {
+    void *mu_empty;
+    void *mu_inl_obj;
+    void *mu_inl_int;
+} ArrInlEnv;
+
+static void arr_inl_env_drop(void *p) {
+    ArrInlEnv *e = (ArrInlEnv *)p;
+    pion_rc_dec(e->mu_empty);
+    pion_rc_dec(e->mu_inl_obj);
+    pion_rc_dec(e->mu_inl_int);
+}
+
+static void arr_inl_worker(void *arg) {
+    ArrInlEnv *e = (ArrInlEnv *)arg;
+    for (int i = 0; i < 1500; i++) {
+        void *s = pion_int_to_str(i);
+        void *mus[2] = {e->mu_empty, e->mu_inl_obj};
+        for (int k = 0; k < 2; k++) {
+            void *arr = (void *)(uintptr_t)pion_mutex_lock(mus[k]);
+            if ((i & 3) == 3 && pion_arr_len(arr) > 0) {
+                pion_rc_dec((void *)(uintptr_t)pion_arr_pop(arr));
+            } else {
+                pion_arr_push(arr, (int64_t)(uintptr_t)s);
+            }
+            pion_mutex_unlock(mus[k]);
+        }
+        pion_rc_dec(s);
+        void *ai = (void *)(uintptr_t)pion_mutex_lock(e->mu_inl_int);
+        pion_arr_push(ai, i);
+        pion_mutex_unlock(e->mu_inl_int);
+    }
+}
+
+static void test_mt_arr_inline_mutex(void) {
+    void *a_empty = pion_arr_new(0, 1);
+    void *a_inl_obj = pion_arr_new(4, 1);
+    void *a_inl_int = pion_arr_new(8, 0);
+    assert(test_arr_inline(a_empty) && test_arr_drop_fn(a_inl_int) == NULL);
+    ArrInlEnv *env = (ArrInlEnv *)pion_alloc((uint32_t)sizeof(ArrInlEnv), PION_TAG_STRUCT, arr_inl_env_drop);
+    env->mu_empty = pion_mutex_new((int64_t)(uintptr_t)a_empty, 1);
+    env->mu_inl_obj = pion_mutex_new((int64_t)(uintptr_t)a_inl_obj, 1);
+    env->mu_inl_int = pion_mutex_new((int64_t)(uintptr_t)a_inl_int, 1);
+    pion_rc_dec(a_empty);
+    pion_rc_dec(a_inl_obj);
+    pion_rc_dec(a_inl_int);
+    void *sc = pion_scope_begin();
+    for (int t = 0; t < 8; t++) pion_scope_spawn(sc, arr_inl_worker, env);
+    pion_scope_end(sc);
+    void *ai = (void *)(uintptr_t)pion_mutex_lock(env->mu_inl_int);
+    assert(pion_arr_len(ai) == 8 * 1500 && !test_arr_inline(ai) && test_arr_drop_fn(ai) != NULL);
+    int64_t sum = 0;
+    for (int64_t i = 0; i < pion_arr_len(ai); i++) sum += pion_arr_get(ai, i);
+    assert(sum == 8 * (1499 * 1500 / 2));
+    pion_mutex_unlock(env->mu_inl_int);
+    void *ae = (void *)(uintptr_t)pion_mutex_lock(env->mu_empty);
+    assert(test_arr_drop_fn(ae) != NULL && pion_arr_len(ae) == 8 * (1500 - 2 * 375)); /* 1125 pushes, 375 pops per worker */
+    pion_mutex_unlock(env->mu_empty);
+    pion_rc_dec(env);
+    printf("[PASS] mt_arr_inline_mutex (8 threads, empty / inline arrays grown under Mutex)\n");
 }
 
 static void test_mt_mutex_deep_containers(void) {
@@ -3805,11 +4157,14 @@ static void test_arr_ergonomics_and_double_to_str(void) {
 }
 
 static void test_slab_48b_and_arr_growth(void) {
-    /* 1. Empty array zero-overhead creation + 0 -> 4 -> 8 -> 16 -> 32 growth */
+    /* 1. Empty array: one inline 8 B slot in its own allocation, then
+     * 1 -> 4 -> 8 -> 16 -> 32 growth (never 1 -> 2). */
     PionArray *a = (PionArray *)pion_arr_new(0, 0);
-    assert(a->len == 0 && a->cap == 0 && a->data == NULL);
+    assert(a->len == 0 && a->cap == 1 && a->data == (int64_t *)(a + 1));
+    pion_arr_push(a, 1);
+    assert(a->len == 1 && a->cap == 1 && a->data == (int64_t *)(a + 1));
 
-    for (int64_t i = 0; i < 4; i++) {
+    for (int64_t i = 1; i < 4; i++) {
         pion_arr_push(a, i * 11 + 1);
         assert(a->len == i + 1);
         assert(a->cap == 4);
@@ -3833,7 +4188,7 @@ static void test_slab_48b_and_arr_growth(void) {
 
     /* Empty object array dropped without pushing */
     PionArray *empty_obj_arr = (PionArray *)pion_arr_new(0, 1);
-    assert(empty_obj_arr->len == 0 && empty_obj_arr->cap == 0 && empty_obj_arr->data == NULL);
+    assert(empty_obj_arr->len == 0 && empty_obj_arr->cap == 1 && empty_obj_arr->data == (int64_t *)(empty_obj_arr + 1));
     pion_rc_dec(empty_obj_arr);
 
     /* 2. 24B PionHeader + 16-class Slab (32B..1024B, 16B payload -> 40B class 1) */
@@ -9273,13 +9628,17 @@ static void test_bytes_new_zero_page_and_dirty_recycle(void) {
 
 static void test_arr_new_zero_flag(void) {
     const int32_t ZFLAG = 0x40000000;
-    /* 1. cap <= 0 with zero flag must stay empty (len == 0, cap == 0, data == NULL). */
+    /* 1. cap <= 0 with zero flag must stay empty (len == 0): only the inline
+     * 8 B first slots (2 x 4 B, 1 x 8 B), or none for a 16 B flat element. */
     PionArray *a0 = (PionArray *)pion_arr_new(0, 4 | ZFLAG);
-    assert(a0->len == 0 && a0->cap == 0 && a0->data == NULL && a0->elem_stride == 4 && a0->elem_is_obj == 0);
+    assert(a0->len == 0 && a0->cap == 2 && a0->data == (int64_t *)(a0 + 1) && a0->elem_stride == 4 && a0->elem_is_obj == 0);
     pion_rc_dec(a0);
     PionArray *aneg = (PionArray *)pion_arr_new(-7, 0 | ZFLAG);
-    assert(aneg->len == 0 && aneg->cap == 0 && aneg->data == NULL && aneg->elem_stride == 0 && aneg->elem_is_obj == 0);
+    assert(aneg->len == 0 && aneg->cap == 1 && aneg->data == (int64_t *)(aneg + 1) && aneg->elem_stride == 0 && aneg->elem_is_obj == 0);
     pion_rc_dec(aneg);
+    PionArray *a16 = (PionArray *)pion_arr_new(0, 16 | ZFLAG);
+    assert(a16->len == 0 && a16->cap == 0 && a16->data == NULL);
+    pion_rc_dec(a16);
 
     /* 2. Small (slab), medium (<= 256 KiB), and large (> 256 KiB) dirty-recycle zeroing
      *    for 1B (flags=2), 4B (flags=4), 8B (flags=0), and 16B flat POD (flags=16). */
@@ -12273,6 +12632,7 @@ int main(int argc, char **argv) {
     test_array_and_map();
     test_arr_ergonomics_and_double_to_str();
     test_slab_48b_and_arr_growth();
+    test_arr_inline_storage();
     test_map_try_get_and_100k();
     test_sha256();
     test_world(argc, argv);
@@ -12305,6 +12665,7 @@ int main(int argc, char **argv) {
     test_mt_channel_handoff_stress();
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();
+    test_mt_arr_inline_mutex();
     test_mt_mutex_set_owner_safety();
     test_mt_nested_scope();
     test_mt_spawn_stack_8mib();
