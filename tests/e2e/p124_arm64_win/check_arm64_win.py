@@ -42,6 +42,25 @@ def imm(s):
 
 # ---------------------------------------------------------------- asm --
 
+VOLATILE_DST = re.compile(r"^\S+\s+(?:[wx](?:[0-9]|1[0-8]|zr)|[sdqvb][0-7])\s*(?:,|$)")
+SECTION = re.compile(r"^\s*\.(section|text|data|bss)\b")
+TEXT_SECTION = re.compile(r"^\s*(\.text\b|\.section\s+\.text)")
+END_FUNCTION = re.compile(r"^/\* end function (\S+) \*/")
+FUNCTION_LABEL = re.compile(r'^([A-Za-z_.$][\w.$]*):$')
+LABEL = re.compile(r"^\s*[\w.$]+:\s*$")
+MEMORY = re.compile(r"^\[(\w+)(?:,\s*#?(-?\w+))?\](!?)$")
+TEB = re.compile(r"\b[xw]18\b")
+SET_FP = re.compile(r"^\s*mov\s+x29,\s*sp\s*$")
+SET_FP_PREFIX = re.compile(r"^\s*mov\s+x29,\s*sp")
+X_REG = re.compile(r"^x\d+$")
+GP_REG = re.compile(r"^[wx](\d+)$")
+FP_REG = re.compile(r"^[sdqvb](\d+)")
+ELF = re.compile(r"(?m)^\s*\.(type|size)\b|\.note\.GNU-stack|@progbits|@function")
+PROBE = re.compile(r"ldr\s+xzr,\s*\[x17\]")
+LONG = re.compile(r"^\s*\.long\b")
+COFF_SECTION = re.compile(r'^\.section\s+\.(text|data|bss|rdata)(?:\$(\S+?))?,"(\w+)"(?:,one_only,(\S+))?$')
+
+
 def functions(text):
     """[(name, [lines])] of each function body (label .. end marker)."""
     out = []
@@ -49,9 +68,9 @@ def functions(text):
     name = None
     in_text = False
     for ln in text.split("\n"):
-        if re.match(r"^\s*\.(section|text|data|bss)\b", ln):
-            in_text = re.match(r"^\s*(\.text\b|\.section\s+\.text)", ln) is not None
-        m = re.match(r"^/\* end function (\S+) \*/", ln)
+        if "." in ln and SECTION.match(ln):
+            in_text = TEXT_SECTION.match(ln) is not None
+        m = ln.startswith("/*") and END_FUNCTION.match(ln)
         if m:
             if cur is None or m.group(1) != name:
                 fail("unbalanced end marker for %s" % m.group(1))
@@ -61,8 +80,8 @@ def functions(text):
         if cur is not None:
             cur.append(ln)
             continue
-        m = re.match(r'^([A-Za-z_.$][\w.$]*):$', ln)
-        if in_text and m and not m.group(1).startswith(".L"):
+        m = in_text and ln.endswith(":") and FUNCTION_LABEL.match(ln)
+        if m and not m.group(1).startswith(".L"):
             name = m.group(1)
             cur = []
     return out
@@ -73,7 +92,7 @@ def is_dir(ln):
 
 
 def is_label(ln):
-    return re.match(r"^\s*[\w.$]+:\s*$", ln) is not None
+    return ":" in ln and LABEL.match(ln) is not None
 
 
 def split_insn(ln):
@@ -83,6 +102,8 @@ def split_insn(ln):
     parts = s.split(None, 1)
     ops = []
     if len(parts) > 1:
+        if "[" not in parts[1] and "]" not in parts[1]:
+            return parts[0], [o.strip() for o in parts[1].split(",")]
         depth = 0
         cur = ""
         for ch in parts[1]:
@@ -101,7 +122,7 @@ def split_insn(ln):
 
 def mem(op):
     """'[sp, #16]' / '[sp, #-48]!' -> (base, off, preindex)"""
-    m = re.match(r"^\[(\w+)(?:,\s*#?(-?\w+))?\](!?)$", op)
+    m = MEMORY.match(op)
     if not m:
         return None
     return m.group(1), int(m.group(2), 0) if m.group(2) else 0, m.group(3) == "!"
@@ -143,8 +164,7 @@ def seh_for(op, ops, x16):
             if not m or m[0] != "sp" or not m[2] or m[1] >= 0:
                 fail("x29/x30 not saved with stp ..., [sp, #-N]!: " + a)
             return ".seh_save_fplr_x %d" % -m[1], ("fplr_x", -m[1])
-        m = re.match(r"^\[sp\]$", ops[2])
-        if not m or len(ops) != 4:
+        if ops[2] != "[sp]" or len(ops) != 4:
             fail("x29/x30 not restored with ldp ..., [sp], #N: " + a)
         return ".seh_save_fplr_x %d" % imm(ops[3]), ("fplr_x", imm(ops[3]))
     if op in ("stp", "ldp", "str", "ldr") and ops[0] in CS_X | CS_D:
@@ -181,7 +201,7 @@ def is_frame_insn(op, ops):
 
 
 def norm_dir(d):
-    return re.sub(r"\s+", " ", d.strip().replace("\t", " "))
+    return " ".join(d.split())
 
 
 def check_seq(name, lines, seh, epi):
@@ -241,10 +261,13 @@ def check_seq(name, lines, seh, epi):
 
 
 def check_function(name, lines, seh, want_probe_min=4096):
-    body = [l for l in lines if l.strip() and not l.strip().startswith("/*")]
-    for l in body:
+    body = []
+    for l in lines:
         s = l.strip()
-        if re.search(r"\b[xw]18\b", s):
+        if not s or s.startswith("/*"):
+            continue
+        body.append(s)
+        if "18" in s and TEB.search(s):
             fail("%s: x18/w18 is the Windows TEB register: %s" % (name, s))
         if s.startswith((".type", ".size", "hint", ".hidden", ".note")):
             fail("%s: ELF / BTI line on arm64_win: %s" % (name, s))
@@ -255,18 +278,18 @@ def check_function(name, lines, seh, want_probe_min=4096):
             fail("%s: first line must be .seh_proc %s, got %s" % (name, name, body[0].strip()))
         if norm_dir(body[-1]) != ".seh_endproc":
             fail("%s: last line must be .seh_endproc" % name)
-        if sum(1 for l in body if norm_dir(l).startswith(".seh_proc")) != 1:
+        if sum(1 for l in body if l.startswith(".seh_proc")) != 1:
             fail("%s: more than one .seh_proc" % name)
         k = 1
-        end = next(j for j, l in enumerate(body) if norm_dir(l) == ".seh_endprologue")
+        end = next(j for j, l in enumerate(body) if l == ".seh_endprologue")
         pro = body[k:end]
         rest = body[end + 1:]
     else:
-        end = next(j for j, l in enumerate(body) if re.match(r"^\s*mov\s+x29,\s*sp\s*$", l))
+        end = next(j for j, l in enumerate(body) if SET_FP.match(l))
         pro = body[:end + 1]
         rest = body[end + 1:]
     fr = check_seq(name, pro, seh, False)
-    if not re.match(r"^\s*mov\s+x29,\s*sp", [l for l in pro if split_insn(l)][-1]):
+    if not SET_FP_PREFIX.match([l for l in pro if split_insn(l)][-1]):
         fail("%s: prologue must end with mov x29, sp" % name)
     if fr.total % 16:
         fail("%s: frame %d not 16-byte aligned" % (name, fr.total))
@@ -311,18 +334,17 @@ def check_function(name, lines, seh, want_probe_min=4096):
     epi_idx = set()
     while j < len(rest):
         l = rest[j]
-        p = split_insn(l)
-        if seh and norm_dir(l) == ".seh_startepilogue":
-            e = next(t for t in range(j, len(rest)) if norm_dir(rest[t]) == ".seh_endepilogue")
+        if seh and l == ".seh_startepilogue":
+            e = next(t for t in range(j, len(rest)) if rest[t] == ".seh_endepilogue")
             seq = rest[j + 1:e]
-            if not re.match(r"^\s*ret\s*$", rest[e + 1]):
+            if rest[e + 1] != "ret":
                 fail("%s: .seh_endepilogue not followed by ret" % name)
             epis.append(seq)
             epi_idx.update(range(j, e + 2))
             nret += 1
             j = e + 2
             continue
-        if p and p[0] == "ret":
+        if l.startswith("ret") and l.split(None, 1)[0] == "ret":
             if seh:
                 fail("%s: ret outside an epilogue" % name)
             # walk back over the deallocation to `ldp x29, x30`, then
@@ -347,7 +369,7 @@ def check_function(name, lines, seh, want_probe_min=4096):
             epi_idx.update(range(t, j + 1))
             nret += 1
         j += 1
-    if nret == 0 and not any(split_insn(l) and split_insn(l)[0] == "brk" for l in rest):
+    if nret == 0 and not any(l.startswith("brk") and l.split(None, 1)[0] == "brk" for l in rest):
         fail("%s: no epilogue" % name)
     fr.epi_kinds = []
     for seq in epis:
@@ -373,25 +395,28 @@ def check_function(name, lines, seh, want_probe_min=4096):
             fail("%s: epilogue restores %s, prologue saved %s" % (name, sorted(restored.items()), sorted(fr.saves.items())))
     # body writes of callee-saved registers must be covered by saves
     for li, l in enumerate(rest):
-        if li in epi_idx:
+        if li in epi_idx or l.startswith((".", "st", "cmp", "cmn", "tst", "b", "cb", "tb", "fcmp", "ret")):
+            continue
+        # Ordinary instructions write only their first operand. Keep full parsing
+        # for paired loads, dynamic allocations and any non-canonical operand.
+        if not l.startswith(("ldp", "sub")) and VOLATILE_DST.match(l):
             continue
         p = split_insn(l)
-        if p and p[0] == "sub" and p[1][:2] == ["sp", "sp"] and re.match(r"^x\d+$", p[1][2]):
+        if p and p[0] == "sub" and p[1][:2] == ["sp", "sp"] and X_REG.match(p[1][2]):
             fail("%s: unprobed dynamic allocation: %s" % (name, l.strip()))
         if not p or not p[1]:
             continue
         op, ops = p
-        if op.startswith(("st", "cmp", "cmn", "tst", "b", "cb", "tb", "fcmp", "ret", "br", "blr")):
-            continue
         dsts = [ops[0]]
         if op == "ldp":
             dsts.append(ops[1])
         for d in dsts:
             r = d.lower()
-            if re.match(r"^[wx](\d+)$", r) and 19 <= int(r[1:]) <= 28:
+            fp = FP_REG.match(r)
+            if GP_REG.match(r) and 19 <= int(r[1:]) <= 28:
                 r = "x" + r[1:]
-            elif re.match(r"^[sdqvb](\d+)", r) and 8 <= int(re.match(r"^[sdqvb](\d+)", r).group(1)) <= 15:
-                r = "d" + re.match(r"^[sdqvb](\d+)", r).group(1)
+            elif fp and 8 <= int(fp.group(1)) <= 15:
+                r = "d" + fp.group(1)
             else:
                 if r in ("x29", "w29", "sp") and not (op in ("sub", "add") and r == "sp"):
                     if not (op == "mov" and ops in (["sp", "x29"], ["sp", "x17"])):
@@ -404,7 +429,8 @@ def check_function(name, lines, seh, want_probe_min=4096):
 
 def cmd_asm(path, seh):
     text = open(path).read()
-    if re.search(r"(?m)^\s*\.(type|size)\b|\.note\.GNU-stack|@progbits|@function", text):
+    elf_tokens = (".type", ".size", ".note.GNU-stack", "@progbits", "@function")
+    if any(token in text for token in elf_tokens) and ELF.search(text):
         fail("%s: ELF directive in arm64_win text" % path)
     if seh != (".seh_proc" in text):
         fail("%s: .seh_* directives %s" % (path, "missing" if seh else "present without --seh"))
@@ -414,7 +440,7 @@ def cmd_asm(path, seh):
     nprobe = 0
     for name, lines in fns:
         fr, pro, _ = check_function(name, lines, seh)
-        if any(re.search(r"ldr\s+xzr,\s*\[x17\]", l) for l in pro):
+        if any("ldr" in l and PROBE.search(l) for l in pro):
             nprobe += 1
     print("[ok] %s: %d arm64_win functions (%d probed frames), seh=%d" % (path, len(fns), nprobe, int(seh)))
     return fns
@@ -639,7 +665,7 @@ def insn_offsets(lines):
     out = []
     for l in lines:
         out.append(off)
-        if split_insn(l) or re.match(r"^\s*\.long\b", l):
+        if split_insn(l) or LONG.match(l):
             off += 4
     return out, off
 
@@ -829,7 +855,7 @@ def cmd_elf(src, dst):
         s = ln.strip()
         if s.startswith((".seh_", ".linkonce")):
             continue
-        m = re.match(r'^\.section\s+\.(text|data|bss|rdata)(?:\$(\S+?))?,"(\w+)"(?:,one_only,(\S+))?$', s)
+        m = COFF_SECTION.match(s)
         if m:
             kind, sym = m.group(1), m.group(2) or m.group(4) or ""
             flags = {"text": '"ax",%progbits', "data": '"aw",%progbits', "bss": '"aw",%nobits', "rdata": '"a",%progbits'}[kind]
