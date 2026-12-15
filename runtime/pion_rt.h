@@ -176,6 +176,10 @@ uint64_t pion_rc_mg_load(const uint64_t *slot);
 void     pion_rc_param_owner(void *obj);
 void     pion_panic(const char *msg, const char *file, int32_t line) __attribute__((noreturn));
 void     pion_panic_oob(int64_t idx, int64_t len) __attribute__((noreturn));
+/* Called once on the first panic, after the stderr line and before abort();
+ * NULL clears. The first panic takes it: later panics, nested ones included, skip it. */
+typedef void (*PionPanicHook)(const char *msg, const char *file, int32_t line);
+void     pion_set_panic_hook(PionPanicHook hook);
 void     pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line);
 
 /* Math */
