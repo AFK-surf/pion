@@ -92,13 +92,87 @@ fn drv_count_tree_nofollow(world : World, dir : String) -> DrvCasSweepStats {
 }
 
 ///|
+/// What removing one staging entry `path` reclaims, by the rule of
+/// `drv_count_tree_nofollow` for what is inside a directory: a regular file is
+/// one file of its size, a real directory its tree, anything else (a symlink,
+/// which is unlinked and never followed) nothing.
+fn drv_count_entry_nofollow(world : World, path : String) -> DrvCasSweepStats {
+  let k = drv_lstat_kind(path)
+  if k == 2 {
+    return drv_count_tree_nofollow(world, path)
+  }
+  if k == 1 {
+    let bytes = match drv_lstat_regular_size(world, path) {
+      Some(sz) => sz
+      None => 0L
+    }
+    return DrvCasSweepStats::{ removed_files: 1, removed_bytes: bytes }
+  }
+  DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
+}
+
+///|
+/// The age stamp of a staging entry of lstat `kind`, never through a symlink:
+/// a symlink's own change time (`pion_cli_lpath_change_ms`), else its mtime.
+fn drv_stage_entry_mtime_ms(world : World, path : String, kind : Int) -> Int64 {
+  if kind == 3 {
+    c_cli_lpath_change_ms(drv_cpath(path))
+  } else {
+    fs_mtime_ms(world, path)
+  }
+}
+
+///|
+/// The pid a `<prefix><pid>.<seq>` staging name was made by, or `-1L` when the
+/// name carries none (`.reaping.5`, foreign names).
+fn drv_ws_stage_name_pid(name : String, prefix : String) -> Int64 {
+  if !drv_starts_with(name, prefix) {
+    return -1L
+  }
+  let rest = slice_str(name, prefix.length(), name.length())
+  let dot = drv_find_substr(rest, ".", 0)
+  if dot <= 0 {
+    return -1L
+  }
+  drv_parse_nonneg_int64(slice_str(rest, 0, dot), -1L)
+}
+
+///|
+/// Whether a staging entry without a `.lock` to probe (a `.pion_ws.*` killed
+/// between its `mkdir` and `.lock`, or with its `.lock` already unlinked; a
+/// `.reaping.*` whose remover died mid-delete) was left by a process that is
+/// gone. Seen under `<stage_root>/.gc.lock`, such an entry is never one being
+/// created (creation holds that lock until its `.lock` is taken). Only
+/// `quiescent` callers (`pionc cache pack-ci` with no live CAS session) take a
+/// dead or unknown creator as proof: a live pid (`pion_cli_pid_alive`, which
+/// answers alive whenever unsure) keeps the 60-second grace, as does every
+/// other caller, since a pid from another PID namespace sharing the cache
+/// cannot be checked.
+fn drv_ws_stage_owner_gone(name : String, prefix : String, quiescent : Bool) -> Bool {
+  if !quiescent {
+    return false
+  }
+  let pid = drv_ws_stage_name_pid(name, prefix)
+  pid <= 0L || c_cli_pid_alive(pid) == 0
+}
+
+///|
 /// Lazily removes orphaned `.pion_ws.<pid>.<seq>` stage directories (and
 /// abandoned `.reaping.*` leftovers > 60s old) using `<stage_root>/.gc.lock` +
 /// non-blocking `.lock` probing (safe across PID namespaces and containers):
 /// fail-closed if `.gc.lock` cannot be acquired; stale directories are
 /// atomically renamed to a private `.reaping.<pid>.<seq>` name under `.gc.lock`
 /// and deleted after the root lock is released. Returns reclaimed file/byte counts.
-fn drv_cleanup_stale_ws_stages_stats(world : World, stage_root : String) -> DrvCasSweepStats {
+/// With `quiescent` (the caller re-checked that no CAS session but its own is
+/// live, as `pionc cache pack-ci` does) it also takes the entries only an age
+/// rule kept: an unlocked `.pion_ws.*` or a `.reaping.*` of a dead process,
+/// whatever its age, and any other name (`pionc` never creates one there). A
+/// `.pion_ws.*` whose `.lock` is held stays in every mode.
+fn drv_cleanup_stale_ws_stages_stats(
+  world : World,
+  stage_root : String,
+  quiescent~ : Bool = false,
+) -> DrvCasSweepStats {
   let zero = DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
   if !fs_is_dir(world, stage_root) {
     return zero
@@ -116,26 +190,33 @@ fn drv_cleanup_stale_ws_stages_stats(world : World, stage_root : String) -> DrvC
     let name = entries[i]
     if name != ".gc.lock" {
       let entry_path = stage_root + "/" + name
+      let ek = drv_lstat_kind(entry_path)
       let mut stale = false
       if drv_starts_with(name, ".pion_ws.") {
+        // Its `.lock` is probed only inside a real directory: never through a
+        // symlinked entry into a lock somewhere else.
         let lock_path = entry_path + "/.lock"
-        if drv_is_regular_file(lock_path) {
+        if ek == 2 && drv_is_regular_file(lock_path) {
           let lk = c_fs_trylock(drv_cpath(lock_path))
           if lk >= 0L {
             c_fs_unlock(lk)
             stale = true
           }
         } else {
-          let mt = fs_mtime_ms(world, entry_path)
-          if mt > 0L && now_ms - mt > 60000L {
+          let mt = drv_stage_entry_mtime_ms(world, entry_path, ek)
+          if (mt > 0L && now_ms - mt > 60000L) ||
+          drv_ws_stage_owner_gone(name, ".pion_ws.", quiescent) {
             stale = true
           }
         }
       } else if drv_starts_with(name, ".reaping.") {
-        let mt = fs_mtime_ms(world, entry_path)
-        if mt > 0L && now_ms - mt > 60000L {
+        let mt = drv_stage_entry_mtime_ms(world, entry_path, ek)
+        if (mt > 0L && now_ms - mt > 60000L) ||
+        drv_ws_stage_owner_gone(name, ".reaping.", quiescent) {
           stale = true
         }
+      } else if quiescent && name != "." && name != ".." {
+        stale = true
       }
       if stale {
         let reap_path = stage_root + "/.reaping." + pid_s + "." + c_cli_next_seq().to_string()
@@ -151,13 +232,9 @@ fn drv_cleanup_stale_ws_stages_stats(world : World, stage_root : String) -> DrvC
   let mut removed_bytes = 0L
   let mut di = 0
   while di < to_delete.length() {
-    let before_st = drv_count_tree_nofollow(world, to_delete[di])
+    let before_st = drv_count_entry_nofollow(world, to_delete[di])
     let _ = drv_remove_tree_nofollow(world, to_delete[di])
-    let after_st = if drv_lstat_kind(to_delete[di]) == 2 {
-      drv_count_tree_nofollow(world, to_delete[di])
-    } else {
-      DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
-    }
+    let after_st = drv_count_entry_nofollow(world, to_delete[di])
     let df = before_st.removed_files - after_st.removed_files
     let db = before_st.removed_bytes - after_st.removed_bytes
     if df > 0 {

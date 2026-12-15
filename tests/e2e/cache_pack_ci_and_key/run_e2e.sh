@@ -20,7 +20,11 @@
 #      the manifests of cached checkouts — monorepo `subdir`s, a diamond that
 #      reaches a second package of an already-kept commit, in-repo `path`
 #      deps — and prunes the rest; a missing or empty lockfile list fails
-#      closed before anything is removed.
+#      closed before anything is removed. With no live CAS session the fresh
+#      staging a killed run left (a dead pid's unlocked `.pion_ws.*` /
+#      `.reaping.*`, foreign names) goes at once, held or live ones stay;
+#      after every drop flag + `--used-since` on two generations, a warm
+#      `--release` build hits 100% and leaves `obj/` untouched.
 #   5. `--drop-ssa` keeps `ssa/*.syms`, so a `--profile` build still hits;
 #      a unit missed for a lost sidecar reports `profile_syms_missing`;
 #      `--used-since` keeps the rows used since then (a plain and a profiled
@@ -463,6 +467,185 @@ jassert "$OUT" 'd["cache_dir"] == "'"$CAS2"'" and d["git_dir"].endswith("/git2")
 [ ! -e "$TMP_DIR/git2/repos-v2/$(printf '%064d' 1).git" ] || fail "--git-dir bare mirror kept"
 [ ! -e "$TMP_DIR/elsewhere" ] || fail "pack-ci touched \$PION_CACHE_DIR despite --cache-dir"
 echo "[PASS] pack-ci --locks"
+
+# A run killed by a CI timeout leaves fresh staging entries behind: a dead
+# pid's `.pion_ws.*` without its `.lock` (killed between `mkdir` and taking
+# it), a half-deleted `.reaping.*`, a foreign name. With no live CAS session,
+# pack-ci clears them whatever their age; a held `.lock` or a live pid's
+# entry stays, and with a live session nothing fresh goes.
+CAS9="$TMP_DIR/cas9"
+DEAD_PID="$(sh -c 'echo $$')"
+FRESH9="ws_stage/.pion_ws.$DEAD_PID.1 ssa_tmp/.pion_ws.$DEAD_PID.2 ssa_tmp/.reaping.$DEAD_PID.3 priv_obj/.pion_ws.$DEAD_PID.4 ws_stage/unknown"
+for d in $FRESH9; do
+  mkdir -p "$CAS9/$d"
+  printf 'x' > "$CAS9/$d/f"
+done
+# A stray top-level file, and a dead pid's stage name that is a symlink to a
+# directory outside holding an unheld `.lock`: never followed, never counted.
+printf 'abc' > "$CAS9/ws_stage/stray.txt"
+mkdir -p "$TMP_DIR/outside9"
+: > "$TMP_DIR/outside9/.lock"
+printf 'outside' > "$TMP_DIR/outside9/data"
+# The target is an hour old, the links are fresh: an age read through a link
+# would make them look stale.
+python3 -S -c 'import os, sys, time
+t = time.time() - 3600
+for p in sys.argv[1:]:
+    os.utime(p, (t, t))' "$TMP_DIR/outside9/.lock" "$TMP_DIR/outside9/data" "$TMP_DIR/outside9"
+ln -s "$TMP_DIR/outside9" "$CAS9/ws_stage/.pion_ws.$DEAD_PID.9"
+ln -s "$TMP_DIR/outside9" "$CAS9/ws_stage/.reaping.$DEAD_PID.10"
+mkdir -p "$CAS9/ws_stage/.pion_ws.$$.5" "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6" "$CAS9/pins"
+printf 'x' > "$CAS9/ws_stage/.pion_ws.$$.5/f"
+printf 'x' > "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/f"
+printf 'k\n' > "$CAS9/pins/434343_1_1.pin"
+mkfifo "$TMP_DIR/r9" "$TMP_DIR/p9" "$TMP_DIR/q9"
+python3 - "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/.lock" "$CAS9/pins/434343_1_1.pin.lock" "$TMP_DIR/r9" "$TMP_DIR/p9" "$TMP_DIR/q9" <<'PY' &
+import fcntl, sys
+st = open(sys.argv[1], "a+")
+fcntl.flock(st, fcntl.LOCK_EX)
+pin = open(sys.argv[2], "a+")
+fcntl.flock(pin, fcntl.LOCK_EX)
+open(sys.argv[3], "w").write("ready\n")
+open(sys.argv[4]).read()
+fcntl.flock(pin, fcntl.LOCK_UN)
+pin.close()
+open(sys.argv[3], "w").write("unpinned\n")
+open(sys.argv[5]).read()
+PY
+HOLDER_PID=$!
+holder_says() { # holder_says <what>: the holder's next line on r9, failing if it exits first or within 30 s
+  python3 - "$TMP_DIR/r9" "$HOLDER_PID" "$1" <<'PY' || fail "lock holder: no '$1' (exited or timed out)"
+import os, select, sys, time
+fifo, pid, want = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)  # also a writer: no EOF spin before the holder opens it
+buf, deadline = b"", time.time() + 30
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        chunk = os.read(fd, 64)
+        buf += chunk
+        if buf.strip() == want.encode():
+            sys.exit(0)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit(1)
+sys.exit(1)
+PY
+}
+holder_go() { # holder_go <fifo>: hand the holder its next line, failing if it exits first or within 30 s
+  python3 - "$1" "$HOLDER_PID" <<'PY' || fail "lock holder: did not take '$1' (exited or timed out)"
+import errno, os, select, sys, time
+fifo, pid = sys.argv[1], int(sys.argv[2])
+deadline = time.time() + 30
+while time.time() < deadline:
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno != errno.ENXIO:
+            raise
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            sys.exit(1)
+        select.select([], [], [], 0.05)
+        continue
+    os.write(fd, b"go\n")
+    os.close(fd)
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+holder_says ready
+OUT="$("$PIONC" cache pack-ci --json --cache-dir "$CAS9" --git-dir "$TMP_DIR/nogit9")"
+echo "pack-ci (live session, fresh staging) -> $OUT"
+for d in $FRESH9; do
+  [ -f "$CAS9/$d/f" ] || fail "pack-ci removed fresh $d while a CAS session was live"
+done
+[ -f "$CAS9/ws_stage/stray.txt" ] && [ -L "$CAS9/ws_stage/.pion_ws.$DEAD_PID.9" ] && [ -L "$CAS9/ws_stage/.reaping.$DEAD_PID.10" ] || fail "pack-ci removed fresh entries while a CAS session was live"
+jassert "$OUT" 'd["removed_files"] == 0 and d["removed_bytes"] == 0' "nothing fresh removed with a live session"
+holder_go "$TMP_DIR/p9"
+holder_says unpinned
+OUT="$("$PIONC" cache pack-ci --json --cache-dir "$CAS9" --git-dir "$TMP_DIR/nogit9")"
+echo "pack-ci (quiescent, fresh staging) -> $OUT"
+for d in $FRESH9 priv_obj ws_stage/stray.txt "ws_stage/.pion_ws.$DEAD_PID.9" "ws_stage/.reaping.$DEAD_PID.10"; do
+  [ ! -e "$CAS9/$d" ] && [ ! -L "$CAS9/$d" ] || fail "quiescent pack-ci left fresh $d of a killed run"
+done
+[ -f "$TMP_DIR/outside9/.lock" ] && [ "$(cat "$TMP_DIR/outside9/data")" = outside ] || fail "pack-ci touched the target of a symlinked stage"
+[ -f "$CAS9/ws_stage/.pion_ws.$$.5/f" ] || fail "quiescent pack-ci removed a live pid's fresh unlocked stage"
+[ -f "$CAS9/ssa_tmp/.pion_ws.$DEAD_PID.6/f" ] || fail "quiescent pack-ci removed a stage whose .lock is held"
+# 5 one-byte files + the 3-byte stray file; the symlink counts nothing.
+jassert "$OUT" 'd["removed_files"] == 6 and d["removed_bytes"] == 8' "quiescent fresh staging counted exactly" \
+  '"priv_obj" in d["removed_dirs"] and "ws_stage" in d["removed_dirs"]' "quiescent fresh staging dirs"
+holder_go "$TMP_DIR/q9"
+wait "$HOLDER_PID" || fail "lock holder failed"
+HOLDER_PID=""
+rm -rf "$CAS9/ws_stage/.pion_ws.$$.5"
+OUT="$("$PIONC" cache pack-ci --json --cache-dir "$CAS9" --git-dir "$TMP_DIR/nogit9")"
+[ ! -e "$CAS9/ssa_tmp" ] && [ ! -e "$CAS9/ws_stage" ] || fail "staging roots left once their holders exited: $(find "$CAS9" | head -20)"
+echo "[PASS] pack-ci quiescent fresh staging of a killed run"
+
+# Two generations of a workspace (c_sources dep, tests, a binary) packed with
+# every drop flag and --used-since: the next warm --release build hits every
+# unit and leaves obj/ as it was (no object nor `.osha` sidecar rewritten:
+# fingerprints are exact, PION_TEST_STAT_RACY_MS=0, so a stale one would be
+# re-hashed and written); the index only gains the relinked binary's row.
+W8="$TMP_DIR/w8"
+CAS8="$TMP_DIR/cas8"
+mkdir -p "$W8/dep/src" "$W8/dep/csrc" "$W8/lib/src" "$W8/app/src" "$CAS8"
+printf '[package]\nname = "dep8"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/dep8.c"]\n' > "$W8/dep/pion.toml"
+printf '#include <stdint.h>\nint64_t dep8_c(void) { return 40; }\n' > "$W8/dep/csrc/dep8.c"
+printf 'extern "C" fn dep8_c() -> Int64\npub fn dep8_num() -> Int64 { dep8_c() }\n' > "$W8/dep/src/lib.pion"
+printf '[package]\nname = "lib8"\nversion = "0.1.0"\n\n[dependencies]\ndep8 = { path = "../dep" }\n' > "$W8/lib/pion.toml"
+printf 'import "dep8"\npub fn lib8_num() -> Int64 { dep8::dep8_num() + 1L }\n' > "$W8/lib/src/lib.pion"
+printf 'test "lib8_ok" { debug_assert(lib8_num() == 41L, "lib8") }\n' > "$W8/lib/src/lib_test.pion"
+printf '[package]\nname = "app8"\nversion = "0.1.0"\n\n[dependencies]\nlib8 = { path = "../lib" }\n' > "$W8/app/pion.toml"
+printf 'import "lib8"\npub fn main(world : World) -> Int {\n  io_println(world, lib8::lib8_num().to_string())\n  0\n}\n' > "$W8/app/src/main.pion"
+printf 'test "app8_ok" { debug_assert(lib8::lib8_num() == 41L, "app8") }\n' > "$W8/app/src/app_test.pion"
+gen8() {
+  PION_TEST_STAT_RACY_MS=0 PION_CACHE_DIR="$CAS8" "$PIONC" build --release -o "$TMP_DIR/app8" "$W8/app" > /dev/null || fail "app8 build"
+  for p8 in app lib; do
+    T8="$(PION_TEST_STAT_RACY_MS=0 PION_CACHE_DIR="$CAS8" "$PIONC" test --json "$W8/$p8")" || fail "$p8 tests exited non-zero: $T8"
+    printf '%s' "$T8" | grep -q '"failed":0' || fail "$p8 tests: $T8"
+  done
+}
+gen8
+printf 'import "dep8"\npub fn lib8_num() -> Int64 { dep8::dep8_num() + 2L - 1L }\n' > "$W8/lib/src/lib.pion"
+gen8
+python3 - "$CAS8/index.tsv" <<'PY'
+import sys
+p = sys.argv[1]
+rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
+open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
+PY
+CUT8="$(date +%s)"
+gen8
+OUT="$(PION_CACHE_DIR="$CAS8" "$PIONC" cache pack-ci --json --drop-ssa --drop-testbin --drop-bin --used-since "$CUT8")"
+echo "pack-ci (all drop flags + --used-since, two generations) -> $OUT"
+jassert "$OUT" 'd["working_set"]["removed_entries"] > 0 and d["failed_evictions"] == 0' "two-generation working set"
+obj_state() { # obj_state <cas>: name, inode, mtime, ctime, size and SHA-256 of every obj/ file
+  python3 - "$1" <<'PY'
+import hashlib, os, sys
+b = os.path.join(sys.argv[1], "obj")
+for n in sorted(os.listdir(b)):
+    st = os.lstat(os.path.join(b, n))
+    h = hashlib.sha256(open(os.path.join(b, n), "rb").read()).hexdigest()
+    print(n, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, h)
+PY
+}
+[ "$(ls "$CAS8/obj" | grep -c '\.osha$')" -ge 3 ] || fail "no .osha sidecars to keep: $(ls "$CAS8/obj")"
+obj_state "$CAS8" > "$TMP_DIR/obj8.before"
+cut -f1 "$CAS8/index.tsv" | sort > "$TMP_DIR/idx8.before"
+PION_TEST_STAT_RACY_MS=0 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS8" "$PIONC" build --release --diag-compile="$TMP_DIR/d8.json" -o "$TMP_DIR/app8" "$W8/app" > /dev/null 2> "$TMP_DIR/t8.err"
+python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; sys.exit(0 if c["hit"] == 3 and c["miss"] == 0 else "warm after pack-ci: %s" % c)' "$TMP_DIR/d8.json" || fail "warm build after pack-ci missed: $(cat "$TMP_DIR/t8.err")"
+grep -q 'cstub=.*dep8.c HIT' "$TMP_DIR/t8.err" || fail "c_source missed after pack-ci: $(cat "$TMP_DIR/t8.err")"
+[ "$("$TMP_DIR/app8")" = "41" ] || fail "relinked app8 output"
+obj_state "$CAS8" > "$TMP_DIR/obj8.after"
+cmp -s "$TMP_DIR/obj8.before" "$TMP_DIR/obj8.after" || fail "warm build rewrote obj/: $(diff "$TMP_DIR/obj8.before" "$TMP_DIR/obj8.after")"
+cut -f1 "$CAS8/index.tsv" | sort | comm -13 "$TMP_DIR/idx8.before" - > "$TMP_DIR/idx8.added"
+[ "$(grep -c . "$TMP_DIR/idx8.added")" = 1 ] && grep -q '^nativebin:app8_' "$TMP_DIR/idx8.added" || fail "index rows added besides the relinked binary: $(cat "$TMP_DIR/idx8.added")"
+cut -f1 "$CAS8/index.tsv" | sort | comm -23 "$TMP_DIR/idx8.before" - | grep -q . && fail "warm build dropped index rows"
+echo "[PASS] pack-ci all drop flags + --used-since: warm build 100% hit, obj/ untouched"
 }
 
 # Sections 5-7 build independent profile and test caches. Install the
