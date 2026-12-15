@@ -1128,11 +1128,22 @@ try {
           toolingTop: location.hash === '#tooling' ? Math.round(document.getElementById('tooling').getBoundingClientRect().top) : null,
         };
       })()`;
-      const readyState = `(async () => {
+      const readyState = (waitAnim) => `(async () => {
         await window.__pionSite.ready();
+        const deadline = performance.now() + 4000;
         await new Promise((ok) => setTimeout(ok, 400));
+        const heroStats = () => window.__pionSite.getStats().hero || {};
+        let h = heroStats();
+        // Slow software rendering can leave the animation clock short of its threshold at 400 ms.
+        if (${waitAnim}) {
+          while (h.rafActive === true && !(h.frames > 2 && h.ambientT > 0.05)) {
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) break;
+            await new Promise((ok) => setTimeout(ok, Math.min(50, remaining)));
+            h = heroStats();
+          }
+        }
         const d = document.documentElement;
-        const h = window.__pionSite.getStats().hero || {};
         return { landed: d.classList.contains('is-warp-landed'), transit: d.classList.contains('is-warp-transit'), voidCur: h.voidCur, worm: h.wormholeActive, skipped: h.skippedWarp, raf: h.rafActive, frames: h.frames, ambientT: h.ambientT };
       })()`;
       const expectDeep = (where, a, b) => {
@@ -1155,10 +1166,10 @@ try {
         return true;
       })()`);
       await reload();
-      expectDeep('reload in deep space', await pg.evaluate(openState), await pg.evaluate(readyState));
+      expectDeep('reload in deep space', await pg.evaluate(openState), await pg.evaluate(readyState(true)));
       // A link straight to a section below the hero.
       await pg.navigate(`${base}?link=1#tooling`);
-      expectDeep('#tooling link', await pg.evaluate(openState), await pg.evaluate(readyState));
+      expectDeep('#tooling link', await pg.evaluate(openState), await pg.evaluate(readyState(false)));
       // A hash that names no section below the hero keeps the daylight entry.
       await pg.navigate(`${base}?link=2#missing`);
       const missing = await pg.evaluate(`(async () => { await window.__pionSite.ready(); return (window.__pionSite.getStats().hero || {}).skippedWarp; })()`);
