@@ -12072,6 +12072,102 @@ static void test_slab_thp_rlimit(void) {
 #endif
 }
 
+#ifndef _WIN32
+/* pion_set_panic_hook: each case panics in a forked child whose stderr and hook
+ * reports go to pipes; the child must still die of SIGABRT. */
+static int g_panic_hook_fd = -1;
+static int g_panic_hook_nested = 0;
+static void panic_hook_record(const char *msg, const char *file, int32_t line) {
+    char rec[256];
+    int n = snprintf(rec, sizeof(rec), "[%s|%s|%d]", msg, file, (int)line);
+    if (n <= 0 || (size_t)n >= sizeof(rec)) _exit(92);
+    for (size_t off = 0; off < (size_t)n;) {
+        ssize_t w = write(g_panic_hook_fd, rec + off, (size_t)n - off);
+        if (w > 0) off += (size_t)w;
+        else if (!(w < 0 && errno == EINTR)) _exit(91);
+    }
+    if (g_panic_hook_nested) pion_panic("nested", "nested.pion", 5);
+}
+static void panic_hook_read_all(int fd, char *buf, size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf + n, cap - 1 - n);
+        if (r > 0) {
+            n += (size_t)r;
+            if (n == cap - 1) break;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    buf[n] = 0;
+    close(fd);
+}
+/* want_hook ending in "|pion_rt.c|#]" matches a positive decimal line number
+ * there (the runtime's own __LINE__), the record ending the string. */
+static int panic_hook_match(const char *got, const char *want) {
+    size_t wl = strlen(want);
+    if (wl < 2 || strcmp(want + wl - 2, "#]") != 0) return strcmp(got, want) == 0;
+    if (strncmp(got, want, wl - 2) != 0) return 0;
+    const char *d = got + wl - 2;
+    if (*d < '1' || *d > '9') return 0;
+    while (*d >= '0' && *d <= '9') d++;
+    return strcmp(d, "]") == 0;
+}
+static void panic_hook_case(const char *name, int mode, const char *want_hook, const char *want_err) {
+    int errp[2], hookp[2];
+    assert(pipe(errp) == 0 && pipe(hookp) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(errp[0]);
+        close(hookp[0]);
+        if (dup2(errp[1], 2) < 0) _exit(90);
+        close(errp[1]);
+        g_panic_hook_fd = hookp[1];
+        g_panic_hook_nested = mode == 2;
+        pion_set_panic_hook(panic_hook_record);
+        if (mode == 3) pion_set_panic_hook(NULL);
+        if (mode == 1) pion_panic_oob(7, 3);
+        if (mode == 4) pion_panic_oob(INT64_MIN, INT64_MAX);
+        if (mode == 5) pion_panic(NULL, NULL, 0);
+        pion_panic("hook_msg", "hook_file.pion", 77);
+    }
+    close(errp[1]);
+    close(hookp[1]);
+    char ebuf[1024], hbuf[1024];
+    panic_hook_read_all(errp[0], ebuf, sizeof(ebuf));
+    panic_hook_read_all(hookp[0], hbuf, sizeof(hbuf));
+    int st = 0;
+    pid_t w;
+    while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    assert(w == pid);
+    if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) || !panic_hook_match(hbuf, want_hook) ||
+        strcmp(ebuf, want_err) != 0) {
+        fprintf(stderr, "FAIL panic hook %s: status=%d hook='%s' (want '%s') stderr='%s' (want '%s')\n",
+                name, st, hbuf, want_hook, ebuf, want_err);
+        exit(1);
+    }
+}
+static void test_panic_hook(void) {
+    panic_hook_case("panic", 0, "[hook_msg|hook_file.pion|77]",
+                    "pion panic at hook_file.pion:77: hook_msg\n");
+    panic_hook_case("panic_oob", 1, "[index 7 out of bounds (len 3)|pion_rt.c|#]",
+                    "pion panic: index 7 out of bounds (len 3)\n");
+    panic_hook_case("panic_oob_extremes", 4,
+                    "[index -9223372036854775808 out of bounds (len 9223372036854775807)|pion_rt.c|#]",
+                    "pion panic: index -9223372036854775808 out of bounds (len 9223372036854775807)\n");
+    panic_hook_case("panic_null", 5, "[|<unknown>|0]", "pion panic at <unknown>:0: \n");
+    panic_hook_case("nested", 2, "[hook_msg|hook_file.pion|77]",
+                    "pion panic at hook_file.pion:77: hook_msg\npion panic at nested.pion:5: nested\n");
+    panic_hook_case("cleared", 3, "", "pion panic at hook_file.pion:77: hook_msg\n");
+    printf("[PASS] pion_set_panic_hook: (msg, file, line), oob text and extremes, NULL args, nested panic, NULL clears; SIGABRT\n");
+}
+#endif
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -12253,6 +12349,9 @@ int main(int argc, char **argv) {
     test_auto_trim_live_heap_geometric_backoff();
     test_mt_main_thread_doorbell_flush();
     test_mt_doorbell_concurrent_trim_stress();
+#ifndef _WIN32
+    test_panic_hook();
+#endif
 
     if (run_bench) {
         run_slab_bench("mt");

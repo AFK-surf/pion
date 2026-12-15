@@ -1545,6 +1545,11 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_rc_param_owner(void *obj);` (private entry check for a borrowed managed-object parameter of a bodied native `extern "C" fn` (§4.2): returns when `obj` is null, frozen (`owner_tid == 0`), immortal, or owned by the calling thread (tid `1` while single-threaded), otherwise aborts with `rc on non-owning thread`;
   reads only the header's `owner_tid`/`flags` and never modifies RC.)
 - `void  pion_panic(const char *msg, const char *file, int32_t line);` (prints concise diagnostic to stderr and `abort()`/`_exit(1)`)
+- `void  pion_set_panic_hook(PionPanicHook hook);` (`typedef void (*PionPanicHook)(const char *msg, const char *file, int32_t line)`: for embedders whose process has no visible stderr, such as a Windows `/SUBSYSTEM:WINDOWS` GUI;
+  `NULL` clears.
+  On the first panic, after the unchanged stderr line and before `abort()`, the hook is called once with the message, file and line (`pion_panic_oob` passes `index <i> out of bounds (len <n>)` and the runtime's own file and line);
+  the first panic takes the hook out (one atomic exchange with `NULL`), so a panic inside the hook, or on another thread after the first, skips it.
+  `pion_panic`, `pion_panic_oob` and the runtime's internal `pion_die` call `abort()` through a non-`noreturn` helper and end in a spin, so the return addresses of their frames and of the helper's frame lie inside their own functions, where `.pdata`/`.eh_frame` lookups find them (wrappers that call `pion_die` last, such as `pion_oom`, are not covered).)
 - `void  pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line);`
 
 **Math (`Double`):**

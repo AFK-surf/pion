@@ -194,20 +194,20 @@ static PION_NOINLINE PION_HOT PionThreadTLS *pion_tls_raw(void);
 static inline PionHeader *pion_hdr(void *obj) {
     return ((PionHeader *)obj) - 1;
 }
-
+static void pion_finish_panic(const char *msg, const char *file, int32_t line, int print);
 PION_MINSIZE void pion_panic(const char *msg, const char *file, int32_t line) {
-    fprintf(stderr, "pion panic at %s:%d: %s\n",
-            file ? file : "<unknown>", (int)line, msg ? msg : "");
-    fflush(stderr); PION_PROF_PANIC_FLUSH();
-    abort();
+    pion_finish_panic(msg ? msg : "", file ? file : "<unknown>", line, 1);
+    for (;;) __asm__ volatile("nop");
 }
+/* Panic entry points end in a spin after pion_finish_panic (see there), never in
+ * a call: the line numbers below are kept, pion_die's __LINE__ is in its message. */
 
 /* A fixed name, not __FILE__: the absolute build path would make
  * libpionrt.a's size (and bytes) depend on where the tree is checked out. */
 #define PION_RT_FILE "pion_rt.c"
 static inline const char *pion_error_message(unsigned offset);
 static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
-    pion_panic(pion_error_message(offset), PION_RT_FILE, __LINE__);
+    pion_finish_panic(pion_error_message(offset), PION_RT_FILE, __LINE__, 1); for (;;) __asm__ volatile("nop");
 }
 
 /* Pass byte offsets on panic edges. A single base relocation in pion_die
@@ -261,10 +261,46 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
     PION_FAIL(oom);
 }
 
-PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
-    fprintf(stderr, "pion panic: index %" PRId64 " out of bounds (len %" PRId64 ")\n", idx, len);
+/* Optional embedder hook (e.g. a Windows GUI process, which has no stderr): called
+ * once, after the stderr line and before abort(). Taking it clears it, so a panic
+ * inside the hook, or on another thread after the first, skips it.
+ * pion_finish_panic is not noreturn and calls abort() through a volatile pointer,
+ * and its callers spin after it: a call to a noreturn function compiles to a
+ * function's last instruction, so its return address lies past the function's
+ * end, where Windows .pdata and .eh_frame lookups find the next function and
+ * stack walks stop. The asm after do_abort() keeps that call from becoming a
+ * tail jump, which would drop this frame. */
+static _Atomic(PionPanicHook) g_pion_panic_hook = NULL;
+
+PION_MINSIZE void pion_set_panic_hook(PionPanicHook hook) {
+    atomic_store_explicit(&g_pion_panic_hook, hook, memory_order_release);
+}
+
+static PION_NOINLINE PION_MINSIZE void pion_finish_panic(const char *msg, const char *file, int32_t line, int print) {
+    if (print) fprintf(stderr, "pion panic at %s:%d: %s\n", file, (int)line, msg);
     fflush(stderr); PION_PROF_PANIC_FLUSH();
-    abort();
+    PionPanicHook hook = atomic_exchange_explicit(&g_pion_panic_hook, NULL, memory_order_acq_rel);
+    if (hook) hook(msg, file, line);
+    void (*volatile do_abort)(void) = abort;
+    do_abort();
+    __asm__ volatile("nop");
+}
+
+PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
+    /* One format for stderr and the hook, which gets the line without the
+     * "pion panic: " prefix (12 bytes) and the newline (at most 81 bytes fit). */
+    static const char fmt[] = "pion panic: index %" PRId64 " out of bounds (len %" PRId64 ")\n";
+    char buf[96];
+    int n = snprintf(buf, sizeof(buf), fmt, idx, len);
+    if (n > 12 && (size_t)n < sizeof(buf) && buf[n - 1] == '\n') {
+        fputs(buf, stderr);
+        buf[n - 1] = 0;
+        pion_finish_panic(buf + 12, PION_RT_FILE, __LINE__, 0);
+    } else {
+        fprintf(stderr, fmt, idx, len);
+        pion_finish_panic("index out of bounds", PION_RT_FILE, __LINE__, 0);
+    }
+    for (;;) __asm__ volatile("nop");
 }
 
 PION_MINSIZE void pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line) {
