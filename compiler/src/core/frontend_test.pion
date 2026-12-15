@@ -609,6 +609,64 @@ test "negative: E_NON_EXHAUSTIVE on missing enum variant with fixit" {
 }
 
 ///|
+test "E_NOT_SEND explains the first failing path through concrete types" {
+  let defs =
+    "struct Inner { buf : Bytes }\n" +
+    "struct Outer { inner : Inner }\n" +
+    "struct Config { mut count : Int }\n" +
+    "struct AppState { cfg : Config }\n" +
+    "struct Holder { buf : Bytes }\n" +
+    "enum Event { Empty; Data(Array[Int]) }\n" +
+    "struct Boxed[T] { value : T }\n" +
+    "struct Node { next : Option[Node]; buf : Bytes }\n" +
+    "struct SendNode { next : Option[SendNode]; v : Int }\n" +
+    "struct Link { edge : Edge; buf : Bytes }\n" +
+    "enum Edge { End; Next(Link) }\n"
+  let capture = fn(ty : String) -> String {
+    defs + "pub fn f(world : World, x : " + ty + ") -> Unit {\n" +
+    "  scope(world, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit { let _ = x })\n" +
+    "  })\n}\n"
+  }
+  let chain = "field `Outer.inner` -> `Inner.buf` has non-Send type `Bytes`"
+  let cases = [
+    ("Outer", chain),
+    ("AppState", "field `AppState.cfg` -> `Config.count` is `mut`"),
+    ("Event", "variant `Event::Data` payload 0 has non-Send type `Array[Int]`"),
+    ("ImmArray[Holder]", "element of `ImmArray[Holder]` -> `Holder.buf` has non-Send type `Bytes`"),
+    ("Option[Holder]", "element of `Option[Holder]` -> `Holder.buf` has non-Send type `Bytes`"),
+    ("(Int, Holder)", "tuple element 1 -> `Holder.buf` has non-Send type `Bytes`"),
+    ("Boxed[Bytes]", "field `Boxed.value` has non-Send type `Bytes`"),
+    ("Boxed[Array[Int]]", "field `Boxed.value` has non-Send type `Array[Int]`"),
+    ("Node", "field `Node.buf` has non-Send type `Bytes`"),
+    ("Link", "field `Link.buf` has non-Send type `Bytes`"),
+    ("Mutex[Ptr]", "`Mutex[Ptr]` inner type `Ptr` is not Send-safe"),
+  ]
+  for pair in cases {
+    let (ty, reason) = pair
+    let (_, json, ds) = check_one(capture(ty))
+    assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", ty + json)
+    assert_eq(ds[0].fixit, "wrap `x` in `Mutex::new(...)` or transfer ownership with `move x` (not Send: " + reason + ")")
+  }
+  let (_, j, ds) = check_one(defs + "pub fn send(ch : Channel[Outer], x : Outer) -> Unit { let _ = ch.send(x) }\n")
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND" && ds[0].fixit.contains(chain), j)
+  for ty in ["SendNode", "Boxed[Int]", "Mutex[Config]", "Mutex[Bytes]"] {
+    let (ok, json, _) = check_one(capture(ty))
+    assert_true(ok, ty + json)
+  }
+}
+
+///|
+test "E_NOT_SEND points to the handle that prevents Mutex construction" {
+  let src =
+    "struct State { buf : Bytes; owner : Strong[Int] }\n" +
+    "pub fn f(x : State) -> Unit { let _ = Mutex::new(x) }\n"
+  let (_, json, ds) = check_one(src)
+  assert_true(ds.length() == 1 && ds[0].code == "E_NOT_SEND", json)
+  assert_true(ds[0].fixit.contains("field `State.owner` has non-Send type `Strong[Int]`"), json)
+}
+
+///|
 test "negative: E_NOT_SEND on val struct, spawn capture, and Channel::send" {
   let src_val =
     "pub val struct BadVal {\n" +
@@ -637,7 +695,7 @@ test "negative: E_NOT_SEND on val struct, spawn capture, and Channel::send" {
   assert_true(d2.length() >= 2, "at least 2 E_NOT_SEND errors")
   assert_true(d2[0].code == "E_NOT_SEND", "counter E_NOT_SEND")
   assert_true(d2[0].line == 6, "counter line 6")
-  assert_true(str_contains(d2[0].fixit, "Mutex::new"), "fixit suggests Mutex")
+  assert_eq(d2[0].fixit, "wrap `counter` in `Mutex::new(...)` or `AtomicInt::new(...)`")
   assert_true(str_contains(json2, "\"code\":\"E_NOT_SEND\""), "json code")
 
   let src_chan =

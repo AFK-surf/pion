@@ -4605,6 +4605,129 @@ fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
 }
 
 ///|
+/// Explain a rejection only after the checker has made its decision. A handle
+/// rejection can precede the Send check, even for an otherwise legal move.
+fn tc_not_send_reason(tc : TypeChecker, ty : Ty, handles~ : Bool = false) -> String {
+  let st = send_state_new()
+  st.use_tc_cache = false
+  tc_send_path(tc, ty, st, Map([]), 0, "", handles)
+}
+
+///|
+fn tc_not_send_hint(tc : TypeChecker, ty : Ty, base_fixit : String, handles~ : Bool = false) -> String {
+  let reason = tc_not_send_reason(tc, ty, handles=handles)
+  if reason == "" { base_fixit } else { base_fixit + " (not Send: " + reason + ")" }
+}
+
+///|
+fn tc_send_path(
+  tc : TypeChecker,
+  ty : Ty,
+  st : SendState,
+  visiting : Map[String, Bool],
+  depth : Int,
+  path : String,
+  handles : Bool,
+) -> String {
+  if depth >= 16 {
+    return ""
+  }
+  let mut md = 999999
+  if handles {
+    if ty_cross_class(tc, ty, false, Map([])) != CROSS_HANDLE {
+      return ""
+    }
+  } else if is_send_ty_rec(tc, ty, false, st, mut md) {
+    return ""
+  }
+  let prefix = if path == "" { "" } else { path + " -> " }
+  match ty {
+    TStruct(name, args) | TEnum(name, args) => {
+      // Only the cycle key uses equivalence classes. Substitute the original
+      // arguments below so e.g. Array[Int] is never printed as Bytes.
+      let norm = send_abstract_args(tc, args, false, st, mut md)
+      let kind = match ty {
+        TStruct(_, _) => "S:"
+        _ => "E:"
+      }
+      let key = send_norm_key(kind, name, norm)
+      if visiting.contains(key) {
+        return ""
+      }
+      let next = visiting.copy()
+      next.set(key, true)
+      match ty {
+        TStruct(_, _) =>
+          match tc_lookup_struct_info(tc, name) {
+            None => ()
+            Some(si) => {
+              let subst = make_subst(si.decl.type_params, args)
+              let mut i = 0
+              while i < si.field_tys.length() {
+                let label = if path == "" { "field " } else { prefix }
+                let field = label + "`" + name + "." + si.field_names[i] + "`"
+                if si.field_muts[i] && !handles {
+                  return field + " is `mut`"
+                }
+                let child = subst_ty(si.field_tys[i], subst)
+                let why = tc_send_path(tc, child, st, next, depth + 1, field, handles)
+                if why != "" {
+                  return why
+                }
+                i = i + 1
+              }
+            }
+          }
+        _ =>
+          match tc_lookup_enum_info_qualified(tc, name) {
+            None => ()
+            Some(ei) => {
+              let subst = make_subst(ei.decl.type_params, args)
+              for v in ei.variants {
+                let mut i = 0
+                while i < v.field_tys.length() {
+                  let payload = prefix + "variant `" + name + "::" + v.name + "` payload " + i.to_string()
+                  let child = subst_ty(v.field_tys[i], subst)
+                  let why = tc_send_path(tc, child, st, next, depth + 1, payload, handles)
+                  if why != "" {
+                    return why
+                  }
+                  i = i + 1
+                }
+              }
+            }
+          }
+      }
+      ""
+    }
+    TOption(e) | TImmArray(e) | TChannel(e) =>
+      tc_send_path(tc, e, st, visiting, depth + 1, prefix + "element of `" + ty_to_string(ty) + "`", handles)
+    TMutex(e) =>
+      if send_classify_ty(tc, e, false, st, mut md) < 1 {
+        prefix + "`" + ty_to_string(ty) + "` inner type `" + ty_to_string(e) + "` is not Send-safe"
+      } else {
+        ""
+      }
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        let why = tc_send_path(tc, es[i], st, visiting, depth + 1, prefix + "tuple element " + i.to_string(), handles)
+        if why != "" {
+          return why
+        }
+        i = i + 1
+      }
+      ""
+    }
+    TResult(a, b) => {
+      let why = tc_send_path(tc, a, st, visiting, depth + 1, prefix + "Ok payload", handles)
+      if why != "" { why } else { tc_send_path(tc, b, st, visiting, depth + 1, prefix + "Err payload", handles) }
+    }
+    _ => if path == "" { "" } else { path + " has non-Send type `" + ty_to_string(ty) + "`" }
+  }
+}
+
+///|
 fn ty_contains_tparam(t : Ty) -> Bool {
   match t {
     TParam(_) => true
