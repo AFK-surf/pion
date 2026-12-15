@@ -430,6 +430,35 @@ static int run_sub_conservation(void) {
         pion_rc_dec(bn);
     }
 
+    /* 10. Arrays allocated without a drop_fn (empty, inline scalars) that gain
+     * pion_arr_drop when they grow a separate buffer, inline object arrays,
+     * and a take_imm steal: every Array keeps one by_type slot, so alloc and
+     * free stay paired per type (type_mismatch == 0). */
+    {
+        void *e0 = pion_arr_new(0, 0);
+        pion_rc_dec(e0);
+        void *eg = pion_arr_new(0, 1);
+        void *is = pion_arr_new(4, 0);
+        void *io = pion_arr_new(4, 1);
+        for (int64_t i = 0; i < 40; i++) {
+            void *s = pion_int_to_str(i);
+            pion_arr_push(eg, (int64_t)(uintptr_t)s);
+            if (i < 4) pion_arr_push(io, (int64_t)(uintptr_t)s);
+            pion_rc_dec(s);
+            pion_arr_push(is, i);
+        }
+        void *stolen = pion_arr_take_imm(is); /* grown: separate buffer stolen */
+        void *small = pion_arr_new(4, 4);
+        pion_arr_push(small, 1);
+        void *copied = pion_arr_take_imm(small); /* inline: copied */
+        pion_rc_dec(copied);
+        pion_rc_dec(small);
+        pion_rc_dec(stolen);
+        pion_rc_dec(is);
+        pion_rc_dec(io);
+        pion_rc_dec(eg);
+    }
+
     return 0;
 }
 

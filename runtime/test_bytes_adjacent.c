@@ -21,6 +21,9 @@
 
 static _Alignas(16) unsigned char g_arena[1u << 22];
 static _Atomic size_t g_used = 0;
+/* Requested size of the block starting at each 16 B granule (realloc copies
+ * only the old request; the tests check what the runtime asked for). */
+static size_t g_req[sizeof(g_arena) / 16u];
 
 static void *bump(size_t sz) {
     size_t a = ((sz > 0 ? sz : 1u) + 15u) & ~(size_t)15u;
@@ -29,11 +32,21 @@ static void *bump(size_t sz) {
         fprintf(stderr, "FAIL: bump arena exhausted\n");
         abort();
     }
+    g_req[off / 16u] = sz;
     return g_arena + off;
 }
 
 static int in_arena(const void *p) {
     return (const unsigned char *)p >= g_arena && (const unsigned char *)p < g_arena + sizeof(g_arena);
+}
+
+static size_t req_size(const void *p) {
+    size_t off = (size_t)((const unsigned char *)p - g_arena);
+    if (!in_arena(p) || (off & 15u) != 0) {
+        fprintf(stderr, "FAIL: %p is not the start of an arena block\n", p);
+        abort();
+    }
+    return g_req[off / 16u];
 }
 
 void *pion_test_hook_malloc(size_t sz) { return bump(sz); }
@@ -49,8 +62,8 @@ void *pion_test_hook_realloc(void *ptr, size_t sz) {
     void *p = bump(sz);
     if (ptr) {
         if (!in_arena(ptr)) abort();
-        size_t avail = (size_t)(g_arena + sizeof(g_arena) - (unsigned char *)ptr);
-        memcpy(p, ptr, sz < avail ? sz : avail);
+        size_t old = req_size(ptr);
+        memcpy(p, ptr, sz < old ? sz : old);
     }
     return p;
 }
@@ -87,6 +100,37 @@ int main(void) {
     assert(imm->data != in->data && imm->data[3] == 0x77 && in->len == 0);
     pion_rc_dec(in);
     pion_rc_dec(imm);
-    printf("[PASS] test_bytes_adjacent: take_imm steals a separate buffer placed right after its Bytes (465/512/977/4096 B), copies inline (16 B)\n");
+    /* Arrays tell inline elements by address (data == a + 1): every PionArray
+     * allocation reserves bytes past the struct, so a separate buffer placed
+     * right after the object never starts at a + 1, and take_imm steals it. */
+    const size_t min_obj = sizeof(PionHeader) + sizeof(PionArray) + 8u;
+    static const int64_t caps[] = {0, 58, 600};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        PionArray *a = (PionArray *)pion_arr_new(caps[i], 0);
+        /* What the runtime asked for, not the 16 B-rounded block: the 8 B
+         * past the struct are reserved whatever the allocator rounds to. */
+        assert(req_size((PionHeader *)a - 1) >= min_obj);
+        if (caps[i] * 8 > 456) {
+            assert(a->data != (int64_t *)(a + 1)); /* separate from the start */
+        }
+        for (int64_t j = 0; j < 700; j++) pion_arr_push(a, j * 3 + 1);
+        assert(a->data != (int64_t *)(a + 1) && ((PionHeader *)a - 1)->drop_fn != NULL);
+        int64_t *orig = a->data;
+        PionArray *out = (PionArray *)pion_arr_take_imm(a);
+        assert(req_size((PionHeader *)out - 1) >= min_obj);
+        assert(out->data == orig && a->cap == 0); /* stolen, not copied */
+        assert(out->len == 700 && a->len == 0);
+        pion_rc_dec(a);
+        for (int64_t j = 0; j < 700; j++) assert(pion_arr_get(out, j) == j * 3 + 1);
+        pion_rc_dec(out);
+    }
+    PionArray *ai = (PionArray *)pion_arr_new(4, 0);
+    assert(ai->data == (int64_t *)(ai + 1) && ((PionHeader *)ai - 1)->drop_fn == NULL);
+    pion_arr_push(ai, 5);
+    PionArray *aic = (PionArray *)pion_arr_take_imm(ai);
+    assert(aic->data != ai->data && pion_arr_get(aic, 0) == 5 && ai->len == 0);
+    pion_rc_dec(ai);
+    pion_rc_dec(aic);
+    printf("[PASS] test_bytes_adjacent: take_imm steals a separate buffer placed right after its Bytes (465/512/977/4096 B), copies inline (16 B); Array separate buffers never at a + 1\n");
     return 0;
 }
