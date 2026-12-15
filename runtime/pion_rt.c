@@ -4568,11 +4568,17 @@ _Static_assert(sizeof(PionHeader) + sizeof(PionArray) + PION_ARR_INLINE_MAX == 5
                "inline Array must fill exactly the 512 B slab class");
 #endif
 
-/* Cold tail of pion_arr_new: the separate buffer of an array of more than
- * PION_ARR_INLINE_MAX bytes of elements. */
-static PION_NOINLINE PION_MINSIZE void pion_arr_new_sep(PionArray *a, size_t nbytes, int zero) {
-    a->data = (int64_t *)(zero ? pion_slab_raw_alloc_zero(nbytes) : pion_slab_raw_alloc(nbytes));
+/* Finish arrays that need separate storage or a nonempty zero fill.
+ * Keep this a tail call and let the compiler use the normal memset path:
+ * optimizing for size here can turn a large fill into bytewise rep stosb. */
+static PION_NOINLINE void *pion_arr_new_init(PionArray *a, size_t nbytes, int zero) {
+    if (nbytes > PION_ARR_INLINE_MAX) {
+        a->data = (int64_t *)(zero ? pion_slab_raw_alloc_zero(nbytes) : pion_slab_raw_alloc(nbytes));
+    } else {
+        memset(a->data, 0, nbytes);
+    }
     if (zero) a->len = a->cap;
+    return a;
 }
 
 PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
@@ -4591,10 +4597,9 @@ PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
      * bytes every array reserves anyway as its first slots (1 x 8 B, 2 x 4 B
      * or 8 x 1 B; 8 / stride is 0 for wider elements, which keep
      * data == NULL, cap == 0), so `let xs = []; xs.push(x)` needs no buffer.
-     * Larger arrays get a separate buffer released by pion_arr_drop
-     * (pion_arr_new_sep). elem_flags is decoded without branches and there
-     * is one allocation call: GCC otherwise threads the code per elem_flags
-     * value and duplicates the allocation (pion_arr_new 480 -> 896 B). */
+     * Larger arrays get a separate buffer released by pion_arr_drop.
+     * Keep a single allocation site across element kinds to avoid duplicating
+     * the allocation and initialization code. */
     int inl = nbytes <= (size_t)PION_ARR_INLINE_MAX;
     int64_t icap = cap > 0 ? cap : (int64_t)(PION_ARR_MIN_INLINE / stride);
     size_t extra = (inl && nbytes > PION_ARR_MIN_INLINE) ? nbytes : PION_ARR_MIN_INLINE;
@@ -4605,12 +4610,7 @@ PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
     a->elem_is_obj = elem_is_obj;
     a->elem_stride = elem_stride;
     a->data = icap ? (int64_t *)(a + 1) : NULL;
-    if (__builtin_expect(!inl, 0)) {
-        pion_arr_new_sep(a, nbytes, zero);
-    } else if (zero && nbytes) {
-        memset(a->data, 0, nbytes);
-        a->len = icap;
-    }
+    if (!inl || (zero && nbytes)) return pion_arr_new_init(a, nbytes, zero);
     return a;
 }
 
