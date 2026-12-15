@@ -354,11 +354,55 @@ fn supervise(w : World, ready : String) -> Int {
   os::exit_code_for_signal(sig)
 }
 
+// After the driver's work the main thread trims: each of the 16 class rows is
+// consistent, the live totals match while no trim ran in between, and 2000
+// strings kept across a trim count as live.
+fn check_slab_live(w : World) -> Unit {
+  let keep : Array[String] = []
+  let mut i = 0
+  while i < 2000 {
+    keep.push("e2e-live-" + i.to_string())
+    i = i + 1
+  }
+  os::trim_memory(w)
+  let st = os::allocator_stats(w)
+  let cs = os::allocator_slab_class_stats(w)
+  let after = os::allocator_stats(w)
+  if cs.length() != 16 {
+    panic("std_os_e2e: " + cs.length().to_string() + " slab classes")
+  }
+  let mut objs = 0L
+  let mut bytes = 0L
+  let mut c = 0
+  while c < 16 {
+    let r = cs[c]
+    if r.live_bytes != r.live_objects * r.class_bytes || r.advised_bytes > r.mapped_pages * st.slab_chunk_bytes {
+      panic("std_os_e2e: slab class row " + c.to_string() + " inconsistent")
+    }
+    objs = objs + r.live_objects
+    bytes = bytes + r.live_bytes
+    c = c + 1
+  }
+  if after.trim_epoch == st.trim_epoch && (objs != st.slab_live_objects || bytes != st.slab_live_bytes) {
+    panic("std_os_e2e: slab class live rows do not sum to allocator_stats")
+  }
+  if st.slab_live_objects < 2000L || st.slab_live_bytes > st.slab_mapped_pages * st.slab_chunk_bytes {
+    panic("std_os_e2e: live slab counts out of range")
+  }
+  keep.clear()
+}
+
 pub fn main(w : World) -> Int {
   let args = world_args(w)
   let mode = if args.length() > 1 { args[1] } else { "" }
   if mode == "drive" {
     drive(w, args[2], args[3])
+    os::trim_memory(w)
+    if os::allocator_stats(w).slab_chunk_bytes == 65536L {
+      check_slab_live(w)
+    } else if os::allocator_slab_class_stats(w).length() != 0 {
+      panic("std_os_e2e: slab class stats without a slab allocator")
+    }
     io_println(w, "std_os_e2e ok")
     return 0
   }

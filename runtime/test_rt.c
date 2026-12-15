@@ -8423,13 +8423,28 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
 
 static _Atomic(int) g_stats_race_stop;
 
+static _Atomic(int) g_stats_race_reads;
+
+/* Each snapshot comes from one critical section, concurrent trims included:
+ * live counts (as of the trim named by trim_epoch, or the pre-trim bound)
+ * and advised bytes never exceed the pages mapped at that moment. */
 static void stats_race_reader(void *arg) {
     (void)arg;
-    int64_t st[7];
-    while (!atomic_load_explicit(&g_stats_race_stop, memory_order_acquire)) {
-        pion_rt_allocator_stats(st, 7);
+    int64_t st[10], cls[16 * 5];
+    do {
+        pion_rt_allocator_stats(st, 10);
         assert(st[4] >= 0 && st[5] >= 0 && st[6] >= 0);
-    }
+        assert(st[7] >= 0 && st[8] >= 0 && st[9] >= 0 && st[8] >= st[9] * 32 && st[8] <= st[9] * 1024);
+        assert(st[7] <= st[0] * st[1] && st[8] <= st[0] * st[1]);
+        int32_t n = pion_rt_allocator_slab_classes(cls, 16);
+        assert(n == 0 || n == 16);
+        for (int32_t c = 0; c < n; c++) {
+            int64_t *r = cls + c * 5;
+            assert(r[1] >= 0 && r[2] >= 0 && r[3] >= 0 && r[4] == r[3] * r[0]);
+            assert(r[2] <= r[1] * 65536 && r[4] <= r[1] * 65536);
+        }
+        atomic_fetch_add_explicit(&g_stats_race_reads, 1, memory_order_release);
+    } while (!atomic_load_explicit(&g_stats_race_stop, memory_order_acquire));
 }
 
 static void stats_race_churn_worker(void *arg) {
@@ -8441,10 +8456,23 @@ static void stats_race_churn_worker(void *arg) {
     pion_rt_trim_thread();
 }
 
+static void stats_race_wait_reads(int n) {
+    while (atomic_load_explicit(&g_stats_race_reads, memory_order_acquire) < n) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
 static void test_mt_allocator_stats_concurrent_race(void) {
     atomic_store_explicit(&g_stats_race_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_stats_race_reads, 0, memory_order_relaxed);
     void *reader_sc = pion_scope_begin();
     pion_scope_spawn(reader_sc, stats_race_reader, NULL);
+    /* Handshake: the churn and trims below overlap a running reader. */
+    stats_race_wait_reads(1);
     for (int round = 0; round < 16; round++) {
         void *sc = pion_scope_begin();
         for (int w = 0; w < 4; w++) {
@@ -8453,10 +8481,14 @@ static void test_mt_allocator_stats_concurrent_race(void) {
         if ((round & 3) == 0) pion_rt_trim();
         pion_scope_end(sc);
     }
+    /* At least one snapshot taken after the reader started overlapping the
+     * churn, whatever the scheduler did meanwhile. */
+    stats_race_wait_reads(2);
     atomic_store_explicit(&g_stats_race_stop, 1, memory_order_release);
     pion_scope_end(reader_sc);
     pion_rt_trim();
-    printf("[PASS] mt_allocator_stats_concurrent_race (stats vs thread churn + trim)\n");
+    printf("[PASS] mt_allocator_stats_concurrent_race (stats vs thread churn + trim, %d snapshots)\n",
+           atomic_load_explicit(&g_stats_race_reads, memory_order_relaxed));
 }
 
 static void test_st_frozen_array_med_trim_drop(void) {
@@ -9523,6 +9555,152 @@ static void test_slab_subpage_incremental(uint32_t gran) {
            gran, adv1, adv2, st1[0], st2[0]);
 }
 
+/* Columns of pion_rt_allocator_slab_classes() sum to pion_rt_allocator_stats()
+ * slots 0, 7, 9, 8 (single-threaded: nothing allocates between the calls).
+ * Returns the 64 B class row in row[5]. */
+static void slab_live_check(int64_t st[10], int64_t row[5]) {
+    int64_t cls[16 * 5], sum[5] = {0};
+    pion_rt_allocator_stats(st, 10);
+    assert(pion_rt_allocator_slab_classes(cls, 16) == 16);
+    for (int c = 0; c < 16; c++) {
+        int64_t *r = cls + c * 5;
+        assert(r[0] > (c ? r[-5] : 0)); /* ascending class sizes */
+        assert(r[1] >= 0 && r[2] >= 0 && r[3] >= 0 && r[4] == r[3] * r[0]);
+        assert(r[2] <= r[1] * 65536);
+        for (int k = 1; k < 5; k++) sum[k] += r[k];
+    }
+    assert(sum[1] == st[0] && sum[2] == st[7] && sum[3] == st[9] && sum[4] == st[8]);
+    assert(cls[4 * 5] == 64);
+    memcpy(row, cls + 4 * 5, sizeof(int64_t) * 5);
+}
+
+/* Live/advised slab stats: ABI bounds, the pre-trim upper bound, exact live
+ * counts after a trim, and sparse pinned pages (live bytes far below mapped,
+ * advised bytes > 0) told apart from live growth. Run first in a fresh
+ * process (--slab-subpage) so the pre-trim path is reached. */
+static void test_slab_live_stats(void) {
+    const int64_t sentinel = (int64_t)0x55AA33CC11EE7799LL;
+    int64_t buf[20];
+    for (int i = 0; i < 20; i++) buf[i] = sentinel;
+    pion_rt_allocator_stats(buf, 7);
+    for (int i = 7; i < 20; i++) assert(buf[i] == sentinel);
+    pion_rt_allocator_stats(buf, 10);
+    for (int i = 10; i < 20; i++) assert(buf[i] == sentinel);
+    int vm = buf[1] == 65536;
+    for (int n = 8; n <= 12; n++) {
+        if (n == 10 || n == 11) continue;
+        for (int i = 0; i < 20; i++) buf[i] = sentinel;
+        pion_rt_allocator_stats(buf, n);
+        for (int i = 0; i < n; i++) assert(buf[i] != sentinel);
+        for (int i = n; i < 20; i++) assert(buf[i] == sentinel);
+        if (n == 12) assert(buf[10] == 0 && buf[11] == 0); /* slots past 10 are zeroed */
+    }
+    for (int i = 0; i < 20; i++) buf[i] = sentinel;
+    pion_rt_allocator_stats(buf, 10);
+    assert(pion_rt_allocator_slab_classes(NULL, 0) == (vm ? 16 : 0));
+    assert(pion_rt_allocator_slab_classes(buf + 10, 0) == (vm ? 16 : 0));
+    assert(pion_rt_allocator_slab_classes(NULL, 3) == 0);
+    assert(pion_rt_allocator_slab_classes(buf + 10, -1) == 0);
+    assert(pion_rt_allocator_slab_classes(buf + 10, INT32_MIN) == 0);
+    for (int i = 10; i < 20; i++) assert(buf[i] == sentinel);
+    int64_t three[16];
+    for (int i = 0; i < 16; i++) three[i] = sentinel;
+    assert(pion_rt_allocator_slab_classes(three, 3) == (vm ? 3 : 0));
+    for (int i = 0; i < 15; i++) assert(vm ? three[i] != sentinel : three[i] == sentinel);
+    assert(three[15] == sentinel);
+    int64_t wide[21 * 5];
+    for (int i = 0; i < 21 * 5; i++) wide[i] = sentinel;
+    assert(pion_rt_allocator_slab_classes(wide, 20) == (vm ? 16 : 0));
+    for (int i = 0; i < 21 * 5; i++) assert((vm && i < 16 * 5) ? wide[i] != sentinel : wide[i] == sentinel);
+    if (!vm) {
+        for (int i = 7; i < 10; i++) assert(buf[i] == 0);
+        printf("[SKIP] slab_live_stats (no VM slab pages)\n");
+        return;
+    }
+    assert(three[0] == 32 && three[5] == 40 && three[10] == 48);
+
+    enum { N = 1000 };
+    const uint32_t payload = 64u - (uint32_t)sizeof(PionHeader);
+    void *objs[N];
+    int64_t st[10], row[5], st0[10], row0[5];
+    /* 1. Before the first trim: every issued slot counts (an upper bound). */
+    int pre = buf[6] == 0;
+    slab_live_check(st0, row0);
+    for (int i = 0; i < N; i++) objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    slab_live_check(st, row);
+    if (pre) {
+        assert(row[3] >= row0[3] + N && st[9] >= st0[9] + N && st[8] >= st0[8] + 64 * N);
+        for (int i = 0; i < N; i++) pion_rc_dec(objs[i]);
+        slab_live_check(st, row);
+        assert(row[3] >= row0[3] + N); /* frees are not seen until a trim */
+        for (int i = 0; i < N; i++) objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    }
+    /* 2. After a trim: exact for the calling thread's objects. */
+    for (int i = 0; i < N; i++) pion_rc_dec(objs[i]);
+    pion_rt_trim();
+    slab_live_check(st0, row0);
+    assert(st0[6] >= 1);
+    for (int i = 0; i < N; i++) objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    pion_rt_trim();
+    slab_live_check(st, row);
+    assert(row[3] == row0[3] + N && row[4] == row0[4] + 64 * N);
+    assert(st[9] >= N && st[8] >= 64 * N);
+    for (int i = 0; i < N / 2; i++) pion_rc_dec(objs[i]);
+    pion_rt_trim();
+    slab_live_check(st, row);
+    assert(row[3] == row0[3] + N / 2);
+    for (int i = N / 2; i < N; i++) pion_rc_dec(objs[i]);
+    pion_rt_trim();
+    slab_live_check(st, row);
+    assert(row[3] == row0[3] && row[4] == row0[4]);
+
+    /* 3. Sparse pins: one 64 B object per page of 32 pages stays. */
+    uint32_t pg = subpage_os_page();
+    int sub = pg >= 4096u && pg <= 32768u && (pg & (pg - 1u)) == 0u;
+    enum { PAGES = 32, CAP64 = (65536 - 32 - 4 * 64) / 64, M = PAGES * CAP64 + CAP64 };
+    void **many = (void **)malloc(M * sizeof(void *));
+    assert(many);
+    for (int i = 0; i < M; i++) many[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    int pins = 0;
+    uintptr_t last = 0;
+    for (int i = 0; i < M; i++) {
+        uintptr_t p = (uintptr_t)many[i] & ~(uintptr_t)65535u;
+        if (p != last) {
+            last = p;
+            pins++;
+            continue;
+        }
+        pion_rc_dec(many[i]);
+        many[i] = NULL;
+    }
+    pion_rt_trim();
+    slab_live_check(st, row);
+    assert(row[3] == row0[3] + pins && row[4] == row0[4] + 64 * pins);
+    assert(row[1] >= PAGES);
+    int64_t mapped_bytes = row[1] * 65536;
+    int64_t advised_bytes = row[2];
+    assert(row[4] * 64 < mapped_bytes); /* sparse pins, not live growth */
+    if (sub) {
+        uint32_t gran = pg < 8192u ? 8192u : pg;
+        /* All but granule 0 of nearly every retired pinned page goes back. */
+        assert(row[2] >= (int64_t)(PAGES - 2) * (65536 - gran));
+        assert(st[7] >= row[2] && st[7] % gran == 0);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+        assert(st[7] == (int64_t)pion_test_slab_advised_granules() * gran);
+#endif
+        assert(row[4] * 8 < mapped_bytes - row[2]);
+    }
+    for (int i = 0; i < M; i++) {
+        if (many[i]) pion_rc_dec(many[i]);
+    }
+    free(many);
+    pion_rt_trim();
+    slab_live_check(st, row);
+    assert(row[3] == row0[3] && row[2] == 0 && row[1] <= row0[1]);
+    printf("[PASS] slab_live_stats (pre-trim=%d pins=%d mapped=%" PRId64 " B advised=%" PRId64 " B live=%" PRId64 " B)\n",
+           pre, pins, mapped_bytes, advised_bytes, (int64_t)64 * pins);
+}
+
 static void test_slab_subpage_reclaim(void) {
     pion_rt_trim();
     int64_t st0[7] = {0};
@@ -9726,6 +9904,7 @@ int main(int argc, char **argv) {
             test_mt_allocator_stats_concurrent_race();
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
+            test_slab_live_stats();
             test_slab_subpage_reclaim();
             return 0;
         } else if (strcmp(argv[i], "--slab-short-lived") == 0) {

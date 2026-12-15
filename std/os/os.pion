@@ -42,6 +42,8 @@ extern "C" fn c_os_rt_trim_thread() -> Unit = "pion_rt_trim_thread"
 
 extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt_allocator_stats"
 
+extern "C" fn c_os_rt_allocator_slab_classes(out : Ptr, max_classes : Int) -> Int = "pion_rt_allocator_slab_classes"
+
 let ERR_BUF_CAP : Int = 512
 
 /// `SIGHUP`: POSIX hangup (controlling terminal closed).
@@ -263,6 +265,26 @@ fn trim_thread_memory_impl() -> Unit {
 
 /// Snapshot of runtime allocator diagnostics returned by `allocator_stats`.
 /// All fields are `0` on Wasm32 or non-slab runtimes.
+///
+/// `slab_advised_bytes` is exact at the call: bytes of the granules
+/// `trim_memory` marked advised (handed to the kernel; the advice result is
+/// not checked) and no allocation has reused since (still counted in
+/// `slab_mapped_pages`).
+/// `slab_live_objects` / `slab_live_bytes` are slab objects still allocated
+/// as counted by the last `trim_memory` (in any thread, automatic trims
+/// included; `trim_epoch` says which): frees and allocations since are not
+/// seen, and free slots another thread still cached at that trim count as
+/// live. A trim taken after every other thread flushed
+/// (`trim_thread_memory`, then `trim_memory` again) counts exactly the live
+/// slab objects; any other trim gives an upper bound. Before the first trim
+/// they count every slot ever handed out minus the hidden ones.
+/// Read right after such a trim with no allocation since,
+/// `slab_mapped_pages * slab_chunk_bytes - slab_advised_bytes` far above
+/// `slab_live_bytes` means sparse pages pinned by few live objects, not a
+/// growing live set; at other times the live fields still stand at the last
+/// trim while mapped pages follow later allocations. Even then one gap only
+/// hints at sparse pinning and does not rule out growth alongside it: compare
+/// `slab_live_bytes` across successive post-trim snapshots for the trend.
 pub struct AllocatorStats {
   slab_mapped_pages : Int64
   slab_chunk_bytes : Int64
@@ -271,6 +293,9 @@ pub struct AllocatorStats {
   med_cached_bytes : Int64
   tls_thread_count : Int64
   trim_epoch : Int64
+  slab_advised_bytes : Int64
+  slab_live_bytes : Int64
+  slab_live_objects : Int64
 }
 
 /// Returns a point-in-time snapshot of runtime allocator state via
@@ -282,8 +307,8 @@ pub fn allocator_stats(w : World) -> AllocatorStats {
 }
 
 fn allocator_stats_impl() -> AllocatorStats {
-  let buf = ptr_alloc(56L)
-  c_os_rt_allocator_stats(buf, 7)
+  let buf = ptr_alloc(80L)
+  c_os_rt_allocator_stats(buf, 10)
   let stats = AllocatorStats::{
     slab_mapped_pages: ptr_read_i64(buf, 0L),
     slab_chunk_bytes: ptr_read_i64(buf, 8L),
@@ -292,7 +317,52 @@ fn allocator_stats_impl() -> AllocatorStats {
     med_cached_bytes: ptr_read_i64(buf, 32L),
     tls_thread_count: ptr_read_i64(buf, 40L),
     trim_epoch: ptr_read_i64(buf, 48L),
+    slab_advised_bytes: ptr_read_i64(buf, 56L),
+    slab_live_bytes: ptr_read_i64(buf, 64L),
+    slab_live_objects: ptr_read_i64(buf, 72L),
   }
   ptr_free(buf)
   stats
+}
+
+/// One slab size class in `allocator_slab_class_stats`: its slot size, the
+/// pages it maps, their bytes handed back to the kernel, and its live objects
+/// and bytes (same counting as the `AllocatorStats` fields of those names).
+pub struct SlabClassStats {
+  class_bytes : Int64
+  mapped_pages : Int64
+  advised_bytes : Int64
+  live_objects : Int64
+  live_bytes : Int64
+}
+
+/// Returns every slab size class (16, ascending `class_bytes` from 32 to
+/// 1024, empty classes included, so successive calls line up index by index)
+/// via `pion_rt_allocator_slab_classes`. Each column sums to the matching
+/// `AllocatorStats` field (`slab_mapped_pages`, `slab_advised_bytes`,
+/// `slab_live_objects`, `slab_live_bytes`) when nothing allocates or trims
+/// between the two calls. Returns `[]` on Wasm32 or non-slab runtimes.
+pub fn allocator_slab_class_stats(w : World) -> Array[SlabClassStats] {
+  let _ = w
+  allocator_slab_class_stats_impl()
+}
+
+fn allocator_slab_class_stats_impl() -> Array[SlabClassStats] {
+  let out : Array[SlabClassStats] = []
+  let buf = ptr_alloc(640L)
+  let n = c_os_rt_allocator_slab_classes(buf, 16)
+  let mut i = 0
+  while i < n {
+    let o = (i * 40).to_int64()
+    out.push(SlabClassStats::{
+      class_bytes: ptr_read_i64(buf, o),
+      mapped_pages: ptr_read_i64(buf, o + 8L),
+      advised_bytes: ptr_read_i64(buf, o + 16L),
+      live_objects: ptr_read_i64(buf, o + 24L),
+      live_bytes: ptr_read_i64(buf, o + 32L),
+    })
+    i = i + 1
+  }
+  ptr_free(buf)
+  out
 }

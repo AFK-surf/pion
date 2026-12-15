@@ -426,6 +426,19 @@ native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
 `extern "C" fn ... = "pion_rt_trim"` without target-specific stubs.
+`void pion_rt_allocator_stats(int64_t *out, int32_t count)` (`std/os` `os::allocator_stats(w)`) snapshots up to 10 allocator counters (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`, `slab_advised_bytes`, `slab_live_bytes`, `slab_live_objects`) into `out[0..count-1]` with zero hot-path overhead (zero-filling `out[0..count-1]` on Wasm32 or non-slab runtimes);
+it never writes past `out[count-1]`, so callers passing `count = 7` see the first seven unchanged.
+`slab_advised_bytes` (`out[7]`) is exact at the call: the bytes of the granules that `pion_rt_trim()` marked advised (and passed to `madvise` / `MEM_RESET`, whose result is not checked) and that no allocation has reused since (still counted in `slab_mapped_pages`).
+`slab_live_objects` (`out[9]`) and `slab_live_bytes` (`out[8]`, the sum over size classes of objects times slot size) are the slab slots still allocated as counted by the last `pion_rt_trim()` of any thread (automatic trims included;
+`trim_epoch` names it and is read under the same lock): the issued slots of each surviving page minus every free slot that trim staged or hid.
+They do not move between trims, and free slots another thread still caches at the trim (its TLS free lists, until it flushes them on a slow path or via `pion_rt_trim_thread`) count as live, so a trim taken after every other thread has flushed gives the live slab objects at that trim and any other trim an upper bound of them.
+Before the first trim they count every slot ever issued minus hidden ones (an upper bound that ignores frees).
+Tell real growth from sparse pages pinned by few live objects by the trend of `slab_live_bytes` over successive post-trim snapshots, not by one gap between it and `slab_mapped_pages * slab_chunk_bytes - slab_advised_bytes`.
+`int32_t pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes)` (`std/os` `os::allocator_slab_class_stats(w)`) writes 5 `int64_t` per slab size class in ascending order (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes`, counted as the totals above, under one lock) for at most `max_classes` classes and returns how many it wrote (16 at most).
+`max_classes == 0` returns the class count (16) and writes nothing;
+a negative `max_classes`, or a null `out` with `max_classes > 0`, returns `0` and writes nothing.
+Each column sums to the matching `pion_rt_allocator_stats` slot (`out[0]`, `out[7]`, `out[9]`, `out[8]`) when nothing allocates or trims between the two calls.
+Wasm32 (JS host imports in `pion_wasm_rt*.mjs`) and runtimes without the slab allocator return `0`.
 
 **All values passed across QBE IL / C ABI use uniform 64-bit slots (`l` in QBE, `int64_t` in C)** for Shape Polymorphism:
 - `Int` (`i32`): sign-extended in 64-bit register (or `w` locally, `l` across generic boundaries).

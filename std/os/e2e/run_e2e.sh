@@ -39,4 +39,17 @@ if [ "$(tr -d '\r' < "$TMP_DIR/stderr.txt")" != "INHERIT_ERR" ]; then
   cat "$TMP_DIR/stderr.txt" >&2
   exit 1
 fi
-echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio)"
+# Wasm32: allocator_stats / allocator_slab_class_stats link against the host
+# stubs of runtime/pion_wasm_rt.mjs (all zero, no classes).
+if command -v node > /dev/null 2>&1; then
+  WASM_OUT=$("$PIONC" run --target wasm32 "$ROOT_DIR/std/os/e2e/wasm_alloc" | tr -d '\r')
+  if [ "$WASM_OUT" != "wasm alloc stats 0 0 0 0 0 classes 0" ]; then
+    echo "FAIL: std/os allocator stats on wasm32: '$WASM_OUT'" >&2
+    exit 1
+  fi
+  echo "std/os allocator stats on wasm32: $WASM_OUT"
+else
+  echo "SKIP: std/os allocator stats on wasm32 (needs node)"
+fi
+
+echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio, allocator stats on wasm32)"

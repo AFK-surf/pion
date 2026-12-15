@@ -1125,6 +1125,7 @@ export function createPionRuntime(opts = {}) {
         sync();
         for (let i = 0; i < n; i++) s64(p + i * 8, 0n);
       },
+      pion_rt_allocator_slab_classes: () => 0,
       pion_panic, pion_panic_oob, pion_debug_assert,
       pion_math_sqrt: Math.sqrt, pion_math_abs: Math.abs, pion_math_floor: Math.floor,
       pion_math_ceil: Math.ceil, pion_math_sin: Math.sin, pion_math_cos: Math.cos, pion_math_pow: c99Pow,

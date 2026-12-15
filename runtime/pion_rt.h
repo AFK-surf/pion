@@ -138,8 +138,14 @@ void     pion_rt_trim(void);
 /* Flush the calling thread's TLS slab/medium caches if a newer trim epoch has
  * been published since this thread last flushed; lock-free no-op otherwise. */
 void     pion_rt_trim_thread(void);
-/* Snapshot allocator diagnostics into out[0..count-1] (zero-initialized). */
+/* Snapshot allocator diagnostics into out[0..count-1] (zero-initialized;
+ * slots 7..9: slab advised bytes, live bytes, live objects; SPEC.md §4). */
 void     pion_rt_allocator_stats(int64_t *out, int32_t count);
+/* Per slab size class, ascending, 5 slots each: class bytes, mapped pages,
+ * advised bytes, live objects, live bytes. Writes at most max_classes classes
+ * and returns how many; max_classes == 0 returns the class count (16) and
+ * writes nothing. 0 on Wasm32 and runtimes without the slab allocator. */
+int32_t  pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes);
 void*    pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);
