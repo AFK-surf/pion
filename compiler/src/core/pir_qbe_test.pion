@@ -6018,6 +6018,23 @@ test "bytes_wide_read_bce_and_bit_scan" {
     #|  }
     #|  acc
     #|}
+    #|pub struct Sink { dst : Bytes }
+    #|pub fn put64(dst : Bytes, src : FixedArray[UInt64], n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n { dst.write_u64_le(i * 8, src[i]); i = i + 1 }
+    #|}
+    #|pub fn put32(dst : Bytes, n : Int) -> Unit {
+    #|  let mut off = 0
+    #|  while off < n { dst.write_u32_be(off, 7U); off = off + 4 }
+    #|}
+    #|pub fn putfield(self : Sink, n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n { self.dst.write_u64_le(i * 8, 3UL); i = i + 1 }
+    #|}
+    #|pub fn puttake(dst : Bytes, n : Int) -> Unit {
+    #|  let mut i = 0
+    #|  while i < n { dst.write_u64_le(i * 8, 3UL); let _ = dst.take_imm(); i = i + 1 }
+    #|}
     #|pub fn bits(x : UInt64, y : Int) -> Int {
     #|  x.trailing_zeros() + x.leading_zeros() + y.trailing_zeros() + y.leading_zeros()
     #|}
@@ -6047,6 +6064,17 @@ test "bytes_wide_read_bce_and_bit_scan" {
     let fast = fast_of(f)
     assert_true(fast.length() > 20 && !fast.contains("_oob") && !fast.contains("pion_panic_oob"), name + " fast loop must have 0 bounds checks:\n" + f)
   }
+  for name in ["fn_put64(", "fn_put32(", "fn_putfield("] {
+    let f = extract_fn(res_nat.ssa, name)
+    let fast = fast_of(f)
+    assert_true(f.contains("@wh_vchk_") && f.contains("bw_ro") && f.contains("pion_panic_oob"), name + " must retain checked fallback:\n" + f)
+    assert_true(fast.contains("store") && !fast.contains("bw_ro") && !fast.contains("pion_bytes_set") && !fast.contains("_oob"), name + " unchecked stores:\n" + f)
+    // Only the source element or the immutable field reference may need a load.
+    assert_true(qso_count_substr(fast, " =l loadl ") <= (if name == "fn_put32(" { 0 } else { 1 }), name + " reloaded a header:\n" + f)
+    assert_true(!extract_fn(res_wasm.ssa, name).contains("@wh_fast_"), name + " wasm keeps checks")
+  }
+  let take = extract_fn(res_nat.ssa, "fn_puttake(")
+  assert_true(take.contains("pion_bytes_take_imm") && !take.contains("@wh_fast_") && take.index_of(" =l loadl ") > take.index_of("\n@wh_"), "take invalidates Bytes headers:\n" + take)
   let fb = extract_fn(res_nat.ssa, "fn_bits(")
   assert_true(fb.contains("=l ctz ") && fb.contains("=l clz ") && fb.contains("=w ctz ") && fb.contains("=w clz "), "bits must use QBE ctz / clz:\n" + fb)
   assert_true(!fb.contains("6148914691236517205") && !fb.contains("1431655765"), "bits must not expand SWAR popcount:\n" + fb)
