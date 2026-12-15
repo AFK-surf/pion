@@ -464,4 +464,5 @@ def main():
         fail(f'unknown mode {mode!r}')
 
 
-main()
+if __name__ == '__main__':
+    main()
