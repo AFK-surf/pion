@@ -1545,6 +1545,12 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void  pion_rc_param_owner(void *obj);` (private entry check for a borrowed managed-object parameter of a bodied native `extern "C" fn` (§4.2): returns when `obj` is null, frozen (`owner_tid == 0`), immortal, or owned by the calling thread (tid `1` while single-threaded), otherwise aborts with `rc on non-owning thread`;
   reads only the header's `owner_tid`/`flags` and never modifies RC.)
 - `void  pion_panic(const char *msg, const char *file, int32_t line);` (prints concise diagnostic to stderr and `abort()`/`_exit(1)`)
+- `void  pion_set_panic_hook(pion_panic_hook_fn hook);` with `typedef void (*pion_panic_hook_fn)(const char *msg, const char *file, int32_t line);` (native host API, so an embedding app can put the panic text in its crash report;
+  stores `hook` in one atomic slot (release store, acquire load on the panic path, no lock) and `NULL`, the default, removes it.
+  After printing its stderr line, `pion_panic` calls the hook with the same `msg` and `file` (`""` / `"<unknown>"` for `NULL`) and `line`, and `pion_panic_oob` calls it with `"index <idx> out of bounds (len <len>)"`, `"pion_rt.c"` and a runtime line;
+  `abort()` follows when the hook returns, so panics stay abort-only (the abort-only panic invariant of §1).
+  A thread-local guard makes a panic raised inside the hook print and abort without calling the hook again.
+  Wasm32 panics stay JS host imports and never call it.)
 - `void  pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line);`
 
 **Math (`Double`):**

@@ -5610,6 +5610,93 @@ static void test_fs_lstat_kind(void) {
 
 /* pion_cli_uname_sm is what `uname -sm` prints (POSIX), or NULL on Windows
  * where the driver still runs MSYS `uname -sm`. */
+#ifndef _WIN32
+/* pion_set_panic_hook: each case panics in a forked child whose stderr is a
+ * pipe; the hook writes "hook|msg|file|line" to the same pipe, so the parent
+ * sees the stderr line, the hook call and any nested panic in order. */
+static void panic_hook_record(const char *msg, const char *file, int32_t line) {
+    char b[256];
+    int n = snprintf(b, sizeof(b), "hook|%s|%s|%d\n", msg, file, (int)line);
+    if (n > 0 && write(2, b, (size_t)n) < 0) _exit(91);
+}
+
+static void panic_hook_reenter(const char *msg, const char *file, int32_t line) {
+    panic_hook_record(msg, file, line);
+    pion_panic("inner", "hook.pion", 2);
+}
+
+static void panic_hook_case(int mode, char *out, size_t cap) {
+    int errp[2];
+    assert(pipe(errp) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(errp[0]);
+        if (dup2(errp[1], 2) < 0) _exit(90);
+        pion_set_panic_hook(mode == 1 ? panic_hook_reenter : panic_hook_record);
+        switch (mode) {
+        case 0: pion_panic("boom", "app.pion", 42);
+        case 1: pion_panic("outer", "app.pion", 7);
+        case 2: pion_panic_oob(7, 3);
+        case 3: pion_set_panic_hook(NULL); pion_panic("plain", NULL, 5);
+        default: pion_panic(NULL, NULL, 0);
+        }
+    }
+    close(errp[1]);
+    size_t n = 0;
+    for (;;) {
+        ssize_t r = read(errp[0], out + n, cap - 1 - n);
+        if (r > 0) {
+            n += (size_t)r;
+            if (n == cap - 1) break;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    out[n] = 0;
+    close(errp[0]);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT)) {
+        fprintf(stderr, "FAIL panic hook case %d: status=%d stderr:\n%s\n", mode, st, out);
+        exit(1);
+    }
+}
+
+static void test_panic_hook(void) {
+    static const char *const want[] = {
+        "pion panic at app.pion:42: boom\nhook|boom|app.pion|42\n",
+        "pion panic at app.pion:7: outer\nhook|outer|app.pion|7\npion panic at hook.pion:2: inner\n",
+        "pion panic: index 7 out of bounds (len 3)\nhook|index 7 out of bounds (len 3)|pion_rt.c|",
+        "pion panic at <unknown>:5: plain\n",
+        "pion panic at <unknown>:0: \nhook||<unknown>|0\n",
+    };
+    char out[1024];
+    for (int mode = 0; mode < 5; mode++) {
+        panic_hook_case(mode, out, sizeof(out));
+        size_t wl = strlen(want[mode]);
+        int ok = strncmp(out, want[mode], wl) == 0;
+        if (mode == 2) {
+            /* The runtime's own line: a positive number, then the end. */
+            char *end = NULL;
+            long line = ok ? strtol(out + wl, &end, 10) : 0;
+            ok = line > 0 && end && strcmp(end, "\n") == 0;
+        } else {
+            ok = ok && out[wl] == 0;
+        }
+        if (!ok) {
+            fprintf(stderr, "FAIL panic hook case %d: got:\n%s\nwant:\n%s\n", mode, out, want[mode]);
+            exit(1);
+        }
+    }
+    printf("[PASS] panic_hook (pion_panic / pion_panic_oob args, re-entry guard, NULL clears, then SIGABRT)\n");
+}
+#endif
+
 static void test_cli_uname_sm(void) {
     char *u = pion_cli_uname_sm();
 #ifdef _WIN32
@@ -12184,6 +12271,9 @@ int main(int argc, char **argv) {
     test_utf8_paths_and_embedded_nul(argc, argv);
     test_fs_tristate_strict(argc, argv);
     test_fs_lstat_kind();
+#ifndef _WIN32
+    test_panic_hook();
+#endif
     test_cli_uname_sm();
     test_fs_mkdir_excl_status();
     test_cli_parallel_helpers();

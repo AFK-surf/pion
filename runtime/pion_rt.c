@@ -195,10 +195,29 @@ static inline PionHeader *pion_hdr(void *obj) {
     return ((PionHeader *)obj) - 1;
 }
 
+/* Host panic hook (pion_set_panic_hook): read only on the cold panic path.
+ * The thread-local guard stops a hook that panics from re-entering itself. */
+static _Atomic(pion_panic_hook_fn) g_pion_panic_hook = NULL;
+static _Thread_local int g_pion_in_panic_hook = 0;
+
+PION_MINSIZE void pion_set_panic_hook(pion_panic_hook_fn hook) {
+    atomic_store_explicit(&g_pion_panic_hook, hook, memory_order_release);
+}
+
+static PION_NOINLINE PION_MINSIZE pion_panic_hook_fn pion_panic_hook_take(void) {
+    pion_panic_hook_fn hook = atomic_load_explicit(&g_pion_panic_hook, memory_order_acquire);
+    if (!hook || g_pion_in_panic_hook) return NULL;
+    g_pion_in_panic_hook = 1;
+    return hook;
+}
+
 PION_MINSIZE void pion_panic(const char *msg, const char *file, int32_t line) {
-    fprintf(stderr, "pion panic at %s:%d: %s\n",
-            file ? file : "<unknown>", (int)line, msg ? msg : "");
+    msg = msg ? msg : "";
+    file = file ? file : "<unknown>";
+    fprintf(stderr, "pion panic at %s:%d: %s\n", file, (int)line, msg);
     fflush(stderr); PION_PROF_PANIC_FLUSH();
+    pion_panic_hook_fn hook = pion_panic_hook_take();
+    if (hook) hook(msg, file, line);
     abort();
 }
 
@@ -262,8 +281,12 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_oom(void) {
 }
 
 PION_MINSIZE void pion_panic_oob(int64_t idx, int64_t len) {
-    fprintf(stderr, "pion panic: index %" PRId64 " out of bounds (len %" PRId64 ")\n", idx, len);
+    char buf[96];
+    snprintf(buf, sizeof(buf), "index %" PRId64 " out of bounds (len %" PRId64 ")", idx, len);
+    fprintf(stderr, "pion panic: %s\n", buf);
     fflush(stderr); PION_PROF_PANIC_FLUSH();
+    pion_panic_hook_fn hook = pion_panic_hook_take();
+    if (hook) hook(buf, PION_RT_FILE, __LINE__);
     abort();
 }
 

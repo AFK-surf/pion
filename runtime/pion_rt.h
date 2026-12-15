@@ -174,6 +174,12 @@ void     pion_rc_freeze(void *obj);
 void     pion_rc_immortalize(void *obj);
 uint64_t pion_rc_mg_load(const uint64_t *slot);
 void     pion_rc_param_owner(void *obj);
+/* Called by pion_panic / pion_panic_oob after the stderr line and before
+ * abort(), so a host can record the message in its crash report; abort()
+ * follows when it returns. A panic inside the hook prints and aborts without
+ * calling it again. NULL (the default) removes it. Native runtime only. */
+typedef void (*pion_panic_hook_fn)(const char *msg, const char *file, int32_t line);
+void     pion_set_panic_hook(pion_panic_hook_fn hook);
 void     pion_panic(const char *msg, const char *file, int32_t line) __attribute__((noreturn));
 void     pion_panic_oob(int64_t idx, int64_t len) __attribute__((noreturn));
 void     pion_debug_assert(int32_t cond, void *msg_str, const char *file, int32_t line);
