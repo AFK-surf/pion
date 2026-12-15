@@ -269,3 +269,203 @@ fn qbe_flat_pod_stride(g : QbeGen, raw_ty : Ty) -> Int {
     None => 0
   }
 }
+
+///|
+/// Words a field of type `fty` takes inline in the payload of the tagged enum
+/// `einfo` (`0` = one 8 B slot): a concrete (non-generic, non-niche) enum stores a
+/// 0-RC immutable flat `val struct` of 2..=8 words by value, so constructing it copies
+/// the words and never retains or escapes the argument. Every reader and writer of a
+/// payload (construction, patterns, drops, `==`) takes its offsets from
+/// `qbe_enum_payload_offs`; stack enums (`qbe_ty_is_stack_enum`) exclude such enums.
+fn qbe_enum_field_inline_words(g : QbeGen, einfo : EnumInfo, fty : Ty) -> Int {
+  if einfo.decl.type_params.length() != 0 ||
+    !(fty is TStruct(_, _)) ||
+    qbe_enum_info_is_unit_only(einfo) ||
+    qbe_is_niche_enum_decl(einfo) {
+    return 0
+  }
+  match qbe_flat_elem_field_tys(g, fty) {
+    Some(ftys) if ftys.length() <= 8 => {
+      for t in ftys {
+        if qbe_is_obj_ty(g, t) {
+          return 0
+        }
+      }
+      ftys.length()
+    }
+    _ => 0
+  }
+}
+
+///|
+/// Payload layout of a variant with field types `ftys`: each field's byte offset
+/// from the object start, its inline word count (`0` = an 8 B slot), and the end of
+/// the payload.
+fn qbe_enum_payload_offs(g : QbeGen, einfo : EnumInfo, ftys : Array[Ty]) -> (Array[Int], Array[Int], Int) {
+  let offs : Array[Int] = []
+  let words : Array[Int] = []
+  let mut off = qbe_enum_layout_for_info(einfo).payload_offset
+  for fty in ftys {
+    let w = qbe_enum_field_inline_words(g, einfo, fty)
+    offs.push(off)
+    words.push(w)
+    off = off + (if w > 0 { w * 8 } else { 8 })
+  }
+  (offs, words, off)
+}
+
+///|
+/// Word slots of the RC fields of a payload laid out by `qbe_enum_payload_offs`.
+fn qbe_enum_payload_obj_slots(g : QbeGen, ftys : Array[Ty], offs : Array[Int], words : Array[Int]) -> Array[Int] {
+  let slots : Array[Int] = []
+  let mut fi = 0
+  while fi < ftys.length() {
+    if words[fi] == 0 && qbe_is_obj_ty(g, ftys[fi]) {
+      slots.push(offs[fi] / 8)
+    }
+    fi = fi + 1
+  }
+  slots
+}
+
+///|
+/// Whether any variant of the concrete enum `einfo` stores a field inline.
+fn qbe_enum_has_inline_field(g : QbeGen, einfo : EnumInfo) -> Bool {
+  for v in einfo.variants {
+    for fty in v.field_tys {
+      if qbe_enum_field_inline_words(g, einfo, fty) > 0 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Copies `n` words from `src` to `dst` (`loadl` / `storel`: inline fields are 0-RC).
+fn qbe_emit_words_copy(g : QbeGen, dst : String, src : String, n : Int) -> Unit {
+  let mut w = 0
+  while w < n {
+    let v = qbe_tmp(g)
+    qbe_emit3(g, v, " =l loadl ", pir_off_ptr(g, src, w * 8))
+    qbe_emit4(g, "storel ", v, ", ", pir_off_ptr(g, dst, w * 8))
+    w = w + 1
+  }
+}
+
+///|
+/// Marks `reg` as a pointer into an enum payload (never retained or released).
+fn qbe_mark_inline_pod(g : QbeGen, reg : String) -> Unit {
+  g.inline_pod_regs.set(reg, true)
+  g.immortal_regs.set(reg, true)
+}
+
+///|
+/// Binds `bname` to a copy of the inline enum field at `src` (`pir_emit_pat_test`
+/// marks such pointers with `qbe_mark_inline_pod`): a headerless stack copy when the
+/// binding never escapes (`pir_collect_noescape_local_aggs`), else an owned heap box
+/// released with the arm. The copy keeps the binding valid whatever happens to the
+/// scrutinee in the arm.
+fn qbe_pir_bind_inline_pod(pe : PirEmit, bname : String, bty : Ty, src : String) -> Unit {
+  let g = pe.g
+  let n = qbe_flat_pod_stride(g, bty) / 8
+  if pe.noescape_local_aggs.contains(bname) && !pe.mut_vars.contains(bname) {
+    let obj = pir_alloc_stack_headerless_obj(g, n * 8, 4, 11)
+    g.immortal_regs.set(obj, true)
+    qbe_emit_words_copy(g, obj, src, n)
+    pir_bind_var(pe, bname, bty, obj)
+    return
+  }
+  let obj = qbe_tmp(g)
+  qbe_emit(g, obj + " =l call $pion_alloc_uninit(w " + (n * 8).to_string() + ", w 4, l 0)" + qbe_prof_site_suffix(g, "alloc:flat_unbox"))
+  qbe_emit_words_copy(g, obj, src, n)
+  pir_bind_var(pe, bname, bty, obj)
+  pir_register_rc_local(pe, bname, bty, obj)
+}
+
+///|
+/// Adds to `out` the variables `pat` binds to inline enum fields (stack-copy
+/// candidates of `pir_collect_noescape_local_aggs`).
+fn qbe_pat_inline_pod_vars(g : QbeGen, pat : LPat, sty : Ty, out : Array[String]) -> Unit {
+  match (pat, sty) {
+    (LPOr(alts), _) => { for a in alts { qbe_pat_inline_pod_vars(g, a, sty, out) } }
+    (LPTuple(subs), TTuple(es)) if subs.length() == es.length() => {
+      let mut i = 0
+      while i < subs.length() {
+        qbe_pat_inline_pod_vars(g, subs[i], es[i], out)
+        i = i + 1
+      }
+    }
+    (LPCtor(_, _, subs), TOption(inner)) if subs.length() == 1 => qbe_pat_inline_pod_vars(g, subs[0], inner, out)
+    (LPCtor(_, vn, subs), TResult(ok, err)) if subs.length() == 1 =>
+      qbe_pat_inline_pod_vars(g, subs[0], if vn == "Ok" { ok } else { err }, out)
+    (LPCtor(ek, vn, subs), TEnum(en, ea)) => {
+      let found = match pir_lookup_enum_variant_inst(g, ek, ea, vn) {
+        Some(x) => Some(x)
+        None => pir_lookup_enum_variant_inst(g, en, ea, vn)
+      }
+      match found {
+        Some((einfo, _, vi)) if vi.field_tys.length() == subs.length() => {
+          let mut i = 0
+          while i < subs.length() {
+            match subs[i] {
+              LPVar(n, _) => if qbe_enum_field_inline_words(g, einfo, vi.field_tys[i]) > 0 { out.push(n) }
+              sub => qbe_pat_inline_pod_vars(g, sub, vi.field_tys[i], out)
+            }
+            i = i + 1
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// `==` of an inline enum `val struct` field at `off` in `%a` / `%b`, jumping to
+/// `next_lbl` or `@ret_false`: its eq fn on the field pointers, or, for a custom
+/// `impl Eq` (which may retain, release or store `self`), on two boxed copies.
+fn qbe_emit_eq_inline_field(g : QbeGen, sb : StringBuilder, fty : Ty, off : Int, pfx : String, next_lbl : String) -> Unit {
+  sb.write_string("    %ap_" + pfx + " =l add %a, " + off.to_string() + "\n    %bp_" + pfx + " =l add %b, " + off.to_string() + "\n")
+  let sym = qbe_ensure_eq_fn_resolved(g, fty)
+  match qbe_flat_elem_field_tys(g, fty) {
+    Some(ftys) if qbe_ty_has_custom_eq_fast(g, fty, 0) => {
+      let ba = qbe_emit_flat_box_into_sb(g, sb, "%ap_" + pfx, ftys, 4, "0", pfx + "a")
+      let bb = qbe_emit_flat_box_into_sb(g, sb, "%bp_" + pfx, ftys, 4, "0", pfx + "b")
+      sb.write_string("    %ok_" + pfx + " =w call " + sym + "(l " + ba + ", l " + bb + ")\n")
+      sb.write_string("    call $pion_rc_dec(l " + ba + ")\n    call $pion_rc_dec(l " + bb + ")\n")
+    }
+    _ => sb.write_string("    %ok_" + pfx + " =w call " + sym + "(l %ap_" + pfx + ", l %bp_" + pfx + ")\n")
+  }
+  sb.write_string("    jnz %ok_" + pfx + ", " + next_lbl + ", @ret_false\n")
+}
+
+///|
+/// Per argument of the aggregate literal `e`, whether it is stored by value (an
+/// inline enum `val struct` field, or an element of a flat array literal, copied word
+/// by word): a variable passed there does not escape (empty: none is).
+fn qbe_agg_by_value_args(g : QbeGen, e : LExpr) -> Array[Bool] {
+  let out : Array[Bool] = []
+  match e {
+    LCtor(ek, vn, es, TEnum(en, ea)) if ea.length() == 0 => {
+      let found = match pir_lookup_enum_variant_inst(g, ek, ea, vn) {
+        Some(x) => Some(x)
+        None => pir_lookup_enum_variant_inst(g, en, ea, vn)
+      }
+      match found {
+        Some((einfo, _, vi)) if vi.field_tys.length() == es.length() => {
+          for fty in vi.field_tys { out.push(qbe_enum_field_inline_words(g, einfo, fty) > 0) }
+        }
+        _ => ()
+      }
+    }
+    LArrayLit(es, aty) =>
+      match aty {
+        TArray(et) | TFixedArray(et) | TImmArray(et) => if pir_flat_pod_stride(g, et) > 0 { for _ in es { out.push(true) } }
+        _ => ()
+      }
+    _ => ()
+  }
+  out
+}

@@ -2688,16 +2688,18 @@ fn pir_emit_enum_ctor_moving(
       _ => ()
     }
   }
+  let (offs, words, payload_sz) = qbe_enum_payload_offs(g, einfo, vi.field_tys)
   let vals : Array[String] = []
+  let pod_temps : Array[(String, Ty)] = [] // inline `val struct` fields: borrowed, copied by value
   let mut i = 0
   while i < args.length() {
     let fty = vi.field_tys[i]
-    let av = pir_emit_expr_moving(pe, args[i], min_depth, moved)
+    let av = if words[i] > 0 { pir_emit_expr_borrowed(pe, args[i], pod_temps) } else { pir_emit_expr_moving(pe, args[i], min_depth, moved) }
     vals.push(qbe_coerce_val(g, av, fty))
     i = i + 1
   }
-  let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, vi.field_tys, layout.payload_slot_base)
-  let payload_sz = layout.payload_offset + args.length() * 8
+  let (obj_slots0, tp_names, tp_slots) = qbe_collect_slot_drops(g, vi.field_tys, layout.payload_slot_base)
+  let obj_slots = if payload_sz == layout.payload_offset + args.length() * 8 { obj_slots0 } else { qbe_enum_payload_obj_slots(g, vi.field_tys, offs, words) }
   let drop_arg = if !g.target_wasm || tp_names.length() > 0 {
     qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
   } else if layout.is_niche || einfo.decl.type_params.length() > 0 {
@@ -2750,11 +2752,11 @@ fn pir_emit_enum_ctor_moving(
   }
   i = 0
   while i < args.length() {
-    let off = layout.payload_offset + i * 8
-    let fp = pir_off_ptr(g, obj, off)
-    qbe_store_heap_slot(g, vals[i], fp, vi.field_tys[i])
+    let fp = pir_off_ptr(g, obj, offs[i])
+    if words[i] > 0 { qbe_emit_words_copy(g, fp, vals[i], words[i]) } else { qbe_store_heap_slot(g, vals[i], fp, vi.field_tys[i]) }
     i = i + 1
   }
+  pir_drop_temps(pe, pod_temps)
   qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
   qval(obj, ty)
 }
@@ -3665,15 +3667,16 @@ fn pir_emit_pat_test(
           qbe_emit5(g, cmp, " =w ceql ", tag_v, ", ", tag.to_string())
           qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
           qbe_emit_lbl(g, ok_lbl)
+          let (offs, words, _) = qbe_enum_payload_offs(g, einfo, vi.field_tys)
           let mut fi = 0
           while fi < subs.length() {
             match subs[fi] {
               LPWild => ()
               sub => {
-                let off = layout.payload_offset + fi * 8
                 let fp = qbe_tmp(g)
-                qbe_emit5(g, fp, " =l add ", val_reg, ", ", off.to_string())
-                let fval = qbe_load_heap_slot(g, fp, vi.field_tys[fi])
+                qbe_emit5(g, fp, " =l add ", val_reg, ", ", offs[fi].to_string())
+                // An inline `val struct` field is read in place: marked for `qbe_pir_bind_inline_pod`.
+                let fval = if words[fi] > 0 { qbe_mark_inline_pod(g, fp); fp } else { qbe_load_heap_slot(g, fp, vi.field_tys[fi]) }
                 pir_emit_pat_test(pe, sub, fval, vi.field_tys[fi], fail_lbl, arm_binds)
               }
             }
@@ -3756,6 +3759,7 @@ fn pir_emit_pat_test(
           } else {
             let phi_r = qbe_tmp(g)
             let abi = qbe_abi_ty(bty)
+            let mut inl = false
             let sb = StringBuilder()
             sb.write_string(" ")
             sb.write_string(phi_r)
@@ -3777,6 +3781,7 @@ fn pir_emit_pat_test(
                 }
                 bj = bj + 1
               }
+              if g.inline_pod_regs.contains(reg_i) { inl = true }
               sb.write_string(alt_preds[pi])
               sb.write_string(" ")
               sb.write_string(reg_i)
@@ -3786,6 +3791,7 @@ fn pir_emit_pat_test(
             if !g.block_term {
               g.fn_body.write_string(sb.to_string())
             }
+            if inl { qbe_mark_inline_pod(g, phi_r) }
             arm_binds.push((bname, bty, phi_r))
           }
           bi = bi + 1
@@ -5245,7 +5251,9 @@ fn pir_match_bind_arm_vars(
   while bi < arm_binds.length() {
     let (bname, bty, breg) = arm_binds[bi]
     let banc = if bind_anchors.length() > 0 { bind_anchors[bi] } else { single_anchor }
-    if banc.length() > 0 && !pe.mut_vars.contains(bname) && pir_needs_rc(g, bty) {
+    if g.inline_pod_regs.contains(breg) {
+      qbe_pir_bind_inline_pod(pe, bname, bty, breg)
+    } else if banc.length() > 0 && !pe.mut_vars.contains(bname) && pir_needs_rc(g, bty) {
       pir_bind_var(pe, bname, bty, breg)
       pe.borrow_anchors.set(bname, banc)
       borrowed_names.push(bname)

@@ -1448,6 +1448,10 @@ single-package, Wasm32 and RC-site profiled (`--profile=rc`) builds keep them mo
   slot indices `0, 1, ...`, e.g. `enum Tree { Leaf; Node(Tree, Tree) }` allocates 16B payload + 24B `PionHeader` = 40B in the 40B slab vs 48B previously). Because `0` is occupied by the unit variant,
   `Option[NicheEnum]` uses the boxed `Option` representation (`PION_FLAG_DROP_MASK` with mask `2` on native;
   `$pion_drop_opt_obj` on Wasm32), keeping `Some(Leaf)` distinct from `None`.
+- **Inline `val struct` payload fields (tagged enums)**: in a non-generic tagged `enum` (neither unit-only nor `NicheEnum`), a field whose type is a flat-eligible `val struct` (§4.1 `Array`) of `2..=8` slots with no RC slot is stored by value in the payload, taking its `8 * slots` bytes at its position instead of an 8-byte pointer (`Send(Key32, Frame)` is `[tag, w0, w1, w2, w3, frame]`, 48 B payload);
+  later fields shift by those words, so their drop-mask bits and Wasm32 `$pion_drop_enum_<Name>` offsets follow the real slot of each RC field.
+  Constructing a variant copies the words (the argument is borrowed, never retained), and a pattern binding such a field gets a copy: a stack copy when the binding never escapes, an owned heap box otherwise.
+  Such enums are never stack-allocated as a whole; generic enums keep 8-byte pointer fields for every type argument.
 - **Unified header-driven drop & freeze on native vs canonical drop helpers on Wasm32 (`pionc-v0.24+`)**:
   - **Native targets (`arm64_apple`, `amd64_sysv`, `arm64`, `amd64_win`, `arm64_win`)**: `pion_alloc` / `pion_alloc_uninit` interpret `PION_FLAG_DROP_MASK` (`0x1000`) and `PION_FLAG_DROP_OPS` (`0x2000`) in the `type_tag` argument, moving them into `PionHeader.flags` while preserving the remaining `type_tag` bits:
     1. Any `struct`, tuple, closure, `dyn Trait` box, boxed `Option`/`Result`, `NicheEnum`, or tagged `enum` variant whose RC object slots all lie within `0..=62` (both concrete and erased generic allocations, where generic sites compute the bitmask branchlessly from `%tp_T`;
