@@ -1463,3 +1463,100 @@ test "mut_global: imported impl targets and dyn traits keep their own qualifiers
   }
   assert_true(!js.contains("call `mm::values`") && !js.contains("avoid calling `mm::values`"), js)
 }
+
+///|
+/// Ignore independent capture and argument type errors at the same span.
+fn mg_test_table_errors(src : String) -> Array[Diagnostic] {
+  let ds : Array[Diagnostic] = []
+  for d in at_check(src).diagnostics {
+    if d.code == "E_NOT_SEND" && d.found == "top-level `!Send` binding `TAB`" {
+      ds.push(d)
+    }
+  }
+  ds
+}
+
+///|
+test "mut_global: E_NOT_SEND traces indirect calls and local function values" {
+  let src =
+  #|let TAB : Array[Int] = []
+  #|fn leaf() -> Unit { TAB.push(1) }
+  #|fn mid() -> Unit { leaf() }
+  #|fn entry() -> Unit { mid() }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    let cb = mid
+  #|    spawn(s, fn() -> Unit { entry() })
+  #|    spawn(s, fn() -> Unit { cb() })
+  #|    spawn(s, fn() -> Unit { TAB.push(2) })
+  #|    spawn(s, fn() -> Unit { leaf() })
+  #|  })
+  #|  0
+  #|}
+  let ds = mg_test_table_errors(src)
+  let base = "cannot access mutable top-level `let TAB` across `spawn`"
+  assert_true(ds.length() == 4, check_result_to_json(ds))
+  assert_eq(ds[0].message, base + " (via `entry -> mid -> leaf -> let TAB`)")
+  assert_eq(ds[1].message, base + " (via `mid -> leaf -> let TAB`)")
+  assert_eq(ds[2].message, base)
+  assert_eq(ds[3].message, base)
+  let ffi =
+  #|let TAB : Array[Int] = []
+  #|fn helper() -> Int { TAB.push(1); TAB.length() }
+  #|#any_thread
+  #|pub extern "C" fn c_entry() -> Int { helper() }
+  at_expect_code("indirect export", ffi, "E_NOT_SEND", "c_entry -> helper -> let TAB")
+  let clean =
+  #|let TAB : ImmArray[Int] = [1]
+  #|fn helper() -> Int { TAB[0] }
+  #|#any_thread
+  #|pub extern "C" fn c_entry() -> Int { helper() }
+  at_ok("immutable table", clean)
+}
+
+///|
+test "mut_global: E_NOT_SEND traces a call to an imported export" {
+  let dep =
+  #|let TAB : Array[Int] = []
+  #|pub fn touch() -> Unit { TAB.push(1) }
+  let app =
+  #|import "dep"
+  #|fn wrap() -> Unit { dep::touch() }
+  #|fn run() -> Unit { wrap() }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { run() })
+  #|    spawn(s, fn() -> Unit { dep::touch() })
+  #|  })
+  #|  0
+  #|}
+  let cr = check_source_files_with_imports("dep", ["dep.pion"], [dep], [], false)
+  let ip = ImportedPkg::{ name: "dep", tc: cr.tc }
+  let ds = check_source_files_with_imports("app", ["app.pion"], [app], [ip], false).diagnostics
+  assert_true(ds.length() == 2, check_result_to_json(ds))
+  assert_eq(ds[0].code, "E_NOT_SEND")
+  assert_eq(ds[1].code, "E_NOT_SEND")
+  let base = "cannot call `dep::touch` across `spawn`: it accesses mutable non-`Send` top-level state in package `dep`"
+  assert_eq(ds[0].message, base + " (via `run -> wrap -> dep::touch`)")
+  assert_eq(ds[1].message, base)
+}
+
+///|
+test "mut_global: shortest path for values passed to Channel and Mutex" {
+  let src =
+  #|let TAB : Array[Int] = []
+  #|fn leaf() -> Array[Int] { TAB }
+  #|fn detour() -> Array[Int] { leaf() }
+  #|fn values() -> Array[Int] { let _ = detour(); leaf() }
+  #|pub fn main() -> Int {
+  #|  let ch : Channel[Array[Int]] = Channel::new(1)
+  #|  let _ = ch.send(values())
+  #|  let _ = Mutex::new(values())
+  #|  0
+  #|}
+  let ds = mg_test_table_errors(src)
+  assert_true(ds.length() == 2, check_result_to_json(ds))
+  let suffix = " (via `values -> leaf -> let TAB`)"
+  assert_true(ds[0].message.contains("`Channel::send`" + suffix), ds[0].message)
+  assert_true(ds[1].message.contains("`Mutex::new`" + suffix), ds[1].message)
+}
