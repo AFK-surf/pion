@@ -2142,7 +2142,7 @@ grep -q "cstub=.*q_stub\.c MISS key=.*(local: racy_search_dir)" "$TMP_DIR/q6.tra
 echo "(Q) multi-level absent -I search dirs cache cleanly + shadow/mid-dir/leaf/delete/ancestor-swap fail-closed -> OK"
 
 # ============================================================================
-# Scenario R: Versioned immutable OS/SDK/toolchain headers omitted from cstub-v4
+# Scenario R: Versioned immutable OS/SDK/toolchain headers omitted from cstub-v5
 #   per-file content hashing (recording canonical parent dirs in `sysdirs:` and
 #   still computing `absent:` shadow candidates from the full depfile list, while
 #   keeping `/usr/include`, user `-isystem`, `CPATH`, project symlinks, and

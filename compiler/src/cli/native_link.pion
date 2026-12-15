@@ -800,36 +800,27 @@ fn drv_cstub_base_key(
   compiler : String,
   cc_ver_fp : String,
   sys_env_fp : String,
-  eff_cc_flags_joined : String,
+  eff_cc_flags : Array[String],
   rt_inc_dirs_joined : String,
   norm_src : String,
   src_hash : String,
 ) -> String {
-  sha256_hex(
-    "cstub-v4|" +
-    qbe_target +
-    "|" +
-    pkg_name +
-    "|" +
-    compiler +
-    "|" +
-    cc_ver_fp +
-    "|" +
-    sys_env_fp +
-    "|" +
-    eff_cc_flags_joined +
-    "|" +
-    rt_inc_dirs_joined +
-    "|" +
-    norm_src +
-    "|" +
+  cas_cstub_base_key(
+    qbe_target,
+    pkg_name,
+    compiler,
+    cc_ver_fp,
+    sys_env_fp,
+    eff_cc_flags,
+    rt_inc_dirs_joined,
+    norm_src,
     src_hash,
   )
 }
 
 ///|
 fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
-  sha256_hex("cstub-v4-obj|" + base_key + "|" + hdrs_fp)
+  sha256_hex("cstub-v5-obj|" + base_key + "|" + hdrs_fp)
 }
 
 ///|
@@ -2215,6 +2206,95 @@ fn drv_ws_node_plat_link(node : PkgNodeInput, os : String) -> LinkSpec {
 }
 
 ///|
+/// Appends the `[link.dep.<pkg>]`, `[link.dep.<pkg>.<os>]` and
+/// `[link.dep.<pkg>.<target>]` `cc_flags` that consumers declare for the
+/// package at topo index `target_k` (`<pkg>` is its declared name) to
+/// `user_cc_flags`. A consumer is any `active[k]` package that depends on it,
+/// directly or transitively through active packages, by `deps` edges, plus the
+/// `dev_deps` edges of the package at topo index `dev_root_k` only (the package
+/// under test; `-1` for a build, which follows no dev edge). Consumers apply in
+/// topo order, so the root package (last) overrides intermediate ones. Relative
+/// `-I` flags resolve against the consumer's directory. Returns `user_has_opt`,
+/// set once any appended flag is an optimization level.
+fn drv_cstub_append_dep_flags(
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  active : Array[Bool],
+  dev_root_k : Int,
+  target_k : Int,
+  os : String,
+  qbe_target : String,
+  user_cc_flags : Array[String],
+  user_has_opt : Bool,
+) -> Bool {
+  let n = topo_order.length()
+  let mut any = false
+  let mut k = target_k + 1
+  while k < n {
+    if active[k] && nodes[topo_order[k]].link_dep_cc_flags.length() > 0 {
+      any = true
+      break
+    }
+    k = k + 1
+  }
+  if !any {
+    return user_has_opt
+  }
+  let target = nodes[topo_order[target_k]]
+  let pkg = if target.declared_name.length() > 0 {
+    target.declared_name
+  } else {
+    target.name
+  }
+  let name_to_topo : Map[String, Int] = Map([])
+  let reach : Array[Bool] = []
+  k = 0
+  while k < n {
+    name_to_topo.set(nodes[topo_order[k]].name, k)
+    reach.push(false)
+    k = k + 1
+  }
+  let mut has_opt = user_has_opt
+  k = target_k + 1
+  while k < n {
+    if !active[k] {
+      k = k + 1
+      continue
+    }
+    let owner = nodes[topo_order[k]]
+    let n_edges = owner.deps.length() + (if k == dev_root_k { owner.dev_deps.length() } else { 0 })
+    let mut hit = false
+    let mut e = 0
+    while !hit && e < n_edges {
+      let dn = if e < owner.deps.length() {
+        owner.deps[e]
+      } else {
+        owner.dev_deps[e - owner.deps.length()]
+      }
+      match name_to_topo.get(dn) {
+        Some(d) =>
+          if d == target_k || (d < k && reach[d]) {
+            hit = true
+          }
+        None => ()
+      }
+      e = e + 1
+    }
+    reach[k] = hit
+    if hit {
+      has_opt = drv_cstub_append_flag_list(
+        owner.dir,
+        manifest_link_dep_flags(owner.link_dep_cc_flags, pkg, os, qbe_target),
+        user_cc_flags,
+        has_opt,
+      )
+    }
+    k = k + 1
+  }
+  has_opt
+}
+
+///|
 /// Whether any workspace package declares `c_sources` for `qbe_target`.
 fn drv_ws_has_c_sources(
   nodes : Array[PkgNodeInput],
@@ -2272,7 +2352,13 @@ fn drv_plan_ws_c_sources(
   let mut any_cxx = false
 
   let n = topo_order.length()
+  let all_active : Array[Bool] = []
   let mut k = 0
+  while k < n {
+    all_active.push(true)
+    k = k + 1
+  }
+  k = 0
   while k < n {
     let node = nodes[topo_order[k]]
     let plat = drv_ws_node_plat_link(node, os)
@@ -2304,6 +2390,17 @@ fn drv_plan_ws_c_sources(
         )
       None => ()
     }
+    user_has_opt = drv_cstub_append_dep_flags(
+      nodes,
+      topo_order,
+      all_active,
+      -1,
+      k,
+      os,
+      qbe_target,
+      user_cc_flags,
+      user_has_opt,
+    )
     let cc_flags : Array[String] = []
     let mut i = 0
     while i < base_target_flags.length() {
@@ -2347,7 +2444,6 @@ fn drv_plan_ws_c_sources(
         efi = efi + 1
       }
       drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
-      let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
       let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
         Some(h) => h
         None => {
@@ -2370,7 +2466,7 @@ fn drv_plan_ws_c_sources(
         drv_cc_identity(world, qbe_target, compiler, is_cxx),
         cc_ver_fp,
         sys_env_fp,
-        eff_cc_flags_joined,
+        eff_cc_flags,
         rt_inc_dirs_joined,
         norm_src,
         src_hash,
@@ -2446,7 +2542,7 @@ fn drv_plan_ws_c_sources(
           drv_cc_identity(world, qbe_target, compiler, is_cxx),
           cc_ver_fp,
           sys_env_fp,
-          eff_cc_flags_joined,
+          eff_cc_flags,
           rt_inc_dirs_joined,
           compile_norm_src,
           compile_src_hash,

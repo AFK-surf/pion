@@ -1904,3 +1904,107 @@ test "workspace default-members: parsing, dedup, empty/duplicate/type errors" {
       )
   }
 }
+
+///|
+test "link.dep: [link.dep.<pkg>] / .<os> / .<target> cc_flags" {
+  let toml = "[package]\nname = \"app\"\n" +
+    "[link.dep.sqlite]\ncc_flags = [\"-DPION_SQLITE_EXTERNAL\", \"-Iinc\"]\n" +
+    "[link.dep.sqlite.android]\ncc_flag = \"-DA=1\"\n" +
+    "[link.dep.sqlite.android_arm64]\ncc_flags = [\"-DT=1\"]\n" +
+    "[link.dep.linux]\ncc_flags = [\"-DL=1\"]\n" +
+    "[link.dep.linux.linux]\ncc_flags = [\"-DLL=1\"]\n" +
+    "[link.dep.test]\ncc_flag = \"-DTT=1\"\n" +
+    "[link.dep.sqlite]\ncc_flags = [\"-DAGAIN=1\"]\n"
+  let mf = match parse_pion_toml(toml) {
+    Ok(m) => m
+    Err(e) => panic("expected valid [link.dep.*] manifest, got err: " + e)
+  }
+  let f = mf.link_dep_cc_flags
+  mf_check(f.length() == 6, "link.dep key count")
+  match f.get("sqlite") {
+    Some(v) =>
+      mf_check(
+        v.length() == 3 &&
+        v[0] == "-DPION_SQLITE_EXTERNAL" &&
+        v[1] == "-Iinc" &&
+        v[2] == "-DAGAIN=1",
+        "repeated [link.dep.sqlite] appends in file order",
+      )
+    None => panic("missing link.dep sqlite")
+  }
+  let all = manifest_link_dep_flags(f, "sqlite", "android", "android_arm64")
+  mf_check(
+    all.length() == 5 &&
+    all[0] == "-DPION_SQLITE_EXTERNAL" &&
+    all[3] == "-DA=1" &&
+    all[4] == "-DT=1",
+    "common -> os -> target order",
+  )
+  mf_check(manifest_link_dep_flags(f, "sqlite", "linux", "amd64_sysv").length() == 3, "sqlite on linux")
+  let lin = manifest_link_dep_flags(f, "linux", "linux", "amd64_sysv")
+  mf_check(lin.length() == 2 && lin[0] == "-DL=1" && lin[1] == "-DLL=1", "package named linux")
+  let tt = manifest_link_dep_flags(f, "test", "macos", "arm64_apple")
+  mf_check(tt.length() == 1 && tt[0] == "-DTT=1", "package named test")
+  mf_check(manifest_link_dep_flags(f, "other", "linux", "amd64_sysv").length() == 0, "unrelated package")
+  mf_check(manifest_link_dep_flags(Map([]), "sqlite", "linux", "amd64_sysv").length() == 0, "empty map")
+  // Every os and every exact target is a valid selector.
+  let sels = [
+    "macos", "linux", "ios", "android", "windows", "wasm", "arm64_apple",
+    "amd64_apple", "amd64_sysv", "amd64_win", "arm64_win", "arm64", "rv64",
+    "ios_arm64", "ios_sim_arm64", "android_arm64", "android_x64", "wasm32",
+  ]
+  let mut si = 0
+  while si < sels.length() {
+    let doc = "[package]\nname = \"t\"\n[link.dep.d." + sels[si] + "]\ncc_flags = [\"-DX\"]\n"
+    match parse_pion_toml(doc) {
+      Ok(m) => mf_check(m.link_dep_cc_flags.contains("d." + sels[si]), "selector " + sels[si])
+      Err(e) => panic("expected valid [link.dep.d." + sels[si] + "], got: " + e)
+    }
+    si = si + 1
+  }
+  // Bad sections report the line and the section.
+  let bad = ["link.dep", "link.dep.", "link.dep.foo.", "link.dep.foo.bogus", "link.dep.foo.android.extra", "link.dep.9x"]
+  let mut bi = 0
+  while bi < bad.length() {
+    match parse_pion_toml("[package]\nname = \"a\"\n[" + bad[bi] + "]\ncc_flags = [\"-DX\"]\n") {
+      Ok(_) => panic("expected error for [" + bad[bi] + "]")
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 3") &&
+          mf_has(e, "unknown link section `[" + bad[bi] + "]`"),
+          "bad section msg: " + e,
+        )
+    }
+    bi = bi + 1
+  }
+  // Only `cc_flags` / `cc_flag` are allowed.
+  let keys = ["libs", "c_sources", "flags", "bogus"]
+  let mut ki = 0
+  while ki < keys.length() {
+    match parse_pion_toml("[package]\nname = \"a\"\n[link.dep.d.linux]\n" + keys[ki] + " = [\"x\"]\n") {
+      Ok(_) => panic("expected unknown key error for " + keys[ki])
+      Err(e) =>
+        mf_check(
+          mf_has(e, "pion.toml line 4") &&
+          mf_has(e, "unknown key `" + keys[ki] + "` in [link.dep.d.linux]"),
+          "bad key msg: " + e,
+        )
+    }
+    ki = ki + 1
+  }
+  // A virtual workspace root has no package to own them.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n\n[link.dep.d]\ncc_flags = [\"-DX\"]\n") {
+    Ok(_) => panic("expected virtual workspace root error")
+    Err(e) =>
+      mf_check(
+        mf_has(e, "pion.toml line 4") &&
+        mf_has(e, "`[link.dep.*]` in a virtual workspace root"),
+        "virtual root msg: " + e,
+      )
+  }
+  // A workspace root with a [package] may declare them.
+  match parse_pion_toml("[workspace]\nmembers = [\"a\"]\n[package]\nname = \"r\"\n[link.dep.d]\ncc_flags = [\"-DX\"]\n") {
+    Ok(m) => mf_check(m.link_dep_cc_flags.contains("d"), "root package link.dep")
+    Err(e) => panic("expected root package [link.dep.d] ok, got: " + e)
+  }
+}

@@ -258,6 +258,7 @@ fn drv_collect_test_job_deps(
   pkg_test_cstub_keys : Array[Array[String]],
   pkg_test_cstub_cxx : Array[Bool],
   pkg_test_rc_objs : Array[Array[String]],
+  pkg_dep_variant : Map[String, Int],
   qbe_target : String,
   cli_libs : Array[String],
 ) -> DrvTestJobDeps {
@@ -277,8 +278,9 @@ fn drv_collect_test_job_deps(
       dep_obj_keys.push(if oi < tu_keys.length() { tu_keys[oi] } else { "" })
       oi = oi + 1
     }
-    let dcstubs = pkg_cstub_objs[tu]
-    let dcstub_keys = pkg_cstub_keys[tu]
+    let cslot = drv_test_cstub_slot(pkg_dep_variant, tk, tu)
+    let dcstubs = pkg_cstub_objs[cslot]
+    let dcstub_keys = pkg_cstub_keys[cslot]
     drv_note_autolink_objs(world, dcstubs, job_opts, autolink_memo)
     let mut ci = 0
     while ci < dcstubs.length() {
@@ -290,7 +292,7 @@ fn drv_collect_test_job_deps(
       dep_obj_keys.push(dk)
       ci = ci + 1
     }
-    if pkg_cstub_cxx[tu] {
+    if pkg_cstub_cxx[cslot] {
       job_opts.has_cxx = true
     }
     drv_collect_node_link_opts(dn, qbe_target, job_opts)
@@ -5624,17 +5626,7 @@ fn drv_print_test_timings_summary(
 ///|
 /// Length-prefixed string array serialization (`Send`-safe framing across `spawn`).
 fn drv_pack_str_list(items : Array[String]) -> String {
-  let sb = StringBuilder()
-  sb.write_string(items.length().to_string())
-  sb.write_string(":")
-  let mut i = 0
-  while i < items.length() {
-    sb.write_string(items[i].length().to_string())
-    sb.write_string(":")
-    sb.write_string(items[i])
-    i = i + 1
-  }
-  sb.to_string()
+  cas_pack_str_list(items)
 }
 
 ///|
@@ -5888,10 +5880,23 @@ fn drv_cstub_append_user_flags(
   user_cc_flags : Array[String],
   user_has_opt : Bool,
 ) -> Bool {
+  drv_cstub_append_flag_list(pkg_dir, spec.cc_flags, user_cc_flags, user_has_opt)
+}
+
+///|
+/// Appends `flags` (relative `-I` resolved against `pkg_dir`, the directory of
+/// the `pion.toml` declaring them) to `user_cc_flags`; true once any is an
+/// optimization level (`-O*` / `/O*`), which drops the default one.
+fn drv_cstub_append_flag_list(
+  pkg_dir : String,
+  flags : Array[String],
+  user_cc_flags : Array[String],
+  user_has_opt : Bool,
+) -> Bool {
   let mut has_opt = user_has_opt
   let mut i = 0
-  while i < spec.cc_flags.length() {
-    let fl = drv_resolve_cc_flag(pkg_dir, spec.cc_flags[i])
+  while i < flags.length() {
+    let fl = drv_resolve_cc_flag(pkg_dir, flags[i])
     if fl == "-O" || drv_starts_with(fl, "-O") || drv_starts_with(fl, "/O") {
       has_opt = true
     }
@@ -5899,6 +5904,43 @@ fn drv_cstub_append_user_flags(
     i = i + 1
   }
   has_opt
+}
+
+///|
+/// The package's own `cc_flags` for its production `c_sources`: `[link]`,
+/// `[link.<os>]`, `[link.<target>]`; true once any is an optimization level.
+fn drv_cstub_node_own_flags(
+  node : PkgNodeInput,
+  os : String,
+  qbe_target : String,
+  user_cc_flags : Array[String],
+) -> Bool {
+  let mut has_opt = drv_cstub_append_user_flags(node.dir, node.link_common, user_cc_flags, false)
+  has_opt = drv_cstub_append_user_flags(
+    node.dir,
+    drv_ws_node_plat_link(node, os),
+    user_cc_flags,
+    has_opt,
+  )
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => has_opt = drv_cstub_append_user_flags(node.dir, tspec, user_cc_flags, has_opt)
+    None => ()
+  }
+  has_opt
+}
+
+///|
+/// The `pkg_cstub_*` slot whose objects the test of the package at topo index
+/// `tk` links for its dependency `tu`: the `[link.dep.*]` variant its closure
+/// gives `tu` (`drv_plan_test_c_sources`), else `tu`'s own.
+fn drv_test_cstub_slot(pkg_dep_variant : Map[String, Int], tk : Int, tu : Int) -> Int {
+  if pkg_dep_variant.length() == 0 {
+    return tu
+  }
+  match pkg_dep_variant.get(tk.to_string() + ":" + tu.to_string()) {
+    Some(s) => s
+    None => tu
+  }
 }
 
 ///|
@@ -5982,7 +6024,6 @@ fn drv_cstub_queue_group(
       efi = efi + 1
     }
     drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
-    let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
     let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
       Some(h) => h
       None => return Err("failed to read c_source " + src_path)
@@ -6000,7 +6041,7 @@ fn drv_cstub_queue_group(
       drv_cc_identity(world, qbe_target, compiler, is_cxx),
       cc_ver_fp,
       sys_env_fp,
-      eff_cc_flags_joined,
+      eff_cc_flags,
       rt_inc_dirs_joined,
       norm_src,
       src_hash,
@@ -6054,7 +6095,7 @@ fn drv_cstub_queue_group(
               drv_cc_identity(world, qbe_target, compiler, is_cxx),
               cc_ver_fp,
               sys_env_fp,
-              eff_cc_flags_joined,
+              eff_cc_flags,
               rt_inc_dirs_joined,
               compile_norm_src,
               compile_src_hash,
@@ -6189,12 +6230,22 @@ fn drv_ws_node_plat_test_link(node : PkgNodeInput, os : String) -> LinkSpec {
 /// test into `pkg_test_cstub_*`, in deterministic `(k, si)` order. Hits are
 /// filled in; each miss leaves an empty slot, filled by
 /// `drv_finish_test_c_sources`. Compiles nothing.
+///
+/// `[link.dep.*]` flags apply per selected package `sel_tks[si]`, from the
+/// consumers in its own test closure `sel_clos[si]` only: a dependency `tu`
+/// they change gets a variant compiled into a slot appended past the packages
+/// in `pkg_cstub_*`, recorded as `pkg_dep_variant["<tk>:<tu>"]`
+/// (`drv_test_cstub_slot`); `pkg_cstub_*[tu]` stays the package's own
+/// objects, compiled only when some selected package links them.
 fn drv_plan_test_c_sources(
   world : World,
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
   need_cstub : Array[Bool],
   need_test_cstub : Array[Bool],
+  sel_tks : Array[Int],
+  sel_clos : Array[Array[Int]],
+  pkg_dep_variant : Map[String, Int],
   qbe_target : String,
   release : Bool,
   rt_lib : String,
@@ -6230,7 +6281,66 @@ fn drv_plan_test_c_sources(
   let bf_is_test : Array[Bool] = []
   let mut made_obj_dir = false
   let n = topo_order.length()
+  let needs_default : Array[Bool] = []
+  let mut has_dep_flags = false
   let mut k = 0
+  while k < n {
+    needs_default.push(true)
+    if need_cstub[k] && nodes[topo_order[k]].link_dep_cc_flags.length() > 0 {
+      has_dep_flags = true
+    }
+    k = k + 1
+  }
+  // `[link.dep.*]`: the flags each selected package's own closure gives each
+  // of its dependencies (`dj_*`); a dependency's own objects are compiled only
+  // for a selected package that links them unchanged (or tests it).
+  let dj_tk : Array[Int] = []
+  let dj_tu : Array[Int] = []
+  let dj_flags : Array[Array[String]] = []
+  let dj_has_opt : Array[Bool] = []
+  if has_dep_flags {
+    k = 0
+    while k < n {
+      needs_default[k] = need_test_cstub[k]
+      k = k + 1
+    }
+    let mut si = 0
+    while si < sel_tks.length() {
+      let tk = sel_tks[si]
+      let clos = sel_clos[si]
+      let mask : Array[Bool] = []
+      k = 0
+      while k < n {
+        mask.push(k == tk)
+        k = k + 1
+      }
+      let mut ci = 0
+      while ci < clos.length() {
+        mask[clos[ci]] = true
+        ci = ci + 1
+      }
+      ci = 0
+      while ci < clos.length() {
+        let tu = clos[ci]
+        if tu != tk &&
+          drv_ws_node_c_sources(nodes[topo_order[tu]], os, qbe_target).length() > 0 {
+          let extra : Array[String] = []
+          let ho = drv_cstub_append_dep_flags(nodes, topo_order, mask, tk, tu, os, qbe_target, extra, false)
+          if extra.length() == 0 {
+            needs_default[tu] = true
+          } else {
+            dj_tk.push(tk)
+            dj_tu.push(tu)
+            dj_flags.push(extra)
+            dj_has_opt.push(ho)
+          }
+        }
+        ci = ci + 1
+      }
+      si = si + 1
+    }
+  }
+  k = 0
   while k < n {
     if need_cstub[k] {
       let node = nodes[topo_order[k]]
@@ -6275,29 +6385,8 @@ fn drv_plan_test_c_sources(
           made_obj_dir = true
         }
         let user_cc_flags : Array[String] = []
-        let mut user_has_opt = drv_cstub_append_user_flags(
-          node.dir,
-          node.link_common,
-          user_cc_flags,
-          false,
-        )
-        user_has_opt = drv_cstub_append_user_flags(
-          node.dir,
-          plat,
-          user_cc_flags,
-          user_has_opt,
-        )
-        match node.link_targets.get(qbe_target) {
-          Some(tspec) =>
-            user_has_opt = drv_cstub_append_user_flags(
-              node.dir,
-              tspec,
-              user_cc_flags,
-              user_has_opt,
-            )
-          None => ()
-        }
-        if base_c_sources.length() > 0 {
+        let mut user_has_opt = drv_cstub_node_own_flags(node, os, qbe_target, user_cc_flags)
+        if base_c_sources.length() > 0 && needs_default[k] {
           let cstub_objs : Array[String] = []
           let cstub_keys : Array[String] = []
           match drv_cstub_queue_group(
@@ -6410,6 +6499,80 @@ fn drv_plan_test_c_sources(
       }
     }
     k = k + 1
+  }
+  // One slot per distinct (dependency, effective flags), shared by every
+  // selected package that gives that dependency the same flags.
+  let variant_of : Map[String, Int] = Map([])
+  let mut di = 0
+  while di < dj_tk.length() {
+    let tu = dj_tu[di]
+    let node = nodes[topo_order[tu]]
+    let vflags : Array[String] = []
+    let mut vhas_opt = drv_cstub_node_own_flags(node, os, qbe_target, vflags)
+    for f in dj_flags[di] {
+      vflags.push(f)
+    }
+    vhas_opt = vhas_opt || dj_has_opt[di]
+    let vkey = tu.to_string() + ":" + drv_pack_str_list(vflags)
+    let slot = match variant_of.get(vkey) {
+      Some(s) => s
+      None => {
+        if !made_obj_dir {
+          let _ = fs_mkdir_p(world, cache_dir + "/obj")
+          made_obj_dir = true
+        }
+        let s = pkg_cstub_objs.length()
+        pkg_cstub_objs.push([])
+        pkg_cstub_keys.push([])
+        pkg_cstub_cxx.push(false)
+        let vobjs : Array[String] = []
+        let vkeys : Array[String] = []
+        match drv_cstub_queue_group(
+          world,
+          node,
+          s,
+          false,
+          drv_ws_node_c_sources(node, os, qbe_target),
+          vflags,
+          vhas_opt,
+          base_cc_flags,
+          qbe_target,
+          release,
+          cc_bin,
+          cxx_bin,
+          rt_inc_dirs,
+          rt_inc_dirs_joined,
+          sys_env_fp,
+          cache_dir,
+          trace_cas,
+          file_hash_memo,
+          cc_ver_cache,
+          absent_memo,
+          pin,
+          vobjs,
+          vkeys,
+          misses,
+          seen_miss_base,
+          bf_pkg,
+          bf_slot,
+          bf_miss,
+          bf_is_test,
+          out_consumed,
+          bypass_cache,
+        ) {
+          Err(e) => return Err(e)
+          Ok(any_cxx) => {
+            pkg_cstub_objs[s] = vobjs
+            pkg_cstub_keys[s] = vkeys
+            pkg_cstub_cxx[s] = any_cxx
+          }
+        }
+        variant_of.set(vkey, s)
+        s
+      }
+    }
+    pkg_dep_variant.set(dj_tk[di].to_string() + ":" + tu.to_string(), slot)
+    di = di + 1
   }
   let unstaged = DrvWsCstubPlan::{
     slot_objs: [],
@@ -6640,6 +6803,9 @@ fn drv_compile_ws_c_sources_parallel(
   topo_order : Array[Int],
   need_cstub : Array[Bool],
   need_test_cstub : Array[Bool],
+  sel_tks : Array[Int],
+  sel_clos : Array[Array[Int]],
+  pkg_dep_variant : Map[String, Int],
   qbe_target : String,
   release : Bool,
   rt_lib : String,
@@ -6667,6 +6833,9 @@ fn drv_compile_ws_c_sources_parallel(
     topo_order,
     need_cstub,
     need_test_cstub,
+    sel_tks,
+    sel_clos,
+    pkg_dep_variant,
     qbe_target,
     release,
     rt_lib,
@@ -8071,11 +8240,16 @@ fn drv_prepare_ws_tests_loaded(
     pkg_test_rc_objs.push([])
     k = k + 1
   }
+  // `[link.dep.*]` variants of dependency objects per selected package
+  // (`drv_plan_test_c_sources`, `drv_test_cstub_slot`).
+  let sel_tks : Array[Int] = []
+  let pkg_dep_variant : Map[String, Int] = Map([])
   si = 0
   while si < selected.length() {
     let stk = node_to_topo[selected[si]]
     need_cstub[stk] = true
     is_selected[stk] = true
+    sel_tks.push(stk)
     si = si + 1
   }
   let cstub_new_keys : Array[String] = []
@@ -8109,6 +8283,9 @@ fn drv_prepare_ws_tests_loaded(
             topo_order,
             need_cstub,
             is_selected,
+            sel_tks,
+            sel_clos,
+            pkg_dep_variant,
             qbe_target,
             release,
             p,
@@ -8194,6 +8371,9 @@ fn drv_prepare_ws_tests_loaded(
           topo_order,
           need_cstub,
           is_selected,
+          sel_tks,
+          sel_clos,
+          pkg_dep_variant,
           qbe_target,
           release,
           rt_lib,
@@ -8434,6 +8614,7 @@ fn drv_prepare_ws_tests_loaded(
       pkg_test_cstub_keys,
       pkg_test_cstub_cxx,
       pkg_test_rc_objs,
+      pkg_dep_variant,
       qbe_target,
       cli_libs,
     )
@@ -9434,10 +9615,11 @@ fn drv_prepare_ws_tests_loaded(
           dep_rpaths.push(drps[dci])
           dci = dci + 1
         }
+        let cslot = drv_test_cstub_slot(pkg_dep_variant, tk, tu)
         let mut csi = 0
-        while csi < pkg_cstub_objs[tu].length() {
-          all_cstubs.push(pkg_cstub_objs[tu][csi])
-          all_cstub_keys.push(if csi < pkg_cstub_keys[tu].length() { pkg_cstub_keys[tu][csi] } else { "" })
+        while csi < pkg_cstub_objs[cslot].length() {
+          all_cstubs.push(pkg_cstub_objs[cslot][csi])
+          all_cstub_keys.push(if csi < pkg_cstub_keys[cslot].length() { pkg_cstub_keys[cslot][csi] } else { "" })
           csi = csi + 1
         }
         let mut rci = 0
