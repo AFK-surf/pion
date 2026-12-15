@@ -1,0 +1,218 @@
+///|
+// =============================================================================
+// Packages whose `init_consts` initializes nothing of their own
+// =============================================================================
+//
+// A package whose every non-`#thread_local` top-level `let` is static data on
+// every target (a scalar or `String` literal, or a literal `ImmArray` /
+// `ImmBytes` table: `qbe_try_static_const_data_rhs` turns each of them into
+// static data on native and Wasm32 alike) runs no code of its own in
+// `init_consts`: that function only forwards to the `init_consts` of the
+// packages it imports. An importer whose `init_consts` / `main` already calls
+// every package of the transitive closure in Kahn order skips the call: each
+// package the skipped one would have initialized is called directly, earlier,
+// in the same order (`qbe_imported_dep_names`). The skipped package keeps its
+// exported `init_consts` (its `extern "C"` bodies and `--init-symbol` still
+// call it); when nothing does, the linker drops it.
+//
+// The verdict is computed from source when a package is checked and crosses
+// package boundaries in the `.pionstub` header line below. It decides what
+// importers' code calls, so unlike `// @pion-pure` the line stays in the text
+// `drv_stub_hash` hashes: a package gaining a runtime constant changes every
+// importer's codegen key.
+
+///|
+/// Compiler-only `.pionstub` header line: the package initializes no constant
+/// of its own at run time (ignored in ordinary `.pion` sources).
+let NO_RUNTIME_INIT_MARK : String = "// @pion-no-runtime-init"
+
+///|
+/// Whether the leading `// @pion-` header block of a `.pionstub` carries
+/// `NO_RUNTIME_INIT_MARK`. Always `false` for any other file, so a comment in
+/// a source file cannot claim it.
+fn no_runtime_init_mark_at(path : String, text : String) -> Bool {
+  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
+    return false
+  }
+  let n = text.length()
+  let mut pos = 0
+  while pos < n && lex_eq_at(text, pos, "// @pion-") {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if line_end - pos == NO_RUNTIME_INIT_MARK.length() && lex_eq_at(text, pos, NO_RUNTIME_INIT_MARK) {
+      return true
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  false
+}
+
+///|
+/// The header line for a stub of a package with verdict `no_init`.
+fn no_runtime_init_mark_line(no_init : Bool) -> String {
+  if no_init { NO_RUNTIME_INIT_MARK + "\n" } else { "" }
+}
+
+///|
+/// Whether `pkg` (checked into `tc`) initializes no constant of its own at
+/// run time on any target. Fails closed: a constant whose type is unknown, an
+/// initializer with an implicit conversion, a `FixedArray` (a native private
+/// table publishes its owner at run time), a compile-time builtin, or any
+/// initializer outside the literal forms below makes it `false`.
+fn pkg_has_no_own_runtime_const_init(pkg : Package, tc : TypeChecker) -> Bool {
+  for f in pkg.files {
+    for d in f.decls {
+      match d {
+        DConst(cd) if !cd.is_thread_local =>
+          if !const_is_static_on_all_targets(tc, cd) {
+            return false
+          }
+        _ => ()
+      }
+    }
+  }
+  true
+}
+
+///|
+fn const_is_static_on_all_targets(tc : TypeChecker, cd : ConstDecl) -> Bool {
+  if tc_try_into_get(tc, expr_span(cd.value)) is Some(_) {
+    return false
+  }
+  match tc.consts.get(cd.name) {
+    Some(TImmArray(elem)) => static_imm_array_lit(tc, cd.value, elem)
+    Some(TImmBytes) =>
+      match cd.value {
+        ECall(EPath("ImmBytes", "new", _), args, _) => args.length() == 0
+        ECall(EPath("ImmBytes", "from_string", _), args, _) if args.length() == 1 =>
+          match args[0] {
+            EString(_, sp) => tc_try_into_get(tc, sp) is None
+            _ => false
+          }
+        _ => false
+      }
+    Some(ty) => static_scalar_lit(ty, cd.value)
+    None => false
+  }
+}
+
+///|
+/// A literal `qbe_try_static_const_data_rhs` (and the scalar folding it reads)
+/// always turns into static data for a `let` of type `ty`.
+fn static_scalar_lit(ty : Ty, e : Expr) -> Bool {
+  match ty {
+    TInt | TInt8 =>
+      match e {
+        EInt(_, _) | EUnary("-", EInt(_, _), _) => true
+        _ => false
+      }
+    TByte => e is EByte(_, _)
+    TChar => e is EChar(_, _)
+    TUInt =>
+      match e {
+        EUInt(_, _) | EInt(_, _) => true
+        _ => false
+      }
+    TInt64 =>
+      match e {
+        EInt64(_, _) | EUnary("-", EInt64(_, _), _) => true
+        _ => false
+      }
+    TUInt64 =>
+      match e {
+        EUInt64(_, _) | EInt64(_, _) | EInt(_, _) => true
+        _ => false
+      }
+    TBool => e is EBool(_, _)
+    TDouble =>
+      match e {
+        EDouble(_, _) | EUnary("-", EDouble(_, _), _) => true
+        _ => false
+      }
+    TFloat =>
+      match e {
+        EFloat(_, _) | EDouble(_, _) | EUnary("-", EFloat(_, _), _) | EUnary("-", EDouble(_, _), _) => true
+        _ => false
+      }
+    TString => e is EString(_, _)
+    TUnit => e is EUnit(_)
+    _ => false
+  }
+}
+
+///|
+/// A literal `ImmArray` table (`[...]`, `[...].to_imm()`, `ImmArray::new()`,
+/// `ImmArray::from_array([...])`) whose elements are all literals that
+/// `qbe_try_static_const_imm_array_rhs` lays out as static words.
+fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
+  // The layout is chosen by element type before any element is read, so an
+  // empty table of any other element type is runtime-initialized too.
+  match elem {
+    TInt | TInt8 | TUInt | TChar | TInt64 | TUInt64 | TDouble | TFloat | TByte | TBool | TString => ()
+    _ => return false
+  }
+  let elems = match e {
+    EArrayLit(es, _) => es
+    ECall(EPath("ImmArray", "new", _), args, _) if args.length() == 0 => []
+    ECall(EPath("ImmArray", "from_array", _), args, _) if args.length() == 1 =>
+      match args[0] {
+        EArrayLit(es, sp) if tc_try_into_get(tc, sp) is None => es
+        _ => return false
+      }
+    EMethodCall(EArrayLit(es, sp), "to_imm", args, _) if args.length() == 0 && tc_try_into_get(tc, sp) is None => es
+    _ => return false
+  }
+  for x in elems {
+    if tc_try_into_get(tc, expr_span(x)) is Some(_) {
+      return false
+    }
+    let ok = match elem {
+      TInt | TInt8 =>
+        match x {
+          EInt(_, _) | EUnary("-", EInt(_, _), _) => true
+          _ => false
+        }
+      TUInt =>
+        match x {
+          EUInt(_, _) | EInt(_, _) => true
+          _ => false
+        }
+      TChar => x is EChar(_, _)
+      TInt64 =>
+        match x {
+          EInt64(_, _) | EInt(_, _) | EUnary("-", EInt64(_, _), _) | EUnary("-", EInt(_, _), _) => true
+          _ => false
+        }
+      TUInt64 =>
+        match x {
+          EUInt64(_, _) | EInt64(_, _) | EInt(_, _) => true
+          _ => false
+        }
+      TDouble =>
+        match x {
+          EDouble(_, _) | EUnary("-", EDouble(_, _), _) => true
+          _ => false
+        }
+      TFloat =>
+        match x {
+          EFloat(_, _) | EDouble(_, _) | EUnary("-", EFloat(_, _), _) | EUnary("-", EDouble(_, _), _) => true
+          _ => false
+        }
+      TByte =>
+        match x {
+          EByte(_, _) | EInt(_, _) => true
+          _ => false
+        }
+      TBool => x is EBool(_, _)
+      TString => x is EString(_, _)
+      _ => false
+    }
+    if !ok {
+      return false
+    }
+  }
+  true
+}

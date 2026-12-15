@@ -481,6 +481,7 @@ assert len(chunks) >= 3 and all(s["pkg"] == "<root>" for s in chunks), chunks
 impls = [s for s in d["top_symbols"] if "impl_Describe_Box1" in s["name"]]
 assert len(impls) >= 1 and all(s["pkg"] == "<root>" for s in impls), impls
 ' "$NS_CHUNKS"
+"$PIONC" diag native-size "$R3_DIR/chunks_bin" --top 5 | grep -q 'top init_consts bodies:' || { echo "FAIL: text output lacks the init_consts bodies section" >&2; exit 1; }
 
 # (3)+(4)+(7): Relocated dep + literal root `app__deadbeef` + type rename Shape__deadbeef -> Shape__cafebabe
 mkdir -p "$R3_DIR/w1/sub_a/shapes/src" "$R3_DIR/w1/app/src" "$R3_DIR/w2/sub_b/shapes/src" "$R3_DIR/w2/app/src" "$R3_DIR/w3/sub_b/shapes/src" "$R3_DIR/w3/app/src"
@@ -815,7 +816,7 @@ assert rev_pkgs.get("models__11223344") == -31 and rev_pkgs.get("runner") == -7,
 PYEOF
 
 NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
-printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
+printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'init_consts_body: ' || {
   echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2
   exit 1
 }

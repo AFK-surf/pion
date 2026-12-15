@@ -470,6 +470,12 @@ impl Name for TypeName {
 // order, or `[dev-dependencies]`). A declared dependency that no such chain
 // reaches is never initialized: nothing references its code or constants, so the
 // linker drops them.
+// A reachable package that initializes no constant of its own at run time
+// (every non-`#thread_local` binding is a scalar or `String` literal or a literal
+// `ImmArray` / `ImmBytes` table, below) is not called either: its `init_consts`
+// would only call those of the packages it imports, which are called directly,
+// in the same order. It still exports `init_consts` for its own `extern "C"`
+// bodies and `--init-symbol`; unreferenced, the linker drops it.
 // A binding whose initializer is a literal table is static immortal data instead
 // of init code: `ImmArray` (`[...]`, `[...].to_imm()`, `ImmArray::new()`,
 // `ImmArray::from_array([...])`), `FixedArray` (`[...]`,
@@ -2061,7 +2067,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   Option values, search terms after `search --` and program arguments after a `run` input, evaluation or `--` retain their meaning.
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
 - **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
-  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` header lines), so they are never accepted as user source.
+  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` / `// @pion-pure` / `// @pion-no-runtime-init` header lines), so they are never accepted as user source.
   Every path argument of `check`, `lint`, `query`, `emit-sig`, `build`, `run`, `fmt`, `test`, `doc`, `bench` and `extract-lean` ending in `.pionstub` or `.pionsig` (ASCII case-insensitively, ignoring trailing `/`, `\`, `.` and spaces) fails with `E_INTERNAL_ARTIFACT_INPUT` (exit `1`;
   `{"ok":false,"code":"E_INTERNAL_ARTIFACT_INPUT","error":"..."}` under `--json`, `error[E_INTERNAL_ARTIFACT_INPUT]: ...` otherwise) before anything is read, parsed or type-checked;
   program arguments after the `run` target are not paths and are not checked.
@@ -3164,6 +3170,9 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Private layout marks are omitted from `.pionsig` and from stubs that drop the binding.
   After the `// @pion-mut-global` lines, sorted `// @pion-pure <fkey>|P[R]` lines record the `L_UNUSED_RESULT` purity summaries (§5.6) of the stub's pure `pub` and kept private non-generic functions and methods (`P` pure, `R` every return value fresh), computed from source when the stub is emitted;
   they follow the same `.pionstub`-only parsing and round-trip rules, absent entries are impure, and they are lint-only: `drv_stub_hash` hashes the stub without them.
+  Then a `// @pion-no-runtime-init` line, when the package initializes no constant of its own at run time (§1, top-level `let`; computed from source when the stub is emitted, kept on round-trip):
+  importers leave its `init_consts` out of theirs and out of `main`.
+  It follows the same `.pionstub`-only parsing rule, its absence fails closed (the call stays), and since it changes importers' code `drv_stub_hash` hashes it.
   Last come `// @pion-derive-imports <Type>|<alias>,...` lines (sorted aliases, `.pionstub`-only, kept on round-trip, hashed): for a `#derive(Json|Show)` type of a multi-file package whose file has fewer imports than the merged stub, they list that file's import aliases (after the stub's alias renames), and the stub's re-expansion picks the provider among those only, so a sibling file importing another provider package is not `E_DERIVE_AMBIGUOUS_PROVIDER`;
   single-file packages and packages without such types get none.
   Setting `PION_STRICT_STUB=1` turns any `.pionstub` round-trip parse failure or unexpected empty stub on a package with `>= 4` non-generic functions into a hard `E_INTERNAL_STUB` error instead of falling back to an empty stub,
