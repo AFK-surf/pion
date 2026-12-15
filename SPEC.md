@@ -384,7 +384,10 @@ compiler/
     `BytesView` provides `length`, `is_empty`, `bv[i]`, `read_i8`, `read_u8`, `read_i16_le`/`read_i16_be`, `read_u16_le`/`read_u16_be`, `read_i32_le`/`read_i32_be`, `read_u32_le`/`read_u32_be`, `read_i64_le`/`read_i64_be`, `read_u64_le`/`read_u64_be`, `read_f32_le`/`read_f32_be`, `read_f64_le`/`read_f64_be`, `blit_to(dst, src_off, dst_off, len)`, `subview`, `to_bytes`, `to_string` (all binary reads are overflow-safe bounds-checked;
     a wide read's check is one branch, out of range iff the sign bit of `idx | (len - w) | (len - w - idx)` is set, and on Native a big-endian read is one QBE `bswap` (`w` / `l`: amd64 `bswap`, ARM64 `rev`, RV64 a SWAR sequence) after the load, while Wasm32 keeps a shift / mask swap;
     `Bytes` provides the same `read_*` family plus `is_empty()`, `to_imm() -> ImmBytes`, `take_imm() -> ImmBytes`, `blit_to(dst, src_off, dst_off, len)`, `copy_from_string(dst_off, s, src_off, len)`,
-    and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`,
+    and `copy_from_fixed_array(dst_off, src, src_off, len)` with `memmove` overlap safety and read-only `mmap` write trapping). Only `Bytes` provides a matching `write_*` for every `read_*`, with `(offset : Int, value : T) -> Unit` where `T` is the read result type.
+    Writes store the low bits for narrow integers and preserve floating-point bit patterns.
+    Native and Wasm32 inline the stores with no added runtime code, checking the full byte range for overflow and bounds before trapping on read-only `mmap` buffers.
+    `ImmBytes` reuses the `PionBytes` layout as a deeply immutable `Send` byte buffer: construct via `ImmBytes::new()`,
     `ImmBytes::from_string(s)`, `ImmBytes::from_bytes(b)` / `b.to_imm()` (O(1) zero-copy `pion_rc_inc` when `b` comes from `fs_mmap_ro`, single copy otherwise),
     `b.take_imm()` (deterministic receiver reset to `len = 0` and an O(1) buffer steal when uniquely owned and not heavily over-allocated;
     on the native runtime the steal also needs a separate `pion_bytes_drop` buffer (a `Bytes` longer than 464 bytes, or one stolen from a uniquely owned `StringBuilder`), so an inline `Bytes` of at most 464 bytes is copied once instead;

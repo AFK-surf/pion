@@ -1013,6 +1013,10 @@ fn pir_emit_view_conc_builtin(
         ")",
       )
       qval("0", TUnit)
+    } else if is_bytes_write_method(m) {
+      let il = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
+      qbe_emit_bytes_write_core(g, obj_val, m, il, qval(arg_vals[2], arg_tys[2]))
+      qval("0", TUnit)
     } else if m == "copy_from_string" || m == "copy_from_fixed_array" {
       invalidates = true
       let doff = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
@@ -1066,4 +1070,71 @@ fn pir_emit_str_relop_w(g : QbeGen, op : String, lreg : String, rreg : String) -
   let cmp = qbe_tmp(g)
   pir_emit6(g, cmp, " =w call $pion_str_cmp(l ", lreg, ", l ", rreg, ")")
   pir_emit_cmp_w(g, pir_cmp_qbe_op(op, true, false, "w"), cmp, "0")
+}
+
+///| Binary writes leave the header intact. Check the entire range before
+/// testing cap, even for Wasm's two-store big-endian 64-bit path.
+fn qbe_emit_bytes_write_core(g : QbeGen, obj : String, m : String, il : String, v : QbeVal) -> Unit {
+  let w = bytes_read_width(bytes_write_reader(m))
+  qbe_emit_bytes_read_check(g, "bw", w, il, pir_view_load_field(g, obj, 0))
+  let cap = pir_view_load_field(g, obj, 8)
+  let ro = qbe_tmp(g)
+  let trap = qbe_lbl(g, "bw_ro")
+  let ok = qbe_lbl(g, "bw_store")
+  qbe_emit(g, ro + " =w csltl " + cap + ", 0")
+  qbe_emit_term(g, "jnz " + ro + ", " + trap + ", " + ok)
+  qbe_emit_lbl(g, trap)
+  // The range check proves byte zero exists. Reuse the setter's mmap trap.
+  qbe_emit(g, "call $pion_bytes_set(l " + obj + ", l 0, w 0)")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, ok)
+  let dp = pir_view_load_field(g, obj, 16)
+  let ep = qbe_tmp(g)
+  qbe_emit(g, ep + " =l add " + dp + ", " + il)
+  if !m.ends_with("_be") {
+    let op = match v.ty {
+      TFloat => "stores"
+      TDouble => "stored"
+      _ => if w == 1 { "storeb" } else if w == 2 { "storeh" } else if w == 4 { "storew" } else { "storel" }
+    }
+    qbe_emit(g, op + " " + v.reg + ", " + ep)
+  } else if w == 2 {
+    let sw = qbe_tmp(g)
+    if g.target_wasm {
+      let hi = qbe_tmp(g)
+      let shifted = qbe_tmp(g)
+      let lo = qbe_tmp(g)
+      // storeh discards the high bits of hi. Mask the other byte explicitly.
+      qbe_emit(g, hi + " =w shl " + v.reg + ", 8")
+      qbe_emit(g, shifted + " =w shr " + v.reg + ", 8")
+      qbe_emit(g, lo + " =w and " + shifted + ", 255")
+      qbe_emit(g, sw + " =w or " + hi + ", " + lo)
+    } else {
+      let raw = qbe_emit_bswap32(g, v.reg)
+      qbe_emit(g, sw + " =w shr " + raw + ", 16")
+    }
+    qbe_emit(g, "storeh " + sw + ", " + ep)
+  } else if w == 4 {
+    let raw = if v.ty is TFloat {
+      let bits = qbe_tmp(g)
+      qbe_emit3(g, bits, " =w cast ", pir_as_temp(g, v.reg, "s"))
+      bits
+    } else { v.reg }
+    let sw = qbe_emit_bswap32(g, raw)
+    qbe_emit(g, "storew " + sw + ", " + ep)
+  } else {
+    let raw = qbe_as_l(g, v)
+    if g.target_wasm {
+      let hi = qbe_tmp(g)
+      qbe_emit(g, hi + " =l shr " + raw + ", 32")
+      let first = qbe_emit_bswap32(g, hi)
+      let last = qbe_emit_bswap32(g, raw)
+      qbe_emit(g, "storew " + first + ", " + ep)
+      qbe_emit(g, "storew " + last + ", " + pir_off_ptr(g, ep, 4))
+    } else {
+      let sw = qbe_tmp(g)
+      qbe_emit(g, sw + " =l bswap " + raw)
+      qbe_emit(g, "storel " + sw + ", " + ep)
+    }
+  }
 }

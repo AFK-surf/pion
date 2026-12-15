@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Wave 2 PR F E2E: Bytes / BytesView full LE+BE binary readers + blit_to / copy_from_string
+# Wave 2 PR F E2E: Bytes / BytesView full LE+BE binary readers and writers + blit_to / copy_from_string
 # (Native dev & release + Wasm32 Node & Web + OOB/overflow/mmap_ro panics + Mutex frozen Bytes
 # + wide reads in BCE-versioned loops).
 set -eu
@@ -15,13 +15,65 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
-echo "=== Wave 2 PR F E2E: Bytes / BytesView LE+BE Readers & Blit Primitives ==="
+echo "=== Wave 2 PR F E2E: Bytes / BytesView LE+BE Readers, Writers & Blit Primitives ==="
 
 cat > "$TMP_DIR/main.pion" <<'EOF'
 fn must(cond : Bool, msg : String) -> Unit {
   if !cond {
     panic("FAIL: " + msg)
   }
+}
+
+fn check_writers() -> Unit {
+  let b = Bytes::new(10)
+  b.write_i8(0, (-128).to_int8())
+  b.write_u8(9, 0x1ff)
+  b.write_i16_le(1, -32768)
+  must(b.read_i16_le(1) == -32768, "i16 le")
+  b.write_i16_be(1, -32767)
+  must(b.read_i16_be(1) == -32767 && b.read_u8(1) == 128 && b.read_u8(2) == 1, "i16 be")
+  b.write_u16_le(1, 0x11234)
+  must(b.read_u16_le(1) == 0x1234, "u16 le truncation")
+  b.write_u16_be(1, 0x123456)
+  must(b.read_u16_be(1) == 0x3456 && b.read_u8(1) == 0x34 && b.read_u8(2) == 0x56, "u16 be truncation")
+  b.write_i32_le(1, -2147483648)
+  must(b.read_i32_le(1) == -2147483648, "i32 le")
+  b.write_i32_be(1, -2147483647)
+  must(b.read_i32_be(1) == -2147483647, "i32 be")
+  b.write_u32_le(1, 0xffffffffU)
+  must(b.read_u32_le(1) == 0xffffffffU, "u32 le")
+  b.write_u32_be(1, 0x89abcdefU)
+  must(b.read_u32_be(1) == 0x89abcdefU && b.read_u32_le(1) == 0xefcdab89U, "u32 be")
+  b.write_i64_le(1, -9223372036854775808L)
+  must(b.read_i64_le(1) == -9223372036854775808L, "i64 le")
+  b.write_i64_be(1, -2L)
+  must(b.read_i64_be(1) == -2L, "i64 be")
+  b.write_u64_le(1, 0xffffffffffffffffUL)
+  must(b.read_u64_le(1) == 0xffffffffffffffffUL, "u64 le")
+  b.write_u64_be(1, 0x8123456789abcdefUL)
+  must(b.read_u64_be(1) == 0x8123456789abcdefUL, "u64 be")
+  let expected = [0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+  let mut i = 0
+  while i < expected.length() {
+    must(b.read_u8(i + 1) == expected[i], "u64 be byte order")
+    i += 1
+  }
+  for bits in [1, -2147483648, 0x7fc01234] {
+    let v = Float::from_bits(bits)
+    b.write_f32_le(1, v)
+    must(b.read_f32_le(1).to_bits() == bits, "f32 le bits")
+    b.write_f32_be(1, v)
+    must(b.read_f32_be(1).to_bits() == bits, "f32 be bits")
+  }
+  for bits in [1L, -9223372036854775808L, 0x7ff8000000000001L] {
+    let v = Double::from_bits(bits)
+    b.write_f64_le(1, v)
+    must(b.read_f64_le(1).to_bits() == bits, "f64 le bits")
+    b.write_f64_be(1, v)
+    must(b.read_f64_be(1).to_bits() == bits, "f64 be bits")
+  }
+  must(b.read_i8(0).to_int() == -128 && b.read_u8(9) == 255, "i8/u8 guards")
+  Bytes::new(8).write_f64_be(0, 1.25)
 }
 
 fn make_test_buf() -> Bytes {
@@ -288,6 +340,7 @@ extern "C" fn memmove(dst : Ptr, src : Ptr, n : Int64) -> Ptr
 
 pub fn main(w : World) -> Int {
   let b = make_test_buf()
+  check_writers()
   check_readers_bytes(b)
   check_readers_view(b)
   check_blit_and_copy()
@@ -403,8 +456,10 @@ if [ "$MMAP_RC" -eq 0 ] || ! printf '%s' "$MMAP_ERR" | grep -qi 'read-only mmap'
   echo "FAIL: expected mmap_ro blit_to to trap with read-only mmap (rc=$MMAP_RC, err=$MMAP_ERR)" >&2
   exit 1
 fi
-for kind in copy_fa fill_rgba8_simd fill_rgba8_scalar; do
-  if [ "$kind" = "copy_fa" ]; then
+for kind in write copy_fa fill_rgba8_simd fill_rgba8_scalar; do
+  if [ "$kind" = write ]; then
+    STMT='ro.write_u32_be(1, 1U)'
+  elif [ "$kind" = "copy_fa" ]; then
     STMT='let src = FixedArray::make(4, b'\''A'\''); ro.copy_from_fixed_array(0, src, 0, 4)'
   else
     STMT='simd_fill_rgba8_bytes(ro, 0, 0, 0U)'
@@ -429,6 +484,27 @@ EOF
   if [ "$MRC" -eq 0 ] || ! printf '%s' "$MERR" | grep -qi 'read-only mmap'; then
     echo "FAIL: expected mmap_ro $kind to trap with read-only mmap (rc=$MRC, err=$MERR)" >&2
     exit 1
+  fi
+  if [ "$kind" = write ]; then
+    printf '%s' "$MERR" | grep -qF 'cannot mutate read-only mmap Bytes'
+    if command -v node >/dev/null 2>&1; then
+      # The embedded setter traps with hlt. The allocation profiler uses
+      # the Node host setter, which also supplies the diagnostic.
+      for mode in inline host; do
+        FLAG=""
+        WANT="unreachable"
+        if [ "$mode" = host ]; then
+          FLAG="--profile=alloc"
+          WANT="cannot mutate read-only mmap Bytes"
+        fi
+        "$PIONC" build --target wasm32 $FLAG -o "$TMP_DIR/ro.wasm" "$TMP_DIR/mmap_write.pion"
+        if ERR="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ro.wasm" 2>&1)" ||
+           ! printf '%s' "$ERR" | grep -qF "$WANT"; then
+          echo "FAIL: wasm32 $mode mmap write expected '$WANT', got '$ERR'" >&2
+          exit 1
+        fi
+      done
+    fi
   fi
 done
 echo "3. Mutex[Bytes] lock-held mutation & fs_mmap_ro write traps -> OK (rc=$MMAP_RC)"
@@ -681,12 +757,17 @@ EOF
     fi
   fi
 }
+# The range error must win over the read-only mapping error.
+check_oob_at "write_ro_tail" 'match fs_mmap_ro("'"$TMP_DIR"'/ro.bin") { Ok(ro) => ro.write_u32_be(16, 1U); Err(e) => panic(e) }' 16 19
+check_oob_at "write_neg" 'Bytes::new(8).write_u8(-1, 0)' -1 8
+check_oob_at "write_tail" 'Bytes::new(8).write_u64_be(1, 0UL)' 1 8
+check_oob_at "write_imax" 'Bytes::new(8).write_i32_le(2147483647, 0)' 2147483647 8
 check_oob_at "u64_off1" 'let b = Bytes::new(20); let mut s = 0UL; let mut i = 0; while i + 8 <= b.length() { s = s ^ b.read_u64_le(i + 1); i = i + 4 }; let _ = s' 13 20
 check_oob_at "u32_scaled" 'let b = Bytes::new(10); let mut s = 0U; let mut i = 0; while i <= b.length() - 4 { s = s + b.read_u32_le(i * 2); i = i + 1 }; let _ = s' 8 10
 check_oob_at "u16_neg_start" 'let b = Bytes::new(12); let mut s = 0; let mut i = -3; while i + 2 <= b.length() { s = s + b.read_u16_be(i); i = i + 2 }; let _ = s' -3 12
 check_oob_at "u8_imax" 'let b = Bytes::new(16); let mut s = 0; let mut i = 2147483640; while i < 2147483647 { s = s + b.read_u8(i); i = i + 1 }; let _ = s' 2147483640 16
 check_oob_at "f64_short" 'let b = Bytes::new(7); let mut s = 0.0; let mut i = 0; while i + 7 <= b.length() { s = s + b.read_f64_be(i); i = i + 8 }; let _ = s' 0 7
 check_oob_at "imm_i32_limit" 'let b = Bytes::new(9).to_imm(); let mut s = 0; let lim = b.length() - 2; let mut i = 0; while i < lim { s = s + b.read_i32_le(i); i = i + 3 }; let _ = s' 6 9
-echo "5. Wide-read loop BCE: 7 loop forms (Native dev & release & Wasm32 = reference) + 6 exact loop OOB panics -> OK"
+echo "5. Wide-read loop BCE: 7 loop forms (Native dev & release & Wasm32 = reference) + 6 exact loop and 4 write OOB panics -> OK"
 
 echo "=== Wave 2 PR F E2E: ALL PASSED ==="

@@ -227,6 +227,9 @@ check("docs errors <heading>", rc == 0 and j["ok"] and j["count"] >= 7
 rc, j = docs_json("E_PROFILE_STRIPPED")
 check("docs E_PROFILE_STRIPPED", rc == 0 and j["ok"] and keys(j) == ["errors/E_PROFILE_STRIPPED"]
       and "strip" in j["entries"][0]["title"], j)
+rc, j = docs_json("Bytes::write_u32_be")
+check("docs Bytes::write_u32_be", rc == 0 and keys(j) == ["builtins/Bytes"]
+      and "write_u32_be" in j["entries"][0]["body"], j)
 rc, j = docs_json("Array::push")
 check("docs Array::push", rc == 0 and j["ok"] and keys(j) == ["builtins/Array"], j)
 rc, j = docs_json("Int64::to_double")
