@@ -488,7 +488,7 @@ static void fill_common(int64_t *out, DWORD attrs, DWORD tag, int64_t size, FILE
     out[3] = filetime_ms(mtime);
     out[4] = 0;
     out[5] = 0;
-    out[6] = 1;
+    out[6] = 0;
     out[7] = 0;
 }
 
@@ -513,11 +513,15 @@ static int fill_from_handle(HANDLE h, int64_t *out, DWORD *err) {
     }
     int64_t size = ((int64_t)bi.nFileSizeHigh << 32) | (int64_t)bi.nFileSizeLow;
     DWORD attrs = bi.dwFileAttributes;
-    if (GetFileType(h) != FILE_TYPE_DISK) attrs |= FILE_ATTRIBUTE_DEVICE;
+    int is_disk = GetFileType(h) == FILE_TYPE_DISK;
+    if (!is_disk) attrs |= FILE_ATTRIBUTE_DEVICE;
     fill_common(out, attrs, tag, size, bi.ftLastWriteTime);
-    out[4] = (int64_t)bi.dwVolumeSerialNumber;
-    out[5] = ((int64_t)bi.nFileIndexHigh << 32) | (int64_t)bi.nFileIndexLow;
-    out[6] = (int64_t)bi.nNumberOfLinks;
+    /* Character devices and pipes keep fill_common's 0 for dev / ino / nlink. */
+    if (is_disk) {
+        out[4] = (int64_t)bi.dwVolumeSerialNumber;
+        out[5] = ((int64_t)bi.nFileIndexHigh << 32) | (int64_t)bi.nFileIndexLow;
+        out[6] = (int64_t)bi.nNumberOfLinks;
+    }
     return 1;
 }
 

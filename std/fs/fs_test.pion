@@ -454,6 +454,48 @@ test "stat and lstat return structured metadata" {
   check(!exists(root), "gone")
 }
 
+test "nlink counts hard links through stat, lstat and file_metadata" {
+  let root = tmp_root("nlink")
+  let f = join(root, "f")
+  put_file(f, "abc")
+  check(must(stat_raw(f, true).1, "stat f").nlink == 1L, "a new file has one link")
+  let h = join(root, "h")
+  if c_test_hard_link(f.as_cstr(), h.as_cstr()) == 0 {
+    check(must(stat_raw(f, true).1, "stat f").nlink == 2L, "source: two links")
+    check(must(stat_raw(h, false).1, "lstat h").nlink == 2L, "target: two links")
+    let o = must(open_impl(f, ro_opts()), "open f")
+    check(must(file_metadata_impl(o), "fstat f").nlink == 2L, "file_metadata: two links")
+    must(close_impl(o), "close f")
+    let link = join(root, "ln")
+    if mklink(f, link) {
+      check(must(stat_raw(link, false).1, "lstat ln").nlink == 1L, "lstat: the link itself has one link")
+      check(must(stat_raw(link, true).1, "stat ln").nlink == 2L, "stat: the target's two links")
+    }
+    must(remove_file_impl(h), "remove h")
+    check(must(stat_raw(f, true).1, "stat f").nlink == 1L, "back to one link")
+  } else {
+    check(is_windows(), "link(2) must work on POSIX")
+    note("std/fs test: nlink hard link counts SKIPPED (no hard links on this volume)")
+  }
+  let d = join(root, "d")
+  check(must(create_dir_impl(d, MODE_DIR), "mkdir d"), "created d")
+  // Btrfs gives a new directory one link, so only `>= 1` holds everywhere.
+  check(must(stat_raw(d, true).1, "stat d").nlink >= 1L, "directory nlink >= 1")
+  if is_windows() {
+    // A character device has no file index: dev, ino and nlink stay 0.
+    let n = must(open_impl("\\\\.\\NUL", ro_opts()), "open NUL")
+    let nm = must(file_metadata_impl(n), "fstat NUL")
+    check(kind_name(nm.kind) == "other" && nm.nlink == 0L && nm.ino == 0L && nm.dev == 0L,
+      "NUL: other, 0 links: " + nm.nlink.to_string())
+    must(close_impl(n), "close NUL")
+  } else {
+    let fifo = join(root, "fifo")
+    check(c_test_mkfifo(fifo.as_cstr()) == 0, "mkfifo")
+    check(must(stat_raw(fifo, false).1, "lstat fifo").nlink == 1L, "FIFO: one link")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
 test "create_dir tells existing apart; remove_dir and remove_file" {
   let root = tmp_root("dirs")
   let d = join(root, "目录")
