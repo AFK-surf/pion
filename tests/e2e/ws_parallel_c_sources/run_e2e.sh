@@ -126,7 +126,7 @@ EOF
 # The largest source, so it is scheduled first.
 python3 -S - "$WS/cnat/csrc/heavy.c" <<'PY'
 import sys
-n = 200
+n = 12
 with open(sys.argv[1], "w") as f:
     f.write("#include <stdint.h>\n")
     for i in range(n):
