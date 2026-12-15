@@ -694,6 +694,13 @@ static struct {
 #endif
 };
 
+#ifdef PION_SLAB_VM
+/* Live slots per class (issued minus every free slot staged or hidden) of the
+ * surviving pages, counted by the last pion_rt_trim() (under the lock). Apart
+ * from g_slab_vm so programs that never trim or read stats do not carry it. */
+static size_t g_slab_trim_live[PION_SLAB_CLASSES];
+#endif
+
 /* Strict-aliasing-safe intrusive freelist links in free slots (>= 32 B):
  * offset 0 chains slots inside a list; offset sizeof(void*) chains list heads
  * in g_slab_vm.remote so handoff is O(1) without finding tails. */
@@ -1400,6 +1407,7 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
 #ifdef PION_SLAB_VM
     for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
         g_slab_vm.advised[cls] = NULL; /* rebuilt from the surviving pages below */
+        g_slab_trim_live[cls] = 0;
         pion_slab_stage(atomic_load_explicit(&g_slab_vm.remote[cls], memory_order_relaxed), 1);
         atomic_store_explicit(&g_slab_vm.remote[cls], NULL, memory_order_relaxed);
         if (s) {
@@ -1481,7 +1489,9 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim(void) {
                 continue;
             }
         }
-        if (page->head && atomic_load_explicit(&page->issued, memory_order_relaxed) == page->capacity) {
+        uint32_t issued = atomic_load_explicit(&page->issued, memory_order_relaxed);
+        if (issued > nfree) g_slab_trim_live[page->cls] += issued - nfree;
+        if (page->head && issued == page->capacity) {
             pion_slab_advise_page(page);
         }
         void *head = page->head;
@@ -1570,6 +1580,50 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_trim_thread(void) {
 #endif
 }
 
+#if PION_USE_SLAB && defined(PION_SLAB_VM)
+/* Under slab_pages_lock(): per size class, 5 slots (the
+ * pion_rt_allocator_slab_classes layout) of class bytes, mapped pages, bytes
+ * of granules handed back to the kernel, live objects and live bytes, then a
+ * 17th row of their totals. Live: as counted by the last pion_rt_trim(), or
+ * issued minus hidden slots before the first one. */
+static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_class_scan(int64_t *acc) {
+    int trimmed = atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed) != 0;
+    memset(acc, 0, (PION_SLAB_CLASSES + 1u) * 5u * sizeof(int64_t));
+    for (PionSlabPage *p = g_slab_vm.pages; p; p = p->next) {
+        int64_t *a = acc + p->cls * 5u;
+        uint32_t issued = atomic_load_explicit(&p->issued, memory_order_relaxed);
+        a[1]++;
+        a[2] += (int64_t)__builtin_popcount(p->advised_mask) << g_slab_vm.gran_shift;
+        if (!trimmed && issued > p->free_seen) a[3] += issued - p->free_seen;
+    }
+    for (uint32_t cls = 0; cls < PION_SLAB_CLASSES; ++cls) {
+        int64_t *a = acc + cls * 5u;
+        if (trimmed) a[3] = (int64_t)g_slab_trim_live[cls];
+        a[0] = pion_slab_sizes[cls];
+        a[4] = a[3] * a[0];
+        for (uint32_t k = 1; k < 5u; ++k) acc[PION_SLAB_CLASSES * 5u + k] += a[k];
+    }
+}
+#endif
+
+PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes) {
+#if PION_USE_SLAB && defined(PION_SLAB_VM)
+    if (max_classes == 0) return PION_SLAB_CLASSES;
+    if (!out || max_classes < 0) return 0;
+    int64_t acc[(PION_SLAB_CLASSES + 1u) * 5u];
+    uint32_t n = (uint32_t)max_classes < PION_SLAB_CLASSES ? (uint32_t)max_classes : PION_SLAB_CLASSES;
+    slab_pages_lock();
+    pion_slab_class_scan(acc);
+    slab_pages_unlock();
+    memcpy(out, acc, n * 5u * sizeof(int64_t));
+    return (int32_t)n;
+#else
+    (void)out;
+    (void)max_classes;
+    return 0;
+#endif
+}
+
 PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, int32_t count) {
     if (!out || count <= 0) return;
     memset(out, 0, (size_t)count * sizeof(int64_t));
@@ -1624,6 +1678,15 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     if (main_active || main_med > 0 || (tls_threads == 0 && mapped_pages > 0)) {
         tls_threads++;
     }
+    /* Totals row: [2] advised bytes, [3] live objects, [4] live bytes. */
+    int64_t acc[(PION_SLAB_CLASSES + 1u) * 5u];
+    int64_t *sum = acc + PION_SLAB_CLASSES * 5u;
+    sum[2] = sum[3] = sum[4] = 0;
+#ifdef PION_SLAB_VM
+    if (count > 7) pion_slab_class_scan(acc);
+#endif
+    /* Same critical section as the live counts: trim advances it under the lock. */
+    int64_t epoch = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
     slab_pages_unlock();
     if (count > 0) out[0] = mapped_pages;
 #ifdef PION_SLAB_VM
@@ -1633,7 +1696,10 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     if (count > 3) out[3] = remote_lists;
     if (count > 4) out[4] = med_bytes;
     if (count > 5) out[5] = tls_threads;
-    if (count > 6) out[6] = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    if (count > 6) out[6] = epoch;
+    if (count > 7) out[7] = sum[2];
+    if (count > 8) out[8] = sum[4];
+    if (count > 9) out[9] = sum[3];
 #endif
 }
 
