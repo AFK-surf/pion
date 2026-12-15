@@ -2213,6 +2213,185 @@ fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> B
 }
 
 ///|
+/// Whether a pool worker skips running test units: the chunked QBE failed
+/// (`abort_chunk`), or a build failed under `--json` (`abort_json`).
+fn drv_test_pool_skip(abort_json : AtomicInt, abort_chunk : AtomicInt, as_json : Bool) -> Bool {
+  abort_chunk.load() != 0 || (as_json && abort_json.load() != 0)
+}
+
+///|
+/// `--timings` bookkeeping of the build/run pool: slot 0 keeps the earliest
+/// unit start, slot 1 the latest build end (`-1L` until set).
+fn drv_test_pool_mark(marks : Mutex[Array[Int64]], slot : Int, t : Int64) -> Unit {
+  marks.with_lock(fn(a : Array[Int64]) -> Unit {
+    if slot == 0 {
+      if a[0] < 0L || t < a[0] {
+        a[0] = t
+      }
+    } else if t > a[1] {
+      a[1] = t
+    }
+  })
+}
+
+///|
+/// Runs one queued test unit (`bin \t args \t job \t unit \t is_batch`) in a
+/// pool worker and reports its result on `res_ch`.
+fn drv_test_pool_run_unit(
+  world : World,
+  uitem : String,
+  as_json : Bool,
+  abort_json : AtomicInt,
+  abort_chunk : AtomicInt,
+  job_env : ImmArray[String],
+  timings : Bool,
+  res_ch : Channel[String],
+  marks : Mutex[Array[Int64]],
+) -> Unit {
+  if drv_test_pool_skip(abort_json, abort_chunk, as_json) {
+    return
+  }
+  let uf = drv_split_char(uitem, 9)
+  if uf.length() >= 5 {
+    if timings {
+      drv_test_pool_mark(marks, 0, clock_now_ms(world))
+    }
+    let (rc, out, dcsv) = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]), timings=timings)
+    let _ = res_ch.send(uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
+  }
+}
+
+///|
+/// After the chunk objects of `pending` test jobs are compiled (`shared_priv_objs`
+/// maps a shared chunk's CAS object to the private copy it fell back to;
+/// `priv_compiled_objs` holds the objects of private chunk sets), fills in each
+/// job's link line at `build_lines[build_idx]`, writes its `objs-v2` manifest
+/// and records the shared chunk objects. Single-threaded: it touches the pin
+/// session and the memo maps the pool workers never see.
+fn drv_test_finish_chunk_builds(
+  world : World,
+  cache_dir : String,
+  jobs_list : Array[DrvTestJob],
+  pending_chunk_builds : Array[DrvTestPendingChunkBuild],
+  priv_compiled_objs : Array[String],
+  shared_priv_objs : Map[String, String],
+  use_priv_tb : Bool,
+  pin : DrvCasPinSession,
+  file_hash_memo : Map[String, String],
+  tb_osha_keys : Array[String],
+  job_meta_skip : Array[Bool],
+  build_lines : Array[String],
+  trace_cas : Bool,
+  usep : String,
+) -> Unit {
+  let cas_obj_keys : Array[String] = []
+  let cas_obj_sizes : Array[Int64] = []
+  let seen_cas_ck : Map[String, Bool] = Map::new()
+  let mut pci = 0
+  while pci < pending_chunk_builds.length() {
+    let pcb = pending_chunk_builds[pci]
+    let cjob = jobs_list[pcb.job_idx]
+    let link_deps : Array[String] = []
+    let mut di3 = 0
+    while di3 < cjob.dep_objs.length() {
+      link_deps.push(cjob.dep_objs[di3])
+      di3 = di3 + 1
+    }
+    let mut manifest_ok = false
+    if pcb.is_private {
+      let mut pk = 0
+      while pk < pcb.priv_count {
+        link_deps.push(priv_compiled_objs[pcb.priv_start + pk])
+        pk = pk + 1
+      }
+    } else {
+      let mut has_priv = false
+      let mut ck_i = 0
+      while ck_i < pcb.chunk_keys.length() {
+        let ck = pcb.chunk_keys[ck_i]
+        let co = cache_dir + "/obj/" + ck + ".o"
+        match shared_priv_objs.get(co) {
+          Some(priv_p) => {
+            link_deps.push(priv_p)
+            has_priv = true
+          }
+          None => {
+            link_deps.push(co)
+            if !seen_cas_ck.contains(ck) {
+              seen_cas_ck.set(ck, true)
+              let sz_c = drv_cas_key_disk_bytes(world, cache_dir, ck)
+              cas_obj_keys.push(ck)
+              cas_obj_sizes.push(if sz_c > 0L { sz_c } else { 0L })
+            }
+          }
+        }
+        ck_i = ck_i + 1
+      }
+      if !has_priv && !use_priv_tb && pin.lock_handle >= 0L && drv_cas_pin_flush(world, pin) {
+        match drv_write_unit_manifest(
+          world,
+          cache_dir,
+          pin,
+          pcb.okey,
+          pcb.chunk_keys,
+          file_hash_memo,
+          tb_osha_keys,
+        ) {
+          // A manifest that cannot be written only costs the next run its
+          // warm hit: link from the compiled chunks as the private path
+          // does and publish no `testmeta` naming a missing manifest.
+          Err(e) =>
+            if trace_cas {
+              io_eprintln(world, "[cas] test=" + cjob.label + " objs-v2 NOCACHE " + e)
+            }
+          Ok(man_p) =>
+            if man_p != "" {
+              manifest_ok = true
+              let sz_m = fs_size(world, man_p)
+              cas_obj_keys.push(pcb.okey)
+              cas_obj_sizes.push(if sz_m > 0L { sz_m } else { 0L })
+            }
+        }
+      }
+    }
+    if !manifest_ok {
+      job_meta_skip[pcb.job_idx] = true
+    }
+    build_lines[pcb.build_idx] = drv_make_test_build_line(
+      "-",
+      "-",
+      pcb.bin_path,
+      false,
+      cjob.link_opts,
+      link_deps,
+      pcb.u0_args,
+      pcb.u0_ji,
+      pcb.u0_ui,
+      pcb.u0_batch,
+      pcb.build_idx,
+      pcb.extra_packed,
+      pcb.fast_ld_flag,
+      if manifest_ok { pcb.meta_stage } else { "-" },
+      if manifest_ok { pcb.meta_final } else { "-" },
+      usep,
+    )
+    pci = pci + 1
+  }
+  if !use_priv_tb && pin.lock_handle >= 0L && (cas_obj_keys.length() > 0 || tb_osha_keys.length() > 0) {
+    let valid_osha : Array[String] = []
+    for pend in tb_osha_keys {
+      let tab = drv_find_substr(pend, "\t", 0)
+      let ck = if tab > 0 { slice_str(pend, 0, tab) } else { "" }
+      if ck.length() > 0 && !shared_priv_objs.contains(cache_dir + "/obj/" + ck + ".o") {
+        valid_osha.push(pend)
+      }
+    }
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, cas_obj_keys, cas_obj_sizes, pin, osha=valid_osha)
+    tb_osha_keys.clear()
+  }
+}
+
+///|
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -2374,7 +2553,7 @@ fn drv_exec_test_jobs(
   let job_meta_skip : Array[Bool] = []
   // run_start must precede every child and follow the last link. Keep the
   // existing build/run overlap (including inline u0) for the default path.
-  let overlap = nw_max > 1 && !no_run && !streaming && !timings
+  let overlap = nw_max > 1 && !no_run && !streaming
 
   let usep = drv_unit_sep()
   let rs_sb = StringBuilder()
@@ -3085,13 +3264,75 @@ fn drv_exec_test_jobs(
   let mut had_build_err = false
   let mut pooled_run_units = 0
   let mut pool_ms : Int64 = 0L
+  let mut pool_first_run_ms : Int64 = -1L
+  let mut pool_last_build_ms : Int64 = -1L
   if nb > 0 {
     let t_pool0 = clock_now_ms(world)
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
     }
-    if pending_chunk_builds.length() > 0 {
-      let shared_priv_objs : Map[String, String] = Map::new()
+    let cached_run_items : Array[String] = []
+    let mut total_extra_runs = 0
+    if overlap {
+      let cached_jobs : Array[Int] = []
+      let cached_weights : Array[Int64] = []
+      let mut cj_i = 0
+      while cj_i < jobs_list.length() {
+        if !job_is_building[cj_i] {
+          if all_units[cj_i].length() > 0 {
+            cached_jobs.push(cj_i)
+            let bsz = if fs_exists(world, bins[cj_i]) {
+              fs_size(world, bins[cj_i])
+            } else {
+              0L
+            }
+            cached_weights.push(bsz + all_units[cj_i].length().to_int64() * 16384L)
+          }
+        } else if all_units[cj_i].length() > 1 {
+          total_extra_runs = total_extra_runs + (all_units[cj_i].length() - 1)
+        }
+        cj_i = cj_i + 1
+      }
+      let c_ord = drv_sort_idx_desc_i64(cached_weights)
+      let mut coi = 0
+      while coi < c_ord.length() {
+        let cj2 = cached_jobs[c_ord[coi]]
+        let cunits = all_units[cj2]
+        let mut cui = 0
+        while cui < cunits.length() {
+          let cu = cunits[cui]
+          cached_run_items.push(
+            bins[cj2] +
+            "\t" +
+            cu.args_usep +
+            "\t" +
+            cj2.to_string() +
+            "\t" +
+            cui.to_string() +
+            "\t" +
+            (if cu.is_batch { "1" } else { "0" }),
+          )
+          cui = cui + 1
+        }
+        coi = coi + 1
+      }
+      total_extra_runs = total_extra_runs + cached_run_items.length()
+    }
+    // `pipe`: the chunked QBE of dirty test packages runs inside the pool rather
+    // than before it. Its `qbe --obj-batch` groups are the workers' first
+    // (highest-priority) items; a worker left without a group links the
+    // packages that are ready and runs the units of cached test binaries while
+    // the parent thread, which alone touches the pin session and memo maps,
+    // waits for the last group, publishes the chunk objects and queues the
+    // chunked packages' link lines. At most `nw` workers run at any time.
+    let n_chunk_ssas = shared_chunk_ssas.length() + priv_chunk_ssas.length()
+    let pipe = overlap &&
+      direct_obj &&
+      pending_chunk_builds.length() > 0 &&
+      n_chunk_ssas > 0 &&
+      (nb > pending_chunk_builds.length() || cached_run_items.length() > 0)
+    let shared_priv_objs : Map[String, String] = Map::new()
+    if pending_chunk_builds.length() > 0 && !pipe {
       if shared_chunk_ssas.length() > 0 {
         let qbe_err = if direct_obj {
           drv_run_chunk_jobs(
@@ -3204,185 +3445,108 @@ fn drv_exec_test_jobs(
           Ok(po) => priv_compiled_objs = po
         }
       }
-      let cas_obj_keys : Array[String] = []
-      let cas_obj_sizes : Array[Int64] = []
-      let seen_cas_ck : Map[String, Bool] = Map::new()
-      let mut pci = 0
-      while pci < pending_chunk_builds.length() {
-        let pcb = pending_chunk_builds[pci]
-        let cjob = jobs_list[pcb.job_idx]
-        let link_deps : Array[String] = []
-        let mut di3 = 0
-        while di3 < cjob.dep_objs.length() {
-          link_deps.push(cjob.dep_objs[di3])
-          di3 = di3 + 1
-        }
-        let mut manifest_ok = false
-        if pcb.is_private {
-          let mut pk = 0
-          while pk < pcb.priv_count {
-            link_deps.push(priv_compiled_objs[pcb.priv_start + pk])
-            pk = pk + 1
-          }
-        } else {
-          let mut has_priv = false
-          let mut ck_i = 0
-          while ck_i < pcb.chunk_keys.length() {
-            let ck = pcb.chunk_keys[ck_i]
-            let co = cache_dir + "/obj/" + ck + ".o"
-            match shared_priv_objs.get(co) {
-              Some(priv_p) => {
-                link_deps.push(priv_p)
-                has_priv = true
-              }
-              None => {
-                link_deps.push(co)
-                if !seen_cas_ck.contains(ck) {
-                  seen_cas_ck.set(ck, true)
-                  let sz_c = drv_cas_key_disk_bytes(world, cache_dir, ck)
-                  cas_obj_keys.push(ck)
-                  cas_obj_sizes.push(if sz_c > 0L { sz_c } else { 0L })
-                }
-              }
-            }
-            ck_i = ck_i + 1
-          }
-          if !has_priv && !use_priv_tb && pin.lock_handle >= 0L && drv_cas_pin_flush(world, pin) {
-            match drv_write_unit_manifest(
-              world,
-              cache_dir,
-              pin,
-              pcb.okey,
-              pcb.chunk_keys,
-              file_hash_memo,
-              tb_osha_keys,
-            ) {
-              // A manifest that cannot be written only costs the next run its
-              // warm hit: link from the compiled chunks as the private path
-              // does and publish no `testmeta` naming a missing manifest.
-              Err(e) =>
-                if trace_cas {
-                  io_eprintln(world, "[cas] test=" + cjob.label + " objs-v2 NOCACHE " + e)
-                }
-              Ok(man_p) =>
-                if man_p != "" {
-                  manifest_ok = true
-                  let sz_m = fs_size(world, man_p)
-                  cas_obj_keys.push(pcb.okey)
-                  cas_obj_sizes.push(if sz_m > 0L { sz_m } else { 0L })
-                }
-            }
-          }
-        }
-        if !manifest_ok {
-          job_meta_skip[pcb.job_idx] = true
-        }
-        build_lines[pcb.build_idx] = drv_make_test_build_line(
-          "-",
-          "-",
-          pcb.bin_path,
-          false,
-          cjob.link_opts,
-          link_deps,
-          pcb.u0_args,
-          pcb.u0_ji,
-          pcb.u0_ui,
-          pcb.u0_batch,
-          pcb.build_idx,
-          pcb.extra_packed,
-          pcb.fast_ld_flag,
-          if manifest_ok { pcb.meta_stage } else { "-" },
-          if manifest_ok { pcb.meta_final } else { "-" },
-          usep,
-        )
-        pci = pci + 1
-      }
-      if !use_priv_tb && pin.lock_handle >= 0L && (cas_obj_keys.length() > 0 || tb_osha_keys.length() > 0) {
-        let valid_osha : Array[String] = []
-        for pend in tb_osha_keys {
-          let tab = drv_find_substr(pend, "\t", 0)
-          let ck = if tab > 0 { slice_str(pend, 0, tab) } else { "" }
-          if ck.length() > 0 && !shared_priv_objs.contains(cache_dir + "/obj/" + ck + ".o") {
-            valid_osha.push(pend)
-          }
-        }
-        drv_cas_record_batch_and_evict_pinned(world, cache_dir, cas_obj_keys, cas_obj_sizes, pin, osha=valid_osha)
-        tb_osha_keys.clear()
-      }
+      drv_test_finish_chunk_builds(
+        world,
+        cache_dir,
+        jobs_list,
+        pending_chunk_builds,
+        priv_compiled_objs,
+        shared_priv_objs,
+        use_priv_tb,
+        pin,
+        file_hash_memo,
+        tb_osha_keys,
+        job_meta_skip,
+        build_lines,
+        trace_cas,
+        usep,
+      )
     }
-    let ordered_build_lines : Array[String] = if nw_max > 1 && nb > 1 {
-      let b_ord = drv_sort_idx_desc_i64(build_weights)
-      let out_bl : Array[String] = []
+    let b_ord : Array[Int] = if nw_max > 1 && nb > 1 {
+      drv_sort_idx_desc_i64(build_weights)
+    } else {
+      let id_ord : Array[Int] = []
       let mut boi = 0
       while boi < nb {
-        out_bl.push(build_lines[b_ord[boi]])
+        id_ord.push(boi)
         boi = boi + 1
       }
-      out_bl
+      id_ord
+    }
+    // Link lines ready now (under `pipe`, a chunked package's line is still
+    // empty: the parent queues it once its chunks are compiled).
+    let ordered_build_lines : Array[String] = []
+    for bo in b_ord {
+      if build_lines[bo].length() > 0 {
+        ordered_build_lines.push(build_lines[bo])
+      }
+    }
+    let n_shared_chunks = shared_chunk_ssas.length()
+    let chunk_ssa_all : Array[String] = []
+    let chunk_size_all : Array[Int] = []
+    if pipe {
+      let mut csi = 0
+      while csi < n_shared_chunks {
+        chunk_ssa_all.push(shared_chunk_ssas[csi])
+        chunk_size_all.push(shared_chunk_sizes[csi])
+        csi = csi + 1
+      }
+      csi = 0
+      while csi < priv_chunk_ssas.length() {
+        chunk_ssa_all.push(priv_chunk_ssas[csi])
+        chunk_size_all.push(priv_chunk_sizes[csi])
+        csi = csi + 1
+      }
+    }
+    let chunk_groups : Array[Array[Int]] = if pipe {
+      drv_chunk_lpt_groups(chunk_size_all, nw_max)
     } else {
-      build_lines
+      []
     }
-    let cached_run_items : Array[String] = []
-    let mut total_extra_runs = 0
-    if overlap {
-      let cached_jobs : Array[Int] = []
-      let cached_weights : Array[Int64] = []
-      let mut cj_i = 0
-      while cj_i < jobs_list.length() {
-        if !job_is_building[cj_i] {
-          if all_units[cj_i].length() > 0 {
-            cached_jobs.push(cj_i)
-            let bsz = if fs_exists(world, bins[cj_i]) {
-              fs_size(world, bins[cj_i])
-            } else {
-              0L
-            }
-            cached_weights.push(bsz + all_units[cj_i].length().to_int64() * 16384L)
-          }
-        } else if all_units[cj_i].length() > 1 {
-          total_extra_runs = total_extra_runs + (all_units[cj_i].length() - 1)
-        }
-        cj_i = cj_i + 1
-      }
-      let c_ord = drv_sort_idx_desc_i64(cached_weights)
-      let mut coi = 0
-      while coi < c_ord.length() {
-        let cj2 = cached_jobs[c_ord[coi]]
-        let cunits = all_units[cj2]
-        let mut cui = 0
-        while cui < cunits.length() {
-          let cu = cunits[cui]
-          cached_run_items.push(
-            bins[cj2] +
-            "\t" +
-            cu.args_usep +
-            "\t" +
-            cj2.to_string() +
-            "\t" +
-            cui.to_string() +
-            "\t" +
-            (if cu.is_batch { "1" } else { "0" }),
-          )
-          cui = cui + 1
-        }
-        coi = coi + 1
-      }
-      total_extra_runs = total_extra_runs + cached_run_items.length()
-    }
-    let spec = drv_join_char(ordered_build_lines, "\n")
-    let nw_need = if overlap { nb + total_extra_runs } else { nb }
+    let n_groups = chunk_groups.length()
+    let nw_base = if overlap { nb + total_extra_runs } else { nb }
+    let nw_need = if n_groups > nw_base { n_groups } else { nw_base }
     let nw = if nw_need < nw_max {
       if nw_need > 0 { nw_need } else { 1 }
     } else {
       nw_max
     }
-    let cursor = AtomicInt::new(0)
     let builds_remaining = AtomicInt::new(nb)
-    let abort_runs = AtomicInt::new(0)
+    // A build failed under `--json` (stop running units), and the chunked QBE
+    // failed (stop linking and running in every mode: the run returns an
+    // error). Two flags, so neither store can hide the other.
+    let abort_json = AtomicInt::new(0)
+    let abort_chunk = AtomicInt::new(0)
     let err_ch : Channel[String] = Channel::new(nb + 1)
     let first_ch : Channel[String] = Channel::new(nb + 1)
     let run_ch : Channel[String] = Channel::new(total_extra_runs + 1)
     let run_res_ch : Channel[String] = Channel::new(total_extra_runs + 1)
+    // Link lines, then (under `pipe`) empty wake-ups for a worker blocked in
+    // `link_ch.recv()`: at most one per extra unit queued, so sends never block.
+    let link_ch : Channel[String] = Channel::new(nb + total_extra_runs + 1)
+    for obl in ordered_build_lines {
+      let _ = link_ch.send(obl)
+    }
+    if !pipe {
+      link_ch.close()
+    }
+    let chunk_ch : Channel[String] = Channel::new(n_groups + 1)
+    for cgx in chunk_groups {
+      let cg_parts : Array[String] = []
+      for cgi in cgx {
+        cg_parts.push(cgi.to_string())
+      }
+      let _ = chunk_ch.send(drv_join_char(cg_parts, ","))
+    }
+    chunk_ch.close()
+    let chunk_left = AtomicInt::new(n_groups)
+    let chunk_done_ch : Channel[Bool] = Channel::new(1)
+    let chunk_err_ch : Channel[String] = Channel::new(n_groups + 1)
+    let chunk_dig_ch : Channel[(Int, Int64, String)] = Channel::new(n_shared_chunks + 1)
+    let chunk_ssa_imm = chunk_ssa_all.to_imm()
+    // `--timings` under overlap: [first unit start, last build done] (ms).
+    let tmarks : Mutex[Array[Int64]] = Mutex::new([-1L, -1L])
+    let mut chunk_err = ""
     if overlap {
       let mut cri = 0
       while cri < cached_run_items.length() {
@@ -3397,6 +3561,7 @@ fn drv_exec_test_jobs(
     let qb = qbe_bin
     let qt = qbe_target
     let qmv = qbe_macos_ver
+    let qseh = qbe_seh
     let tr = cc1as_triple
     let rt = rt_lib
     let dobj = direct_obj
@@ -3404,18 +3569,88 @@ fn drv_exec_test_jobs(
       let mut wi = 0
       while wi < nw {
         spawn(s, fn() -> Unit {
-          let items = drv_split_char(spec, 10)
+          // A worker that compiled a chunk group stays free for the chunked
+          // packages' links (the critical path): it waits for link lines
+          // rather than taking a test unit until the parent closes `link_ch`.
+          let mut did_chunk = false
           while true {
-            let bi = cursor.fetch_add(1)
-            if bi >= items.length() {
-              break
+            match chunk_ch.try_recv() {
+              Ok(Some(citem)) => {
+                did_chunk = true
+                let ls : Array[String] = []
+                let lt : Array[String] = []
+                let lx : Array[Int] = []
+                for cs in drv_split_char(citem, 44) {
+                  let cix = drv_msg_idx(cs + "\t")
+                  if cix >= 0 && cix < chunk_ssa_imm.length() {
+                    ls.push(chunk_ssa_imm[cix])
+                    lt.push(chunk_ssa_imm[cix] + ".o")
+                    lx.push(cix)
+                  }
+                }
+                let (crc, cdetail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, as_json, ls, lt)
+                if crc != 0 {
+                  let _ = chunk_err_ch.send(
+                    drv_tool_err("qbe --obj-batch failed with exit code " + crc.to_string(), cdetail),
+                  )
+                } else {
+                  let mut ck = 0
+                  while ck < lx.length() {
+                    if lx[ck] < n_shared_chunks {
+                      let (dsz, dsha) = drv_obj_tmp_digest(world, lt[ck])
+                      let _ = chunk_dig_ch.send((lx[ck], dsz, dsha))
+                    }
+                    ck = ck + 1
+                  }
+                }
+                if chunk_left.fetch_add(-1) == 1 {
+                  chunk_done_ch.close()
+                }
+              }
+              _ => break
             }
-            let f = drv_split_char(items[bi], 9)
+          }
+          while true {
+            let mut line = ""
+            match link_ch.try_recv() {
+              Ok(Some(l)) => line = l
+              Ok(None) => break
+              Err(_) if did_chunk =>
+                match link_ch.recv() {
+                  Some(l) => line = l
+                  None => break
+                }
+              Err(_) => {
+                // Nothing to link yet: run a ready unit, else sleep until the
+                // parent queues a link line, a worker queues units, or the
+                // channel closes.
+                match run_ch.try_recv() {
+                  Ok(Some(uitem)) => {
+                    drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, run_res_ch, tmarks)
+                    continue
+                  }
+                  _ => ()
+                }
+                match link_ch.recv() {
+                  Some(l) => line = l
+                  None => break
+                }
+              }
+            }
+            // An empty line is a wake-up; after a chunked QBE failure the run
+            // returns that error, so the lines still queued are not linked.
+            if line.length() == 0 || abort_chunk.load() != 0 {
+              continue
+            }
+            let f = drv_split_char(line, 9)
             if f.length() < 19 {
-              let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { bi.to_string() }
+              let err_idx = if f.length() > 16 && f[16].length() > 0 { f[16] } else { "0" }
               let _ = err_ch.send(err_idx + "\tmalformed test build spec")
               if as_json {
-                abort_runs.store(1)
+                abort_json.store(1)
+              }
+              if timings {
+                drv_test_pool_mark(tmarks, 1, clock_now_ms(world))
               }
               if overlap && builds_remaining.fetch_add(-1) == 1 {
                 run_ch.close()
@@ -3456,20 +3691,26 @@ fn drv_exec_test_jobs(
               Err(e) => {
                 let _ = err_ch.send(orig_bi + "\t" + e)
                 if as_json {
-                  abort_runs.store(1)
+                  abort_json.store(1)
+                }
+                if timings {
+                  drv_test_pool_mark(tmarks, 1, clock_now_ms(world))
                 }
                 if overlap && builds_remaining.fetch_add(-1) == 1 {
                   run_ch.close()
                 }
               }
               Ok(_) => {
+                if timings {
+                  drv_test_pool_mark(tmarks, 1, clock_now_ms(world))
+                }
                 // Publish this job's `testmeta` now that its binary is in the CAS:
                 // a run killed later keeps it (adopted into `index.tsv` later).
                 if f.length() > 20 && f[19] != "-" {
                   let _ = fs_rename(world, f[19], f[20])
                 }
                 if overlap {
-                  if (!as_json || abort_runs.load() == 0) && f[17] != "-" && f[17].length() > 0 {
+                  if !drv_test_pool_skip(abort_json, abort_chunk, as_json) && f[17] != "-" && f[17].length() > 0 {
                     let extras = drv_split_char(f[17], 30)
                     let mut exi = 0
                     while exi < extras.length() {
@@ -3478,6 +3719,9 @@ fn drv_exec_test_jobs(
                         let _ = run_ch.send(
                           f[2] + "\t" + ef[0] + "\t" + f[7] + "\t" + ef[1] + "\t" + ef[2],
                         )
+                        if pipe && exi < nw {
+                          let _ = link_ch.send("")
+                        }
                       }
                       exi = exi + 1
                     }
@@ -3486,7 +3730,10 @@ fn drv_exec_test_jobs(
                     run_ch.close()
                   }
                 }
-                if f[6] != "-" && (!as_json || abort_runs.load() == 0) {
+                if f[6] != "-" && !drv_test_pool_skip(abort_json, abort_chunk, as_json) {
+                  if timings {
+                    drv_test_pool_mark(tmarks, 0, clock_now_ms(world))
+                  }
                   let (rc, out, dcsv) = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]), timings=timings)
                   let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out)
                 }
@@ -3496,18 +3743,7 @@ fn drv_exec_test_jobs(
           if overlap {
             while true {
               match run_ch.recv() {
-                Some(uitem) => {
-                  if as_json && abort_runs.load() != 0 {
-                    continue
-                  }
-                  let uf = drv_split_char(uitem, 9)
-                  if uf.length() >= 5 {
-                    let (rc, out, dcsv) = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]), timings=timings)
-                    let _ = run_res_ch.send(
-                      uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string() + "\t" + dcsv + "\t" + out,
-                    )
-                  }
-                }
+                Some(uitem) => drv_test_pool_run_unit(world, uitem, as_json, abort_json, abort_chunk, job_env, timings, run_res_ch, tmarks)
                 None => break
               }
             }
@@ -3515,10 +3751,128 @@ fn drv_exec_test_jobs(
         })
         wi = wi + 1
       }
+      if pipe {
+        if n_groups > 0 {
+          let _ = chunk_done_ch.recv()
+        }
+        chunk_dig_ch.close()
+        chunk_err_ch.close()
+        let dig_sizes : Array[Int64] = []
+        let dig_shas : Array[String] = []
+        let shared_tmps : Array[String] = []
+        let priv_tmps : Array[String] = []
+        let all_tmps : Array[String] = []
+        let mut cti = 0
+        while cti < chunk_ssa_all.length() {
+          let ctmp = chunk_ssa_all[cti] + ".o"
+          all_tmps.push(ctmp)
+          if cti < n_shared_chunks {
+            shared_tmps.push(ctmp)
+            dig_sizes.push(0L)
+            dig_shas.push("")
+          } else {
+            priv_tmps.push(ctmp)
+          }
+          cti = cti + 1
+        }
+        while true {
+          match chunk_dig_ch.recv() {
+            Some((di, dsz, dsha)) =>
+              if di >= 0 && di < n_shared_chunks {
+                dig_sizes[di] = dsz
+                dig_shas[di] = dsha
+              }
+            None => break
+          }
+        }
+        drv_remove_files(world, chunk_ssa_all, 0)
+        let mut perr = match chunk_err_ch.recv() {
+          Some(m) => m
+          None => ""
+        }
+        if perr == "" && shared_tmps.length() > 0 {
+          match drv_publish_unit_objs_pinned(
+            world,
+            shared_tmps,
+            shared_chunk_objs,
+            pin=Some(pin),
+            sha_memo=Some(file_hash_memo),
+            priv_objs_out=Some(shared_priv_objs),
+            pre_sizes=Some(dig_sizes),
+            pre_shas=Some(dig_shas),
+          ) {
+            Ok(_) => ()
+            Err(e) => perr = e
+          }
+        }
+        drv_close_temp_ssa_stage(world, cache_dir, test_ssa_stage)
+        if perr != "" {
+          drv_remove_files(world, all_tmps, 0)
+          chunk_err = perr
+          abort_chunk.store(1)
+          link_ch.close()
+          run_ch.close()
+        } else {
+          drv_test_finish_chunk_builds(
+            world,
+            cache_dir,
+            jobs_list,
+            pending_chunk_builds,
+            priv_tmps,
+            shared_priv_objs,
+            use_priv_tb,
+            pin,
+            file_hash_memo,
+            tb_osha_keys,
+            job_meta_skip,
+            build_lines,
+            trace_cas,
+            usep,
+          )
+          let chunk_bi : Array[Bool] = Array::make(nb, false)
+          for pcb in pending_chunk_builds {
+            chunk_bi[pcb.build_idx] = true
+          }
+          for bo in b_ord {
+            if chunk_bi[bo] {
+              let _ = link_ch.send(build_lines[bo])
+            }
+          }
+          link_ch.close()
+        }
+      }
     })
+    if pipe {
+      test_ssa_stage = WsStageHandle::{ dir: "", lock_fd: -1L }
+    }
+    if timings {
+      let (m_run0, m_build1) = tmarks.with_lock(fn(a : Array[Int64]) -> (Int64, Int64) { (a[0], a[1]) })
+      pool_first_run_ms = m_run0
+      pool_last_build_ms = m_build1
+    }
     pool_ms = clock_now_ms(world) - t_pool0
     // Staged `testmeta` of jobs that failed (renamed ones are gone already).
     drv_remove_temp_files(world, meta_stages)
+    if chunk_err != "" {
+      // The chunked QBE failed while the pool linked and ran other packages:
+      // drop what this run linked outside the CAS and report the error alone.
+      drv_remove_temp_files(world, ephemeral_bins)
+      for ddj in dedup_jobs {
+        let _ = fs_remove(world, bins[ddj])
+      }
+      drv_cleanup_test_job_temps(
+        world,
+        cache_dir,
+        all_temp_ssa,
+        meta_stages,
+        [],
+        [],
+        test_ssa_stage,
+        priv_chunk_dirs,
+        dedup_dirs,
+      )
+      return Err(chunk_err)
+    }
     err_ch.close()
     first_ch.close()
     run_res_ch.close()
@@ -3853,7 +4207,10 @@ fn drv_exec_test_jobs(
   // order so heavy single-batch packages start at t=0 rather than tail-stalling.
   let t_run0 = clock_now_ms(world)
   if timings && out_phase_ms.length() >= 2 {
-    let bms = t_run0 - build_start
+    // Under build/run overlap, builds end at the last link and the run phase
+    // starts with the first unit the pool ran.
+    let b_end = if pool_last_build_ms >= 0L { pool_last_build_ms } else { t_run0 }
+    let bms = b_end - build_start
     out_phase_ms[0] = if bms > 0L { bms } else { 0L }
   }
   let run_lines : Array[String] = []
@@ -4237,7 +4594,8 @@ fn drv_exec_test_jobs(
     }
   }
   if timings && out_phase_ms.length() >= 2 {
-    let rms = clock_now_ms(world) - t_run0
+    let r_start = if pool_first_run_ms >= 0L { pool_first_run_ms } else { t_run0 }
+    let rms = clock_now_ms(world) - r_start
     out_phase_ms[1] = if rms > 0L { rms } else { 0L }
   }
 

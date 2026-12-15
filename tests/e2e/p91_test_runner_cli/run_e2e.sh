@@ -2850,4 +2850,8 @@ if shard_has 1; then
   python3 "$(dirname -- "$0")/events.py" "$PIONC"
 fi
 
+if shard_has 2; then
+  python3 "$(dirname -- "$0")/pipeline.py" "$PIONC"
+fi
+
 echo "PASS: p91_test_runner_cli"
