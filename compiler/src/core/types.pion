@@ -1577,6 +1577,39 @@ fn tc_data_ptr_arg_is_owned_place(
 }
 
 ///|
+/// Only called after a mismatch. Walk the scope undo log without changing lookup.
+fn tc_shadow_hint(env : Env, expr : Expr, want : Ty, base_fixit : String) -> String {
+  let name = match expr {
+    EIdent(n, _) => n
+    _ => return base_fixit
+  }
+  if ty_has_unresolved(want) || ty_contains_tparam(want) {
+    return base_fixit
+  }
+  let sc = env.sc
+  let cur = match sc.vars.get(name) {
+    Some(slot) => slot
+    None => return base_fixit
+  }
+  let b = sc.binds[cur]
+  if ty_compat(want, b.ty) {
+    return base_fixit
+  }
+  let mut slot = sc.prev[cur]
+  while slot >= 0 {
+    let outer = sc.binds[slot]
+    if !ty_has_unresolved(outer.ty) && ty_compat(want, outer.ty) {
+      let here = if b.decl_line > 0 { ", line " + b.decl_line.to_string() } else { "" }
+      let there = if outer.decl_line > 0 { ", line " + outer.decl_line.to_string() } else { "" }
+      return base_fixit + " (note: `" + name + "` (`" + ty_to_string(b.ty) + "`" + here +
+        ") shadows outer `" + name + "` (`" + ty_to_string(outer.ty) + "`" + there + "))"
+    }
+    slot = sc.prev[slot]
+  }
+  base_fixit
+}
+
+///|
 fn env_lookup(env : Env, name : String) -> Option[VarBinding] {
   match env.sc.vars.get(name) {
     Some(slot) => Some(env.sc.binds[slot])
@@ -9878,7 +9911,7 @@ fn check_method_call(
                     "argument type mismatch in method `" + key + "`",
                     ty_to_string(pty),
                     ty_to_string(eff_aty),
-                    "pass a value of type `" + ty_to_string(pty) + "`" + into_hint,
+                    tc_shadow_hint(env, resolved_args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
                   )
                 } else if !into_errored && !is_def {
                   checked_eff_tys[i] = Some(eff_aty)
@@ -10103,7 +10136,7 @@ fn check_method_call(
                             "argument type mismatch in call to `" + sname + "." + method_name + "`",
                             ty_to_string(ptys[ai]),
                             ty_to_string(aty),
-                            "pass a value of type `" + ty_to_string(ptys[ai]) + "`",
+                            tc_shadow_hint(env, args[ai], ptys[ai], "pass a value of type `" + ty_to_string(ptys[ai]) + "`"),
                           )
                         }
                         ai = ai + 1

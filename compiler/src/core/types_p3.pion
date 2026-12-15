@@ -6716,7 +6716,7 @@ fn check_fn_call(
             "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
             ty_to_string(pty),
             ty_to_string(eff_aty),
-            "pass a value of type `" + ty_to_string(pty) + "`" + into_hint,
+            tc_shadow_hint(env, args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
           )
         }
       }
@@ -7142,7 +7142,7 @@ fn check_fn_call(
             "argument " + (i + 1).to_string() + " type mismatch in call to `" + finfo.decl.name + "`",
             ty_to_string(pty),
             ty_to_string(eff_aty),
-            "pass a value of type `" + ty_to_string(pty) + "`" + into_hint,
+            tc_shadow_hint(env, resolved_args[i], pty, "pass a value of type `" + ty_to_string(pty) + "`" + into_hint),
           )
         } else if !into_errored && !is_def {
           checked_eff_tys[i] = Some(eff_aty)
@@ -7960,11 +7960,12 @@ fn tc_unknown_method_hint(
 fn check_binary_combine(
   tc : TypeChecker,
   env : Env,
-  op : String,
+  frame : CheckBinaryFrame,
   lty : Ty,
   rty : Ty,
-  sp : Span,
 ) -> Ty {
+  let op = frame.op
+  let sp = frame.span
   if op == "&&" || op == "||" {
     if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
       tc_err(
@@ -7974,7 +7975,7 @@ fn check_binary_combine(
         "operator `" + op + "` requires `Bool` operands",
         "Bool",
         ty_to_string(lty) + " and " + ty_to_string(rty),
-        "use `Bool` operands with `" + op + "`",
+        tc_shadow_hint(env, if !ty_compat(TBool, lty) { frame.lhs } else { frame.rhs }, TBool, "use `Bool` operands with `" + op + "`"),
       )
     }
     TBool
@@ -8054,7 +8055,7 @@ fn check_binary_combine(
         "comparison `" + op + "` operand type mismatch",
         ty_to_string(lty),
         ty_to_string(rty),
-        "compare values of the same type",
+        tc_shadow_hint(env, frame.rhs, lty, "compare values of the same type"),
       )
     }
     TBool
@@ -8150,7 +8151,7 @@ fn check_binary_combine(
         "binary operator `" + op + "` operand type mismatch",
         ty_to_string(lty),
         ty_to_string(rty),
-        "use matching operand types for `" + op + "`",
+        tc_shadow_hint(env, frame.rhs, lty, "use matching operand types for `" + op + "`"),
       )
     }
     lty
@@ -8194,8 +8195,20 @@ fn check_binary_chain(
             env_push(env)
             let lty = check_cond_with_bindings(tc, env, lhs)
             let rty = check_expr(tc, env, rhs, Some(TBool))
+            // Resolve the right operand before dropping the pattern bindings.
+            if !ty_compat(TBool, lty) || !ty_compat(TBool, rty) {
+              tc_err(
+                tc,
+                sp,
+                "E_TYPE_MISMATCH",
+                "operator `&&` requires `Bool` operands",
+                "Bool",
+                ty_to_string(lty) + " and " + ty_to_string(rty),
+                tc_shadow_hint(env, rhs, TBool, "use `Bool` operands with `&&`"),
+              )
+            }
             env_pop(env)
-            cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
+            cur_ty = TBool
             if env.in_verify || tc.record_analyze || env.record_pir_tys {
               tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
             }
@@ -8293,7 +8306,7 @@ fn check_binary_chain(
           _ => tc.shift_rhs_infer.set(span_idx_intern_base(tc.span_idx, sp), rty)
         }
       }
-      cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
+      cur_ty = check_binary_combine(tc, env, frame, lty, rty)
       if env.in_verify || tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
@@ -8311,7 +8324,7 @@ fn check_binary_chain(
       let rty = frame.operand_ty
       let lty = cur_ty
       let _ = frames.pop()
-      cur_ty = check_binary_combine(tc, env, op, lty, rty, sp)
+      cur_ty = check_binary_combine(tc, env, frame, lty, rty)
       if env.in_verify || tc.record_analyze || env.record_pir_tys {
         tc.expr_tys.set(span_idx_intern_base(tc.span_idx, sp), cur_ty)
       }
