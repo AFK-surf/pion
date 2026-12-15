@@ -5,8 +5,18 @@ ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
 RT_DIR="$ROOT_DIR/runtime"
 
+HOST_OS=$(uname -s)
+HOST_ARCH=$(uname -m)
+case "$HOST_OS:$HOST_ARCH" in
+    Darwin:arm64|Darwin:aarch64) HOST_QBE_TGT=arm64_apple ;;
+    Darwin:x86_64|Darwin:amd64) HOST_QBE_TGT=amd64_apple ;;
+    Linux:aarch64|Linux:arm64) HOST_QBE_TGT=arm64 ;;
+    Linux:riscv64) HOST_QBE_TGT=rv64 ;;
+    *) HOST_QBE_TGT=amd64_sysv ;;
+esac
+
 # Bypass macOS /usr/bin/{cc,clang,ar,strip,ld,git} xcrun shims (~17ms/call).
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$HOST_OS" = "Darwin" ]; then
     _xc_dirs=""
     for _xc_tool in clang git; do
         _xc_p="$(xcrun --find "$_xc_tool" 2>/dev/null || true)"
@@ -33,8 +43,8 @@ CC="${CC:-clang}"
 mkdir -p "$OUT_DIR"
 
 DARWIN_MIN_FLAG=""
-if [ "$(uname -s)" = "Darwin" ]; then
-    _darwin_ver=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$(uname -m)")
+if [ "$HOST_OS" = "Darwin" ]; then
+    _darwin_ver=$(sh "$ROOT_DIR/scripts/macos-version.sh" "$HOST_ARCH")
     DARWIN_MIN_FLAG="-mmacosx-version-min=$_darwin_ver"
 fi
 
@@ -53,7 +63,7 @@ fi
 step_prep() {
 echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$HOST_OS" = "Darwin" ]; then
     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
         _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
         _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
@@ -100,16 +110,16 @@ fi
 "$OUT_DIR/test_rt_o2" --tl-seq-handoff
 "$OUT_DIR/test_rt_o2" --tp-cache
 PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-subpage
-if [ "$(uname -s)" = "Linux" ]; then
+if [ "$HOST_OS" = "Linux" ]; then
     # test_rt links pion_cli.c, whose constructor opts into THP like pionc:
     # cover the user-program default (no THP) and the advised mappings.
     PION_NO_THP=0 "$OUT_DIR/test_rt_o2" --slab-thp
     PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp
     PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp-rlimit
 fi
-if [ "$(uname -s)" = "Linux" ]; then
-    case "$(uname -m)" in
-        x86_64|aarch64|arm64)
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
             "$OUT_DIR/test_rt_tpc_o2" --tp-cache
@@ -174,7 +184,7 @@ case "$_PF_EXTRA" in
         exit 1
         ;;
 esac
-if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] && command -v otool >/dev/null 2>&1; then
+if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
     for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
         if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
             echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
@@ -245,9 +255,9 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --scope-reap
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-subpage
 PION_NO_THP=0 "$OUT_DIR/test_rt_tsan" --slab-thp
 PION_NO_THP=1 "$OUT_DIR/test_rt_tsan" --slab-thp
-if [ "$(uname -s)" = "Linux" ]; then
-    case "$(uname -m)" in
-        x86_64|aarch64|arm64)
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_tsan"
             "$OUT_DIR/test_rt_tpc_tsan" --tp-cache
@@ -273,9 +283,9 @@ PION_NO_THP=1 "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan" --tl-seq-handoff
 "$OUT_DIR/test_rt_asan" --tp-cache
 PION_NO_THP=0 "$OUT_DIR/test_rt_asan" --slab-thp
-if [ "$(uname -s)" = "Linux" ]; then
-    case "$(uname -m)" in
-        x86_64|aarch64|arm64)
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        x86_64|amd64|aarch64|arm64)
             "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
                 "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_asan"
             "$OUT_DIR/test_rt_tpc_asan" --tp-cache
@@ -292,8 +302,22 @@ fi
 "$OUT_DIR/test_simd_asan"
 }
 
+check_sqrt() {
+    if [ "$1" = "$HOST_QBE_TGT" ]; then
+        asm="$OUT_DIR/smoke_qbe.s"
+    else
+        asm="$OUT_DIR/smoke_qbe_$1.s"
+        "$OUT_DIR/qbe" -t "$1" -o "$asm" "$OUT_DIR/smoke_qbe.ssa"
+    fi
+    echo "Checking $1 assembly for $2"
+    grep -nF "$2" "$asm" || {
+        echo "FAIL: expected hardware $2 in $1 assembly" >&2
+        exit 1
+    }
+}
+
 step_smoke() {
-echo "=== 5. QBE arm64_apple End-to-End ABI Smoke Test ==="
+echo "=== 5. QBE $HOST_QBE_TGT End-to-End ABI Smoke Test ==="
 if [ ! -x "$OUT_DIR/qbe" ]; then
     sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 fi
@@ -340,11 +364,11 @@ export function w $main(w %argc, l %argv) {
 EOF
 
 T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
-"$OUT_DIR/qbe" -t arm64_apple -o "$OUT_DIR/smoke_qbe.s" "$OUT_DIR/smoke_qbe.ssa"
+"$OUT_DIR/qbe" -t "$HOST_QBE_TGT" -o "$OUT_DIR/smoke_qbe.s" "$OUT_DIR/smoke_qbe.ssa"
 # Through the compiler driver: the /usr/bin/as shim may spend seconds (4 s on CI
 # runners, 27 s seen locally) looking the same assembler up with xcrun.
 "$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -c "$OUT_DIR/smoke_qbe.s" -o "$OUT_DIR/smoke_qbe.o"
-"$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} "$OUT_DIR/smoke_qbe.o" "$OUT_DIR/libpionrt.a" -lpthread -o "$OUT_DIR/smoke_qbe"
+"$CC" ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} "$OUT_DIR/smoke_qbe.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/smoke_qbe"
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
 
 SMOKE_SIZE="$(wc -c < "$OUT_DIR/smoke_qbe" | tr -d ' ')"
@@ -361,27 +385,17 @@ if [ "$SMOKE_OUT" != "$EXPECTED_OUT" ]; then
 fi
 
 echo "Checking QBE hardware sqrt emission:"
-grep -n 'fsqrt' "$OUT_DIR/smoke_qbe.s" || {
-    echo "FAIL: expected hardware fsqrt in arm64_apple assembly" >&2
-    exit 1
-}
-if command -v otool >/dev/null 2>&1; then
+check_sqrt arm64_apple fsqrt
+check_sqrt amd64_sysv sqrtsd
+check_sqrt rv64 fsqrt.d
+check_sqrt arm64 fsqrt
+if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
     otool -tV "$OUT_DIR/smoke_qbe" | grep 'fsqrt' || {
         echo "FAIL: expected hardware fsqrt in otool disassembly" >&2
         exit 1
     }
 fi
-"$OUT_DIR/qbe" -t amd64_sysv -o "$OUT_DIR/smoke_qbe_x64.s" "$OUT_DIR/smoke_qbe.ssa"
-grep -n 'sqrtsd' "$OUT_DIR/smoke_qbe_x64.s" || {
-    echo "FAIL: expected hardware sqrtsd in amd64_sysv assembly" >&2
-    exit 1
-}
-"$OUT_DIR/qbe" -t rv64 -o "$OUT_DIR/smoke_qbe_rv64.s" "$OUT_DIR/smoke_qbe.ssa"
-grep -n 'fsqrt\.d' "$OUT_DIR/smoke_qbe_rv64.s" || {
-    echo "FAIL: expected hardware fsqrt.d in rv64 assembly" >&2
-    exit 1
-}
-echo "[PASS] QBE arm64_apple/amd64_sysv/rv64 end-to-end ABI & hardware sqrt smoke test"
+echo "[PASS] QBE $HOST_QBE_TGT end-to-end ABI & cross-target hardware sqrt smoke test"
 }
 
 if [ "$MODE" = "prep" ]; then
