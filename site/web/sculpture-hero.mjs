@@ -270,8 +270,10 @@ void main() {
   float voEase = vo * vo * (3.0 - 2.0 * vo);
   float voidR = mix(0.0, maxCorner, voEase);
   float edgeWidth = mix(0.035, 0.11, sin(vo * PI));
-  float voidMask = (vo <= 0.001) ? 0.0 : (1.0 - smoothstep(voidR - edgeWidth, voidR + edgeWidth * 0.65, rScreen));
-  float rimBand = (vo > 0.002 && vo < 0.996) ? exp(-pow((rScreen - voidR) / max(edgeWidth * 0.42, 0.014), 2.0)) * sin(vo * PI) : 0.0;
+  // smoothstep(0, 0.05, vo) eases the void in from zero so the first scroll step never jumps
+  float voidMask = (1.0 - smoothstep(voidR - edgeWidth, voidR + edgeWidth * 0.65, rScreen)) * smoothstep(0.0, 0.05, vo);
+  float tRim = (rScreen - voidR) / max(edgeWidth * 0.42, 0.014);
+  float rimBand = (vo > 0.002 && vo < 0.996) ? exp(-tRim * tRim) * sin(vo * PI) : 0.0;
   vec2 radialDir = dCenter / max(rScreen, 1e-4);
 
   float worldVis = u_dayMix * (1.0 - voidMask);
@@ -293,9 +295,13 @@ void main() {
   vec2 pTexUV = clamp(baseTexUV + parOff, vec2(0.002), vec2(0.998));
   float bgDepth = (u_heroBgReady > 0.5) ? texture(u_bgDepthTex, pTexUV).r : 0.0;
 
-  // Bounded continuous Schwarzschild lensing ONLY for background behind the ring (bgDepth < ringDepth).
-  // In daylight, keep deflection subtle so distant misty ridges gently warp behind the core without pulling bright sky down into a white disc.
-  float dphiBg = mix(0.30, 0.035, u_dayMix) * tanh(dphi * 0.85);
+  // Gravity only shows once the scroll heads into deep space: the settled daylight view (u_voidOpen = 0)
+  // has no dark core, no halo and no lensed background, so the ring frames clean, unwarped mist.
+  float gravIn = smoothstep(0.05, 0.45, clamp(u_voidOpen, 0.0, 1.0));
+
+  // Bounded continuous Schwarzschild lensing ONLY for background behind the ring (bgDepth < ringDepth),
+  // fading in with gravIn so daylight ridges are never folded up over the sky behind the core.
+  float dphiBg = mix(0.30, 0.035, u_dayMix) * tanh(dphi * 0.85) * gravIn;
   float cdBg = cos(dphiBg), sdBg = sin(dphiBg);
   vec3 dirBg = cdBg * rd - sdBg * ePerp;
   float dzBg = max(dot(dirBg, ww), 0.25);
@@ -313,7 +319,7 @@ void main() {
     vec2 lensTexUV = clamp(coverUV(refractedUV, viewAspect, u_heroBgAspect) + parOff * 0.5, vec2(0.002), vec2(0.998));
     vec3 colLens = texture(u_heroBgTex, lensTexUV).rgb;
     float behindRing = 1.0 - smoothstep(ringDepth - 0.04, ringDepth + 0.02, bgDepth);
-    float lensBlend = smoothstep(0.015, 0.28, dphi) * behindRing * (1.0 - smoothstep(1.65, 2.55, totalBend) * 0.35) * mix(1.0, 0.55, u_dayMix);
+    float lensBlend = smoothstep(0.015, 0.28, dphi) * behindRing * (1.0 - smoothstep(1.65, 2.55, totalBend) * 0.35) * mix(1.0, 0.55, u_dayMix) * gravIn;
     lightCol = mix(colBase, colLens, clamp(lensBlend + rimBand, 0.0, 1.0));
   } else {
     float gY = smoothstep(0.0, 0.7, scrUVBase.y);
@@ -373,12 +379,15 @@ void main() {
 
   // Daylight feathered gravitational dark core -> crisp pitch-black event horizon in deep space
   float dayFogFactor = worldVis;
-  float photonRing = exp(-pow((b - (bCrit + 0.010)) / 0.010, 2.0)) * (1.0 - horizonCov);
+  float tPr = (b - (bCrit + 0.010)) / 0.010;
+  float photonRing = exp(-tPr * tPr) * (1.0 - horizonCov);
 
-  // Soft concentric atmospheric refraction halo around dark core in daylight
-  float halo1 = exp(-pow((b - bCrit * 1.75) / (bCrit * 0.58), 2.0));
-  float halo2 = exp(-pow((b - bCrit * 2.45) / (bCrit * 0.85), 2.0));
-  lightCol *= (1.0 - 0.08 * halo1 - 0.03 * halo2);
+  // Soft concentric refraction halo around the dark core while it forms (absent in settled daylight)
+  float tH1 = (b - bCrit * 1.75) / (bCrit * 0.58);
+  float tH2 = (b - bCrit * 2.45) / (bCrit * 0.85);
+  float halo1 = exp(-tH1 * tH1);
+  float halo2 = exp(-tH2 * tH2);
+  lightCol *= (1.0 - (0.08 * halo1 + 0.03 * halo2) * gravIn);
 
   // Deep space state (#060608) with faint gravitational micro-dust & curved Einstein arcs
   vec3 darkCol = vec3(0.0235, 0.0235, 0.0314);
@@ -392,8 +401,8 @@ void main() {
   // Ultra-restrained gravitational lensing rim along expanding deep-void wavefront
   col += vec3(0.36, 0.38, 0.44) * rimBand * 0.28;
 
-  // Feathered gravitational dark core in daylight -> crisp pitch-black event horizon in deep void
-  float featheredCore = exp(-pow(b / (bCrit * 0.88), 3.1));
+  // No core in settled daylight -> feathered dark core as the void opens -> crisp pitch-black event horizon in deep void
+  float featheredCore = exp(-pow(b / (bCrit * 0.88), 3.1)) * gravIn;
   float coreMask = mix(horizonCov, featheredCore, dayFogFactor);
   vec3 coreDark = vec3(0.004, 0.004, 0.006);
   vec3 coreLight = mix(vec3(0.055, 0.057, 0.062), vec3(0.875, 0.872, 0.856), 0.26); // ~rgb(66-72) aerial-hazed distant gravity core
@@ -967,7 +976,7 @@ void main() {
     float voEase = vo * vo * (3.0 - 2.0 * vo);
     float voidR = mix(0.0, maxCorner, voEase);
     float edgeW = mix(0.035, 0.11, sin(vo * 3.14159265));
-    float voidMask = (vo <= 0.001) ? 0.0 : (1.0 - smoothstep(voidR - edgeW, voidR + edgeW * 0.65, rScreen));
+    float voidMask = (1.0 - smoothstep(voidR - edgeW, voidR + edgeW * 0.65, rScreen)) * smoothstep(0.0, 0.05, vo);
     dayVis = u_dayMix * (1.0 - voidMask);
     if (dayVis > 0.005 && u_heroBgReady > 0.5) {
       vec2 baseTexUV = coverUVRcas(v_uv, viewAspect, u_heroBgAspect);
