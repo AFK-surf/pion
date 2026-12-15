@@ -898,6 +898,64 @@ void compact_spill_slots(Fn *);
 void rega(Fn *);
 
 /* emit.c */
+/* `init_consts`, `init_consts__body` or `init_chunk_<digits>`: the names
+ * `qbe_p3.pion` gives a package's constant initializers after its prefix. */
+static inline int
+pion_is_init_const_suffix(const char *s)
+{
+	if (strcmp(s, "init_consts") == 0 || strcmp(s, "init_consts__body") == 0)
+		return 1;
+	if (strncmp(s, "init_chunk_", 11) != 0 || s[11] == '\0')
+		return 0;
+	for (s += 11; *s; s++)
+		if (*s < '0' || *s > '9')
+			return 0;
+	return 1;
+}
+
+/* Functions that run exactly once before the user's `main` body: the C
+ * entry `main` and the compiler-generated constant initializers it calls
+ * across the whole package graph: `pion_init_const*`, `pion_icp_*`,
+ * `pion_unit_init_all_*`, and `pion_<prefix>init_{consts,consts__body,
+ * chunk_<n>}` where <prefix> is empty or `qbe_pkg_prefix_for`'s
+ * `pkg_<alnum>_` / `pkg_0L<len>_<len chars>_` (so a package's own
+ * `pion_pkg_<p>_fn_init_consts` stays out).
+ * ELF writers place them in `.text.startup.<sym>` instead of `.text.<sym>`
+ * so the linker packs them into a few adjacent pages instead of faulting
+ * in one fault-around window per initializer scattered across `.text`. */
+static inline int
+pion_is_startup_sym(const char *n)
+{
+	if (strcmp(n, "main") == 0 ||
+	    strncmp(n, "pion_init_const", 15) == 0 ||
+	    strncmp(n, "pion_icp_", 9) == 0 ||
+	    strncmp(n, "pion_unit_init_all_", 19) == 0)
+		return 1;
+	if (strncmp(n, "pion_", 5) != 0)
+		return 0;
+	n += 5;
+	if (strncmp(n, "pkg_", 4) == 0) {
+		n += 4;
+		if (n[0] == '0' && n[1] == 'L') {
+			unsigned long len = 0;
+			for (n += 2; *n >= '0' && *n <= '9'; n++)
+				len = len * 10 + (unsigned long)(*n - '0');
+			if (*n != '_' || strlen(n + 1) < len + 1)
+				return 0;
+			n += 1 + len;
+		} else {
+			const char *p = n;
+			while ((*n >= 'a' && *n <= 'z') || (*n >= 'A' && *n <= 'Z') || (*n >= '0' && *n <= '9'))
+				n++;
+			if (n == p)
+				return 0;
+		}
+		if (*n != '_')
+			return 0;
+		n++;
+	}
+	return pion_is_init_const_suffix(n);
+}
 void emitfnlnk(char *, Lnk *, FILE *);
 void emitdat(Dat *, FILE *);
 void emitdbgfile(char *, FILE *);

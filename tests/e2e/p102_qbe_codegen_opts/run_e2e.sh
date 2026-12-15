@@ -12,6 +12,7 @@
 #  10. x86-64 `copy 0` -> xor %r32, %r32 when intrablock FLAGS are dead (kept as mov $0 when live)
 #  11. x86-64 three-address integer add -> lea (reg+reg, reg+disp32, Kw, %r12/%r13) when FLAGS are dead
 #  ELF64 x86-64 function sections: loop headers 16-byte, jump tables 4-byte, loop-free functions byte-aligned
+#  ELF64 startup locality: `main` + constant initializers in `.text.startup.<sym>`
 set -eu
 
 PIONC="${1:-}"
@@ -1214,6 +1215,169 @@ assert not re.search(r'\tmov[lq] \$0, %', b12jt), f"{tgt}: opt12_jtbl_zero kept 
 PYEOF
 done
 echo "[PASS] amd64/emit.c text (amd64_sysv, amd64_win, amd64_apple): test / xorl / lea / cmp-fusion / fp-zero + live-FLAGS guards"
+
+# Startup locality: on ELF targets the C entry `main` and every compiler-generated
+# constant initializer it runs before the user's code go to `.text.startup.<sym>`
+# (GNU ld's default script, and lld / mold with `-z keep-text-section-prefix`, which
+# pionc passes them, place `.text.startup*` together); every other function stays in
+# `.text.<sym>`. Both are still one section per function for `--gc-sections`.
+cat > "$TMP_DIR/startup.ssa" <<'EOF'
+export function w $pion_fn_work() {
+@start
+  ret 7
+}
+function $pion_init_consts__body() {
+@start
+  call $pion_pkg_a_init_consts()
+  call $pion_unit_init_all_a()
+  call $pion_init_chunk_0()
+  call $pion_icp_const_K()
+  call $pion_init_const_K()
+  ret
+}
+export function w $pion_pkg_a_fn_init_helper() {
+@start
+  ret 1
+}
+export function $pion_init_consts() {
+@start
+  call $pion_init_consts__body()
+  ret
+}
+export function w $pion_fn_dead() {
+@start
+  ret 3
+}
+export function $pion_pkg_a_init_consts() {
+@start
+  call $pion_pkg_a_init_consts__body()
+  call $pion_pkg_a_init_chunk_0()
+  ret
+}
+function $pion_pkg_a_init_consts__body() {
+@start
+  ret
+}
+export function w $pion_fn_pad() {
+@start
+  ret 2
+}
+export function w $pion_pkg_a_fn_init_constants() {
+@start
+  ret 0
+}
+export function w $pion_pkg_a_fn_init_chunk_0() {
+@start
+  ret 0
+}
+function $pion_pkg_a_init_chunk_0() {
+@start
+  ret
+}
+export function $pion_unit_init_all_a() {
+@start
+  call $pion_unit_init_all_a__body()
+  ret
+}
+function $pion_unit_init_all_a__body() {
+@start
+  ret
+}
+function $pion_init_chunk_0() {
+@start
+  ret
+}
+function $pion_icp_const_K() {
+@start
+  ret
+}
+export function $pion_init_const_K() {
+@start
+  ret
+}
+export function w $main() {
+@start
+  call $pion_init_consts()
+  %a =w call $pion_fn_work()
+  %b =w call $pion_pkg_a_fn_init_helper()
+  %c =w call $pion_fn_pad()
+  %d =w call $pion_pkg_a_fn_init_constants()
+  %e =w call $pion_pkg_a_fn_init_chunk_0()
+  %s =w add %a, %b
+  %t =w add %s, %d
+  %u =w add %t, %e
+  %r =w add %u, %c
+  %z =w sub %r, 10
+  ret %z
+}
+EOF
+STARTUP_FNS="main pion_init_consts pion_init_consts__body pion_init_const_K pion_init_chunk_0 pion_icp_const_K pion_unit_init_all_a pion_unit_init_all_a__body pion_pkg_a_init_consts pion_pkg_a_init_consts__body pion_pkg_a_init_chunk_0"
+PLAIN_FNS="pion_fn_work pion_fn_dead pion_pkg_a_fn_init_helper pion_fn_pad pion_pkg_a_fn_init_constants pion_pkg_a_fn_init_chunk_0"
+for STGT in amd64_sysv arm64; do
+  "$QBE" -t "$STGT" --obj -o "$TMP_DIR/startup_$STGT.o" "$TMP_DIR/startup.ssa"
+  "$QBE" -t "$STGT" -o "$TMP_DIR/startup_$STGT.s" "$TMP_DIR/startup.ssa"
+  python3 -E - "$STGT" "$TMP_DIR/startup_$STGT.o" "$TMP_DIR/startup_$STGT.s" "$STARTUP_FNS" "$PLAIN_FNS" <<'PYEOF'
+import re, struct, sys
+tgt, obj, asm, startup, plain = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split(), sys.argv[5].split()
+d = open(obj, 'rb').read()
+assert d[:4] == b'\x7fELF' and d[4] == 2, f"{tgt}: not an ELF64 object"
+shoff, = struct.unpack_from('<Q', d, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x3a)
+hdrs = [struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * shentsize) for i in range(shnum)]
+stroff = hdrs[shstrndx][4]
+name = lambda o: d[stroff + o:d.index(b'\0', stroff + o)].decode()
+secs = {name(h[0]): h for h in hdrs}
+SHF_EXECINSTR = 4
+for kind, fns, pfx in (('startup', startup, '.text.startup.'), ('plain', plain, '.text.')):
+    for fn in fns:
+        h = secs.get(pfx + fn)
+        assert h is not None and h[2] & SHF_EXECINSTR, f"{tgt} --obj: {kind} function {fn} not in its own {pfx}{fn} section: {sorted(secs)}"
+        if kind == 'plain':
+            assert '.text.startup.' + fn not in secs, f"{tgt} --obj: {fn} must not be a startup section"
+s = open(asm).read()
+for fn in startup:
+    assert re.search(r'\.section \.text\.startup\.' + re.escape(fn) + r',"ax"', s), f"{tgt} asm: missing .text.startup.{fn}"
+for fn in plain:
+    assert re.search(r'\.section \.text\.' + re.escape(fn) + r',"ax"', s), f"{tgt} asm: missing .text.{fn}"
+PYEOF
+done
+echo "[PASS] ELF64 startup locality: main + constant initializers in .text.startup.<sym> (amd64_sysv, arm64; --obj and asm), other functions in .text.<sym>"
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && command -v nm >/dev/null 2>&1; then
+  # The linker "$CC" runs decides how `.text.startup*` is placed: GNU ld's default
+  # script groups it; lld and mold only with -z keep-text-section-prefix (what pionc
+  # passes them); with any other linker only the run and the section GC are checked.
+  STARTUP_LD="$("$CC" -Wl,--version 2>/dev/null | head -n 1)"
+  case "$STARTUP_LD" in
+    *LLD*|*mold*) STARTUP_LDFLAGS="-Wl,-z,keep-text-section-prefix"; STARTUP_ORDER=1 ;;
+    "GNU ld"*) STARTUP_LDFLAGS=""; STARTUP_ORDER=1 ;;
+    *) STARTUP_LDFLAGS=""; STARTUP_ORDER=0 ;;
+  esac
+  # shellcheck disable=SC2086
+  "$CC" -Wl,--gc-sections $STARTUP_LDFLAGS "$TMP_DIR/startup_amd64_sysv.o" -o "$TMP_DIR/startup_x64"
+  "$TMP_DIR/startup_x64"
+  nm -n --defined-only "$TMP_DIR/startup_x64" | awk -v st="$STARTUP_FNS" -v pl="$PLAIN_FNS" -v order="$STARTUP_ORDER" '
+    BEGIN { n = split(st, a, " "); for (i = 1; i <= n; i++) S[a[i]] = 1; m = split(pl, b, " "); for (i = 1; i <= m; i++) P[b[i]] = 1 }
+    ($2 == "T" || $2 == "t") && (($3 in S) || ($3 in P)) {
+      seen[$3] = 1
+      if ($3 in S) { if (run == "done" && order) { bad++; print "  startup function " $3 " after a plain one" > "/dev/stderr" } run = "on" }
+      else if (run == "on") run = "done"
+    }
+    END {
+      for (k in S) if (!(k in seen)) { bad++; print "  missing " k > "/dev/stderr" }
+      if ("pion_fn_dead" in seen) { bad++; print "  --gc-sections kept pion_fn_dead" > "/dev/stderr" }
+      for (k in P) if (k != "pion_fn_dead" && !(k in seen)) { bad++; print "  missing " k > "/dev/stderr" }
+      if (bad) exit 1
+    }' || {
+    echo "FAIL: linked x86_64 startup functions are not contiguous (or --gc-sections regressed)" >&2
+    nm -n --defined-only "$TMP_DIR/startup_x64" >&2
+    exit 1
+  }
+  if [ "$STARTUP_ORDER" = 1 ]; then
+    echo "[PASS] x86_64 linked startup functions contiguous ($STARTUP_LD), dead function collected by --gc-sections"
+  else
+    echo "[PASS] x86_64 startup program runs, dead function collected by --gc-sections (contiguity not checked: linker \"$STARTUP_LD\")"
+  fi
+fi
 
 # 2. Verify x86-64 direct ELF64 encoding + disassembly + relocations + execution
 UNAME_S="$(uname -s)"
