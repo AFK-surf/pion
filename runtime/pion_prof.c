@@ -155,7 +155,13 @@ void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
 typedef enum {
     PION_STACK_ALLOC   = 1,
     PION_STACK_RC      = 2,
-    PION_STACK_BACKING = 3
+    PION_STACK_BACKING = 3,
+    /* Alloc / RC events with no compiler site id (`prof_sid == 0`): reached
+     * from inside a runtime helper (`pion_str_concat`, `pion_arr_new`, ...)
+     * or a build without site attribution. Flushed as `alloc_rt` / `rc_rt`
+     * so `pionc profile` can split `*:runtime_internal` by user call site. */
+    PION_STACK_ALLOC_RT = 4,
+    PION_STACK_RC_RT    = 5
 } PionProfStackKind;
 
 typedef struct {
@@ -1145,7 +1151,7 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
             uint32_t id = g_stack_buckets[idx];
             if (id == 0u) {
                 if (g_stacks_len >= PION_PROF_MAX_STACKS) {
-                    if (kind == PION_STACK_RC) {
+                    if (kind == PION_STACK_RC || kind == PION_STACK_RC_RT) {
                         atomic_fetch_add_explicit(&g_dropped_rc, 1, memory_order_relaxed);
                     } else {
                         atomic_fetch_add_explicit(&g_dropped_alloc, 1, memory_order_relaxed);
@@ -1203,14 +1209,14 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
             idx = (idx + 1u) & mask;
         }
         if (!handled) {
-            if (kind == PION_STACK_RC) {
+            if (kind == PION_STACK_RC || kind == PION_STACK_RC_RT) {
                 atomic_fetch_add_explicit(&g_dropped_rc, 1, memory_order_relaxed);
             } else {
                 atomic_fetch_add_explicit(&g_dropped_alloc, 1, memory_order_relaxed);
             }
         }
     } else {
-        if (kind == PION_STACK_RC) {
+        if (kind == PION_STACK_RC || kind == PION_STACK_RC_RT) {
             atomic_fetch_add_explicit(&g_dropped_rc, 1, memory_order_relaxed);
         } else {
             atomic_fetch_add_explicit(&g_dropped_alloc, 1, memory_order_relaxed);
@@ -1390,7 +1396,8 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
             uintptr_t frames[PION_PROF_MAX_FRAMES];
             uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_alloc_stack_truncated);
-            stack_id = pion_prof_record_stack(PION_STACK_ALLOC, tid, 1, (uint64_t)alloc_bytes, frames, depth);
+            stack_id = pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_ALLOC : PION_STACK_ALLOC_RT,
+                                              tid, 1, (uint64_t)alloc_bytes, frames, depth);
         }
         if (retained) pion_prof_retained_put_locked(obj, alloc_bytes, tid, stack_id);
     }
@@ -1514,7 +1521,8 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_rc_stack_truncated);
-        (void)pion_prof_record_stack(PION_STACK_RC, tid, 1, 0, frames, depth);
+        (void)pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_RC : PION_STACK_RC_RT,
+                                     tid, 1, 0, frames, depth);
     }
     tls_prof_in_hook = 0;
 }
@@ -1545,7 +1553,8 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
         uintptr_t frames[PION_PROF_MAX_FRAMES];
         uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_rc_stack_truncated);
-        (void)pion_prof_record_stack(PION_STACK_RC, tid, 1, 0, frames, depth);
+        (void)pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_RC : PION_STACK_RC_RT,
+                                     tid, 1, 0, frames, depth);
     }
     tls_prof_in_hook = 0;
 }
@@ -1983,6 +1992,8 @@ void pion_prof_flush(void) {
         const PionProfStackEntry *e = &g_stacks[i];
         const char *kname = (e->kind == PION_STACK_ALLOC) ? "alloc"
                           : (e->kind == PION_STACK_RC) ? "rc"
+                          : (e->kind == PION_STACK_ALLOC_RT) ? "alloc_rt"
+                          : (e->kind == PION_STACK_RC_RT) ? "rc_rt"
                           : "backing";
         fprintf(f, "STACK %s %" PRIu16 " %" PRIu64 " %" PRIu64 " ",
                 kname, e->tag_id, e->count, e->bytes);
