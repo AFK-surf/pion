@@ -83,6 +83,31 @@ assert len(d.get("top_alloc_sites", [])) == 1 and d["top_alloc_sites"][0]["line"
 sd_sites = {s["line"]: s["count"] for s in d.get("top_rc_sites", []) if s.get("reason") == "rc:scope_drop"}
 assert sd_sites.get(7) == 1 and sd_sites.get(8) == 1, "expected distinct scope_drop sites at decl lines 7 and 8 (count=1 each), got %s" % (d.get("top_rc_sites"),)
 rc_lines = sorted(s["line"] for s in d.get("top_rc_sites", []))
+# runtime_internal split by user caller and runtime helper: "item_" + i.to_string()
+# allocates its String inside runtime helpers called from make_and_drop.
+ra = d.get("runtime_alloc_top_sites", [])
+rr_sites = d.get("runtime_rc_top_sites", [])
+assert len(ra) > 0 and len(rr_sites) > 0, (ra, rr_sites)
+hot = [s for s in ra if "make_and_drop" in s["fn"] and s["tag_name"] == "String"]
+assert hot, "no make_and_drop String row in runtime_alloc_top_sites: %s" % (ra,)
+assert hot[0]["line"] == 6 and hot[0]["file"].endswith("alloc_rc.pion"), hot[0]
+assert hot[0]["helper"].startswith("pion_") and not hot[0]["helper"].startswith("pion_alloc"), hot[0]
+ri = ar["alloc:runtime_internal"]
+assert sum(s["count"] for s in ra) <= ri["count"] and sum(s["bytes"] for s in ra) <= ri["bytes"], (ra, ri)
+assert sum(s["share_pct"] for s in ra) <= ri["share_pct"] + 0.01, (ra, ri)
+drops = d["dropped_samples"]
+# With no dropped stacks and fewer than 16 rows, every runtime-internal
+# event is in exactly one row (sample rate 1): totals and shares match.
+if len(ra) < 16 and drops["alloc"] == 0:
+    assert sum(s["count"] for s in ra) == ri["count"] and sum(s["bytes"] for s in ra) == ri["bytes"], (ra, ri)
+    assert abs(sum(s["share_pct"] for s in ra) - ri["share_pct"]) < 0.01, (ra, ri)
+rri = rr["rc:runtime_internal"]
+assert sum(s["count"] for s in rr_sites) <= rri["count"], (rr_sites, rri)
+if len(rr_sites) < 16 and drops["rc"] == 0:
+    assert sum(s["count"] for s in rr_sites) == rri["count"], (rr_sites, rri)
+    assert abs(sum(s["share_pct"] for s in rr_sites) - rri["share_pct"]) < 0.01, (rr_sites, rri)
+assert all("bytes" not in s for s in rr_sites), rr_sites
+print("OK runtime_internal sites: " + "; ".join("%s -> %s [%s] %dB x%d" % (s["fn"], s["helper"], s["tag_name"], s["bytes"], s["count"]) for s in ra[:4]))
 print("OK alloc,rc: alloc_count=%d alloc_bytes=%d inuse=0 rc_inc=%d alloc_attr=%.1f%% rc_attr=%.2f%% rc_lines=%s" % (m["alloc_count"], m["alloc_bytes"], rc["inc"], d.get("alloc_attributed_pct", 0.0), d.get("rc_attributed_pct", 0.0), rc_lines))
 '
 
@@ -190,6 +215,8 @@ assert len(opt_high) == 0, f"expected 0 high hints in optimized version, got {op
 
 assert summ["schema_version"] == 1
 assert diff["schema_version"] == 1
+# Bare --profile=alloc has no site attribution: no runtime_internal split.
+assert base["runtime_alloc_top_sites"] == [] and base["runtime_rc_top_sites"] == [], base
 assert diff["summary"]["managed_alloc_bytes"]["delta"] < 0, f"expected alloc reduction, got {diff['summary']['managed_alloc_bytes']}"
 assert len(diff["improved"]) > 0, f"expected improved functions in diff, got {diff}"
 assert any("build_report" in f["name"] for f in diff["improved"]), f"expected user fn build_report in diff.improved, got {diff['improved']}"

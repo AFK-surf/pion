@@ -2713,8 +2713,12 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   TYPE <tag_id> <drop_fn> <alloc_count> <alloc_bytes> <free_count> <free_bytes> <inuse_count> <inuse_bytes>
   CPU_PC <hex_pc> <count>
   SITE <site_id> <alloc|rc_inc|rc_dec> <count> <bytes>
-  STACK <alloc|rc|inuse|backing> <tag_id> <count> <bytes> <frame0>,<frame1>,...
+  STACK <alloc|alloc_rt|rc|rc_rt|inuse|backing> <tag_id> <count> <bytes> <frame0>,<frame1>,...
   ```
+  - `STACK alloc_rt` / `STACK rc_rt` (Native) are managed allocations / RC operations that carried no compiler site id: performed inside a C runtime helper, or in a build without site attribution (every event of a bare `--profile` / `--profile=alloc` run).
+    `STACK alloc` / `STACK rc` carry a site id.
+    `top_functions[]` counts both kinds alike, so reports without site attribution are unchanged;
+    Wasm32 writes only `alloc` / `rc`. Readers that predate the two kinds count nothing for their lines.
   - `hw_counters_ok` / `hw_instructions` / `hw_cycles`: user-space instructions retired and CPU cycles over the same active window as `wall_us` / `cpu_us` (paused and reset with it, so `--prof-win` counts only `bench_loop`). Linux reads them with `perf_event_open` (`PERF_TYPE_HARDWARE`, `PERF_COUNT_HW_INSTRUCTIONS` / `PERF_COUNT_HW_CPU_CYCLES`, `exclude_kernel` / `exclude_hv`, opened once by `pion_prof_init` on the initial thread with `inherit`, so threads it spawns are added when they exit);
     macOS reads `proc_pid_rusage(RUSAGE_INFO_V4)` `ri_instructions` / `ri_cycles` (whole process). Where they cannot be read (no PMU in a VM or container, `perf_event_paranoid`, seccomp, Windows and other platforms) the runtime silently writes `hw_counters_ok=0 hw_instructions=0 hw_cycles=0` and nothing else changes (no output, exit code unaffected). Raw files without these fields (older runtimes, Wasm32) read as unavailable.
   - Native frames and function-pointer / `PION_FLAG_DROP_OPS` `<drop_fn>` entries are hex PCs, symbolized offline from the executable's ELF64 `.symtab` / Mach-O `LC_SYMTAB` using the load slide `ANCHOR address − symtab address of pion_prof_anchor` (uniform for PIE, non-PIE and Mach-O executables);
@@ -2746,6 +2750,8 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
    "rc_reasons":[{"reason":"rc:arr_elem","count":300,"share_pct":60.0},{"reason":"rc:runtime_internal","count":100,"share_pct":20.0}],
    "top_alloc_sites":[{"site_id":"1001","fn":"app::hot","reason":"alloc:val_struct","pkg":"app","file":"src/hot.pion","line":14,"count":100,"bytes":4800,"share_pct":60.0}],
    "top_rc_sites":[{"site_id":"2001","fn":"app::hot","reason":"rc:arr_elem","pkg":"app","file":"src/hot.pion","line":22,"count":300,"share_pct":60.0}],
+   "runtime_alloc_top_sites":[{"fn":"app::hot","helper":"pion_str_concat","tag_name":"String","pkg":"app","file":"src/hot.pion","line":10,"count":30,"bytes":960,"share_pct":12.0}],
+   "runtime_rc_top_sites":[{"fn":"app::hot","helper":"pion_arr_push","tag_name":"String","pkg":"app","file":"src/hot.pion","line":10,"count":60,"share_pct":12.0}],
    "hints":[{"code":"H_STRING_ALLOC_STORM","severity":"high","target":"String","message":"...",
              "evidence":{"metric":"string_alloc_share_pct","value":71.2,"threshold":45.0,"samples":52000},
              "suggested_cmd":"pionc profile summary --sort alloc_bytes <profile.json>"}]}
@@ -2770,6 +2776,19 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     active on Native when `(prof_mask & 4) != 0`, i.e. `--profile=rc` / `--profile=all` / `--profile=alloc,rc`) attribute surviving compiler-emitted `pion_alloc*` and `pion_rc_{inc,dec}` calls after `cleanup_native_rc_ssa` (preserving static pair cancellation and immortal/NULL RC elimination) to codegen reasons (`alloc:val_struct`, `alloc:struct`, `alloc:scalar_tuple`, `alloc:tuple`, `alloc:flat_unbox`, `alloc:closure_env`, `alloc:option`, `alloc:result`, `alloc:enum`, `alloc:mut_cell`, `alloc:view`, `alloc:dyn_trait`;
     `rc:scope_drop`, `rc:arr_elem`, `rc:field`, `rc:call_arg`, `rc:closure_cap`, `rc:local_read`, `rc:other`) via profile-only `libpionrt_prof.a` wrappers (`pion_prof_*_site`, 63-bit FNV-1a site IDs, 16,384-slot lock-free table with 64-step bounded probe and `dropped_sites` overflow counter) and `#site:<id>\t<fn_sym>\t<reason>\t<pkg>\t<file>\t<line>` rows in `<bin>.syms`. Attribution covers compiler-emitted user/codegen sites;
     allocations and RC calls performed inside C runtime helpers (`pion_arr_push`, `pion_str_concat`, recursive drop cascades, etc.) are explicitly accounted for as residual `alloc:runtime_internal` / `rc:runtime_internal` rows against total managed allocation bytes and total RC operations (`inc + dec + atomic_inc + atomic_dec`), with user-site coverage reported in `alloc_attributed_pct` and `rc_attributed_pct`. Normal builds, bare `--profile` (`cpu,alloc`), `--profile=cpu`, and `--profile=alloc` never emit site tags or wrappers (byte-identical `.ssa`/`.o` and `+0 B` `libpionrt.a`).
+  - Site attribution counts as on when the raw file has `SITE` lines or, on Native, when the binary was built with `rc` (`build_modes & 4`, so it carries the site wrappers), even if its window saw only runtime-internal events (no `SITE` line: then `alloc:runtime_internal` / `rc:runtime_internal` are 100%).
+    Wasm32 and builds without `rc` (bare `--profile`, `--profile=alloc`) never emit the residual rows or the split below.
+  - `runtime_alloc_top_sites[]` / `runtime_rc_top_sites[]` (backward-compatible optional fields, empty when reading older reports;
+    filled only with site attribution on, the same runs as `alloc_reasons[]`) split `alloc:runtime_internal` / `rc:runtime_internal` by who caused them, from the `STACK alloc_rt` / `STACK rc_rt` stacks.
+    Each row is keyed by `(fn, helper, tag_name)`: `fn` is the first `category == "user"` frame (the top frame when there is none), with its `pkg` / `file` / `line` (definition line), told apart by raw symbol so two functions with the same pretty name stay two rows;
+    `helper` is the frame nearest below that user frame that is neither unresolved / foreign (`[external]`, libc;
+    runtime C functions named `pion_*` still count) nor allocator / RC / profiler glue (`pion_alloc*`, `pion_slab_*`, `pion_med_*`, `pion_rc_inc*`, `pion_rc_dec*`, `pion_prof_*`, any leading `_`), e.g. `pion_str_concat`, `pion_arr_new`, `pion_map_new` or `drop(app::Node)`;
+    with no user frame, the first non-glue frame from the top;
+    when only glue lies in between, the type tag name.
+    `share_pct` is relative to total managed alloc bytes (RC: total RC ops), like `alloc_reasons[]`;
+    with `sample_rate > 1` it is the row's part of the sampled runtime stacks times the `*:runtime_internal` share, so it does not depend on the sample rate, while `count` / `bytes` stay the sampled values.
+    Alloc rows are sorted by `bytes` (then `count`, `fn`, `helper`), RC rows by `count` (RC rows have no `bytes`), top 16 each.
+    `pionc profile summary` prints them under `Top Runtime Internal Alloc Sites:` (`file:line fn -> helper [Tag]  bytes=B (P%)  count=N`) and `Top Runtime Internal RC Sites:` (`... ops=N (P%)`).
 - **`hints[]`** — every hint has `{code, severity, target, message, evidence: {metric, value, threshold, samples}, suggested_cmd}`; all thresholds are hard gates to keep noise out:
   | `code` | Emitted when | `evidence.metric` |
   |---|---|---|

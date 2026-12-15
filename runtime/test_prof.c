@@ -70,6 +70,8 @@ typedef struct {
     uintptr_t cpu_pcs[4096];
     uint64_t stack_alloc_lines;
     uint64_t stack_rc_lines;
+    uint64_t stack_alloc_rt_lines;
+    uint64_t stack_rc_rt_lines;
     uint64_t stack_backing_lines;
     uint64_t stack_inuse_lines;
     uint64_t stack_inuse_count;
@@ -256,6 +258,8 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
                 out->stack_cpu_samples += (uint64_t)cnt;
             } else if (strcmp(kind, "alloc") == 0) out->stack_alloc_lines++;
             else if (strcmp(kind, "rc") == 0) out->stack_rc_lines++;
+            else if (strcmp(kind, "alloc_rt") == 0) out->stack_alloc_rt_lines++;
+            else if (strcmp(kind, "rc_rt") == 0) out->stack_rc_rt_lines++;
             else if (strcmp(kind, "backing") == 0) out->stack_backing_lines++;
             else if (strcmp(kind, "inuse") == 0) {
                 out->stack_inuse_lines++;
@@ -887,7 +891,9 @@ int main(int argc, char **argv) {
     }
     assert(p.type_lines > 0 && p.type_mismatch == 0);
     assert(p.saw_custom_drop_type == 1);
-    assert(p.stack_alloc_lines > 0 && p.stack_rc_lines > 0 && p.stack_backing_lines > 0);
+    /* No compiler site ids here: every alloc / RC stack is runtime-internal. */
+    assert(p.stack_alloc_lines == 0 && p.stack_rc_lines == 0);
+    assert(p.stack_alloc_rt_lines > 0 && p.stack_rc_rt_lines > 0 && p.stack_backing_lines > 0);
     assert(p.stack_inuse_lines == 0);
     unlink(path);
     printf("[1/10] exact conservation (split, arr_drop, read_file, tree d>64, realloc, map, MT, bytes): PASS\n");
@@ -983,6 +989,7 @@ int main(int argc, char **argv) {
     assert(p.saw_header && p.saw_meta1 && p.modes == 0);
     assert(p.cpu_samples == 0 && p.stack_cpu_lines == 0);
     assert(p.stack_alloc_lines == 0 && p.stack_rc_lines == 0 && p.stack_inuse_lines == 0);
+    assert(p.stack_alloc_rt_lines == 0 && p.stack_rc_rt_lines == 0);
     assert(p.reserved_bytes == 0 && p.peak_reserved_bytes == 0);
     unlink(path);
     printf("[8/10] modes=0 (no SIGPROF handler, timer or samples): PASS\n");
@@ -1037,6 +1044,11 @@ int main(int argc, char **argv) {
         }
     }
     assert(seen_wide && seen_1002 && seen_2001 && seen_3001);
+    /* Site-attributed events flush as `STACK alloc` / `STACK rc`; the
+     * unattributed pion_alloc / pion_rc_* and the drop cascade's child dec
+     * (prof_sid == 0) as `STACK alloc_rt` / `STACK rc_rt`. */
+    assert(p.stack_alloc_lines >= 1 && p.stack_alloc_rt_lines >= 1);
+    assert(p.stack_rc_lines >= 1 && p.stack_rc_rt_lines >= 1);
     unlink(path);
     printf("[11/12] per-site 63-bit alloc/rc attribution, NULL safety, reset and drop isolation: PASS\n");
 
