@@ -157,7 +157,7 @@ int32_t pion_fs_test_make_junction(const char *target, const char *link) {
  *      winerr=5 + ntstatus=0xC0000056; hook closes h_hold on attempt==0;
  *      pion_fs_std_open retries past delete-pending -> NotFound (2), hook_calls==1.
  *  1b. pion_fs_std_open on persistent delete-pending: hook counts only ->
- *      PermissionDenied (5), hook_calls==8.
+ *      PermissionDenied (5), hook_calls==12.
  *  1c. pion_fs_std_rename(..., replace=1) over transient delete-pending target:
  *      hook closes h_hold on attempt==0 -> rename succeeds (0), hook_calls==1.
  *  2.  Genuine read-only STATUS_ACCESS_DENIED: raw CreateFileW asserts
@@ -289,7 +289,7 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
         goto done;
     }
 
-    /* 1b. pion_fs_std_open: persistent STATUS_DELETE_PENDING -> PermissionDenied (5), hook_calls == 8. */
+    /* 1b. pion_fs_std_open: persistent STATUS_DELETE_PENDING -> PermissionDenied (5), hook_calls == 12. */
     HANDLE h_held = CreateFileW(w2, GENERIC_READ | GENERIC_WRITE | DELETE, share_all, NULL,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h_held == INVALID_HANDLE_VALUE) {
@@ -318,7 +318,8 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
     fprintf(stderr, "std/fs test: 1b persistent open -> kind=%lld winerr=%lld hook_calls=%d\n",
             (long long)kind2, (long long)code2, g_dp_hook_calls);
     fflush(stderr);
-    if (kind2 != PION_IOERR_PERMISSION_DENIED || code2 != ERROR_ACCESS_DENIED || g_dp_hook_calls != 8) {
+    if (kind2 != PION_IOERR_PERMISSION_DENIED || code2 != ERROR_ACCESS_DENIED || g_dp_hook_calls != 12 ||
+        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (STATUS_DELETE_PENDING) (winerr=5)")) {
         rc = -23;
         goto done;
     }
@@ -410,7 +411,8 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
     fprintf(stderr, "std/fs test: 2 genuine STATUS_ACCESS_DENIED probe=(winerr=%lu, ntstatus=0x%08x) -> kind=%lld winerr=%lld hook_calls=%d\n",
             (unsigned long)ro_err, ro_nts, (long long)kr, (long long)cr, g_dp_hook_calls);
     fflush(stderr);
-    if (kr != PION_IOERR_PERMISSION_DENIED || cr != ERROR_ACCESS_DENIED || g_dp_hook_calls != 0) {
+    if (kr != PION_IOERR_PERMISSION_DENIED || cr != ERROR_ACCESS_DENIED || g_dp_hook_calls != 0 ||
+        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (winerr=5)")) {
         rc = -35;
         goto done;
     }
