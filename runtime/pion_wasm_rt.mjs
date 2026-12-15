@@ -3705,8 +3705,35 @@ export async function runPionTestBatch(argv, fs, timed = false) {
   return 0;
 }
 
+// In eval/print mode argv[1] is user data, even when it names this module.
+// Older Node versions lack import.meta.main, so check interpreter flags there.
+function isNodeEvalInvocation(execArgv) {
+  if (!Array.isArray(execArgv)) return false;
+  const takesValue = new Set([
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "-C", "--conditions", "--input-type", "--title", "--redirect-warnings",
+    "--diagnostic-dir", "--env-file", "--env-file-if-exists",
+  ]);
+  for (let i = 0; i < execArgv.length; i++) {
+    const arg = execArgv[i];
+    if (arg === "--") break;
+    if (takesValue.has(arg)) {
+      i++;
+      continue;
+    }
+    if (/^--(?:eval|print)(?:=|$)/.test(arg) || /^-[a-zA-Z]*[ep][a-zA-Z]*$/.test(arg)) return true;
+  }
+  return false;
+}
+
 // CLI Runner: `node runtime/pion_wasm_rt.mjs <app.wasm> [args...]`
-if (IS_NODE_ENV && process.argv[1]) {
+const isCliEntry =
+  IS_NODE_ENV &&
+  Boolean(process.argv[1]) &&
+  (typeof import.meta.main === "boolean"
+    ? import.meta.main
+    : !isNodeEvalInvocation(process.execArgv));
+if (isCliEntry) {
   const urlMod = getBuiltin("node:url");
   const pathMod = getBuiltin("node:path");
   const fsMod = getBuiltin("node:fs");
