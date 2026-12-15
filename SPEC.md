@@ -3132,6 +3132,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   The CAS root defaults to `$PION_CACHE_DIR` / `~/.cache/pion/cas`;
   the git cache to `--git-dir` > `$PION_GIT_CACHE_DIR` > `$PION_DEP_CACHE_DIR/git` > `<--cache-dir>/git` (only when `--cache-dir` is given) > the default chain of `pionc cache stats`;
   both go through the same `..`/symlink validation as `cache stats`/`clear --all`. **Always removed** (per-process, never reusable): dead `pins/` sessions (live kernel-locked ones are kept, and the keys they pin are protected from every removal below), stale `ssa_tmp/` / `ws_stage/` / `priv_obj/` stages (`.gc.lock` + per-stage `.lock` protocol;
+  a `.pion_ws.*` directory whose `.lock` can be taken goes at once, whatever its pid or age, and one whose `.lock` is held always stays;
+  a `.pion_ws.*` without a `.lock` and a `.reaping.*` go once 60 s old;
+  with no live peer CAS session — re-checked after `index.tsv.lock` is released — they go at once when the pid in their name is gone or there is none (what a run killed seconds before left), and so does any other name `pionc` does not create there;
+  a live pid only keeps such an entry from going early, never past the 60 s;
+  an entry is never followed: a symlink is unlinked and counts nothing;
   the root goes when empty), unheld `inflight/` single-flight locks (only when no live peer CAS session exists), `.pion_ld.*` / `.pion_ws.*` / `.reaping.*` / `*.tmp.*` leftovers in the CAS root and every bucket, `ssa/` included (only when no live peer CAS session exists — re-checked under `index.tsv.lock` for each directory — and kept at any age otherwise), the bare git mirrors `repos/<sha256>.git` and `repos-v2/<sha256>.git` (each under a non-blocking `trylock(<repo>.flock)`, moved into a locked `trash/` stage and deleted outside all locks;
   `.flock` files stay;
   a build then reuses `checkouts/<rev>` / `sparse/<rev>` without any fetch, `--offline` included), stale `trash/` stages, superseded `sparse/<rev>` and `*.tmp.*` checkout leftovers.
