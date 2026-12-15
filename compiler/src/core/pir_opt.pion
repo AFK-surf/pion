@@ -491,7 +491,7 @@ fn pir_is_inline_op_builtin(bn : String) -> Bool {
   bn == "Pion.FixedArray.length" ||
   bn == "Pion.ImmArray.length" ||
   bn == "Pion.String.length" ||
-  bn == "Pion.String.code_unit_at" ||
+  bn == "Pion.String.code_unit_at" || bn == "Pion.String.get" ||
   bn == "Pion.Bytes.length" ||
   bn == "Pion.Bytes.get" ||
   bn == "Pion.ImmBytes.length" ||
@@ -2576,6 +2576,7 @@ fn pir_match_while_loop(body : LBlock) -> Option[PirWhileMatch] {
 ///|
 struct PirBceGuard {
   arr : String
+  base : String
   scale : Int64
   offset : Int64
   width : Int64
@@ -2583,39 +2584,42 @@ struct PirBceGuard {
 }
 
 ///|
-/// Resolves `e` to a linear index `(iv, scale, offset)` over `lin_env`, where
-/// `1 <= scale <= 16` and `0 <= offset <= 2147483647`.
+/// Resolve to (base, scale, offset) for the current iv. Base candidates
+/// must be validated against the entire loop before installing any proof.
 fn pir_resolve_lin_idx(
   e : LExpr,
+  iv : String,
   lin_env : Map[String, (String, Int64, Int64)],
 ) -> Option[(String, Int64, Int64)] {
   match e {
-    LVar(v, TInt) => Some(lin_env.get(v).unwrap_or((v, 1L, 0L)))
-    LBin("+", l, r, _) => {
-      let (k_opt, sub) = match pir_const_i64_of(r) {
-        Some(k) => (Some(k), l)
-        None => (pir_const_i64_of(l), r)
+    LVar(v, TInt) => if v == iv { Some(("", 1L, 0L)) } else { lin_env.get(v) }
+    LBin("+", l, r, TInt) => {
+      let (lin, term) = match pir_resolve_lin_idx(l, iv, lin_env) {
+        Some(x) => (x, r)
+        None => match pir_resolve_lin_idx(r, iv, lin_env) {
+          Some(x) => (x, l)
+          None => return None
+        }
       }
-      match k_opt {
-        Some(k) if k >= 0L && k <= 2147483647L =>
-          match pir_resolve_lin_idx(sub, lin_env) {
-            Some((iv, sc, off)) if off + k <= 2147483647L => Some((iv, sc, off + k))
-            _ => None
-          }
-        _ => None
+      let (base, sc, off) = lin
+      match term {
+        LVar(v, TInt) if v != iv && base == "" && !lin_env.contains(v) => Some((v, sc, off))
+        _ => match pir_const_i64_of(term) {
+          Some(k) if k >= 0L && k <= 2147483647L - off => Some((base, sc, off + k))
+          _ => None
+        }
       }
     }
-    LBin("*", l, r, _) => {
-      let (sc_opt, sub) = match pir_const_i64_of(r) {
-        Some(sc) => (Some(sc), l)
-        None => (pir_const_i64_of(l), r)
+    LBin(op, l, r, TInt) if op == "*" || op == "<<" => {
+      let (sc, sub) = match pir_const_i64_of(r) {
+        Some(k) if op == "<<" && k >= 1L && k <= 4L => (1L << k, l)
+        Some(k) if op == "*" => (k, l)
+        None if op == "*" => (pir_const_i64_of(l).unwrap_or(0L), r)
+        _ => return None
       }
-      match sc_opt {
-        Some(sc) if sc >= 1L && sc <= 16L =>
-          match pir_resolve_lin_idx(sub, lin_env) {
-            Some((iv, sc0, off0)) if sc0 == 1L && off0 == 0L => Some((iv, sc, 0L))
-            _ => None
-          }
+      if sc < 1L || sc > 16L { return None }
+      match pir_resolve_lin_idx(sub, iv, lin_env) {
+        Some(("", factor, off)) if factor == 1L && off == 0L => Some(("", sc, 0L))
         _ => None
       }
     }
@@ -2624,8 +2628,16 @@ fn pir_resolve_lin_idx(
 }
 
 ///|
-fn pir_bce_guard_key(arr : String, iv : String, scale : Int64, offset : Int64, width : Int64) -> String {
-  let k = arr + ":" + iv + ":" + scale.to_string() + ":" + offset.to_string()
+/// Integer shifts lower to fallible calls, even for a literal count.
+fn pir_bce_track_shift(n : String, args : Array[LArg], iv : String, env : Map[String, (String, Int64, Int64)], muts : Map[String, Bool]) -> Unit {
+  if n == "" || muts.contains(n) || args.length() != 2 { return }
+  let e = LBin("<<", pir_arg_expr(args[0]), pir_arg_expr(args[1]), TInt)
+  match pir_resolve_lin_idx(e, iv, env) { Some(lin) => env.set(n, lin); None => () }
+}
+
+///|
+fn pir_bce_guard_key(arr : String, iv : String, base : String, scale : Int64, offset : Int64, width : Int64) -> String {
+  let k = arr + ":" + iv + ":" + scale.to_string() + ":" + offset.to_string() + (if base == "" { "" } else { "+@" + base })
   if width <= 1L { k } else { k + ":w" + width.to_string() }
 }
 
@@ -2639,7 +2651,7 @@ fn pir_is_bce_index_builtin(bname : String) -> Bool {
   bname == "Pion.Bytes.get" ||
   bname == "Pion.Bytes.set" ||
   bname == "Pion.ImmBytes.get" ||
-  bname == "Pion.String.code_unit_at" ||
+  bname == "Pion.String.code_unit_at" || bname == "Pion.String.get" ||
   pir_is_view_get_builtin(bname)
 }
 
@@ -2650,7 +2662,7 @@ fn pir_is_view_get_builtin(bname : String) -> Bool {
 }
 
 ///|
-/// Collects all BCE-eligible linear index accesses `(arr, iv * scale + offset)`
+/// Collects all BCE-eligible linear index accesses `(arr, base + iv * scale + offset)`
 /// across `blk` for hoisted containers in `hoisted_arr_hdrs`.
 fn pir_collect_bce_guards_block(
   blk : LBlock,
@@ -2666,15 +2678,13 @@ fn pir_collect_bce_guards_block(
     match blk.stmts[i] {
       LSLet(n, TInt, e) =>
         if !mut_vars.contains(n) {
-          match pir_resolve_lin_idx(e, lin_env) {
-            Some((riv, sc, off)) =>
-              if riv == iv {
-                lin_env.set(n, (riv, sc, off))
-              }
+          match pir_resolve_lin_idx(e, iv, lin_env) {
+            Some(lin) => lin_env.set(n, lin)
             None => ()
           }
         }
-      LSCall(_, _, CBuiltin(bname), args, _, _, _) => {
+      LSCall(n, _, CBuiltin(bname), args, _, is_assign, _) => {
+        if bname == "Pion.I32.shl" && !is_assign { pir_bce_track_shift(n, args, iv, lin_env, mut_vars) }
         let rd_w = if args.length() == 2 { pir_bytes_read_builtin_width(bname) } else { 0 }
         let wr_w = if args.length() == 3 { pir_bytes_write_builtin_width(bname) } else { 0 }
         if (rd_w > 0 || wr_w > 0 || pir_is_bce_index_builtin(bname)) && args.length() >= 2 {
@@ -2683,18 +2693,18 @@ fn pir_collect_bce_guards_block(
             (AVal(ae), AVal(idx_e)) => {
               let aname = pir_container_key(ae)
               if aname.length() > 0 && hoisted_arr_hdrs.contains(aname) {
-                match pir_resolve_lin_idx(idx_e, lin_env) {
-                  Some((riv, sc, off)) if riv == iv => {
+                match pir_resolve_lin_idx(idx_e, iv, lin_env) {
+                  Some((base, sc, off)) => {
                     // A writable-`Bytes` guard (`width = 0`): the fast loop drops `b[i] = v`'s read-only test.
                     let rw_k = aname + "#cap"
                     if (bname == "Pion.Bytes.set" || wr_w > 0) && hoisted_arr_hdrs.contains(rw_k) && !seen.contains(rw_k) {
                       seen.set(rw_k, true)
-                      guards.push(PirBceGuard::{ arr: rw_k, scale: 1L, offset: 0L, width: 0L, key: rw_k })
+                      guards.push(PirBceGuard::{ arr: rw_k, base: "", scale: 1L, offset: 0L, width: 0L, key: rw_k })
                     }
-                    let k = pir_bce_guard_key(aname, iv, sc, off, width)
+                    let k = pir_bce_guard_key(aname, iv, base, sc, off, width)
                     if !seen.contains(k) {
                       seen.set(k, true)
-                      guards.push(PirBceGuard::{ arr: aname, scale: sc, offset: off, width: width, key: k })
+                      guards.push(PirBceGuard::{ arr: aname, base: base, scale: sc, offset: off, width: width, key: k })
                     }
                   }
                   _ => ()
