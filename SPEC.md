@@ -812,9 +812,11 @@ bench "bench name" {
   - `match scrutinee { Pat [if guard_cond] => expr, ... }` (supports arbitrarily nested tuple, variant, literal, constant, and wildcard patterns such as `Some((a, b))`, `Ok((a, (b, c)))`, `(Some((a, b)), None)`, `Some((1, b))`, `MATCH`, `pkg::MATCH`;
     bare uppercase `NAME` and two-segment `pkg::NAME` without parentheses resolve as package-level constant patterns when not matching an enum variant — for `Option`/`Result` scrutinees variants always apply, for `enum` scrutinees variants take precedence over same-typed unit-enum constants, and for other concrete scrutinees constant patterns are allowed for `Int`/`Int64`/`UInt`/`UInt64`/`Byte`/`Int8`/`Char`/`Bool`/`String`/`StrView`/unit `enum` while `.NAME`, `NAME()`, `A::B::C`, `Double`/`Float`, `TParam` scrutinees, non-scalar constants, or undefined uppercase names fail closed with `E_TYPE_MISMATCH`;
     constant patterns are treated as refutable non-exhaustive literals (compile-time scalar `Int`/`Byte`/`Char`/`Int8` constants and `UInt` constants in `0..=2147483647` — literals, same-scope constant chains, and `Int` expressions over `+`, `-`, `*`, `|`, `&`, `^`, `<<`, `>>`, and unary `-` — defined in the same compilation unit, or same package in whole-package builds, participate in integer switch lowering: dense Native `jtbl` up to span 256 at >=50% density and BST otherwise or on Wasm32, while cross-unit and cross-package constants load their global symbol to preserve unit-stub CAS isolation);
-    an integer literal pattern is an optional `-` followed by one unsuffixed integer literal token (`-1`, `- 0x80000000`;
-    whitespace between them does not count, and there is no parenthesized form), matching an `Int` / `Int64` / `UInt` / `UInt64` scrutinee, whose type it takes and whose range it must fit (§3.1 Literals);
-    a suffixed literal (`1U`, `5L`) in a pattern is `E_PARSE` and an `Int8` scrutinee takes no integer literal pattern (`E_TYPE_MISMATCH`), both current limits;
+    an integer literal pattern is an optional `-` followed by one integer literal token (`-1`, `- 0x80000000`, `1U`, `-5L`, `0UL`;
+    whitespace between the sign and the token does not count, and there is no parenthesized form).
+    An unsuffixed literal takes the scrutinee's type (`Int`, `Int64`, `UInt`, `UInt64` or `Int8`).
+    The suffixes `L`, `U` and `UL` require an `Int64`, `UInt` and `UInt64` scrutinee respectively (`E_TYPE_MISMATCH` on mismatch).
+    The literal must fit that type (§3.1 Literals);
     exhaustive checking required on `enum`, `Bool`, `Option`, `Result`, and tuples;
     irrefutable tuple patterns satisfy exhaustiveness while refutable sub-patterns inside a variant require a fallback arm;
     wildcard `_` allowed;
