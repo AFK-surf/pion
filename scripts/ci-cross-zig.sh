@@ -23,7 +23,9 @@
 #     Zig's cache.
 # Time bounds (CI): a cold MinGW build is ~40 s (up to ~95 s on a slow
 # runner). PION_CI_ZIG_MISS=skip (pull requests) never builds a library: a
-# cache miss ends the step as SKIPPED. PION_CI_ZIG_DEADLINE=<epoch seconds>
+# link whose libraries are cached under other linker flags (pionc changed its
+# link line) links from them and must pass; any other cache miss ends the
+# step as SKIPPED. PION_CI_ZIG_DEADLINE=<epoch seconds>
 # is when the job must be done with Zig (the steps after it fit in the rest
 # of the job's time limit): a cold library build starts only until 45 s
 # before it (PION_CI_ZIG_START_BY), and the step is killed at it; killed
@@ -100,7 +102,7 @@ fi
 if [ -n "${PION_CI_ZIG_LIBCACHE:-}" ]; then
   mkdir -p "$PION_CI_ZIG_LIBCACHE" "$CACHE-shim"
   # (.new-*: an entry being verified when a step was killed.)
-  rm -rf "$PION_CI_ZIG_LIBCACHE/.skipped" "$PION_CI_ZIG_LIBCACHE"/.new-*
+  rm -rf "$PION_CI_ZIG_LIBCACHE/.skipped" "$PION_CI_ZIG_LIBCACHE/.same-libs-failed" "$PION_CI_ZIG_LIBCACHE"/.new-*
   cat > "$CACHE-shim/zig" <<SHIM
 #!/bin/sh
 case "\$1" in
@@ -126,9 +128,16 @@ bounded() {
 }
 # skipped_or_fail <what> <status>: prints the SKIPPED line and returns 0 when
 # the step stopped on a cache miss it may not fill, or ran out of time after
-# a cold build in this job; otherwise returns the status.
+# a cold build in this job; otherwise returns the status. A link that failed
+# from an entry with the same libraries (scripts/ci-zig-libcache.py: the link
+# line changed) is never SKIPPED, whatever another target did.
 skipped_or_fail() {
   rm -rf "${PION_CI_ZIG_LIBCACHE:-/nonexistent}"/.new-*
+  if [ -f "${PION_CI_ZIG_LIBCACHE:-/nonexistent}/.same-libs-failed" ]; then
+    echo "FAIL: $1: $(head -1 "$PION_CI_ZIG_LIBCACHE/.same-libs-failed")" >&2
+    [ "$2" != 0 ] || return 1
+    return "$2"
+  fi
   if [ -f "${PION_CI_ZIG_LIBCACHE:-/nonexistent}/.skipped" ]; then
     echo "SKIPPED: $1 ($(head -1 "$PION_CI_ZIG_LIBCACHE/.skipped"))"
     return 0

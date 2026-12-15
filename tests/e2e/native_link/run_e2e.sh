@@ -281,7 +281,7 @@ fi
 
 # libm only as needed (Linux ELF): the runtime's libm wrappers are their own
 # member pion_math.o of libpionrt.a and pionc links
-# `-Wl,--push-state,--as-needed -lm -Wl,--pop-state`, so a program (or a
+# `-Wl,--as-needed -lm -Wl,--no-as-needed`, so a program (or a
 # cdylib) that reaches no libm function records no `DT_NEEDED libm.so.6`, while
 # one that does (the runtime's `math_*` builtins, or a direct libm call such as
 # `Double::pow`) links and runs with it.
@@ -343,12 +343,18 @@ double pion_math_sin(double x);
 int64_t lm_ext_sin(void) { return (int64_t)(pion_math_sin(1.0) * 1000000.0); }
 C
   "$CC_BIN" -O2 -fPIC -c "$LM_DIR/ext.c" -o "$LM_DIR/ext.o"
-  for LM_KIND in objects libs; do
+  # `asneeded`: `flags` leave `--as-needed` on, so pionc adds a plain `-lm`
+  # (the state it would otherwise set and restore by hand).
+  for LM_KIND in objects libs asneeded; do
     LM_PKG="$LM_DIR/pkg_$LM_KIND"
     mkdir -p "$LM_PKG/src" "$LM_PKG/vendor"
     if [ "$LM_KIND" = objects ]; then
       cp "$LM_DIR/ext.o" "$LM_PKG/vendor/ext.o"
       LM_LINK='objects = ["vendor/ext.o"]'
+    elif [ "$LM_KIND" = asneeded ]; then
+      cp "$LM_DIR/ext.o" "$LM_PKG/vendor/ext.o"
+      LM_LINK='objects = ["vendor/ext.o"]
+flags = ["-Wl,--as-needed"]'
     else
       rm -f "$LM_PKG/vendor/liblmext.a"
       ar rcs "$LM_PKG/vendor/liblmext.a" "$LM_DIR/ext.o"
