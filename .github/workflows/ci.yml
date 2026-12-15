@@ -271,37 +271,52 @@ jobs:
 
       - name: Enforce CI policy & constitution invariant linters
         run: |
-          # The setup-pion toolchain section (fetch/publish/status against local mocks) mostly waits
-          # on timeouts and spawns: it runs beside the single-threaded linters, joined at the end.
-          TC_LOG="${RUNNER_TEMP:-/tmp}/setup-pion-toolchain.log"
-          ( PION_SETUP_TEST_ONLY=toolchain PION_SETUP_TEST_DEADLINE_S=100 sh scripts/test-setup-pion-ci.sh > "$TC_LOG" 2>&1 ) &
-          TC_PID=$!
-          sh scripts/check-ci-policy.sh \
-            --default-branch main --forbid-pr-cache-save \
-            --isolate-write-jobs ci.yml:toolchain-publish=ee31e9e3e5660fdc6daa17e041f9365ff0a5558ddcc7b2f274bb854004d6b151 \
-            --allow-legacy-shard macos-lanes.yml:macos-arm64-e2e=3 \
-            --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
-          sh scripts/check-ci-policy.sh --self-test
-          python3 scripts/ci-changes.py check-workflow .github/workflows/ci.yml
-          python3 scripts/ci-changes.py self-test
-          python3 scripts/ci-required.py self-test
-          sh scripts/test-ci-zig-libcache.sh
-          sh scripts/check-std-csrc-warnings.sh
-          sh scripts/test-docs-index-merge.sh
-          python3 scripts/e2e-shards.py check
-          PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh
-          sh scripts/check-invariants.sh
-          sh scripts/check-invariants.sh --self-test
-          python3 scripts/spec-linebreak.py --check
-          sh scripts/test-bg-tasks.sh
-          tc_rc=0
-          wait "$TC_PID" || tc_rc=$?
-          cat "$TC_LOG"
-          rm -f "$TC_LOG"
-          if [ "$tc_rc" -ne 0 ]; then
-            echo "::error title=setup-pion toolchain tests failed::see the log above"
-            exit 1
-          fi
+          # Independent read-only checks. Keep the toolchain mocks in flight
+          # alongside the linters and always report every failed group.
+          set -e
+          logs=$(mktemp -d)
+          trap 'wait; rm -rf "$logs"' EXIT
+          pids=()
+          labels=()
+          start_check() {
+            labels+=("$1")
+            "check_$1" > "$logs/$1" 2>&1 &
+            pids+=("$!")
+          }
+          check_toolchain() { PION_SETUP_TEST_ONLY=toolchain PION_SETUP_TEST_DEADLINE_S=100 sh scripts/test-setup-pion-ci.sh; }
+          check_setup() { PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh; }
+          check_zig() { sh scripts/test-ci-zig-libcache.sh; }
+          check_csrc() { sh scripts/check-std-csrc-warnings.sh; }
+          check_invariants() { sh scripts/check-invariants.sh; }
+          check_policy() {
+            sh scripts/check-ci-policy.sh \
+              --default-branch main --forbid-pr-cache-save \
+              --isolate-write-jobs ci.yml:toolchain-publish=ee31e9e3e5660fdc6daa17e041f9365ff0a5558ddcc7b2f274bb854004d6b151 \
+              --allow-legacy-shard macos-lanes.yml:macos-arm64-e2e=3 \
+              --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
+            sh scripts/check-ci-policy.sh --self-test
+            python3 scripts/ci-changes.py check-workflow .github/workflows/ci.yml
+            python3 scripts/ci-changes.py self-test
+            python3 scripts/ci-required.py self-test
+            sh scripts/test-docs-index-merge.sh
+            python3 scripts/e2e-shards.py check
+            sh scripts/check-invariants.sh --self-test
+            python3 scripts/spec-linebreak.py --check
+            sh scripts/test-bg-tasks.sh
+          }
+          for check in toolchain setup zig csrc invariants policy; do
+            start_check "$check"
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            label=${labels[i]}
+            if ! wait "${pids[i]}"; then
+              echo "::error title=$label checks failed::see the log below"
+              failed=1
+            fi
+            cat "$logs/$label"
+          done
+          exit "$failed"
 
       - name: test-linux (--bootstrap-only)
         env:

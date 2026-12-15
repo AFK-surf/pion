@@ -252,6 +252,9 @@ FP_ASM_PID=""
 K1X_PID=""
 CORE_PID=""
 SAN_BG_PID=""
+RT_PROF_PID=""
+PROF_OBJ_PID=""
+MATH_PROF_PID=""
 CC_PROF_PID=""
 CC_RT_PID=""
 CC_REAP_PID=""
@@ -261,6 +264,7 @@ CC_HOOKS_AR_PID=""
 CC_SIMD_PID=""
 cleanup() {
   bg_kill "$P98_PID" "$FP_ASM_PID" "$K1X_PID" "$CORE_PID" "$SAN_BG_PID" \
+    "$RT_PROF_PID" "$PROF_OBJ_PID" "$MATH_PROF_PID" \
     "$CC_PROF_PID" "$CC_RT_PID" "$CC_REAP_PID" "$CC_HOOKS_PID" "$CC_ADJ_PID" "$CC_HOOKS_AR_PID" "$CC_SIMD_PID"
   rm -rf "$TMP_DIR"
 }
@@ -299,7 +303,17 @@ uname -a
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 
 echo "=== [2/6] Build libpionrt.a / libpionrt_cli.a ==="
-CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+# Join one build and clear its PID before cleanup can stop the rest.
+build_join() {
+  _build_rc=0
+  bg_join "$1" "$2" || _build_rc=$?
+  eval "$3="
+  if [ "$_build_rc" -ne 0 ]; then
+    echo "FAIL: build ($2)" >&2
+    exit 1
+  fi
+}
+
 
 PROF_FP_FLAGS="-fno-omit-frame-pointer"
 if "$CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
@@ -308,9 +322,16 @@ fi
 if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
   PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
 fi
-"$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
-"$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
-"$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"
+bg_start "$TMP_DIR/rt_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
+RT_PROF_PID="$BG_PID"
+bg_start "$TMP_DIR/prof_obj.log" "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
+PROF_OBJ_PID="$BG_PID"
+bg_start "$TMP_DIR/math_prof.log" "$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"
+MATH_PROF_PID="$BG_PID"
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+build_join "$RT_PROF_PID" "$TMP_DIR/rt_prof.log" RT_PROF_PID
+build_join "$PROF_OBJ_PID" "$TMP_DIR/prof_obj.log" PROF_OBJ_PID
+build_join "$MATH_PROF_PID" "$TMP_DIR/math_prof.log" MATH_PROF_PID
 rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
 ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
 ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
@@ -327,11 +348,11 @@ bg_start "$TMP_DIR/cc_prof.log" "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS 
   "$RT_DIR/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof_linux"
 CC_PROF_PID="$BG_PID"
 bg_start "$TMP_DIR/cc_rt.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
+  "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_linux"
 CC_RT_PID="$BG_PID"
 # Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
 bg_start "$TMP_DIR/cc_reap.log" "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
+  "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap_linux"
 CC_REAP_PID="$BG_PID"
 # Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
 bg_start "$TMP_DIR/cc_hooks.log" "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
@@ -360,26 +381,18 @@ CC_HOOKS_AR_PID="$BG_PID"
 bg_start "$TMP_DIR/cc_simd.log" "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
   "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
 CC_SIMD_PID="$BG_PID"
-# Join one build: print its log, stop at the first failure (cleanup stops the rest).
-t3_join() {
-  _t3_pid="$1"
-  _t3_log="$2"
-  bg_join "$_t3_pid" "$_t3_log" || { echo "FAIL: [3/6] build ($_t3_log)" >&2; exit 1; }
-  eval "$3="
-}
-
 # Barrier: every build is joined before any test runs, so no compiler is left
 # running behind a test or competes with the SIGPROF and MT tests for CPU.
-t3_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
-t3_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
-t3_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
-t3_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
-t3_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
-t3_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
-t3_join "$CC_SIMD_PID" "$TMP_DIR/cc_simd.log" CC_SIMD_PID
+build_join "$CC_PROF_PID" "$TMP_DIR/cc_prof.log" CC_PROF_PID
+build_join "$CC_RT_PID" "$TMP_DIR/cc_rt.log" CC_RT_PID
+build_join "$CC_REAP_PID" "$TMP_DIR/cc_reap.log" CC_REAP_PID
+build_join "$CC_HOOKS_PID" "$TMP_DIR/cc_hooks.log" CC_HOOKS_PID
+build_join "$CC_ADJ_PID" "$TMP_DIR/cc_adj.log" CC_ADJ_PID
+build_join "$CC_HOOKS_AR_PID" "$TMP_DIR/cc_hooks_ar.log" CC_HOOKS_AR_PID
+build_join "$CC_SIMD_PID" "$TMP_DIR/cc_simd.log" CC_SIMD_PID
 "$OUT_DIR/test_prof_linux"
 sh "$RT_DIR/test_prof_signal.sh" "$OUT_DIR/test_prof_linux"
-# test_rt links pion_cli.c, whose constructor opts the process into THP as it
+# test_rt links pion_cli.o, whose constructor opts the process into THP as it
 # does pionc: the functional runs take the user-program default
 # (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
 if ! PION_NO_THP=1 "$OUT_DIR/test_rt_linux" > "$TMP_DIR/test_rt.out" 2>&1; then

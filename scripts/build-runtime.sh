@@ -451,6 +451,10 @@ CLAIM_RTO=""
 CLAIM_CLIO=""
 CLAIM_SIMDO=""
 cleanup() {
+  # Drain outstanding compiler drivers (and their children) before removing
+  # their outputs, including on interruption during launch or wait.
+  trap '' INT TERM
+  wait || true
   rm -rf "$WORK_DIR"
   [ -z "$CLAIM_RT" ] || rmdir "$CLAIM_RT" 2>/dev/null || true
   [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
@@ -555,41 +559,6 @@ RT_OBJ="$WORK_DIR/pion_rt.o"
 # that call one: on ELF, the rest get no `DT_NEEDED libm.so.6` (pionc links
 # `-lm` as needed). Same flags as pion_rt.o.
 MATH_OBJ="$WORK_DIR/pion_math.o"
-set -f
-# shellcheck disable=SC2086
-"$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$RT_OBJ"
-# shellcheck disable=SC2086
-"$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_math.c" -o "$MATH_OBJ"
-set +f
-
-for _rt_member in "$RT_OBJ" "$MATH_OBJ"; do
-  if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
-    strip -x "$_rt_member"
-  elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "$_rt_member"
-  fi
-  # Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
-  # headers are deterministic regardless of the caller's umask, while output files
-  # still respect the caller's umask.
-  chmod 0644 "$_rt_member"
-done
-
-RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
-rm -f "$RT_LIB_TMP"
-pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$MATH_OBJ"
-
-LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
-# The archive size is printed, not gated: its section headers, symbol table and
-# relocations are never linked into a program. What a program pays for is gated
-# below (the runtime's code + read-only data: both members) and by the `hello` row.
-echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
-if [ "$SIZE_GATE" -eq 1 ]; then
-  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$MATH_OBJ" || {
-    rm -f "$RT_LIB_TMP"
-    exit 1
-  }
-fi
-
 # SHA-256 of stdin as 64 lowercase hex ("" without a hashing tool).
 pion_sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -627,14 +596,6 @@ if [ "$BUILD_CLI" -eq 1 ]; then
     *[!0-9a-f]*|"") ;;
     *) [ "${#CLI_SRC_ID}" -eq 64 ] && CLI_ID_DEF="-DPION_CLI_SRC_ID=\"$CLI_SRC_ID\"" ;;
   esac
-  set -f
-  # shellcheck disable=SC2086
-  "$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
-  set +f
-  chmod 0644 "$CLI_OBJ"
-  CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
-  rm -f "$CLI_LIB_TMP"
-  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
 fi
 
 SIMD_OBJ=""
@@ -662,10 +623,97 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
     fi
     SIMD_FLAGS="${SIMD_FLAGS:+$SIMD_FLAGS }$_f"
   done
-  set -f
+fi
+
+# Only compilation overlaps. Keep flags, diagnostics and archive order
+# deterministic regardless of which translation unit finishes first.
+compile_pids=""
+compile_unit() {
+  _unit=$1
+  shift
+  "$CC" "$@" -Wall -Wextra -Werror -c "$RT_DIR/$_unit.c" -o "$WORK_DIR/$_unit.o" > "$WORK_DIR/$_unit.log" 2>&1 &
+  compile_pids="$compile_pids $!:$_unit"
+}
+
+set -f
+# shellcheck disable=SC2086
+compile_unit pion_rt $RT_FLAGS $PION_RT_EXTRA_CFLAGS
+# shellcheck disable=SC2086
+compile_unit pion_math $RT_FLAGS $PION_RT_EXTRA_CFLAGS
+if [ "$BUILD_CLI" -eq 1 ]; then
   # shellcheck disable=SC2086
-  "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_simd.c" -o "$SIMD_OBJ"
-  set +f
+  compile_unit pion_cli $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF
+fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  # shellcheck disable=SC2086
+  compile_unit pion_simd $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS
+  SIMD_MEMBERS=""
+  # Separate archive members (one per optional kernel family) so a binary
+  # links only the members whose symbols it references (+0 B otherwise).
+  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes; do
+    [ -f "$RT_DIR/$_simd_member.c" ] || continue
+    SIMD_MEMBERS="$SIMD_MEMBERS $_simd_member"
+    # pion_simd_bytes holds six entry points that callers use one or two at a
+    # time (std/regex: the two substring searches): per-function sections let
+    # an ELF link drop the rest (Mach-O dead-strips per symbol already; COFF
+    # keeps one unit, see above).
+    _simd_member_flags=""
+    if [ "$_simd_member" = "pion_simd_bytes" ] && [ "$STRIP_MODE" = "elf" ] && [ "$_simd_is_win" -eq 0 ]; then
+      _simd_member_flags="-ffunction-sections -fdata-sections"
+    fi
+    # shellcheck disable=SC2086
+    compile_unit "$_simd_member" $SIMD_FLAGS $_simd_member_flags $PION_RT_EXTRA_CFLAGS
+  done
+fi
+set +f
+
+compile_failed=0
+for _job in $compile_pids; do
+  _unit=${_job#*:}
+  if ! wait "${_job%%:*}"; then
+    echo "FAIL: compiling $_unit.c" >&2
+    compile_failed=1
+  fi
+  cat "$WORK_DIR/$_unit.log" >&2
+done
+[ "$compile_failed" -eq 0 ] || exit 1
+
+for _rt_member in "$RT_OBJ" "$MATH_OBJ"; do
+  if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+    strip -x "$_rt_member"
+  elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$_rt_member"
+  fi
+  # Normalize archive member permissions inside private 0700 WORK_DIR so Darwin `ar`
+  # headers are deterministic regardless of the caller's umask, while output files
+  # still respect the caller's umask.
+  chmod 0644 "$_rt_member"
+done
+
+RT_LIB_TMP="${RT_LIB}.rt.tmp.$$"
+rm -f "$RT_LIB_TMP"
+pion_ar "$RT_LIB_TMP" "$RT_OBJ" "$MATH_OBJ"
+
+LIB_SIZE="$(wc -c < "$RT_LIB_TMP" | tr -d ' ')"
+# The archive size is printed, not gated: its section headers, symbol table and
+# relocations are never linked into a program. What a program pays for is gated
+# below (the runtime's code + read-only data: both members) and by the `hello` row.
+echo "libpionrt.a (${UNAME_S}/${UNAME_M}): ${LIB_SIZE} bytes"
+if [ "$SIZE_GATE" -eq 1 ]; then
+  CC="$CC" sh "$ROOT_DIR/scripts/check-example-size.sh" libpionrt "$RT_OBJ" "$MATH_OBJ" || {
+    rm -f "$RT_LIB_TMP"
+    exit 1
+  }
+fi
+
+if [ "$BUILD_CLI" -eq 1 ]; then
+  chmod 0644 "$CLI_OBJ"
+  CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
+  rm -f "$CLI_LIB_TMP"
+  pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
+fi
+
+if [ "$BUILD_SIMD" -eq 1 ]; then
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$SIMD_OBJ"
   elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
@@ -678,23 +726,8 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
   rm -f "$SIMD_LIB_TMP"
   pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
-  # Separate archive members (one per optional kernel family) so a binary
-  # links only the members whose symbols it references (+0 B otherwise).
-  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes; do
-    [ -f "$RT_DIR/$_simd_member.c" ] || continue
+  for _simd_member in $SIMD_MEMBERS; do
     _simd_member_obj="$WORK_DIR/$_simd_member.o"
-    # pion_simd_bytes holds six entry points that callers use one or two at a
-    # time (std/regex: the two substring searches): per-function sections let
-    # an ELF link drop the rest (Mach-O dead-strips per symbol already; COFF
-    # keeps one unit, see above).
-    _simd_member_flags=""
-    if [ "$_simd_member" = "pion_simd_bytes" ] && [ "$STRIP_MODE" = "elf" ] && [ "$_simd_is_win" -eq 0 ]; then
-      _simd_member_flags="-ffunction-sections -fdata-sections"
-    fi
-    set -f
-    # shellcheck disable=SC2086
-    "$CC" $SIMD_FLAGS $_simd_member_flags $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/$_simd_member.c" -o "$_simd_member_obj"
-    set +f
     if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
       strip -x "$_simd_member_obj"
     elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
