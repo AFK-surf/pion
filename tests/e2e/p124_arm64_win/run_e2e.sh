@@ -47,7 +47,20 @@ QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
 [ -x "$QBE" ] || QBE="$QBE.exe"
 TMP_DIR=$(mktemp -d)
 # P124_KEEP_DIR=<dir>: keep the generated text / objects / images there.
-trap 'if [ -n "${P124_KEEP_DIR:-}" ]; then mkdir -p "$P124_KEEP_DIR" && cp "$TMP_DIR"/fix*.s "$TMP_DIR"/*.obj "$TMP_DIR"/*.exe "$P124_KEEP_DIR"/ 2>/dev/null; fi; rm -rf "$TMP_DIR"' EXIT
+seed_pid=
+cleanup() {
+  trap '' HUP INT TERM
+  if [ -n "$seed_pid" ]; then
+    kill -TERM "$seed_pid" 2>/dev/null || true
+    wait "$seed_pid" 2>/dev/null || true
+  fi
+  if [ -n "${P124_KEEP_DIR:-}" ]; then
+    mkdir -p "$P124_KEEP_DIR" && cp "$TMP_DIR"/fix*.s "$TMP_DIR"/*.obj "$TMP_DIR"/*.exe "$P124_KEEP_DIR"/ 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 CHK="python3 -E $DIR/check_arm64_win.py"
@@ -82,6 +95,24 @@ fi
 # 1. QBE arm64_win text
 # ---------------------------------------------------------------------------
 echo "=== P124 [1/3] arm64_win text: x18, frames, probes, .seh directives ==="
+# the whole compiler (bootstrap seed) as arm64_win (P124_SKIP_SEED=1: skip when
+# seed --seh is already covered elsewhere — e.g. Windows ARM64 native self-host
+# in test-windows.sh, or macOS verify-all.sh where test-linux.sh covers the seed)
+if [ "${P124_SKIP_SEED:-0}" != 1 ]; then
+  mkdir "$TMP_DIR/seed"
+  (
+    # Defer cancellation until the active foreground command has been reaped.
+    trap 'exit 143' TERM
+    TMP_DIR="$TMP_DIR/seed"
+    gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
+    # (--seh checks a superset: the same frames plus one directive per frame
+    # instruction; the instruction stream does not depend on --seh, see above)
+    "$QBE" --seh -t arm64_win -o "$TMP_DIR/seedseh.s" "$TMP_DIR/seed.ssa"
+    $CHK asm "$TMP_DIR/seedseh.s" --seh
+  ) >"$TMP_DIR/seed.log" 2>&1 &
+  seed_pid=$!
+fi
+
 "$QBE" -t arm64_win -o "$TMP_DIR/fix.s" "$DIR/fixture.il"
 "$QBE" --seh -t arm64_win -o "$TMP_DIR/fixseh.s" "$DIR/fixture.il"
 $CHK asm "$TMP_DIR/fix.s"
@@ -137,17 +168,6 @@ mutant dropped-seh del1 '\.seh_set_fp'
 mutant no-probe delall 'ldr'"$T"'xzr, \[x17\]'
 mutant lost-restore del1 'ldp'"$T"'x21, x22, \[sp, #32\]'
 mutant short-epilogue sub1 'add'"$T"'sp, sp, #17, lsl #12' 'add'"$T"'sp, sp, #16, lsl #12'
-
-# the whole compiler (bootstrap seed) as arm64_win (P124_SKIP_SEED=1: skip when
-# seed --seh is already covered elsewhere — e.g. Windows ARM64 native self-host
-# in test-windows.sh, or macOS verify-all.sh where test-linux.sh covers the seed)
-if [ "${P124_SKIP_SEED:-0}" != 1 ]; then
-  gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
-  # (--seh checks a superset: the same frames plus one directive per frame
-  # instruction; the instruction stream does not depend on --seh, see above)
-  "$QBE" --seh -t arm64_win -o "$TMP_DIR/seedseh.s" "$TMP_DIR/seed.ssa"
-  $CHK asm "$TMP_DIR/seedseh.s" --seh
-fi
 
 # pionc: --target arm64_win --emit-asm needs no Windows toolchain
 cat > "$TMP_DIR/hello.pion" <<'EOF'
@@ -415,5 +435,12 @@ elif [ "$NATIVE_WIN" -eq 1 ]; then
   echo "  [ok] C++ exception unwound through --seh direct COFF arm64_win frames, callee-saved registers intact"
 else
   echo "NOTE: not an ARM64 host; execution runs on Linux ARM64 / Windows ARM64"
+fi
+if [ -n "$seed_pid" ]; then
+  rc=0
+  wait "$seed_pid" || rc=$?
+  seed_pid=
+  cat "$TMP_DIR/seed.log"
+  [ "$rc" -eq 0 ] || exit "$rc"
 fi
 echo "P124 arm64_win: OK"
