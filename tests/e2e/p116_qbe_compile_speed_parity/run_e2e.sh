@@ -453,11 +453,18 @@ if [ -n "$SAN_FLAGS" ] && [ -n "${PION_QBE_SAN_DIR:-}" ] && [ -d "$PION_QBE_SAN_
     esac
     CQ_OBJS="$CQ_OBJS $O"
   done
+  # The three compiles are independent: run them side by side (3 processes,
+  # each waited for by its own PID; any failure fails the suite).
+  CQ_PIDS=""
   for f in live.c ssa.c arm64/macho.c; do
     O="$TMP_DIR/cq/$(printf '%s' "$f" | tr / _).o"
-    "$CQ_CC" -std=c99 -O1 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$TMP_DIR/cq" -c "$TMP_DIR/cq/$f" -o "$O"
+    "$CQ_CC" -std=c99 -O1 -g -w $SAN_FLAGS -I "$PION_QBE_SAN_DIR" -I "$TMP_DIR/cq" -c "$TMP_DIR/cq/$f" -o "$O" &
+    CQ_PIDS="$CQ_PIDS $!"
     CQ_OBJS="$CQ_OBJS $O"
   done
+  CQ_RC=0
+  for P in $CQ_PIDS; do wait "$P" || CQ_RC=1; done
+  [ "$CQ_RC" = 0 ] || fail "checking QBE: a compile failed"
   "$CQ_CC" $SAN_FLAGS $CQ_OBJS -o "$TMP_DIR/cq/qbe"
 else
   python3 -E - "$CC_BIN" "$SAN_FLAGS" "$TMP_DIR/cq" <<'PYEOF'

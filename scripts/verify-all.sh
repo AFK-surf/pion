@@ -532,7 +532,7 @@ sh "$ROOT_DIR/tests/e2e/p111_arm64_addr_opts/run_e2e.sh" "$PIONC2"  # shard 1
 PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"  # shard 0
 # Built-in profiler (`--profile`, `pionc profile summary|diff`) and benchmark harness (`pionc bench`).
 sh "$ROOT_DIR/tests/e2e/test_prof_bench.sh" "$PIONC2"  # shard 1
-sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC2"  # shard 1
+sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave H-2 Track H4: unboxed 1-based C-style unit enums + Option[UnitEnum] null niche (dev + release + ASan/LSan + Wasm32 + xpkg).
 sh "$ROOT_DIR/tests/e2e/p89_unit_enum/run_e2e.sh" "$PIONC2"  # shard 2
 # Wave J0: symlinked pionc self-location + atomic (temp + rename) native/Wasm32 link publishing.

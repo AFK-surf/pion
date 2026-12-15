@@ -40,7 +40,8 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SELF_PID=""
+trap '[ -z "$SELF_PID" ] || wait "$SELF_PID" 2>/dev/null || :; rm -rf "$TMP_DIR"' EXIT
 T="$TMP_DIR/tc"
 mkdir -p "$T"
 
@@ -65,6 +66,21 @@ HOST_A="$($PATCH doctor "$T/doctor.json" host)"
 LINK_ID="$(printf '%s' "$SEMID" | cut -d: -f2)"
 OTHER_ID="$(printf '%s' "$LINK_ID" | tr '0123456789abcdef' '123456789abcdef0')"
 [ "${#LINK_ID}" -eq 64 ] || fail "unexpected pionc_semid '$SEMID'"
+
+# (12) below needs a cold build of the compiler in its own CAS: start it now, beside
+# the checks before it (it shares nothing with them), and wait for it in (12).
+ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
+CLI_RT="$(dirname -- "$RT")/libpionrt_cli.a"
+SELF_OK=0
+if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/dev/null 2>&1; then
+  SELF_OK=1
+  (
+    cd "$ROOT_DIR"
+    PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
+      "$PIONC" build -o "$T/pionc_k" compiler/src/core compiler/src/cli
+  ) > "$TMP_DIR/self_k.log" 2>&1 &
+  SELF_PID=$!
+fi
 
 $PATCH buildid "$PIONC" "$T/pionc_b"
 $PATCH pad "$QBE" "$T/qbe_b"
@@ -187,17 +203,20 @@ echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, 
 # recipe gives): pionc and its bytes differ, `front` does not, and a workspace with
 # a git dependency and tests hits every front key; executables and test binaries
 # relink. Needs the gate's `libpionrt_cli.a` beside its runtime and the sources.
-ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
-CLI_RT="$(dirname -- "$RT")/libpionrt_cli.a"
-if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/dev/null 2>&1; then
+# Runs last (self_relink_cases, at the end): the cold build started above overlaps everything before.
+self_relink_cases() {
+if [ "$SELF_OK" = 1 ]; then
   mkdir -p "$T/ccl" "$TMP_DIR/out_self"
   printf '#!/bin/sh\nexec %s -Wl,--build-id=md5 "$@"\n' "$(command -v cc)" > "$T/ccl/cc"
   chmod +x "$T/ccl/cc"
-  # Two links of the same objects (the second build only relinks): `cc`, then `cc -Wl,--build-id=md5`.
+  # Two links of the same objects (the second build only relinks): `cc` (the cold
+  # build started at the top), then `cc -Wl,--build-id=md5`.
+  _self_rc=0
+  wait "$SELF_PID" || _self_rc=$?
+  SELF_PID=""
+  [ "$_self_rc" = 0 ] || fail "cold pionc build (exit $_self_rc): $(tail -n 20 "$TMP_DIR/self_k.log")"
   (
     cd "$ROOT_DIR"
-    PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
-      "$PIONC" build -o "$T/pionc_k" compiler/src/core compiler/src/cli
     PION_CAS_TRACE=1 CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
       "$PIONC" build -o "$T/pionc_l" compiler/src/core compiler/src/cli 2> "$TMP_DIR/out_self/trace"
   ) > "$TMP_DIR/self.log" 2>&1 || fail "relink pionc: $(tail -n 20 "$TMP_DIR/self.log" "$TMP_DIR/out_self/trace" 2>/dev/null)"
@@ -287,6 +306,7 @@ PY
 else
   echo "(12) SKIP: no libpionrt_cli.a beside $RT or no compiler sources"
 fi
+}
 
 run C "$T/pionc_c" "$QBE" "$RT"
 need C '\[cas\] pkg=app MISS'
@@ -509,4 +529,5 @@ K_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" cache key --json --slot e2e | 
 K_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" cache key --json --slot e2e | tail -n 1)"
 [ "$K_A" != "$K_B" ] || fail "cache key equal between images: $K_A"
 echo "(9) doctor cache_fp: one front across images (host differs), another for another compiler; cache key unchanged -> OK"
+self_relink_cases
 echo "PASS: cas_semantic_fp"
