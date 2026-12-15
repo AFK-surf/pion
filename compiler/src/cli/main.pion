@@ -5610,37 +5610,17 @@ struct DrvCompiledChunks {
 }
 
 ///|
-/// `drv_compile_chunk_jobs`; with `digest`, the thread that ran each QBE batch
-/// also takes `drv_obj_tmp_digest` of the objects it wrote, so the objects of
-/// concurrent batches are hashed in parallel rather than serially by the
-/// publisher.
-fn drv_compile_chunk_jobs_digest(
-  world : World,
-  qbe_bin : String,
-  qbe_target : String,
-  qbe_macos_ver : String,
-  qbe_seh : Bool,
-  ssas : Array[String],
-  sizes : Array[Int],
-  par : Int,
-  slots : Channel[Bool],
-  digest : Bool,
-  quiet~ : Bool = false,
-) -> Result[DrvCompiledChunks, String] {
-  let n = ssas.length()
+/// Splits `sizes.length()` chunks into `min(max(par, 1), n)` groups, one
+/// `qbe --obj-batch` process each: largest chunk first, each onto the currently
+/// lightest group. Each group lists its chunk indices in ascending order.
+fn drv_chunk_lpt_groups(sizes : Array[Int], par : Int) -> Array[Array[Int]] {
+  let n = sizes.length()
   if n == 0 {
-    return Ok(DrvCompiledChunks::{ tmps: [], sizes: [], shas: [] })
-  }
-  let tmps : Array[String] = []
-  let mut i = 0
-  while i < n {
-    tmps.push(ssas[i] + ".o")
-    i = i + 1
+    return []
   }
   let ng = if par < 1 { 1 } else if par > n { n } else { par }
-  // Largest chunk first, each onto the currently lightest group.
   let order : Array[Int] = []
-  i = 0
+  let mut i = 0
   while i < n {
     order.push(i)
     i = i + 1
@@ -5672,26 +5652,65 @@ fn drv_compile_chunk_jobs_digest(
     loads[best] = loads[best] + sizes[order[i]]
     i = i + 1
   }
-  let g_ssas : Array[Array[String]] = []
-  let g_tmps : Array[Array[String]] = []
-  let g_idxs : Array[Array[Int]] = []
+  let groups : Array[Array[Int]] = []
   let mut g = 0
   while g < ng {
-    let gs : Array[String] = []
-    let gt : Array[String] = []
     let gx : Array[Int] = []
     i = 0
     while i < n {
       if group_of[i] == g {
-        gs.push(ssas[i])
-        gt.push(tmps[i])
         gx.push(i)
       }
       i = i + 1
     }
+    groups.push(gx)
+    g = g + 1
+  }
+  groups
+}
+
+///|
+/// `drv_compile_chunk_jobs`; with `digest`, the thread that ran each QBE batch
+/// also takes `drv_obj_tmp_digest` of the objects it wrote, so the objects of
+/// concurrent batches are hashed in parallel rather than serially by the
+/// publisher.
+fn drv_compile_chunk_jobs_digest(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  qbe_macos_ver : String,
+  qbe_seh : Bool,
+  ssas : Array[String],
+  sizes : Array[Int],
+  par : Int,
+  slots : Channel[Bool],
+  digest : Bool,
+  quiet~ : Bool = false,
+) -> Result[DrvCompiledChunks, String] {
+  let n = ssas.length()
+  if n == 0 {
+    return Ok(DrvCompiledChunks::{ tmps: [], sizes: [], shas: [] })
+  }
+  let tmps : Array[String] = []
+  let mut i = 0
+  while i < n {
+    tmps.push(ssas[i] + ".o")
+    i = i + 1
+  }
+  let g_idxs = drv_chunk_lpt_groups(sizes, par)
+  let ng = g_idxs.length()
+  let g_ssas : Array[Array[String]] = []
+  let g_tmps : Array[Array[String]] = []
+  let mut g = 0
+  while g < ng {
+    let gs : Array[String] = []
+    let gt : Array[String] = []
+    for x in g_idxs[g] {
+      gs.push(ssas[x])
+      gt.push(tmps[x])
+    }
     g_ssas.push(gs)
     g_tmps.push(gt)
-    g_idxs.push(gx)
     g = g + 1
   }
   let err_ch : Channel[String] = Channel::new(ng + 1)
