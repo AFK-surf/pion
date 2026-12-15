@@ -64,6 +64,48 @@ git -C "$AUX_REPO" add .
 git -C "$AUX_REPO" commit -q -m "init ext_aux"
 AUX_REV="$(git -C "$AUX_REPO" rev-parse HEAD)"
 
+# A path dependency introduces an unlocked git alias. Check both modes before
+# populating the lock and checkout, then reuse them with fetching disabled.
+ENTRY="$TMP_DIR/entry"
+mkdir -p "$ENTRY/src" "$ENTRY/mid/src"
+wf > "$ENTRY/pion.toml" <<'EOF'
+[package]
+name = "entry"
+version = "0.1.0"
+[dependencies]
+mid = { path = "mid" }
+EOF
+wf > "$ENTRY/mid/pion.toml" <<EOF
+[package]
+name = "mid"
+version = "0.1.0"
+[dependencies]
+dep = { package = "ext_aux", git = "file://$AUX_REPO", rev = "$AUX_REV" }
+EOF
+wf > "$ENTRY/src/lib.pion" <<'EOF'
+import "mid" as mid
+pub fn value() -> Int { mid::value() }
+EOF
+wf > "$ENTRY/mid/src/lib.pion" <<'EOF'
+import "dep" as dep
+pub fn value() -> Int { dep::bump(1) }
+EOF
+for mode in --locked --offline; do
+  if err=$("$PIONC" check "$mode" "$ENTRY" 2>&1); then
+    echo "FAIL: check $mode accepted missing lock" >&2
+    exit 1
+  fi
+  prefix='git dependency `dep` is not locked in pion.lock'
+  if [ "$mode" = --offline ]; then
+    prefix="$prefix and --offline prevents fetching"
+  fi
+  for want in "$prefix" "$ENTRY/pion.lock" 'required by entry -> mid -> dep)'; do
+    printf '%s\n' "$err" | grep -Fq -- "$want" || { echo "FAIL: missing $want in $err" >&2; exit 1; }
+  done
+done
+"$PIONC" fetch "$ENTRY" >/dev/null
+"$PIONC" check --locked --offline "$ENTRY" >/dev/null
+
 # 2. Build a virtual multi-package workspace: packages/core, packages/ui, cmd/app.
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/packages/core/src" "$WS/packages/ui/src" "$WS/cmd/app/src"
@@ -1105,6 +1147,28 @@ if [ "$MIX_RC" -eq 0 ] || [ "$BARE_P_RC" -eq 0 ] || [ "$BAD_J_RC" -eq 0 ] || [ "
   exit 1
 fi
 printf '%s' "$MIX_OUT" | grep -q 'cannot mix pion.toml' || { echo "FAIL: unexpected mix error: $MIX_OUT" >&2; exit 1; }
+"$PIONC" test --help | grep -Fq -- '--filter <substr>'
+if TEST_MIX=$("$PIONC" test "$BARE_F" "$PWS/mid1/pion.toml" 2>&1); then
+  echo "FAIL: test accepted mixed targets" >&2
+  exit 1
+fi
+for want in 'cannot mix pion.toml' "package directories: $PWS/mid1/pion.toml" "bare .pion files: $BARE_F" \
+  'pass only package directories (use --filter to select tests), or only bare .pion files'; do
+  printf '%s\n' "$TEST_MIX" | grep -Fq -- "$want" || { echo "FAIL: missing $want in $TEST_MIX" >&2; exit 1; }
+done
+for want in "package directories: $PWS/mid1" "bare .pion files: $BARE_F" \
+  'pass only package directories, or only bare .pion files'; do
+  printf '%s\n' "$MIX_OUT" | grep -Fq -- "$want" || { echo "FAIL: missing $want in $MIX_OUT" >&2; exit 1; }
+done
+if MANY=$("$PIONC" check "$PWS/mid1" "$PWS/mid1" "$PWS/mid1" "$PWS/mid1" "$PWS/mid1" \
+  a.pion b.pion c.pion d.pion e.pion f.pion 2>&1); then
+  echo "FAIL: check accepted mixed targets" >&2
+  exit 1
+fi
+printf '%s\n' "$MANY" | grep -Fq '... (+1 more); bare .pion files: a.pion, b.pion, c.pion, d.pion ... (+2 more)' || {
+  echo "FAIL: unexpected mixed target truncation: $MANY" >&2
+  exit 1
+}
 printf '%s' "$BARE_P_OUT" | grep -q -- '--package needs a pion.toml' || { echo "FAIL: unexpected bare -p error: $BARE_P_OUT" >&2; exit 1; }
 printf '%s' "$BAD_J_OUT" | grep -q -- '--jobs requires a positive integer' || { echo "FAIL: unexpected --jobs 0 error: $BAD_J_OUT" >&2; exit 1; }
 

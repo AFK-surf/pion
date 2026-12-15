@@ -1160,6 +1160,8 @@ enum DrvPinOutcome {
 
 ///|
 struct DrvGitCtx {
+  lock_path : String
+  load_chain : Array[String]
   git_root : String
   git_root_canon : String
   git_root_source : String
@@ -1220,6 +1222,7 @@ struct DrvGitCtx {
 /// The `[dev-dependencies]` of one loaded package, resolved after the whole
 /// production graph into its node's `dev_deps` / `dev_dep_aliases` arrays.
 struct DrvDevPending {
+  chain : Array[String]
   deps : Array[ManifestDep]
   display_dir : String
   norm_dir : String
@@ -5637,18 +5640,20 @@ fn drv_git_dep_dir(
         Ok(None) => ""
       }
   }
-  if rev.length() == 0 && ctx.locked {
+  if rev.length() == 0 && (ctx.locked || ctx.offline) {
+    let path = if ctx.lock_path.length() == 0 { "pion.lock" } else { ctx.lock_path }
+    let reason = if ctx.locked {
+      " (re-run without --locked to update "
+    } else {
+      " and --offline prevents fetching (lockfile: "
+    }
+    let chain = if ctx.load_chain.length() == 0 {
+      ""
+    } else {
+      "; required by " + drv_join_char(ctx.load_chain, " -> ") + " -> " + dep.name
+    }
     return Err(
-      "git dependency `" +
-      dep.name +
-      "` is not locked in pion.lock (re-run without --locked to update pion.lock)",
-    )
-  }
-  if rev.length() == 0 && ctx.offline {
-    return Err(
-      "git dependency `" +
-      dep.name +
-      "` is not locked in pion.lock and --offline prevents fetching",
+      "git dependency `" + dep.name + "` is not locked in pion.lock" + reason + path + chain + ")",
     )
   }
   if rev.length() > 0 && !lock_is_hex_oid(rev) {
@@ -6223,7 +6228,8 @@ fn drv_load_workspace_dfs(
   visited_declared.set(source_id, mf.name)
   let dep_targets : Array[String] = []
   let dep_aliases : Array[String] = []
-  match drv_load_dep_edges(
+  ctx.load_chain.push(if mf.name.length() > 0 { mf.name } else { display_dir })
+  let edges = drv_load_dep_edges(
     world,
     ctx,
     mf.deps,
@@ -6241,10 +6247,7 @@ fn drv_load_workspace_dfs(
     dir_snapshots,
     capture_snaps,
     via_dev,
-  ) {
-    Err(e) => return Err(e)
-    Ok(_) => ()
-  }
+  )
   // `[dev-dependencies]` edges are resolved after the whole production graph
   // (`drv_load_dev_pending`), and only for local packages reachable through
   // production edges that `ctx.dev_mode` selects: never for git packages, nor
@@ -6259,6 +6262,7 @@ fn drv_load_workspace_dfs(
     if !via_dev &&
       (ctx.dev_mode == 2 || (ctx.dev_mode == 1 && ctx.dev_roots.contains(norm_dir))) {
       ctx.dev_pending.push(DrvDevPending::{
+        chain: ctx.load_chain.copy(),
         deps: mf.dev_deps,
         display_dir: display_dir,
         norm_dir: norm_dir,
@@ -6269,6 +6273,11 @@ fn drv_load_workspace_dfs(
       // Another load (`test --deps`, `fetch`) resolves them: keep their pins.
       ctx.dev_skipped = true
     }
+  }
+  let _ = ctx.load_chain.pop()
+  match edges {
+    Err(e) => return Err(e)
+    Ok(_) => ()
   }
   match drv_validate_manifest_target_files(world, display_dir, mf.target_rules) {
     Err(e) => return Err(e)
@@ -7124,6 +7133,8 @@ fn drv_load_workspace_core_ex(
   }
   let git_root_canon = drv_canon_dir(world, git_root_resolved)
   let ctx = DrvGitCtx::{
+    lock_path,
+    load_chain: [],
     git_root: git_root_resolved,
     git_root_canon: git_root_canon,
     git_root_source,
@@ -7438,7 +7449,10 @@ fn drv_load_workspace_core_ex(
     while wi < root_mf.workspace_deps.length() {
       let wdep = root_mf.workspace_deps[wi]
       if manifest_dep_is_git(wdep) {
-        match drv_git_dep_dir(world, ctx, wdep) {
+        ctx.load_chain.push(root_mf_path + " [workspace.dependencies]")
+        let resolved = drv_git_dep_dir(world, ctx, wdep)
+        let _ = ctx.load_chain.pop()
+        match resolved {
           Err(e) => return Err(e)
           Ok(_) => ()
         }
@@ -7474,7 +7488,8 @@ fn drv_load_workspace_core_ex(
   let mut dpi = 0
   while dpi < ctx.dev_pending.length() {
     let pend = ctx.dev_pending[dpi]
-    match drv_load_dep_edges(
+    ctx.load_chain.extend(pend.chain)
+    let edges = drv_load_dep_edges(
       world,
       ctx,
       pend.deps,
@@ -7492,7 +7507,9 @@ fn drv_load_workspace_core_ex(
       dir_snapshots,
       no_write_lock,
       true,
-    ) {
+    )
+    ctx.load_chain.clear()
+    match edges {
       Err(e) => return Err(e)
       Ok(_) => ()
     }
