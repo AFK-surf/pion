@@ -1,0 +1,452 @@
+// Wide sret: `Result[(A, B[, C]), E]` / `Option[(A, B[, C])]` of non-RC words return through a
+// `(1 + n)`-word `%__sret` buffer; non-escaping call sites `match` it in place (0 allocations),
+// escaping ones get the usual boxes. Every value here must equal what the boxed ABI computes.
+
+enum QErr {
+  Truncated
+  Bad(String)
+  Code(Int)
+}
+
+trait Reader {
+  fn next(self : Self, p : Int) -> Option[(Int64, Int)]
+}
+
+struct Step {
+  k : Int64
+}
+
+impl Reader for Step {
+  fn next(self : Step, p : Int) -> Option[(Int64, Int)] {
+    if p % 5 == 4 { None } else { Some((self.k * p.to_int64(), p + 1)) }
+  }
+}
+
+// ---- callees ----
+
+fn read_varint(data : Bytes, offset : Int, end : Int) -> Result[(UInt64, Int), QErr] {
+  if offset < 0 || end < offset || end > data.length() || offset >= end {
+    return Err(QErr::Truncated)
+  }
+  let b0 = data[offset].to_int() & 0xFF
+  let width = 1 << (b0 >> 6)
+  if end - offset < width {
+    return Err(QErr::Truncated)
+  }
+  let mut value = (b0 & 0x3F).to_int64().to_uint64()
+  for i in 1..<width {
+    value = (value << 8) | (data[offset + i].to_int() & 0xFF).to_int64().to_uint64()
+  }
+  Ok((value, offset + width))
+}
+
+// A tail call forwards `%__sret`.
+fn decode_varint(data : Bytes) -> Result[(UInt64, Int), QErr] {
+  read_varint(data, 0, data.length())
+}
+
+fn triple(x : Int) -> Result[(Int, Int, Int), QErr] {
+  if x % 11 == 3 { Err(QErr::Bad("b" + x.to_string())) } else if x % 13 == 5 { Err(QErr::Code(x)) } else { Ok((x, x * 2, x - 7)) }
+}
+
+fn coalesced(x : Int) -> Result[((Int, Int), Int), QErr] {
+  if x % 9 == 8 { return Err(QErr::Bad("c" + x.to_string())) }
+  let inner = (x + 1, x + 2)
+  Ok((inner, x * 3))
+}
+
+fn mixed_ty(x : Int64) -> Result[(Double, Bool, Byte), String] {
+  if x < 0L { Err("neg" + x.to_string()) } else { Ok((x.to_double() * 0.25, x % 2L == 0L, (x % 200L).to_int().to_byte())) }
+}
+
+// `let mut pick` rebound in a loop, read by `match`, `is` and returned.
+fn pick_min(xs : Array[Int64]) -> Option[(Int64, Int)] {
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<xs.length() {
+    let due = xs[i]
+    if due < 0L { continue }
+    match pick {
+      Some((old, _)) => if due < old { pick = Some((due, i)) }
+      None => pick = Some((due, i))
+    }
+  }
+  if pick is None && xs.length() > 3 {
+    pick = Some((-1L, 0))
+  }
+  pick
+}
+
+// The same, but `pick` also escapes into an array (kept as a boxed value).
+fn pick_keep(xs : Array[Int64], keep : Array[Option[(Int64, Int)]]) -> Option[(Int64, Int)] {
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<xs.length() {
+    match pick {
+      Some((old, _)) => if xs[i] < old { pick = Some((xs[i], i)) }
+      None => pick = Some((xs[i], i))
+    }
+    keep.push(pick)
+  }
+  pick
+}
+
+fn opt_branch(k : Int) -> Option[(Int, Int)] {
+  match k % 4 {
+    0 => None
+    1 => Some((k, -k))
+    2 => if k > 10 { Some((k * 2, 1)) } else { None }
+    _ => {
+      let t = (k + 5, k + 6)
+      Some(t)
+    }
+  }
+}
+
+fn sum_varints(data : Bytes) -> Result[UInt64, QErr] {
+  let mut p = 0
+  let mut acc = 0UL
+  while p < data.length() {
+    let (v, np) = read_varint(data, p, data.length())?
+    acc = acc + v
+    p = np
+  }
+  Ok(acc)
+}
+
+// `?` through the wide ABI into another wide function.
+fn two(data : Bytes, p : Int) -> Result[(UInt64, Int), QErr] {
+  let (a, p1) = read_varint(data, p, data.length())?
+  let (b, p2) = read_varint(data, p1, data.length())?
+  Ok((a + b, p2))
+}
+
+// Returns a kept local wide value (copied into `%__sret` by tag).
+fn keep_local(x : Int) -> Result[(Int, Int, Int), QErr] {
+  let r = triple(x)
+  let r2 = triple(x + 1)
+  if r2 is Ok((a, _, _)) && a % 4 == 0 { return r2 }
+  r
+}
+
+// Whole-tuple payload bindings: borrowed in place, or escaping (boxed fallback).
+fn whole(x : Int, keep : Array[(Int, Int, Int)]) -> Int {
+  let mut n = 0
+  match triple(x) {
+    Ok(t) => {
+      n = n + t.0 + t.2
+      let (a, b, c) = t
+      n = n + a * b - c
+    }
+    Err(_) => n = n - 1
+  }
+  match triple(x + 2) {
+    Ok(t) => keep.push(t)
+    Err(_) => ()
+  }
+  let t3 = triple(x + 3)
+  if t3.is_ok() { n = n + 1 }
+  n
+}
+
+fn qerr_len(e : QErr) -> Int {
+  match e { QErr::Truncated => 1; QErr::Bad(s) => s.length(); QErr::Code(c) => c }
+}
+
+fn take_res(r : Result[(Int, Int, Int), QErr]) -> Int {
+  match r { Ok((a, b, c)) => a + b + c; Err(e) => qerr_len(e) }
+}
+
+fn deep(k : Int, d : Int) -> Option[(Int64, Int)] {
+  if d == 0 {
+    return if k % 3 == 0 { None } else { Some((k.to_int64() * 9L, d)) }
+  }
+  match deep(k + 1, d - 1) {
+    Some((v, dd)) => Some((v + 1L, dd + 1))
+    None => if d % 2 == 0 { Some((0L, -d)) } else { None }
+  }
+}
+
+fn gen_pair[T](a : T, b : T) -> Option[(T, T)] {
+  Some((a, b))
+}
+
+fn call_fn(f : (Int) -> Option[(Int, Int)], k : Int) -> Int {
+  match f(k) { Some((a, b)) => a + b; None => 77 }
+}
+
+fn call_dyn(r : dyn Reader, p : Int) -> Int64 {
+  match r.next(p) { Some((v, q)) => v + q.to_int64(); None => -3L }
+}
+
+// ---- review regressions ----
+
+enum BigE {
+  V0
+  V1
+  V2
+  V3
+  V4
+  V5
+  V6
+  V7
+  V8
+  V9
+  V10
+  V11
+  V12
+  V13
+  V14
+  V15
+  V16
+  V17
+  V18
+  V19
+  V20
+  V21
+  V22
+  V23
+  V24
+  V25
+  V26
+  V27
+  V28
+  V29
+  V30
+  V31
+  V32
+  V33
+  V34
+  V35
+  V36
+  V37
+  V38
+  V39
+  V40
+  V41
+  V42
+  V43
+  V44
+  V45
+  V46
+  V47
+  V48
+  V49
+  V50
+  V51
+  V52
+  V53
+  V54
+  V55
+  V56
+  V57
+  V58
+  V59
+  V60
+  V61
+  V62
+  V63
+}
+
+fn make_pair(k : Int) -> Result[(Int64, Int64), QErr] {
+  if k % 7 == 3 { Err(QErr::Code(k)) } else { Ok((k.to_int64(), k.to_int64() * 3L)) }
+}
+
+fn make_opt(k : Int) -> Option[(Int64, Int64)] {
+  if k % 5 == 4 { None } else { Some((k.to_int64() + 1L, k.to_int64() - 1L)) }
+}
+
+fn big_pair(k : Int) -> Result[(Int64, Int64), BigE] {
+  if k % 9 == 8 { Err(BigE::V63) } else if k % 9 == 7 { Err(BigE::V5) } else { Ok((k.to_int64(), 2L)) }
+}
+
+fn either_pair(k : Int) -> Result[(Int64, Int64), (Int64, Int64)] {
+  if k % 2 == 0 { Ok((k.to_int64(), 1L)) } else { Err((-k.to_int64(), 2L)) }
+}
+
+// A `?` bound to a `mut` destination that is reassigned afterwards.
+fn mut_dest(k : Int) -> Result[Int64, QErr] {
+  let mut t = make_pair(k)?
+  let s0 = t.0 + t.1
+  t = (100L, 200L)
+  Ok(s0 + t.0 + t.1)
+}
+
+fn mut_dest_opt(k : Int) -> Option[Int64] {
+  let mut t = make_opt(k)?
+  let s0 = t.0 * t.1
+  t = (100L, 200L)
+  Some(s0 + t.0 + t.1)
+}
+
+// More than 62 arms: the `match` destination lives in a slot, not a `phi`.
+fn many_arms(k : Int) -> Int64 {
+  let t = match big_pair(k) {
+    Ok(p) => p
+    Err(BigE::V0) => return 0L
+    Err(BigE::V1) => return 1L
+    Err(BigE::V2) => return 2L
+    Err(BigE::V3) => return 3L
+    Err(BigE::V4) => return 4L
+    Err(BigE::V5) => return 5L
+    Err(BigE::V6) => return 6L
+    Err(BigE::V7) => return 7L
+    Err(BigE::V8) => return 8L
+    Err(BigE::V9) => return 9L
+    Err(BigE::V10) => return 10L
+    Err(BigE::V11) => return 11L
+    Err(BigE::V12) => return 12L
+    Err(BigE::V13) => return 13L
+    Err(BigE::V14) => return 14L
+    Err(BigE::V15) => return 15L
+    Err(BigE::V16) => return 16L
+    Err(BigE::V17) => return 17L
+    Err(BigE::V18) => return 18L
+    Err(BigE::V19) => return 19L
+    Err(BigE::V20) => return 20L
+    Err(BigE::V21) => return 21L
+    Err(BigE::V22) => return 22L
+    Err(BigE::V23) => return 23L
+    Err(BigE::V24) => return 24L
+    Err(BigE::V25) => return 25L
+    Err(BigE::V26) => return 26L
+    Err(BigE::V27) => return 27L
+    Err(BigE::V28) => return 28L
+    Err(BigE::V29) => return 29L
+    Err(BigE::V30) => return 30L
+    Err(BigE::V31) => return 31L
+    Err(BigE::V32) => return 32L
+    Err(BigE::V33) => return 33L
+    Err(BigE::V34) => return 34L
+    Err(BigE::V35) => return 35L
+    Err(BigE::V36) => return 36L
+    Err(BigE::V37) => return 37L
+    Err(BigE::V38) => return 38L
+    Err(BigE::V39) => return 39L
+    Err(BigE::V40) => return 40L
+    Err(BigE::V41) => return 41L
+    Err(BigE::V42) => return 42L
+    Err(BigE::V43) => return 43L
+    Err(BigE::V44) => return 44L
+    Err(BigE::V45) => return 45L
+    Err(BigE::V46) => return 46L
+    Err(BigE::V47) => return 47L
+    Err(BigE::V48) => return 48L
+    Err(BigE::V49) => return 49L
+    Err(BigE::V50) => return 50L
+    Err(BigE::V51) => return 51L
+    Err(BigE::V52) => return 52L
+    Err(BigE::V53) => return 53L
+    Err(BigE::V54) => return 54L
+    Err(BigE::V55) => return 55L
+    Err(BigE::V56) => return 56L
+    Err(BigE::V57) => return 57L
+    Err(BigE::V58) => return 58L
+    Err(BigE::V59) => return 59L
+    Err(BigE::V60) => return 60L
+    Err(BigE::V61) => return 61L
+    Err(BigE::V62) => return 62L
+    Err(BigE::V63) => return 63L
+  }
+  t.0 * 10L + t.1
+}
+
+// An or-pattern binding the payload of either variant.
+fn or_payload(k : Int) -> Int64 {
+  let t = match either_pair(k) {
+    Ok(x) | Err(x) => x
+  }
+  t.0 * 7L + t.1
+}
+
+// Locals named like the scalars a `mut` wide `Option` is split into.
+fn clash(pick__wt : Int, xs : Array[Int64]) -> Option[(Int64, Int)] {
+  let pick__w0 = 999L
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<xs.length() {
+    match pick {
+      Some((old, _)) => if xs[i] < old { pick = Some((xs[i], i)) }
+      None => pick = Some((xs[i], i))
+    }
+  }
+  if pick__wt != 777 || pick__w0 != 999L {
+    return Some((-1L, pick__wt))
+  }
+  pick
+}
+
+fn regressions() -> String {
+  let mut a = 0L
+  for k in 0..<40 {
+    match mut_dest(k) { Ok(v) => a = a + v; Err(e) => a = a - qerr_len(e).to_int64() }
+    match mut_dest_opt(k) { Some(v) => a = a + v; None => a = a - 3L }
+    a = a + many_arms(k) + or_payload(k)
+  }
+  let c = match clash(777, [5L, 3L, 9L]) { Some((v, i)) => v.to_string() + "/" + i.to_string(); None => "none" }
+  "regress a=" + a.to_string() + " clash=" + c
+}
+
+pub fn main(world : World) -> Int {
+  let data = Bytes::new(96)
+  for i in 0..<96 {
+    data[i] = ((i * 37 + 11) % 256).to_byte()
+  }
+  // `read_varint` / `?` / tail call / 2-hop `?`.
+  let mut s1 = 0UL
+  for k in 0..<200 {
+    match sum_varints(data) { Ok(v) => s1 = s1 + v; Err(e) => s1 = s1 + qerr_len(e).to_int64().to_uint64() }
+    match read_varint(data, k % 100, 96) { Ok((a, b)) => s1 = s1 + a + b.to_int64().to_uint64(); Err(QErr::Truncated) => s1 = s1 + 7UL; Err(_) => () }
+    match two(data, k % 90) { Ok((a, b)) => s1 = s1 + a * 3UL + b.to_int64().to_uint64(); Err(e) => s1 = s1 + qerr_len(e).to_int64().to_uint64() }
+    if decode_varint(data) is Ok((v, w)) { s1 = s1 + v + w.to_int64().to_uint64() }
+    let _ = read_varint(data, k, 50)
+  }
+  io_println(world, "varint s1=" + s1.to_string())
+
+  // 3-tuple, nested packed tuple, mixed element types, RC `Err` payloads.
+  let mut s2 = 0
+  let mut s3 = 0.0
+  for k in 0..<300 {
+    match triple(k) { Ok((a, b, c)) => s2 = s2 + a + b * c; Err(QErr::Bad(s)) => s2 = s2 + s.length(); Err(e) => s2 = s2 + qerr_len(e) }
+    match coalesced(k) { Ok(((a, b), c)) => s2 = s2 + a * b + c; Err(e) => s2 = s2 - qerr_len(e) }
+    match mixed_ty(k.to_int64() - 5L) { Ok((d, f, y)) => { s3 = s3 + d; if f { s2 = s2 + y.to_int() } }; Err(e) => s2 = s2 + e.length() }
+    s2 = s2 + keep_local(k).unwrap_or((1, 1, 1)).1
+    s2 = s2 + take_res(triple(k))
+  }
+  io_println(world, "tuple s2=" + s2.to_string() + " s3=" + s3.to_string())
+
+  // `Option` returns: `let mut pick` loops, branches, recursion, `is`.
+  let mut s4 = 0L
+  let keep_o : Array[Option[(Int64, Int)]] = []
+  for k in 0..<120 {
+    let xs : Array[Int64] = [(k * 7 % 13).to_int64(), (k % 5).to_int64() - 2L, 30L, (k * 3 % 11).to_int64()]
+    match pick_min(xs) { Some((d, i)) => s4 = s4 + d * 10L + i.to_int64(); None => s4 = s4 - 1L }
+    if pick_min([]) is None { s4 = s4 + 1L }
+    match opt_branch(k) { Some((a, b)) => s4 = s4 + (a * b).to_int64(); None => s4 = s4 + 2L }
+    match deep(k, k % 6) { Some((v, d)) => s4 = s4 + v + d.to_int64(); None => s4 = s4 - 5L }
+    if k % 10 == 0 { let _ = pick_keep(xs, keep_o) }
+  }
+  for o in keep_o { match o { Some((d, i)) => s4 = s4 + d + i.to_int64(); None => s4 = s4 + 100L } }
+  io_println(world, "option s4=" + s4.to_string())
+
+  // Escaping values: arrays, maps, closures, fn values, generics, `dyn`, whole-tuple binds.
+  let keep_r : Array[Result[(Int, Int, Int), QErr]] = []
+  let keep_t : Array[(Int, Int, Int)] = []
+  let mr : Map[Int, Result[(UInt64, Int), QErr]] = Map::new()
+  let mut s5 = 0
+  for k in 0..<60 {
+    keep_r.push(triple(k))
+    mr.set(k, read_varint(data, k, 96))
+    s5 = s5 + whole(k, keep_t)
+    s5 = s5 + call_fn(opt_branch, k)
+    s5 = s5 + call_dyn(Step::{ k: 3L }, k).to_int()
+  }
+  let o9 = opt_branch(9)
+  let clo = fn() -> Int { match o9 { Some((a, b)) => a - b; None => 0 } }
+  let gp = gen_pair(4, 5)
+  for r in keep_r { s5 = s5 + take_res(r) }
+  for t in keep_t { s5 = s5 + t.0 + t.1 + t.2 }
+  match mr.get(17) { Some(Ok((v, p))) => s5 = s5 + v.to_int64().to_int() + p; _ => s5 = s5 - 9 }
+  match gp { Some((a, b)) => s5 = s5 + a * b; None => () }
+  s5 = s5 + clo()
+  io_println(world, "escape s5=" + s5.to_string())
+  io_println(world, regressions())
+  0
+}

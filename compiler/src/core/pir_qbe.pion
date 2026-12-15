@@ -3544,7 +3544,7 @@ fn pir_emit_pat_test(
           TOption(in_ty) => in_ty
           _ => TUnit
         }
-        let is_zero_none = qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)
+        let is_zero_none = (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)) && !qbe_sret_wide_reg(g, val_reg)
         let test_reg = if is_zero_none {
           val_reg
         } else {
@@ -3566,14 +3566,12 @@ fn pir_emit_pat_test(
             match subs[0] {
               LPWild => ()
               sub => {
-                let payload = if qbe_is_niche_opt_inner(g, inner) {
+                let payload = if !is_zero_none {
+                  qbe_sret_sum_payload(g, val_reg, inner, true)
+                } else if qbe_is_niche_opt_inner(g, inner) {
                   val_reg
-                } else if qbe_is_packed_opt_inner(g, inner) {
-                  qbe_unpack_packed32(g, val_reg, inner)
                 } else {
-                  let p1 = qbe_tmp(g)
-                  qbe_emit4(g, p1, " =l add ", val_reg, ", 8")
-                  qbe_load_heap_slot(g, p1, inner)
+                  qbe_unpack_packed32(g, val_reg, inner)
                 }
                 pir_emit_pat_test(pe, sub, payload, inner, fail_lbl, arm_binds)
               }
@@ -3606,9 +3604,7 @@ fn pir_emit_pat_test(
               let payload = if is_packed {
                 qbe_unpack_packed32(g, val_reg, active_ty)
               } else {
-                let p1 = qbe_tmp(g)
-                qbe_emit4(g, p1, " =l add ", val_reg, ", 8")
-                qbe_load_heap_slot(g, p1, active_ty)
+                qbe_sret_sum_payload(g, val_reg, active_ty, !is_err)
               }
               pir_emit_pat_test(pe, sub, payload, active_ty, fail_lbl, arm_binds)
             }
@@ -4958,6 +4954,10 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
   let ret_ty = pe.lfn.ret_ty
   let moved : Array[(Int, Int)] = []
   if pe.is_sret {
+    if qbe_emit_sret_wide_ctor_ret(pe, ret_e, moved) {
+      pir_emit_ret_epilogue(pe, "", TUnit, moved)
+      return
+    }
     match ret_e {
       Some(LTuple(elems, _)) =>
         match qbe_sret_tuple_elems(g, ret_ty) {
@@ -6696,7 +6696,12 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
               let mut sret_is_val_struct = false
               let mut sret_val_stack = false
               let mut sret_discard_tuple = false
-              if spec.is_sret {
+              let wide_buf = if spec.is_sret { qbe_sret_wide_call_buf(pe, spec.ret_ty, dest, is_assign) } else { "" }
+              if wide_buf.length() > 0 {
+                sret_target = wide_buf
+                arg_abis.push("l")
+                arg_regs.push(wide_buf)
+              } else if spec.is_sret {
                 match qbe_sret_tuple_elems(g, spec.ret_ty) {
                   Some(etys) =>
                     if dest.length() > 0 {
@@ -6822,7 +6827,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
               )
               pir_drop_temps(pe, call_temps)
               if spec.is_sret {
-                if sret_is_val_struct {
+                if wide_buf.length() > 0 {
+                  qbe_finish_sret_wide_call(pe, dest, wide_buf, spec.ret_ty)
+                } else if sret_is_val_struct {
                   qbe_finish_sret_val_struct_call(pe, sret_val_stack, dest, sret_target, r, spec.ret_ty)
                 } else if sret_is_result {
                   match qbe_sret_result_tys(g, spec.ret_ty) {
