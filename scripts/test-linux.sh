@@ -1171,6 +1171,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/match_let_tuple_fusion/run_e2e.sh" "$P
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_arg_inplace/run_e2e.sh" "$PIONC"  # shard 0
 # `let mut` / `mut`-field RC elisions (unsnapshotted plain `let mut` arguments, effect-gated call pins, `let mut` match anchors; ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_mut_borrow_elision/run_e2e.sh" "$PIONC"  # shard 1
+# `match obj.mut_field` anchored at an immutable root and `mut`-field arguments beside plain `mut` locals (SSA, --profile=rc, ASan/LSan, Wasm32, cross-package).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/rc_match_mut_field/run_e2e.sh" "$PIONC"  # shard 1
 # P32-C: amd64_sysv direct ELF64 XMM stack-arg encoding (>8 Double/Float + mixed GPR/XMM).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32c_abi_fp_stack/run_e2e.sh" "$PIONC"  # shard 0
 # P105: AArch64 private spill-slot stp/ldp pairing (arm64_slotpair unit test, text asm, qemu / native Mach-O --obj).
