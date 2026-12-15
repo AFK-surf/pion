@@ -18,6 +18,7 @@
 #    results, arm64_apple / amd64_sysv text + --obj all emitted, and the
 #    `qbe -d MG` trace of B7-B9, B11a/b, B12, B13 (w) validated by qbe-tv --strict.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -29,6 +30,10 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
+# Two halves of about the same length: sections 1 to C3, then C4 to the end
+# with p160 and p161. On Darwin e2e_pair runs them side by side, each with its
+# own work and cache directory (serially elsewhere); they share no files.
+p100_first_half() {
 # 1. QBE-1 from pure Pion: `p & (p | 1)` of a phi, then `& 65535`.
 cat <<'PION' > "$TMP_DIR/mask.pion"
 fn mask16(c : Bool, x : Int, y : Int) -> Int {
@@ -987,6 +992,9 @@ for run in "dev:$TMP_DIR/umulh_dev" "release:$TMP_DIR/umulh_rel" "wasm32:node $W
   echo "p100 umulh Pion $label -> $OUT ok"
 done
 
+}
+
+p100_second_half() {
 # C4: QBE `ctz` / `clz` (defined at 0: 32 / 64) on every target: baseline
 # x86-64 bsf/bsr + cmov (no BMI1 tzcnt / ABM lzcnt), ARMv8.0 rbit/clz, RV64GC
 # SWAR (no Zbb); text + --obj encodings, constant folding, register pressure,
@@ -1744,4 +1752,7 @@ done
 echo "p100 parse_bad_float_literals (8 negative cases): OK"
 sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
+}
+
+e2e_pair p100_first_half p100_second_half
 echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata)"
