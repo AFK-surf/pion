@@ -19,6 +19,12 @@ extern "C" {
  * binaries compiled with inline RC may override to PION_PROF_CPU | PION_PROF_ALLOC). */
 extern uint32_t pion_prof_build_modes;
 
+/* Modes this run records: g_modes from pion_prof_init until pion_prof_flush
+ * (and again after pion_prof_reset), 0 otherwise; kept across pause / resume.
+ * The runtime hooks read it with __atomic_load_n (relaxed) and skip the
+ * alloc / RC hooks of a mode that is off (plain uint32_t: C++-safe header). */
+extern uint32_t pion_prof_active_modes;
+
 /* Public profiler lifecycle & bench window API */
 void pion_prof_anchor(void);
 void pion_prof_init(void);
@@ -53,6 +59,17 @@ void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
                                   void (*drop_fn)(void *), uint64_t site_id);
 void pion_prof_rc_inc_site(void *obj, uint64_t site_id);
 void pion_prof_rc_dec_site(void *obj, uint64_t site_id);
+
+/* Test-only: hooks pion_rt.c called on this thread, counted on entry before any
+ * early return: [0] pion_prof_on_alloc and [1] pion_prof_on_retire of slab /
+ * medium blocks, [2] pion_prof_on_backing_alloc|free, [3] pion_prof_on_rc_*.
+ * A mode that is off leaves its counters unchanged (0 on Windows). */
+void pion_prof_hook_entries(uint64_t out[4]);
+
+/* Test-only: pion_prof_flush that calls after_ctrl_unlock (if not NULL) on its
+ * own thread once it has paused and released its control lock, before it opens
+ * the report (the retained table stays locked in retained mode). No-op on Windows. */
+void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void));
 
 #ifdef __cplusplus
 }

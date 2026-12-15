@@ -41,6 +41,8 @@ __attribute__((weak))
 #endif
 uint32_t pion_prof_build_modes = PION_PROF_ALL;
 
+uint32_t pion_prof_active_modes = 0u;
+
 extern void *pion_alloc(uint32_t payload_size, uint16_t type_tag, void (*drop_fn)(void *));
 extern void *pion_alloc_uninit(uint32_t payload_size, uint16_t type_tag, void (*drop_fn)(void *));
 extern void pion_rc_inc(void *obj);
@@ -100,6 +102,12 @@ void pion_prof_rc_inc_site(void *obj, uint64_t site_id) {
 void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
     (void)site_id;
     pion_rc_dec(obj);
+}
+void pion_prof_hook_entries(uint64_t out[4]) {
+    for (int i = 0; i < 4; i++) out[i] = 0u;
+}
+void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
+    (void)after_ctrl_unlock;
 }
 
 #else /* POSIX (Linux / macOS) */
@@ -292,6 +300,12 @@ static PionProfTypeSlot g_types[PION_PROF_TYPE_SLOTS];
 static PionProfSiteSlot g_sites[PION_PROF_SITE_SLOTS];
 static _Atomic uint64_t g_site_dropped = 0;
 static _Thread_local uint64_t tls_prof_site_id = 0ULL;
+/* pion_prof_hook_entries: per thread, so counting adds no shared cache line. */
+static _Thread_local uint64_t tls_hook_entries[4];
+
+void pion_prof_hook_entries(uint64_t out[4]) {
+    for (int i = 0; i < 4; i++) out[i] = tls_hook_entries[i];
+}
 
 /* Exact backing & reserved counters */
 static _Atomic uint64_t g_backing_alloc_bytes = 0;
@@ -1076,8 +1090,13 @@ static PionProfSiteSlot *pion_prof_site_slot(uint64_t site_id, uint8_t op_kind) 
     return NULL;
 }
 
+static inline uint32_t pion_prof_active(void) {
+    return __atomic_load_n(&pion_prof_active_modes, __ATOMIC_RELAXED);
+}
+
 void *pion_prof_alloc_site(uint32_t payload_size, uint16_t type_tag,
                            void (*drop_fn)(void *), uint64_t site_id) {
+    if ((pion_prof_active() & PION_PROF_ALLOC) == 0u) return pion_alloc(payload_size, type_tag, drop_fn);
     tls_prof_site_id = site_id;
     void *r = pion_alloc(payload_size, type_tag, drop_fn);
     tls_prof_site_id = 0ULL;
@@ -1086,6 +1105,9 @@ void *pion_prof_alloc_site(uint32_t payload_size, uint16_t type_tag,
 
 void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
                                   void (*drop_fn)(void *), uint64_t site_id) {
+    if ((pion_prof_active() & PION_PROF_ALLOC) == 0u) {
+        return pion_alloc_uninit(payload_size, type_tag, drop_fn);
+    }
     tls_prof_site_id = site_id;
     void *r = pion_alloc_uninit(payload_size, type_tag, drop_fn);
     tls_prof_site_id = 0ULL;
@@ -1093,12 +1115,20 @@ void *pion_prof_alloc_uninit_site(uint32_t payload_size, uint16_t type_tag,
 }
 
 void pion_prof_rc_inc_site(void *obj, uint64_t site_id) {
+    if ((pion_prof_active() & PION_PROF_RC) == 0u) {
+        pion_rc_inc(obj);
+        return;
+    }
     tls_prof_site_id = site_id;
     pion_rc_inc(obj);
     tls_prof_site_id = 0ULL;
 }
 
 void pion_prof_rc_dec_site(void *obj, uint64_t site_id) {
+    if ((pion_prof_active() & PION_PROF_RC) == 0u) {
+        pion_rc_dec(obj);
+        return;
+    }
     tls_prof_site_id = site_id;
     pion_rc_dec(obj);
     tls_prof_site_id = 0ULL;
@@ -1363,6 +1393,9 @@ void pion_prof_on_reserved_sub(size_t bytes) {
 void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
                         uint16_t type_tag, void *drop_fn, int is_large) {
     (void)payload_size;
+    if (!is_large) tls_hook_entries[0]++;
+    /* Only a large block is tracked outside alloc mode (its reserved bytes). */
+    if (!is_large && (pion_prof_active() & PION_PROF_ALLOC) == 0u) return;
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire) || g_modes == 0 || tls_prof_in_hook) return;
     uint64_t prof_sid = tls_prof_site_id;
     tls_prof_site_id = 0ULL;
@@ -1407,6 +1440,8 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
 
 void pion_prof_on_retire(void *obj, size_t alloc_bytes, uint16_t type_tag,
                          void *drop_fn, int is_large) {
+    if (!is_large) tls_hook_entries[1]++;
+    if (!is_large && (pion_prof_active() & PION_PROF_ALLOC) == 0u) return;
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire) || g_modes == 0 || tls_prof_in_hook) return;
     tls_prof_in_hook = 1;
     if (is_large) {
@@ -1449,6 +1484,7 @@ void pion_prof_on_retire(void *obj, size_t alloc_bytes, uint16_t type_tag,
 
 void pion_prof_on_backing_alloc(void *ptr, size_t bytes) {
     (void)ptr;
+    tls_hook_entries[2]++;
     if (!pion_prof_should_record(PION_PROF_ALLOC)) return;
     tls_prof_in_hook = 1;
     atomic_fetch_add_explicit(&g_backing_alloc_count, 1, memory_order_relaxed);
@@ -1465,6 +1501,7 @@ void pion_prof_on_backing_alloc(void *ptr, size_t bytes) {
 
 void pion_prof_on_backing_free(void *ptr, size_t bytes) {
     (void)ptr;
+    tls_hook_entries[2]++;
     if (!pion_prof_should_record(PION_PROF_ALLOC)) return;
     atomic_fetch_add_explicit(&g_backing_free_bytes, (uint64_t)bytes, memory_order_relaxed);
 }
@@ -1498,6 +1535,7 @@ void pion_prof_on_backing_realloc(int had_old, size_t old_bytes,
 }
 
 void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
+    tls_hook_entries[3]++;
     uint64_t prof_sid = tls_prof_site_id;
     tls_prof_site_id = 0ULL;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
@@ -1530,6 +1568,7 @@ void pion_prof_on_rc_inc(uint16_t type_tag, int is_atomic, int is_immortal) {
 }
 
 void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
+    tls_hook_entries[3]++;
     uint64_t prof_sid = tls_prof_site_id;
     tls_prof_site_id = 0ULL;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
@@ -1562,12 +1601,14 @@ void pion_prof_on_rc_dec(uint16_t type_tag, int is_atomic, int is_immortal) {
 }
 
 void pion_prof_on_rc_destroy(uint16_t type_tag) {
+    tls_hook_entries[3]++;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
     uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
     atomic_fetch_add_explicit(&g_tags[tid].rc_destroy, 1, memory_order_relaxed);
 }
 
 void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
+    tls_hook_entries[3]++;
     if (!pion_prof_should_record(PION_PROF_RC)) return;
     uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
     if (is_immortal) {
@@ -1636,6 +1677,7 @@ void pion_prof_init(void) {
         g_cpu_start_us = pion_prof_now_cpu_us();
         atomic_store_explicit(&g_paused, 0, memory_order_release);
         atomic_store_explicit(&g_flushed, 0, memory_order_release);
+        __atomic_store_n(&pion_prof_active_modes, g_modes, __ATOMIC_RELEASE);
         atomic_store_explicit(&g_enabled, 1, memory_order_release);
         pion_prof_cpu_start();
         atexit(pion_prof_atexit_cb);
@@ -1776,6 +1818,8 @@ void pion_prof_reset(void) {
     g_cpu_start_us = pion_prof_now_cpu_us();
     g_flush_done = 0;
     atomic_store_explicit(&g_flushed, 0, memory_order_release);
+    /* A reset after a flush opens a new report: its hooks run again. */
+    __atomic_store_n(&pion_prof_active_modes, g_modes, __ATOMIC_RELEASE);
     tls_prof_in_hook = 0;
     pthread_mutex_unlock(&g_ctrl_mu);
 
@@ -1802,7 +1846,7 @@ typedef struct {
     uint64_t bytes;
 } PionProfInuseAgg;
 
-void pion_prof_flush(void) {
+static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
     if (tls_prof_in_hook) return;
     if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
     int expected = 0;
@@ -1832,7 +1876,16 @@ void pion_prof_flush(void) {
     pion_prof_hw_close();
     g_hw_counters_ok = 0;
     atomic_store_explicit(&g_paused, 1, memory_order_release);
+    /* Take matching snapshots of managed counters and retained sites even
+     * if other threads retire live objects while the report is written.
+     * The hooks stop here, once, under g_ctrl_mu (a later reset restores
+     * them) and with the retained table locked (g_ctrl_mu -> g_retained_mu,
+     * as in reset): counted events stop at the pause, and slab and large
+     * retirements share the snapshot's boundary. */
+    if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
+    __atomic_store_n(&pion_prof_active_modes, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_ctrl_mu);
+    if (after_ctrl_unlock) after_ctrl_unlock();
 
     char tmp_path[4160];
     int fd = -1;
@@ -1850,6 +1903,7 @@ void pion_prof_flush(void) {
     if (fd < 0) {
         fprintf(stderr, "pion_prof: failed to create temp file for %s: %s\n",
                 g_out_path, strerror(errno));
+        if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
         tls_prof_in_hook = 0;
         return;
     }
@@ -1858,6 +1912,7 @@ void pion_prof_flush(void) {
         close(fd);
         (void)unlink(tmp_path);
         fprintf(stderr, "pion_prof: fdopen failed for %s\n", g_out_path);
+        if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
         tls_prof_in_hook = 0;
         return;
     }
@@ -1867,9 +1922,6 @@ void pion_prof_flush(void) {
     uint64_t dropped_alloc = atomic_load_explicit(&g_dropped_alloc, memory_order_relaxed);
     uint64_t dropped_rc = atomic_load_explicit(&g_dropped_rc, memory_order_relaxed);
     uint64_t dropped_sites = atomic_load_explicit(&g_site_dropped, memory_order_relaxed);
-    /* Take matching snapshots of managed counters and retained sites even
-     * if other threads retire live objects while the report is written. */
-    if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
     int ret_trunc = atomic_load_explicit(&g_retained_truncated, memory_order_relaxed);
 
     uint64_t res_bytes = atomic_load_explicit(&g_reserved_bytes, memory_order_relaxed);
@@ -2065,6 +2117,14 @@ void pion_prof_flush(void) {
                 g_out_path, strerror(saved_e));
     }
     tls_prof_in_hook = 0;
+}
+
+void pion_prof_flush(void) {
+    pion_prof_flush_impl(NULL);
+}
+
+void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
+    pion_prof_flush_impl(after_ctrl_unlock);
 }
 
 #endif /* _WIN32 */
