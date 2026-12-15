@@ -1,0 +1,335 @@
+// Adversarial E2E suite for `let (a, b, ...) = match x { ... }` writing each arm's tail
+// tuple straight into stack slots (no heap tuple per arm). Every RC element that may be
+// borrowed from the scrutinee is read through runtime string concatenation after the
+// scrutinee is gone, so an unowned element is a heap-use-after-free under ASan.
+
+enum Ip {
+  V4(Int64)
+  V6(Int64, Int64)
+}
+
+enum Msg {
+  Text(String)
+  Pair(String, String)
+  Num(Int)
+  Empty
+}
+
+struct Box2 {
+  s : String
+  n : Int
+}
+
+fn mk_s(p : String, i : Int) -> String {
+  p + "-" + i.to_string() + "-payload-0123456789abcdef"
+}
+
+fn mk_msg(i : Int) -> Msg {
+  match i % 4 {
+    0 => Text(mk_s("t", i))
+    1 => Pair(mk_s("a", i), mk_s("b", i))
+    2 => Num(i)
+    _ => Empty
+  }
+}
+
+fn rd(s : String) -> Int {
+  let t = s + "!"
+  t.length()
+}
+
+// Scalar-only arms: the fused form allocates nothing (asserted on the SSA).
+fn ip_key(ip : Ip) -> Int64 {
+  let (fam, hi, lo) = match ip {
+    V4(x) => (4, 0L, x)
+    V6(h, l) => (6, h, l)
+  }
+  fam.to_int64() * 1000003L + hi * 31L + lo
+}
+
+// Payload borrowed from a temporary scrutinee escapes into the result tuple.
+fn tmp_scrut_escape(i : Int) -> Int {
+  let (a, b) = match mk_msg(i) {
+    Text(s) => (s, "t")
+    Pair(x, y) => (y, x)
+    Num(n) => (n.to_string(), "n")
+    Empty => ("e", "")
+  }
+  rd(a) + rd(b) * 3
+}
+
+// Payload borrowed from a `mut` local; the local is replaced after the match.
+fn mut_anchor_escape(i : Int) -> Int {
+  let mut m = mk_msg(i)
+  let (a, n) = match m {
+    Text(s) => (s, 1)
+    Pair(x, _) => (x, 2)
+    _ => ("none", 0)
+  }
+  m = mk_msg(i + 1)
+  let extra = match m {
+    Text(s) => s.length()
+    _ => 0
+  }
+  rd(a) * 7 + n + extra
+}
+
+// Or-pattern binding, nested `if`/`match` arm tails, a block arm with statements.
+fn or_nested(i : Int) -> Int {
+  let (a, b, c) = match mk_msg(i) {
+    Text(s) | Pair(s, _) =>
+    if s.length() > 30 {
+      (s, 1, mk_s("long", i))
+    } else {
+      match i % 3 {
+        0 => (mk_s("z", i), 2, s)
+        _ => (s, 3, "short")
+      }
+    }
+    Num(n) => {
+      let t = mk_s("num", n)
+      let u = t + "+"
+      (u, n, t)
+    }
+    Empty => ("", 0, "")
+  }
+  rd(a) + b * 11 + rd(c) * 13
+}
+
+// Early `continue` / `break` / `return` and a diverging arm inside the fused match.
+fn early_exits(n : Int) -> Int {
+  let mut acc = 0
+  let mut k = 0
+  while k < n {
+    k = k + 1
+    let keep = mk_s("keep", k)
+    let (a, b) = match k % 5 {
+      0 => {
+        acc = acc + rd(keep)
+        continue
+      }
+      1 => (keep, mk_s("one", k))
+      2 => (mk_s("two", k), keep)
+      3 => {
+        if k > 40 {
+          return acc + rd(keep)
+        }
+        (keep + "3", "x")
+      }
+      4 => {
+        if k > 37 {
+          break
+        }
+        (mk_s("four", k), "y")
+      }
+      _ => panic("unreachable")
+    }
+    acc = acc + rd(a) * 3 + rd(b)
+  }
+  acc + 1
+}
+
+// More than 62 arms (no phi join on the generic path), RC + scalar elements.
+fn many_arms(k : Int) -> Int {
+  let (s, v) = match k {
+    0 => (mk_s("w0", k), 0)
+    1 => (mk_s("w1", k), 1)
+    2 => (mk_s("w2", k), 2)
+    3 => (mk_s("w3", k), 3)
+    4 => (mk_s("w4", k), 4)
+    5 => (mk_s("w5", k), 5)
+    6 => (mk_s("w6", k), 6)
+    7 => (mk_s("w7", k), 7)
+    8 => (mk_s("w8", k), 8)
+    9 => (mk_s("w9", k), 9)
+    10 => (mk_s("w10", k), 10)
+    11 => (mk_s("w11", k), 11)
+    12 => (mk_s("w12", k), 12)
+    13 => (mk_s("w13", k), 13)
+    14 => (mk_s("w14", k), 14)
+    15 => (mk_s("w15", k), 15)
+    16 => (mk_s("w16", k), 16)
+    17 => (mk_s("w17", k), 17)
+    18 => (mk_s("w18", k), 18)
+    19 => (mk_s("w19", k), 19)
+    20 => (mk_s("w20", k), 20)
+    21 => (mk_s("w21", k), 21)
+    22 => (mk_s("w22", k), 22)
+    23 => (mk_s("w23", k), 23)
+    24 => (mk_s("w24", k), 24)
+    25 => (mk_s("w25", k), 25)
+    26 => (mk_s("w26", k), 26)
+    27 => (mk_s("w27", k), 27)
+    28 => (mk_s("w28", k), 28)
+    29 => (mk_s("w29", k), 29)
+    30 => (mk_s("w30", k), 30)
+    31 => (mk_s("w31", k), 31)
+    32 => (mk_s("w32", k), 32)
+    33 => (mk_s("w33", k), 33)
+    34 => (mk_s("w34", k), 34)
+    35 => (mk_s("w35", k), 35)
+    36 => (mk_s("w36", k), 36)
+    37 => (mk_s("w37", k), 37)
+    38 => (mk_s("w38", k), 38)
+    39 => (mk_s("w39", k), 39)
+    40 => (mk_s("w40", k), 40)
+    41 => (mk_s("w41", k), 41)
+    42 => (mk_s("w42", k), 42)
+    43 => (mk_s("w43", k), 43)
+    44 => (mk_s("w44", k), 44)
+    45 => (mk_s("w45", k), 45)
+    46 => (mk_s("w46", k), 46)
+    47 => (mk_s("w47", k), 47)
+    48 => (mk_s("w48", k), 48)
+    49 => (mk_s("w49", k), 49)
+    50 => (mk_s("w50", k), 50)
+    51 => (mk_s("w51", k), 51)
+    52 => (mk_s("w52", k), 52)
+    53 => (mk_s("w53", k), 53)
+    54 => (mk_s("w54", k), 54)
+    55 => (mk_s("w55", k), 55)
+    56 => (mk_s("w56", k), 56)
+    57 => (mk_s("w57", k), 57)
+    58 => (mk_s("w58", k), 58)
+    59 => (mk_s("w59", k), 59)
+    60 => (mk_s("w60", k), 60)
+    61 => (mk_s("w61", k), 61)
+    62 => (mk_s("w62", k), 62)
+    63 => (mk_s("w63", k), 63)
+    64 => (mk_s("w64", k), 64)
+    65 => (mk_s("w65", k), 65)
+    66 => (mk_s("w66", k), 66)
+    67 => (mk_s("w67", k), 67)
+    68 => (mk_s("w68", k), 68)
+    69 => (mk_s("w69", k), 69)
+    _ => (mk_s("default", k), -1)
+  }
+  rd(s) + v
+}
+
+// `_` discards an RC element; a bound element moved into a `mut` local and reassigned.
+fn discard_and_mut(i : Int) -> Int {
+  let (a, _) = match mk_msg(i) {
+    Pair(x, y) => (x, y)
+    Text(s) => (s, mk_s("drop", i))
+    _ => ("d", mk_s("drop2", i))
+  }
+  let (m0, n) = match mk_msg(i + 1) {
+    Text(s) => (s, 1)
+    Pair(_, y) => (y, 2)
+    _ => (mk_s("m", i), 3)
+  }
+  let mut m = m0
+  let before = rd(m)
+  m = m + "-changed"
+  rd(a) + before * 5 + rd(m) * 3 + n
+}
+
+// Names shaped like compiler temporaries, an `Option` scrutinee and a struct element.
+fn synth_names(o : Option[String], i : Int) -> Int {
+  let x__wt = i * 2
+  let x__w0 = mk_s("w0", i)
+  let (bx, x__w1) = match o {
+    Some(s) => (Box2::{ s: s, n: x__wt }, x__w0)
+    None => (Box2::{ s: x__w0, n: 0 }, "none")
+  }
+  rd(bx.s) + bx.n + rd(x__w1) * 17
+}
+
+// Tuple-literal scrutinee keeps the element-wise match path.
+fn tuple_scrut(i : Int) -> Int {
+  let (a, b) = match (i % 2, mk_s("tl", i)) {
+    (0, s) => (s, 1)
+    (_, s) => (s + "odd", 2)
+  }
+  rd(a) + b
+}
+
+enum K {
+  KA
+  KB
+}
+
+fn die(msg : String) -> Never {
+  panic(msg)
+}
+
+fn res_val(r : Result[Int, Int]) -> Int {
+  match r {
+    Ok(v) => v
+    Err(e) => -e
+  }
+}
+
+// A tuple variable holding untyped `Ok(..)` / `Err(..)` flows into a `Result[Int, Int]` slot:
+// its elements load at their own types and are normalized to the slot's layout.
+fn untyped_res(k : K, s : String) -> Int {
+  let p = (Ok(42), s)
+  let (r, t) = match k {
+    KA => p
+    KB => (Err(7), "b")
+  }
+  let q = (Err(9), s + "q")
+  let (r2, t2) : (Result[Int, Int], String) = match k {
+    KA => q
+    KB => (Ok(1), "b")
+  }
+  let n = ((Ok(42), 1), s)
+  let (rn, t3) = match k {
+    KA => n
+    KB => ((Err(7), 2), "bb")
+  }
+  let (r3, c) = rn
+  let (r4, t4) = if k is KA { p } else { (Err(5), "e") }
+  res_val(r) * 7 + rd(t) + res_val(r2) * 11 + rd(t2) + res_val(r3) * 13 + c + rd(t3) + res_val(r4) * 17 + rd(t4)
+}
+
+// An arm ending in a call of a `Never` function stores nothing.
+fn never_arm(k : K, s : String) -> Int {
+  let (a, b) = match k {
+    KA => (s + "!", 1)
+    KB => die("never_arm")
+  }
+  rd(a) + b
+}
+
+// Every arm ends in a `Never` call: nothing reaches the join (`match`; the `if` below is typed `Never`).
+fn never_all(k : K, s : String) -> Int {
+  if s.length() > 1000 {
+    let (a, b) : (String, Int) = match k {
+      KA => die("never_all a")
+      KB => die("never_all b")
+    }
+    return rd(a) + b
+  }
+  s.length()
+}
+
+fn never_all_if(s : String) -> Int {
+  if s.length() > 1000 {
+    let (c, d) : (String, Int) = if s.length() > 2000 { die("never_all c") } else { die("never_all d") }
+    return rd(c) + d
+  }
+  s.length() * 2
+}
+
+pub fn main(w : World) -> Unit {
+  let mut h = 0L
+  h = h * 31L + ip_key(V4(7L)) + ip_key(V6(11L, 13L))
+  let mut i = 0
+  while i < 24 {
+    let mut x = tmp_scrut_escape(i)
+    x = x * 31 + mut_anchor_escape(i)
+    x = x * 31 + or_nested(i)
+    x = x * 31 + many_arms(i * 3)
+    x = x * 31 + discard_and_mut(i)
+    x = x * 31 + synth_names(if i % 2 == 0 { Some(mk_s("opt", i)) } else { None }, i)
+    x = x * 31 + tuple_scrut(i)
+    h = (h * 131L + x.to_int64()) % 1000000007L
+    i = i + 1
+  }
+  h = h * 31L + early_exits(60).to_int64() + early_exits(39).to_int64()
+  let s = mk_s("res", 3)
+  h = h * 31L + untyped_res(KA, s).to_int64() + untyped_res(KB, s).to_int64() * 3L + never_arm(KA, s).to_int64() + never_all(KB, s).to_int64() + never_all_if(s).to_int64()
+  io_println(w, "match_let_tuple_fusion ok:" + h.to_string())
+}
