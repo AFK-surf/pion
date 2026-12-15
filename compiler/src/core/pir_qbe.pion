@@ -78,7 +78,7 @@ struct PirEmit {
   mut ephemeral_borrows : Map[String, Bool]
   bce_proven : Map[String, Bool]
   mut bce_lin_env : Map[String, (String, Int64, Int64)]
-  mut in_bce_versioned : Bool
+  mut bce_iv : String
   mut bce_fn_cost : Int
   loop_breaks : Array[String]
   loop_conts : Array[String]
@@ -3930,8 +3930,8 @@ fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr, width : Int64) -> Boo
   if pe.bce_proven.length() == 0 { return false }
   let ckey = pir_container_key(e0)
   if ckey.length() == 0 { return false }
-  match pir_resolve_lin_idx(e1, pe.bce_lin_env) {
-    Some((iv, sc, off)) => pe.bce_proven.contains(pir_bce_guard_key(ckey, iv, sc, off, width))
+  match pir_resolve_lin_idx(e1, pe.bce_iv, pe.bce_lin_env) {
+    Some((base, sc, off)) => pe.bce_proven.contains(pir_bce_guard_key(ckey, pe.bce_iv, base, sc, off, width))
     None => false
   }
 }
@@ -6525,7 +6525,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
               pe.oob_lin_vars.set(name, ek)
             }
             if pe.bce_proven.length() > 0 {
-              match pir_resolve_lin_idx(e, pe.bce_lin_env) {
+              match pir_resolve_lin_idx(e, pe.bce_iv, pe.bce_lin_env) {
                 Some(lin) => pe.bce_lin_env.set(name, lin)
                 None => ()
               }
@@ -6691,6 +6691,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           return
         }
         CBuiltin(bname) => {
+          if pe.bce_proven.length() > 0 && bname == "Pion.I32.shl" && !is_assign {
+            pir_bce_track_shift(dest, args, pe.bce_iv, pe.bce_lin_env, pe.mut_vars)
+          }
           let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp)
           if (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) ||
             bname == "Pion.Bytes.take_imm" {
@@ -8189,7 +8192,7 @@ fn pir_try_emit_while_bce(
   outer_idx : Int,
 ) -> Bool {
   let g = pe.g
-  if g.target_wasm || pe.in_bce_versioned || pe.hoisted_arr_hdrs.length() == 0 { return false }
+  if g.target_wasm || pe.bce_iv != "" || pe.hoisted_arr_hdrs.length() == 0 { return false }
   let has_ecb = match wm.extra_cond_blk { Some(_) => true; None => false }
   if wm.wbody.stmts.length() < (if has_ecb { 1 } else { 2 }) || pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_LOOP, "") {
     return false
@@ -8325,21 +8328,45 @@ fn pir_try_emit_while_bce(
     }
     _ => return false
   }
-  let guards : Array[PirBceGuard] = []
+  let candidates : Array[PirBceGuard] = []
   let seen : Map[String, Bool] = Map([])
   match wm.extra_cond_blk {
-    Some(tb) => pir_collect_bce_guards_block(tb, iv, pe.hoisted_arr_hdrs, pe.mut_vars, Map([]), guards, seen)
+    Some(tb) => pir_collect_bce_guards_block(tb, iv, pe.hoisted_arr_hdrs, pe.mut_vars, Map([]), candidates, seen)
     None => ()
   }
-  pir_collect_bce_guards_block(wm.wbody, iv, pe.hoisted_arr_hdrs, pe.mut_vars, Map([]), guards, seen)
-  if guards.length() == 0 { return false }
+  pir_collect_bce_guards_block(wm.wbody, iv, pe.hoisted_arr_hdrs, pe.mut_vars, Map([]), candidates, seen)
+  if candidates.length() == 0 { return false }
+  // A rejected base must not disable unrelated proofs. A writable-cap
+  // check alone never justifies cloning a loop or removing a range check.
+  let guards : Array[PirBceGuard] = []
+  let mut has_range = false
+  for gd in candidates {
+    let v = gd.base
+    if v != "" {
+      // An early return can cut the scan short before a base guard pays for cloning it.
+      if pir_block_any_stmt(wm.wbody, PIR_BLK_HAS_RETURN, "") ||
+        pe.mut_param_set.contains(v) || g.boxed_mut_vars.contains(v) ||
+        pir_count_var_defs_block(wm.wbody, v) != 0 ||
+        pir_count_var_defs_block(LBlock::{ stmts: wm.prefix, tail: None }, v) != 0 { continue }
+      match wm.extra_cond_blk {
+        Some(tb) => if pir_count_var_defs_block(tb, v) != 0 { continue }
+        None => ()
+      }
+      if !pe.ssa_vals.contains(v) {
+        match (pe.slots.get(v), pe.slot_tys.get(v)) { (Some(_), Some(TInt)) => (); _ => continue }
+      }
+    }
+    guards.push(gd)
+    if gd.width > 0L { has_range = true }
+  }
+  if !has_range { return false }
   let mut static_proven = const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L &&
     bound_arr.length() > 0 && pir_iv_is_nonneg_before(outer_stmts, outer_idx, iv)
   if static_proven {
     let mut sgi = 0
     while sgi < guards.length() {
       let gd = guards[sgi]
-      if gd.width != 0L && (gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L) {
+      if gd.width != 0L && (gd.base != "" || gd.arr != bound_arr || gd.scale != 1L || gd.offset != 0L || gd.width != 1L) {
         static_proven = false
         break
       }
@@ -8356,7 +8383,7 @@ fn pir_try_emit_while_bce(
     if body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET { return false }
     pe.bce_fn_cost = pe.bce_fn_cost + body_cost
   }
-  pe.in_bce_versioned = true
+  pe.bce_iv = iv
 
   let l_fentry = qbe_lbl(g, "wh_fe")
   let l_fast = qbe_lbl(g, "wh_fast")
@@ -8492,14 +8519,32 @@ fn pir_try_emit_while_bce(
         Some((hl, _)) => hl
         None => "0"
       }
-      let scaled = if gd.scale == 1L {
+      let mut scaled = if gd.scale == 1L {
         max_iv_l
       } else {
         let sc = qbe_tmp(g)
         qbe_emit5(g, sc, " =l mul ", max_iv_l, ", ", gd.scale.to_string())
         sc
       }
-      // Last byte touched: `max_iv * scale + offset + width - 1`.
+      // Nonnegative terms and an Int32 upper bound on the last byte
+      // also bound every intermediate Int addition, multiply and shift.
+      if gd.base != "" {
+        let bw = match pe.ssa_vals.get(gd.base) {
+          Some(w) => w
+          None => {
+            let w = qbe_tmp(g)
+            qbe_emit3(g, w, " =w loadsw ", pe.slots.get(gd.base).unwrap_or(""))
+            w
+          }
+        }
+        let (bl, ok, next, sum) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+        qbe_emit3(g, bl, " =l extsw ", bw)
+        qbe_emit4(g, ok, " =w csgel ", bl, ", 0")
+        qbe_emit5(g, next, " =w and ", all_ok, ", ", ok)
+        qbe_emit5(g, sum, " =l add ", scaled, ", ", bl)
+        all_ok = next
+        scaled = sum
+      }
       let last_off = gd.offset + gd.width - 1L
       let max_idx = if last_off == 0L {
         scaled
@@ -8508,7 +8553,7 @@ fn pir_try_emit_while_bce(
         qbe_emit5(g, mi, " =l add ", scaled, ", ", last_off.to_string())
         mi
       }
-      if gd.scale > 1L || last_off > 0L {
+      if gd.base != "" || gd.scale > 1L || last_off > 0L {
         let c_ov = qbe_tmp(g)
         let nxt1 = qbe_tmp(g)
         qbe_emit4(g, c_ov, " =w cslel ", max_idx, ", 2147483647")
@@ -8529,7 +8574,7 @@ fn pir_try_emit_while_bce(
     }
   }
 
-  // Fast loop: zero OOB checks for proven `(arr, iv * scale + offset)` guards.
+  // Fast loop: zero OOB checks for proven `(arr, base + iv * scale + offset)` guards.
   let added_keys : Array[String] = []
   let mut gi = 0
   while gi < guards.length() {
@@ -8636,7 +8681,7 @@ fn pir_try_emit_while_bce(
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth - 1
   }
-  pe.in_bce_versioned = false
+  pe.bce_iv = ""
 
   qbe_emit_lbl(g, l_end)
   true
