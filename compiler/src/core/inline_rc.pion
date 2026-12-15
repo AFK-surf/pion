@@ -344,29 +344,21 @@ fn irc_is_load_op(op : String) -> Bool {
 /// is a valid QBE temporary (matching `irc_parse_typed_def` + `irc_is_load_op`
 /// + `irc_is_valid_qbe_tmp`).
 fn irc_is_load_tmp_line(t : String) -> Bool {
+  irc_is_load_tmp_at(t, irc_lhs_end(t))
+}
+
+///|
+fn irc_is_load_tmp_at(t : String, eq_pos : Int) -> Bool {
   let n = t.length()
   if n < 14 || t.code_unit_at(0) != 37 {
     return false
   }
-  let mut eq_pos = -1
-  let mut j = 1
-  while j + 3 < n {
-    let c = t.code_unit_at(j)
-    if c == 32 {
-      if t.code_unit_at(j + 1) == 61 && t.code_unit_at(j + 3) == 32 {
-        let kc = t.code_unit_at(j + 2)
-        if kc == 119 || kc == 108 || kc == 115 || kc == 100 {
-          eq_pos = j
-        }
-      }
-      break
-    }
-    if irc_is_ws(c) {
-      break
-    }
-    j = j + 1
+  if eq_pos < 2 || eq_pos + 3 >= n || t.code_unit_at(eq_pos) != 32 ||
+    t.code_unit_at(eq_pos + 1) != 61 || t.code_unit_at(eq_pos + 3) != 32 {
+    return false
   }
-  if eq_pos < 2 {
+  let kc = t.code_unit_at(eq_pos + 2)
+  if kc != 119 && kc != 108 && kc != 115 && kc != 100 {
     return false
   }
   let mut op_s = eq_pos + 4
@@ -689,10 +681,10 @@ fn irc_line_has_phi(raw : String) -> Bool {
 
 ///|
 struct IrcSafeInfo {
-  /// Parameter defs plus full fallback counts when `unique_seen` is empty.
+  /// Parameter defs plus full fallback counts when `names.ids` is empty.
   /// Always query uniqueness via `irc_safe_def_is_unique`, never `def_count` directly.
   def_count : Map[String, Int]
-  unique_seen : Array[Int]
+  names : IrcLhsNames
   valid_rc_objs : Map[String, Bool]
   safe_addrs : Map[String, Bool]
   dp_addr_of : Map[String, String]
@@ -724,11 +716,11 @@ fn irc_parse_t_id(name : String) -> Int {
 
 ///|
 /// O(1) uniqueness check matching `def_count.get(name) == Some(1)`:
-/// when `unique_seen` is populated, every `%t<canonical>` defined in `code` is
-/// recorded directly in `unique_seen[id % n] == id` (with zero `%t` parameters),
+/// when `names.ids` is populated, every `%t<canonical>` defined in `code` is
+/// recorded directly in `names.ids[id % n] == id` (with zero `%t` parameters),
 /// while function parameters live in `def_count`.
 fn irc_safe_def_is_unique(safe_info : IrcSafeInfo, name : String) -> Bool {
-  let us = safe_info.unique_seen
+  let us = safe_info.names.ids
   let n = us.length()
   if n > 0 {
     let id = irc_parse_t_id(name)
@@ -743,24 +735,35 @@ fn irc_safe_def_is_unique(safe_info : IrcSafeInfo, name : String) -> Bool {
 }
 
 ///|
-/// Fast O(N) uniqueness census for `irc_collect_safe_load_info_code`:
-/// verifies every `%...` line in `code` defines a canonical `%t<1..9 digits>`
-/// with `" ="` and zero bucket collisions modulo `n`, and no parameter contains
-/// `%t`. Returns `seen_id` (`seen_id[id % n] = id`, `-1` empty) on success, or
-/// `[]` to fall back to the full `def_count` Map.
-fn irc_unique_lhs_seen(code : Array[String], fn_hdr : String) -> Array[Int] {
+/// Canonical definitions for one unmodified body. A collision, noncanonical
+/// name or %t parameter invalidates the entire census (use the Map fallback).
+struct IrcLhsNames {
+  ids : Array[Int]
+  ends : Array[Int]
+  buckets : Array[Int]
+}
+
+///|
+fn irc_empty_lhs_names() -> IrcLhsNames {
+  IrcLhsNames::{ ids: [], ends: [], buckets: [] }
+}
+
+///|
+fn irc_lhs_names(code : Array[String], fn_hdr : String) -> IrcLhsNames {
   let n = code.length()
-  if n == 0 || irc_strip_comment(fn_hdr).contains("%t") {
-    return []
+  if n == 0 || (fn_hdr.contains("%t") && irc_strip_comment(fn_hdr).contains("%t")) {
+    return irc_empty_lhs_names()
   }
   let seen_id = Array::make(n, -1)
+  let ends = Array::make(n, 0)
+  let buckets = Array::make(n, -1)
   let mut i = 0
   while i < n {
     let t = code[i]
     let end = t.length()
     if end > 0 && t.code_unit_at(0) == 37 {
       if end < 5 || t.code_unit_at(1) != 116 {
-        return []
+        return irc_empty_lhs_names()
       }
       let mut j = 2
       let mut id = 0
@@ -770,34 +773,43 @@ fn irc_unique_lhs_seen(code : Array[String], fn_hdr : String) -> Array[Int] {
           break
         }
         if j >= 11 {
-          return []
+          return irc_empty_lhs_names()
         }
         id = id * 10 + (c - 48)
         j = j + 1
       }
       if j == 2 || (j > 3 && t.code_unit_at(2) == 48) ||
         end - j < 2 || t.code_unit_at(j) != 32 || t.code_unit_at(j + 1) != 61 {
-        return []
+        return irc_empty_lhs_names()
       }
       let bucket = id % n
       if seen_id[bucket] >= 0 {
-        return []
+        return irc_empty_lhs_names()
       }
       seen_id[bucket] = id
+      ends[i] = j
+      buckets[i] = bucket
     }
     i = i + 1
   }
-  seen_id
+  IrcLhsNames::{ ids: seen_id, ends: ends, buckets: buckets }
+}
+
+///|
+fn irc_lhs_end(t : String) -> Int {
+  let n = t.length()
+  let mut i = 1
+  while i < n && !irc_is_ws(t.code_unit_at(i)) { i = i + 1 }
+  i
 }
 
 ///|
 /// Prefilter for `irc_collect_safe_load_info`: only a `=l` `alloc*`, `copy` or
 /// `add` can extend its tables, so any other definition is not parsed at all.
 /// May accept too much, never too little.
-fn irc_may_define_safe(t : String) -> Bool {
+fn irc_may_define_safe_at(t : String, end : Int) -> Bool {
   let n = t.length()
-  let mut i = 1
-  while i < n && !irc_is_ws(t.code_unit_at(i)) { i = i + 1 }
+  let mut i = end
   if !irc_slice_starts_with(t, i, n, " =l ") { return false }
   i = i + 4
   while i < n && irc_is_ws(t.code_unit_at(i)) { i = i + 1 }
@@ -833,16 +845,17 @@ fn irc_collect_safe_load_info_code(
   if irc_scan_fn_params(fn_hdr, def_count) < 0 {
     return IrcSafeInfo::{
       def_count: def_count,
-      unique_seen: [],
+      names: irc_empty_lhs_names(),
       valid_rc_objs: Map::new(),
       safe_addrs: Map::new(),
       dp_addr_of: Map::new(),
     }
   }
   let n = code.length()
-  let unique_seen = irc_unique_lhs_seen(code, fn_hdr)
-  let is_unique_fast = unique_seen.length() > 0
+  let names = irc_lhs_names(code, fn_hdr)
+  let is_unique_fast = names.ids.length() > 0
   let inc_args : Array[String] = []
+  // Pairs of line index and verified LHS end, including on the Map fallback.
   let safe_cand_idxs : Array[Int] = Array::with_capacity(n / 4 + 8)
   let mut i = 0
   while i < n {
@@ -857,8 +870,10 @@ fn irc_collect_safe_load_info_code(
             None => ()
           }
         }
-        if irc_may_define_safe(t) {
+        let end = if is_unique_fast { names.ends[i] } else { irc_lhs_end(t) }
+        if irc_may_define_safe_at(t, end) {
           safe_cand_idxs.push(i)
+          safe_cand_idxs.push(end)
         }
       } else if c0 == 99 && irc_match_rc_call(t) == 1 {
         let arg = irc_extract_rc_arg(t)
@@ -875,7 +890,7 @@ fn irc_collect_safe_load_info_code(
   let dp_addr_of : Map[String, String] = Map::new()
   let info = IrcSafeInfo::{
     def_count: def_count,
-    unique_seen: unique_seen,
+    names: names,
     valid_rc_objs: valid_rc_objs,
     safe_addrs: safe_addrs,
     dp_addr_of: dp_addr_of,
@@ -901,23 +916,7 @@ fn irc_collect_safe_load_info_code(
     let t = code[safe_cand_idxs[si]]
     let tn = t.length()
     if tn >= 7 && t.code_unit_at(0) == 37 {
-      let mut eq_pos = -1
-      let mut j = 1
-      while j + 3 < tn {
-        let c = t.code_unit_at(j)
-        if c == 32 {
-          if t.code_unit_at(j + 1) == 61 &&
-            t.code_unit_at(j + 2) == 108 &&
-            t.code_unit_at(j + 3) == 32 {
-            eq_pos = j
-          }
-          break
-        }
-        if irc_is_ws(c) {
-          break
-        }
-        j = j + 1
-      }
+      let eq_pos = safe_cand_idxs[si + 1]
       if eq_pos >= 2 {
         let mut op_start = eq_pos + 4
         while op_start < tn && irc_is_ws(t.code_unit_at(op_start)) {
@@ -1003,7 +1002,7 @@ fn irc_collect_safe_load_info_code(
         }
       }
     }
-    si = si + 1
+    si = si + 2
   }
   info
 }
@@ -1941,7 +1940,8 @@ fn irc_build_cfg_code(code : Array[String]) -> IrcCfg {
         cur_lbl_end = 0
         cur_has_phi = false
       }
-      if ln > 0 && line_t.contains("phi") && irc_find_phi_opcode_end(line_t, ln) >= 0 {
+      if !cur_has_phi && ln > 0 && line_t.code_unit_at(0) == 37 &&
+        line_t.contains("phi") && irc_find_phi_opcode_end(line_t, ln) >= 0 {
         cur_has_phi = true
       }
     }
@@ -3048,7 +3048,7 @@ fn irc_cancel_same_block_rc_dels(
               blk_len_of.length() > 0 &&
               op_len == 5 &&
               irc_slice_starts_with(t, op_start, op_end, "cugel")
-            let is_unique_fast = safe_info.unique_seen.length() > 0
+            let is_unique_fast = safe_info.names.ids.length() > 0
             let need_dup_kill = has_live_bounds && !is_unique_fast
             if is_loadl || is_shl || is_add || is_cugel || need_dup_kill {
               if is_loadl && is_unique_fast {
@@ -3462,7 +3462,7 @@ fn irc_cancel_same_block_rc(
   } else {
     IrcSafeInfo::{
       def_count: Map::new(),
-      unique_seen: [],
+      names: irc_empty_lhs_names(),
       valid_rc_objs: Map::new(),
       safe_addrs: Map::new(),
       dp_addr_of: Map::new(),
@@ -3916,11 +3916,13 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
   while o < n && irc_is_ws(t.code_unit_at(o)) {
     o = o + 1
   }
-  if irc_slice_starts_with(t, o, n, "loadl ") {
+  if o >= n { return 0 }
+  let c = t.code_unit_at(o)
+  if c == 108 && irc_slice_starts_with(t, o, n, "loadl ") {
     1
-  } else if irc_slice_starts_with(t, o, n, "copy ") {
+  } else if c == 99 && irc_slice_starts_with(t, o, n, "copy ") {
     2
-  } else if irc_slice_starts_with(t, o, n, "add ") {
+  } else if c == 97 && irc_slice_starts_with(t, o, n, "add ") {
     if irc_ends_with(t, ", 24") {
       let mut a = o + 4
       while a < n && irc_is_ws(t.code_unit_at(a)) {
@@ -3930,9 +3932,9 @@ fn irc_silent_op_at(t : String, j : Int) -> Int {
     } else {
       0
     }
-  } else if irc_slice_starts_with(t, o, n, "phi") {
+  } else if c == 112 && irc_slice_starts_with(t, o, n, "phi") {
     4
-  } else if irc_slice_starts_with(t, o, n, "alloc8 ") {
+  } else if c == 97 && irc_slice_starts_with(t, o, n, "alloc8 ") {
     5
   } else {
     0
@@ -4211,9 +4213,63 @@ fn irc_parse_t_bucket(
 }
 
 ///|
+/// Only canonical %tN references can name a slot in the dense tables.
+/// Decode digits once and check the identifier boundary before using the ID.
+/// The immortal pass demotes kind 4 to 1. The cross-block pass clears any
+/// private state, including its capped store count.
+fn irc_drop_slot_refs(
+  t : String,
+  start : Int,
+  end : Int,
+  ids : Array[Int],
+  state : Array[Int],
+  immortal : Bool,
+) -> Int {
+  let n = ids.length()
+  if n == 0 { return 0 }
+  let mut dropped = 0
+  let mut p = start
+  while end - p >= 3 {
+    if t.code_unit_at(p) != 37 {
+      p = p + 1
+      continue
+    }
+    p = p + 1
+    if t.code_unit_at(p) != 116 { continue }
+    p = p + 1
+    let first = p
+    let mut id = 0
+    while p < end && p - first < 9 {
+      let c = t.code_unit_at(p)
+      if c < 48 || c > 57 { break }
+      id = id * 10 + (c - 48)
+      p = p + 1
+    }
+    if p == first || (p - first > 1 && t.code_unit_at(first) == 48) ||
+      (p < end && irc_is_qbe_ident_char(t.code_unit_at(p))) {
+      continue
+    }
+    let b = id % n
+    if ids[b] == id {
+      if immortal {
+        if state[b] == 4 {
+          state[b] = 1
+          dropped = dropped + 1
+        }
+      } else {
+        state[b] = 0
+      }
+    }
+  }
+  dropped
+}
+
+///|
 /// Definition-name census result for canonical `%t<1..9 digits>` functions.
 /// Empty `ends` signals fallback to Map-based counting.
 struct IrcUniqueLhs {
+  buckets : Array[Int]
+  ops : Array[Int]
   ends : Array[Int]
   bucket_kind : Array[Int]
   bucket_id : Array[Int]
@@ -4245,7 +4301,14 @@ struct IrcFastSilent {
 /// Collisions, leading zeros, longer numbers, or any other spelling return an
 /// empty `IrcUniqueLhs`: the caller falls back to counting names in a Map.
 fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
+  irc_classify_lhs(code, irc_lhs_names(code, fn_hdr))
+}
+
+///|
+fn irc_classify_lhs(code : Array[String], names : IrcLhsNames) -> IrcUniqueLhs {
   let empty = IrcUniqueLhs::{
+    buckets: [],
+    ops: [],
     ends: [],
     bucket_kind: [],
     bucket_id: [],
@@ -4254,13 +4317,11 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
     usable_slot_count: 0,
   }
   let n = code.length()
-  // The whole header is searched, so a parameter can never share a `%t` name.
-  if n == 0 || (fn_hdr.contains("%t") && irc_strip_comment(fn_hdr).contains("%t")) {
+  if names.ids.length() == 0 {
     return empty
   }
   let bucket_kind = Array::make(n, 0)
-  let bucket_id = Array::make(n, -1)
-  let ends = Array::make(n, 0)
+  let ops = Array::make(n, 0)
   let mut usable_slot_count = 0
   let mut entry_lbl = ""
   let mut entry_end = n
@@ -4272,38 +4333,15 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
     if end > 0 {
       let c0 = t.code_unit_at(0)
       if c0 == 37 {
-        if end < 5 || t.code_unit_at(1) != 116 {
-          return empty
-        }
-        let mut j = 2
-        let mut id = 0
-        while j < end {
-          let c = t.code_unit_at(j)
-          if c < 48 || c > 57 {
-            break
-          }
-          if j >= 11 {
-            return empty
-          }
-          id = id * 10 + (c - 48)
-          j = j + 1
-        }
-        if j == 2 ||
-          (j > 3 && t.code_unit_at(2) == 48) ||
-          end - j < 2 ||
-          t.code_unit_at(j) != 32 ||
-          t.code_unit_at(j + 1) != 61 {
-          return empty
-        }
-        let bucket = id % n
-        if bucket_kind[bucket] != 0 {
-          return empty
-        }
+        let j = names.ends[i]
+        let bucket = names.buckets[i]
         if entry_ok && entry_end == n && end - j == 12 && t.ends_with(" =l alloc8 8") {
+          ops[i] = 5
           bucket_kind[bucket] = 4
           usable_slot_count = usable_slot_count + 1
         } else {
           let op = irc_silent_op_at(t, j)
+          ops[i] = op
           bucket_kind[bucket] = if op == 1 {
             2
           } else if op == 2 || op == 3 || op == 4 {
@@ -4312,8 +4350,6 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
             1
           }
         }
-        bucket_id[bucket] = id
-        ends[i] = j
       } else if c0 == 64 {
         if entry_lbl == "" {
           entry_lbl = irc_extract_label_tok(t)
@@ -4333,9 +4369,11 @@ fn irc_unique_lhs_info(code : Array[String], fn_hdr : String) -> IrcUniqueLhs {
     i = i + 1
   }
   IrcUniqueLhs::{
-    ends: ends,
+    ends: names.ends,
+    buckets: names.buckets,
+    ops: ops,
     bucket_kind: bucket_kind,
-    bucket_id: bucket_id,
+    bucket_id: names.ids,
     entry_end: entry_end,
     entry_ok: entry_ok,
     usable_slot_count: usable_slot_count,
@@ -4456,8 +4494,8 @@ fn irc_collect_immortal_regs_fast_core(
       if tn > 0 {
         let c0 = t.code_unit_at(0)
         if c0 == 37 {
-          scan_from = 1
-          if irc_silent_op_at(t, ends[i]) == 1 {
+          scan_from = ends[i]
+          if info.ops[i] == 1 {
             scan_to = 0
           }
         } else if c0 == 115 {
@@ -4468,34 +4506,8 @@ fn irc_collect_immortal_regs_fast_core(
           }
         }
       }
-      let mut p = scan_from
-      while p < scan_to {
-        if t.code_unit_at(p) == 37 {
-          let mut q = p + 1
-          while q < scan_to {
-            let ch = t.code_unit_at(q)
-            if !((ch >= 48 && ch <= 57) ||
-              (ch >= 97 && ch <= 122) ||
-              ch == 95 ||
-              (ch >= 65 && ch <= 90) ||
-              ch == 46 ||
-              ch == 36) {
-              break
-            }
-            q = q + 1
-          }
-          if q > p + 1 {
-            let b = irc_parse_t_bucket(t, p, q, bucket_id, n)
-            if b >= 0 && bucket_kind[b] == 4 {
-              bucket_kind[b] = 1
-              usable_slot_count = usable_slot_count - 1
-            }
-          }
-          p = q
-        } else {
-          p = p + 1
-        }
-      }
+      usable_slot_count = usable_slot_count -
+        irc_drop_slot_refs(t, scan_from, scan_to, bucket_id, bucket_kind, true)
       i = i + 1
     }
   }
@@ -4624,16 +4636,12 @@ fn irc_collect_immortal_regs_fast_core(
         }
       } else if c0 == 37 {
         let j = ends[i]
-        let op = irc_silent_op_at(t, j)
+        let op = info.ops[i]
         if op == 0 || (!has_slots && (op == 1 || op == 5)) {
           i = i + 1
           continue
         }
-        let lb = irc_parse_t_bucket(t, 0, j, bucket_id, n)
-        if lb < 0 {
-          i = i + 1
-          continue
-        }
+        let lb = info.buckets[i]
         if op == 5 {
           let lbk = bucket_kind[lb]
           if (lbk & 7) == 4 {
@@ -5340,10 +5348,10 @@ fn irc_cancel_xblock_candidates(
 
   // Collect private non-escaping stack slots (`alloc8 8` / `alloc4 4` in entry
   // block used only as load/store address) from pre-stripped `code`.
-  // When `safe_info.unique_seen.length() == n`, pack kind + capped store count
+  // When `safe_info.names.ids.length() == n`, pack kind + capped store count
   // into a single lazy `priv_state[n]` array (`0` non-slot, `1` non-8 slot,
   // `2` `alloc8 8` 0 stores, `3` `alloc8 8` 1 store, `4` `alloc8 8` >=2 stores).
-  let us = safe_info.unique_seen
+  let us = safe_info.names.ids
   let use_fast_slots = us.length() == n
   let mut priv_state : Array[Int] = []
   let priv_slots_opt : Option[Map[String, Bool]] = if use_fast_slots { None } else { Some(Map::new()) }
@@ -5418,8 +5426,11 @@ fn irc_cancel_xblock_candidates(
         if tn > 0 {
           let c0 = t.code_unit_at(0)
           if c0 == 37 {
-            scan_from = 1
-            if irc_is_load_tmp_line(t) {
+            scan_from = safe_info.names.ends[li]
+            // A load starts with 'l' after the type and optional whitespace.
+            let op = scan_from + 4
+            if op < tn && (t.code_unit_at(op) == 108 || irc_is_ws(t.code_unit_at(op))) &&
+              irc_is_load_tmp_at(t, scan_from) {
               scan_to = 0
             }
           } else if c0 == 115 {
@@ -5445,33 +5456,7 @@ fn irc_cancel_xblock_candidates(
             }
           }
         }
-        let mut p = scan_from
-        while p < scan_to {
-          if t.code_unit_at(p) == 37 {
-            let mut q = p + 1
-            while q < scan_to {
-              let ch = t.code_unit_at(q)
-              if !((ch >= 48 && ch <= 57) ||
-                (ch >= 97 && ch <= 122) ||
-                ch == 95 ||
-                (ch >= 65 && ch <= 90) ||
-                ch == 46 ||
-                ch == 36) {
-                break
-              }
-              q = q + 1
-            }
-            if q > p + 1 {
-              let b = irc_parse_t_bucket(t, p, q, us, n)
-              if b >= 0 && priv_state[b] > 0 {
-                priv_state[b] = 0
-              }
-            }
-            p = q
-          } else {
-            p = p + 1
-          }
-        }
+        let _ = irc_drop_slot_refs(t, scan_from, scan_to, us, priv_state, false)
         li = li + 1
       }
     }
@@ -6302,7 +6287,7 @@ fn irc_cleanup_fn_body_spans(
   let mut has_safe = false
   let mut cur_safe = IrcSafeInfo::{
     def_count: Map::new(),
-    unique_seen: [],
+    names: irc_empty_lhs_names(),
     valid_rc_objs: Map::new(),
     safe_addrs: Map::new(),
     dp_addr_of: Map::new(),
@@ -6351,7 +6336,7 @@ fn irc_cleanup_fn_body_spans(
             } else {
               cur_safe = IrcSafeInfo::{
                 def_count: Map::new(),
-                unique_seen: [],
+                names: irc_empty_lhs_names(),
                 valid_rc_objs: Map::new(),
                 safe_addrs: Map::new(),
                 dp_addr_of: Map::new(),
@@ -6367,6 +6352,7 @@ fn irc_cleanup_fn_body_spans(
             }
             if tv == 0 {
               has_cfg = irc_compact_spans_mask_in_place(cur_starts, cur_ends, cur_code, del_x, has_cfg, cur_cfg)
+              has_safe = false
             }
           }
         }
@@ -6388,7 +6374,12 @@ fn irc_cleanup_fn_body_spans(
   let del_idxs = if !has_seed {
     irc_collect_rc_zero_dels_spans(ssa, cur_starts, cur_ends, cur_code, raw_has_hash)
   } else {
-    let info = irc_unique_lhs_info(cur_code, fn_hdr)
+    // Compaction changes both the line indices and the bucket modulus.
+    let info = if has_safe && cur_safe.names.ids.length() > 0 {
+      irc_classify_lhs(cur_code, cur_safe.names)
+    } else {
+      irc_unique_lhs_info(cur_code, fn_hdr)
+    }
     if info.ends.length() != 0 {
       if !irc_fn_hdr_has_valid_params(fn_hdr) {
         if has_rc_zero {
@@ -6596,7 +6587,7 @@ fn irc_cleanup_fn_body_with_code(
   let mut has_safe = false
   let mut cur_safe = IrcSafeInfo::{
     def_count: Map::new(),
-    unique_seen: [],
+    names: irc_empty_lhs_names(),
     valid_rc_objs: Map::new(),
     safe_addrs: Map::new(),
     dp_addr_of: Map::new(),
@@ -6646,7 +6637,7 @@ fn irc_cleanup_fn_body_with_code(
             } else {
               cur_safe = IrcSafeInfo::{
                 def_count: Map::new(),
-                unique_seen: [],
+                names: irc_empty_lhs_names(),
                 valid_rc_objs: Map::new(),
                 safe_addrs: Map::new(),
                 dp_addr_of: Map::new(),
