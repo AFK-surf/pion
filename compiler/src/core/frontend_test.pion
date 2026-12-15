@@ -543,6 +543,50 @@ test "negative: E_TYPE_MISMATCH on incompatible types" {
 }
 
 ///|
+test "type mismatch hints identify only compatible shadowed bindings" {
+  let pre =
+    "pub fn f(x : Bool) -> Bool { x }\n" +
+    "pub struct Flag { value : Bool }\n" +
+    "pub fn Flag::take(self : Flag, x : Bool) -> Bool { x }\n" +
+    "pub fn run(flag : Flag) -> Bool {\n"
+  let inner = "  if true {\n    let heads = 1\n"
+  let start = pre + "  let heads = true\n" + inner
+  let end = "\n  }\n  false\n}\n"
+  let note = " (note: `heads` (`Int`, line 7) shadows outer `heads` (`Bool`, line 5))"
+  for body in [
+    "let _ = !heads",
+    "let _ = f(heads)",
+    "let _ = flag.take(heads)",
+    "if heads { () }",
+    "while heads { break }",
+    "let _ : Bool = heads",
+    "return heads",
+    "let mut b = true\n    b = heads",
+    "let _ = Flag::{ value: heads }",
+    "let _ = true == heads",
+  ] {
+    let (ok, json, ds) = check_one(start + body + end)
+    assert_true(!ok && ds[0].code == "E_TYPE_MISMATCH", body + json)
+    assert_eq(ds[0].expected, "Bool")
+    assert_eq(ds[0].found, "Int")
+    assert_true(str_contains(ds[0].fixit, note), body + json)
+  }
+  let nested = pre + "  let heads = false\n  if true {\n    let heads = true\n    if true {\n      let heads = \"x\"\n"
+  let (_, _, deep) = check_one(nested + inner + "let _ = !heads\n  }\n  }" + end)
+  assert_eq(deep[0].fixit, "apply `!` to a `Bool` expression (note: `heads` (`Int`, line 11) shadows outer `heads` (`Bool`, line 7))")
+  for src in [
+    pre + "  let heads = \"x\"\n" + inner + "return heads" + end,
+    start + "return heads + 1" + end,
+  ] {
+    let (_, _, ds) = check_one(src)
+    assert_eq(ds[0].code, "E_TYPE_MISMATCH")
+    assert_eq(ds[0].fixit, "return a value of type `Bool`")
+  }
+  let (ok, json, ds) = check_one(start + "let _ : Int = heads" + end)
+  assert_true(ok && ds.length() == 0, json)
+}
+
+///|
 test "negative: E_NON_EXHAUSTIVE on missing enum variant with fixit" {
   let src =
     "pub enum Status {\n" +
