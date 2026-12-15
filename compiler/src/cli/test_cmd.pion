@@ -5568,15 +5568,7 @@ fn drv_cstub_queue_group(
   pin : DrvCasPinSession,
   out_objs : Array[String],
   out_keys : Array[String],
-  miss_specs : Array[String],
-  miss_src_paths : Array[String],
-  miss_norm_srcs : Array[String],
-  miss_src_hashes : Array[String],
-  miss_pre_hash_ms : Array[Int64],
-  miss_pre_snaps : Array[Map[String, String]],
-  miss_search_dirs : Array[Array[String]],
-  miss_base_keys : Array[String],
-  miss_is_cl_exe : Array[Bool],
+  misses : Array[DrvWsCstubMiss],
   seen_miss_base : Map[String, Int],
   bf_pkg : Array[Int],
   bf_slot : Array[Int],
@@ -5712,7 +5704,7 @@ fn drv_cstub_queue_group(
           } else {
             ""
           }
-          let idx = miss_specs.length()
+          let idx = misses.length()
           if cstub_cache_ok {
             seen_miss_base.set(base_key, idx)
           }
@@ -5729,22 +5721,27 @@ fn drv_cstub_queue_group(
           }
           argv.push("-c")
           argv.push(src_path)
-          let is_cl = drv_is_cl_exe_driver(compiler)
-          miss_specs.push(
-            drv_pack_str_list([
-              src_path,
-              compiler,
-              drv_pack_str_list(argv),
-            ]),
-          )
-          miss_src_paths.push(src_path)
-          miss_norm_srcs.push(compile_norm_src)
-          miss_src_hashes.push(compile_src_hash)
-          miss_pre_hash_ms.push(compile_pre_hash_ms)
-          miss_pre_snaps.push(pre_snap)
-          miss_search_dirs.push(search_dirs)
-          miss_base_keys.push(compile_base_key)
-          miss_is_cl_exe.push(is_cl)
+          let sz = fs_size(world, src_path)
+          // Output paths are set when the misses are staged
+          // (`drv_ws_cstub_restage`).
+          misses.push(DrvWsCstubMiss::{
+            slot_idx: idx,
+            is_cxx: is_cxx,
+            src_size: if sz > 0L { sz } else { 1L },
+            compiler: compiler,
+            src_path: src_path,
+            compile_norm_src: compile_norm_src,
+            compile_src_hash: compile_src_hash,
+            compile_base_key: compile_base_key,
+            is_cl_exe: drv_is_cl_exe_driver(compiler),
+            obj_tmp: "",
+            dep_tmp: "",
+            pre_hash_ms: compile_pre_hash_ms,
+            pre_snap: pre_snap,
+            search_dirs: search_dirs,
+            argv_head: argv,
+            argv: argv,
+          })
           idx
         }
       }
@@ -5762,11 +5759,79 @@ fn drv_cstub_queue_group(
 }
 
 ///|
-/// Compiles all needed packages' `c_sources` for `pionc test` in parallel
-/// (bounded by `jobs`), populating production `pkg_cstub_*` for all needed
-/// packages and package-local `pkg_test_cstub_*` (`[link.test]` / `[link.test.<os>]`)
-/// only for selected packages under test, in deterministic `(k, si)` order.
-fn drv_compile_ws_c_sources_parallel(
+/// The `c_sources` of a `pionc test` after the CAS lookup
+/// (`drv_plan_test_c_sources`): the misses, deduplicated by base key and staged
+/// in `ws.stage_dir` (no staging directory when there are none), and for each
+/// queued source the package, slot and miss its object fills (`bf_*`).
+struct DrvTestCstubPlan {
+  ws : DrvWsCstubPlan
+  bf_pkg : Array[Int]
+  bf_slot : Array[Int]
+  bf_miss : Array[Int]
+  bf_is_test : Array[Bool]
+}
+
+///|
+/// Whether a `pionc test` compiles any `c_sources`: production ones of a
+/// package in `need_cstub`, or `[link.test]` ones of a package under test.
+fn drv_test_has_c_sources(
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  need_cstub : Array[Bool],
+  need_test_cstub : Array[Bool],
+  qbe_target : String,
+) -> Bool {
+  let os = drv_target_os(qbe_target)
+  let mut k = 0
+  while k < topo_order.length() {
+    if need_cstub[k] {
+      let node = nodes[topo_order[k]]
+      if drv_ws_node_c_sources(node, os, qbe_target).length() > 0 {
+        return true
+      }
+      if need_test_cstub[k] {
+        let plat_test = drv_ws_node_plat_test_link(node, os)
+        let has_t = node.link_test_common.c_sources.length() > 0 ||
+          plat_test.c_sources.length() > 0 ||
+          (match node.link_test_targets.get(qbe_target) {
+            Some(tspec) => tspec.c_sources.length() > 0
+            None => false
+          })
+        if has_t {
+          return true
+        }
+      }
+    }
+    k = k + 1
+  }
+  false
+}
+
+///|
+fn drv_ws_node_plat_test_link(node : PkgNodeInput, os : String) -> LinkSpec {
+  if os == "macos" {
+    node.link_test_macos
+  } else if os == "ios" {
+    node.link_test_ios
+  } else if os == "android" {
+    node.link_test_android
+  } else if os == "windows" {
+    node.link_test_windows
+  } else if os == "wasm" {
+    node.link_test_wasm
+  } else {
+    node.link_test_linux
+  }
+}
+
+///|
+/// Looks up the `c_sources` a `pionc test` needs in the shared CAS: production
+/// ones of every package in `need_cstub` into `pkg_cstub_*`, package-local
+/// `[link.test]` / `[link.test.<os>]` ones only for selected packages under
+/// test into `pkg_test_cstub_*`, in deterministic `(k, si)` order. Hits are
+/// filled in; each miss leaves an empty slot, filled by
+/// `drv_finish_test_c_sources`. Compiles nothing.
+fn drv_plan_test_c_sources(
   world : World,
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
@@ -5777,7 +5842,6 @@ fn drv_compile_ws_c_sources_parallel(
   rt_lib : String,
   cache_dir : String,
   trace_cas : Bool,
-  jobs : Int,
   file_hash_memo : Map[String, String],
   pkg_cstub_objs : Array[Array[String]],
   pkg_cstub_keys : Array[Array[String]],
@@ -5785,14 +5849,10 @@ fn drv_compile_ws_c_sources_parallel(
   pkg_test_cstub_objs : Array[Array[String]],
   pkg_test_cstub_keys : Array[Array[String]],
   pkg_test_cstub_cxx : Array[Bool],
-  cstub_new_keys : Array[String],
-  cstub_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
-  quiet : Bool,
   out_consumed : Array[String],
-  out_inputs_incomplete : Array[Bool],
   bypass_cache : Bool,
-) -> Result[Unit, String] {
+) -> Result[DrvTestCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
   let rt_inc_dirs_joined = drv_join_char(rt_inc_dirs, "\n")
@@ -5804,15 +5864,7 @@ fn drv_compile_ws_c_sources_parallel(
   let sys_env_fp = drv_cstub_sys_env_fp(world, qbe_target, "", hash_sys_hdrs)
   let cc_ver_cache : Map[String, String] = Map([])
   let absent_memo : Map[String, Bool] = Map([])
-  let miss_specs : Array[String] = []
-  let miss_src_paths : Array[String] = []
-  let miss_norm_srcs : Array[String] = []
-  let miss_src_hashes : Array[String] = []
-  let miss_pre_hash_ms : Array[Int64] = []
-  let miss_pre_snaps : Array[Map[String, String]] = []
-  let miss_search_dirs : Array[Array[String]] = []
-  let miss_base_keys : Array[String] = []
-  let miss_is_cl_exe : Array[Bool] = []
+  let misses : Array[DrvWsCstubMiss] = []
   let seen_miss_base : Map[String, Int] = Map([])
   let bf_pkg : Array[Int] = []
   let bf_slot : Array[Int] = []
@@ -5824,65 +5876,12 @@ fn drv_compile_ws_c_sources_parallel(
   while k < n {
     if need_cstub[k] {
       let node = nodes[topo_order[k]]
-      let plat = if os == "macos" {
-        node.link_macos
-      } else if os == "ios" {
-        node.link_ios
-      } else if os == "android" {
-        node.link_android
-      } else if os == "windows" {
-        node.link_windows
-      } else if os == "wasm" {
-        node.link_wasm
-      } else {
-        node.link_linux
-      }
-      let base_c_sources : Array[String] = []
-      let mut i = 0
-      while i < node.link_common.c_sources.length() {
-        push_unique_lib(
-          base_c_sources,
-          drv_resolve_pkg_path(node.dir, node.link_common.c_sources[i]),
-        )
-        i = i + 1
-      }
-      i = 0
-      while i < plat.c_sources.length() {
-        push_unique_lib(
-          base_c_sources,
-          drv_resolve_pkg_path(node.dir, plat.c_sources[i]),
-        )
-        i = i + 1
-      }
-      match node.link_targets.get(qbe_target) {
-        Some(tspec) => {
-          i = 0
-          while i < tspec.c_sources.length() {
-            push_unique_lib(
-              base_c_sources,
-              drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
-            )
-            i = i + 1
-          }
-        }
-        None => ()
-      }
-      let plat_test = if os == "macos" {
-        node.link_test_macos
-      } else if os == "ios" {
-        node.link_test_ios
-      } else if os == "android" {
-        node.link_test_android
-      } else if os == "windows" {
-        node.link_test_windows
-      } else if os == "wasm" {
-        node.link_test_wasm
-      } else {
-        node.link_test_linux
-      }
+      let plat = drv_ws_node_plat_link(node, os)
+      let base_c_sources = drv_ws_node_c_sources(node, os, qbe_target)
+      let plat_test = drv_ws_node_plat_test_link(node, os)
       let test_c_sources : Array[String] = []
+      let mut i = 0
       if need_test_cstub[k] {
-        i = 0
         while i < node.link_test_common.c_sources.length() {
           let p = drv_resolve_pkg_path(node.dir, node.link_test_common.c_sources[i])
           if !drv_str_arr_contains(base_c_sources, p) {
@@ -5967,15 +5966,7 @@ fn drv_compile_ws_c_sources_parallel(
             pin,
             cstub_objs,
             cstub_keys,
-            miss_specs,
-            miss_src_paths,
-            miss_norm_srcs,
-            miss_src_hashes,
-            miss_pre_hash_ms,
-            miss_pre_snaps,
-            miss_search_dirs,
-            miss_base_keys,
-            miss_is_cl_exe,
+            misses,
             seen_miss_base,
             bf_pkg,
             bf_slot,
@@ -6041,15 +6032,7 @@ fn drv_compile_ws_c_sources_parallel(
             pin,
             tcstub_objs,
             tcstub_keys,
-            miss_specs,
-            miss_src_paths,
-            miss_norm_srcs,
-            miss_src_hashes,
-            miss_pre_hash_ms,
-            miss_pre_snaps,
-            miss_search_dirs,
-            miss_base_keys,
-            miss_is_cl_exe,
+            misses,
             seen_miss_base,
             bf_pkg,
             bf_slot,
@@ -6070,148 +6053,187 @@ fn drv_compile_ws_c_sources_parallel(
     }
     k = k + 1
   }
-  let nm = miss_specs.length()
+  let unstaged = DrvWsCstubPlan::{
+    slot_objs: [],
+    slot_keys: [],
+    misses: misses,
+    stage_dir: "",
+    any_cxx: false,
+    hash_sys_hdrs: hash_sys_hdrs,
+    sys_drive: sys_drive,
+  }
+  let ws = if misses.length() == 0 {
+    unstaged
+  } else {
+    match drv_ws_cstub_restage(world, unstaged, cache_dir) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(DrvTestCstubPlan::{
+    ws: ws,
+    bf_pkg: bf_pkg,
+    bf_slot: bf_slot,
+    bf_miss: bf_miss,
+    bf_is_test: bf_is_test,
+  })
+}
+
+///|
+fn drv_test_cstub_fail_msg(m : DrvWsCstubMiss, rc : Int, detail : String) -> String {
+  drv_tool_err(
+    "failed to compile c_source " +
+    m.src_path +
+    " with " +
+    m.compiler +
+    " (exit code " +
+    rc.to_string() +
+    ")",
+    detail,
+  )
+}
+
+///|
+/// Compiles the planned misses of a `pionc test` in this process into its
+/// exclusive staging directory only (never publishing inside compile loops or
+/// worker threads, so a partial failure leaves zero orphan `.o` files): one
+/// after another for a single miss or `jobs <= 1` (stopping at the first
+/// failure), otherwise on up to `jobs` OS threads in miss order, reporting the
+/// first failed miss. With `quiet`, compiler output is captured and a failure
+/// carries its excerpt (`drv_exec_tool`).
+fn drv_exec_test_c_sources(world : World, plan : DrvWsCstubPlan, jobs : Int, quiet : Bool) -> Result[Unit, String] {
+  let nm = plan.misses.length()
   if nm == 0 {
     return Ok(())
   }
   let nw_max = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-  let stage_dir = match drv_mktemp_dir_near(world, cache_dir + "/obj/cstub_stage") {
-    Ok(d) => d
-    Err(e) => return Err(e)
-  }
-  let miss_tmp_paths : Array[String] = []
-  let miss_dep_paths : Array[String] = []
-  let mut ti = 0
-  while ti < nm {
-    miss_tmp_paths.push(stage_dir + "/obj_" + ti.to_string() + ".o")
-    miss_dep_paths.push(stage_dir + "/dep_" + ti.to_string() + ".d")
-    ti = ti + 1
-  }
-  let compile_start_ms = clock_now_ms(world)
-  // Phase 1: compile all missed C stubs into this process's exclusive staging
-  // directory only (never publish inside compile loops or worker threads so a
-  // partial failure leaves zero orphan `.o` files and never touches another
-  // concurrent process's staging files).
   if nm == 1 || nw_max <= 1 {
     let mut ji = 0
     while ji < nm {
-      let fields = drv_unpack_str_list(miss_specs[ji])
-      let src_path = fields[0]
-      let compiler = fields[1]
-      let argv = drv_unpack_str_list(fields[2])
-      let obj_tmp = miss_tmp_paths[ji]
-      let dep_tmp = miss_dep_paths[ji]
-      drv_cstub_append_dep_args(argv, compiler, dep_tmp, obj_tmp)
-      let (rc, detail) = drv_exec_tool(world, argv, quiet)
+      let m = plan.misses[ji]
+      let (rc, detail) = drv_exec_tool(world, m.argv, quiet)
       if rc != 0 {
-        return drv_cstub_fail_with_cleanup(
-          world,
-          stage_dir,
-          drv_tool_err(
-            "failed to compile c_source " +
-            src_path +
-            " with " +
-            compiler +
-            " (exit code " +
-            rc.to_string() +
-            ")",
-            detail,
-          ),
-        )
+        return drv_cstub_fail_with_cleanup(world, plan.stage_dir, drv_test_cstub_fail_msg(m, rc, detail))
       }
       ji = ji + 1
     }
-  } else {
-    let nw = if nm < nw_max { nm } else { nw_max }
-    let packed_all = drv_pack_str_list(miss_specs)
-    let cursor = AtomicInt::new(0)
-    let err_ch : Channel[String] = Channel::new(nm + 1)
-    let sdir = stage_dir
-    scope(world, fn(s : Scope) -> Unit {
-      let mut wi = 0
-      while wi < nw {
-        spawn(s, fn() -> Unit {
-          let items = drv_unpack_str_list(packed_all)
-          while true {
-            let ji = cursor.fetch_add(1)
-            if ji >= items.length() {
-              break
-            }
-            let fields = drv_unpack_str_list(items[ji])
-            let src_path = fields[0]
-            let compiler = fields[1]
-            let argv = drv_unpack_str_list(fields[2])
-            let obj_tmp = sdir + "/obj_" + ji.to_string() + ".o"
-            let dep_tmp = sdir + "/dep_" + ji.to_string() + ".d"
-            drv_cstub_append_dep_args(argv, compiler, dep_tmp, obj_tmp)
-            let (rc, detail) = drv_exec_tool(world, argv, quiet)
-            if rc != 0 {
-              let _ = err_ch.send(
-                ji.to_string() +
-                "\t" +
-                drv_tool_err(
-                  "failed to compile c_source " +
-                  src_path +
-                  " with " +
-                  compiler +
-                  " (exit code " +
-                  rc.to_string() +
-                  ")",
-                  detail,
-                ),
-              )
-            }
+    return Ok(())
+  }
+  let nw = if nm < nw_max { nm } else { nw_max }
+  let specs : Array[String] = []
+  let mut si = 0
+  while si < nm {
+    let m = plan.misses[si]
+    specs.push(drv_pack_str_list([m.src_path, m.compiler, drv_pack_str_list(m.argv)]))
+    si = si + 1
+  }
+  let packed_all = drv_pack_str_list(specs)
+  let cursor = AtomicInt::new(0)
+  let err_ch : Channel[String] = Channel::new(nm + 1)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < nw {
+      spawn(s, fn() -> Unit {
+        let items = drv_unpack_str_list(packed_all)
+        while true {
+          let ji = cursor.fetch_add(1)
+          if ji >= items.length() {
+            break
           }
-        })
-        wi = wi + 1
-      }
-    })
-    err_ch.close()
-    let mut has_err = false
-    let mut first_idx = 0
-    let mut first_msg = ""
-    while true {
-      match err_ch.recv() {
-        Some(msg) => {
-          let ei = drv_msg_idx(msg)
-          if !has_err || ei < first_idx {
-            has_err = true
-            first_idx = ei
-            first_msg = drv_msg_payload(msg)
+          let fields = drv_unpack_str_list(items[ji])
+          let (rc, detail) = drv_exec_tool(world, drv_unpack_str_list(fields[2]), quiet)
+          if rc != 0 {
+            let _ = err_ch.send(
+              ji.to_string() +
+              "\t" +
+              drv_tool_err(
+                "failed to compile c_source " +
+                fields[0] +
+                " with " +
+                fields[1] +
+                " (exit code " +
+                rc.to_string() +
+                ")",
+                detail,
+              ),
+            )
           }
         }
-        None => break
-      }
+      })
+      wi = wi + 1
     }
-    if has_err {
-      return drv_cstub_fail_with_cleanup(world, stage_dir, first_msg)
+  })
+  err_ch.close()
+  let mut has_err = false
+  let mut first_idx = 0
+  let mut first_msg = ""
+  while true {
+    match err_ch.recv() {
+      Some(msg) => {
+        let ei = drv_msg_idx(msg)
+        if !has_err || ei < first_idx {
+          has_err = true
+          first_idx = ei
+          first_msg = drv_msg_payload(msg)
+        }
+      }
+      None => break
     }
   }
-  // Phase 2: all compiles succeeded; verify each staged object via `lstat`
-  // (non-empty regular file, no symlinks), parse & hash real header deps,
-  // publish sequentially on the main thread, and backfill `pkg_cstub_objs`.
+  if has_err {
+    return drv_cstub_fail_with_cleanup(world, plan.stage_dir, first_msg)
+  }
+  Ok(())
+}
+
+///|
+/// Publishes the compiled misses of `plan` sequentially on this thread (each
+/// staged object verified via `lstat`, its real header deps parsed and hashed)
+/// and fills their slots in `pkg_cstub_*` / `pkg_test_cstub_*`.
+fn drv_finish_test_c_sources(
+  world : World,
+  plan : DrvTestCstubPlan,
+  cache_dir : String,
+  trace_cas : Bool,
+  pkg_cstub_objs : Array[Array[String]],
+  pkg_cstub_keys : Array[Array[String]],
+  pkg_test_cstub_objs : Array[Array[String]],
+  pkg_test_cstub_keys : Array[Array[String]],
+  cstub_new_keys : Array[String],
+  cstub_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
+) -> Result[Unit, String] {
+  let ws = plan.ws
+  let nm = ws.misses.length()
+  if nm == 0 {
+    return Ok(())
+  }
+  let stage_dir = ws.stage_dir
   let resolved_objs : Array[String] = []
   let resolved_keys : Array[String] = []
   let mut keep_stage = false
   let mut mi = 0
   while mi < nm {
+    let m = ws.misses[mi]
     match
       drv_cstub_publish_one(
         world,
         cache_dir,
         stage_dir,
-        miss_src_paths[mi],
-        miss_norm_srcs[mi],
-        miss_src_hashes[mi],
-        miss_base_keys[mi],
-        miss_is_cl_exe[mi],
-        miss_tmp_paths[mi],
-        miss_dep_paths[mi],
-        miss_pre_hash_ms[mi],
-        miss_pre_snaps[mi],
-        miss_search_dirs[mi],
-        hash_sys_hdrs,
-        sys_drive,
+        m.src_path,
+        m.compile_norm_src,
+        m.compile_src_hash,
+        m.compile_base_key,
+        m.is_cl_exe,
+        m.obj_tmp,
+        m.dep_tmp,
+        m.pre_hash_ms,
+        m.pre_snap,
+        m.search_dirs,
+        ws.hash_sys_hdrs,
+        ws.sys_drive,
         trace_cas,
         cstub_new_keys,
         cstub_new_sizes,
@@ -6232,13 +6254,13 @@ fn drv_compile_ws_c_sources_parallel(
     mi = mi + 1
   }
   let mut bi = 0
-  while bi < bf_pkg.length() {
-    if bf_is_test[bi] {
-      pkg_test_cstub_objs[bf_pkg[bi]][bf_slot[bi]] = resolved_objs[bf_miss[bi]]
-      pkg_test_cstub_keys[bf_pkg[bi]][bf_slot[bi]] = resolved_keys[bf_miss[bi]]
+  while bi < plan.bf_pkg.length() {
+    if plan.bf_is_test[bi] {
+      pkg_test_cstub_objs[plan.bf_pkg[bi]][plan.bf_slot[bi]] = resolved_objs[plan.bf_miss[bi]]
+      pkg_test_cstub_keys[plan.bf_pkg[bi]][plan.bf_slot[bi]] = resolved_keys[plan.bf_miss[bi]]
     } else {
-      pkg_cstub_objs[bf_pkg[bi]][bf_slot[bi]] = resolved_objs[bf_miss[bi]]
-      pkg_cstub_keys[bf_pkg[bi]][bf_slot[bi]] = resolved_keys[bf_miss[bi]]
+      pkg_cstub_objs[plan.bf_pkg[bi]][plan.bf_slot[bi]] = resolved_objs[plan.bf_miss[bi]]
+      pkg_cstub_keys[plan.bf_pkg[bi]][plan.bf_slot[bi]] = resolved_keys[plan.bf_miss[bi]]
     }
     bi = bi + 1
   }
@@ -6247,6 +6269,206 @@ fn drv_compile_ws_c_sources_parallel(
     Ok(())
   } else {
     drv_clean_cstub_stage_dir(world, stage_dir)
+  }
+}
+
+///|
+/// Compiles all needed packages' `c_sources` for `pionc test` in this process
+/// (`drv_plan_test_c_sources`, `drv_exec_test_c_sources`,
+/// `drv_finish_test_c_sources`).
+fn drv_compile_ws_c_sources_parallel(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  need_cstub : Array[Bool],
+  need_test_cstub : Array[Bool],
+  qbe_target : String,
+  release : Bool,
+  rt_lib : String,
+  cache_dir : String,
+  trace_cas : Bool,
+  jobs : Int,
+  file_hash_memo : Map[String, String],
+  pkg_cstub_objs : Array[Array[String]],
+  pkg_cstub_keys : Array[Array[String]],
+  pkg_cstub_cxx : Array[Bool],
+  pkg_test_cstub_objs : Array[Array[String]],
+  pkg_test_cstub_keys : Array[Array[String]],
+  pkg_test_cstub_cxx : Array[Bool],
+  cstub_new_keys : Array[String],
+  cstub_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+  quiet : Bool,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
+  bypass_cache : Bool,
+) -> Result[Unit, String] {
+  let plan = drv_plan_test_c_sources(
+    world,
+    nodes,
+    topo_order,
+    need_cstub,
+    need_test_cstub,
+    qbe_target,
+    release,
+    rt_lib,
+    cache_dir,
+    trace_cas,
+    file_hash_memo,
+    pkg_cstub_objs,
+    pkg_cstub_keys,
+    pkg_cstub_cxx,
+    pkg_test_cstub_objs,
+    pkg_test_cstub_keys,
+    pkg_test_cstub_cxx,
+    pin,
+    out_consumed,
+    bypass_cache,
+  )?
+  drv_exec_test_c_sources(world, plan.ws, jobs, quiet)?
+  drv_finish_test_c_sources(
+    world,
+    plan,
+    cache_dir,
+    trace_cas,
+    pkg_cstub_objs,
+    pkg_cstub_keys,
+    pkg_test_cstub_objs,
+    pkg_test_cstub_keys,
+    cstub_new_keys,
+    cstub_new_sizes,
+    pin,
+    out_consumed,
+    out_inputs_incomplete,
+  )
+}
+
+///|
+/// Collects the overlapped runner's exit codes for a `pionc test`
+/// (`drv_ws_cstub_overlap_wait`) as `drv_exec_test_c_sources` would have
+/// reported them: without `quiet` the kept compiler output is printed in miss
+/// order up to the first failure; with `quiet` (the runner started with
+/// `quiet=true`) none is printed and the first failure carries the excerpt of
+/// its captured output, as `drv_exec_tool` reports it.
+fn drv_test_cstub_collect(world : World, plan : DrvWsCstubPlan, rcs : Array[Int], quiet : Bool) -> Result[Unit, String] {
+  let nm = plan.misses.length()
+  let mut first_fail = -1
+  let mut mi = 0
+  while mi < nm && first_fail < 0 {
+    if rcs[mi] != 0 {
+      first_fail = mi
+    }
+    mi = mi + 1
+  }
+  let mut detail = ""
+  if quiet {
+    if first_fail >= 0 {
+      let out = match fs_read(world, drv_ws_cstub_out_path(plan.stage_dir, first_fail)) {
+        Ok(t) => t
+        Err(_) => ""
+      }
+      // The runner ran it quiet (`QUIET`): this is exactly what
+      // `drv_exec_tool` would have captured.
+      detail = drv_tool_output_excerpt(out)
+    }
+    mi = 0
+    while mi < nm {
+      let _ = fs_remove(world, drv_ws_cstub_out_path(plan.stage_dir, mi))
+      mi = mi + 1
+    }
+  } else {
+    drv_ws_cstub_replay(world, plan, if first_fail >= 0 { first_fail } else { nm - 1 })
+  }
+  if first_fail >= 0 {
+    return drv_cstub_fail_with_cleanup(
+      world,
+      plan.stage_dir,
+      drv_test_cstub_fail_msg(plan.misses[first_fail], rcs[first_fail], detail),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Collects the overlapped `c_sources` compile of a `pionc test`
+/// (`drv_ws_cstub_overlap_start`) and publishes it like
+/// `drv_compile_ws_c_sources_parallel`. A runner that left no complete result
+/// has its output dropped and its misses compiled again in this process, in a
+/// fresh staging directory; so are misses whose runner never started.
+fn drv_test_cstub_overlap_finish(
+  world : World,
+  plan : DrvTestCstubPlan,
+  ov_opt : Option[DrvWsCstubOverlap],
+  jobs : Int,
+  quiet : Bool,
+  cache_dir : String,
+  trace_cas : Bool,
+  pkg_cstub_objs : Array[Array[String]],
+  pkg_cstub_keys : Array[Array[String]],
+  pkg_test_cstub_objs : Array[Array[String]],
+  pkg_test_cstub_keys : Array[Array[String]],
+  cstub_new_keys : Array[String],
+  cstub_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
+) -> Result[Unit, String] {
+  let mut ws = plan.ws
+  let mut compiled = false
+  match ov_opt {
+    Some(ov) =>
+      match drv_ws_cstub_overlap_wait(world, ov, ws.misses.length(), false) {
+        Some(rcs) => {
+          drv_test_cstub_collect(world, ws, rcs, quiet)?
+          compiled = true
+        }
+        None => {
+          if trace_cas {
+            io_eprintln(world, "[cas] cstub overlap: no complete result, compiling in-process")
+          }
+          ws = drv_ws_cstub_restage(world, ws, cache_dir)?
+        }
+      }
+    None => ()
+  }
+  if !compiled {
+    drv_exec_test_c_sources(world, ws, jobs, quiet)?
+  }
+  drv_finish_test_c_sources(
+    world,
+    DrvTestCstubPlan::{
+      ws: ws,
+      bf_pkg: plan.bf_pkg,
+      bf_slot: plan.bf_slot,
+      bf_miss: plan.bf_miss,
+      bf_is_test: plan.bf_is_test,
+    },
+    cache_dir,
+    trace_cas,
+    pkg_cstub_objs,
+    pkg_cstub_keys,
+    pkg_test_cstub_objs,
+    pkg_test_cstub_keys,
+    cstub_new_keys,
+    cstub_new_sizes,
+    pin,
+    out_consumed,
+    out_inputs_incomplete,
+  )
+}
+
+///|
+/// On a `pionc test` error before its overlapped `c_sources` are collected:
+/// `drv_ws_cstub_overlap_abort` (the runner's process group killed and reaped,
+/// its output dropped, the staging directory removed).
+fn drv_test_cstub_overlap_abort(
+  world : World,
+  plan_opt : Option[DrvTestCstubPlan],
+  ov_opt : Option[DrvWsCstubOverlap],
+) -> Unit {
+  match plan_opt {
+    Some(plan) => drv_ws_cstub_overlap_abort(world, Some(plan.ws), ov_opt)
+    None => drv_ws_cstub_overlap_abort(world, None, ov_opt)
   }
 }
 
@@ -7187,6 +7409,19 @@ fn drv_ws_test_identity_key(
 }
 
 ///|
+/// The runtime archives a native `pionc test` links (`rt_lib` and, when used,
+/// its SIMD companion), recorded as inputs.
+fn drv_test_push_rt_inputs(world : World, qbe_target : String, rt_lib : String, out_input_paths : Array[String]) -> Unit {
+  if rt_lib.length() > 0 {
+    out_input_paths.push(rt_lib)
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    if simd_rt.length() > 0 {
+      out_input_paths.push(simd_rt)
+    }
+  }
+}
+
+///|
 fn drv_prepare_ws_tests_loaded(
   world : World,
   ws : DrvWsLoad,
@@ -7453,23 +7688,7 @@ fn drv_prepare_ws_tests_loaded(
     return Ok(counts)
   }
   let t_loaded = clock_now_ms(world)
-  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach, offline=offline) {
-    Err(msg) => return Err(msg)
-    Ok(v) => v
-  }
-  let t_built = clock_now_ms(world)
   let qbe_target = active_target
-  let rt_lib = match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
-    Err(msg) => return Err(msg)
-    Ok(p) => p
-  }
-  if rt_lib.length() > 0 {
-    out_input_paths.push(rt_lib)
-    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
-    if simd_rt.length() > 0 {
-      out_input_paths.push(simd_rt)
-    }
-  }
   let need_cstub : Array[Bool] = []
   let is_selected : Array[Bool] = []
   let pkg_cstub_objs : Array[Array[String]] = []
@@ -7504,33 +7723,143 @@ fn drv_prepare_ws_tests_loaded(
   let cstub_new_keys : Array[String] = []
   let cstub_new_sizes : Array[Int64] = []
   let file_hash_memo : Map[String, String] = Map([])
-  match drv_compile_ws_c_sources_parallel(
-    world,
-    nodes,
-    topo_order,
-    need_cstub,
-    is_selected,
-    qbe_target,
-    release,
-    rt_lib,
-    cache_dir,
-    trace,
-    jobs,
-    file_hash_memo,
-    pkg_cstub_objs,
-    pkg_cstub_keys,
-    pkg_cstub_cxx,
-    pkg_test_cstub_objs,
-    pkg_test_cstub_keys,
-    pkg_test_cstub_cxx,
-    cstub_new_keys,
-    cstub_new_sizes,
-    pin,
-    as_json,
-    out_input_paths,
-    out_inputs_incomplete,
-    no_run,
-  ) {
+  // `c_sources` take no input from any Pion package: with more than one job,
+  // resolve the runtime, look them up now and compile the misses in a child
+  // `pionc` while the needed packages build (`drv_ws_cstub_overlap_start`).
+  // An error of either step waits until the packages have built, so a Pion
+  // error still comes first. The inputs they record wait in `pre_inputs`
+  // until then, so an early error leaves `out_input_paths` untouched.
+  let pre_inputs : Array[String] = []
+  let mut pre_rt_lib : Option[Result[String, String]] = None
+  let mut cstub_plan_opt : Option[DrvTestCstubPlan] = None
+  let mut cstub_plan_err = ""
+  let mut cstub_overlap : Option[DrvWsCstubOverlap] = None
+  let cstub_eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  if cstub_eff_jobs > 1 &&
+    c_cli_is_windows() == 0 &&
+    c_cli_can_reap_children() != 0 &&
+    drv_test_has_c_sources(nodes, topo_order, need_cstub, is_selected, qbe_target) {
+    match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
+      Err(msg) => pre_rt_lib = Some(Err(msg))
+      Ok(p) => {
+        pre_rt_lib = Some(Ok(p))
+        drv_test_push_rt_inputs(world, qbe_target, p, pre_inputs)
+        match
+          drv_plan_test_c_sources(
+            world,
+            nodes,
+            topo_order,
+            need_cstub,
+            is_selected,
+            qbe_target,
+            release,
+            p,
+            cache_dir,
+            trace,
+            file_hash_memo,
+            pkg_cstub_objs,
+            pkg_cstub_keys,
+            pkg_cstub_cxx,
+            pkg_test_cstub_objs,
+            pkg_test_cstub_keys,
+            pkg_test_cstub_cxx,
+            pin,
+            pre_inputs,
+            no_run,
+          )
+        {
+          Err(e) => cstub_plan_err = e
+          Ok(plan) => {
+            cstub_overlap = drv_ws_cstub_overlap_start(world, plan.ws, cstub_eff_jobs, trace, quiet=as_json)
+            cstub_plan_opt = Some(plan)
+          }
+        }
+      }
+    }
+  }
+  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin, want_reach=want_reach, offline=offline) {
+    Err(msg) => {
+      drv_test_cstub_overlap_abort(world, cstub_plan_opt, cstub_overlap)
+      return Err(msg)
+    }
+    Ok(v) => v
+  }
+  if cstub_overlap is Some(_) {
+    // Test hook: the overlapped `c_sources` runner is still alive here.
+    drv_test_fifo_pause(world, "PION_TEST_CSTUB_DAG_DONE_PAUSE")
+  }
+  let t_built = clock_now_ms(world)
+  let mut pii = 0
+  while pii < pre_inputs.length() {
+    out_input_paths.push(pre_inputs[pii])
+    pii = pii + 1
+  }
+  let rt_lib = match pre_rt_lib {
+    Some(Err(msg)) => return Err(msg)
+    Some(Ok(p)) => p
+    None =>
+      match drv_resolve_rt_lib_for_pinned(world, qbe_target, "", as_json, pin) {
+        Err(msg) => return Err(msg)
+        Ok(p) => {
+          drv_test_push_rt_inputs(world, qbe_target, p, out_input_paths)
+          p
+        }
+      }
+  }
+  let cstub_res = match cstub_plan_opt {
+    Some(plan) =>
+      drv_test_cstub_overlap_finish(
+        world,
+        plan,
+        cstub_overlap,
+        jobs,
+        as_json,
+        cache_dir,
+        trace,
+        pkg_cstub_objs,
+        pkg_cstub_keys,
+        pkg_test_cstub_objs,
+        pkg_test_cstub_keys,
+        cstub_new_keys,
+        cstub_new_sizes,
+        pin,
+        out_input_paths,
+        out_inputs_incomplete,
+      )
+    None =>
+      if cstub_plan_err.length() > 0 {
+        Err(cstub_plan_err)
+      } else {
+        drv_compile_ws_c_sources_parallel(
+          world,
+          nodes,
+          topo_order,
+          need_cstub,
+          is_selected,
+          qbe_target,
+          release,
+          rt_lib,
+          cache_dir,
+          trace,
+          jobs,
+          file_hash_memo,
+          pkg_cstub_objs,
+          pkg_cstub_keys,
+          pkg_cstub_cxx,
+          pkg_test_cstub_objs,
+          pkg_test_cstub_keys,
+          pkg_test_cstub_cxx,
+          cstub_new_keys,
+          cstub_new_sizes,
+          pin,
+          as_json,
+          out_input_paths,
+          out_inputs_incomplete,
+          no_run,
+        )
+      }
+  }
+  match cstub_res {
     Err(msg) => {
       if cstub_new_keys.length() > 0 {
         drv_cas_record_batch_and_evict_pinned(

@@ -2545,13 +2545,16 @@ fn drv_ws_cstub_job_payload(idx : Int, argv : Array[String]) -> String {
 /// order) on `nw` OS threads pulling from one queue, and returns each job's
 /// exit code by index (`-1` for a job that reported nothing). With an
 /// `out_dir`, each compiler's stdout and stderr go to `out_<idx>.log` there
-/// (`drv_ws_cstub_out_path`) instead of this process's.
+/// (`drv_ws_cstub_out_path`) instead of this process's. With `quiet` as well,
+/// each compiler runs as `drv_exec_tool` runs it in quiet mode (no shell, its
+/// output captured and bounded), and only a failed compile's output is kept.
 fn drv_ws_cstub_run_pool(
   world : World,
   payloads : Array[String],
   n_jobs : Int,
   nw : Int,
   out_dir : String,
+  quiet~ : Bool = false,
 ) -> Array[Int] {
   let n_items = payloads.length()
   let work_ch : Channel[String] = Channel::new(if n_items > 0 { n_items } else { 1 })
@@ -2570,7 +2573,19 @@ fn drv_ws_cstub_run_pool(
           match work_ch.recv() {
             Some(payload) => {
               let lines = drv_split_lines(payload)
-              if lines.length() >= 2 {
+              if lines.length() >= 2 && quiet && out_dir.length() > 0 {
+                let argv : Array[String] = []
+                let mut li = 1
+                while li < lines.length() {
+                  argv.push(drv_ws_spec_unescape(lines[li]))
+                  li = li + 1
+                }
+                let (rc, out) = drv_exec_env(argv, "", 2)
+                if rc != 0 && out.length() > 0 {
+                  let _ = fs_write(world, out_dir + "/out_" + lines[0] + ".log", out)
+                }
+                let _ = res_ch.send(lines[0] + ":" + rc.to_string())
+              } else if lines.length() >= 2 {
                 let argv : Array[String] = []
                 if out_dir.length() > 0 {
                   argv.push("/bin/sh")
@@ -2870,6 +2885,7 @@ fn drv_ws_cstub_overlap_start(
   plan : DrvWsCstubPlan,
   eff_jobs : Int,
   trace_cas : Bool,
+  quiet~ : Bool = false,
 ) -> Option[DrvWsCstubOverlap] {
   let n_miss = plan.misses.length()
   if n_miss == 0 || plan.stage_dir.length() == 0 {
@@ -2889,6 +2905,9 @@ fn drv_ws_cstub_overlap_start(
   sb.write_string("\nOUT\t")
   sb.write_string(drv_ws_spec_escape(plan.stage_dir))
   sb.write_char('\n')
+  if quiet {
+    sb.write_string("QUIET\t1\n")
+  }
   let mut oi = 0
   while oi < n_miss {
     let idx = order[oi]
@@ -3021,9 +3040,12 @@ fn drv_ws_cstub_replay(world : World, plan : DrvWsCstubPlan, last : Int) -> Unit
 ///|
 /// `plan` with its misses moved to a fresh staging directory (new object,
 /// dependency and output paths), so nothing a lost runner left behind can
-/// touch the compile that replaces it. Removes the old staging directory.
+/// touch the compile that replaces it. Removes the old staging directory, if
+/// any (`pionc test` stages its unstaged plan this way).
 fn drv_ws_cstub_restage(world : World, plan : DrvWsCstubPlan, cache_dir : String) -> Result[DrvWsCstubPlan, String] {
-  let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+  if plan.stage_dir.length() > 0 {
+    let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+  }
   let stage_dir = match drv_mktemp_dir_near(world, cache_dir + "/obj/cstub_stage") {
     Ok(d) => d
     Err(e) => return Err(e)
@@ -3169,9 +3191,10 @@ fn drv_ws_cstub_overlap_abort(
 ///|
 /// Internal entry `pionc --internal-cstub-runner --spec <path> --result <path>
 /// --parent-pid <pid>`: runs the `c_sources` compiles listed in the spec
-/// (`JOBS\t<n>`, `COUNT\t<n>`, `OUT\t<dir>`, then `<idx>\t<arg>\t…` in
-/// schedule order) on `n` threads, each compiler's output kept in
-/// `<dir>/out_<idx>.log`, and writes `OK` and one `<idx>\t<exit code>` line
+/// (`JOBS\t<n>`, `COUNT\t<n>`, `OUT\t<dir>`, optional `QUIET\t1`, then
+/// `<idx>\t<arg>\t…` in schedule order) on `n` threads, each compiler's output
+/// kept in `<dir>/out_<idx>.log` (with `QUIET`, a failed compile's captured
+/// output only: `drv_ws_cstub_run_pool`), and writes `OK` and one `<idx>\t<exit code>` line
 /// per compile. Runs in a process group of its own and kills it when the
 /// parent-death pipe (`--parent-fd`) reads EOF (`pion_cli_spawn_cstub_runner`).
 fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
@@ -3219,6 +3242,7 @@ fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
   let mut nw = 1
   let mut n_jobs = 0
   let mut out_dir = ""
+  let mut quiet = false
   let payloads : Array[String] = []
   let mut li = 0
   while li < lines.length() {
@@ -3231,6 +3255,8 @@ fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
         n_jobs = drv_parse_nonneg_int64(parts[1], 0L).to_int()
       } else if parts[0] == "OUT" && parts.length() == 2 {
         out_dir = drv_ws_spec_unescape(parts[1])
+      } else if parts[0] == "QUIET" && parts.length() == 2 {
+        quiet = parts[1] == "1"
       } else if parts.length() >= 2 {
         let sb = StringBuilder()
         sb.write_string(parts[0])
@@ -3248,7 +3274,7 @@ fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
   if n_jobs <= 0 || payloads.length() != n_jobs || out_dir.length() == 0 {
     return 2
   }
-  let rcs = drv_ws_cstub_run_pool(world, payloads, n_jobs, if nw < n_jobs { nw } else { n_jobs }, out_dir)
+  let rcs = drv_ws_cstub_run_pool(world, payloads, n_jobs, if nw < n_jobs { nw } else { n_jobs }, out_dir, quiet=quiet)
   // Test hook: a runner that dies after compiling, leaving no result.
   if drv_env_str(world, "PION_TEST_CSTUB_RUNNER_NO_RESULT") == "1" {
     return 3
