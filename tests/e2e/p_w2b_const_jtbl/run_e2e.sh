@@ -70,6 +70,23 @@ s = 0
 for v in uin: s = pmod(s * 100 + d1.get(v, 0) + d2.get(v, 0))
 exp.append(("u", s))
 
+# Literal patterns use the same switch machinery. Check every arm and a miss.
+for name, ty, suffix, keys, miss in [
+    ("lit_i8", "Int8", "", [-128, -127, -126, -125], 127),
+    ("lit_i8max", "Int8", "", [127], -128),
+    ("lit_u", "UInt", "U", [0, 1, 2, 3, 4], 4294967295),
+    ("lit_umax", "UInt", "U", [4294967295], 0),
+    ("lit_ul", "UInt64", "UL", [0, 1, 18446744073709551615], 2),
+    ("lit_l", "Int64", "L", [-9223372036854775808, -1, 9223372036854775807], 0),
+]:
+    M.append(f"fn d_{name}(x : {ty}) -> Int {{\n  match x {{")
+    for i, k in enumerate(keys, 1):
+        M.append(f"    {k}{suffix} => {i}")
+    M.append("    _ => 0\n  }\n}")
+    for i, k in enumerate([miss] + keys):
+        calls.append((f"{name}_{i}", f"d_{name}({k}{suffix})"))
+        exp.append((f"{name}_{i}", i))
+
 cs = [chr(c) for c in range(ord('A'), ord('Z') + 1)]
 for c in cs: M.append(f"pub let CH_{c} : Char = '{c}'")
 M.append("pub let CH_HI : Char = '\\u{10FFFF}'\npub let CH_ZH : Char = '\\u{4E2D}'")

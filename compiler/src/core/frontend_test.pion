@@ -22824,8 +22824,7 @@ test "unit b1: integer literals fit their type (E_INT_LITERAL_RANGE)" {
   // (unsigned hex took the bit-pattern path and skipped the sign): per type,
   // the minimum, a negative zero, one past the minimum (an unsigned nonzero),
   // in an expression in each spelling of the sign and in a `match` pattern
-  // (`-` then one unsuffixed literal token, so `UInt64` / `Int64` patterns use
-  // the scrutinee's type).
+  // with and without the matching suffix.
   let neg_rows : Array[(String, String, String, String, String)] = [
     // (type, literal suffix, minimum magnitude dec / hex, one past it in hex)
     ("Int", "", "2147483648", "0x80000000", "0x80000001"),
@@ -22844,16 +22843,16 @@ test "unit b1: integer literals fit their type (E_INT_LITERAL_RANGE)" {
       assert_eq(lit("let _ : " + ty + " = " + spelt + past_hex + suf + close), "E_INT_LITERAL_RANGE")
       assert_eq(lit("let _ : " + ty + " = " + spelt + "0x" + "F" + min_hex.slice(3, min_hex.length()) + "F" + suf + close), "E_INT_LITERAL_RANGE")
     }
-    if ty != "Int8" {
-      let pm = fn(pat : String) -> String {
-        lit("let v : " + ty + " = 0" + suf + "\n  let _ = match v { " + pat + " => 1\n _ => 0 }")
-      }
-      for sp in ["-", "- "] {
-        assert_eq(pm(sp + min_dec), "")
-        assert_eq(pm(sp + min_hex), "")
-        assert_eq(pm(sp + "0"), "")
-        assert_eq(pm(sp + "0x0"), "")
-        assert_eq(pm(sp + past_hex), "E_INT_LITERAL_RANGE")
+    let pm = fn(pat : String) -> String {
+      lit("let v : " + ty + " = 0" + suf + "\n  let _ = match v { " + pat + " => 1\n _ => 0 }")
+    }
+    for sp in ["-", "- "] {
+      for end in (if suf == "" { [""] } else { ["", suf] }) {
+        assert_eq(pm(sp + min_dec + end), "")
+        assert_eq(pm(sp + min_hex + end), "")
+        assert_eq(pm(sp + "0" + end), "")
+        assert_eq(pm(sp + "0x0" + end), "")
+        assert_eq(pm(sp + past_hex + end), "E_INT_LITERAL_RANGE")
       }
     }
   }
@@ -22874,6 +22873,61 @@ test "unit b1: integer literals fit their type (E_INT_LITERAL_RANGE)" {
   let (_, j1, _) = check_one("pub fn f() -> Int {\n  9999999999\n}\n")
   assert_true(str_contains(j1, "write `9999999999L` (an `Int64`)"), j1)
   assert_true(!str_contains(j1, "\"edits\""), j1)
+}
+
+///|
+test "integer patterns: suffix types, ranges and nested patterns" {
+  let pat = fn(ty : String, raw : String, code : String) -> Unit {
+    let (ok, json, ds) = check_one("pub fn f(x : " + ty + ") -> Int { match x { " + raw + " => 1; _ => 0 } }")
+    if code == "" {
+      assert_true(ok, json)
+    } else {
+      assert_true(ds.length() == 1 && ds[0].code == code && ds[0].edits.length() == 0, ty + " " + raw + json)
+    }
+  }
+  for raw in ["0L", "-1L", "9223372036854775807L", "0x8000000000000000L"] {
+    pat("Int64", raw, "")
+  }
+  for raw in ["0U", "4294967295U", "0xFFFF_FFFFU"] {
+    pat("UInt", raw, "")
+  }
+  for raw in ["0UL", "18446744073709551615UL", "0xFFFF_FFFF_FFFF_FFFFUL", "0UL | 1UL", "1UL if x > 0UL"] {
+    pat("UInt64", raw, "")
+  }
+  for raw in ["0", "127", "0x80", "0xFF"] {
+    pat("Int8", raw, "")
+  }
+  pat("Option[UInt64]", "Some(0UL)", "")
+  pat("(UInt, Int64)", "(1U, -2L)", "")
+  for ty in ["Int", "Int64", "UInt", "UInt64", "Int8", "Byte", "String", "Bool"] {
+    if ty != "UInt64" { pat(ty, "0UL", "E_TYPE_MISMATCH") }
+    if ty != "UInt" { pat(ty, "0U", "E_TYPE_MISMATCH") }
+    if ty != "Int64" { pat(ty, "0L", "E_TYPE_MISMATCH") }
+  }
+  pat("Byte", "0", "E_TYPE_MISMATCH")
+  for raw in ["-1UL", "- 1UL", "18446744073709551616UL"] {
+    pat("UInt64", raw, "E_INT_LITERAL_RANGE")
+  }
+  pat("UInt", "-1U", "E_INT_LITERAL_RANGE")
+  pat("UInt", "4294967296U", "E_INT_LITERAL_RANGE")
+  pat("Int64", "-9223372036854775809L", "E_INT_LITERAL_RANGE")
+  for raw in ["128", "-129", "0x100"] {
+    pat("Int8", raw, "E_INT_LITERAL_RANGE")
+  }
+  let src =
+    #|struct S { f : UInt64 }
+    #|pub fn f(x : UInt64, y : UInt) -> Int {
+    #|  let s = S::{ f: 0xFFUL }
+    #|  guard s.f is 0xFFUL else { return 2 }
+    #|  while y is 1U { return 3 }
+    #|  if x is 0UL { 1 } else { 0 }
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+  for stmt in ["let 0UL = x", "let _ = match s { S::{ f: 0xFFUL } => 1; _ => 0 }"] {
+    let pr = parse_source("bad.pion", "struct S { f : UInt64 }\nfn g(x : UInt64, s : S) -> Int { " + stmt + "; 0 }")
+    assert_true(pr.diagnostics.length() > 0 && pr.diagnostics[0].code == "E_PARSE", stmt)
+  }
 }
 
 ///|
