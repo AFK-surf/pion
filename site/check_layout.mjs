@@ -45,6 +45,7 @@ const types = {
   '.wasm': 'application/wasm',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
   '.woff2': 'font/woff2',
 };
 
@@ -156,7 +157,9 @@ const openPage = async (name) => {
   const on = (f) => { ls.add(f); return () => ls.delete(f); };
   const pageErrors = [];
   const badResponses = [];
+  const requests = [];
   on((m) => {
+    if (m.method === 'Network.requestWillBeSent') requests.push(m.params.request.url);
     if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails;
       pageErrors.push((d.exception && d.exception.description) || d.text || 'uncaught exception');
@@ -166,7 +169,7 @@ const openPage = async (name) => {
     }
   });
   const pg = {
-    name, call, pageErrors, badResponses,
+    name, call, pageErrors, badResponses, requests,
     async evaluate(expr) {
       const r = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
       if (r.exceptionDetails) throw new Error(`${name} page: ${(r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text}`);
@@ -211,7 +214,7 @@ const SIZES = [[1440, 900], [1024, 768], [390, 844], [375, 812], [320, 640]];
 // Zero truncation in the dense rows: every child stays inside its row and siblings never overlap.
 const CONTAIN = `(() => {
   const out = [];
-  const rowsSel = '#ar-app .ar-chk, #ar-app .ar-step-top, #ar-app .ar-wt-top, #ar-app .ar-bar-row, #ar-app .ar-col-head, #ar-app .ar-cache-foot, #wf-window .wf-win-bar, #wt-panel .wt-bar-row, #wt-panel .wt-lane, #wt-panel .lk-head, #wt-panel .par-head, #ci-gate .gate-row, #speed .metric-head, #speed .scale-line';
+  const rowsSel = '#ar-app .ar-chk, #ar-app .ar-step-top, #ar-app .ar-wt-top, #ar-app .ar-bar-row, #ar-app .ar-col-head, #ar-app .ar-cache-foot, #wf-window .wf-win-bar, #wt-panel .wt-bar-row, #wt-panel .wt-lane, #wt-panel .lk-head, #wt-panel .par-head, #ci-gate .gate-row, #speed .metric-head, #speed .scale-line, #software .sw-name-row';
   const vis = (el) => { const cs = getComputedStyle(el); const r = el.getBoundingClientRect(); return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0.5 && r.height > 0.5; };
   for (const row of document.querySelectorAll(rowsSel)) {
     if (!vis(row)) continue;
@@ -277,10 +280,26 @@ const MEASURE_VIEWPORT = `(async () => {
     }
   }
 
-  // Section 04 equal-size horizontal carousel: all 5 .sw-item cards must match width & height (<= 2px)
+  // Section 04 equal-size horizontal carousel: all 12 .sw-item cards must match width & height (<= 2px),
+  // and every card shows a real screenshot or a real clip (with its poster), never a text-only stand-in.
   const swItems = [...document.querySelectorAll('#sw-track .sw-item')];
-  if (swItems.length !== 5) {
-    out.push('expected 5 .sw-item cards in #sw-track, got ' + swItems.length);
+  if (document.querySelector('#sw-track .sw-terminal')) out.push('Section 04 still has a text-only .sw-terminal card');
+  for (const [i, it] of swItems.entries()) {
+    const img = it.querySelector('.sw-figure img');
+    const v = it.querySelector('.sw-figure video');
+    if (v) {
+      const poster = it.querySelector('.sw-figure img.sw-poster');
+      if (!v.dataset.poster || !v.dataset.videoSrc || !v.dataset.videoSrc.endsWith('.mp4')) out.push('sw-item #' + i + ' video lacks data-poster or data-video-src');
+      if (!poster || poster.getAttribute('src') !== v.dataset.poster) out.push('sw-item #' + i + ' video has no poster <img> matching its data-poster');
+      if (v.getAttribute('preload') !== 'none' || !v.muted || !v.loop || !v.hasAttribute('playsinline')) out.push('sw-item #' + i + ' video must be muted, loop, playsinline, preload="none"');
+      if (getComputedStyle(v).pointerEvents !== 'none') out.push('sw-item #' + i + ' video takes pointer events (it would block dragging the track)');
+      if (!it.querySelector('.sw-media-badge')) out.push('sw-item #' + i + ' video has no VIDEO badge');
+    } else if (!img || !img.getAttribute('src')) {
+      out.push('sw-item #' + i + ' has neither an image nor a video');
+    }
+  }
+  if (swItems.length !== 12) {
+    out.push('expected 12 .sw-item cards in #sw-track, got ' + swItems.length);
   } else {
     const r0 = swItems[0].getBoundingClientRect();
     for (let i = 1; i < swItems.length; i++) {
@@ -288,6 +307,30 @@ const MEASURE_VIEWPORT = `(async () => {
       if (Math.abs(ri.width - r0.width) > 2 || Math.abs(ri.height - r0.height) > 2) {
         out.push('sw-item #' + i + ' size mismatch: ' + Math.round(ri.width) + 'x' + Math.round(ri.height) + ' vs ' + Math.round(r0.width) + 'x' + Math.round(r0.height));
       }
+    }
+  }
+
+  // The gallery counter reads 01 at the start and the last card's number once the track is at its end.
+  {
+    const track = document.getElementById('sw-track');
+    const cur = document.getElementById('sw-count-cur');
+    if (!track || !cur) out.push('missing #sw-track or #sw-count-cur');
+    else {
+      const total = String(swItems.length).padStart(2, '0');
+      const saved = track.scrollLeft;
+      const settle = () => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      track.scrollLeft = 0;
+      track.dispatchEvent(new Event('scroll'));
+      await settle();
+      if (cur.textContent !== '01') out.push('gallery counter at the start reads ' + cur.textContent);
+      track.scrollLeft = track.scrollWidth;
+      track.dispatchEvent(new Event('scroll'));
+      await settle();
+      if (cur.textContent !== total) out.push('gallery counter at the end reads ' + cur.textContent + ', want ' + total);
+      if (!document.getElementById('btn-sw-next').disabled) out.push('next arrow still enabled at the end of the track');
+      track.scrollLeft = saved;
+      track.dispatchEvent(new Event('scroll'));
+      await settle();
     }
   }
 
@@ -301,6 +344,7 @@ const MEASURE_VIEWPORT = `(async () => {
     ['wt-lanes', '#wt-lanes > *'],
     ['wt-bars', '#wt-bars > *'],
     ['par-head', '#wt-panel .par-head > *'],
+    ['sw-nav', '#software .sw-nav > *'],
     ['ci-gate', '#ci-gate > *'],
     ['ar-rows', '#ar-checks > *'],
     ['ar-feed', '#ar-feed > *'],
@@ -415,6 +459,8 @@ try {
     return '';
   })()`);
   if (transitCleared) fails.push(`warp transit: ${transitCleared}`);
+  // Every request of the first screen, before anything below forces lazy images or scrolls.
+  const firstScreen = [...pg.requests];
 
   const imgFails = await pg.evaluate(`(async () => {
     const imgs = [...document.querySelectorAll('img')];
@@ -423,6 +469,67 @@ try {
     return imgs.filter((img) => !img.complete || img.naturalWidth === 0).map((img) => img.getAttribute('src'));
   })()`);
   for (const src of imgFails) fails.push(`image failed to load: ${src}`);
+
+  // 1b. Section 04 clips cost the first screen nothing: no .mp4 request until the gallery nears the viewport.
+  {
+    const early = firstScreen.filter((u) => /\.mp4(\?|$)/.test(u));
+    if (early.length) fails.push(`first screen requested ${early.length} video(s): ${early.join(', ')}`);
+    // Nothing of Section 04 (screenshots, posters, clips) is fetched while the page sits on its first screen.
+    const showcaseFiles = new Set(await pg.evaluate(`[...document.querySelectorAll('#sw-track img, #sw-track video')].flatMap((e) => [e.getAttribute('src'), e.dataset.poster, e.dataset.videoSrc]).filter(Boolean).map((u) => new URL(u, location.href).pathname)`));
+    const earlyShowcase = firstScreen.filter((u) => showcaseFiles.has(new URL(u).pathname));
+    if (earlyShowcase.length) fails.push(`first screen fetched Section 04 files: ${earlyShowcase.join(', ')}`);
+    const staticSrc = await pg.evaluate(`[...document.querySelectorAll('#sw-track video')].filter((v) => v.getAttribute('src') || v.getAttribute('poster')).length`);
+    if (staticSrc) fails.push(`${staticSrc} Section 04 video(s) mounted src or poster before scrolling to #software`);
+    const clip = await pg.evaluate(`(async () => {
+      const out = { fails: [] };
+      const vids = [...document.querySelectorAll('#sw-track .sw-video')];
+      if (vids.length !== 3) out.fails.push('expected 3 Section 04 clips, got ' + vids.length);
+      const posters = new Set();
+      for (const v of vids) {
+        for (const a of ['data-poster', 'data-poster-en', 'data-poster-zh']) if (v.getAttribute(a)) posters.add(v.getAttribute(a));
+      }
+      const loads = await Promise.all([...posters].map((u) => new Promise((ok) => {
+        const im = new Image();
+        im.onload = () => ok(im.naturalWidth > 0 ? '' : u);
+        im.onerror = () => ok(u);
+        im.src = u;
+        setTimeout(() => ok(u + ' (timeout)'), 5000);
+      })));
+      for (const u of loads) if (u) out.fails.push('video poster failed to load: ' + u);
+      const track = document.getElementById('sw-track');
+      document.getElementById('software').scrollIntoView({ behavior: 'instant', block: 'start' });
+      window.dispatchEvent(new Event('scroll'));
+      // Bring every clip into view in turn: each must mount its file and decode real frames.
+      for (const v of vids) {
+        const item = v.closest('.sw-item');
+        track.scrollLeft = item.offsetLeft - track.firstElementChild.offsetLeft;
+        const deadline = performance.now() + 6000;
+        while (!(v.getAttribute('src') && v.readyState >= 2 && v.videoWidth > 0) && performance.now() < deadline) {
+          await new Promise((ok) => setTimeout(ok, 50));
+        }
+        if (!v.getAttribute('src')) out.fails.push('clip ' + v.dataset.videoSrc + ' was not mounted once in view');
+        else if (!(v.videoWidth > 0 && v.videoHeight > 0)) out.fails.push('clip ' + v.dataset.videoSrc + ' did not decode (videoWidth=' + v.videoWidth + ', readyState=' + v.readyState + ', error=' + (v.error && v.error.code) + ')');
+        else if (v.videoWidth * 10 !== v.videoHeight * 16) out.fails.push('clip ' + v.dataset.videoSrc + ' is not 16:10: ' + v.videoWidth + 'x' + v.videoHeight);
+        else {
+          const t0 = v.currentTime;
+          const playDeadline = performance.now() + 3000;
+          while (v.currentTime === t0 && performance.now() < playDeadline) await new Promise((ok) => setTimeout(ok, 50));
+          if (v.paused || v.currentTime === t0) out.fails.push('clip ' + v.dataset.videoSrc + ' is in view but not playing');
+        }
+      }
+      // A clip scrolled out of view pauses.
+      track.scrollLeft = track.scrollWidth;
+      const first = vids[0];
+      const pauseDeadline = performance.now() + 2000;
+      while (first && !first.paused && performance.now() < pauseDeadline) await new Promise((ok) => setTimeout(ok, 50));
+      if (first && !first.paused) out.fails.push('clip ' + first.dataset.videoSrc + ' kept playing after leaving the view');
+      track.scrollLeft = 0;
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      window.dispatchEvent(new Event('scroll'));
+      return out;
+    })()`);
+    for (const f of clip.fails) fails.push(`Section 04 clips: ${f}`);
+  }
 
   for (const [w, h] of SIZES) {
     await pg.viewport(w, h, w < 900);
@@ -561,9 +668,21 @@ try {
     if (arText('ar-feed-pill') !== '残留 18.34 MB') out.push('ZH Rust pill not localized: ' + arText('ar-feed-pill'));
     const pinImg = document.querySelector('img[data-src-zh*="pinshot"]');
     if (!pinImg || !pinImg.getAttribute('src').includes('zh')) out.push('ZH toggle did not swap PinShot image');
+    const prismImg = document.querySelector('img[data-src-zh*="prismvr"]');
+    if (!prismImg || !prismImg.getAttribute('src').includes('prismvr-zh')) out.push('ZH toggle did not swap PrismVR image');
+    const srVid = document.querySelector('video[data-poster-zh*="screenreplay"]');
+    const srPoster = srVid && srVid.parentElement.querySelector('img.sw-poster');
+    const srZh = './assets/screenreplay-clips-zh.webp', srEn = './assets/screenreplay-clips-en.webp';
+    if (!srVid || !srVid.getAttribute('src')) out.push('ScreenReplay clip is not mounted for the language check');
+    if (!srVid || srVid.getAttribute('poster') !== srZh || srVid.dataset.poster !== srZh) out.push('ZH toggle did not swap the ScreenReplay video poster: ' + (srVid && srVid.getAttribute('poster')) + ' / ' + (srVid && srVid.dataset.poster));
+    if (!srPoster || srPoster.getAttribute('src') !== srZh) out.push('ZH toggle did not swap the ScreenReplay poster image: ' + (srPoster && srPoster.getAttribute('src')));
     document.querySelector('[data-ar-mode="pion"]').click();
     api.setAgentProgress(1);
     document.querySelector('[data-lang-btn="en"]').click();
+    if (!pinImg || !pinImg.getAttribute('src').includes('-en')) out.push('EN toggle did not swap PinShot image back');
+    if (!prismImg || !prismImg.getAttribute('src').includes('prismvr-en')) out.push('EN toggle did not swap PrismVR image back');
+    if (!srVid || srVid.getAttribute('poster') !== srEn || srVid.dataset.poster !== srEn) out.push('EN toggle did not swap the ScreenReplay video poster back: ' + (srVid && srVid.getAttribute('poster')));
+    if (!srPoster || srPoster.getAttribute('src') !== srEn) out.push('EN toggle did not swap the ScreenReplay poster image back: ' + (srPoster && srPoster.getAttribute('src')));
     window.scrollTo({ top: 0, behavior: 'instant' });
     window.dispatchEvent(new Event('scroll'));
 
@@ -571,47 +690,53 @@ try {
   })()`);
   for (const f of interFails) fails.push(`interactive: ${f}`);
 
-  // 3b. Real desktop mouse drag on Section 04 #sw-track image (CDP Input.dispatchMouseEvent)
-  {
+  // 3b. Real desktop mouse drag on Section 04 #sw-track (CDP Input.dispatchMouseEvent), from an image card and from a clip card
+  for (const [kind, sel] of [['image', '.sw-item img'], ['video', '.sw-item video']]) {
     const dragInfo = await pg.evaluate(`(async () => {
       const swTrack = document.getElementById('sw-track');
-      const img = swTrack && swTrack.querySelector('.sw-item img');
-      if (!swTrack || !img) return { err: 'missing #sw-track or .sw-item img' };
+      const img = swTrack && swTrack.querySelector('${sel}');
+      if (!swTrack || !img) return { err: 'missing #sw-track or ${sel}' };
       swTrack.scrollIntoView({ behavior: 'instant', block: 'center' });
-      swTrack.scrollLeft = 0;
+      const card = img.closest('.sw-item');
+      window.__swBase = Math.max(0, card.offsetLeft - swTrack.firstElementChild.offsetLeft);
+      swTrack.scrollLeft = window.__swBase;
       await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
       window.__swDragStartFired = false;
       const onDragStart = () => { window.__swDragStartFired = true; };
-      swTrack.addEventListener('dragstart', onDragStart);
+      document.addEventListener('dragstart', onDragStart, true);
       const r = img.getBoundingClientRect();
-      return { x: Math.round(r.left + r.width * 0.55), y: Math.round(r.top + r.height * 0.5) };
+      const x = Math.round(r.left + r.width * 0.55), y = Math.round(r.top + r.height * 0.5);
+      // Nothing inside the figure may catch the pointer: the hit lands on the card link itself.
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || hit.tagName === 'VIDEO' || hit.tagName === 'IMG' && '${kind}' === 'video') return { err: 'pointer hit ' + (hit ? hit.tagName : 'nothing') + ' over the ${kind} card' };
+      return { x, y, base: swTrack.scrollLeft };
     })()`);
     if (dragInfo.err) {
-      fails.push(`sw-track drag: ${dragInfo.err}`);
+      fails.push(`sw-track ${kind} drag: ${dragInfo.err}`);
     } else {
-      const { x, y } = dragInfo;
+      const { x, y, base: dragBase } = dragInfo;
       // 3b-1: Plain hover move (buttons: 0) must not scroll #sw-track
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x - 140, y, button: 'none', buttons: 0 });
       const hoverLeft = await pg.evaluate(`document.getElementById('sw-track').scrollLeft`);
-      if (hoverLeft !== 0) fails.push(`sw-track hover move (buttons: 0) unexpectedly scrolled to ${hoverLeft}`);
+      if (hoverLeft !== dragBase) fails.push(`sw-track ${kind} hover move (buttons: 0) unexpectedly scrolled to ${hoverLeft}`);
 
       // 3b-2: Plain click (no drag) must NOT be defaultPrevented so card links still open
       await pg.evaluate(`(() => {
         window.__swPlainClickPrevented = null;
-        const item = document.querySelector('#sw-track .sw-item');
+        const item = document.querySelector('#sw-track ${sel}').closest('.sw-item');
         item.addEventListener('click', (e) => { window.__swPlainClickPrevented = e.defaultPrevented; e.preventDefault(); }, { once: true });
       })()`);
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
       await pg.call('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
       const plainClickPrevented = await pg.evaluate(`window.__swPlainClickPrevented`);
-      if (plainClickPrevented !== false) fails.push(`sw-track plain click was unexpectedly prevented (got ${plainClickPrevented})`);
+      if (plainClickPrevented !== false) fails.push(`sw-track ${kind} plain click was unexpectedly prevented (got ${plainClickPrevented})`);
 
       // 3b-3: Dragging left 240px scrolls > 80px, fires zero native dragstart, and suppresses the post-drag click
       await pg.evaluate(`(() => {
         window.__swPostDragClickReachedItem = false;
-        const item = document.querySelector('#sw-track .sw-item');
+        const item = document.querySelector('#sw-track ${sel}').closest('.sw-item');
         if (item) item.addEventListener('click', (e) => { window.__swPostDragClickReachedItem = true; e.preventDefault(); }, { once: true });
       })()`);
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
@@ -622,14 +747,14 @@ try {
       await pg.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x - 240, y, button: 'left', buttons: 0, clickCount: 1 });
       const dragRes = await pg.evaluate(`(() => {
         const swTrack = document.getElementById('sw-track');
-        const left = swTrack ? swTrack.scrollLeft : 0;
+        const left = swTrack ? swTrack.scrollLeft - window.__swBase : 0;
         if (swTrack) swTrack.scrollLeft = 0;
         window.scrollTo({ top: 0, behavior: 'instant' });
         return { left, nativeDrag: !!window.__swDragStartFired, postDragClickReachedItem: !!window.__swPostDragClickReachedItem };
       })()`);
-      if (!(dragRes.left > 80)) fails.push(`sw-track mouse drag did not scroll > 80px (got ${dragRes.left})`);
-      if (dragRes.nativeDrag) fails.push('sw-track mouse drag triggered native HTML5 dragstart');
-      if (dragRes.postDragClickReachedItem) fails.push('sw-track post-drag click was not suppressed');
+      if (!(dragRes.left > 80)) fails.push(`sw-track ${kind} mouse drag did not scroll > 80px (got ${dragRes.left})`);
+      if (dragRes.nativeDrag) fails.push(`sw-track ${kind} mouse drag triggered native HTML5 dragstart`);
+      if (dragRes.postDragClickReachedItem) fails.push(`sw-track ${kind} post-drag click was not suppressed`);
     }
   }
 
@@ -716,7 +841,76 @@ try {
     return !!(cssStill && lanesStill && noTransit && st && st.hero && st.hero.reducedMotion === true && st.hero.rafActive === false && st.arRafActive === false);
   })()`);
   if (!rmCheck) fails.push('prefers-reduced-motion: reduce left a rAF loop or a Section 01 CSS animation/transition running');
-  await pg.motion('no-preference');
+
+  // 5b. Under reduced motion each clip card, scrolled into the middle of the track, keeps its poster: no clip is
+  // mounted or fetched. Turning reduced motion on while clips play unmounts them (the localized poster <img>
+  // shows again); turning it off resumes only the clips in view.
+  {
+    const SW = `(async (idx) => {
+      const track = document.getElementById('sw-track');
+      track.scrollIntoView({ behavior: 'instant', block: 'center' });
+      const v = track.querySelectorAll('.sw-video')[idx];
+      const item = v.closest('.sw-item');
+      track.scrollLeft = item.offsetLeft - track.firstElementChild.offsetLeft - (track.clientWidth - item.offsetWidth) / 2;
+      window.dispatchEvent(new Event('scroll'));
+      await new Promise((ok) => setTimeout(ok, 350));
+      const r = v.getBoundingClientRect(), t = track.getBoundingClientRect();
+      const inView = r.right > t.left && r.left < t.right && r.bottom > 0 && r.top < window.innerHeight;
+      return { inView, paused: v.paused, src: v.getAttribute('src'), poster: v.getAttribute('poster'), t: v.currentTime };
+    })`;
+    const at = async (idx) => pg.evaluate(`${SW}(${idx})`);
+    const mp4s = () => pg.requests.filter((u) => /\.mp4(\?|$)/.test(u)).length;
+    const before = mp4s();
+    for (let i = 0; i < 3; i++) {
+      const s = await at(i);
+      if (!s.inView) fails.push(`reduced motion: clip #${i} did not scroll into view`);
+      if (!s.paused || s.src || s.poster) fails.push(`reduced motion: clip #${i} is mounted or playing (src=${s.src}, poster=${s.poster})`);
+    }
+    if (mp4s() !== before) fails.push(`reduced motion: ${mp4s() - before} clip request(s) while scrolling through the clips`);
+
+    await pg.motion('no-preference');
+    await pg.navigate(base);
+    await pg.evaluate(`(async () => { if (window.__pionSite) await window.__pionSite.ready(); return true; })()`);
+    const playing = await pg.evaluate(`(async () => {
+      const s = await ${SW}(0);
+      const v = document.querySelectorAll('#sw-track .sw-video')[0];
+      const deadline = performance.now() + 5000;
+      while ((v.paused || v.currentTime === 0) && performance.now() < deadline) await new Promise((ok) => setTimeout(ok, 50));
+      return !v.paused && v.currentTime > 0 && !!v.getAttribute('src');
+    })()`);
+    if (!playing) fails.push('reduced motion toggle: clip #0 did not play before the toggle');
+    await pg.motion('reduce');
+    const off = await pg.evaluate(`(async () => {
+      const vids = [...document.querySelectorAll('#sw-track .sw-video')];
+      const isOff = () => vids.every((v) => v.paused && !v.getAttribute('src') && !v.getAttribute('poster'));
+      // The media-query change event arrives asynchronously after the emulation switch.
+      const deadline = performance.now() + 3000;
+      while (!isOff() && performance.now() < deadline) await new Promise((ok) => setTimeout(ok, 50));
+      const unmounted = isOff();
+      document.querySelector('[data-lang-btn="zh"]').click();
+      const img = vids[0].parentElement.querySelector('img.sw-poster');
+      const zh = img.getAttribute('src');
+      await (img.complete ? Promise.resolve() : new Promise((ok) => { img.onload = img.onerror = ok; }));
+      const shown = img.naturalWidth > 0 && !vids[0].getAttribute('src');
+      document.querySelector('[data-lang-btn="en"]').click();
+      return { unmounted, zh, shown };
+    })()`);
+    if (!off.unmounted) fails.push('reduced motion toggle: playing clips were not paused and unmounted');
+    if (off.zh !== './assets/screenreplay-clips-zh.webp' || !off.shown) fails.push(`reduced motion toggle: the ZH poster did not show (${off.zh})`);
+    await pg.motion('no-preference');
+    const back = await pg.evaluate(`(async () => {
+      const vids = [...document.querySelectorAll('#sw-track .sw-video')];
+      const track = document.getElementById('sw-track');
+      const t = track.getBoundingClientRect();
+      const inView = (v) => { const r = v.getBoundingClientRect(); return r.right > t.left - 220 && r.left < t.right + 220; };
+      const deadline = performance.now() + 5000;
+      while ((vids[0].paused || !vids[0].getAttribute('src')) && performance.now() < deadline) await new Promise((ok) => setTimeout(ok, 50));
+      return { first: !vids[0].paused && !!vids[0].getAttribute('src'), strays: vids.filter((v) => !inView(v) && (v.getAttribute('src') || !v.paused)).length };
+    })()`);
+    if (!back.first) fails.push('reduced motion off: the clip in view did not resume');
+    if (back.strays) fails.push(`reduced motion off: ${back.strays} clip(s) out of view were mounted or played`);
+    await pg.evaluate(`(window.scrollTo({ top: 0, behavior: 'instant' }), true)`);
+  }
 
   // 6. Static no-JS check: page renders complete real numbers and all 6 static cache and speed rows without JS.
   await pg.scripts(false);

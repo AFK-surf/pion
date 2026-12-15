@@ -278,8 +278,33 @@ for (const banned of ['5.99', '80.6', '13.5×']) {
     for (const w of banned) if (body.includes(w)) fail(`${f} still says ${JSON.stringify(w)} (the error-fixing story was removed)`);
   }
 }
-for (const [, src] of html.matchAll(/(?:src|data-src-[a-z]+)="\.\/(assets\/[^"]+)"/g)) {
+for (const [, src] of html.matchAll(/(?:src|data-src-[a-z]+|poster|data-poster-[a-z]+|data-video-src)="\.\/(assets\/[^"]+)"/g)) {
   if (!fs.existsSync(path.join(dist, src))) fail(`page names ${src}, which is not in the build`);
+}
+// Every file kept in web/assets ships (nothing unreferenced lingers in the repository), and the gallery clips
+// stay inside their byte budget: 600 KB each, 1.8 MB together.
+{
+  const used = html + fs.readFileSync(path.join(dist, 'styles.css'), 'utf8');
+  for (const f of fs.readdirSync(path.join(siteDir, 'web/assets'))) {
+    if (!fs.existsSync(path.join(dist, 'assets', f))) fail(`web/assets/${f} is not shipped (delete it or reference it)`);
+    else if (!used.includes(`assets/${f}`)) fail(`web/assets/${f} is shipped but neither dist/index.html nor dist/styles.css names it`);
+  }
+}
+{
+  const clips = [...html.matchAll(/data-video-src="\.\/(assets\/[^"]+\.mp4)"/g)].map((m) => m[1]);
+  if (clips.length !== 3) fail(`expected 3 Section 04 clips, found ${clips.length}`);
+  let total = 0;
+  for (const c of clips) {
+    const p = path.join(dist, c);
+    if (!fs.existsSync(p)) continue;
+    const n = fs.statSync(p).size;
+    total += n;
+    if (n > 600 * 1024) fail(`${c} is ${(n / 1024).toFixed(1)} KB (budget 600 KB)`);
+  }
+  if (total > 1.8 * 1024 * 1024) fail(`Section 04 clips total ${(total / 1024).toFixed(1)} KB (budget 1.8 MB)`);
+  if (/<video[^>]*\s(?:src|poster)=/.test(html)) fail('a <video> ships with src or poster (a poster is fetched at once): clips mount only near the viewport');
+  if ((html.match(/<video[^>]*preload="none"/g) || []).length !== clips.length) fail('every Section 04 <video> must be preload="none"');
+  if ((html.match(/<img class="sw-poster"[^>]*loading="lazy"/g) || []).length !== clips.length) fail('every Section 04 clip needs a lazy poster <img class="sw-poster">');
 }
 for (const plate of [
   'assets/bg-hero-basalt-light.webp',
@@ -295,4 +320,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: page matches its sources (parallel worktrees 1/5/10 x 3 set-ups; at work: 5-checkout build & 50k race; 7-lib CI build & disk; full CI gate; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates)`);
+console.log(`PASS: page matches its sources (parallel worktrees 1/5/10 x 3 set-ups; at work: 5-checkout build & 50k race; 7-lib CI build & disk; full CI gate; v2 binary sizes; classic startup; ${JSON.parse(fs.readFileSync(path.join(siteDir, 'data/packages.json'), 'utf8')).catalog.package_count} packages; README agent section & install command; 5 WebP plates; 3 lazy clips within budget)`);

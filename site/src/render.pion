@@ -149,9 +149,12 @@ pub struct ShowItem {
   pub platforms_en : String
   pub platforms_zh : String
   pub alt : String
-  // Images keyed by variant: "src" (one image), "dark"/"light" or "en"/"zh".
+  // Images keyed by variant: "src" (one image) or "en"/"zh".
   pub shots : Array[(String, String)]
-  pub terminal : Array[String]
+  // A looping clip (`video.src`, an .mp4 in web/assets) shown instead of `shots`, or "".
+  pub video : String
+  // Its cover images keyed "src" (one poster) or "en"/"zh".
+  pub posters : Array[(String, String)]
 }
 
 pub fn showcase_open_tag() -> String {
@@ -195,6 +198,67 @@ fn need_str(v : json::JsonValue, key : String, who : String) -> Result[String, S
   Ok(s)
 }
 
+// A bare file name in web/assets with the given extension (no directories, no quotes).
+// A bare file name in web/assets: ASCII letters, digits, '.', '_' and '-' only, so the name is also its
+// URL (no '#', '?', '%', spaces, quotes or directories), ending in `ext`.
+fn is_asset_name(p : String, ext : String) -> Bool {
+  if p.length() <= ext.length() || !p.ends_with(ext) {
+    return false
+  }
+  let mut i = 0
+  while i < p.length() {
+    let c = p.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+    if !ok {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// The variant keys of a `shot`: exactly {"src"} or {"en", "zh"}.
+fn shot_keys_ok(shots : Array[(String, String)]) -> Bool {
+  let keys : Array[String] = []
+  for shot in shots {
+    let (k, _) = shot
+    if keys.contains(k) {
+      return false
+    }
+    keys.push(k)
+  }
+  if keys.length() == 1 {
+    keys[0] == "src"
+  } else if keys.length() == 2 {
+    keys.contains("en") && keys.contains("zh")
+  } else {
+    false
+  }
+}
+
+// An optional object of variant -> asset file name (`shot`).
+fn asset_map(it : json::JsonValue, key : String, name : String, ext : String) -> Result[Array[(String, String)], String] {
+  let out : Array[(String, String)] = []
+  match json::obj_get(it, key) {
+    Some(json::JObj(fs)) => {
+      for f in fs {
+        match json::as_str(f.value) {
+          Some(p) => {
+            if !is_asset_name(p, ext) {
+              return Err("showcase item " + name + ": image must be a " + ext + " file name in web/assets")
+            }
+            out.push((f.key, p))
+          }
+          None => return Err("showcase item " + name + ": " + key + "." + f.key + " must be a string")
+        }
+      }
+    }
+    Some(_) => return Err("showcase item " + name + ": \"" + key + "\" must be an object")
+    None => ()
+  }
+  Ok(out)
+}
+
 pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
   let root = match json::parse(text) {
     Ok(v) => v
@@ -214,42 +278,62 @@ pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
     if !href.starts_with("https://") || href.contains("\"") || href.contains("<") || href.contains(" ") {
       return Err("showcase item " + name + ": href must be an https:// URL")
     }
-    let shots : Array[(String, String)] = []
-    match json::obj_get(it, "shot") {
-      Some(json::JObj(fs)) => {
-        for f in fs {
-          match json::as_str(f.value) {
-            Some(p) => {
-              if p.contains("/") || p.contains("\"") || !p.ends_with(".webp") {
-                return Err("showcase item " + name + ": image must be a .webp file name in web/assets")
-              }
-              shots.push((f.key, p))
-            }
-            None => return Err("showcase item " + name + ": shot." + f.key + " must be a string")
-          }
-        }
-      }
-      Some(_) => return Err("showcase item " + name + ": \"shot\" must be an object")
-      None => ()
-    }
-    let terminal : Array[String] = []
     match json::obj_get(it, "terminal") {
-      Some(t) =>
-      match json::as_arr(t) {
-        Some(lines) => {
-          for l in lines {
-            match json::as_str(l) {
-              Some(s) => terminal.push(s)
-              None => return Err("showcase item " + name + ": terminal lines must be strings")
+      Some(_) => return Err("showcase item " + name + ": text-only \"terminal\" cards are gone; give a real \"shot\" or \"video\"")
+      None => ()
+    }
+    let has_shot = match json::obj_get(it, "shot") {
+      Some(_) => true
+      None => false
+    }
+    let has_video = match json::obj_get(it, "video") {
+      Some(_) => true
+      None => false
+    }
+    if has_shot == has_video {
+      return Err("showcase item " + name + ": needs exactly one of a real \"shot\" or \"video\"")
+    }
+    let shots = asset_map(it, "shot", name, ".webp")?
+    if has_shot && !shot_keys_ok(shots) {
+      return Err("showcase item " + name + ": shot needs exactly \"src\" or \"en\" + \"zh\"")
+    }
+    let mut video = ""
+    let posters : Array[(String, String)] = []
+    match json::obj_get(it, "video") {
+      Some(v) => {
+        match v {
+          json::JObj(_) => ()
+          _ => return Err("showcase item " + name + ": \"video\" must be an object")
+        }
+        video = get_str(v, "src")
+        if !is_asset_name(video, ".mp4") {
+          return Err("showcase item " + name + ": video.src must be an .mp4 file name in web/assets")
+        }
+        for key in ["poster", "poster_en", "poster_zh"] {
+          match json::obj_get(v, key) {
+            Some(x) =>
+            match json::as_str(x) {
+              Some(p) => {
+                if !is_asset_name(p, ".webp") {
+                  return Err("showcase item " + name + ": video." + key + " must be a .webp file name in web/assets")
+                }
+                posters.push((if key == "poster" { "src" } else { key.slice(7, key.length()) }, p))
+              }
+              None => return Err("showcase item " + name + ": video." + key + " must be a string")
             }
+            None => ()
           }
         }
-        None => return Err("showcase item " + name + ": \"terminal\" must be an array")
+        let has_one = posters.length() == 1 && posters[0].0 == "src"
+        let has_pair = posters.length() == 2 && posters[0].0 == "en" && posters[1].0 == "zh"
+        if !has_one && !has_pair {
+          return Err("showcase item " + name + ": video needs a \"poster\" or both \"poster_en\" and \"poster_zh\"")
+        }
       }
       None => ()
     }
-    if (shots.length() == 0) == (terminal.length() == 0) {
-      return Err("showcase item " + name + ": needs exactly one of \"shot\" or \"terminal\"")
+    if has_video && video.length() == 0 {
+      return Err("showcase item " + name + ": video needs a src")
     }
     out.push(
       ShowItem::{
@@ -262,7 +346,8 @@ pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
         platforms_zh: need_str(it, "platforms_zh", name)?,
         alt: get_str(it, "alt"),
         shots,
-        terminal,
+        video,
+        posters,
       },
     )
   }
@@ -272,12 +357,21 @@ pub fn parse_showcase(text : String) -> Result[Array[ShowItem], String] {
   Ok(out)
 }
 
-// Every image file the showcase needs, in order, without repeats.
+// Every image and video file the showcase needs (shots, clips and their posters), in order, without repeats.
 pub fn showcase_assets(items : Array[ShowItem]) -> Array[String] {
   let out : Array[String] = []
   for it in items {
     for shot in it.shots {
       let (_, p) = shot
+      if !out.contains(p) {
+        out.push(p)
+      }
+    }
+    if it.video.length() > 0 && !out.contains(it.video) {
+      out.push(it.video)
+    }
+    for poster in it.posters {
+      let (_, p) = poster
       if !out.contains(p) {
         out.push(p)
       }
@@ -296,39 +390,56 @@ fn shot_of(it : ShowItem, key : String) -> String {
   ""
 }
 
+fn poster_of(it : ShowItem, key : String) -> String {
+  for poster in it.posters {
+    let (k, p) = poster
+    if k == key {
+      return p
+    }
+  }
+  ""
+}
+
+// A muted looping clip over its poster. The page costs nothing for it until the card nears the viewport:
+// the poster is a lazy <img> (a <video poster> is fetched at once, even with preload="none"), and the
+// <video> has no src or poster until site.mjs mounts data-video-src and data-poster there.
+fn video_html(it : ShowItem) -> String {
+  let en = poster_of(it, "en")
+  let poster = if en.length() > 0 { en } else { poster_of(it, "src") }
+  let (img_langs, langs) = if en.length() > 0 {
+    let zh = poster_of(it, "zh")
+    (
+      " data-src-en=\"./assets/" + en + "\" data-src-zh=\"./assets/" + zh + "\"",
+      " data-poster-en=\"./assets/" + en + "\" data-poster-zh=\"./assets/" + zh + "\"",
+    )
+  } else {
+    ("", "")
+  }
+  "<img class=\"sw-poster\" src=\"./assets/" + poster + "\"" + img_langs + " alt=\"\" aria-hidden=\"true\" loading=\"lazy\" decoding=\"async\" draggable=\"false\" width=\"1280\" height=\"800\">"
+  + "<video class=\"sw-video\" muted loop playsinline preload=\"none\" data-poster=\"./assets/" + poster + "\"" + langs + " data-video-src=\"./assets/" + it.video + "\" aria-label=\"" + html_escape(it.alt) + "\" draggable=\"false\"></video>"
+}
+
 fn img_html(it : ShowItem) -> String {
   let tail = " alt=\"" + html_escape(it.alt) + "\" loading=\"lazy\" decoding=\"async\" draggable=\"false\" width=\"1200\" height=\"750\">"
-  let light = shot_of(it, "light")
-  let dark = shot_of(it, "dark")
   let en = shot_of(it, "en")
-  if light.length() > 0 {
-    "<img src=\"./assets/" + light + "\"" + tail
-  } else if dark.length() > 0 {
-    "<img src=\"./assets/" + dark + "\"" + tail
-  } else if en.length() > 0 {
+  if en.length() > 0 {
     "<img src=\"./assets/" + en + "\" data-src-en=\"./assets/" + en + "\" data-src-zh=\"./assets/" + shot_of(it, "zh") + "\"" + tail
   } else {
     "<img src=\"./assets/" + shot_of(it, "src") + "\"" + tail
   }
 }
 
+// "07", "12": the gallery counter's width does not move as it counts.
+pub fn two_digits(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
 pub fn render_showcase(items : Array[ShowItem]) -> String {
   let sb = StringBuilder()
   for it in items {
     sb.write_string("<a class=\"sw-item\" href=\"" + it.href + "\" target=\"_blank\" rel=\"noopener\" draggable=\"false\">\n")
-    if it.terminal.length() > 0 {
-      sb.write_string("  <div class=\"sw-figure sw-terminal\" aria-hidden=\"true\">\n")
-      sb.write_string("    <div class=\"sw-term-bar\"><span><i></i><i></i><i></i></span><code class=\"mono\">" + html_escape(it.name) + " / CLI</code></div>\n")
-      sb.write_string("    <div class=\"sw-term-body mono\">\n")
-      sb.write_string("      <div class=\"sw-term-cmd\"><span class=\"sw-term-ps\">$</span> live2d-forge --commands</div>\n")
-      sb.write_string("      <div class=\"sw-term-grid\">\n")
-      for cmd in it.terminal {
-        sb.write_string("        <span>" + html_escape(cmd) + "</span>\n")
-      }
-      sb.write_string("      </div>\n")
-      sb.write_string("      <div class=\"sw-term-out\">✓ " + html_escape(it.terminal.join(" -> ")) + "</div>\n")
-      sb.write_string("    </div>\n")
-      sb.write_string("  </div>\n")
+    if it.video.length() > 0 {
+      sb.write_string("  <figure class=\"sw-figure sw-has-video\">" + video_html(it) + "<span class=\"sw-media-badge mono\" aria-hidden=\"true\">VIDEO</span></figure>\n")
     } else {
       sb.write_string("  <figure class=\"sw-figure\">" + img_html(it) + "</figure>\n")
     }
