@@ -754,6 +754,8 @@ static void test_stdlib_string_bytes_math(void) {
     printf("[PASS] stdlib_string_bytes_math\n");
 }
 
+static void *g_deferred_imm_arr;
+
 static void test_array_and_map(void) {
     /* Primitive Array */
     void *arr = pion_arr_new(2, 0);
@@ -923,6 +925,9 @@ static void test_array_and_map(void) {
         assert(((PionArray *)out_aimm)->data != orig_aimm);
         assert(pion_arr_len(aimm) == 0 && pion_arr_len(out_aimm) == 1 && pion_arr_get(out_aimm, 0) == 44);
         pion_rc_dec(out_aimm);
+        /* The ST immortal root queue borrows aimm until the transition to MT. */
+        assert(g_deferred_imm_arr == NULL);
+        g_deferred_imm_arr = aimm;
 
         /* 6. Heavily over-allocated (cap > 64 && cap > 2 * len): copy+clear shrinks cap */
         void *abig = pion_arr_new(256, 4);
@@ -9863,6 +9868,8 @@ static void test_mt_local_map_hint(void) {
 
     pion_rc_dec(mu);
     pion_rc_dec(frozen_m);
+    /* MT immortalization never queued this key, and both maps are gone. */
+    pion_destroy_obj(imm_k);
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
@@ -12899,6 +12906,9 @@ int main(int argc, char **argv) {
         run_multicore_bench();
     }
 
+    assert(pion_mt_flag && g_deferred_imm_arr);
+    pion_destroy_obj(g_deferred_imm_arr);
+    g_deferred_imm_arr = NULL;
     printf("ALL RUNTIME TESTS PASSED\n");
     return 0;
 }
