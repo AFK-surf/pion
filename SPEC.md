@@ -4449,8 +4449,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a regular file's executability is `stat(...).is_exec`.
   - Types: `FileKind` (`File` / `Dir` / `Symlink` / `Other`;
     Windows symlinks and junctions are `Symlink`, devices and pipes `Other`);
-    `Metadata { kind, size : Int64, mode : Int, mtime_ms : Int64, readonly : Bool, is_exec : Bool, dev : Int64, ino : Int64 }` — `mode` is the POSIX permission bits `& 0o7777` (Windows synthesizes `0o444` read-only / `0o666`, `| 0o111` for directories), `readonly` is "no write bit at all" (POSIX) / `FILE_ATTRIBUTE_READONLY`, `is_exec` is a regular file with any execute bit (POSIX) / a `.exe` `.com` `.bat` `.cmd` name, case-insensitive (Windows), `dev` / `ino` are `st_dev` / `st_ino` (Windows volume serial number / file index;
-    `0` when only directory data was readable, e.g. `pagefile.sys`);
+    `Metadata { kind, size : Int64, mode : Int, mtime_ms : Int64, readonly : Bool, is_exec : Bool, dev : Int64, ino : Int64, nlink : Int64 }` — `mode` is the POSIX permission bits `& 0o7777` (Windows synthesizes `0o444` read-only / `0o666`, `| 0o111` for directories), `readonly` is "no write bit at all" (POSIX) / `FILE_ATTRIBUTE_READONLY`, `is_exec` is a regular file with any execute bit (POSIX) / a `.exe` `.com` `.bat` `.cmd` name, case-insensitive (Windows), `dev` / `ino` are `st_dev` / `st_ino` (Windows volume serial number / file index;
+    `0` when only directory data was readable, e.g. `pagefile.sys`, or the handle is a character device or pipe);
+    `nlink` is the hard link count `st_nlink` (Windows `nNumberOfLinks`;
+    `0` in the same Windows cases as `dev` / `ino`);
     `OpenOptions { read, write, append, truncate, create, create_new : Bool, mode : Int }` with `open_options()` = read-only, `mode = MODE_FILE` (customize with `OpenOptions::{ ..open_options(), write: true }`);
     `File { path : String }` (opaque handle, copies share it);
     `ReadChunk` (`Data(Bytes)` / `Eof`);
