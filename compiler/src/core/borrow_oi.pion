@@ -1494,8 +1494,37 @@ fn borrow_oi_stmt_eff_cached(
 }
 
 ///|
-/// Returns region end `j` (`stmts.length()` = through `tail`) if non-flat element
-/// `t = arr[idx]` can be borrowed without RC across `(i, j]`, or `-1`.
+/// Emit only after the common FieldOrLocal certificate approves the path.
+fn borrow_oi_bind_field(pe : PirEmit, tmp : String, ty : Ty, e : LExpr, eph_cleanup : Array[String]) -> Unit {
+  let btemps : Array[(String, Ty)] = []
+  let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
+  let reg = qbe_coerce_val(pe.g, bv, ty)
+  pir_drop_temps(pe, btemps)
+  pir_bind_var(pe, tmp, ty, reg)
+  pe.ephemeral_borrows.set(tmp, true)
+  eph_cleanup.push(tmp)
+}
+
+///|
+/// Fusion 4 watches only the path itself. Fusion 3 additionally watches
+/// releases of array elements of the given type.
+fn borrow_oi_field_region(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  t : String,
+  expr : LExpr,
+  mention_cache : Array[Map[String, Int]],
+  def_cache : Array[Map[String, Int]],
+  eff_cache : Array[Map[Int, Array[String]]],
+) -> Int {
+  borrow_oi_ptr_region(pe, stmts, i, limit, tail, t, expr, l_expr_ty(expr), mention_cache, def_cache, eff_cache, array_element=false)
+}
+
+///|
+/// Returns the last covered use, or -1 if the path may be invalidated.
 fn borrow_oi_ptr_region(
   pe : PirEmit,
   stmts : Array[LStmt],
@@ -1503,11 +1532,12 @@ fn borrow_oi_ptr_region(
   limit : Int,
   tail : Option[LExpr],
   t : String,
-  arr : LExpr,
+  path : LExpr,
   ety : Ty,
   mention_cache : Array[Map[String, Int]],
   def_cache : Array[Map[String, Int]],
   eff_cache : Array[Map[Int, Array[String]]],
+  array_element~ : Bool = true,
 ) -> Int {
   let g = pe.g
   if qbe_ty_has_param(ety) {
@@ -1529,14 +1559,16 @@ fn borrow_oi_ptr_region(
     return -1
   }
   let kill : Array[String] = []
-  if !borrow_oi_ptr_path(pe, arr, stmts, i, j, tail, mention_cache, def_cache, kill) {
+  if !borrow_oi_ptr_path(pe, path, stmts, i, j, tail, mention_cache, def_cache, kill) {
     return -1
   }
-  let e = borrow_oi_tn(g, ety)
-  if e == "*" {
-    return -1
+  if array_element {
+    let e = borrow_oi_tn(g, ety)
+    if e == "*" {
+      return -1
+    }
+    borrow_oi_add(kill, "A:" + e)
   }
-  borrow_oi_add(kill, "A:" + e)
   if borrow_oi_is_top(kill) {
     return -1
   }
@@ -1975,8 +2007,8 @@ fn bo_match_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], dest : Strin
 /// `match obj.f` over a `mut` RC field `f` of a struct that an immutable chain
 /// `obj` holds (`pir_borrowable_let_anchor`, e.g. a non-`mut` `self`): the anchor
 /// keeps the struct alive and the field keeps its `+1` unless an arm overwrites
-/// it, so when every arm's release effects (`borrow_oi_block_eff`, fail-closed on
-/// `!T`) miss `bo_pin_field_hit` and no arm rebinds the chain's root or anchor,
+/// it, so when every binding arm's release effects (`borrow_oi_block_eff`, fail-closed on
+/// `!T`) miss `bo_pin_field_hit` and no binding arm rebinds the chain's root or anchor,
 /// the bindings borrow from the anchor and the scrutinee read needs no pin. Arms
 /// those effects as `QbeGen.pin_call_eff` only on success; the sole caller
 /// (`pir_match_enter_scrutinee`) consumes them at once in the
@@ -2030,14 +2062,6 @@ fn bo_match_mut_field_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], de
     return None
   }
   let budget = [BORROW_OI_MAX_REGION_STMTS]
-  for a in arms {
-    if root.length() > 0 && bo_block_writes_root(a.body, root, false, budget) {
-      return None
-    }
-    if anc != "__const" && anc != root && bo_block_writes_root(a.body, anc, false, budget) {
-      return None
-    }
-  }
   let effs : Array[String] = []
   let ctx = BorrowOiScanCtx::{
     callees: None,
@@ -2047,7 +2071,22 @@ fn bo_match_mut_field_anchor(pe : PirEmit, scrut : LExpr, arms : Array[LArm], de
     fresh_arrs: None,
     allow_xpkg: true,
   }
+  // Pattern failure can reach the next test, but a completed arm always
+  // jumps to the join or terminates. Without bindings the body needs no
+  // payload after the test, even if it replaces the field.
+  let vars : Array[String] = []
   for a in arms {
+    let before = vars.length()
+    pir_collect_pat_vars(a.pat, vars)
+    if vars.length() == before {
+      continue
+    }
+    if root.length() > 0 && bo_block_writes_root(a.body, root, false, budget) {
+      return None
+    }
+    if anc != "__const" && anc != root && bo_block_writes_root(a.body, anc, false, budget) {
+      return None
+    }
     borrow_oi_block_eff(g, pe.lg, a.body, effs, ctx, 0)
     if borrow_oi_is_top(effs) {
       return None
