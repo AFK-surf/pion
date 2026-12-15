@@ -1,26 +1,31 @@
 ///|
-fn qbe_ty_has_packed_val_resolved(
+/// Whether `ty` reaches (through containers, tuples, closures and the fields /
+/// variant payloads of the structs and enums it names) a register-packed value
+/// (`flat == false`) or a flat inline array element (`flat == true`), either of
+/// which an erased generic body would mishandle.
+fn qbe_ty_has_layout_resolved(
   g : QbeGen,
   ty : Ty,
   depth : Int,
   seen : Map[String, Bool],
+  flat : Bool,
 ) -> Bool {
   if depth > 8 {
     return true
   }
-  if qbe_is_packed_val_ty(g, ty) {
+  if (if flat { qbe_flat_pod_stride(g, ty) > 0 } else { qbe_is_packed_val_ty(g, ty) }) {
     return true
   }
   match ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
-      qbe_ty_has_packed_val_resolved(g, e, depth + 1, seen)
+      qbe_ty_has_layout_resolved(g, e, depth + 1, seen, flat)
     TResult(a, b) | TMap(a, b) =>
-      qbe_ty_has_packed_val_resolved(g, a, depth + 1, seen) ||
-      qbe_ty_has_packed_val_resolved(g, b, depth + 1, seen)
+      qbe_ty_has_layout_resolved(g, a, depth + 1, seen, flat) ||
+      qbe_ty_has_layout_resolved(g, b, depth + 1, seen, flat)
     TTuple(es) => {
       let mut i = 0
       while i < es.length() {
-        if qbe_ty_has_packed_val_resolved(g, es[i], depth + 1, seen) {
+        if qbe_ty_has_layout_resolved(g, es[i], depth + 1, seen, flat) {
           return true
         }
         i = i + 1
@@ -30,17 +35,17 @@ fn qbe_ty_has_packed_val_resolved(
     TFn(ps, r) => {
       let mut i = 0
       while i < ps.length() {
-        if qbe_ty_has_packed_val_resolved(g, ps[i], depth + 1, seen) {
+        if qbe_ty_has_layout_resolved(g, ps[i], depth + 1, seen, flat) {
           return true
         }
         i = i + 1
       }
-      qbe_ty_has_packed_val_resolved(g, r, depth + 1, seen)
+      qbe_ty_has_layout_resolved(g, r, depth + 1, seen, flat)
     }
     TStruct(sname, args) => {
       let mut i = 0
       while i < args.length() {
-        if qbe_ty_has_packed_val_resolved(g, args[i], depth + 1, seen) {
+        if qbe_ty_has_layout_resolved(g, args[i], depth + 1, seen, flat) {
           return true
         }
         i = i + 1
@@ -61,7 +66,7 @@ fn qbe_ty_has_packed_val_resolved(
           }
           i = 0
           while i < sinfo.field_tys.length() {
-            if qbe_ty_has_packed_val_resolved(g, subst_ty(sinfo.field_tys[i], fsubst), depth + 1, seen) {
+            if qbe_ty_has_layout_resolved(g, subst_ty(sinfo.field_tys[i], fsubst), depth + 1, seen, flat) {
               if changed_pkg {
                 g.mono_pkg = saved_pkg
               }
@@ -80,7 +85,7 @@ fn qbe_ty_has_packed_val_resolved(
     TEnum(ename, args) => {
       let mut i = 0
       while i < args.length() {
-        if qbe_ty_has_packed_val_resolved(g, args[i], depth + 1, seen) {
+        if qbe_ty_has_layout_resolved(g, args[i], depth + 1, seen, flat) {
           return true
         }
         i = i + 1
@@ -104,7 +109,7 @@ fn qbe_ty_has_packed_val_resolved(
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
-              if qbe_ty_has_packed_val_resolved(g, subst_ty(v.field_tys[fi], esubst), depth + 1, seen) {
+              if qbe_ty_has_layout_resolved(g, subst_ty(v.field_tys[fi], esubst), depth + 1, seen, flat) {
                 if changed_pkg {
                   g.mono_pkg = saved_pkg
                 }
@@ -129,12 +134,13 @@ fn qbe_ty_has_packed_val_resolved(
 ///|
 fn qbe_ty_has_packed_val(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
   let seen : Map[String, Bool] = Map([])
-  qbe_ty_has_packed_val_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth, seen)
+  qbe_ty_has_layout_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth, seen, false)
 }
 
 ///|
 fn qbe_ty_has_flat_struct(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
-  qbe_ty_has_flat_struct_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth)
+  let seen : Map[String, Bool] = Map([])
+  qbe_ty_has_layout_resolved(g, subst_ty(raw_ty, g.cur_type_subst), depth, seen, true)
 }
 
 ///|
@@ -3454,132 +3460,6 @@ fn qbe_is_obj_flag_w(g : QbeGen, raw_t : Ty) -> String {
 }
 
 ///|
-/// Returns Some(sinfo) when `raw_ty` (after substitution) is an explicit
-/// `val struct` (2..=16 immutable `Send` fields) stored flat inline in arrays
-/// (`elem_stride = N * 8` in `16..=128`, `elem_is_obj = RC bitmask`):
-/// - 2..=6 fields: any mix of primitive scalars, unboxed unit enums, or concrete RC objects
-/// - 7..=8 fields: at most 3 RC object fields (avoids per-field RC bloat on large AST records)
-/// - 9..=16 fields: pure scalar / unit-enum fields only (`rc_count == 0`, zero per-field RC)
-/// Excludes non-`val` `struct`s (which always use pointer storage to preserve
-/// `physical_equal` object identity) and `TDynTrait`/`TParam`/`TError` fields.
-fn qbe_flat_pod_struct_info(g : QbeGen, raw_ty : Ty) -> Option[StructInfo] {
-  let ty = subst_ty(raw_ty, g.cur_type_subst)
-  if qbe_is_packed_val_ty(g, ty) {
-    return None
-  }
-  match ty {
-    TStruct(sname, sargs) =>
-      match qbe_lookup_struct_info(g, sname) {
-        Some(sinfo) => {
-          if !sinfo.decl.is_val {
-            return None
-          }
-          let n = sinfo.field_names.length()
-          if n < 2 || n > 16 {
-            return None
-          }
-          let subst = make_subst(sinfo.decl.type_params, sargs)
-          let mut rc_count = 0
-          let mut i = 0
-          while i < n {
-            if sinfo.field_muts[i] {
-              return None
-            }
-            let fty = subst_ty(sinfo.field_tys[i], subst)
-            let is_unit_enum_scalar = qbe_is_unboxed_unit_enum(g, fty) ||
-              qbe_is_packed_result_ty(g, fty) ||
-              qbe_is_packed_val_ty(g, fty) ||
-              match fty {
-                TOption(inner) =>
-                  qbe_is_unboxed_unit_enum(g, inner) ||
-                  qbe_is_packed_opt_inner(g, inner)
-                _ => false
-              }
-            if !qbe_is_prim_array_elem(fty) && !is_unit_enum_scalar {
-              let ok_rc = match fty {
-                TDynTrait(_) | TParam(_) | TError => false
-                _ => qbe_is_obj_ty(g, fty)
-              }
-              if !ok_rc {
-                return None
-              }
-              rc_count = rc_count + 1
-            }
-            i = i + 1
-          }
-          if (n > 8 && rc_count > 0) || (n > 6 && rc_count > 3) {
-            return None
-          }
-          Some(sinfo)
-        }
-        None => None
-      }
-    _ => None
-  }
-}
-
-///|
-fn qbe_flat_struct_field_tys(
-  g : QbeGen,
-  sinfo : StructInfo,
-  raw_ty : Ty,
-) -> Array[Ty] {
-  let sargs = match subst_ty(raw_ty, g.cur_type_subst) {
-    TStruct(_, a) => a
-    _ => []
-  }
-  let subst = make_subst(sinfo.decl.type_params, sargs)
-  let out : Array[Ty] = []
-  let mut i = 0
-  while i < sinfo.field_tys.length() {
-    out.push(subst_ty(sinfo.field_tys[i], subst))
-    i = i + 1
-  }
-  out
-}
-
-///|
-fn qbe_flat_struct_obj_mask(g : QbeGen, raw_ty : Ty) -> Int {
-  match qbe_flat_pod_struct_info(g, raw_ty) {
-    Some(sinfo) => {
-      let ftys = qbe_flat_struct_field_tys(g, sinfo, raw_ty)
-      let mut mask = 0
-      let mut bit = 1
-      let mut i = 0
-      while i < ftys.length() {
-        if qbe_is_obj_ty(g, ftys[i]) {
-          mask = mask + bit
-        }
-        bit = bit * 2
-        i = i + 1
-      }
-      mask
-    }
-    None => 0
-  }
-}
-
-///|
-fn qbe_flat_struct_flags(g : QbeGen, raw_ty : Ty) -> Int {
-  match qbe_flat_pod_struct_info(g, raw_ty) {
-    Some(sinfo) => {
-      let stride = sinfo.field_names.length() * 8
-      let mask = qbe_flat_struct_obj_mask(g, raw_ty)
-      stride + mask * 256
-    }
-    None => 0
-  }
-}
-
-///|
-fn qbe_flat_pod_stride(g : QbeGen, raw_ty : Ty) -> Int {
-  match qbe_flat_pod_struct_info(g, raw_ty) {
-    Some(sinfo) => sinfo.field_names.length() * 8
-    None => 0
-  }
-}
-
-///|
 fn qbe_emit_arr_elem_addr(
   g : QbeGen,
   dp : String,
@@ -3718,15 +3598,12 @@ fn qbe_emit_arr_remove(
   qbe_emit(g, dpp + " =l add " + av_reg + ", 24")
   qbe_emit(g, dp + " =l loadl " + dpp)
   qbe_emit(g, n1 + " =l sub " + alen + ", 1")
-  let flat_info = qbe_flat_pod_struct_info(g, elem)
-  let flat_stride = match flat_info {
-    Some(si) => si.field_names.length() * 8
-    None => 0
-  }
+  let flat_info = qbe_flat_elem_field_tys(g, elem)
+  let flat_stride = qbe_flat_pod_stride(g, elem)
   let res_reg = match flat_info {
-    Some(sinfo) => {
+    Some(ftys) => {
       let ep = qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
-      qbe_emit_flat_materialize(g, ep, sinfo, elem, false)
+      qbe_emit_flat_materialize(g, ep, ftys, false)
     }
     None => {
       let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
@@ -3815,9 +3692,9 @@ fn qbe_emit_arr_insert(
   qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + old_len + ")")
   qbe_emit_term(g, "hlt")
   qbe_emit_lbl(g, l_ok)
-  match qbe_flat_pod_struct_info(g, elem) {
-    Some(sinfo) => {
-      let stride = sinfo.field_names.length() * 8
+  match qbe_flat_elem_field_tys(g, elem) {
+    Some(ftys) => {
+      let stride = ftys.length() * 8
       let cap_p = qbe_tmp(g)
       let acap = qbe_tmp(g)
       let has_cap = qbe_tmp(g)
@@ -3876,7 +3753,7 @@ fn qbe_emit_arr_insert(
       qbe_emit_term(g, "jmp " + l_lp)
       qbe_emit_lbl(g, l_st)
       let ep = qbe_emit_arr_elem_addr(g, dp, il, stride)
-      qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, false, av_reg)
+      qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, false, av_reg)
       let nlen = qbe_tmp(g)
       qbe_emit(g, nlen + " =l add " + old_len + ", 1")
       qbe_emit(g, "storel " + nlen + ", " + av_reg)
@@ -3962,13 +3839,11 @@ fn qbe_emit_flat_copy_slots_rc(
   g : QbeGen,
   dst_ep : String,
   src_p : String,
-  sinfo : StructInfo,
-  raw_elem : Ty,
+  ftys : Array[Ty],
   inc_rc : Bool,
   dec_old : Bool,
   adopt_arr : String,
 ) -> Unit {
-  let ftys = qbe_flat_struct_field_tys(g, sinfo, raw_elem)
   let nfields = ftys.length()
   let vals : Array[String] = []
   let mut fi = 0
@@ -4049,11 +3924,9 @@ fn qbe_emit_flat_copy_slots_rc(
 fn qbe_emit_flat_materialize(
   g : QbeGen,
   ep : String,
-  sinfo : StructInfo,
-  raw_elem : Ty,
+  ftys : Array[Ty],
   inc_rc : Bool,
 ) -> String {
-  let ftys = qbe_flat_struct_field_tys(g, sinfo, raw_elem)
   let nfields = ftys.length()
   let obj_slots : Array[Int] = []
   let mut fi = 0
@@ -4077,7 +3950,7 @@ fn qbe_emit_flat_materialize(
     ")" +
     qbe_prof_site_suffix(g, "alloc:flat_unbox"),
   )
-  qbe_emit_flat_copy_slots_rc(g, box_p, ep, sinfo, raw_elem, inc_rc, false, "")
+  qbe_emit_flat_copy_slots_rc(g, box_p, ep, ftys, inc_rc, false, "")
   box_p
 }
 
@@ -5940,9 +5813,8 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
             }
         }
       } else {
-        match qbe_flat_pod_struct_info(g, elem) {
-          Some(sinfo) => {
-            let ftys = qbe_flat_struct_field_tys(g, sinfo, elem)
+        match qbe_flat_elem_field_tys(g, elem) {
+          Some(ftys) => {
             let stride = ftys.length() * 8
             sb.write_string("    %off =l mul %i, " + stride.to_string() + "\n")
             sb.write_string("    %ea =l add %dpa, %off\n    %eb =l add %dpb, %off\n")

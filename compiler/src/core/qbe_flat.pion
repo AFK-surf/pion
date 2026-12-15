@@ -1,0 +1,271 @@
+///|
+/// Flat-array admission of one 8 B slot type: `-1` rejects, `0` is a scalar
+/// (primitive, unboxed unit enum, packed val / result / option), `1` an RC object.
+fn qbe_flat_slot_kind(g : QbeGen, fty : Ty) -> Int {
+  let is_unit_enum_scalar = qbe_is_unboxed_unit_enum(g, fty) ||
+    qbe_is_packed_result_ty(g, fty) ||
+    qbe_is_packed_val_ty(g, fty) ||
+    match fty {
+      TOption(inner) =>
+        qbe_is_unboxed_unit_enum(g, inner) ||
+        qbe_is_packed_opt_inner(g, inner)
+      _ => false
+    }
+  if qbe_is_prim_array_elem(fty) || is_unit_enum_scalar {
+    return 0
+  }
+  match fty {
+    TDynTrait(_) | TParam(_) | TError => -1
+    _ => if qbe_is_obj_ty(g, fty) { 1 } else { -1 }
+  }
+}
+
+///|
+/// Returns the slot types when `raw_ty` (after substitution) is stored flat
+/// inline in arrays (`elem_stride = N * 8` in `16..=128`, `elem_is_obj = RC bitmask`):
+/// an explicit `val struct` (2..=16 immutable `Send` fields) or a concrete
+/// non-packed tuple of 2..=8 elements (heap tuples share the struct slot layout).
+/// - 2..=6 slots: any mix of primitive scalars, unboxed unit enums, or concrete RC objects
+/// - 7..=8 slots: at most 3 RC object slots (avoids per-field RC bloat on large AST records)
+/// - 9..=16 slots: pure scalar / unit-enum slots only (`rc_count == 0`, zero per-field RC)
+/// Excludes non-`val` `struct`s (which always use pointer storage to preserve
+/// `physical_equal` object identity), `TDynTrait`/`TParam`/`TError` slots, and
+/// tuples with unresolved, generic or untyped `Option`/`Result` parts (fail-closed).
+fn qbe_flat_elem_field_tys(g : QbeGen, raw_ty : Ty) -> Option[Array[Ty]] {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
+  if qbe_is_packed_val_ty(g, ty) {
+    return None
+  }
+  let ftys : Array[Ty] = []
+  match ty {
+    TStruct(sname, sargs) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => {
+          if !sinfo.decl.is_val {
+            return None
+          }
+          let subst = make_subst(sinfo.decl.type_params, sargs)
+          let mut i = 0
+          while i < sinfo.field_tys.length() {
+            if sinfo.field_muts[i] {
+              return None
+            }
+            ftys.push(subst_ty(sinfo.field_tys[i], subst))
+            i = i + 1
+          }
+        }
+        None => return None
+      }
+    TTuple(es) => {
+      if es.length() > 8 ||
+        ty_has_unresolved(ty) ||
+        qbe_ty_has_param(ty) ||
+        qbe_ty_has_untyped_option(ty) ||
+        qbe_ty_has_untyped_result(ty) {
+        return None
+      }
+      let mut i = 0
+      while i < es.length() {
+        ftys.push(es[i])
+        i = i + 1
+      }
+    }
+    _ => return None
+  }
+  let n = ftys.length()
+  if n < 2 || n > 16 {
+    return None
+  }
+  let mut rc_count = 0
+  let mut i = 0
+  while i < n {
+    let k = qbe_flat_slot_kind(g, ftys[i])
+    if k < 0 {
+      return None
+    }
+    rc_count = rc_count + k
+    i = i + 1
+  }
+  if (n > 8 && rc_count > 0) || (n > 6 && rc_count > 3) {
+    return None
+  }
+  Some(ftys)
+}
+
+///|
+/// Slot names of a flat array element as its projections spell them: the field
+/// names of a `val struct`, `"0"`, `"1"`, ... of a tuple (empty when not flat).
+fn qbe_flat_elem_names(g : QbeGen, raw_ty : Ty) -> Array[String] {
+  let out : Array[String] = []
+  match (qbe_flat_elem_field_tys(g, raw_ty), subst_ty(raw_ty, g.cur_type_subst)) {
+    (Some(_), TStruct(sname, _)) =>
+      match qbe_lookup_struct_info(g, sname) {
+        Some(sinfo) => return sinfo.field_names
+        None => ()
+      }
+    (Some(ftys), _) => {
+      let mut i = 0
+      while i < ftys.length() {
+        out.push(i.to_string())
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Binds `names` from the 8 B slots at `base` (a heap tuple, or a flat array
+/// element read in place), retaining every RC slot it binds.
+fn qbe_pir_bind_tuple_slots(
+  pe : PirEmit,
+  base : String,
+  es : Array[Ty],
+  names : Array[String],
+  tys : Array[Ty],
+) -> Unit {
+  let g = pe.g
+  let mut i = 0
+  while i < names.length() && i < es.length() {
+    let fp = pir_off_ptr(g, base, i * 8)
+    let fval = qbe_load_heap_slot(g, fp, es[i])
+    let reg = qbe_coerce_val(g, qval(fval, es[i]), tys[i])
+    if pir_needs_rc(g, tys[i]) {
+      qbe_rc_inc(g, reg, tys[i])
+    }
+    pir_bind_var(pe, names[i], tys[i], reg)
+    pir_register_rc_local(pe, names[i], tys[i], reg)
+    i = i + 1
+  }
+}
+
+///|
+/// True when `e` is a map keyed by a tuple / struct: always a value-key map, whose
+/// lookups read the key slot by slot and never retain it. This rests on the checker
+/// (`is_valid_map_key_ty`): a tuple / struct key is admitted only as a `vmap` key
+/// (pure-scalar, `qbe_is_vmap_key_ty`); a change there must revisit this.
+fn qbe_l_agg_key_map(e : LExpr) -> Bool {
+  match l_expr_ty(e) {
+    TMap(k, _) =>
+      match k {
+        TTuple(_) | TStruct(_, _) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Appends one flat element: the slot registers `fregs` (owned, already adopted
+/// when the array is frozen) or, when `fregs` is empty, a retained copy of the
+/// slots of the boxed value `vl`. One slot store serves the in-capacity and the
+/// grown buffer.
+fn qbe_emit_flat_push(
+  g : QbeGen,
+  areg : String,
+  ftys : Array[Ty],
+  fregs : Array[String],
+  vl : String,
+) -> Unit {
+  let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, areg, "pir_afp")
+  let dpp = qbe_tmp(g)
+  let dp = qbe_tmp(g)
+  qbe_emit4(g, dpp, " =l add ", areg, ", 24")
+  qbe_emit3(g, dp, " =l loadl ", dpp)
+  let ep_f = qbe_emit_arr_elem_addr(g, dp, alen, ftys.length() * 8)
+  let l_fp = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_slow)
+  let ep_s = qbe_tmp(g)
+  qbe_emit4(g, ep_s, " =l call $pion_arr_push_flat_grow(l ", areg, ")")
+  let l_sp = g.cur_lbl
+  qbe_emit_term2(g, "jmp ", l_end)
+  qbe_emit_lbl(g, l_end)
+  let ep = qbe_tmp(g)
+  pir_emit_phi(g, ep, "l", l_fp, ep_f, l_sp, ep_s)
+  if fregs.length() > 0 {
+    pir_emit_flat_store_fields(g, ep, fregs, ftys, false)
+  } else {
+    qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, false, areg)
+  }
+  let nlen = qbe_tmp(g)
+  qbe_emit4(g, nlen, " =l add ", alen, ", 1")
+  qbe_emit4(g, "storel ", nlen, ", ", areg)
+}
+
+///|
+/// Owned slot registers of the fields `fs` of a flat element pushed into `areg`:
+/// dead RC locals of scopes `>= min_depth` move in (recorded in `moved`), every
+/// RC slot is adopted when the array is frozen. Empty `fs` emits nothing.
+fn qbe_pir_flat_fields_moving(
+  pe : PirEmit,
+  fs : Array[LExpr],
+  ftys : Array[Ty],
+  areg : String,
+  min_depth : Int,
+  moved : Array[(Int, Int)],
+) -> Array[String] {
+  let g = pe.g
+  let out : Array[String] = []
+  let mut k = 0
+  while k < fs.length() {
+    let fv = pir_emit_expr_moving(pe, fs[k], min_depth, moved)
+    let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, ftys[k]), ftys[k]))
+    if pir_needs_rc(g, ftys[k]) {
+      qbe_emit_adopt_if_frozen(g, areg, r, ftys[k], false)
+    }
+    out.push(r)
+    k = k + 1
+  }
+  out
+}
+
+///|
+/// `pir_try_emit_seq_opts` step 3 without a move: a fused `let t = agg; arr.push(t)`
+/// (`step == 2`) still pushes `agg` itself; a plain push is left to the caller.
+fn qbe_pir_push_fallback(pe : PirEmit, step : Int, push_st : LStmt) -> Int {
+  if step != 2 {
+    return 0
+  }
+  pir_emit_stmt(pe, push_st)
+  2
+}
+
+///|
+fn qbe_flat_struct_obj_mask(g : QbeGen, raw_ty : Ty) -> Int {
+  match qbe_flat_elem_field_tys(g, raw_ty) {
+    Some(ftys) => {
+      let mut mask = 0
+      let mut bit = 1
+      let mut i = 0
+      while i < ftys.length() {
+        if qbe_is_obj_ty(g, ftys[i]) {
+          mask = mask + bit
+        }
+        bit = bit * 2
+        i = i + 1
+      }
+      mask
+    }
+    None => 0
+  }
+}
+
+///|
+fn qbe_flat_struct_flags(g : QbeGen, raw_ty : Ty) -> Int {
+  let stride = qbe_flat_pod_stride(g, raw_ty)
+  if stride == 0 {
+    0
+  } else {
+    stride + qbe_flat_struct_obj_mask(g, raw_ty) * 256
+  }
+}
+
+///|
+fn qbe_flat_pod_stride(g : QbeGen, raw_ty : Ty) -> Int {
+  match qbe_flat_elem_field_tys(g, raw_ty) {
+    Some(ftys) => ftys.length() * 8
+    None => 0
+  }
+}

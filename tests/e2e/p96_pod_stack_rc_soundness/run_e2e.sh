@@ -368,7 +368,7 @@ WANT="p96=3000,6300,51,7070,9800"
 #    - `outer`: dec_cfg arg passed to `mid` traces to headerless `alloc8 24` (0 24B header stores, 0 heap alloc).
 #    - `view_outer`: BOTH `sv_mid`'s `v` arg AND `bv_mid`'s `v` arg trace independently to DISTINCT headerless `alloc8 24` buffers.
 #    - `collect_one_push` / `collect_one_assign`: heap-allocated `$pion_alloc_uninit(w 8, ...)`, NEVER `alloc8 32`.
-#    - `collect_two_flat`: stack-promoted headerless `alloc8 16`, 0 `$pion_alloc_uninit(w 16, ...)`, 0 24B header stores.
+#    - `collect_two_flat`: fields stored straight into the flat slot (or a headerless `alloc8 16`), 0 `$pion_alloc_uninit(w 16, ...)`, 0 24B header stores.
 #    - `shadow_save_into` / `shadow_save_is_into`: heap-allocated `$pion_alloc_uninit(w 16, ...)`, NEVER `alloc8 16` / `alloc8 40`.
 "$PIONC" build --release --emit-ssa "$TMP_DIR/p96.ssa" "$TMP_DIR/p96_repro.pion"
 python3 - "$TMP_DIR/p96.ssa" <<'PYEOF'
@@ -459,7 +459,9 @@ for name in ("collect_plain_two_push", "collect_plain_two_assign", "collect_plai
     assert "alloc8 16" not in b and "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
 
 two_b = fn_body("collect_two_flat")
-assert "alloc8 16" in two_b and f"storel {(11 << 48) | (4 << 32) | 1}, " not in two_b, "collect_two_flat must stack-promote 2-field Two with headerless alloc8 16"
+# `let p = Two::{ .. }; xs.push(p)` stores the fields straight into the flat slot (no aggregate
+# at all); a stack-promoted headerless `alloc8 16` is also fine, a 24B header store is not.
+assert f"storel {(11 << 48) | (4 << 32) | 1}, " not in two_b, "collect_two_flat must not build a headered Two"
 assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not heap-allocate Two"
 
 for name in ("shadow_save_into", "shadow_save_is_into"):
@@ -471,7 +473,7 @@ for name in ("shadow_save_into", "shadow_save_is_into"):
     if name == "shadow_save_into":
         assert "alloc8 16" not in b and "alloc8 40" not in b, f"{name} must NOT stack-promote Two when shadowed by local `save`"
 
-print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=flat-stack, shadow_save=heap)")
+print(f"p96 SSA check OK (outer={outer_raw}, sv={sv_raw}, bv={bv_raw}; One=heap, PlainTwo=heap, Two=no heap, shadow_save=heap)")
 PYEOF
 
 # 2. Native dev + Native --release
@@ -518,7 +520,7 @@ else
   echo "NOTE: cc -fsanitize=address unavailable; skipping p96 ASan check"
 fi
 
-echo "PASS: p96_pod_stack_rc_soundness (POD+View 24B immortal header, 1-field One=heap, 2-field Two=flat-stack, shadow_save=heap, Native+ASan+Wasm32+SSA)"
+echo "PASS: p96_pod_stack_rc_soundness (POD+View 24B immortal header, 1-field One=heap, 2-field Two=no heap, shadow_save=heap, Native+ASan+Wasm32+SSA)"
 
 # --- Case 5: Cross-package same-name static methods (`Reader::pick` vs `Keeper::pick`) in BOTH call orders ---
 # Note: non-inlinable loops ensure calls stay distinct in `--release` SSA so exact arg origins are verified.

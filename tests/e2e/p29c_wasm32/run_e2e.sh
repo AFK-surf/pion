@@ -7299,12 +7299,13 @@ const { pathToFileURL } = require("url");
     return live;
   };
   // Mutable `!Send` globals are plain objects on Wasm32 (never immortalized): the `pub` PAIRS
-  // (header, raw backing buffer, 8 tuples) and the ui `SEQ` counter = 11 live non-immortal objects;
+  // (header and raw backing buffer; its 8 `(String, String)` tuples are stored flat in the buffer)
+  // and the ui `SEQ` counter = 3 live non-immortal objects;
   // the immutable Send Style constants are immortal. The probe must not add any.
   const baseLive = countNonImmortal();
   const probe1 = instance.exports.w3a_temp_probe(20);
   const afterLive = countNonImmortal();
-  if (baseLive !== 11 || afterLive !== baseLive || probe1 <= 0) {
+  if (baseLive !== 3 || afterLive !== baseLive || probe1 <= 0) {
     console.error("FAIL w3a leak check: baseLive=" + baseLive + " afterLive=" + afterLive + " probe1=" + probe1);
     process.exit(1);
   }

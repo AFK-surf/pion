@@ -1,0 +1,235 @@
+// Regressions of flat tuple arrays:
+// - a pure-scalar element whose callee lets it escape inside a value-key `Map`
+//   `contains` / `get` argument must stay a heap value (never a headerless stack copy);
+// - an erased generic body building `Array[(.., T)]` inside an enum payload must be
+//   monomorphized (the caller reads the flat layout), also for recursive enums / structs.
+struct Item {
+  id : Int
+  name : String
+}
+
+enum Wrap[T] {
+  Pairs(Array[(Int, T)])
+  Empty
+}
+
+enum WrapS[T] {
+  Pairs(Array[(String, T)])
+  Empty
+}
+
+enum Tree[T] {
+  Leaf(T)
+  Node(Array[Tree[T]], Array[(Int, T)])
+}
+
+struct Lst[T] {
+  items : Array[(Int, T)]
+  next : Option[Lst[T]]
+}
+
+fn esc_contains(m : Map[(Int64, Int64), Int], p : (Int64, Int64), n : Int) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < n {
+    if m.contains((p, (1L, 2L)).1) {
+      c = c + 1
+    }
+    i = i + 1
+  }
+  c + p.0.to_int()
+}
+
+fn esc_get(m : Map[(Int64, Int64), Int], p : (Int64, Int64), n : Int) -> Int {
+  let mut c = 0
+  let mut i = 0
+  while i < n {
+    match m.get((p, (3L, 4L)).1) {
+      Some(v) => c = c + v
+      None => ()
+    }
+    i = i + 1
+  }
+  c + p.1.to_int()
+}
+
+fn mk_wrap[T](x : T, ys : Array[Int]) -> Wrap[T] {
+  let a : Array[(Int, T)] = []
+  for y in ys {
+    a.push((y, x))
+  }
+  Wrap::Pairs(a)
+}
+
+fn mk_wraps[T](x : T, names : Array[String]) -> WrapS[T] {
+  let a : Array[(String, T)] = []
+  for n in names {
+    a.push((n, x))
+  }
+  WrapS::Pairs(a)
+}
+
+fn mk_tree[T](x : T, ys : Array[Int]) -> Tree[T] {
+  let a : Array[(Int, T)] = []
+  for y in ys {
+    a.push((y, x))
+  }
+  Tree::Node([Tree::Leaf(x)], a)
+}
+
+fn mk_lst[T](x : T, ys : Array[Int]) -> Lst[T] {
+  let a : Array[(Int, T)] = []
+  for y in ys {
+    a.push((y, x))
+  }
+  Lst::{ items: a, next: None }
+}
+
+fn mk_a[T](x : T) -> Wrap[T] {
+  Wrap::Pairs([(0, x), (1, x), (2, x), (3, x), (4, x), (5, x), (6, x), (7, x), (8, x), (9, x), (10, x), (11, x), (12, x), (13, x), (14, x), (15, x)])
+}
+
+fn mk_b[T](x : T, ys : Array[Int]) -> Wrap[T] {
+  let a : Array[(Int, T)] = []
+  let mut i = 0
+  while i < ys.length() {
+    a.push((ys[i], x))
+    i = i + 1
+  }
+  Wrap::Pairs(a)
+}
+
+fn mk_c[T](x : T) -> WrapS[T] {
+  WrapS::Pairs([("a", x), ("b", x), ("c", x), ("d", x)])
+}
+
+fn wrap_of[T](a : Array[(Int, T)]) -> Wrap[T] {
+  Wrap::Pairs(a)
+}
+
+fn sum_w(w : Wrap[Item]) -> Int {
+  let mut s = 0
+  match w {
+    Wrap::Pairs(a) => {
+      for e in a {
+        s = s + e.0 + e.1.id + e.1.name.length()
+      }
+    }
+    Wrap::Empty => ()
+  }
+  s
+}
+
+fn sum_s(w : Wrap[String]) -> Int {
+  let mut s = 0
+  match w {
+    Wrap::Pairs(a) => {
+      for e in a {
+        s = s + e.0 + e.1.length()
+      }
+    }
+    Wrap::Empty => ()
+  }
+  s
+}
+
+pub fn main(w : World) -> Int {
+  let m : Map[(Int64, Int64), Int] = Map([])
+  m.set((1L, 2L), 5)
+  m.set((3L, 4L), 7)
+  let ks : Array[(Int64, Int64)] = [(10L, 20L), (30L, 40L)]
+  let mut esc = 0
+  let mut r = 0
+  while r < 4 {
+    let k = ks[r % 2]
+    esc = esc + esc_contains(m, k, 3) + esc_get(m, k, 2)
+    r = r + 1
+  }
+  let ys : Array[Int] = []
+  let names : Array[String] = []
+  let mut i = 0
+  while i < 16 {
+    ys.push(i * 3)
+    names.push("n" + i.to_string())
+    i = i + 1
+  }
+  let it = Item::{ id: 7, name: "seven" }
+  let mut sum = 0
+  match mk_wrap(it, ys) {
+    Wrap::Pairs(a) => {
+      for e in a {
+        let (k, v) = e
+        sum = sum + k + v.id + v.name.length()
+      }
+    }
+    Wrap::Empty => ()
+  }
+  match mk_wrap("str", ys) {
+    Wrap::Pairs(a) => {
+      for e in a {
+        sum = sum + e.0 + e.1.length()
+      }
+    }
+    Wrap::Empty => ()
+  }
+  match mk_wraps(it, names) {
+    WrapS::Pairs(a) => {
+      for e in a {
+        let (n, v) = e
+        sum = sum + n.length() + v.id
+      }
+    }
+    WrapS::Empty => ()
+  }
+  match mk_wraps(42, names) {
+    WrapS::Pairs(a) => {
+      for e in a {
+        sum = sum + e.0.length() + e.1
+      }
+    }
+    WrapS::Empty => ()
+  }
+  match mk_tree("leaf", ys) {
+    Tree::Node(kids, a) => {
+      sum = sum + kids.length()
+      for e in a {
+        sum = sum + e.0 + e.1.length()
+      }
+    }
+    Tree::Leaf(_) => ()
+  }
+  let l = mk_lst(it, ys)
+  for e in l.items {
+    let (k, v) = e
+    sum = sum + k + v.name.length()
+  }
+  // Array literals of `(.., T)` built inside erased-looking generic bodies.
+  let base : Array[(Int, Item)] = [(5, it), (6, it)]
+  let mut t = sum_w(mk_a(it)) + sum_s(mk_a("xy")) + sum_w(mk_b(it, ys)) + sum_s(mk_b("abc", ys)) + sum_w(wrap_of(base))
+  match mk_c(it) {
+    WrapS::Pairs(a) => {
+      for e in a {
+        t = t + e.0.length() + e.1.id
+      }
+    }
+    WrapS::Empty => ()
+  }
+  // `let t = (..)` pushed once moves its RC slots; a tuple used again after the push is copied.
+  let q : Array[(Int, String)] = []
+  let mut mv = 0
+  let mut j = 0
+  while j < 8 {
+    let s = "m" + j.to_string()
+    let t = (j, s)
+    q.push(t)
+    let u = (j + 100, "u" + s)
+    q.push(u)
+    mv = mv + u.0 + u.1.length()
+    j = j + 1
+  }
+  for e in q {
+    mv = mv + e.0 + e.1.length()
+  }
+  io_println(w, "regress mv=" + mv.to_string() + " esc=" + esc.to_string() + " sum=" + sum.to_string() + " lst=" + l.items.length().to_string() + " enum=" + t.to_string())
+  0
+}
