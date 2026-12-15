@@ -26,22 +26,48 @@ esac
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 E2E="$ROOT_DIR/std/json/e2e"
 W=$(mktemp -d)
-trap 'chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"' EXIT
+SIZE_PID=""
+# The background size check (step 4) writes into $W: wait for it first.
+trap 'if [ -n "$SIZE_PID" ]; then wait "$SIZE_PID" 2>/dev/null || true; fi; chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"' EXIT
 export PION_CACHE_DIR="$W/cas"
 
 fail() {
   echo "FAIL: std/json e2e: $*" >&2
   exit 1
 }
+# Every external command costs a fork plus an exec under MSYS2 (two Windows
+# processes, tens of ms each on a loaded runner): this script once started
+# ~700 processes on Windows (86 s there, 3 s on Linux). The helpers below run
+# in the shell itself wherever that gives the same answer.
+#
+# has_pat <text> <BRE>: `printf '%s' text | grep -q -- BRE`. A pattern without
+# BRE metacharacters (. [ ] * ^ $ \) matches a line exactly when it is a
+# substring of it, and no pattern here spans lines, so a substring test of the
+# whole text gives grep's answer without a process; other patterns use grep.
+has_pat() {
+  case $2 in
+    *"."* | *"["* | *"]"* | *"*"* | *"^"* | *"$"* | *"\\"*) printf '%s' "$1" | grep -q -- "$2" ;;
+    *) case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac ;;
+  esac
+}
 expect() {
-  printf '%s' "$1" | grep -q -- "$2" || fail "$3: expected '$2' in: $1"
+  has_pat "$1" "$2" || fail "$3: expected '$2' in: $1"
 }
 expect_not() {
-  if printf '%s' "$1" | grep -q -- "$2"; then fail "$3: unexpected '$2' in: $1"; fi
+  if has_pat "$1" "$2"; then fail "$3: unexpected '$2' in: $1"; fi
 }
-# Runs a built program; Windows consoles end lines with CRLF.
+CR=$(printf '\r')
+# Runs a built program; Windows consoles end lines with CRLF. Same text as
+# `"$@" | tr -d '\r'` inside `$(...)`, whose exit status is ignored too.
 out_of() {
-  "$@" | tr -d '\r'
+  _out=$("$@") || :
+  while :; do
+    case $_out in
+      *"$CR"*) _out=${_out%%"$CR"*}${_out#*"$CR"} ;;
+      *) break ;;
+    esac
+  done
+  printf '%s\n' "$_out"
 }
 # Compares ignoring CR (Windows checkouts may turn the expected files into CRLF).
 same() {
@@ -53,6 +79,34 @@ same() {
   fi
 }
 
+# --- 4) code size budget (std/json/e2e/size/check_size.py) --------------------
+# Runs in the background beside sections 1-3 and is joined at the end: it
+# builds its probes into a CAS of its own (a temporary directory) and reads
+# nothing the other steps write, so they share no files.
+# budget.json has byte budgets for Mach-O and ELF only. On Windows only the
+# `enc` probe is built: its `absent` list (an encode-only program links no
+# decoder) is checked on PE too; `legacy` and `encdec` would only be built.
+size_check() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) SIZE_ONLY="--only enc" ;;
+    *) SIZE_ONLY="" ;;
+  esac
+  [ -z "$SIZE_ONLY" ] || echo "NOTE: std/json size: Windows builds the enc probe only (legacy and encdec have no PE budget and no absent list)"
+  # A misspelled or missing --only name is a usage error (exit 2) instead of
+  # checking nothing.
+  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only no_such_probe > /dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "check_size.py --only no_such_probe: exit $rc, want 2"
+  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only > /dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "check_size.py --only without a name: exit $rc, want 2"
+  python3 "$E2E/size/check_size.py" "$PIONC" $SIZE_ONLY || fail "std/json code size budget"
+}
+if command -v python3 >/dev/null 2>&1; then
+  size_check > "$W/size.log" 2>&1 &
+  SIZE_PID=$!
+else
+  echo "NOTE: std/json e2e: python3 not found; skipping the code size budget"
+fi
+
 # --- 1) fixture vs serde_json / Go / expected files -------------------------
 APP="$W/derive_app.exe"
 "$PIONC" build -o "$APP" "$E2E/app" || fail "build fixture"
@@ -61,15 +115,15 @@ APP="$W/derive_app.exe"
 # are written as `Double::to_string` (+ `.0`), which differs from ryu in a few
 # layouts (see oracle/README.md): Pion's own output is pinned instead, and the
 # float corpus below checks round-trips and the rate of serde-identical text.
+tr -d '\r' < "$W/enc.txt" > "$W/enc.lf.txt"
 grep -v '^f_' "$E2E/oracle/serde.enc.txt" > "$W/serde.nofloat.txt"
-tr -d '\r' < "$W/enc.txt" | grep -v '^f_' > "$W/enc.nofloat.txt"
+grep -v '^f_' "$W/enc.lf.txt" > "$W/enc.nofloat.txt"
 same "$W/serde.nofloat.txt" "$W/enc.nofloat.txt" "encode output differs from serde_json"
-tr -d '\r' < "$W/enc.txt" | grep '^f_' > "$W/enc.float.txt"
+grep '^f_' "$W/enc.lf.txt" > "$W/enc.float.txt"
 same "$E2E/expected.enc.floats.txt" "$W/enc.float.txt" "float encode output differs from expected.enc.floats.txt"
 # Go: only the ids of go.enc.txt (integral / exponent floats, enums, tuples
 # and chars are laid out differently by encoding/json, see oracle/README.md).
 tr -d '\r' < "$E2E/oracle/go.enc.txt" > "$W/go.enc.txt"
-tr -d '\r' < "$W/enc.txt" > "$W/enc.lf.txt"
 awk -F'\t' '
   NR == FNR { enc[$1] = substr($0, length($1) + 2); next }
   {
@@ -90,9 +144,8 @@ same "$E2E/expected.dec.txt" "$W/dec.txt" "decode table differs"
 OUT=$(out_of "$APP" floats "$E2E/oracle/serde.floats.txt")
 SUMMARY=$(printf '%s\n' "$OUT" | grep '^floats ' || true)
 echo "json e2e: $SUMMARY"
-expect "$SUMMARY" '^floats ok 7883 round-trip; normal identical to serde [0-9]* / 7785$' "float corpus: $SUMMARY"
-SAME=$(printf '%s\n' "$SUMMARY" | sed 's/.*serde \([0-9]*\) .*/\1/')
-[ "$SAME" -eq 7785 ] || fail "normal floats identical to serde_json dropped to $SAME / 7785"
+# One summary line, every value round-trips and all normal values match serde.
+[ "$SUMMARY" = "floats ok 7883 round-trip; normal identical to serde 7785 / 7785" ] || fail "float corpus: $SUMMARY"
 "$APP" show > "$W/show.txt"
 same "$E2E/expected.show.txt" "$W/show.txt" "Show output differs"
 
@@ -111,17 +164,46 @@ else
 fi
 
 # --- 2) across packages -------------------------------------------------------
+# Every package directory of sections 2 and 3, made by one mkdir.
+mkdir -p "$W/xp/lib" "$W/xp/b" "$W/xp/c" "$W/xp/app/src" "$W/xp/tiny" "$W/xp/tapp/src" \
+  "$W/xp/dlib" "$W/xp/dapp/src" "$W/xp/dstub/src" "$W/xp/alt" "$W/xp/plib" "$W/xp/papp/src" \
+  "$W/xp/alt2" "$W/xp/qlib" "$W/xp/qlibapp/src" "$W/xp/glib" "$W/xp/glibapp/src" \
+  "$W/p/src" "$W/bad/src" "$W/ver/src"
+# put <file>: `cat > file` for a here-document, in the shell.
+put() {
+  while IFS= read -r _l; do printf '%s\n' "$_l"; done > "$1"
+}
+# subst <file> <old> <new>: `sed 's/old/new/'` (first match on each line) for
+# a literal <old>, in the shell instead of sed + mv.
+subst() {
+  _t=""
+  while IFS= read -r _l; do
+    case $_l in *"$2"*) _l=${_l%%"$2"*}$3${_l#*"$2"} ;; esac
+    _t="$_t$_l
+"
+  done < "$1"
+  printf '%s' "$_t" > "$1"
+}
+# swap_line <file> <old> <new>: `sed 's/^old$/new/'` for a literal <old>.
+swap_line() {
+  _t=""
+  while IFS= read -r _l; do
+    if [ "$_l" = "$2" ]; then _l=$3; fi
+    _t="$_t$_l
+"
+  done < "$1"
+  printf '%s' "$_t" > "$1"
+}
 write_toml() {
   name="$1"
   shift
-  mkdir -p "$W/xp/$name"
   {
     printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\njson = { std = true }\nfmt = { std = true }\n' "$name"
     for d in "$@"; do printf '%s = { path = "../%s" }\n' "$d" "$d"; done
   } > "$W/xp/$name/pion.toml"
 }
 write_toml lib
-cat > "$W/xp/lib/lib.pion" <<'EOF'
+put "$W/xp/lib/lib.pion" <<'EOF'
 import "json"
 import "fmt"
 
@@ -156,7 +238,7 @@ pub fn f5() -> Int { 5 }
 EOF
 for p in b c; do
   write_toml "$p" lib
-  cat > "$W/xp/$p/$p.pion" <<EOF
+  put "$W/xp/$p/$p.pion" <<EOF
 import "lib"
 import "json"
 
@@ -173,8 +255,7 @@ pub fn make_$p() -> String {
 EOF
 done
 write_toml app lib b c
-mkdir -p "$W/xp/app/src"
-cat > "$W/xp/app/src/main.pion" <<'EOF'
+put "$W/xp/app/src/main.pion" <<'EOF'
 import "lib"
 import "b"
 import "c"
@@ -225,36 +306,35 @@ Rec { id: 9, tags: [], n: 5 }
 [ "$(out_of "$W/xp_app.exe")" = "$XP_WANT" ] || fail "cross-package output: $(out_of "$W/xp_app.exe")"
 if command -v nm >/dev/null 2>&1; then
   # Non-generic derived impls of `lib::Rec` exist once in the program.
-  n=$(nm "$W/xp_app.exe" | grep -c 'WriteJson_N3_Rec_M11_write_ujson' || true)
-  [ "$n" = "1" ] || fail "lib::Rec write_json symbols: $n (want 1)"
-  n=$(nm "$W/xp_app.exe" | grep -c 'FromJson_N3_Rec_M10_read_ujson' || true)
-  [ "$n" = "1" ] || fail "lib::Rec read_json symbols: $n (want 1)"
+  # One nm, both counts (lines matching each name, as `grep -c`).
+  n=$(nm "$W/xp_app.exe" | awk '/WriteJson_N3_Rec_M11_write_ujson/ { w++ } /FromJson_N3_Rec_M10_read_ujson/ { r++ } END { print w + 0, r + 0 }')
+  [ "${n% *}" = "1" ] || fail "lib::Rec write_json symbols: ${n% *} (want 1)"
+  [ "${n#* }" = "1" ] || fail "lib::Rec read_json symbols: ${n#* } (want 1)"
 else
   echo "NOTE: std/json e2e: nm not found; skipping the single-copy symbol check"
 fi
 STUB=$(grep -l 'struct Rec' "$PION_CACHE_DIR"/sig/*.pionstub 2>/dev/null | head -1 || true)
 [ -n "$STUB" ] || fail "lib has no .pionstub (expected the stub path)"
-expect "$(cat "$STUB")" '#derive(Json, Show)' "stub keeps the derive"
-expect "$(cat "$STUB")" '#json(rename = "rec-id")' "stub keeps #json attributes"
-expect "$(cat "$STUB")" '#json(default = 5)' "stub keeps #json default"
-expect "$(cat "$STUB")" '#json(rename_all = "snake_case", tag = "kind")' "stub keeps the container #json"
+STUB_TXT=$(cat "$STUB")
+expect "$STUB_TXT" '#derive(Json, Show)' "stub keeps the derive"
+expect "$STUB_TXT" '#json(rename = "rec-id")' "stub keeps #json attributes"
+expect "$STUB_TXT" '#json(default = 5)' "stub keeps #json default"
+expect "$STUB_TXT" '#json(rename_all = "snake_case", tag = "kind")' "stub keeps the container #json"
 # Rebuild after touching only `b`: `lib` comes from its `.pionstub`.
 printf '\n// touched\n' >> "$W/xp/b/b.pion"
 "$PIONC" build -o "$W/xp_app2.exe" "$W/xp/app" || fail "cross-package rebuild"
 [ "$(out_of "$W/xp_app2.exe")" = "$XP_WANT" ] || fail "cross-package output after rebuild"
 # Changing a #json attribute of `lib` changes what dependents print.
-sed 's/rename = "rec-id"/rename = "rid"/' "$W/xp/lib/lib.pion" > "$W/xp/lib/lib.pion.new"
-mv "$W/xp/lib/lib.pion.new" "$W/xp/lib/lib.pion"
+subst "$W/xp/lib/lib.pion" 'rename = "rec-id"' 'rename = "rid"'
 "$PIONC" build -o "$W/xp_app3.exe" "$W/xp/app" || fail "rebuild after #json change"
 expect "$(out_of "$W/xp_app3.exe")" '"rid":1' "dependents see the new key"
 # So does changing a container #json (rename_all of a generic tagged enum).
-sed 's/rename_all = "snake_case"/rename_all = "kebab-case"/' "$W/xp/lib/lib.pion" > "$W/xp/lib/lib.pion.new"
-mv "$W/xp/lib/lib.pion.new" "$W/xp/lib/lib.pion"
+subst "$W/xp/lib/lib.pion" 'rename_all = "snake_case"' 'rename_all = "kebab-case"'
 "$PIONC" build -o "$W/xp_app4.exe" "$W/xp/app" || fail "rebuild after container #json change"
 expect "$(out_of "$W/xp_app4.exe")" '"kind":"got-value"' "dependents see the new rename_all"
 # A small library (no stub: dependents read its source).
 write_toml tiny
-cat > "$W/xp/tiny/tiny.pion" <<'EOF'
+put "$W/xp/tiny/tiny.pion" <<'EOF'
 import "json"
 
 #derive(Json)
@@ -264,8 +344,7 @@ pub enum Kind {
 }
 EOF
 write_toml tapp tiny
-mkdir -p "$W/xp/tapp/src"
-cat > "$W/xp/tapp/src/main.pion" <<'EOF'
+put "$W/xp/tapp/src/main.pion" <<'EOF'
 import "tiny"
 import "json"
 
@@ -284,7 +363,7 @@ EOF
 # the package from a `.pionstub` that type-checks (it used to fold `dflt` to
 # `-> Unit` and keep `x::show` unrenamed, so every build re-checked the source).
 write_toml dlib
-cat > "$W/xp/dlib/a.pion" <<'EOF'
+put "$W/xp/dlib/a.pion" <<'EOF'
 import "json"
 import "fmt" as x
 
@@ -325,7 +404,7 @@ pub struct P[T] {
   pub x : Option[T]
 }
 EOF
-cat > "$W/xp/dlib/z.pion" <<'EOF'
+put "$W/xp/dlib/z.pion" <<'EOF'
 import "json" as x
 
 let K : Int = 1
@@ -335,8 +414,7 @@ pub fn enc(n : Int) -> String {
 }
 EOF
 write_toml dapp dlib
-mkdir -p "$W/xp/dapp/src"
-cat > "$W/xp/dapp/src/main.pion" <<'EOF'
+put "$W/xp/dapp/src/main.pion" <<'EOF'
 import "dlib"
 import "json"
 
@@ -377,11 +455,11 @@ WRONGW992'
 [ "$(out_of "$W/dapp.exe")" = "$DA_WANT" ] || fail "generic #json(default) dependent output: $(out_of "$W/dapp.exe")"
 STUB=$(grep -l 'pub struct P\[T\]' "$PION_CACHE_DIR"/sig/*.pionstub 2>/dev/null | head -1 || true)
 [ -n "$STUB" ] || fail "dlib has no .pionstub"
-expect "$(cat "$STUB")" 'fn dflt() -> String {' "stub keeps the private function a default reaches"
-expect "$(cat "$STUB")" 'let DV : String = "c"' "stub keeps the private constant a default reaches"
-expect "$(cat "$STUB")" '__pion_al_0::show(5)' "stub renames the default's shadowed alias"
+STUB_TXT=$(cat "$STUB")
+expect "$STUB_TXT" 'fn dflt() -> String {' "stub keeps the private function a default reaches"
+expect "$STUB_TXT" 'let DV : String = "c"' "stub keeps the private constant a default reaches"
+expect "$STUB_TXT" '__pion_al_0::show(5)' "stub renames the default's shadowed alias"
 # The stub itself type-checks as a package (no silent fallback to the source).
-mkdir -p "$W/xp/dstub/src"
 printf '[package]\nname = "dlib"\n\n[dependencies]\njson = { std = true }\nfmt = { std = true }\n' > "$W/xp/dstub/pion.toml"
 grep -v '^// @pion' "$STUB" | sed 's#/\*@loc[^*]*\*/##' > "$W/xp/dstub/src/lib.pion"
 OUT=$("$PIONC" check --json "$W/xp/dstub" 2>&1) || fail "dlib .pionstub does not type-check: $OUT"
@@ -401,7 +479,7 @@ fi
 # the stub must type-check the way dependents load it (no silent source
 # fallback). Two providers in one file stay `E_DERIVE_AMBIGUOUS_PROVIDER`.
 write_toml alt
-cat > "$W/xp/alt/alt.pion" <<'EOF'
+put "$W/xp/alt/alt.pion" <<'EOF'
 pub trait Show {
   show(self : Self, sb : StringBuilder) -> Unit
 }
@@ -411,7 +489,7 @@ pub fn other() -> Int {
 }
 EOF
 write_toml plib alt
-cat > "$W/xp/plib/a.pion" <<'EOF'
+put "$W/xp/plib/a.pion" <<'EOF'
 import "fmt"
 
 #derive(Show)
@@ -419,7 +497,7 @@ pub struct Rec[T] {
   pub v : T
 }
 EOF
-cat > "$W/xp/plib/z.pion" <<'EOF'
+put "$W/xp/plib/z.pion" <<'EOF'
 import "alt"
 
 pub fn z() -> Int {
@@ -427,8 +505,7 @@ pub fn z() -> Int {
 }
 EOF
 write_toml papp plib
-mkdir -p "$W/xp/papp/src"
-cat > "$W/xp/papp/src/main.pion" <<'EOF'
+put "$W/xp/papp/src/main.pion" <<'EOF'
 import "plib"
 
 pub fn main(world : World) -> Int {
@@ -441,11 +518,12 @@ OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_prov" "$PIONC" build -o "$W/papp
 [ "$(out_of "$W/papp.exe")" = 'Rec { v: 7 }' ] || fail "per-file derive provider output: $(out_of "$W/papp.exe")"
 STUB=$(grep -l 'pub struct Rec\[T\]' "$W/cas_prov"/sig/*.pionstub 2>/dev/null | head -1 || true)
 [ -n "$STUB" ] || fail "plib has no .pionstub"
-expect "$(cat "$STUB")" '^// @pion-derive-imports Rec|fmt$' "stub records the derived type's own imports"
-printf 'import "alt"\n' > "$W/xp/plib/b.pion"
-cat "$W/xp/plib/a.pion" >> "$W/xp/plib/b.pion"
-sed 's/Rec/Rec2/' "$W/xp/plib/b.pion" > "$W/xp/plib/b.pion.new"
-mv "$W/xp/plib/b.pion.new" "$W/xp/plib/b.pion"
+STUB_TXT=$(cat "$STUB")
+expect "$STUB_TXT" '^// @pion-derive-imports Rec|fmt$' "stub records the derived type's own imports"
+{
+  printf 'import "alt"\n'
+  sed 's/Rec/Rec2/' "$W/xp/plib/a.pion"
+} > "$W/xp/plib/b.pion"
 OUT=$("$PIONC" check --json "$W/xp/plib" 2>&1 || true)
 expect "$OUT" 'E_DERIVE_AMBIGUOUS_PROVIDER' "two providers in one file"
 # Which package a pub derived type's `Show` comes from is part of its API:
@@ -456,7 +534,7 @@ expect "$OUT" 'E_DERIVE_AMBIGUOUS_PROVIDER' "two providers in one file"
 # generic derived types make a package export its internals, which already
 # changes its `.pionsig`) can hide a stale cache. Round 2: a generic one.
 write_toml alt2
-cat > "$W/xp/alt2/alt2.pion" <<'EOF'
+put "$W/xp/alt2/alt2.pion" <<'EOF'
 pub trait Show {
   show(self : Self, sb : StringBuilder) -> Unit
 }
@@ -480,7 +558,7 @@ n_sigs() {
 provider_swap() {
   lib="$1"
   write_toml "$lib" alt2
-  cat > "$W/xp/$lib/z.pion" <<'EOF'
+  put "$W/xp/$lib/z.pion" <<'EOF'
 import "alt2"
 
 pub fn z() -> Int {
@@ -488,14 +566,13 @@ pub fn z() -> Int {
 }
 EOF
   write_toml "${lib}app" "$lib"
-  mkdir -p "$W/xp/${lib}app/src"
   printf 'import "%s"\nimport "fmt"\n\npub fn main(world : World) -> Int {\n  io_println(world, %s)\n  0\n}\n' "$lib" "$3" > "$W/xp/${lib}app/src/main.pion"
   QW="$W/cas_$lib"
   OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: first check: $OUT"
-  sed 's/^import "fmt"$/import "fmt" as f2/' "$W/xp/$lib/a.pion" > "$W/xp/$lib/a.new" && mv "$W/xp/$lib/a.new" "$W/xp/$lib/a.pion"
+  swap_line "$W/xp/$lib/a.pion" 'import "fmt"' 'import "fmt" as f2'
   OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: check after an alias rename: $OUT"
   N_RENAMED=$(n_sigs "$QW" "$2")
-  sed 's/^import "fmt" as f2$/import "alt2"/' "$W/xp/$lib/a.pion" > "$W/xp/$lib/a.new" && mv "$W/xp/$lib/a.new" "$W/xp/$lib/a.pion"
+  swap_line "$W/xp/$lib/a.pion" 'import "fmt" as f2' 'import "alt2"'
   WARM=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) && fail "$lib: warm check passed after the provider swap (stale cache): $WARM"
   COLD=$(PION_CACHE_DIR="$W/cas_${lib}_cold" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) && fail "$lib: cold check passed after the provider swap: $COLD"
   [ "$WARM" = "$COLD" ] || fail "$lib: warm and cold check differ after the provider swap: $WARM vs $COLD"
@@ -503,8 +580,7 @@ EOF
   # the original and the renamed alias.
   [ "$N_RENAMED" = "1" ] || fail "$lib: .pionsig contents naming $2 after an alias rename: $N_RENAMED (want 1)"
 }
-mkdir -p "$W/xp/qlib"
-cat > "$W/xp/qlib/a.pion" <<'EOF'
+put "$W/xp/qlib/a.pion" <<'EOF'
 import "fmt"
 
 #derive(Show)
@@ -514,8 +590,7 @@ pub struct Rec {
 EOF
 provider_swap qlib Rec 'fmt::show(qlib::Rec::{ v: qlib::z() })'
 expect "$WARM" 'does not implement trait `fmt::Show`' "provider swap: non-generic impl"
-mkdir -p "$W/xp/glib"
-cat > "$W/xp/glib/a.pion" <<'EOF'
+put "$W/xp/glib/a.pion" <<'EOF'
 import "fmt"
 
 #derive(Show)
@@ -528,9 +603,8 @@ expect "$WARM" 'show_string' "provider swap: generic bounded method"
 
 # --- 3) entry points ---------------------------------------------------------
 P="$W/p"
-mkdir -p "$P/src"
 printf '[package]\nname = "p"\nversion = "0.1.0"\n\n[dependencies]\njson = { std = true }\nfmt = { std = true }\n' > "$P/pion.toml"
-cat > "$P/src/main.pion" <<'EOF'
+put "$P/src/main.pion" <<'EOF'
 import "json"
 import "fmt"
 
@@ -581,16 +655,16 @@ awk '{ print } /^import "fmt"$/ { print "import \"os\"" }' "$P/src/main.pion" > 
 mv "$P/src/main.pion.new" "$P/src/main.pion"
 expect "$(cat "$P/src/main.pion")" 'import "os"' "unused import inserted"
 "$PIONC" lint --fix --json "$P" > /dev/null || true
-expect_not "$(cat "$P/src/main.pion")" 'import "os"' "lint --fix removed the unused import"
-expect "$(cat "$P/src/main.pion")" 'import "json"' "lint --fix kept the provider import"
+MAIN_TXT=$(cat "$P/src/main.pion")
+expect_not "$MAIN_TXT" 'import "os"' "lint --fix removed the unused import"
+expect "$MAIN_TXT" 'import "json"' "lint --fix kept the provider import"
 OUT=$("$PIONC" check --json "$P")
 expect "$OUT" '"ok":true' "check after lint --fix"
 
 # Diagnostics land on the user's source.
 BAD="$W/bad"
-mkdir -p "$BAD/src"
 cp "$P/pion.toml" "$BAD/pion.toml"
-cat > "$BAD/src/main.pion" <<'EOF'
+put "$BAD/src/main.pion" <<'EOF'
 import "json"
 
 struct NoImpl {
@@ -624,9 +698,8 @@ expect_not "$OUT" 'd__' "no generated name reaches --json"
 
 # A derived method called from `#verify` code: the fix-it says it cannot be annotated.
 VER="$W/ver"
-mkdir -p "$VER/src"
 cp "$BAD/pion.toml" "$VER/pion.toml"
-cat > "$VER/src/main.pion" <<'EOF'
+put "$VER/src/main.pion" <<'EOF'
 import "json"
 
 #derive(Json)
@@ -718,25 +791,12 @@ else
   echo "NOTE: std/json e2e: python3 not found; skipping the type-shape / attribute matrix"
 fi
 
-# --- 4) code size budget (std/json/e2e/size/check_size.py) --------------------
-# budget.json has byte budgets for Mach-O and ELF only. On Windows only the
-# `enc` probe is built: its `absent` list (an encode-only program links no
-# decoder) is checked on PE too; `legacy` and `encdec` would only be built.
-case "$(uname -s)" in
-  MINGW* | MSYS* | CYGWIN*) SIZE_ONLY="--only enc" ;;
-  *) SIZE_ONLY="" ;;
-esac
-if command -v python3 >/dev/null 2>&1; then
-  [ -z "$SIZE_ONLY" ] || echo "NOTE: std/json size: Windows builds the enc probe only (legacy and encdec have no PE budget and no absent list)"
-  # A misspelled or missing --only name is a usage error (exit 2) instead of
-  # checking nothing.
-  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only no_such_probe > /dev/null 2>&1 || rc=$?
-  [ "$rc" -eq 2 ] || fail "check_size.py --only no_such_probe: exit $rc, want 2"
-  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only > /dev/null 2>&1 || rc=$?
-  [ "$rc" -eq 2 ] || fail "check_size.py --only without a name: exit $rc, want 2"
-  python3 "$E2E/size/check_size.py" "$PIONC" $SIZE_ONLY || fail "std/json code size budget"
-else
-  echo "NOTE: std/json e2e: python3 not found; skipping the code size budget"
+# --- 4) code size budget: started before section 1, joined here ---------------
+if [ -n "$SIZE_PID" ]; then
+  rc=0; wait "$SIZE_PID" || rc=$?
+  SIZE_PID=""
+  cat "$W/size.log"
+  [ "$rc" -eq 0 ] || fail "std/json code size budget (step 4, output above)"
 fi
 
 echo "std/json e2e: ok"
