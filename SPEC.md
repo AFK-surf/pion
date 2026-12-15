@@ -2368,6 +2368,15 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 - Multi-package frontend `check+emit`, C stub compilation (`c_sources`, keyed by package name + normalized source path so same-named stubs never collide and link order stays deterministic;
   both `pionc build` and `pionc test` compile workspace `c_sources` misses in parallel bounded by `--jobs <n>`), missing test binary compilation/linking, and isolated per-test child-process execution all run in parallel bounded by `--jobs <n>` OS threads (default `$PION_JOBS`, else capped at host CPU count (max 16));
   results are reported in deterministic package order, then test order, so `--json` output is byte-for-byte identical for any `--jobs`. `PION_CAS_TRACE=1` prints per-phase `[test]` timings on stderr.
+  With `--jobs` above 1 on a POSIX host, `pionc build` looks the workspace `c_sources` up in the CAS before the package DAG starts and compiles the misses in a `pionc --internal-cstub-runner` child process while the DAG builds, so the parent stays single-threaded and keeps its copy-on-write DAG workers.
+  The DAG and the runner each run at most `--jobs` jobs at a time (so at most twice `--jobs` while both run);
+  the runner schedules C++ and the largest files first and leads a process group of its own, which every compiler it starts joins.
+  The runner keeps each compiler's output;
+  after the DAG, `pionc` waits for the runner (the group leader), prints that output in topological order up to the first failure and publishes the objects in that order, so for the same inputs and toolchain the objects, link order and binary are byte-identical to `--jobs 1`, which compiles them after the DAG in-process.
+  A Pion error is still reported first and alone: the runner's process group is killed and the runner reaped, and its kept output dropped, before `pionc` returns.
+  When the runner exits without a complete, readable result, its process group is killed before it is reaped (unless it exited with 0), its output is dropped, and the misses are compiled in-process in a fresh staging directory;
+  when it cannot start, they are compiled in-process in the staging directory it never used.
+  The runner holds the read end of a pipe whose only write end is in `pionc`: when `pionc` is gone, however it ended, the runner reads end-of-file, kills its process group (itself and every compiler it started) and exits, so no compiler keeps running after the build is gone (the kill is asynchronous, not part of `pionc`'s exit).
 - Single-file JSON output: `{"ok":bool,"passed":N,"failed":M,"tests":[{"name":"...","ok":bool[,"output":"..."]}]}`
 - **Per-test failure output attribution**: native batches run under `pion_cli_exec_env` capture mode 3 (unbounded stdout capture with stderr redirected to the null device), preventing parallel batch workers from leaking interleaved raw panic lines or corrupting progress tokens while preserving arbitrarily large passing stdout.
   Native isolated child processes (`--isolate`, single-test units, and Phase 3 isolated reruns of failed batch tests) capture combined stdout and stderr via capture mode 2 (up to 8192 bytes).

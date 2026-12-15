@@ -355,6 +355,10 @@ char*    pion_cli_self_image_id(void);
 int64_t  pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
                                   const char *res_path, const char *expected_fp,
                                   const char *parent_pid_str);
+int64_t  pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
+                                     const char *res_path, const char *parent_pid_str);
+int32_t  pion_cli_wait_cstub_runner(int64_t pid, int32_t terminate);
+int32_t  pion_cli_watch_parent_pgroup(int64_t parent_fd);
 int64_t  pion_cli_wait_any_ws_worker(void);
 int32_t  pion_cli_last_ws_worker_rc(void);
 int32_t  pion_cli_can_reap_children(void);

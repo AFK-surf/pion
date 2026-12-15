@@ -2138,15 +2138,107 @@ struct DrvWsCstubMiss {
   pre_hash_ms : Int64
   pre_snap : Map[String, String]
   search_dirs : Array[String]
+  /// The compile command without its output arguments (`argv` is `argv_head`
+  /// plus `drv_cstub_append_dep_args` for `obj_tmp` / `dep_tmp`).
+  argv_head : Array[String]
   argv : Array[String]
 }
 
 ///|
-/// Compiles all workspace packages' `c_sources` with shared CAS lookup and
-/// dynamic work-stealing parallelism across up to `jobs` OS threads (C++ and
-/// largest files scheduled first), publishing outputs in deterministic
-/// topological order.
-fn drv_compile_ws_c_sources(
+/// A workspace build's `c_sources` after the CAS lookup: one slot per source in
+/// deterministic topological order (hits filled in, misses left empty) and the
+/// misses still to compile into `stage_dir`.
+struct DrvWsCstubPlan {
+  slot_objs : Array[String]
+  slot_keys : Array[String]
+  misses : Array[DrvWsCstubMiss]
+  stage_dir : String
+  any_cxx : Bool
+  hash_sys_hdrs : Bool
+  sys_drive : String
+}
+
+///|
+/// The `c_sources` of `node` for `qbe_target` (`[link]`, `[link.<os>]`, then
+/// `[link.<target>]`), resolved against the package directory, in order.
+fn drv_ws_node_c_sources(
+  node : PkgNodeInput,
+  os : String,
+  qbe_target : String,
+) -> Array[String] {
+  let plat = drv_ws_node_plat_link(node, os)
+  let c_sources : Array[String] = []
+  let mut i = 0
+  while i < node.link_common.c_sources.length() {
+    push_unique_lib(
+      c_sources,
+      drv_resolve_pkg_path(node.dir, node.link_common.c_sources[i]),
+    )
+    i = i + 1
+  }
+  i = 0
+  while i < plat.c_sources.length() {
+    push_unique_lib(c_sources, drv_resolve_pkg_path(node.dir, plat.c_sources[i]))
+    i = i + 1
+  }
+  match node.link_targets.get(qbe_target) {
+    Some(tspec) => {
+      i = 0
+      while i < tspec.c_sources.length() {
+        push_unique_lib(
+          c_sources,
+          drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
+        )
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+  c_sources
+}
+
+///|
+fn drv_ws_node_plat_link(node : PkgNodeInput, os : String) -> LinkSpec {
+  if os == "macos" {
+    node.link_macos
+  } else if os == "ios" {
+    node.link_ios
+  } else if os == "android" {
+    node.link_android
+  } else if os == "windows" {
+    node.link_windows
+  } else if os == "wasm" {
+    node.link_wasm
+  } else {
+    node.link_linux
+  }
+}
+
+///|
+/// Whether any workspace package declares `c_sources` for `qbe_target`.
+fn drv_ws_has_c_sources(
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  qbe_target : String,
+) -> Bool {
+  let os = drv_target_os(qbe_target)
+  let mut k = 0
+  while k < topo_order.length() {
+    if drv_ws_node_c_sources(nodes[topo_order[k]], os, qbe_target).length() > 0 {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+///|
+/// Looks up every workspace package's `c_sources` in the shared CAS (in
+/// topological order, pinning hits) and prepares the compile command of each
+/// miss. Compiles nothing: `drv_exec_ws_c_sources` (or the overlapped runner,
+/// `drv_ws_cstub_overlap_start`) compiles the misses and
+/// `drv_finish_ws_c_sources` publishes them.
+fn drv_plan_ws_c_sources(
   world : World,
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
@@ -2156,17 +2248,12 @@ fn drv_compile_ws_c_sources(
   release : Bool,
   rt_lib : String,
   cache_dir : String,
-  jobs : Int,
   trace_cas : Bool,
   ver_cache : Map[String, String],
   file_hash_memo : Map[String, String],
   absent_memo : Map[String, Bool],
-  out_objs : Array[String],
-  out_keys : Array[String],
-  out_new_keys : Array[String],
-  out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
-) -> Result[(Bool, Bool), String] {
+) -> Result[DrvWsCstubPlan, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
   let rt_inc_dirs_joined = drv_join_char(rt_inc_dirs, "\n")
@@ -2182,53 +2269,14 @@ fn drv_compile_ws_c_sources(
   let slot_keys : Array[String] = []
   let misses : Array[DrvWsCstubMiss] = []
   let mut stage_dir = ""
-  let mut keep_stage = false
   let mut any_cxx = false
 
   let n = topo_order.length()
   let mut k = 0
   while k < n {
     let node = nodes[topo_order[k]]
-    let plat = if os == "macos" {
-      node.link_macos
-    } else if os == "ios" {
-      node.link_ios
-    } else if os == "android" {
-      node.link_android
-    } else if os == "windows" {
-      node.link_windows
-    } else if os == "wasm" {
-      node.link_wasm
-    } else {
-      node.link_linux
-    }
-    let c_sources : Array[String] = []
-    let mut i = 0
-    while i < node.link_common.c_sources.length() {
-      push_unique_lib(
-        c_sources,
-        drv_resolve_pkg_path(node.dir, node.link_common.c_sources[i]),
-      )
-      i = i + 1
-    }
-    i = 0
-    while i < plat.c_sources.length() {
-      push_unique_lib(c_sources, drv_resolve_pkg_path(node.dir, plat.c_sources[i]))
-      i = i + 1
-    }
-    match node.link_targets.get(qbe_target) {
-      Some(tspec) => {
-        i = 0
-        while i < tspec.c_sources.length() {
-          push_unique_lib(
-            c_sources,
-            drv_resolve_pkg_path(node.dir, tspec.c_sources[i]),
-          )
-          i = i + 1
-        }
-      }
-      None => ()
-    }
+    let plat = drv_ws_node_plat_link(node, os)
+    let c_sources = drv_ws_node_c_sources(node, os, qbe_target)
     if c_sources.length() == 0 {
       k = k + 1
       continue
@@ -2257,7 +2305,7 @@ fn drv_compile_ws_c_sources(
       None => ()
     }
     let cc_flags : Array[String] = []
-    i = 0
+    let mut i = 0
     while i < base_target_flags.length() {
       cc_flags.push(base_target_flags[i])
       i = i + 1
@@ -2275,7 +2323,7 @@ fn drv_compile_ws_c_sources(
     while si < c_sources.length() {
       let src_path = c_sources[si]
       if !fs_exists(world, src_path) {
-        if stage_dir.length() > 0 && !keep_stage {
+        if stage_dir.length() > 0 {
           let _ = drv_clean_cstub_stage_dir(world, stage_dir)
         }
         return Err("c_source does not exist: " + src_path)
@@ -2303,7 +2351,7 @@ fn drv_compile_ws_c_sources(
       let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
         Some(h) => h
         None => {
-          if stage_dir.length() > 0 && !keep_stage {
+          if stage_dir.length() > 0 {
             let _ = drv_clean_cstub_stage_dir(world, stage_dir)
           }
           return Err("failed to read c_source " + src_path)
@@ -2379,6 +2427,7 @@ fn drv_compile_ws_c_sources(
         }
         argv.push("-c")
         argv.push(src_path)
+        let argv_head = argv.copy()
         drv_cstub_append_dep_args(argv, compiler, dep_tmp, obj_tmp)
         let is_cl_exe = drv_is_cl_exe_driver(compiler)
         let pre_snap = drv_cstub_snapshot_pre(world, src_path, search_dirs)
@@ -2386,9 +2435,7 @@ fn drv_compile_ws_c_sources(
         let compile_src_hash = match drv_cas_sha256_file_uncached(src_path) {
           Some(h) => h
           None => {
-            if !keep_stage {
-              let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-            }
+            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
             return Err("failed to read c_source " + src_path)
           }
         }
@@ -2423,6 +2470,7 @@ fn drv_compile_ws_c_sources(
           pre_hash_ms: pre_hash_ms,
           pre_snap: pre_snap,
           search_dirs: search_dirs,
+          argv_head: argv_head,
           argv: argv,
         })
       }
@@ -2430,198 +2478,282 @@ fn drv_compile_ws_c_sources(
     }
     k = k + 1
   }
+  Ok(DrvWsCstubPlan::{
+    slot_objs: slot_objs,
+    slot_keys: slot_keys,
+    misses: misses,
+    stage_dir: stage_dir,
+    any_cxx: any_cxx,
+    hash_sys_hdrs: hash_sys_hdrs,
+    sys_drive: sys_drive,
+  })
+}
 
+///|
+/// Miss indices in schedule order: C++ files first (heaviest), then the largest
+/// source files first (LPT), ties by index.
+fn drv_ws_cstub_lpt_order(misses : Array[DrvWsCstubMiss]) -> Array[Int] {
   let n_miss = misses.length()
-  if n_miss > 0 {
-    let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
-    if eff_jobs <= 1 || n_miss == 1 {
-      let mut mi = 0
-      while mi < n_miss {
-        let m = misses[mi]
-        let rc = proc_exec(world, m.argv)
-        if rc != 0 {
-          if !keep_stage {
-            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-          }
-          return Err(
-            "failed to compile c_source " +
-            m.src_path +
-            " with " +
-            m.compiler +
-            " (exit code " +
-            rc.to_string() +
-            ")",
-          )
-        }
-        mi = mi + 1
+  let order : Array[Int] = []
+  let mut mi = 0
+  while mi < n_miss {
+    order.push(mi)
+    mi = mi + 1
+  }
+  let mut oi = 1
+  while oi < n_miss {
+    let key_i = order[oi]
+    let key_cxx = misses[key_i].is_cxx
+    let key_sz = misses[key_i].src_size
+    let mut oj = oi - 1
+    while oj >= 0 {
+      let prev_i = order[oj]
+      let prev_cxx = misses[prev_i].is_cxx
+      let prev_sz = misses[prev_i].src_size
+      let prev_smaller = (!prev_cxx && key_cxx) ||
+      (prev_cxx == key_cxx &&
+        (prev_sz < key_sz || (prev_sz == key_sz && prev_i > key_i)))
+      if !prev_smaller {
+        break
       }
-    } else {
-      let order : Array[Int] = []
-      let mut mi = 0
-      while mi < n_miss {
-        order.push(mi)
-        mi = mi + 1
-      }
-      // Schedule C++ files first (heaviest), then largest source files first (LPT).
-      let mut oi = 1
-      while oi < n_miss {
-        let key_i = order[oi]
-        let key_cxx = misses[key_i].is_cxx
-        let key_sz = misses[key_i].src_size
-        let mut oj = oi - 1
-        while oj >= 0 {
-          let prev_i = order[oj]
-          let prev_cxx = misses[prev_i].is_cxx
-          let prev_sz = misses[prev_i].src_size
-          let prev_smaller = (!prev_cxx && key_cxx) ||
-          (prev_cxx == key_cxx &&
-            (prev_sz < key_sz || (prev_sz == key_sz && prev_i > key_i)))
-          if !prev_smaller {
-            break
-          }
-          order[oj + 1] = prev_i
-          oj = oj - 1
-        }
-        order[oj + 1] = key_i
-        oi = oi + 1
-      }
-      let nw = if n_miss < eff_jobs { n_miss } else { eff_jobs }
-      let work_ch : Channel[String] = Channel::new(n_miss)
-      let res_ch : Channel[String] = Channel::new(n_miss + 1)
-      oi = 0
-      while oi < n_miss {
-        let idx = order[oi]
-        let m = misses[idx]
-        let sb = StringBuilder()
-        sb.write_string(idx.to_string())
-        let mut ai = 0
-        while ai < m.argv.length() {
-          sb.write_char('\n')
-          sb.write_string(drv_ws_spec_escape(m.argv[ai]))
-          ai = ai + 1
-        }
-        let _ = work_ch.send(sb.to_string())
-        oi = oi + 1
-      }
-      work_ch.close()
-      scope(world, fn(s : Scope) -> Unit {
-        let mut wi = 0
-        while wi < nw {
-          spawn(s, fn() -> Unit {
-            while true {
-              match work_ch.recv() {
-                Some(payload) => {
-                  let lines = drv_split_lines(payload)
-                  if lines.length() >= 2 {
-                    let argv : Array[String] = []
-                    let mut li = 1
-                    while li < lines.length() {
-                      argv.push(drv_ws_spec_unescape(lines[li]))
-                      li = li + 1
-                    }
-                    let rc = proc_exec(world, argv)
-                    let _ = res_ch.send(lines[0] + ":" + rc.to_string())
-                  }
+      order[oj + 1] = prev_i
+      oj = oj - 1
+    }
+    order[oj + 1] = key_i
+    oi = oi + 1
+  }
+  order
+}
+
+///|
+/// One compile job of the `c_sources` work queue: `<idx>` then each argument,
+/// one per line (escaped).
+fn drv_ws_cstub_job_payload(idx : Int, argv : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(idx.to_string())
+  let mut ai = 0
+  while ai < argv.length() {
+    sb.write_char('\n')
+    sb.write_string(drv_ws_spec_escape(argv[ai]))
+    ai = ai + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Runs the compile jobs (`drv_ws_cstub_job_payload`, already in schedule
+/// order) on `nw` OS threads pulling from one queue, and returns each job's
+/// exit code by index (`-1` for a job that reported nothing). With an
+/// `out_dir`, each compiler's stdout and stderr go to `out_<idx>.log` there
+/// (`drv_ws_cstub_out_path`) instead of this process's.
+fn drv_ws_cstub_run_pool(
+  world : World,
+  payloads : Array[String],
+  n_jobs : Int,
+  nw : Int,
+  out_dir : String,
+) -> Array[Int] {
+  let n_items = payloads.length()
+  let work_ch : Channel[String] = Channel::new(if n_items > 0 { n_items } else { 1 })
+  let res_ch : Channel[String] = Channel::new(n_items + 1)
+  let mut oi = 0
+  while oi < n_items {
+    let _ = work_ch.send(payloads[oi])
+    oi = oi + 1
+  }
+  work_ch.close()
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < nw {
+      spawn(s, fn() -> Unit {
+        while true {
+          match work_ch.recv() {
+            Some(payload) => {
+              let lines = drv_split_lines(payload)
+              if lines.length() >= 2 {
+                let argv : Array[String] = []
+                if out_dir.length() > 0 {
+                  argv.push("/bin/sh")
+                  argv.push("-c")
+                  argv.push("o=$1; shift; exec \"$@\" > \"$o\" 2>&1")
+                  argv.push("sh")
+                  argv.push(out_dir + "/out_" + lines[0] + ".log")
                 }
-                None => break
+                let mut li = 1
+                while li < lines.length() {
+                  argv.push(drv_ws_spec_unescape(lines[li]))
+                  li = li + 1
+                }
+                let rc = proc_exec(world, argv)
+                let _ = res_ch.send(lines[0] + ":" + rc.to_string())
               }
             }
-          })
-          wi = wi + 1
+            None => break
+          }
         }
       })
-      res_ch.close()
-      let rcs : Array[Int] = []
-      mi = 0
-      while mi < n_miss {
-        rcs.push(-1)
-        mi = mi + 1
-      }
-      while true {
-        match res_ch.recv() {
-          Some(entry) => {
-            let colon = drv_find_substr(entry, ":", 0)
-            if colon > 0 {
-              let idx = drv_parse_nonneg_int64(slice_str(entry, 0, colon), -1L).to_int()
-              let rc_s = slice_str(entry, colon + 1, entry.length())
-              let rc_v = if drv_starts_with(rc_s, "-") {
-                0 - drv_parse_nonneg_int64(slice_str(rc_s, 1, rc_s.length()), 1L).to_int()
-              } else {
-                drv_parse_nonneg_int64(rc_s, 1L).to_int()
-              }
-              if idx >= 0 && idx < n_miss {
-                rcs[idx] = rc_v
-              }
-            }
-          }
-          None => break
-        }
-      }
-      mi = 0
-      while mi < n_miss {
-        if rcs[mi] != 0 {
-          if !keep_stage {
-            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-          }
-          let m = misses[mi]
-          return Err(
-            "failed to compile c_source " +
-            m.src_path +
-            " with " +
-            m.compiler +
-            " (exit code " +
-            rcs[mi].to_string() +
-            ")",
-          )
-        }
-        mi = mi + 1
-      }
+      wi = wi + 1
     }
+  })
+  res_ch.close()
+  let rcs : Array[Int] = []
+  let mut mi = 0
+  while mi < n_jobs {
+    rcs.push(-1)
+    mi = mi + 1
+  }
+  while true {
+    match res_ch.recv() {
+      Some(entry) => {
+        let colon = drv_find_substr(entry, ":", 0)
+        if colon > 0 {
+          let idx = drv_parse_nonneg_int64(slice_str(entry, 0, colon), -1L).to_int()
+          let rc_s = slice_str(entry, colon + 1, entry.length())
+          let rc_v = if drv_starts_with(rc_s, "-") {
+            0 - drv_parse_nonneg_int64(slice_str(rc_s, 1, rc_s.length()), 1L).to_int()
+          } else {
+            drv_parse_nonneg_int64(rc_s, 1L).to_int()
+          }
+          if idx >= 0 && idx < n_jobs {
+            rcs[idx] = rc_v
+          }
+        }
+      }
+      None => break
+    }
+  }
+  rcs
+}
+
+///|
+/// The first failed compile (in miss index order) as the build error, after
+/// removing the staging directory; `Ok` when every exit code is 0.
+fn drv_ws_cstub_check_rcs(world : World, plan : DrvWsCstubPlan, rcs : Array[Int]) -> Result[Unit, String] {
+  let mut mi = 0
+  while mi < plan.misses.length() {
+    if rcs[mi] != 0 {
+      let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+      let m = plan.misses[mi]
+      return Err(
+        "failed to compile c_source " +
+        m.src_path +
+        " with " +
+        m.compiler +
+        " (exit code " +
+        rcs[mi].to_string() +
+        ")",
+      )
+    }
+    mi = mi + 1
+  }
+  Ok(())
+}
+
+///|
+/// Compiles the planned misses in this process: one after another for
+/// `jobs <= 1` (stopping at the first failure) or a single miss, otherwise on
+/// up to `jobs` OS threads in `drv_ws_cstub_lpt_order`.
+fn drv_exec_ws_c_sources(world : World, plan : DrvWsCstubPlan, jobs : Int) -> Result[Unit, String] {
+  let n_miss = plan.misses.length()
+  if n_miss == 0 {
+    return Ok(())
+  }
+  let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  if eff_jobs <= 1 || n_miss == 1 {
     let mut mi = 0
     while mi < n_miss {
-      let m = misses[mi]
-      match
-      drv_cstub_publish_one(
-        world,
-        cache_dir,
-        stage_dir,
-        m.src_path,
-        m.compile_norm_src,
-        m.compile_src_hash,
-        m.compile_base_key,
-        m.is_cl_exe,
-        m.obj_tmp,
-        m.dep_tmp,
-        m.pre_hash_ms,
-        m.pre_snap,
-        m.search_dirs,
-        hash_sys_hdrs,
-        sys_drive,
-        trace_cas,
-        out_new_keys,
-        out_new_sizes,
-        pin,
-        [],
-        [],
-      )
-      {
-        Err(e) => {
-          if !keep_stage {
-            let _ = drv_clean_cstub_stage_dir(world, stage_dir)
-          }
-          return Err(e)
-        }
-        Ok((final_key, obj_path, kept_local)) => {
-          if kept_local && !keep_stage {
-            keep_stage = true
-            pin.temp_dirs.push(stage_dir)
-          }
-          slot_objs[m.slot_idx] = obj_path
-          slot_keys[m.slot_idx] = final_key
-        }
+      let m = plan.misses[mi]
+      let rc = proc_exec(world, m.argv)
+      if rc != 0 {
+        let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+        return Err(
+          "failed to compile c_source " +
+          m.src_path +
+          " with " +
+          m.compiler +
+          " (exit code " +
+          rc.to_string() +
+          ")",
+        )
       }
       mi = mi + 1
     }
+    return Ok(())
+  }
+  let order = drv_ws_cstub_lpt_order(plan.misses)
+  let payloads : Array[String] = []
+  let mut oi = 0
+  while oi < n_miss {
+    payloads.push(drv_ws_cstub_job_payload(order[oi], plan.misses[order[oi]].argv))
+    oi = oi + 1
+  }
+  let nw = if n_miss < eff_jobs { n_miss } else { eff_jobs }
+  drv_ws_cstub_check_rcs(world, plan, drv_ws_cstub_run_pool(world, payloads, n_miss, nw, ""))
+}
+
+///|
+/// Publishes the compiled misses of `plan` to the CAS and appends every slot's
+/// object and key (hits and misses) to `out_objs` / `out_keys` in topological
+/// order. Returns `(any C++ source, some object kept outside the shared CAS)`.
+fn drv_finish_ws_c_sources(
+  world : World,
+  plan : DrvWsCstubPlan,
+  cache_dir : String,
+  trace_cas : Bool,
+  out_objs : Array[String],
+  out_keys : Array[String],
+  out_new_keys : Array[String],
+  out_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+) -> Result[(Bool, Bool), String] {
+  let stage_dir = plan.stage_dir
+  let slot_objs = plan.slot_objs
+  let slot_keys = plan.slot_keys
+  let mut keep_stage = false
+  let mut mi = 0
+  while mi < plan.misses.length() {
+    let m = plan.misses[mi]
+    match
+    drv_cstub_publish_one(
+      world,
+      cache_dir,
+      stage_dir,
+      m.src_path,
+      m.compile_norm_src,
+      m.compile_src_hash,
+      m.compile_base_key,
+      m.is_cl_exe,
+      m.obj_tmp,
+      m.dep_tmp,
+      m.pre_hash_ms,
+      m.pre_snap,
+      m.search_dirs,
+      plan.hash_sys_hdrs,
+      plan.sys_drive,
+      trace_cas,
+      out_new_keys,
+      out_new_sizes,
+      pin,
+      [],
+      [],
+    )
+    {
+      Err(e) => {
+        if !keep_stage {
+          let _ = drv_clean_cstub_stage_dir(world, stage_dir)
+        }
+        return Err(e)
+      }
+      Ok((final_key, obj_path, kept_local)) => {
+        if kept_local && !keep_stage {
+          keep_stage = true
+          pin.temp_dirs.push(stage_dir)
+        }
+        slot_objs[m.slot_idx] = obj_path
+        slot_keys[m.slot_idx] = final_key
+      }
+    }
+    mi = mi + 1
   }
 
   let mut si = 0
@@ -2636,7 +2768,506 @@ fn drv_compile_ws_c_sources(
       Ok(_) => ()
     }
   }
-  Ok((any_cxx, keep_stage))
+  Ok((plan.any_cxx, keep_stage))
+}
+
+///|
+/// Compiles all workspace packages' `c_sources` with shared CAS lookup and
+/// dynamic work-stealing parallelism across up to `jobs` OS threads (C++ and
+/// largest files scheduled first), publishing outputs in deterministic
+/// topological order.
+fn drv_compile_ws_c_sources(
+  world : World,
+  nodes : Array[PkgNodeInput],
+  topo_order : Array[Int],
+  qbe_target : String,
+  sysroot : String,
+  need_pic : Bool,
+  release : Bool,
+  rt_lib : String,
+  cache_dir : String,
+  jobs : Int,
+  trace_cas : Bool,
+  ver_cache : Map[String, String],
+  file_hash_memo : Map[String, String],
+  absent_memo : Map[String, Bool],
+  out_objs : Array[String],
+  out_keys : Array[String],
+  out_new_keys : Array[String],
+  out_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+) -> Result[(Bool, Bool), String] {
+  let plan = match
+  drv_plan_ws_c_sources(
+    world,
+    nodes,
+    topo_order,
+    qbe_target,
+    sysroot,
+    need_pic,
+    release,
+    rt_lib,
+    cache_dir,
+    trace_cas,
+    ver_cache,
+    file_hash_memo,
+    absent_memo,
+    pin,
+  )
+  {
+    Err(e) => return Err(e)
+    Ok(p) => p
+  }
+  match drv_exec_ws_c_sources(world, plan, jobs) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  drv_finish_ws_c_sources(
+    world,
+    plan,
+    cache_dir,
+    trace_cas,
+    out_objs,
+    out_keys,
+    out_new_keys,
+    out_new_sizes,
+    pin,
+  )
+}
+
+///|
+/// A `c_sources` compile running in a `pionc --internal-cstub-runner` child
+/// while the package DAG builds (`drv_ws_cstub_overlap_start`).
+struct DrvWsCstubOverlap {
+  pid : Int64
+  res_path : String
+  spec_path : String
+}
+
+///|
+/// Threads the overlapped `c_sources` runner uses for `n_miss` compiles: the
+/// build's jobs, as the in-process pool after the DAG used. Half of them left
+/// the C tail longer than the whole package DAG on a 4-core host (`quic`
+/// bench, `--jobs 4`: 7 `-O3` files, 2 threads, 2.8-3.4 s became 4.1-4.4 s),
+/// since the C compiles there outweigh the DAG; the operating system shares
+/// the cores while both run, and the total stays within twice `--jobs`.
+fn drv_ws_cstub_overlap_jobs(eff_jobs : Int, n_miss : Int) -> Int {
+  let nw = if eff_jobs < 1 { 1 } else { eff_jobs }
+  if n_miss < nw {
+    n_miss
+  } else {
+    nw
+  }
+}
+
+///|
+/// Starts compiling the planned misses in a child `pionc` (the parent keeps
+/// running single-threaded, so the package DAG's copy-on-write workers stay
+/// available) and returns it, or `None` when it cannot start: then the misses
+/// are compiled in this process after the DAG, as without overlap.
+fn drv_ws_cstub_overlap_start(
+  world : World,
+  plan : DrvWsCstubPlan,
+  eff_jobs : Int,
+  trace_cas : Bool,
+) -> Option[DrvWsCstubOverlap] {
+  let n_miss = plan.misses.length()
+  if n_miss == 0 || plan.stage_dir.length() == 0 {
+    return None
+  }
+  let self_exe = drv_os_self_exe_path()
+  if self_exe.length() == 0 || !drv_is_regular_file(self_exe) {
+    return None
+  }
+  let order = drv_ws_cstub_lpt_order(plan.misses)
+  let nw = drv_ws_cstub_overlap_jobs(eff_jobs, n_miss)
+  let sb = StringBuilder()
+  sb.write_string("JOBS\t")
+  sb.write_string(nw.to_string())
+  sb.write_string("\nCOUNT\t")
+  sb.write_string(n_miss.to_string())
+  sb.write_string("\nOUT\t")
+  sb.write_string(drv_ws_spec_escape(plan.stage_dir))
+  sb.write_char('\n')
+  let mut oi = 0
+  while oi < n_miss {
+    let idx = order[oi]
+    let argv = plan.misses[idx].argv
+    sb.write_string(idx.to_string())
+    let mut ai = 0
+    while ai < argv.length() {
+      sb.write_char('\t')
+      sb.write_string(drv_ws_spec_escape(argv[ai]))
+      ai = ai + 1
+    }
+    sb.write_char('\n')
+    oi = oi + 1
+  }
+  let spec_path = plan.stage_dir + "/runner.spec"
+  let res_path = plan.stage_dir + "/runner.res"
+  match fs_write(world, spec_path, sb.to_string()) {
+    Err(_) => {
+      let _ = fs_remove(world, spec_path)
+      return None
+    }
+    Ok(_) => ()
+  }
+  let e = self_exe
+  let s = spec_path
+  let r = res_path
+  let p = c_cli_getpid().to_string()
+  let pid = c_cli_spawn_cstub_runner(drv_cpath(e), drv_cpath(s), drv_cpath(r), drv_cpath(p))
+  if pid <= 0L {
+    let _ = fs_remove(world, spec_path)
+    return None
+  }
+  if trace_cas {
+    io_eprintln(
+      world,
+      "[cas] cstub overlap: " +
+      n_miss.to_string() +
+      " compiles on " +
+      nw.to_string() +
+      " threads beside the package DAG",
+    )
+  }
+  Some(DrvWsCstubOverlap::{ pid: pid, res_path: res_path, spec_path: spec_path })
+}
+
+///|
+/// Waits for the overlapped runner to exit and returns each miss's exit code
+/// by index, or `None` when the runner left no complete result. `terminate`
+/// kills its process group first. A runner that died other than by exit 0 has
+/// its group killed before it is reaped, so no compiler it started outlives
+/// this call. The result file, written last, decides.
+fn drv_ws_cstub_overlap_wait(
+  world : World,
+  ov : DrvWsCstubOverlap,
+  n_miss : Int,
+  terminate : Bool,
+) -> Option[Array[Int]] {
+  let _ = c_cli_wait_cstub_runner(ov.pid, if terminate { 1 } else { 0 })
+  let txt = match fs_read(world, ov.res_path) {
+    Ok(t) => t
+    Err(_) => ""
+  }
+  let _ = fs_remove(world, ov.res_path)
+  let _ = fs_remove(world, ov.spec_path)
+  let lines = drv_split_lines(txt)
+  if lines.length() < 1 || lines[0] != "OK" {
+    return None
+  }
+  let rcs : Array[Int] = []
+  let seen : Array[Bool] = []
+  let mut mi = 0
+  while mi < n_miss {
+    rcs.push(-1)
+    seen.push(false)
+    mi = mi + 1
+  }
+  let mut li = 1
+  while li < lines.length() {
+    let parts = drv_ws_split_tab(lines[li])
+    if parts.length() == 2 {
+      let idx = drv_parse_nonneg_int64(parts[0], -1L).to_int()
+      let rc_s = parts[1]
+      let rc_v = if drv_starts_with(rc_s, "-") {
+        0 - drv_parse_nonneg_int64(slice_str(rc_s, 1, rc_s.length()), 1L).to_int()
+      } else {
+        drv_parse_nonneg_int64(rc_s, 1L).to_int()
+      }
+      if idx >= 0 && idx < n_miss {
+        rcs[idx] = rc_v
+        seen[idx] = true
+      }
+    }
+    li = li + 1
+  }
+  mi = 0
+  while mi < n_miss {
+    if !seen[mi] {
+      return None
+    }
+    mi = mi + 1
+  }
+  Some(rcs)
+}
+
+///|
+/// Where the overlapped runner keeps the output of miss `idx`.
+fn drv_ws_cstub_out_path(stage_dir : String, idx : Int) -> String {
+  stage_dir + "/out_" + idx.to_string() + ".log"
+}
+
+///|
+/// Prints the kept compiler output of misses `0..=last` to stderr in index
+/// order, as compiling them one after another would have.
+fn drv_ws_cstub_replay(world : World, plan : DrvWsCstubPlan, last : Int) -> Unit {
+  let mut mi = 0
+  while mi <= last && mi < plan.misses.length() {
+    match fs_read(world, drv_ws_cstub_out_path(plan.stage_dir, mi)) {
+      Ok(t) =>
+        if t.length() > 0 {
+          let body = if drv_ends_with(t, "\n") { slice_str(t, 0, t.length() - 1) } else { t }
+          io_eprintln(world, body)
+        }
+      Err(_) => ()
+    }
+    let _ = fs_remove(world, drv_ws_cstub_out_path(plan.stage_dir, mi))
+    mi = mi + 1
+  }
+}
+
+///|
+/// `plan` with its misses moved to a fresh staging directory (new object,
+/// dependency and output paths), so nothing a lost runner left behind can
+/// touch the compile that replaces it. Removes the old staging directory.
+fn drv_ws_cstub_restage(world : World, plan : DrvWsCstubPlan, cache_dir : String) -> Result[DrvWsCstubPlan, String] {
+  let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+  let stage_dir = match drv_mktemp_dir_near(world, cache_dir + "/obj/cstub_stage") {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let misses : Array[DrvWsCstubMiss] = []
+  let mut mi = 0
+  while mi < plan.misses.length() {
+    let m = plan.misses[mi]
+    let obj_tmp = stage_dir + "/obj_" + mi.to_string() + ".o"
+    let dep_tmp = stage_dir + "/dep_" + mi.to_string() + ".d"
+    let argv = m.argv_head.copy()
+    drv_cstub_append_dep_args(argv, m.compiler, dep_tmp, obj_tmp)
+    misses.push(DrvWsCstubMiss::{
+      slot_idx: m.slot_idx,
+      is_cxx: m.is_cxx,
+      src_size: m.src_size,
+      compiler: m.compiler,
+      src_path: m.src_path,
+      compile_norm_src: m.compile_norm_src,
+      compile_src_hash: m.compile_src_hash,
+      compile_base_key: m.compile_base_key,
+      is_cl_exe: m.is_cl_exe,
+      obj_tmp: obj_tmp,
+      dep_tmp: dep_tmp,
+      pre_hash_ms: m.pre_hash_ms,
+      pre_snap: m.pre_snap,
+      search_dirs: m.search_dirs,
+      argv_head: m.argv_head,
+      argv: argv,
+    })
+    mi = mi + 1
+  }
+  Ok(DrvWsCstubPlan::{
+    slot_objs: plan.slot_objs,
+    slot_keys: plan.slot_keys,
+    misses: misses,
+    stage_dir: stage_dir,
+    any_cxx: plan.any_cxx,
+    hash_sys_hdrs: plan.hash_sys_hdrs,
+    sys_drive: plan.sys_drive,
+  })
+}
+
+///|
+/// Collects the overlapped compile of `plan` (`drv_ws_cstub_overlap_start`)
+/// and publishes it like `drv_compile_ws_c_sources`: the kept compiler output
+/// is printed in miss order, up to the first failure. A runner that left no
+/// complete result has its output dropped and its misses compiled again in
+/// this process, in a fresh staging directory; so are misses whose runner
+/// never started.
+fn drv_ws_cstub_overlap_finish(
+  world : World,
+  plan : DrvWsCstubPlan,
+  ov_opt : Option[DrvWsCstubOverlap],
+  jobs : Int,
+  cache_dir : String,
+  trace_cas : Bool,
+  out_objs : Array[String],
+  out_keys : Array[String],
+  out_new_keys : Array[String],
+  out_new_sizes : Array[Int64],
+  pin : DrvCasPinSession,
+) -> Result[(Bool, Bool), String] {
+  let mut cur = plan
+  let mut compiled = false
+  match ov_opt {
+    Some(ov) =>
+      match drv_ws_cstub_overlap_wait(world, ov, plan.misses.length(), false) {
+        Some(rcs) => {
+          let mut first_fail = -1
+          let mut mi = 0
+          while mi < rcs.length() && first_fail < 0 {
+            if rcs[mi] != 0 {
+              first_fail = mi
+            }
+            mi = mi + 1
+          }
+          drv_ws_cstub_replay(world, plan, if first_fail >= 0 { first_fail } else { rcs.length() - 1 })
+          match drv_ws_cstub_check_rcs(world, plan, rcs) {
+            Err(e) => return Err(e)
+            Ok(_) => ()
+          }
+          compiled = true
+        }
+        None => {
+          if trace_cas {
+            io_eprintln(world, "[cas] cstub overlap: no complete result, compiling in-process")
+          }
+          cur = match drv_ws_cstub_restage(world, plan, cache_dir) {
+            Ok(p) => p
+            Err(e) => return Err(e)
+          }
+        }
+      }
+    None => ()
+  }
+  if !compiled {
+    match drv_exec_ws_c_sources(world, cur, jobs) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+  }
+  drv_finish_ws_c_sources(
+    world,
+    cur,
+    cache_dir,
+    trace_cas,
+    out_objs,
+    out_keys,
+    out_new_keys,
+    out_new_sizes,
+    pin,
+  )
+}
+
+///|
+/// On a build error before the `c_sources` are collected: kills the
+/// overlapped runner's process group (the runner and every compiler it
+/// started) and reaps it, dropping their output, then removes the staging
+/// directory.
+fn drv_ws_cstub_overlap_abort(
+  world : World,
+  plan_opt : Option[DrvWsCstubPlan],
+  ov_opt : Option[DrvWsCstubOverlap],
+) -> Unit {
+  match ov_opt {
+    Some(ov) => {
+      // Test hook: the runner is still alive here.
+      drv_test_fifo_pause(world, "PION_TEST_CSTUB_ABORT_PAUSE")
+      let _ = drv_ws_cstub_overlap_wait(world, ov, 0, true)
+    }
+    None => ()
+  }
+  match plan_opt {
+    Some(plan) =>
+      if plan.stage_dir.length() > 0 {
+        let _ = drv_clean_cstub_stage_dir(world, plan.stage_dir)
+      }
+    None => ()
+  }
+}
+
+///|
+/// Internal entry `pionc --internal-cstub-runner --spec <path> --result <path>
+/// --parent-pid <pid>`: runs the `c_sources` compiles listed in the spec
+/// (`JOBS\t<n>`, `COUNT\t<n>`, `OUT\t<dir>`, then `<idx>\t<arg>\t…` in
+/// schedule order) on `n` threads, each compiler's output kept in
+/// `<dir>/out_<idx>.log`, and writes `OK` and one `<idx>\t<exit code>` line
+/// per compile. Runs in a process group of its own and kills it when the
+/// parent-death pipe (`--parent-fd`) reads EOF (`pion_cli_spawn_cstub_runner`).
+fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
+  let mut spec_path = ""
+  let mut result_path = ""
+  let mut parent_pid : Int64 = 0L
+  let mut parent_fd : Int64 = -1L
+  let mut i = 2
+  while i < args.length() {
+    let a = args[i]
+    if a == "--spec" && i + 1 < args.length() {
+      spec_path = args[i + 1]
+      i = i + 2
+    } else if a == "--result" && i + 1 < args.length() {
+      result_path = args[i + 1]
+      i = i + 2
+    } else if a == "--parent-pid" && i + 1 < args.length() {
+      parent_pid = drv_parse_pos_int64(args[i + 1], 0L)
+      i = i + 2
+    } else if a == "--parent-fd" && i + 1 < args.length() {
+      parent_fd = drv_parse_nonneg_int64(args[i + 1], -1L)
+      i = i + 2
+    } else {
+      i = i + 1
+    }
+  }
+  // When the parent is gone, however it ended, the runner kills its process
+  // group (itself and every compiler it started): the parent-death pipe.
+  if parent_fd < 0L || c_cli_watch_parent_pgroup(parent_fd) < 0 {
+    return 86
+  }
+  // (No `c_cli_watch_parent`: its Linux parent-death signal would kill the
+  // runner alone, leaving its compilers running.)
+  if parent_pid > 0L && c_cli_getppid() != parent_pid {
+    return 86
+  }
+  if spec_path.length() == 0 || result_path.length() == 0 {
+    return 2
+  }
+  let spec_txt = match fs_read(world, spec_path) {
+    Ok(t) => t
+    Err(_) => return 2
+  }
+  let lines = drv_split_lines(spec_txt)
+  let mut nw = 1
+  let mut n_jobs = 0
+  let mut out_dir = ""
+  let payloads : Array[String] = []
+  let mut li = 0
+  while li < lines.length() {
+    let line = lines[li]
+    if line.length() > 0 {
+      let parts = drv_ws_split_tab(line)
+      if parts[0] == "JOBS" && parts.length() == 2 {
+        nw = drv_parse_pos_int(parts[1], 1)
+      } else if parts[0] == "COUNT" && parts.length() == 2 {
+        n_jobs = drv_parse_nonneg_int64(parts[1], 0L).to_int()
+      } else if parts[0] == "OUT" && parts.length() == 2 {
+        out_dir = drv_ws_spec_unescape(parts[1])
+      } else if parts.length() >= 2 {
+        let sb = StringBuilder()
+        sb.write_string(parts[0])
+        let mut pi = 1
+        while pi < parts.length() {
+          sb.write_char('\n')
+          sb.write_string(parts[pi])
+          pi = pi + 1
+        }
+        payloads.push(sb.to_string())
+      }
+    }
+    li = li + 1
+  }
+  if n_jobs <= 0 || payloads.length() != n_jobs || out_dir.length() == 0 {
+    return 2
+  }
+  let rcs = drv_ws_cstub_run_pool(world, payloads, n_jobs, if nw < n_jobs { nw } else { n_jobs }, out_dir)
+  // Test hook: a runner that dies after compiling, leaving no result.
+  if drv_env_str(world, "PION_TEST_CSTUB_RUNNER_NO_RESULT") == "1" {
+    return 3
+  }
+  let out = StringBuilder()
+  out.write_string("OK\n")
+  let mut mi = 0
+  while mi < n_jobs {
+    out.write_string(mi.to_string())
+    out.write_char('\t')
+    out.write_string(rcs[mi].to_string())
+    out.write_char('\n')
+    mi = mi + 1
+  }
+  if drv_write_text_atomic(world, result_path, out.to_string()) {
+    0
+  } else {
+    2
+  }
 }
 
 ///|

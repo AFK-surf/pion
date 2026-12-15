@@ -833,6 +833,8 @@ cat >> "$E2E_CMDS" <<'E2E'
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"  # shard 0
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"  # shard 1
+# Workspace `c_sources` compiled beside the package DAG (`--jobs` 1 vs 4 parity, warm hits, Pion error first with no compiler left running, C error parity).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_c_sources/run_e2e.sh" "$PIONC"  # shard 0
 # docs/cli-guide.md code blocks and the cli_rosetta implementations (offline; the online CLI examples run daily).
 sh "$ROOT_DIR/tests/e2e/cli_guide_snippets/run_e2e.sh" "$PIONC"  # shard 1
 # std/tls Android backend (csrc/tls_android.c) against a host JDK; its only host E2E (a JDK is required here). It builds C with the host cc, which runs `as`: ORIG_PATH.

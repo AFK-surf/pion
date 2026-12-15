@@ -6272,6 +6272,47 @@ fn drv_build_nodes_objects_entry(
   } else {
     None
   }
+  // `c_sources` take no input from any Pion package: with more than one job,
+  // look them up now and compile the misses in a child `pionc` while the
+  // package DAG builds (`drv_ws_cstub_overlap_start`). A lookup error waits
+  // until the DAG has run, so a Pion error still comes first.
+  let cc_ver_cache : Map[String, String] = Map([])
+  let file_hash_memo : Map[String, String] = Map([])
+  let absent_memo : Map[String, Bool] = Map([])
+  let mut cstub_plan_opt : Option[DrvWsCstubPlan] = None
+  let mut cstub_plan_err = ""
+  let mut cstub_overlap : Option[DrvWsCstubOverlap] = None
+  let cstub_eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+  if !skip_link_inputs &&
+    cstub_eff_jobs > 1 &&
+    c_cli_is_windows() == 0 &&
+    c_cli_can_reap_children() != 0 &&
+    drv_ws_has_c_sources(nodes, topo.order, qbe_target) {
+    match
+    drv_plan_ws_c_sources(
+      world,
+      nodes,
+      topo.order,
+      qbe_target,
+      sysroot,
+      need_pic,
+      release,
+      rt_lib,
+      cache_dir,
+      trace_cas,
+      cc_ver_cache,
+      file_hash_memo,
+      absent_memo,
+      pin,
+    )
+    {
+      Err(e) => cstub_plan_err = e
+      Ok(plan) => {
+        cstub_overlap = drv_ws_cstub_overlap_start(world, plan, cstub_eff_jobs, trace_cas)
+        cstub_plan_opt = Some(plan)
+      }
+    }
+  }
   let dag = match drv_ws_run_dag(
     world,
     nodes,
@@ -6299,10 +6340,15 @@ fn drv_build_nodes_objects_entry(
     offline=offline,
   ) {
     Err(e) => {
+      drv_ws_cstub_overlap_abort(world, cstub_plan_opt, cstub_overlap)
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
       return Err(e)
     }
     Ok(v) => v
+  }
+  if cstub_overlap is Some(_) {
+    // Test hook: the overlapped `c_sources` runner is still alive here.
+    drv_test_fifo_pause(world, "PION_TEST_CSTUB_DAG_DONE_PAUSE")
   }
 
   let obj_paths : Array[String] = []
@@ -6377,7 +6423,10 @@ fn drv_build_nodes_objects_entry(
     pin,
     emit_syms=emit_syms,
   ) {
-    Err(e) => return Err(e)
+    Err(e) => {
+      drv_ws_cstub_overlap_abort(world, cstub_plan_opt, cstub_overlap)
+      return Err(e)
+    }
     Ok(_) => ()
   }
   k = 0
@@ -6402,7 +6451,10 @@ fn drv_build_nodes_objects_entry(
   // Data objects of the packages' compile-time blobs (`embed_drv.pion`).
   if !skip_link_inputs {
     match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, dag.pkg_embed, pin, obj_paths) {
-      Err(e) => return Err(e)
+      Err(e) => {
+        drv_ws_cstub_overlap_abort(world, cstub_plan_opt, cstub_overlap)
+        return Err(e)
+      }
       Ok(all) => {
         obj_paths.clear()
         let mut bi = 0
@@ -6419,8 +6471,6 @@ fn drv_build_nodes_objects_entry(
   let ws_link_opts = drv_link_opts_empty()
   let cstub_new_keys : Array[String] = []
   let cstub_new_sizes : Array[Int64] = []
-  let cc_ver_cache : Map[String, String] = Map([])
-  let file_hash_memo : Map[String, String] = Map([])
   // While every linked package is pinned by `pin` (none fell back to private
   // copies or lost its pin), seed the link memo with the digests this run
   // verified or published its shared CAS objects under (`dag.sha_memo`), so
@@ -6449,32 +6499,53 @@ fn drv_build_nodes_objects_entry(
       }
     }
   }
-  let absent_memo : Map[String, Bool] = Map([])
   let mut has_local_cstub = false
   if !skip_link_inputs {
     let cstub_objs : Array[String] = []
     let cstub_keys : Array[String] = []
-    match drv_compile_ws_c_sources(
-      world,
-      nodes,
-      topo.order,
-      qbe_target,
-      sysroot,
-      need_pic,
-      release,
-      rt_lib,
-      cache_dir,
-      jobs,
-      trace_cas,
-      cc_ver_cache,
-      file_hash_memo,
-      absent_memo,
-      cstub_objs,
-      cstub_keys,
-      cstub_new_keys,
-      cstub_new_sizes,
-      pin,
-    ) {
+    let cstub_res = match cstub_plan_opt {
+      Some(plan) =>
+        drv_ws_cstub_overlap_finish(
+          world,
+          plan,
+          cstub_overlap,
+          jobs,
+          cache_dir,
+          trace_cas,
+          cstub_objs,
+          cstub_keys,
+          cstub_new_keys,
+          cstub_new_sizes,
+          pin,
+        )
+      None =>
+        if cstub_plan_err.length() > 0 {
+          Err(cstub_plan_err)
+        } else {
+          drv_compile_ws_c_sources(
+            world,
+            nodes,
+            topo.order,
+            qbe_target,
+            sysroot,
+            need_pic,
+            release,
+            rt_lib,
+            cache_dir,
+            jobs,
+            trace_cas,
+            cc_ver_cache,
+            file_hash_memo,
+            absent_memo,
+            cstub_objs,
+            cstub_keys,
+            cstub_new_keys,
+            cstub_new_sizes,
+            pin,
+          )
+        }
+    }
+    match cstub_res {
       Err(e) => return Err(e)
       Ok((has_cxx, kept_local_any)) => {
         if has_cxx {
