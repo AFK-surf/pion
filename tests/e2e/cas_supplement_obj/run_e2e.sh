@@ -43,6 +43,8 @@ prof() {
 }
 bm_objs() { ls "$PION_CACHE_DIR/v1/prof_bm" 2>/dev/null | grep -c '\.o$' || true; }
 
+python3 "$HERE/minos.py" "$PIONC"
+
 case "$(uname -s)" in
   Darwin)
     prof env MACOSX_DEPLOYMENT_TARGET=14.0

@@ -105,9 +105,9 @@ fn drv_parse_macos_ver_from_plist(plist : String) -> String {
 ///|
 /// Normalizes a macOS version string (`"13"`, `"13.5"`, `"13.5.1"`, `"10.15"`) into
 /// canonical `major.minor` or `major.minor.patch` (preserving non-zero patch numbers)
-/// for `arm64_apple`, clamping below Apple Silicon's `11.0` floor so `qbe --obj --macos-ver`,
+/// for macOS, clamping arm64 below Apple Silicon's `11.0` floor so `qbe --obj --macos-ver`,
 /// `clang -cc1as`, `cc -mmacosx-version-min` (compile & link), and direct `ld` agree.
-fn drv_normalize_arm64_macos_ver(raw : String) -> String {
+fn drv_normalize_macos_ver(raw : String, arm64 : Bool) -> String {
   let s = drv_trim_ws(raw)
   let n = s.length()
   let mut i = 0
@@ -128,7 +128,7 @@ fn drv_normalize_arm64_macos_ver(raw : String) -> String {
   if !has_major {
     return "15.0"
   }
-  if major < 11 {
+  if arm64 && major < 11 {
     return "11.0"
   }
   let mut minor = 0
@@ -199,12 +199,19 @@ fn drv_macos_ver_3part(ver : String) -> String {
 /// `LIBRARY_PATH` so `qbe --obj --macos-ver`, `clang -cc1as`, `cc -c`, and
 /// direct `ld` stay aligned.
 fn drv_detect_macos_ver(world : World) -> String {
+  drv_detect_macos_ver_for(world, "arm64_apple")
+}
+
+///|
+/// Intel targets can deploy to pre-11 macOS.
+fn drv_detect_macos_ver_for(world : World, qbe_target : String) -> String {
+  let arm64 = qbe_target == "arm64_apple"
   let env_ver = drv_trim_ws(drv_env_str(world, "MACOSX_DEPLOYMENT_TARGET"))
   if env_ver.length() > 0 {
-    return drv_normalize_arm64_macos_ver(env_ver)
+    return drv_normalize_macos_ver(env_ver, arm64)
   }
   match fs_read(world, "/System/Library/CoreServices/SystemVersion.plist") {
-    Ok(txt) => drv_normalize_arm64_macos_ver(drv_parse_macos_ver_from_plist(txt))
+    Ok(txt) => drv_normalize_macos_ver(drv_parse_macos_ver_from_plist(txt), arm64)
     Err(_) => "15.0"
   }
 }
@@ -1639,6 +1646,157 @@ fn drv_rt_lib_detect_target(world : World, path : String) -> String {
 }
 
 ///|
+/// Mach-O encodes the major, minor and patch in 16, 8 and 8 bits.
+fn drv_parse_macos_minos_packed(ver : String) -> Int {
+  let mut packed = 0
+  let mut shift = 16
+  let mut i = 0
+  while true {
+    let start = i
+    let mut part = 0
+    while i < ver.length() && ver.code_unit_at(i) != 46 {
+      let digit = ver.code_unit_at(i) - 48
+      if digit < 0 || digit > 9 {
+        return 0
+      }
+      part = part * 10 + digit
+      if part > 65535 || (shift < 16 && part > 255) {
+        return 0
+      }
+      i = i + 1
+    }
+    if i == start {
+      return 0
+    }
+    packed = packed | (part << shift)
+    if i == ver.length() {
+      return packed
+    }
+    if shift == 0 {
+      return 0
+    }
+    shift = shift - 8
+    i = i + 1
+  }
+  0
+}
+
+///|
+fn drv_format_macos_minos_packed(v : Int) -> String {
+  dd_macho_version(v.to_int64())
+}
+
+///|
+fn drv_minos_gt(a : Int, b : Int) -> Bool {
+  (a.to_int64() & 0xffffffffL) > (b.to_int64() & 0xffffffffL)
+}
+
+///|
+/// Unknown formats and truncated commands carry no usable deployment bound.
+/// Keep every read inside this member even when the next one is valid.
+fn drv_rt_lib_obj_macos_minos(b : Bytes, off : Int, sz : Int) -> Int {
+  if off < 0 || sz < 32 || off > b.length() - sz || drv_rt_lib_u32_le(b, off) != 0xFEEDFACF {
+    return 0
+  }
+  let count = drv_rt_lib_u32_le(b, off + 16)
+  let size = drv_rt_lib_u32_le(b, off + 20)
+  if size < 0 || size > sz - 32 || count < 0 || count > size / 8 {
+    return 0
+  }
+  let mut lc = off + 32
+  let end = lc + size
+  let mut best = 0
+  let mut i = 0
+  while i < count {
+    if end - lc < 8 {
+      return 0
+    }
+    let cmd = drv_rt_lib_u32_le(b, lc)
+    let len = drv_rt_lib_u32_le(b, lc + 4)
+    if len < 8 || len > end - lc {
+      return 0
+    }
+    let mut v = 0
+    if cmd == 50 && len >= 24 && drv_rt_lib_u32_le(b, lc + 8) == 1 {
+      // LC_BUILD_VERSION, PLATFORM_MACOS
+      v = drv_rt_lib_u32_le(b, lc + 12)
+    } else if cmd == 36 && len >= 16 {
+      // LC_VERSION_MIN_MACOSX
+      v = drv_rt_lib_u32_le(b, lc + 8)
+    }
+    if drv_minos_gt(v, best) {
+      best = v
+    }
+    lc = lc + len
+    i = i + 1
+  }
+  if lc == end { best } else { 0 }
+}
+
+///|
+/// Unlike architecture detection, the first recognized object is insufficient.
+fn drv_rt_lib_max_macos_minos(world : World, path : String) -> Int {
+  let b = match fs_read_bytes(world, path) {
+    Ok(bytes) => bytes
+    Err(_) => return 0
+  }
+  let n = b.length()
+  if !drv_ar_magic(b) {
+    return drv_rt_lib_obj_macos_minos(b, 0, n)
+  }
+  let mut best = 0
+  let mut pos = 8
+  while n - pos >= 60 {
+    let (pay, sz, meta) = match drv_ar_member(b, pos, n - pos) {
+      Some(m) => m
+      None => return 0
+    }
+    if !meta && sz > 0 {
+      let v = drv_rt_lib_obj_macos_minos(b, pay, sz)
+      if drv_minos_gt(v, best) {
+        best = v
+      }
+    }
+    let end = pay + sz
+    pos = end + end % 2
+  }
+  best
+}
+
+///|
+fn drv_macos_target_minos(world : World, qbe_target : String) -> Int {
+  if drv_target_os(qbe_target) == "macos" {
+    drv_parse_macos_minos_packed(drv_detect_macos_ver_for(world, qbe_target))
+  } else {
+    0
+  }
+}
+
+///|
+fn drv_rt_excess_minos(world : World, path : String, target : Int) -> Int {
+  if target == 0 {
+    return 0
+  }
+  let v = drv_rt_lib_max_macos_minos(world, path)
+  if drv_minos_gt(v, target) { v } else { 0 }
+}
+
+///|
+fn drv_minos_error(path : String, required : Int, target : Int, explicit : Bool) -> String {
+  let ver = drv_format_macos_minos_packed(target)
+  let rebuild = "rebuild with 'MACOSX_DEPLOYMENT_TARGET=" + ver + " sh scripts/build-runtime.sh'"
+  let hint = if explicit {
+    "unset PION_RT_LIB to build a matching cached runtime, or " + rebuild
+  } else {
+    rebuild + ", set PION_SRC, or use a toolchain with share/pion/runtime/pion_rt.c"
+  }
+  "E_MACOS_MINOS_MISMATCH: " +
+  (if explicit { "PION_RT_LIB" } else { "runtime library" }) +
+  " '" + path + "' requires macOS " + drv_format_macos_minos_packed(required) +
+  ", which exceeds target macOS " + ver + " (MACOSX_DEPLOYMENT_TARGET); " + hint
+}
+
+///|
 fn drv_rt_lib_tag_matches(tag : String, qbe_target : String) -> Bool {
   if tag.length() == 0 {
     return true
@@ -1680,13 +1838,16 @@ fn drv_rt_lib_tag_matches(tag : String, qbe_target : String) -> Bool {
 }
 
 ///|
-/// The runtime library to link for `qbe_target` (see `drv_resolve_rt_lib_for`).
+/// Doctor and cache identity inspect the runtime without linking it.
 fn drv_resolve_rt_lib(world : World, qbe_target : String) -> Result[String, String] {
-  drv_resolve_rt_lib_for_quiet(world, qbe_target, "", false)
+  drv_resolve_rt_lib_quiet(world, qbe_target, false)
 }
 
 ///|
 fn drv_resolve_rt_lib_quiet(world : World, qbe_target : String, quiet : Bool) -> Result[String, String] {
+  if drv_target_os(qbe_target) == "macos" && qbe_target == drv_host_native_target(world) {
+    return drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, "", quiet, drv_cas_pin_none(), false)
+  }
   drv_resolve_rt_lib_for_quiet(world, qbe_target, "", quiet)
 }
 
@@ -1742,14 +1903,21 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   }
   if env_rt.length() > 0 && !cross_computed {
     let tag = drv_rt_lib_detect_target(world, env_rt)
-    if drv_rt_lib_tag_matches(tag, qbe_target) {
-      return Ok(env_rt)
+    // Probe the host only when the override disagrees with the target.
+    if !drv_rt_lib_tag_matches(tag, qbe_target) {
+      cross_computed = true
+      is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_host_native_target(world)
     }
-    // Only probe host target (`uname -sm`) when `PION_RT_LIB` disagrees with
-    // `qbe_target`, keeping native host builds at zero extra host probes.
-    cross_computed = true
-    is_cross = !drv_target_is_wasm(qbe_target) && qbe_target != drv_host_native_target(world)
     if !is_cross {
+      if for_link && drv_target_os(qbe_target) == "macos" &&
+        drv_env_str(world, "MACOSX_DEPLOYMENT_TARGET").length() > 0 &&
+        drv_find_substr(drv_path_basename(env_rt), "libpionrt_cli", 0) < 0 {
+        let target = drv_macos_target_minos(world, qbe_target)
+        let required = drv_rt_excess_minos(world, env_rt, target)
+        if required != 0 {
+          return Err(drv_minos_error(env_rt, required, target, true))
+        }
+      }
       return Ok(env_rt)
     }
     // `PION_RT_LIB` is set to a different target (commonly the host runtime in
@@ -1803,15 +1971,39 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   }
   cands.push("out/libpionrt.a")
   cands.push("../out/libpionrt.a")
+  let target = drv_macos_target_minos(world, qbe_target)
+  let mut mismatch = ""
+  let mut required = 0
   let mut ci = 0
   while ci < cands.length() {
     let cand = cands[ci]
-    if fs_exists(world, cand) {
-      if !is_cross || drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) {
+    if fs_exists(world, cand) &&
+      ((!is_cross && target == 0) || drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target)) {
+      let v = drv_rt_excess_minos(world, cand, target)
+      if v == 0 {
         return Ok(cand)
+      }
+      if required == 0 {
+        mismatch = cand
+        required = v
       }
     }
     ci = ci + 1
+  }
+  if required != 0 {
+    // Fingerprinting must select the same pinned archive as the link. Cross
+    // links already attempted this build before searching host candidates.
+    if !is_cross {
+      match drv_ensure_cross_rt_lib(world, qbe_target, sysroot, quiet, pin) {
+        Err(e) => return Err(e)
+        Ok(Some(path)) => return Ok(path)
+        Ok(None) => ()
+      }
+    }
+    if !for_link {
+      return Ok(mismatch)
+    }
+    return Err(drv_minos_error(mismatch, required, target, false))
   }
   if is_cross {
     if env_mismatch_tag.length() > 0 {
@@ -1859,9 +2051,11 @@ fn drv_resolve_simd_rt_lib(
   if env_simd == "0" || env_simd == "none" {
     return ""
   }
+  let target = drv_macos_target_minos(world, qbe_target)
   if env_simd.length() > 0 {
     if fs_exists(world, env_simd) &&
-      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, env_simd), qbe_target) {
+      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, env_simd), qbe_target) &&
+      drv_rt_excess_minos(world, env_simd, target) == 0 {
       return env_simd
     }
     return ""
@@ -1891,7 +2085,8 @@ fn drv_resolve_simd_rt_lib(
   while i < cands.length() {
     let cand = cands[i]
     if fs_exists(world, cand) &&
-      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) {
+      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) &&
+      drv_rt_excess_minos(world, cand, target) == 0 {
       return cand
     }
     i = i + 1
@@ -2101,22 +2296,22 @@ fn drv_resolve_prof_rt_lib_pinned(
   }
   let is_host = qbe_target == drv_host_native_target(world)
   if is_host {
+    let target = drv_macos_target_minos(world, qbe_target)
+    let cands : Array[String] = []
     let exe_dir = drv_self_exe_dir(world)
     if exe_dir.length() > 0 {
-      let r1 = drv_parent_rel(exe_dir, "lib/libpionrt_prof.a")
-      if fs_exists(world, r1) {
-        return Ok(r1)
-      }
-      let r2 = drv_join_path(exe_dir, "libpionrt_prof.a")
-      if fs_exists(world, r2) {
-        return Ok(r2)
-      }
+      cands.push(drv_parent_rel(exe_dir, "lib/libpionrt_prof.a"))
+      cands.push(drv_join_path(exe_dir, "libpionrt_prof.a"))
     }
-    if fs_exists(world, "out/libpionrt_prof.a") {
-      return Ok("out/libpionrt_prof.a")
-    }
-    if fs_exists(world, "../out/libpionrt_prof.a") {
-      return Ok("../out/libpionrt_prof.a")
+    cands.push("out/libpionrt_prof.a")
+    cands.push("../out/libpionrt_prof.a")
+    let mut i = 0
+    while i < cands.length() {
+      let cand = cands[i]
+      if fs_exists(world, cand) && drv_rt_excess_minos(world, cand, target) == 0 {
+        return Ok(cand)
+      }
+      i = i + 1
     }
   }
   match drv_ensure_prof_rt_lib(world, qbe_target, sysroot, quiet, pin) {
@@ -3658,6 +3853,8 @@ fn drv_qbe_apple_ver(
 ) -> String {
   if qbe_target == "ios_arm64" || qbe_target == "ios_sim_arm64" {
     drv_resolve_ios_ver(world)
+  } else if qbe_target == "amd64_apple" {
+    drv_detect_macos_ver_for(world, qbe_target)
   } else if apple_tools.macos_ver.length() > 0 {
     apple_tools.macos_ver
   } else {
@@ -3672,15 +3869,12 @@ fn drv_target_cc_flags(
   sysroot : String,
 ) -> Array[String] {
   let flags : Array[String] = []
-  if qbe_target == "amd64_apple" {
-    flags.push("-arch")
-    flags.push("x86_64")
-    if sysroot.length() > 0 {
-      flags.push("-isysroot")
-      flags.push(sysroot)
+  if drv_target_os(qbe_target) == "macos" {
+    if qbe_target == "amd64_apple" {
+      flags.push("-arch")
+      flags.push("x86_64")
     }
-  } else if qbe_target == "arm64_apple" {
-    flags.push("-mmacosx-version-min=" + drv_detect_macos_ver(world))
+    flags.push("-mmacosx-version-min=" + drv_detect_macos_ver_for(world, qbe_target))
     if sysroot.length() > 0 {
       flags.push("-isysroot")
       flags.push(sysroot)

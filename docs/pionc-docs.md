@@ -225,23 +225,24 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 ### E_MAP_KEY_TYPE | - | §3.3 | Map key must be `String`, a scalar, a unit enum or a small scalar tuple/struct
 ### E_PARSE | syntax_error | §3.1 | Syntax error (check braces, `[T]` generics, foreign syntax)
 ### E_PRIVATE_FIELD | - | §3.2 | `priv` field used from another package
-### E_CROSS_NO_TOOLCHAIN | - | §6.1 | Missing cross/libc-variant C compiler. Install Zig (or set `PION_ZIG`) or distro cross GCC, or set `CC`. Inspect via `pionc doctor --target <t>`
+### E_CROSS_NO_TOOLCHAIN | - | §6.1 | Missing cross/libc-variant C compiler. Run `pionc doctor --target <t>`. Install Zig (or set `PION_ZIG`) or distro cross GCC, or set `CC`
 
-### E_CROSS_RUNTIME_BUILD | - | §6.1 | Cross runtime build failed. Check `pionc doctor --target <t>` for C errors. For archive errors set `AR` to a target archiver path, e.g. `/usr/bin/ar` for Apple or `zig` for ELF
+### E_MACOS_MINOS_MISMATCH | - | §6.1 | Runtime requires newer macOS than MACOSX_DEPLOYMENT_TARGET
+### E_CROSS_RUNTIME_BUILD | - | §6.1 | Cross runtime build failed. Run `pionc doctor --target <t>` for C errors. For archive errors set `AR` to a target archiver path (Apple `/usr/bin/ar`, ELF `zig`)
 
-### E_CROSS_C_SOURCE | - | §6.1 | Cross/libc-variant compilation failed for a package's `c_sources` file (see output above). Supply non-libc headers via target `--sysroot` or target `CC`. `pionc doctor --target <t> <project>` lists native inputs
+### E_CROSS_C_SOURCE | - | §6.1 | Cross/libc-variant package `c_sources` build failed (see above). Add non-libc headers via target `--sysroot` or `CC`. `pionc doctor --target <t> <project>` lists native inputs
 
 ### E_CROSS_LINK | - | §6.1 | Cross/libc-variant link failed. Listed packages need `[link.<os>] libs` in target sysroot (Zig bundles only libc)
 
 ### E_DOCTOR_PROJECT | - | §6.1 | `pionc doctor --target <t> <project>`: missing `pion.toml` or project load failure
 
-### E_TARGET_LIBC_NEEDS_ZIG | - | §6.1 | `-gnu.X.Y` needs Zig as `CC`. Unset `CC`/`CXX` for auto-selection or set `CC=zig`
+### E_TARGET_LIBC_NEEDS_ZIG | - | §6.1 | `-gnu.X.Y` needs Zig as `CC`. Set `CC=zig` or unset `CC`/`CXX` for auto-selection
 
-### E_TARGET_UNKNOWN | - | §6.1 | Unknown spec in `pionc build --target a,b` / `doctor --target`; use a target name, `<linux>-gnu.X.Y`, `<linux>-musl` or a triple alias
+### E_TARGET_UNKNOWN | - | §6.1 | Unknown `pionc build --target a,b` / `doctor --target` spec. Use a name, `<linux>-gnu.X.Y`, `<linux>-musl` or triple alias
 
 ### E_BUILD_TARGET_DUPLICATE | - | §6.1 | Duplicate target in multi-target `pionc build`
 
-### E_BUILD_OUT_DIR | - | §6.1 | Multi-target `pionc build --out-dir` creation failed. Use a writable directory
+### E_BUILD_OUT_DIR | - | §6.1 | Cannot create multi-target `pionc build --out-dir`. Use a writable dir
 
 ### E_DIAG_DEPS_GATE | - | §6.1 | `pionc diag deps` failed. `violations[]`: `not_allowed`, `glibc_too_new`, `macos_too_new`, `not_static`, `not_applicable` (format lacks `--max-glibc` / `--max-macos` data). Lower glibc floor (`--target <t>-gnu.X.Y`), rebuild with `-musl` or widen `--allow`
 
@@ -253,7 +254,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 
 ### E_DIAG_SIZE_BUDGET | - | §6.1 | `pionc diag native-size --max-bytes N`: executable exceeds N bytes. Use `--release`, `--strip`, drop dependencies or raise budget
 
-### E_DIAG_DEPS_FORMAT | - | §6.1 | `pionc diag deps` input is not a readable ELF64 / Mach-O 64 / PE executable
+### E_DIAG_DEPS_FORMAT | - | §6.1 | `pionc diag deps` needs a readable ELF64/Mach-O 64/PE executable
 
 ### E_DIAG_DEPS_USAGE | - | §6.1 | Bad `pionc diag deps` arguments (`--max-glibc` takes X.Y[.Z])
 
@@ -292,7 +293,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 ### emit-sig | - | - | pionc emit-sig
 
 ### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
-`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`. Without `CC`, pionc auto-selects Zig (`PATH` / `PION_ZIG`) or distro cross GCC. `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (Zig / llvm-mingw PE already lacks them). `CC="zig cc"` / `CC="ccache gcc"` split into words. `E_CROSS_C_SOURCE` / `E_CROSS_LINK` name the package and `[link.<os>] libs` required in target sysroot. CI: cache only Zig itself (restored inode-keyed global cache always misses). Repeatable `-D KEY=VALUE` (also `run`/`test`) feeds `build_define("KEY")`.
+`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`. Without `CC`, pionc picks Zig (`PATH` / `PION_ZIG`) or distro cross GCC. `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (Zig/llvm-mingw PE lacks them). `CC="zig cc"` / `CC="ccache gcc"` split into words. `E_CROSS_C_SOURCE` / `E_CROSS_LINK` list the package and required target sysroot `[link.<os>] libs`. Cache only Zig in CI (restored inode-keyed global cache always misses). Repeatable `-D KEY=VALUE` (also `run`/`test`) feeds `build_define("KEY")`.
 
 ### run | - | §5.10 | pionc run
 
@@ -360,7 +361,7 @@ Also under `--emit-staticlib --no-main`: `clock_monotonic_us() -> Int64`, `fs_mm
 No `World`, IO or `scope` (`E_NO_IO_VIOLATION`). Route IO via `Channel` to a worker. File: `#![no_io]` / `#![render_thread]`; package: `[no_io] enabled = true` (alias `[render_thread]`) in `pion.toml` (production only, excludes `*_test.pion`).
 
 ### scope | spawn,threads,concurrency | §3.3 | `scope` / `spawn`
-`scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = ch.send(1) }) })` runs OS threads and joins them. Captures must be `Send`; synchronize with `Channel`/`Mutex`/`AtomicInt`, never `sleep_ms`.
+`scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = ch.send(1) }) })` runs and joins OS threads. Captures must be `Send`; synchronize with `Channel`/`Mutex`/`AtomicInt`, never `sleep_ms`.
 
 ### wasm-plugin | wasm,wasm32,wasm_import | §4.4 | Wasm32 plugins
 `--target wasm32 --wasm-plugin`: no JS glue; exports `memory`, `extern "C" fn` bodies, `pion_plugin_alloc`/`pion_plugin_free`; imports via `#wasm_import("host", "f")`.

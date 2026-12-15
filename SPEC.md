@@ -3619,6 +3619,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Zig uses `ar --format=gnu rcsD` (`--format=darwin` for Apple targets), and `llvm-ar` on Darwin uses `--format=gnu rcsD` for non-Apple targets.
   The driver rejects an archive without a nonempty ordinary member even if the tool succeeds.
   Failure to archive a cross runtime stops before publication or linking with `E_CROSS_RUNTIME_BUILD`.
+- **macOS runtime selection**. For `arm64_apple` and `amd64_apple`, the C driver and runtime cache key use the effective deployment target (11.0 minimum on arm64 only).
+  The highest macOS minimum among all recognized Mach-O archive members governs compatibility.
+  If no compatible prebuilt runtime remains, the driver rebuilds from source into CAS, falling back to scalar code for incompatible optional SIMD archives.
+  A link without a usable replacement reports `E_MACOS_MINOS_MISMATCH`.
+  An explicit `PION_RT_LIB` above an explicit `MACOSX_DEPLOYMENT_TARGET` fails at link time, except for compiler bootstrap archives (`libpionrt_cli*`).
 - **Cross runtime archive**: a cross target — and every libc-variant target, even for the host's own architecture, which never links the host's `libpionrt.a` / `libpionrt_simd.a` or `PION_RT_LIB` — links a `libpionrt.a` built on demand from `pion_rt.c` and `pion_math.c` with the target's C driver and cached in CAS as `obj/pion_rt_<target>_<sha256>.a`. Its C flags come from one table shared with `scripts/build-runtime.sh` (`drv_rt_target_cflags`;
   `sh scripts/build-runtime.sh --print-flags --target <t>` prints the script's side and `tests/e2e/cross_toolchain` diffs the two): the canonical flags of the target's `build-runtime.sh` case (`-Os -mbranch-protection=none -fno-stack-protector …` on Linux ARM64, `-O2 … -fno-ident` on Linux x86_64 / RISC-V and Windows x64, `-Os` on Windows ARM64 and macOS, where `-Xclang -fno-split-cold-code` is probed next;
   every ELF case ends with `-ffunction-sections -fdata-sections` and every COFF case with `-ffunction-sections` (a section per COFF datum costs a header and a long name each), one section per runtime function, so a program links only the runtime functions it reaches, while Mach-O dead-strips per symbol;
