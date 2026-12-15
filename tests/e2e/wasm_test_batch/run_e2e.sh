@@ -276,8 +276,53 @@ DRC=$?
 set -e
 [ "$DRC" = 1 ] || fail "direct runner: panics must exit 1 (got $DRC)"
 grep -q 'pion panic at .*boom' "$TMP_DIR/direct.err" || fail "direct runner: missing panic message"
-[ "$(node "$RT" "$WASM" 7)" = "$(printf 'hello from test\n__PION_WASM_TEST_0000000000000000\t9\t0\t\nok   fake_line')" ] ||
-  fail "direct runner: prints output changed"
+check_runner() {
+  label="$1"
+  shift
+  node "$@" > "$TMP_DIR/actual" 2> "$TMP_DIR/runner.err" || {
+    cat "$TMP_DIR/runner.err" >&2
+    fail "$label: node failed"
+  }
+  [ ! -s "$TMP_DIR/runner.err" ] || fail "$label: unexpected stderr: $(cat "$TMP_DIR/runner.err")"
+  diff "$TMP_DIR/expected" "$TMP_DIR/actual" || fail "$label: unexpected stdout"
+}
+
+printf 'hello from test\n__PION_WASM_TEST_0000000000000000\t9\t0\t\nok   fake_line\n' > "$TMP_DIR/expected"
+check_runner direct "$RT" "$WASM" 7
+ln -s "$RT" "$TMP_DIR/rt_link.mjs"
+check_runner symlink "$TMP_DIR/rt_link.mjs" "$WASM" 7
+
+# argv[1] names the runtime, but only the caller should run the Wasm test.
+printf '\nPROBE_RC=0\n' >> "$TMP_DIR/expected"
+check_runner esm_eval --input-type=module -e '
+  import { pathToFileURL } from "node:url";
+  const rt = await import(pathToFileURL(process.argv[1]).href);
+  const { exitCode } = await rt.runWasmFile(process.argv[2], [process.argv[2], "7"]);
+  process.stdout.write("\nPROBE_RC=" + exitCode + "\n");
+' "$RT" "$WASM"
+
+# Without a Wasm argument, accidentally entering the CLI exits with usage.
+printf 'IMPORTED\n' > "$TMP_DIR/expected"
+check_runner esm_import --input-type=module --eval='
+  import { pathToFileURL } from "node:url";
+  await import(pathToFileURL(process.argv[1]).href);
+  console.log("IMPORTED");
+' "$RT"
+probe='void import(require("node:url").pathToFileURL(process.argv[1]).href).then(() => console.log("IMPORTED"), (e) => { console.error(e); process.exit(1); })'
+check_runner cjs_import -e "$probe" "$RT"
+# Only -p writes to stdout. Verify the import completed before shutdown.
+printf 'PRINT_OK\n' > "$TMP_DIR/expected"
+check_runner cjs_print -pe '
+  let ok = false;
+  void import(require("node:url").pathToFileURL(process.argv[1]).href).then(
+    () => { ok = true; },
+    (e) => { console.error(e); process.exit(1); }
+  );
+  process.once("beforeExit", () => {
+    if (!ok) process.exit(1);
+  });
+  "PRINT_OK"
+' "$RT"
 
 echo "=== [4/4] killed batch processes: per-test fallback, identical results ==="
 # Tests 2, 120 and 121 kill their batch process. With --jobs 1 (one batch)
