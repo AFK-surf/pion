@@ -3650,48 +3650,263 @@ fn sig_resolve_xpkg_feff_with_priv(
   sig_sort_strs_fast(export_keys)
   let noesc = sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported)
   let mut qbe_opt : Option[(QbeGen, LG)] = None
+  let effs : Array[SigFnEffect] = []
   let mut ei = 0
   while ei < export_keys.length() {
     let fkey = export_keys[ei]
-    match fn_decls.get(fkey) {
-      Some((fd, _)) => {
-        let b = if can_pir && fd.type_bounds.length() == 0 {
-          match tc_opt {
-            Some(tc) =>
-              if tc_pir_checked_fn_contains(tc, fd.span) && fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES {
-                let (g, lg) = match qbe_opt {
-                  Some(pair) => pair
-                  None => {
-                    let g0 = qbe_new(tc, false, false)
-                    let lg0 = pir_lg_new(tc, false)
-                    qbe_opt = Some((g0, lg0))
-                    (g0, lg0)
-                  }
-                }
-                let auth_key = "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + fkey } else { fkey })
-                sig_feff_from_borrow_oi_heap(borrow_oi_rel_local(g, lg, auth_key))
-              } else {
-                sig_feff_opaque()
-              }
-            None => sig_feff_opaque()
+    let b = match (fn_decls.get(fkey), tc_opt) {
+      (Some((fd, _)), Some(tc)) if can_pir && fd.type_bounds.length() == 0 &&
+        tc_pir_checked_fn_contains(tc, fd.span) &&
+        fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES => {
+        let (g, lg) = match qbe_opt {
+          Some(pair) => pair
+          None => {
+            let g0 = qbe_new(tc, false, false)
+            let lg0 = pir_lg_new(tc, false)
+            qbe_opt = Some((g0, lg0))
+            (g0, lg0)
           }
-        } else {
-          sig_feff_opaque()
         }
-        let (agg_m, clo_m) = noesc.get(fkey).unwrap_or((0L, 0L))
-        if !b.writes_any || agg_m != 0L || clo_m != 0L {
-          if agg_m == 0L && clo_m == 0L {
-            out.set(fkey, b)
-          } else {
-            out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+        sig_feff_from_borrow_oi_heap(borrow_oi_rel_local(g, lg, sig_feff_auth_key(tc, fkey)))
+      }
+      _ => sig_feff_opaque()
+    }
+    effs.push(b)
+    ei = ei + 1
+  }
+  // After the borrow summaries (the seeded `unit_fn_effects` would veto them).
+  let pir_agg : Map[String, Int64] = match tc_opt {
+    Some(tc) if can_pir => sig_feff_pir_agg_masks(qbe_opt, tc, fn_decls, export_keys, noesc)
+    _ => Map([])
+  }
+  ei = 0
+  while ei < export_keys.length() {
+    let fkey = export_keys[ei]
+    let b = effs[ei]
+    let (ast_m, clo_m) = noesc.get(fkey).unwrap_or((0L, 0L))
+    // The typed PIR mask extends the syntactic one through calls, methods, inline enum
+    // payloads and flat array literals.
+    let agg_m = ast_m | pir_agg.get(fkey).unwrap_or(0L)
+    if !b.writes_any || agg_m != 0L || clo_m != 0L {
+      if agg_m == 0L && clo_m == 0L {
+        out.set(fkey, b)
+      } else {
+        out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+      }
+    }
+    ei = ei + 1
+  }
+  (out, can_pir)
+}
+
+///|
+/// `fn:` key of package function `fkey` (`T::m` for a method) for `pir_lookup_citem_fn`.
+fn sig_feff_auth_key(tc : TypeChecker, fkey : String) -> String {
+  "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + fkey } else { fkey })
+}
+
+///|
+/// Function info of package function `k` (`T::m` for a method) in `tc`.
+fn sig_feff_finfo(tc : TypeChecker, k : String) -> Option[FnInfo] {
+  if has_qual_sep(k) {
+    match tc.methods.get(k) { Some(fi) => Some(fi); None => tc.fns.get(k) }
+  } else {
+    tc.fns.get(k)
+  }
+}
+
+///|
+/// Bits of the immutable stack aggregate parameters of `finfo` (`pir_filter_feff_agg_mask`).
+fn sig_feff_agg_elig_mask(g : QbeGen, finfo : FnInfo) -> Int64 {
+  let mut m : Int64 = 0L
+  let mut pi = 0
+  while pi < finfo.param_tys.length() && pi < finfo.decl.params.length() && pi < 62 {
+    if !finfo.decl.params[pi].is_mut && pir_ty_is_stack_agg_param(g, finfo.param_tys[pi]) {
+      m = m | (1L << pi.to_int64())
+    }
+    pi = pi + 1
+  }
+  m
+}
+
+///|
+/// Whether some immutable parameter of `finfo` may be a stack aggregate (a superset of
+/// `pir_ty_is_stack_agg_param` that needs no `QbeGen`).
+fn sig_feff_may_have_agg_param(finfo : FnInfo) -> Bool {
+  let mut pi = 0
+  while pi < finfo.param_tys.length() && pi < finfo.decl.params.length() && pi < 62 {
+    if !finfo.decl.params[pi].is_mut {
+      match finfo.param_tys[pi] {
+        TStruct(_, _) | TTuple(_) | TOption(_) | TEnum(_, _) | TStrView | TBytesView | TImmBytesView => return true
+        _ => ()
+      }
+    }
+    pi = pi + 1
+  }
+  false
+}
+
+///|
+/// Same-package non-generic `fn:` callees of the calls in `blk`, in call order.
+fn sig_feff_block_callees(blk : LBlock, out : Array[String]) -> Unit {
+  for st in blk.stmts {
+    match st {
+      LSCall(_, _, CItem(key, targs, dicts), _, outs, _, _) if targs.length() == 0 && dicts.length() == 0 && outs.length() == 0 =>
+        out.push(key)
+      LSIf(_, tb, eb, _, _) => {
+        sig_feff_block_callees(tb, out)
+        sig_feff_block_callees(eb, out)
+      }
+      LSMatch(_, _, arms, _, _) => {
+        for arm in arms { sig_feff_block_callees(arm.body, out) }
+      }
+      LSLoop(body) => sig_feff_block_callees(body, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Typed `#feff` agg noescape masks: the PIR analysis the package's own calls use
+/// (`pir_get_agg_noescape_mask`), on top of the syntactic masks `ast`, for the exported
+/// (or kept) functions `export_keys` with a stack aggregate parameter the syntactic mask
+/// leaves unproven, and for the same-package callees they reach within 3 calls whose own
+/// mask is unproven (the depth the PIR mask follows), without its 16-statement cap.
+/// `g.unit_fn_effects` (what the capped analysis reads for a long callee) starts from
+/// `ast` and takes every bit found; the candidates run deepest first, each round on a
+/// fresh cache. Every seeded mask is itself sound, so every round's masks are, and bits
+/// only accumulate (at most 3 rounds). No candidate: no `QbeGen`, no lowering.
+fn sig_feff_pir_agg_masks(
+  qbe_opt : Option[(QbeGen, LG)],
+  tc : TypeChecker,
+  fn_decls : Map[String, (FnDecl, Int)],
+  export_keys : Array[String],
+  ast : Map[String, (Int64, Int64)],
+) -> Map[String, Int64] {
+  let lowerable = fn(k : String) -> Option[(FnDecl, FnInfo)] {
+    match fn_decls.get(k) {
+      Some((fd, _)) if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 &&
+        fd.body.length() <= BORROW_OI_MAX_SUMMARY_NODES &&
+        tc_pir_checked_fn_contains(tc, fd.span) =>
+        match sig_feff_finfo(tc, k) {
+          Some(fi) if sig_feff_may_have_agg_param(fi) => Some((fd, fi))
+          _ => None
+        }
+      _ => None
+    }
+  }
+  let mut any = false
+  for k in export_keys {
+    if lowerable(k) is Some(_) { any = true; break }
+  }
+  if !any {
+    return Map([])
+  }
+  let (g, lg) = match qbe_opt {
+    Some(pair) => pair
+    None => (qbe_new(tc, false, false), pir_lg_new(tc, false))
+  }
+  let masks : Map[String, Int64] = Map([])
+  // (k, key, lfn, elig) by BFS depth; `seen` holds every key looked at.
+  let cands : Array[(String, String, LFnDef, Int64)] = []
+  let seen : Map[String, Bool] = Map([])
+  let take = fn(k : String, out : Array[String]) -> Unit {
+    if seen.contains(k) { return }
+    seen.set(k, true)
+    match lowerable(k) {
+      Some((fd, fi)) => {
+        let elig = sig_feff_agg_elig_mask(g, fi)
+        let am = ast.get(k).unwrap_or((0L, 0L)).0
+        if elig != 0L && (am & elig) != elig {
+          let key = sig_feff_auth_key(tc, k)
+          match pir_lower_fn_cached(lg, tc, fd, fi, key) {
+            Some(lfn) => {
+              cands.push((k, key, lfn, elig))
+              out.push(k)
+            }
+            None => ()
           }
         }
       }
       None => ()
     }
-    ei = ei + 1
   }
-  (out, can_pir)
+  let starts : Array[Int] = [0]
+  let mut level : Array[String] = []
+  let ek = export_keys.copy()
+  sig_sort_strs_fast(ek)
+  for k in ek { take(k, level) }
+  let mut depth = 0
+  while level.length() > 0 && depth < 3 {
+    starts.push(cands.length())
+    let calls : Array[String] = []
+    for ci in starts[depth]..<cands.length() {
+      sig_feff_block_callees(cands[ci].2.body, calls)
+    }
+    let ks : Array[String] = []
+    for ckey in calls {
+      match pir_lookup_citem_fn(g, lg, ckey) {
+        Some((cpkg, item, _, _)) if cpkg == tc.pkg_name && !seen.contains(item) => ks.push(item)
+        _ => ()
+      }
+    }
+    sig_sort_strs_fast(ks)
+    let next : Array[String] = []
+    for k in ks { take(k, next) }
+    level = next
+    depth = depth + 1
+  }
+  if cands.length() == 0 {
+    return masks
+  }
+  // Deepest first, each depth in key order: a 3-call chain settles in one round.
+  let order : Array[Int] = []
+  starts.push(cands.length())
+  let mut d = starts.length() - 2
+  while d >= 0 {
+    for ci in starts[d]..<starts[d + 1] { order.push(ci) }
+    d = d - 1
+  }
+  let saved = g.unit_fn_effects
+  g.unit_fn_effects = Map([])
+  for k in ast.keys() {
+    let am = ast.get(k).unwrap_or((0L, 0L)).0
+    if am != 0L {
+      masks.set(k, am)
+      g.unit_fn_effects.set(k, SigFnEffect::{ ..sig_feff_opaque(), agg_noescape_mask: am })
+    }
+  }
+  let mut round = 0
+  let mut changed = true
+  while changed && round < 3 {
+    changed = false
+    round = round + 1
+    lg.pir_agg_noescape_cache.clear()
+    for ci in order {
+      let (k, key, lfn, elig) = cands[ci]
+      let old = masks.get(k).unwrap_or(0L)
+      if (old & elig) == elig { continue }
+      let mut m = old
+      let mut pi = 0
+      while pi < lfn.params.length() && pi < 62 {
+        let bit = 1L << pi.to_int64()
+        let p = lfn.params[pi]
+        if (elig & bit) != 0L && (m & bit) == 0L && !p.is_mut && pir_ty_is_stack_agg_param(g, p.ty) &&
+          pir_agg_var_noescape_in_block(g, lg, lfn.body, p.name, 0, [key], [false]) {
+          m = m | bit
+        }
+        pi = pi + 1
+      }
+      if m != old {
+        masks.set(k, m)
+        g.unit_fn_effects.set(k, SigFnEffect::{ ..sig_feff_opaque(), agg_noescape_mask: m })
+        changed = true
+      }
+    }
+  }
+  g.unit_fn_effects = saved
+  lg.pir_agg_noescape_cache.clear()
+  masks
 }
 
 ///|
@@ -3784,8 +3999,10 @@ pub fn sig_feff_xpkg_borrow_safe(
 }
 
 ///|
+/// From the typed summaries (as the `.pionstub` carries them), so an importer reading
+/// the package's sources builds the same code as one reading its stub.
 pub fn sig_xpkg_agg_noescape_mask(ctc : TypeChecker, item : String) -> Int64 {
-  sig_ensure_xpkg_feff(ctc)
+  sig_ensure_xpkg_borrow_feff(ctc)
   match ctc.xpkg_fn_effects.get(item) {
     Some(eff) => eff.agg_noescape_mask
     None => 0L
