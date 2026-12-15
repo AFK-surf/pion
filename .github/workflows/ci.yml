@@ -610,7 +610,37 @@ jobs:
         run: |
           MISSING=""
           command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
-          command -v ld.lld >/dev/null 2>&1 || MISSING="$MISSING lld"
+          if ! ld.lld --version >/dev/null 2>&1; then
+            # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
+            # unversioned links the 5 KB `lld` metapackage adds; link the newest working
+            # one into a runner-temp PATH entry instead of paying apt-get update +
+            # install (~15 s) for those links. Anything unusable falls back to apt-get.
+            LLD_VER=""
+            for p in /usr/bin/ld.lld-*; do
+              v=${p##*/ld.lld-}
+              case "$v" in ''|*[!0-9]*) continue ;; esac
+              [ -f "$p" ] && [ -x "$p" ] || continue
+              if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
+            done
+            if [ -n "$LLD_VER" ]; then
+              LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
+              mkdir -p "$LLD_DIR" || true
+              for t in ld.lld lld lld-link wasm-ld; do
+                if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                   [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                  ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                fi
+              done
+              if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
+                PATH="$LLD_DIR:$PATH"
+                echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
+                echo "Reusing preinstalled lld-$LLD_VER for ld.lld (skipping apt-get)"
+              else
+                rm -rf "$LLD_DIR"
+              fi
+            fi
+          fi
+          ld.lld --version >/dev/null 2>&1 || MISSING="$MISSING lld"
           if [ -n "$MISSING" ]; then
             sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 -o DPkg::Lock::Timeout=30
             sudo apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=30 $MISSING
@@ -759,7 +789,37 @@ jobs:
         run: |
           MISSING=""
           command -v clang >/dev/null 2>&1 || MISSING="$MISSING clang"
-          command -v ld.lld >/dev/null 2>&1 || MISSING="$MISSING lld"
+          if ! ld.lld --version >/dev/null 2>&1; then
+            # The runner image ships a versioned lld-NN (/usr/bin/ld.lld-NN) without the
+            # unversioned links the 5 KB `lld` metapackage adds; link the newest working
+            # one into a runner-temp PATH entry instead of paying apt-get update +
+            # install (~15 s) for those links. Anything unusable falls back to apt-get.
+            LLD_VER=""
+            for p in /usr/bin/ld.lld-*; do
+              v=${p##*/ld.lld-}
+              case "$v" in ''|*[!0-9]*) continue ;; esac
+              [ -f "$p" ] && [ -x "$p" ] || continue
+              if [ -z "$LLD_VER" ] || [ "$v" -gt "$LLD_VER" ]; then LLD_VER=$v; fi
+            done
+            if [ -n "$LLD_VER" ]; then
+              LLD_DIR="${RUNNER_TEMP:-/tmp}/pion-lld-bin"
+              mkdir -p "$LLD_DIR" || true
+              for t in ld.lld lld lld-link wasm-ld; do
+                if { [ "$t" = ld.lld ] || ! command -v "$t" >/dev/null 2>&1; } &&
+                   [ -f "/usr/bin/$t-$LLD_VER" ] && [ -x "/usr/bin/$t-$LLD_VER" ]; then
+                  ln -sf "/usr/bin/$t-$LLD_VER" "$LLD_DIR/$t" || true
+                fi
+              done
+              if (PATH="$LLD_DIR:$PATH"; ld.lld --version) >/dev/null 2>&1; then
+                PATH="$LLD_DIR:$PATH"
+                echo "$LLD_DIR" >> "${GITHUB_PATH:-/dev/null}"
+                echo "Reusing preinstalled lld-$LLD_VER for ld.lld (skipping apt-get)"
+              else
+                rm -rf "$LLD_DIR"
+              fi
+            fi
+          fi
+          ld.lld --version >/dev/null 2>&1 || MISSING="$MISSING lld"
           for pkg in libssl-dev libsqlite3-dev sqlite3; do
             [ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" = "install ok installed" ] || MISSING="$MISSING $pkg"
           done
@@ -790,6 +850,10 @@ jobs:
         env:
           PION_REQUIRE_SANITIZERS: "1"
           PION_QBE_CHECK: "1"
+          # p124_arm64_win: skip the seed.ssa arm64_win cross-compile (~20 s). Linux
+          # x86_64 E2E already runs it on every PR/queue run and Windows ARM64
+          # bootstraps arm64_win natively; the fixtures and hello.pion still run here.
+          P124_SKIP_SEED: "1"
         run: |
           ulimit -c 0
           sh scripts/test-linux.sh --e2e-only
