@@ -64,6 +64,7 @@ static struct {
 	{ Oumulh,  Kl, "umulh %=, %0, %1" },
 	{ Octz,    Ki, "rbit %=, %0\n\tclz\t%=, %=" },
 	{ Oclz,    Ki, "clz %=, %0" },
+	{ Obswap,  Ki, "rev %=, %0" },
 	{ Odiv,    Ki, "sdiv %=, %0, %1" },
 	{ Odiv,    Ka, "fdiv %=, %0, %1" },
 	{ Oudiv,   Ki, "udiv %=, %0, %1" },

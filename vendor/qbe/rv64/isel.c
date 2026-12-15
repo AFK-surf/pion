@@ -242,6 +242,43 @@ selbitcount(Ins i, Fn *fn)
 		sel(v[j], fn);
 }
 
+/* Baseline RV64GC has no Zbb rev8: lower bswap to SWAR swaps on 64
+ * bits. Swapping the bytes, then the halfwords, of each word reverses
+ * both words in place (the masks keep the words apart), which is the
+ * w result in the low word (of extuw x: the steps are l operations);
+ * l also swaps the two words. */
+static void
+selbswap(Ins i, Fn *fn)
+{
+	static const int64_t mask[2] = {
+		0x00ff00ff00ff00ffLL, 0x0000ffff0000ffffLL
+	};
+	Ins v[24];
+	int n, j, sh;
+	Ref x, a, b;
+
+	n = 0;
+	x = i.arg[0];
+	if (!KWIDE(i.cls))
+		x = bitop(v, &n, Oextuw, x, R, fn);
+	for (j=0, sh=8; j<2; j++, sh*=2) {
+		a = bitop(v, &n, Oshr, x, getcon(sh, fn), fn);
+		a = bitop(v, &n, Oand, a, getcon(mask[j], fn), fn);
+		b = bitop(v, &n, Oand, x, getcon(mask[j], fn), fn);
+		b = bitop(v, &n, Oshl, b, getcon(sh, fn), fn);
+		x = bitop(v, &n, Oor, a, b, fn);
+	}
+	if (KWIDE(i.cls)) {
+		a = bitop(v, &n, Oshr, x, getcon(32, fn), fn);
+		b = bitop(v, &n, Oshl, x, getcon(32, fn), fn);
+		x = bitop(v, &n, Oor, a, b, fn);
+	}
+	v[n++] = (Ins){.op = Ocopy, .cls = i.cls, .to = i.to, .arg = {x, R}};
+	assert(n <= (int)(sizeof v / sizeof v[0]));
+	for (j=n-1; j>=0; j--)
+		sel(v[j], fn);
+}
+
 static void
 sel(Ins i, Fn *fn)
 {
@@ -250,6 +287,10 @@ sel(Ins i, Fn *fn)
 
 	if (i.op == Octz || i.op == Oclz) {
 		selbitcount(i, fn);
+		return;
+	}
+	if (i.op == Obswap) {
+		selbswap(i, fn);
 		return;
 	}
 

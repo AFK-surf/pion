@@ -11,7 +11,8 @@ set -eu
 #      `After GCM` snapshot with the strict checker (`qbe-tv --trace`):
 #      0 rejected; opt_suite also 0 skipped; then swap a `jnz` of every
 #      opt_suite function after GCM: all rejected; the trace of
-#      tests/e2e/p85_ror_bitops/rotfuse.ssa (rotate idioms) validates in full;
+#      tests/e2e/p85_ror_bitops/rotfuse.ssa (rotate idioms) and of
+#      tests/e2e/qbe_bswap_bytes/bswap.ssa (byte swaps) validate in full;
 #   3. `qbe-tv --pair` on tests/tv/good (correct rewrites): all validated;
 #   4. `qbe-tv --pair` on tests/tv/adversarial (miscompilations): every
 #      pair rejected;
@@ -99,6 +100,22 @@ if [ "$RC" -ne 0 ] || [ "$(printf '%s' "$SUM" | sed -n 's/.*rejected=\([0-9]*\).
   || [ "$(printf '%s' "$SUM" | sed -n 's/.*skipped=\([0-9]*\).*/\1/p')" != 0 ]; then
   printf '%s\n' "$OUT" | grep -v '^VALIDATED ' >&2 || true
   echo "FAIL: rotate-idiom trace not fully validated" >&2
+  exit 1
+fi
+
+# Byte swaps (tests/e2e/qbe_bswap_bytes/bswap.ssa): the front end reads `bswap`
+# as its shift / mask definition, so the whole trace validates.
+"$QBE" -d MG -o /dev/null "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/bswap.ssa" 2> "$WORK/bswap.mg"
+set +e
+OUT=$("$TV" --trace "$WORK/bswap.mg" --strict)
+RC=$?
+set -e
+SUM=$(printf '%s\n' "$OUT" | tail -1)
+echo "bswap: $SUM"
+if [ "$RC" -ne 0 ] || [ "$(printf '%s' "$SUM" | sed -n 's/.*rejected=\([0-9]*\).*/\1/p')" != 0 ] \
+  || [ "$(printf '%s' "$SUM" | sed -n 's/.*skipped=\([0-9]*\).*/\1/p')" != 0 ]; then
+  printf '%s\n' "$OUT" | grep -v '^VALIDATED ' >&2 || true
+  echo "FAIL: bswap trace not fully validated" >&2
   exit 1
 fi
 

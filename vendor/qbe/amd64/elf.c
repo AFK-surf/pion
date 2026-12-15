@@ -1510,6 +1510,21 @@ emitins(Ins i, EF *e)
 		break;
 	}
 
+	case Obswap: {
+		/* bswap r32/r64: [REX.W|REX.B] 0F C8+rd (2-address: copy the
+		 * source first, a still-live source register stays intact). */
+		uint8_t d;
+		assert(isreg(i.to));
+		if (!req(i.to, i.arg[0]))
+			emitcopy(i.to, i.arg[0], i.cls, e);
+		d = hw_reg(i.to.val);
+		if (is64 || (d & 8))
+			emit_u8((uint8_t)(0x40u | (is64 ? 0x08u : 0u) | (d >> 3)));
+		emit_u8(0x0f);
+		emit_u8((uint8_t)(0xc8u + (d & 7u)));
+		break;
+	}
+
 	case Oxbsf:
 	case Oxbsr: {
 		/* bsf/bsr r, r/m: [REX.W] 0F BC/BD /r */

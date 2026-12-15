@@ -1593,6 +1593,12 @@ me_emitins(Ins *i, ME *e)
 			| (greg(i->to.val) << 5) | greg(i->to.val));
 		break;
 
+	case Obswap:
+		/* rev wd, wn (0x5ac00800) / rev xd, xn (0xdac00c00) */
+		emit_u32((sf ? 0xdac00c00u : 0x5ac00800u)
+			| (greg(i->arg[0].val) << 5) | greg(i->to.val));
+		break;
+
 	case Oclz:
 		/* clz rd, rn */
 		emit_u32(0x5ac01000u | (sf << 31)
