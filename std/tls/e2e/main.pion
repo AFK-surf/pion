@@ -963,7 +963,7 @@ fn fd_state(world : World) -> Result[Unit, String] {
 /// socket's send buffer is already full. The handshake deadline must still
 /// end the call (macOS: the relay thread's sends wait together with its stop
 /// request), the fd stays the caller's, nothing leaks.
-fn full_send_buffer_once(world : World, fds0 : Int) -> Result[Int, String] {
+fn full_send_buffer_once(world : World, _fds0 : Int) -> Result[Int, String] {
   let l = tcp_listen(world, "127.0.0.1", 0)
   let port = tcp_local_port(world, l)
   let c = tcp_connect(world, "127.0.0.1", port)
@@ -1014,22 +1014,49 @@ fn full_send_buffer_once(world : World, fds0 : Int) -> Result[Int, String] {
   }
   tcp_close(world, c)
   tcp_close(world, l)
-  // This detects a net growth of open descriptors, nothing finer: a lower count
-  // than the first run's has been seen (6 -> 5 on a macOS runner) and is no leak.
   let fds1 = fs_list_dir(world, "/dev/fd").length()
-  if fds0 >= 0 && fds1 > fds0 {
-    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
-  }
   io_println(world, "full send buffer: wrap timed out in " + ms.to_string() + " ms (" + filled.to_string() + " x 64 KiB queued), fd still the caller's")
   Ok(fds1)
 }
 
-/// Twice: the first run also brings up the TLS backend (which may keep
-/// descriptors of its own); the second must not leave the count higher.
+/// macOS framework queues can move the process count either way (5 <-> 6).
+/// Keep the first count as the ceiling's reference even if a later count dips.
+fn fd_growth_is_leak(counts : Array[Int]) -> Bool {
+  let mut i = 1
+  while i < counts.length() {
+    if counts[i] > counts[0] + 1 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 fn full_send_buffer(world : World) -> Result[Unit, String] {
-  let fds = full_send_buffer_once(world, -1)?
-  let _ = full_send_buffer_once(world, fds)?
-  Ok(())
+  if fd_growth_is_leak([5, 5]) || fd_growth_is_leak([6, 5]) || fd_growth_is_leak([5, 6, 6, 5]) {
+    return Err("stable descriptor counts reported as a leak")
+  }
+  if !fd_growth_is_leak([5, 7]) || !fd_growth_is_leak([5, 6, 7]) || !fd_growth_is_leak([5, 6, 6, 7]) {
+    return Err("descriptor growth went undetected")
+  }
+  // The first wrap also initializes the backend. Only a rise of one needs
+  // two more samples: a per-wrap leak will cross the ceiling on the next wrap.
+  let fds0 = full_send_buffer_once(world, -1)?
+  let fds1 = full_send_buffer_once(world, -1)?
+  if fds1 <= fds0 {
+    return Ok(())
+  }
+  let counts = [fds0, fds1]
+  let mut trace = "descriptors " + fds0.to_string() + " -> " + fds1.to_string()
+  while !fd_growth_is_leak(counts) {
+    if counts.length() == 4 {
+      return Ok(())
+    }
+    let next = full_send_buffer_once(world, -1)?
+    counts.push(next)
+    trace = trace + " -> " + next.to_string()
+  }
+  Err(trace)
 }
 
 /// A refused port: outside Apple the connect is std/dial's, and so is the

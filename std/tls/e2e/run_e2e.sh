@@ -21,7 +21,19 @@ if [ -z "${TLS_VERSIONS:-}" ]; then
 fi
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+pending=
+cleanup() {
+  trap '' HUP INT TERM
+  for entry in $pending; do
+    kill "${entry%%:*}" 2>/dev/null || :
+  done
+  for entry in $pending; do
+    wait "${entry%%:*}" 2>/dev/null || :
+  done
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 cat > "$TMP/req.cnf" <<'CNFEOF'
 [req]
@@ -48,6 +60,13 @@ import json, os, socket, ssl, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from loopback import loopback_listener
 cert, key, maxver, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+# MSYS2 can terminate native Python without running its signal handler.
+# The supervisor alone holds the write end until the server has exited.
+def watch_parent():
+    if not os.read(0, 1):
+        os._exit(1)
+threading.Thread(target=watch_parent, daemon=True).start()
+
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -248,40 +267,100 @@ sys.exit(0 if (handshake_failures == 2 and not badchunk_waited) else 1)
 PYEOF
 
 echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
-for VER in $TLS_VERSIONS; do
-  echo "=== std/tls e2e: server max TLS $VER ==="
-  rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 16; echo $? > "$TMP/server.rc"; } | {
-    if read PORT STALL_PORT && [ -n "$PORT" ]; then
-      PORT="$(printf '%s' "$PORT" | tr -d '\r')"
-      STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
-      if command -v cygpath >/dev/null 2>&1; then
-        CERT_ENV="$(cygpath -w "$TMP/cert.pem")"
-      else
-        CERT_ENV="$TMP/cert.pem"
-      fi
-      set +e
-      SSL_CERT_FILE="$CERT_ENV" "$TMP/tls_e2e" "$PORT" "TLSv$VER" "$STALL_PORT"
-      echo $? > "$TMP/client.rc"
-      set -e
-    else
-      echo "FAIL: server did not report a port" >&2
-    fi
-    cat
-  }
-  SRV_RC="$(cat "$TMP/server.rc" 2>/dev/null || echo missing)"
-  CLI_RC="$(cat "$TMP/client.rc" 2>/dev/null || echo missing)"
-  if [ "$SRV_RC" != 0 ] || [ "$CLI_RC" != 0 ]; then
-    echo "FAIL: std/tls e2e against TLS $VER server (client rc=$CLI_RC, server rc=$SRV_RC)" >&2
-    exit 1
-  fi
-done
+# Use Python's pipes on Windows as well as Unix. One process owns both
+# children, including the case where the client fails before its first dial.
+cat > "$TMP/round.py" <<'PYEOF'
+import os, signal, subprocess, sys
+
+# Defer cancellation until Popen has returned a handle we can reap.
+starting = True
+cancelled = False
+def interrupted(signum, frame):
+    global cancelled
+    if starting:
+        cancelled = True
+    else:
+        raise SystemExit(1)
+
+root = os.path.dirname(os.path.abspath(__file__))
+cert = os.path.join(root, "cert.pem")
+version, client = sys.argv[1], sys.argv[2:]
+env = os.environ.copy()
+if sys.platform in ("msys", "cygwin"):
+    cert_env = subprocess.check_output(["cygpath", "-w", cert], text=True).strip()
+else:
+    cert_env = cert
+env["SIMCTL_CHILD_SSL_CERT_FILE" if client[0] == "xcrun" else "SSL_CERT_FILE"] = cert_env
+server = child = None
+signals = [signal.SIGINT, signal.SIGTERM]
+if hasattr(signal, "SIGHUP"):
+    signals.append(signal.SIGHUP)
+for sig in signals:
+    signal.signal(sig, interrupted)
+try:
+    server = subprocess.Popen([sys.executable, "-B", os.path.join(root, "server.py"),
+                               cert, os.path.join(root, "key.pem"), version, "16"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    starting = False
+    if cancelled:
+        sys.exit(1)
+    ports = server.stdout.readline().decode().split()
+    if len(ports) != 2:
+        sys.exit("FAIL: server did not report a port")
+    starting = True
+    child = subprocess.Popen(client + [ports[0], "TLSv" + version, ports[1]], env=env)
+    starting = False
+    if cancelled:
+        sys.exit(1)
+    if child.wait() and server.poll() is None:
+        server.terminate()
+    sys.stdout.buffer.write(server.stdout.read())
+    server.wait()
+    if child.returncode or server.returncode:
+        sys.exit("FAIL: std/tls e2e against TLS %s server (client rc=%s, server rc=%s)" %
+                 (version, child.returncode, server.returncode))
+finally:
+    for sig in signals:
+        signal.signal(sig, signal.SIG_IGN)
+    for proc in (child, server):
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+PYEOF
+
+round() {
+  # The group shell waits on a known PID so a signal interrupts wait even
+  # while the server is blocked in accept.
+  cancelled=0
+  trap 'cancelled=1' HUP INT TERM
+  "$PYTHON" "$TMP/round.py" "$@" &
+  round_pid=$!
+  trap 'stop_round' HUP INT TERM
+  if [ "$cancelled" = 1 ]; then stop_round; fi
+  wait "$round_pid"
+  trap 'exit 1' HUP INT TERM
+}
+
+stop_round() {
+  trap '' HUP INT TERM
+  kill "$round_pid" 2>/dev/null || :
+  wait "$round_pid" || :
+  exit 1
+}
+
+host_round() {
+  echo "=== std/tls e2e: server max TLS $1 ==="
+  round "$1" "$TMP/tls_e2e"
+}
+
+coexist() {
 # Regression test: std/tls and std/http must not transitively pull in std/json.
 # Verify directly via PION_CAS_TRACE on standalone consumers of std/tls and std/http
 # (no `json` package compiled/loaded in the dependency graph), and confirm that
 # depending on std/tls or std/http alongside an external `json` package checks
 # cleanly without any split-identity diagnostic note.
-COEX="$TMP/coexist"
+COEX="$work"
+export PION_CACHE_DIR="$COEX/cas"
 mkdir -p "$COEX/ext_json" "$COEX/app_tls" "$COEX/app_http" "$COEX/app_tls_only" "$COEX/app_http_only" "$COEX/cas"
 TLS_DIR="$(CDPATH= cd -- "$HERE/.." && pwd)"
 HTTP_DIR="$(CDPATH= cd -- "$HERE/../../http" && pwd)"
@@ -323,7 +402,7 @@ fn main() -> Unit {
 }
 COEXEOF
 for PKG in "$COEX/app_tls_only" "$COEX/app_http_only"; do
-  TRACE="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$COEX/cas" "$PIONC" build -o "$COEX/out_bin" "$PKG" 2>&1)"
+  TRACE="$(PION_CAS_TRACE=1 "$PIONC" build -o "$COEX/${PKG##*/}_bin" "$PKG" 2>&1)" || { echo "$TRACE" >&2; exit 1; }
   if ! printf '%s' "$TRACE" | grep -q 'pkg=http '; then
     echo "FAIL: expected PION_CAS_TRACE to report pkg=http for $PKG: $TRACE" >&2
     exit 1
@@ -398,6 +477,9 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+}
+
+checks() {
 # Every public entry point that takes a peer host name runs the host check
 # first, with tls_check_host's error, and reports a missing backend before
 # connecting. The tables in main.pion (bad hosts) and probe/main.pion (backend
@@ -430,9 +512,9 @@ done
 # the only dynamic dependency is libSystem, and a framework table that cannot be
 # completed makes every entry point fail with the same error, without leaks.
 if [ "$(uname -s)" = Darwin ]; then
-  "$PIONC" diag deps --allow /usr/lib/libSystem.B.dylib "$TMP/tls_e2e" > "$TMP/deps.txt" 2>&1 || {
+  "$PIONC" diag deps --allow /usr/lib/libSystem.B.dylib "$TMP/tls_e2e" > "$work/deps.txt" 2>&1 || {
     echo "FAIL: a std/tls program links more than libSystem on macOS:" >&2
-    cat "$TMP/deps.txt" >&2
+    cat "$work/deps.txt" >&2
     exit 1
   }
   for SYM in nw_connection_create kSecAttrKeyType CFRelease _nw_parameters_configure_protocol_default_configuration; do
@@ -444,50 +526,79 @@ if [ "$(uname -s)" = Darwin ]; then
   echo "std/tls macOS: only libSystem linked; framework load failure handled (4 symbols: a function, a data constant, a CoreFoundation function, a global block)"
 fi
 
+}
+
+ios_link() {
 # iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its
 # platform. Built and linked only (no simulator is booted here); `PION_TLS_IOS_SIM_RUN=1` also runs the Simulator
 # build in a booted simulator (`xcrun simctl spawn`, the device `PION_TLS_IOS_SIM_DEVICE`, default `booted`) against
 # the same local server, as the rounds above.
-if [ "$(uname -s)" = Darwin ]; then
-  for T in ios_sim_arm64 ios_arm64; do
-    case "$T" in ios_sim_arm64) SDK=iphonesimulator WANT=IOSSIMULATOR ;; *) SDK=iphoneos WANT=IOS ;; esac
-    if ! xcrun --sdk "$SDK" --show-sdk-path >/dev/null 2>&1; then
-      if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-        echo "FAIL: $SDK SDK missing on the macOS runner" >&2
-        exit 1
-      fi
-      echo "NOTE: $SDK SDK not installed; skipping the $T std/tls link check"
-      continue
-    fi
-    "$PIONC" build --target "$T" -o "$TMP/tls_e2e_$T" "$HERE"
-    PLAT="$(xcrun vtool -show-build "$TMP/tls_e2e_$T" | awk '$1 == "platform" { print $2; exit }')"
-    if [ "$PLAT" != "$WANT" ]; then
-      echo "FAIL: std/tls e2e for $T is platform '$PLAT', expected $WANT" >&2
+  T=$1
+  case "$T" in ios_sim_arm64) SDK=iphonesimulator WANT=IOSSIMULATOR ;; *) SDK=iphoneos WANT=IOS ;; esac
+  if ! xcrun --sdk "$SDK" --show-sdk-path >/dev/null 2>&1; then
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      echo "FAIL: $SDK SDK missing on the macOS runner" >&2
       exit 1
     fi
-    echo "std/tls links for $T (platform $PLAT, $(wc -c < "$TMP/tls_e2e_$T" | tr -d ' ') B)"
-  done
-  if [ "${PION_TLS_IOS_SIM_RUN:-0}" = 1 ] && [ -f "$TMP/tls_e2e_ios_sim_arm64" ]; then
-    codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
+    echo "NOTE: $SDK SDK not installed; skipping the $T std/tls link check"
+    return 0
+  fi
+  PION_CACHE_DIR="$work/cas" "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
+  PLAT="$(xcrun vtool -show-build "$work/tls_e2e_$T" | awk '$1 == "platform" { print $2; exit }')"
+  if [ "$PLAT" != "$WANT" ]; then
+    echo "FAIL: std/tls e2e for $T is platform '$PLAT', expected $WANT" >&2
+    exit 1
+  fi
+  echo "std/tls links for $T (platform $PLAT, $(wc -c < "$work/tls_e2e_$T" | tr -d ' ') B)"
+  if [ "$T" = ios_sim_arm64 ] && [ "${PION_TLS_IOS_SIM_RUN:-0}" = 1 ]; then
+    codesign --force --sign - "$work/tls_e2e_$T" >/dev/null
     VER="${TLS_VERSIONS%% *}"
-    rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 16; echo $? > "$TMP/server.rc"; } | {
-      if read PORT STALL_PORT && [ -n "$PORT" ]; then
-        PORT="$(printf '%s' "$PORT" | tr -d '\r')"
-        STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
-        set +e
-        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER" "$STALL_PORT"
-        echo $? > "$TMP/client.rc"
-        set -e
-      fi
-      cat
-    }
-    if [ "$(cat "$TMP/server.rc" 2>/dev/null)" != 0 ] || [ "$(cat "$TMP/client.rc" 2>/dev/null)" != 0 ]; then
-      echo "FAIL: std/tls e2e in the iOS Simulator" >&2
-      exit 1
-    fi
+    round "$VER" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$work/tls_e2e_$T"
     echo "std/tls e2e PASSED in the iOS Simulator (server max TLS $VER)"
   fi
+}
+
+android_link() {
+  T=$1
+  PION_CACHE_DIR="$work/cas" "$PIONC" build --target "$T" -o "$work/tls_e2e_$T" "$HERE"
+  if [ ! -s "$work/tls_e2e_$T" ]; then
+    echo "FAIL: std/tls binary empty for $T" >&2
+    exit 1
+  fi
+  echo "[SUMMARY] std/tls android_cross_link target=$T bytes=$(wc -c < "$work/tls_e2e_$T" | tr -d ' ')"
+}
+
+# Each group runs with errexit outside a conditional. Reap in launch order
+# so diagnostics are contiguous and stable regardless of completion order.
+start() {
+  work="$TMP/$1"
+  mkdir "$work"
+  shift
+  cancelled=0
+  trap 'cancelled=1' HUP INT TERM
+  (
+    set -eu
+    trap 'echo $? > "$work/status"' EXIT
+    trap 'exit 1' HUP INT TERM
+    export TMPDIR="$work"
+    "$@"
+  ) >"$work/log" 2>&1 &
+  pending="${pending:+$pending }$!:${work##*/}"
+  trap 'exit 1' HUP INT TERM
+  if [ "$cancelled" = 1 ]; then exit 1; fi
+}
+
+n=0
+for VER in $TLS_VERSIONS; do
+  n=$((n + 1))
+  start "tls$n" host_round "$VER"
+done
+start checks checks
+start coexist coexist
+if [ "$(uname -s)" = Darwin ]; then
+  for T in ios_sim_arm64 ios_arm64; do
+    start "$T" ios_link "$T"
+  done
 fi
 
 # Android (`[link.android]`): verify `android_arm64` / `android_x64` cross-compilation
@@ -508,15 +619,25 @@ if [ -n "$NDK_DIR" ]; then
 fi
 if [ -n "$NDK_CLANG" ]; then
   for T in android_arm64 android_x64; do
-    "$PIONC" build --target "$T" -o "$TMP/tls_e2e_$T" "$HERE"
-    if [ ! -s "$TMP/tls_e2e_$T" ]; then
-      echo "FAIL: std/tls binary empty for $T" >&2
-      exit 1
-    fi
-    echo "[SUMMARY] std/tls android_cross_link target=$T bytes=$(wc -c < "$TMP/tls_e2e_$T" | tr -d ' ')"
+    start "$T" android_link "$T"
   done
 else
   echo "[SUMMARY] std/tls android_cross_link=skipped reason=no-supported-host-ndk"
 fi
 
+failed=0
+for entry in $pending; do
+  work="$TMP/${entry#*:}"
+  rc=0
+  wait "${entry%%:*}" || rc=$?
+  pending=${pending#"$entry"}
+  pending=${pending# }
+  cat "$work/log"
+  status=$(cat "$work/status" 2>/dev/null || echo missing)
+  if [ "$rc" != 0 ] || [ "$status" != 0 ]; then
+    echo "FAIL: std/tls ${entry#*:} (wait=$rc, status=$status)" >&2
+    failed=1
+  fi
+done
+[ "$failed" = 0 ] || exit 1
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"
