@@ -751,6 +751,147 @@ static int run_sub_lvm_trim(void) {
     return 0;
 }
 
+/* CPU-only (PION_PROF_MODES=1) against CPU + alloc (3) and CPU + RC (5) on
+ * the same work: pion_rt.c does not call the alloc / RC hooks of a mode that
+ * is off (pion_prof_hook_entries counts every call it makes), large blocks
+ * still carry their reserved bytes, and the active modes follow the report
+ * (cleared by a flush, restored by the reset that opens the next one). */
+static uint32_t active_modes(void) {
+    return __atomic_load_n(&pion_prof_active_modes, __ATOMIC_ACQUIRE);
+}
+
+#if defined(__SANITIZE_ADDRESS__)
+#define TEST_NO_SLAB 1 /* the runtime turns its slab off under ASan: every block is large */
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define TEST_NO_SLAB 1
+#endif
+#endif
+
+#define CPU_GATE_ROUNDS 1000
+#define CPU_GATE_ARRAYS 100
+
+static int run_sub_cpu_gate(void) {
+    uint32_t m = active_modes();
+    assert(m == PION_PROF_CPU || m == (PION_PROF_CPU | PION_PROF_ALLOC) ||
+           m == (PION_PROF_CPU | PION_PROF_RC));
+    pion_prof_flush();
+    assert(active_modes() == 0u);
+    pion_prof_reset();
+    assert(active_modes() == m);
+    pion_prof_resume();
+    pion_prof_pause();
+    assert(active_modes() == m);
+    pion_prof_resume();
+    assert(active_modes() == m);
+    uint64_t h0[4], h1[4], d[4];
+    pion_prof_hook_entries(h0);
+    for (int i = 0; i < CPU_GATE_ROUNDS; i++) {
+        void *o = pion_prof_alloc_site(24u, PION_TAG_STRUCT, NULL, 7001ULL);
+        void *u = pion_prof_alloc_uninit_site(24u, PION_TAG_STRUCT, NULL, 7004ULL);
+        pion_prof_rc_inc_site(o, 7002ULL);
+        pion_rc_inc(o);
+        pion_prof_rc_dec_site(o, 7003ULL);
+        pion_rc_dec(o);
+        pion_rc_dec(o);
+        pion_rc_dec(u);
+    }
+    for (int i = 0; i < CPU_GATE_ARRAYS; i++) {
+        void *arr = pion_arr_new(0, 0); /* grows its buffer through the slab backing path */
+        for (int64_t j = 0; j < 64; j++) pion_arr_push(arr, j);
+        pion_rc_dec(arr);
+    }
+    pion_prof_hook_entries(h1);
+    for (int i = 0; i < 4; i++) d[i] = h1[i] - h0[i];
+    if (m == PION_PROF_CPU) {
+        assert(d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0);
+    } else if (m & PION_PROF_ALLOC) {
+#ifndef TEST_NO_SLAB
+        assert(d[0] >= 2u * CPU_GATE_ROUNDS + CPU_GATE_ARRAYS && d[1] == d[0]);
+#endif
+        assert(d[2] > 0 && d[3] == 0);
+    } else {
+        assert(d[0] == 0 && d[1] == 0 && d[2] == 0);
+        assert(d[3] >= 8u * CPU_GATE_ROUNDS + 2u * CPU_GATE_ARRAYS);
+    }
+    void *keep = pion_alloc(g_lvm_payloads[0], PION_TAG_STRUCT, NULL);
+    void *gone = pion_alloc_uninit(g_lvm_payloads[1], PION_TAG_STRUCT, NULL);
+    pion_rc_dec(gone);
+    (void)keep;
+    return 0;
+}
+
+/* A flush racing the retirement of a slab object A and then a large object B
+ * (retained alloc mode): the main thread retires them as soon as the flushing
+ * thread has turned the hooks off, which it does with the retained table
+ * locked for its snapshot, so the report holds both (never {A} alone). */
+static _Atomic int g_race_flushed = 0;
+
+static void *flush_thread(void *arg) {
+    (void)arg;
+    pion_prof_flush();
+    atomic_store_explicit(&g_race_flushed, 1, memory_order_release);
+    return NULL;
+}
+
+static int run_sub_flush_race(void) {
+    void *a = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+    void *b = pion_alloc(g_lvm_payloads[0], PION_TAG_BYTES, NULL);
+    pthread_t t;
+    assert(pthread_create(&t, NULL, flush_thread, NULL) == 0);
+    while (active_modes() != 0u && !atomic_load_explicit(&g_race_flushed, memory_order_acquire)) {
+    }
+    pion_rc_dec(a);
+    pion_rc_dec(b);
+    assert(pthread_join(t, NULL) == 0);
+    return 0;
+}
+
+/* A reset + resume while an earlier flush is still writing its report (modes
+ * 3): the flush must not turn the new window's hooks off afterwards. The flush
+ * stops right after releasing its control lock (pion_prof_flush_for_test)
+ * while the main thread resets and resumes. */
+#define FLUSH_RESET_OBJS 10
+
+static _Atomic int g_sync_hit = 0;
+static _Atomic int g_sync_go = 0;
+
+static void flush_sync_cb(void) {
+    atomic_store_explicit(&g_sync_hit, 1, memory_order_release);
+    while (!atomic_load_explicit(&g_sync_go, memory_order_acquire)) {
+    }
+}
+
+static void *flush_sync_thread(void *arg) {
+    (void)arg;
+    pion_prof_flush_for_test(flush_sync_cb);
+    return NULL;
+}
+
+static int run_sub_flush_reset(void) {
+    pthread_t t;
+    assert(pthread_create(&t, NULL, flush_sync_thread, NULL) == 0);
+    while (!atomic_load_explicit(&g_sync_hit, memory_order_acquire)) {
+    }
+    assert(active_modes() == 0u);
+    pion_prof_reset();
+    pion_prof_resume();
+    atomic_store_explicit(&g_sync_go, 1, memory_order_release);
+    assert(pthread_join(t, NULL) == 0);
+    assert(active_modes() == (PION_PROF_CPU | PION_PROF_ALLOC));
+    uint64_t h0[4], h1[4];
+    pion_prof_hook_entries(h0);
+    for (int i = 0; i < FLUSH_RESET_OBJS; i++) {
+        void *o = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+        pion_rc_dec(o);
+    }
+    pion_prof_hook_entries(h1);
+#ifndef TEST_NO_SLAB
+    assert(h1[0] - h0[0] == FLUSH_RESET_OBJS && h1[1] - h0[1] == FLUSH_RESET_OBJS);
+#endif
+    return 0; /* the exit flush reports the new window */
+}
+
 /* ============================================================================
  * Sub-test 4: Window control (pause / resume / reset)
  * ============================================================================ */
@@ -931,6 +1072,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-sites-overflow") == 0) return run_sub_sites_overflow();
         if (strcmp(argv[1], "--sub-hw-window") == 0) return run_sub_hw_window();
         if (strcmp(argv[1], "--sub-hw-two-windows") == 0) return run_sub_hw_two_windows();
+        if (strcmp(argv[1], "--sub-cpu-gate") == 0) return run_sub_cpu_gate();
+        if (strcmp(argv[1], "--sub-flush-race") == 0) return run_sub_flush_race();
+        if (strcmp(argv[1], "--sub-flush-reset") == 0) return run_sub_flush_reset();
         return 2;
     }
 
@@ -1192,7 +1336,90 @@ int main(int argc, char **argv) {
         printf("[14/14] large-VM reserved bytes: cached blocks stay reserved, reuse not recounted, evict + trim release: PASS\n");
     }
 #endif
-    printf("ALL 14/14 test_prof CHECKS PASSED\n");
+    {
+        ParsedProf cpu;
+        ParsedProf cpu_alloc;
+        ParsedProf cpu_rc;
+        snprintf(path, sizeof(path), "/tmp/pion_prof_t15_%ld.raw", (long)getpid());
+        unlink(path);
+        run_child(argv[0], "--sub-cpu-gate", path, "1", "997", "1", "0", 0);
+        parse_prof_file(path, &cpu);
+        unlink(path);
+        run_child(argv[0], "--sub-cpu-gate", path, "3", "997", "1", "0", 0);
+        parse_prof_file(path, &cpu_alloc);
+        unlink(path);
+        run_child(argv[0], "--sub-cpu-gate", path, "5", "997", "1", "0", 0);
+        parse_prof_file(path, &cpu_rc);
+        unlink(path);
+        assert(cpu.saw_meta2 && cpu.modes == PION_PROF_CPU);
+        assert(cpu_alloc.saw_meta2 && cpu_alloc.modes == (PION_PROF_CPU | PION_PROF_ALLOC));
+        /* CPU-only: no alloc, retire, backing or RC event and no site reaches the report. */
+        for (int t = 0; t < 32; t++) {
+            assert(cpu.tag_alloc_cnt[t] == 0 && cpu.tag_free_cnt[t] == 0);
+            assert(cpu.tag_rc_inc[t] == 0 && cpu.tag_rc_dec[t] == 0 && cpu.tag_rc_destroy[t] == 0);
+            assert(cpu.tag_rc_atomic_inc[t] == 0 && cpu.tag_rc_atomic_dec[t] == 0);
+            assert(cpu.tag_rc_immortal[t] == 0);
+        }
+        assert(cpu.site_lines == 0 && cpu.backing_alloc_count == 0);
+        assert(cpu.stack_alloc_lines == 0 && cpu.stack_alloc_rt_lines == 0);
+        assert(cpu.stack_rc_lines == 0 && cpu.stack_rc_rt_lines == 0 && cpu.stack_backing_lines == 0);
+        /* Control: alloc mode on the same work counts every object and the
+         * alloc site, while RC (off in both) stays silent. */
+        assert(cpu_alloc.tag_alloc_cnt[PION_TAG_STRUCT] == 2 * CPU_GATE_ROUNDS + 2);
+        assert(cpu_alloc.tag_free_cnt[PION_TAG_STRUCT] == 2 * CPU_GATE_ROUNDS + 1);
+        assert(cpu_alloc.tag_alloc_cnt[PION_TAG_ARRAY] == CPU_GATE_ARRAYS);
+        assert(cpu_alloc.tag_free_cnt[PION_TAG_ARRAY] == CPU_GATE_ARRAYS);
+        assert(cpu_alloc.site_lines == 2 && cpu_alloc.backing_alloc_count > 0);
+        for (int i = 0; i < 2; i++) {
+            assert(cpu_alloc.site_ids[i] == 7001ULL || cpu_alloc.site_ids[i] == 7004ULL);
+            assert(cpu_alloc.site_ops[i] == 1 && cpu_alloc.site_counts[i] == CPU_GATE_ROUNDS);
+        }
+        for (int t = 0; t < 32; t++) {
+            assert(cpu_alloc.tag_rc_inc[t] == 0 && cpu_alloc.tag_rc_dec[t] == 0);
+            assert(cpu_alloc.tag_rc_destroy[t] == 0);
+        }
+        /* RC mode on the same work: every RC event, no alloc event or site of it. */
+        assert(cpu_rc.saw_meta2 && cpu_rc.modes == (PION_PROF_CPU | PION_PROF_RC));
+        assert(cpu_rc.tag_rc_inc[PION_TAG_STRUCT] == 2 * CPU_GATE_ROUNDS);
+        assert(cpu_rc.tag_rc_destroy[PION_TAG_STRUCT] == 2 * CPU_GATE_ROUNDS + 1);
+        assert(cpu_rc.backing_alloc_count == 0);
+        for (int t = 0; t < 32; t++) assert(cpu_rc.tag_alloc_cnt[t] == 0 && cpu_rc.tag_free_cnt[t] == 0);
+        for (int i = 0; i < cpu_rc.site_lines && i < 32; i++) assert(cpu_rc.site_ops[i] != 1);
+        /* Reserved bytes (large blocks included) do not depend on the modes. */
+        assert(cpu.peak_reserved_bytes > 0);
+        assert(cpu.reserved_bytes == cpu_alloc.reserved_bytes && cpu.reserved_bytes == cpu_rc.reserved_bytes);
+        assert(cpu.peak_reserved_bytes == cpu_alloc.peak_reserved_bytes &&
+               cpu.peak_reserved_bytes == cpu_rc.peak_reserved_bytes);
+        printf("[15/17] modes 1/3/5: pion_rt.c calls only the hooks of active modes, large reserved bytes "
+               "unchanged (reserved=%" PRIu64 " peak=%" PRIu64 "), active modes follow flush/reset: PASS\n",
+               cpu.reserved_bytes, cpu.peak_reserved_bytes);
+    }
+    {
+        snprintf(path, sizeof(path), "/tmp/pion_prof_t16_%ld.raw", (long)getpid());
+        unlink(path);
+        run_child(argv[0], "--sub-flush-race", path, "2", "997", "1", "1", 0);
+        parse_prof_file(path, &p);
+        unlink(path);
+        uint64_t live_a = p.tag_inuse_cnt[PION_TAG_STRUCT];
+        uint64_t live_b = p.tag_inuse_cnt[PION_TAG_BYTES];
+        assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == 1 && p.tag_alloc_cnt[PION_TAG_BYTES] == 1);
+        assert(live_a == 1 && live_b == 1);
+        printf("[16/17] flush racing slab-then-large retirement reports the live set at its "
+               "snapshot (A=%" PRIu64 " B=%" PRIu64 "): PASS\n", live_a, live_b);
+    }
+    {
+        snprintf(path, sizeof(path), "/tmp/pion_prof_t17_%ld.raw", (long)getpid());
+        unlink(path);
+        run_child(argv[0], "--sub-flush-reset", path, "3", "997", "1", "0", 0);
+        parse_prof_file(path, &p);
+        unlink(path);
+        assert(p.saw_meta2 && p.modes == (PION_PROF_CPU | PION_PROF_ALLOC));
+        assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == FLUSH_RESET_OBJS);
+        assert(p.tag_free_cnt[PION_TAG_STRUCT] == FLUSH_RESET_OBJS);
+        printf("[17/17] reset + resume during a flush keeps the new window's hooks "
+               "(struct alloc=free=%d): PASS\n", FLUSH_RESET_OBJS);
+    }
+    printf("ALL 17/17 test_prof CHECKS PASSED\n");
     return 0;
 }
 

@@ -1851,6 +1851,14 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, i
     return p;
 }
 
+#ifdef PION_PROF
+/* Hooks the run's modes do not record are skipped here, before the call:
+ * a CPU-only run (PION_PROF_MODES=1) pays no alloc/RC hook on the hot paths.
+ * Large blocks keep their hooks: their reserved bytes are tracked through them. */
+#define PION_PROF_ACTIVE(bit) \
+    __builtin_expect((__atomic_load_n(&pion_prof_active_modes, __ATOMIC_RELAXED) & (bit)) != 0u, 0)
+#endif
+
 static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes) {
 #if PION_USE_SLAB
     if (__builtin_expect(bytes <= PION_SLAB_MAX_TOTAL, 1)) {
@@ -1863,14 +1871,14 @@ static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes) {
             node = pion_slab_alloc_slow(s, cls);
         }
 #ifdef PION_PROF
-        pion_prof_on_backing_alloc(node, bytes);
+        if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) pion_prof_on_backing_alloc(node, bytes);
 #endif
         return node;
     }
 #endif
 #ifdef PION_PROF
     void *res = pion_slab_raw_alloc_slow(bytes, 0);
-    pion_prof_on_backing_alloc(res, bytes);
+    if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) pion_prof_on_backing_alloc(res, bytes);
     return res;
 #else
     return pion_slab_raw_alloc_slow(bytes, 0);
@@ -1887,7 +1895,7 @@ static inline __attribute__((always_inline)) void *pion_slab_raw_alloc_zero(size
 #endif
     void *p = pion_slab_raw_alloc_slow(bytes, 1);
 #ifdef PION_PROF
-    pion_prof_on_backing_alloc(p, bytes);
+    if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) pion_prof_on_backing_alloc(p, bytes);
 #endif
     return p;
 }
@@ -1915,7 +1923,7 @@ static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t
 static PION_NOINLINE PION_HOT void pion_slab_raw_free(void *ptr, size_t bytes, int is_frozen) {
     if (!ptr) return;
 #ifdef PION_PROF
-    pion_prof_on_backing_free(ptr, bytes);
+    if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) pion_prof_on_backing_free(ptr, bytes);
 #endif
 #if PION_USE_SLAB
     if (__builtin_expect(bytes <= PION_SLAB_MAX_TOTAL, 1)) {
@@ -2045,9 +2053,11 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
     hdr->flags = (uint16_t)(flags | extra_flags);
     hdr->drop_fn = drop_fn;
 #ifdef PION_PROF
-    void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
-    pion_prof_on_alloc((void *)(hdr + 1), payload_size, prof_alloc_bytes,
-                       raw_tag, prof_df, prof_is_large);
+    if (prof_is_large || PION_PROF_ACTIVE(PION_PROF_ALLOC)) {
+        void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
+        pion_prof_on_alloc((void *)(hdr + 1), payload_size, prof_alloc_bytes,
+                           raw_tag, prof_df, prof_is_large);
+    }
 #endif
     return (void *)(hdr + 1);
 }
@@ -2087,9 +2097,11 @@ static PION_NOINLINE PION_HOT void *pion_alloc_mt_slab(
         hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | extra_flags);
         hdr->drop_fn = drop_fn;
 #ifdef PION_PROF
-        void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
-        pion_prof_on_alloc((void *)(hdr + 1), payload_size, (size_t)pion_slab_sizes[cls],
-                           raw_tag, prof_df, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) {
+            void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
+            pion_prof_on_alloc((void *)(hdr + 1), payload_size, (size_t)pion_slab_sizes[cls],
+                               raw_tag, prof_df, 0);
+        }
 #endif
         return (void *)(hdr + 1);
     }
@@ -2159,9 +2171,11 @@ static inline PION_HOT void *pion_alloc_raw_fast(uint32_t payload_size, uint16_t
         hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | extra_flags);
         hdr->drop_fn = drop_fn;
 #ifdef PION_PROF
-        void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
-        pion_prof_on_alloc((void *)(hdr + 1), payload_size, (size_t)pion_slab_sizes[cls],
-                           raw_tag, prof_df, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_ALLOC)) {
+            void *prof_df = pion_prof_drop_key(raw_tag, extra_flags, drop_fn);
+            pion_prof_on_alloc((void *)(hdr + 1), payload_size, (size_t)pion_slab_sizes[cls],
+                               raw_tag, prof_df, 0);
+        }
 #endif
         return (void *)(hdr + 1);
 #if defined(__APPLE__)
@@ -2338,9 +2352,11 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
             prof_large = 0;
         }
 #endif
-        void *prof_df = pion_prof_drop_key(prof_tag, dflags, drop);
-        pion_prof_on_rc_destroy(prof_tag);
-        pion_prof_on_retire(obj, prof_bytes, prof_tag, prof_df, prof_large);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_destroy(prof_tag);
+        if (prof_large || PION_PROF_ACTIVE(PION_PROF_ALLOC)) {
+            void *prof_df = pion_prof_drop_key(prof_tag, dflags, drop);
+            pion_prof_on_retire(obj, prof_bytes, prof_tag, prof_df, prof_large);
+        }
     }
 #endif
 #if PION_USE_SLAB && !defined(PION_PROF)
@@ -2395,13 +2411,13 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
     if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
         hdr->local_rc++;
 #ifdef PION_PROF
-        pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_inc(hdr->type_tag, 0, 0);
 #endif
         return;
     }
     if (hdr->flags & PION_FLAG_IMMORTAL) {
 #ifdef PION_PROF
-        pion_prof_on_rc_inc(hdr->type_tag, 0, 1);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_inc(hdr->type_tag, 0, 1);
 #endif
         return;
     }
@@ -2415,7 +2431,7 @@ PION_NOINLINE PION_HOT void pion_rc_inc(void *obj) {
         atomic_fetch_add_explicit(&hdr->shared_rc, 1, memory_order_relaxed);
     }
 #ifdef PION_PROF
-    pion_prof_on_rc_inc(hdr->type_tag, 1, 0);
+    if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_inc(hdr->type_tag, 1, 0);
 #endif
 }
 
@@ -2427,7 +2443,7 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     uint32_t owner_tid = hdr->owner_tid;
     if (__builtin_expect(owner_tid == cur_tid && cur_tid != 0u, 1)) {
 #ifdef PION_PROF
-        pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(hdr->type_tag, 0, 0);
 #endif
         if (__builtin_expect(--hdr->local_rc == 0, 0)) {
             if (__builtin_expect(!mt, 1) ||
@@ -2439,7 +2455,7 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     }
     if (hdr->flags & PION_FLAG_IMMORTAL) {
 #ifdef PION_PROF
-        pion_prof_on_rc_dec(hdr->type_tag, 0, 1);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(hdr->type_tag, 0, 1);
 #endif
         return;
     }
@@ -2448,7 +2464,7 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
         uint32_t rc = atomic_load_explicit(&hdr->shared_rc, memory_order_relaxed);
         atomic_store_explicit(&hdr->shared_rc, rc - 1u, memory_order_relaxed);
 #ifdef PION_PROF
-        pion_prof_on_rc_dec(hdr->type_tag, 1, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(hdr->type_tag, 1, 0);
 #endif
         if (rc == 1u) {
             pion_destroy(hdr, obj);
@@ -2460,12 +2476,12 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
 #endif
     if (atomic_fetch_sub_explicit(&hdr->shared_rc, 1, memory_order_acq_rel) == 1) {
 #ifdef PION_PROF
-        pion_prof_on_rc_dec(prof_tag, 1, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(prof_tag, 1, 0);
 #endif
         pion_destroy(hdr, obj);
     } else {
 #ifdef PION_PROF
-        pion_prof_on_rc_dec(prof_tag, 1, 0);
+        if (PION_PROF_ACTIVE(PION_PROF_RC)) pion_prof_on_rc_dec(prof_tag, 1, 0);
 #endif
     }
 }
@@ -2812,7 +2828,7 @@ PION_NOINLINE PION_MINSIZE void pion_rc_freeze(void *obj) {
     PionHeader *hdr = pion_hdr(obj);
     if ((hdr->flags & PION_FLAG_IMMORTAL) || hdr->owner_tid == 0) {
 #ifdef PION_PROF
-        if (hdr->flags & PION_FLAG_IMMORTAL) {
+        if ((hdr->flags & PION_FLAG_IMMORTAL) && PION_PROF_ACTIVE(PION_PROF_RC)) {
             pion_prof_on_rc_freeze(hdr->type_tag, 1);
         }
 #endif
