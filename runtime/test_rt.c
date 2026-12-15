@@ -10653,6 +10653,185 @@ static void test_mt_allocator_stats_concurrent_race(void) {
            atomic_load_explicit(&g_stats_race_reads, memory_order_relaxed));
 }
 
+/* med_live_bytes (out[10]), large_live_bytes (out[11]) and large_cached_bytes
+ * (out[12]): exact live counters and the large-VM reuse cache, single-threaded
+ * and under concurrent alloc/free/trim. */
+/* Same conditions as PION_USE_SLAB / PION_LARGE_VM in pion_rt.c (test_rt is
+ * never built with the PION_RT_MALLOC overrides). */
+#if defined(__SANITIZE_ADDRESS__) || defined(PION_TEST_NO_SLAB)
+#define PION_TEST_LS_SLAB 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define PION_TEST_LS_SLAB 0
+#else
+#define PION_TEST_LS_SLAB 1
+#endif
+#else
+#define PION_TEST_LS_SLAB 1
+#endif
+#if PION_TEST_LS_SLAB && (defined(__linux__) || defined(__APPLE__))
+#define PION_TEST_LS_LVM 1
+#else
+#define PION_TEST_LS_LVM 0
+#endif
+
+#if PION_TEST_LS_LVM
+/* Bytes the large-VM path maps for a block of `n` bytes: 16-byte prefix,
+ * rounded to 16 KiB or the OS page when larger (Linux). */
+static int64_t lvm_mapped(int64_t n) {
+    int64_t pg = 16384;
+#ifdef __linux__
+    long os_pg = sysconf(_SC_PAGESIZE);
+    if (os_pg > 16384 && (os_pg & (os_pg - 1)) == 0) pg = os_pg;
+#endif
+    return (n + 16 + pg - 1) & ~(pg - 1);
+}
+#endif
+
+static void live_stats(int64_t st[13]) {
+    for (int i = 0; i < 13; i++) st[i] = -1;
+    pion_rt_allocator_stats(st, 13);
+}
+
+static _Atomic(int) g_live_stats_seed;
+
+/* pion_scope_spawn freezes its argument as an RC object: the seed comes from a counter. */
+static void live_stats_mt_worker(void *arg) {
+    (void)arg;
+    int seed = atomic_fetch_add_explicit(&g_live_stats_seed, 1, memory_order_relaxed) & 3;
+    for (int r = 0; r < 24; r++) {
+        void *m = pion_bytes_new((int64_t)(4096 << ((r + seed) % 6)));
+        void *l = pion_bytes_new((int64_t)(300000 + 65536 * ((r * 7 + seed) % 9)));
+        pion_bytes_set(l, 0, (int64_t)r);
+        int64_t st[13];
+        live_stats(st);
+        assert(st[10] >= 4096 && st[12] >= 0);
+#if PION_TEST_LS_LVM
+        assert(st[11] >= 300000);
+#endif
+        pion_rc_dec(l);
+        pion_rc_dec(m);
+        if ((r & 7) == seed) pion_rt_trim();
+    }
+    pion_rt_trim_thread();
+}
+
+static void test_allocator_live_and_large_stats(void) {
+    int64_t st0[13], st1[13], st2[13], st3[13];
+    int64_t sent[14];
+    for (int i = 0; i < 14; i++) sent[i] = 0x1122334455667788LL;
+    pion_rt_allocator_stats(sent, 12);
+    assert(sent[12] == 0x1122334455667788LL && sent[13] == 0x1122334455667788LL);
+    pion_rt_trim();
+    live_stats(st0);
+#if !PION_TEST_LS_SLAB
+    /* Non-slab runtime (ASan): every slot reads 0. */
+    for (int i = 0; i < 13; i++) assert(st0[i] == 0);
+    (void)live_stats_mt_worker;
+    (void)st1;
+    (void)st2;
+    (void)st3;
+    printf("[PASS] allocator_live_and_large_stats (non-slab zero path)\n");
+    return;
+#else
+    assert(st0[1] == 65536);
+    assert(st0[4] == 0 && st0[12] == 0 && st0[10] >= 0 && st0[11] >= 0);
+
+    /* 1. Medium blocks: live while held, then cached in this thread, then trimmed. */
+    void *meds[8];
+    for (int i = 0; i < 4; i++) {
+        meds[i] = pion_bytes_new(8192);
+        meds[4 + i] = pion_bytes_new(65536);
+    }
+    live_stats(st1);
+    int64_t med_held = st1[10] - st0[10];
+    assert(med_held >= 4 * (8192 + 65536) && med_held <= 4 * (16384 + 131072));
+    assert(st1[4] == st0[4]);
+    for (int i = 0; i < 8; i++) pion_rc_dec(meds[i]);
+    live_stats(st2);
+    assert(st2[10] == st0[10]);
+    assert(st2[4] == st0[4] + med_held);
+    pion_rt_trim();
+    live_stats(st3);
+    assert(st3[4] == 0 && st3[10] == st0[10]);
+
+    /* 2. Large blocks: mapped while held, kept in the 4-slot cache when freed,
+     *    reused by a same-size allocation, unmapped by trim. */
+#if PION_TEST_LS_LVM
+    PionBytes *l512 = (PionBytes *)pion_bytes_new(512 * 1024);
+    PionBytes *l2m = (PionBytes *)pion_bytes_new(2 * 1024 * 1024);
+    memset(l512->data, 0x5A, 512 * 1024);
+    memset(l2m->data, 0xA5, 2 * 1024 * 1024);
+    live_stats(st1);
+    int64_t large_held = st1[11] - st0[11];
+    assert(large_held == lvm_mapped(512 * 1024) + lvm_mapped(2 * 1024 * 1024));
+    assert(st1[12] == 0);
+    uint8_t *addr512 = l512->data;
+    pion_rc_dec(l512);
+    pion_rc_dec(l2m);
+    live_stats(st2);
+    assert(st2[11] == st0[11]);
+    assert(st2[12] == large_held);
+    PionBytes *again = (PionBytes *)pion_bytes_new(512 * 1024);
+    assert(again->data == addr512);
+    assert(again->data[0] == 0 && again->data[512 * 1024 - 1] == 0);
+    live_stats(st3);
+    assert(st3[12] == lvm_mapped(2 * 1024 * 1024));
+    assert(st3[11] - st0[11] == st2[12] - st3[12]);
+    pion_rc_dec(again);
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    /* 8 MiB touched, freed into the cache (still resident), then trimmed: RSS
+     * goes back to the kernel. */
+    PionBytes *big = (PionBytes *)pion_bytes_new(8 * 1024 * 1024);
+    memset(big->data, 0x33, 8 * 1024 * 1024);
+    pion_rc_dec(big);
+    uint64_t rss_cached = pion_test_linux_rss_bytes();
+    live_stats(st1);
+    assert(st1[12] >= 8 * 1024 * 1024);
+    pion_rt_trim();
+    uint64_t rss_trimmed = pion_test_linux_rss_bytes();
+    assert(rss_cached >= rss_trimmed + 6ULL * 1024 * 1024);
+#endif
+    pion_rt_trim();
+    live_stats(st1);
+    assert(st1[11] == st0[11] && st1[12] == 0);
+
+    /* 3. Over PION_LVM_SLOT_MAX (16 MiB + 16 KiB): unmapped at once, never cached. */
+    PionBytes *huge = (PionBytes *)pion_bytes_new(20 * 1024 * 1024);
+    huge->data[20 * 1024 * 1024 - 1] = 1;
+    live_stats(st1);
+    assert(st1[11] - st0[11] == lvm_mapped(20 * 1024 * 1024));
+    pion_rc_dec(huge);
+    live_stats(st2);
+    assert(st2[11] == st0[11] && st2[12] == 0);
+#else
+    /* Slab without large-VM (Windows): medium counters run, large ones stay 0. */
+    void *nolvm = pion_bytes_new(512 * 1024);
+    live_stats(st1);
+    assert(st1[11] == 0 && st1[12] == 0);
+    pion_rc_dec(nolvm);
+#endif
+
+    /* 4. Four threads allocate, free and trim concurrently: both live counters
+     *    come back to the baseline once every block is freed. */
+    void *sc = pion_scope_begin();
+    for (int w = 0; w < 4; w++) {
+        pion_scope_spawn(sc, live_stats_mt_worker, NULL);
+    }
+    pion_scope_end(sc);
+    pion_rt_trim();
+    live_stats(st1);
+    assert(st1[10] == st0[10] && st1[11] == st0[11] && st1[12] == 0);
+    printf("[PASS] allocator_live_and_large_stats (medium live/cached, large live/cached/reuse/trim%s, >16 MiB uncached, 4-thread churn)\n",
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+           " + RSS"
+#else
+           ""
+#endif
+    );
+#endif
+}
+
 static void test_st_frozen_array_med_trim_drop(void) {
     /* Regression: in ST mode, pion_rt_trim() followed by dropping a frozen Array
      * holding Bytes(16384) elements must never trigger a lazy slab flush inside
@@ -12701,6 +12880,7 @@ int main(int argc, char **argv) {
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
     test_mt_trim_epoch_and_allocator_stats();
     test_mt_allocator_stats_concurrent_race();
+    test_allocator_live_and_large_stats();
     test_mt_tp_cache_churn();
     test_tp_cache_exit_alloc_and_foreign();
     test_slab_remote_bounded_pop(0);

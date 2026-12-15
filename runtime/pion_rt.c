@@ -569,20 +569,18 @@ PION_HOT uint64_t pion_cur_tid(void) {
 #define PION_MED_CLASSES        8u
 #define PION_MED_MAX_BYTES      262144u
 #define PION_MED_MAX_PAYLOAD    (PION_MED_MAX_BYTES - (uint32_t)sizeof(PionHeader))
-#if defined(__APPLE__) && defined(PION_SLAB_VM)
+#if (defined(__APPLE__) || defined(__linux__)) && defined(PION_SLAB_VM)
 /* macOS libmalloc Deferred Reclaim retains freed >256 KiB large regions in
  * "Malloc Large (empty)" as dirty pages across repeated allocate/free cycles
- * (even after malloc_zone_pressure_relief). Map >256 KiB buffers via mmap/munmap
- * with a 16-byte size prefix and a 4-slot <= PION_LVM_SLOT_MAX (16 MiB + 16 KiB/slot)
+ * (even after malloc_zone_pressure_relief); glibc raises its dynamic
+ * M_MMAP_THRESHOLD after freeing an mmapped chunk, so later >256 KiB buffers of
+ * a long-lived many-thread service land in arenas that never shrink past their
+ * top. Map >256 KiB buffers via mmap/munmap
+ * with a 16-byte size prefix and a 4-slot <= 16 MiB + 16 KiB (or + the OS page) per slot
  * best-fit (<=1.5x) LRU reuse cache (drained by pion_rt_trim) so steady-state and
  * varying-size churn reuse hot pages while distinct large buffers return pages to the kernel. */
 #define PION_LARGE_VM 1
-#define PION_LVM_ROUND(n)  (((size_t)(n) + 16383u) & ~(size_t)16383u)
 #define PION_LVM_SLOTS     4u
-/* Account for the 16-byte LVM size prefix and object header (e.g. PionString)
- * plus 16 KiB page rounding so exact power-of-two 16 MiB buffers (such as
- * 2048x2048 RGBA8 canvases) hit the 4-slot <= ~64 MiB bounded cache. */
-#define PION_LVM_SLOT_MAX  PION_LVM_ROUND(((size_t)16u << 20) + 64u)
 #endif
 
 static PION_SIZE_SHARED uint32_t pion_med_cls_for(size_t total) {
@@ -736,6 +734,9 @@ static struct {
  * from g_slab_vm so programs that never trim or read stats do not carry it. */
 static size_t g_slab_trim_live[PION_SLAB_CLASSES];
 #endif
+/* Bytes of medium blocks handed out by pion_med_alloc and not yet given back
+ * to pion_med_free (a block in a thread's medium cache is not live). */
+static _Atomic(int64_t) g_med_live;
 
 /* Strict-aliasing-safe intrusive freelist links in free slots (>= 32 B):
  * offset 0 chains slots inside a list; offset sizeof(void*) chains list heads
@@ -776,20 +777,45 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_unlock(void) { pthre
 
 #ifdef PION_LARGE_VM
 static struct { void *p; size_t sz; } g_lvm[PION_LVM_SLOTS];
+/* Mapped bytes of live large blocks: + the size prefix of every block handed
+ * out, - the same prefix when it is freed (cached or unmapped), so it never
+ * drifts. Cached slots are summed from g_lvm by pion_rt_allocator_stats. */
+static _Atomic(int64_t) g_lvm_live;
+#if defined(__linux__) && !defined(__x86_64__)
+static _Atomic(size_t) g_lvm_pg;
+#endif
 
 #define PION_LVM_OP_ALLOC      ((void *)0)
 #define PION_LVM_OP_DRAIN      ((void *)(uintptr_t)1)
 #define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
 
 /* Unified large-VM helper:
- *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <= PION_LVM_SLOT_MAX best-fit <=1.5x LRU cache)
+ *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <= 16 MiB + granule best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
  *   ptr == PION_LVM_OP_DRAIN      : drain all cached slots (called by pion_rt_trim under slab_pages_lock)
  *   otherwise                     : free `ptr` back to LRU cache or munmap */
 static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, size_t bytes) {
+    /* Mapping granule: 16 KiB, or the OS page when larger (64 KiB-page Linux
+     * kernels) so the size prefix is exactly the bytes mapped. x86-64 pages
+     * are always 4 KiB, so only other Linux targets ask the OS. */
+    size_t pg = 16384u;
+#if defined(__linux__) && !defined(__x86_64__)
+    pg = atomic_load_explicit(&g_lvm_pg, memory_order_relaxed);
+    if (__builtin_expect(pg == 0, 0)) {
+        long os_pg = sysconf(_SC_PAGESIZE);
+        pg = (os_pg > 16384 && ((size_t)os_pg & ((size_t)os_pg - 1u)) == 0) ? (size_t)os_pg : 16384u;
+        atomic_store_explicit(&g_lvm_pg, pg, memory_order_relaxed);
+    }
+#endif
+    /* 16 MiB payload + object header + size prefix, rounded: exact
+     * power-of-two 16 MiB buffers (2048x2048 RGBA8 canvases) stay cacheable. */
+    size_t slot_max = ((size_t)16u << 20) + pg;
     if (ptr == PION_LVM_OP_DRAIN) {
         for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
             (void)munmap(g_lvm[i].p, g_lvm[i].sz);
+#ifdef PION_PROF
+            pion_prof_on_reserved_sub(g_lvm[i].sz);
+#endif
             g_lvm[i].p = NULL;
         }
         return NULL;
@@ -799,8 +825,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
         size_t sz = *(size_t *)base;
         void *evict = base;
         size_t esz = sz;
-        if (sz <= PION_LVM_SLOT_MAX) {
-            slab_pages_lock();
+        int cache = sz <= slot_max;
+        /* Live -> cached under the lock the stats read both under. */
+        if (cache) slab_pages_lock();
+        atomic_fetch_sub_explicit(&g_lvm_live, (int64_t)sz, memory_order_relaxed);
+        if (cache) {
             evict = g_lvm[PION_LVM_SLOTS - 1u].p;
             esz = g_lvm[PION_LVM_SLOTS - 1u].sz;
             memmove(&g_lvm[1], &g_lvm[0], (PION_LVM_SLOTS - 1u) * sizeof(g_lvm[0]));
@@ -808,15 +837,20 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
             g_lvm[0].sz = sz;
             slab_pages_unlock();
         }
-        if (evict) (void)munmap(evict, esz);
+        if (evict) {
+            (void)munmap(evict, esz);
+#ifdef PION_PROF
+            pion_prof_on_reserved_sub(esz);
+#endif
+        }
         return NULL;
     }
-    if (__builtin_expect(bytes == 0 || bytes > ~(size_t)16383u - 16u, 0)) {
+    if (__builtin_expect(bytes == 0 || bytes > ~(pg - 1u) - 16u, 0)) {
         return NULL;
     }
-    size_t need = PION_LVM_ROUND(bytes + 16u);
+    size_t need = (bytes + 16u + pg - 1u) & ~(pg - 1u);
     char *base = NULL;
-    if (need <= PION_LVM_SLOT_MAX) {
+    if (need <= slot_max) {
         size_t best_sz = need + (need >> 1) + 1u;
         slab_pages_lock();
         int best = -1;
@@ -828,6 +862,8 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
             }
         }
         if (best >= 0) {
+            /* Cached -> live under the lock. */
+            atomic_fetch_add_explicit(&g_lvm_live, (int64_t)best_sz, memory_order_relaxed);
             base = (char *)g_lvm[best].p;
             for (uint32_t i = (uint32_t)best; i + 1u < PION_LVM_SLOTS; i++) {
                 g_lvm[i] = g_lvm[i + 1u];
@@ -845,6 +881,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
         if (p == MAP_FAILED) return NULL;
         base = (char *)p;
         *(size_t *)base = need;
+        atomic_fetch_add_explicit(&g_lvm_live, (int64_t)need, memory_order_relaxed);
+#ifdef PION_PROF
+        pion_prof_on_reserved_add(need);
+#endif
     }
     return base + 16;
 }
@@ -1342,24 +1382,27 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_free_remote(void *ptr
 
 static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
     PionSlabTLS *s = pion_slab_cur_checked();
+    void *mp;
     if (__builtin_expect(s != NULL && s->med_free[mcls] != NULL, 1)) {
-        void *node = s->med_free[mcls];
-        s->med_free[mcls] = pion_slab_get_next(node);
+        mp = s->med_free[mcls];
+        s->med_free[mcls] = pion_slab_get_next(mp);
         uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
         atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt - 1u), memory_order_relaxed);
-        return node;
-    }
-    void *mp = PION_RT_MALLOC((size_t)2048u << mcls);
-    if (__builtin_expect(!mp, 0)) {
-        pion_oom();
-    }
+    } else {
+        mp = PION_RT_MALLOC((size_t)2048u << mcls);
+        if (__builtin_expect(!mp, 0)) {
+            pion_oom();
+        }
 #ifdef PION_PROF
-    pion_prof_on_reserved_add((size_t)2048u << mcls);
+        pion_prof_on_reserved_add((size_t)2048u << mcls);
 #endif
+    }
+    atomic_fetch_add_explicit(&g_med_live, (int64_t)2048 << mcls, memory_order_relaxed);
     return mp;
 }
 
 static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int is_frozen) {
+    atomic_fetch_sub_explicit(&g_med_live, (int64_t)2048 << mcls, memory_order_relaxed);
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
         PionSlabTLS *s = pion_slab_cur_checked();
         uint8_t max_c = (mcls < 4u) ? 16u : ((mcls < 7u) ? 4u : 2u);
@@ -1723,6 +1766,14 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
 #endif
     /* Same critical section as the live counts: trim advances it under the lock. */
     int64_t epoch = (int64_t)atomic_load_explicit(&g_slab_vm.trim_epoch, memory_order_relaxed);
+    int64_t large_live = 0;
+    int64_t large_cached = 0;
+#ifdef PION_LARGE_VM
+    large_live = atomic_load_explicit(&g_lvm_live, memory_order_relaxed);
+    for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
+        large_cached += (int64_t)g_lvm[i].sz;
+    }
+#endif
     slab_pages_unlock();
     if (count > 0) out[0] = mapped_pages;
 #ifdef PION_SLAB_VM
@@ -1736,6 +1787,9 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     if (count > 7) out[7] = sum[2];
     if (count > 8) out[8] = sum[4];
     if (count > 9) out[9] = sum[3];
+    if (count > 10) out[10] = atomic_load_explicit(&g_med_live, memory_order_relaxed);
+    if (count > 11) out[11] = large_live;
+    if (count > 12) out[12] = large_cached;
 #endif
 }
 
@@ -1790,7 +1844,8 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, i
     if (__builtin_expect(!p, 0)) {
         pion_oom();
     }
-#ifdef PION_PROF
+#if defined(PION_PROF) && !defined(PION_LARGE_VM)
+    /* Large-VM blocks count as reserved from mmap to munmap (cached included). */
     pion_prof_on_reserved_add(bytes);
 #endif
     return p;
@@ -1847,7 +1902,7 @@ static PION_NOINLINE PION_MINSIZE void pion_slab_raw_free_slow(void *ptr, size_t
     (void)bytes;
     (void)is_frozen;
 #endif
-#ifdef PION_PROF
+#if defined(PION_PROF) && !defined(PION_LARGE_VM)
     pion_prof_on_reserved_sub(bytes);
 #endif
 #ifdef PION_LARGE_VM
@@ -2266,7 +2321,11 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
     {
         uint16_t prof_tag = hdr->type_tag;
         size_t prof_bytes = 0;
+#ifdef PION_LARGE_VM
+        int prof_large = 2; /* reserved bytes leave at munmap, not here */
+#else
         int prof_large = 1;
+#endif
 #if PION_USE_SLAB
         uint16_t prof_flags = dflags;
         if ((prof_flags & PION_FLAG_SLAB) != 0) {
