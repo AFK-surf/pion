@@ -706,23 +706,24 @@ EOF
   printf 'test "t" { debug_assert(v() == 7, "t") }\n' > "$DOT_WS/$bname/src/t_test.pion"
 done
 
-# Thin CC wrapper that strips only the synthetic test `-l` args before invoking real CC
+# Thin CC wrapper that strips only the synthetic test `-l` args before invoking
+# real CC. Plain sh: it runs for every compile and link of the 14 runs below, and
+# a python3 start per call cost more than those small compiles themselves.
 REAL_CC_DOT="$(command -v "${CC:-cc}")"
 CC_DOT_WRAP="$TMP_DIR/cc_dot_wrap.sh"
 wf > "$CC_DOT_WRAP" <<EOF
 #!/bin/sh
-exec python3 - "$REAL_CC_DOT" "\$@" <<'PYW'
-import os, sys
-cc = sys.argv[1]
-drop = {
-    "-lglib-2.0", "-lpango-1.0", "-lcharset.1", "-lc++.1",
-    "-lfoo.a", "-lfoo.so.2", "-l:libfoo.a", "-lfoo..bar", "-l.foo", "-l@args.rsp",
-    "glib-2.0.lib", "pango-1.0.lib", "charset.1.lib", "c++.1.lib",
-    "foo.a.lib", "foo.so.2.lib", ":libfoo.a.lib", "foo..bar.lib", ".foo.lib", "@args.rsp.lib",
-}
-argv = [cc] + [a for a in sys.argv[2:] if a not in drop]
-os.execvp(cc, argv)
-PYW
+for _a do
+  shift
+  case "\$_a" in
+    '-lglib-2.0'|'-lpango-1.0'|'-lcharset.1'|'-lc++.1') continue ;;
+    '-lfoo.a'|'-lfoo.so.2'|'-l:libfoo.a'|'-lfoo..bar'|'-l.foo'|'-l@args.rsp') continue ;;
+    'glib-2.0.lib'|'pango-1.0.lib'|'charset.1.lib'|'c++.1.lib') continue ;;
+    'foo.a.lib'|'foo.so.2.lib'|':libfoo.a.lib'|'foo..bar.lib'|'.foo.lib'|'@args.rsp.lib') continue ;;
+  esac
+  set -- "\$@" "\$_a"
+done
+exec "$REAL_CC_DOT" "\$@"
 EOF
 chmod +x "$CC_DOT_WRAP"
 
@@ -1034,6 +1035,11 @@ else
   echo "(20) another runtime library (image fp fallback): testmeta MISS, binary relinked -> OK"
 fi
 
+}
+
+# Section 21 (one large package, the longest section) runs after sections
+# 1-11 so that the two halves of e2e_pair take about the same time.
+chunk_cases() {
 # (21) Large test package (>= drv_chunk_min_bytes SSA) multi-core QBE chunking
 # and `objs-v2` cache reuse:
 #   a) Cold run with `--jobs 1` produces `obj/<okey>.objs` + chunk `.o`/`.cmeta`
@@ -1238,5 +1244,10 @@ echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<
 
 }
 
-e2e_pair workspace_cases independent_cases
+workspace_and_chunk_cases() {
+  workspace_cases
+  chunk_cases
+}
+
+e2e_pair workspace_and_chunk_cases independent_cases
 echo "PASS: testmeta_cas"

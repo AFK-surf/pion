@@ -1,10 +1,13 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
+# e2e_pair (below) points TMP_DIR at a subdirectory: its halves reset it.
+P29A_TMP_DIR="$TMP_DIR"
 
 CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
@@ -281,6 +284,12 @@ if [ "$IOS_WS_COUNT" -lt 2 ]; then
 fi
 echo "  [direct Mach-O ws OK] ios_arm64 --jobs 2 staticlib ($IOS_WS_COUNT members, platform=IOS minos=17.4)"
 
+# The rest reads only inputs written above. On Darwin e2e_pair runs it as two
+# halves side by side (serially elsewhere): the amd64_apple object and iOS
+# Simulator Xcode checks, and the iOS device Xcode link then sections 5-7.
+# Both halves keep this script's TMP_DIR and CAS_DIR: their file names differ.
+apple_sdk_cases() {
+TMP_DIR="$P29A_TMP_DIR"
 if [ "$UNAME_S" = "Darwin" ]; then
   AMD64_O="$TMP_DIR/kernel_amd64_apple.o"
   PION_CACHE_DIR="$CAS_DIR" "$PIONC" build --target amd64_apple --emit-obj "$AMD64_O" "$TMP_DIR/kernel.pion"
@@ -355,7 +364,14 @@ if [ "$UNAME_S" = "Darwin" ]; then
   else
     echo "  NOTE: iOS Simulator SDK not installed; skipping ios_sim_arm64 Xcode link check"
   fi
+else
+  echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple amd64_apple / Xcode SDK link checks"
+fi
+}
 
+ios_device_cases() {
+TMP_DIR="$P29A_TMP_DIR"
+if [ "$UNAME_S" = "Darwin" ]; then
   IOS_DEV_SDK=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
   if [ -n "$IOS_DEV_SDK" ] && [ -d "$IOS_DEV_SDK" ]; then
     IOS_DEV_LIB="$TMP_DIR/libdemo_iosdev.a"
@@ -384,10 +400,15 @@ if [ "$UNAME_S" = "Darwin" ]; then
   else
     echo "  NOTE: iOS Device SDK not installed; skipping ios_arm64 Xcode link check"
   fi
-else
-  echo "  NOTE: non-macOS host ($UNAME_S); skipping Apple amd64_apple / Xcode SDK link checks"
+fi
+}
+
 fi
 
+cross_cases() {
+TMP_DIR="$P29A_TMP_DIR"
+if [ "$HOST_CHECKS" = 1 ]; then
+  ios_device_cases
 fi
 
 # ---------------------------------------------------------------------------
@@ -1234,5 +1255,14 @@ fi
 echo "  [cross PION_RT_LIB OK] zero-CC staticlib/obj/--no-main, auto cross-rt fallback on host PION_RT_LIB, matching PION_RT_LIB reuse, multi-file exe link, warm bin CAS hit, and clear mismatch error"
 
 fi
+}
+
+apple_sdk_if_host() {
+  if [ "$HOST_CHECKS" = 1 ]; then
+    apple_sdk_cases
+  fi
+}
+
+e2e_pair apple_sdk_if_host cross_cases
 
 echo "p29a_multi_target E2E: OK"
