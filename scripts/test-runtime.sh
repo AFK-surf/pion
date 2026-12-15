@@ -60,10 +60,7 @@ elif [ $# -gt 0 ]; then
     exit 2
 fi
 
-step_prep() {
-echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
-CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
-if [ "$HOST_OS" = "Darwin" ]; then
+check_darwin() {
     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
         _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
         _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
@@ -85,125 +82,18 @@ if [ "$HOST_OS" = "Darwin" ]; then
             fi
         fi
     fi
-fi
+}
 
-echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
-# test_rt links pion_cli.c, whose constructor opts the process into THP as it
-# does pionc: the functional runs take the user-program default
-# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
-    "$RT_DIR/test_rt.c" "$RT_DIR/pion_cli.c" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
-if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
-    echo "runtime bench skipped (PION_SKIP_BENCH=1)"
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
-else
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
-fi
-# spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
-(ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --spawn-stack)
-# #thread_local: a foreign thread in a fresh ST process forces MT without
-# stealing tid 1, and a recursive initializer traps with its diagnostic.
-"$OUT_DIR/test_rt_o2" --tl-st-foreign
-"$OUT_DIR/test_rt_o2" --tl-st-enter
-"$OUT_DIR/test_rt_o2" --tl-owner-exit
-"$OUT_DIR/test_rt_o2" --tl-mt-first-exit
-"$OUT_DIR/test_rt_o2" --tl-seq-handoff
-"$OUT_DIR/test_rt_o2" --tp-cache
-PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-subpage
-if [ "$HOST_OS" = "Linux" ]; then
-    # test_rt links pion_cli.c, whose constructor opts into THP like pionc:
-    # cover the user-program default (no THP) and the advised mappings.
-    PION_NO_THP=0 "$OUT_DIR/test_rt_o2" --slab-thp
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp
-    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp-rlimit
-fi
-if [ "$HOST_OS" = "Linux" ]; then
-    case "$HOST_ARCH" in
-        x86_64|amd64|aarch64|arm64)
-            "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
-                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
-            "$OUT_DIR/test_rt_tpc_o2" --tp-cache
-            "$OUT_DIR/test_rt_tpc_o2" --tl-st-foreign
-            "$OUT_DIR/test_rt_tpc_o2" --tl-st-enter
-            "$OUT_DIR/test_rt_tpc_o2" --tl-owner-exit
-            "$OUT_DIR/test_rt_tpc_o2" --tl-mt-first-exit
-            "$OUT_DIR/test_rt_tpc_o2" --tl-seq-handoff
-            ;;
-    esac
-fi
-if "$OUT_DIR/test_rt_o2" --tl-reentry 2>"$OUT_DIR/tl_reentry.err" || ! grep -q '#thread_local reentry' "$OUT_DIR/tl_reentry.err"; then
-    echo "FAIL: recursive #thread_local init did not trap" >&2
-    exit 1
-fi
-# pion_str_concat_mix rejects a part count outside 0..64 with the length error.
-for f in --mix-over64 --mix-neg; do
-    if "$OUT_DIR/test_rt_o2" $f 2>"$OUT_DIR/mix_n.err" || ! grep -q 'container length exceeds maximum' "$OUT_DIR/mix_n.err"; then
-        echo "FAIL: pion_str_concat_mix $f was not rejected" >&2
-        exit 1
-    fi
-done
-# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
-"$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
-PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
-# Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
-    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-    -DPION_RT_MALLOC=pion_test_hook_malloc \
-    -DPION_RT_CALLOC=pion_test_hook_calloc \
-    -DPION_RT_REALLOC=pion_test_hook_realloc \
-    -DPION_RT_FREE=pion_test_hook_free \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
-"$OUT_DIR/test_alloc_hooks"
-# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
-# no slab + gap-free bump hooks put the buffer right after its PionBytes.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
-    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
-    -DPION_RT_MALLOC=pion_test_hook_malloc \
-    -DPION_RT_CALLOC=pion_test_hook_calloc \
-    -DPION_RT_REALLOC=pion_test_hook_realloc \
-    -DPION_RT_FREE=pion_test_hook_free \
-    "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent"
-"$OUT_DIR/test_bytes_adjacent"
-# Verify single-entrypoint `build-runtime.sh` PION_RT_EXTRA_CFLAGS pass-through.
-_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
-_PF_EXTRA="$(CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
-case "$_PF_EXTRA" in
-    *"-ffp-contract=off"*) ;;
-    *)
-        echo "FAIL: build-runtime.sh --print-flags missing -ffp-contract=off: $_PF_EXTRA" >&2
-        exit 1
-        ;;
-esac
-case "$_PF_EXTRA" in
-    *"-DPION_RT_MALLOC=pion_test_hook_malloc"*) ;;
-    *)
-        echo "FAIL: build-runtime.sh --print-flags did not include PION_RT_EXTRA_CFLAGS" >&2
-        exit 1
-        ;;
-esac
-if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
-    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
-        if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
-            echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
-            exit 1
-        fi
-    done
-fi
+build_hooks_archive() {
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
-"$OUT_DIR/test_alloc_hooks_archive"
-# On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
-"$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
-    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
-"$OUT_DIR/test_simd_o2"
+}
+
+check_glob() {
 # Verify globbing stays disabled for both build-runtime.sh and the real bootstrap.sh CLI rebuild path.
-_GLOB_DIR="$OUT_DIR/rt_extra_glob_test"
-rm -rf "$_GLOB_DIR"
+_GLOB_DIR="$PREP_DIR/rt_extra_glob_test"
 mkdir -p "$_GLOB_DIR/repo/scripts" "$_GLOB_DIR/repo/out"
 printf '/* ok */\n' > "$_GLOB_DIR/hooks[1].h"
 printf '#error glob expanded hooks[1].h to hooks1.h\n' > "$_GLOB_DIR/hooks1.h"
@@ -233,7 +123,169 @@ chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
         exit 1
     fi
 )
-rm -rf "$_GLOB_DIR"
+}
+
+# Each job owns its outputs and log. Keep errexit active in multi-command
+# jobs and drain even on interruption before removing their private tree.
+prep_start() {
+    name=$1
+    shift
+    "$@" >"$PREP_DIR/$name.log" 2>&1 &
+    PREP_JOBS="$PREP_JOBS $!:$name"
+}
+
+build_tests() {
+PREP_DIR=$(mktemp -d "$OUT_DIR/rt-prep.XXXXXX")
+trap 'trap "" INT TERM HUP; wait || true; rm -rf "$PREP_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+PREP_JOBS=""
+if [ "$MODE" = prep ]; then
+    prep_start qbe sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
+fi
+prep_start glob check_glob
+prep_start archive build_hooks_archive
+if [ "$HOST_OS" = Darwin ]; then
+    prep_start darwin check_darwin
+fi
+prep_start rt "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+    "$RT_DIR/test_rt.c" "$OUT_DIR/pion_cli.o" "$OUT_DIR/libpionrt.a" -lm -lpthread -o "$OUT_DIR/test_rt_o2"
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        x86_64|amd64|aarch64|arm64)
+            prep_start tpc "$CC" -std=c11 -O2 -DPION_TP_CACHE=1 -Wall -Wextra -Werror -I"$RT_DIR" \
+                "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tpc_o2"
+            ;;
+    esac
+fi
+prep_start reap "$CC" -std=c11 -O2 -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/pion_math.c" "$OUT_DIR/pion_cli.o" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_reap"
+prep_start hooks "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+    -DPION_RT_MALLOC=pion_test_hook_malloc \
+    -DPION_RT_CALLOC=pion_test_hook_calloc \
+    -DPION_RT_REALLOC=pion_test_hook_realloc \
+    -DPION_RT_FREE=pion_test_hook_free \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/test_alloc_hooks.c" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks"
+prep_start adjacent "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" -DPION_TEST_NO_SLAB \
+    '-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h"' \
+    -DPION_RT_MALLOC=pion_test_hook_malloc \
+    -DPION_RT_CALLOC=pion_test_hook_calloc \
+    -DPION_RT_REALLOC=pion_test_hook_realloc \
+    -DPION_RT_FREE=pion_test_hook_free \
+    "$RT_DIR/pion_rt.c" "$RT_DIR/test_bytes_adjacent.c" -lm -lpthread -o "$OUT_DIR/test_bytes_adjacent"
+prep_start simd "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
+
+failed=0
+for job in $PREP_JOBS; do
+    name=${job#*:}
+    if ! wait "${job%%:*}"; then
+        echo "FAIL: runtime preparation ($name)" >&2
+        failed=1
+    fi
+    cat "$PREP_DIR/$name.log"
+done
+rm -rf "$PREP_DIR"
+trap - EXIT INT TERM HUP
+return "$failed"
+}
+
+step_prep() {
+echo "=== 1. Build libpionrt.a / libpionrt_cli.a ==="
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
+_EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
+# No compiler may compete with the benchmark or the functional tests.
+build_tests
+
+echo "=== 2. Run unit + MT + 4-core speedup benchmark (-O2) ==="
+# test_rt links pion_cli.o, whose constructor opts the process into THP as it
+# does pionc: the functional runs take the user-program default
+# (PION_NO_THP=1); the --slab-thp runs below cover both THP states.
+if [ "${PION_SKIP_BENCH:-0}" = "1" ]; then
+    echo "runtime bench skipped (PION_SKIP_BENCH=1)"
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2"
+else
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --bench
+fi
+# spawn workers keep their explicit 8 MiB stacks under a 1 MiB RLIMIT_STACK.
+(ulimit -s 1024 && PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --spawn-stack)
+# #thread_local: a foreign thread in a fresh ST process forces MT without
+# stealing tid 1, and a recursive initializer traps with its diagnostic.
+"$OUT_DIR/test_rt_o2" --tl-st-foreign
+"$OUT_DIR/test_rt_o2" --tl-st-enter
+"$OUT_DIR/test_rt_o2" --tl-owner-exit
+"$OUT_DIR/test_rt_o2" --tl-mt-first-exit
+"$OUT_DIR/test_rt_o2" --tl-seq-handoff
+"$OUT_DIR/test_rt_o2" --tp-cache
+PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-subpage
+if [ "$HOST_OS" = "Linux" ]; then
+    # test_rt links pion_cli.o, whose constructor opts into THP like pionc:
+    # cover the user-program default (no THP) and the advised mappings.
+    PION_NO_THP=0 "$OUT_DIR/test_rt_o2" --slab-thp
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp
+    PION_NO_THP=1 "$OUT_DIR/test_rt_o2" --slab-thp-rlimit
+fi
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        x86_64|amd64|aarch64|arm64)
+            "$OUT_DIR/test_rt_tpc_o2" --tp-cache
+            "$OUT_DIR/test_rt_tpc_o2" --tl-st-foreign
+            "$OUT_DIR/test_rt_tpc_o2" --tl-st-enter
+            "$OUT_DIR/test_rt_tpc_o2" --tl-owner-exit
+            "$OUT_DIR/test_rt_tpc_o2" --tl-mt-first-exit
+            "$OUT_DIR/test_rt_tpc_o2" --tl-seq-handoff
+            ;;
+    esac
+fi
+if "$OUT_DIR/test_rt_o2" --tl-reentry 2>"$OUT_DIR/tl_reentry.err" || ! grep -q '#thread_local reentry' "$OUT_DIR/tl_reentry.err"; then
+    echo "FAIL: recursive #thread_local init did not trap" >&2
+    exit 1
+fi
+# pion_str_concat_mix rejects a part count outside 0..64 with the length error.
+for f in --mix-over64 --mix-neg; do
+    if "$OUT_DIR/test_rt_o2" $f 2>"$OUT_DIR/mix_n.err" || ! grep -q 'container length exceeds maximum' "$OUT_DIR/mix_n.err"; then
+        echo "FAIL: pion_str_concat_mix $f was not rejected" >&2
+        exit 1
+    fi
+done
+# Deterministic scope auto-reap gate (test-only hook; zero cost in production libpionrt.a).
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --scope-reap
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-subpage
+PION_NO_THP=1 "$OUT_DIR/test_rt_reap" --slab-short-lived
+# Optional PION_RT_{MALLOC,CALLOC,REALLOC,FREE} custom allocator override + FFI boundary gate.
+"$OUT_DIR/test_alloc_hooks"
+# take_imm tells inline Bytes from a separate buffer by drop_fn, not address:
+# no slab + gap-free bump hooks put the buffer right after its PionBytes.
+"$OUT_DIR/test_bytes_adjacent"
+# Verify single-entrypoint `build-runtime.sh` PION_RT_EXTRA_CFLAGS pass-through.
+_PF_EXTRA="$(CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
+case "$_PF_EXTRA" in
+    *"-ffp-contract=off"*) ;;
+    *)
+        echo "FAIL: build-runtime.sh --print-flags missing -ffp-contract=off: $_PF_EXTRA" >&2
+        exit 1
+        ;;
+esac
+case "$_PF_EXTRA" in
+    *"-DPION_RT_MALLOC=pion_test_hook_malloc"*) ;;
+    *)
+        echo "FAIL: build-runtime.sh --print-flags did not include PION_RT_EXTRA_CFLAGS" >&2
+        exit 1
+        ;;
+esac
+if [ "$HOST_QBE_TGT" = arm64_apple ] && command -v otool >/dev/null 2>&1; then
+    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
+        if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
+            echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
+            exit 1
+        fi
+    done
+fi
+"$OUT_DIR/test_alloc_hooks_archive"
+# On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
+"$OUT_DIR/test_simd_o2"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1
@@ -400,7 +452,6 @@ echo "[PASS] QBE $HOST_QBE_TGT end-to-end ABI & cross-target hardware sqrt smoke
 
 if [ "$MODE" = "prep" ]; then
     step_prep
-    sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
     exit 0
 elif [ "$MODE" = "step" ]; then
     case "$STEP_NAME" in

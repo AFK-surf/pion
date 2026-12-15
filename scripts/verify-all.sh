@@ -288,9 +288,10 @@ RT_LOG_DIR=$(mktemp -d)
 TSAN_PID=""
 ASAN_PID=""
 SMOKE_PID=""
+PROF_PID=""
 SAN_BG_PID=""
 cleanup_verify() {
-  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$SAN_BG_PID"
+  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$SAN_BG_PID"
   rm -rf "$RT_LOG_DIR"
 }
 trap cleanup_verify EXIT
@@ -298,18 +299,23 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "$MODE" != "e2e" ] && [ "$MODE" != "e2e-offloaded" ]; then
-echo "=== [1/6] Runtime Gate (libpionrt.a + MT bench; TSan + ASan + QBE smoke overlapped with Stage 0) ==="
+echo "=== [1/6] Runtime Gate (libpionrt.a + MT bench; TSan + ASan + QBE smoke + profiler build overlapped with Stage 0) ==="
 sh "$ROOT_DIR/scripts/test-runtime.sh" --prep-only
-PROF_CC="${CC:-cc}"
-PROF_FP_FLAGS="-fno-omit-frame-pointer"
-if "$PROF_CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
-  PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
-fi
-CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
-"$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
-  "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
-"$OUT_DIR/test_prof"
-sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
+# Stage 0 links only libpionrt_cli.a. Keep sampling tests off the busy CPUs
+# until the compiler and all other runtime gates have finished.
+bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
+  ROOT_DIR=$1
+  OUT_DIR=$2
+  PROF_CC="${CC:-cc}"
+  PROF_FP_FLAGS="-fno-omit-frame-pointer"
+  if "$PROF_CC" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
+    PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
+  fi
+  CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
+  "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
+    "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
+' prof "$ROOT_DIR" "$OUT_DIR"
+PROF_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/tsan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
 TSAN_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/asan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step asan
@@ -320,7 +326,7 @@ SMOKE_PID="$BG_PID"
 echo "=== [2/6] 9/9 Pure-Pion Fixed-Point Self-Hosting Bootstrap (seed -> pionc0 -> pionc1 -> pionc2 + compiler/src/core tests) ==="
 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_STAGE0_ONLY=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
 
-echo "=== Joining async runtime gates (TSan + ASan + QBE smoke) ==="
+echo "=== Joining async runtime gates (TSan + ASan + QBE smoke + profiler build) ==="
 RT_FAIL=0
 if ! bg_join "$TSAN_PID" "$RT_LOG_DIR/tsan.log"; then
   RT_FAIL=1
@@ -337,9 +343,16 @@ if ! bg_join "$SMOKE_PID" "$RT_LOG_DIR/smoke.log"; then
   echo "FAIL: QBE smoke step" >&2
 fi
 SMOKE_PID=""
+if ! bg_join "$PROF_PID" "$RT_LOG_DIR/prof.log"; then
+  RT_FAIL=1
+  echo "FAIL: profiler build" >&2
+fi
+PROF_PID=""
 if [ "$RT_FAIL" -ne 0 ]; then
   exit 1
 fi
+"$OUT_DIR/test_prof"
+sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
 
 if [ "$MODE" = "bootstrap" ]; then
   # Overlap sanitizer runtime + ASan+UBSan QBE build with Stage 1 & Stage 2 bootstrap.
