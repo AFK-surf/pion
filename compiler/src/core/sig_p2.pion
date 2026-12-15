@@ -2158,6 +2158,7 @@ fn sig_feff_noesc_scan_expr(
   names : Array[String],
   kinds : Array[Int],
   masks : Array[Int64],
+  x : SigNoescX,
 ) -> Unit {
   if ((masks[0] | masks[1]) & active) == 0L { return }
   match e {
@@ -2167,12 +2168,12 @@ fn sig_feff_noesc_scan_expr(
     EIdent(n, _) => sig_feff_noesc_escape(active, names, n, masks)
     EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) |
     ETry(inner, _) | ENamedArg(_, _, inner, _) =>
-      sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks, x)
     EMutArg(inner, _) =>
       match inner {
         EIdent(n, _) | EField(EIdent(n, _), _, _) =>
           sig_feff_noesc_escape(active, names, n, masks)
-        _ => sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks, x)
       }
     EField(obj, _, _) =>
       match obj {
@@ -2180,7 +2181,7 @@ fn sig_feff_noesc_scan_expr(
           let pi = sig_feff_noesc_find(active, names, n)
           if pi >= 0 { masks[1] = masks[1] & (-1L ^ (1L << pi.to_int64())) }
         }
-        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks, x)
       }
     EIndex(l, r, _) => {
       match l {
@@ -2192,9 +2193,9 @@ fn sig_feff_noesc_scan_expr(
             if kinds[pi] != 2 && kinds[pi] != 3 { masks[0] = masks[0] & clear }
           }
         }
-        _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks, x)
       }
-      sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks, x)
     }
     EBinary(op, l, r, _) => {
       if (op == "==" || op == "!=") && !in_clo {
@@ -2207,7 +2208,7 @@ fn sig_feff_noesc_scan_expr(
               if kinds[pi] == 0 { masks[0] = masks[0] & clear }
             }
           }
-          _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+          _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks, x)
         }
         match r {
           EIdent(rn, _) => {
@@ -2218,31 +2219,32 @@ fn sig_feff_noesc_scan_expr(
               if kinds[pi] == 0 { masks[0] = masks[0] & clear }
             }
           }
-          _ => sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks)
+          _ => sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks, x)
         }
       } else {
-        sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks, x)
         let r_act = if op == "&&" {
           sig_feff_noesc_clear_cond_pats(active, names, l)
         } else {
           active
         }
-        sig_feff_noesc_scan_expr(r, r_act, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(r, r_act, in_clo, names, kinds, masks, x)
       }
     }
     ECall(callee, args, _) => {
+      let mut cfd : Option[(Int64, FnDecl)] = None
       match callee {
         EIdent(n, _) if !in_clo => {
           let pi = sig_feff_noesc_find(active, names, n)
-          if pi >= 0 { masks[0] = masks[0] & (-1L ^ (1L << pi.to_int64())) }
+          if pi >= 0 {
+            masks[0] = masks[0] & (-1L ^ (1L << pi.to_int64()))
+          } else if !x.shadow.contains(n) && !x.pidx.contains(n) {
+            cfd = sig_feff_noesc_xcallee(x, n, args)
+          }
         }
-        _ => sig_feff_noesc_scan_expr(callee, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(callee, active, in_clo, names, kinds, masks, x)
       }
-      let mut i = 0
-      while i < args.length() {
-        sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks)
-        i = i + 1
-      }
+      sig_feff_noesc_scan_xargs(cfd, args, active, in_clo, names, kinds, masks, x)
     }
     EMethodCall(obj, mname, args, _) => {
       match obj {
@@ -2258,41 +2260,41 @@ fn sig_feff_noesc_scan_expr(
             if !ok_agg { masks[0] = masks[0] & clear }
           }
         }
-        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks, x)
       }
       let mut i = 0
       while i < args.length() {
-        sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks, x)
         i = i + 1
       }
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) | EInterp(elems, _) => {
       let mut i = 0
       while i < elems.length() {
-        sig_feff_noesc_scan_expr(elems[i], active, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(elems[i], active, in_clo, names, kinds, masks, x)
         i = i + 1
       }
     }
     EStructLit(_, spread_opt, fields, _) => {
       match spread_opt {
-        Some(b) => sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks)
+        Some(b) => sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks, x)
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        sig_feff_noesc_scan_expr(fields[i].value, active, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(fields[i].value, active, in_clo, names, kinds, masks, x)
         i = i + 1
       }
     }
     EScope(a, b, _) | ESpawn(a, b, _) => {
-      sig_feff_noesc_scan_expr(a, active, in_clo, names, kinds, masks)
-      sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(a, active, in_clo, names, kinds, masks, x)
+      sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks, x)
     }
     EBlock(stmts, _) => {
-      let _ = sig_feff_noesc_scan_stmts(stmts, active, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(stmts, active, in_clo, names, kinds, masks, x)
     }
     EIf(cond, then_stmts, else_opt, _) => {
-      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks, x)
       let _ = sig_feff_noesc_scan_stmts(
         then_stmts,
         sig_feff_noesc_clear_cond_pats(active, names, cond),
@@ -2300,13 +2302,15 @@ fn sig_feff_noesc_scan_expr(
         names,
         kinds,
         masks,
+        x,
       )
       match else_opt {
-        Some(el) => sig_feff_noesc_scan_expr(el, active, in_clo, names, kinds, masks)
+        Some(el) => sig_feff_noesc_scan_expr(el, active, in_clo, names, kinds, masks, x)
         None => ()
       }
     }
-    EIs(scrut, pat, _) =>
+    EIs(scrut, pat, _) => {
+      sig_feff_noesc_shadow(x, [], Some(pat))
       match scrut {
         EIdent(sn, _) if !in_clo => {
           let pi = sig_feff_noesc_find(active, names, sn)
@@ -2316,8 +2320,9 @@ fn sig_feff_noesc_scan_expr(
             if sig_feff_noesc_pat_binds_top_var(pat, kinds[pi] == 1) { masks[0] = masks[0] & clear }
           }
         }
-        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks, x)
       }
+    }
     EMatch(scrut, arms, _) => {
       match scrut {
         EIdent(sn, _) if !in_clo => {
@@ -2336,19 +2341,20 @@ fn sig_feff_noesc_scan_expr(
             }
           }
         }
-        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks, x)
       }
       let mut ai = 0
       while ai < arms.length() {
+        sig_feff_noesc_shadow(x, [], Some(arms[ai].pat))
         let mut arm_act = sig_feff_noesc_clear_pat(active, names, arms[ai].pat)
         match arms[ai].guard_expr {
           Some(ge) => {
-            sig_feff_noesc_scan_expr(ge, arm_act, in_clo, names, kinds, masks)
+            sig_feff_noesc_scan_expr(ge, arm_act, in_clo, names, kinds, masks, x)
             arm_act = sig_feff_noesc_clear_cond_pats(arm_act, names, ge)
           }
           None => ()
         }
-        sig_feff_noesc_scan_expr(arms[ai].body, arm_act, in_clo, names, kinds, masks)
+        sig_feff_noesc_scan_expr(arms[ai].body, arm_act, in_clo, names, kinds, masks, x)
         ai = ai + 1
       }
     }
@@ -2356,10 +2362,11 @@ fn sig_feff_noesc_scan_expr(
       let mut clo_act = active
       let mut pi = 0
       while pi < cparams.length() {
+        sig_feff_noesc_shadow(x, [cparams[pi].name], None)
         clo_act = sig_feff_noesc_clear_name(clo_act, names, cparams[pi].name)
         pi = pi + 1
       }
-      let _ = sig_feff_noesc_scan_stmts(cbody, clo_act, true, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(cbody, clo_act, true, names, kinds, masks, x)
     }
   }
 }
@@ -2372,20 +2379,23 @@ fn sig_feff_noesc_scan_stmt(
   names : Array[String],
   kinds : Array[Int],
   masks : Array[Int64],
+  x : SigNoescX,
 ) -> Int64 {
   if ((masks[0] | masks[1]) & active) == 0L { return active }
   match s {
     SLet(lname, _, _, init, _) => {
-      sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_shadow(x, [lname], None)
+      sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks, x)
       sig_feff_noesc_clear_name(active, names, lname)
     }
     SLetTuple(lnames, _, init, _) => {
+      sig_feff_noesc_shadow(x, lnames, None)
       match init {
         EIdent(n, _) if !in_clo => {
           let pi = sig_feff_noesc_find(active, names, n)
           if pi >= 0 { masks[1] = masks[1] & (-1L ^ (1L << pi.to_int64())) }
         }
-        _ => sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks, x)
       }
       sig_feff_noesc_clear_names(active, names, lnames)
     }
@@ -2393,18 +2403,18 @@ fn sig_feff_noesc_scan_stmt(
       match lhs {
         EIdent(n, _) | EField(EIdent(n, _), _, _) =>
           sig_feff_noesc_escape(active, names, n, masks)
-        _ => sig_feff_noesc_scan_expr(lhs, active, in_clo, names, kinds, masks)
+        _ => sig_feff_noesc_scan_expr(lhs, active, in_clo, names, kinds, masks, x)
       }
-      sig_feff_noesc_scan_expr(rhs, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(rhs, active, in_clo, names, kinds, masks, x)
       active
     }
     SGuard(cond, else_body, _) => {
-      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
-      let _ = sig_feff_noesc_scan_stmts(else_body, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks, x)
+      let _ = sig_feff_noesc_scan_stmts(else_body, active, in_clo, names, kinds, masks, x)
       sig_feff_noesc_clear_cond_pats(active, names, cond)
     }
     SWhile(cond, body, _) => {
-      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks, x)
       let _ = sig_feff_noesc_scan_stmts(
         body,
         sig_feff_noesc_clear_cond_pats(active, names, cond),
@@ -2412,23 +2422,25 @@ fn sig_feff_noesc_scan_stmt(
         names,
         kinds,
         masks,
+        x,
       )
       active
     }
     SBenchLoop(body, _) => {
-      let _ = sig_feff_noesc_scan_stmts(body, active, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(body, active, in_clo, names, kinds, masks, x)
       active
     }
     SFor(init_s, cond, step_s, body, _) => {
-      let loop_act = sig_feff_noesc_scan_stmt(init_s, active, in_clo, names, kinds, masks)
-      sig_feff_noesc_scan_expr(cond, loop_act, in_clo, names, kinds, masks)
-      let _ = sig_feff_noesc_scan_stmt(step_s, loop_act, in_clo, names, kinds, masks)
-      let _ = sig_feff_noesc_scan_stmts(body, loop_act, in_clo, names, kinds, masks)
+      let loop_act = sig_feff_noesc_scan_stmt(init_s, active, in_clo, names, kinds, masks, x)
+      sig_feff_noesc_scan_expr(cond, loop_act, in_clo, names, kinds, masks, x)
+      let _ = sig_feff_noesc_scan_stmt(step_s, loop_act, in_clo, names, kinds, masks, x)
+      let _ = sig_feff_noesc_scan_stmts(body, loop_act, in_clo, names, kinds, masks, x)
       active
     }
     SForRange(vname, start_e, end_e, _, body, _) => {
-      sig_feff_noesc_scan_expr(start_e, active, in_clo, names, kinds, masks)
-      sig_feff_noesc_scan_expr(end_e, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_shadow(x, [vname], None)
+      sig_feff_noesc_scan_expr(start_e, active, in_clo, names, kinds, masks, x)
+      sig_feff_noesc_scan_expr(end_e, active, in_clo, names, kinds, masks, x)
       let _ = sig_feff_noesc_scan_stmts(
         body,
         sig_feff_noesc_clear_name(active, names, vname),
@@ -2436,30 +2448,32 @@ fn sig_feff_noesc_scan_stmt(
         names,
         kinds,
         masks,
+        x,
       )
       active
     }
     SForIn(kname, vname, iter_e, body, _) => {
-      sig_feff_noesc_scan_expr(iter_e, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_shadow(x, [kname, vname], None)
+      sig_feff_noesc_scan_expr(iter_e, active, in_clo, names, kinds, masks, x)
       let b_act = sig_feff_noesc_clear_name(sig_feff_noesc_clear_name(active, names, kname), names, vname)
-      let _ = sig_feff_noesc_scan_stmts(body, b_act, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(body, b_act, in_clo, names, kinds, masks, x)
       active
     }
     SReturn(opt, _) => {
       match opt {
-        Some(e) => sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks)
+        Some(e) => sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks, x)
         None => ()
       }
       active
     }
     SBreak(_) | SContinue(_) => active
     SDebugAssert(c, m, _) => {
-      sig_feff_noesc_scan_expr(c, active, in_clo, names, kinds, masks)
-      sig_feff_noesc_scan_expr(m, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(c, active, in_clo, names, kinds, masks, x)
+      sig_feff_noesc_scan_expr(m, active, in_clo, names, kinds, masks, x)
       active
     }
     SExpr(e, _) => {
-      sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks, x)
       active
     }
   }
@@ -2473,11 +2487,12 @@ fn sig_feff_noesc_scan_stmts(
   names : Array[String],
   kinds : Array[Int],
   masks : Array[Int64],
+  x : SigNoescX,
 ) -> Int64 {
   let mut cur = active
   let mut i = 0
   while i < stmts.length() && ((masks[0] | masks[1]) & cur) != 0L {
-    cur = sig_feff_noesc_scan_stmt(stmts[i], cur, in_clo, names, kinds, masks)
+    cur = sig_feff_noesc_scan_stmt(stmts[i], cur, in_clo, names, kinds, masks, x)
     i = i + 1
   }
   cur
@@ -2490,8 +2505,101 @@ fn sig_feff_compute_noescape_masks(
   tparams : Array[String],
   only_clo : Bool,
 ) -> (Int64, Int64) {
+  let (am, cm, _, _) = sig_feff_noesc_masks_x(fd, self_ty, tparams, only_clo, Map([]))
+  (am, cm)
+}
+
+///|
+/// Transitive-noescape context of one scan (`sig_feff_pkg_noesc_masks`): `known` maps a
+/// same-package non-generic free function to its proven agg mask;
+/// `shadow` holds every local name bound so far (a call through one, or through a
+/// parameter, is never resolved to `known`); `pidx` / `pty` give each parameter's index
+/// and declared type name ("" = unknown or generic); `used` collects the `known` callees
+/// a kept bit relied on.
+struct SigNoescX {
+  known : Map[String, (Int64, FnDecl)]
+  shadow : Map[String, Bool]
+  pidx : Map[String, Int]
+  pty : Array[String]
+  used : Map[String, Bool]
+}
+
+///|
+fn sig_feff_noesc_shadow(x : SigNoescX, ns : Array[String], pat : Option[Pattern]) -> Unit {
+  if x.known.length() == 0 { return }
+  for n in ns { x.shadow.set(n, true) }
+  match pat {
+    Some(PIdent(n, _)) => x.shadow.set(n, true)
+    Some(PVariant(_, _, sub, _, _)) | Some(PTuple(sub, _)) => {
+      for sp in sub { sig_feff_noesc_shadow(x, [], Some(sp)) }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// `known` callee `n` when the call passes exactly its declared parameters, all
+/// positional and none `mut`: otherwise `None` (every argument escapes as before).
+fn sig_feff_noesc_xcallee(x : SigNoescX, n : String, args : Array[Expr]) -> Option[(Int64, FnDecl)] {
+  match x.known.get(n) {
+    Some((m, cd)) if cd.params.length() == args.length() => {
+      for i in 0..<args.length() {
+        match args[i] {
+          ENamedArg(_, _, _, _) | EMutArg(_, _) => return None
+          _ => if cd.params[i].label_kind != 0 { return None }
+        }
+      }
+      Some((m, cd))
+    }
+    _ => None
+  }
+}
+
+///|
+/// Scans call arguments; an unshadowed parameter passed straight to a `known` callee
+/// position whose bit is set and whose declared type name matches keeps its agg bit.
+fn sig_feff_noesc_scan_xargs(
+  cfd : Option[(Int64, FnDecl)],
+  args : Array[Expr],
+  active : Int64,
+  in_clo : Bool,
+  names : Array[String],
+  kinds : Array[Int],
+  masks : Array[Int64],
+  x : SigNoescX,
+) -> Unit {
+  let mut i = 0
+  while i < args.length() {
+    let pi = match (cfd, args[i]) {
+      (Some((cm, cd)), EIdent(an, _)) if i < 62 && ((cm >> i.to_int64()) & 1L) != 0L && !x.shadow.contains(an) => {
+        let j = sig_feff_noesc_find(active, names, an)
+        if j >= 0 && x.pty[j].length() > 0 && x.pty[j] == sig_feff_ty_name(cd.params[i].ty, []) { j } else { -1 }
+      }
+      _ => -1
+    }
+    if pi >= 0 {
+      // The same-package callee is proven not to retain it there: only the closure bit goes.
+      masks[1] = masks[1] & (-1L ^ (1L << pi.to_int64()))
+      match cfd { Some((_, cd)) => x.used.set(cd.name, true); None => () }
+    } else {
+      sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks, x)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Returns `(agg_mask, clo_mask, agg_candidates, used)` of `fd` (`used`: the `known`
+/// callees a kept bit relied on); with an empty `known` this is the one-hop summary.
+fn sig_feff_noesc_masks_x(
+  fd : FnDecl,
+  self_ty : String,
+  tparams : Array[String],
+  only_clo : Bool,
+  known : Map[String, (Int64, FnDecl)],
+) -> (Int64, Int64, Int64, Array[String]) {
   let np = if fd.params.length() < 62 { fd.params.length() } else { 62 }
-  if np == 0 { return (0L, 0L) }
+  if np == 0 { return (0L, 0L, 0L, []) }
   let mut agg_cand : Int64 = 0L
   let mut clo_cand : Int64 = 0L
   let mut pi = 0
@@ -2517,37 +2625,168 @@ fn sig_feff_compute_noescape_masks(
     }
     pi = pi + 1
   }
-  if agg_cand == 0L && clo_cand == 0L { return (0L, 0L) }
+  if agg_cand == 0L && clo_cand == 0L { return (0L, 0L, 0L, []) }
   let names : Array[String] = []
   let kinds : Array[Int] = []
+  let x = SigNoescX::{ known: known, shadow: Map([]), pidx: Map([]), pty: [], used: Map([]) }
   pi = 0
   while pi < np {
     let p = fd.params[pi]
     names.push(p.name)
+    let tn = match p.ty {
+      TyName(_, _, _) => sig_feff_ty_name(p.ty, tparams)
+      TyMissing(_) if p.name == "self" && !str_arr_contains(tparams, self_ty) => self_ty
+      _ => ""
+    }
     let mut k = 0
     if (agg_cand & (1L << pi.to_int64())) != 0L {
-      let tn = match p.ty {
-        TyName(_, _, _) => sig_feff_ty_name(p.ty, tparams)
-        TyMissing(_) => self_ty
-        _ => ""
-      }
       if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 } else if tn == "ImmBytesView" { k = 4 }
     }
     kinds.push(k)
+    x.pty.push(tn)
     pi = pi + 1
+  }
+  for i in 0..<fd.params.length() {
+    // Parameters past the 62 tracked ones only block resolution through their names.
+    if i < np { x.pidx.set(fd.params[i].name, i) } else { x.shadow.set(fd.params[i].name, true) }
   }
   let masks : Array[Int64] = [agg_cand, clo_cand]
   let active = agg_cand | clo_cand
+  // Default arguments are checked where the call is written: never resolved to `known`.
+  let x0 = SigNoescX::{ known: Map([]), shadow: Map([]), pidx: x.pidx, pty: x.pty, used: Map([]) }
   pi = 0
   while pi < fd.params.length() {
     match fd.params[pi].default_expr {
-      Some(de) => sig_feff_noesc_scan_expr(de, active, false, names, kinds, masks)
+      Some(de) => sig_feff_noesc_scan_expr(de, active, false, names, kinds, masks, x0)
       None => ()
     }
     pi = pi + 1
   }
-  let _ = sig_feff_noesc_scan_stmts(fd.body, active, false, names, kinds, masks)
-  (masks[0], masks[1])
+  let _ = sig_feff_noesc_scan_stmts(fd.body, active, false, names, kinds, masks, x)
+  let used = x.used.keys()
+  sig_sort_strs_fast(used)
+  (masks[0], masks[1], agg_cand, used)
+}
+
+///|
+/// Package-wide `(agg, clo)` noescape masks of every function in `fn_decls`: the
+/// one-hop summary, then at most 3 rounds (the depth `pir_get_agg_noescape_mask_in`
+/// follows) that let a parameter passed straight to a same-package non-generic free
+/// function keep its agg bit when that callee's previous-round mask proves it does not
+/// escape there. Rounds only read the previous round's masks; a function whose kept
+/// bits depend on itself through such calls (direct or mutual recursion, where PIR
+/// stops at the cycle) is taken out of `known` and keeps its one-hop masks, and the
+/// rounds run again without it.
+fn sig_feff_pkg_noesc_masks(
+  fn_decls : Map[String, (FnDecl, Int)],
+  bt_shadow : Bool,
+  blocked : Map[String, Bool],
+) -> Map[String, (Int64, Int64)] {
+  let keys = fn_decls.keys()
+  sig_sort_strs_fast(keys)
+  let base : Map[String, (Int64, Int64)] = Map([])
+  let pend : Array[String] = []
+  for k in keys {
+    match fn_decls.get(k) {
+      Some((fd, _)) =>
+        if fd.type_params.length() > 0 {
+          let (_, cm) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params, true)
+          base.set(k, (0L, cm))
+        } else {
+          let (am, cm, ac, _) = sig_feff_noesc_masks_x(fd, fd.receiver_type, [], bt_shadow, Map([]))
+          base.set(k, (am, cm))
+          if am != ac { pend.push(k) }
+        }
+      None => ()
+    }
+  }
+  let excl : Map[String, Bool] = Map([])
+  while true {
+    let out : Map[String, (Int64, Int64)] = Map([])
+    for k in keys {
+      match base.get(k) { Some(m) => out.set(k, m); None => () }
+    }
+    let deps : Map[String, Array[String]] = Map([])
+    let mut round = 0
+    let mut changed = pend.length() > 0
+    while changed && round < 3 {
+      changed = false
+      round = round + 1
+      let known : Map[String, (Int64, FnDecl)] = Map([])
+      for k in keys {
+        match (fn_decls.get(k), out.get(k)) {
+          (Some((fd, _)), Some((am, _))) if am != 0L && fd.receiver_type.length() == 0 && fd.type_params.length() == 0 && !blocked.contains(k) && !excl.contains(k) =>
+            known.set(k, (am, fd))
+          _ => ()
+        }
+      }
+      if known.length() == 0 { break }
+      let next : Array[(String, Int64)] = []
+      for k in pend {
+        match (fn_decls.get(k), out.get(k)) {
+          (Some((fd, _)), Some((am, _))) if !excl.contains(k) => {
+            let (am2, _, _, used) = sig_feff_noesc_masks_x(fd, fd.receiver_type, [], bt_shadow, known)
+            deps.set(k, used)
+            if am2 != am { next.push((k, am2)) }
+          }
+          _ => ()
+        }
+      }
+      for kv in next {
+        match out.get(kv.0) {
+          Some((_, cm)) => { out.set(kv.0, (kv.1, cm)); changed = true }
+          None => ()
+        }
+      }
+    }
+    let cyc = sig_feff_noesc_cycle_nodes(keys, deps)
+    if cyc.length() == 0 { return out }
+    for c in cyc { excl.set(c, true) }
+  }
+  Map([])
+}
+
+///|
+/// Keys left after repeatedly dropping every node with no remaining dependency and every
+/// node nothing remaining depends on: each lies on, or between, cycles of `deps`.
+fn sig_feff_noesc_cycle_nodes(keys : Array[String], deps : Map[String, Array[String]]) -> Array[String] {
+  let live : Map[String, Bool] = Map([])
+  for k in keys {
+    match deps.get(k) { Some(ds) if ds.length() > 0 => live.set(k, true); _ => () }
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    let has_in : Map[String, Bool] = Map([])
+    for k in keys {
+      if live.contains(k) {
+        match deps.get(k) {
+          Some(ds) => {
+            for d in ds { if live.contains(d) { has_in.set(d, true) } }
+          }
+          None => ()
+        }
+      }
+    }
+    for k in keys {
+      if live.contains(k) {
+        let mut has_out = false
+        match deps.get(k) {
+          Some(ds) => {
+            for d in ds { if live.contains(d) { has_out = true } }
+          }
+          None => ()
+        }
+        if !has_out || !has_in.contains(k) {
+          live.remove(k)
+          changed = true
+        }
+      }
+    }
+  }
+  let out : Array[String] = []
+  for k in keys { if live.contains(k) { out.push(k) } }
+  out
 }
 
 ///|
@@ -3358,11 +3597,19 @@ fn sig_resolve_xpkg_feff_with_priv(
   let export_seen : Map[String, Bool] = Map([])
   let export_keys : Array[String] = []
   let mut bt_shadow = false
+  // Names a bare call resolves to before (or instead of) a package function in
+  // `check_call_expr`: the always-built-in `StringBuilder` / `Map`, the `Some` / `Ok` /
+  // `Err` constructors, package constants (a function-typed one wins over a function of
+  // the same name), extern functions and re-exported names.
+  let imported : Map[String, Bool] = Map([])
+  for b in ["StringBuilder", "Map", "Some", "Ok", "Err"] { imported.set(b, true) }
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
     let mut ui = 0
     while ui < f.uses.length() {
+      imported.set(f.uses[ui].export_name, true)
+      imported.set(f.uses[ui].sym, true)
       let en = f.uses[ui].export_name
       if en == "StrView" || en == "BytesView" || en == "ImmBytesView" || en == "Option" { bt_shadow = true }
       ui = ui + 1
@@ -3374,6 +3621,8 @@ fn sig_resolve_xpkg_feff_with_priv(
           if sd.name == "StrView" || sd.name == "BytesView" || sd.name == "ImmBytesView" || sd.name == "Option" { bt_shadow = true }
         DEnum(ed) =>
           if ed.name == "Option" { bt_shadow = true }
+        DConst(cd) => imported.set(cd.name, true)
+        DExternFn(ed) => imported.set(ed.name, true)
         DFn(fd) => {
           let fkey = stub_fn_key(fd)
           if fd.type_bounds.length() == 0 {
@@ -3399,6 +3648,7 @@ fn sig_resolve_xpkg_feff_with_priv(
   }
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
+  let noesc = sig_feff_pkg_noesc_masks(fn_decls, bt_shadow, imported)
   let mut qbe_opt : Option[(QbeGen, LG)] = None
   let mut ei = 0
   while ei < export_keys.length() {
@@ -3428,12 +3678,7 @@ fn sig_resolve_xpkg_feff_with_priv(
         } else {
           sig_feff_opaque()
         }
-        let (agg_m, clo_m) = if fd.type_params.length() > 0 {
-          let (_, cm) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params, true)
-          (0L, cm)
-        } else {
-          sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], bt_shadow)
-        }
+        let (agg_m, clo_m) = noesc.get(fkey).unwrap_or((0L, 0L))
         if !b.writes_any || agg_m != 0L || clo_m != 0L {
           if agg_m == 0L && clo_m == 0L {
             out.set(fkey, b)

@@ -1,0 +1,99 @@
+#!/bin/sh
+# Cross-package transitive agg noescape (`#feff` package-wide masks) + flat `Array.insert`:
+# 1. `dep::address(dep::Key::fill(..), ..)` passes three sret `val struct` temporaries to a
+#    callee that hands them two calls down to private readers: the app SSA keeps them on the
+#    stack, and `--profile=alloc` counts no `alloc:val_struct` for the 1,000-call loop or for
+#    `set_insert(out, Key::{ .. })` (flat `Array.insert` copies the slots).
+# 2. Negatives (escape into a heap struct, a returned closure, a non-flat array element, a
+#    local closure shadowing the private reader, a function-typed package constant named
+#    like a package reader, `Some(..)` / `Ok(..)` next to a package `fn Some` / `fn Ok`)
+#    stay heap values and are read after the calls return: same output in dev, --release,
+#    ASan+LSan and Wasm32 dev / --release.
+set -eu
+. "$(dirname -- "$0")/../lib.sh"
+unset PION_TARGET || true
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+DIR="$ROOT_DIR/tests/e2e/xpkg_transitive_noescape"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+CAS_DIR="$TMP_DIR/cas"
+APP="$DIR/ws/app"
+EXPECT="xtn h=735376 n=200 ks=71420 neg=2170205185142300248"
+
+check() {
+  if [ "$2" != "$EXPECT" ]; then
+    echo "FAIL: xpkg_transitive_noescape $1: got '$2', expected '$EXPECT'" >&2
+    exit 1
+  fi
+  echo "xpkg_transitive_noescape $1 ok"
+}
+
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/rel" "$APP"
+check "native release" "$("$TMP_DIR/rel")"
+APP_SSA=$(grep -l "_fn_main(" "$CAS_DIR"/rel/ssa/*.ssa | head -n 1)
+test -n "$APP_SSA"
+python3 - "$APP_SSA" <<'PY'
+import re, sys
+ssa = open(sys.argv[1]).read()
+m = re.search(r"function [^\n]*_fn_main\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
+assert m, "main not found"
+body = m.group(1)
+fills = re.findall(r"call \$\S*Key__fill\((l [^,]+),", body)
+heap = [a for a in fills if a == "l 0"]
+# An sret `l 0` makes `Key::fill` heap-box its result: only the seven negatives may do that.
+assert len(fills) >= 8 and len(heap) == 7, "Key::fill sret args %s:\n%s" % (fills, body)
+assert "_fn_address(" in body, "address call not found:\n" + body
+print("xpkg_transitive_noescape SSA: %d Key::fill calls, %d heap sret (negatives only)" % (len(fills), len(heap)))
+PY
+PION_CACHE_DIR="$CAS_DIR/dev" "$PIONC" build -o "$TMP_DIR/dev" "$APP"
+check "native dev" "$("$TMP_DIR/dev")"
+
+PROF_LIB="${PION_RT_PROF_LIB:-$ROOT_DIR/out/libpionrt_prof.a}"
+if [ -s "$PROF_LIB" ]; then
+  env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
+    "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/p.json" "$APP" > "$TMP_DIR/p.out"
+  check "native profile" "$(head -n 1 "$TMP_DIR/p.out")"
+  python3 - "$TMP_DIR/p.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = d["managed"]
+reasons = {r["reason"]: r["count"] for r in d.get("alloc_reasons", [])}
+vs = reasons.get("alloc:val_struct", 0)
+# 8 rounds x (wrap + later + stash + shadowed + poison + trap_some + trap_ok) escaping keys
+# + 8 non-flat `Wide` elements; the 3,000 `address` keys and the 200 `sorted_keys`
+# literals box nothing.
+assert vs == 64, "expected exactly 64 alloc:val_struct (the escaping negatives), got %d: %s" % (vs, reasons)
+assert m["inuse_count"] == 0 and m["alloc_count"] == m["free_count"], "leak: %s" % m
+print("xpkg_transitive_noescape profile: alloc:val_struct=%d (negatives only), %d allocs, inuse=0 ok" % (vs, m["alloc_count"]))
+PY
+else
+  echo "NOTE: no libpionrt_prof.a; skipping --profile=alloc,rc"
+fi
+
+if command -v node >/dev/null 2>&1; then
+  for MODE in "" --release; do
+    PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" build $MODE --target wasm32 -o "$TMP_DIR/app.wasm" "$APP"
+    check "wasm32 ${MODE:-dev}" "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/app.wasm")"
+  done
+else
+  echo "NOTE: node unavailable; skipping xpkg_transitive_noescape Wasm32"
+fi
+
+CC_BIN="${CC:-cc}"
+ASAN_LIB="${PION_RT_ASAN_LIB:-${PION_ASAN_RT_LIB:-$TMP_DIR/libpionrt_asan.a}}"
+if [ -s "$ASAN_LIB" ] || CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$ASAN_LIB"; then
+  for MODE in "" --release; do
+    PION_CACHE_DIR="$CAS_DIR/asan" "$PIONC" build $MODE --emit-staticlib "$TMP_DIR/libapp.a" "$APP"
+    "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libapp.a" -Wl,--no-whole-archive "$ASAN_LIB" -lm -lpthread -o "$TMP_DIR/app_asan"
+    check "ASan/LSan ${MODE:-dev}" "$(ASAN_OPTIONS=detect_leaks=1 "$TMP_DIR/app_asan")"
+  done
+elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+  echo "FAIL: PION_REQUIRE_SANITIZERS=1 but cc -fsanitize=address is unavailable" >&2
+  exit 1
+else
+  echo "NOTE: cc -fsanitize=address unavailable; skipping xpkg_transitive_noescape ASan"
+fi
+
+echo "PASS: xpkg_transitive_noescape (SSA + profile + native dev/release + ASan/LSan + Wasm32 dev/release)"

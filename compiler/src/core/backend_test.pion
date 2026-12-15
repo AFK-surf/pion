@@ -22916,3 +22916,245 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
     }
   }
 }
+
+///|
+test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
+  // 1. Package-wide `#feff` agg masks follow same-package free calls (at most 3 hops) and
+  //    fail closed on escape, shadowing, closures, `mut` arguments, defaults, generics and cycles.
+  let lib_src =
+    #|pub val struct K {
+    #|  pub a : Int
+    #|  pub b : Int
+    #|  pub c : Int
+    #|  pub d : Int
+    #|}
+    #|pub fn K::mk(n : Int) -> K { K::{ a: n, b: n + 1, c: n + 2, d: n + 3 } }
+    #|struct Hold { k : K }
+    #|fn leaf(sb : StringBuilder, k : K) -> Unit { sb.write_string((k.a + k.b + k.c + k.d).to_string()) }
+    #|fn hop1(sb : StringBuilder, k : K) -> Unit { leaf(sb, k) }
+    #|fn hop2(sb : StringBuilder, k : K) -> Unit { hop1(sb, k) }
+    #|pub fn hop3(sb : StringBuilder, k : K) -> Unit { hop2(sb, k) }
+    #|pub fn hop4(sb : StringBuilder, k : K) -> Unit { hop3(sb, k) }
+    #|pub fn three(a : K, b : K, c : K) -> Int {
+    #|  let sb = StringBuilder()
+    #|  leaf(sb, a)
+    #|  leaf(sb, b)
+    #|  leaf(sb, c)
+    #|  sb.to_string().length()
+    #|}
+    #|pub fn K::emit(self : K, sb : StringBuilder) -> Unit { leaf(sb, self) }
+    #|fn keep(k : K) -> Hold { Hold::{ k: k } }
+    #|pub fn neg_esc(k : K) -> Int { keep(k).k.a }
+    #|pub fn neg_shadow(sb : StringBuilder, k : K) -> Int {
+    #|  let store : Array[K] = []
+    #|  let leaf = fn(s : StringBuilder, q : K) -> Unit { store.push(q) }
+    #|  leaf(sb, k)
+    #|  store.length()
+    #|}
+    #|pub fn neg_param(leaf : (StringBuilder, K) -> Unit, sb : StringBuilder, k : K) -> Unit { leaf(sb, k) }
+    #|fn mleaf(mut n : Int, k : K) -> Unit { n = n + k.a }
+    #|pub fn neg_mut(k : K) -> Int {
+    #|  let mut n = 0
+    #|  mleaf(mut n, k)
+    #|  n
+    #|}
+    #|fn rec(k : K, n : Int) -> Int { if n == 0 { k.a } else { rec(k, n - 1) } }
+    #|pub fn neg_rec(k : K) -> Int { rec(k, 3) }
+    #|pub fn neg_clo(sb : StringBuilder, k : K) -> Unit {
+    #|  let f = fn() { leaf(sb, k) }
+    #|  f()
+    #|}
+    #|fn dleaf(sb : StringBuilder, k : K, extra~ : Int = 0) -> Unit { sb.write_string((k.a + extra).to_string()) }
+    #|pub fn neg_default(sb : StringBuilder, k : K) -> Unit { dleaf(sb, k) }
+    #|fn gleaf[T](sb : StringBuilder, k : T) -> Unit { sb.write_string("g") }
+    #|pub fn neg_generic(sb : StringBuilder, k : K) -> Unit { gleaf(sb, k) }
+    #|fn K::sum(self : K) -> Int { self.a + self.b }
+    #|pub fn K::twice(self : K) -> Int { self.sum() + 1 }
+    #|pub fn via_method(o : K, sb : StringBuilder) -> Unit { sb.write_string(o.sum().to_string()) }
+    #|pub struct R {
+    #|  last : Array[Hold]
+    #|}
+    #|fn R::look(self : R, k : K) -> Int { k.a }
+    #|fn R::keep(self : R, k : K) -> Unit { self.last.push(Hold::{ k: k }) }
+    #|pub fn R::look_via(self : R, k : K) -> Int { self.look(k) }
+    #|pub fn R::keep_via(self : R, k : K) -> Unit { self.keep(k) }
+    #|pub fn R::shadow_via(self : R, k : K, other : R) -> Int {
+    #|  let self2 = other
+    #|  let k2 = k
+    #|  self2.look(k2)
+    #|}
+    #|fn ckeep(k : K, n : Int) -> Int { k.a + n }
+    #|let ckeep : (K, Int) -> Hold = fn(k : K, n : Int) -> Hold { Hold::{ k: k } }
+    #|pub fn poison(k : K, n : Int) -> Int { ckeep(k, n).k.a }
+    #|fn Some(k : K) -> Int { k.a }
+    #|fn Ok(k : K) -> Int { k.b }
+    #|fn Err(k : K) -> Int { k.c }
+    #|pub fn trap_some(k : K) -> Option[K] { Some(k) }
+    #|pub fn trap_ok(k : K) -> Result[K, Int] { Ok(k) }
+    #|pub fn trap_err(k : K) -> Result[Int, K] { Err(k) }
+    #|pub fn rec_swap(a : K, b : K, n : Int) -> Int {
+    #|  if n == 0 {
+    #|    return a.a + b.a
+    #|  }
+    #|  rec_swap(b, b, n - 1)
+    #|}
+    #|pub fn mrec_a(a : K, b : K, n : Int) -> Int {
+    #|  if n == 0 {
+    #|    return a.a + b.a
+    #|  }
+    #|  mrec_b(b, b, n - 1)
+    #|}
+    #|pub fn mrec_b(a : K, b : K, n : Int) -> Int {
+    #|  if n == 0 {
+    #|    return a.a + b.b
+    #|  }
+    #|  mrec_a(b, b, n - 1)
+    #|}
+    #|pub fn calls_rec(k : K) -> Int { rec_swap(k, k, 2) }
+  let lib_cr = check_source_files_with_imports("ntl", ["ntl.pion"], [lib_src], [], true)
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let (xm, _) = sig_resolve_xpkg_feff_from_tc(lib_cr.pkg, lib_cr.tc, false)
+  let want : Array[(String, Int64)] = [
+    ("hop3", 2L), ("hop4", 0L), ("three", 7L), ("K::emit", 1L), ("neg_esc", 0L), ("neg_shadow", 0L),
+    ("neg_param", 0L), ("neg_mut", 0L), ("neg_rec", 0L), ("neg_clo", 0L), ("neg_default", 0L),
+    ("neg_generic", 0L),
+    // Method calls are not resolved (only same-package free functions are): fail closed.
+    ("K::twice", 0L), ("via_method", 0L), ("R::look_via", 0L), ("R::keep_via", 0L), ("R::shadow_via", 1L),
+    // A function-typed constant and the `Some` / `Ok` / `Err` constructors win over a
+    // package function of the same name in `check_call_expr`.
+    ("poison", 0L), ("trap_some", 0L), ("trap_ok", 0L), ("trap_err", 0L),
+    // Direct and mutual recursion keep their one-hop masks (PIR stops at the cycle).
+    ("rec_swap", 1L), ("mrec_a", 1L), ("mrec_b", 1L), ("calls_rec", 0L),
+  ]
+  for w in want {
+    let got = match xm.get(w.0) { Some(eff) => eff.agg_noescape_mask; None => 0L }
+    assert_true(got == w.1, w.0 + ": agg mask " + got.to_string() + ", want " + w.1.to_string())
+  }
+  // An extern function sharing a package function's name: either refused, or the name is
+  // never resolved to the package function.
+  let ext_src =
+    #|pub val struct K {
+    #|  pub a : Int
+    #|  pub b : Int
+    #|  pub c : Int
+    #|  pub d : Int
+    #|}
+    #|fn xleaf(k : K) -> Int { k.a }
+    #|extern "C" fn xleaf(n : Int) -> Int = "abs"
+    #|pub fn via_extern(k : K) -> Int { xleaf(k) }
+  let ext_cr = check_source_files_with_imports("ntlx", ["ntlx.pion"], [ext_src], [], true)
+  if ext_cr.diagnostics.length() == 0 {
+    let (xe, _) = sig_resolve_xpkg_feff_from_tc(ext_cr.pkg, ext_cr.tc, false)
+    let got = match xe.get("via_extern") { Some(eff) => eff.agg_noescape_mask; None => 0L }
+    assert_true(got == 0L, "via_extern: agg mask " + got.to_string())
+  }
+  // `.pionstub` round trip keeps the transitive masks.
+  let stub = emit_pion_stub_ex_tc(lib_cr.pkg, lib_cr.tc, "", "")
+  let stub_cr = check_source_files_with_imports("ntl", ["ntl.pionstub"], [stub], [], true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  for w in want {
+    assert_true(sig_xpkg_agg_noescape_mask(stub_cr.tc, w.0) == w.1, "stub " + w.0 + ":\n" + stub)
+  }
+  // 2. The package-wide masks never exceed what PIR proves inside the package.
+  let cr_par = check_source_files_full("ntl", ["ntl.pion"], [lib_src])
+  assert_true(cr_par.diagnostics.length() == 0, check_result_to_json(cr_par.diagnostics))
+  let g_par = qbe_new(cr_par.tc, true, false)
+  let lg_par = pir_lg_new(cr_par.tc, true)
+  let mut checked = 0
+  for fname in xm.keys() {
+    let fi_opt = match cr_par.tc.fns.get(fname) { Some(fi) => Some(fi); None => cr_par.tc.methods.get(fname) }
+    match (fi_opt, xm.get(fname)) {
+      (Some(fi), Some(eff)) if fi.decl.type_params.length() == 0 => {
+        let mut elig : Int64 = 0L
+        let mut pj = 0
+        while pj < fi.param_tys.length() && pj < fi.decl.params.length() && pj < 62 {
+          if !fi.decl.params[pj].is_mut && pir_ty_is_stack_agg_param(g_par, fi.param_tys[pj]) { elig = elig | (1L << pj.to_int64()) }
+          pj = pj + 1
+        }
+        let key = if cr_par.tc.fns.contains(fname) { "fn:" + l_gq(cr_par.tc.pkg_name, fname) } else { "fn:" + cr_par.tc.pkg_name + "::" + fname }
+        assert_true(pir_lookup_citem_fn(g_par, lg_par, key) is Some(_), "PIR lookup missed " + key)
+        let pir = pir_get_agg_noescape_mask(g_par, lg_par, key)
+        assert_true((eff.agg_noescape_mask & elig & (-1L ^ pir)) == 0L, "xpkg agg mask exceeded PIR on " + fname)
+        if (eff.agg_noescape_mask & elig) != 0L { checked = checked + 1 }
+      }
+      _ => ()
+    }
+  }
+  assert_true(checked >= 3, "expected >= 3 non-zero masks checked against PIR, got " + checked.to_string())
+  // 3. A cross-package caller keeps sret `val struct` temporaries on the stack only when the
+  //    callee's transitive mask allows it.
+  let app_src =
+    #|import "ntl"
+    #|pub fn use_three(n : Int) -> Int {
+    #|  let mut t = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    t = t + ntl::three(ntl::K::mk(i), ntl::K::mk(i + 1), ntl::K::mk(i + 2))
+    #|    i = i + 1
+    #|  }
+    #|  t
+    #|}
+    #|pub fn use_esc(n : Int) -> Int { ntl::neg_esc(ntl::K::mk(n)) }
+  for wasm in [false, true] {
+    let app_cr = check_source_files_with_imports("napp", ["main.pion"], [app_src], [imported_pkg_new("ntl", stub_cr.tc)], true)
+    assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+    let ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["ntl"], wasm).ssa
+    let f3 = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_three(")
+    let fe = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_esc(")
+    assert_true(f3.length() > 0 && !f3.contains("$pion_alloc") && f3.split("_box").length() == f3.split("stk_box").length(), "use_three must not heap-allocate K:\n" + f3)
+    assert_true(fe.length() > 0 && (fe.contains("$pion_alloc") || fe.contains("_box")), "use_esc must heap-allocate K:\n" + fe)
+  }
+  // 4. `Array.insert` copies a flat `val struct` by value (like `push` / `set`); a non-flat
+  //    element keeps the boxed value.
+  let ins_src =
+    #|val struct P {
+    #|  a : Int
+    #|  b : Int
+    #|  c : Int
+    #|  d : Int
+    #|}
+    #|val struct Big {
+    #|  a : Int
+    #|  b : Int
+    #|  c : Int
+    #|  d : Int
+    #|  e : Int
+    #|  f : Int
+    #|  g : Int
+    #|  h : Int
+    #|  i : String
+    #|}
+    #|fn ins(s : Array[P], k : P) -> Unit { s.insert(0, k) }
+    #|fn ins_big(s : Array[Big], k : Big) -> Unit { s.insert(0, k) }
+    #|pub fn sorted_p(n : Int) -> Int {
+    #|  let out : Array[P] = []
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    ins(out, P::{ a: i, b: i, c: i, d: i })
+    #|    let q = P::{ a: i, b: 1, c: 2, d: 3 }
+    #|    out.insert(0, q)
+    #|    i = i + 1
+    #|  }
+    #|  out.length() + out[0].a
+    #|}
+    #|pub fn sorted_big(n : Int) -> Int {
+    #|  let out : Array[Big] = []
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    ins_big(out, Big::{ a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i, i: "x" })
+    #|    i = i + 1
+    #|  }
+    #|  out.length()
+    #|}
+  for wasm in [false, true] {
+    match cli_compile_qbe_for_target("ains", ["ains.pion"], [ins_src], true, wasm) {
+      Err(e) => assert_true(false, e)
+      Ok(out) => {
+        let fp = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_p(")
+        let fb = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_big(")
+        assert_true(fp.length() > 0 && !fp.contains("$pion_alloc") && fp.split("_box").length() == fp.split("stk_box").length(), "sorted_p must not box P:\n" + fp)
+        assert_true(fb.length() > 0 && (fb.contains("$pion_alloc") || fb.contains("_box")), "sorted_big must box Big:\n" + fb)
+      }
+    }
+  }
+}
