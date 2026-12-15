@@ -512,10 +512,12 @@ jobs:
             cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/native_link.pion') }}-
             cross-zig-0.17.1-linux-x64-e2e-v5-
 
-      # Shard 1 also runs the Zig cross E2E (scripts/ci-cross-zig.sh), started
-      # first beside the E2E pool instead of after it: it used to add its
-      # whole 30-45 s serially to the slowest job of the workflow.
-      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 1 + Zig cross E2E alongside)
+      # Shard 1 also runs the Zig cross E2E (scripts/ci-cross-zig.sh) and shard 0
+      # the Wasm32 plugin non-JIT native host E2E (JS == Rust wasmi), each started
+      # first beside the E2E pool instead of after it: the Zig one used to add its
+      # whole 30-45 s, the wasmi one 11-30 s, serially to its shard. Both still run
+      # with PION_CI_CACHE_ONLY=1 (they are the default-branch cache producers).
+      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 0 + wasmi host E2E, shard 1 + Zig cross E2E alongside)
         id: zige2e
         env:
           PION_REQUIRE_SANITIZERS: "1"
@@ -523,10 +525,16 @@ jobs:
           PION_SKIP_WASM_PLUGIN_JS_E2E: "1"
         run: |
           ulimit -c 0
-          ZIG_PID=""
-          if [ "${{ matrix.shard }}" = 1 ]; then
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            SIDE_LOG=wasmi-e2e.log
+            SIDE_NAME="Wasm32 Plugin Non-JIT Native Host E2E (JS == Rust wasmi, shard 0)"
+            ( set -eu; unset PION_REQUIRE_SANITIZERS PION_QBE_CHECK PION_SKIP_WASM_PLUGIN_JS_E2E; T0=$(date +%s); PION_WASMI_TARGET_DIR=/tmp/pion-wasmi-target sh examples/wasm_plugin/run_e2e.sh --require-wasmi out/pionc_linux; echo "[TIME] wasmi host E2E $(( $(date +%s) - T0 ))s" ) > wasmi-e2e.log 2>&1 &
+            SIDE_PID=$!
+          else
+            SIDE_LOG=zig-e2e.log  # scripts/ci-zig-cache-digest.sh reads it
+            SIDE_NAME="Zig cross E2E (shard 1)"
             ( set -eu; T0=$(date +%s); PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux; echo "[TIME] Zig cross E2E $(( $(date +%s) - T0 ))s" ) > zig-e2e.log 2>&1 &
-            ZIG_PID=$!
+            SIDE_PID=$!
           fi
           rc=0
           if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
@@ -534,19 +542,16 @@ jobs:
           else
             sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2" || rc=1
           fi
-          if [ -n "$ZIG_PID" ]; then
-            wait "$ZIG_PID" || rc=1
-            echo "::group::Zig cross E2E (shard 1)"
-            cat zig-e2e.log
-            echo "::endgroup::"
+          side_rc=0
+          wait "$SIDE_PID" || side_rc=$?
+          echo "::group::$SIDE_NAME"
+          cat "$SIDE_LOG"
+          echo "::endgroup::"
+          if [ "$side_rc" != 0 ]; then
+            echo "::error title=Side E2E failed::$SIDE_NAME exited $side_rc (its log is in the group above)"
+            rc=1
           fi
           exit "$rc"
-
-      - name: Wasm32 Plugin Non-JIT Native Host E2E (JS == Rust wasmi, shard 0)
-        if: matrix.shard == 0
-        env:
-          PION_WASMI_TARGET_DIR: /tmp/pion-wasmi-target
-        run: sh examples/wasm_plugin/run_e2e.sh --require-wasmi out/pionc_linux
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
@@ -968,8 +973,22 @@ jobs:
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          sh tests/e2e/diag_deps/run_e2e.sh out/pionc_win.exe
-          sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe
+          # Independent suites (each its own mktemp dir and PION_CACHE_DIR): pkg_install runs
+          # beside diag_deps instead of after it; both must pass.
+          ( set -eu; sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe ) > pkg-install-e2e.log 2>&1 &
+          PKG_PID=$!
+          rc=0
+          sh tests/e2e/diag_deps/run_e2e.sh out/pionc_win.exe || rc=1
+          pkg_rc=0
+          wait "$PKG_PID" || pkg_rc=$?
+          echo "::group::pkg_install E2E"
+          cat pkg-install-e2e.log
+          echo "::endgroup::"
+          if [ "$pkg_rc" != 0 ]; then
+            echo "::error title=pkg_install E2E failed::exit $pkg_rc (its log is in the group above)"
+            rc=1
+          fi
+          exit "$rc"
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
       # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
