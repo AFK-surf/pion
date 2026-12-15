@@ -22,12 +22,10 @@
 #      independent C oracle.c: 20 functions x 40 memory layouts (separate,
 #      identical, shifted dst/src) compare the return value and the whole
 #      buffer, `total 800 bad 0`, identical on both routes.
-#   3. Linux x86-64: the executable sections of `--obj` equal those of the
-#      assembled text byte for byte (relocated fields compared as relocations);
-#      with bounded `max-skip = 7` loop alignment (`.p2align 4,,7`), 1..7B NOP
-#      spellings match GNU `as` identically so all 20/20 functions (including
-#      divbody, nine9 and varstart) are byte-identical;
-#      the 13 fully expanded functions have no backward branch, the others
+#   3. Linux x86-64: 17 executable sections match assembled text byte for
+#      byte. Three retained loops need extra padding before the fused
+#      backedge in direct ELF output. Relocations must match in all 20.
+#      The 13 fully expanded functions have no backward branch, the others
 #      exactly one.
 #   4. benchmarks/pion/fannkuchredux.pion dev and --release print the C
 #      result (`73196 38` for n = 10) and the release SSA expands loops.
@@ -137,13 +135,9 @@ case "$HOST" in
   objdump -d --no-show-raw-insn "$TMP_DIR/text.o" > "$TMP_DIR/text.dis"
   python3 -E - "$TMP_DIR/direct.o" "$TMP_DIR/text.o" "$TMP_DIR/direct.dis" "$TMP_DIR/text.dis" <<'PYEOF'
 import re, struct, sys
-# Every function must be identical byte for byte, or differ only by the two
-# known, pre-existing differences of the direct object route: the padding in
-# front of an aligned loop header (one 10-byte `cs nopw` from as, `nopw` +
-# `nop` from --obj) and amd64/elf.c's flags-dead `mov a, d; add v, d` ->
-# `lea v(a), d` rewrite. Those functions are compared as canonical
-# instruction streams (NOPs dropped, the as pair fused into the lea, branch
-# targets as instruction indices).
+# Canonicalize padding (including direct ELF backedge guards) and the
+# flags-dead mov/add to lea rewrite. Compare branch targets by instruction
+# index so that different displacements still have to reach the same code.
 R64 = {}
 for n in 'ax bx cx dx si di bp sp'.split():
     R64['e' + n] = R64['r' + n] = 'r' + n
@@ -332,7 +326,21 @@ for n in sorted(a):
 LOOPFREE = ['up4', 'down4', 'falseback5', 'wrap3', 'signcross2', 'udown4', 'extsw5', 'extuw3',
             'once1', 'eight8', 'long7', 'alias6', 'nested']
 need(not set(LOOPFREE) & set(rewritten), f"expanded functions differ: {sorted(set(LOOPFREE) & set(rewritten))}")
-need(rewritten == [], f"unexpected canonical-only set {rewritten}")
+# Only these retained loops need 32-byte JCC boundary padding before
+# the fused compare and branch. GNU as does not insert that padding.
+guards = {'divbody': 0x1d, 'multi': 0x5d, 'twophi': 0x1c}
+need(rewritten == sorted(guards), f"unexpected canonical-only set {rewritten}")
+for fn, pos in guards.items():
+    direct, text = a['.text.' + fn][0], b['.text.' + fn][0]
+    # Reconstruct the exact guarded bytes from the assembled cmp imm8 + jl
+    # rel8. The target stays fixed, so the displacement shrinks by the pad.
+    pad = 32 - pos % 32
+    nop = {3: bytes.fromhex('0f 1f 00'), 4: bytes.fromhex('0f 1f 40 00')}[pad]
+    need(text[pos] == 0x83 and text[pos + 3] == 0x7c, f"{fn}: expected cmp/jl")
+    expected = bytearray(text)
+    expected[pos + 4] -= pad
+    expected[pos:pos] = nop
+    need(direct == expected, f"{fn}: unexpected change beyond the {pad}-byte JCC guard")
 print(f"p117 --obj == as: {len(a)} function sections ({total} bytes, {nrel} relocations): {exact} byte-identical, "
       f"{len(rewritten)} equal up to NOP padding / the --obj lea rewrite ({', '.join(rewritten) or '-'})")
 PYEOF

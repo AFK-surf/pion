@@ -11,7 +11,7 @@
 #   9. x86-64 adjacent single-use integer load folding into cmp (foldcompareloads) + safety guards
 #  10. x86-64 `copy 0` -> xor %r32, %r32 when intrablock FLAGS are dead (kept as mov $0 when live)
 #  11. x86-64 three-address integer add -> lea (reg+reg, reg+disp32, Kw, %r12/%r13) when FLAGS are dead
-#  ELF64 x86-64 function sections: loop headers 16-byte, jump tables 4-byte, loop-free functions byte-aligned
+#  ELF64 x86-64 function sections: loop functions 32-byte, jump tables 4-byte, loop-free functions byte-aligned
 #  ELF64 startup locality: `main` + constant initializers in `.text.startup.<sym>`
 set -eu
 
@@ -1622,36 +1622,36 @@ if [ "$UNAME_M" = "x86_64" ]; then
   fi
   echo "[PASS] x86_64 ELF64 encoding + relocs + execution: $OUT_X64"
   # Function sections: a direct ELF64 `.text.<sym>` section is promoted to
-  # 16 bytes only when its function has a true loop header (opt4_loop,
+  # 32 bytes only when its function has a true loop header (opt4_loop,
   # opt8_relax_loop) and to 4 for an inline jump table (opt12_jtbl_zero);
   # a loop-free function stays byte-aligned whether it branches
   # (opt3_short_br) or not (opt12_fp_poszero), so it carries no padding.
-  # Every loop function starts at a multiple of 16 in the linked program.
+  # Every loop function starts at a multiple of 32 in the linked program.
   if command -v readelf >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
     readelf -SW "$TMP_DIR/opts_x64.o" | awk '
       { sub(/^ *\[ *[0-9]+\] */, "") }
       $1 ~ /^\.text\./ && $2 == "PROGBITS" {
         name = substr($1, 7); al = $NF + 0
         if (name in want) { seen[name] = 1; if (al != want[name]) { bad++; print "  " $1 " Al=" al " want " want[name] > "/dev/stderr" } }
-        if (al >= 16) print name
+        if (al >= 32) print name
       }
-      BEGIN { want["opt4_loop"] = 16; want["opt8_relax_loop"] = 16; want["opt12_jtbl_zero"] = 4
+      BEGIN { want["opt4_loop"] = 32; want["opt8_relax_loop"] = 32; want["opt12_jtbl_zero"] = 4
               want["opt3_short_br"] = 1; want["opt12_fp_poszero"] = 1 }
       END { for (k in want) if (!(k in seen)) { bad++; print "  .text." k " missing" > "/dev/stderr" } if (bad) exit 1 }' > "$TMP_DIR/qbe_fns.txt" || {
-      echo "FAIL: amd64/elf.c function section alignment (loop header: 16; jump table: 4; loop-free: 1)" >&2
+      echo "FAIL: amd64/elf.c function section alignment (loop function: 32; jump table: 4; loop-free: 1)" >&2
       exit 1
     }
     nm "$TMP_DIR/test_x64" | awk 'NR == FNR { want[$1] = 1; next }
       ($2 == "T" || $2 == "t") && ($3 in want) {
         n++; a = 0; h = $1
-        for (i = 1; i <= length(h); i++) a = (a * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1) % 16
+        for (i = 1; i <= length(h); i++) a = (a * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1) % 32
         if (a != 0) { bad++; print "  " $3 " @0x" h }
       }
       END { printf "  %d loop-aligned QBE functions checked\n", n; if (n < 2 || bad) exit 1 }' "$TMP_DIR/qbe_fns.txt" - >&2 || {
-      echo "FAIL: a loop-aligned QBE function entry in the linked x86_64 binary is not at a multiple of 16" >&2
+      echo "FAIL: a loop-aligned QBE function entry in the linked x86_64 binary is not at a multiple of 32" >&2
       exit 1
     }
-    echo "[PASS] x86_64 ELF64 function sections: loop headers 16, jump tables 4, loop-free functions byte-aligned"
+    echo "[PASS] x86_64 ELF64 function sections: loop functions 32, jump tables 4, loop-free functions byte-aligned"
   fi
 
   # Cross-check AArch64 if cross-gcc + qemu-aarch64 are installed

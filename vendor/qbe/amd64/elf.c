@@ -218,6 +218,8 @@ typedef struct {
 	uint32_t target_bid;
 	uint8_t is_cond;       /* 1 = jcc (0f 8x -> 7x), 0 = jmp (e9 -> eb) */
 	uint8_t cc;            /* condition code for jcc */
+	uint8_t guard_len;     /* bytes through near jcc, including fused op; 0 if unguarded */
+	uint8_t pad;
 } BrFixup;
 
 typedef struct {
@@ -765,6 +767,7 @@ typedef struct {
 	size_t njtfixups;
 	size_t cap_jtfixups;
 	int grouped_cvt;
+	uint32_t fus_start, fus_end; /* last candidate for macro-fusion */
 	/* amd64_win frame & SEH state */
 	bits xmm_save;
 	int nxmm;
@@ -792,6 +795,7 @@ ef_add_fixup(EF *e, uint32_t disp_off, uint32_t next_pc, uint32_t target_bid,
 	f->target_bid = target_bid;
 	f->is_cond = is_cond;
 	f->cc = cc;
+	f->guard_len = f->pad = 0;
 }
 
 static void
@@ -1254,21 +1258,27 @@ enc_alu_imm(int is64, uint8_t grp, RmOp dst, int64_t imm)
 static void
 enc_alu_op(int is64, uint8_t grp, Ref src, Ref dst, EF *e)
 {
+	/* Record the actual ALU instruction after any two-address setup. */
+	uint32_t start = text_pos();
 	RmOp d = ref_to_rm(dst, 0, e);
 	if (rtype(src) == RCon) {
 		Con *c = &e->fn->con[src.val];
 		assert(c->type == CBits);
 		enc_alu_imm(is64, grp, d, c->bits.i);
-		return;
-	}
-	RmOp s = ref_to_rm(src, 0, e);
-	if (!s.is_mem) {
-		/* op r -> r/m */
-		emit_modrm(0, is64, 0, (uint8_t)(grp * 8u + 1u), -1, s.reg, d, 0, 0);
 	} else {
-		/* op m -> r */
-		assert(!d.is_mem);
-		emit_modrm(0, is64, 0, (uint8_t)(grp * 8u + 3u), -1, d.reg, s, 0, 0);
+		RmOp s = ref_to_rm(src, 0, e);
+		if (!s.is_mem) {
+			/* op r -> r/m */
+			emit_modrm(0, is64, 0, (uint8_t)(grp * 8u + 1u), -1, s.reg, d, 0, 0);
+		} else {
+			/* op m -> r */
+			assert(!d.is_mem);
+			emit_modrm(0, is64, 0, (uint8_t)(grp * 8u + 3u), -1, d.reg, s, 0, 0);
+		}
+	}
+	if (grp == 0 || grp == 4 || grp == 5 || grp == 7) {
+		e->fus_start = start;
+		e->fus_end = text_pos();
 	}
 }
 
@@ -1969,7 +1979,9 @@ emitins(Ins i, EF *e)
 				if (c->type == CBits
 				&& (is64 ? c->bits.i : (int64_t)(int32_t)(uint32_t)c->bits.i) == 0) {
 					RmOp d = rm_reg(hw_reg(i.arg[1].val));
+					e->fus_start = text_pos();
 					emit_modrm(0, is64, 0, 0x85, -1, d.reg, d, 0, 0);
+					e->fus_end = text_pos();
 					break;
 				}
 			}
@@ -1978,6 +1990,7 @@ emitins(Ins i, EF *e)
 		break;
 
 	case Oxtest:
+		e->fus_start = text_pos();
 		if (rtype(i.arg[0]) == RCon) {
 			Con *c = &e->fn->con[i.arg[0].val];
 			assert(c->type == CBits);
@@ -2005,6 +2018,7 @@ emitins(Ins i, EF *e)
 				emit_modrm(0, is64, 0, 0x85, -1, b.reg, a, 0, 0);
 			}
 		}
+		e->fus_end = text_pos();
 		break;
 
 	case Ocall:
@@ -2113,7 +2127,9 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l, int emit_table)
 
 	if (!qbe_jtbl_bounds_proven(b, e->fn)) {
 		/* cmpl $njtbl, %idx_d */
+		e->fus_start = text_pos();
 		enc_alu_imm(0, 7, rm_reg(idx_hw), (int64_t)(int32_t)b->njtbl);
+		e->fus_end = text_pos();
 
 		/* jae default_blk (b->s1) */
 		emit_u8(0x0f);
@@ -2574,9 +2590,13 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 	if (!wide)
 		die("elf: out of memory");
 	int changed;
+	uint32_t pc;
+	size_t rounds = 0;
 	do {
+		if (++rounds > nf + 1)
+			die("elf: branch relaxation failed to converge");
 		changed = 0;
-		uint32_t pc = blocks[fn->start->id].before;
+		pc = blocks[fn->start->id].before;
 		for (Blk *b = fn->start; b; b = b->link) {
 			LayoutBlock *l = blocks + b->id;
 			if (l->aligned == 2) {
@@ -2587,30 +2607,27 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 					pc += pad;
 			}
 			l->new_start = pc;
-			if (l->has_jtbl) {
-				if (l->limit > l->first) {
-					assert(l->limit == l->first + 1);
-					BrFixup *f = e->fixups + l->first;
-					uint32_t shrink = wide[l->first] ? 0u : 4u;
-					next[l->first] = l->new_start + (f->next_pc - l->start) - shrink;
-					pc = next[l->first] + (l->jtbl_tail_end - f->next_pc);
-				} else {
-					pc = l->new_start + (l->jtbl_tail_end - l->start);
+			/* Only the first branch can be conditional. Recompute its
+			 * padding in layout order for each monotone widening round.
+			 * Comparing the exclusive end also catches ending on 32B. */
+			uint32_t pad = 0, shrink = 0;
+			for (size_t k = l->first; k < l->limit; k++) {
+				BrFixup *f = e->fixups + k;
+				if (!wide[k])
+					shrink += f->is_cond ? 4u : 3u;
+				uint32_t end = pc + (f->next_pc - l->start) - shrink;
+				if (f->guard_len) {
+					assert(k == l->first && f->guard_len < 32);
+					uint32_t start = end + shrink - f->guard_len;
+					pad = (start >> 5) == (end >> 5) ? 0 : 32 - (start & 31);
+					f->pad = (uint8_t)pad;
 				}
-				if (l->has_jtbl == 1) {
-					l->jtbl_new_base = (uint32_t)align_up(pc, 4);
-					pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
-				}
-			} else {
-				pc += l->end - l->start;
-				uint32_t shrink = 0;
-				for (size_t k = l->first; k < l->limit; k++) {
-					BrFixup *f = e->fixups + k;
-					if (!wide[k])
-						shrink += f->is_cond ? 4u : 3u;
-					next[k] = l->new_start + (f->next_pc - l->start) - shrink;
-				}
-				pc -= shrink;
+				next[k] = end + pad;
+			}
+			pc += (l->has_jtbl ? l->jtbl_tail_end : l->end) - l->start + pad - shrink;
+			if (l->has_jtbl == 1) {
+				l->jtbl_new_base = (uint32_t)align_up(pc, 4);
+				pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
 			}
 		}
 		for (size_t k = 0; k < nf; k++) {
@@ -2629,16 +2646,25 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 		LayoutBlock *l = blocks + b->id;
 		emit_nops(&out, l->new_start - out.len);
 		uint32_t stop = (l->has_jtbl && l->first == l->limit) ? l->jtbl_tail_end : l->end;
+		uint32_t split = stop, pad = 0;
 		if (l->first != l->limit) {
 			BrFixup *f = e->fixups + l->first;
 			stop = f->disp_off - (f->is_cond ? 2u : 1u);
+			pad = f->pad;
+			split = pad ? f->next_pc - f->guard_len : stop;
+			assert(l->start <= split && split <= stop);
 		}
 		while (r < sec->nrelocs && sec->relocs[r].offset < stop) {
 			assert(sec->relocs[r].offset >= l->start);
-			sec->relocs[r].offset = l->new_start + (sec->relocs[r].offset - l->start);
+			uint64_t off = sec->relocs[r].offset;
+			sec->relocs[r].offset = l->new_start + (off - l->start) + (off >= split ? pad : 0);
 			r++;
 		}
-		buf_put(&out, sec->buf.data + l->start, stop - l->start);
+		buf_put(&out, sec->buf.data + l->start, split - l->start);
+		if (pad) {
+			emit_nops(&out, pad);
+			buf_put(&out, sec->buf.data + split, stop - split);
+		}
 		for (size_t k = l->first; k < l->limit; k++) {
 			BrFixup *f = e->fixups + k;
 			int64_t d = (int64_t)blocks[f->target_bid].new_start - (int64_t)next[k];
@@ -2695,7 +2721,7 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			assert(stop == l->end);
 		}
 	}
-	assert(r == sec->nrelocs && out.len <= sec->buf.len);
+	assert(r == sec->nrelocs && out.len == pc);
 	free(sec->buf.data);
 	sec->buf = out;
 	free(wide);
@@ -2717,7 +2743,7 @@ amd64_elf_fn(Fn *fn)
 	} else {
 		/* parse.c sets default fn->lnk.align = 16; keep ELF function
 		 * sections byte-aligned by default and promote on demand
-		 * (4 for inline jump tables, 16 for true loop headers). */
+		 * (4 for inline jump tables, 32 for exclusive sections with loops). */
 		al = fn->lnk.align > 16 ? (uint64_t)fn->lnk.align : 1ULL;
 	}
 	int fn_sec = SEC_TEXT;
@@ -2836,8 +2862,9 @@ amd64_elf_fn(Fn *fn)
 				Sec *ts = &E0.secs[E0.cur_text_sec];
 				uint64_t cur = sec_size(ts);
 				uint64_t pad = (16ULL - (cur & 15ULL)) & 15ULL;
-				if (ts->align < 16)
-					ts->align = 16;
+				uint64_t align = exclusive_sec ? 32 : 16;
+				if (ts->align < align)
+					ts->align = align;
 				if (b->loop >= 100) {
 					l->aligned = 2;
 					if (pad > 0)
@@ -2966,6 +2993,21 @@ amd64_elf_fn(Fn *fn)
 		}
 		}
 		l->limit = e.nfixups;
+		if (exclusive_sec && !E0.is_coff && b->loop > 1 && l->first < l->limit) {
+			BrFixup *f = e.fixups + l->first;
+			if (f->is_cond && f->target_bid <= b->id) {
+				/* Anchor the section so linking cannot flip bit 4.
+				 * Keep relocatable operands outside the fused span. */
+				Sec *ts = &E0.secs[E0.cur_text_sec];
+				if (ts->align < 32)
+					ts->align = 32;
+				uint32_t start = f->disp_off - 2;
+				if (e.fus_end == start && e.fus_start >= l->start
+				&& (!ts->nrelocs || ts->relocs[ts->nrelocs-1].offset < e.fus_start))
+					start = e.fus_start;
+				f->guard_len = (uint8_t)(f->next_pc - start);
+			}
+		}
 		l->end = text_pos();
 	}
 
