@@ -7215,6 +7215,126 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
 }
 
 ///|
+/// Every `$pion_vmap_*` helper keeps its loop counters and probe cursors in SSA `phi`s:
+/// an `alloc*` outside `@start` is a dynamic `alloca` in QBE (frame pointer, `sub sp` per
+/// call, no `mem2reg`). Returns the first `alloc` line of a vmap helper (`""` if none)
+/// and counts the vmap helpers and the `phi`s they carry.
+fn vmap_phi_scan(ssa : String) -> (String, Int, Int) {
+  let lines = ssa.split("\n")
+  let mut in_vmap = false
+  let mut hdr = ""
+  let mut nfn = 0
+  let mut nphi = 0
+  let mut i = 0
+  while i < lines.length() {
+    let ln = lines[i]
+    if ln.contains("function ") && ln.ends_with("{") {
+      in_vmap = ln.contains("$pion_vmap_")
+      hdr = ln
+      if in_vmap {
+        nfn = nfn + 1
+      }
+    } else if in_vmap && ln.contains(" alloc") {
+      return (hdr + " :: " + ln, nfn, nphi)
+    } else if in_vmap && ln.contains(" phi @") {
+      nphi = nphi + 1
+    }
+    i = i + 1
+  }
+  ("", nfn, nphi)
+}
+
+///|
+test "vmap_helpers_use_phi_not_dynamic_alloca" {
+  let src =
+    #|pub struct Tri {
+    #|  a : Int
+    #|  b : Int
+    #|  c : Int
+    #|}
+    #|pub fn main(world : World) -> Int {
+    #|  let mi : Map[Int, Int] = Map::with_capacity(4)
+    #|  let ms : Map[Int, String] = Map::with_capacity(4)
+    #|  let mp : Map[(Int, Int), Int] = Map([])
+    #|  let mt : Map[Tri, String] = Map([])
+    #|  let mut i = 0
+    #|  while i < 100 {
+    #|    mi.set(i, i * 2)
+    #|    ms.set(i, i.to_string())
+    #|    mp.set((i, -i), i)
+    #|    mt.set(Tri::{ a: i, b: i + 1, c: i + 2 }, "t")
+    #|    i += 1
+    #|  }
+    #|  mi.remove(3)
+    #|  ms.remove(4)
+    #|  mp.remove((5, -5))
+    #|  mt.remove(Tri::{ a: 6, b: 7, c: 8 })
+    #|  let n = mi.keys().length() + ms.keys().length() + mp.keys().length() + mt.keys().length()
+    #|  let c1 = mi.copy()
+    #|  let c2 = ms.copy()
+    #|  let c3 = mt.copy()
+    #|  let hit = mi.contains(5) && ms.contains(6) && mi.get(7).unwrap_or(0) == 14
+    #|  let g = mi[8] + mp[(9, -9)] + ms[10].length()
+    #|  let t = match ms.get(11) {
+    #|    Some(s) => s.length()
+    #|    None => 0
+    #|  }
+    #|  mi.clear()
+    #|  ms.clear()
+    #|  mt.clear()
+    #|  let q : Mutex[Map[Int, String]] = Mutex::new(c2)
+    #|  scope(world, fn(sc : Scope) -> Unit {
+    #|    spawn(sc, fn() -> Unit {
+    #|      q.with_lock(fn(m : Map[Int, String]) -> Unit { m.set(1, "x") })
+    #|    })
+    #|  })
+    #|  n + c1.length() + c3.length() + g + t + if hit { 1 } else { 0 }
+    #|}
+  let cr = check_source_files_full("vmap_phi", ["vmap_phi.pion"], [src])
+  assert_true(
+    cr.diagnostics.length() == 0,
+    check_result_to_json(cr.diagnostics),
+  )
+  let targets = ["", "amd64_win", "arm64", "wasm32"]
+  let mut ti = 0
+  while ti < targets.length() {
+    let ssa = if targets[ti] == "" {
+      emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+    } else {
+      emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, targets[ti]).ssa
+    }
+    let wanted = [
+      "$pion_vmap_new_", "$pion_vmap_drop_", "$pion_vmap_grow_", "$pion_vmap_set_",
+      "$pion_vmap_try_get_", "$pion_vmap_get_", "$pion_vmap_get_or_", "$pion_vmap_has_",
+      "$pion_vmap_remove_", "$pion_vmap_clear_", "$pion_vmap_copy_", "$pion_vmap_keys_",
+    ]
+    let mut wi = 0
+    while wi < wanted.length() {
+      assert_true(ssa.contains(" " + wanted[wi]), targets[ti] + " " + wanted[wi])
+      wi = wi + 1
+    }
+    if targets[ti] != "wasm32" {
+      assert_true(ssa.contains("$pion_vmap_freeze_"), targets[ti])
+    }
+    let (bad, nfn, nphi) = vmap_phi_scan(ssa)
+    assert_true(bad == "", targets[ti] + " " + bad)
+    assert_true(nfn >= 40 && nphi >= nfn, targets[ti] + " " + nfn.to_string() + "/" + nphi.to_string())
+    // Backward-shift deletion carries `hole`/`cur` through the shift loop.
+    assert_true(ssa.contains("    %hole =l phi @hit %idx, @s_adv %hole1\n    %cur =l phi @hit %c0, @s_adv %c2\n"), targets[ti])
+    assert_true(ssa.contains("@s_adv\n    %hole1 =l phi @s_chk %hole, @s_mv %cur\n"), targets[ti])
+    // `clear` enters its zero loop from `@zstart` (object values) or `@has_buf` (scalars).
+    assert_true(ssa.contains("@zloop\n    %zi =l phi @zstart 0, @zstep %zni\n"), targets[ti])
+    assert_true(ssa.contains("@zloop\n    %zi =l phi @has_buf 0, @zstep %zni\n"), targets[ti])
+    assert_true(ssa.contains("@next\n    %onx =l phi @step %oi, @emit_k %noi\n"), targets[ti])
+    ti = ti + 1
+  }
+  // The scanner flags the pre-fix shape.
+  let old_shape = "function w $pion_vmap_has_x(l %m, l %k0) {\n@start\n    jmp @has_cap\n@has_cap\n    %idx_sl =l alloc8 8\n"
+  let (old_bad, _, _) = vmap_phi_scan(old_shape)
+  assert_true(old_bad != "", old_shape)
+}
+
+///|
 test "i3: qbe_sanitize_source_path normalizes Windows slashes, dotdot & bare files" {
   let cr = check_source_files_full("pkg_a", ["src/lib.pion"], ["pub fn f() -> Int { 1 }\n"])
   cr.tc.pkg_root = "C:\\Users\\alice\\ws\\..\\proj\\pkg_a\\"

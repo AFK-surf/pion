@@ -322,7 +322,152 @@ fn test_mutex_mt(world : World) -> Unit {
   })
 }
 
+// Adversarial coverage of the vmap helpers' SSA loop state (probe cursor, backward-shift
+// hole/cur, clear/copy/keys/drop counters): every result is checked against a model.
+fn phi_tri(i : Int) -> Tri {
+  Tri::{ w0: i * 13, w1: i ^ 0x2a, w2: 7 - i }
+}
+
+fn test_phi_loops() -> Unit {
+  // Below the first grow (16 slots, len 11): the keys include a collision chain at slot 7.
+  let mut r = 0
+  while r < 11 {
+    let m : Map[Int, Int] = Map([])
+    let mut i = 0
+    while i < 11 {
+      m.set(i * 16, i)
+      i += 1
+    }
+    m.remove(r * 16)
+    m.remove(r * 16)
+    assert_eq(m.length(), 10, "chain_len")
+    i = 0
+    while i < 11 {
+      assert_eq(m.get(i * 16).unwrap_or(-1), if i == r { -1 } else { i }, "chain_get")
+      i += 1
+    }
+    // Drain in stride order to exercise backward shifts when holes open in a chain.
+    i = 0
+    while i < 11 {
+      let k = (i * 7 + r) % 11
+      m.remove(k * 16)
+      let mut j = 0
+      while j < 11 {
+        let gone = j == r || (j * 8 + 88 - r * 8) % 11 <= i
+        assert_eq(if m.contains(j * 16) { 1 } else { 0 }, if gone { 0 } else { 1 }, "drain_has")
+        j += 1
+      }
+      i += 1
+    }
+    assert_eq(m.length(), 0, "drain_empty")
+    r += 1
+  }
+
+  // Grow from empty through several doublings, remove in a permuted order, reinsert.
+  let mg : Map[Int, Int] = Map([])
+  let n = 3000
+  let mut i = 0
+  while i < n {
+    mg.set(i * 1024, i)
+    i += 1
+  }
+  assert_eq(mg.length(), n, "grow_len")
+  i = 0
+  while i < n {
+    let k = (i * 1777) % n
+    if k % 3 != 0 {
+      mg.remove(k * 1024)
+    }
+    i += 1
+  }
+  assert_eq(mg.length(), n / 3, "perm_rm_len")
+  i = 0
+  while i < n {
+    assert_eq(mg.get(i * 1024).unwrap_or(-1), if i % 3 == 0 { i } else { -1 }, "perm_rm_get")
+    i += 1
+  }
+  let mg_copy = mg.copy()
+  mg.clear()
+  assert_eq(mg.length(), 0, "grow_clear")
+  i = 0
+  while i < 200 {
+    mg.set(i, i + 5)
+    i += 1
+  }
+  assert_eq(mg.length(), 200, "reinsert_len")
+  assert_eq(mg[199], 204, "reinsert_get")
+  assert_eq(mg_copy.length(), n / 3, "copy_indep")
+  assert_eq(mg_copy[2997 * 1024], 2997, "copy_get")
+  let ks = mg_copy.keys()
+  let mut ksum = 0
+  i = 0
+  while i < ks.length() {
+    ksum += ks[i] / 1024
+    i += 1
+  }
+  // 0 + 3 + ... + 2997 = 3 * (999 * 1000 / 2)
+  assert_eq(ksum, 1498500, "copy_keys_sum")
+
+  // Object values: overwrite, remove chains, copy independence, clear + reinsert, keys.
+  let mo : Map[Tri, String] = Map([])
+  i = 0
+  while i < 400 {
+    mo.set(phi_tri(i), "o" + i.to_string())
+    i += 1
+  }
+  i = 0
+  while i < 400 {
+    mo.set(phi_tri(i), "n" + i.to_string())
+    i += 2
+  }
+  let mo_copy = mo.copy()
+  i = 0
+  while i < 400 {
+    if i % 5 != 0 {
+      mo.remove(phi_tri(i))
+    }
+    i += 1
+  }
+  assert_eq(mo.length(), 80, "obj_rm_len")
+  i = 0
+  while i < 400 {
+    let want = (if i % 2 == 0 { "n" } else { "o" }) + i.to_string()
+    assert_str(mo_copy[phi_tri(i)], want, "obj_copy_get")
+    let got = match mo.get(phi_tri(i)) {
+      Some(s) => s
+      None => "-"
+    }
+    assert_str(got, if i % 5 == 0 { want } else { "-" }, "obj_get")
+    i += 1
+  }
+  let oks = mo.keys()
+  let mut osum = 0
+  i = 0
+  while i < oks.length() {
+    osum += oks[i].w0 / 13
+    i += 1
+  }
+  // 0 + 5 + ... + 395 = 5 * (79 * 80 / 2)
+  assert_eq(osum, 15800, "obj_keys_sum")
+  mo.clear()
+  assert_eq(mo.length(), 0, "obj_clear")
+  mo.set(phi_tri(1), "again")
+  assert_str(mo[phi_tri(1)], "again", "obj_reinsert")
+  assert_eq(mo_copy.length(), 400, "obj_copy_len")
+
+  // Scalar get_or hit and miss on a packed tuple key.
+  let mp : Map[(Int, Int), Int] = Map::with_capacity(100)
+  i = 0
+  while i < 100 {
+    mp.set((i, -i), i * i)
+    i += 1
+  }
+  assert_eq(mp.get((9, -9)).unwrap_or(-1), 81, "get_or_hit")
+  assert_eq(mp.get((9, 9)).unwrap_or(-1), -1, "get_or_miss")
+}
+
 pub fn main(world : World) -> Int {
+  test_phi_loops()
   test_scalar_keys()
   test_tuple_keys()
   test_struct_pod_keys()
@@ -409,6 +554,48 @@ fi
     exit 1
   fi
   echo "3. SSA audit (0 pion_alloc_uninit in hot_vmap + register-return pion_vmap_get_or_ + 64-bit cnel null guards in vmap grow/drop) -> OK"
+
+# 3b. vmap helpers carry loop state in SSA phis: an alloc outside @start is a dynamic alloca in
+# QBE (frame pointer, `sub sp` per call, no mem2reg), so no $pion_vmap_* body may allocate.
+"$PIONC" build --release --emit-ssa "$TMP_DIR/main.ssa" "$TMP_DIR/main.pion"
+VMAP_BODIES="$(awk '/function .*\$pion_vmap_/,/^}/' "$TMP_DIR/main.ssa")"
+[ "$(printf '%s\n' "$VMAP_BODIES" | grep -c '^function\|^weak function')" -ge 24 ] || {
+  echo "FAIL: main.ssa lacks the vmap helper families" >&2
+  exit 1
+}
+if printf '%s\n' "$VMAP_BODIES" | grep -q ' alloc'; then
+  echo "FAIL: a \$pion_vmap_* helper allocates a stack slot" >&2
+  printf '%s\n' "$VMAP_BODIES" | grep -n ' alloc\|function' >&2
+  exit 1
+fi
+for tgt in amd64_sysv amd64_win arm64 arm64_apple; do
+  "$PIONC" build --release --target "$tgt" --emit-asm "$TMP_DIR/vm_$tgt.s" "$TMP_DIR/main.pion"
+  # Bodies of the global pion_vmap_* symbols (up to the next non-local label).
+  VMAP_ASM="$(awk '/^_?pion_vmap_[A-Za-z0-9_]*:/ { on = 1; print; next }
+    /^L(bb)?[0-9]+:|^\.L[^ \t]*:/ { next }
+    /^[A-Za-z_$][^ \t]*:/ { on = 0 } on' "$TMP_DIR/vm_$tgt.s")"
+  HAS_ASM="$(awk '/^_?pion_vmap_has_[A-Za-z0-9_]*:/ { on = 1; print; next }
+    /^L(bb)?[0-9]+:|^\.L[^ \t]*:/ { next }
+    /^[A-Za-z_$][^ \t]*:/ { on = 0 } on' "$TMP_DIR/vm_$tgt.s")"
+  [ -n "$HAS_ASM" ] || { echo "FAIL: $tgt asm lacks pion_vmap_has_" >&2; exit 1; }
+  # Dynamic-alloca epilogues: amd64 restores %rsp from %rbp, arm64 restores sp from x29.
+  if printf '%s\n' "$VMAP_ASM" | grep -q 'movq %rbp, %rsp\|(%rbp), %rsp\|mov[[:space:]]*sp, x29'; then
+    echo "FAIL: $tgt pion_vmap_* keeps a dynamic stack allocation" >&2
+    exit 1
+  fi
+  case "$tgt" in
+    amd64_*)
+      # pion_vmap_has_ is a leaf: no %rbp frame once its probe cursor is a phi (amd64_win may
+      # still push the callee-saved %rsi/%rdi it uses and realign %rsp, which is no alloca).
+      if printf '%s\n' "$HAS_ASM" | grep -q 'pushq %rbp\|seh_setframe'; then
+        echo "FAIL: $tgt pion_vmap_has_ still sets up a stack frame" >&2
+        printf '%s\n' "$HAS_ASM" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+echo "3b. vmap helpers: 0 stack slots in SSA, no dynamic alloca on amd64_sysv/amd64_win/arm64/arm64_apple -> OK"
 
 # 4. Native ASan/LSan (0 leaks)
 CC_BIN="${CC:-cc}"
