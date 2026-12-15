@@ -33,6 +33,11 @@
 # types and 3a. (front-end diagnostics, the same on every target: macOS and
 # Linux). Run in full on Windows: 3b., 4.-10., 11. b)-e). `SAMPLE:` lines say
 # how many rows ran.
+# Process creation is what costs on Windows (MSYS2): sections 4.-11. keep their
+# generated files, JSON checks and request-record damage in checks.py (three
+# Python processes in all, beside the tables), read program output with shell
+# builtins instead of `$(... | tr | head)` pipelines, and print their `ok`
+# lines once checks.py has run the checks before them.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -40,23 +45,50 @@ case "$PIONC" in
   /*) ;;
   *) PIONC="$PWD/$PIONC" ;;
 esac
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+case "$0" in */*) HERE=${0%/*} ;; *) HERE=. ;; esac
+ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
+CHECKS_PY="$ROOT_DIR/tests/e2e/embed_build_info/checks.py"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+PY_PID=""
+# Every exit (fail, set -e, the end) first lets the background tables finish:
+# .stop makes them start nothing new, and no signal goes to a PID that may be
+# gone. Only then is TMP_DIR removed; the exit status is kept.
+cleanup() {
+  rc=$?
+  if [ -n "$PY_PID" ]; then
+    : > "$TMP_DIR/.stop" 2>/dev/null || :
+    wait "$PY_PID" 2>/dev/null || :
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
-mkdir -p "$PION_CACHE_DIR"
 cd "$TMP_DIR"
 
-PY_PID=""
 fail() {
   echo "FAIL: embed_build_info: $*" >&2
-  [ -z "$PY_PID" ] || kill "$PY_PID" 2>/dev/null || true
   exit 1
 }
 
+# Native Windows Python needs Windows paths.
+PY_PIONC="$PIONC"
+PY_TMP="$TMP_DIR"
+PY_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
+NL='
+'
+if command -v cygpath >/dev/null 2>&1; then
+  _w="$(cygpath -w "$PIONC" "$TMP_DIR" "$PY_WASM_RT")"
+  PY_PIONC=${_w%%"$NL"*}
+  _w=${_w#*"$NL"}
+  PY_TMP=${_w%%"$NL"*}
+  PY_WASM_RT=${_w#*"$NL"}
+fi
+# The directories and generated files of 4.-11. (and the cache directory).
+python3 -E "$CHECKS_PY" fixtures "$PY_TMP"
+
 # Host abilities (each detected on its own).
 SYMLINKS=1
-mkdir -p "$TMP_DIR/probe"
 printf 'x' > "$TMP_DIR/probe/t"
 ln -s t "$TMP_DIR/probe/l" 2>/dev/null || SYMLINKS=0
 # MSYS `ln -s` may silently copy instead: only a real link counts.
@@ -70,15 +102,6 @@ if [ "$FIFO_OK" = "1" ] && ! mkfifo "$TMP_DIR/probe/f" 2>/dev/null; then
 fi
 HAVE_NODE=0
 command -v node >/dev/null 2>&1 && HAVE_NODE=1
-# Native Windows Python needs Windows paths.
-PY_PIONC="$PIONC"
-PY_TMP="$TMP_DIR"
-PY_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
-if command -v cygpath >/dev/null 2>&1; then
-  PY_PIONC="$(cygpath -w "$PIONC")"
-  PY_TMP="$(cygpath -w "$TMP_DIR")"
-  PY_WASM_RT="$(cygpath -w "$PY_WASM_RT")"
-fi
 
 # --- 1.-3. and 11. a)-d): the tables (Python, in the background, beside 4.-10.) ---
 python3 - "$PY_PIONC" "$PY_TMP" "$HAVE_NODE" "$PY_WASM_RT" "$SYMLINKS" > "$TMP_DIR/tables.log" 2>&1 <<'PY' &
@@ -96,7 +119,14 @@ rows = {}
 def count(table, ran, total):
     rows[table] = (ran, total)
 
+# run_e2e.sh is exiting (it waits for this process): start nothing new.
+STOP = os.path.join(tmp, ".stop")
+def stopped():
+    return os.path.exists(STOP)
+
 def run(args, cas, stdin=None, cwd=None, env_extra=None):
+    if stopped():
+        return 1, "stopped: run_e2e.sh is exiting"
     env = dict(os.environ, PION_CACHE_DIR=cas)
     if env_extra:
         env.update(env_extra)
@@ -104,6 +134,8 @@ def run(args, cas, stdin=None, cwd=None, env_extra=None):
     return p.returncode, p.stdout + p.stderr
 
 def exe_out(path):
+    if stopped():
+        return 1, "stopped: run_e2e.sh is exiting"
     if path.endswith(".wasm"):
         r = subprocess.run(["node", wasm_rt, path], capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     else:
@@ -942,17 +974,65 @@ if errors:
 PY
 PY_PID=$!
 
+# Sections 4.-11. queue their JSON / file checks for `checks.py verify`
+# (one process, run before the tables are joined) and read program output
+# with builtins.
+CR=$(printf '\r')
+CHECKS="$TMP_DIR/checks.tsv"
+: > "$CHECKS"
+check() { # <kind> <args...>: one tab-separated row of CHECKS (paths relative to TMP_DIR)
+  _row=$1
+  shift
+  for _a in "$@"; do _row="$_row	$_a"; done
+  printf '%s\n' "$_row" >> "$CHECKS"
+}
+ok() { check ok "$*"; }
+nocr() { # OUT without its CRs
+  while :; do
+    case $OUT in
+      *"$CR"*) OUT=${OUT%%"$CR"*}${OUT#*"$CR"} ;;
+      *) break ;;
+    esac
+  done
+}
+text_of() { # <file>: OUT = "$(tr -d '\r' < FILE)"
+  OUT=
+  while IFS= read -r _l || [ -n "$_l" ]; do OUT="$OUT$_l$NL"; done < "$1"
+  nocr
+  while :; do
+    case $OUT in
+      *"$NL") OUT=${OUT%"$NL"} ;;
+      *) break ;;
+    esac
+  done
+}
+first_line() { # <file>: OUT = "$(head -1 FILE | tr -d '\r')"
+  OUT=
+  IFS= read -r OUT < "$1" || :
+  nocr
+}
+last_line() { # <file>: OUT = "$(tail -1 FILE | tr -d '\r')"
+  OUT=
+  while IFS= read -r _l || [ -n "$_l" ]; do OUT=$_l; done < "$1"
+  nocr
+}
+prefixed_lines() { # <file> <prefix>: OUT = "$(grep '^PREFIX' FILE | tr -d '\r')"
+  OUT=
+  while IFS= read -r _l || [ -n "$_l" ]; do
+    case $_l in "$2"*) OUT="$OUT$_l$NL" ;; esac
+  done < "$1"
+  nocr
+  OUT=${OUT%"$NL"}
+}
+
 # --- 4. path errors --------------------------------------------------------------------
+# (checks.py fixtures wrote huge.txt / huge.bin: sparse files over the 16 MiB
+# / 256 MiB limits, refused from their size alone.)
 E="$TMP_DIR/errpkg"
-mkdir -p "$E/src/sub" "$TMP_DIR/outside"
 printf '[package]\nname = "errpkg"\nversion = "9.9.9"\n' > "$E/pion.toml"
 printf 'secret' > "$TMP_DIR/outside/s.txt"
 printf 'ok' > "$E/src/sub/ok.txt"
 printf '\377\376' > "$E/src/bad.txt"
-# Sparse files over the 16 MiB / 256 MiB limits: refused from their size alone.
-python3 -c 'import sys
-for p, n in ((sys.argv[1], (16 << 20) + 1), (sys.argv[2], (256 << 20) + 1)):
-    f = open(p, "wb"); f.seek(n - 1); f.write(b"x"); f.close()' "$E/src/huge.txt" "$E/src/huge.bin"
 cat > "$E/src/main.pion" <<'EOF'
 let C01 : String = include_str("nope.txt")
 let C02 : String = include_str("../../outside/s.txt")
@@ -987,48 +1067,36 @@ if [ "$SYMLINKS" = "1" ]; then
   printf '\nlet C20 : String = include_str("link.txt")\nlet C21 : String = include_str("loop_a.txt")\n' >> "$E/src/main.pion"
 fi
 set +e
-CJ="$("$PIONC" check --json "$E")"
+"$PIONC" check --json "$E" > "$TMP_DIR/errpkg.json"
 set -e
-CODES="$(printf '%s' "$CJ" | python3 -c 'import json,sys; print(",".join(d["code"] for d in json.load(sys.stdin)["diagnostics"]))')"
 WANT="E_EMBED_NOT_FOUND,E_EMBED_ESCAPE,E_EMBED_INVALID_UTF8,E_EMBED_ARG,E_EMBED_ESCAPE,E_EMBED_PATH,E_EMBED_NOT_FILE,E_EMBED_PATH,E_EMBED_NOT_FILE"
 WANT="$WANT,E_EMBED_ESCAPE,E_EMBED_ESCAPE,E_EMBED_ESCAPE,E_EMBED_PATH,E_EMBED_NOT_FILE,E_EMBED_ESCAPE,E_EMBED_TOO_LARGE,E_EMBED_TOO_LARGE,E_EMBED_ARG"
 [ "$SYMLINKS" = "1" ] && WANT="$WANT,E_EMBED_ESCAPE,E_EMBED_NOT_FOUND"
-[ "$CODES" = "$WANT" ] || fail "check --json codes: got $CODES want $WANT
-$CJ"
+check codes errpkg.json "$WANT"
 [ "$SYMLINKS" = "1" ] || echo "SKIP: embed_build_info symlink escape (no symlinks)"
-printf '%s' "$CJ" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)["diagnostics"]
-assert all(x["fixit"] for x in d), "every diagnostic carries a fix-it"
-assert d[1]["line"] == 2 and d[1]["col"] == 20, d[1]
-' || fail "diagnostic shape"
-# The include_str limit holds after include_bytes read the same file.
-mkdir -p "$TMP_DIR/cap"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"a" * ((16 << 20) + 100))' "$TMP_DIR/cap/big.txt"
+check shape errpkg.json
+# The include_str limit holds after include_bytes read the same file (cap/big.txt).
 printf 'let B : ImmBytes = include_bytes("big.txt")\nlet S : String = include_str("big.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, S + B.length().to_string())\n  0\n}\n' > "$TMP_DIR/cap/main.pion"
 set +e
 CAPJ="$("$PIONC" check --json "$TMP_DIR/cap/main.pion")"
 set -e
 case "$CAPJ" in *E_EMBED_TOO_LARGE*) ;; *) fail "include_str limit after include_bytes: $CAPJ" ;; esac
-echo "embed_build_info path errors ok"
+ok "embed_build_info path errors ok"
 
 # Windows device names and letter case: always an embed error or the real file,
 # never a device read (which differ by host, so only the code family is fixed).
 D="$TMP_DIR/devpkg"
-mkdir -p "$D/sub"
 printf 'ok' > "$D/sub/ok.txt"
 printf 'let A : String = include_str("NUL")\nlet B : String = include_str("CON")\nlet C : String = include_str("sub/aux.txt")\nlet E : String = include_str("sub/con.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, A + B + C + E)\n  0\n}\n' > "$D/main.pion"
 set +e
-DJ="$("$PIONC" check --json "$D/main.pion")"
+"$PIONC" check --json "$D/main.pion" > "$TMP_DIR/devpkg.json"
 set -e
-printf '%s' "$DJ" | python3 -c '
-import json, sys
-d = json.load(sys.stdin)["diagnostics"]
-assert len(d) == 4 and all(x["code"].startswith("E_EMBED_") for x in d), d
-' || fail "device names: $DJ"
+check devnames devpkg.json
 printf 'let K : String = include_str("SUB/OK.TXT")\n\npub fn main(world : World) -> Int {\n  io_println(world, K)\n  0\n}\n' > "$D/case.pion"
 if [ -f "$D/SUB/OK.TXT" ]; then
-  [ "$("$PIONC" run "$D/case.pion" | tr -d '\r')" = "ok" ] || fail "case-insensitive file system: other letter case"
+  "$PIONC" run "$D/case.pion" > "$TMP_DIR/case.out" || :
+  text_of "$TMP_DIR/case.out"
+  [ "$OUT" = "ok" ] || fail "case-insensitive file system: other letter case"
 else
   set +e
   CJ2="$("$PIONC" check --json "$D/case.pion")"
@@ -1038,7 +1106,9 @@ fi
 # CRLF text is embedded byte for byte.
 printf 'a\r\nb\r\n' > "$D/crlf.txt"
 printf 'let S : String = include_str("crlf.txt")\n\npub fn main(world : World) -> Int {\n  let mut cr = 0\n  let mut i = 0\n  while i < S.length() {\n    if S.code_unit_at(i) == 13 {\n      cr = cr + 1\n    }\n    i = i + 1\n  }\n  io_println(world, S.length().to_string() + " " + cr.to_string())\n  0\n}\n' > "$D/crlf.pion"
-[ "$("$PIONC" run "$D/crlf.pion" | tr -d '\r')" = "6 2" ] || fail "CRLF not kept"
+"$PIONC" run "$D/crlf.pion" > "$TMP_DIR/crlf.out" || :
+text_of "$TMP_DIR/crlf.out"
+[ "$OUT" = "6 2" ] || fail "CRLF not kept"
 # A FIFO is refused without blocking on it.
 if [ "$FIFO_OK" = "1" ]; then
   mkfifo "$D/fifo"
@@ -1050,12 +1120,11 @@ if [ "$FIFO_OK" = "1" ]; then
 else
   echo "SKIP: embed_build_info FIFO (no mkfifo)"
 fi
-echo "embed_build_info device names, letter case, CRLF ok"
+ok "embed_build_info device names, letter case, CRLF ok"
 
 # `-D` errors: build, run and test parse and report them alike (one JSON object
 # under --json).
 W1="$TMP_DIR/dpkg"
-mkdir -p "$W1/src"
 printf '[package]\nname = "dpkg"\nversion = "1.0.0"\n' > "$W1/pion.toml"
 printf 'let SHA : Option[String] = build_define("GIT_SHA")\n\npub fn main(world : World) -> Int {\n  io_println(world, SHA.unwrap_or("none"))\n  0\n}\n' > "$W1/src/main.pion"
 for BAD in "-D" "-D NOEQ" "-D 1X=v" "-D A=1 -D A=2"; do
@@ -1072,139 +1141,101 @@ for BAD in "-D" "-D NOEQ" "-D 1X=v" "-D A=1 -D A=2"; do
 done
 for CMD in build run test; do
   set +e
-  DJ="$("$PIONC" "$CMD" --json -D BAD "$W1" 2>&1)"
+  "$PIONC" "$CMD" --json -D BAD "$W1" > "$TMP_DIR/dbad_$CMD.json" 2>&1
   set -e
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert not d["ok"] and d["code"] == "E_INVALID_ARGS" and "-D BAD=VALUE" in d["error"], d' "$DJ" || fail "$CMD --json -D BAD: $DJ"
+  check dbad "dbad_$CMD.json" "$CMD --json -D BAD"
 done
 "$PIONC" build -D A=1 -D A=1 -DB=x=y -o "$TMP_DIR/dup_ok" "$W1" >/dev/null || fail "repeated identical -D rejected"
-echo "embed_build_info -D errors ok"
+ok "embed_build_info -D errors ok"
 
 # --- 5. CAS ----------------------------------------------------------------------------
+# (checks.py fixtures wrote app/src/big.bin: 5000 random bytes.)
 C5="$TMP_DIR/cas5"
-mkdir -p "$C5/app/src" "$C5/lib/src"
-python3 -c 'import random,sys; open(sys.argv[1], "wb").write(bytes(random.Random(3).getrandbits(8) for _ in range(5000)))' "$C5/app/src/big.bin"
 printf 'lib-banner' > "$C5/lib/src/banner.txt"
 printf '[package]\nname = "app"\nversion = "1.4.2"\n\n[dependencies]\nlib = { path = "../lib" }\n' > "$C5/app/pion.toml"
 printf '[package]\nname = "lib"\nversion = "0.3.0"\n' > "$C5/lib/pion.toml"
 printf 'let BANNER : String = include_str("banner.txt")\nlet LV : String = pkg_version()\n\npub fn banner() -> String {\n  BANNER + "@" + LV\n}\n\npub fn small() -> Int {\n  1\n}\n' > "$C5/lib/src/lib.pion"
 printf 'import "lib"\n\nlet BIG : ImmBytes = include_bytes("big.bin")\nlet V : String = pkg_version()\nlet SHA : Option[String] = build_define("GIT_SHA")\n\npub fn main(world : World) -> Int {\n  io_println(world, BIG[1000].to_int().to_string())\n  io_println(world, "app " + V + " / " + lib::banner())\n  io_println(world, "sha=" + SHA.unwrap_or("none"))\n  0\n}\n' > "$C5/app/src/main.pion"
-build_diag() { # <out> <extra args...>
-  out="$1"
-  shift
-  "$PIONC" build "$@" --diag-compile="$TMP_DIR/d.json" -o "$out" "$C5/app"
-  python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["cas"]; print("%d/%d" % (c["hit"], c["miss"]))' "$TMP_DIR/d.json"
+NB=0
+build_diag() { # <want hit/miss> <label> <out> <extra args...>: the build's stdout + "hit/miss" must be WANT
+  want="$1" label="$2" out="$3"
+  shift 3
+  NB=$((NB + 1))
+  "$PIONC" build "$@" --diag-compile="$TMP_DIR/d$NB.json" -o "$out" "$C5/app" > "$TMP_DIR/d$NB.out"
+  check cas "d$NB.out" "d$NB.json" "$want" "$label"
 }
-R="$(build_diag "$TMP_DIR/c0" -D GIT_SHA=abc123)"
-[ "$R" = "0/2" ] || fail "cold build: hit/miss $R, want 0/2"
-R="$(build_diag "$TMP_DIR/c0" -D GIT_SHA=abc123)"
-[ "$R" = "2/0" ] || fail "unchanged rebuild: hit/miss $R, want 2/0"
-R="$(build_diag "$TMP_DIR/c1" -D Z_UNUSED=1 -D GIT_SHA=abc123)"
-[ "$R" = "2/0" ] || fail "-D order + unused key: hit/miss $R, want 2/0"
-R="$(build_diag "$TMP_DIR/c2" -D GIT_SHA=def456)"
-[ "$R" = "1/1" ] || fail "new -D value: hit/miss $R, want 1/1 (lib hits)"
-[ "$("$TMP_DIR/c2" | tail -1 | tr -d '\r')" = "sha=def456" ] || fail "new -D value not used"
-B0="$("$TMP_DIR/c2" | head -1 | tr -d '\r')"
-python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[1000]^=1; open(p,"wb").write(bytes(b))' "$C5/app/src/big.bin"
-R="$(build_diag "$TMP_DIR/c4" -D GIT_SHA=def456)"
-[ "$R" = "1/1" ] || fail "edited embedded byte: hit/miss $R, want 1/1"
-[ "$("$TMP_DIR/c4" | head -1 | tr -d '\r')" != "$B0" ] || fail "edited blob not re-embedded"
-R="$(build_diag "$TMP_DIR/c5" -D GIT_SHA=def456)"
-[ "$R" = "2/0" ] || fail "rebuild after edit: hit/miss $R, want 2/0"
+build_diag 0/2 "cold build" "$TMP_DIR/c0" -D GIT_SHA=abc123
+build_diag 2/0 "unchanged rebuild" "$TMP_DIR/c0" -D GIT_SHA=abc123
+build_diag 2/0 "-D order + unused key" "$TMP_DIR/c1" -D Z_UNUSED=1 -D GIT_SHA=abc123
+build_diag 1/1 "new -D value" "$TMP_DIR/c2" -D GIT_SHA=def456
+"$TMP_DIR/c2" > "$TMP_DIR/c2.out" || :
+last_line "$TMP_DIR/c2.out"
+[ "$OUT" = "sha=def456" ] || fail "new -D value not used"
+first_line "$TMP_DIR/c2.out"
+B0=$OUT
+# byte 1000 of the embedded blob flipped (in place)
+cp "$TMP_DIR/big.bin.flip" "$C5/app/src/big.bin"
+build_diag 1/1 "edited embedded byte" "$TMP_DIR/c4" -D GIT_SHA=def456
+"$TMP_DIR/c4" > "$TMP_DIR/c4.out" || :
+first_line "$TMP_DIR/c4.out"
+[ "$OUT" != "$B0" ] || fail "edited blob not re-embedded"
+build_diag 2/0 "rebuild after edit" "$TMP_DIR/c5" -D GIT_SHA=def456
 # The dependency's embedded file: lib misses, app hits (its signature is
 # unchanged; the value is read through the lib's symbol).
 printf 'lib-banner2' > "$C5/lib/src/banner.txt"
-R="$(build_diag "$TMP_DIR/c6" -D GIT_SHA=def456)"
-[ "$R" = "1/1" ] || fail "edited dependency file: hit/miss $R, want 1/1"
-[ "$("$TMP_DIR/c6" | grep '^app ' | tr -d '\r')" = "app 1.4.2 / lib-banner2@0.3.0" ] || fail "dependency file not re-embedded"
-sed 's/^version = "1.4.2"/version = "1.5.0"/' "$C5/app/pion.toml" > "$C5/app/pion.toml.new"
-mv "$C5/app/pion.toml.new" "$C5/app/pion.toml"
-R="$(build_diag "$TMP_DIR/c7" -D GIT_SHA=def456)"
-[ "$R" = "1/1" ] || fail "pion.toml version change: hit/miss $R, want 1/1"
-[ "$("$TMP_DIR/c7" | grep '^app ' | tr -d '\r')" = "app 1.5.0 / lib-banner2@0.3.0" ] || fail "new version not used"
-# A blob only an unused `let` holds is dropped by the linker's section GC.
+build_diag 1/1 "edited dependency file" "$TMP_DIR/c6" -D GIT_SHA=def456
+"$TMP_DIR/c6" > "$TMP_DIR/c6.out" || :
+prefixed_lines "$TMP_DIR/c6.out" "app "
+[ "$OUT" = "app 1.4.2 / lib-banner2@0.3.0" ] || fail "dependency file not re-embedded"
+# version = "1.4.2" -> "1.5.0", the rest of pion.toml as it was
+printf '[package]\nname = "app"\nversion = "1.5.0"\n\n[dependencies]\nlib = { path = "../lib" }\n' > "$C5/app/pion.toml"
+build_diag 1/1 "pion.toml version change" "$TMP_DIR/c7" -D GIT_SHA=def456
+"$TMP_DIR/c7" > "$TMP_DIR/c7.out" || :
+prefixed_lines "$TMP_DIR/c7.out" "app "
+[ "$OUT" = "app 1.5.0 / lib-banner2@0.3.0" ] || fail "new version not used"
+# A blob only an unused `let` holds (unused/large.bin) is dropped by the
+# linker's section GC.
 U="$TMP_DIR/unused"
-mkdir -p "$U"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 1200)' "$U/large.bin"
 printf 'let NEVER : ImmBytes = include_bytes("large.bin")\n\npub fn main(world : World) -> Int {\n  io_println(world, "u")\n  0\n}\n' > "$U/main.pion"
 "$PIONC" build --release -o "$TMP_DIR/unused_bin" "$U/main.pion"
-[ "$("$TMP_DIR/unused_bin" | tr -d '\r')" = "u" ] || fail "unused blob program"
-UB=$(wc -c < "$TMP_DIR/unused_bin" | tr -d ' ')
-[ "$UB" -lt 300000 ] || fail "unused 300 KB blob kept in the binary ($UB B)"
-echo "embed_build_info CAS keys ok (unused blob: $UB B)"
+"$TMP_DIR/unused_bin" > "$TMP_DIR/unused.out" || :
+text_of "$TMP_DIR/unused.out"
+[ "$OUT" = "u" ] || fail "unused blob program"
+check unused unused_bin
 
 # --- 6. script mode ----------------------------------------------------------------------
 S="$TMP_DIR/scripts"
-mkdir -p "$S/d"
 printf 'from-cwd' > "$S/msg.txt"
 printf 'from-script-dir' > "$S/d/msg.txt"
 printf '#!/usr/bin/env pionc run\nlet M : String = include_str("msg.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, M)\n  0\n}\n' > "$S/d/script.pion"
-OUT="$(cd "$S" && "$PIONC" run d/script.pion | tr -d '\r')"
+cd "$S"
+"$PIONC" run d/script.pion > "$TMP_DIR/script.out" || :
+cd "$TMP_DIR"
+text_of "$TMP_DIR/script.out"
 [ "$OUT" = "from-script-dir" ] || fail "script base: '$OUT'"
 # `run -e` code is the body of `main`: no top-level `let`, so a builtin there
 # is `E_EMBED_CONTEXT`.
-set +e
-OUT="$(cd "$S" && "$PIONC" run -e 'io_println(world, include_str("msg.txt"))' 2>&1 | tr -d '\r')"
-set -e
+cd "$S"
+"$PIONC" run -e 'io_println(world, include_str("msg.txt"))' > "$TMP_DIR/run_e.out" 2>&1 || :
+cd "$TMP_DIR"
+text_of "$TMP_DIR/run_e.out"
 case "$OUT" in *E_EMBED_CONTEXT*) ;; *) fail "run -e expression: $OUT" ;; esac
-echo "embed_build_info script mode ok"
+ok "embed_build_info script mode ok"
 
 # --- 7. check --server across requests: files change between requests --------------------
+# (the requests run in checks.py verify, at this row)
 Q="$TMP_DIR/srv2"
-mkdir -p "$Q/src"
 printf '[package]\nname = "srv2"\nversion = "1.0.0"\n' > "$Q/pion.toml"
 printf '\377\376' > "$Q/src/data.txt"
 printf 'A' > "$Q/src/a.txt"
 printf 'B' > "$Q/src/b.txt"
 printf 'let D : String = include_str("data.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, D)\n  0\n}\n' > "$Q/src/main.pion"
 printf 'let TA : String = include_str("a.txt")\n\ntest "t" {\n  debug_assert(TA == "A", "a")\n}\n' > "$Q/src/foo_test.pion"
-PY_Q="$Q"
-command -v cygpath >/dev/null 2>&1 && PY_Q="$(cygpath -w "$Q")"
-python3 - "$PY_PIONC" "$PY_Q" <<'PY' || fail "check --server across requests"
-import json, os, subprocess, sys
-pionc, root = sys.argv[1], sys.argv[2]
-src = os.path.join(root, "src")
-main = 'let D : String = include_str("data.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, D)\n  0\n}\n'
-test_b = 'let TB : String = include_str("b.txt")\n\ntest "t" {\n  debug_assert(TB == "B", "b")\n}\n'
-p = subprocess.Popen([pionc, "check", "--server", root], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
-def ask(i, **kw):
-    r = dict(id=i, **kw)
-    p.stdin.write(json.dumps(r) + "\n")
-    p.stdin.flush()
-    return json.loads(p.stdout.readline())
-def codes(r):
-    return [d["code"] for d in r["diagnostics"]]
-def put(name, data):
-    with open(os.path.join(src, name), "wb") as f:
-        f.write(data)
-assert codes(ask(1, files={"src/main.pion": main})) == ["E_EMBED_INVALID_UTF8"]
-put("data.txt", b"now valid")
-assert codes(ask(2, files={"src/main.pion": main})) == []
-os.remove(os.path.join(src, "data.txt"))
-assert codes(ask(3, files={"src/main.pion": main})) == ["E_EMBED_NOT_FOUND"]
-put("data.txt", b"back")
-assert codes(ask(4, files={"src/main.pion": main})) == []
-p.stdin.write(json.dumps({"id": 50, "reload": True}) + "\n")
-p.stdin.flush()
-assert json.loads(p.stdout.readline())["ok"]
-assert codes(ask(5, include_tests=True, files={"src/foo_test.pion": test_b})) == []
-assert codes(ask(6, include_tests=True)) == []
-test_c = test_b.replace("b.txt", "c.txt")
-assert codes(ask(7, include_tests=True, files={"src/foo_test.pion": test_c})) == ["E_EMBED_NOT_FOUND"]
-assert codes(ask(8, include_tests=True, files={"src/foo_test.pion": test_b})) == []
-assert codes(ask(9, include_tests=True)) == []
-assert codes(ask(10)) == []
-assert codes(ask(11, files={"src/main.pion": main.replace("data.txt", "a.txt")})) == []
-# A builtin in a function body: refused per request too.
-bad = 'pub fn main(world : World) -> Int {\n  io_println(world, include_str("a.txt"))\n  0\n}\n'
-assert codes(ask(12, files={"src/main.pion": bad})) == ["E_EMBED_CONTEXT"]
-p.stdin.close()
-p.wait(timeout=60)
-PY
-echo "embed_build_info check --server across requests ok"
+check server
+ok "embed_build_info check --server across requests ok"
 
 # --- 8. builtin names: a user definition shadows the builtin --------------------------------
 SH="$TMP_DIR/shadow"
-mkdir -p "$SH"
 cat > "$SH/main.pion" <<'EOF'
 fn include_str(p : String) -> String {
   "user:" + p
@@ -1221,32 +1252,33 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-SHOUT="$(PION_CACHE_DIR="$TMP_DIR/shadow_cas" "$PIONC" run "$SH/main.pion" | tr -d '\r')"
+PION_CACHE_DIR="$TMP_DIR/shadow_cas" "$PIONC" run "$SH/main.pion" > "$TMP_DIR/shadow.out" || :
+text_of "$TMP_DIR/shadow.out"
+SHOUT=$OUT
 [ "$SHOUT" = "user:missing.txt user-ver 8 d:X" ] || fail "user definitions of builtin names: $SHOUT"
-if [ -n "$(find "$TMP_DIR/shadow_cas" -name '*.emb' 2>/dev/null)" ]; then
-  fail "a user definition of a builtin name recorded a compile-time request"
-fi
+check noemb shadow_cas
 if [ "$HAVE_NODE" = 1 ]; then
   PION_CACHE_DIR="$TMP_DIR/shadow_cas" "$PIONC" build --target wasm32 -o "$TMP_DIR/shadow.wasm" "$SH/main.pion"
-  [ "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/shadow.wasm" | tr -d '\r')" = "$SHOUT" ] || fail "user definitions of builtin names (wasm32)"
+  node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/shadow.wasm" > "$TMP_DIR/shadow_wasm.out" || :
+  text_of "$TMP_DIR/shadow_wasm.out"
+  [ "$OUT" = "$SHOUT" ] || fail "user definitions of builtin names (wasm32)"
 fi
 # A bare builtin name is no value; user names like the compiler's blob names
-# are ordinary names.
+# are ordinary names (forgeblob/big.bin: 5500 bytes, its SHA-256 in forgeblob.sha).
 printf 'pub fn main(world : World) -> Int {\n  let _ = include_str\n  0\n}\n' > "$SH/bare.pion"
 set +e
 BJ="$("$PIONC" check --json "$SH/bare.pion")"
 set -e
 case "$BJ" in *E_TYPE_MISMATCH*) ;; *) fail "bare builtin name: $BJ" ;; esac
-mkdir -p "$TMP_DIR/forgeblob"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 5500)' "$TMP_DIR/forgeblob/big.bin"
-SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$TMP_DIR/forgeblob/big.bin")"
+read -r SHA < "$TMP_DIR/forgeblob.sha"
 printf 'let __pion_embedb_%s_9999999 : ImmBytes = ImmBytes::from_string("")\nlet pion_embed_%s : Int = 3\nlet REAL : ImmBytes = include_bytes("big.bin")\n\npub fn main(world : World) -> Int {\n  let fake = __pion_embedb_%s_9999999\n  io_println(world, REAL.length().to_string() + " " + fake.length().to_string() + " " + pion_embed_%s.to_string())\n  0\n}\n' "$SHA" "$SHA" "$SHA" "$SHA" > "$TMP_DIR/forgeblob/main.pion"
-[ "$("$PIONC" run "$TMP_DIR/forgeblob/main.pion" | tr -d '\r')" = "5500 0 3" ] || fail "user names like the compiler's blob names"
-echo "embed_build_info builtin names ok"
+"$PIONC" run "$TMP_DIR/forgeblob/main.pion" > "$TMP_DIR/forgeblob.out" || :
+text_of "$TMP_DIR/forgeblob.out"
+[ "$OUT" = "5500 0 3" ] || fail "user names like the compiler's blob names"
+ok "embed_build_info builtin names ok"
 
 # --- 9. review probes of #584: the text never carries a resolution ---------------------------
 R7="$TMP_DIR/p0"
-mkdir -p "$R7/s1" "$R7/s2" "$R7/o1" "$R7/o2"
 printf 'ok-text' > "$R7/b.txt"
 cat > "$R7/forge.pion" <<'EOF'
 let A : String = include_str ("a.txt")
@@ -1262,64 +1294,64 @@ set +e
 FJ="$("$PIONC" check --json "$R7/forge.pion")"
 set -e
 case "$FJ" in *E_EMBED_NOT_FOUND*) ;; *) fail "forged resolution comment: $FJ" ;; esac
-cp "$R7/b.txt" "$R7/s1/b.txt"
-cp "$R7/b.txt" "$R7/s2/b.txt"
-printf 'let P : String = "b.txt" |> include_str\nlet Q : String = include_str ("b.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, P)\n  io_println(world, Q)\n  0\n}\n' > "$R7/s1/pipe.pion"
-cp "$R7/s1/pipe.pion" "$R7/s2/pipe.pion"
+# (b.txt and pipe.pion: the same bytes in s1 and s2)
+printf 'ok-text' > "$R7/s1/b.txt"
+printf 'ok-text' > "$R7/s2/b.txt"
+for _d in s1 s2; do
+  printf 'let P : String = "b.txt" |> include_str\nlet Q : String = include_str ("b.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, P)\n  io_println(world, Q)\n  0\n}\n' > "$R7/$_d/pipe.pion"
+done
 printf '// include_str(\n//@pion-embed-v1 0000\n//@pion-embed include_str 622e747874 ok 6861636b6564\n' >> "$R7/s2/pipe.pion"
 "$PIONC" build --emit-ssa "$R7/o1/pipe.ssa" -o "$R7/o1/pipe" "$R7/s1/pipe.pion"
 "$PIONC" build --emit-ssa "$R7/o2/pipe.ssa" -o "$R7/o2/pipe" "$R7/s2/pipe.pion"
-[ "$("$R7/o1/pipe" | tr -d '\r')" = "ok-text
+"$R7/o1/pipe" > "$TMP_DIR/pipe1.out" || :
+text_of "$TMP_DIR/pipe1.out"
+[ "$OUT" = "ok-text
 ok-text" ] || fail "pipe / spaced call forms"
-[ "$("$R7/o2/pipe" | tr -d '\r')" = "ok-text
+"$R7/o2/pipe" > "$TMP_DIR/pipe2.out" || :
+text_of "$TMP_DIR/pipe2.out"
+[ "$OUT" = "ok-text
 ok-text" ] || fail "pipe / spaced call forms with forged comments"
-cmp -s "$R7/o1/pipe.ssa" "$R7/o2/pipe.ssa" || fail "trailing comments naming builtins changed the program"
+check same p0/o1/pipe.ssa p0/o2/pipe.ssa "trailing comments naming builtins changed the program"
 printf 'let B : String = include_str("b.txt")\n\npub fn main(world : World) -> Int {\n  let unused = 1\n  io_println(world, B)\n  0\n}\n' > "$R7/lintme.pion"
 LJ="$("$PIONC" lint --fix --json "$R7/lintme.pion")"
 case "$LJ" in *'"ok":true'*) ;; *) fail "lint --fix manifest-less: $LJ" ;; esac
-grep -q 'let unused' "$R7/lintme.pion" && fail "lint --fix did not fix the manifest-less source"
-mkdir -p "$R7/lp/src"
+check nogrep p0/lintme.pion "let unused" "lint --fix did not fix the manifest-less source"
 printf '[package]\nname = "lp"\nversion = "0.1.0"\n' > "$R7/lp/pion.toml"
 printf 'pub fn main(world : World) -> Int {\n//@pion-embed-v1 tag\n  let unused = 1\n  io_println(world, "x")\n  0\n}\n' > "$R7/lp/src/main.pion"
-LJ2="$(cd "$R7/lp" && "$PIONC" lint --fix --json)"
+cd "$R7/lp"
+LJ2="$("$PIONC" lint --fix --json)"
+cd "$TMP_DIR"
 case "$LJ2" in *'"ok":true'*) ;; *) fail "lint --fix with a digest-like line: $LJ2" ;; esac
-grep -q 'let unused' "$R7/lp/src/main.pion" && fail "lint --fix stopped at a digest-like line"
-grep -q '^//@pion-embed-v1 tag$' "$R7/lp/src/main.pion" || fail "lint --fix dropped user text"
+check nogrep p0/lp/src/main.pion "let unused" "lint --fix stopped at a digest-like line"
+check line p0/lp/src/main.pion "//@pion-embed-v1 tag" "lint --fix dropped user text"
 # A file named like an interface file is refused as input by every command.
 P3="$TMP_DIR/p3"
-mkdir -p "$P3"
 printf 'stub-ok' > "$P3/t.txt"
-printf 'let T : String = include_str("t.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, T)\n  0\n}\n' > "$P3/main.pion"
-cp "$P3/main.pion" "$P3/renamed.pionstub"
-[ "$("$PIONC" run "$P3/main.pion" | tr -d '\r')" = "stub-ok" ] || fail ".pion source"
-set +e
-SJ1="$("$PIONC" run "$P3/renamed.pionstub" 2>&1 | tr -d '\r')"
-set -e
-case "$SJ1" in *E_INTERNAL_ARTIFACT_INPUT*) ;; *) fail ".pionstub input: $SJ1" ;; esac
-echo "embed_build_info review probes ok"
+for _f in main.pion renamed.pionstub; do
+  printf 'let T : String = include_str("t.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, T)\n  0\n}\n' > "$P3/$_f"
+done
+"$PIONC" run "$P3/main.pion" > "$TMP_DIR/p3.out" || :
+text_of "$TMP_DIR/p3.out"
+[ "$OUT" = "stub-ok" ] || fail ".pion source"
+"$PIONC" run "$P3/renamed.pionstub" > "$TMP_DIR/p3stub.out" 2>&1 || :
+text_of "$TMP_DIR/p3stub.out"
+case "$OUT" in *E_INTERNAL_ARTIFACT_INPUT*) ;; *) fail ".pionstub input: $OUT" ;; esac
+ok "embed_build_info review probes ok"
 
 # --- 10. the request record, determinism, deletion ----------------------------------------
 XP="$TMP_DIR/xpkg"
-mkdir -p "$XP/lib/src" "$XP/app/src"
 printf '[package]\nname = "xlib"\nversion = "2.0.0"\n' > "$XP/lib/pion.toml"
 printf '[package]\nname = "xapp"\nversion = "1.0.0"\n\n[dependencies]\nxlib = { path = "../lib" }\n' > "$XP/app/pion.toml"
 printf 'one' > "$XP/lib/src/word.txt"
 printf 'let W : String = include_str("word.txt")\n\npub fn word() -> String {\n  W\n}\n' > "$XP/lib/src/lib.pion"
 printf 'import "xlib"\n\npub fn main(world : World) -> Int {\n  io_println(world, xlib::word())\n  0\n}\n' > "$XP/app/src/main.pion"
 "$PIONC" build -o "$TMP_DIR/x1" "$XP/app"
-[ "$("$TMP_DIR/x1" | tr -d '\r')" = "one" ] || fail "request record fixture"
-# Truncated, altered or of another version: a plain miss that is rebuilt.
-for MODE in truncate alter version; do
-  for f in "$PION_CACHE_DIR"/obj/*.emb; do
-    case "$MODE" in
-      truncate) python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); open(p,"wb").write(b[:len(b)//2])' "$f" ;;
-      alter) python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-3]^=1; open(p,"wb").write(bytes(b))' "$f" ;;
-      version) python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read().replace(b"pion-embed-req-v1", b"pion-embed-req-v0", 1); open(p,"wb").write(b)' "$f" ;;
-    esac
-  done
-  "$PIONC" build -o "$TMP_DIR/xr_$MODE" "$XP/app"
-  [ "$("$TMP_DIR/xr_$MODE" | tr -d '\r')" = "one" ] || fail "damaged request record ($MODE)"
-done
+"$TMP_DIR/x1" > "$TMP_DIR/x1.out" || :
+text_of "$TMP_DIR/x1.out"
+[ "$OUT" = "one" ] || fail "request record fixture"
+# Truncated, altered or of another version: a plain miss that is rebuilt
+# (each mode on every record of the cache, then a build and run).
+python3 -E "$CHECKS_PY" damage "$PY_TMP" "$PY_PIONC" || fail "damaged request records"
 printf 'three' > "$XP/lib/src/word.txt"
 set +e
 IJ="$(PION_TEST_EMBED_REQS_MISMATCH=1 "$PIONC" build -o "$TMP_DIR/xi" "$XP/app" 2>&1)"
@@ -1327,13 +1359,13 @@ IRC=$?
 set -e
 [ "$IRC" -ne 0 ] || fail "injected request mismatch accepted"
 case "$IJ" in *E_EMBED_INTERNAL*) ;; *) fail "injected request mismatch: $IJ" ;; esac
-echo "embed_build_info request records ok"
+ok "embed_build_info request records ok"
 for J in 1 8; do
   PION_CACHE_DIR="$TMP_DIR/cas_j$J" "$PIONC" build --jobs "$J" -D GIT_SHA=abc123 --emit-ssa "$TMP_DIR/j$J.ssa" -o "$TMP_DIR/j$J" "$C5/app"
 done
 "$PIONC" build --jobs 8 -D GIT_SHA=abc123 --emit-ssa "$TMP_DIR/jw.ssa" -o "$TMP_DIR/jw" "$C5/app"
-cmp -s "$TMP_DIR/j1.ssa" "$TMP_DIR/j8.ssa" || fail "--jobs 1 and --jobs 8 SSA differ"
-cmp -s "$TMP_DIR/j1.ssa" "$TMP_DIR/jw.ssa" || fail "cold and warm SSA differ"
+check same j1.ssa j8.ssa "--jobs 1 and --jobs 8 SSA differ"
+check same j1.ssa jw.ssa "cold and warm SSA differ"
 "$PIONC" check "$XP/app" > /dev/null || fail "check before deletion"
 rm "$XP/lib/src/word.txt"
 set +e
@@ -1345,18 +1377,22 @@ set -e
 [ "$DBRC" -ne 0 ] && [ "$DCRC" -ne 0 ] || fail "deleted embedded file: build rc $DBRC, check rc $DCRC"
 case "$DB" in *E_EMBED_NOT_FOUND*) ;; *) fail "build after deletion: $DB" ;; esac
 case "$DC" in *E_EMBED_NOT_FOUND*) ;; *) fail "check after deletion: $DC" ;; esac
-echo "embed_build_info determinism and deletion ok"
+ok "embed_build_info determinism and deletion ok"
 
 # --- 11. e) the file is checked as the object opened ------------------------------------------
 # A symbolic link (pointing out of the package) or a FIFO renamed over the
 # checked file between the path checks and the open (test hook) is refused.
 if [ "$SYMLINKS" = 1 ]; then
   R14="$TMP_DIR/race"
-  mkdir -p "$R14/pkg/src"
   printf '[package]\nname = "race"\nversion = "1.0.0"\n' > "$R14/pkg/pion.toml"
   printf 'secret' > "$R14/outside.txt"
   printf 'let I : String = include_str("in.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, I)\n  0\n}\n' > "$R14/pkg/src/main.pion"
-  RSRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$R14/pkg/src")"
+  # (the test hook reads both paths natively: Windows paths under MSYS)
+  if [ "$PY_TMP" != "$TMP_DIR" ]; then
+    RSRC="$PY_TMP\\race\\pkg\\src"
+  else
+    RSRC="$(cd "$R14/pkg/src" && pwd -P)"
+  fi
   printf 'inside' > "$RSRC/in.txt"
   ln -s "$R14/outside.txt" "$RSRC/evil"
   set +e
@@ -1365,17 +1401,22 @@ if [ "$SYMLINKS" = 1 ]; then
   case "$RJ" in *E_EMBED_ESCAPE*) ;; *) fail "symbolic link swapped in after the checks: $RJ" ;; esac
   rm -f "$RSRC/in.txt"
   printf 'inside' > "$RSRC/in.txt"
-  [ "$("$PIONC" run "$R14/pkg" | tr -d '\r')" = "inside" ] || fail "race fixture"
+  "$PIONC" run "$R14/pkg" > "$TMP_DIR/race.out" || :
+  text_of "$TMP_DIR/race.out"
+  [ "$OUT" = "inside" ] || fail "race fixture"
   echo "embed_build_info opened-object checks (symbolic link) ok"
 else
   echo "SKIP: embed_build_info opened-object checks, symbolic link (no symlinks)"
 fi
 if [ "$FIFO_OK" = 1 ]; then
   R15="$TMP_DIR/race2"
-  mkdir -p "$R15/pkg/src"
   printf '[package]\nname = "race2"\nversion = "1.0.0"\n' > "$R15/pkg/pion.toml"
   printf 'let I : String = include_str("in.txt")\n\npub fn main(world : World) -> Int {\n  io_println(world, I)\n  0\n}\n' > "$R15/pkg/src/main.pion"
-  RSRC2="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$R15/pkg/src")"
+  if [ "$PY_TMP" != "$TMP_DIR" ]; then
+    RSRC2="$PY_TMP\\race2\\pkg\\src"
+  else
+    RSRC2="$(cd "$R15/pkg/src" && pwd -P)"
+  fi
   printf 'inside' > "$RSRC2/in.txt"
   mkfifo "$RSRC2/fifo"
   set +e
@@ -1386,6 +1427,9 @@ if [ "$FIFO_OK" = 1 ]; then
 else
   echo "SKIP: embed_build_info opened-object checks, FIFO (no mkfifo)"
 fi
+
+# --- 4.-10.: the queued checks (7. included), then the ok lines -----------------------------
+python3 -E "$CHECKS_PY" verify "$PY_TMP" "$PY_PIONC" checks.tsv || fail "queued checks of 4.-10."
 
 # --- 1.-3. and 11. a)-d): join the tables --------------------------------------------------
 if wait "$PY_PID"; then
