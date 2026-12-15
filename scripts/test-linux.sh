@@ -1020,6 +1020,8 @@ PION_SHARD=4/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p159_sroa_rc_sret_result/run_e2e.sh" "$PIONC"  # shard 0
 # #813: boxed `Option[T]` sret returns, branchy stack `Result`/`Option` locals and stack `Map::get` results (0 allocations; Native + ASan/LSan + Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/sret_scalar_option_result/run_e2e.sh" "$PIONC"  # shard 1
+# Wide sret: `Result[(A, B[, C]), E]` / `Option[(A, B[, C])]` of non-RC words through a `(1 + n)`-word `%__sret` (0 allocations; Native + ASan/LSan + guard page + Wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/sret_wide_scalar_tuple/run_e2e.sh" "$PIONC"  # shard 1
 # P75-B: Portable SIMD vector primitives + 4-row tiled INT8 matvec (native + ASan + Wasm32 + OOB + speedup).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p75b_simd_primitives/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `[link.test]` / `[link.test.<os>]` test-only native link sections (direct + transitive, isolated from `pionc build`).
