@@ -191,6 +191,8 @@ uniform float u_dayMix;
 uniform vec2 u_light;
 uniform float u_slitMix;
 uniform float u_dotScale;
+// The lattice drift, already wrapped to one cell in JS (double precision): see dotDrift().
+uniform vec2 u_dotDrift;
 uniform float u_time;
 uniform float u_voidOpen;
 uniform float u_groundY;
@@ -354,12 +356,15 @@ void main() {
     vec2 wp = (tWall > 0.0) ? (posOut + dirOut * tWall).xy : vec2(100.0);
     vec2 wpSample = wp;
     if (tWall > 0.0) {
+      // A fixed twist near the hole (lensing), never a time-driven one: an angle that grew with u_time
+      // wound the lattice into fine rings within minutes and then blurred it (fwidth blew up).
       if (b < rGrav) {
-        float dragAng = -u_time * 0.34 * gravW * gravW;
+        float dragAng = -0.65 * gravW * gravW;
         float cDr = cos(dragAng), sDr = sin(dragAng);
         wpSample = mat2(cDr, -sDr, sDr, cDr) * wpSample;
       }
-      wpSample += vec2(0.088, -0.032) * u_time;
+      // Slow drift, wrapped to one lattice cell (a shift by whole cells draws the same lattice).
+      wpSample += u_dotDrift;
     }
     vec2 g = wpSample / (0.21 * u_dotScale);
     vec2 fw = clamp(fwidth(g), vec2(0.003), vec2(0.42));
@@ -1550,6 +1555,10 @@ export async function mountHeroSculpture({
   heroDepthUrl = './assets/bg-hero-basalt-depth.webp',
   onReady = null,
   onPortalOpen = null,
+  // Where the page opened: a void progress already scrolled to (0 = top of the hero) and whether to
+  // skip the daylight wormhole entry (the page opened below the top, e.g. a reload or a #section link).
+  initialVoid = 0,
+  skipWarp = false,
 }) {
   const BOOT_T0 = performance.now();
   const gl = canvas.getContext('webgl2', {
@@ -1579,7 +1588,12 @@ export async function mountHeroSculpture({
   const khrParallel = gl.getExtension('KHR_parallel_shader_compile');
   let W = null;
   const wasmLoad = loadPionWasm(wasmUrl).catch(() => null);
-  wasmLoad.then((wasmMod) => { if (wasmMod) W = wasmMod.exports; });
+  wasmLoad.then((wasmMod) => {
+    if (!wasmMod) return;
+    W = wasmMod.exports;
+    // Start the Wasm spring where the page is, not at the top.
+    if (W.brand_snap_scroll) W.brand_snap_scroll(voidCur);
+  });
 
   const startProg = (vsSrc, fsSrc) => {
     const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, vsSrc); gl.compileShader(vs);
@@ -1706,7 +1720,7 @@ export async function mountHeroSculpture({
       bgL = getLocs(progBg, [
         'u_heroBgTex', 'u_bgDepthTex', 'u_heroBgReady', 'u_heroBgAspect',
         'u_res', 'u_offset', 'u_zoom', 'u_j0', 'u_dayMix', 'u_light', 'u_slitMix',
-        'u_dotScale', 'u_time', 'u_voidOpen', 'u_groundY', 'u_isNarrow',
+        'u_dotScale', 'u_dotDrift', 'u_time', 'u_voidOpen', 'u_groundY', 'u_isNarrow',
       ]);
       scL = getLocs(progSculp, [
         'u_rect', 'u_envTex', 'u_envHdr', 'u_res', 'u_offset', 'u_zoom',
@@ -1942,8 +1956,15 @@ export async function mountHeroSculpture({
     return true;
   };
 
+  // Deep-space dot lattice: cell size and its slow drift, wrapped to one cell in double precision so a
+  // page left open for days draws the same lattice as one opened a second ago.
+  const DOT_SCALE = 1.0;
+  const DOT_CELL = 0.21 * DOT_SCALE;
+  const wrapCell = (x) => ((x % DOT_CELL) + DOT_CELL) % DOT_CELL;
+  const dotDrift = (t) => [wrapCell(0.088 * t), wrapCell(-0.032 * t)];
+
   // Interactive & cinematic state
-  let voidTarget = 0, voidCur = 0, voidVel = 0;
+  let voidTarget = Math.max(0, Math.min(1, +initialVoid || 0)), voidCur = voidTarget, voidVel = 0;
   const REST_LIGHT = [0.08, -0.05];
   let lightTarget = [REST_LIGHT[0], REST_LIGHT[1]], lightCur = [REST_LIGHT[0], REST_LIGHT[1]], lightVel = [0, 0];
   let ambientT = 0;
@@ -1952,7 +1973,7 @@ export async function mountHeroSculpture({
   let paused = false;
   let firstFrameMs = 0;
   let deterministicMode = false;
-  const canWormhole = wantsWormhole && !!progWormRays && !!progWormView;
+  const canWormhole = !skipWarp && wantsWormhole && !!progWormRays && !!progWormView;
   let wormholeActive = canWormhole;
   let wormFlightStarted = !canWormhole;
   let wormL0 = canWormhole ? -5.8 : 22.0;
@@ -2147,7 +2168,9 @@ export async function mountHeroSculpture({
     gl.uniform1f(bgL.u_dayMix, dayMix);
     gl.uniform2f(bgL.u_light, effLx, effLy);
     gl.uniform1f(bgL.u_slitMix, slitMix);
-    gl.uniform1f(bgL.u_dotScale, 1.0);
+    gl.uniform1f(bgL.u_dotScale, DOT_SCALE);
+    const drift = dotDrift(ambientT);
+    gl.uniform2f(bgL.u_dotDrift, drift[0], drift[1]);
     gl.uniform1f(bgL.u_time, ambientT);
     gl.uniform1f(bgL.u_voidOpen, voidCur);
     gl.uniform1f(bgL.u_groundY, groundScreenY);
@@ -2385,16 +2408,25 @@ export async function mountHeroSculpture({
     ctx.historyValid = false;
     if (!portalNotified) {
       portalNotified = true;
-      if (onPortalOpen) onPortalOpen({ webgl: true, reducedMotion: reducedMotion || !canWormhole });
+      if (onPortalOpen) onPortalOpen({ webgl: true, reducedMotion: reducedMotion || !canWormhole, skippedWarp: !!skipWarp });
     }
-    if (reducedMotion || !canWormhole) {
-      renderStep(0.016);
-    } else {
-      wake(2);
-    }
+    if (reducedMotion || !canWormhole) renderStep(0.016);
+    // Deep space keeps moving (dots, floating ring) even when the wormhole entry was skipped;
+    // reduced motion stays on one frame, and wake() does nothing while paused or hidden.
+    if (!reducedMotion) wake(2);
   };
 
-  if (reducedMotion || !canWormhole) {
+  if (skipWarp && voidCur > 0.5) {
+    // Opened in deep space: the first frame needs no daylight plate. Draw it now, repaint when they land
+    // (reduced motion: one frame, and only if daylight shows by then).
+    triggerPortalExit();
+    imgPromise.then(() => {
+      platesReady = true;
+      platesReadyAt = performance.now();
+      if (!reducedMotion) wake(2);
+      else if (voidCur < 0.99) renderStep(0);
+    });
+  } else if (reducedMotion || !canWormhole) {
     await imgPromise;
     platesReady = true;
     platesReadyAt = performance.now();
@@ -2430,7 +2462,10 @@ export async function mountHeroSculpture({
       const nv = Math.max(0, Math.min(1, v));
       if (nv === voidTarget && (!snap || voidCur === nv)) return;
       voidTarget = nv;
-      if (snap) { voidCur = voidTarget; voidVel = 0; }
+      if (snap) {
+        voidCur = voidTarget; voidVel = 0;
+        if (W && W.brand_snap_scroll) W.brand_snap_scroll(voidCur);
+      }
       wake(reducedMotion ? 1 : 2);
     },
     setPaused(p) {
@@ -2444,6 +2479,27 @@ export async function mountHeroSculpture({
       deterministicMode = true;
       stopLoop();
       renderStep(dt);
+    },
+    // Test hook: draw one frame at ambient time t (s) and return the luminance of a centred
+    // probe (mean, standard deviation, share of bright pixels) read straight from the frame.
+    probeAt(t) {
+      deterministicMode = true;
+      stopLoop();
+      ambientT = Math.max(0, +t || 0);
+      renderStep(0);
+      const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      const pw = Math.max(1, Math.floor(w * 0.6)), ph = Math.max(1, Math.floor(h * 0.6));
+      const px = new Uint8Array(pw * ph * 4);
+      gl.readPixels(Math.floor((w - pw) / 2), Math.floor((h - ph) / 2), pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      let sum = 0, sum2 = 0, bright = 0;
+      const n = pw * ph;
+      for (let i = 0; i < n; i++) {
+        const l = 0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2];
+        sum += l; sum2 += l * l;
+        if (l > 40) bright++;
+      }
+      const mean = sum / n;
+      return { t: ambientT, drift: dotDrift(ambientT), mean: +mean.toFixed(3), std: +Math.sqrt(Math.max(0, sum2 / n - mean * mean)).toFixed(3), bright: +(bright / n).toFixed(5) };
     },
     replayWarp() {
       if (!canWormhole) return;
@@ -2482,6 +2538,8 @@ export async function mountHeroSculpture({
         p95FrameMs: +p95.toFixed(2),
         frames: ctx.frameIdx,
         voidCur: +voidCur.toFixed(3),
+        ambientT: +ambientT.toFixed(3),
+        skippedWarp: !!skipWarp,
         ring: ctx.ringPose ? { ...ctx.ringPose } : null,
         wormL0: +wormL0.toFixed(3),
         wormholeActive,

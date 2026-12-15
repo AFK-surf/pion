@@ -170,6 +170,7 @@ const openPage = async (name) => {
   });
   const pg = {
     name, call, pageErrors, badResponses, requests,
+    onEvent: on,
     async evaluate(expr) {
       const r = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
       if (r.exceptionDetails) throw new Error(`${name} page: ${(r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text}`);
@@ -1073,6 +1074,120 @@ try {
     if (!v1.ring || !(v1.ring.floatSpace > 0.999) || turned < 0.03) {
       fails.push(`hero deep space: the floating ring no longer follows the pointer (yaw + pitch moved ${turned.toFixed(4)} rad)`);
     }
+    // Deep-space dots do not change with time: the same lattice after 2 s and after 5 minutes (it used to
+    // wind into fine rings within minutes, then blur away). Daylight is untouched by the lattice.
+    {
+      const probe = await pg.evaluate(`(() => {
+        const api = window.__pionSite;
+        api.setVoid(1, true);
+        const d2 = api.probeHero(2), d300 = api.probeHero(300), d36000 = api.probeHero(36000);
+        const dBig = api.probeHero(1048576), dBig2 = api.probeHero(1048576.5);
+        api.setVoid(0, true);
+        const l2 = api.probeHero(2), l300 = api.probeHero(300);
+        api.releaseVoid();
+        return { d2, d300, d36000, dBig, dBig2, l2, l300 };
+      })()`);
+      const { d2, d300, d36000, dBig, dBig2, l2, l300 } = probe;
+      if (!d2 || !d300 || !d36000 || !dBig || !dBig2 || !l2 || !l300) fails.push('hero stars: no probe from __pionSite.probeHero');
+      else {
+        for (const [name, d] of [['5 min', d300], ['10 h', d36000], ['12 days', dBig]]) {
+          if (!(d.bright > d2.bright * 0.7 && d.bright < d2.bright * 1.4) || Math.abs(d.std - d2.std) > d2.std * 0.25) {
+            fails.push(`hero stars: deep space after ${name} differs from 2 s (bright ${d2.bright} -> ${d.bright}, std ${d2.std} -> ${d.std})`);
+          }
+        }
+        if (!(d2.bright > 0)) fails.push('hero stars: no dots in deep space at 2 s');
+        // Half a second later, 12 days in, the drift has still moved by exactly half a second's worth.
+        const cell = 0.21, wrap = (x) => ((x % cell) + cell) % cell;
+        const dx = wrap(dBig2.drift[0] - dBig.drift[0]), dy = wrap(dBig2.drift[1] - dBig.drift[1]);
+        if (Math.abs(dx - 0.044) > 1e-6 || Math.abs(dy - wrap(-0.016)) > 1e-6) fails.push(`hero stars: the drift 12 days in moved (${dx.toFixed(6)}, ${dy.toFixed(6)}) in 0.5 s, want (0.044000, ${wrap(-0.016).toFixed(6)})`);
+        if (Math.abs(l300.mean - l2.mean) > 1.5 || Math.abs(l300.std - l2.std) > 1.5) fails.push(`hero daylight changed with time (mean ${l2.mean} -> ${l300.mean}, std ${l2.std} -> ${l300.std})`);
+      }
+      if (TIMES) console.error('hero stars: ' + JSON.stringify(probe));
+    }
+
+    // Opening the page below the hero's top: a reload in deep space and a #section link land there
+    // directly, with no daylight wormhole entry over it.
+    {
+      const reload = async () => {
+        let off = null, t = null;
+        try {
+          await new Promise((ok, fail) => {
+            t = setTimeout(() => fail(new Error('hero page: reload did not load in 15 s')), 15000);
+            off = pg.onEvent((m) => { if (m.method === 'Page.lifecycleEvent' && m.params.name === 'load') ok(); });
+            pg.call('Page.reload', {}).catch(fail);
+          });
+        } finally { clearTimeout(t); if (off) off(); }
+      };
+      const openState = `(() => {
+        const d = document.documentElement;
+        return {
+          transit: d.classList.contains('is-warp-transit'), landed: d.classList.contains('is-warp-landed'), settled: d.classList.contains('is-warp-settled'),
+          dark: document.getElementById('hero-dark-layer').classList.contains('is-visible'),
+          lightHidden: document.getElementById('hero-light-layer').classList.contains('is-hidden'),
+          y: Math.round(window.scrollY),
+          toolingTop: location.hash === '#tooling' ? Math.round(document.getElementById('tooling').getBoundingClientRect().top) : null,
+        };
+      })()`;
+      const readyState = `(async () => {
+        await window.__pionSite.ready();
+        await new Promise((ok) => setTimeout(ok, 400));
+        const d = document.documentElement;
+        const h = window.__pionSite.getStats().hero || {};
+        return { landed: d.classList.contains('is-warp-landed'), transit: d.classList.contains('is-warp-transit'), voidCur: h.voidCur, worm: h.wormholeActive, skipped: h.skippedWarp, raf: h.rafActive, frames: h.frames, ambientT: h.ambientT };
+      })()`;
+      const expectDeep = (where, a, b) => {
+        if (a.transit || a.landed || !a.settled) fails.push(`hero ${where}: opened with warp classes transit=${a.transit} landed=${a.landed} settled=${a.settled}`);
+        if (!a.dark || !a.lightHidden) fails.push(`hero ${where}: daylight layer showing on the first frame (dark ${a.dark}, light hidden ${a.lightHidden}, scrollY ${a.y})`);
+        if (b.landed || b.transit || !(b.voidCur >= 0.95) || b.worm !== false || b.skipped !== true) fails.push(`hero ${where}: after ready ${JSON.stringify(b)}`);
+        if (where === 'reload in deep space' && (b.raf !== true || !(b.frames > 2) || !(b.ambientT > 0.05))) fails.push(`hero ${where}: deep space is not animating with no input (rAF ${b.raf}, frames ${b.frames}, ambientT ${b.ambientT})`);
+        if (a.toolingTop !== null && Math.abs(a.toolingTop) >= 80) fails.push(`hero ${where}: #tooling is ${a.toolingTop}px from the top on the first check`);
+      };
+      // In deep space ("Build. Share. Ship."), then a real reload.
+      await pg.viewport(1440, 900, false);
+      await landHero(pg);
+      const top = await pg.evaluate(`(window.__pionSite.getStats().hero || {}).skippedWarp`);
+      if (top !== false) fails.push(`hero: a visit at the top skipped the daylight entry (skippedWarp ${top})`);
+      await pg.evaluate(`(async () => {
+        const hs = document.getElementById('hero-stage');
+        window.scrollTo({ top: hs.offsetTop + (hs.offsetHeight - window.innerHeight) * 0.8, behavior: 'instant' });
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((ok) => setTimeout(ok, 300));
+        return true;
+      })()`);
+      await reload();
+      expectDeep('reload in deep space', await pg.evaluate(openState), await pg.evaluate(readyState));
+      // A link straight to a section below the hero.
+      await pg.navigate(`${base}?link=1#tooling`);
+      expectDeep('#tooling link', await pg.evaluate(openState), await pg.evaluate(readyState));
+      // A hash that names no section below the hero keeps the daylight entry.
+      await pg.navigate(`${base}?link=2#missing`);
+      const missing = await pg.evaluate(`(async () => { await window.__pionSite.ready(); return (window.__pionSite.getStats().hero || {}).skippedWarp; })()`);
+      if (missing !== false) fails.push(`hero #missing: skipped the daylight entry (skippedWarp ${missing})`);
+      // Reduced motion: a reload in deep space is dark from the start and draws without a loop.
+      await pg.motion('reduce');
+      await pg.navigate(base);
+      await pg.evaluate(`(async () => {
+        await window.__pionSite.ready();
+        const hs = document.getElementById('hero-stage');
+        window.scrollTo({ top: hs.offsetTop + (hs.offsetHeight - window.innerHeight) * 0.8, behavior: 'instant' });
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((ok) => setTimeout(ok, 300));
+        return true;
+      })()`);
+      await reload();
+      const rm = await pg.evaluate(`(async () => {
+        const bg = () => getComputedStyle(document.getElementById('hero-sticky')).backgroundColor;
+        const first = bg();
+        await window.__pionSite.ready();
+        await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(ok, 300))));
+        const h = window.__pionSite.getStats().hero || {};
+        return { first, after: bg(), canvas: getComputedStyle(document.getElementById('hero-canvas')).opacity, raf: h.rafActive, skipped: h.skippedWarp };
+      })()`);
+      if (rm.first !== 'rgb(6, 6, 8)' || rm.after !== 'rgb(6, 6, 8)' || rm.canvas !== '1' || rm.raf !== false || rm.skipped !== true) fails.push(`hero reduced-motion reload in deep space: ${JSON.stringify(rm)}`);
+      await pg.motion('no-preference');
+      await pg.evaluate(`(Object.keys(sessionStorage).filter((k) => k.startsWith('pi_scroll')).forEach((k) => sessionStorage.removeItem(k)), window.scrollTo({ top: 0, behavior: 'instant' }), true)`);
+    }
+
     for (const e of pg.pageErrors) fails.push(`hero page console/runtime error: ${e}`);
     for (const r of pg.badResponses) fails.push(`hero page failed request: ${r}`);
   }
@@ -1087,4 +1202,4 @@ if (fails.length) {
   for (const f of fails) console.error(`FAIL: ${f}`);
   process.exit(1);
 }
-console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, Pion / Go / Rust timeline), reduced-motion idle, Section 02 real clock / play once / keyboard Replay, ?lang=zh, hero CTA hits and real click, grounded ring lock, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);
+console.log(`PASS: layout, contrast, overlap, zero truncation, no-JS (5 lanes, Pion / Go / Rust timeline), reduced-motion idle, Section 02 real clock / play once / keyboard Replay, ?lang=zh, hero CTA hits and real click, grounded ring lock, deep-space dots stable over time, deep-space reload and #section link without the daylight entry, and interactive controls verified across 5 viewports (1440..320px, EN & ZH) in ${((performance.now() - tStart) / 1000).toFixed(1)} s`);

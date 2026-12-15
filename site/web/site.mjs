@@ -78,18 +78,26 @@ export function initSite() {
     $('#hero-dark-layer').classList.toggle('is-visible', showDark);
     $('#hero-dark-layer').setAttribute('aria-hidden', String(!showDark));
     $('#hero-bottom').dataset.theme = currentVoidProgress > 0.48 ? 'dark' : 'light';
+    // The hero's own ground under the canvas (and under the no-WebGL fallback) follows it too.
+    $('#hero-sticky').dataset.theme = currentVoidProgress > 0.48 ? 'dark' : 'light';
   }
 
-  function syncScrollState() {
+  // How far the hero has scrolled, and the void progress that position means.
+  function readHeroVoid() {
     const heroStage = $('#hero-stage');
     const rect = heroStage.getBoundingClientRect();
     const scrollable = Math.max(1, heroStage.offsetHeight - window.innerHeight);
     const heroProgress = Math.max(0, Math.min(1, -rect.top / scrollable));
+    return { rect, heroProgress, voidP: Math.max(0, Math.min(1, (heroProgress - 0.22) / 0.48)) };
+  }
+
+  // snap: jump to the void state of the current position (page open, scroll restored) instead of easing.
+  function syncScrollState(snap = false) {
+    const { rect, voidP } = readHeroVoid();
 
     if (heroCtrl) heroCtrl.setPaused(rect.bottom < -40);
     if (manualVoidOverride === null) {
-      const voidP = Math.max(0, Math.min(1, (heroProgress - 0.22) / 0.48));
-      applyHeroVoidState(voidP);
+      applyHeroVoidState(voidP, snap === true);
     }
 
     const nav = $('#site-nav');
@@ -106,8 +114,22 @@ export function initSite() {
     nav.dataset.theme = navDark ? 'dark' : 'light';
   }
 
-  window.addEventListener('scroll', syncScrollState, { passive: true });
-  window.addEventListener('resize', syncScrollState, { passive: true });
+  // A scroll during the daylight entry, or the browser restoring a scrolled page late (reload,
+  // back/forward, #section link), puts the page in deep space: end the entry and jump there.
+  const bootMs = performance.now();
+  function onScroll() {
+    const d = document.documentElement;
+    const inEntry = d.classList.contains('is-warp-transit') || d.classList.contains('is-warp-landed');
+    const restoring = !!window.__heroSkipWarp && performance.now() - bootMs < 3000;
+    if ((inEntry || restoring) && (readHeroVoid().voidP > 0.08 || window.scrollY > 60)) {
+      if (inEntry) settleWarpNow();
+      syncScrollState(true);
+      return;
+    }
+    syncScrollState();
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', () => syncScrollState(), { passive: true });
 
   $('#btn-explore').addEventListener('click', () => {
     if (currentVoidProgress < 0.5) {
@@ -642,7 +664,7 @@ export function initSite() {
     clearTimeout(warpSettleTimer);
     const d = document.documentElement;
     d.classList.remove('is-warp-transit');
-    if (isReducedMotion() || (info && (info.webgl === false || info.reducedMotion))) {
+    if (isReducedMotion() || (info && (info.webgl === false || info.reducedMotion || info.skippedWarp)) || currentVoidProgress > 0.05) {
       d.classList.remove('is-warp-landed');
       d.classList.add('is-warp-settled');
       return;
@@ -665,8 +687,55 @@ export function initSite() {
     if (heroCtrl) heroCtrl.settleWarp();
   }
 
+  // Where the page opens. A reload or back/forward of a scrolled page (index.html's head script saw
+  // the scroll saved at pagehide) or a #section link opens below the hero's top: no daylight entry,
+  // and the hero starts in the void state of that position from the first frame.
+  // Saved per page (path and query) with whether the hero showed deep space; read back only by a
+  // reload or a back/forward to this same page (index.html's head script reads it the same way).
+  const pageKey = location.pathname + location.search;
+  const scrollKey = 'pi_scroll:' + pageKey;
+  window.addEventListener('pagehide', () => {
+    try { sessionStorage.setItem(scrollKey, JSON.stringify({ k: pageKey, y: Math.round(window.scrollY), d: currentVoidProgress > 0.68 })); } catch {}
+  });
+  if (window.__heroSkipWarp && window.scrollY < 1) {
+    let saved = 0;
+    try {
+      const nav = performance.getEntriesByType('navigation')[0];
+      const st = JSON.parse(sessionStorage.getItem(scrollKey) || 'null');
+      if (nav && (nav.type === 'reload' || nav.type === 'back_forward') && st && st.k === pageKey) saved = +st.y || 0;
+    } catch {}
+    if (saved > 40) window.scrollTo({ top: saved, behavior: 'instant' });
+  }
+  // A link to a section below the hero (the same list as index.html's head script). The browser may
+  // scroll there only after load: go now.
+  const BELOW_HERO = ['workflow', 'tooling', 'speed', 'software', 'handoff'];
+  let hashTarget = null;
+  try {
+    const id = decodeURIComponent(location.hash.slice(1));
+    if (BELOW_HERO.includes(id)) hashTarget = document.getElementById(id);
+  } catch {}
+  const hashBelow = !!hashTarget;
+  if (hashBelow && window.scrollY < 1) hashTarget.scrollIntoView({ block: 'start', behavior: 'instant' });
+  const heroStart = readHeroVoid();
+  const skipWarp = !!window.__heroSkipWarp || hashBelow || window.scrollY > 40 || heroStart.voidP > 0.05
+    || heroStart.rect.bottom < window.innerHeight * 0.5;
+  if (skipWarp) {
+    window.__heroSkipWarp = true;
+    if (window.__warpFailOpen) { clearTimeout(window.__warpFailOpen); window.__warpFailOpen = 0; }
+    document.documentElement.classList.remove('is-warp-transit', 'is-warp-landed');
+    document.documentElement.classList.add('is-warp-settled');
+  }
+  syncScrollState(true);
+  // The head script's boot classes kept the first paint dark and without fades: the layers now carry
+  // the state of the position, so hand back to the normal transitions after it is painted.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    document.documentElement.classList.remove('is-hero-deep-boot', 'is-hero-boot-instant');
+  }));
+
   const readyPromise = (async () => {
     heroCtrl = await mountHeroSculpture({
+      initialVoid: currentVoidProgress,
+      skipWarp,
       canvas: heroCanvas,
       wasmUrl: WASM_URL,
       heroBgUrl: './assets/bg-hero-basalt-light.webp',
@@ -677,7 +746,7 @@ export function initSite() {
       },
       onPortalOpen: (info) => landWarpFromTransit(info),
     });
-    syncScrollState();
+    syncScrollState(true);
   })();
 
   window.__pionSite = {
@@ -732,6 +801,8 @@ export function initSite() {
       }
     },
     stepHero: (dt = 1 / 60) => heroCtrl && heroCtrl.stepDeterministic(dt),
+    // One hero frame at ambient time t (s): luminance of a centred probe.
+    probeHero: (t) => (heroCtrl && heroCtrl.probeAt ? heroCtrl.probeAt(t) : null),
     getStats: () => ({
       hero: heroCtrl ? heroCtrl.getStats() : null,
       lang: currentLang,
