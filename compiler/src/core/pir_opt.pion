@@ -51,11 +51,37 @@ let PIR_BLK_REAL_CALL : Int = 4
 /// A non-inline call for `!static_proven` dual-versioned BCE gating.
 let PIR_BLK_BCE_CALL : Int = 5
 
+/// A direct callback immediately followed by a loop exit.
+let PIR_BLK_EXIT_CALL : Int = 6
+
 ///|
-/// Shared recursive `LBlock` statement predicate (`PIR_BLK_CALLS_KEY`,
-/// `PIR_BLK_HAS_RETURN`, `PIR_BLK_HAS_LOOP`, `PIR_BLK_PAT_BINDS`,
-/// `PIR_BLK_REAL_CALL`, `PIR_BLK_BCE_CALL`).
+/// Shared block predicate. EXIT_CALL tests only this block; the other
+/// queries recurse through child statements.
 fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
+  if mode == PIR_BLK_EXIT_CALL || mode == PIR_BLK_BCE_CALL {
+    // No intervening header use, mut output, control flow or trailing
+    // statements. Break is local: header scans disable this query inside
+    // inner loops and versioning already rejects nested loops.
+    if blk.stmts.length() == 2 && (blk.tail is None) {
+      match (blk.stmts[0], blk.stmts[1]) {
+        (LSCall(_, _, CItem(_, _, _), args, outs, false, _), exit) if outs.length() == 0 =>
+          match exit {
+            LSBreak | LSReturn(LVar(_, _)) | LSReturn(LLit(_, _, _)) => {
+              for arg in args {
+                match arg {
+                  AVal(LVar(_, _)) | AVal(LLit(_, _, _)) | AVal(LConstRef(_, _)) => ()
+                  _ => return mode == PIR_BLK_BCE_CALL
+                }
+              }
+              return mode == PIR_BLK_EXIT_CALL
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+    if mode == PIR_BLK_EXIT_CALL { return false }
+  }
   for st in blk.stmts {
     if mode == PIR_BLK_REAL_CALL || mode == PIR_BLK_BCE_CALL {
       match st {
@@ -2113,6 +2139,11 @@ fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_ki
 }
 
 ///|
+/// Bytes take_imm scan (32) with branch-local exits enabled (128).
+/// Cleared by the sub_kind mask before inner loops or callee summaries.
+let PIR_LOOP_BYTES_QUERY : Int = 160
+
+///|
 fn pir_arr_borrow_scan_stmts(
   g : QbeGen, lg : LG, stmts : Array[LStmt], start_idx : Int, end_excl : Int, tail : Option[LExpr],
   tmp : String, mut_root : String, arr_kind : Int, arr_elem_ty : Ty, mut_field : String, vis : Array[String], st : Array[Int],
@@ -2122,7 +2153,9 @@ fn pir_arr_borrow_scan_stmts(
   let no_field_mut = (arr_kind & 4) != 0
   let single_last_stmt = (arr_kind & 8) != 0
   let field_borrow = (arr_kind & 16) != 0
+  let loop_query = arr_kind == PIR_LOOP_BYTES_QUERY
   let sub_kind = arr_kind & 119
+  let branch_kind = if loop_query { arr_kind } else { sub_kind }
   let mut i = start_idx
   while i < end_excl {
     let rem = st[1] - 1
@@ -2235,10 +2268,12 @@ fn pir_arr_borrow_scan_stmts(
           return false
         }
         let d0 = st[2]
-        if !pir_arr_borrow_scan_stmts(g, lg, tb.stmts, 0, tb.stmts.length(), tb.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) { return false }
+        if (!(loop_query && pir_block_any_stmt(tb, PIR_BLK_EXIT_CALL, "")) &&
+          !pir_arr_borrow_scan_stmts(g, lg, tb.stmts, 0, tb.stmts.length(), tb.tail, tmp, mut_root, branch_kind, arr_elem_ty, mut_field, vis, st)) { return false }
         let d1 = st[2]
         st[2] = d0
-        if !pir_arr_borrow_scan_stmts(g, lg, eb.stmts, 0, eb.stmts.length(), eb.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) { return false }
+        if (!(loop_query && pir_block_any_stmt(eb, PIR_BLK_EXIT_CALL, "")) &&
+          !pir_arr_borrow_scan_stmts(g, lg, eb.stmts, 0, eb.stmts.length(), eb.tail, tmp, mut_root, branch_kind, arr_elem_ty, mut_field, vis, st)) { return false }
         if d1 > st[2] { st[2] = d1 }
       }
       LSMatch(sc, _, arms, dest, _) => {
@@ -2264,7 +2299,8 @@ fn pir_arr_borrow_scan_stmts(
           st[2] = d0
           if (check_tmp && pir_pat_binds_var(arms[ki].pat, tmp)) ||
             (check_mut && pir_pat_binds_var(arms[ki].pat, mut_root)) ||
-            !pir_arr_borrow_scan_stmts(g, lg, arms[ki].body.stmts, 0, arms[ki].body.stmts.length(), arms[ki].body.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) {
+            (!(loop_query && pir_block_any_stmt(arms[ki].body, PIR_BLK_EXIT_CALL, "")) &&
+              !pir_arr_borrow_scan_stmts(g, lg, arms[ki].body.stmts, 0, arms[ki].body.stmts.length(), arms[ki].body.tail, tmp, mut_root, branch_kind, arr_elem_ty, mut_field, vis, st)) {
             return false
           }
           if st[2] > dmax { dmax = st[2] }
@@ -2356,7 +2392,9 @@ fn pir_loop_scan_block(
   resized_etys : Map[String, Bool],
   opaque_flag : Array[Bool],
   weight : Int,
+  allow_exit : Bool,
 ) -> Unit {
+  if allow_exit && pir_block_any_stmt(blk, PIR_BLK_EXIT_CALL, "") { return }
   for st in blk.stmts {
     match st {
       LSLet(n, _, init) => {
@@ -2452,8 +2490,8 @@ fn pir_loop_scan_block(
         let is_while_guard = dest.length() == 0 && eb.stmts.length() == 1 && (eb.tail is None) && (eb.stmts[0] is LSBreak)
         let is_and_rhs = dest.length() > 0 && eb.stmts.length() == 0 && (match eb.tail { Some(LLit("bool", "false", _)) => true; _ => false })
         let tb_w = if is_while_guard || is_and_rhs { weight } else { 1 }
-        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w)
-        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
+        pir_loop_scan_block(pe, tb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, tb_w, allow_exit)
+        pir_loop_scan_block(pe, eb, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1, allow_exit)
       }
       LSMatch(scrut, _, arms, dest, _) => {
         if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, scrut) { opaque_flag[0] = true }
@@ -2463,11 +2501,11 @@ fn pir_loop_scan_block(
         }
         for arm in arms {
           pir_loop_scan_pat_binds(arm.pat, pe.ssa_vals, disq_arrs, loop_fresh)
-          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
+          pir_loop_scan_block(pe, arm.body, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1, allow_exit)
         }
       }
       LSLoop(inner) =>
-        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4)
+        pir_loop_scan_block(pe, inner, used_arrs, used_counts, field_cands, disq_arrs, loop_fresh, resized_etys, opaque_flag, 4, false)
       LSReturn(e) | LSAssert(e, _, _) => if !opaque_flag[0] && pir_expr_has_user_eq(pe.g, e) { opaque_flag[0] = true }
       LSBreak | LSContinue | LSPanic(_, _) => ()
     }
