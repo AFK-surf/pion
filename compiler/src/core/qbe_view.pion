@@ -1015,7 +1015,21 @@ fn pir_emit_view_conc_builtin(
       qval("0", TUnit)
     } else if is_bytes_write_method(m) {
       let il = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
-      qbe_emit_bytes_write_core(g, obj_val, m, il, qval(arg_vals[2], arg_tys[2]))
+      let e0 = pir_arg_expr(args[0])
+      let w = bytes_read_width(bytes_write_reader(m))
+      let dp = match pir_view_hoisted_hdr(pe, args) {
+        Some((hlen, hdp)) => {
+          if !pir_is_bce_proven(pe, e0, pir_arg_expr(args[1]), w.to_int64()) { qbe_emit_bytes_read_check(g, "bw", w, il, hlen) }
+          if !pe.bce_proven.contains(pir_container_key(e0) + "#cap") { qbe_emit_bytes_write_cap_check(g, obj_val) }
+          hdp
+        }
+        None => {
+          qbe_emit_bytes_read_check(g, "bw", w, il, pir_view_load_field(g, obj_val, 0))
+          qbe_emit_bytes_write_cap_check(g, obj_val)
+          pir_view_load_field(g, obj_val, 16)
+        }
+      }
+      qbe_emit_bytes_write_at(g, dp, m, il, qval(arg_vals[2], arg_tys[2]), w)
       qval("0", TUnit)
     } else if m == "copy_from_string" || m == "copy_from_fixed_array" {
       invalidates = true
@@ -1074,9 +1088,7 @@ fn pir_emit_str_relop_w(g : QbeGen, op : String, lreg : String, rreg : String) -
 
 ///| Binary writes leave the header intact. Check the entire range before
 /// testing cap, even for Wasm's two-store big-endian 64-bit path.
-fn qbe_emit_bytes_write_core(g : QbeGen, obj : String, m : String, il : String, v : QbeVal) -> Unit {
-  let w = bytes_read_width(bytes_write_reader(m))
-  qbe_emit_bytes_read_check(g, "bw", w, il, pir_view_load_field(g, obj, 0))
+fn qbe_emit_bytes_write_cap_check(g : QbeGen, obj : String) -> Unit {
   let cap = pir_view_load_field(g, obj, 8)
   let ro = qbe_tmp(g)
   let trap = qbe_lbl(g, "bw_ro")
@@ -1088,7 +1100,10 @@ fn qbe_emit_bytes_write_core(g : QbeGen, obj : String, m : String, il : String, 
   qbe_emit(g, "call $pion_bytes_set(l " + obj + ", l 0, w 0)")
   qbe_emit_term(g, "hlt")
   qbe_emit_lbl(g, ok)
-  let dp = pir_view_load_field(g, obj, 16)
+}
+
+///|
+fn qbe_emit_bytes_write_at(g : QbeGen, dp : String, m : String, il : String, v : QbeVal, w : Int) -> Unit {
   let ep = qbe_tmp(g)
   qbe_emit(g, ep + " =l add " + dp + ", " + il)
   if !m.ends_with("_be") {

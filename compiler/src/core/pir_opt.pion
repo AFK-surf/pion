@@ -2402,7 +2402,8 @@ fn pir_loop_scan_block(
         match callee {
           CItem(_, _, _) | CClosure(_) => opaque_flag[0] = true
           CBuiltin(bname) => {
-            let is_hdr_use = pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname) || (args.length() == 2 && pir_bytes_read_builtin_width(bname) > 0)
+            let writes = bname == "Pion.Bytes.set" || (args.length() == 3 && pir_bytes_write_builtin_width(bname) > 0)
+            let is_hdr_use = writes || pir_is_bce_index_builtin(bname) || pir_is_container_len_builtin(bname) || (args.length() == 2 && pir_bytes_read_builtin_width(bname) > 0)
             let is_arr_resize = (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) || bname == "Pion.Bytes.take_imm"
             if is_hdr_use && args.length() > 0 {
               match args[0] {
@@ -2410,13 +2411,14 @@ fn pir_loop_scan_block(
                   let prev = used_counts.get(aname).unwrap_or(0)
                   if prev == 0 { used_arrs.push(aname) }
                   used_counts.set(aname, prev + weight)
-                  if bname == "Pion.Bytes.set" { used_counts.set(aname + "#set", 1) }
+                  if writes { used_counts.set(aname + "#set", 1) }
                 }
                 AVal(LField(LVar(vname, _), fname, sty, fty)) if sty is TStruct(_, _) => {
                   let k = vname + "." + fname
                   let prev = used_counts.get(k).unwrap_or(0)
                   if prev == 0 { used_arrs.push(k); field_cands.set(k, (vname, fname, sty, fty)) }
                   used_counts.set(k, prev + weight)
+                  if writes { used_counts.set(k + "#set", 1) }
                 }
                 _ => ()
               }
@@ -2674,8 +2676,9 @@ fn pir_collect_bce_guards_block(
         }
       LSCall(_, _, CBuiltin(bname), args, _, _, _) => {
         let rd_w = if args.length() == 2 { pir_bytes_read_builtin_width(bname) } else { 0 }
-        if (rd_w > 0 || pir_is_bce_index_builtin(bname)) && args.length() >= 2 {
-          let width = if rd_w > 0 { rd_w.to_int64() } else { 1L }
+        let wr_w = if args.length() == 3 { pir_bytes_write_builtin_width(bname) } else { 0 }
+        if (rd_w > 0 || wr_w > 0 || pir_is_bce_index_builtin(bname)) && args.length() >= 2 {
+          let width = if rd_w > 0 { rd_w.to_int64() } else if wr_w > 0 { wr_w.to_int64() } else { 1L }
           match (args[0], args[1]) {
             (AVal(ae), AVal(idx_e)) => {
               let aname = pir_container_key(ae)
@@ -2684,7 +2687,7 @@ fn pir_collect_bce_guards_block(
                   Some((riv, sc, off)) if riv == iv => {
                     // A writable-`Bytes` guard (`width = 0`): the fast loop drops `b[i] = v`'s read-only test.
                     let rw_k = aname + "#cap"
-                    if bname == "Pion.Bytes.set" && hoisted_arr_hdrs.contains(rw_k) && !seen.contains(rw_k) {
+                    if (bname == "Pion.Bytes.set" || wr_w > 0) && hoisted_arr_hdrs.contains(rw_k) && !seen.contains(rw_k) {
                       seen.set(rw_k, true)
                       guards.push(PirBceGuard::{ arr: rw_k, scale: 1L, offset: 0L, width: 0L, key: rw_k })
                     }
