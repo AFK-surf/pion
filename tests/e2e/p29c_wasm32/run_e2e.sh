@@ -5933,6 +5933,61 @@ PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
 C2_RUNS=$(grep -c "custom-wopt-v2-upgraded" "$WOPT_LOG" || true)
 [ "$C2_RUNS" -eq 1 ] || { echo "FAIL: upgraded wasm-opt at same path collided in CAS (runs=$C2_RUNS)" >&2; exit 1; }
 
+# 3b. The wasm-opt tag is its content (+ `--version`), never its path or timestamps.
+#     (A) Cross-runner reuse: the same optimizer restored into another directory
+#     (new path, new inode, new ctime, another mtime) hits the module the first copy
+#     shaped in the same CAS. (B) A different binary at the same path, size and
+#     mtime, printing the same `--version`, must miss and run again.
+WOPT_X_CAS="$WOPT_DIR/cas_xrunner"
+mkdir -p "$WOPT_X_CAS" "$WOPT_DIR/runner_a" "$WOPT_DIR/runner_b"
+make_fake_wopt "$WOPT_DIR/runner_a/wasm-opt" "xrunner-wopt-v1" "$WOPT_LOG"
+cp "$WOPT_DIR/runner_a/wasm-opt" "$WOPT_DIR/runner_b/wasm-opt"
+chmod +x "$WOPT_DIR/runner_b/wasm-opt"
+touch -t 202001010000 "$WOPT_DIR/runner_b/wasm-opt"
+PION_WASM_OPT="$WOPT_DIR/runner_a/wasm-opt" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_X_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_xa.wasm" "$WOPT_DIR/pkg" >/dev/null
+PION_WASM_OPT="$WOPT_DIR/runner_b/wasm-opt" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_X_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_xb.wasm" "$WOPT_DIR/pkg" >/dev/null
+XR_RUNS=$(grep -c "xrunner-wopt-v1" "$WOPT_LOG" || true)
+[ "$XR_RUNS" -eq 1 ] || { echo "FAIL: same wasm-opt in another directory missed the CAS (runs=$XR_RUNS, want 1)" >&2; exit 1; }
+cmp -s "$WOPT_DIR/out_xa.wasm" "$WOPT_DIR/out_xb.wasm" || { echo "FAIL: cross-directory wasm-opt CAS hit returned different bytes" >&2; exit 1; }
+make_fake_wopt_marker() {
+  cat > "$1" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  echo "same-ver-wopt"
+  exit 0
+fi
+IN=""
+OUT=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) OUT="\$2"; shift 2 ;;
+    -*) shift ;;
+    *) IN="\$1"; shift ;;
+  esac
+done
+printf '%s\n' "$2" >> "$WOPT_LOG"
+cp "\$IN" "\$OUT"
+EOF
+  chmod +x "$1"
+}
+WOPT_SAME="$WOPT_DIR/runner_a/wasm-opt-same"
+make_fake_wopt_marker "$WOPT_SAME" "content-wopt-b1"
+touch -t 202001010000 "$WOPT_SAME"
+PION_WASM_OPT="$WOPT_SAME" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_X_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_sb1.wasm" "$WOPT_DIR/pkg" >/dev/null
+SB1_SIZE=$(wc -c < "$WOPT_SAME")
+make_fake_wopt_marker "$WOPT_SAME" "content-wopt-b2"
+touch -t 202001010000 "$WOPT_SAME"
+SB2_SIZE=$(wc -c < "$WOPT_SAME")
+[ "$SB1_SIZE" -eq "$SB2_SIZE" ] || { echo "FAIL: test setup: content variants differ in size ($SB1_SIZE vs $SB2_SIZE)" >&2; exit 1; }
+PION_WASM_OPT="$WOPT_SAME" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_X_CAS" \
+  "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_sb2.wasm" "$WOPT_DIR/pkg" >/dev/null
+SB2_RUNS=$(grep -c "content-wopt-b2" "$WOPT_LOG" || true)
+[ "$SB2_RUNS" -eq 1 ] || { echo "FAIL: changed wasm-opt content at same path/size/mtime/version reused the CAS (runs=$SB2_RUNS, want 1)" >&2; exit 1; }
+echo "  wasm-opt CAS tag: cross-directory copy HIT (1 run), same path/size/mtime/version with new content MISS -> OK"
+
 # 4. PION_NO_WASM_OPT=1 disables optimization even when PION_WASM_OPT is set
 DOC_OFF=$(PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT=1 "$PIONC" doctor --json || true)
 printf '%s' "$DOC_OFF" | grep -q '"wasm_opt":""' || {

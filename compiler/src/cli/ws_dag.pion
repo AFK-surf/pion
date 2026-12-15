@@ -7000,32 +7000,28 @@ fn drv_wasm_out_fp(world : World, wasm_fp : String, wopt_tag : String, tag : Str
 }
 
 ///|
-/// Computes a hardened CAS fingerprint for `wasm-opt` incorporating canonical path,
-/// file size, change timestamp, and best-effort `--version` output (hashed with `\n`
-/// separators to avoid Windows drive-letter `:` ambiguity) so different optimizer
-/// binaries or upgraded versions never collide in the CAS.
+/// The CAS tag of the `wasm-opt` that shapes final Wasm32 modules: the SHA-256 of
+/// the optimizer binary's content, its best-effort `--version` output and the fixed
+/// pass options (joined with `\n`, so a Windows drive letter's `:` stays
+/// unambiguous). It names no path and no timestamp, so the same optimizer restored
+/// into another directory or onto a fresh runner (new inode, new `ctime`) keeps its
+/// tag, while a different binary at the same path, size and `mtime` gets a new one.
+/// When the binary cannot be read it falls back to its canonical path, size and
+/// change time under a distinct prefix: never shared with a content tag, never empty.
 fn drv_wasm_opt_cas_tag(world : World, wopt_bin : String) -> String {
   if wopt_bin.length() == 0 {
     return "raw"
   }
   let canon = drv_cstub_canon_path(world, wopt_bin)
-  let sz = fs_size(world, canon)
-  let chg = c_cli_path_change_ms(drv_cpath(canon))
   let ver = match proc_exec_capture(world, [canon, "--version"]) {
     Ok(v) => drv_trim_ws(v)
     Err(_) => ""
   }
-  "wopt:" +
-  sha256_hex(
-    canon +
-    "\n" +
-    sz.to_string() +
-    "\n" +
-    chg.to_string() +
-    "\n" +
-    ver +
-    "\nocimfs=100\nskip=memory-packing",
-  )
+  let ident = match drv_cas_sha256_file_uncached(canon) {
+    Some(h) => "sha256:" + h
+    None => "stat:" + canon + "\n" + fs_size(world, canon).to_string() + "\n" + c_cli_path_change_ms(drv_cpath(canon)).to_string()
+  }
+  "wopt:" + sha256_hex(ident + "\n" + ver + "\nocimfs=100\nskip=memory-packing")
 }
 
 fn drv_build_wasm_targets(
