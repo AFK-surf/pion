@@ -311,7 +311,7 @@ for (const plate of [
   'assets/bg-hero-basalt-depth.webp',
   'assets/bg-workflow-horizon-dark.webp',
   'assets/bg-footer-ridges-light.webp',
-  'assets/laptop-studio-chassis.webp',
+  'assets/tooling-workstation.webp',
 ]) {
   if (!fs.existsSync(path.join(dist, plate))) fail(`required visual plate ${plate} is missing from dist`);
 }
