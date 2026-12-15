@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as temp:
     env.pop("PION_NO_FORK_EMIT", None)
     env.pop("PION_JOBS", None)
 
-    def build(label, *, diag=None, by_env=False, wasm=False, racy=False, no_fork=False, cas_dir=None, extra_args=(), target_path=None):
+    def build(label, *, diag=None, by_env=False, wasm=False, racy=False, no_fork=False, cas_dir=None, extra_args=(), target_path=None, is_workspace=False):
         extension = ".wasm" if wasm else (".exe" if sys.platform == "win32" else "")
         dest = root / (label + extension)
         output = root / ("built" + extension)
@@ -72,14 +72,14 @@ with tempfile.TemporaryDirectory() as temp:
         assert document["schema"] == "pionc.diag.compile.v1", document
         assert document["ok"] and document["wall_ms"] >= 0
         assert sum(document["cas"]["miss_reasons"].values()) == document["cas"]["miss"]
-        check_timeline(document)
+        check_timeline(document, is_workspace=is_workspace)
         return dest, document
 
     # The critical path tiles the driver's wall time: measured serial stages, the
     # driver gaps (`cas_prep` / `cas_post`) and, when units compiled in parallel,
     # the wave (`parallel_wave`). The last unit's emit/inline_rc/qbe lie inside
     # the wave and are not counted again, so `covered + unattributed == wall`.
-    def check_timeline(doc, want_mode=None):
+    def check_timeline(doc, want_mode=None, is_workspace=False):
         crit = doc["critical_path"]
         wall = doc["wall_ms"]
         unattributed = crit["unattributed_ms"]
@@ -87,6 +87,14 @@ with tempfile.TemporaryDirectory() as temp:
         wave = crit["parallel_wave"]
         stages = [k for k, v in crit.items() if isinstance(v, dict) and k != "parallel_wave"]
         skip = {"emit", "inline_rc", "qbe"} if wave is not None else set()
+        # A workspace build's `workspace_objects` is the overview total of its
+        # `ws_*` stages and package wave: never counted. Other builds carry no
+        # `ws_*` key at all.
+        if is_workspace:
+            skip.add("workspace_objects")
+            assert crit["ws_load"] is not None, doc
+        else:
+            assert not any(k.startswith("ws_") for k in crit), doc
         covered = sum(crit[k]["ms"] for k in stages if k not in skip)
         if wave is not None:
             covered += wave["ms"]
@@ -94,6 +102,10 @@ with tempfile.TemporaryDirectory() as temp:
         if want_mode is not None:
             assert wave is not None and wave["mode"] == want_mode, (want_mode, doc)
         if wave is None:
+            return
+        if is_workspace:
+            assert wave["mode"] in ("ws_fork_pool", "ws_workers", "ws_serial") and wave["workers"] >= 1, doc
+            assert (wave["emitters"] > 0) == (wave["mode"] == "ws_fork_pool"), doc
             return
         assert wave["mode"] in ("fork", "thread", "serial"), doc
         assert wave["units"] >= 1 and wave["workers"] >= 1, doc
@@ -195,8 +207,9 @@ with tempfile.TemporaryDirectory() as temp:
     (ws_dir / "src").mkdir(parents=True)
     (ws_dir / "pion.toml").write_text('[package]\nname = "ws_pkg"\nversion = "0.1.0"\n')
     (ws_dir / "src" / "lib.pion").write_text("pub fn answer() -> Int { 42 }\n")
-    _, ws_rep = build("ws_lib", diag=root / "ws_lib.json", cas_dir=root / "cas_ws", extra_args=("--emit-staticlib", str(root / "libws.a")), target_path=ws_dir)
+    _, ws_rep = build("ws_lib", diag=root / "ws_lib.json", cas_dir=root / "cas_ws", extra_args=("--emit-staticlib", str(root / "libws.a")), target_path=ws_dir, is_workspace=True)
     assert ws_rep["critical_path"]["workspace_objects"] is not None, ws_rep
+    assert ws_rep["critical_path"]["ws_load"] is not None and [u["unit"] for u in ws_rep["top_units"]] == ["ws_pkg"], ws_rep
 
     wasm_on, report = build("wasm_on", diag=root / "wasm.json", wasm=True)
     wasm_off, _ = build("wasm_off", wasm=True)
