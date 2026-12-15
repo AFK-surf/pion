@@ -53,6 +53,10 @@ export function initSite() {
     for (const img of $$('img[data-src-en]')) {
       img.src = currentLang === 'zh' ? img.dataset.srcZh : img.dataset.srcEn;
     }
+    for (const v of $$('video[data-poster-en]')) {
+      v.dataset.poster = currentLang === 'zh' ? v.dataset.posterZh : v.dataset.posterEn;
+      if (v.getAttribute('poster')) v.poster = v.dataset.poster;
+    }
     for (const btn of $$('[data-lang-btn]')) {
       btn.classList.toggle('is-on', btn.dataset.langBtn === currentLang);
     }
@@ -562,11 +566,29 @@ export function initSite() {
   const swTrack = $('#sw-track');
   const swPrev = $('#btn-sw-prev');
   const swNext = $('#btn-sw-next');
+  const swCountCur = $('#sw-count-cur');
   function syncSwNav() {
     if (!swTrack || !swPrev || !swNext) return;
     const maxScroll = Math.max(0, swTrack.scrollWidth - swTrack.clientWidth);
     swPrev.disabled = swTrack.scrollLeft <= 2;
     swNext.disabled = swTrack.scrollLeft >= maxScroll - 2;
+    if (swCountCur) {
+      // The first card whose middle is still in view.
+      const cards = swTrack.querySelectorAll('.sw-item');
+      let idx = 0;
+      if (cards.length && maxScroll > 0 && swTrack.scrollLeft >= maxScroll - 2) {
+        // At the end the last card is in full view and "next" is disabled: count it.
+        idx = cards.length - 1;
+      } else if (cards.length) {
+        const base = cards[0].offsetLeft;
+        idx = cards.length - 1;
+        for (let i = 0; i < cards.length; i++) {
+          if (cards[i].offsetLeft - base + cards[i].offsetWidth / 2 > swTrack.scrollLeft) { idx = i; break; }
+        }
+      }
+      const label = String(idx + 1).padStart(2, '0');
+      if (swCountCur.textContent !== label) swCountCur.textContent = label;
+    }
   }
   function scrollSwBy(dir) {
     if (!swTrack) return;
@@ -646,6 +668,60 @@ export function initSite() {
       if (swDragged) { e.preventDefault(); e.stopPropagation(); swDragged = false; }
     }, true);
     syncSwNav();
+  }
+
+  // ── Section 04 clips: nothing is fetched until a card nears the viewport ──
+  // The page ships each <video> without src and with preload="none", so the first screen pays 0 bytes
+  // for them. A clip mounts its file once, plays while near the viewport and pauses when it leaves;
+  // with prefers-reduced-motion every clip stays paused on its poster.
+  const swVideos = swTrack ? Array.from(swTrack.querySelectorAll('.sw-video')) : [];
+  if (swVideos.length) {
+    const nearby = new Set();
+    const playClip = (v) => {
+      if (isReducedMotion()) return;
+      if (!v.getAttribute('src') && v.dataset.videoSrc) {
+        // The lazy <img> under the clip has already loaded this poster; as the video's own poster it
+        // covers the gap until the first frame decodes.
+        if (v.dataset.poster) v.poster = v.dataset.poster;
+        v.src = v.dataset.videoSrc;
+      }
+      const p = v.play();
+      if (p && p.catch) p.catch(() => {});
+    };
+    if (typeof IntersectionObserver !== 'undefined') {
+      const clipObs = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const v = entry.target;
+          if (entry.isIntersecting) {
+            nearby.add(v);
+            playClip(v);
+          } else {
+            nearby.delete(v);
+            v.pause();
+          }
+        }
+      }, { rootMargin: '220px 220px' });
+      for (const v of swVideos) clipObs.observe(v);
+    }
+    const onMotionPref = () => {
+      if (isReducedMotion()) {
+        // Unmount: drop the decoded frame so the lazy (localized) poster <img> underneath shows again.
+        for (const v of swVideos) {
+          v.pause();
+          if (v.getAttribute('src') || v.getAttribute('poster')) {
+            v.removeAttribute('src');
+            v.removeAttribute('poster');
+            v.load();
+          }
+        }
+      } else {
+        for (const v of nearby) playClip(v);
+      }
+    };
+    if (reducedMotionMQ) {
+      if (reducedMotionMQ.addEventListener) reducedMotionMQ.addEventListener('change', onMotionPref);
+      else if (reducedMotionMQ.addListener) reducedMotionMQ.addListener(onMotionPref);
+    }
   }
 
   // ── Below-the-Fold Background Plate Lazy Loading (saves ~73 KB on cold hero load) ──
