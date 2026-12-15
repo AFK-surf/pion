@@ -1680,8 +1680,8 @@ fn pir_mut_arg_direct_slot(
 ///|
 /// Whether variable `x` holds a reference that outlives the call without a pin:
 /// a non-`mut` parameter, a `mut` parameter or `mut` local slot, an owned RC
-/// local, or a borrowed `let` whose anchor is itself held (never a variable the
-/// call writes).
+/// local, a borrowed `let` whose anchor is itself held, or a binding of a match
+/// over an owned scrutinee temp (never a variable the call writes).
 fn bo_var_held(pe : PirEmit, x : String, args : Array[LArg], mut_outs : Array[String], depth : Int) -> Bool {
   let g = pe.g
   if depth > 8 || bo_mut_root_count(args, mut_outs, x) != 0 || g.boxed_mut_vars.contains(x) ||
@@ -1691,7 +1691,10 @@ fn bo_var_held(pe : PirEmit, x : String, args : Array[LArg], mut_outs : Array[St
   }
   match pe.borrow_anchors.get(x) {
     Some(anc) =>
+      // `__mscrut`: a binding of the enclosing match, whose scrutinee is an owned
+      // temp released only after the arms.
       return (anc == "__const" && !borrow_oi_is_real_var(pe, "__const")) ||
+        (anc == "__mscrut" && !borrow_oi_is_real_var(pe, "__mscrut")) ||
         (!starts_with_str(anc, "__") && bo_var_held(pe, anc, args, mut_outs, depth + 1))
     None => ()
   }
@@ -1731,10 +1734,15 @@ fn pe_flat_proj(pe : PirEmit, e : LExpr) -> Bool {
 ///|
 /// Whether RC argument `AVal(ae)` of a call with `mut` arguments must be pinned
 /// (owned) for the call: anything but a literal / constant / field or tuple
-/// projection of held variables (`bo_var_held`).
+/// projection of held variables (`bo_var_held`). An ephemeral borrow passed
+/// as-is beside plain `mut` locals is already certified across this very call
+/// (the call mentions it, so it lies in the borrow's region): rebinding a plain
+/// `mut` slot only drops that slot's own reference, as without `mut` arguments.
 fn pir_aval_needs_mut_pin(pe : PirEmit, ae : LExpr, args : Array[LArg], mut_outs : Array[String]) -> Bool {
   match ae {
     LLit(_, _, _) | LConstRef(_, _) => false
+    LVar(x, _) if pe.ephemeral_borrows.contains(x) =>
+      bo_mut_root_count(args, mut_outs, x) != 0 || !bo_mut_args_plain_locals(pe, args, ae)
     LVar(x, _) => !bo_var_held(pe, x, args, mut_outs, 0)
     LField(LVar(vn, _), f, _, _) if pe.flat_field_vals.contains(vn + "." + f) => true
     LTupleGet(LVar(vn, _), k, _) if pe.flat_field_vals.contains(vn + "." + k.to_string()) => true

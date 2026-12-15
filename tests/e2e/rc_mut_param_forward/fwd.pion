@@ -1,0 +1,126 @@
+// `mut` parameters forwarded through three layers (`Bytes`, `String`, a struct)
+// beside immutable heap arguments and borrowed `mut`-field lets: every middle
+// layer passes the caller's slot in place (no temp slot, no RC), the leaves
+// write in place or rebind.
+
+struct Key {
+  sched : Bytes
+  rounds : Int
+}
+
+struct Keys {
+  mut nonce : Bytes
+  mut mask : Bytes
+  imm : Bytes
+}
+
+enum Eng {
+  A(Bytes)
+  W
+}
+
+struct Ks {
+  mut eng : Eng
+}
+
+struct Acc {
+  mut buf : Bytes
+  mut n : Int
+}
+
+// Bytes chain, leaf writes in place.
+fn b_leaf(k : Key, src : Bytes, off : Int, mut dst : Bytes) -> Int {
+  dst[off & 15] = ((k.sched[off & 15].to_int() ^ src[off & 15].to_int() ^ k.rounds) & 0xFF).to_byte()
+  dst[off & 15].to_int()
+}
+
+fn b_mid(k : Key, src : Bytes, off : Int, mut dst : Bytes) -> Int {
+  b_leaf(k, src, off, mut dst)
+}
+
+fn b_top(k : Key, src : Bytes, off : Int, mut dst : Bytes) -> Int {
+  b_mid(k, src, off, mut dst)
+}
+
+// String chain, leaf rebinds every 7th call.
+fn s_leaf(a : String, mut s : String, i : Int) -> Int {
+  if i % 7 == 0 { s = a + i.to_string() }
+  s.length()
+}
+
+fn s_mid(a : String, mut s : String, i : Int) -> Int {
+  s_leaf(a, mut s, i)
+}
+
+fn s_top(a : String, mut s : String, i : Int) -> Int {
+  s_mid(a, mut s, i)
+}
+
+// Struct chain, leaf writes fields (the RC field rebinds every 5th call).
+fn t_leaf(mut st : Acc, b : Bytes, i : Int) -> Int {
+  st.n = st.n + i
+  if i % 5 == 0 { st.buf = b.slice(0, 4) }
+  st.buf[0] = (i & 0xFF).to_byte()
+  st.n
+}
+
+fn t_mid(mut st : Acc, b : Bytes, i : Int) -> Int {
+  t_leaf(mut st, b, i)
+}
+
+fn t_top(mut st : Acc, b : Bytes, i : Int) -> Int {
+  t_mid(mut st, b, i)
+}
+
+// Borrowed `mut`-field lets passed beside a forwarded `mut` parameter.
+fn f_leaf(mut buf : Bytes, n : Bytes, a : Bytes) -> Int {
+  buf[0] = ((buf[0].to_int() ^ n[0].to_int() ^ a.length()) & 0xFF).to_byte()
+  buf[0].to_int()
+}
+
+fn f_mid(ks : Keys, mut buf : Bytes) -> Int {
+  let aad = ks.nonce
+  f_leaf(mut buf, ks.imm, aad)
+}
+
+fn f_top(ks : Keys, mut buf : Bytes) -> Int {
+  f_mid(ks, mut buf)
+}
+
+// A match binding passed beside a forwarded `mut` parameter: the arm may
+// overwrite the matched field, so the scrutinee keeps its pin (one inc / dec in
+// `m_mid`), and the binding borrows from that pinned scrutinee.
+fn m_leaf(mut buf : Bytes, k : Bytes, ks : Ks, i : Int) -> Int {
+  if i % 1000 == 999 { ks.eng = Eng::W }
+  buf[1] = ((buf[1].to_int() ^ k[0].to_int()) & 0xFF).to_byte()
+  buf[1].to_int()
+}
+
+fn m_mid(ks : Ks, mut buf : Bytes, i : Int) -> Int {
+  match ks.eng {
+    Eng::A(k) => m_leaf(mut buf, k, ks, i)
+    Eng::W => 0
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let n = if args.length() > 1 { args[1].to_int().unwrap_or(0) } else { 1000 }
+  let k = Key::{ sched: Bytes::new(16), rounds: 10 }
+  for i in 0..<16 { k.sched[i] = (i * 7).to_byte() }
+  let src = Bytes::new(16)
+  let ks = Keys::{ nonce: Bytes::new(12), mask: Bytes::new(16), imm: Bytes::new(4) }
+  let mut dst = Bytes::new(16)
+  let mut s = "start"
+  let mut st = Acc::{ buf: Bytes::new(4), n: 0 }
+  let mut buf = Bytes::new(32)
+  let eks = Ks::{ eng: Eng::A(Bytes::new(4)) }
+  let pre = "p-"
+  let mut acc = 0
+  for i in 0..<n {
+    acc = acc + b_top(k, src, i, mut dst) + s_top(pre, mut s, i) + (t_top(mut st, src, i) & 0xFFFF) + f_top(ks, mut buf) + m_mid(eks, mut buf, i)
+    if i % 1000 == 999 { eks.eng = Eng::A(Bytes::new(4)) }
+  }
+  io_println(world, "fwd acc=" + acc.to_string() + " s=" + s + " n=" + st.n.to_string())
+  0
+}
