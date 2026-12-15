@@ -290,6 +290,67 @@ test "allocator_stats and trim_thread_memory snapshot and epoch invariants" {
   }
 }
 
+// Per-class invariants of one snapshot, and live totals that match the
+// AllocatorStats read before it while no trim ran in between (mapped and
+// advised pages may move with the allocations these wrappers make; the exact
+// column sums are checked from C with preallocated buffers in test_rt).
+fn check_slab_class_sums(s : AllocatorStats, cs : Array[SlabClassStats], after : AllocatorStats) -> Unit {
+  debug_assert(cs.length() == 16, "16 slab classes, got " + cs.length().to_string())
+  let mut mapped = 0L
+  let mut objs = 0L
+  let mut bytes = 0L
+  let mut i = 0
+  while i < cs.length() {
+    let c = cs[i]
+    if i > 0 {
+      debug_assert(c.class_bytes > cs[i - 1].class_bytes, "classes ascend")
+    }
+    debug_assert(c.live_bytes == c.live_objects * c.class_bytes, "live_bytes = objects * class_bytes")
+    debug_assert(c.advised_bytes <= c.mapped_pages * s.slab_chunk_bytes, "advised within mapped")
+    mapped = mapped + c.mapped_pages
+    objs = objs + c.live_objects
+    bytes = bytes + c.live_bytes
+    i = i + 1
+  }
+  debug_assert(cs[0].class_bytes == 32L && cs[15].class_bytes == 1024L, "class range 32..1024")
+  debug_assert(mapped > 0L && bytes > 0L, "some slab pages and live bytes")
+  if s.trim_epoch > 0L && after.trim_epoch == s.trim_epoch {
+    debug_assert(objs == s.slab_live_objects, "live_objects sum")
+    debug_assert(bytes == s.slab_live_bytes, "live_bytes sum")
+  }
+}
+
+test "allocator_stats live and advised slab bytes match allocator_slab_class_stats" {
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    let keep : Array[String] = []
+    let mut i = 0
+    while i < 1000 {
+      keep.push("live-slab-" + i.to_string())
+      i = i + 1
+    }
+    trim_memory_impl()
+    let s1 = allocator_stats_impl()
+    check_slab_class_sums(s1, allocator_slab_class_stats_impl(), allocator_stats_impl())
+    debug_assert(s1.slab_live_objects >= 1000L, "1000 live strings counted after trim")
+    debug_assert(s1.slab_live_bytes >= 32000L, "live bytes of 1000 strings")
+    keep.clear()
+    trim_memory_impl()
+    let s2 = allocator_stats_impl()
+    check_slab_class_sums(s2, allocator_slab_class_stats_impl(), allocator_stats_impl())
+    debug_assert(
+      s2.slab_live_objects + 900L <= s1.slab_live_objects,
+      "freed strings leave the live count after trim",
+    )
+  } else {
+    debug_assert(
+      s0.slab_advised_bytes == 0L && s0.slab_live_bytes == 0L && s0.slab_live_objects == 0L,
+      "non-slab live stats zero",
+    )
+    debug_assert(allocator_slab_class_stats_impl().length() == 0, "non-slab class stats empty")
+  }
+}
+
 fn env_of(pairs : Array[(String, String)]) -> Map[String, String] {
   let m : Map[String, String] = Map::new()
   let mut i = 0
