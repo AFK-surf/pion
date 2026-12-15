@@ -161,6 +161,10 @@ pub struct PackageManifest {
   link_test_wasm : LinkSpec
   link_targets : Map[String, LinkSpec]
   link_test_targets : Map[String, LinkSpec]
+  /// `[link.dep.<pkg>]` / `[link.dep.<pkg>.<os>]` / `[link.dep.<pkg>.<target>]`
+  /// `cc_flags`, keyed `<pkg>`, `<pkg>.<os>` or `<pkg>.<target>`: appended to
+  /// the `c_sources` compile of dependency `<pkg>` (`manifest_link_dep_flags`).
+  link_dep_cc_flags : Map[String, Array[String]]
   registry : String
   is_workspace : Bool
   workspace_members : Array[String]
@@ -215,6 +219,8 @@ pub struct PkgNodeInput {
   link_test_wasm : LinkSpec
   link_targets : Map[String, LinkSpec]
   link_test_targets : Map[String, LinkSpec]
+  /// `PackageManifest::link_dep_cc_flags` of this package (the consumer).
+  link_dep_cc_flags : Map[String, Array[String]]
   verify_enabled : Bool
   no_io_enabled : Bool
   test_build_bin : Bool
@@ -264,6 +270,7 @@ pub fn pkg_node_input_new(
     link_test_wasm: link_spec_empty(),
     link_targets: Map([]),
     link_test_targets: Map([]),
+    link_dep_cc_flags: Map([]),
     verify_enabled: false,
     no_io_enabled: false,
     test_build_bin: false,
@@ -1554,6 +1561,75 @@ pub fn win_derive_cxx_from_cc(cc_bin : String) -> String {
 }
 
 ///|
+/// The `link_dep_cc_flags` key of a `[link.dep.<pkg>]`,
+/// `[link.dep.<pkg>.<os>]` or `[link.dep.<pkg>.<target>]` section (`<pkg>`,
+/// `<pkg>.<os>` or `<pkg>.<target>`), or `""` when `section` is not one.
+pub fn manifest_link_dep_key(section : String) -> String {
+  if !mf_starts_with(section, "link.dep.") {
+    return ""
+  }
+  let rest = slice_str(section, 9, section.length())
+  let dot = toml_find_char(rest, 46, 0)
+  let pkg = if dot < 0 { rest } else { slice_str(rest, 0, dot) }
+  if !manifest_valid_dep_name(pkg) {
+    return ""
+  }
+  if dot < 0 {
+    return rest
+  }
+  let sel = slice_str(rest, dot + 1, rest.length())
+  if manifest_link_dep_os_is_valid(sel) || manifest_target_is_valid_exact(sel) {
+    rest
+  } else {
+    ""
+  }
+}
+
+///|
+fn manifest_link_dep_os_is_valid(os : String) -> Bool {
+  os == "macos" ||
+  os == "linux" ||
+  os == "ios" ||
+  os == "android" ||
+  os == "windows" ||
+  os == "wasm"
+}
+
+///|
+/// The `cc_flags` a consumer declares for dependency `pkg` on `os` /
+/// `target`: `[link.dep.<pkg>]`, then `[link.dep.<pkg>.<os>]`, then
+/// `[link.dep.<pkg>.<target>]`, each in file order.
+pub fn manifest_link_dep_flags(
+  flags : Map[String, Array[String]],
+  pkg : String,
+  os : String,
+  target : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  if flags.length() == 0 {
+    return out
+  }
+  let keys = [pkg, pkg + "." + os, pkg + "." + target]
+  let mut ki = 0
+  while ki < keys.length() {
+    if ki == 0 || keys[ki] != keys[ki - 1] {
+      match flags.get(keys[ki]) {
+        Some(fs) => {
+          let mut i = 0
+          while i < fs.length() {
+            out.push(fs[i])
+            i = i + 1
+          }
+        }
+        None => ()
+      }
+    }
+    ki = ki + 1
+  }
+  out
+}
+
+///|
 fn toml_is_valid_link_section(section : String) -> Bool {
   if section == "link" ||
     section == "link.macos" ||
@@ -1570,6 +1646,9 @@ fn toml_is_valid_link_section(section : String) -> Bool {
     section == "link.test.windows" ||
     section == "link.test.wasm" {
     return true
+  }
+  if mf_starts_with(section, "link.dep.") {
+    return manifest_link_dep_key(section).length() > 0
   }
   if mf_starts_with(section, "link.test.") {
     return manifest_target_is_valid_exact(
@@ -1609,6 +1688,9 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let link_test_wasm = link_spec_empty()
   let link_targets : Map[String, LinkSpec] = Map([])
   let link_test_targets : Map[String, LinkSpec] = Map([])
+  let link_dep_cc_flags : Map[String, Array[String]] = Map([])
+  // Header line of the first `[link.dep.*]` section (0 = absent).
+  let mut link_dep_line = 0
   let mut registry = ""
   let mut verify_enabled = false
   let mut no_io_enabled = false
@@ -1643,6 +1725,9 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
           section +
           "]`",
         )
+      }
+      if mf_starts_with(section, "link.dep.") && link_dep_line == 0 {
+        link_dep_line = i + 1
       }
       if section == "workspace" || section == "workspace.dependencies" {
         is_workspace = true
@@ -1932,6 +2017,36 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
         Ok(_) => ()
         Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
       }
+    } else if mf_starts_with(section, "link.dep.") {
+      if key != "cc_flags" && key != "cc_flag" {
+        return Err(
+          "pion.toml line " +
+          start_line.to_string() +
+          ": unknown key `" +
+          key +
+          "` in [" +
+          section +
+          "] (expected `cc_flags`)",
+        )
+      }
+      let vs = match toml_parse_str_array(raw_val) {
+        Ok(x) => x
+        Err(e) => return Err("pion.toml line " + start_line.to_string() + ": " + e)
+      }
+      let dkey = manifest_link_dep_key(section)
+      let arr = match link_dep_cc_flags.get(dkey) {
+        Some(existing) => existing
+        None => {
+          let fresh : Array[String] = []
+          link_dep_cc_flags.set(dkey, fresh)
+          fresh
+        }
+      }
+      let mut vi = 0
+      while vi < vs.length() {
+        push_nonempty_str(arr, vs[vi])
+        vi = vi + 1
+      }
     } else if mf_starts_with(section, "link.test.") {
       let tname = slice_str(section, 10, section.length())
       let spec = match link_test_targets.get(tname) {
@@ -2040,6 +2155,13 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
       ": `[test]` in a virtual workspace root (no `[package]`) applies to no package; declare it in each member's pion.toml",
     )
   }
+  if link_dep_line > 0 && is_workspace && !saw_package {
+    return Err(
+      "pion.toml line " +
+      link_dep_line.to_string() +
+      ": `[link.dep.*]` in a virtual workspace root (no `[package]`) applies to no package; declare it in the pion.toml of the package that depends on it",
+    )
+  }
   if no_io_line > 0 && is_workspace && !saw_package {
     return Err(
       "pion.toml line " +
@@ -2102,6 +2224,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     link_test_wasm: link_test_wasm,
     link_targets: link_targets,
     link_test_targets: link_test_targets,
+    link_dep_cc_flags: link_dep_cc_flags,
     registry: registry,
     is_workspace: is_workspace,
     workspace_members: workspace_members,

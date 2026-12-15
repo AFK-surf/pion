@@ -837,6 +837,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_c_sources/run_e2e.sh" "$PIONC"  # shard 0
 # `pionc test` compiling the `c_sources` it needs beside the needed packages (`--jobs` 1 vs 4 parity in text, `--json` and `--no-run`, Pion error first, C error parity, runner fallback).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_parallel_c_sources/run_e2e.sh" "$PIONC"  # shard 1
+# `[link.dep.<pkg>]` cc_flags for a dependency's c_sources (common / <os> / <target>, consumer-relative -I, transitive), one shared CAS with no cross-talk, `pionc test -p` with no sibling leak.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/dep_cc_flags/run_e2e.sh" "$PIONC"  # shard 0
 # docs/cli-guide.md code blocks and the cli_rosetta implementations (offline; the online CLI examples run daily).
 sh "$ROOT_DIR/tests/e2e/cli_guide_snippets/run_e2e.sh" "$PIONC"  # shard 1
 # std/tls Android backend (csrc/tls_android.c) against a host JDK; its only host E2E (a JDK is required here). It builds C with the host cc, which runs `as`: ORIG_PATH.

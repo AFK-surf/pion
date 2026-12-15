@@ -2889,6 +2889,9 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   [link.test.arm64_win]         # optional target-specific test-only link table (merged after `[link.test.<os>]` for any of the 12 exact targets)
   objects = ["vendor/arm64/libmock.lib"]
 
+  [link.dep.sqlite]             # optional; extra `cc_flags` for the `c_sources` of dependency `sqlite` (also `[link.dep.<pkg>.<os>]` / `[link.dep.<pkg>.<target>]`)
+  cc_flags = ["-DPION_SQLITE_EXTERNAL"]  # only key allowed (`cc_flag = "..."` for one); relative `-I<path>` resolved to THIS package's dir
+
   [registry]
   url = "https://example.com/pion-index.git"   # registry for `pionc add <name>` / `pionc search` (a local path is relative to this pion.toml)
 
@@ -2958,9 +2961,23 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - **Multiline arrays**: any `key = [ ... ]` value in `pion.toml` may span multiple lines (with `#` comments and optional trailing commas). Unknown `[link.*]` / `[link.test.*]` section names and unknown keys in `[link]` / `[link.<os>]` / `[link.<target>]` / `[link.test]` / `[link.test.<os>]` / `[link.test.<target>]` (OS names `macos`, `linux`, `ios`, `android`, `windows`, `wasm`;
     exact target names matching `[targets]`: `arm64_apple`, `amd64_apple`, `amd64_sysv`, `amd64_win`, `arm64_win`, `arm64`, `rv64`, `ios_arm64`, `ios_sim_arm64`, `android_arm64`, `android_x64`, `wasm32` — `[link.wasm32]` / `[link.test.wasm32]` are placeholders matching `[link.wasm]` and do not invoke a native linker) are rejected with the line number.
     Link settings merge strictly in order `[link]` → `[link.<os>]` → `[link.<target>]` (and for `pionc test` on that package, append `[link.test]` → `[link.test.<os>]` → `[link.test.<target>]`).
+  - **Dependency C flags (`[link.dep.<pkg>]`, `[link.dep.<pkg>.<os>]`, `[link.dep.<pkg>.<target>]`)**: a package passes extra `cc_flags` to the `c_sources` of a package it depends on, directly or transitively, without editing that package's `pion.toml` (for example a host that links its own SQLite turning off the bundled amalgamation with `-DPION_SQLITE_EXTERNAL`).
+    `<pkg>` is the dependency's `[package] name` (a valid dependency name, so it never contains `.`, and a package named `linux` or `test` is unambiguous behind the `link.dep.` prefix);
+    the selector after it is one of the OS names or the 12 exact targets above.
+    The only keys are `cc_flags` (string array) and `cc_flag` (one string);
+    any other key, a malformed section (`[link.dep]`, `[link.dep.<pkg>.<bogus>]`, a third segment) and the table in a virtual workspace root (no `[package]`) are errors with the line number, and a repeated section appends in file order.
+    The flags are appended after the dependency's own `[link]` → `[link.<os>]` → `[link.<target>]` `cc_flags`, per consumer in `[link.dep.<pkg>]` → `.<os>` → `.<target>` order, consumers in topological order (so the root package, last, overrides intermediate ones);
+    a relative `-I<path>` resolves against the consumer's directory, and an `-O*` / `/O*` suppresses the default release `-Os`.
+    A consumer depends on the dependency through `[dependencies]` edges, directly or through other consumers of the same build or test closure;
+    `[dev-dependencies]` edges count only for the package under test itself (a build follows none, and a dependency's own dev edges never reach its dependents' tests).
+    Consumers are the packages of the build (`build`, `run`, `bench`, `--emit-staticlib`, cross builds);
+    under `pionc test` each tested package resolves them from its own test closure alone and links its own variant of each dependency object, so testing a workspace at once never mixes them: a dependency's own tests, a consumer without the table and one with it each link the objects their closure asks for, a variant shared by consumers with the same flags is compiled once, and a dependency's unchanged objects are compiled only when some tested package links them.
+    The flags enter `eff_cc_flags` and so the `cstub` CAS key: the dependency's objects with and without them are separate cache entries and never collide.
+    `pack(eff_cc_flags)` in that key (and in the variant identity) is length-prefixed (`<count>:` then `<len>:<flag>` per flag, `cas_pack_str_list`), so a flag holding a newline never collides with two flags.
+    A git package declaring the table is checked out in full, like one declaring `cc_flags`.
   - **C/C++/ObjC stub compilation (`c_sources`)**: each package's active `c_sources` are compiled in topological order (`.cc`/`.cpp`/`.mm` with `$CXX` or `c++`, `.c`/`.m` with `$CC` or `cc`),
     automatically passing `-I<runtime_dir>` (and `<runtime_dir>/../runtime` when `pion_rt.h` resides there) so stubs can `#include "pion_rt.h"`. Objects are written atomically to `$PION_CACHE_DIR/obj/cstub_<final_key>.o` (LRU-tracked,
-    zero source-tree pollution, published under `index.tsv.lock` after pinning so concurrent evictors cannot race cold publishes) using two-layer `cstub-v4` ccache Direct Mode: `base_key = sha256("cstub-v4|" + target + "|" + pkg_name + "|" + compiler + "|" + cc_ver_fp + "|" + sys_env_fp + "|" + eff_cc_flags + "|" + rt_inc_dirs + "|" + norm_src + "|" + sha256_bytes(src))`,
+    zero source-tree pollution, published under `index.tsv.lock` after pinning so concurrent evictors cannot race cold publishes) using two-layer `cstub-v5` ccache Direct Mode: `base_key = sha256("cstub-v5|" + target + "|" + pkg_name + "|" + compiler + "|" + cc_ver_fp + "|" + sys_env_fp + "|" + pack(eff_cc_flags) + "|" + rt_inc_dirs + "|" + norm_src + "|" + sha256_bytes(src))`,
     where `sys_env_fp` fingerprints `sysroot`, `PION_CSTUB_HASH_SYS_HDRS`, `CPATH`/`C_INCLUDE_PATH`/`CPLUS_INCLUDE_PATH`/`OBJC_INCLUDE_PATH`/`OBJCPLUS_INCLUDE_PATH`,
     `SDKROOT`/`DEVELOPER_DIR`/`TOOLCHAINS` (plus canonical SDK paths and `SDKSettings.json` content hashes on macOS/iOS whether `SDKROOT` is set or unset),
     and Windows `INCLUDE`/`EXTERNAL_INCLUDE`/`WindowsSDKVersion`/`WindowsSdkDir`/`VCToolsInstallDir`/`UCRTVersion`/`CL`/`_CL_`,
@@ -2996,7 +3013,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     the root is probed once per load, only when the graph has a `{ std = true }` edge.
     `scripts/install.sh` and `scripts/package-release.sh` ship `share/pion/std/<pkg>/` (each package's `pion.toml`, sources and `csrc/`, without `e2e/` or `*_test.pion`) through `scripts/stage-std.sh`.
   - **Identity & caches**: `source_id = std|<name>` and `canon_id = <name>__sha256("std|<name>")[0..8]`. Object, `.pionsig`, `usig`, `fsum` and `testbin` caches key on the files' contents, so editing or upgrading the standard library rebuilds exactly the packages it changes and an unchanged one hits from any std location.
-    Pion objects of std packages therefore hit across std locations (worktrees, installs), while their `c_sources` (`csrc/`) objects follow the `cstub-v4` rule (canonical absolute source path in the key) and are compiled once per std location, shared by every project of one toolchain install.
+    Pion objects of std packages therefore hit across std locations (worktrees, installs), while their `c_sources` (`csrc/`) objects follow the `cstub-v5` rule (canonical absolute source path in the key) and are compiled once per std location, shared by every project of one toolchain install.
   - **`pion.lock`**: std dependencies are never written to it (no network, no rev, no content hash), so `--locked` / `--offline` builds keep working with the same lock after a toolchain upgrade;
     a std-only graph writes no `pion.lock`.
   - **Not local**: like git packages, std packages are never selected by `pionc test` / `lint` and their `[dev-dependencies]` are never resolved;
@@ -3394,7 +3411,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   `front == host_fp` (the image-bound behaviour) whenever the running `pionc` has no `pion_cli_compiler_id` (a seed or stage linked by hand, a `libpionrt_cli.a` not built by `scripts/build-runtime.sh`, Windows), `qbe` has no source id, or objects go through an external assembler (`nodir`).
   `host_fp` keys everything the host C toolchain decides: executables' input keys (native, `benchbin` through the workspace link key) and `testbin` executables (and any `front`-keyed entry when `front == host_fp`);
   `drv_bin_key` adds the content hashes of `libpionrt.a` / `libpionrt_simd.a`, link options and the link context (`linkctx:k1a-v4`), and the content-cutoff link key keeps `pion_cli_self_image_id`.
-  Every entry a host C tool produces keys on that tool's real identity, never its name or argv alone — `drv_c_toolchain_id`: the argv head, the version probe (`--version` / `zig version` output, else the binary's path, size and mtime) and the system header / SDK environment (`SDKSettings.json` hashes, `SDKROOT`, `DEVELOPER_DIR`, include-path variables) of the driver actually resolved (`CC`, `PION_ANDROID_CC`, the Android NDK clang, Zig, a cross GCC, Apple clang): `c_sources` (`cstub-v4`, the same three parts), the link context (`linkctx:k1a-v4`;
+  Every entry a host C tool produces keys on that tool's real identity, never its name or argv alone — `drv_c_toolchain_id`: the argv head, the version probe (`--version` / `zig version` output, else the binary's path, size and mtime) and the system header / SDK environment (`SDKSettings.json` hashes, `SDKROOT`, `DEVELOPER_DIR`, include-path variables) of the driver actually resolved (`CC`, `PION_ANDROID_CC`, the Android NDK clang, Zig, a cross GCC, Apple clang): `c_sources` (`cstub-v5`, the same three parts), the link context (`linkctx:k1a-v4`;
   Apple's direct `ld` adds its path, size and mtime), `libpionrt_prof.a` (`rt_prof_v4`), cross-target runtimes (`pion-rt-cross-v6`), `rc_sources` (`rc-v2`: the RC tool binary's SHA-256 plus the driver) and objects assembled by an external assembler (`|asid:` in `nodir`).
   The objects `pionc` writes from its own SSA next to a build (`v1/prof_bm` for `--profile`, `v1/cliid`) key on the build's `front` and the chunk policy, like every QBE chunk.
   So relinking `pionc` from changed sources misses every front key, rebuilding `qbe` from changed sources misses every native object key (`check` and Wasm32 still hit), and rebuilding only the runtime misses only executables and test binaries;
