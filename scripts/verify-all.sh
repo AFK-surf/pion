@@ -289,9 +289,8 @@ TSAN_PID=""
 ASAN_PID=""
 SMOKE_PID=""
 PROF_PID=""
-SAN_BG_PID=""
 cleanup_verify() {
-  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID" "$SAN_BG_PID"
+  bg_kill "$TSAN_PID" "$ASAN_PID" "$SMOKE_PID" "$PROF_PID"
   rm -rf "$RT_LOG_DIR"
 }
 trap cleanup_verify EXIT
@@ -299,10 +298,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "$MODE" != "e2e" ] && [ "$MODE" != "e2e-offloaded" ]; then
-echo "=== [1/6] Runtime Gate (libpionrt.a + MT bench; TSan + ASan + QBE smoke + profiler build overlapped with Stage 0) ==="
+echo "=== [1/6] Runtime Gate (libpionrt.a + MT bench; TSan + ASan + QBE smoke + profiler build overlapped with bootstrap) ==="
 sh "$ROOT_DIR/scripts/test-runtime.sh" --prep-only
-# Stage 0 links only libpionrt_cli.a. Keep sampling tests off the busy CPUs
-# until the compiler and all other runtime gates have finished.
+# Bootstrap needs only the normal runtime. Chain sanitizer prebuilds after
+# the profiler build to bound compiler concurrency. Full mode sources the
+# same script in the parent later to export its environment for E2E.
 bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
   ROOT_DIR=$1
   OUT_DIR=$2
@@ -314,7 +314,10 @@ bg_start "$RT_LOG_DIR/prof.log" sh -eu -c '
   CC="$PROF_CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
   "$PROF_CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -Wall -Wextra -Werror -I"$ROOT_DIR/runtime" \
     "$ROOT_DIR/runtime/test_prof.c" "$OUT_DIR/libpionrt_prof.a" -lm -lpthread -o "$OUT_DIR/test_prof"
-' prof "$ROOT_DIR" "$OUT_DIR"
+  if [ "$3" = "bootstrap" ]; then
+    . "$ROOT_DIR/scripts/san-rt-env.sh"
+  fi
+' prof "$ROOT_DIR" "$OUT_DIR" "$MODE"
 PROF_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/tsan.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step tsan
 TSAN_PID="$BG_PID"
@@ -323,55 +326,13 @@ ASAN_PID="$BG_PID"
 bg_start "$RT_LOG_DIR/smoke.log" sh "$ROOT_DIR/scripts/test-runtime.sh" --step smoke
 SMOKE_PID="$BG_PID"
 
-echo "=== [2/6] 9/9 Pure-Pion Fixed-Point Self-Hosting Bootstrap (seed -> pionc0 -> pionc1 -> pionc2 + compiler/src/core tests) ==="
-PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_STAGE0_ONLY=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
-
-echo "=== Joining async runtime gates (TSan + ASan + QBE smoke + profiler build) ==="
-RT_FAIL=0
-if ! bg_join "$TSAN_PID" "$RT_LOG_DIR/tsan.log"; then
-  RT_FAIL=1
-  echo "FAIL: runtime ThreadSanitizer step" >&2
-fi
-TSAN_PID=""
-if ! bg_join "$ASAN_PID" "$RT_LOG_DIR/asan.log"; then
-  RT_FAIL=1
-  echo "FAIL: runtime AddressSanitizer step" >&2
-fi
-ASAN_PID=""
-if ! bg_join "$SMOKE_PID" "$RT_LOG_DIR/smoke.log"; then
-  RT_FAIL=1
-  echo "FAIL: QBE smoke step" >&2
-fi
-SMOKE_PID=""
-if ! bg_join "$PROF_PID" "$RT_LOG_DIR/prof.log"; then
-  RT_FAIL=1
-  echo "FAIL: profiler build" >&2
-fi
-PROF_PID=""
-if [ "$RT_FAIL" -ne 0 ]; then
-  exit 1
-fi
-"$OUT_DIR/test_prof"
-sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
-
-if [ "$MODE" = "bootstrap" ]; then
-  # Overlap sanitizer runtime + ASan+UBSan QBE build with Stage 1 & Stage 2 bootstrap.
-  bg_start "$RT_LOG_DIR/san_rt.log" env ROOT_DIR="$ROOT_DIR" OUT_DIR="$OUT_DIR" PION_REQUIRE_SANITIZERS="${PION_REQUIRE_SANITIZERS:-0}" \
-    sh -euc '. "$ROOT_DIR/scripts/san-rt-env.sh"'
-  SAN_BG_PID="$BG_PID"
-fi
-
-PION_STAGE0_ONLY=0 PION_STAGE0_BIN="$OUT_DIR/pionc0" PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_DEFER_CORE_TEST=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
+echo "=== [2/6] 9/9 Pure-Pion Fixed-Point Self-Hosting Bootstrap (seed -> pionc0 -> pionc1 -> pionc2, core tests and multicore bench deferred) ==="
+PION_BENCH_ONLY=0 PION_STAGE0_ONLY=0 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 PION_DEFER_CORE_TEST=1 PION_SKIP_BENCH=1 \
+  sh "$ROOT_DIR/scripts/bootstrap.sh"
 
 PIONC2="$OUT_DIR/pionc2"
 export PION_QBE="$OUT_DIR/qbe"
 export PION_RT_LIB="$OUT_DIR/libpionrt.a"
-if [ -s "$OUT_DIR/libpionrt_prof.a" ]; then
-  export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
-fi
-if [ -s "$OUT_DIR/libpionrt_cli_prof.a" ]; then
-  export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
-fi
 
 echo "=== [3/6] Standalone pionc2 Formatter Check ==="
 # `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
@@ -411,15 +372,47 @@ HELLO_TMP=$(mktemp -d)
 sh "$ROOT_DIR/scripts/check-example-size.sh" hello "$HELLO_TMP/hello"
 rm -rf "$HELLO_TMP"
 
+echo "=== Joining async runtime gates (TSan + ASan + QBE smoke + profiler build) ==="
+RT_FAIL=0
+if ! bg_join "$TSAN_PID" "$RT_LOG_DIR/tsan.log"; then
+  RT_FAIL=1
+  echo "FAIL: runtime ThreadSanitizer step" >&2
+fi
+TSAN_PID=""
+if ! bg_join "$ASAN_PID" "$RT_LOG_DIR/asan.log"; then
+  RT_FAIL=1
+  echo "FAIL: runtime AddressSanitizer step" >&2
+fi
+ASAN_PID=""
+if ! bg_join "$SMOKE_PID" "$RT_LOG_DIR/smoke.log"; then
+  RT_FAIL=1
+  echo "FAIL: QBE smoke step" >&2
+fi
+SMOKE_PID=""
+if ! bg_join "$PROF_PID" "$RT_LOG_DIR/prof.log"; then
+  RT_FAIL=1
+  echo "FAIL: profiler build or sanitizer prebuild" >&2
+fi
+PROF_PID=""
+if [ "$RT_FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+if [ -s "$OUT_DIR/libpionrt_prof.a" ]; then
+  export PION_RT_PROF_LIB="$OUT_DIR/libpionrt_prof.a"
+fi
+if [ -s "$OUT_DIR/libpionrt_cli_prof.a" ]; then
+  export PION_RT_CLI_PROF_LIB="$OUT_DIR/libpionrt_cli_prof.a"
+fi
+
+# Run sampling and multicore measurements without background CPU load.
+"$OUT_DIR/test_prof"
+sh "$ROOT_DIR/runtime/test_prof_signal.sh" "$OUT_DIR/test_prof"
+if [ "${PION_SKIP_BENCH:-0}" != "1" ]; then
+  PION_BENCH_ONLY=1 PION_SKIP_RT_TEST=1 PION_SKIP_QBE_BUILD=1 sh "$ROOT_DIR/scripts/bootstrap.sh"
+fi
+
 if [ "$MODE" = "bootstrap" ]; then
-  if [ -n "$SAN_BG_PID" ]; then
-    if ! bg_join "$SAN_BG_PID" "$RT_LOG_DIR/san_rt.log"; then
-      SAN_BG_PID=""
-      echo "FAIL: sanitizer runtime / QBE prebuild" >&2
-      exit 1
-    fi
-    SAN_BG_PID=""
-  fi
   echo "=== VERIFY-ALL BOOTSTRAP GATES PASSED ==="
   GATE_ELAPSED_S=$(( $(python3 -c 'import time; print(int(time.time()))') - T_GATE_START ))
   echo "verify-all.sh --bootstrap-only duration: ${GATE_ELAPSED_S}s"
