@@ -1264,7 +1264,7 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 
 - **Subset.** `ir.pion`: integer `w` / `l` values (a `w` value is kept zero-extended), `par`, unary / binary operators with `vendor/qbe/fold.c` semantics (`div` / `udiv` / `rem` / `urem` trap on 0 and on `MIN / -1`), loads / stores of 1 / 2 / 4 / 8 bytes, calls, `alloc`, phis, `jmp` / `jnz` / `ret` / `hlt`.
   The front end accepts `umulh` only as `=l umulh`, which returns the high 64 bits of the unsigned 128-bit product of two 64-bit operands.
-  It reads `bswap` (`w` / `l`, the low 4 / 8 bytes reversed) as that definition written out in shifts, `and`s and `or`s into temporaries that QBE text cannot name, so the validator has no byte-swap operator of its own.
+  `bswap` (`w` / `l`, the low 4 / 8 bytes reversed) is the validator operator `UnOp.Bswap`: it reads its operand at its own class, folds constants, and is otherwise an opaque node, so a `w` truncation never moves inside an `l` swap and a swap is not matched against its shift / mask definition.
   The validator folds constants and orders operands by commutativity without reassociating `umulh`.
   The front end skips functions that use anything outside this subset.
 - **Refinement.** Every terminating execution of the source with a result (return value or `hlt`, plus the final world after its loads / stores / calls / allocs) is matched by an execution of the target with the same result.
