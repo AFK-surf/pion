@@ -18,6 +18,7 @@ mkdir -p "$DST"
 # disk so a failing find cannot be masked by the consumer of a pipeline.
 DST="$(CDPATH= cd -- "$DST" && pwd -P)"
 LIST="$DST/.stage-std.list"
+trap 'rm -f "$LIST" "$LIST.err" "$LIST.tar"' EXIT
 CDPATH= cd -- "$SRC"
 set --
 for PKG_DIR in ./*/; do
@@ -41,9 +42,11 @@ if [ "$PRINT" = -print0 ]; then
   fi
   rm -f "$LIST.err"
 else
-  while IFS= read -r REL; do
-    mkdir -p "$DST/${REL%/*}"
-    cp "$REL" "$DST/$REL"
-  done < "$LIST"
+  # One archive pass instead of a mkdir + cp per file: on Windows each of those
+  # ~150 processes is an MSYS2 fork (x64-emulated on Windows ARM64). Written to
+  # a file and unpacked in a second command, so a failing pack is never masked.
+  tar -cf "$LIST.tar" -T "$LIST"
+  tar -xf "$LIST.tar" -C "$DST"
+  rm -f "$LIST.tar"
 fi
 rm -f "$LIST"
