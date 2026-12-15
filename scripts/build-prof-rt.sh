@@ -53,22 +53,57 @@ pion_ar() {
   fi
 }
 
-# What a failed (optional) build leaves must not be an older build's archive.
-rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
-# shellcheck disable=SC2086
-if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
-     -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" &&
-   "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
-     -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o" &&
-   "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
-     -c "$ROOT_DIR/runtime/pion_math.c" -o "$OUT_DIR/pion_math_prof.o"; then
-  pion_ar "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
+# Publish only after all three compilers and both archives have succeeded.
+remove_outputs() {
+  rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a" \
+    "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o"
+}
+remove_outputs
+WORK_DIR=$(mktemp -d)
+cleanup() {
+  trap '' INT TERM HUP
+  wait || true
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+JOBS=""
+compile_unit() {
+  src=$1
+  obj=$2
+  shift 2
+  # shellcheck disable=SC2086
+  "$CC_BIN" -std=c11 -O2 "$@" -DPION_PROF=1 $FLAGS -Wall -Wextra -Werror \
+    -c "$ROOT_DIR/runtime/$src.c" -o "$WORK_DIR/$obj.o" >"$WORK_DIR/$src.log" 2>&1 &
+  JOBS="$JOBS $!:$src"
+}
+compile_unit pion_rt pion_rt_prof -ffp-contract=off
+compile_unit pion_prof pion_prof
+compile_unit pion_math pion_math_prof -ffp-contract=off
+
+failed=0
+for job in $JOBS; do
+  wait "${job%%:*}" || failed=1
+  cat "$WORK_DIR/${job#*:}.log" >&2
+done
+
+archive_prof() {
+  set -- "$WORK_DIR/pion_rt_prof.o" "$WORK_DIR/pion_prof.o" "$WORK_DIR/pion_math_prof.o"
+  pion_ar "$WORK_DIR/libpionrt_prof.a" "$@" || return 1
   if [ -f "$OUT_DIR/pion_cli.o" ]; then
-    pion_ar "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_math_prof.o" "$OUT_DIR/pion_cli.o"
+    pion_ar "$WORK_DIR/libpionrt_cli_prof.a" "$@" "$OUT_DIR/pion_cli.o" || return 1
   fi
-elif [ "$OPTIONAL" -eq 1 ]; then
-  echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
-else
-  echo "FAIL: libpionrt_prof.a build failed" >&2
-  exit 1
+  mv "$WORK_DIR"/*.o "$WORK_DIR"/*.a "$OUT_DIR/"
+}
+if [ "$failed" -ne 0 ] || ! archive_prof; then
+  remove_outputs
+  if [ "$OPTIONAL" -eq 1 ]; then
+    echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
+  else
+    echo "FAIL: libpionrt_prof.a build failed" >&2
+    exit 1
+  fi
 fi
