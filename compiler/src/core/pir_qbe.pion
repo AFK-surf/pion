@@ -5584,11 +5584,14 @@ fn pir_emit_expr_into_tuple_slots(
     _ => {
       let t : Array[(String, Ty)] = []
       let v = pir_emit_expr_borrowed(pe, e, t)
+      if v.ty is TNever || v.ty is TUnit { pir_drop_temps(pe, t); qbe_emit_term(g, "hlt"); return } // a diverging arm (`Never` call)
+      // Load at the source types: an untyped `Ok(..)` element is normalized to the slot's layout.
+      let ses = match v.ty { TTuple(ses) if ses.length() == etys.length() => ses; _ => etys }
       let mut k = 0
-      while k < etys.length() {
+      while k < ses.length() {
         let fp = pir_off_ptr(g, v.reg, k * 8)
-        let fv = qbe_load_heap_slot(g, fp, etys[k])
-        if pir_needs_rc(g, etys[k]) {
+        let (fv, owned) = qbe_coerce_val_ex(g, qval(qbe_load_heap_slot(g, fp, ses[k]), ses[k]), etys[k], false)
+        if !owned && pir_needs_rc(g, etys[k]) {
           qbe_rc_inc(g, fv, etys[k])
         }
         pir_store_slot(g, elem_slots[k], etys[k], fv)
@@ -5605,26 +5608,29 @@ fn pir_emit_block_into_tuple_slots(
   blk : LBlock,
   etys : Array[Ty],
   elem_slots : Array[String],
+  push_scope~ : Bool = true, // false for a match arm: `pir_match_bind_arm_vars` pushed its scope
 ) -> Unit {
   let g = pe.g
   pir_clear_oob_cache(pe)
-  pir_push_rc_scope(pe)
-  // Recognize nested `if ... { (...) } else if ... { (...) } else { (...) }`
-  // where the final statement is an `LSIf` writing the tail tuple variable.
+  if push_scope {
+    pir_push_rc_scope(pe)
+  }
+  // Recognize a nested `if`/`match` as the final statement writing the tail tuple variable.
   let n = blk.stmts.length()
   if n > 0 {
-    match (blk.stmts[n - 1], blk.tail) {
-      (LSIf(c2, tb2, eb2, inner_tmp, TTuple(es2)), Some(LVar(tn, _))) if tn == inner_tmp &&
+    let (inner_tmp, es2) = pir_tuple_branch_dest(blk.stmts[n - 1])
+    match blk.tail {
+      Some(LVar(tn, _)) if tn == inner_tmp &&
         inner_tmp.length() > 0 &&
         es2.length() == etys.length() &&
-        !pe.mut_vars.contains(inner_tmp) => {
+        !pe.mut_vars.contains(inner_tmp) && !g.boxed_mut_vars.contains(inner_tmp) => {
         if !pir_stmts_mention_upto(blk.stmts, n - 1, inner_tmp) {
           let flat_cleanup : Array[String] = []
           let eph_cleanup : Array[String] = []
           let tl_mark = g.tl_regs.length()
           let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=n - 1)
           if !g.block_term {
-            pir_emit_if_into_tuple_slots(pe, c2, tb2, eb2, etys, elem_slots)
+            pir_emit_branch_into_tuple_slots(pe, blk.stmts[n - 1], etys, elem_slots)
           }
           pir_tl_trunc(g, tl_mark)
           pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
@@ -5636,9 +5642,15 @@ fn pir_emit_block_into_tuple_slots(
       _ => ()
     }
   }
+  // `let t = (...); t` (e.g. an inlined arm's tail) writes the slots in place too.
+  let (lim, tail) = match (if n > 0 { blk.stmts[n - 1] } else { LSBreak }, blk.tail) {
+    (LSLet(t, _, LTuple(el, tt)), Some(LVar(tn, _))) if tn == t && !pe.mut_vars.contains(t) &&
+      !g.boxed_mut_vars.contains(t) && !pir_stmts_mention_upto(blk.stmts, n - 1, t) => (n - 1, Some(LTuple(el, tt)))
+    _ => (-1, blk.tail)
+  }
   let flat_cleanup : Array[String] = []
   let eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
+  let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, tail, flat_cleanup, eph_cleanup, emit_limit=lim)
   if g.block_term {
     pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
@@ -5647,7 +5659,7 @@ fn pir_emit_block_into_tuple_slots(
   }
   let top_depth = pe.rc_scopes.length() - 1
   let moved : Array[(Int, Int)] = []
-  match blk.tail {
+  match tail {
     Some(LTuple(elems, _)) if elems.length() == etys.length() => {
       let vals : Array[String] = []
       let mut k = 0
@@ -5663,45 +5675,68 @@ fn pir_emit_block_into_tuple_slots(
       }
     }
     Some(other) => pir_emit_expr_into_tuple_slots(pe, other, etys, elem_slots)
-    None => ()
+    None => qbe_emit_term(g, "hlt") // a tuple-typed block without a value diverges
   }
-  pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, true)
+  pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, !g.block_term)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
 }
 
 ///|
-fn pir_emit_if_into_tuple_slots(
-  pe : PirEmit,
-  cond : LExpr,
-  tb : LBlock,
-  eb : LBlock,
-  etys : Array[Ty],
-  elem_slots : Array[String],
-) -> Unit {
+/// `(dest, element types)` of an `if`/`match` writing a tuple its arms can build in place
+/// (a tuple-literal scrutinee keeps `pir_emit_tuple_match_elems`); `("", [])` otherwise.
+fn pir_tuple_branch_dest(s : LStmt) -> (String, Array[Ty]) {
+  match s {
+    LSIf(_, _, _, t, TTuple(es)) => (t, es)
+    LSMatch(sc, st, arms, t, TTuple(es)) if !(sc is LTuple(_, _)) &&
+      !pir_stmt_mentions_var(LSMatch(sc, st, arms, "", TUnit), t) => (t, es)
+    _ => ("", [])
+  }
+}
+
+///|
+/// Emits `if`/`match` statement `s` with every arm writing its tail tuple into `elem_slots`.
+fn pir_emit_branch_into_tuple_slots(pe : PirEmit, s : LStmt, etys : Array[Ty], elem_slots : Array[String]) -> Unit {
   let g = pe.g
   pir_clear_oob_cache(pe)
-  let l_then = qbe_lbl(g, "pir_then")
-  let l_else = qbe_lbl(g, "pir_else")
   let l_end = qbe_lbl(g, "pir_endif")
-  pir_emit_cond_branch(pe, cond, l_then, l_else)
-  qbe_emit_lbl(g, l_then)
-  pir_emit_block_into_tuple_slots(pe, tb, etys, elem_slots)
-  let then_fell = !g.block_term
-  if then_fell {
-    qbe_emit_term2(g, "jmp ", l_end)
+  let mut fell = false
+  match s {
+    LSIf(cond, tb, eb, _, _) => {
+      let l_then = qbe_lbl(g, "pir_then")
+      let l_else = qbe_lbl(g, "pir_else")
+      pir_emit_cond_branch(pe, cond, l_then, l_else)
+      qbe_emit_lbl(g, l_then)
+      pir_emit_block_into_tuple_slots(pe, tb, etys, elem_slots)
+      if !g.block_term { fell = true; qbe_emit_term2(g, "jmp ", l_end) }
+      qbe_emit_lbl(g, l_else)
+      pir_emit_block_into_tuple_slots(pe, eb, etys, elem_slots)
+      if !g.block_term { fell = true; qbe_emit_term2(g, "jmp ", l_end) }
+    }
+    LSMatch(scrut, sty, arms, _, _) => {
+      let (sreg, anchor, pin, was_pinned) = pir_match_enter_scrutinee(pe, scrut, sty, arms, "")
+      let mut i = 0
+      while i < arms.length() {
+        let is_last = i == arms.length() - 1
+        let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
+        let arm_binds : Array[(String, Ty, String)] = []
+        pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
+        let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, anchor, [])
+        pir_emit_block_into_tuple_slots(pe, arms[i].body, etys, elem_slots, push_scope=false)
+        if !g.block_term { fell = true; qbe_emit_term2(g, "jmp ", l_end) }
+        pir_match_unbind_arm_anchors(pe, borrowed_names)
+        if next_lbl.length() > 0 {
+          qbe_emit_lbl(g, next_lbl)
+          if is_last { qbe_emit_non_exhaustive_trap(g, pe.fn_span) }
+        }
+        i = i + 1
+      }
+      if pin && !was_pinned { pe.pinned_borrow_anchors.remove(anchor) }
+    }
+    _ => ()
   }
-  qbe_emit_lbl(g, l_else)
-  pir_emit_block_into_tuple_slots(pe, eb, etys, elem_slots)
-  let else_fell = !g.block_term
-  if else_fell {
-    qbe_emit_term2(g, "jmp ", l_end)
-  }
-  if then_fell || else_fell {
-    qbe_emit_lbl(g, l_end)
-  } else {
-    g.block_term = true
-  }
+  if fell { qbe_emit_lbl(g, l_end) } else { g.block_term = true }
+  if s is LSMatch(_, _, _, _, _) { pir_pop_rc_scope_skip(pe, []) } // the scrutinee scope `pir_match_enter_scrutinee` pushed
 }
 
 ///|
@@ -5749,7 +5784,7 @@ fn pir_emit_tuple_bind_from_slots(
 }
 
 ///|
-/// Zero-alloc fusion for `let (a, b, ...) = if ... { (...) } else { (...) }`,
+/// Zero-alloc fusion for `let (a, b, ...) = if ... { (...) } else { (...) }` (or `= match`),
 /// `let (a, b, ...) = (e0, e1, ...)`, and `match (e0, e1, ...) { ... }`.
 fn pir_try_emit_tuple_pair_fused(
   pe : PirEmit,
@@ -5799,10 +5834,12 @@ fn pir_try_emit_tuple_pair_fused(
       }
     _ => ()
   }
-  // Pattern 3: `LSIf(cond, tb, eb, tmp, TTuple(es))` + `LSLetTuple(names, tys, LVar(tmp, _))`
-  match (s0, s1) {
-    (LSIf(cond, tb, eb, tmp, TTuple(es)), LSLetTuple(names, tys, LVar(vn, _))) if vn == tmp &&
+  // Pattern 3: `LSIf`/`LSMatch(.., tmp, TTuple(es))` + `LSLetTuple(names, tys, LVar(tmp, _))`
+  let (tmp, es) = pir_tuple_branch_dest(s0)
+  match s1 {
+    LSLetTuple(names, tys, LVar(vn, _)) if vn == tmp &&
       tmp.length() > 0 &&
+      !g.boxed_mut_vars.contains(tmp) &&
       names.length() == es.length() &&
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
@@ -5814,7 +5851,7 @@ fn pir_try_emit_tuple_pair_fused(
         elem_slots.push(pir_alloc_rc_slot(pe, es[k]))
         k = k + 1
       }
-      pir_emit_if_into_tuple_slots(pe, cond, tb, eb, es, elem_slots)
+      pir_emit_branch_into_tuple_slots(pe, s0, es, elem_slots)
       pir_emit_tuple_bind_from_slots(pe, elem_slots, es, names, tys)
       return true
     }
