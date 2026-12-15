@@ -682,6 +682,9 @@ if [ -z "$CLANG_BIN" ] && [ -x "/c/Program Files/LLVM/bin/clang.exe" ]; then
 fi
 
 QBE_BIN="${PION_QBE:-$ROOT_DIR/out/qbe}"
+if [ "$UNAME_S" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+  python3 "$ROOT_DIR/tests/e2e/p98_section_gc/jcc.py" "$QBE_BIN" "$TMP"
+fi
 if [ -x "$QBE_BIN" ]; then
   put "$TMP/dup1.ssa" <<'EOF'
 export function w $dup_strong() {
