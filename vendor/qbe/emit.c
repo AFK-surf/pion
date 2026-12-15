@@ -90,7 +90,8 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 			fprintf(f, ",%s", l->secf);
 	} else if (!T.apple && !T.windows && !l->thread && n[0] != '"' && n[0] != '\0') {
 		if (s == SecText)
-			fprintf(f, ".section .text.%s,\"ax\",%%progbits", n);
+			fprintf(f, ".section .text.%s%s,\"ax\",%%progbits",
+				pion_is_startup_sym(n) ? "startup." : "", n);
 		else if (s == SecData)
 			fprintf(f, ".section .data.%s,\"aw\",%%progbits", n);
 		else

@@ -2722,7 +2722,8 @@ amd64_elf_fn(Fn *fn)
 		fn_sec = resolve_custom_sec(fn->lnk.sec, fn->lnk.secf);
 	} else if (fn->name[0] != '\0') {
 		char sname[224];
-		make_subsec_name(sname, sizeof sname, ".text.", fn->name);
+		make_subsec_name(sname, sizeof sname,
+			pion_is_startup_sym(fn->name) ? ".text.startup." : ".text.", fn->name);
 		fn_sec = add_sec(sname, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, al, 0);
 	}
 	E0.cur_text_sec = fn_sec;

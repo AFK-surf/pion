@@ -3276,10 +3276,11 @@ arm64_elf_fn(Fn *fn)
 		text_sec = elf_find_or_add_custom_sec(fn->lnk.sec, fn->lnk.secf,
 			ELF64_SHT_PROGBITS, ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR, al);
 	} else if (is_named) {
-		size_t nlen = strlen(fn->name);
-		char *sname = emalloc(6 + nlen + 1);
-		memcpy(sname, ".text.", 6);
-		memcpy(sname + 6, fn->name, nlen + 1);
+		const char *pfx = pion_is_startup_sym(fn->name) ? ".text.startup." : ".text.";
+		size_t plen = strlen(pfx), nlen = strlen(fn->name);
+		char *sname = emalloc(plen + nlen + 1);
+		memcpy(sname, pfx, plen);
+		memcpy(sname + plen, fn->name, nlen + 1);
 		text_sec = elf_add_sec(sname, ELF64_SHT_PROGBITS,
 			ELF64_SHF_ALLOC | ELF64_SHF_EXECINSTR, al, 0);
 		free(sname);
