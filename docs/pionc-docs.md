@@ -153,7 +153,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Map([("a", 1)])`, `Map::new()`; `get(k) -> Option[V]`.
 
 ### Bytes | StrView,BytesView | §4.2 | Bytes and views
-`Bytes::new(len)`; views are zero-copy slices.
+`Bytes::new(len)`, zero-copy views. On `Bytes` alone, `write_*(off: Int, v: T) -> Unit` mirrors `read_*(off) -> T`. Bounds trap before mmap protection.
 
 ### Channel | chan | §3.3 | Channel[T]
 `Channel::new(cap)`, `send(v) -> Bool`, `recv() -> Option[T]` (None when closed and drained), `try_recv() -> Result[Option[T], Unit]`. `try_drain(dst, max) -> Result[Int, Unit]` moves up to `max` buffered values to `dst` under one lock (empty: `Ok(0)` open, `Err(())` closed).
@@ -162,10 +162,10 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.
 
 ### Strong | rc,owner,handle | §3.3 | Strong[T]
-Owning handle observed by `Weak[T]`, one thread, no IO: `let s = Strong::new(node)`, `get() -> T`, `downgrade() -> Weak[T]`. Dropping the last `Strong` immediately invalidates weak handles.
+Single-threaded, no IO. `let s = Strong::new(node)`, `get() -> T`, `downgrade() -> Weak[T]`. Last owner drop immediately invalidates weak handles.
 
 ### Weak | weak_ref,weakref,cycle,parent | §3.3 | Weak[T]
-Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty()` (already dead; `Weak::empty() as Weak[T]` names `T`).
+Non-owning parent/callback link. `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty() as Weak[T]` (dead).
   let me = s.downgrade()
   node.on_tick = fn() { match me.upgrade() { Some(n) => n.tick(), None => () } }
 
@@ -179,12 +179,12 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 `Ok(v)` / `Err(e)`; `?` propagates; `unwrap_or(d)`.
 
 ### simd_f32 | simd,simd_lerp_f32,simd_add_scaled_sum_f32,simd_floor_sum_update_f32,lerp | §4.2 | Batch `Float` SIMD over `Ptr`
-`simd_lerp_f32(dst, a, b, w, n)`: `(a + a * -w) + b * w`; `simd_add_scaled_sum_f32(dst, base, l, r, k, n)`: `base + (l + r) * k`; `simd_floor_sum_update_f32(dst, base, l, r, bias, k, subtract, n)`: `base +/- floor(((l + r) + bias) * k)` (`bias == 0` skips the add).
-Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); every step IEEE-rounded (no FMA), NaN results are `0x7fc00000`; `dst` may equal an input, partial overlap keeps forward order.
+`simd_lerp_f32(dst,a,b,w,n)` computes `(a+a*-w)+b*w`, `simd_add_scaled_sum_f32(dst,base,l,r,k,n)` computes `base+(l+r)*k`. `simd_floor_sum_update_f32(dst,base,l,r,bias,k,subtract,n)` computes `base +/- floor(((l+r)+bias)*k)` (skip zero bias).
+Use `fixed_array_data_ptr(a)`, n floats (negative traps). IEEE steps, no FMA, NaN `0x7fc00000`. In-place allowed, partial overlap runs forward.
 
 ### simd_find | simd,simd_find_byte_bytes,simd_find_byte_str,simd_find_any2_bytes,simd_find_any2_str,simd_find_any3_bytes,simd_find_any3_str,simd_find_any4_bytes,simd_find_any4_str,simd_find_ascii_special2_bytes,simd_find_ascii_special2_str,simd_find_bytes,simd_find_str,memchr,memmem,find | §4.2 | SIMD byte and substring search
-`simd_find_byte_bytes(b, start, end, byte)` / `simd_find_byte_str(s, start, end, byte)`: leftmost index of `byte & 0xFF` in `[start, end)` or `-1`; `simd_find_any{2,3,4}_*(.., b0, ..)`: any of 2/3/4 bytes; `simd_find_ascii_special2_*(.., b0, b1)`: leftmost `< 0x20`, `>= 0x80`, `b0 & 0xFF`, or `b1 & 0xFF`; `simd_find_bytes(hay, start, end, needle)` / `simd_find_str(..)`: leftmost substring start (`start` for an empty needle).
-Bad `start`/`end` panic (index out of bounds) before reading; worst case linear (Two-Way); `Bytes` forms take `ImmBytes` too. Linked on demand (`+0 B` otherwise).
+`simd_find_*_{bytes,str}(data, start, end, ...)` finds the first match in `[start,end)` or -1. `byte` tests one byte, `any2/3/4` any input byte, `ascii_special2` either byte or <32 or >=128 (8-bit masks). `simd_find_{bytes,str}(..., needle)` finds a substring (empty matches at start).
+Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants accept ImmBytes. Linked on demand.
 
 
 ## errors — Diagnostic codes (examples: docs/diagnostics.md)
