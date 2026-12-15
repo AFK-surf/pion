@@ -6115,9 +6115,45 @@ fn drv_linked_exe_path(qbe_target : String, final_bin : String) -> String {
 }
 
 ///|
+fn drv_option_hint(cmd : String, target : String, missing_path~ : Bool = false) -> String {
+  if target.length() <= 1 {
+    return ""
+  }
+  if cmd != "run" && drv_starts_with(target, "-j") &&
+    (target == "-j" || drv_is_ascii_digits(slice_str(target, 2, target.length()))) {
+    let why = if missing_path { "unknown option '" + target + "'; " } else { "" }
+    return " (hint: " + why + "use '--jobs <n>' for parallel jobs)"
+  }
+  let why = if missing_path { "'" + target + "' looks like an unknown option; " } else { "" }
+  " (hint: " + why + "run 'pionc " + cmd + " --help' for supported flags)"
+}
+
+///|
+fn drv_unknown_option_err(cmd : String, target : String) -> String {
+  "unknown option for `pionc " + cmd + "`: " + target + drv_option_hint(cmd, target)
+}
+
+///|
+// Build and run share loaders. Look up the command only after a path fails.
+fn drv_missing_path_err(world : World, target : String, saw_only_pkg~ : Bool = false) -> String {
+  let msg = "path does not exist: " + target
+  if drv_starts_with(target, "-") {
+    let args = drv_cli_args(world)
+    if args.length() > 1 && (args[1] == "build" || args[1] == "run" || args[1] == "fmt") {
+      return msg + drv_option_hint(args[1], target, missing_path=true)
+    }
+  } else if saw_only_pkg && drv_install_is_pkg_name(target) {
+    return msg + " (hint: '--only-pkg' takes no value and disables testing dependencies; use '--package " +
+      target + "' / '-p " + target + "' to select a workspace package, or pass its directory path)"
+  }
+  msg
+}
+
+///|
 fn drv_load_targets(
   world : World,
   targets : Array[String],
+  saw_only_pkg~ : Bool = false,
 ) -> Result[DrvLoaded, String] {
   if targets.length() == 0 {
     return Err("no input files specified")
@@ -6129,7 +6165,7 @@ fn drv_load_targets(
   while t < targets.length() {
     let target = targets[t]
     if !fs_exists(world, target) {
-      return Err("path does not exist: " + target)
+      return Err(drv_missing_path_err(world, target, saw_only_pkg=saw_only_pkg))
     }
     if fs_is_dir(world, target) {
       let entries = fs_list_dir(world, target)
@@ -6206,7 +6242,7 @@ fn drv_load_targets_with_pre_fps(
   while t < targets.length() {
     let target = targets[t]
     if !fs_exists(world, target) {
-      return Err("path does not exist: " + target)
+      return Err(drv_missing_path_err(world, target))
     }
     if fs_is_dir(world, target) {
       let entries = fs_list_dir(world, target)
@@ -9204,7 +9240,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         target_override = drv_take_target_spec(world, slice_str(a, 9, a.length()))
       } else if drv_starts_with(a, "-") {
         if parse_err.length() == 0 {
-          parse_err = "unknown option for `pionc check`: " + a
+          parse_err = drv_unknown_option_err(cmd, a)
         }
       } else {
         targets.push(a)
@@ -11041,6 +11077,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let exclude_pkgs : Array[String] = []
     let exclude_pkg_seen : Map[String, Bool] = Map([])
     let mut target_override = ""
+    let mut saw_only_pkg = false
     let mut explicit_no_deps = false
     let mut explicit_deps = false
     let mut explicit_release = false
@@ -11109,6 +11146,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       } else if a == "--deps" {
         explicit_deps = true
       } else if a == "--no-deps" || a == "--only-pkg" {
+        saw_only_pkg = saw_only_pkg || a == "--only-pkg"
         explicit_no_deps = true
       } else if a == "--filter" {
         if i + 1 >= args.length() {
@@ -11239,7 +11277,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         }
         jobs = jv
       } else if drv_starts_with(a, "-") {
-        return drv_cmd_fail(world, as_json, "unknown option for `pionc test`: " + a)
+        return drv_cmd_fail(world, as_json, drv_unknown_option_err(cmd, a))
       } else {
         targets.push(a)
       }
@@ -11378,6 +11416,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       explicit_release,
       no_run,
       out_bin_arg,
+      saw_only_pkg=saw_only_pkg,
       defines=defines,
       events_path=events_path,
       reach_opts=DrvReachOpts::{

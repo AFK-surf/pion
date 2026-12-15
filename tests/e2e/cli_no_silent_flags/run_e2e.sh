@@ -71,4 +71,22 @@ refused '"ok":false' "$PIONC" test --json --isolate --no-run .
 "$PIONC" test --isolate . > /dev/null || fail "test --isolate alone"
 "$PIONC" test --no-run . > /dev/null || fail "test --no-run alone"
 
+# Missing paths keep their original prefix. Only suggest flags the command takes.
+refused "path does not exist: -j (hint: unknown option '-j'; use '--jobs <n>'" "$PIONC" build -j 3 -o app
+refused "path does not exist: --bogus-flag (hint: '--bogus-flag' looks like an unknown option; run 'pionc build --help'" "$PIONC" build --bogus-flag
+refused "path does not exist: hostapi (hint: '--only-pkg' takes no value" "$PIONC" test --only-pkg hostapi
+case "$out" in *"--package hostapi"*) ;; *) fail "missing package selector: $out" ;; esac
+refused "use '--jobs <n>'" "$PIONC" fmt -j4
+for cmd in test check bench; do
+  refused "use '--jobs <n>'" "$PIONC" "$cmd" --json -j4
+done
+refused "pionc check --help" "$PIONC" check -junk
+refused "pionc run --help" "$PIONC" run -j
+refused "path does not exist: nope.pion" "$PIONC" build nope.pion
+[ "$out" = "path does not exist: nope.pion" ] || fail "unexpected build error: $out"
+refused "path does not exist: hostapi" "$PIONC" test --no-deps hostapi
+case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
+refused "path does not exist: packages/hostapi" "$PIONC" test --only-pkg packages/hostapi
+case "$out" in *"hint:"*) fail "unexpected hint: $out" ;; esac
+
 echo "PASS: cli_no_silent_flags"
