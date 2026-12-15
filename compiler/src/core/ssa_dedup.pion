@@ -579,10 +579,9 @@ fn sd_bucket_key(
       }
       if has_qh { sd_strip_comment_end(body, pos, eol) } else { eol }
     } else {
-      while eol < n && body.code_unit_at(eol) != 10 {
-        eol = eol + 1
-      }
-      eol
+      // On plain lines only the prefix matters. Stop at LF while parsing
+      // that prefix and skip the operands with one bounded search below.
+      n
     }
     let mut s = pos
     while s < cend {
@@ -592,7 +591,8 @@ fn sd_bucket_key(
       }
       s = s + 1
     }
-    if s < cend {
+    if !body_has_qh { eol = s }
+    if s < cend && body.code_unit_at(s) != 10 {
       let c0 = body.code_unit_at(s)
       if c0 == 64 {
         blk_cnt = blk_cnt + 1
@@ -603,10 +603,14 @@ fn sd_bucket_key(
         let mut op_s = s
         if c0 == 37 {
           let mut eq = s + 1
-          while eq < cend && body.code_unit_at(eq) != 61 {
+          while eq < cend {
+            let c = body.code_unit_at(eq)
+            if c == 61 || c == 10 {
+              break
+            }
             eq = eq + 1
           }
-          if eq < cend {
+          if eq < cend && body.code_unit_at(eq) == 61 {
             h = (h ^ 61L) * 1099511628211L
             let mut ts = eq + 1
             while ts < cend {
@@ -619,7 +623,7 @@ fn sd_bucket_key(
             let mut te = ts
             while te < cend {
               let c = body.code_unit_at(te)
-              if c == 32 || c == 9 || c == 13 {
+              if c == 32 || c == 9 || c == 13 || c == 10 {
                 break
               }
               h = (h ^ c.to_int64()) * 1099511628211L
@@ -650,8 +654,15 @@ fn sd_bucket_key(
           h = (h ^ c.to_int64()) * 1099511628211L
           op_e = op_e + 1
         }
+        if !body_has_qh {
+          eol = op_e
+        }
         h = (h ^ 10L) * 1099511628211L
       }
+    }
+    if !body_has_qh && eol < n {
+      let k = body.view(eol, n).index_of_byte(b'\n')
+      eol = if k < 0 { n } else { eol + k }
     }
     pos = if eol < n { eol + 1 } else { n }
   }
@@ -1497,12 +1508,11 @@ fn sd_scan_unsafe_addrs_plain_fn(
 ) -> Bool {
   let mut p = lo
   while p < n {
-    while p < n && text.code_unit_at(p) != 36 {
-      p = p + 1
-    }
-    if p >= n {
+    let k = text.view(p, n).index_of_byte(b'$')
+    if k < 0 {
       break
     }
+    p = p + k
     if p > lo {
       let prev = text.code_unit_at(p - 1)
       if sd_is_ident_char(prev) || prev == 37 || prev == 64 || prev == 58 {
@@ -1914,6 +1924,19 @@ fn dedup_native_ssa_impl(
       let mut check_ops = false
       let mut has_dollar = false
       let mut has_unclean = in_quote || brace_depth != 1 || n_braces != 1
+      let fast_ls = if !has_unclean {
+        irc_plain_body_close(ssa, body_start, n)
+      } else {
+        -1
+      }
+      if fast_ls >= 0 {
+        body_end = fast_ls
+        close_end = irc_line_end(ssa, fast_ls, n)
+        fn_end = if close_end < n { close_end + 1 } else { n }
+        brace_depth = 0
+        has_dollar = ssa.view(body_start, body_end).index_of_byte(b'$') >= 0
+        cur = n
+      }
       while cur < n {
         let ls = cur
         let mut le = cur
@@ -2005,13 +2028,14 @@ fn dedup_native_ssa_impl(
           }
           // Never fold into exports (ELF interposition). Only local candidates
           // need the forbidden-token walk or structural bucket hash.
-          let eligible_target = !is_export && !sd_is_protected_sym(fname) &&
-            !(check_ops && sd_body_range_has_forbidden_op(ssa, body_start, body_end))
-          let bkey = if eligible_target {
-            sd_bucket_key(ret_abi, param_tys, ssa, body_start, body_end, body_has_qh)
-          } else {
-            0L
+          let local_target = !is_export && !sd_is_protected_sym(fname)
+          if local_target && fast_ls >= 0 {
+            check_ops = simd_find_str(ssa, body_start, body_end, "vaa") >= 0 ||
+              simd_find_str(ssa, body_start, body_end, "vas") >= 0 ||
+              simd_find_str(ssa, body_start, body_end, "dbg") >= 0
           }
+          let eligible_target = local_target &&
+            !(check_ops && sd_body_range_has_forbidden_op(ssa, body_start, body_end))
           let prev_cnt = match fn_name_count.get(fname) {
             Some(c) => c
             None => 0
@@ -2030,7 +2054,7 @@ fn dedup_native_ssa_impl(
             has_dollar: has_dollar,
             eligible_drop: eligible_target,
             eligible_target: eligible_target,
-            bkey: bkey,
+            bkey: 0L,
             cached_fp: "",
             dropped: false,
             dirty: false,
@@ -2150,6 +2174,7 @@ fn dedup_native_ssa_impl(
       None => false
     }
     if f.eligible_target && !dup_name {
+      f.bkey = sd_bucket_key(f.ret_abi, f.param_tys, ssa, f.body_start, f.body_end, f.body_has_qh)
       let prev = match coarse_cnt.get(f.bkey) {
         Some(c) => c
         None => 0
