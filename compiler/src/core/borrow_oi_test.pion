@@ -1541,3 +1541,102 @@ test "borrow_oi_unconstrained_generic_and_fresh_local_arr_soundness" {
   let r_pure = borrow_oi_rel_local(root_g, root_lg, "fn:root_local_pure")
   assert_true(r_pure.length() == 0, "unnamed root local pure fn must stay empty effects")
 }
+
+///|
+test "borrow_oi_builtin_call_pins_follow_release_effects" {
+  let src =
+  #|pub struct Node {
+  #|  pub mut s : String
+  #|}
+  #|pub struct K {
+  #|  pub v : Int
+  #|}
+  #|impl Eq for K {
+  #|  fn equal(self : K, other : K) -> Bool { self.v == other.v }
+  #|}
+  #|pub struct H {
+  #|  pub mut aad : Bytes
+  #|  pub mut arr : Array[Int]
+  #|  pub mut strs : Array[String]
+  #|  pub mut nodes : Array[Node]
+  #|  pub mut ks : Array[K]
+  #|  pub mut m : Map[String, Int]
+  #|  pub mut s : String
+  #|  pub mut sb : StringBuilder
+  #|  pub mut inner : Node
+  #|}
+  #|pub fn pos_len(h : H) -> Int {
+  #|  h.aad.length()
+  #|}
+  #|pub fn pos_blit(h : H, buf : Bytes, n : Int) -> Int {
+  #|  buf.blit_to(h.aad, 0, 0, n)
+  #|  n
+  #|}
+  #|pub fn pos_arr_get(h : H) -> Int {
+  #|  h.arr[0]
+  #|}
+  #|pub fn pos_map_get(h : H, k : String) -> Int {
+  #|  h.m.get(k).unwrap_or(0)
+  #|}
+  #|pub fn pos_sb(h : H) -> Int {
+  #|  h.sb.write_string(h.s)
+  #|  0
+  #|}
+  #|pub fn pos_chain(h : H) -> Int {
+  #|  h.inner.s.length()
+  #|}
+  #|pub fn neg_set(h : H) -> Int {
+  #|  h.strs[0] = h.s
+  #|  0
+  #|}
+  #|pub fn neg_set_owner(h : H) -> Int {
+  #|  h.nodes[0] = h.inner
+  #|  0
+  #|}
+  #|pub fn neg_clear(h : H) -> Int {
+  #|  h.strs.clear()
+  #|  0
+  #|}
+  #|pub fn neg_map_set(h : H) -> Int {
+  #|  h.m.set(h.s, 1)
+  #|  0
+  #|}
+  #|pub fn neg_map_remove(h : H) -> Int {
+  #|  h.m.remove(h.s)
+  #|  0
+  #|}
+  #|pub fn neg_custom_eq(h : H, k : K) -> Bool {
+  #|  h.ks.contains(k)
+  #|}
+  #|pub fn pos_contains(h : H) -> Bool {
+  #|  h.strs.contains(h.s)
+  #|}
+  #|pub fn neg_later_custom_eq(h : H, buf : Bytes, k : K, k2 : K) -> Int {
+  #|  buf.blit_to(h.aad, 0, if k == k2 { 1 } else { 0 }, 1)
+  #|  0
+  #|}
+  let cr = check_source_files_full("boi_bpin", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let ssa_off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let ssa_on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["pos_len", "pos_blit", "pos_arr_get", "pos_map_get", "pos_sb", "pos_chain", "pos_contains"] {
+    let off_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_off, nm))
+    let on_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_on, nm))
+    assert_true(on_rc == 0, nm + ": expected no pin, off=" + off_rc.to_string() + " on=" + on_rc.to_string())
+  }
+  // `buf.blit_to(h.aad, ..)` is the shape the builtin effects newly release.
+  assert_true(borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_off, "pos_blit")) > 0, "pos_blit: expected a pin without borrow_oi")
+  // Element stores move their value without a pin either way; the builtin
+  // calls must keep every pin they had (custom `Eq` ones: at least one).
+  for nm in ["neg_set", "neg_set_owner", "neg_clear", "neg_map_set", "neg_map_remove", "neg_custom_eq", "neg_later_custom_eq"] {
+    let off_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_off, nm))
+    let on_rc = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(ssa_on, nm))
+    let need_pin = nm == "neg_custom_eq" || nm == "neg_later_custom_eq"
+    assert_true(
+      on_rc == off_rc && (!need_pin || off_rc > 0),
+      nm + ": expected pins kept, off=" + off_rc.to_string() + " on=" + on_rc.to_string(),
+    )
+  }
+}
