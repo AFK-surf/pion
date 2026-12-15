@@ -1,0 +1,281 @@
+// Shapes a last-use move into an aggregate must refuse (or must keep sound):
+// every case returns a checksum, the whole run must match on dev, `--release`
+// and Wasm32, and run clean under ASan/LSan (no use-after-free, double free or leak).
+
+struct Pair {
+  x : String
+  y : String
+}
+
+struct Wrap {
+  x : String
+}
+
+struct Node {
+  s : String
+  n : Int
+}
+
+struct Holder {
+  w : Node
+}
+
+struct ResBox {
+  r : Result[Int, String]
+}
+
+enum Tag {
+  A(String)
+  C(String)
+  D(Int)
+}
+
+fn mk(tag : String, i : Int) -> String {
+  if i < 0 { return mk(tag, 0 - i) }
+  tag + "-" + i.to_string()
+}
+
+fn mknode(i : Int) -> Node {
+  if i < 0 { return mknode(0 - i) }
+  Node::{ s: mk("node", i), n: i }
+}
+
+fn plen(p : Pair) -> Int { p.x.length() * 3 + p.y.length() }
+
+// Same variable twice in one aggregate: one reference each.
+fn n1(i : Int) -> Int {
+  let v = mk("dup", i)
+  let p = Pair::{ x: v, y: v }
+  plen(p)
+}
+
+// A field of `v` next to `v` itself.
+fn n2(i : Int) -> Int {
+  let v = mknode(i)
+  let h = Pair::{ x: v.s, y: mk("y", v.n) }
+  let k = Holder::{ w: v }
+  plen(h) + k.w.s.length()
+}
+
+// A borrow of `v.s` outlives the aggregate that took `v`.
+fn n3(i : Int) -> Int {
+  let v = mknode(i)
+  let b = v.s
+  let h = Holder::{ w: v }
+  let sink : Array[Holder] = []
+  sink.push(h)
+  let _ = sink.pop()
+  (b + "!").length()
+}
+
+// Branches of an `if` own their aggregates.
+fn n4(i : Int) -> Int {
+  let v = mk("then", i)
+  let o = mk("else", i)
+  let x = if i % 2 == 0 { Wrap::{ x: v } } else { Wrap::{ x: o } }
+  x.x.length()
+}
+
+// An outer local stored in a loop-body aggregate on every iteration.
+fn n5(i : Int) -> Int {
+  let ov = mk("outer", i)
+  let q : Array[Wrap] = []
+  let mut k = 0
+  while k < 4 {
+    let w = Wrap::{ x: ov }
+    q.push(w)
+    k = k + 1
+  }
+  let mut t = 0
+  for w in q { t = t + w.x.length() }
+  t
+}
+
+// `let mut` aggregate reassigned.
+fn n6(i : Int) -> Int {
+  let a = mk("m1", i)
+  let b = mk("m2", i)
+  let mut p = Wrap::{ x: a }
+  let l1 = p.x.length()
+  p = Wrap::{ x: b }
+  l1 + p.x.length()
+}
+
+// Or-pattern binding stored in an aggregate.
+fn n7(t : Tag) -> Int {
+  match t {
+    Tag::A(s) | Tag::C(s) => {
+      let w = Wrap::{ x: s }
+      w.x.length()
+    }
+    Tag::D(n) => n
+  }
+}
+
+// An untyped `Ok(..)` flowing through a `let` into a typed field.
+fn n8(i : Int) -> Int {
+  let r = Ok(i)
+  let b = ResBox::{ r: r }
+  match b.r {
+    Ok(v) => v
+    Err(e) => e.length()
+  }
+}
+
+// Early `return` and `break` after a move.
+fn n9(i : Int) -> Int {
+  let s = mk("ret", i)
+  let w = Wrap::{ x: s }
+  if i > 2 { return w.x.length() + 100 }
+  let mut acc = w.x.length()
+  let mut k = 0
+  while k < 5 {
+    let t = mk("brk", k)
+    let p = Pair::{ x: t, y: w.x }
+    if k == 3 { break }
+    acc = acc + plen(p)
+    k = k + 1
+  }
+  acc
+}
+
+// A string concatenation of the same variable next to it.
+fn n10(i : Int) -> Int {
+  let s = mk("cat", i)
+  let p = Pair::{ x: s + "a", y: s }
+  plen(p)
+}
+
+// A closure that captured `s` runs after the aggregate taking `s` was released.
+fn n11(i : Int) -> Int {
+  let s = mk("clo", i)
+  let f = fn() -> Int { (s + "?").length() }
+  let w = Wrap::{ x: s }
+  let sink : Array[Wrap] = []
+  sink.push(w)
+  let _ = sink.pop()
+  f()
+}
+
+// Shadowing: the new binding takes the old one.
+fn n12(i : Int) -> Int {
+  let s = mk("sh", i)
+  let s = Wrap::{ x: s }
+  let s = [s, Wrap::{ x: mk("sh2", i) }]
+  s[0].x.length() + s[1].x.length()
+}
+
+// Tuple and array literals, nested, with one element still live.
+fn n13(i : Int) -> Int {
+  let a = mk("ta", i)
+  let b = mk("tb", i)
+  let t = ((a, 1), [b, mk("tc", i)])
+  (t.0).0.length() + (t.1)[0].length() + (t.1)[1].length() + b.length()
+}
+
+// Pushed aggregate that also mentions the array.
+fn n14(i : Int) -> Int {
+  let q : Array[(Int, String)] = []
+  let s = mk("q", i)
+  q.push((q.length(), s))
+  let u = mk("u", i)
+  q.push((q.length(), u))
+  q[0].1.length() + q[1].1.length() + q[1].0
+}
+
+// Untyped `Ok(..)` locals moved out of a `return` aggregate: normalizing an
+// owned value re-boxes it and releases the old box, so the same local in the
+// next slot must not be moved (it is retained instead).
+fn boom_res_arr(i : Int) -> Array[Result[Result[Int, String], String]] {
+  let r2 = Ok(Ok(i))
+  return [r2, r2]
+}
+
+fn boom_tup_arr(i : Int) -> Array[(Result[Int, String], String)] {
+  let t = (Ok(i), mk("tup", i))
+  return [t, t]
+}
+
+fn boom_ret_tuple(i : Int) -> (Result[Result[Int, String], String], Result[Result[Int, String], String]) {
+  let r2 = Ok(Ok(i))
+  return (r2, r2)
+}
+
+fn rr(r : Result[Result[Int, String], String]) -> Int {
+  match r {
+    Ok(Ok(v)) => v
+    Ok(Err(e)) => e.length()
+    Err(e) => e.length()
+  }
+}
+
+fn n15(i : Int) -> Int {
+  let mut acc = 0
+  for r in boom_res_arr(i) { acc = acc + rr(r) }
+  for t in boom_tup_arr(i) {
+    acc = acc + t.1.length() + (match t.0 { Ok(v) => v; Err(e) => e.length() })
+  }
+  let p = boom_ret_tuple(i)
+  acc + rr(p.0) + rr(p.1)
+}
+
+// The same untyped `Ok(..)` / `Err(..)` / `None` local twice in a returned
+// array or tuple (block tail or `return`), against packed and boxed payloads.
+fn u1(i : Int) -> Array[Result[Int, Int]] {
+  let r = Ok(i)
+  return [r, r]
+}
+fn u2(i : Int) -> Array[Option[Int]] {
+  let o = None
+  return [o, o]
+}
+fn u3(i : Int) -> Array[(Result[Int, Int], String)] {
+  let t = (Ok(i), mk("t", i))
+  return [t, t]
+}
+fn u4(i : Int) -> Array[Result[Result[Int, Int], Int]] {
+  let r2 = Ok(Ok(i))
+  return [r2, r2]
+}
+fn u5(i : Int) -> (Result[Result[Int, Int], Int], Result[Result[Int, Int], Int]) {
+  let r2 = Ok(Ok(i))
+  return (r2, r2)
+}
+fn u6(i : Int) -> Array[Result[Result[Int, String], String]] {
+  let r2 = Ok(Ok(i))
+  [r2, r2]
+}
+fn u7(i : Int) -> Array[Option[String]] {
+  let o = None
+  [o, o]
+}
+fn u8(i : Int) -> Array[Result[String, Int]] {
+  let r = Err(i)
+  [r, r]
+}
+fn n16(i : Int) -> Int {
+  let mut acc = 0
+  for r in u1(i) { acc = acc + (match r { Ok(v) => v; Err(e) => e }) }
+  for o in u2(i) { acc = acc + o.unwrap_or(1) }
+  for t in u3(i) { acc = acc + t.1.length() + (match t.0 { Ok(v) => v; Err(e) => e }) }
+  for r in u4(i) { acc = acc + (match r { Ok(Ok(v)) => v; Ok(Err(e)) => e; Err(e) => e }) }
+  let p = u5(i)
+  acc = acc + (match p.0 { Ok(Ok(v)) => v; _ => 7 }) + (match p.1 { Ok(Ok(v)) => v; _ => 7 })
+  for r in u6(i) { acc = acc + (match r { Ok(Ok(v)) => v; Ok(Err(e)) => e.length(); Err(e) => e.length() }) }
+  for o in u7(i) { acc = acc + o.unwrap_or("zz").length() }
+  for r in u8(i) { acc = acc + (match r { Ok(s) => s.length(); Err(e) => e }) }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 6 {
+    acc = acc + n1(i) + n2(i) + n3(i) + n4(i) + n5(i) + n6(i)
+    acc = acc + n7(Tag::A(mk("or", i))) + n7(Tag::C(mk("orc", i))) + n7(Tag::D(i))
+    acc = acc + n8(i) + n9(i) + n10(i) + n11(i) + n12(i) + n13(i) + n14(i) + n15(i) + n16(i)
+    i = i + 1
+  }
+  io_println(world, "rc_last_use_move ok:" + acc.to_string())
+  0
+}

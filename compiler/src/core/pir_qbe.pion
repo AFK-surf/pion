@@ -917,6 +917,7 @@ fn pir_try_move_rc_var(
 ) -> Option[String] {
   if min_depth < 0 ||
     !pir_needs_rc(pe.g, ty) ||
+    qbe_ty_has_untyped_option(ty) || qbe_ty_has_untyped_result(ty) ||
     pe.mut_param_set.contains(name) ||
     pe.g.boxed_mut_vars.contains(name) ||
     pe.pinned_borrow_anchors.contains(name) {
@@ -940,7 +941,7 @@ fn pir_try_move_rc_var(
             None => false
           }
         }
-        if matched {
+        if matched && !qbe_ty_has_untyped_option(rv.ty) && !qbe_ty_has_untyped_result(rv.ty) {
           if pir_moved_contains(moved, d, i) {
             return None
           }
@@ -2761,7 +2762,7 @@ fn pir_emit_enum_ctor_moving(
 }
 
 ///|
-fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> QbeVal {
+fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty, min_depth : Int, moved : Array[(Int, Int)]) -> QbeVal {
   match pir_try_emit_const_array_lit(pe, elems, ty) {
     Some(qv) => return qv
     None => ()
@@ -2786,7 +2787,7 @@ fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty) -> QbeV
   let mut i = 0
   while i < n_elems {
     let ev = if transfer_owned {
-      let ov = pir_emit_expr_owned(pe, elems[i])
+      let ov = pir_emit_expr_moving(pe, elems[i], min_depth, moved)
       vals.push(qbe_coerce_val(g, ov, elem_ty))
       ov
     } else {
@@ -3507,7 +3508,7 @@ fn pir_emit_expr_moving(
       pir_emit_phi(g, res, qbe_abi_ty(ty), t_pred, treg, e_pred, ereg)
       qval(res, ty)
     }
-    LArrayLit(elems, ty) => pir_emit_array_lit_owned(pe, elems, ty)
+    LArrayLit(elems, ty) => pir_emit_array_lit_owned(pe, elems, ty, min_depth, moved)
     LClosure(ps, rt, caps, body, sp, fty) =>
       pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, false)
     LFnRef(key, sp, fty) => pir_emit_fn_ref(pe, key, sp, fty)
@@ -6376,7 +6377,11 @@ fn pir_emit_stmts_seq(
     }
     match stmts[i] {
       LSLoop(body) => pir_emit_loop_stmt(pe, body, stmts, i)
-      _ => pir_emit_stmt(pe, stmts[i])
+      _ => {
+        let mv = qbe_let_move_plan(pe, stmts[i], stmts, i + 1, tail, mention_cache)
+        pir_emit_stmt(pe, stmts[i], mv=mv)
+        qbe_prune_moved(pe, mv)
+      }
     }
     sret_pod_deaths = qbe_try_schedule_sret_pod_death(pe, stmts, i, limit, tail, mention_cache, sret_pod_deaths)
     i = i + 1
@@ -6457,7 +6462,7 @@ fn pir_emit_block(
 }
 
 ///|
-fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit {
+fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : Option[(Int, Array[(Int, Int)], Int)] = None) -> Unit {
   let g = pe.g
   if g.block_term {
     return
@@ -6502,7 +6507,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "") -> Unit
             pir_bind_var(pe, name, ty, av.reg)
           }
           _ => {
-            let v = pir_emit_expr_owned(pe, e)
+            let v = match mv { Some((d, m, _)) => pir_emit_expr_moving(pe, e, d, m); None => pir_emit_expr_owned(pe, e) }
             let reg0 = qbe_coerce_val(g, v, ty)
             let reg = if is_immut &&
               !starts_with_str(name, "__") &&
