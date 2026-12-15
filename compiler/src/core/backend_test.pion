@@ -19074,10 +19074,21 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
     #|  cur = b
     #|  d[0].to_int() + cur[0].to_int()
     #|}
-    #|// Neg 7: 2+ mut fields on chain (`o.inner.data`) + any RC field write MUST retain
-    #|pub fn neg_two_mut_fields(o : Outer, other : Alphas) -> Int {
+    #|// A disjoint tag write cannot invalidate either hop, even if other aliases o.inner.
+    #|pub fn pos_two_mut_fields(o : Outer, other : Alphas) -> Int {
     #|  let d = o.inner.data
     #|  other.tag = "mut_" + other.len.to_string()
+    #|  d[0].to_int()
+    #|}
+    #|// Neg 7: either hop can release the borrowed data.
+    #|pub fn neg_replace_inner(o : Outer) -> Int {
+    #|  let d = o.inner.data
+    #|  o.inner = Alphas::{ data: FixedArray::make(8, b'\x02'), len: 8, tag: "new" }
+    #|  d[0].to_int()
+    #|}
+    #|pub fn neg_replace_data(o : Outer) -> Int {
+    #|  let d = o.inner.data
+    #|  o.inner.data = FixedArray::make(8, b'\x02')
     #|  d[0].to_int()
     #|}
     #|// Neg 8: 2+ direct RC aliases of `d` MUST fail regression guard (not trade 1 pair for 2)
@@ -19140,6 +19151,13 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
   let cr = check_source_files_full("s3w3a", ["main.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  borrow_oi_set_enabled(false)
+  let off = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  borrow_oi_set_enabled(true)
+  let prefix = "export function w $pion_fn_pos_two_mut_fields("
+  let chain = j2_extract_fn(ssa, prefix)
+  assert_true(chain.length() > 0 && !chain.contains("pion_rc_inc"), "disjoint tag write must allow the borrow")
+  assert_true(j2_extract_fn(off, prefix).contains("pion_rc_inc"), "without OI the multi-hop read must retain")
   let f_rect = j2_extract_fn(ssa, "export function w $pion_fn_pos_rect_like(")
   assert_true(f_rect.length() > 0 && !f_rect.contains("pion_rc_inc") && !f_rect.contains("pion_rc_dec"), "pos_rect_like must have 0 RC ops:\n" + f_rect)
   let f_mask = j2_extract_fn(ssa, "export function w $pion_fn_pos_soft_mask(")
@@ -19166,7 +19184,8 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
     ("neg_loop_overwrite", "w"),
     ("neg_closure_cap", "l"),
     ("neg_mut_local_pre", "w"),
-    ("neg_two_mut_fields", "w"),
+    ("neg_replace_inner", "w"),
+    ("neg_replace_data", "w"),
     ("neg_two_direct_aliases", ""),
     ("neg_temp_scrut_own", "l"),
     ("neg_f3_req4_field_mut", "w"),

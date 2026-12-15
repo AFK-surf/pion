@@ -1640,3 +1640,114 @@ test "borrow_oi_builtin_call_pins_follow_release_effects" {
     )
   }
 }
+
+///|
+test "borrow_oi_field_chain_and_unbound_arm" {
+  let src =
+  #|pub struct Inner { pub mut data : String }
+  #|pub struct State {
+  #|  pub mut inner : Inner
+  #|  pub mut opt : Option[String]
+  #|  pub mut other : String
+  #|}
+  #|pub fn touch(s : State) -> Int {
+  #|  s.other = "updated"
+  #|  s.other.length()
+  #|}
+  #|pub fn chain(s : State) -> Int {
+  #|  let a = s.inner.data
+  #|  let n = touch(s)
+  #|  n + a.length()
+  #|}
+  #|pub fn replace_inner(s : State, b : Inner) -> Int {
+  #|  let a = s.inner.data
+  #|  s.inner = b
+  #|  a.length()
+  #|}
+  #|pub fn replace_data(s : State) -> Int {
+  #|  let a = s.inner.data
+  #|  s.inner.data = "new"
+  #|  a.length()
+  #|}
+  #|pub fn replace_root(s : State, b : State) -> Int {
+  #|  let mut x = s
+  #|  let a = x.inner.data
+  #|  x = b
+  #|  a.length() + x.other.length()
+  #|}
+  #|pub fn reset(s : State) -> Int {
+  #|  s.opt = None
+  #|  0
+  #|}
+  #|pub fn empty_arm(s : State) -> Int {
+  #|  match s.opt {
+  #|    Some(k) => k.length()
+  #|    None => reset(s)
+  #|  }
+  #|}
+  #|pub fn bound_arm(s : State) -> Int {
+  #|  match s.opt {
+  #|    Some(k) => { s.opt = None; k.length() }
+  #|    None => 0
+  #|  }
+  #|}
+  #|pub fn opaque_arm(s : State, f : (State) -> Int) -> Int {
+  #|  match s.opt {
+  #|    Some(k) => { let n = f(s); n + k.length() }
+  #|    None => 0
+  #|  }
+  #|}
+  #|pub fn collision(__const : State) -> Int {
+  #|  match __const.opt {
+  #|    Some(k) => { __const.opt = None; k.length() }
+  #|    None => 0
+  #|  }
+  #|}
+  #|pub fn exits(s : State) -> Int {
+  #|  match s.opt {
+  #|    Some(k) => { s.opt = None; return k.length() }
+  #|    None => return 0
+  #|  }
+  #|}
+  let cr = check_source_files_full("field_region", ["p.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  borrow_oi_set_enabled(false)
+  let off = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  borrow_oi_set_enabled(true)
+  let on = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  for nm in ["chain", "empty_arm"] {
+    let before = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(off, nm))
+    let after = borrow_oi_test_rc_ops(borrow_oi_test_fn_ssa(on, nm))
+    assert_true(after < before, nm + ": expected fewer retains and releases")
+  }
+  for nm in ["replace_inner", "replace_data", "replace_root", "bound_arm", "opaque_arm", "collision", "exits"] {
+    let body = borrow_oi_test_fn_ssa(on, nm)
+    assert_true(borrow_oi_test_count(body, "$pion_rc_inc(") > 0, nm + ": expected retain")
+  }
+  let pe = borrow_cert_test_pe(cr, "chain")
+  let b = pe.lfn.body
+  let i = borrow_cert_test_find(b.stmts, fn(s) {
+    s is LSLet(_, _, LField(LField(_, _, _, _), _, _, _))
+  })
+  assert_true(i >= 0, "expected a two-field projection")
+  let (tmp, path) = match b.stmts[i] {
+    LSLet(t, _, e) => (t, e)
+    _ => panic()
+  }
+  let q = borrow_cert_build_query(pe, b.stmts, i, b.stmts.length(), b.tail, tmp, path, FieldOrLocal, None, [], [], [])
+  assert_true(q.watched_fields.length() == 2, "both mutable fields must be watched")
+  for ty in [TOption(TError), TResult(TString, TParam("E"))] {
+    assert_true(borrow_oi_field_region(pe, b.stmts, i, b.stmts.length(), b.tail, tmp, LVar("s", ty), [], [], []) < 0, "unresolved projection")
+  }
+  let field = LField(LVar("s", TStruct("State", [])), "opt", TStruct("State", []), TOption(TString))
+  pe.ssa_vals.set("s", "%s")
+  let arms : Array[LArm] = []
+  let empty = LBlock::{ stmts: [], tail: None }
+  while arms.length() < 63 {
+    arms.push(LArm::{ pat: LPWild, body: empty })
+  }
+  let pat = LPOr([LPCtor("Option", "Some", [LPVar("x", TString)]), LPCtor("Option", "Some", [LPVar("x", TString)])])
+  let write = LSSetField("s", TStruct("State", []), ["opt"], [TStruct("State", [])], LVar("other", TOption(TString)))
+  arms.push(LArm::{ pat, body: LBlock::{ stmts: [write], tail: None } })
+  assert_true(bo_match_mut_field_anchor(pe, field, arms, "") is None, "late or-pattern binding must see the write")
+}

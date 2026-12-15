@@ -3,9 +3,9 @@
 # and for borrowed lets passed beside them:
 #   1. `fwd.pion`: the dev and `--release` SSA of every middle layer (`b_mid`,
 #      `b_top`, `s_mid`, `s_top`, `t_mid`, `t_top`, `f_mid`, `f_top`) holds no
-#      `pion_rc_inc` / `pion_rc_dec` and no temp `alloc8 8` slot, `--profile=rc`
-#      counts no increment per call (doubling the trip count adds none), and the
-#      checksums of both modes stay exact.
+#      `pion_rc_inc` / `pion_rc_dec` and no temp `alloc8 8` slot. Both modes
+#      keep the exact checksum. Across the whole program, `--profile=rc` counts
+#      1200 increments per 1000 iterations (1000 in m_mid and 200 in t_leaf).
 #   2. Adversarial aliasing / rebinding / field-overwrite matrix
 #      (`adversarial.pion`): exact checksum on dev, `--release` and Wasm32
 #      (dev + release), no use-after-free or leak under ASan/LSan (fail closed
@@ -83,12 +83,13 @@ if [ -f "$ROOT_DIR/out/libpionrt_prof.a" ] || [ -n "${PION_RT_PROF_LIB:-}" ]; th
 import json, sys
 a = json.load(open(sys.argv[1]))["rc"]
 b = json.load(open(sys.argv[2]))["rc"]
-# Per 1000 iterations: the scrutinee pin of `m_mid` (1000) and the retains of the
-# rebinding leaves (string every 7th call, struct field every 5th: 400). The
-# borrowed `aad` of `f_mid` and the match binding of `m_mid` beside `mut buf`
-# add none (they cost 2000 more before).
-assert b["inc"] - a["inc"] == 1400, f"expected 1400 increments per 1000 iterations: n=1000 {a}, n=2000 {b}"
-print(f"rc_mut_param_forward --profile=rc: OK (1400 inc per 1000 iterations; inc={a['inc']} at n=1000, {b['inc']} at n=2000)")
+# Per 1000 iterations, m_mid pins the scrutinee 1000 times because m_leaf
+# can overwrite ks.eng. Every fifth call to t_leaf retains the new slice
+# for st.buf (200). The receiver snapshot borrows st across b.slice and
+# the field store. Neither operation rebinds st. The string rebind in s_leaf,
+# the borrowed aad in f_mid and the match binding in m_mid add no increments.
+assert b["inc"] - a["inc"] == 1200, f"expected 1200 increments per 1000 iterations: n=1000 {a}, n=2000 {b}"
+print(f"rc_mut_param_forward --profile=rc: OK (1200 inc per 1000 iterations; inc={a['inc']} at n=1000, {b['inc']} at n=2000)")
 PY
 else
   echo "rc_mut_param_forward --profile=rc: SKIP (no libpionrt_prof.a)"
