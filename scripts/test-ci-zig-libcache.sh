@@ -263,10 +263,15 @@ for block in blocks:
     assert restore([newer]) == newer
     assert restore([legacy + "old"]) == legacy + "old"
     inputs = prefix.split("${{ ", 1)[1].split(" }}", 1)[0]
+    # Everything that picks the libraries Zig links: a change to any of them
+    # must move the key, or a main push reuses a queue run whose links were SKIPPED.
+    for need in ("scripts/ci-zig-libcache.py", "scripts/ci-cross-zig.sh",
+                 "compiler/src/cli/cross.pion", "compiler/src/cli/native_link.pion"):
+        assert "'%s'" % need in inputs, (need, inputs)
     guard = ("!(startsWith(steps.zigdigest.outputs.d, 'part-') && "
              "startsWith(steps.zigcache.outputs.cache-matched-key, format('%s{0}-full-', %s)))" % (legacy, inputs))
     assert guard in " ".join(text.split()), guard
-print("[PASS] Zig restore prefers full caches and guards against partial replacement")
+print("[PASS] Zig restore prefers full caches, guards against partial replacement and keys on every link input")
 PY
 echo "[PASS] Zig cache keys distinguish complete prep and E2E from partial fills"
 echo "[PASS] ci-zig-libcache self-test: PR skip, budgeted partial fill, completion, full hit without builds, same-libs link of a changed link line, internal linker lines, concurrent stores${ZHOST:+, deadline kill (SKIPPED after a cold build, else FAIL)}"

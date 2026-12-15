@@ -233,6 +233,7 @@ echo "=== [1/5] Windows ${WIN_ARCH} Environment & QBE (T_${WIN_QBE_T}) Build ===
 uname -a
 "$CC" --version | head -n 1
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
+[ -s "$OUT_DIR/qbe.exe" ] || { echo "FAIL: [1/5] build-qbe.sh exited 0 without producing $OUT_DIR/qbe.exe" >&2; exit 1; }
 
 seg_mark "[1/5] QBE build"
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="

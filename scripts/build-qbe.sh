@@ -123,23 +123,60 @@ if [ "$PWD" != "$ROOT_DIR" ]; then
 fi
 QBE_DIR=${QBE_DIR#"$ROOT_DIR"/}
 CONFIG_DIR=${BUILD_DIR#"$ROOT_DIR"/}
+# Compile in batches of at most QBE_JOBS background jobs (PION_QBE_JOBS
+# overrides it), waiting for each batch and checking every exit status.
+# MSYS2 / Cygwin: 8 at a time, since a fan-out of all 35 compilers there
+# (emulated on Windows ARM64) once left the script exiting 0 with no qbe.exe.
+# Elsewhere all at once: batches of 8 cost ~15% on a 4-core Linux runner.
+# shellcheck disable=SC2086 # split the source list on purpose
+set -- $SRCS
+case "$OS" in
+    *MINGW*|*MSYS*|*CYGWIN*|*_NT-*) QBE_JOBS=${PION_QBE_JOBS:-8} ;;
+    *)                              QBE_JOBS=${PION_QBE_JOBS:-$#} ;;
+esac
+case "$QBE_JOBS" in
+    ""|*[!0-9]*|0*) echo "FAIL: build-qbe.sh: PION_QBE_JOBS must be a positive integer without leading zeros (got '$QBE_JOBS')" >&2; exit 1 ;;
+esac
+# More jobs than sources is one batch; a long number would overflow `[ -ge ]`.
+if [ "${#QBE_JOBS}" -gt 4 ] || [ "$QBE_JOBS" -gt "$#" ]; then
+    QBE_JOBS=$#
+fi
 PIDS=""
+NJOBS=0
+qbe_wait_batch() {
+    failed=""
+    for job in $PIDS; do
+        wait "${job%%:*}" || failed="$failed ${job#*:}.c"
+    done
+    PIDS=""
+    NJOBS=0
+    if [ -n "$failed" ]; then
+        echo "FAIL: build-qbe.sh: compiling$failed failed" >&2
+        exit 1
+    fi
+}
 set --
 for s in $SRCS; do
     obj="$BUILD_DIR/$s.o"
     set -- "$@" "$obj"
+    rm -f "$obj"
     if [ "$s" = "main" ] && [ -n "$QBE_ID_DEF" ]; then
         "$COMPILE_CC" -std=c99 -O2 "$QBE_ID_DEF" -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     else
         "$COMPILE_CC" -std=c99 -O2 -I"$CONFIG_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
     fi
-    PIDS="$PIDS $!"
+    PIDS="$PIDS $!:$s"
+    NJOBS=$((NJOBS + 1))
+    if [ "$NJOBS" -ge "$QBE_JOBS" ]; then
+        qbe_wait_batch
+    fi
 done
-for pid in $PIDS; do
-    wait "$pid"
-done
+qbe_wait_batch
 cd "$CALLER_DIR"
 PATH=$CALLER_PATH
+for obj in "$@"; do
+    [ -s "$obj" ] || { echo "FAIL: build-qbe.sh: $obj missing after its compile exited 0" >&2; exit 1; }
+done
 
 QBE_IS_CL=0
 QBE_LINK_FLAGS=""
@@ -154,12 +191,19 @@ case "$OS" in
         ;;
 esac
 
+# The file the link writes: cl appends .exe to an /Fe: name without an extension.
+QBE_OUT=$OUT_BIN
 if [ "$QBE_IS_CL" -eq 1 ]; then
-    "$CC" -O2 "$@" "/Fe:$OUT_BIN" /link /STACK:16777216
-else
-    "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$OUT_BIN"
+    case "${OUT_BIN##*/}" in *.*) ;; *) QBE_OUT="$OUT_BIN.exe" ;; esac
 fi
+rm -f "$QBE_OUT"
+if [ "$QBE_IS_CL" -eq 1 ]; then
+    "$CC" -O2 "$@" "/Fe:$QBE_OUT" /link /STACK:16777216
+else
+    "$CC" -O2 "$@" $QBE_LINK_FLAGS -o "$QBE_OUT"
+fi
+[ -s "$QBE_OUT" ] || { echo "FAIL: build-qbe.sh: $QBE_OUT missing after link" >&2; exit 1; }
 
 T1=$(now_ms)
-SIZE="$(wc -c < "$OUT_BIN" | tr -d ' ')"
-echo "Built $OUT_BIN (default target: $DEFTGT) in $((T1 - T0)) ms, size: $SIZE bytes"
+SIZE="$(wc -c < "$QBE_OUT" | tr -d ' ')"
+echo "Built $QBE_OUT (default target: $DEFTGT, -j $QBE_JOBS) in $((T1 - T0)) ms, size: $SIZE bytes"

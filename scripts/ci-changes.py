@@ -22,7 +22,9 @@ means "everything runs, no stress loops".
       and Linux ARM64 jobs to the merge queue when PION_MERGE_QUEUE=on.
   python3 scripts/ci-changes.py check-workflow <ci.yml>
       on.push.paths-ignore lists exactly the patterns of scripts/ci-ignored-paths.txt,
-      in order; pull_request and merge_group carry no path filter.
+      in order; pull_request and merge_group carry no path filter; every cross-zig
+      cache key hashes the same files, ZIG_KEY_INPUTS among them, and the `changes`
+      sparse checkout holds every file PION_CACHE_PREFIXES hashes.
   python3 scripts/ci-changes.py self-test
 """
 import os, re, subprocess, sys, tempfile
@@ -230,7 +232,65 @@ def cache_prefix_errors(text):
             or sum(p.startswith("cross-zig-") for p in producers) != 3):
         return ["changes.PION_CACHE_PREFIXES must match the three Zig and one wasmi producer keys "
                 "(declared %r, produced %r)" % (declared, producers)]
+    return zig_key_input_errors(text) + sparse_checkout_errors(changes[1], declared)
+
+
+def hashed_files(line):
+    """The quoted paths of every hashFiles(...) on one line (GitHub expression
+    function names are case-insensitive)."""
+    return [tuple(re.findall(r"'([^']*)'", m[1])) for m in re.finditer(r"hashFiles\(([^)]*)\)", line, re.I)]
+
+
+def sparse_checkout_errors(job, declared):
+    """`changes` hashes PION_CACHE_PREFIXES from a sparse checkout: a file the
+    checkout leaves out hashes as nothing there but as its content in the
+    producer jobs, so the prefixes never match and a main push never reuses.
+    Every hashed file must be covered by a non-cone pattern (`/a/b` exact,
+    `/dir/` a prefix)."""
+    m = re.search(r"^          sparse-checkout: \|\n((?:            .+\n)+)", job, re.M)
+    if not m or not re.search(r"^          sparse-checkout-cone-mode: false$", job, re.M):
+        return ["changes must check out a non-cone sparse-checkout list (it hashes PION_CACHE_PREFIXES from it)"]
+    pats = [l.strip().lstrip("/") for l in m[1].splitlines()]
+
+    def covered(path):
+        return any(path.startswith(p) if p.endswith("/") else path == p for p in pats)
+
+    files = sorted({f for line in declared for args in hashed_files(line) for f in args})
+    missing = [f for f in files if not covered(f)]
+    if missing:
+        return ["changes' sparse-checkout leaves out %s, which PION_CACHE_PREFIXES hashes: its prefixes "
+                "would never match the producers' keys" % ", ".join(missing)]
     return []
+
+
+# What decides a Zig cross link: the wrapper and driver scripts, the
+# cross-toolchain table (cross.pion) and the link line pionc emits, with the
+# libraries Zig builds (native_link.pion). A change to any of them must move
+# every cross-zig key, or a main push finds the old `full-` entries still warm
+# and reuses a queue run whose new links were SKIPPED (PION_CI_ZIG_MISS=skip).
+ZIG_KEY_INPUTS = ("scripts/ci-zig-libcache.py", "scripts/ci-cross-zig.sh",
+                  "compiler/src/cli/cross.pion", "compiler/src/cli/native_link.pion")
+
+
+def zig_key_input_errors(text):
+    """Every hashFiles(...) on a cross-zig key line (cache keys, restore-keys,
+    the `if:` guards, PION_CACHE_PREFIXES) hashes the same list, and that
+    list holds every ZIG_KEY_INPUTS path."""
+    lists = []
+    for line in text.splitlines():
+        if "cross-zig-" in line and not line.lstrip().startswith("#"):
+            lists += hashed_files(line)
+    if not lists:
+        return ["no cross-zig key hashes its inputs with hashFiles(...)"]
+    errs = []
+    if len(set(lists)) != 1:
+        errs.append("cross-zig keys hash different file lists: %r" % sorted(set(lists)))
+    for args in sorted(set(lists)):
+        missing = [p for p in ZIG_KEY_INPUTS if p not in args]
+        if missing:
+            errs.append("a cross-zig key's hashFiles(%s) misses %s: a change there would reuse a queue run "
+                        "whose Zig links were SKIPPED" % (", ".join(args), ", ".join(missing)))
+    return errs
 
 
 def check_workflow(path):
@@ -252,7 +312,7 @@ def check_workflow(path):
         print("FAIL: ci-changes: " + e)
     if errs:
         sys.exit(1)
-    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; cache producers match discovery; the verdict runs first in ci-required" % path)
+    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; cache producers match discovery, hash every Zig link input and are in changes' sparse checkout; the verdict runs first in ci-required" % path)
 
 
 def self_test():
@@ -350,12 +410,25 @@ def self_test():
             bad += 1
             print("FAIL: ci-changes self-test: step order (%s) -> %s" % (name, got))
     # A version or input change on just one side must not silently skip a cold producer.
-    zig = ["cross-zig-%s-${{ hashFiles('a', 'b') }}-" % group for group in ("x64-prep", "x64-e2e", "arm64-prep")]
+    zig_in = ", ".join("'%s'" % p for p in ZIG_KEY_INPUTS)
+    zig = ["cross-zig-%s-${{ hashFiles(%s) }}-" % (group, zig_in) for group in ("x64-prep", "x64-e2e", "arm64-prep")]
     wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
-    wf = "  changes:\n          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi])
+    sparse = "          sparse-checkout-cone-mode: false\n          sparse-checkout: |\n            /scripts/\n" \
+        "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/native_link.pion\n            /lock\n"
+    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi])
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
     wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
-    for sample, want_errors in ((wf, False), (wf.replace("'a', 'b'", "'b', 'a'", 1), True),
+    swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
+                             "'scripts/ci-cross-zig.sh', 'scripts/ci-zig-libcache.py'")
+    no_link = zig_in.replace(", 'compiler/src/cli/native_link.pion'", "")
+    for sample, want_errors in ((wf, False), (wf.replace(zig_in, swapped, 1), True),
+                                (wf.replace(zig_in, no_link), True),
+                                (wf.replace(zig_in, no_link, 1), True),
+                                (wf.replace("            /compiler/src/cli/native_link.pion\n", ""), True),
+                                (wf.replace("            /scripts/\n", "            /scripts/ci-cross-zig.sh\n"), True),
+                                (wf.replace("            /lock\n", ""), True),
+                                (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/native_link.pion'", "", 1), True),
+                                (wf.replace("  build:\n", "  build:\n      # cross-zig-x-${{ hashFiles('a') }}-\n"), False),
                                 (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), True),
                                 (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True)):
         if bool(cache_prefix_errors(sample)) != want_errors:
@@ -411,7 +484,7 @@ def self_test():
         print("FAIL: ci-changes self-test: pull_request path filter not detected")
     if bad:
         sys.exit(1)
-    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 4 + 3 + 2))
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 5 + len(win_cases) + len(arm64_cases) + 3 + 11 + 3 + 2))
 
 
 def main(argv):
