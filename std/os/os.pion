@@ -231,7 +231,7 @@ pub fn exit_code_for_signal(sig : Int) -> Int {
 /// returns fully free native slab pages in the shared pool and those visible
 /// to the calling thread back to the OS (the shared pool is trimmed even when
 /// the calling thread has never allocated a slab object), drains the bounded
-/// Apple large-VM reuse cache (`> 256 KiB`), releases the calling thread's
+/// Linux / macOS large-VM reuse cache (`> 256 KiB`), releases the calling thread's
 /// medium-block cache (`<= 256 KiB`) back to the underlying C allocator
 /// (`free`, which may retain it in its own heap), and advances the global
 /// cross-thread trim epoch so other live threads lazily flush their TLS
@@ -285,6 +285,21 @@ fn trim_thread_memory_impl() -> Unit {
 /// trim while mapped pages follow later allocations. Even then one gap only
 /// hints at sparse pinning and does not rule out growth alongside it: compare
 /// `slab_live_bytes` across successive post-trim snapshots for the trend.
+///
+/// `med_live_bytes` is exact at the call: bytes of medium blocks (over 1 KiB,
+/// up to 256 KiB, counted at their 2 KiB..256 KiB tier size) allocated and not
+/// yet freed, in every thread; a freed block a thread keeps for reuse moves to
+/// `med_cached_bytes`.
+/// `large_live_bytes` is exact at the call: mapped bytes (rounded to 16 KiB or
+/// the OS page, with a 16-byte prefix) of the blocks over 256 KiB allocated and not yet freed.
+/// `large_cached_bytes` is the mapped bytes of freed large blocks the runtime
+/// keeps for reuse (at most 4 blocks of up to 16 MiB each); `trim_memory`
+/// unmaps them and it reads `0` right after.
+/// Both large fields are `0` where large blocks come from the C allocator
+/// instead (Windows, runtimes built with allocator overrides).
+/// A snapshot is not atomic across fields, except that a large block moving
+/// between the reuse cache and live use counts in exactly one of
+/// `large_live_bytes` and `large_cached_bytes`.
 pub struct AllocatorStats {
   slab_mapped_pages : Int64
   slab_chunk_bytes : Int64
@@ -296,6 +311,9 @@ pub struct AllocatorStats {
   slab_advised_bytes : Int64
   slab_live_bytes : Int64
   slab_live_objects : Int64
+  med_live_bytes : Int64
+  large_live_bytes : Int64
+  large_cached_bytes : Int64
 }
 
 /// Returns a point-in-time snapshot of runtime allocator state via
@@ -307,8 +325,8 @@ pub fn allocator_stats(w : World) -> AllocatorStats {
 }
 
 fn allocator_stats_impl() -> AllocatorStats {
-  let buf = ptr_alloc(80L)
-  c_os_rt_allocator_stats(buf, 10)
+  let buf = ptr_alloc(104L)
+  c_os_rt_allocator_stats(buf, 13)
   let stats = AllocatorStats::{
     slab_mapped_pages: ptr_read_i64(buf, 0L),
     slab_chunk_bytes: ptr_read_i64(buf, 8L),
@@ -320,6 +338,9 @@ fn allocator_stats_impl() -> AllocatorStats {
     slab_advised_bytes: ptr_read_i64(buf, 56L),
     slab_live_bytes: ptr_read_i64(buf, 64L),
     slab_live_objects: ptr_read_i64(buf, 72L),
+    med_live_bytes: ptr_read_i64(buf, 80L),
+    large_live_bytes: ptr_read_i64(buf, 88L),
+    large_cached_bytes: ptr_read_i64(buf, 96L),
   }
   ptr_free(buf)
   stats

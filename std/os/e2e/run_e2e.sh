@@ -43,7 +43,7 @@ fi
 # stubs of runtime/pion_wasm_rt.mjs (all zero, no classes).
 if command -v node > /dev/null 2>&1; then
   WASM_OUT=$("$PIONC" run --target wasm32 "$ROOT_DIR/std/os/e2e/wasm_alloc" | tr -d '\r')
-  if [ "$WASM_OUT" != "wasm alloc stats 0 0 0 0 0 classes 0" ]; then
+  if [ "$WASM_OUT" != "wasm alloc stats 0 0 0 0 0 0 0 0 classes 0" ]; then
     echo "FAIL: std/os allocator stats on wasm32: '$WASM_OUT'" >&2
     exit 1
   fi

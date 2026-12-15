@@ -1404,8 +1404,10 @@ void pion_prof_on_retire(void *obj, size_t alloc_bytes, uint16_t type_tag,
     tls_prof_in_hook = 1;
     if (is_large) {
         size_t tracked = pion_prof_large_take(obj);
-        if (tracked > 0) {
-            alloc_bytes = tracked;
+        if (tracked > 0) alloc_bytes = tracked;
+        /* is_large == 2: a large-VM block, whose reserved bytes the runtime
+         * takes off when it unmaps the block (it may stay cached). */
+        if (tracked > 0 && is_large == 1) {
             uint64_t cur = atomic_load_explicit(&g_reserved_bytes, memory_order_relaxed);
             for (;;) {
                 uint64_t next = (cur >= (uint64_t)tracked) ? (cur - (uint64_t)tracked) : 0ULL;

@@ -656,6 +656,49 @@ static int run_sub_slab_trim(void) {
     return 0;
 }
 
+/* Large-VM blocks (> 256 KiB on Linux / macOS) count as reserved from mmap to
+ * munmap: a freed block kept in the 4-slot reuse cache still counts, a reuse
+ * does not count again, eviction and pion_rt_trim() take it off. */
+static const uint32_t g_lvm_payloads[5] = {300000u, 400000u, 500000u, 600000u, 700000u};
+
+static uint64_t lvm_reserved_for(uint32_t payload) {
+    uint64_t pg = 16384u;
+#ifdef __linux__
+    long os_pg = sysconf(_SC_PAGESIZE);
+    if (os_pg > 16384 && (os_pg & (os_pg - 1)) == 0) pg = (uint64_t)os_pg;
+#endif
+    return ((uint64_t)sizeof(PionHeader) + payload + 16u + pg - 1u) & ~(pg - 1u);
+}
+
+/* Freed into the cache, then reused by a same-size allocation. */
+static int run_sub_lvm_cached(void) {
+    void *a = pion_alloc(g_lvm_payloads[0], PION_TAG_STRUCT, NULL);
+    uintptr_t addr = (uintptr_t)a;
+    pion_rc_dec(a);
+    void *b = pion_alloc(g_lvm_payloads[0], PION_TAG_STRUCT, NULL);
+    assert((uintptr_t)b == addr);
+    pion_rc_dec(b);
+    return 0;
+}
+
+/* Five live blocks freed in order: the first freed is evicted by the fifth. */
+static int run_sub_lvm_evict(void) {
+    void *blocks[5];
+    for (int i = 0; i < 5; i++) blocks[i] = pion_alloc(g_lvm_payloads[i], PION_TAG_STRUCT, NULL);
+    for (int i = 0; i < 5; i++) pion_rc_dec(blocks[i]);
+    return 0;
+}
+
+/* Two cached blocks drained by pion_rt_trim(). */
+static int run_sub_lvm_trim(void) {
+    void *a = pion_alloc(g_lvm_payloads[0], PION_TAG_STRUCT, NULL);
+    void *b = pion_alloc(g_lvm_payloads[1], PION_TAG_STRUCT, NULL);
+    pion_rc_dec(a);
+    pion_rc_dec(b);
+    pion_rt_trim();
+    return 0;
+}
+
 /* ============================================================================
  * Sub-test 4: Window control (pause / resume / reset)
  * ============================================================================ */
@@ -827,6 +870,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-retained-window") == 0) return run_sub_retained_window();
         if (strcmp(argv[1], "--sub-slab-trim") == 0) return run_sub_slab_trim();
         if (strcmp(argv[1], "--sub-window") == 0) return run_sub_window();
+        if (strcmp(argv[1], "--sub-lvm-cached") == 0) return run_sub_lvm_cached();
+        if (strcmp(argv[1], "--sub-lvm-evict") == 0) return run_sub_lvm_evict();
+        if (strcmp(argv[1], "--sub-lvm-trim") == 0) return run_sub_lvm_trim();
         if (strcmp(argv[1], "--sub-env") == 0) return run_sub_env();
         if (strcmp(argv[1], "--sub-panic") == 0) return run_sub_panic();
         if (strcmp(argv[1], "--sub-sites") == 0) return run_sub_sites();
@@ -1062,7 +1108,30 @@ int main(int argc, char **argv) {
            hw_one.hw_counters_ok, hw_one.hw_instructions, hw_one.hw_cycles,
            hw_two.hw_instructions);
 
-    printf("ALL 13/13 test_prof CHECKS PASSED\n");
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        uint64_t r[5];
+        for (int i = 0; i < 5; i++) r[i] = lvm_reserved_for(g_lvm_payloads[i]);
+        snprintf(path, sizeof(path), "/tmp/pion_prof_lvm_%ld.raw", (long)getpid());
+        unlink(path);
+        run_child(argv[0], "--sub-lvm-cached", path, "2", "997", "1", "1", 0);
+        parse_prof_file(path, &p);
+        assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == 2 && p.tag_free_cnt[PION_TAG_STRUCT] == 2);
+        assert(p.reserved_bytes == r[0] && p.peak_reserved_bytes == r[0]);
+        unlink(path);
+        run_child(argv[0], "--sub-lvm-evict", path, "2", "997", "1", "1", 0);
+        parse_prof_file(path, &p);
+        assert(p.peak_reserved_bytes == r[0] + r[1] + r[2] + r[3] + r[4]);
+        assert(p.reserved_bytes == r[1] + r[2] + r[3] + r[4]);
+        unlink(path);
+        run_child(argv[0], "--sub-lvm-trim", path, "2", "997", "1", "1", 0);
+        parse_prof_file(path, &p);
+        assert(p.peak_reserved_bytes == r[0] + r[1] && p.reserved_bytes == 0);
+        unlink(path);
+        printf("[14/14] large-VM reserved bytes: cached blocks stay reserved, reuse not recounted, evict + trim release: PASS\n");
+    }
+#endif
+    printf("ALL 14/14 test_prof CHECKS PASSED\n");
     return 0;
 }
 

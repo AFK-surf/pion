@@ -31,6 +31,8 @@ void pion_prof_thread_init(void);
 /* Internal runtime hooks (invoked from pion_rt.c only under #ifdef PION_PROF) */
 void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
                         uint16_t type_tag, void *drop_fn, int is_large);
+/* is_large: 0 slab / medium, 1 large block whose reserved bytes leave here,
+ * 2 large-VM block (reserved bytes leave when the runtime unmaps it). */
 void pion_prof_on_retire(void *obj, size_t alloc_bytes, uint16_t type_tag,
                          void *drop_fn, int is_large);
 void pion_prof_on_backing_alloc(void *ptr, size_t bytes);

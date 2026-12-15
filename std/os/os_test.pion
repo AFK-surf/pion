@@ -230,3 +230,61 @@ test "allocator_stats live and advised slab bytes match allocator_slab_class_sta
     debug_assert(allocator_slab_class_stats_impl().length() == 0, "non-slab class stats empty")
   }
 }
+
+test "allocator_stats med_live_bytes and large live and cached bytes" {
+  trim_memory_impl()
+  let s0 = allocator_stats_impl()
+  if s0.slab_chunk_bytes == 65536L {
+    debug_assert(s0.med_cached_bytes == 0L && s0.large_cached_bytes == 0L, "caches empty after trim_memory")
+    let held = 4L * (8192L + 65536L)
+    let meds : Array[Bytes] = Array::with_capacity(8)
+    let mut j = 0
+    while j < 4 {
+      meds.push(Bytes::new(8192))
+      meds.push(Bytes::new(65536))
+      j = j + 1
+    }
+    let s1 = allocator_stats_impl()
+    debug_assert(s1.med_live_bytes >= s0.med_live_bytes + held, "held medium blocks count as live")
+    meds.clear()
+    let s2 = allocator_stats_impl()
+    debug_assert(s2.med_live_bytes + held <= s1.med_live_bytes, "freed medium blocks leave med_live_bytes")
+    debug_assert(s2.med_cached_bytes >= s1.med_cached_bytes + held, "freed medium blocks wait in the cache")
+    trim_memory_impl()
+    debug_assert(allocator_stats_impl().med_cached_bytes == 0L, "trim_memory empties the medium cache")
+    if is_windows() {
+      debug_assert(s1.large_live_bytes == 0L && s2.large_cached_bytes == 0L, "no large-VM on Windows")
+    } else {
+      let bigs : Array[Bytes] = Array::with_capacity(2)
+      bigs.push(Bytes::new(524288))
+      bigs.push(Bytes::new(2097152))
+      let s3 = allocator_stats_impl()
+      debug_assert(s3.large_live_bytes >= s0.large_live_bytes + 524288L + 2097152L, "held large blocks are live")
+      debug_assert(s3.large_cached_bytes == 0L, "nothing cached while held")
+      bigs.clear()
+      let s4 = allocator_stats_impl()
+      debug_assert(s4.large_live_bytes == s0.large_live_bytes, "freed large blocks leave large_live_bytes")
+      debug_assert(s4.large_cached_bytes == s3.large_live_bytes - s0.large_live_bytes, "freed large blocks are cached")
+      let again = Bytes::new(524288)
+      debug_assert(again[524287] == 0.to_byte(), "a reused large block reads zero")
+      let s5 = allocator_stats_impl()
+      debug_assert(s5.large_cached_bytes < s4.large_cached_bytes, "same-size allocation reuses a cached block")
+      debug_assert(
+        s5.large_live_bytes - s0.large_live_bytes == s4.large_cached_bytes - s5.large_cached_bytes,
+        "the reused block moves from cached to live",
+      )
+      let huge : Array[Bytes] = Array::with_capacity(1)
+      huge.push(Bytes::new(20971520))
+      debug_assert(allocator_stats_impl().large_live_bytes >= s5.large_live_bytes + 20971520L, "20 MiB block live")
+      huge.clear()
+      let s6 = allocator_stats_impl()
+      debug_assert(s6.large_live_bytes == s5.large_live_bytes, "freed 20 MiB block leaves large_live_bytes")
+      debug_assert(s6.large_cached_bytes == s5.large_cached_bytes, "a block over 16 MiB is unmapped, not cached")
+      debug_assert(again.length() == 524288, "reused block still alive")
+      trim_memory_impl()
+      debug_assert(allocator_stats_impl().large_cached_bytes == 0L, "trim_memory unmaps the large cache")
+    }
+  } else {
+    debug_assert(s0.med_live_bytes == 0L && s0.large_live_bytes == 0L && s0.large_cached_bytes == 0L, "non-slab stats zero")
+  }
+}
