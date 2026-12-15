@@ -847,6 +847,24 @@ uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char
     return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
 }
 
+/* The overlapped `c_sources` runner needs a reapable child: on Windows the
+ * driver compiles `c_sources` after the package DAG instead. */
+int64_t pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
+                                    const char *res_path, const char *parent_pid_str) {
+    (void)exe; (void)spec_path; (void)res_path; (void)parent_pid_str;
+    return -1;
+}
+
+int32_t pion_cli_wait_cstub_runner(int64_t pid, int32_t terminate) {
+    (void)pid; (void)terminate;
+    return -1;
+}
+
+int32_t pion_cli_watch_parent_pgroup(int64_t parent_fd) {
+    (void)parent_fd;
+    return -1;
+}
+
 int64_t pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
                                  const char *res_path, const char *expected_fp,
                                  const char *parent_pid_str) {
@@ -2344,14 +2362,196 @@ int64_t pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
     return (int64_t)pid;
 }
 
+/* The overlapped `c_sources` runner (`pionc --internal-cstub-runner`): at
+ * most one at a time. It leads a process group of its own, which every
+ * compiler it starts joins, so the group can be killed as a whole. Its
+ * outcome travels in a result file. The DAG's `pion_cli_wait_any_ws_worker`
+ * may see it exit first: it then reaps it through `pion_cli_cstub_reap`
+ * (recording the status), so no pid is waited on or signalled after reaping. */
+static pid_t   g_cstub_pid = 0;
+static int     g_cstub_reaped = 0;
+static int32_t g_cstub_status = -1;
+/* Write end of the runner's parent-death pipe: only this process holds it
+ * (close-on-exec, closed in fork workers), so the runner reads EOF as soon as
+ * this process is gone, however it ended. */
+static int     g_cstub_pipe_w = -1;
+
+static void pion_cli_cstub_close_pipe(void) {
+    if (g_cstub_pipe_w >= 0) {
+        close(g_cstub_pipe_w);
+        g_cstub_pipe_w = -1;
+    }
+}
+
+static int32_t pion_cli_decode_status(int status) {
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
+    return 1;
+}
+
+/* Reaps the runner. With `kill_group`, or when it ended other than by exit 0
+ * (it may have left compilers running), kills its process group first, while
+ * the unreaped runner still holds the group's id. */
+static void pion_cli_cstub_reap(int kill_group) {
+    pid_t pid = g_cstub_pid;
+    if (pid <= 1 || g_cstub_reaped) return;
+    if (!kill_group) {
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        int r;
+        do {
+            r = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT);
+        } while (r != 0 && errno == EINTR);
+        if (r != 0 && errno == ECHILD) {
+            g_cstub_reaped = 1;
+            g_cstub_status = -1;
+            pion_cli_cstub_close_pipe();
+            return;
+        }
+        /* Another waitid failure: reap it below without the peek. */
+        kill_group = r == 0 && !(si.si_code == CLD_EXITED && si.si_status == 0);
+    }
+    if (kill_group) (void)kill(-pid, SIGKILL);
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    g_cstub_reaped = 1;
+    g_cstub_status = w == pid ? pion_cli_decode_status(status) : -1;
+    pion_cli_cstub_close_pipe();
+}
+
+int64_t pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
+                                    const char *res_path, const char *parent_pid_str) {
+    if (!exe || !*exe || !spec_path || !res_path || !parent_pid_str) return -1;
+    if (g_cstub_pid > 0) return -1;
+    /* The runner inherits the read end (not close-on-exec); the write end
+     * stays here alone. */
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    char fd_str[24];
+    snprintf(fd_str, sizeof fd_str, "%d", pfd[0]);
+    char *argv[11];
+    argv[0] = (char *)exe;
+    argv[1] = (char *)"--internal-cstub-runner";
+    argv[2] = (char *)"--spec";
+    argv[3] = (char *)spec_path;
+    argv[4] = (char *)"--result";
+    argv[5] = (char *)res_path;
+    argv[6] = (char *)"--parent-pid";
+    argv[7] = (char *)parent_pid_str;
+    argv[8] = (char *)"--parent-fd";
+    argv[9] = fd_str;
+    argv[10] = NULL;
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    int err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    if (err == 0) err = posix_spawnattr_setpgroup(&attr, 0);
+    pid_t pid = 0;
+    if (err == 0) err = posix_spawn(&pid, exe, NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    close(pfd[0]);
+    if (err != 0 || pid <= 1) {
+        close(pfd[1]);
+        return -1;
+    }
+    g_cstub_pipe_w = pfd[1];
+    g_cstub_pid = pid;
+    g_cstub_reaped = 0;
+    g_cstub_status = -1;
+    return (int64_t)pid;
+}
+
+/* Waits for the runner `pid` (the one `pion_cli_spawn_cstub_runner` started)
+ * and returns its exit code (128 + signal), or -1. `terminate` first kills
+ * its process group: the runner and every compiler it started. */
+int32_t pion_cli_wait_cstub_runner(int64_t pid, int32_t terminate) {
+    if (pid <= 1 || g_cstub_pid <= 1 || (pid_t)pid != g_cstub_pid) return -1;
+    pion_cli_cstub_reap(terminate != 0);
+    int32_t st = g_cstub_status;
+    g_cstub_pid = 0;
+    g_cstub_reaped = 0;
+    g_cstub_status = -1;
+    return st;
+}
+
+static void *pion_cli_parent_pipe_watch_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    char b;
+    ssize_t n;
+    do {
+        n = read(fd, &b, 1);
+    } while (n < 0 && errno == EINTR);
+    /* EOF (or a broken pipe): the parent is gone. Take the whole process
+     * group, this runner and every compiler it started, down with it. */
+    pid_t self = getpid();
+    if (self > 1 && getpgrp() == self) (void)kill(-self, SIGKILL);
+    _exit(86);
+    return NULL;
+}
+
+/* In the runner: `parent_fd` is the read end of the parent-death pipe
+ * (`pion_cli_spawn_cstub_runner`). Marks it close-on-exec (no compiler
+ * inherits it) and watches it on a thread; 0, or -1 when this process does
+ * not lead its own process group or the watch cannot start. */
+int32_t pion_cli_watch_parent_pgroup(int64_t parent_fd) {
+    pid_t self = getpid();
+    if (parent_fd < 0 || parent_fd > INT32_MAX || self <= 1 || getpgrp() != self) return -1;
+    int fd = (int)parent_fd;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) return -1;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, pion_cli_parent_pipe_watch_thread, (void *)(intptr_t)fd);
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
+}
+
 int64_t pion_cli_wait_any_ws_worker(void) {
     if (g_ws_posix_count <= 0) return -1;
     for (;;) {
+        pid_t target = -1;
+        if (g_cstub_pid > 1 && !g_cstub_reaped) {
+            /* Peek first and reap exactly the child seen: the runner is
+             * reaped only through `pion_cli_cstub_reap`. */
+            siginfo_t si;
+            memset(&si, 0, sizeof si);
+            if (waitid(P_ALL, 0, &si, WEXITED | WNOWAIT) != 0) {
+                if (errno == EINTR) continue;
+                if (errno == ECHILD) return -1;
+                /* Another waitid failure: wait for a registered worker
+                 * only, never for the runner. */
+                target = g_ws_posix_pids[0];
+            } else if (si.si_pid == g_cstub_pid) {
+                pion_cli_cstub_reap(0);
+                continue;
+            } else if (si.si_pid > 0) {
+                target = si.si_pid;
+            }
+        }
         int status = 0;
-        pid_t w = waitpid(-1, &status, 0);
+        pid_t w = waitpid(target, &status, 0);
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
+        }
+        if (g_cstub_pid > 1 && !g_cstub_reaped && w == g_cstub_pid) {
+            /* Reaped here after all: record it, no signal may follow. */
+            g_cstub_reaped = 1;
+            g_cstub_status = pion_cli_decode_status(status);
+            pion_cli_cstub_close_pipe();
+            continue;
         }
         for (int i = 0; i < g_ws_posix_count; i++) {
             if (g_ws_posix_pids[i] == w) {
@@ -2457,6 +2657,8 @@ int64_t pion_cli_fork_worker(void) {
     if (fflush(NULL) == EOF) return -1;
     pid_t pid = fork();
     if (pid == 0) {
+        /* Only the parent may hold the runner's parent-death pipe. */
+        pion_cli_cstub_close_pipe();
         /* A closed event pipe reaches the worker as EPIPE. Keep the
          * parent's signal disposition unchanged. */
         struct sigaction sa = {0};
