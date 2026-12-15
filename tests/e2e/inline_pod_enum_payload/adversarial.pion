@@ -1,0 +1,338 @@
+// Concrete enums store 2..=8-word 0-RC `val struct` fields inline in their payload:
+// construction, patterns (nested, or-patterns, guards, `is`), escapes out of an arm,
+// drops of RC fields at shifted offsets, `==`, constants, deep freeze, and the
+// layouts that stay boxed (generic enums, > 8 words, RC fields, non-`val` structs),
+// and a custom `impl Eq` of an inline field that retains or stores `self`.
+#derive(Eq)
+pub val struct K2 {
+  a : Int64
+  b : Int64
+}
+
+#derive(Eq)
+pub val struct K4 {
+  w0 : UInt64
+  w1 : UInt64
+  w2 : UInt64
+  w3 : UInt64
+}
+
+#derive(Eq)
+pub val struct K8 {
+  a : Int64
+  b : Int64
+  c : Int64
+  d : Int64
+  e : Int64
+  f : Int64
+  g : Int64
+  h : Int64
+}
+
+#derive(Eq)
+pub val struct Mix {
+  f : Double
+  i : Int
+  b : Bool
+  u : UInt64
+}
+
+#derive(Eq)
+pub val struct Big {
+  a : Int64
+  b : Int64
+  c : Int64
+  d : Int64
+  e : Int64
+  f : Int64
+  g : Int64
+  h : Int64
+  i : Int64
+}
+
+#derive(Eq)
+pub val struct WithStr {
+  s : String
+  n : Int
+}
+
+#derive(Eq)
+pub struct Plain {
+  x : Int
+  y : Int
+}
+
+#derive(Eq)
+pub enum V {
+  Unit
+  Small(K2)
+  Mixed(String, K4, Bytes, K4)
+  Wide(K8, Array[Int], K8)
+  Floaty(Mix, Int)
+  Fallback(Big, WithStr, Plain)
+  Pair(K4, K4)
+}
+
+pub enum T2 {
+  P(K4, K4)
+  M(String, K4, K4)
+}
+
+pub enum Boxed[T] {
+  One(T)
+  Two(T, T)
+}
+
+pub struct Holder {
+  mut keys : Array[K4]
+  mut last : Option[K4]
+}
+
+let CK : V = V::Small(K2::{ a: 7L, b: -9L })
+
+// A custom `impl Eq` on an inline field gets real objects: it may wrap `self`
+// (`Some(self)` retains and releases it) or store it past the enums' lifetime.
+pub val struct EqKey {
+  a : Int64
+  b : Int64
+  c : Int64
+}
+
+pub struct Box1 {
+  k : EqKey
+}
+
+let SAVED : Mutex[Option[Box1]] = Mutex::new(None)
+let EQ_CALLS : AtomicInt = AtomicInt::new(0)
+
+impl Eq for EqKey {
+  fn equal(self : EqKey, other : EqKey) -> Bool {
+    let wrapped = Some(self)
+    let _ = EQ_CALLS.fetch_add(1)
+    if self.a == 13L {
+      let _ = SAVED.lock()
+      SAVED.set(Some(Box1::{ k: self }))
+      SAVED.unlock()
+    }
+    match wrapped {
+      Some(x) => x.a == other.a && x.b == other.b && x.c == other.c
+      None => false
+    }
+  }
+}
+
+#derive(Eq)
+pub enum CE {
+  Pair(EqKey, EqKey)
+  Single(EqKey)
+  Nothing(Int)
+}
+
+fn ek(n : Int) -> EqKey {
+  let x = n.to_int64()
+  EqKey::{ a: x, b: x * 2L, c: 0L - x }
+}
+
+fn ek_s(k : EqKey) -> String {
+  k.a.to_string() + "/" + k.b.to_string() + "/" + k.c.to_string()
+}
+
+fn custom_eq_case() -> String {
+  let p1 = CE::Pair(ek(1), ek(2))
+  let p2 = CE::Pair(ek(1), ek(2))
+  let p3 = CE::Pair(ek(1), ek(3))
+  let s1 = CE::Single(ek(13))
+  let s2 = CE::Single(ek(13))
+  let r = (p1 == p2).to_string() + " " + (p1 == p3).to_string() + " " + (s1 == s2).to_string() + " " + (s1 == CE::Nothing(1)).to_string()
+  let after = match p1 {
+    Pair(x, y) => ek_s(x) + " " + ek_s(y)
+    _ => "-"
+  }
+  r + " | " + after
+}
+
+fn k4(n : Int) -> K4 {
+  let x = n.to_int64().to_uint64()
+  K4::{ w0: x, w1: x + 1UL, w2: x * 3UL, w3: 0xFFFFFFFFFFFFFFFFUL - x }
+}
+
+fn k8(n : Int) -> K8 {
+  let x = n.to_int64()
+  K8::{ a: x, b: x + 1L, c: x + 2L, d: x + 3L, e: x + 4L, f: x + 5L, g: x + 6L, h: x + 7L }
+}
+
+fn ks(k : K4) -> String {
+  k.w0.to_string() + "/" + k.w1.to_string() + "/" + k.w2.to_string() + "/" + k.w3.to_string()
+}
+
+fn sum8(k : K8) -> Int64 {
+  k.a + k.b + k.c + k.d + k.e + k.f + k.g + k.h
+}
+
+fn mixed(n : Int, keys : Array[K4]) -> V {
+  V::Mixed("s" + n.to_string(), keys[n % keys.length()], Bytes::new(n), k4(n + 100))
+}
+
+fn describe(v : V) -> String {
+  match v {
+    Unit => "unit"
+    Small(k) => "small " + k.a.to_string() + "," + k.b.to_string()
+    Mixed(s, a, b, c) => "mixed " + s + " " + ks(a) + " " + b.length().to_string() + " " + ks(c)
+    Wide(x, arr, y) => "wide " + sum8(x).to_string() + " " + arr.length().to_string() + " " + sum8(y).to_string()
+    Floaty(m, i) => "floaty " + m.f.to_string() + " " + m.i.to_string() + " " + m.b.to_string() + " " + m.u.to_string() + " " + i.to_string()
+    Fallback(b, w, p) => "fallback " + b.i.to_string() + " " + w.s + w.n.to_string() + " " + (p.x + p.y).to_string()
+    Pair(a, b) => "pair " + ks(a) + " " + ks(b)
+  }
+}
+
+// Or-pattern binding the same inline field from two variants, plus a guard.
+fn first_key(v : V) -> String {
+  match v {
+    Pair(k, _) | Mixed(_, k, _, _) if k.w0 > 2UL => "big-first " + ks(k)
+    Pair(k, _) | Mixed(_, _, _, k) => "first " + ks(k)
+    _ => "none"
+  }
+}
+
+// The binding escapes the arm and outlives the enum it was read from.
+fn take_key(v : V) -> K4 {
+  match v {
+    Pair(_, b) => b
+    Mixed(_, a, _, _) => a
+    _ => k4(0)
+  }
+}
+
+fn stash(h : Holder, v : V) -> Unit {
+  match v {
+    Pair(a, b) => {
+      h.keys.push(a)
+      h.last = Some(b)
+    }
+    Mixed(_, a, _, _) => h.last = Some(a)
+    _ => ()
+  }
+}
+
+fn nested(o : Option[V]) -> String {
+  match o {
+    Some(Small(k)) => "some-small " + k.a.to_string()
+    Some(Pair(a, b)) if a == b => "some-pair-eq " + ks(a)
+    Some(other) => "some " + describe(other)
+    None => "none"
+  }
+}
+
+fn boxed_sum(b : Boxed[K4]) -> UInt64 {
+  match b {
+    One(k) => k.w0 + k.w3
+    Two(x, y) => x.w0 + y.w0
+  }
+}
+
+fn generic_one[T](x : T) -> Boxed[T] {
+  Boxed::One(x)
+}
+
+fn lit_sum(a : K4, b : K4) -> UInt64 {
+  let pair = [a, b]
+  let mut s = 0UL
+  for k in pair {
+    s = s + k.w0 + k.w2
+  }
+  s
+}
+
+pub fn main(w : World) -> Int {
+  let keys : Array[K4] = []
+  for i in 0..<6 {
+    keys.push(k4(i))
+  }
+  let vs : Array[V] = [
+    V::Unit,
+    CK,
+    mixed(3, keys),
+    V::Wide(k8(1), [1, 2, 3], k8(10)),
+    V::Floaty(Mix::{ f: -0.0, i: -3, b: true, u: 42UL }, 9),
+    V::Fallback(Big::{ a: 1L, b: 2L, c: 3L, d: 4L, e: 5L, f: 6L, g: 7L, h: 8L, i: 9L }, WithStr::{ s: "ws", n: 4 }, Plain::{ x: 5, y: 6 }),
+    V::Pair(keys[1], keys[4]),
+    V::Pair(keys[5], keys[5]),
+    mixed(1, keys),
+  ]
+  for v in vs {
+    io_println(w, describe(v))
+    io_println(w, "  " + first_key(v))
+  }
+  // Escapes: keys read out of enums outlive them.
+  let h = Holder::{ keys: [], last: None }
+  let mut taken : Array[K4] = []
+  for i in 0..<20 {
+    let v = if i % 2 == 0 { V::Pair(k4(i), k4(i + 1)) } else { mixed(i, keys) }
+    taken.push(take_key(v))
+    stash(h, v)
+  }
+  let mut acc = 0UL
+  for k in taken {
+    acc = acc + k.w0 + k.w3
+  }
+  io_println(w, "taken " + taken.length().to_string() + " " + acc.to_string())
+  io_println(w, "stash " + h.keys.length().to_string() + " " + (match h.last { Some(k) => ks(k); None => "-" }))
+  // `==` across variants and fields.
+  let a1 = V::Mixed("x", k4(2), Bytes::new(3), k4(4))
+  let a2 = V::Mixed("x", k4(2), Bytes::new(3), k4(4))
+  let a3 = V::Mixed("x", k4(2), Bytes::new(3), k4(5))
+  let f1 = V::Floaty(Mix::{ f: 0.0, i: 1, b: false, u: 1UL }, 1)
+  let f2 = V::Floaty(Mix::{ f: -0.0, i: 1, b: false, u: 1UL }, 1)
+  io_println(w, "eq " + (a1 == a2).to_string() + " " + (a1 == a3).to_string() + " " + (CK == V::Small(K2::{ a: 7L, b: -9L })).to_string() + " " + (f1 == f2).to_string() + " " + (V::Unit == CK).to_string())
+  // `is` and nested Option patterns.
+  let mut n_is = 0
+  for v in vs {
+    if v is Pair(_, _) {
+      n_is = n_is + 1
+    }
+  }
+  io_println(w, "is " + n_is.to_string())
+  io_println(w, nested(Some(CK)) + " | " + nested(Some(V::Pair(k4(7), k4(7)))) + " | " + nested(Some(V::Unit)) + " | " + nested(None))
+  // Generic enums keep the boxed layout.
+  let bx : Array[Boxed[K4]] = [Boxed::One(k4(3)), Boxed::Two(k4(4), k4(5)), generic_one(k4(6))]
+  let mut bs = 0UL
+  for b in bx {
+    bs = bs + boxed_sum(b)
+  }
+  io_println(w, "boxed " + bs.to_string())
+  io_println(w, "lit " + lit_sum(k4(1), k4(2)).to_string())
+  // Deep freeze across threads: workers read the payloads of a frozen array.
+  let shared : Array[T2] = []
+  for i in 0..<64 {
+    shared.push(if i % 3 == 0 { T2::P(k4(i), k4(i * 2)) } else { T2::M("t" + i.to_string(), k4(i), k4(i + 1)) })
+  }
+  let frozen : ImmArray[T2] = shared.to_imm()
+  let total = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 4 {
+      let lo = t * 16
+      spawn(s, fn() -> Unit {
+        let mut j = lo
+        while j < lo + 16 {
+          match frozen[j] {
+            P(a, b) => { let _ = total.fetch_add((a.w0 + b.w0).to_int()) }
+            M(st, a, c) => { let _ = total.fetch_add(st.length() + a.w1.to_int() + c.w2.to_int()) }
+          }
+          j = j + 1
+        }
+      })
+      t = t + 1
+    }
+  })
+  io_println(w, "threads " + total.load().to_string())
+  // The enums compared inside `custom_eq_case` are gone; the key its `impl Eq` saved is not.
+  io_println(w, "custom-eq " + custom_eq_case())
+  let saved = match SAVED.lock() {
+    Some(b) => ek_s(b.k)
+    None => "none"
+  }
+  SAVED.unlock()
+  io_println(w, "saved " + saved + " calls " + EQ_CALLS.load().to_string())
+  0
+}

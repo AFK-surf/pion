@@ -648,32 +648,32 @@ fn pir_pat_binds_top_var(p : LPat) -> Bool {
 /// `LTupleGet(LVar(v), ...)` (field reads) or `TOption` `==`/`!=`.
 /// Because no stack pointer is ever stored into any aggregate field, any field
 /// loaded from `v` is guaranteed to be a scalar or a genuine heap/rodata pointer.
-fn pir_agg_expr_noescape(e : LExpr, v : String) -> Bool {
+fn pir_agg_expr_noescape(g : QbeGen, e : LExpr, v : String) -> Bool {
   match e {
     LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
     LVar(vn, _) => vn != v
     LField(obj, _, _, _) | LTupleGet(obj, _, _) =>
       match obj {
         LVar(vn, _) if vn == v => true
-        _ => pir_agg_expr_noescape(obj, v)
+        _ => pir_agg_expr_noescape(g, obj, v)
       }
-    LUn(_, x, _) => pir_agg_expr_noescape(x, v)
+    LUn(_, x, _) => pir_agg_expr_noescape(g, x, v)
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       let lok = match l {
         LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) | LVar(vn, TImmBytesView) if vn == v && opt_eq => true
-        _ => pir_agg_expr_noescape(l, v)
+        _ => pir_agg_expr_noescape(g, l, v)
       }
       let rok = match r {
         LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) | LVar(vn, TImmBytesView) if vn == v && opt_eq => true
-        _ => pir_agg_expr_noescape(r, v)
+        _ => pir_agg_expr_noescape(g, r, v)
       }
       lok && rok
     }
     LIte(c, t, el, _) =>
-      pir_agg_expr_noescape(c, v) &&
-      pir_agg_expr_noescape(t, v) &&
-      pir_agg_expr_noescape(el, v)
+      pir_agg_expr_noescape(g, c, v) &&
+      pir_agg_expr_noescape(g, t, v) &&
+      pir_agg_expr_noescape(g, el, v)
     LPure(pname, args, _) => {
       if pname == "Pion.physical_equal" {
         return !l_expr_mentions(e, v)
@@ -687,10 +687,10 @@ fn pir_agg_expr_noescape(e : LExpr, v : String) -> Bool {
           (i == 1 && (pname == "Pion.Map.get" || pname == "Pion.Map.contains") && qbe_l_agg_key_map(args[0])) {
           match args[i] {
             LVar(vn, _) if vn == v => true
-            _ => pir_agg_expr_noescape(args[i], v)
+            _ => pir_agg_expr_noescape(g, args[i], v)
           }
         } else {
-          pir_agg_expr_noescape(args[i], v)
+          pir_agg_expr_noescape(g, args[i], v)
         }
         if !aok {
           return false
@@ -700,9 +700,10 @@ fn pir_agg_expr_noescape(e : LExpr, v : String) -> Bool {
       true
     }
     LStruct(_, es, _) | LTuple(es, _) | LCtor(_, _, es, _) | LArrayLit(es, _) => {
+      let byval = qbe_agg_by_value_args(g, e)
       let mut i = 0
       while i < es.length() {
-        if !pir_agg_expr_noescape(es[i], v) {
+        if !(byval.length() > 0 && byval[i] && es[i] is LVar(_, _)) && !pir_agg_expr_noescape(g, es[i], v) {
           return false
         }
         i = i + 1
@@ -736,17 +737,17 @@ fn pir_agg_var_noescape_in_block(
   while i < blk.stmts.length() {
     let ok = match blk.stmts[i] {
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        pir_agg_expr_noescape(e, v)
+        pir_agg_expr_noescape(g, e, v)
       LSLetTuple(_, _, e) =>
         match e {
           LVar(vn, _) if vn == v => true
-          _ => pir_agg_expr_noescape(e, v)
+          _ => pir_agg_expr_noescape(g, e, v)
         }
-      LSSetField(root, _, _, _, e) => root != v && pir_agg_expr_noescape(e, v)
+      LSSetField(root, _, _, _, e) => root != v && pir_agg_expr_noescape(g, e, v)
       LSCall(_, _, callee, args, mut_outs, _, _) => {
         let mut cok = !str_arr_contains(mut_outs, v)
         match callee {
-          CClosure(ce) => cok = cok && pir_agg_expr_noescape(ce, v)
+          CClosure(ce) => cok = cok && pir_agg_expr_noescape(g, ce, v)
           _ => ()
         }
         let mut call_mask : Int64 = 0L
@@ -783,7 +784,7 @@ fn pir_agg_var_noescape_in_block(
                         _ => false
                       }
                     }
-                  _ => pir_agg_expr_noescape(ae, v)
+                  _ => pir_agg_expr_noescape(g, ae, v)
                 }
                 if !aok {
                   cok = false
@@ -802,7 +803,7 @@ fn pir_agg_var_noescape_in_block(
         cok
       }
       LSIf(c, tb, eb, _, _) =>
-        pir_agg_expr_noescape(c, v) &&
+        pir_agg_expr_noescape(g, c, v) &&
         pir_agg_var_noescape_in_block(g, lg, tb, v, depth, visiting, incomplete) &&
         pir_agg_var_noescape_in_block(g, lg, eb, v, depth, visiting, incomplete)
       LSMatch(sc, _, arms, _, _) => {
@@ -810,7 +811,7 @@ fn pir_agg_var_noescape_in_block(
           LVar(sn, _) => sn == v
           _ => false
         }
-        let mut mok = sc_is_v || pir_agg_expr_noescape(sc, v)
+        let mut mok = sc_is_v || pir_agg_expr_noescape(g, sc, v)
         let mut j = 0
         while mok && j < arms.length() {
           if sc_is_v && pir_pat_binds_top_var(arms[j].pat) {
@@ -833,7 +834,7 @@ fn pir_agg_var_noescape_in_block(
     i = i + 1
   }
   match blk.tail {
-    Some(te) => pir_agg_expr_noescape(te, v)
+    Some(te) => pir_agg_expr_noescape(g, te, v)
     None => true
   }
 }
@@ -1001,9 +1002,12 @@ fn pir_collect_agg_cands_pass1(
         pir_collect_agg_cands_pass1(g, tb, mut_vars, bv_cands, cand_order, cand_set)
         pir_collect_agg_cands_pass1(g, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
-      LSMatch(_, _, arms, _, _) => {
+      LSMatch(_, sty, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
+          let pv : Array[String] = []
+          qbe_pat_inline_pod_vars(g, arms[j].pat, sty, pv) // stack copies of inline enum fields
+          for n in pv { if !mut_vars.contains(n) && !cand_set.contains(n) { cand_set.set(n, true); cand_order.push(n) } }
           pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
           j = j + 1
         }
@@ -1033,6 +1037,7 @@ fn pir_mark_agg_mentions_escaped(
 
 ///|
 fn pir_mark_agg_escapes_expr(
+  g : QbeGen,
   e : LExpr,
   cands : Map[String, Bool],
   escaped : Map[String, Bool],
@@ -1043,25 +1048,25 @@ fn pir_mark_agg_escapes_expr(
     LField(obj, _, _, _) | LTupleGet(obj, _, _) =>
       match obj {
         LVar(_, _) => ()
-        _ => pir_mark_agg_escapes_expr(obj, cands, escaped)
+        _ => pir_mark_agg_escapes_expr(g, obj, cands, escaped)
       }
-    LUn(_, x, _) => pir_mark_agg_escapes_expr(x, cands, escaped)
+    LUn(_, x, _) => pir_mark_agg_escapes_expr(g, x, cands, escaped)
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       if opt_eq { qbe_wide_narrow(cands, escaped, [l, r]) }
       match l {
         LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) | LVar(_, TImmBytesView) if opt_eq => ()
-        _ => pir_mark_agg_escapes_expr(l, cands, escaped)
+        _ => pir_mark_agg_escapes_expr(g, l, cands, escaped)
       }
       match r {
         LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) | LVar(_, TImmBytesView) if opt_eq => ()
-        _ => pir_mark_agg_escapes_expr(r, cands, escaped)
+        _ => pir_mark_agg_escapes_expr(g, r, cands, escaped)
       }
     }
     LIte(c, t, el, _) => {
-      pir_mark_agg_escapes_expr(c, cands, escaped)
-      pir_mark_agg_escapes_expr(t, cands, escaped)
-      pir_mark_agg_escapes_expr(el, cands, escaped)
+      pir_mark_agg_escapes_expr(g, c, cands, escaped)
+      pir_mark_agg_escapes_expr(g, t, cands, escaped)
+      pir_mark_agg_escapes_expr(g, el, cands, escaped)
     }
     LPure(pname, args, _) => {
       if pname == "Pion.physical_equal" {
@@ -1078,18 +1083,19 @@ fn pir_mark_agg_escapes_expr(
         if (i == 0 && is_opt_borrow) || (i == 1 && (pname == "Pion.Map.get" || pname == "Pion.Map.contains") && qbe_l_agg_key_map(args[0])) {
           match args[i] {
             LVar(_, _) => qbe_wide_narrow(cands, escaped, [args[i]])
-            _ => pir_mark_agg_escapes_expr(args[i], cands, escaped)
+            _ => pir_mark_agg_escapes_expr(g, args[i], cands, escaped)
           }
         } else {
-          pir_mark_agg_escapes_expr(args[i], cands, escaped)
+          pir_mark_agg_escapes_expr(g, args[i], cands, escaped)
         }
         i = i + 1
       }
     }
     LStruct(_, es, _) | LTuple(es, _) | LCtor(_, _, es, _) | LArrayLit(es, _) => {
+      let byval = qbe_agg_by_value_args(g, e)
       let mut i = 0
       while i < es.length() {
-        pir_mark_agg_escapes_expr(es[i], cands, escaped)
+        if !(byval.length() > 0 && byval[i] && es[i] is LVar(_, _)) { pir_mark_agg_escapes_expr(g, es[i], cands, escaped) }
         i = i + 1
       }
     }
@@ -1120,17 +1126,17 @@ fn pir_mark_agg_escapes_block(
     match blk.stmts[i] {
       LSReturn(LVar(_, _)) if cands.contains("") => ()
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        pir_mark_agg_escapes_expr(e, cands, escaped)
+        pir_mark_agg_escapes_expr(g, e, cands, escaped)
       LSLetTuple(_, _, e) =>
         match e {
           LVar(_, _) => ()
-          _ => pir_mark_agg_escapes_expr(e, cands, escaped)
+          _ => pir_mark_agg_escapes_expr(g, e, cands, escaped)
         }
       LSSetField(root, _, _, _, e) => {
         if cands.contains(root) {
           escaped.set(root, true)
         }
-        pir_mark_agg_escapes_expr(e, cands, escaped)
+        pir_mark_agg_escapes_expr(g, e, cands, escaped)
       }
       LSCall(_, _, callee, args, mut_outs, _, _) => {
         let mut mi = 0
@@ -1141,7 +1147,7 @@ fn pir_mark_agg_escapes_block(
           mi = mi + 1
         }
         match callee {
-          CClosure(ce) => pir_mark_agg_escapes_expr(ce, cands, escaped)
+          CClosure(ce) => pir_mark_agg_escapes_expr(g, ce, cands, escaped)
           _ => ()
         }
         let mut call_mask : Int64 = 0L
@@ -1172,7 +1178,7 @@ fn pir_mark_agg_escapes_block(
                   escaped.set(an, true)
                 }
               }
-            AVal(ae) => pir_mark_agg_escapes_expr(ae, cands, escaped)
+            AVal(ae) => pir_mark_agg_escapes_expr(g, ae, cands, escaped)
             AMut(ae) => {
               let mentions : Map[String, Int] = Map([])
               pir_collect_expr_mentions(ae, 0, mentions)
@@ -1183,7 +1189,7 @@ fn pir_mark_agg_escapes_block(
         }
       }
       LSIf(c, tb, eb, _, _) => {
-        pir_mark_agg_escapes_expr(c, cands, escaped)
+        pir_mark_agg_escapes_expr(g, c, cands, escaped)
         pir_mark_agg_escapes_block(g, lg, tb, cands, escaped)
         pir_mark_agg_escapes_block(g, lg, eb, cands, escaped)
       }
@@ -1201,7 +1207,7 @@ fn pir_mark_agg_escapes_block(
                 j = j + 1
               }
             }
-          _ => pir_mark_agg_escapes_expr(sc, cands, escaped)
+          _ => pir_mark_agg_escapes_expr(g, sc, cands, escaped)
         }
         let mut j = 0
         while j < arms.length() {
@@ -1215,7 +1221,7 @@ fn pir_mark_agg_escapes_block(
     i = i + 1
   }
   match blk.tail {
-    Some(te) => pir_mark_agg_escapes_expr(te, cands, escaped)
+    Some(te) => pir_mark_agg_escapes_expr(g, te, cands, escaped)
     None => ()
   }
 }
