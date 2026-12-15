@@ -360,56 +360,57 @@ fn pir_view_load_ptr_len(g : QbeGen, obj_val : String) -> (String, String) {
 }
 
 ///|
-fn pir_view_emit_len(g : QbeGen, obj_val : String) -> QbeVal {
-  let lp = qbe_tmp(g)
-  let r64 = qbe_tmp(g)
+/// `(len, data_ptr)` of a loop-invariant view receiver hoisted by `pir_hoist_loop_arr_hdrs`.
+fn pir_view_hoisted_hdr(pe : PirEmit, args : Array[LArg]) -> Option[(String, String)] {
+  let ckey = if pe.g.target_wasm { "" } else { pir_container_key(pir_arg_expr(args[0])) }
+  if ckey.length() > 0 { pe.hoisted_arr_hdrs.get(ckey) } else { None }
+}
+
+///|
+fn pir_view_load_field(g : QbeGen, obj_val : String, off : Int) -> String {
+  let t = qbe_tmp(g)
+  qbe_emit(g, t + " =l loadl " + pir_off_ptr(g, obj_val, off))
+  t
+}
+
+///|
+fn pir_view_emit_len(g : QbeGen, obj_val : String, hdr : Option[(String, String)]) -> QbeVal {
+  let r64 = match hdr { Some((hlen, _)) => hlen; None => pir_view_load_field(g, obj_val, 16) }
   let rw = qbe_tmp(g)
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-  qbe_emit(g, r64 + " =l loadl " + lp)
   qbe_emit(g, rw + " =w copy " + r64)
   qval(rw, TInt)
 }
 
 ///|
 fn pir_view_emit_is_empty(g : QbeGen, obj_val : String) -> QbeVal {
-  let lp = qbe_tmp(g)
-  let r64 = qbe_tmp(g)
+  let r64 = pir_view_load_field(g, obj_val, 16)
   let eq = qbe_tmp(g)
   let rl = qbe_tmp(g)
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-  qbe_emit(g, r64 + " =l loadl " + lp)
   qbe_emit(g, eq + " =w ceql " + r64 + ", 0")
   qbe_emit(g, rl + " =l extuw " + eq)
   qval(rl, TBool)
 }
 
 ///|
+/// `v[i]` of a view: hoisted `(len, ptr)` registers skip the loads, and a
+/// loop-BCE-proven index skips the `il >=u len` check.
 fn pir_view_emit_byte_at(
-  g : QbeGen,
+  pe : PirEmit,
+  args : Array[LArg],
   obj_val : String,
   il : String,
   pfx : String,
   as_byte : Bool,
+  hdr : Option[(String, String)],
 ) -> QbeVal {
-  let lp = qbe_tmp(g)
-  let vlen = qbe_tmp(g)
-  let oob = qbe_tmp(g)
-  let l_oob = qbe_lbl(g, pfx + "_oob")
-  let l_ok = qbe_lbl(g, pfx + "_ok")
-  qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-  qbe_emit(g, vlen + " =l loadl " + lp)
-  qbe_emit(g, oob + " =w cugel " + il + ", " + vlen)
-  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-  qbe_emit_lbl(g, l_oob)
-  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + vlen + ")")
-  qbe_emit_term(g, "hlt")
-  qbe_emit_lbl(g, l_ok)
-  let pp = qbe_tmp(g)
-  let vp = qbe_tmp(g)
+  let g = pe.g
+  let vlen = match hdr { Some((hlen, _)) => hlen; None => pir_view_load_field(g, obj_val, 16) }
+  if !((hdr is Some(_)) && pir_is_bce_proven(pe, pir_arg_expr(args[0]), pir_arg_expr(args[1]), 1L)) {
+    qbe_emit_bytes_read_check(g, pfx, 1, il, vlen)
+  }
+  let vp = match hdr { Some((_, hdp)) => hdp; None => pir_view_load_field(g, obj_val, 8) }
   let ep = qbe_tmp(g)
   let bw = qbe_tmp(g)
-  qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-  qbe_emit(g, vp + " =l loadl " + pp)
   qbe_emit(g, ep + " =l add " + vp + ", " + il)
   qbe_emit(g, bw + " =w loadub " + ep)
   if as_byte {
@@ -749,12 +750,13 @@ fn pir_emit_view_conc_builtin(
     }
   } else if starts_with_str(bname, "Pion.StrView.") {
     let m = slice_str(bname, 13, bname.length())
+    let hdr = pir_view_hoisted_hdr(pe, args)
     if m == "length" {
-      pir_view_emit_len(g, obj_val)
+      pir_view_emit_len(g, obj_val, hdr)
     } else if m == "is_empty" {
       pir_view_emit_is_empty(g, obj_val)
     } else if m == "code_unit_at" || m == "get" {
-      pir_view_emit_byte_at(g, obj_val, qbe_as_l(g, qval(arg_vals[1], arg_tys[1])), "sv", false)
+      pir_view_emit_byte_at(pe, args, obj_val, qbe_as_l(g, qval(arg_vals[1], arg_tys[1])), "sv", false, hdr)
     } else if m == "subview" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
@@ -818,15 +820,24 @@ fn pir_emit_view_conc_builtin(
   } else if starts_with_str(bname, "Pion.BytesView.") || starts_with_str(bname, "Pion.ImmBytesView.") {
     let is_imm_bv = starts_with_str(bname, "Pion.ImmBytesView.")
     let m = slice_str(bname, if is_imm_bv { 18 } else { 15 }, bname.length())
+    let hdr = pir_view_hoisted_hdr(pe, args)
     if m == "length" {
-      pir_view_emit_len(g, obj_val)
+      pir_view_emit_len(g, obj_val, hdr)
     } else if m == "is_empty" {
       pir_view_emit_is_empty(g, obj_val)
     } else if m == "get" {
-      pir_view_emit_byte_at(g, obj_val, qbe_as_l(g, qval(arg_vals[1], arg_tys[1])), "bv", true)
+      pir_view_emit_byte_at(pe, args, obj_val, qbe_as_l(g, qval(arg_vals[1], arg_tys[1])), "bv", true, hdr)
     } else if is_bytes_read_method(m) {
       let il = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
-      match qbe_emit_bytes_read_core(g, true, obj_val, m, il) {
+      let rv = match hdr {
+        Some((hlen, hdp)) => {
+          let w = bytes_read_width(m)
+          if !pir_is_bce_proven(pe, pir_arg_expr(args[0]), pir_arg_expr(args[1]), w.to_int64()) { qbe_emit_bytes_read_check(g, "bvr", w, il, hlen) }
+          qbe_emit_bytes_read_at(g, hdp, m, il)
+        }
+        None => qbe_emit_bytes_read_core(g, true, obj_val, m, il)
+      }
+      match rv {
         Some(v) => v
         None => panic("pir internal error: unknown BytesView read " + m)
       }

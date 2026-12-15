@@ -972,6 +972,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave2f_bytes_be_blit/run_e2e.sh" "$PIONC"  # shard 0
 # QBE `bswap` (amd64 bswap / arm64 rev / rv64 SWAR; text, --obj encodings, constant folding, live source, r8-r15) and one-branch `read_*` bounds checks (every read_*_be of Bytes / BytesView / ImmBytes: native dev + --release + Wasm32 = reference; out-of-range offsets panic exactly).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/qbe_bswap_bytes/run_e2e.sh" "$PIONC"  # shard 0
+# Loop-invariant BytesView / ImmBytesView / StrView headers + loop BCE, and the writable-Bytes `b[i] = v` fast loop (native dev + --release + ASan/LSan + Wasm32, exact out-of-range panics, check-free --release fast loops).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/view_bce_hoist/run_e2e.sh" "$PIONC"  # shard 0
 # E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC"  # shard 0
 # P132: `x % 2^k == 0` evaluates `x` once, folds only divisors the operand width represents (qbe_try_emit_mod_pow2_eq_zero; every power-of-two divisor of 6 integer types over all 8-bit values and wide boundaries, side-effecting operands, `if` and value contexts incl. an operand that leaves; narrowed-to-0 divisors keep the #verify division-by-zero panic and match a variable divisor otherwise), and `break` / `continue` are E_TYPE_MISMATCH outside a loop body (incl. every `while` / C-style `for` condition and step) while nested loop init / bounds / iterables leave / continue the enclosing loop (dev + --release native, ASan/LSan, Wasm32; `pionc check` negatives).
