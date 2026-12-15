@@ -1237,29 +1237,82 @@ fn drv_std_dup_warning_json(n : PkgNodeInput) -> String {
 }
 
 ///|
-/// The `W_DUPLICATE_PACKAGE` object of package `name` loaded from the
-/// (deduplicated, sorted) `sources`.
-fn drv_pkg_dup_warning_json(name : String, sources : Array[String]) -> String {
+/// At equal BFS depth, the first differing declared name from the root
+/// decides. Walking back, the last difference wins (aliases may hide ties).
+fn drv_pkg_path_less(
+  nodes : Array[PkgNodeInput],
+  parent : Array[Int],
+  left : Int,
+  right : Int,
+) -> Bool {
+  let mut a = left
+  let mut b = right
+  let mut less = false
+  while a != b {
+    if nodes[a].declared_name != nodes[b].declared_name {
+      less = nodes[a].declared_name < nodes[b].declared_name
+    }
+    a = parent[a]
+    b = parent[b]
+  }
+  less
+}
+
+///|
+fn drv_pkg_path(nodes : Array[PkgNodeInput], parent : Array[Int], leaf : Int) -> String {
+  let chain : Array[Int] = []
+  let mut i = leaf
+  while i >= 0 {
+    chain.push(i)
+    i = parent[i]
+  }
+  let sb = StringBuilder()
+  i = chain.length()
+  while i > 0 {
+    i = i - 1
+    sb.write_string(nodes[chain[i]].declared_name)
+    if i > 0 {
+      sb.write_string(" -> ")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// One representative path per source, in source order.
+fn drv_pkg_dup_warning_json(
+  name : String,
+  sources : Array[String],
+  paths : Array[String],
+) -> String {
   let sb = StringBuilder()
   sb.write_string("{\"code\":\"W_DUPLICATE_PACKAGE\",\"package\":")
   sb.write_string(drv_json_q(name))
-  sb.write_string(",\"sources\":[")
+  sb.write_string(",\"sources\":")
+  sb.write_string(drv_json_str_array(sources))
+  sb.write_string(",\"paths\":")
+  sb.write_string(drv_json_str_array(paths))
+  let via = StringBuilder()
   let mut si = 0
-  while si < sources.length() {
+  while si < sources.length() && si < 4 {
     if si > 0 {
-      sb.write_string(",")
+      via.write_string("; ")
     }
-    sb.write_string(drv_json_q(sources[si]))
+    via.write_string(paths[si] + " (" + sources[si] + ")")
     si = si + 1
   }
-  sb.write_string("],\"message\":")
+  if si < sources.length() {
+    via.write_string("; ... (+" + (sources.length() - si).to_string() + " more)")
+  }
+  sb.write_string(",\"message\":")
   sb.write_string(
     drv_json_q(
       "package `" +
       name +
       "` is loaded from " +
       sources.length().to_string() +
-      " different sources (`sources`), at least two of which end up in the dependency closure of one checked package: each copy is compiled and linked separately, growing the binary, and their types do not mix",
+      " different sources (`sources`), at least two of which end up in the dependency closure of one checked package: each copy is compiled and linked separately, growing the binary, and their types do not mix; via: " +
+      via.to_string(),
     ),
   )
   sb.write_string(",\"fixit\":")
@@ -1305,7 +1358,7 @@ fn drv_is_std_dup_copy(n : PkgNodeInput, std_names : Map[String, Bool]) -> Bool 
 ///   it), deduplicated and sorted.
 /// Multi-source coexistence is legal (SPEC §1): these never fail the run. A
 /// graph without any name under two `canon_id`s returns before any closure;
-/// otherwise the cost is O(roots x (nodes + edges)), one walk per root.
+/// otherwise one BFS per root, plus parent walks for ties and reported paths.
 fn drv_pkg_graph_warnings(
   nodes : Array[PkgNodeInput],
   dep_lists : Array[Array[String]],
@@ -1345,34 +1398,26 @@ fn drv_pkg_graph_warnings(
     }
     i = i + 1
   }
-  let std_hit : Array[Bool] = []
-  let src_hit : Array[Bool] = []
-  i = 0
-  while i < n {
-    std_hit.push(false)
-    src_hit.push(false)
-    i = i + 1
-  }
+  let std_hit = Array::make(n, false)
+  let best_depth = Array::make(n, -1)
+  let best_path = Array::make(n, "")
   let dup_names : Map[String, Bool] = Map([])
   for r in roots {
     if r < 0 || r >= n {
       continue
     }
     // Closure of root `r` over `dep_lists`.
-    let in_c : Array[Bool] = []
-    i = 0
-    while i < n {
-      in_c.push(false)
-      i = i + 1
-    }
+    let parent = Array::make(n, -1)
+    let depth = Array::make(n, -1)
     let members : Array[Int] = [r]
-    in_c[r] = true
+    depth[r] = 0
     if r < root_extra.length() {
       for d in root_extra[r] {
         match idx_of.get(d) {
           Some(j) =>
-          if !in_c[j] {
-            in_c[j] = true
+          if depth[j] < 0 {
+            parent[j] = r
+            depth[j] = 1
             members.push(j)
           }
           None => ()
@@ -1386,9 +1431,13 @@ fn drv_pkg_graph_warnings(
         for d in dep_lists[m] {
           match idx_of.get(d) {
             Some(j) =>
-            if !in_c[j] {
-              in_c[j] = true
+            if depth[j] < 0 {
+              parent[j] = m
+              depth[j] = depth[m] + 1
               members.push(j)
+            } else if depth[j] == depth[m] + 1 && drv_pkg_path_less(nodes, parent, m, parent[j]) {
+              // All parents at this level are processed before j is expanded.
+              parent[j] = m
             }
             None => ()
           }
@@ -1425,7 +1474,13 @@ fn drv_pkg_graph_warnings(
       for m in members {
         let nd = nodes[m]
         if c_multi.contains(nd.declared_name) && !drv_is_std_dup_copy(nd, std_names) {
-          src_hit[m] = true
+          if best_depth[m] < 0 || depth[m] <= best_depth[m] {
+            let path = drv_pkg_path(nodes, parent, m)
+            if depth[m] != best_depth[m] || path < best_path[m] {
+              best_depth[m] = depth[m]
+              best_path[m] = path
+            }
+          }
           dup_names.set(nd.declared_name, true)
         }
       }
@@ -1453,18 +1508,35 @@ fn drv_pkg_graph_warnings(
   drv_sort_strings_in_place(names)
   for name in names {
     let sources : Array[String] = []
+    // Different canonical ids can share a display source (short git rev).
+    let representative : Map[String, Int] = Map([])
     i = 0
     while i < n {
-      if src_hit[i] && nodes[i].declared_name == name {
+      if best_depth[i] >= 0 && nodes[i].declared_name == name {
         let h = drv_format_source_id_human(nodes[i].source_id)
-        if !drv_str_arr_contains(sources, h) {
-          sources.push(h)
+        match representative.get(h) {
+          None => {
+            sources.push(h)
+            representative.set(h, i)
+          }
+          Some(j) =>
+          if best_depth[i] < best_depth[j] ||
+            (best_depth[i] == best_depth[j] && best_path[i] < best_path[j]) {
+            representative.set(h, i)
+          }
         }
       }
       i = i + 1
     }
     drv_sort_strings_in_place(sources)
-    dup_out.push(drv_pkg_dup_warning_json(name, sources))
+    let paths : Array[String] = []
+    for h in sources {
+      match representative.get(h) {
+        Some(j) => paths.push(best_path[j])
+        None => ()
+      }
+    }
+    dup_out.push(drv_pkg_dup_warning_json(name, sources, paths))
   }
 }
 

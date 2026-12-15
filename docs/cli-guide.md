@@ -167,7 +167,7 @@ Draw progress (`progress`) only on a terminal that is not `dumb`, and never with
 
 **Pitfalls.**
 - `table::add_row` takes plain text: give colored cells as `Cell::new(text).style(...)` (relman's `ls`), not text with escape codes in it, which is measured and shown literally.
-- Two registry packages of the same name from different revisions are both linked in; `pionc check` warns `W_DUPLICATE_PACKAGE` and lists the sources. Pin the shared ones at the top level (or depend on releases cut from one commit), and see what each copy costs with `pionc diag native-size`.
+- Two registry packages of the same name from different revisions are both linked in; `pionc check` warns `W_DUPLICATE_PACKAGE` and pairs each `sources[i]` with a shortest dependency chain in `paths[i]` (e.g. `app -> glass -> view`). Pin the shared ones at the top level (or depend on releases cut from one commit), and see what each copy costs with `pionc diag native-size`.
 - Padding colored text by its length counts the escape codes; pad by the plain text (`cmd_list` in the example).
 - On Windows, a console shows non-ASCII text correctly when it is written with `os::stdout_write_str` / `os::stderr_write_str`, which hand a console its text through `WriteConsoleW`; the built-ins `io_print`, `io_println` and `io_eprintln` write the UTF-8 bytes through the C runtime, and the console shows them in its own code page.
 

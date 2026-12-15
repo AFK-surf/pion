@@ -3476,8 +3476,11 @@ want = [["git file://%s/repo@%s (subdir pkgs/json)" % (root, rev), "path ../vend
         ["path ../vendor/zeta", "path ../vendor2/zeta"]]
 if [w["sources"] for w in ws] != want:
     fail("sources %r != %r" % ([w["sources"] for w in ws], want))
+if [w["paths"] for w in ws] != [["app -> lib_a -> json", "app -> json"],
+                                ["app -> zeta", "app -> lib_a -> zeta"]]:
+    fail("misaligned paths: %r" % ws)
 for w in ws:
-    if set(w) != {"code", "package", "sources", "message", "fixit"}:
+    if set(w) != {"code", "package", "sources", "paths", "message", "fixit"}:
         fail("unexpected keys %r" % sorted(w))
     if "from 2 different sources" not in w["message"] or "from the same source" not in w["fixit"] or "`%s`" % w["package"] not in w["fixit"]:
         fail("message/fixit: %r" % w)
@@ -3553,6 +3556,8 @@ ws = doc.get("warnings") or []
 want = ["path v1/json", "path v2/json"]
 if doc.get("ok") is not True or [(w["code"], w["package"], w["sources"]) for w in ws] != [("W_DUPLICATE_PACKAGE", "json", want)]:
     sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): %r\n" % (label, doc)); sys.exit(1)
+if label == "own dev copy: lint" and ws[0]["paths"] != ["lib -> json", "lib -> json"]:
+    sys.exit("wrong dev path: %r" % ws)
 m = re.search(r"loaded from ([0-9]+) different sources", ws[0]["message"])
 if not m or int(m.group(1)) != len(ws[0]["sources"]):
     sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): count != len(sources): %r\n" % (label, ws[0])); sys.exit(1)
@@ -3636,6 +3641,70 @@ printf '[workspace]\nmembers = ["lib"]\n' > "$DWS/devown/pion.toml"
 dws_warns "own dev copy: lint" "$("$PIONC" lint --json "$DWS/devown")"
 dws_silent "own dev copy: check" "$("$PIONC" check --json "$DWS/devown")"
 echo "23. W_DUPLICATE_PACKAGE per checked closure (disjoint members silent; --package/--exclude/lint/--server) -> OK"
+
+# 24. Direct and transitive copies, then equal-depth alternatives within
+# one closure and across roots. Plain check and lint also print JSON.
+V="$TMP_DIR/via"
+dws_pkg "$V/a/view" view '' 'pub fn v() -> Int { 1 }'
+dws_pkg "$V/b/view" view '' 'pub fn v() -> Int { 2 }'
+dws_pkg "$V/glass" glass 'view = { path = "../b/view" }' 'import "view"
+pub fn g() -> Int { view::v() }'
+dws_pkg "$V/app" app 'view = { path = "../a/view" }
+glass = { path = "../glass" }' 'import "view"
+import "glass"
+pub fn a() -> Int { view::v() + glass::g() }'
+printf '[workspace]\nmembers = ["app"]\n' > "$V/pion.toml"
+via_assert() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+w, = doc["warnings"]
+sources = ["path a/view", "path b/view"]
+paths = sys.argv[1:]
+via = "via: " + "; ".join("%s (%s)" % pair for pair in zip(paths, sources))
+if not (doc["ok"] and w["code"] == "W_DUPLICATE_PACKAGE" and w["package"] == "view"
+        and w["sources"] == sources and w["paths"] == paths and w["message"].endswith(via)):
+    sys.exit("wrong dependency chains: %r" % doc)
+' "$2" "$3"
+}
+for cmd in check lint; do
+  via_assert "$("$PIONC" "$cmd" --json "$V")" "app -> view" "app -> glass -> view"
+  via_assert "$("$PIONC" "$cmd" "$V")" "app -> view" "app -> glass -> view"
+done
+sed 's|../b/view|../a/view|' "$V/glass/pion.toml" > "$V/fixed"
+mv "$V/fixed" "$V/glass/pion.toml"
+dws_silent "aligned view: check" "$("$PIONC" check --json "$V")"
+dws_silent "aligned view: lint" "$("$PIONC" lint --json "$V")"
+for lib in glass frame; do
+  dws_pkg "$V/$lib" "$lib" 'view = { path = "../b/view" }' 'import "view"
+pub fn g() -> Int { view::v() }'
+done
+for root in app aaa; do
+  dws_pkg "$V/$root" "$root" 'view = { path = "../a/view" }
+glass = { path = "../glass" }
+frame = { path = "../frame" }' 'import "view"
+import "glass"
+import "frame"
+pub fn a() -> Int { view::v() + glass::g() + frame::g() }'
+done
+printf '[workspace]\nmembers = ["app", "aaa"]\n' > "$V/pion.toml"
+via_assert "$("$PIONC" check --json "$V")" "aaa -> view" "aaa -> frame -> view"
+via_assert "$("$PIONC" check --json --package app "$V")" "app -> view" "app -> frame -> view"
+# Cap the message only. All five sources retain their paths.
+for copy in c d e; do
+  cp -R "$V/a" "$V/$copy"
+  echo "v$copy = { package = \"view\", path = \"../$copy/view\" }" >> "$V/app/pion.toml"
+done
+"$PIONC" check --json --package app "$V" > "$V/five.json"
+python3 - "$V/five.json" <<'PYV'
+import json, sys
+w, = json.load(open(sys.argv[1]))["warnings"]
+if (w["sources"] != ["path %s/view" % c for c in "abcde"]
+        or w["paths"] != ["app -> view", "app -> frame -> view"] + ["app -> view"] * 3
+        or not w["message"].endswith("(path d/view); ... (+1 more)")):
+    sys.exit("wrong truncated warning: %r" % w)
+PYV
+echo "24. Shortest duplicate package chains and root selection -> OK"
 }
 
 e2e_pair alias_and_warning_cases monorepo_cases
