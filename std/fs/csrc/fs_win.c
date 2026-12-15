@@ -75,11 +75,11 @@ typedef struct {
  * STATUS_DELETE_PENDING (0xC0000056), which Win32 maps to ERROR_ACCESS_DENIED
  * (5). Query ntdll!RtlGetLastNtStatus (reads TEB->LastStatusValue, no syscall)
  * so transient delete-pending opens/renames retry with bounded backoff
- * (8 retries, requested Sleep backoff totaling 64 ms) while genuine
+ * (12 retries, requested Sleep backoff totaling 352 ms) while genuine
  * STATUS_ACCESS_DENIED (0xC0000022) fails immediately with 0 delay. */
 #define FS_STATUS_DELETE_PENDING 0xC0000056u
-#define FS_DELETE_PENDING_RETRIES 8
-static const DWORD k_delete_pending_delays_ms[FS_DELETE_PENDING_RETRIES] = { 0, 1, 1, 2, 4, 8, 16, 32 };
+#define FS_DELETE_PENDING_RETRIES 12
+static const DWORD k_delete_pending_delays_ms[FS_DELETE_PENDING_RETRIES] = { 0, 1, 1, 2, 4, 8, 16, 32, 32, 64, 64, 128 };
 
 typedef LONG (WINAPI *FsRtlGetLastNtStatusFn)(void);
 static void *volatile g_rtl_last_ntstatus = NULL;
@@ -306,13 +306,14 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     FsRtlGetLastNtStatusFn get_ntstatus = resolve_rtl_last_ntstatus();
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
+    int delete_pending = 0;
     for (int attempt = 0;; attempt++) {
         h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         NULL, disp, attrs, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
-        if (e == ERROR_ACCESS_DENIED && attempt < FS_DELETE_PENDING_RETRIES &&
-            ntstatus_is_delete_pending(get_ntstatus)) {
+        delete_pending = e == ERROR_ACCESS_DENIED && ntstatus_is_delete_pending(get_ntstatus);
+        if (delete_pending && attempt < FS_DELETE_PENDING_RETRIES) {
             if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
             Sleep(k_delete_pending_delays_ms[attempt]);
             continue;
@@ -320,7 +321,8 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         break;
     }
     if (h == INVALID_HANDLE_VALUE) {
-        set_win_err(err_buf, err_cap, "CreateFileW failed", e);
+        set_win_err(err_buf, err_cap,
+                    delete_pending ? "CreateFileW failed (STATUS_DELETE_PENDING)" : "CreateFileW failed", e);
         /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
          * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
          * `create_new` keeps "already exists", as O_EXCL does. */
@@ -1491,7 +1493,7 @@ static int wpath_real_dir(const WCHAR *wp) {
  * as POSIX `rename` would: a file onto a directory IsADirectory, a directory
  * onto a file NotADirectory (checked first), onto a non-empty directory
  * DirectoryNotEmpty, into its own subtree InvalidInput. */
-static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err);
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, const char **what);
 
 /* `replace` 0: `rename_noreplace` (no REPLACE_IF_EXISTS / no
  * MOVEFILE_REPLACE_EXISTING: the filesystem refuses an existing target in the
@@ -1532,7 +1534,7 @@ static int32_t rename_impl(const char *from, int32_t flen, const char *to, int32
         WCHAR *full = long_path_ex(_wcsdup(wt), 1);
         if (!full) {
             e = ERROR_NOT_ENOUGH_MEMORY;
-        } else if (!rename_handle(h, full, replace, &e)) {
+        } else if (!rename_handle(h, full, replace, &e, &what)) {
             renamed = 1;
             if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION) {
                 CloseHandle(h);
@@ -1872,8 +1874,9 @@ typedef struct {
 
 /* Renames the open handle `h` to `wto` replacing an existing file: POSIX
  * semantics (works while others hold the target open with delete sharing)
- * and ignoring a read-only target. 1 ok, 0 failure (`*err`). */
-static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err) {
+ * and ignoring a read-only target. 1 ok, 0 failure (`*err`).
+ * Override the caller's context only on delete-pending exhaustion. */
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, const char **what) {
     size_t n = wcslen(wto);
     size_t sz = sizeof(FsRenameInfoEx) + n * sizeof(WCHAR);
     FsRenameInfoEx *ri = (FsRenameInfoEx *)calloc(1, sz);
@@ -1893,12 +1896,13 @@ static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err) {
         ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)FS_FILE_RENAME_INFO_EX_CLASS, ri, (DWORD)sz);
         if (ok) break;
         DWORD e = GetLastError();
-        if (replace && e == ERROR_ACCESS_DENIED && attempt < FS_DELETE_PENDING_RETRIES &&
-            ntstatus_is_delete_pending(get_ntstatus)) {
+        int delete_pending = replace && e == ERROR_ACCESS_DENIED && ntstatus_is_delete_pending(get_ntstatus);
+        if (delete_pending && attempt < FS_DELETE_PENDING_RETRIES) {
             if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
             Sleep(k_delete_pending_delays_ms[attempt]);
             continue;
         }
+        if (delete_pending) *what = "rename failed (STATUS_DELETE_PENDING)";
         *err = e;
         break;
     }
@@ -2097,7 +2101,8 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
     int closed = 0;
     if (ok) {
         DWORD re = 0;
-        if (!rename_handle(h, wp, 1, &re)) {
+        const char *what = "rename failed";
+        if (!rename_handle(h, wp, 1, &re, &what)) {
             if (re == ERROR_INVALID_PARAMETER || re == ERROR_NOT_SUPPORTED || re == ERROR_INVALID_FUNCTION) {
                 /* No FileRenameInfoEx: close and move by name. */
                 CloseHandle(h);
@@ -2109,7 +2114,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
                 free(wt);
             }
             if (re != 0) {
-                set_win_err(err_buf, err_cap, "rename failed", re);
+                set_win_err(err_buf, err_cap, what, re);
                 if (wpath_is_dir(wp)) pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)re);
                 ok = 0;
             }
