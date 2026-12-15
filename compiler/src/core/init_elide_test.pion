@@ -1,0 +1,181 @@
+///|
+fn ie_leaf() -> CheckedPackage {
+  let src =
+    #|pub let RT : Array[Int] = [1, 2]
+    #|pub fn leaf_sum() -> Int { RT[0] + RT[1] }
+  let cr = check_source_files_with_imports("leaf", ["leaf.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  cr
+}
+
+///|
+fn ie_check(name : String, path : String, src : String, imported : Array[ImportedPkg]) -> CheckedPackage {
+  let cr = check_source_files_with_imports(name, [path], [src], imported, true)
+  assert_true(cr.diagnostics.length() == 0, name + ": " + check_result_to_json(cr.diagnostics))
+  cr
+}
+
+///|
+/// `app` -> `mid` -> `leaf`: the SSA of `app` (native or Wasm32 `main`).
+fn ie_app_ssa(mid_tc : TypeChecker, leaf_tc : TypeChecker, target_wasm : Bool) -> String {
+  let app_src =
+    #|import "mid"
+    #|pub fn main() -> Int { mid::mid_v() }
+  let app = ie_check(
+    "app",
+    "app.pion",
+    app_src,
+    [imported_pkg_new("mid", mid_tc), imported_pkg_new("leaf", leaf_tc)],
+  )
+  emit_qbe_package_multi_for_target(app.pkg, app.tc, true, true, ["leaf", "mid"], target_wasm).ssa
+}
+
+///|
+fn ie_mid_src() -> String {
+  #|import "leaf"
+  #|pub let K : Int = 3
+  #|let NEG : Int64 = -4L
+  #|pub let NAME : String = "mid"
+  #|pub let ON : Bool = true
+  #|pub let HALF : Double = 0.5
+  #|pub let TAB : ImmArray[Int] = [1, -2, 3]
+  #|pub let WORDS : ImmArray[String] = ["a", "b"]
+  #|pub let RAW : ImmBytes = ImmBytes::from_string("xy")
+  #|#thread_local
+  #|let TL : Array[Int] = [7]
+  #|pub fn mid_v() -> Int { leaf::leaf_sum() + K + TAB[0] + NAME.length() + NEG.to_int() + TL.length() }
+  #|pub fn mid_a() -> Int { 1 }
+  #|pub fn mid_b() -> Int { 2 }
+  #|pub fn mid_c() -> Int { 3 }
+}
+
+///|
+test "init_elide_skips_static_only_dep_keeps_its_deps" {
+  let leaf = ie_leaf()
+  assert_true(!leaf.tc.pkg_no_runtime_init, "leaf has a runtime const")
+  let mid = ie_check("mid", "mid.pion", ie_mid_src(), [imported_pkg_new("leaf", leaf.tc)])
+  assert_true(mid.tc.pkg_no_runtime_init, "mid has only static consts")
+  for wasm in [false, true] {
+    let ssa = ie_app_ssa(mid.tc, leaf.tc, wasm)
+    assert_true(ssa.contains("call $pion_pkg_leaf_init_consts()"), ssa)
+    assert_true(!ssa.contains("call $pion_pkg_mid_init_consts()"), ssa)
+  }
+  // `mid` still exports its `init_consts`, which initializes `leaf` first.
+  let mid_ssa = emit_qbe_package_multi(mid.pkg, mid.tc, true, false, ["leaf"]).ssa
+  assert_true(mid_ssa.contains("export function $pion_pkg_mid_init_consts()"), mid_ssa)
+  assert_true(mid_ssa.contains("call $pion_pkg_leaf_init_consts()"), mid_ssa)
+}
+
+///|
+test "init_elide_stub_mark_roundtrip_and_flip" {
+  let leaf = ie_leaf()
+  let leaf_ip = imported_pkg_new("leaf", leaf.tc)
+  let mid = ie_check("mid", "mid.pion", ie_mid_src(), [leaf_ip])
+  let stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+  assert_true(stub.contains("// @pion-no-runtime-init\n"), stub)
+  // It changes what importers emit, so codegen keys hash it.
+  assert_true(stub_codegen_text(stub).contains("// @pion-no-runtime-init\n"), stub_codegen_text(stub))
+  let mid_stub = ie_check("mid", "mid.pionstub", stub, [leaf_ip])
+  assert_true(mid_stub.tc.from_stub && mid_stub.tc.pkg_no_runtime_init, stub)
+  let ssa = ie_app_ssa(mid_stub.tc, leaf.tc, false)
+  assert_true(ssa.contains("call $pion_pkg_leaf_init_consts()"), ssa)
+  assert_true(!ssa.contains("call $pion_pkg_mid_init_consts()"), ssa)
+  // Re-emitted from the parsed stub, the line stays.
+  let stub2 = emit_pion_stub_ex_tc(mid_stub.pkg, mid_stub.tc, "", "")
+  assert_true(stub2.contains("// @pion-no-runtime-init\n"), stub2)
+
+  // `mid` gains a private runtime constant: no line, a different codegen text,
+  // and importers call its `init_consts` again.
+  let flipped = ie_mid_src() + "\nlet RT2 : Array[Int] = [1, 2]\npub fn mid_rt() -> Int { RT2[1] }\n"
+  let mid_rt = ie_check("mid", "mid.pion", flipped, [leaf_ip])
+  assert_true(!mid_rt.tc.pkg_no_runtime_init, "RT2 needs runtime init")
+  let stub_rt = emit_pion_stub_ex_tc(mid_rt.pkg, mid_rt.tc, "", "")
+  assert_true(!stub_rt.contains("@pion-no-runtime-init"), stub_rt)
+  assert_true(stub_codegen_text(stub_rt) != stub_codegen_text(stub), stub_rt)
+  let mid_rt_stub = ie_check("mid", "mid.pionstub", stub_rt, [leaf_ip])
+  assert_true(!mid_rt_stub.tc.pkg_no_runtime_init, stub_rt)
+  let ssa_rt = ie_app_ssa(mid_rt_stub.tc, leaf.tc, false)
+  assert_true(ssa_rt.contains("call $pion_pkg_leaf_init_consts()"), ssa_rt)
+  assert_true(ssa_rt.contains("call $pion_pkg_mid_init_consts()"), ssa_rt)
+}
+
+///|
+test "init_elide_source_comment_cannot_claim_mark" {
+  let leaf = ie_leaf()
+  let src = "// @pion-no-runtime-init\n" + ie_mid_src() + "\nlet RT2 : Array[Int] = [1, 2]\npub fn mid_rt() -> Int { RT2[1] }\n"
+  let mid = ie_check("mid", "mid.pion", src, [imported_pkg_new("leaf", leaf.tc)])
+  assert_true(!mid.pkg.files[0].stub_no_runtime_init, "a .pion file never parses the mark")
+  assert_true(!mid.tc.pkg_no_runtime_init, "RT2 needs runtime init")
+  let ssa = ie_app_ssa(mid.tc, leaf.tc, false)
+  assert_true(ssa.contains("call $pion_pkg_mid_init_consts()"), ssa)
+}
+
+///|
+test "init_elide_fails_closed_on_non_literal_consts" {
+  let leaf = ie_leaf()
+  let leaf_ip = imported_pkg_new("leaf", leaf.tc)
+  let cases = [
+    "let FA : FixedArray[Int] = [1, 2]\npub fn f() -> Int { FA[0] }",
+    "pub let FA : FixedArray[Int] = [1, 2]\npub fn f() -> Int { FA[0] }",
+    "pub let M : Map[String, Int] = Map([])\npub fn f() -> Int { M.length() }",
+    "fn seed() -> Int { 4 }\npub let C : Int = seed()\npub fn f() -> Int { C }",
+    "pub let S : String = \"a\" + \"b\"\npub fn f() -> Int { S.length() }",
+  ]
+  for src in cases {
+    let cr = ie_check("mid", "mid.pion", "import \"leaf\"\n" + src + "\npub fn mid_v() -> Int { leaf::leaf_sum() }\n", [leaf_ip])
+    assert_true(!cr.tc.pkg_no_runtime_init, src)
+  }
+  // An empty table is static only for an element type with a static layout.
+  let empty_tables = [
+    "pub let E : ImmArray[ImmArray[String]] = []\npub fn f() -> Int { E.length() }",
+    "pub let E : ImmArray[ImmArray[String]] = ImmArray::new()\npub fn f() -> Int { E.length() }",
+    "pub struct P { a : Int }\npub let E : ImmArray[P] = []\npub fn f() -> Int { E.length() }",
+  ]
+  for src in empty_tables {
+    let cr = ie_check("mid", "mid.pion", "import \"leaf\"\n" + src + "\npub fn mid_v() -> Int { leaf::leaf_sum() }\n", [leaf_ip])
+    assert_true(!cr.tc.pkg_no_runtime_init, src)
+    for wasm in [false, true] {
+      let ssa = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["leaf"], wasm).ssa
+      let _ = ssa
+    }
+  }
+  for src in ["pub let E : ImmArray[Int] = []", "pub let E : ImmArray[Int] = ImmArray::new()"] {
+    let cr = ie_check("mid", "mid.pion", "import \"leaf\"\n" + src + "\npub fn mid_v() -> Int { leaf::leaf_sum() + E.length() }\n", [leaf_ip])
+    assert_true(cr.tc.pkg_no_runtime_init, src)
+    for wasm in [false, true] {
+      let _ = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, ["leaf"], wasm)
+    }
+  }
+  // No constant at all: nothing to initialize.
+  let empty = ie_check("mid", "mid.pion", "import \"leaf\"\npub fn mid_v() -> Int { leaf::leaf_sum() }\n", [leaf_ip])
+  assert_true(empty.tc.pkg_no_runtime_init, "no consts")
+}
+
+///|
+test "init_elide_extern_c_and_init_symbol_still_init_deps" {
+  let leaf = ie_leaf()
+  let src = ie_mid_src() + "\npub extern \"C\" fn mid_c_entry() -> Int { leaf::leaf_sum() }\n"
+  let mid = ie_check("mid", "mid.pion", src, [imported_pkg_new("leaf", leaf.tc)])
+  assert_true(mid.tc.pkg_no_runtime_init, "extern bodies add no constant")
+  let ssa = emit_qbe_package_multi(mid.pkg, mid.tc, true, false, ["leaf"]).ssa
+  // The C entry initializes through `mid`'s own `init_consts`, which calls `leaf`'s.
+  assert_true(ssa.contains("call $pion_pkg_mid_init_consts()"), ssa)
+  assert_true(ssa.contains("call $pion_pkg_leaf_init_consts()"), ssa)
+  // As the root of a `--no-main --init-symbol` library it still initializes `leaf`.
+  let lib = emit_qbe_package_multi_entry_target_opts_syms(
+    mid.pkg,
+    mid.tc,
+    true,
+    true,
+    ["leaf"],
+    false,
+    "",
+    "",
+    true,
+    0,
+    false,
+    init_symbol="mid_init",
+  ).ssa
+  assert_true(lib.contains("export function $mid_init()"), lib)
+  assert_true(lib.contains("call $pion_pkg_leaf_init_consts()"), lib)
+}

@@ -1468,7 +1468,107 @@ fn diag_native_compute_pkg_diff(
     }
     i = i + 1
   }
+  // Phase 3: hashed packages with no code of their own (types only), named
+  // only inside other packages' symbols: pair them the same way (exact IDs
+  // need no remap) so a moved one does not read as changed symbols. They own
+  // no bytes, so the package deltas are unchanged.
+  let old_emb = diag_native_embedded_pkgs(old, old_map)
+  let cur_emb = diag_native_embedded_pkgs(cur, cur_map)
+  let old_emb_cnt : Map[String, Int] = Map([])
+  let old_emb_raw : Map[String, String] = Map([])
+  for q in old_emb {
+    if !cur_emb.contains(q) {
+      let (bn, _) = diag_native_strip_canon_hash(q)
+      old_emb_cnt.set(bn, (match old_emb_cnt.get(bn) { Some(v) => v; None => 0 }) + 1)
+      old_emb_raw.set(bn, q)
+    }
+  }
+  let cur_emb_cnt : Map[String, Int] = Map([])
+  for q in cur_emb {
+    if !old_emb.contains(q) {
+      let (bn, _) = diag_native_strip_canon_hash(q)
+      cur_emb_cnt.set(bn, (match cur_emb_cnt.get(bn) { Some(v) => v; None => 0 }) + 1)
+    }
+  }
+  for q in cur_emb {
+    if !old_emb.contains(q) {
+      let (bn, _) = diag_native_strip_canon_hash(q)
+      if cur_emb_cnt.get(bn) == Some(1) && old_emb_cnt.get(bn) == Some(1) {
+        match old_emb_raw.get(bn) {
+          Some(old_raw) => old_remap.set(old_raw, q)
+          None => ()
+        }
+      }
+    }
+  }
   (diag_native_sort_pkg_diffs(out), old_remap)
+}
+
+///|
+/// Hashed package IDs (`name__<8hex>`) that `rep`'s symbols name only as
+/// qualifiers (`0P` first component or its `pkg::` prefix, the `pkg::` prefix
+/// of `0P`'s second component and of `0N`), absent from `known`: packages
+/// with no code of their own. Type and item names are never taken.
+fn diag_native_embedded_pkgs(rep : DiagNativeReport, known : Map[String, Int64]) -> Array[String] {
+  let out : Array[String] = []
+  for sym in rep.symbols {
+    let s = sym.name
+    let n = s.length()
+    let mut i = 0
+    while i + 2 < n {
+      if s.code_unit_at(i) == 48 {
+        let tag = s.code_unit_at(i + 1)
+        if tag == 80 {
+          let (la, p1) = diag_native_parse_uint_at(s, i + 2)
+          if p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
+            let aend = p1 + 1 + la
+            if aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
+              let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p1 + 1, aend)))
+              diag_native_add_embedded(diag_native_qual_head(a, true), known, out)
+              let (lb, p2) = diag_native_parse_uint_at(s, aend + 2)
+              if p2 > aend + 2 && p2 < n && s.code_unit_at(p2) == 95 && p2 + 1 + lb <= n {
+                let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p2 + 1, p2 + 1 + lb)))
+                diag_native_add_embedded(diag_native_qual_head(b, false), known, out)
+              }
+            }
+          }
+        } else if tag == 78 {
+          let (nl, p1) = diag_native_parse_uint_at(s, i + 2)
+          if nl > 0 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 && p1 + 1 + nl <= n {
+            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, p1 + 1, p1 + 1 + nl)))
+            diag_native_add_embedded(diag_native_qual_head(nm, false), known, out)
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  out
+}
+
+///|
+/// The `pkg` of `pkg::rest`; without `::`, `x` itself when `whole`, else `""`.
+fn diag_native_qual_head(x : String, whole : Bool) -> String {
+  let n = x.length()
+  let mut i = 0
+  while i + 1 < n {
+    if x.code_unit_at(i) == 58 && x.code_unit_at(i + 1) == 58 {
+      return slice_str(x, 0, i)
+    }
+    i = i + 1
+  }
+  if whole { x } else { "" }
+}
+
+///|
+fn diag_native_add_embedded(q : String, known : Map[String, Int64], out : Array[String]) -> Unit {
+  if q.length() == 0 || known.contains(q) || out.contains(q) {
+    return
+  }
+  let (_, cid) = diag_native_strip_canon_hash(q)
+  if cid.length() > 0 {
+    out.push(q)
+  }
 }
 
 ///|
