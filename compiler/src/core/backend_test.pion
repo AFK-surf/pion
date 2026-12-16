@@ -23638,3 +23638,82 @@ test "Bytes binary writes check bounds and mmap before endian stores" {
     assert_true(ssa.contains("storew "), ssa)
   }
 }
+
+///|
+fn flat_literal_rows(row : String, n : Int) -> String {
+  "[" + join_strs(Array::make(n, row), ", ") + "]"
+}
+
+///|
+test "flat literal tables preserve layouts and copy thresholds" {
+  for target in ["", "wasm32"] {
+    let min_rows = if target == "" { 16 } else { 24 }
+    for n in [min_rows - 1, min_rows] {
+      let src = "pub fn rows() -> Array[(Int, String)] { " + flat_literal_rows("(-7, \"a\")", n) + " }"
+      let s = t_w1_ssa(src, true, target)
+      assert_true(s.contains("call $pion_arr_copy(") == (n == min_rows), src)
+      assert_true(s.contains("w 2, w 16, l $") == (n == min_rows), src)
+      if n == min_rows {
+        assert_true(s.contains("_words = align 8 { l -7, l $pion_str_"), "word slots")
+        assert_true(!s.contains("section \".rodata\" data $pion_i32_literal_"), "relocatable words")
+      }
+    }
+    let fixed = t_w1_ssa("pub fn rows() -> FixedArray[(Int, String, Bool)] { " +
+      flat_literal_rows("(2, \"b\", true)", 24) + " }", true, target)
+    assert_true(fixed.contains("call $pion_arr_copy(") && fixed.contains("w 2, w 24, l $"), "fixed mask")
+    let row = "Item::{ ok: true, d: -1.25, wide: -9L, name: \"field\", n: -4 }"
+    let rec = t_w1_ssa("val struct Item { n : Int, name : String, wide : Int64, d : Double, ok : Bool }\n" +
+      "pub fn rows() -> Array[Item] { " + flat_literal_rows(row, 24) + " }", true, target)
+    assert_true(rec.contains("w 2, w 40, l $") && rec.contains("call $pion_arr_copy("), "record mask")
+    assert_true(rec.contains("_hdr + 24, l -9, d d_-1.25, l 1"), "declaration order")
+    for n in [0, 2, 24] {
+      let imm = t_w1_ssa("pub fn rows() -> ImmArray[(String, Int)] { " +
+        flat_literal_rows("(\"word\", 9)", n) + " }", true, target)
+      let len = n.to_string()
+      assert_true(imm.contains("h 3, h 11, l 0, l " + len + ", l " + len + ", w 1, w 16, l "), "immortal header " + len)
+      assert_true(!imm.contains("call $pion_arr_copy(") && !imm.contains("call $pion_arr_new("), "static array")
+      assert_true(imm.contains("_words = align 8") == (n > 0), "empty payload")
+    }
+    let pod = t_w1_ssa("pub fn rows() -> Array[(UInt, Char, UInt64, Byte)] { " +
+      flat_literal_rows("(4294967295U, 'A', 18446744073709551615UL, b'x')", 24) + " }", true, target)
+    assert_true(pod.contains("section \".rodata\" data $pion_i32_literal_") &&
+      pod.contains("w 0, w 32, l $") && pod.contains("l 4294967295, l 65, l -1, l 120"), "scalar slots")
+  }
+}
+
+///|
+test "flat literal tables reject dynamic slots and boxed or packed records" {
+  let cr = check_source_files_full("flat", ["main.pion"], ["pub fn probe(n : Int) -> Int { n }"])
+  let pe = borrow_cert_test_pe(cr, "probe")
+  let ty : Ty = TTuple([TString, TInt])
+  let row : LExpr = LTuple([LLit("string", "unused", TString), LLit("int", "3", TInt)], ty)
+  let rows = Array::make(24, row)
+  rows[23] = LTuple([LLit("string", "last", TString), LVar("n", TInt)], ty)
+  assert_true(pir_try_emit_const_array_lit(pe, rows, TArray(ty)) is None, "late fallback")
+  assert_true(!pe.g.string_ids.contains("unused") && !pe.g.string_ids.contains("last"), "no orphan strings")
+  for target in ["", "wasm32"] {
+    for kind in ["struct", "val struct"] {
+      let s = t_w1_ssa(kind + " Pair { a : Int, b : Int }\npub fn rows() -> Array[Pair] { " +
+        flat_literal_rows("Pair::{ a: 1, b: 2 }", 24) + " }", true, target)
+      assert_true(!s.contains("call $pion_arr_copy(") && !s.contains("i32_literal_"), kind)
+    }
+    let dyn = t_w1_ssa("pub fn rows(n : Int) -> Array[(Int, String)] { " +
+      flat_literal_rows("(n, \"x\")", 24) + " }", true, target)
+    assert_true(!dyn.contains("call $pion_arr_copy("), "dynamic input")
+  }
+}
+
+///|
+test "flat literal tables use imported record layout" {
+  let lib = check_source_files_full("records", ["lib.pion"],
+    ["pub val struct Entry { pub key : Int, pub label : String, pub value : String }"])
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let src = "import \"records\"\npub fn rows() -> Array[records::Entry] { " +
+    flat_literal_rows("records::Entry::{ key: 5, label: \"k\", value: \"v\" }", 24) + " }"
+  for wasm in [false, true] {
+    let app = check_source_files_with_imports("app", ["app.pion"], [src], [imported_pkg_new("records", lib.tc)], true)
+    assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+    let s = emit_qbe_package_multi_for_target(app.pkg, app.tc, true, false, ["records"], wasm).ssa
+    assert_true(s.contains("call $pion_arr_copy(") && s.contains("w 6, w 24, l $"), "imported mask")
+  }
+}
