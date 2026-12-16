@@ -19453,6 +19453,52 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
 }
 
 ///|
+test "a function value with an untyped None return is reabstracted where a refined function type is expected" {
+  let pre =
+    #|struct Hold {
+    #|  f : () -> Option[String]
+    #|}
+    #|fn run(f : () -> Option[String]) -> Option[String] {
+    #|  f()
+    #|}
+    #|fn apply[T](f : () -> T) -> T {
+    #|  f()
+    #|}
+    #|pub fn use_it(z : Option[Int], kept : Option[String]) -> Option[String] {
+    #|  let inner = fn() {
+    #|    match z {
+    #|      Some(_) => None
+    #|      None => None
+    #|    }
+    #|  }
+    #|
+  let uses = [
+    "  run(inner)\n}\n",
+    "  let h = Hold::{ f: inner }\n  (h.f)()\n}\n",
+    "  let g : () -> Option[String] = inner\n  g()\n}\n",
+    "  if kept.is_some() { kept } else { apply(inner) }\n}\n",
+    "  let fs : Array[() -> Option[String]] = [inner]\n  fs[0]()\n}\n",
+    "  let m = match kept {\n    Some(_) => fn() { kept }\n    None => inner\n  }\n  m()\n}\n",
+  ]
+  let mut ui = 0
+  while ui < uses.length() {
+    let cr = check_source_files_with_imports("reab_" + ui.to_string(), ["lib.pion"], [pre + uses[ui]], [], true)
+    assert_true(cr.diagnostics.length() == 0, uses[ui] + check_result_to_json(cr.diagnostics))
+    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+    // The thunk: a closure calling the wrapped one indirectly, then mapping its boxed
+    // `None` to the niche `Option[String]`.
+    let mut thunks = 0
+    for f in ssa.split("function ") {
+      if str_contains(f, "(l %env") && str_contains(f, "=l call %") && str_contains(f, "add $pion_none_hdr, 24") {
+        thunks = thunks + 1
+      }
+    }
+    assert_true(thunks >= 1, "use " + ui.to_string() + " must reabstract `inner`:\n" + ssa)
+    ui = ui + 1
+  }
+}
+
+///|
 test "non-inlined Mutex::with_lock / FixedArray::makei callbacks normalize untyped None results to the call site" {
   let src =
     #|pub fn wl(kept : Option[String], z : Option[Int]) -> (Option[String], Option[Int]) {

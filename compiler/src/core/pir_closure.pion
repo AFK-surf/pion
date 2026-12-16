@@ -978,6 +978,7 @@ fn pir_emit_closure_body(
   g.fn_buf_pool_body.push(g.fn_body)
 
   // Restore enclosing function emission state.
+  g.cur_pe = Some(pe)
   g.fn_allocs = saved_allocs
   g.fn_body = saved_body
   g.cur_lbl = saved_cur_lbl
@@ -1217,6 +1218,39 @@ fn pir_load_closure_cap(pe : PirEmit, cname : String, cty : Ty) -> (String, Bool
     qbe_as_l(g, qval(qbe_coerce_val(g, cv, cty), cty))
   }
   (lv, is_cell)
+}
+
+///|
+/// Reabstraction thunk: a function value `v : (P...) -> R1` used where `(P...) -> R2`
+/// is expected, `R1` still holding an untyped leaf (`Option[<error>]` built as the
+/// boxed `$pion_none_hdr`) that `R2` refines to a niche / packed layout. The closure
+/// code of `v` cannot change, so it is wrapped in a closure `fn(p...) { v(p...) }`
+/// typed `R2`, whose call normalizes the result (`qbe_clo_call_result`). Returns
+/// the owned thunk; `v` stays borrowed (the thunk captures its own reference).
+fn pir_reabstract_fn(pe : PirEmit, v : QbeVal, dst_ty : Ty) -> String {
+  let g = pe.g
+  let (pts, dr) = match dst_ty {
+    TFn(ps, r) => (ps, r)
+    _ => return v.reg
+  }
+  let id = slice_str(qbe_tmp(g), 1, 0x7fffffff)
+  let fname = "__reab_f" + id
+  pir_bind_var(pe, fname, v.ty, v.reg)
+  let params : Array[(String, Ty)] = []
+  let args : Array[LArg] = []
+  let mut i = 0
+  while i < pts.length() {
+    let pn = "__reab_p" + id + "_" + i.to_string()
+    params.push((pn, pts[i]))
+    args.push(AVal(LVar(pn, pts[i])))
+    i = i + 1
+  }
+  let rn = "__reab_r" + id
+  let body = LBlock::{
+    stmts: [LSCall(rn, dr, CClosure(LVar(fname, v.ty)), args, [], false, pe.fn_span)],
+    tail: Some(LVar(rn, dr)),
+  }
+  pir_emit_closure_val(pe, params, dr, [(fname, v.ty)], body, pe.fn_span, dst_ty, false).reg
 }
 
 ///|
