@@ -2864,58 +2864,10 @@ pub fn format_workspace_test_report_json_with_outputs(
   deps_skipped : Int,
   outputs : Array[String],
 ) -> String {
-  let mut passed = 0
-  let mut failed = 0
-  let mut i = 0
-  while i < names.length() && i < passed_flags.length() {
-    if passed_flags[i] {
-      passed = passed + 1
-    } else {
-      failed = failed + 1
-    }
-    i = i + 1
-  }
-  let sb = StringBuilder()
-  sb.write_string("{\"ok\":")
-  sb.write_string(if failed == 0 { "true" } else { "false" })
-  sb.write_string(",\"total\":")
-  sb.write_string((passed + failed).to_string())
-  sb.write_string(",\"passed\":")
-  sb.write_string(passed.to_string())
-  sb.write_string(",\"failed\":")
-  sb.write_string(failed.to_string())
-  sb.write_string(",\"deps_skipped\":")
-  sb.write_string(deps_skipped.to_string())
-  sb.write_string(",\"packages\":[")
-  i = 0
-  while i < packages.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    sb.write_string(json_quote(packages[i]))
-    i = i + 1
-  }
-  sb.write_string("],\"tests\":[")
-  i = 0
-  while i < names.length() && i < passed_flags.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    sb.write_string("{\"pkg\":")
-    sb.write_string(json_quote(if i < test_pkgs.length() { test_pkgs[i] } else { "" }))
-    sb.write_string(",\"name\":")
-    sb.write_string(json_quote(names[i]))
-    sb.write_string(",\"ok\":")
-    sb.write_string(if passed_flags[i] { "true" } else { "false" })
-    if !passed_flags[i] && i < outputs.length() && outputs[i].length() > 0 {
-      sb.write_string(",\"output\":")
-      sb.write_string(json_quote(outputs[i]))
-    }
-    sb.write_string("}")
-    i = i + 1
-  }
-  sb.write_string("]}")
-  sb.to_string()
+  format_runner_test_report_json(
+    packages, test_pkgs, names, passed_flags, deps_skipped, outputs,
+    false, [], 0L, 0L, [], [], [], workspace=true,
+  )
 }
 
 ///|
@@ -2930,6 +2882,32 @@ pub fn format_workspace_test_report_json_with_outputs_timings(
   build_ms : Int64,
   run_ms : Int64,
 ) -> String {
+  format_runner_test_report_json(
+    packages, test_pkgs, names, passed_flags, deps_skipped, outputs,
+    true, durs_us, build_ms, run_ms, [], [], [], workspace=true,
+  )
+}
+
+///|
+/// The CLI uses one writer for both report shapes. A missing kind (Wasm)
+/// and kind zero both mean there was no successful fallback to report.
+pub fn format_runner_test_report_json(
+  packages : Array[String],
+  test_pkgs : Array[String],
+  names : Array[String],
+  passed_flags : Array[Bool],
+  deps_skipped : Int,
+  outputs : Array[String],
+  timings : Bool,
+  durs_us : Array[Int64],
+  build_ms : Int64,
+  run_ms : Int64,
+  iso_kind : Array[Int],
+  iso_prior : Array[Int],
+  iso_ms : Array[Int64],
+  workspace~ : Bool = false,
+) -> String {
+  let mut reruns = 0
   let mut passed = 0
   let mut failed = 0
   let mut tests_us : Int64 = 0L
@@ -2941,22 +2919,27 @@ pub fn format_workspace_test_report_json_with_outputs_timings(
   while i < names.length() && i < passed_flags.length() {
     if passed_flags[i] {
       passed = passed + 1
+      if i < iso_kind.length() && iso_kind[i] > 0 {
+        reruns = reruns + 1
+      }
     } else {
       failed = failed + 1
     }
-    let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
+    let d = if timings && i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
     tests_us = tests_us + d
-    let p = if i < test_pkgs.length() { test_pkgs[i] } else { "" }
-    match pkg_idx.get(p) {
-      Some(idx) => {
-        pkg_counts[idx] = pkg_counts[idx] + 1
-        pkg_us[idx] = pkg_us[idx] + d
-      }
-      None => {
-        pkg_idx.set(p, pkg_names.length())
-        pkg_names.push(p)
-        pkg_counts.push(1)
-        pkg_us.push(d)
+    if timings && workspace {
+      let p = if i < test_pkgs.length() { test_pkgs[i] } else { "" }
+      match pkg_idx.get(p) {
+        Some(idx) => {
+          pkg_counts[idx] = pkg_counts[idx] + 1
+          pkg_us[idx] = pkg_us[idx] + d
+        }
+        None => {
+          pkg_idx.set(p, pkg_names.length())
+          pkg_names.push(p)
+          pkg_counts.push(1)
+          pkg_us.push(d)
+        }
       }
     }
     i = i + 1
@@ -2964,33 +2947,45 @@ pub fn format_workspace_test_report_json_with_outputs_timings(
   let sb = StringBuilder()
   sb.write_string("{\"ok\":")
   sb.write_string(if failed == 0 { "true" } else { "false" })
-  sb.write_string(",\"total\":")
-  sb.write_string((passed + failed).to_string())
+  if workspace {
+    sb.write_string(",\"total\":")
+    sb.write_string((passed + failed).to_string())
+  }
   sb.write_string(",\"passed\":")
   sb.write_string(passed.to_string())
   sb.write_string(",\"failed\":")
   sb.write_string(failed.to_string())
-  sb.write_string(",\"deps_skipped\":")
-  sb.write_string(deps_skipped.to_string())
-  sb.write_string(",\"packages\":[")
-  i = 0
-  while i < packages.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    sb.write_string(json_quote(packages[i]))
-    i = i + 1
+  if reruns > 0 {
+    sb.write_string(",\"isolated_reruns\":")
+    sb.write_string(reruns.to_string())
   }
-  sb.write_string("],\"tests\":[")
+  if workspace {
+    sb.write_string(",\"deps_skipped\":")
+    sb.write_string(deps_skipped.to_string())
+    sb.write_string(",\"packages\":[")
+    i = 0
+    while i < packages.length() {
+      if i > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(packages[i]))
+      i = i + 1
+    }
+    sb.write_string("]")
+  }
+  sb.write_string(",\"tests\":[")
   i = 0
   while i < names.length() && i < passed_flags.length() {
     if i > 0 {
       sb.write_string(",")
     }
-    let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
-    sb.write_string("{\"pkg\":")
-    sb.write_string(json_quote(if i < test_pkgs.length() { test_pkgs[i] } else { "" }))
-    sb.write_string(",\"name\":")
+    sb.write_string("{")
+    if workspace {
+      sb.write_string("\"pkg\":")
+      sb.write_string(json_quote(if i < test_pkgs.length() { test_pkgs[i] } else { "" }))
+      sb.write_string(",")
+    }
+    sb.write_string("\"name\":")
     sb.write_string(json_quote(names[i]))
     sb.write_string(",\"ok\":")
     sb.write_string(if passed_flags[i] { "true" } else { "false" })
@@ -2998,12 +2993,31 @@ pub fn format_workspace_test_report_json_with_outputs_timings(
       sb.write_string(",\"output\":")
       sb.write_string(json_quote(outputs[i]))
     }
-    sb.write_string(",\"duration_us\":")
-    sb.write_string(d.to_string())
-    sb.write_string(",\"duration_ms\":")
-    sb.write_string((d / 1000L).to_string())
+    if passed_flags[i] && i < iso_kind.length() && iso_kind[i] > 0 {
+      sb.write_string(",\"isolated_rerun\":true,\"batch_fail\":")
+      sb.write_string(if iso_kind[i] == 2 { "\"early_exit\"" } else { "\"failed\"" })
+      if i < iso_prior.length() && iso_prior[i] >= 0 {
+        sb.write_string(",\"batch_prior_tests\":")
+        sb.write_string(iso_prior[i].to_string())
+      }
+      if timings && i < iso_ms.length() && iso_ms[i] >= 0L {
+        sb.write_string(",\"isolated_rerun_ms\":")
+        sb.write_string(iso_ms[i].to_string())
+      }
+    }
+    if timings {
+      let d = if i < durs_us.length() && durs_us[i] > 0L { durs_us[i] } else { 0L }
+      sb.write_string(",\"duration_us\":")
+      sb.write_string(d.to_string())
+      sb.write_string(",\"duration_ms\":")
+      sb.write_string((d / 1000L).to_string())
+    }
     sb.write_string("}")
     i = i + 1
+  }
+  if !timings {
+    sb.write_string("]}")
+    return sb.to_string()
   }
   let bms = if build_ms > 0L { build_ms } else { 0L }
   let rms = if run_ms > 0L { run_ms } else { 0L }
@@ -3013,6 +3027,10 @@ pub fn format_workspace_test_report_json_with_outputs_timings(
   sb.write_string(rms.to_string())
   sb.write_string(",\"tests_us\":")
   sb.write_string(tests_us.to_string())
+  if !workspace {
+    sb.write_string("}}")
+    return sb.to_string()
+  }
   sb.write_string(",\"packages\":[")
   i = 0
   while i < pkg_names.length() {

@@ -2008,3 +2008,45 @@ test "link.dep: [link.dep.<pkg>] / .<os> / .<target> cc_flags" {
     Err(e) => panic("expected root package [link.dep.d] ok, got: " + e)
   }
 }
+
+///|
+test "isolated reruns preserve clean reports and annotate only recovered tests" {
+  let names = ["clean", "retry", "exit", "bad"]
+  let oks = [true, true, true, false]
+  let outputs = ["", "", "", "oops"]
+  let pkgs = ["p", "p", "p", "p"]
+  let us = [1000L, 2000L, 3000L, 4000L]
+  for ws in [false, true] {
+    for timed in [false, true] {
+      let clean = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [0, 0, 0, 1], [], [], workspace=ws,
+      )
+      let original = if ws {
+        if timed {
+          format_workspace_test_report_json_with_outputs_timings(["p"], pkgs, names, oks, 1, outputs, us, 5L, 6L)
+        } else {
+          format_workspace_test_report_json_with_outputs(["p"], pkgs, names, oks, 1, outputs)
+        }
+      } else if timed {
+        format_test_report_json_with_outputs_timings(names, oks, outputs, us, 5L, 6L)
+      } else {
+        format_test_report_json_with_outputs(names, oks, outputs)
+      }
+      mf_check(clean == original, "unchanged report: " + clean)
+      let report = format_runner_test_report_json(
+        ["p"], pkgs, names, oks, 1, outputs, timed, us, 5L, 6L,
+        [0, 1, 2, 1], [-1, 1, 0, 2], [0L, 7L, 0L, 9L], workspace=ws,
+      )
+      mf_check(mf_has(report, "\"failed\":1,\"isolated_reruns\":2,"), report)
+      let retry_ms = if timed { ",\"isolated_rerun_ms\":7," } else { "}" }
+      let exit_ms = if timed { ",\"isolated_rerun_ms\":0," } else { "}" }
+      mf_check(mf_has(report, "\"name\":\"retry\",\"ok\":true,\"isolated_rerun\":true,\"batch_fail\":\"failed\",\"batch_prior_tests\":1" + retry_ms), report)
+      mf_check(mf_has(report, "\"name\":\"exit\",\"ok\":true,\"isolated_rerun\":true,\"batch_fail\":\"early_exit\",\"batch_prior_tests\":0" + exit_ms), report)
+      mf_check(mf_has(report, "\"isolated_rerun_ms\"") == timed, report)
+      let tail = if timed { ",\"duration_us\":" } else { "}" }
+      mf_check(mf_has(report, "\"name\":\"clean\",\"ok\":true" + tail), report)
+      mf_check(mf_has(report, "\"name\":\"bad\",\"ok\":false,\"output\":\"oops\"" + tail), report)
+    }
+  }
+}

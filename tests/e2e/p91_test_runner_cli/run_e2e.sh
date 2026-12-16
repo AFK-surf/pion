@@ -1412,8 +1412,20 @@ python3 - "$TMP_DIR/ex0_def.json" "$TMP_DIR/ex0_iso.json" "$TMP_DIR/ex0_def.trac
 import json, os, subprocess, sys
 jd = open(sys.argv[1]).read()
 ji = open(sys.argv[2]).read()
-assert jd == ji, f"_Exit(0) JSON mismatch:\ndef={jd}\niso={ji}"
 d = json.loads(jd)
+iso = json.loads(ji)
+fields = {"isolated_reruns", "isolated_rerun", "batch_fail", "batch_prior_tests", "isolated_rerun_ms"}
+assert all(fields.isdisjoint(row) for row in [iso, *iso["tests"]]), iso
+assert d["isolated_reruns"] == 1, d
+first = d["tests"][0]
+assert first["name"] == "t0_early_exit0" and first["isolated_rerun"] is True, first
+assert first["batch_fail"] == "early_exit" and first["batch_prior_tests"] == 0, first
+assert "isolated_rerun_ms" not in first, first
+assert all(fields.isdisjoint(t) for t in d["tests"][1:]), d
+del d["isolated_reruns"]
+for key in ("isolated_rerun", "batch_fail", "batch_prior_tests"):
+    del first[key]
+assert d == iso, f"_Exit(0) JSON mismatch:\ndef={jd}\niso={ji}"
 assert d["ok"] is False and d["total"] == 3 and d["passed"] == 2 and d["failed"] == 1, d
 got = {t["name"]: t["ok"] for t in d["tests"]}
 assert got == {"t0_early_exit0": True, "t1_must_fail": False, "t2_pass": True}, got
@@ -1468,6 +1480,39 @@ pub let shared_flag : Array[Int] = [0]
 pub fn set_flag() -> Unit { shared_flag[0] = 1 }
 pub fn get_flag() -> Int { shared_flag[0] }
 EOF
+# Two tests in one batch. The second sees the mutation only when shared.
+PAIR="$TMP_DIR/pair"
+mkdir -p "$PAIR/src"
+cp "$BIS_A/pion.toml" "$PAIR/"
+cp "$BIS_A/src/lib.pion" "$PAIR/src/"
+wf > "$PAIR/src/pair_test.pion" <<'EOF'
+test "mutate" { set_flag() }
+test "observe" { debug_assert(get_flag() == 0, "state leaked") }
+EOF
+"$PIONC" test --json "$PAIR" > "$TMP_DIR/pair.json"
+"$PIONC" test --json --timings "$PAIR" > "$TMP_DIR/pair_timed.json"
+"$PIONC" test "$PAIR" > "$TMP_DIR/pair.txt"
+"$PIONC" test --json --filter mutate "$PAIR" > "$TMP_DIR/clean.json"
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for filename in ("pair.json", "pair_timed.json"):
+    d = json.loads((root / filename).read_text())
+    assert d["ok"] is True and d["isolated_reruns"] == 1, d
+    first, second = d["tests"]
+    assert first["name"] == "mutate" and "isolated_rerun" not in first, d
+    assert second["name"] == "observe" and second["isolated_rerun"] is True, d
+    assert second["batch_fail"] == "failed" and second["batch_prior_tests"] == 1, d
+    if filename == "pair_timed.json":
+        assert type(second["isolated_rerun_ms"]) is int and second["isolated_rerun_ms"] >= 0, d
+    else:
+        assert all("isolated_rerun_ms" not in t for t in d["tests"]), d
+    assert ("duration_us" in second) == (filename == "pair_timed.json"), d
+assert "test result: ok. 2 passed; 0 failed; 1 isolated rerun" in (root / "pair.txt").read_text().splitlines()
+clean = json.loads((root / "clean.json").read_text())
+assert clean["ok"] and "isolated_reruns" not in clean and "isolated_rerun" not in clean["tests"][0], clean
+PYEOF
+
 python3 - "$BIS_A/src/bisect_a_test.pion" <<'PYEOF'
 import sys
 with open(sys.argv[1], "w") as f:
@@ -1492,6 +1537,10 @@ for j in (2, 4, 8):
     jj = open(os.path.join(td, f"bisa_j{j}.json")).read()
     assert jj == j1, f"(h6a) --jobs {j} JSON differs from --jobs 1"
 d = json.loads(j1)
+t = d["tests"][48]
+assert d["isolated_reruns"] == 1 and t["isolated_rerun"] is True, d
+assert t["batch_fail"] == "failed" and t["batch_prior_tests"] == 12, t
+assert "isolated_rerun_ms" not in t, t
 assert d["ok"] is True and d["total"] == 64 and d["passed"] == 64 and d["failed"] == 0, d
 # Cold run j=1 executes batch 0 during Phase 1 build overlap; warm runs j=2,4,8 report all 4 units in Phase 2.
 for j in (2, 4, 8):
@@ -1686,6 +1735,10 @@ j1 = open(os.path.join(td, "bise_j1.json")).read()
 j4 = open(os.path.join(td, "bise_j4.json")).read()
 assert j4 == j1, f"(h6e) --jobs 4 JSON differs from --jobs 1"
 d = json.loads(j1)
+t = d["tests"][0]
+assert d["isolated_reruns"] == 1 and t["isolated_rerun"] is True, d
+assert t["batch_fail"] == "early_exit" and t["batch_prior_tests"] == 0, t
+assert "isolated_rerun_ms" not in t, t
 assert d["ok"] is False and d["total"] == 17 and d["passed"] == 16 and d["failed"] == 1, d
 got = {t["name"]: t["ok"] for t in d["tests"]}
 assert got["t_00"] is True and got["t_04"] is False, got
