@@ -11,8 +11,8 @@ let WASM_TY_V128 : Int = 5
 
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
-// Wasm32 runtime ABI version (v5: 288B __pion_slab_ctl w/ Frontier/Sub-Arena heap_top at +280 + 18 O(1) medium buckets + 4 KiB-aligned coalescing huge freelist at +276 with low-address front-carving & exact min_grow + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
-pub let WASM_RT_ABI_VERSION : Int = 5
+// Wasm32 runtime ABI version (v6: tagged slot drop masks stored as `-1 - mask` (bit 31 set, 1 B sLEB for small masks); v5: 288B __pion_slab_ctl w/ Frontier/Sub-Arena heap_top at +280 + 18 O(1) medium buckets + 4 KiB-aligned coalescing huge freelist at +276 with low-address front-carving & exact min_grow + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
+pub let WASM_RT_ABI_VERSION : Int = 6
 
 // Wasm32 profiler mode bitmask (CPU=1, ALLOC=2, RC=4)
 pub let WASM_PROF_CPU : Int = 1
@@ -4358,7 +4358,8 @@ fn wasm_lookup_sig(ctx : WasmModCtx, param_tys : Array[Int], ret_ty : Int) -> In
 
 ///|
 /// P47-A: Parse compiler-generated `pion_drop_slots_<decimal_mask>` (emitted by `qbe_slots_canonical_key`
-/// when all pointer slots are in 0..30) into a tagged 31-bit slot mask `(0x80000000L | mask)`; else 0L.
+/// when all pointer slots are in 0..30) into a tagged 31-bit slot mask `-1L - mask` (`~mask`: negative, bit 31
+/// set in the i32 view, so `i64.const` costs 1 B sLEB for masks <= 63 instead of 5 B for `0x80000000 | mask`); else 0L.
 /// Symbols with `max_slot >= 31` use `pion_drop_slots_x_<hex>` and naturally return 0L (normal call_indirect).
 fn wasm_try_parse_slot_drop_mask(sym : String) -> Int64 {
   let n = sym.length()
@@ -4381,7 +4382,7 @@ fn wasm_try_parse_slot_drop_mask(sym : String) -> Int64 {
   if mask <= 0L {
     return 0L
   }
-  2147483648L | mask
+  -1L - mask
 }
 
 ///|
@@ -4409,7 +4410,7 @@ fn wasm_try_parse_nonneg_int(s : String) -> Int {
 /// P47-A: General SSA-level recognizer for pure slot-dropping functions (`$pion_drop_struct_*`,
 /// `$pion_drop_slots_*`, `$pion_drop_clo_*`) that only load 8-byte aligned slots in 0..30
 /// from `%p` and call `$pion_rc_dec` on each (with or without a `jnz` null guard).
-/// Returns `(0x80000000L | mask)` on exact match, else `0L`.
+/// Returns the tagged mask `-1L - mask` (`~mask`) on exact match, else `0L`.
 fn wasm_try_extract_slot_drop_mask(f : WasmFunc) -> Int64 {
   if f.ret_ty != WASM_TY_VOID || f.param_names.length() != 1 ||
   f.param_tys.length() != 1 || f.param_tys[0] != WASM_TY_I64 {
@@ -4514,7 +4515,7 @@ fn wasm_try_extract_slot_drop_mask(f : WasmFunc) -> Int64 {
   if count == 0 || mask <= 0L {
     return 0L
   }
-  2147483648L | mask
+  -1L - mask
 }
 
 ///|
