@@ -1376,21 +1376,21 @@ for ORD in 1 2; do
   grep -Eq 'function w \$[^ ]*pion_pkg_app_impl_0_0P(14_right|26_right_u_u[0-9a-f]{8})_x3a_x3aA_N1_B_M5_score\(' "$TMP_DIR/xr8_app${ORD}.ssa" || { echo "FAIL: missing right::A impl def in xr8_${ORD}" >&2; grep 'impl_0_' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
   awk '/via_left__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -Eq 'pion_pkg_app_impl_0_0P(13_left|25_left_u_u[0-9a-f]{8})_x3a_x3aA_N1_B_M5_score\(' || { echo "FAIL: via_left mono did not call left::A impl in xr8_${ORD}" >&2; awk '/via_left__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
   awk '/via_right__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -Eq 'pion_pkg_app_impl_0_0P(14_right|26_right_u_u[0-9a-f]{8})_x3a_x3aA_N1_B_M5_score\(' || { echo "FAIL: via_right mono did not call right::A impl in xr8_${ORD}" >&2; awk '/via_right__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
-  if awk '/^(export )?function .*via_trim_add__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q 'pion_str_concat'; then
+  if awk '/^(export |weak )?function .*via_trim_add__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q 'pion_str_concat'; then
     echo "FAIL: via_trim_add mono miscompiled as string concat in xr8_${ORD}" >&2
-    awk '/^(export )?function .*via_trim_add__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true
+    awk '/^(export |weak )?function .*via_trim_add__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true
     exit 1
   fi
-  awk '/^(export )?function .*via_ro_slice__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@bytes_ro/{f=1; next} /^@|^}/{f=0} f' | grep -q 'call \$pion_panic(' || { echo "FAIL: via_ro_slice mono missing @bytes_ro -> call \$pion_panic( in xr8_${ORD}" >&2; awk '/^(export )?function .*via_ro_slice__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
-  [ "$(awk '/^(export )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -c '=w shr .*, 31$')" -ge 2 ] || { echo "FAIL: via_neg_len_div mono missing signed shr 31 bias in xr8_${ORD}" >&2; awk '/^(export )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
-  if awk '/^(export )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q '=w shr .*, 1$'; then
+  awk '/^(export |weak )?function .*via_ro_slice__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@bytes_ro/{f=1; next} /^@|^}/{f=0} f' | grep -q 'call \$pion_panic(' || { echo "FAIL: via_ro_slice mono missing @bytes_ro -> call \$pion_panic( in xr8_${ORD}" >&2; awk '/^(export |weak )?function .*via_ro_slice__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
+  [ "$(awk '/^(export |weak )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -c '=w shr .*, 31$')" -ge 2 ] || { echo "FAIL: via_neg_len_div mono missing signed shr 31 bias in xr8_${ORD}" >&2; awk '/^(export |weak )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
+  if awk '/^(export |weak )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q '=w shr .*, 1$'; then
     echo "FAIL: via_neg_len_div mono unexpectedly used unsigned shr 1 in xr8_${ORD}" >&2
-    awk '/^(export )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true
+    awk '/^(export |weak )?function .*via_neg_len_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true
     exit 1
   fi
-  awk '/^(export )?function .*via_make_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q '=w shr .*, 31$' || { echo "FAIL: via_make_div mono missing signed shr 31 bias in xr8_${ORD}" >&2; awk '/^(export )?function .*via_make_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
-  awk '/^(export )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@wh_b_/{f=1; next} /^@|^}/{f=0} f' | grep -q 'call \$[^ ]*BumpMin.*min(' || { echo "FAIL: via_trait_min mono loop body missing BumpMin::min call in xr8_${ORD}" >&2; awk '/^(export )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
-  awk '/^(export )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@wh_b_/{f=1; next} /^@|^}/{f=0} f' | awk '/call \$[^ ]*BumpMin.*min\(/{seen=1; next} seen && /loadsw/{ok=1} END{exit(ok?0:1)}' || { echo "FAIL: via_trait_min mono hoisted h.n load out of loop in xr8_${ORD}" >&2; awk '/^(export )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
+  awk '/^(export |weak )?function .*via_make_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | grep -q '=w shr .*, 31$' || { echo "FAIL: via_make_div mono missing signed shr 31 bias in xr8_${ORD}" >&2; awk '/^(export |weak )?function .*via_make_div__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
+  awk '/^(export |weak )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@wh_b_/{f=1; next} /^@|^}/{f=0} f' | grep -q 'call \$[^ ]*BumpMin.*min(' || { echo "FAIL: via_trait_min mono loop body missing BumpMin::min call in xr8_${ORD}" >&2; awk '/^(export |weak )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
+  awk '/^(export |weak )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" | awk '/^@wh_b_/{f=1; next} /^@|^}/{f=0} f' | awk '/call \$[^ ]*BumpMin.*min\(/{seen=1; next} seen && /loadsw/{ok=1} END{exit(ok?0:1)}' || { echo "FAIL: via_trait_min mono hoisted h.n load out of loop in xr8_${ORD}" >&2; awk '/^(export |weak )?function .*via_trait_min__mono_/,/^}/' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
   grep -Eq 'function w \$[^ ]*pion_pkg_(p|0L13_p_u_u[0-9a-f]{8})_m_A_m_B__tag\(' "$TMP_DIR/xr8_app${ORD}.ssa" || { echo "FAIL: missing p::A_m_B::tag def in xr8_${ORD}" >&2; grep '_tag(' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
   grep -Eq 'function w \$[^ ]*pion_pkg_0L(7_p_um_uA|19_p_um_uA_u_u[0-9a-f]{8})_m_B__tag\(' "$TMP_DIR/xr8_app${ORD}.ssa" || { echo "FAIL: missing p_m_A::B::tag def in xr8_${ORD}" >&2; grep '_tag(' "$TMP_DIR/xr8_app${ORD}.ssa" >&2 || true; exit 1; }
   if command -v node >/dev/null 2>&1; then
@@ -1750,20 +1750,20 @@ XR9_NAT_REL="$("$TMP_DIR/xr9_app_rel_bin")"
 [ "$XR9_NAT_REL" = "$EXP_XR9" ] || { echo "FAIL: xr9 native release: $XR9_NAT_REL (want $EXP_XR9)" >&2; exit 1; }
 "$PIONC" build --target wasm32 --emit-ssa "$TMP_DIR/xr9_app.ssa" -o "$TMP_DIR/xr9_app.wasm" "$TMP_DIR/xr9/app"
 "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/xr9_app_rel.ssa" -o "$TMP_DIR/xr9_app_rel.wasm" "$TMP_DIR/xr9/app"
-awk '/^(export )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(left|0L16_left_u_u[0-9a-f]{8})_fn_make\(' || { echo "FAIL: via_alias_div mono did not call left::make" >&2; awk '/^(export )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
-if awk '/^(export )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*right.*make\('; then
+awk '/^(export |weak )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(left|0L16_left_u_u[0-9a-f]{8})_fn_make\(' || { echo "FAIL: via_alias_div mono did not call left::make" >&2; awk '/^(export |weak )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
+if awk '/^(export |weak )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*right.*make\('; then
   echo "FAIL: via_alias_div mono hijacked by caller alias right::make" >&2
-  awk '/^(export )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true
+  awk '/^(export |weak )?function .*via_alias_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true
   exit 1
 fi
-awk '/^(export )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(p|0L13_p_u_u[0-9a-f]{8})_fn_make' || { echo "FAIL: via_self_div mono did not call p::make" >&2; awk '/^(export )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
-if awk '/^(export )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*decoy.*make'; then
+awk '/^(export |weak )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(p|0L13_p_u_u[0-9a-f]{8})_fn_make' || { echo "FAIL: via_self_div mono did not call p::make" >&2; awk '/^(export |weak )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
+if awk '/^(export |weak )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*decoy.*make'; then
   echo "FAIL: via_self_div mono hijacked by caller alias p->decoy::make" >&2
-  awk '/^(export )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true
+  awk '/^(export |weak )?function .*via_self_div__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true
   exit 1
 fi
-awk '/^(export )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(modx|0L16_modx_u_u[0-9a-f]{8})_fn_Make\(' || { echo "FAIL: via_enum_clash mono did not call modx::Make" >&2; awk '/^(export )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
-VIA_PICK_BODY="$(awk '/^(export )?function .*via_pick_opt__mono_/,/^}/' "$TMP_DIR/xr9_app_rel.ssa")"
+awk '/^(export |weak )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(modx|0L16_modx_u_u[0-9a-f]{8})_fn_Make\(' || { echo "FAIL: via_enum_clash mono did not call modx::Make" >&2; awk '/^(export |weak )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
+VIA_PICK_BODY="$(awk '/^(export |weak )?function .*via_pick_opt__mono_/,/^}/' "$TMP_DIR/xr9_app_rel.ssa")"
 [ -n "$VIA_PICK_BODY" ] || { echo "FAIL: via_pick_opt mono missing from xr9_app_rel.ssa" >&2; exit 1; }
 if printf '%s\n' "$VIA_PICK_BODY" | grep -Eq 'call \$[^ ]*pick\(|pion_alloc'; then
   echo "FAIL: via_pick_opt mono in release mode missed scalarization" >&2

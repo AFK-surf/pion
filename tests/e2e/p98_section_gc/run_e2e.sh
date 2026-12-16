@@ -1316,6 +1316,10 @@ pub fn pair_eq[T : Eq](a : T, b : T) -> Int {
   }
   if acc > 0 { 1 } else { 0 }
 }
+
+pub fn same[T : Eq](a : T, b : T) -> Bool {
+  a == b
+}
 EOF
 
 put "$WMONO_WS/pkg_a/pion.toml" << 'EOF'
@@ -1336,6 +1340,10 @@ pub fn run_a(x : String, n : Int) -> String {
   let e1 = lib::pair_eq(s, s)
   let e2 = lib::pair_eq(n, 7)
   s + "#" + (e1 + e2).to_string() + "#" + tally(n, 2)
+}
+
+pub fn same_fn_a() -> (Int, Int) -> Bool {
+  lib::same
 }
 EOF
 
@@ -1372,6 +1380,10 @@ pub fn run_b(x : String, n : Int) -> String {
   m.set(n, n * 3)
   s + "#" + (e1 + e2).to_string() + "#" + m.get(n).unwrap_or(-1).to_string() + ":" + (n + 8).to_string(radix=16)
 }
+
+pub fn same_fn_b() -> (Int, Int) -> Bool {
+  lib::same
+}
 EOF
 
 put "$WMONO_WS/app/pion.toml" << 'EOF'
@@ -1391,12 +1403,16 @@ import "pkg_b"
 pub fn main(world : World) -> Int {
   let a = pkg_a::run_a("hi", 7)
   let b = pkg_b::run_b("lo", 9)
-  io_println(world, a + "|" + b)
+  // One instance of `lib::same[Int]` reached from two packages: the same
+  // function value on every backend (one weak definition after the link).
+  let fa = pkg_a::same_fn_a()
+  let fb = pkg_b::same_fn_b()
+  io_println(world, a + "|" + b + "|" + physical_equal(fa, fb).to_string() + fa(3, 3).to_string() + fb(3, 4).to_string())
   0
 }
 EOF
 
-WMONO_EXPECT="A:hi!#2#14:f:1|B=:lo?#1#27:11"
+WMONO_EXPECT="A:hi!#2#14:f:1|B=:lo?#1#27:11|truetruefalse"
 WMONO_DEV="$TMP/wmono_dev"
 WMONO_REL="$TMP/wmono_rel"
 WMONO_ASM="$TMP/wmono_asm"
@@ -1593,6 +1609,17 @@ if [ ! -s "$WMONO_WASM" ]; then
   echo "FAIL: p98 weak mono wasm32 output missing or empty" >&2
   exit 1
 fi
-echo "[PASS] p98: cross-package weak mono + vmap/radix helper dedup (dev + --release + PION_NO_DIRECT_OBJ=1 + nm unique + wasm32)"
+if command -v node >/dev/null 2>&1; then
+  for WFLAG in "" --release; do
+    PION_CACHE_DIR="$WMONO_CAS" PION_NO_WASM_OPT=1 "$PIONC" build $WFLAG --target wasm32 "$WMONO_WS/app" -o "$WMONO_WASM"
+    WMONO_GOT_WASM=$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$WMONO_WASM") || :
+    nocr "$WMONO_GOT_WASM"
+    if [ "$NOCR" != "$WMONO_EXPECT" ]; then
+      echo "FAIL: p98 weak mono wasm32 ${WFLAG:-dev} output: got '$NOCR', want '$WMONO_EXPECT'" >&2
+      exit 1
+    fi
+  done
+fi
+echo "[PASS] p98: cross-package weak mono + vmap/radix helper dedup (dev + --release + PION_NO_DIRECT_OBJ=1 + nm unique + wasm32 run)"
 
 echo "ALL p98_section_gc CHECKS PASSED!"
