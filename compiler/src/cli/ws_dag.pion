@@ -979,12 +979,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   }
 
   // Deterministic pre-publish barrier hook for parent-kill E2E tests (FIFO, zero sleep).
-  let barrier_dir = drv_env_str(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER")
-  if barrier_dir.length() > 0 {
-    let pid_s = c_cli_getpid().to_string()
-    let _ = fs_append(world, barrier_dir + "/ready.fifo", pid_s + "\n")
-    let _ = fs_read(world, barrier_dir + "/release.fifo")
-  }
+  drv_ws_test_barrier(world, "PION_TEST_WS_PRE_PUBLISH_BARRIER", "release.fifo")
 
   if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
     return 1
@@ -1499,6 +1494,16 @@ fn drv_temp_ssa_path(
 }
 
 ///|
+fn drv_ws_test_barrier(world : World, key : String, release : String) -> Unit {
+  let barrier_dir = drv_env_str(world, key)
+  if barrier_dir.length() > 0 {
+    let pid_s = c_cli_getpid().to_string()
+    let _ = fs_append(world, barrier_dir + "/ready.fifo", pid_s + "\n")
+    let _ = fs_read(world, drv_join_path(barrier_dir, release))
+  }
+}
+
+///|
 /// Authoritative parent-scheduled workspace DAG compiler (shared by Native and
 /// Wasm32). Dispatches worker processes only when >= 2 MISS packages are ready
 /// simultaneously and `eff_jobs > 1`. Under `eff_stub_first` (enabled whenever
@@ -1548,13 +1553,20 @@ fn drv_ws_fork_worker_loop(
   want_scale : Bool,
   n : Int,
 ) -> Int {
+  let mut barrier_done = false
   while true {
     let idx = c_cli_pipe_get(tasks_rd)
     if idx < 0 || idx >= n {
       break
     }
-    let task_path = stage_dir + "/fork_task_" + idx.to_string() + ".txt"
-    let res_path = stage_dir + "/fork_res_" + idx.to_string() + ".txt"
+    let task_id = idx.to_string()
+    if !barrier_done {
+      // First tasks are distinct, so each release FIFO has a single reader.
+      drv_ws_test_barrier(world, "PION_TEST_FORK_POOL_BARRIER", task_id)
+      barrier_done = true
+    }
+    let task_path = stage_dir + "/fork_task_" + task_id + ".txt"
+    let res_path = stage_dir + "/fork_res_" + task_id + ".txt"
     let finish_notify = fn(body : String) -> Bool {
       let _ = drv_ws_write_worker_result(world, res_path, body)
       c_cli_pipe_put(events_wr, idx) == 0

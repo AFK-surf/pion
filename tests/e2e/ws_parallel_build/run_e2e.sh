@@ -2699,11 +2699,20 @@ fi
 
 # E.5: Fault injection — SIGKILL 1 fork worker (no deadlock) & SIGKILL all fork workers (no SIGPIPE)
 python3 - "$PIONC" "$TMP_DIR" <<'PY'
-import ctypes, os, platform, signal, subprocess, sys, time
+import os, platform, select, signal, subprocess, sys, time
+from contextlib import ExitStack
 
 pionc, tmp_dir = sys.argv[1:3]
-if platform.system() not in ("Linux", "Darwin") or (os.cpu_count() or 1) < 2:
+if platform.system() not in ("Linux", "Darwin"):
     sys.exit(0)
+cpus = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+        else os.sysconf("SC_NPROCESSORS_ONLN") if hasattr(os, "sysconf")
+        else (os.cpu_count() or 1))
+if cpus < 2:
+    sys.exit(0)
+# The CLI caps jobs by online CPUs, which can exceed our affinity mask.
+# Limit the pool itself so kill_all targets every worker under taskset too.
+expected = min(4, cpus)
 
 ws = os.path.join(tmp_dir, "ws_fp_fault")
 os.makedirs(ws, exist_ok=True)
@@ -2740,7 +2749,7 @@ with open(os.path.join(adir, "src", "main.pion"), "w") as f:
     f.write('pub fn main(w : World) -> Int {\n  let s = ' + ' + '.join(f'{m}::entry(3)' for m in mids) + '\n  io_println(w, (s & 0x3fffffff).to_string())\n  0\n}\n')
 
 base_env = dict(os.environ)
-for k in ("PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES", "PION_TEST_WS_PRE_PUBLISH_BARRIER", "PION_NO_FORK_EMIT", "PION_STRICT_PARALLEL"):
+for k in ("PION_WS_PAR_MIN_PKG_BYTES", "PION_WS_PAR_MAX_ANC_BYTES", "PION_TEST_WS_PRE_PUBLISH_BARRIER", "PION_TEST_FORK_POOL_BARRIER", "PION_NO_FORK_EMIT", "PION_STRICT_PARALLEL"):
     base_env.pop(k, None)
 
 cas_ref = os.path.join(tmp_dir, "cas_fl_ref")
@@ -2752,41 +2761,7 @@ subprocess.run([pionc, "build", "--release", "--jobs", "1", "-o", ref_bin, adir]
                env=dict(base_env, PION_CACHE_DIR=cas_ref), check=True)
 ref_bytes = open(ref_bin, "rb").read()
 
-_darwin_proc_listpids = None
-if platform.system() == "Darwin":
-    try:
-        _lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        _fn = _lib.proc_listpids
-        _fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-        _fn.restype = ctypes.c_int
-        _darwin_proc_listpids = _fn
-    except Exception:
-        _darwin_proc_listpids = None
-
 def direct_children(ppid):
-    if _darwin_proc_listpids is not None:
-        buf = (ctypes.c_int32 * 256)()
-        nbytes = _darwin_proc_listpids(6, ppid, buf, ctypes.sizeof(buf))
-        if nbytes > 0:
-            n = nbytes // ctypes.sizeof(ctypes.c_int32)
-            return [int(buf[i]) for i in range(n) if buf[i] > 0 and int(buf[i]) != ppid]
-        return []
-    if platform.system() == "Linux":
-        res = []
-        for name in os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                st = open(f"/proc/{name}/stat", "rb").read()
-            except OSError:
-                continue
-            rp = st.rfind(b")")
-            if rp < 0:
-                continue
-            fields = st[rp + 2:].split()
-            if len(fields) >= 2 and fields[1].isdigit() and int(fields[1]) == ppid:
-                res.append(int(name))
-        return res
     out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True)
     res = []
     for ln in out.splitlines():
@@ -2801,39 +2776,58 @@ for mode in ("kill_one", "kill_all"):
     os.makedirs(cas, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
     out_bin = os.path.join(out_dir, "app")
-    proc = subprocess.Popen(
-        [pionc, "build", "--release", "--jobs", "4", "-o", out_bin, adir],
-        env=dict(base_env, PION_CACHE_DIR=cas),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    killed = 0
-    deadline = time.time() + 10.0
-    while proc.poll() is None and time.time() < deadline:
-        kids = direct_children(proc.pid)
-        if len(kids) >= 2:
-            targets = [kids[0]] if mode == "kill_one" else kids
+    ready = os.path.join(out_dir, "ready.fifo")
+    os.mkfifo(ready)
+    # A shared FIFO can leave a second Darwin reader blocked after close.
+    # Pre-create one per possible first task (core, mids, app). Keep both
+    # ends open so neither early workers nor a kill_all can block the test.
+    with open(ready, "r+b", buffering=0) as events, ExitStack() as gates:
+        for idx in range(len(mids) + 2):
+            release = os.path.join(out_dir, str(idx))
+            os.mkfifo(release)
+            gates.enter_context(open(release, "r+b", buffering=0))
+            # Unlink before close so late opens pass the barrier too.
+            gates.callback(os.unlink, release)
+        proc = subprocess.Popen(
+            [pionc, "build", "--release", "--jobs", str(expected), "-o", out_bin, adir],
+            env=dict(base_env, PION_CACHE_DIR=cas, PION_TEST_FORK_POOL_BARRIER=out_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # The 16 ready mids fill every slot, even on hosts with >2 CPUs.
+            deadline = time.monotonic() + 10
+            data = b""
+            while data.count(b"\n") < expected:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([events], [], [], remaining)[0]:
+                    raise SystemExit(f"FAIL [E.5-{mode}]: worker barrier timeout: {data!r}")
+                data += events.read(4096)
+            workers = {int(line) for line in data.splitlines()}
+            if len(workers) != expected or min(workers) <= 0 or not workers.issubset(direct_children(proc.pid)):
+                raise SystemExit(f"FAIL [E.5-{mode}]: invalid fork worker PIDs: {workers}")
+            targets = {min(workers)} if mode == "kill_one" else workers
             for kpid in targets:
-                try:
-                    os.kill(kpid, signal.SIGKILL)
-                    killed += 1
-                except ProcessLookupError:
-                    pass
-            break
-    try:
-        out, err = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise SystemExit(f"FAIL [E.5-{mode}]: timed out (deadlock after SIGKILLing {killed} worker(s))")
+                os.kill(kpid, signal.SIGKILL)
+            killed = len(targets)
+            gates.close()
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                gates.close()
+                proc.kill()
+                proc.wait()
     if proc.returncode != 0:
         raise SystemExit(f"FAIL [E.5-{mode}]: rc={proc.returncode} (killed={killed})\n{out}\n{err}")
-    if killed < 1:
-        raise SystemExit(f"FAIL [E.5-{mode}]: failed to observe and SIGKILL any fork worker (killed={killed})")
     if open(out_bin, "rb").read() != ref_bytes:
         raise SystemExit(f"FAIL [E.5-{mode}]: output binary differs from --jobs 1 reference after recovery")
+    # A surviving orphan would have a different PPID after the parent exits.
     leftover_kids = direct_children(proc.pid)
+    for pid in workers:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        leftover_kids.append(pid)
     if leftover_kids:
         raise SystemExit(f"FAIL [E.5-{mode}]: leftover child processes: {leftover_kids}")
     print(f"  [E.5-{mode}] SIGKILLed {killed} worker(s) -> recovered cleanly, byte-identical binary, 0 leftovers")
