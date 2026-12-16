@@ -1051,6 +1051,63 @@ if [ "$OUT_QMONO_REL" != "$EXP_QMONO" ]; then
   exit 1
 fi
 
+# Package constants and functions can share a name with a result variant.
+mkdir -p "$TMP_DIR/names/dep/src" "$TMP_DIR/names/app/src"
+cat > "$TMP_DIR/names/dep/pion.toml" <<'EOF'
+[package]
+name = "palette"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/names/dep/src/lib.pion" <<'EOF'
+pub enum Color { Red, Green, Blue }
+pub let Red : Color = Color::Green
+pub let Blue : Color = pick()
+fn pick() -> Color { Color::Red }
+pub fn local() -> Color { Red }
+pub enum Boxed[T] { Wrap(T), Empty }
+pub fn Wrap(_x : Int) -> Boxed[Int] { Boxed::Empty }
+EOF
+cat > "$TMP_DIR/names/app/pion.toml" <<'EOF'
+[package]
+name = "paint"
+version = "0.1.0"
+[dependencies]
+palette = { path = "../dep" }
+EOF
+cat > "$TMP_DIR/names/app/src/main.pion" <<'EOF'
+import "palette" as dep
+
+let table : ImmArray[dep::Color] = [dep::Red, dep::Blue, dep::Color::Blue]
+
+fn code(c : dep::Color) -> Int {
+  match c { dep::Color::Red => 1, dep::Color::Green => 2, dep::Color::Blue => 3 }
+}
+
+pub fn main(world : World) -> Int {
+  let a = code(dep::Red) * 100 + code(dep::Color::Red) * 10 + code(dep::local())
+  let b = code(table[0]) * 100 + code(table[1]) * 10 + code(table[2])
+  let c = match dep::Wrap(5) { dep::Boxed::Wrap(x) => x, dep::Boxed::Empty => 0 }
+  let d : dep::Boxed[Int] = dep::Boxed::Wrap(7)
+  let e = match d { dep::Boxed::Wrap(x) => x, dep::Boxed::Empty => 0 }
+  io_println(world, a.to_string() + "/" + b.to_string() + "/" + c.to_string() + "/" + e.to_string())
+  0
+}
+EOF
+for mode in dev release; do
+  flag=
+  if [ "$mode" = release ]; then flag=--release; fi
+  "$PIONC" build $flag -o "$TMP_DIR/names_$mode" "$TMP_DIR/names/app"
+  result=$("$TMP_DIR/names_$mode")
+  echo "p89_unit_enum names native $mode -> $result"
+  test "$result" = "212/213/0/7"
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build $flag --target wasm32 -o "$TMP_DIR/names_$mode.wasm" "$TMP_DIR/names/app"
+    result=$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/names_$mode.wasm")
+    echo "p89_unit_enum names wasm32 $mode -> $result"
+    test "$result" = "212/213/0/7"
+  fi
+done
+
 # =====================================================================
 # Part 4 (Wave AA3): canonical drop functions across units and packages.
 #   - Non-generic structs and niche enums drop through file-local
