@@ -70,11 +70,11 @@ pub fn parse(input : String) -> Result[JsonValue, String] {
   }
 }
 
-fn hex_digit(n : Int) -> Char {
+fn hex_digit(n : Int) -> Byte {
   if n < 10 {
-    (48 + n).unsafe_to_char()
+    (48 + n).to_byte()
   } else {
-    (87 + n).unsafe_to_char()
+    (87 + n).to_byte()
   }
 }
 
@@ -127,56 +127,60 @@ fn utf8_seq_len(s : String, i : Int) -> Int {
 /// Writes `s` as a quoted JSON string: `"`, `\` and control characters are
 /// escaped (`\n`, `\t`, ... or `\u00XX`), everything else is copied; each
 /// byte that is not part of well-formed UTF-8 becomes U+FFFD (as Go does), so
-/// the output is always valid UTF-8.
+/// the output is always valid UTF-8. Runs that need no escaping are found by
+/// `simd_find_ascii_special2_str` (stops at `"`, `\`, a control character or a
+/// byte >= 0x80) and copied straight from `s` with `write_substring`: no
+/// temporary `String` per run.
 // Keep RFC 8259 string escaping in sync with std/http/http.pion (http_write_json_string).
 pub fn write_json_string(sb : StringBuilder, s : String) -> Unit {
-  sb.write_char('"')
+  sb.write_byte(b'"')
   let n = s.length()
   let mut run_start = 0
   let mut i = 0
-  while i < n {
-    let c = s.code_unit_at(i)
-    if c >= 32 && c != 34 && c != 92 && c < 0x80 {
-      i = i + 1
-      continue
+  while true {
+    i = simd_find_ascii_special2_str(s, i, n, 34, 92)
+    if i < 0 {
+      break
     }
+    let c = s.code_unit_at(i)
     if c >= 0x80 {
       let len = utf8_seq_len(s, i)
       if len > 0 {
         i = i + len
         continue
       }
-      sb.write_string(s.slice(run_start, i))
+      sb.write_substring(s, run_start, i)
       sb.write_char((0xFFFD).unsafe_to_char())
       i = i + 1
       run_start = i
       continue
     }
-    sb.write_string(s.slice(run_start, i))
+    sb.write_substring(s, run_start, i)
+    sb.write_byte(b'\\')
     if c == 34 {
-      sb.write_string("\\\"")
+      sb.write_byte(b'"')
     } else if c == 92 {
-      sb.write_string("\\\\")
+      sb.write_byte(b'\\')
     } else if c == 10 {
-      sb.write_string("\\n")
+      sb.write_byte(b'n')
     } else if c == 13 {
-      sb.write_string("\\r")
+      sb.write_byte(b'r')
     } else if c == 9 {
-      sb.write_string("\\t")
+      sb.write_byte(b't')
     } else if c == 8 {
-      sb.write_string("\\b")
+      sb.write_byte(b'b')
     } else if c == 12 {
-      sb.write_string("\\f")
+      sb.write_byte(b'f')
     } else {
-      sb.write_string("\\u00")
-      sb.write_char(hex_digit(c / 16))
-      sb.write_char(hex_digit(c % 16))
+      sb.write_string("u00")
+      sb.write_byte(hex_digit(c / 16))
+      sb.write_byte(hex_digit(c % 16))
     }
     i = i + 1
     run_start = i
   }
-  sb.write_string(s.slice(run_start, n))
-  sb.write_char('"')
+  sb.write_substring(s, run_start, n)
+  sb.write_byte(b'"')
 }
 
 fn write_json(sb : StringBuilder, v : JsonValue) -> Unit {
