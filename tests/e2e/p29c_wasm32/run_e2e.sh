@@ -5703,7 +5703,7 @@ SEG_PIDS=""
 # Reuses the full_features program built by section [4/5].
 FULL_WASM="$TMP_DIR/full_features.wasm"
 
-echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 5, dev + --release) ==="
+echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 6, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
 for mode_wasm in "dev:$FULL_WASM" "release:$FULL_REL_WASM"; do
@@ -5718,8 +5718,8 @@ const [wasmPath, rtPath, modeLabel] = process.argv.slice(1);
 const rtLabel = path.basename(rtPath) + "/" + modeLabel;
 const mod = await import(pathToFileURL(rtPath).href);
 const { createPionRuntime, PION_WASM_RT_ABI } = mod;
-if (PION_WASM_RT_ABI !== 5) {
-  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 5, got", PION_WASM_RT_ABI);
+if (PION_WASM_RT_ABI !== 6) {
+  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 6, got", PION_WASM_RT_ABI);
   process.exit(1);
 }
 const bytes = fs.readFileSync(wasmPath);
@@ -5732,8 +5732,8 @@ const rt = createPionRuntime({
 });
 const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
 const abiExp = instance.exports.__pion_wasm_rt_abi;
-if (!abiExp || abiExp.value !== 5) {
-  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 5, got", abiExp);
+if (!abiExp || abiExp.value !== 6) {
+  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 6, got", abiExp);
   process.exit(1);
 }
 rt.bindExports(instance.exports);
@@ -5743,8 +5743,8 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   process.exit(1);
 }
 
-// 2a. Forward guard: forged mismatched ABI versions (v1..v4) must throw in bindExports
-for (const badVer of [1, 2, 3, 4]) {
+// 2a. Forward guard: forged mismatched ABI versions (v1..v5) must throw in bindExports
+for (const badVer of [1, 2, 3, 4, 5]) {
   const rtBad = createPionRuntime();
   const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: badVer } };
   let threw = false;
@@ -5776,31 +5776,31 @@ for (const badVer of [1, 2, 3, 4]) {
   }
 }
 
-// 3a. Reverse guard (v5 module + stale v4 host): missing __pion_rt_abi_v5 must fail instantiate with WebAssembly.LinkError
+// 3a. Reverse guard (v6 module + stale v5 host): missing __pion_rt_abi_v6 must fail instantiate with WebAssembly.LinkError
 {
   const rtStale = createPionRuntime();
-  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v4: () => {} } };
-  delete staleImports.pion_rt.__pion_rt_abi_v5;
+  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v5: () => {} } };
+  delete staleImports.pion_rt.__pion_rt_abi_v6;
   let okLinkErr = false;
   try {
     await WebAssembly.instantiate(bytes, staleImports);
   } catch (err) {
-    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v5");
+    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v6");
   }
   if (!okLinkErr) {
-    console.error("FAIL (" + rtLabel + "): stale v4 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v5");
+    console.error("FAIL (" + rtLabel + "): stale v5 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v6");
     process.exit(1);
   }
 }
 
-// 3b. Cross-direction guard (legacy v4 module + v5 host): module importing pion_rt.__pion_rt_abi_v4 must fail with WebAssembly.LinkError
+// 3b. Cross-direction guard (legacy v5 module + v6 host): module importing pion_rt.__pion_rt_abi_v5 must fail with WebAssembly.LinkError
 {
   const v3ModBytes = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
     0x02, 0x1c, 0x01,
       0x07, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74,
-      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x34,
+      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x35,
       0x00, 0x00,
   ]);
   const rtNew = createPionRuntime();
@@ -5808,10 +5808,10 @@ for (const badVer of [1, 2, 3, 4]) {
   try {
     await WebAssembly.instantiate(v3ModBytes, rtNew.imports);
   } catch (err) {
-    okV3LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v4");
+    okV3LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v5");
   }
   if (!okV3LinkErr) {
-    console.error("FAIL (" + rtLabel + "): v5 runtime did not reject legacy v4 module with WebAssembly.LinkError");
+    console.error("FAIL (" + rtLabel + "): v6 runtime did not reject legacy v5 module with WebAssembly.LinkError");
     process.exit(1);
   }
 }
@@ -9715,7 +9715,7 @@ const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
 const mod = new WebAssembly.Module(bytes);
 const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
-const allowed = new Set(["pion_rt.__pion_rt_abi_v5", "pion_rt.pion_world_init"]);
+const allowed = new Set(["pion_rt.__pion_rt_abi_v6", "pion_rt.pion_world_init"]);
 for (const n of impNames) {
   if (!allowed.has(n)) {
     console.error("FAIL Wave P2 scope unexpected import:", impNames);
@@ -9724,7 +9724,7 @@ for (const n of impNames) {
 }
 const inst = new WebAssembly.Instance(mod, impNames.length ? {
   pion_rt: {
-    __pion_rt_abi_v5: () => {},
+    __pion_rt_abi_v6: () => {},
     pion_world_init: () => 0n,
   },
 } : {});
@@ -9737,7 +9737,7 @@ const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
 const mod = new WebAssembly.Module(bytes);
 const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
-const allowed = new Set(["pion_rt.__pion_rt_abi_v5", "pion_rt.pion_panic", "pion_rt.pion_panic_oob"]);
+const allowed = new Set(["pion_rt.__pion_rt_abi_v6", "pion_rt.pion_panic", "pion_rt.pion_panic_oob"]);
 for (const n of impNames) {
   if (!allowed.has(n)) {
     console.error("FAIL Wave P2 simd/bytes unexpected import:", impNames);
@@ -9746,7 +9746,7 @@ for (const n of impNames) {
 }
 const inst = new WebAssembly.Instance(mod, {
   pion_rt: {
-    __pion_rt_abi_v5: () => {},
+    __pion_rt_abi_v6: () => {},
     pion_panic: () => { throw new Error("panic"); },
     pion_panic_oob: () => { throw new Error("oob"); },
   },
@@ -10257,10 +10257,10 @@ EOF
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_dev.wasm"
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_rel.wasm"
 
-# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v5" must NOT drop pion_rt.__pion_rt_abi_v5 handshake
+# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v6" must NOT drop pion_rt.__pion_rt_abi_v6 handshake
 cat > "$P3_DIR/abi_sym_collision.pion" <<'EOF'
 #wasm_import("host", "abi_hook")
-extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v5"
+extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v6"
 
 pub extern "C" fn ping() -> Int = "ping" {
   abi_hook()
@@ -10649,7 +10649,7 @@ const profBytes = fs.readFileSync(wsProfP);
 assert(WebAssembly.validate(profBytes), "ws_plugin_prof invalid wasm");
 const profMod = new WebAssembly.Module(profBytes);
 const profImps = WebAssembly.Module.imports(profMod).map((x) => `${x.module}.${x.name}`);
-assert(profImps.includes("pion_rt.__pion_rt_abi_v5"), "profiled plugin must include pion_rt.__pion_rt_abi_v5");
+assert(profImps.includes("pion_rt.__pion_rt_abi_v6"), "profiled plugin must include pion_rt.__pion_rt_abi_v6");
 assert(profImps.includes("pion_rt.pion_ptr_alloc"), "profiled plugin must route pion_plugin_alloc through pion_rt.pion_ptr_alloc");
 const rt = createPionRuntime({});
 const profInst = new WebAssembly.Instance(profMod, {
@@ -10686,13 +10686,13 @@ for (const [label, wp] of [["custom_alloc_dev", customAllocDevP], ["custom_alloc
   assert(allocCalls === 2 && freeCalls === 2, `${label} host counts mismatch: alloc=${allocCalls} free=${freeCalls}`);
 }
 
-// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v5" keeps pion_rt.__pion_rt_abi_v5 handshake intact
+// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v6" keeps pion_rt.__pion_rt_abi_v6 handshake intact
 const abiColBytes = fs.readFileSync(abiColP);
 assert(WebAssembly.validate(abiColBytes), "abi_sym_collision invalid wasm");
 const abiColMod = new WebAssembly.Module(abiColBytes);
 const abiColImps = WebAssembly.Module.imports(abiColMod).map((x) => `${x.module}.${x.name}`);
 assert(abiColImps.includes("host.abi_hook"), "abi_sym_collision missing host.abi_hook");
-assert(abiColImps.includes("pion_rt.__pion_rt_abi_v5"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v5");
+assert(abiColImps.includes("pion_rt.__pion_rt_abi_v6"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v6");
 const rt2 = createPionRuntime({});
 const abiColInst = new WebAssembly.Instance(abiColMod, {
   ...rt2.imports,
@@ -11053,5 +11053,145 @@ assert((icInst.exports.normal() | 0) === 1, "normal() mismatch");
 assert((icInst.exports.other() | 0) === 1, "other() mismatch");
 console.log("  wasm_dce_p0_r3 (same_unit_icp_const_collision): OK");
 ' "$DCE_DIR/icp_clash.wasm"
+
+echo "=== Wasm32 runtime ABI v6: tagged slot drop masks stored as -1 - mask ==="
+MASK_DIR="$TMP_DIR/abi6_masks"
+mkdir -p "$MASK_DIR"
+cat > "$MASK_DIR/masks.pion" <<'EOF'
+struct One {
+  n : Int
+  a : String
+}
+
+struct Two {
+  a : String
+  b : String
+}
+
+struct Mix {
+  a : String
+  n : Int
+  b : String
+  c : String
+  m : Int
+  d : String
+}
+
+fn sum_round(ones : Array[One], twos : Array[Two], mixes : Array[Mix], opts : Array[Option[String]]) -> Int {
+  let mut acc = 0
+  for o in ones {
+    acc = acc + o.a.length() + o.n % 5
+  }
+  for t in twos {
+    acc = acc + t.a.length() + t.b.length()
+  }
+  for m in mixes {
+    acc = acc + m.c.length() + m.d.length() + m.m % 7
+  }
+  for x in opts {
+    let l = match x {
+      Some(v) => v.length()
+      None => 1
+    }
+    acc = acc + l
+  }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  let mut acc = 0
+  let mut r = 0
+  while r < 30 {
+    let ones : Array[One] = []
+    let twos : Array[Two] = []
+    let mixes : Array[Mix] = []
+    let opts : Array[Option[String]] = []
+    let mut i = 0
+    while i < 100 {
+      let s = "x" + (r * 100 + i).to_string()
+      let o = One::{ n: i, a: s + "o" }
+      let t = Two::{ a: s + "a", b: s + "b" }
+      mixes.push(Mix::{ a: t.a, n: i, b: t.b, c: s + "c", m: i * 2, d: o.a })
+      ones.push(o)
+      twos.push(t)
+      opts.push(if i % 3 == 0 { Some(s + "s") } else { None })
+      i = i + 1
+    }
+    acc = acc + sum_round(ones, twos, mixes, opts)
+    r = r + 1
+  }
+  io_println(world, "abi6_masks " + acc.to_string())
+  0
+}
+EOF
+"$PIONC" build --target wasm32 -o "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks.pion"
+"$PIONC" build --release --target wasm32 -o "$MASK_DIR/masks_rel.wasm" "$MASK_DIR/masks.pion"
+MASK_WANT=""
+for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
+  got=$(node "$PION_WASM_RT" "$mw")
+  [ -n "$MASK_WANT" ] || MASK_WANT="$got"
+  [ "$got" = "$MASK_WANT" ] || { echo "FAIL: abi6 masks output differs for $mw: $got vs $MASK_WANT" >&2; exit 1; }
+done
+case "$MASK_WANT" in "abi6_masks "*) ;; *) echo "FAIL: abi6 masks bad output: $MASK_WANT" >&2; exit 1 ;; esac
+# JS slow paths of both runtimes free a tagged-mask object through `~drop_fn`, up to slot 30 (mask 0x7fffffff).
+for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
+  for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+    node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [wasmPath, rtPath] = process.argv.slice(1);
+const label = path.basename(rtPath) + "/" + path.basename(wasmPath);
+const { createPionRuntime } = await import(pathToFileURL(rtPath).href);
+const lines = [];
+const rt = createPionRuntime({ print: (s) => lines.push(s), println: (s) => lines.push(s + "\n") });
+const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
+rt.bindExports(instance.exports);
+if ((instance.exports.main(0, 0n) | 0) !== 0 || !lines.join("").startsWith("abi6_masks ")) {
+  console.error("FAIL (" + label + "): program run failed: " + JSON.stringify(lines.join("")));
+  process.exit(1);
+}
+const P = rt.imports.pion_rt;
+const dv = () => new DataView(instance.exports.memory.buffer);
+const rcOf = (o) => { const h = Number(o) - 24; const d = dv(); return d.getUint32(h + (d.getUint32(h, true) === 0 ? 8 : 4), true); };
+for (const [mask, slots] of [[1, 1], [2, 2], [3, 2], [0b10111, 5], [0x40000001, 31], [0x7fffffff, 31]]) {
+  const parent = P.pion_alloc(slots * 8, 4, BigInt(-1 - mask));
+  const kids = [];
+  for (let b = 0; b < slots; b++) {
+    if (((mask >>> b) & 1) === 0) continue;
+    const k = P.pion_alloc(8, 4, 0n);
+    P.pion_rc_inc(k);
+    kids.push(k);
+    dv().setBigInt64(Number(parent) + b * 8, BigInt(k), true);
+  }
+  P.pion_rc_dec(parent);
+  for (const k of kids) {
+    if (rcOf(k) !== 1) {
+      console.error("FAIL (" + label + "): mask 0x" + mask.toString(16) + " did not release a child, rc=" + rcOf(k));
+      process.exit(1);
+    }
+    P.pion_rc_dec(k);
+  }
+}
+console.log("  abi6 JS slow-path masks (" + label + "): OK");
+' "$mw" "$rt_path"
+  done
+done
+# --profile=alloc,rc names tagged-mask drops by their decoded mask (resolveDropSym, raw TYPE lines).
+"$PIONC" build --release --target wasm32 --profile=alloc,rc -o "$MASK_DIR/masks_prof.wasm" "$MASK_DIR/masks.pion"
+PION_PROF_OUT="$MASK_DIR/prof.raw" node "$PION_WASM_RT" "$MASK_DIR/masks_prof.wasm" > "$MASK_DIR/prof_run.out"
+grep -q '^abi6_masks ' "$MASK_DIR/prof_run.out" || { echo "FAIL: profiled abi6 masks run: $(cat "$MASK_DIR/prof_run.out")" >&2; exit 1; }
+node --input-type=module -e '
+import fs from "node:fs";
+const txt = fs.readFileSync(process.argv[1], "utf8");
+const syms = [...new Set([...txt.matchAll(/^TYPE [0-9]+ sym:pion_drop_slots_(\S+) /gm)].map((m) => m[1]))];
+if (syms.length === 0) { console.error("FAIL: profile names no sym:pion_drop_slots_<mask> type:", txt.split("\n").filter((l) => l.startsWith("TYPE")).join(" | ")); process.exit(1); }
+for (const m of syms) {
+  const v = Number(m);
+  if (!/^[0-9]+$/.test(m) || !(v >= 1 && v <= 0x7fffffff)) { console.error("FAIL: bad decoded drop mask in profile:", m); process.exit(1); }
+}
+console.log("  abi6 profile drop masks: " + syms.sort((a, b) => a - b).join(","));
+' "$MASK_DIR/prof.raw"
+echo "  abi6 tagged slot masks: OK"
 
 echo "p29c_wasm32 E2E: OK"
