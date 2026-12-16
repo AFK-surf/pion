@@ -1,0 +1,82 @@
+///|
+test "parser recovery: a keyword parameter preserves arity and subsequent types" {
+  let src =
+  #|fn f(a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, scope : String, h : Int, i : Int, j : Int, k : Int) -> Int { k }
+  #|fn g() -> Int { f(1, 2, 3, 4, 5, 6, "s", 8, 9, 10, 11) }
+  let (_, json, ds) = check_one(src)
+  assert_true(ds.length() == 1, json)
+  assert_eq(ds[0].code, "E_PARSE")
+  assert_eq(ds[0].found, "scope")
+  assert_true(ds[0].fixit.contains("reserved keyword"), json)
+  match parse_source("test.pion", src).file.decls[0] {
+    DFn(fd) => {
+      assert_eq(fd.params.length(), 11)
+      assert_eq(fd.params[10].name, "k")
+    }
+    _ => abort("expected function")
+  }
+}
+
+///|
+test "parser recovery: placeholders are not duplicate parameters" {
+  for extra in ["", ", a:Int,b:Int,c:Int,d:Int,e:Int,f:Int,g:Int,h:Int,i:Int,j:Int,k:Int,l:Int,m:Int,n:Int,o:Int"] {
+    let (_, json, ds) = check_one("fn f(scope : Int, match : Int" + extra + ") -> Int { 0 }")
+    assert_true(ds.length() == 2, json)
+    assert_eq(ds[0].code, "E_PARSE")
+    assert_eq(ds[1].code, "E_PARSE")
+    assert_eq(ds[0].found, "scope")
+    assert_eq(ds[1].found, "match")
+  }
+}
+
+///|
+test "parser recovery: keywords in bindings consume just the name" {
+  let cases = [
+    "fn f() { let scope = 1 }",
+    "fn f() { let scope : Int = 1 }",
+    "fn f() { let (type, x) = (1, 2) }",
+    "struct S { scope : Int, x : Int }",
+    "struct S { pub : Int, x : Int }",
+    "extern \"C\" fn c(scope : Int, b : Int) -> Int",
+    "extern \"C\" fn c(mut : Int, b : Int) -> Int",
+    "fn f() { let g = fn(move : Int, x : Int) { x } }",
+    "fn f() { for in in [1] {} }",
+    "fn f() { for guard, x in [1] {} }",
+    "fn f() { for i, val in [1] {} }",
+    "fn f(scope~ : Int, b : Int) {}",
+    "fn f(match? : Int = 0) {}",
+  ]
+  for src in cases {
+    let ds = parse_source("test.pion", src).diagnostics
+    assert_true(ds.length() == 1, src + check_result_to_json(ds))
+    assert_eq(ds[0].code, "E_PARSE")
+    assert_true(ds[0].fixit.contains("reserved keyword"), src)
+  }
+}
+
+///|
+test "parser recovery: a missing binding leaves the next return intact" {
+  let pr = parse_source("test.pion", "fn f() -> Int { let\n return 0 }")
+  assert_eq(pr.diagnostics[0].found, "return")
+  match pr.file.decls[0] {
+    DFn(fd) => {
+      assert_eq(fd.body.length(), 2)
+      match fd.body[1] {
+        SReturn(Some(_), _) => ()
+        _ => abort("lost return")
+      }
+    }
+    _ => abort("expected function")
+  }
+}
+
+///|
+test "parser recovery: suggest braces for a second assignment in a match arm" {
+  for op in ["=", "+=", "<<=", ""] {
+    let src = "fn f() { match x { Some(v) => a = v\n b " + op + " a\n } }"
+    let d = parse_source("test.pion", src).diagnostics[0]
+    assert_eq(d.message, "expected `=>` in match arm")
+    assert_eq(d.fixit.contains("{ ... }"), op != "")
+    assert_true(d.fixit.contains("add `=> <expr>` after match pattern"), src)
+  }
+}
