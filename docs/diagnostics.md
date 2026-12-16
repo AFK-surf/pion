@@ -1028,6 +1028,9 @@ Fix it by naming the inner part, case by case:
 Specialization exceeded a code generation limit.
 
 The diagnostic points to the function declaration for the first request over the limit.
+It reports requests and type argument nodes charged so far, then lists up to ten generic symbols by number of queued specializations.
+Start with the most frequent symbols when looking for work to move into a shared helper.
+The rejected request is excluded from both counts.
 A package or file can type-check successfully and reach the limit when building, running tests or compiling benchmarks.
 
 - If a single request exceeds 1,024 type argument nodes or 64 levels after substitution, simplify its arguments.

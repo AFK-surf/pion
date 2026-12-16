@@ -1331,8 +1331,9 @@ test "mono_canon_edge_soundness_regressions" {
   assert_true(ssa.contains("function l $pion_fn_wrap_opt__mono_Option__ZD("), ssa)
   assert_true(ssa.contains("function l $pion_fn_call_wrap_opt__mono__ZM("), ssa)
   assert_true(ssa.contains("function l $pion_fn_wrap_opt__mono_Option__ZM("), ssa)
-  // `_ZM` excludes vmap-key-containing types (`Array[FlatPt]`, `Array[PackedPt]` & `Array[(Int, Int)]` stay concrete under `TFn`).
-  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array_0L13_medge__FlatPt("), ssa)
+  // The flat array stays apart from ordinary objects. Packed fields can force
+  // a concrete specialization of id_fn through its function argument.
+  assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono__ZV_ZM("), ssa)
   assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array_0L15_medge__PackedPt("), ssa)
   assert_true(ssa.contains("function l $pion_fn_pass_fn_arg__mono_Array__ZTInt_ZSInt_ZE("), ssa)
 }
@@ -2654,5 +2655,69 @@ test "mono_canon_flat_tuple_layout_classes" {
     // `(Option[T], T)` built from a deep `T` reaches the same class body.
     assert_eq(qso_mono_defs(ssa, "rows_of"), 1)
     assert_true(ssa.contains("$pion_fn_rows_of__mono_\{obj}("), ssa)
+  }
+}
+
+///|
+test "mono_canon_boxed_keys_and_primitive_field_updates" {
+  let src =
+    #|struct Counter { mut count : Int }
+    #|struct A { s : String }
+    #|struct B { xs : Array[Int] }
+    #|struct KeyA { n : Int, m : Int64 }
+    #|struct KeyB { m : Int64, n : Int }
+    #|struct Cell[T] { mut item : T }
+    #|fn read[T](c : Counter, x : Option[T]) -> Option[T] {
+    #|  c.count += 1
+    #|  x
+    #|}
+    #|fn via[T](c : Counter, x : Option[T]) -> Option[T] { read(c, x) }
+    #|fn lookup[T](m : Map[Int, T]) -> Option[T] { m.get(0) }
+    #|fn indirect[T](m : Map[Int, T]) -> Option[T] { lookup(m) }
+    #|fn add[T](c : Cell[T], x : T) -> Unit { c.item += x }
+    #|pub fn run() -> Int {
+    #|  let c = Counter::{ count: 0 }
+    #|  let _ = via(c, Some(A::{ s: "a" }))
+    #|  let _ = via(c, Some(B::{ xs: [1] }))
+    #|  let _ = via(c, Some((1.0, 2.0)))
+    #|  let _ = via(c, Some((1, 2.0)))
+    #|  let _ = via(c, Some([(1.0, 2.0)]))
+    #|  let _ = via(c, Some([(1, 2.0)]))
+    #|  let ka = KeyA::{ n: 1, m: 2L }
+    #|  let kb = KeyB::{ m: 2L, n: 1 }
+    #|  let _ = via(c, Some((ka, 1)))
+    #|  let _ = via(c, Some((kb, 1)))
+    #|  let x : Map[Int, (Double, Double)] = Map([])
+    #|  let y : Map[Int, (Int, Double)] = Map([])
+    #|  let _ = indirect(x)
+    #|  let _ = indirect(y)
+    #|  add(Cell::{ item: "a" }, "b")
+    #|  add(Cell::{ item: 1 }, 2)
+    #|  c.count
+    #|}
+  let cr = check_source_files_full("counts", ["counts.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        for name in ["via", "read"] {
+          // The nested key needs deep freezing only on native targets.
+          assert_eq(qso_mono_defs(plain.ssa, name), if target == "" { 4 } else { 3 })
+          let prefix = "$pion_fn_" + name + "__mono__ZV"
+          assert_true(plain.ssa.contains(prefix + "_ZO("), name)
+          assert_true(plain.ssa.contains(prefix + "_ZM("), name)
+          assert_eq(plain.ssa.contains(prefix + "_ZD("), target == "")
+        }
+        for name in ["lookup", "indirect", "add"] {
+          assert_eq(qso_mono_defs(plain.ssa, name), 2)
+        }
+      }
+    }
   }
 }
