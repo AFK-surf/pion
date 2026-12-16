@@ -2103,7 +2103,12 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   - `PION_PROF_HZ=<10..10000>` — `ITIMER_PROF` frequency (default `997`). The kernel checks `ITIMER_PROF` only on its scheduler tick, so the period really delivered can be longer (4 ms at Linux `CONFIG_HZ=250`);
     the report's `observed_cpu_interval_us` shows it.
   - `PION_PROF_SAMPLE_RATE=<N>` (`N >= 1`) — deterministic 1-in-N **stack** sampling for alloc/RC events (default `1` on Native, `64` on Wasm32). Per-type-tag and per-domain totals are always exact regardless of `N`.
-  - `PION_PROF_RETAINED=0|1` — track live objects for exact `inuse` stacks and peak-live attribution (default `0`).
+  - `PION_PROF_RETAINED=0|1|sampled` — track live objects for exact `inuse` stacks and peak-live attribution (default `0`).
+    `sampled` tracks only the live objects whose alloc stack was sampled (1 in `PION_PROF_SAMPLE_RATE`), so `STACK inuse` lines count about `1/N` of the live objects and never carry the unsampled `0x0` stack, while `TAG` / `TYPE` totals stay exact;
+    the report still says `retained=1`.
+  - `PION_PROF_MAX_STACKS=<N>` (Native) — most distinct alloc / RC / backing stacks kept (default `262144`, clamped to `1024..1048576`, invalid values use the default);
+    the table grows on demand, and events past the limit count in `dropped_alloc` / `dropped_rc`.
+    Before a stack is looked up, blocks of 1 to 4 frames repeated back to back (recursion, direct or mutual) are folded to one copy, so a recursion takes one stack whatever its depth.
   - `PION_PROF_INHERIT=0|1` — keep the variables for child processes (default `0`).
 - **CPU sampling walks frame-pointer stacks on Native (`cpu_stack_mode: "full"`)**: the `SIGPROF` handler reads the interrupted PC (arm64 PAC stripped) into a static lock-free 65,536-slot open-addressing PC table (self time;
   linear probe ≤ 32, overflow counted in `dropped_cpu`) and walks the interrupted frame-pointer chain (≤ 128 frames, return addresses PAC stripped, `- 1`) into a static lock-free 8,192-slot stack table whose frames are bump-allocated from a static 524,288-frame pool (`STACK cpu 0 <count> 0 <frames>`, `frames[0]` = the PC;

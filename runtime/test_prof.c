@@ -106,6 +106,11 @@ typedef struct {
     uint64_t site_counts[32];
     uint64_t site_bytes[32];
     uint64_t dropped_sites;
+    uint64_t dropped_alloc;
+    uint64_t retained_meta;       /* META retained=<0|1> */
+    uint64_t retained_truncated;
+    uint64_t stack_inuse_unsampled; /* STACK inuse lines whose stack is 0x0 */
+    uint64_t stack_alloc_rt_struct_lines;
 } ParsedProf;
 
 static int parse_u64_kv(const char *line, const char *key, uint64_t *out) {
@@ -153,10 +158,12 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
             assert(strstr(line, "cpu_us=") != NULL);
             assert(strstr(line, "peak_rss_kb=") != NULL);
             assert(strstr(line, "dropped_cpu=") != NULL);
-            assert(strstr(line, "dropped_alloc=") != NULL);
+            assert(parse_u64_kv(line, "dropped_alloc=", &out->dropped_alloc));
+            assert(parse_u64_kv(line, " retained=", &out->retained_meta));
+            assert(out->retained_meta <= 1);
             assert(strstr(line, "dropped_rc=") != NULL);
             assert(parse_u64_kv(line, "dropped_sites=", &out->dropped_sites));
-            assert(strstr(line, "retained_truncated=") != NULL);
+            assert(parse_u64_kv(line, "retained_truncated=", &out->retained_truncated));
         } else if (strncmp(line, "META reserved_bytes=", 20) == 0) {
             out->saw_meta2 = 1;
             assert(parse_u64_kv(line, "reserved_bytes=", &out->reserved_bytes));
@@ -268,10 +275,20 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
                 out->stack_cpu_samples += (uint64_t)cnt;
             } else if (strcmp(kind, "alloc") == 0) out->stack_alloc_lines++;
             else if (strcmp(kind, "rc") == 0) out->stack_rc_lines++;
-            else if (strcmp(kind, "alloc_rt") == 0) out->stack_alloc_rt_lines++;
+            else if (strcmp(kind, "alloc_rt") == 0) {
+                out->stack_alloc_rt_lines++;
+                if (tid == PION_TAG_STRUCT) out->stack_alloc_rt_struct_lines++;
+            }
             else if (strcmp(kind, "rc_rt") == 0) out->stack_rc_rt_lines++;
             else if (strcmp(kind, "backing") == 0) out->stack_backing_lines++;
             else if (strcmp(kind, "inuse") == 0) {
+                const char *fr = line + 6;
+                for (int k = 0; k < 4 && fr; k++) {
+                    fr = strchr(fr, ' ');
+                    if (fr) fr++;
+                }
+                assert(fr != NULL);
+                if (strcmp(fr, "0x0") == 0) out->stack_inuse_unsampled++;
                 out->stack_inuse_lines++;
                 out->stack_inuse_count += (uint64_t)cnt;
                 out->stack_inuse_bytes += (uint64_t)bytes;
@@ -959,6 +976,7 @@ static int run_sub_env(void) {
     assert(getenv("PION_PROF_SAMPLE_RATE") == NULL);
     assert(getenv("PION_PROF_RETAINED") == NULL);
     assert(getenv("PION_PROF_INHERIT") == NULL);
+    assert(getenv("PION_PROF_MAX_STACKS") == NULL);
     return 0;
 }
 
@@ -978,6 +996,9 @@ static int run_sub_panic(void) {
  * Subprocess runner
  * ============================================================================ */
 
+/* PION_PROF_MAX_STACKS for the next run_child (NULL: unset). */
+static const char *g_child_max_stacks = NULL;
+
 static int run_child(const char *self, const char *sub,
                      const char *out_path, const char *modes,
                      const char *hz, const char *sr, const char *ret,
@@ -992,6 +1013,8 @@ static int run_child(const char *self, const char *sub,
         if (hz) setenv("PION_PROF_HZ", hz, 1);
         if (sr) setenv("PION_PROF_SAMPLE_RATE", sr, 1);
         if (ret) setenv("PION_PROF_RETAINED", ret, 1);
+        if (g_child_max_stacks) setenv("PION_PROF_MAX_STACKS", g_child_max_stacks, 1);
+        else unsetenv("PION_PROF_MAX_STACKS");
         unsetenv("PION_PROF_INHERIT");
         if (expect_signal) {
             /* Silence expected panic message on stderr */
@@ -1157,6 +1180,253 @@ static int run_sub_snapshot_mt(void) {
     return 0;
 }
 
+/* ============================================================================
+ * PION_PROF_RETAINED=sampled (run with PION_PROF_SAMPLE_RATE=8)
+ * ============================================================================ */
+
+enum { SAMPLED_RATE = 8, SAMPLED_OBJS = 800, SAMPLED_KEPT = 160 };
+
+/* Counters exact, live table holds only sampled objects with a real stack. */
+static void check_sampled(const char *path, uint64_t allocated, uint64_t live) {
+    ParsedProf p;
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.saw_meta1 && p.saw_meta2);
+    assert(p.retained_meta == 1 && p.retained_truncated == 0);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == allocated);
+    assert(p.tag_free_cnt[PION_TAG_STRUCT] == allocated - live);
+    assert(p.tag_alloc_bytes[PION_TAG_STRUCT] - p.tag_free_bytes[PION_TAG_STRUCT] ==
+           p.tag_inuse_bytes[PION_TAG_STRUCT]);
+    assert(p.tag_inuse_cnt[PION_TAG_STRUCT] == live);
+    assert(p.type_lines == 1 && p.type_live == live);
+    assert(p.stack_inuse_unsampled == 0);
+    /* The kept objects are one run of consecutive allocations, a multiple
+     * of the rate long: exactly 1 in SAMPLED_RATE of them was sampled. */
+    assert(p.stack_inuse_count == live / SAMPLED_RATE);
+    assert(p.stack_inuse_bytes * SAMPLED_RATE == p.tag_inuse_bytes[PION_TAG_STRUCT]);
+}
+
+static int run_sub_sampled(void) {
+    /* Sampled objects allocated before a reset leave the live table with it. */
+    void *pre[4];
+    for (int i = 0; i < 4; i++) pre[i] = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+    pion_prof_reset();
+    void *kept[SAMPLED_KEPT];
+    for (int i = 0; i < SAMPLED_OBJS; i++) {
+        void *obj = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+        if (i < SAMPLED_KEPT) kept[i] = obj;
+        else pion_rc_dec(obj);
+    }
+    assert(pion_prof_snapshot("live") == 0);
+    check_sampled("live", SAMPLED_OBJS, SAMPLED_KEPT);
+    /* A pause stops counting, so allocate nothing while paused here. */
+    pion_prof_pause();
+    assert(pion_prof_snapshot("paused") == 0);
+    pion_prof_resume();
+    check_sampled("paused", SAMPLED_OBJS, SAMPLED_KEPT);
+    for (int i = 0; i < SAMPLED_KEPT; i++) pion_rc_dec(kept[i]);
+    assert(pion_prof_snapshot(NULL) == 0);
+    check_sampled("out.snap", SAMPLED_OBJS, 0);
+    pion_prof_flush();
+    for (int i = 0; i < 4; i++) pion_rc_dec(pre[i]);
+    return 0;
+}
+
+/* Concurrent alloc / free / snapshot in sampled mode: every snapshot sees
+ * at most the live objects, only with sampled stacks. */
+static void check_sampled_mt(const char *path) {
+    ParsedProf p;
+    parse_prof_file(path, &p);
+    assert(p.retained_meta == 1 && p.retained_truncated == 0);
+    assert(p.stack_inuse_unsampled == 0);
+    assert(p.tag_inuse_cnt[PION_TAG_STRUCT] <= SNAP_THREADS);
+    assert(p.stack_inuse_count <= p.tag_inuse_cnt[PION_TAG_STRUCT]);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] - p.tag_free_cnt[PION_TAG_STRUCT] ==
+           p.tag_inuse_cnt[PION_TAG_STRUCT]);
+}
+
+static int run_sub_sampled_mt(void) {
+    pion_enter_mt();
+    pthread_t threads[SNAP_THREADS];
+    for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++)
+        assert(pthread_create(&threads[i], NULL, snapshot_worker, NULL) == 0);
+    for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++)
+        assert(pthread_join(threads[i], NULL) == 0);
+    check_sampled_mt("out.snap");
+    check_sampled_mt("out.snap.prev");
+    return 0;
+}
+
+static void test_sampled(const char *self, const char *sub, uint64_t allocated) {
+    char dir[] = "/tmp/pion_sampled_XXXXXX";
+    assert(mkdtemp(dir));
+    char path[128];
+    snprintf(path, sizeof(path), "%s/out", dir);
+    setenv("PION_TEST_SNAP_DIR", dir, 1);
+    run_child(self, sub, path, "2", "997", "8", "sampled", 0);
+    unsetenv("PION_TEST_SNAP_DIR");
+    ParsedProf p;
+    parse_prof_file(path, &p);
+    assert(p.retained_meta == 1 && p.retained_truncated == 0);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == allocated);
+    assert(p.tag_free_cnt[PION_TAG_STRUCT] == allocated && p.tag_inuse_cnt[PION_TAG_STRUCT] == 0);
+    assert(p.tag_alloc_bytes[PION_TAG_STRUCT] == p.tag_free_bytes[PION_TAG_STRUCT]);
+    assert(p.stack_inuse_lines == 0);
+    const char *files[] = {"out", "out.snap", "out.snap.prev", "live", "paused"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+        unlink(path);
+    }
+    assert(rmdir(dir) == 0);
+}
+
+/* ============================================================================
+ * Recursion folding and PION_PROF_MAX_STACKS
+ * ============================================================================ */
+
+uint16_t pion_prof_fold_cycles_for_test(uintptr_t *frames, uint16_t depth);
+
+static void expect_fold(const uintptr_t *in, uint16_t n, const uintptr_t *want, uint16_t wn) {
+    uintptr_t buf[128];
+    assert(n <= 128);
+    memcpy(buf, in, (size_t)n * sizeof(uintptr_t));
+    uint16_t got = pion_prof_fold_cycles_for_test(buf, n);
+    if (got != wn || memcmp(buf, want, (size_t)wn * sizeof(uintptr_t)) != 0) {
+        fprintf(stderr, "FAIL: fold of %u frames gave %u frames, want %u\n", n, got, wn);
+        exit(1);
+    }
+}
+
+static void test_fold_cycles(void) {
+    enum { A = 0xa0, B = 0xb0, C = 0xc0, D = 0xd0, E = 0xe0, X = 0x10, Y = 0x20, Z = 0x30 };
+    const uintptr_t none[1] = {0};
+    expect_fold(none, 0, none, 0);
+    const uintptr_t one[] = {A};
+    expect_fold(one, 1, one, 1);
+    const uintptr_t p1[] = {A, A, A}, p1w[] = {A};
+    expect_fold(p1, 3, p1w, 1);
+    const uintptr_t p2[] = {A, B, A, B, A, B}, p2w[] = {A, B};
+    expect_fold(p2, 6, p2w, 2);
+    const uintptr_t p3[] = {A, B, C, A, B, C}, p3w[] = {A, B, C};
+    expect_fold(p3, 6, p3w, 3);
+    const uintptr_t p4[] = {A, B, C, D, A, B, C, D}, p4w[] = {A, B, C, D};
+    expect_fold(p4, 8, p4w, 4);
+    /* Period 5 is not folded, nor a repeat that is not back to back. */
+    const uintptr_t p5[] = {X, A, B, C, D, E, A, B, C, D, E};
+    expect_fold(p5, 11, p5, 11);
+    const uintptr_t gap[] = {A, B, C, A, B};
+    expect_fold(gap, 5, gap, 5);
+    const uintptr_t alt[] = {A, B, A, C, A, B, A};
+    expect_fold(alt, 7, alt, 7);
+    /* Repeats inside other frames; the first copy keeps its place. */
+    const uintptr_t mid[] = {X, A, B, A, B, Y, Y, Z}, midw[] = {X, A, B, Y, Z};
+    expect_fold(mid, 8, midw, 5);
+    const uintptr_t tail[] = {X, A, B, C, A, B, C, A, B}, tailw[] = {X, A, B, C, A, B};
+    expect_fold(tail, 9, tailw, 6);
+    /* Folding to a fixed point: [A,B,B,A,B,B] -> [A,B,A,B] -> [A,B]. */
+    const uintptr_t nest[] = {A, B, B, A, B, B}, nestw[] = {A, B};
+    expect_fold(nest, 6, nestw, 2);
+    uintptr_t deep[128];
+    for (int i = 0; i < 128; i++) deep[i] = (i & 1) ? B : A;
+    const uintptr_t deepw[] = {A, B};
+    expect_fold(deep, 128, deepw, 2);
+    deep[0] = X;
+    deep[127] = Y;
+    const uintptr_t deepw2[] = {X, B, A, Y};
+    expect_fold(deep, 128, deepw2, 4);
+}
+
+/* Mutual recursion that allocates at every depth: one stack per depth
+ * without folding, a handful with it. */
+enum { REC_MAX_DEPTH = 200 };
+static volatile uint64_t g_rec_sink = 0;
+static void rec_b(int d);
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void rec_a(int d) {
+    if (d == 0) {
+        pion_rc_dec(pion_alloc(24u, PION_TAG_STRUCT, NULL));
+    } else {
+        rec_b(d);
+    }
+    g_rec_sink += 1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void rec_b(int d) {
+    rec_a(d - 1);
+    g_rec_sink += 2;
+}
+
+static int run_sub_recursion(void) {
+    for (int d = 0; d < REC_MAX_DEPTH; d++) rec_a(d);
+    return 0;
+}
+
+/* CHAIN_FNS distinct functions, each with one call site to the next:
+ * CHAIN_FNS * (CHAIN_FNS - 1) * (CHAIN_FNS - 2) distinct three-deep paths,
+ * none with a repeated frame, so folding keeps them apart. */
+enum { CHAIN_FNS = 16, CHAIN_DEPTH = 3, CHAIN_PATHS = 16 * 15 * 14 };
+typedef void (*chain_fn)(const uint8_t *path, int depth);
+static const chain_fn g_chain[CHAIN_FNS];
+static volatile uint64_t g_chain_sink = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CHAIN_NOINLINE __attribute__((noinline))
+#else
+#define CHAIN_NOINLINE
+#endif
+#define CHAIN_FN(i)                                                     \
+    static CHAIN_NOINLINE void chain_##i(const uint8_t *path, int depth) { \
+        if (depth == 0) {                                               \
+            pion_rc_dec(pion_alloc(24u, PION_TAG_STRUCT, NULL));         \
+        } else {                                                        \
+            g_chain[path[0]](path + 1, depth - 1);                      \
+        }                                                               \
+        g_chain_sink += (uint64_t)(i) + 1u;                             \
+    }
+CHAIN_FN(0) CHAIN_FN(1) CHAIN_FN(2) CHAIN_FN(3) CHAIN_FN(4) CHAIN_FN(5)
+CHAIN_FN(6) CHAIN_FN(7) CHAIN_FN(8) CHAIN_FN(9) CHAIN_FN(10) CHAIN_FN(11)
+CHAIN_FN(12) CHAIN_FN(13) CHAIN_FN(14) CHAIN_FN(15)
+static const chain_fn g_chain[CHAIN_FNS] = {
+    chain_0, chain_1, chain_2, chain_3, chain_4, chain_5, chain_6, chain_7,
+    chain_8, chain_9, chain_10, chain_11, chain_12, chain_13, chain_14, chain_15,
+};
+
+static int run_sub_chain(void) {
+    uint64_t paths = 0;
+    for (uint8_t a = 0; a < CHAIN_FNS; a++) {
+        for (uint8_t b = 0; b < CHAIN_FNS; b++) {
+            for (uint8_t c = 0; c < CHAIN_FNS; c++) {
+                if (a == b || b == c || a == c) continue;
+                const uint8_t path[CHAIN_DEPTH - 1] = {b, c};
+                g_chain[a](path, CHAIN_DEPTH - 1);
+                paths++;
+            }
+        }
+    }
+    assert(paths == CHAIN_PATHS);
+    return 0;
+}
+
+static ParsedProf run_chain(const char *self, const char *max_stacks) {
+    char path[256];
+    ParsedProf p;
+    snprintf(path, sizeof(path), "/tmp/pion_prof_chain_%ld.raw", (long)getpid());
+    unlink(path);
+    g_child_max_stacks = max_stacks;
+    run_child(self, "--sub-chain", path, "2", "997", "1", "0", 0);
+    g_child_max_stacks = NULL;
+    parse_prof_file(path, &p);
+    unlink(path);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == CHAIN_PATHS);
+    assert(p.tag_free_cnt[PION_TAG_STRUCT] == CHAIN_PATHS);
+    return p;
+}
+
 static void test_snapshot(const char *self, const char *sub, uint64_t allocated) {
     char dir[] = "/tmp/pion_snap_XXXXXX";
     assert(mkdtemp(dir));
@@ -1182,6 +1452,8 @@ int main(int argc, char **argv) {
             if (strcmp(argv[1], "--sub-snapshot") == 0) return run_sub_snapshot();
             if (strcmp(argv[1], "--sub-periodic") == 0) return run_sub_periodic();
             if (strcmp(argv[1], "--sub-snapshot-mt") == 0) return run_sub_snapshot_mt();
+            if (strcmp(argv[1], "--sub-sampled") == 0) return run_sub_sampled();
+            if (strcmp(argv[1], "--sub-sampled-mt") == 0) return run_sub_sampled_mt();
         }
         if (strcmp(argv[1], "--sub-conservation") == 0) return run_sub_conservation();
         if (strcmp(argv[1], "--sub-retained") == 0) return run_sub_retained();
@@ -1203,6 +1475,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--sub-cpu-gate") == 0) return run_sub_cpu_gate();
         if (strcmp(argv[1], "--sub-flush-race") == 0) return run_sub_flush_race();
         if (strcmp(argv[1], "--sub-flush-reset") == 0) return run_sub_flush_reset();
+        if (strcmp(argv[1], "--sub-recursion") == 0) return run_sub_recursion();
+        if (strcmp(argv[1], "--sub-chain") == 0) return run_sub_chain();
         return 2;
     }
 
@@ -1301,7 +1575,9 @@ int main(int argc, char **argv) {
     /* 5. Environment unsetenv isolation */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t5_%ld.raw", (long)getpid());
     unlink(path);
+    g_child_max_stacks = "4096";
     run_child(argv[0], "--sub-env", path, "3", "997", "1", "0", 0);
+    g_child_max_stacks = NULL;
     parse_prof_file(path, &p);
     assert(p.saw_header && p.saw_anchor);
     unlink(path);
@@ -1548,12 +1824,55 @@ int main(int argc, char **argv) {
                "(struct alloc=free=%d): PASS\n", FLUSH_RESET_OBJS);
     }
     test_snapshot(argv[0], "--sub-snapshot", 3);
-    printf("[18/20] live snapshots, rotation and final flush: PASS\n");
+    printf("[18/25] live snapshots, rotation and final flush: PASS\n");
     test_snapshot(argv[0], "--sub-periodic", 1);
-    printf("[19/20] periodic snapshot across reset and exit: PASS\n");
+    printf("[19/25] periodic snapshot across reset and exit: PASS\n");
     test_snapshot(argv[0], "--sub-snapshot-mt", SNAP_THREADS * SNAP_ITERS);
-    printf("[20/20] concurrent snapshots and retained hooks: PASS\n");
-    printf("ALL 20/20 test_prof CHECKS PASSED\n");
+    printf("[20/25] concurrent snapshots and retained hooks: PASS\n");
+
+    test_sampled(argv[0], "--sub-sampled", SAMPLED_OBJS);
+    printf("[21/25] PION_PROF_RETAINED=sampled: exact counters, sampled live stacks only "
+           "(%d of %d live), snapshots, pause and reset: PASS\n",
+           SAMPLED_KEPT / SAMPLED_RATE, SAMPLED_KEPT);
+    test_sampled(argv[0], "--sub-sampled-mt", SNAP_THREADS * SNAP_ITERS);
+    printf("[22/25] sampled live table under concurrent alloc/free/snapshot: PASS\n");
+
+    test_fold_cycles();
+    printf("[23/25] stack folding: periods 1-4 to one copy, period 5 and gaps kept, fixed point: PASS\n");
+
+    snprintf(path, sizeof(path), "/tmp/pion_prof_rec_%ld.raw", (long)getpid());
+    unlink(path);
+    run_child(argv[0], "--sub-recursion", path, "2", "997", "1", "0", 0);
+    parse_prof_file(path, &p);
+    unlink(path);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == REC_MAX_DEPTH);
+    assert(p.tag_free_cnt[PION_TAG_STRUCT] == REC_MAX_DEPTH);
+    assert(p.dropped_alloc == 0);
+    assert(p.stack_alloc_rt_struct_lines >= 1 && p.stack_alloc_rt_struct_lines <= 8);
+    printf("[24/25] mutual recursion at depths 0..%d folds to %" PRIu64 " alloc stacks: PASS\n",
+           REC_MAX_DEPTH - 1, p.stack_alloc_rt_struct_lines);
+
+    ParsedProf chain_def = run_chain(argv[0], NULL);
+    assert(chain_def.dropped_alloc == 0 && chain_def.stack_alloc_rt_struct_lines == CHAIN_PATHS);
+    ParsedProf chain_bad = run_chain(argv[0], "12x");
+    assert(chain_bad.dropped_alloc == 0 && chain_bad.stack_alloc_rt_struct_lines == CHAIN_PATHS);
+    ParsedProf chain_big = run_chain(argv[0], "2000000");
+    assert(chain_big.dropped_alloc == 0 && chain_big.stack_alloc_rt_struct_lines == CHAIN_PATHS);
+    ParsedProf chain_lim = run_chain(argv[0], "1024");
+    uint64_t lim_lines = chain_lim.stack_alloc_lines + chain_lim.stack_alloc_rt_lines +
+                         chain_lim.stack_rc_lines + chain_lim.stack_rc_rt_lines +
+                         chain_lim.stack_backing_lines;
+    assert(lim_lines == 1024 && chain_lim.dropped_alloc > 0);
+    assert(chain_lim.stack_alloc_rt_struct_lines < CHAIN_PATHS);
+    ParsedProf chain_low = run_chain(argv[0], "5");
+    uint64_t low_lines = chain_low.stack_alloc_lines + chain_low.stack_alloc_rt_lines +
+                         chain_low.stack_rc_lines + chain_low.stack_rc_rt_lines +
+                         chain_low.stack_backing_lines;
+    assert(low_lines == 1024 && chain_low.dropped_alloc == chain_lim.dropped_alloc);
+    printf("[25/25] PION_PROF_MAX_STACKS: default/invalid/huge keep all %d stacks, "
+           "1024 and 5 (clamped) stop at 1024 (dropped_alloc=%" PRIu64 "): PASS\n",
+           CHAIN_PATHS, chain_lim.dropped_alloc);
+    printf("ALL 25/25 test_prof CHECKS PASSED\n");
     return 0;
 }
 

@@ -158,7 +158,13 @@ void pion_prof_flush_for_test(void (*after_ctrl_unlock)(void)) {
  * `cpu_stack_truncated` / `stack_truncated`. Frames live in shared pools sized
  * by what was actually captured, so the depth limit costs no per-entry memory. */
 #define PION_PROF_MAX_FRAMES    128u
-#define PION_PROF_MAX_STACKS    65536u
+/* Distinct alloc / RC / backing stacks kept (`PION_PROF_MAX_STACKS`, clamped
+ * to [MIN, MAX]); the table still grows from 512 entries on demand. */
+#define PION_PROF_MAX_STACKS_DEFAULT 262144u
+#define PION_PROF_MAX_STACKS_MIN     1024u
+#define PION_PROF_MAX_STACKS_MAX     1048576u
+/* Longest repeated block (in frames) folded by pion_prof_fold_cycles. */
+#define PION_PROF_FOLD_MAX_PERIOD    4u
 #define PION_PROF_MAX_RETAINED  1048576u
 
 typedef enum {
@@ -273,7 +279,10 @@ static struct sigaction g_old_sigprof;
 static uint32_t g_modes = 0;
 static uint32_t g_hz = 997;
 static uint64_t g_sample_rate = 1;
+/* 0 = off, 1 = every live object (`PION_PROF_RETAINED=1`), 2 = only live
+ * objects whose alloc stack was sampled (`PION_PROF_RETAINED=sampled`). */
 static int g_retained_enabled = 0;
+static uint32_t g_max_stacks = PION_PROF_MAX_STACKS_DEFAULT;
 static char g_out_path[4096];
 
 /* Timing */
@@ -1162,10 +1171,47 @@ static void pion_prof_stack_rehash_locked(size_t new_bcap) {
     g_stack_bucket_cap = new_bcap;
 }
 
-/* Returns 1-based stack_id, or 0 if dropped/OOM. */
+/* Folds directly repeated blocks of 1..PION_PROF_FOLD_MAX_PERIOD frames to
+ * one copy, in place, until nothing changes: [A,A,A] -> [A], [A,B,A,B] ->
+ * [A,B], [X,A,B,C,A,B,C,Y] -> [X,A,B,C,Y]. Recursion (direct or mutual) then
+ * maps every depth to one stack instead of one stack per depth. Each pass is
+ * O(depth * period) with no allocation; the first copy of a block is kept,
+ * and frames that do not repeat back to back are never removed. */
+uint16_t pion_prof_fold_cycles_for_test(uintptr_t *frames, uint16_t depth);
+static uint16_t pion_prof_fold_cycles(uintptr_t *frames, uint16_t depth) {
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (uint16_t p = 1; p <= PION_PROF_FOLD_MAX_PERIOD; p++) {
+            if (depth < 2u * p) break;
+            uint16_t w = 0;
+            uint16_t r = 0;
+            while (r < depth) {
+                /* frames[w - p, w) is kept output; frames[r, r + p) unread (w <= r). */
+                if (w >= p && r + p <= depth &&
+                    memcmp(&frames[w - p], &frames[r], (size_t)p * sizeof(uintptr_t)) == 0) {
+                    r = (uint16_t)(r + p);
+                    changed = 1;
+                    continue;
+                }
+                frames[w++] = frames[r++];
+            }
+            depth = w;
+        }
+    }
+    return depth;
+}
+
+uint16_t pion_prof_fold_cycles_for_test(uintptr_t *frames, uint16_t depth) {
+    return pion_prof_fold_cycles(frames, depth);
+}
+
+/* Returns 1-based stack_id, or 0 if dropped/OOM. `frames` is the caller's
+ * scratch copy (never the SIGPROF path): recursion is folded in place. */
 static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
                                        uint64_t add_count, uint64_t add_bytes,
-                                       const uintptr_t *frames, uint16_t depth) {
+                                       uintptr_t *frames, uint16_t depth) {
+    depth = pion_prof_fold_cycles(frames, depth);
     uint64_t h = pion_prof_stack_hash(kind, tag_id, frames, depth);
     uint32_t stack_id = 0;
     pthread_mutex_lock(&g_stack_mu);
@@ -1181,7 +1227,7 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
         for (size_t step = 0; step < g_stack_bucket_cap; step++) {
             uint32_t id = g_stack_buckets[idx];
             if (id == 0u) {
-                if (g_stacks_len >= PION_PROF_MAX_STACKS) {
+                if (g_stacks_len >= g_max_stacks) {
                     if (kind == PION_STACK_RC || kind == PION_STACK_RC_RT) {
                         atomic_fetch_add_explicit(&g_dropped_rc, 1, memory_order_relaxed);
                     } else {
@@ -1192,7 +1238,7 @@ static uint32_t pion_prof_record_stack(uint32_t kind, uint16_t tag_id,
                 }
                 if (g_stacks_len == g_stacks_cap) {
                     uint32_t ncap = g_stacks_cap ? g_stacks_cap * 2u : 512u;
-                    if (ncap > PION_PROF_MAX_STACKS) ncap = PION_PROF_MAX_STACKS;
+                    if (ncap > g_max_stacks) ncap = g_max_stacks;
                     PionProfStackEntry *ns = (PionProfStackEntry *)realloc(
                         g_stacks, (size_t)ncap * sizeof(PionProfStackEntry));
                     if (!ns) break;
@@ -1404,7 +1450,9 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
     if (is_large) {
         pion_prof_large_put(obj, alloc_bytes);
     }
-    int retained = g_retained_enabled && (g_modes & PION_PROF_ALLOC);
+    /* Full retained mode (1) updates counters and the live table under one
+     * lock. Sampled mode (2) takes the lock only to add a sampled object. */
+    int retained = g_retained_enabled == 1 && (g_modes & PION_PROF_ALLOC);
     if (retained) pthread_mutex_lock(&g_retained_mu);
     if (!atomic_load_explicit(&g_paused, memory_order_acquire) && (g_modes & PION_PROF_ALLOC)) {
         uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
@@ -1430,8 +1478,20 @@ void pion_prof_on_alloc(void *obj, uint32_t payload_size, size_t alloc_bytes,
             uintptr_t frames[PION_PROF_MAX_FRAMES];
             uint16_t depth = pion_prof_capture_stack(frames, PION_PROF_MAX_FRAMES, 1,
                                                  &g_alloc_stack_truncated);
-            stack_id = pion_prof_record_stack(prof_sid != 0ULL ? PION_STACK_ALLOC : PION_STACK_ALLOC_RT,
-                                              tid, 1, (uint64_t)alloc_bytes, frames, depth);
+            uint32_t kind = prof_sid != 0ULL ? PION_STACK_ALLOC : PION_STACK_ALLOC_RT;
+            if (g_retained_enabled == 2) {
+                /* Record the stack and add the object under one g_retained_mu
+                 * hold (g_retained_mu -> g_stack_mu, as in reset): a reset in
+                 * between would leave a stale stack_id in the cleared table. */
+                pthread_mutex_lock(&g_retained_mu);
+                if (!atomic_load_explicit(&g_paused, memory_order_acquire)) {
+                    stack_id = pion_prof_record_stack(kind, tid, 1, (uint64_t)alloc_bytes, frames, depth);
+                    if (stack_id != 0u) pion_prof_retained_put_locked(obj, alloc_bytes, tid, stack_id);
+                }
+                pthread_mutex_unlock(&g_retained_mu);
+            } else {
+                stack_id = pion_prof_record_stack(kind, tid, 1, (uint64_t)alloc_bytes, frames, depth);
+            }
         }
         if (retained) pion_prof_retained_put_locked(obj, alloc_bytes, tid, stack_id);
     }
@@ -1461,14 +1521,24 @@ void pion_prof_on_retire(void *obj, size_t alloc_bytes, uint16_t type_tag,
             }
         }
     }
-    int retained = g_retained_enabled && (g_modes & PION_PROF_ALLOC);
+    int retained = g_retained_enabled == 1 && (g_modes & PION_PROF_ALLOC);
+    /* Sampled mode: only sampled objects are in the live table, so the
+     * counters cannot follow it. A free counts as without the table, and a
+     * sampled object leaving the table counts even during a pause (as its
+     * table entry does). */
+    int in_sampled = 0;
+    if (g_retained_enabled == 2 && (g_modes & PION_PROF_ALLOC)) {
+        pthread_mutex_lock(&g_retained_mu);
+        in_sampled = pion_prof_retained_del_locked(obj);
+        pthread_mutex_unlock(&g_retained_mu);
+    }
     if (retained) pthread_mutex_lock(&g_retained_mu);
     /* In retained mode a retirement belongs to the same cohort as its
      * allocation, even during a pause. Ignore frees of objects allocated
      * outside this cohort (including objects allocated before a reset). */
     if ((g_modes & PION_PROF_ALLOC) &&
         (retained ? pion_prof_retained_del_locked(obj)
-                  : !atomic_load_explicit(&g_paused, memory_order_acquire))) {
+                  : (in_sampled || !atomic_load_explicit(&g_paused, memory_order_acquire)))) {
         uint16_t tid = (type_tag < PION_PROF_MAX_TAGS) ? type_tag : 0u;
         atomic_fetch_add_explicit(&g_tags[tid].free_count, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_tags[tid].free_bytes, (uint64_t)alloc_bytes, memory_order_relaxed);
@@ -1685,6 +1755,7 @@ void pion_prof_init(void) {
     const char *sr_s = getenv("PION_PROF_SAMPLE_RATE");
     const char *ret_s = getenv("PION_PROF_RETAINED");
     const char *inh_s = getenv("PION_PROF_INHERIT");
+    const char *ms_s = getenv("PION_PROF_MAX_STACKS");
 
     int inherit = (inh_s && strcmp(inh_s, "1") == 0);
     int have_out = (out && out[0] != '\0' && strlen(out) < sizeof(g_out_path));
@@ -1710,7 +1781,15 @@ void pion_prof_init(void) {
             long sr = strtol(sr_s, NULL, 10);
             if (sr >= 1) g_sample_rate = (uint64_t)sr;
         }
-        g_retained_enabled = (ret_s && strcmp(ret_s, "1") == 0) ? 1 : 0;
+        g_retained_enabled = !ret_s ? 0
+                           : strcmp(ret_s, "1") == 0 ? 1
+                           : strcmp(ret_s, "sampled") == 0 ? 2 : 0;
+        if (ms_s && *ms_s && strlen(ms_s) <= 10 && ms_s[strspn(ms_s, "0123456789")] == '\0') {
+            unsigned long long n = strtoull(ms_s, NULL, 10);
+            g_max_stacks = n < PION_PROF_MAX_STACKS_MIN ? PION_PROF_MAX_STACKS_MIN
+                         : n > PION_PROF_MAX_STACKS_MAX ? PION_PROF_MAX_STACKS_MAX
+                         : (uint32_t)n;
+        }
     }
 
     if (!inherit) {
@@ -1720,6 +1799,7 @@ void pion_prof_init(void) {
         unsetenv("PION_PROF_HZ");
         unsetenv("PION_PROF_SAMPLE_RATE");
         unsetenv("PION_PROF_RETAINED");
+        unsetenv("PION_PROF_MAX_STACKS");
         unsetenv("PION_PROF_INHERIT");
     }
 
@@ -1991,7 +2071,7 @@ static int pion_prof_write_report(const char *path, const char *prev, PionProfTi
             pion_prof_target_name(), g_modes, pion_prof_build_modes,
             ((g_modes & PION_PROF_CPU) != 0 &&
              atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
-            g_sample_rate, g_hz, g_retained_enabled,
+            g_sample_rate, g_hz, g_retained_enabled ? 1 : 0,
             t.wall_us, t.cpu_us, peak_rss_kb,
             dropped_cpu, dropped_alloc, dropped_rc, dropped_sites, ret_trunc,
             atomic_load_explicit(&g_cpu_stack_truncated, memory_order_relaxed),
@@ -2106,7 +2186,7 @@ static int pion_prof_write_report(const char *path, const char *prev, PionProfTi
         if (g_retained_len > 0 && g_retained_cap > 0) {
             /* Aggregate retained live objects by (tag_id, stack_id) */
             size_t agg_cap = 256u;
-            while (agg_cap < g_retained_len * 2u && agg_cap < 131072u) agg_cap *= 2u;
+            while (agg_cap < g_retained_len * 2u && agg_cap < 524288u) agg_cap *= 2u;
             PionProfInuseAgg *agg = (PionProfInuseAgg *)calloc(agg_cap, sizeof(PionProfInuseAgg));
             if (agg) {
                 size_t amask = agg_cap - 1u;
