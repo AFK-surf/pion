@@ -197,6 +197,43 @@ if command -v node >/dev/null 2>&1; then
 fi
 echo "Contract A.1 (cold diamond Native + Wasm32): OK"
 
+# A worker publishes a stub, while a serial build retains the original AST.
+# Keep four non-generic functions in left so its generic body goes through a stub.
+WS_OR="$TMP_DIR/ws_or"
+cp -R "$WS_D" "$WS_OR"
+cat >> "$WS_OR/left/src/lib.pion" <<'EOF'
+pub enum Key { A; B; C; D }
+pub fn lo() -> Int { 1 }
+pub fn hi() -> Int { 2 }
+pub fn select[T](x : T, key : Int) -> Int {
+  let f = fn(k : Key) -> Int {
+    match k {
+      Key::A | Key::B => calc_left(lo()) + calc_left(key)
+      Key::C | Key::D if key > 0 => lo()
+      _ => hi()
+    }
+  }
+  f(if key > 0 { Key::A } else { Key::B })
+}
+EOF
+cat > "$WS_OR/app/src/main.pion" <<'EOF'
+import "l"
+import "r"
+pub fn main(w : World) -> Int {
+  io_println(w, l::select(true, r::calc_right(10)).to_string())
+  0
+}
+EOF
+for run in 1a 2a 2b; do
+  PION_NO_WASM_OPT=1 PION_CACHE_DIR="$TMP_DIR/or_$run" "$PIONC" build --release \
+    --jobs "${run%?}" --target wasm32 --emit-ssa "$TMP_DIR/$run.ssa" -o "$TMP_DIR/$run.wasm" "$WS_OR/app"
+  if [ "$run" != 1a ]; then
+    cmp "$TMP_DIR/1a.ssa" "$TMP_DIR/$run.ssa"
+    cmp "$TMP_DIR/1a.wasm" "$TMP_DIR/$run.wasm"
+  fi
+done
+echo "Contract A.1 (generic or-pattern stub, cold Wasm32): OK"
+
 # --- Contract A.2: Full hot CAS rebuild ---
 PION_CACHE_DIR="$CAS_A1_J1" "$PIONC" build --jobs 1 -o "$TMP_DIR/a2_j1" "$WS_D/app"
 PION_CACHE_DIR="$CAS_A1_J4" "$PIONC" build --jobs 4 -o "$TMP_DIR/a2_j4" "$WS_D/app"
