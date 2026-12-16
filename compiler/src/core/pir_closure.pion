@@ -772,6 +772,59 @@ fn pir_store_boxed_cell(pe : PirEmit, name : String, ty : Ty, reg : String) -> U
   }
 }
 
+///| A weak definition must never bind a translation-unit-local reference.
+/// Require the complete content name, including the key length and suffix.
+fn pir_clo_body_is_weak_safe(s : String) -> Bool {
+  let n = s.length()
+  let mut i = irc_find_char_unquoted(s, 0, 36)
+  while i >= 0 {
+    let start = i
+    for prefix in ["$pion_str_h", "$pion_cstr_h", "$pion_clo_h", "$__pion_clo_env_h"] {
+      if irc_slice_starts_with(s, i, n, prefix) {
+        i = i + prefix.length()
+        if n - i < 32 { return false }
+        let end = i + 32
+        while i < end {
+          let c = s.code_unit_at(i)
+          if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+          i = i + 1
+        }
+        if prefix == "$pion_str_h" || prefix == "$__pion_clo_env_h" {
+          if !irc_slice_starts_with(s, i, n, "_hdr") { return false }
+          i = i + 4
+        }
+        break
+      }
+    }
+    if i == start || (i < n && irc_is_qbe_ident_char(s.code_unit_at(i))) { return false }
+    i = irc_find_char_unquoted(s, i, 36)
+  }
+  true
+}
+
+///| Code may fold across sites. Only repeated expansions of the same
+/// default parameter may share the object observed by physical_equal.
+fn pir_static_clo_hdr(pe : PirEmit, sp : Span, tag : String, sym : String, key : String, weak : Bool) -> String {
+  let g = pe.g
+  let mut hdr_key = ""
+  if key != "" && pe.lg.def_clo_sites.get(span_key(sp)) is Some(sites) {
+    for site in sites {
+      if physical_equal(site.0, sp) {
+        hdr_key = "def:" + site.1 + "\n" + key
+        if g.static_clo_hdr_dedup.get(hdr_key) is Some(prev) { return prev }
+        break
+      }
+    }
+  }
+  let shared = weak && hdr_key != ""
+  let id = if shared { "h" + slice_str(cas_sha256_hex(hdr_key), 0, 32) } else { g.pkg_prefix + tag }
+  let env = "$__pion_clo_env_" + id + "_hdr"
+  if hdr_key != "" { g.static_clo_hdr_dedup.set(hdr_key, env) }
+  let link = if shared { "weak data " } else { "data " }
+  g.clo_env_consts.push(link + env + " = align 8 { w 0, w 0, w 1, h 6, h 3, l 0, l " + sym + " }\n")
+  env
+}
+
 ///|
 /// Emits the QBE function `function l $pion_clo_<tag>(l %env, l %p0, ...)`
 /// through the full PIR pipeline and appends it to `g.extra_fns`.
@@ -782,11 +835,10 @@ fn pir_emit_closure_body(
   caps : Array[(String, Ty)],
   body : LBlock,
   sp : Span,
-) -> (String, Array[String]) {
+) -> (String, Array[String], String) {
   let g = pe.g
   let clo_tag = qbe_next_clo_tag(g)
-  let fn_sym = "$pion_clo_" + clo_tag
-  qbe_record_sym_span(g, fn_sym, "closure#" + clo_tag, "closure", sp)
+  let mut fn_sym = "$pion_clo_" + clo_tag
 
   // Save enclosing `QbeGen` function emission buffers/state.
   let saved_allocs = g.fn_allocs
@@ -949,28 +1001,50 @@ fn pir_emit_closure_body(
 
   let body_str = g.fn_body.to_string()
   let used_tparams = ca_collect_used_tparams(body_str, g.live_tparams)
-  let fn_sb = StringBuilder()
-  fn_sb.write_string("function l ")
-  fn_sb.write_string(fn_sym)
-  fn_sb.write_string("(l %env")
-  pi = 0
-  while pi < params.length() {
-    fn_sb.write_string(", l %p")
-    fn_sb.write_string(pi.to_string())
-    pi = pi + 1
+  let allocs = g.fn_allocs.to_string()
+  let zeros = cpe.rc_slot_zeros.to_string()
+  let static_env = caps.length() == 0 && used_tparams.length() == 0
+  let mut key = ""
+  let mut weak = false
+  let mut emit_body = true
+  if static_env && !g.verify_mono_in_progress {
+    key = params.length().to_string() + "\n" + allocs + "\n" + zeros + "\n" + body_str
+    if g.static_clo_body_dedup.get(key) is Some(prev) {
+      fn_sym = prev
+      weak = irc_starts_with(prev, "$pion_clo_h")
+      emit_body = false
+    } else {
+      weak = qbe_use_weak_str_lits(g) && !g.prof_sites && pir_clo_body_is_weak_safe(key)
+      if weak { fn_sym = "$pion_clo_h" + slice_str(cas_sha256_hex(key), 0, 32) }
+      g.static_clo_body_dedup.set(key, fn_sym)
+    }
   }
-  fn_sb.write_string(") {\n@start\n")
-  fn_sb.write_string(g.fn_allocs.to_string())
-  fn_sb.write_string(cpe.rc_slot_zeros.to_string())
-  let mut tpi = 0
-  while tpi < used_tparams.length() {
-    let p = qbe_tmp(g)
-    fn_sb.write_string("  " + p + " =l add %env, " + ((1 + caps.length() + tpi) * 8).to_string() + "\n  %tp_" + used_tparams[tpi] + " =l loadl " + p + "\n")
-    tpi = tpi + 1
+  if emit_body {
+    qbe_record_sym_span(g, fn_sym, "closure#" + clo_tag, "closure", sp)
+    let fn_sb = StringBuilder()
+    fn_sb.write_string(if weak { "weak function l " } else { "function l " })
+    fn_sb.write_string(fn_sym)
+    fn_sb.write_string("(l %env")
+    pi = 0
+    while pi < params.length() {
+      fn_sb.write_string(", l %p")
+      fn_sb.write_string(pi.to_string())
+      pi = pi + 1
+    }
+    fn_sb.write_string(") {\n@start\n")
+    fn_sb.write_string(allocs)
+    fn_sb.write_string(zeros)
+    let mut tpi = 0
+    while tpi < used_tparams.length() {
+      let p = qbe_tmp(g)
+      fn_sb.write_string("  " + p + " =l add %env, " + ((1 + caps.length() + tpi) * 8).to_string() + "\n  %tp_" + used_tparams[tpi] + " =l loadl " + p + "\n")
+      tpi = tpi + 1
+    }
+    fn_sb.write_string(body_str)
+    fn_sb.write_string("}\n\n")
+    g.extra_fns.push(fn_sb.to_string())
   }
-  fn_sb.write_string(body_str)
-  fn_sb.write_string("}\n\n")
-  g.extra_fns.push(fn_sb.to_string())
+  let env_sym = if static_env { pir_static_clo_hdr(pe, sp, clo_tag, fn_sym, key, weak) } else { "" }
 
   g.fn_allocs.reset()
   g.fn_body.reset()
@@ -1003,7 +1077,7 @@ fn pir_emit_closure_body(
   g.inline_ret_ty = saved_inline_ret_ty
   g.boxed_mut_vars = saved_boxed_mut
 
-  (fn_sym, used_tparams)
+  (fn_sym, used_tparams, env_sym)
 }
 
 ///|
@@ -1023,18 +1097,9 @@ fn pir_emit_closure_val(
   is_noescape : Bool,
 ) -> QbeVal {
   let g = pe.g
-  let (fn_sym, cap_tparams) = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
+  let (fn_sym, cap_tparams, env_sym) = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
   if caps.length() == 0 && cap_tparams.length() == 0 {
     let env_obj = qbe_tmp(g)
-    let clo_tag = slice_str(fn_sym, 10, fn_sym.length())
-    let env_sym = "$__pion_clo_env_" + g.pkg_prefix + clo_tag + "_hdr"
-    g.clo_env_consts.push(
-      "data " +
-      env_sym +
-      " = align 8 { w 0, w 0, w 1, h 6, h 3, l 0, l " +
-      fn_sym +
-      " }\n",
-    )
     qbe_emit3(g, env_obj, " =l add ", env_sym + ", 24")
     g.immortal_regs.set(env_obj, true)
     return qval(env_obj, fn_ty)

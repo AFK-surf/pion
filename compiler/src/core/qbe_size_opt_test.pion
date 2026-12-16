@@ -2968,3 +2968,97 @@ test "qbe_size_opt_static_closure_let_survives_pionstub" {
     }
   }
 }
+
+///|
+test "qbe_size_opt_default_closure_identity_and_stub" {
+  let src =
+    #|pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|pub fn second(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+  let app_src =
+    #|import "lib"
+    #|pub fn one() -> () -> Unit { lib::first() }
+    #|pub fn two() -> () -> Unit { lib::first() }
+    #|pub fn other() -> () -> Unit { lib::second() }
+  let lib = qso_chk("lib", src, [], [])
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  let dep = check_source_files_with_imports("lib", ["lib.pionstub"], [stub], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let mut names = ""
+  for producer in [lib, dep] {
+    for wasm in [false, true] {
+      let app = qso_chk("app", app_src, [producer], ["lib"])
+      let s = emit_qbe_package_multi_entry_target(app.pkg, app.tc, false, false, ["lib"], wasm, "", "", true).ssa
+      assert_eq(qso_count_substr(s, "function l $pion_clo_"), 1)
+      assert_eq(qso_count_substr(s, "data $__pion_clo_env_"), 2)
+      if wasm {
+        assert_true(!s.contains("weak data $__pion_clo_env_") && !s.contains("weak function l $pion_clo_"), s)
+      } else {
+        let mut found = ""
+        let mut headers = 0
+        let mut bodies = 0
+        for nd in reach_scan_ssa(s, "app").nodes {
+          if irc_starts_with(nd.sym, "__pion_clo_env_h") {
+            assert_true(nd.is_weak && nd.edges.length() == 1 && irc_starts_with(nd.edges[0], "pion_clo_h"), s)
+            found = found + nd.sym + nd.edges[0]
+            headers = headers + 1
+          }
+          if irc_starts_with(nd.sym, "pion_clo_h") && nd.is_weak { bodies = bodies + 1 }
+        }
+        assert_eq(headers, 2)
+        assert_eq(bodies, 1)
+        if names != "" { assert_eq(found, names) }
+        names = found
+      }
+    }
+  }
+}
+
+///|
+test "qbe_size_opt_static_closure_body_keys" {
+  let src =
+    #|import "dep"
+    #|pub fn a() -> () -> Int { fn() { 0 } }
+    #|pub fn b() -> () -> Int { fn() { 0 } }
+    #|pub fn c() -> () -> Int { fn() { 1 } }
+    #|pub fn d() -> (Int) -> Int { fn(_v : Int) { 0 } }
+    #|pub fn e() -> () -> String { fn() { "" } }
+    #|pub fn f() -> () -> String { fn() { "" } }
+    #|fn local(n : Int) -> Int { if n <= 0 { dep::base() } else { local(n - 1) } }
+    #|pub fn g() -> () -> Int { fn() { local(2) } }
+    #|pub fn h() -> () -> Int { fn() { local(2) } }
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("lib", src, [dep], ["dep"])
+  let s = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  let heads = qso_count_substr(s, "data $__pion_clo_env_")
+  let bodies = qso_count_substr(s, "function l $pion_clo_")
+  let shared = qso_count_substr(s, "weak function l $pion_clo_h")
+  assert_true(heads == 8 && bodies == 5 && shared == 4 && s.contains("call $pion_pkg_lib_fn_local("),
+    "headers=" + heads.to_string() + " bodies=" + bodies.to_string() + " weak=" + shared.to_string() + "\n" + s)
+  assert_true(!s.contains("weak data $__pion_clo_env_"), s)
+  assert_true(pir_clo_body_is_weak_safe("\"$local\"") && !pir_clo_body_is_weak_safe("$pion_clo_h123_local"), "check whole symbols outside quotes")
+  let hash_sym = "$pion_clo_h0123456789abcdef0123456789abcdef"
+  assert_true(pir_clo_body_is_weak_safe(hash_sym) && !pir_clo_body_is_weak_safe(hash_sym + "0"), "exact hash length")
+  assert_true(!pir_clo_body_is_weak_safe("$pion_clo_h0123456789abcdef0123456789abcdeF"), "lowercase hex only")
+  assert_true(!pir_clo_body_is_weak_safe(hash_sym + ", $local"), "check every reference")
+}
+
+///|
+test "qbe_size_opt_default_closure_across_units" {
+  let a =
+    #|pub fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|pub fn one() -> () -> Unit { first() }
+  let b =
+    #|pub fn two() -> () -> Unit { first() }
+  let prep = match cli_prepare_qbe_units("lib", ["a.pion", "b.pion"], [a, b]) {
+    Ok(p) => p
+    Err(e) => abort(e)
+  }
+  let left = emit_qbe_unit(prep, 0, false)
+  let right = emit_qbe_unit(prep, 1, false)
+  assert_eq(qso_count_substr(left, "weak data $__pion_clo_env_h"), 1)
+  for line in qso_split_lines(left) {
+    if irc_starts_with(line, "weak data $__pion_clo_env_h") {
+      assert_true(right.contains(line), left + right)
+    }
+  }
+}
