@@ -63,6 +63,52 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# write_fifo <fifo> <line> [holder pid]. A shell redirection can fail with
+# EINTR on SIGCHLD on macOS. Python retries interrupted calls. Bound the
+# handshake even if the reader exits, and keep the lock holder's early exit check.
+export FIFO_WRITER="$TMP_DIR/write_fifo.py"
+wf > "$FIFO_WRITER" <<'PY'
+import os, signal, sys, time
+fifo, line = sys.argv[1:3]
+deadline = time.monotonic() + 30
+
+def check_reader(signum, frame):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("reader timed out")
+    if len(sys.argv) > 3:
+        os.kill(int(sys.argv[3]), 0)
+
+signal.signal(signal.SIGALRM, check_reader)
+signal.setitimer(signal.ITIMER_REAL, 0.1 if len(sys.argv) > 3 else 30, 0.1)
+try:
+    with os.fdopen(os.open(fifo, os.O_WRONLY), "w") as f:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        print(line, file=f)
+except OSError as e:
+    sys.exit("write %s: %s" % (fifo, e))
+PY
+write_fifo() { python3 -S "$FIFO_WRITER" "$@"; }
+
+# wait_fifo <fifo> <pid>: wait for a line on <fifo> against one deadline, failing
+# at once if <pid> ends first (a writer fd of our own keeps the FIFO from
+# reporting EOF meanwhile).
+wait_fifo() {
+  python3 - "$1" "$2" <<'PY'
+import os, select, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+keep = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+pid, end = int(sys.argv[2]), time.time() + 120
+while time.time() < end:
+    if select.select([fd], [], [], 0.5)[0] and os.read(fd, 64):
+        sys.exit(0)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit("process %d exited before the handshake" % pid)
+sys.exit("timeout")
+PY
+}
+
 fail() {
   echo "FAIL (cache_pack_ci_and_key): $*" >&2
   exit 1
@@ -359,7 +405,7 @@ jassert "$OUT" 'd["max_mb"] == 0 and d["evicted_entries"] > 0 and d["removed_fil
 REMAIN="$(idx_keys)"
 [ "$REMAIN" = "$BIN_KEY" ] || fail "index after --max-mb 0 should hold only the pinned key, got: $REMAIN"
 [ -f "$CAS/pins/424242_1_1.pin.lock" ] || fail "live pin lock removed"
-echo release > "$TMP_DIR/release"
+write_fifo "$TMP_DIR/release" release "$HOLDER_PID"
 wait "$HOLDER_PID" || true
 HOLDER_PID=""
 OUT="$("$PIONC" cache pack-ci --json --max-mb 0)"
@@ -533,29 +579,6 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 }
-holder_go() { # holder_go <fifo>: hand the holder its next line, failing if it exits first or within 30 s
-  python3 - "$1" "$HOLDER_PID" <<'PY' || fail "lock holder: did not take '$1' (exited or timed out)"
-import errno, os, select, sys, time
-fifo, pid = sys.argv[1], int(sys.argv[2])
-deadline = time.time() + 30
-while time.time() < deadline:
-    try:
-        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-    except OSError as e:
-        if e.errno != errno.ENXIO:
-            raise
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            sys.exit(1)
-        select.select([], [], [], 0.05)
-        continue
-    os.write(fd, b"go\n")
-    os.close(fd)
-    sys.exit(0)
-sys.exit(1)
-PY
-}
 holder_says ready
 OUT="$("$PIONC" cache pack-ci --json --cache-dir "$CAS9" --git-dir "$TMP_DIR/nogit9")"
 echo "pack-ci (live session, fresh staging) -> $OUT"
@@ -564,7 +587,7 @@ for d in $FRESH9; do
 done
 [ -f "$CAS9/ws_stage/stray.txt" ] && [ -L "$CAS9/ws_stage/.pion_ws.$DEAD_PID.9" ] && [ -L "$CAS9/ws_stage/.reaping.$DEAD_PID.10" ] || fail "pack-ci removed fresh entries while a CAS session was live"
 jassert "$OUT" 'd["removed_files"] == 0 and d["removed_bytes"] == 0' "nothing fresh removed with a live session"
-holder_go "$TMP_DIR/p9"
+write_fifo "$TMP_DIR/p9" go "$HOLDER_PID" || fail "lock holder: did not take p9 (exited or timed out)"
 holder_says unpinned
 OUT="$("$PIONC" cache pack-ci --json --cache-dir "$CAS9" --git-dir "$TMP_DIR/nogit9")"
 echo "pack-ci (quiescent, fresh staging) -> $OUT"
@@ -577,7 +600,7 @@ done
 # 5 one-byte files + the 3-byte stray file; the symlink counts nothing.
 jassert "$OUT" 'd["removed_files"] == 6 and d["removed_bytes"] == 8' "quiescent fresh staging counted exactly" \
   '"priv_obj" in d["removed_dirs"] and "ws_stage" in d["removed_dirs"]' "quiescent fresh staging dirs"
-holder_go "$TMP_DIR/q9"
+write_fifo "$TMP_DIR/q9" go "$HOLDER_PID" || fail "lock holder: did not take q9 (exited or timed out)"
 wait "$HOLDER_PID" || fail "lock holder failed"
 HOLDER_PID=""
 rm -rf "$CAS9/ws_stage/.pion_ws.$$.5"
@@ -777,25 +800,6 @@ echo "[PASS] pack-ci --used-since working set"
 #    from part of its files is re-sized when the rest appears, and a file a
 #    row already owns under another key is not adopted again.
 # ============================================================================
-# wait_fifo <fifo> <pid>: wait for a line on <fifo> against one deadline, failing
-# at once if <pid> ends first (a writer fd of our own keeps the FIFO from
-# reporting EOF meanwhile).
-wait_fifo() {
-  python3 - "$1" "$2" <<'PY'
-import os, select, sys, time
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
-keep = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
-pid, end = int(sys.argv[2]), time.time() + 120
-while time.time() < end:
-    if select.select([fd], [], [], 0.5)[0] and os.read(fd, 64):
-        sys.exit(0)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        sys.exit("process %d exited before the handshake" % pid)
-sys.exit("timeout")
-PY
-}
 CAS6="$TMP_DIR/cas6"
 W6="$TMP_DIR/w6"
 S6="$TMP_DIR/s6"
@@ -822,7 +826,7 @@ if [ "$link" = 1 ] && [ -n "$out" ]; then
   n=$(( $(cat "$T6/links" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$T6/links"
   if [ "$n" = 3 ]; then
-    echo ready > "$T6/ready"
+    python3 -S "$FIFO_WRITER" "$T6/ready" ready || exit 1
     read -r go < "$T6/go"
     [ "$go" = go ] || exit 3
   fi
@@ -841,9 +845,15 @@ wait_fifo "$S6/reap.ready" "$RPID" || { cat "$TMP_DIR/r6.out" >&2; fail "reap ra
 [ ! -e "$CAS6/leftover.tmp.1796000000000_0123456789ab" ] || fail "reap race: pack-ci paused before reaping the root"
 T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6.out" 2>&1 &
 TPID=$!
-wait_fifo "$S6/ready" "$TPID" || { kill -9 "$TPID" 2>/dev/null; echo go > "$S6/reap.go"; cat "$TMP_DIR/t6.out" >&2; fail "killed run: no pause at the third link"; }
+wait_fifo "$S6/ready" "$TPID" || {
+  kill -9 "$TPID" 2>/dev/null || true
+  wait "$TPID" 2>/dev/null || true
+  write_fifo "$S6/reap.go" go || true
+  cat "$TMP_DIR/t6.out" >&2
+  fail "killed run: no pause at the third link"
+}
 TMPS6="$(cd "$CAS6" && ls testmeta/*.tsv.tmp.* testbin/*.ssa.tmp.* 2>/dev/null || true)"
-echo go > "$S6/reap.go"
+write_fifo "$S6/reap.go" go
 wait "$RPID" || fail "reap race: pack-ci failed: $(cat "$TMP_DIR/r6.out")"
 for f in $TMPS6; do
   [ -e "$CAS6/$f" ] || fail "reap race: pack-ci removed $f of a session that started while it ran"
@@ -862,11 +872,11 @@ for f in $TMPS6; do
 done
 [ "$(bins6)" = 2 ] && [ "$(metas6)" = 2 ] || fail "pack-ci --max-mb 0 evicted a live run's published artifacts ($(bins6) binaries, $(metas6) testmeta): $OUT"
 kill -9 "$TPID"
-echo stop > "$S6/go"
 set +e
 wait "$TPID"
 RC6=$?
 set -e
+write_fifo "$S6/go" stop
 [ "$RC6" = 137 ] || fail "killed run: pionc exited $RC6, not by SIGKILL"
 [ "$(bins6)" = 2 ] && [ "$(metas6)" = 2 ] || fail "killed run: job 3 left a finished file ($(bins6) binaries, $(metas6) testmeta)"
 OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --json)"
@@ -894,12 +904,19 @@ printf 'pub fn f() -> Int {\n  3 + 0\n}\n' > "$W6/t3/src/lib.pion"
 echo 2 > "$S6/links"
 T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6b.out" 2>&1 &
 TPID=$!
-wait_fifo "$S6/ready" "$TPID" || { kill -9 "$TPID" 2>/dev/null; cat "$TMP_DIR/t6b.out" >&2; fail "6b: no pause at t3's link"; }
+wait_fifo "$S6/ready" "$TPID" || {
+  kill -9 "$TPID" 2>/dev/null || true
+  wait "$TPID" 2>/dev/null || true
+  cat "$TMP_DIR/t6b.out" >&2
+  fail "6b: no pause at t3's link"
+}
 kill -9 "$TPID"
-echo stop > "$S6/go"
 set +e
 wait "$TPID"
+RC6=$?
 set -e
+write_fifo "$S6/go" stop
+[ "$RC6" = 137 ] || fail "6b: pionc exited $RC6, not by SIGKILL"
 python3 - "$CAS6" <<'PY' || fail "6b: a testmeta written on a binary HIT does not name its test object"
 import os, sys
 cas = sys.argv[1]
@@ -951,7 +968,7 @@ for a in "$@"; do
     */probe.c)
       if [ ! -e "$T6D/held" ]; then
         : > "$T6D/held"
-        echo ready > "$T6D/ready"
+        python3 -S "$FIFO_WRITER" "$T6D/ready" ready || exit 1
         read -r go < "$T6D/go"
       fi
       ;;
@@ -968,7 +985,7 @@ DPID=$!
 wait_fifo "$S6D/ready" "$DPID" || fail "doctor: no C probe held: $(cat "$TMP_DIR/d6.out")"
 [ -z "$(ls -A "$TMP_DIR/cas6d/obj" 2>/dev/null)" ] || fail "doctor probes inside the CAS: $(ls -A "$TMP_DIR/cas6d/obj")"
 PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" cache pack-ci --json > /dev/null
-echo go > "$S6D/go"
+write_fifo "$S6D/go" go
 wait "$DPID" || fail "doctor failed: $(cat "$TMP_DIR/d6.out")"
 RT1="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["targets"][0]["rt_cflags"])' "$TMP_DIR/d6.out")"
 [ "$RT1" = "$RT0" ] || fail "doctor probed other flags across a concurrent pack-ci: $RT0 -> $RT1"
