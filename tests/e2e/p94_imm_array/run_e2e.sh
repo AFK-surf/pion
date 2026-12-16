@@ -63,7 +63,19 @@ fn ret_imm_lit() -> ImmArray[String] {
   ["alpha", "beta", "gamma"]
 }
 
+fn dynamic_word(i : Int) -> String {
+  let words : ImmArray[String] = ["prefix" + i.to_string(), "fallback"]
+  words[i & 1]
+}
+
 pub fn main(w : World) -> Int {
+  // The returned element outlives the heap table.
+  for i in 0..<512 {
+    let word = dynamic_word(i)
+    if word != (if (i & 1) == 0 { "prefix" + i.to_string() } else { "fallback" }) {
+      return 1
+    }
+  }
   // 1. Empty ImmArray
   let e1 : ImmArray[Int] = ImmArray::new()
   let e2 : ImmArray[Int] = []
@@ -405,10 +417,13 @@ ASAN_CC="${CC:-cc}"
 printf 'int main(void){return 0;}\n' > "$TMP_DIR/asan_probe.c"
 if "$ASAN_CC" -fsanitize=address "$TMP_DIR/asan_probe.c" -o "$TMP_DIR/asan_probe" >/dev/null 2>&1 && "$TMP_DIR/asan_probe" >/dev/null 2>&1; then
   CC="$ASAN_CC" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asan.a"
-  "$PIONC" build --emit-obj "$TMP_DIR/j3_core.o" "$TMP_DIR/j3_core.pion"
-  "$ASAN_CC" -fsanitize=address "$TMP_DIR/j3_core.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/j3_core_asan"
-  ASAN_CORE="$("$TMP_DIR/j3_core_asan")"
-  [ "$ASAN_CORE" = "J3_CORE_OK" ] || { echo "FAIL: ASan core: $ASAN_CORE" >&2; exit 1; }
+  for opt in '' '--release'; do
+    T=$(mktemp -d "$TMP_DIR/rc.XXXXXX")
+    "$PIONC" build $opt --emit-obj "$T/out_core.o" "$TMP_DIR/j3_core.pion"
+    "$ASAN_CC" -fsanitize=address "$T/out_core.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$T/out_core_asan"
+    ASAN_CORE="$("$T/out_core_asan")"
+    [ "$ASAN_CORE" = "J3_CORE_OK" ] || { echo "FAIL: ASan core: $ASAN_CORE" >&2; exit 1; }
+  done
   "$PIONC" build --emit-obj "$TMP_DIR/j3_mt.o" "$TMP_DIR/j3_mt.pion"
   "$ASAN_CC" -fsanitize=address "$TMP_DIR/j3_mt.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/j3_mt_asan"
   ASAN_MT="$("$TMP_DIR/j3_mt_asan")"

@@ -202,3 +202,50 @@ test "unit enum tables and scalars elide init without folding package members" {
   let use_cr = ie_check("consumer", "consumer.pion", use_src, [imported_pkg_new("dep", dep.tc)])
   assert_true(!use_cr.tc.pkg_no_runtime_init, use_src)
 }
+
+///|
+test "release imports static tables by symbol and keeps dynamic loads owned" {
+  let src =
+    #|let words : ImmArray[String] = ["unique_payload", "b"]
+    #|let idx : ImmBytes = ImmBytes::from_string("xy")
+    #|let dyn : ImmArray[String] = ["d" + (4).to_string()]
+    #|let fixed : FixedArray[String] = ["mutable"]
+    #|#thread_local
+    #|let tls : ImmArray[String] = ["thread"]
+    #|fn slow(b : ImmBytes, i : Int) -> Option[Int] { Some(b[i].to_int()) }
+    #|pub fn lookup(i : Int) -> Option[Int] { if i < 0 { None } else { slow(idx, i) } }
+    #|pub fn word(i : Int) -> String { words[i] }
+    #|pub fn byte_at(i : Int) -> Int { idx[i].to_int() }
+    #|pub fn other(i : Int) -> String { dyn[i] }
+    #|pub fn at(i : Int) -> String { fixed[i] }
+    #|pub fn local(i : Int) -> String { tls[i] }
+  let lib = ie_check("tab", "tab.pion", src, [])
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  assert_true(!stub.contains("unique_payload") && !stub.contains("\"xy\""), stub)
+  let producer = emit_qbe_package_multi(lib.pkg, lib.tc, true, false, []).ssa
+  assert_true(producer.contains("export data $pion_pkg_tab_const_words"), producer)
+  assert_true(producer.contains("export function l $pion_pkg_tab_fn_slow("), producer)
+  assert_true(!producer.contains("export data $pion_pkg_tab_const_dyn"), producer)
+  let dep = ie_check("tab", "tab.pionstub", stub, [])
+  let caller =
+    #|import "tab"
+    #|pub fn get(i : Int) -> Int { tab::word(i).length() + tab::byte_at(i) }
+    #|pub fn neg(i : Int) -> Int { tab::other(i).length() + tab::at(i).length() + tab::local(i).length() }
+  for tc in [lib.tc, dep.tc] {
+    assert_true(tc.xpkg_tables.contains("words") && tc.xpkg_tables.contains("idx"), stub)
+    for name in ["dyn", "fixed", "tls"] { assert_true(!tc.xpkg_tables.contains(name), name) }
+    let app = ie_check("app", "app.pion", caller, [imported_pkg_new("tab", tc)])
+    for wasm in [false, true] {
+      for rel in [false, true] {
+        let ssa = emit_qbe_package_multi_for_target(app.pkg, app.tc, rel, false, ["tab"], wasm).ssa
+        let body = j2_extract_fn(ssa, "export function w $pion_pkg_app_fn_get(")
+        assert_true(body.length() > 0 && body.contains("$pion_pkg_tab_const_words") == rel, ssa)
+        assert_true(body.contains("$pion_pkg_tab_const_idx") == rel, body)
+        if rel { assert_true(!body.contains("pion_rc_") && !body.contains("@_rci"), body) }
+        for name in ["other", "at", "local"] {
+          assert_true(ssa.contains("call $pion_pkg_tab_fn_" + name + "("), ssa)
+        }
+      }
+    }
+  }
+}

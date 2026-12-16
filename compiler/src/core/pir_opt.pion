@@ -131,9 +131,27 @@ fn pir_expr_cost(e : LExpr) -> Int {
 }
 
 ///|
+fn pir_static_table(g : QbeGen, lg : LG, key : String) -> Bool {
+  if !g.release { return false }
+  match pir_const_sym(g, key) {
+    Some((pkg, name, _)) =>
+      match lg_tc(lg, pkg) {
+        Some(tc) =>
+          (if pkg == g.tc.pkg_name { tc.xpkg_tables.contains(name) } else {
+            tc.xpkg_tables.get(name) == Some(true) || xpkg_static_pub_scalar(tc, name)
+          }) &&
+          mg_const_class_of(tc, name) != 2
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
 fn pir_expr_has_const_ref(g : QbeGen, lg : LG, e : LExpr) -> Bool {
   match e {
-    LConstRef(_, _) | LFnRef(_, _, _) => true
+    LConstRef(key, _) => !pir_static_table(g, lg, key)
+    LFnRef(_, _, _) => true
     LVar(_, _) | LLit(_, _, _) => false
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(g, lg, x)
     LBin(_, l, r, _) => pir_expr_has_const_ref(g, lg, l) || pir_expr_has_const_ref(g, lg, r)
@@ -559,6 +577,7 @@ struct PirInlineCand {
   cost : Int
   has_call : Bool
   is_xpkg : Bool
+  table_wrapper : Bool
   is_pub : Bool
 }
 
@@ -936,7 +955,8 @@ fn pir_get_inline_cand_in(
       let xpkg_ok = if !is_xpkg {
         true
       } else if !is_gen && !starts_with_str(key, "implfn:") {
-        xpkg_fn_is_inlinable_tc(ctc, cfd)
+        xpkg_fn_is_inlinable_tc(ctc, cfd) ||
+          (ctx.g.release && ctc.xpkg_helpers.contains(item) && xpkg_fn_is_inlinable_priv_leaf_tc(ctc, cfd))
       } else if cfd.body.length() > 0 && !tc_is_stub_panic_body(cfd.body) {
         // Trait methods can share Type::name with another trait. Avoid
         // xpkg_fn_is_inlinable_tc's unqualified cache for these bodies.
@@ -1008,7 +1028,12 @@ fn pir_get_inline_cand_in(
                     cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body))
                   }
                   if cand_ok {
-                    Some(PirInlineCand::{ lfn: clfn, body: norm_body, cost: cost, has_call: has_call, is_xpkg: is_xpkg, is_pub: cfd.is_pub })
+                    Some(PirInlineCand::{
+                      lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
+                      is_xpkg: is_xpkg, is_pub: cfd.is_pub,
+                      table_wrapper: is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
+                        (cfd.ret_ty is TyName("Option", _, _) || cfd.ret_ty is TyName("Result", _, _)),
+                    })
                   } else { None }
                 }
                 None => None
@@ -1058,7 +1083,7 @@ fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth :
     let max_budget = if ctx.g.target_wasm { 200 } else { 480 }
     let max_total = if ctx.g.target_wasm { 600 } else { 1400 }
     if ctx.budget_used + cand.cost > max_budget || total_cost + cand.cost > max_total { return false }
-    let cap = if cand.is_xpkg { 24 } else { 32 }
+    let cap = if cand.is_xpkg && !cand.table_wrapper { 24 } else { 32 }
     return cand.cost <= cap
   }
   let cold_budget = if ctx.g.target_wasm { 160 } else { 180 }
