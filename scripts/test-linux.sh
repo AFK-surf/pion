@@ -1157,6 +1157,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/w1a_wasm_simd128/run_e2e.sh" "$PIONC" 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/borrow_oi_nonflat/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/xpkg_transitive_noescape/run_e2e.sh" "$PIONC"  # shard 0
+# Cross-package generic `push` (cold literal panic + cold private generic `grow`) inlined into a Native --release hot loop; private non-generic and stub callees stay calls.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/xpkg_generic_hot_inline/run_e2e.sh" "$PIONC"  # shard 1
 # `--diag-compile` on a manifest workspace with c_sources: ws_* stages, package wave and compiled packages as units (cold --jobs 1 / 4, warm).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_compile_workspace/run_e2e.sh" "$PIONC"  # shard 1
 # P125: native String slice spans + scalar Map[String, Int|Int64] entries + managed String file reads + native Channel[String].send without duplicate deep freeze (6 programs in --release and dev: exact exit status / stdout / stderr, slice-panic side-effect traces, call-mutated map fallback, 5 file kinds vs fs_read_bytes, SSA primitive presence).

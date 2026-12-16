@@ -48,6 +48,9 @@ let PIR_BLK_PAT_BINDS : Int = 3
 /// loads like `Array.get` or `String.code_unit_at`, see `pir_is_inline_op_builtin`).
 let PIR_BLK_REAL_CALL : Int = 4
 
+/// Max PIR cost of an inlined cross-package generic body with calls (Native release).
+let PIR_XG_MAX_COST : Int = 28
+
 /// A non-inline call for `!static_proven` dual-versioned BCE gating.
 let PIR_BLK_BCE_CALL : Int = 5
 
@@ -848,26 +851,30 @@ fn pir_ast_stmts_has_const(tc : TypeChecker, stmts : Array[Stmt], locals : Array
 }
 
 ///|
-/// For a private mono guard, check the condition like any other expression.
-/// The literal panic contributes no symbol. Lower the original body and
-/// require a leaf below, so a shadowing user call still disqualifies it.
-fn pir_guard_check_body(body : Array[Stmt]) -> Array[Stmt] {
-  if body.length() == 1 {
-    match body[0] {
-      SGuard(cond, branch, sp) | SExpr(EIf(cond, branch, None, _), sp) =>
-        if branch.length() == 1 {
-          match branch[0] {
-            SExpr(ECall(EIdent("panic", _), args, _), _) =>
-              if args.length() == 0 || (args.length() == 1 && args[0] is EString(_, _)) {
-                return [SExpr(cond, sp)]
-              }
-            _ => ()
-          }
-        }
-      _ => ()
-    }
+/// Link-check view of a cross-package generic body. A literal `panic` guard
+/// lowers to `LSPanic` (no symbol), so only its condition is checked: for a
+/// one-statement private mono guard, or (`xg`: Native release) anywhere, where
+/// `self.m(..)` on a generic method with a real body is also accepted, as it
+/// becomes a weak mono in the caller's unit. The original body is lowered, so
+/// a shadowing user call still disqualifies it.
+fn pir_guard_check_body(body : Array[Stmt], ctc : TypeChecker, cfd : FnDecl, xg : Bool) -> Array[Stmt] {
+  if !xg && body.length() != 1 { return body }
+  let out : Array[Stmt] = []
+  for st in body {
+    out.push(match st {
+      SGuard(cond, br, sp) | SExpr(EIf(cond, br, None, _), sp) if br.length() == 1 &&
+        (match br[0] { SExpr(ECall(EIdent("panic", _), a, _), _) => a.length() == 0 || (a.length() == 1 && a[0] is EString(_, _)); _ => false }) =>
+        SExpr(cond, sp)
+      SExpr(EIf(c, t, None, isp), sp) if xg => SExpr(EIf(c, pir_guard_check_body(t, ctc, cfd, xg), None, isp), sp)
+      SExpr(EMethodCall(EIdent("self", _), m, args, esp), sp) | SReturn(Some(EMethodCall(EIdent("self", _), m, args, esp)), sp) if xg &&
+        (match ctc.methods.get(cfd.receiver_type + "::" + m) {
+          Some(mi) => mi.decl.type_params.length() > 0 && mi.decl.body.length() > 0 && !tc_is_stub_panic_body(mi.decl.body)
+          None => false
+        }) => SExpr(ETuple(args, esp), sp)
+      _ => st
+    })
   }
-  body
+  out
 }
 
 ///|
@@ -926,7 +933,8 @@ fn pir_get_inline_cand_in(
       if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L + cfd.body.length().to_int64() }
       let ast_max_stmts = if ctx.g.release { PIR_INLINE_MAX_AST_STMTS_REL } else { PIR_INLINE_MAX_AST_STMTS_DEV }
       let ast_max_cost = if ctx.g.release { PIR_INLINE_MAX_AST_COST_REL } else { PIR_INLINE_MAX_AST_COST_DEV }
-      let checked_body = if is_gen && is_xpkg && !cfd.is_pub { pir_guard_check_body(cfd.body) } else { cfd.body }
+      let xg = is_gen && is_xpkg && ctx.g.release && !ctx.g.target_wasm
+      let checked_body = if is_gen && is_xpkg && (xg || !cfd.is_pub) { pir_guard_check_body(cfd.body, ctc, cfd, xg) } else { cfd.body }
       let ast_ok = if checked_body.length() <= ast_max_stmts {
         let ic = qbe_stmts_inline_cost_in(checked_body, cfd.name, false, 0)
         ic >= 0 && ic <= ast_max_cost
@@ -999,7 +1007,8 @@ fn pir_get_inline_cand_in(
                     !has_call && cost <= 8 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body))
                   } else if is_gen {
                     if is_xpkg {
-                      !has_call && cost <= 8 && !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body)
+                      // Native release: a hot-loop body with cold calls (`grow`, see above).
+                      ((!has_call && cost <= 8) || (xg && cost <= PIR_XG_MAX_COST)) && !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body)
                     } else {
                       (!has_call && cost <= 14) || (!cfd.is_pub && has_call && cost <= 6)
                     }
@@ -1010,7 +1019,8 @@ fn pir_get_inline_cand_in(
                     Some(PirInlineCand::{
                       lfn: clfn, body: norm_body, cost: cost, has_call: has_call,
                       is_xpkg: is_xpkg, is_pub: cfd.is_pub,
-                      table_wrapper: is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
+                      // `xg` bodies are capped by `PIR_XG_MAX_COST`, not the xpkg loop cap of 24.
+                      table_wrapper: xg || is_xpkg && has_call && ctc.xpkg_helpers.length() > 0 &&
                         (cfd.ret_ty is TyName("Option", _, _) || cfd.ret_ty is TyName("Result", _, _)),
                     })
                   } else { None }
