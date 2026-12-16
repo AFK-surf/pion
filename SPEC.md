@@ -4302,6 +4302,17 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     both large fields are `0` on Windows and runtimes built with allocator overrides, whose large blocks come from the C allocator.
   - `SlabClassStats` (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes` : `Int64`) and `allocator_slab_class_stats(w) -> Array[SlabClassStats]`: invokes `pion_rt_allocator_slab_classes` and returns all 18 slab size classes in ascending `class_bytes` (32 to 2048, empty classes included, so successive snapshots line up by index), whose columns sum to the matching `AllocatorStats` fields;
     `[]` on Wasm32 or non-slab runtimes.
+  - `ProcessMemory` (`rss_bytes`, `footprint_bytes`, `peak_rss_bytes` : `Int64`, a `val struct`) and `process_memory(w) -> Result[ProcessMemory, IoError]`: macOS / iOS `task_info(TASK_VM_INFO)` (`resident_size`, `phys_footprint`, `resident_size_peak`);
+    Linux / Android `/proc/self/status` (`VmRSS`, `RssAnon` — `VmRSS` on kernels before 4.5 without it — and `VmHWM`, parsed in Pion, `Other` without a `VmRSS` line);
+    Windows `K32GetProcessMemoryInfo` from kernel32 (`WorkingSetSize`, `PrivateUsage`, `PeakWorkingSetSize`).
+    `peak_rss_bytes` is never below `rss_bytes`.
+  - `thread_cpu_ns(w) -> Result[Int64, IoError]`: CPU time (user + kernel) of the calling thread in ns, never decreasing on one thread — POSIX `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, Windows `GetThreadTimes` (100 ns units advanced at scheduler ticks).
+  - `CAllocatorTuneResult` (`arena_max_set`, `mmap_threshold_set`, `trim_threshold_set` : `Bool`, a `val struct`), `tune_c_allocator(w, arena_max~ : Int = 0, mmap_threshold~ : Int = 0, trim_threshold~ : Int = 0) -> CAllocatorTuneResult` and `trim_c_allocator(w) -> Bool`: opt-in glibc allocator tuning, nothing changes by default.
+    Only on Linux with glibc (`__linux__ && __GLIBC__`) does each `> 0` value go to `mallopt` (`M_ARENA_MAX`, `M_MMAP_THRESHOLD`, `M_TRIM_THRESHOLD`), and only when the environment did not choose it (`MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_` set and non-empty, or named in `GLIBC_TUNABLES`);
+    the environment is never written, so children inherit nothing.
+    Called once at startup before other threads start.
+    `trim_c_allocator` is glibc `malloc_trim(0) == 1`, meant after `trim_memory` at a phase boundary.
+    Elsewhere (macOS, iOS, Windows, musl, Bionic) both do nothing and return `false` fields.
   - Standard streams: `stdout_write(w, data : Bytes)`, `stdout_write_str(w, s : String)`, `stderr_write(w, data : Bytes)`, `stderr_write_str(w, s : String)` → `Result[Unit, IoError]` write every byte, unchanged (NUL, `\r\n`, `0x1A`;
     no newline added;
     `Bytes` / `String` data are passed zero-copy). Each call takes the C stream's lock (`flockfile` / `_lock_file`), `fflush`es the `FILE *` behind the built-in `io_print*` (which flush on every call, `runtime/pion_rt.c` `pion_write_stream`), then writes fd / handle 1 or 2 directly, so output from both stays in call order.

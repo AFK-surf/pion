@@ -2,7 +2,8 @@
  * only): process identity, UTF-16 cwd/environment, raw binary stdin,
  * raw stdout/stderr (UTF-16 console writes), console detection, console
  * control (Ctrl+C / Break / Close) events for termination and signal_notify,
- * exit, system information and the local UTC offset.
+ * exit, system information, the local UTC offset, process memory and
+ * thread CPU time.
  * Linked only into programs that import `os` (`[link.windows] c_sources`). */
 #ifdef _WIN32
 
@@ -16,6 +17,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+/* K32GetProcessMemoryInfo lives in kernel32 (Windows 7+): no psapi.lib. */
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <psapi.h>
 
 #include <fcntl.h>
 #include <io.h>
@@ -982,6 +988,61 @@ int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_
         return -1;
     }
     return utc_offset_in(&tz, NULL, secs, off_out, err_buf, err_cap);
+}
+
+/* ---- process memory, thread CPU time, C allocator ---------------------- */
+
+/* out[0] WorkingSetSize, out[1] PrivateUsage (commit charge), out[2]
+ * PeakWorkingSetSize. */
+int32_t pion_os_process_memory(int64_t *out, char *err_buf, int32_t err_cap) {
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc))) {
+        set_win_err(err_buf, err_cap, "GetProcessMemoryInfo failed", GetLastError());
+        return -1;
+    }
+    out[0] = (int64_t)pmc.WorkingSetSize;
+    out[1] = (int64_t)pmc.PrivateUsage;
+    out[2] = (int64_t)pmc.PeakWorkingSetSize;
+    return 0;
+}
+
+/* Linux / Android only (os.pion never calls it here). */
+char *pion_os_proc_self_status(int64_t *len_out, char *err_buf, int32_t err_cap) {
+    (void)len_out;
+    set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "/proc/self/status: Linux / Android only");
+    return NULL;
+}
+
+/* CPU time (kernel + user) of the calling thread in ns (100 ns ticks). */
+int32_t pion_os_thread_cpu_ns(int64_t *out, char *err_buf, int32_t err_cap) {
+    FILETIME ct, et, kt, ut;
+    if (!GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut)) {
+        set_win_err(err_buf, err_cap, "GetThreadTimes failed", GetLastError());
+        return -1;
+    }
+    uint64_t k = ((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime;
+    uint64_t u = ((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime;
+    *out = (int64_t)(k + u) * 100LL;
+    return 0;
+}
+
+/* glibc only: nothing to tune or trim here. */
+int32_t pion_os_tune_c_allocator(int32_t arena_max, int32_t mmap_threshold, int32_t trim_threshold) {
+    (void)arena_max;
+    (void)mmap_threshold;
+    (void)trim_threshold;
+    return 0;
+}
+
+int32_t pion_os_trim_c_allocator(void) {
+    return 0;
+}
+
+/* Test hook: 1 when built against glibc on Linux. */
+int32_t pion_os_test_is_glibc(void) {
+    return 0;
 }
 
 /* Test hook: utc_offset in a fixed zone of `bias_minutes` (Windows sign:
