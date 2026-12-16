@@ -106,6 +106,7 @@ start_rev=$(pion_clean_rev) || start_rev=
 pion_python_init
 
 PION_RT_CLI_LIB="$OUT_DIR/libpionrt_cli.a"
+PION_RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a"
 
 echo "=== [1/9] Build QBE + Runtime ==="
 if [ "${PION_SKIP_QBE_BUILD:-0}" = "1" ] && [ -x "$PION_QBE" ]; then
@@ -188,20 +189,20 @@ else
   fi
   if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "x86_64" ]; then
     "$PION_QBE" -t amd64_apple -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
-    "$CC_BIN" -arch x86_64 "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.s" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    "$CC_BIN" -arch x86_64 "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Darwin" ]; then
     # Direct Mach-O .o from QBE: no text assembly through Apple `as`.
     "$PION_QBE" -t arm64_apple --obj --macos-ver "$DARWIN_VER" -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.o" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    "$CC_BIN" "-mmacosx-version-min=$DARWIN_VER" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "x86_64" ]; then
     "$PION_QBE" -t amd64_sysv --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && { [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; }; then
     "$PION_QBE" -t arm64 --obj -o "$TMP_DIR/pionc0.o" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    "$CC_BIN" "$TMP_DIR/pionc0.o" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   elif [ "$UNAME_S" = "Linux" ] && [ "$UNAME_M" = "riscv64" ]; then
     "$PION_QBE" -t rv64 -o "$TMP_DIR/pionc0.s" "$SEED_SSA"
-    "$CC_BIN" "$TMP_DIR/pionc0.s" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
+    "$CC_BIN" "$TMP_DIR/pionc0.s" "$PION_RT_SIMD_LIB" "$PION_RT_CLI_LIB" -lm -lpthread -o "$OUT_DIR/pionc0"
   else
     echo "FAIL: unsupported host platform $UNAME_S/$UNAME_M for Stage 0 bootstrap" >&2
     exit 1
