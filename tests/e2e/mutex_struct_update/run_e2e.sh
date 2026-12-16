@@ -268,4 +268,142 @@ XP_BAD_OUT="$(PION_CACHE_DIR="$CAS_DIR/xp" "$PIONC" check "$XP_DIR/packages/app"
 [ "$XP_BAD_RC" -ne 0 ] && printf '%s' "$XP_BAD_OUT" | grep -q '"code":"E_NOT_SEND"' ||
   { echo "FAIL: xpkg WrapBad bare lock() expected E_NOT_SEND, got rc=$XP_BAD_RC: $XP_BAD_OUT" >&2; exit 1; }
 
-echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint + xpkg-lock)"
+# A callback whose return type still holds an untyped `None` (`Option[<error>]`, built as
+# the boxed `$pion_none_hdr`) must be normalized to the refined niche / packed layout of
+# its call site by `with_lock` / `update` / `FixedArray::makei` when the callback is not
+# an inlined literal: reading it as `Option[String]` used to give `Some("")`.
+cat > "$TMP_DIR/cbnone.pion" <<'EOF'
+struct P {
+  x : Int
+}
+
+fn so(o : Option[String]) -> String {
+  match o {
+    Some(s) => "S(" + s + ")"
+    None => "N"
+  }
+}
+
+fn io(o : Option[Int]) -> String {
+  match o {
+    Some(v) => "S(" + v.to_string() + ")"
+    None => "N"
+  }
+}
+
+fn po(o : Option[P]) -> String {
+  match o {
+    Some(p) => "S(" + p.x.to_string() + ")"
+    None => "N"
+  }
+}
+
+fn ao(o : Option[Array[Int]]) -> String {
+  match o {
+    Some(a) => "S(" + a.length().to_string() + ")"
+    None => "N"
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let m : Mutex[Int] = Mutex::new(0)
+  let n : Mutex[Int] = Mutex::new(0)
+  let kept : Option[String] = None
+  let kp : Option[P] = None
+  let ka : Option[Array[Int]] = None
+  let z : Option[Int] = None
+  let mut out = ""
+  let (a1, a2) = m.with_lock(fn(x) {
+    if kept.is_some() {
+      (kept, None)
+    } else {
+      n.with_lock(fn(y) {
+        match z {
+          Some(_) => (None, Some(1))
+          None => (None, None)
+        }
+      })
+    }
+  })
+  out = out + so(a1) + io(a2)
+  let inner = fn(y : Int) {
+    match z {
+      Some(_) => (None, Some(1))
+      None => (None, None)
+    }
+  }
+  let (b1, b2) = if kept.is_some() { (kept, None) } else { n.with_lock(inner) }
+  out = out + "," + so(b1) + io(b2)
+  let (c1, c2) = m.with_lock(fn(x) {
+    let cb = fn(y : Int) {
+      match z {
+        Some(_) => (None, Some(1))
+        None => (None, None)
+      }
+    }
+    if kp.is_some() { (kp, None) } else { n.with_lock(cb) }
+  })
+  out = out + "," + po(c1) + io(c2)
+  let (d1, d2) = if ka.is_some() { (ka, None) } else { n.with_lock(inner) }
+  out = out + "," + ao(d1) + io(d2)
+  // `inner` captured by the outer callbacks (used to stop with an ICE).
+  let (f1, f2) = m.with_lock(fn(x) {
+    if kept.is_some() { (kept, None) } else { n.with_lock(inner) }
+  })
+  out = out + "," + so(f1) + io(f2)
+  let (g1, g2) = m.with_lock(fn(x) {
+    match kept {
+      Some(_) => (kept, None)
+      None => inner(x)
+    }
+  })
+  out = out + "," + so(g1) + io(g2)
+  let tri = fn(y : Int) {
+    match z {
+      Some(_) => (None, Some(1), 1)
+      None => (None, None, 2)
+    }
+  }
+  let (e1, e2, e3) = if kept.is_some() { (kept, None, 0) } else { n.with_lock(tri) }
+  out = out + "," + so(e1) + io(e2) + e3.to_string()
+  let res = fn(y : Int) {
+    match z {
+      Some(_) => Err(1)
+      None => Ok(None)
+    }
+  }
+  let r : Result[Option[String], Int] = if kept.is_some() { Ok(kept) } else { n.with_lock(res) }
+  let rs = match r {
+    Ok(o) => "O" + so(o)
+    Err(e) => "E" + e.to_string()
+  }
+  out = out + "," + rs
+  let mk = fn(i : Int) {
+    match z {
+      Some(_) => (None, Some(i))
+      None => (None, None)
+    }
+  }
+  let fa = if kept.is_some() { FixedArray::makei(2, fn(i : Int) { (kept, None) }) } else { FixedArray::makei(2, mk) }
+  out = out + "," + so(fa[0].0) + io(fa[1].1)
+  let ms : Mutex[Option[String]] = Mutex::new(Some("s"))
+  let clear = fn(o : Option[String]) { None }
+  ms.update(clear)
+  out = out + "," + so(ms.with_lock(fn(o) { o }))
+  io_println(world, "CB " + out)
+  0
+}
+EOF
+CB_EXPECT="CB NN,NN,NN,NN,NN,NN,NN2,ON,NN,N"
+cb_check() {
+  [ "$2" = "$CB_EXPECT" ] || { echo "FAIL: callback untyped None $1: $2 (want $CB_EXPECT)" >&2; exit 1; }
+  echo "callback untyped None $1 -> $2"
+}
+cb_check dev "$(PION_CACHE_DIR="$CAS_DIR/cb" "$PIONC" run "$TMP_DIR/cbnone.pion")"
+PION_CACHE_DIR="$CAS_DIR/cb" "$PIONC" build --release -o "$TMP_DIR/cbnone_rel" "$TMP_DIR/cbnone.pion"
+cb_check release "$("$TMP_DIR/cbnone_rel")"
+if command -v node >/dev/null 2>&1; then
+  cb_check wasm32 "$(PION_CACHE_DIR="$CAS_DIR/cb_w" "$PIONC" run --target wasm32 "$TMP_DIR/cbnone.pion")"
+fi
+
+echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint + xpkg-lock + callback untyped None)"
