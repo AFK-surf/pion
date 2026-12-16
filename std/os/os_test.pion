@@ -27,6 +27,8 @@ extern "C" fn c_os_test_perms_apply() -> Int = "pion_os_test_perms_apply"
 
 extern "C" fn c_os_test_note(line : Ptr) -> Int = "pion_os_test_note"
 
+extern "C" fn c_os_test_is_glibc() -> Int = "pion_os_test_is_glibc"
+
 fn note(line : String) -> Unit {
   let _ = c_os_test_note(line.as_cstr())
 }
@@ -837,5 +839,154 @@ test "user_home_dir OS fallback returns a non-empty absolute path" {
       }
     }
     Err(e) => debug_assert(false, "user_home_dir_os_impl failed: " + e.message)
+  }
+}
+
+fn expect_memory(r : Result[ProcessMemory, ioerr::IoError], what : String) -> ProcessMemory {
+  match r {
+    Ok(m) => {
+      debug_assert(m.rss_bytes > 0L, what + ": rss_bytes " + m.rss_bytes.to_string())
+      debug_assert(m.footprint_bytes > 0L, what + ": footprint_bytes " + m.footprint_bytes.to_string())
+      debug_assert(
+        m.peak_rss_bytes >= m.rss_bytes,
+        what + ": peak_rss_bytes " + m.peak_rss_bytes.to_string() + " < rss_bytes " + m.rss_bytes.to_string(),
+      )
+      m
+    }
+    Err(e) => {
+      debug_assert(false, what + " failed: " + e.message)
+      ProcessMemory::{ rss_bytes: 0L, footprint_bytes: 0L, peak_rss_bytes: 0L }
+    }
+  }
+}
+
+test "process_memory: positive figures, peak never below rss, a touched 32 MiB block is resident" {
+  let m0 = expect_memory(process_memory_impl(), "process_memory")
+  let size = 33554432
+  let big = Bytes::new(size)
+  let mut i = 0
+  while i < size {
+    big[i] = 1.to_byte()
+    i = i + 4096
+  }
+  let m1 = expect_memory(process_memory_impl(), "process_memory with 32 MiB touched")
+  debug_assert(m1.rss_bytes >= 16777216L, "32 MiB touched, rss_bytes " + m1.rss_bytes.to_string())
+  debug_assert(m1.peak_rss_bytes >= m0.peak_rss_bytes, "peak_rss_bytes never decreases")
+  debug_assert(big[size - 4096] == 1.to_byte(), "block still live")
+}
+
+fn status_str(r : Result[ProcessMemory, ioerr::IoError]) -> String {
+  match r {
+    Ok(m) => m.rss_bytes.to_string() + "/" + m.footprint_bytes.to_string() + "/" + m.peak_rss_bytes.to_string()
+    Err(e) => "err:" + ioerr::kind_name(e.kind)
+  }
+}
+
+test "process_memory_from_status: kB lines, fallbacks and malformed lines" {
+  let full = "Name:\tpion\nVmPeak:\t  9000 kB\nVmHWM:\t    3000 kB\nVmRSS:\t    2000 kB\nRssAnon:\t    1500 kB\nRssFile:\t 500 kB\n"
+  let got = status_str(process_memory_from_status(full.to_bytes()))
+  debug_assert(got == "2048000/1536000/3072000", "full: " + got)
+  // No RssAnon (kernels before 4.5): footprint is rss. No VmHWM: peak is rss.
+  let old = status_str(process_memory_from_status("VmRSS: 10 kB".to_bytes()))
+  debug_assert(old == "10240/10240/10240", "VmRSS only, no trailing newline: " + old)
+  // A peak below rss (sampled at different moments) is raised to rss.
+  let low = status_str(process_memory_from_status("VmHWM: 1 kB\nVmRSS: 4 kB\n".to_bytes()))
+  debug_assert(low == "4096/4096/4096", "peak below rss: " + low)
+  // Malformed lines are skipped; the first well-formed line of a key wins.
+  let bad = "VmRSSX: 7 kB\nVmRSS: abc kB\nVmRSS: 8 MB\nVmRSS: 9\nVmRSS 5 kB\nVmRSS: 99999999999999999999 kB\nVmRSS: 3 kB\nVmRSS: 6 kB\n"
+  let first = status_str(process_memory_from_status(bad.to_bytes()))
+  debug_assert(first == "3072/3072/3072", "first well-formed VmRSS: " + first)
+  let none = status_str(process_memory_from_status("Name: x\nRssAnon: 5 kB\n".to_bytes()))
+  debug_assert(none == "err:other", "no VmRSS: " + none)
+  let empty = status_str(process_memory_from_status("".to_bytes()))
+  debug_assert(empty == "err:other", "empty text: " + empty)
+}
+
+fn cpu_ns() -> Int64 {
+  match thread_cpu_ns_impl() {
+    Ok(v) => v
+    Err(e) => {
+      debug_assert(false, "thread_cpu_ns failed: " + e.message)
+      0L
+    }
+  }
+}
+
+test "thread_cpu_ns never decreases and advances under CPU work" {
+  let t0 = cpu_ns()
+  let t1 = cpu_ns()
+  debug_assert(t0 >= 0L && t1 >= t0, "monotonic: " + t0.to_string() + " then " + t1.to_string())
+  // Busy work in rounds until the clock moves (Windows counts in scheduler
+  // ticks of ~15.6 ms); bounded so a stuck clock fails instead of hanging.
+  let mut acc = 0L
+  let mut t2 = cpu_ns()
+  let mut rounds = 0
+  while t2 == t1 && rounds < 20000 {
+    let mut i = 0
+    while i < 100000 {
+      acc = acc * 6364136223846793005L + i.to_int64()
+      i = i + 1
+    }
+    t2 = cpu_ns()
+    rounds = rounds + 1
+  }
+  debug_assert(t2 > t1, "advanced after " + rounds.to_string() + " rounds (acc " + acc.to_string() + ")")
+}
+
+fn tune_str(r : CAllocatorTuneResult) -> String {
+  (if r.arena_max_set { "A" } else { "-" }) + (if r.mmap_threshold_set { "M" } else { "-" }) +
+  (if r.trim_threshold_set { "T" } else { "-" })
+}
+
+test "tune_c_allocator: opt-in, glibc only, the environment wins and is never written" {
+  let zero = tune_str(tune_c_allocator_impl(0, 0, 0))
+  debug_assert(zero == "---", "zero values change nothing, got " + zero)
+  let negative = tune_str(tune_c_allocator_impl(-1, -131072, 0))
+  debug_assert(negative == "---", "negative values change nothing, got " + negative)
+  let env = environ_impl()
+  let preset = environ_value(env, "MALLOC_ARENA_MAX") is Some(_) ||
+  environ_value(env, "MALLOC_MMAP_THRESHOLD_") is Some(_) ||
+  environ_value(env, "MALLOC_TRIM_THRESHOLD_") is Some(_) ||
+  environ_value(env, "GLIBC_TUNABLES") is Some(_)
+  let glibc = c_os_test_is_glibc() != 0
+  let all = tune_str(tune_c_allocator_impl(2, 131072, 131072))
+  if !glibc {
+    debug_assert(all == "---", "not glibc: nothing applied, got " + all)
+    let trimmed = trim_c_allocator_impl()
+    debug_assert(!trimmed, "not glibc: trim_c_allocator is false")
+    return
+  }
+  if preset {
+    note("tune_c_allocator: MALLOC_* or GLIBC_TUNABLES preset, environment-free case skipped")
+  } else {
+    debug_assert(all == "AMT", "glibc: every value applied, got " + all)
+  }
+  // The environment is never written (children inherit nothing).
+  let after = environ_impl()
+  debug_assert(
+    environ_value(after, "MALLOC_ARENA_MAX") == environ_value(env, "MALLOC_ARENA_MAX") &&
+    environ_value(after, "MALLOC_MMAP_THRESHOLD_") == environ_value(env, "MALLOC_MMAP_THRESHOLD_") &&
+    environ_value(after, "MALLOC_TRIM_THRESHOLD_") == environ_value(env, "MALLOC_TRIM_THRESHOLD_"),
+    "environment unchanged",
+  )
+  if environ_value(env, "MALLOC_ARENA_MAX") is None && environ_value(env, "GLIBC_TUNABLES") is None {
+    // A non-empty MALLOC_ARENA_MAX is the operator's choice: arena_max is skipped.
+    expect_ok(env_set_impl("MALLOC_ARENA_MAX", "4"), "env_set MALLOC_ARENA_MAX")
+    let skipped = tune_str(tune_c_allocator_impl(2, 0, 0))
+    // An empty one is not a choice.
+    expect_ok(env_set_impl("MALLOC_ARENA_MAX", ""), "env_set MALLOC_ARENA_MAX empty")
+    let empty = tune_str(tune_c_allocator_impl(2, 0, 0))
+    // GLIBC_TUNABLES naming the setting is a choice too.
+    expect_ok(env_set_impl("GLIBC_TUNABLES", "glibc.malloc.arena_max=4"), "env_set GLIBC_TUNABLES")
+    let tunable = tune_str(tune_c_allocator_impl(2, 0, 0))
+    expect_ok(env_unset_impl("GLIBC_TUNABLES"), "env_unset GLIBC_TUNABLES")
+    expect_ok(env_unset_impl("MALLOC_ARENA_MAX"), "env_unset MALLOC_ARENA_MAX")
+    debug_assert(skipped == "---", "MALLOC_ARENA_MAX=4 respected, got " + skipped)
+    debug_assert(empty == "A--", "empty MALLOC_ARENA_MAX ignored, got " + empty)
+    debug_assert(tunable == "---", "GLIBC_TUNABLES arena_max respected, got " + tunable)
+  }
+  // malloc_trim answers either way; whether memory went back depends on the heap.
+  if trim_c_allocator_impl() {
+    note("trim_c_allocator: malloc_trim returned memory to the OS")
   }
 }

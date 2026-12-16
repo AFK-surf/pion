@@ -49,6 +49,16 @@ extern "C" fn c_os_rt_allocator_stats(out : Ptr, count : Int) -> Unit = "pion_rt
 
 extern "C" fn c_os_rt_allocator_slab_classes(out : Ptr, max_classes : Int) -> Int = "pion_rt_allocator_slab_classes"
 
+extern "C" fn c_os_process_memory(out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_process_memory"
+
+extern "C" fn c_os_proc_self_status(len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_proc_self_status"
+
+extern "C" fn c_os_thread_cpu_ns(out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_thread_cpu_ns"
+
+extern "C" fn c_os_tune_c_allocator(arena_max : Int, mmap_threshold : Int, trim_threshold : Int) -> Int = "pion_os_tune_c_allocator"
+
+extern "C" fn c_os_trim_c_allocator() -> Int = "pion_os_trim_c_allocator"
+
 extern "C" fn c_os_signum(which : Int) -> Int = "pion_os_signum"
 
 extern "C" fn c_os_signal_notify(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_notify"
@@ -515,6 +525,217 @@ fn allocator_slab_class_stats_impl() -> Array[SlabClassStats] {
   }
   ptr_free(buf)
   out
+}
+
+// ---- Process memory, thread CPU time, C allocator --------------------------
+
+/// Memory of this process returned by `process_memory`, in bytes.
+/// `rss_bytes`: resident set (macOS / iOS `resident_size`, Linux / Android
+/// `VmRSS`, Windows `WorkingSetSize`). `footprint_bytes`: memory charged to
+/// this process alone (macOS / iOS `phys_footprint`, the figure Activity
+/// Monitor and iOS memory limits use; Linux / Android `RssAnon`, resident
+/// anonymous memory, `rss_bytes` on kernels before 4.5 that lack it; Windows
+/// `PrivateUsage`, the commit charge, which counts committed pages that were
+/// never touched). `peak_rss_bytes`: the largest resident set so far (macOS /
+/// iOS `resident_size_peak`, Linux / Android `VmHWM`, Windows
+/// `PeakWorkingSetSize`), never below `rss_bytes`.
+pub val struct ProcessMemory {
+  pub rss_bytes : Int64
+  pub footprint_bytes : Int64
+  pub peak_rss_bytes : Int64
+}
+
+/// This process's memory (`ProcessMemory`): macOS / iOS
+/// `task_info(TASK_VM_INFO)`, Linux / Android `/proc/self/status`, Windows
+/// `K32GetProcessMemoryInfo`. One cheap call for a sample at a phase boundary
+/// (Linux reads a small procfs file). Pair with `allocator_stats` to tell the
+/// runtime's own heap from the rest of the process.
+pub fn process_memory(w : World) -> Result[ProcessMemory, ioerr::IoError] {
+  let _ = w
+  process_memory_impl()
+}
+
+fn process_memory_impl() -> Result[ProcessMemory, ioerr::IoError] {
+  let name = os_name()
+  if name == "linux" || name == "android" {
+    let len_out = ptr_alloc(8L)
+    let err_buf = ioerr::record_new()
+    let p = c_os_proc_self_status(len_out, err_buf, ERR_BUF_CAP)
+    if ptr_is_null(p) {
+      ptr_free(len_out)
+      return Err(ioerr::record_take(err_buf))
+    }
+    ioerr::record_free(err_buf)
+    let n = ptr_read_i64(len_out, 0L).to_int()
+    ptr_free(len_out)
+    let text = bytes_from_ptr(p, n)
+    ptr_free(p)
+    return process_memory_from_status(text)
+  }
+  let buf = ptr_alloc(24L)
+  let err_buf = ioerr::record_new()
+  if c_os_process_memory(buf, err_buf, ERR_BUF_CAP) != 0 {
+    ptr_free(buf)
+    return Err(ioerr::record_take(err_buf))
+  }
+  ioerr::record_free(err_buf)
+  let rss = ptr_read_i64(buf, 0L)
+  let footprint = ptr_read_i64(buf, 8L)
+  let peak = ptr_read_i64(buf, 16L)
+  ptr_free(buf)
+  Ok(ProcessMemory::{ rss_bytes: rss, footprint_bytes: footprint, peak_rss_bytes: max_i64(peak, rss) })
+}
+
+fn max_i64(a : Int64, b : Int64) -> Int64 {
+  if a > b { a } else { b }
+}
+
+/// The `kB` value of a `/proc/self/status` line `<key>:<blanks><digits> kB`
+/// in bytes, `-1L` when `line` is another key or not of that shape.
+fn status_kb_line(line : Bytes, key : String) -> Int64 {
+  let k = key.to_bytes()
+  let n = line.length()
+  if n <= k.length() {
+    return -1L
+  }
+  let mut i = 0
+  while i < k.length() {
+    if line[i] != k[i] {
+      return -1L
+    }
+    i = i + 1
+  }
+  if line[i].to_int() != 58 {
+    return -1L
+  }
+  i = i + 1
+  while i < n && (line[i].to_int() == 32 || line[i].to_int() == 9) {
+    i = i + 1
+  }
+  let start = i
+  let mut v = 0L
+  while i < n && line[i].to_int() >= 48 && line[i].to_int() <= 57 {
+    // Past 2^53 bytes is not a real figure: the line is rejected.
+    if v > 8796093022208L {
+      return -1L
+    }
+    v = v * 10L + (line[i].to_int() - 48).to_int64()
+    i = i + 1
+  }
+  if i == start || i + 3 != n || line[i].to_int() != 32 || line[i + 1].to_int() != 107 || line[i + 2].to_int() != 66 {
+    return -1L
+  }
+  v * 1024L
+}
+
+/// `ProcessMemory` from the text of Linux `/proc/self/status`: `VmRSS`,
+/// `RssAnon` (else `VmRSS`) and `VmHWM` (else `VmRSS`; never below it), the
+/// first well-formed line of each. `Err` (`Other`) without a `VmRSS` line.
+fn process_memory_from_status(text : Bytes) -> Result[ProcessMemory, ioerr::IoError] {
+  let mut rss = -1L
+  let mut anon = -1L
+  let mut hwm = -1L
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let mut j = i
+    while j < n && text[j].to_int() != 10 {
+      j = j + 1
+    }
+    let line = text.view(i, j).to_bytes()
+    if rss < 0L {
+      rss = status_kb_line(line, "VmRSS")
+    }
+    if anon < 0L {
+      anon = status_kb_line(line, "RssAnon")
+    }
+    if hwm < 0L {
+      hwm = status_kb_line(line, "VmHWM")
+    }
+    i = j + 1
+  }
+  if rss < 0L {
+    return Err(ioerr::other("process_memory: no VmRSS line in /proc/self/status"))
+  }
+  let footprint = if anon >= 0L { anon } else { rss }
+  Ok(ProcessMemory::{ rss_bytes: rss, footprint_bytes: footprint, peak_rss_bytes: max_i64(hwm, rss) })
+}
+
+/// CPU time (user + kernel) the calling thread has used, in nanoseconds:
+/// POSIX `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, Windows `GetThreadTimes`
+/// (100 ns ticks, advanced at the scheduler's interval, so a short piece of
+/// work can measure `0`). Never decreases on one thread; values of different
+/// threads are not comparable. Subtract two samples taken on the same thread
+/// to charge a piece of work its CPU cost, unlike wall-clock time it does not
+/// count time spent blocked or preempted.
+pub fn thread_cpu_ns(w : World) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  thread_cpu_ns_impl()
+}
+
+fn thread_cpu_ns_impl() -> Result[Int64, ioerr::IoError] {
+  let out = ptr_alloc(8L)
+  let err_buf = ioerr::record_new()
+  if c_os_thread_cpu_ns(out, err_buf, ERR_BUF_CAP) != 0 {
+    ptr_free(out)
+    return Err(ioerr::record_take(err_buf))
+  }
+  ioerr::record_free(err_buf)
+  let v = ptr_read_i64(out, 0L)
+  ptr_free(out)
+  Ok(v)
+}
+
+/// Which settings `tune_c_allocator` applied.
+pub val struct CAllocatorTuneResult {
+  pub arena_max_set : Bool
+  pub mmap_threshold_set : Bool
+  pub trim_threshold_set : Bool
+}
+
+/// Opt-in tuning of the C allocator (glibc `malloc`) that C libraries and
+/// the runtime's medium blocks use, for long-running multithreaded programs
+/// whose glibc arenas grow (one per thread, up to 8 per CPU): each `> 0`
+/// value is applied with `mallopt` (`M_ARENA_MAX`, `M_MMAP_THRESHOLD`,
+/// `M_TRIM_THRESHOLD`) unless the environment already chose it
+/// (`MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`
+/// set and non-empty, or named in `GLIBC_TUNABLES`), so whoever runs the
+/// program keeps the last word. The environment is never written, so child
+/// processes do not inherit any of it. Setting either threshold turns off
+/// glibc's dynamic mmap threshold. Call once at startup, before any other
+/// thread starts. Linux with glibc only: elsewhere (macOS, iOS, Windows,
+/// musl, Android's Bionic) nothing changes and every field is `false`, as for
+/// a value `<= 0`. Nothing is changed by default.
+pub fn tune_c_allocator(
+  w : World,
+  arena_max~ : Int = 0,
+  mmap_threshold~ : Int = 0,
+  trim_threshold~ : Int = 0,
+) -> CAllocatorTuneResult {
+  let _ = w
+  tune_c_allocator_impl(arena_max, mmap_threshold, trim_threshold)
+}
+
+fn tune_c_allocator_impl(arena_max : Int, mmap_threshold : Int, trim_threshold : Int) -> CAllocatorTuneResult {
+  let r = c_os_tune_c_allocator(arena_max, mmap_threshold, trim_threshold)
+  CAllocatorTuneResult::{
+    arena_max_set: (r & 1) != 0,
+    mmap_threshold_set: (r & 2) != 0,
+    trim_threshold_set: (r & 4) != 0,
+  }
+}
+
+/// glibc `malloc_trim(0)`: hands free C-allocator memory of every arena back
+/// to the OS, `true` when some went back. Call after `trim_memory`, which
+/// returns the runtime's medium-block caches to the C allocator, at a phase
+/// boundary. `false` (and nothing done) outside Linux with glibc.
+pub fn trim_c_allocator(w : World) -> Bool {
+  let _ = w
+  trim_c_allocator_impl()
+}
+
+fn trim_c_allocator_impl() -> Bool {
+  c_os_trim_c_allocator() != 0
 }
 
 // ---- Standard streams ------------------------------------------------------

@@ -1,6 +1,7 @@
 /* std/os POSIX (macOS + Linux) glue: process identity, cwd, environment,
  * raw stdin and stdout/stderr bytes, tty detection, signals (termination and
- * general subscription), exit, system information and the local UTC offset.
+ * general subscription), exit, system information, the local UTC offset,
+ * process memory, thread CPU time and opt-in glibc allocator tuning.
  * Linked only into programs that import `os` (`[link.<os>] c_sources`). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -29,11 +30,15 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #endif
 #ifdef __linux__
 #include <sched.h>
+#endif
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h> /* mallopt, malloc_trim */
 #endif
 #if !defined(__APPLE__)
 #include <stdio_ext.h> /* __fpurge; musl / Android 34+: __freadahead */
@@ -832,6 +837,143 @@ int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_
     }
     *off_out = (int32_t)tm.tm_gmtoff;
     return 0;
+}
+
+/* ---- process memory, thread CPU time, C allocator ---------------------- */
+
+/* macOS / iOS: out[0] resident, out[1] phys_footprint, out[2] resident peak
+ * (`task_info(TASK_VM_INFO)`). Linux / Android read `/proc/self/status`
+ * through pion_os_proc_self_status instead (parsed in os.pion). */
+int32_t pion_os_process_memory(int64_t *out, char *err_buf, int32_t err_cap) {
+#ifdef __APPLE__
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
+    if (kr != KERN_SUCCESS) {
+        char *m = pion_ioerr_tag(err_buf, err_cap, PION_IOERR_OTHER, (int64_t)kr);
+        if (m) snprintf(m, (size_t)(err_cap - PION_IOERR_HDR), "task_info(TASK_VM_INFO) failed: %s", mach_error_string(kr));
+        return -1;
+    }
+    out[0] = (int64_t)vm.resident_size;
+    out[1] = (int64_t)vm.phys_footprint;
+    out[2] = count >= TASK_VM_INFO_REV1_COUNT ? (int64_t)vm.resident_size_peak : 0;
+    return 0;
+#else
+    (void)out;
+    set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "process_memory: use /proc/self/status");
+    return -1;
+#endif
+}
+
+/* Linux / Android: the bytes of `/proc/self/status` in one malloc'd block of
+ * *len_out bytes (the caller frees it); NULL with the error otherwise. */
+char *pion_os_proc_self_status(int64_t *len_out, char *err_buf, int32_t err_cap) {
+#ifdef __linux__
+    int fd;
+    do {
+        fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        set_errno_err(err_buf, err_cap, "open /proc/self/status", errno);
+        return NULL;
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    while (buf) {
+        if (len == cap) {
+            char *nb = cap < (size_t)1 << 20 ? (char *)realloc(buf, cap * 2) : NULL;
+            if (!nb) break;
+            buf = nb;
+            cap *= 2;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int e = errno;
+            close(fd);
+            free(buf);
+            set_errno_err(err_buf, err_cap, "read /proc/self/status", e);
+            return NULL;
+        }
+        if (n == 0) {
+            close(fd);
+            *len_out = (int64_t)len;
+            return buf;
+        }
+        len += (size_t)n;
+    }
+    close(fd);
+    free(buf);
+    set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "read /proc/self/status: out of memory");
+    return NULL;
+#else
+    (void)len_out;
+    set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "/proc/self/status: Linux / Android only");
+    return NULL;
+#endif
+}
+
+/* CPU time (user + system) of the calling thread in ns. */
+int32_t pion_os_thread_cpu_ns(int64_t *out, char *err_buf, int32_t err_cap) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        set_errno_err(err_buf, err_cap, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)", errno);
+        return -1;
+    }
+    *out = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    return 0;
+}
+
+#if defined(__linux__) && defined(__GLIBC__)
+/* The person running the program already chose this setting: the
+ * `MALLOC_*` variable is set and non-empty, or GLIBC_TUNABLES names it. */
+static int malloc_env_chosen(const char *env, const char *tunable) {
+    const char *v = getenv(env);
+    if (v && v[0]) return 1;
+    const char *t = getenv("GLIBC_TUNABLES");
+    return t && strstr(t, tunable) != NULL;
+}
+
+static int tune_one(int32_t value, const char *env, const char *tunable, int param) {
+    if (value <= 0 || malloc_env_chosen(env, tunable)) return 0;
+    return mallopt(param, (int)value) == 1;
+}
+#endif
+
+/* Bit 1 arena_max, 2 mmap_threshold, 4 trim_threshold: each `> 0` value
+ * applied with `mallopt` unless its environment setting exists. glibc only;
+ * never writes the environment. */
+int32_t pion_os_tune_c_allocator(int32_t arena_max, int32_t mmap_threshold, int32_t trim_threshold) {
+#if defined(__linux__) && defined(__GLIBC__)
+    int32_t r = 0;
+    if (tune_one(arena_max, "MALLOC_ARENA_MAX", "glibc.malloc.arena_max", M_ARENA_MAX)) r |= 1;
+    if (tune_one(mmap_threshold, "MALLOC_MMAP_THRESHOLD_", "glibc.malloc.mmap_threshold", M_MMAP_THRESHOLD)) r |= 2;
+    if (tune_one(trim_threshold, "MALLOC_TRIM_THRESHOLD_", "glibc.malloc.trim_threshold", M_TRIM_THRESHOLD)) r |= 4;
+    return r;
+#else
+    (void)arena_max;
+    (void)mmap_threshold;
+    (void)trim_threshold;
+    return 0;
+#endif
+}
+
+/* glibc `malloc_trim(0)`: 1 when memory went back to the OS. */
+int32_t pion_os_trim_c_allocator(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    return malloc_trim(0) == 1;
+#else
+    return 0;
+#endif
+}
+
+/* Test hook: 1 when built against glibc on Linux. */
+int32_t pion_os_test_is_glibc(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* Test hook (not part of the Pion API): deliver `sig` to this process. (A
