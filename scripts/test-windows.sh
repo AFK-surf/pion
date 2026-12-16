@@ -326,7 +326,7 @@ T_B0="$(now_ms)"
 # Direct PE/COFF .obj from QBE for both arm64_win and amd64_win (bypasses external assembler).
 "$OUT_DIR/qbe.exe" -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win.o" "$SEED_SSA"
 T_BQ="$(now_ms)"
-"$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
+"$CC" "$TMP_DIR/pionc_win.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win.exe"
 T_B1="$(now_ms)"
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
@@ -344,19 +344,12 @@ echo "=== [3.5/5] Windows single-file smoke (check) before Stage 3 ==="
 echo
 
 echo "=== [4/5] Windows Native Self-Hosting Fixed-Point (Stage 3 == Stage 4) ==="
-# The seed's driver predates amd64_win / arm64_win linking (it links `-lm
-# -lpthread`, no `-lws2_32`, no `--stack`), so Stage 3 stops at the object and
-# links it here with the same flags this tree's driver uses for Windows; Stage 4
-# links itself.
 T_S3_0="$(now_ms)"
-# Seed driver may predate direct Windows COFF emission; emit SSA and lower via qbe --obj.
-(cd "$ROOT_DIR" && PION_TARGET="$WIN_QBE_T" "$OUT_DIR/pionc_win.exe" build \
+(cd "$ROOT_DIR" && PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" PION_CACHE_DIR="$TMP_DIR/cas_win_s3" "$OUT_DIR/pionc_win.exe" build \
   --emit-ssa "$TMP_DIR/win_stage3.ssa" \
+  -o "$TMP_DIR/pionc_win_s3.exe" \
   compiler/src/core \
   compiler/src/cli)
-"$OUT_DIR/qbe.exe" --strict-jnz -t "$WIN_QBE_T" --obj -o "$TMP_DIR/pionc_win_s3.o" "$TMP_DIR/win_stage3.ssa"
-"$CC" "$TMP_DIR/pionc_win_s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 \
-  -o "$TMP_DIR/pionc_win_s3.exe"
 T_S3_1="$(now_ms)"
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
 seg_mark "[4/5] Stage 3"

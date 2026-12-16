@@ -88,6 +88,7 @@ esac
 QBE="$OUT_DIR/qbe$EXE"
 RT_LIB="$OUT_DIR/libpionrt.a"
 RT_CLI_LIB="$OUT_DIR/libpionrt_cli.a"
+RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a"
 RELEASE_BIN="$OUT_DIR/pionc_release$EXE"
 
 echo "=== [1/5] QBE ($QBE_TARGET) ==="
@@ -114,7 +115,7 @@ else
   "$CC" $SEED_ASFLAGS -c "$TMP_DIR/seed.s" -o "$TMP_DIR/seed.o"
 fi
 # shellcheck disable=SC2086
-"$CC" "$TMP_DIR/seed.o" "$RT_CLI_LIB" $LINK_LIBS -o "$SEED_BIN"
+"$CC" "$TMP_DIR/seed.o" "$RT_SIMD_LIB" "$RT_CLI_LIB" $LINK_LIBS -o "$SEED_BIN"
 "$SEED_BIN" --version
 
 export PION_QBE="$QBE"
@@ -131,7 +132,7 @@ if [ "$STAGE1_SPLIT_LINK" -eq 1 ]; then
   PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     --emit-obj "$TMP_DIR/pionc_s1.o" compiler/src/core compiler/src/cli
   # shellcheck disable=SC2086
-  "$CC" "$TMP_DIR/pionc_s1.o" "$RT_CLI_LIB" $LINK_LIBS -o "$S1_BIN"
+  "$CC" "$TMP_DIR/pionc_s1.o" "$RT_SIMD_LIB" "$RT_CLI_LIB" $LINK_LIBS -o "$S1_BIN"
 elif [ -n "$STAGE1_TARGET" ]; then
   PION_TARGET="$STAGE1_TARGET" PION_CACHE_DIR="$TMP_DIR/cas_s1" "$SEED_BIN" build \
     -o "$S1_BIN" compiler/src/core compiler/src/cli
