@@ -989,6 +989,44 @@ int32_t pion_fs_file_set_times(int64_t handle, int64_t atime, int64_t mtime, cha
     return -1;
 }
 
+/* Zero means "leave unchanged". Bound the sum before multiplying, including
+ * the fraction in the last representable second. */
+static int ns_to_filetime(int64_t sec, int32_t nsec, FILETIME *ft) {
+    const int64_t epoch = FS_EPOCH_DIFF_MS / 1000;
+    if ((uint32_t)nsec >= 1000000000u || sec < -epoch) return 0;
+    int64_t frac = nsec / 100;
+    if (sec > (INT64_MAX - frac) / 10000000 - epoch) return 0;
+    uint64_t ticks = (uint64_t)(sec + epoch) * 10000000ULL + frac;
+    if (!ticks) return 0;
+    ft->dwLowDateTime = (DWORD)ticks;
+    ft->dwHighDateTime = (DWORD)(ticks >> 32);
+    return 1;
+}
+
+int32_t pion_fs_std_set_times_ns(const char *path, int32_t len, int32_t nofollow,
+                                 int64_t as, int32_t an, int64_t ms, int32_t mn, char *err, int32_t cap) {
+    FILETIME aft, mft;
+    if (!ns_to_filetime(as, an, &aft) || !ns_to_filetime(ms, mn, &mft)) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "set_times_ns: timestamp out of range");
+        return -1;
+    }
+    WCHAR *wp = wpath(path, len, err, cap);
+    if (!wp) return -1;
+    return set_path_times(wp, aft, mft, nofollow ? FILE_FLAG_OPEN_REPARSE_POINT : 0, err, cap);
+}
+
+int32_t pion_fs_file_set_times_ns(int64_t handle, int64_t as, int32_t an, int64_t ms, int32_t mn,
+                                  char *err, int32_t cap) {
+    FILETIME aft, mft;
+    if (!ns_to_filetime(as, an, &aft) || !ns_to_filetime(ms, mn, &mft)) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "file_set_times_ns: timestamp out of range");
+        return -1;
+    }
+    if (SetFileTime(to_handle(handle), NULL, &aft, &mft)) return 0;
+    set_win_err(err, cap, "SetFileTime failed", GetLastError());
+    return -1;
+}
+
 int32_t pion_fs_std_reflink(const char *src, int32_t slen, const char *dst, int32_t dlen, char *err, int32_t cap) {
     WCHAR *source = wpath(src, slen, err, cap);
     if (!source) return -1;
@@ -1411,8 +1449,34 @@ static int same_file(const WCHAR *a, const WCHAR *b) {
     return same;
 }
 
+/* Hold the final entry without delete sharing while CopyFileW opens it. */
+static HANDLE copy_source(const WCHAR *path, char *err, int32_t cap) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set_win_err(err, cap, "copy: open source failed", e);
+        fix_below_file(err, cap, path, e);
+        return h;
+    }
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "copy: expected a disk file");
+    } else if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+        set_win_err(err, cap, "copy: source attributes failed", GetLastError());
+    } else if (reject_reparse(0, &ti)) {
+        set_err(err, cap, PION_IOERR_FILESYSTEM_LOOP, "copy: refused a source link");
+    } else if (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        set_err(err, cap, PION_IOERR_IS_A_DIRECTORY, "copy: source is a directory");
+    } else {
+        return h;
+    }
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+}
+
 /* `CopyFileW` (contents, attributes incl. read-only, timestamps). */
-int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, int32_t dlen,
+int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, int32_t dlen, int32_t exclusive,
                               char *err_buf, int32_t err_cap) {
     WCHAR *ws = wpath(src, slen, err_buf, err_cap);
     if (!ws) return -1;
@@ -1423,27 +1487,49 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
     }
     WIN32_FILE_ATTRIBUTE_DATA ad;
     int64_t rc = -1;
-    if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &ad)) {
+    HANDLE source = INVALID_HANDLE_VALUE;
+    if (exclusive) {
+        source = copy_source(ws, err_buf, err_cap);
+        if (source == INVALID_HANDLE_VALUE) goto done;
+        /* Reject even dangling links before CopyFileW can resolve them.
+         * TRUE below still arbitrates concurrent creators. */
+        if (GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) {
+            set_win_err(err_buf, err_cap, "copy: destination exists", ERROR_FILE_EXISTS);
+            goto done;
+        }
+    } else if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &ad)) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "copy: source failed", e);
         fix_below_file(err_buf, err_cap, ws, e);
+        goto done;
     } else if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "copy: source is not a regular file");
+        goto done;
     } else if (same_file(ws, wd)) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy: source and destination are the same file");
-    } else if (!CopyFileW(ws, wd, FALSE)) {
+        goto done;
+    }
+    if (!CopyFileW(ws, wd, exclusive ? TRUE : FALSE)) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "CopyFileW failed", e);
-        /* Copying onto a directory: POSIX `open(dst, O_WRONLY)` says EISDIR. */
-        if ((e == ERROR_ACCESS_DENIED || e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) && wpath_is_dir(wd)) {
+        if (exclusive) {
+            if (e == ERROR_ACCESS_DENIED && GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES)
+                pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);
+        } else if ((e == ERROR_ACCESS_DENIED || e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) && wpath_is_dir(wd)) {
             pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)e);
         }
         fix_below_file(err_buf, err_cap, wd, e);
     } else if (!GetFileAttributesExW(wd, GetFileExInfoStandard, &ad)) {
         set_win_err(err_buf, err_cap, "copy: destination stat failed", GetLastError());
+        if (exclusive && !DeleteFileW(wd) && GetLastError() == ERROR_ACCESS_DENIED) {
+            SetFileAttributesW(wd, FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(wd);
+        }
     } else {
         rc = ((int64_t)ad.nFileSizeHigh << 32) | (int64_t)ad.nFileSizeLow;
     }
+done:
+    if (source != INVALID_HANDLE_VALUE) CloseHandle(source);
     free(ws);
     free(wd);
     return rc;
@@ -1872,11 +1958,12 @@ static int is_abs_wide(const WCHAR *p) {
 }
 
 /* `CreateSymbolicLinkW(link, target)` (Go `os.Symlink`): `/` in the target
- * becomes `\`; a directory link when the target — resolved against the
+ * becomes `\`; kind 1/2 selects file/directory. In auto mode (0), make
+ * a directory link when the target — resolved against the
  * link's directory if relative — is an existing directory, else a file link;
  * unprivileged creation (Developer Mode) is requested and retried without
  * the flag on systems that reject it. */
-int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
+int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen, int32_t kind,
                             char *err_buf, int32_t err_cap) {
     if (!target || tlen <= 0 || strlen(target) != (size_t)tlen) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "symlink target must be non-empty and NUL-free");
@@ -1895,31 +1982,33 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
         free(wt);
         return -1;
     }
-    WCHAR *probe = NULL;
-    if (is_abs_wide(wt)) {
-        probe = _wcsdup(wt);
-    } else {
-        WCHAR *ld = utf8_to_wide(link);
-        if (ld) {
-            for (WCHAR *q = ld; *q; q++) {
-                if (*q == L'/') *q = L'\\';
+    DWORD flags = kind == 2 ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+    if (kind == 0) {
+        WCHAR *probe = NULL;
+        if (is_abs_wide(wt)) {
+            probe = _wcsdup(wt);
+        } else {
+            WCHAR *ld = utf8_to_wide(link);
+            if (ld) {
+                for (WCHAR *q = ld; *q; q++) {
+                    if (*q == L'/') *q = L'\\';
+                }
+                WCHAR *slash = wcsrchr(ld, L'\\');
+                if (slash) {
+                    slash[1] = L'\0';
+                    probe = join_child(ld, wt);
+                } else {
+                    probe = _wcsdup(wt);
+                }
+                free(ld);
             }
-            WCHAR *slash = wcsrchr(ld, L'\\');
-            if (slash) {
-                slash[1] = L'\0';
-                probe = join_child(ld, wt);
-            } else {
-                probe = _wcsdup(wt);
-            }
-            free(ld);
         }
-    }
-    DWORD flags = 0;
-    if (probe) {
-        probe = long_path(probe);
-        DWORD a = GetFileAttributesW(probe);
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
-        free(probe);
+        if (probe) {
+            probe = long_path(probe);
+            DWORD a = GetFileAttributesW(probe);
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+            free(probe);
+        }
     }
     BOOLEAN ok = CreateSymbolicLinkW(wl, wt, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
     DWORD e = ok ? 0 : GetLastError();

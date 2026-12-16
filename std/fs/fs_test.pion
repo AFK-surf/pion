@@ -3392,6 +3392,16 @@ test "whole locks conflict with byte locks and release on unlock or close" (w : 
   let a = must(open_read(w, p), "a")
   let b = must(open_read(w, p), "b")
   let buf = Bytes::new(1)
+  let c = must(open_read(w, p), "c")
+  check(must(try_lock_shared_whole(w, a), "shared a"), "first reader")
+  check(must(try_lock_shared_whole(w, b), "shared b"), "second reader")
+  check(!must(try_lock_whole(w, c), "busy"), "shared blocks exclusive")
+  must(unlock(w, a), "release a")
+  check(!must(try_lock_whole(w, c), "busy"), "second reader still holds")
+  must(unlock(w, b), "release b")
+  check(must(try_lock_whole(w, c), "exclusive"), "readers released")
+  check(!must(try_lock_shared_whole(w, a), "busy"), "exclusive blocks shared")
+  must(close(w, c), "close c")
   must(lock(w, a), "byte")
   check(!must(try_lock_whole(w, b), "busy"), "byte blocks whole")
   check(must(read_at(w, b, 2L, buf), "byte two") == 1, "legacy range unchanged")
@@ -3560,5 +3570,105 @@ test "Dir refuses final links and updates the link itself" (w : World) {
     }
   }
   must(dir_close(w, d), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "nanosecond timestamps preserve both fractions and reject invalid input" (w : World) {
+  let root = w_root(w, "times-ns")
+  let p = join(root, "file")
+  let f = must(open(w, p, OpenOptions::{ ..open_options(), write: true, create_new: true }), "create")
+  let a = if is_windows() { 123456700 } else { 123456789 }
+  let m = if is_windows() { 987654300 } else { 987654321 }
+  let bad = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(set_times_ns(w, p + "\u{0}x", 0L, 0, 0L, 0), bad, "path NUL")
+  let _ = must_kind(set_times_nofollow_ns(w, p + "\u{0}x", 0L, 0, 0L, 0), bad, "entry NUL")
+  must(file_set_times_ns(w, f, -1L, 123456789, 2L, 987654321), "handle")
+  let h = must(file_metadata(w, f), "handle metadata")
+  check(h.atime_ms == -877L && h.atime_nsec == a && h.mtime_ms == 2987L && h.mtime_nsec == m, "handle times")
+  let _ = must_kind(file_set_times_ns(w, f, 0L, -1, 0L, 0), bad, "negative")
+  let _ = must_kind(file_set_times_ns(w, f, 0L, 0, 0L, 1000000000), bad, "overflow")
+  must(close(w, f), "close")
+  let _ = must_kind(file_set_times_ns(w, f, 0L, 0, 0L, 0), bad, "closed")
+  must(set_times_ns(w, p, 3L, 987654321, -1L, 123456789), "path")
+  let t = must(stat(w, p), "path metadata")
+  check(t.atime_ms == 3987L && t.atime_nsec == m && t.mtime_ms == -877L && t.mtime_nsec == a, "path times")
+  let _ = must_kind(set_times_ns(w, p, 0L, 0, 0L, -1), bad, "negative")
+  let _ = must_kind(set_times_ns(w, p, 0L, 1000000000, 0L, 0), bad, "overflow")
+  let _ = must_kind(set_times_nofollow_ns(w, p, 0L, -1, 0L, 0), bad, "negative")
+  let _ = must_kind(set_times_nofollow_ns(w, p, 0L, 0, 0L, 1000000000), bad, "overflow")
+  if is_windows() {
+    let _ = must_kind(set_times_ns(w, p, -11644473600L, 99, 0L, 0), bad, "zero FILETIME")
+    let _ = must_kind(set_times_ns(w, p, 0L, 0, 910692730085L, 477580800), bad, "FILETIME overflow")
+  }
+  let link = join(root, "link")
+  if mklink(p, link) {
+    must(set_times_nofollow_ns(w, link + "/", 4L, 123456789, 5L, 987654321), "link")
+    let l = must(lstat(w, link), "link metadata")
+    check(l.atime_nsec == a && l.mtime_nsec == m && l.mtime_ms == 5987L, "link times")
+    check(must(stat(w, p), "target").mtime_nsec == a, "target unchanged")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "copy_file_exclusive creates once and refuses nonregular sources" (w : World) {
+  let root = w_root(w, "exclusive")
+  let src = join(root, "src")
+  let dst = join(root, "dst")
+  let out = join(root, "out")
+  w_write(w, src, "copy me")
+  if !is_windows() {
+    check(c_test_chmod(src.as_cstr(), 510) == 0, "chmod 0776")
+  }
+  let _ = must_kind(copy_file_exclusive(w, src + "\u{0}x", out), ioerr::ErrorKind::InvalidInput, "source NUL")
+  let _ = must_kind(copy_file_exclusive(w, src, out + "\u{0}x"), ioerr::ErrorKind::InvalidInput, "destination NUL")
+  check(must(copy_file_exclusive(w, src, dst), "copy") == 7L, "byte count")
+  check(read_all(dst) == "copy me", "bytes")
+  check(must(stat(w, src), "src").mode == must(stat(w, dst), "dst").mode, "permissions")
+  w_write(w, src, "new")
+  let exists = ioerr::ErrorKind::AlreadyExists
+  let _ = must_kind(copy_file_exclusive(w, src, dst), exists, "occupied")
+  let _ = must_kind(copy_file_exclusive(w, src, src), exists, "same path")
+  check(read_all(dst) == "copy me", "unchanged")
+  let _ = must_kind(copy_file_exclusive(w, root, out), ioerr::ErrorKind::IsADirectory, "directory")
+  let link = join(root, "link")
+  if mklink(dst, link) {
+    let _ = must_kind(copy_file_exclusive(w, link, out), ioerr::ErrorKind::FilesystemLoop, "source link")
+    let _ = must_kind(copy_file_exclusive(w, src, link), exists, "destination link")
+    check(read_all(dst) == "copy me", "link target unchanged")
+    let missing = join(root, "missing")
+    let dangling = join(root, "dangling")
+    must(symlink_file(w, missing, dangling), "dangling")
+    let _ = must_kind(copy_file_exclusive(w, src, dangling), exists, "dangling destination")
+    let _ = must_kind(lstat(w, missing), ioerr::ErrorKind::NotFound, "no dangling target")
+  }
+  if !is_windows() {
+    let fifo = join(root, "fifo")
+    check(c_test_mkfifo(fifo.as_cstr()) == 0, "mkfifo")
+    let _ = must_kind(copy_file_exclusive(w, fifo, out), ioerr::ErrorKind::InvalidInput, "fifo")
+  }
+  let _ = must_kind(lstat(w, out), ioerr::ErrorKind::NotFound, "no output")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "explicit link types work before and after target creation" (w : World) {
+  let root = w_root(w, "typed-links")
+  let p = join(root, "file")
+  let d = join(root, "dir")
+  if mklink(p, join(root, "probe")) {
+    let f = join(root, "f")
+    let dir = join(root, "d")
+    must(symlink_file(w, p, f), "dangling file")
+    must(symlink_dir(w, d, dir), "dangling directory")
+    check(!must(lstat(w, f), "file link").is_dir_entry, "file link type")
+    check(must(lstat(w, dir), "directory link").is_dir_entry == is_windows(), "directory link type")
+    w_write(w, p, "x")
+    let _ = must(create_dir(w, d), "mkdir")
+    check(read_all(f) == "x", "file resolves")
+    let _ = must(read_dir(w, dir), "directory resolves")
+    must(symlink_file(w, p, join(root, "f2")), "existing file")
+    must(symlink_dir(w, d, join(root, "d2")), "existing directory")
+    check(read_all(join(root, "f2")) == "x", "existing file resolves")
+    let _ = must(read_dir(w, join(root, "d2")), "existing directory resolves")
+  }
   must(remove_all(w, root), "cleanup")
 }

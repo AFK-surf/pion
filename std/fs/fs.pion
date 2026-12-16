@@ -71,6 +71,7 @@ extern "C" fn c_fs_copy_file(
   src_len : Int,
   dst : Ptr,
   dst_len : Int,
+  exclusive : Int,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Int64 = "pion_fs_std_copy_file"
@@ -113,6 +114,7 @@ extern "C" fn c_fs_symlink(
   target_len : Int,
   link : Ptr,
   link_len : Int,
+  kind : Int,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Int = "pion_fs_std_symlink"
@@ -1035,6 +1037,35 @@ pub fn file_set_times(w : World, f : File, atime_ms : Int64, mtime_ms : Int64) -
   ok_unit(c_file_set_times(f.handle, atime_ms, mtime_ms, err, ERR_BUF_CAP), err)
 }
 
+extern "C" fn c_set_times_ns(path : Ptr, len : Int, nofollow : Int, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_set_times_ns"
+
+extern "C" fn c_file_set_times_ns(handle : Int64, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int, err : Ptr, cap : Int) -> Int = "pion_fs_file_set_times_ns"
+
+/// Set Unix seconds and nanosecond fractions, following a final link.
+pub fn set_times_ns(w : World, path : String, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err = new_err_buf()
+  ok_unit(c_set_times_ns(path.as_cstr(), path.length(), 0, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP), err)
+}
+
+/// Set Unix seconds and nanosecond fractions on the entry itself.
+pub fn set_times_nofollow_ns(w : World, path : String, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let entry = entry_path(path)
+  let err = new_err_buf()
+  ok_unit(c_set_times_ns(entry.as_cstr(), entry.length(), 1, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP), err)
+}
+
+/// Set Unix seconds and nanosecond fractions through an open file.
+pub fn file_set_times_ns(w : World, f : File, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if is_closed(f) {
+    return Err(invalid("file_set_times_ns: closed file"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_file_set_times_ns(f.handle, atime_sec, atime_nsec, mtime_sec, mtime_nsec, err, ERR_BUF_CAP), err)
+}
+
 extern "C" fn c_reflink(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_reflink"
 
 /// Exclusively clone an entry without following final links or falling back to a byte copy.
@@ -1245,9 +1276,20 @@ pub fn copy_file(w : World, src : String, dst : String) -> Result[Int64, ioerr::
   copy_file_impl(src, dst)
 }
 
+/// Copy a regular file into a new destination, refusing final links
+/// and returning AlreadyExists if the destination is occupied.
+pub fn copy_file_exclusive(w : World, src : String, dst : String) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  copy_file_mode(entry_path(src), entry_path(dst), 1)
+}
+
 fn copy_file_impl(src : String, dst : String) -> Result[Int64, ioerr::IoError] {
+  copy_file_mode(src, dst, 0)
+}
+
+fn copy_file_mode(src : String, dst : String, exclusive : Int) -> Result[Int64, ioerr::IoError] {
   let err_buf = new_err_buf()
-  let n = c_fs_copy_file(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), err_buf, ERR_BUF_CAP)
+  let n = c_fs_copy_file(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), exclusive, err_buf, ERR_BUF_CAP)
   if n < 0L {
     return Err(ctx(take_err(err_buf), ": " + src + " -> " + dst))
   }
@@ -1503,10 +1545,26 @@ pub fn symlink(w : World, target : String, link : String) -> Result[Unit, ioerr:
   symlink_impl(target, link)
 }
 
+/// Create a file link, even when the target does not yet exist.
+pub fn symlink_file(w : World, target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  symlink_kind(target, link, 1)
+}
+
+/// Create a directory link, even when the target does not yet exist.
+pub fn symlink_dir(w : World, target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  symlink_kind(target, link, 2)
+}
+
 fn symlink_impl(target : String, link : String) -> Result[Unit, ioerr::IoError] {
+  symlink_kind(target, link, 0)
+}
+
+fn symlink_kind(target : String, link : String, kind : Int) -> Result[Unit, ioerr::IoError] {
   let l = entry_path(link)
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), l.as_cstr(), l.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), l.as_cstr(), l.length(), kind, err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + link + " -> " + target))
   }
@@ -1570,6 +1628,12 @@ pub fn lock_whole(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 pub fn try_lock_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   let _ = w
   lock_range(f, false, true, 2)
+}
+
+/// Try a shared whole-file lock, returning false on contention.
+pub fn try_lock_shared_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range(f, true, true, 2)
 }
 
 /// Takes an exclusive lock on `f`, waiting while another handle holds any

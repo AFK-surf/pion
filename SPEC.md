@@ -4703,6 +4703,12 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `FindFirstFileExW` data, which is not used for metadata because it lacks the file id and a link target's attributes), so without `follow_symlinks` every entry except the root still costs one `lstat` when its metadata is wanted — the system call a caller would make itself, now made on demand and never twice;
     it is free (no system call), on every platform, only for what the walk already `stat`ed: the root (always) and, with `follow_symlinks`, every directory and every link (each `stat`ed to resolve it), while regular files and other entries still cost one `lstat`. A walk that never asks makes one listing per directory and nothing more.
     An entry removed after it was listed is `NotFound`.
+  - `copy_file_exclusive(w, src, dst) -> Result[Int64, IoError]` copies a regular file to a new name and returns the byte count.
+    Trailing separators are stripped from both names.
+    A final source link (Windows name surrogate) is refused and an occupied destination returns `AlreadyExists`.
+    Creation is exclusive (POSIX `O_CREAT | O_EXCL | O_NOFOLLOW`, Windows `CopyFileW` with fail-if-exists), but readers may see a partial copy.
+    POSIX restores the low nine permission bits after copying and removes the new file on failure.
+    Windows copies attributes and timestamps and removes the new file if the final size query fails.
   - `copy_file(w, src, dst) -> Result[Int64, IoError]` copies a regular file's bytes and permission bits to `dst` (created or truncated) and returns the bytes copied: macOS `fclonefileat` (APFS copy-on-write, only when `dst` does not exist yet) else `open(O_TRUNC)` + `fchmod` + `fcopyfile(COPYFILE_DATA)` (on `ENOTSUP` / `EINVAL` both files are rewound and `dst` truncated before the read/write loop;
     any other `fcopyfile` failure is `Err`);
     Linux `copy_file_range` (falling back to a read/write loop on `EXDEV` / `ENOSYS` / `EINVAL` / `EOPNOTSUPP` / `EPERM`, and when the first call copies 0 bytes — procfs / sysfs files report size 0 yet have content);
@@ -4728,6 +4734,13 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `set_times_nofollow(w, path, atime_ms, mtime_ms) -> Result[Unit, IoError]` uses the same epoch milliseconds and range checks as `set_times` but strips trailing separators and updates the entry itself, even a dangling link (`AT_SYMLINK_NOFOLLOW` or `FILE_FLAG_OPEN_REPARSE_POINT`).
     `file_set_times(w, f, atime_ms, mtime_ms) -> Result[Unit, IoError]` updates the open file with `futimens` or `SetFileTime` (Windows requires `FILE_WRITE_ATTRIBUTES`).
     Unrepresentable timestamps return `InvalidInput` (on POSIX the seconds must fit `time_t`; filesystems may further limit precision or range).
+  - `set_times_ns(w, path, atime_sec : Int64, atime_nsec : Int, mtime_sec : Int64, mtime_nsec : Int) -> Result[Unit, IoError]` follows the final link.
+    `set_times_nofollow_ns(w, path, atime_sec, atime_nsec, mtime_sec, mtime_nsec)` updates the entry itself after stripping trailing separators.
+    `file_set_times_ns(w, f, atime_sec, atime_nsec, mtime_sec, mtime_nsec)` updates an open file with the same result type.
+    Each timestamp is a floor Unix second plus a fraction in `0..999_999_999` nanoseconds, including before 1970.
+    Invalid fractions or unrepresentable times return `InvalidInput`.
+    POSIX passes nanoseconds directly, subject to filesystem precision.
+    Windows rounds down to 100 ns and requires the resulting FILETIME tick count in `1..2^63-1`.
   - `reflink(w, src, dst) -> Result[Unit, IoError]` requests a copy-on-write clone, stripping trailing separators and not following either final link.
     Apple `clonefile` with `CLONE_NOFOLLOW` can clone regular files, links and directory trees;
     Linux accepts regular files only (`FilesystemLoop` for links, `Unsupported` for directories, `InvalidInput` for other opened types).
@@ -4868,6 +4881,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `symlink(w, target, link) -> Result[Unit, IoError]` stores `target` verbatim (relative targets resolve against the link's directory): POSIX `symlink`;
     Windows `CreateSymbolicLinkW` with `/` in the target turned into `\`, `SYMBOLIC_LINK_FLAG_DIRECTORY` when the target (resolved against the link's directory) is an existing directory, else a file link (Go `os.Symlink`), and `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` (retried without it where rejected);
     without Developer Mode or the symlink privilege the OS error is returned as is.
+  - `symlink_file(w, target, link)` and `symlink_dir(w, target, link)` have the same signature and behavior as `symlink` on POSIX.
+    On Windows they select the file or directory flag explicitly without probing the target, including for dangling links.
   - `read_dir_unsorted(w, path) -> Result[Array[DirEntry], IoError]` preserves native enumeration order, which may vary between calls.
     Entries and errors follow `read_dir`.
     `hard_link(w, src, dst) -> Result[Unit, IoError]` creates another name for an existing file on the same filesystem without replacing an existing destination (POSIX `linkat(..., 0)` without following a final source symlink, Windows `CreateHardLinkW`).
@@ -4876,8 +4891,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `LockFileEx` on byte 0 (the `pion_fs_trylock` range) with `LOCKFILE_EXCLUSIVE_LOCK` / `LOCKFILE_FAIL_IMMEDIATELY`. Locks conflict between handles even within one process, are released by `unlock`, `close` or the holder's death (kill included), and are advisory on POSIX;
     on Windows the locked byte 0 is also unreadable / unwritable through other handles.
     `lock_whole(w, f) -> Result[Unit, IoError]` and `try_lock_whole(w, f) -> Result[Bool, IoError]` take exclusive locks with the same blocking and contention behavior as `lock` and `try_lock`.
+    `try_lock_shared_whole(w, f) -> Result[Bool, IoError]` takes a shared whole-file lock without waiting, returning `Ok(false)` on contention.
     POSIX uses the same advisory `flock`.
-    Windows locks from offset zero for 2^64 − 1 bytes, conflicting with byte-zero locks and preventing other handles from reading or writing anywhere in the file.
+    Windows locks from offset zero for 2^64 − 1 bytes, overlapping byte-zero locks.
+    Shared locks allow other readers and exclude writers, while exclusive locks also exclude readers.
     Both `unlock` and `close` release the acquired ranges.
     Re-locking a handle that already holds a lock is unspecified (as in Rust).
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
