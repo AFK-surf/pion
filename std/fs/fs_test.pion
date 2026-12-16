@@ -3751,3 +3751,64 @@ test "native directory names and nofollow metadata start afresh" (w : World) {
   let _ = must_kind(dir_read_dir_meta(w, d), ioerr::ErrorKind::InvalidInput, "closed")
   must(remove_all(w, root), "cleanup")
 }
+
+test "nested scratch records preserve outer slots and reset errors on release" {
+  let err = new_err_buf()
+  let meta = new_meta_buf()
+  ptr_write_i64(err, 0L, 1L)
+  ptr_write_i64(err, 8L, 42L)
+  ptr_write_u8(err, 16L, 65)
+  ptr_write_u8(err, 17L, 0)
+  ptr_write_i64(meta, 120L, 71L)
+  let inner = new_err_buf()
+  let other = new_meta_buf()
+  check(ptr_read_i64(inner, 8L) == 0L && ptr_read_i64(other, 120L) == 0L, "nested buffers start zeroed")
+  ptr_write_i64(inner, 8L, 99L)
+  ptr_write_i64(other, 120L, 88L)
+  check(take_err(inner).code == 99, "nested error")
+  free_meta_buf(other)
+  check(ptr_read_i64(meta, 120L) == 71L, "outer metadata")
+  free_meta_buf(meta)
+  let e = take_err(err)
+  check(e.code == 42 && e.message == "A", "outer error")
+  let next = new_err_buf()
+  check(ptr_read_i64(next, 0L) == 0L && ptr_read_i64(next, 8L) == 0L && ptr_read_u8(next, 16L) == 0, "reset")
+  free_err_buf(next)
+}
+
+fn check_scratch_reads(w : World, path : String, content : String) -> Unit {
+  let missing = path + ".missing"
+  let buf = Bytes::new(16)
+  let mut i = 0
+  while i < 64 {
+    check(must(stat(w, "."), "directory").is_dir_entry, "directory metadata")
+    let e = must_kind(stat(w, missing), ioerr::ErrorKind::NotFound, "missing stat")
+    check(e.code != 0 && e.message.ends_with(missing), "stat error context")
+    let m = must(stat(w, path), "stat")
+    check(m.size == content.length().to_int64() && !m.is_dir_entry, "file metadata")
+    let _ = must_kind(open_read(w, missing), ioerr::ErrorKind::NotFound, "missing open")
+    let f = must(open_read(w, path), "open")
+    check(must(file_metadata(w, f), "fstat").size == m.size, "handle metadata")
+    let n = must(read_at(w, f, 0L, buf), "read_at")
+    check(buf.slice(0, n).to_string() == content, "thread-local contents")
+    must(close(w, f), "close")
+    i = i + 1
+  }
+}
+
+test "scratch buffers alternate failures and successes across threads" (w : World) {
+  let root = w_root(w, "scratch")
+  check(!must(create_dir(w, root), "existing directory"), "already exists")
+  let clean = new_err_buf()
+  check(ptr_read_i64(clean, 8L) == 0L && ptr_read_u8(clean, 16L) == 0, "discarded mkdir error")
+  free_err_buf(clean)
+  let a = join(root, "a")
+  let b = join(root, "b")
+  w_write(w, a, "one")
+  w_write(w, b, "second file")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { check_scratch_reads(w, a, "one") })
+    spawn(s, fn() -> Unit { check_scratch_reads(w, b, "second file") })
+  })
+  must(remove_all(w, root), "cleanup")
+}

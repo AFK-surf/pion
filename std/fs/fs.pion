@@ -184,9 +184,6 @@ let O_NONBLOCK : Int = 128
 
 let O_REJECT_ALL_REPARSE : Int = 256
 
-// Sixteen int64 slots shared by stat, lstat and fstat.
-let META_BYTES : Int64 = 128L
-
 /// Default permission bits of new files (`0o666`, narrowed by the umask).
 pub let MODE_FILE : Int = 438
 
@@ -332,20 +329,34 @@ pub struct DiskSpace {
 
 fn ok_unit(rc : Int, err_buf : Ptr) -> Result[Unit, ioerr::IoError] {
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(())
   } else {
-    Err(ioerr::record_take(err_buf))
+    Err(take_err(err_buf))
   }
 }
 
-/// The error the C glue left in `err_buf` (an `ioerr` record); frees it.
+// Scratch pointers never escape the calling thread or go to ptr_free.
+extern "C" fn c_fs_err_acquire() -> Ptr = "pion_fs_err_acquire"
+
+extern "C" fn c_fs_err_release(p : Ptr, clear_hdr : Int) -> Unit = "pion_fs_err_release"
+
+extern "C" fn new_meta_buf() -> Ptr = "pion_fs_meta_acquire"
+
+extern "C" fn free_meta_buf(p : Ptr) -> Unit = "pion_fs_meta_release"
+
 fn take_err(err_buf : Ptr) -> ioerr::IoError {
-  ioerr::record_take(err_buf)
+  let e = ioerr::record_read(err_buf)
+  c_fs_err_release(err_buf, 1)
+  e
 }
 
 fn new_err_buf() -> Ptr {
-  ioerr::record_new()
+  c_fs_err_acquire()
+}
+
+fn free_err_buf(err_buf : Ptr) -> Unit {
+  c_fs_err_release(err_buf, 0)
 }
 
 /// An `InvalidInput` error raised by this package itself (code 0).
@@ -547,7 +558,7 @@ fn open_raw(path : String, flags : Int, mode : Int) -> Result[File, ioerr::IoErr
   if h < 0L {
     return Err(ctx(take_err(err_buf), ": " + path))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(File::{ handle: h, append: (flags & O_APPEND) != 0, locks: 0, path })
 }
 
@@ -621,7 +632,7 @@ fn io_at(f : File, offset : Int64, buf : Bytes, writing : Bool) -> Result[Int, i
   if n < 0 {
     return Err(ctx(take_err(err_buf), ": " + f.path))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(n)
 }
 
@@ -644,7 +655,7 @@ fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
   if n < 0 {
     return Err(take_err(err_buf))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   if n == 0 {
     Ok(ReadChunk::Eof)
   } else if n == max_bytes {
@@ -691,7 +702,7 @@ fn read_into_impl(f : File, buf : Bytes, off : Int, max_bytes : Int) -> Result[I
   if n < 0 {
     return Err(take_err(err_buf))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(n)
 }
 
@@ -754,7 +765,7 @@ fn seek_impl(f : File, offset : Int64, whence : Whence) -> Result[Int64, ioerr::
   if r < 0L {
     return Err(take_err(err_buf))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(r)
 }
 
@@ -897,19 +908,19 @@ fn meta_from(out : Ptr, path : String) -> Metadata {
 
 /// 0 ok, 1 missing, -1 error (with the message in `Err`).
 fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, ioerr::IoError]) {
-  let out = ptr_alloc(META_BYTES)
+  let out = new_meta_buf()
   let err_buf = new_err_buf()
   // `lstat` describes the name itself, so a trailing separator must not
   // turn it into the link's target.
   let p = if follow { path } else { entry_path(path) }
   let rc = c_fs_stat(p.as_cstr(), p.length(), if follow { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP)
   if rc != 0 {
-    ptr_free(out)
+    free_meta_buf(out)
     return (rc, Err(ctx(take_err(err_buf), ": " + path)))
   }
   let m = meta_from(out, path)
-  ptr_free(out)
-  ptr_free(err_buf)
+  free_meta_buf(out)
+  free_err_buf(err_buf)
   (0, Ok(m))
 }
 
@@ -935,15 +946,15 @@ pub fn file_metadata(w : World, f : File) -> Result[Metadata, ioerr::IoError] {
 }
 
 fn file_metadata_impl(f : File) -> Result[Metadata, ioerr::IoError] {
-  let out = ptr_alloc(META_BYTES)
+  let out = new_meta_buf()
   let err_buf = new_err_buf()
   if c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) != 0 {
-    ptr_free(out)
+    free_meta_buf(out)
     return Err(take_err(err_buf))
   }
   let m = meta_from(out, f.path)
-  ptr_free(out)
-  ptr_free(err_buf)
+  free_meta_buf(out)
+  free_err_buf(err_buf)
   Ok(m)
 }
 
@@ -962,10 +973,10 @@ fn create_dir_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoError] {
   let err_buf = new_err_buf()
   let rc = c_fs_mkdir(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP)
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(true)
   } else if rc == 1 {
-    ptr_free(err_buf)
+    c_fs_err_release(err_buf, 1) // mkdir records AlreadyExists even for Ok(false).
     Ok(false)
   } else {
     Err(ctx(take_err(err_buf), ": " + path))
@@ -988,10 +999,10 @@ fn create_dir_mode_impl(path : String, mode : Int) -> Result[Bool, ioerr::IoErro
   let err_buf = new_err_buf()
   let rc = c_fs_mkdir_mode(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP)
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(true)
   } else if rc == 1 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(false)
   } else {
     Err(ctx(take_err(err_buf), ": " + path))
@@ -1106,7 +1117,7 @@ pub fn file_has_extra_metadata(w : World, f : File) -> Result[Bool, ioerr::IoErr
   if rc < 0 {
     return Err(take_err(err))
   }
-  ptr_free(err)
+  free_err_buf(err)
   Ok(rc != 0)
 }
 
@@ -1136,7 +1147,7 @@ fn disk_free_impl(path : String) -> Result[DiskSpace, ioerr::IoError] {
     total_bytes: ptr_read_i64(out, 16L),
   }
   ptr_free(out)
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(ds)
 }
 
@@ -1254,7 +1265,7 @@ fn list_length(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result
   }
   let n = ptr_read_i64(len_out, 0L)
   ptr_free(len_out)
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(n)
 }
 
@@ -1316,7 +1327,7 @@ fn copy_file_mode(src : String, dst : String, exclusive : Int) -> Result[Int64, 
   if n < 0L {
     return Err(ctx(take_err(err_buf), ": " + src + " -> " + dst))
   }
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(n)
 }
 
@@ -1397,13 +1408,13 @@ fn create_temp_impl(dir : String, pattern : String) -> Result[File, ioerr::IoErr
     let err_buf = new_err_buf()
     let h = c_fs_open(path.as_cstr(), path.length(), O_READ | O_WRITE | O_CREATE_NEW, 384, err_buf, ERR_BUF_CAP)
     if h >= 0L {
-      ptr_free(err_buf)
+      free_err_buf(err_buf)
       return Ok(File::{ handle: h, append: false, locks: 0, path })
     }
     if h != -2L {
       return Err(ctx(take_err(err_buf), ": " + path))
     }
-    ptr_free(err_buf)
+    c_fs_err_release(err_buf, 1) // Discard the collision error before retrying.
     tries = tries + 1
   }
   Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "create_temp: too many name collisions in " + dir))
@@ -1464,7 +1475,7 @@ fn take_canonical_path(p : Ptr, err_buf : Ptr, path : String) -> Result[String, 
   }
   let s = cstr_to_str(p)
   ptr_free(p)
-  ptr_free(err_buf)
+  free_err_buf(err_buf)
   Ok(s)
 }
 
@@ -1496,7 +1507,7 @@ fn rename_impl(from : String, to : String) -> Result[Unit, ioerr::IoError] {
   let err_buf = new_err_buf()
   let rc = c_fs_rename(pf.as_cstr(), pf.length(), pt.as_cstr(), pt.length(), err_buf, ERR_BUF_CAP)
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     return Ok(())
   }
   Err(ctx(take_err(err_buf), ": " + from + " -> " + to))
@@ -1538,7 +1549,7 @@ fn rename_noreplace_impl(from : String, to : String) -> Result[Unit, ioerr::IoEr
   let err_buf = new_err_buf()
   let rc = c_fs_rename_noreplace(pf.as_cstr(), pf.length(), pt.as_cstr(), pt.length(), err_buf, ERR_BUF_CAP)
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     return Ok(())
   }
   Err(ctx(take_err(err_buf), ": " + from + " -> " + to))
@@ -1565,7 +1576,7 @@ fn rename_exchange_impl(a : String, b : String) -> Result[Unit, ioerr::IoError] 
   let err_buf = new_err_buf()
   let rc = c_fs_rename_exchange(pa.as_cstr(), pa.length(), pb.as_cstr(), pb.length(), err_buf, ERR_BUF_CAP)
   if rc == 0 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     return Ok(())
   }
   Err(ctx(take_err(err_buf), ": " + a + " <-> " + b))
@@ -1641,10 +1652,10 @@ fn lock_range(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bo
   let rc = c_fs_lock(f.handle, span, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
   if rc == 0 {
     f.locks = f.locks | span
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(true)
   } else if rc == 1 {
-    ptr_free(err_buf)
+    free_err_buf(err_buf)
     Ok(false)
   } else {
     Err(ctx(take_err(err_buf), ": " + f.path))

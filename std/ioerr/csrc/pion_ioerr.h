@@ -4,8 +4,8 @@
  * file; a package's glue does `#include "pion_ioerr.h"` with
  * `cc_flags = ["-I../ioerr/csrc"]` in its `pion.toml`.
  *
- * Error record (allocated by `ioerr::record_new()`, `PION_IOERR_RECORD_CAP`
- * bytes, read back by `ioerr::record_take`):
+ * Error record (`PION_IOERR_RECORD_CAP` bytes, read by `ioerr::record_read`
+ * or consumed by `ioerr::record_take` for `ioerr::record_new()` allocations):
  *   [0, 8)    int64 kind  (`PION_IOERR_*`, the `ErrorKind` declaration order)
  *   [8, 16)   int64 code  (raw `errno` / `GetLastError()`, 0 when none)
  *   [16, cap) NUL-terminated UTF-8 message

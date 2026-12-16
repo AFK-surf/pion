@@ -33,6 +33,7 @@
 #include <wchar.h>
 
 #include "pion_ioerr.h"
+#include "fs_scratch.h"
 #include "fs_list.h"
 #include "fs_path_ns.h"
 
