@@ -1030,13 +1030,14 @@ assert f["fixed"] == 0 and f["files"] == [], f"expected 0 --fix writes, got: {f}
 PYEOF
 
 # 12. Real examples/ packages lint clean, and strict dynamic dogfood check explicitly
-#     including all `compiler/src/core/*.pion` (including `lint*_test.pion`).
+#     including all `compiler/src/core/*.pion` (including `lint*_test.pion`) together with
+#     `compiler/src/cli/*.pion` (one compilation unit with core; step 13 reuses the JSON).
 for EX in examples/text_stats examples/http_loopback; do
   EX_OUT="$("$PIONC" lint --json "$ROOT_DIR/$EX")"
   [ "$EX_OUT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: pionc lint $EX -> $EX_OUT" >&2; exit 1; }
 done
 set +e
-CORE_LINT_OUT="$("$PIONC" lint --json "$ROOT_DIR/compiler/src/core"/*.pion)"
+CORE_LINT_OUT="$("$PIONC" lint --json "$ROOT_DIR/compiler/src/core"/*.pion "$ROOT_DIR/compiler/src/cli"/*.pion)"
 CORE_LINT_RC=$?
 set -e
 if [ "$CORE_LINT_RC" -ne 0 ] && [ "$CORE_LINT_RC" -ne 1 ]; then
@@ -1070,4 +1071,71 @@ if bad:
     sys.exit(1)
 PYEOF
 
-echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood"
+# 13. Release-stripped side effects stay out of the tree: `--release` removes
+#     `debug_assert`, so a side effect inside one (`L_DEBUG_ASSERT_SIDE_EFFECT`) silently
+#     changes what release builds and release-mode tests do. Every std/* package (tests
+#     included) and compiler/src/{core,cli} (step 12's JSON) must report 0 hits, and a
+#     package with one injected hit proves the same check fails.
+DA_NEG="$TMP_DIR/da_neg"
+mkdir -p "$DA_NEG/src"
+wf > "$DA_NEG/pion.toml" <<'EOF'
+[package]
+name = "da_neg"
+version = "0.1.0"
+EOF
+wf > "$DA_NEG/src/lib.pion" <<'EOF'
+pub fn answer() -> Int {
+  42
+}
+EOF
+wf > "$DA_NEG/src/lib_test.pion" <<'EOF'
+test "injected release-stripped write" (w : World) {
+  debug_assert(answer() == 42, "pure check stays allowed")
+  debug_assert(fs_write(w, "/nonexistent-dir/da_neg", "x").is_ok(), "write skipped by --release")
+}
+EOF
+python3 - "$PIONC" "$ROOT_DIR" "$TMP_DIR/core_lint.json" "$CORE_LINT_RC" "$DA_NEG" <<'PYEOF'
+import concurrent.futures, glob, json, os, subprocess, sys
+pionc, root, core_json, core_rc, neg = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+CODE = "L_DEBUG_ASSERT_SIDE_EFFECT"
+
+def hits(label, rc, text):
+    if rc not in (0, 1):
+        sys.exit(f"FAIL: pionc lint {label} exited {rc}: {text[:2000]}")
+    try:
+        d = json.loads(text)
+    except ValueError as e:
+        sys.exit(f"FAIL: pionc lint {label} printed non-JSON ({e}): {text[:2000]}")
+    diags = d.get("diagnostics")
+    if not isinstance(diags, list):
+        sys.exit(f"FAIL: pionc lint {label}: no diagnostics array: {text[:2000]}")
+    errs = [x for x in diags if str(x.get("code", "")).startswith("E_")]
+    if errs:
+        # E_* stops lint before its rules run, so 0 hits would prove nothing.
+        sys.exit(f"FAIL: pionc lint {label} reported E_* (rules did not run): {errs[:5]}")
+    return [x for x in diags if x.get("code") == CODE]
+
+def lint(path):
+    p = subprocess.run([pionc, "lint", "--json", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return path, p.returncode, p.stdout + p.stderr
+
+pkgs = sorted(os.path.dirname(t) for t in glob.glob(os.path.join(root, "std", "*", "pion.toml")))
+assert len(pkgs) >= 10, f"expected the std/* packages, got {pkgs}"
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as ex:
+    results = list(ex.map(lint, pkgs + [neg]))
+neg_res = results.pop()
+with open(core_json) as f:
+    results.append(("compiler/src/{core,cli}", core_rc, f.read()))
+found = []
+for label, rc, text in results:
+    found += hits(os.path.relpath(label, root) if label.startswith(root) else label, rc, text)
+if found:
+    for x in found:
+        print(f"FAIL: {CODE} {os.path.relpath(x.get('file', ''), root)}:{x.get('line')}: {x.get('message', '')}", file=sys.stderr)
+    sys.exit(f"FAIL: {len(found)} {CODE} hit(s) in std/* or compiler/src: bind the side effect with `let` before the debug_assert")
+neg_lines = sorted(x.get("line") for x in hits("da_neg", neg_res[1], neg_res[2]))
+assert neg_res[1] == 1 and neg_lines == [3], f"gate is blind: injected {CODE} at da_neg lib_test.pion:3 not caught (rc={neg_res[1]}): {neg_res[2][:2000]}"
+print(f"[PASS] {CODE}: 0 hits in {len(pkgs)} std packages + compiler/src/{{core,cli}}; injected hit caught")
+PYEOF
+
+echo "[PASS] pionc_lint E2E: single-file, 2-round --fix + idempotency, fmt-clean, E_* fail-fast, workspace/dep isolation, *_test.pion, [targets], [verify] 10000-line, symlink guards, alternating alias, rollback, prod/test isolation, cross-target safety, read-only pion.lock, CLI guards, examples/, dogfood, debug_assert side-effect gate"
