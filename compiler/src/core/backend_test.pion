@@ -22671,10 +22671,82 @@ test "pir_mono: weak function on multi_pkg/unit_mode native, local on single-pkg
   assert_true(mp_ssa.contains("weak function l $pion_pkg_wmono_fn_same__mono_Int("), mp_ssa)
   assert_true(mp_ssa.contains("weak function l $pion_pkg_wmono_m_Box__has__mono_Int("), mp_ssa)
   assert_true(!mp_ssa.contains("export function l $pion_pkg_wmono_fn_same__mono_Int("), mp_ssa)
-  // 3. Wasm32 always keeps local `function` even in multi_pkg mode.
+  // 3. Wasm32 multi_pkg emits the same `weak function` (first definition kept at link, never exported).
   let wasm_ssa = emit_qbe_package_multi_for_target(cr_mp.pkg, cr_mp.tc, false, true, [], true).ssa
-  assert_true(wasm_ssa.contains("\nfunction l $pion_pkg_wmono_fn_same__mono_Int("), wasm_ssa)
-  assert_true(!wasm_ssa.contains("weak function "), wasm_ssa)
+  assert_true(wasm_ssa.contains("weak function l $pion_pkg_wmono_fn_same__mono_Int("), wasm_ssa)
+  assert_true(!wasm_ssa.contains("export function l $pion_pkg_wmono_fn_same__mono_Int("), wasm_ssa)
+  // 4. Single-package Wasm32 keeps local `function`.
+  let single_wasm = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, false, true, [], true).ssa
+  assert_true(single_wasm.contains("\nfunction l $pion_fn_same__mono_Int("), single_wasm)
+  assert_true(!single_wasm.contains("weak function "), single_wasm)
+}
+
+///|
+test "wasm weak function: first definition shared across units, never an export, private helpers stay per unit" {
+  let left =
+    #|function w $helper(w %x) {
+    #|@start
+    #|  %r =w add %x, 1
+    #|  ret %r
+    #|}
+    #|weak function w $shared__mono_Int(w %x) {
+    #|@start
+    #|  %r =w call $helper(w %x)
+    #|  ret %r
+    #|}
+    #|export function w $left_entry(w %x) {
+    #|@start
+    #|  %r =w call $shared__mono_Int(w %x)
+    #|  ret %r
+    #|}
+  let right = left.replace("left_", "right_").replace("add %x, 1", "add %x, 2")
+  // Namespacing keeps the weak name and renames only the unit-private helper.
+  let (ns, _) = wasm_namespace_local_ssa_with_syms(right, "", "p_r__")
+  assert_true(ns.contains("weak function w $shared__mono_Int(") && ns.contains("$p_r__helper"), ns)
+  let stages : Array[String] = []
+  let wasm = emit_wasm_from_ssa_units_opts([left, right], false, fn(s) { stages.push(s) })
+  let st = stages.join("\n")
+  // left_entry, right_entry, one shared body and the helper it reaches; the other unit's helper is dead.
+  assert_true(st.contains("wasm_dedup_module(funcs=4,"), st)
+  let exports = test_p3_extract_export_names(wasm).join("\n")
+  assert_true(exports.contains("left_entry") && exports.contains("right_entry"), exports)
+  assert_true(!exports.contains("shared__mono_Int"), exports)
+}
+
+///|
+test "wasm weak function: no export and no root in a module without explicit roots" {
+  // Only package-mangled exports: every one of them is a root and exported, a weak one never.
+  let unit =
+    #|weak function w $pion_pkg_lib_fn_same__mono_Int(w %x) {
+    #|@start
+    #|  %r =w add %x, 1
+    #|  ret %r
+    #|}
+    #|weak function w $pion_pkg_lib_fn_unused__mono_Int(w %x) {
+    #|@start
+    #|  ret %x
+    #|}
+    #|export function w $pion_pkg_lib_fn_entry(w %x) {
+    #|@start
+    #|  %r =w call $pion_pkg_lib_fn_same__mono_Int(w %x)
+    #|  ret %r
+    #|}
+  let stages : Array[String] = []
+  let wasm = emit_wasm_from_ssa_units_opts([unit, unit.replace("fn_entry", "fn_entry2")], false, fn(s) { stages.push(s) })
+  let st = stages.join("\n")
+  // Two roots and the one weak body they reach; the unreferenced weak body is dead.
+  assert_true(st.contains("wasm_dedup_module(funcs=3,"), st)
+  let exports = test_p3_extract_export_names(wasm).join("\n")
+  assert_true(exports.contains("pion_pkg_lib_fn_entry") && exports.contains("pion_pkg_lib_fn_entry2"), exports)
+  assert_true(!exports.contains("__mono_Int"), exports)
+}
+
+///|
+test "wasm weak function: signature key ignores parameter names, not types" {
+  let key = fn(h : String) -> String { wasm_fn_sig_key(h, 0, h.length()) }
+  assert_eq(key("w $f(w %a, l %b) {"), key("w $f(w %x,  l %y) {"))
+  assert_true(key("w $f(w %a, l %b) {") != key("w $f(w %a, w %b) {"), "param type")
+  assert_true(key("w $f(w %a) {") != key("l $f(w %a) {"), "return type")
 }
 
 ///|

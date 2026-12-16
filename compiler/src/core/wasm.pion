@@ -2581,6 +2581,7 @@ pub struct WasmP1UnitChunk {
   d_multi : ImmArray[Bool]
   f_name : ImmArray[String]
   f_exp : ImmArray[Bool]
+  f_weak : ImmArray[Bool]
   f_has_sec : ImmArray[Bool]
   f_ha : ImmArray[Int]
   f_hb : ImmArray[Int]
@@ -2598,6 +2599,7 @@ fn wasm_p1_scan_unit_into(
   d_multi : Array[Bool],
   f_name : Array[String],
   f_exp : Array[Bool],
+  f_weak : Array[Bool],
   f_has_sec : Array[Bool],
   f_ha : Array[Int],
   f_hb : Array[Int],
@@ -2625,12 +2627,17 @@ fn wasm_p1_scan_unit_into(
       continue
     }
     let mut is_exp = false
+    let mut is_weak = false
     let mut has_sec = false
     let mut kw = la
     while kw < lb {
       if wasm_starts_with_at(ssa, kw, lb, "export ") {
         is_exp = true
         kw = wasm_skip_ws_range(ssa, kw + 7, lb)
+      } else if wasm_starts_with_at(ssa, kw, lb, "weak ") {
+        // Weak: one shared definition across units (first wins below); never an export root.
+        is_weak = true
+        kw = wasm_skip_ws_range(ssa, kw + 5, lb)
       } else if wasm_starts_with_at(ssa, kw, lb, "section ") {
         has_sec = true
         kw = wasm_skip_section_range(ssa, kw, lb)
@@ -2724,6 +2731,7 @@ fn wasm_p1_scan_unit_into(
         if fn_name_b > dollar + 1 {
           f_name.push(slice_str(ssa, dollar + 1, fn_name_b))
           f_exp.push(is_exp)
+          f_weak.push(is_weak)
           f_has_sec.push(has_sec)
           f_ha.push(hdr_a)
           f_hb.push(hdr_b)
@@ -2747,13 +2755,14 @@ pub fn wasm_p1_index_unit(ssa : String, ui : Int) -> WasmP1UnitChunk {
   let d_multi : Array[Bool] = []
   let f_name : Array[String] = []
   let f_exp : Array[Bool] = []
+  let f_weak : Array[Bool] = []
   let f_has_sec : Array[Bool] = []
   let f_ha : Array[Int] = []
   let f_hb : Array[Int] = []
   let f_ba : Array[Int] = []
   let f_bb : Array[Int] = []
   wasm_p1_scan_unit_into(
-    ssa, d_name, d_exp, d_a, d_b, d_multi, f_name, f_exp, f_has_sec, f_ha, f_hb, f_ba, f_bb,
+    ssa, d_name, d_exp, d_a, d_b, d_multi, f_name, f_exp, f_weak, f_has_sec, f_ha, f_hb, f_ba, f_bb,
   )
   WasmP1UnitChunk::{
     ui: ui,
@@ -2764,11 +2773,52 @@ pub fn wasm_p1_index_unit(ssa : String, ui : Int) -> WasmP1UnitChunk {
     d_multi: ImmArray::from_array(d_multi),
     f_name: ImmArray::from_array(f_name),
     f_exp: ImmArray::from_array(f_exp),
+    f_weak: ImmArray::from_array(f_weak),
     f_has_sec: ImmArray::from_array(f_has_sec),
     f_ha: ImmArray::from_array(f_ha),
     f_hb: ImmArray::from_array(f_hb),
     f_ba: ImmArray::from_array(f_ba),
     f_bb: ImmArray::from_array(f_bb),
+  }
+}
+
+///|
+/// Signature of a function header range (`<ret> $name(<ty> %p, ...)`) with the
+/// `%param` names dropped: the Wasm-visible ABI of one definition.
+fn wasm_fn_sig_key(ssa : String, ha : Int, hb : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = ha
+  while i < hb {
+    let c = ssa.code_unit_at(i)
+    if c == 37 {
+      i = i + 1
+      while i < hb && wasm_is_qbe_ident_char(ssa.code_unit_at(i)) {
+        i = i + 1
+      }
+    } else {
+      if c != 32 && c != 9 { sb.write_char(c.unsafe_to_char()) }
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// A shared (weak or exported) symbol defined by several units keeps the first
+/// definition; the dropped ones must have the same Wasm signature.
+fn wasm_check_shared_fn_sig(
+  name : String,
+  a_ssa : String,
+  a_ha : Int,
+  a_hb : Int,
+  b_ssa : String,
+  b_ha : Int,
+  b_hb : Int,
+) -> Unit {
+  let a = wasm_fn_sig_key(a_ssa, a_ha, a_hb)
+  let b = wasm_fn_sig_key(b_ssa, b_ha, b_hb)
+  if a != b {
+    panic("ICE: shared Wasm function $" + name + " has conflicting signatures: " + a + " vs " + b)
   }
 }
 
@@ -2804,13 +2854,14 @@ fn wasm_index_live_units(
     let ud_multi : Array[Bool] = []
     let uf_name : Array[String] = []
     let uf_exp : Array[Bool] = []
+    let uf_weak : Array[Bool] = []
     let uf_has_sec : Array[Bool] = []
     let uf_ha : Array[Int] = []
     let uf_hb : Array[Int] = []
     let uf_ba : Array[Int] = []
     let uf_bb : Array[Int] = []
     wasm_p1_scan_unit_into(
-      units[ui], ud_name, ud_exp, ud_a, ud_b, ud_multi, uf_name, uf_exp, uf_has_sec, uf_ha, uf_hb,
+      units[ui], ud_name, ud_exp, ud_a, ud_b, ud_multi, uf_name, uf_exp, uf_weak, uf_has_sec, uf_ha, uf_hb,
       uf_ba, uf_bb,
     )
     let mut k = 0
@@ -2835,7 +2886,10 @@ fn wasm_index_live_units(
       if !uf_has_sec[k] {
         let fn_name = uf_name[k]
         match func_by_name.get(fn_name) {
-          Some(_) => ()
+          Some(prev) =>
+            wasm_check_shared_fn_sig(
+              fn_name, units[raw_f_unit[prev]], raw_f_ha[prev], raw_f_hb[prev], units[ui], uf_ha[k], uf_hb[k],
+            )
           None => {
             let idx = raw_f_name.length()
             func_by_name.set(fn_name, idx)
@@ -2910,7 +2964,10 @@ fn wasm_index_live_units_from_p1(
       if !uc.f_has_sec[k] {
         let fn_name = uc.f_name[k]
         match func_by_name.get(fn_name) {
-          Some(_) => ()
+          Some(prev) =>
+            wasm_check_shared_fn_sig(
+              fn_name, units[raw_f_unit[prev]], raw_f_ha[prev], raw_f_hb[prev], units[ui], uc.f_ha[k], uc.f_hb[k],
+            )
           None => {
             let idx = raw_f_name.length()
             func_by_name.set(fn_name, idx)
@@ -3998,10 +4055,13 @@ fn wasm_parse_ssa(ssa : String) -> WasmModuleParsed {
       i = i + 1
       continue
     }
-    if raw_line.starts_with("function ") || raw_line.starts_with("export function ") {
+    if raw_line.starts_with("function ") || raw_line.starts_with("export function ") ||
+      raw_line.starts_with("weak function ") {
       let exported = raw_line.starts_with("export ")
       let after_kw = if exported {
         wasm_trim(slice_str(raw_line, 16, raw_line.length()))
+      } else if raw_line.starts_with("weak ") {
+        wasm_trim(slice_str(raw_line, 14, raw_line.length()))
       } else {
         wasm_trim(slice_str(raw_line, 9, raw_line.length()))
       }
@@ -10467,6 +10527,10 @@ fn wasm_scan_ssa_defs(
         if wasm_starts_with_at(ssa, da, lb, "export ") {
           is_exp = true
           da = wasm_skip_ws_range(ssa, da + 7, lb)
+        } else if wasm_starts_with_at(ssa, da, lb, "weak ") {
+          // Weak names are shared across units: reserved like exports, never renamed.
+          is_exp = true
+          da = wasm_skip_ws_range(ssa, da + 5, lb)
         } else if wasm_starts_with_at(ssa, da, lb, "section ") {
           da = wasm_skip_section_range(ssa, da, lb)
         } else {
@@ -10832,6 +10896,9 @@ pub fn wasm_disambiguate_unit_locals_with_syms(
           if wasm_starts_with_at(ssa, da, lb, "export ") {
             is_exp = true
             da = wasm_skip_ws_range(ssa, da + 7, lb)
+          } else if wasm_starts_with_at(ssa, da, lb, "weak ") {
+            is_exp = true
+            da = wasm_skip_ws_range(ssa, da + 5, lb)
           } else if wasm_starts_with_at(ssa, da, lb, "section ") {
             da = wasm_skip_section_range(ssa, da, lb)
           } else {

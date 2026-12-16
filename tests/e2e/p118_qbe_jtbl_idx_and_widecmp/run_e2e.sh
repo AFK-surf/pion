@@ -314,7 +314,7 @@ for MODE in dev release; do
   VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
   [ "$(printf '%s\n' "$VM" | wc -l | tr -d ' ')" -eq 1 ] && [ -n "$VM" ] || fail "bytecode_vm $MODE: run_vm is '$VM'"
   # Entries = the targets after the default in its only jtbl.
-  NT=$(awk -v f="\$$VM(" '/^(export )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {print NF - 3}' "$IN")
+  NT=$(awk -v f="\$$VM(" '/^(export |weak )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {print NF - 3}' "$IN")
   echo "$VM direct $NT" > "$TMP_DIR/vm_expect.txt"
   "$QBE" -t amd64_sysv -o "$TMP_DIR/vm.s" "$IN"
   "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/vm.o" "$IN"

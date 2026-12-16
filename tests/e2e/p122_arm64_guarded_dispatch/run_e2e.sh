@@ -284,7 +284,7 @@ done
 IN="$F/vm_release.ssa"
 VM=$(sed -n 's/^.*function .*\$\([A-Za-z0-9_.]*run_vm[A-Za-z0-9_.]*\)(.*/\1/p' "$IN")
 [ "$(printf '%s\n' "$VM" | wc -l | tr -d ' ')" -eq 1 ] && [ -n "$VM" ] || fail "bytecode_vm: run_vm is '$VM'"
-NT=$(awk -v f="\$$VM(" '/^(export )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {n++} END {print n + 0}' "$IN")
+NT=$(awk -v f="\$$VM(" '/^(export |weak )?function /{on = index($0, f) > 0} on && $1 == "jtbl" {n++} END {print n + 0}' "$IN")
 [ "$NT" -eq 1 ] || fail "bytecode_vm: $VM has $NT jump tables, want 1"
 # 24 = the table and one copy for each of its 23 loop-internal predecessors
 # (under the 24-copy limit, which cap31 checks).
