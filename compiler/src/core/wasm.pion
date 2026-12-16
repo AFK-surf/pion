@@ -1170,6 +1170,44 @@ fn wasm_resolve_icp_target_data(
 }
 
 ///|
+fn wasm_trap_panic_kind(sym : String, mask : Int) -> Int {
+  if mask == 0 {
+    return 0
+  }
+  if (mask & 1) != 0 && sym == "pion_panic" {
+    1
+  } else if (mask & 2) != 0 && sym == "pion_panic_oob" {
+    2
+  } else if (mask & 4) != 0 && sym == "pion_debug_assert" {
+    4
+  } else {
+    0
+  }
+}
+
+///|
+fn wasm_is_preceded_by_call(ssa : String, from : Int, dollar_pos : Int) -> Bool {
+  let mut k = dollar_pos - 1
+  while k >= from && (ssa.code_unit_at(k) == 32 || ssa.code_unit_at(k) == 9) {
+    k = k - 1
+  }
+  if k < from + 3 {
+    return false
+  }
+  if ssa.code_unit_at(k - 3) != 99 ||
+    ssa.code_unit_at(k - 2) != 97 ||
+    ssa.code_unit_at(k - 1) != 108 ||
+    ssa.code_unit_at(k) != 108 {
+    return false
+  }
+  let mut p = k - 4
+  while p >= from && (ssa.code_unit_at(p) == 32 || ssa.code_unit_at(p) == 9) {
+    p = p - 1
+  }
+  p < from || ssa.code_unit_at(p) == 10
+}
+
+///|
 fn wasm_scan_raw_sym_refs(
   ssa : String,
   from : Int,
@@ -1183,6 +1221,7 @@ fn wasm_scan_raw_sym_refs(
   icp_target_data : Array[Int],
   data_to_icp : Array[Int],
   defer_icp_calls : Bool,
+  trap_panic_mask : Int,
 ) -> Unit {
   let mut i = from
   while i < to {
@@ -1208,6 +1247,49 @@ fn wasm_scan_raw_sym_refs(
       }
       if j > i + 1 {
         let sym = slice_str(ssa, i + 1, j)
+        let tpk = wasm_trap_panic_kind(sym, trap_panic_mask)
+        if tpk != 0 && wasm_is_preceded_by_call(ssa, from, i) {
+          let mut lp = j
+          while lp < to && (ssa.code_unit_at(lp) == 32 || ssa.code_unit_at(lp) == 9) {
+            lp = lp + 1
+          }
+          if lp < to && ssa.code_unit_at(lp) == 40 {
+            let mut rp = lp + 1
+            while rp < to && ssa.code_unit_at(rp) != 41 && ssa.code_unit_at(rp) != 10 {
+              rp = rp + 1
+            }
+            if rp < to && ssa.code_unit_at(rp) == 41 {
+              if tpk == 4 {
+                let mut comma = lp + 1
+                while comma < rp && ssa.code_unit_at(comma) != 44 {
+                  comma = comma + 1
+                }
+                if comma < rp {
+                  wasm_scan_raw_sym_refs(
+                    ssa,
+                    lp + 1,
+                    comma,
+                    func_by_name,
+                    data_by_name,
+                    live_funcs,
+                    live_datas,
+                    func_q,
+                    data_q,
+                    icp_target_data,
+                    data_to_icp,
+                    false,
+                    0,
+                  )
+                  i = rp + 1
+                  continue
+                }
+              } else {
+                i = rp + 1
+                continue
+              }
+            }
+          }
+        }
         match func_by_name.get(sym) {
           Some(tfi) => {
             let icp_di = if defer_icp_calls { icp_target_data[tfi] } else { -1 }
@@ -1357,11 +1439,14 @@ struct WasmIndexedLive {
 }
 
 ///|
-/// True only for compiler-generated package `init_consts` symbols
-/// (`pion_init_consts` or `pion_pkg_<mangled>_init_consts`).
+/// True only for compiler-generated package/unit `init_consts` symbols
+/// (`pion_init_consts`, `pion_pkg_<mangled>_init_consts`,
+/// `pion_init_const_<name>`, or `pion_unit_init_all_<mangled>`).
 fn wasm_is_compiler_init_consts_sym(name : String) -> Bool {
   name == "pion_init_consts" ||
-    (name.starts_with("pion_pkg_") && name.ends_with("_init_consts"))
+    (name.starts_with("pion_pkg_") && name.ends_with("_init_consts")) ||
+    name.starts_with("pion_init_const_") ||
+    name.starts_with("pion_unit_init_all_")
 }
 
 ///|
@@ -2688,7 +2773,12 @@ pub fn wasm_p1_index_unit(ssa : String, ui : Int) -> WasmP1UnitChunk {
 }
 
 ///|
-fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> WasmIndexedLive {
+fn wasm_index_live_units(
+  units : Array[String],
+  on_stage : (String) -> Unit,
+  trap_panic_mask~ : Int = 0,
+  internal_exports~ : Map[String, Bool] = Map([]),
+) -> WasmIndexedLive {
   let raw_d_unit : Array[Int] = []
   let raw_d_name : Array[String] = []
   let raw_d_a : Array[Int] = []
@@ -2766,6 +2856,7 @@ fn wasm_index_live_units(units : Array[String], on_stage : (String) -> Unit) -> 
   wasm_index_live_units_p23(
     units, raw_d_unit, raw_d_name, raw_d_a, raw_d_b, raw_d_multi, data_by_name, raw_f_unit,
     raw_f_name, raw_f_exp, raw_f_ha, raw_f_hb, raw_f_ba, raw_f_bb, func_by_name, on_stage,
+    trap_panic_mask, internal_exports,
   )
 }
 
@@ -2774,6 +2865,8 @@ fn wasm_index_live_units_from_p1(
   units : Array[String],
   p1_by_unit : Array[WasmP1UnitChunk],
   on_stage : (String) -> Unit,
+  trap_panic_mask~ : Int = 0,
+  internal_exports~ : Map[String, Bool] = Map([]),
 ) -> WasmIndexedLive {
   let raw_d_unit : Array[Int] = []
   let raw_d_name : Array[String] = []
@@ -2838,6 +2931,7 @@ fn wasm_index_live_units_from_p1(
   wasm_index_live_units_p23(
     units, raw_d_unit, raw_d_name, raw_d_a, raw_d_b, raw_d_multi, data_by_name, raw_f_unit,
     raw_f_name, raw_f_exp, raw_f_ha, raw_f_hb, raw_f_ba, raw_f_bb, func_by_name, on_stage,
+    trap_panic_mask, internal_exports,
   )
 }
 
@@ -2860,7 +2954,10 @@ fn wasm_is_void_zero_arg_hdr(ssa : String, ha : Int, hb : Int) -> Bool {
 /// after unit-local disambiguation (`pion_consts_inited`,
 /// `pion_pkg_<m>_consts_inited`, `p_<pkg>__pion_pkg_<m>_consts_inited`, etc.).
 fn wasm_is_compiler_consts_inited_sym(ssa : String, a : Int, b : Int) -> Bool {
-  if b - a < 18 || slice_str(ssa, b - 13, b) != "consts_inited" {
+  let len = b - a
+  let is_ci = len >= 18 && slice_str(ssa, b - 13, b) == "consts_inited"
+  let is_ug = len >= 25 && slice_str(ssa, b - 6, b) == "_guard"
+  if !is_ci && !is_ug {
     return false
   }
   let mut i = a
@@ -2870,7 +2967,12 @@ fn wasm_is_compiler_consts_inited_sym(ssa : String, a : Int, b : Int) -> Bool {
     }
     i = i + 1
   }
-  slice_str(ssa, a, b).contains("pion_")
+  let sym = slice_str(ssa, a, b)
+  if is_ci {
+    sym.contains("pion_")
+  } else {
+    sym.contains("pion_unit_init_all_")
+  }
 }
 
 ///|
@@ -3260,12 +3362,23 @@ fn wasm_index_live_units_p23(
   raw_f_bb : Array[Int],
   func_by_name : Map[String, Int],
   on_stage : (String) -> Unit,
+  trap_panic_mask : Int,
+  internal_exports : Map[String, Bool],
 ) -> WasmIndexedLive {
 
   // Pass 2: Raw-span reachability DCE BEFORE parsing instructions
   on_stage("parse_p1_index(raw_f=" + raw_f_name.length().to_string() + ",raw_d=" + raw_d_name.length().to_string() + ")")
   let nf = raw_f_name.length()
   let nd = raw_d_name.length()
+  if internal_exports.length() > 0 {
+    let mut iei = 0
+    while iei < nf {
+      if raw_f_exp[iei] && internal_exports.contains(raw_f_name[iei]) {
+        raw_f_exp[iei] = false
+      }
+      iei = iei + 1
+    }
+  }
   let mut has_explicit_roots = false
   let mut fi = 0
   while fi < nf {
@@ -3323,12 +3436,17 @@ fn wasm_index_live_units_p23(
       di = di + 1
     }
   } else {
+    let eff_trap_panic_mask =
+      (if (trap_panic_mask & 1) != 0 && !func_by_name.contains("pion_panic") { 1 } else { 0 }) |
+      (if (trap_panic_mask & 2) != 0 && !func_by_name.contains("pion_panic_oob") { 2 } else { 0 }) |
+      (if (trap_panic_mask & 4) != 0 && !func_by_name.contains("pion_debug_assert") { 4 } else { 0 })
     let mut fq_head = 0
     let mut dq_head = 0
     while fq_head < func_q.length() || dq_head < data_q.length() {
       while fq_head < func_q.length() {
         let cur_fi = func_q[fq_head]
         fq_head = fq_head + 1
+        let cur_fname = raw_f_name[cur_fi]
         wasm_scan_raw_sym_refs(
           units[raw_f_unit[cur_fi]],
           raw_f_ba[cur_fi],
@@ -3341,7 +3459,8 @@ fn wasm_index_live_units_p23(
           data_q,
           icp_target_data,
           data_to_icp,
-          raw_f_name[cur_fi].ends_with("init_consts"),
+          cur_fname.ends_with("init_consts") || cur_fname.starts_with("pion_init_const_"),
+          eff_trap_panic_mask,
         )
       }
       while dq_head < data_q.length() {
@@ -3363,6 +3482,7 @@ fn wasm_index_live_units_p23(
             icp_target_data,
             data_to_icp,
             false,
+            0,
           )
         }
       }
@@ -3395,8 +3515,9 @@ fn wasm_index_live_units_p23(
             while s1 < dend && wasm_is_qbe_ident_char(dssa.code_unit_at(s1)) {
               s1 = s1 + 1
             }
-            if s1 - s0 >= 11 && slice_str(dssa, s1 - 11, s1) == "init_consts" {
-              pinned_init_syms.set(slice_str(dssa, s0, s1), true)
+            let dsym = slice_str(dssa, s0, s1)
+            if wasm_is_compiler_init_consts_sym(dsym) || dsym.ends_with("init_consts") {
+              pinned_init_syms.set(dsym, true)
             }
             dp = s1
           } else {
@@ -3499,7 +3620,8 @@ fn wasm_index_live_units_p23(
           live_funcs[cfi] = false
           triv_alive[ti] = false
           init_changed = true
-        } else if rem.length() == 1 {
+        } else if rem.length() == 1 &&
+          (!init_once_guarded.contains(fname) || init_once_guarded.contains(rem[0])) {
           let tgt = rem[0]
           init_aliases.set(fname, tgt)
           init_alias_keys.push(fname)
@@ -3526,7 +3648,8 @@ fn wasm_index_live_units_p23(
                   }
                   pj = pj + 1
                 }
-                if all_earlier_og {
+                if all_earlier_og &&
+                  (!init_once_guarded.contains(fname) || init_once_guarded.contains(cand)) {
                   match wasm_init_leading_postorder(
                     [cand], init_leading_deps, init_aliases, dead_icp_names, fname, max_hop,
                   ) {
@@ -4069,7 +4192,16 @@ pub struct WasmModCtx {
   slot_drop_masks : Map[String, Int64]
   func_sig_idxs : Array[Int]
   plugin_abi : Bool
+  mut trap_panic_mask : Int
   frozen : Option[WasmModCtxSend]
+}
+
+///|
+fn wasm_ctx_trap_panic_mask(ctx : WasmModCtx) -> Int {
+  match ctx.frozen {
+    Some(fs) => fs.trap_panic_mask
+    None => ctx.trap_panic_mask
+  }
 }
 
 ///|
@@ -5985,6 +6117,28 @@ fn wasm_emit_inst(
       return false
     }
     let callee = inst.args[0]
+    let tpm = wasm_ctx_trap_panic_mask(ctx)
+    if tpm != 0 && inst.dst.length() == 0 && callee.code_unit_at(0) == 36 {
+      if ((tpm & 1) != 0 && callee == "$pion_panic") ||
+        ((tpm & 2) != 0 && callee == "$pion_panic_oob") {
+        fctx.last_set_pos = -1
+        code.push(0x00) // unreachable
+        return false
+      }
+      if (tpm & 4) != 0 &&
+        callee == "$pion_debug_assert" &&
+        inst.args.length() >= 2 &&
+        inst.arg_tys.length() >= 1 &&
+        inst.arg_tys[0] == WASM_TY_I32 {
+        wasm_emit_operand(ctx, fctx, code, inst.args[1], WASM_TY_I32)
+        fctx.last_set_pos = -1
+        code.push(0x45) // i32.eqz
+        code.push(0x04); code.push(0x40) // if (void)
+        code.push(0x00) // unreachable
+        code.push(0x0B) // end
+        return false
+      }
+    }
     let is_hot_site = cur_blk >= 0 && cur_blk < fctx.hot_blk.length() && fctx.hot_blk[cur_blk]
     // P45-A/P53-A: Inline cls=0..3 (<= 96B) free-list/bump fast path for small-constant pion_alloc_uninit at hot sites only
     // (automatically disabled when PROF_ALLOC is set since pion_alloc_uninit is omitted from ctx.internal_map)
