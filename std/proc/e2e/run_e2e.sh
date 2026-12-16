@@ -619,6 +619,13 @@ run_last_line() {
   tail -n 1 "$out"
 }
 
+# send_close uses Linux pipe2 and /proc/self/fd. Exercise both pipe and PTY.
+if [ "$(uname -s)" = Linux ]; then
+  "$CC_BIN" -pthread -DSEND_CLOSE_ROUNDS=4 -I"$ROOT_DIR/std/ioerr/csrc" "$ROOT_DIR/std/proc/e2e/send_close.c" -lutil -o "$TMP_DIR/send_close"
+  "$TMP_DIR/send_close"
+  echo "[PASS] std/proc concurrent stream close and fd reuse"
+fi
+
 echo "=== std/proc E2E: a stopped child's stop report (C, csrc/proc_posix.c) ==="
 # Darwin's waitid() reports a stopped child even when only WEXITED is asked
 # for. std/proc's exit checks neither take that report for an exit nor

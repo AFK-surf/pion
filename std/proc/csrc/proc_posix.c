@@ -69,7 +69,9 @@ typedef struct {
     int reaped;
     int exit_kind; /* 0 = exited, 1 = signaled */
     int exit_code;
-    int closed;
+    int closed, stdin_closed;
+    unsigned readers, writers;
+    int wake[2], wake_in[2];
     int term_reported; /* child_wait_event returned the termination signal */
     int kill_group_on_reap; /* SpawnOptions.kill_group_on_reap (pgid > 0 only) */
 } PionProc;
@@ -385,7 +387,7 @@ static char **get_host_environ(void) {
 #endif
 }
 
-static void *slot_register(PionProc *p) {
+static int64_t slot_register(PionProc *p) {
     pthread_mutex_lock(&g_table_mu);
     for (uint32_t i = 0; i < PION_PROC_MAX_SLOTS; i++) {
         if (g_slots[i].proc == NULL) {
@@ -394,15 +396,15 @@ static void *slot_register(PionProc *p) {
             g_slots[i].proc = p;
             uint64_t handle = ((uint64_t)g_slots[i].gen << 16) | (uint64_t)(i + 1u);
             pthread_mutex_unlock(&g_table_mu);
-            return (void *)(uintptr_t)handle;
+            return (int64_t)handle;
         }
     }
     pthread_mutex_unlock(&g_table_mu);
-    return NULL;
+    return 0;
 }
 
-static PionProc *slot_acquire(void *h) {
-    uintptr_t raw = (uintptr_t)h;
+static PionProc *slot_acquire(int64_t h) {
+    uint64_t raw = (uint64_t)h;
     if (raw == 0) return NULL;
     uint32_t idx1 = (uint32_t)(raw & 0xFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)raw >> 16);
@@ -428,6 +430,8 @@ static void proc_release(PionProc *p) {
     int last = (p->refcnt == 0);
     pthread_mutex_unlock(&p->mu);
     if (last) {
+        if (p->wake[0]) { close(p->wake[0]); close(p->wake[1]); }
+        if (p->wake_in[0]) { close(p->wake_in[0]); close(p->wake_in[1]); }
         pthread_mutex_destroy(&p->mu);
         free(p);
     }
@@ -814,30 +818,40 @@ static int pion_proc_kill_target(pid_t pgid, pid_t pid, int sig) {
 static int32_t reap_now(PionProc *p, pid_t pid, int block, int32_t *out_kind, int32_t *out_code,
                         char *err_buf, int32_t err_cap) {
     pthread_mutex_lock(&p->mu);
-    int done = p->reaped;
-    pid_t pgid = p->kill_group_on_reap ? p->pgid : 0;
-    pthread_mutex_unlock(&p->mu);
+    /* Never hold mu across a blocking wait: a signaler or stdin close may
+     * be what lets the child exit. Only the non-consuming wait runs unlocked.
+     * Serialize status consumption, group cleanup and signals under mu. */
+    if (block && !p->reaped) {
+        pthread_mutex_unlock(&p->mu);
+        siginfo_t si;
+        int w;
+        do {
+            w = exit_waitid_block(pid, &si);
+        } while (w != 0 && errno == EINTR);
+        pthread_mutex_lock(&p->mu);
+    }
     int status = 0;
     pid_t r = 0;
-    if (!done) {
-        if (pgid > 0) {
+    if (!p->reaped) {
+        if (p->kill_group_on_reap && p->pgid > 0) {
             siginfo_t si;
             int w;
             do {
-                w = block ? exit_waitid_block(pid, &si) : exited_peek(pid, &si);
+                w = exited_peek(pid, &si);
             } while (w != 0 && errno == EINTR);
-            if (w == 0 && si.si_pid != pid) return 0; /* WNOHANG: still running */
-            if (w == 0) (void)pion_proc_kill_target(pgid, 0, SIGKILL);
-            /* w != 0 (ECHILD, ...): the waitpid below reports it. */
+            if (w == 0 && si.si_pid != pid) {
+                pthread_mutex_unlock(&p->mu);
+                return 0;
+            }
+            if (w == 0) (void)pion_proc_kill_target(p->pgid, 0, SIGKILL);
         }
         do {
-            r = waitpid(pid, &status, block ? 0 : WNOHANG);
+            r = waitpid(pid, &status, WNOHANG);
         } while (r < 0 && errno == EINTR);
+        if (r == pid) record_wait_status(p, status);
     }
     int werr = errno;
-    pthread_mutex_lock(&p->mu);
-    if (r == pid && !p->reaped) record_wait_status(p, status);
-    done = p->reaped;
+    int done = p->reaped;
     if (done) {
         if (out_kind) *out_kind = p->exit_kind;
         if (out_code) *out_code = p->exit_code;
@@ -960,7 +974,7 @@ static int stdio_apply_child(const PionStdio *s) {
  * parent returns after exec, so the group holds by then, and a failure is
  * an Err) is signalled as a group by signal_tree(); otherwise only its PID
  * is. `what` prefixes every error message. */
-static void *spawn_core(
+static int64_t spawn_core(
     const char *what,
     const char *const *argv, int32_t argc,
     const char *cwd,
@@ -973,12 +987,12 @@ static void *spawn_core(
 
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, BADARG, "argv must not be empty");
-        return NULL;
+        return 0;
     }
     if (stdio_has_pipe(kinds)) pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     int new_group = (flags & (LAUNCH_NEW_GROUP | LAUNCH_ALWAYS_GROUP)) != 0;
     PionStdio sio;
-    if (!stdio_open(&sio, kinds, paths, 0, err_buf, err_cap)) return NULL;
+    if (!stdio_open(&sio, kinds, paths, 0, err_buf, err_cap)) return 0;
 
     char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
     char **c_envp = c_argv ? build_envp(env_set_keys, env_set_vals, env_set_count,
@@ -996,7 +1010,7 @@ static void *spawn_core(
         free_str_vec(c_envp);
         free_str_vec(c_argv);
         stdio_close(&sio);
-        return NULL;
+        return 0;
     }
 
     const char *child_cwd = (cwd && cwd[0] != '\0') ? cwd : NULL;
@@ -1033,7 +1047,7 @@ static void *spawn_core(
         free_str_vec(c_envp);
         free_str_vec(c_argv);
         stdio_close(&sio);
-        return NULL;
+        return 0;
     }
 
     /* Parent */
@@ -1052,12 +1066,12 @@ static void *spawn_core(
         stdio_close(&sio);
         report_launch_error(err_buf, err_cap, what, fail[0], fail[1], exec_path, child_cwd);
         free(exec_path);
-        return NULL;
+        return 0;
     }
     free(exec_path);
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
-    void *handle = NULL;
+    int64_t handle = 0;
     if (p) {
         pthread_mutex_init(&p->mu, NULL);
         p->refcnt = 1;
@@ -1083,14 +1097,14 @@ static void *spawn_core(
         } else {
             set_err(err_buf, err_cap, OOM, "out of memory");
         }
-        return NULL;
+        return 0;
     }
     return handle;
 }
 
 /* `child_spawn`: stdin, stdout and stderr are pipes and the child always
  * leads its own process group. */
-void *pion_proc_spawn(
+int64_t pion_proc_spawn(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1113,7 +1127,7 @@ void *pion_proc_spawn(
  * signal_tree() then signals the child's PID only (pgid = 0). flags & 1
  * (`new_process_group`): the child leads a new process group and
  * signal_tree() signals that group. */
-void *pion_proc_spawn_inherit(
+int64_t pion_proc_spawn_inherit(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1134,7 +1148,7 @@ void *pion_proc_spawn_inherit(
 
 /* `spawn`: each standard stream as `kinds` says (pipes included);
  * flags & 1 = `new_process_group`. */
-void *pion_proc_spawn2(
+int64_t pion_proc_spawn2(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1153,7 +1167,7 @@ void *pion_proc_spawn2(
                       err_buf, err_cap);
 }
 
-void *pion_proc_pty_spawn(
+int64_t pion_proc_pty_spawn(
     const char *const *argv, int32_t argc,
     int32_t cols, int32_t rows,
     const char *cwd,
@@ -1165,29 +1179,29 @@ void *pion_proc_pty_spawn(
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, BADARG, "argv must not be empty");
-        return NULL;
+        return 0;
     }
     if (cols <= 0 || rows <= 0 || cols > 65535 || rows > 65535) {
         set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
-        return NULL;
+        return 0;
     }
 
     char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
-    if (!c_argv) return NULL;
+    if (!c_argv) return 0;
 
     char **c_envp = build_envp(env_set_keys, env_set_vals, env_set_count,
                                env_unset_keys, env_unset_count, clear_env,
                                err_buf, err_cap);
     if (!c_envp) {
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 
     char *exec_path = resolve_exec_path(c_argv[0], c_envp, clear_env, err_buf, err_cap);
     if (!exec_path) {
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 
     int master = open_pty_master_cloexec();
@@ -1196,7 +1210,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
     /* Our end is non-blocking, so pty_write_timeout / pty_read_timeout can
      * bound a call; the blocking calls wait in poll() on EAGAIN (never a busy
@@ -1210,7 +1224,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 
     char slave_path[256];
@@ -1221,7 +1235,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 #else
     pthread_mutex_lock(&g_ptsname_mu);
@@ -1234,7 +1248,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
     snprintf(slave_path, sizeof(slave_path), "%s", pts);
     pthread_mutex_unlock(&g_ptsname_mu);
@@ -1253,7 +1267,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 
     const char *child_cwd = (cwd && cwd[0] != '\0') ? cwd : NULL;
@@ -1305,7 +1319,7 @@ void *pion_proc_pty_spawn(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
-        return NULL;
+        return 0;
     }
 
     /* Parent */
@@ -1322,7 +1336,7 @@ void *pion_proc_pty_spawn(
         close(master);
         report_launch_error(err_buf, err_cap, "pty_spawn failed", fail[0], fail[1], exec_path, child_cwd);
         free(exec_path);
-        return NULL;
+        return 0;
     }
     free(exec_path);
 
@@ -1333,7 +1347,7 @@ void *pion_proc_pty_spawn(
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         close(master);
         set_err(err_buf, err_cap, OOM, "out of memory");
-        return NULL;
+        return 0;
     }
     pthread_mutex_init(&p->mu, NULL);
     p->refcnt = 1;
@@ -1347,7 +1361,7 @@ void *pion_proc_pty_spawn(
     p->stderr_fd = -1;
     p->pty_fd = master;
 
-    void *handle = slot_register(p);
+    int64_t handle = slot_register(p);
     if (!handle) {
         (void)kill(-pid, SIGKILL);
         int st = 0;
@@ -1356,12 +1370,12 @@ void *pion_proc_pty_spawn(
         pthread_mutex_destroy(&p->mu);
         free(p);
         set_err(err_buf, err_cap, PION_IOERR_OTHER, "too many active child processes");
-        return NULL;
+        return 0;
     }
     return handle;
 }
 
-int32_t pion_proc_pid(void *h) {
+int32_t pion_proc_pid(int64_t h) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     int32_t pid = (int32_t)p->pid;
@@ -1369,7 +1383,73 @@ int32_t pion_proc_pid(void *h) {
     return pid;
 }
 
-int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
+/* Under mu: reserve the fd before dropping the lock. Wake pipes are lazy,
+ * above stderr (zero means absent), and never drained. One byte wakes all
+ * pollers, including those between acquiring the fd and entering poll.
+ * make_pipe_cloexec uses atomic pipe2 or the fork lock around pipe + fcntl. */
+static int prepare_io(int fd, int wake[2]) {
+    if (fd < 0) return 0;
+    if (!wake[0]) {
+        int pair[2];
+#ifdef __linux__
+        /* The non-Linux helper takes this lock itself. */
+        pthread_rwlock_rdlock(&g_fd_fork_rwlock);
+#endif
+        int rc = make_pipe_cloexec(pair);
+#ifdef __linux__
+        pthread_rwlock_unlock(&g_fd_fork_rwlock);
+#endif
+        if (rc < 0) return -1;
+        wake[0] = pair[0];
+        wake[1] = pair[1];
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -1;
+    return (flags & O_NONBLOCK) ? 0 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void finish_close(PionProc *p) {
+    if (p->stdin_closed && !p->writers && p->stdin_fd >= 0) {
+        close(p->stdin_fd);
+        p->stdin_fd = -1;
+    }
+    if (p->closed && !p->readers) {
+        if (p->stdout_fd >= 0) close(p->stdout_fd);
+        if (p->stderr_fd >= 0) close(p->stderr_fd);
+        p->stdout_fd = p->stderr_fd = -1;
+        if (!p->writers && p->pty_fd >= 0) {
+            close(p->pty_fd);
+            p->pty_fd = -1;
+        }
+    }
+}
+
+static void request_close(PionProc *p, int all) {
+    if (!p->stdin_closed) {
+        p->stdin_closed = 1;
+        if (p->wake_in[0]) {
+            while (write(p->wake_in[1], "x", 1) < 0 && errno == EINTR) {}
+        }
+    }
+    if (all && !p->closed) {
+        p->closed = 1;
+        if (p->wake[0]) {
+            while (write(p->wake[1], "x", 1) < 0 && errno == EINTR) {}
+        }
+    }
+    finish_close(p);
+}
+
+static void io_release(PionProc *p, int writing) {
+    pthread_mutex_lock(&p->mu);
+    if (writing) p->writers--;
+    else p->readers--;
+    finish_close(p);
+    pthread_mutex_unlock(&p->mu);
+    proc_release(p);
+}
+
+int32_t pion_proc_read(int64_t h, int32_t stream, uint8_t *buf, int32_t max_bytes,
                        int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     if (!buf || max_bytes <= 0) {
         set_err(err_buf, err_cap, BADARG, "max_bytes must be > 0");
@@ -1391,90 +1471,53 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
     } else if (stream == 1) {
         fd = p->stderr_fd;
     }
+    if (p->closed) fd = -1;
+    if (prepare_io(fd, p->wake) < 0) {
+        int e = errno;
+        pthread_mutex_unlock(&p->mu);
+        set_errno_err(err_buf, err_cap, "preparing read failed", e);
+        proc_release(p);
+        return -2;
+    }
+    if (fd >= 0) p->readers++;
     pthread_mutex_unlock(&p->mu);
-
     if (fd < 0) {
         proc_release(p);
-        return 0; /* EOF on closed stream */
+        return 0;
     }
 
     int64_t deadline = timeout_ms > 0 ? (monotonic_ms() + (int64_t)timeout_ms) : 0;
 
-    while (1) {
-        if (timeout_ms >= 0) {
-            int rem = 0;
-            if (timeout_ms > 0) {
-                int64_t left = deadline - monotonic_ms();
-                if (left <= 0) {
-                    proc_release(p);
-                    return -1; /* Timeout */
-                }
-                rem = left > (int64_t)INT_MAX ? INT_MAX : (int)left;
-            }
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int pr = poll(&pfd, 1, rem);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                set_errno_err(err_buf, err_cap, "poll failed", errno);
-                proc_release(p);
-                return -2;
-            }
-            if (pr == 0) {
-                proc_release(p);
-                return -1; /* Timeout */
-            }
-            if (!(pfd.revents & POLLIN) && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-                proc_release(p);
-                return 0; /* EOF */
-            }
+    int32_t result = -2;
+    for (;;) {
+        int rem = timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t left = deadline - monotonic_ms();
+            if (left <= 0) { result = -1; break; }
+            rem = (int)left;
         }
-
-        ssize_t n = read(fd, buf, (size_t)max_bytes);
-        if (n < 0) {
+        struct pollfd pf[] = {{fd, POLLIN, 0}, {p->wake[0], POLLIN, 0}};
+        int pr = poll(pf, 2, rem);
+        if (pr < 0) {
             if (errno == EINTR) continue;
-            if (is_pty && errno == EIO) {
-                proc_release(p);
-                return 0; /* Linux PTY slave closed -> clean EOF */
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (timeout_ms == 0) {
-                    proc_release(p);
-                    return -1;
-                }
-                if (timeout_ms < 0) {
-                    /* A non-blocking fd (the PTY master) read without a
-                     * deadline: wait for data in poll(), never spin. */
-                    struct pollfd pfd;
-                    pfd.fd = fd;
-                    pfd.events = POLLIN;
-                    pfd.revents = 0;
-                    int pr = poll(&pfd, 1, -1);
-                    if (pr < 0 && errno != EINTR) {
-                        set_errno_err(err_buf, err_cap, "poll failed", errno);
-                        proc_release(p);
-                        return -2;
-                    }
-                    if (pr > 0 && !(pfd.revents & POLLIN) && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-                        proc_release(p);
-                        return 0; /* EOF */
-                    }
-                }
-                continue;
-            }
-            set_errno_err(err_buf, err_cap, "read failed", errno);
-            proc_release(p);
-            return -2;
+            set_errno_err(err_buf, err_cap, "poll failed", errno);
+            break;
         }
-        proc_release(p);
-        return (int32_t)n;
+        if (!pr) { result = -1; break; }
+        if (pf[1].revents || !(pf[0].revents & POLLIN)) { result = 0; break; }
+        ssize_t n = read(fd, buf, (size_t)max_bytes);
+        if (n >= 0) { result = (int32_t)n; break; }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        if (is_pty && errno == EIO) { result = 0; break; }
+        set_errno_err(err_buf, err_cap, "read failed", errno);
+        break;
     }
+    io_release(p, 0);
+    return result;
 }
 
 /* Writes to the child's stdin (a pipe) or to the PTY.
- * stdin pipe (a blocking fd): one write(), retried on EINTR; `timeout_ms`
+ * stdin pipe: poll for space, retry on EINTR or EAGAIN; `timeout_ms`
  * must be < 0 (a deadline is only for a PTY).
  * PTY (the master is non-blocking): poll() comes before every write(), so a
  * hang-up is seen before anything is written. POLLHUP (with or without
@@ -1487,7 +1530,7 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
  * (1..len) without waiting again; no room is a `TimedOut` record.
  * Bytes written before an error or the deadline are returned as the count
  * (the error comes back on the next call). -1 with a record in `err_buf`. */
-int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
+int32_t pion_proc_write_timeout(int64_t h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
                                 char *err_buf, int32_t err_cap) {
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     if (len < 0) {
@@ -1509,31 +1552,23 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
     pthread_mutex_lock(&p->mu);
     int is_pty = p->is_pty;
     int fd = is_pty ? p->pty_fd : p->stdin_fd;
-    pthread_mutex_unlock(&p->mu);
-
-    if (fd < 0) {
-        set_err(err_buf, err_cap, BADARG, is_pty ? "pty is closed" : "stdin is closed");
+    if (p->stdin_closed) fd = -1;
+    if (fd < 0 || (!is_pty && timeout_ms >= 0)) {
+        pthread_mutex_unlock(&p->mu);
+        set_err(err_buf, err_cap, BADARG, fd < 0 ? (is_pty ? "pty is closed" : "stdin is closed") :
+                "a write timeout is only for a PTY");
         proc_release(p);
         return -1;
     }
-    if (!is_pty) {
-        if (timeout_ms >= 0) {
-            set_err(err_buf, err_cap, BADARG, "a write timeout is only for a PTY");
-            proc_release(p);
-            return -1;
-        }
-        for (;;) {
-            ssize_t n = write(fd, buf, (size_t)len);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                set_errno_err(err_buf, err_cap, "write failed", errno);
-                proc_release(p);
-                return -1;
-            }
-            proc_release(p);
-            return (int32_t)n;
-        }
+    if (prepare_io(fd, p->wake_in) < 0) {
+        int e = errno;
+        pthread_mutex_unlock(&p->mu);
+        set_errno_err(err_buf, err_cap, "preparing write failed", e);
+        proc_release(p);
+        return -1;
     }
+    p->writers++;
+    pthread_mutex_unlock(&p->mu);
 
     int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
     int32_t done = 0;
@@ -1550,18 +1585,22 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
                 rem = left <= 0 ? 0 : (left > (int64_t)INT_MAX ? INT_MAX : (int)left);
             }
         }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, rem);
+        struct pollfd pf[] = {{fd, POLLOUT, 0}, {p->wake_in[0], POLLIN, 0}};
+        int pr = poll(pf, 2, rem);
+        if (pr > 0 && pf[1].revents) {
+            err = EPIPE;
+            what = "input is closed";
+            break;
+        }
         if (pr < 0) {
             if (errno == EINTR) continue;
             err = errno;
             what = "poll failed";
             break;
         }
-        if (pfd.revents & POLLHUP) {
+        /* A closed pipe reader can give POLLHUP on Darwin. Let write
+         * report EPIPE there. Only a PTY can accept a write after hangup. */
+        if (is_pty && (pf[0].revents & POLLHUP)) {
             err = EIO;
             what = "write failed: the terminal was hung up";
             break;
@@ -1579,7 +1618,7 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
             what = "write failed";
             break;
         }
-        if (!(pfd.revents & POLLOUT)) {
+        if (!(pf[0].revents & POLLOUT)) {
             /* POLLERR / POLLNVAL and still EAGAIN: never a wait or a loop. */
             err = EIO;
             what = "write failed";
@@ -1593,7 +1632,7 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
             if (timeout_ms == 0 || deadline - monotonic_ms() <= 0) last_look = 1;
         }
     }
-    proc_release(p);
+    io_release(p, 1);
     if (done > 0) return done;
     if (err != 0) {
         set_errno_err(err_buf, err_cap, what, err);
@@ -1603,23 +1642,21 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
     return -1;
 }
 
-int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
+int32_t pion_proc_write(int64_t h, const uint8_t *buf, int32_t len,
                         char *err_buf, int32_t err_cap) {
     return pion_proc_write_timeout(h, buf, len, -1, err_buf, err_cap);
 }
 
-void pion_proc_close_stdin(void *h) {
+void pion_proc_close_stdin(int64_t h) {
     PionProc *p = slot_acquire(h);
     if (!p) return;
     pthread_mutex_lock(&p->mu);
-    int fd = p->stdin_fd;
-    p->stdin_fd = -1;
+    if (!p->is_pty) request_close(p, 0);
     pthread_mutex_unlock(&p->mu);
-    if (fd >= 0) close(fd);
     proc_release(p);
 }
 
-int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
+int32_t pion_proc_pty_resize(int64_t h, int32_t cols, int32_t rows,
                              char *err_buf, int32_t err_cap) {
     if (cols <= 0 || rows <= 0 || cols > 65535 || rows > 65535) {
         set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
@@ -1631,7 +1668,8 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
         return -1;
     }
     pthread_mutex_lock(&p->mu);
-    int fd = p->is_pty ? p->pty_fd : -1;
+    int fd = p->is_pty && !p->closed ? p->pty_fd : -1;
+    if (fd >= 0) p->readers++;
     pthread_mutex_unlock(&p->mu);
     if (fd < 0) {
         set_err(err_buf, err_cap, BADARG, "pty is closed");
@@ -1644,14 +1682,14 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
     ws.ws_row = (unsigned short)rows;
     if (ioctl(fd, TIOCSWINSZ, &ws) != 0) {
         set_errno_err(err_buf, err_cap, "TIOCSWINSZ failed", errno);
-        proc_release(p);
+        io_release(p, 0);
         return -1;
     }
-    proc_release(p);
+    io_release(p, 0);
     return 0;
 }
 
-int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_code,
+int32_t pion_proc_wait(int64_t h, int32_t block, int32_t *out_kind, int32_t *out_code,
                        char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) {
@@ -1666,25 +1704,20 @@ int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_c
     return rc;
 }
 
-int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_signal_tree(int64_t h, int32_t force, char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) {
         return 0; /* already closed */
     }
     pthread_mutex_lock(&p->mu);
-    int reaped = p->reaped;
-    pid_t pgid = p->pgid;
-    pid_t pid = p->pid;
-    pthread_mutex_unlock(&p->mu);
-
-    /* pgid == 0: inherit-mode child sharing the caller's group -> PID only. */
-    if (reaped || (pgid <= 0 && pid <= 0)) {
-        proc_release(p);
-        return 0;
-    }
     int sig = force ? SIGKILL : SIGTERM;
-    if (pion_proc_kill_target(pgid, pid, sig) != 0) {
-        set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
+    pid_t pgid = p->pgid;
+    int failed = !p->reaped && (pgid > 0 || p->pid > 0) &&
+                 pion_proc_kill_target(pgid, p->pid, sig) != 0;
+    int e = errno;
+    pthread_mutex_unlock(&p->mu);
+    if (failed) {
+        set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", e);
         proc_release(p);
         return -1;
     }
@@ -1695,7 +1728,7 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
 /* `child_signal_tree`: `sig` to the child's process group when it leads one
  * (child_spawn, PTY, new_process_group), else to its PID. 0 also when the
  * child was already reaped or nothing is left to signal (ESRCH). */
-int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_signal_tree_sig(int64_t h, int32_t sig, char *err_buf, int32_t err_cap) {
     if (sig < 0 || sig >= NSIG) {
         set_errf(err_buf, err_cap, BADARG, 0, "invalid signal %d", (int)sig);
         return -1;
@@ -1706,16 +1739,13 @@ int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t e
         return -1;
     }
     pthread_mutex_lock(&p->mu);
-    int reaped = p->reaped;
     pid_t pgid = p->pgid;
-    pid_t pid = p->pid;
+    int failed = !p->reaped && (pgid > 0 || p->pid > 0) &&
+                 pion_proc_kill_target(pgid, p->pid, sig) != 0;
+    int e = errno;
     pthread_mutex_unlock(&p->mu);
-    if (reaped || (pgid <= 0 && pid <= 0)) {
-        proc_release(p);
-        return 0;
-    }
-    if (pion_proc_kill_target(pgid, pid, sig) != 0) {
-        set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
+    if (failed) {
+        set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", e);
         proc_release(p);
         return -1;
     }
@@ -1723,8 +1753,8 @@ int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t e
     return 0;
 }
 
-void pion_proc_close(void *h) {
-    uintptr_t raw = (uintptr_t)h;
+void pion_proc_close(int64_t h) {
+    uint64_t raw = (uint64_t)h;
     if (raw == 0) return;
     uint32_t idx1 = (uint32_t)(raw & 0xFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)raw >> 16);
@@ -1743,19 +1773,10 @@ void pion_proc_close(void *h) {
     if (!p) return; /* idempotent */
 
     pthread_mutex_lock(&p->mu);
-    int in_fd = p->stdin_fd; p->stdin_fd = -1;
-    int out_fd = p->stdout_fd; p->stdout_fd = -1;
-    int err_fd = p->stderr_fd; p->stderr_fd = -1;
-    int pty_fd = p->pty_fd; p->pty_fd = -1;
+    request_close(p, 1);
     int reaped = p->reaped;
     pid_t pid = p->pid;
-    p->closed = 1;
     pthread_mutex_unlock(&p->mu);
-
-    if (in_fd >= 0) close(in_fd);
-    if (out_fd >= 0) close(out_fd);
-    if (err_fd >= 0) close(err_fd);
-    if (pty_fd >= 0) close(pty_fd);
 
     if (!reaped && pid > 0) {
         char ignored[64];
@@ -2325,7 +2346,15 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
  * pid_wait_exit) and then reaps with waitpid; polls waitpid with a 1 ms ..
  * 20 ms backoff only where no notification exists. Our unreaped child's PID
  * cannot be reused, so the notification is for this very process. */
-int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
+/* Bind the notifier to this child before another thread can reap it. */
+static int child_notifier(PionProc *p) {
+    pthread_mutex_lock(&p->mu);
+    int fd = p->reaped ? -2 : exit_notifier(p->pid);
+    pthread_mutex_unlock(&p->mu);
+    return fd;
+}
+
+int32_t pion_proc_wait_timeout(int64_t h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
                                char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) {
@@ -2346,7 +2375,7 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
         return rc;
     }
     int64_t deadline = monotonic_ms() + (int64_t)timeout_ms;
-    int nfd = exit_notifier(pid);
+    int nfd = child_notifier(p);
     if (nfd >= 0) {
         int r = wait_notifier(nfd, timeout_ms, deadline);
         int e = errno;
@@ -2389,7 +2418,7 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
  * These two never reap. */
 
 /* 1 when the child was reaped already (its status out), 0 when not. */
-int32_t pion_proc_reaped(void *h, int32_t *out_kind, int32_t *out_code) {
+int32_t pion_proc_reaped(int64_t h, int32_t *out_kind, int32_t *out_code) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     pthread_mutex_lock(&p->mu);
@@ -2426,16 +2455,15 @@ static int exited_noreap(pid_t pid) {
  * notification (pidfd / kqueue NOTE_EXIT) when there is one, else waitid
  * polling with a 1 ms .. 20 ms backoff; NOTE_EXIT can fire a moment before the
  * child is a zombie, so a fired notification is followed by the same polling
- * until waitid sees it. A Child is not Send in Pion, so no other thread can
- * reap through this handle between this wait and the caller's next step. */
+ * until waitid sees it. A concurrent reap publishes the cached status under mu. */
 static int32_t noreap_state(PionProc *p, pid_t pid) {
     pthread_mutex_lock(&p->mu);
-    int reaped = p->reaped;
+    int state = p->reaped ? 1 : exited_noreap(pid);
     pthread_mutex_unlock(&p->mu);
-    return reaped ? 1 : exited_noreap(pid);
+    return state;
 }
 
-int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_wait_exit_noreap(int64_t h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) {
         set_err(err_buf, err_cap, BADARG, "process handle is closed");
@@ -2451,7 +2479,7 @@ int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, i
     }
     int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
     int fired = 0;
-    int nfd = exit_notifier(pid);
+    int nfd = child_notifier(p);
     if (nfd >= 0) {
         int r = wait_notifier(nfd, timeout_ms, deadline);
         int e = errno;
@@ -2516,7 +2544,7 @@ static int fd_readable(int fd) {
 /* child_wait_event's per-child mark: the termination signal std/os recorded
  * is reported at most once per child. `set`: mark it. Returns the mark
  * before the call (-1 for a closed handle). */
-int32_t pion_proc_term_mark(void *h, int32_t set) {
+int32_t pion_proc_term_mark(int64_t h, int32_t set) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     pthread_mutex_lock(&p->mu);
@@ -2527,7 +2555,7 @@ int32_t pion_proc_term_mark(void *h, int32_t set) {
     return was;
 }
 
-int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int64_t notify_fd64,
+int32_t pion_proc_wait_event(int64_t h, int32_t timeout_ms, int64_t term_fd64, int64_t notify_fd64,
                              int32_t *out_kind, int32_t *out_code, char *err_buf, int32_t err_cap) {
     int term_fd = (int)term_fd64, notify_fd = (int)notify_fd64;
     PionProc *p = slot_acquire(h);
@@ -2550,7 +2578,7 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int
         return rc;
     }
     int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
-    int nfd = exit_notifier(pid);
+    int nfd = child_notifier(p);
     if (nfd == -2) {
         rc = reap_now(p, pid, 1, out_kind, out_code, err_buf, err_cap);
         proc_release(p);
@@ -2809,7 +2837,18 @@ int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     return old.sa_handler == SIG_IGN ? 1 : 0;
 }
 
-int32_t pion_proc_test_job_query(void *h, int32_t what) {
+/* Test hook: wait for a read to hold its stream before closing. */
+int32_t pion_proc_test_reading(int64_t h) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return 0;
+    pthread_mutex_lock(&p->mu);
+    int reading = p->readers != 0;
+    pthread_mutex_unlock(&p->mu);
+    proc_release(p);
+    return reading;
+}
+
+int32_t pion_proc_test_job_query(int64_t h, int32_t what) {
     (void)h;
     (void)what;
     return -1;
@@ -2944,10 +2983,9 @@ static size_t comm_want(const PionCommBuf *b, int64_t max_bytes) {
 
 static void comm_close_stdin(PionProc *p) {
     pthread_mutex_lock(&p->mu);
-    int fd = p->stdin_fd;
-    p->stdin_fd = -1;
+    p->writers--;
+    request_close(p, 0);
     pthread_mutex_unlock(&p->mu);
-    if (fd >= 0) close(fd);
 }
 
 /* `pion_proc_communicate` contract (POSIX and Windows alike):
@@ -3021,7 +3059,7 @@ static int comm_read_once(int fd, PionCommBuf *b, int *done, int64_t max_bytes, 
     return 0;
 }
 
-int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
+int32_t pion_proc_communicate(int64_t h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
                               int64_t max_bytes, void *slots, char *err_buf, int32_t err_cap) {
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     if (!slots || in_len < 0 || (in_len > 0 && !in)) {
@@ -3036,22 +3074,29 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     }
     pthread_mutex_lock(&p->mu);
     int is_pty = p->is_pty;
-    int in_fd = p->stdin_fd;
+    int in_fd = p->stdin_closed ? -1 : p->stdin_fd;
     int fds[2] = { p->stdout_fd, p->stderr_fd };
     pid_t pid = p->pid;
     int watch_exit = p->kill_group_on_reap && p->pgid > 0 && !p->reaped;
-    pthread_mutex_unlock(&p->mu);
-    if (is_pty) {
-        set_err(err_buf, err_cap, BADARG, "communicate does not apply to a PTY child");
+    if (is_pty || p->closed || prepare_io(in_fd, p->wake_in) < 0 ||
+        prepare_io(fds[0], p->wake) < 0 || prepare_io(fds[1], p->wake) < 0) {
+        if (is_pty || p->closed) set_err(err_buf, err_cap, BADARG,
+            is_pty ? "communicate does not apply to a PTY child" : "process handle is closed");
+        else set_errno_err(err_buf, err_cap, "preparing pipes failed", errno);
+        pthread_mutex_unlock(&p->mu);
         proc_release(p);
         return -1;
     }
+    p->readers++;
+    if (in_fd >= 0) p->writers++;
+    int wake = (fds[0] >= 0 || fds[1] >= 0) ? p->wake[0] : -1;
+    pthread_mutex_unlock(&p->mu);
     /* kill_group_on_reap: the exit notification (pidfd / kqueue) joins the
      * poll set; where there is none, the wait is cut into 20 ms slices and
      * waitid(WNOWAIT) looks between them. */
     int exit_fd = -1;
     if (watch_exit) {
-        exit_fd = exit_notifier(pid);
+        exit_fd = child_notifier(p);
         if (exit_fd == -2) {
             char ignored[64];
             (void)reap_now(p, pid, 1, NULL, NULL, ignored, (int32_t)sizeof(ignored));
@@ -3070,8 +3115,8 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     int rc = 1;
     int too_large = -1;
     while (rc == 1 && (!done[0] || !done[1] || in_fd >= 0)) {
-        struct pollfd pf[4];
-        int map[4];
+        struct pollfd pf[6];
+        int map[6];
         int n = 0;
         for (int s = 0; s < 2; s++) {
             if (!done[s]) {
@@ -3093,6 +3138,9 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             pf[n].revents = 0;
             map[n++] = 3;
         }
+        int cancel = n;
+        pf[n++] = (struct pollfd){wake, POLLIN, 0};
+        pf[n++] = (struct pollfd){in_fd >= 0 ? p->wake_in[0] : -1, POLLIN, 0};
         int wait = -1;
         if (timeout_ms >= 0) {
             int64_t left = deadline - monotonic_ms();
@@ -3110,7 +3158,7 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             rc = -1;
             break;
         }
-        if (watch_exit && exit_fd < 0 && exited_noreap(pid) != 0) {
+        if (watch_exit && exit_fd < 0 && noreap_state(p, pid) != 0) {
             char ignored[64];
             (void)reap_now(p, pid, 1, NULL, NULL, ignored, (int32_t)sizeof(ignored));
             watch_exit = 0;
@@ -3122,7 +3170,12 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             }
             continue;
         }
-        for (int i = 0; i < n && rc == 1; i++) {
+        if (pf[cancel].revents || pf[cancel + 1].revents) {
+            set_err(err_buf, err_cap, BADARG, "process stream closed");
+            rc = -1;
+            break;
+        }
+        for (int i = 0; i < cancel && rc == 1; i++) {
             short ev = pf[i].revents;
             if (!ev) continue;
             int s = map[i];
@@ -3182,7 +3235,7 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     }
     if (in_fd >= 0) comm_close_stdin(p);
     if (exit_fd >= 0) close(exit_fd);
-    proc_release(p);
+    io_release(p, 0);
     memcpy((uint8_t *)slots + 32, &off, 8);
     if (rc == -1) {
         free(bufs[0].data);
