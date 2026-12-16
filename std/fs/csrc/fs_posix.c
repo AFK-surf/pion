@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "pion_ioerr.h"
+#include "fs_scratch.h"
 #include "fs_list.h"
 
 #ifdef __APPLE__
