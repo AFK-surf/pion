@@ -92,6 +92,7 @@ ln -s ../l2/pionc "$W/l3/pc"              # relative, 3 hops, renamed
   expect "$DOC" "$PREFIX_REAL/lib/libpionrt.a" "doctor resolves rt_lib through symlinks"
   expect "$DOC" "$PREFIX_REAL/share/pion/pion_wasm_rt.mjs" "doctor resolves wasm_rt through symlinks"
   cd "$W"
+  printf 'old file' > "$W/out/sym_app"
   ./l3/pc build -o "$W/out/sym_app" "$PROG"
   [ "$("$W/out/sym_app")" = "p93 ok" ] || fail "binary built by relative-path symlinked pionc"
   # An explicit override still wins over the resolved directory.
@@ -99,6 +100,36 @@ ln -s ../l2/pionc "$W/l3/pc"              # relative, 3 hops, renamed
   expect "$DOC2" '/nonexistent/qbe' "PION_QBE overrides the symlink-resolved qbe"
 )
 echo "p93 symlinked pionc (relative/absolute/3-hop, by path, PATH, relative path): OK"
+
+# Reject directories before compiling, even when the source is invalid.
+ln -s "$W/out" "$W/out_link"
+printf 'invalid source' > "$W/bad.pion"
+reject_dir() {
+  if msg=$("$PIONC" build "$@" 2>&1); then fail "accepted directory: $*"; fi
+  expect "$msg" "$1 destination is an existing directory: $2; specify an output file path" "$1"
+}
+reject_dir -o "$W/app" "$W/app"
+reject_dir -o "$W/out" "$W/bad.pion"
+reject_dir --output "$W/out_link" "$W/bad.pion" --target wasm32
+for flag in --emit-ssa --emit-asm --emit-obj --emit-staticlib --emit-cdylib; do
+  reject_dir "$flag" "$W/out" "$W/bad.pion"
+done
+
+# With --json, -o names a stem. Only the target-suffixed path is a file.
+mkdir "$W/out-wasm32"
+if "$PIONC" build --json --target wasm32 -o "$W/out" "$PROG" > "$W/dir.json" 2> "$W/dir.err"; then
+  fail "accepted a directory for the wasm32 output"
+fi
+python3 - "$W/dir.json" "$W/out-wasm32" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+item, = report["targets"]
+assert not report["ok"] and not item["ok"] and item["path"] == sys.argv[2], report
+assert "-o destination is an existing directory: " + sys.argv[2] in item["output"], report
+assert "specify an output file path" in item["output"], report
+PYTHON
+echo "p93 build output directory checks: OK"
 
 # --- 2) Atomic link ------------------------------------------------------------
 cat > "$W/fakecc" <<'EOF'
@@ -229,13 +260,13 @@ if FAKE_LD_MODE=fail CC="$W/fakecc" "$PIONC" build -o "$W/out/keep" "$PROG" > "$
 fi
 [ "$(cksum < "$W/out/keep")" = "$KEEP_SUM" ] || fail "failed -o link modified the old -o file"
 no_tmp "$W/out" "failed -o link"
-# 2e) ...nor does a -o whose final rename fails (a non-empty directory).
+# 2e) A directory is rejected before the linker runs.
 mkdir -p "$W/out/isdir/sub"
 if "$PIONC" build -o "$W/out/isdir" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build -o <non-empty dir> succeeded"
 fi
 [ -d "$W/out/isdir/sub" ] || fail "-o <dir> clobbered the directory"
-no_tmp "$W/out" "failed -o rename"
+no_tmp "$W/out" "directory at -o"
 echo "p93 failed links (CAS, -o over an old file, -o over a directory): OK"
 
 # 2f) Identical cold links from separate processes are byte-identical (the
