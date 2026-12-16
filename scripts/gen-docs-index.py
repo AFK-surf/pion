@@ -542,6 +542,9 @@ def build() -> tuple[str, dict]:
     # serialize. No totals or per-topic counts in the output (`pionc docs`
     # counts at load time): two changes adding entries in different places
     # then merge to exactly what regenerating would write.
+    # Only elide the summary when @F headers reproduce the exact builtin order.
+    signatures = [e for e in expanded if not e.aliases and e.ref == "§4.2" and e.title.startswith(e.key + "(")]
+    compact_world = [e.key for e in signatures] == wb
     out: list[str] = []
     counts = {t: 0 for t in TOPIC_ORDER}
     for e in ordered:
@@ -554,8 +557,22 @@ def build() -> tuple[str, dict]:
             out.append(f"@S {e.topic}")  # the entries that follow belong to this topic
             cur = e.topic
         al = ",".join(e.aliases) if e.aliases else "-"
-        out.append(f"@E {e.key} {al} {e.ref} {e.title}")
-        out.extend(e.body)
+        if e in signatures:
+            out.append(f"@F {e.title}")
+        elif e.topic == "errors" and not e.aliases and e.key.startswith(("E_", "L_")) and (
+            e.ref != "-" or not e.title.startswith("§")
+        ):
+            ref = "" if e.ref == "-" else e.ref + " "
+            out.append(f"@{e.key} {ref}{e.title}")
+        elif e.topic == "cli" and e.title == "pionc " + e.key:
+            out.append(f"@C {e.key} {al} {e.ref}")
+        else:
+            out.append(f"@E {e.key} {al} {e.ref} {e.title}")
+        if compact_world and e.topic == "world" and e.key == "World":
+            out.extend(e.body[:-1])
+            out.append("@W")
+        else:
+            out.extend(e.body)
     blob = "\n".join(out)
     if "\r" in blob or "\t" in blob:
         raise DocsError("index text must not contain tabs or carriage returns")
