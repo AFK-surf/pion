@@ -900,8 +900,9 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
 /* Transparent huge pages for slab pages, opt-in per process: only `pionc`
  * calls this, from a constructor in runtime/pion_cli.c, before any slab page
  * exists. A short-lived compiler gains from fewer page faults, while a
- * long-lived service keeps the default reservation without MADV_HUGEPAGE so
- * pion_rt_trim() returns exact 8 KiB granules. One slab region of up to 1 GiB
+ * long-lived service uses MADV_NOHUGEPAGE on default reservations to prevent
+ * automatic promotion under transparent_hugepage=always and keep 8 KiB
+ * pion_rt_trim() granularity. One slab region of up to 1 GiB
  * of address space (MAP_NORESERVE; halved down to 8 MiB until the kernel
  * accepts it) is mapped on 2 MiB boundaries, advised MADV_HUGEPAGE and handed
  * over under slab_pages_lock(); pion_slab_grow() carves pages from it
@@ -909,8 +910,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
  * mapped under a finite RLIMIT_AS or unless vm.overcommit_memory reads 0 or 1
  * (mode 2 charges the whole region, again at each fork), and the region is
  * unmapped again when it cannot be trimmed or advised (a kernel without THP)
- * or a reservation is already being carved.
- * Programs that never call this pay nothing: pion_slab_grow() is untouched. */
+ * or a reservation is already being carved. */
 PION_COLD PION_MINSIZE void pion_rt_enable_thp(void) {
     const size_t huge = (size_t)2u << 20;
     struct rlimit rl;
@@ -988,6 +988,9 @@ static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
                 munmap(end, PION_SLAB_CHUNK_BYTES - prefix)) {
                 pion_oom();
             }
+#ifdef MADV_NOHUGEPAGE
+            (void)madvise(aligned, PION_SLAB_MAP_BYTES, MADV_NOHUGEPAGE);
+#endif
             g_slab_vm.map_cur = aligned;
             g_slab_vm.map_end = end;
 #ifdef PION_PROF

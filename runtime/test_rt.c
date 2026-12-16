@@ -12586,8 +12586,9 @@ static void test_slab_subpage_reclaim(void) {
 
 #if defined(__linux__)
 /* VmFlags of the mapping holding `addr` carry `hg` (MADV_HUGEPAGE): 1 = yes,
- * 0 = no, -1 = /proc/self/smaps unreadable (some containers). */
-static int thp_vma_advised(uintptr_t addr, uintptr_t *lo_out) {
+ * 0 = no, -1 = /proc/self/smaps unreadable (some containers). Also report
+ * `nh` (MADV_NOHUGEPAGE) from the same mapping when requested. */
+static int thp_vma_advised(uintptr_t addr, uintptr_t *lo_out, int *nh) {
     FILE *f = fopen("/proc/self/smaps", "r");
     if (!f) return -1;
     char line[512];
@@ -12599,6 +12600,7 @@ static int thp_vma_advised(uintptr_t addr, uintptr_t *lo_out) {
             if (in) *lo_out = lo;
         } else if (in && strncmp(line, "VmFlags:", 8) == 0) {
             hg = strstr(line, " hg") != NULL;
+            if (nh) *nh = strstr(line, " nh") != NULL;
             break;
         }
     }
@@ -12620,7 +12622,8 @@ static int thp_kernel_supported(void) {
 /* test_rt links runtime/pion_cli.c, whose constructor opts the process into
  * transparent huge pages as it does `pionc` (PION_NO_THP=1 opts out): slab
  * reservations land on 2 MiB boundaries advised MADV_HUGEPAGE (no `hg` with
- * PION_NO_THP=1), and either way the 8 KiB granule reclaim of pion_rt_trim()
+ * PION_NO_THP=1, which selects the default reservation marked `nh` where
+ * supported), and either way the 8 KiB granule reclaim of pion_rt_trim()
  * hands pages back and unmaps every page at the end. The `hg` and alignment
  * checks need a THP kernel and a readable /proc/self/smaps; the reclaim runs
  * regardless. Run in a fresh process: `--slab-thp`. */
@@ -12645,15 +12648,20 @@ static void test_slab_thp(void) {
     }
     void *o = pion_alloc_uninit(40, PION_TAG_STRUCT, NULL);
     uintptr_t lo = 0;
-    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)o, &lo) : -1;
+    int nh = 0;
+    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)o, &lo, &nh) : -1;
     if (hg >= 0) {
         assert(hg == want);
+#ifdef MADV_NOHUGEPAGE
+        assert(nh == !want);
+#endif
         if (want) assert((lo & (((uintptr_t)2u << 20) - 1u)) == 0);
     }
     pion_rc_dec(o);
     test_slab_subpage_reclaim();
     printf("[PASS] slab_thp (%s; %s)\n", want ? "constructor on" : "THP off (PION_NO_THP=1, RLIMIT_AS or overcommit)",
-           hg < 0 ? "hg not observable here" : want ? "reservation 2 MiB-aligned, VmFlags hg" : "no hg");
+           hg < 0 ? "VmFlags not observable here" : want ? "reservation 2 MiB-aligned, VmFlags hg" :
+           nh ? "VmFlags nh" : "no hg");
 #else
     printf("[SKIP] slab_thp (Linux only)\n");
 #endif
@@ -12697,7 +12705,7 @@ static void test_slab_thp_rlimit(void) {
         memset(objs[i], i, 40);
     }
     uintptr_t lo = 0;
-    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)objs[0], &lo) : -1;
+    int hg = thp_kernel_supported() ? thp_vma_advised((uintptr_t)objs[0], &lo, NULL) : -1;
     if (hg >= 0) assert(hg == 0);
     for (int i = 0; i < 64; i++) pion_rc_dec(objs[i]);
     pion_rt_allocator_stats(st, 7);
