@@ -2096,6 +2096,8 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
   Retained mode holds managed allocation and retirement hooks during the write so live objects and their stacks agree.
 - **Environment** (read once by `pion_prof_init`, then `unsetenv`'d unless `PION_PROF_INHERIT=1`, so child processes never clobber the parent's output):
   - `PION_PROF_OUT=<path>` — enables profiling; raw profile written via temp file + atomic rename.
+    On native POSIX targets, `%p` expands to the current process ID in decimal and `%%` to a literal `%` in both final and default snapshot paths.
+    Other percent sequences and a trailing `%` are preserved.
   - `PION_PROF_SNAPSHOT_SEC=<N>` (Native POSIX) — with `PION_PROF_OUT`, a background thread calls `pion_prof_snapshot(NULL)` every `N` seconds until flush, including across window resets.
     Positive decimal integers are capped at 86400 seconds.
     Missing, zero or invalid values disable periodic snapshots.
