@@ -1263,13 +1263,29 @@ fn pir_emit_binop(pe : PirEmit, op : String, l : LExpr, r : LExpr, check : Optio
       LLit("int", text, _) => qbe_parse_int64_lit(text) >= 0L
       _ => false
     }
+    // For even signed Ints, division by two is an arithmetic shift even
+    // after wraparound. A product of opposite parities is always even.
+    let even = match l {
+      LBin(kind, a, b, TInt) if kind == "*" || kind == "&" =>
+        (pir_const_i64_of(a).unwrap_or(1L) & 1L) == 0L ||
+        (pir_const_i64_of(b).unwrap_or(1L) & 1L) == 0L ||
+        (kind == "*" && (
+          (match a { LVar(v, TInt) => pir_expr_is_var_plus_odd(b, v); _ => false }) ||
+          (match b { LVar(v, TInt) => pir_expr_is_var_plus_odd(a, v); _ => false })
+        ))
+      LBin("<<", _, sh, TInt) => {
+        let bits = pir_const_i64_of(sh).unwrap_or(0L)
+        bits >= 1L && bits <= 31L
+      }
+      _ => false
+    }
     pir_emit_arith_values(
       pe,
       op,
       lv,
       rv,
       nonneg,
-      pir_expr_is_even_int(l),
+      even,
       rhs,
       op == "*" && pir_is_float_two_lit(l),
       op == "*" && pir_is_float_two_lit(r),
@@ -1809,7 +1825,32 @@ fn pir_emit_pure_builtin(
     return result
   }
   if pir_is_runtime_op_pure(name, args.length()) {
-    return pir_emit_runtime_op_pure(pe, name, args)
+    if name == "Pion.Ptr.null" {
+      return qval("0", TPtr)
+    }
+    if starts_with_str(name, "Pion.CFnPtr.") {
+      let c_sym = slice_str(name, 12, name.length())
+      let r = qbe_tmp(g)
+      qbe_emit3(g, r, " =l copy $", c_sym)
+      return qval(r, TPtr)
+    }
+    if starts_with_str(name, "Pion.Dyn.box:") {
+      let raw_tname = slice_str(name, 13, name.length())
+      let tname = qbe_local_unqual_target(g, raw_tname)
+      let v = pir_emit_expr_owned(pe, args[0])
+      return qbe_box_dyn(g, v, tname)
+    }
+    let temps : Array[(String, Ty)] = []
+    let pv = pir_emit_expr_borrowed(pe, args[0], temps)
+    let rv = if name == "Pion.Ptr.is_null" {
+      let r = qbe_tmp(g)
+      qbe_emit3(g, r, " =l ceql ", pv.reg + ", 0")
+      qval(r, TBool)
+    } else {
+      qval(pv.reg, TInt64)
+    }
+    pir_drop_temps(pe, temps)
+    return rv
   }
   if name == "Pion.Cast" {
     let temps : Array[(String, Ty)] = []
@@ -2577,31 +2618,18 @@ fn pir_emit_pure_builtin(
 }
 
 ///|
-fn pir_emit_heap_tuple_moving(
-  pe : PirEmit,
+fn pir_box_tuple_values(
+  g : QbeGen,
   etys : Array[Ty],
-  elems : Array[LExpr],
+  vals : Array[String],
+  obj_slots : Array[Int],
   ty : Ty,
-  min_depth : Int,
-  moved : Array[(Int, Int)],
 ) -> QbeVal {
-  let g = pe.g
   let n = etys.length()
-  let vals : Array[String] = []
-  let obj_slots : Array[Int] = []
-  let mut i = 0
-  while i < n {
-    let ev = pir_emit_expr_moving(pe, elems[i], min_depth, moved)
-    vals.push(qbe_coerce_val(g, ev, etys[i]))
-    if pir_needs_rc(g, etys[i]) {
-      obj_slots.push(i)
-    }
-    i = i + 1
-  }
   if g.target_wasm && g.live_tparams.length() == 0 && (n == 2 || n == 3 || n == 4) {
     let darg = qbe_slot_drop_arg(g, obj_slots)
     let lslots : Array[String] = []
-    i = 0
+    let mut i = 0
     while i < n {
       lslots.push(qbe_as_l(g, qval(vals[i], etys[i])))
       i = i + 1
@@ -2611,7 +2639,7 @@ fn pir_emit_heap_tuple_moving(
     return qval(obj, ty)
   }
   let obj = qbe_alloc_sret_tuple_box(g, etys)
-  i = 0
+  let mut i = 0
   while i < n {
     let fp = pir_off_ptr(g, obj, i * 8)
     qbe_store_heap_slot(g, vals[i], fp, etys[i])
@@ -2855,33 +2883,6 @@ fn pir_emit_array_lit_owned(pe : PirEmit, elems : Array[LExpr], ty : Ty, min_dep
 }
 
 ///|
-fn pir_collect_str_add_parts(e : LExpr, out : Array[LExpr]) -> Unit {
-  // A long chain is a left spine `((a + b) + c) + ...`: walk it with a loop
-  // (right operands stacked, then emitted in source order) so its length never
-  // becomes recursion depth.
-  let rights : Array[LExpr] = []
-  let mut cur = e
-  while true {
-    match cur {
-      LBin("+", l, r, TString) => {
-        rights.push(r)
-        cur = l
-      }
-      _ => break
-    }
-  }
-  out.push(cur)
-  let mut i = rights.length() - 1
-  while i >= 0 {
-    match rights[i] {
-      LBin("+", _, _, TString) => pir_collect_str_add_parts(rights[i], out)
-      other => out.push(other)
-    }
-    i = i - 1
-  }
-}
-
-///|
 /// Flattens chained `String + String + ...` expressions, folds adjacent string
 /// literals at compile time, drops empty `""` operands, and emits a single
 /// `$pion_str_concat_n` call for `>= 3` runtime parts (`$pion_str_concat_mix`
@@ -2896,7 +2897,25 @@ fn pir_emit_string_add(
 ) -> QbeVal {
   let g = pe.g
   let raw_parts : Array[LExpr] = []
-  pir_collect_str_add_parts(e, raw_parts)
+  // Walk the left spine, stacking right operands in source order even
+  // for nested sums. No recursion on either spine.
+  let pending : Array[LExpr] = []
+  let mut cur = e
+  while true {
+    match cur {
+      LBin("+", l, r, TString) => {
+        pending.push(r)
+        cur = l
+      }
+      _ => {
+        raw_parts.push(cur)
+        match pending.pop() {
+          Some(next) => cur = next
+          None => break
+        }
+      }
+    }
+  }
   let folded : Array[LExpr] = []
   let mut i = 0
   while i < raw_parts.length() {
@@ -3501,7 +3520,21 @@ fn pir_emit_expr_moving(
         }
         None =>
           match ty {
-            TTuple(es) => pir_emit_heap_tuple_moving(pe, es, elems, ty, min_depth, moved)
+            TTuple(etys) => {
+              let n = etys.length()
+              let vals : Array[String] = []
+              let obj_slots : Array[Int] = []
+              let mut i = 0
+              while i < n {
+                let ev = pir_emit_expr_moving(pe, elems[i], min_depth, moved)
+                vals.push(qbe_coerce_val(g, ev, etys[i]))
+                if pir_needs_rc(g, etys[i]) {
+                  obj_slots.push(i)
+                }
+                i = i + 1
+              }
+              pir_box_tuple_values(g, etys, vals, obj_slots, ty)
+            }
             _ => qval("0", ty)
           }
       }
@@ -3965,8 +3998,8 @@ fn pir_emit_container_checked_dp(
   cont_reg : String,
   e1 : LExpr,
   il : String,
-  dp_off : Int,
-  dp_inline : Bool,
+  dp_off~ : Int = 24,
+  dp_inline~ : Bool = false,
 ) -> String {
   let g = pe.g
   let ckey = pir_container_key(e0)
@@ -4007,18 +4040,6 @@ fn pir_emit_container_checked_dp(
         dp
       }
   }
-}
-
-///|
-/// Returns the array data pointer after ensuring `il` is in bounds for `arr_reg`.
-fn pir_emit_arr_checked_dp(
-  pe : PirEmit,
-  e0 : LExpr,
-  arr_reg : String,
-  e1 : LExpr,
-  il : String,
-) -> String {
-  pir_emit_container_checked_dp(pe, e0, arr_reg, e1, il, 24, false)
 }
 
 ///|
@@ -4325,7 +4346,7 @@ fn pir_emit_fallible_builtin(
     let temps : Array[(String, Ty)] = []
     let sreg = if e0_hoisted { "" } else { pir_emit_expr_borrowed(pe, e0, temps).reg }
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let base = pir_emit_container_checked_dp(pe, e0, sreg, e1, il, 8, true)
+    let base = pir_emit_container_checked_dp(pe, e0, sreg, e1, il, dp_off=8, dp_inline=true)
     let ep = qbe_tmp(g)
     let bw = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", base, ", ", il)
@@ -4350,7 +4371,7 @@ fn pir_emit_fallible_builtin(
     let temps : Array[(String, Ty)] = []
     let breg = if e0_hoisted { "" } else { pir_emit_expr_borrowed(pe, e0, temps).reg }
     let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let dp = pir_emit_container_checked_dp(pe, e0, breg, e1, il, 16, false)
+    let dp = pir_emit_container_checked_dp(pe, e0, breg, e1, il, dp_off=16)
     let ep = qbe_tmp(g)
     let bw = qbe_tmp(g)
     let bl = qbe_tmp(g)
@@ -4383,7 +4404,7 @@ fn pir_emit_fallible_builtin(
       qbe_emit_term(g, "hlt")
       qbe_emit_lbl(g, l_rw)
     }
-    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, 16, false)
+    let dp = pir_emit_container_checked_dp(pe, e0, bv.reg, e1, il, dp_off=16)
     let ep = qbe_tmp(g)
     qbe_emit5(g, ep, " =l add ", dp, ", ", il)
     qbe_emit4(g, "storeb ", vw, ", ", ep)
@@ -4412,7 +4433,7 @@ fn pir_emit_fallible_builtin(
         let ep = if g.target_wasm {
           qbe_emit_wasm_arr_ep(g, areg, il, elem, stride)
         } else {
-          let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+          let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
           qbe_emit_arr_elem_addr(g, dp, il, stride)
         }
         qval(qbe_emit_flat_materialize(g, ep, ftys, true), elem)
@@ -4421,7 +4442,7 @@ fn pir_emit_fallible_builtin(
         let vreg = if g.target_wasm {
           qbe_emit_wasm_arr_get(g, areg, il, elem)
         } else {
-          let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+          let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
           let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
           qbe_load_arr_elem(g, ep, elem)
         }
@@ -4462,7 +4483,7 @@ fn pir_emit_fallible_builtin(
         let ep = if g.target_wasm {
           qbe_emit_wasm_arr_ep(g, areg, il, elem, stride)
         } else {
-          let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+          let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
           qbe_emit_arr_elem_addr(g, dp, il, stride)
         }
         match e2 {
@@ -4494,7 +4515,7 @@ fn pir_emit_fallible_builtin(
           let ep = if g.target_wasm {
             qbe_emit_wasm_arr_ep(g, areg, il, elem, 0)
           } else {
-            let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+            let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
             qbe_emit_arr_ep_ty(g, dp, il, elem)
           }
           qbe_emit4(g, "storeb ", vw, ", ", ep)
@@ -4504,7 +4525,7 @@ fn pir_emit_fallible_builtin(
           let ep = if g.target_wasm {
             qbe_emit_wasm_arr_ep(g, areg, il, elem, 0)
           } else {
-            let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+            let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
             qbe_emit_arr_ep_ty(g, dp, il, elem)
           }
           qbe_store_arr_elem(g, vc, ep, elem)
@@ -4949,8 +4970,32 @@ fn pir_emit_ret_epis(pe : PirEmit, is_void : Bool, ret_abi_ty : Ty) -> Unit {
 }
 
 ///|
+/// Emits `ret_e` in tail-return position, recursively forwarding `LIte(c, t, el)`
+/// directly into per-branch `pir_emit_return_expr` so each branch moves locals
+/// from enclosing scopes (`Tree::live_node_at`: 0 redundant RC) and writes
+/// `%__sret` tuples directly without heap boxing.
 fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
   let g = pe.g
+  match ret_e {
+    Some(LIte(c, t, el, ty)) if pe.is_sret ||
+      (pir_needs_rc(g, ty) && !pir_ite_is_int_switch_cand(pe, c, el)) => {
+      let ctemps : Array[(String, Ty)] = []
+      let cv = pir_emit_expr_borrowed(pe, c, ctemps)
+      let cw = qbe_tmp(g)
+      qbe_emit3(g, cw, " =w copy ", cv.reg)
+      pir_drop_temps(pe, ctemps)
+      let l_then = qbe_lbl(g, "pir_rite_t")
+      let l_else = qbe_lbl(g, "pir_rite_e")
+      qbe_emit_term_jnz(g, cw, l_then, l_else)
+      qbe_emit_lbl(g, l_then)
+      pir_emit_return_expr(pe, Some(t))
+      qbe_emit_lbl(g, l_else)
+      pir_emit_return_expr(pe, Some(el))
+      g.block_term = true
+      return
+    }
+    _ => ()
+  }
   let ret_ty = pe.lfn.ret_ty
   let moved : Array[(Int, Int)] = []
   if pe.is_sret {
@@ -5626,7 +5671,7 @@ fn pir_emit_block_into_tuple_slots(
         inner_tmp.length() > 0 &&
         es2.length() == etys.length() &&
         !pe.mut_vars.contains(inner_tmp) && !g.boxed_mut_vars.contains(inner_tmp) => {
-        if !pir_stmts_mention_upto(blk.stmts, n - 1, inner_tmp) {
+        if !pir_block_mentions_from(blk.stmts, 0, None, inner_tmp, limit=n - 1) {
           let flat_cleanup : Array[String] = []
           let eph_cleanup : Array[String] = []
           let tl_mark = g.tl_regs.length()
@@ -5647,7 +5692,7 @@ fn pir_emit_block_into_tuple_slots(
   // `let t = (...); t` (e.g. an inlined arm's tail) writes the slots in place too.
   let (lim, tail) = match (if n > 0 { blk.stmts[n - 1] } else { LSBreak }, blk.tail) {
     (LSLet(t, _, LTuple(el, tt)), Some(LVar(tn, _))) if tn == t && !pe.mut_vars.contains(t) &&
-      !g.boxed_mut_vars.contains(t) && !pir_stmts_mention_upto(blk.stmts, n - 1, t) => (n - 1, Some(LTuple(el, tt)))
+      !g.boxed_mut_vars.contains(t) && !pir_block_mentions_from(blk.stmts, 0, None, t, limit=n - 1) => (n - 1, Some(LTuple(el, tt)))
     _ => (-1, blk.tail)
   }
   let flat_cleanup : Array[String] = []
@@ -5991,7 +6036,7 @@ fn pir_emit_flat_arr_ep(
   if g.target_wasm {
     qbe_emit_wasm_arr_ep(g, areg, il, flat_ty, stride)
   } else {
-    qbe_emit_arr_elem_addr(g, pir_emit_arr_checked_dp(pe, e0, areg, e1, il), il, stride)
+    qbe_emit_arr_elem_addr(g, pir_emit_container_checked_dp(pe, e0, areg, e1, il), il, stride)
   }
 }
 
@@ -6019,7 +6064,7 @@ fn pir_emit_borrowed_arr_get(
   let vreg = if g.target_wasm {
     qbe_emit_wasm_arr_get(g, areg, il, elem)
   } else {
-    let dp = pir_emit_arr_checked_dp(pe, e0, areg, e1, il)
+    let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
     let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
     qbe_load_arr_elem(g, ep, elem)
   }
@@ -6180,7 +6225,7 @@ fn pir_emit_stmts_seq(
                       (AVal(darr), AVal(didx), AVal(LVar(vn, _))) if vn == tmp &&
                         !l_expr_mentions(darr, tmp) &&
                         !l_expr_mentions(didx, tmp) => {
-                        pir_emit_flat_arr_copy(pe, args, darr, didx, flat_ty, ftys)
+                        pir_emit_flat_arr_copy(pe, args, sargs2, flat_ty, ftys)
                         did_flat_peep = true
                         i = i + 2
                       }
@@ -7178,7 +7223,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           qbe_emit_term2(g, "jmp ", g.inline_ret_lbl)
         }
       } else {
-        pir_emit_tail_return_expr_opt(pe, Some(e))
+        pir_emit_return_expr(pe, Some(e))
       }
     LSAssert(cond, msg, sp) =>
       if !g.release {
@@ -8461,9 +8506,19 @@ fn pir_try_emit_while_bce(
   let mut step_idx = last_idx
   let mut const_step = 0L
   while step_idx >= 0 {
-    const_step = pir_stmt_is_iv_const_step(wm.wbody.stmts[step_idx], iv)
-    if const_step > 0L { break }
     match wm.wbody.stmts[step_idx] {
+      LSAssign(lhs, LBin("+", a, b, _)) if lhs == iv => {
+        let step = match (a, b) {
+          (LVar(vn, _), r) if vn == iv => pir_const_i64_of(r)
+          (l, LVar(vn, _)) if vn == iv => pir_const_i64_of(l)
+          _ => None
+        }
+        match step {
+          Some(v) if v >= 1L && v <= 2147483647L => const_step = v
+          _ => return false
+        }
+        break
+      }
       LSAssign(other, expr) if other != iv && !l_expr_mentions(expr, iv) => step_idx = step_idx - 1
       _ => break
     }
@@ -8584,8 +8639,23 @@ fn pir_try_emit_while_bce(
     if gd.width > 0L { has_range = true }
   }
   if !has_range { return false }
-  let mut static_proven = const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L &&
-    bound_arr.length() > 0 && pir_iv_is_nonneg_before(outer_stmts, outer_idx, iv)
+  // Prove a non-negative Int initializer within 16 straight-line statements.
+  // Any intervening write or control flow invalidates the proof.
+  let mut static_proven = false
+  if const_step == 1L && !cond_is_le && cond_k == 0L && rhs_adj == 0L && bound_arr.length() > 0 {
+    let mut k = outer_idx - 1
+    while k >= 0 && outer_idx - k <= 16 {
+      match outer_stmts[k] {
+        LSLet(n, TInt, LLit("int", raw, _)) | LSAssign(n, LLit("int", raw, _)) if n == iv => {
+          let v = qbe_parse_int64_lit(raw)
+          static_proven = v >= 0L && v <= 2147483647L
+          break
+        }
+        st => if pir_flat_stmt_writes_var(st, iv) { break }
+      }
+      k = k - 1
+    }
+  }
   if static_proven {
     let mut sgi = 0
     while sgi < guards.length() {
