@@ -6235,8 +6235,9 @@ fn pir_emit_stmts_seq(
               }
               // Multi-statement scalar replacement: if `tmp` is only ever field-projected
               // across the rest of the block (e.g. `let fm = funcs[arg]; ... fm.nparams ...`),
-              // load only its accessed fields into SSA regs once right here (0 `flat_unbox`,
-              // UAF-safe even if the array is mutated later).
+              // load only its accessed fields into SSA regs once right here (0 `flat_unbox`).
+              // RC fields are retained unless `ArrElemObj` certifies that no element release
+              // or root write reaches their last use (buffer growth only moves slots).
               if !did_flat_peep {
                 let used_fields : Map[String, Bool] = Map([])
                 let budget : Array[Int] = [PIR_FIELD_USE_VISIT_BUDGET]
@@ -6245,17 +6246,28 @@ fn pir_emit_stmts_seq(
                 let in_tail = last_u == stmts.length()
                 let end_idx = if in_tail { last_u } else { last_u + 1 }
                 if last_u < 0 || pir_collect_field_uses_block(stmts, i + 1, end_idx, if in_tail { tail } else { None }, tmp, used_fields, budget) {
+                  let fnames = qbe_flat_elem_names(g, flat_ty)
+                  let mut has_rc = false
+                  let mut fi = 0
+                  while fi < fnames.length() {
+                    has_rc = has_rc || (used_fields.contains(fnames[fi]) && pir_needs_rc(g, ftys[fi]))
+                    fi = fi + 1
+                  }
+                  let mut borrow = has_rc && (match args[0] {
+                    AVal(ae) => borrow_cert_pin_and_verify(pe, stmts, i, limit, tail, tmp, ae, ArrElemObj(0), Some(l_elem_ty(l_expr_ty(ae))), mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve
+                    AMut(_) => false
+                  })
                   let arr_temps : Array[(String, Ty)] = []
                   let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
-                  let fnames = qbe_flat_elem_names(g, flat_ty)
-                  let mut fi = 0
+                  borrow = borrow && arr_temps.length() == 0
+                  fi = 0
                   while fi < fnames.length() {
                     let fnm = fnames[fi]
                     if used_fields.contains(fnm) {
                       let fp = if fi == 0 { ep } else { let t = qbe_tmp(g); qbe_emit5(g, t, " =l add ", ep, ", ", (fi * 8).to_string()); t }
                       let fty = ftys[fi]
                       let freg = qbe_load_heap_slot(g, fp, fty)
-                      if pir_needs_rc(g, fty) {
+                      if !borrow && pir_needs_rc(g, fty) {
                         qbe_rc_inc(g, freg, fty)
                         if pe.rc_scopes.length() > 0 && freg != "0" && !g.immortal_regs.contains(freg) {
                           pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ff_" + tmp + "_" + fnm, ty: fty, is_slot: false, reg_or_slot: freg })
