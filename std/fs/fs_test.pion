@@ -3055,3 +3055,119 @@ test "disk_free: dir and regular file succeed, file/ is NotADirectory, missing i
   }
   must(remove_all_impl(root), "cleanup")
 }
+
+test "positioned I/O preserves the cursor across short reads, EOF and errors" (w : World) {
+  let root = w_root(w, "position")
+  let p = join(root, "data")
+  let f = must(open(w, p, OpenOptions::{ ..open_options(), write: true, create: true }), "create")
+  check(c_test_make_sparse(f.handle) == 0, "sparse")
+  let far = 4294967296L + 19L
+  must(write_str(w, f, "abc"), "prefix")
+  let buf = Bytes::new(5)
+  check(must(write_at(w, f, far, "hi".to_bytes()), "write_at") == 2, "written")
+  check(must(seek(w, f, 0L, Whence::Current), "tell") == 3L, "write cursor")
+  check(must(read_at(w, f, far, buf), "read_at") == 2 && buf.slice(0, 2).to_string() == "hi", "short read")
+  check(must(read_at(w, f, far + 2L, buf), "eof") == 0, "EOF")
+  check(must(read_at(w, f, 0L, Bytes::new(0)), "empty") == 0, "empty read")
+  check(must(write_at(w, f, 0L, Bytes::new(0)), "empty") == 0, "empty write")
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(read_at(w, f, -1L, buf), inv, "negative read")
+  let _ = must_kind(write_at(w, f, -1L, buf), inv, "negative write")
+  check(must(seek(w, f, 0L, Whence::Current), "tell") == 3L, "read cursor")
+  must(close(w, f), "close")
+  let _ = must_kind(read_at(w, f, 0L, buf), inv, "closed read")
+  let _ = must_kind(write_at(w, f, 0L, buf), inv, "closed write")
+  let a = must(open_append(w, p), "append")
+  let _ = must_kind(write_at(w, a, 0L, buf), inv, "append")
+  must(close(w, a), "close")
+  let r = must(open_read(w, p), "read only")
+  check(write_at(w, r, 7L, buf) is Err(_), "read only")
+  check(must(seek(w, r, 0L, Whence::Current), "tell") == 0L, "failed write cursor")
+  must(close(w, r), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "hard links share content and unsorted listings keep entry types" (w : World) {
+  let root = w_root(w, "entries")
+  let a = join(root, "z")
+  let b = join(root, "é")
+  let missing = join(root, "missing")
+  w_write(w, a, "before")
+  must(hard_link(w, a, b), "link")
+  let _ = must_kind(hard_link(w, a, b), ioerr::ErrorKind::AlreadyExists, "duplicate")
+  let _ = must_kind(hard_link(w, missing, join(root, "other")), ioerr::ErrorKind::NotFound, "missing")
+  let _ = must_kind(hard_link(w, a, ""), ioerr::ErrorKind::InvalidInput, "empty")
+  w_write(w, b, "after")
+  check(w_read_all(w, a) == "after", "same file")
+  let d = join(root, "dir")
+  let _ = must(create_dir(w, d), "mkdir")
+  let es = must(read_dir_unsorted(w, root), "entries")
+  check(es.length() == 3, "all names")
+  for expected in must(read_dir(w, root), "sorted") {
+    let mut found = false
+    for e in es {
+      if e.name == expected.name && kind_name(e.kind) == kind_name(expected.kind) {
+        found = true
+      }
+    }
+    check(found, expected.name)
+  }
+  check(must(read_dir_unsorted(w, d), "empty").length() == 0, "empty")
+  let _ = must_kind(read_dir_unsorted(w, missing), ioerr::ErrorKind::NotFound, "missing")
+  if !is_windows() {
+    let l = join(root, "link")
+    must(symlink(w, a, l), "symlink")
+    must(hard_link(w, l, missing), "link symlink")
+    check(kind_name(must(lstat(w, missing), "lstat").kind) == "link", "source symlink preserved")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "utimes_nofollow_now leaves the symlink target untouched" (w : World) {
+  let root = w_root(w, "touch")
+  let p = join(root, "target")
+  let l = join(root, "link")
+  w_write(w, p, "data")
+  let old = 1500000000000L
+  must(set_times(w, p, old, old), "backdate")
+  must(utimes_nofollow_now(w, p), "touch")
+  check(must(stat(w, p), "stat").mtime_ms > old, "updated")
+  must(set_times(w, p, old, old), "backdate")
+  let _ = must_kind(utimes_nofollow_now(w, l), ioerr::ErrorKind::NotFound, "missing")
+  if mklink(p, l) {
+    must(utimes_nofollow_now(w, l), "touch link")
+    check(must(stat(w, p), "target").mtime_ms == old, "target unchanged")
+    must(remove_file(w, p), "remove target")
+    must(utimes_nofollow_now(w, l), "touch dangling link")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "whole locks conflict with byte locks and release on unlock or close" (w : World) {
+  let root = w_root(w, "whole")
+  let p = join(root, "lock")
+  w_write(w, p, "abc")
+  let a = must(open_read(w, p), "a")
+  let b = must(open_read(w, p), "b")
+  let buf = Bytes::new(1)
+  must(lock(w, a), "byte")
+  check(!must(try_lock_whole(w, b), "busy"), "byte blocks whole")
+  check(must(read_at(w, b, 2L, buf), "byte two") == 1, "legacy range unchanged")
+  must(unlock(w, a), "byte unlock")
+  must(lock_whole(w, a), "whole")
+  check(!must(try_lock(w, b), "busy"), "whole blocks byte")
+  check(!must(try_lock_whole(w, b), "busy"), "whole blocks whole")
+  if is_windows() {
+    check(read_at(w, b, 2L, buf) is Err(_), "whole blocks later bytes")
+    // Windows permits a shared range over our own exclusive lock. Both
+    // successful acquisitions must be released by the same unlock.
+    let _ = must(try_lock_shared(w, a), "overlapping shared range")
+  }
+  must(unlock(w, a), "whole unlock")
+  check(must(try_lock_whole(w, b), "lock b"), "whole released")
+  must(close(w, b), "close b")
+  check(must(try_lock_whole(w, a), "lock a"), "close releases")
+  must(close(w, a), "close a")
+  let _ = must_kind(try_lock_whole(w, a), ioerr::ErrorKind::InvalidInput, "closed")
+  must(remove_all(w, root), "cleanup")
+}

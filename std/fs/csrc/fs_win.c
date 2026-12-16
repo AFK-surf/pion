@@ -396,6 +396,35 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
     return (int32_t)got;
 }
 
+/* The File is non-Send. Windows synchronous handles advance even for
+ * OVERLAPPED offsets, so restore the cursor before returning on either path. */
+int32_t pion_fs_std_io_at(int64_t h, int64_t offset, void *buf, int32_t len, int32_t writing,
+                           char *err_buf, int32_t err_cap) {
+    LARGE_INTEGER zero = {0}, saved;
+    HANDLE file = to_handle(h);
+    if (!SetFilePointerEx(file, zero, &saved, FILE_CURRENT)) {
+        set_win_err(err_buf, err_cap, "get position failed", GetLastError());
+        return -1;
+    }
+    OVERLAPPED ov = {0};
+    ov.Offset = (DWORD)offset;
+    ov.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
+    DWORD n = 0;
+    BOOL ok = writing ? WriteFile(file, buf, (DWORD)len, &n, &ov)
+                      : ReadFile(file, buf, (DWORD)len, &n, &ov);
+    DWORD e = ok ? 0 : GetLastError();
+    if (!SetFilePointerEx(file, saved, NULL, FILE_BEGIN)) {
+        set_win_err(err_buf, err_cap, "restore position failed", GetLastError());
+        return -1;
+    }
+    if (!ok) {
+        if (!writing && e == ERROR_HANDLE_EOF) return 0;
+        set_win_err(err_buf, err_cap, writing ? "WriteFile failed" : "ReadFile failed", e);
+        return -1;
+    }
+    return (int32_t)n;
+}
+
 int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write: file is closed");
@@ -447,13 +476,23 @@ int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
     return 0;
 }
 
-int32_t pion_fs_std_close(int64_t h, char *err_buf, int32_t err_cap) {
+static DWORD unlock_ranges(int64_t h, int32_t ranges) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    DWORD e = 0;
+    if ((ranges & 1) && !UnlockFileEx(to_handle(h), 0, 1, 0, &ov)) e = GetLastError();
+    if ((ranges & 2) && !UnlockFileEx(to_handle(h), 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD other = GetLastError();
+        if (other != ERROR_NOT_LOCKED) e = other;
+    }
+    return e == ERROR_NOT_LOCKED ? ERROR_SUCCESS : e;
+}
+
+int32_t pion_fs_std_close(int64_t h, int32_t ranges, char *err_buf, int32_t err_cap) {
     if (h < 0) return 0;
     /* Windows may release the locks of a closed handle lazily: drop ours
      * first so the next holder gets it at once (ERROR_NOT_LOCKED is fine). */
-    OVERLAPPED ov;
-    memset(&ov, 0, sizeof ov);
-    (void)UnlockFileEx(to_handle(h), 0, 1, 0, &ov);
+    (void)unlock_ranges(h, ranges);
     if (!CloseHandle(to_handle(h))) {
         set_win_err(err_buf, err_cap, "CloseHandle failed", GetLastError());
         return -1;
@@ -760,19 +799,27 @@ static int ms_to_filetime(int64_t ms, FILETIME *ft) {
     return 1;
 }
 
-int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
-                              char *err_buf, int32_t err_cap) {
-    WCHAR *wp = wpath(path, len, err_buf, err_cap);
-    if (!wp) return -1;
-    FILETIME aft, mft;
-    if (!ms_to_filetime(atime_ms, &aft) || !ms_to_filetime(mtime_ms, &mft)) {
-        free(wp);
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
+int32_t pion_fs_std_hard_link(const char *src, int32_t slen, const char *dst, int32_t dlen,
+                               char *err_buf, int32_t err_cap) {
+    WCHAR *s = wpath(src, slen, err_buf, err_cap);
+    if (!s) return -1;
+    WCHAR *d = wpath(dst, dlen, err_buf, err_cap);
+    if (!d) {
+        free(s);
         return -1;
     }
+    BOOL ok = CreateHardLinkW(d, s, NULL);
+    if (!ok) set_win_err(err_buf, err_cap, "CreateHardLinkW failed", GetLastError());
+    free(d);
+    free(s);
+    return ok ? 0 : -1;
+}
+
+static int32_t set_path_times(WCHAR *wp, FILETIME aft, FILETIME mft, DWORD flags,
+                              char *err_buf, int32_t err_cap) {
     HANDLE h = CreateFileW(wp, FILE_WRITE_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "open failed", e);
@@ -789,6 +836,27 @@ int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, i
         return -1;
     }
     return 0;
+}
+
+int32_t pion_fs_std_utimes_nofollow_now(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return set_path_times(wp, now, now, FILE_FLAG_OPEN_REPARSE_POINT, err_buf, err_cap);
+}
+
+int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
+                              char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return -1;
+    FILETIME aft, mft;
+    if (!ms_to_filetime(atime_ms, &aft) || !ms_to_filetime(mtime_ms, &mft)) {
+        free(wp);
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
+        return -1;
+    }
+    return set_path_times(wp, aft, mft, 0, err_buf, err_cap);
 }
 
 static int64_t clamp_u64_i64(uint64_t v) {
@@ -937,7 +1005,7 @@ static int is_dot(const WCHAR *n) {
     return n[0] == L'.' && (n[1] == L'\0' || (n[1] == L'.' && n[2] == L'\0'));
 }
 
-char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
+char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return NULL;
@@ -1011,7 +1079,7 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
     FindClose(fh);
     char *out = NULL;
     if (!fail) {
-        qsort(ents, n, sizeof(DirEnt), dirent_cmp);
+        if (sorted && n > 1) qsort(ents, n, sizeof(DirEnt), dirent_cmp);
         out = (char *)malloc(bytes);
         if (!out) fail = 1;
     }
@@ -1434,10 +1502,10 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
 
 /* ---- advisory locks ---------------------------------------------------- */
 
-/* `LockFileEx` on byte 0 (the `pion_fs_trylock` range); the kernel releases
+/* `LockFileEx` on byte 0 (range 1) or the entire file (range 2); the kernel releases
  * it when the handle closes or the holder dies. 0 acquired, 1 held by
  * someone else (non-blocking only), -1 error. */
-int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
+int32_t pion_fs_std_lock(int64_t h, int32_t ranges, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock: file is closed");
         return -1;
@@ -1445,23 +1513,20 @@ int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
     DWORD fl = (shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-    if (LockFileEx(to_handle(h), fl, 0, 1, 0, &ov)) return 0;
+    if (LockFileEx(to_handle(h), fl, 0, ranges == 2 ? MAXDWORD : 1, ranges == 2 ? MAXDWORD : 0, &ov)) return 0;
     DWORD e = GetLastError();
     if (nonblock && (e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING)) return 1;
     set_win_err(err_buf, err_cap, "LockFileEx failed", e);
     return -1;
 }
 
-int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
+int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err_cap) {
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "unlock: file is closed");
         return -1;
     }
-    OVERLAPPED ov;
-    memset(&ov, 0, sizeof ov);
-    if (!UnlockFileEx(to_handle(h), 0, 1, 0, &ov)) {
-        DWORD e = GetLastError();
-        if (e == ERROR_NOT_LOCKED) return 0;
+    DWORD e = unlock_ranges(h, ranges);
+    if (e) {
         set_win_err(err_buf, err_cap, "UnlockFileEx failed", e);
         return -1;
     }
