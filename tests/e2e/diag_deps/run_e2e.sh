@@ -279,8 +279,14 @@ bad = [(s["pkg"], s["name"]) for s in d["top_symbols"]
        if s["pkg"] in ("<runtime>", "<root>", "<external>") and base(s["name"]) in names]
 assert not bad, "std C glue outside its package: %s" % bad[:10]
 pk = {p["pkg"]: p["code_bytes"] for p in d["packages"]}
-# Closures go to the package of the function that defines them.
-clo = [(s["pkg"], s["name"]) for s in d["top_symbols"] if "pion_clo_" in s["name"]]
+# Only content-addressed closure bodies lack a unique defining package.
+clo, shared = [], []
+for s in d["top_symbols"]:
+    name = s["name"]
+    if "pion_clo_" in name:
+        bucket = shared if re.fullmatch(r"pion_clo_h[0-9a-f]{32}", name) else clo
+        bucket.append((s["pkg"], name))
+assert shared and all(p == "<synthetic>" for p, _ in shared), shared
 assert clo and not [c for c in clo if c[0].startswith("<")], "closures without their package: %s" % clo
 assert any(p.startswith("fetch__") for p, _ in clo) and any(p == "glue" for p, _ in clo), clo
 # (std/ioerr's C helpers are static inline: GCC may inline every copy.)
