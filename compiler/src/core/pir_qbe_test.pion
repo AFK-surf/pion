@@ -6382,3 +6382,81 @@ test "pir counted loop terminal calls and header lifetime" {
     assert_true(body >= 0 && !f.contains("@wh_fast_") && f.slice(body, f.length()).contains(" =l loadl %p0") && f.contains("pion_panic_oob"), "must reload header and check bounds:\n" + f)
   }
 }
+
+///|
+test "pir_concrete_impl_and_private_mono_guard" {
+  let src =
+    #|pub trait MapKey {
+    #|  fn key_hash(self : Self) -> Int
+    #|  fn key_eq(self : Self, other : Self) -> Bool
+    #|}
+    #|impl MapKey for Int {
+    #|  fn key_hash(self : Int) -> Int { self * 31 }
+    #|  fn key_eq(self : Int, other : Int) -> Bool { self == other }
+    #|}
+    #|pub fn probe[K : MapKey](k : K) -> Int { if k.key_eq(k) { k.key_hash() } else { 0 } }
+    #|pub fn local(k : Int) -> Int { probe(k) }
+    #|pub struct Deque[T] { value : T; mut size : Int }
+    #|fn Deque::check_write[T](self : Deque[T]) -> Unit {
+    #|  if self.size < 0 { panic("invalid size") }
+    #|}
+    #|pub fn Deque::push_back[T](self : Deque[T], x : T) -> Unit {
+    #|  self.check_write()
+    #|  self.size = self.size + 1
+    #|}
+    #|fn hidden(n : Int) -> Int { n + 7 }
+    #|fn blocked[T](q : Deque[T]) -> Int { hidden(q.size) }
+    #|pub fn indirect[T : MapKey](q : Deque[T]) -> Int { blocked(q) + q.value.key_hash() }
+    #|pub struct Cell { mut n : Int }
+    #|pub trait Change { fn change(self : Self) -> Unit }
+    #|impl Change for Cell { fn change(self : Cell) -> Unit { self.n = 1 } }
+  let lib = check_source_files_with_imports("keys", ["keys.pion"], [src], [], true)
+  assert_true(lib.diagnostics.length() == 0, check_result_to_json(lib.diagnostics))
+  let g = qbe_new(lib.tc, true, false)
+  let lg = pir_get_lg(g)
+  let hash = "implfn:keys|keys::MapKey|Int|key_hash"
+  let write = "implfn:keys|keys::Change|keys::Cell|change"
+  assert_eq(borrow_oi_rel(g, lg, hash).length(), 0)
+  assert_true(borrow_oi_rel(g, lg, write).length() > 0, "field write lost")
+  assert_true(borrow_oi_is_top(borrow_oi_xpkg_eff(lib.tc, "impl:Change::Cell::change")), "missing effect must be opaque")
+  let app_src =
+    #|import "keys"
+    #|pub fn run(k : Int, q : keys::Deque[Int]) -> Int {
+    #|  q.push_back(k)
+    #|  keys::probe(k) + keys::indirect(q)
+    #|}
+  let app = check_source_files_with_imports("usekeys", ["app.pion"], [app_src], [imported_pkg_new("keys", lib.tc)], true)
+  assert_true(app.diagnostics.length() == 0, check_result_to_json(app.diagnostics))
+  let ag = qbe_new(app.tc, true, false)
+  ag.mono_pkg = "keys"
+  let alg = pir_get_lg(ag)
+  let ctx = pir_new_inline_ctx_for_block(ag, alg, LBlock::{ stmts: [], tail: None }, [], [])
+  let key = "fn:keys::blocked"
+  match pir_lookup_citem_fn(ag, alg, key) {
+    Some((_, _, tc, fi)) => {
+      let view = XpkgSymView::{ pkg_syms: None, tc: Some(tc) }
+      assert_true(!xpkg_stmts_link_safe_ex(view, fi.decl.body, ["q"], false), "private dependency")
+      assert_true(pir_get_inline_cand_in(ctx, key, [TInt], Map([])) is None, "unsafe candidate")
+    }
+    None => assert_true(false, "missing private helper")
+  }
+  for wasm in [false, true] {
+    let dev = emit_qbe_package_multi_for_target(lib.pkg, lib.tc, false, false, [], wasm).ssa
+    let probe = j2_extract_fn(dev, "function w $pion_pkg_keys_fn_probe__mono_")
+    assert_true(probe.contains("call $pion_pkg_keys_impl_MapKey_Int_key_hash(") &&
+      probe.contains("call $pion_pkg_keys_impl_MapKey_Int_key_eq("), probe)
+    let local = emit_qbe_package_multi_for_target(lib.pkg, lib.tc, true, false, [], wasm).ssa
+    let remote = emit_qbe_package_multi_for_target(app.pkg, app.tc, true, false, ["keys"], wasm).ssa
+    for ssa in [local, remote] {
+      let start = p18_find_from(ssa, "function w $pion_pkg_keys_fn_probe__mono_", 0)
+      assert_true(start >= 0, ssa)
+      let body = slice_str(ssa, start, p18_find_from(ssa, "\n}", start))
+      assert_true(body.contains("mul ") && body.contains("ceqw ") && !body.contains("call $pion_pkg_keys_impl_"), body)
+    }
+    assert_true(!remote.contains("call $pion_pkg_keys_m_Deque__check_write") && remote.contains("pion_panic"), remote)
+    let pos = p18_find_from(remote, "function w $pion_pkg_keys_fn_indirect__mono_", 0)
+    assert_true(pos >= 0, remote)
+    let indirect = slice_str(remote, pos, p18_find_from(remote, "\n}", pos))
+    assert_true(indirect.contains("call $pion_pkg_keys_fn_blocked"), indirect)
+  }
+}

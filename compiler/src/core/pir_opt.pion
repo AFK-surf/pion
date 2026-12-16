@@ -850,6 +850,29 @@ fn pir_ast_stmts_has_const(tc : TypeChecker, stmts : Array[Stmt], locals : Array
 }
 
 ///|
+/// For a private mono guard, check the condition like any other expression.
+/// The literal panic contributes no symbol. Lower the original body and
+/// require a leaf below, so a shadowing user call still disqualifies it.
+fn pir_guard_check_body(body : Array[Stmt]) -> Array[Stmt] {
+  if body.length() == 1 {
+    match body[0] {
+      SGuard(cond, branch, sp) | SExpr(EIf(cond, branch, None, _), sp) =>
+        if branch.length() == 1 {
+          match branch[0] {
+            SExpr(ECall(EIdent("panic", _), args, _), _) =>
+              if args.length() == 0 || (args.length() == 1 && args[0] is EString(_, _)) {
+                return [SExpr(cond, sp)]
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  body
+}
+
+///|
 fn pir_get_inline_cand_in(
   ctx : PirInlineCtx,
   key : String,
@@ -858,12 +881,15 @@ fn pir_get_inline_cand_in(
 ) -> Option[PirInlineCand] {
   if norm_active.contains(key) { return None }
   let is_gen = targs.length() > 0
-  if is_gen && !ctx.g.release { return None }
+  if (is_gen || starts_with_str(key, "implfn:")) && !ctx.g.release { return None }
   match pir_lookup_citem_fn(ctx.g, ctx.lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       if !pir_same_file_allowed(ctx.g, cpkg, item) { return None }
       let cfd = cfi.decl
       if cfd.is_verify != ctx.g.in_verify { return None }
+      // The shared positive and negative caches outlive a mono request.
+      let is_xpkg = cpkg != ctx.g.tc.pkg_name
+      if is_gen && is_xpkg && !cfd.is_pub && cpkg != ctx.g.mono_pkg { return None }
       let mut cache_key = key
       let no_key = if is_gen { key + "@M:NO" } else { "" }
       let qual_subst : Map[String, Ty] = Map([])
@@ -899,32 +925,35 @@ fn pir_get_inline_cand_in(
         None => ()
       }
       if PIR_INLINE_CAND_EVALS_ON.load() != 0 { let _ = PIR_INLINE_CAND_EVALS.fetch_add(1) }
-      let is_xpkg = cpkg != ctx.g.tc.pkg_name
       if is_xpkg { ctc.scale_xpkg_scan_steps = ctc.scale_xpkg_scan_steps + 1L + cfd.body.length().to_int64() }
       let ast_max_stmts = if ctx.g.release { PIR_INLINE_MAX_AST_STMTS_REL } else { PIR_INLINE_MAX_AST_STMTS_DEV }
       let ast_max_cost = if ctx.g.release { PIR_INLINE_MAX_AST_COST_REL } else { PIR_INLINE_MAX_AST_COST_DEV }
-      let ast_ok = if cfd.body.length() <= ast_max_stmts {
-        let ic = qbe_stmts_inline_cost_in(cfd.body, cfd.name, false, 0)
+      let checked_body = if is_gen && is_xpkg && !cfd.is_pub { pir_guard_check_body(cfd.body) } else { cfd.body }
+      let ast_ok = if checked_body.length() <= ast_max_stmts {
+        let ic = qbe_stmts_inline_cost_in(checked_body, cfd.name, false, 0)
         ic >= 0 && ic <= ast_max_cost
       } else { false }
       let xpkg_ok = if !is_xpkg {
         true
-      } else if !is_gen {
+      } else if !is_gen && !starts_with_str(key, "implfn:") {
         xpkg_fn_is_inlinable_tc(ctc, cfd)
-      } else if cfd.is_pub && cfd.body.length() > 0 {
+      } else if cfd.body.length() > 0 && !tc_is_stub_panic_body(cfd.body) {
+        // Trait methods can share Type::name with another trait. Avoid
+        // xpkg_fn_is_inlinable_tc's unqualified cache for these bodies.
         let xlocals : Array[String] = []
         let mut xi = 0
         while xi < cfd.params.length() { xlocals.push(cfd.params[xi].name); xi = xi + 1 }
         let xsaved = xlocals.length()
-        let link_ok = xpkg_stmts_link_safe_ex(XpkgSymView::{ pkg_syms: None, tc: Some(ctc) }, cfd.body, xlocals, false)
+        let link_ok = xpkg_stmts_link_safe_ex(XpkgSymView::{ pkg_syms: None, tc: Some(ctc) }, checked_body, xlocals, false)
         xpkg_locals_pop_to(xlocals, xsaved)
         link_ok && (ctc.consts.length() == 0 || !pir_ast_stmts_has_const(ctc, cfd.body, xlocals))
       } else { false }
       let pre_reject = !ast_ok ||
+        (starts_with_str(key, "implfn:") && !impl_inline_result_ok(cfd)) ||
         (!is_gen && cfd.type_params.length() != 0) ||
         cfd.type_bounds.length() != 0 ||
         params_have_mut(cfd.params) ||
-        (is_gen && (cfd.body.length() == 0 || tc_is_stub_panic_body(cfd.body))) ||
+        (!is_xpkg && is_gen && (cfd.body.length() == 0 || tc_is_stub_panic_body(cfd.body))) ||
         !xpkg_ok ||
         !tc_pir_checked_fn_contains(ctc, cfd.span)
       if is_gen && pre_reject {
@@ -967,7 +996,9 @@ fn pir_get_inline_cand_in(
                   } else { norm_body0 }
                   let cost = pir_block_cost(norm_body)
                   let has_call = pir_block_any_stmt(norm_body, PIR_BLK_REAL_CALL, "")
-                  let cand_ok = if is_gen {
+                  let cand_ok = if starts_with_str(key, "implfn:") {
+                    !has_call && cost <= 8 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body))
+                  } else if is_gen {
                     if is_xpkg {
                       !has_call && cost <= 8 && !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body)
                     } else {

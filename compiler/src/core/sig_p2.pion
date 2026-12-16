@@ -6211,6 +6211,32 @@ fn stub_fn_key(fd : FnDecl) -> String {
 }
 
 ///|
+/// Pure PIR expressions may still allocate (e.g. integer formatting).
+/// Limit non-scalar results to direct projections, including in stubs.
+fn impl_inline_result_ok(m : FnDecl) -> Bool {
+  if m.body.length() == 1 {
+    match m.body[0] {
+      SExpr(EField(EIdent(_, _), _, _), _) | SExpr(EIdent(_, _), _) => return true
+      _ => ()
+    }
+  }
+  match m.ret_ty {
+    TyName(n, _, _) => qbe_is_prim_scalar_ty(resolve_builtin_scalar_type(n).unwrap_or(TError))
+    _ => false
+  }
+}
+
+///|
+/// Keep the dependency walk and the emitted method body in sync.
+fn stub_keep_impl_body(id : ImplDecl, m : FnDecl, syms : Option[XpkgPubSyms]) -> Bool {
+  id.type_params.length() > 0 || m.type_params.length() > 0 ||
+  match syms {
+    Some(view) => impl_inline_result_ok(m) && xpkg_fn_is_inlinable(view, m)
+    None => false
+  }
+}
+
+///|
 /// Compute the transitive closure of private functions and private constants
 /// reachable from generic fn/impl bodies or pub default-arg expressions so
 /// cross-package monomorphization/default expansion never calls a `{ panic() }`
@@ -6294,7 +6320,7 @@ fn stub_collect_reachable_priv_deps(
               }
               pi = pi + 1
             }
-            if id.type_params.length() > 0 || m.type_params.length() > 0 {
+            if stub_keep_impl_body(id, m, xpkg_syms) {
               stub_collect_refs_stmts(m.body, q_names, q_methods)
             }
             mi = mi + 1
@@ -6676,7 +6702,7 @@ fn emit_file_stub_with_syms(
           } else if m.is_verify {
             sb.write_string("  #verify\n")
           }
-          let emit_mbody = id.type_params.length() > 0 || m.type_params.length() > 0
+          let emit_mbody = stub_keep_impl_body(id, m, xpkg_syms)
           if loc.generic_symbol_lines && emit_mbody {
             stub_write_loc(sb, loc, m.span)
           }
