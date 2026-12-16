@@ -197,12 +197,14 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define ELF64_SHT_RELA         4u
 #define ELF64_SHT_NOBITS       8u
 #define ELF64_SHT_SYMTAB_SHNDX 18u
+#define ELF64_SHT_LLVM_ADDRSIG 0x6fff4c03u
 
 #define ELF64_SHF_WRITE     0x1ULL
 #define ELF64_SHF_ALLOC     0x2ULL
 #define ELF64_SHF_EXECINSTR 0x4ULL
 #define ELF64_SHF_INFO_LINK 0x40ULL
 #define ELF64_SHF_TLS       0x400ULL
+#define ELF64_SHF_EXCLUDE   0x80000000ULL
 
 #define ELF64_SHN_UNDEF     0u
 #define ELF64_SHN_LORESERVE 0xff00u
@@ -4515,6 +4517,8 @@ arm64_elf_finish(FILE *outf)
 	uint32_t strtab_name = elf_strtab_add(&shstrtab, ".strtab");
 	uint32_t shstrtab_shndx = shndx++;
 	uint32_t shstrtab_name = elf_strtab_add(&shstrtab, ".shstrtab");
+	uint32_t addrsig_shndx = shndx++;
+	uint32_t addrsig_name = elf_strtab_add(&shstrtab, ".llvm_addrsig");
 
 	int need_xindex = (shndx >= ELF64_SHN_LORESERVE);
 	uint32_t symtab_shndx_sec = 0;
@@ -4692,6 +4696,51 @@ arm64_elf_finish(FILE *outf)
 		assert(mi == first_global);
 	}
 
+	/* Address-significance table (SHT_LLVM_ADDRSIG), as in amd64/elf.c: every
+	 * symbol defined in a non-executable section plus every symbol a
+	 * relocation other than a direct call (R_AARCH64_CALL26) refers to, as
+	 * ULEB128 final .symtab indices; code reached only through calls
+	 * (including $x/$d mapping symbols) stays foldable by lld/mold
+	 * `--icf=safe`. SHF_EXCLUDE keeps it out of every linked image. */
+	Buf addrsig = { 0 };
+	{
+		uint8_t *sec_exec = calloc(total_shnum, 1);
+		uint8_t *sig = calloc(total_syms, 1);
+		if (!sec_exec || !sig)
+			die("elf: out of memory");
+		for (size_t i = 0; i < M.nsecs; i++) {
+			Sec *s = &M.secs[i];
+			if (!s->out_sect_num)
+				continue;
+			if (s->elf_sh_flags & ELF64_SHF_EXECINSTR)
+				sec_exec[s->out_sect_num] = 1;
+			for (size_t r = 0; r < s->nrelocs; r++) {
+				Reloc *rel = &s->relocs[r];
+				if (rel->type != R_AARCH64_CALL26)
+					sig[old_to_new[rel->sym_idx]] = 1;
+			}
+		}
+		for (uint32_t k = 1; k < total_syms; k++) {
+			uint32_t shn = esyms[k].st_shndx;
+			if (shn == ELF64_SHN_XINDEX)
+				shn = xshndx[k];
+			else if (shn >= ELF64_SHN_LORESERVE)
+				shn = ELF64_SHN_UNDEF;
+			if (shn != ELF64_SHN_UNDEF && shn < total_shnum && !sec_exec[shn])
+				sig[k] = 1;
+			if (!sig[k])
+				continue;
+			uint32_t v = k;
+			do {
+				uint8_t c = v & 0x7f;
+				v >>= 7;
+				buf_put_u8(&addrsig, v ? (uint8_t)(c | 0x80) : c);
+			} while (v);
+		}
+		free(sig);
+		free(sec_exec);
+	}
+
 	/* File layout */
 	uint64_t file_pos = sizeof(A64Elf64_Ehdr);
 	for (size_t i = 0; i < M.nsecs; i++) {
@@ -4735,6 +4784,9 @@ arm64_elf_finish(FILE *outf)
 		xshndx_off = file_pos;
 		file_pos += (uint64_t)total_syms * sizeof(uint32_t);
 	}
+
+	uint64_t addrsig_off = file_pos;
+	file_pos += addrsig.len;
 
 	file_pos = align_up(file_pos, 8);
 	uint64_t shoff = file_pos;
@@ -4801,6 +4853,8 @@ arm64_elf_finish(FILE *outf)
 			buf_put_zeros(&out, (size_t)(xshndx_off - out.len));
 		buf_put(&out, xshndx, (size_t)total_syms * sizeof(uint32_t));
 	}
+	if (addrsig.len)
+		buf_put(&out, addrsig.data, addrsig.len);
 
 	/* Write Section Header Table */
 	if (out.len < shoff)
@@ -4887,6 +4941,18 @@ arm64_elf_finish(FILE *outf)
 	sh.sh_addralign = 1;
 	buf_put(&out, &sh, sizeof sh);
 
+	/* .llvm_addrsig */
+	memset(&sh, 0, sizeof sh);
+	sh.sh_name = addrsig_name;
+	sh.sh_type = ELF64_SHT_LLVM_ADDRSIG;
+	sh.sh_flags = ELF64_SHF_EXCLUDE;
+	sh.sh_offset = addrsig_off;
+	sh.sh_size = addrsig.len;
+	sh.sh_link = symtab_shndx;
+	sh.sh_addralign = 1;
+	buf_put(&out, &sh, sizeof sh);
+	(void)addrsig_shndx;
+
 	/* Optional .symtab_shndx (when total_shnum >= 0xff00) */
 	if (need_xindex) {
 		memset(&sh, 0, sizeof sh);
@@ -4905,6 +4971,7 @@ arm64_elf_finish(FILE *outf)
 		die("elf: failed to write object file");
 
 	free(out.data);
+	free(addrsig.data);
 	free(esyms);
 	free(xshndx);
 	free(strtab.data);

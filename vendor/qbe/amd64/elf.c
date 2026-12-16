@@ -61,12 +61,14 @@
 #define SHT_RELA     4u
 #define SHT_NOBITS   8u
 #define SHT_SYMTAB_SHNDX 18u
+#define SHT_LLVM_ADDRSIG 0x6fff4c03u
 
 #define SHF_WRITE     0x1ULL
 #define SHF_ALLOC     0x2ULL
 #define SHF_EXECINSTR 0x4ULL
 #define SHF_INFO_LINK 0x40ULL
 #define SHF_TLS       0x400ULL
+#define SHF_EXCLUDE   0x80000000ULL
 
 #define SHN_UNDEF     0u
 #define SHN_LORESERVE 0xff00u
@@ -3566,7 +3568,8 @@ amd64_elf_finish(FILE *outf)
 	 *   1..: active content sections (always include .text)
 	 *   then: .note.GNU-stack
 	 *   then: .rela.<sec> for each active section with relocs
-	 *   then: .symtab, .strtab, .shstrtab
+	 *   then: .symtab, .strtab, .shstrtab, .llvm_addrsig
+	 *   then: .symtab_shndx (only when the count reaches SHN_LORESERVE)
 	 */
 	Buf shstrtab = { 0 };
 	buf_put_u8(&shstrtab, 0);
@@ -3605,6 +3608,8 @@ amd64_elf_finish(FILE *outf)
 	uint32_t strtab_name = strtab_add(&shstrtab, ".strtab");
 	uint32_t shstrtab_shndx = shndx++;
 	uint32_t shstrtab_name = strtab_add(&shstrtab, ".shstrtab");
+	uint32_t addrsig_shndx = shndx++;
+	uint32_t addrsig_name = strtab_add(&shstrtab, ".llvm_addrsig");
 
 	int need_xindex = (shndx >= SHN_LORESERVE);
 	uint32_t symtab_shndx_name = 0;
@@ -3719,6 +3724,54 @@ amd64_elf_finish(FILE *outf)
 		}
 	}
 
+	/* Address-significance table (SHT_LLVM_ADDRSIG), as ULEB128 final .symtab
+	 * indices: every symbol defined in a non-executable section (data and
+	 * string literals keep distinct addresses under physical_equal), plus
+	 * every symbol, defined here or not, that a relocation other than a direct
+	 * call (R_X86_64_PLT32) refers to: a function whose address is taken
+	 * (a named function value's header, a vtable, c_fn_ptr) keeps its own
+	 * address, since physical_equal tells distinct named functions apart even
+	 * with identical bodies. Code reached only through calls may be folded by
+	 * lld/mold `--icf=safe`. SHF_EXCLUDE keeps it out of every linked image. */
+	Buf addrsig = { 0 };
+	{
+		uint8_t *sec_exec = calloc(total_shnum, 1);
+		uint8_t *sig = calloc(total_syms, 1);
+		if (!sec_exec || !sig)
+			die("elf: out of memory");
+		for (size_t i = 0; i < E0.nsecs; i++) {
+			Sec *s = &E0.secs[i];
+			if (!s->out_shndx)
+				continue;
+			if (s->flags & SHF_EXECINSTR)
+				sec_exec[s->out_shndx] = 1;
+			for (size_t r = 0; r < s->nrelocs; r++) {
+				Reloc *rel = &s->relocs[r];
+				if (rel->type != R_X86_64_PLT32)
+					sig[old_to_new[rel->sym_idx]] = 1;
+			}
+		}
+		for (uint32_t k = 1; k < total_syms; k++) {
+			uint32_t shn = esyms[k].st_shndx;
+			if (shn == SHN_XINDEX)
+				shn = xshndx[k];
+			else if (shn >= SHN_LORESERVE)
+				shn = SHN_UNDEF;
+			if (shn != SHN_UNDEF && shn < total_shnum && !sec_exec[shn])
+				sig[k] = 1;
+			if (!sig[k])
+				continue;
+			uint32_t v = k;
+			do {
+				uint8_t c = v & 0x7f;
+				v >>= 7;
+				buf_put_u8(&addrsig, v ? (uint8_t)(c | 0x80) : c);
+			} while (v);
+		}
+		free(sig);
+		free(sec_exec);
+	}
+
 	/* File layout */
 	uint64_t file_pos = sizeof(Elf64_Ehdr);
 
@@ -3762,6 +3815,9 @@ amd64_elf_finish(FILE *outf)
 		xshndx_off = file_pos;
 		file_pos += (uint64_t)total_syms * sizeof(uint32_t);
 	}
+
+	uint64_t addrsig_off = file_pos;
+	file_pos += addrsig.len;
 
 	file_pos = align_up(file_pos, 8);
 	uint64_t shoff = file_pos;
@@ -3829,6 +3885,8 @@ amd64_elf_finish(FILE *outf)
 			buf_put_zeros(&out, (size_t)(xshndx_off - out.len));
 		buf_put(&out, xshndx, (size_t)total_syms * sizeof(uint32_t));
 	}
+	if (addrsig.len)
+		buf_put(&out, addrsig.data, addrsig.len);
 
 	/* Write Section Header Table */
 	if (out.len < shoff)
@@ -3918,6 +3976,18 @@ amd64_elf_finish(FILE *outf)
 	sh.sh_addralign = 1;
 	buf_put(&out, &sh, sizeof sh);
 
+	/* .llvm_addrsig */
+	memset(&sh, 0, sizeof sh);
+	sh.sh_name = addrsig_name;
+	sh.sh_type = SHT_LLVM_ADDRSIG;
+	sh.sh_flags = SHF_EXCLUDE;
+	sh.sh_offset = addrsig_off;
+	sh.sh_size = addrsig.len;
+	sh.sh_link = symtab_shndx;
+	sh.sh_addralign = 1;
+	buf_put(&out, &sh, sizeof sh);
+	(void)addrsig_shndx;
+
 	/* Optional .symtab_shndx (when total_shnum >= 0xff00) */
 	if (need_xindex) {
 		memset(&sh, 0, sizeof sh);
@@ -3936,6 +4006,7 @@ amd64_elf_finish(FILE *outf)
 
 	/* Cleanup */
 	free(out.data);
+	free(addrsig.data);
 	free(esyms);
 	free(xshndx);
 	free(strtab.data);

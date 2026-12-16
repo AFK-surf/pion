@@ -4179,6 +4179,100 @@ fn drv_push_fast_ld(
 }
 
 ///|
+/// True when the link flags already pick an identical-code-folding mode
+/// (`-Wl,--icf=...` or `-Xlinker --icf=...`): `pionc` then adds none.
+fn drv_flags_has_icf(flags : Array[String]) -> Bool {
+  let mut i = 0
+  while i < flags.length() {
+    let fl = flags[i]
+    if drv_starts_with(fl, "--icf") {
+      return true
+    }
+    if drv_starts_with(fl, "-Wl,") {
+      let toks = drv_split_char(slice_str(fl, 4, fl.length()), 44)
+      let mut j = 0
+      while j < toks.length() {
+        if drv_starts_with(toks[j], "--icf") {
+          return true
+        }
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// True for a profiled runtime (`libpionrt_prof.a`, `libpionrt_cli_prof.a`, the
+/// on-demand `pion_rt_prof_*.a` or `$PION_RT_PROF_LIB` / `$PION_RT_CLI_PROF_LIB`):
+/// `--profile` links never fold functions, so every sampled frame keeps its name.
+fn drv_rt_lib_is_prof(world : World, rt_lib : String) -> Bool {
+  let env_prof = drv_env_str(world, "PION_RT_PROF_LIB")
+  let env_cli_prof = drv_env_str(world, "PION_RT_CLI_PROF_LIB")
+  (env_prof.length() > 0 && rt_lib == env_prof) ||
+  (env_cli_prof.length() > 0 && rt_lib == env_cli_prof) ||
+  drv_find_substr(drv_path_basename(rt_lib), "_prof", 0) >= 0
+}
+
+///|
+/// Safe identical code folding (`SPEC.md`, "Native linking"): QBE's ELF objects
+/// carry `.llvm_addrsig` (every data symbol stays address-significant), so lld
+/// and mold `--icf=safe` fold only functions with identical code and
+/// relocations. Added for a native Linux link through `lld` / `mold`
+/// (`drv_probe_linux_fast_ld`) or an Android link through the NDK's own clang
+/// (which links with lld; `-fuse-ld=lld` makes that explicit), never for GNU
+/// ld, a Zig driver, a profiled link (`profiled`), user flags that pick a
+/// linker, `--no-gc-sections` or their own `--icf=`, or `PION_NO_ICF=1`.
+fn drv_icf_link_flags(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  fast_ld_flag : String,
+  opts : DrvLinkOpts,
+  profiled : Bool,
+) -> Array[String] {
+  if profiled ||
+    drv_env_str(world, "PION_NO_ICF") == "1" ||
+    drv_is_zig_cc(world, driver) ||
+    drv_flags_has_no_gc_sections(opts.flags) ||
+    drv_flags_has_icf(opts.flags) {
+    return []
+  }
+  if drv_target_is_linux(qbe_target) {
+    if fast_ld_flag == "-fuse-ld=lld" || fast_ld_flag == "-fuse-ld=mold" {
+      return ["-Wl,--icf=safe"]
+    }
+    return []
+  }
+  if drv_target_is_android(qbe_target) && !drv_flags_has_explicit_ld(opts.flags) {
+    let ndk = drv_resolve_android_ndk_tool(world, qbe_target, opts.has_cxx)
+    if ndk.length() > 0 && driver == ndk {
+      return ["-fuse-ld=lld", "-Wl,--icf=safe"]
+    }
+  }
+  []
+}
+
+///|
+fn drv_push_icf(
+  world : World,
+  argv : Array[String],
+  qbe_target : String,
+  driver : String,
+  fast_ld_flag : String,
+  opts : DrvLinkOpts,
+  profiled : Bool,
+) -> Unit {
+  let fl = drv_icf_link_flags(world, qbe_target, driver, fast_ld_flag, opts, profiled)
+  let mut i = 0
+  while i < fl.length() {
+    argv.push(fl[i])
+    i = i + 1
+  }
+}
+
+///|
 fn drv_use_direct_apple_ld(
   apple_tools : AppleTools,
   qbe_target : String,
@@ -4251,6 +4345,8 @@ fn drv_effective_link_context_key(
     lci = lci + 1
   }
   drv_push_fast_ld(world, eff, driver, fast_ld_flag)
+  // A profiled link drops it again; its key carries `|prof:` and the runtime.
+  drv_push_icf(world, eff, qbe_target, driver, fast_ld_flag, opts, false)
   if drv_target_is_apple(qbe_target) {
     eff.push("-Wl,-dead_strip")
   } else if is_win_msvc {
@@ -6765,6 +6861,15 @@ fn drv_link_shared_lib(
     ti = ti + 1
   }
   drv_push_fast_ld(world, ld_argv, driver, fast_ld_flag)
+  drv_push_icf(
+    world,
+    ld_argv,
+    qbe_target,
+    driver,
+    fast_ld_flag,
+    opts,
+    drv_rt_lib_is_prof(world, rt_lib),
+  )
   if drv_target_is_apple(qbe_target) {
     ld_argv.push("-dynamiclib")
   } else {
@@ -7283,6 +7388,15 @@ fn drv_link_objects_to(
     }
     if !drv_target_is_apple(qbe_target) {
       drv_push_fast_ld(world, ld_argv, driver, fast_ld_flag)
+      drv_push_icf(
+        world,
+        ld_argv,
+        qbe_target,
+        driver,
+        fast_ld_flag,
+        opts,
+        drv_rt_lib_is_prof(world, rt_lib),
+      )
     }
     let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, final_bin)
     let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)

@@ -56,6 +56,16 @@ EOF
 # Build wrapper bin dirs.
 LD_TRACE="$TMP_DIR/ld_trace.log"
 : > "$LD_TRACE"
+# The wrappers link with GNU ld, which has no `--icf=`: they drop it and record
+# it as an `icf:<value>` line, so the cases below can count it.
+STRIP_ICF="_n=\$#
+while [ \"\$_n\" -gt 0 ]; do
+  _a=\$1; shift; _n=\$((_n - 1))
+  case \"\$_a\" in
+    --icf=*) printf 'icf:%s\\n' \"\${_a#--icf=}\" >> \"$LD_TRACE\" ;;
+    *) set -- \"\$@\" \"\$_a\" ;;
+  esac
+done"
 
 # Dir 1: bogus ld.mold (should fall through!) + valid ld.lld wrapper.
 BIN_LLD="$TMP_DIR/bin_lld"
@@ -72,6 +82,7 @@ if [ "\${1:-}" = "--version" ]; then
   exit 0
 fi
 printf 'lld\n' >> "$LD_TRACE"
+$STRIP_ICF
 exec "$REAL_LD" "\$@"
 EOF
 chmod +x "$BIN_LLD/ld.mold" "$BIN_LLD/ld.lld"
@@ -86,6 +97,7 @@ if [ "\${1:-}" = "--version" ]; then
   exit 0
 fi
 printf 'mold\n' >> "$LD_TRACE"
+$STRIP_ICF
 exec "$REAL_LD" "\$@"
 EOF
 cat > "$BIN_MOLD/ld.lld" <<EOF
@@ -95,6 +107,7 @@ if [ "\${1:-}" = "--version" ]; then
   exit 0
 fi
 printf 'lld\n' >> "$LD_TRACE"
+$STRIP_ICF
 exec "$REAL_LD" "\$@"
 EOF
 chmod +x "$BIN_MOLD/ld.mold" "$BIN_MOLD/ld.lld"
@@ -129,6 +142,10 @@ N_LLD="$(count_tag lld "$LD_TRACE")"
 if [ "$N_LLD" -ne 1 ]; then
   echo "FAIL 1a: expected ld.lld to be invoked 1 time, got $N_LLD" >&2
   cat "$TMP_DIR/b1.err" >&2
+  exit 1
+fi
+if [ "$(count_tag icf:safe "$LD_TRACE")" -ne 1 ]; then
+  echo "FAIL 1a: expected one --icf=safe on the lld link; trace: $(cat "$LD_TRACE")" >&2
   exit 1
 fi
 K_LLD="$(extract_bin_key "$TMP_DIR/b1.err")"
@@ -178,8 +195,8 @@ fi
 PION_CACHE_DIR="$CAS_DIR" PATH="$BIN_LLD:$PATH" \
   "$PIONC" test "$PKG" > "$TMP_DIR/t1.out"
 N_LLD_T="$(count_tag lld "$LD_TRACE")"
-if [ "$N_LLD_T" -ne 1 ]; then
-  echo "FAIL 1d: expected pionc test to invoke ld.lld 1 time, got $N_LLD_T" >&2
+if [ "$N_LLD_T" -ne 1 ] || [ "$(count_tag icf:safe "$LD_TRACE")" -ne 1 ]; then
+  echo "FAIL 1d: expected pionc test to invoke ld.lld 1 time with --icf=safe, trace: $(cat "$LD_TRACE")" >&2
   exit 1
 fi
 
@@ -192,8 +209,8 @@ PION_CACHE_DIR="$CAS_DIR" PATH="$BIN_LLD:$PATH" \
   exit 1
 }
 N_LLD_SO="$(count_tag lld "$LD_TRACE")"
-if [ "$N_LLD_SO" -ne 1 ]; then
-  echo "FAIL 1e: expected --emit-cdylib to invoke ld.lld 1 time, got $N_LLD_SO" >&2
+if [ "$N_LLD_SO" -ne 1 ] || [ "$(count_tag icf:safe "$LD_TRACE")" -ne 1 ]; then
+  echo "FAIL 1e: expected --emit-cdylib to invoke ld.lld 1 time with --icf=safe, trace: $(cat "$LD_TRACE")" >&2
   exit 1
 fi
 
@@ -202,8 +219,8 @@ fi
 PION_CACHE_DIR="$CAS_DIR" PATH="$BIN_LLD:$PATH" \
   "$PIONC" bench --iters 1 --samples 1 --json "$PKG" > "$TMP_DIR/bench1.json"
 N_LLD_B1="$(count_tag lld "$LD_TRACE")"
-if [ "$N_LLD_B1" -ne 1 ]; then
-  echo "FAIL 1f: expected pionc bench to invoke ld.lld 1 time, got $N_LLD_B1" >&2
+if [ "$N_LLD_B1" -ne 1 ] || [ "$(count_tag icf:safe "$LD_TRACE")" -ne 1 ]; then
+  echo "FAIL 1f: expected pionc bench to invoke ld.lld 1 time with --icf=safe, trace: $(cat "$LD_TRACE")" >&2
   exit 1
 fi
 PION_CACHE_DIR="$CAS_DIR" PION_NO_FAST_LD=1 PATH="$BIN_LLD:$PATH" \
@@ -211,6 +228,53 @@ PION_CACHE_DIR="$CAS_DIR" PION_NO_FAST_LD=1 PATH="$BIN_LLD:$PATH" \
 N_LLD_B2="$(count_tag lld "$LD_TRACE")"
 if [ "$N_LLD_B2" -ne 1 ]; then
   echo "FAIL 1f: expected bench with PION_NO_FAST_LD=1 not to invoke ld.lld, got $N_LLD_B2" >&2
+  exit 1
+fi
+
+# 1g. PION_NO_ICF=1 -> still ld.lld, no --icf=, and its own CAS key (no
+# cross-hit with the folded binary of 1a).
+: > "$LD_TRACE"
+PION_CACHE_DIR="$CAS_DIR" PION_CAS_TRACE=1 PION_NO_ICF=1 PATH="$BIN_LLD:$PATH" \
+  "$PIONC" build -o "$TMP_DIR/app_noicf" "$PKG" 2> "$TMP_DIR/b4.err"
+"$TMP_DIR/app_noicf"
+K_NOICF="$(extract_bin_key "$TMP_DIR/b4.err")"
+if [ "$(count_tag lld "$LD_TRACE")" -ne 1 ] || grep -q '^icf:' "$LD_TRACE"; then
+  echo "FAIL 1g: PION_NO_ICF=1 must link with ld.lld and no --icf=; trace: $(cat "$LD_TRACE")" >&2
+  exit 1
+fi
+if [ -z "$K_NOICF" ] || [ "$K_NOICF" = "$K_LLD" ] ||
+  ! grep -q "\[cas\] bin=fast_ld_pkg MISS key=$K_NOICF" "$TMP_DIR/b4.err"; then
+  echo "FAIL 1g: PION_NO_ICF=1 must miss under its own CAS key (lld=$K_LLD noicf=$K_NOICF)" >&2
+  cat "$TMP_DIR/b4.err" >&2
+  exit 1
+fi
+
+# 1h. --profile -> ld.lld without --icf= (every sampled frame keeps its name).
+: > "$LD_TRACE"
+PION_CACHE_DIR="$CAS_DIR" PATH="$BIN_LLD:$PATH" \
+  "$PIONC" build --profile -o "$TMP_DIR/app_prof" "$PKG"
+if [ "$(count_tag lld "$LD_TRACE")" -ne 1 ] || grep -q '^icf:' "$LD_TRACE"; then
+  echo "FAIL 1h: --profile must link with ld.lld and no --icf=; trace: $(cat "$LD_TRACE")" >&2
+  exit 1
+fi
+
+# 1i. A user `--icf=` link flag wins: pionc adds none of its own.
+PKG_ICF="$TMP_DIR/pkg_icf"
+mkdir -p "$PKG_ICF/src"
+cat > "$PKG_ICF/pion.toml" <<'EOF'
+[package]
+name = "icf_pkg"
+version = "0.1.0"
+
+[link]
+flags = ["-Wl,--icf=none"]
+EOF
+cp "$PKG/src/main.pion" "$PKG_ICF/src/main.pion"
+: > "$LD_TRACE"
+PION_CACHE_DIR="$CAS_DIR" PATH="$BIN_LLD:$PATH" \
+  "$PIONC" build -o "$TMP_DIR/app_icf_user" "$PKG_ICF"
+if [ "$(count_tag icf:none "$LD_TRACE")" -ne 1 ] || [ "$(count_tag icf:safe "$LD_TRACE")" -ne 0 ]; then
+  echo "FAIL 1i: user --icf=none must be the only --icf=; trace: $(cat "$LD_TRACE")" >&2
   exit 1
 fi
 
@@ -265,7 +329,7 @@ set -- "\$@"
 args=""
 for a in "\$@"; do
   case "\$a" in
-    -fuse-ld=mold|-fuse-ld=lld) ;;
+    -fuse-ld=mold|-fuse-ld=lld|-Wl,--icf=safe) ;;
     *) args="\$args \"\$(printf '%s' "\$a" | sed 's/"/\\\\"/g')\"" ;;
   esac
 done
@@ -285,8 +349,8 @@ make_mock_cc "$TMP_DIR/custom.sh" "custom-cc 1.0" "not gcc or clang"
 : > "$CC_ARGS_LOG"
 PION_CACHE_DIR="$TMP_DIR/cas_g13" CC="$TMP_DIR/gcc13.sh" PATH="$BIN_MOLD:$PATH" \
   "$PIONC" build -o "$TMP_DIR/app_g13" "$PKG"
-grep -q -- "-fuse-ld=mold" "$CC_ARGS_LOG" || {
-  echo "FAIL 3a: GCC 13 should select -fuse-ld=mold; args=$(cat "$CC_ARGS_LOG")" >&2
+grep -q -- "-fuse-ld=mold" "$CC_ARGS_LOG" && grep -q -- "-Wl,--icf=safe" "$CC_ARGS_LOG" || {
+  echo "FAIL 3a: GCC 13 should select -fuse-ld=mold with -Wl,--icf=safe; args=$(cat "$CC_ARGS_LOG")" >&2
   exit 1
 }
 
@@ -316,8 +380,8 @@ grep -q -- "-fuse-ld=lld" "$CC_ARGS_LOG" || {
 : > "$CC_ARGS_LOG"
 PION_CACHE_DIR="$TMP_DIR/cas_g8" CC="$TMP_DIR/gcc8.sh" PATH="$BIN_MOLD:$PATH" \
   "$PIONC" build -o "$TMP_DIR/app_g8" "$PKG"
-if grep -q -- "-fuse-ld=" "$CC_ARGS_LOG"; then
-  echo "FAIL 3c: GCC 8 must not pass -fuse-ld=; args=$(cat "$CC_ARGS_LOG")" >&2
+if grep -q -e "-fuse-ld=" -e "--icf=" "$CC_ARGS_LOG"; then
+  echo "FAIL 3c: GCC 8 (GNU ld) must not pass -fuse-ld= or --icf=; args=$(cat "$CC_ARGS_LOG")" >&2
   exit 1
 fi
 
@@ -334,8 +398,8 @@ grep -q -- "-fuse-ld=mold" "$CC_ARGS_LOG" || {
 : > "$CC_ARGS_LOG"
 PION_CACHE_DIR="$TMP_DIR/cas_cust" CC="$TMP_DIR/custom.sh" PATH="$BIN_MOLD:$PATH" \
   "$PIONC" build -o "$TMP_DIR/app_cust" "$PKG"
-if grep -q -- "-fuse-ld=" "$CC_ARGS_LOG"; then
-  echo "FAIL 3e: custom CC must not pass -fuse-ld=; args=$(cat "$CC_ARGS_LOG")" >&2
+if grep -q -e "-fuse-ld=" -e "--icf=" "$CC_ARGS_LOG"; then
+  echo "FAIL 3e: custom CC must not pass -fuse-ld= or --icf=; args=$(cat "$CC_ARGS_LOG")" >&2
   exit 1
 fi
 
@@ -357,4 +421,123 @@ if command -v readelf >/dev/null 2>&1 && (command -v ld.mold >/dev/null 2>&1 || 
   fi
 fi
 
-echo "[PASS] linux_fast_ld (lld/mold auto-probe, GCC/Clang gating, opt-outs, cdylib/test/bench, CAS isolation)"
+# --- Case 5: `.llvm_addrsig` + `--icf=safe` with the real linkers ---
+# Two identical private functions reached only through calls fold into one;
+# two identical read-only literals (the `_words` of the two equal array
+# constants) and two identical functions used as values (`physical_equal`
+# tells them apart) keep their own addresses.
+ICF_PKG="$TMP_DIR/icf_twins"
+mkdir -p "$ICF_PKG/src"
+cat > "$ICF_PKG/pion.toml" <<'EOF'
+[package]
+name = "icf_twins"
+version = "0.1.0"
+EOF
+cat > "$ICF_PKG/src/main.pion" <<'EOF'
+let TBL_A : Array[Int] = [11, 22, 33, 44, 55, 66, 77, 88]
+let TBL_B : Array[Int] = [11, 22, 33, 44, 55, 66, 77, 88]
+
+fn twin_a(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc * 31 + i * 7 + 3
+    i = i + 1
+  }
+  acc
+}
+
+fn twin_b(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc * 31 + i * 7 + 3
+    i = i + 1
+  }
+  acc
+}
+
+fn val_a(n : Int) -> Int {
+  n * 7 + 1
+}
+
+fn val_b(n : Int) -> Int {
+  n * 7 + 1
+}
+
+fn same_fn(f : (Int) -> Int, g : (Int) -> Int) -> Bool {
+  physical_equal(f, g)
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, "icf " + twin_a(9).to_string() + " " + twin_b(9).to_string() + " " + physical_equal(TBL_A, TBL_B).to_string() + " " + same_fn(val_a, val_b).to_string() + " " + same_fn(val_a, val_a).to_string())
+  0
+}
+EOF
+ICF_WANT="icf 2040404511 2040404511 false false true"
+# Address of the symbol ending in `_<suffix>` ("" when the linker dropped it).
+sym_addr() {
+  nm "$1" | awk -v s="_$2" 'substr($3, length($3) - length(s) + 1) == s { print $1; exit }'
+}
+if command -v readelf >/dev/null 2>&1; then
+  # Both ELF64 writers: one LLVM_ADDRSIG section, SHF_EXCLUDE, linked to .symtab.
+  for ICF_TGT in amd64_sysv arm64; do
+    PION_CACHE_DIR="$TMP_DIR/cas_icf" "$PIONC" build --target "$ICF_TGT" --emit-obj "$TMP_DIR/icf_$ICF_TGT.o" "$ICF_PKG"
+    SECS="$(readelf -SW "$TMP_DIR/icf_$ICF_TGT.o")"
+    SYMTAB_IDX="$(printf '%s\n' "$SECS" | sed -n 's/^ *\[ *\([0-9]*\)\] \.symtab .*/\1/p')"
+    ADDRSIG="$(printf '%s\n' "$SECS" | grep ' \.llvm_addrsig ' || true)"
+    printf '%s\n' "$ADDRSIG" | grep -qE '(LLVM_ADDRSIG|LOOS\+0xfff4c03) +0+ +[0-9a-f]+ +[0-9a-f]+ +00 +E +'"$SYMTAB_IDX"' +0 +1$' || {
+      echo "FAIL 5a: $ICF_TGT object lacks .llvm_addrsig (E, link .symtab=$SYMTAB_IDX): $ADDRSIG" >&2
+      printf '%s\n' "$SECS" >&2
+      exit 1
+    }
+    LLVM_RE="$(command -v llvm-readelf 2>/dev/null || ls /usr/lib/llvm-*/bin/llvm-readelf 2>/dev/null | tail -1 || true)"
+    if [ -n "$LLVM_RE" ]; then
+      SIGS="$("$LLVM_RE" --addrsig "$TMP_DIR/icf_$ICF_TGT.o")"
+      if ! printf '%s\n' "$SIGS" | grep -q '_const_TBL_A$' || ! printf '%s\n' "$SIGS" | grep -q '_words$' ||
+        ! printf '%s\n' "$SIGS" | grep -q '_fn_val_b$' || printf '%s\n' "$SIGS" | grep -q '_fn_twin_'; then
+        echo "FAIL 5a: $ICF_TGT .llvm_addrsig must list data and address-taken code, not called-only code: $SIGS" >&2
+        exit 1
+      fi
+    fi
+  done
+  # GNU ld drops the SHF_EXCLUDE section without a word (older binutils print
+  # LOOS+0xfff4c03 for the type above, and warn about an unrelated -z flag).
+  PION_CACHE_DIR="$TMP_DIR/cas_icf" PION_NO_FAST_LD=1 "$PIONC" build -o "$TMP_DIR/icf_bfd" "$ICF_PKG" 2> "$TMP_DIR/icf_bfd.err"
+  if [ "$("$TMP_DIR/icf_bfd")" != "$ICF_WANT" ] || grep -v 'keep-text-section-prefix ignored' "$TMP_DIR/icf_bfd.err" | grep -qi 'warning\|addrsig' ||
+    readelf -SW "$TMP_DIR/icf_bfd" | grep -q addrsig; then
+    echo "FAIL 5b: GNU ld link of addrsig objects: $(cat "$TMP_DIR/icf_bfd.err")" >&2
+    exit 1
+  fi
+fi
+if command -v readelf >/dev/null 2>&1 && (command -v ld.mold >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1); then
+  for ICF_MODE in icf noicf; do
+    if [ "$ICF_MODE" = noicf ]; then ICF_ENV=1; else ICF_ENV=; fi
+    PION_CACHE_DIR="$TMP_DIR/cas_icf" PION_NO_ICF="$ICF_ENV" "$PIONC" build -o "$TMP_DIR/icf_$ICF_MODE" "$ICF_PKG"
+    GOT="$("$TMP_DIR/icf_$ICF_MODE")"
+    [ "$GOT" = "$ICF_WANT" ] || {
+      echo "FAIL 5c: $ICF_MODE output '$GOT', want '$ICF_WANT'" >&2
+      exit 1
+    }
+    A="$(sym_addr "$TMP_DIR/icf_$ICF_MODE" fn_twin_a)"
+    B="$(sym_addr "$TMP_DIR/icf_$ICF_MODE" fn_twin_b)"
+    # The two read-only `_words` literals of TBL_A / TBL_B: two addresses.
+    WORDS="$(nm "$TMP_DIR/icf_$ICF_MODE" | awk '$3 ~ /icf_utwins_.*_words$/ { print $1 }' | sort -u | wc -l)"
+    if [ -z "$A" ] || [ "$WORDS" -ne 2 ]; then
+      echo "FAIL 5c: $ICF_MODE: twin_a=$A, identical literals must keep two addresses (got $WORDS)" >&2
+      nm "$TMP_DIR/icf_$ICF_MODE" | grep icf_utwins >&2 || :
+      exit 1
+    fi
+    # Folded: lld points twin_b at twin_a, mold drops its symbol.
+    if [ "$ICF_MODE" = icf ] && [ -n "$B" ] && [ "$B" != "$A" ]; then
+      echo "FAIL 5c: --icf=safe must fold twin_b into twin_a ($A / $B)" >&2
+      exit 1
+    fi
+    if [ "$ICF_MODE" = noicf ] && { [ -z "$B" ] || [ "$B" = "$A" ]; }; then
+      echo "FAIL 5c: PION_NO_ICF=1 must keep twin_a and twin_b apart ($A / $B)" >&2
+      exit 1
+    fi
+  done
+fi
+
+echo "[PASS] linux_fast_ld (lld/mold auto-probe, GCC/Clang gating, opt-outs, cdylib/test/bench, CAS isolation, .llvm_addrsig + --icf=safe)"
