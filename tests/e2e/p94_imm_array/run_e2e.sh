@@ -68,7 +68,30 @@ fn dynamic_word(i : Int) -> String {
   words[i & 1]
 }
 
+fn flat_words() -> Array[(Int, String)] {
+  [
+    (-2147483648, "a"), (1, "b"), (2, "c"), (3, "d"), (4, "e"), (5, "f"),
+    (6, "g"), (7, "h"), (8, "i"), (9, "j"), (10, "k"), (11, "l"),
+    (12, "m"), (13, "n"), (14, "o"), (15, "p"), (16, "q"), (17, "r"),
+    (18, "s"), (19, "t"), (20, "u"), (21, "v"), (22, "w"), (23, "x"),
+  ]
+}
+
 pub fn main(w : World) -> Int {
+  // Both copies start with immortal strings. Overwrite one twice to exercise
+  // the old slot decrement and the final array drop with heap strings.
+  let rows = flat_words()
+  let untouched = flat_words()
+  if rows[0].0 != -2147483648 || rows[23].1 != "x" { return 2 }
+  for j in 0..<2 {
+    rows[0] = (j, "heap-" + j.to_string())
+  }
+  if rows[0].1 != "heap-1" || untouched[0].1 != "a" { return 3 }
+  let limits : ImmArray[(Int64, Double)] = [(-9223372036854775808L, -1.25), (9223372036854775807L, -0.0)]
+  if limits[0].0 != -9223372036854775808L || limits[0].1 != -1.25 ||
+    limits[1].0 != 9223372036854775807L || limits[1].1.to_bits() != -9223372036854775808L {
+    return 4
+  }
   // The returned element outlives the heap table.
   for i in 0..<512 {
     let word = dynamic_word(i)
@@ -212,15 +235,16 @@ pub fn main(w : World) -> Int {
 }
 EOF
 
-CORE_NAT="$("$PIONC" run "$TMP_DIR/j3_core.pion")"
-[ "$CORE_NAT" = "J3_CORE_OK" ] || { echo "FAIL: native core: $CORE_NAT" >&2; exit 1; }
-echo "PASS: J3 core (Native)"
-
-if command -v node >/dev/null 2>&1; then
-  CORE_WASM="$("$PIONC" run --target wasm32 "$TMP_DIR/j3_core.pion")"
-  [ "$CORE_WASM" = "J3_CORE_OK" ] || { echo "FAIL: wasm32 core: $CORE_WASM" >&2; exit 1; }
-  echo "PASS: J3 core (Wasm32)"
-fi
+for opt in --dev --release; do
+  CORE_NAT="$("$PIONC" run "$opt" "$TMP_DIR/j3_core.pion")"
+  [ "$CORE_NAT" = "J3_CORE_OK" ] || { echo "FAIL: native core $opt: $CORE_NAT" >&2; exit 1; }
+  echo "PASS: J3 core (Native $opt)"
+  if command -v node >/dev/null 2>&1; then
+    CORE_WASM="$("$PIONC" run "$opt" --target wasm32 "$TMP_DIR/j3_core.pion")"
+    [ "$CORE_WASM" = "J3_CORE_OK" ] || { echo "FAIL: wasm32 core $opt: $CORE_WASM" >&2; exit 1; }
+    echo "PASS: J3 core (Wasm32 $opt)"
+  fi
+done
 
 # =====================================================================
 # Part 2: Out-of-bounds panic checks (build exit 0 + exact bounds msg)
@@ -339,12 +363,17 @@ pub fn main(w : World) -> Int {
   let taken_mt : ImmArray[Int] = tk_mt.take_imm()
   debug_assert(tk_mt.length() == 0 && taken_mt.length() == 4, "mt take_imm")
   let acc = AtomicInt::new(0)
+  let labels : ImmArray[(String, Int)] = [("zero", 0), ("one", 1)]
 
   scope(w, fn(s : Scope) -> Unit {
     let mut t = 0
     while t < 4 {
       let tid = t
       spawn(s, fn() -> Unit {
+        let label = labels[tid & 1]
+        if label.1 != (tid & 1) || label.0 != (if tid % 2 == 0 { "zero" } else { "one" }) {
+          panic("shared flat table")
+        }
         let _ = mb.with_lock(fn(b : Bytes) -> Int {
           b[tid] = (tid + 10).to_byte()
           b.length()

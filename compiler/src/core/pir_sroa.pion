@@ -1886,9 +1886,8 @@ fn pir_bound_container_before(
 
 ///|
 /// Emits a static `.rodata` / data literal table + single `$pion_arr_copy` for
-/// constant scalar/String array literals of `>= 8` elements (matching legacy
-/// `qbe_const_literal_table`, avoiding Wasm32/Native per-element store bloat
-/// and preserving sparse Wasm32 data segment splitting).
+/// mutable scalar, string and flat literals large enough to amortize the copy.
+/// ImmArray literals use an immortal descriptor directly, even when empty.
 fn pir_try_emit_const_array_lit(
   pe : PirEmit,
   elems : Array[LExpr],
@@ -1910,6 +1909,8 @@ fn pir_try_emit_const_array_lit(
   if qbe_is_packed_val_ty(g, elem_ty) {
     return None
   }
+  let words = StringBuilder()
+  let mut i = 0
   let (align_str, elem_is_obj, stride_str, is_rodata) = match elem_ty {
     TInt | TUInt | TChar | TFloat => ("4", "0", "4", true)
     TInt64 | TUInt64 | TDouble => ("8", "0", "0", true)
@@ -1925,10 +1926,82 @@ fn pir_try_emit_const_array_lit(
       }
       ("8", "1", "0", false)
     }
+    TTuple(_) | TStruct(_, _) => {
+      // Small mutable tables can cost more than inline stores when this
+      // is the only user of arr_copy. Immutable tables need no copy.
+      let min_flat = if g.target_wasm { 24 } else { 16 }
+      if !is_imm_arr && n_elems < min_flat { return None }
+      let ft = match pir_flat_elem_tys(g, elem_ty) {
+        Some(ts) => ts
+        None => return None
+      }
+      // Use the resolved layout for both the table and its RC mask.
+      // Even an initially immortal slot can later hold a heap object.
+      let mut mask = 0
+      let mut bit = 1
+      for t in ft {
+        if n_elems == 0 {
+          match t {
+            TString | TInt | TUInt | TChar | TInt64 | TUInt64 | TByte | TBool | TDouble => ()
+            _ => return None
+          }
+        }
+        if qbe_is_obj_ty(g, t) { mask = mask + bit }
+        bit = bit * 2
+      }
+      // Validate every slot before interning any string. Each flat slot
+      // occupies a full word regardless of its scalar array width.
+      let mut pass = 0
+      while pass < 2 {
+        let mut row = 0
+        while row < n_elems {
+          let fs = match (elem_ty, elems[row]) {
+            (TTuple(_), LTuple(xs, _)) | (TStruct(_, _), LStruct(_, xs, _)) if xs.length() == ft.length() => xs
+            _ => return None
+          }
+          let mut j = 0
+          while j < ft.length() {
+            if pass == 1 && (row > 0 || j > 0) { words.write_string(", ") }
+            match (ft[j], fs[j]) {
+              (TString, LLit("string", s, _)) =>
+                if pass == 1 {
+                  let sid = qbe_intern_string(g, s)
+                  words.write_string("l $pion_str_" + sid.to_string() + "_hdr + 24")
+                }
+              (TInt, LLit("int", s, _)) =>
+                if pass == 1 { words.write_string("l " + qbe_parse_int64_lit(s).to_int().to_string()) }
+              (TInt, LUn("-", LLit("int", s, _), _)) =>
+                if pass == 1 { words.write_string("l " + (0L - qbe_parse_int64_lit(s)).to_int().to_string()) }
+              (TUInt, LLit("uint", s, _)) | (TUInt, LLit("int", s, _)) | (TChar, LLit("char", s, _)) =>
+                if pass == 1 { words.write_string("l " + (qbe_parse_int64_lit(s) & 4294967295L).to_string()) }
+              (TByte, LLit("byte", s, _)) =>
+                if pass == 1 { words.write_string("l " + (qbe_parse_int64_lit(s) & 255L).to_string()) }
+              (TDouble, LLit("double", s, _)) =>
+                if pass == 1 { words.write_string("d d_" + qbe_clean_float_lit(s)) }
+              (TDouble, LUn("-", LLit("double", s, _), _)) => {
+                let c = qbe_clean_float_lit(s)
+                if c.starts_with("-") { return None }
+                if pass == 1 { words.write_string("d d_-" + c) }
+              }
+              (TInt64, LUn("-", LLit("int64", s, _), _)) =>
+                if pass == 1 { words.write_string("l " + (0L - qbe_parse_int64_lit(s)).to_string()) }
+              (TInt64, LLit("int64", s, _)) | (TUInt64, LLit("uint64", s, _)) | (TUInt64, LLit("int", s, _)) =>
+                if pass == 1 { words.write_string("l " + qbe_parse_int64_lit(s).to_string()) }
+              (TBool, LLit("bool", s, _)) =>
+                if pass == 1 { words.write_string(if s == "true" { "l 1" } else { "l 0" }) }
+              _ => return None
+            }
+            j = j + 1
+          }
+          row = row + 1
+        }
+        pass = pass + 1
+      }
+      i = n_elems
+      ("8", mask.to_string(), (8 * ft.length()).to_string(), mask == 0)
+    }
     _ => return None
   }
-  let words = StringBuilder()
-  let mut i = 0
   while i < n_elems {
     if i > 0 {
       words.write_string(", ")
