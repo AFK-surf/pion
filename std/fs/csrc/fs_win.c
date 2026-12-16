@@ -965,7 +965,7 @@ int32_t pion_fs_std_utimes_nofollow_now(const char *path, int32_t len, char *err
     return set_path_times(wp, now, now, FILE_FLAG_OPEN_REPARSE_POINT, err_buf, err_cap);
 }
 
-int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
+int32_t pion_fs_std_set_times(const char *path, int32_t len, int32_t nofollow, int64_t atime_ms, int64_t mtime_ms,
                               char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
@@ -975,7 +975,50 @@ int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, i
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
         return -1;
     }
-    return set_path_times(wp, aft, mft, 0, err_buf, err_cap);
+    return set_path_times(wp, aft, mft, nofollow ? FILE_FLAG_OPEN_REPARSE_POINT : 0, err_buf, err_cap);
+}
+
+int32_t pion_fs_file_set_times(int64_t handle, int64_t atime, int64_t mtime, char *err, int32_t cap) {
+    FILETIME aft, mft;
+    if (!ms_to_filetime(atime, &aft) || !ms_to_filetime(mtime, &mft)) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "file_set_times: timestamp out of range");
+        return -1;
+    }
+    if (SetFileTime((HANDLE)(intptr_t)handle, NULL, &aft, &mft)) return 0;
+    set_win_err(err, cap, "SetFileTime failed", GetLastError());
+    return -1;
+}
+
+int32_t pion_fs_std_reflink(const char *src, int32_t slen, const char *dst, int32_t dlen, char *err, int32_t cap) {
+    WCHAR *source = wpath(src, slen, err, cap);
+    if (!source) return -1;
+    free(source);
+    WCHAR *target = wpath(dst, dlen, err, cap);
+    if (!target) return -1;
+    free(target);
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: reflink");
+    return -1;
+}
+
+int32_t pion_fs_file_reflink(int64_t dst, int64_t src, char *err, int32_t cap) {
+    (void)dst;
+    (void)src;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: file_reflink");
+    return -1;
+}
+
+int32_t pion_fs_dir_reflink_file(int64_t src, int64_t parent, const char *name, char *err, int32_t cap) {
+    (void)src;
+    (void)parent;
+    (void)name;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: dir_reflink_file");
+    return -1;
+}
+
+int32_t pion_fs_file_has_extra_metadata(int64_t handle, char *err, int32_t cap) {
+    (void)handle;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: file_has_extra_metadata");
+    return -1;
 }
 
 static int64_t clamp_u64_i64(uint64_t v) {

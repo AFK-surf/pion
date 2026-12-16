@@ -49,6 +49,7 @@ extern "C" fn c_fs_mkdir_mode(path : Ptr, len : Int, mode : Int, err_buf : Ptr, 
 extern "C" fn c_fs_set_times(
   path : Ptr,
   len : Int,
+  nofollow : Int,
   atime_ms : Int64,
   mtime_ms : Int64,
   err_buf : Ptr,
@@ -1008,10 +1009,70 @@ fn set_times_impl(path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[U
     Err(e) => return Err(e)
   }
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_set_times(path.as_cstr(), path.length(), atime_ms, mtime_ms, err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_set_times(path.as_cstr(), path.length(), 0, atime_ms, mtime_ms, err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, ": " + path))
   }
+}
+
+/// Set epoch milliseconds on the entry itself, including a dangling link.
+pub fn set_times_nofollow(w : World, path : String, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let entry = entry_path(path)
+  let err = new_err_buf()
+  ok_unit(c_fs_set_times(entry.as_cstr(), entry.length(), 1, atime_ms, mtime_ms, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_file_set_times(handle : Int64, atime_ms : Int64, mtime_ms : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_set_times"
+
+/// Set epoch milliseconds on an open file. Windows requires write attributes.
+pub fn file_set_times(w : World, f : File, atime_ms : Int64, mtime_ms : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if is_closed(f) {
+    return Err(invalid("file_set_times: closed file"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_file_set_times(f.handle, atime_ms, mtime_ms, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_reflink(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err : Ptr, cap : Int) -> Int = "pion_fs_std_reflink"
+
+/// Exclusively clone an entry without following final links or falling back to a byte copy.
+pub fn reflink(w : World, src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let source = entry_path(src)
+  let target = entry_path(dst)
+  let err = new_err_buf()
+  ok_unit(c_reflink(source.as_cstr(), source.length(), target.as_cstr(), target.length(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_file_reflink(dst : Int64, src : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_reflink"
+
+/// Clone extents into an open destination with Linux FICLONE.
+pub fn file_reflink(w : World, dst : File, src : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if is_closed(dst) || is_closed(src) {
+    return Err(invalid("file_reflink: closed file"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_file_reflink(dst.handle, src.handle, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_file_has_extra_metadata(handle : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_file_has_extra_metadata"
+
+/// Check special mode bits, visible xattrs, Apple flags and macOS extended ACLs.
+pub fn file_has_extra_metadata(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  if is_closed(f) {
+    return Err(invalid("file_has_extra_metadata: closed file"))
+  }
+  let err = new_err_buf()
+  let rc = c_file_has_extra_metadata(f.handle, err, ERR_BUF_CAP)
+  if rc < 0 {
+    return Err(take_err(err))
+  }
+  ptr_free(err)
+  Ok(rc != 0)
 }
 
 /// Returns capacity and free space for the filesystem containing `path`

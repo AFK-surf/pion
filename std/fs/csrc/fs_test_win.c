@@ -40,6 +40,11 @@ int32_t pion_fs_test_subms(const char *path) {
     return ok ? 0 : -1;
 }
 
+int32_t pion_fs_test_xattr(int64_t handle) {
+    (void)handle;
+    return 0;
+}
+
 int32_t pion_fs_test_chmod(const char *path, int32_t mode) {
     (void)path;
     (void)mode;

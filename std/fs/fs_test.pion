@@ -3208,6 +3208,163 @@ test "hard links share content and unsorted listings keep entry types" (w : Worl
   must(remove_all(w, root), "cleanup")
 }
 
+extern "C" fn c_test_xattr(handle : Int64) -> Int = "pion_fs_test_xattr"
+
+test "file_has_extra_metadata: special bits and extended attributes" (w : World) {
+  let root = w_root(w, "extra")
+  let path = join(root, "file")
+  let file = must(create(w, path), "create")
+  if is_windows() {
+    let _ = must_kind(file_has_extra_metadata(w, file), ioerr::ErrorKind::Unsupported, "Windows")
+  } else {
+    check(!must(file_has_extra_metadata(w, file), "plain"), "ordinary metadata")
+    check(c_test_chmod(path.as_cstr(), 1444) == 0, "chmod 01644")
+    check(must(file_has_extra_metadata(w, file), "sticky"), "special bit")
+    check(c_test_chmod(path.as_cstr(), 420) == 0, "chmod 0644")
+    check(!must(file_has_extra_metadata(w, file), "reset"), "ordinary again")
+    let result = c_test_xattr(file.handle)
+    check(result >= 0, "fsetxattr")
+    if result == 1 {
+      check(must(file_has_extra_metadata(w, file), "xattr"), "extended attribute")
+    }
+  }
+  must(close(w, file), "close")
+  let _ = must_kind(file_has_extra_metadata(w, file), ioerr::ErrorKind::InvalidInput, "closed")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "file_set_times and set_times_nofollow update only the selected entry" (w : World) {
+  let root = w_root(w, "times-at")
+  let path = join(root, "target")
+  let link = join(root, "link")
+  let file = must(open(w, path, OpenOptions::{ ..open_options(), write: true, create_new: true }), "create")
+  let invalid_kind = ioerr::ErrorKind::InvalidInput
+  must(file_set_times(w, file, 1234L, -123L), "set handle")
+  let meta = must(file_metadata(w, file), "stat handle")
+  check(meta.atime_ms == 1234L && meta.mtime_ms == -123L, "distinct handle times")
+  if is_windows() {
+    let _ = must_kind(file_set_times(w, file, -11644473600000L, 0L), invalid_kind, "atime range")
+    let _ = must_kind(set_times_nofollow(w, path, 0L, -11644473600001L), invalid_kind, "mtime range")
+  }
+  must(close(w, file), "close")
+  let _ = must_kind(file_set_times(w, file, 0L, 0L), invalid_kind, "closed")
+  must(set_times_nofollow(w, path, 1234L, -123L), "entry")
+  check(must(lstat(w, path), "target").mtime_ms == -123L, "negative entry time")
+  if mklink(path, link) {
+    must(set_times_nofollow(w, link + "/", 2000L, -456L), "link")
+    check(must(lstat(w, link), "link").mtime_ms == -456L, "link time")
+    check(must(stat(w, path), "target").mtime_ms == -123L, "target unchanged")
+    must(remove_file(w, path), "remove target")
+    must(set_times_nofollow(w, link, 3000L, 4000L), "dangling")
+    check(must(lstat(w, link), "dangling").mtime_ms == 4000L, "dangling time")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+fn clone_supported(result : Result[Unit, ioerr::IoError], what : String) -> Bool {
+  match result {
+    Ok(_) => {
+      check(!is_windows(), what + ": unavailable on Windows")
+      true
+    }
+    Err(err) => {
+      check(ioerr::is_kind(err, ioerr::ErrorKind::Unsupported), what + ": " + err.message)
+      false
+    }
+  }
+}
+
+test "reflink family: exclusive creation, isolation, cleanup and invalid arguments" (w : World) {
+  let root = w_root(w, "clone")
+  let path = join(root, "src")
+  let target = join(root, "dst")
+  let anchored = join(root, "child")
+  let opened = join(root, "opened")
+  w_write(w, path, "original")
+  let src = must(open_read(w, path), "source")
+  let dir = must(open_dir(w, root), "dir")
+  let bad = ioerr::ErrorKind::InvalidInput
+  let exists = ioerr::ErrorKind::AlreadyExists
+  let missing = ioerr::ErrorKind::NotFound
+  for name in ["", "bad\u{0}name"] {
+    let _ = must_kind(reflink(w, name, target), bad, "source path")
+    let _ = must_kind(reflink(w, path, name), bad, "target path")
+    let _ = must_kind(set_times_nofollow(w, name, 0L, 0L), bad, "time path")
+  }
+  for name in ["", ".", "..", "a/b", "a\\b", "a\u{0}b"] {
+    let _ = must_kind(dir_reflink_file(w, src, dir, name), bad, "component")
+  }
+  let supported = clone_supported(reflink(w, path, target), "path clone")
+  if supported {
+    check(w_read_all(w, target) == "original", "cloned data")
+    w_write(w, target, "changed")
+    let _ = must_kind(reflink(w, path, target), exists, "exclusive")
+    check(w_read_all(w, target) == "changed", "not overwritten")
+  } else {
+    let _ = must_kind(lstat(w, target), missing, "no partial clone")
+  }
+  let child_ok = clone_supported(dir_reflink_file(w, src, dir, "child"), "anchored clone")
+  check(child_ok == supported, "same volume")
+  if child_ok {
+    check(w_read_all(w, anchored) == "original", "child data")
+    w_write(w, anchored, "child change")
+    let _ = must_kind(dir_reflink_file(w, src, dir, "child"), exists, "exclusive child")
+    check(w_read_all(w, anchored) == "child change", "child not overwritten")
+  } else {
+    let _ = must_kind(lstat(w, anchored), missing, "no partial child")
+  }
+  let dst = must(create(w, opened), "destination")
+  let fd_ok = clone_supported(file_reflink(w, dst, src), "handle clone")
+  check(fd_ok == (is_linux() && supported), "Linux only")
+  must(close(w, dst), "close destination")
+  if fd_ok {
+    check(w_read_all(w, opened) == "original", "handle data")
+    w_write(w, opened, "handle change")
+  }
+  check(w_read_all(w, path) == "original", "isolated source")
+  let _ = must_kind(file_reflink(w, dst, src), bad, "closed destination")
+  let _ = must_kind(file_reflink(w, src, dst), bad, "closed source")
+  let _ = must_kind(dir_reflink_file(w, dst, dir, "other"), bad, "closed file")
+  must(dir_close(w, dir), "close dir")
+  let _ = must_kind(dir_reflink_file(w, src, dir, "other"), bad, "closed dir")
+  must(close(w, src), "close source")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "reflink: directory trees and final links" (w : World) {
+  let root = w_root(w, "tree-clone")
+  let tree = join(root, "tree")
+  let copy_path = join(root, "copy")
+  let link = join(root, "link")
+  let cloned_link = join(root, "link-copy")
+  let absent = join(root, "absent")
+  let _ = must(create_dir(w, tree), "tree")
+  let file = join(tree, "data")
+  w_write(w, file, "data")
+  let tree_ok = clone_supported(reflink(w, tree, copy_path), "tree")
+  if tree_ok {
+    check(!is_linux() && w_read_all(w, join(copy_path, "data")) == "data", "Apple tree")
+  } else {
+    let _ = must_kind(lstat(w, copy_path), ioerr::ErrorKind::NotFound, "no tree")
+  }
+  if !is_windows() {
+    must(symlink(w, absent, link), "dangling link")
+    let src = must(open_read(w, file), "open")
+    let dir = must(open_dir(w, root), "dir")
+    let _ = must_kind(reflink(w, file, link + "/"), ioerr::ErrorKind::AlreadyExists, "occupied link")
+    let _ = must_kind(dir_reflink_file(w, src, dir, "link"), ioerr::ErrorKind::AlreadyExists, "occupied child")
+    let _ = must_kind(lstat(w, absent), ioerr::ErrorKind::NotFound, "did not follow destination")
+    if is_linux() {
+      let _ = must_kind(reflink(w, link + "/", cloned_link), ioerr::ErrorKind::FilesystemLoop, "source link")
+    } else if clone_supported(reflink(w, link, cloned_link), "Apple link") {
+      check(must(read_link(w, cloned_link), "read link") == absent, "copied link text")
+    }
+    must(close(w, src), "close")
+    must(dir_close(w, dir), "close dir")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
 test "utimes_nofollow_now leaves the symlink target untouched" (w : World) {
   let root = w_root(w, "touch")
   let p = join(root, "target")

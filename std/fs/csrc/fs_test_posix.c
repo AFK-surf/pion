@@ -10,6 +10,25 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/xattr.h>
+#endif
+
+int32_t pion_fs_test_xattr(int64_t handle) {
+#if defined(__APPLE__) || defined(__linux__)
+#ifdef __APPLE__
+    int rc = fsetxattr((int)handle, "user.pion", "1", 1, 0, 0);
+#else
+    int rc = fsetxattr((int)handle, "user.pion", "1", 1, 0);
+#endif
+    if (rc == 0) return 1;
+    return errno == ENOTSUP || errno == EOPNOTSUPP ? 0 : -1;
+#else
+    (void)handle;
+    return 0;
+#endif
+}
 
 /* Access at +123456700 ns, modification at -100 ns from the Unix epoch. */
 int32_t pion_fs_test_subms(const char *path) {
