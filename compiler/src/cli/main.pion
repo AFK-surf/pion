@@ -8310,7 +8310,7 @@ fn drv_usage_text() -> String {
   "  pionc query analyze [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query types [--package <name>|-p <name>] [--include-tests] [--locked] [--offline] [--target <target>] [--json] [input]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>] [input1 ...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>|--output <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <fn|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
@@ -10050,6 +10050,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     let mut out_bin = ""
     let mut jobs = 16
     let mut target_override = ""
+    let mut out_flag = "-o"
     let mut emit_obj = ""
     let mut emit_staticlib = ""
     let mut emit_cdylib = ""
@@ -10192,7 +10193,8 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       } else if a == "--jobs" && i + 1 < args.length() {
         jobs = drv_parse_pos_int(args[i + 1], 16)
         i = i + 1
-      } else if a == "-o" && i + 1 < args.length() {
+      } else if (a == "-o" || a == "--output") && i + 1 < args.length() {
+        out_flag = a
         out_bin = args[i + 1]
         i = i + 1
       } else {
@@ -10220,8 +10222,7 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
         )
       }
     }
-    // A target list (several targets, or `--json` / `--out-dir`, which make
-    // even one target a list of one) builds per target into a directory.
+    // In list mode -o is a stem. Each child checks its concrete file path.
     if target_specs.length() > 1 || build_json || multi_out_dir != "" {
       if target_specs.length() == 0 {
         target_specs.push(drv_resolve_qbe_target(world))
@@ -10299,6 +10300,28 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
       target_override
     } else {
       drv_resolve_qbe_target(world)
+    }
+    let linked_out_bin = if out_bin != "" {
+      drv_linked_exe_path(build_resolve_target, out_bin)
+    } else {
+      ""
+    }
+    for output in [
+      (out_flag, linked_out_bin),
+      ("--emit-ssa", emit_ssa),
+      ("--emit-asm", emit_asm),
+      ("--emit-obj", emit_obj),
+      ("--emit-staticlib", emit_staticlib),
+      ("--emit-cdylib", emit_cdylib),
+    ] {
+      let (flag, path) = output
+      if path != "" && fs_is_dir(world, path) {
+        return drv_cmd_fail(
+          world,
+          false,
+          flag + " destination is an existing directory: " + path + "; specify an output file path",
+        )
+      }
     }
     if prof_mask != 0 {
       // Before the `counters` mask folds into the bare `--profile` build mask
@@ -10536,11 +10559,6 @@ fn drv_main_dispatch(world : World, exit_keep : Array[PreparedPackage]) -> Int {
     }
     let diag = drv_diag_compile_new(world, diag_path)
     if diag is Some(_) {
-      let linked_out_bin = if out_bin != "" {
-        drv_linked_exe_path(build_resolve_target, out_bin)
-      } else {
-        ""
-      }
       let explicit_artifacts : Array[String] = [
         out_bin,
         linked_out_bin,

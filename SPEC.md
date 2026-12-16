@@ -3673,6 +3673,9 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
 - **Floating point across libcs**: IEEE-754 arithmetic, `sqrt`, rounding / conversions, `Double`/`Float` formatting and the runtime's own math (built with `-ffp-contract=off` on every target) are bit-for-bit identical between a native build and any cross / libc-variant build of the same program.
   Transcendental functions (`exp`, `ln`/`log*`, `pow`, `cbrt`, trigonometric and hyperbolic functions) call the target's C `libm` and may differ in the last ulp or in a NaN's sign between libcs: musl has its own `libm`, and a glibc floor below 2.29 binds the pre-2.29 symbol versions of `exp`/`log`/`pow` and the SVID-wrapper versions of functions such as `asin`/`acos`/`log` (domain errors). A floor equal to the runtime glibc gives byte-identical results;
   code that needs bit-exact transcendental results on every target uses a pure-Pion math package (`dmath`).
+- **Build output files**: `pionc build` accepts `--output` as an alias for `-o`.
+  Before compilation, each build rejects an existing directory at its executable, Wasm module or explicit `--emit-ssa`, `--emit-asm`, `--emit-obj`, `--emit-staticlib` or `--emit-cdylib` file path.
+  In target-list mode this check applies to each target's output file, leaving the stem and `--out-dir` free to name directories.
 - **`pionc build --target a,b,... [--out-dir <dir>] [-o <dir/stem>] [--json] [--jobs <n>] …`** (or repeated `--target`): builds every listed spec (validated up front: `E_TARGET_UNKNOWN`, `E_BUILD_TARGET_DUPLICATE`) as a child `pionc build --target <spec> -o <dir>/<stem>-<spec>[.exe]` with all other options passed through, running at most `--jobs` children at once (each with `--jobs` divided among them). `<dir>` is `--out-dir`, else `-o`'s directory, else `.`;
   `<stem>` is `-o`'s base name, else the root package name, else the input file / directory name.
   Every target is attempted;
