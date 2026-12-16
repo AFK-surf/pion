@@ -432,13 +432,8 @@ int32_t pion_fs_std_utimes_nofollow_now(const char *path, int32_t len, char *err
     return rc;
 }
 
-static int set_times_at(int fd, const char *path, int flags, int64_t atime_ms, int64_t mtime_ms,
-                        char *err_buf, int32_t err_cap) {
-    struct timespec ts[2];
-    if (!ms_to_timespec(atime_ms, &ts[0]) || !ms_to_timespec(mtime_ms, &ts[1])) {
-        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
-        return -1;
-    }
+static int apply_times(int fd, const char *path, int flags, const struct timespec ts[2],
+                       char *err_buf, int32_t err_cap) {
     int rc;
     do {
         rc = path ? utimensat(fd, path, ts, flags) : futimens(fd, ts);
@@ -448,6 +443,42 @@ static int set_times_at(int fd, const char *path, int flags, int64_t atime_ms, i
         return -1;
     }
     return 0;
+}
+
+static int set_times_at(int fd, const char *path, int flags, int64_t atime_ms, int64_t mtime_ms,
+                        char *err_buf, int32_t err_cap) {
+    struct timespec ts[2];
+    if (!ms_to_timespec(atime_ms, &ts[0]) || !ms_to_timespec(mtime_ms, &ts[1])) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
+        return -1;
+    }
+    return apply_times(fd, path, flags, ts, err_buf, err_cap);
+}
+
+static int set_ns(int fd, const char *path, int flags, int64_t as, int32_t an, int64_t ms, int32_t mn,
+                  char *err, int32_t cap) {
+    struct timespec ts[2] = {{(time_t)as, an}, {(time_t)ms, mn}};
+    if ((int64_t)ts[0].tv_sec != as || (int64_t)ts[1].tv_sec != ms ||
+        (uint32_t)an >= 1000000000u || (uint32_t)mn >= 1000000000u) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "set_times_ns: timestamp out of range");
+        return -1;
+    }
+    return apply_times(fd, path, flags, ts, err, cap);
+}
+
+int32_t pion_fs_std_set_times_ns(const char *path, int32_t len, int32_t nofollow,
+                                 int64_t as, int32_t an, int64_t ms, int32_t mn, char *err, int32_t cap) {
+    if (!check_path(path, len, err, cap)) return -1;
+    return set_ns(AT_FDCWD, path, nofollow ? AT_SYMLINK_NOFOLLOW : 0, as, an, ms, mn, err, cap);
+}
+
+int32_t pion_fs_file_set_times_ns(int64_t handle, int64_t as, int32_t an, int64_t ms, int32_t mn,
+                                  char *err, int32_t cap) {
+    if (handle < 0) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "file_set_times_ns: closed file");
+        return -1;
+    }
+    return set_ns((int)handle, NULL, 0, as, an, ms, mn, err, cap);
 }
 
 int32_t pion_fs_std_set_times(const char *path, int32_t len, int32_t nofollow, int64_t atime, int64_t mtime,
@@ -960,9 +991,9 @@ static int64_t copy_loop(int in, int out, char *err_buf, int32_t err_cap) {
         ssize_t off = 0;
         while (off < n) {
             ssize_t m = write(out, buf + off, (size_t)(n - off));
-            if (m < 0) {
-                if (errno == EINTR) continue;
-                set_errno_err(err_buf, err_cap, "copy: write failed", errno);
+            if (m <= 0) {
+                if (m < 0 && errno == EINTR) continue;
+                set_errno_err(err_buf, err_cap, "copy: write failed", m == 0 ? EIO : errno);
                 free(buf);
                 return -1;
             }
@@ -1029,10 +1060,10 @@ static int64_t copy_data(int in, int out, const struct stat *sst, char *err_buf,
  * (created or truncated). Bytes copied, or -1. macOS tries `fclonefileat`
  * (APFS copy-on-write) when `dst` does not exist yet, Linux
  * `copy_file_range`; both fall back to a read/write loop. */
-int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, int32_t dlen,
+int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, int32_t dlen, int32_t exclusive,
                               char *err_buf, int32_t err_cap) {
     if (!check_path(src, slen, err_buf, err_cap) || !check_path(dst, dlen, err_buf, err_cap)) return -1;
-    int in = open(src, O_RDONLY | O_CLOEXEC);
+    int in = open(src, O_RDONLY | O_CLOEXEC | (exclusive ? O_NOFOLLOW | O_NONBLOCK : 0));
     if (in < 0) {
         set_errno_err(err_buf, err_cap, "copy: open source failed", errno);
         return -1;
@@ -1048,6 +1079,30 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
                 "copy: source is not a regular file");
         close(in);
         return -1;
+    }
+    if (exclusive) {
+        mode_t mode = sst.st_mode & 0777;
+        int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (out < 0) {
+            set_errno_err(err_buf, err_cap, "copy: create destination failed", errno);
+            close(in);
+            return -1;
+        }
+        int64_t n = copy_loop(in, out, err_buf, err_cap);
+        if (n >= 0 && fchmod(out, mode) != 0) {
+            set_errno_err(err_buf, err_cap, "copy: fchmod failed", errno);
+            n = -1;
+        }
+        if (close(in) != 0 && n >= 0) {
+            set_errno_err(err_buf, err_cap, "copy: close source failed", errno);
+            n = -1;
+        }
+        if (close(out) != 0 && n >= 0) {
+            set_errno_err(err_buf, err_cap, "copy: close destination failed", errno);
+            n = -1;
+        }
+        if (n < 0) unlink(dst);
+        return n;
     }
     struct stat dst_st;
     if (stat(dst, &dst_st) == 0 && dst_st.st_dev == sst.st_dev && dst_st.st_ino == sst.st_ino) {
@@ -1505,9 +1560,10 @@ int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char 
 }
 
 /* `symlink(target, link)`; the target is stored verbatim. */
-int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
+int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen, int32_t kind,
                             char *err_buf, int32_t err_cap) {
     if (!check_path(target, tlen, err_buf, err_cap) || !check_path(link, llen, err_buf, err_cap)) return -1;
+    (void)kind;
     if (symlink(target, link) != 0) {
         set_errno_err(err_buf, err_cap, "symlink failed", errno);
         return -1;
