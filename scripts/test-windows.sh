@@ -535,7 +535,54 @@ if [ "${PION_WIN_CPU_SAMPLE:-0}" = 1 ] && command -v typeperf.exe >/dev/null 2>&
   MSYS_NO_PATHCONV=1 typeperf.exe '\Processor(*)\% Processor Time' -si 2 > "$TMP_DIR/cpu_sample.csv" 2>/dev/null &
   CPU_SAMPLER_PID="$!"
 fi
-# The long, independent steps overlap the rest of [5/5]: p98 (two
+# Wave 0: the steps that need none of the MSYS2 packages the CI job installs in
+# the background (gcc, openssl, gzip, diffutils; only Python, the MSYS2 base
+# shell tools, LLVM clang + MSVC, out/pionc_win.exe and out/qbe.exe), started
+# before that install is joined below so they overlap it.
+# The background-step registry itself, on the failure/hang paths a green run
+# never takes (Windows Job Objects here; POSIX in the Linux bootstrap job).
+bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+# setup-pion fetch/publish cases only a real Windows host can check (a pionc.exe stand-in
+# downloaded, verified, unpacked, self-tested and moved into place; a wrong-platform package
+# refused; hung self-tests and a hung publisher build killed through their job objects; the rest
+# of that section runs in the Linux lint step). Pure Python stand-ins, no C compiler.
+# bg_task (not bg_task_low) because it asserts wall-clock bounds, which a starved process
+# would miss. Its non-toolchain cases (setup_pion_rest) start after the join: their real-pionc
+# section probes gcc on PATH, which must not appear between two of their restores.
+PIONC_W="$(cygpath -w "$PIONC")"
+bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain-windows)" \
+  env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+# The cold MSVC build on its own CAS (LLVM clang/clang++ + the VS environment; its
+# CAS keys hold clang's identity and the MSVC environment, nothing the install adds).
+bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
+  "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+# The pionc CLI checks: five took 42 s in series. Balanced as docs + wasm-size (pure
+# pionc, Wave 0) against diag compile + the two cache tests (Wave 2), each lane with
+# its own fallback CAS.
+cli_checks() {
+  lane=$1
+  shift
+  bg_task "$lane" "pionc CLI checks ($*)" env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" \
+    PION_CACHE_DIR="$TMP_DIR/cas_$lane" sh -eu -c '
+      for check do
+        t0=$(date +%s)
+        python3 "$ROOT_DIR/tests/e2e/$check" "$PIONC_W"
+        echo "[SUB_TIME] $check: $(( $(date +%s) - t0 ))s"
+      done
+    ' cli "$@"
+}
+cli_checks cli_docs pionc_docs/check.py diag_wasm_size/check.py
+seg_mark "[5/5] start Wave 0"
+# CI (ci.yml) installs gcc, openssl, gzip and diffutils in the background: join it
+# here, failing closed (cleanup then stops Wave 0); every step below may need them.
+if [ -n "${PION_WAIT_PACMAN_DIR:-}" ]; then
+  sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$PION_WAIT_PACMAN_DIR" "after Wave 0 start"
+  seg_mark "[5/5] join background pacman"
+fi
+# The rest of scripts/test-setup-pion-ci.sh, with the contract check against this pionc.
+bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain)" \
+  env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+# Wave 1: the long, independent steps overlap the rest of [5/5]: p98 (two
 # >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI + COFF
 # unwind + seed frame validation), the core unit tests and the std e2e runs;
 # all are joined before the benchmarks. The std e2e steps share the gate's CAS
@@ -544,28 +591,6 @@ fi
 # pionc processes may share one CAS (atomic staging + kernel file locks, SPEC.md
 # "Decoupled dependency caches"), and none of these steps asserts CAS hits or
 # misses on it (the ones that do use their own directories).
-# The background-step registry itself, on the failure/hang paths a green run
-# never takes (Windows Job Objects here; POSIX in the Linux bootstrap job).
-bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
-# setup-pion fetch/publish cases only a real Windows host can check (a pionc.exe stand-in
-# downloaded, verified, unpacked, self-tested and moved into place; a wrong-platform package
-# refused; hung self-tests and a hung publisher build killed through their job objects; the rest
-# of that section runs in the Linux lint step), followed immediately in the same background
-# slot by the non-toolchain cases so they finish mid-gate instead of trailing Wave 2.
-# toolchain-windows runs first with bg_task (not bg_task_low) because it asserts wall-clock
-# bounds, which a starved process would miss; non-toolchain starts as soon as it finishes.
-PIONC_W="$(cygpath -w "$PIONC")"
-bg_task setup_pion "scripts/test-setup-pion-ci.sh (toolchain-windows + non-toolchain)" sh -eu -c '
-  t0=$(date +%s)
-  PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$1/scripts/test-setup-pion-ci.sh"
-  echo "[SUB_TIME] test-setup-pion-ci.sh (toolchain-windows): $(( $(date +%s) - t0 ))s"
-  t1=$(date +%s)
-  PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$2" sh "$1/scripts/test-setup-pion-ci.sh"
-  echo "[SUB_TIME] test-setup-pion-ci.sh (non-toolchain): $(( $(date +%s) - t1 ))s"
-' setup_pion "$ROOT_DIR" "$PIONC_W"
-# Start the cold MSVC build on its own CAS before the low-priority wave.
-bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
-  "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
 bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 # Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
 # Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
@@ -725,21 +750,7 @@ fi
 # Keep them serial within one worker on the four-core runner.
 bg_task cstub "Windows cstub CAS + parallel cstub CAS (MinGW)" \
   sh "$ROOT_DIR/scripts/test-windows-cstub.sh" "$PIONC" "$TMP_DIR/cstub"
-# The five CLI checks took 42 s in series. Balance docs + wasm-size against
-# diag compile + the two cache tests, each lane with its own fallback CAS.
-cli_checks() {
-  lane=$1
-  shift
-  bg_task "$lane" "pionc CLI checks ($*)" env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" \
-    PION_CACHE_DIR="$TMP_DIR/cas_$lane" sh -eu -c '
-      for check do
-        t0=$(date +%s)
-        python3 "$ROOT_DIR/tests/e2e/$check" "$PIONC_W"
-        echo "[SUB_TIME] $check: $(( $(date +%s) - t0 ))s"
-      done
-    ' cli "$@"
-}
-cli_checks cli_docs pionc_docs/check.py diag_wasm_size/check.py
+# The other pionc CLI lane (docs + wasm-size started in Wave 0).
 cli_checks cli_cache diag_compile/check.py cas_orphan_gc_and_quota/run_windows_e2e.py cache_pack_ci_and_key/run_e2e.py
 seg_mark "[5/5] start p144 [0/4] + CLI checks"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"

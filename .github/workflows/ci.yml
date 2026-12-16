@@ -1136,7 +1136,8 @@ jobs:
         run: |
           # Only the openssl CLI is needed (std/tls e2e test certificates; TLS on
           # Windows is Schannel): the MSYS `openssl` package, not the MinGW library.
-          # Joined (exit code, log) at the top of the test step; fails closed there.
+          # Joined (exit code, log) by scripts/ci-join-pacman.sh in the test step, after test-windows.sh
+          # started the steps that need none of these packages; fails closed there.
           $t = $env:RUNNER_TEMP
           $sh = @'
           rc=0
@@ -1174,35 +1175,11 @@ jobs:
       - name: test-windows (x86_64 --e2e-only)
         run: |
           tar -xf out-win-x64.tar
-          # Join the background pacman: fail closed on a non-zero exit, a vanished
-          # process without an exit code, or 120 s.
-          T0=$(date +%s)
           RT="$(cygpath -u "$RUNNER_TEMP")"
-          PAC_PID="$(cat "$RT/pacman.pid")"
-          # Light polling (a file test every 0.5 s; tasklist and date every 4th round, ~2 s)
-          # so the wait does not spawn Windows processes against pacman's unpacking.
-          N=0
-          while [ ! -f "$RT/pacman.rc" ]; do
-            N=$((N + 1))
-            if [ $((N % 4)) = 0 ]; then
-              if [ $(( $(date +%s) - T0 )) -ge 120 ]; then
-                echo "FAIL: background pacman still running after 120 s" >&2; cat "$RT/pacman.log" >&2; exit 1
-              fi
-              if ! MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $PAC_PID" /NH /FO CSV | grep -q "\"$PAC_PID\""; then
-                [ -f "$RT/pacman.rc" ] && break
-                echo "FAIL: background pacman (PID $PAC_PID) exited without an exit code" >&2; cat "$RT/pacman.log" >&2; exit 1
-              fi
-            fi
-            sleep 0.5
-          done
-          PAC_RC="$(cat "$RT/pacman.rc")"
-          echo "background pacman: rc=$PAC_RC, waited $(( $(date +%s) - T0 ))s in this step"
-          if [ "$PAC_RC" != 0 ]; then
-            echo "FAIL: background pacman exited $PAC_RC" >&2; cat "$RT/pacman.log" >&2; exit 1
-          fi
-          command -v gcc >/dev/null || { echo "FAIL: gcc missing after pacman" >&2; cat "$RT/pacman.log" >&2; exit 1; }
-          command -v openssl >/dev/null || { echo "FAIL: openssl CLI missing (std/tls e2e would be skipped)" >&2; cat "$RT/pacman.log" >&2; exit 1; }
           if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
+            # The next step needs gcc: join the background pacman here (fails closed on a
+            # non-zero exit, a vanished process without an exit code, 120 s, or gcc/openssl missing).
+            sh scripts/ci-join-pacman.sh "$RT" "in this step"
             echo "Merge queue on, main push: test-windows ran in the queue on this commit; cross-compiled executable check only"
             exit 0
           fi
@@ -1215,9 +1192,12 @@ jobs:
             export PATH="$PATH:$PY_SHIM"
           fi
           python3 --version
-          sh scripts/test-windows.sh --e2e-only
+          # test-windows.sh starts the steps that need none of the packages (Wave 0), then
+          # joins the background pacman (scripts/ci-join-pacman.sh, same fail-closed checks).
+          PION_WAIT_PACMAN_DIR="$RT" sh scripts/test-windows.sh --e2e-only
 
-      # Needs gcc (its native build of the same source), so it runs after the pacman join;
+      # Needs gcc (its native build of the same source), so it runs after the pacman join
+      # (in test-windows.sh, or the step above on a PION_CI_CACHE_ONLY run);
       # still its own step, with its own 1-minute cap, in every mode (PION_CI_CACHE_ONLY too).
       - name: Cross-compiled amd64_win executable runs (output == native build)
         timeout-minutes: 1
