@@ -140,3 +140,71 @@ grep -q UNREACHABLE "$WORK/t3.out" && fail "case 3: the interrupted join returne
 grep -q "interrupted tail: the hanging step" "$WORK/t3.err" || fail "case 3: cleanup did not dump the step being joined: $(cat "$WORK/t3.err")"
 wait_for 10 not_alive "$SLOW_PID" || fail "case 3: cleanup left the hanging step running (pid $SLOW_PID)"
 echo "[PASS] bg-tasks: a hanging step stays registered while joined (watchdog dump), is dumped and killed when the gate is interrupted (rc=$RC)"
+
+# 4. scripts/ci-join-pacman.sh (the Windows E2E job's join of its background
+#    pacman) fails closed: a non-zero exit code, a process gone without one, the
+#    timeout, no PID file, a required tool missing; passes on rc=0 with the tools.
+#    The cases run side by side (each polls for ~2 s at most).
+# Its PID file holds a Windows PID where tasklist exists (MSYS2), else a POSIX one.
+winpid() {
+  if [ -r "/proc/$1/winpid" ]; then cat "/proc/$1/winpid"; else echo "$1"; fi
+}
+sleep 30 &
+LIVE=$!
+trap 'kill "$LIVE" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+sleep 30 &
+GONE=$!
+GONE_PID="$(winpid "$GONE")"
+kill "$GONE" 2>/dev/null || true
+wait "$GONE" 2>/dev/null || true
+# <case> <pid or -> <rc or -> [env...]: a pacman dir for the case, then the join in the background.
+join_case() {
+  _d="$WORK/pac_$1"
+  mkdir -p "$_d"
+  echo "LOG-$1" > "$_d/pacman.log"
+  [ "$2" = - ] || printf '%s' "$2" > "$_d/pacman.pid"
+  [ "$3" = - ] || echo "$3" > "$_d/pacman.rc"
+  _c=$1
+  shift 3
+  (
+    _rc=0
+    env PION_PACMAN_TOOLS=sh "$@" sh "$ROOT_DIR/scripts/ci-join-pacman.sh" "$_d" "in case $_c" > "$_d/out" 2>&1 || _rc=$?
+    echo "$_rc" > "$_d/rc"
+  ) &
+}
+LIVE_PID="$(winpid "$LIVE")"
+join_case ok "$LIVE_PID" 0
+join_case nonzero "$LIVE_PID" 1
+join_case vanished "$GONE_PID" -
+join_case timeout "$LIVE_PID" - PION_PACMAN_JOIN_TIMEOUT_S=1
+join_case nopid - -
+join_case tool "$LIVE_PID" 0 PION_PACMAN_TOOLS="sh pion-no-such-tool"
+wait_join() {
+  for _c in ok nonzero vanished timeout nopid tool; do [ -f "$WORK/pac_$_c/rc" ] || return 1; done
+}
+wait_for 30 wait_join || fail "case 4: the joins did not finish in 30 s"
+kill "$LIVE" 2>/dev/null || true
+wait "$LIVE" 2>/dev/null || true
+# <case> <want rc: 0 or nonzero> <text the output must hold>...
+check_join() {
+  _c=$1
+  _want=$2
+  shift 2
+  _rc="$(cat "$WORK/pac_$_c/rc")"
+  _out="$(cat "$WORK/pac_$_c/out")"
+  if [ "$_want" = 0 ]; then
+    [ "$_rc" = 0 ] || fail "case 4 ($_c): rc=$_rc, want 0: $_out"
+  else
+    [ "$_rc" != 0 ] || fail "case 4 ($_c): rc=0, want a failure: $_out"
+  fi
+  for _w do
+    case "$_out" in *"$_w"*) ;; *) fail "case 4 ($_c) output lacks '$_w': $_out" ;; esac
+  done
+}
+check_join ok 0 "background pacman: rc=0, waited " "s in case ok"
+check_join nonzero 1 "background pacman: rc=1" "FAIL: background pacman exited 1" "LOG-nonzero"
+check_join vanished 1 "FAIL: background pacman (PID $GONE_PID) exited without an exit code" "LOG-vanished"
+check_join timeout 1 "FAIL: background pacman still running after 1 s" "LOG-timeout"
+check_join nopid 1 "never started" "LOG-nopid"
+check_join tool 1 "FAIL: pion-no-such-tool missing after pacman" "LOG-tool"
+echo "[PASS] ci-join-pacman: rc=0 joins; non-zero rc, vanished process, timeout, no PID file, missing tool fail closed with the log"
