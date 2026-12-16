@@ -1989,7 +1989,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let mut stack_noesc_hdr = 0
   let mut esc_alloc = 0
   let mut mut_alloc = 0
-  let mut decode_jtbl = 0
+  let mut decode_lut = 0
   let lines = res_nat.ssa.split("\n")
   let mut li = 0
   while li < lines.length() {
@@ -2025,8 +2025,8 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
       if cur_fn.contains("stack_agg_mut_struct(") && ln.contains("$pion_alloc_uninit") {
         mut_alloc = mut_alloc + 1
       }
-      if cur_fn.contains("decode_6way_lite(") && ln.contains("jtbl ") {
-        decode_jtbl = decode_jtbl + 1
+      if cur_fn.contains("decode_6way_lite(") && ln.contains(" =w cultw ") {
+        decode_lut = decode_lut + 1
       }
     }
     li = li + 1
@@ -2042,7 +2042,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   assert_true(stack_noesc_slot >= 5 && stack_noesc_hdr == 0, "stack_noesc_slot=" + stack_noesc_slot.to_string() + " hdr=" + stack_noesc_hdr.to_string())
   assert_true(esc_alloc >= 1, "esc_alloc=" + esc_alloc.to_string())
   assert_true(mut_alloc >= 1, "mut_alloc=" + mut_alloc.to_string())
-  assert_true(decode_jtbl >= 1, "decode_6way_lite must preserve jtbl, got " + decode_jtbl.to_string())
+  assert_true(decode_lut == 1, "decode_6way_lite needs one range check, got " + decode_lut.to_string())
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-2 SROA/stack-agg must compile")
 
   // Declaration-order independence of transitive leaf inline candidate cache:
@@ -2551,7 +2551,7 @@ test "p4_pir_default_regressions" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let res = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
   let s_jtbl = extract_fn(res.ssa, "fn_tail_int_jtbl(")
-  assert_true(s_jtbl.contains("jtbl "), "tail_int_jtbl must emit O(1) jtbl:\n" + s_jtbl)
+  assert_true(s_jtbl.contains("@lut_hit") && !s_jtbl.contains("jtbl "), "tail_int_jtbl must emit O(1) lookup:\n" + s_jtbl)
   let s_flat = extract_fn(res.ssa, "fn_flat_stack_copy(")
   assert_true(!s_flat.contains("pion_alloc_uninit"), "flat_stack_copy must have 0 heap allocs:\n" + s_flat)
   assert_true(s_flat.contains("=l alloc8 24") && !s_flat.contains("storel 3096241923686401, "), "flat_stack_copy must use headerless 24B stack slots:\n" + s_flat)
@@ -6458,5 +6458,42 @@ test "pir_concrete_impl_and_private_mono_guard" {
     assert_true(pos >= 0, remote)
     let indirect = slice_str(remote, pos, p18_find_from(remote, "\n}", pos))
     assert_true(indirect.contains("call $pion_pkg_keys_fn_blocked"), indirect)
+  }
+}
+
+///|
+test "dense constant lookup widens enum tags and keeps dynamic defaults lazy" {
+  let src = StringBuilder()
+  src.write_string("pub enum Wide {\n")
+  for i in 0..<256 {
+    src.write_string("  V" + i.to_string() + "\n")
+  }
+  src.write_string("}\n")
+  let cases =
+    #|pub fn wide(x : Int) -> Wide {
+    #|  match x { 0 => Wide::V0; 1 => Wide::V255; 2 => Wide::V2; 3 => Wide::V3; _ => Wide::V1 }
+    #|}
+    #|pub fn holes(x : Int) -> Int {
+    #|  match x { 0 => 3; 1 => 4; 2 => 5; 4 => 7; _ => x + 20 }
+    #|}
+    #|pub fn lazy(x : Int) -> Int {
+    #|  match x { 0 => 3; 1 => 4; 2 => 5; 3 => 7; _ => x + 20 }
+    #|}
+    #|pub fn dynamic(x : Int) -> Int {
+    #|  match x { 0 => 3; 1 => x + 4; 2 => 5; 3 => 7; _ => 20 }
+    #|}
+  src.write_string(cases)
+  let cr = check_source_files_full("lookups", ["lookups.pion"], [src.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for wasm in [false, true] {
+    let s = emit_qbe_package_multi_for_target(cr.pkg, cr.tc, true, false, [], wasm).ssa
+    assert_true(s.contains("align 4 { w 1, w 256, w 3, w 4 }"), s)
+    let wide = pir_test_extract_fn_ssa(s, "_fn_wide(")
+    assert_true(wide.contains("loaduw ") && wide.contains("extuw "), s)
+    assert_true(pir_test_extract_fn_ssa(s, "_fn_lazy(").contains("@lut_hit"), s)
+    for name in ["holes", "dynamic"] {
+      let f = pir_test_extract_fn_ssa(s, "_fn_" + name + "(")
+      assert_true(f != "" && !f.contains("@lut_hit") && (wasm || f.contains("jtbl ")), s)
+    }
   }
 }

@@ -7169,23 +7169,6 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
 }
 
 ///|
-/// Trivial-body structural fingerprint used to deduplicate shared switch/or-arm
-/// bodies (e.g. `1 | 2 | 3 => 10`, `TEqEq | TBangEq => 7`) onto one label.
-fn pir_trivial_block_key(blk : LBlock) -> Option[String] {
-  if blk.stmts.length() != 0 {
-    return None
-  }
-  match blk.tail {
-    Some(LLit(k, txt, _)) => Some("lit:" + k + ":" + txt)
-    Some(LVar(n, _)) => Some("var:" + n)
-    Some(LConstRef(k, _)) => Some("const:" + k)
-    Some(LCtor(ek, vn, args, _)) =>
-      if args.length() == 0 { Some("ctor:" + ek + "::" + vn) } else { None }
-    _ => None
-  }
-}
-
-///|
 fn pir_is_switch_int_ty(ty : Ty) -> Bool {
   match ty { TInt | TByte | TChar | TInt8 | TUInt => true; _ => false }
 }
@@ -7227,7 +7210,17 @@ fn pir_switch_intern_arm(
   tb : LBlock,
   dup_flag : Array[Bool],
 ) -> Int {
-  match pir_trivial_block_key(tb) {
+  // Deduplicate only trivial, statement-free bodies, including the first.
+  let key = if tb.stmts.length() != 0 { None } else {
+    match tb.tail {
+      Some(LLit(k, txt, _)) => Some("lit:" + k + ":" + txt)
+      Some(LVar(n, _)) => Some("var:" + n)
+      Some(LConstRef(k, _)) => Some("const:" + k)
+      Some(LCtor(ek, vn, args, _)) if args.length() == 0 => Some("ctor:" + ek + "::" + vn)
+      _ => None
+    }
+  }
+  match key {
     Some(tk) =>
       match arm_key_map.get(tk) {
         Some(existing) => { dup_flag[0] = true; existing }
@@ -7254,16 +7247,13 @@ fn pir_try_emit_lite_int_switch(
   }
   let keys : Array[Int] = [first_k]
   let arm_idxs : Array[Int] = [0]
-  let arm_bodies : Array[LBlock] = [LBlock::{ stmts: [], tail: Some(te) }]
+  let arm_bodies : Array[LBlock] = []
   let arm_key_map : Map[String, Int] = Map([])
-  match pir_trivial_block_key(arm_bodies[0]) {
-    Some(tk) => arm_key_map.set(tk, 0)
-    None => ()
-  }
+  let dup_flag : Array[Bool] = [false]
+  let _ = pir_switch_intern_arm(arm_bodies, arm_key_map, LBlock::{ stmts: [], tail: Some(te) }, dup_flag)
   let seen_keys : Map[Int, Bool] = Map([])
   seen_keys.set(first_k, true)
   let mut cur_e = ee
-  let dup_flag : Array[Bool] = [false]
   while true {
     match cur_e {
       LIte(c2, t2, e2, _) =>
@@ -7371,18 +7361,15 @@ fn pir_try_emit_int_switch_with_alias(
   }
   let keys : Array[Int] = [first_k]
   let arm_idxs : Array[Int] = [0]
-  let arm_bodies : Array[LBlock] = [tb]
+  let arm_bodies : Array[LBlock] = []
   let arm_key_map : Map[String, Int] = Map([])
-  match pir_trivial_block_key(tb) {
-    Some(tk) => arm_key_map.set(tk, 0)
-    None => ()
-  }
+  let dup_flag : Array[Bool] = [false]
+  let _ = pir_switch_intern_arm(arm_bodies, arm_key_map, tb, dup_flag)
   let seen_keys : Map[Int, Bool] = Map([])
   seen_keys.set(first_k, true)
 
   let mut cur_eb = eb
   let mut def_blk = eb
-  let dup_flag : Array[Bool] = [false]
   while true {
     let mut step_if : Option[(LExpr, LBlock, LBlock)] = None
     if cur_eb.stmts.length() == 1 {
@@ -7476,6 +7463,175 @@ fn pir_try_emit_int_switch_with_alias(
 }
 
 ///|
+/// Validate before evaluating an enum scrutinee: a rejected Wasm table
+/// falls back to ordinary pattern matching, which evaluates it itself.
+fn pir_try_emit_dense_const_lut(
+  pe : PirEmit,
+  sreg : String,
+  scrut : Option[LExpr],
+  keys : Array[Int],
+  idxs : Array[Int],
+  arms : Array[LBlock],
+  def : Option[LBlock],
+  low : Int,
+  span : Int,
+  dest : String,
+  slot : String,
+  ty : Ty,
+) -> Bool {
+  let g = pe.g
+  if dest == "" && slot == "" { return false }
+  let tags = match ty {
+    TEnum(_, _) => qbe_is_unboxed_unit_enum(g, ty)
+    TOption(t) => qbe_is_unboxed_unit_enum(g, t) && qbe_is_niche_opt_inner(g, t)
+    _ => false
+  }
+  let mut kind = match ty {
+    TBool | TByte | TInt8 => "b"
+    TInt | TUInt | TChar => "w"
+    TInt64 | TUInt64 | TString => "l"
+    TFloat => "s"
+    TDouble => "d"
+    _ => if tags { "b" } else { return false }
+  }
+  let vals : Array[String] = []
+  // Only a table with holes needs a literal default. A full interval
+  // can keep an arbitrary out-of-range path, including early returns.
+  let holes = keys.length() < span
+  let count = arms.length() + (if holes { 1 } else { 0 })
+  for ai in 0..<count {
+    let arm = if ai < arms.length() { arms[ai] } else {
+      match def { Some(db) => db; None => return false }
+    }
+    // LLBC can wrap a wildcard result as let tmp = value; tmp.
+    // Only unwrap the exact forwarding binding and still prove the RHS below.
+    let e = if arm.stmts.length() == 0 {
+      match arm.tail { Some(x) => x; None => return false }
+    } else if arm.stmts.length() == 1 {
+      match (arm.stmts[0], arm.tail) {
+        (LSLet(tmp, t, rhs), Some(LVar(v, vt))) if tmp == v && ty_exact_eq(t, ty) &&
+          ty_exact_eq(vt, ty) && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) => rhs
+        _ => return false
+      }
+    } else { return false }
+    if !ty_exact_eq(l_expr_ty(e), ty) { return false }
+    let v = match e {
+      LCtor("Option", "None", _, _) if tags => "0"
+      LCtor(_, _, _, _) if tags => {
+        let ctor = match e {
+          LCtor("Option", "Some", args, _) if args.length() == 1 => args[0]
+          _ => e
+        }
+        let tag = match ctor {
+          LCtor(ek, vn, args, _) if args.length() == 0 => pir_unit_enum_abi_val(g, ek, vn)
+          _ => return false
+        }
+        if tag <= 0 { return false }
+        if tag > 255 { kind = "w" }
+        tag.to_string()
+      }
+      LLit("string", txt, _) => "$pion_str_" + qbe_intern_string(g, txt) + "_hdr + 24"
+      LLit("bool", txt, _) => if txt == "true" { "1" } else { "0" }
+      LLit("float", txt, _) => "s_" + qbe_clean_float_lit(txt)
+      LLit("double", txt, _) => "d_" + qbe_clean_float_lit(txt)
+      LUn("-", LLit("float", txt, _), _) => "s_-" + qbe_clean_float_lit(txt)
+      LUn("-", LLit("double", txt, _), _) => "d_-" + qbe_clean_float_lit(txt)
+      LLit("uint64", txt, _) => qbe_parse_int64_lit(txt).to_string()
+      LLit(_, txt, _) => txt
+      _ => return false
+    }
+    vals.push(v)
+  }
+  let hole = if holes { vals[arms.length()] } else { "" }
+  let table : Array[String] = []
+  let mut i = 0
+  while i < span {
+    table.push(hole)
+    i = i + 1
+  }
+  i = 0
+  while i < keys.length() {
+    table[keys[i] - low] = vals[idxs[i]]
+    i = i + 1
+  }
+  let words = StringBuilder()
+  i = 0
+  for v in table {
+    if i > 0 { words.write_string(", ") }
+    words.write_string(kind + " " + v)
+    i = i + 1
+  }
+  let align_str = if kind == "b" { "1" } else if kind == "w" || kind == "s" { "4" } else { "8" }
+  let data = StringBuilder()
+  let raw = words.to_string()
+  let name = "$" + qbe_imm_data_sym(g, "lut|" + raw)
+  let sym = qbe_intern_imm_words_sym(g, name, align_str, !(ty is TString), raw, data)
+  if sym == name + "_words" { g.i32_literal_tables.push(data.to_string()) }
+
+  let immut = dest != "" && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
+  if dest != "" && !immut { pir_ensure_dest_slot(pe, dest, ty) }
+  let key = match scrut {
+    Some(e) => {
+      let temps : Array[(String, Ty)] = []
+      let sv = pir_emit_expr_borrowed(pe, e, temps)
+      let w = qbe_tmp(g)
+      qbe_emit3(g, w, " =w copy ", sv.reg)
+      pir_drop_temps(pe, temps)
+      w
+    }
+    None => sreg
+  }
+  let base = if scrut is Some(_) { low + 1 } else { low }
+  let idx = if base == 0 { key } else {
+    let w = qbe_tmp(g)
+    qbe_emit5(g, w, " =w sub ", key, ", ", base.to_string())
+    w
+  }
+  let hit = qbe_lbl(g, "lut_hit")
+  let miss = qbe_lbl(g, "lut_def")
+  let end = qbe_lbl(g, "lut_end")
+  let ok = qbe_tmp(g)
+  qbe_emit5(g, ok, " =w cultw ", idx, ", ", span.to_string())
+  qbe_emit_term_jnz(g, ok, hit, miss)
+  qbe_emit_lbl(g, hit)
+  let wide = qbe_tmp(g)
+  qbe_emit3(g, wide, " =l extuw ", idx)
+  // The scalar array loaders already produce the required register width.
+  // Compact tags use the same zero-extension as Byte or Char.
+  let elem = if !tags { ty } else if kind == "b" { TByte } else { TChar }
+  let ptr = qbe_emit_arr_ep_ty(g, sym, wide, elem)
+  let reg = qbe_load_arr_elem(g, ptr, elem)
+  let preds = [g.cur_lbl]
+  let regs = [reg]
+  qbe_emit_term2(g, "jmp ", end)
+  qbe_emit_lbl(g, miss)
+  match def {
+    Some(db) => {
+      let dv = pir_emit_block(pe, db, "", ty, true)
+      if !g.block_term {
+        regs.push(match dv { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) })
+        preds.push(g.cur_lbl)
+        qbe_emit_term2(g, "jmp ", end)
+      }
+    }
+    None => qbe_emit_non_exhaustive_trap(g, pe.fn_span)
+  }
+  qbe_emit_lbl(g, end)
+  let result = pir_emit_multi_phi(g, ty, preds, regs)
+  if slot != "" {
+    pir_store_slot(g, slot, ty, result)
+  } else if dest != "" {
+    if g.boxed_mut_vars.contains(dest) {
+      pir_store_boxed_cell(pe, dest, ty, result)
+    } else if !immut {
+      pir_store_slot(g, pir_get_slot(pe, dest, ty), ty, result)
+    }
+    if scrut is Some(_) { pir_finish_match_dest(pe, dest, ty, immut, immut, result) }
+  }
+  true
+}
+
+///|
 fn pir_emit_int_switch_dispatch(
   pe : PirEmit,
   sreg : String,
@@ -7537,7 +7693,11 @@ fn pir_emit_int_switch_dispatch(
     let min_k = skeys[0]
     let max_k = skeys[n - 1]
     let span_i64 = max_k.to_int64() - min_k.to_int64() + 1L
-    if !g.target_wasm && span_i64 > 0L && span_i64 <= 256L && n.to_int64() * 2L >= span_i64 {
+    let dense = span_i64 > 0L && span_i64 <= 256L && n.to_int64() * 2L >= span_i64
+    if dense && pir_try_emit_dense_const_lut(
+      pe, sreg, None, skeys, sarms, arm_bodies, Some(def_blk), min_k, span_i64.to_int(), dest, slot_override, ty,
+    ) { return }
+    if !g.target_wasm && dense {
       let span = span_i64.to_int()
       let idx_reg = if min_k == 0 {
         sreg
@@ -7671,7 +7831,7 @@ fn pir_try_emit_unit_enum_jtbl(
   ty : Ty,
 ) -> Bool {
   let g = pe.g
-  if g.target_wasm || !qbe_is_unboxed_unit_enum(g, sty) {
+  if !qbe_is_unboxed_unit_enum(g, sty) {
     return false
   }
   let tags : Array[Int] = []
@@ -7736,6 +7896,10 @@ fn pir_try_emit_unit_enum_jtbl(
   }
   let span = max_t - min_t + 1
   if span <= 0 || span > 256 || n * 2 < span { return false }
+  if pir_try_emit_dense_const_lut(
+    pe, "", Some(scrut), tags, arm_idxs, arm_bodies, def_blk, min_t, span, dest, "", ty,
+  ) { return true }
+  if g.target_wasm { return false }
   let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
   let use_phi = immut_dest && arm_bodies.length() <= 61
   if dest.length() > 0 && !use_phi { pir_ensure_dest_slot(pe, dest, ty) }

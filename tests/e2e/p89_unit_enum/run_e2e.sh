@@ -140,6 +140,18 @@ fn day_num(d : Day) -> Int {
   }
 }
 
+fn day_dynamic(d : Day, first : Int) -> Int {
+  match d {
+    Day::Mon => first
+    Day::Tue => 2
+    Day::Wed => 3
+    Day::Thu => 4
+    Day::Fri => 5
+    Day::Sat => 6
+    Day::Sun => 7
+  }
+}
+
 fn try_color_sum(a : Option[Color], b : Option[Color]) -> Option[Int] {
   let ca = a?
   let cb = b?
@@ -175,7 +187,9 @@ fn test_basic_and_jtbl() -> Int {
   let days : Array[Day] = [Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri, Day::Sat, Day::Sun]
   let mut dsum = 0
   for d in days {
-    dsum += day_num(d)
+    let n = day_num(d)
+    if day_dynamic(d, n) != n { return -1 }
+    dsum += n
   }
   // 60 + 15 + 28 = 103
   acc + dsum
@@ -439,7 +453,12 @@ assert "$pion_enum_u_Color_" not in ssa, "unexpected static $pion_enum_u_Color_ 
 assert "$pion_enum_u_Day_" not in ssa, "unexpected static $pion_enum_u_Day_ hdr"
 assert "$pion_drop_enum_Color" not in ssa, "unexpected $pion_drop_enum_Color"
 assert "$pion_drop_enum_Day" not in ssa, "unexpected $pion_drop_enum_Day"
-assert "jtbl " in ssa, "expected jtbl for 7-variant Day match"
+def body(name):
+    return next(f.split('\n}', 1)[0] for f in ssa.split('function ') if f.startswith('w $pion_fn_' + name + '('))
+day = body("day_num")
+assert "@lut_hit" in day and "jtbl " not in day, day
+assert any('section ".rodata"' in line and 'align 4 { w 1, w 2, w 3, w 4, w 5, w 6, w 7 }' in line for line in ssa.splitlines())
+assert "jtbl " in body("day_dynamic"), "dynamic Day arm must keep jump table"
 assert "_ZAInt_ZE" in ssa and "Color_ZE" in ssa, "expected distinct GKey[Int] and GKey[Color] vmap symbols"
 assert "$pion_enum_u_GenUnit_M2_U1_hdr" in ssa, "generic unit-like enum GenUnit[T] must remain boxed"
 SSA_EOF

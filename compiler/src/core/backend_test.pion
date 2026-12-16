@@ -6931,7 +6931,6 @@ test "p89_unit_enum_unboxed_ssa" {
   let mut f_mk_arr_opt = ""
   let mut f_map_color = ""
   let mut f_two_vmaps = ""
-  let mut f_init_body = ""
   let mut fi = 0
   while fi < funcs.length() {
     let f = funcs[fi]
@@ -6957,14 +6956,12 @@ test "p89_unit_enum_unboxed_ssa" {
       f_map_color = f
     } else if f.contains("$pion_fn_use_two_gkey_vmaps(") {
       f_two_vmaps = f
-    } else if f.contains("$pion_init_consts__body(") {
-      f_init_body = f
     }
     fi = fi + 1
   }
   assert_true(f_mk_red != "" && (f_mk_red.contains("copy 1") || f_mk_red.contains("ret 1")) && !f_mk_red.contains("pion_alloc") && !f_mk_red.contains("pion_rc_"), f_mk_red)
   assert_true(f_match_color != "" && !f_match_color.contains("pion_rc_") && !f_match_color.contains("pion_alloc"), f_match_color)
-  assert_true(f_match_day != "" && f_match_day.contains("jtbl ") && !f_match_day.contains("pion_rc_"), f_match_day)
+  assert_true(f_match_day != "" && f_match_day.contains("@lut_hit") && !f_match_day.contains("jtbl ") && !f_match_day.contains("pion_rc_"), f_match_day)
   assert_true(f_opt_niche != "" && !f_opt_niche.contains("pion_alloc") && !f_opt_niche.contains("pion_rc_") && !f_opt_niche.contains("$pion_none_hdr"), f_opt_niche)
   assert_true(f_opt_use != "" && !f_opt_use.contains("pion_alloc") && !f_opt_use.contains("pion_rc_"), f_opt_use)
   // Holder has only non-obj fields (Color, Option[Color], Int) -> drop_fn == 0, zero rc
@@ -6990,13 +6987,9 @@ test "p89_unit_enum_unboxed_ssa" {
       f_two_vmaps.contains("Color_ZE"),
     f_two_vmaps,
   )
-  // Actual top-level init body ($pion_init_consts__body): no $pion_rc_immortalize, no $pion_enum_*_hdr
-  assert_true(
-    f_init_body != "" &&
-      !f_init_body.contains("pion_rc_immortalize") &&
-      !f_init_body.contains("$pion_enum_"),
-    f_init_body,
-  )
+  // Green has ABI tag 2. This single literal needs no init body or RC.
+  assert_true(ssa.contains("data $pion_const_DEF_COLOR = align 8 { l 2 }"), ssa)
+  assert_true(!ssa.contains("$pion_init_consts__body(") && !ssa.contains("call $pion_rc_immortalize"), ssa)
 }
 
 ///|
@@ -18340,7 +18333,7 @@ test "step3_w1: a recursion assumption withdrawn in unit mode never reaches the 
 }
 
 ///|
-test "integer patterns: dense Int8 and UInt switches use native jtbl and wasm32 BST" {
+test "integer patterns: dense Int8 and UInt switches share a word table on both targets" {
   let src =
     #|pub fn dense_i8(x : Int8) -> Int {
     #|  match x { 0x80 => 1; -127 => 3; -126 => 6; -125 => 9; _ => 0 }
@@ -18356,13 +18349,13 @@ test "integer patterns: dense Int8 and UInt switches use native jtbl and wasm32 
     let hdr = "_fn_" + name + "("
     let native_fn = j2_extract_fn(native_ssa, hdr)
     let wasm_fn = j2_extract_fn(wasm_ssa, hdr)
-    assert_true(native_fn.contains("jtbl "), native_ssa)
-    assert_true(!wasm_fn.contains("jtbl ") && wasm_fn.contains("csltw "), wasm_ssa)
+    assert_true(native_fn.contains("@lut_hit") && native_fn.contains("loadsw "), native_ssa)
+    assert_true(!wasm_fn.contains("jtbl ") && wasm_fn.contains("@lut_hit"), wasm_ssa)
   }
 }
 
 ///|
-test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and unit isolation" {
+test "step3_w2b: named const lookup across scalar int types, 200-arm dispatch, and unit isolation" {
   let single_src =
     #|pub let OP_0 : Int = 0
     #|pub let OP_1 : Int = OP_0 + 1
@@ -18454,11 +18447,11 @@ test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and
   let mut fi = 0
   while fi < fns.length() {
     let f = j2_extract_fn(unit_ssa, "export function w $pion_fn_" + fns[fi] + "(")
-    assert_true(f.length() > 0 && f.contains("jtbl ") && !f.contains("$pion_const_"), fns[fi] + " must emit jtbl with 0 const loads:\n" + f)
+    assert_true(f.length() > 0 && f.contains("@lut_hit") && !f.contains("$pion_const_"), fns[fi] + " must emit a lookup table with 0 const loads:\n" + f)
     fi = fi + 1
   }
 
-  // 200-arm dense named-const match (wasm_vm exec.pion shape, span 200 <= 256) must emit jtbl.
+  // 200-arm dense named-const match (wasm_vm exec.pion shape, span 200 <= 256) must emit a lookup table.
   let big_sb = StringBuilder()
   let mut k = 0
   while k < 200 {
@@ -18476,7 +18469,7 @@ test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and
   assert_true(cr200.diagnostics.length() == 0, check_result_to_json(cr200.diagnostics))
   let ssa200 = emit_qbe_package_with_tc(cr200.pkg, cr200.tc, true).ssa
   let f200 = j2_extract_fn(ssa200, "export function w $pion_fn_disp200(")
-  assert_true(f200.length() > 0 && f200.contains("jtbl ") && !f200.contains("$pion_const_"), "disp200 must emit single jtbl:\n" + f200)
+  assert_true(f200.length() > 0 && f200.contains("@lut_hit") && !f200.contains("$pion_const_"), "disp200 must emit a single lookup table:\n" + f200)
 
   // Wrapping Int literal `0xFFFFFFFF` (-1) must remain static `l -1` and fold in `match` with 0 const loads;
   // span 257 (`0..=256`) must fall back to BST (no `jtbl`).
@@ -18498,7 +18491,7 @@ test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and
   let ssa_w = emit_qbe_package_with_tc(cr_w.pkg, cr_w.tc, true).ssa
   assert_true(ssa_w.contains("data $pion_const_WRAP_M = align 8 { l -1 }"), "0xFFFFFFFF Int const must emit static l -1:\n" + ssa_w)
   let f_wrap = j2_extract_fn(ssa_w, "export function w $pion_fn_disp_wrap(")
-  assert_true(f_wrap.length() > 0 && f_wrap.contains("jtbl ") && !f_wrap.contains("$pion_const_"), "disp_wrap must fold WRAP_M with 0 const loads:\n" + f_wrap)
+  assert_true(f_wrap.length() > 0 && f_wrap.contains("@lut_hit") && !f_wrap.contains("$pion_const_"), "disp_wrap must fold WRAP_M with 0 const loads:\n" + f_wrap)
   let f257 = j2_extract_fn(ssa_w, "export function w $pion_fn_disp257(")
   assert_true(f257.length() > 0 && !f257.contains("jtbl "), "span 257 must fall back to BST without jtbl:\n" + f257)
 
