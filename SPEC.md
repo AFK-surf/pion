@@ -4643,6 +4643,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `dir_metadata_at(w, d, name)` follows a final link and `dir_symlink_metadata_at(w, d, name)` examines the link itself.
     Following links (including the default file open) can reach outside the directory.
     `dir_read_dir(w, d)` returns `Array[DirEntry]` in filesystem order like `read_dir_unsorted`, starting afresh on every call.
+    `dir_read_dir_meta(w, d) -> Result[Array[DirMetaEntry], IoError]` has the same order and restart behavior and rejects a closed handle with `InvalidInput`.
+    Each `DirMetaEntry` has public fields `name : String`, `kind : FileKind` (without following links) and `mode : Int`.
+    POSIX reads kind and the low 12 mode bits together with `fstatat(AT_SYMLINK_NOFOLLOW)`, skipping entries that disappeared (`ENOENT`) and reporting other errors.
+    Windows uses the enumeration attributes and reparse tag (name surrogates count as links), with mode zero.
+    A listing is not an atomic snapshot.
   - `dir_create_dir(w, d, name, mode : Int64)` creates a new directory.
     `dir_set_permissions(w, d, mode : Int64)` acts on the directory itself.
     Both use the low 12 bits on POSIX (creation subject to umask) and ignore mode on Windows.
@@ -4847,6 +4852,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     otherwise the longest existing prefix is resolved (symlinks followed, at most 32 hops) and the missing tail appended with `.` / `..` folded;
     `ELOOP` is `Err`. Windows `GetFullPathNameW` + `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED)` on the longest existing prefix, `\\?\` / `\\?\UNC\` removed;
     a dangling reparse point is `Err`.
+  - `canonicalize_existing(w, path) -> Result[String, IoError]` resolves the whole path, following links, without appending a missing suffix.
+    A missing target or dangling link returns `NotFound`, an empty path or embedded NUL returns `InvalidInput`.
+    POSIX uses `realpath`; Windows opens the existing target and gets its normalized path from that handle with the same prefix removal as `canonicalize`.
+    No separate existence check is needed. A later use of the returned name can still observe changes to the filesystem.
   - `rename(w, from, to) -> Result[Unit, IoError]` (Go `os.Rename`, Rust `fs::rename`): POSIX `rename(2)`;
     Windows, as Rust's `fs::rename`, opens the entry itself (`DELETE`, `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, sharing everything) and renames the handle with `SetFileInformationByHandle(FileRenameInfoEx)`, flags `REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`, so — as on POSIX — a read-only target and a target other handles hold open with delete sharing are replaced (those handles keep the old file);
     where that class is missing or refused (`ERROR_INVALID_PARAMETER` / `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_FUNCTION`: before Windows 10 1607, FAT) it falls back to `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which refuses a read-only or open target (`PermissionDenied`). Neither ever copies (no `MOVEFILE_COPY_ALLOWED`);
@@ -4885,6 +4894,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     On Windows they select the file or directory flag explicitly without probing the target, including for dangling links.
   - `read_dir_unsorted(w, path) -> Result[Array[DirEntry], IoError]` preserves native enumeration order, which may vary between calls.
     Entries and errors follow `read_dir`.
+    `read_dir_names_unsorted(w, path) -> Result[Array[String], IoError]` returns just the names in native order, excluding `.` and `..`, with the same directory errors and no per-entry type probes.
     `hard_link(w, src, dst) -> Result[Unit, IoError]` creates another name for an existing file on the same filesystem without replacing an existing destination (POSIX `linkat(..., 0)` without following a final source symlink, Windows `CreateHardLinkW`).
     `utimes_nofollow_now(w, path) -> Result[Unit, IoError]` sets access and modification times to now on the final entry itself, including a dangling symlink (`utimensat` with `AT_SYMLINK_NOFOLLOW`, Windows `SetFileTime` on a handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`).
   - Locks (Rust 1.89 `File::lock` family) on an open `File` (e.g. `open(w, p, OpenOptions::{ ..open_options(), write: true, create: true })`): `lock(w, f)` (exclusive, blocking), `lock_shared(w, f)` (blocking), `try_lock(w, f) -> Result[Bool, IoError]` / `try_lock_shared(w, f) -> Result[Bool, IoError]` (`Ok(false)` when another handle holds a conflicting lock), `unlock(w, f)` (`Ok` when none is held). POSIX `flock(LOCK_EX | LOCK_SH [| LOCK_NB])` on the open file description (`EINTR` retried);

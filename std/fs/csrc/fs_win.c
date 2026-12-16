@@ -33,6 +33,7 @@
 #include <wchar.h>
 
 #include "pion_ioerr.h"
+#include "fs_list.h"
 #include "fs_path_ns.h"
 
 #define FS_O_READ 1
@@ -1171,15 +1172,6 @@ int32_t pion_fs_std_unlink(const char *path, int32_t len, char *err_buf, int32_t
     return delete_path(path, len, 0, err_buf, err_cap);
 }
 
-typedef struct {
-    char *name;
-    int kind;
-} DirEnt;
-
-static int dirent_cmp(const void *a, const void *b) {
-    return strcmp(((const DirEnt *)a)->name, ((const DirEnt *)b)->name);
-}
-
 static WCHAR *join_star(const WCHAR *dir) {
     size_t n = wcslen(dir);
     WCHAR *out = (WCHAR *)malloc((n + 3) * sizeof(WCHAR));
@@ -1205,16 +1197,16 @@ static int is_dot(const WCHAR *n) {
     return n[0] == L'.' && (n[1] == L'\0' || (n[1] == L'.' && n[2] == L'\0'));
 }
 
-static char *list_wide(WCHAR *wp, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap);
+static char *list_wide(WCHAR *wp, int32_t format, int64_t *len_out, char *err_buf, int32_t err_cap);
 
-char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
+char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t format, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return NULL;
-    return list_wide(wp, sorted, len_out, err_buf, err_cap);
+    return list_wide(wp, format, len_out, err_buf, err_cap);
 }
 
-static char *list_wide(WCHAR *wp, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap) {
+static char *list_wide(WCHAR *wp, int32_t format, int64_t *len_out, char *err_buf, int32_t err_cap) {
     WCHAR *pat = join_star(wp);
     if (!pat) {
         free(wp);
@@ -1248,65 +1240,41 @@ static char *list_wide(WCHAR *wp, int32_t sorted, int64_t *len_out, char *err_bu
         return NULL;
     }
     free(wp);
-    size_t cap = 32, n = 0, bytes = 1;
-    DirEnt *ents = (DirEnt *)malloc(cap * sizeof(DirEnt));
-    int fail = ents ? 0 : 1;
+    DirList list = {0};
+    int fail = 0;
     DWORD ferr = 0;
     do {
-        if (fail) break;
         if (is_dot(fd.cFileName)) continue;
-        if (n == cap) {
-            DirEnt *ne = (DirEnt *)realloc(ents, cap * 2 * sizeof(DirEnt));
-            if (!ne) {
-                fail = 1;
-                break;
-            }
-            ents = ne;
-            cap *= 2;
-        }
-        char *nm = wide_to_utf8(fd.cFileName);
-        if (!nm) {
+        char name[3 * MAX_PATH];
+        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) {
+            ferr = GetLastError();
             fail = 1;
             break;
         }
-        int k;
-        if (is_link_tag(fd.dwFileAttributes, fd.dwReserved0)) k = FS_K_LINK;
-        else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) k = FS_K_DIR;
-        else k = FS_K_FILE;
-        ents[n].name = nm;
-        ents[n].kind = k;
-        bytes += strlen(nm) + 2;
-        n++;
+        int kind = FS_K_FILE;
+        if (format != LIST_NAMES) {
+            if (is_link_tag(fd.dwFileAttributes, fd.dwReserved0) ||
+                (format == LIST_META && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                 (fd.dwReserved0 & 0x20000000u))) kind = FS_K_LINK;
+            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) kind = FS_K_DIR;
+        }
+        if (!list_append(&list, format, name, kind, 0)) {
+            fail = 1;
+            break;
+        }
     } while (FindNextFileW(fh, &fd));
     if (!fail) {
         ferr = GetLastError();
-        if (ferr != ERROR_NO_MORE_FILES) fail = 2;
+        if (ferr != ERROR_NO_MORE_FILES) fail = 1;
+        else ferr = 0;
     }
     FindClose(fh);
-    char *out = NULL;
-    if (!fail) {
-        if (sorted && n > 1) qsort(ents, n, sizeof(DirEnt), dirent_cmp);
-        out = (char *)malloc(bytes);
-        if (!out) fail = 1;
-    }
-    size_t pos = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (out) {
-            size_t nl = strlen(ents[i].name);
-            out[pos++] = (char)('0' + ents[i].kind);
-            memcpy(out + pos, ents[i].name, nl + 1);
-            pos += nl + 1;
-        }
-        free(ents[i].name);
-    }
-    free(ents);
-    if (fail) {
-        free(out);
-        if (fail == 2) set_win_err(err_buf, err_cap, "FindNextFileW failed", ferr);
+    char *out = fail ? NULL : list_finish(&list, format, len_out);
+    if (!out) {
+        free(list.data);
+        if (ferr) set_win_err(err_buf, err_cap, "read_dir failed", ferr);
         else set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "read_dir: out of memory");
-        return NULL;
     }
-    *len_out = (int64_t)pos;
     return out;
 }
 
@@ -1735,6 +1703,33 @@ static char *canon_path(const char *path) {
     }
     out = canon_wide_to_cstr(full, flen);
     free(full);
+    return out;
+}
+
+char *pion_fs_std_canonicalize_existing(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    WCHAR *wp = wpath(path, len, err_buf, err_cap);
+    if (!wp) return NULL;
+    HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "canonicalize_existing failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
+        return NULL;
+    }
+    free(wp);
+    WCHAR *src;
+    DWORD slen;
+    SetLastError(0);
+    WCHAR *base = canon_final_path(h, &src, &slen);
+    char *out = base ? canon_wide_to_cstr(src, slen) : NULL;
+    if (!out) {
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "canonicalize_existing failed", e ? e : ERROR_NOT_ENOUGH_MEMORY);
+    }
+    free(base);
+    CloseHandle(h);
     return out;
 }
 
@@ -3002,13 +2997,13 @@ int32_t pion_fs_dir_stat(int64_t h, const char *name, int32_t kind, int64_t *out
     return ok ? 0 : -1;
 }
 
-char *pion_fs_dir_list(int64_t h, int64_t *len, char *err, int32_t cap) {
+char *pion_fs_dir_list(int64_t h, int32_t meta, int64_t *len, char *err, int32_t cap) {
     WCHAR *wp = final_path(dir_ptr(h)->h);
     if (!wp) {
         set_win_err(err, cap, "directory name failed", GetLastError());
         return NULL;
     }
-    return list_wide(wp, 0, len, err, cap);
+    return list_wide(wp, meta ? LIST_META : LIST_ENTRIES, len, err, cap);
 }
 
 int32_t pion_fs_dir_sync(int64_t h, char *err, int32_t cap) {

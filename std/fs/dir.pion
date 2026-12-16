@@ -13,10 +13,9 @@ fn component(name : String) -> Bool {
     return false
   }
   let win = is_windows()
-  let b = name.to_bytes()
   let mut i = 0
-  while i < b.length() {
-    let c = b[i].to_int()
+  while i < name.length() {
+    let c = name.code_unit_at(i)
     if c == 0 || c == 47 || c == 92 || (win && c == 58) {
       return false
     }
@@ -132,7 +131,7 @@ fn dir_stat(d : Dir, name : String, kind : Int) -> Result[Metadata, ioerr::IoErr
   Ok(m)
 }
 
-extern "C" fn c_dir_list(h : Int64, len : Ptr, err : Ptr, cap : Int) -> Ptr = "pion_fs_dir_list"
+extern "C" fn c_dir_list(h : Int64, meta : Int, len : Ptr, err : Ptr, cap : Int) -> Ptr = "pion_fs_dir_list"
 
 /// List from the beginning in filesystem order, omitting dot entries.
 pub fn dir_read_dir(w : World, d : Dir) -> Result[Array[DirEntry], ioerr::IoError] {
@@ -142,8 +141,39 @@ pub fn dir_read_dir(w : World, d : Dir) -> Result[Array[DirEntry], ioerr::IoErro
   }
   let len = ptr_alloc(8L)
   let err = new_err_buf()
-  let buf = c_dir_list(d.handle, len, err, ERR_BUF_CAP)
+  let buf = c_dir_list(d.handle, 0, len, err, ERR_BUF_CAP)
   unpack_entries(buf, len, err, "open directory")
+}
+
+/// A directory entry without following links. Mode is the low 12 POSIX
+/// permission bits, or zero on Windows.
+pub struct DirMetaEntry {
+  pub name : String
+  pub kind : FileKind
+  pub mode : Int
+}
+
+/// List names, kinds and modes in filesystem order from the beginning.
+pub fn dir_read_dir_meta(w : World, d : Dir) -> Result[Array[DirMetaEntry], ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L {
+    return Err(invalid("dir_read_dir_meta: closed directory"))
+  }
+  let len = ptr_alloc(8L)
+  let err = new_err_buf()
+  let buf = c_dir_list(d.handle, 1, len, err, ERR_BUF_CAP)
+  let n = list_length(buf, len, err, "open directory")?
+  let out : Array[DirMetaEntry] = []
+  let mut i = 0L
+  while i < n {
+    let kind = kind_of(ptr_read_u8(buf, i))
+    let mode = ptr_read_u8(buf, i + 1L) + 256 * ptr_read_u8(buf, i + 2L)
+    let name = cstr_to_str(ptr_offset(buf, i + 3L))
+    i = i + name.length().to_int64() + 4L
+    out.push(DirMetaEntry::{ name, kind, mode })
+  }
+  ptr_free(buf)
+  Ok(out)
 }
 
 extern "C" fn c_dir_create_dir(d : Int64, name : Ptr, mode : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_dir_create_dir"

@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "pion_ioerr.h"
+#include "fs_list.h"
 
 #ifdef __APPLE__
 #include <copyfile.h>
@@ -721,13 +722,11 @@ int32_t pion_fs_std_unlink(const char *path, int32_t len, char *err_buf, int32_t
     return 0;
 }
 
-typedef struct {
-    char *name;
-    int kind;
-} DirEnt;
-
-static int dirent_cmp(const void *a, const void *b) {
-    return strcmp(((const DirEnt *)a)->name, ((const DirEnt *)b)->name);
+static int mode_kind(mode_t mode) {
+    if (S_ISREG(mode)) return FS_K_FILE;
+    if (S_ISDIR(mode)) return FS_K_DIR;
+    if (S_ISLNK(mode)) return FS_K_LINK;
+    return FS_K_OTHER;
 }
 
 static int kind_of_dtype(int dirfd, const char *name, unsigned char dt) {
@@ -740,30 +739,24 @@ static int kind_of_dtype(int dirfd, const char *name, unsigned char dt) {
     }
     struct stat st;
     if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return FS_K_OTHER;
-    if (S_ISREG(st.st_mode)) return FS_K_FILE;
-    if (S_ISDIR(st.st_mode)) return FS_K_DIR;
-    if (S_ISLNK(st.st_mode)) return FS_K_LINK;
-    return FS_K_OTHER;
+    return mode_kind(st.st_mode);
 }
 
-/* Entries of `path` (no `.`/`..`), optionally sorted byte-wise, packed as
- * `<kind byte '0'..'3'><name>\0` records into one malloc'd buffer; the
- * packed length goes to `len_out`. NULL on error. */
-static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap);
+static char *list_fd(int fd, int32_t format, int64_t *len_out, char *err_buf, int32_t err_cap);
 
-char *pion_fs_dir_list(int64_t h, int64_t *len_out, char *err_buf, int32_t err_cap) {
+char *pion_fs_dir_list(int64_t h, int32_t meta, int64_t *len_out, char *err_buf, int32_t err_cap) {
     int fd = fcntl((int)h, F_DUPFD_CLOEXEC, 0);
-    return list_fd(fd, 0, len_out, err_buf, err_cap);
+    return list_fd(fd, meta ? LIST_META : LIST_ENTRIES, len_out, err_buf, err_cap);
 }
 
-char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
+char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t format, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return NULL;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    return list_fd(fd, sorted, len_out, err_buf, err_cap);
+    return list_fd(fd, format, len_out, err_buf, err_cap);
 }
 
-static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap) {
+static char *list_fd(int fd, int32_t format, int64_t *len_out, char *err_buf, int32_t err_cap) {
     if (fd < 0) {
         set_errno_err(err_buf, err_cap, "opendir failed", errno);
         return NULL;
@@ -777,9 +770,8 @@ static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, in
     }
     /* A duplicate shares its offset with the anchor. */
     rewinddir(d);
-    size_t cap = 32, n = 0, bytes = 1;
-    DirEnt *ents = (DirEnt *)malloc(cap * sizeof(DirEnt));
-    int fail = ents ? 0 : ENOMEM;
+    DirList list = {0};
+    int fail = 0;
     for (;;) {
         if (fail) break;
         errno = 0;
@@ -790,50 +782,28 @@ static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, in
         }
         const char *nm = de->d_name;
         if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
-        if (n == cap) {
-            DirEnt *ne = (DirEnt *)realloc(ents, cap * 2 * sizeof(DirEnt));
-            if (!ne) {
-                fail = ENOMEM;
+        int kind = 0;
+        unsigned mode = 0;
+        if (format == LIST_META) {
+            struct stat st;
+            if (fstatat(dirfd(d), nm, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno == ENOENT) continue;
+                fail = errno;
                 break;
             }
-            ents = ne;
-            cap *= 2;
+            kind = mode_kind(st.st_mode);
+            mode = st.st_mode & 07777;
+        } else if (format != LIST_NAMES) {
+            kind = kind_of_dtype(dirfd(d), nm, de->d_type);
         }
-        size_t nl = strlen(nm);
-        ents[n].name = (char *)malloc(nl + 1);
-        if (!ents[n].name) {
-            fail = ENOMEM;
-            break;
-        }
-        memcpy(ents[n].name, nm, nl + 1);
-        ents[n].kind = kind_of_dtype(dirfd(d), nm, de->d_type);
-        bytes += nl + 2;
-        n++;
+        if (!list_append(&list, format, nm, kind, mode)) fail = ENOMEM;
     }
     closedir(d);
-    char *out = NULL;
-    if (!fail) {
-        if (sorted && n > 1) qsort(ents, n, sizeof(DirEnt), dirent_cmp);
-        out = (char *)malloc(bytes);
-        if (!out) fail = ENOMEM;
+    char *out = fail ? NULL : list_finish(&list, format, len_out);
+    if (!out) {
+        free(list.data);
+        set_errno_err(err_buf, err_cap, "readdir failed", fail ? fail : ENOMEM);
     }
-    size_t pos = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (out) {
-            size_t nl = strlen(ents[i].name);
-            out[pos++] = (char)('0' + ents[i].kind);
-            memcpy(out + pos, ents[i].name, nl + 1);
-            pos += nl + 1;
-        }
-        free(ents[i].name);
-    }
-    free(ents);
-    if (fail) {
-        free(out);
-        set_errno_err(err_buf, err_cap, "readdir failed", fail);
-        return NULL;
-    }
-    *len_out = (int64_t)pos;
     return out;
 }
 
@@ -1431,6 +1401,13 @@ static char *canon_path(const char *path) {
         free(cur);
         return collapsed;
     }
+}
+
+char *pion_fs_std_canonicalize_existing(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return NULL;
+    char *out = realpath(path, NULL);
+    if (!out) set_errno_err(err_buf, err_cap, "realpath failed", errno);
+    return out;
 }
 
 char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
