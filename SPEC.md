@@ -1468,7 +1468,9 @@ Single-package and Wasm32 builds use a decimal 32-bit FNV-1a `<key>` and keep th
 Native multi-package and per-unit builds emit it as `weak section ".rodata" data` with `<key> = h<32 lowercase hex>`, the first 128 bits of the SHA-256 of the literal's bytes, so the linker keeps one copy of each distinct literal across all objects: ELF `STB_WEAK` + `STV_HIDDEN` in its own `.rodata.<sym>` section (the other copies are reclaimed by `--gc-sections`), a Mach-O private-extern weak definition in `__TEXT,__const`, or a COFF `.rdata` COMDAT with `IMAGE_COMDAT_SELECT_ANY`.
 `vendor/qbe` accepts `weak` data only in the default or a flagless `.rodata` section, never with `export`, `thread`, `common` or a quoted name.
 The same builds emit the deterministic compiler-synthesized helpers as `weak function` (same linkage per object format), so a program carries one copy however many objects use them:
-the value-key map helpers `$pion_vmap_{get_or,drop,freeze,new,grow,set,try_get,get,has,remove,clear,copy,keys}_vm_<K>_<V>`, named by the package-qualified key and value types alone (no package prefix), and `$__pion_int_to_str_radix`.
+the value-key map helpers `$pion_vmap_{get_or,drop,freeze,new,grow,set,try_get,get,has,remove,clear,copy,keys}_vm_<K>_<V>`, and `$__pion_int_to_str_radix`, without a package prefix.
+`<K>` and `<V>` encode package-qualified types, except that all concrete single-word RC values share `<V> = _ZO` (also for local helpers).
+These helpers store one 8-byte word, dispatch freezing through the object header on native targets and leave `Option` construction to the caller of `try_get`.
 Their bodies are a function of that name, so every object's copy is interchangeable;
 single-package, Wasm32 and RC-site profiled (`--profile=rc`) builds keep them module-local, with the package prefix (`vm_` after `pkg_<name>_`) in multi-package Wasm32 builds.
 Monomorphized generic instantiations (`$<base>__mono_<tags>`) follow the same rule, on Wasm32 too: multi-package and per-unit builds emit them as `weak function` (native RC-site profiled builds keep them local).

@@ -18,6 +18,12 @@ version = "0.1.0"
 EOF
 
 cat > "$UI_DIR/src/lib.pion" <<'EOF'
+pub fn labels(id : Int) -> Map[Int, String] {
+  let m : Map[Int, String] = Map::new()
+  m.set(id, "label-" + id.to_string())
+  m
+}
+
 pub struct EventQueue[Ev] {
   q : Mutex[Array[Ev]]
 }
@@ -95,6 +101,62 @@ struct NestedPayload {
   note : String
 }
 
+enum Item {
+  Empty
+  Full(NestedPayload)
+}
+
+fn check_maps(world : World, id : Int) -> Bool {
+  let labels = ui::labels(id)
+  let label = labels.get(id).unwrap_or("")
+  let p = NestedPayload::{ id, tag: label, note: "note-" + id.to_string() }
+  let fns : Map[Int, (Int) -> Int] = Map::new()
+  fns.set(id, fn(n : Int) -> Int { n + p.id })
+  let add = fns[id]
+  fns.clear()
+  if add(1) != id + 1 || label != "label-7" { return false }
+  let opts : Map[Int, Option[NestedPayload]] = Map::new()
+  opts.set(1, None)
+  opts.set(2, Some(p))
+  match opts.get(1) {
+    Some(None) => ()
+    _ => { return false }
+  }
+  match opts.get(2) {
+    Some(Some(v)) => { if v.note != "note-7" { return false } }
+    _ => { return false }
+  }
+  let items : Map[Int, Item] = Map::new()
+  items.set(1, Item::Empty)
+  items.set(2, Item::Full(p))
+  match items.get(1) {
+    Some(Item::Empty) => ()
+    _ => { return false }
+  }
+  match items.get(2) {
+    Some(Item::Full(v)) => { if v.tag != label { return false } }
+    _ => { return false }
+  }
+  let m : Map[Int, NestedPayload] = Map::new()
+  m.set(id, p)
+  let shared = Mutex::new(m.copy())
+  m.remove(id)
+  if m.contains(id) || labels.get(0).unwrap_or("missing") != "missing" { return false }
+  let ok = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      shared.with_lock(fn(copy : Map[Int, NestedPayload]) -> Unit {
+        let value = copy[id]
+        copy.clear()
+        if value.tag == "label-7" && value.note == "note-7" {
+          let _ = ok.fetch_add(1)
+        }
+      })
+    })
+  })
+  ok.load() == 1
+}
+
 enum Cmd {
   Run(Int, String)
   RunNested(NestedPayload)
@@ -106,6 +168,7 @@ enum Ev {
 }
 
 pub fn main(world : World) -> Int {
+  if !check_maps(world, 7) { return 1 }
   let total_run = 500
   let total_nested = 100
   let total_all = total_run + total_nested
