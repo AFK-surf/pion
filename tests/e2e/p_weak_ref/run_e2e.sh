@@ -11,6 +11,8 @@
 #   3. Native ASan + LSan, dev and `--release`: no use-after-free, no double
 #      free, no leak (the cycles in app are really broken).
 #   4. `fmt --check`, `lint`, `query`, and `E_NOT_SEND` from the CLI.
+#   5. wlib <- wplain (no handles) <- wmix (handles): one generic's instances for
+#      the same types, emitted as weak symbols by both, keep wmix's release points.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -74,6 +76,21 @@ for FLAG in "" --release; do
   fi
 done
 echo "p_weak_ref import aliases ok"
+
+# 2e. wlib's generics instantiated for the same types by wplain (no handles in its
+#     graph) and by wmix (handles): their weak copies must not stand in for each
+#     other, nor `Plain` and `Hidden` share one canonical instance in wmix.
+for FLAG in "" --release; do
+  PION_VERIFY_MONO_CANON=1 "$PIONC" build $FLAG -o "$TMP_DIR/wmix" "$P/wmix"
+  "$TMP_DIR/wmix" > "$TMP_DIR/wmix.txt"
+  cmp -s "$DIR/wmix/expected.txt" "$TMP_DIR/wmix.txt" || { diff -u "$DIR/wmix/expected.txt" "$TMP_DIR/wmix.txt" >&2 || :; fail "wmix $FLAG output mismatch"; }
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/wmix.wasm" "$P/wmix"
+    node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/wmix.wasm" > "$TMP_DIR/wmix_wasm.txt"
+    cmp -s "$DIR/wmix/expected.txt" "$TMP_DIR/wmix_wasm.txt" || fail "wmix wasm32 $FLAG output mismatch"
+  fi
+done
+echo "p_weak_ref weak instances across packages ok"
 
 # 3. ASan + LSan.
 CC_BIN="${CC:-cc}"
@@ -213,7 +230,7 @@ cross spawn '' 'let o = owner::outer(); scope(world, fn(s : Scope) -> Unit { spa
 echo "p_weak_ref stubs ok"
 
 # 4. Tooling.
-FMT="$("$PIONC" fmt --check --json "$DIR/wcore" "$DIR/wfacade" "$DIR/app" "$DIR/handlers" "$DIR/aliased" || :)"
+FMT="$("$PIONC" fmt --check --json "$DIR/wcore" "$DIR/wfacade" "$DIR/app" "$DIR/handlers" "$DIR/aliased" "$DIR/wlib" "$DIR/wplain" "$DIR/wmix" || :)"
 printf '%s' "$FMT" | grep -q '"ok":true' || fail "fmt --check: $FMT"
 for K in wcore wfacade app; do
   LINT="$("$PIONC" lint --json "$DIR/$K" || :)"

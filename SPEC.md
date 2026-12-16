@@ -45,6 +45,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      An option or a heap struct takes one slot regardless of its payload, but arrays nested inside it are checked separately.
      Calling a function value passes boxed tuples and does not itself require an array layout.
      In a generic that uses such an array layout, a direct flat tuple argument is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
+     When that generic also calls a generic, the flat tuple may reach it boxed, so the layout tag is followed by the tuple's boxed object class (`_ZT_ZO_ZS_ZO_ZE_ZD`), or the argument stays concrete where it has none.
      Otherwise a boxed flat tuple shares the object classes (`_ZD`, `_ZO`, `_ZM`).
      When a boxed argument contains a potential value-map key, the compiler prefixes its shared object class with `_ZV` because the key can force nested specialization.
      Sharing still excludes generic bodies that access maps directly or through generic callees, and key-containing arguments with packed values or actual maps.
@@ -923,6 +924,7 @@ bench "bench name" {
     in a plain `if` / `while` / `guard` condition it is released before the branch runs, and when `e is P` fails, the temporaries of `e` and everything earlier patterns of the `&&` chain bound are released before the `else` branch runs.
     This covers every value that may keep a `Strong` alive: types that contain one, and closures, `dyn Trait` values and type parameters, which may hide one.
     The step of a C-style `for` still runs before the locals of the body are released.
+    In a package that uses the handles or imports one that does, a type argument that may keep a `Strong` alive gets `_ZH` before its tag in the instance name (`observe__mono__ZH_ZD`), so neither a canonical class nor a weak instance of the same name built by another package mixes bodies with and without these release points.
     Packages that neither use the handles nor import a package that does are compiled exactly as if they did not exist;
     `.pionsig`, `.pionstub` and the per-file stubs of incremental builds record the use as a `// @pion-uses-handles <mask>` comment line.
   - Both types are `!Send`, and since every handle of a cell reads the same unsynchronized block, `move` does not lift that (`E_NOT_SEND`):
