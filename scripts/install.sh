@@ -125,7 +125,7 @@ cp "$ROOT_DIR/runtime/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"
 if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd.c" "$PREFIX/share/pion/runtime/pion_simd.c"
 fi
-for _simd_src in pion_simd_strip.c pion_simd_f32.c pion_simd_bytes.c; do
+for _simd_src in pion_simd_strip.c pion_simd_f32.c pion_simd_bytes.c pion_simd_crc32.c; do
   if [ -f "$ROOT_DIR/runtime/$_simd_src" ]; then
     cp "$ROOT_DIR/runtime/$_simd_src" "$PREFIX/share/pion/runtime/$_simd_src"
   fi

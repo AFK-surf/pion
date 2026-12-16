@@ -50,7 +50,7 @@ esac
 
 RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
 SIMD_LIB_E2E="$(dirname "$RT_LIB_E2E")/libpionrt_simd.a"
-SYMS="find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
+SYMS="crc32_ieee_bytes find_byte_bytes find_byte_str find_any2_bytes find_any2_str find_any3_bytes find_any3_str find_any4_bytes find_any4_str find_ascii_special2_bytes find_ascii_special2_str find_bytes find_str"
 if [ -s "$SIMD_LIB_E2E" ]; then
   if ! grep -Eq 'call \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null ||
      grep -Eq '^function w \$pion_simd_find_bytes\(' "$TMP_DIR/cas_simd/ssa/"*.ssa 2>/dev/null; then
@@ -104,12 +104,12 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 echo "=== 2. Bad ranges fail closed ==="
-cat > "$TMP_DIR/sb_oob.pion" <<'EOF'
+for expr in 'simd_find_bytes(b, 3, 11, Bytes::new(2))' 'simd_crc32_ieee_bytes(0U, b, 3, 11)' 'simd_crc32_ieee_imm_bytes(0U, b.to_imm(), 3, 11)'; do
+cat > "$TMP_DIR/sb_oob.pion" <<EOF
 fn main(world : World) -> Unit {
   let b = Bytes::new(10)
-  let nd = Bytes::new(2)
   io_println(world, "before")
-  let r = simd_find_bytes(b, 3, 11, nd)
+  let r = $expr
   io_println(world, "after " + r.to_string())
 }
 EOF
@@ -127,10 +127,16 @@ for exe in sb_oob sb_oob_scalar; do
     exit 1
   fi
 done
+done
 echo "PASS: end > length -> pion_panic_oob(end, len) (libpionrt_simd.a and QBE fallback)"
 
 echo "=== 3. Wasm32 0-import +simd128 module, no relaxed-simd, traps ==="
 cat > "$TMP_DIR/sb_0imp.pion" <<'EOF'
+pub extern "C" fn run_crc(end : Int) -> UInt {
+  let b = ImmBytes::from_string("123456789")
+  simd_crc32_ieee_imm_bytes(0U, b, 0, end)
+}
+
 pub extern "C" fn run_find(mode : Int) -> Int {
   let b = Bytes::new(40)
   let mut i = 0
@@ -278,6 +284,10 @@ for (const p of mods) {
     if (!info.fdOps.includes(Number(op))) throw new Error(p + ': missing ' + name);
   }
   const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  if ((inst.exports.run_crc(9) >>> 0) !== 0xcbf43926) throw new Error(p + ': CRC-32 mismatch');
+  let crcTrap = false;
+  try { inst.exports.run_crc(10); } catch (e) { crcTrap = e instanceof WebAssembly.RuntimeError; }
+  if (!crcTrap) throw new Error(p + ': bad CRC-32 range did not trap');
   const r0 = inst.exports.run_find(0);
   if (r0 !== expect) throw new Error(p + ': run_find(0) = ' + r0 + ', want ' + expect);
   let trapped = false;

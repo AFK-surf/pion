@@ -650,7 +650,7 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   SIMD_MEMBERS=""
   # Separate archive members (one per optional kernel family) so a binary
   # links only the members whose symbols it references (+0 B otherwise).
-  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes; do
+  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes pion_simd_crc32; do
     [ -f "$RT_DIR/$_simd_member.c" ] || continue
     SIMD_MEMBERS="$SIMD_MEMBERS $_simd_member"
     # pion_simd_bytes holds six entry points that callers use one or two at a
