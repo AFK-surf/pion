@@ -22,11 +22,12 @@
 #endif
 
 static const unsigned slot_sizes[] = {
-    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512, 1024
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512, 1024, 1536, 2048
 };
+enum { classes = sizeof(slot_sizes) / sizeof(slot_sizes[0]) };
 
 static unsigned payload_size(unsigned i) {
-    return slot_sizes[i % 16] - sizeof(PionHeader);
+    return slot_sizes[i % classes] - sizeof(PionHeader);
 }
 
 static double cpu_seconds(void) {
@@ -113,18 +114,18 @@ static void mount_batch(void) {
 #if defined(__APPLE__) || defined(__linux__)
 static void sparse(void) {
     enum { slab_bytes = 65536 };
-    void *objects[16];
+    void *objects[classes];
     size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
     size_t before = resident_bytes();
     size_t slab_rss = 0;
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < classes; ++i) {
         unsigned bytes = payload_size(i);
         void *p = pion_alloc_uninit(bytes, PION_TAG_STRUCT, NULL);
         memset(p, (int)i, bytes);
         objects[i] = p;
     }
     size_t after = resident_bytes();
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < classes; ++i) {
         char *base = (void *)((uintptr_t)objects[i] & ~(uintptr_t)(slab_bytes - 1));
         char residency[slab_bytes / 4096];
 #ifdef __APPLE__
@@ -144,7 +145,7 @@ static void sparse(void) {
 /* One live object in OS page 0 of every 64 KiB page, all other slots freed:
  * trim hands the other OS pages of each page back to the kernel. */
 static void pinned(void) {
-    enum { classes = 16, pages = 32 };
+    enum { pages = 32 };
     size_t count = 0;
     for (unsigned c = 0; c < classes; ++c) count += pages * 65536u / slot_sizes[c];
     void **objects = malloc(count * sizeof(*objects));
@@ -200,7 +201,7 @@ static void memory(int scattered) {
         size_t peak = resident_bytes();
         if (peak > max_peak) max_peak = peak;
         for (unsigned i = 0; i < count; ++i) {
-            int keep = scattered ? ((i / 16) % 20 == 0) : i >= count * 19 / 20;
+            int keep = scattered ? ((i / classes) % 20 == 0) : i >= count * 19 / 20;
             if (!keep) {
                 pion_rc_dec(objects[i]);
                 objects[i] = NULL;

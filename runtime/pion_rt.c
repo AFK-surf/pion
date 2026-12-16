@@ -549,8 +549,8 @@ PION_HOT uint64_t pion_cur_tid(void) {
 
 #if PION_USE_SLAB
 
-#define PION_SLAB_CLASSES      16u
-#define PION_SLAB_MAX_TOTAL    1024u
+#define PION_SLAB_CLASSES      18u
+#define PION_SLAB_MAX_TOTAL    2048u
 #define PION_SLAB_MAX_PAYLOAD  (PION_SLAB_MAX_TOTAL - (uint32_t)sizeof(PionHeader))
 #ifdef PION_SLAB_VM
 #define PION_SLAB_CHUNK_BYTES  65536u
@@ -560,13 +560,13 @@ PION_HOT uint64_t pion_cur_tid(void) {
 #endif
 #define PION_SLAB_REMOTE_BATCH 32u
 
-/* 8-tier per-thread medium-block cache (2K / 4K / 8K / 16K / 32K / 64K / 128K / 256K).
- * Tiers 0..3 (2K..16K) cache up to 16 blocks each; tiers 4..6 (32K..128K) cache up to 4; tier 7 (256K) caches up to 2.
- * Uses unused high bits of PionHeader.flags (bit 8 = flag, bits 9..11 = tier 0..7). */
-#define PION_FLAG_MED_CACHE     ((uint16_t)256u)
-#define PION_FLAG_MED_CLS_SHIFT 9u
+/* Per-thread medium cache: 16 blocks per tier at 4K..16K, 4 at 32K..128K, 2 at 256K.
+ * SLAB and MED_CACHE are mutually exclusive, so both can use the same class bits. */
+#define PION_FLAG_MED_CACHE     ((uint16_t)512u)
+#define PION_FLAG_MED_CLS_SHIFT 4u
 #define PION_FLAG_MED_CLS_MASK  ((uint16_t)7u)
-#define PION_MED_CLASSES        8u
+#define PION_MED_CLASSES        7u
+#define PION_MED_BASE_BYTES     4096u
 #define PION_MED_MAX_BYTES      262144u
 #define PION_MED_MAX_PAYLOAD    (PION_MED_MAX_BYTES - (uint32_t)sizeof(PionHeader))
 #if (defined(__APPLE__) || defined(__linux__)) && defined(PION_SLAB_VM)
@@ -585,17 +585,16 @@ PION_HOT uint64_t pion_cur_tid(void) {
 
 static PION_SIZE_SHARED uint32_t pion_med_cls_for(size_t total) {
 #if defined(__clang__) || defined(__GNUC__)
-    if (total <= 2048u) return 0u;
-    return (uint32_t)(53 - __builtin_clzll((unsigned long long)(total - 1u)));
+    if (total <= PION_MED_BASE_BYTES) return 0u;
+    return (uint32_t)(52 - __builtin_clzll((unsigned long long)(total - 1u)));
 #else
-    if (total <= 2048u) return 0u;
-    if (total <= 4096u) return 1u;
-    if (total <= 8192u) return 2u;
-    if (total <= 16384u) return 3u;
-    if (total <= 32768u) return 4u;
-    if (total <= 65536u) return 5u;
-    if (total <= 131072u) return 6u;
-    return 7u;
+    if (total <= PION_MED_BASE_BYTES) return 0u;
+    if (total <= 8192u) return 1u;
+    if (total <= 16384u) return 2u;
+    if (total <= 32768u) return 3u;
+    if (total <= 65536u) return 4u;
+    if (total <= 131072u) return 5u;
+    return 6u;
 #endif
 }
 
@@ -624,7 +623,7 @@ typedef int (*PionSlabAutoTrimFn)(uint32_t);
 
 static const uint16_t pion_slab_sizes[PION_SLAB_CLASSES] = {
     32u, 40u, 48u, 56u, 64u, 80u, 96u, 112u, 128u, 160u, 192u, 256u,
-    320u, 384u, 512u, 1024u
+    320u, 384u, 512u, 1024u, 1536u, 2048u
 };
 
 /* Maps ((total + 7) >> 3) in [0..32] to slab class [0..11] */
@@ -643,14 +642,19 @@ static const uint8_t pion_slab_cls_lut[33] = {
     11, 11, 11, 11, 11, 11, 11, 11
 };
 
+/* Above 256 B all class boundaries are multiples of 64 B. */
+static const uint8_t pion_slab_cls_hi_lut[28] = {
+    12, 13, 14, 14,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    16, 16, 16, 16, 16, 16, 16, 16,
+    17, 17, 17, 17, 17, 17, 17, 17
+};
+
 static inline PION_HOT uint32_t pion_slab_cls_for(size_t total) {
     if (__builtin_expect(total <= 256u, 1)) {
         return pion_slab_cls_lut[(total + 7u) >> 3];
     }
-    if (total <= 320u) return 12u;
-    if (total <= 384u) return 13u;
-    if (total <= 512u) return 14u;
-    return 15u;
+    return pion_slab_cls_hi_lut[(total - 257u) >> 6];
 }
 
 static PionSlabTLS g_main_slab;
@@ -1032,7 +1036,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_stage(void *lists, in
 }
 
 /* Granule reclaim of retired pages (all under slab_pages_lock()). Slots are
- * at most 1 KiB and granules at least 8 KiB, so a slot touches at most two
+ * at most 2 KiB and granules at least 8 KiB, so a slot touches at most two
  * granules: `span` is that bit pair. A slot is hidden while its span meets
  * advised_mask, so nothing ever writes to an advised granule until
  * pion_slab_maybe_auto_trim_cold() hands its slots out again. */
@@ -1150,7 +1154,7 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void pion_slab_clear_med(PionSlabTLS
         while (mcur) {
             void *mnxt = pion_slab_get_next(mcur);
 #ifdef PION_PROF
-            pion_prof_on_reserved_sub((size_t)2048u << mcls);
+            pion_prof_on_reserved_sub((size_t)PION_MED_BASE_BYTES << mcls);
 #endif
             pion_rt_free(mcur);
             mcur = mnxt;
@@ -1389,23 +1393,23 @@ static PION_COLD PION_MINSIZE void *pion_med_alloc(uint32_t mcls) {
         uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
         atomic_store_explicit(&s->med_count[mcls], (uint8_t)(cnt - 1u), memory_order_relaxed);
     } else {
-        mp = PION_RT_MALLOC((size_t)2048u << mcls);
+        mp = PION_RT_MALLOC((size_t)PION_MED_BASE_BYTES << mcls);
         if (__builtin_expect(!mp, 0)) {
             pion_oom();
         }
 #ifdef PION_PROF
-        pion_prof_on_reserved_add((size_t)2048u << mcls);
+        pion_prof_on_reserved_add((size_t)PION_MED_BASE_BYTES << mcls);
 #endif
     }
-    atomic_fetch_add_explicit(&g_med_live, (int64_t)2048 << mcls, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_med_live, (int64_t)PION_MED_BASE_BYTES << mcls, memory_order_relaxed);
     return mp;
 }
 
 static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int is_frozen) {
-    atomic_fetch_sub_explicit(&g_med_live, (int64_t)2048 << mcls, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_med_live, (int64_t)PION_MED_BASE_BYTES << mcls, memory_order_relaxed);
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed) || !is_frozen, 1)) {
         PionSlabTLS *s = pion_slab_cur_checked();
-        uint8_t max_c = (mcls < 4u) ? 16u : ((mcls < 7u) ? 4u : 2u);
+        uint8_t max_c = (mcls < 3u) ? 16u : ((mcls < 6u) ? 4u : 2u);
         if (__builtin_expect(s != NULL, 1)) {
             uint8_t cnt = atomic_load_explicit(&s->med_count[mcls], memory_order_relaxed);
             if (__builtin_expect(cnt < max_c, 1)) {
@@ -1417,7 +1421,7 @@ static PION_COLD PION_MINSIZE void pion_med_free(void *ptr, uint32_t mcls, int i
         }
     }
 #ifdef PION_PROF
-    pion_prof_on_reserved_sub((size_t)2048u << mcls);
+    pion_prof_on_reserved_sub((size_t)PION_MED_BASE_BYTES << mcls);
 #endif
     pion_rt_free(ptr);
 }
@@ -1746,12 +1750,12 @@ PION_NOINLINE PION_COLD PION_MINSIZE void pion_rt_allocator_stats(int64_t *out, 
     for (PionSlabTLS *cur = g_slab_vm.tls_head; cur; cur = cur->tls_next) {
         tls_threads++;
         for (uint32_t m = 0; m < PION_MED_CLASSES; ++m) {
-            med_bytes += (int64_t)atomic_load_explicit(&cur->med_count[m], memory_order_relaxed) * ((int64_t)2048 << m);
+            med_bytes += (int64_t)atomic_load_explicit(&cur->med_count[m], memory_order_relaxed) * ((int64_t)PION_MED_BASE_BYTES << m);
         }
     }
     int64_t main_med = 0;
     for (uint32_t m = 0; m < PION_MED_CLASSES; ++m) {
-        main_med += (int64_t)atomic_load_explicit(&g_main_slab.med_count[m], memory_order_relaxed) * ((int64_t)2048 << m);
+        main_med += (int64_t)atomic_load_explicit(&g_main_slab.med_count[m], memory_order_relaxed) * ((int64_t)PION_MED_BASE_BYTES << m);
     }
     med_bytes += main_med;
     if (main_active || main_med > 0 || (tls_threads == 0 && mapped_pages > 0)) {
@@ -2033,7 +2037,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
             uint32_t mcls = pion_med_cls_for(total);
             flags = (uint16_t)(PION_FLAG_MED_CACHE | (mcls << PION_FLAG_MED_CLS_SHIFT));
 #ifdef PION_PROF
-            prof_alloc_bytes = (size_t)2048u << mcls;
+            prof_alloc_bytes = (size_t)PION_MED_BASE_BYTES << mcls;
 #endif
         } else
 #endif
@@ -2244,7 +2248,7 @@ static PION_NOINLINE PION_MINSIZE void pion_destroy_free_slow(PionHeader *hdr) {
     }
     if (__builtin_expect((flags & PION_FLAG_MED_CACHE) != 0, 0)) {
         uint32_t mcls = (uint32_t)((flags >> PION_FLAG_MED_CLS_SHIFT) & PION_FLAG_MED_CLS_MASK);
-        pion_slab_raw_free_slow(hdr, (size_t)2048u << mcls, (flags & PION_FLAG_FROZEN) != 0);
+        pion_slab_raw_free_slow(hdr, (size_t)PION_MED_BASE_BYTES << mcls, (flags & PION_FLAG_FROZEN) != 0);
         return;
     }
 #endif
@@ -2348,7 +2352,7 @@ static PION_NOINLINE PION_HOT void pion_destroy(PionHeader *hdr, void *obj) {
             prof_large = 0;
         } else if ((prof_flags & PION_FLAG_MED_CACHE) != 0) {
             uint32_t pmcls = (uint32_t)((prof_flags >> PION_FLAG_MED_CLS_SHIFT) & PION_FLAG_MED_CLS_MASK);
-            prof_bytes = (size_t)2048u << pmcls;
+            prof_bytes = (size_t)PION_MED_BASE_BYTES << pmcls;
             prof_large = 0;
         }
 #endif

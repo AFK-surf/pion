@@ -1363,7 +1363,7 @@ Before the first trim they count every slot ever issued minus hidden ones (an up
 Read from a snapshot taken right after a trim that followed every thread's flush, with no allocation since, `slab_mapped_pages * slab_chunk_bytes - slab_advised_bytes` far above `slab_live_bytes` means sparse pages pinned by few live objects (many threads, long-lived stragglers), not a growing live set.
 At any other time `slab_live_bytes` still stands at the last trim while `slab_mapped_pages` follows allocations made since, so one such gap alone does not rule out growth.
 One gap only hints at sparse pinning and does not rule out growth alongside it: tell real growth by the trend of `slab_live_bytes` over successive such post-trim snapshots.
-`med_live_bytes` (`out[10]`) is exact at the call: the tier bytes (2 KiB to 256 KiB) of medium blocks handed out and not yet freed, in every thread;
+`med_live_bytes` (`out[10]`) is exact at the call: the tier bytes (4 KiB to 256 KiB) of medium blocks handed out and not yet freed, in every thread;
 a freed block a thread keeps in its medium-block cache counts in `med_cached_bytes` (`out[4]`) instead.
 Native Linux and macOS runtimes with the slab allocator map every block over 256 KiB with `mmap` (a 16-byte size prefix, the length rounded up to 16 KiB, or to the OS page where that is larger) and keep up to 4 freed blocks of at most 16 MiB plus one such granule each for best-fit (at most 1.5x) reuse, which `pion_rt_trim()` unmaps.
 `large_live_bytes` (`out[11]`) is exact at the call: the mapped bytes of such blocks handed out and not yet freed;
@@ -1371,8 +1371,8 @@ Native Linux and macOS runtimes with the slab allocator map every block over 256
 A block moving between the reuse cache and live use changes both fields under the lock the snapshot reads them under, so it never drops out of both;
 the snapshot is not atomic across all thirteen fields (medium counters and blocks mapped or unmapped outside the cache move independently).
 Both are `0` where blocks over 256 KiB come from the C allocator (Windows, and runtimes built with the `PION_RT_MALLOC` overrides).
-`int32_t pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes)` (`std/os` `os::allocator_slab_class_stats(w)`) writes 5 `int64_t` per slab size class in ascending order (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes`, counted as the totals above, under one lock) for at most `max_classes` classes and returns how many it wrote (16 at most).
-`max_classes == 0` returns the class count (16) and writes nothing;
+`int32_t pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes)` (`std/os` `os::allocator_slab_class_stats(w)`) writes 5 `int64_t` per slab size class in ascending order (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes`, counted as the totals above, under one lock) for at most `max_classes` classes and returns how many it wrote (18 at most).
+`max_classes == 0` returns the class count (18) and writes nothing;
 a negative `max_classes`, or a null `out` with `max_classes > 0`, returns `0` and writes nothing.
 Each column sums to the matching `pion_rt_allocator_stats` slot (`out[0]`, `out[7]`, `out[9]`, `out[8]`) when nothing allocates or trims between the two calls.
 Wasm32 and runtimes without the slab allocator return `0`.
@@ -4300,7 +4300,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `med_live_bytes` (medium blocks allocated and not freed) and `large_live_bytes` (mapped bytes of blocks over 256 KiB allocated and not freed) are exact at the call, and `large_cached_bytes` is the freed large blocks kept for reuse (`0` after `trim_memory`);
     one snapshot is not atomic across fields, except that a block moving between the reuse cache and live use is counted in exactly one of `large_live_bytes` and `large_cached_bytes`;
     both large fields are `0` on Windows and runtimes built with allocator overrides, whose large blocks come from the C allocator.
-  - `SlabClassStats` (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes` : `Int64`) and `allocator_slab_class_stats(w) -> Array[SlabClassStats]`: invokes `pion_rt_allocator_slab_classes` and returns all 16 slab size classes in ascending `class_bytes` (32 to 1024, empty classes included, so successive snapshots line up by index), whose columns sum to the matching `AllocatorStats` fields;
+  - `SlabClassStats` (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes` : `Int64`) and `allocator_slab_class_stats(w) -> Array[SlabClassStats]`: invokes `pion_rt_allocator_slab_classes` and returns all 18 slab size classes in ascending `class_bytes` (32 to 2048, empty classes included, so successive snapshots line up by index), whose columns sum to the matching `AllocatorStats` fields;
     `[]` on Wasm32 or non-slab runtimes.
   - Standard streams: `stdout_write(w, data : Bytes)`, `stdout_write_str(w, s : String)`, `stderr_write(w, data : Bytes)`, `stderr_write_str(w, s : String)` → `Result[Unit, IoError]` write every byte, unchanged (NUL, `\r\n`, `0x1A`;
     no newline added;
