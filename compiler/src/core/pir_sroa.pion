@@ -7,7 +7,7 @@
 //      `LTuple` / `LStruct` / `LCtor` tails whose elements mentioning `tmp` are
 //      pure non-RC scalars (eliminates spurious RC retain/release on e.g.
 //      `let gf = g_f[gi]; let gb = g_b[gi]; (t * gf.r + gb.r, ...)`).
-//   2. `pir_emit_fn_body_tail_return` / `pir_emit_block_returning`: recursive
+//   2. `pir_emit_block_returning`: recursive
 //      tail `LSIf` / `LSMatch` return-forwarding directly into `pir_emit_return_expr`
 //      (direct `%__sret` writes with zero heap tuple boxing + cross-branch RC
 //      move elision).
@@ -108,45 +108,6 @@ fn pir_ite_is_int_switch_cand(pe : PirEmit, cond : LExpr, el : LExpr) -> Bool {
       }
       depth >= 4
     }
-  }
-}
-
-///|
-fn pir_stmts_mention_upto(stmts : Array[LStmt], limit : Int, v : String) -> Bool {
-  let mut i = 0
-  while i < limit {
-    if pir_stmt_mentions_var(stmts[i], v) {
-      return true
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
-/// Returns true iff an `LSMatch` is a `>= 4`-arm unit-only enum match that
-/// benefits from `pir_try_emit_unit_enum_jtbl` when not returning via `sret`.
-fn pir_tail_match_prefer_jtbl(pe : PirEmit, scrut : LExpr, sty : Ty, arms : Array[LArm]) -> Bool {
-  if pe.is_sret {
-    return false
-  }
-  let g = pe.g
-  match (scrut, sty) {
-    (LTuple(elems, _), TTuple(etys)) if elems.length() == etys.length() &&
-      (match pir_packed_val_info(g, sty) { None => true; Some(_) => false }) &&
-      pir_arms_all_tuple_or_wild(arms, elems.length()) => return true
-    _ => ()
-  }
-  if arms.length() < 4 {
-    return false
-  }
-  match sty {
-    TEnum(ename, _) =>
-      match pir_lookup_enum_info(g, ename) {
-        Some(einfo) => qbe_enum_layout_for_info(einfo).is_unit_only
-        None => false
-      }
-    _ => false
   }
 }
 
@@ -260,7 +221,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
         mut_outs.length() == 0 &&
         !pe.mut_vars.contains(dest) &&
         !starts_with_str(key, "ext:") &&
-        !pir_stmts_mention_upto(blk.stmts, n - 1, dest) => {
+        !pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) => {
         let can_fwd = match pir_resolve_citem(g, pe.lg, key, targs, dicts, emit_mono=false) {
           Some(s) =>
             s.is_sret &&
@@ -274,13 +235,24 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
         !pe.mut_vars.contains(dest) &&
         ty_compat_eq(ity, pe.lfn.ret_ty) &&
         (pe.is_sret || !pir_tail_if_is_int_switch_cand(pe, blk.stmts, n - 1, cond, eb)) =>
-        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) { 2 } else { 0 }
+        if !pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) { 2 } else { 0 }
       (LSMatch(scrut, sty, arms, dest, mty), Some(LVar(tn, _))) if tn == dest &&
         dest.length() > 0 &&
         !pe.mut_vars.contains(dest) &&
-        ty_compat_eq(mty, pe.lfn.ret_ty) &&
-        !pir_tail_match_prefer_jtbl(pe, scrut, sty, arms) =>
-        if !pir_stmts_mention_upto(blk.stmts, n - 1, dest) { 3 } else { 0 }
+        ty_compat_eq(mty, pe.lfn.ret_ty) => {
+        // Preserve tuple dispatch and unit-only enum jump tables outside sret.
+        let prefer_dispatch = !pe.is_sret && (match (scrut, sty) {
+          (LTuple(elems, _), TTuple(etys)) if elems.length() == etys.length() &&
+            (pir_packed_val_info(g, sty) is None) => pir_arms_all_tuple_or_wild(arms, elems.length())
+          (_, TEnum(ename, _)) if arms.length() >= 4 =>
+            match pir_lookup_enum_info(g, ename) {
+              Some(einfo) => qbe_enum_layout_for_info(einfo).is_unit_only
+              None => false
+            }
+          _ => false
+        })
+        if prefer_dispatch || pir_block_mentions_from(blk.stmts, 0, None, dest, limit=n - 1) { 0 } else { 3 }
+      }
       // `let x = e; x` in a sret fn returns `e` directly (per-branch `%__sret` writes, no box to copy).
       (LSLet(x, lty, _), Some(LVar(tn, _))) if pe.is_sret && tn == x && !pe.mut_vars.contains(x) && ty_compat_eq(lty, pe.lfn.ret_ty) => 4
       _ => 0
@@ -360,7 +332,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
           g.block_term = true
           pir_pop_rc_scope_skip(pe, [])
         }
-        LSLet(_, _, e) => pir_emit_tail_return_expr_opt(pe, Some(e))
+        LSLet(_, _, e) => pir_emit_return_expr(pe, Some(e))
         _ => ()
       }
     }
@@ -387,43 +359,9 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
       }
       None => ()
     }
-    pir_emit_tail_return_expr_opt(pe, blk.tail)
+    pir_emit_return_expr(pe, blk.tail)
   }
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
-}
-
-///|
-/// Emits `ret_e` in tail-return position, recursively forwarding `LIte(c, t, el)`
-/// directly into per-branch `pir_emit_return_expr` so each branch moves locals
-/// from enclosing scopes (`Tree::live_node_at`: 0 redundant RC) and writes
-/// `%__sret` tuples directly without heap boxing.
-fn pir_emit_tail_return_expr_opt(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
-  let g = pe.g
-  match ret_e {
-    Some(LIte(c, t, el, ty)) if pe.is_sret ||
-      (pir_needs_rc(g, ty) && !pir_ite_is_int_switch_cand(pe, c, el)) => {
-      let ctemps : Array[(String, Ty)] = []
-      let cv = pir_emit_expr_borrowed(pe, c, ctemps)
-      let cw = qbe_tmp(g)
-      qbe_emit3(g, cw, " =w copy ", cv.reg)
-      pir_drop_temps(pe, ctemps)
-      let l_then = qbe_lbl(g, "pir_rite_t")
-      let l_else = qbe_lbl(g, "pir_rite_e")
-      qbe_emit_term_jnz(g, cw, l_then, l_else)
-      qbe_emit_lbl(g, l_then)
-      pir_emit_tail_return_expr_opt(pe, Some(t))
-      qbe_emit_lbl(g, l_else)
-      pir_emit_tail_return_expr_opt(pe, Some(el))
-      g.block_term = true
-    }
-    _ => pir_emit_return_expr(pe, ret_e)
-  }
-}
-
-///|
-/// Shared top-level function / closure body emission wrapper.
-fn pir_emit_fn_body_tail_return(pe : PirEmit, opt_body : LBlock) -> Unit {
-  pir_emit_block_returning(pe, opt_body)
 }
 
 // ---------------------------------------------------------------------------
@@ -560,7 +498,7 @@ fn pir_try_emit_flat_get_stack_agg(
   let ep = if g.target_wasm {
     qbe_emit_wasm_arr_ep(g, av.reg, il, elem, stride)
   } else {
-    let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
+    let dp = pir_emit_container_checked_dp(pe, e0, av.reg, e1, il)
     qbe_emit_arr_elem_addr(g, dp, il, stride)
   }
   let obj = pir_alloc_stack_headerless_obj(g, stride, 4, 11)
@@ -1453,23 +1391,24 @@ fn pir_emit_stack_agg_val(
 fn pir_emit_flat_arr_copy(
   pe : PirEmit,
   src_args : Array[LArg],
-  dst_arr_e : LExpr,
-  dst_idx_e : LExpr,
+  dst_args : Array[LArg],
   flat_ty : Ty,
   ftys : Array[Ty],
 ) -> Unit {
   let g = pe.g
   let n_fields = ftys.length()
   let stride = n_fields * 8
-  let s_arr_e = match src_args[0] { AVal(x) | AMut(x) => x }
-  let s_idx_e = match src_args[1] { AVal(x) | AMut(x) => x }
+  let s_arr_e = pir_arg_expr(src_args[0])
+  let s_idx_e = pir_arg_expr(src_args[1])
+  let dst_arr_e = pir_arg_expr(dst_args[0])
+  let dst_idx_e = pir_arg_expr(dst_args[1])
   let temps : Array[(String, Ty)] = []
   let sav = pir_emit_expr_borrowed(pe, s_arr_e, temps)
   let sil = qbe_as_l(g, pir_emit_expr_borrowed(pe, s_idx_e, temps))
   let sep = if g.target_wasm {
     qbe_emit_wasm_arr_ep(g, sav.reg, sil, flat_ty, stride)
   } else {
-    let sdp = pir_emit_arr_checked_dp(pe, s_arr_e, sav.reg, s_idx_e, sil)
+    let sdp = pir_emit_container_checked_dp(pe, s_arr_e, sav.reg, s_idx_e, sil)
     qbe_emit_arr_elem_addr(g, sdp, sil, stride)
   }
   let dav = pir_emit_expr_borrowed(pe, dst_arr_e, temps)
@@ -1477,7 +1416,7 @@ fn pir_emit_flat_arr_copy(
   let dep = if g.target_wasm {
     qbe_emit_wasm_arr_ep(g, dav.reg, dil, flat_ty, stride)
   } else {
-    let ddp = pir_emit_arr_checked_dp(pe, dst_arr_e, dav.reg, dst_idx_e, dil)
+    let ddp = pir_emit_container_checked_dp(pe, dst_arr_e, dav.reg, dst_idx_e, dil)
     qbe_emit_arr_elem_addr(g, ddp, dil, stride)
   }
   // Generic layouts share each scalar slot across types, including Int
@@ -1755,70 +1694,19 @@ fn pir_block_last_mention_cached(
 fn pir_flat_stmt_writes_var(st : LStmt, target : String) -> Bool {
   match st {
     LSLet(n, _, _) | LSAssign(n, _) => n == target
-    LSLetTuple(ns, _, _) => {
-      let mut j = 0
-      while j < ns.length() {
-        if ns[j] == target {
-          return true
-        }
-        j = j + 1
-      }
-      false
-    }
+    LSLetTuple(ns, _, _) => str_arr_contains(ns, target)
     LSCall(dest, _, _, args, mut_outs, _, _) => {
-      if dest == target {
-        return true
-      }
-      let mut j = 0
-      while j < mut_outs.length() {
-        if mut_outs[j] == target {
-          return true
-        }
-        j = j + 1
-      }
-      j = 0
-      while j < args.length() {
-        match args[j] {
+      if dest == target || str_arr_contains(mut_outs, target) { return true }
+      for arg in args {
+        match arg {
           AMut(LVar(an, _)) if an == target => return true
           _ => ()
         }
-        j = j + 1
       }
       false
     }
     _ => true
   }
-}
-
-///|
-/// Returns `true` when `iv` is definitely initialized to a non-negative 32-bit
-/// integer literal (`0..=2147483647`) within a bounded straight-line window
-/// (`<= 16` statements, stopping at any control-flow statement) before
-/// `loop_idx`, with no intervening modification of `iv` (scans at most 16
-/// statements linearly in their flat operand lists).
-fn pir_iv_is_nonneg_before(stmts : Array[LStmt], loop_idx : Int, iv : String) -> Bool {
-  let mut k = loop_idx - 1
-  let mut steps = 0
-  while k >= 0 && steps < 16 {
-    match stmts[k] {
-      LSLet(n, TInt, LLit("int", raw, _)) if n == iv => {
-        let v = qbe_parse_int64_lit(raw)
-        return v >= 0L && v <= 2147483647L
-      }
-      LSAssign(n, LLit("int", raw, _)) if n == iv => {
-        let v = qbe_parse_int64_lit(raw)
-        return v >= 0L && v <= 2147483647L
-      }
-      LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => return false
-      st =>
-        if pir_flat_stmt_writes_var(st, iv) {
-          return false
-        }
-    }
-    k = k - 1
-    steps = steps + 1
-  }
-  false
 }
 
 ///|

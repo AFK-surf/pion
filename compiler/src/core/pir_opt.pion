@@ -54,6 +54,9 @@ let PIR_BLK_BCE_CALL : Int = 5
 /// A direct callback immediately followed by a loop exit.
 let PIR_BLK_EXIT_CALL : Int = 6
 
+/// Every path through an if returns. Loops and matches cannot prove this.
+let PIR_BLK_ALWAYS_RETURNS : Int = 7
+
 ///|
 /// Shared block predicate. EXIT_CALL tests only this block; the other
 /// queries recurse through child statements.
@@ -83,6 +86,14 @@ fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
     if mode == PIR_BLK_EXIT_CALL { return false }
   }
   for st in blk.stmts {
+    if mode == PIR_BLK_ALWAYS_RETURNS {
+      match st {
+        LSReturn(_) => return true
+        LSIf(_, tb, eb, _, _) => if pir_block_any_stmt(tb, mode, key) && pir_block_any_stmt(eb, mode, key) { return true }
+        _ => ()
+      }
+      continue
+    }
     if mode == PIR_BLK_REAL_CALL || mode == PIR_BLK_BCE_CALL {
       match st {
         LSCall(_, _, CItem(_, _, _), _, _, _, _) | LSCall(_, _, CClosure(_), _, _, _, _) => return true
@@ -245,23 +256,10 @@ fn pir_block_cost(blk : LBlock) -> Int {
 }
 
 ///|
-/// Returns true iff every control-flow path through `blk` terminates in `LSReturn`.
-fn pir_block_always_returns(blk : LBlock) -> Bool {
-  for st in blk.stmts {
-    match st {
-      LSReturn(_) => return true
-      LSIf(_, tb, eb, _, _) => if pir_block_always_returns(tb) && pir_block_always_returns(eb) { return true }
-      _ => ()
-    }
-  }
-  false
-}
-
-///|
 /// Pure PIR-to-PIR early-return elimination for acyclic inlining candidates:
 /// turns `if c { return e1 }; rest` into `let __iret = if c { e1 } else { rest }; __iret`.
 /// Any branch that contains an `LSReturn` MUST return on all of its paths
-/// (`pir_block_always_returns`); partial-return branches return `None` cleanly
+/// (`PIR_BLK_ALWAYS_RETURNS`); partial-return branches return `None` cleanly
 /// so continuation code (`rest`) can never be dropped.
 fn pir_elim_early_returns_from(
   stmts : Array[LStmt],
@@ -284,7 +282,8 @@ fn pir_elim_early_returns_from(
           continue
         }
         if dest.length() != 0 { return None }
-        if (tb_has && !pir_block_always_returns(tb)) || (eb_has && !pir_block_always_returns(eb)) { return None }
+        if (tb_has && !pir_block_any_stmt(tb, PIR_BLK_ALWAYS_RETURNS, "")) ||
+          (eb_has && !pir_block_any_stmt(eb, PIR_BLK_ALWAYS_RETURNS, "")) { return None }
         let rest = match pir_elim_early_returns_from(stmts, i + 1, tail, ret_ty, next_id) {
           Some(rb) => rb
           None => return None
@@ -741,26 +740,6 @@ fn pir_alloc_fresh_prefix(
 }
 
 ///|
-fn pir_local_clo_captures_safe(
-  clo : LExpr,
-  cur_mut_vars : Map[String, Bool],
-  rest : LBlock,
-) -> Bool {
-  match clo {
-    LClosure(_, _, ccaps, _, _, _) => {
-      for cap in ccaps {
-        if cur_mut_vars.contains(cap.0) || pir_count_var_defs_block(rest, cap.0) != 0 || pir_block_any_stmt(rest, PIR_BLK_PAT_BINDS, cap.0) {
-          return false
-        }
-      }
-      true
-    }
-    LFnRef(_, _, _) => true
-    _ => false
-  }
-}
-
-///|
 let PIR_INLINE_CAND_EVALS_ON : AtomicInt = AtomicInt::new(0)
 
 ///|
@@ -1129,8 +1108,20 @@ fn pir_opt_inline_block_in(
           ri = ri + 1
         }
         let rest_blk = LBlock::{ stmts: rest_stmts, tail: blk.tail }
-        if pir_local_clo_captures_safe(clo_expr, cur_mut_vars, rest_blk) &&
-          pir_clo_subst_eligible(ctx.lg, rest_blk, fname, clo_expr) {
+        let mut captures_safe = true
+        match clo_expr {
+          LClosure(_, _, caps, _, _, _) => {
+            for cap in caps {
+              if cur_mut_vars.contains(cap.0) || pir_count_var_defs_block(rest_blk, cap.0) != 0 ||
+                pir_block_any_stmt(rest_blk, PIR_BLK_PAT_BINDS, cap.0) {
+                captures_safe = false
+                break
+              }
+            }
+          }
+          _ => () // A named function reference has no captures.
+        }
+        if captures_safe && pir_clo_subst_eligible(ctx.lg, rest_blk, fname, clo_expr) {
           let local_clo_subst : Map[String, LExpr] = Map([])
           local_clo_subst.set(fname, clo_expr)
           ctx.next_id = ctx.next_id + 1
@@ -1168,7 +1159,7 @@ fn pir_opt_inline_block_in(
                   ctx.stack.length() <= 2 &&
                   cand.cost <= (if cand.is_xpkg { 28 } else { 40 }) &&
                   ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 }) &&
-                  pir_can_hof_beta_reduce_cand(ctx.lg, cand.body, cand.lfn.params, args)
+                  pir_can_hof_beta_reduce_cand(ctx.lg, cand, args)
                 hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)
               }
               if cand.lfn.params.length() == args.length() && should_inl {
@@ -1781,9 +1772,11 @@ fn pir_block_mentions_from(
   start_idx : Int,
   tail : Option[LExpr],
   v : String,
+  limit~ : Int = -1,
 ) -> Bool {
+  let end = if limit < 0 { stmts.length() } else { limit }
   let mut i = start_idx
-  while i < stmts.length() {
+  while i < end {
     if pir_stmt_mentions_var(stmts[i], v) { return true }
     i = i + 1
   }
@@ -2606,17 +2599,6 @@ struct PirWhileMatch {
 }
 
 ///|
-fn pir_is_pure_while_cond_prefix_stmt(s : LStmt) -> Bool {
-  match s {
-    LSCall(dest, TInt, CBuiltin(bname), args, mut_outs, false, _) =>
-      dest.length() > 0 && mut_outs.length() == 0 && args.length() == 1 &&
-      pir_is_container_len_builtin(bname) &&
-      (match args[0] { AVal(e) => pir_container_key(e).length() > 0; _ => false })
-    _ => false
-  }
-}
-
-///|
 /// Recognizes `LSLoop([prefix..., (LSIf(c1, tb, [false], t_and, TBool))?, LSIf(cond, wbody, [LSBreak])])`
 /// where `prefix` contains at most 4 pure container-length loads feeding `cond` and
 /// never referenced inside `wbody` (or redefined inside `tb`).
@@ -2654,9 +2636,11 @@ fn pir_match_while_loop(body : LBlock) -> Option[PirWhileMatch] {
   let mut i = 0
   while i < prefix_end {
     let st = body.stmts[i]
-    if !pir_is_pure_while_cond_prefix_stmt(st) { return None }
     match st {
-      LSCall(dest, _, _, _, _, _, _) => {
+      LSCall(dest, TInt, CBuiltin(bname), args, mut_outs, false, _) if
+        dest.length() > 0 && mut_outs.length() == 0 && args.length() == 1 &&
+        pir_is_container_len_builtin(bname) &&
+        (match args[0] { AVal(e) => pir_container_key(e).length() > 0; _ => false }) => {
         if pir_block_mentions_from(wbody.stmts, 0, wbody.tail, dest) { return None }
         match extra_cond_blk {
           Some(ecb) => if pir_block_mentions_from(ecb.stmts, 0, ecb.tail, dest) { return None }
@@ -2992,73 +2976,6 @@ fn pir_expr_is_var_plus_odd(e : LExpr, vn : String) -> Bool {
         None => false
       }
     _ => false
-  }
-}
-
-///|
-/// Whether `e` is guaranteed even for all 32-bit signed integers (including
-/// 2's-complement wraparound), so `e / 2 == e >> 1` (`sar 1`) holds exactly.
-fn pir_expr_is_even_int(e : LExpr) -> Bool {
-  match e {
-    LBin("*", a, b, TInt) => {
-      match pir_const_i64_of(a) {
-        Some(c) if (c & 1L) == 0L => return true
-        _ => ()
-      }
-      match pir_const_i64_of(b) {
-        Some(c) if (c & 1L) == 0L => return true
-        _ => ()
-      }
-      match a {
-        LVar(va, TInt) if pir_expr_is_var_plus_odd(b, va) => return true
-        _ => ()
-      }
-      match b {
-        LVar(vb, TInt) if pir_expr_is_var_plus_odd(a, vb) => return true
-        _ => ()
-      }
-      false
-    }
-    LBin("<<", _, sh, TInt) =>
-      match pir_const_i64_of(sh) {
-        Some(c) => c >= 1L && c <= 31L
-        None => false
-      }
-    LBin("&", a, b, TInt) =>
-      match pir_const_i64_of(a) {
-        Some(c) if (c & 1L) == 0L => true
-        _ =>
-          match pir_const_i64_of(b) {
-            Some(c) if (c & 1L) == 0L => true
-            _ => false
-          }
-      }
-    _ => false
-  }
-}
-
-///|
-fn pir_stmt_is_iv_const_step(s : LStmt, iv : String) -> Int64 {
-  match s {
-    LSAssign(lhs, LBin("+", a, b, _)) =>
-      if lhs != iv {
-        0L
-      } else {
-        match (a, b) {
-          (LVar(vn, _), r) if vn == iv =>
-            match pir_const_i64_of(r) {
-              Some(v) => if v >= 1L && v <= 2147483647L { v } else { 0L }
-              None => 0L
-            }
-          (l, LVar(vn, _)) if vn == iv =>
-            match pir_const_i64_of(l) {
-              Some(v) => if v >= 1L && v <= 2147483647L { v } else { 0L }
-              None => 0L
-            }
-          _ => 0L
-        }
-      }
-    _ => 0L
   }
 }
 
