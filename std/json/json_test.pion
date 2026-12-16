@@ -187,3 +187,214 @@ test "invalid input errors carry offsets" {
   debug_assert(parse_err("@") == "unexpected character '@' at offset 0", "char: " + parse_err("@"))
   debug_assert(parse_err("\"\\ud800\"") == "unpaired surrogate in \\u escape at offset 7", "surrogate: " + parse_err("\"\\ud800\""))
 }
+
+/// The byte-at-a-time escaper `write_json_string` replaced: the reference its
+/// output must equal on every input.
+fn ref_json_string(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c >= 0x80 {
+      let len = utf8_seq_len(s, i)
+      if len > 0 {
+        sb.write_substring(s, i, i + len)
+        i = i + len
+      } else {
+        sb.write_char((0xFFFD).unsafe_to_char())
+        i = i + 1
+      }
+      continue
+    }
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c == 8 {
+      sb.write_string("\\b")
+    } else if c == 12 {
+      sb.write_string("\\f")
+    } else if c < 32 {
+      let hex = "0123456789abcdef"
+      sb.write_string("\\u00")
+      sb.write_substring(hex, c / 16, c / 16 + 1)
+      sb.write_substring(hex, c % 16, c % 16 + 1)
+    } else {
+      sb.write_substring(s, i, i + 1)
+    }
+    i = i + 1
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+fn esc_of(s : String) -> String {
+  let sb = StringBuilder()
+  write_json_string(sb, s)
+  sb.to_string()
+}
+
+test "write_json_string: every special byte at every position across block boundaries" {
+  let specials = [
+    "\"", "\\", "\x00", "\x01", "\x08", "\x09", "\x0a", "\x0c", "\x0d", "\x1f", "\x7f", "\xff", "\xc3", "\xed\xa0\x80",
+    "\xe6\x96", "\x80", "\u{e9}", "\u{4e2d}", "\u{1f600}", "\\\"\x01\xff",
+  ]
+  let mut len = 0
+  while len < 80 {
+    let sb = StringBuilder()
+    let mut j = 0
+    while j < len {
+      sb.write_char((97 + j % 26).unsafe_to_char())
+      j = j + 1
+    }
+    let body = sb.to_string()
+    let plain = esc_of(body)
+    debug_assert(plain == ref_json_string(body), "plain " + len.to_string())
+    let mut k = 0
+    while k <= len {
+      let a = body.slice(0, k)
+      let b = body.slice(k, len)
+      let mut si = 0
+      while si < specials.length() {
+        let s = a + specials[si] + b
+        let got = esc_of(s)
+        debug_assert(got == ref_json_string(s), "special " + si.to_string() + " at " + k.to_string() + "/" + len.to_string() + ": " + got)
+        si = si + 1
+      }
+      k = k + 1
+    }
+    len = len + 1
+  }
+  let e1 = esc_of("\x01")
+  debug_assert(e1 == "\"\\u0001\"", e1)
+  let e2 = esc_of("a\x1fb")
+  debug_assert(e2 == "\"a\\u001fb\"", e2)
+  let e3 = esc_of("x\xffy\xc3")
+  debug_assert(e3 == "\"x\u{fffd}y\u{fffd}\"", e3)
+  let e4 = esc_of("")
+  debug_assert(e4 == "\"\"", e4)
+  // Not well-formed UTF-8: one U+FFFD per byte (overlong, above U+10FFFF,
+  // encoded surrogate), independent of the shared `utf8_seq_len`.
+  let r = "\u{fffd}"
+  let e5 = esc_of("<\xc0\xaf>")
+  debug_assert(e5 == "\"<" + r + r + ">\"", e5)
+  let e6 = esc_of("<\xf4\x90\x80\x80>")
+  debug_assert(e6 == "\"<" + r + r + r + r + ">\"", e6)
+  let e7 = esc_of("<\xed\xa0\x80>")
+  debug_assert(e7 == "\"<" + r + r + r + ">\"", e7)
+}
+
+test "parse containers of 0, 1, 8 and 9 entries" {
+  let mut n = 0
+  while n <= 9 {
+    let arr = StringBuilder()
+    let obj = StringBuilder()
+    arr.write_char('[')
+    obj.write_char('{')
+    let mut i = 0
+    while i < n {
+      if i > 0 {
+        arr.write_char(',')
+        obj.write_char(',')
+      }
+      arr.write_string(i.to_string())
+      obj.write_string("\"k" + i.to_string() + "\":[" + i.to_string() + "]")
+      i = i + 1
+    }
+    arr.write_char(']')
+    obj.write_char('}')
+    let at = arr.to_string()
+    let ot = obj.to_string()
+    let av = parse_ok(at)
+    let ov = parse_ok(ot)
+    let a_back = stringify(av)
+    let o_back = stringify(ov)
+    debug_assert(a_back == at, a_back)
+    debug_assert(o_back == ot, o_back)
+    match av {
+      JArr(xs) => debug_assert(xs.length() == n, "array " + n.to_string())
+      _ => debug_assert(false, "array " + n.to_string())
+    }
+    match ov {
+      JObj(fs) => debug_assert(fs.length() == n, "object " + n.to_string())
+      _ => debug_assert(false, "object " + n.to_string())
+    }
+    n = n + 1
+  }
+  let nested = parse_ok(" { \"a\" : [ ] , \"b\" : { } , \"c\" : [ { } , [ ] ] } ")
+  let nb = stringify(nested)
+  debug_assert(nb == "{\"a\":[],\"b\":{},\"c\":[{},[]]}", nb)
+  debug_assert(parse_err("[1,]").contains("trailing comma"), parse_err("[1,]"))
+  debug_assert(parse_err("{\"a\":1,}") != "", "trailing comma in object")
+  debug_assert(parse_err("[") != "" && parse_err("{") != "" && parse_err("{\"a\"") != "", "unterminated")
+}
+
+test "parse keeps every key and value of many same-shape objects" {
+  // Objects past the 8 preallocated entries, escaped keys, a long key and the
+  // empty key.
+  let long_key = "k_0123456789_0123456789_0123456789_0123456789_0123"
+  let sb = StringBuilder()
+  sb.write_char('[')
+  let mut i = 0
+  while i < 400 {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"id\":" + i.to_string() + ",\"name\":\"n" + i.to_string() + "\",\"k" + (i % 300).to_string() + "\":1")
+    sb.write_string(",\"a\\u0062\":2,\"\":3,\"" + long_key + "\":4,\"id2\":{\"id\":5},\"x8\":[],\"x9\":{}}")
+    i = i + 1
+  }
+  sb.write_char(']')
+  let text = sb.to_string()
+  let v = parse_ok(text)
+  let back = stringify(v)
+  debug_assert(back == text.replace("\\u0062", "b"), "round trip")
+  match v {
+    JArr(xs) => {
+      debug_assert(xs.length() == 400, "count")
+      let mut k = 0
+      while k < xs.length() {
+        debug_assert(opt_int_is(as_int(obj_get(xs[k], "id").unwrap_or(JNull)), k.to_int64()), "id " + k.to_string())
+        debug_assert(opt_int_is(as_int(obj_get(xs[k], "k" + (k % 300).to_string()).unwrap_or(JNull)), 1L), "k " + k.to_string())
+        debug_assert(opt_int_is(as_int(obj_get(xs[k], "ab").unwrap_or(JNull)), 2L), "escaped " + k.to_string())
+        debug_assert(opt_int_is(as_int(obj_get(xs[k], "").unwrap_or(JNull)), 3L), "empty " + k.to_string())
+        debug_assert(opt_int_is(as_int(obj_get(xs[k], long_key).unwrap_or(JNull)), 4L), "long " + k.to_string())
+        match xs[k] {
+          JObj(fs) => {
+            debug_assert(fs.length() == 9, "9 keys " + k.to_string())
+            debug_assert(fs[8].key == "x9" && json_equal(fs[8].value, JObj([])), "9th key " + k.to_string())
+          }
+          _ => debug_assert(false, "not an object " + k.to_string())
+        }
+        k = k + 1
+      }
+    }
+    _ => debug_assert(false, "not an array")
+  }
+  // A duplicate key in a later object is found at its offset.
+  let r = reader("[{\"a\":1},{\"a\":1,\"a\":2}]")
+  let mut err = ""
+  match r.begin_array() {
+    Ok(_) => ()
+    Err(e) => err = e.to_string()
+  }
+  while err == "" && r.next_element().unwrap_or(false) {
+    let m : Result[Map[String, Int], DecodeError] = read_map(r)
+    match m {
+      Ok(_) => ()
+      Err(e) => {
+        debug_assert(e.kind is Duplicate, e.to_string())
+        err = e.to_string()
+      }
+    }
+  }
+  debug_assert(err == "$: duplicate key `a` (byte 20)", err)
+}
