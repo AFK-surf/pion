@@ -1,4 +1,5 @@
-///| std/dial: TCP, POSIX Unix-domain stream socket, and cross-platform local
+///| std/dial: system host resolution without connecting (`resolve_host`),
+///| TCP, POSIX Unix-domain stream sockets, and cross-platform local
 ///| IPC primitives: `tcp_connect_timeout` (Happy Eyeballs RFC 8305 with a
 ///| shared deadline), `unix_connect_timeout`, `unix_listen`, `unix_accept`,
 ///| `unix_socketpair`, and `LocalListener` / `LocalConn` (`local_listen`,
@@ -18,6 +19,8 @@
 import "ioerr"
 
 extern "C" fn c_dial_is_windows() -> Int = "pion_dial_is_windows"
+
+extern "C" fn c_dial_resolve_host(host : Ptr, host_len : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_dial_resolve_host"
 
 extern "C" fn c_dial_tcp_connect(
   host : Ptr,
@@ -320,6 +323,42 @@ pub fn unix_socketpair(w : World) -> Result[(Int, Int), ioerr::IoError] {
   }
   ptr_free(out)
   Err(ioerr::record_take(rec))
+}
+
+/// Resolves a host name, IPv4 literal or unbracketed IPv6 literal with the
+/// system resolver, without connecting. Returns distinct numeric addresses
+/// in system order. The call blocks until the resolver finishes.
+/// Empty names, embedded NULs and (on Windows) invalid UTF-8 give
+/// `InvalidInput`. Lookup errors include `HostNotFound` and `HostLookupTemporary`.
+pub fn resolve_host(w : World, host : String) -> Result[Array[String], ioerr::IoError] {
+  let _ = w
+  if host.length() == 0 || host.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "resolve_host: empty host or host with NUL"))
+  }
+  let len_out = ptr_alloc(4L)
+  let rec = ioerr::record_new()
+  let buf = c_dial_resolve_host(host.as_cstr(), host.length(), len_out, rec, ioerr::RECORD_CAP)
+  if ptr_is_null(buf) {
+    ptr_free(len_out)
+    return Err(ioerr::record_take(rec))
+  }
+  let packed = bytes_from_ptr(buf, ptr_read_i32(len_out, 0L)).to_string()
+  ptr_free(buf)
+  ptr_free(len_out)
+  ioerr::record_free(rec)
+  Ok(distinct_addresses(packed))
+}
+
+fn distinct_addresses(packed : String) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for addr in packed.split("\u{0}") {
+    if seen.get(addr) is None {
+      seen.set(addr, true)
+      out.push(addr)
+    }
+  }
+  out
 }
 
 /// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no

@@ -28,6 +28,56 @@ test "invalid arguments are InvalidInput, before any system call" {
   let _ = kind_is(connect_impl("127.0.0.1", 2147483647, 0), k, "port max Int")
 }
 
+fn assert_true(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "resolve_host rejects empty and NUL-containing names" (w : World) {
+  for host in ["", "a\u{0}b"] {
+    match resolve_host(w, host) {
+      Ok(_) => panic("resolved invalid input")
+      Err(e) => assert_true(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), e.message)
+    }
+  }
+}
+
+test "resolve_host returns a single numeric address for each IP literal" (w : World) {
+  for host in ["127.0.0.1", "::1"] {
+    match resolve_host(w, host) {
+      Ok(ips) => assert_true(ips.length() == 1 && ips[0] == host, host)
+      Err(e) => panic(e.message)
+    }
+  }
+}
+
+test "resolve_host returns distinct numeric loopback addresses for localhost" (w : World) {
+  let ips = match resolve_host(w, "localhost") {
+    Ok(addrs) => addrs
+    Err(e) => panic(e.message)
+  }
+  assert_true(ips.length() > 0, "no localhost addresses")
+  let seen : Map[String, Bool] = Map::new()
+  for ip in ips {
+    assert_true(ip == "127.0.0.1" || ip == "::1", "unexpected localhost address: " + ip)
+    assert_true(seen.get(ip) is None, "duplicate: " + ip)
+    seen.set(ip, true)
+  }
+}
+
+test "resolve_host keeps the first occurrence of each address including its scope" {
+  let ips = distinct_addresses("fe80::1%2\u{0}127.0.0.1\u{0}fe80::1%2\u{0}fe80::1%3")
+  assert_true(ips.length() == 3 && ips[0] == "fe80::1%2" && ips[1] == "127.0.0.1" && ips[2] == "fe80::1%3", "address order")
+}
+
+test "resolve_host reports HostNotFound with the resolver code" (w : World) {
+  match resolve_host(w, "no-such-host.invalid.") {
+    Ok(_) => panic("resolved .invalid")
+    Err(e) => assert_true(ioerr::is_host_not_found(e) && e.code != 0, e.message)
+  }
+}
+
 test "a closed port is ConnectionRefused with the OS code" {
   // Nothing listens on port 1 (tcpmux) of the loopback address.
   let e = kind_is(connect_impl("127.0.0.1", 1, 5000), ioerr::ErrorKind::ConnectionRefused, "127.0.0.1:1")
@@ -49,14 +99,25 @@ test "a name that does not resolve is HostNotFound, never NotFound" {
   }
 }
 
-test "a host that is not UTF-8: Windows refuses it, POSIX asks the resolver" {
+test "a host that is not UTF-8: Windows refuses it, POSIX asks the resolver" (w : World) {
   // Trailing `.invalid.` avoids single-label mDNSResponder polling on macOS
   // while keeping the invalid UTF-8 byte (0xFF) intact.
   let b = Bytes::new(3)
   b[0] = (97).to_byte()
   b[1] = (255).to_byte()
   b[2] = (98).to_byte()
-  match connect_impl(b.to_string() + ".invalid.", 80, 2000) {
+  let host = b.to_string() + ".invalid."
+  match resolve_host(w, host) {
+    Ok(_) => panic("resolved a non-UTF-8 .invalid host")
+    Err(e) => {
+      if c_dial_is_windows() != 0 {
+        assert_true(ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), e.message)
+      } else {
+        assert_true(e.code != 0, e.message)
+      }
+    }
+  }
+  match connect_impl(host, 80, 2000) {
     Ok(fd) => panic("connected to a non-UTF-8 host, fd " + fd.to_string())
     Err(e) => {
       if c_dial_is_windows() != 0 {

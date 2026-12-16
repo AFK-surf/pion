@@ -25,6 +25,7 @@
 
 #include "pion_ioerr.h"
 #include "dial_internal.h"
+#include "dial_numeric.h"
 
 static int64_t now_us(void);
 
@@ -779,6 +780,46 @@ static WCHAR *utf8_to_wide(const char *s) {
         return NULL;
     }
     return w;
+}
+
+char *pion_dial_resolve_host(const char *host, int32_t host_len, int32_t *len_out,
+                             char *err_buf, int32_t err_cap) {
+    if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "resolve_host: empty host or host with NUL");
+        return NULL;
+    }
+    WSADATA wsa;
+    int ws = WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (ws != 0) {
+        char t[600];
+        win_err_text((DWORD)ws, t, sizeof(t));
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_win32((uint32_t)ws), ws, "resolve_host: WSAStartup: %s", t);
+        return NULL;
+    }
+    WCHAR *whost = utf8_to_wide(host);
+    if (!whost) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "resolve_host: host is not valid UTF-8");
+        WSACleanup();
+        return NULL;
+    }
+    ADDRINFOW hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    ADDRINFOW *res = NULL;
+    int gai = GetAddrInfoW(whost, NULL, &hints, &res);
+    free(whost);
+    char *buf = NULL;
+    if (gai == 0) gai = dial_numeric_hosts(res, &buf, len_out);
+    if (gai != 0) {
+        char t[600];
+        win_err_text((DWORD)gai, t, sizeof(t));
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_gai(gai, 0), gai, "resolve_host %s: %s", host, t);
+    }
+    if (res) FreeAddrInfoW(res);
+    WSACleanup();
+    return buf;
 }
 
 /* Returns a connected blocking, non-inheritable socket with TCP_NODELAY, -2
