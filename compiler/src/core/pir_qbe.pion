@@ -3987,6 +3987,18 @@ fn pir_is_bce_proven(pe : PirEmit, e0 : LExpr, e1 : LExpr, width : Int64) -> Boo
 }
 
 ///|
+fn pir_container_hdr(pe : PirEmit, e : LExpr) -> Option[(String, String)] {
+  if pe.g.target_wasm { return None }
+  match e {
+    LConstRef(k, _) => pe.g.static_hdrs.get(k)
+    _ => {
+      let key = pir_container_key(e)
+      if key.length() > 0 { pe.hoisted_arr_hdrs.get(key) } else { None }
+    }
+  }
+}
+
+///|
 /// Unified container bounds-check & data-pointer loader shared by
 /// `Array`/`FixedArray`/`ImmArray` (`dp_off=24, dp_inline=false`), `Bytes`
 /// (`dp_off=16, dp_inline=false`), and `String` (`dp_off=8, dp_inline=true`).
@@ -4002,10 +4014,11 @@ fn pir_emit_container_checked_dp(
   dp_inline~ : Bool = false,
 ) -> String {
   let g = pe.g
-  let ckey = pir_container_key(e0)
-  let hoisted = if ckey.length() > 0 { pe.hoisted_arr_hdrs.get(ckey) } else { None }
+  let hoisted = pir_container_hdr(pe, e0)
   if !pir_is_bce_proven(pe, e0, e1, 1L) {
-    let oob_pfx = if cont_reg.length() > 0 { cont_reg } else { ckey }
+    let oob_pfx = if cont_reg.length() > 0 { cont_reg } else {
+      match e0 { LConstRef(k, _) => k; _ => pir_container_key(e0) }
+    }
     let oob_key = oob_pfx + ":" + il
     let ek = pir_oob_expr_key(pe, e1)
     let struct_key = if ek.length() > 0 { oob_pfx + ":e:" + ek } else { "" }
@@ -4026,7 +4039,7 @@ fn pir_emit_container_checked_dp(
     }
   }
   match hoisted {
-    Some((_, hdp)) => hdp
+    Some((_, hdp)) => if dp_inline && (e0 is LConstRef(_, _)) { pir_off_ptr(g, hdp, 32) } else { hdp }
     None =>
       if dp_inline {
         let base = qbe_tmp(g)
@@ -4055,10 +4068,10 @@ fn pir_emit_fallible_builtin(
     return pir_emit_runtime_op_builtin(pe, bname, args, ty, sp)
   }
   let e0 = pir_arg_expr(args[0])
-  let e0_ckey = if !g.target_wasm { pir_container_key(e0) } else { "" }
-  let e0_hoisted = e0_ckey.length() > 0 && pe.hoisted_arr_hdrs.contains(e0_ckey)
-  if pir_is_container_len_builtin(bname) && e0_hoisted {
-    match pe.hoisted_arr_hdrs.get(e0_ckey) {
+  let hdr = pir_container_hdr(pe, e0)
+  let e0_hoisted = hdr is Some(_)
+  if pir_is_container_len_builtin(bname) {
+    match hdr {
       Some((hlen, _)) => {
         let rw = qbe_tmp(g)
         qbe_emit3(g, rw, " =w copy ", hlen)
@@ -6030,8 +6043,7 @@ fn pir_emit_flat_arr_ep(
   let g = pe.g
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
-  let ckey = if !g.target_wasm { pir_container_key(e0) } else { "" }
-  let areg = if ckey.length() > 0 && pe.hoisted_arr_hdrs.contains(ckey) { "" } else { pir_emit_expr_borrowed(pe, e0, arr_temps).reg }
+  let areg = if pir_container_hdr(pe, e0) is Some(_) { "" } else { pir_emit_expr_borrowed(pe, e0, arr_temps).reg }
   let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
   if g.target_wasm {
     qbe_emit_wasm_arr_ep(g, areg, il, flat_ty, stride)
@@ -6052,8 +6064,7 @@ fn pir_emit_borrowed_arr_get(
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
   let temps : Array[(String, Ty)] = []
-  let ckey = if !g.target_wasm { pir_container_key(e0) } else { "" }
-  let (areg, aty) = if ckey.length() > 0 && pe.hoisted_arr_hdrs.contains(ckey) {
+  let (areg, aty) = if pir_container_hdr(pe, e0) is Some(_) {
     ("", l_expr_ty(e0))
   } else {
     let av = pir_emit_expr_borrowed_pin(pe, e0, temps, false)

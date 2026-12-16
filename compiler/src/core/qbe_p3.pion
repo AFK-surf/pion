@@ -4813,6 +4813,15 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
 }
 
 ///|
+/// Only record a header when we have emitted its storage in this QBE unit.
+/// String data starts at header + 32, other tables use their actual interned words.
+fn qbe_record_static_hdr(g : QbeGen, name : String, n : Int, sym : String) -> Unit {
+  if !g.target_wasm && n > 0 && mg_const_class_of(g.tc, name) != 2 {
+    g.static_hdrs.set("const:" + g.tc.pkg_name + "::" + name, (n.to_string(), sym))
+  }
+}
+
+///|
 /// A compile-time builtin's top-level `let` (`embed.pion`): its resolved value
 /// as static data (`""` for any other `let`). Decided from the declaration and
 /// the table alone, so it serves per-unit emission too.
@@ -4825,7 +4834,12 @@ fn qbe_embed_let_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String {
           if ty_to_string(cty) != embed_kind_ty_name(v.kind) {
             panic("ICE: compile-time builtin `let " + cd.name + "` typed " + ty_to_string(cty))
           }
-          if v.present { "l " + qbe_embed_data_sym(g, v) + " + 24" } else { "z 8" }
+          if !v.present { return "z 8" }
+          let (hdr, words) = qbe_embed_data_sym(g, v)
+          if (cty is TImmBytes) || (cty is TString) {
+            qbe_record_static_hdr(g, cd.name, v.len, words)
+          }
+          "l " + hdr + " + 24"
         }
         None => ""
       }
@@ -4843,7 +4857,10 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
       match cd.value {
         EString(s, _) => {
           let sid = qbe_intern_string(g, s)
-          "l $pion_str_" + sid.to_string() + "_hdr + 24"
+          let hdr = "$pion_str_" + sid.to_string() + "_hdr"
+          // On UTF-8 hosts the literal is already encoded. Never transcode it twice.
+          if host_str_is_utf8() || qbe_str_is_ascii(s) { qbe_record_static_hdr(g, cd.name, s.length(), hdr) }
+          "l " + hdr + " + 24"
         }
         _ => ""
       }
@@ -5244,6 +5261,7 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, 
     )
   } else if n_elems > 0 {
     let wsym = qbe_intern_imm_words_sym(g, sym, align_str, is_rodata, words_s, data)
+    qbe_record_static_hdr(g, cd.name, n_elems, wsym)
     data.write_string(
       "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l " +
       n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + wsym + " }\n",
@@ -5286,14 +5304,17 @@ fn qbe_try_static_const_imm_bytes_rhs(g : QbeGen, cd : ConstDecl) -> String {
       "section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l 0, l 0, l 0 }\n",
     )
   } else {
+    data.write_string("section \".rodata\" data " + sym + "_words = align 1 { ")
     let nbytes = if qbe_str_is_ascii(s) {
+      qbe_emit_ascii_bytes_data(data, s)
       s.length()
     } else {
-      str_to_utf8_ints(s).length()
+      let bytes = str_to_utf8_ints(s)
+      qbe_emit_bytes_data(data, bytes)
+      bytes.length()
     }
     let n = nbytes.to_string()
-    data.write_string("section \".rodata\" data " + sym + "_words = align 1 { ")
-    qbe_emit_str_bytes_data(data, s)
+    qbe_record_static_hdr(g, cd.name, nbytes, sym + "_words")
     data.write_string(" }\n")
     data.write_string(
       "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l " +
@@ -5305,12 +5326,13 @@ fn qbe_try_static_const_imm_bytes_rhs(g : QbeGen, cd : ConstDecl) -> String {
 }
 
 ///|
-/// Header symbol of an embedded value: the interned string literal, or one
+/// Header and data symbols of an embedded value: the interned string literal, or one
 /// static immortal `ImmBytes` header per content and unit whose words are
 /// inline or the blob's data symbol.
-fn qbe_embed_data_sym(g : QbeGen, v : EmbedVal) -> String {
+fn qbe_embed_data_sym(g : QbeGen, v : EmbedVal) -> (String, String) {
   if v.kind != EMBED_KIND_BYTES {
-    return "$pion_str_" + qbe_intern_string(g, v.text).to_string() + "_hdr"
+    let hdr = "$pion_str_" + qbe_intern_string(g, v.text).to_string() + "_hdr"
+    return (hdr, hdr)
   }
   match g.embed_hdrs.get(v.sha) {
     Some(h) => return h
@@ -5318,11 +5340,11 @@ fn qbe_embed_data_sym(g : QbeGen, v : EmbedVal) -> String {
   }
   let sym = "$" + qbe_imm_data_sym(g, "eb|" + v.sha)
   let n = v.len.to_string()
+  let words = if embed_is_blob(g.embed, v) { "$" + embed_blob_sym(v.sha) } else { sym + "_words" }
   let data = StringBuilder()
   if v.len == 0 {
     data.write_string("section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l 0, l 0, l 0 }\n")
   } else {
-    let words = if embed_is_blob(g.embed, v) { "$" + embed_blob_sym(v.sha) } else { sym + "_words" }
     if !embed_is_blob(g.embed, v) {
       data.write_string("section \".rodata\" data " + words + " = align 1 { ")
       qbe_emit_str_bytes_data(data, v.text)
@@ -5331,8 +5353,9 @@ fn qbe_embed_data_sym(g : QbeGen, v : EmbedVal) -> String {
     data.write_string("data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l " + n + ", l " + n + ", l " + words + " }\n")
   }
   g.i32_literal_tables.push(data.to_string())
-  g.embed_hdrs.set(v.sha, sym + "_hdr")
-  sym + "_hdr"
+  let pair = (sym + "_hdr", words)
+  g.embed_hdrs.set(v.sha, pair)
+  pair
 }
 
 ///|
