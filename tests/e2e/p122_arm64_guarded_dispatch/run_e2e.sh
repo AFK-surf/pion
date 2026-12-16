@@ -62,12 +62,23 @@ python3 -E "$DIR/gen_il.py" "$F"
 TARGETS="arm64_apple arm64 amd64_sysv amd64_win amd64_apple rv64"
 
 # 1. Dispatch sites per target; arm64_apple text == --obj.
-for T in $TARGETS; do
-  "$QBE" -t "$T" -o "$TMP_DIR/d_$T.s" "$F/dispatch.ssa"
-  python3 -E "$DIR/check_sites.py" "$F/expect.txt" "$T" "$TMP_DIR/d_$T.s"
-done
-"$QBE" -t arm64_apple --obj -o "$TMP_DIR/d.o" "$F/dispatch.ssa"
-python3 -E "$DIR/check_sites.py" "$F/expect.txt" arm64_apple "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o"
+check_targets() { # input SSA, output prefix, expectations
+  for T in $TARGETS; do
+    "$QBE" -t "$T" -o "${2}_$T.s" "$1"
+  done
+  "$QBE" -t arm64_apple --obj -o "$2.o" "$1"
+  python3 -EB - "$DIR" "$2" "$3" $TARGETS <<'PYEOF'
+import sys
+directory, prefix, expect = sys.argv[1:4]
+sys.path.insert(0, directory)
+from check_sites import check
+
+for target in sys.argv[4:]:
+    print(check(expect, target, f"{prefix}_{target}.s"))
+print(check(expect, "arm64_apple", prefix + "_arm64_apple.s", prefix + ".o"))
+PYEOF
+}
+check_targets "$F/dispatch.ssa" "$TMP_DIR/d" "$F/expect.txt"
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/d_sysv.o" "$F/dispatch.ssa"
 # The checker must reject tampered output.
 python3 -E - "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o" "$TMP_DIR" <<'PYEOF'
@@ -158,65 +169,66 @@ PYEOF
     fail "sanitized QBE build failed (exit $SAN_RC)"
   fi
 fi
-Q_BASE_OBJS=""
-for o in "$Q_OBJ_DIR"/*.o; do
-  case "$o" in
-    */main.c.o) continue ;;
-  esac
-  Q_BASE_OBJS="$Q_BASE_OBJS $o"
-done
 qbe_with() { # $1 main.c source, $2 output binary
   "$Q_CC" -std=c99 -O1 -g -w $SAN -fno-omit-frame-pointer -I "$Q_INC_DIR" -I "$ROOT_DIR/vendor/qbe" -c "$1" -o "$2.o"
-  "$Q_CC" $SAN $Q_BASE_OBJS "$2.o" -o "$2"
+  binary=$2
+  set --
+  for o in "$Q_OBJ_DIR"/*.o; do
+    case "$o" in
+      */main.c.o) continue ;;
+    esac
+    set -- "$@" "$o"
+  done
+  "$Q_CC" $SAN "$@" "$binary.o" -o "$binary"
 }
 if [ ! -x "$Q_BIN" ]; then
   qbe_with "$ROOT_DIR/vendor/qbe/main.c" "$Q_BIN"
 fi
 [ "$(ls "$Q_OBJ_DIR"/*.o | wc -l | tr -d ' ')" -ge 20 ] || fail "sanitized QBE: objects missing"
 
-# 2. Mutants: each control is rejected by its own condition only (bounded parallel compile + run).
+# 2. Compile once, then run each mutation in its own process.
 MUTS=$(python3 -E "$DIR/mk_mutants.py" "$ROOT_DIR/vendor/qbe/main.c" "$Q")
-python3 -E - "$Q_CC" "$SAN" "$Q_INC_DIR" "$ROOT_DIR/vendor/qbe" "$Q_OBJ_DIR" "$Q" "$TMP_DIR" "$F" "$DIR/check_sites.py" $MUTS <<'PYEOF'
-import glob, os, subprocess, sys
+qbe_with "$Q/main_mutants.c" "$Q/qbe_mutants"
+python3 -EB - "$DIR" "$Q/qbe_mutants" "$TMP_DIR" "$F" $MUTS <<'PYEOF'
+import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-cc, san_str, q_inc, qbe_dir, q_obj_dir, q_dir, tmp_dir, f_dir, checker = sys.argv[1:10]
-muts = sys.argv[10:]
-if len(muts) != 8:
-    raise SystemExit(f"FAIL: p122 {len(muts)} mutants, want 8")
-san = san_str.split() if san_str else []
-base_objs = sorted(o for o in glob.glob(os.path.join(q_obj_dir, "*.o")) if os.path.basename(o) != "main.c.o")
+directory, exe, tmp, fixtures = sys.argv[1:5]
+sys.path.insert(0, directory)
+from check_sites import check
+
+muts = sys.argv[5:]
+if len(muts) != 8 or len(set(muts)) != 8:
+    raise SystemExit(f"FAIL: p122 expected 8 distinct mutants, got {muts}")
 jobs = min(os.cpu_count() or 1, 4)
+f = Path(fixtures)
 
 def run_mutant(m):
-    src = os.path.join(q_dir, f"main_{m}.c")
-    obj = os.path.join(q_dir, f"qbe_{m}.o")
-    exe = os.path.join(q_dir, f"qbe_{m}")
-    r = subprocess.run([cc, "-std=c99", "-O1", "-g", "-w", *san, "-fno-omit-frame-pointer",
-                        "-I", q_inc, "-I", qbe_dir, "-c", src, "-o", obj])
-    if r.returncode != 0:
-        raise SystemExit(f"FAIL: p122 mutant {m} compile")
-    r = subprocess.run([cc, *san, *base_objs, obj, "-o", exe])
-    if r.returncode != 0:
-        raise SystemExit(f"FAIL: p122 mutant {m} link")
-    out_s = os.path.join(tmp_dir, f"m_{m}.s")
-    r = subprocess.run([exe, "-t", "arm64_apple", "-o", out_s, os.path.join(f_dir, "dispatch.ssa")],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
+    env = os.environ.copy()
+    env.pop("P122_MUT", None)
+    if m:
+        env["P122_MUT"] = m
+    out_s = Path(tmp) / f"m_{m}.s"
+    r = subprocess.run([exe, "-t", "arm64_apple", "-o", out_s, f / "dispatch.ssa"],
+                       env=env, capture_output=True, text=True)
+    if r.returncode or r.stderr:
         sys.stderr.write(r.stderr)
-        raise SystemExit(f"FAIL: p122 mutant {m}")
-    if r.stderr:
-        sys.stderr.write(r.stderr)
-        raise SystemExit(f"FAIL: p122 mutant {m} wrote diagnostics")
-    r = subprocess.run([sys.executable, "-E", checker, os.path.join(f_dir, f"expect_{m}.txt"), "arm64_apple", out_s],
-                       stdout=subprocess.DEVNULL)
-    if r.returncode != 0:
-        raise SystemExit(f"FAIL: p122 mutant {m} expect check")
-    r = subprocess.run([sys.executable, "-E", checker, os.path.join(f_dir, "expect.txt"), "arm64_apple", out_s],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if r.returncode == 0:
+        raise SystemExit(f"FAIL: p122 mutant {m} exited {r.returncode} or wrote diagnostics")
+    if not m:
+        if out_s.read_bytes() != (Path(tmp) / "d_arm64_apple.s").read_bytes():
+            raise SystemExit("FAIL: p122 unmodified mutant output differs from QBE")
+        return
+    check(f / f"expect_{m}.txt", "arm64_apple", out_s)
+    try:
+        check(f / "expect.txt", "arm64_apple", out_s)
+    except SystemExit as exc:
+        if not str(exc).startswith("FAIL: p122 "):
+            raise
+    else:
         raise SystemExit(f"FAIL: p122 mutant {m} changes no control")
 
+run_mutant(None)
 with ThreadPoolExecutor(max_workers=jobs) as pool:
     list(pool.map(run_mutant, muts))
 PYEOF
@@ -277,12 +289,7 @@ NT=$(awk -v f="\$$VM(" '/^(export )?function /{on = index($0, f) > 0} on && $1 =
 # 24 = the table and one copy for each of its 23 loop-internal predecessors
 # (under the 24-copy limit, which cap31 checks).
 echo "$VM 1 24" > "$TMP_DIR/vm_expect.txt"
-for T in $TARGETS; do
-  "$QBE" -t "$T" -o "$TMP_DIR/vm_$T.s" "$IN"
-  python3 -E "$DIR/check_sites.py" "$TMP_DIR/vm_expect.txt" "$T" "$TMP_DIR/vm_$T.s"
-done
-"$QBE" -t arm64_apple --obj -o "$TMP_DIR/vm.o" "$IN"
-python3 -E "$DIR/check_sites.py" "$TMP_DIR/vm_expect.txt" arm64_apple "$TMP_DIR/vm_arm64_apple.s" "$TMP_DIR/vm.o"
+check_targets "$IN" "$TMP_DIR/vm" "$TMP_DIR/vm_expect.txt"
 
 # 5. ASan + UBSan QBE replay (bounded parallel).
 if [ -n "$SAN" ]; then
@@ -293,25 +300,29 @@ from concurrent.futures import ThreadPoolExecutor
 qbe, san_qbe, tmp_dir = sys.argv[1:4]
 inputs = sys.argv[4:]
 targets = ["arm64_apple", "arm64", "amd64_sysv", "amd64_win", "amd64_apple", "rv64"]
+# Sections 1 and 4 already emitted 8 dispatch and 7 release VM references.
+dispatch, dev, release = inputs
 tasks = []
-idx = 0
-for inp in inputs:
+for inp, prefix in ((dispatch, "d"), (dev, None), (release, "vm")):
     for t in targets:
-        tasks.append((idx, inp, ["-t", t]))
-        idx += 1
-        if t in ("arm64_apple", "amd64_sysv"):
-            tasks.append((idx, inp, ["-t", t, "--obj"]))
-            idx += 1
+        opts = ["-t", t]
+        tasks.append((inp, opts, f"{prefix}_{t}.s" if prefix else None))
+        if t == "arm64_apple":
+            tasks.append((inp, opts + ["--obj"], f"{prefix}.o" if prefix else None))
+        elif t == "amd64_sysv":
+            tasks.append((inp, opts + ["--obj"], "d_sysv.o" if inp == dispatch else None))
 assert len(tasks) == 24, f"expected 24 replay tasks, got {len(tasks)}"
+assert sum(ref is not None for _, _, ref in tasks) == 15
 jobs = min(os.cpu_count() or 1, 4)
 
 def run_one(item):
-    i, inp, opts = item
-    ref_out = os.path.join(tmp_dir, f"ref_{i}.out")
+    i, (inp, opts, ref) = item
+    ref_out = os.path.join(tmp_dir, ref or f"ref_{i}.out")
     san_out = os.path.join(tmp_dir, f"san_{i}.out")
-    r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
-    if r1.returncode != 0:
-        raise SystemExit(f"FAIL: p122 out/qbe {' '.join(opts)} {inp}")
+    if ref is None:
+        r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
+        if r1.returncode != 0:
+            raise SystemExit(f"FAIL: p122 out/qbe {' '.join(opts)} {inp}")
     r2 = subprocess.run([san_qbe, *opts, "-o", san_out, inp], capture_output=True, text=True)
     if r2.returncode != 0:
         sys.stderr.write(r2.stderr)
@@ -324,7 +335,7 @@ def run_one(item):
             raise SystemExit(f"FAIL: p122 sanitized QBE {' '.join(opts)} {inp}: output differs from out/qbe")
 
 with ThreadPoolExecutor(max_workers=jobs) as pool:
-    list(pool.map(run_one, tasks))
+    list(pool.map(run_one, enumerate(tasks)))
 PYEOF
   echo "p122 ASan+UBSan QBE: 24 outputs (3 inputs, 6 targets text, 2 --obj) clean and equal to out/qbe"
 fi

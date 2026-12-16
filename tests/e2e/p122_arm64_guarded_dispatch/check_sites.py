@@ -83,9 +83,7 @@ def macho_counts(path):
     return out
 
 
-def main():
-    expect_path, target, asm = sys.argv[1:4]
-    obj = sys.argv[4] if len(sys.argv) > 4 else None
+def check(expect_path, target, asm, obj=None):
     expect = {}
     for line in open(expect_path):
         name, tables, sites = line.split()
@@ -109,8 +107,9 @@ def main():
             if oc.get(name) != n:
                 fail(f'{obj}: {name} has {oc.get(name)} br words, text has {n}')
     total = sum(counts.values())
-    print(f'p122 {target}: {len(counts)} functions, {total} indirect branches as expected'
-          + (' (text == --obj)' if obj else ''))
+    return (f'p122 {target}: {len(counts)} functions, {total} indirect branches as expected'
+            + (' (text == --obj)' if obj else ''))
 
 
-main()
+if __name__ == '__main__':
+    print(check(*sys.argv[1:5]))
