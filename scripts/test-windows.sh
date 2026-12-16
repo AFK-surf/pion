@@ -557,15 +557,19 @@ bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-
 # setup-pion fetch/publish cases only a real Windows host can check (a pionc.exe stand-in
 # downloaded, verified, unpacked, self-tested and moved into place; a wrong-platform package
 # refused; hung self-tests and a hung publisher build killed through their job objects; the rest
-# of that section runs in the Linux lint step). It runs only when one of its inputs changed
-# (scripts/test-setup-pion-ci.sh TOOLCHAIN_INPUTS, minus TOOLCHAIN_WINDOWS_SKIPS); then it takes
-# 15-24 s on these runners (13 runs, 2026-12-10; most of it waiting on its own short timeouts),
-# 30 s on a runner 1.5x slow, and prints its slowest cases ([CASE_TIME]). The 60 s cap is a hang
-# watchdog, not a speed budget: it fails a hang here with its log instead of running the job into
-# its 180 s cap, tolerates a runner about 2.7x slow (Windows test-step time ratios: p99 2.02) and
-# costs no wall time, since the ~70 s foreground it overlaps is longer. bg_task, not bg_task_low:
-# it asserts wall-clock bounds, which a starved process would miss.
-bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)" env PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+# of that section runs in the Linux lint step), followed immediately in the same background
+# slot by the non-toolchain cases so they finish mid-gate instead of trailing Wave 2.
+# toolchain-windows runs first with bg_task (not bg_task_low) because it asserts wall-clock
+# bounds, which a starved process would miss; non-toolchain starts as soon as it finishes.
+PIONC_W="$(cygpath -w "$PIONC")"
+bg_task setup_pion "scripts/test-setup-pion-ci.sh (toolchain-windows + non-toolchain)" sh -eu -c '
+  t0=$(date +%s)
+  PION_SETUP_TEST_ONLY=toolchain-windows PION_SETUP_TEST_DEADLINE_S=60 sh "$1/scripts/test-setup-pion-ci.sh"
+  echo "[SUB_TIME] test-setup-pion-ci.sh (toolchain-windows): $(( $(date +%s) - t0 ))s"
+  t1=$(date +%s)
+  PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$2" sh "$1/scripts/test-setup-pion-ci.sh"
+  echo "[SUB_TIME] test-setup-pion-ci.sh (non-toolchain): $(( $(date +%s) - t1 ))s"
+' setup_pion "$ROOT_DIR" "$PIONC_W"
 # Start the cold MSVC build on its own CAS before the low-priority wave.
 bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" python3 "$ROOT_DIR/scripts/test-windows-msvc-cstub.py" \
   "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
@@ -728,9 +732,6 @@ fi
 # Keep them serial within one worker on the four-core runner.
 bg_task cstub "Windows cstub CAS + parallel cstub CAS (MinGW)" \
   sh "$ROOT_DIR/scripts/test-windows-cstub.sh" "$PIONC" "$TMP_DIR/cstub"
-PIONC_W="$(cygpath -w "$PIONC")"
-bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain cases)" \
-  env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 # The five CLI checks took 42 s in series. Balance docs + wasm-size against
 # diag compile + the two cache tests, each lane with its own fallback CAS.
 cli_checks() {
