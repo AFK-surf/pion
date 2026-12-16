@@ -1,0 +1,132 @@
+///| Only the exact immortal, capture-free layout from pir_emit_closure_val.
+/// Check the relocation too: a data address or an addend is not a table slot.
+fn wasm_closure_slot(dd : WasmDataDef, slots : Map[String, Int], data : Map[String, Int]) -> Int {
+  let a = dd.items
+  if a.length() != 7 || dd.align != 8 || !dd.name.contains("__pion_clo_env_") ||
+    !dd.name.ends_with("_hdr") || dd.name.contains("__pion_clo_env_fn_") ||
+    a[0].kind != "w" || a[0].raw != "0" || a[1].kind != "w" || a[1].raw != "0" ||
+    a[2].kind != "w" || a[2].raw != "1" || a[3].kind != "h" || a[3].raw != "6" ||
+    a[4].kind != "h" || a[4].raw != "3" || a[5].kind != "l" || a[5].raw != "0" ||
+    a[6].kind != "l" || !a[6].raw.starts_with("$") {
+    return 0
+  }
+  let sym = slice_str(a[6].raw, 1, a[6].raw.length())
+  if data.contains(sym) || sym.contains("+") || sym.contains("-") {
+    return 0
+  }
+  match slots.get(sym) {
+    Some(k) => if k > 0 && k <= 65535 { k } else { 0 }
+    None => 0
+  }
+}
+
+///|
+fn wasm_span_cost(spans : Array[WasmDataSpan]) -> Int {
+  let mut cost = wasm_u32_len(spans.length())
+  for span in spans {
+    cost = cost + span.header.length() + span.stop - span.start
+  }
+  cost
+}
+
+///| Each run stores [previous base, count, slots...] at its own base. This
+/// keeps every address fixed and needs neither extra memory nor passive segments.
+fn wasm_pack_closures(
+  defs : Array[WasmDataDef],
+  ctx : WasmModCtx,
+  bytes : Array[Int],
+) -> (Int, Array[WasmDataSpan]) {
+  let spans = wasm_data_spans(bytes)
+  let mut head = 0
+  let saved : Array[(Int, Array[Int])] = []
+  let mut i = 0
+  while i + 8 <= defs.length() {
+    let start = defs[i].addr
+    let first = wasm_closure_slot(defs[i], ctx.fn_table_idx, ctx.data_addrs)
+    i = i + 1
+    if first == 0 {
+      continue
+    }
+    let slots = [first]
+    while i < defs.length() && defs[i].addr == start + slots.length() * 32 {
+      let slot = wasm_closure_slot(defs[i], ctx.fn_table_idx, ctx.data_addrs)
+      if slot == 0 {
+        break
+      }
+      slots.push(slot)
+      i = i + 1
+    }
+    if slots.length() < 8 {
+      continue
+    }
+    let off = start - WASM_DATA_BASE
+    let desc : Array[Int] = []
+    wasm_push_i32_le(desc, head)
+    wasm_push_i32_le(desc, slots.length())
+    for slot in slots {
+      desc.push(slot & 255)
+      desc.push(slot >> 8)
+    }
+    let mut j = 0
+    while j < slots.length() * 32 {
+      bytes[off + j] = if j < desc.length() { desc[j] } else { 0 }
+      j = j + 1
+    }
+    saved.push((off, slots))
+    head = start
+  }
+  if head == 0 {
+    return (0, spans)
+  }
+  // Account for the segment cap and extra headers. 160 covers the decoder,
+  // a standalone start function, its signature, name and section framing.
+  let packed = wasm_data_spans(bytes)
+  if wasm_span_cost(packed) + 160 < wasm_span_cost(spans) {
+    return (head, packed)
+  }
+  for run in saved {
+    let (off, slots) = run
+    let mut j = 0
+    while j < slots.length() {
+      let p = off + j * 32
+      let mut k = 0
+      while k < 32 {
+        bytes[p + k] = 0
+        k = k + 1
+      }
+      bytes[p + 8] = 1
+      bytes[p + 12] = 6
+      bytes[p + 14] = 3
+      bytes[p + 24] = slots[j] & 255
+      bytes[p + 25] = slots[j] >> 8
+      j = j + 1
+    }
+  }
+  (0, spans)
+}
+
+///| Expand backwards. Load the link before overwriting the descriptor and
+/// read slot i before writing object i (8 + 2*i < 32*i for i > 0).
+fn wasm_unpack_closures(body : Array[Int], head : Int) -> Unit {
+  body.push(0x41)
+  wasm_push_s32(body, head)
+  wasm_push_bytes(body, [
+    0x21, 0, 0x03, 0x40, // base, loop runs
+    0x20, 0, 0x28, 2, 0, 0x21, 1, // previous
+    0x20, 0, 0x28, 2, 4, 0x21, 2, // count
+    0x03, 0x40, // loop slots
+    0x20, 0, 0x20, 2, 0x41, 1, 0x6B, 0x22, 2, // i = --count
+    0x41, 5, 0x74, 0x6A, 0x22, 3, // dst = base + (i << 5)
+    0x20, 0, 0x20, 2, 0x41, 1, 0x74, 0x6A,
+    0x33, 1, 8, 0x37, 3, 24, // dst[24] = i64.load16_u(base + 8 + 2*i)
+    0x20, 3, 0x42, 0, 0x37, 3, 0,
+    0x20, 3, 0x42,
+  ])
+  wasm_push_s64(body, 0x0003000600000001L)
+  wasm_push_bytes(body, [
+    0x37, 3, 8,
+    0x20, 3, 0x42, 0, 0x37, 3, 16,
+    0x20, 2, 0x0D, 0, 0x0B,
+    0x20, 1, 0x22, 0, 0x0D, 0, 0x0B,
+  ])
+}
