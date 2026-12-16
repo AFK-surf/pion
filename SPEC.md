@@ -2366,8 +2366,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   or when a continuation batch fails again at local index `0` to circuit-break all-fail batches straight to parallel Phase 3 isolation);
   unexpected exit anomalies (`m >= K` on non-zero exit, or `exit 127` / `exit -1` spawn/pipe failures with empty stdout) conservatively isolate the whole batch.
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
+  The warning then lists the tests that ran before it in that batch process, in execution order (`; batch prior: [a, b]`; over 16, the first 8, `... (+K more)` and the last 8),
+  and what the batch run printed when it failed (`; batch error: <line>`, at most 512 bytes): the last non-empty stderr line of the batch process (a panic's `pion panic at <file>:<line>: <msg>`), else `exit status N` or `killed by signal N (exit status 128+N)`;
+  an early `exit(0)` is `exited 0 without returning`, followed by `: <line>` when stderr had one (the bare form is left out of the warning, which already says it).
+  The batch process's stderr goes to an unlinked temporary file whose last 4 KiB the runner reads after it exits (stdout stays unbounded on the pipe).
   When at least one such test recovers, the text summary adds `; N isolated rerun` (plural `reruns` for N > 1) and single-package and workspace JSON reports add top-level `isolated_reruns` counting these passes.
-  Each recovered test adds `isolated_rerun: true`, `batch_fail` (`failed` or `early_exit`) and, when known, `batch_prior_tests`.
+  Each recovered test adds `isolated_rerun: true`, `batch_fail` (`failed` or `early_exit`) and, when known, `batch_prior_tests` followed by `batch_prior` (the names of those tests in execution order, complete, so the failing sequence can be replayed) and, when not empty, `batch_error` (the same text as the warning's, at most 512 bytes).
+  Tests that did not recover this way carry none of these fields.
   Only with `--timings`, recovered tests also include `isolated_rerun_ms` when the isolated duration is known.
   Passing `--isolate` or setting `PION_TEST_ISOLATE=1` forces strict per-test isolated child processes from the start;
   `--isolate` with `--no-run` (which runs nothing) is refused, like `--deps` with `--no-deps`.

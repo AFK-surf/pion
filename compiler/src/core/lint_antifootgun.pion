@@ -1322,13 +1322,14 @@ fn da_call(
   match info {
     Some(fi) => {
       // World grants permission, not evidence of a write. Follow local
-      // bodies and use only mut parameters across package boundaries.
+      // bodies; across package boundaries use mut parameters and the
+      // standard library's known writes (`da_is_std_world_write`).
       let writes : Map[Int, Bool] = if local && !fi.is_imported && d.env.depth < 16 {
         da_fn_mutates(d, key, fi)
       } else {
         Map([])
       }
-      if writes.contains(-1) {
+      if writes.contains(-1) || (!local && da_is_std_world_write(tc, key, fi)) {
         d.writes.set(-1, true)
       }
       let order = tc_call_arg_order_get(d.env.tc, sp)
@@ -1350,6 +1351,50 @@ fn da_call(
     }
     // Explicit mut arguments are visited even for an opaque callee.
     None => ()
+  }
+}
+
+///|
+/// Standard-library functions whose whole job is a change outside the
+/// program (files, handles, locks, environment, processes, terminal modes).
+/// Their bodies sit behind `extern "C"` calls (and behind `.pionstub` folding),
+/// so the only evidence across the package boundary is this list: a function
+/// counts only when it lives in the named package and takes `World` first.
+fn da_is_std_world_write(tc : TypeChecker, key : String, fi : FnInfo) -> Bool {
+  if fi.param_tys.length() == 0 || !(fi.param_tys[0] is TWorld) {
+    return false
+  }
+  match tc.pkg_name {
+    "fs" =>
+    pur_str_in(key, [
+      "write_at", "write_all", "write_str", "set_len", "seek", "read", "read_into", "read_line", "scan_line",
+      "close", "dir_close", "create", "create_new", "create_dir", "create_dir_mode", "create_dir_all",
+      "create_temp", "create_temp_dir", "remove_dir", "remove_file", "remove_all", "copy_file",
+      "copy_file_exclusive", "copy_all", "move_path", "rename", "rename_noreplace", "rename_exchange",
+      "symlink", "symlink_file", "symlink_dir", "hard_link", "reflink", "file_reflink", "set_times",
+      "set_times_nofollow", "file_set_times", "set_times_ns", "set_times_nofollow_ns", "file_set_times_ns",
+      "utimes_nofollow_now", "set_permissions", "file_set_permissions", "write_file", "write_atomic",
+      "atomic_create", "atomic_commit", "atomic_abort", "lock", "lock_shared", "try_lock", "try_lock_shared",
+      "lock_whole", "try_lock_whole", "try_lock_shared_whole", "unlock", "dir_create_dir", "dir_remove_file",
+      "dir_remove_dir", "dir_rename", "dir_rename_noreplace", "dir_hard_link", "dir_reflink_file",
+      "dir_utimes_now", "dir_set_permissions",
+    ])
+    "os" =>
+    pur_str_in(key, [
+      "chdir", "env_set", "env_unset", "exit", "stdout_write", "stdout_write_str", "stderr_write",
+      "stderr_write_str", "stdin_read", "stdin_read_all_bytes", "bw_write", "bw_write_str", "bw_writeln",
+      "bw_flush", "signal_notify", "signal_reset", "install_terminate_handler",
+    ])
+    "proc" =>
+    pur_str_in(key, [
+      "start", "exec_replace", "spawn_detached", "pid_signal", "pgid_signal", "pid_terminate",
+      "child_write_stdin", "child_write_stdin_str", "child_close_stdin", "child_signal_tree",
+      "child_terminate", "child_terminate_tree", "child_kill_tree", "child_close", "pty_write",
+      "pty_write_str", "pty_write_timeout", "pty_write_str_timeout", "pty_resize", "pty_terminate_tree",
+      "pty_kill_tree", "pty_close",
+    ])
+    "term" => pur_str_in(key, ["make_raw", "restore", "enable_vt_output"])
+    _ => false
   }
 }
 

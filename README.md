@@ -78,7 +78,7 @@ pub fn main(world : World) -> Int {
 // Built-in tests (0 bytes in `pionc build`)
 test "pair_swap works" {
   let p = pair_swap(("a", 1))
-  debug_assert(p.0 == 1 && p.1 == "a", "swap mismatch")
+  if p.0 != 1 || p.1 != "a" { panic("swap mismatch") } // `debug_assert` is stripped by `--release`
 }
 ```
 

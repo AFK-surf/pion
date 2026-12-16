@@ -1395,7 +1395,9 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
 Neither the condition nor the message runs in a release build.
 Move changes to outer state and effectful `World` operations such as `fs_write` before the assertion.
 Read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are fine.
-The lint follows local function bodies. A `World` parameter alone does not trigger it, so it can miss effects hidden behind imported or external calls.
+The lint follows local function bodies. A `World` parameter alone does not trigger it.
+Across packages it trusts `mut` parameters and a fixed list of standard-library writes that take `World` first (`fs::write_all`, `fs::remove_file`, `fs::rename`, `fs::close`, `os::env_set`, `proc::start`, `term::make_raw`, ...).
+It can still miss effects hidden behind other imported or `extern "C"` calls.
 
 ```pion before
 pub fn consume(xs : Array[Int]) -> Unit {

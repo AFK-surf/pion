@@ -1414,6 +1414,9 @@ fn drv_parse_batch_tokens(out : String, tok : String) -> DrvBatchParse {
 ///   and empty output, teardown crash after test `K-1`, or unexpected token
 ///   count) — fall back to isolating all `K` tests with no false contamination
 ///   warning.
+///
+/// The third value is the batch error (`drv_batch_error`) when the code is
+/// `2 + 2 * m` or `3 + 2 * m`, else empty.
 fn drv_exec_test_batch(
   world : World,
   bin : String,
@@ -1421,7 +1424,7 @@ fn drv_exec_test_batch(
   as_json : Bool,
   env : String,
   timings~ : Bool = false,
-) -> (Int, String) {
+) -> (Int, String, String) {
   let tok = "__PION_BATCH_DONE_" +
     sha256_hex(bin + "|" + args_usep + "|" + drv_tmp_tag(world, "btok"))
   let argv : Array[String] = [bin, if timings { "-3" } else { "-2" }, tok]
@@ -1432,7 +1435,78 @@ fn drv_exec_test_batch(
     argv.push(parts[pi])
     pi = pi + 1
   }
-  let (code, out) = drv_exec_env(argv, env, 3)
+  let (code, raw) = drv_exec_env(argv, env, 5)
+  let (out, err_tail) = drv_split_err_tail(raw)
+  let (rc, durs_csv) = drv_test_batch_outcome(world, code, out, tok, expected, as_json, timings)
+  (rc, durs_csv, if rc >= 2 { drv_batch_error(err_tail, code, rc % 2 == 1) } else { "" })
+}
+
+///|
+/// Splits capture mode 5 output into stdout and the stderr tail that follows
+/// it (its byte length is the last 4 ASCII digits).
+fn drv_split_err_tail(raw : String) -> (String, String) {
+  let len = raw.length()
+  if len < 4 {
+    return (raw, "")
+  }
+  let mut n = 0
+  let mut i = len - 4
+  while i < len {
+    let c = str_code_at(raw, i)
+    if c < 48 || c > 57 {
+      return (raw, "")
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n > len - 4 {
+    return (raw, "")
+  }
+  (slice_str(raw, 0, len - 4 - n), slice_str(raw, len - 4 - n, len - 4))
+}
+
+///|
+/// What failed test `m` of a shared batch left: the last non-empty stderr
+/// line (a panic prints `pion panic at <file>:<line>: <msg>` last), else the
+/// exit status, or `exited 0 without returning` for an early `exit(0)`.
+fn drv_batch_error(err_tail : String, code : Int, early_exit : Bool) -> String {
+  let mut end = err_tail.length()
+  while end > 0 {
+    let c = str_code_at(err_tail, end - 1)
+    if c == 10 || c == 13 || c == 32 || c == 9 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  if end > 0 {
+    let mut start = end
+    while start > 0 && str_code_at(err_tail, start - 1) != 10 {
+      start = start - 1
+    }
+    let line = slice_str(err_tail, start, end)
+    return if early_exit { "exited 0 without returning: " + line } else { line }
+  }
+  if early_exit {
+    "exited 0 without returning"
+  } else if code > 128 && code < 160 {
+    "killed by signal " + (code - 128).to_string() + " (exit status " + code.to_string() + ")"
+  } else {
+    "exit status " + code.to_string()
+  }
+}
+
+///|
+/// The return code and timing CSV of a finished batch (see `drv_exec_test_batch`).
+fn drv_test_batch_outcome(
+  world : World,
+  code : Int,
+  out : String,
+  tok : String,
+  expected : Int,
+  as_json : Bool,
+  timings : Bool,
+) -> (Int, String) {
   if !timings {
     if code == 0 {
       let p = drv_parse_batch_tokens(out, tok)
@@ -1512,8 +1586,9 @@ fn drv_exec_test_unit(
   timings~ : Bool = false,
 ) -> (Int, String, String) {
   if is_batch {
-    let (rc, durs_csv) = drv_exec_test_batch(world, bin, args_usep, as_json, env, timings=timings)
-    (rc, "", durs_csv)
+    // A batch's text is its error (`drv_batch_error`), never stdout.
+    let (rc, durs_csv, err) = drv_exec_test_batch(world, bin, args_usep, as_json, env, timings=timings)
+    (rc, err, durs_csv)
   } else {
     drv_exec_test_child(world, bin, args_usep, as_json, env, timings=timings)
   }
@@ -1528,11 +1603,57 @@ fn drv_test_isolate_tail(remaining : Int, is_cont : Bool, passed : Int) -> Bool 
 }
 
 ///|
+/// The names of the tests at global indices `gis` of `job` (first at `jgi`).
+fn drv_batch_prior_names(job : DrvTestJob, jgi : Int, gis : Array[Int]) -> Array[String] {
+  let out : Array[String] = []
+  for gi in gis {
+    let li = gi - jgi
+    if li >= 0 && li < job.run_idx.length() {
+      out.push(job.names[job.run_idx[li]])
+    }
+  }
+  out
+}
+
+///|
+/// The tail of a shared-batch recovery warning: `; batch prior: [a, b]` (at
+/// most 16 names: the first 8, `... (+K more)`, the last 8) and
+/// `; batch error: <line>` (cut to 512 bytes; omitted for a bare early exit,
+/// which the warning already says).
+fn drv_batch_diag_suffix(names : Array[String], err : String, early_exit : Bool) -> String {
+  let sb = StringBuilder()
+  let n = names.length()
+  if n > 0 {
+    sb.write_string("; batch prior: [")
+    let mut i = 0
+    while i < n {
+      if n > 16 && i == 8 {
+        sb.write_string(", ... (+" + (n - 16).to_string() + " more)")
+        i = n - 8
+      }
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string(names[i])
+      i = i + 1
+    }
+    sb.write_string("]")
+  }
+  if err.length() > 0 && !(early_exit && err == "exited 0 without returning") {
+    sb.write_string("; batch error: ")
+    sb.write_string(runner_utf8_prefix(err, 512))
+  }
+  sb.to_string()
+}
+
+///|
 fn drv_record_test_unit_rc(
   rcs : Array[Int],
   durs_us : Array[Int64],
   batch_crashed_prior : Array[Int],
   batch_fail_kind : Array[Int],
+  batch_prior_gis : Array[Array[Int]],
+  batch_err : Array[String],
   cont_batches : Array[DrvContBatch],
   job_idx : Int,
   gis : Array[Int],
@@ -1540,6 +1661,7 @@ fn drv_record_test_unit_rc(
   is_cont : Bool,
   rc : Int,
   durs_csv : String,
+  fail_err : String,
 ) -> Unit {
   if rc == 0 {
     let mut k = 0
@@ -1571,6 +1693,9 @@ fn drv_record_test_unit_rc(
         rcs[fail_gi] = -2
         batch_crashed_prior[fail_gi] = m
         batch_fail_kind[fail_gi] = fail_kind
+        // The tests that ran before it in the same process, in order.
+        batch_prior_gis[fail_gi] = drv_slice_ints(gis, 0, m)
+        batch_err[fail_gi] = fail_err
       }
       let rem = gis.length() - (m + 1)
       if drv_test_isolate_tail(rem, is_cont, m) {
@@ -2420,6 +2545,8 @@ fn drv_exec_test_jobs(
   timings~ : Bool = false,
   out_iso_kind~ : Array[Int] = [],
   out_iso_prior~ : Array[Int] = [],
+  out_iso_prior_names~ : Array[Array[String]] = [],
+  out_iso_err~ : Array[String] = [],
   out_iso_ms~ : Array[Int64] = [],
   out_dur_us~ : Array[Int64] = [],
   out_phase_ms~ : Array[Int64] = [],
@@ -2593,6 +2720,10 @@ fn drv_exec_test_jobs(
   let durs_us : Array[Int64] = []
   let batch_crashed_prior : Array[Int] = []
   let batch_fail_kind : Array[Int] = []
+  // For a test that failed in a shared batch: the global indices of the tests
+  // run before it in that process, in order, and what its failure printed.
+  let batch_prior_gis : Array[Array[Int]] = []
+  let batch_err : Array[String] = []
   let fb_ms : Array[Int64] = []
   let child_outputs : Array[String] = []
   let mut cont_batches : Array[DrvContBatch] = []
@@ -2616,6 +2747,8 @@ fn drv_exec_test_jobs(
       durs_us.push(0L)
       batch_crashed_prior.push(-1)
       batch_fail_kind.push(0)
+      batch_prior_gis.push([])
+      batch_err.push("")
       fb_ms.push(0L)
       child_outputs.push("")
       ri = ri + 1
@@ -3902,6 +4035,8 @@ fn drv_exec_test_jobs(
                 durs_us,
                 batch_crashed_prior,
                 batch_fail_kind,
+                batch_prior_gis,
+                batch_err,
                 cont_batches,
                 ji,
                 ugis,
@@ -3909,6 +4044,7 @@ fn drv_exec_test_jobs(
                 false,
                 rc,
                 dcsv,
+                drv_nth_tab_tail(msg, 5),
               )
             }
           }
@@ -3938,6 +4074,8 @@ fn drv_exec_test_jobs(
                 durs_us,
                 batch_crashed_prior,
                 batch_fail_kind,
+                batch_prior_gis,
+                batch_err,
                 cont_batches,
                 ji,
                 ugis,
@@ -3945,6 +4083,7 @@ fn drv_exec_test_jobs(
                 false,
                 rc,
                 dcsv,
+                drv_nth_tab_tail(msg, 5),
               )
             }
           }
@@ -4290,6 +4429,8 @@ fn drv_exec_test_jobs(
           durs_us,
           batch_crashed_prior,
           batch_fail_kind,
+          batch_prior_gis,
+          batch_err,
           cont_batches,
           ji,
           ugis,
@@ -4297,6 +4438,7 @@ fn drv_exec_test_jobs(
           false,
           rc,
           dcsv,
+          out,
         )
         if nw_max <= 1 {
           // Complete this unit's continuation batches and isolated fallbacks
@@ -4310,13 +4452,15 @@ fn drv_exec_test_jobs(
               let job = jobs_list[cb.job_idx]
               let jgi = job_gis[cb.job_idx]
               let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
-              let (crc, _, cdcsv) = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue", timings=timings)
+              let (crc, cerr, cdcsv) = drv_run_native_unit(world, bins[cb.job_idx], c_args, true, as_json, job_env[cb.job_idx], events, cb.job_idx.to_string(), "continue", timings=timings)
               n_bisects = n_bisects + 1
               drv_record_test_unit_rc(
                 rcs,
                 durs_us,
                 batch_crashed_prior,
                 batch_fail_kind,
+                batch_prior_gis,
+                batch_err,
                 next_cont,
                 cb.job_idx,
                 cb.gis,
@@ -4324,6 +4468,7 @@ fn drv_exec_test_jobs(
                 true,
                 crc,
                 cdcsv,
+                cerr,
               )
               pi = pi + 1
             }
@@ -4399,6 +4544,8 @@ fn drv_exec_test_jobs(
                 durs_us,
                 batch_crashed_prior,
                 batch_fail_kind,
+                batch_prior_gis,
+                batch_err,
                 cont_batches,
                 ji,
                 ugis,
@@ -4406,6 +4553,7 @@ fn drv_exec_test_jobs(
                 false,
                 rc,
                 dcsv,
+                drv_nth_tab_tail(msg, 5),
               )
             }
           }
@@ -4434,19 +4582,22 @@ fn drv_exec_test_jobs(
     n_bisects = n_bisects + ns
     let sub_rcs : Array[Int] = []
     let sub_durs : Array[String] = []
+    let sub_errs : Array[String] = []
     let mut si = 0
     while si < ns {
       sub_rcs.push(1)
       sub_durs.push("")
+      sub_errs.push("")
       si = si + 1
     }
     if ns == 1 || nw_max <= 1 {
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
-        let (crc, _, cdcsv) = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue", timings=timings)
+        let (crc, cerr, cdcsv) = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue", timings=timings)
         sub_rcs[si] = crc
         sub_durs[si] = cdcsv
+        sub_errs[si] = cerr
         si = si + 1
       }
     } else {
@@ -4465,8 +4616,8 @@ fn drv_exec_test_jobs(
                 break
               }
               let f = drv_split_char(items[idx], 9)
-              let (rc, _, dcsv) = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue", timings=timings)
-              let _ = res_ch.send(idx.to_string() + "\t" + rc.to_string() + "\t" + dcsv)
+              let (rc, err, dcsv) = drv_run_native_unit(world, f[0], f[1], true, as_json, drv_job_env(job_env, f[2]), events, f[2], "continue", timings=timings)
+              let _ = res_ch.send(idx.to_string() + "\t" + rc.to_string() + "\t" + dcsv + "\t" + err)
             }
           })
           wi = wi + 1
@@ -4485,6 +4636,7 @@ fn drv_exec_test_jobs(
                 if rf.length() >= 3 {
                   sub_durs[idx] = rf[2]
                 }
+                sub_errs[idx] = drv_nth_tab_tail(msg, 3)
               }
             }
           }
@@ -4501,6 +4653,8 @@ fn drv_exec_test_jobs(
         durs_us,
         batch_crashed_prior,
         batch_fail_kind,
+        batch_prior_gis,
+        batch_err,
         next_cont,
         cb.job_idx,
         cb.gis,
@@ -4508,6 +4662,7 @@ fn drv_exec_test_jobs(
         true,
         sub_rcs[pi],
         sub_durs[pi],
+        sub_errs[pi],
       )
       pi = pi + 1
     }
@@ -4621,6 +4776,11 @@ fn drv_exec_test_jobs(
         }
         let prior = batch_crashed_prior[gi_w]
         let ms_str = fb_ms[gi_w].to_string()
+        let diag = drv_batch_diag_suffix(
+          drv_batch_prior_names(job, job_gis[j], batch_prior_gis[gi_w]),
+          batch_err[gi_w],
+          batch_fail_kind[gi_w] == 2,
+        )
         if batch_fail_kind[gi_w] == 2 {
           if prior > 0 {
             io_eprintln(
@@ -4631,7 +4791,8 @@ fn drv_exec_test_jobs(
               prior.to_string() +
               " prior test(s) without returning (isolated rerun +" +
               ms_str +
-              "ms)",
+              "ms)" +
+              diag,
             )
           } else {
             io_eprintln(
@@ -4640,7 +4801,8 @@ fn drv_exec_test_jobs(
               shown +
               " exited 0 early in shared batch (first test) without returning (isolated rerun +" +
               ms_str +
-              "ms)",
+              "ms)" +
+              diag,
             )
           }
         } else if prior > 0 {
@@ -4652,7 +4814,8 @@ fn drv_exec_test_jobs(
             prior.to_string() +
             " prior test(s) but passed in isolation (+" +
             ms_str +
-            "ms); check for shared mutable global state",
+            "ms); check for shared mutable global state" +
+            diag,
           )
         } else {
           io_eprintln(
@@ -4661,7 +4824,8 @@ fn drv_exec_test_jobs(
             shown +
             " failed in shared batch (first test) but passed in isolation (+" +
             ms_str +
-            "ms)",
+            "ms)" +
+            diag,
           )
         }
       }
@@ -4724,6 +4888,9 @@ fn drv_exec_test_jobs(
       out_oks.push(ok)
       out_iso_kind.push(if ok && batch_fail_kind[gi] > 0 { batch_fail_kind[gi] } else { 0 })
       out_iso_prior.push(batch_crashed_prior[gi])
+      let iso_rec = ok && batch_fail_kind[gi] > 0
+      out_iso_prior_names.push(if iso_rec { drv_batch_prior_names(job, job_gis[j], batch_prior_gis[gi]) } else { [] })
+      out_iso_err.push(if iso_rec { batch_err[gi] } else { "" })
       out_iso_ms.push(fb_ms[gi])
       out_outputs.push(fail_out)
       if timings {
@@ -10859,6 +11026,8 @@ fn drv_run_tests_cmd(
     let all_oks : Array[Bool] = []
     let iso_kind : Array[Int] = []
     let iso_prior : Array[Int] = []
+    let iso_prior_names : Array[Array[String]] = []
+    let iso_err : Array[String] = []
     let iso_ms : Array[Int64] = []
     let all_outputs : Array[String] = []
     let all_dur_us : Array[Int64] = []
@@ -10956,6 +11125,8 @@ fn drv_run_tests_cmd(
         out_dur_us=all_dur_us,
         out_iso_kind=iso_kind,
         out_iso_prior=iso_prior,
+        out_iso_prior_names=iso_prior_names,
+        out_iso_err=iso_err,
         out_iso_ms=iso_ms,
         out_phase_ms=ws_phase_ms,
       ) {
@@ -11100,7 +11271,7 @@ fn drv_run_tests_cmd(
       let base_json = format_runner_test_report_json(
         all_tested, all_pkgs, all_names, all_oks, total_deps_skipped, all_outputs,
         timings, all_dur_us, ws_phase_ms[0], ws_phase_ms[1],
-        iso_kind, iso_prior, iso_ms, workspace=true,
+        iso_kind, iso_prior, iso_ms, workspace=true, iso_prior_names=iso_prior_names, iso_err=iso_err,
       )
       io_println(
         world,
@@ -11217,6 +11388,8 @@ fn drv_run_tests_cmd(
   let out_oks : Array[Bool] = []
   let iso_kind : Array[Int] = []
   let iso_prior : Array[Int] = []
+  let iso_prior_names : Array[Array[String]] = []
+  let iso_err : Array[String] = []
   let iso_ms : Array[Int64] = []
   let out_outputs : Array[String] = []
   let out_dur_us : Array[Int64] = []
@@ -11399,6 +11572,8 @@ fn drv_run_tests_cmd(
       out_dur_us=out_dur_us,
       out_iso_kind=iso_kind,
       out_iso_prior=iso_prior,
+      out_iso_prior_names=iso_prior_names,
+      out_iso_err=iso_err,
       out_iso_ms=iso_ms,
       out_phase_ms=single_phase_ms,
     ) {
@@ -11488,7 +11663,7 @@ fn drv_run_tests_cmd(
     let base_json = format_runner_test_report_json(
       [], [], out_names, out_oks, 0, out_outputs,
       timings, out_dur_us, single_phase_ms[0], single_phase_ms[1],
-      iso_kind, iso_prior, iso_ms, workspace=false,
+      iso_kind, iso_prior, iso_ms, workspace=false, iso_prior_names=iso_prior_names, iso_err=iso_err,
     )
     io_println(world, drv_json_with_filtered_out(base_json, filtered_out))
     let mut fi = 0
