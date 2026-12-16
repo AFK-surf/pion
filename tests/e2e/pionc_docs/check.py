@@ -2,6 +2,7 @@
 exits, and `pionc doc` (the user-package API command) left untouched."""
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -238,6 +239,10 @@ rc, j = docs_json("#verify")
 check("docs #verify", rc == 0 and keys(j) == ["verify/#verify"], j)
 rc, j = docs_json("World")
 check("docs World", rc == 0 and keys(j) == ["world/World"] and "fs_read" in j["entries"][0]["body"], j)
+gen = runpy.run_path(str(root / "scripts/gen-docs-index.py"))
+builtins = gen["world_builtins"](gen["read"](gen["TYPES"]))
+summary = "World-gated builtins (first argument `world`): " + " ".join(builtins)
+check("World summary preserves builtin order", summary in j["entries"][0]["body"].splitlines(), j)
 for sym in ("clock_monotonic_us", "fs_mmap_ro", "fs_write_atomic_bytes"):
     rc, j = docs_json(sym)
     check(f"docs {sym}", rc == 0 and keys(j) == ["world/os-primitives"] and sym in j["entries"][0]["body"], j)
