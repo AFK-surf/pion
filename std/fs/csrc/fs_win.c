@@ -324,7 +324,7 @@ static int denied_reparse(const WCHAR *wp, int32_t flags) {
 /* Non-surrogate entries need the filesystem filter for normal data I/O.
  * Keep the first handle alive until both identities have been compared.
  * The caller owns *h on both success and failure. */
-static int check_nofollow(HANDLE *h, const WCHAR *wp, int32_t flags, DWORD access, DWORD disp, DWORD attrs,
+static int check_nofollow(HANDLE *h, const WCHAR *wp, int32_t flags, DWORD access, DWORD disp, DWORD attrs, DWORD share,
                           char *err_buf, int32_t err_cap) {
     FILE_ATTRIBUTE_TAG_INFO ti;
     if (!GetFileInformationByHandleEx(*h, FileAttributeTagInfo, &ti, sizeof ti)) {
@@ -341,7 +341,7 @@ static int check_nofollow(HANDLE *h, const WCHAR *wp, int32_t flags, DWORD acces
         set_win_err(err_buf, err_cap, "open: file identity failed", GetLastError());
         return 0;
     }
-    HANDLE h2 = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE h2 = CreateFileW(wp, access, share,
                             NULL, disp, attrs & ~FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h2 == INVALID_HANDLE_VALUE) {
         set_win_err(err_buf, err_cap, "open: reparse reopen failed", GetLastError());
@@ -362,10 +362,18 @@ static int check_nofollow(HANDLE *h, const WCHAR *wp, int32_t flags, DWORD acces
     return 1;
 }
 
+static int verify_under(HANDLE child, HANDLE parent, char *err, int32_t cap);
+static int64_t open_wide(WCHAR *wp, HANDLE parent, int32_t flags, int32_t mode, char *err_buf, int32_t err_cap);
+
 int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t mode,
                          char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
+    return open_wide(wp, NULL, flags, mode, err_buf, err_cap);
+}
+
+/* Takes ownership of wp. */
+static int64_t open_wide(WCHAR *wp, HANDLE parent, int32_t flags, int32_t mode, char *err_buf, int32_t err_cap) {
     DWORD access = 0;
     if (flags & FS_O_READ) access |= GENERIC_READ;
     if (flags & FS_O_NOFOLLOW) access |= FILE_READ_ATTRIBUTES;
@@ -421,7 +429,9 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         if ((flags & FS_O_CREATE_NEW) && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) return -2;
         return -1;
     }
-    if ((flags & FS_O_NOFOLLOW) && !check_nofollow(&h, wp, flags, access, disp, attrs, err_buf, err_cap)) {
+    if ((flags & FS_O_NOFOLLOW) && (!check_nofollow(&h, wp, flags, access, disp, attrs,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, err_buf, err_cap) ||
+         (parent && !verify_under(h, parent, err_buf, err_cap)))) {
         CloseHandle(h);
         free(wp);
         return -1;
@@ -1114,10 +1124,16 @@ static int is_dot(const WCHAR *n) {
     return n[0] == L'.' && (n[1] == L'\0' || (n[1] == L'.' && n[2] == L'\0'));
 }
 
+static char *list_wide(WCHAR *wp, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap);
+
 char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return NULL;
+    return list_wide(wp, sorted, len_out, err_buf, err_cap);
+}
+
+static char *list_wide(WCHAR *wp, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap) {
     WCHAR *pat = join_star(wp);
     if (!pat) {
         free(wp);
@@ -1440,7 +1456,7 @@ static wchar_t *canon_utf8_to_wide(const char *data, size_t len) {
     return wp;
 }
 
-static wchar_t *canon_final_path(HANDLE h, wchar_t **src_out, DWORD *slen_out) {
+static WCHAR *final_path(HANDLE h) {
     DWORD cap = 260;
     wchar_t *wbuf = NULL;
     DWORD n = 0;
@@ -1463,8 +1479,14 @@ static wchar_t *canon_final_path(HANDLE h, wchar_t **src_out, DWORD *slen_out) {
         }
         cap = n + 1;
     }
+    return wbuf;
+}
+
+static wchar_t *canon_final_path(HANDLE h, wchar_t **src_out, DWORD *slen_out) {
+    wchar_t *wbuf = final_path(h);
+    if (!wbuf) return NULL;
     wchar_t *src = wbuf;
-    DWORD slen = n;
+    DWORD slen = (DWORD)wcslen(wbuf);
     if (slen >= 8 && memcmp(src, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t)) == 0) {
         src += 6;
         slen -= 6;
@@ -2698,6 +2720,290 @@ int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int
     free(ws);
     free(wd);
     return rc;
+}
+
+/* Retain each ancestor without FILE_SHARE_DELETE. Use the resolved, extended
+ * name of the initial handle so a relative path, cwd or prefix link cannot
+ * redirect subsequent operations. Pion aliases share one close token. */
+typedef struct pion_dir_win {
+    LONG refcount;
+    HANDLE h;
+    struct pion_dir_win *parent;
+    WCHAR *path;
+} WinDir;
+
+static WinDir *dir_ptr(int64_t h) {
+    return (WinDir *)(uintptr_t)h;
+}
+
+static int verify_under(HANDLE child, HANDLE parent, char *err, int32_t cap) {
+    WCHAR *p = final_path(parent);
+    WCHAR *c = final_path(child);
+    int ok = 0;
+    if (p && c) {
+        size_t n = wcslen(p);
+        while (n && (p[n - 1] == L'\\' || p[n - 1] == L'/')) --n;
+        ok = n && wcslen(c) > n + 1 &&
+             CompareStringOrdinal(p, (int)n, c, (int)n, TRUE) == CSTR_EQUAL &&
+             (c[n] == L'\\' || c[n] == L'/') && !wcspbrk(c + n + 1, L"/\\");
+    }
+    free(p);
+    free(c);
+    if (!ok) set_err(err, cap, PION_IOERR_INVALID_INPUT, "cannot verify directory membership");
+    return ok;
+}
+
+static WCHAR *child_path(WinDir *d, const char *name, char *err, int32_t cap) {
+    WCHAR *leaf = utf8_to_wide(name);
+    if (!leaf) {
+        set_err(err, cap, PION_IOERR_INVALID_INPUT, "invalid UTF-8 component");
+        return NULL;
+    }
+    WCHAR *path = join_child(d->path, leaf);
+    free(leaf);
+    if (!path) set_err(err, cap, PION_IOERR_OUT_OF_MEMORY, "directory path allocation failed");
+    return path;
+}
+
+int64_t pion_fs_dir_open(int64_t parent, const char *name, int32_t len, char *err, int32_t cap) {
+    WinDir *p = parent < 0 ? NULL : dir_ptr(parent);
+    WCHAR *wp = p ? child_path(p, name, err, cap) : wpath(name, len, err, cap);
+    if (!wp) return -1;
+    /* Attribute-only opens need not participate in share checks. */
+    DWORD access = FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    DWORD attrs = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    HANDLE h = CreateFileW(wp, access, share, NULL, OPEN_EXISTING, attrs, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set_win_err(err, cap, "open directory failed", e);
+        if (!p) fix_below_file(err, cap, wp, e);
+        free(wp);
+        return -1;
+    }
+    int ok = check_nofollow(&h, wp, FS_O_NOFOLLOW, access, OPEN_EXISTING, attrs, share, err, cap);
+    free(wp);
+    if (!ok || (p && !verify_under(h, p->h, err, cap))) goto fail;
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+        set_win_err(err, cap, "directory attributes failed", GetLastError());
+        goto fail;
+    }
+    if (!(ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        set_err(err, cap, PION_IOERR_NOT_A_DIRECTORY, "open_dir: not a directory");
+        goto fail;
+    }
+    WinDir *d = malloc(sizeof *d);
+    if (!d) {
+        set_err(err, cap, PION_IOERR_OUT_OF_MEMORY, "directory allocation failed");
+        goto fail;
+    }
+    d->path = final_path(h);
+    if (!d->path) {
+        set_win_err(err, cap, "directory name failed", GetLastError());
+        free(d);
+        goto fail;
+    }
+    d->h = h;
+    d->refcount = 1;
+    d->parent = p;
+    if (p) InterlockedIncrement(&p->refcount);
+    return (int64_t)(uintptr_t)d;
+fail:
+    CloseHandle(h);
+    return -1;
+}
+
+int32_t pion_fs_dir_close(int64_t h, char *err, int32_t cap) {
+    DWORD e = 0;
+    WinDir *d = dir_ptr(h);
+    while (d && InterlockedDecrement(&d->refcount) == 0) {
+        WinDir *p = d->parent;
+        if (!CloseHandle(d->h) && !e) e = GetLastError();
+        free(d->path);
+        free(d);
+        d = p;
+    }
+    if (e) set_win_err(err, cap, "close directory failed", e);
+    return e ? -1 : 0;
+}
+
+int64_t pion_fs_dir_file(int64_t h, const char *name, int32_t flags, int32_t mode, char *err, int32_t cap) {
+    WinDir *d = dir_ptr(h);
+    WCHAR *wp = child_path(d, name, err, cap);
+    return wp ? open_wide(wp, d->h, flags, mode, err, cap) : -1;
+}
+
+/* Open the entry itself and keep it in place through the mutation. */
+static HANDLE child_handle(WinDir *d, const char *name, DWORD access, char *err, int32_t cap) {
+    WCHAR *wp = child_path(d, name, err, cap);
+    if (!wp) return INVALID_HANDLE_VALUE;
+    HANDLE h = CreateFileW(wp, access | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) set_win_err(err, cap, "open child failed", GetLastError());
+    else if (!verify_under(h, d->h, err, cap)) {
+        CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+    free(wp);
+    return h;
+}
+
+int32_t pion_fs_dir_stat(int64_t h, const char *name, int32_t kind, int64_t *out, char *err, int32_t cap) {
+    WinDir *d = dir_ptr(h);
+    HANDLE file = d->h;
+    if (kind == 1) {
+        WCHAR *wp = child_path(d, name, err, cap);
+        if (!wp) return -1;
+        file = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (file == INVALID_HANDLE_VALUE) set_win_err(err, cap, "stat child failed", GetLastError());
+        free(wp);
+    } else if (kind) {
+        file = child_handle(d, name, 0, err, cap);
+    }
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    DWORD e = 0;
+    int ok = fill_from_handle(file, out, &e);
+    if (kind) CloseHandle(file);
+    if (!ok) set_win_err(err, cap, "directory metadata failed", e);
+    return ok ? 0 : -1;
+}
+
+char *pion_fs_dir_list(int64_t h, int64_t *len, char *err, int32_t cap) {
+    WCHAR *wp = final_path(dir_ptr(h)->h);
+    if (!wp) {
+        set_win_err(err, cap, "directory name failed", GetLastError());
+        return NULL;
+    }
+    return list_wide(wp, 0, len, err, cap);
+}
+
+int32_t pion_fs_dir_sync(int64_t h, char *err, int32_t cap) {
+    int64_t meta[16];
+    return pion_fs_dir_stat(h, NULL, 0, meta, err, cap);
+}
+
+int32_t pion_fs_dir_set_permissions(int64_t h, int64_t mode, char *err, int32_t cap) {
+    return pion_fs_std_fchmod((int64_t)(uintptr_t)dir_ptr(h)->h, (int32_t)mode, err, cap);
+}
+
+int32_t pion_fs_dir_create_dir(int64_t h, const char *name, int64_t mode, char *err, int32_t cap) {
+    (void)mode;
+    WCHAR *wp = child_path(dir_ptr(h), name, err, cap);
+    if (!wp) return -1;
+    BOOL ok = CreateDirectoryW(wp, NULL);
+    if (!ok) set_win_err(err, cap, "create directory failed", GetLastError());
+    free(wp);
+    return ok ? 0 : -1;
+}
+
+static int remove_child(WinDir *d, const char *name, int want_dir, char *err, int32_t cap) {
+    HANDLE h = child_handle(d, name, DELETE | FILE_WRITE_ATTRIBUTES, err, cap);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    DWORD e = 0;
+    int ok = 0;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+        set_win_err(err, cap, "child attributes failed", GetLastError());
+    } else if (want_dir && (!(ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || reject_reparse(FS_O_NOFOLLOW, &ti))) {
+        set_err(err, cap, PION_IOERR_NOT_A_DIRECTORY, "expected a directory");
+    } else if (!want_dir && (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !reject_reparse(FS_O_NOFOLLOW, &ti)) {
+        set_err(err, cap, PION_IOERR_IS_A_DIRECTORY, "expected a file");
+    } else if (!(ok = delete_handle(h, &e))) {
+        set_win_err(err, cap, "delete child failed", e);
+    }
+    CloseHandle(h);
+    return ok ? 0 : -1;
+}
+
+int32_t pion_fs_dir_remove_file(int64_t h, const char *name, char *err, int32_t cap) {
+    return remove_child(dir_ptr(h), name, 0, err, cap);
+}
+
+int32_t pion_fs_dir_remove_dir(int64_t h, const char *name, char *err, int32_t cap) {
+    return remove_child(dir_ptr(h), name, 1, err, cap);
+}
+
+int32_t pion_fs_dir_utimes_now(int64_t h, const char *name, char *err, int32_t cap) {
+    HANDLE file = child_handle(dir_ptr(h), name, FILE_WRITE_ATTRIBUTES, err, cap);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    BOOL ok = SetFileTime(file, NULL, &now, &now);
+    if (!ok) set_win_err(err, cap, "SetFileTime failed", GetLastError());
+    CloseHandle(file);
+    return ok ? 0 : -1;
+}
+
+/* Older filesystems may lack FileRenameInfoEx. Keep the verified source
+ * handle even then, since a path-based retry could move a different entry. */
+static int rename_classic(HANDLE file, const WCHAR *wp, int replace, DWORD *e) {
+    size_t bytes = wcslen(wp) * sizeof(WCHAR);
+    size_t size = sizeof(FILE_RENAME_INFO) + bytes;
+    FILE_RENAME_INFO *ri = calloc(1, size);
+    if (!ri) {
+        *e = ERROR_NOT_ENOUGH_MEMORY;
+        return 0;
+    }
+    ri->ReplaceIfExists = replace ? TRUE : FALSE;
+    ri->FileNameLength = (DWORD)bytes;
+    memcpy(ri->FileName, wp, bytes);
+    BOOL ok = SetFileInformationByHandle(file, FileRenameInfo, ri, (DWORD)size);
+    if (!ok) *e = GetLastError();
+    free(ri);
+    return ok;
+}
+
+static int rename_child(WinDir *src, const char *name, WinDir *dst, const char *to,
+                        int replace, char *err, int32_t cap) {
+    HANDLE file = child_handle(src, name, DELETE, err, cap);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    WCHAR *wp = child_path(dst, to, err, cap);
+    int ok = 0;
+    if (wp) {
+        DWORD e = 0;
+        char what[FS_DENIED_CTX_CAP] = "rename child failed";
+        ok = rename_handle(file, wp, replace, &e, what);
+        if (!ok && (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION))
+            ok = rename_classic(file, wp, replace, &e);
+        if (!ok) {
+            set_win_err(err, cap, what, e);
+            if (!replace && (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS))
+                pion_ioerr_tag(err, cap, PION_IOERR_ALREADY_EXISTS, e);
+            if (!replace && (e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION || e == ERROR_CALL_NOT_IMPLEMENTED))
+                pion_ioerr_tag(err, cap, PION_IOERR_UNSUPPORTED, e);
+        }
+        free(wp);
+    }
+    CloseHandle(file);
+    return ok ? 0 : -1;
+}
+
+int32_t pion_fs_dir_rename(int64_t h, const char *name, int64_t dst, const char *to, char *err, int32_t cap) {
+    return rename_child(dir_ptr(h), name, dir_ptr(dst), to, 1, err, cap);
+}
+
+int32_t pion_fs_dir_rename_noreplace(int64_t h, const char *name, int64_t dst, const char *to,
+                                     char *err, int32_t cap) {
+    return rename_child(dir_ptr(h), name, dir_ptr(dst), to, 0, err, cap);
+}
+
+int32_t pion_fs_dir_hard_link(int64_t h, const char *name, int64_t dst, const char *to, char *err, int32_t cap) {
+    WinDir *src = dir_ptr(h);
+    HANDLE file = child_handle(src, name, FILE_READ_DATA, err, cap);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    WCHAR *from = child_path(src, name, err, cap);
+    WCHAR *target = from ? child_path(dir_ptr(dst), to, err, cap) : NULL;
+    int ok = 0;
+    if (target) {
+        ok = CreateHardLinkW(target, from, NULL);
+        if (!ok) set_win_err(err, cap, "CreateHardLinkW failed", GetLastError());
+    }
+    free(target);
+    free(from);
+    CloseHandle(file);
+    return ok ? 0 : -1;
 }
 
 #endif /* _WIN32 */

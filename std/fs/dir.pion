@@ -1,0 +1,243 @@
+///| Directory handles. Only open_dir accepts a path. The other operations
+///| resolve one component from a live handle, even after a POSIX rename.
+
+import "ioerr"
+
+/// Copies share one open directory. Close it explicitly with dir_close.
+pub struct Dir {
+  mut handle : Int64
+}
+
+fn component(name : String) -> Bool {
+  if name == "" || name == "." || name == ".." {
+    return false
+  }
+  let win = is_windows()
+  let b = name.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c == 0 || c == 47 || c == 92 || (win && c == 58) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+extern "C" fn c_dir_open(parent : Int64, name : Ptr, len : Int, err : Ptr, cap : Int) -> Int64 = "pion_fs_dir_open"
+
+/// Open a directory without following its last component.
+pub fn open_dir(w : World, path : String) -> Result[Dir, ioerr::IoError] {
+  let _ = w
+  acquire_dir(-1L, entry_path(path))
+}
+
+/// Open one child directory without following a link.
+pub fn open_subdir(w : World, d : Dir, name : String) -> Result[Dir, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("open_subdir: closed directory or invalid component"))
+  }
+  acquire_dir(d.handle, name)
+}
+
+fn acquire_dir(parent : Int64, name : String) -> Result[Dir, ioerr::IoError] {
+  let err = new_err_buf()
+  let h = c_dir_open(parent, name.as_cstr(), name.length(), err, ERR_BUF_CAP)
+  if h < 0L {
+    return Err(ctx(take_err(err), ": " + name))
+  }
+  ptr_free(err)
+  Ok(Dir::{ handle: h })
+}
+
+extern "C" fn c_dir_close(h : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_dir_close"
+
+/// Close once across all copies. Open children stay valid.
+pub fn dir_close(w : World, d : Dir) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let h = d.handle
+  if h < 0L {
+    return Ok(())
+  }
+  d.handle = -1L
+  let err = new_err_buf()
+  ok_unit(c_dir_close(h, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_file(h : Int64, name : Ptr, flags : Int, mode : Int, err : Ptr, cap : Int) -> Int64 = "pion_fs_dir_file"
+
+/// Like open, relative to d. Use nofollow to refuse a final link.
+pub fn dir_open_file(w : World, d : Dir, name : String, opts : OpenOptions) -> Result[File, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("dir_open_file: closed directory or invalid component"))
+  }
+  let flags = open_flags(opts)?
+  let err = new_err_buf()
+  let h = c_dir_file(d.handle, name.as_cstr(), flags, opts.mode, err, ERR_BUF_CAP)
+  if h < 0L {
+    return Err(ctx(take_err(err), ": " + name))
+  }
+  ptr_free(err)
+  Ok(File::{ handle: h, append: (flags & O_APPEND) != 0, locks: 0, path: name })
+}
+
+extern "C" fn c_dir_stat(h : Int64, name : Ptr, follow : Int, out : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_stat"
+
+/// Metadata of the open directory itself.
+pub fn dir_metadata(w : World, d : Dir) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  dir_stat(d, "", 0)
+}
+
+/// Metadata of a child, following a final link.
+pub fn dir_metadata_at(w : World, d : Dir, name : String) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  dir_stat(d, name, 1)
+}
+
+/// Metadata of the entry itself, including a dangling link.
+pub fn dir_symlink_metadata_at(w : World, d : Dir, name : String) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  dir_stat(d, name, 2)
+}
+
+fn dir_stat(d : Dir, name : String, kind : Int) -> Result[Metadata, ioerr::IoError] {
+  if d.handle < 0L || (kind != 0 && !component(name)) {
+    return Err(invalid("directory metadata: closed directory or invalid component"))
+  }
+  let out = ptr_alloc(META_BYTES)
+  let err = new_err_buf()
+  if c_dir_stat(d.handle, name.as_cstr(), kind, out, err, ERR_BUF_CAP) != 0 {
+    ptr_free(out)
+    return Err(take_err(err))
+  }
+  let m = meta_from(out, name)
+  ptr_free(out)
+  ptr_free(err)
+  Ok(m)
+}
+
+extern "C" fn c_dir_list(h : Int64, len : Ptr, err : Ptr, cap : Int) -> Ptr = "pion_fs_dir_list"
+
+/// List from the beginning in filesystem order, omitting dot entries.
+pub fn dir_read_dir(w : World, d : Dir) -> Result[Array[DirEntry], ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L {
+    return Err(invalid("dir_read_dir: closed directory"))
+  }
+  let len = ptr_alloc(8L)
+  let err = new_err_buf()
+  let buf = c_dir_list(d.handle, len, err, ERR_BUF_CAP)
+  unpack_entries(buf, len, err, "open directory")
+}
+
+extern "C" fn c_dir_create_dir(d : Int64, name : Ptr, mode : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_dir_create_dir"
+
+/// Create a new child directory.
+pub fn dir_create_dir(w : World, d : Dir, name : String, mode : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("dir_create_dir: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_create_dir(d.handle, name.as_cstr(), mode, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_remove_file(d : Int64, name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_remove_file"
+
+/// Remove a file or link without following it.
+pub fn dir_remove_file(w : World, d : Dir, name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("dir_remove_file: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_remove_file(d.handle, name.as_cstr(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_remove_dir(d : Int64, name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_remove_dir"
+
+/// Remove an empty directory, refusing links.
+pub fn dir_remove_dir(w : World, d : Dir, name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("dir_remove_dir: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_remove_dir(d.handle, name.as_cstr(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_utimes_now(d : Int64, name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_utimes_now"
+
+/// Set access and modification times to now without following links.
+pub fn dir_utimes_now(w : World, d : Dir, name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L || !component(name) {
+    return Err(invalid("dir_utimes_now: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_utimes_now(d.handle, name.as_cstr(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_set_permissions(d : Int64, mode : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_dir_set_permissions"
+
+/// Set directory permissions on POSIX. Windows accepts this as a no-op.
+pub fn dir_set_permissions(w : World, d : Dir, mode : Int64) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L {
+    return Err(invalid("dir_set_permissions: closed directory"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_set_permissions(d.handle, mode, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_sync(d : Int64, err : Ptr, cap : Int) -> Int = "pion_fs_dir_sync"
+
+/// Sync the directory on POSIX. Windows validates the live handle.
+pub fn dir_sync(w : World, d : Dir) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if d.handle < 0L {
+    return Err(invalid("dir_sync: closed directory"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_sync(d.handle, err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_rename(src_dir : Int64, src_name : Ptr, dst_dir : Int64, dst_name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_rename"
+
+/// Rename an entry, replacing an existing target where supported.
+pub fn dir_rename(w : World, src_dir : Dir, src_name : String, dst_dir : Dir, dst_name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if src_dir.handle < 0L || dst_dir.handle < 0L || !component(src_name) || !component(dst_name) {
+    return Err(invalid("dir_rename: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_rename(src_dir.handle, src_name.as_cstr(), dst_dir.handle, dst_name.as_cstr(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_rename_noreplace(src_dir : Int64, src_name : Ptr, dst_dir : Int64, dst_name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_rename_noreplace"
+
+/// Rename atomically or return Unsupported. Never replace another entry.
+pub fn dir_rename_noreplace(w : World, src_dir : Dir, src_name : String, dst_dir : Dir, dst_name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if src_dir.handle < 0L || dst_dir.handle < 0L || !component(src_name) || !component(dst_name) {
+    return Err(invalid("dir_rename_noreplace: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_rename_noreplace(src_dir.handle, src_name.as_cstr(), dst_dir.handle, dst_name.as_cstr(), err, ERR_BUF_CAP), err)
+}
+
+extern "C" fn c_dir_hard_link(src_dir : Int64, src_name : Ptr, dst_dir : Int64, dst_name : Ptr, err : Ptr, cap : Int) -> Int = "pion_fs_dir_hard_link"
+
+/// Create another name for an entry without following the source link.
+pub fn dir_hard_link(w : World, src_dir : Dir, src_name : String, dst_dir : Dir, dst_name : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  if src_dir.handle < 0L || dst_dir.handle < 0L || !component(src_name) || !component(dst_name) {
+    return Err(invalid("dir_hard_link: closed directory or invalid component"))
+  }
+  let err = new_err_buf()
+  ok_unit(c_dir_hard_link(src_dir.handle, src_name.as_cstr(), dst_dir.handle, dst_name.as_cstr(), err, ERR_BUF_CAP), err)
+}

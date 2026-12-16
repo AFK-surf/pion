@@ -3256,3 +3256,152 @@ test "whole locks conflict with byte locks and release on unlock or close" (w : 
   let _ = must_kind(try_lock_whole(w, a), ioerr::ErrorKind::InvalidInput, "closed")
   must(remove_all(w, root), "cleanup")
 }
+
+test "Dir operations stay anchored and children outlive their parent" (w : World) {
+  let root = w_root(w, "anchor")
+  let d = must(open_dir(w, root), "root")
+  must(dir_create_dir(w, d, "child", 493L), "mkdir")
+  let child = must(open_subdir(w, d, "child"), "child")
+  let before = must(dir_metadata(w, child), "child stat")
+  check(before.is_dir_entry && before.ino == must(dir_metadata_at(w, d, "child"), "stat").ino, "identity")
+  must(dir_set_permissions(w, child, 4096L + 448L), "mode")
+  let m = must(dir_metadata(w, child), "mode stat")
+  check(m.mode == (if is_windows() { before.mode } else { 448 }), "mode masking")
+  let opts = OpenOptions::{ ..open_options(), write: true, nofollow: true, nonblock: true, create_new: true }
+  let f = must(dir_open_file(w, d, "src", opts), "exclusive")
+  must(write_str(w, f, "data"), "write")
+  must(close(w, f), "close file")
+  let _ = must_kind(dir_open_file(w, d, "src", opts), ioerr::ErrorKind::AlreadyExists, "exclusive again")
+  let _ = must_kind(open_subdir(w, d, "src"), ioerr::ErrorKind::NotADirectory, "file child")
+  let _ = must_kind(open_dir(w, join(root, "src")), ioerr::ErrorKind::NotADirectory, "file root")
+  let _ = must_kind(open_dir(w, join(join(root, "src"), "sub")), ioerr::ErrorKind::NotADirectory, "below file")
+  let _ = must_err(dir_remove_dir(w, d, "src"), "refuse file")
+  let _ = must_err(dir_remove_file(w, d, "child"), "refuse directory")
+  let append_opts = OpenOptions::{ ..open_options(), read: false, append: true, nofollow: true }
+  let a = must(dir_open_file(w, d, "src", append_opts), "append")
+  must(write_str(w, a, "!"), "write append")
+  must(close(w, a), "close append")
+  must(dir_hard_link(w, d, "src", child, "alias"), "link")
+  check(must(dir_metadata_at(w, child, "alias"), "nlink").nlink == 2L, "two names")
+  for i in [1, 2] {
+    let items = must(dir_read_dir(w, child), "list " + i.to_string())
+    check(items.length() == 1 && items[0].name == "alias" && kind_name(items[0].kind) == "file", "repeat")
+  }
+  w_write(w, join(join(root, "child"), "dst"), "old")
+  let _ = must_kind(dir_rename_noreplace(w, d, "src", child, "dst"), ioerr::ErrorKind::AlreadyExists, "conflict")
+  check(w_read_all(w, join(join(root, "child"), "dst")) == "old" && w_read_all(w, join(root, "src")) == "data!", "unchanged")
+  must(dir_rename_noreplace(w, d, "src", child, "free"), "publish")
+  let dst = join(join(root, "child"), "dst")
+  check(c_test_set_readonly(dst.as_cstr(), 1) == 0, "read-only target")
+  let held = must(open_read(w, dst), "hold target")
+  must(dir_rename(w, child, "free", child, "dst"), "replace open read-only target")
+  check(w_read_handle(w, held) == "old" && w_read_all(w, dst) == "data!", "old handle and new name")
+  let trunc = OpenOptions::{ ..opts, create_new: false, create: true, truncate: true }
+  let t = must(dir_open_file(w, child, "dst", trunc), "truncate")
+  must(close(w, t), "close truncate")
+  check(must(dir_metadata_at(w, child, "alias"), "alias").size == 0L, "same file")
+  must(dir_remove_file(w, child, "alias"), "unlink")
+  must(dir_sync(w, child), "sync")
+  let alias = d
+  must(dir_close(w, d), "close")
+  must(dir_close(w, alias), "close copy")
+  let k = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(dir_metadata(w, alias), k, "closed")
+  let _ = must_kind(dir_read_dir(w, d), k, "closed list")
+  let _ = must_kind(dir_sync(w, d), k, "closed sync")
+  let _ = must_kind(dir_set_permissions(w, d, 448L), k, "closed chmod")
+  let _ = must_kind(dir_rename(w, child, "dst", d, "out"), k, "closed destination")
+  let old = join(root, "child")
+  if is_windows() {
+    let _ = must_err(rename(w, root, root + "-moved"), "ancestor remains locked")
+  } else {
+    must(rename(w, old, join(root, "moved")), "move")
+    let _ = must(create_dir(w, old), "replacement")
+    w_write(w, join(old, "dst"), "replacement")
+  }
+  must(dir_remove_file(w, child, "dst"), "child still valid")
+  must(dir_close(w, child), "release")
+  let again = must(open_dir(w, root), "reopen")
+  if !is_windows() {
+    check(w_read_all(w, join(old, "dst")) == "replacement", "replacement untouched")
+    must(dir_remove_dir(w, again, "moved"), "remove moved")
+  } else {
+    must(dir_remove_dir(w, again, "child"), "remove child")
+  }
+  must(dir_close(w, again), "close again")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "Dir rejects invalid components on both sides before I/O" (w : World) {
+  let root = w_root(w, "components")
+  let d = must(open_dir(w, root), "root")
+  let k = ioerr::ErrorKind::InvalidInput
+  let names = ["", ".", "..", "a/b", "a\\b", "a\u{0}b"]
+  if is_windows() {
+    names.push("a:b")
+    names.push("C:")
+  }
+  for n in names {
+    let _ = must_kind(open_subdir(w, d, n), k, "subdir")
+    let _ = must_kind(dir_open_file(w, d, n, open_options()), k, "file")
+    let _ = must_kind(dir_metadata_at(w, d, n), k, "stat")
+    let _ = must_kind(dir_symlink_metadata_at(w, d, n), k, "lstat")
+    let _ = must_kind(dir_create_dir(w, d, n, 448L), k, "mkdir")
+    let _ = must_kind(dir_remove_file(w, d, n), k, "unlink")
+    let _ = must_kind(dir_remove_dir(w, d, n), k, "rmdir")
+    let _ = must_kind(dir_utimes_now(w, d, n), k, "touch")
+    let _ = must_kind(dir_rename(w, d, n, d, "x"), k, "src")
+    let _ = must_kind(dir_rename(w, d, "x", d, n), k, "dst")
+    let _ = must_kind(dir_rename_noreplace(w, d, n, d, "x"), k, "src")
+    let _ = must_kind(dir_rename_noreplace(w, d, "x", d, n), k, "dst")
+    let _ = must_kind(dir_hard_link(w, d, n, d, "x"), k, "src")
+    let _ = must_kind(dir_hard_link(w, d, "x", d, n), k, "dst")
+  }
+  must(dir_close(w, d), "close")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "Dir refuses final links and updates the link itself" (w : World) {
+  let root = w_root(w, "links-at")
+  let d = must(open_dir(w, root), "root")
+  let target = join(root, "target")
+  w_write(w, target, "keep")
+  let sub = join(root, "sub")
+  must(dir_create_dir(w, d, "sub", 448L), "mkdir")
+  let link = join(root, "link")
+  let k = ioerr::ErrorKind::FilesystemLoop
+  let opts = OpenOptions::{ ..open_options(), nofollow: true, write: true, truncate: true }
+  if mklink(target, link) {
+    let dl = join(root, "dl")
+    must(symlink(w, sub, dl), "directory link")
+    let _ = must_kind(open_dir(w, dl + "/"), k, "root link")
+    let _ = must_kind(open_subdir(w, d, "dl"), k, "child link")
+    let _ = must_err(dir_remove_dir(w, d, "dl"), "refuse directory link")
+    let _ = must_kind(dir_open_file(w, d, "dl", opts), k, "write directory link")
+    must(dir_remove_file(w, d, "dl"), "unlink directory link")
+    check(must(dir_metadata_at(w, d, "sub"), "directory target").is_dir_entry, "target remains")
+    let _ = must_kind(dir_open_file(w, d, "link", opts), k, "truncate link")
+    check(w_read_handle(w, must(dir_open_file(w, d, "link", open_options()), "follow")) == "keep", "contents")
+    must(set_times(w, target, 1000000000000L, 1000000000000L), "set target")
+    must(dir_utimes_now(w, d, "link"), "touch link")
+    let l = must(dir_symlink_metadata_at(w, d, "link"), "lstat")
+    let m = must(dir_metadata_at(w, d, "link"), "stat")
+    check(kind_name(l.kind) == "link" && l.mtime_ms > m.mtime_ms && m.mtime_ms == 1000000000000L, "nofollow")
+    must(dir_remove_file(w, d, "link"), "delete link")
+    check(w_read_all(w, target) == "keep", "target remains")
+  }
+  if is_windows() {
+    let j = join(root, "junction")
+    if c_test_make_junction(sub.as_cstr(), j.as_cstr()) == 0 {
+      let _ = must_kind(open_dir(w, j), k, "junction root")
+      let _ = must_kind(open_subdir(w, d, "junction"), k, "junction child")
+      let _ = must_kind(dir_open_file(w, d, "junction", opts), k, "junction write")
+      let _ = must_err(dir_remove_dir(w, d, "junction"), "refuse junction")
+      must(dir_remove_file(w, d, "junction"), "unlink junction")
+      let _ = must_kind(dir_symlink_metadata_at(w, d, "junction"), ioerr::ErrorKind::NotFound, "junction gone")
+      check(must(dir_metadata_at(w, d, "sub"), "junction target").is_dir_entry, "target remains")
+    }
+  }
+  must(dir_close(w, d), "close")
+  must(remove_all(w, root), "cleanup")
+}

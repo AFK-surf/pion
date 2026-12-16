@@ -4604,6 +4604,35 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `sync_dir(w, path : String) -> Result[Unit, IoError]` follows links and returns `NotFound` for a missing directory or `NotADirectory` for a file.
     POSIX opens the directory read-only, calls `fsync` and closes it, propagating errors including unsupported directory sync.
     Windows checks that the directory exists and returns success without flushing.
+  - `open_dir(w, path : String) -> Result[Dir, IoError]` opens an existing directory.
+    Prefix links are allowed, but a final link (including a Windows junction) is `FilesystemLoop` even with trailing separators.
+    A regular file is `NotADirectory`.
+    `open_subdir(w, d, name)` opens a child under the same final-link rule.
+    `Dir` is opaque and explicitly closed like `File`.
+    `dir_close(w, d)` is idempotent across copies, and all other operations on a closed directory return `InvalidInput`.
+    Already opened children remain usable.
+    POSIX resolves names relative to the descriptor even across renames.
+    Windows retains directory handles up the opened chain without delete sharing and uses resolved extended paths.
+    Non-surrogate reparse directories are reopened with the filter active and checked for the same volume and file index.
+  - All child names (including both names of two-directory operations) must be single components.
+    Empty names, `.`, `..`, NUL, slash, backslash and on Windows also colon are `InvalidInput`.
+    `dir_open_file(w, d, name, opts)` takes the same `OpenOptions` as `open` and returns a `File` whose `path` is the component.
+    With `nofollow`, Windows checks the opened entry's direct parent before truncation.
+    `dir_metadata(w, d)` inspects the directory handle itself.
+    `dir_metadata_at(w, d, name)` follows a final link and `dir_symlink_metadata_at(w, d, name)` examines the link itself.
+    Following links (including the default file open) can reach outside the directory.
+    `dir_read_dir(w, d)` returns `Array[DirEntry]` in filesystem order like `read_dir_unsorted`, starting afresh on every call.
+  - `dir_create_dir(w, d, name, mode : Int64)` creates a new directory.
+    `dir_set_permissions(w, d, mode : Int64)` acts on the directory itself.
+    Both use the low 12 bits on POSIX (creation subject to umask) and ignore mode on Windows.
+    `dir_sync(w, d)` has the platform behavior of `sync_dir` on the open directory.
+    `dir_remove_file(w, d, name)` removes a file or link, including directory symlinks and Windows junctions, without following the target.
+    `dir_remove_dir(w, d, name)` removes an empty directory, refusing links.
+    `dir_utimes_now(w, d, name)` sets access and modification times to now without following the entry.
+  - `dir_rename(w, src_dir, src_name, dst_dir, dst_name)`, `dir_rename_noreplace` and `dir_hard_link` act on entries between two open directories without following the source link.
+    The first permits replacement, the second requires the single-step no-replace guarantee of `rename_noreplace` below (`Unsupported` where unavailable), and the third creates a new hard link.
+    Windows renames and removes through verified source handles and never falls back to a path-based move.
+    Mutations and close return `Result[Unit, IoError]`.
   - `line_reader(f, max_line) -> LineReader` / `read_line(w, r) -> Result[Line, IoError]`: pure-Pion buffered line splitting (Go `bufio.Scanner` + `ScanLines`) from the handle's current offset, reading `CHUNK`-sized blocks, so memory stays at `max_line` plus one chunk whatever the file size;
     the buffer doubles while a long line accumulates (linear copying), capped at `max_line + 2 + CHUNK`. Lines come without `\n` or `\r\n`;
     a final line without a terminator is returned, then `Eof` (repeatable;
@@ -4788,7 +4817,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     the raw `errno` stays in `code`). Entries on different filesystems are `CrossesDevices` (`EXDEV`);
     a missing side is `NotFound` and nothing moves.
     Callers without exchange fall back to `fs_rename(a, a.bak)`, `fs_rename(b, a)`, `fs_rename(a.bak, b)` — not atomic: a crash in between leaves `a.bak` to recover from.
-  - `rename_noreplace(w, from, to) -> Result[Unit, IoError]` renames `from` to `to` without ever replacing another file, directory or link, checked and renamed in one kernel step (publishing a prepared directory under a name that must be new, with no window for another process): Linux `renameat2(RENAME_NOREPLACE)` (3.15+, raw syscall), macOS / iOS `renamex_np(RENAME_EXCL)`, Windows the handle rename of `rename` with none of its flags (`REPLACE_IF_EXISTS`, `POSIX_SEMANTICS` and `IGNORE_READONLY_ATTRIBUTE` only qualify replacing), falling back to `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` where `rename` falls back.
+  - `rename_noreplace(w, from, to) -> Result[Unit, IoError]` renames `from` to `to` without ever replacing another file, directory or link, checked and renamed in one kernel step (publishing a prepared directory under a name that must be new, with no window for another process): Linux `renameat2(RENAME_NOREPLACE)` (3.15+, raw syscall), macOS / iOS `renameatx_np(RENAME_EXCL)`, Windows the handle rename of `rename` with none of its flags (`REPLACE_IF_EXISTS`, `POSIX_SEMANTICS` and `IGNORE_READONLY_ATTRIBUTE` only qualify replacing), falling back to `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` where `rename` falls back.
     Guaranteed: another file, directory or link at `to` is never replaced: when `to` is taken by one (a directory empty or not, a link dangling included), it is `AlreadyExists` and neither side changes.
     A failure for another reason is reported as that reason, also when `to` exists: on POSIX a missing `from` or parent of `to` is `NotFound` and otherwise it fails as `rename` does (names, `CrossesDevices`);
     on Windows only a name collision reported by the rename itself is `AlreadyExists`, and any other failure (opening the source included) is reported with the system's own code and its generic kind, which can be coarser than what `rename` reports for the same input (`rename` refines some of them).

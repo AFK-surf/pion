@@ -95,9 +95,16 @@ int32_t pion_fs_std_is_windows(void) {
 /* ---- file handles ------------------------------------------------------ */
 
 /* Handle >= 0, -1 on error, -2 when `FS_O_CREATE_NEW` found an existing entry. */
+int64_t pion_fs_dir_file(int64_t, const char *, int32_t, int32_t, char *, int32_t);
+
 int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t mode,
                          char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return -1;
+    return pion_fs_dir_file(AT_FDCWD, path, flags, mode, err_buf, err_cap);
+}
+
+int64_t pion_fs_dir_file(int64_t h, const char *path, int32_t flags, int32_t mode,
+                         char *err_buf, int32_t err_cap) {
     int rd = (flags & FS_O_READ) != 0;
     int wr = (flags & (FS_O_WRITE | FS_O_APPEND)) != 0;
     int of = O_CLOEXEC;
@@ -112,7 +119,7 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     else if (flags & FS_O_CREATE) of |= O_CREAT;
     int fd;
     do {
-        fd = open(path, of, (mode_t)(mode & 07777));
+        fd = openat((int)h, path, of, (mode_t)(mode & 07777));
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         int e = errno;
@@ -535,10 +542,21 @@ static int kind_of_dtype(int dirfd, const char *name, unsigned char dt) {
 /* Entries of `path` (no `.`/`..`), optionally sorted byte-wise, packed as
  * `<kind byte '0'..'3'><name>\0` records into one malloc'd buffer; the
  * packed length goes to `len_out`. NULL on error. */
+static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap);
+
+char *pion_fs_dir_list(int64_t h, int64_t *len_out, char *err_buf, int32_t err_cap) {
+    int fd = fcntl((int)h, F_DUPFD_CLOEXEC, 0);
+    return list_fd(fd, 0, len_out, err_buf, err_cap);
+}
+
 char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return NULL;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return list_fd(fd, sorted, len_out, err_buf, err_cap);
+}
+
+static char *list_fd(int fd, int32_t sorted, int64_t *len_out, char *err_buf, int32_t err_cap) {
     if (fd < 0) {
         set_errno_err(err_buf, err_cap, "opendir failed", errno);
         return NULL;
@@ -550,6 +568,8 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_
         set_errno_err(err_buf, err_cap, "opendir failed", e);
         return NULL;
     }
+    /* A duplicate shares its offset with the anchor. */
+    rewinddir(d);
     size_t cap = 32, n = 0, bytes = 1;
     DirEnt *ents = (DirEnt *)malloc(cap * sizeof(DirEnt));
     int fail = ents ? 0 : ENOMEM;
@@ -1275,18 +1295,19 @@ int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, 
 
 /* Renames `from` to `to` only if nothing is at `to` (a file, a directory,
  * empty or not, or a link, dangling included): Linux
- * `renameat2(RENAME_NOREPLACE)`, macOS / iOS `renamex_np(RENAME_EXCL)`.
+ * `renameat2(RENAME_NOREPLACE)`, macOS / iOS `renameatx_np(RENAME_EXCL)`.
  * The kernel checks and renames in one step; there is no fallback that
  * checks first. 0 ok, -2 not supported by this kernel / filesystem, -1 other
  * error (`EEXIST`: AlreadyExists). */
-int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char *to, int32_t tlen,
-                                     char *err_buf, int32_t err_cap) {
-    if (!check_path(from, flen, err_buf, err_cap) || !check_path(to, tlen, err_buf, err_cap)) return -1;
+int32_t pion_fs_dir_rename_noreplace(int64_t src, const char *from, int64_t dst, const char *to,
+                                    char *err_buf, int32_t err_cap) {
+    (void)src;
+    (void)dst;
     int rc;
 #if defined(__APPLE__)
-    rc = renamex_np(from, to, RENAME_EXCL);
+    rc = renameatx_np((int)src, from, (int)dst, to, RENAME_EXCL);
 #elif defined(__linux__) && defined(SYS_renameat2)
-    rc = (int)syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u /* RENAME_NOREPLACE */);
+    rc = (int)syscall(SYS_renameat2, (int)src, from, (int)dst, to, 1u /* RENAME_NOREPLACE */);
 #else
     errno = ENOSYS;
     rc = -1;
@@ -1299,6 +1320,12 @@ int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char 
     }
     set_errno_err(err_buf, err_cap, "rename failed", e);
     return -1;
+}
+
+int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char *to, int32_t tlen,
+                                     char *err_buf, int32_t err_cap) {
+    if (!check_path(from, flen, err_buf, err_cap) || !check_path(to, tlen, err_buf, err_cap)) return -1;
+    return pion_fs_dir_rename_noreplace(AT_FDCWD, from, AT_FDCWD, to, err_buf, err_cap);
 }
 
 /* `symlink(target, link)`; the target is stored verbatim. */
@@ -1918,4 +1945,83 @@ done:
     free(sdir);
     free(ddir);
     return rc;
+}
+
+/* Directory operations receive validated single components from dir.pion.
+ * Only the initial open (parent == -1) accepts a path. */
+int64_t pion_fs_dir_open(int64_t parent, const char *name, int32_t len, char *err, int32_t cap) {
+    if (!check_path(name, len, err, cap)) return -1;
+    int base = parent < 0 ? AT_FDCWD : (int)parent;
+    int fd;
+    do {
+        fd = openat(base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        /* Linux may report ENOTDIR for a link. Only refine a failed open. */
+        struct stat st;
+        if (e == ENOTDIR && fstatat(base, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
+            e = ELOOP;
+        set_errno_err(err, cap, "open directory failed", e);
+    }
+    return fd;
+}
+
+int32_t pion_fs_dir_close(int64_t h, char *err, int32_t cap) {
+    return pion_fs_std_close(h, 0, err, cap);
+}
+
+int32_t pion_fs_dir_stat(int64_t h, const char *name, int32_t kind, int64_t *out, char *err, int32_t cap) {
+    if (!kind) return pion_fs_std_fstat(h, out, err, cap);
+    struct stat st;
+    if (fstatat((int)h, name, &st, kind == 1 ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
+        set_errno_err(err, cap, "fstatat failed", errno);
+        return -1;
+    }
+    fill_meta(&st, out);
+    return 0;
+}
+
+int32_t pion_fs_dir_sync(int64_t h, char *err, int32_t cap) {
+    return pion_fs_std_sync(h, err, cap);
+}
+
+int32_t pion_fs_dir_set_permissions(int64_t h, int64_t mode, char *err, int32_t cap) {
+    return pion_fs_std_fchmod(h, (int32_t)(mode & 07777), err, cap);
+}
+
+int32_t pion_fs_dir_create_dir(int64_t h, const char *name, int64_t mode, char *err, int32_t cap) {
+    if (mkdirat((int)h, name, (mode_t)(mode & 07777)) == 0) return 0;
+    set_errno_err(err, cap, "mkdirat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_dir_remove_file(int64_t h, const char *name, char *err, int32_t cap) {
+    if (unlinkat((int)h, name, 0) == 0) return 0;
+    set_errno_err(err, cap, "unlinkat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_dir_remove_dir(int64_t h, const char *name, char *err, int32_t cap) {
+    if (unlinkat((int)h, name, AT_REMOVEDIR) == 0) return 0;
+    set_errno_err(err, cap, "unlinkat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_dir_utimes_now(int64_t h, const char *name, char *err, int32_t cap) {
+    if (utimensat((int)h, name, NULL, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+    set_errno_err(err, cap, "utimensat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_dir_rename(int64_t h, const char *name, int64_t dst, const char *to, char *err, int32_t cap) {
+    if (renameat((int)h, name, (int)dst, to) == 0) return 0;
+    set_errno_err(err, cap, "renameat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_dir_hard_link(int64_t h, const char *name, int64_t dst, const char *to, char *err, int32_t cap) {
+    if (linkat((int)h, name, (int)dst, to, 0) == 0) return 0;
+    set_errno_err(err, cap, "linkat failed", errno);
+    return -1;
 }
