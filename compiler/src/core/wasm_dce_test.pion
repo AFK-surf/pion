@@ -1,0 +1,594 @@
+///| Unit tests for Wasm32 DCE:
+///| 1) `--wasm-trap-panic` strips dead panic/assert message & file cstrings and
+///|    lowers trap-panic call sites directly without referencing stripped data;
+///| 2) unit-mode Wasm DCE excludes internal `pion_init_const_*` / `pion_unit_init_all_*`
+///|    exports from export roots and drops unread pure top-level `const` initializers
+///|    while preserving live consts and side-effecting top-level initializers.
+
+///|
+fn wdce_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    abort(msg)
+  }
+}
+
+///|
+fn wdce_bytes_contains_ascii(bs : Bytes, needle : String) -> Bool {
+  let n = bs.length()
+  let m = needle.length()
+  if m == 0 {
+    return true
+  }
+  if m > n {
+    return false
+  }
+  let first = needle.code_unit_at(0)
+  let mut i = 0
+  while i <= n - m {
+    if bs[i].to_int() == first {
+      let mut j = 1
+      while j < m && bs[i + j].to_int() == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn wdce_parse_export_names(bs : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let n = bs.length()
+  let mut pos = 8
+  while pos < n {
+    let sec_id = bs[pos].to_int()
+    pos = pos + 1
+    let (sec_len, sec_start) = wsimd_read_u32(bs, pos, n)
+    let sec_end = sec_start + sec_len
+    if sec_id == 7 {
+      let (cnt, p0) = wsimd_read_u32(bs, sec_start, sec_end)
+      let mut p = p0
+      let mut i = 0
+      while i < cnt && p < sec_end {
+        let (ename, p1) = wp_read_str(bs, p)
+        out.push(ename)
+        p = p1
+        if p < sec_end {
+          p = p + 1 // export kind
+          let (_, p2) = wsimd_read_u32(bs, p, sec_end)
+          p = p2
+        }
+        i = i + 1
+      }
+      return out
+    }
+    pos = sec_end
+  }
+  out
+}
+
+///|
+test "wasm_trap_panic_strips_dead_panic_strings_and_keeps_default_mode" {
+  let src =
+  #|pub fn check_val(x : Int) -> Int {
+  #|  if x < 0 {
+  #|    panic("UNIQUE_PANIC_SENTINEL_XYZ")
+  #|  }
+  #|  x + 1
+  #|}
+  #|pub fn main() -> Int {
+  #|  check_val(41)
+  #|}
+  let prep = match cli_prepare_qbe_units("trap_panic_dce", ["panic_sentinel_file.pion"], [src]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let ssa = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  wdce_assert(
+    ssa.contains("UNIQUE_PANIC_SENTINEL_XYZ"),
+    "QBE SSA must still contain the panic literal before Wasm trap-panic DCE",
+  )
+
+  // With --wasm-trap-panic: dead panic message & file cstrings are stripped, 0 host imports
+  let wasm_trap = emit_wasm_from_ssa_prof_flags(ssa, false, 0, WASM_FLAG_TRAP_PANIC)
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm_trap, "UNIQUE_PANIC_SENTINEL_XYZ"),
+    "--wasm-trap-panic must strip dead panic message sentinel from .wasm",
+  )
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm_trap, "panic_sentinel_file.pion"),
+    "--wasm-trap-panic must strip dead panic file sentinel from .wasm",
+  )
+  let imps_trap = wp_parse_import_names(wasm_trap)
+  let mut has_panic_imp_trap = false
+  let mut ti = 0
+  while ti < imps_trap.length() {
+    if imps_trap[ti] == "pion_panic" {
+      has_panic_imp_trap = true
+    }
+    ti = ti + 1
+  }
+  wdce_assert(
+    !has_panic_imp_trap,
+    "--wasm-trap-panic must not import pion_panic",
+  )
+
+  // Default mode (no --wasm-trap-panic): panic message & pion_panic import are preserved
+  let wasm_def = emit_wasm_from_ssa_prof_flags(ssa, false, 0, 0)
+  wdce_assert(
+    wdce_bytes_contains_ascii(wasm_def, "UNIQUE_PANIC_SENTINEL_XYZ"),
+    "default mode must retain panic message sentinel in .wasm",
+  )
+  let imps_def = wp_parse_import_names(wasm_def)
+  let mut has_panic_imp = false
+  let mut i = 0
+  while i < imps_def.length() {
+    if imps_def[i] == "pion_panic" {
+      has_panic_imp = true
+    }
+    i = i + 1
+  }
+  wdce_assert(has_panic_imp, "default mode must import pion_panic")
+}
+
+///|
+test "wasm_trap_panic_respects_custom_wasm_import_pion_panic" {
+  let ssa =
+  #|# pion_wasm_import $pion_panic "env" "custom_panic" (l, l, w) -> v
+  #|data $pion_cstr_msg = align 1 { b "CUSTOM_PANIC_MSG_SENTINEL", b 0 }
+  #|data $pion_cstr_file = align 1 { b "custom_file.pion", b 0 }
+  #|export function w $main() {
+  #|@start
+  #|    call $pion_panic(l $pion_cstr_msg, l $pion_cstr_file, w 7)
+  #|    ret 0
+  #|}
+  let wasm = emit_wasm_from_ssa_prof_flags(ssa, false, 0, WASM_FLAG_TRAP_PANIC)
+  wdce_assert(
+    wdce_bytes_contains_ascii(wasm, "CUSTOM_PANIC_MSG_SENTINEL"),
+    "custom #wasm_import pion_panic must keep its message argument under trap-panic",
+  )
+  let imps = wp_parse_import_names(wasm)
+  wdce_assert(imps.length() == 1 && imps[0] == "custom_panic", "custom_panic import must survive")
+}
+
+///|
+test "wasm_trap_panic_respects_user_defined_pion_panic" {
+  let ssa =
+  #|data $pion_cstr_msg = align 1 { b "USER_DEF_PANIC_SENTINEL", b 0 }
+  #|data $pion_cstr_file = align 1 { b "user_panic.pion", b 0 }
+  #|function w $user_cb(w %x) {
+  #|@start
+  #|    %r =w add %x, 1
+  #|    ret %r
+  #|}
+  #|function $pion_panic(l %msg, l %cb, w %line) {
+  #|@start
+  #|    %r =w call %cb(w %line)
+  #|    ret
+  #|}
+  #|export function w $main() {
+  #|@start
+  #|    call $pion_panic(l $pion_cstr_msg, l $user_cb, w 41)
+  #|    ret 0
+  #|}
+  let wasm = emit_wasm_from_ssa_prof_flags(ssa, false, 0, WASM_FLAG_TRAP_PANIC)
+  wdce_assert(
+    wdce_bytes_contains_ascii(wasm, "USER_DEF_PANIC_SENTINEL"),
+    "user-defined pion_panic must keep its message argument under trap-panic",
+  )
+  let imps = wp_parse_import_names(wasm)
+  wdce_assert(imps.length() == 0, "user-defined pion_panic must not add imports")
+}
+
+///|
+test "wasm_unit_mode_dce_filters_internal_const_exports_and_drops_unused_pure_consts" {
+  let u0 =
+  #|#wasm_import("env", "bump_init")
+  #|extern "C" fn host_side_effect() -> Int
+  #|let UNUSED_BIG_STR : String = "UNUSED_UNIT_CONST_STR_SENTINEL_998877"
+  #|let UNUSED_BIG_ARR : Array[Int] = [101, 202, 303, 404]
+  #|let USED_CONST_STR : String = "USED_UNIT_CONST_STR_SENTINEL_112233"
+  #|let SIDE_EFFECT_CONST : Int = host_side_effect()
+  #|pub fn main() -> Int {
+  #|  USED_CONST_STR.length() + get_dep_val()
+  #|}
+  let u1 =
+  #|let UNUSED_U1_STR : String = "UNUSED_U1_SENTINEL_445566"
+  #|let USED_U1_BASE : Int = 19
+  #|let USED_U1_DERIVED : Int = USED_U1_BASE + 23
+  #|fn get_dep_val() -> Int {
+  #|  USED_U1_DERIVED
+  #|}
+  let prep = match cli_prepare_qbe_units("unit_const_dce", ["u0.pion", "u1.pion"], [u0, u1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let ssa0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let ssa1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", false)
+
+  // Native unit-mode must NOT emit $pion_icp_* wrappers (0 change to native SSA)
+  let nat0 = emit_qbe_unit_entry_target(prep, 0, true, "amd64_sysv", "main", false)
+  wdce_assert(!nat0.contains("$pion_icp_"), "native unit-mode SSA must remain unchanged (no $pion_icp_)")
+
+  let wasm = emit_wasm_from_ssa_units_prof_flags([ssa0, ssa1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () })
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm, "UNUSED_UNIT_CONST_STR_SENTINEL_998877"),
+    "unused unit-mode const string in u0 must be stripped from .wasm",
+  )
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm, "UNUSED_U1_SENTINEL_445566"),
+    "unused unit-mode const string in u1 must be stripped from .wasm",
+  )
+  wdce_assert(
+    wdce_bytes_contains_ascii(wasm, "USED_UNIT_CONST_STR_SENTINEL_112233"),
+    "referenced unit-mode const string must be retained in .wasm",
+  )
+
+  // Side-effecting top-level const init must still be kept!
+  let imps = wp_parse_import_names(wasm)
+  let mut has_bump = false
+  let mut ii = 0
+  while ii < imps.length() {
+    if imps[ii] == "bump_init" {
+      has_bump = true
+    }
+    ii = ii + 1
+  }
+  wdce_assert(has_bump, "side-effecting top-level const init must not be DCE'd")
+
+  // Internal unit-mode init exports must NOT leak into Wasm Export Section
+  let exps = wdce_parse_export_names(wasm)
+  let mut ei = 0
+  while ei < exps.length() {
+    let en = exps[ei]
+    wdce_assert(
+      !en.starts_with("pion_init_const_") && !en.starts_with("pion_unit_init_all_"),
+      "internal unit-mode init symbol leaked into Wasm exports: " + en,
+    )
+    ei = ei + 1
+  }
+}
+
+///|
+test "wasm_trap_panic_rejects_bad_debug_assert_and_non_void_call" {
+  let ssa_bad_assert =
+  #|data $pion_cstr_msg = align 1 { b "BAD_ASSERT_MSG", b 0 }
+  #|data $pion_cstr_file = align 1 { b "bad_assert.pion", b 0 }
+  #|export function w $main() {
+  #|@start
+  #|    call $pion_debug_assert(d d_1.0, l $pion_cstr_msg, l $pion_cstr_file, w 1)
+  #|    ret 0
+  #|}
+  match emit_wasm_from_ssa_units_prof_flags_checked([ssa_bad_assert], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(_) => wdce_assert(false, "non-i32 pion_debug_assert under --wasm-trap-panic must fail validation")
+    Err(e) =>
+    wdce_assert(
+      e.contains("invalid call signature for canonical pion_debug_assert"),
+      "unexpected error for bad pion_debug_assert: " + e,
+    )
+  }
+
+  let ssa_non_void_panic =
+  #|data $pion_cstr_msg = align 1 { b "NON_VOID_PANIC_MSG", b 0 }
+  #|data $pion_cstr_file = align 1 { b "non_void.pion", b 0 }
+  #|export function w $main() {
+  #|@start
+  #|    %r =w call $pion_panic(l $pion_cstr_msg, l $pion_cstr_file, w 1)
+  #|    ret %r
+  #|}
+  match emit_wasm_from_ssa_units_prof_flags_checked([ssa_non_void_panic], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(_) => wdce_assert(false, "non-void pion_panic under --wasm-trap-panic must fail validation")
+    Err(e) =>
+    wdce_assert(
+      e.contains("invalid call signature for canonical pion_panic"),
+      "unexpected error for non-void pion_panic: " + e,
+    )
+  }
+}
+
+///|
+test "wasm_unit_mode_preserves_user_extern_names_and_hides_internal_inits_without_roots" {
+  let user_src =
+  #|pub extern "C" fn normal() -> Int { 41 }
+  #|pub extern "C" fn pion_dyn_wrap_demo() -> Int { 42 }
+  #|pub extern "C" fn pion_icp_demo() -> Int { 43 }
+  #|pub extern "C" fn pion_init_const_demo() -> Int { 44 }
+  #|pub extern "C" fn pion_unit_init_all_demo() -> Int { 45 }
+  #|pub fn main() -> Int { normal() }
+  let prep = match cli_prepare_qbe_units("user_ext_names", ["exports.pion"], [user_src]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let ssa = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
+  let wasm = emit_wasm_from_ssa_units_prof_flags([ssa], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () })
+  let exps = wdce_parse_export_names(wasm)
+  let expected = [
+    "normal",
+    "pion_dyn_wrap_demo",
+    "pion_icp_demo",
+    "pion_init_const_demo",
+    "pion_unit_init_all_demo",
+  ]
+  let mut xi = 0
+  while xi < expected.length() {
+    let want = expected[xi]
+    let mut found = false
+    let mut ej = 0
+    while ej < exps.length() {
+      if exps[ej] == want {
+        found = true
+      }
+      ej = ej + 1
+    }
+    wdce_assert(found, "user pub extern \"C\" export missing: " + want)
+    xi = xi + 1
+  }
+
+  // Fallback unit-mode with no `main` and no explicit `extern "C"` roots:
+  // compiler-generated internal unit init exports must NOT leak into Wasm exports.
+  let fb0 =
+  #|let DEAD_FB_STR : String = "DEAD_FB_SENTINEL_7766"
+  #|pub fn lib_entry() -> Int { 7 }
+  let fb1 =
+  #|let LIVE_FB_NUM : Int = 9
+  #|pub fn lib_other() -> Int { LIVE_FB_NUM }
+  let prep_fb = match cli_prepare_qbe_units("fallback_lib", ["fb0.pion", "fb1.pion"], [fb0, fb1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let sfb0 = emit_qbe_unit_entry_target(prep_fb, 0, true, "wasm32", "main", true)
+  let sfb1 = emit_qbe_unit_entry_target(prep_fb, 1, true, "wasm32", "main", true)
+  let wasm_fb = emit_wasm_from_ssa_units_prof_flags([sfb0, sfb1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () })
+  let exps_fb = wdce_parse_export_names(wasm_fb)
+  let mut fi = 0
+  while fi < exps_fb.length() {
+    let en = exps_fb[fi]
+    wdce_assert(
+      !en.starts_with("pion_init_const_") && !en.starts_with("pion_unit_init_all_"),
+      "fallback unit-mode leaked internal init export: " + en,
+    )
+    fi = fi + 1
+  }
+}
+
+///|
+test "wasm_unit_mode_once_guard_survives_single_live_const" {
+  let u0 =
+  #|#wasm_import("env", "tick")
+  #|extern "C" fn tick() -> Int
+  #|let DEAD_PURE : String = "DEAD_PURE_ONCE_SENTINEL"
+  #|let T : Int = tick()
+  #|pub extern "C" fn first() -> Int { T }
+  let u1 =
+  #|pub extern "C" fn second() -> Int { T }
+  let prep = match cli_prepare_qbe_units("once_guard_single", ["a.pion", "b.pion"], [u0, u1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let ssa0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", true)
+  let ssa1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", true)
+  let nat0 = emit_qbe_unit_entry_target(prep, 0, true, "amd64_sysv", "main", true)
+  wdce_assert(!nat0.contains("# pion_wasm_internal_export"), "native SSA must not emit wasm internal export markers")
+  let wasm = emit_wasm_from_ssa_units_prof_flags([ssa0, ssa1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () })
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm, "DEAD_PURE_ONCE_SENTINEL"),
+    "dead pure const must be stripped when sibling side-effect const survives",
+  )
+  // Verify the once-guarded `pion_unit_init_all_*` function was NOT folded away:
+  // `wasm_index_live_units` must keep it live rather than aliasing it to unguarded `pion_init_const_T`.
+  let internal_exports = wasm_collect_internal_exports([ssa0, ssa1])
+  let idx = wasm_index_live_units([ssa0, ssa1], fn(_) { () }, internal_exports=internal_exports)
+  let mut has_unit_init_all = false
+  let mut fi = 0
+  while fi < idx.f_name.length() {
+    if idx.f_name[fi].starts_with("pion_unit_init_all_") {
+      has_unit_init_all = true
+    }
+    fi = fi + 1
+  }
+  wdce_assert(
+    has_unit_init_all,
+    "once-guarded pion_unit_init_all_* must not be folded into unguarded pion_init_const_*",
+  )
+}
+
+///|
+test "wasm_unit_mode_icp_const_collision_with_user_extern_c" {
+  let u0 =
+  #|let X : Array[Int] = [10]
+  #|pub extern "C" fn normal() -> Int { X.length() }
+  #|pub extern "C" fn pion_icp_const_X() -> Int { 42 }
+  let u1 =
+  #|pub extern "C" fn other() -> Int { X.length() }
+  let prep = match cli_prepare_qbe_units("icp_clash", ["a.pion", "b.pion"], [u0, u1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let s0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", true)
+  let s1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", true)
+  let wasm = match emit_wasm_from_ssa_units_prof_flags_checked([s0, s1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(bs) => bs
+    Err(e) => {
+      wdce_assert(false, "icp collision compile failed: " + e)
+      return
+    }
+  }
+  let exps = wdce_parse_export_names(wasm)
+  let want = ["normal", "other", "pion_icp_const_X"]
+  let mut wi = 0
+  while wi < want.length() {
+    let mut found = false
+    let mut ei = 0
+    while ei < exps.length() {
+      if exps[ei] == want[wi] {
+        found = true
+      }
+      ei = ei + 1
+    }
+    wdce_assert(found, "missing expected export in icp collision case: " + want[wi])
+    wi = wi + 1
+  }
+}
+
+///|
+test "wasm_unit_mode_dual_unit_checked_once_guard_and_chain" {
+  let c =
+  #|#wasm_import("env", "mark")
+  #|extern "C" fn mark(x : Int) -> Int
+  #|let R : Int = mark(D.length())
+  #|let S : String = "hello"
+  #|pub extern "C" fn first() -> Int { R }
+  let d =
+  #|let D : String = S
+  #|let UNUSED : String = "UNUSED_CHAIN_UNIT_SENTINEL"
+  #|pub extern "C" fn second() -> Int { R }
+  let prep = match cli_prepare_qbe_units("dual_chain", ["c.pion", "d.pion"], [c, d]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let s0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", true)
+  let s1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", true)
+  let wasm = match emit_wasm_from_ssa_units_prof_flags_checked([s0, s1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(bs) => bs
+    Err(e) => {
+      wdce_assert(false, "dual-unit checked emit failed: " + e)
+      return
+    }
+  }
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm, "UNUSED_CHAIN_UNIT_SENTINEL"),
+    "unused pure const in second unit must be stripped",
+  )
+  wdce_assert(
+    wdce_bytes_contains_ascii(wasm, "hello"),
+    "transitively referenced pure const string must survive",
+  )
+  let exps = wdce_parse_export_names(wasm)
+  let mut ei = 0
+  while ei < exps.length() {
+    let en = exps[ei]
+    wdce_assert(
+      !en.starts_with("pion_init_const_") && !en.starts_with("pion_unit_init_all_"),
+      "internal unit init export leaked: " + en,
+    )
+    ei = ei + 1
+  }
+}
+
+///|
+test "wasm_unit_mode_thread_local_internal_export_and_fallback" {
+  // 1) Explicit-root unit-mode with dead #thread_local: dead TL stripped & 0 pion_tl_* export leaks
+  let exp0 =
+  #|#thread_local
+  #|let DEAD_TL_EXP : String = "DEAD_TL_EXPLICIT_SENTINEL_111"
+  #|pub extern "C" fn entry_exp() -> Int { 7 }
+  let exp1 =
+  #|pub extern "C" fn entry_other() -> Int { 8 }
+  let prep_exp = match cli_prepare_qbe_units("tl_exp", ["e0.pion", "e1.pion"], [exp0, exp1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let nat_tl = emit_qbe_unit_entry_target(prep_exp, 0, true, "amd64_sysv", "main", true)
+  wdce_assert(
+    !nat_tl.contains("# pion_wasm_internal_export"),
+    "native #thread_local SSA must not emit wasm internal export markers",
+  )
+  let se0 = emit_qbe_unit_entry_target(prep_exp, 0, true, "wasm32", "main", true)
+  let se1 = emit_qbe_unit_entry_target(prep_exp, 1, true, "wasm32", "main", true)
+  let wasm_exp = match emit_wasm_from_ssa_units_prof_flags_checked([se0, se1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(bs) => bs
+    Err(e) => {
+      wdce_assert(false, "tl explicit-root emit failed: " + e)
+      return
+    }
+  }
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm_exp, "DEAD_TL_EXPLICIT_SENTINEL_111"),
+    "unused #thread_local string must be stripped under explicit-root unit-mode",
+  )
+  let exps_e = wdce_parse_export_names(wasm_exp)
+  let mut ei = 0
+  while ei < exps_e.length() {
+    wdce_assert(
+      !exps_e[ei].starts_with("pion_tl_"),
+      "internal #thread_local borrow leaked in explicit-root exports: " + exps_e[ei],
+    )
+    ei = ei + 1
+  }
+
+  // 2) Fallback unit-mode (no main, no extern "C") with dead #thread_local:
+  //    dead TL stripped, 0 pion_tl_* export leaks, and pub fn exports survive.
+  let fb0 =
+  #|#thread_local
+  #|let DEAD_TL_FB : String = "DEAD_TL_FALLBACK_SENTINEL_222"
+  #|pub fn lib_entry() -> Int { 11 }
+  let fb1 =
+  #|pub fn lib_other() -> Int { 22 }
+  let prep_fb = match cli_prepare_qbe_units("tl_fb", ["f0.pion", "f1.pion"], [fb0, fb1]) {
+    Ok(p) => p
+    Err(e) => {
+      wdce_assert(false, e)
+      return
+    }
+  }
+  let sf0 = emit_qbe_unit_entry_target(prep_fb, 0, true, "wasm32", "main", true)
+  let sf1 = emit_qbe_unit_entry_target(prep_fb, 1, true, "wasm32", "main", true)
+  let wasm_fb = match emit_wasm_from_ssa_units_prof_flags_checked([sf0, sf1], false, 0, WASM_FLAG_TRAP_PANIC, fn(_) { () }) {
+    Ok(bs) => bs
+    Err(e) => {
+      wdce_assert(false, "tl fallback emit failed: " + e)
+      return
+    }
+  }
+  wdce_assert(
+    !wdce_bytes_contains_ascii(wasm_fb, "DEAD_TL_FALLBACK_SENTINEL_222"),
+    "unused #thread_local string must be stripped under fallback unit-mode",
+  )
+  let exps_f = wdce_parse_export_names(wasm_fb)
+  let mut has_lib_entry = false
+  let mut has_lib_other = false
+  let mut fi = 0
+  while fi < exps_f.length() {
+    let en = exps_f[fi]
+    wdce_assert(
+      !en.starts_with("pion_tl_") && !en.starts_with("pion_init_const_") && !en.starts_with("pion_unit_init_all_"),
+      "fallback unit-mode leaked internal export: " + en,
+    )
+    if en.ends_with("lib_entry") {
+      has_lib_entry = true
+    }
+    if en.ends_with("lib_other") {
+      has_lib_other = true
+    }
+    fi = fi + 1
+  }
+  wdce_assert(has_lib_entry && has_lib_other, "fallback pub fn exports must survive alongside #thread_local")
+}

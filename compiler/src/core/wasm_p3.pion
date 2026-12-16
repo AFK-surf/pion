@@ -2506,6 +2506,7 @@ pub struct WasmModCtxSend {
   slot_drop_masks : WasmFMapI64
   func_sig_idxs : ImmArray[Int]
   plugin_abi : Bool
+  trap_panic_mask : Int
 }
 
 ///|
@@ -2610,6 +2611,7 @@ pub struct WasmLayoutScanInput {
   custom_imp_names : WasmFMapInt
   slot_ref : ImmArray[Int]
   slot_skip : ImmArray[Bool]
+  trap_panic : Bool
 }
 
 ///|
@@ -2937,6 +2939,7 @@ fn wasm_snapshot_ctx_with_data(ctx : WasmModCtx, pre_data_addrs : WasmFMapInt) -
     slot_drop_masks: wasm_fmap_i64_from_map(ctx.slot_drop_masks),
     func_sig_idxs: ImmArray::from_array(ctx.func_sig_idxs),
     plugin_abi: ctx.plugin_abi,
+    trap_panic_mask: ctx.trap_panic_mask,
   }
 }
 
@@ -2975,6 +2978,7 @@ fn wasm_rebuild_ctx(s : WasmModCtxSend) -> WasmModCtx {
     slot_drop_masks: Map([]),
     func_sig_idxs: [],
     plugin_abi: s.plugin_abi,
+    trap_panic_mask: s.trap_panic_mask,
     frozen: Some(s),
   }
 }
@@ -3839,25 +3843,54 @@ fn wasm_layout_scan_body_common(
                     }
                   }
                   if has_dollar {
-                    let mut ai_op = 1
-                    while ai_op < cargs.length() {
-                      let op_raw = cargs[ai_op]
-                      if op_raw.length() > 1 && op_raw.code_unit_at(0) == 36 {
-                        let op_a = if !has_al {
-                          op_raw
-                        } else if use_fmap {
-                          wasm_rewrite_sym_ref_fmap(op_raw, aliases_fmap)
-                        } else {
-                          wasm_rewrite_sym_ref(op_raw, aliases_map)
-                        }
-                        let asym = slice_str(op_a, 1, op_a.length())
-                        wasm_push_addr_taken_filtered_ex(
-                          asym, use_fmap, data_addrs_map, internal_defs_map, custom_imports_map,
-                          data_addrs_fmap, internal_defs_fmap, custom_imps_fmap, fi, use_fmap,
-                          addr_fis, addr_syms, addr_seen,
-                        )
+                    let is_custom_imp = if use_fmap {
+                      wasm_fmap_int_contains(custom_imps_fmap, sym)
+                    } else {
+                      custom_imports_map.contains(sym)
+                    }
+                    let is_internal_def = if use_fmap {
+                      wasm_fmap_int_contains(internal_defs_fmap, sym)
+                    } else {
+                      internal_defs_map.contains(sym)
+                    }
+                    let trap_elide_all = trap_panic &&
+                      call_dst_ty == WASM_TY_VOID &&
+                      !is_internal_def &&
+                      !is_custom_imp &&
+                      (sym == "pion_panic" || sym == "pion_panic_oob")
+                    let trap_elide_assert = trap_panic &&
+                      call_dst_ty == WASM_TY_VOID &&
+                      arg_tys.length() >= 1 &&
+                      arg_tys[0] == WASM_TY_I32 &&
+                      !is_internal_def &&
+                      !is_custom_imp &&
+                      sym == "pion_debug_assert"
+                    if !trap_elide_all {
+                      let max_op = if trap_elide_assert && cargs.length() > 2 {
+                        2
+                      } else {
+                        cargs.length()
                       }
-                      ai_op = ai_op + 1
+                      let mut ai_op = 1
+                      while ai_op < max_op {
+                        let op_raw = cargs[ai_op]
+                        if op_raw.length() > 1 && op_raw.code_unit_at(0) == 36 {
+                          let op_a = if !has_al {
+                            op_raw
+                          } else if use_fmap {
+                            wasm_rewrite_sym_ref_fmap(op_raw, aliases_fmap)
+                          } else {
+                            wasm_rewrite_sym_ref(op_raw, aliases_map)
+                          }
+                          let asym = slice_str(op_a, 1, op_a.length())
+                          wasm_push_addr_taken_filtered_ex(
+                            asym, use_fmap, data_addrs_map, internal_defs_map, custom_imports_map,
+                            data_addrs_fmap, internal_defs_fmap, custom_imps_fmap, fi, use_fmap,
+                            addr_fis, addr_syms, addr_seen,
+                          )
+                        }
+                        ai_op = ai_op + 1
+                      }
                     }
                   }
                 }
@@ -3982,7 +4015,7 @@ pub fn wasm_layout_scan_range(inp : WasmLayoutScanInput, lo : Int, hi : Int) -> 
         addr_seen,
         false,
         false,
-        false,
+        inp.trap_panic,
         false,
         empty_strs,
         empty_pt,
@@ -5379,6 +5412,49 @@ fn wasm_parse_custom_imports(units : Array[String], errs : Array[String]) -> Map
 }
 
 ///|
+/// Scans all QBE SSA units for `# pion_wasm_internal_export $<sym>` markers
+/// emitted for compiler-internal unit-mode exports (`pion_init_const_*`,
+/// `pion_unit_init_all_*`), keeping them out of DCE roots and Wasm exports
+/// without colliding with user `pub extern "C"` declarations.
+fn wasm_collect_internal_exports(units : Array[String]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let mut ui = 0
+  while ui < units.length() {
+    let ssa = units[ui]
+    if !ssa.contains("# pion_wasm_internal_export $") {
+      ui = ui + 1
+      continue
+    }
+    let n = ssa.length()
+    let mut pos = 0
+    while pos < n {
+      let mut lb = pos
+      while lb < n && ssa.code_unit_at(lb) != 10 {
+        lb = lb + 1
+      }
+      let next_pos = if lb < n { lb + 1 } else { n }
+      let mut la = pos
+      while la < lb && (ssa.code_unit_at(la) == 32 || ssa.code_unit_at(la) == 9) {
+        la = la + 1
+      }
+      if wasm_starts_with_at(ssa, la, lb, "# pion_wasm_internal_export $") {
+        let mut p = la + 29
+        let s0 = p
+        while p < lb && wasm_is_qbe_ident_char(ssa.code_unit_at(p)) {
+          p = p + 1
+        }
+        if p > s0 {
+          out.set(slice_str(ssa, s0, p), true)
+        }
+      }
+      pos = next_pos
+    }
+    ui = ui + 1
+  }
+  out
+}
+
+///|
 fn wasm_has_bad_rt_trim_extern(units : Array[String]) -> Bool {
   let mut ui = 0
   while ui < units.length() {
@@ -5455,15 +5531,27 @@ fn wasm_record_ext_call_sym(
   }
   if trap_panic {
     if sym == "pion_panic" {
-      u.trap_panic = true
+      if !wasm_tys_equal(arg_tys, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I32]) || dst_ty != WASM_TY_VOID {
+        if u.err.length() == 0 {
+          u.err = "invalid call signature for canonical pion_panic: expected (i64, i64, i32) -> ()"
+        }
+      }
       return
     }
     if sym == "pion_panic_oob" {
-      u.trap_panic_oob = true
+      if !wasm_tys_equal(arg_tys, [WASM_TY_I64, WASM_TY_I64]) || dst_ty != WASM_TY_VOID {
+        if u.err.length() == 0 {
+          u.err = "invalid call signature for canonical pion_panic_oob: expected (i64, i64) -> ()"
+        }
+      }
       return
     }
     if sym == "pion_debug_assert" {
-      u.trap_debug_assert = true
+      if !wasm_tys_equal(arg_tys, [WASM_TY_I32, WASM_TY_I64, WASM_TY_I64, WASM_TY_I32]) || dst_ty != WASM_TY_VOID {
+        if u.err.length() == 0 {
+          u.err = "invalid call signature for canonical pion_debug_assert: expected (i32, i64, i64, i32) -> ()"
+        }
+      }
       return
     }
   }
@@ -5862,9 +5950,27 @@ fn wasm_scan_func_imports_and_addrs(
           }
         }
       }
+      let mut scan_args_end = inst.args.length()
+      if trap_panic &&
+        inst.op == "call" &&
+        inst.dst.length() == 0 &&
+        inst.args.length() > 0 &&
+        inst.args[0].code_unit_at(0) == 36 {
+        let csym = slice_str(inst.args[0], 1, inst.args[0].length())
+        if !internal_def_set.contains(csym) && !custom_imports.contains(csym) {
+          if csym == "pion_panic" || csym == "pion_panic_oob" {
+            scan_args_end = 1
+          } else if csym == "pion_debug_assert" &&
+            inst.arg_tys.length() >= 1 &&
+            inst.arg_tys[0] == WASM_TY_I32 &&
+            scan_args_end > 2 {
+            scan_args_end = 2
+          }
+        }
+      }
       let start_arg = if inst.op == "call" { 1 } else { 0 }
       let mut ai_op = start_arg
-      while ai_op < inst.args.length() {
+      while ai_op < scan_args_end {
         let op_a = inst.args[ai_op]
         if op_a.length() > 1 && op_a.code_unit_at(0) == 36 {
           let asym = slice_str(op_a, 1, op_a.length())
@@ -6175,10 +6281,29 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     return Err(custom_imp_errs[0])
   }
   on_stage("disambiguate(units=" + safe_units.length().to_string() + ")")
-  let mut idx_live = if use_par_p1 {
-    wasm_index_live_units_from_p1(safe_units, p1_by_unit, on_stage)
+  let internal_exports = wasm_collect_internal_exports(safe_units)
+  let dce_trap_panic_mask = if trap_panic {
+    (if !custom_imports.contains("pion_panic") { 1 } else { 0 }) |
+    (if !custom_imports.contains("pion_panic_oob") { 2 } else { 0 }) |
+    (if !custom_imports.contains("pion_debug_assert") { 4 } else { 0 })
   } else {
-    wasm_index_live_units(safe_units, on_stage)
+    0
+  }
+  let mut idx_live = if use_par_p1 {
+    wasm_index_live_units_from_p1(
+      safe_units,
+      p1_by_unit,
+      on_stage,
+      trap_panic_mask=dce_trap_panic_mask,
+      internal_exports=internal_exports,
+    )
+  } else {
+    wasm_index_live_units(
+      safe_units,
+      on_stage,
+      trap_panic_mask=dce_trap_panic_mask,
+      internal_exports=internal_exports,
+    )
   }
   p1_by_unit = []
   wasm_add_embed_blobs(idx_live.datas, embed_blobs)
@@ -6288,6 +6413,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     slot_drop_masks: slot_drop_masks,
     func_sig_idxs: [],
     plugin_abi: plugin_abi,
+    trap_panic_mask: 0,
     frozen: None,
   }
 
@@ -6479,6 +6605,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         custom_imp_names: wasm_fmap_int_from_bool_map(custom_imp_b),
         slot_ref: ImmArray::from_array(stream.slot_ref),
         slot_skip: ImmArray::from_array(slot_skip),
+        trap_panic: trap_panic,
       },
     )
     // Contiguous chunk cursors replay every deduplicated event at its exact `fi`
@@ -8130,6 +8257,17 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [mty], mty))
     def_func_names.push(sym)
     nmwi = nmwi + 1
+  }
+  if trap_panic {
+    if !internal_def_set.contains("pion_panic") && !custom_imports.contains("pion_panic") {
+      ctx.trap_panic_mask = ctx.trap_panic_mask | 1
+    }
+    if !internal_def_set.contains("pion_panic_oob") && !custom_imports.contains("pion_panic_oob") {
+      ctx.trap_panic_mask = ctx.trap_panic_mask | 2
+    }
+    if !internal_def_set.contains("pion_debug_assert") && !custom_imports.contains("pion_debug_assert") {
+      ctx.trap_panic_mask = ctx.trap_panic_mask | 4
+    }
   }
   if uses_trap_panic {
     let idx = num_imports + internal_sig_idxs.length()
