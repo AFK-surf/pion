@@ -43,6 +43,17 @@ check() {
   echo "p110 $1 ok"
 }
 
+# Generic bodies that look like signature stubs must still be instantiated.
+# Normal execution passes both noops, and only this invocation calls todo.
+check_todo() {
+  if "$@" todo > "$TMP_DIR/todo.log" 2>&1 || ! grep -q 'pion panic at' "$TMP_DIR/todo.log"; then
+    cat "$TMP_DIR/todo.log" >&2
+    echo "FAIL: expected runtime panic from generic todo" >&2
+    exit 1
+  fi
+  echo "p110 $MODE generic todo panicked at runtime as expected"
+}
+
 check_x() {
   if [ "$2" != "$XEXP" ]; then
     echo "FAIL: p110 cross-pkg $1 expected '$XEXP', got '$2'" >&2
@@ -151,6 +162,7 @@ PYEOF
   check "native $MODE" "$TMP_DIR/$MODE.out"
   "$PIONC" build $FLAG -o "$TMP_DIR/x_$MODE" "$XAPP"
   check_x "native $MODE" "$("$TMP_DIR/x_$MODE")"
+  check_todo "$TMP_DIR/x_$MODE"
 done
 
 # 2. Wasm32 dev & --release
@@ -162,6 +174,7 @@ if command -v node >/dev/null 2>&1; then
     node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/$MODE.wasm" > "$TMP_DIR/w$MODE.out"
     check "wasm32 $MODE" "$TMP_DIR/w$MODE.out"
     "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/x_$MODE.wasm" "$XAPP"
+    check_todo node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/x_$MODE.wasm"
     check_x "wasm32 $MODE" "$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/x_$MODE.wasm")"
   done
 else

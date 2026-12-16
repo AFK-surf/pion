@@ -2235,6 +2235,36 @@ EOF
   echo "$EDM_L" | grep -q 'pion.toml line 3' || { echo "FAIL: lint --workspace swallowed parse error: $EDM_L" >&2; exit 1; }
 }
 
+# Both path|v61049|shared and path|v76393|shared hash to 9b119736
+# in the first eight hex digits. Ordinary same-name sources stay distinct.
+canonical_collision() {
+  root="$TMP_DIR/collision"
+  for pkg in root left right v61049 v76393; do
+    dir="$root/$pkg"
+    name="$pkg"
+    case "$pkg" in
+      root) dir="$root" ;;
+      v*) name=shared ;;
+    esac
+    mkdir -p "$dir/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n[dependencies]\n' "$name" > "$dir/pion.toml"
+    echo 'pub fn value() -> Int { 1 }' > "$dir/src/lib.pion"
+  done
+  echo 'left = { path = "left" }' >> "$root/pion.toml"
+  echo 'right = { path = "right" }' >> "$root/pion.toml"
+  echo 'shared = { path = "../v61049" }' >> "$root/right/pion.toml"
+  echo 'shared = { path = "../v76393" }' >> "$root/left/pion.toml"
+  if msg=$("$PIONC" check "$root" 2>&1); then
+    echo "FAIL: accepted colliding canonical IDs" >&2
+    exit 1
+  fi
+  echo "$msg"
+  echo "$msg" | grep -Fq "duplicate canonical package id 'shared__9b119736'"
+  echo "$msg" | grep -Fq '1) path|v61049|shared (required by root -> right)'
+  echo "$msg" | grep -Fq '2) path|v76393|shared (required by root -> left)'
+}
+
+canonical_collision
 e2e_pair workspace_cases parallel_checks
 default_members_cases
 echo "p32b_workspace: ALL PASSED (fetch, check, parallel check DAG/filters/coalescing/fix, fmt, test, query, doc, build -p, run -p, auto-main, sub-pkg discovery, default-members/--workspace, negative check)"
