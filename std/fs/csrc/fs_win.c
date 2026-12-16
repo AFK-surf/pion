@@ -42,6 +42,7 @@
 #define FS_O_CREATE 16
 #define FS_O_CREATE_NEW 32
 #define FS_O_NOFOLLOW 64
+#define FS_O_REJECT_ALL_REPARSE 256
 
 #define FS_K_FILE 0
 #define FS_K_DIR 1
@@ -299,16 +300,82 @@ static HANDLE to_handle(int64_t h) {
 
 /* ---- file handles ------------------------------------------------------ */
 
+int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_cap);
+
+static int handle_id(HANDLE h, DWORD *vol, DWORD *hi, DWORD *lo);
+
+static int reject_reparse(int32_t flags, const FILE_ATTRIBUTE_TAG_INFO *ti) {
+    return (ti->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           ((flags & FS_O_REJECT_ALL_REPARSE) || (ti->ReparseTag & 0x20000000u));
+}
+
+/* A directory link can deny write access before we can inspect its tag.
+ * This lookup only refines the error, never authorizes an open. */
+static int denied_reparse(const WCHAR *wp, int32_t flags) {
+    HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    int refused = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && reject_reparse(flags, &ti);
+    CloseHandle(h);
+    return refused;
+}
+
+/* Non-surrogate entries need the filesystem filter for normal data I/O.
+ * Keep the first handle alive until both identities have been compared.
+ * The caller owns *h on both success and failure. */
+static int check_nofollow(HANDLE *h, const WCHAR *wp, int32_t flags, DWORD access, DWORD disp, DWORD attrs,
+                          char *err_buf, int32_t err_cap) {
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if (!GetFileInformationByHandleEx(*h, FileAttributeTagInfo, &ti, sizeof ti)) {
+        set_win_err(err_buf, err_cap, "open: FileAttributeTagInfo failed", GetLastError());
+        return 0;
+    }
+    if (!(ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+    if (reject_reparse(flags, &ti)) {
+        set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "open refused a reparse point");
+        return 0;
+    }
+    DWORD vol, hi, lo, vol2, hi2, lo2;
+    if (!handle_id(*h, &vol, &hi, &lo)) {
+        set_win_err(err_buf, err_cap, "open: file identity failed", GetLastError());
+        return 0;
+    }
+    HANDLE h2 = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, disp, attrs & ~FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h2 == INVALID_HANDLE_VALUE) {
+        set_win_err(err_buf, err_cap, "open: reparse reopen failed", GetLastError());
+        return 0;
+    }
+    if (!handle_id(h2, &vol2, &hi2, &lo2)) {
+        set_win_err(err_buf, err_cap, "open: reopened file identity failed", GetLastError());
+        CloseHandle(h2);
+        return 0;
+    }
+    if (vol != vol2 || hi != hi2 || lo != lo2) {
+        CloseHandle(h2);
+        set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "open: reparse entry changed");
+        return 0;
+    }
+    CloseHandle(*h);
+    *h = h2;
+    return 1;
+}
+
 int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t mode,
                          char *err_buf, int32_t err_cap) {
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
     DWORD access = 0;
     if (flags & FS_O_READ) access |= GENERIC_READ;
+    if (flags & FS_O_NOFOLLOW) access |= FILE_READ_ATTRIBUTES;
     if (flags & FS_O_APPEND) access |= FILE_GENERIC_WRITE & ~(DWORD)FILE_WRITE_DATA;
     else if (flags & FS_O_WRITE) access |= GENERIC_WRITE;
+    /* Check the opened entry before any truncation, including CREATE_ALWAYS. */
+    int defer_trunc = (flags & FS_O_NOFOLLOW) && (flags & FS_O_TRUNC) && !(flags & FS_O_CREATE_NEW);
     DWORD disp;
     if (flags & FS_O_CREATE_NEW) disp = CREATE_NEW;
+    else if (defer_trunc) disp = (flags & FS_O_CREATE) ? OPEN_ALWAYS : OPEN_EXISTING;
     else if ((flags & FS_O_CREATE) && (flags & FS_O_TRUNC)) disp = CREATE_ALWAYS;
     else if (flags & FS_O_CREATE) disp = OPEN_ALWAYS;
     else if (flags & FS_O_TRUNC) disp = TRUNCATE_EXISTING;
@@ -334,6 +401,12 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         if (e != ERROR_ACCESS_DENIED || !retry_denied(get_ntstatus, 1, attempt, "CreateFileW failed", denied)) break;
     }
     if (h == INVALID_HANDLE_VALUE) {
+        if ((flags & FS_O_NOFOLLOW) && !(flags & FS_O_CREATE_NEW) &&
+            e == ERROR_ACCESS_DENIED && denied_reparse(wp, flags)) {
+            free(wp);
+            set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "open refused a reparse point");
+            return -1;
+        }
         set_win_err(err_buf, err_cap, e == ERROR_ACCESS_DENIED ? denied : "CreateFileW failed", e);
         /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
          * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
@@ -348,22 +421,13 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         if ((flags & FS_O_CREATE_NEW) && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) return -2;
         return -1;
     }
+    if ((flags & FS_O_NOFOLLOW) && !check_nofollow(&h, wp, flags, access, disp, attrs, err_buf, err_cap)) {
+        CloseHandle(h);
+        free(wp);
+        return -1;
+    }
     free(wp);
     FILE_ATTRIBUTE_TAG_INFO ti;
-    if (flags & FS_O_NOFOLLOW) {
-        /* Inspect the opened entry, never a second lookup of its name. */
-        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
-            e = GetLastError();
-            CloseHandle(h);
-            set_win_err(err_buf, err_cap, "open: FileAttributeTagInfo failed", e);
-            return -1;
-        }
-        if (ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            CloseHandle(h);
-            set_err(err_buf, err_cap, PION_IOERR_FILESYSTEM_LOOP, "open refused a reparse point");
-            return -1;
-        }
-    }
     /* Backup semantics open directories too; for writing, POSIX says EISDIR. */
     if ((flags & (FS_O_WRITE | FS_O_APPEND)) &&
         GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) &&
@@ -372,7 +436,12 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
         set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "open failed: is a directory");
         return -1;
     }
-    return (int64_t)(uintptr_t)h & INT64_MAX;
+    int64_t handle = (int64_t)(uintptr_t)h & INT64_MAX;
+    if (defer_trunc && pion_fs_std_set_len(handle, 0, err_buf, err_cap) != 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    return handle;
 }
 
 int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf, int32_t err_cap) {
@@ -516,9 +585,17 @@ int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_
 
 /* ---- metadata ---------------------------------------------------------- */
 
-static int64_t filetime_ms(FILETIME ft) {
-    int64_t t = ((int64_t)ft.dwHighDateTime << 32) | (int64_t)ft.dwLowDateTime;
-    return (t - 116444736000000000LL) / 10000;
+#define FS_EPOCH_DIFF_MS 11644473600000LL
+
+/* Divide before subtracting the epoch so pre-1970 times round down and
+ * even the largest unsigned FILETIME fits in signed milliseconds. */
+static void split_time(uint64_t ticks, int64_t *ms, int64_t *nsec) {
+    *ms = (int64_t)(ticks / 10000) - FS_EPOCH_DIFF_MS;
+    *nsec = (int64_t)(ticks % 10000000) * 100;
+}
+
+static uint64_t filetime_ticks(FILETIME ft) {
+    return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
 }
 
 static int is_link_tag(DWORD attrs, DWORD tag) {
@@ -526,7 +603,7 @@ static int is_link_tag(DWORD attrs, DWORD tag) {
            (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT);
 }
 
-static void fill_common(int64_t *out, DWORD attrs, DWORD tag, int64_t size, FILETIME mtime) {
+static void fill_common(int64_t *out, DWORD attrs, DWORD tag, int64_t size, FILETIME mtime, FILETIME atime) {
     int k;
     if (is_link_tag(attrs, tag)) k = FS_K_LINK;
     else if (attrs & FILE_ATTRIBUTE_DIRECTORY) k = FS_K_DIR;
@@ -538,11 +615,17 @@ static void fill_common(int64_t *out, DWORD attrs, DWORD tag, int64_t size, FILE
     out[0] = k;
     out[1] = k == FS_K_DIR ? 0 : size;
     out[2] = mode;
-    out[3] = filetime_ms(mtime);
+    split_time(filetime_ticks(mtime), &out[3], &out[9]);
     out[4] = 0;
     out[5] = 0;
     out[6] = 0;
-    out[7] = 0;
+    out[7] = -1;
+    out[8] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    split_time(filetime_ticks(atime), &out[12], &out[13]);
+    out[14] = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? (int32_t)tag : 0;
+    out[15] = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 static int fill_from_handle(HANDLE h, int64_t *out, DWORD *err) {
@@ -551,8 +634,8 @@ static int fill_from_handle(HANDLE h, int64_t *out, DWORD *err) {
         DWORD ft = GetFileType(h);
         if (ft == FILE_TYPE_CHAR || ft == FILE_TYPE_PIPE) {
             FILETIME z = {0, 0};
-            fill_common(out, FILE_ATTRIBUTE_DEVICE, 0, 0, z);
-            out[3] = 0;
+            fill_common(out, FILE_ATTRIBUTE_DEVICE, 0, 0, z, z);
+            out[3] = out[12] = 0;
             return 1;
         }
         *err = GetLastError();
@@ -560,17 +643,25 @@ static int fill_from_handle(HANDLE h, int64_t *out, DWORD *err) {
     }
     FILE_ATTRIBUTE_TAG_INFO ti;
     DWORD tag = 0;
-    if ((bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-        GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+    if (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        /* An unknown tag must not masquerade as an ordinary entry. */
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti)) {
+            *err = GetLastError();
+            return 0;
+        }
         tag = ti.ReparseTag;
     }
     int64_t size = ((int64_t)bi.nFileSizeHigh << 32) | (int64_t)bi.nFileSizeLow;
     DWORD attrs = bi.dwFileAttributes;
     int is_disk = GetFileType(h) == FILE_TYPE_DISK;
     if (!is_disk) attrs |= FILE_ATTRIBUTE_DEVICE;
-    fill_common(out, attrs, tag, size, bi.ftLastWriteTime);
+    fill_common(out, attrs, tag, size, bi.ftLastWriteTime, bi.ftLastAccessTime);
     /* Character devices and pipes keep fill_common's 0 for dev / ino / nlink. */
     if (is_disk) {
+        FILE_BASIC_INFO basic;
+        if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic) && basic.ChangeTime.QuadPart > 0) {
+            split_time((uint64_t)basic.ChangeTime.QuadPart, &out[10], &out[11]);
+        }
         out[4] = (int64_t)bi.dwVolumeSerialNumber;
         out[5] = ((int64_t)bi.nFileIndexHigh << 32) | (int64_t)bi.nFileIndexLow;
         out[6] = (int64_t)bi.nNumberOfLinks;
@@ -621,7 +712,26 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
     }
     FindClose(fh);
     int64_t size = ((int64_t)fd.nFileSizeHigh << 32) | (int64_t)fd.nFileSizeLow;
-    fill_common(out, fd.dwFileAttributes, follow ? 0 : fd.dwReserved0, size, fd.ftLastWriteTime);
+    fill_common(out, fd.dwFileAttributes, follow ? 0 : fd.dwReserved0, size, fd.ftLastWriteTime, fd.ftLastAccessTime);
+    return 0;
+}
+
+int32_t pion_fs_std_fchmod(int64_t h, int32_t mode, char *err_buf, int32_t err_cap) {
+    (void)mode;
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "file_set_permissions: file is closed");
+        return -1;
+    }
+    return 0;
+}
+
+int32_t pion_fs_std_sync_dir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    int64_t meta[16];
+    if (pion_fs_std_stat(path, len, 1, meta, err_buf, err_cap) != 0) return -1;
+    if (meta[0] != FS_K_DIR) {
+        set_err(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, "sync_dir: not a directory");
+        return -1;
+    }
     return 0;
 }
 
@@ -788,7 +898,6 @@ int32_t pion_fs_std_mkdir_mode(const char *path, int32_t len, int32_t mode, char
 /* Milliseconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
  * `ms <= -FS_EPOCH_DIFF_MS` is rejected so `ticks` is always >= 10000 (> 0)
  * and never hits NT's 0-means-unchanged sentinel in SetFileTime. */
-#define FS_EPOCH_DIFF_MS 11644473600000LL
 #define FS_MAX_UNIX_MS ((INT64_MAX / 10000LL) - FS_EPOCH_DIFF_MS)
 
 static int ms_to_filetime(int64_t ms, FILETIME *ft) {

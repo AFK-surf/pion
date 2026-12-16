@@ -4,10 +4,18 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <fcntl.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Access at +123456700 ns, modification at -100 ns from the Unix epoch. */
+int32_t pion_fs_test_subms(const char *path) {
+    const struct timespec ts[2] = {{0, 123456700}, {-1, 999999900}};
+    return utimensat(AT_FDCWD, path, ts, 0);
+}
 
 int32_t pion_fs_test_chmod(const char *path, int32_t mode) {
     return chmod(path, (mode_t)mode) == 0 ? 0 : -1;

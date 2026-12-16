@@ -54,6 +54,7 @@
 #define FS_O_CREATE 16
 #define FS_O_CREATE_NEW 32
 #define FS_O_NOFOLLOW 64
+#define FS_O_NONBLOCK 128
 
 /* Kinds (mirrors `FileKind` order). */
 #define FS_K_FILE 0
@@ -103,11 +104,8 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     if (rd && wr) of |= O_RDWR;
     else if (wr) of |= O_WRONLY;
     else of |= O_RDONLY;
-    if (flags & FS_O_NOFOLLOW) {
-        of |= O_NOFOLLOW;
-        /* Let the caller fstat a FIFO without waiting for a writer. */
-        if (rd && !wr) of |= O_NONBLOCK;
-    }
+    if (flags & FS_O_NOFOLLOW) of |= O_NOFOLLOW;
+    if (flags & FS_O_NONBLOCK) of |= O_NONBLOCK;
     if (flags & FS_O_APPEND) of |= O_APPEND;
     if (flags & FS_O_TRUNC) of |= O_TRUNC;
     if (flags & FS_O_CREATE_NEW) of |= O_CREAT | O_EXCL;
@@ -209,6 +207,37 @@ int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
     return 0;
 }
 
+int32_t pion_fs_std_fchmod(int64_t h, int32_t mode, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "file_set_permissions: file is closed");
+        return -1;
+    }
+    int rc;
+    do {
+        rc = fchmod((int)h, (mode_t)(mode & 07777));
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) set_errno_err(err_buf, err_cap, "fchmod failed", errno);
+    return rc;
+}
+
+int32_t pion_fs_std_sync_dir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        set_errno_err(err_buf, err_cap, "open directory failed", errno);
+        return -1;
+    }
+    int rc = pion_fs_std_sync(fd, err_buf, err_cap);
+    if (close(fd) != 0 && errno != EINTR && rc == 0) {
+        set_errno_err(err_buf, err_cap, "close directory failed", errno);
+        return -1;
+    }
+    return rc;
+}
+
 int32_t pion_fs_std_close(int64_t h, int32_t ranges, char *err_buf, int32_t err_cap) {
     (void)ranges;
     if (h < 0) return 0;
@@ -262,7 +291,7 @@ static int64_t timespec_to_ms_sat(time_t tv_sec, long tv_nsec) {
     return prod + ms_part;
 }
 
-/* `out` (8 x int64): kind, size, mode bits, mtime ms, dev, ino, nlink, 0. */
+/* Sixteen int64 slots, in the order read by meta_from. */
 static void fill_meta(const struct stat *st, int64_t *out) {
     int k = FS_K_OTHER;
     if (S_ISREG(st->st_mode)) k = FS_K_FILE;
@@ -272,14 +301,23 @@ static void fill_meta(const struct stat *st, int64_t *out) {
     out[1] = (int64_t)st->st_size;
     out[2] = (int64_t)(st->st_mode & 07777);
 #ifdef __APPLE__
-    out[3] = timespec_to_ms_sat(st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec);
+    struct timespec mt = st->st_mtimespec, ct = st->st_ctimespec, at = st->st_atimespec;
 #else
-    out[3] = timespec_to_ms_sat(st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
+    struct timespec mt = st->st_mtim, ct = st->st_ctim, at = st->st_atim;
 #endif
+    out[3] = timespec_to_ms_sat(mt.tv_sec, mt.tv_nsec);
     out[4] = (int64_t)st->st_dev;
     out[5] = (int64_t)st->st_ino;
     out[6] = (int64_t)st->st_nlink;
-    out[7] = 0;
+    out[7] = (int32_t)st->st_uid;
+    out[8] = (int32_t)st->st_mode;
+    out[9] = mt.tv_nsec;
+    out[10] = timespec_to_ms_sat(ct.tv_sec, ct.tv_nsec);
+    out[11] = ct.tv_nsec;
+    out[12] = timespec_to_ms_sat(at.tv_sec, at.tv_nsec);
+    out[13] = at.tv_nsec;
+    out[14] = 0;
+    out[15] = k == FS_K_DIR;
 }
 
 /* 0 ok, 1 path does not exist (ENOENT / ENOTDIR), -1 other error. */
