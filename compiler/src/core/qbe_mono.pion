@@ -113,7 +113,7 @@ fn qbe_request_mono(
       let tp = tps[rti]
       match req_subst.get(tp) {
         Some(cty) =>
-          if qbe_canon_rc_tag(g, cty).length() > 0 &&
+          if qbe_canon_tag_in(g, finfo, norm_decl_pkg, cty).length() > 0 &&
             qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
             rep_tys.push(cty)
             match cty {
@@ -930,6 +930,118 @@ fn qbe_ty_has_array(g : QbeGen, ty : Ty) -> Bool {
     }
   }
   res
+}
+
+///|
+fn qbe_tys_have_tparam_array(g : QbeGen, tys : Array[Ty], seen : Map[String, Bool]) -> Bool {
+  let mut i = 0
+  while i < tys.length() {
+    if qbe_ty_has_tparam_array(g, tys[i], seen) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Whether `ty` reaches an array whose element mentions a type parameter: only such arrays
+/// change layout with the instantiation (`Array[Subscriber]` inside `Signal[T]` does not).
+/// A struct or enum body is walked once per `seen` with its own parameters left abstract.
+fn qbe_ty_has_tparam_array(g : QbeGen, ty : Ty, seen : Map[String, Bool]) -> Bool {
+  match ty {
+    TArray(e) | TFixedArray(e) | TImmArray(e) =>
+      qbe_ty_has_param(e) || qbe_ty_has_tparam_array(g, e, seen)
+    TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      qbe_ty_has_tparam_array(g, e, seen)
+    TResult(a, b) | TMap(a, b) =>
+      qbe_ty_has_tparam_array(g, a, seen) || qbe_ty_has_tparam_array(g, b, seen)
+    TTuple(es) => qbe_tys_have_tparam_array(g, es, seen)
+    TFn(ps, r) => qbe_ty_has_tparam_array(g, r, seen) || qbe_tys_have_tparam_array(g, ps, seen)
+    TStruct(name, targs) | TEnum(name, targs) => {
+      if !qbe_ty_has_param(ty) {
+        return false
+      }
+      if qbe_tys_have_tparam_array(g, targs, seen) {
+        return true
+      }
+      if seen.contains(name) {
+        return false
+      }
+      seen.set(name, true)
+      let fields : Array[Ty] = []
+      let mut found = false
+      match qbe_lookup_struct_info(g, name) {
+        Some(si) => {
+          found = true
+          for ft in si.field_tys {
+            fields.push(ft)
+          }
+        }
+        None => ()
+      }
+      match qbe_lookup_enum_info(g, name) {
+        Some(ei) => {
+          found = true
+          for v in ei.variants {
+            for ft in v.field_tys {
+              fields.push(ft)
+            }
+          }
+        }
+        None => ()
+      }
+      if !found {
+        return true
+      }
+      let q_prefix = qual_prefix(name)
+      let saved_pkg = g.mono_pkg
+      if q_prefix != "" {
+        g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
+      }
+      let res = qbe_tys_have_tparam_array(g, fields, seen)
+      g.mono_pkg = saved_pkg
+      res
+    }
+    _ => false
+  }
+}
+
+///|
+/// The method info and its package for a resolved method key.
+fn qbe_method_key_fn(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Option[(FnInfo, String)] {
+  let qp = split_qual_name(mk)
+  if qp.prefix != "" && has_qual_sep(qp.name) {
+    if g.tc.pkg_name != "" && qp.prefix == g.tc.pkg_name {
+      match g.tc.methods.get(qp.name) {
+        Some(mi) => return Some((mi, ""))
+        None => ()
+      }
+    }
+    let ipkg_opt = match resolve_alias_pkg(cur_tc, qp.prefix) {
+      Some(ip) => Some(ip)
+      None => lookup_imported_pkg_transitive(g.tc, qp.prefix)
+    }
+    match ipkg_opt {
+      Some(ipkg) => {
+        let cp = qbe_norm_mono_pkg(g, ipkg.name)
+        match ipkg.tc.methods.get(qp.name) {
+          Some(mi) => return Some((mi, cp))
+          None => ()
+        }
+        match cur_tc.methods.get(mk) {
+          Some(mi) => return Some((mi, cp))
+          None => ()
+        }
+      }
+      None => ()
+    }
+    return None
+  }
+  match cur_tc.methods.get(mk) {
+    Some(mi) => Some((mi, g.mono_pkg))
+    None => None
+  }
 }
 
 ///|
