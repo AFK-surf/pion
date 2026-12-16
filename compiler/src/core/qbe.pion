@@ -207,6 +207,8 @@ pub struct QbeGen {
   generic_canon_scan_done : Map[String, Bool]
   generic_canon_unsafe : Map[String, Bool]
   generic_canon_rev_edges : Map[String, Array[String]]
+  /// Scanned generics that call a generic (`qbe_generic_is_canon_unsafe`).
+  generic_calls_generic : Map[String, Bool]
   mut canon_mono_sym : String
   mut canon_mono_rep_tys : Array[Ty]
   verify_mono_canon : Bool
@@ -1556,28 +1558,6 @@ fn qbe_mangle_ty(t : Ty) -> String {
     TParam(n) => "_ZP" + qbe_mangle_escape(n)
     _ => qbe_mangle_escape(ty_to_string(t))
   }
-}
-
-///|
-fn qbe_mono_fn_sym(
-  base_sym : String,
-  tparams : Array[String],
-  subst : Map[String, Ty],
-) -> String {
-  let sb = StringBuilder()
-  sb.write_string(base_sym)
-  sb.write_string("__mono")
-  let mut i = 0
-  while i < tparams.length() {
-    sb.write_string("_")
-    let t = match subst.get(tparams[i]) {
-      Some(ty) => ty
-      None => TError
-    }
-    sb.write_string(qbe_mangle_ty(t))
-    i = i + 1
-  }
-  sb.to_string()
 }
 
 ///|
@@ -3182,6 +3162,9 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
       qbe_scan_stmts_canon_unsafe(g, node.pkg, cur_tc, fd.body, acc)
       g.mono_pkg = saved_pkg
       g.generic_canon_unsafe.set(node.key, acc.local_unsafe)
+      if acc.edges.length() > 0 {
+        g.generic_calls_generic.set(node.key, true)
+      }
       if acc.local_unsafe {
         unsafe_wl.push(node.key)
       }
@@ -3260,7 +3243,17 @@ fn qbe_canon_tag_in(g : QbeGen, finfo : FnInfo, norm_decl_pkg : String, t : Ty) 
   let flat = t is TTuple(_) &&
     qbe_flat_pod_stride(g, t) > 0 &&
     qbe_fn_uses_array_layout(g, finfo, norm_decl_pkg)
-  qbe_canon_rc_tag(g, t, flat)
+  if !flat {
+    return qbe_canon_rc_tag(g, t, false)
+  }
+  let _ = qbe_generic_is_canon_unsafe(g, finfo, norm_decl_pkg)
+  if !g.generic_calls_generic.contains(qbe_generic_decl_key(g, finfo, qbe_norm_mono_pkg(g, norm_decl_pkg))) {
+    return qbe_canon_rc_tag(g, t, true)
+  }
+  // Forwarded to a generic that boxes it, a flat tuple takes its boxed class there:
+  // one flat layout can have several (`pir_eq_tag` keys `Eq` slots the same way).
+  let boxed = qbe_canon_rc_tag(g, t, false)
+  if boxed == "" { "" } else { qbe_canon_rc_tag(g, t, true) + boxed }
 }
 
 ///|
@@ -3284,6 +3277,7 @@ fn qbe_mono_fn_sym_canon(
       Some(ty) => ty
       None => TError
     }
+    sb.write_string(qbe_mono_handles_tag(g, t))
     let ctag = qbe_canon_tag_in(g, finfo, norm_decl_pkg, t)
     if ctag.length() > 0 &&
       qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {

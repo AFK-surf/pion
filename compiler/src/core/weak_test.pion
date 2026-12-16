@@ -436,3 +436,61 @@ test "weak: with_lock shared non-Send diagnostic is deterministic" {
   assert_true(str_contains(r1.diagnostics[0].message, "(`Array[Int]`)"), r1.diagnostics[0].message)
   assert_true(str_contains(r2.diagnostics[0].message, "(`Array[Int]`)"), r2.diagnostics[0].message)
 }
+
+///|
+fn wk_canon_ssa(name : String, src : String) -> String {
+  let cr = check_source_files_full(name, [name + ".pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let plain_rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  // `PION_VERIFY_MONO_CANON` panics when a member's body differs from its class's.
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let rel = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(ssa, plain)
+  assert_eq(rel, plain_rel)
+  ssa
+}
+
+///|
+test "weak: a type argument that may hold a Strong gets its own instance where handles are used" {
+  let decls =
+    #|struct Plain { s : String }
+    #|struct Hidden { cb : () -> Int }
+    #|struct Spy { mut w : Weak[Int] }
+    #|fn observe[T](make : () -> Option[T], accept : (Option[T]) -> Int, alive : () -> Bool) -> Int {
+    #|  let n = accept(make())
+    #|  if alive() { n + 1 } else { n }
+    #|}
+    #|fn plain() -> Option[Plain] { Some(Plain::{ s: "plain" }) }
+    #|fn hidden(spy : Spy) -> Option[Hidden] {
+    #|  let h = Strong::new(7)
+    #|  spy.w = h.downgrade()
+    #|  Some(Hidden::{ cb: fn() { h.get() } })
+    #|}
+    #|
+  let a = "  let a = observe(plain, fn(_x : Option[Plain]) { 0 }, fn() { false })\n"
+  let b = "  let b = observe(fn() { hidden(spy) }, fn(_x : Option[Hidden]) { 0 }, fn() { spy.w.is_alive() })\n"
+  let main = fn(first : String, second : String) -> String {
+    decls + "pub fn main(world : World) -> Int {\n  let spy = Spy::{ w: Weak::empty() }\n" + first + second +
+    "  io_println(world, (a + b).to_string())\n  0\n}\n"
+  }
+  // Either instantiation order: `Plain` keeps the shared class, `Hidden` its own.
+  for src in [main(a, b), main(b, a)] {
+    let ssa = wk_canon_ssa("wkcanon", src)
+    assert_true(ssa.contains("$pion_fn_observe__mono__ZD("), ssa)
+    assert_true(ssa.contains("$pion_fn_observe__mono__ZH_ZD("), ssa)
+  }
+  // Without handles the closure type argument stays in the shared class.
+  let none = wk_canon_ssa(
+    "wknone",
+    "struct Plain { s : String }\nstruct Hidden { cb : () -> Int }\n" +
+    "fn keep[T](make : () -> Option[T]) -> Int { match make() { Some(_) => 1; None => 0 } }\n" +
+    "pub fn main(world : World) -> Int {\n" +
+    "  let n = keep(fn() { Some(Plain::{ s: \"p\" }) }) + keep(fn() { Some(Hidden::{ cb: fn() { 1 } }) })\n" +
+    "  io_println(world, n.to_string())\n  0\n}\n",
+  )
+  assert_true(!none.contains("_ZH"), none)
+}

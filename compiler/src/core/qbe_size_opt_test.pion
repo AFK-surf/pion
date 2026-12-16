@@ -2795,3 +2795,36 @@ test "mono_canon_eq_dictionary_identity_and_forwarded_tuple_layout" {
     }
   }
 }
+
+///|
+test "mono_canon_flat_tuple_forwarded_boxed_takes_its_boxed_class" {
+  // One flat layout, two boxed classes: forwarded to `wrap_one`, which boxes it,
+  // each tuple keeps its own boxed class, so `keep_rows` cannot share one body.
+  let src =
+    #|struct J { s : String, xs : Array[Int] }
+    #|fn wrap_one[T](x : T) -> Option[T] { Some(x) }
+    #|fn keep_rows[T](xs : Array[T], x : T) -> Int {
+    #|  xs.push(x)
+    #|  match wrap_one(x) { Some(_) => xs.length(); None => 0 }
+    #|}
+    #|fn count_rows[T](xs : Array[T]) -> Int { xs.length() }
+    #|pub fn run() -> Int {
+    #|  let j = J::{ s: "a", xs: [1] }
+    #|  let a : (Option[J], J) = (Some(j), j)
+    #|  let b : ((Option[J], Int), J) = ((Some(j), 1), j)
+    #|  keep_rows([a], a) + keep_rows([b], b) + count_rows([a]) + count_rows([b])
+    #|}
+  let cr = check_source_files_full("mfwd", ["mfwd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_set_verify_mono_canon(false)
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(ssa, plain)
+  assert_true(ssa.contains("$pion_fn_keep_rows__mono__ZT_ZO_ZS_ZO_ZE_ZD("), ssa)
+  assert_true(ssa.contains("$pion_fn_keep_rows__mono__ZT_ZO_ZS_ZO_ZE_ZM("), ssa)
+  // A generic that forwards nothing keeps sharing the flat layout's class.
+  assert_eq(qso_mono_defs(ssa, "count_rows"), 1)
+  assert_true(ssa.contains("$pion_fn_count_rows__mono__ZT_ZO_ZS_ZO_ZE("), ssa)
+}
