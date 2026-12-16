@@ -11996,6 +11996,75 @@ test "wave2_pr_e_wasm_size_opts_unit_checks" {
 }
 
 ///|
+test "wasm_self_recursion merges across units and then folds callers" {
+  let left =
+    #|function w $left_sum(w %n) {
+    #|@start
+    #|  jnz %n, @step, @zero
+    #|@zero
+    #|  ret 0
+    #|@step
+    #|  %m =w sub %n, 1
+    #|  %s =w call $left_sum(w %m)
+    #|  %r =w add %s, %n
+    #|  ret %r
+    #|}
+    #|function w $left_wrap(w %x) {
+    #|@start
+    #|  %s =w call $left_sum(w %x)
+    #|  %r =w add %s, 3
+    #|  ret %r
+    #|}
+    #|export function w $left_entry(w %x) {
+    #|@start
+    #|  %r =w call $left_wrap(w %x)
+    #|  ret %r
+    #|}
+  let right = left.replace("left_", "right_")
+  let parsed = wasm_dedup_module(wasm_parse_ssa(left + "\n" + right))
+  // One recursive body, one wrapper and both exported roots.
+  assert_eq(parsed.funcs.length(), 4)
+  let stages : Array[String] = []
+  let wasm = emit_wasm_from_ssa_units_opts([left, right], false, fn(s) { stages.push(s) })
+  assert_true(stages.join("\n").contains("wasm_dedup_module(funcs=4,"), "streaming dedup")
+  let exports = test_p3_extract_export_names(wasm).join("\n")
+  assert_true(exports.contains("left_entry") && exports.contains("right_entry"), "both roots")
+}
+
+///|
+test "wasm_self_recursion preserves addresses, distinct bodies and pinned identities" {
+  let body =
+    #|function w $first(w %n) {
+    #|@start
+    #|  jnz %n, @step, @zero
+    #|@zero
+    #|  ret 0
+    #|@step
+    #|  %m =w sub %n, 1
+    #|  %s =w call $first(w %m)
+    #|  ret %s
+    #|}
+  let count = fn(a : String, b : String) -> Int {
+    wasm_dedup_module(wasm_parse_ssa(a + "\n" + b)).funcs.length()
+  }
+  let other = body.replace("$first", "$second")
+  assert_eq(count(body, other), 1)
+  for operand in ["%p =l copy $first", "call $helper(l $first)", "%p =l copy $first+8"] {
+    let a = body.replace("ret 0", operand + "\n  ret 0")
+    assert_eq(count(a, a.replace("$first", "$second")), 2)
+  }
+  assert_eq(count(body, other.replace("ret 0", "ret 1")), 2)
+  let extra = body.replace("(w %n)", "(w %n, w %p)").replace("(w %m)", "(w %m, w %p)")
+  assert_eq(count(extra, extra.replace("$first", "$second").replace("w %p", "l %p")), 2)
+  assert_eq(count(body, "export " + other), 2)
+  let a = body.replace("ret 0", "call $foo()\n  ret 0")
+  let b = other.replace("ret 0", "call $bar()\n  ret 0")
+  assert_eq(count(a, b), 2)
+  let pin = "data $__pion_clo_env_fn_0 = { w 0, w 0, w 0, w 0, w 0, w 0, w 0, l $second }\n"
+  assert_eq(count(pin + body, other), 2)
+}
+
+///|
 struct QbeMonoWrapEq[T] {
   items : Array[T]
 }
