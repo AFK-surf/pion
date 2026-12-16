@@ -319,7 +319,7 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
             (long long)kind2, (long long)code2, g_dp_hook_calls);
     fflush(stderr);
     if (kind2 != PION_IOERR_PERMISSION_DENIED || code2 != ERROR_ACCESS_DENIED || g_dp_hook_calls != 12 ||
-        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (STATUS_DELETE_PENDING) (winerr=5)")) {
+        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (STATUS_DELETE_PENDING) (last_ntstatus=0xc0000056, retries=12) (winerr=5)")) {
         rc = -23;
         goto done;
     }
@@ -412,7 +412,7 @@ int32_t pion_fs_test_delete_pending_vs_denied(const char *dir) {
             (unsigned long)ro_err, ro_nts, (long long)kr, (long long)cr, g_dp_hook_calls);
     fflush(stderr);
     if (kr != PION_IOERR_PERMISSION_DENIED || cr != ERROR_ACCESS_DENIED || g_dp_hook_calls != 0 ||
-        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (winerr=5)")) {
+        !strstr(err_buf + PION_IOERR_HDR, "CreateFileW failed (last_ntstatus=0xc0000022, retries=0) (winerr=5)")) {
         rc = -35;
         goto done;
     }
