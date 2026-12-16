@@ -2323,6 +2323,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   or when a continuation batch fails again at local index `0` to circuit-break all-fail batches straight to parallel Phase 3 isolation);
   unexpected exit anomalies (`m >= K` on non-zero exit, or `exit 127` / `exit -1` spawn/pipe failures with empty stdout) conservatively isolate the whole batch.
   When a test fails or exits `0` early in a shared batch but passes in Phase 3 isolation, `pionc test` prints a `warning:` diagnostic to stderr in deterministic job/test order (naming the test, failure kind / prior-test count, and isolated rerun duration) so shared mutable global state or early exits are surfaced immediately.
+  When at least one such test recovers, the text summary adds `; N isolated rerun` (plural `reruns` for N > 1) and single-package and workspace JSON reports add top-level `isolated_reruns` counting these passes.
+  Each recovered test adds `isolated_rerun: true`, `batch_fail` (`failed` or `early_exit`) and, when known, `batch_prior_tests`.
+  Only with `--timings`, recovered tests also include `isolated_rerun_ms` when the isolated duration is known.
   Passing `--isolate` or setting `PION_TEST_ISOLATE=1` forces strict per-test isolated child processes from the start;
   `--isolate` with `--no-run` (which runs nothing) is refused, like `--deps` with `--no-deps`.
 - **Target execution (`--target <t>` / `$PION_TARGET`)**: the real host target is detected from OS / `uname -sm` independently of `$PION_TARGET`. If the active test target equals the host target, tests compile and run natively;

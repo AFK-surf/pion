@@ -2418,6 +2418,9 @@ fn drv_exec_test_jobs(
   events_incomplete : Bool,
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
   timings~ : Bool = false,
+  out_iso_kind~ : Array[Int] = [],
+  out_iso_prior~ : Array[Int] = [],
+  out_iso_ms~ : Array[Int64] = [],
   out_dur_us~ : Array[Int64] = [],
   out_phase_ms~ : Array[Int64] = [],
 ) -> Result[Bool, String] {
@@ -4719,6 +4722,9 @@ fn drv_exec_test_jobs(
       out_pkgs.push(job.label)
       out_names.push(tname)
       out_oks.push(ok)
+      out_iso_kind.push(if ok && batch_fail_kind[gi] > 0 { batch_fail_kind[gi] } else { 0 })
+      out_iso_prior.push(batch_crashed_prior[gi])
+      out_iso_ms.push(fb_ms[gi])
       out_outputs.push(fail_out)
       if timings {
         out_dur_us.push(durs_us[gi])
@@ -5465,12 +5471,16 @@ fn drv_json_with_filtered_out(json : String, filtered_out : Int) -> String {
 }
 
 ///|
-fn drv_print_test_summary(world : World, oks : Array[Bool], filtered_out : Int) -> Int {
+fn drv_print_test_summary(world : World, oks : Array[Bool], filtered_out : Int, iso_kind : Array[Int]) -> Int {
+  let mut reruns = 0
   let mut passed = 0
   let mut failed = 0
   let mut i = 0
   while i < oks.length() {
     if oks[i] {
+      if i < iso_kind.length() && iso_kind[i] > 0 {
+        reruns = reruns + 1
+      }
       passed = passed + 1
     } else {
       failed = failed + 1
@@ -5486,6 +5496,7 @@ fn drv_print_test_summary(world : World, oks : Array[Bool], filtered_out : Int) 
     " passed; " +
     failed.to_string() +
     " failed" +
+    (if reruns == 0 { "" } else if reruns == 1 { "; 1 isolated rerun" } else { "; " + reruns.to_string() + " isolated reruns" }) +
     (if filtered_out < 0 { "" } else { "; " + filtered_out.to_string() + " filtered out" }),
   )
   if failed == 0 { 0 } else { 1 }
@@ -10846,6 +10857,9 @@ fn drv_run_tests_cmd(
     let all_pkgs : Array[String] = []
     let all_names : Array[String] = []
     let all_oks : Array[Bool] = []
+    let iso_kind : Array[Int] = []
+    let iso_prior : Array[Int] = []
+    let iso_ms : Array[Int64] = []
     let all_outputs : Array[String] = []
     let all_dur_us : Array[Int64] = []
     let ws_phase_ms : Array[Int64] = [0L, 0L]
@@ -10940,6 +10954,9 @@ fn drv_run_tests_cmd(
         shared_cc_ver_cache=Some(shared_cc_ver_cache),
         timings=timings,
         out_dur_us=all_dur_us,
+        out_iso_kind=iso_kind,
+        out_iso_prior=iso_prior,
+        out_iso_ms=iso_ms,
         out_phase_ms=ws_phase_ms,
       ) {
         Err(e) => {
@@ -11080,28 +11097,11 @@ fn drv_run_tests_cmd(
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
     if as_json {
-      let base_json = if timings {
-        format_workspace_test_report_json_with_outputs_timings(
-          all_tested,
-          all_pkgs,
-          all_names,
-          all_oks,
-          total_deps_skipped,
-          all_outputs,
-          all_dur_us,
-          ws_phase_ms[0],
-          ws_phase_ms[1],
-        )
-      } else {
-        format_workspace_test_report_json_with_outputs(
-          all_tested,
-          all_pkgs,
-          all_names,
-          all_oks,
-          total_deps_skipped,
-          all_outputs,
-        )
-      }
+      let base_json = format_runner_test_report_json(
+        all_tested, all_pkgs, all_names, all_oks, total_deps_skipped, all_outputs,
+        timings, all_dur_us, ws_phase_ms[0], ws_phase_ms[1],
+        iso_kind, iso_prior, iso_ms, workspace=true,
+      )
       io_println(
         world,
         drv_json_with_selection(
@@ -11130,7 +11130,7 @@ fn drv_run_tests_cmd(
     if had_prep_err && all_pkgs.length() == 0 {
       return 1
     }
-    let rc = drv_print_test_summary(world, all_oks, filtered_out)
+    let rc = drv_print_test_summary(world, all_oks, filtered_out, iso_kind)
     if timings {
       drv_print_test_timings_summary(world, all_pkgs, all_names, all_dur_us, ws_phase_ms[0], ws_phase_ms[1], true)
     }
@@ -11215,6 +11215,9 @@ fn drv_run_tests_cmd(
   let out_pkgs : Array[String] = []
   let out_names : Array[String] = []
   let out_oks : Array[Bool] = []
+  let iso_kind : Array[Int] = []
+  let iso_prior : Array[Int] = []
+  let iso_ms : Array[Int64] = []
   let out_outputs : Array[String] = []
   let out_dur_us : Array[Int64] = []
   let single_phase_ms : Array[Int64] = [0L, 0L]
@@ -11394,6 +11397,9 @@ fn drv_run_tests_cmd(
       single_inputs_incomplete,
       timings=timings,
       out_dur_us=out_dur_us,
+      out_iso_kind=iso_kind,
+      out_iso_prior=iso_prior,
+      out_iso_ms=iso_ms,
       out_phase_ms=single_phase_ms,
     ) {
       Err(e) => {
@@ -11479,11 +11485,11 @@ fn drv_run_tests_cmd(
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
   if as_json {
-    let base_json = if timings {
-      format_test_report_json_with_outputs_timings(out_names, out_oks, out_outputs, out_dur_us, single_phase_ms[0], single_phase_ms[1])
-    } else {
-      format_test_report_json_with_outputs(out_names, out_oks, out_outputs)
-    }
+    let base_json = format_runner_test_report_json(
+      [], [], out_names, out_oks, 0, out_outputs,
+      timings, out_dur_us, single_phase_ms[0], single_phase_ms[1],
+      iso_kind, iso_prior, iso_ms, workspace=false,
+    )
     io_println(world, drv_json_with_filtered_out(base_json, filtered_out))
     let mut fi = 0
     while fi < out_oks.length() {
@@ -11494,7 +11500,7 @@ fn drv_run_tests_cmd(
     }
     0
   } else {
-    let rc = drv_print_test_summary(world, out_oks, filtered_out)
+    let rc = drv_print_test_summary(world, out_oks, filtered_out, iso_kind)
     if timings {
       drv_print_test_timings_summary(world, out_pkgs, out_names, out_dur_us, single_phase_ms[0], single_phase_ms[1], false)
     }
