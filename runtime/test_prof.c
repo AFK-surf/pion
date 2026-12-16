@@ -1,5 +1,10 @@
 /* test_prof.c — Comprehensive C unit & stress tests for Pion native profiler runtime. */
 #ifndef _WIN32
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -16,6 +21,7 @@
 int main(void) {
     pion_prof_anchor();
     pion_prof_init();
+    assert(pion_prof_snapshot(NULL) == -1);
     pion_prof_pause();
     pion_prof_resume();
     pion_prof_reset();
@@ -25,6 +31,7 @@ int main(void) {
 }
 #else
 
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/time.h>
@@ -89,6 +96,7 @@ typedef struct {
     uint64_t tag_rc_atomic_dec[32];
     uint64_t tag_rc_destroy[32];
     uint64_t tag_rc_immortal[32];
+    uint64_t type_live, type_bytes;
     int type_lines;
     int type_mismatch;
     int saw_custom_drop_type;
@@ -202,6 +210,8 @@ static void parse_prof_file(const char *path, ParsedProf *out) {
                            &tid, &drop_pc, &ac, &ab, &fc, &fb, &ic, &ib);
             assert(n == 8);
             out->type_lines++;
+            out->type_live += ic;
+            out->type_bytes += ib;
             if (ac != fc || ab != fb || ic != 0 || ib != 0) {
                 out->type_mismatch = 1;
             }
@@ -943,6 +953,7 @@ static int run_sub_window(void) {
 
 static int run_sub_env(void) {
     assert(getenv("PION_PROF_OUT") == NULL);
+    assert(getenv("PION_PROF_SNAPSHOT_SEC") == NULL);
     assert(getenv("PION_PROF_MODES") == NULL);
     assert(getenv("PION_PROF_HZ") == NULL);
     assert(getenv("PION_PROF_SAMPLE_RATE") == NULL);
@@ -975,6 +986,8 @@ static int run_child(const char *self, const char *sub,
     assert(pid >= 0);
     if (pid == 0) {
         setenv("PION_PROF_OUT", out_path, 1);
+        if (strcmp(sub, "--sub-periodic") == 0) setenv("PION_PROF_SNAPSHOT_SEC", "1", 1);
+        else unsetenv("PION_PROF_SNAPSHOT_SEC");
         if (modes) setenv("PION_PROF_MODES", modes, 1);
         if (hz) setenv("PION_PROF_HZ", hz, 1);
         if (sr) setenv("PION_PROF_SAMPLE_RATE", sr, 1);
@@ -1053,8 +1066,123 @@ static int run_sub_sites_overflow(void) {
     return 0;
 }
 
+/* Each snapshot child runs in a private directory with an absolute
+ * PION_PROF_OUT, so the timer can start before main changes directory. */
+static uint64_t check_live(const char *path, uint64_t allocated, uint64_t live) {
+    ParsedProf p;
+    parse_prof_file(path, &p);
+    assert(p.saw_header && p.saw_meta1 && p.saw_meta2 && p.saw_anchor && p.saw_bin);
+    assert(p.tag_alloc_cnt[PION_TAG_STRUCT] == allocated);
+    assert(p.tag_free_cnt[PION_TAG_STRUCT] == allocated - live);
+    assert(p.tag_inuse_cnt[PION_TAG_STRUCT] == live);
+    assert(p.type_lines == 1 && p.type_live == live && p.stack_inuse_count == live);
+    uint64_t bytes = p.tag_inuse_bytes[PION_TAG_STRUCT];
+    assert((bytes > 0) == (live > 0));
+    assert(p.type_bytes == bytes && p.stack_inuse_bytes == bytes);
+    return bytes;
+}
+
+static int run_sub_snapshot(void) {
+    char invalid[4300];
+    memset(invalid, 'x', sizeof(invalid) - 1);
+    invalid[sizeof(invalid) - 1] = '\0';
+    assert(pion_prof_snapshot(invalid) == -1);
+    void *a = pion_alloc(24u, PION_TAG_STRUCT, NULL);
+    assert(pion_prof_snapshot("first") == 0);
+    assert(pion_prof_snapshot(NULL) == 0);
+    pion_rc_dec(a);
+    void *b = pion_alloc(4096u, PION_TAG_STRUCT, NULL);
+    assert(pion_prof_snapshot(NULL) == 0);
+    pion_prof_pause();
+    assert(pion_prof_snapshot("second") == 0);
+    assert(active_modes() == PION_PROF_ALLOC);
+    pion_prof_resume();
+    uint64_t first = check_live("first", 1, 1);
+    uint64_t second = check_live("second", 2, 1);
+    assert(first < second);
+    assert(check_live("out.snap.prev", 1, 1) == first);
+    assert(check_live("out.snap", 2, 1) == second);
+    assert(pion_prof_snapshot("") == 0);
+    assert(check_live("out.snap.prev", 2, 1) == second);
+    assert(pion_prof_snapshot("first") == 0 && access("first.prev", F_OK) != 0);
+    pion_rc_dec(b);
+    pion_rc_dec(pion_alloc(64u, PION_TAG_STRUCT, NULL));
+    pion_prof_flush();
+    assert(pion_prof_snapshot(NULL) == -1);
+    check_live("out", 3, 0);
+    return 0;
+}
+
+static int run_sub_periodic(void) {
+    assert(getenv("PION_PROF_SNAPSHOT_SEC") == NULL);
+    pion_prof_reset();
+    void *a = pion_alloc(32u, PION_TAG_STRUCT, NULL);
+    /* Wait for publication, not an assumed scheduler delay. The child's
+     * alarm also bounds the join in the exit handler. */
+    while (access("out.snap", F_OK) != 0) (void)poll(NULL, 0, 10);
+    check_live("out.snap", 1, 1);
+    pion_rc_dec(a);
+    return 0;
+}
+
+enum { SNAP_THREADS = 4, SNAP_ITERS = 1024 };
+static _Atomic int snap_ready;
+
+static void *snapshot_worker(void *arg) {
+    (void)arg;
+    atomic_fetch_add(&snap_ready, 1);
+    while (atomic_load(&snap_ready) < SNAP_THREADS) {}
+    for (int i = 0; i < SNAP_ITERS; i++) {
+        void *obj = pion_alloc(32u, PION_TAG_STRUCT, NULL);
+        if (i % 128 == 0) assert(pion_prof_snapshot(NULL) == 0);
+        pion_rc_dec(obj);
+    }
+    return NULL;
+}
+
+static int run_sub_snapshot_mt(void) {
+    pion_enter_mt();
+    pthread_t threads[SNAP_THREADS];
+    for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++)
+        assert(pthread_create(&threads[i], NULL, snapshot_worker, NULL) == 0);
+    for (size_t i = 0; i < sizeof(threads) / sizeof(threads[0]); i++)
+        assert(pthread_join(threads[i], NULL) == 0);
+    const char *files[] = {"out.snap", "out.snap.prev"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        ParsedProf p;
+        parse_prof_file(files[i], &p);
+        assert(p.stack_inuse_count >= 1 && p.stack_inuse_count <= sizeof(threads) / sizeof(threads[0]));
+        check_live(files[i], p.tag_alloc_cnt[PION_TAG_STRUCT], p.stack_inuse_count);
+    }
+    return 0;
+}
+
+static void test_snapshot(const char *self, const char *sub, uint64_t allocated) {
+    char dir[] = "/tmp/pion_snap_XXXXXX";
+    assert(mkdtemp(dir));
+    char path[128];
+    snprintf(path, sizeof(path), "%s/out", dir);
+    setenv("PION_TEST_SNAP_DIR", dir, 1);
+    run_child(self, sub, path, "2", "997", "1", "1", 0);
+    unsetenv("PION_TEST_SNAP_DIR");
+    check_live(path, allocated, 0);
+    const char *files[] = {"out", "out.snap", "out.snap.prev", "first", "second"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i]);
+        unlink(path);
+    }
+    assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
+        if (getenv("PION_TEST_SNAP_DIR")) {
+            alarm(15);
+            assert(chdir(getenv("PION_TEST_SNAP_DIR")) == 0);
+            if (strcmp(argv[1], "--sub-snapshot") == 0) return run_sub_snapshot();
+            if (strcmp(argv[1], "--sub-periodic") == 0) return run_sub_periodic();
+            if (strcmp(argv[1], "--sub-snapshot-mt") == 0) return run_sub_snapshot_mt();
+        }
         if (strcmp(argv[1], "--sub-conservation") == 0) return run_sub_conservation();
         if (strcmp(argv[1], "--sub-retained") == 0) return run_sub_retained();
         if (strcmp(argv[1], "--sub-cpu") == 0) return run_sub_cpu();
@@ -1419,7 +1547,13 @@ int main(int argc, char **argv) {
         printf("[17/17] reset + resume during a flush keeps the new window's hooks "
                "(struct alloc=free=%d): PASS\n", FLUSH_RESET_OBJS);
     }
-    printf("ALL 17/17 test_prof CHECKS PASSED\n");
+    test_snapshot(argv[0], "--sub-snapshot", 3);
+    printf("[18/20] live snapshots, rotation and final flush: PASS\n");
+    test_snapshot(argv[0], "--sub-periodic", 1);
+    printf("[19/20] periodic snapshot across reset and exit: PASS\n");
+    test_snapshot(argv[0], "--sub-snapshot-mt", SNAP_THREADS * SNAP_ITERS);
+    printf("[20/20] concurrent snapshots and retained hooks: PASS\n");
+    printf("ALL 20/20 test_prof CHECKS PASSED\n");
     return 0;
 }
 

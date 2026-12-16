@@ -29,6 +29,9 @@ extern uint32_t pion_prof_active_modes;
 void pion_prof_anchor(void);
 void pion_prof_init(void);
 void pion_prof_flush(void);
+/* Write a live report without ending the window. NULL or "" rotates
+ * <PION_PROF_OUT>.snap to .snap.prev. Returns 0 on success, -1 on failure. */
+int pion_prof_snapshot(const char *path);
 void pion_prof_pause(void);
 void pion_prof_resume(void);
 void pion_prof_reset(void);

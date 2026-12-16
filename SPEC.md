@@ -2084,8 +2084,17 @@ Windows packages do not yet (a known difference): they carry `share/pion/runtime
 - **Mode bitmask `prof_mask`** (shared by Native, Wasm32, CAS keys and the CLI): `PION_PROF_NONE = 0`, `PION_PROF_CPU = 1`, `PION_PROF_ALLOC = 2`, `PION_PROF_RC = 4`, `PION_PROF_ALL = 7`. `uint32_t pion_prof_build_modes` (default `PION_PROF_ALL`) records the compiled capabilities;
   a binary built with inline RC cannot see every RC operation (`rc_partial`, §5.9).
 - **Public API**: `void pion_prof_anchor(void)` (address anchor for load-slide computation), `pion_prof_init`, `pion_prof_flush`, `pion_prof_pause`, `pion_prof_resume`, `pion_prof_reset`, `pion_prof_thread_init`. Internal hooks (`pion_prof_on_alloc`, `pion_prof_on_retire`, `pion_prof_on_backing_alloc|free|realloc`, `pion_prof_on_reserved_add|sub`, `pion_prof_on_rc_inc|dec|destroy|freeze`) are called only from `pion_rt.c`. The raw profile is flushed at `atexit` and right before `abort()` in a panic.
+- **Live snapshots** (Native POSIX): `int pion_prof_snapshot(const char *path)` writes a cumulative `PIONPROF 1` report without ending the current window or changing sampling, counters or the final flush.
+  A nonempty path is atomically replaced without rotation.
+  With `NULL` or an empty path, the previous `<PION_PROF_OUT>.snap` moves to `.snap.prev` on a best-effort basis before the new `.snap` is published.
+  The call returns `0` on success and `-1` on error, reentry, disabled profiling, after a terminal flush or on Windows.
+  Retained mode holds managed allocation and retirement hooks during the write so live objects and their stacks agree.
 - **Environment** (read once by `pion_prof_init`, then `unsetenv`'d unless `PION_PROF_INHERIT=1`, so child processes never clobber the parent's output):
   - `PION_PROF_OUT=<path>` — enables profiling; raw profile written via temp file + atomic rename.
+  - `PION_PROF_SNAPSHOT_SEC=<N>` (Native POSIX) — with `PION_PROF_OUT`, a background thread calls `pion_prof_snapshot(NULL)` every `N` seconds until flush, including across window resets.
+    Positive decimal integers are capped at 86400 seconds.
+    Missing, zero or invalid values disable periodic snapshots.
+    Compare consecutive reports with `pionc profile diff <out>.snap.prev <out>.snap`.
   - `PION_PROF_MODES=<0..7>` — requested modes (`0` disables all sampling and hooks, leaving the window clocks and hardware counters: `--profile=counters`, §5.9;
     Native default `3` = `cpu,alloc`;
     `pionc` always sets it explicitly).
