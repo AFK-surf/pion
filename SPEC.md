@@ -40,6 +40,10 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
      Before symbol construction, the arguments of each request must fit 1,024 nodes and 64 levels after substitution.
      Count each occurrence of each type constructor or leaf, with roots at level one.
+     A type argument that contains a flat inline array element type (a `val struct` or tuple) forces a specialization only of a generic that uses an array layout: one that reaches, through its signature, body or generic callees, an array whose element mentions a type parameter.
+     In such a generic a flat tuple is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
+     In any other generic a flat tuple is only ever held boxed and shares the object classes (`_ZD`, `_ZO`, `_ZM`).
+     Array stores in a generic body do not prevent canonicalization: adoption into a frozen container goes through the type-independent `pion_rc_freeze`.
      The first excess reports `E_MONO_LIMIT` at the function declaration and stops emission without returning code for that unit.
      These bounds apply at code generation time, outside `pionc check`.
 3. **Compile-Time Data-Race-Free Multithreading**:

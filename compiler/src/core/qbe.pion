@@ -1623,7 +1623,9 @@ fn qbe_ty_contains_any_ty(haystack : Ty, needles : Array[Ty]) -> Bool {
 }
 
 ///|
-fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
+/// `flat`: whether the generic lays a flat tuple out inline in an array of its parameter;
+/// otherwise a flat tuple is only ever held boxed and shares the object classes.
+fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
   if qbe_ty_has_param(t) || qbe_ty_has_error(t) {
     return ""
   }
@@ -1635,7 +1637,7 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
         TOption(_) => return ""
         _ => ()
       }
-      let itag = qbe_canon_rc_tag(g, inner)
+      let itag = qbe_canon_rc_tag(g, inner, flat)
       return if itag.length() > 0 { "Option_" + itag } else { "" }
     }
     _ => ()
@@ -1649,7 +1651,9 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
     ""
   } else if qbe_is_u8_array_elem(g, t) || qbe_is_4b_array_elem(g, t) {
     ""
-  } else if qbe_flat_pod_stride(g, t) > 0 || qbe_ty_has_vmap(g, t, 0) {
+  } else if qbe_flat_pod_stride(g, t) > 0 && (flat || !(t is TTuple(_))) {
+    qbe_canon_flat_tuple_tag(g, t)
+  } else if qbe_ty_has_vmap(g, t, 0) {
     ""
   } else {
     let is_pod = match qbe_pure_scalar_pod_struct_info(g, t) {
@@ -1660,9 +1664,18 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
           None => false
         }
     }
+    // A boxed flat tuple counts as `_ZM` only through a slot that holds a flat element.
+    let parts = match t {
+      TTuple(es) => if qbe_flat_pod_stride(g, t) > 0 { es } else { [t] }
+      _ => [t]
+    }
+    let mut has_ms = false
+    for p in parts {
+      has_ms = has_ms || qbe_ty_has_flat_struct(g, p, 0)
+    }
     if is_pod {
       ""
-    } else if qbe_ty_has_flat_struct(g, t, 0) {
+    } else if has_ms {
       "_ZM"
     } else if !g.target_wasm && qbe_ty_needs_deep_freeze(g, t, 0) {
       "_ZD"
@@ -1943,7 +1956,6 @@ struct QbeCanonScanAcc {
   mut fresh_arrs : Map[String, Bool]
   mut prim_arrs : Map[String, Bool]
   mut shadowed_locals : Map[String, Bool]
-  mut same_arr_elem : Map[String, String]
 }
 
 ///|
@@ -2164,148 +2176,6 @@ fn qbe_canon_idx_is_call_free(e : Expr) -> Bool {
     EBinary(_, l, r, _) =>
       qbe_canon_idx_is_call_free(l) && qbe_canon_idx_is_call_free(r)
     _ => false
-  }
-}
-
-///|
-/// Call-free, non-overloaded pure expression predicate used by same-array
-/// element tracking. Rejects `==`/`!=`, short-circuit ops, and any expression
-/// resolved to a trait or method call so no user code can run between a load
-/// from `arr` and a write back to `arr`.
-fn qbe_same_arr_pure_expr(cur_tc : TypeChecker, e : Expr) -> Bool {
-  if qbe_expr_has_assign(e) {
-    return false
-  }
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EIdent(_, _) => true
-    EUnary(op, inner, sp) => {
-      let sk = if cur_tc.resolved_trait_methods.length() == 0 && cur_tc.resolved_method_calls.entries.length() == 0 {
-        -1L
-      } else {
-        span_idx_lookup_base(cur_tc.span_idx, sp)
-      }
-      (op == "-" || op == "~" || op == "!") &&
-      !(sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.entries.contains(sk))) &&
-      qbe_same_arr_pure_expr(cur_tc, inner)
-    }
-    EAs(inner, _, _) | EField(inner, _, _) =>
-      qbe_same_arr_pure_expr(cur_tc, inner)
-    EBinary(op, l, r, sp) => {
-      let sk = if cur_tc.resolved_trait_methods.length() == 0 && cur_tc.resolved_method_calls.entries.length() == 0 {
-        -1L
-      } else {
-        span_idx_lookup_base(cur_tc.span_idx, sp)
-      }
-      op != "==" &&
-      op != "!=" &&
-      op != "&&" &&
-      op != "||" &&
-      !(sk >= 0L && (cur_tc.resolved_trait_methods.contains(sk) || cur_tc.resolved_method_calls.entries.contains(sk))) &&
-      qbe_same_arr_pure_expr(cur_tc, l) &&
-      qbe_same_arr_pure_expr(cur_tc, r)
-    }
-    _ => false
-  }
-}
-
-///|
-fn qbe_same_arr_invalidate_name(m : Map[String, String], name : String) -> Unit {
-  if m.length() == 0 {
-    return
-  }
-  if m.contains(name) {
-    m.remove(name)
-  }
-  let ks = m.keys()
-  let mut i = 0
-  while i < ks.length() {
-    let k = ks[i]
-    if m.get(k) == Some(name) {
-      m.remove(k)
-    }
-    i = i + 1
-  }
-}
-
-///|
-/// True when `arr[idx] = rhs` provably writes back an element loaded from the
-/// exact same array `arr` without any intervening call, control-flow merge, or
-/// rebinding of `arr`. If `arr` is frozen (`owner_tid == 0`), any element
-/// already stored in `arr` is deeply frozen, so `adopt_if_frozen` is a no-op.
-fn qbe_same_arr_assign_ok(
-  cur_tc : TypeChecker,
-  same_arr_elem : Map[String, String],
-  arr : Expr,
-  idx : Expr,
-  rhs : Expr,
-) -> Bool {
-  match arr {
-    EIdent(aname, _) =>
-      qbe_same_arr_pure_expr(cur_tc, idx) &&
-      match rhs {
-        EIndex(EIdent(rname, _), ridx, _) =>
-          rname == aname && qbe_same_arr_pure_expr(cur_tc, ridx)
-        EIdent(rvar, _) =>
-          match same_arr_elem.get(rvar) {
-            Some(src_arr) => src_arr == aname
-            None => false
-          }
-        _ => false
-      }
-    _ => false
-  }
-}
-
-///|
-fn qbe_same_arr_step_stmt(
-  cur_tc : TypeChecker,
-  same_arr_elem : Map[String, String],
-  st : Stmt,
-) -> Unit {
-  match st {
-    SLet(name, is_mut, _, init, _) => {
-      match init {
-        EIndex(EIdent(aname, _), idx, _) =>
-          if qbe_same_arr_pure_expr(cur_tc, idx) {
-            qbe_same_arr_invalidate_name(same_arr_elem, name)
-            if !is_mut &&
-              name != "" &&
-              name != "_" &&
-              name != aname {
-              same_arr_elem.set(name, aname)
-            }
-            return
-          }
-        _ => ()
-      }
-      if !qbe_same_arr_pure_expr(cur_tc, init) {
-        same_arr_elem.clear()
-      } else {
-        qbe_same_arr_invalidate_name(same_arr_elem, name)
-      }
-    }
-    SAssign(lhs, rhs, _) =>
-      match lhs {
-        EIndex(arr, idx, _) =>
-          if !qbe_same_arr_assign_ok(cur_tc, same_arr_elem, arr, idx, rhs) {
-            same_arr_elem.clear()
-          }
-        EIdent(lname, _) =>
-          if !qbe_same_arr_pure_expr(cur_tc, rhs) {
-            same_arr_elem.clear()
-          } else {
-            qbe_same_arr_invalidate_name(same_arr_elem, lname)
-          }
-        _ => same_arr_elem.clear()
-      }
-    _ => same_arr_elem.clear()
   }
 }
 
@@ -2930,16 +2800,10 @@ fn qbe_scan_expr_canon_unsafe(
           }
           _ => ()
         }
-        if mname == "fill" || mname == "blit_to" || mname == "append" || mname == "insert" {
-          if !g.target_wasm && !obj_is_prim_arr {
-            acc.local_unsafe = true
-          }
-        } else if mname == "send" || mname == "set" {
+        // Array stores adopt into a frozen array through the type-independent
+        // `$pion_rc_freeze` (`qbe_ensure_freeze_fn`), so only these stay unsafe.
+        if mname == "send" || mname == "set" {
           acc.local_unsafe = true
-        } else if mname == "push" {
-          if !g.target_wasm && !obj_is_fresh_arr && !obj_is_prim_arr {
-            acc.local_unsafe = true
-          }
         }
       }
       let skip_cands = resolved_user ||
@@ -3102,17 +2966,6 @@ fn qbe_scan_stmt_canon_unsafe(
     }
     SAssign(l, r, _) => {
       match l {
-        EIndex(arr, idx, _) => {
-          let prim_ok = qbe_canon_expr_is_prim(cur_tc, acc.shadowed_locals, r) ||
-            match arr {
-              EIdent(aname, _) => acc.prim_arrs.contains(aname)
-              _ => false
-            }
-          let same_arr_ok = qbe_same_arr_assign_ok(cur_tc, acc.same_arr_elem, arr, idx, r)
-          if !g.target_wasm && !prim_ok && !same_arr_ok {
-            acc.local_unsafe = true
-          }
-        }
         EIdent(lname, _) => {
           if acc.fresh_arrs.contains(lname) {
             acc.fresh_arrs.remove(lname)
@@ -3170,20 +3023,16 @@ fn qbe_scan_stmt_canon_unsafe(
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
       let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
-      let outer_sae = acc.same_arr_elem
-      acc.same_arr_elem = Map([])
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
       qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
       qbe_canon_strip_escapes_stmt(step, acc.fresh_arrs)
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
-      acc.same_arr_elem = Map([])
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, step, acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
       acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
-      acc.same_arr_elem = outer_sae
     }
     SForRange(vname, a, b, _, body, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, a, acc)
@@ -3232,15 +3081,11 @@ fn qbe_scan_stmts_canon_unsafe(
   stmts : Array[Stmt],
   acc : QbeCanonScanAcc,
 ) -> Unit {
-  let outer_sae = acc.same_arr_elem
-  acc.same_arr_elem = Map([])
   let mut i = 0
   while i < stmts.length() {
     qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, stmts[i], acc)
-    qbe_same_arr_step_stmt(cur_tc, acc.same_arr_elem, stmts[i])
     i = i + 1
   }
-  acc.same_arr_elem = outer_sae
 }
 
 ///|
@@ -3301,7 +3146,6 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
         fresh_arrs: Map([]),
         prim_arrs: Map([]),
         shadowed_locals: param_shad,
-        same_arr_elem: Map([]),
       }
       qbe_scan_stmts_canon_unsafe(g, node.pkg, cur_tc, fd.body, acc)
       g.mono_pkg = saved_pkg
@@ -3379,6 +3223,19 @@ fn qbe_fn_tparam_can_canon_rc(
 }
 
 ///|
+/// The canonical class of `t` as a type argument of `finfo`.
+fn qbe_canon_tag_in(g : QbeGen, finfo : FnInfo, norm_decl_pkg : String, t : Ty) -> String {
+  let inner = match t {
+    TOption(i) => i
+    _ => t
+  }
+  let flat = !(inner is TTuple(_)) ||
+    qbe_flat_pod_stride(g, inner) == 0 ||
+    qbe_fn_uses_array_layout(g, finfo, norm_decl_pkg)
+  qbe_canon_rc_tag(g, t, flat)
+}
+
+///|
 fn qbe_mono_fn_sym_canon(
   g : QbeGen,
   base_sym : String,
@@ -3398,7 +3255,7 @@ fn qbe_mono_fn_sym_canon(
       Some(ty) => ty
       None => TError
     }
-    let ctag = qbe_canon_rc_tag(g, t)
+    let ctag = qbe_canon_tag_in(g, finfo, norm_decl_pkg, t)
     if ctag.length() > 0 &&
       qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
       sb.write_string(ctag)
@@ -8323,7 +8180,7 @@ fn qbe_stmts_have_array_layout(
   stmts : Array[Stmt],
 ) -> Bool {
   let cur_tc = if g.mono_pkg != "" {
-    match g.tc.imported_pkgs.get(g.mono_pkg) {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) => ipkg.tc
       None => g.tc
     }
@@ -8337,6 +8194,13 @@ fn qbe_stmts_have_array_layout(
       _ => 0
     }
   }
+  // An expression whose type mentions no type parameter cannot depend on the layout of one.
+  let conc = fn(x : Expr) -> Bool {
+    match tc_expr_ty_get(cur_tc, expr_span(x)) {
+      Some(t) => !qbe_ty_has_param(t)
+      None => false
+    }
+  }
   qbe_ast_any_stmts(
     stmts,
     depth,
@@ -8344,10 +8208,11 @@ fn qbe_stmts_have_array_layout(
     true,
     fn(e, d) {
       match e {
-        EArrayLit(_, _) | EIndex(_, _, _) => 1
+        EArrayLit(_, _) => if conc(e) { 0 } else { 1 }
+        EIndex(arr, _, _) => if conc(arr) { 0 } else { 1 }
         EPath(qual, _, _) =>
           if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" { 1 } else { -1 }
-        EMethodCall(recv, mname, _, _) => {
+        EMethodCall(recv, mname, _, sp) => {
           let recv_scalar_ty : Option[Ty] = match recv {
             EInt(_, _) => Some(TInt)
             EInt64(_, _) => Some(TInt64)
@@ -8365,7 +8230,27 @@ fn qbe_stmts_have_array_layout(
             Some(rty) => qbe_is_builtin_scalar_method_for(rty, mname)
             None => false
           }
-          if is_builtin_scalar { 0 } else { 1 }
+          if is_builtin_scalar {
+            return 0
+          }
+          // A user method reaches a type parameter's array layout only through its own generics.
+          match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+            Some(mk) =>
+              if !mk.starts_with("__builtin__::") && !mk.starts_with("@field::") {
+                return match qbe_method_key_fn(g, cur_tc, mk) {
+                  Some((mi, mp)) =>
+                    if mi.decl.type_params.length() > 0 &&
+                      qbe_fn_uses_array_layout_inner(g, mi, mp, call_depth + 1, visited) {
+                      1
+                    } else {
+                      0
+                    }
+                  None => 1
+                }
+              }
+            None => ()
+          }
+          if conc(recv) { 0 } else { 1 }
         }
         EAs(_, ty, _) => if qbe_type_expr_has_array(g, ty) { 1 } else { 0 }
         ECall(callee, args, _) => {
@@ -8387,7 +8272,7 @@ fn qbe_stmts_have_array_layout(
               }
             EPath(qual, fnm, _) =>
               if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" {
-                true
+                !conc(e)
               } else if qual == "Option" || qual == "Result" {
                 false
               } else {
@@ -8410,7 +8295,8 @@ fn qbe_stmts_have_array_layout(
                   None => true
                 }
               }
-            _ => true
+            // A function value takes its arguments boxed; keep scanning the callee expression.
+            _ => return 0
           }
           if hit { 1 } else { -1 }
         }
@@ -8453,15 +8339,15 @@ fn qbe_fn_uses_array_layout_inner(
   visited.set(vkey, true)
   let saved_pkg = g.mono_pkg
   g.mono_pkg = qbe_norm_mono_pkg(g, mpkg)
-  if qbe_ty_has_array(g, finfo.ret_ty) ||
-    qbe_type_expr_has_array(g, fd.ret_ty) {
+  // Only arrays whose element mentions a type parameter change layout with the instantiation.
+  if qbe_ty_has_tparam_array(g, finfo.ret_ty, Map([])) {
     g.mono_pkg = saved_pkg
     return true
   }
   let scalar_params : Map[String, Ty] = Map([])
   let mut i = 0
   while i < finfo.param_tys.length() {
-    if qbe_ty_has_array(g, finfo.param_tys[i]) {
+    if qbe_ty_has_tparam_array(g, finfo.param_tys[i], Map([])) {
       g.mono_pkg = saved_pkg
       return true
     }
@@ -8469,14 +8355,6 @@ fn qbe_fn_uses_array_layout_inner(
       qbe_is_prim_scalar_ty(finfo.param_tys[i]) &&
       !qbe_stmts_rebinds_ident(fd.body, fd.params[i].name) {
       scalar_params.set(fd.params[i].name, finfo.param_tys[i])
-    }
-    i = i + 1
-  }
-  i = 0
-  while i < fd.params.length() {
-    if qbe_type_expr_has_array(g, fd.params[i].ty) {
-      g.mono_pkg = saved_pkg
-      return true
     }
     i = i + 1
   }
