@@ -19435,6 +19435,52 @@ test "pending inference: tuple and Result containing Option::None refine symmetr
 }
 
 ///|
+test "non-inlined Mutex::with_lock / FixedArray::makei callbacks normalize untyped None results to the call site" {
+  let src =
+    #|pub fn wl(kept : Option[String], z : Option[Int]) -> (Option[String], Option[Int]) {
+    #|  let n : Mutex[Int] = Mutex::new(0)
+    #|  let inner = fn(y : Int) {
+    #|    match z {
+    #|      Some(_) => (None, Some(1))
+    #|      None => (None, None)
+    #|    }
+    #|  }
+    #|  let (a, b) = if kept.is_some() { (kept, None) } else { n.with_lock(inner) }
+    #|  (a, b)
+    #|}
+    #|pub fn mk(kept : Option[String], z : Option[Int]) -> Option[String] {
+    #|  let cb = fn(i : Int) {
+    #|    match z {
+    #|      Some(_) => (None, Some(i))
+    #|      None => (None, None)
+    #|    }
+    #|  }
+    #|  let fa = if kept.is_some() { FixedArray::makei(2, fn(i : Int) { (kept, None) }) } else { FixedArray::makei(2, cb) }
+    #|  fa[0].0
+    #|}
+    #|
+  let cr = check_source_files_with_imports("cb_untyped_none", ["lib.pion"], [src], [], true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  // The callbacks build `None` as the boxed `$pion_none_hdr`; the caller reads a niche
+  // `Option[String]`, so each caller body must map that header to null itself.
+  let funcs = ssa.split("function ")
+  for name in ["_wl(", "_mk("] {
+    let mut found = false
+    for f in funcs {
+      if str_contains(f, name) && !str_contains(f, "%env") {
+        found = true
+        assert_true(
+          str_contains(f, "add $pion_none_hdr, 24") && str_contains(f, "ceql"),
+          name + " must normalize the callback's boxed None to the niche layout:\n" + f,
+        )
+      }
+    }
+    assert_true(found, name + " missing from SSA")
+  }
+}
+
+///|
 test "method receiver validation rejects imported package, trait, and unknown receiver types" {
   let dep_cr = check_source_files_with_imports(
     "host_shim",
