@@ -46,9 +46,13 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Calling a function value passes boxed tuples and does not itself require an array layout.
      In a generic that uses such an array layout, a direct flat tuple argument is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
      Otherwise a boxed flat tuple shares the object classes (`_ZD`, `_ZO`, `_ZM`).
+     When a boxed argument contains a potential value-map key, the compiler prefixes its shared object class with `_ZV` because the key can force nested specialization.
+     Sharing still excludes generic bodies that access maps directly or through generic callees, and key-containing arguments with packed values or actual maps.
+     A compound assignment to a field declared with a fixed primitive type does not by itself prevent sharing.
      An `Option` type argument always uses the boxed class of its flat tuple payload with the `Option_` prefix.
      Array stores in a generic body do not prevent canonicalization: adoption into a frozen container goes through the type-independent `pion_rc_freeze`.
      The first excess reports `E_MONO_LIMIT` at the function declaration and stops emission without returning code for that unit.
+     The message includes both budget counters and the ten most frequent generic definitions in the specialization queue, breaking ties by first request.
      These bounds apply at code generation time, outside `pionc check`.
 3. **Compile-Time Data-Race-Free Multithreading**:
    - Native OS threads via structured concurrency (`scope` + `spawn`), `Channel[T]`, `Mutex[T]`, `AtomicInt`.

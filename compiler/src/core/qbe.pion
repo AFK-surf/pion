@@ -1654,9 +1654,11 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
     ""
   } else if qbe_flat_pod_stride(g, t) > 0 && (flat || !(t is TTuple(_))) {
     qbe_canon_flat_tuple_tag(g, t)
-  } else if qbe_ty_has_vmap(g, t, 0) {
-    ""
   } else {
+    // A boxed tuple can be a value-map key without ever being used as one.
+    // The transitive safety scan rejects Map operations. Keep a separate
+    // class because qbe_call_needs_mono forces nested calls for these keys.
+    let key = qbe_ty_has_vmap(g, t, 0)
     let is_pod = match qbe_pure_scalar_pod_struct_info(g, t) {
       Some(_) => true
       None =>
@@ -1674,7 +1676,7 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
     for p in parts {
       has_ms = has_ms || qbe_ty_has_flat_struct(g, p, 0)
     }
-    if is_pod {
+    let cls = if is_pod || (key && (qbe_ty_has_packed_val(g, t, 0) || qbe_ty_has_map(g, t))) {
       ""
     } else if has_ms {
       "_ZM"
@@ -1683,6 +1685,7 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
     } else {
       "_ZO"
     }
+    if key && cls != "" { "_ZV" + cls } else { cls }
   }
   g.cur_type_subst = saved_subst
   tag
@@ -2930,6 +2933,19 @@ fn qbe_scan_expr_canon_unsafe(
 }
 
 ///|
+/// Check the declared field, before substitution. A primitive counter cannot
+/// depend on the type argument or require an RC adoption on the store.
+fn qbe_canon_primitive_field(tc : TypeChecker, sp : Span, field : String) -> Bool {
+  if rm_get(tc.resolved_method_calls, sp, RM_TAG_FW) is Some(name) {
+    if tc_lookup_struct_info(tc, name) is Some(si) {
+      let i = l_field_index(si, field)
+      return i >= 0 && qbe_canon_is_prim_ty(si.field_tys[i])
+    }
+  }
+  false
+}
+
+///|
 fn qbe_scan_stmt_canon_unsafe(
   g : QbeGen,
   norm_pkg : String,
@@ -2982,7 +2998,11 @@ fn qbe_scan_stmt_canon_unsafe(
     }
     SCompoundAssign(_, l, r, _) => {
       match l {
-        EIndex(_, _, _) | EField(_, _, _) => acc.local_unsafe = true
+        EIndex(_, _, _) => acc.local_unsafe = true
+        EField(_, field, sp) =>
+          if !qbe_canon_primitive_field(cur_tc, sp, field) {
+            acc.local_unsafe = true
+          }
         _ => ()
       }
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, l, acc)
