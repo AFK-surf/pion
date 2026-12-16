@@ -173,7 +173,7 @@ import re, sys
 rt = sys.argv[1]
 h = open(rt + '/pion_rt.h').read()
 cli = open(rt + '/pion_cli.c').read()
-simd = '\n'.join(open(rt + '/' + f).read() for f in ('pion_simd.c', 'pion_simd_strip.c', 'pion_simd_f32.c', 'pion_simd_bytes.c'))
+simd = '\n'.join(open(rt + '/' + f).read() for f in ('pion_simd.c', 'pion_simd_strip.c', 'pion_simd_f32.c', 'pion_simd_bytes.c', 'pion_simd_crc32.c'))
 decl = set(re.findall(r'^[A-Za-z_][\w \*]*?\b(pion_[a-z0-9_]+)\s*\(', h, re.M))
 decl = {n for n in decl if not re.search(r'^[^\n;]*\b%s\s*\([^;]*\{' % n, cli, re.M)
         and not re.search(r'^[^\n;]*\b%s\s*\([^;]*\{' % n, simd, re.M)}
