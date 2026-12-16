@@ -94,7 +94,7 @@ fn const_is_static_on_all_targets(tc : TypeChecker, cd : ConstDecl) -> Bool {
           }
         _ => false
       }
-    Some(ty) => static_scalar_lit(ty, cd.value)
+    Some(ty) => static_scalar_lit(tc, ty, cd.value)
     None => false
   }
 }
@@ -102,7 +102,7 @@ fn const_is_static_on_all_targets(tc : TypeChecker, cd : ConstDecl) -> Bool {
 ///|
 /// A literal `qbe_try_static_const_data_rhs` (and the scalar folding it reads)
 /// always turns into static data for a `let` of type `ty`.
-fn static_scalar_lit(ty : Ty, e : Expr) -> Bool {
+fn static_scalar_lit(tc : TypeChecker, ty : Ty, e : Expr) -> Bool {
   match ty {
     TInt | TInt8 =>
       match e {
@@ -138,6 +138,7 @@ fn static_scalar_lit(ty : Ty, e : Expr) -> Bool {
         _ => false
       }
     TString => e is EString(_, _)
+    TEnum(_, _) => tc_unit_enum_lit_abi_val(tc, ty, e) > 0
     TUnit => e is EUnit(_)
     _ => false
   }
@@ -152,6 +153,7 @@ fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
   // empty table of any other element type is runtime-initialized too.
   match elem {
     TInt | TInt8 | TUInt | TChar | TInt64 | TUInt64 | TDouble | TFloat | TByte | TBool | TString => ()
+    TEnum(_, _) if tc_is_unboxed_unit_enum(tc, elem) => ()
     _ => return false
   }
   let elems = match e {
@@ -208,6 +210,7 @@ fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
         }
       TBool => x is EBool(_, _)
       TString => x is EString(_, _)
+      TEnum(_, _) => tc_unit_enum_lit_abi_val(tc, elem, x) > 0
       _ => false
     }
     if !ok {
@@ -215,4 +218,35 @@ fn static_imm_array_lit(tc : TypeChecker, e : Expr, elem : Ty) -> Bool {
     }
   }
   true
+}
+
+///|
+/// Share the exact literal proof between init elision and data emission.
+/// A package member with the same spelling as a variant can be a constant.
+fn tc_unit_enum_lit_abi_val(tc : TypeChecker, ty : Ty, e : Expr) -> Int {
+  if tc_try_into_get(tc, expr_span(e)) is Some(_) || !tc_is_unboxed_unit_enum(tc, ty) {
+    return -1
+  }
+  let ename = match ty { TEnum(n, _) => n; _ => return -1 }
+  let vn = match e {
+    EDotVariant(v, args, _) if args.length() == 0 => v
+    EIdent(v, _) if !tc.consts.contains(v) && !tc.fns.contains(v) && !tc.extern_fns.contains(v) =>
+      match tc.variant_to_enum.get(v) {
+        Some(n) if n == ename => v
+        _ => return -1
+      }
+    EPath(q, v, _) if canon_target_type_name(tc, q) == ename => v
+    _ => return -1
+  }
+  match tc_lookup_enum_info(tc, ename) {
+    Some(ei) => {
+      let mut i = 0
+      for variant in ei.decl.variants {
+        i = i + 1
+        if variant.name == vn { return i }
+      }
+      -1
+    }
+    None => -1
+  }
 }

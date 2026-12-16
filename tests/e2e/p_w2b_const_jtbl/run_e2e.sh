@@ -1,9 +1,9 @@
 #!/bin/sh
-# Step 3 W2B E2E: scalar named-const switch folding & 256-entry dense jtbl.
+# Step 3 W2B E2E: scalar named-const switch folding & 256-entry dense lookup tables.
 # Verifies Native dev/release + Wasm32 dev/release runtime output parity against
 # an independent Python oracle across:
-#   1. Byte full 256-span (172 arms, 0..255) -> jtbl, 0 const loads
-#   2. Int8 full 256-span (152 arms, -128..127) -> jtbl, negative bias
+#   1. Byte full 256-span (172 arms, 0..255) -> LUT, 0 const loads
+#   2. Int8 full 256-span (152 arms, -128..127) -> LUT, negative bias
 #   3. UInt with >INT32_MAX const (3000000000U) & high-bit inputs (2^31..2^32-1)
 #   4. Char dense ASCII + U+4E2D + U+10FFFF -> BST
 #   5. Wrapping/forward-ref derived Int consts (incl. 0xFFFFFFFF == -1 static l -1)
@@ -133,6 +133,45 @@ s = 0
 for i in range(35, 145): s = pmod(s * 3 + ((i - 40) if 40 <= i < 48 else (50 if i == 140 else -1)))
 exp.append(("x", s * 10 + 1))
 
+# Each lookup has a negative lower bound, a hole at zero and two misses.
+M.append("""#derive(Eq)
+pub enum Hue { Red, Green, Blue, Gold }
+pub let TONES : ImmArray[Hue] = [Hue::Blue, Hue::Gold, Hue::Red]
+pub let FIXED : FixedArray[Hue] = [Hue::Red, Hue::Green]
+pub let BASE : Hue = Hue::Gold
+pub let ZERO : ImmArray[Hue] = ImmArray::new()
+fn hue_next(x : Hue) -> Hue {
+  match x { Hue::Red => Hue::Green; Hue::Green => Hue::Blue; Hue::Blue => Hue::Gold; Hue::Gold => Hue::Red }
+}
+fn dynamic(x : Int) -> Int {
+  match x { 0 => 10; 1 => 11; 2 => 12; 4 => 14; _ => x + 20 }
+}""")
+calls.append(("tables", "if hue_next(TONES[0]) == BASE && FIXED[1] == Hue::Green && ZERO.length() == 0 { dynamic(3) } else { 0 }"))
+exp.append(("tables", 23))
+for name, ty, values in [
+    ("bool", "Bool", ["false", "true", "false", "true", "true"]),
+    ("byte", "Byte", ["b'a'", "b'b'", "b'c'", "b'd'", "b'e'"]),
+    ("signed", "Int8", ["-128", "127", "-1", "0", "5"]),
+    ("char", "Char", ["'a'", "'b'", "'c'", "'d'", "'e'"]),
+    ("uint", "UInt", ["4294967295U", "0U", "1U", "2U", "3U"]),
+    ("long", "Int64", ["-9223372036854775808L", "2L", "3L", "4L", "5L"]),
+    ("ulong", "UInt64", ["18446744073709551615UL", "0UL", "1UL", "2UL", "3UL"]),
+    ("float", "Float", ["-1.5f", "0.5f", "1.5f", "2.5f", "3.5f"]),
+    ("double", "Double", ["-1.5", "0.5", "1.5", "2.5", "3.5"]),
+    ("str", "String", ['"red"', '"green"', '"blue"', '"gold"', '"none"']),
+    ("hue", "Hue", ["Hue::Red", "Hue::Blue", "Hue::Green", "Hue::Gold", "Hue::Blue"]),
+    ("opt", "Option[Hue]", ["Some(Hue::Gold)", "None", "Some(Hue::Red)", "Some(Hue::Green)", "None"]),
+]:
+    keys = [-2, -1, 1, 2]
+    arms = "; ".join(f"{k} => {v}" for k, v in zip(keys, values))
+    M.append(f"fn lut_{name}(x : Int) -> {ty} {{ match x {{ {arms}; _ => {values[-1]} }} }}")
+    body = []
+    for k in range(-3, 4):
+        v = values[keys.index(k) if k in keys else -1]
+        body.append(f"let wanted_{k+3} : {ty} = {v}\n  if lut_{name}({k}) != wanted_{k+3} {{ return {k+4} }}")
+    calls.append(("lut_" + name, "\n  ".join(body) + "\n  0"))
+    exp.append(("lut_" + name, 0))
+
 M.append("pub fn main(world : World) -> Int {")
 for name, _ in calls: M.append(f'  io_println(world, "{name}=" + t_{name}().to_string())')
 M.append("  0\n}")
@@ -163,9 +202,9 @@ grep -q 'data \$pion_const_DF = align 8 { l -1 }' "$TMP_DIR/rel_src.ssa" || { ec
 "$TMP_DIR/n_ssa" > "$TMP_DIR/o_ssa.txt"
 diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/o_ssa.txt"
 grep -q 'data \$pion_pkg_w2badv_const_DF = align 8 { l -1 }' "$TMP_DIR/rel.ssa" || { echo "FAIL: DF not static l -1"; exit 1; }
-for fn in d_byte d_i8 d_u2; do
+for fn in d_byte d_i8 d_u2 hue_next lut_bool lut_byte lut_signed lut_char lut_uint lut_long lut_ulong lut_float lut_double lut_str lut_hue lut_opt; do
   body=$(awk -v f="\$pion_pkg_w2badv_fn_${fn}(" 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
-  echo "$body" | grep -q 'jtbl ' || { echo "FAIL: $fn missing jtbl"; exit 1; }
+  echo "$body" | grep -q '@lut_hit' || { echo "FAIL: $fn missing constant lookup"; exit 1; }
   echo "$body" | grep -q '\$pion_pkg_w2badv_const_' && { echo "FAIL: $fn loaded global const"; exit 1; }
 done
 body_der=$(awk -v f='$pion_pkg_w2badv_fn_d_der(' 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")

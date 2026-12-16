@@ -590,9 +590,10 @@ EOF
 check_arm64_elf "$TMP_DIR/a64_edge.o" "" "a64_tls_sum,a64_va_sum"
 # Verify AArch64 ELF mapping symbols ($x on executable sections, plus $d+$x around an inline jump table)
 cat > "$TMP_DIR/a64_jtbl.pion" <<'EOF'
-pub extern "C" fn a64_jtbl_map(k : Int) -> Int = "a64_jtbl_map" {
+pub extern "C" fn a64_jtbl_map(k : Int, first : Int) -> Int = "a64_jtbl_map" {
+  // Keep the jump table dynamic so the constant-table pass cannot replace it.
   match k {
-    0 => 10
+    0 => first
     1 => 20
     2 => 30
     3 => 40
