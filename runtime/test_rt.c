@@ -3108,12 +3108,13 @@ static void med_frozen_worker(void *env) {
 }
 
 static void test_med_cache_and_mt_frozen(void) {
-    /* 1. Single-thread 6-tier medium-block object cache (2K / 4K / 8K / 16K / 32K / 64K) */
-    const uint32_t tiers[6] = { 1500u, 3000u, 7000u, 15000u, 30000u, 60000u };
-    for (int t = 0; t < 6; t++) {
+    /* 1. Single-thread medium-block object cache (4K / 8K / 16K / 32K / 64K) */
+    const uint32_t tiers[] = { 3000u, 7000u, 15000u, 30000u, 60000u };
+    const size_t n_tiers = sizeof(tiers) / sizeof(tiers[0]);
+    for (size_t t = 0; t < n_tiers; t++) {
         uint32_t psz = tiers[t];
-        /* Allocate > tier cap (16 for 2K..16K, 4 for 32K/64K) to exercise hit + overflow free() */
-        int cnt = (t < 4) ? 20 : 8;
+        /* Allocate > tier cap (16 for 4K..16K, 4 for 32K/64K) to exercise hit + overflow free() */
+        int cnt = (t < 3) ? 20 : 8;
         void *ptrs[20];
         for (int i = 0; i < cnt; i++) {
             ptrs[i] = pion_alloc_uninit(psz, PION_TAG_STRUCT, NULL);
@@ -3186,7 +3187,7 @@ static void test_med_cache_and_mt_frozen(void) {
         pion_rc_dec(env);
     }
     for (int i = 0; i < 120; i++) {
-        uint32_t psz = tiers[i % 6];
+        uint32_t psz = tiers[i % n_tiers];
         void *obj = pion_alloc_uninit(psz, PION_TAG_STRUCT, NULL);
         ((uint8_t *)obj)[0] = 0x5A;
         ((uint8_t *)obj)[psz - 1] = (uint8_t)i;
@@ -3196,7 +3197,7 @@ static void test_med_cache_and_mt_frozen(void) {
     pion_chan_close(ch);
     pion_scope_end(sc);
     pion_rc_dec(ch);
-    printf("[PASS] med_cache_and_mt_frozen (2K..64K 6-tier TLS cache + 10k burst + Array/Map + MT frozen)\n");
+    printf("[PASS] med_cache_and_mt_frozen (4K..64K 5-tier TLS cache + 10k burst + Array/Map + MT frozen)\n");
 }
 
 static void record_unique_chunk(uintptr_t *seen, int *count, int cap, void *p) {
@@ -4196,12 +4197,12 @@ static void test_slab_48b_and_arr_growth(void) {
     assert(empty_obj_arr->len == 0 && empty_obj_arr->cap == 1 && empty_obj_arr->data == (int64_t *)(empty_obj_arr + 1));
     pion_rc_dec(empty_obj_arr);
 
-    /* 2. 24B PionHeader + 16-class Slab (32B..1024B, 16B payload -> 40B class 1) */
+    /* 2. 24B PionHeader + 18-class Slab (32B..2048B, 16B payload -> 40B class 1) */
     assert(sizeof(PionHeader) == 24);
     const uint32_t payloads[] = {
         0u, 8u, 9u, 16u, 17u, 24u, 25u, 32u, 33u, 40u, 41u, 56u, 57u, 72u, 73u,
         88u, 89u, 104u, 105u, 136u, 137u, 168u, 169u, 232u, 233u,
-        296u, 297u, 360u, 361u, 488u, 489u, 1000u, 1001u
+        296u, 297u, 360u, 361u, 488u, 489u, 1000u, 1001u, 1512u, 1513u, 2024u, 2025u
     };
     const size_t n_payloads = sizeof(payloads) / sizeof(payloads[0]);
     void *ptrs[sizeof(payloads) / sizeof(payloads[0])];
@@ -4247,11 +4248,15 @@ static void test_slab_48b_and_arr_growth(void) {
                 assert(cls == 13u); /* 384B class */
             } else if (sz <= 488u) {
                 assert(cls == 14u); /* 512B class */
+            } else if (sz <= 1000u) {
+                assert(cls == 15u); /* 1024B class */
+            } else if (sz <= 1512u) {
+                assert(cls == 16u); /* 1536B class */
             } else {
-                assert(sz <= 1000u && cls == 15u); /* 1024B class */
+                assert(sz <= 2024u && cls == 17u); /* 2048B class */
             }
-        } else {
-            assert(sz > 1000u || 1); /* ASan disables slab */
+        } else if (pion_rt_allocator_slab_classes(NULL, 0)) {
+            assert(sz > 2024u);
         }
         ptrs[i] = p;
     }
@@ -8064,8 +8069,8 @@ static void test_mt_deep_freeze_and_tls_hotpaths(void) {
 }
 
 static void test_w4_slab_raw_realloc_tiers(void) {
-    /* Exercise unified pion_slab_raw_realloc across slab (<= 1 KiB), medium
-     * (2 KiB..256 KiB), and large (> 256 KiB, direct realloc) for both Array
+    /* Exercise unified pion_slab_raw_realloc across slab (<= 2 KiB), medium
+     * (4 KiB..256 KiB), and large (> 256 KiB, direct realloc) for both Array
      * and StringBuilder, preserving exact contents and NUL termination. */
     void *sb = pion_strbuf_new(16);
     void *chunk = pion_str_from_cstr("0123456789abcdef", 16);
@@ -10599,14 +10604,14 @@ static _Atomic(int) g_stats_race_reads;
  * and advised bytes never exceed the pages mapped at that moment. */
 static void stats_race_reader(void *arg) {
     (void)arg;
-    int64_t st[10], cls[16 * 5];
+    int64_t st[10], cls[18 * 5];
     do {
         pion_rt_allocator_stats(st, 10);
         assert(st[4] >= 0 && st[5] >= 0 && st[6] >= 0);
-        assert(st[7] >= 0 && st[8] >= 0 && st[9] >= 0 && st[8] >= st[9] * 32 && st[8] <= st[9] * 1024);
+        assert(st[7] >= 0 && st[8] >= 0 && st[9] >= 0 && st[8] >= st[9] * 32 && st[8] <= st[9] * 2048);
         assert(st[7] <= st[0] * st[1] && st[8] <= st[0] * st[1]);
-        int32_t n = pion_rt_allocator_slab_classes(cls, 16);
-        assert(n == 0 || n == 16);
+        int32_t n = pion_rt_allocator_slab_classes(cls, 18);
+        assert(n == 0 || n == 18);
         for (int32_t c = 0; c < n; c++) {
             int64_t *r = cls + c * 5;
             assert(r[1] >= 0 && r[2] >= 0 && r[3] >= 0 && r[4] == r[3] * r[0]);
@@ -10984,8 +10989,9 @@ static _Atomic int64_t g_tp_large_exit_ok = 0;
 
 typedef struct TpLargeObj {
     uint64_t expected_tid;
-    uint8_t pad[2048]; /* > 1024 B so worker thread never initializes tls->slab before exit */
+    uint8_t pad[2048]; /* > 2048 B so worker thread never initializes tls->slab before exit */
 } TpLargeObj;
+_Static_assert(sizeof(PionHeader) + sizeof(TpLargeObj) > 2048, "must bypass slab");
 
 static void tp_large_obj_drop(void *payload) {
     TpLargeObj *o = (TpLargeObj *)payload;
@@ -11008,7 +11014,7 @@ static uint64_t tp_large_tl_init(void) {
 
 static void *tp_large_exit_thread(void *arg) {
     (void)arg;
-    /* Touch only a >1024 B #thread_local object so tls->slab stays NULL until exit drop. */
+    /* Touch only a >2048 B #thread_local object so tls->slab stays NULL until exit drop. */
     TpLargeObj *o = (TpLargeObj *)(uintptr_t)pion_tl_get(&g_tp_large_tl_cell, tp_large_tl_init, 1);
     assert(o != NULL && o->expected_tid > 1u && pion_cur_tid() == o->expected_tid);
     return NULL;
@@ -12168,14 +12174,100 @@ static void test_slab_subpage_incremental(uint32_t gran) {
            gran, adv1, adv2, st1[0], st2[0]);
 }
 
+/* Bytes above the inline limit have a small wrapper and a separate raw
+ * buffer. Check the latter via class counts, and tagged objects via flags. */
+static void test_slab_mtu(void) {
+    if (!pion_rt_allocator_slab_classes(NULL, 0)) return;
+    const uint32_t sizes[] = {1150, 1200, 1536, 1537, 1600, 2000, 2048, 2049, 4096};
+    int64_t st[13], rows[18 * 5];
+    pion_rt_trim();
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        uint32_t n = sizes[i];
+        void *b = pion_bytes_new(n);
+        pion_rt_trim();
+        pion_rt_allocator_stats(st, 13);
+        assert(pion_rt_allocator_slab_classes(rows, 18) == 18);
+        assert(rows[16 * 5] == 1536 && rows[17 * 5] == 2048);
+        assert(rows[16 * 5 + 3] == (n <= 1536));
+        assert(rows[17 * 5 + 3] == (n > 1536 && n <= 2048));
+        assert(st[10] == (n > 2048 ? 4096 : 0));
+        pion_rc_dec(b);
+
+        /* Object class includes the header, unlike raw buffer size. */
+        uint32_t payload = n == 1200 ? n : n - (uint32_t)sizeof(PionHeader);
+        void *p = pion_alloc(payload, PION_TAG_STRUCT, NULL);
+        uint16_t flags = ((PionHeader *)p - 1)->flags;
+        if (n <= 2048) {
+            assert((flags & PION_FLAG_SLAB) && !(flags & 512u));
+            assert(((flags >> PION_FLAG_SLAB_CLS_SHIFT) & PION_FLAG_SLAB_CLS_MASK) ==
+                   (n <= 1536 ? 16u : 17u));
+        } else {
+            assert(!(flags & PION_FLAG_SLAB) && (flags & 512u));
+            assert(((flags >> 4) & 7u) == 0);
+        }
+        pion_rc_dec(p);
+    }
+    pion_rt_trim();
+    void *batch[200];
+    for (int i = 0; i < 200; ++i) batch[i] = pion_bytes_new(1200);
+    pion_rt_allocator_stats(st, 13);
+    assert(st[10] == 0 && st[4] == 0);
+    assert(pion_rt_allocator_slab_classes(rows, 18) == 18 && rows[16 * 5 + 1] == 5);
+    for (int i = 0; i < 200; ++i) pion_rc_dec(batch[i]);
+    pion_rt_trim();
+    pion_rt_allocator_stats(st, 13);
+    assert(st[10] == 0 && st[4] == 0);
+    assert(pion_rt_allocator_slab_classes(rows, 18) == 18 && rows[16 * 5 + 1] == 0);
+    printf("[PASS] slab_mtu (200 buffers, 5 pages -> 0)\n");
+}
+
+static void mtu_release_worker(void *arg) {
+    PionBytes **batch = *(PionBytes ***)arg;
+    for (int i = 0; i < 128; ++i) pion_rc_dec(batch[i]);
+}
+
+static void test_slab_mtu_remote(void) {
+    if (!pion_rt_allocator_slab_classes(NULL, 0)) return;
+    PionBytes *batch[128];
+    uintptr_t old[128];
+    int64_t st[13], rows[18 * 5];
+    pion_rt_trim();
+    void *scope = pion_scope_begin();
+    for (int i = 0; i < 128; ++i) {
+        batch[i] = pion_bytes_new(1200);
+        old[i] = (uintptr_t)batch[i]->data;
+        pion_rc_freeze(batch[i]);
+    }
+    PionBytes ***env = pion_alloc(sizeof(*env), PION_TAG_STRUCT, NULL);
+    *env = batch;
+    pion_scope_spawn(scope, mtu_release_worker, env);
+    pion_rc_dec(env);
+    pion_scope_end(scope);
+
+    /* No trim in between: the producer must pop the remote buffers before
+     * growing its bump pages. A partially issued batch can still be local. */
+    int reused = 0;
+    for (int i = 0; i < 128; ++i) {
+        batch[i] = pion_bytes_new(1200);
+        for (int j = 0; j < 128; ++j)
+            if ((uintptr_t)batch[i]->data == old[j]) ++reused;
+    }
+    pion_rt_allocator_stats(st, 13);
+    assert(st[10] == 0 && reused >= 118);
+    assert(pion_rt_allocator_slab_classes(rows, 18) == 18 && rows[16 * 5 + 1] == 4);
+    for (int i = 0; i < 128; ++i) pion_rc_dec(batch[i]);
+    pion_rt_trim();
+    printf("[PASS] slab_mtu_remote (%d/128 buffers reused, 4 pages)\n", reused);
+}
+
 /* Columns of pion_rt_allocator_slab_classes() sum to pion_rt_allocator_stats()
  * slots 0, 7, 9, 8 (single-threaded: nothing allocates between the calls).
  * Returns the 64 B class row in row[5]. */
 static void slab_live_check(int64_t st[10], int64_t row[5]) {
-    int64_t cls[16 * 5], sum[5] = {0};
+    int64_t cls[18 * 5], sum[5] = {0};
     pion_rt_allocator_stats(st, 10);
-    assert(pion_rt_allocator_slab_classes(cls, 16) == 16);
-    for (int c = 0; c < 16; c++) {
+    assert(pion_rt_allocator_slab_classes(cls, 18) == 18);
+    for (int c = 0; c < 18; c++) {
         int64_t *r = cls + c * 5;
         assert(r[0] > (c ? r[-5] : 0)); /* ascending class sizes */
         assert(r[1] >= 0 && r[2] >= 0 && r[3] >= 0 && r[4] == r[3] * r[0]);
@@ -12210,8 +12302,8 @@ static void test_slab_live_stats(void) {
     }
     for (int i = 0; i < 20; i++) buf[i] = sentinel;
     pion_rt_allocator_stats(buf, 10);
-    assert(pion_rt_allocator_slab_classes(NULL, 0) == (vm ? 16 : 0));
-    assert(pion_rt_allocator_slab_classes(buf + 10, 0) == (vm ? 16 : 0));
+    assert(pion_rt_allocator_slab_classes(NULL, 0) == (vm ? 18 : 0));
+    assert(pion_rt_allocator_slab_classes(buf + 10, 0) == (vm ? 18 : 0));
     assert(pion_rt_allocator_slab_classes(NULL, 3) == 0);
     assert(pion_rt_allocator_slab_classes(buf + 10, -1) == 0);
     assert(pion_rt_allocator_slab_classes(buf + 10, INT32_MIN) == 0);
@@ -12223,8 +12315,8 @@ static void test_slab_live_stats(void) {
     assert(three[15] == sentinel);
     int64_t wide[21 * 5];
     for (int i = 0; i < 21 * 5; i++) wide[i] = sentinel;
-    assert(pion_rt_allocator_slab_classes(wide, 20) == (vm ? 16 : 0));
-    for (int i = 0; i < 21 * 5; i++) assert((vm && i < 16 * 5) ? wide[i] != sentinel : wide[i] == sentinel);
+    assert(pion_rt_allocator_slab_classes(wide, 20) == (vm ? 18 : 0));
+    for (int i = 0; i < 21 * 5; i++) assert((vm && i < 18 * 5) ? wide[i] != sentinel : wide[i] == sentinel);
     if (!vm) {
         for (int i = 7; i < 10; i++) assert(buf[i] == 0);
         printf("[SKIP] slab_live_stats (no VM slab pages)\n");
@@ -12770,7 +12862,9 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
             test_slab_live_stats();
+            test_slab_mtu();
             test_slab_subpage_reclaim();
+            test_slab_mtu_remote();
             return 0;
         } else if (strcmp(argv[i], "--slab-thp") == 0) {
             test_slab_thp();
