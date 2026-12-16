@@ -53,6 +53,7 @@ extern void pion_rc_dec(void *obj);
  * provide clean -Werror-free stubs so cross-platform builds always succeed. */
 void pion_prof_init(void) {}
 void pion_prof_flush(void) {}
+int pion_prof_snapshot(const char *path) { (void)path; return -1; }
 void pion_prof_pause(void) {}
 void pion_prof_resume(void) {}
 void pion_prof_reset(void) {}
@@ -1620,6 +1621,52 @@ void pion_prof_on_rc_freeze(uint16_t type_tag, int is_immortal) {
  * Lifecycle: Init, Pause, Resume, Reset, Flush
  * ============================================================================ */
 
+/* The timer lock protects only the wait and shutdown. Never hold it
+ * while taking g_ctrl_mu or joining the worker. */
+static pthread_mutex_t g_snap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_snap_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_snap_thread;
+static pid_t g_snap_pid;
+static int g_snap_sec;
+static int g_snap_started;
+static int g_snap_stop;
+
+static void *pion_prof_snap_worker(void *arg) {
+    (void)arg;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGPROF);
+    pthread_sigmask(SIG_BLOCK, &mask, NULL);
+
+    pthread_mutex_lock(&g_snap_mu);
+    while (!g_snap_stop) {
+        struct timespec deadline;
+        if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) break;
+        deadline.tv_sec += g_snap_sec;
+        int rc = 0;
+        while (!g_snap_stop && rc == 0)
+            rc = pthread_cond_timedwait(&g_snap_cv, &g_snap_mu, &deadline);
+        if (g_snap_stop || rc != ETIMEDOUT) break;
+        pthread_mutex_unlock(&g_snap_mu);
+        (void)pion_prof_snapshot(NULL);
+        pthread_mutex_lock(&g_snap_mu);
+    }
+    pthread_mutex_unlock(&g_snap_mu);
+    return NULL;
+}
+
+static void pion_prof_snap_shutdown(void) {
+    /* A fork child inherits neither the worker nor a usable timer lock. */
+    if (!g_snap_sec || getpid() != g_snap_pid) return;
+    pthread_mutex_lock(&g_snap_mu);
+    int join = g_snap_started;
+    g_snap_started = 0;
+    g_snap_stop = 1;
+    pthread_cond_broadcast(&g_snap_cv);
+    pthread_mutex_unlock(&g_snap_mu);
+    if (join) pthread_join(g_snap_thread, NULL);
+}
+
 static void pion_prof_atexit_cb(void) {
     pion_prof_flush();
 }
@@ -1640,9 +1687,14 @@ void pion_prof_init(void) {
     const char *inh_s = getenv("PION_PROF_INHERIT");
 
     int inherit = (inh_s && strcmp(inh_s, "1") == 0);
-    int have_out = (out && out[0] != '\0');
+    int have_out = (out && out[0] != '\0' && strlen(out) < sizeof(g_out_path));
     if (have_out) {
         snprintf(g_out_path, sizeof(g_out_path), "%s", out);
+        const char *sec = getenv("PION_PROF_SNAPSHOT_SEC");
+        if (sec && *sec && sec[strspn(sec, "0123456789")] == '\0') {
+            unsigned long n = strtoul(sec, NULL, 10);
+            g_snap_sec = n > 86400 ? 86400 : (int)n;
+        }
         uint32_t modes = PION_PROF_CPU | PION_PROF_ALLOC;
         if (modes_s && modes_s[0] != '\0') {
             char *end;
@@ -1663,6 +1715,7 @@ void pion_prof_init(void) {
 
     if (!inherit) {
         unsetenv("PION_PROF_OUT");
+        unsetenv("PION_PROF_SNAPSHOT_SEC");
         unsetenv("PION_PROF_MODES");
         unsetenv("PION_PROF_HZ");
         unsetenv("PION_PROF_SAMPLE_RATE");
@@ -1678,6 +1731,10 @@ void pion_prof_init(void) {
         atomic_store_explicit(&g_paused, 0, memory_order_release);
         atomic_store_explicit(&g_flushed, 0, memory_order_release);
         __atomic_store_n(&pion_prof_active_modes, g_modes, __ATOMIC_RELEASE);
+        if (g_snap_sec) {
+            g_snap_pid = getpid();
+            g_snap_started = pthread_create(&g_snap_thread, NULL, pion_prof_snap_worker, NULL) == 0;
+        }
         atomic_store_explicit(&g_enabled, 1, memory_order_release);
         pion_prof_cpu_start();
         atexit(pion_prof_atexit_cb);
@@ -1846,52 +1903,46 @@ typedef struct {
     uint64_t bytes;
 } PionProfInuseAgg;
 
-static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
-    if (tls_prof_in_hook) return;
-    if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
-    int expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(&g_flushed, &expected, 1,
-                                                 memory_order_acq_rel, memory_order_acquire)) {
-        return;
-    }
+typedef struct {
+    uint64_t wall_us, cpu_us, hw_inst, hw_cyc;
+    int hw_ok;
+} PionProfTiming;
 
-    tls_prof_in_hook = 1;
-
-    pthread_mutex_lock(&g_ctrl_mu);
-    g_flush_done = 1;
-    pion_prof_cpu_stop_locked();
-    uint64_t wall_us = g_wall_accum_us;
-    uint64_t cpu_us = g_cpu_accum_us;
+/* Read the current window without advancing its baseline or closing
+ * hardware counters, even if this particular read fails. */
+static PionProfTiming pion_prof_timing_locked(void) {
+    PionProfTiming t;
+    t.wall_us = g_wall_accum_us;
+    t.cpu_us = g_cpu_accum_us;
+    t.hw_ok = g_hw_counters_ok;
+    t.hw_inst = g_hw_inst_accum;
+    t.hw_cyc = g_hw_cyc_accum;
     if (!atomic_load_explicit(&g_paused, memory_order_acquire)) {
         uint64_t nw = pion_prof_now_wall_us();
         uint64_t nc = pion_prof_now_cpu_us();
-        if (nw >= g_wall_start_us) wall_us += (nw - g_wall_start_us);
-        if (nc >= g_cpu_start_us) cpu_us += (nc - g_cpu_start_us);
-        pion_prof_hw_accum_locked();
+        if (nw >= g_wall_start_us) t.wall_us += nw - g_wall_start_us;
+        if (nc >= g_cpu_start_us) t.cpu_us += nc - g_cpu_start_us;
+        if (t.hw_ok) {
+            uint64_t inst, cyc;
+            t.hw_ok = pion_prof_hw_read(&inst, &cyc);
+            if (t.hw_ok) {
+                if (inst >= g_hw_inst_start) t.hw_inst += inst - g_hw_inst_start;
+                if (cyc >= g_hw_cyc_start) t.hw_cyc += cyc - g_hw_cyc_start;
+            }
+        }
     }
-    int hw_ok = g_hw_counters_ok;
-    uint64_t hw_inst = hw_ok ? g_hw_inst_accum : 0ULL;
-    uint64_t hw_cyc = hw_ok ? g_hw_cyc_accum : 0ULL;
-    /* The counters end with the report (a later reset reports them as unavailable). */
-    pion_prof_hw_close();
-    g_hw_counters_ok = 0;
-    atomic_store_explicit(&g_paused, 1, memory_order_release);
-    /* Take matching snapshots of managed counters and retained sites even
-     * if other threads retire live objects while the report is written.
-     * The hooks stop here, once, under g_ctrl_mu (a later reset restores
-     * them) and with the retained table locked (g_ctrl_mu -> g_retained_mu,
-     * as in reset): counted events stop at the pause, and slab and large
-     * retirements share the snapshot's boundary. */
-    if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
-    __atomic_store_n(&pion_prof_active_modes, 0u, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_ctrl_mu);
-    if (after_ctrl_unlock) after_ctrl_unlock();
+    if (!t.hw_ok) t.hw_inst = t.hw_cyc = 0;
+    return t;
+}
 
+/* Caller holds g_retained_mu when enabled, before we take g_stack_mu. */
+static int pion_prof_write_report(const char *path, const char *prev, PionProfTiming t) {
     char tmp_path[4160];
     int fd = -1;
     for (unsigned attempt = 0; attempt < 32u; attempt++) {
-        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u",
-                 g_out_path, (long)getpid(), attempt);
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u",
+                         path, (long)getpid(), attempt);
+        if (n < 0 || (size_t)n >= sizeof(tmp_path)) return -1;
         int flags = O_WRONLY | O_CREAT | O_EXCL;
 #ifdef O_NOFOLLOW
         flags |= O_NOFOLLOW;
@@ -1902,19 +1953,15 @@ static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
     }
     if (fd < 0) {
         fprintf(stderr, "pion_prof: failed to create temp file for %s: %s\n",
-                g_out_path, strerror(errno));
-        if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
-        tls_prof_in_hook = 0;
-        return;
+                path, strerror(errno));
+        return -1;
     }
     FILE *f = fdopen(fd, "wb");
     if (!f) {
         close(fd);
         (void)unlink(tmp_path);
-        fprintf(stderr, "pion_prof: fdopen failed for %s\n", g_out_path);
-        if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
-        tls_prof_in_hook = 0;
-        return;
+        fprintf(stderr, "pion_prof: fdopen failed for %s\n", path);
+        return -1;
     }
 
     uint64_t peak_rss_kb = pion_prof_peak_rss_kb();
@@ -1945,7 +1992,7 @@ static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
             ((g_modes & PION_PROF_CPU) != 0 &&
              atomic_load_explicit(&g_cpu_stack_dropped, memory_order_relaxed) == 0) ? "full" : "pc_only",
             g_sample_rate, g_hz, g_retained_enabled,
-            wall_us, cpu_us, peak_rss_kb,
+            t.wall_us, t.cpu_us, peak_rss_kb,
             dropped_cpu, dropped_alloc, dropped_rc, dropped_sites, ret_trunc,
             atomic_load_explicit(&g_cpu_stack_truncated, memory_order_relaxed),
             atomic_load_explicit(&g_alloc_stack_truncated, memory_order_relaxed),
@@ -1957,7 +2004,7 @@ static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
             " hw_counters_ok=%d hw_instructions=%" PRIu64 " hw_cycles=%" PRIu64 "\n",
             res_bytes, peak_res_bytes,
             b_alloc_bytes, b_alloc_count, b_free_bytes, b_inuse_bytes,
-            hw_ok, hw_inst, hw_cyc);
+            t.hw_ok, t.hw_inst, t.hw_cyc);
     fprintf(f, "ANCHOR 0x%" PRIxPTR " pion_prof_anchor\n", (uintptr_t)&pion_prof_anchor);
 
     char exe_path[4096];
@@ -2102,20 +2149,85 @@ static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
         }
     }
     pthread_mutex_unlock(&g_stack_mu);
-    if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
-
     int write_err = ferror(f) != 0;
     if (fflush(f) != 0) write_err = 1;
     if (fclose(f) != 0) write_err = 1;
     if (write_err) {
         (void)unlink(tmp_path);
-        fprintf(stderr, "pion_prof: failed to write %s\n", g_out_path);
-    } else if (rename(tmp_path, g_out_path) != 0) {
+        fprintf(stderr, "pion_prof: failed to write %s\n", path);
+        return -1;
+    }
+    if (prev) (void)rename(path, prev);
+    if (rename(tmp_path, path) != 0) {
         int saved_e = errno;
         (void)unlink(tmp_path);
         fprintf(stderr, "pion_prof: failed to rename temp file to %s: %s\n",
-                g_out_path, strerror(saved_e));
+                path, strerror(saved_e));
+        return -1;
     }
+    return 0;
+}
+
+int pion_prof_snapshot(const char *path) {
+    if (tls_prof_in_hook || !atomic_load_explicit(&g_enabled, memory_order_acquire)) return -1;
+    char snap[sizeof(g_out_path) + 5], prev[sizeof(snap) + 5];
+    int rotate = !path || !path[0];
+    if (rotate) {
+        int n = snprintf(snap, sizeof(snap), "%s.snap", g_out_path);
+        if (n < 0 || (size_t)n >= sizeof(snap)) return -1;
+        n = snprintf(prev, sizeof(prev), "%s.prev", snap);
+        if (n < 0 || (size_t)n >= sizeof(prev)) return -1;
+        path = snap;
+    }
+
+    int rc = -1;
+    tls_prof_in_hook = 1;
+    /* Serialize rotation and exclude reset throughout the live table scan. */
+    pthread_mutex_lock(&g_ctrl_mu);
+    if (!g_flush_done) {
+        PionProfTiming t = pion_prof_timing_locked();
+        if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
+        rc = pion_prof_write_report(path, rotate ? prev : NULL, t);
+        if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
+    }
+    pthread_mutex_unlock(&g_ctrl_mu);
+    tls_prof_in_hook = 0;
+    return rc;
+}
+
+static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
+    if (tls_prof_in_hook) return;
+    if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_flushed, &expected, 1,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+
+    tls_prof_in_hook = 1;
+
+    pion_prof_snap_shutdown();
+    pthread_mutex_lock(&g_ctrl_mu);
+    g_flush_done = 1;
+    pion_prof_cpu_stop_locked();
+    PionProfTiming t = pion_prof_timing_locked();
+    /* The counters end with the report (a later reset reports them as unavailable). */
+    pion_prof_hw_close();
+    g_hw_counters_ok = 0;
+    atomic_store_explicit(&g_paused, 1, memory_order_release);
+    /* Take matching snapshots of managed counters and retained sites even
+     * if other threads retire live objects while the report is written.
+     * The hooks stop here, once, under g_ctrl_mu (a later reset restores
+     * them) and with the retained table locked (g_ctrl_mu -> g_retained_mu,
+     * as in reset): counted events stop at the pause, and slab and large
+     * retirements share the snapshot's boundary. */
+    if (g_retained_enabled) pthread_mutex_lock(&g_retained_mu);
+    __atomic_store_n(&pion_prof_active_modes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_ctrl_mu);
+    if (after_ctrl_unlock) after_ctrl_unlock();
+
+    (void)pion_prof_write_report(g_out_path, NULL, t);
+    if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
     tls_prof_in_hook = 0;
 }
 
