@@ -3935,6 +3935,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   on POSIX the inherit child stays in the caller's process group (a terminal Ctrl+C reaches both, a foreground child may read the terminal) so `child_terminate_tree`/`child_kill_tree` signal its PID only, while on Windows it shares the caller's console (console Ctrl+C / Ctrl+Break reach both) inside a kill-on-close Job Object;
   an inherit `Child` reads `Eof` and rejects `child_write_stdin*`, and `pty_spawn`/`pty_read`/`pty_read_timeout`/`pty_write`/`pty_write_timeout`/`pty_resize`/`pty_wait`/`pty_terminate_tree`/`pty_kill_tree`/`pty_close` (POSIX `posix_openpt` with Linux `EIO -> Eof` handling;
   Windows dynamic ConPTY + overlapped named pipes + `.cmd`/`.bat` quoting). All OS side-effect APIs take `World`.
+  - `Child` and `PtyChild` are `Send`. Threads may share copies of the same handle.
+    Closing any copy invalidates all copies and wakes blocked stream operations.
+    Reads interrupted by close return EOF or an error. Writes may return a partial count or an error.
+    Windows also wakes blocked process waits with a closed-handle error. On POSIX an in-progress wait can still wait for the child to exit or for its deadline.
+    Closing only stdin wakes writers and leaves the output streams open.
   - `Stdio` (`Inherit` / `Null` / `File(path)` / `Append(path)` / `Pipe`) for `SpawnOptions.stdin` / `stdout` / `stderr` (default `Inherit`): `Null` is `/dev/null` / `NUL`;
     `Pipe` connects the stream to this process (`start` / `output` only — POSIX a close-on-exec `pipe` moved above fd 2, Windows an overlapped named pipe for each stream — the child sees an ordinary pipe —, our ends not inheritable;
     `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached` return `InvalidInput` for it, since nothing would read or write it);
@@ -4137,8 +4142,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a `std/os` handler in the child sees it as `SIGINT`;
     `0` does nothing;
     any other signal is `Unsupported`. `child_terminate(w, child, grace_ms) -> Result[ExitStatus, IoError]` (the `Child` counterpart of `pid_terminate`): `SIGTERM` to the tree, then up to `grace_ms` (negative counts as `0`) for the child itself to exit;
-    once it has exited, or the grace period is over, whatever is left in its process group gets `SIGKILL` — sent while the child is still an unreaped zombie, so the group id cannot have been reused (a `Child` is not `Send`, so no other thread reaps it meanwhile) — and the child is reaped (up to 5 s more, `TimedOut` if it is still there) and its status returned.
-    On `Ok`, every process still in the child's process group has been sent `SIGKILL`;
+    once it has exited or the grace period is over, whatever is left in its process group gets `SIGKILL`.
+    On POSIX the child mutex protects both the `reaped` check and signal delivery against concurrent reaping.
+    An exited child holds the group id until reaped. If another thread has already reaped it through this handle, the cached status is returned without signalling the old group id.
+    Otherwise the child is reaped (up to 5 s more, `TimedOut` if it is still there) and its status returned.
+    The signal reaches processes still in the child's process group;
     processes that left the group (`setsid`, `setpgid`) are not reached, the same rule as a PID namespace whose init exits or a Windows Job Object.
     A child reaped already (`child_wait` and friends) returns its status and nothing is sent (what it left behind is no longer this handle's);
     a child reaped by someone else (`SIGCHLD` ignored, another `waitpid` in the process) gets nothing either, since its group id may name other processes by then, and the call returns the reap's error;

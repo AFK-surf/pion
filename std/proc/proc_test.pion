@@ -4,7 +4,9 @@
 
 extern "C" fn c_test_set_sigint_ignored(ignore : Int) -> Int = "pion_proc_test_set_sigint_ignored"
 
-extern "C" fn c_test_job_query(h : Ptr, what : Int) -> Int = "pion_proc_test_job_query"
+extern "C" fn c_test_job_query(h : Int64, what : Int) -> Int = "pion_proc_test_job_query"
+
+extern "C" fn c_test_reading(h : Int64) -> Int = "pion_proc_test_reading"
 
 extern "C" fn c_test_getpgid() -> Int = "pion_proc_test_getpgid"
 
@@ -1515,7 +1517,7 @@ struct RawComm {
   out : String
 }
 
-fn raw_comm(handle : Ptr, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> RawComm {
+fn raw_comm(handle : Int64, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> RawComm {
   let slots = ptr_alloc(40L)
   let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
   ptr_write_i64(err_buf, 0L, -1L)
@@ -1980,4 +1982,142 @@ test "pty_write_timeout writes to a reading child; blocking pty_read / pty_write
   debug_assert(wrote == big_len.to_string(), "blocking pty_write wrote " + wrote + " of " + big_len.to_string())
   debug_assert(drained, "child read it all")
   debug_assert(cpu_write < 150L, "blocking pty_write spun: " + cpu_write.to_string() + " ms CPU")
+}
+
+test "Send children share one close across readers, writers and waiters" (w : World) {
+  let argv = if is_windows() { ["cmd.exe", "/c", "findstr .*"] } else { ["cat"] }
+  let c = spawn_or_die(w, argv)
+  let shared : Mutex[Option[Child]] = Mutex::new(Some(c))
+  let dir = tmp_dir("send")
+  let path = dir + sep() + "marker"
+  write_file(path, "marker".to_bytes(), 384)
+  let copies : Channel[Child] = Channel::new(5)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = copies.send(c)
+      for _ in 0..128 {
+        match fs_read_bytes(w, path) {
+          Ok(b) => debug_assert(b.to_string() == "marker", "unrelated file intact")
+          Err(e) => panic(e)
+        }
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      let _ = copies.send(c)
+      let _ = child_read_stdout(w, c, 64)
+    })
+    spawn(sc, fn() -> Unit {
+      let _ = copies.send(c)
+      let _ = child_read_stderr_timeout(w, c, 64, 60000)
+    })
+    spawn(sc, fn() -> Unit {
+      let _ = copies.send(c)
+      let _ = child_write_stdin(w, c, Bytes::new(262144))
+    })
+    spawn(sc, fn() -> Unit {
+      let _ = copies.send(c)
+      let _ = child_wait(w, c)
+    })
+    for _ in 0..5 {
+      match copies.recv() {
+        Some(copy) => debug_assert(copy.pid == c.pid, "same process")
+        None => panic("missing child")
+      }
+    }
+    child_close_stdin(w, c)
+    let _ = child_kill_tree(w, c)
+    match child_wait(w, c) {
+      Ok(_) => ()
+      Err(e) => panic(e)
+    }
+    child_close(w, c)
+  })
+  copies.close()
+  remove(path)
+  remove(dir)
+  let copy = shared.with_lock(fn(v : Option[Child]) -> Child {
+    match v {
+      Some(child) => child
+      None => panic("missing shared child")
+    }
+  })
+  let stale = child_read_stdout_timeout(w, copy, 1, 0)
+  debug_assert(stale is Err(_), "close invalidates every copy")
+}
+
+test "Send PTY shares resize and read with close" (w : World) {
+  let argv = if is_windows() { ["cmd.exe", "/c", "exit 0"] } else { ["true"] }
+  let p = pty_or_die(w, argv)
+  let ready : Channel[Int] = Channel::new(2)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = ready.send(p.pid)
+      let _ = pty_read(w, p, 64)
+    })
+    spawn(sc, fn() -> Unit {
+      let _ = ready.send(p.pid)
+      for i in 0..64 {
+        let _ = pty_resize(w, p, 80 + i, 24)
+      }
+    })
+    let _ = ready.recv()
+    let _ = ready.recv()
+    let _ = pty_wait(w, p)
+    pty_close(w, p)
+  })
+  ready.close()
+  let stale = pty_resize(w, p, 80, 24)
+  debug_assert(stale is Err(_), "closed PTY")
+}
+
+test "a write after the child closes stdin reports BrokenPipe" (w : World) {
+  if is_windows() {
+    return
+  }
+  let c = spawn_or_die(w, ["/bin/sh", "-c", "exec 0<&-; printf ready"])
+  match child_read_stdout(w, c, 5) {
+    Ok(ReadChunk::Data(b)) => check(b.to_string() == "ready", "stdin closed")
+    _ => panic("missing stdin handshake")
+  }
+  match child_write_stdin_str(w, c, "x") {
+    Err(e) => check(e.kind == ioerr::ErrorKind::BrokenPipe, e.message)
+    Ok(_) => panic("write to a closed pipe succeeded")
+  }
+  let _ = child_wait(w, c)
+  child_close(w, c)
+}
+
+test "child_close alone wakes an active stdout reader with EOF" (w : World) {
+  let dir = tmp_dir("close")
+  let gate = dir + sep() + "release"
+  // Keep the POSIX child alive with stdout open until after the read
+  // returns. The alarm bounds a regression even if close misses the wake.
+  let argv = if is_windows() {
+    ["cmd.exe", "/c", "findstr .*"]
+  } else {
+    ["perl", "-e", "alarm 15; 1 until -e $ARGV[0]", gate]
+  }
+  let c = spawn_or_die(w, argv)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      match child_read_stdout(w, c, 64) {
+        Ok(ReadChunk::Eof) => ()
+        Err(e) => panic(e)
+        _ => panic("expected EOF on close")
+      }
+    })
+    let deadline = now_ms() + 10000L
+    while c_test_reading(c.handle) == 0 && now_ms() < deadline {
+      ()
+    }
+    check(c_test_reading(c.handle) == 1, "reader holds the stream")
+    child_close(w, c)
+  })
+  if !is_windows() {
+    check(pid_alive(w, c.pid), "reader returned before the child exited")
+    write_file(gate, "go".to_bytes(), 384)
+    check(c_t_reap_behind(c.pid) == 1, "reap the released child")
+    remove(gate)
+  }
+  remove(dir)
 }

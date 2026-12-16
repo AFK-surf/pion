@@ -39,18 +39,19 @@ typedef void (WINAPI *PionClosePseudoConsoleFn)(PionHPCON);
 typedef struct {
     CRITICAL_SECTION cs;
     LONG refcnt;
+    HANDLE close_evt, stdin_close_evt;
+    int closed, stdin_closed;
+    unsigned readers, writers;
     DWORD pid;
     HANDLE h_proc;
     HANDLE h_job;
-    HANDLE h_stdin;
+    HANDLE h_stdin; /* always the overlapped end of a named pipe */
     HANDLE h_stdout;
     HANDLE h_stderr;
     PionHPCON h_pty;
     int is_pty;
     int new_group; /* CREATE_NEW_PROCESS_GROUP: Ctrl+Break can target it */
     int term_reported; /* child_wait_event returned the termination signal */
-    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn` / `start` / PTY input). */
-    int stdin_ovl;
     int reaped;
     int exit_kind;
     int exit_code;
@@ -169,8 +170,15 @@ static int cwd_to_wide(const char *cwd, WCHAR **out, char *err_buf, int32_t err_
     return 1;
 }
 
-static void *slot_register(PionProc *p) {
+static int64_t slot_register(PionProc *p) {
     ensure_init();
+    p->close_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!p->close_evt) return 0;
+    p->stdin_close_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!p->stdin_close_evt) {
+        CloseHandle(p->close_evt);
+        return 0;
+    }
     EnterCriticalSection(&g_table_cs);
     for (uint32_t i = 0; i < PION_PROC_MAX_SLOTS; i++) {
         if (g_slots[i].proc == NULL) {
@@ -179,16 +187,18 @@ static void *slot_register(PionProc *p) {
             g_slots[i].proc = p;
             uint64_t handle = ((uint64_t)g_slots[i].gen << 16) | (uint64_t)(i + 1u);
             LeaveCriticalSection(&g_table_cs);
-            return (void *)(uintptr_t)handle;
+            return (int64_t)handle;
         }
     }
     LeaveCriticalSection(&g_table_cs);
-    return NULL;
+    CloseHandle(p->close_evt);
+    CloseHandle(p->stdin_close_evt);
+    return 0;
 }
 
-static PionProc *slot_acquire(void *h) {
+static PionProc *slot_acquire(int64_t h) {
     ensure_init();
-    uintptr_t raw = (uintptr_t)h;
+    uint64_t raw = (uint64_t)h;
     if (raw == 0) return NULL;
     uint32_t idx1 = (uint32_t)(raw & 0xFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)raw >> 16);
@@ -205,9 +215,42 @@ static PionProc *slot_acquire(void *h) {
     return p;
 }
 
+/* The slot owns one reference. Process, job, console and cancellation
+ * events survive until every waiter, signaler and stream user has left.
+ * Host pipes are already closed before ClosePseudoConsole can flush. */
+static void destroy_child(PionProc *p) {
+    HANDLE h_job = p->h_job;
+    int keep_tree = p->keep_tree_on_close;
+    /* keep_tree_on_close: the job lets its processes live past this handle
+     * (POSIX `child_close` never signals the group either): its limits are
+     * read, the kill-on-close bit alone taken off, and written back. When
+     * that fails, closing the handle would end the very tree the caller asked
+     * to keep: the handle is left open (the job then ends with this process,
+     * as it would have without the option). */
+    int keep_job_open = 0;
+    if (h_job && keep_tree) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+        memset(&info, 0, sizeof(info));
+        if (QueryInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
+            info.BasicLimitInformation.LimitFlags &= ~(DWORD)JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info)))
+                keep_job_open = 1;
+        } else {
+            keep_job_open = 1;
+        }
+    }
+
+    if (p->h_pty && g_close_conpty) g_close_conpty(p->h_pty);
+    if (h_job && !keep_job_open) CloseHandle(h_job);
+    CloseHandle(p->h_proc);
+    CloseHandle(p->close_evt);
+    CloseHandle(p->stdin_close_evt);
+}
+
 static void proc_release(PionProc *p) {
     if (!p) return;
     if (InterlockedDecrement(&p->refcnt) == 0) {
+        destroy_child(p);
         DeleteCriticalSection(&p->cs);
         free(p);
     }
@@ -1076,7 +1119,7 @@ static void record_exit(PionProc *p, DWORD code) {
     if (p->kill_group_on_reap && p->h_job) (void)TerminateJobObject(p->h_job, 137);
 }
 
-static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group, int kill_group_on_reap,
+static int64_t register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group, int kill_group_on_reap,
                             int keep_tree_on_close, char *err_buf, int32_t err_cap) {
     HANDLE job = create_kill_job();
     DWORD job_err = job ? 0 : GetLastError();
@@ -1095,13 +1138,13 @@ static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_g
         CloseHandle(pi->hProcess);
         for (int i = 0; i < 3; i++) if (parent[i]) CloseHandle(parent[i]);
         set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
-        return NULL;
+        return 0;
     }
     ResumeThread(pi->hThread);
     CloseHandle(pi->hThread);
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
-    void *handle = NULL;
+    int64_t handle = 0;
     if (p) {
         InitializeCriticalSection(&p->cs);
         p->refcnt = 1;
@@ -1115,7 +1158,6 @@ static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_g
         p->new_group = new_group;
         p->kill_group_on_reap = kill_group_on_reap;
         p->keep_tree_on_close = keep_tree_on_close;
-        p->stdin_ovl = parent[0] != NULL;
         handle = slot_register(p);
     }
     if (!handle) {
@@ -1130,12 +1172,12 @@ static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_g
         } else {
             set_err(err_buf, err_cap, OOM, "out of memory");
         }
-        return NULL;
+        return 0;
     }
     return handle;
 }
 
-static void *spawn_core(
+static int64_t spawn_core(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1148,13 +1190,13 @@ static void *spawn_core(
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
                     mode, &pi, parent, err_buf, err_cap)) {
-        return NULL;
+        return 0;
     }
     return register_child(&pi, parent, (flags & 1) != 0, (flags & 4) != 0, (flags & 8) != 0, err_buf, err_cap);
 }
 
 /* `child_spawn`: three pipes, never on our console (CREATE_NO_WINDOW). */
-void *pion_proc_spawn(
+int64_t pion_proc_spawn(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1173,7 +1215,7 @@ void *pion_proc_spawn(
  * standard handles (console or redirected, or a `Stdio` redirection) and
  * shares the caller's console (Ctrl+C reaches both; CREATE_NO_WINDOW only
  * when the caller has no console). Job Object tree cleanup as usual. */
-void *pion_proc_spawn_inherit(
+int64_t pion_proc_spawn_inherit(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1192,7 +1234,7 @@ void *pion_proc_spawn_inherit(
 }
 
 /* `start`: as inherit mode, each stream as `kinds` says (pipes included). */
-void *pion_proc_spawn2(
+int64_t pion_proc_spawn2(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
@@ -1210,7 +1252,7 @@ void *pion_proc_spawn2(
                       PION_LAUNCH_INHERIT, err_buf, err_cap);
 }
 
-void *pion_proc_pty_spawn(
+int64_t pion_proc_pty_spawn(
     const char *const *argv, int32_t argc,
     int32_t cols, int32_t rows,
     const char *cwd,
@@ -1222,28 +1264,28 @@ void *pion_proc_pty_spawn(
     ensure_init();
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, BADARG, "argv must not be empty");
-        return NULL;
+        return 0;
     }
     if (cols <= 0 || rows <= 0 || cols > 32767 || rows > 32767) {
         set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
-        return NULL;
+        return 0;
     }
     if (!g_create_conpty || !g_resize_conpty || !g_close_conpty) {
         set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "Windows ConPTY API is unavailable on this OS version");
-        return NULL;
+        return 0;
     }
 
     WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
     if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
                             env_unset_keys, env_unset_count, clear_env,
                             &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
-        return NULL;
+        return 0;
     }
 
     WCHAR *wcwd = NULL;
     if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
         free(app_name); free(cmd_line); free(env_block);
-        return NULL;
+        return 0;
     }
 
     HANDLE pty_in_rd = NULL, pty_in_wr = NULL;
@@ -1256,7 +1298,7 @@ void *pion_proc_pty_spawn(
         if (pty_in_rd) CloseHandle(pty_in_rd); if (pty_in_wr) CloseHandle(pty_in_wr);
         if (pty_out_rd) CloseHandle(pty_out_rd); if (pty_out_wr) CloseHandle(pty_out_wr);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
-        return NULL;
+        return 0;
     }
 
     COORD size;
@@ -1269,7 +1311,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
         set_errf(err_buf, err_cap, PION_IOERR_OTHER, (int64_t)(uint32_t)hr, "CreatePseudoConsole failed (hr=0x%08lx)", (unsigned long)hr);
-        return NULL;
+        return 0;
     }
 
     SIZE_T attr_size = 0;
@@ -1285,7 +1327,7 @@ void *pion_proc_pty_spawn(
         g_close_conpty(hpc);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
         set_win_err(err_buf, err_cap, "ConPTY attribute list failed", e);
-        return NULL;
+        return 0;
     }
 
     /* Explicitly clear inherited std handles when spawning under ConPTY so a
@@ -1318,7 +1360,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         g_close_conpty(hpc);
         set_win_err(err_buf, err_cap, "CreateProcessW (ConPTY) failed", ce);
-        return NULL;
+        return 0;
     }
 
     HANDLE job = create_kill_job();
@@ -1339,7 +1381,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         g_close_conpty(hpc);
         set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
-        return NULL;
+        return 0;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -1352,7 +1394,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         g_close_conpty(hpc);
         set_err(err_buf, err_cap, OOM, "out of memory");
-        return NULL;
+        return 0;
     }
     InitializeCriticalSection(&p->cs);
     p->refcnt = 1;
@@ -1364,10 +1406,9 @@ void *pion_proc_pty_spawn(
     p->h_stderr = NULL;
     p->h_pty = hpc;
     p->is_pty = 1;
-    p->stdin_ovl = 1;
     p->kill_group_on_reap = kill_group_on_reap != 0;
 
-    void *handle = slot_register(p);
+    int64_t handle = slot_register(p);
     if (!handle) {
         if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
         else TerminateProcess(pi.hProcess, 137);
@@ -1377,12 +1418,12 @@ void *pion_proc_pty_spawn(
         DeleteCriticalSection(&p->cs);
         free(p);
         set_err(err_buf, err_cap, PION_IOERR_OTHER, "too many active child processes");
-        return NULL;
+        return 0;
     }
     return handle;
 }
 
-int32_t pion_proc_pid(void *h) {
+int32_t pion_proc_pid(int64_t h) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     int32_t pid = (int32_t)p->pid;
@@ -1390,7 +1431,40 @@ int32_t pion_proc_pid(void *h) {
     return pid;
 }
 
-int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
+/* Under cs. Closing stdin must give the child EOF even while another
+ * thread is waiting for its output or exit. */
+static void finish_close(PionProc *p) {
+    if (p->stdin_closed && !p->writers && p->h_stdin) {
+        CloseHandle(p->h_stdin);
+        p->h_stdin = NULL;
+    }
+    if (p->closed && !p->readers) {
+        if (p->h_stdout) CloseHandle(p->h_stdout);
+        if (p->h_stderr) CloseHandle(p->h_stderr);
+        p->h_stdout = p->h_stderr = NULL;
+    }
+}
+
+static void close_input(PionProc *p) {
+    p->stdin_closed = 1;
+    SetEvent(p->stdin_close_evt);
+}
+
+static void io_release(PionProc *p, int writing) {
+    EnterCriticalSection(&p->cs);
+    if (writing) p->writers--;
+    else p->readers--;
+    finish_close(p);
+    LeaveCriticalSection(&p->cs);
+    proc_release(p);
+}
+
+static DWORD wait_or_close(HANDLE operation, HANDLE cancel, DWORD ms) {
+    HANDLE events[] = {operation, cancel};
+    return WaitForMultipleObjects(2, events, FALSE, ms);
+}
+
+int32_t pion_proc_read(int64_t h, int32_t stream, uint8_t *buf, int32_t max_bytes,
                        int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     if (!buf || max_bytes <= 0) {
         set_err(err_buf, err_cap, BADARG, "max_bytes must be > 0");
@@ -1404,6 +1478,8 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
 
     EnterCriticalSection(&p->cs);
     HANDLE fh = (p->is_pty || stream == 0) ? p->h_stdout : p->h_stderr;
+    if (p->closed) fh = NULL;
+    if (fh) p->readers++;
     LeaveCriticalSection(&p->cs);
 
     if (!fh) {
@@ -1414,7 +1490,7 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ev) {
         set_win_err(err_buf, err_cap, "CreateEventW failed", GetLastError());
-        proc_release(p);
+        io_release(p, 0);
         return -2;
     }
 
@@ -1426,47 +1502,51 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
     BOOL ok = ReadFile(fh, buf, (DWORD)max_bytes, &nread, &ov);
     if (ok) {
         CloseHandle(ev);
-        proc_release(p);
+        io_release(p, 0);
         return (int32_t)nread;
     }
 
     DWORD err = GetLastError();
     if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) {
         CloseHandle(ev);
-        proc_release(p);
+        io_release(p, 0);
         return 0; /* EOF */
     }
     if (err != ERROR_IO_PENDING) {
         CloseHandle(ev);
         set_win_err(err_buf, err_cap, "ReadFile failed", err);
-        proc_release(p);
+        io_release(p, 0);
         return -2;
     }
 
     DWORD wait_ms = (timeout_ms < 0) ? INFINITE : (DWORD)timeout_ms;
-    DWORD wr = WaitForSingleObject(ev, wait_ms);
-    if (wr == WAIT_TIMEOUT) {
+    DWORD wr = wait_or_close(ev, p->close_evt, wait_ms);
+    if (wr != WAIT_OBJECT_0) {
+        DWORD failure = GetLastError();
         CancelIoEx(fh, &ov);
         if (GetOverlappedResult(fh, &ov, &nread, TRUE)) {
             CloseHandle(ev);
-            proc_release(p);
+            io_release(p, 0);
             return (int32_t)nread;
         }
         DWORD ce = GetLastError();
         CloseHandle(ev);
-        proc_release(p);
+        io_release(p, 0);
         if (ce == ERROR_BROKEN_PIPE || ce == ERROR_HANDLE_EOF) return 0;
-        return -1; /* Timeout */
+        if (wr == WAIT_OBJECT_0 + 1) return 0;
+        if (wr == WAIT_TIMEOUT) return -1;
+        set_win_err(err_buf, err_cap, "waiting for read failed", failure);
+        return -2;
     }
 
     if (GetOverlappedResult(fh, &ov, &nread, FALSE)) {
         CloseHandle(ev);
-        proc_release(p);
+        io_release(p, 0);
         return (int32_t)nread;
     }
     DWORD ge = GetLastError();
     CloseHandle(ev);
-    proc_release(p);
+    io_release(p, 0);
     if (ge == ERROR_BROKEN_PIPE || ge == ERROR_HANDLE_EOF) return 0;
     set_win_err(err_buf, err_cap, "GetOverlappedResult failed", ge);
     return -2;
@@ -1479,7 +1559,7 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
  * kernel to give `ov` and `buf` back before anything is freed: bytes it took
  * before the cancel are returned as written, none is a `TimedOut` record.
  * -1 with a record in `err_buf` on error. */
-int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
+int32_t pion_proc_write_timeout(int64_t h, const uint8_t *buf, int32_t len, int32_t timeout_ms,
                                 char *err_buf, int32_t err_cap) {
     if (len < 0) { set_err(err_buf, err_cap, BADARG, "negative write length"); return -1; }
     if (len == 0) return 0;
@@ -1489,8 +1569,8 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
 
     EnterCriticalSection(&p->cs);
-    HANDLE fh = p->h_stdin;
-    int ovl = p->stdin_ovl;
+    HANDLE fh = p->stdin_closed ? NULL : p->h_stdin;
+    if (fh) p->writers++;
     int is_pty = p->is_pty;
     LeaveCriticalSection(&p->cs);
 
@@ -1499,86 +1579,68 @@ int32_t pion_proc_write_timeout(void *h, const uint8_t *buf, int32_t len, int32_
         proc_release(p);
         return -1;
     }
-    if (timeout_ms >= 0 && (!is_pty || !ovl)) {
+    if (timeout_ms >= 0 && !is_pty) {
         set_err(err_buf, err_cap, BADARG, "a write timeout is only for a PTY");
-        proc_release(p);
+        io_release(p, 1);
         return -1;
     }
     DWORD written = 0;
-    if (ovl) {
-        OVERLAPPED ov;
-        memset(&ov, 0, sizeof(ov));
-        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-        if (!ov.hEvent) {
-            set_win_err(err_buf, err_cap, "CreateEventW failed", GetLastError());
-            proc_release(p);
-            return -1;
-        }
-        BOOL ok = WriteFile(fh, buf, (DWORD)len, &written, &ov);
-        DWORD e = ok ? 0 : GetLastError();
-        int timed_out = 0;
-        if (!ok && e == ERROR_IO_PENDING) {
-            if (timeout_ms < 0) {
-                ok = GetOverlappedResult(fh, &ov, &written, TRUE);
-                e = ok ? 0 : GetLastError();
-            } else {
-                DWORD wr = WaitForSingleObject(ov.hEvent, (DWORD)timeout_ms);
-                if (wr == WAIT_OBJECT_0) {
-                    ok = GetOverlappedResult(fh, &ov, &written, FALSE);
-                    e = ok ? 0 : GetLastError();
-                } else {
-                    /* WAIT_TIMEOUT, or a failed wait (its own error is the one
-                     * reported): either way cancel, then wait until the kernel
-                     * is done with `ov` and `buf`. */
-                    DWORD wait_err = wr == WAIT_TIMEOUT ? 0 : GetLastError();
-                    if (wr != WAIT_TIMEOUT && wait_err == 0) wait_err = ERROR_GEN_FAILURE;
-                    (void)CancelIoEx(fh, &ov);
-                    ok = GetOverlappedResult(fh, &ov, &written, TRUE);
-                    e = ok ? 0 : GetLastError();
-                    if (!ok && e == ERROR_OPERATION_ABORTED) {
-                        if (wr == WAIT_TIMEOUT) timed_out = 1;
-                        else e = wait_err;
-                    }
-                }
-            }
-        }
-        CloseHandle(ov.hEvent);
-        if (!ok && written > 0) ok = TRUE; /* taken before the cancel */
-        if (!ok) {
-            if (timed_out) {
-                set_errf(err_buf, err_cap, PION_IOERR_TIMED_OUT, 0, "pty write timed out after %d ms", (int)timeout_ms);
-            } else {
-                set_win_err(err_buf, err_cap, "WriteFile failed", e);
-            }
-            proc_release(p);
-            return -1;
-        }
-    } else if (!WriteFile(fh, buf, (DWORD)len, &written, NULL)) {
-        set_win_err(err_buf, err_cap, "WriteFile failed", GetLastError());
-        proc_release(p);
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) {
+        set_win_err(err_buf, err_cap, "CreateEventW failed", GetLastError());
+        io_release(p, 1);
         return -1;
     }
-    proc_release(p);
+    BOOL ok = WriteFile(fh, buf, (DWORD)len, &written, &ov);
+    DWORD e = ok ? 0 : GetLastError();
+    int timed_out = 0;
+    if (!ok && e == ERROR_IO_PENDING) {
+        DWORD wr = wait_or_close(ov.hEvent, p->stdin_close_evt,
+                                 timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        DWORD failure = wr == WAIT_FAILED ? GetLastError() : ERROR_OPERATION_ABORTED;
+        if (wr != WAIT_OBJECT_0) (void)CancelIoEx(fh, &ov);
+        ok = GetOverlappedResult(fh, &ov, &written, TRUE);
+        e = ok ? 0 : GetLastError();
+        if (e == ERROR_OPERATION_ABORTED) {
+            timed_out = wr == WAIT_TIMEOUT;
+            e = failure;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    if (!ok && written > 0) ok = TRUE; /* taken before the cancel */
+    if (!ok) {
+        if (timed_out) {
+            set_errf(err_buf, err_cap, PION_IOERR_TIMED_OUT, 0, "pty write timed out after %d ms", (int)timeout_ms);
+        } else {
+            set_win_err(err_buf, err_cap, "WriteFile failed", e);
+        }
+        io_release(p, 1);
+        return -1;
+    }
+    io_release(p, 1);
     return (int32_t)written;
 }
 
-int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
+int32_t pion_proc_write(int64_t h, const uint8_t *buf, int32_t len,
                         char *err_buf, int32_t err_cap) {
     return pion_proc_write_timeout(h, buf, len, -1, err_buf, err_cap);
 }
 
-void pion_proc_close_stdin(void *h) {
+void pion_proc_close_stdin(int64_t h) {
     PionProc *p = slot_acquire(h);
     if (!p) return;
     EnterCriticalSection(&p->cs);
-    HANDLE fh = p->is_pty ? NULL : p->h_stdin;
-    if (!p->is_pty) p->h_stdin = NULL;
+    if (!p->is_pty) {
+        close_input(p);
+        finish_close(p);
+    }
     LeaveCriticalSection(&p->cs);
-    if (fh) CloseHandle(fh);
     proc_release(p);
 }
 
-int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
+int32_t pion_proc_pty_resize(int64_t h, int32_t cols, int32_t rows,
                              char *err_buf, int32_t err_cap) {
     if (cols <= 0 || rows <= 0 || cols > 32767 || rows > 32767) {
         set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
@@ -1588,7 +1650,7 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
     if (!p) { set_err(err_buf, err_cap, BADARG, "pty handle is closed"); return -1; }
 
     EnterCriticalSection(&p->cs);
-    PionHPCON hpc = p->is_pty ? p->h_pty : NULL;
+    PionHPCON hpc = p->is_pty && !p->closed ? p->h_pty : NULL;
     LeaveCriticalSection(&p->cs);
 
     if (!hpc || !g_resize_conpty) {
@@ -1608,7 +1670,7 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
     return 0;
 }
 
-int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_code,
+int32_t pion_proc_wait(int64_t h, int32_t block, int32_t *out_kind, int32_t *out_code,
                        char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
@@ -1624,7 +1686,12 @@ int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_c
     HANDLE h_proc = p->h_proc;
     LeaveCriticalSection(&p->cs);
 
-    DWORD wr = WaitForSingleObject(h_proc, block ? INFINITE : 0);
+    DWORD wr = wait_or_close(h_proc, p->close_evt, block ? INFINITE : 0);
+    if (wr == WAIT_OBJECT_0 + 1) {
+        set_err(err_buf, err_cap, BADARG, "process handle is closed");
+        proc_release(p);
+        return -1;
+    }
     if (wr == WAIT_TIMEOUT) {
         proc_release(p);
         return 0;
@@ -1649,7 +1716,7 @@ int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_c
     return 1;
 }
 
-int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_signal_tree(int64_t h, int32_t force, char *err_buf, int32_t err_cap) {
     (void)force;
     PionProc *p = slot_acquire(h);
     if (!p) return 0;
@@ -1682,7 +1749,7 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
  * console Ctrl+Break to the child's process group, which needs
  * `new_process_group` and a console shared with the child; signal 0 checks
  * nothing (Ok); everything else is Unsupported. */
-int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_signal_tree_sig(int64_t h, int32_t sig, char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
     EnterCriticalSection(&p->cs);
@@ -1721,9 +1788,9 @@ int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t e
     return rc;
 }
 
-void pion_proc_close(void *h) {
+void pion_proc_close(int64_t h) {
     ensure_init();
-    uintptr_t raw = (uintptr_t)h;
+    uint64_t raw = (uint64_t)h;
     if (raw == 0) return;
     uint32_t idx1 = (uint32_t)(raw & 0xFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)raw >> 16);
@@ -1742,43 +1809,11 @@ void pion_proc_close(void *h) {
     if (!p) return;
 
     EnterCriticalSection(&p->cs);
-    HANDLE h_in = p->h_stdin; p->h_stdin = NULL;
-    HANDLE h_out = p->h_stdout; p->h_stdout = NULL;
-    HANDLE h_err = p->h_stderr; p->h_stderr = NULL;
-    HANDLE h_job = p->h_job; p->h_job = NULL;
-    HANDLE h_proc = p->h_proc; p->h_proc = NULL;
-    PionHPCON h_pty = p->h_pty; p->h_pty = NULL;
-    int keep_tree = p->keep_tree_on_close;
+    p->closed = 1;
+    SetEvent(p->close_evt);
+    close_input(p);
+    finish_close(p);
     LeaveCriticalSection(&p->cs);
-
-    /* keep_tree_on_close: the job lets its processes live past this handle
-     * (POSIX `child_close` never signals the group either): its limits are
-     * read, the kill-on-close bit alone taken off, and written back. When
-     * that fails, closing the handle would end the very tree the caller asked
-     * to keep: the handle is left open (the job then ends with this process,
-     * as it would have without the option). */
-    int keep_job_open = 0;
-    if (h_job && keep_tree) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
-        memset(&info, 0, sizeof(info));
-        if (QueryInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
-            info.BasicLimitInformation.LimitFlags &= ~(DWORD)JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if (!SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info)))
-                keep_job_open = 1;
-        } else {
-            keep_job_open = 1;
-        }
-    }
-
-    /* Close host pipe ends before ClosePseudoConsole so conhost.exe cannot
-     * deadlock trying to flush an unread output buffer on Windows < 11 26100. */
-    if (h_in) CloseHandle(h_in);
-    if (h_out) CloseHandle(h_out);
-    if (h_err) CloseHandle(h_err);
-    if (h_pty && g_close_conpty) g_close_conpty(h_pty);
-    if (h_job && !keep_job_open) CloseHandle(h_job);
-    if (h_proc) CloseHandle(h_proc);
-
     proc_release(p);
 }
 
@@ -2057,7 +2092,18 @@ int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     return -1;
 }
 
-int32_t pion_proc_test_job_query(void *h, int32_t what) {
+/* Test hook: wait for a read to hold its stream before closing. */
+int32_t pion_proc_test_reading(int64_t h) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return 0;
+    EnterCriticalSection(&p->cs);
+    int reading = p->readers != 0;
+    LeaveCriticalSection(&p->cs);
+    proc_release(p);
+    return reading;
+}
+
+int32_t pion_proc_test_job_query(int64_t h, int32_t what) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     EnterCriticalSection(&p->cs);
@@ -2161,10 +2207,10 @@ int32_t pion_proc_test_getpgid(void) {
  * completing immediately cannot starve the others or the deadline. */
 static void comm_close_stdin(PionProc *p) {
     EnterCriticalSection(&p->cs);
-    HANDLE fh = p->h_stdin;
-    p->h_stdin = NULL;
+    p->writers--;
+    close_input(p);
+    finish_close(p);
     LeaveCriticalSection(&p->cs);
-    if (fh) CloseHandle(fh);
 }
 
 static int comm_append(uint8_t **data, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
@@ -2286,7 +2332,7 @@ static void comm_collect(PionComm *c, int s, BOOL wait) {
     comm_finish(c, s, ok, got, e);
 }
 
-int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
+int32_t pion_proc_communicate(int64_t h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
                               int64_t max_bytes, void *slots, char *err_buf, int32_t err_cap) {
     if (!slots || in_len < 0 || (in_len > 0 && !in)) {
         set_err(err_buf, err_cap, BADARG, "invalid communicate arguments");
@@ -2310,26 +2356,23 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     c.err_cap = err_cap;
     EnterCriticalSection(&p->cs);
     int is_pty = p->is_pty;
-    int in_ovl = p->stdin_ovl;
     c.fh[0] = p->h_stdout;
     c.fh[1] = p->h_stderr;
-    c.fh[2] = p->h_stdin;
+    c.fh[2] = p->stdin_closed ? NULL : p->h_stdin;
     /* kill_group_on_reap: the process handle joins the wait; once it is
      * signalled the exit is recorded (record_exit ends the rest of the Job
      * Object, which closes the pipe ends its members held) and the outputs
      * are read on to EOF (see proc_posix.c). */
     HANDLE watch_proc = (p->kill_group_on_reap && !p->reaped) ? p->h_proc : NULL;
+    if (is_pty || p->closed) {
+        LeaveCriticalSection(&p->cs);
+        set_err(err_buf, err_cap, BADARG, is_pty ? "communicate does not apply to a PTY child" : "process handle is closed");
+        proc_release(p);
+        return -1;
+    }
+    p->readers++;
+    if (c.fh[2]) p->writers++;
     LeaveCriticalSection(&p->cs);
-    if (is_pty) {
-        set_err(err_buf, err_cap, BADARG, "communicate does not apply to a PTY child");
-        proc_release(p);
-        return -1;
-    }
-    if (c.fh[2] && !in_ovl) {
-        set_err(err_buf, err_cap, BADARG, "communicate needs a stdin pipe made by child_spawn / start");
-        proc_release(p);
-        return -1;
-    }
     for (int s = 0; s < 3; s++) c.done[s] = c.fh[s] == NULL;
     if (!c.done[2] && in_len == 0) {
         comm_close_stdin(p);
@@ -2353,6 +2396,12 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         }
     }
     while (c.rc == 1 && (!c.done[0] || !c.done[1] || !c.done[2])) {
+        if (WaitForSingleObject(p->close_evt, 0) == WAIT_OBJECT_0 ||
+            (!c.done[2] && WaitForSingleObject(p->stdin_close_evt, 0) == WAIT_OBJECT_0)) {
+            set_err(err_buf, err_cap, BADARG, "process stream closed");
+            c.rc = -1;
+            break;
+        }
         if (timeout_ms >= 0 && GetTickCount64() >= deadline) {
             c.rc = PION_PROC_COMM_TIMEOUT;
             break;
@@ -2377,8 +2426,8 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             if (!c.done[s] && !c.pending[s]) progressed |= comm_start(&c, s);
         }
         if (c.rc != 1) break;
-        HANDLE waits[4];
-        int map[4];
+        HANDLE waits[6];
+        int map[6];
         DWORD nw = 0;
         for (int s = 0; s < 3; s++) {
             if (c.pending[s]) {
@@ -2390,6 +2439,12 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         if (watch_proc) {
             waits[nw] = watch_proc;
             map[nw++] = 3;
+        }
+        waits[nw] = p->close_evt;
+        map[nw++] = 4;
+        if (!c.done[2]) {
+            waits[nw] = p->stdin_close_evt;
+            map[nw++] = 4;
         }
         /* After immediate progress only collect what has already completed
          * (0 ms), so a stream that keeps completing at once never keeps
@@ -2414,6 +2469,11 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         }
         if (w >= WAIT_OBJECT_0 + nw) {
             set_win_err(err_buf, err_cap, "WaitForMultipleObjects failed", GetLastError());
+            c.rc = -1;
+            break;
+        }
+        if (map[w - WAIT_OBJECT_0] == 4) {
+            set_err(err_buf, err_cap, BADARG, "process stream closed");
             c.rc = -1;
             break;
         }
@@ -2455,8 +2515,8 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         if (s < 2) free(c.chunk[s]);
         if (c.ev[s]) CloseHandle(c.ev[s]);
     }
-    comm_close_stdin(p);
-    proc_release(p);
+    if (!c.done[2]) comm_close_stdin(p);
+    io_release(p, 0);
     memcpy((uint8_t *)slots + 32, &c.off, 8);
     if (c.rc == -1) {
         free(c.data[0]);
@@ -2483,7 +2543,7 @@ void pion_proc_free_buf(void *buf) {
 }
 
 /* ---- Waiting for our own child with a timeout (see the POSIX file) ---- */
-int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
+int32_t pion_proc_wait_timeout(int64_t h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
                                char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
@@ -2492,7 +2552,12 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
     HANDLE h_proc = p->h_proc;
     LeaveCriticalSection(&p->cs);
     if (!reaped) {
-        DWORD wr = WaitForSingleObject(h_proc, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        DWORD wr = wait_or_close(h_proc, p->close_evt, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        if (wr == WAIT_OBJECT_0 + 1) {
+            set_err(err_buf, err_cap, BADARG, "process handle is closed");
+            proc_release(p);
+            return -1;
+        }
         if (wr == WAIT_TIMEOUT) {
             proc_release(p);
             return 0;
@@ -2518,7 +2583,7 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
 
 /* ---- child_terminate's waits (see the POSIX file): Windows has no zombies;
  * these wait on the process handle without recording the child as reaped. */
-int32_t pion_proc_reaped(void *h, int32_t *out_kind, int32_t *out_code) {
+int32_t pion_proc_reaped(int64_t h, int32_t *out_kind, int32_t *out_code) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     EnterCriticalSection(&p->cs);
@@ -2532,7 +2597,7 @@ int32_t pion_proc_reaped(void *h, int32_t *out_kind, int32_t *out_code) {
     return done ? 1 : 0;
 }
 
-int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+int32_t pion_proc_wait_exit_noreap(int64_t h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
     EnterCriticalSection(&p->cs);
@@ -2541,7 +2606,12 @@ int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, i
     LeaveCriticalSection(&p->cs);
     int32_t rc = 1;
     if (!reaped) {
-        DWORD wr = WaitForSingleObject(h_proc, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        DWORD wr = wait_or_close(h_proc, p->close_evt, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        if (wr == WAIT_OBJECT_0 + 1) {
+            set_err(err_buf, err_cap, BADARG, "process handle is closed");
+            proc_release(p);
+            return -1;
+        }
         if (wr == WAIT_TIMEOUT) {
             rc = 0;
         } else if (wr != WAIT_OBJECT_0) {
@@ -2558,7 +2628,7 @@ int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, i
  * (pion_os_signal_handles in std/os/csrc/os_win.c; 0 = none), lowest index
  * first, so a child exit is reported before a signal. */
 /* See the POSIX file. */
-int32_t pion_proc_term_mark(void *h, int32_t set) {
+int32_t pion_proc_term_mark(int64_t h, int32_t set) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     EnterCriticalSection(&p->cs);
@@ -2569,19 +2639,20 @@ int32_t pion_proc_term_mark(void *h, int32_t set) {
     return was;
 }
 
-int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_h, int64_t notify_h,
+int32_t pion_proc_wait_event(int64_t h, int32_t timeout_ms, int64_t term_h, int64_t notify_h,
                              int32_t *out_kind, int32_t *out_code, char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
     if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
     EnterCriticalSection(&p->cs);
     HANDLE h_proc = p->h_proc;
     LeaveCriticalSection(&p->cs);
-    HANDLE hs[3];
-    int what[3];
+    HANDLE hs[4];
+    int what[4];
     DWORD n = 0;
     hs[n] = h_proc; what[n++] = 1;
     if (term_h) { hs[n] = (HANDLE)(intptr_t)term_h; what[n++] = 2; }
     if (notify_h) { hs[n] = (HANDLE)(intptr_t)notify_h; what[n++] = 3; }
+    hs[n] = p->close_evt; what[n++] = -1;
     DWORD wr = WaitForMultipleObjects(n, hs, FALSE, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
     proc_release(p);
     if (wr == WAIT_TIMEOUT) return 0;
@@ -2590,6 +2661,7 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_h, int64_
         return -1;
     }
     int ev = what[wr - WAIT_OBJECT_0];
+    if (ev == -1) set_err(err_buf, err_cap, BADARG, "process handle is closed");
     if (ev != 1) return ev;
     return pion_proc_wait_timeout(h, 0, out_kind, out_code, err_buf, err_cap);
 }
