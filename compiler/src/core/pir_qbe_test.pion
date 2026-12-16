@@ -6497,3 +6497,46 @@ test "dense constant lookup widens enum tags and keeps dynamic defaults lazy" {
     }
   }
 }
+
+///|
+/// The last use of each read precedes hundreds of unrelated nodes. The
+/// match itself is also larger than the old 256-node scan budget.
+test "flat tuple projections in a large loop stay unboxed" {
+  let sb = StringBuilder()
+  sb.write_string("enum JsonVal {\n")
+  for k in 0..<32 {
+    sb.write_string("  Case\{k}(Int)\n")
+  }
+  sb.write_string("}\n")
+  sb.write_string(
+    #|fn combine(x : JsonVal, y : JsonVal) -> Int {
+    #|  match x { Case0(v) => v; _ => match y { Case1(w) => w; _ => 0 } }
+    #|}
+    #|pub fn project(a : Array[(String, JsonVal)], b : Array[(String, JsonVal)]) -> Int {
+    #|  let mut n = 0
+    #|  for i in 0..<a.length() {
+    #|    let len = a[i].0.length()
+    #|    let key = a[i].0
+    #|    if len > 0 && a[i].0 == b[i].0 { n = n + key.length() }
+    #|    n = n + combine(a[i].1, b[i].1)
+    #|    match a[i].1 {
+    #|
+  )
+  for k in 0..<32 {
+    sb.write_string("      Case\{k}(v) => { n = n + v + len + \{k} + i }\n")
+  }
+  sb.write_string("    }\n")
+  for k in 0..<80 {
+    sb.write_string("    n = n + i + \{k}\n")
+  }
+  sb.write_string("  }\n  n\n}\n")
+  let cr = check_source_files_full("proj", ["proj.pion"], [sb.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target).ssa
+      let body = pir_test_extract_fn_ssa(ssa, "fn_project(")
+      assert_true(body.length() > 0 && !body.contains("$pion_alloc_uninit"), body)
+    }
+  }
+}

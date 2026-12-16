@@ -6136,22 +6136,38 @@ fn pir_emit_stmts_seq(
           match pir_flat_elem_tys(g, l_elem_ty(l_expr_ty(pir_arg_expr(args[0])))) {
             Some(ftys) => {
               let stride = ftys.length() * 8
-              if i + 1 < limit {
+              let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
+              if i + 1 < limit && last_u == i + 1 {
                 match stmts[i + 1] {
                   // `let (a, b) = arr[i]`: bind straight from the element slots (0 `flat_unbox`).
-                  LSLetTuple(names, tys, LVar(vn, _)) if vn == tmp && names.length() == ftys.length() && tys.length() == ftys.length() &&
-                    pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
+                  LSLetTuple(names, tys, LVar(vn, _)) if vn == tmp && names.length() == ftys.length() && tys.length() == ftys.length() => {
                     let arr_temps : Array[(String, Ty)] = []
                     qbe_pir_bind_tuple_slots(pe, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps), ftys, names, tys)
                     pir_drop_temps(pe, arr_temps)
                     did_flat_peep = true
                     i = i + 2
                   }
+                  // The destination may alias the source. Snapshot before
+                  // push grows the buffer and invalidates the source address.
+                  LSCall("", _, CBuiltin("Pion.Array.push"), pargs, outs, false, _) if
+                    pargs.length() == 2 && outs.length() == 0 =>
+                    match (pargs[0], pargs[1]) {
+                      (AVal(dst), AVal(LVar(vn, _))) if vn == tmp && !l_expr_mentions(dst, tmp) => {
+                        let temps : Array[(String, Ty)] = []
+                        let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, temps)
+                        let av = pir_emit_expr_borrowed(pe, dst, temps)
+                        let vals = qbe_emit_flat_load_slots_rc(g, ep, ftys, true, av.reg)
+                        qbe_emit_flat_push(g, av.reg, ftys, vals, "")
+                        pir_drop_temps(pe, temps)
+                        did_flat_peep = true
+                        i = i + 2
+                      }
+                      _ => ()
+                    }
                   LSCall(_, _, CBuiltin(sb2), sargs2, _, false, _) if (
                     sb2 == "Pion.Array.set" || sb2 == "Pion.FixedArray.set"
                   ) &&
-                    sargs2.length() == 3 &&
-                    pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 =>
+                    sargs2.length() == 3 =>
                     match (sargs2[0], sargs2[1], sargs2[2]) {
                       (AVal(darr), AVal(didx), AVal(LVar(vn, _))) if vn == tmp &&
                         !l_expr_mentions(darr, tmp) &&
@@ -6167,18 +6183,19 @@ fn pir_emit_stmts_seq(
               }
               if !did_flat_peep {
                 if i + 1 < limit {
-                  let next_ok = (match stmts[i + 1] {
+                  let next_ok = last_u == i + 1 && (match stmts[i + 1] {
                       LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
                         pir_collect_field_uses_expr(ce, tmp, None, [])
+                      LSCall(_, _, _, _, _, _, _) | LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) =>
+                        pir_collect_field_uses_stmt(stmts[i + 1], tmp, Map([]), [PIR_FIELD_USE_VISIT_BUDGET])
                       _ => false
-                    }) &&
-                    pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0
+                    })
                   // Release any slot pin immediately after the adjacent projection.
                   let slot_pins : Array[String] = []
                   if next_ok && borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), slot_pins) == Approve {
                     let arr_temps : Array[(String, Ty)] = []
                     let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
-                    let is_next_ret = match stmts[i + 1] { LSReturn(_) => true; _ => false }
+                    let is_next_ret = match stmts[i + 1] { LSReturn(_) | LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) => true; _ => false }
                     if is_next_ret && arr_temps.length() > 0 && pe.rc_scopes.length() > 0 {
                       let mut ti = 0
                       while ti < arr_temps.length() {
@@ -6215,7 +6232,11 @@ fn pir_emit_stmts_seq(
               if !did_flat_peep {
                 let used_fields : Map[String, Bool] = Map([])
                 let budget : Array[Int] = [PIR_FIELD_USE_VISIT_BUDGET]
-                if pir_collect_field_uses_block(stmts, i + 1, tail, tmp, used_fields, budget) {
+                // Charge only the live range. A dead read still evaluates
+                // its operands and bounds check, but loads no fields.
+                let in_tail = last_u == stmts.length()
+                let end_idx = if in_tail { last_u } else { last_u + 1 }
+                if last_u < 0 || pir_collect_field_uses_block(stmts, i + 1, end_idx, if in_tail { tail } else { None }, tmp, used_fields, budget) {
                   let arr_temps : Array[(String, Ty)] = []
                   let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
                   let fnames = qbe_flat_elem_names(g, flat_ty)
