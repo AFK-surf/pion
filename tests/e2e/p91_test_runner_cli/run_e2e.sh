@@ -176,6 +176,14 @@ if "$PIONC" test --deps -p app --json "$TMP_DIR/sp/app" > "$TMP_DIR/sp/m2.out" 2
   exit 1
 fi
 grep -q "mutually exclusive" "$TMP_DIR/sp/m2.out"
+for flag in --only-pkg --no-deps; do
+  rc=0
+  out=$("$PIONC" test -p app "$flag" --json "$TMP_DIR/sp/app" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && printf '%s\n' "$out" | grep -Fq -- "--no-deps and --package are mutually exclusive (hint: use '-p <pkg>' alone to test one workspace package, or run 'pionc test --only-pkg <dir>' without '-p')" || {
+    echo "FAIL: test -p app $flag: rc=$rc $out" >&2
+    exit 1
+  }
+done
 echo "(a)-(b) single-pkg default, deps_skipped, --deps & aliases -> OK"
 
 # ----------------------------------------------------------------------------

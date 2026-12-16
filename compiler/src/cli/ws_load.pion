@@ -5652,8 +5652,12 @@ fn drv_git_dep_dir(
     } else {
       "; required by " + drv_join_char(ctx.load_chain, " -> ") + " -> " + dep.name
     }
+    // Resolution stops at the first unpinned edge. Only this package is
+    // known to differ; the unfinished graph cannot establish extra pins.
+    let kind = if drv_lock_by_name(ctx.old_lock).contains(pkg_name) { "changed" } else { "missing" }
     return Err(
-      "git dependency `" + dep.name + "` is not locked in pion.lock" + reason + path + chain + ")",
+      "git dependency `" + dep.name + "` is not locked in pion.lock" +
+      reason + path + chain + ")" + drv_lock_bucket(kind, [pkg_name]),
     )
   }
   if rev.length() > 0 && !lock_is_hex_oid(rev) {
@@ -7029,6 +7033,63 @@ fn drv_annotate_split_pkg_diags(
 }
 
 ///|
+fn drv_lock_by_name(entries : Array[LockEntry]) -> Map[String, Array[LockEntry]] {
+  let groups : Map[String, Array[LockEntry]] = Map([])
+  for e in entries {
+    let name = lock_entry_pkg_name(e)
+    match groups.get(name) {
+      Some(group) => group.push(e)
+      None => groups.set(name, [e])
+    }
+  }
+  groups
+}
+
+///|
+fn drv_lock_bucket(label : String, names : Array[String]) -> String {
+  if names.length() == 0 {
+    return ""
+  }
+  drv_sort_strings(names)
+  let more = names.length() - 5
+  while names.length() > 5 {
+    let _ = names.pop()
+  }
+  let tail = if more > 0 { " (+" + more.to_string() + " more)" } else { "" }
+  "; " + label + ": " + drv_join_char(names, ", ") + tail
+}
+
+///|
+/// Compare all pins of each real package together: aliases may share a pin,
+/// and the same package may be locked at several refs.
+fn drv_lock_diff(parsed : Array[LockEntry], resolved : Array[LockEntry]) -> String {
+  let before = drv_lock_by_name(parsed)
+  let after = drv_lock_by_name(resolved)
+  let missing : Array[String] = []
+  let extra : Array[String] = []
+  let changed : Array[String] = []
+  let old_names = before.keys()
+  for name in old_names {
+    if !after.contains(name) {
+      extra.push(name)
+    }
+  }
+  let new_names = after.keys()
+  for name in new_names {
+    match before.get(name) {
+      None => missing.push(name)
+      Some(pins) =>
+        if !lock_entries_equiv(pins, after.get(name).unwrap_or([])) {
+          changed.push(name)
+        }
+    }
+  }
+  drv_lock_bucket("missing", missing) +
+  drv_lock_bucket("extra", extra) +
+  drv_lock_bucket("changed", changed)
+}
+
+///|
 fn drv_load_workspace_core_ex(
   world : World,
   root_dir : String,
@@ -7590,15 +7651,16 @@ fn drv_load_workspace_core_ex(
     let new_text = format_pion_lock(final_lock)
     if locked || offline {
       if !sem_same {
+        let diff = drv_lock_diff(parsed_lock, final_lock)
         if locked {
           return Err(
             "pion.lock is out of date (run without --locked to update " +
             lock_path +
-            ")",
+            ")" + diff,
           )
         }
         return Err(
-          "pion.lock would be modified in --offline mode (" + lock_path + ")",
+          "pion.lock would be modified in --offline mode (" + lock_path + ")" + diff,
         )
       }
     } else if !no_write_lock && new_text != old_text && !sem_same {

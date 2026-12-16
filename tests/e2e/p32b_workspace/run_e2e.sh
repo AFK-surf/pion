@@ -90,21 +90,57 @@ wf > "$ENTRY/mid/src/lib.pion" <<'EOF'
 import "dep" as dep
 pub fn value() -> Int { dep::bump(1) }
 EOF
-for mode in --locked --offline; do
-  if err=$("$PIONC" check "$mode" "$ENTRY" 2>&1); then
-    echo "FAIL: check $mode accepted missing lock" >&2
-    exit 1
-  fi
-  prefix='git dependency `dep` is not locked in pion.lock'
-  if [ "$mode" = --offline ]; then
-    prefix="$prefix and --offline prevents fetching"
-  fi
-  for want in "$prefix" "$ENTRY/pion.lock" 'required by entry -> mid -> dep)'; do
-    printf '%s\n' "$err" | grep -Fq -- "$want" || { echo "FAIL: missing $want in $err" >&2; exit 1; }
+# Verify the exact text and JSON message, including the original dependency chain.
+check_lock_error() {
+  for mode in --locked --offline; do
+    if [ "$1" = extra ]; then
+      if [ "$mode" = --locked ]; then
+        msg="pion.lock is out of date (run without --locked to update $ENTRY/pion.lock)"
+      else
+        msg="pion.lock would be modified in --offline mode ($ENTRY/pion.lock)"
+      fi
+    else
+      msg='git dependency `dep` is not locked in pion.lock'
+      if [ "$mode" = --locked ]; then
+        msg="$msg (re-run without --locked to update $ENTRY/pion.lock"
+      else
+        msg="$msg and --offline prevents fetching (lockfile: $ENTRY/pion.lock"
+      fi
+      msg="$msg; required by entry -> mid -> dep)"
+    fi
+    msg="$msg; $1: $2"
+    for opt in '' --json; do
+      rc=0
+      err=$("$PIONC" check "$mode" $opt "$ENTRY" 2>&1) || rc=$?
+      want="error: $msg"
+      if [ "$opt" = --json ]; then
+        want="{\"ok\":false,\"error\":\"$msg\"}"
+      fi
+      [ "$rc" = 1 ] && [ "$err" = "$want" ] || {
+        echo "FAIL: check $mode $opt expected $want, got rc=$rc $err" >&2
+        exit 1
+      }
+    done
   done
-done
+}
+check_lock_error missing ext_aux
 "$PIONC" fetch "$ENTRY" >/dev/null
 "$PIONC" check --locked --offline "$ENTRY" >/dev/null
+cp "$ENTRY/pion.lock" "$ENTRY/original.lock"
+sed 's/^git = .*/git = "file:\/\/other"/' "$ENTRY/original.lock" > "$ENTRY/pion.lock"
+check_lock_error changed ext_aux
+cp "$ENTRY/original.lock" "$ENTRY/pion.lock"
+# Extra package names are sorted and counted once, even with duplicate entries.
+for name in zeta beta alpha gamma eta delta beta; do
+  wf >> "$ENTRY/pion.lock" <<EOF
+[[package]]
+name = "$name"
+git = "file://other"
+rev = "$AUX_REV"
+EOF
+done
+check_lock_error extra 'alpha, beta, delta, eta, gamma (+1 more)'
+mv "$ENTRY/original.lock" "$ENTRY/pion.lock"
 
 # 2. Build a virtual multi-package workspace: packages/core, packages/ui, cmd/app.
 WS="$TMP_DIR/ws"
