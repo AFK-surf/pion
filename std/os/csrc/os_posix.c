@@ -931,7 +931,14 @@ static int malloc_env_chosen(const char *env, const char *tunable) {
     const char *v = getenv(env);
     if (v && v[0]) return 1;
     const char *t = getenv("GLIBC_TUNABLES");
-    return t && strstr(t, tunable) != NULL;
+    size_t len = strlen(tunable);
+    while (t) {
+        if (strncmp(t, tunable, len) == 0 &&
+            (t[len] == '=' || t[len] == ':' || t[len] == '\0')) return 1;
+        t = strchr(t, ':');
+        if (t) ++t;
+    }
+    return 0;
 }
 
 static int tune_one(int32_t value, const char *env, const char *tunable, int param) {
