@@ -10015,6 +10015,68 @@ echo "  [Wave P3] Wasm32 Plugin ABI, --wasm-trap-panic, #wasm_import & CAS matri
 P3_DIR="$TMP_DIR/wave_p3"
 mkdir -p "$P3_DIR/ws/hostlib/src" "$P3_DIR/ws/plugin/src"
 
+# Static closure slots may share a function body, never an object address.
+cat > "$P3_DIR/compact.pion" <<'PION'
+fn named(x : Int) -> Int { x + 12 }
+
+pub extern "C" fn compact_probe(x : Int) -> Int {
+  let fs : Array[(Int) -> Int] = [
+    fn(v : Int) -> Int { v },
+    fn(v : Int) -> Int { v },
+    fn(v : Int) -> Int { v + 2 },
+    fn(v : Int) -> Int { v + 3 },
+    fn(v : Int) -> Int { v + 4 },
+    fn(v : Int) -> Int { v + 5 },
+    fn(v : Int) -> Int { v + 6 },
+    fn(v : Int) -> Int { v + 7 },
+    fn(v : Int) -> Int { v + 8 },
+    fn(v : Int) -> Int { v + 9 },
+    fn(v : Int) -> Int { v + 10 },
+    fn(v : Int) -> Int { v + 11 },
+    named, named,
+    fn(v : Int) -> Int { v + 12 },
+    fn(v : Int) -> Int { v + 13 },
+    fn(v : Int) -> Int { v + 14 },
+    fn(v : Int) -> Int { v + 15 },
+    fn(v : Int) -> Int { v + 16 },
+    fn(v : Int) -> Int { v + 17 },
+    fn(v : Int) -> Int { v + 18 },
+    fn(v : Int) -> Int { v + 19 },
+  ]
+  if physical_equal(fs[0], fs[1]) || !physical_equal(fs[0], fs[0]) ||
+    !physical_equal(fs[12], fs[13]) {
+    return -1
+  }
+  let mut sum = 0
+  for f in fs {
+    sum = sum + f(x)
+  }
+  sum
+}
+PION
+"$PIONC" build --target wasm32 --wasm-plugin --no-main --wasm-names \
+  "$P3_DIR/compact.pion" -o "$P3_DIR/compact.wasm"
+node - "$P3_DIR/compact.wasm" <<'JS'
+const assert = require("node:assert/strict");
+const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[2]));
+assert.equal(WebAssembly.Module.imports(mod).length, 0);
+assert.equal(WebAssembly.Module.customSections(mod, "name").length, 1);
+const { compact_probe, memory } = new WebAssembly.Instance(mod, {}).exports;
+// All 20 static headers are already fully restored before the first call.
+const words = new BigUint64Array(memory.buffer);
+let headers = 0;
+for (let i = 0; i + 3 < words.length; i++) {
+  if (words[i + 1] !== 0x0003000600000001n) continue;
+  assert.equal(words[i], 0n);
+  assert.equal(words[i + 2], 0n);
+  assert.ok(words[i + 3] > 0n && words[i + 3] <= 65535n);
+  headers++;
+}
+assert.equal(headers, 20);
+assert.equal(compact_probe(0), 213);
+assert.equal(compact_probe(7), 367);
+JS
+
 # 1. CLI fail-closed checks
 if "$PIONC" build --wasm-plugin "$P2_DIR/p2_all_fp.pion" -o "$P3_DIR/bad_nat.out" >/dev/null 2>&1; then
   echo "FAIL: --wasm-plugin without --target wasm32 must fail" >&2

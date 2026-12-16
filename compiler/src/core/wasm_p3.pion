@@ -2309,9 +2309,10 @@ fn wasm_build_start_body(
   table_addr : Int,
   table_end : Int,
   dst_base : Int,
+  closure_head : Int,
 ) -> Array[Int] {
   let body : Array[Int] = []
-  if unpack_strs {
+  if unpack_strs || closure_head != 0 {
     // 6 i32 locals: 0=src/ctl, 1=dst/pages, 2=len, 3=shift, 4=byte, 5=end
     body.push(0x01)
     body.push(0x06)
@@ -2412,6 +2413,9 @@ fn wasm_build_start_body(
     body.push(0x0C); body.push(0x01)
     body.push(0x0B) // end if
     body.push(0x0B) // end outer loop
+  }
+  if closure_head != 0 {
+    wasm_unpack_closures(body, closure_head)
   }
   body.push(0x0B) // end func
   body
@@ -9391,18 +9395,6 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   if helper_errs.length() > 0 {
     return Err(helper_errs[0])
   }
-  if need_wasm_start_fn {
-    code_bodies.push(
-      wasm_build_start_body(
-        abi_imp_idx,
-        needs_slab_init,
-        use_packed_strs,
-        packed_table_addr,
-        packed_table_end,
-        packed_str_dst_base,
-      ),
-    )
-  }
   on_stage("wasm_builtins(n=" + code_bodies.length().to_string() + ")")
 
   // 6. Materialize static data bytes:
@@ -9493,6 +9485,23 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       }
       wasm_push_bytes(data_bytes, packed_table_blob)
       pos = pos + packed_table_blob.length()
+    }
+  }
+
+  let (closure_head, data_spans) = wasm_pack_closures(regular_datas, ctx, data_bytes)
+  if need_wasm_start_fn || closure_head != 0 {
+    let start_body = wasm_build_start_body(
+      abi_imp_idx, needs_slab_init, use_packed_strs,
+      packed_table_addr, packed_table_end, packed_str_dst_base, closure_head,
+    )
+    if need_wasm_start_fn {
+      code_bodies.push(start_body)
+    } else {
+      // Append a new start after user functions so no call index grows.
+      packed_start_fn_idx = num_imports + internal_sig_idxs.length()
+      internal_sig_idxs.push(wasm_intern_sig(ctx, [], WASM_TY_VOID))
+      def_func_names.push("__pion_wasm_start")
+      user_code_bodies.push(wasm_int_array_to_bytes(start_body))
     }
   }
 
@@ -9720,7 +9729,6 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     sec10_total_len = 1 + wasm_u32_len(sec10_payload_len) + sec10_payload_len
   }
 
-  let data_spans = wasm_data_spans(data_bytes)
   let mut sec11_payload_len = wasm_u32_len(data_spans.length())
   let mut sec11_total_len = 0
   for span in data_spans {

@@ -1,0 +1,89 @@
+///|
+test "wasm_compact_exact_layout" {
+  let slots : Map[String, Int] = Map([])
+  let data : Map[String, Int] = Map([])
+  let prefix = "data $__pion_clo_env_a_hdr = align 8 { w 0, w 0, w 1, h 6, h 3, l "
+  let dd = wasm_parse_ssa(prefix + "0, l $f }\n").datas[0]
+  for k in [-1, 0, 1, 65535, 65536] {
+    slots.set("f", k)
+    assert_eq(wasm_closure_slot(dd, slots, data), if k == 1 || k == 65535 { k } else { 0 })
+  }
+  slots.set("f", 1)
+  for tail in ["1, l $f", "0, l $f + 1", "0, l $f, l 0", "0, l 1"] {
+    let bad = wasm_parse_ssa(prefix + tail + " }\n").datas[0]
+    assert_eq(wasm_closure_slot(bad, slots, data), 0)
+  }
+  let named = wasm_parse_ssa(
+    "data $__pion_clo_env_fn_f_hdr = align 8 { w 0, w 0, w 1, h 6, h 32771, l 0, l $f, l $f }\n",
+  ).datas[0]
+  assert_eq(wasm_closure_slot(named, slots, data), 0)
+  data.set("f", 8)
+  assert_eq(wasm_closure_slot(dd, slots, data), 0)
+}
+
+///| Keep the same relocations and addresses, changing only eligibility.
+fn wp_closure_module(prefix : String, count : Int) -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string("function w $f() {\n@entry\n ret 1\n}\n")
+  let mut i = 0
+  while i < count {
+    if i == 8 && count == 16 {
+      sb.write_string("data $gap = align 8 { l 123 }\n")
+      sb.write_string("export function l $gap_addr() {\n@entry\n ret $gap\n}\n")
+    }
+    let id = i.to_string()
+    let sym = "$" + prefix + id + "_hdr"
+    sb.write_string("data " + sym + " = align 8 { w 0, w 0, w 1, h 6, h 3, l 0, l $f }\n")
+    sb.write_string("export function l $get" + id + "() {\n@entry\n ret " + sym + "\n}\n")
+    i = i + 1
+  }
+  emit_wasm_from_ssa_opts(sb.to_string(), false)
+}
+
+///|
+test "wasm_compact_small_module" {
+  let small = wp_closure_module("__pion_clo_env_", 7)
+  wp_assert(small.length() > 8 && wp_bytes_eq(small, wp_closure_module("plain_", 7)), "no start overhead")
+  let large = wp_closure_module("__pion_clo_env_", 12)
+  wp_assert(large.length() > 8 && large.length() < wp_closure_module("plain_", 12).length(), "net savings")
+}
+
+///| Reconstruct the two active descriptors before start. The intervening
+/// data and the bases of both runs must stay at their original offsets.
+test "wasm_compact_linked_runs" {
+  let bs = wp_closure_module("__pion_clo_env_", 16)
+  let mem = Array::make(16 * 32 + 8, 0)
+  let mut p = 8
+  while p < bs.length() {
+    let (len, start) = wp_read_u32(bs, p + 1)
+    if bs[p].to_int() == 11 {
+      let (n, first) = wp_read_u32(bs, start)
+      let mut q = first
+      let mut i = 0
+      while i < n {
+        let (addr, end) = wp_read_u32(bs, q + 2)
+        let (size, src) = wp_read_u32(bs, end + 1)
+        let mut j = 0
+        while j < size {
+          mem[addr - WASM_DATA_BASE + j] = bs[src + j].to_int()
+          j = j + 1
+        }
+        q = src + size
+        i = i + 1
+      }
+    }
+    p = start + len
+  }
+  assert_eq(mem[4], 8)
+  assert_eq(mem[256], 123)
+  assert_eq(mem[264] | (mem[265] << 8) | (mem[266] << 16) | (mem[267] << 24), WASM_DATA_BASE)
+  assert_eq(mem[268], 8)
+  for base in [0, 264] {
+    let mut i = 0
+    while i < 8 {
+      assert_eq(mem[base + 8 + 2 * i], 1)
+      assert_eq(mem[base + 9 + 2 * i], 0)
+      i = i + 1
+    }
+  }
+}
