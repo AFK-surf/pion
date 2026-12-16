@@ -505,6 +505,64 @@ const CHECK_CONTRAST = `(() => {
   return out;
 })()`;
 
+// A nonzero duration on every descendant can animate inherited color one level
+// per frame. Inspect the state change itself, before a later paint can hide it.
+function watchReducedMotion() {
+  const failures = new Set(), seen = new Set();
+  const ink = 'rgb(17, 17, 19)', paper = 'rgb(242, 241, 237)';
+  const check = (button, phase, color, background) => {
+    const key = button.id + ' ' + phase;
+    seen.add(key);
+    for (const el of [button, ...button.querySelectorAll('*')]) {
+      const style = getComputedStyle(el);
+      for (const pseudo of [null, '::before', '::after']) {
+        const s = pseudo ? getComputedStyle(el, pseudo) : style;
+        if (s.transitionProperty !== 'none' && [s.transitionDuration, s.transitionDelay].some(v => v.split(',').some(t => parseFloat(t) !== 0)))
+          failures.add(key + ' transition on ' + el.localName + (pseudo || ''));
+      }
+      if (el.closest('.cp-idle')) continue;
+      if (style.color !== color || (el instanceof SVGElement && style.stroke !== color))
+        failures.add(key + ' stale ' + el.localName + ' ' + style.color + '/' + style.stroke);
+      if (style.visibility !== 'visible' || !Number(style.opacity) || !el.getBoundingClientRect().width)
+        failures.add(key + ' hidden ' + el.localName);
+    }
+    const bg = getComputedStyle(button).backgroundColor;
+    if (bg !== background) failures.add(key + ' background ' + bg);
+  };
+  const arrow = (btn, phase) => {
+    const hover = !btn.disabled && btn.matches(':hover');
+    check(btn, phase, btn.disabled ? 'rgb(98, 98, 105)' : hover ? paper : ink,
+      btn.disabled ? 'rgba(242, 241, 237, 0.52)' : hover ? ink : 'rgba(242, 241, 237, 0.92)');
+  };
+  const observe = (node, attr, fn) => new MutationObserver(fn).observe(node, {attributeFilter:[attr]});
+  for (const btn of document.querySelectorAll('.sw-nav-btn')) {
+    arrow(btn, 'initial');
+    for (const event of ['mouseenter', 'mouseleave']) btn.addEventListener(event, () => arrow(btn, event));
+    observe(btn, 'disabled', () => arrow(btn, btn.disabled ? 'disabled' : 'enabled'));
+  }
+  for (const btn of document.querySelectorAll('.copy-btn, .copy-btn-mini')) {
+    observe(btn, 'class', () => {
+      if (btn.classList.contains('is-copied')) check(btn, 'copied', 'rgb(255, 255, 255)', 'rgb(35, 134, 84)');
+    });
+  }
+  const hero = document.querySelector('#hero-bottom');
+  const theme = () => {
+    const dark = hero.dataset.theme === 'dark';
+    check(hero.querySelector('.hero-ctrl'), hero.dataset.theme, dark ? paper : ink,
+      dark ? 'rgba(18, 18, 22, 0.72)' : 'rgba(242, 241, 237, 0.78)');
+  };
+  theme();
+  observe(hero, 'data-theme', theme);
+  window.motionFailures = () => {
+    for (const id of ['btn-sw-prev', 'btn-sw-next']) {
+      for (const event of ['mouseenter', 'mouseleave']) if (!seen.has(id + ' ' + event)) failures.add(id + ' missed ' + event);
+    }
+    for (const phase of ['btn-sw-prev enabled', 'btn-sw-prev disabled', 'btn-copy copied', 'btn-copy-hand copied', 'btn-explore dark', 'btn-explore light'])
+      if (!seen.has(phase)) failures.add('missing ' + phase);
+    return [...failures];
+  };
+}
+
 async function checkGallery() {
   const pg = await openPage('gallery');
   try {
@@ -530,6 +588,7 @@ async function checkGallery() {
       };
       await stable(() => innerWidth === 1440 && innerHeight === 900 && cards[0].offsetWidth === 520 &&
         [track.clientWidth, cards[0].offsetLeft, cards[1].offsetLeft].join(','));
+      (${watchReducedMotion})();
       next.scrollIntoView({block:'center', behavior:'instant'});
       next.focus({preventScroll:true});
       await stable(() => {
@@ -561,11 +620,17 @@ async function checkGallery() {
     for (const type of ['keyDown', 'keyUp']) {
       await pg.call('Input.dispatchKeyEvent', {type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text:type === 'keyDown' ? String.fromCharCode(13) : ''});
     }
+    const previous = await pg.evaluate(`(async () => {
+      if (!await window.galleryAdvance) throw new Error('Enter scroll timeout');
+      const r = document.querySelector('#btn-sw-prev').getBoundingClientRect();
+      return {x:r.x + r.width / 2, y:r.y + r.height / 2};
+    })()`);
+    await pg.call('Input.dispatchMouseEvent', {type:'mouseMoved', ...previous});
+    await pg.call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
     const iconFails = await pg.evaluate(`(async () => {
       const out = [], track = document.querySelector('#sw-track');
       const prev = document.querySelector('#btn-sw-prev'), next = document.querySelector('#btn-sw-next');
       const settle = () => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
-      if (!await window.galleryAdvance) throw new Error('Enter scroll timeout');
       const cards = track.querySelectorAll('.sw-item');
       const step = cards[1].offsetLeft - cards[0].offsetLeft;
       const count = document.getElementById('sw-count');
@@ -606,7 +671,7 @@ async function checkGallery() {
           Object.hasOwn(navigator, 'clipboard')) out.push('gallery did not restore page state');
       return out;
     })()`);
-    fails.push(...iconFails);
+    fails.push(...iconFails, ...await pg.evaluate('window.motionFailures()'));
     for (const e of pg.pageErrors) fails.push('gallery page console/runtime error: ' + e);
     for (const r of pg.badResponses) fails.push('gallery page failed request: ' + r);
   } finally {
