@@ -33,6 +33,7 @@
 
 #include "pion_ioerr.h"
 #include "dial_internal.h"
+#include "dial_numeric.h"
 
 int32_t pion_dial_is_windows(void) {
     return 0;
@@ -816,6 +817,30 @@ void pion_dial_local_listener_close(int64_t listener_handle) {
         }
         free(lst);
     }
+}
+
+char *pion_dial_resolve_host(const char *host, int32_t host_len, int32_t *len_out,
+                             char *err_buf, int32_t err_cap) {
+    if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "resolve_host: empty host or host with NUL");
+        return NULL;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, NULL, &hints, &res);
+    char *buf = NULL;
+    if (gai == 0) gai = dial_numeric_hosts(res, &buf, len_out);
+    if (gai != 0) {
+        int sys = errno;
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_gai(gai, sys), gai == EAI_SYSTEM ? sys : gai,
+                 "resolve_host %s: %s", host, gai == EAI_SYSTEM ? strerror(sys) : gai_strerror(gai));
+    }
+    if (res) freeaddrinfo(res);
+    return buf;
 }
 
 /* Returns a connected blocking socket (close-on-exec, TCP_NODELAY, and
