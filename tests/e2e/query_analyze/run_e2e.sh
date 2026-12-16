@@ -60,7 +60,7 @@ print("single-file query analyze ok")
 mkdir -p "$TMP_DIR/ws/pkg_a/src" "$TMP_DIR/ws/pkg_b/src"
 cat > "$TMP_DIR/ws/pion.toml" <<'EOF'
 [workspace]
-members = ["pkg_a", "pkg_b"]
+members = ["pkg_a", "pkg_b", "pkg_c"]
 EOF
 
 cat > "$TMP_DIR/ws/pkg_a/pion.toml" <<'EOF'
@@ -70,6 +70,8 @@ version = "0.1.0"
 EOF
 
 cat > "$TMP_DIR/ws/pkg_a/src/lib.pion" <<'EOF'
+pub enum Kind { A; B(Int) }
+
 pub struct Store {
   mut count : Int
 }
@@ -96,6 +98,8 @@ EOF
 cat > "$TMP_DIR/ws/pkg_b/src/main.pion" <<'EOF'
 import "pkg_a"
 
+pub fn with_default(k~ : pkg_a::Kind = pkg_a::Kind::A) -> Int { 1 }
+
 pub fn main_logic(s : pkg_a::Store) -> Int {
   let _ = s.inc()
   pkg_a::computed(fn() -> Int {
@@ -104,12 +108,28 @@ pub fn main_logic(s : pkg_a::Store) -> Int {
 }
 EOF
 
+# Only pkg_b sees pkg_a directly. Its default must retain pkg_a::Kind.
+mkdir -p "$TMP_DIR/ws/pkg_c/src"
+cat > "$TMP_DIR/ws/pkg_c/pion.toml" <<'EOF'
+[package]
+name = "pkg_c"
+version = "0.1.0"
+
+[dependencies]
+pkg_b = { path = "../pkg_b" }
+EOF
+cat > "$TMP_DIR/ws/pkg_c/src/lib.pion" <<'EOF'
+import "pkg_b"
+pub fn run() -> Int { pkg_b::with_default() }
+EOF
+
 WS_JSON="$("$PIONC" query analyze --json "$TMP_DIR/ws")"
 printf '%s' "$WS_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["ok"] is True, d
 fns = {(f["pkg"], f["name"]): f for f in d["fns"]}
+assert "pkg_b::with_default" in [c["target"] for c in fns[("pkg_c", "run")]["calls"]]
 main_calls = [c["target"] for c in fns[("pkg_b", "main_logic")]["calls"]]
 assert "pkg_a::Store::inc" in main_calls, main_calls
 assert "pkg_a::computed" in main_calls, main_calls
