@@ -113,11 +113,53 @@ if shard_arg:
     else:
         cmds = [c for c in cmds if shard_of(c, sn) == si]
 
+def make_shm_tmpdir():
+    # On Linux, when the caller did not pin a custom TMPDIR, place this batch'\''s
+    # temporary files on /dev/shm (tmpfs) if it has >= 1 GiB free and allows
+    # executing binaries/scripts (many E2E suites compile and run executables
+    # inside mktemp -d). Fall back seamlessly on macOS, Windows, small /dev/shm,
+    # or noexec mounts.
+    if not sys.platform.startswith("linux"):
+        return None
+    raw_tmp = os.environ.get("TMPDIR", "")
+    if raw_tmp and os.path.normpath(raw_tmp) != "/tmp":
+        return None
+    shm = "/dev/shm"
+    try:
+        if not (os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK)):
+            return None
+        st = os.statvfs(shm)
+        if st.f_bavail * st.f_frsize < 1024 * 1024 * 1024:
+            return None
+        d = tempfile.mkdtemp(prefix="pion-e2e-tmp-", dir=shm)
+    except OSError:
+        return None
+    probe = os.path.join(d, ".exec-probe.sh")
+    try:
+        with open(probe, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(probe, 0o700)
+        rc = subprocess.run([probe], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        os.unlink(probe)
+        if rc != 0:
+            shutil.rmtree(d, ignore_errors=True)
+            return None
+    except OSError:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+    return d
+
 procs = set()
 proc_lock = threading.Lock()  # guards procs + the stopping check before each Popen
 stopping = threading.Event()  # set by SIGINT/SIGTERM: start nothing new
 out_lock = threading.Lock()
-log_dir = tempfile.mkdtemp(prefix="pion-e2e-par-")
+shm_tmp = make_shm_tmpdir()
+if shm_tmp:
+    os.environ["TMPDIR"] = shm_tmp
+    log_dir = tempfile.mkdtemp(prefix="pion-e2e-par-", dir=shm_tmp)
+else:
+    log_dir = tempfile.mkdtemp(prefix="pion-e2e-par-")
 
 def run(idx_cmd):
     idx, cmd = idx_cmd
@@ -222,6 +264,8 @@ def kill_all(signum, _frame):
         except OSError:
             pass
     shutil.rmtree(log_dir, ignore_errors=True)
+    if shm_tmp:
+        shutil.rmtree(shm_tmp, ignore_errors=True)
     sys.stdout.flush()
     os._exit(128 + signum)
 
@@ -229,10 +273,14 @@ signal.signal(signal.SIGINT, kill_all)
 signal.signal(signal.SIGTERM, kill_all)
 
 t0 = time.time()
-print("run-e2e-parallel: %d command(s), -j %d" % (len(cmds), jobs), flush=True)
-with ThreadPoolExecutor(max_workers=jobs) as pool:
-    results = list(pool.map(run, enumerate(cmds)))
-os.rmdir(log_dir)
+print("run-e2e-parallel: %d command(s), -j %d%s" % (len(cmds), jobs, " (TMPDIR=/dev/shm)" if shm_tmp else ""), flush=True)
+try:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(run, enumerate(cmds)))
+finally:
+    shutil.rmtree(log_dir, ignore_errors=True)
+    if shm_tmp:
+        shutil.rmtree(shm_tmp, ignore_errors=True)
 failed = [r for r in results if r[1] != 0]
 print("run-e2e-parallel: %d passed, %d failed, wall %.1fs (serial sum %.1fs, cpu sum %.1fs)" % (
     len(results) - len(failed), len(failed), time.time() - t0, sum(r[2] for r in results),
