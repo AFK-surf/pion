@@ -25,6 +25,21 @@ static WCHAR *to_wide(const char *s) {
     return w;
 }
 
+/* Access at +123456700 ns, modification at -100 ns from the Unix epoch. */
+int32_t pion_fs_test_subms(const char *path) {
+    WCHAR *wp = to_wide(path);
+    if (!wp) return -1;
+    HANDLE h = CreateFileW(wp, FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint64_t epoch = 116444736000000000ULL;
+    FILETIME at = {(DWORD)(epoch + 1234567), (DWORD)((epoch + 1234567) >> 32)};
+    FILETIME mt = {(DWORD)(epoch - 1), (DWORD)((epoch - 1) >> 32)};
+    BOOL ok = SetFileTime(h, NULL, &at, &mt);
+    CloseHandle(h);
+    return ok ? 0 : -1;
+}
+
 int32_t pion_fs_test_chmod(const char *path, int32_t mode) {
     (void)path;
     (void)mode;

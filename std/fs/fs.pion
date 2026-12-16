@@ -28,6 +28,10 @@ extern "C" fn c_fs_write_all(h : Int64, buf : Ptr, len : Int64, err_buf : Ptr, e
 
 extern "C" fn c_fs_seek(h : Int64, off : Int64, whence : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_seek"
 
+extern "C" fn c_fs_fchmod(h : Int64, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fchmod"
+
+extern "C" fn c_fs_sync_dir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync_dir"
+
 extern "C" fn c_fs_sync(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync"
 
 extern "C" fn c_fs_close(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
@@ -173,6 +177,13 @@ let O_CREATE_NEW : Int = 32
 
 let O_NOFOLLOW : Int = 64
 
+let O_NONBLOCK : Int = 128
+
+let O_REJECT_ALL_REPARSE : Int = 256
+
+// Sixteen int64 slots shared by stat, lstat and fstat.
+let META_BYTES : Int64 = 128L
+
 /// Default permission bits of new files (`0o666`, narrowed by the umask).
 pub let MODE_FILE : Int = 438
 
@@ -201,6 +212,10 @@ pub enum FileKind {
 /// `nlink` is the hard link count (`st_nlink`; Windows `nNumberOfLinks`).
 /// On Windows `dev`, `ino` and `nlink` are `0` when only directory data was
 /// available or the handle is a character device or pipe.
+/// `uid` and full `raw_mode` are POSIX-only (-1 and 0 on Windows).
+/// Each time has epoch milliseconds and nanoseconds within its second.
+/// `ctime` is status change time, zero when unavailable on Windows.
+/// Windows `is_dir_entry` includes directory links, even for kind Symlink.
 pub struct Metadata {
   pub kind : FileKind
   pub size : Int64
@@ -211,6 +226,20 @@ pub struct Metadata {
   pub dev : Int64
   pub ino : Int64
   pub nlink : Int64
+  pub uid : Int
+  pub raw_mode : Int
+  pub mtime_nsec : Int
+  pub ctime_ms : Int64
+  pub ctime_nsec : Int
+  pub atime_ms : Int64
+  pub atime_nsec : Int
+  pub reparse_tag : Int
+  pub is_dir_entry : Bool
+}
+
+/// Whether this Windows reparse tag redirects a name (includes junctions).
+pub fn is_name_surrogate(m : Metadata) -> Bool {
+  (m.reparse_tag & 0x20000000) != 0
 }
 
 /// How `open` opens a file (Rust `OpenOptions`). Fields are immutable (so
@@ -222,6 +251,8 @@ pub struct Metadata {
 /// `CREATE_NEW`, symlinks included); `mode` applies only when a file is
 /// created (POSIX permission bits under the umask; on Windows a mode without
 /// `0o200` creates a read-only file).
+/// `nofollow` refuses final symlinks (Windows name surrogates).
+/// `nonblock` requests POSIX O_NONBLOCK, ignored on Windows.
 pub struct OpenOptions {
   pub read : Bool
   pub write : Bool
@@ -230,6 +261,8 @@ pub struct OpenOptions {
   pub create : Bool
   pub create_new : Bool
   pub mode : Int
+  pub nofollow : Bool
+  pub nonblock : Bool
 }
 
 /// Read-only options, `mode = MODE_FILE`. `read` stays `true` when only
@@ -247,6 +280,8 @@ pub fn open_options() -> OpenOptions {
     create: false,
     create_new: false,
     mode: MODE_FILE,
+    nofollow: false,
+    nonblock: false,
   }
 }
 
@@ -481,6 +516,12 @@ fn open_flags(opts : OpenOptions) -> Result[Int, ioerr::IoError] {
   if opts.create_new {
     f = f | O_CREATE_NEW
   }
+  if opts.nofollow {
+    f = f | O_NOFOLLOW
+  }
+  if opts.nonblock {
+    f = f | O_NONBLOCK
+  }
   Ok(f)
 }
 
@@ -516,7 +557,7 @@ pub fn open_read(w : World, path : String) -> Result[File, ioerr::IoError] {
 /// succeed too.
 pub fn open_read_nofollow(w : World, path : String) -> Result[File, ioerr::IoError] {
   let _ = w
-  open_raw(path, O_READ | O_NOFOLLOW, MODE_FILE)
+  open_raw(path, O_READ | O_NOFOLLOW | O_NONBLOCK | O_REJECT_ALL_REPARSE, MODE_FILE)
 }
 
 /// Creates or truncates `path` for writing (Go `os.Create`, mode `MODE_FILE`).
@@ -731,6 +772,24 @@ fn set_len_impl(f : File, size : Int64) -> Result[Unit, ioerr::IoError] {
   ok_unit(c_fs_set_len(f.handle, size, err_buf, ERR_BUF_CAP), err_buf)
 }
 
+/// Sets the low 12 mode bits on the open handle. Windows validates only
+/// that it is open and leaves attributes unchanged.
+pub fn file_set_permissions(w : World, f : File, mode : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_fchmod(f.handle, mode, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Syncs a directory on POSIX. Windows only checks that it is a directory.
+pub fn sync_dir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_sync_dir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
 /// Flushes the file's data and metadata to the device (`fsync` /
 /// `FlushFileBuffers`).
 pub fn sync(w : World, f : File) -> Result[Unit, ioerr::IoError] {
@@ -817,12 +876,21 @@ fn meta_from(out : Ptr, path : String) -> Metadata {
     dev: ptr_read_i64(out, 32L),
     ino: ptr_read_i64(out, 40L),
     nlink: ptr_read_i64(out, 48L),
+    uid: ptr_read_i64(out, 56L).to_int(),
+    raw_mode: ptr_read_i64(out, 64L).to_int(),
+    mtime_nsec: ptr_read_i64(out, 72L).to_int(),
+    ctime_ms: ptr_read_i64(out, 80L),
+    ctime_nsec: ptr_read_i64(out, 88L).to_int(),
+    atime_ms: ptr_read_i64(out, 96L),
+    atime_nsec: ptr_read_i64(out, 104L).to_int(),
+    reparse_tag: ptr_read_i64(out, 112L).to_int(),
+    is_dir_entry: ptr_read_i64(out, 120L) != 0L,
   }
 }
 
 /// 0 ok, 1 missing, -1 error (with the message in `Err`).
 fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, ioerr::IoError]) {
-  let out = ptr_alloc(64L)
+  let out = ptr_alloc(META_BYTES)
   let err_buf = new_err_buf()
   // `lstat` describes the name itself, so a trailing separator must not
   // turn it into the link's target.
@@ -860,7 +928,7 @@ pub fn file_metadata(w : World, f : File) -> Result[Metadata, ioerr::IoError] {
 }
 
 fn file_metadata_impl(f : File) -> Result[Metadata, ioerr::IoError] {
-  let out = ptr_alloc(64L)
+  let out = ptr_alloc(META_BYTES)
   let err_buf = new_err_buf()
   if c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) != 0 {
     ptr_free(out)

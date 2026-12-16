@@ -4524,7 +4524,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   Error messages describe the failing step and the path(s), not the API name, because several entry points share an implementation (`write_atomic` / `atomic_create` / `move_path`, `copy_all` / `move_path`, `remove_all` / `move_path`). Paths are UTF-8 `String`s: an empty path or an embedded NUL is `Err` before any syscall;
   Windows converts strictly (invalid UTF-8 is `Err`) to UTF-16 and gives paths of 248+ UTF-16 units the `\\?\` / `\\?\UNC\` prefix (after `GetFullPathNameW`), so they work past `MAX_PATH` without a long-path manifest.
   Descriptors are `O_CLOEXEC`;
-  Windows handles are not inheritable and are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (an open file can be renamed or deleted, as on POSIX). APIs that act on a name itself rather than following it — `open_read_nofollow`, `lstat`, `remove_file`, `remove_dir`, `remove_all`, `rename` / `rename_exchange` / `rename_noreplace` / `move_path` (both paths), `read_link`, `copy_all` (both paths) and the `link` of `symlink` — first drop trailing separators (`/`;
+  Windows handles are not inheritable and are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (an open file can be renamed or deleted, as on POSIX). APIs that act on a name itself rather than following it — `open_read_nofollow`, `open` with `nofollow`, `lstat`, `remove_file`, `remove_dir`, `remove_all`, `rename` / `rename_exchange` / `rename_noreplace` / `move_path` (both paths), `read_link`, `copy_all` (both paths) and the `link` of `symlink` — first drop trailing separators (`/`;
   on Windows also `\`), keeping roots — one definition, `root_len` in `fs.pion`, shared by every name check and by `create_dir_all`'s walk up: POSIX `/` (leading separators count as one);
   Windows `X:` / `X:\`, `\\?\X:` / `\\?\X:\` (and `\\.\`), `\\server\share[\]`, `\\?\UNC\server\share[\]`, or a lone leading separator (table-tested in "root_len / is_root_path / parent_path / entry_path share one root definition"), because a trailing separator makes the OS resolve a final symlink and act on its target;
   `\` is an ordinary filename character on POSIX.
@@ -4541,11 +4541,18 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a regular file's executability is `stat(...).is_exec`.
   - Types: `FileKind` (`File` / `Dir` / `Symlink` / `Other`;
     Windows symlinks and junctions are `Symlink`, devices and pipes `Other`);
-    `Metadata { kind, size : Int64, mode : Int, mtime_ms : Int64, readonly : Bool, is_exec : Bool, dev : Int64, ino : Int64, nlink : Int64 }` — `mode` is the POSIX permission bits `& 0o7777` (Windows synthesizes `0o444` read-only / `0o666`, `| 0o111` for directories), `readonly` is "no write bit at all" (POSIX) / `FILE_ATTRIBUTE_READONLY`, `is_exec` is a regular file with any execute bit (POSIX) / a `.exe` `.com` `.bat` `.cmd` name, case-insensitive (Windows), `dev` / `ino` are `st_dev` / `st_ino` (Windows volume serial number / file index;
+    `Metadata { kind, size : Int64, mode : Int, mtime_ms : Int64, readonly : Bool, is_exec : Bool, dev : Int64, ino : Int64, nlink : Int64, uid : Int, raw_mode : Int, mtime_nsec : Int, ctime_ms : Int64, ctime_nsec : Int, atime_ms : Int64, atime_nsec : Int, reparse_tag : Int, is_dir_entry : Bool }` — `mode` is the POSIX permission bits `& 0o7777` (Windows synthesizes `0o444` read-only / `0o666`, `| 0o111` for directories), `readonly` is "no write bit at all" (POSIX) / `FILE_ATTRIBUTE_READONLY`, `is_exec` is a regular file with any execute bit (POSIX) / a `.exe` `.com` `.bat` `.cmd` name, case-insensitive (Windows), `dev` / `ino` are `st_dev` / `st_ino` (Windows volume serial number / file index;
     `0` when only directory data was readable, e.g. `pagefile.sys`, or the handle is a character device or pipe);
     `nlink` is the hard link count `st_nlink` (Windows `nNumberOfLinks`;
     `0` in the same Windows cases as `dev` / `ino`);
-    `OpenOptions { read, write, append, truncate, create, create_new : Bool, mode : Int }` with `open_options()` = read-only, `mode = MODE_FILE` (customize with `OpenOptions::{ ..open_options(), write: true }`);
+    `uid` and `raw_mode` are POSIX owner ID and full mode including file type, or `-1` and `0` on Windows.
+    Modification, status change and access times pair Unix epoch milliseconds rounded down (saturating on POSIX) with nanoseconds within the second (`0..=999999999`, Windows resolution 100 ns).
+    For example, 100 ns before the epoch gives `-1` ms and `999999900` ns.
+    Windows uses `FileBasicInfo.ChangeTime` for status changes, with zero for both fields when unavailable.
+    Windows fails metadata lookup if a reparse tag cannot be queried on the handle. It reports the signed 32-bit `reparse_tag` (zero for non-reparse entries and on POSIX).
+    Pure `is_name_surrogate(m : Metadata) -> Bool` tests bit `0x20000000` of the tag.
+    `is_dir_entry` tests `FILE_ATTRIBUTE_DIRECTORY`, including directory symlinks and junctions that `lstat` reports as `Symlink`. On POSIX it means `kind == Dir`.
+    `OpenOptions { read, write, append, truncate, create, create_new : Bool, mode : Int, nofollow, nonblock : Bool }` with `open_options()` = read-only, `mode = MODE_FILE` (customize with `OpenOptions::{ ..open_options(), write: true }`);
     `File { path : String }` (opaque handle, copies share it);
     `ReadChunk` (`Data(Bytes)` / `Eof`);
     `Whence` (`Start` / `Current` / `End`);
@@ -4558,6 +4565,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `CreateFileW` with `GENERIC_READ`/`GENERIC_WRITE` or, for `append`, `FILE_GENERIC_WRITE & ~FILE_WRITE_DATA` so every write lands at the end, `CREATE_NEW` / `CREATE_ALWAYS` / `OPEN_ALWAYS` / `TRUNCATE_EXISTING` / `OPEN_EXISTING` as in Rust, `FILE_FLAG_BACKUP_SEMANTICS`, and `FILE_ATTRIBUTE_READONLY` when a created file's `mode` lacks `0o200`;
     a named pipe — `\\.\pipe\<name>`, `\\?\pipe\<name>`, `\\<server>\pipe\<name>`, `\\?\UNC\<server>\pipe\<name>` or `\\.\UNC\<server>\pipe\<name>` — is opened with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the server can identify the client but never act as it, and nothing else is, because the same bit means `FILE_FLAG_OPEN_NO_RECALL` for a file (both `0x100000` in the Windows headers);
     handles are binary — no newline translation). `Err` before any syscall when none of `read`/`write`/`append` is set, when `truncate`/`create`/`create_new` lack `write`/`append`, or for `truncate` with `append`. `create_new` fails when anything — a dangling symlink included — exists at the path.
+    `nofollow` and `nonblock` default to false. POSIX maps them independently to `O_NOFOLLOW` and `O_NONBLOCK`.
+    Windows ignores `nonblock`. With `nofollow` it opens the final entry with `FILE_FLAG_OPEN_REPARSE_POINT` and checks the handle before truncating.
+    For non-surrogate reparse points Windows reopens without `FILE_FLAG_OPEN_REPARSE_POINT` for normal data access.
+    Before truncation or use, the volume serial number and file index must match the first handle or the open fails with `FilesystemLoop`.
+    Final links (on Windows, name surrogates only) give `FilesystemLoop`, except that exclusive creation still reports an existing entry. Parent links are followed.
     Shorthands: `open_read(w, path)`, `create(w, path)` (write + create + truncate, Go `os.Create`), `create_new(w, path)` (write + `create_new`, Rust `File::create_new`), `open_append(w, path)` (append + create;
     logs).
     `open_read_nofollow(w, path : String) -> Result[File, IoError]` opens an existing entry read-only, refusing a symlink in the final component with `FilesystemLoop`.
@@ -4584,6 +4596,12 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     negative size `Err`). `sync(w, f)` (`fsync` / `FlushFileBuffers`). `file_metadata(w, f) -> Result[Metadata, IoError]` (`fstat` / `GetFileInformationByHandle`). `close(w, f) -> Result[Unit, IoError]` is idempotent across copies (`is_closed(f) -> Bool`);
     every other call on a closed `File` is `Err`. POSIX `close` is never retried after `EINTR` (the descriptor is already released);
     Windows first drops this handle's lock (`UnlockFileEx`) because the OS may release the locks of a closed handle lazily.
+  - `file_set_permissions(w, f : File, mode : Int) -> Result[Unit, IoError]` sets `mode & 0o7777` with POSIX `fchmod` on the handle.
+    Windows leaves attributes unchanged.
+    Both return `InvalidInput` for a closed handle.
+  - `sync_dir(w, path : String) -> Result[Unit, IoError]` follows links and returns `NotFound` for a missing directory or `NotADirectory` for a file.
+    POSIX opens the directory read-only, calls `fsync` and closes it, propagating errors including unsupported directory sync.
+    Windows checks that the directory exists and returns success without flushing.
   - `line_reader(f, max_line) -> LineReader` / `read_line(w, r) -> Result[Line, IoError]`: pure-Pion buffered line splitting (Go `bufio.Scanner` + `ScanLines`) from the handle's current offset, reading `CHUNK`-sized blocks, so memory stays at `max_line` plus one chunk whatever the file size;
     the buffer doubles while a long line accumulates (linear copying), capped at `max_line + 2 + CHUNK`. Lines come without `\n` or `\r\n`;
     a final line without a terminator is returned, then `Eof` (repeatable;

@@ -8,6 +8,8 @@
 
 import "ioerr"
 
+extern "C" fn c_test_subms(path : Ptr) -> Int = "pion_fs_test_subms"
+
 extern "C" fn c_test_chmod(path : Ptr, mode : Int) -> Int = "pion_fs_test_chmod"
 
 extern "C" fn c_test_set_readonly(path : Ptr, ro : Int) -> Int = "pion_fs_test_set_readonly"
@@ -169,6 +171,50 @@ test "open, write, read to EOF, reopen and append" (w : World) {
   check(!fs_exists(w, root), "cleanup removed the tree")
 }
 
+test "file_set_permissions and metadata follow the open handle across rename" (w : World) {
+  let root = w_root(w, "handle-mode")
+  let p = join(root, "file")
+  w_write(w, p, "data")
+  let f = must(open_read(w, p), "open")
+  let before = must(file_metadata(w, f), "before")
+  must(rename(w, p, join(root, "old")), "move")
+  w_write(w, p, "other")
+  let replacement = must(stat(w, p), "replacement")
+  must(file_set_permissions(w, f, 4096 + 256), "0400 with high bit masked")
+  let m = must(file_metadata(w, f), "after")
+  check(must(stat(w, p), "stat").mode == replacement.mode, "replacement unaffected")
+  check(!m.is_dir_entry && m.reparse_tag == 0 && !is_name_surrogate(m), "ordinary file")
+  check(must(lstat(w, root), "root").is_dir_entry, "directory")
+  check(is_name_surrogate(Metadata::{ ..m, reparse_tag: 0x20000003 }), "name surrogate bit")
+  check(!is_name_surrogate(Metadata::{ ..m, reparse_tag: 0x1000001a }), "cloud tag")
+  check(m.ctime_nsec >= 0 && m.ctime_nsec < 1000000000, "ctime range")
+  check(m.ctime_ms % 1000L == (m.ctime_nsec / 1000000).to_int64(), "ctime precision")
+  if is_windows() {
+    check(m.uid == -1 && m.raw_mode == 0 && m.mode == before.mode, "Windows no-op")
+    check(m.mtime_nsec % 100 == 0 && m.atime_nsec % 100 == 0 && m.ctime_nsec % 100 == 0, "FILETIME")
+  } else {
+    check(m.uid == replacement.uid && m.uid != -1, "owner")
+    check(m.mode == 256 && m.raw_mode == 0x8000 + 256, "regular file and permission bits")
+    check(m.ctime_ms > 0L, "status change time")
+  }
+  must(close(w, f), "close")
+  let _ = must_kind(file_set_permissions(w, f, 384), ioerr::ErrorKind::InvalidInput, "closed")
+  must(remove_all(w, root), "cleanup")
+}
+
+test "sync_dir checks directory, path and error context" (w : World) {
+  let root = w_root(w, "sync-dir")
+  let p = join(root, "entry")
+  let e = must_kind(sync_dir(w, p), ioerr::ErrorKind::NotFound, "missing")
+  check(e.message.ends_with(": " + p), "missing path")
+  w_write(w, p, "file")
+  let bad = must_kind(sync_dir(w, p), ioerr::ErrorKind::NotADirectory, "file")
+  check(bad.message.ends_with(": " + p), "file path")
+  let _ = must_kind(sync_dir(w, ""), ioerr::ErrorKind::InvalidInput, "empty")
+  must(sync_dir(w, root), "sync")
+  must(remove_all(w, root), "cleanup")
+}
+
 test "open_read_nofollow checks and reads the same handle across a name replacement" (w : World) {
   let root = w_root(w, "nofollow")
   let p = join(root, "private")
@@ -194,6 +240,12 @@ test "open_read_nofollow checks and reads the same handle across a name replacem
 
 test "open_read_nofollow rejects final links, including dangling links and Windows junctions" (w : World) {
   let root = w_root(w, "nofollow-links")
+  let base = open_options()
+  check(!base.nofollow && !base.nonblock, "default flags")
+  let opts = OpenOptions::{ ..base, nofollow: true }
+  let trunc = OpenOptions::{ ..opts, write: true, create: true, truncate: true }
+  let append_opts = OpenOptions::{ ..opts, read: false, append: true }
+  check(must(open_flags(opts), "flags") == (O_READ | O_NOFOLLOW), "independent flags")
   let d = join(root, "dir")
   let _ = must(create_dir(w, d), "mkdir")
   let p = join(d, "file")
@@ -205,6 +257,15 @@ test "open_read_nofollow rejects final links, including dangling links and Windo
   if mklink(p, link) {
     must(symlink(w, d, dirlink), "directory link")
     must(symlink(w, join(root, "missing"), dangling), "dangling link")
+    let _ = must_kind(open(w, link, opts), k, "nofollow")
+    let _ = must_kind(open(w, link, trunc), k, "check before truncation")
+    let _ = must_kind(open(w, dirlink, trunc), k, "truncate directory link")
+    let _ = must_kind(open(w, dirlink, append_opts), k, "append directory link")
+    let _ = must_kind(open(w, dirlink + "//", opts), k, "directory link")
+    let _ = must_kind(open(w, dangling, opts), k, "dangling")
+    let lm = must(lstat(w, dirlink), "directory link metadata")
+    check(lm.is_dir_entry == is_windows() && is_name_surrogate(lm) == is_windows(), "link attributes")
+    check(is_name_surrogate(must(lstat(w, link), "file link")) == is_windows(), "file link tag")
     let _ = must_kind(open_read_nofollow(w, link), k, "file link")
     let _ = must_kind(open_read_nofollow(w, dirlink), k, "directory link")
     let e = must_kind(open_read_nofollow(w, dirlink + "//"), k, "trailing separators")
@@ -220,6 +281,11 @@ test "open_read_nofollow rejects final links, including dangling links and Windo
   if is_windows() {
     let j = join(root, "junction")
     if c_test_make_junction(d.as_cstr(), j.as_cstr()) == 0 {
+      let jm = must(lstat(w, j), "junction metadata")
+      check(jm.is_dir_entry && is_name_surrogate(jm) && (jm.reparse_tag & 65535) == 3, "junction")
+      let _ = must_kind(open(w, j, opts), k, "nofollow junction")
+      let _ = must_kind(open(w, j, trunc), k, "truncate junction")
+      let _ = must_kind(open(w, j, append_opts), k, "append junction")
       let _ = must_kind(open_read_nofollow(w, j), k, "junction")
       let _ = must_kind(open_read_nofollow(w, j + "\\"), k, "junction with trailing separator")
     } else {
@@ -228,10 +294,23 @@ test "open_read_nofollow rejects final links, including dangling links and Windo
   } else {
     let fifo = join(root, "fifo")
     check(c_test_mkfifo(fifo.as_cstr()) == 0, "mkfifo")
+    let nb = must(open(w, fifo, OpenOptions::{ ..base, nonblock: true }), "nonblocking FIFO")
+    must(close(w, nb), "close nonblocking FIFO")
     let f = must(open_read_nofollow(w, fifo), "FIFO without a writer")
     check(kind_name(must(file_metadata(w, f), "FIFO metadata").kind) == "other", "FIFO")
     must(close(w, f), "close FIFO")
   }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "nofollow opens regular files and truncates only after checking the entry" (w : World) {
+  let root = w_root(w, "nofollow-truncate")
+  let p = join(root, "file")
+  w_write(w, p, "data")
+  let opts = OpenOptions::{ ..open_options(), write: true, truncate: true, nofollow: true, nonblock: true }
+  let f = must(open(w, p, opts), "truncate")
+  check(must(file_metadata(w, f), "metadata").size == 0L, "truncated")
+  must(close(w, f), "close")
   must(remove_all(w, root), "cleanup")
 }
 
@@ -2978,14 +3057,20 @@ test "set_times: positive, negative, distinct atime/mtime, symlinks and boundari
   let root = tmp_root("set-times")
   let f = join(root, "t.txt")
   put_file(f, "x")
+  check(c_test_subms(f.as_cstr()) == 0, "set submillisecond times")
+  let sub = must(stat_raw(f, true).1, "submillisecond times")
+  check(sub.atime_ms == 123L && sub.atime_nsec == 123456700, "positive fractional millisecond")
+  check(sub.mtime_ms == -1L && sub.mtime_nsec == 999999900, "floor before epoch")
   let t1 = 1700000000123L
   let a1 = 1690000000456L
   must(set_times_impl(f, a1, t1), "set_times distinct atime/mtime")
   let m1 = must(stat_raw(f, true).1, "stat t1")
+  check(m1.atime_ms == a1 && m1.atime_nsec == 456000000 && m1.mtime_nsec == 123000000, "distinct times")
   check(m1.mtime_ms == t1, "mtime t1: got " + m1.mtime_ms.to_string())
   let t2 = -86400123L
   must(set_times_impl(f, t2, t2), "set_times negative sub-second")
   let m2 = must(stat_raw(f, true).1, "stat t2")
+  check(m2.atime_ms == t2 && m2.atime_nsec == 877000000 && m2.mtime_nsec == 877000000, "pre-epoch")
   check(m2.mtime_ms == t2, "mtime t2: got " + m2.mtime_ms.to_string())
   let t3 = -1000L
   must(set_times_impl(f, t3, t3), "set_times negative exact second")
