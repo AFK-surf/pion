@@ -23730,3 +23730,56 @@ test "flat literal tables use imported record layout" {
     assert_true(s.contains("call $pion_arr_copy(") && s.contains("w 6, w 24, l $"), "imported mask")
   }
 }
+
+///|
+test "static table headers: native reads use local definitions only" {
+  let src =
+    #|let ints : ImmArray[Int] = [10, 20]
+    #|let names : ImmArray[String] = ["red", "blue"]
+    #|let raw : ImmBytes = ImmBytes::from_string("abcd")
+    #|let ascii : String = "Pion"
+    #|let utf : String = "é猫"
+    #|let empty : ImmArray[Int] = []
+    #|let blank : ImmBytes = ImmBytes::new()
+    #|let zero : String = ""
+    #|let fixed : FixedArray[Int] = [1, 2]
+    #|pub fn read(i : Int) -> Int {
+    #|  ints.length() + ints[i] + raw.length() + raw[i].to_int() +
+    #|    raw.read_u16_le(i).to_int() + raw.read_u32_le(i).to_int() +
+    #|    ascii.length() + ascii.code_unit_at(i) + utf.length() + utf.code_unit_at(i)
+    #|}
+    #|pub fn word(i : Int) -> String { names[i] }
+    #|pub fn fallback(i : Int) -> Int {
+    #|  fixed[0] = i
+    #|  empty.length() + blank.length() + zero.length() + fixed[i]
+    #|}
+  let native = t_w1_ssa(src, true, "amd64_sysv")
+  let read = t_w1_fn(native, "read")
+  assert_true(!read.contains("$pion_const_") && !read.contains("loadl "), read)
+  assert_true(read.contains("_words") && read.contains("_hdr, 32") && read.contains(", 5"), read)
+  let word = t_w1_fn(native, "word")
+  assert_true(!word.contains("$pion_const_names") && word.contains("_words"), word)
+  let fallback = t_w1_fn(native, "fallback")
+  for name in ["empty", "blank", "zero", "fixed"] {
+    assert_true(fallback.contains("$pion_const_" + name), fallback)
+  }
+  let wasm = t_w1_fn(t_w1_ssa(src, true, "wasm32"), "read")
+  for name in ["ints", "raw", "ascii", "utf"] {
+    assert_true(wasm.contains("$pion_const_" + name), wasm)
+  }
+  let other = "pub fn sibling(i : Int) -> Int { ints[i] + raw[i].to_int() }"
+  let prep = match cli_prepare_qbe_units("tables", ["a.pion", "b.pion"], [src, other]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, e); return }
+  }
+  let sibling = t_w1_fn(emit_qbe_unit(prep, 1, true), "sibling")
+  assert_true(sibling.contains("$pion_const_ints") && sibling.contains("$pion_const_raw"), sibling)
+  // An inlined foreign read must not pick up the same-named local table.
+  let lib = ie_check("tab", "tab.pion", "let ints : ImmArray[Int] = [7, 9]\npub fn at(i : Int) -> Int { ints[i] }", [])
+  let app = ie_check("app", "app.pion",
+    "import \"tab\"\nlet ints : ImmArray[Int] = [3]\npub fn run(i : Int) -> Int { ints[0] + tab::at(i) }",
+    [imported_pkg_new("tab", lib.tc)])
+  let ssa = emit_qbe_package_multi(app.pkg, app.tc, true, false, ["tab"]).ssa
+  let run = j2_extract_fn(ssa, "export function w $pion_pkg_app_fn_run(")
+  assert_true(run.contains("$pion_pkg_tab_const_ints") && !run.contains("$pion_pkg_app_const_ints"), ssa)
+}

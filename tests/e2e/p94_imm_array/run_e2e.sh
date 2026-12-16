@@ -519,6 +519,87 @@ if command -v node >/dev/null 2>&1; then
   echo "PASS: J3 cross-package .pionstub (Wasm32)"
 fi
 
+# Same-unit static headers, a sibling reader and a same-named imported table.
+printf 'abcd' > "$TMP_DIR/ws/lib/src/raw.bin"
+wf > "$TMP_DIR/ws/lib/src/tables.pion" <<'EOF'
+let ints : ImmArray[Int] = [10, 20]
+let names : ImmArray[String] = ["red", "blue"]
+let text : String = "é猫"
+let raw : ImmBytes = include_bytes("raw.bin")
+let again : ImmBytes = include_bytes("raw.bin")
+pub fn at(i : Int) -> Int { ints[i] }
+pub fn check_tables(i : Int) -> Bool {
+  ints.length() == 2 && names[i] == "blue" &&
+    text.length() == 5 && text.code_unit_at(i) == 169 &&
+    raw.length() == 4 && raw[i] == b'b' && again.read_u16_le(2) == 0x6463 &&
+    raw.read_u32_le(0) == 0x64636261U
+}
+pub fn wide(i : Int) -> Int { raw.read_u32_le(i).to_int() }
+EOF
+wf >> "$TMP_DIR/ws/lib/src/lib.pion" <<'EOF'
+pub fn sibling(i : Int) -> Int { ints[i] + raw[i].to_int() }
+EOF
+wf > "$TMP_DIR/ws/app/src/main.pion" <<'EOF'
+import "lib"
+let ints : ImmArray[Int] = [7]
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() > 1 {
+    let i = args[1].to_int().unwrap_or(0)
+    if args.length() == 3 { return lib::wide(i) }
+    return lib::at(i)
+  }
+  if !lib::check_tables(1) || lib::sibling(1) != 118 || lib::at(1) != 20 || ints[0] != 7 {
+    panic("wrong static table")
+  }
+  io_println(w, "tables ok")
+  0
+}
+EOF
+# macOS uses the output basename as the code signing identifier.
+bin="$TMP_DIR/tables_bin"
+for pass in cold warm; do
+  PION_TRACE_CAS=1 PION_CACHE_DIR="$TMP_DIR/tables_cas" "$PIONC" build --release -o "$bin" "$TMP_DIR/ws/app" 2>"$TMP_DIR/tables_$pass.log" || {
+    cat "$TMP_DIR/tables_$pass.log" >&2
+    exit 1
+  }
+  [ "$("$bin")" = "tables ok" ] || exit 1
+  if [ "$pass" = cold ]; then
+    cp "$bin" "$TMP_DIR/tables_cold"
+    rm -f "$bin"
+  fi
+done
+grep -Fq '[cas] bin=app HIT' "$TMP_DIR/tables_warm.log" || { cat "$TMP_DIR/tables_warm.log" >&2; exit 1; }
+if [ "$(uname -s)" = Darwin ]; then
+  # ld and codesign can leave different __LINKEDIT load commands on a CAS hit.
+  # Compare code and static tables, omitting the filename printed by otool.
+  dump_macho_sections() {
+    otool -t "$1" | sed 1d
+    otool -d "$1" | sed 1d
+    otool -s __TEXT __const "$1" | sed 1d
+    otool -s __TEXT __cstring "$1" | sed 1d
+    otool -s __DATA_CONST __const "$1" | sed 1d
+  }
+  dump_macho_sections "$TMP_DIR/tables_cold" > "$TMP_DIR/tables_cold.sec"
+  dump_macho_sections "$bin" > "$TMP_DIR/tables_warm.sec"
+  test -s "$TMP_DIR/tables_cold.sec"
+  cmp "$TMP_DIR/tables_cold.sec" "$TMP_DIR/tables_warm.sec"
+else
+  cmp "$TMP_DIR/tables_cold" "$bin"
+fi
+table_oob() {
+  expected="pion panic: index $2 out of bounds (len $1)"
+  shift
+  if msg=$("$bin" "$@" 2>&1); then echo "FAIL: expected $expected" >&2; exit 1; fi
+  printf '%s\n' "$msg" | grep -Fq "$expected" || { echo "FAIL: expected $expected, got $msg" >&2; exit 1; }
+}
+table_oob 2 -1
+table_oob 2 2
+table_oob 4 -1 wide
+table_oob 4 1 wide
+table_oob 4 4 wide
+echo "PASS: release static tables across files and packages, cold/warm CAS and bounds"
+
 # =====================================================================
 # Part 4b: Cross-package symbol disambiguation (a::B__C vs a__B::C)
 # =====================================================================
