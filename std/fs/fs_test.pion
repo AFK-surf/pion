@@ -2065,6 +2065,41 @@ fn same_bytes(a : Bytes, b : Bytes) -> Bool {
   true
 }
 
+test "read_with_hint: scratch boundaries, repeated growth and probe errors" {
+  let root = tmp_root("probe")
+  let p = join(root, "data")
+  let meta = new_meta_buf()
+  let err = new_err_buf()
+  let meta_addr = ptr_addr(meta)
+  let err_addr = ptr_addr(err)
+  free_meta_buf(meta)
+  free_err_buf(err)
+  let dir = must(open_raw(root, O_READ, MODE_FILE), "open directory")
+  let directory = must_kind(read_impl(dir, 1), ioerr::ErrorKind::IsADirectory, "directory read")
+  check(must_err(read_with_hint(dir, 0L), "directory probe").code == directory.code, "directory code")
+  must(close_impl(dir), "close directory")
+  let closed = must_kind(read_impl(dir, 1), ioerr::ErrorKind::InvalidInput, "closed read")
+  check(must_err(read_with_hint(dir, 0L), "closed probe").code == closed.code, "closed code")
+  let _ = must_kind(read_to_end(dir), ioerr::ErrorKind::InvalidInput, "closed stat")
+  let sizes = [0, 1, 127, 128, 129, 8192, 100000, 18, 145, 146, 70017]
+  let mut i = 0
+  while i < sizes.length() {
+    let hint = if i < 7 { 0L } else { 17L }
+    let data = pattern_bytes(sizes[i], 151)
+    must(write_file_impl(p, data), "write")
+    let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+    check(same_bytes(must(read_with_hint(f, hint), "read"), data), "size " + sizes[i].to_string())
+    must(close_impl(f), "close")
+    i = i + 1
+  }
+  let next_meta = new_meta_buf()
+  let next_err = new_err_buf()
+  check(ptr_addr(next_meta) == meta_addr && ptr_addr(next_err) == err_addr, "released both scratch slots")
+  free_meta_buf(next_meta)
+  free_err_buf(next_err)
+  must(remove_all_impl(root), "cleanup")
+}
+
 test "read_file / write_file: round trips, empty, large, growing, procfs" {
   let root = tmp_root("rwf")
   let p = join(root, "数据.bin")
@@ -2074,7 +2109,7 @@ test "read_file / write_file: round trips, empty, large, growing, procfs" {
   check(must(read_file_impl(p), "read").to_string() == "hi", "truncated first")
   must(write_file_impl(p, Bytes::new(0)), "empty")
   check(must(read_file_impl(p), "read empty").length() == 0, "empty file")
-  // Larger than the 64 KiB probe and not a multiple of it.
+  // Larger than the 64 KiB growth increment and not a multiple of it.
   let big = pattern_bytes(300007, 3)
   must(write_file_impl(p, big), "write big")
   check(same_bytes(must(read_file_impl(p), "read big"), big), "big round trip")

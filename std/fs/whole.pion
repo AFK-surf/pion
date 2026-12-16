@@ -228,15 +228,18 @@ fn too_large() -> ioerr::IoError {
 
 /// Everything from the current offset to end of file.
 fn read_to_end(f : File) -> Result[Bytes, ioerr::IoError] {
-  let hint = match file_metadata_impl(f) {
-    Ok(m) => {
-      match m.kind {
-        File => m.size
-        _ => 0L
-      }
-    }
-    Err(e) => return Err(e)
+  let out = new_meta_buf()
+  let err_buf = new_err_buf()
+  if c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) != 0 {
+    free_meta_buf(out)
+    return Err(take_err(err_buf))
   }
+  let hint = match kind_of(ptr_read_i64(out, 0L).to_int()) {
+    File => ptr_read_i64(out, 8L)
+    _ => 0L
+  }
+  free_meta_buf(out)
+  free_err_buf(err_buf)
   read_with_hint(f, hint)
 }
 
@@ -246,36 +249,53 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
   if hint > MAX_BYTES.to_int64() {
     return Err(too_large())
   }
-  let mut cap = if hint > 0L { hint.to_int() } else { 8192 }
+  let mut cap = if hint > 0L { hint.to_int() } else { 0 }
   let mut buf = Bytes::new(cap)
   let mut n = 0
   while true {
     if n == cap {
-      // Full: probe for more before growing, so a file read at exactly its
-      // size comes back without a copy.
-      match read_impl(f, CHUNK) {
-        Err(e) => return Err(e)
-        Ok(Eof) => return Ok(buf)
-        Ok(Data(d)) => {
-          let need = n.to_int64() + d.length().to_int64()
-          if need > MAX_BYTES.to_int64() {
-            return Err(too_large())
-          }
-          let mut grown = cap.to_int64() * 2L
-          if grown < need + CHUNK.to_int64() {
-            grown = need + CHUNK.to_int64()
-          }
-          if grown > MAX_BYTES.to_int64() {
-            grown = MAX_BYTES.to_int64()
-          }
-          let nb = Bytes::new(grown.to_int())
-          buf.blit_to(nb, 0, 0, n)
-          d.blit_to(nb, 0, n, d.length())
-          n = need.to_int()
-          buf = nb
-          cap = grown.to_int()
+      // A zero hint starts full too. Borrow the 16 Int64 metadata slots
+      // as scratch so neither an empty file nor EOF needs a read buffer.
+      let probe = new_meta_buf()
+      let err_buf = new_err_buf()
+      let got = c_fs_read(f.handle, probe, 128, err_buf, ERR_BUF_CAP)
+      if got < 0 {
+        free_meta_buf(probe)
+        return Err(take_err(err_buf))
+      }
+      free_err_buf(err_buf)
+      if got == 0 {
+        free_meta_buf(probe)
+        return Ok(buf)
+      }
+      let need = n.to_int64() + got.to_int64()
+      if need > MAX_BYTES.to_int64() {
+        free_meta_buf(probe)
+        return Err(too_large())
+      }
+      let mut grown = 8192L
+      if cap > 0 {
+        grown = cap.to_int64() * 2L
+        if grown < need + CHUNK.to_int64() {
+          grown = need + CHUNK.to_int64()
+        }
+        if grown > MAX_BYTES.to_int64() {
+          grown = MAX_BYTES.to_int64()
         }
       }
+      let nb = Bytes::new(grown.to_int())
+      if n > 0 {
+        buf.blit_to(nb, 0, 0, n)
+      }
+      let mut i = 0
+      while i < got {
+        nb[n + i] = ptr_read_u8(probe, i.to_int64()).to_byte()
+        i = i + 1
+      }
+      free_meta_buf(probe)
+      n = need.to_int()
+      buf = nb
+      cap = grown.to_int()
       continue
     }
     let err_buf = new_err_buf()
@@ -289,11 +309,7 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
     }
     n = n + got
   }
-  if n == cap {
-    Ok(buf)
-  } else {
-    Ok(buf.slice(0, n))
-  }
+  Ok(buf.slice(0, n))
 }
 
 /// The whole content of `path` as text (Rust `fs::read_to_string`):
