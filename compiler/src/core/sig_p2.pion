@@ -4116,6 +4116,7 @@ pub fn generic_body_digest(f : SourceFile) -> String {
     cur_file: "@unit",
     last_raw_file: f.path,
     last_san_file: "@unit",
+    static_tables: Map([]),
     embed_lets: Map([]),
     verify: false,
   }
@@ -4369,6 +4370,7 @@ pub struct XpkgPubSyms {
   pub_fns : Map[String, Bool]
   pub_methods : Map[String, Bool]
   priv_methods : Map[String, Bool]
+  tables : Map[String, Bool]
   scalar_consts : Map[String, Bool]
   pub_consts : Map[String, Bool]
   priv_nonscalar_consts : Map[String, Bool]
@@ -4391,6 +4393,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
   let pub_fns : Map[String, Bool] = Map([])
   let pub_methods : Map[String, Bool] = Map([])
   let priv_methods : Map[String, Bool] = Map([])
+  let tables : Map[String, Bool] = Map([])
   let scalar_consts : Map[String, Bool] = Map([])
   let pub_consts : Map[String, Bool] = Map([])
   let priv_nonscalar_consts : Map[String, Bool] = Map([])
@@ -4443,7 +4446,8 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
             mi = mi + 1
           }
         }
-        DConst(cd) =>
+        DConst(cd) => {
+          if xpkg_table_decl(cd) { tables.set(cd.name, true) }
           if cd.is_pub {
             pub_consts.set(cd.name, true)
           } else if !cd.is_thread_local && xpkg_is_const_scalar_expr(cd.value) {
@@ -4451,6 +4455,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
           } else {
             priv_nonscalar_consts.set(cd.name, true)
           }
+        }
         _ => ()
       }
       di = di + 1
@@ -4465,6 +4470,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
     pub_fns: pub_fns,
     pub_methods: pub_methods,
     priv_methods: priv_methods,
+    tables: tables,
     scalar_consts: scalar_consts,
     pub_consts: pub_consts,
     priv_nonscalar_consts: priv_nonscalar_consts,
@@ -4481,7 +4487,8 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
         DFn(fd) =>
           if !fd.is_pub &&
             fd.receiver_type == "" &&
-            xpkg_fn_is_inlinable_priv_leaf_view(view, fd) {
+            (xpkg_fn_is_inlinable_priv_leaf_view(view, fd) ||
+            (tables.length() > 0 && xpkg_table_helper(fd))) {
             syms.inline_priv_fns.set(fd.name, true)
           }
         _ => ()
@@ -4671,6 +4678,39 @@ fn xpkg_locals_pop_to(locals : Array[String], n : Int) -> Unit {
 }
 
 ///|
+/// A syntactic candidate only. The checked declaration must also pass
+/// const_is_static_on_all_targets or be a resolved compile-time embed.
+fn xpkg_table_decl(cd : ConstDecl) -> Bool {
+  if cd.is_thread_local { return false }
+  match cd.ty {
+    TyName("ImmBytes", _, _) =>
+      match cd.value {
+        ECall(EIdent("include_bytes", _), _, _) | ECall(EPath("ImmBytes", _, _), _, _) => true
+        _ => false
+      }
+    TyName("ImmArray", _, _) =>
+      match cd.value {
+        EArrayLit(_, _) | ECall(EPath("ImmArray", _, _), _, _) |
+        EMethodCall(EArrayLit(_, _), "to_imm", _, _) => true
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// The package-level proof survives a typed panic placeholder in a stub.
+fn xpkg_static_pub_scalar(tc : TypeChecker, name : String) -> Bool {
+  if tc.xpkg_tables.length() == 0 || !tc.pkg_no_runtime_init || tc.const_pub.get(name) != Some(true) ||
+    tc.thread_local_consts.contains(name) { return false }
+  match tc.consts.get(name) {
+    Some(TEnum(_, _)) | Some(TString) | Some(TInt) | Some(TUInt) | Some(TInt64) | Some(TUInt64) |
+    Some(TInt8) | Some(TByte) | Some(TChar) | Some(TBool) | Some(TFloat) | Some(TDouble) => true
+    _ => false
+  }
+}
+
+///|
 fn xpkg_sym_is_scalar_const(view : XpkgSymView, name : String) -> Bool {
   match view.pkg_syms {
     Some(s) => s.scalar_consts.contains(name)
@@ -4714,6 +4754,20 @@ fn xpkg_sym_is_priv_nonscalar_const(view : XpkgSymView, name : String) -> Bool {
 }
 
 ///|
+fn xpkg_table_helper(fd : FnDecl) -> Bool {
+  // A fallback taking the table can stay out of line in its defining package.
+  if fd.type_params.length() != 0 || params_have_mut(fd.params) ||
+    !(fd.ret_ty is TyName("Option", _, _) || fd.ret_ty is TyName("Result", _, _)) { return false }
+  for p in fd.params {
+    match p.ty {
+      TyName("ImmBytes", _, _) | TyName("ImmArray", _, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 fn xpkg_sym_is_inline_priv_fn(view : XpkgSymView, name : String) -> Bool {
   match view.pkg_syms {
     Some(s) => s.inline_priv_fns.contains(name)
@@ -4721,7 +4775,8 @@ fn xpkg_sym_is_inline_priv_fn(view : XpkgSymView, name : String) -> Bool {
       match view.tc {
         Some(tc) =>
           match tc.fns.get(name) {
-            Some(fi) => xpkg_fn_is_inlinable_priv_leaf_tc(tc, fi.decl)
+            Some(fi) => xpkg_fn_is_inlinable_priv_leaf_tc(tc, fi.decl) ||
+              (tc.xpkg_tables.length() > 0 && xpkg_table_helper(fi.decl))
             None => false
           }
         None => false
@@ -4808,7 +4863,11 @@ fn xpkg_expr_link_safe_ex(
       str_arr_contains(locals, name) ||
       name == "None" ||
       xpkg_sym_is_pub_variant(view, name) ||
-      xpkg_sym_is_scalar_const(view, name)
+      xpkg_sym_is_scalar_const(view, name) ||
+      match view.pkg_syms {
+        Some(s) => s.tables.contains(name)
+        None => match view.tc { Some(tc) => tc.xpkg_tables.contains(name); None => false }
+      }
     EPath(q, m, _) => xpkg_sym_is_pub_qual_variant(view, q, m)
     EUnary(_, inner, _) | ETry(inner, _) =>
       xpkg_expr_link_safe_ex(view, inner, locals, allow_priv_fns)
@@ -5233,6 +5292,24 @@ fn xpkg_fn_is_inlinable_view(view : XpkgSymView, fd : FnDecl) -> Bool {
   if cost < 0 || cost > max_cost {
     return false
   }
+  // Retain public scalar dependencies only for actual table readers. Merely
+  // sharing a package with a table must not retain unrelated function bodies.
+  let tables = match view.pkg_syms {
+    Some(s) => s.tables
+    None => match view.tc { Some(tc) => tc.xpkg_tables; None => return false }
+  }
+  if tables.length() > 0 {
+    let refs : Array[String] = []
+    stub_collect_refs_stmts(fd.body, refs, [])
+    let mut reads_table = false
+    for n in refs { if tables.contains(n) { reads_table = true; break } }
+    if reads_table {
+      for n in refs {
+        if xpkg_sym_is_pub_const(view, n) &&
+          (match view.tc { Some(tc) => xpkg_static_pub_scalar(tc, n); None => true }) { locals.push(n) }
+      }
+    }
+  }
   xpkg_stmts_link_safe_ex(view, fd.body, locals, is_opt_res)
 }
 
@@ -5393,8 +5470,9 @@ struct StubLocCtx {
   mut cur_file : String
   mut last_raw_file : String
   mut last_san_file : String
-  /// Top-level `let`s whose initializer is a compile-time builtin call
-  /// (`embed.pion`): written as `= panic()`, their value is the owner's data.
+  /// Checked table shapes. Initializer data belongs to the producer only.
+  static_tables : Map[String, Bool]
+  /// Compile-time builtin calls without a static shape use `= panic()`.
   embed_lets : Map[String, Bool]
   /// Whether the code being written runs the `#verify` arithmetic checks
   /// (`qbe_emit_verify_arith_check`), whose panics carry the position of the
@@ -5415,6 +5493,7 @@ fn stub_loc_disabled() -> StubLocCtx {
     cur_file: "",
     last_raw_file: "",
     last_san_file: "",
+    static_tables: Map([]),
     embed_lets: Map([]),
     verify: false,
   }
@@ -6760,7 +6839,11 @@ fn emit_file_stub_with_syms(
             Some(_) => !cd.is_pub && xpkg_is_const_scalar_expr(cd.value)
             None => false
           })
-        if emit_const_val {
+        // A shape-only witness for the checked static layout. No table
+        // contents are folded from a stub: reads use the producer's slot.
+        if loc.static_tables.contains(cd.name) {
+          sb.write_string(if cd.ty is TyName("ImmBytes", _, _) { " = ImmBytes::new()\n" } else { " = []\n" })
+        } else if emit_const_val && !xpkg_table_decl(cd) {
           sb.write_string(" = ")
           stub_write_expr_loc(sb, loc, cd.value)
           sb.write_string("\n")
@@ -7180,6 +7263,7 @@ fn emit_pion_stub_checked_impl(
     cur_file: "",
     last_raw_file: "",
     last_san_file: "",
+    static_tables: match tc_opt { Some(tc) => tc.xpkg_tables; None => Map([]) },
     embed_lets: match tc_opt {
       Some(tc) => embed_let_names(pkg, tc.embed_reqs)
       None => Map([])
