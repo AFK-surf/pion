@@ -258,6 +258,9 @@ pub struct QbeGen {
   clo_used_tags : Map[String, Bool]
   mut fn_allocs : StringBuilder
   mut fn_body : StringBuilder
+  /// The PIR emitter writing `fn_body`, for coercions that must emit a closure
+  /// (`qbe_coerce_val_ex` reabstracting a function value); `None` outside one.
+  mut cur_pe : Option[PirEmit]
   fn_buf_pool_allocs : Array[StringBuilder]
   fn_buf_pool_body : Array[StringBuilder]
   mut hot_loop_depth : Int
@@ -3871,7 +3874,12 @@ fn qbe_needs_untyped_result_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
 
 ///|
 fn qbe_needs_untyped_val_norm(g : QbeGen, src_ty : Ty, dst_ty : Ty) -> Bool {
-  qbe_needs_untyped_option_norm(g, src_ty, dst_ty) || qbe_needs_untyped_result_norm(g, src_ty, dst_ty)
+  match (src_ty, dst_ty) {
+    // A function value needs a reabstraction thunk (`pir_reabstract_fn`).
+    (TFn(_, sr), TFn(_, dr)) =>
+      qbe_needs_untyped_val_norm(g, subst_ty(sr, g.cur_type_subst), subst_ty(dr, g.cur_type_subst))
+    _ => qbe_needs_untyped_option_norm(g, src_ty, dst_ty) || qbe_needs_untyped_result_norm(g, src_ty, dst_ty)
+  }
 }
 
 ///|
@@ -4771,6 +4779,20 @@ fn qbe_normalize_untyped_none_in_val(
 
 ///|
 fn qbe_coerce_val_ex(g : QbeGen, v : QbeVal, target_ty : Ty, is_owned : Bool) -> (String, Bool) {
+  match v.ty {
+    TFn(_, sr) =>
+      match (subst_ty(target_ty, g.cur_type_subst), g.cur_pe) {
+        (TFn(_, dr), Some(pe)) if qbe_needs_untyped_val_norm(g, subst_ty(sr, g.cur_type_subst), subst_ty(dr, g.cur_type_subst)) => {
+          let th = pir_reabstract_fn(pe, v, subst_ty(target_ty, g.cur_type_subst))
+          if is_owned {
+            qbe_rc_dec(g, v.reg, v.ty)
+          }
+          return (th, !is_owned)
+        }
+        _ => ()
+      }
+    _ => ()
+  }
   let mut cur_reg = v.reg
   let mut cur_ty = v.ty
   let mut cur_owned = is_owned
