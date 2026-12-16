@@ -51,6 +51,24 @@ check_x() {
   echo "p110 cross-pkg $1 ok"
 }
 
+# The comparator travels through two closure environments and an indirect
+# function-value wrapper. The same program must run without any host imports.
+cp "$DIR/eq_capture.pion" "$TMP_DIR/eq_capture.pion"
+echo 'pub fn main() -> Int { check_eq() }' >> "$TMP_DIR/eq_capture.pion"
+for mode in --dev --release; do
+  PION_VERIFY_MONO_CANON=1 "$PIONC" build "$mode" "$TMP_DIR/eq_capture.pion" -o "$TMP_DIR/eq_native"
+  "$TMP_DIR/eq_native"
+  if command -v node >/dev/null 2>&1; then
+    PION_VERIFY_MONO_CANON=1 "$PIONC" build "$mode" --target wasm32 --wasm-plugin --no-main "$DIR/eq_capture.pion" -o "$TMP_DIR/eq.wasm"
+    node - "$TMP_DIR/eq.wasm" <<'JS'
+const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[2]))
+if (WebAssembly.Module.imports(m).length) throw Error("unexpected equality imports")
+const rc = new WebAssembly.Instance(m, {}).exports.check_eq()
+if (rc) throw Error("generic equality mismatch " + rc)
+JS
+  fi
+done
+
 # 1. SSA shape + native dev / --release output
 for MODE in dev release; do
   FLAG=""

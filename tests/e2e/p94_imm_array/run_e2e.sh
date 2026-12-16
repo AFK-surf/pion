@@ -689,8 +689,8 @@ for ORD in 1 2; do
   "$PIONC" build --target wasm32 --emit-ssa "$TMP_DIR/xhyp_app${ORD}.ssa" -o "$TMP_DIR/xhyp_app${ORD}.wasm" "$TMP_DIR/xhyp/app${ORD}"
   grep -Eq 'pion_eq_iarr_st_0P(4_a_db|16_a_db_u_u[0-9a-f]{8})_N4_Item_A0\(' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a-b::Item eq helper in app${ORD}" >&2; grep 'pion_eq_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
   grep -Eq 'pion_eq_iarr_st_0P(4_a_ub|16_a_ub_u_u[0-9a-f]{8})_N4_Item_A0\(' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a_b::Item eq helper in app${ORD}" >&2; grep 'pion_eq_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
-  grep -Eq 'same__mono_ImmArray_0L[0-9]+_0P(4_a_db|16_a_db_u_u[0-9a-f]{8})_N4_Item\(' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a-b::Item mono same in app${ORD}" >&2; grep 'same__mono_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
-  grep -Eq 'same__mono_ImmArray_0L[0-9]+_(a_b__Item|0P16_a_ub_u_u[0-9a-f]{8}_N4_Item)\(' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a_b::Item mono same in app${ORD}" >&2; grep 'same__mono_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
+  grep -Eq 'call \$[[:alnum:]_]*fn_same__mono__ZQ_ZV_ZO\(l [^,]+, l [^,]+, l \$[[:alnum:]_]*pion_eq_iarr_st_0P(4_a_db|16_a_db_u_u[0-9a-f]{8})_N4_Item_A0\)' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a-b::Item comparator in shared same call in app${ORD}" >&2; grep 'same__mono_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
+  grep -Eq 'call \$[[:alnum:]_]*fn_same__mono__ZQ_ZV_ZO\(l [^,]+, l [^,]+, l \$[[:alnum:]_]*pion_eq_iarr_st_0P(4_a_ub|16_a_ub_u_u[0-9a-f]{8})_N4_Item_A0\)' "$TMP_DIR/xhyp_app${ORD}.ssa" || { echo "FAIL: missing a_b::Item comparator in shared same call in app${ORD}" >&2; grep 'same__mono_' "$TMP_DIR/xhyp_app${ORD}.ssa" >&2 || true; exit 1; }
   if command -v node >/dev/null 2>&1; then
     XHYP_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/xhyp_app${ORD}.wasm")"
     [ "$XHYP_WASM" = "J3_XHYP${ORD}_OK" ] || { echo "FAIL: xhyp${ORD} wasm32: $XHYP_WASM" >&2; exit 1; }

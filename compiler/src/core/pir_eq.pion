@@ -1,0 +1,218 @@
+///|
+/// A checker-recorded equality dependency or an explicit builtin Eq bound.
+/// Other bounds can select methods, even when their arguments have identical layouts.
+fn pir_eq_required(tc : TypeChecker, fd : FnDecl, tp : String) -> Bool {
+  let mut required = eq_tparams_has(tc, span_key(fd.span), tp)
+  for bound in fd.type_bounds {
+    if bound.param == tp {
+      for tr in bound.traits {
+        if tr != "@builtin:Eq" && canon_trait_name(tc, tr) != "@builtin:Eq" { return false }
+        required = true
+      }
+    }
+  }
+  required
+}
+
+///|
+/// Cache by declaration and formal, never by the representative's concrete type.
+/// 0 = keep concrete (also breaks cycles), 1 = direct, 2 = forwarded.
+fn pir_eq_mode(g : QbeGen, fi : FnInfo, pkg : String, tp : String) -> Int {
+  let fd = fi.decl
+  let tc = qbe_generic_tc_for_pkg(g, pkg)
+  if !g.tc.in_pass3 || fd.is_verify || !pir_eq_required(tc, fd, tp) { return 0 }
+  let key = qbe_generic_decl_key(g, fi, pkg) + "#" + tp
+  if g.eq_modes.get(key) is Some(mode) { return mode }
+  g.eq_modes.set(key, 0)
+  if qbe_fn_is_stub_body(fd.body) || qbe_generic_is_canon_unsafe(g, fi, pkg) { return 0 }
+  // Only ordinary declarations use the direct-call ABI. In particular, the
+  // builtin Eq implementation thunk always passes exactly two operands.
+  let item = if fd.receiver_type == "" { fd.name } else { fd.receiver_type + "::" + fd.name }
+  let lg = pir_get_lg(g)
+  let decl = match lg_find_fn(lg, tc.pkg_name, item) { Some(f) => f; None => return 0 }
+  if span_key(decl.decl.span) != span_key(fd.span) { return 0 }
+  for op in tc.op_tparams.get(span_key(fd.span)).unwrap_or([]) {
+    if op == "num:" + tp || op == "ord:" + tp || op == "add:" + tp || op == "int:" + tp { return 0 }
+  }
+  let mode = [0]
+  // The AST walker visits parents before children. Reset the inherited loop
+  // state at each closure boundary, including closures created inside loops.
+  let loops = [false]
+  let reject = qbe_ast_any_stmts(fd.body, 0, -1, false,
+    fn(e, depth) {
+      if loops.length() == depth + 1 { loops.push(false) }
+      loops[depth + 1] = loops[depth] && !(e is EClosure(_, _, _, _))
+      pir_eq_check_expr(g, tc, tp, e, mode, loops[depth])
+    },
+    fn(st, depth) {
+      if loops.length() == depth + 1 { loops.push(false) }
+      loops[depth + 1] = loops[depth] || (match st {
+        SWhile(_, _, _) | SBenchLoop(_, _) | SFor(_, _, _, _, _)
+        | SForRange(_, _, _, _, _, _) | SForIn(_, _, _, _, _) => true
+        _ => false
+      })
+      0
+    },
+  )
+  if reject { return 0 }
+  g.eq_modes.set(key, mode[0])
+  mode[0]
+}
+
+///|
+fn pir_eq_check_expr(g : QbeGen, tc : TypeChecker, tp : String, e : Expr, mode : Array[Int], in_loop : Bool) -> Int {
+  let sp = expr_span(e)
+  match e {
+    EBinary(op, _, _, _) if op == "==" || op == "!=" => {
+      let t = match tc_let_infer_get(tc, sp, LI_TAG_EQ_OP) { Some(t) => t; None => return 1 }
+      if t is TParam(n) && n == tp {
+        if in_loop { return 1 }
+        if mode[0] == 0 { mode[0] = 1 }
+      } else if ty_mentions_tparam(t, tp) { return 1 }
+      return 0
+    }
+    EMethodCall(_, m, _, _) =>
+      if li_eq_op_method_name(m) || m == "eq" || m == "equal" { return 1 }
+    ECall(EPath(_, m, _), _, _) if m == "eq" || m == "equal" => return 1
+    ECall(_, _, _) => ()
+    EIdent(_, _) | EPath(_, _, _) => {
+      if tc_let_infer_get(tc, sp, LI_TAG_FNVAL) is Some(t) && ty_mentions_tparam(t, tp) {
+        let fi = match tc_generic_fn_ref(tc, env_new(TUnit, []), e) { Some(f) => f; None => return 1 }
+        let pkg = match e {
+          EPath(q, _, _) => match resolve_pkg_for_lookup(tc, q, false) {
+            Some(ip) => ip.name
+            None => if has_qual_sep(q) { return 1 } else { tc.pkg_name }
+          }
+          _ => tc.pkg_name
+        }
+        let raw = pir_eq_ref_subst(fi, t)
+        for child in fi.decl.type_params {
+          let arg = raw.get(child).unwrap_or(TError)
+          if ty_has_unresolved(arg) { return 1 }
+          if ty_mentions_tparam(arg, tp) {
+            if in_loop || !(arg is TParam(_)) || pir_eq_mode(g, fi, qbe_norm_mono_pkg(g, pkg), child) == 0 { return 1 }
+            mode[0] = 2
+          }
+        }
+      }
+      return 0
+    }
+    _ => return 0
+  }
+  let ts = match tc_call_type_args_get(tc, sp) { Some(ts) => ts; None => return 0 }
+  let mut i = 0
+  for t in ts {
+    if ty_mentions_tparam(t, tp) {
+      let target = match e {
+        EMethodCall(obj, m, _, _) => match tc_expr_ty_get(tc, expr_span(obj)) {
+          Some(TStruct(n, _)) | Some(TEnum(n, _)) => l_gq(tc.pkg_name, n) + "::" + m
+          _ => return 1
+        }
+        _ => tc_call_target_get(tc, sp).unwrap_or("")
+      }
+      let (pkg, item) = qual_pair(target)
+      let fi = match lg_find_fn(pir_get_lg(g), pkg, item) { Some(f) => f; None => return 1 }
+      if i >= fi.decl.type_params.length() { return 1 }
+      let child = fi.decl.type_params[i]
+      let np = qbe_norm_mono_pkg(g, pkg)
+      if !qbe_fn_tparam_can_canon_rc(g, fi, np, child) {
+        if in_loop || !(t is TParam(_)) || pir_eq_mode(g, fi, np, child) == 0 { return 1 }
+        mode[0] = 2
+      }
+    }
+    i = i + 1
+  }
+  0
+}
+
+///|
+/// Forwarded tuples must agree in both boxed and inline-array contexts.
+/// A single flat layout may have multiple different boxed freeze classes.
+fn pir_eq_tag(g : QbeGen, fi : FnInfo, pkg : String, tp : String, t : Ty, tag : String) -> String {
+  if tag == "" { return "" }
+  let mode = pir_eq_mode(g, fi, pkg, tp)
+  if mode == 0 { return "" }
+  if mode == 2 && t is TTuple(_) && qbe_flat_pod_stride(g, t) > 0 {
+    let boxed = qbe_canon_rc_tag(g, t, false)
+    let flat = qbe_canon_rc_tag(g, t, true)
+    if boxed == "" || flat == "" { return "" }
+    return "_ZQ" + flat + boxed
+  }
+  "_ZQ" + tag
+}
+
+///|
+fn pir_eq_address(g : QbeGen, t : Ty) -> String {
+  let str = t is TString
+  if str && !g.target_wasm { return "$pion_str_eq" }
+  if !str && qbe_type_needs_eq_fn(g, t) { return qbe_ensure_eq_fn(g, t) }
+  let sym = if str { "$__pion_eq_str" } else { "$__pion_eq_word" }
+  if !g.eq_fn_seen.contains(sym) {
+    g.eq_fn_seen.set(sym, true)
+    let cmp = if str { "call $pion_str_eq(l %a, l %b)" } else { "ceql %a, %b" }
+    g.extra_fns.push("function w " + sym + "(l %a, l %b) {\n@start\n    %r =w " + cmp + "\n    ret %r\n}\n\n")
+  }
+  sym
+}
+
+///|
+fn pir_eq_args(g : QbeGen, mono : QbeMonoTarget, dicts : Array[LDict], out : Array[String]) -> Unit {
+  for slot in mono.eq_slots {
+    let tp = slice_str(slot, 3, slot.length())
+    let mut reg = ""
+    for d in dicts {
+      if d is LDParam(child, parent) && child == tp { reg = "%tp_eq_" + parent }
+    }
+    out.push(if reg != "" { reg } else { pir_eq_address(g, mono.subst.get(tp).unwrap_or(TError)) })
+  }
+}
+
+///|
+fn pir_eq_forward(b : LB, tparams : Array[String], sp : Span) -> Array[LDict] {
+  let dicts : Array[LDict] = []
+  if b.eq_slots.length() > 0 && tc_call_type_args_get(b.tc, sp) is Some(raw) {
+    let mut j = 0
+    while j < raw.length() && j < tparams.length() {
+      if raw[j] is TParam(tp) && str_arr_contains(b.eq_slots, "eq_" + tp) {
+        dicts.push(LDParam(tparams[j], tp))
+      }
+      j = j + 1
+    }
+  }
+  dicts
+}
+
+///|
+fn pir_emit_eq_dict(g : QbeGen, name : String, l : QbeVal, r : QbeVal) -> QbeVal {
+  let eq = qbe_tmp(g)
+  qbe_emit(g, eq + " =w call %tp_eq_" + slice_str(name, 9, name.length()) + "(l " + l.reg + ", l " + r.reg + ")")
+  let w = pir_emit_eq_w(g, slice_str(name, 7, 9), eq)
+  let reg = qbe_tmp(g)
+  qbe_emit3(g, reg, " =l extuw ", w)
+  qval(reg, TBool)
+}
+
+///|
+/// Recover the formal-to-formal mapping from the checker's uninstantiated
+/// function value, before applying the enclosing mono substitution.
+fn pir_eq_ref_subst(fi : FnInfo, t : Ty) -> Map[String, Ty] {
+  let raw : Map[String, Ty] = Map([])
+  unify_tparams(TFn(fi.param_tys, fi.ret_ty), t, raw)
+  raw
+}
+
+///|
+fn pir_eq_ref_dicts(g : QbeGen, fi : FnInfo, sp : Span) -> Array[LDict] {
+  let ds : Array[LDict] = []
+  if g.live_tparams.length() == 0 || g.cur_type_subst.length() == 0 { return ds }
+  let tc = qbe_generic_tc_for_pkg(g, g.mono_pkg)
+  if tc_let_infer_get(tc, sp, LI_TAG_FNVAL) is Some(t) {
+    let raw = pir_eq_ref_subst(fi, t)
+    for tp in fi.decl.type_params {
+      if raw.get(tp) is Some(TParam(n)) && str_arr_contains(g.live_tparams, "eq_" + n) {
+        ds.push(LDParam(tp, n))
+      }
+    }
+  }
+  ds
+}

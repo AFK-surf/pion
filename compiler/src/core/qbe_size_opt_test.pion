@@ -1012,6 +1012,7 @@ test "mono_canon_rc_niche_sharing_and_negative_gates" {
     #|  (k.tag_len(), Some(v))
     #|}
     #|
+    #|fn arrays_eq[T : Eq](a : Array[T], b : Array[T]) -> Bool { a == b }
     #|fn same_eq[T](a : T, b : T) -> Bool {
     #|  a == b
     #|}
@@ -1084,6 +1085,7 @@ test "mono_canon_rc_niche_sharing_and_negative_gates" {
     #|  let _ = slot_first_tagged(a, "hi")
     #|  let _ = slot_first_tagged(a, bs)
     #|  let _ = slot_first_tagged(b, a)
+    #|  let _ = arrays_eq(["x"], ["y"])
     #|  let _ = same_eq("x", "y")
     #|  let _ = same_eq(uc, UnitColor::Green)
     #|  let ch : Channel[Alpha] = Channel::new()
@@ -1136,7 +1138,7 @@ test "mono_canon_rc_niche_sharing_and_negative_gates" {
   assert_true(!ssa.contains("slot_first_tagged__mono_0L13_mcanon__Alpha_0L13_mcanon__Gamma("), ssa)
 
   // Negative gates: StrView (`$pion_freeze_strview`), PurePod, FlatVal, Niche2, UnitColor,
-  // Option[Alpha], bare fn-value channel sender (`make_sender`), eq_tparams, and Channel
+  // bare fn-value channel sender (`make_sender`) and Channel
   // must all stay concrete.
   assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L7_StrView("), ssa)
   assert_true(ssa.contains("function l $pion_fn_slot_get__mono_Int_0L15_mcanon__PurePod("), ssa)
@@ -1156,12 +1158,16 @@ test "mono_canon_rc_niche_sharing_and_negative_gates" {
   assert_true(ssa.contains("function l $pion_fn_set_some__mono_0L7_StrView("), ssa)
   assert_true(ssa.contains("function l $pion_fn_make_sender__mono_0L13_mcanon__Alpha("), ssa)
   assert_true(ssa.contains("function l $pion_fn_make_sender__mono_0L13_mcanon__Gamma("), ssa)
-  assert_true(ssa.contains("function l $pion_fn_same_eq__mono_String("), ssa)
+  assert_true(ssa.contains("function l $pion_fn_same_eq__mono__ZQ_ZO("), "checked same_eq")
+  assert_true(ssa.contains("l $pion_str_eq"), "Native String comparator")
+  assert_true(ssa.contains("function l $pion_fn_arrays_eq__mono_String("), "compound equality")
   assert_true(ssa.contains("function l $pion_fn_send_chan__mono_0L13_mcanon__Alpha("), ssa)
 
-  // Unchecked `emit_qbe_package` (`!tc.in_pass3`) must fall back conservatively on eq/arith.
-  let ssa_no_tc = emit_qbe_package(cr.pkg, false).ssa
-  assert_true(ssa_no_tc.contains("function l $pion_fn_same_eq__mono_String("), ssa_no_tc)
+  // emit_qbe_package rebuilds a checked tc. Exercise the pre-pass3 guard explicitly.
+  let early = build_typechecker_for_codegen(cr.pkg)
+  early.in_pass3 = false
+  let ssa_no_tc = emit_qbe_package_with_tc(cr.pkg, early, false).ssa
+  assert_true(ssa_no_tc.contains("function l $pion_fn_same_eq__mono_String("), "unchecked same_eq")
 }
 
 ///|
@@ -2717,6 +2723,74 @@ test "mono_canon_boxed_keys_and_primitive_field_updates" {
         for name in ["lookup", "indirect", "add"] {
           assert_eq(qso_mono_defs(plain.ssa, name), 2)
         }
+      }
+    }
+  }
+}
+
+///|
+test "mono_canon_eq_dictionary_identity_and_forwarded_tuple_layout" {
+  let src =
+    #|#derive(Eq)
+    #|struct A { v : String }
+    #|#derive(Eq)
+    #|struct B { s : String }
+    #|struct Fixed { table : Map[Int, String] }
+    #|struct Dep[T] { table : Map[Int, T] }
+    #|fn same[T : Eq](x : T, y : T) -> Bool { x == y }
+    #|fn both[T : Eq, U : Eq](x : T, y : T, a : U, b : U) -> Bool { x != y && a == b }
+    #|fn mixed[T : Eq, U : Eq](x : T, y : T, a : Array[U], b : Array[U]) -> Bool { x != y && a == b }
+    #|fn via[T : Eq](xs : Array[T], y : T) -> Bool { same(xs[0], y) }
+    #|fn hot[T : Eq](xs : Array[T], y : T) -> Bool {
+    #|  for x in xs { if x == y { return true } }
+    #|  false
+    #|}
+    #|fn delayed[T : Eq](x : T, y : T) -> () -> Bool {
+    #|  while true { return fn() { x == y } }
+    #|  fn() { false }
+    #|}
+    #|fn fixed[T : Eq](f : Fixed, x : T, y : T) -> Bool { let _ = f; x == y }
+    #|fn dep[T : Eq](f : Dep[T], x : T, y : T) -> Bool { let _ = f; x == y }
+    #|pub fn main() -> Int {
+    #|  let a = A::{ v: "a" }
+    #|  let b = B::{ s: "b" }
+    #|  let _ = both(a,a,a,a)
+    #|  let _ = both(a,a,b,b)
+    #|  let _ = mixed(a,a,[b],[b])
+    #|  let _ = mixed(b,b,[a],[a])
+    #|  let _ = via([(a,1)],(a,1))
+    #|  let _ = via([(b,1)],(b,1))
+    #|  let _ = via([("s",1)],("s",1))
+    #|  let _ = hot(["a"], "b")
+    #|  let _ = delayed("a", "b")
+    #|  let _ = fixed(Fixed::{ table: Map::new() }, a, a)
+    #|  let _ = dep(Dep::{ table: Map::new() }, a, a)
+    #|  0
+    #|}
+  let cr = check_source_files_full("eq", ["eq.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  assert_eq(pir_eq_address(g, TPtr), "$__pion_eq_word")
+  assert_eq(pir_eq_address(g, TPtr), "$__pion_eq_word")
+  assert_eq(g.extra_fns.length(), 1)
+  for target in ["", "wasm32"] {
+    for release in [false, true] {
+      let plain = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(true)
+      let verified = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target)
+      qbe_set_verify_mono_canon(false)
+      assert_eq(verified.error_json, "")
+      assert_eq(verified.ssa, plain.ssa)
+      if !release {
+        let s = plain.ssa
+        assert_true(s.contains("hot__mono_String(") && !s.contains("hot__mono__ZQ"), "loop")
+        assert_true(s.contains("delayed__mono__ZQ_ZO("), "closure reset")
+        assert_eq(s.contains("function w $__pion_eq_str("), target == "wasm32")
+        assert_eq(qso_mono_defs(s, "both"), 1)
+        assert_true(s.contains("call %tp_eq_T(") && s.contains("call %tp_eq_U("), s)
+        assert_true(s.contains("mixed__mono__ZQ") && qso_mono_defs(s, "mixed") == 2, s)
+        assert_true(s.contains("via__mono__ZQ_ZT") && s.contains("fixed__mono__ZQ"), s)
+        assert_true(!s.contains("dep__mono__ZQ") && qso_mono_defs(s, "dep") == 1, s)
       }
     }
   }

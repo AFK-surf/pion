@@ -97,7 +97,7 @@ fn qbe_request_mono(
   // The current body may still need a call target to finish lowering. Once
   // failed, no new work is queued and no code from this generator is returned.
   if g.mono_error != "" {
-    return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+    return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
   }
   let mut size = 0
   for tp in finfo.decl.type_params {
@@ -110,7 +110,7 @@ fn qbe_request_mono(
         g, finfo.decl, "type arguments exceed the size or depth limit",
         "Use a simpler type argument or move nested data into a concrete struct.",
       )
-      return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+      return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
     }
   }
   let qsubst : Map[String, Ty] = Map([])
@@ -131,19 +131,20 @@ fn qbe_request_mono(
   }
   let norm_decl_pkg = qbe_norm_mono_pkg(g, decl_pkg)
   let raw_sym = qbe_mono_fn_sym(base_sym, finfo.decl.type_params, req_subst)
-  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg)
+  let eq_slots : Array[String] = []
+  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg, eq_slots)
   let is_canon = mono_sym != raw_sym
   let seen = g.mono_seen.contains(mono_sym)
   let verify = seen && g.verify_mono_canon && is_canon && !g.mono_canon_check_seen.contains(raw_sym)
   if !verify && (seen || g.verify_mono_in_progress) {
-    return QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
+    return QbeMonoTarget::{ eq_slots: eq_slots, sym: mono_sym, subst: qsubst }
   }
   if g.mono_requests_left <= 0 || size > g.mono_nodes_left {
     qbe_mono_fail(
       g, finfo.decl, "specialization budget exhausted for this compilation unit",
       "Reuse concrete type arguments or move common work into a non-generic function.",
     )
-    return QbeMonoTarget::{ sym: base_sym, subst: Map([]) }
+    return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
   }
   g.mono_requests_left = g.mono_requests_left - 1
   g.mono_nodes_left = g.mono_nodes_left - size
@@ -156,7 +157,8 @@ fn qbe_request_mono(
       match req_subst.get(tp) {
         Some(cty) =>
           if qbe_canon_tag_in(g, finfo, norm_decl_pkg, cty).length() > 0 &&
-            qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
+            (qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) ||
+              str_arr_contains(eq_slots, "eq_" + tp)) {
             rep_tys.push(cty)
             match cty {
               TOption(inner) => rep_tys.push(inner)
@@ -187,6 +189,7 @@ fn qbe_request_mono(
     }
   }
   let req = QbeMonoReq::{
+    eq_slots: eq_slots,
     sym: mono_sym,
     base_sym: base_sym,
     is_canon: is_canon,
@@ -202,7 +205,7 @@ fn qbe_request_mono(
     g.mono_seen.set(mono_sym, true)
     g.mono_queue.push(req)
   }
-  QbeMonoTarget::{ sym: mono_sym, subst: qsubst }
+  QbeMonoTarget::{ eq_slots: eq_slots, sym: mono_sym, subst: qsubst }
 }
 
 ///|
