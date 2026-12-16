@@ -1515,6 +1515,49 @@ test "mut_global: E_NOT_SEND traces indirect calls and local function values" {
 }
 
 ///|
+test "diagnostic witnesses: two stub hops and legacy mutable globals" {
+  let src =
+  #|let G : Array[Int] = []
+  #|pub fn touch() -> Unit { G.push(1) }
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [src], [], false)
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let legacy =
+  #|// @pion-mut-global f:touch
+  #|pub fn touch() -> Unit { () }
+  let wrap =
+  #|import "dep"
+  #|pub fn relay() -> Unit { dep::touch() }
+  let app =
+  #|import "mid"
+  #|#any_thread
+  #|pub extern "C" fn entry() -> Int { mid::relay(); 0 }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { mid::relay() }) })
+  #|  0
+  #|}
+  for text in [stub, legacy] {
+    let a = check_source_files_with_imports("dep", ["dep.pionstub"], [text], [], false)
+    let deps = [imported_pkg_new("dep", a.tc)]
+    let b = check_source_files_with_imports("mid", ["mid.pion"], [wrap], deps, false)
+    let mid = emit_pion_stub_ex_tc(b.pkg, b.tc, "", "")
+    let cached = check_source_files_with_imports("mid", ["mid.pionstub"], [mid], deps, false)
+    let c = check_source_files_with_imports("app", ["app.pion"], [app], [imported_pkg_new("mid", cached.tc)], false)
+    assert_true(c.diagnostics.length() == 2, check_result_to_json(c.diagnostics))
+    for d in c.diagnostics {
+      assert_eq(d.code, "E_NOT_SEND")
+      assert_true(d.message.contains("mid::relay"), d.message)
+      if text == stub {
+        assert_true(d.message.contains("`dep::G`"), d.message)
+        if d.message.contains("`spawn`") { assert_true(d.fixit.contains("`dep::G`"), d.fixit) }
+      } else {
+        assert_true(!d.message.contains("dep::G"), d.message)
+        if d.message.contains("`spawn`") { assert_true(d.message.contains("state in package `mid`"), d.message) }
+      }
+    }
+  }
+}
+
+///|
 test "mut_global: E_NOT_SEND traces a call to an imported export" {
   let dep =
   #|let TAB : Array[Int] = []
@@ -1536,7 +1579,7 @@ test "mut_global: E_NOT_SEND traces a call to an imported export" {
   assert_true(ds.length() == 2, check_result_to_json(ds))
   assert_eq(ds[0].code, "E_NOT_SEND")
   assert_eq(ds[1].code, "E_NOT_SEND")
-  let base = "cannot call `dep::touch` across `spawn`: it accesses mutable non-`Send` top-level state in package `dep`"
+  let base = "cannot call `dep::touch` across `spawn`: it accesses mutable non-`Send` top-level binding `dep::TAB`"
   assert_eq(ds[0].message, base + " (via `run -> wrap -> dep::touch`)")
   assert_eq(ds[1].message, base)
 }
