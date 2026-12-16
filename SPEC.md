@@ -4712,6 +4712,20 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows `CreateFileW(FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)` + `SetFileTime` (works for both files and directories;
     timestamps `<= -11644473600000` or past the `FILETIME` upper bound return `InvalidInput`).
     A trailing separator requires a directory (`NotADirectory` otherwise).
+  - `set_times_nofollow(w, path, atime_ms, mtime_ms) -> Result[Unit, IoError]` uses the same epoch milliseconds and range checks as `set_times` but strips trailing separators and updates the entry itself, even a dangling link (`AT_SYMLINK_NOFOLLOW` or `FILE_FLAG_OPEN_REPARSE_POINT`).
+    `file_set_times(w, f, atime_ms, mtime_ms) -> Result[Unit, IoError]` updates the open file with `futimens` or `SetFileTime` (Windows requires `FILE_WRITE_ATTRIBUTES`).
+    Unrepresentable timestamps return `InvalidInput` (on POSIX the seconds must fit `time_t`; filesystems may further limit precision or range).
+  - `reflink(w, src, dst) -> Result[Unit, IoError]` requests a copy-on-write clone, stripping trailing separators and not following either final link.
+    Apple `clonefile` with `CLONE_NOFOLLOW` can clone regular files, links and directory trees;
+    Linux accepts regular files only (`FilesystemLoop` for links, `Unsupported` for directories, `InvalidInput` for other opened types).
+    `dir_reflink_file(w, src, dst_dir, dst_name) -> Result[Unit, IoError]` clones an open regular file into one valid child component of an open directory (`fclonefileat` on Apple, `FICLONE` on Linux).
+    Both create exclusively (`AlreadyExists` for an occupied destination);
+    Linux restores the source's low nine permission bits and removes the new entry on failure, but creation and cloning are not atomic there.
+    `file_reflink(w, dst, src) -> Result[Unit, IoError]` issues Linux `FICLONE` between open files; use a fresh writable destination as this does not truncate a longer destination or copy metadata.
+    None of these operations falls back to copying bytes: unavailable cloning returns `Unsupported` (including Windows), and a reported `EXDEV` maps to `CrossesDevices`.
+  - `file_has_extra_metadata(w, f) -> Result[Bool, IoError]` checks special mode bits and visible extended attributes on Linux and Apple, plus BSD flags on Apple and extended ACL entries on macOS (not iOS).
+    Unsupported attribute lists count as empty; other platforms return `Unsupported`.
+    These handle operations reject closed handles with `InvalidInput` before platform dispatch.
   - `disk_free(w, path) -> Result[DiskSpace, IoError]` returns `DiskSpace { available_bytes : Int64, free_bytes : Int64, total_bytes : Int64 }` for the filesystem containing `path` (saturated at `Int64::max_value()`): macOS / iOS `statfs` (64-bit block counts);
     other POSIX `statvfs` (`unit = f_frsize ? f_frsize : f_bsize`, clamping negative / wrapped `f_bavail` to `0`);
     Windows `GetDiskFreeSpaceExW` (resolving regular files, cross-volume symlinks and UNC roots via `GetFinalPathNameByHandleW` + `GetVolumePathNameW`).

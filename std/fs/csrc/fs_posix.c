@@ -40,10 +40,20 @@
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <sys/clonefile.h>
+#include <TargetConditionals.h>
+#include <sys/xattr.h>
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
+#include <sys/acl.h>
+#endif
 #include <sys/mount.h>
 #endif
 #ifdef __linux__
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <sys/xattr.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #endif
 
 /* Open flags (mirrors `fs.pion`). */
@@ -422,9 +432,8 @@ int32_t pion_fs_std_utimes_nofollow_now(const char *path, int32_t len, char *err
     return rc;
 }
 
-int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
-                              char *err_buf, int32_t err_cap) {
-    if (!check_path(path, len, err_buf, err_cap)) return -1;
+static int set_times_at(int fd, const char *path, int flags, int64_t atime_ms, int64_t mtime_ms,
+                        char *err_buf, int32_t err_cap) {
     struct timespec ts[2];
     if (!ms_to_timespec(atime_ms, &ts[0]) || !ms_to_timespec(mtime_ms, &ts[1])) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_times: timestamp out of range");
@@ -432,13 +441,180 @@ int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, i
     }
     int rc;
     do {
-        rc = utimensat(AT_FDCWD, path, ts, 0);
+        rc = path ? utimensat(fd, path, ts, flags) : futimens(fd, ts);
     } while (rc != 0 && errno == EINTR);
     if (rc != 0) {
-        set_errno_err(err_buf, err_cap, "utimensat failed", errno);
+        set_errno_err(err_buf, err_cap, path ? "utimensat failed" : "futimens failed", errno);
         return -1;
     }
     return 0;
+}
+
+int32_t pion_fs_std_set_times(const char *path, int32_t len, int32_t nofollow, int64_t atime, int64_t mtime,
+                              char *err, int32_t cap) {
+    if (!check_path(path, len, err, cap)) return -1;
+    return set_times_at(AT_FDCWD, path, nofollow ? AT_SYMLINK_NOFOLLOW : 0, atime, mtime, err, cap);
+}
+
+int32_t pion_fs_file_set_times(int64_t handle, int64_t atime, int64_t mtime, char *err, int32_t cap) {
+    return set_times_at((int)handle, NULL, 0, atime, mtime, err, cap);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static int clone_error(char *err, int32_t cap, int code) {
+    if (code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL || code == ENOSYS
+#ifdef __linux__
+        || code == ENOTTY || code == EPERM
+#endif
+    ) {
+        set_errno_err_kind(err, cap, PION_IOERR_UNSUPPORTED, "reflink", code);
+    } else {
+        set_errno_err(err, cap, "reflink", code);
+    }
+    return -1;
+}
+#endif
+
+int32_t pion_fs_file_reflink(int64_t dst, int64_t src, char *err, int32_t cap) {
+#ifdef __linux__
+    int rc;
+    do {
+        rc = ioctl((int)dst, FICLONE, (int)src);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? clone_error(err, cap, errno) : 0;
+#else
+    (void)dst;
+    (void)src;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: file_reflink");
+    return -1;
+#endif
+}
+
+#ifdef __linux__
+static int clone_new(int src, int parent, const char *name, int access_mode, mode_t mode, char *err, int32_t cap) {
+    int out;
+    do {
+        out = openat(parent, name, access_mode | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+    } while (out < 0 && errno == EINTR);
+    if (out < 0) {
+        set_errno_err(err, cap, "reflink: create", errno);
+        return -1;
+    }
+    int rc = pion_fs_file_reflink(out, src, err, cap);
+    if (rc == 0 && fchmod(out, mode) != 0) {
+        set_errno_err(err, cap, "reflink: fchmod", errno);
+        rc = -1;
+    }
+    if (close(out) != 0 && errno != EINTR && rc == 0) {
+        set_errno_err(err, cap, "reflink: close", errno);
+        rc = -1;
+    }
+    if (rc != 0) {
+        while (unlinkat(parent, name, 0) != 0 && errno == EINTR) {}
+    }
+    return rc;
+}
+#endif
+
+int32_t pion_fs_dir_reflink_file(int64_t src, int64_t parent, const char *name, char *err, int32_t cap) {
+#if defined(__APPLE__) || defined(__linux__)
+    struct stat st;
+    if (fstat((int)src, &st) != 0) {
+        set_errno_err(err, cap, "dir_reflink_file: fstat", errno);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        set_err(err, cap, S_ISDIR(st.st_mode) ? PION_IOERR_IS_A_DIRECTORY : PION_IOERR_INVALID_INPUT,
+                "dir_reflink_file: expected a regular file");
+        return -1;
+    }
+#ifdef __APPLE__
+    if (fclonefileat((int)src, (int)parent, name, CLONE_NOFOLLOW) == 0) return 0;
+    return clone_error(err, cap, errno);
+#else
+    return clone_new((int)src, (int)parent, name, O_RDWR, st.st_mode & 0777, err, cap);
+#endif
+#else
+    (void)src;
+    (void)parent;
+    (void)name;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: dir_reflink_file");
+    return -1;
+#endif
+}
+
+int32_t pion_fs_std_reflink(const char *src, int32_t slen, const char *dst, int32_t dlen, char *err, int32_t cap) {
+    if (!check_path(src, slen, err, cap) || !check_path(dst, dlen, err, cap)) return -1;
+#ifdef __APPLE__
+    if (clonefile(src, dst, CLONE_NOFOLLOW) == 0) return 0;
+    return clone_error(err, cap, errno);
+#elif defined(__linux__)
+    int in;
+    do {
+        in = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } while (in < 0 && errno == EINTR);
+    if (in < 0) {
+        set_errno_err(err, cap, "reflink: open", errno);
+        return -1;
+    }
+    struct stat st;
+    int rc = -1;
+    if (fstat(in, &st) != 0) {
+        set_errno_err(err, cap, "reflink: fstat", errno);
+    } else if (!S_ISREG(st.st_mode)) {
+        set_err(err, cap, S_ISDIR(st.st_mode) ? PION_IOERR_UNSUPPORTED : PION_IOERR_INVALID_INPUT,
+                "reflink: expected a regular file");
+    } else {
+        rc = clone_new(in, AT_FDCWD, dst, O_WRONLY, st.st_mode & 0777, err, cap);
+    }
+    close(in);
+    return rc;
+#else
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: reflink");
+    return -1;
+#endif
+}
+
+int32_t pion_fs_file_has_extra_metadata(int64_t handle, char *err, int32_t cap) {
+#if defined(__APPLE__) || defined(__linux__)
+    int fd = (int)handle;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        set_errno_err(err, cap, "fstat", errno);
+        return -1;
+    }
+    if (st.st_mode & 07000) return 1;
+#ifdef __APPLE__
+    if (st.st_flags) return 1;
+    ssize_t size = flistxattr(fd, NULL, 0, 0);
+#else
+    ssize_t size = flistxattr(fd, NULL, 0);
+    if (size < 0 && errno == ENOSYS) return 0;
+#endif
+    if (size > 0) return 1;
+    if (size < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) {
+        set_errno_err(err, cap, "flistxattr", errno);
+        return -1;
+    }
+#if defined(__APPLE__) && (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE)
+    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (acl) {
+        acl_entry_t entry;
+        int present = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == 0;
+        acl_free(acl);
+        return present;
+    }
+    if (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP) {
+        set_errno_err(err, cap, "acl_get_fd_np", errno);
+        return -1;
+    }
+#endif
+    return 0;
+#else
+    (void)handle;
+    set_err(err, cap, PION_IOERR_UNSUPPORTED, "unsupported: file_has_extra_metadata");
+    return -1;
+#endif
 }
 
 static int64_t sat_mul_i64(uint64_t a, uint64_t b) {
