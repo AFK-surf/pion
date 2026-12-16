@@ -10,6 +10,18 @@
 #define PION_CLI_CAPTURE2_MAX 8192
 #define PION_CLI_CAPTURE4_TAIL 256
 #define PION_CLI_CAPTURE4_FULL (PION_CLI_CAPTURE2_MAX + PION_CLI_CAPTURE4_TAIL + 1)
+/* Capture mode 5 (shared test batch) is mode 3 with stderr kept in an
+ * unlinked temporary file instead of the null device: its last
+ * `PION_CLI_ERR_TAIL` bytes (cut at a UTF-8 boundary) follow stdout in the
+ * returned buffer, then their length as 4 ASCII decimal digits. */
+#define PION_CLI_ERR_TAIL 4096
+
+#include <stddef.h>
+
+/* Appends the mode-5 stderr tail and its 4-digit length to `buf` (`*len`
+ * bytes, `*cap` allocated); a failed realloc frees `buf` and returns NULL. */
+static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
+                                               const unsigned char *tail, size_t tn);
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -692,15 +704,30 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         in_ok = (h_in != INVALID_HANDLE_VALUE);
     }
-    HANDLE nul_err = capture == 3
+    HANDLE err_file = INVALID_HANDLE_VALUE;
+    if (capture == 5) {
+        wchar_t tdir[MAX_PATH + 1];
+        wchar_t tname[MAX_PATH + 1];
+        DWORD tl = GetTempPathW(MAX_PATH + 1, tdir);
+        if (tl > 0 && tl <= MAX_PATH && GetTempFileNameW(tdir, L"pte", 0, tname) != 0) {
+            err_file = CreateFileW(tname, GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            if (err_file == INVALID_HANDLE_VALUE) (void)DeleteFileW(tname);
+        }
+    }
+    /* Mode 5 falls back to mode 3 (no stderr tail) without a temporary file. */
+    HANDLE nul_err = capture == 3 || (capture == 5 && err_file == INVALID_HANDLE_VALUE)
         ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
         : NULL;
     BOOL piped = !capture || CreatePipe(&rd, &wr, &sa, 0);
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    if (piped && in_ok && (capture != 3 || nul_err != INVALID_HANDLE_VALUE)) {
+    if (piped && in_ok && ((capture != 3 && capture != 5) || nul_err != INVALID_HANDLE_VALUE)) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE h_err = (capture == 2 || capture == 4) ? wr : (capture == 3 ? nul_err : GetStdHandle(STD_ERROR_HANDLE));
+        HANDLE h_err = (capture == 2 || capture == 4) ? wr
+            : capture == 5 && err_file != INVALID_HANDLE_VALUE ? err_file
+            : (capture == 3 || capture == 5) ? nul_err : GetStdHandle(STD_ERROR_HANDLE);
         STARTUPINFOEXW siex;
         memset(&siex, 0, sizeof(siex));
         siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
@@ -762,6 +789,7 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     if (!ok) {
         if (in_wr) CloseHandle(in_wr);
         if (rd) CloseHandle(rd);
+        if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
         return NULL;
     }
     HANDLE writer_th = NULL;
@@ -831,6 +859,26 @@ static uint8_t *pion_cli_exec_core_win(const char *argv_blob, int64_t argv_len, 
     (void)GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (capture == 5) {
+        unsigned char tail[PION_CLI_ERR_TAIL];
+        size_t tn = 0;
+        LARGE_INTEGER sz;
+        if (err_file != INVALID_HANDLE_VALUE && GetFileSizeEx(err_file, &sz) && sz.QuadPart > 0) {
+            LARGE_INTEGER off;
+            off.QuadPart = sz.QuadPart > PION_CLI_ERR_TAIL ? sz.QuadPart - PION_CLI_ERR_TAIL : 0;
+            if (SetFilePointerEx(err_file, off, NULL, FILE_BEGIN)) {
+                size_t want = (size_t)(sz.QuadPart - off.QuadPart);
+                while (tn < want) {
+                    DWORD got = 0;
+                    if (!ReadFile(err_file, tail + tn, (DWORD)(want - tn), &got, NULL) || got == 0) break;
+                    tn += (size_t)got;
+                }
+            }
+        }
+        size_t bcap = len;
+        buf = pion_cli_err_tail_append(buf, &len, &bcap, tail, tn);
+    }
+    if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
     if (exit_code_out) *exit_code_out = (int32_t)code;
     if (out_len) *out_len = (int64_t)len;
     return buf;
@@ -3085,7 +3133,8 @@ char *pion_fs_readlink(const char *path) {
  * but keeps only the first PION_CLI_CAPTURE2_MAX + 1 bytes (one byte past
  * the limit marks dropped output; the rest is read and discarded so the
  * child never blocks), 3 pipes stdout unbounded into the returned buffer and
- * redirects stderr to the null device (`/dev/null` / `NUL`), and 0 inherits
+ * redirects stderr to the null device (`/dev/null` / `NUL`), 5 is 3 with
+ * stderr's tail appended (see `PION_CLI_ERR_TAIL`), and 0 inherits
  * stdout and returns NULL. `*exit_code_out` is the exit code,
  * 128 + signal, or 127 when the child could not be started (then NULL). */
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -3154,6 +3203,23 @@ static ssize_t pion_cli_write_nosigpipe(int fd, const void *buf, size_t count) {
     errno = saved_errno;
     return n;
 #endif
+}
+
+/* An unlinked close-on-exec temporary file for capture mode 5's stderr, or -1. */
+static int pion_cli_err_tmpfile(void) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/pion-test-err-XXXXXX", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+#ifdef __linux__
+    int fd = mkostemp(path, O_CLOEXEC);
+#else
+    int fd = mkstemp(path);
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    if (fd >= 0) (void)unlink(path);
+    return fd;
 }
 
 static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
@@ -3234,6 +3300,8 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         }
 #endif
     }
+    int err_fd = -1;
+    if (prc == 0 && capture == 5) err_fd = pion_cli_err_tmpfile();
     if (prc == 0 && capture) {
 #ifdef __linux__
         prc = pipe2(pfd, O_CLOEXEC);
@@ -3253,14 +3321,17 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
         if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
         for (int fd = 1; fd <= 2 && frc == 0; fd++) {
-            if (capture && (fd == STDOUT_FILENO || capture == 2 || capture == 3 || capture == 4)) continue;
+            if (capture && (fd == STDOUT_FILENO || capture >= 2)) continue;
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
 #endif
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
         if (frc == 0 && (capture == 2 || capture == 4)) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
-        if (frc == 0 && capture == 3) frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        if (frc == 0 && (capture == 3 || (capture == 5 && err_fd < 0))) {
+            frc = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (frc == 0 && capture == 5 && err_fd >= 0) frc = posix_spawn_file_actions_adddup2(&fa, err_fd, STDERR_FILENO);
         if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
     }
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -3276,6 +3347,7 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     if (prc != 0 || rc != 0) {
         if (in_pfd[1] >= 0) close(in_pfd[1]);
         if (pfd[0] >= 0) close(pfd[0]);
+        if (err_fd >= 0) close(err_fd);
         return NULL;
     }
     uint8_t *buf = NULL;
@@ -3430,6 +3502,23 @@ static uint8_t *pion_cli_exec_core_posix(const char *argv_blob, int64_t argv_len
     }
     if (waited && WIFEXITED(status)) code = WEXITSTATUS(status);
     else if (waited && WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+    if (capture == 5) {
+        unsigned char tail[PION_CLI_ERR_TAIL];
+        size_t tn = 0;
+        off_t end = err_fd >= 0 ? lseek(err_fd, 0, SEEK_END) : -1;
+        if (end > 0) {
+            off_t start = end > PION_CLI_ERR_TAIL ? end - PION_CLI_ERR_TAIL : 0;
+            while (start + (off_t)tn < end) {
+                ssize_t got = pread(err_fd, tail + tn, (size_t)(end - start) - tn, start + (off_t)tn);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                tn += (size_t)got;
+            }
+        }
+        size_t bcap = len;
+        buf = pion_cli_err_tail_append(buf, &len, &bcap, tail, tn);
+    }
+    if (err_fd >= 0) close(err_fd);
     if (exit_code_out) *exit_code_out = code;
     if (out_len) *out_len = (int64_t)len;
     return buf;
@@ -5608,4 +5697,26 @@ char *pion_cli_qbe_src_id(const char *path) {
     if (out) memcpy(out, found, 65);
     return out;
 #endif
+}
+
+static unsigned char *pion_cli_err_tail_append(unsigned char *buf, size_t *len, size_t *cap,
+                                               const unsigned char *tail, size_t tn) {
+    if (!buf) return NULL;
+    size_t s = 0;
+    while (s < tn && (tail[s] & 0xC0) == 0x80) s++;
+    tn -= s;
+    if (*len + tn + 4 > *cap) {
+        size_t nc = *len + tn + 4;
+        unsigned char *nb = (unsigned char *)realloc(buf, nc);
+        if (!nb) { free(buf); return NULL; }
+        buf = nb;
+        *cap = nc;
+    }
+    if (tn) memcpy(buf + *len, tail + s, tn);
+    *len += tn;
+    buf[(*len)++] = (unsigned char)('0' + (tn / 1000) % 10);
+    buf[(*len)++] = (unsigned char)('0' + (tn / 100) % 10);
+    buf[(*len)++] = (unsigned char)('0' + (tn / 10) % 10);
+    buf[(*len)++] = (unsigned char)('0' + tn % 10);
+    return buf;
 }

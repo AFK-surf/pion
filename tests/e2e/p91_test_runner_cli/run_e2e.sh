@@ -1422,16 +1422,17 @@ jd = open(sys.argv[1]).read()
 ji = open(sys.argv[2]).read()
 d = json.loads(jd)
 iso = json.loads(ji)
-fields = {"isolated_reruns", "isolated_rerun", "batch_fail", "batch_prior_tests", "isolated_rerun_ms"}
+fields = {"isolated_reruns", "isolated_rerun", "batch_fail", "batch_prior_tests", "batch_prior", "batch_error", "isolated_rerun_ms"}
 assert all(fields.isdisjoint(row) for row in [iso, *iso["tests"]]), iso
 assert d["isolated_reruns"] == 1, d
 first = d["tests"][0]
 assert first["name"] == "t0_early_exit0" and first["isolated_rerun"] is True, first
 assert first["batch_fail"] == "early_exit" and first["batch_prior_tests"] == 0, first
+assert first["batch_prior"] == [] and first["batch_error"] == "exited 0 without returning", first
 assert "isolated_rerun_ms" not in first, first
 assert all(fields.isdisjoint(t) for t in d["tests"][1:]), d
 del d["isolated_reruns"]
-for key in ("isolated_rerun", "batch_fail", "batch_prior_tests"):
+for key in ("isolated_rerun", "batch_fail", "batch_prior_tests", "batch_prior", "batch_error"):
     del first[key]
 assert d == iso, f"_Exit(0) JSON mismatch:\ndef={jd}\niso={ji}"
 assert d["ok"] is False and d["total"] == 3 and d["passed"] == 2 and d["failed"] == 1, d
@@ -1519,6 +1520,57 @@ for filename in ("pair.json", "pair_timed.json"):
 assert "test result: ok. 2 passed; 0 failed; 1 isolated rerun" in (root / "pair.txt").read_text().splitlines()
 clean = json.loads((root / "clean.json").read_text())
 assert clean["ok"] and "isolated_reruns" not in clean and "isolated_rerun" not in clean["tests"][0], clean
+PYEOF
+
+# Three tests share one counter: the third sees the first two's writes only
+# in the shared batch. The warning and the JSON name both prior tests in
+# order plus the panic line the batch printed; passing tests stay as before.
+TRIO="$TMP_DIR/trio"
+mkdir -p "$TRIO/src"
+wf > "$TRIO/pion.toml" <<'EOF'
+[package]
+name = "trio"
+version = "0.1.0"
+EOF
+wf > "$TRIO/src/lib.pion" <<'EOF'
+pub let hits : Array[Int] = [0]
+pub fn hit() -> Unit { hits[0] = hits[0] + 1 }
+pub fn count() -> Int { hits[0] }
+EOF
+wf > "$TRIO/src/trio_test.pion" <<'EOF'
+test "first_hit" { hit() }
+test "second_hit" { hit() }
+test "third_sees_none" (w : World) {
+  io_eprintln(w, "diagnostic before the failure")
+  if count() != 0 { panic("leaked " + count().to_string() + " hits") }
+}
+EOF
+"$PIONC" test --json "$TRIO" > "$TMP_DIR/trio.json" 2> "$TMP_DIR/trio_json.err"
+"$PIONC" test "$TRIO" > "$TMP_DIR/trio.txt" 2> "$TMP_DIR/trio.err"
+"$PIONC" test --json --isolate "$TRIO" > "$TMP_DIR/trio_iso.json"
+python3 - "$TMP_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+d = json.loads((root / "trio.json").read_text())
+assert d["ok"] is True and d["isolated_reruns"] == 1, d
+a, b, c = d["tests"]
+extra = {"isolated_rerun", "batch_fail", "batch_prior_tests", "batch_prior", "batch_error"}
+for t, name in ((a, "first_hit"), (b, "second_hit")):
+    assert t["name"] == name and t["ok"] is True and extra.isdisjoint(t), d
+assert c["isolated_rerun"] is True and c["batch_fail"] == "failed" and c["batch_prior_tests"] == 2, c
+assert c["batch_prior"] == ["first_hit", "second_hit"], c
+assert c["batch_error"].startswith("pion panic at ") and c["batch_error"].endswith(": leaked 2 hits"), c
+assert "\n" not in c["batch_error"] and len(c["batch_error"].encode()) <= 512, c
+iso = json.loads((root / "trio_iso.json").read_text())
+assert all(extra.isdisjoint(t) for t in iso["tests"]), iso
+want = "warning: test trio::third_sees_none failed in shared batch after 2 prior test(s) but passed in isolation (+"
+for name in ("trio_json.err", "trio.err"):
+    err = (root / name).read_text()
+    line = next((l for l in err.splitlines() if l.startswith(want)), None)
+    assert line is not None, err
+    assert "ms); check for shared mutable global state; batch prior: [first_hit, second_hit]; batch error: pion panic at " in line, line
+    assert line.endswith(": leaked 2 hits"), line
+assert "test result: ok. 3 passed; 0 failed; 1 isolated rerun" in (root / "trio.txt").read_text().splitlines()
 PYEOF
 
 python3 - "$BIS_A/src/bisect_a_test.pion" <<'PYEOF'

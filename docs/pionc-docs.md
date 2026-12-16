@@ -74,7 +74,7 @@ Whole top-level `let` initializer only (`E_EMBED_CONTEXT`): `let HELP : String =
 - Static immortal data resolved after type checking. Use the binding anywhere (generics, defaults, other packages). Package cache keys include contents, version and `-D` values read. User definitions shadow builtins as usual.
 
 ### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
-`pionc test` runs `test "t" { debug_assert(f() == 3, "f") }`. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (other params: `E_TEST_PARAMS`). `pionc bench` runs `bench "b" { bench_loop { f() } }`.
+`pionc test` runs `test "t" { if f() != 3 { panic("f") } }`: `--release` strips `debug_assert`, so tests check with `if`/`panic`. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (other params: `E_TEST_PARAMS`). `pionc bench` runs `bench "b" { bench_loop { f() } }`.
 
 ## types — Types, structs, enums, traits, Send
 
