@@ -430,6 +430,69 @@ test "parser: one-token recovery cannot delete a closing brace" {
 }
 
 ///|
+fn assert_match_arm_stmt_recovers(arm : String, raw : String) -> Unit {
+  let src = "fn g(opt : Option[Int], xs : Array[Int]) -> Unit {\n  match opt {\n    Some(p) => " +
+    arm +
+    "\n    None => ()\n  }\n}\nfn good() -> Int { 1 }\n"
+  let pr = parse_source("bad.pion", src)
+  assert_eq(pr.diagnostics.length(), 1)
+  let d = pr.diagnostics[0]
+  assert_eq(d.code, "E_PARSE")
+  assert_eq(d.line, 3)
+  assert_eq(d.col, 16)
+  assert_eq(d.message, "expected expression, found `" + raw + "`")
+  assert_eq(d.found, raw)
+  assert_true(str_contains(d.fixit, "`=> { " + raw + " ... }`"), d.fixit)
+  assert_eq(pr.file.decls.length(), 2)
+  match pr.file.decls[1] {
+    DFn(fd) => assert_eq(fd.name, "good")
+    _ => abort("expected a sibling function after `=> " + arm + "`")
+  }
+}
+
+///|
+test "parser: a statement match arm reports once and keeps the next arm" {
+  assert_match_arm_stmt_recovers("for st in xs { let _ = st + p }", "for")
+  assert_match_arm_stmt_recovers("while p > 0 { break }", "while")
+  assert_match_arm_stmt_recovers("let x = p", "let")
+  assert_match_arm_stmt_recovers("guard p > 0 else { return }", "guard")
+}
+
+///|
+fn first_diag_code(src : String) -> String {
+  let pr = parse_source("bad.pion", src)
+  if pr.diagnostics.length() == 0 {
+    ""
+  } else {
+    pr.diagnostics[0].code
+  }
+}
+
+///|
+fn has_diag_code(src : String, code : String) -> Bool {
+  let pr = parse_source("bad.pion", src)
+  for d in pr.diagnostics {
+    if d.code == code {
+      return true
+    }
+  }
+  false
+}
+
+///|
+test "parser: arrow closures still report E_HABIT_ARROW_FN, constructor arms do not" {
+  let wrap = fn(body : String) -> String { "fn g() -> Unit {\n  " + body + "\n}\n" }
+  assert_eq(first_diag_code(wrap("let f = x => x + 1")), "E_HABIT_ARROW_FN")
+  assert_eq(first_diag_code(wrap("let f = x => { x + 1 }")), "E_HABIT_ARROW_FN")
+  assert_eq(first_diag_code(wrap("let f = (x : Int) => { x + 1 }")), "E_HABIT_ARROW_FN")
+  for arm in ["None => ()", "Some(v) => v", "(None) => ()", "(Some(v)) => v"] {
+    let src = wrap(arm)
+    assert_true(!has_diag_code(src, "E_HABIT_ARROW_FN"), arm)
+    assert_eq(first_diag_code(src), "E_PARSE")
+  }
+}
+
+///|
 test "parser: EOF evidence does not escape an interpolation segment" {
   let src = "{ \"\\{(1}\\{[2}\""
   let lr = lex_raw("bad.pion", src)
