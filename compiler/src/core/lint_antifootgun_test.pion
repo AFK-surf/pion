@@ -448,3 +448,111 @@ test "lint: L_RC_STRUCT_CYCLE stays linear on long generated bodies" {
   // stops adding edges (fewer reports, never wrong ones).
   lt_assert(lines.length() > 1 && lines[0] == 8 && lines.length() < 300, af_test_fmt([lines.length()]))
 }
+
+///|
+test "lint: debug_assert reports one lost write per assertion, including message and indirect writes" {
+  let src =
+  #|pub struct Doc { items : Array[Int], mut ver : Int }
+  #|fn Doc::apply_update(self : Doc, u : Int) -> Result[Int, String] {
+  #|  self.items.push(u)
+  #|  Ok(u)
+  #|}
+  #|fn change(d : Doc, n : Int) -> Bool { d.ver = n; true }
+  #|fn save(d : Doc, n : Int) -> Bool { change(d, n) }
+  #|fn Doc::record(self : Doc, n : Int) -> Bool { save(self, n) }
+  #|fn bump(mut n : Int) -> Int { n += 1; n }
+  #|let G : Array[Int] = []
+  #|fn log_one() -> Bool { G.push(1); true }
+  #|fn emit(w : World) -> Bool { io_println(w, "hi"); true }
+  #|pub fn run(w : World, doc : Doc, manager : Doc, xs : Array[Int], ch : Channel[Int]) -> Unit {
+  #|  let mut n = 0
+  #|  debug_assert(doc.apply_update(1).is_ok())
+  #|  debug_assert(manager.record(1))
+  #|  debug_assert(xs.push(1) == ())
+  #|  debug_assert(xs.pop().is_some())
+  #|  debug_assert(bump(mut n) > 0)
+  #|  debug_assert({ n = n + 1; n > 0 })
+  #|  debug_assert(true, { n += 1; "m" })
+  #|  debug_assert(log_one())
+  #|  debug_assert(emit(w))
+  #|  debug_assert(ch.send(1))
+  #|  debug_assert({ xs[0] = 2; true }, { n += 1; "m" })
+  #|  debug_assert({ io_println(w, "hi"); true })
+  #|  debug_assert(tcp_set_nonblock(w, 1, true))
+  #|  let ok = doc.apply_update(1).is_ok()
+  #|  debug_assert(ok)
+  #|}
+  let ds = lt_lint_one(src)
+  let lines = lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT")
+  lt_assert(lines == [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27], check_result_to_json(ds))
+}
+
+///|
+test "lint: debug_assert allows local writes, unknown calls, and reads that can trap" {
+  let src =
+  #|extern "C" fn c_hash(x : Int) -> Int
+  #|fn append(tmp : Array[Int], n : Int) -> Unit { tmp.push(n) }
+  #|fn render(x : Int) -> String {
+  #|  let tmp : Array[Int] = []
+  #|  append(tmp, x)
+  #|  let sb = StringBuilder()
+  #|  sb.write_string(tmp[0].to_string())
+  #|  sb.to_string()
+  #|}
+  #|fn down(n : Int) -> Bool { if n > 0 { down(n - 1) } else { true } }
+  #|pub fn run(x : Int, arr : Array[Int], i : Int) -> Unit {
+  #|  debug_assert(x > 0)
+  #|  debug_assert(arr[i] == x)
+  #|  debug_assert(x / i == 1)
+  #|  debug_assert(render(x) == "1")
+  #|  debug_assert({ let mut k = 0; k += 1; k == 1 })
+  #|  debug_assert({ let ys : Array[Int] = []; ys.push(1); ys[0] == 1 })
+  #|  debug_assert(c_hash(x) > 0)
+  #|  debug_assert(down(x))
+  #|}
+  let ds = lt_lint_one(src)
+  for d in ds {
+    lt_assert(d.code != "L_DEBUG_ASSERT_SIDE_EFFECT" && !starts_with_str(d.code, "E_"), check_result_to_json(ds))
+  }
+}
+
+///|
+test "lint: debug_assert follows imported signatures without assuming imported bodies" {
+  let dep_src =
+  #|pub struct Counter { pub n : Int }
+  #|pub fn notify(w : World) -> Bool { io_println(w, "hi"); true }
+  #|pub fn Counter::show(self : Counter, w : World) -> Bool { notify(w) }
+  #|pub fn bump(mut n : Int) -> Bool { n += 1; true }
+  #|pub fn read(n : Int) -> Bool { n > 0 }
+  let dep = lt_make_dep_pkg("dep", dep_src)
+  let app =
+  #|import "dep"
+  #|pub fn run(w : World, c : dep::Counter) -> Unit {
+  #|  let mut n = 0
+  #|  debug_assert(dep::notify(w))
+  #|  debug_assert(c.show(w))
+  #|  debug_assert(dep::bump(mut n))
+  #|  debug_assert(dep::read(n))
+  #|  debug_assert({ let mut k = 0; dep::bump(mut k) })
+  #|}
+  let ds = lint_source_files_with_imports("app", ["main.pion"], [app], [dep], true)
+  lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == [6], check_result_to_json(ds))
+}
+
+///|
+test "lint: debug_assert distinguishes World queries from writes through local wrappers" {
+  let src =
+  #|fn exists(w : World, p : String) -> Bool { fs_exists(w, p) }
+  #|fn write(w : World, p : String) -> Bool { fs_write(w, p, "x").is_ok() }
+  #|pub fn run(w : World, p : String) -> Unit {
+  #|  debug_assert(clock_now_ms(w) > 0L)
+  #|  debug_assert(fs_exists(w, p))
+  #|  debug_assert(exists(w, p))
+  #|  debug_assert(tcp_local_port(w, 1) > 0)
+  #|  debug_assert(fs_write(w, p, "x").is_ok())
+  #|  debug_assert(tcp_set_nonblock(w, 1, true))
+  #|  debug_assert(write(w, p))
+  #|}
+  let ds = lt_lint_one(src)
+  lt_assert(lt_lines_of(ds, "L_DEBUG_ASSERT_SIDE_EFFECT") == [8, 9, 10], check_result_to_json(ds))
+}
