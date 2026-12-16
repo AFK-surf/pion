@@ -13682,6 +13682,134 @@ test "val_struct_only_flat_arrays_ssa_and_identity" {
 }
 
 ///|
+val struct FlatKv {
+  key : String
+  vv : String
+}
+
+///|
+fn flat_kv_pick(xs : Array[FlatKv], i : Int, k : String) -> Int {
+  let e = xs[i]
+  let mut n = e.key.length()
+  if e.key == k {
+    n = n + 100 * e.vv.length()
+  }
+  n + 10 * e.vv.length()
+}
+
+///|
+fn flat_kv_grow(xs : Array[FlatKv], i : Int, q : FlatKv) -> String {
+  let e = xs[i]
+  let n = e.key.length()
+  let mut j = 0
+  while j < 64 {
+    xs.push(q)
+    j = j + 1
+  }
+  e.key + e.vv + n.to_string()
+}
+
+///|
+fn flat_kv_over(xs : Array[FlatKv], i : Int, q : FlatKv) -> String {
+  let e = xs[i]
+  let n = e.key.length()
+  xs[i] = q
+  e.key + e.vv + n.to_string()
+}
+
+///|
+fn flat_kv_pop(xs : Array[FlatKv], i : Int) -> String {
+  let e = xs[i]
+  let n = e.key.length()
+  let _ = xs.pop()
+  e.key + e.vv + n.to_string()
+}
+
+///|
+fn flat_kv_fn_body(ssa : String, name : String) -> String {
+  let f = j2_extract_fn(ssa, "$pion_fn_" + name + "(")
+  assert_true(f.length() > 0, name + " missing")
+  f
+}
+
+///|
+test "flat_field_multi_stmt_zero_rc_arr_elem_obj_cert" {
+  // Path B scalar replacement: RC fields of a multi-statement flat element read stay
+  // borrowed only while `ArrElemObj` certifies their last use (growth only moves slots).
+  let src =
+    #|pub val struct Kv { key : String; vv : String }
+    #|pub fn pick(xs : Array[Kv], i : Int, k : String) -> Int {
+    #|  let e = xs[i]
+    #|  let mut n = e.key.length()
+    #|  if e.key == k {
+    #|    n = n + 100 * e.vv.length()
+    #|  }
+    #|  n + 10 * e.vv.length()
+    #|}
+    #|pub fn grow(xs : Array[Kv], i : Int, q : Kv) -> Int {
+    #|  let e = xs[i]
+    #|  let n = e.key.length()
+    #|  xs.push(q)
+    #|  n + e.vv.length()
+    #|}
+    #|pub fn grow_ctl(xs : Array[Kv], i : Int, q : Kv) -> Int {
+    #|  let e = xs[i]
+    #|  let n = e.key.length() + e.vv.length()
+    #|  xs.push(q)
+    #|  n
+    #|}
+    #|pub fn over(xs : Array[Kv], i : Int, q : Kv) -> Int {
+    #|  let e = xs[i]
+    #|  let n = e.key.length()
+    #|  xs[i] = q
+    #|  n + e.vv.length()
+    #|}
+    #|pub fn over_ctl(xs : Array[Kv], i : Int, q : Kv) -> Int {
+    #|  let e = xs[i]
+    #|  let n = e.key.length()
+    #|  let m = e.vv.length()
+    #|  xs[i] = q
+    #|  n + m
+    #|}
+    #|pub fn pop_after(xs : Array[Kv], i : Int) -> Int {
+    #|  let e = xs[i]
+    #|  let n = e.key.length()
+    #|  let _ = xs.pop()
+    #|  n + e.vv.length()
+    #|}
+  let cr = check_source_files_full("flat_field_zero_rc", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let pick = flat_kv_fn_body(ssa, "pick")
+  assert_eq(p58_count_substr(pick, "call $pion_rc_inc("), 0)
+  assert_eq(p58_count_substr(pick, "call $pion_rc_dec("), 0)
+  // Growth after the read only moves slots: the RC ops left are those of pushing `q`.
+  let grow = flat_kv_fn_body(ssa, "grow")
+  let grow_ctl = flat_kv_fn_body(ssa, "grow_ctl")
+  assert_eq(p58_count_substr(grow, "call $pion_rc_inc("), p58_count_substr(grow_ctl, "call $pion_rc_inc("))
+  assert_eq(p58_count_substr(grow, "call $pion_rc_dec("), p58_count_substr(grow_ctl, "call $pion_rc_dec("))
+  // An element release before the last use keeps the field retained.
+  assert_true(p58_count_substr(flat_kv_fn_body(ssa, "over"), "call $pion_rc_inc(") > p58_count_substr(flat_kv_fn_body(ssa, "over_ctl"), "call $pion_rc_inc("), flat_kv_fn_body(ssa, "over"))
+  assert_true(flat_kv_fn_body(ssa, "pop_after").contains("call $pion_rc_inc("), flat_kv_fn_body(ssa, "pop_after"))
+
+  // Runtime: the same shapes compiled into this test binary.
+  let xs : Array[FlatKv] = []
+  let mut i = 0
+  while i < 4 {
+    xs.push(FlatKv::{ key: "k" + i.to_string(), vv: "v" + i.to_string() + "-payload" })
+    i = i + 1
+  }
+  assert_eq(flat_kv_pick(xs, 1, "k1"), 2 + 1000 + 100)
+  assert_eq(flat_kv_pick(xs, 2, "k1"), 2 + 100)
+  assert_eq(flat_kv_grow(xs, 2, FlatKv::{ key: "g", vv: "h" }), "k2v2-payload2")
+  assert_eq(xs.length(), 68)
+  assert_eq(flat_kv_over(xs, 1, FlatKv::{ key: "n" + "x", vv: "m" + "y" }), "k1v1-payload2")
+  assert_eq(xs[1].key, "nx")
+  assert_eq(flat_kv_pop(xs, xs.length() - 1), "gh1")
+  assert_eq(flat_kv_pop(xs, 3), "k3v3-payload2")
+}
+
+///|
 test "unit_mode_val_struct_toggle_invalidates_sigs_hash" {
   let def_plain =
     #|pub struct Record {
