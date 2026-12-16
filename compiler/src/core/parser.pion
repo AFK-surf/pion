@@ -504,8 +504,55 @@ fn p_sync_stmt(p : Parser) -> Unit {
 }
 
 ///|
+fn p_is_keyword_tok(k : TokTag) -> Bool {
+  match k {
+    TKwFn | TKwPub | TKwStruct | TKwEnum | TKwLet | TKwMut | TKwIf | TKwElse
+    | TKwMatch | TKwGuard | TKwIs | TKwWhile | TKwFor | TKwIn | TKwBreak
+    | TKwContinue | TKwReturn | TKwAs | TKwVal | TKwMove | TKwScope | TKwSpawn
+    | TKwDebugAssert | TKwType | TKwImport | TKwExtern | TKwTrait | TKwImpl => true
+    _ => false
+  }
+}
+
+///|
+enum BindingSite {
+  NoBinding
+  BindParam
+  BindLet
+  BindTuple
+  BindField
+  BindIndex
+  BindLoop
+}
+
+///|
+fn p_binding_suffix(site : BindingSite, k : TokTag) -> Bool {
+  match site {
+    NoBinding => false
+    BindParam =>
+      match k {
+        TColon | TTilde | TQuestion | TEq | TComma | TRParen => true
+        _ => false
+      }
+    BindLet => k is TColon || k is TEq
+    BindTuple => k is TComma || k is TRParen
+    BindField => k is TColon
+    BindIndex => k is TComma
+    BindLoop => k is TKwIn
+  }
+}
+
+///|
 fn p_expect_ident(p : Parser, what : String) -> String {
-  match p_peek_kind(p) {
+  p_expect_ident_at(p, what, NoBinding)
+}
+
+///|
+/// Only consume a keyword when the next token confirms the binding.
+/// Otherwise it may start the next statement (e.g. a return after a bare let).
+fn p_expect_ident_at(p : Parser, what : String, site : BindingSite) -> String {
+  let k = p_peek_kind(p)
+  match k {
     TIdent => {
       let name = p_peek_val(p)
       p_skip(p)
@@ -514,14 +561,22 @@ fn p_expect_ident(p : Parser, what : String) -> String {
     _ => {
       let sp = p_peek_span(p)
       let raw = p_peek_raw(p)
+      let recover = p_is_keyword_tok(k) && p_binding_suffix(site, p_peek_kind_at(p, 1))
       p_err(
         p,
         sp,
         "expected " + what + ", found `" + raw + "`",
         what,
         raw,
-        "provide a valid " + what,
+        if recover {
+          "`" + raw + "` is a reserved keyword; choose another " + what
+        } else {
+          "provide a valid " + what
+        },
       )
+      if recover {
+        p_skip(p)
+      }
       "<error>"
     }
   }
@@ -1808,7 +1863,7 @@ fn p_parse_struct_decl(
         // `pub` on a field is accepted for MoonBit compatibility: the fields of a
         // `pub struct` are always visible to importers unless marked `priv`.
         match p_peek_kind(p) {
-          TKwPub => {
+          TKwPub => if !p_binding_suffix(BindField, p_peek_kind_at(p, 1)) {
             p_skip(p)
           }
           _ => ()
@@ -1829,13 +1884,13 @@ fn p_parse_struct_decl(
         }
         let mut is_mut = false
         match p_peek_kind(p) {
-          TKwMut => {
+          TKwMut => if !p_binding_suffix(BindField, p_peek_kind_at(p, 1)) {
             is_mut = true
             p_skip(p)
           }
           _ => ()
         }
-        let fname = p_expect_ident(p, "field name")
+        let fname = p_expect_ident_at(p, "field name", BindField)
         let fty = if p_match_kind_colon(p) {
           p_parse_type_expr(p)
         } else {
@@ -2047,7 +2102,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
         let mut is_mut = false
         let mut is_into = false
         match p_peek_kind(p) {
-          TKwMut => {
+          TKwMut => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
             is_mut = true
             p_skip(p)
             let next_is_into_mod = match p_peek_kind(p) {
@@ -2105,7 +2160,7 @@ fn p_parse_params(p : Parser) -> Array[Param] {
             }
           _ => ()
         }
-        let pname = p_expect_ident(p, "parameter name")
+        let pname = p_expect_ident_at(p, "parameter name", BindParam)
         let label_kind = match p_peek_kind(p) {
           TTilde => {
             p_skip(p)
@@ -2411,7 +2466,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
       _ => {
         let pspan = p_peek_span(p)
         match p_peek_kind(p) {
-          TKwMut => {
+          TKwMut => if !p_binding_suffix(BindParam, p_peek_kind_at(p, 1)) {
             p_err(
               p,
               pspan,
@@ -2442,7 +2497,7 @@ fn p_parse_extern_params(p : Parser) -> ParsedExternParams {
             }
           _ => ()
         }
-        let pname = p_expect_ident(p, "parameter name")
+        let pname = p_expect_ident_at(p, "parameter name", BindParam)
         let pty = if p_match_kind_colon(p) {
           p_parse_type_expr(p)
         } else {
@@ -2966,7 +3021,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
                 break
               }
               _ => {
-                let bname = p_expect_ident(p, "tuple binding name")
+                let bname = p_expect_ident_at(p, "tuple binding name", BindTuple)
                 names.push(bname)
                 if !p_match_kind_comma(p) {
                   p_expect_rparen(p)
@@ -3000,13 +3055,13 @@ fn p_parse_stmt(p : Parser) -> Stmt {
       }
       let mut is_mut = false
       match p_peek_kind(p) {
-        TKwMut => {
+        TKwMut => if !p_binding_suffix(BindLet, p_peek_kind_at(p, 1)) {
           is_mut = true
           p_skip(p)
         }
         _ => ()
       }
-      let name = p_expect_ident(p, "variable name")
+      let name = p_expect_ident_at(p, "variable name", BindLet)
       let vty = if p_match_kind_colon(p) {
         p_parse_type_expr(p)
       } else {
@@ -3058,40 +3113,22 @@ fn p_parse_stmt(p : Parser) -> Stmt {
     }
     TKwFor => {
       p_skip(p)
-      let is_for_idx_in = match p_peek_kind(p) {
-        TIdent =>
-          match p_peek_kind_at(p, 1) {
-            TComma =>
-              match p_peek_kind_at(p, 2) {
-                TIdent =>
-                  match p_peek_kind_at(p, 3) {
-                    TKwIn => true
-                    _ => false
-                  }
-                _ => false
-              }
-            _ => false
-          }
-        _ => false
-      }
-      let is_for_in = match p_peek_kind(p) {
-        TIdent =>
-          match p_peek_kind_at(p, 1) {
-            TKwIn => true
-            _ => false
-          }
-        _ => false
-      }
+      let first = p_peek_kind(p)
+      let binding = first is TIdent || p_is_keyword_tok(first)
+      let is_for_idx_in = binding && p_peek_kind_at(p, 1) is TComma &&
+        p_peek_kind_at(p, 3) is TKwIn &&
+        (p_peek_kind_at(p, 2) is TIdent || p_is_keyword_tok(p_peek_kind_at(p, 2)))
+      let is_for_in = binding && p_peek_kind_at(p, 1) is TKwIn
       if is_for_idx_in {
-        let idx_name = p_expect_ident(p, "index variable")
+        let idx_name = p_expect_ident_at(p, "index variable", BindIndex)
         p_skip(p) // consume ','
-        let var_name = p_expect_ident(p, "loop variable")
+        let var_name = p_expect_ident_at(p, "loop variable", BindLoop)
         p_skip(p) // consume 'in'
         let iter_expr = p_parse_expr(p)
         let body = p_parse_block_stmts(p)
         SForIn(idx_name, var_name, iter_expr, body, tok_span)
       } else if is_for_in {
-        let var_name = p_expect_ident(p, "loop variable")
+        let var_name = p_expect_ident_at(p, "loop variable", BindLoop)
         p_skip(p) // consume 'in'
         let first_expr = p_parse_expr(p)
         let range_mode = match p_peek_kind(p) {
@@ -3324,8 +3361,8 @@ fn p_parse_stmt(p : Parser) -> Stmt {
 }
 
 ///|
-fn p_match_compound_assign_op(p : Parser) -> String {
-  let op = match p_peek_kind(p) {
+fn p_compound_assign_op(k : TokTag) -> String {
+  match k {
     TPlusEq => "+"
     TMinusEq => "-"
     TStarEq => "*"
@@ -3338,6 +3375,11 @@ fn p_match_compound_assign_op(p : Parser) -> String {
     TGtGtEq => ">>"
     _ => ""
   }
+}
+
+///|
+fn p_match_compound_assign_op(p : Parser) -> String {
+  let op = p_compound_assign_op(p_peek_kind(p))
   if op != "" {
     p_skip(p)
   }
@@ -4268,7 +4310,11 @@ fn p_parse_match_expr(p : Parser) -> Expr {
             "expected `=>` in match arm",
             "`=>`",
             t2.raw,
-            "add `=> <expr>` after match pattern",
+            if p_peek_kind(p) is TEq || p_compound_assign_op(p_peek_kind(p)) != "" {
+              "wrap multi-statement match arms in `{ ... }`, or add `=> <expr>` after match pattern"
+            } else {
+              "add `=> <expr>` after match pattern"
+            },
           )
           p_sync_stmt(p)
           continue
