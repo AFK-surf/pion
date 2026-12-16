@@ -5049,6 +5049,49 @@ fn into_dot_variant_source_ty(
 }
 
 ///|
+/// Descend only through structural containers. Nominal types are leaves:
+/// their fields may refer back to the same type.
+fn eq_failure_leaf(tc : TypeChecker, t : Ty) -> Ty {
+  match t {
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => eq_failure_leaf(tc, e)
+    TResult(a, b) => eq_failure_leaf(tc, if eq_comparable(tc, a) { b } else { a })
+    TTuple(es) => {
+      for e in es {
+        if !eq_comparable(tc, e) { return eq_failure_leaf(tc, e) }
+      }
+      t
+    }
+    _ => t
+  }
+}
+
+///|
+fn eq_failure_fixit(tc : TypeChecker, t : Ty) -> String {
+  let leaf = eq_failure_leaf(tc, t)
+  let outer = ty_to_string(t)
+  let inner = ty_to_string(leaf)
+  let context = if inner == outer { "" } else { " (inside `" + outer + "`)" }
+  let name = match leaf {
+    TStruct(n, _) => match tc_lookup_struct_info(tc, n) {
+      Some(info) if !info.decl.derive_eq => n
+      _ => ""
+    }
+    TEnum(n, _) => match tc_lookup_enum_info(tc, n) {
+      Some(info) if !info.decl.derive_eq => n
+      _ => ""
+    }
+    _ => ""
+  }
+  if name != "" {
+    match tc_lookup_builtin_eq_impl(tc, name) {
+      None => return "add `#derive(Eq)` to `" + name + "`" + context + " or implement `Eq` for it"
+      Some(_) => ()
+    }
+  }
+  "`" + inner + "`" + context + " does not support `Eq`; use a value-comparable type"
+}
+
+///|
 fn tc_check_type_bounds(
   tc : TypeChecker,
   env : Env,
@@ -5136,7 +5179,7 @@ fn tc_check_type_bounds(
                     "`",
                     "Eq-comparable type",
                     ty_to_string(concrete_ty),
-                    "add `#derive(Eq)` to `" + ty_to_string(concrete_ty) + "` or use a value-comparable type",
+                    eq_failure_fixit(tc, concrete_ty),
                   )
                 } else if env.in_verify && !decl.is_verify_opaque && v_has_custom_eq_in(tc, concrete_ty, []) {
                   tc_err(

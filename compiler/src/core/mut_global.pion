@@ -52,16 +52,35 @@ fn mut_global_marks_at(path : String, text : String) -> Array[String] {
 }
 
 ///|
-fn parse_mut_global_marks(lines : Array[String]) -> Map[String, Bool] {
-  let out : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < lines.length() {
-    if lines[i].length() > 0 {
-      out.set(lines[i], true)
+fn parse_mut_global_marks(lines : Array[String]) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  for line in lines {
+    if starts_with_str(line, "origin:") {
+      let (key, binding) = mg_split_arrow(slice_str(line, 7, line.length()))
+      if out.contains(key) {
+        out.set(key, binding)
+      }
+    } else if line != "" {
+      out.set(line, "")
     }
-    i = i + 1
   }
   out
+}
+
+///|
+/// Keep the call-site symbol in the taint graph. Resolve its binding only
+/// when exporting a witness or reporting an error, before displaying aliases.
+fn mg_binding(tc : TypeChecker, origin : String) -> String {
+  let (pkg, key) = mg_split_first_qual(origin)
+  if pkg == "" { return origin }
+  match tc.all_imported_pkgs.get(pkg) {
+    Some(ip) =>
+      match ip.tc.mut_global_exports.get(key) {
+        Some(name) if name != "" => if has_qual_sep(name) { name } else { pkg + "::" + name }
+        _ => ""
+      }
+    None => ""
+  }
 }
 
 ///|
@@ -544,7 +563,7 @@ fn mg_find_mut_globals(
           let name = slice_str(rows[j], MUT_GLOBAL_MARK.length(), rows[j].length())
           if ro_cands.contains(name) {
             mut_globals.set(name, true)
-            tc.mut_global_exports.set("c:" + name, true)
+            tc.mut_global_exports.set("c:" + name, name)
           }
         }
         fi = fi + 1
@@ -610,7 +629,7 @@ fn mg_find_mut_globals(
         for name in st.hits {
           ro_cands.set(name, true)
           mut_globals.set(name, true)
-          tc.mut_global_exports.set("c:" + name, true)
+          tc.mut_global_exports.set("c:" + name, name)
         }
         if pkg.files.length() > 1 {
           sig_sort_strs_fast(st.hits)
@@ -2769,8 +2788,14 @@ fn mg_report_boundary_err(
     )
     return
   }
-  let state = "mutable non-`Send` top-level state in package `" + pkg + "`"
-  let hint = "synchronize the mutable top-level binding in `" + pkg + "` with `Mutex::new(...)` or `AtomicInt::new(...)`, or freeze it as `ImmArray` / `ImmBytes`"
+  let binding = tc_display_diag_str(tc, mg_binding(tc, origin))
+  let state = if binding == "" {
+    "mutable non-`Send` top-level state in package `" + pkg + "`"
+  } else {
+    "mutable non-`Send` top-level binding `" + binding + "`"
+  }
+  let target = if binding == "" { "in `" + pkg + "`" } else { "`" + binding + "`" }
+  let hint = "synchronize the mutable top-level binding " + target + " with `Mutex::new(...)` or `AtomicInt::new(...)`, or freeze it as `ImmArray` / `ImmBytes`"
   if tag == "" {
     tc_err(tc, sp, "E_NOT_SEND", "cannot access " + state + " across " + boundary + suffix, expected, state, hint)
     return
@@ -2812,12 +2837,15 @@ fn mg_format_any_thread_origin(tc : TypeChecker, origin : String) -> String {
   if tag == "c" {
     return "mutable top-level `let " + sym + "`"
   }
+  let binding = tc_display_diag_str(tc, mg_binding(tc, origin))
+  let state = "mutable `!Send` top-level state" + (if binding == "" { "" } else { " `" + binding + "`" })
   if tag == "" {
+    if binding != "" { return state }
     return "mutable `!Send` top-level state in `" + pkg + "`"
   }
   let prefix = if tag == "d" { "default argument of " } else { "" }
   let location = if starts_with_str(sym, pkg + "::") { "" } else { " in `" + pkg + "`" }
-  prefix + "`" + sym + "`" + location + " (which accesses mutable `!Send` top-level state)"
+  prefix + "`" + sym + "`" + location + " (which accesses " + state + ")"
 }
 
 ///|
@@ -3859,7 +3887,7 @@ fn tc_check_mut_globals_concurrency(
         if fn_key.length() > 0 && idx_s.length() > 0 && pub_nodes.contains(fn_key) {
           let mut mi = 0
           while mi < tms.length() {
-            tc.mut_global_exports.set("sp_dep:" + slot + "->" + tms[mi], true)
+            tc.mut_global_exports.set("sp_dep:" + slot + "->" + tms[mi], "")
             mi = mi + 1
           }
         }
@@ -3880,7 +3908,7 @@ fn tc_check_mut_globals_concurrency(
         if fn_key.length() > 0 && idx_s.length() > 0 && pub_nodes.contains(fn_key) {
           let mut mi = 0
           while mi < tms.length() {
-            tc.mut_global_exports.set("tp_dep:" + slot + "->" + tms[mi], true)
+            tc.mut_global_exports.set("tp_dep:" + slot + "->" + tms[mi], "")
             mi = mi + 1
           }
         }
@@ -4015,7 +4043,10 @@ fn tc_check_mut_globals_concurrency(
   while i < tks.length() {
     let tk = tks[i]
     if pub_nodes.contains(tk) {
-      tc.mut_global_exports.set(tk, true)
+      match tainted.get(tk) {
+        Some(origin) => tc.mut_global_exports.set(tk, mg_binding(tc, origin))
+        None => ()
+      }
     }
     i = i + 1
   }
@@ -4128,7 +4159,7 @@ fn tc_check_mut_globals_concurrency(
         if sk != dmk &&
         !tainted.contains(sk) &&
         (pub_nodes.contains(sk) || dyn_pub_nodes.contains(sk)) {
-          tc.mut_global_exports.set("dyn_dep:" + sk + "->" + tail, true)
+          tc.mut_global_exports.set("dyn_dep:" + sk + "->" + tail, "")
         }
         si = si + 1
       }
