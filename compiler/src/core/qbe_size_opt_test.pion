@@ -2459,6 +2459,27 @@ fn qso_mono_defs(ssa : String, name : String) -> Int {
 fn qso_flat_canon_src() -> String {
   let sb = StringBuilder()
   sb.write_string(
+    #|struct Entry[K, V] { key : K, value : V }
+    #|val struct NumberRow { key : Int, value : String }
+    #|val struct TextRow { key : String, value : String }
+    #|val struct Tagged[T] { tag : Int, value : String }
+    #|
+    #|fn boxed_apply[T](x : Option[T], f : (T) -> Int) -> Int {
+    #|  let xs : Array[Option[T]] = [x]
+    #|  match xs[0] {
+    #|    Some(v) => f(v)
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn boxed_key[K, V](xs : Array[Entry[K, V]]) -> K {
+    #|  xs[0].key
+    #|}
+    #|
+    #|fn first[T](xs : Array[T]) -> T {
+    #|  xs[0]
+    #|}
+    #|
     #|struct Sig[T] { cur : T }
     #|struct FakeView { rows : Array[String], n : Int }
     #|enum Wrap[T] { Pairs(Array[(Int, T)]); Nil }
@@ -2546,6 +2567,17 @@ fn qso_flat_canon_src() -> String {
     k = k + 1
   }
   sb.write_string(
+    #|  let a : Option[(Int, String)] = Some((1, "a"))
+    #|  let b : Option[(String, String)] = Some(("b", "c"))
+    #|  acc = acc + boxed_apply(a, fn(x : (Int, String)) -> Int { x.0 })
+    #|  acc = acc + boxed_apply(b, fn(x : (String, String)) -> Int { x.1.length() })
+    #|  acc = acc + first([a]).unwrap_or((0, "")).0
+    #|  acc = acc + first([b]).unwrap_or(("", "")).0.length()
+    #|  acc = acc + boxed_key([Entry::{ key: (1, "a"), value: b'x' }]).0
+    #|  acc = acc + boxed_key([Entry::{ key: ("b", "c"), value: b'x' }]).0.length()
+    #|  acc = acc + first([NumberRow::{ key: 2, value: "a" }]).key
+    #|  acc = acc + first([TextRow::{ key: "b", value: "c" }]).key.length()
+    #|  acc = acc + first([1]) + first([b'a']).to_int()
     #|  acc = acc + each_by([(1, 2)], fn(t : (Int, Int)) -> Int { t.0 })
     #|  acc = acc + each_by([(PackedPt::{ x: 1, y: 2 }, j1)], fn(t : (PackedPt, J1)) -> Int { t.0.x })
     #|  acc
@@ -2559,6 +2591,15 @@ fn qso_flat_canon_src() -> String {
 test "mono_canon_flat_tuple_layout_classes" {
   let cr = check_source_files_full("mflat", ["mflat.pion"], [qso_flat_canon_src()])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let g = qbe_new(cr.tc, false, false)
+  let t = TParam("T")
+  let entry = TStruct("Entry", [t, TByte])
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(entry), Map([])), false)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TOption(t)), Map([])), false)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TOption(TArray(t))), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TArray(TStruct("Tagged", [t])), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TFixedArray(TTuple([t, TInt])), Map([])), true)
+  assert_eq(qbe_ty_has_tparam_array(g, TImmArray(t), Map([])), true)
   for target in ["", "wasm32"] {
     let wasm = target != ""
     qbe_set_verify_mono_canon(false)
@@ -2572,6 +2613,16 @@ test "mono_canon_flat_tuple_layout_classes" {
     assert_eq(ssa, plain)
     assert_eq(rel, rel_plain)
     let obj = if wasm { "_ZO" } else { "_ZD" }
+    // Both tuple shapes are boxed inside an option. Byte forces the entry
+    // reader to specialize even on targets without deep freezing.
+    assert_eq(qso_mono_defs(ssa, "first"), 5)
+    assert_true(ssa.contains("$pion_fn_first__mono_Option_\{obj}("), ssa)
+    assert_true(ssa.contains("$pion_fn_first__mono_Int("), ssa)
+    assert_true(ssa.contains("$pion_fn_first__mono_Byte("), ssa)
+    assert_eq(qso_mono_defs(ssa, "boxed_apply"), 1)
+    assert_true(ssa.contains("$pion_fn_boxed_apply__mono_\{obj}("), ssa)
+    assert_eq(qso_mono_defs(ssa, "boxed_key"), 1)
+    assert_true(ssa.contains("$pion_fn_boxed_key__mono_\{obj}_Byte("), ssa)
     // A flat tuple's class is its layout: `_ZO` per RC slot, `_ZW` per 8 B scalar slot.
     let rr = "_ZT_ZO_ZS_ZO_ZE"
     let wr = "_ZT_ZW_ZS_ZO_ZE"

@@ -40,9 +40,13 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
      Before symbol construction, the arguments of each request must fit 1,024 nodes and 64 levels after substitution.
      Count each occurrence of each type constructor or leaf, with roots at level one.
-     A type argument that contains a flat inline array element type (a `val struct` or tuple) forces a specialization only of a generic that uses an array layout: one that reaches, through its signature, body or generic callees, an array whose element mentions a type parameter.
-     In such a generic a flat tuple is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
-     In any other generic a flat tuple is only ever held boxed and shares the object classes (`_ZD`, `_ZO`, `_ZM`).
+     A flat tuple or `val struct` in a type argument forces specialization for array layout only when the generic's signature, body or generic callees reach an array whose element layout can depend on a type parameter.
+     The immediate element can be a type parameter, a tuple of two to eight elements or a `val struct`.
+     An option or a heap struct takes one slot regardless of its payload, but arrays nested inside it are checked separately.
+     Calling a function value passes boxed tuples and does not itself require an array layout.
+     In a generic that uses such an array layout, a direct flat tuple argument is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
+     Otherwise a boxed flat tuple shares the object classes (`_ZD`, `_ZO`, `_ZM`).
+     An `Option` type argument always uses the boxed class of its flat tuple payload with the `Option_` prefix.
      Array stores in a generic body do not prevent canonicalization: adoption into a frozen container goes through the type-independent `pion_rc_freeze`.
      The first excess reports `E_MONO_LIMIT` at the function declaration and stops emission without returning code for that unit.
      These bounds apply at code generation time, outside `pionc check`.

@@ -1637,7 +1637,8 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
         TOption(_) => return ""
         _ => ()
       }
-      let itag = qbe_canon_rc_tag(g, inner, flat)
+      // An array of options stores one slot per option, even for a tuple payload.
+      let itag = qbe_canon_rc_tag(g, inner, false)
       return if itag.length() > 0 { "Option_" + itag } else { "" }
     }
     _ => ()
@@ -3225,12 +3226,8 @@ fn qbe_fn_tparam_can_canon_rc(
 ///|
 /// The canonical class of `t` as a type argument of `finfo`.
 fn qbe_canon_tag_in(g : QbeGen, finfo : FnInfo, norm_decl_pkg : String, t : Ty) -> String {
-  let inner = match t {
-    TOption(i) => i
-    _ => t
-  }
-  let flat = !(inner is TTuple(_)) ||
-    qbe_flat_pod_stride(g, inner) == 0 ||
+  let flat = t is TTuple(_) &&
+    qbe_flat_pod_stride(g, t) > 0 &&
     qbe_fn_uses_array_layout(g, finfo, norm_decl_pkg)
   qbe_canon_rc_tag(g, t, flat)
 }
@@ -8189,15 +8186,26 @@ fn qbe_stmts_have_array_layout(
   }
   let on_stmt = fn(st : Stmt, _d : Int) -> Int {
     match st {
-      SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
-        if qbe_type_expr_has_array(g, ty) { 1 } else { 0 }
+      SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
+        if !qbe_type_expr_has_array(g, ty) {
+          0
+        } else {
+          match tc_expr_ty_get(cur_tc, expr_span(init)) {
+            Some(t) if !qbe_ty_has_error(t) && !qbe_ty_has_tparam_array(g, t, Map([])) => 0
+            _ => 1
+          }
+        }
       _ => 0
     }
   }
-  // An expression whose type mentions no type parameter cannot depend on the layout of one.
-  let conc = fn(x : Expr) -> Bool {
+  // Indexing or building an array depends on its immediate element layout.
+  let fixed_layout = fn(x : Expr) -> Bool {
     match tc_expr_ty_get(cur_tc, expr_span(x)) {
-      Some(t) => !qbe_ty_has_param(t)
+      Some(t) =>
+        match t {
+          TArray(e) | TFixedArray(e) | TImmArray(e) => !qbe_array_elem_layout_depends_on_param(g, e)
+          _ => !qbe_ty_has_param(t)
+        }
       None => false
     }
   }
@@ -8208,8 +8216,8 @@ fn qbe_stmts_have_array_layout(
     true,
     fn(e, d) {
       match e {
-        EArrayLit(_, _) => if conc(e) { 0 } else { 1 }
-        EIndex(arr, _, _) => if conc(arr) { 0 } else { 1 }
+        EArrayLit(_, _) => if fixed_layout(e) { 0 } else { 1 }
+        EIndex(arr, _, _) => if fixed_layout(arr) { 0 } else { 1 }
         EPath(qual, _, _) =>
           if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" { 1 } else { -1 }
         EMethodCall(recv, mname, _, sp) => {
@@ -8236,7 +8244,9 @@ fn qbe_stmts_have_array_layout(
           // A user method reaches a type parameter's array layout only through its own generics.
           match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
             Some(mk) =>
-              if !mk.starts_with("__builtin__::") && !mk.starts_with("@field::") {
+              if mk.starts_with("@field::") {
+                return 0
+              } else if !mk.starts_with("__builtin__::") {
                 return match qbe_method_key_fn(g, cur_tc, mk) {
                   Some((mi, mp)) =>
                     if mi.decl.type_params.length() > 0 &&
@@ -8250,10 +8260,10 @@ fn qbe_stmts_have_array_layout(
               }
             None => ()
           }
-          if conc(recv) { 0 } else { 1 }
+          if fixed_layout(recv) { 0 } else { 1 }
         }
         EAs(_, ty, _) => if qbe_type_expr_has_array(g, ty) { 1 } else { 0 }
-        ECall(callee, args, _) => {
+        ECall(callee, args, sp) => {
           let mut i = 0
           while i < args.length() {
             if qbe_stmts_have_array_layout(g, d, call_depth, visited, scalar_params, [SExpr(args[i], expr_span(args[i]))]) {
@@ -8268,11 +8278,14 @@ fn qbe_stmts_have_array_layout(
                   cfi.decl.type_params.length() > 0 &&
                   qbe_fn_uses_array_layout_inner(g, cfi, g.mono_pkg, call_depth + 1, visited)
                 None =>
-                  fnm != "Some" && fnm != "Ok" && fnm != "Err" && fnm != "panic"
+                  // Local function values receive boxed arguments, like field calls.
+                  rm_contains(cur_tc.resolved_method_calls, sp, RM_TAG_CALL_NONLOCAL) &&
+                  fnm != "Some" && fnm != "Ok" && fnm != "Err" && fnm != "panic" &&
+                  fnm != "abort" && fnm != "physical_equal"
               }
             EPath(qual, fnm, _) =>
               if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" {
-                !conc(e)
+                !fixed_layout(e)
               } else if qual == "Option" || qual == "Result" {
                 false
               } else {
@@ -8332,14 +8345,14 @@ fn qbe_fn_uses_array_layout_inner(
     return true
   }
   let fd = finfo.decl
-  let vkey = mpkg + "::" + fd.name
+  let vkey = qbe_generic_decl_key(g, finfo, mpkg)
   if visited.contains(vkey) {
     return false
   }
   visited.set(vkey, true)
   let saved_pkg = g.mono_pkg
   g.mono_pkg = qbe_norm_mono_pkg(g, mpkg)
-  // Only arrays whose element mentions a type parameter change layout with the instantiation.
+  // Check both direct elements and arrays reachable through boxed wrappers.
   if qbe_ty_has_tparam_array(g, finfo.ret_ty, Map([])) {
     g.mono_pkg = saved_pkg
     return true

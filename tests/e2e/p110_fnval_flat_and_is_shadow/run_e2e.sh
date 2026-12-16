@@ -3,7 +3,7 @@
 # shadowing in the codegen type probe.
 # Verifies:
 # 1. SSA (dev & --release): a generic fn value whose instance needs
-#    monomorphization (generic `Array[Pair[Int, String]]`, flat `val struct`
+#    monomorphization (compact `Array[Int]`, flat `val struct`
 #    `Array[FlatEntry]`, `==`) is wrapped around its `__mono_*` instance; a
 #    polymorphic one passes its trailing `%tp_*` flags, loaded from the closure
 #    env inside a polymorphic generic.
@@ -69,14 +69,19 @@ def wrap(pat):
     return hits
 def callee(body):
     return re.search(r'call (\$[^\s(]+)\(', body).group(1)
-# Monomorphized instances (generic `Array[Pair[Int, String]]`, flat `val struct`
+# Monomorphized instances (compact `Array[Int]`, flat `val struct`
 # `Array[FlatEntry]`, `==`): a `wrap_m_*` thunk calling the `__mono_*` symbol.
-for pat in (r'wrap_m_lf_second_of__mono_Int$', r'wrap_m_lf_second_elem__mono_\w*FlatEntry$',
+for pat in (r'wrap_m_lf_first_of__mono_Int$', r'wrap_m_lf_second_elem__mono_\w*FlatEntry$',
             r'wrap_m_lf_count_eq__mono_String$',
             r'wrap_m_lf_count_eq__mono_Int$', r'wrap_m_lm_Pairs\w*second_uof__mono_Int$',
             r'wrap_m_lf_same__mono_Float$', r'wrap_m_lf_same__mono_UInt$', r'wrap_m_lf_same__mono_Double$'):
     for w in wrap(pat):
         assert '__mono_' in callee(wraps[w]), f"{mode}: {w} does not call a mono instance:\n{wraps[w]}"
+# Heap-allocated Pair values have the same array stride for every X.
+# second_of uses constant flags for Int and String and an env flag inside wrap.
+for flag in ('0', '1', 'e'):
+    wrap(rf'wrap_tp{flag}_lf_second_of$')
+assert 'wrap_m_lf_second_of__mono_' not in ir, f"{mode}: redundant second_of specialization"
 # Confirm Array[FlatEntry] actually uses flat 16B+RC stride (w 528 = (2 << 8) | 16)
 assert '$pion_arr_new(l 2, w 528)' in ir, f"{mode}: Array[FlatEntry] lost flat 16B+RC stride (w 528)"
 # `Float` / `UInt` / `Double` targets are called with their own ABI.
