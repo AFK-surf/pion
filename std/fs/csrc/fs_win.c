@@ -101,14 +101,33 @@ static FsRtlGetLastNtStatusFn resolve_rtl_last_ntstatus(void) {
     return (FsRtlGetLastNtStatusFn)(uintptr_t)p;
 }
 
-static int ntstatus_is_delete_pending(FsRtlGetLastNtStatusFn fn) {
-    return fn != NULL && (uint32_t)fn() == FS_STATUS_DELETE_PENDING;
-}
-
 /* Test seam: `pionc test std/fs` (csrc/fs_test_win.c) installs a callback
  * invoked on each STATUS_DELETE_PENDING retry before Sleep. Always NULL in
  * normal programs. */
 void (*pion_fs_std_delete_pending_hook)(int attempt) = NULL;
+
+#define FS_DENIED_CTX_CAP 128
+
+/* Called immediately after GetLastError() == ERROR_ACCESS_DENIED. Use one
+ * sample for both the retry decision and the final diagnostic. Only write
+ * the caller's context on terminal failure. */
+static int retry_denied(FsRtlGetLastNtStatusFn get_ntstatus, int allow_retry, int retries,
+                        const char *prefix, char ctx[FS_DENIED_CTX_CAP]) {
+    uint32_t status = get_ntstatus ? (uint32_t)get_ntstatus() : 0;
+    int pending = allow_retry && status == FS_STATUS_DELETE_PENDING;
+    if (pending && retries < FS_DELETE_PENDING_RETRIES) {
+        if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(retries);
+        Sleep(k_delete_pending_delays_ms[retries]);
+        return 1;
+    }
+    if (get_ntstatus) {
+        snprintf(ctx, FS_DENIED_CTX_CAP, "%s%s (last_ntstatus=0x%08x, retries=%d)",
+                 prefix, pending ? " (STATUS_DELETE_PENDING)" : "", (unsigned)status, retries);
+    } else {
+        snprintf(ctx, FS_DENIED_CTX_CAP, "%s (last_ntstatus=unavailable, retries=%d)", prefix, retries);
+    }
+    return 0;
+}
 
 /* An error that did not come from the OS (code 0), of kind `kind`. */
 static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
@@ -306,23 +325,16 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     FsRtlGetLastNtStatusFn get_ntstatus = resolve_rtl_last_ntstatus();
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD e = 0;
-    int delete_pending = 0;
+    char denied[FS_DENIED_CTX_CAP];
     for (int attempt = 0;; attempt++) {
         h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         NULL, disp, attrs, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
-        delete_pending = e == ERROR_ACCESS_DENIED && ntstatus_is_delete_pending(get_ntstatus);
-        if (delete_pending && attempt < FS_DELETE_PENDING_RETRIES) {
-            if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
-            Sleep(k_delete_pending_delays_ms[attempt]);
-            continue;
-        }
-        break;
+        if (e != ERROR_ACCESS_DENIED || !retry_denied(get_ntstatus, 1, attempt, "CreateFileW failed", denied)) break;
     }
     if (h == INVALID_HANDLE_VALUE) {
-        set_win_err(err_buf, err_cap,
-                    delete_pending ? "CreateFileW failed (STATUS_DELETE_PENDING)" : "CreateFileW failed", e);
+        set_win_err(err_buf, err_cap, e == ERROR_ACCESS_DENIED ? denied : "CreateFileW failed", e);
         /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
          * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
          * `create_new` keeps "already exists", as O_EXCL does. */
@@ -1493,7 +1505,7 @@ static int wpath_real_dir(const WCHAR *wp) {
  * as POSIX `rename` would: a file onto a directory IsADirectory, a directory
  * onto a file NotADirectory (checked first), onto a non-empty directory
  * DirectoryNotEmpty, into its own subtree InvalidInput. */
-static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, const char **what);
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, char what[FS_DENIED_CTX_CAP]);
 
 /* `replace` 0: `rename_noreplace` (no REPLACE_IF_EXISTS / no
  * MOVEFILE_REPLACE_EXISTING: the filesystem refuses an existing target in the
@@ -1524,7 +1536,7 @@ static int32_t rename_impl(const char *from, int32_t flen, const char *to, int32
      * MOVEFILE_COPY_ALLOWED: another volume stays ERROR_NOT_SAME_DEVICE. */
     DWORD e = 0;
     int renamed = 0; /* e came from the rename itself, not from opening the source */
-    const char *what = "rename failed";
+    char what[FS_DENIED_CTX_CAP] = "rename failed";
     HANDLE h = CreateFileW(wf, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     int open_failed = h == INVALID_HANDLE_VALUE;
@@ -1534,13 +1546,13 @@ static int32_t rename_impl(const char *from, int32_t flen, const char *to, int32
         WCHAR *full = long_path_ex(_wcsdup(wt), 1);
         if (!full) {
             e = ERROR_NOT_ENOUGH_MEMORY;
-        } else if (!rename_handle(h, full, replace, &e, &what)) {
+        } else if (!rename_handle(h, full, replace, &e, what)) {
             renamed = 1;
             if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION) {
                 CloseHandle(h);
                 h = INVALID_HANDLE_VALUE;
                 e = MoveFileExW(wf, wt, replace ? MOVEFILE_REPLACE_EXISTING : 0) ? 0 : GetLastError();
-                what = "MoveFileExW failed";
+                snprintf(what, sizeof what, "MoveFileExW failed");
             }
         } else {
             e = 0;
@@ -1553,7 +1565,7 @@ static int32_t rename_impl(const char *from, int32_t flen, const char *to, int32
      * reported with the system's own code and its generic kind, with none of
      * the refinements `rename` makes below. */
     if (e != 0 && !replace) {
-        if (open_failed) what = "rename failed: opening the source failed";
+        if (open_failed) snprintf(what, sizeof what, "rename failed: opening the source failed");
         set_win_err(err_buf, err_cap, what, e);
         if (renamed && (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS))
             pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);
@@ -1875,8 +1887,8 @@ typedef struct {
 /* Renames the open handle `h` to `wto` replacing an existing file: POSIX
  * semantics (works while others hold the target open with delete sharing)
  * and ignoring a read-only target. 1 ok, 0 failure (`*err`).
- * Override the caller's context only on delete-pending exhaustion. */
-static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, const char **what) {
+ * On access denial, include the last observed status in the caller's context. */
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, char what[FS_DENIED_CTX_CAP]) {
     size_t n = wcslen(wto);
     size_t sz = sizeof(FsRenameInfoEx) + n * sizeof(WCHAR);
     FsRenameInfoEx *ri = (FsRenameInfoEx *)calloc(1, sz);
@@ -1890,19 +1902,13 @@ static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err, co
     ri->RootDirectory = NULL;
     ri->FileNameLength = (DWORD)(n * sizeof(WCHAR));
     memcpy(ri->FileName, wto, (n + 1) * sizeof(WCHAR));
-    FsRtlGetLastNtStatusFn get_ntstatus = replace ? resolve_rtl_last_ntstatus() : NULL;
+    FsRtlGetLastNtStatusFn get_ntstatus = resolve_rtl_last_ntstatus();
     BOOL ok = FALSE;
     for (int attempt = 0;; attempt++) {
         ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)FS_FILE_RENAME_INFO_EX_CLASS, ri, (DWORD)sz);
         if (ok) break;
         DWORD e = GetLastError();
-        int delete_pending = replace && e == ERROR_ACCESS_DENIED && ntstatus_is_delete_pending(get_ntstatus);
-        if (delete_pending && attempt < FS_DELETE_PENDING_RETRIES) {
-            if (pion_fs_std_delete_pending_hook) pion_fs_std_delete_pending_hook(attempt);
-            Sleep(k_delete_pending_delays_ms[attempt]);
-            continue;
-        }
-        if (delete_pending) *what = "rename failed (STATUS_DELETE_PENDING)";
+        if (e == ERROR_ACCESS_DENIED && retry_denied(get_ntstatus, replace, attempt, "rename failed", what)) continue;
         *err = e;
         break;
     }
@@ -2101,8 +2107,8 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
     int closed = 0;
     if (ok) {
         DWORD re = 0;
-        const char *what = "rename failed";
-        if (!rename_handle(h, wp, 1, &re, &what)) {
+        char what[FS_DENIED_CTX_CAP] = "rename failed";
+        if (!rename_handle(h, wp, 1, &re, what)) {
             if (re == ERROR_INVALID_PARAMETER || re == ERROR_NOT_SUPPORTED || re == ERROR_INVALID_FUNCTION) {
                 /* No FileRenameInfoEx: close and move by name. */
                 CloseHandle(h);

@@ -195,7 +195,7 @@ while [ "$ROUND" -lt "$STRESS" ]; do
   P1=$!
   "$APP" atomic-write "$W2/atomic/state" 2 20 > "$W2/aw2.out" &
   P2=$!
-  "$APP" atomic-read "$W2/atomic/state" 40 > "$W2/ar.out" || fail "atomic reader saw a torn or mixed file (round $ROUND)"
+  "$APP" atomic-read "$W2/atomic/state" 40 > "$W2/ar.out" || fail "atomic reader failed (round $ROUND)"
   wait "$P1" || fail "atomic writer 1 (round $ROUND)"
   wait "$P2" || fail "atomic writer 2 (round $ROUND)"
   expect_eq "write_atomic race (round $ROUND)" "$(tr -d '\r' < "$W2/aw1.out") $(tr -d '\r' < "$W2/aw2.out") $(tr -d '\r' < "$W2/ar.out")" "writer 1 ok writer 2 ok reader ok 40"
