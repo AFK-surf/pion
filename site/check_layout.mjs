@@ -170,6 +170,10 @@ const openPage = async (name) => {
   });
   const pg = {
     name, call, pageErrors, badResponses, requests,
+    async close() {
+      listeners.delete(sessionId);
+      await cdp('', 'Target.disposeBrowserContext', { browserContextId });
+    },
     onEvent: on,
     async evaluate(expr) {
       const r = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
@@ -336,6 +340,46 @@ const MEASURE_VIEWPORT = `(async () => {
     }
   }
 
+  // The navbar, gallery and inline status marks must survive text replacement in both languages.
+  const textNodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node; (node = textNodes.nextNode());) {
+    if (!node.parentElement.closest('script, style') && /[←→↑↓↗↘↙↖↻↺✓✔]/u.test(node.data)) {
+      out.push('font-dependent icon: ' + node.data.trim());
+    }
+  }
+  const icons = [...document.querySelectorAll('svg.icon')];
+  if (icons.length !== 14 || document.querySelectorAll('.icon-out').length !== 6) out.push('missing inline icons');
+  for (const svg of icons) {
+    const ref = svg.querySelector('use')?.getAttribute('href');
+    if (!ref?.startsWith('#icon-') || document.querySelectorAll(ref).length !== 1 ||
+        svg.getAttribute('aria-hidden') !== 'true' || getComputedStyle(svg).stroke !== getComputedStyle(svg).color) {
+      out.push('invalid local icon ' + ref);
+    }
+  }
+  const arrows = [...document.querySelectorAll('.sw-nav-btn')];
+  const checkArrows = () => {
+    for (const [i, btn] of arrows.entries()) {
+      const svg = btn.querySelector('svg');
+      const use = svg?.querySelector('use');
+      if (use?.getAttribute('href') !== '#icon-arrow') { out.push('missing shared arrow'); continue; }
+      const r = btn.getBoundingClientRect(), box = svg.getBoundingClientRect();
+      const ink = use.getBBox(), m = use.getScreenCTM();
+      const near = (a, b) => Math.abs(a - b) < 0.05;
+      const label = doc.dataset.lang === 'zh' ? ['上一个产品', '下一个产品'] : ['Previous product', 'Next product'];
+      if (btn.getAttribute('aria-label') !== label[i] || r.width !== 40 || r.height !== 40 ||
+          box.width !== 16 || box.height !== 16 || !near(box.x + 8, r.x + 20) || !near(box.y + 8, r.y + 20) ||
+          !near(m.a, i ? 1 : -1) || !near(m.d, 1) || !near(m.b, 0) || !near(m.c, 0) ||
+          !near(ink.x + ink.width / 2, 8) || !near(ink.y + ink.height / 2, 8) ||
+          !near(ink.width + parseFloat(getComputedStyle(use).strokeWidth), 11.5) ||
+          !near(ink.height + parseFloat(getComputedStyle(use).strokeWidth), 10)) out.push('gallery arrow ' + i);
+    }
+  };
+  checkArrows();
+  const fallback = document.createElement('style');
+  fallback.textContent = '.sw-nav-btn { font-family: monospace !important; font-size: 0 !important }';
+  document.head.append(fallback);
+  try { checkArrows(); } finally { fallback.remove(); }
+
   // The gallery counter reads 01 at the start and the last card's number once the track is at its end.
   {
     const track = document.getElementById('sw-track');
@@ -348,10 +392,12 @@ const MEASURE_VIEWPORT = `(async () => {
       track.scrollLeft = 0;
       track.dispatchEvent(new Event('scroll'));
       await settle();
+      if (!arrows[0].disabled || arrows[1].disabled) out.push('gallery disabled state at start');
       if (cur.textContent !== '01') out.push('gallery counter at the start reads ' + cur.textContent);
       track.scrollLeft = track.scrollWidth;
       track.dispatchEvent(new Event('scroll'));
       await settle();
+      if (arrows[0].disabled) out.push('previous disabled at end');
       if (cur.textContent !== total) out.push('gallery counter at the end reads ' + cur.textContent + ', want ' + total);
       if (!document.getElementById('btn-sw-next').disabled) out.push('next arrow still enabled at the end of the track');
       track.scrollLeft = saved;
@@ -458,6 +504,115 @@ const CHECK_CONTRAST = `(() => {
   }
   return out;
 })()`;
+
+async function checkGallery() {
+  const pg = await openPage('gallery');
+  try {
+    await pg.viewport(1440, 900, false);
+    await pg.motion('reduce');
+    await pg.navigate(base);
+    const point = await pg.evaluate(`(async () => {
+      await window.__pionSite.ready();
+      await document.fonts.ready;
+      const track = document.querySelector('#sw-track'), next = document.querySelector('#btn-sw-next');
+      const cards = track.querySelectorAll('.sw-item');
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const deadline = performance.now() + 3000;
+      const stable = async read => {
+        let last;
+        do {
+          await frame();
+          const now = read();
+          if (now && now === last) return;
+          last = now;
+        } while (performance.now() < deadline);
+        throw new Error('gallery desktop layout did not settle');
+      };
+      await stable(() => innerWidth === 1440 && innerHeight === 900 && cards[0].offsetWidth === 520 &&
+        [track.clientWidth, cards[0].offsetLeft, cards[1].offsetLeft].join(','));
+      next.scrollIntoView({block:'center', behavior:'instant'});
+      next.focus({preventScroll:true});
+      await stable(() => {
+        const r = next.getBoundingClientRect();
+        return document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === next && [r.x,r.y].join(',');
+      });
+      if (track.scrollLeft !== 0 || document.activeElement !== next) throw new Error('gallery initial position / focus');
+      const r = next.getBoundingClientRect();
+      return {x:r.x + r.width / 2, y:r.y + r.height / 2};
+    })()`);
+    await pg.call('Input.dispatchMouseEvent', {type:'mouseMoved', ...point});
+    await pg.evaluate(`(async () => {
+      const track = document.querySelector('#sw-track');
+      const deadline = performance.now() + 3000;
+      while (!document.querySelector('#btn-sw-next:focus:hover')) {
+        if (performance.now() >= deadline) throw new Error('gallery focus / hover');
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      // Arm before input so even synchronous scrolling cannot outrun the listener.
+      window.waitGalleryScroll = () => new Promise(resolve => {
+        const timer = setTimeout(() => resolve(false), 3000);
+        track.addEventListener('scroll', () => requestAnimationFrame(() => requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve(true);
+        })), {once:true});
+      });
+      window.galleryAdvance = window.waitGalleryScroll();
+    })()`);
+    for (const type of ['keyDown', 'keyUp']) {
+      await pg.call('Input.dispatchKeyEvent', {type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13, text:type === 'keyDown' ? String.fromCharCode(13) : ''});
+    }
+    const iconFails = await pg.evaluate(`(async () => {
+      const out = [], track = document.querySelector('#sw-track');
+      const prev = document.querySelector('#btn-sw-prev'), next = document.querySelector('#btn-sw-next');
+      const settle = () => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      if (!await window.galleryAdvance) throw new Error('Enter scroll timeout');
+      const cards = track.querySelectorAll('.sw-item');
+      const step = cards[1].offsetLeft - cards[0].offsetLeft;
+      const count = document.getElementById('sw-count');
+      if (step <= 0 || track.scrollLeft !== step || count.innerText !== '02 / 12' ||
+          prev.disabled || next.disabled) out.push('Enter did not advance one card: ' + [step, track.scrollLeft, count.innerText, prev.disabled, next.disabled]);
+      const back = window.waitGalleryScroll();
+      prev.click();
+      if (!await back) throw new Error('previous scroll timeout');
+      if (track.scrollLeft > 2 || !prev.disabled || next.disabled || count.innerText !== '01 / 12') out.push('previous did not return to start');
+      const original = document.documentElement.dataset.lang, stored = localStorage.getItem('pi_lang');
+      // Exercise the real handlers without touching the system clipboard.
+      let copied;
+      Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{writeText: async s => { copied = s; }}});
+      try {
+        for (const [id, source] of [['btn-copy', 'copy-prompt'], ['btn-copy-hand', 'hand-install-cmd']]) {
+          const btn = document.getElementById(id);
+          btn.click();
+          await settle();
+          if (copied !== document.getElementById(source).textContent.trim()) out.push('copy payload ' + id);
+          const mark = btn.querySelector('.cp-done svg');
+          for (const lang of ['en', 'zh']) {
+            document.querySelector('[data-lang-btn="' + lang + '"]').click();
+            if (!mark?.isConnected || !mark.getBoundingClientRect().width ||
+                mark.querySelector('use').getAttribute('href') !== '#icon-check' ||
+                !btn.innerText.includes(lang === 'zh' ? '已复制' : 'Copied')) out.push('copy feedback ' + id + ' ' + lang);
+          }
+        }
+
+      } finally {
+        delete navigator.clipboard;
+        try { window.__pionSite.setLang(original); }
+        finally {
+          if (stored === null) localStorage.removeItem('pi_lang');
+          else localStorage.setItem('pi_lang', stored);
+        }
+      }
+      if (document.documentElement.dataset.lang !== original || localStorage.getItem('pi_lang') !== stored ||
+          Object.hasOwn(navigator, 'clipboard')) out.push('gallery did not restore page state');
+      return out;
+    })()`);
+    fails.push(...iconFails);
+    for (const e of pg.pageErrors) fails.push('gallery page console/runtime error: ' + e);
+    for (const r of pg.badResponses) fails.push('gallery page failed request: ' + r);
+  } finally {
+    await pg.close();
+  }
+}
 
 const fails = [];
 try {
@@ -992,6 +1147,8 @@ try {
 
   for (const e of pg.pageErrors) fails.push(`console/runtime error: ${e}`);
   for (const r of pg.badResponses) fails.push(`failed request: ${r}`);
+
+  await checkGallery();
 
   // 7. Grounded in the daylight valley the sculpture is part of the landscape: sweeping the pointer must neither
   // move nor turn it. Frames are stepped deterministically, so the only pixels allowed to change are the valley
