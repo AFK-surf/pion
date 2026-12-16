@@ -98,6 +98,7 @@ struct AfLoop {
 
 ///|
 struct AfCtx {
+  da_memo : Map[String, Map[Int, Bool]]
   tc : TypeChecker
   out : Array[Diagnostic]
   /// Lexical scopes: local name -> loop depth of its declaration.
@@ -1072,6 +1073,7 @@ fn af_walk_stmt_at(ctx : AfCtx, st : AfState, stmts : Array[Stmt], i : Int) -> U
       af_walk_expr(ctx, st, rhs)
     }
     SDebugAssert(a, b, _) => {
+      da_check(ctx, a, b)
       af_walk_expr(ctx, st, a)
       af_walk_expr(ctx, st, b)
     }
@@ -1226,7 +1228,7 @@ fn af_walk_body(
   body : Array[Stmt],
   tail_dropped : Bool,
 ) -> Unit {
-  let ctx = AfCtx::{ tc, out, scopes: [Map([])], loops: [], kills: [], reported }
+  let ctx = AfCtx::{ da_memo: Map([]), tc, out, scopes: [Map([])], loops: [], kills: [], reported }
   let st = AfState::{ edges: [], live: true }
   for p in params {
     af_declare(ctx, st, p.name)
@@ -1245,4 +1247,310 @@ fn lint_check_antifootguns(
   out : Array[Diagnostic],
 ) -> Unit {
   af_walk_body(tc, out, Map([]), params, body, af_unit_ret(ret))
+}
+
+///|
+/// Positive evidence only. A summary contains -1 for IO/global writes and
+/// the indices of written parameters. Remap each index at every call site:
+/// append(tmp, x) can be harmless even when append writes its first argument.
+struct DaCtx {
+  env : PurCtx
+  writes : Map[Int, Bool]
+  memo : Map[String, Map[Int, Bool]]
+}
+
+///|
+/// Purity's lexical kinds 1 and 2 are local bindings. Reserve 3+i for
+/// parameter i. Top-level lets (including mutable objects) live in consts.
+fn da_write(d : DaCtx, place : Expr) -> Unit {
+  match place {
+    EMutArg(x, _) | ENamedArg(_, _, x, _) => da_write(d, x)
+    _ =>
+    match lint_place_root_ident(place) {
+      Some(n) => {
+        let k = pur_lex_kind(d.env, n)
+        if k >= 3 {
+          d.writes.set(k - 3, true)
+        } else if k == 0 && (!d.env.in_fn || d.env.tc.consts.contains(n)) {
+          d.writes.set(-1, true)
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+/// Depth is part of the key so a truncated search cannot poison a shorter
+/// path. Even a recursive cycle consumes one level on every edge.
+fn da_fn_mutates(d : DaCtx, key : String, fi : FnInfo) -> Map[Int, Bool] {
+  let depth = d.env.depth + 1
+  let id = depth.to_string() + ":" + key
+  match d.memo.get(id) {
+    Some(summary) => return summary
+    None => ()
+  }
+  let env = pur_ctx_new(d.env.tc, depth, [], true)
+  let child = DaCtx::{ env, writes: Map([]), memo: d.memo }
+  let mut i = 0
+  for p in fi.decl.params {
+    pur_bind(env, p.name, 3 + i)
+    if i < fi.param_tys.length() {
+      env.ltys.set(p.name, fi.param_tys[i])
+    }
+    i = i + 1
+  }
+  da_stmts(child, fi.decl.body)
+  d.memo.set(id, child.writes)
+  child.writes
+}
+
+///|
+fn da_call(
+  d : DaCtx,
+  tc : TypeChecker,
+  key : String,
+  local : Bool,
+  recv : Option[Expr],
+  args : Array[Expr],
+  sp : Span,
+) -> Unit {
+  let info = match tc.methods.get(key) {
+    Some(fi) => Some(fi)
+    None => tc.fns.get(key)
+  }
+  match info {
+    Some(fi) => {
+      // World grants permission, not evidence of a write. Follow local
+      // bodies and use only mut parameters across package boundaries.
+      let writes : Map[Int, Bool] = if local && !fi.is_imported && d.env.depth < 16 {
+        da_fn_mutates(d, key, fi)
+      } else {
+        Map([])
+      }
+      if writes.contains(-1) {
+        d.writes.set(-1, true)
+      }
+      let order = tc_call_arg_order_get(d.env.tc, sp)
+      let offset = if recv is Some(_) { 1 } else { 0 }
+      let mut i = 0
+      for p in fi.decl.params {
+        if p.is_mut || writes.contains(i) {
+          if i < offset {
+            match recv { Some(x) => da_write(d, x); None => () }
+          } else {
+            let j = lb_raw_arg_index(order, i - offset, args.length())
+            if j >= 0 && j < args.length() {
+              da_write(d, args[j])
+            }
+          }
+        }
+        i = i + 1
+      }
+    }
+    // Explicit mut arguments are visited even for an opaque callee.
+    None => ()
+  }
+}
+
+///|
+/// Queries in is_world_builtin and rt_prim_info. Reads from streams such
+/// as stdin and TCP consume input, unlike a lookup by file path.
+fn da_is_readonly_world_prim(n : String) -> Bool {
+  match n {
+    "fs_read" | "fs_read_if_exists" | "fs_read_bytes" | "fs_read_bytes_if_exists"
+    | "fs_mtime_ms" | "fs_exists" | "fs_is_dir" | "fs_list_dir" | "fs_size" | "fs_lstat"
+    | "fs_readlink" | "fs_read_range_nofollow" | "clock_now_ms" | "env_get" | "args_get"
+    | "world_args" | "world_argc" | "world_argv" | "tcp_local_port" => true
+    _ => false
+  }
+}
+
+///|
+fn da_builtin(d : DaCtx, obj : Expr, m : String, args : Array[Expr], offset : Int) -> Unit {
+  match pur_ty(d.env, obj) {
+    Some(t) => {
+      let changes = match t {
+        TChannel(_) => pur_str_in(m, ["send", "recv", "try_send", "try_recv", "close"])
+        TMutex(_) => m == "lock" || m == "unlock"
+        TAtomicInt => pur_str_in(m, ["store", "fetch_add", "fetch_sub", "swap", "compare_exchange"])
+        _ => pur_is_builtin_recv(t) && (pur_is_mutating_builtin_method(m) || pur_is_effect_builtin_method(m))
+      }
+      if changes {
+        if m == "blit_to" {
+          if offset < args.length() {
+            da_write(d, args[offset])
+          }
+        } else {
+          da_write(d, obj)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn da_expr(d : DaCtx, e : Expr) -> Unit {
+  let ctx = d.env
+  let tc = ctx.tc
+  match e {
+    EMutArg(x, _) => da_write(d, x)
+    ECall(EIdent(n, _), args, sp) if !pur_may_be_local(ctx, n) => {
+      if !tc.fns.contains(n) && !tc.extern_fns.contains(n) && (is_world_builtin(n) || is_world_rt_prim(n)) {
+        if !da_is_readonly_world_prim(n) {
+          d.writes.set(-1, true)
+        }
+      } else {
+        da_call(d, tc, n, true, None, args, sp)
+      }
+    }
+    ECall(EPath(q, m, _), args, sp) => {
+      if has_qual_sep(q) {
+        let qp = split_qual_name(q)
+        match resolve_alias_pkg(tc, qp.prefix) {
+          Some(ip) => da_call(d, ip.tc, qp.name + "::" + m, false, None, args, sp)
+          None => ()
+        }
+      } else {
+        match resolve_alias_pkg(tc, q) {
+          Some(ip) => da_call(d, ip.tc, m, false, None, args, sp)
+          None =>
+          if args.length() > 0 && (tc_builtin_ty_by_name(q) is Some(_)) {
+            da_builtin(d, args[0], m, args, 1)
+          } else {
+            da_call(d, tc, q + "::" + m, true, None, args, sp)
+          }
+        }
+      }
+    }
+    EMethodCall(obj, m, args, sp) =>
+    match pur_ty(ctx, obj) {
+      Some(TStruct(n, _)) | Some(TEnum(n, _)) =>
+      match pur_type_owner(ctx, n) {
+        Some((owner, name, foreign)) =>
+        da_call(d, owner, name + "::" + m, foreign == "", Some(obj), args, sp)
+        None => ()
+      }
+      _ => da_builtin(d, obj, m, args, 0)
+    }
+    EBlock(body, _) => da_block(d, body)
+    EIf(c, body, el, _) => {
+      da_expr(d, c)
+      pur_push(ctx)
+      pur_bind_cond(ctx, c)
+      da_stmts(d, body)
+      pur_pop(ctx)
+      match el { Some(x) => da_expr(d, x); None => () }
+      return
+    }
+    EMatch(x, arms, _) => {
+      da_expr(d, x)
+      for arm in arms {
+        pur_push(ctx)
+        pur_bind_pat(ctx, arm.pat)
+        match arm.guard_expr { Some(g) => da_expr(d, g); None => () }
+        da_expr(d, arm.body)
+        pur_pop(ctx)
+      }
+      return
+    }
+    _ => ()
+  }
+  // pur_sub_exprs deliberately excludes unexecuted closure bodies.
+  for x in pur_sub_exprs(e) {
+    da_expr(d, x)
+  }
+}
+
+///|
+fn da_block(d : DaCtx, body : Array[Stmt]) -> Unit {
+  pur_push(d.env)
+  da_stmts(d, body)
+  pur_pop(d.env)
+}
+
+///|
+fn da_stmts(d : DaCtx, body : Array[Stmt]) -> Unit {
+  let ctx = d.env
+  for s in body {
+    match s {
+      SLet(n, _, _, init, _) => {
+        da_expr(d, init)
+        pur_bind(ctx, n, 1)
+      }
+      SLetTuple(ns, _, init, _) => {
+        da_expr(d, init)
+        for n in ns {
+          pur_bind(ctx, n, 1)
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        da_write(d, lhs)
+        da_expr(d, lhs)
+        da_expr(d, rhs)
+      }
+      SExpr(x, _) | SReturn(Some(x), _) => da_expr(d, x)
+      SGuard(c, els, _) => {
+        da_expr(d, c)
+        da_block(d, els)
+        pur_bind_cond(ctx, c)
+      }
+      SWhile(c, stmts, _) => {
+        da_expr(d, c)
+        pur_push(ctx)
+        pur_bind_cond(ctx, c)
+        da_stmts(d, stmts)
+        pur_pop(ctx)
+      }
+      SFor(init, c, step, stmts, _) => {
+        pur_push(ctx)
+        da_stmts(d, [init])
+        da_expr(d, c)
+        da_block(d, stmts)
+        da_stmts(d, [step])
+        pur_pop(ctx)
+      }
+      SForRange(v, a, b, _, stmts, _) => {
+        da_expr(d, a)
+        da_expr(d, b)
+        pur_push(ctx)
+        pur_bind(ctx, v, 1)
+        da_stmts(d, stmts)
+        pur_pop(ctx)
+      }
+      SForIn(k, v, it, stmts, _) => {
+        da_expr(d, it)
+        pur_push(ctx)
+        pur_bind(ctx, k, 1)
+        pur_bind(ctx, v, 1)
+        da_stmts(d, stmts)
+        pur_pop(ctx)
+      }
+      SBenchLoop(stmts, _) => da_block(d, stmts)
+      SDebugAssert(_, _, _) | SBreak(_) | SContinue(_) | SReturn(None, _) => ()
+    }
+  }
+}
+
+///|
+fn da_check(ctx : AfCtx, cond : Expr, msg : Expr) -> Unit {
+  let env = pur_ctx_new(ctx.tc, 0, ctx.scopes, false)
+  let d = DaCtx::{ env, writes: Map([]), memo: ctx.da_memo }
+  for e in [cond, msg] {
+    da_expr(d, e)
+    if d.writes.length() > 0 {
+      ctx.out.push(
+        diag_new(
+          expr_span(e),
+          "L_DEBUG_ASSERT_SIDE_EFFECT",
+          "`debug_assert` is stripped in `--release` builds, so this side effect will not run",
+          "side-effect-free assertion",
+          "state change or IO",
+          "bind the value before `debug_assert` or check it outside the assertion in release builds",
+        ),
+      )
+      return
+    }
+  }
 }

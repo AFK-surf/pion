@@ -285,7 +285,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 `--json`: `code`, `fixit`, `edits`. `--fix` applies `"machine"`, leaves `"maybe"` in output. `--include-tests` checks `*_test.pion` as `pionc test` does (with `[dev-dependencies]`), else `unchecked_test_files` counts them. `--server` rejects `--fix`, `--jobs` and `--json`.
 
 ### lint | - | §5.6 | pionc lint
-16 mandatory `L_*` rules, no suppression. `--fix` (`L_MAP_KEYS_LENGTH`): `m.keys().length()` → `m.length()`. Codes and fixes in `docs/diagnostics.md`.
+17 mandatory `L_*` rules. `--fix` (`L_MAP_KEYS_LENGTH`) rewrites `m.keys().length()` to `m.length()`. See `docs/diagnostics.md`.
 
 ### query | - | §5.2 | pionc query
 `--package` is `query types` only; `--include-tests` is `query types`/`analyze` only.

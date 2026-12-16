@@ -2530,7 +2530,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   `funs`: functions + constants + trait dictionaries).
 
 ### 5.6 `pionc lint [--fix] [--locked] [--offline] [--target <target>] [--workspace] [--json] [input1 ...]`
-- Built-in independent linter enforcing 16 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
+- Built-in independent linter enforcing 17 mandatory, zero-configuration `L_*` rules (no `pion.toml` `[lint]` toggles, no `--disable`/`--allow`/`--max-*` flags, no inline `#allow(...)` suppressions).
 - **Target & package selection**:
   - Single file, flat file list, or directory without `pion.toml`: loads and lints the given files directly (same as `pionc check`).
   - No positional target: defaults to `"."` when `pion.toml` or `src/` exists.
@@ -2610,6 +2610,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Same-field cycles among parameters (`a.next = b; b.next = a`) are therefore not reported (`b` may be `a`). Edges are deduplicated and a body tracks at most 256 of them (later edges are dropped, failing open), so long generated bodies stay linear.
     The fix-it moves the back edge to `Weak[T]` (`Strong::new` + `.downgrade()`).
   - `L_IGNORED_MUST_CHECK` (no edit): an expression statement, or a tail whose value is dropped (a `-> Unit` function / closure body, a loop or `test` body, an `if` without `else`, branches of a dropped `if` / `match`), whose value is must-check: `ch.send(v)` on a receiver of checked type `Channel[T]` (`false`: the channel is closed and `v` was dropped), or any `Result[T, E]` (normally already `E_UNHANDLED_RESULT`). `let _ = <must-check>` and `<must-check> |> ignore` are the explicit discards: the one predicate (`lint_is_must_check_expr`) makes `L_REDUNDANT_DISCARD` skip exactly those, so the two rules are complementary.
+  - `L_DEBUG_ASSERT_SIDE_EFFECT` (no edit) reports once when either argument of `debug_assert` writes outer state or performs IO that `--release` skips.
+    It checks assignments, `mut` arguments, built-in mutations and effectful `World` primitives, following same-package calls up to 16 levels.
+    A `World` parameter alone does not imply a write, so read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are allowed.
+    Imported and external calls are checked for `mut` arguments without inferring effects from their bodies.
+    Writes to fresh locals, unknown calls and possible traps alone do not count.
   - `L_UNUSED_RESULT` (no edit;
     the fix-it says to assign the value or discard it with `let _ = ...`): an expression statement, or a tail whose value is dropped (the positions of `L_IGNORED_MUST_CHECK`), whose value is dead: its checked type is not `Unit`, `Never`, an error type or unresolved, it is not must-check, and evaluating it is observationally pure, so the statement does nothing.
     Pure expressions: literals, locals, field reads, operators on built-in types (except `/` and `%`, which may be kept to trap), struct / tuple / array / variant literals and `T::{ ..base, f: v }`, closure literals, string interpolation, the read-only methods of the receiver's own built-in method table (`length`, `copy`, `get`, `contains`, `to_string`, `is_some`, `unwrap_or`, ... — never a mutating one such as `push`, `pop`, `set`, `remove`, nor `blit_to` / `take_*` / `copy_from_*`), and calls of pure functions and methods.
@@ -2628,7 +2633,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Intervening comments or grouping tokens leave the diagnostic and fix-it without an edit.
   - `L_BUILTIN_METHOD_SHADOW` (no edit): a `trait` `impl` for a built-in type (`Int`, `Int8`, `Int64`, `UInt`, `UInt64`, `Byte`, `Float`, `Double`, `String`, `Bytes`, etc.) defining a method whose name collides with a built-in method of that type (where direct calls resolve to the built-in while generic `[T : Trait]` calls dispatch to the `impl`);
     pure single-expression forwards to the same-named built-in (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt because direct and generic calls are equivalent by construction.
-  - Executable `before`/`after` examples for all 16 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
+  - Executable `before`/`after` examples for all 17 `L_*` codes live in `docs/diagnostics.md` and are verified by `compiler/src/core/diagnostics_doc_test.pion`.
 
 ### 5.7 `pionc check --server [--target <t>] [--locked] [--offline] [--include-tests] [--package <name>] <target>`
 - It refuses `--fix`, `--jobs` and `--json` (its replies are always JSON, it checks one request at a time and never edits files) instead of ignoring them (exit `1`, `error: ...` on stderr).

@@ -54,7 +54,8 @@ fn log_line(world : World, s : String) -> Unit {
 ///|
 test "render" {
   let ch : Channel[Int] = Channel::new(1)
-  debug_assert(render(View::{ width: 40 }, ch) == 12, "render")
+  let n = render(View::{ width: 40 }, ch)
+  debug_assert(n == 12, "render")
 }
 PION
 

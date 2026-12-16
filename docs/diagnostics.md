@@ -1039,7 +1039,7 @@ There is no automatic edit because these changes depend on the intended types an
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 16 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 17 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -1382,6 +1382,28 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
   }
   ch.close()
   sent
+}
+```
+
+### L_DEBUG_ASSERT_SIDE_EFFECT
+
+`--release` drops a write or IO inside `debug_assert`. Bind the result first.
+
+Neither the condition nor the message runs in a release build.
+Move changes to outer state and effectful `World` operations such as `fs_write` before the assertion.
+Read-only queries such as `clock_now_ms`, `fs_exists` and `proc::pid_alive` are fine.
+The lint follows local function bodies. A `World` parameter alone does not trigger it, so it can miss effects hidden behind imported or external calls.
+
+```pion before
+pub fn consume(xs : Array[Int]) -> Unit {
+  debug_assert(xs.pop().is_some())
+}
+```
+
+```pion after
+pub fn consume(xs : Array[Int]) -> Unit {
+  let item = xs.pop()
+  debug_assert(item.is_some())
 }
 ```
 
