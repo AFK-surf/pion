@@ -2469,6 +2469,53 @@ for SF_APP in "$SPLIT_FILT/app_unrel" "$SPLIT_FILT/app_same"; do
   fi
 done
 
+# The two distinct leaf types reach app only through their respective parents.
+for side in a b; do
+  mkdir -p "$SPLIT_FILT/$side/leaf/src" "$SPLIT_FILT/mid_$side/src"
+  wf > "$SPLIT_FILT/$side/leaf/pion.toml" <<'EOF'
+[package]
+name = "leaf"
+version = "0.1.0"
+EOF
+  wf > "$SPLIT_FILT/$side/leaf/src/lib.pion" <<'EOF'
+pub struct Tag { x : Int }
+pub fn mk() -> Tag { Tag::{ x: 1 } }
+EOF
+  wf > "$SPLIT_FILT/mid_$side/pion.toml" <<EOF
+[package]
+name = "mid_$side"
+version = "0.1.0"
+[dependencies]
+leaf = { path = "../$side/leaf" }
+EOF
+  wf > "$SPLIT_FILT/mid_$side/src/lib.pion" <<'EOF'
+import "leaf"
+pub fn mk() -> leaf::Tag { leaf::mk() }
+pub fn read(t : leaf::Tag) -> Int { t.x }
+EOF
+done
+mkdir -p "$SPLIT_FILT/app/src"
+wf > "$SPLIT_FILT/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+mid_a = { path = "../mid_a" }
+mid_b = { path = "../mid_b" }
+EOF
+wf > "$SPLIT_FILT/app/src/main.pion" <<'EOF'
+import "mid_a"
+import "mid_b"
+pub fn main() -> Int { mid_a::read(mid_b::mk()) }
+EOF
+if chains=$("$PIONC" check --json "$SPLIT_FILT/app" 2>&1) ||
+   ! printf '%s' "$chains" | grep -q 'package `leaf` is loaded from multiple sources' ||
+   ! printf '%s' "$chains" | grep -q '/a/leaf via app -> mid_a;' ||
+   ! printf '%s' "$chains" | grep -q '/b/leaf via app -> mid_b)'; then
+  echo "FAIL (split parent chains): $chains" >&2
+  exit 1
+fi
+
 # (b) Cross-repo distinct git repos colliding on expected/found:
 XREPO_A="$TMP_DIR/xrepo_json_a.git"
 XREPO_B="$TMP_DIR/xrepo_json_b.git"

@@ -6853,6 +6853,64 @@ fn drv_collect_split_pkg_aliases(
 }
 
 ///|
+// Only needed for split identities. Traverse all roots together so a shorter
+// route wins even if DFS loaded the package through a longer route first.
+fn drv_split_parents(nodes : Array[PkgNodeInput]) -> Map[String, (Int, Array[String])] {
+  let index : Map[String, Int] = Map([])
+  let incoming : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < nodes.length() {
+    index.set(nodes[i].name, i)
+    for dep in nodes[i].deps {
+      incoming.set(dep, true)
+    }
+    i = i + 1
+  }
+  let ids = index.keys()
+  ids.sort()
+  let queue : Array[String] = []
+  let paths : Map[String, (Int, Array[String])] = Map([])
+  for id in ids {
+    if !incoming.contains(id) {
+      queue.push(id)
+      paths.set(id, (0, []))
+    }
+  }
+  let mut head = 0
+  let mut fallback = 0
+  while head < queue.length() || fallback < ids.length() {
+    // A disconnected cycle has no root. Start at its first unvisited ID.
+    if head == queue.length() {
+      let id = ids[fallback]
+      fallback = fallback + 1
+      if paths.contains(id) {
+        continue
+      }
+      queue.push(id)
+      paths.set(id, (0, []))
+    }
+    let id = queue[head]
+    head = head + 1
+    let nd = nodes[index.get(id).unwrap_or(0)]
+    let (depth, parents) = paths.get(id).unwrap_or((0, []))
+    // Match the six parent slots in drv_load_workspace_dfs.
+    let next = if parents.length() == 6 {
+      [parents[0], "...", parents[3], parents[4], parents[5]]
+    } else {
+      parents.copy()
+    }
+    next.push(if nd.declared_name.length() > 0 { nd.declared_name } else { id })
+    for dep in nd.deps {
+      if index.contains(dep) && !paths.contains(dep) {
+        paths.set(dep, (depth + 1, next))
+        queue.push(dep)
+      }
+    }
+  }
+  paths
+}
+
+///|
 fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String] {
   let split_notes : Map[String, String] = Map([])
   if nodes.length() < 2 {
@@ -6879,13 +6937,14 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
   if !has_split {
     return split_notes
   }
+  let parents = drv_split_parents(nodes)
   let split_keys = split_decls.keys()
   drv_sort_strings_in_place(split_keys)
   let mut ski = 0
   while ski < split_keys.length() {
     let dk = split_keys[ski]
     let srcs : Array[String] = []
-    let seen_src : Map[String, Bool] = Map([])
+    let seen_src : Map[String, (Int, String)] = Map([])
     let dk_cids : Map[String, Bool] = Map([])
     let git_repo_counts : Map[String, Int] = Map([])
     let mut has_same_repo_multi = false
@@ -6902,8 +6961,14 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
           has_root_anchor = true
         }
         let hs = drv_format_source_id_human(nd.source_id)
-        if !seen_src.contains(hs) {
-          seen_src.set(hs, true)
+        let (depth, route) = parents.get(nd.name).unwrap_or((0, []))
+        let chain = drv_join_char(route, " -> ")
+        let first = !seen_src.contains(hs)
+        let (best, prev) = seen_src.get(hs).unwrap_or((depth, chain))
+        if first || depth < best || (depth == best && chain < prev) {
+          seen_src.set(hs, (depth, chain))
+        }
+        if first {
           srcs.push(hs)
           let parts = drv_split_char(nd.source_id, 124)
           if parts.length() >= 5 && parts[0] == "git" {
@@ -6937,6 +7002,11 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
         sb.write_string("; ")
       }
       sb.write_string(srcs[si])
+      let (_, chain) = seen_src.get(srcs[si]).unwrap_or((0, ""))
+      if chain.length() > 0 {
+        sb.write_string(" via ")
+        sb.write_string(chain)
+      }
       si = si + 1
     }
     let has_diff_git_repos = git_repo_counts.length() >= 2

@@ -1015,7 +1015,8 @@ static int run_child(const char *self, const char *sub,
         if (ret) setenv("PION_PROF_RETAINED", ret, 1);
         if (g_child_max_stacks) setenv("PION_PROF_MAX_STACKS", g_child_max_stacks, 1);
         else unsetenv("PION_PROF_MAX_STACKS");
-        unsetenv("PION_PROF_INHERIT");
+        if (strcmp(sub, "--sub-pid") == 0) setenv("PION_PROF_INHERIT", "1", 1);
+        else unsetenv("PION_PROF_INHERIT");
         if (expect_signal) {
             /* Silence expected panic message on stderr */
             FILE *dn = freopen("/dev/null", "wb", stderr);
@@ -1444,11 +1445,61 @@ static void test_snapshot(const char *self, const char *sub, uint64_t allocated)
     assert(rmdir(dir) == 0);
 }
 
+static int run_sub_pid(void) {
+    assert(strcmp(getenv("PION_PROF_INHERIT"), "1") == 0);
+    assert(strcmp(getenv("PION_PROF_OUT"), "out-%p-%p-%%p-%x-%") == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    assert(pion_prof_snapshot(NULL) == 0);
+    pion_prof_flush();
+    if (!child) _exit(0);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    pid_t ids[] = {getpid(), child};
+    const char *suffixes[] = {"", ".snap"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        for (size_t j = 0; j < sizeof(suffixes) / sizeof(suffixes[0]); j++) {
+            char path[128];
+            snprintf(path, sizeof(path), "out-%ld-%ld-%%p-%%x-%%%s",
+                     (long)ids[i], (long)ids[i], suffixes[j]);
+            ParsedProf p;
+            parse_prof_file(path, &p);
+            assert(p.saw_header && p.saw_meta1);
+            assert(unlink(path) == 0);
+        }
+    }
+    return 0;
+}
+
+static void test_out_paths(const char *self) {
+    char dir[] = "/tmp/pion_pid_XXXXXX";
+    assert(mkdtemp(dir));
+    setenv("PION_TEST_SNAP_DIR", dir, 1);
+    run_child(self, "--sub-pid", "out-%p-%p-%%p-%x-%", "2", NULL, NULL, NULL, 0);
+    /* A truncated prefix could name a real file in the test directory. */
+    char path[4100];
+    for (size_t i = 0; i < 4092; i += 2) {
+        path[i] = '.';
+        path[i + 1] = '/';
+    }
+    memcpy(path + 4092, "raw-%p", sizeof("raw-%p"));
+    run_child(self, "--sub-long-path", path, "2", NULL, NULL, NULL, 0);
+    unsetenv("PION_TEST_SNAP_DIR");
+    assert(rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (getenv("PION_TEST_SNAP_DIR")) {
             alarm(15);
             assert(chdir(getenv("PION_TEST_SNAP_DIR")) == 0);
+            if (strcmp(argv[1], "--sub-pid") == 0) return run_sub_pid();
+            if (strcmp(argv[1], "--sub-long-path") == 0) {
+                assert(active_modes() == 0);
+                assert(pion_prof_snapshot(NULL) == -1);
+                return 0;
+            }
             if (strcmp(argv[1], "--sub-snapshot") == 0) return run_sub_snapshot();
             if (strcmp(argv[1], "--sub-periodic") == 0) return run_sub_periodic();
             if (strcmp(argv[1], "--sub-snapshot-mt") == 0) return run_sub_snapshot_mt();
@@ -1482,6 +1533,8 @@ int main(int argc, char **argv) {
 
     char path[256];
     ParsedProf p;
+
+    test_out_paths(argv[0]);
 
     /* 1. Exact conservation test */
     snprintf(path, sizeof(path), "/tmp/pion_prof_t1_%ld.raw", (long)getpid());

@@ -283,7 +283,30 @@ static uint64_t g_sample_rate = 1;
  * objects whose alloc stack was sampled (`PION_PROF_RETAINED=sampled`). */
 static int g_retained_enabled = 0;
 static uint32_t g_max_stacks = PION_PROF_MAX_STACKS_DEFAULT;
-static char g_out_path[4096];
+/* Keep the template across fork. Even all %% pairs consume at most two
+ * input bytes per output byte. Reserve one extra byte beyond the NUL. */
+#define PION_PROF_PATH_CAP 4097
+static char g_out_template[2 * (PION_PROF_PATH_CAP - 2) + 1];
+
+static int pion_prof_expand_out_path(const char *src, char *dst, size_t dst_cap,
+                                     unsigned long pid) {
+    if (!src || !*src || dst_cap < 3) return 0;
+    size_t used = 0;
+    while (*src) {
+        if (*src == '%' && src[1] == 'p') {
+            int n = snprintf(dst + used, dst_cap - used, "%lu", pid);
+            if (n < 0 || (size_t)n > dst_cap - used - 2) return 0;
+            used += (size_t)n;
+            src += 2;
+        } else {
+            if (used == dst_cap - 2) return 0;
+            if (*src == '%' && src[1] == '%') src++;
+            dst[used++] = *src++;
+        }
+    }
+    dst[used] = '\0';
+    return 1;
+}
 
 /* Timing */
 static uint64_t g_wall_start_us = 0;
@@ -1758,9 +1781,11 @@ void pion_prof_init(void) {
     const char *ms_s = getenv("PION_PROF_MAX_STACKS");
 
     int inherit = (inh_s && strcmp(inh_s, "1") == 0);
-    int have_out = (out && out[0] != '\0' && strlen(out) < sizeof(g_out_path));
+    char expanded[PION_PROF_PATH_CAP];
+    int have_out = out && strlen(out) < sizeof(g_out_template) &&
+                   pion_prof_expand_out_path(out, expanded, sizeof(expanded), (unsigned long)getpid());
     if (have_out) {
-        snprintf(g_out_path, sizeof(g_out_path), "%s", out);
+        strcpy(g_out_template, out);
         const char *sec = getenv("PION_PROF_SNAPSHOT_SEC");
         if (sec && *sec && sec[strspn(sec, "0123456789")] == '\0') {
             unsigned long n = strtoul(sec, NULL, 10);
@@ -2250,12 +2275,13 @@ static int pion_prof_write_report(const char *path, const char *prev, PionProfTi
 
 int pion_prof_snapshot(const char *path) {
     if (tls_prof_in_hook || !atomic_load_explicit(&g_enabled, memory_order_acquire)) return -1;
-    char snap[sizeof(g_out_path) + 5], prev[sizeof(snap) + 5];
+    char snap[PION_PROF_PATH_CAP + 5], prev[sizeof(snap) + 5];
     int rotate = !path || !path[0];
     if (rotate) {
-        int n = snprintf(snap, sizeof(snap), "%s.snap", g_out_path);
-        if (n < 0 || (size_t)n >= sizeof(snap)) return -1;
-        n = snprintf(prev, sizeof(prev), "%s.prev", snap);
+        if (!pion_prof_expand_out_path(g_out_template, snap, PION_PROF_PATH_CAP,
+                                       (unsigned long)getpid())) return -1;
+        memcpy(snap + strlen(snap), ".snap", sizeof(".snap"));
+        int n = snprintf(prev, sizeof(prev), "%s.prev", snap);
         if (n < 0 || (size_t)n >= sizeof(prev)) return -1;
         path = snap;
     }
@@ -2306,7 +2332,9 @@ static void pion_prof_flush_impl(void (*after_ctrl_unlock)(void)) {
     pthread_mutex_unlock(&g_ctrl_mu);
     if (after_ctrl_unlock) after_ctrl_unlock();
 
-    (void)pion_prof_write_report(g_out_path, NULL, t);
+    char path[PION_PROF_PATH_CAP];
+    if (pion_prof_expand_out_path(g_out_template, path, sizeof(path), (unsigned long)getpid()))
+        (void)pion_prof_write_report(path, NULL, t);
     if (g_retained_enabled) pthread_mutex_unlock(&g_retained_mu);
     tls_prof_in_hook = 0;
 }
