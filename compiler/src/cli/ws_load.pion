@@ -5878,7 +5878,7 @@ fn drv_load_dep_edges(
   dep_targets : Array[String],
   dep_aliases : Array[String],
   visited_canon : Map[String, String],
-  visited_declared : Map[String, String],
+  visited_declared : Map[String, (String, Array[String])],
   out : Array[PkgNodeInput],
   manifest_paths : Array[String],
   manifest_texts : Map[String, String],
@@ -6121,6 +6121,20 @@ fn drv_load_dep_edges(
 }
 
 ///|
+fn drv_source_with_parents(
+  source : String,
+  visited : Map[String, (String, Array[String])],
+) -> String {
+  match visited.get(source) {
+    Some((_, parents)) => if parents.length() > 0 {
+      return source + " (required by " + drv_join_char(parents, " -> ") + ")"
+    }
+    None => ()
+  }
+  source
+}
+
+///|
 fn drv_load_workspace_dfs(
   world : World,
   ctx : DrvGitCtx,
@@ -6129,7 +6143,7 @@ fn drv_load_workspace_dfs(
   dep_alias : String,
   git_origin : Option[DrvGitOrigin],
   visited_canon : Map[String, String],
-  visited_declared : Map[String, String],
+  visited_declared : Map[String, (String, Array[String])],
   out : Array[PkgNodeInput],
   manifest_paths : Array[String],
   manifest_texts : Map[String, String],
@@ -6204,7 +6218,7 @@ fn drv_load_workspace_dfs(
     Some(existing_canon) => {
       if expected_pkg_name.length() > 0 {
         match visited_declared.get(source_id) {
-          Some(decl_name) =>
+          Some((decl_name, _)) =>
             if decl_name != expected_pkg_name {
               return Err(
                 "dependency `" +
@@ -6229,7 +6243,20 @@ fn drv_load_workspace_dfs(
   manifest_texts.set(mf_path, mf_txt)
   let canon_id = pkg_canon_id(mf.name, source_id, is_root_anchor)
   visited_canon.set(source_id, canon_id)
-  visited_declared.set(source_id, mf.name)
+  // Save the first DFS path before descending (also breaks cycles). Edges in
+  // out only carry canonical IDs, which cannot distinguish colliding sources.
+  let parents : Array[String] = []
+  let mut start = 0
+  if ctx.load_chain.length() > 6 {
+    parents.push(ctx.load_chain[0])
+    parents.push("...")
+    start = ctx.load_chain.length() - 4
+  }
+  while start < ctx.load_chain.length() {
+    parents.push(ctx.load_chain[start])
+    start = start + 1
+  }
+  visited_declared.set(source_id, (mf.name, parents))
   let dep_targets : Array[String] = []
   let dep_aliases : Array[String] = []
   ctx.load_chain.push(if mf.name.length() > 0 { mf.name } else { display_dir })
@@ -7436,7 +7463,7 @@ fn drv_load_workspace_core_ex(
     }
   }
   let visited_canon : Map[String, String] = Map([])
-  let visited_declared : Map[String, String] = Map([])
+  let visited_declared : Map[String, (String, Array[String])] = Map([])
   let out : Array[PkgNodeInput] = []
   if root_mf.is_workspace && root_mf.has_workspace_default_members {
     let ws_abs_chk = drv_abs_path(world, root_dir)
@@ -7584,13 +7611,18 @@ fn drv_load_workspace_core_ex(
     match seen_canon_src.get(node.name) {
       Some(prev_src) =>
         if prev_src != node.source_id {
+          let (first, second) = if prev_src < node.source_id {
+            (prev_src, node.source_id)
+          } else {
+            (node.source_id, prev_src)
+          }
           return Err(
             "duplicate canonical package id '" +
             node.name +
             "' resolved from multiple sources:\n  1) " +
-            prev_src +
+            drv_source_with_parents(first, visited_declared) +
             "\n  2) " +
-            node.source_id,
+            drv_source_with_parents(second, visited_declared),
           )
         }
       None => seen_canon_src.set(node.name, node.source_id)
