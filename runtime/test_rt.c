@@ -12109,6 +12109,42 @@ static void test_slab_subpage_all_hidden(uint32_t gran) {
            gran, kept, hidden, st1[0], st2[0], st3[0]);
 }
 
+/* Retire two pages in allocation order. The older, sparse page would
+ * come first with a plain head insertion. Leave no visible slots on either
+ * page so the next allocation has to wake an advised page. */
+static void test_slab_advised_order(void) {
+    enum { CAP = 63, N = 2 * CAP };
+    void *objs[N];
+    const uint32_t payload = 1024u - (uint32_t)sizeof(PionHeader);
+    pion_rt_trim();
+    for (int i = 0; i < N; ++i)
+        objs[i] = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    uintptr_t sparse = (uintptr_t)objs[0] & ~(uintptr_t)65535u;
+    uintptr_t dense = (uintptr_t)objs[CAP] & ~(uintptr_t)65535u;
+    assert(sparse != dense);
+    for (int i = 0; i < N; ++i) {
+        uintptr_t page = (uintptr_t)objs[i] & ~(uintptr_t)65535u;
+        assert(page == (i < CAP ? sparse : dense));
+        if ((uintptr_t)objs[i] + payload > page + (i < CAP ? 4096u : 61440u)) {
+            pion_rc_dec(objs[i]);
+            objs[i] = NULL;
+        }
+    }
+    pion_rt_trim();
+    int64_t st[8];
+    pion_rt_allocator_stats(st, 8);
+    assert(st[7] == (15 + 1) * 4096);
+    void *first = pion_alloc_uninit(payload, PION_TAG_STRUCT, NULL);
+    assert(((uintptr_t)first & ~(uintptr_t)65535u) == dense);
+    pion_rt_allocator_stats(st, 8);
+    assert(st[7] == 15 * 4096);
+    pion_rc_dec(first);
+    for (int i = 0; i < N; ++i)
+        if (objs[i]) pion_rc_dec(objs[i]);
+    pion_rt_trim();
+    puts("[PASS] slab_advised_order (1 before 15 granules)");
+}
+
 /* A later trim adds a granule that became free to an advised page: pin one
  * 1 KiB slot inside granule 0 and one inside granule 2, trim, free the granule
  * 2 pin, trim again; then the last pins go and the page is unmapped. */
@@ -12386,7 +12422,7 @@ static void test_slab_live_stats(void) {
     int64_t advised_bytes = row[2];
     assert(row[4] * 64 < mapped_bytes); /* sparse pins, not live growth */
     if (sub) {
-        uint32_t gran = pg < 8192u ? 8192u : pg;
+        uint32_t gran = pg;
         /* All but granule 0 of nearly every retired pinned page goes back. */
         assert(row[2] >= (int64_t)(PAGES - 2) * (65536 - gran));
         assert(st[7] >= row[2] && st[7] % gran == 0);
@@ -12417,14 +12453,15 @@ static void test_slab_subpage_reclaim(void) {
     {
         uint32_t pg = subpage_os_page();
         if (pg >= 4096u && pg <= 32768u && (pg & (pg - 1u)) == 0u) {
-            test_slab_subpage_all_hidden(pg < 8192u ? 8192u : pg);
-            test_slab_subpage_incremental(pg < 8192u ? 8192u : pg);
+            test_slab_subpage_all_hidden(pg);
+            if (pg <= 16384u) test_slab_subpage_incremental(pg);
+            if (pg == 4096u) test_slab_advised_order();
         }
         pion_rt_allocator_stats(st0, 7);
     }
     uint32_t os_pg = subpage_os_page();
     int sub = os_pg >= 4096u && os_pg <= 32768u && (os_pg & (os_pg - 1u)) == 0u;
-    uint32_t gran = os_pg < 8192u ? 8192u : os_pg; /* trim's reclaim unit */
+    uint32_t gran = os_pg; /* trim's reclaim unit */
     (void)sub;
     (void)gran;
     size_t counts[SUBPAGE_CLASSES], total = 0;
@@ -12497,7 +12534,7 @@ static void test_slab_subpage_reclaim(void) {
     double drop = res_before > res_base && res_after >= 0
         ? 100.0 * (double)(res_before - res_after) / (double)(res_before - res_base) : -1.0;
 #if defined(__linux__)
-    /* 7 of 8 granules (8 KiB) per pinned page come back (87.5%), minus each
+    /* 15 of 16 granules on a 4 KiB host come back (93.75%), minus each
      * class's still-active bump page. */
     if (sub) assert(drop > 70.0);
 #elif defined(__APPLE__) && !defined(PION_RT_MALLOC) && !defined(PION_TEST_HAS_SAN)
@@ -12623,7 +12660,7 @@ static int thp_kernel_supported(void) {
  * transparent huge pages as it does `pionc` (PION_NO_THP=1 opts out): slab
  * reservations land on 2 MiB boundaries advised MADV_HUGEPAGE (no `hg` with
  * PION_NO_THP=1, which selects the default reservation marked `nh` where
- * supported), and either way the 8 KiB granule reclaim of pion_rt_trim()
+ * supported), and either way the OS-page granule reclaim of pion_rt_trim()
  * hands pages back and unmaps every page at the end. The `hg` and alignment
  * checks need a THP kernel and a readable /proc/self/smaps; the reclaim runs
  * regardless. Run in a fresh process: `--slab-thp`. */
