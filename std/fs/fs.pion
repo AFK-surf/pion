@@ -16,6 +16,12 @@ extern "C" fn c_fs_is_windows() -> Int = "pion_fs_std_is_windows"
 
 extern "C" fn c_fs_open(path : Ptr, len : Int, flags : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_open"
 
+extern "C" fn c_fs_io_at(h : Int64, offset : Int64, buf : Ptr, len : Int, writing : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_io_at"
+
+extern "C" fn c_fs_hard_link(src : Ptr, slen : Int, dst : Ptr, dlen : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_hard_link"
+
+extern "C" fn c_fs_utimes_nofollow_now(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_utimes_nofollow_now"
+
 extern "C" fn c_fs_read(h : Int64, buf : Ptr, max_bytes : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_read"
 
 extern "C" fn c_fs_write_all(h : Int64, buf : Ptr, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_write_all"
@@ -24,7 +30,7 @@ extern "C" fn c_fs_seek(h : Int64, off : Int64, whence : Int, err_buf : Ptr, err
 
 extern "C" fn c_fs_sync(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync"
 
-extern "C" fn c_fs_close(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
+extern "C" fn c_fs_close(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
 
 extern "C" fn c_fs_set_len(h : Int64, size : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_set_len"
 
@@ -53,7 +59,7 @@ extern "C" fn c_fs_unlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -
 
 extern "C" fn c_fs_remove_all(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_remove_all"
 
-extern "C" fn c_fs_read_dir(path : Ptr, len : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
+extern "C" fn c_fs_read_dir(path : Ptr, len : Int, sorted : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
 
 extern "C" fn c_fs_copy_file(
   src : Ptr,
@@ -106,9 +112,9 @@ extern "C" fn c_fs_symlink(
   err_cap : Int,
 ) -> Int = "pion_fs_std_symlink"
 
-extern "C" fn c_fs_lock(h : Int64, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
+extern "C" fn c_fs_lock(h : Int64, ranges : Int, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
 
-extern "C" fn c_fs_unlock(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
+extern "C" fn c_fs_unlock(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
 
 extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
 
@@ -249,6 +255,9 @@ pub fn open_options() -> OpenOptions {
 /// idempotent across all of them. `path` is the path it was opened with.
 pub struct File {
   mut handle : Int64
+  append : Bool
+  // Windows lock ranges held by this handle: byte zero (1), whole file (2).
+  mut locks : Int
   pub path : String
 }
 
@@ -491,7 +500,7 @@ fn open_raw(path : String, flags : Int, mode : Int) -> Result[File, ioerr::IoErr
     return Err(ctx(take_err(err_buf), ": " + path))
   }
   ptr_free(err_buf)
-  Ok(File::{ handle: h, path })
+  Ok(File::{ handle: h, append: (flags & O_APPEND) != 0, locks: 0, path })
 }
 
 /// Opens an existing file for reading.
@@ -531,6 +540,41 @@ pub fn create_new(w : World, path : String) -> Result[File, ioerr::IoError] {
 pub fn open_append(w : World, path : String) -> Result[File, ioerr::IoError] {
   let _ = w
   open_raw(path, O_APPEND | O_CREATE, MODE_FILE)
+}
+
+/// Reads into `buf` at an absolute byte offset without changing the cursor.
+/// Returns the number read (possibly short, zero at EOF or for an empty buffer).
+pub fn read_at(w : World, f : File, offset : Int64, buf : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  // Check that the destination is writable just as in read_into.
+  buf.copy_from_string(0, "", 0, 0)
+  io_at(f, offset, buf, false)
+}
+
+/// Writes at an absolute byte offset without changing the cursor. Returns the
+/// number written (possibly short). Append handles reject positioned writes.
+pub fn write_at(w : World, f : File, offset : Int64, data : Bytes) -> Result[Int, ioerr::IoError] {
+  let _ = w
+  if f.append {
+    return Err(invalid("write_at: file opened for append"))
+  }
+  io_at(f, offset, data, true)
+}
+
+fn io_at(f : File, offset : Int64, buf : Bytes, writing : Bool) -> Result[Int, ioerr::IoError] {
+  if offset < 0L || f.handle < 0L {
+    return Err(invalid("positioned I/O: negative offset or closed file"))
+  }
+  if buf.length() == 0 {
+    return Ok(0)
+  }
+  let err_buf = new_err_buf()
+  let n = c_fs_io_at(f.handle, offset, bytes_data_ptr(buf), buf.length(), if writing { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
+  if n < 0 {
+    return Err(ctx(take_err(err_buf), ": " + f.path))
+  }
+  ptr_free(err_buf)
+  Ok(n)
 }
 
 /// Reads up to `max_bytes` (> 0) bytes at the current offset: `Data` with
@@ -711,9 +755,11 @@ fn close_impl(f : File) -> Result[Unit, ioerr::IoError] {
   if h < 0L {
     return Ok(())
   }
+  let locks = f.locks
   f.handle = -1L
+  f.locks = 0
   let err_buf = new_err_buf()
-  ok_unit(c_fs_close(h, err_buf, ERR_BUF_CAP), err_buf)
+  ok_unit(c_fs_close(h, locks, err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// Whether `close` has been called on this `File` (or a copy).
@@ -1001,10 +1047,20 @@ pub fn read_dir(w : World, path : String) -> Result[Array[DirEntry], ioerr::IoEr
   read_dir_impl(path)
 }
 
+/// Like `read_dir`, in native enumeration order (unspecified and unstable).
+pub fn read_dir_unsorted(w : World, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  let _ = w
+  list_entries(path, false)
+}
+
 fn read_dir_impl(path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  list_entries(path, true)
+}
+
+fn list_entries(path : String, sorted : Bool) -> Result[Array[DirEntry], ioerr::IoError] {
   let len_out = ptr_alloc(8L)
   let err_buf = new_err_buf()
-  let buf = c_fs_read_dir(path.as_cstr(), path.length(), len_out, err_buf, ERR_BUF_CAP)
+  let buf = c_fs_read_dir(path.as_cstr(), path.length(), if sorted { 1 } else { 0 }, len_out, err_buf, ERR_BUF_CAP)
   if ptr_is_null(buf) {
     ptr_free(len_out)
     return Err(ctx(take_err(err_buf), ": " + path))
@@ -1144,7 +1200,7 @@ fn create_temp_impl(dir : String, pattern : String) -> Result[File, ioerr::IoErr
     let h = c_fs_open(path.as_cstr(), path.length(), O_READ | O_WRITE | O_CREATE_NEW, 384, err_buf, ERR_BUF_CAP)
     if h >= 0L {
       ptr_free(err_buf)
-      return Ok(File::{ handle: h, path })
+      return Ok(File::{ handle: h, append: false, locks: 0, path })
     }
     if h != -2L {
       return Err(ctx(take_err(err_buf), ": " + path))
@@ -1323,12 +1379,40 @@ fn symlink_impl(target : String, link : String) -> Result[Unit, ioerr::IoError] 
   }
 }
 
+/// Adds a name for the existing file `src`, without replacing `dst`.
+pub fn hard_link(w : World, src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let rc = c_fs_hard_link(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), err_buf, ERR_BUF_CAP)
+  match ok_unit(rc, err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + src + " -> " + dst))
+  }
+}
+
+/// Sets access and modification times to now on the entry itself, even for
+/// a dangling symlink.
+pub fn utimes_nofollow_now(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_utimes_nofollow_now(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
 // ---- locks ----------------------------------------------------------------
 
 fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::IoError] {
+  lock_range(f, shared, nonblock, 1)
+}
+
+fn lock_range(f : File, shared : Bool, nonblock : Bool, span : Int) -> Result[Bool, ioerr::IoError] {
   let err_buf = new_err_buf()
-  let rc = c_fs_lock(f.handle, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
+  let rc = c_fs_lock(f.handle, span, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
   if rc == 0 {
+    f.locks = f.locks | span
     ptr_free(err_buf)
     Ok(true)
   } else if rc == 1 {
@@ -1337,6 +1421,22 @@ fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, ioerr::Io
   } else {
     Err(ctx(take_err(err_buf), ": " + f.path))
   }
+}
+
+/// Takes an exclusive whole-file lock. On Windows other handles cannot
+/// read or write anywhere in the file. Release with `unlock` or `close`.
+pub fn lock_whole(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  match lock_range(f, false, false, 2) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Non-blocking `lock_whole`: returns false on contention.
+pub fn try_lock_whole(w : World, f : File) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  lock_range(f, false, true, 2)
 }
 
 /// Takes an exclusive lock on `f`, waiting while another handle holds any
@@ -1384,5 +1484,11 @@ pub fn unlock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
 
 fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {
   let err_buf = new_err_buf()
-  ok_unit(c_fs_unlock(f.handle, err_buf, ERR_BUF_CAP), err_buf)
+  match ok_unit(c_fs_unlock(f.handle, f.locks, err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => {
+      f.locks = 0
+      Ok(())
+    }
+    Err(e) => Err(e)
+  }
 }

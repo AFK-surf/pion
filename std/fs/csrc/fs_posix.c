@@ -141,6 +141,17 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
     return (int32_t)n;
 }
 
+int32_t pion_fs_std_io_at(int64_t h, int64_t offset, void *buf, int32_t len, int32_t writing,
+                           char *err_buf, int32_t err_cap) {
+    ssize_t n;
+    do {
+        n = writing ? pwrite((int)h, buf, (size_t)len, (off_t)offset)
+                    : pread((int)h, buf, (size_t)len, (off_t)offset);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) set_errno_err(err_buf, err_cap, writing ? "pwrite failed" : "pread failed", errno);
+    return (int32_t)n;
+}
+
 /* Writes all `len` bytes: 0, or -1 (a short write that cannot progress is an error). */
 int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err_buf, int32_t err_cap) {
     if (h < 0) {
@@ -198,7 +209,8 @@ int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
     return 0;
 }
 
-int32_t pion_fs_std_close(int64_t h, char *err_buf, int32_t err_cap) {
+int32_t pion_fs_std_close(int64_t h, int32_t ranges, char *err_buf, int32_t err_cap) {
+    (void)ranges;
     if (h < 0) return 0;
     /* POSIX leaves the descriptor state unspecified after EINTR; Linux and
      * macOS always release it, so never retry (a retry could close a
@@ -347,6 +359,24 @@ static int ms_to_timespec(int64_t ms, struct timespec *ts) {
     return 1;
 }
 
+int32_t pion_fs_std_hard_link(const char *src, int32_t slen, const char *dst, int32_t dlen,
+                               char *err_buf, int32_t err_cap) {
+    if (!check_path(src, slen, err_buf, err_cap) || !check_path(dst, dlen, err_buf, err_cap)) return -1;
+    if (linkat(AT_FDCWD, src, AT_FDCWD, dst, 0) == 0) return 0;
+    set_errno_err(err_buf, err_cap, "linkat failed", errno);
+    return -1;
+}
+
+int32_t pion_fs_std_utimes_nofollow_now(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
+    if (!check_path(path, len, err_buf, err_cap)) return -1;
+    int rc;
+    do {
+        rc = utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) set_errno_err(err_buf, err_cap, "utimensat failed", errno);
+    return rc;
+}
+
 int32_t pion_fs_std_set_times(const char *path, int32_t len, int64_t atime_ms, int64_t mtime_ms,
                               char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return -1;
@@ -464,10 +494,10 @@ static int kind_of_dtype(int dirfd, const char *name, unsigned char dt) {
     return FS_K_OTHER;
 }
 
-/* Entries of `path` (no `.`/`..`), byte-wise sorted, packed as
+/* Entries of `path` (no `.`/`..`), optionally sorted byte-wise, packed as
  * `<kind byte '0'..'3'><name>\0` records into one malloc'd buffer; the
  * packed length goes to `len_out`. NULL on error. */
-char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
+char *pion_fs_std_read_dir(const char *path, int32_t len, int32_t sorted, int64_t *len_out,
                            char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return NULL;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -518,7 +548,7 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
     closedir(d);
     char *out = NULL;
     if (!fail) {
-        qsort(ents, n, sizeof(DirEnt), dirent_cmp);
+        if (sorted && n > 1) qsort(ents, n, sizeof(DirEnt), dirent_cmp);
         out = (char *)malloc(bytes);
         if (!out) fail = ENOMEM;
     }
@@ -1131,7 +1161,8 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
 /* `flock` on the handle's open file description (released by the kernel when
  * the last descriptor closes, e.g. the holder is killed). 0 acquired, 1 held
  * by someone else (non-blocking only), -1 error. */
-int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
+int32_t pion_fs_std_lock(int64_t h, int32_t ranges, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
+    (void)ranges;
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock: file is closed");
         return -1;
@@ -1147,7 +1178,8 @@ int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_
     return -1;
 }
 
-int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
+int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err_cap) {
+    (void)ranges;
     if (h < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "unlock: file is closed");
         return -1;

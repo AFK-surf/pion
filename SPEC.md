@@ -4294,6 +4294,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `environ` cannot fail (it panics only when out of memory, like any allocation) and returns the array directly.
   - `is_windows() -> Bool` (pure: compiled for Windows);
     `pid(w) -> Int` (`getpid` / `GetCurrentProcessId`);
+    `getuid(w)`, `geteuid(w)` and `getpgrp(w)` return the POSIX real user ID, effective user ID and process group ID as `Int` respectively (all three return -1 on Windows);
     `current_exe(w) -> Result[String, IoError]` (Linux `readlink("/proc/self/exe")` with a growing buffer and a trailing ` (deleted)` removed, so it still answers after the binary was replaced or deleted, macOS `_NSGetExecutablePath` + `realpath`, Windows `GetModuleFileNameW` with a growing buffer up to 64 Ki units, as UTF-8;
     a path that cannot be converted for lack of memory is `OutOfMemory`);
     `cwd(w) -> Result[String, IoError]` (`getcwd` with a growing buffer / `GetCurrentDirectoryW`;
@@ -4563,6 +4564,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `read_into(w, f, buf : Bytes, off, max_bytes) -> Result[Int, IoError]` reads into `buf[off .. off + max_bytes)` with no allocation and returns the count (`0` at end of file and for `max_bytes == 0` on an open file;
     a closed file is `InvalidInput` even then);
     `off < 0`, `max_bytes < 0` or `off + max_bytes > buf.length()` is `InvalidInput` before any read, and a read-only `fs_mmap_ro` buffer traps (`cannot mutate read-only mmap Bytes`) like every write to it.
+    `read_at(w, f, offset : Int64, buf : Bytes)` / `write_at(w, f, offset : Int64, data : Bytes)` return `Result[Int, IoError]` for one transfer at an absolute byte offset, preserving the cursor (POSIX `pread` / `pwrite` retrying `EINTR`, Windows synchronous `ReadFile` / `WriteFile` with `OVERLAPPED` and cursor restoration).
+    Short transfers are allowed.
+    Empty buffers and reads at EOF return zero.
+    A negative offset, closed file or positioned write on an append handle gives `InvalidInput`.
+    The read destination must be writable as for `read_into`.
     `write_all(w, f, data : Bytes)` / `write_str(w, f, s)` write everything (short writes looped, `EINTR` retried, a write that makes no progress is `Err`). `seek(w, f, offset : Int64, whence) -> Result[Int64, IoError]` (`lseek` with 64-bit `off_t` / `SetFilePointerEx`;
     past-EOF seeks allowed, a resulting negative offset is `Err`) and `tell(w, f)`. `set_len(w, f, size : Int64)` (`ftruncate` / `SetFileInformationByHandle(FileEndOfFileInfo)`;
     offset unchanged;
@@ -4769,9 +4775,17 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - `symlink(w, target, link) -> Result[Unit, IoError]` stores `target` verbatim (relative targets resolve against the link's directory): POSIX `symlink`;
     Windows `CreateSymbolicLinkW` with `/` in the target turned into `\`, `SYMBOLIC_LINK_FLAG_DIRECTORY` when the target (resolved against the link's directory) is an existing directory, else a file link (Go `os.Symlink`), and `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` (retried without it where rejected);
     without Developer Mode or the symlink privilege the OS error is returned as is.
+  - `read_dir_unsorted(w, path) -> Result[Array[DirEntry], IoError]` preserves native enumeration order, which may vary between calls.
+    Entries and errors follow `read_dir`.
+    `hard_link(w, src, dst) -> Result[Unit, IoError]` creates another name for an existing file on the same filesystem without replacing an existing destination (POSIX `linkat(..., 0)` without following a final source symlink, Windows `CreateHardLinkW`).
+    `utimes_nofollow_now(w, path) -> Result[Unit, IoError]` sets access and modification times to now on the final entry itself, including a dangling symlink (`utimensat` with `AT_SYMLINK_NOFOLLOW`, Windows `SetFileTime` on a handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`).
   - Locks (Rust 1.89 `File::lock` family) on an open `File` (e.g. `open(w, p, OpenOptions::{ ..open_options(), write: true, create: true })`): `lock(w, f)` (exclusive, blocking), `lock_shared(w, f)` (blocking), `try_lock(w, f) -> Result[Bool, IoError]` / `try_lock_shared(w, f) -> Result[Bool, IoError]` (`Ok(false)` when another handle holds a conflicting lock), `unlock(w, f)` (`Ok` when none is held). POSIX `flock(LOCK_EX | LOCK_SH [| LOCK_NB])` on the open file description (`EINTR` retried);
     Windows `LockFileEx` on byte 0 (the `pion_fs_trylock` range) with `LOCKFILE_EXCLUSIVE_LOCK` / `LOCKFILE_FAIL_IMMEDIATELY`. Locks conflict between handles even within one process, are released by `unlock`, `close` or the holder's death (kill included), and are advisory on POSIX;
     on Windows the locked byte 0 is also unreadable / unwritable through other handles.
+    `lock_whole(w, f) -> Result[Unit, IoError]` and `try_lock_whole(w, f) -> Result[Bool, IoError]` take exclusive locks with the same blocking and contention behavior as `lock` and `try_lock`.
+    POSIX uses the same advisory `flock`.
+    Windows locks from offset zero for 2^64 − 1 bytes, conflicting with byte-zero locks and preventing other handles from reading or writing anywhere in the file.
+    Both `unlock` and `close` release the acquired ranges.
     Re-locking a handle that already holds a lock is unspecified (as in Rust).
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
     `try_exists` answers `Ok(false)` and `create_dir_all` creates);

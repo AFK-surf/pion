@@ -115,6 +115,18 @@ int32_t pion_os_is_windows(void) {
     return 1;
 }
 
+int32_t pion_os_getuid(void) {
+    return -1;
+}
+
+int32_t pion_os_geteuid(void) {
+    return -1;
+}
+
+int32_t pion_os_getpgrp(void) {
+    return -1;
+}
+
 int32_t pion_os_pid(void) {
     return (int32_t)GetCurrentProcessId();
 }

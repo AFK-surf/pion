@@ -71,6 +71,18 @@ int32_t pion_os_is_windows(void) {
     return 0;
 }
 
+int32_t pion_os_getuid(void) {
+    return (int32_t)getuid();
+}
+
+int32_t pion_os_geteuid(void) {
+    return (int32_t)geteuid();
+}
+
+int32_t pion_os_getpgrp(void) {
+    return (int32_t)getpgrp();
+}
+
 int32_t pion_os_pid(void) {
     return (int32_t)getpid();
 }
