@@ -288,11 +288,8 @@ test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
 
   // Upfront Content-Length > MAX_MESSAGE_BYTES rejection with 0 body bytes.
   let f_big = http_framer_new(true)
-  debug_assert(
-    http_framer_feed(f_big, "POST /x HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n") ==
-    HttpFrameStep::Error("request too large"),
-    "oversized CL rejected upfront",
-  )
+  let step_big = http_framer_feed(f_big, "POST /x HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+  debug_assert(step_big == HttpFrameStep::Error("request too large"), "oversized CL rejected upfront")
 
   // Malformed header & invalid Content-Length return Error immediately.
   let f_bad_h = http_framer_new(true)
@@ -309,36 +306,43 @@ test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
   // 204 No Content response completes immediately without waiting for EOF.
   let r204 = "HTTP/1.1 204 No Content\r\n\r\n"
   let f_204 = http_framer_new(false)
-  debug_assert(http_framer_feed(f_204, r204) == HttpFrameStep::Complete(r204, ""), "204 immediate")
+  let step_204 = http_framer_feed(f_204, r204)
+  debug_assert(step_204 == HttpFrameStep::Complete(r204, ""), "204 immediate")
 
   // Unframed response completes on EOF; truncated request reports Truncated; blank-only reports Empty.
   let f_unframed = http_framer_new(false)
   let raw_eof = "HTTP/1.1 200 OK\r\n\r\nstream"
-  debug_assert(http_framer_feed(f_unframed, raw_eof) == HttpFrameStep::NeedMore, "unframed waits")
+  let step_unframed = http_framer_feed(f_unframed, raw_eof)
+  debug_assert(step_unframed == HttpFrameStep::NeedMore, "unframed waits")
   debug_assert(http_framer_finish_eof(f_unframed) == HttpEof::Complete(raw_eof), "unframed EOF complete")
 
   let f_blank = http_framer_new(true)
-  debug_assert(http_framer_feed(f_blank, "\r\n\r\n") == HttpFrameStep::NeedMore, "blank waits")
+  let step_blank = http_framer_feed(f_blank, "\r\n\r\n")
+  debug_assert(step_blank == HttpFrameStep::NeedMore, "blank waits")
   debug_assert(http_framer_finish_eof(f_blank) == HttpEof::Empty, "blank-only EOF empty")
 
   let f_trunc = http_framer_new(true)
   let partial = "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi"
-  debug_assert(http_framer_feed(f_trunc, partial) == HttpFrameStep::NeedMore, "partial waits")
+  let step_trunc = http_framer_feed(f_trunc, partial)
+  debug_assert(step_trunc == HttpFrameStep::NeedMore, "partial waits")
   debug_assert(http_framer_finish_eof(f_trunc) == HttpEof::Truncated(partial), "partial EOF truncated")
 
   // Rejects >7 significant hex digits, oversized chunked body, and leading/stray CR in chunk-size line;
   // leading zeros are digits of the size, not counted against the limit (Google writes `00000001`).
   let st_long = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_long, "10000005\r\n", 0) == -1, "8 significant hex digits rejected")
+  let fed_long = chunked_framing_feed(st_long, "10000005\r\n", 0)
+  debug_assert(fed_long == -1, "8 significant hex digits rejected")
   let st_zeros = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_zeros, "00000005\r\nhello\r\n000000000\r\n\r\n", 0) == 1, "leading zeros accepted")
+  let fed_zeros = chunked_framing_feed(st_zeros, "00000005\r\nhello\r\n000000000\r\n\r\n", 0)
+  debug_assert(fed_zeros == 1, "leading zeros accepted")
   debug_assert(decode_chunked("00000005\r\nhello\r\n0000\r\n\r\n") == Ok(("hello", 25)), "decode_chunked: leading zeros")
   match decode_chunked("10000005\r\nhello\r\n0\r\n\r\n") {
     Ok(_) => debug_assert(false, "decode_chunked: 8 significant digits accepted")
     Err(_) => ()
   }
   let st_big = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_big, "800001\r\n", 0) == -1, "body > MAX_MESSAGE_BYTES rejected")
+  let fed_big = chunked_framing_feed(st_big, "800001\r\n", 0)
+  debug_assert(fed_big == -1, "body > MAX_MESSAGE_BYTES rejected")
 
   // Regression: leading CR on chunk-size line MUST be rejected by both decode_chunked and HttpFramer
   // so pipelined requests after a malformed chunk can never be silently swallowed.
@@ -368,8 +372,10 @@ test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
 
   // Double-CR trailer line `\r\r\n` is NOT an empty trailer line (matches decode_chunked line_at).
   let st_cr = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_cr, "0\r\n\r\r\n", 0) == 0, "double-CR trailer stays incomplete")
-  debug_assert(chunked_framing_feed(st_cr, "\r\n", 0) == 1, "following CRLF completes trailer")
+  let fed_cr1 = chunked_framing_feed(st_cr, "0\r\n\r\r\n", 0)
+  debug_assert(fed_cr1 == 0, "double-CR trailer stays incomplete")
+  let fed_cr2 = chunked_framing_feed(st_cr, "\r\n", 0)
+  debug_assert(fed_cr2 == 1, "following CRLF completes trailer")
   debug_assert(st_cr.consumed == 8, "consumed all 8 trailer bytes")
 }
 
@@ -561,5 +567,6 @@ test "ChunkedDecoder caps chunk extensions and trailers" {
   debug_assert(st_t == -1, "endless trailer section accepted")
   // The capped framer (HttpFramer / decode_chunked grammar) is unchanged.
   let f = chunked_framing_new()
-  debug_assert(chunked_framing_feed(f, ext.to_string() + "\r\nZ\r\n0\r\n\r\n", 0) == 1, "framer keeps long extensions")
+  let fed_ext = chunked_framing_feed(f, ext.to_string() + "\r\nZ\r\n0\r\n\r\n", 0)
+  debug_assert(fed_ext == 1, "framer keeps long extensions")
 }
