@@ -2828,3 +2828,143 @@ test "mono_canon_flat_tuple_forwarded_boxed_takes_its_boxed_class" {
   assert_eq(qso_mono_defs(ssa, "count_rows"), 1)
   assert_true(ssa.contains("$pion_fn_count_rows__mono__ZT_ZO_ZS_ZO_ZE("), ssa)
 }
+
+///|
+test "qbe_size_opt_static_closure_let_ref_skips_rc" {
+  // A closure-literal top-level `let` holds a static immortal closure: moving it
+  // (same package or imported) emits no RC. Heap-closure, `#thread_local` and
+  // class-2 roots keep their counts (ST immortalization of heap roots is deferred).
+  let lib_src =
+    #|pub let NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|pub fn make_adder(n : Int) -> (Int) -> Int { fn(x : Int) -> Int { x + n } }
+    #|pub let ADD3 : (Int) -> Int = make_adder(3)
+  let app_src =
+    #|import "lib"
+    #|
+    #|struct Host {
+    #|  a : (Int) -> Unit
+    #|  b : (Int) -> Unit
+    #|}
+    #|
+    #|let LOCAL_NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|let OPT_PAIR : () -> Option[(Int, Int)] = fn() { None }
+    #|let RES_PAIR : (Int) -> Result[(Int, Int), String] = fn(x : Int) { if x > 0 { Ok((x, x)) } else { Err("neg") } }
+    #|#thread_local
+    #|let TL_NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|let SEEN : Array[Int] = []
+    #|
+    #|fn make_host() -> Host {
+    #|  Host::{ a: LOCAL_NOOP, b: lib::NOOP }
+    #|}
+    #|
+    #|fn opt_pair() -> () -> Option[(Int, Int)] {
+    #|  OPT_PAIR
+    #|}
+    #|
+    #|fn make_add() -> (Int) -> Int {
+    #|  lib::ADD3
+    #|}
+    #|
+    #|fn make_tl_host() -> Host {
+    #|  Host::{ a: TL_NOOP, b: TL_NOOP }
+    #|}
+    #|
+    #|fn take_seen() -> Array[Int] {
+    #|  SEEN.push(1)
+    #|  SEEN
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let h = make_host()
+    #|  (h.a)(1)
+    #|  (h.b)(2)
+    #|  let t = make_tl_host()
+    #|  (t.a)(3)
+    #|  let p = match opt_pair()() { Some((a, b)) => a + b; None => 0 }
+    #|  let q = match RES_PAIR(p) { Ok((a, _)) => a; Err(_) => 1 }
+    #|  make_add()(4) + take_seen().length() + q
+    #|}
+  let lib = qso_chk("lib", lib_src, [], [])
+  let app = qso_chk("app", app_src, [lib], ["lib"])
+  assert_true(app.tc.static_clo_consts.contains("LOCAL_NOOP") && lib.tc.static_clo_consts.contains("NOOP"), "closure-literal lets are static closures")
+  assert_true(!app.tc.static_clo_consts.contains("TL_NOOP") && !lib.tc.static_clo_consts.contains("ADD3"), "#thread_local / call-initialized closures are not")
+  // `Option` / `Result` returns may be stored through a reabstraction thunk (a heap closure).
+  assert_true(!app.tc.static_clo_consts.contains("OPT_PAIR") && !app.tc.static_clo_consts.contains("RES_PAIR"), "reabstractable closures are not")
+  for release in [false, true] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, release, true, ["lib"], false, "", "", false).ssa
+    let f_host = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_host")
+    assert_true(f_host.length() > 0, "missing make_host:\n" + ssa)
+    assert_true(!f_host.contains("pion_rc_inc") && !f_host.contains("_rci_"), "static closure lets must move with 0 RC inc:\n" + f_host)
+    assert_true(!f_host.contains("pion_rc_dec") && !f_host.contains("_rcd_"), "static closure lets must move with 0 RC dec:\n" + f_host)
+    let f_add = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_add")
+    assert_true(f_add.contains("pion_rc_inc") || f_add.contains("_rci_"), "heap closure let must keep its RC inc:\n" + f_add)
+    let f_tl = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_tl_host")
+    assert_true(f_tl.contains("pion_rc_inc") || f_tl.contains("_rci_"), "#thread_local closure must keep its RC inc:\n" + f_tl)
+    let f_seen = qso_extract_fn(ssa, "$pion_pkg_app_fn_take_seen")
+    assert_true(f_seen.contains("pion_rc_mg_load"), "class-2 global keeps its owner-checked load:\n" + f_seen)
+    assert_true(f_seen.contains("pion_rc_inc") || f_seen.contains("_rci_"), "class-2 global must keep its RC inc:\n" + f_seen)
+  }
+}
+
+///|
+test "qbe_size_opt_static_closure_let_survives_pionstub" {
+  // Importers that read the producer through its `.pionstub` see the same
+  // closure-literal `let`s (a shape-only witness), and keep heap closures counted.
+  let lib_src =
+    #|pub let NOOP : (Int) -> Unit = fn(_x : Int) -> Unit { () }
+    #|pub let ALIASED : (Int) -> Unit = fn(_y : Int) -> Unit { () }
+    #|pub let NULLARY : () -> Int = fn() -> Int { 7 }
+    #|pub let BINARY : (Int, String) -> Unit = fn(_a : Int, _b : String) -> Unit { () }
+    #|pub let OPT : () -> Option[(Int, Int)] = fn() { None }
+    #|pub fn make_adder(n : Int) -> (Int) -> Int { fn(x : Int) -> Int { x + n } }
+    #|pub let ADD3 : (Int) -> Int = make_adder(3)
+  let app_src =
+    #|import "lib"
+    #|
+    #|struct Host {
+    #|  a : (Int) -> Unit
+    #|  b : (Int) -> Unit
+    #|  c : () -> Int
+    #|  d : (Int, String) -> Unit
+    #|}
+    #|
+    #|fn make_host() -> Host {
+    #|  Host::{ a: lib::NOOP, b: lib::ALIASED, c: lib::NULLARY, d: lib::BINARY }
+    #|}
+    #|
+    #|fn make_add() -> (Int) -> Int {
+    #|  lib::ADD3
+    #|}
+    #|
+    #|fn main() -> Int {
+    #|  let h = make_host()
+    #|  (h.a)(1)
+    #|  (h.d)(2, "x")
+    #|  let o = match lib::OPT() { Some((a, _)) => a; None => 0 }
+    #|  (h.c)() + make_add()(4) + o
+    #|}
+  let lib = qso_chk("lib", lib_src, [], [])
+  let stub = emit_pion_stub_ex_tc(lib.pkg, lib.tc, "", "")
+  assert_true(stub.contains("pub let NOOP : (Int) -> Unit = fn(_0) { panic() }"), stub)
+  assert_true(stub.contains("pub let ALIASED : (Int) -> Unit = fn(_0) { panic() }"), stub)
+  assert_true(stub.contains("pub let NULLARY : () -> Int = fn() { panic() }"), stub)
+  assert_true(stub.contains("pub let BINARY : (Int, String) -> Unit = fn(_0, _1) { panic() }"), stub)
+  assert_true(stub.contains("pub let ADD3 : (Int) -> Int = panic()"), stub)
+  let dep = check_source_files_with_imports("lib", ["lib.pionstub"], [stub], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  for tc in [lib.tc, dep.tc] {
+    for n in ["NOOP", "ALIASED", "NULLARY", "BINARY"] {
+      assert_true(tc.static_clo_consts.contains(n), n + " must be a static closure let")
+    }
+    assert_true(!tc.static_clo_consts.contains("ADD3") && !tc.static_clo_consts.contains("OPT"), "heap / reabstractable closures are not")
+    let app = qso_chk("app", app_src, [CheckedPackage::{ pkg: lib.pkg, tc: tc, diagnostics: [] }], ["lib"])
+    for release in [false, true] {
+      let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, release, true, ["lib"], false, "", "", false).ssa
+      let f_host = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_host")
+      assert_true(f_host.length() > 0, "missing make_host:\n" + ssa)
+      assert_true(!f_host.contains("pion_rc_") && !f_host.contains("_rci_") && !f_host.contains("_rcd_"), "imported static closure lets must move with 0 RC:\n" + f_host)
+      let f_add = qso_extract_fn(ssa, "$pion_pkg_app_fn_make_add")
+      assert_true(f_add.contains("pion_rc_inc") || f_add.contains("_rci_"), "imported heap closure let must keep its RC inc:\n" + f_add)
+    }
+  }
+}
