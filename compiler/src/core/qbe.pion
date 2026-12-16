@@ -59,12 +59,14 @@ pub struct QbeEnumLayout {
 ///|
 /// A queued monomorphized instance: its symbol and qualified substitution.
 pub struct QbeMonoTarget {
+  eq_slots : Array[String]
   sym : String
   subst : Map[String, Ty]
 }
 
 ///|
 pub struct QbeMonoReq {
+  eq_slots : Array[String]
   sym : String
   base_sym : String
   is_canon : Bool
@@ -199,6 +201,7 @@ pub struct QbeGen {
   mono_queue : Array[QbeMonoReq]
   mut mono_emitted : Int
   mut mono_pkg : String
+  eq_modes : Map[String, Int]
   generic_canon_scan_done : Map[String, Bool]
   generic_canon_unsafe : Map[String, Bool]
   generic_canon_rev_edges : Map[String, Array[String]]
@@ -3127,13 +3130,15 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
       let fd = node.finfo.decl
       let saved_pkg = g.mono_pkg
       g.mono_pkg = node.pkg
-      let mut loc = fd.is_verify ||
-        qbe_ty_has_sync_or_map(g, node.finfo.ret_ty, 0, Map([])) ||
-        qbe_type_expr_has_sync_or_map(g, fd.ret_ty, 0, Map([]))
+      let rt = node.finfo.ret_ty
+      let mut loc = fd.is_verify || ((ty_has_unresolved(rt) || ty_has_tparam(rt)) &&
+        (qbe_ty_has_sync_or_map(g, rt, 0, Map([])) ||
+        qbe_type_expr_has_sync_or_map(g, fd.ret_ty, 0, Map([]))))
       if !loc {
         let mut pi = 0
         while pi < node.finfo.param_tys.length() {
-          if qbe_ty_has_sync_or_map(g, node.finfo.param_tys[pi], 0, Map([])) {
+          let pt = node.finfo.param_tys[pi]
+          if (ty_has_unresolved(pt) || ty_has_tparam(pt)) && qbe_ty_has_sync_or_map(g, pt, 0, Map([])) {
             loc = true
             break
           }
@@ -3143,7 +3148,8 @@ fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Boo
       if !loc {
         let mut pi = 0
         while pi < fd.params.length() {
-          if qbe_type_expr_has_sync_or_map(g, fd.params[pi].ty, 0, Map([])) {
+          if (pi >= node.finfo.param_tys.length() || ty_has_unresolved(node.finfo.param_tys[pi]) ||
+            ty_has_tparam(node.finfo.param_tys[pi])) && qbe_type_expr_has_sync_or_map(g, fd.params[pi].ty, 0, Map([])) {
             loc = true
             break
           }
@@ -3259,6 +3265,7 @@ fn qbe_mono_fn_sym_canon(
   finfo : FnInfo,
   subst : Map[String, Ty],
   norm_decl_pkg : String,
+  eq_slots : Array[String],
 ) -> String {
   let tparams = finfo.decl.type_params
   let sb = StringBuilder()
@@ -3277,7 +3284,9 @@ fn qbe_mono_fn_sym_canon(
       qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
       sb.write_string(ctag)
     } else {
-      sb.write_string(qbe_mangle_ty(t))
+      let eq = pir_eq_tag(g, finfo, norm_decl_pkg, tp, t, ctag)
+      if eq != "" { eq_slots.push("eq_" + tp) }
+      sb.write_string(if eq == "" { qbe_mangle_ty(t) } else { eq })
     }
     i = i + 1
   }

@@ -606,6 +606,7 @@ struct LB {
   bounds : Map[String, Array[String]]
   /// Active type substitution while lowering a generic callee's default argument.
   mut type_subst : Map[String, Ty]
+  mut eq_slots : Array[String]
   callees : Array[String]
   mut ret_ty : Ty
   mut aborted : Bool
@@ -635,6 +636,7 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     type_params: type_params,
     bounds: Map([]),
     type_subst: Map([]),
+    eq_slots: [],
     callees: [],
     ret_ty: TUnit,
     aborted: false,
@@ -1973,6 +1975,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     type_params: b.type_params,
     bounds: b.bounds,
     type_subst: b.type_subst,
+    eq_slots: b.eq_slots,
     callees: b.callees,
     ret_ty: rty,
     aborted: false,
@@ -2294,6 +2297,11 @@ fn lb_binary_step(b : LB, op : String, lv0 : LExpr, r : Expr, e : Expr, sp : Spa
     (if ty_has_unresolved(lt) && !ty_has_unresolved(rt) { lb_refine_empty_init(lv1, rt) } else { lv1 },
      if ty_has_unresolved(rt) && !ty_has_unresolved(lt) { lb_refine_empty_init(rv0, lt) } else { rv0 })
   } else { (lv1, rv0) }
+  if b.eq_slots.length() > 0 && (op == "==" || op == "!=") {
+    if tc_let_infer_get(b.tc, sp, LI_TAG_EQ_OP) is Some(TParam(tp)) && str_arr_contains(b.eq_slots, "eq_" + tp) {
+      return LPure("Pion.Eq" + op + tp, [lv, rv], TBool)
+    }
+  }
   lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
 }
 
@@ -3318,6 +3326,8 @@ fn lb_call_user(
             let saved_pkg = b.pkg
             let saved_tc = b.tc
             let saved_subst = b.type_subst
+            let saved_eq = b.eq_slots
+            b.eq_slots = []
             b.scopes = [param_bindings.copy()]
             b.pkg = fpkg
             b.tc = def_tc
@@ -3349,6 +3359,7 @@ fn lb_call_user(
             b.pkg = saved_pkg
             b.tc = saved_tc
             b.type_subst = saved_subst
+            b.eq_slots = saved_eq
             let dv = if def_later_writes || (def_later_heap && l_lexpr_reads_mut_heap(b, dv0)) {
               lb_snapshot(b, dv0)
             } else {
@@ -3389,7 +3400,7 @@ fn lb_call_user(
       k = k + 1
     }
   }
-  let dicts = lb_collect_call_dicts(b, fpkg, finfo, subst, sp)
+  let dicts = lb_collect_call_dicts(b, fpkg, finfo, subst, sp, forward=generic)
   let eff_ret = if pir && (ret_ty is TError) {
     let rt = l_gq_ty(fpkg, finfo.ret_ty)
     if needs_subst { subst_ty(rt, subst) } else { rt }
@@ -3398,43 +3409,29 @@ fn lb_call_user(
 }
 
 ///|
-/// Collects trait dictionaries for a generic call or `#into` conversion,
-/// skipping `@builtin:Eq` consistently across both paths.
+/// Lean resolves trait dictionaries except builtin Eq. Only explicit PIR
+/// calls can forward an equality slot from their checker-recorded arguments.
 fn lb_collect_call_dicts(
   b : LB,
   fpkg : String,
   finfo : FnInfo,
   subst : Map[String, Ty],
   sp : Span,
+  forward~ : Bool = false,
 ) -> Array[LDict] {
-  if b.g.pir_mode { return [] }
+  if b.g.pir_mode { return if forward { pir_eq_forward(b, finfo.decl.type_params, sp) } else { [] } }
   let dicts : Array[LDict] = []
-  match lg_tc(b.g, fpkg) {
-    Some(ftc) => {
-      let mut bi = 0
-      while bi < finfo.decl.type_bounds.length() {
-        let tb = finfo.decl.type_bounds[bi]
-        let concrete = match subst.get(tb.param) {
-          Some(t) => t
-          None => TParam(tb.param)
-        }
-        let mut ti = 0
-        while ti < tb.traits.length() {
-          let raw_tr = tb.traits[ti]
-          let ctr = canon_trait_name(ftc, raw_tr)
-          if raw_tr == "@builtin:Eq" || ctr == "@builtin:Eq" {
-            ti = ti + 1
-            continue
-          }
-          let tk = l_gq(fpkg, ctr)
-          lg_enqueue(b.g, "trait:" + tk)
-          dicts.push(lb_dict(b, tk, concrete, sp))
-          ti = ti + 1
-        }
-        bi = bi + 1
+  if lg_tc(b.g, fpkg) is Some(ftc) {
+    for tb in finfo.decl.type_bounds {
+      let concrete = subst.get(tb.param).unwrap_or(TParam(tb.param))
+      for raw_tr in tb.traits {
+        let ctr = canon_trait_name(ftc, raw_tr)
+        if raw_tr == "@builtin:Eq" || ctr == "@builtin:Eq" { continue }
+        let tk = l_gq(fpkg, ctr)
+        lg_enqueue(b.g, "trait:" + tk)
+        dicts.push(lb_dict(b, tk, concrete, sp))
       }
     }
-    None => ()
   }
   dicts
 }
