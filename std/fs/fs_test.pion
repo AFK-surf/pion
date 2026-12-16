@@ -3672,3 +3672,82 @@ test "explicit link types work before and after target creation" (w : World) {
   }
   must(remove_all(w, root), "cleanup")
 }
+
+test "canonicalize_existing requires the entire path to resolve" (w : World) {
+  let root = w_root(w, "strict")
+  let file = join(root, "file")
+  w_write(w, file, "data")
+  for p in [root, file] {
+    check(must(canonicalize_existing(w, p), "strict") == must(canonicalize(w, p), "canonical"), p)
+  }
+  let missing = join(root, "missing")
+  for p in [missing, join(missing, "child")] {
+    let _ = must_kind(canonicalize_existing(w, p), ioerr::ErrorKind::NotFound, "missing component")
+    let _ = must(canonicalize(w, p), "lexical suffix")
+  }
+  for p in ["", file + "\u{0}suffix"] {
+    let _ = must_kind(canonicalize_existing(w, p), ioerr::ErrorKind::InvalidInput, "invalid")
+  }
+  let _ = must_kind(canonicalize_existing(w, join(file, "child")), ioerr::ErrorKind::NotADirectory, "below file")
+  let link = join(root, "link")
+  if mklink("file", link) {
+    check(must(canonicalize_existing(w, link), "link") == must(canonicalize(w, file), "target"), "resolved")
+    must(remove_file(w, file), "unlink")
+    let _ = must_kind(canonicalize_existing(w, link), ioerr::ErrorKind::NotFound, "dangling")
+  }
+  must(remove_all(w, root), "cleanup")
+}
+
+test "native directory names and nofollow metadata start afresh" (w : World) {
+  let root = w_root(w, "batch")
+  let d = must(open_dir(w, root), "open")
+  check(must(read_dir_names_unsorted(w, root), "empty").length() == 0, "no dot names")
+  check(must(dir_read_dir_meta(w, d), "empty").length() == 0, "no dot metadata")
+  let file = join(root, "é")
+  let sub = join(root, "sub")
+  w_write(w, file, "file")
+  must(create_dir(w, sub), "mkdir")
+  if !is_windows() {
+    must(set_permissions(w, file, 416), "0640")
+    must(set_permissions(w, sub, 493), "0755")
+  }
+  let linked = mklink("é", join(root, "link"))
+  let names = must(read_dir_names_unsorted(w, root), "names")
+  check(names.length() == (if linked { 3 } else { 2 }), "exact count")
+  for expected in must(read_dir(w, root), "entries") {
+    let mut found = false
+    for name in names {
+      if name == expected.name {
+        found = true
+      }
+    }
+    check(found, expected.name)
+  }
+  let _ = must_kind(read_dir_names_unsorted(w, file), ioerr::ErrorKind::NotADirectory, "file")
+  let _ = must_kind(read_dir_names_unsorted(w, join(root, "missing")), ioerr::ErrorKind::NotFound, "missing")
+  let _ = must_kind(read_dir_names_unsorted(w, ""), ioerr::ErrorKind::InvalidInput, "invalid")
+  for i in [1, 2] {
+    let entries = must(dir_read_dir_meta(w, d), "metadata " + i.to_string())
+    check(entries.length() == names.length(), "all metadata")
+    for name in names {
+      let mut found = false
+      for e in entries {
+        if e.name == name {
+          found = true
+          let expected = if name == "é" { "file" } else if name == "sub" { "dir" } else { "link" }
+          check(kind_name(e.kind) == expected, "kind " + name)
+          if is_windows() {
+            check(e.mode == 0, "Windows mode")
+          } else {
+            let bits = if name == "é" { 416 } else if name == "sub" { 493 } else { must(lstat(w, join(root, name)), "lstat").mode }
+            check(e.mode == bits, "mode " + name)
+          }
+        }
+      }
+      check(found, name)
+    }
+  }
+  must(dir_close(w, d), "close")
+  let _ = must_kind(dir_read_dir_meta(w, d), ioerr::ErrorKind::InvalidInput, "closed")
+  must(remove_all(w, root), "cleanup")
+}

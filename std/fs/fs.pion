@@ -64,7 +64,7 @@ extern "C" fn c_fs_unlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -
 
 extern "C" fn c_fs_remove_all(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_remove_all"
 
-extern "C" fn c_fs_read_dir(path : Ptr, len : Int, sorted : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
+extern "C" fn c_fs_read_dir(path : Ptr, len : Int, format : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
 
 extern "C" fn c_fs_copy_file(
   src : Ptr,
@@ -449,6 +449,10 @@ fn unc_root_end(b : Bytes, start : Int) -> Int {
 /// target), roots kept (`root_len`). Every API that acts on a name without
 /// following it goes through here.
 fn entry_path(path : String) -> String {
+  let n = path.length()
+  if n <= 1 || !is_sep(path.code_unit_at(n - 1)) {
+    return path
+  }
   let b = path.to_bytes()
   let r = root_len(path)
   let mut end = b.length()
@@ -1213,6 +1217,25 @@ pub fn read_dir_unsorted(w : World, path : String) -> Result[Array[DirEntry], io
   list_entries(path, false)
 }
 
+/// List names in native order without probing entry types. Omits dot entries.
+pub fn read_dir_names_unsorted(w : World, path : String) -> Result[Array[String], ioerr::IoError] {
+  let _ = w
+  let len = ptr_alloc(8L)
+  let err = new_err_buf()
+  // LIST_NAMES in fs_list.h: consecutive NUL-terminated names.
+  let buf = c_fs_read_dir(path.as_cstr(), path.length(), 2, len, err, ERR_BUF_CAP)
+  let n = list_length(buf, len, err, path)?
+  let out : Array[String] = []
+  let mut i = 0L
+  while i < n {
+    let name = cstr_to_str(ptr_offset(buf, i))
+    i = i + name.length().to_int64() + 1L
+    out.push(name)
+  }
+  ptr_free(buf)
+  Ok(out)
+}
+
 fn read_dir_impl(path : String) -> Result[Array[DirEntry], ioerr::IoError] {
   list_entries(path, true)
 }
@@ -1224,28 +1247,28 @@ fn list_entries(path : String, sorted : Bool) -> Result[Array[DirEntry], ioerr::
   unpack_entries(buf, len_out, err_buf, path)
 }
 
-fn unpack_entries(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+fn list_length(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result[Int64, ioerr::IoError] {
   if ptr_is_null(buf) {
     ptr_free(len_out)
     return Err(ctx(take_err(err_buf), ": " + path))
   }
-  let n = ptr_read_i64(len_out, 0L).to_int()
-  let packed = bytes_from_ptr(buf, n)
-  ptr_free(buf)
+  let n = ptr_read_i64(len_out, 0L)
   ptr_free(len_out)
   ptr_free(err_buf)
+  Ok(n)
+}
+
+fn unpack_entries(buf : Ptr, len_out : Ptr, err_buf : Ptr, path : String) -> Result[Array[DirEntry], ioerr::IoError] {
+  let n = list_length(buf, len_out, err_buf, path)?
   let out : Array[DirEntry] = []
-  let mut i = 0
+  let mut i = 0L
   while i < n {
-    let kind = kind_of(packed[i].to_int() - 48)
-    let start = i + 1
-    let mut j = start
-    while j < n && packed[j] != b'\x00' {
-      j = j + 1
-    }
-    out.push(DirEntry::{ name: packed.slice(start, j).to_string(), kind })
-    i = j + 1
+    let kind = kind_of(ptr_read_u8(buf, i) - 48)
+    let name = cstr_to_str(ptr_offset(buf, i + 1L))
+    i = i + name.length().to_int64() + 2L
+    out.push(DirEntry::{ name, kind })
   }
+  ptr_free(buf)
   Ok(out)
 }
 
@@ -1419,9 +1442,23 @@ pub fn canonicalize(w : World, path : String) -> Result[String, ioerr::IoError] 
   canonicalize_impl(path)
 }
 
+extern "C" fn c_fs_canonicalize_existing(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize_existing"
+
+/// Resolve an existing path, following links. Missing components are errors.
+pub fn canonicalize_existing(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  let err = new_err_buf()
+  let p = c_fs_canonicalize_existing(path.as_cstr(), path.length(), err, ERR_BUF_CAP)
+  take_canonical_path(p, err, path)
+}
+
 fn canonicalize_impl(path : String) -> Result[String, ioerr::IoError] {
   let err_buf = new_err_buf()
   let p = c_fs_canonicalize(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP)
+  take_canonical_path(p, err_buf, path)
+}
+
+fn take_canonical_path(p : Ptr, err_buf : Ptr, path : String) -> Result[String, ioerr::IoError] {
   if ptr_is_null(p) {
     return Err(ctx(take_err(err_buf), ": " + path))
   }
