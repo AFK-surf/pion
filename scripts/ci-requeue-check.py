@@ -1,10 +1,15 @@
 """Check the once-per-head platform exception in AGENTS.md section 3.
 
   python3 scripts/ci-requeue-check.py self-test
-  python3 scripts/ci-requeue-check.py check --repo AFK-surf/pion --pr N --head SHA [--json]
+  python3 scripts/ci-requeue-check.py check --repo AFK-surf/pion --pr N --head SHA
+      [--upstream-fix FIX_SHA] [--json]
 
 Read-only. Run from a trusted checkout before queueing. A PR and its rebased
 queue tip each contribute one commit, even when other PRs are ahead of it.
+
+--upstream-fix names a commit that fixed the failing job on the base branch
+after the PR's queue run failed (the PR's own patch was not the cause). It
+allows queueing again only when every check in decide_upstream_fix holds.
 """
 import argparse
 import json
@@ -52,8 +57,11 @@ def classify(job, medians):
     result = job["conclusion"]
     if result not in ("failure", "cancelled", "timed_out"):
         return False, "unexpected job conclusion %r" % result
-    if steps == [] and result in ("failure", "cancelled"):
+    if steps == [] and result == "failure":
         return True, "runner lost before any step"
+    if steps == []:
+        # A cancel before any step is a person or the queue, not a lost runner.
+        return False, "%s before any step" % result
     failed = [s["name"] for s in steps if s["conclusion"] == "failure"]
     unknown = [name for name in failed if not PLATFORM.fullmatch(name)]
     if unknown:
@@ -67,8 +75,21 @@ def classify(job, medians):
     setup = next((seconds(s) for s in steps if s["name"] == "Set up job"
                   and s["conclusion"] == "success"), 0)
     median = medians.get(job["name"])
-    slow = duration >= 175 and setup > 20 and median is not None and 0 < 1.5 * median < duration
+    cut = result in ("cancelled", "timed_out") and any(
+        s["conclusion"] in ("cancelled", "timed_out") for s in steps)
+    slow = (cut and duration >= 175 and setup > 20 and median is not None
+            and 0 < 1.5 * median < duration)
     return slow, "duration=%gs, failed tests=0, setup=%gs, median=%s" % (duration, setup, median)
+
+
+def propagated(job):
+    # CI required propagates an upstream failure. It is never evidence
+    # for an exception on its own. Inspect any other failing step normally.
+    if job["name"] != "CI required" or job["conclusion"] != "failure":
+        return False
+    errors = [(s["name"], s["conclusion"]) for s in job["steps"]
+              if s["conclusion"] not in ("success", "skipped")]
+    return errors == [(VERDICT, "failure")]
 
 
 def decide(matches, jobs, medians):
@@ -81,22 +102,90 @@ def decide(matches, jobs, medians):
     for job in jobs:
         if job["conclusion"] in ("success", "skipped"):
             continue
-        # CI required propagates an upstream failure. It is never evidence
-        # for an exception on its own. Inspect any other failing step normally.
-        if job["name"] == "CI required" and job["conclusion"] == "failure":
-            errors = [(s["name"], s["conclusion"]) for s in job["steps"]
-                      if s["conclusion"] not in ("success", "skipped")]
-            if errors == [(VERDICT, "failure")]:
-                continue
+        if propagated(job):
+            continue
         ok, reason = classify(job, medians)
         allowed &= ok
         details.append(job["name"] + ": " + reason)
     return allowed and bool(details), matches[0] + " " + ("; ".join(details) or "no failure evidence")
 
 
-def check(repo, pr, head):
+def leaf(name):
+    # A reusable workflow's job is named "<caller> / <job>", and the caller
+    # differs between the queue ("macOS ARM64") and a pull request
+    # ("macOS ARM64 (on demand)").
+    return name.rsplit(" / ", 1)[-1]
+
+
+def green(names, runs):
+    """Names in `names` without a successful job in `runs` (or with a failed one)."""
+    missing = []
+    for name in names:
+        seen = [j["conclusion"] for run in runs for j in run["jobs"] if leaf(j["name"]) == leaf(name)]
+        if "success" not in seen or any(c not in ("success", "skipped") for c in seen):
+            missing.append(name)
+    return missing
+
+
+def label(name):
+    for word, tag in (("Windows", "ci:windows"), ("macOS", "ci:macos"), ("ARM64", "ci:arm64")):
+        if word in name:
+            return " (label %s, then push)" % tag
+    return ""
+
+
+def decide_upstream_fix(fix, evidence):
+    """Allow a re-queue when a later base-branch commit fixed the failing jobs.
+
+    evidence (gathered read-only by check, or built by self_test):
+      failed_jobs   jobs of the latest matching failed merge_group run
+      fix_in_base   compare status of base...fix (fix must be in the base)
+      runs_vs_fix   [(run url, compare status of run.head_sha...fix)] for every match
+      head_vs_fix   compare status of fix...head (head must contain fix)
+      same_patch    whether head's patch equals fix's (None: cannot tell)
+      fix_files     number of files fix changes
+      fix_runs      completed ci.yml merge_group/push runs of fix: {event, conclusion, jobs}
+      head_runs     completed pull_request runs of head: {path, run_attempt, jobs}
+    Fail closed: any missing invariant denies.
+    """
+    if not fix or not re.fullmatch("[0-9a-f]{40}", fix):
+        return False, "upstream fix: expected a full lowercase commit SHA"
+    if evidence["fix_in_base"] not in ("identical", "behind"):
+        return False, "upstream fix %s is not on the base branch (%s)" % (fix, evidence["fix_in_base"])
+    if not evidence["runs_vs_fix"]:
+        return False, "upstream fix: no failed queue run to compare"
+    for url, status in evidence["runs_vs_fix"]:
+        if status not in ("ahead", "diverged"):
+            return False, "upstream fix %s was already in %s (%s): the failure is not fixed" % (fix, url, status)
+    if evidence["head_vs_fix"] != "ahead":
+        return False, "head is not rebased onto upstream fix %s (%s)" % (fix, evidence["head_vs_fix"])
+    if not evidence["fix_files"]:
+        return False, "upstream fix %s changes no file" % fix
+    if evidence["same_patch"] is not False:
+        return False, "upstream fix %s carries the head's own patch (or it cannot be compared)" % fix
+    names = [j["name"] for j in evidence["failed_jobs"]
+             if j["conclusion"] not in ("success", "skipped") and not propagated(j)]
+    if not names:
+        return False, "upstream fix: the failed queue run has no failed job"
+    fix_runs = [r for r in evidence["fix_runs"]
+                if r["event"] in ("merge_group", "push") and r["conclusion"] == "success"]
+    if not any(not green(names, [r]) for r in fix_runs):
+        return False, "upstream fix %s has no successful ci.yml run that ran: %s" % (fix, ", ".join(names))
+    head_runs = [r for r in evidence["head_runs"] if r["run_attempt"] == 1 and r["path"] in (
+        ".github/workflows/ci.yml", ".github/workflows/ci-macos.yml")]
+    missing = green(names, head_runs)
+    if missing:
+        return False, "head's pull_request CI did not run green: " + ", ".join(
+            name + label(name) for name in missing)
+    return True, "upstream fix %s on the base branch after %s; head contains it and passed: %s" % (
+        fix, ", ".join(url for url, _ in evidence["runs_vs_fix"]), ", ".join(names))
+
+
+def check(repo, pr, head, upstream_fix=None):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or pr <= 0 or not re.fullmatch("[0-9a-fA-F]{40}", head):
         raise ValueError("expected owner/repo, positive PR number and full commit SHA")
+    if upstream_fix is not None and not re.fullmatch("[0-9a-f]{40}", upstream_fix):
+        raise ValueError("expected a full lowercase commit SHA for --upstream-fix")
 
     def api(path, *options):
         return json.loads(subprocess.check_output(
@@ -121,6 +210,33 @@ def check(repo, pr, head):
 
     def jobs(run):
         return listing("actions/runs/%d/jobs?filter=latest" % run["id"], "jobs")
+
+    def status(base, tip):
+        return api("compare/%s...%s?per_page=1" % (base, tip))["status"]
+
+    def upstream(fix, matches, candidate, base, reason):
+        latest = max(matches, key=lambda r: (r["created_at"], r["id"]))
+        fix_commit = commit(fix)
+        try:
+            same = same_change(candidate, fix_commit)
+        except ValueError:
+            same = None
+        fix_runs = [dict(r, jobs=jobs(r)) for r in listing(
+            "actions/workflows/ci.yml/runs?head_sha=%s&status=completed" % fix, "workflow_runs")
+            if r["event"] in ("merge_group", "push") and r["conclusion"] == "success"]
+        head_runs = [dict(r, jobs=jobs(r)) for r in listing(
+            "actions/runs?head_sha=%s&event=pull_request&status=completed" % head, "workflow_runs")
+            if r["run_attempt"] == 1]
+        ok, why = decide_upstream_fix(fix, dict(
+            failed_jobs=jobs(latest),
+            fix_in_base=status(base, fix),
+            runs_vs_fix=[(r["html_url"], status(r["head_sha"], fix)) for r in matches],
+            head_vs_fix=status(fix, head),
+            same_patch=same,
+            fix_files=len(fix_commit["files"]),
+            fix_runs=fix_runs,
+            head_runs=head_runs))
+        return ok, reason + "; " + why
 
     runs = "actions/workflows/ci.yml/runs?event=merge_group"
     pull = api("pulls/%d" % pr)
@@ -154,6 +270,8 @@ def check(repo, pr, head):
                     samples.setdefault(job["name"], []).append(seconds(job))
         medians = {name: statistics.median(times) for name, times in samples.items()}
     allowed, reason = decide([r["html_url"] for r in matches], failed, medians)
+    if not allowed and matches and upstream_fix:
+        allowed, reason = upstream(upstream_fix, matches, candidate, pull["base"]["ref"], reason)
     if allowed and not current:
         return False, "head does not match the PR: " + reason
     return allowed, reason
@@ -204,13 +322,89 @@ def self_test():
         ("unknown verdict", [head], [platform, dict(job(step("Check")), name="CI required")], False),
         ("verdict alone", [head], [verdict], False),
         ("no median", [head], [dict(slow(), name="new lane")], False),
+        ("cancelled before steps", [head], [job(result="cancelled")], False),
+        ("cancelled, nothing cut", [head], [job(dict(step("Set up job", "success"), **timed(21)),
+                                                step("Run tests", "success"),
+                                                result="cancelled", duration=180)], False),
+        ("timed out", [head], [dict(slow(), conclusion="timed_out")], True),
     ]
     for name, history, jobs, expected in cases:
         matches = ["run" for entry in history if same_change(head, entry)]
         actual, why = decide(matches, jobs, {"lane": 118})
         if actual != expected:
             sys.exit("[FAIL] %s: %s" % (name, why))
-    print("[PASS] ci-requeue-check: %d cases" % len(cases))
+
+    # --upstream-fix: a queue run failed on a job the base branch fixed later.
+    fix = "d" * 40
+    win = "Windows ARM64 (native bootstrap)"
+    mac = "macOS ARM64 E2E (shard 0/3)"
+    failed = [dict(job(step("test-windows")), name=win),
+              dict(job(step("Run E2E")), name="macOS ARM64 / " + mac),
+              dict(job(step("Checkout", "success")), name="Linux", conclusion="success"),
+              verdict]
+
+    def run(*names, result="success", **extra):
+        return dict(extra, jobs=[{"name": n, "conclusion": result} for n in names])
+
+    def evidence(**change):
+        base = dict(
+            failed_jobs=failed, fix_in_base="behind", runs_vs_fix=[("run", "diverged")],
+            head_vs_fix="ahead", same_patch=False, fix_files=1,
+            fix_runs=[run(win, "macOS ARM64 / " + mac, event="merge_group", conclusion="success")],
+            head_runs=[run(win, path=".github/workflows/ci.yml", run_attempt=1),
+                       run("macOS ARM64", result="skipped", path=".github/workflows/ci.yml",
+                           run_attempt=1),
+                       run("macOS ARM64 (on demand) / " + mac, path=".github/workflows/ci-macos.yml",
+                           run_attempt=1)])
+        base.update(change)
+        return base
+
+    def head_runs(win_result="success", attempt=1):
+        return [run(win, result=win_result, path=".github/workflows/ci.yml", run_attempt=attempt),
+                run("macOS ARM64 (on demand) / " + mac, path=".github/workflows/ci-macos.yml",
+                    run_attempt=1)]
+
+    upstream = [
+        ("upstream fix", fix, evidence(), True),
+        ("upstream fix in main", fix, evidence(fix_in_base="identical"), True),
+        ("short fix sha", fix[:12], evidence(), False),
+        ("fix not in main", fix, evidence(fix_in_base="ahead"), False),
+        ("fix diverged from main", fix, evidence(fix_in_base="diverged"), False),
+        ("no queue run", fix, evidence(runs_vs_fix=[]), False),
+        ("second retry", fix, evidence(runs_vs_fix=[("run", "diverged"), ("run2", "behind")]), False),
+        ("fix was queued", fix, evidence(runs_vs_fix=[("run", "identical")]), False),
+        ("head not rebased", fix, evidence(head_vs_fix="diverged"), False),
+        ("head is fix", fix, evidence(head_vs_fix="identical"), False),
+        ("same patch", fix, evidence(same_patch=True), False),
+        ("patch unknown", fix, evidence(same_patch=None), False),
+        ("empty fix", fix, evidence(fix_files=0), False),
+        ("fix skipped job", fix, evidence(fix_runs=[run(win, "macOS ARM64 / " + mac, result="skipped",
+                                                        event="push", conclusion="success")]), False),
+        ("fix run failed", fix, evidence(fix_runs=[run(win, "macOS ARM64 / " + mac,
+                                                       event="merge_group", conclusion="failure")]), False),
+        ("fix split runs", fix, evidence(fix_runs=[
+            run(win, event="push", conclusion="success"),
+            run("macOS ARM64 / " + mac, event="merge_group", conclusion="success")]), False),
+        ("fix pull_request run", fix, evidence(fix_runs=[run(win, "macOS ARM64 / " + mac,
+                                                             event="pull_request", conclusion="success")]),
+         False),
+        ("head skipped job", fix, evidence(head_runs=head_runs("skipped")), False),
+        ("head job failed", fix, evidence(head_runs=head_runs("failure")), False),
+        ("head job re-run", fix, evidence(head_runs=head_runs(attempt=2)), False),
+        ("head green twice", fix, evidence(head_runs=head_runs() + head_runs()), True),
+        ("head green and red", fix, evidence(head_runs=head_runs() + head_runs("failure")), False),
+        ("head other workflow", fix, evidence(head_runs=[dict(r, path=".github/workflows/x.yml")
+                                                         for r in head_runs()]), False),
+        ("only verdict failed", fix, evidence(failed_jobs=[verdict]), False),
+    ]
+    for name, sha, proof, expected in upstream:
+        actual, why = decide_upstream_fix(sha, proof)
+        if actual != expected:
+            sys.exit("[FAIL] %s: %s" % (name, why))
+    _, why = decide_upstream_fix(fix, evidence(head_runs=head_runs("skipped")))
+    if win not in why or "ci:windows" not in why:
+        sys.exit("[FAIL] missing job named: " + why)
+    print("[PASS] ci-requeue-check: %d cases" % (len(cases) + len(upstream) + 1))
 
 
 def main():
@@ -221,12 +415,13 @@ def main():
     command.add_argument("--repo", required=True)
     command.add_argument("--pr", required=True, type=int)
     command.add_argument("--head", required=True)
+    command.add_argument("--upstream-fix", default=None, metavar="FIX_SHA")
     command.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.command == "self-test":
         return self_test()
     try:
-        allow, reason = check(args.repo, args.pr, args.head)
+        allow, reason = check(args.repo, args.pr, args.head, args.upstream_fix)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, AttributeError) as exc:
         allow, reason = False, "cannot verify queue history: %s" % exc
     decision = "ALLOW" if allow else "DENY"
