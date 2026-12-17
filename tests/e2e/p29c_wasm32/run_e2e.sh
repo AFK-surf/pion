@@ -11,9 +11,12 @@ if ! command -v node >/dev/null 2>&1; then
   exit 0
 fi
 
-now_ms() {
-  python3 -c 'import time; print(int(time.time()*1000))'
-}
+# Timings are informational: GNU date prints milliseconds without starting
+# Python; elsewhere (BSD date) fall back to Python.
+case "$(date +%s%3N 2>/dev/null)" in
+  ""|*[!0-9]*) now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; } ;;
+  *) now_ms() { date +%s%3N; } ;;
+esac
 
 CAS_DIR="$TMP_DIR/cas"
 mkdir -p "$CAS_DIR"
@@ -21,6 +24,12 @@ export PION_CACHE_DIR="$CAS_DIR"
 export PION_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 
 PION_WASM_RT_WEB="$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"
+# One Node process runs an ESM check against both runtimes (`each_rt.mjs`:
+# `@RT@` takes each runtime's path; the check is a fresh module per runtime).
+EACH_RT="$ROOT_DIR/tests/e2e/p29c_wasm32/each_rt.mjs"
+node_each_rt() {
+  node "$EACH_RT" "$PION_WASM_RT" "$PION_WASM_RT_WEB" -- "$@"
+}
 
 # The sections are independent (own files in $TMP_DIR, shared CAS): run them as
 # four concurrent groups; a failing group prints its log and fails the suite.
@@ -302,8 +311,7 @@ pub fn main(world : World) -> Int {
 EOF
 LARGE_WASM="$TMP_DIR/large_recycle.wasm"
 "$PIONC" build --release --target wasm32 -o "$LARGE_WASM" "$TMP_DIR/large_recycle.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -368,8 +376,7 @@ pion_ptr_free(q1);
 pion_ptr_free(p2);
 
 console.log("  large_recycle (" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB (<=16MiB) double-free=OK");
-' "$LARGE_WASM" "$rt_path"
-done
+' "$LARGE_WASM" @RT@
 
 echo "=== P29-C [8/8] Map/Array Read Zero RC Leak Regression (Node + Web Runtimes) ==="
 cat > "$TMP_DIR/rc_read_leak.pion" <<'EOF'
@@ -422,8 +429,7 @@ pub fn main(world : World) -> Int {
 EOF
 RC_LEAK_WASM="$TMP_DIR/rc_read_leak.wasm"
 "$PIONC" build --release --target wasm32 -o "$RC_LEAK_WASM" "$TMP_DIR/rc_read_leak.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -536,8 +542,7 @@ prt.pion_rc_dec(elemPtr);
 prt.pion_rc_dec(arrPtr);
 
 console.log("  rc_read_leak (" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB (<=16MiB) freedStructs=" + freedStructs + " liveStructs=" + liveStructs + " jsAlloc=" + allocStructs + " arr_get_rc=" + rcBefore + "->" + rcAfter + " OK");
-' "$RC_LEAK_WASM" "$rt_path"
-done
+' "$RC_LEAK_WASM" @RT@
 
 echo "=== P29-C [9/9] Library-Mode (No main, extern \"C\" exports) Export Hygiene & Built-in DCE Regression ==="
 WL_DIR="$TMP_DIR/web_lib"
@@ -838,8 +843,7 @@ pub fn main(world : World) -> Int {
 EOF
 SLAB_WASM="$TMP_DIR/slab_mix.wasm"
 "$PIONC" build --release --target wasm32 -o "$SLAB_WASM" "$TMP_DIR/slab_mix.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -895,8 +899,7 @@ pion_rc_dec(p3);
 pion_rc_dec(p2);
 
 console.log("  slab_mix (" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB (<=4MiB) slab_reuse=OK");
-' "$SLAB_WASM" "$rt_path"
-done
+' "$SLAB_WASM" @RT@
 ) > "$TMP_DIR/seg1.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
@@ -1004,11 +1007,7 @@ STR_MAP_WASM="$TMP_DIR/str_map_fast.wasm"
 STR_MAP_DEV_WASM="$TMP_DIR/str_map_fast_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$STR_MAP_WASM" "$TMP_DIR/str_map_fast.pion"
 "$PIONC" build --target wasm32 -o "$STR_MAP_DEV_WASM" "$TMP_DIR/str_map_fast.pion"
-for mode_wasm in "release:$STR_MAP_WASM" "dev:$STR_MAP_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1045,9 +1044,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  str_map_fast (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$STR_MAP_WASM" @RT@ "release" -- "$STR_MAP_DEV_WASM" @RT@ "dev"
 
 echo "=== P29-C [13/13] Pure-Wasm Array / StringBuilder / String::slice+cmp+affix / Ptr Hot Paths ==="
 cat > "$TMP_DIR/arr_sb_ptr_fast.pion" <<'EOF'
@@ -1148,11 +1145,7 @@ ASP_REL_WASM="$TMP_DIR/arr_sb_ptr_rel.wasm"
 ASP_DEV_WASM="$TMP_DIR/arr_sb_ptr_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$ASP_REL_WASM" "$TMP_DIR/arr_sb_ptr_fast.pion"
 "$PIONC" build --target wasm32 -o "$ASP_DEV_WASM" "$TMP_DIR/arr_sb_ptr_fast.pion"
-for mode_wasm in "release:$ASP_REL_WASM" "dev:$ASP_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1188,9 +1181,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  arr_sb_ptr_fast (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$ASP_REL_WASM" @RT@ "release" -- "$ASP_DEV_WASM" @RT@ "dev"
 
 echo "=== P29-C [14/14] Pure-Wasm Bytes / arr.clear + TBytes & Immut-Field Loop BCE Regression ==="
 cat > "$TMP_DIR/bytes_clear_fast.pion" <<'EOF'
@@ -1297,11 +1288,7 @@ BC_REL_WASM="$TMP_DIR/bytes_clear_rel.wasm"
 BC_DEV_WASM="$TMP_DIR/bytes_clear_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$BC_REL_WASM" "$TMP_DIR/bytes_clear_fast.pion"
 "$PIONC" build --target wasm32 -o "$BC_DEV_WASM" "$TMP_DIR/bytes_clear_fast.pion"
-for mode_wasm in "release:$BC_REL_WASM" "dev:$BC_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1337,9 +1324,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  bytes_clear_fast (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$BC_REL_WASM" @RT@ "release" -- "$BC_DEV_WASM" @RT@ "dev"
 
 echo "=== P29-C [15/15] HOF Closure Inline Specialization + Pure-Wasm strbuf_push_int & Short-Lit Fast Path ==="
 cat > "$TMP_DIR/hof_strbuf_fast.pion" <<'EOF'
@@ -1415,11 +1400,7 @@ HS_REL_WASM="$TMP_DIR/hof_strbuf_rel.wasm"
 HS_DEV_WASM="$TMP_DIR/hof_strbuf_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$HS_REL_WASM" "$TMP_DIR/hof_strbuf_fast.pion"
 "$PIONC" build --target wasm32 -o "$HS_DEV_WASM" "$TMP_DIR/hof_strbuf_fast.pion"
-for mode_wasm in "release:$HS_REL_WASM" "dev:$HS_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1450,9 +1431,7 @@ if ((rc | 0) !== 0 || out !== "3456:179") {
   process.exit(1);
 }
 console.log("  hof_strbuf_fast (" + mode + "/" + rtLabel + "): out=" + out + " OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$HS_REL_WASM" @RT@ "release" -- "$HS_DEV_WASM" @RT@ "dev"
 
 echo "=== P29-C [16/16] Pure-Wasm Container Destructors (Array/Map/Bytes/StrBuf) & String::split Regression ==="
 cat > "$TMP_DIR/container_drop_split.pion" <<'EOF'
@@ -1566,11 +1545,7 @@ CDS_REL_WASM="$TMP_DIR/container_drop_split_rel.wasm"
 CDS_DEV_WASM="$TMP_DIR/container_drop_split_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$CDS_REL_WASM" "$TMP_DIR/container_drop_split.pion"
 "$PIONC" build --target wasm32 -o "$CDS_DEV_WASM" "$TMP_DIR/container_drop_split.pion"
-for mode_wasm in "release:$CDS_REL_WASM" "dev:$CDS_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1606,9 +1581,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  container_drop_split (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$CDS_REL_WASM" @RT@ "release" -- "$CDS_DEV_WASM" @RT@ "dev"
 
 echo "[17/18] P38-B Compact 1-Byte Array/FixedArray[Bool|Byte] Regression (release+dev x Node+Web)"
 cat > "$TMP_DIR/p38b_compact_u8.pion" <<'EOF'
@@ -1682,11 +1655,7 @@ P38B_REL_WASM="$TMP_DIR/p38b_rel.wasm"
 P38B_DEV_WASM="$TMP_DIR/p38b_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P38B_REL_WASM" "$TMP_DIR/p38b_compact_u8.pion"
 "$PIONC" build --target wasm32 -o "$P38B_DEV_WASM" "$TMP_DIR/p38b_compact_u8.pion"
-for mode_wasm in "release:$P38B_REL_WASM" "dev:$P38B_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1717,9 +1686,7 @@ if ((rc | 0) !== 0 || out !== "1229:158:42:23:63:1") {
   process.exit(1);
 }
 console.log("  p38b_compact_u8 (" + mode + "/" + rtLabel + "): out=" + out + " OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P38B_REL_WASM" @RT@ "release" -- "$P38B_DEV_WASM" @RT@ "dev"
 
 echo "[18/18] P38-C Flat POD Struct Arrays & HOF Fusion Regression (release+dev x Node+Web)"
 cat > "$TMP_DIR/flat_pod_arr.pion" <<'EOF'
@@ -1811,11 +1778,7 @@ FP_REL_WASM="$TMP_DIR/flat_pod_rel.wasm"
 FP_DEV_WASM="$TMP_DIR/flat_pod_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$FP_REL_WASM" "$TMP_DIR/flat_pod_arr.pion"
 "$PIONC" build --target wasm32 -o "$FP_DEV_WASM" "$TMP_DIR/flat_pod_arr.pion"
-for mode_wasm in "release:$FP_REL_WASM" "dev:$FP_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1851,9 +1814,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  flat_pod_arr (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$FP_REL_WASM" @RT@ "release" -- "$FP_DEV_WASM" @RT@ "dev"
 
 echo "[19/19] Web Runtime Single-Threaded Concurrency Primitives Regression (release+dev x Node+Web)"
 cat > "$TMP_DIR/web_concurrency.pion" <<'EOF'
@@ -1907,11 +1868,7 @@ WC_REL_WASM="$TMP_DIR/web_concurrency_rel.wasm"
 WC_DEV_WASM="$TMP_DIR/web_concurrency_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$WC_REL_WASM" "$TMP_DIR/web_concurrency.pion"
 "$PIONC" build --target wasm32 -o "$WC_DEV_WASM" "$TMP_DIR/web_concurrency.pion"
-for mode_wasm in "release:$WC_REL_WASM" "dev:$WC_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1942,9 +1899,7 @@ if ((rc | 0) !== 0 || out !== "15:init_ok:10:17:alpha:beta:0:empty") {
   process.exit(1);
 }
 console.log("  web_concurrency (" + mode + "/" + rtLabel + "): out=" + out + " OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$WC_REL_WASM" @RT@ "release" -- "$WC_DEV_WASM" @RT@ "dev"
 
 echo "[20/20] P41-A flat RC struct arrays (release + dev x Node + Web, leaked=0)"
 cat > "$TMP_DIR/flat_rc_arr.pion" <<'EOF'
@@ -1991,11 +1946,7 @@ FRC_REL_WASM="$TMP_DIR/flat_rc_arr_rel.wasm"
 FRC_DEV_WASM="$TMP_DIR/flat_rc_arr_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$FRC_REL_WASM" "$TMP_DIR/flat_rc_arr.pion"
 "$PIONC" build --target wasm32 -o "$FRC_DEV_WASM" "$TMP_DIR/flat_rc_arr.pion"
-for mode_wasm in "release:$FRC_REL_WASM" "dev:$FRC_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2031,9 +1982,7 @@ if (memBytes > 4 * 1024 * 1024) {
   process.exit(1);
 }
 console.log("  flat_rc_arr (" + mode + "/" + rtLabel + "): out=" + out + " mem=" + memBytes + "B OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$FRC_REL_WASM" @RT@ "release" -- "$FRC_DEV_WASM" @RT@ "dev"
 ) > "$TMP_DIR/seg2.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
@@ -2159,11 +2108,7 @@ P42C_REL_WASM="$TMP_DIR/p42c_opts_rel.wasm"
 P42C_DEV_WASM="$TMP_DIR/p42c_opts_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P42C_REL_WASM" "$TMP_DIR/p42c_wasm_opts.pion"
 "$PIONC" build --target wasm32 -o "$P42C_DEV_WASM" "$TMP_DIR/p42c_wasm_opts.pion"
-for mode_wasm in "release:$P42C_REL_WASM" "dev:$P42C_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2194,9 +2139,7 @@ if ((rc | 0) !== 0 || out !== "p42c_wasm_opts ok:232:60:96") {
   process.exit(1);
 }
 console.log("  p42c_wasm_opts (" + mode + "/" + rtLabel + "): out=" + out + " OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P42C_REL_WASM" @RT@ "release" -- "$P42C_DEV_WASM" @RT@ "dev"
 
 echo "=== P44-A: Inline FLAG_SLAB Free + Recursive drop_fn + Container Mix + >512B Fallback (Node + Web leaked=0) ==="
 cat > "$TMP_DIR/p44a_slab_inline_free.pion" <<'EOF'
@@ -2274,11 +2217,7 @@ P44A_REL_WASM="$TMP_DIR/p44a_slab_rel.wasm"
 P44A_DEV_WASM="$TMP_DIR/p44a_slab_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P44A_REL_WASM" "$TMP_DIR/p44a_slab_inline_free.pion"
 "$PIONC" build --target wasm32 -o "$P44A_DEV_WASM" "$TMP_DIR/p44a_slab_inline_free.pion"
-for mode_wasm in "release:$P44A_REL_WASM" "dev:$P44A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2342,9 +2281,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p44a_slab (" + mode + "/" + rtLabel + "): " + out + " mem=" + (memBytes / (1024 * 1024)).toFixed(2) + "MiB freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P44A_REL_WASM" @RT@ "release" -- "$P44A_DEV_WASM" @RT@ "dev"
 
 echo "=== P45-A: Nested Loop Outlining (0/1/3 live_out, break/continue, float+array) + strbuf_push_int Zero-Div Boundaries + Small Struct Inline Slab (Node + Web leaked=0) ==="
 cat > "$TMP_DIR/p45a_wasm_turbo.pion" <<'EOF'
@@ -2451,11 +2388,7 @@ P45A_REL_WASM="$TMP_DIR/p45a_rel.wasm"
 P45A_DEV_WASM="$TMP_DIR/p45a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P45A_REL_WASM" "$TMP_DIR/p45a_wasm_turbo.pion"
 "$PIONC" build --target wasm32 -o "$P45A_DEV_WASM" "$TMP_DIR/p45a_wasm_turbo.pion"
-for mode_wasm in "release:$P45A_REL_WASM" "dev:$P45A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2510,9 +2443,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p45a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P45A_REL_WASM" @RT@ "release" -- "$P45A_DEV_WASM" @RT@ "dev"
 
 echo "=== P46-A: map_hint ABA + str_split (0..20B) + str_eq (0..32B) + Zero-Drop Leaf Inline rc_dec (Node + Web leaked=0) ==="
 cat > "$TMP_DIR/p46a_wasm_opt.pion" <<'EOF'
@@ -2672,11 +2603,7 @@ P46A_REL_WASM="$TMP_DIR/p46a_rel.wasm"
 P46A_DEV_WASM="$TMP_DIR/p46a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P46A_REL_WASM" "$TMP_DIR/p46a_wasm_opt.pion"
 "$PIONC" build --target wasm32 -o "$P46A_DEV_WASM" "$TMP_DIR/p46a_wasm_opt.pion"
-for mode_wasm in "release:$P46A_REL_WASM" "dev:$P46A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2731,9 +2658,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p46a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P46A_REL_WASM" @RT@ "release" -- "$P46A_DEV_WASM" @RT@ "dev"
 
 echo "=== P47-A: Tagged Slot-Mask Zero-call_indirect Tail-Loop Destructor + Deep List + Tree + Multi-Slot (Node + Web leaked=0) ==="
 cat > "$TMP_DIR/p47a_slot_mask_drop.pion" <<'EOF'
@@ -2837,11 +2762,7 @@ P47A_REL_WASM="$TMP_DIR/p47a_rel.wasm"
 P47A_DEV_WASM="$TMP_DIR/p47a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P47A_REL_WASM" "$TMP_DIR/p47a_slot_mask_drop.pion"
 "$PIONC" build --target wasm32 -o "$P47A_DEV_WASM" "$TMP_DIR/p47a_slot_mask_drop.pion"
-for mode_wasm in "release:$P47A_REL_WASM" "dev:$P47A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2896,9 +2817,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p47a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P47A_REL_WASM" @RT@ "release" -- "$P47A_DEV_WASM" @RT@ "dev"
 
 echo "=== P48-A Outlined Nested Loop with hlt Trap Block (Normal + OOB Trap) ==="
 cat > "$TMP_DIR/p48a_outline_hlt_ok.pion" <<'EOF'
@@ -2975,8 +2894,7 @@ P48A_OK_WASM="$TMP_DIR/p48a_ok.wasm"
 P48A_TRAP_WASM="$TMP_DIR/p48a_trap.wasm"
 "$PIONC" build --release --target wasm32 -o "$P48A_OK_WASM" "$TMP_DIR/p48a_outline_hlt_ok.pion"
 "$PIONC" build --release --target wasm32 -o "$P48A_TRAP_WASM" "$TMP_DIR/p48a_outline_hlt_trap.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3033,8 +2951,7 @@ if (!trapped) {
   process.exit(1);
 }
 console.log("  p48a (" + rtLabel + "): " + out1 + " + OOB trap OK (" + trapMsg.slice(0, 60) + ")");
-' "$P48A_OK_WASM" "$P48A_TRAP_WASM" "$rt_path"
-done
+' "$P48A_OK_WASM" "$P48A_TRAP_WASM" @RT@
 
 echo "=== P49-A Flat-Array, Cap0-Push, Short-Slice, StrBuf-Slice & 64-bit Seeded Hash Consistency ==="
 cat > "$TMP_DIR/p49a_fast_paths.pion" <<'EOF'
@@ -3170,11 +3087,7 @@ P49A_REL_WASM="$TMP_DIR/p49a_rel.wasm"
 P49A_DEV_WASM="$TMP_DIR/p49a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P49A_REL_WASM" "$TMP_DIR/p49a_fast_paths.pion"
 "$PIONC" build --target wasm32 -o "$P49A_DEV_WASM" "$TMP_DIR/p49a_fast_paths.pion"
-for mode_wasm in "release:$P49A_REL_WASM" "dev:$P49A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-PION_HASH_SEED=0x123456789abcdef0 node --input-type=module -e '
+PION_HASH_SEED=0x123456789abcdef0 node "$EACH_RT" "$PION_WASM_RT" "$PION_WASM_RT_WEB" -- '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3236,9 +3149,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p49a (" + mode + "/" + rtLabel + "): " + out + " seed=0x" + seedVal.toString(16) + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P49A_REL_WASM" @RT@ "release" -- "$P49A_DEV_WASM" @RT@ "dev"
 
 echo "=== P50-A 2-Slot Fast Tail-Loop (100k Left/Right Skewed Trees + Leaf Inline Recycle) + sz=40 Struct Slab ==="
 cat > "$TMP_DIR/p50a_2slot_slab.pion" <<'EOF'
@@ -3332,11 +3243,7 @@ P50A_REL_WASM="$TMP_DIR/p50a_rel.wasm"
 P50A_DEV_WASM="$TMP_DIR/p50a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P50A_REL_WASM" "$TMP_DIR/p50a_2slot_slab.pion"
 "$PIONC" build --target wasm32 -o "$P50A_DEV_WASM" "$TMP_DIR/p50a_2slot_slab.pion"
-for mode_wasm in "release:$P50A_REL_WASM" "dev:$P50A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3391,9 +3298,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p50a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P50A_REL_WASM" @RT@ "release" -- "$P50A_DEV_WASM" @RT@ "dev"
 
 echo "=== P51-A Regression: Chunked SWAR str.split + Inline map_hash/str_eq_fast + Inline Bump alloc_uninit + Entry non_promoted_allocs ==="
 cat > "$TMP_DIR/p51a_wasm_opt.pion" <<'EOF'
@@ -3489,11 +3394,7 @@ P51A_REL_WASM="$TMP_DIR/p51a_rel.wasm"
 P51A_DEV_WASM="$TMP_DIR/p51a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P51A_REL_WASM" "$TMP_DIR/p51a_wasm_opt.pion"
 "$PIONC" build --target wasm32 -o "$P51A_DEV_WASM" "$TMP_DIR/p51a_wasm_opt.pion"
-for mode_wasm in "release:$P51A_REL_WASM" "dev:$P51A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3548,9 +3449,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p51a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P51A_REL_WASM" @RT@ "release" -- "$P51A_DEV_WASM" @RT@ "dev"
 
 echo "=== P52-A Regression: Tight 2-slot/1-slot RC-1 Drop + DAG Shared Nodes + Deep Chains + Mixed Array Drop & Push Grow ==="
 cat > "$TMP_DIR/p52a_rc_tree_arr.pion" <<'EOF'
@@ -3710,11 +3609,7 @@ P52A_REL_WASM="$TMP_DIR/p52a_rel.wasm"
 P52A_DEV_WASM="$TMP_DIR/p52a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P52A_REL_WASM" "$TMP_DIR/p52a_rc_tree_arr.pion"
 "$PIONC" build --target wasm32 -o "$P52A_DEV_WASM" "$TMP_DIR/p52a_rc_tree_arr.pion"
-for mode_wasm in "release:$P52A_REL_WASM" "dev:$P52A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3769,9 +3664,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p52a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P52A_REL_WASM" @RT@ "release" -- "$P52A_DEV_WASM" @RT@ "dev"
 ) > "$TMP_DIR/seg3.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
@@ -3862,11 +3755,7 @@ P53A_REL_WASM="$TMP_DIR/p53a_rel.wasm"
 P53A_DEV_WASM="$TMP_DIR/p53a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P53A_REL_WASM" "$TMP_DIR/p53a_cold_bloat.pion"
 "$PIONC" build --target wasm32 -o "$P53A_DEV_WASM" "$TMP_DIR/p53a_cold_bloat.pion"
-for mode_wasm in "release:$P53A_REL_WASM" "dev:$P53A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -3927,9 +3816,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p53a (" + mode + "/" + rtLabel + "): " + out + " size=" + bytes.length + "B freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P53A_REL_WASM" @RT@ "release" -- "$P53A_DEV_WASM" @RT@ "dev"
 
 echo "=== P56-A Regression: pion_drop_s2 Hetero/Shared/100k-Chains + int_to_str(0..9/neg/MIN/MAX) + str_concat/str_slice(0..16B) + strbuf 1B + Array::with_capacity ==="
 cat > "$TMP_DIR/p56a_opt_suite.pion" <<'EOF'
@@ -4072,11 +3959,7 @@ P56A_REL_WASM="$TMP_DIR/p56a_rel.wasm"
 P56A_DEV_WASM="$TMP_DIR/p56a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P56A_REL_WASM" "$TMP_DIR/p56a_opt_suite.pion"
 "$PIONC" build --target wasm32 -o "$P56A_DEV_WASM" "$TMP_DIR/p56a_opt_suite.pion"
-for mode_wasm in "release:$P56A_REL_WASM" "dev:$P56A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4131,9 +4014,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p56a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P56A_REL_WASM" @RT@ "release" -- "$P56A_DEV_WASM" @RT@ "dev"
 
 echo "=== P57-A Regression: Exponential memory.grow (<=12 grows for 24MB) + drop_s2 Homo/Hetero/100k-Chains + Sparse Flat-Struct Array ctz Drop ==="
 cat > "$TMP_DIR/p57a_regression.pion" <<'EOF'
@@ -4230,11 +4111,7 @@ P57A_REL_WASM="$TMP_DIR/p57a_rel.wasm"
 P57A_DEV_WASM="$TMP_DIR/p57a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P57A_REL_WASM" "$TMP_DIR/p57a_regression.pion"
 "$PIONC" build --target wasm32 -o "$P57A_DEV_WASM" "$TMP_DIR/p57a_regression.pion"
-for mode_wasm in "release:$P57A_REL_WASM" "dev:$P57A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4301,9 +4178,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p57a (" + mode + "/" + rtLabel + "): " + out + " grows=" + growCount + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P57A_REL_WASM" @RT@ "release" -- "$P57A_DEV_WASM" @RT@ "dev"
 
 echo "=== P58-A Regression: Container Slab Header Inline Recycle (Array/Bytes/StrBuf/Map x2000) ==="
 cat > "$TMP_DIR/p58a_regression.pion" <<'EOF'
@@ -4332,11 +4207,7 @@ P58A_REL_WASM="$TMP_DIR/p58a_rel.wasm"
 P58A_DEV_WASM="$TMP_DIR/p58a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P58A_REL_WASM" "$TMP_DIR/p58a_regression.pion"
 "$PIONC" build --target wasm32 -o "$P58A_DEV_WASM" "$TMP_DIR/p58a_regression.pion"
-for mode_wasm in "release:$P58A_REL_WASM" "dev:$P58A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4391,9 +4262,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p58a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P58A_REL_WASM" @RT@ "release" -- "$P58A_DEV_WASM" @RT@ "dev"
 
 echo "=== P59-FIX Regression: Cross-Package Release Inline Enum/Struct Shadowing (4 modes) + Symlink CLI Entrypoint ==="
 P59_DIR="$TMP_DIR/p59fix_ws"
@@ -4827,11 +4696,7 @@ P61A_REL_WASM="$TMP_DIR/p61a_rel.wasm"
 P61A_DEV_WASM="$TMP_DIR/p61a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P61A_REL_WASM" "$TMP_DIR/p61a_regression.pion"
 "$PIONC" build --target wasm32 -o "$P61A_DEV_WASM" "$TMP_DIR/p61a_regression.pion"
-for mode_wasm in "release:$P61A_REL_WASM" "dev:$P61A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4894,9 +4759,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p61a (" + mode + "/" + rtLabel + "): " + out + " no-import(pion_map_keys) freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P61A_REL_WASM" @RT@ "release" -- "$P61A_DEV_WASM" @RT@ "dev"
 
 echo "=== P62-A Regression: SWAR/ctz str_split1_emit + ABA-safe Zero-str_eq map_hint + No-BigInt mapGrow ==="
 cat > "$TMP_DIR/p62a_regression.pion" <<'EOF'
@@ -5083,11 +4946,7 @@ P62A_REL_WASM="$TMP_DIR/p62a_rel.wasm"
 P62A_DEV_WASM="$TMP_DIR/p62a_dev.wasm"
 "$PIONC" build --release --target wasm32 -o "$P62A_REL_WASM" "$TMP_DIR/p62a_regression.pion"
 "$PIONC" build --target wasm32 -o "$P62A_DEV_WASM" "$TMP_DIR/p62a_regression.pion"
-for mode_wasm in "release:$P62A_REL_WASM" "dev:$P62A_DEV_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -5143,9 +5002,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p62a (" + mode + "/" + rtLabel + "): " + out + " freed=" + freed + " leaked=0 OK");
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$P62A_REL_WASM" @RT@ "release" -- "$P62A_DEV_WASM" @RT@ "dev"
 
 echo "=== P65-A: --wasm-names Custom Section (Function Names) & CAS Isolation ==="
 P65A_DIR="$TMP_DIR/p65a_ws"
@@ -5449,8 +5306,7 @@ pub fn main(world : World) -> Int {
 EOF
 P66A_WASM="$TMP_DIR/p66a_regression.wasm"
 "$PIONC" build --release --target wasm32 -o "$P66A_WASM" "$TMP_DIR/p66a_regression.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -5512,8 +5368,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p66a (" + rtLabel + "): out=" + out + " leaked=0 OK");
-' "$P66A_WASM" "$rt_path"
-done
+' "$P66A_WASM" @RT@
 
 # ── P69-A: 8B SWAR str_split1_emit + hoisted Slab bump & Map try_get/set + ABA safety ──
 echo "=== P69-A: SWAR str_split1_emit (>9000B multi-chunk, 0..16B, edges) + Map try_get/set & ABA (Node + Web leaked=0) ==="
@@ -5630,8 +5485,7 @@ pub fn main(world : World) -> Int {
 }
 P69A_EOF
 "$PIONC" build --release --target wasm32 -o "$P69A_WASM" "$P69A_SRC"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-  node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -5685,8 +5539,7 @@ if (leaked !== 0) {
   process.exit(1);
 }
 console.log("  p69a (" + rtLabel + "): out=" + out + " leaked=0 OK");
-' "$P69A_WASM" "$rt_path"
-done
+' "$P69A_WASM" @RT@
 ) > "$TMP_DIR/seg4.log" 2>&1 &
 SEG_PIDS="$SEG_PIDS $!"
 
@@ -5706,11 +5559,7 @@ FULL_WASM="$TMP_DIR/full_features.wasm"
 echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 6, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
-for mode_wasm in "dev:$FULL_WASM" "release:$FULL_REL_WASM"; do
-  mode_label="${mode_wasm%%:*}"
-  wasm_file="${mode_wasm#*:}"
-  for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-    node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -5831,9 +5680,7 @@ for (const badVer of [1, 2, 3, 4, 5]) {
 }
 
 console.log("  p82c ABI handshake (" + rtLabel + "): v3 ok + forward v1/v2/missing guard + reverse/v2 LinkError + P82-E overflow guard OK");
-' "$wasm_file" "$rt_path" "$mode_label"
-  done
-done
+' "$FULL_WASM" @RT@ "dev" -- "$FULL_REL_WASM" @RT@ "release"
 
 echo "=== Wave 2 PR-E: wasm-opt / moon-wasm-opt / PION_WASM_OPT Discovery, CAS Fingerprint & Doctor ==="
 WOPT_DIR="$TMP_DIR/wopt_discovery"
@@ -6284,11 +6131,7 @@ VS_DEV_WASM="$WOPT_DIR/val_struct_id_dev.wasm"
 VS_REL_WASM="$WOPT_DIR/val_struct_id_rel.wasm"
 "$PIONC" build --target wasm32 -o "$VS_DEV_WASM" "$WOPT_DIR/val_struct_array_identity.pion"
 "$PIONC" build --release --target wasm32 -o "$VS_REL_WASM" "$WOPT_DIR/val_struct_array_identity.pion"
-for mode_wasm in "dev:$VS_DEV_WASM" "release:$VS_REL_WASM"; do
-mode="${mode_wasm%%:*}"
-wasm_f="${mode_wasm#*:}"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6316,9 +6159,7 @@ if ((rc | 0) !== 0 || out !== "val_struct_array_identity ok") {
   process.exit(1);
 }
 console.log("  val_struct_array_identity (" + mode + "/" + rtLabel + "): " + out);
-' "$wasm_f" "$rt_path" "$mode"
-done
-done
+' "$VS_DEV_WASM" @RT@ "dev" -- "$VS_REL_WASM" @RT@ "release"
 
 cat > "$WOPT_DIR/fflush_stub.pion" << 'EOF'
 extern "C" fn c_fflush(all : UInt64) -> Int = "fflush"
@@ -6331,8 +6172,7 @@ pub fn main(world : World) -> Int {
 EOF
 FFLUSH_WASM="$WOPT_DIR/fflush_stub.wasm"
 "$PIONC" build --target wasm32 -o "$FFLUSH_WASM" "$WOPT_DIR/fflush_stub.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6355,8 +6195,7 @@ if ((rc | 0) !== 0 || out !== "fflush_rc=0") {
   process.exit(1);
 }
 console.log("  fflush_stub (" + rtLabel + "): " + out);
-' "$FFLUSH_WASM" "$rt_path"
-done
+' "$FFLUSH_WASM" @RT@
 
 cat > "$WOPT_DIR/chan_timeout_rt.pion" << 'EOF'
 pub fn main(world : World) -> Int {
@@ -6399,8 +6238,7 @@ pub fn main(world : World) -> Int {
 EOF
 CHAN_TO_WASM="$WOPT_DIR/chan_timeout_rt.wasm"
 "$PIONC" build --target wasm32 -o "$CHAN_TO_WASM" "$WOPT_DIR/chan_timeout_rt.pion"
-for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6485,8 +6323,7 @@ for (const mode of ["no-sab", "main-thread-throw"]) {
   }
 }
 console.log("  chan_timeout_rt (" + rtLabel + "): normal + non-blocking main-thread zero-poll reject OK");
-' "$CHAN_TO_WASM" "$rt_path"
-done
+' "$CHAN_TO_WASM" @RT@
 
 echo "=== Wasm32 Size & Memory Opts: Static Consts, Demand Pure-Const DCE, Chunked Init, Packed Strings & Freeze Elision ==="
 WSZ_DIR="$TMP_DIR/wasm_size_opts"
@@ -11134,9 +10971,7 @@ for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
 done
 case "$MASK_WANT" in "abi6_masks "*) ;; *) echo "FAIL: abi6 masks bad output: $MASK_WANT" >&2; exit 1 ;; esac
 # JS slow paths of both runtimes free a tagged-mask object through `~drop_fn`, up to slot 30 (mask 0x7fffffff).
-for mw in "$MASK_DIR/masks_dev.wasm" "$MASK_DIR/masks_rel.wasm"; do
-  for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
-    node --input-type=module -e '
+node_each_rt '
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11174,9 +11009,7 @@ for (const [mask, slots] of [[1, 1], [2, 2], [3, 2], [0b10111, 5], [0x40000001, 
   }
 }
 console.log("  abi6 JS slow-path masks (" + label + "): OK");
-' "$mw" "$rt_path"
-  done
-done
+' "$MASK_DIR/masks_dev.wasm" @RT@ -- "$MASK_DIR/masks_rel.wasm" @RT@
 # --profile=alloc,rc names tagged-mask drops by their decoded mask (resolveDropSym, raw TYPE lines).
 "$PIONC" build --release --target wasm32 --profile=alloc,rc -o "$MASK_DIR/masks_prof.wasm" "$MASK_DIR/masks.pion"
 PION_PROF_OUT="$MASK_DIR/prof.raw" node "$PION_WASM_RT" "$MASK_DIR/masks_prof.wasm" > "$MASK_DIR/prof_run.out"
