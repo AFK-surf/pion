@@ -23226,7 +23226,7 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   let fn_xnsh = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_shadow_const(")
   let fn_xnmp = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_pat(")
   let fn_xnmg = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_guard(")
-  let fn_oloop = j2_extract_fn(nat_ssa, "function l $pion_pkg_mlib_fn_outer_loop__mono_")
+  let fn_oloop = j2_extract_fn(nat_ssa, "function $pion_pkg_mlib_fn_outer_loop__mono_")
   assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
   assert_true(fn_xnst.length() > 0 && !fn_xnst.contains("__mono_"), "nat use_xpkg_nested:\n" + fn_xnst)
   assert_true(fn_oloop.length() > 0 && !fn_oloop.contains("wrap_pair__mono_"), "outer_loop__mono_ must inline inner wrap_pair with mapp::S:\n" + fn_oloop)
@@ -23982,6 +23982,12 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     #|    Ok(self.a)
     #|  }
     #|}
+    #|pub fn from_parts(n : Int, c : Int) -> Vs { Vs::{ a: n, b: n, c: c } }
+    #|pub fn make_vs[T : ca::Dec](n : Int, hint : T) -> Vs {
+    #|  let _ = hint
+    #|  let v : Result[T, ca::DErr] = T::dec(n)
+    #|  from_parts(n, if v is Ok(_) { 1 } else { 0 })
+    #|}
   let b_cr = check_source_files_with_imports("cb", ["cb.pion"], [b_src], [imported_pkg_new("ca", a_stub_cr.tc)], true)
   assert_true(b_cr.diagnostics.length() == 0, check_result_to_json(b_cr.diagnostics))
   let b_ssa = emit_qbe_package_multi_for_target(b_cr.pkg, b_cr.tc, true, false, ["ca"], false).ssa
@@ -23995,8 +24001,14 @@ test "v0.45: static impl methods return through sret across packages and .pionst
   assert_true(v045_calls(b_dec, "impl_Dec_Int_dec(").length() == 1, b_dec)
   let b_wide = j2_extract_fn(b_ssa, "_wide(l %__sret, w %p0)")
   assert_true(b_wide.contains("impl_Dec_Int_wide(l %__sret"), "Vs::wide must forward %__sret:\n" + b_wide)
+  // A public generic needs four non-generic functions to produce a stub.
+  let b_stub = match emit_pion_stub_checked_tc(b_cr.pkg, b_cr.tc, "", "") {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  assert_true(b_stub.length() > 0, "expected a non-empty cb.pionstub")
   let b_stub_cr = check_source_files_with_imports(
-    "cb", ["cb.pionstub"], [emit_pion_stub_ex_tc(b_cr.pkg, b_cr.tc, "", "")], [imported_pkg_new("ca", a_stub_cr.tc)], true,
+    "cb", ["cb.pionstub"], [b_stub], [imported_pkg_new("ca", a_stub_cr.tc)], true,
   )
   assert_true(b_stub_cr.diagnostics.length() == 0, check_result_to_json(b_stub_cr.diagnostics))
   let c_src =
@@ -24031,12 +24043,28 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     #|  let f = fn(x : Int) -> Result[cb::Vs, ca::DErr] { cb::Vs::dec(x) }
     #|  f(n)
     #|}
+    #|pub fn vs_factory() -> (Int, Int) -> cb::Vs {
+    #|  let f : (Int, Int) -> cb::Vs = cb::make_vs
+    #|  f
+    #|}
+    #|pub fn vs_direct(n : Int) -> cb::Vs { cb::make_vs(n, n) }
   for wasm in [false, true] {
     let c_cr = check_source_files_with_imports(
       "cc", ["main.pion"], [c_src], [imported_pkg_new("ca", a_stub_cr.tc), imported_pkg_new("cb", b_stub_cr.tc)], true,
     )
     assert_true(c_cr.diagnostics.length() == 0, check_result_to_json(c_cr.diagnostics))
     let c_ssa = emit_qbe_package_multi_for_target(c_cr.pkg, c_cr.tc, true, false, ["ca", "cb"], wasm).ssa
+    assert_true(c_ssa.contains("fn_make_vs__mono_Int(l %__sret"), c_ssa)
+    let mut via_calls = 0
+    let cg = j2_extract_fn(c_ssa, "fn_c_gen(")
+    assert_true(!cg.contains("$pion_alloc"), "generic result must stay on the stack:\n" + cg)
+    for ln in cg.split("\n") {
+      if ln.contains("call $") && ln.contains("fn_via__mono_") {
+        assert_true(ln.contains("(l %") && !ln.contains("=l call"), ln)
+        via_calls = via_calls + 1
+      }
+    }
+    assert_true(via_calls == 1, c_ssa)
     let cu = j2_extract_fn(c_ssa, "fn_c_use(")
     let calls = v045_calls(cu, "_dec(")
     for c in v045_calls(cu, "_wide(") {
@@ -24058,5 +24086,91 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     for c in gen_calls {
       assert_true(c.contains("_dec(l %"), "every Vs::dec call must pass %__sret: " + c)
     }
+  }
+}
+
+///|
+fn v046_pair_eq[T](a : T, b : T) -> (T, T) {
+  if a == b { (a, b) } else { (b, a) }
+}
+
+///|
+fn v046_escape() -> (String, String) -> (String, String) {
+  let f : (String, String) -> (String, String) = v046_pair_eq
+  f
+}
+
+///|
+test "mono_canon: tuple destructuring and escaping sret wrappers pass equality dictionaries" {
+  let (a, b) = v046_pair_eq("a", "b")
+  assert_eq(a, "b")
+  assert_eq(b, "a")
+  let f = v046_escape()
+  let (x, y) = f("c", "d")
+  assert_eq(x, "d")
+  assert_eq(y, "c")
+}
+
+///|
+test "mono_canon: generic sret shapes and shared direct payloads" {
+  let src =
+    #|fn wrap_res[T](x : T, hint : Option[Int]) -> Result[T, String] { let _ = hint; Ok(x) }
+    #|fn wrap_opt[T](x : T) -> Option[T] { Some(x) }
+    #|fn id[T](x : T, hint : Option[Int]) -> T { let _ = hint; x }
+    #|fn arr[T](x : T, hint : Option[Int]) -> Result[Array[T], String] { let _ = hint; Ok([x]) }
+    #|fn opt[T](x : T) -> Result[Option[T], String] { Ok(Some(x)) }
+    #|fn wide[T](x : Option[T]) -> Result[(Int64, Int64), String] { let _ = x; Ok((1L, 2L)) }
+    #|fn pair_eq[T](x : T, y : T) -> (T, T) { if x == y { (x, y) } else { (y, x) } }
+    #|pub fn escape() -> (String, String) -> (String, String) {
+    #|  let f : (String, String) -> (String, String) = pair_eq
+    #|  f
+    #|}
+    #|pub fn boxed_result(s : String) -> Result[String, String] {
+    #|  wrap_res(s, None)
+    #|}
+    #|pub val struct Record {
+    #|  pub text : String
+    #|  pub n : Int
+    #|}
+    #|fn boxed_id[T](x : T, hint : Option[Int]) -> T { let _ = hint; x }
+    #|pub fn boxed_record(r : Record) -> Record { boxed_id(r, None) }
+    #|pub fn probe(s : String) -> String {
+    #|  let (a, b) = pair_eq(s, "b")
+    #|  let _ = arr(s, None)
+    #|  let _ = opt(s)
+    #|  let _ = opt((s, s))
+    #|  let _ = wide(Some(s))
+    #|  let _ = wrap_res(s, None)
+    #|  let _ = wrap_res((s, s), None)
+    #|  let _ = wrap_res((1, 2), None)
+    #|  let _ = wrap_res((1L, 2L), None)
+    #|  let _ = wrap_opt(s)
+    #|  let _ = wrap_opt((s, s))
+    #|  let _ = wrap_opt((1, 2))
+    #|  let _ = wrap_opt((1L, 2L))
+    #|  let _ = id((s, s), None)
+    #|  let _ = id((1, 2), None)
+    #|  let _ = id((1L, 2L), None)
+    #|  id(a + b, None)
+    #|}
+  let cr = check_source_files_full("msret", ["msret.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  for wasm in [false, true] {
+    qbe_set_verify_mono_canon(true)
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, if wasm { "wasm32" } else { "" }).ssa
+    qbe_set_verify_mono_canon(false)
+    let boxed = j2_extract_fn(ssa, "fn_boxed_result(")
+    assert_true(boxed.contains("=l call $pion_fn_wrap_res__mono__ZO("), boxed)
+    let record = j2_extract_fn(ssa, "fn_boxed_record(")
+    assert_true(record.contains("=l call $pion_fn_boxed_id__mono_") && record.contains("@sret_vs_pass_"), record)
+    for name in ["wrap_res", "wrap_opt", "id"] {
+      assert_true(ssa.contains("function l $pion_fn_" + name + "__mono__ZO("), ssa)
+      assert_eq(qso_mono_defs(ssa, name), 2)
+    }
+    for name in ["arr", "opt", "wide"] {
+      assert_true(ssa.contains("function $pion_fn_" + name + "__mono__ZO(l %__sret"), ssa)
+    }
+    assert_true(ssa.contains("pair_eq__mono__ZQ_ZO(l %__sret"), ssa)
+    assert_true(ssa.contains(", l %tf0)"), ssa)
   }
 }
