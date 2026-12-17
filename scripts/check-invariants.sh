@@ -56,6 +56,7 @@ MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
 MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling, summed over QBE_LEGACY_FILE_RE (post P5-4B retirement)
 QBE_LEGACY_FILE_RE = re.compile(r"^qbe(?:_p[0-9]+)?\.pion$")  # qbe.pion and the parts split out of it
+MAX_ALL_QBE_LOC = 30000           # Every non-test qbe*.pion summed, so code moved out of qbe.pion into qbe_mono.pion / qbe_*.pion stays budgeted
 MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
 MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
@@ -949,6 +950,18 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC summed over "
                 f"{', '.join(qbe_files)} (limit <= {MAX_QBE_LOC})"
             )
+        # The legacy ceiling above only sees qbe.pion and its qbe_p<N>.pion parts;
+        # this one covers every non-test qbe*.pion, so moving code into another
+        # qbe_*.pion file cannot step around the budget.
+        all_qbe_loc = 0
+        for fname in sorted(os.listdir(core_dir)):
+            if fname.startswith("qbe") and fname.endswith(".pion") and not fname.endswith("_test.pion"):
+                with open(os.path.join(core_dir, fname), "r", encoding="utf-8", errors="replace") as f:
+                    all_qbe_loc += sum(1 for _ in f)
+        if all_qbe_loc > MAX_ALL_QBE_LOC:
+            errors.append(
+                f"[qbe-budget] total non-test qbe*.pion LOC is {all_qbe_loc} (limit <= {MAX_ALL_QBE_LOC})"
+            )
 
     # 8.-10. compiler/src/cli seams of the compile-time builtins (SPEC.md §3.3, §6).
     cli_dir = os.path.join(repo_root, "compiler", "src", "cli")
@@ -1171,6 +1184,31 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch split qbe.pion LOC overflow", file=sys.stderr)
             return 1
         os.remove(qbe_p2_f)
+        # Case 8c: every non-test qbe*.pion counts toward MAX_ALL_QBE_LOC, even
+        # with qbe.pion itself under MAX_QBE_LOC; *_test.pion files do not count.
+        qbe_mono_f = os.path.join(tmp, "compiler", "src", "core", "qbe_mono.pion")
+        qbe_foo_test_f = os.path.join(tmp, "compiler", "src", "core", "qbe_foo_test.pion")
+        with open(qbe_test_f, "w") as f:
+            f.write("\n" * MAX_QBE_LOC)
+        with open(qbe_mono_f, "w") as f:
+            f.write("\n" * (MAX_ALL_QBE_LOC - MAX_QBE_LOC))
+        with open(qbe_foo_test_f, "w") as f:
+            f.write("\n" * 100)
+        errs = check_repo(tmp)
+        if any("total non-test qbe*.pion" in e for e in errs) or any("qbe.pion is" in e for e in errs):
+            print("FAIL self-test: rejected non-test qbe*.pion at exactly MAX_ALL_QBE_LOC", file=sys.stderr)
+            return 1
+        with open(qbe_mono_f, "a") as f:
+            f.write("\n")
+        errs = check_repo(tmp)
+        if not any("[qbe-budget] total non-test qbe*.pion" in e for e in errs):
+            print("FAIL self-test: failed to catch non-test qbe*.pion LOC overflow", file=sys.stderr)
+            return 1
+        if any("qbe.pion is" in e for e in errs):
+            print("FAIL self-test: legacy qbe.pion ceiling fired on a qbe_mono.pion overflow", file=sys.stderr)
+            return 1
+        os.remove(qbe_mono_f)
+        os.remove(qbe_foo_test_f)
 
         # Case 9: direct `.pin_mut_fields =` write outside pir_emit_expr_borrowed_pin must fail.
         with open(os.path.join(tmp, "compiler", "src", "core", "pir_bad_pin.pion"), "w") as f:
