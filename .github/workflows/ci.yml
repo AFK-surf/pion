@@ -931,11 +931,27 @@ jobs:
             'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
             'C:\Program Files (x86)\Windows Kits'
           ) | Where-Object { $_ }
-          $excluded = 0
-          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $excluded = $paths.Count } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
-          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
-          $rtp = try { if ((Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled) { 'enabled' } else { 'disabled' } } catch { "unknown ($($_.Exception.Message))" }
-          "Defender rtp=$rtp; excluded $excluded dirs; configured in $($sw.ElapsedMilliseconds) ms"
+          # Add-/Set-MpPreference call WMI synchronously with no time limit (one run took 48 s),
+          # so they run in a runspace of their own and the step waits for them at most 12 s.
+          # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param($paths)
+            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; 'real-time monitoring off requested' } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
+            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; "excluded $($paths.Count) dirs" } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
+          }).AddArgument($paths)
+          $ar = $ps.BeginInvoke()
+          if ($ar.AsyncWaitHandle.WaitOne(12000)) {
+            $out = try { $ps.EndInvoke($ar) -join '; ' } catch { "failed: $($_.Exception.Message)" }
+            $ps.Dispose()
+            "Defender: $out; configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            # Written straight to the console: Exit leaves before the pipeline would print it.
+            [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
+            # The hung WMI call must not hold pwsh open; everything the step needs is written already.
+            [Console]::Out.Flush(); [Environment]::Exit(0)
+          }
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1140,6 +1156,9 @@ jobs:
         run: |
           $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # The runner's Python (test-windows.sh's python3), in this pwsh rather than one of its own.
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           # Real-time scanning inspects every file MSYS2 unpacks, every object the
           # bootstrap writes and every test process it starts. Exclude the build,
           # cache and toolchain trees (before they exist, so checkout and MSYS2
@@ -1152,13 +1171,27 @@ jobs:
             'C:\Program Files\LLVM', 'C:\Program Files\Microsoft Visual Studio',
             'C:\Program Files (x86)\Windows Kits'
           ) | Where-Object { $_ }
-          $excluded = 0
-          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $excluded = $paths.Count } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
-          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
-          "Defender: excluded $excluded dirs, real-time monitoring off requested; configured in $($sw.ElapsedMilliseconds) ms"
-          # The runner's Python (test-windows.sh's python3), in this pwsh rather than one of its own.
-          $py = (Get-Command python.exe -ErrorAction Stop).Source
-          "PION_WIN_PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Add-/Set-MpPreference call WMI synchronously with no time limit (one run took 48 s),
+          # so they run in a runspace of their own and the step waits for them at most 12 s.
+          # On timeout only BeginStop: Stop() and Dispose() wait for the call to end.
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param($paths)
+            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; 'real-time monitoring off requested' } catch { "Set-MpPreference failed: $($_.Exception.Message)" }
+            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; "excluded $($paths.Count) dirs" } catch { "Add-MpPreference failed: $($_.Exception.Message)" }
+          }).AddArgument($paths)
+          $ar = $ps.BeginInvoke()
+          if ($ar.AsyncWaitHandle.WaitOne(12000)) {
+            $out = try { $ps.EndInvoke($ar) -join '; ' } catch { "failed: $($_.Exception.Message)" }
+            $ps.Dispose()
+            "Defender: $out; configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            [void]$ps.BeginStop($null, $null)
+            # Written straight to the console: Exit leaves before the pipeline would print it.
+            [Console]::Out.WriteLine("Defender: timed out after $($sw.ElapsedMilliseconds) ms; continuing (best effort)")
+            # The hung WMI call must not hold pwsh open; everything the step needs is written already.
+            [Console]::Out.Flush(); [Environment]::Exit(0)
+          }
 
       # The image's MSYS2 and the `msys2 {0}` shell only (~1 s); the packages install in the
       # background below, overlapping checkout and the artifact downloads.
