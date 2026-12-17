@@ -803,6 +803,7 @@ CCEOF
     [ "$BRC" -ne 0 ]
     [ -f "$TMP_DIR/rc_invoked.flag" ]
     printf '%s' "$BOUT" | grep -q "app.rc"
+    sh "$ROOT_DIR/tests/e2e/wave_l1a_soundness/rc_incremental.sh" "$PIONC" "$TMP_DIR/fake_pionrt.a"
     ;;
 esac
 echo "  [PASS] A5"

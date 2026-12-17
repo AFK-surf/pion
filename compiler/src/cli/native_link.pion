@@ -3497,34 +3497,74 @@ fn drv_cas_file_content_fp(
 }
 
 ///|
-fn drv_rc_dir_fp(
+/// No depfile from RC. Keep the sibling fallback and follow literal dependencies.
+/// A dynamic or unresolved input makes the result uncacheable.
+fn drv_rc_inputs_fp(
   world : World,
+  rc_path : String,
   rc_dir : String,
+  rc_txt : String,
   file_hash_memo : Map[String, String],
-) -> String {
-  if rc_dir.length() == 0 || !fs_is_dir(world, rc_dir) {
-    return ""
-  }
+) -> Option[String] {
   let entries = fs_list_dir(world, rc_dir)
   drv_sort_strings(entries)
-  let parts : Array[String] = []
-  let mut i = 0
-  while i < entries.length() {
-    let name = entries[i]
-    if name.length() > 0 && str_code_at(name, 0) != 46 {
-      let full = drv_join_path(rc_dir, name)
-      if !fs_is_dir(world, full) {
-        let sz = fs_size(world, full)
-        let content_h = match drv_sha256_file(full, file_hash_memo) {
-          Some(h) => h
-          None => "unreadable"
-        }
-        parts.push(name + ":" + sz.to_string() + ":" + content_h)
+  let fp = StringBuilder()
+  for name in entries {
+    let path = drv_join_path(rc_dir, name)
+    if !drv_starts_with(name, ".") && !fs_is_dir(world, path) {
+      if !drv_is_regular_file(path) { return None }
+      drv_hash_field(fp, name)
+      match drv_sha256_file(path, file_hash_memo) {
+        Some(h) => drv_hash_field(fp, h)
+        None => return None
       }
     }
-    i = i + 1
   }
-  sha256_hex(drv_join_char(parts, "\n"))
+  let paths = [drv_cstub_canon_path(world, rc_path)]
+  let seen : Map[String, Bool] = Map([])
+  seen.set(paths[0], true)
+  let mut pos = 0
+  while pos < paths.length() {
+    let dir = drv_parent_dir(paths[pos])
+    let src = if pos == 0 { rc_txt } else {
+      match fs_read(world, paths[pos]) {
+        Ok(s) => s
+        Err(_) => return None
+      }
+    }
+    pos = pos + 1
+    let deps = match rc_extract_deps(src) {
+      Some(ds) => ds
+      None => return None
+    }
+    for dep in deps {
+      let (rel, header, angle) = match dep {
+        QuoteInclude(p) => (p, true, false)
+        AngleInclude(p) => (p, true, true)
+        ResourceFile(p) => (p, false, false)
+      }
+      let abs = drv_is_host_abs_path(rel)
+      let local = if abs { rel } else { drv_join_path(dir, rel) }
+      let raw = if abs || (!angle && fs_exists(world, local)) { local } else { drv_join_path(rc_dir, rel) }
+      if angle && !fs_exists(world, raw) { continue } // system header
+      if !drv_is_regular_file(raw) { return None }
+      let path = drv_cstub_canon_path(world, raw)
+      // windres can prefer a different resource in its working directory.
+      if !header && !abs && fs_exists(world, rel) && drv_cstub_canon_path(world, rel) != path {
+        return None
+      }
+      drv_hash_field(fp, path)
+      match drv_sha256_file(path, file_hash_memo) {
+        Some(h) => drv_hash_field(fp, h)
+        None => return None
+      }
+      let scanned = seen.get(path).unwrap_or(false)
+      seen.set(path, scanned || header)
+      if seen.length() > 256 { return None }
+      if header && !scanned { paths.push(path) }
+    }
+  }
+  Some(sha256_hex(fp.to_string()))
 }
 
 ///|
@@ -3650,26 +3690,15 @@ fn drv_compile_pkg_rc_sources(
     if out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
-    let res_fp = drv_rc_dir_fp(world, rc_dir, file_hash_memo)
-    let key = sha256_hex(
-      "rc-v2|" +
-      qbe_target +
-      "|" +
-      (if is_msvc { "msvc" } else { "mingw" }) +
-      "|" +
-      rc_bin +
-      "|" +
-      rc_tool_id +
-      "|" +
-      rc_path +
-      "|" +
-      rc_hash +
-      "|" +
-      res_fp,
-    )
+    let res_fp = drv_rc_inputs_fp(world, rc_path, rc_dir, rc_txt, file_hash_memo).unwrap_or("")
+    let rc_bypass = bypass_cache || res_fp == ""
+    let abi = if is_msvc { "msvc" } else { "mingw" }
+    let mut key = sha256_hex(drv_join_char(
+      ["rc-v3", qbe_target, abi, rc_bin, rc_tool_id, rc_path, rc_hash, res_fp], "|",
+    ))
     let res_path = cache_dir + "/obj/rc_" + key + ".res"
     let mut final_res_path = res_path
-    if !bypass_cache &&
+    if !rc_bypass &&
       drv_is_nonempty_regular_file(world, res_path) &&
       drv_cas_pin_and_verify(world, cache_dir, pin, ["rc_" + key], [res_path]) {
       if trace_cas {
@@ -3682,7 +3711,7 @@ fn drv_compile_pkg_rc_sources(
       if trace_cas {
         io_eprintln(
           world,
-          "[cas] rc=" + rc_path + " MISS key=" + drv_prefix16(key),
+          "[cas] rc=" + rc_path + (if rc_bypass { " BYPASS" } else { " MISS key=" + drv_prefix16(key) }),
         )
       }
       let stamp = drv_tmp_tag(world, res_path + ":" + ri.to_string())
@@ -3708,13 +3737,20 @@ fn drv_compile_pkg_rc_sources(
           ),
         )
       }
-      if !bypass_cache && drv_cas_publish_file_pinned(world, cache_dir, pin, ["rc_" + key], res_tmp, res_path) {
+      if !rc_bypass && drv_cas_publish_file_pinned(world, cache_dir, pin, ["rc_" + key], res_tmp, res_path) {
         let sz = fs_size(world, res_path)
         out_new_keys.push("rc_" + key)
         out_new_sizes.push(if sz > 0L { sz } else { 0L })
       } else {
         pin.temp_files.push(res_tmp)
         final_res_path = res_tmp
+        if rc_bypass {
+          // The linker must see changes even when we cannot key the RC inputs.
+          match drv_cas_sha256_file_uncached(res_tmp) {
+            Some(h) => key = sha256_hex("rc-bypass-v3|" + rc_path + "|" + h)
+            None => return Err("failed to hash compiled resource " + rc_path)
+          }
+        }
       }
     }
     out_res.push(final_res_path)
