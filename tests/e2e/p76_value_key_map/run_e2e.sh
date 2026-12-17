@@ -524,7 +524,7 @@ pub fn main() -> Int {
 EOF
 "$PIONC" build --release --emit-ssa "$TMP_DIR/audit.ssa" "$TMP_DIR/audit.pion"
 HOT_BODY="$(awk '/\$pion_fn_hot_vmap/,/^}/' "$TMP_DIR/audit.ssa")"
-if printf '%s' "$HOT_BODY" | grep -q 'pion_alloc_uninit'; then
+if printf '%s' "$HOT_BODY" | grep -Eq 'pion_alloc_uninit|pion_box'; then
   echo "FAIL: hot_vmap SSA still allocates inside loop!" >&2
   printf '%s\n' "$HOT_BODY" >&2
   exit 1

@@ -6413,6 +6413,11 @@ fn qbe_box_dyn(g : QbeGen, v : QbeVal, trait_name : String) -> QbeVal {
           QbeDropArg::{ tag_flags: 0, drop_val: "0" }
         }
     }
+    let meta = qbe_box_meta(g, 4, 2, qbe_wide_drop_from_narrow(darg))
+    if meta >= 0 {
+      qbe_emit_box_call(g, box_r, meta, [data_l, vt_sym])
+      return qval(box_r, TDynTrait(c_trait))
+    }
     qbe_emit(
       g,
       box_r +
@@ -6783,6 +6788,52 @@ fn qbe_wasm_helper_sym(g : QbeGen, base : String) -> String {
 }
 
 ///|
+/// Native compact constructor `$pion_box<n>` (SPEC.md §4.2): the `meta` word
+/// `tag | drop_mask << 4` of an `n`-slot (1..5) object whose drop is none or a
+/// constant slot mask, to which callers add `rc_mask << 9`; `-1` keeps
+/// `$pion_alloc_uninit` + stores (Wasm32, `--profile` sites, ops tables,
+/// type-parameter masks, tail words).
+fn qbe_box_meta(g : QbeGen, tag : Int, n : Int, d : QbeWideDropArg) -> Int {
+  if g.target_wasm || g.prof_sites || n < 1 || n > 5 || d.tail_words.length() > 0 {
+    return -1
+  }
+  if d.tag_flags == 0 {
+    return if d.drop_val == "0" { tag } else { -1 }
+  }
+  if d.tag_flags != 4096 || d.drop_val.length() == 0 || d.drop_val.length() > 2 {
+    return -1
+  }
+  let mut dm = 0
+  let mut i = 0
+  while i < d.drop_val.length() {
+    let c = d.drop_val.code_unit_at(i)
+    if c < 48 || c > 57 { return -1 }
+    dm = dm * 10 + (c - 48)
+    i = i + 1
+  }
+  if dm >= 32 { -1 } else { tag | (dm << 4) }
+}
+
+///|
+/// `qbe_box_meta` of a boxed tuple of `tys` (`qbe_alloc_sret_tuple_box`'s drop).
+fn qbe_tuple_box_meta(g : QbeGen, tys : Array[Ty]) -> Int {
+  if g.target_wasm || tys.length() > 5 { return -1 }
+  let (slots, tps, _) = qbe_collect_slot_drops(g, tys, 0)
+  if tps.length() > 0 { -1 } else { qbe_box_meta(g, 4, tys.length(), qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, slots))) }
+}
+
+///|
+fn qbe_emit_box_call(g : QbeGen, obj : String, meta : Int, lslots : Array[String]) -> Unit {
+  let sb = StringBuilder()
+  sb.write_string(obj + " =l call $pion_box" + lslots.length().to_string() + "(w " + meta.to_string())
+  for v in lslots {
+    sb.write_string(", l " + v)
+  }
+  sb.write_string(")")
+  qbe_emit(g, sb.to_string())
+}
+
+///|
 fn qbe_emit_wasm_box_call(
   g : QbeGen,
   obj : String,
@@ -6966,6 +7017,11 @@ fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
         QbeDropArg::{ tag_flags: 0, drop_val: "0" }
       }
   }
+  let meta = qbe_box_meta(g, 5, 2, qbe_wide_drop_from_narrow(darg))
+  if meta >= 0 {
+    qbe_emit_box_call(g, obj, meta, ["1", vreg])
+    return obj
+  }
   qbe_emit(
     g,
     obj +
@@ -7047,6 +7103,11 @@ fn qbe_emit_result(
       } else {
         QbeDropArg::{ tag_flags: 0, drop_val: "0" }
       }
+  }
+  let meta = qbe_box_meta(g, 5, 2, qbe_wide_drop_from_narrow(darg))
+  if meta >= 0 {
+    qbe_emit_box_call(g, obj, meta, [tag.to_string(), vreg])
+    return obj
   }
   qbe_emit(
     g,

@@ -644,11 +644,11 @@ audit_fn_ssa() {
     exit 1
   fi
 }
-audit_fn_ssa "pion_fn_cmp_view" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit"
-audit_fn_ssa "pion_fn_cmp_bview" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit"
-audit_fn_ssa "pion_fn_find_line" "pion_alloc_uninit|pion_rc_inc|pion_rc_dec"
-audit_fn_ssa "pion_fn_find_line_direct_arg" "pion_alloc_uninit|pion_rc_inc|pion_rc_dec"
-audit_fn_ssa "pion_fn_find_line_bytes" "pion_alloc_uninit|pion_rc_inc|pion_rc_dec"
+audit_fn_ssa "pion_fn_cmp_view" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit|pion_box"
+audit_fn_ssa "pion_fn_cmp_bview" "pion_rc_inc|pion_rc_dec|pion_mt_flag|pion_alloc_uninit|pion_box"
+audit_fn_ssa "pion_fn_find_line" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"
+audit_fn_ssa "pion_fn_find_line_direct_arg" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"
+audit_fn_ssa "pion_fn_find_line_bytes" "pion_alloc_uninit|pion_box|pion_rc_inc|pion_rc_dec"
 echo "p77b SSA audit: PASS (0 alloc / 0 RC in cmp_view, cmp_bview, find_line, find_line_direct_arg, find_line_bytes)"
 
 # 6b. Native --release + benchmark

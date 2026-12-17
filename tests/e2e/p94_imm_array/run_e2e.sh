@@ -1875,7 +1875,7 @@ fi
 awk '/^(export |weak )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" | grep -Eq 'call \$[^ ]*pion_pkg_(modx|0L16_modx_u_u[0-9a-f]{8})_fn_Make\(' || { echo "FAIL: via_enum_clash mono did not call modx::Make" >&2; awk '/^(export |weak )?function .*via_enum_clash__mono_/,/^}/' "$TMP_DIR/xr9_app.ssa" >&2 || true; exit 1; }
 VIA_PICK_BODY="$(awk '/^(export |weak )?function .*via_pick_opt__mono_/,/^}/' "$TMP_DIR/xr9_app_rel.ssa")"
 [ -n "$VIA_PICK_BODY" ] || { echo "FAIL: via_pick_opt mono missing from xr9_app_rel.ssa" >&2; exit 1; }
-if printf '%s\n' "$VIA_PICK_BODY" | grep -Eq 'call \$[^ ]*pick\(|pion_alloc'; then
+if printf '%s\n' "$VIA_PICK_BODY" | grep -Eq 'call \$[^ ]*pick\(|pion_alloc|pion_box'; then
   echo "FAIL: via_pick_opt mono in release mode missed scalarization" >&2
   printf '%s\n' "$VIA_PICK_BODY" >&2
   exit 1

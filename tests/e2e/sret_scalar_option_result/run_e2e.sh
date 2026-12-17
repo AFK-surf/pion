@@ -34,7 +34,7 @@ for f in route stamp ratio nested depth tail_get; do
   BODY="$(fn_body "$f" "$TMP_DIR/dev.ssa")"
   [ -n "$BODY" ] || { echo "FAIL: missing $f in dev SSA" >&2; exit 1; }
   printf '%s\n' "$BODY" | head -1 | grep -q '%__sret' || { echo "FAIL: $f must return its Option through %__sret" >&2; exit 1; }
-  if printf '%s\n' "$BODY" | grep -q 'pion_alloc'; then
+  if printf '%s\n' "$BODY" | grep -Eq 'pion_alloc|pion_box'; then
     echo "FAIL: sret $f must not box its Option" >&2
     exit 1
   fi
@@ -44,7 +44,7 @@ for f in id_opt keep_miss; do
   fn_body "$f" "$TMP_DIR/dev.ssa" | grep -q '@opt_cp' || { echo "FAIL: $f must guard the payload read of a copied Option by its tag" >&2; exit 1; }
 done
 for f in local_loop pair pair64_if; do
-  if fn_body "$f" "$TMP_DIR/dev.ssa" | grep -q 'pion_alloc'; then
+  if fn_body "$f" "$TMP_DIR/dev.ssa" | grep -Eq 'pion_alloc|pion_box'; then
     echo "FAIL: $f must keep its Result / Option / tuple on the stack" >&2
     exit 1
   fi

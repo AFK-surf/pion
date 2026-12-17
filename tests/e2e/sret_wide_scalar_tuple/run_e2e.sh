@@ -35,7 +35,7 @@ for f in read_varint decode_varint pick_min deep sum_varints two; do
   BODY="$(fn_body "$f" "$TMP_DIR/dev.ssa")"
   [ -n "$BODY" ] || { echo "FAIL: missing $f in dev SSA" >&2; exit 1; }
   printf '%s\n' "$BODY" | head -1 | grep -q '%__sret' || { echo "FAIL: $f must return through %__sret" >&2; exit 1; }
-  if printf '%s\n' "$BODY" | grep -q 'pion_alloc'; then
+  if printf '%s\n' "$BODY" | grep -Eq 'pion_alloc|pion_box'; then
     echo "FAIL: $f must not allocate (wide sret)" >&2
     exit 1
   fi

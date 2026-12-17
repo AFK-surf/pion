@@ -185,7 +185,7 @@ test "qbe_map_try_get_match_fusion_and_alloc_uninit" {
   let pkg = parse_package("test", ["p3c.pion"], [src])
   let res = emit_qbe_package(pkg, true)
   // Node(l, r) must use $pion_alloc_uninit (not $pion_alloc)
-  assert_eq(res.ssa.contains("$pion_alloc_uninit("), true)
+  assert_eq((res.ssa.contains("$pion_alloc_uninit(") || res.ssa.contains("$pion_box")), true)
   assert_eq(res.ssa.contains("$pion_alloc("), false)
   // Fused match m.get(k) must emit $pion_map_try_get, never $pion_map_has, and zero Some allocation / RC in lookup_*
   assert_eq(res.ssa.contains("$pion_map_try_get("), true)
@@ -194,8 +194,8 @@ test "qbe_map_try_get_match_fusion_and_alloc_uninit" {
     Some(idx) => t_str_from(res.ssa, idx)
     None => res.ssa
   }
-  assert_eq(lookup_part.contains("$pion_alloc"), false)
-  assert_eq(lookup_part.contains("pion_rc_inc"), false)
+  assert_eq((lookup_part.contains("$pion_alloc") || lookup_part.contains("$pion_box")), false)
+  assert_eq((lookup_part.contains("pion_rc_inc") || t_box_retains(lookup_part) > 0), false)
   assert_eq(lookup_part.contains("pion_rc_dec"), false)
 }
 
@@ -599,7 +599,7 @@ test "p11c: same-index overwrite OOB dedup and pure EIf rhs array borrow" {
     None => co_rest.length()
   }
   let co_body = t_str_to(co_rest, co_end)
-  assert_eq(co_body.contains("pion_rc_inc"), false)
+  assert_eq((co_body.contains("pion_rc_inc") || t_box_retains(co_body) > 0), false)
   assert_eq(co_body.contains("pion_rc_dec"), false)
   // add_overwrite: only 2 OOB checks (st[sp-1] reused once, st[sp] checked once)
   let ao_start = match t_str_find(ssa, "fn_add_overwrite(") {
@@ -1147,14 +1147,14 @@ test "p20a: dyn Trait emits fat-pointer vtable, thunks, drop_dyn, and niche Opti
   // Native dyn Trait encodes RC ownership in PION_FLAG_DROP_MASK (Dog -> 4100/1, Int -> 4/0);
   // Wasm32 retains $pion_drop_dyn.
   assert_true(!ssa.contains("function $pion_drop_dyn("), ssa)
-  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4100, l 1)"), ssa)
-  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), ssa)
+  assert_true(t_has_alloc(ssa, 16, 4100, 1), ssa)
+  assert_true(t_has_alloc(ssa, 16, 4, 0), ssa)
   assert_true(ssa.contains("data $pion_vtable_Describe__Dog = align 8 { l 1,"), ssa)
   assert_true(ssa.contains("data $pion_vtable_Describe__Int = align 8 { l 0, l 0,"), ssa)
   assert_true(ssa.contains("$pion_dyn_wrap_Describe__Dog_M8_describe("), ssa)
   assert_true(ssa.contains("$pion_dyn_wrap_Describe__Int_M5_score("), ssa)
   // Niche Option[dyn Describe] must NOT box Option.
-  assert_true(!ssa.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), ssa)
+  assert_true(!t_has_alloc(ssa, 16, 4101, 2), ssa)
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(wasm_ssa.contains("function $pion_drop_dyn("), wasm_ssa)
   assert_true(!wasm_ssa.contains("$pion_drop_opt_obj"), wasm_ssa)
@@ -1739,7 +1739,7 @@ test "p27c1_generic_closure_intmap_derive_eq_ssa" {
   let cr = check_source_files_with_imports("p27c1", ["main.pion"], [src], [], false)
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_multi(cr.pkg, cr.tc, false, false, []).ssa
-  assert_true(ssa.contains("call $pion_alloc_uninit(w 16, w 4102,"), ssa)
+  assert_true(t_has_alloc(ssa, 16, 4102, -1), ssa)
   assert_true(ssa.contains("cnel %tp_T, 0"), ssa)
   assert_true(ssa.contains("call $pion_vmap_new_"), ssa)
   assert_true(ssa.contains("function w $pion_eq_"), ssa)
@@ -2022,7 +2022,7 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   assert_true(!nat_ssa.contains(", 16384"), nat_ssa)
   // make_rc_clo_a and make_rc_clo_b allocate 24B (fn_ptr + 2 RC caps, mask = 0b110 = 6).
   assert_eq(
-    p30b_count_in_range(nat_ssa, "call $pion_alloc_uninit(w 24, w 4102, l 6)", 0, nat_ssa.length()),
+    t_count_alloc(nat_ssa, 24, 4102, 6),
     2,
   )
   // Scalar-only closure has no DROP_MASK and allocates 16 bytes (fn_ptr + n).
@@ -2030,7 +2030,7 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let sc_end = p18_find_from(nat_ssa, "\n}", sc_pos)
   assert_true(sc_pos >= 0 && sc_end > sc_pos, nat_ssa)
   let sc_body = slice_str(nat_ssa, sc_pos, sc_end)
-  assert_true(sc_body.contains("call $pion_alloc_uninit(w 16, w 6, l 0)"), sc_body)
+  assert_true(t_has_alloc(sc_body, 16, 6, 0), sc_body)
   // Generic closures (make_generic_clo, wrap_parcel_clo) stay polymorphic without
   // extra monomorphizations: they compute dynamic DROP_MASK from %tp_T and rely on
   // runtime recursive pion_rc_freeze over each captured object's own DROP_MASK.
@@ -2047,8 +2047,8 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let bv_end = p18_find_from(nat_ssa, "\n}", bv_pos)
   assert_true(bv_pos >= 0 && bv_end > bv_pos, nat_ssa)
   let bv_body = slice_str(nat_ssa, bv_pos, bv_end)
-  assert_true(bv_body.contains("call $pion_alloc_uninit(w 16, w 4102, l 2)"), bv_body)
-  assert_true(nat_ssa.contains("call $pion_alloc_uninit(w 24, w 4100, l 1)"), nat_ssa)
+  assert_true(t_has_alloc(bv_body, 16, 4102, 2), bv_body)
+  assert_true(t_has_alloc(nat_ssa, 24, 4100, 1), nat_ssa)
   // Module-level const struct and StrView immortalize recursively via
   // pion_rc_immortalize (which traverses DROP_MASK slots directly); the `!Send`
   // BytesView is a mutable global, immortalized only if initialized after MT entry.
@@ -2110,8 +2110,8 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let fwd_nat = emit_qbe_package_with_tc(fcr.pkg, fcr.tc, false).ssa
   assert_true(!fwd_nat.contains("$pion_freeze_clo_"), fwd_nat)
   assert_true(!fwd_nat.contains("$pion_freeze_st_"), fwd_nat)
-  assert_true(fwd_nat.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), fwd_nat)
-  assert_true(fwd_nat.contains("call $pion_alloc_uninit(w 16, w 4102, l 2)"), fwd_nat)
+  assert_true(t_has_alloc(fwd_nat, 8, 4100, 1), fwd_nat)
+  assert_true(t_has_alloc(fwd_nat, 16, 4102, 2), fwd_nat)
   assert_true(fwd_nat.contains("call $pion_rc_freeze("), fwd_nat)
   // Wasm32 remains unaffected for the transitive forwarding snippet as well.
   let fwd_wasm = emit_qbe_package_with_tc_target(fcr.pkg, fcr.tc, false, "wasm32").ssa
@@ -2786,8 +2786,12 @@ test "p30c_bug18_cross_pkg_option_mono_and_niche_none_struct_lit" {
     -1
   }
   let has_boxed_none = p18_find_from(app_ssa, "$pion_none_hdr", mk_s)
+  // Or the compact constructor takes the null-niche 0 as a slot argument.
+  let box_pos = p18_find_from(app_ssa, "$pion_box", mk_s)
+  let box_zero = p18_find_from(app_ssa, ", l 0", box_pos)
   assert_true(
     (has_zn > mk_s && has_zn < mk_e) ||
+    (box_pos > mk_s && box_zero > box_pos && box_zero < p18_find_from(app_ssa, "\n", box_pos) && !(has_boxed_none > mk_s && has_boxed_none < mk_e)) ||
     (has_field_zero > alloc_pos && has_field_zero < mk_e && !(has_boxed_none > mk_s && has_boxed_none < mk_e)),
     app_ssa,
   )
@@ -3182,13 +3186,15 @@ test "p30e_tuple_let_and_match_scalarization" {
   let p_e = p18_find_from(ssa, "\n}", p_s)
   assert_true(p_s >= 0 && p_e > p_s, ssa)
   let p_alloc = p18_find_from(ssa, "pion_alloc_uninit", p_s)
-  assert_true(p_alloc < 0 || p_alloc > p_e, ssa)
+  let p_box = p18_find_from(ssa, "$pion_box", p_s)
+  assert_true((p_alloc < 0 || p_alloc > p_e) && (p_box < 0 || p_box > p_e), ssa)
 
   let m_s = p18_find_from(ssa, "$pion_fn_match_stages(", 0)
   let m_e = p18_find_from(ssa, "\n}", m_s)
   assert_true(m_s >= 0 && m_e > m_s, ssa)
   let m_alloc = p18_find_from(ssa, "pion_alloc_uninit", m_s)
-  assert_true(m_alloc < 0 || m_alloc > m_e, ssa)
+  let m_box = p18_find_from(ssa, "$pion_box", m_s)
+  assert_true((m_alloc < 0 || m_alloc > m_e) && (m_box < 0 || m_box > m_e), ssa)
 }
 
 ///|
@@ -3315,7 +3321,7 @@ test "p30h_cross_pkg_generic_mutex_channel_deep_freeze" {
   // PION_FLAG_DROP_MASK (w 4101, l 4) so runtime pion_rc_freeze deep-freezes recursively
   // without per-enum $pion_freeze_en_* helpers.
   assert_true(!app_ssa.contains("$pion_freeze_en_"), app_ssa)
-  assert_true(app_ssa.contains("call $pion_alloc_uninit(w 24, w 4101, l 4)"), app_ssa)
+  assert_true(t_has_alloc(app_ssa, 24, 4101, 4), app_ssa)
   let ws_s = p18_find_from(app_ssa, "function l $pion_pkg_ui_m_Worker__send__mono_0L8_app__Cmd_0L7_app__Ev(", 0)
   let ws_e = p18_find_from(app_ssa, "\n}", ws_s)
   assert_true(ws_s >= 0 && ws_e > ws_s, app_ssa)
@@ -4389,19 +4395,19 @@ test "p47c_ematch_immut_struct_field_borrow" {
     fi = fi + 1
   }
   assert_true(
-    ct_ssa.length() > 0 && !ct_ssa.contains("pion_rc_inc") && !ct_ssa.contains("pion_rc_dec"),
+    ct_ssa.length() > 0 && !ct_ssa.contains("pion_rc_inc") && t_box_retains(ct_ssa) == 0 && !ct_ssa.contains("pion_rc_dec"),
     ct_ssa,
   )
   assert_true(
-    cp_ssa.length() > 0 && !cp_ssa.contains("pion_rc_inc") && !cp_ssa.contains("pion_rc_dec"),
+    cp_ssa.length() > 0 && !cp_ssa.contains("pion_rc_inc") && t_box_retains(cp_ssa) == 0 && !cp_ssa.contains("pion_rc_dec"),
     cp_ssa,
   )
   assert_true(
-    mf_ssa.length() > 0 && mf_ssa.contains("pion_rc_inc") && mf_ssa.contains("pion_rc_dec"),
+    mf_ssa.length() > 0 && (mf_ssa.contains("pion_rc_inc") || t_box_retains(mf_ssa) > 0) && mf_ssa.contains("pion_rc_dec"),
     mf_ssa,
   )
   assert_true(
-    rl_ssa.length() > 0 && rl_ssa.contains("pion_rc_inc") && rl_ssa.contains("pion_rc_dec"),
+    rl_ssa.length() > 0 && (rl_ssa.contains("pion_rc_inc") || t_box_retains(rl_ssa) > 0) && rl_ssa.contains("pion_rc_dec"),
     rl_ssa,
   )
 
@@ -4532,7 +4538,7 @@ test "p49c_strbuf_with_capacity_and_write_substring" {
   assert_true(
     push_ssa.length() > 0 &&
       push_ssa.contains("call $pion_strbuf_push_slice(") &&
-      !push_ssa.contains("pion_rc_inc") &&
+      !push_ssa.contains("pion_rc_inc") && t_box_retains(push_ssa) == 0 &&
       !push_ssa.contains("pion_rc_dec"),
     push_ssa,
   )
@@ -5379,7 +5385,7 @@ test "p58c_tco_and_trma" {
   assert_true(
     check_tree_ssa != "" &&
     p58_count_substr(check_tree_ssa, "call $pion_pkg_p58_fn_check_tree(") == 1 &&
-    !check_tree_ssa.contains("$pion_rc_inc") &&
+    !check_tree_ssa.contains("$pion_rc_inc") && t_box_retains(check_tree_ssa) == 0 &&
     !check_tree_ssa.contains("$pion_rc_dec"),
     check_tree_ssa,
   )
@@ -5809,6 +5815,7 @@ test "p63d_result_pod_ok_local_var_zero_alloc" {
     up_ssa != "" &&
     !up_ssa.contains("call $pion_pkg_plib_") &&
     !up_ssa.contains("pion_alloc_uninit(w 24") &&
+    !up_ssa.contains("$pion_box3(") &&
     !up_ssa.contains("pion_alloc(w 24"),
     up_ssa,
   )
@@ -7011,11 +7018,11 @@ test "p89_unit_enum_unboxed_ssa" {
     }
     fi = fi + 1
   }
-  assert_true(f_mk_red != "" && (f_mk_red.contains("copy 1") || f_mk_red.contains("ret 1")) && !f_mk_red.contains("pion_alloc") && !f_mk_red.contains("pion_rc_"), f_mk_red)
-  assert_true(f_match_color != "" && !f_match_color.contains("pion_rc_") && !f_match_color.contains("pion_alloc"), f_match_color)
+  assert_true(f_mk_red != "" && (f_mk_red.contains("copy 1") || f_mk_red.contains("ret 1")) && !f_mk_red.contains("pion_alloc") && !f_mk_red.contains("$pion_box") && !f_mk_red.contains("pion_rc_"), f_mk_red)
+  assert_true(f_match_color != "" && !f_match_color.contains("pion_rc_") && !f_match_color.contains("pion_alloc") && !f_match_color.contains("$pion_box"), f_match_color)
   assert_true(f_match_day != "" && f_match_day.contains("@lut_hit") && !f_match_day.contains("jtbl ") && !f_match_day.contains("pion_rc_"), f_match_day)
-  assert_true(f_opt_niche != "" && !f_opt_niche.contains("pion_alloc") && !f_opt_niche.contains("pion_rc_") && !f_opt_niche.contains("$pion_none_hdr"), f_opt_niche)
-  assert_true(f_opt_use != "" && !f_opt_use.contains("pion_alloc") && !f_opt_use.contains("pion_rc_"), f_opt_use)
+  assert_true(f_opt_niche != "" && !f_opt_niche.contains("pion_alloc") && !f_opt_niche.contains("$pion_box") && !f_opt_niche.contains("pion_rc_") && !f_opt_niche.contains("$pion_none_hdr"), f_opt_niche)
+  assert_true(f_opt_use != "" && !f_opt_use.contains("pion_alloc") && !f_opt_use.contains("$pion_box") && !f_opt_use.contains("pion_rc_"), f_opt_use)
   // Holder has only non-obj fields (Color, Option[Color], Int) -> drop_fn == 0, zero rc
   assert_true(f_mk_holder != "" && f_mk_holder.contains(", w 4, l 0)") && !f_mk_holder.contains("pion_rc_"), f_mk_holder)
   // Array[Holder] stays flat inline (stride = 24, RC mask = 0 -> flags = 24), zero per-element heap alloc
@@ -7024,7 +7031,7 @@ test "p89_unit_enum_unboxed_ssa" {
       f_mk_flat.contains("call $pion_arr_new(") &&
       f_mk_flat.contains(", w 24)") &&
       f_mk_flat.contains("$pion_arr_push_flat_grow") &&
-      !f_mk_flat.contains("$pion_alloc"),
+      !f_mk_flat.contains("$pion_alloc") && !f_mk_flat.contains("$pion_box"),
     f_mk_flat,
   )
   // Array[Color] & Array[Option[Color]]: elem_is_obj == 0, zero rc
@@ -7771,20 +7778,20 @@ test "j2: layer1 borrowed immutable field chain let positive & negative SSA" {
   // pos_deep_chain must have zero RC ops.
   let pos_end = j2_extract_fn(ssa, "export function w $pion_fn_pos_deep_chain(")
   assert_true(pos_end.length() > 0, "pos_deep_chain not found")
-  assert_true(!pos_end.contains("$pion_rc_inc"), "pos_deep_chain should have 0 rc_inc:\n" + pos_end)
+  assert_true(!pos_end.contains("$pion_rc_inc") && t_box_retains(pos_end) == 0, "pos_deep_chain should have 0 rc_inc:\n" + pos_end)
   assert_true(!pos_end.contains("$pion_rc_dec"), "pos_deep_chain should have 0 rc_dec:\n" + pos_end)
   // neg_mut_field must retain (mut field in chain).
   let neg_mf_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_mut_field(")
-  assert_true(neg_mf_end.contains("$pion_rc_inc"), "neg_mut_field must retain:\n" + neg_mf_end)
+  assert_true((neg_mf_end.contains("$pion_rc_inc") || t_box_retains(neg_mf_end) > 0), "neg_mut_field must retain:\n" + neg_mf_end)
   // neg_mut_root must retain (mutable root local).
   let neg_mr_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_mut_root(")
-  assert_true(neg_mr_end.contains("$pion_rc_inc"), "neg_mut_root must retain:\n" + neg_mr_end)
+  assert_true((neg_mr_end.contains("$pion_rc_inc") || t_box_retains(neg_mr_end) > 0), "neg_mut_root must retain:\n" + neg_mr_end)
   // neg_mut_arg must retain (EMutArg mutates root).
   let neg_ma_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_mut_arg(")
-  assert_true(neg_ma_end.contains("$pion_rc_inc"), "neg_mut_arg must retain:\n" + neg_ma_end)
+  assert_true((neg_ma_end.contains("$pion_rc_inc") || t_box_retains(neg_ma_end) > 0), "neg_mut_arg must retain:\n" + neg_ma_end)
   // pos_escape_return must retain on return escape.
   let esc_end = j2_extract_fn(ssa, "export function l $pion_fn_pos_escape_return(")
-  assert_true(esc_end.contains("$pion_rc_inc"), "pos_escape_return must retain on return:\n" + esc_end)
+  assert_true((esc_end.contains("$pion_rc_inc") || t_box_retains(esc_end) > 0), "pos_escape_return must retain on return:\n" + esc_end)
 }
 
 ///|
@@ -7846,18 +7853,18 @@ test "j2: layer2 multi-level field chain args positive & call-window mutation ne
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = cleanup_native_rc_ssa(emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa)
   let pos_end = j2_extract_fn(ssa, "export function w $pion_fn_pos_args(")
-  assert_true(!pos_end.contains("$pion_rc_inc"), "pos_args should have 0 rc_inc:\n" + pos_end)
+  assert_true(!pos_end.contains("$pion_rc_inc") && t_box_retains(pos_end) == 0, "pos_args should have 0 rc_inc:\n" + pos_end)
   assert_true(!pos_end.contains("$pion_rc_dec"), "pos_args should have 0 rc_dec:\n" + pos_end)
   let neg1_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_arg_assign(")
-  assert_true(neg1_end.contains("$pion_rc_inc"), "neg_arg_assign must retain arg0:\n" + neg1_end)
+  assert_true((neg1_end.contains("$pion_rc_inc") || t_box_retains(neg1_end) > 0), "neg_arg_assign must retain arg0:\n" + neg1_end)
   let neg2_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_arg_mut(")
-  assert_true(neg2_end.contains("$pion_rc_inc"), "neg_arg_mut must retain arg0:\n" + neg2_end)
+  assert_true((neg2_end.contains("$pion_rc_inc") || t_box_retains(neg2_end) > 0), "neg_arg_mut must retain arg0:\n" + neg2_end)
   let neg3_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_arg_mut_self(")
-  assert_true(neg3_end.contains("$pion_rc_inc"), "neg_arg_mut_self must retain arg0:\n" + neg3_end)
+  assert_true((neg3_end.contains("$pion_rc_inc") || t_box_retains(neg3_end) > 0), "neg_arg_mut_self must retain arg0:\n" + neg3_end)
   let neg4_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_arg_if_mut_self(")
-  assert_true(neg4_end.contains("$pion_rc_inc"), "neg_arg_if_mut_self must retain arg0:\n" + neg4_end)
+  assert_true((neg4_end.contains("$pion_rc_inc") || t_box_retains(neg4_end) > 0), "neg_arg_if_mut_self must retain arg0:\n" + neg4_end)
   let neg5_end = j2_extract_fn(ssa, "export function w $pion_fn_neg_arg_after_closure(")
-  assert_true(neg5_end.contains("$pion_rc_inc"), "neg_arg_after_closure must retain arg0:\n" + neg5_end)
+  assert_true((neg5_end.contains("$pion_rc_inc") || t_box_retains(neg5_end) > 0), "neg_arg_after_closure must retain arg0:\n" + neg5_end)
 }
 
 ///|
@@ -7874,7 +7881,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_safe = cleanup_native_rc_ssa(ssa_safe_load)
-  assert_true(!out_safe.contains("$pion_rc_inc"), out_safe)
+  assert_true(!out_safe.contains("$pion_rc_inc") && t_box_retains(out_safe) == 0, out_safe)
   assert_true(!out_safe.contains("$pion_rc_dec"), out_safe)
 
   // 2. Global load ($pion_mt_flag) must NOT cancel.
@@ -7888,7 +7895,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_glob = cleanup_native_rc_ssa(ssa_glob)
-  assert_true(out_glob.contains("$pion_rc_inc"), out_glob)
+  assert_true((out_glob.contains("$pion_rc_inc") || t_box_retains(out_glob) > 0), out_glob)
   assert_true(out_glob.contains("$pion_rc_dec"), out_glob)
 
   // 3. Negative RC header offset load (sub %p0, 20) must NOT cancel.
@@ -7903,7 +7910,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_neg = cleanup_native_rc_ssa(ssa_neg)
-  assert_true(out_neg.contains("$pion_rc_inc"), out_neg)
+  assert_true((out_neg.contains("$pion_rc_inc") || t_box_retains(out_neg) > 0), out_neg)
   assert_true(out_neg.contains("$pion_rc_dec"), out_neg)
 
   // 4. Unknown raw TPtr parameter load must NOT cancel.
@@ -7917,7 +7924,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_raw = cleanup_native_rc_ssa(ssa_raw)
-  assert_true(out_raw.contains("$pion_rc_inc"), out_raw)
+  assert_true((out_raw.contains("$pion_rc_inc") || t_box_retains(out_raw) > 0), out_raw)
   assert_true(out_raw.contains("$pion_rc_dec"), out_raw)
 
   // 5. Single-predecessor forward trap-branch (Array 8B bounds check) penetration cancels.
@@ -7943,7 +7950,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_trap = cleanup_native_rc_ssa(ssa_trap)
-  assert_true(!out_trap.contains("$pion_rc_inc"), out_trap)
+  assert_true(!out_trap.contains("$pion_rc_inc") && t_box_retains(out_trap) == 0, out_trap)
   assert_true(!out_trap.contains("$pion_rc_dec"), out_trap)
 
   // 5b. PionBytes bounds check (+16, stride 1, loadub) cancels.
@@ -7968,7 +7975,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_bytes_trap = cleanup_native_rc_ssa(ssa_bytes_trap)
-  assert_true(!out_bytes_trap.contains("$pion_rc_inc"), out_bytes_trap)
+  assert_true(!out_bytes_trap.contains("$pion_rc_inc") && t_box_retains(out_bytes_trap) == 0, out_bytes_trap)
   assert_true(!out_bytes_trap.contains("$pion_rc_dec"), out_bytes_trap)
 
   // 6. Multi-predecessor @ok (pred_count == 2) must NOT penetrate.
@@ -7991,7 +7998,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_mpred = cleanup_native_rc_ssa(ssa_mpred)
-  assert_true(out_mpred.contains("$pion_rc_inc"), out_mpred)
+  assert_true((out_mpred.contains("$pion_rc_inc") || t_box_retains(out_mpred) > 0), out_mpred)
   assert_true(out_mpred.contains("$pion_rc_dec"), out_mpred)
 
   // 7. Non-trap side branch (does not end with hlt) must NOT penetrate.
@@ -8008,7 +8015,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_nontrap = cleanup_native_rc_ssa(ssa_nontrap)
-  assert_true(out_nontrap.contains("$pion_rc_inc"), out_nontrap)
+  assert_true((out_nontrap.contains("$pion_rc_inc") || t_box_retains(out_nontrap) > 0), out_nontrap)
   assert_true(out_nontrap.contains("$pion_rc_dec"), out_nontrap)
 
   // 8. Unchecked `extsw` negative offset + struct offset-8 raw TPtr load MUST NOT cancel.
@@ -8026,7 +8033,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_tptr = cleanup_native_rc_ssa(ssa_unchecked_tptr)
-  assert_true(out_tptr.contains("$pion_rc_inc"), out_tptr)
+  assert_true((out_tptr.contains("$pion_rc_inc") || t_box_retains(out_tptr) > 0), out_tptr)
   assert_true(out_tptr.contains("$pion_rc_dec"), out_tptr)
 
   // 9. Unchecked `shl` on `extsw` without a dominating `cugel` bounds check MUST NOT cancel.
@@ -8045,7 +8052,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_shl = cleanup_native_rc_ssa(ssa_unchecked_shl)
-  assert_true(out_shl.contains("$pion_rc_inc"), out_shl)
+  assert_true((out_shl.contains("$pion_rc_inc") || t_box_retains(out_shl) > 0), out_shl)
   assert_true(out_shl.contains("$pion_rc_dec"), out_shl)
 
   // 10. Cross-array mismatch `(arr1, idx2)` in chained bounds checks MUST NOT cancel.
@@ -8081,7 +8088,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_cross = cleanup_native_rc_ssa(ssa_cross_arr)
-  assert_true(out_cross.contains("$pion_rc_inc"), out_cross)
+  assert_true((out_cross.contains("$pion_rc_inc") || t_box_retains(out_cross) > 0), out_cross)
   assert_true(out_cross.contains("$pion_rc_dec"), out_cross)
 
   // 11. Offset +8 (`cap`, not a data pointer) MUST NOT be treated as data_ptr even inside `@ok`.
@@ -8107,7 +8114,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_off8 = cleanup_native_rc_ssa(ssa_off8_cap)
-  assert_true(out_off8.contains("$pion_rc_inc"), out_off8)
+  assert_true((out_off8.contains("$pion_rc_inc") || t_box_retains(out_off8) > 0), out_off8)
   assert_true(out_off8.contains("$pion_rc_dec"), out_off8)
 
   // 12. jtbl non-adjacent table entry jumping directly into no-phi @ok MUST NOT penetrate.
@@ -8132,7 +8139,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_jtbl = cleanup_native_rc_ssa(ssa_jtbl)
-  assert_true(out_jtbl.contains("$pion_rc_inc"), out_jtbl)
+  assert_true((out_jtbl.contains("$pion_rc_inc") || t_box_retains(out_jtbl) > 0), out_jtbl)
   assert_true(out_jtbl.contains("$pion_rc_dec"), out_jtbl)
 
   // 13. Stride mismatch: (a) mul with arbitrary multiplier, (b) Bytes +16 with shl 3,
@@ -8159,7 +8166,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_stride_mul = cleanup_native_rc_ssa(ssa_stride_mul)
-  assert_true(out_stride_mul.contains("$pion_rc_inc"), out_stride_mul)
+  assert_true((out_stride_mul.contains("$pion_rc_inc") || t_box_retains(out_stride_mul) > 0), out_stride_mul)
   assert_true(out_stride_mul.contains("$pion_rc_dec"), out_stride_mul)
 
   let ssa_bytes_bad_stride =
@@ -8184,7 +8191,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_bytes_bad = cleanup_native_rc_ssa(ssa_bytes_bad_stride)
-  assert_true(out_bytes_bad.contains("$pion_rc_inc"), out_bytes_bad)
+  assert_true((out_bytes_bad.contains("$pion_rc_inc") || t_box_retains(out_bytes_bad) > 0), out_bytes_bad)
   assert_true(out_bytes_bad.contains("$pion_rc_dec"), out_bytes_bad)
 
   // 14. Plain struct with +16/+24 pointer field (not a proven Array/Bytes bounds check)
@@ -8211,7 +8218,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_plain = cleanup_native_rc_ssa(ssa_plain_struct)
-  assert_true(out_plain.contains("$pion_rc_inc"), out_plain)
+  assert_true((out_plain.contains("$pion_rc_inc") || t_box_retains(out_plain) > 0), out_plain)
   assert_true(out_plain.contains("$pion_rc_dec"), out_plain)
 
   // 15. Side effect (`call $pion_arr_clear`) inside @arr_ok MUST invalidate checked_pairs
@@ -8242,7 +8249,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_clear = cleanup_native_rc_ssa(ssa_clear_inval)
-  assert_true(out_clear.contains("$pion_rc_inc"), out_clear)
+  assert_true((out_clear.contains("$pion_rc_inc") || t_box_retains(out_clear) > 0), out_clear)
   assert_true(out_clear.contains("$pion_rc_dec"), out_clear)
 
   // 16. Trap block calling user extern `$pion_panic_probe` before `$pion_panic` + `hlt`
@@ -8262,7 +8269,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_probe = cleanup_native_rc_ssa(ssa_panic_probe)
-  assert_true(out_probe.contains("$pion_rc_inc"), out_probe)
+  assert_true((out_probe.contains("$pion_rc_inc") || t_box_retains(out_probe) > 0), out_probe)
   assert_true(out_probe.contains("$pion_rc_dec"), out_probe)
 
   // 17. QBE `# comment` line between `jtbl` and `@def` MUST still count all `jtbl` targets.
@@ -8288,7 +8295,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_jtbl_c = cleanup_native_rc_ssa(ssa_jtbl_comment)
-  assert_true(out_jtbl_c.contains("$pion_rc_inc"), out_jtbl_c)
+  assert_true((out_jtbl_c.contains("$pion_rc_inc") || t_box_retains(out_jtbl_c) > 0), out_jtbl_c)
   assert_true(out_jtbl_c.contains("$pion_rc_dec"), out_jtbl_c)
 
   // 18. Side effect (`call $pion_arr_clear`) AFTER `cugel` and BEFORE `jnz` MUST invalidate
@@ -8316,7 +8323,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_cbj = cleanup_native_rc_ssa(ssa_clear_before_jnz)
-  assert_true(out_cbj.contains("$pion_rc_inc"), out_cbj)
+  assert_true((out_cbj.contains("$pion_rc_inc") || t_box_retains(out_cbj) > 0), out_cbj)
   assert_true(out_cbj.contains("$pion_rc_dec"), out_cbj)
 
   // 19. Proven 4B array (`@arr_oob_w4_0`): `shl 2` + `loadw` cancels, while `shl 3` + `loadl`
@@ -8343,7 +8350,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_arr4_ok = cleanup_native_rc_ssa(ssa_arr4_ok)
-  assert_true(!out_arr4_ok.contains("$pion_rc_inc"), out_arr4_ok)
+  assert_true(!out_arr4_ok.contains("$pion_rc_inc") && t_box_retains(out_arr4_ok) == 0, out_arr4_ok)
   assert_true(!out_arr4_ok.contains("$pion_rc_dec"), out_arr4_ok)
 
   let ssa_arr4_bad_stride =
@@ -8368,7 +8375,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_arr4_bad = cleanup_native_rc_ssa(ssa_arr4_bad_stride)
-  assert_true(out_arr4_bad.contains("$pion_rc_inc"), out_arr4_bad)
+  assert_true((out_arr4_bad.contains("$pion_rc_inc") || t_box_retains(out_arr4_bad) > 0), out_arr4_bad)
   assert_true(out_arr4_bad.contains("$pion_rc_dec"), out_arr4_bad)
 
   let ssa_arr_unknown_w =
@@ -8393,7 +8400,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_arr_unk = cleanup_native_rc_ssa(ssa_arr_unknown_w)
-  assert_true(out_arr_unk.contains("$pion_rc_inc"), out_arr_unk)
+  assert_true((out_arr_unk.contains("$pion_rc_inc") || t_box_retains(out_arr_unk) > 0), out_arr_unk)
   assert_true(out_arr_unk.contains("$pion_rc_dec"), out_arr_unk)
 
   // 20. Quoted global symbol containing `#` in `jtbl` (`$"dispatch#tag"`) AND unresolvable
@@ -8417,7 +8424,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_jtbl_q = cleanup_native_rc_ssa(ssa_jtbl_quoted_hash)
-  assert_true(out_jtbl_q.contains("$pion_rc_inc"), out_jtbl_q)
+  assert_true((out_jtbl_q.contains("$pion_rc_inc") || t_box_retains(out_jtbl_q) > 0), out_jtbl_q)
   assert_true(out_jtbl_q.contains("$pion_rc_dec"), out_jtbl_q)
 
   let ssa_jtbl_unresolvable =
@@ -8439,7 +8446,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_jtbl_u = cleanup_native_rc_ssa(ssa_jtbl_unresolvable)
-  assert_true(out_jtbl_u.contains("$pion_rc_inc"), out_jtbl_u)
+  assert_true((out_jtbl_u.contains("$pion_rc_inc") || t_box_retains(out_jtbl_u) > 0), out_jtbl_u)
   assert_true(out_jtbl_u.contains("$pion_rc_dec"), out_jtbl_u)
 
   // 21. Multi-space / tab before `=` (`%il  =l ...`) redefined inside `@arr_ok0` MUST be
@@ -8467,7 +8474,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_ms_redef = cleanup_native_rc_ssa(ssa_multispace_redef)
-  assert_true(out_ms_redef.contains("$pion_rc_inc"), out_ms_redef)
+  assert_true((out_ms_redef.contains("$pion_rc_inc") || t_box_retains(out_ms_redef) > 0), out_ms_redef)
   assert_true(out_ms_redef.contains("$pion_rc_dec"), out_ms_redef)
 
   // 22. Real `Array[Int]` `loadsw` under `@arr_oob_w4_0` + `shl 2` cancels RC;
@@ -8494,7 +8501,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_loadsw_ok = cleanup_native_rc_ssa(ssa_arr4_loadsw_ok)
-  assert_true(!out_loadsw_ok.contains("$pion_rc_inc"), out_loadsw_ok)
+  assert_true(!out_loadsw_ok.contains("$pion_rc_inc") && t_box_retains(out_loadsw_ok) == 0, out_loadsw_ok)
   assert_true(!out_loadsw_ok.contains("$pion_rc_dec"), out_loadsw_ok)
 
   let ssa_arr8_loadsw_bad =
@@ -8519,7 +8526,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_loadsw_bad = cleanup_native_rc_ssa(ssa_arr8_loadsw_bad)
-  assert_true(out_loadsw_bad.contains("$pion_rc_inc"), out_loadsw_bad)
+  assert_true((out_loadsw_bad.contains("$pion_rc_inc") || t_box_retains(out_loadsw_bad) > 0), out_loadsw_bad)
   assert_true(out_loadsw_bad.contains("$pion_rc_dec"), out_loadsw_bad)
 
   // Check the actual deletion masks for the accepted sequences. For the
@@ -8573,12 +8580,12 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_dollar_nox = cleanup_native_rc_ssa_opts(ssa_dollar_lbls, 128)
-  assert_true(out_dollar_nox.contains("$pion_rc_inc"), out_dollar_nox)
+  assert_true((out_dollar_nox.contains("$pion_rc_inc") || t_box_retains(out_dollar_nox) > 0), out_dollar_nox)
   assert_true(out_dollar_nox.contains("$pion_rc_dec"), out_dollar_nox)
   // With cross-block pure-read cancellation enabled, both dominated exits
   // (`@side$a` and `@ok`) balance `%arr` cleanly, so all 3 RC calls cancel.
   let out_dollar_xb = cleanup_native_rc_ssa(ssa_dollar_lbls)
-  assert_true(!out_dollar_xb.contains("$pion_rc_inc"), out_dollar_xb)
+  assert_true(!out_dollar_xb.contains("$pion_rc_inc") && t_box_retains(out_dollar_xb) == 0, out_dollar_xb)
   assert_true(!out_dollar_xb.contains("$pion_rc_dec"), out_dollar_xb)
   // Adding a side effect in `@side$a` must still keep `@side$a` distinct from
   // `@side$b` (`hlt`) so neither trap-penetration nor cross-block cancels it.
@@ -8599,7 +8606,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_dollar_side = cleanup_native_rc_ssa(ssa_dollar_side)
-  assert_true(out_dollar_side.contains("$pion_rc_inc"), out_dollar_side)
+  assert_true((out_dollar_side.contains("$pion_rc_inc") || t_box_retains(out_dollar_side) > 0), out_dollar_side)
   assert_true(out_dollar_side.contains("$pion_rc_dec"), out_dollar_side)
 
   // 24. No-space `jmp@ok` from a non-adjacent block MUST be counted as a predecessor of `@ok`,
@@ -8625,7 +8632,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
     #|}
     #|
   let out_ns_jmp = cleanup_native_rc_ssa(ssa_nospace_jmp)
-  assert_true(out_ns_jmp.contains("$pion_rc_inc"), out_ns_jmp)
+  assert_true((out_ns_jmp.contains("$pion_rc_inc") || t_box_retains(out_ns_jmp) > 0), out_ns_jmp)
   assert_true(out_ns_jmp.contains("$pion_rc_dec"), out_ns_jmp)
 
   // 25. Quoted function name containing parens `function l $"f()"(l %x) {` MUST still count
@@ -8779,7 +8786,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
   let f2_mlq = j2_extract_fn(out_mlq, mlq_marker)
   assert_true(f2_mlq.contains("%len =l loadl %p0"), f2_mlq)
   assert_true(f2_mlq.contains("ret %w"), f2_mlq)
-  assert_true(!f2_mlq.contains("$pion_rc_inc"), f2_mlq)
+  assert_true(!f2_mlq.contains("$pion_rc_inc") && t_box_retains(f2_mlq) == 0, f2_mlq)
   assert_true(!f2_mlq.contains("$pion_rc_dec"), f2_mlq)
 
   // 29. Same-line `} export function ... {` boundary MUST NOT merge `$f1` and `$f2`
@@ -8810,7 +8817,7 @@ test "j2: layer3 inline_rc safe load whitelist & CFG trap-branch penetration" {
   let f3_sl = j2_extract_fn(out_sl, "export function w $f_sl3(")
   assert_true(f3_sl.contains("%len =l loadl %p0"), f3_sl)
   assert_true(f3_sl.contains("ret %w"), f3_sl)
-  assert_true(!f3_sl.contains("$pion_rc_inc"), f3_sl)
+  assert_true(!f3_sl.contains("$pion_rc_inc") && t_box_retains(f3_sl) == 0, f3_sl)
   assert_true(!f3_sl.contains("$pion_rc_dec"), f3_sl)
 }
 
@@ -10224,7 +10231,7 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
   let lib_ssa = emit_qbe_package_with_tc(lib_cr.pkg, lib_cr.tc, true).ssa
   let erased_cons = j2_extract_fn(lib_ssa, "function l $pion_fn_list_cons(")
-  assert_true(erased_cons.contains("call $pion_alloc_uninit(w 16, w 4101,"), erased_cons)
+  assert_true(t_has_alloc(erased_cons, 16, 4101, -1), erased_cons)
   assert_true(!erased_cons.contains(", 16\n"), erased_cons)
   let erased_len = j2_extract_fn(lib_ssa, "function w $pion_fn_list_len(")
   assert_true(erased_len.contains("ceql ") && erased_len.contains(", 0\n"), erased_len)
@@ -10234,7 +10241,7 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
   let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, true, false, ["lib"]).ssa
   assert_true(!app_ssa.contains("$pion_enum_u_"), app_ssa)
-  assert_true(app_ssa.contains("call $pion_alloc_uninit(w 16, w 4101,"), app_ssa)
+  assert_true(t_has_alloc(app_ssa, 16, 4101, -1), app_ssa)
   // Non-generic niche enum .pionstub round-trip
   let ng_src =
     #|pub enum BoxedTree {
@@ -10268,7 +10275,7 @@ test "p1_null_niche_enum_generic_erased_and_pionsig_roundtrip" {
   // The importing unit encodes the stub's niche enum directly in PION_FLAG_DROP_MASK
   // without generating any drop helper or referencing `nglib`'s drop functions.
   assert_true(
-    ng_app_ssa.contains("call $pion_alloc_uninit(w 16, w 4101, l 3)"),
+    t_has_alloc(ng_app_ssa, 16, 4101, 3),
     ng_app_ssa,
   )
   assert_true(!ng_app_ssa.contains("$pion_drop_slots_"), ng_app_ssa)
@@ -10810,24 +10817,24 @@ test "aa3_canonical_slot_drops_and_zero_rc_tagged_enums" {
   assert_true(!ssa.contains("$pion_drop_slots_"), ssa)
   assert_true(!ssa.contains("$pion_drop_enum_"), ssa)
   let pair_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_pair(")
-  assert_true(pair_fn.contains("call $pion_alloc_uninit(w 16, w 4100, l 3)"), pair_fn)
+  assert_true(t_has_alloc(pair_fn, 16, 4100, 3), pair_fn)
   let node_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_node(")
-  assert_true(node_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 3)"), node_fn)
+  assert_true(t_has_alloc(node_fn, 16, 4101, 3), node_fn)
   // Mixed: RC slots {1, 3} only (mask 0b1010 = 10).
   let mixed_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_mixed(")
-  assert_true(mixed_fn.contains("call $pion_alloc_uninit(w 32, w 4100, l 10)"), mixed_fn)
+  assert_true(t_has_alloc(mixed_fn, 32, 4100, 10), mixed_fn)
   // NOpt: niche payload NSome(Int, String) has its RC slot at 1 (mask 2).
   let nsome_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_nsome(")
-  assert_true(nsome_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), nsome_fn)
+  assert_true(t_has_alloc(nsome_fn, 16, 4101, 2), nsome_fn)
   // RC-free struct and tagged enum variants (including Msg::Ping): null drop_fn, no DROP_MASK.
   let flat_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_flat(")
-  assert_true(flat_fn.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), flat_fn)
+  assert_true(t_has_alloc(flat_fn, 16, 4, 0), flat_fn)
   let rect_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_rect(")
-  assert_true(rect_fn.contains("call $pion_alloc_uninit(w 24, w 5, l 0)"), rect_fn)
+  assert_true(t_has_alloc(rect_fn, 24, 5, 0), rect_fn)
   let text_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_text(")
-  assert_true(text_fn.contains("call $pion_alloc_uninit(w 16, w 4101, l 2)"), text_fn)
+  assert_true(t_has_alloc(text_fn, 16, 4101, 2), text_fn)
   let ping_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_ping(")
-  assert_true(ping_fn.contains("call $pion_alloc_uninit(w 16, w 5, l 0)"), ping_fn)
+  assert_true(t_has_alloc(ping_fn, 16, 5, 0), ping_fn)
   // Wasm32 retains canonical $pion_drop_slots_* and tagged-enum $pion_drop_enum_Msg.
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_eq(p58_count_substr(wssa, "function $pion_drop_slots_3("), 1)
@@ -10878,10 +10885,10 @@ test "aa3_unit_mode_canonical_drops_stay_file_local" {
   assert_true(!ssa0.contains("$pion_drop_slots_") && !ssa1.contains("$pion_drop_slots_"), ssa1)
   assert_true(!ssa0.contains("$pion_drop_struct_") && !ssa1.contains("$pion_drop_struct_"), ssa1)
   assert_true(!ssa0.contains("$pion_drop_enum_") && !ssa1.contains("$pion_drop_enum_"), ssa0)
-  assert_true(ssa0.contains("(w 16, w 4100, l 3)"), ssa0)
-  assert_true(ssa1.contains("(w 16, w 4100, l 3)"), ssa1)
-  assert_true(ssa1.contains("(w 24, w 5, l 0)"), ssa1)
-  assert_true(ssa1.contains("(w 16, w 4101, l 2)"), ssa1)
+  assert_true(t_has_alloc(ssa0, 16, 4100, 3), ssa0)
+  assert_true(t_has_alloc(ssa1, 16, 4100, 3), ssa1)
+  assert_true(t_has_alloc(ssa1, 24, 5, 0), ssa1)
+  assert_true(t_has_alloc(ssa1, 16, 4101, 2), ssa1)
   // Wasm32 unit mode keeps file-local $pion_drop_slots_ and single-exported $pion_drop_enum_Msg.
   let wssa0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
   let wssa1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", false)
@@ -11069,13 +11076,13 @@ test "aa3_shadowed_none_keeps_drop_fn" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let keep = j2_extract_fn(ssa, "function l $pion_fn_keep(")
-  assert_true(keep.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), keep)
+  assert_true(t_has_alloc(keep, 8, 4100, 1), keep)
   let keep_opt = j2_extract_fn(ssa, "function l $pion_fn_keep_opt(")
-  assert_true(keep_opt.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), keep_opt)
+  assert_true(t_has_alloc(keep_opt, 8, 4100, 1), keep_opt)
   let real = j2_extract_fn(ssa, "function l $pion_fn_real_none(")
-  assert_true(real.contains("call $pion_alloc_uninit(w 8, w 4, l 0)"), real)
+  assert_true(t_has_alloc(real, 8, 4, 0), real)
   let real_p = j2_extract_fn(ssa, "function l $pion_fn_real_none_path(")
-  assert_true(real_p.contains("call $pion_alloc_uninit(w 8, w 4, l 0)"), real_p)
+  assert_true(t_has_alloc(real_p, 8, 4, 0), real_p)
 }
 
 ///|
@@ -11099,8 +11106,8 @@ test "aa3_unit_into_dyn_field_keeps_drop_fn" {
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f = j2_extract_fn(ssa, "function l $pion_fn_mk_dyn_unit(")
-  assert_true(f.contains("call $pion_alloc_uninit(w 16, w 4, l 0)"), f)
-  assert_true(f.contains("call $pion_alloc_uninit(w 8, w 4100, l 1)"), f)
+  assert_true(t_has_alloc(f, 16, 4, 0), f)
+  assert_true(t_has_alloc(f, 8, 4100, 1), f)
   assert_true(!f.contains("(w 8, w 4, l 0)"), f)
 }
 
@@ -12708,7 +12715,7 @@ test "w1c: flat array 7..16 fields, RC caps, wide reverse, and stack-SRA" {
   let fn10 = j2_extract_fn(ssa, "function w $pion_fn_use_node10(")
   // 10-field pure-scalar struct: elem_flags = 80 (stride=80, rc_mask=0), zero heap struct alloc, inline wide reverse
   assert_true(fn10.contains("call $pion_arr_new(l 0, w 80)"), fn10)
-  assert_true(!fn10.contains("call $pion_alloc"), fn10)
+  assert_true(!fn10.contains("call $pion_alloc") && !fn10.contains("call $pion_box"), fn10)
   assert_true(!fn10.contains("call $pion_arr_reverse"), fn10)
   assert_true(fn10.contains("@frev_out_"), fn10)
   // 8-field struct with 3 RC fields (slots 1,2,3 -> mask = 2+4+8 = 14): flags = 64 + 14*256 = 3648
@@ -12962,11 +12969,11 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   // `push` / `reverse` / `sort` release no element (and `nums : Array[Int]` is disjoint from `Array[Item]`), so `item` stays borrowed: only the pushed `fresh` is retained.
   let f_push = j2_extract_fn(ssa, "export function w $pion_fn_neg_push(")
-  assert_true(f_push.split("call $pion_rc_inc").length() - 1 == 1 && f_push.contains("call $pion_rc_inc(l %p1)"), "neg_push must retain only `fresh`:\n" + f_push)
+  assert_true((f_push.split("call $pion_rc_inc").length() - 1 + t_box_retains(f_push)) == 1 && f_push.contains("call $pion_rc_inc(l %p1)"), "neg_push must retain only `fresh`:\n" + f_push)
   let f_rev = j2_extract_fn(ssa, "export function w $pion_fn_neg_reverse(")
-  assert_true(f_rev.length() > 0 && !f_rev.contains("call $pion_rc_inc"), "neg_reverse keeps `item` borrowed:\n" + f_rev)
+  assert_true(f_rev.length() > 0 && !f_rev.contains("call $pion_rc_inc") && t_box_retains(f_rev) == 0, "neg_reverse keeps `item` borrowed:\n" + f_rev)
   let f_sort = j2_extract_fn(ssa, "export function w $pion_fn_neg_sort(")
-  assert_true(f_sort.length() > 0 && !f_sort.contains("call $pion_rc_inc"), "neg_sort keeps `item` borrowed:\n" + f_sort)
+  assert_true(f_sort.length() > 0 && !f_sort.contains("call $pion_rc_inc") && t_box_retains(f_sort) == 0, "neg_sort keeps `item` borrowed:\n" + f_sort)
   let neg_fns : Array[String] = [
     "neg_pop",
     "neg_clear",
@@ -12980,7 +12987,7 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   let mut ni = 0
   while ni < neg_fns.length() {
     let f = j2_extract_fn(ssa, "export function w $pion_fn_" + neg_fns[ni] + "(")
-    assert_true(f.contains("call $pion_rc_inc"), neg_fns[ni] + " must retain RC:\n" + f)
+    assert_true((f.contains("call $pion_rc_inc") || t_box_retains(f) > 0), neg_fns[ni] + " must retain RC:\n" + f)
     ni = ni + 1
   }
 
@@ -13016,7 +13023,7 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   assert_true(cr_eq.diagnostics.length() == 0, check_result_to_json(cr_eq.diagnostics))
   let ssa_eq = emit_qbe_package_with_tc(cr_eq.pkg, cr_eq.tc, true).ssa
   let f_eq = j2_extract_fn(ssa_eq, "export function w $pion_fn_neg_custom_eq(")
-  assert_true(f_eq.contains("call $pion_rc_inc"), "neg_custom_eq must retain RC:\n" + f_eq)
+  assert_true((f_eq.contains("call $pion_rc_inc") || t_box_retains(f_eq) > 0), "neg_custom_eq must retain RC:\n" + f_eq)
 
   // #into implicit conversion negative case
   let into_src =
@@ -13051,7 +13058,7 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   assert_true(cr_into.diagnostics.length() == 0, check_result_to_json(cr_into.diagnostics))
   let ssa_into = emit_qbe_package_with_tc(cr_into.pkg, cr_into.tc, true).ssa
   let f_into = j2_extract_fn(ssa_into, "export function w $pion_fn_neg_into(")
-  assert_true(f_into.contains("call $pion_rc_inc"), "neg_into must retain RC:\n" + f_into)
+  assert_true((f_into.contains("call $pion_rc_inc") || t_box_retains(f_into) > 0), "neg_into must retain RC:\n" + f_into)
 
   // PR #182 regression: sibling .stub { panic() } must NEVER be treated as safe
   // when unit_fn_effects is absent or reports a field write!
@@ -13098,12 +13105,12 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   }
   let ssa_stub1 = emit_qbe_unit(prep_stub_with_feff, 0, true)
   let f_stub1 = j2_extract_fn(ssa_stub1, "export function w $pion_fn_read_after_helper(")
-  assert_true(f_stub1.contains("call $pion_rc_inc"), "stub with #feff field write must retain RC:\n" + f_stub1)
+  assert_true((f_stub1.contains("call $pion_rc_inc") || t_box_retains(f_stub1) > 0), "stub with #feff field write must retain RC:\n" + f_stub1)
   // Case 2: even with empty unit_fn_effects (missing entry), must fail-closed & retain RC
   let prep_stub_empty = PreparedPackage::{ ..prep_stub_with_feff, unit_fn_effects: Map([]) }
   let ssa_stub2 = emit_qbe_unit(prep_stub_empty, 0, true)
   let f_stub2 = j2_extract_fn(ssa_stub2, "export function w $pion_fn_read_after_helper(")
-  assert_true(f_stub2.contains("call $pion_rc_inc"), "stub with missing #feff must fail-closed & retain RC:\n" + f_stub2)
+  assert_true((f_stub2.contains("call $pion_rc_inc") || t_box_retains(f_stub2) > 0), "stub with missing #feff must fail-closed & retain RC:\n" + f_stub2)
 }
 
 ///|
@@ -13227,7 +13234,7 @@ test "arr_borrow_callee_elem_ty_disjoint" {
     assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
     let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
     let f = j2_extract_fn(ssa, "export function w $pion_fn_scan(")
-    assert_true(f.contains("call $pion_rc_inc") == (ci >= 3), calls[ci] + " borrow mismatch:\n" + f)
+    assert_true((f.contains("call $pion_rc_inc") || t_box_retains(f) > 0) == (ci >= 3), calls[ci] + " borrow mismatch:\n" + f)
     if ci == 0 {
       assert_true(j2_extract_fn(ssa, "export function w $pion_fn_outer(").contains("call $pion_rc_inc"), "outer must retain RC")
       assert_true(j2_extract_fn(ssa, "export function w $pion_fn_opt(").contains("call $pion_rc_inc"), "opt must retain RC")
@@ -13380,7 +13387,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   assert_true(saw_add_fa, "EBinary on generic T must fail-closed to FA in #feff")
   let op_ssa = emit_qbe_unit(prep_op, 0, true)
   let f_op = j2_extract_fn(op_ssa, "export function w $pion_fn_loop_over_op(")
-  assert_true(f_op.contains("call $pion_rc_inc"), "loop_over_op must retain RC across fail-closed sibling ops:\n" + f_op)
+  assert_true((f_op.contains("call $pion_rc_inc") || t_box_retains(f_op) > 0), "loop_over_op must retain RC across fail-closed sibling ops:\n" + f_op)
 
   // (b) Sibling file defines BOTH inherent `fn Foo::bar` (mutates array) AND
   // `impl SomeTrait for Foo { fn bar }` (pure): #feff keys must NOT collide
@@ -13438,7 +13445,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   assert_true(saw_inherent && saw_impl, "must emit separate #feff keys for inherent Foo::bar and impl:SomeTrait::Foo::bar")
   let col_ssa = emit_qbe_unit(prep_col, 0, true)
   let f_col = j2_extract_fn(col_ssa, "export function w $pion_fn_loop_call_inherent(")
-  assert_true(f_col.contains("call $pion_rc_inc"), "loop_call_inherent must retain RC when inherent Foo::bar mutates array:\n" + f_col)
+  assert_true((f_col.contains("call $pion_rc_inc") || t_box_retains(f_col) > 0), "loop_call_inherent must retain RC when inherent Foo::bar mutates array:\n" + f_col)
 
   // (c) Package-local function shadowing a builtin name (`math_abs`) that
   // mutates an array must be recorded in #feff callees and resolved against
@@ -13471,7 +13478,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   }
   let sh_ssa = emit_qbe_unit(prep_sh, 0, true)
   let f_sh = j2_extract_fn(sh_ssa, "export function w $pion_fn_loop_call_shadow_builtin(")
-  assert_true(f_sh.contains("call $pion_rc_inc"), "loop_call_shadow_builtin must retain RC when math_abs is shadowed:\n" + f_sh)
+  assert_true((f_sh.contains("call $pion_rc_inc") || t_box_retains(f_sh) > 0), "loop_call_shadow_builtin must retain RC when math_abs is shadowed:\n" + f_sh)
 
   // (d) `impl EvilOp for Int { fn evil_op(...) }` / `impl BumpOp for Int { fn bump_op(...) }`:
   // Int does NOT have builtin `evil_op`/`bump_op`, so calling `x.evil_op(arr)` or
@@ -13541,7 +13548,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   assert_true(saw_min_fa, "Int::min via trait impl must fail-closed to FA in #feff")
   let ev_ssa = emit_qbe_unit(prep_ev, 0, true)
   let f_ev = j2_extract_fn(ev_ssa, "export function w $pion_fn_loop_int_clamp(")
-  assert_true(f_ev.contains("call $pion_rc_inc"), "loop_int_clamp must retain RC:\n" + f_ev)
+  assert_true((f_ev.contains("call $pion_rc_inc") || t_box_retains(f_ev) > 0), "loop_int_clamp must retain RC:\n" + f_ev)
 
   // (e) Generic type parameter shadowing builtin type name `Int`:
   // `pub fn helper[Int : EvilToStr](x : Int, arr : Array[String]) -> String { x.to_string(arr) }`
@@ -13593,7 +13600,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   assert_true(saw_tp_fa, "generic type param shadowing Int must fail-closed to FA in #feff")
   let tp_ssa = emit_qbe_unit(prep_tp, 0, true)
   let f_tp = j2_extract_fn(tp_ssa, "export function w $pion_fn_loop_tparam_shadow(")
-  assert_true(f_tp.contains("call $pion_rc_inc"), "loop_tparam_shadow must retain RC:\n" + f_tp)
+  assert_true((f_tp.contains("call $pion_rc_inc") || t_box_retains(f_tp) > 0), "loop_tparam_shadow must retain RC:\n" + f_tp)
 
   // (f) User function shadowing `Bytes()` returning a custom struct whose
   // `to_string` mutates an array must fail-closed in #feff and retain RC!
@@ -13643,7 +13650,7 @@ test "p1_unit_mode_feff_op_failclosed_and_impl_method_no_collision" {
   assert_true(saw_by_fa, "user fn Bytes() shadowing must fail-closed to FA in #feff")
   let by_ssa = emit_qbe_unit(prep_by, 0, true)
   let f_by = j2_extract_fn(by_ssa, "export function w $pion_fn_loop_bytes_ctor_shadow(")
-  assert_true(f_by.contains("call $pion_rc_inc"), "loop_bytes_ctor_shadow must retain RC:\n" + f_by)
+  assert_true((f_by.contains("call $pion_rc_inc") || t_box_retains(f_by) > 0), "loop_bytes_ctor_shadow must retain RC:\n" + f_by)
 }
 
 ///|
@@ -14866,7 +14873,7 @@ test "p139b aliased local mut field and mutable array in Map::set / StringBuilde
   assert_true(f3_inc > 0 && f3_call > f3_inc && f3_dec > f3_call, f3)
   let f4 = j2_extract_fn(nat_ssa, "function l $pion_fn_local_vmap_set_tuple_elem(")
   assert_true(f4.length() > 0, nat_ssa)
-  assert_true(!f4.contains("$pion_rc_inc") && !f4.contains("$pion_rc_dec"), f4)
+  assert_true(!f4.contains("$pion_rc_inc") && t_box_retains(f4) == 0 && !f4.contains("$pion_rc_dec"), f4)
 }
 
 test "int_to_string_radix: typecheck, QBE codegen, and Wasm32 emission" {
@@ -15100,49 +15107,49 @@ test "w3 borrow rc elision: EClosure args, closure calls, match and is pattern b
   // Positive 1: `W3Node::visit` borrows closure `f`, `self`, and `Some(c)` -> 0 RC.
   let f_visit = j2_extract_fn(nat_ssa, "function w $pion_m_W3Node__visit(")
   assert_true(f_visit.length() > 0, nat_ssa)
-  assert_true(!f_visit.contains("$pion_rc_inc"), f_visit)
+  assert_true(!f_visit.contains("$pion_rc_inc") && t_box_retains(f_visit) == 0, f_visit)
   assert_true(!f_visit.contains("$pion_rc_dec"), f_visit)
   // Positive 2: `n.visit(fn(x) { ... })` borrows `n` across `EClosure` arg -> 0 RC after cleanup.
   let clean_ssa = cleanup_native_rc_ssa(nat_ssa)
   let f_hof = j2_extract_fn(clean_ssa, "function w $pion_fn_w3_hof_with_closure(")
   assert_true(f_hof.length() > 0, clean_ssa)
-  assert_true(!f_hof.contains("$pion_rc_inc"), f_hof)
+  assert_true(!f_hof.contains("$pion_rc_inc") && t_box_retains(f_hof) == 0, f_hof)
   assert_true(!f_hof.contains("$pion_rc_dec"), f_hof)
   // Positive 3: guarded `Some(c) if pred(c)` borrows both `c` and `pred` -> 0 RC.
   let f_gmatch = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_guarded_match_borrow(")
   assert_true(f_gmatch.length() > 0, nat_ssa)
-  assert_true(!f_gmatch.contains("$pion_rc_inc"), f_gmatch)
+  assert_true(!f_gmatch.contains("$pion_rc_inc") && t_box_retains(f_gmatch) == 0, f_gmatch)
   assert_true(!f_gmatch.contains("$pion_rc_dec"), f_gmatch)
   // Positive 4: chained `if o is Some(c) && c.child is Some(gc)` borrows `c`, `gc`, `f` -> 0 RC.
   let f_is = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_is_borrow(")
   assert_true(f_is.length() > 0, nat_ssa)
-  assert_true(!f_is.contains("$pion_rc_inc"), f_is)
+  assert_true(!f_is.contains("$pion_rc_inc") && t_box_retains(f_is) == 0, f_is)
   assert_true(!f_is.contains("$pion_rc_dec"), f_is)
   // Positive 5: immutable struct-field closure call `b.immut_cb(n)` borrows `b`, `immut_cb`, `n` -> 0 RC.
   let f_icb = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_immut_field_cb_call(")
   assert_true(f_icb.length() > 0, nat_ssa)
-  assert_true(!f_icb.contains("$pion_rc_inc"), f_icb)
+  assert_true(!f_icb.contains("$pion_rc_inc") && t_box_retains(f_icb) == 0, f_icb)
   assert_true(!f_icb.contains("$pion_rc_dec"), f_icb)
   // Negative 1: closure-mutated cell local `x` MUST retain `x` before calling `visit`.
   let f_ncell = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_cell_capture(")
   assert_true(f_ncell.length() > 0, nat_ssa)
-  assert_true(f_ncell.contains("$pion_rc_inc") && f_ncell.contains("$pion_rc_dec"), f_ncell)
+  assert_true((f_ncell.contains("$pion_rc_inc") || t_box_retains(f_ncell) > 0) && f_ncell.contains("$pion_rc_dec"), f_ncell)
   // Negative 2: mutable struct field `b.item` receiver MUST retain across closure arg.
   let f_nmf = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_field_arg(")
   assert_true(f_nmf.length() > 0, nat_ssa)
-  assert_true(f_nmf.contains("$pion_rc_inc") && f_nmf.contains("$pion_rc_dec"), f_nmf)
+  assert_true((f_nmf.contains("$pion_rc_inc") || t_box_retains(f_nmf) > 0) && f_nmf.contains("$pion_rc_dec"), f_nmf)
   // Negative 3: mutable struct-field closure `b.cb(n)` MUST retain `b.cb`.
   let f_ncb = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_mut_cb_field(")
   assert_true(f_ncb.length() > 0, nat_ssa)
-  assert_true(f_ncb.contains("$pion_rc_inc") && f_ncb.contains("$pion_rc_dec"), f_ncb)
+  assert_true((f_ncb.contains("$pion_rc_inc") || t_box_retains(f_ncb) > 0) && f_ncb.contains("$pion_rc_dec"), f_ncb)
   // Negative 4: `if o is Some(c) { o = None; ... }` MUST retain `c`.
   let f_nis = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_is_mutated(")
   assert_true(f_nis.length() > 0, nat_ssa)
-  assert_true(f_nis.contains("$pion_rc_inc") && f_nis.contains("$pion_rc_dec"), f_nis)
+  assert_true((f_nis.contains("$pion_rc_inc") || t_box_retains(f_nis) > 0) && f_nis.contains("$pion_rc_dec"), f_nis)
   // Negative 5: `match o { Some(c) => { o = None; ... } }` MUST retain scrutinee `o`.
   let f_nmat = j2_extract_fn(nat_ssa, "function w $pion_fn_w3_neg_match_mutated(")
   assert_true(f_nmat.length() > 0, nat_ssa)
-  assert_true(f_nmat.contains("$pion_rc_inc") && f_nmat.contains("$pion_rc_dec"), f_nmat)
+  assert_true((f_nmat.contains("$pion_rc_inc") || t_box_retains(f_nmat) > 0) && f_nmat.contains("$pion_rc_dec"), f_nmat)
 }
 
 ///|
@@ -17536,11 +17543,11 @@ test "p1d1: unboxed 64-bit packed Option[S32] and Result[S32, E32] emit zero all
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_opt = j2_extract_fn(ssa, "function l $pion_fn_make_opt_int(")
-  assert_true(f_opt.length() > 0 && !f_opt.contains("call $pion_alloc") && !f_opt.contains("call $pion_rc_"), f_opt)
+  assert_true(f_opt.length() > 0 && !f_opt.contains("call $pion_alloc") && !f_opt.contains("call $pion_box") && !f_opt.contains("call $pion_rc_"), f_opt)
   let f_res = j2_extract_fn(ssa, "function l $pion_fn_make_res_crypto(")
-  assert_true(f_res.length() > 0 && !f_res.contains("call $pion_alloc") && !f_res.contains("call $pion_rc_"), f_res)
+  assert_true(f_res.length() > 0 && !f_res.contains("call $pion_alloc") && !f_res.contains("call $pion_box") && !f_res.contains("call $pion_rc_"), f_res)
   let f_try = j2_extract_fn(ssa, "function l $pion_fn_use_try_packed(")
-  assert_true(f_try.length() > 0 && !f_try.contains("call $pion_alloc") && !f_try.contains("call $pion_rc_"), f_try)
+  assert_true(f_try.length() > 0 && !f_try.contains("call $pion_alloc") && !f_try.contains("call $pion_box") && !f_try.contains("call $pion_rc_"), f_try)
   let f_eq_fast = j2_extract_fn(ssa, "function l $pion_fn_eq_packed_fast(")
   assert_true(f_eq_fast.length() > 0 && !f_eq_fast.contains("call $pion_eq_") && f_eq_fast.contains("ceql"), f_eq_fast)
   let f_eq_flt = j2_extract_fn(ssa, "function l $pion_fn_eq_packed_float(")
@@ -17548,7 +17555,7 @@ test "p1d1: unboxed 64-bit packed Option[S32] and Result[S32, E32] emit zero all
   let f_eq_cust = j2_extract_fn(ssa, "function l $pion_fn_eq_packed_custom(")
   assert_true(f_eq_cust.length() > 0 && f_eq_cust.contains("call $pion_eq_"), f_eq_cust)
   let f_try_b2p = j2_extract_fn(ssa, "function l $pion_fn_try_boxed_to_packed(")
-  assert_true(f_try_b2p.length() > 0 && !f_try_b2p.contains("call $pion_alloc"), f_try_b2p)
+  assert_true(f_try_b2p.length() > 0 && !f_try_b2p.contains("call $pion_alloc") && !f_try_b2p.contains("call $pion_box"), f_try_b2p)
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
   assert_true(wasm_bin.length() >= 8 && wasm_bin[0].to_int() == 0x00, "p1d1 packed wasm32 valid")
@@ -17978,8 +17985,8 @@ test "p1_packed_val_and_compact_arr_ssa" {
   let f_eq = j2_extract_fn(ssa, "export function l $pion_fn_pack_and_eq(")
   assert_true(f_eq.length() > 0, ssa)
   // Zero heap allocation and zero RC traffic across packed val struct, Option[NodeId], Result[NodeId, Color], and (Int, Int)
-  assert_true(!f_eq.contains("$pion_alloc"), f_eq)
-  assert_true(!f_eq.contains("$pion_rc_inc") && !f_eq.contains("$pion_rc_dec"), f_eq)
+  assert_true(!f_eq.contains("$pion_alloc") && !f_eq.contains("$pion_box"), f_eq)
+  assert_true(!f_eq.contains("$pion_rc_inc") && t_box_retains(f_eq) == 0 && !f_eq.contains("$pion_rc_dec"), f_eq)
   // Float-bearing Vec2f eq helper must compare registers via ceqs with zero memory loads
   let f_veq = j2_extract_fn(ssa, "function w $pion_eq_")
   assert_true(f_veq.contains("ceqs"), f_veq)
@@ -18024,10 +18031,10 @@ test "p15: == on a payload-less enum compares variant tags, not pointers" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_same = j2_extract_fn(ssa, "$pion_fn_same(")
   assert_true(f_same.contains("ceqw") || f_same.contains("ceql"), f_same)
-  assert_true(!f_same.contains("$pion_alloc"), f_same)
+  assert_true(!f_same.contains("$pion_alloc") && !f_same.contains("$pion_box"), f_same)
   let f_red = j2_extract_fn(ssa, "$pion_fn_is_red(")
   assert_true(f_red.contains("ceqw") || f_red.contains("ceql"), f_red)
-  assert_true(!f_red.contains("$pion_alloc"), f_red)
+  assert_true(!f_red.contains("$pion_alloc") && !f_red.contains("$pion_box"), f_red)
 }
 
 ///|
@@ -18522,35 +18529,35 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_pos1 = j2_extract_fn(ssa, "export function w $pion_fn_pos_disjoint_and_helper(")
-  assert_true(f_pos1.length() > 0 && !f_pos1.contains("call $pion_rc_inc") && !f_pos1.contains("call $pion_rc_dec"), "pos_disjoint_and_helper must be 0-RC:\n" + f_pos1)
+  assert_true(f_pos1.length() > 0 && !f_pos1.contains("call $pion_rc_inc") && t_box_retains(f_pos1) == 0 && !f_pos1.contains("call $pion_rc_dec"), "pos_disjoint_and_helper must be 0-RC:\n" + f_pos1)
   let f_pos2 = j2_extract_fn(ssa, "export function w $pion_fn_pos_imm_across_mut(")
-  assert_true(f_pos2.length() > 0 && !f_pos2.contains("call $pion_rc_inc") && !f_pos2.contains("call $pion_rc_dec"), "pos_imm_across_mut must be 0-RC:\n" + f_pos2)
+  assert_true(f_pos2.length() > 0 && !f_pos2.contains("call $pion_rc_inc") && t_box_retains(f_pos2) == 0 && !f_pos2.contains("call $pion_rc_dec"), "pos_imm_across_mut must be 0-RC:\n" + f_pos2)
   let f_pos3 = j2_extract_fn(ssa, "export function w $pion_fn_pos_nested_arr_mut_inner(")
-  assert_true(f_pos3.length() > 0 && !f_pos3.contains("call $pion_rc_inc") && !f_pos3.contains("call $pion_rc_dec"), "pos_nested_arr_mut_inner must be 0-RC:\n" + f_pos3)
+  assert_true(f_pos3.length() > 0 && !f_pos3.contains("call $pion_rc_inc") && t_box_retains(f_pos3) == 0 && !f_pos3.contains("call $pion_rc_dec"), "pos_nested_arr_mut_inner must be 0-RC:\n" + f_pos3)
   let f_pos4 = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_after_last_use(")
-  assert_true(f_pos4.length() > 0 && !f_pos4.contains("call $pion_rc_inc") && !f_pos4.contains("call $pion_rc_dec"), "pos_mut_after_last_use must be 0-RC:\n" + f_pos4)
+  assert_true(f_pos4.length() > 0 && !f_pos4.contains("call $pion_rc_inc") && t_box_retains(f_pos4) == 0 && !f_pos4.contains("call $pion_rc_dec"), "pos_mut_after_last_use must be 0-RC:\n" + f_pos4)
   let f_pos5 = j2_extract_fn(ssa, "export function l $pion_fn_pos_early_ret_escape(")
-  assert_true(f_pos5.length() > 0 && f_pos5.contains("call $pion_rc_inc") && !f_pos5.contains("call $pion_rc_dec"), "pos_early_ret_escape must retain only on escape, 0 rc_dec:\n" + f_pos5)
+  assert_true(f_pos5.length() > 0 && (f_pos5.contains("call $pion_rc_inc") || t_box_retains(f_pos5) > 0) && !f_pos5.contains("call $pion_rc_dec"), "pos_early_ret_escape must retain only on escape, 0 rc_dec:\n" + f_pos5)
   let f_pos6 = j2_extract_fn(ssa, "export function l $pion_fn_pos_mut_field_scalar_write(")
-  assert_true(f_pos6.length() > 0 && !f_pos6.contains("call $pion_rc_inc") && !f_pos6.contains("call $pion_rc_dec"), "pos_mut_field_scalar_write must be 0-RC:\n" + f_pos6)
+  assert_true(f_pos6.length() > 0 && !f_pos6.contains("call $pion_rc_inc") && t_box_retains(f_pos6) == 0 && !f_pos6.contains("call $pion_rc_dec"), "pos_mut_field_scalar_write must be 0-RC:\n" + f_pos6)
   let f_pos7 = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_param_single(")
   // A `mut` parameter is used in place (#811): no entry retain, no exit write-back release.
-  assert_true(f_pos7.length() > 0 && !f_pos7.contains("call $pion_rc_inc") && !f_pos7.contains("call $pion_rc_dec"), "pos_mut_param_single must be 0-RC:\n" + f_pos7)
+  assert_true(f_pos7.length() > 0 && !f_pos7.contains("call $pion_rc_inc") && t_box_retains(f_pos7) == 0 && !f_pos7.contains("call $pion_rc_dec"), "pos_mut_param_single must be 0-RC:\n" + f_pos7)
   let f_pos8 = j2_extract_fn(ssa, "export function w $pion_fn_pos_boxed_mut_single(")
-  assert_eq(f_pos8.split("call $pion_rc_inc").length() - 1, 4)
+  assert_eq((f_pos8.split("call $pion_rc_inc").length() - 1 + t_box_retains(f_pos8)), 4)
   let f_pos9 = j2_extract_fn(ssa, "export function w $pion_fn_pos_derived_rc_fields_owned(")
-  assert_eq(f_pos9.split("call $pion_rc_inc").length() - 1, 1)
+  assert_eq((f_pos9.split("call $pion_rc_inc").length() - 1 + t_box_retains(f_pos9)), 1)
   // Growing / reordering the borrowed array releases no element, and a recursion cycle with no
   // releasing write anywhere on it is safe (greatest fixed point).
   let poss : Array[String] = ["pos_same_ty_push_before_use", "pos_rec_cycle", "pos_self_rec_walk"]
   for pn in poss {
     let f = j2_extract_fn(ssa, "export function w $pion_fn_" + pn + "(")
-    assert_true(f.length() > 0 && !f.contains("call $pion_rc_inc") && !f.contains("call $pion_rc_dec"), pn + " must be 0-RC:\n" + f)
+    assert_true(f.length() > 0 && !f.contains("call $pion_rc_inc") && t_box_retains(f) == 0 && !f.contains("call $pion_rc_dec"), pn + " must be 0-RC:\n" + f)
   }
   // `t` is scanned first: `tent_b` holds only under the assumption on `tent_a`, which then fails on
   // `tent_kill`; `u` must not reuse that withdrawn result, so both elements stay retained.
   let f_tent = j2_extract_fn(ssa, "export function w $pion_fn_neg_tent_pair(")
-  assert_true(f_tent.split("call $pion_rc_inc").length() - 1 == 2, "neg_tent_pair must retain both elements:\n" + f_tent)
+  assert_true((f_tent.split("call $pion_rc_inc").length() - 1 + t_box_retains(f_tent)) == 2, "neg_tent_pair must retain both elements:\n" + f_tent)
   let negs : Array[String] = [
     "neg_same_ty_set_before_use",
     "neg_same_ty_pop_before_use",
@@ -18562,13 +18569,13 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
   let mut ni = 0
   while ni < negs.length() {
     let f = j2_extract_fn(ssa, "export function w $pion_fn_" + negs[ni] + "(")
-    assert_true(f.contains("call $pion_rc_inc"), negs[ni] + " must retain RC:\n" + f)
+    assert_true((f.contains("call $pion_rc_inc") || t_box_retains(f) > 0), negs[ni] + " must retain RC:\n" + f)
     ni = ni + 1
   }
   let f_gen = j2_extract_fn(ssa, "function w $pion_fn_generic_mut_inner")
   // `pop` on the `Array[T]` alias releases an element and nothing else is retained, so the one
   // `rc_inc` is `t`'s: an untyped element type must fail closed.
-  assert_true(f_gen.length() > 0 && f_gen.split("call $pion_rc_inc").length() - 1 == 1, "generic_mut_inner must fail-closed and retain `t`:\n" + f_gen)
+  assert_true(f_gen.length() > 0 && (f_gen.split("call $pion_rc_inc").length() - 1 + t_box_retains(f_gen)) == 1, "generic_mut_inner must fail-closed and retain `t`:\n" + f_gen)
 }
 
 ///|
@@ -18632,7 +18639,7 @@ test "step3_w1: a recursion assumption withdrawn in unit mode never reaches the 
       }
     }
     let f = j2_extract_fn(emit_qbe_unit(prep, 0, true), "export function w $pion_fn_uaf_trigger(")
-    assert_true(f.split("call $pion_rc_inc").length() - 1 == 1, "uaf_trigger must retain `u` across `sib_x`:\n" + f)
+    assert_true((f.split("call $pion_rc_inc").length() - 1 + t_box_retains(f)) == 1, "uaf_trigger must retain `u` across `sib_x`:\n" + f)
     fns.push(f)
   }
   assert_eq(fns[0], fns[1])
@@ -18945,37 +18952,37 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
 
   // 1. Cross-file no_arr_mut positive (0 rc_inc) + cycle fail-closed (keeps rc_inc) + missing #feff fail-closed
   let f_pure = j2_extract_fn(ssa_stub, "export function w $pion_fn_loop_pure_sibling(")
-  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc"), "loop_pure_sibling must eliminate cross-file RC:\n" + f_pure)
+  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc") && t_box_retains(f_pure) == 0, "loop_pure_sibling must eliminate cross-file RC:\n" + f_pure)
   let f_rec = j2_extract_fn(ssa_stub, "export function w $pion_fn_loop_rec_sibling(")
-  assert_true(f_rec.length() > 0 && f_rec.contains("call $pion_rc_inc"), "mutual recursion across files must fail-closed:\n" + f_rec)
+  assert_true(f_rec.length() > 0 && (f_rec.contains("call $pion_rc_inc") || t_box_retains(f_rec) > 0), "mutual recursion across files must fail-closed:\n" + f_rec)
   let prep_empty = PreparedPackage::{ ..prep_stub, unit_fn_effects: Map([]) }
   let ssa_empty = emit_qbe_unit(prep_empty, 0, true)
   let f_empty = j2_extract_fn(ssa_empty, "export function w $pion_fn_loop_pure_sibling(")
-  assert_true(f_empty.contains("call $pion_rc_inc"), "missing unit_fn_effects must fail-closed:\n" + f_empty)
+  assert_true((f_empty.contains("call $pion_rc_inc") || t_box_retains(f_empty) > 0), "missing unit_fn_effects must fail-closed:\n" + f_empty)
 
   // 2. Cross-file 24 B stack aggregate (struct + StrView) positive (0 heap alloc) + 3 escape negatives (heap alloc)
   let f_agg = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_agg(")
-  assert_true(f_agg.length() > 0 && f_agg.contains("alloc8 ") && !f_agg.contains("call $pion_alloc"), "use_sib_agg must stack-allocate BigPair:\n" + f_agg)
+  assert_true(f_agg.length() > 0 && f_agg.contains("alloc8 ") && !f_agg.contains("call $pion_alloc") && !f_agg.contains("call $pion_box"), "use_sib_agg must stack-allocate BigPair:\n" + f_agg)
   let f_sv = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_sv(")
-  assert_true(f_sv.length() > 0 && f_sv.contains("alloc8 ") && !f_sv.contains("call $pion_alloc"), "use_sib_sv must stack-allocate StrView:\n" + f_sv)
+  assert_true(f_sv.length() > 0 && f_sv.contains("alloc8 ") && !f_sv.contains("call $pion_alloc") && !f_sv.contains("call $pion_box"), "use_sib_sv must stack-allocate StrView:\n" + f_sv)
   let agg_negs : Array[String] = ["esc_sib_id", "esc_sib_match", "esc_sib_cap"]
   let mut ni = 0
   while ni < agg_negs.length() {
     let f = j2_extract_fn(ssa_stub, "export function l $pion_fn_" + agg_negs[ni] + "(")
-    assert_true(f.length() > 0 && f.contains("call $pion_alloc"), agg_negs[ni] + " must heap-allocate escaping BigPair:\n" + f)
+    assert_true(f.length() > 0 && (f.contains("call $pion_alloc") || f.contains("call $pion_box")), agg_negs[ni] + " must heap-allocate escaping BigPair:\n" + f)
     ni = ni + 1
   }
 
   // 3. Cross-file 24 B stack closure (direct + transitive local wrapper) positive + 2 escape negatives
   let f_clo = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_clo(")
-  assert_true(f_clo.length() > 0 && f_clo.contains("alloc8 ") && !f_clo.contains("call $pion_alloc"), "use_sib_clo must stack-allocate closure:\n" + f_clo)
+  assert_true(f_clo.length() > 0 && f_clo.contains("alloc8 ") && !f_clo.contains("call $pion_alloc") && !f_clo.contains("call $pion_box"), "use_sib_clo must stack-allocate closure:\n" + f_clo)
   let f_wclo = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_wrap_clo(")
-  assert_true(f_wclo.length() > 0 && f_wclo.contains("alloc8 ") && !f_wclo.contains("call $pion_alloc"), "use_wrap_clo must stack-allocate closure through local_wrap:\n" + f_wclo)
+  assert_true(f_wclo.length() > 0 && f_wclo.contains("alloc8 ") && !f_wclo.contains("call $pion_alloc") && !f_wclo.contains("call $pion_box"), "use_wrap_clo must stack-allocate closure through local_wrap:\n" + f_wclo)
   let clo_negs : Array[String] = ["esc_sib_clo", "esc_sib_clo_cap"]
   ni = 0
   while ni < clo_negs.length() {
     let f = j2_extract_fn(ssa_stub, "export function l $pion_fn_" + clo_negs[ni] + "(")
-    assert_true(f.length() > 0 && f.contains("call $pion_alloc"), clo_negs[ni] + " must heap-allocate escaping closure:\n" + f)
+    assert_true(f.length() > 0 && (f.contains("call $pion_alloc") || f.contains("call $pion_box")), clo_negs[ni] + " must heap-allocate escaping closure:\n" + f)
     ni = ni + 1
   }
 
@@ -19096,17 +19103,17 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
   }
   let ssa_adv = emit_qbe_unit(prep_adv, 0, true)
   let f_uadd = j2_extract_fn(ssa_adv, "export function w $pion_fn_loop_unk_add(")
-  assert_true(f_uadd.length() > 0 && !f_uadd.contains("call $pion_rc_inc"), "loop_unk_add (leaf_num(n)+1) must eliminate RC:\n" + f_uadd)
+  assert_true(f_uadd.length() > 0 && !f_uadd.contains("call $pion_rc_inc") && t_box_retains(f_uadd) == 0, "loop_unk_add (leaf_num(n)+1) must eliminate RC:\n" + f_uadd)
   let f_ueq = j2_extract_fn(ssa_adv, "export function w $pion_fn_loop_unk_eq(")
-  assert_true(f_ueq.length() > 0 && f_ueq.contains("call $pion_rc_inc"), "loop_unk_eq (unknown == custom Eq) must retain RC:\n" + f_ueq)
+  assert_true(f_ueq.length() > 0 && (f_ueq.contains("call $pion_rc_inc") || t_box_retains(f_ueq) > 0), "loop_unk_eq (unknown == custom Eq) must retain RC:\n" + f_ueq)
   let f_aeq = j2_extract_fn(ssa_adv, "export function l $pion_fn_neg_agg_eq(")
-  assert_true(f_aeq.length() > 0 && f_aeq.contains("call $pion_alloc"), "neg_agg_eq (custom Eq on agg) must heap-allocate:\n" + f_aeq)
+  assert_true(f_aeq.length() > 0 && (f_aeq.contains("call $pion_alloc") || f_aeq.contains("call $pion_box")), "neg_agg_eq (custom Eq on agg) must heap-allocate:\n" + f_aeq)
   let f_aum = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_um(")
-  assert_true(f_aum.length() > 0 && f_aum.contains("call $pion_alloc"), "neg_agg_um (user method on agg) must heap-allocate:\n" + f_aum)
+  assert_true(f_aum.length() > 0 && (f_aum.contains("call $pion_alloc") || f_aum.contains("call $pion_box")), "neg_agg_um (user method on agg) must heap-allocate:\n" + f_aum)
   let f_ais = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_is(")
-  assert_true(f_ais.length() > 0 && f_ais.contains("call $pion_alloc"), "neg_agg_is (if p is q alias) must heap-allocate:\n" + f_ais)
+  assert_true(f_ais.length() > 0 && (f_ais.contains("call $pion_alloc") || f_ais.contains("call $pion_box")), "neg_agg_is (if p is q alias) must heap-allocate:\n" + f_ais)
   let f_asp = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_spawn(")
-  assert_true(f_asp.length() > 0 && f_asp.contains("call $pion_alloc"), "neg_agg_spawn (spawn capture) must heap-allocate:\n" + f_asp)
+  assert_true(f_asp.length() > 0 && (f_asp.contains("call $pion_alloc") || f_asp.contains("call $pion_box")), "neg_agg_spawn (spawn capture) must heap-allocate:\n" + f_asp)
   // Escaping default param referencing earlier param (`q~ : KB = p`) must clear agg_noescape_mask!
   let adv_def_esc_a = "pub struct KB { a : String\n k : Int }\npub fn call_d(s : String) -> Int { let p = KB::{ a: s, k: 1 }\n sib_d(p) }\n"
   let adv_def_esc_b = "pub fn sib_d(p : KB, q~ : KB = p) -> Int { p.k + q.k }\n"
@@ -19116,7 +19123,7 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
   }
   let ssa_de = emit_qbe_unit(prep_de, 0, true)
   let f_de = j2_extract_fn(ssa_de, "export function w $pion_fn_call_d(")
-  assert_true(f_de.length() > 0 && f_de.contains("call $pion_alloc"), "escaping default param ref must heap-allocate:\n" + f_de)
+  assert_true(f_de.length() > 0 && (f_de.contains("call $pion_alloc") || f_de.contains("call $pion_box")), "escaping default param ref must heap-allocate:\n" + f_de)
 
   // A package struct named `StrView` (which `bt_shadow` once guarded the
   // unit-mode summaries against) is refused where it is declared.
@@ -19462,10 +19469,10 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
   borrow_oi_set_enabled(true)
   let prefix = "export function w $pion_fn_pos_two_mut_fields("
   let chain = j2_extract_fn(ssa, prefix)
-  assert_true(chain.length() > 0 && !chain.contains("pion_rc_inc"), "disjoint tag write must allow the borrow")
+  assert_true(chain.length() > 0 && !chain.contains("pion_rc_inc") && t_box_retains(chain) == 0, "disjoint tag write must allow the borrow")
   assert_true(j2_extract_fn(off, prefix).contains("pion_rc_inc"), "without OI the multi-hop read must retain")
   let f_rect = j2_extract_fn(ssa, "export function w $pion_fn_pos_rect_like(")
-  assert_true(f_rect.length() > 0 && !f_rect.contains("pion_rc_inc") && !f_rect.contains("pion_rc_dec"), "pos_rect_like must have 0 RC ops:\n" + f_rect)
+  assert_true(f_rect.length() > 0 && !f_rect.contains("pion_rc_inc") && t_box_retains(f_rect) == 0 && !f_rect.contains("pion_rc_dec"), "pos_rect_like must have 0 RC ops:\n" + f_rect)
   let f_mask = j2_extract_fn(ssa, "export function w $pion_fn_pos_soft_mask(")
   assert_true(f_mask.length() > 0 && f_mask.contains("=l phi ") && !f_mask.contains("alloc8"), "pos_soft_mask must promote LSMatch dest to phi with 0 alloc8:\n" + f_mask)
   let f_img = j2_extract_fn(ssa, "export function $pion_fn_pos_image_try(")
@@ -19475,7 +19482,7 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
   let f_giant = j2_extract_fn(ssa, "export function w $pion_fn_pos_giant_match(")
   assert_true(f_giant.length() > 0 && !f_giant.contains("=l phi "), "pos_giant_match (65 arms > NPred=63) must fall back to slot + post-join SSA load:\n" + f_giant)
   let f_diff = j2_extract_fn(ssa, "export function w $pion_fn_pos_diff_field_rc(")
-  assert_true(f_diff.length() > 0 && !f_diff.contains("pion_rc_inc"), "pos_diff_field_rc must elide rc_inc on d when only `tag` is written:\n" + f_diff)
+  assert_true(f_diff.length() > 0 && !f_diff.contains("pion_rc_inc") && t_box_retains(f_diff) == 0, "pos_diff_field_rc must elide rc_inc on d when only `tag` is written:\n" + f_diff)
   let f_post = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_local_post(")
   let f_pre = j2_extract_fn(ssa, "export function w $pion_fn_neg_mut_local_pre(")
   assert_true(f_post.length() > 0 && f_pre.length() > 0, "mut_local_post/pre missing")
@@ -19498,16 +19505,16 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
     ("neg_f3_req4_same_arr", "w"),
   ]
   let f_f3_pure = j2_extract_fn(ssa, "export function w $pion_fn_pos_f3_req4_pure(")
-  assert_true(f_f3_pure.length() > 0 && f_f3_pure.contains("call $pion_fn_pure_loop_add") && !f_f3_pure.contains("pion_rc_inc"), "pos_f3_req4_pure must elide rc_inc across non-inlined pure CItem:\n" + f_f3_pure)
+  assert_true(f_f3_pure.length() > 0 && f_f3_pure.contains("call $pion_fn_pure_loop_add") && !f_f3_pure.contains("pion_rc_inc") && t_box_retains(f_f3_pure) == 0, "pos_f3_req4_pure must elide rc_inc across non-inlined pure CItem:\n" + f_f3_pure)
   // `Array[Int]` pushes in the callee cannot free an `Array[String]` element.
   let f_f3_push = j2_extract_fn(ssa, "export function w $pion_fn_pos_f3_req4_arr_push(")
-  assert_true(f_f3_push.length() > 0 && f_f3_push.contains("call $pion_fn_push_other_arr") && !f_f3_push.contains("pion_rc_inc"), "pos_f3_req4_arr_push must elide rc_inc across a disjoint-type CItem:\n" + f_f3_push)
+  assert_true(f_f3_push.length() > 0 && f_f3_push.contains("call $pion_fn_push_other_arr") && !f_f3_push.contains("pion_rc_inc") && t_box_retains(f_f3_push) == 0, "pos_f3_req4_arr_push must elide rc_inc across a disjoint-type CItem:\n" + f_f3_push)
   let mut ni = 0
   while ni < neg_fns.length() {
     let (nm, rty) = neg_fns[ni]
     let pfx = if rty.length() > 0 { "export function " + rty + " $pion_fn_" + nm + "(" } else { "export function $pion_fn_" + nm + "(" }
     let f = j2_extract_fn(ssa, pfx)
-    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
+    assert_true(f.length() > 0 && (f.contains("pion_rc_inc") || t_box_retains(f) > 0), nm + " must keep rc_inc (fail-closed):\n" + f)
     ni = ni + 1
   }
 
@@ -19551,8 +19558,8 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
   let ssa_u = emit_qbe_unit(prep_u, 0, true)
   let fu_pos = j2_extract_fn(ssa_u, "export function w $pion_fn_unit_pos_pure(")
   let fu_neg = j2_extract_fn(ssa_u, "export function w $pion_fn_unit_neg_mut(")
-  assert_true(fu_pos.length() > 0 && !fu_pos.contains("pion_rc_inc"), "unit_pos_pure must elide rc_inc across #feff sibling:\n" + fu_pos)
-  assert_true(fu_neg.length() > 0 && fu_neg.contains("pion_rc_inc"), "unit_neg_mut must keep rc_inc when #feff sibling writes `data`:\n" + fu_neg)
+  assert_true(fu_pos.length() > 0 && !fu_pos.contains("pion_rc_inc") && t_box_retains(fu_pos) == 0, "unit_pos_pure must elide rc_inc across #feff sibling:\n" + fu_pos)
+  assert_true(fu_neg.length() > 0 && (fu_neg.contains("pion_rc_inc") || t_box_retains(fu_neg) > 0), "unit_neg_mut must keep rc_inc when #feff sibling writes `data`:\n" + fu_neg)
 }
 
 ///|
@@ -19897,20 +19904,20 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   let apfx = "$pion_" + qbe_pkg_prefix_for("w3b_app", true) + "fn_"
   for nm in ["pos_f3_trans", "pos_f3_rx", "pos_f4_diff_field", "pos_f3_req4", "pos_f3_cyc_pure"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
-    assert_true(f.length() > 0 && !f.contains("pion_rc_inc"), nm + " must elide rc_inc across pkg:\n" + f)
+    assert_true(f.length() > 0 && !f.contains("pion_rc_inc") && t_box_retains(f) == 0, nm + " must elide rc_inc across pkg:\n" + f)
   }
   for nm in ["pos_xpkg_view", "pos_xpkg_pod", "pos_xpkg_clo", "pos_xpkg_gen_clo", "pos_fwd_clo"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
-    assert_true(f.length() > 0 && !f.contains("pion_alloc_uninit") && !f.contains("_w_box") && f.contains("alloc8"), nm + " must stack-allocate across pkg:\n" + f)
+    assert_true(f.length() > 0 && !f.contains("pion_alloc_uninit") && !f.contains("pion_box") && !f.contains("_w_box") && f.contains("alloc8"), nm + " must stack-allocate across pkg:\n" + f)
   }
   // Verify every adversarial negative stayed fail-closed.
   for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc_mut", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut", "neg_f3_into", "neg_f3_into_chain", "neg_f4_into_store"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
-    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
+    assert_true(f.length() > 0 && (f.contains("pion_rc_inc") || t_box_retains(f) > 0), nm + " must keep rc_inc (fail-closed):\n" + f)
   }
   for nm in ["neg_xpkg_view_esc", "neg_xpkg_clo_esc"] {
     let f = j2_extract_fn(ssa_from_stub, "export function l " + apfx + nm + "(")
-    assert_true(f.length() > 0 && !f.contains("alloc8") && (f.contains("pion_alloc_uninit") || f.contains("_w_box")), nm + " must heap-allocate escaping value:\n" + f)
+    assert_true(f.length() > 0 && !f.contains("alloc8") && ((f.contains("pion_alloc_uninit") || f.contains("pion_box")) || f.contains("_w_box")), nm + " must heap-allocate escaping value:\n" + f)
   }
 
   // Same-package multi-file unit mode (`#feff`) must ALSO fail closed on `into` param callees.
@@ -19935,7 +19942,7 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   }
   let ssa_iu = emit_qbe_unit(prep_iu, 0, true)
   let fiu = j2_extract_fn(ssa_iu, "export function w $pion_fn_unit_neg_into(")
-  assert_true(fiu.length() > 0 && fiu.contains("pion_rc_inc"), "unit_neg_into must keep rc_inc when sibling calls `into` param fn:\n" + fiu)
+  assert_true(fiu.length() > 0 && (fiu.contains("pion_rc_inc") || t_box_retains(fiu) > 0), "unit_neg_into must keep rc_inc when sibling calls `into` param fn:\n" + fiu)
 }
 
 ///|
@@ -21610,7 +21617,7 @@ test "p1_feff_const_pat_and_thread_local_soundness" {
   let mut ki = 0
   while ki < must_keep.length() {
     let body = j2_extract_fn(ssa_a, must_keep[ki])
-    assert_true(body.length() > 0 && body.contains("call $pion_rc_inc"), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
+    assert_true(body.length() > 0 && (body.contains("call $pion_rc_inc") || t_box_retains(body) > 0), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
     ki = ki + 1
   }
   // Positive (zero-regression) checks: pure primitive const pats, enum variants, and non-TL imported consts still elide `pion_rc_inc`!
@@ -21626,7 +21633,7 @@ test "p1_feff_const_pat_and_thread_local_soundness" {
   let mut ei = 0
   while ei < must_elide.length() {
     let body = j2_extract_fn(ssa_a, must_elide[ei])
-    assert_true(body.length() > 0 && !body.contains("pion_rc_inc"), must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
+    assert_true(body.length() > 0 && !body.contains("pion_rc_inc") && t_box_retains(body) == 0, must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
     ei = ei + 1
   }
 }
@@ -21848,7 +21855,7 @@ test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
   let mut ki = 0
   while ki < must_keep.length() {
     let body = j2_extract_fn(ssa_a, must_keep[ki])
-    assert_true(body.length() > 0 && body.contains("call $pion_rc_inc"), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
+    assert_true(body.length() > 0 && (body.contains("call $pion_rc_inc") || t_box_retains(body) > 0), must_keep[ki] + " must retain pion_rc_inc:\n" + body)
     ki = ki + 1
   }
   let must_elide = [
@@ -21860,7 +21867,7 @@ test "p1_feff_r3_pkg_alias_and_qual_trait_tl_soundness" {
   let mut ei = 0
   while ei < must_elide.length() {
     let body = j2_extract_fn(ssa_a, must_elide[ei])
-    assert_true(body.length() > 0 && !body.contains("pion_rc_inc"), must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
+    assert_true(body.length() > 0 && !body.contains("pion_rc_inc") && t_box_retains(body) == 0, must_elide[ei] + " must still elide pion_rc_inc:\n" + body)
     ei = ei + 1
   }
 }
@@ -21921,9 +21928,9 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
   }
   let ssa1 = emit_qbe_unit(p1, 0, true)
   let f1 = j2_extract_fn(ssa1, "export function w $pion_fn_caller1(")
-  assert_true(f1.length() > 0 && f1.contains("call $pion_rc_inc"), "import as Int must retain pion_rc_inc:\n" + f1)
+  assert_true(f1.length() > 0 && (f1.contains("call $pion_rc_inc") || t_box_retains(f1) > 0), "import as Int must retain pion_rc_inc:\n" + f1)
   let f1_2hop = j2_extract_fn(ssa1, "export function w $pion_fn_caller1_2hop(")
-  assert_true(f1_2hop.length() > 0 && f1_2hop.contains("call $pion_rc_inc"), "2-hop import as Int must retain pion_rc_inc:\n" + f1_2hop)
+  assert_true(f1_2hop.length() > 0 && (f1_2hop.contains("call $pion_rc_inc") || t_box_retains(f1_2hop) > 0), "2-hop import as Int must retain pion_rc_inc:\n" + f1_2hop)
 
   // Case 2: `import "r4_dep" as Option` in c.pion, b.pion matches `Option::DEP_TARGET`
   let c2 = "import \"r4_dep\" as Option\npub fn anchor2() -> Int { 1 }\n"
@@ -21946,7 +21953,7 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     pkg_fn_file: qbe_build_pkg_fn_files(cr2.pkg), embed_units: Map([]),
   }
   let f2 = j2_extract_fn(emit_qbe_unit(p2, 0, true), "export function w $pion_fn_caller2(")
-  assert_true(f2.length() > 0 && f2.contains("call $pion_rc_inc"), "import as Option must retain pion_rc_inc:\n" + f2)
+  assert_true(f2.length() > 0 && (f2.contains("call $pion_rc_inc") || t_box_retains(f2) > 0), "import as Option must retain pion_rc_inc:\n" + f2)
 
   // Case 3: `import "r4_dep" as LocalStruct` in c.pion, b.pion defines `struct LocalStruct` and reads `LocalStruct::TL_DEP`
   let c3 = "import \"r4_dep\" as LocalStruct\npub fn anchor3() -> Int { 1 }\n"
@@ -21969,7 +21976,7 @@ test "p1_feff_r4_shadowing_import_alias_guard" {
     pkg_fn_file: qbe_build_pkg_fn_files(cr3.pkg), embed_units: Map([]),
   }
   let f3 = j2_extract_fn(emit_qbe_unit(p3, 0, true), "export function w $pion_fn_caller3(")
-  assert_true(f3.length() > 0 && f3.contains("call $pion_rc_inc"), "import as LocalStruct must retain pion_rc_inc:\n" + f3)
+  assert_true(f3.length() > 0 && (f3.contains("call $pion_rc_inc") || t_box_retains(f3) > 0), "import as LocalStruct must retain pion_rc_inc:\n" + f3)
 }
 
 ///|
@@ -22047,17 +22054,17 @@ test "unit_typed_feff_authority_and_borrow_oi_rel" {
   // Pure 2-hop cross-file call (`a -> mid_pure -> leaf_pure`) elides `call $pion_rc_inc`.
   let ssa_ok = emit_qbe_unit(prep, 0, true)
   let f_pure = j2_extract_fn(ssa_ok, "export function w $pion_fn_loop_pure(")
-  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc"), "pure 2-hop sibling must elide RC:\n" + f_pure)
+  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc") && t_box_retains(f_pure) == 0, "pure 2-hop sibling must elide RC:\n" + f_pure)
 
   // Mutual recursion across files must fail-closed (retain RC).
   let f_cyc = j2_extract_fn(ssa_ok, "export function w $pion_fn_loop_cyc(")
-  assert_true(f_cyc.length() > 0 && f_cyc.contains("call $pion_rc_inc"), "cross-file cycle must fail-closed:\n" + f_cyc)
+  assert_true(f_cyc.length() > 0 && (f_cyc.contains("call $pion_rc_inc") || t_box_retains(f_cyc) > 0), "cross-file cycle must fail-closed:\n" + f_cyc)
 
   // Missing `unit_typed_fn_effects` MUST fail-closed even when syntactic `unit_fn_effects` is present!
   let prep_no_typed = PreparedPackage::{ ..prep, unit_typed_fn_effects: Map([]) }
   let ssa_no_typed = emit_qbe_unit(prep_no_typed, 0, true)
   let f_no_typed = j2_extract_fn(ssa_no_typed, "export function w $pion_fn_loop_pure(")
-  assert_true(f_no_typed.contains("call $pion_rc_inc"), "old #feff alone must NOT authorize cross-file borrow:\n" + f_no_typed)
+  assert_true((f_no_typed.contains("call $pion_rc_inc") || t_box_retains(f_no_typed) > 0), "old #feff alone must NOT authorize cross-file borrow:\n" + f_no_typed)
 
   // Incomplete `unit_typed_fn_effects` (mid_pure present, leaf_pure missing) MUST fail-closed!
   let partial : Map[String, SigFnEffect] = Map([])
@@ -22072,7 +22079,7 @@ test "unit_typed_feff_authority_and_borrow_oi_rel" {
   let prep_partial = PreparedPackage::{ ..prep, unit_typed_fn_effects: partial }
   let ssa_partial = emit_qbe_unit(prep_partial, 0, true)
   let f_partial = j2_extract_fn(ssa_partial, "export function w $pion_fn_loop_pure(")
-  assert_true(f_partial.contains("call $pion_rc_inc"), "incomplete typed PIR effects must fail-closed:\n" + f_partial)
+  assert_true((f_partial.contains("call $pion_rc_inc") || t_box_retains(f_partial) > 0), "incomplete typed PIR effects must fail-closed:\n" + f_partial)
 
   // Direct `borrow_oi_rel` checks for same-package sibling files (B1 interface):
   let g = qbe_new_for_target_name(prep.tc, true, true, false, "")
@@ -22690,23 +22697,23 @@ test "p1c_stack_enum_general_and_if_chain" {
       let fn_eret = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_ret(")
       let fn_earr = j2_extract_fn(out.ssa, "export function w $pion_fn_esc_arr(")
       let fn_eclo = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_clo(")
-      assert_true(fn_ite.length() > 0 && !fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_rc_dec"), "noesc_ite:\n" + fn_ite)
-      assert_true(fn_lsif.length() > 0 && !fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_rc_dec"), "noesc_lsif4:\n" + fn_lsif)
+      assert_true(fn_ite.length() > 0 && !fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_box") && !fn_ite.contains("$pion_rc_dec"), "noesc_ite:\n" + fn_ite)
+      assert_true(fn_lsif.length() > 0 && !fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_box") && !fn_lsif.contains("$pion_rc_dec"), "noesc_lsif4:\n" + fn_lsif)
       assert_eq(fn_lsif.split("alloc8 ").length() - 1, 1)
       assert_true(!fn_lsif.contains("=l phi "), "noesc_lsif4 must emit 0 redundant phi:\n" + fn_lsif)
-      assert_true(fn_p0.length() > 0 && !fn_p0.contains("$pion_alloc_uninit") && !fn_p0.contains("$pion_rc_dec"), "noesc_p0_mut_switch:\n" + fn_p0)
+      assert_true(fn_p0.length() > 0 && !fn_p0.contains("$pion_alloc_uninit") && !fn_p0.contains("$pion_box") && !fn_p0.contains("$pion_rc_dec"), "noesc_p0_mut_switch:\n" + fn_p0)
       assert_eq(fn_p0.split("alloc8 ").length() - 1, 1)
       assert_true(!fn_p0.contains("=l phi "), "noesc_p0_mut_switch must emit 0 redundant phi:\n" + fn_p0)
-      assert_true(fn_p0m.length() > 0 && (!fn_p0m.contains("$pion_alloc_uninit") || fn_p0m.contains("$pion_rc_dec")), "noesc_p0_mut_match must not leak:\n" + fn_p0m)
-      assert_true(fn_rc.length() > 0 && !fn_rc.contains("$pion_alloc_uninit"), "noesc_rc_single:\n" + fn_rc)
-      assert_true(fn_rce.length() > 0 && !fn_rce.contains("$pion_alloc_uninit"), "noesc_rc_extract:\n" + fn_rce)
-      assert_true(fn_ca.length() > 0 && !fn_ca.contains("$pion_alloc_uninit"), "noesc_call_args:\n" + fn_ca)
-      assert_true(fn_w4.length() > 0 && !fn_w4.contains("$pion_alloc_uninit"), "noesc_wide4:\n" + fn_w4)
-      assert_true(fn_gr.length() > 0 && fn_gr.split("alloc8 ").length() - 1 == 2 && fn_gr.split("$pion_alloc_uninit").length() - 1 == 1 && fn_gr.contains("$pion_rc_dec"), "noesc_gen_rec:\n" + fn_gr)
-      assert_true(fn_eeq.contains("$pion_alloc_uninit"), "esc_eq must heap-alloc:\n" + fn_eeq)
-      assert_true(fn_eret.contains("$pion_alloc_uninit"), "esc_ret must heap-alloc:\n" + fn_eret)
-      assert_true(fn_earr.contains("$pion_alloc_uninit"), "esc_arr must heap-alloc:\n" + fn_earr)
-      assert_true(fn_eclo.contains("$pion_alloc_uninit"), "esc_clo must heap-alloc:\n" + fn_eclo)
+      assert_true(fn_p0m.length() > 0 && (!fn_p0m.contains("$pion_alloc_uninit") && !fn_p0m.contains("$pion_box") || fn_p0m.contains("$pion_rc_dec")), "noesc_p0_mut_match must not leak:\n" + fn_p0m)
+      assert_true(fn_rc.length() > 0 && !fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$pion_box"), "noesc_rc_single:\n" + fn_rc)
+      assert_true(fn_rce.length() > 0 && !fn_rce.contains("$pion_alloc_uninit") && !fn_rce.contains("$pion_box"), "noesc_rc_extract:\n" + fn_rce)
+      assert_true(fn_ca.length() > 0 && !fn_ca.contains("$pion_alloc_uninit") && !fn_ca.contains("$pion_box"), "noesc_call_args:\n" + fn_ca)
+      assert_true(fn_w4.length() > 0 && !fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$pion_box"), "noesc_wide4:\n" + fn_w4)
+      assert_true(fn_gr.length() > 0 && fn_gr.split("alloc8 ").length() - 1 == 2 && fn_gr.split("$pion_alloc_uninit").length() + fn_gr.split("$pion_box").length() - 2 == 1 && fn_gr.contains("$pion_rc_dec"), "noesc_gen_rec:\n" + fn_gr)
+      assert_true((fn_eeq.contains("$pion_alloc_uninit") || fn_eeq.contains("$pion_box")), "esc_eq must heap-alloc:\n" + fn_eeq)
+      assert_true((fn_eret.contains("$pion_alloc_uninit") || fn_eret.contains("$pion_box")), "esc_ret must heap-alloc:\n" + fn_eret)
+      assert_true((fn_earr.contains("$pion_alloc_uninit") || fn_earr.contains("$pion_box")), "esc_arr must heap-alloc:\n" + fn_earr)
+      assert_true((fn_eclo.contains("$pion_alloc_uninit") || fn_eclo.contains("$pion_box")), "esc_clo must heap-alloc:\n" + fn_eclo)
     }
   }
   match cli_compile_qbe_for_target("p1c_wasm", ["p1c.pion"], [ssa_src], false, true) {
@@ -22717,13 +22724,13 @@ test "p1c_stack_enum_general_and_if_chain" {
       let fn_rc = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_rc_single(")
       let fn_w4 = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_wide4(")
       assert_true(fn_ite.length() > 0 && fn_ite.contains("$__pion_rtw2_stk_box"), "wasm noesc_ite:\n" + fn_ite)
-      assert_true(!fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$__pion_rtw2_box"), "wasm noesc_ite no heap:\n" + fn_ite)
+      assert_true(!fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_box") && !fn_ite.contains("$__pion_rtw2_box"), "wasm noesc_ite no heap:\n" + fn_ite)
       assert_true(fn_lsif.length() > 0 && fn_lsif.contains("$__pion_rtw2_stk_box"), "wasm noesc_lsif4:\n" + fn_lsif)
-      assert_true(!fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$__pion_rtw2_box"), "wasm noesc_lsif4 no heap:\n" + fn_lsif)
+      assert_true(!fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_box") && !fn_lsif.contains("$__pion_rtw2_box"), "wasm noesc_lsif4 no heap:\n" + fn_lsif)
       assert_true(fn_rc.length() > 0 && fn_rc.contains("$__pion_rtw2_stk_box"), "wasm noesc_rc_single:\n" + fn_rc)
-      assert_true(!fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$__pion_rtw2_box"), "wasm noesc_rc_single no heap:\n" + fn_rc)
+      assert_true(!fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$pion_box") && !fn_rc.contains("$__pion_rtw2_box"), "wasm noesc_rc_single no heap:\n" + fn_rc)
       assert_true(fn_w4.length() > 0 && fn_w4.contains("$__pion_rtw2_stk_hdr"), "wasm wide4 must use stk_hdr:\n" + fn_w4)
-      assert_true(!fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
+      assert_true(!fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$pion_box") && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
     }
   }
 }
@@ -23124,9 +23131,9 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
       let fn_big = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_big(")
       let fn_mut = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_mut(")
       let fn_rec = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_poly_rec(")
-      assert_true(fn_tup.length() > 0 && !fn_tup.contains("$pion_alloc_uninit") && !fn_tup.contains("$pion_rc_dec") && !fn_tup.contains("__mono_"), "use_wrap_tuple:\n" + fn_tup)
-      assert_true(fn_str.length() > 0 && !fn_str.contains("$pion_alloc_uninit") && !fn_str.contains("$pion_rc_dec") && !fn_str.contains("__mono_"), "use_wrap_struct:\n" + fn_str)
-      assert_true(fn_enm.length() > 0 && !fn_enm.contains("$pion_alloc_uninit") && !fn_enm.contains("$pion_rc_dec") && !fn_enm.contains("__mono_"), "use_wrap_enum:\n" + fn_enm)
+      assert_true(fn_tup.length() > 0 && !fn_tup.contains("$pion_alloc_uninit") && !fn_tup.contains("$pion_box") && !fn_tup.contains("$pion_rc_dec") && !fn_tup.contains("__mono_"), "use_wrap_tuple:\n" + fn_tup)
+      assert_true(fn_str.length() > 0 && !fn_str.contains("$pion_alloc_uninit") && !fn_str.contains("$pion_box") && !fn_str.contains("$pion_rc_dec") && !fn_str.contains("__mono_"), "use_wrap_struct:\n" + fn_str)
+      assert_true(fn_enm.length() > 0 && !fn_enm.contains("$pion_alloc_uninit") && !fn_enm.contains("$pion_box") && !fn_enm.contains("$pion_rc_dec") && !fn_enm.contains("__mono_"), "use_wrap_enum:\n" + fn_enm)
       assert_true(fn_nst.length() > 0 && !fn_nst.contains("__mono_"), "use_nested_mono:\n" + fn_nst)
       assert_true(fn_bnd.length() > 0 && fn_bnd.contains("call $"), "use_neg_bounded must not inline:\n" + fn_bnd)
       assert_true(fn_lop.length() > 0 && fn_lop.contains("call $"), "use_neg_loop must not inline:\n" + fn_lop)
@@ -23246,7 +23253,7 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   let fn_xnmp = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_pat(")
   let fn_xnmg = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_guard(")
   let fn_oloop = j2_extract_fn(nat_ssa, "function $pion_pkg_mlib_fn_outer_loop__mono_")
-  assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
+  assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !fn_xpos.contains("$pion_box") && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
   assert_true(fn_xnst.length() > 0 && !fn_xnst.contains("__mono_"), "nat use_xpkg_nested:\n" + fn_xnst)
   assert_true(fn_oloop.length() > 0 && !fn_oloop.contains("wrap_pair__mono_"), "outer_loop__mono_ must inline inner wrap_pair with mapp::S:\n" + fn_oloop)
   assert_true(fn_xns.length() > 0 && fn_xns.contains("call $"), "nat use_xpkg_neg_struct must not inline:\n" + fn_xns)
@@ -23269,7 +23276,7 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   assert_eq(stub_nat_ssa, nat_ssa)
   let wasm_ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["mlib"], true).ssa
   let wfn_xpos = j2_extract_fn(wasm_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_pos(")
-  assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
+  assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !wfn_xpos.contains("$pion_box") && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
 }
 
 ///|
@@ -23473,9 +23480,9 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
       let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
       let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
       let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
-      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_rc_dec"), "pos1_direct_sroa:\n" + fn1)
-      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_rc_dec"), "pos1b_generic_wrap_sroa:\n" + fn1b)
-      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_rc_dec"), "pos2_nested_chain:\n" + fn2)
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_box") && !fn1.contains("$pion_rc_dec"), "pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_box") && !fn1b.contains("$pion_rc_dec"), "pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_box") && !fn2.contains("$pion_rc_dec"), "pos2_nested_chain:\n" + fn2)
       assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "neg4_se_in_tuple must keep side effect:\n" + fn4)
     }
   }
@@ -23486,9 +23493,9 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
       let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
       let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
       let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
-      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$__pion_rtw2_box"), "wasm pos1_direct_sroa:\n" + fn1)
-      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$__pion_rtw2_box"), "wasm pos1b_generic_wrap_sroa:\n" + fn1b)
-      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$__pion_rtw2_box"), "wasm pos2_nested_chain:\n" + fn2)
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_box") && !fn1.contains("$__pion_rtw2_box"), "wasm pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_box") && !fn1b.contains("$__pion_rtw2_box"), "wasm pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_box") && !fn2.contains("$__pion_rtw2_box"), "wasm pos2_nested_chain:\n" + fn2)
       assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "wasm neg4_se_in_tuple must keep side effect:\n" + fn4)
     }
   }
@@ -23682,8 +23689,8 @@ test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
     let ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["ntl"], wasm).ssa
     let f3 = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_three(")
     let fe = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_esc(")
-    assert_true(f3.length() > 0 && !f3.contains("$pion_alloc") && f3.split("_box").length() == f3.split("stk_box").length(), "use_three must not heap-allocate K:\n" + f3)
-    assert_true(fe.length() > 0 && (fe.contains("$pion_alloc") || fe.contains("_box")), "use_esc must heap-allocate K:\n" + fe)
+    assert_true(f3.length() > 0 && !f3.contains("$pion_alloc") && !f3.contains("$pion_box") && f3.split("_box").length() == f3.split("stk_box").length(), "use_three must not heap-allocate K:\n" + f3)
+    assert_true(fe.length() > 0 && ((fe.contains("$pion_alloc") || fe.contains("$pion_box")) || fe.contains("_box")), "use_esc must heap-allocate K:\n" + fe)
   }
   // 4. `Array.insert` copies a flat `val struct` by value (like `push` / `set`); a non-flat
   //    element keeps the boxed value.
@@ -23733,8 +23740,8 @@ test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
       Ok(out) => {
         let fp = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_p(")
         let fb = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_big(")
-        assert_true(fp.length() > 0 && !fp.contains("$pion_alloc") && fp.split("_box").length() == fp.split("stk_box").length(), "sorted_p must not box P:\n" + fp)
-        assert_true(fb.length() > 0 && (fb.contains("$pion_alloc") || fb.contains("_box")), "sorted_big must box Big:\n" + fb)
+        assert_true(fp.length() > 0 && !fp.contains("$pion_alloc") && !fp.contains("$pion_box") && fp.split("_box").length() == fp.split("stk_box").length(), "sorted_p must not box P:\n" + fp)
+        assert_true(fb.length() > 0 && ((fb.contains("$pion_alloc") || fb.contains("$pion_box")) || fb.contains("_box")), "sorted_big must box Big:\n" + fb)
       }
     }
   }
@@ -24076,7 +24083,7 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     assert_true(c_ssa.contains("fn_make_vs__mono_Int(l %__sret"), c_ssa)
     let mut via_calls = 0
     let cg = j2_extract_fn(c_ssa, "fn_c_gen(")
-    assert_true(!cg.contains("$pion_alloc"), "generic result must stay on the stack:\n" + cg)
+    assert_true(!cg.contains("$pion_alloc") && !cg.contains("$pion_box"), "generic result must stay on the stack:\n" + cg)
     for ln in cg.split("\n") {
       if ln.contains("call $") && ln.contains("fn_via__mono_") {
         assert_true(ln.contains("(l %") && !ln.contains("=l call"), ln)
@@ -24093,7 +24100,7 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     for c in calls {
       assert_true(c.contains("(l %") && !c.contains("=l call"), "static impl calls must pass a sret buffer: " + c)
     }
-    assert_true(!cu.contains("$pion_alloc"), "c_use must not heap-allocate a Result:\n" + cu)
+    assert_true(!cu.contains("$pion_alloc") && !cu.contains("$pion_box"), "c_use must not heap-allocate a Result:\n" + cu)
     // A monomorphized `T::dec` agrees with the definition.
     let gen_calls : Array[String] = []
     for ln in v045_calls(c_ssa, "_dec(") {
@@ -24219,4 +24226,88 @@ test "e124: typed or annotated Mutex callback parameters lower without ICE" {
   assert_eq(cr.diagnostics.length(), 0)
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   assert_true(str_contains(ssa, "$pion_fn_entry("), ssa)
+}
+
+///|
+struct BoxCtorP5 {
+  a : Int
+  b : Int
+  c : Int
+  s : String
+  t : String
+}
+
+///|
+fn box_ctor_mk_p5(a : Int, s : String, t : String) -> BoxCtorP5 {
+  BoxCtorP5::{ a, b: a + 1, c: a + 2, s, t }
+}
+
+///|
+fn box_ctor_mk_clo(s : String, n : Int, t : String, u : String) -> () -> Int {
+  fn() -> Int { s.length() + n + t.length() + u.length() + "lit".length() }
+}
+
+///|
+test "native compact constructors: pion_box<n> sites, retain masks, fallbacks and runtime" {
+  let src =
+    #|struct P1 { a : Int }
+    #|struct P3 { a : Int, s : String, d : Double }
+    #|struct P6 { a : Int, b : Int, c : Int, d : Int, e : Int, f : Int }
+    #|enum Shape { Dot, Rect(Int, Int), Named(String) }
+    #|trait Area { fn area(self : Self) -> Int }
+    #|impl Area for P1 { fn area(self : P1) -> Int { self.a } }
+    #|pub fn mk_p1(a : Int) -> P1 { P1::{ a: a } }
+    #|pub fn mk_p3(a : Int, s : String) -> P3 { P3::{ a: a, s: s, d: 1.5 } }
+    #|pub fn mk_p6(a : Int) -> P6 { P6::{ a: a, b: a, c: a, d: a, e: a, f: a } }
+    #|pub fn mk_tup(a : Int, s : String) -> (Int, String, Int) { (a, s, 3) }
+    #|pub fn mk_rect(w : Int) -> Shape { Rect(w, w + 1) }
+    #|pub fn mk_named(s : String) -> Shape { Named(s) }
+    #|pub fn mk_dyn(a : Int) -> dyn Area { P1::{ a: a } }
+    #|pub fn mk_clo(s : String, n : Int, t : String, u : String) -> () -> Int {
+    #|  fn() -> Int { s.length() + n + t.length() + u.length() + "lit".length() }
+    #|}
+    #|pub fn main() -> Int {
+    #|  let c = mk_clo("a", 1, "bb", "ccc")
+    #|  let t = mk_tup(1, "x")
+    #|  mk_p1(1).a + mk_p3(2, "y").a + mk_p6(3).f + t.0 + c() + mk_dyn(4).area()
+    #|}
+  let cr = check_source_files_full("boxctor", ["boxctor.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let f = fn(name : String) -> String { qso_extract_fn(ssa, "$pion_fn_" + name) }
+  // One call per object: no `$pion_alloc_uninit`, no per-slot `storel` into it.
+  for name in ["mk_p1", "mk_p3", "mk_rect", "mk_named", "mk_dyn", "mk_clo"] {
+    let b = f(name)
+    assert_true(b.length() > 0 && b.contains("call $pion_box") && !b.contains("$pion_alloc_uninit"), name + ":\n" + b)
+  }
+  assert_true(f("mk_p1").contains("call $pion_box1(w 4, "), f("mk_p1"))
+  assert_true(t_has_alloc(f("mk_p3"), 24, 4100, 2), f("mk_p3"))
+  // A tuple returned by value stays in the caller's sret buffer.
+  assert_true(!f("mk_tup").contains("$pion_box") && !f("mk_tup").contains("$pion_alloc_uninit"), f("mk_tup"))
+  assert_true(f("mk_rect").contains("call $pion_box3(w 5, l "), f("mk_rect"))
+  assert_true(t_has_alloc(f("mk_named"), 16, 4101, 2), f("mk_named"))
+  assert_true(f("mk_dyn").contains("call $pion_box2(w 20, l ") && f("mk_dyn").contains("$pion_vtable_Area__P1"), f("mk_dyn"))
+  // Closure: tag 6, code pointer in slot 0, the three RC captures dropped (mask 0b11010) and
+  // retained where borrowed; the `"lit"` literal is no capture.
+  let clo = f("mk_clo")
+  assert_true(t_has_alloc(clo, 40, 4102, 26) && t_has_clo_box(clo), clo)
+  // 6 | 26 << 4 | 26 << 9: the three borrowed String captures are retained by the call.
+  assert_true(clo.contains("call $pion_box5(w 13734, "), clo)
+  assert_true(t_box_retains(clo) + clo.split("call $pion_rc_inc(").length() - 1 == 3, clo)
+  // A 6-slot struct keeps the allocation and stores.
+  assert_true(f("mk_p6").contains("call $pion_alloc_uninit(w 48, w 4, l 0)") && !f("mk_p6").contains("$pion_box"), f("mk_p6"))
+  // Wasm32 keeps its own helpers.
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(!wasm_ssa.contains("$pion_box"), "Wasm32 never calls the native constructors")
+  // Runtime (this test binary is built by the compiler under test).
+  let p = box_ctor_mk_p5(7, "s" + 1.to_string(), "t")
+  assert_eq(p.a + p.b + p.c, 24)
+  assert_eq(p.s + p.t, "s1t")
+  let k = "kk" + 2.to_string()
+  let c = box_ctor_mk_clo(k, 5, p.s, p.t)
+  assert_eq(c(), 3 + 5 + 2 + 1 + 3)
+  assert_eq(c(), 14)
+  let arr = [c, box_ctor_mk_clo("", 0, "", "")]
+  assert_eq(arr[0]() + arr[1](), 17)
+  assert_eq(k, "kk2")
 }

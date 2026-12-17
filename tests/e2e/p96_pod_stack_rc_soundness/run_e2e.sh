@@ -450,23 +450,23 @@ assert sv_raw != bv_raw, f"sv_mid and bv_mid must trace to distinct stack buffer
 
 for name in ("collect_one_push", "collect_one_assign"):
     b = fn_body(name)
-    assert "call $pion_alloc_uninit(w 8," in b, f"{name} must heap-allocate 1-field One"
+    assert "call $pion_alloc_uninit(w 8," in b or "call $pion_box1(" in b, f"{name} must heap-allocate 1-field One"
     assert "alloc8 32" not in b, f"{name} must NOT stack-promote 1-field One"
 
 for name in ("collect_plain_two_push", "collect_plain_two_assign", "collect_plain_two_fixed_assign"):
     b = fn_body(name)
-    assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate 2-field plain PlainTwo"
+    assert "call $pion_alloc_uninit(w 16," in b or "call $pion_box2(" in b, f"{name} must heap-allocate 2-field plain PlainTwo"
     assert "alloc8 16" not in b and "alloc8 40" not in b, f"{name} must NOT stack-promote 2-field plain PlainTwo"
 
 two_b = fn_body("collect_two_flat")
 # `let p = Two::{ .. }; xs.push(p)` stores the fields straight into the flat slot (no aggregate
 # at all); a stack-promoted headerless `alloc8 16` is also fine, a 24B header store is not.
 assert f"storel {(11 << 48) | (4 << 32) | 1}, " not in two_b, "collect_two_flat must not build a headered Two"
-assert "call $pion_alloc_uninit(w 16," not in two_b, "collect_two_flat must not heap-allocate Two"
+assert "call $pion_alloc_uninit(w 16," not in two_b and "call $pion_box2(" not in two_b, "collect_two_flat must not heap-allocate Two"
 
 for name in ("shadow_save_into", "shadow_save_is_into"):
     b = fn_body(name)
-    assert "call $pion_alloc_uninit(w 16," in b, f"{name} must heap-allocate Two when local `save` shadows top-level fn"
+    assert "call $pion_alloc_uninit(w 16," in b or "call $pion_box2(" in b, f"{name} must heap-allocate Two when local `save` shadows top-level fn"
     # `shadow_save_into` has no other 16 B stack aggregates, so `alloc8 16` must not appear;
     # `shadow_save_is_into` may legitimately stack-promote the non-escaping `Option::Some(closure)`
     # wrapper, so the heap-allocation check above guards `Two` there.
@@ -679,6 +679,9 @@ for ORD in 1 2; do
   test -n "$C5_SSA"
   python3 - "$C5_SSA" <<'PY5'
 import sys, re
+def box3_struct(st):
+    m = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_box3\(w (\d+)", st)
+    return m if m and int(m.group(2)) % 16 == 4 else None
 ssa = open(sys.argv[1]).read()
 m = re.search(r"function [^\n]*fn_keep_view\([^\n]*\)\s*\{(.*?)\n\}", ssa, re.S)
 assert m, "keep_view not found in SSA"
@@ -688,7 +691,8 @@ def trace_origin(fn_body, callee_substr, arg_idx):
     alloc_heap, alloc_stack, add24, stores, loads, copies = set(), set(), {}, {}, {}, {}
     for line in fn_body.splitlines():
         st = line.strip()
-        mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st)
+        mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st) or \
+            box3_struct(st)
         if mh: alloc_heap.add(mh.group(1)); continue
         ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:24|48)$", st)
         if ms8: alloc_stack.add(ms8.group(1)); continue
@@ -821,6 +825,9 @@ check_c6_ssa() {
   _want_safe="$3"
   python3 - "$_ssa_file" "$_label" "$_want_safe" <<'PY6'
 import sys, re
+def box3_struct(st):
+    m = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_box3\(w (\d+)", st)
+    return m if m and int(m.group(2)) % 16 == 4 else None
 ssa = open(sys.argv[1]).read()
 lbl = sys.argv[2]
 want_safe = sys.argv[3]
@@ -830,7 +837,8 @@ body = m.group(1)
 alloc_heap, alloc_stack, add24, stores, loads, copies = set(), set(), {}, {}, {}, {}
 for line in body.splitlines():
     st = line.strip()
-    mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st)
+    mh = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc_uninit\(w 24, w (?:4|4100),", st) or \
+        box3_struct(st)
     if mh: alloc_heap.add(mh.group(1)); continue
     ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:24|48)$", st)
     if ms8: alloc_stack.add(ms8.group(1)); continue
@@ -1192,6 +1200,7 @@ def fn_b(name):
 
 def trace_enum_payload_and_peek(body, peek_sub):
     alloc_heap24, alloc_heap16, alloc_enum, alloc_stack = set(), set(), set(), set()
+    box_enum_payload = []
     add24, add8, stores, loads, copies = {}, {}, {}, {}, {}
     ret_regs = []
     for line in body.splitlines():
@@ -1202,6 +1211,15 @@ def trace_enum_payload_and_peek(body, peek_sub):
         if m16: alloc_heap16.add(m16.group(1)); continue
         me = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_alloc(?:_uninit)?\(w \d+, w (?:5|4101),", st)
         if me: alloc_enum.add(me.group(1)); continue
+        # Compact constructor `$pion_box<n>(w tag | drop << 4 | retains << 9, l slot0, ...)`.
+        mb = re.match(r"^(%\S+)\s*=l\s+call\s+\$pion_box(\d)\(w (\d+)((?:, l \S+?)*)\)$", st)
+        if mb:
+            n, tag = int(mb.group(2)), int(mb.group(3)) % 16
+            args = [a.split()[-1] for a in mb.group(4).split(",") if a.strip()]
+            if tag == 4 and n == 3: alloc_heap24.add(mb.group(1))
+            if tag == 4 and n == 2: alloc_heap16.add(mb.group(1))
+            if tag == 5 and len(args) > 1: box_enum_payload.append(args[1])
+            continue
         ms8 = re.match(r"^(%\S+)\s*=l\s+alloc8\s+(?:16|24|40|48)$", st)
         if ms8: alloc_stack.add(ms8.group(1)); continue
         ma = re.match(r"^(%\S+)\s*=l\s+add\s+(%\S+),\s*24$", st)
@@ -1239,6 +1257,10 @@ def trace_enum_payload_and_peek(body, peek_sub):
                 o = origin(stored_val)
                 if o != "unknown":
                     enum_payload_orig = o
+    for stored_val in box_enum_payload:
+        o = origin(stored_val)
+        if o != "unknown":
+            enum_payload_orig = o
     # Trace direct return value (for null-niche Option[StrView])
     ret_orig = "unknown"
     for rr in ret_regs:

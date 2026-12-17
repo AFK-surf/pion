@@ -1388,11 +1388,18 @@ ssa = open(sys.argv[1]).read()
 assert "$pion_drop_struct_" not in ssa, "unexpected $pion_drop_struct_*"
 assert "$pion_drop_slots_" not in ssa, "unexpected $pion_drop_slots_*"
 assert "$pion_drop_enum_" not in ssa, "unexpected $pion_drop_enum_*"
-assert re.search(r"\$pion_alloc_uninit\(w 24, w 5, l 0\)", ssa), "Rect(i, k) must allocate with drop_fn 0"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 4100, l 3\)", ssa), "Pair must use DROP_MASK 3"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 4101, l 3\)", ssa), "Node must use DROP_MASK 3"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 4101, l 2\)", ssa), "Msg::Text must use DROP_MASK 2"
-assert re.search(r"\$pion_alloc_uninit\(w 16, w 5, l 0\)", ssa), "Msg::Ping must allocate with drop_fn 0"
+# `$pion_alloc_uninit(w size, w tag_flags, l drop)` or its compact constructor
+# `$pion_box<size / 8>(w tag | drop << 4 | retains << 9, ...)`.
+def has_alloc(size, tag_flags, drop):
+    if f"$pion_alloc_uninit(w {size}, w {tag_flags}, l {drop})" in ssa:
+        return True
+    want = (tag_flags & 15) | ((drop if tag_flags & 4096 else 0) << 4)
+    return any(int(m) % 512 == want for m in re.findall(rf"\$pion_box{size // 8}\(w (\d+)", ssa))
+assert has_alloc(24, 5, 0), "Rect(i, k) must allocate with drop_fn 0"
+assert has_alloc(16, 4100, 3), "Pair must use DROP_MASK 3"
+assert has_alloc(16, 4101, 3), "Node must use DROP_MASK 3"
+assert has_alloc(16, 4101, 2), "Msg::Text must use DROP_MASK 2"
+assert has_alloc(16, 5, 0), "Msg::Ping must allocate with drop_fn 0"
 SSA_EOF
 echo "p89 aa3 SSA audit -> OK"
 # Cross-package: app-local Pair / RC-free Shape next to aa3lib's LPair, LMsg
@@ -1545,9 +1552,13 @@ assert w and w[0][0] == str(8 * 4018), f"wide alloc {w}"
 drop_name = w[0][1].replace("$pion_ops_slots_", "$pion_drop_slots_")
 helper = re.search(r"function \$" + re.escape(drop_name[1:]) + r"\(l %p\) \{.*?\n\}", ssa, re.S).group(0)
 assert helper.count("call $pion_rc_dec(") == 1 and "add %p, 32128\n" in helper, helper[:300]
-assert "(w 8, w 4100, l 1)" in fn("keep"), "shadowed None : String must keep DROP_MASK 1"
-assert "(w 8, w 4100, l 1)" in fn("keep_opt"), "shadowed None : Option[String] must keep DROP_MASK 1"
-assert "(w 8, w 4, l 0)" in fn("real_none"), "Option::None literal keeps the static-null fast path"
+# `(w 8, w tag_flags, l drop)` or the compact `$pion_box1(w tag | drop << 4 | retains << 9`.
+def alloc8(body, tag_flags, drop):
+    want = (tag_flags & 15) | ((drop if tag_flags & 4096 else 0) << 4)
+    return f"(w 8, w {tag_flags}, l {drop})" in body or any(int(m) % 512 == want for m in re.findall(r"\$pion_box1\(w (\d+)", body))
+assert alloc8(fn("keep"), 4100, 1), "shadowed None : String must keep DROP_MASK 1"
+assert alloc8(fn("keep_opt"), 4100, 1), "shadowed None : Option[String] must keep DROP_MASK 1"
+assert alloc8(fn("real_none"), 4, 0), "Option::None literal keeps the static-null fast path"
 print("longest symbol", longest, "wide ops", w[0][1])
 SSA_EOF
 OUT_WIDE_DEV=$("$TMP_DIR/aa3_wide_dev")
