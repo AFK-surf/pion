@@ -8912,6 +8912,9 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
 #ifdef PION_TEST_SCOPE_REAP_HOOK
     const int warmup_rounds = 30;
     size_t pages_warm = 0;
+    /* Pages are thread-owned: main and the 2 workers each keep one page per
+     * size class they use (6), which the churn may only reach after warmup. */
+    const size_t pages_floor = 3u * 6u;
 #endif
     for (int r = 0; r < total_rounds; r++) {
         void *sc = pion_scope_begin();
@@ -8950,7 +8953,8 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
         if (r + 1 == warmup_rounds) {
             pages_warm = pion_test_slab_vm_page_count();
         } else if (r + 1 > warmup_rounds && (r + 1) % 1000 == 0) {
-            assert(pion_test_slab_vm_page_count() <= pages_warm + 4u);
+            size_t pages_now = pion_test_slab_vm_page_count();
+            assert(pages_now <= pages_warm + 4u || pages_now <= pages_floor + 4u);
         }
 #endif
     }
@@ -8959,7 +8963,7 @@ static void test_mt_slab_short_lived_bounded(int total_rounds) {
     printf("[INFO] mt_slab_short_lived_bounded (%d rounds x 2 workers, no trim): pages@%d=%zu pages@%d=%zu\n",
            total_rounds, warmup_rounds, pages_warm, total_rounds, pages_end);
     fflush(stdout);
-    assert(pages_end <= pages_warm + 4u);
+    assert(pages_end <= pages_warm + 4u || pages_end <= pages_floor + 4u);
 #endif
     pion_rc_dec(ch);
     pion_rt_trim();
@@ -10640,6 +10644,127 @@ static void stats_race_wait_reads(int n) {
     }
 }
 
+/* Thread-owned slab pages: a thread never hands out slots of a page another
+ * live thread owns, even after it frees that thread's (frozen) objects;
+ * pages of exited threads are reclaimed; trim_pending_threads (stats slot
+ * 13) drops once a parked thread blocks again. */
+enum { TOP_N = 3000 };
+static void *g_top_p[TOP_N];
+static uintptr_t g_top_pages[TOP_N];
+static void *g_top_ch1, *g_top_ch2;
+static int g_top_vm;
+static _Atomic(int) g_top_trim_ready, g_top_trim_go;
+
+static int top_page_of_p(uintptr_t page) {
+    for (int i = 0; i < TOP_N; i++) {
+        if (g_top_pages[i] == page) return 1;
+    }
+    return 0;
+}
+
+static void top_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+static void top_owner_worker(void *env) {
+    (void)env;
+    for (int i = 0; i < TOP_N; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(24u, PION_TAG_STRUCT, NULL); /* 48 B slots */
+        p[0] = 0x70700000u + (uint64_t)i;
+        pion_rc_freeze(p);
+        g_top_p[i] = p;
+        g_top_pages[i] = (uintptr_t)p & ~(uintptr_t)65535u;
+    }
+    assert(pion_chan_send(g_top_ch1, 1) == 1);
+    int64_t v = 0;
+    assert(pion_chan_recv(g_top_ch2, &v) == 1); /* alive while the other thread allocates */
+    /* Park outside any blocking call (which would flush) across the other
+     * thread's trim and its pending count. */
+    atomic_store(&g_top_trim_ready, 1);
+    while (!atomic_load(&g_top_trim_go)) top_yield();
+    assert(pion_chan_recv(g_top_ch2, &v) == 1); /* blocks: flushes on the way */
+}
+
+static void top_other_worker(void *env) {
+    (void)env;
+    int vm = g_top_vm;
+    int64_t v = 0;
+    assert(pion_chan_recv(g_top_ch1, &v) == 1 && v == 1);
+    for (int i = 0; i < TOP_N; i++) {
+        assert(((uint64_t *)g_top_p[i])[0] == 0x70700000u + (uint64_t)i);
+        pion_rc_dec(g_top_p[i]); /* frozen: remote frees back to the owner's pages */
+    }
+    static void *mine[TOP_N];
+    int on_owner_pages = 0;
+    for (int i = 0; i < TOP_N; i++) {
+        uint64_t *p = (uint64_t *)pion_alloc(24u, PION_TAG_STRUCT, NULL);
+        p[0] = 0x71710000u + (uint64_t)i;
+        mine[i] = p;
+        on_owner_pages += top_page_of_p((uintptr_t)p & ~(uintptr_t)65535u);
+    }
+    /* The owner is alive: none of its pages may serve this thread. */
+    if (vm) assert(on_owner_pages == 0);
+    for (int i = 0; i < TOP_N; i++) {
+        assert(((uint64_t *)mine[i])[0] == 0x71710000u + (uint64_t)i);
+        pion_rc_dec(mine[i]);
+    }
+    assert(pion_chan_send(g_top_ch2, 1) == 1);
+    while (!atomic_load(&g_top_trim_ready)) top_yield();
+    /* The owner is parked outside the allocator: the trim marks it pending. */
+    int64_t st[14];
+    pion_rt_trim();
+    pion_rt_allocator_stats(st, 14);
+    int64_t pending = st[13];
+    if (vm) assert(pending >= 1 && pending <= st[5]);
+    atomic_store(&g_top_trim_go, 1);
+    /* Before it blocks in its channel wait the owner flushes (pion_slab_idle). */
+    for (long spin = 0; vm && spin < 100000000L; spin++) {
+        pion_rt_allocator_stats(st, 14);
+        if (st[13] < pending) break;
+        top_yield();
+    }
+    if (vm) assert(st[13] < pending);
+    assert(pion_chan_send(g_top_ch2, 3) == 1);
+}
+
+static void test_mt_slab_thread_owned_pages(void) {
+    int64_t st[14];
+    pion_rt_trim();
+    pion_rt_allocator_stats(st, 14);
+    g_top_vm = st[1] == 65536;
+    atomic_store(&g_top_trim_ready, 0);
+    atomic_store(&g_top_trim_go, 0);
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    size_t pages_base = pion_test_slab_vm_page_count();
+#endif
+    g_top_ch1 = pion_chan_new(4, 0);
+    g_top_ch2 = pion_chan_new(4, 0);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, top_owner_worker, NULL);
+    pion_scope_spawn(sc, top_other_worker, NULL);
+    pion_scope_end(sc);
+    pion_rc_dec(g_top_ch1);
+    pion_rc_dec(g_top_ch2);
+    /* Both threads exited: their pages became orphans (never pointing at a
+     * dead thread) and a trim unmaps the emptied ones. */
+    pion_rt_trim();
+#ifdef PION_TEST_SCOPE_REAP_HOOK
+    assert(pion_test_slab_vm_page_count() <= pages_base);
+#endif
+    /* Orphans are adopted: allocation keeps working on every class. */
+    for (int c = 0; c < 6; c++) {
+        uint64_t *p = (uint64_t *)pion_alloc(g_slab_short_payloads[c], PION_TAG_STRUCT, NULL);
+        p[0] = 0x7272u + (uint64_t)c;
+        assert(p[0] == 0x7272u + (uint64_t)c);
+        pion_rc_dec(p);
+    }
+    printf("[PASS] mt_slab_thread_owned_pages (no cross-thread page reuse, exit orphaning, trim_pending_threads)\n");
+}
+
 static void test_mt_allocator_stats_concurrent_race(void) {
     atomic_store_explicit(&g_stats_race_stop, 0, memory_order_relaxed);
     atomic_store_explicit(&g_stats_race_reads, 0, memory_order_relaxed);
@@ -11212,7 +11337,9 @@ static void test_slab_remote_bounded_pop(int report_only) {
     int64_t st_pub[7] = {0};
     pion_rt_allocator_stats(st_pub, 7);
     if (has_slab_vm) {
-        assert(st_pub[3] >= 1);
+        /* Thread-owned pages: the trim routed every free slot back to its
+         * page, so no shared remote list is left. */
+        assert(st_pub[3] == 0);
     }
 
     g_bpop_a = (SlabBoundedPopCtx){ a_ready, a_exit, g_bpop_prod.target_page, 0, NULL };
@@ -11244,10 +11371,10 @@ static void test_slab_remote_bounded_pop(int report_only) {
     pion_rt_allocator_stats(st_end, 7);
 
     if (has_slab_vm && !report_only) {
-        assert(a_page == g_bpop_prod.target_page);
-        assert(st_after_a[3] >= 1);
-        assert(g_bpop_b.on_target == 224);
-        assert(st_after_b[0] <= st_after_a[0]);
+        /* The producer is alive: its page (free slots included) is never
+         * handed out to A or B; once everyone exits a trim unmaps it all. */
+        assert(a_page != g_bpop_prod.target_page);
+        assert(g_bpop_b.on_target == 0);
         assert(st_end[0] <= st_base[0] + 1);
     }
     printf("[PASS] slab_remote_bounded_pop (vm=%d a_on_target=%d on_target=%" PRId64 "/224 remote_after_a=%" PRId64 " mapped_a=%" PRId64 " mapped_b=%" PRId64 " mapped_end=%" PRId64 " base=%" PRId64 ")\n",
@@ -11493,8 +11620,11 @@ static void test_slab_most_full_first_compaction(int report_only) {
     if (has_slab_vm && !report_only) {
         /* 1239 live objects (682 x 56B [24B hdr + 32B payload] + 557 x 120B [24B hdr + 96B payload])
          * across 8 workers and 60 cross-thread churn rounds must pack densely instead of
-         * amplifying into dozens of ghost pages, and must reclaim cleanly once freed. */
-        assert(delta_pinned_pages <= 16);
+         * amplifying into dozens of ghost pages, and must reclaim cleanly once freed. Pages
+         * are thread-owned, so each worker keeps its own page per class (a floor of
+         * 2 * SLAB_COMPACT_WORKERS pages) and cross-thread frees never refill another
+         * worker's holes. */
+        assert(delta_pinned_pages <= 2 * SLAB_COMPACT_WORKERS + 4);
         assert(delta_pinned_remote <= 24);
         assert(st_after[0] <= st_base[0] + 1);
     }
@@ -12903,6 +13033,7 @@ int main(int argc, char **argv) {
             test_mt_slab_short_lived_bounded(300);
             test_mt_slab_partial_trim_race();
             test_mt_trim_epoch_and_allocator_stats();
+            test_mt_slab_thread_owned_pages();
             test_mt_allocator_stats_concurrent_race();
             return 0;
         } else if (strcmp(argv[i], "--slab-subpage") == 0) {
@@ -13025,6 +13156,7 @@ int main(int argc, char **argv) {
     test_rc_owner_cross_thread(argv[0]);
     test_zero_copy_fs_read_and_chan_closed(argc, argv);
     test_mt_trim_epoch_and_allocator_stats();
+    test_mt_slab_thread_owned_pages();
     test_mt_allocator_stats_concurrent_race();
     test_allocator_live_and_large_stats();
     test_mt_tp_cache_churn();
