@@ -1,0 +1,111 @@
+///|
+pub enum RcDep {
+  QuoteInclude(String)
+  AngleInclude(String)
+  ResourceFile(String)
+}
+
+///|
+/// Split only outside literals. Block comments can span physical lines.
+fn rc_tokens(line : String, block : Array[Bool]) -> Option[Array[String]] {
+  let words : Array[String] = []
+  let mut i = if starts_with_str(line, "\xEF\xBB\xBF") { 3 } else { 0 }
+  let n = line.length()
+  while i < n {
+    let c = str_code_at(line, i)
+    let next = if i + 1 < n { str_code_at(line, i + 1) } else { -1 }
+    if block[0] {
+      if c == 42 && next == 47 {
+        block[0] = false
+        i = i + 1
+      }
+    } else if c == 47 && next == 47 {
+      break
+    } else if c == 47 && next == 42 {
+      block[0] = true
+      i = i + 1
+    } else if c == 34 || (c == 60 && words.length() == 2 && words[1] == "include") {
+      let stop = if c == 34 { 34 } else { 62 }
+      let start = i
+      i = i + 1
+      while i < n && str_code_at(line, i) != stop {
+        if c == 34 && str_code_at(line, i) == 92 { i = i + 1 }
+        i = i + 1
+      }
+      if i >= n { return None }
+      words.push(slice_str(line, start, i + 1))
+    } else if c > 32 {
+      let start = i
+      if c != 35 && c != 47 && c != 123 && c != 125 && c != 60 {
+        while i + 1 < n {
+          let b = str_code_at(line, i + 1)
+          if b <= 32 || b == 34 || b == 47 || b == 123 || b == 125 || b == 60 { break }
+          i = i + 1
+        }
+      }
+      words.push(pkg_ascii_lower(slice_str(line, start, i + 1)))
+    }
+    i = i + 1
+  }
+  Some(words)
+}
+
+///|
+/// Treat every unknown top-level resource type as potentially file-backed.
+/// Without a literal filename we must run the real resource compiler.
+pub fn rc_extract_deps(src : String) -> Option[Array[RcDep]] {
+  if src.contains("\x00") { return None }
+  let deps : Array[RcDep] = []
+  let block = [false]
+  let mut depth = 0
+  let metadata = ["language", "fileversion", "productversion", "fileflagsmask", "fileflags",
+    "fileos", "filetype", "filesubtype", "characteristics", "version", "caption", "font",
+    "style", "exstyle", "class", "stringtable"]
+  let blocks = ["versioninfo", "dialog", "dialogex", "menu", "menuex", "accelerators",
+    "popup", "stringtable", "designinfo", "toolbar", "textinclude", "dlginit"]
+  for line in split_lines(src) {
+    if pkg_ends_with(prof_trim_ws(line), "\\") { return None }
+    let w = match rc_tokens(line, block) {
+      Some(tokens) => tokens
+      None => return None
+    }
+    let n = w.length()
+    if n == 0 { continue }
+    let lit = w[n - 1]
+    if w[0] == "#" {
+      if n < 2 || w[1] != "include" { continue }
+      if n != 3 || lit.length() < 3 { return None }
+      let path = slice_str(lit, 1, lit.length() - 1).replace("\\", "/")
+      if starts_with_str(lit, "<") && pkg_ends_with(lit, ">") && !path.contains("<") {
+        deps.push(AngleInclude(path))
+      } else if starts_with_str(lit, "\"") && pkg_ends_with(lit, "\"") {
+        deps.push(QuoteInclude(path))
+      } else { return None }
+      continue
+    }
+    let mut inside = depth > 0
+    for token in w {
+      if token == "begin" || token == "{" {
+        depth = depth + 1
+        inside = true
+      } else if token == "end" || token == "}" {
+        depth = depth - 1
+        if depth < 0 { return None }
+      }
+    }
+    if inside { continue }
+    let include = w[0] == "rcinclude"
+    if include {
+      if n != 2 { return None }
+    } else {
+      if str_arr_contains(metadata, w[0]) || (n >= 2 && str_arr_contains(blocks, w[1])) { continue }
+      if n < 3 { return None }
+    }
+    if lit.length() < 3 || !starts_with_str(lit, "\"") || !pkg_ends_with(lit, "\"") { return None }
+    let path = slice_str(lit, 1, lit.length() - 1).replace("\\\\", "/")
+    if path.contains("\\") || path.contains("\"") { return None }
+    if include { deps.push(QuoteInclude(path)) } else { deps.push(ResourceFile(path)) }
+  }
+  if depth != 0 || block[0] { return None }
+  Some(deps)
+}

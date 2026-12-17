@@ -1,0 +1,71 @@
+///|
+test "RC literal includes, resource types and path escaping" {
+  let src =
+    #|/* #include "ignored.h"
+    #| */ # include "sub\a.h" // ICON "missing.ico"
+    #|#include <local.h>
+    #|#include <windows.h>
+    #|RCINCLUDE "other.rc"
+    #|CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "sub/app.manifest"
+    #|1 MYTYPE "sub/a.bin"
+    #|1 "MYTYPE" "sub/a.bin"
+    #|2 RT_RCDATA "sub/b.bin"
+    #|3 ICON "..\\assets\\app.ico"
+    #|4 24 "sub/app manifest"
+  let deps = rc_extract_deps(src).unwrap_or([])
+  let actual : Array[String] = []
+  for dep in deps {
+    match dep {
+      QuoteInclude(p) => actual.push("quote " + p)
+      AngleInclude(p) => actual.push("angle " + p)
+      ResourceFile(p) => actual.push("file " + p)
+    }
+  }
+  assert_eq(actual, [
+    "quote sub/a.h", "angle local.h", "angle windows.h", "quote other.rc",
+    "file sub/app.manifest", "file sub/a.bin", "file sub/a.bin", "file sub/b.bin",
+    "file ../assets/app.ico", "file sub/app manifest",
+  ])
+}
+
+///|
+test "RC inline blocks skip values but keep nested includes" {
+  let src =
+    #|#pragma code_page(65001)
+    #|1 VERSIONINFO
+    #|FILEVERSION 1,0,0,0
+    #|BEGIN
+    #|  BLOCK "StringFileInfo"
+    #|  BEGIN
+    #|    VALUE "FileVersion", "1.0"
+    #|  END
+    #|END
+    #|4 RCDATA PRELOAD BEGIN
+    #|  1,2
+    #|END
+    #|4 RCDATA { 1, 2 }
+    #|STRINGTABLE {
+    #|  1 "escaped \" // /* BEGIN"
+    #|  #include "strings.h"
+    #|}
+  let deps = rc_extract_deps(src).unwrap_or([])
+  assert_eq(deps.length(), 1)
+  match deps[0] {
+    QuoteInclude(path) => assert_eq(path, "strings.h")
+    _ => panic()
+  }
+}
+
+///|
+test "RC ambiguous inputs bypass caching" {
+  for src in [
+    "#include MACRO", "#include <bad", "#include <>", "#include \"x\" extra",
+    "RCINCLUDE OTHER", "1 ICON MY_ICON", "1 MYTYPE MY_VAL", "1 ICON \"a\\tb\"",
+    "BEGIN", "END", "END\nBEGIN", "4 RCDATA {1", "/* unfinished", "unknown",
+  ] {
+    match rc_extract_deps(src) {
+      Some(_) => abort(src)
+      None => ()
+    }
+  }
+}
