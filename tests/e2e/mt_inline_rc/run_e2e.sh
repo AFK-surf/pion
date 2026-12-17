@@ -13,7 +13,7 @@
 #   dev (no inline RC) == release output (deterministic), release SSA shape,
 #   and release objects under ASan + LSan and TSan.
 # `mt_immortal.pion`: a site whose `owner_tid` misses checks `PION_FLAG_IMMORTAL`
-#   before `pion_mt_flag`, so in MT string literals, `None` and unit variants
+#   before calling the runtime, so in MT string literals, `None` and unit variants
 #   loaded from memory never call `pion_rc_inc` / `pion_rc_dec` (counted through
 #   GNU ld `--wrap` where available), while frozen non-immortal records still
 #   do; dev == release, SSA block order, ASan + LSan and TSan.
@@ -77,8 +77,8 @@ IMM_OUT="$("$TMP_DIR/imm_dev")"
 [ "$IMM_OUT" = "$IMM_EXPECTED" ] || { echo "FAIL: mt_immortal dev output '$IMM_OUT'" >&2; exit 1; }
 IMM_OUT="$("$TMP_DIR/imm_rel")"
 [ "$IMM_OUT" = "$IMM_EXPECTED" ] || { echo "FAIL: mt_immortal release output '$IMM_OUT'" >&2; exit 1; }
-# Every expanded site of the five loops: miss -> immortal check -> end, and only
-# then pion_mt_flag (-> slow call, else the frozen shared_rc fast block).
+# Every expanded site of the five loops: miss -> immortal check -> end, else the
+# runtime call (which owns frozen shared_rc); no site loads pion_mt_flag.
 for FN in word_loop lit_loop opt_loop mode_loop frozen_loop; do
   BODY="$(FN_HEAD="\$pion_fn_$FN(" awk 'index($0, "function") && index($0, ENVIRON["FN_HEAD"]) {f=1} f{print} f && /^}/{exit}' "$TMP_DIR/imm.ssa")"
   NSITE="$(printf '%s\n' "$BODY" | grep -cE '^@_rc[id]_miss_[0-9]+$' || true)"
@@ -88,15 +88,14 @@ for FN in word_loop lit_loop opt_loop mode_loop frozen_loop; do
     want == 1 { want = (index($0, "%_rc" k "_fa_" id " =l add ") && index($0, ", -10")) ? 2 : 0; next }
     want == 2 { want = (index($0, "%_rc" k "_fl_" id " =w loaduh %_rc" k "_fa_" id)) ? 3 : 0; next }
     want == 3 { want = (index($0, "%_rc" k "_im_" id " =w and %_rc" k "_fl_" id ", 2")) ? 4 : 0; next }
-    want == 4 { if ($0 == "    jnz %_rc" k "_im_" id ", @_rc" k "_end_" id ", @_rc" k "_shr_" id) n++; want = 0; next }
+    want == 4 { if ($0 == "    jnz %_rc" k "_im_" id ", @_rc" k "_end_" id ", @_rc" k "_slow_" id) n++; want = 0; next }
     END { print n + 0 }')"
   [ "$NIMM" = "$NSITE" ] || { echo "FAIL: $FN: $NIMM of $NSITE miss blocks start with the immortal check" >&2; printf '%s\n' "$BODY" >&2; exit 1; }
-  NMT="$(printf '%s\n' "$BODY" | grep -cE '^    %_rc[id]_mt_[0-9]+ =w loaduw \$pion_mt_flag$' || true)"
-  NSHR="$(printf '%s\n' "$BODY" | awk '/^@_rc[id]_shr_[0-9]+$/ {getline; if ($0 ~ /^    %_rc[id]_mt_[0-9]+ =w loaduw \$pion_mt_flag$/) n++} END {print n + 0}')"
-  [ "$NMT" = "$NSITE" ] && [ "$NSHR" = "$NSITE" ] || {
-    echo "FAIL: $FN: pion_mt_flag must be read only after the immortal check ($NMT loads, $NSHR in @_rc*_shr_, $NSITE sites)" >&2; exit 1; }
+  NMT="$(printf '%s\n' "$BODY" | grep -c 'loaduw \$pion_mt_flag$' || true)"
+  [ "$NMT" = 1 ] || {
+    echo "FAIL: $FN: pion_mt_flag must be loaded once, by the %_rc_tid prologue ($NMT loads, $NSITE sites)" >&2; exit 1; }
 done
-echo "  mt_immortal dev == release: $IMM_OUT; miss -> immortal -> pion_mt_flag order (OK)"
+echo "  mt_immortal dev == release: $IMM_OUT; miss -> immortal -> end / runtime call (OK)"
 
 # Count the runtime calls of the release object (GNU ld `--wrap`; other linkers
 # skip): MT immortal traffic stays inline (~216k calls before the immortal

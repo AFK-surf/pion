@@ -2842,31 +2842,32 @@ test "p30d_inline_native_rc_ssa_phi_and_immortal" {
     ),
     out,
   )
-  // Dynamic RC inc/dec must expand with owner_tid == %_rc_tid, then (miss only) the
-  // PION_FLAG_IMMORTAL check straight to the end (no call, no pion_mt_flag load), then
-  // pion_mt_flag (MT -> slow call, ST -> frozen shared_rc) + phi(-20/-16), and leave the
-  // zero drop to pion_rc_dec.
+  // Dynamic RC inc/dec must expand with owner_tid == %_rc_tid -> a fast block that
+  // reads and writes local_rc at -20 directly (no phi, no shared_rc slot); a miss
+  // checks PION_FLAG_IMMORTAL straight to the end (no call), else calls the runtime
+  // (no pion_mt_flag load in the site), and the zero drop is left to pion_rc_dec.
   assert_true(out.contains("%_rci_hit_0 =w ceqw %_rci_ot_0, %_rc_tid"), out)
   assert_true(
     out.contains(
-      "jnz %_rci_hit_0, @_rci_fast_0, @_rci_miss_0\n@_rci_miss_0\n    %_rci_fa_0 =l add %x, -10\n    %_rci_fl_0 =w loaduh %_rci_fa_0\n    %_rci_im_0 =w and %_rci_fl_0, 2\n    jnz %_rci_im_0, @_rci_end_0, @_rci_shr_0\n@_rci_shr_0\n    %_rci_mt_0 =w loaduw $pion_mt_flag\n    %_rci_sa_0 =l add %x, -16\n    jnz %_rci_mt_0, @_rci_slow_0, @_rci_fast_0\n@_rci_fast_0\n",
+      "jnz %_rci_hit_0, @_rci_fast_0, @_rci_miss_0\n@_rci_fast_0\n    %_rci_la_0 =l add %x, -20\n    %_rci_rc_0 =w loaduw %_rci_la_0\n    %_rci_r1_0 =w add %_rci_rc_0, 1\n    storew %_rci_r1_0, %_rci_la_0\n    jmp @_rci_end_0\n@_rci_miss_0\n    %_rci_fa_0 =l add %x, -10\n    %_rci_fl_0 =w loaduh %_rci_fa_0\n    %_rci_im_0 =w and %_rci_fl_0, 2\n    jnz %_rci_im_0, @_rci_end_0, @_rci_slow_0\n@_rci_slow_0\n    call $pion_rc_inc(l %x)\n@_rci_end_0\n",
     ),
     out,
   )
   assert_true(
     out.contains(
-      "jnz %_rcd_hit_1, @_rcd_fast_1, @_rcd_miss_1\n@_rcd_miss_1\n    %_rcd_fa_1 =l add %x, -10\n    %_rcd_fl_1 =w loaduh %_rcd_fa_1\n    %_rcd_im_1 =w and %_rcd_fl_1, 2\n    jnz %_rcd_im_1, @_rcd_end_1, @_rcd_shr_1\n@_rcd_shr_1\n    %_rcd_mt_1 =w loaduw $pion_mt_flag\n    %_rcd_sa_1 =l add %x, -16\n    jnz %_rcd_mt_1, @_rcd_slow_1, @_rcd_fast_1\n@_rcd_fast_1\n",
+      "jnz %_rcd_hit_1, @_rcd_fast_1, @_rcd_miss_1\n@_rcd_fast_1\n    %_rcd_la_1 =l add %x, -20\n    %_rcd_rc_1 =w loaduw %_rcd_la_1\n    %_rcd_r1_1 =w sub %_rcd_rc_1, 1\n    jnz %_rcd_r1_1, @_rcd_st_1, @_rcd_slow_1\n@_rcd_st_1\n    storew %_rcd_r1_1, %_rcd_la_1\n    jmp @_rcd_end_1\n@_rcd_miss_1\n    %_rcd_fa_1 =l add %x, -10\n    %_rcd_fl_1 =w loaduh %_rcd_fa_1\n    %_rcd_im_1 =w and %_rcd_fl_1, 2\n    jnz %_rcd_im_1, @_rcd_end_1, @_rcd_slow_1\n@_rcd_slow_1\n    call $pion_rc_dec(l %x)\n@_rcd_end_1\n",
     ),
     out,
   )
   assert_true(out.contains("%_rcd_hit_1 =w ceqw %_rcd_ot_1, %_rc_tid"), out)
   assert_true(out.contains("add %x, -24"), out)
-  assert_true(out.contains("add %x, -10"), out)
-  assert_true(out.contains("add %x, -20"), out)
-  assert_true(out.contains("add %x, -16"), out)
-  assert_true(out.contains("%_rci_ra_0 =l phi @_rci_nn_0 %_rci_la_0, @_rci_shr_0 %_rci_sa_0"), out)
-  assert_true(out.contains("%_rcd_ra_1 =l phi @_rcd_nn_1 %_rcd_la_1, @_rcd_shr_1 %_rcd_sa_1"), out)
-  assert_true(out.contains("jnz %_rcd_r1_1, @_rcd_st_1, @_rcd_slow_1\n@_rcd_st_1\n    storew %_rcd_r1_1, %_rcd_ra_1\n"), out)
+  // One pion_mt_flag load per function (the prologue), none per site; no shared_rc
+  // (-16) slot and no phi inside a site.
+  assert_eq(out.split("loaduw $pion_mt_flag").length(), 2)
+  assert_eq(out.contains("add %x, -16"), false)
+  assert_eq(out.contains("_shr_"), false)
+  assert_eq(out.contains("%_rci_ra_"), false)
+  assert_eq(out.contains("%_rcd_ra_"), false)
   assert_eq(out.contains("pion_destroy_obj"), false)
   // Phi predecessor labels @b1 and @b10 must be remapped cleanly without prefix collision
   assert_true(out.contains("%res =l phi @_rci_end_0 %x, @_rcd_end_1 %lit"), out)
@@ -3007,17 +3008,16 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
 
   // 4. Exact Int64 product budget boundary (inside a loop so selective inline_rc selects all K blocks):
   // For K loop blocks with 1 inc + storel + 1 dec, 2 params, plus @start and @done,
-  // each inc site adding 6 blocks + 13 temps, each dec site 7 blocks + 13 temps,
+  // each inc site adding 5 blocks + 10 temps, each dec site 6 blocks + 10 temps,
   // and the `%_rc_tid` prologue 3 blocks + 3 temps:
-  //   est_blk = (2 + K) + 3 + 13*K = 5 + 14*K
-  //   est_tmp = 2 + 3 + 13*(2*K) = 5 + 26*K
-  //   K = 858 -> 12017 * 22313 = 268,135,321 <= 268,435,456 (expands)
-  //   K = 859 -> 12031 * 22339 = 268,760,509 >  268,435,456 (skips; the old
-  //   12-temps-per-site formula without the prologue would wrongly expand it)
+  //   est_blk = (2 + K) + 3 + 11*K = 5 + 12*K
+  //   est_tmp = 2 + 3 + 10*(2*K) = 5 + 20*K
+  //   K = 1057 -> 12689 * 21145 = 268,308,905 <= 268,435,456 (expands)
+  //   K = 1058 -> 12701 * 21165 = 268,816,665 >  268,435,456 (skips)
   let under_sb = StringBuilder()
   under_sb.write_string("export function w $under(l %x, l %p) {\n@start\n")
   let mut bi = 0
-  while bi < 858 {
+  while bi < 1057 {
     under_sb.write_string("@b")
     under_sb.write_string(bi.to_string())
     under_sb.write_string("\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
@@ -3025,12 +3025,12 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   }
   under_sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
   let under_out = inline_native_rc_ssa(under_sb.to_string())
-  assert_true(under_out.contains("@_rci_fast_0"), "K=858 must expand within the budget")
+  assert_true(under_out.contains("@_rci_fast_0"), "K=1057 must expand within the budget")
 
   let over_sb = StringBuilder()
   over_sb.write_string("export function w $over(l %x, l %p) {\n@start\n")
   bi = 0
-  while bi < 859 {
+  while bi < 1058 {
     over_sb.write_string("@b")
     over_sb.write_string(bi.to_string())
     over_sb.write_string("\n    call $pion_rc_inc(l %x) # retain\n    storel %x, %p\n    call $pion_rc_dec(l %x) # release\n")
@@ -3039,7 +3039,7 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   over_sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
   let over_out = inline_native_rc_ssa(over_sb.to_string())
   assert_eq(over_out.contains("@_rci_fast_"), false)
-  assert_true(over_out.contains("call $pion_rc_inc(l %x) # retain"), "K=859 must skip over the budget")
+  assert_true(over_out.contains("call $pion_rc_inc(l %x) # retain"), "K=1058 must skip over the budget")
 
   // 5. Mixed-function module: pure compute (fast path 1), RC-only without _hdr (fast path 2),
   //    and immortal _hdr + dynamic RC with phi remap.
