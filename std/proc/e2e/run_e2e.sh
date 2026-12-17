@@ -626,6 +626,11 @@ if [ "$(uname -s)" = Linux ]; then
   echo "[PASS] std/proc concurrent stream close and fd reuse"
 fi
 
+if [ "$(uname -s)" = Darwin ]; then
+  "$CC_BIN" -pthread -I"$ROOT_DIR/std/ioerr/csrc" "$ROOT_DIR/std/proc/e2e/group_exit.c" -o "$TMP_DIR/group_exit"
+  "$TMP_DIR/group_exit"
+fi
+
 echo "=== std/proc E2E: a stopped child's stop report (C, csrc/proc_posix.c) ==="
 # Darwin's waitid() reports a stopped child even when only WEXITED is asked
 # for. std/proc's exit checks neither take that report for an exit nor
