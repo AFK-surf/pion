@@ -7,8 +7,8 @@
 #
 #   [PYTHON=python3] sh std/fetch/e2e/run_e2e.sh <pionc>
 #
-# A small Python helper only provides sockets the runtime cannot make: an
-# IPv6 [::1] origin and, on Linux only, a listener whose accept queue is full
+# The Python helper provides an abruptly terminated TLS origin, an IPv6 [::1]
+# origin and, on Linux only, a listener whose accept queue is full
 # (Linux drops further SYNs, so a plain TCP connect hangs until the caller's
 # deadline; macOS resets them and Windows fails them on its own, so the plain
 # connect-timeout case is skipped there, while the TLS-handshake connect
@@ -53,7 +53,9 @@ else
 fi
 
 cat > "$TMP/helper.py" <<'PYEOF'
-import select, socket, sys, threading
+import select, socket, ssl, struct, sys, threading
+sys.path.insert(0, sys.argv[3])
+from loopback import loopback_listener
 full_port = 0
 held = []
 try:
@@ -109,13 +111,67 @@ try:
     threading.Thread(target=serve, daemon=True).start()
 except OSError:
     v6_port = 0
+# Keep the interrupted response alive until the client has received the head
+# and prefix. A separate request releases it without mixing bytes into the
+# response under test.
+tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls_context.load_cert_chain(sys.argv[1], sys.argv[2])
+tls_listener = loopback_listener(8, [])
+release = threading.Event()
+
+def serve_tls_client(sock):
+    with sock:
+        sock.settimeout(5)
+        try:
+            stream = tls_context.wrap_socket(sock, server_side=True)
+        except (ssl.SSLError, OSError):  # hostname verification test
+            return
+        with stream:
+            request = b""
+            try:
+                while b"\r\n\r\n" not in request:
+                    chunk = stream.recv(4096)
+                    if not chunk:
+                        return
+                    request += chunk
+            except (ssl.SSLError, OSError):
+                return
+            first, *headers = request.split(b"\r\n")
+            headers = dict((k.lower(), v.strip()) for k, v in
+                           (h.split(b":", 1) for h in headers if b":" in h))
+            if first.split()[1] == b"/release":
+                release.set()
+                stream.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            elif headers.get(b"range") == b"bytes=11-" and headers.get(b"if-range") == b'"resume"':
+                stream.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 11\r\n"
+                               b'Content-Range: bytes 11-21/22\r\nETag: "resume"\r\n\r\nsecond-half')
+            elif b"range" not in headers:
+                stream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 22\r\n"
+                               b'ETag: "resume"\r\n\r\nfirst-half:')
+                if not release.wait(5):
+                    raise RuntimeError("client never consumed the TLS prefix")
+                # Network.framework can hide a bare FIN. Force a reset there;
+                # Linux tests a record-boundary FIN without close_notify.
+                if sys.platform == "darwin" or sys.platform == "win32":
+                    linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+                    stream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            else:
+                stream.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+
+def serve_tls():
+    while True:
+        sock, _ = tls_listener.accept()
+        threading.Thread(target=serve_tls_client, args=(sock,), daemon=True).start()
+
+threading.Thread(target=serve_tls, daemon=True).start()
+
 # The driver connects to `ctl` once the client is done; only a driver that
 # died waits out this timeout.
 ctl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 ctl.bind(("127.0.0.1", 0))
 ctl.listen(1)
 ctl.settimeout(300)
-print("%d %d %d" % (full_port, v6_port, ctl.getsockname()[1]), flush=True)
+print("%d %d %d %d" % (full_port, v6_port, tls_listener.getsockname()[1], ctl.getsockname()[1]), flush=True)
 try:
     ctl.accept()
 except OSError:
@@ -123,16 +179,17 @@ except OSError:
 PYEOF
 
 T0=$("$PYTHON" -c 'import time; print(int(time.time()*1000))')
-{ "$PYTHON" "$TMP/helper.py"; echo $? > "$TMP/helper.rc"; } | {
-  if read -r FULL_PORT V6_PORT CTL_PORT && [ -n "${CTL_PORT:-}" ]; then
+{ "$PYTHON" "$TMP/helper.py" "$TMP/cert.pem" "$TMP/key.pem" "$HERE/../../tls/e2e"; echo $? > "$TMP/helper.rc"; } | {
+  if read -r FULL_PORT V6_PORT TLS_PORT CTL_PORT && [ -n "${CTL_PORT:-}" ]; then
     FULL_PORT="$(printf '%s' "$FULL_PORT" | tr -d '\r')"
     V6_PORT="$(printf '%s' "$V6_PORT" | tr -d '\r')"
+    TLS_PORT="$(printf '%s' "$TLS_PORT" | tr -d '\r')"
     CTL_PORT="$(printf '%s' "$CTL_PORT" | tr -d '\r')"
     [ "$FULL_PORT" = 0 ] && echo "std/fetch e2e: no SYN-dropping full listener here, plain connect-timeout case skipped" >&2
     [ "$V6_PORT" = 0 ] && echo "std/fetch e2e: no IPv6 loopback, [::1] case skipped" >&2
     set +e
     # FETCH_E2E_KEEP_GOING: report every failed check, not only the first.
-    FETCH_E2E_KEEP_GOING=1 FETCH_E2E_FULL_PORT="$FULL_PORT" FETCH_E2E_V6_PORT="$V6_PORT" SSL_CERT_FILE="$CERT_ENV" \
+    FETCH_E2E_KEEP_GOING=1 FETCH_E2E_FULL_PORT="$FULL_PORT" FETCH_E2E_V6_PORT="$V6_PORT" FETCH_E2E_DROP_TLS_PORT="$TLS_PORT" SSL_CERT_FILE="$CERT_ENV" \
       "$TMP/fetch_e2e" all "$TMP/cert.pem" "$TMP/key.pem" "$TMP/dl" > "$TMP/out.txt" 2> "$TMP/err.txt"
     echo $? > "$TMP/client.rc"
     set -e

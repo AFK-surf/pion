@@ -3,6 +3,7 @@
 
 #include "tls_abi.h"
 #include "tls_wake_reg.h"
+#include "pion_ioerr.h"
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -367,6 +368,8 @@ typedef struct {
   int owns_fd;
   int eof;
   int io_err;
+  int32_t last_io_kind;
+  int32_t last_io_code;
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
 } PionTlsConn;
@@ -1274,6 +1277,30 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   return 0;
 }
 
+static void openssl_io_errno(PionTlsConn *c, int code) {
+  int32_t kind = pion_ioerr_kind_from_errno(code);
+  if (kind > 0) {
+    c->last_io_kind = kind;
+    c->last_io_code = code;
+  }
+}
+
+static void openssl_io_error(
+    PionTlsConn *c, int n, int ssl_err, int saved_errno, const char *errs) {
+  if (ssl_err == SSL_ERROR_SYSCALL && saved_errno != 0) {
+    openssl_io_errno(c, saved_errno);
+  } else if ((n == 0 && ssl_err == SSL_ERROR_SYSCALL && !errs[0]) ||
+             (ssl_err == SSL_ERROR_SSL && strstr(errs, "unexpected eof while reading"))) {
+    c->last_io_kind = PION_IOERR_UNEXPECTED_EOF;
+  }
+}
+
+int32_t pion_tls_last_io_error(void *h, int32_t *out_code) {
+  PionTlsConn *c = (PionTlsConn *)h;
+  if (out_code) *out_code = c ? c->last_io_code : 0;
+  return c ? c->last_io_kind : 0;
+}
+
 int32_t pion_tls_write_ex(
     void *h,
     const uint8_t *data,
@@ -1281,6 +1308,11 @@ int32_t pion_tls_write_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionTlsConn *c = (PionTlsConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (!h) {
     set_err(err_buf, err_cap, "TLS write on closed connection");
     return -1;
@@ -1289,7 +1321,6 @@ int32_t pion_tls_write_ex(
     return 0;
   }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
-  PionTlsConn *c = (PionTlsConn *)h;
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
   int64_t deadline = eff > 0 ? now_ms() + eff : 0;
   int32_t total = 0;
@@ -1310,13 +1341,16 @@ int32_t pion_tls_write_ex(
         return -1;
       }
       if (pr < 0) {
-        set_err(err_buf, err_cap, "TLS write poll failed: %s", strerror(errno));
+        int code = errno;
+        if (code != 0) openssl_io_errno(c, code);
+        set_err(err_buf, err_cap, "TLS write poll failed: %s", strerror(code));
         return -1;
       }
       continue;
     }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    openssl_io_error(c, rc, ssl_err, saved_errno, errs);
     if (errs[0]) {
       set_err(
           err_buf,
@@ -1351,6 +1385,11 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionTlsConn *c = (PionTlsConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (err_buf && err_cap > 0) {
     err_buf[0] = '\0';
   }
@@ -1361,7 +1400,6 @@ int32_t pion_tls_read_ex(
   if (!buf || max_bytes <= 0) {
     return 0;
   }
-  PionTlsConn *c = (PionTlsConn *)h;
   if (c->io_err) {
     set_err(err_buf, err_cap, "TLS read: previous transport error");
     return -1;
@@ -1403,13 +1441,16 @@ int32_t pion_tls_read_ex(
       }
       if (pr < 0) {
         c->io_err = 1;
-        set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
+        int code = errno;
+        if (code != 0) openssl_io_errno(c, code);
+        set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(code));
         return -1;
       }
       continue;
     }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    openssl_io_error(c, n, ssl_err, saved_errno, errs);
     c->io_err = 1;
     if (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && !errs[0]) {
       /* OpenSSL 1.1.1 reports a TCP close without close_notify this way (3.x

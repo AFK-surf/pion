@@ -51,7 +51,7 @@ fail() {
 }
 
 # 1. No OpenSSL header is needed (or used) to build the Linux backend.
-"$CC" -std=c11 -H -fsyntax-only "$TLS_DIR/csrc/tls_openssl.c" 2> "$TMP/includes.txt" ||
+"$CC" -std=c11 -I"$TLS_DIR/../ioerr/csrc" -H -fsyntax-only "$TLS_DIR/csrc/tls_openssl.c" 2> "$TMP/includes.txt" ||
   fail "tls_openssl.c does not compile: $(cat "$TMP/includes.txt")"
 if grep -q 'openssl/' "$TMP/includes.txt"; then
   fail "tls_openssl.c includes OpenSSL headers: $(grep 'openssl/' "$TMP/includes.txt" | head -3)"
@@ -319,12 +319,12 @@ int main(int argc, char **argv) {
   return 2;
 }
 CEOF
-"$CC" -std=c11 -O1 -pthread -I"$TLS_DIR/csrc" -o "$TMP/harness" "$TMP/harness.c" "$TLS_DIR/csrc/tls_openssl.c" -ldl
+"$CC" -std=c11 -O1 -pthread -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" -o "$TMP/harness" "$TMP/harness.c" "$TLS_DIR/csrc/tls_openssl.c" -ldl
 "$TMP/harness" available || fail "harness: SIGPIPE not ignored with OpenSSL available"
 LD_LIBRARY_PATH="$TMP/fake_a" "$TMP/harness" unavailable || fail "harness: SIGPIPE disposition changed without OpenSSL"
 echo "ok: SIGPIPE left alone while TLS is unavailable, ignored once it is; the backend refuses non-bare IPv6 hosts"
 for mode in -static -static-pie; do
-  if "$CC" -std=c11 -O1 -pthread "$mode" -I"$TLS_DIR/csrc" -o "$TMP/harness$mode" "$TMP/harness.c" \
+  if "$CC" -std=c11 -O1 -pthread "$mode" -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" -o "$TMP/harness$mode" "$TMP/harness.c" \
     "$TLS_DIR/csrc/tls_openssl.c" -ldl 2> "$TMP/static.err"; then
     readelf -l "$TMP/harness$mode" | grep -q INTERP && fail "harness$mode has an ELF interpreter"
     V="$("$TMP/harness$mode" version)"

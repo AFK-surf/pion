@@ -22,6 +22,7 @@
 
 #include "tls_abi.h"
 #include "tls_wake_reg.h"
+#include "pion_ioerr.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -179,7 +180,19 @@ static jclass global_class(JNIEnv *env, const char *name) {
   return g;
 }
 
-static int describe_exception(JNIEnv *env, char *buf, int32_t cap, const char *what) {
+static int exception_is(JNIEnv *env, jthrowable t, const char *name) {
+  jclass cls = (*env)->FindClass(env, name);
+  if (!cls) {
+    (*env)->ExceptionClear(env);
+    return 0;
+  }
+  int matches = (*env)->IsInstanceOf(env, t, cls);
+  (*env)->DeleteLocalRef(env, cls);
+  return matches;
+}
+
+static int describe_exception_kind(
+    JNIEnv *env, char *buf, int32_t cap, const char *what, int32_t *io_kind) {
   if (!(*env)->ExceptionCheck(env)) return 0;
   jthrowable t = (*env)->ExceptionOccurred(env);
   (*env)->ExceptionClear(env);
@@ -192,11 +205,29 @@ static int describe_exception(JNIEnv *env, char *buf, int32_t cap, const char *w
     s = NULL;
   }
   if (s) msg = (*env)->GetStringUTFChars(env, s, NULL);
+  if (io_kind && t) {
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (exception_is(env, t, "java/io/EOFException")) {
+      *io_kind = PION_IOERR_UNEXPECTED_EOF;
+    } else if (msg && exception_is(env, t, "java/net/SocketException")) {
+      if (strstr(msg, "ECONNRESET") || strstr(msg, "Connection reset")) {
+        *io_kind = PION_IOERR_CONNECTION_RESET;
+      } else if (strstr(msg, "EPIPE") || strstr(msg, "Broken pipe")) {
+        *io_kind = PION_IOERR_BROKEN_PIPE;
+      } else if (strstr(msg, "ECONNABORTED") || strstr(msg, "Connection aborted")) {
+        *io_kind = PION_IOERR_CONNECTION_ABORTED;
+      }
+    }
+  }
   set_err(buf, cap, "%s: %s", what, msg ? msg : "java exception");
   if (msg) (*env)->ReleaseStringUTFChars(env, s, msg);
   if (s) (*env)->DeleteLocalRef(env, s);
   if (t) (*env)->DeleteLocalRef(env, t);
   return 1;
+}
+
+static int describe_exception(JNIEnv *env, char *buf, int32_t cap, const char *what) {
+  return describe_exception_kind(env, buf, cap, what, NULL);
 }
 
 static int ensure_jni_init(char *err_buf, int32_t err_cap) {
@@ -437,6 +468,8 @@ typedef struct {
   int64_t wake_token;
   int eof;
   int io_err;
+  int32_t last_io_kind;
+  int32_t last_io_code;
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
   jobject engine;
@@ -447,6 +480,14 @@ typedef struct {
   char cipher[96];
   char alpn[256];
 } AConn;
+
+static void android_io_errno(AConn *c, int code) {
+  int32_t kind = pion_ioerr_kind_from_errno(code);
+  if (kind > 0) {
+    c->last_io_kind = kind;
+    c->last_io_code = code;
+  }
+}
 
 static int64_t android_now_ms(void) {
   struct timespec ts;
@@ -792,7 +833,9 @@ static int32_t wrap_send(
     int fr = flush_net_out_timed(c, deadline_ms, wake_r);
     if (fr == -2 || fr == -3) return fr;
     if (fr != 0) {
-      set_err(err, cap, "TLS write: connection broken (%s)", strerror(errno));
+      int code = errno;
+      android_io_errno(c, code);
+      set_err(err, cap, "TLS write: connection broken (%s)", strerror(code));
       return -1;
     }
   }
@@ -810,7 +853,7 @@ static int32_t wrap_send(
       return -1;
     }
     jobject r = (*env)->CallObjectMethod(env, c->engine, J.eng_wrap, in, c->net_out.buf);
-    if (describe_exception(env, err, cap, "TLS") || read_result(env, r, res) != 0) {
+    if (describe_exception_kind(env, err, cap, "TLS", &c->last_io_kind) || read_result(env, r, res) != 0) {
       (*env)->DeleteLocalRef(env, in);
       if (err && cap > 0 && !err[0]) set_err(err, cap, "TLS write failed");
       return -1;
@@ -847,7 +890,9 @@ static int32_t wrap_send(
       return sr;
     }
     if (sr != 0) {
-      set_err(err, cap, "TLS write: connection broken (%s)", strerror(errno));
+      int code = errno;
+      android_io_errno(c, code);
+      set_err(err, cap, "TLS write: connection broken (%s)", strerror(code));
       return -1;
     }
   }
@@ -866,7 +911,7 @@ static int unwrap_once(JNIEnv *env, AConn *c, Res *res, char *err, int32_t cap) 
       return -1;
     }
     jobject r = (*env)->CallObjectMethod(env, c->engine, J.eng_unwrap, c->net_in.buf, c->app_in.buf);
-    if (describe_exception(env, err, cap, "TLS") || read_result(env, r, res) != 0) {
+    if (describe_exception_kind(env, err, cap, "TLS", &c->last_io_kind) || read_result(env, r, res) != 0) {
       if (err && cap > 0 && !err[0]) set_err(err, cap, "TLS read failed");
       return -1;
     }
@@ -1521,6 +1566,12 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   return 0;
 }
 
+int32_t pion_tls_last_io_error(void *h, int32_t *out_code) {
+  AConn *c = (AConn *)h;
+  if (out_code) *out_code = c ? c->last_io_code : 0;
+  return c ? c->last_io_kind : 0;
+}
+
 int32_t pion_tls_write_ex(
     void *h,
     const uint8_t *data,
@@ -1529,6 +1580,10 @@ int32_t pion_tls_write_ex(
     char *err_buf,
     int32_t err_cap) {
   AConn *c = (AConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
   if (!c) {
     set_err(err_buf, err_cap, "TLS write: no connection");
@@ -1590,6 +1645,18 @@ int32_t pion_tls_write(
   return pion_tls_write_ex(h, data, len, 0, err_buf, err_cap);
 }
 
+static void android_read_transport_failed(AConn *c, int rc, char *err, int32_t cap) {
+  int code = errno;
+  c->io_err = 1;
+  if (rc == 0) {
+    c->last_io_kind = PION_IOERR_UNEXPECTED_EOF;
+    set_err(err, cap, "TLS read: unexpected EOF (connection closed without close_notify)");
+  } else {
+    android_io_errno(c, code);
+    set_err(err, cap, "TLS read: %s", strerror(code));
+  }
+}
+
 int32_t pion_tls_read_ex(
     void *h,
     uint8_t *buf,
@@ -1597,8 +1664,12 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
-  if (err_buf && err_cap > 0) err_buf[0] = '\0';
   AConn *c = (AConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
   if (!c) {
     set_err(err_buf, err_cap, "TLS read on closed connection");
     return -1;
@@ -1667,6 +1738,7 @@ int32_t pion_tls_read_ex(
     }
     if (flush_r < 0) {
       c->io_err = 1;
+      android_io_errno(c, flush_errno);
       set_err(err_buf, err_cap, "TLS read post-handshake flush: %s", strerror(flush_errno));
       out = -1;
       break;
@@ -1679,7 +1751,7 @@ int32_t pion_tls_read_ex(
     }
     if (hs_pre == HS_TASK) {
       run_tasks(env, c);
-      if (describe_exception(env, err_buf, err_cap, "TLS read task")) {
+      if (describe_exception_kind(env, err_buf, err_cap, "TLS read task", &c->last_io_kind)) {
         c->io_err = 1;
         break;
       }
@@ -1707,12 +1779,8 @@ int32_t pion_tls_read_ex(
         break;
       }
       if (r <= 0) {
-        if (r == 0) c->eof = 1;
-        else {
-          c->io_err = 1;
-          set_err(err_buf, err_cap, "TLS read: %s", strerror(errno));
-        }
-        out = (r == 0) ? 0 : -1;
+        android_read_transport_failed(c, r, err_buf, err_cap);
+        out = -1;
         break;
       }
     }
@@ -1729,7 +1797,7 @@ int32_t pion_tls_read_ex(
     }
     if (res.hs == HS_TASK) {
       run_tasks(env, c);
-      if (describe_exception(env, err_buf, err_cap, "TLS read task")) {
+      if (describe_exception_kind(env, err_buf, err_cap, "TLS read task", &c->last_io_kind)) {
         c->io_err = 1;
         break;
       }
@@ -1763,20 +1831,8 @@ int32_t pion_tls_read_ex(
         break;
       }
       if (r <= 0) {
-        if (r == 0) {
-          if (c->net_in.len > 0) {
-            c->io_err = 1;
-            set_err(err_buf, err_cap, "TLS read truncated: unexpected EOF mid-record");
-            out = -1;
-          } else {
-            c->eof = 1;
-            out = 0;
-          }
-        } else {
-          c->io_err = 1;
-          set_err(err_buf, err_cap, "TLS read: %s", strerror(errno));
-          out = -1;
-        }
+        android_read_transport_failed(c, r, err_buf, err_cap);
+        out = -1;
         break;
       }
     }

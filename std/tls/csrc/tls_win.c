@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include "tls_wake_reg.h"
+#include "pion_ioerr.h"
 #ifndef SCHANNEL_USE_BLACKLISTS
 #define SCHANNEL_USE_BLACKLISTS
 #endif
@@ -123,6 +124,8 @@ typedef struct {
   int io_err;
   int in_renegotiate;
   SECURITY_STATUS reneg_ss;
+  int32_t last_io_kind;
+  int32_t last_io_code;
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
   uint8_t *enc_buf;
@@ -712,6 +715,14 @@ static void free_win_conn(PionWinConn *c) {
   free(c);
 }
 
+static void win_io_error(PionWinConn *c, int werr) {
+  int32_t kind = pion_ioerr_kind_from_win32((uint32_t)werr);
+  if (kind > 0) {
+    c->last_io_kind = kind;
+    c->last_io_code = werr;
+  }
+}
+
 /* Returns 1 on handshake completion, -2 on resumable timeout, -3 on resumable wake, 0 on fatal error. */
 static int win_handshake_loop(
     PionWinConn *c,
@@ -740,6 +751,7 @@ static int win_handshake_loop(
         return fr;
       }
       if (fr != 0) {
+        if (c->in_renegotiate) win_io_error(c, werr);
         set_err(err_buf, err_cap, "TLS handshake with %s failed: send error (WSA %d)", host ? host : "", werr);
         return 0;
       }
@@ -760,6 +772,10 @@ static int win_handshake_loop(
         return n;
       }
       if (n <= 0) {
+        if (c->in_renegotiate) {
+          if (n == 0) c->last_io_kind = PION_IOERR_UNEXPECTED_EOF;
+          else win_io_error(c, werr);
+        }
         set_err(err_buf, err_cap, "TLS handshake with %s failed: peer closed", host ? host : "");
         return 0;
       }
@@ -1339,6 +1355,12 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   return 0;
 }
 
+int32_t pion_tls_last_io_error(void *h, int32_t *out_code) {
+  PionWinConn *c = (PionWinConn *)h;
+  if (out_code) *out_code = c ? c->last_io_code : 0;
+  return c ? c->last_io_kind : 0;
+}
+
 int32_t pion_tls_write_ex(
     void *h,
     const uint8_t *data,
@@ -1346,6 +1368,11 @@ int32_t pion_tls_write_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionWinConn *c = (PionWinConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (!h) {
     set_err(err_buf, err_cap, "TLS write on closed connection");
     return -1;
@@ -1353,7 +1380,6 @@ int32_t pion_tls_write_ex(
   if (len <= 0) {
     return 0;
   }
-  PionWinConn *c = (PionWinConn *)h;
   if (c->io_err) {
     set_err(err_buf, err_cap, "TLS write: previous transport error");
     return -1;
@@ -1377,6 +1403,7 @@ int32_t pion_tls_write_ex(
       if (fr == -2) {
         set_err(err_buf, err_cap, "TLS write timed out");
       } else {
+        win_io_error(c, werr);
         set_err(err_buf, err_cap, "TLS write send failed (WSA %d)", werr);
       }
       return -1;
@@ -1431,6 +1458,7 @@ int32_t pion_tls_write_ex(
       if (sr == -2) {
         set_err(err_buf, err_cap, "TLS write timed out");
       } else {
+        win_io_error(c, werr);
         set_err(err_buf, err_cap, "TLS write send failed (WSA %d)", werr);
       }
       return -1;
@@ -1457,6 +1485,11 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionWinConn *c = (PionWinConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (err_buf && err_cap > 0) {
     err_buf[0] = '\0';
   }
@@ -1467,7 +1500,6 @@ int32_t pion_tls_read_ex(
   if (!buf || max_bytes <= 0) {
     return 0;
   }
-  PionWinConn *c = (PionWinConn *)h;
   if (c->dec_len == c->dec_off) {
     if (c->io_err) {
       set_err(err_buf, err_cap, "TLS read: previous transport error");
@@ -1591,16 +1623,14 @@ int32_t pion_tls_read_ex(
       return n;
     }
     if (n == 0) {
-      if (c->enc_len > 0) {
-        c->io_err = 1;
-        set_err(err_buf, err_cap, "TLS read truncated: unexpected EOF mid-record");
-        return -1;
-      }
-      c->eof = 1;
-      return 0;
+      c->io_err = 1;
+      c->last_io_kind = PION_IOERR_UNEXPECTED_EOF;
+      set_err(err_buf, err_cap, "TLS read: unexpected EOF (connection closed without close_notify)");
+      return -1;
     }
     if (n < 0) {
       c->io_err = 1;
+      win_io_error(c, werr);
       set_err(err_buf, err_cap, "TLS read recv failed (WSA %d)", werr);
       return -1;
     }
