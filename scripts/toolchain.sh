@@ -29,8 +29,15 @@ pion_build_id() { # clean revision, compiler, qbe
     amd64) _arch=x86_64 ;;
   esac
   printf '%s\n%s-%s\n' "$1" "$_os" "$_arch"
-  git -C "$ROOT_DIR" hash-object --no-filters "$2" "$3" \
-    "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" 2>/dev/null
+  # A tree with SIMD kernels also ships libpionrt_simd.a: a missing or rebuilt
+  # one invalidates the proof too.
+  if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
+    git -C "$ROOT_DIR" hash-object --no-filters "$2" "$3" \
+      "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/libpionrt_simd.a" 2>/dev/null
+  else
+    git -C "$ROOT_DIR" hash-object --no-filters "$2" "$3" \
+      "$OUT_DIR/libpionrt.a" "$OUT_DIR/libpionrt_cli.a" 2>/dev/null
+  fi
 }
 
 pion_record_build() { # starting revision, stamp, compiler, qbe

@@ -125,36 +125,36 @@ if [ "${PION_SKIP_RT_TEST:-0}" = "1" ] && [ -f "$PION_RT_LIB" ] &&
   [ ! "$RT_SRC" -nt "$PION_RT_LIB" ] && [ ! "$RT_HDR" -nt "$PION_RT_LIB" ] &&
   [ ! "$MATH_SRC" -nt "$PION_RT_LIB" ]; then
   echo "Using pre-verified $PION_RT_LIB (PION_SKIP_RT_TEST=1)"
-  if [ -f "$PION_RT_CLI_LIB" ] &&
-    [ ! "$RT_SRC" -nt "$PION_RT_CLI_LIB" ] &&
-    [ ! "$RT_HDR" -nt "$PION_RT_CLI_LIB" ] &&
-    [ ! "$MATH_SRC" -nt "$PION_RT_CLI_LIB" ] &&
-    [ ! "$CLI_SRC" -nt "$PION_RT_CLI_LIB" ] &&
-    [ ! "$PION_RT_LIB" -nt "$PION_RT_CLI_LIB" ]; then
+  # True when archive $1 is missing or older than any of the sources after it.
+  pion_rt_stale() {
+    _lib=$1
+    shift
+    [ -f "$_lib" ] || return 0
+    for _src in "$@"; do
+      [ ! "$_src" -nt "$_lib" ] || return 0
+    done
+    return 1
+  }
+  # libpionrt_cli.a also carries the SIMD members, and libpionrt_simd.a holds
+  # them alone: both must be newer than every source they archive.
+  _rt_cli_fresh=1
+  if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
+    set -- "$ROOT_DIR/runtime/pion_simd.c"
+    for _simd_src in "$ROOT_DIR"/runtime/pion_simd_*.c; do
+      [ ! -f "$_simd_src" ] || set -- "$@" "$_simd_src"
+    done
+    ! pion_rt_stale "$PION_RT_SIMD_LIB" "$RT_HDR" "$@" || _rt_cli_fresh=0
+  else
+    set --
+  fi
+  ! pion_rt_stale "$PION_RT_CLI_LIB" "$RT_SRC" "$RT_HDR" "$ROOT_DIR/runtime/pion_prof.h" \
+    "$MATH_SRC" "$CLI_SRC" "$PION_RT_LIB" "$@" || _rt_cli_fresh=0
+  if [ "$_rt_cli_fresh" -eq 1 ]; then
     echo "Using pre-built $PION_RT_CLI_LIB (PION_SKIP_RT_TEST=1)"
   else
-    # libpionrt_cli.a = the verified pion_rt.o and pion_math.o extracted directly
-    # from $PION_RT_LIB (never trusting a loose out/pion_rt.o that another build
-    # may have written) + a fresh pion_cli.o built with canonical host flags from
-    # scripts/build-runtime.sh.
-    RT_OBJ="$TMP_DIR/pion_rt.o"
-    MATH_OBJ="$TMP_DIR/pion_math.o"
-    (cd "$TMP_DIR" && ar x "$PION_RT_LIB" pion_rt.o pion_math.o)
-    RT_FLAGS="$(CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
-    set -f
-    # shellcheck disable=SC2086
-    "${CC:-cc}" $RT_FLAGS -Wall -Wextra -Werror -c "$CLI_SRC" -o "$TMP_DIR/pion_cli.o"
-    set +f
-    chmod 0644 "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
-    cat "$TMP_DIR/pion_cli.o" > "$OUT_DIR/pion_cli.o.tmp.$$"
-    mv -f "$OUT_DIR/pion_cli.o.tmp.$$" "$OUT_DIR/pion_cli.o"
-    rm -f "$PION_RT_CLI_LIB.tmp.$$"
-    if [ "$(uname -s)" = "Darwin" ]; then
-      ZERO_AR_DATE=1 ar rcs "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
-    else
-      ar rcsD "$PION_RT_CLI_LIB.tmp.$$" "$RT_OBJ" "$MATH_OBJ" "$TMP_DIR/pion_cli.o"
-    fi
-    mv -f "$PION_RT_CLI_LIB.tmp.$$" "$PION_RT_CLI_LIB"
+    # The one runtime builder (scripts/build-runtime.sh): the same flags,
+    # members and PION_CLI_SRC_ID as every other libpionrt_cli.a.
+    CC="${CC:-cc}" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli --no-size-gate
   fi
 else
   sh "$ROOT_DIR/scripts/test-runtime.sh"
