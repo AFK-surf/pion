@@ -72,6 +72,17 @@ def classify(job, medians):
     if failed and result in ("failure", "cancelled"):
         return True, "platform failure: " + ", ".join(failed)
     duration = seconds(job)
+    # A platform step (e.g. setup-msys2 stuck downloading) that the 3-minute
+    # cap cut off. Every cut step must be a platform step, the job must have
+    # hit the cap, and the cut steps themselves must have used >= 60 s; a step
+    # without timestamps counts as 0 s, so it fails closed.
+    cut_steps = [s for s in steps if s["conclusion"] in ("cancelled", "timed_out")]
+    cut_dur = sum(seconds(s) for s in cut_steps if s.get("started_at") and s.get("completed_at"))
+    if (not failed and result in ("cancelled", "timed_out") and cut_steps
+            and all(PLATFORM.fullmatch(s["name"]) for s in cut_steps)
+            and duration >= 175 and cut_dur >= 60):
+        return True, "platform timeout: " + ", ".join(s["name"] for s in cut_steps) + \
+            " (%gs of %gs)" % (cut_dur, duration)
     setup = next((seconds(s) for s in steps if s["name"] == "Set up job"
                   and s["conclusion"] == "success"), 0)
     median = medians.get(job["name"])
@@ -295,6 +306,11 @@ def self_test():
         return job(dict(step("Set up job", "success"), **timed(setup)),
                    step("Run tests", "cancelled"), *extra, result="cancelled", duration=duration)
 
+    def msys2(duration=190, cut=159, extra=()):
+        return job(dict(step("Set up job", "success"), **timed(1)),
+                   dict(step("Run msys2/setup-msys2@3c51bf6", "cancelled"), **timed(cut)),
+                   *extra, result="cancelled", duration=duration)
+
     head = commit("A", "p")
     rebased = commit("B", "p")
     changed = commit("C", "q")
@@ -327,6 +343,20 @@ def self_test():
                                                 step("Run tests", "success"),
                                                 result="cancelled", duration=180)], False),
         ("timed out", [head], [dict(slow(), conclusion="timed_out")], True),
+        ("platform timeout", [head], [msys2()], True),
+        ("platform timed_out", [head], [dict(msys2(), conclusion="timed_out")], True),
+        ("platform cancelled by hand", [head], [msys2(duration=100, cut=60)], False),
+        ("platform cut short", [head], [msys2(cut=59)], False),
+        ("upload cut after tests", [head], [job(
+            dict(step("Set up job", "success"), **timed(1)),
+            dict(step("Run tests", "success"), **timed(170)),
+            dict(step("Upload artifact", "cancelled"), **timed(9)),
+            result="cancelled", duration=180)], False),
+        ("platform and test cut", [head], [msys2(extra=[step("Run tests", "cancelled")])], False),
+        ("platform without timestamps", [head], [job(
+            dict(step("Set up job", "success"), **timed(1)),
+            step("Run msys2/setup-msys2@v2", "cancelled"),
+            result="cancelled", duration=190)], False),
     ]
     for name, history, jobs, expected in cases:
         matches = ["run" for entry in history if same_change(head, entry)]
