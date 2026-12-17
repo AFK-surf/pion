@@ -4918,6 +4918,18 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Shared locks allow other readers and exclude writers, while exclusive locks also exclude readers.
     Both `unlock` and `close` release the acquired ranges.
     Re-locking a handle that already holds a lock is unspecified (as in Rust).
+    `mark_lock_owner(w, f) -> Result[Unit, IoError]` takes a whole-file POSIX record write lock (`fcntl(F_SETLK)`) on a writable handle without waiting, returning `WouldBlock` on contention.
+    This lock can coexist with `flock` on the same descriptor on Linux local filesystems.
+    On Darwin, an exclusive `flock` can cause `WouldBlock` even on the same descriptor.
+    POSIX record locks belong to the process.
+    Closing any descriptor for the same inode in that process or exiting releases its record locks.
+    `unlock(w, f)` only releases the `flock` or `LockFileEx` locks.
+    `lock_owner(w, f) -> Result[LockOwner, IoError]` uses `fcntl(F_GETLK)` to query a conflict with a hypothetical whole-file write lock, accepts a read-only handle, and neither takes a lock nor waits for one.
+    `LockOwner` is `Unlocked` when there is no conflict, `Locked(Int)` when the kernel reports a positive PID, or `LockedUnknownPid` when there is a conflict without a positive PID.
+    On Darwin a conflicting `flock` can appear as `LockedUnknownPid`.
+    A process's own record locks never count as conflicts, so querying when only that process holds a lock returns `Unlocked`.
+    On Windows, both functions return `Unsupported` for open handles.
+    Closed handles return `InvalidInput` on all platforms.
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
     `try_exists` answers `Ok(false)` and `create_dir_all` creates);
     `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `rename_noreplace` when another entry is at its target, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
