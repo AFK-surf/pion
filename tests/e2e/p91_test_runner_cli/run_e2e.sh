@@ -1321,6 +1321,53 @@ assert "units=17 fallbacks=0" in t1, t1
 assert "units=17 fallbacks=0" in t4, t4
 PYEOF
 
+# (h3b) Large-package batch cap: N > 1024 -> 64 interleaved batches (16..128 tests each) instead of
+#       ceil(N/16), for ANY --jobs. 1100 tests -> units=64 (not ceil(1100/16)=69); a filter keeping 1024
+#       of them stays on the per-16 rule (ceil(1024/16)=64). One package, compiled once by the cold run.
+H3B_T0=$(date +%s)
+BCAP="$TMP_DIR/batch_cap"
+mkdir -p "$BCAP/src"
+wf > "$BCAP/pion.toml" <<'EOF'
+[package]
+name = "batch_cap"
+version = "0.1.0"
+EOF
+wf > "$BCAP/src/lib.pion" <<'EOF'
+pub fn id(x : Int) -> Int { x }
+EOF
+python3 - "$BCAP/src/cap_test.pion" <<'PYEOF'
+import sys
+with open(sys.argv[1], "w") as f:
+    for i in range(1100):
+        pfx = "sel" if i < 1024 else "tail"
+        f.write(f'test "{pfx}_{i:04d}" {{ debug_assert(id({i}) == {i}, "ok") }}\n')
+PYEOF
+CAS_BCAP="$TMP_DIR/cas_bcap"
+mkdir -p "$CAS_BCAP"
+PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bcap_cold.json"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 1 --json "$BCAP" > "$TMP_DIR/bcap_j1.json" 2>"$TMP_DIR/bcap_j1.trace"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --json "$BCAP" > "$TMP_DIR/bcap_j4.json" 2>"$TMP_DIR/bcap_j4.trace"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_BCAP" "$PIONC" test --jobs 4 --filter sel_ --json "$BCAP" > "$TMP_DIR/bcap_sel.json" 2>"$TMP_DIR/bcap_sel.trace"
+python3 - "$TMP_DIR/bcap_j1.json" "$TMP_DIR/bcap_j1.trace" "$TMP_DIR/bcap_j4.json" "$TMP_DIR/bcap_j4.trace" "$TMP_DIR/bcap_sel.json" "$TMP_DIR/bcap_sel.trace" <<'PYEOF'
+import json, sys
+def summary(d):
+    return {k: d.get(k) for k in ("ok", "total", "passed", "failed")}
+j1 = open(sys.argv[1]).read()
+j4 = open(sys.argv[3]).read()
+assert j1 == j4
+d = json.loads(j1)
+assert d["ok"] is True and d["total"] == 1100 and d["passed"] == 1100 and d["failed"] == 0, summary(d)
+t1 = open(sys.argv[2]).read()
+t4 = open(sys.argv[4]).read()
+assert "units=64 fallbacks=0" in t1, t1[-2000:]
+assert "units=64 fallbacks=0" in t4, t4[-2000:]
+s = json.loads(open(sys.argv[5]).read())
+assert s["ok"] is True and s["total"] == 1024 and s["passed"] == 1024 and s["failed"] == 0, summary(s)
+ts = open(sys.argv[6]).read()
+assert "units=64 fallbacks=0" in ts, ts[-2000:]
+PYEOF
+echo "(h3b) large-package batch cap (1100 -> 64 units, 1024 -> 64 units, --jobs 1 == --jobs 4) -> OK ($(( $(date +%s) - H3B_T0 ))s)"
+
 # (h4) Interleaved batch-scoped bisection + --jobs determinism with shared state (70 tests -> 5 batches of 14)
 SHD="$TMP_DIR/batch_shard_fb"
 mkdir -p "$SHD/src"
