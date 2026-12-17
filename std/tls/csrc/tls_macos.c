@@ -1,6 +1,7 @@
 #include <TargetConditionals.h>
 #include "tls_abi.h"
 #include "tls_wake_reg.h"
+#include "pion_ioerr.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Network/Network.h>
@@ -880,6 +881,8 @@ typedef struct {
   char cipher[64];
   char peer_sni[256];
   char alpn[256];
+  int32_t last_io_kind;
+  int32_t last_io_code;
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
   uint8_t *rx_buf;
@@ -888,6 +891,8 @@ typedef struct {
   size_t rx_cap;
   int rx_pending;
   int rx_err;
+  int32_t rx_io_kind;
+  int32_t rx_io_code;
   int wake_pending;
   int64_t wake_token;
   char rx_err_msg[256];
@@ -899,6 +904,24 @@ typedef struct {
   char *ca_copy;
   char *alpn_csv_copy;
 } PionMacConn;
+
+static void mac_set_io_error(nw_error_t error, int32_t *out_kind, int32_t *out_code) {
+  nw_error_domain_t domain = nw_error_get_error_domain(error);
+  int32_t code = nw_error_get_error_code(error);
+  int32_t kind = 0;
+  if (domain == nw_error_domain_posix) {
+    kind = pion_ioerr_kind_from_errno(code);
+  } else if (domain == nw_error_domain_tls) {
+    if (code == errSSLClosedNoNotify) {
+      kind = PION_IOERR_UNEXPECTED_EOF;
+      code = 0;
+    } else if (code == errSSLClosedAbort) {
+      kind = PION_IOERR_CONNECTION_RESET;
+    }
+  }
+  *out_kind = kind;
+  *out_code = kind > 0 ? code : 0;
+}
 
 static int64_t mac_now_ms(void) {
   struct timespec ts;
@@ -1293,6 +1316,7 @@ static void attach_state_handler(PionMacConn *c) {
       } else if (!c->rx_err) {
         c->rx_err = 1;
         if (error) {
+          mac_set_io_error(error, &c->rx_io_kind, &c->rx_io_code);
           snprintf(
               c->rx_err_msg,
               sizeof(c->rx_err_msg),
@@ -1783,8 +1807,16 @@ typedef struct {
   int done;
   int ok;
   int owner_gone;
+  int32_t io_kind;
+  int32_t io_code;
   char err[256];
 } SendState;
+
+int32_t pion_tls_last_io_error(void *h, int32_t *out_code) {
+  PionMacConn *c = (PionMacConn *)h;
+  if (out_code) *out_code = c ? c->last_io_code : 0;
+  return c ? c->last_io_kind : 0;
+}
 
 int32_t pion_tls_write_ex(
     void *h,
@@ -1793,6 +1825,11 @@ int32_t pion_tls_write_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionMacConn *c = (PionMacConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (!fw_ready(err_buf, err_cap)) {
     return -1;
   }
@@ -1803,7 +1840,6 @@ int32_t pion_tls_write_ex(
   if (len <= 0) {
     return 0;
   }
-  PionMacConn *c = (PionMacConn *)h;
   SendState *st = (SendState *)calloc(1, sizeof(SendState));
   if (!st) {
     set_err(err_buf, err_cap, "out of memory");
@@ -1825,6 +1861,7 @@ int32_t pion_tls_write_ex(
         pthread_mutex_lock(&c->mu);
         if (error) {
           st->ok = 0;
+          mac_set_io_error(error, &st->io_kind, &st->io_code);
           snprintf(
               st->err,
               sizeof(st->err),
@@ -1865,7 +1902,17 @@ int32_t pion_tls_write_ex(
   char err_copy[256];
   err_copy[0] = '\0';
   if (!timed_out) {
-    copy_cstr(st->err, err_copy, (int32_t)sizeof(err_copy));
+    // The state callback can report the socket failure before cancellation
+    // completes this send with an unmapped error such as ECANCELED.
+    if (!st->ok && st->io_kind == 0 && c->rx_err && c->rx_io_kind > 0) {
+      c->last_io_kind = c->rx_io_kind;
+      c->last_io_code = c->rx_io_code;
+      copy_cstr(c->rx_err_msg, err_copy, (int32_t)sizeof(err_copy));
+    } else {
+      c->last_io_kind = st->io_kind;
+      c->last_io_code = st->io_code;
+      copy_cstr(st->err, err_copy, (int32_t)sizeof(err_copy));
+    }
   }
   pthread_mutex_unlock(&c->mu);
   dispatch_release(ddata);
@@ -1912,8 +1959,10 @@ static void mac_start_receive_locked(PionMacConn *c) {
             (void)region;
             (void)offset;
             if (!mac_rx_append_locked(c, (const uint8_t *)buffer, size)) {
-              c->rx_err = 1;
-              copy_cstr("out of memory", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+              if (!c->rx_err) {
+                c->rx_err = 1;
+                copy_cstr("out of memory", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+              }
               return false;
             }
             return true;
@@ -1922,8 +1971,10 @@ static void mac_start_receive_locked(PionMacConn *c) {
         if (is_complete) {
           c->eof = 1;
         }
-        if (error) {
+        // A failed state cancels pending receives. Keep the original cause.
+        if (error && !c->rx_err) {
           c->rx_err = 1;
+          mac_set_io_error(error, &c->rx_io_kind, &c->rx_io_code);
           snprintf(
               c->rx_err_msg,
               sizeof(c->rx_err_msg),
@@ -1944,6 +1995,11 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  PionMacConn *c = (PionMacConn *)h;
+  if (c) {
+    c->last_io_kind = 0;
+    c->last_io_code = 0;
+  }
   if (!fw_ready(err_buf, err_cap)) {
     return -1;
   }
@@ -1957,7 +2013,6 @@ int32_t pion_tls_read_ex(
   if (!buf || max_bytes <= 0) {
     return 0;
   }
-  PionMacConn *c = (PionMacConn *)h;
   pthread_mutex_lock(&c->mu);
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   int64_t deadline = eff > 0 ? mac_now_ms() + eff : 0;
@@ -1965,6 +2020,8 @@ int32_t pion_tls_read_ex(
   for (;;) {
     size_t avail = c->rx_len - c->rx_off;
     if (avail == 0 && c->rx_err) {
+      c->last_io_kind = c->rx_io_kind;
+      c->last_io_code = c->rx_io_code;
       set_err(err_buf, err_cap, "%s", c->rx_err_msg[0] ? c->rx_err_msg : "TLS read failed");
       pthread_mutex_unlock(&c->mu);
       return -1;

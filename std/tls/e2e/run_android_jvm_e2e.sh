@@ -94,6 +94,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 cat > "$TMP/driver.c" <<'CEOF'
 #define _POSIX_C_SOURCE 200809L
 #include "tls_abi.h"
+#include "pion_ioerr.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -455,7 +456,10 @@ int main(int argc, char **argv) {
     die("trunc write failed");
   }
   int32_t trunc_r = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, 5000, err, sizeof err);
+  int32_t trunc_code;
+  int32_t trunc_kind = pion_tls_last_io_error(h, &trunc_code);
   pion_tls_close(h);
+  if (trunc_kind != PION_IOERR_UNEXPECTED_EOF || trunc_code != 0) die("wrong /trunc transport cause");
   if (trunc_r != -1) {
     fprintf(stderr, "expected -1 error on /trunc, got %d (err=%s)\n", trunc_r, err);
     die("truncated mid-record EOF did not return -1");
@@ -611,7 +615,7 @@ int main(int argc, char **argv) {
 CEOF
 
 "$CC_BIN" -std=c11 -O2 -Wall -Wextra -Werror ${EXTRA_CFLAGS:-} \
-  -I"$TLS_DIR/csrc" -I"$JDK_HOME/include" -I"$JDK_HOME/include/$JNI_MD" \
+  -I"$TLS_DIR/csrc" -I"$TLS_DIR/../ioerr/csrc" -I"$JDK_HOME/include" -I"$JDK_HOME/include/$JNI_MD" \
   "$TMP/driver.c" "$TLS_DIR/csrc/tls_android.c" \
   -L"$JDK_HOME/lib/server" -Wl,-rpath,"$JDK_HOME/lib/server" -ljvm -lpthread \
   -o "$TMP/driver"

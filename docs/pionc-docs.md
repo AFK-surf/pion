@@ -409,4 +409,4 @@ world_args(world) -> Array[String] | Command line, program name first.
 world_argc(world) -> Int | Argument count including program name.
 world_argv(world, i : Int) -> String | Argument `i` (`0` is program name).
 
-## std — Standard library packages (`pionc docs fs`, `pionc docs fs::read_file`)
+## std — Standard library packages (`pionc docs fs::read_file`, `pionc docs tls::tls_last_io_error`, `pionc docs fetch::cause_kind`)

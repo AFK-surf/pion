@@ -98,6 +98,10 @@ int32_t pion_tls_read_ex(
     char *err_buf,
     int32_t err_cap);
 
+/* The last read or write's transport error. Returns the std/ioerr kind
+ * (0 when absent); out_code receives the native code, or 0 for truncation. */
+int32_t pion_tls_last_io_error(void *h, int32_t *out_code);
+
 /* Interrupts a blocked (or upcoming) pion_tls_read_ex with -3 (Woken) without
  * closing or corrupting the TLS connection or losing buffered data. Checked at
  * pion_tls_read_ex entry (before draining buffered/socket data) and during

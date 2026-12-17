@@ -503,7 +503,7 @@ fn serve_garbage(w : World, lfd : Int, closed : AtomicInt) -> Unit {
   }
 }
 
-fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String) -> Unit {
+fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String, tls_closed : AtomicInt) -> Unit {
   let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
     Ok(l) => l
     Err(e) => {
@@ -554,6 +554,7 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
       Err(_) => ()
     }
     tls::tls_close(w, c)
+    let _ = tls_closed.fetch_add(1)
     if !more {
       break
     }
@@ -1601,6 +1602,55 @@ fn secrets_stay_hidden(w : World, base : String) -> Unit {
   hidden(fails(get(w, "http://user:sec%zzret@127.0.0.1/"), fetch::ErrorKind::InvalidUrl, "bad URL with credentials"), "invalid-url error")
 }
 
+fn https_resume_after_drop(w : World, port : Int) -> Unit {
+  let base = "https://localhost:" + port.to_string()
+  let req = direct("GET", base + "/object")
+  let body = StringBuilder()
+  let heads = AtomicInt::new(0)
+  let tag = StringBuilder()
+  let r = fetch::send_stream_head(w, req, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    check(h.status == 200 && h.content_length == 22L, "interrupted HTTPS response head")
+    match fetch::headers_get(h.headers, "ETag") {
+      Some(t) => tag.write_string(t)
+      None => return Err("missing ETag")
+    }
+    heads.store(1)
+    Ok(())
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    check(heads.load() == 1, "interrupted HTTPS body arrived before the head")
+    body.write_string(b.to_string())
+    if body.length() == 11 {
+      let release = ok(fetch::send(w, direct("GET", base + "/release")), "release interrupted TLS connection")
+      check(release.status == 204, "interrupt trigger")
+    }
+    Ok(())
+  })
+  match r {
+    Ok(_) => check(false, "truncated HTTPS body succeeded")
+    Err(e) => {
+      let cause = fetch::cause_kind(e)
+      check(e.kind == fetch::ErrorKind::Io && (cause == Some(ioerr::ErrorKind::UnexpectedEof) || cause == Some(ioerr::ErrorKind::ConnectionReset)), "HTTPS interruption cause: " + e.to_string())
+    }
+  }
+  check(heads.load() == 1 && body.to_string() == "first-half:", "received prefix before HTTPS interruption")
+  let resume = direct("GET", base + "/object")
+  check(fetch::set_header(resume, "Range", "bytes=" + body.length().to_string() + "-") is Ok(_), "HTTPS resume Range")
+  check(fetch::set_header(resume, "If-Range", tag.to_string()) is Ok(_), "HTTPS resume If-Range")
+  let resumed = fetch::send_stream_head(w, resume, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    check(h.status == 206 && h.content_length == 11L, "HTTPS range response head")
+    check(fetch::headers_get(h.headers, "Content-Range") == Some("bytes 11-21/22"), "HTTPS resume Content-Range")
+    Ok(())
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    body.write_string(b.to_string())
+    Ok(())
+  })
+  check(ok(resumed, "HTTPS resume after interrupted TLS").received == 11L, "HTTPS resumed byte count")
+  check(body.length() == 22 && body.to_string() == "first-half:second-half", "HTTPS reassembled body")
+  let mismatch = direct("GET", "https://127.0.0.1:" + port.to_string() + "/object")
+  let _ = fails_cause(fetch::send(w, mismatch), fetch::ErrorKind::Tls, None, "certificate name mismatch has no cause")
+  io_eprintln(w, "HTTPS transport cause and Range / If-Range resume ok")
+}
+
 fn https_cases(w : World, tls_port : Int, dir : String, plain : String) -> Unit {
   let base = "https://localhost:" + tls_port.to_string()
   // https -> http redirect: request() follows it, as on the previous release
@@ -2047,7 +2097,7 @@ fn socks_case(
   tcp_close(w, l)
 }
 
-fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int) -> Unit {
+fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int, tls_closed : AtomicInt) -> Unit {
   let before = open_fds(w)
   let ipv4 = "\x01\x7f\x00\x00\x01"
   let ipv6 = "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
@@ -2057,6 +2107,7 @@ fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int) 
   socks_case(w, "http://proxy.tested:" + port.to_string() + "/cl", "socks5h://u:p@", dns, port, "\x01\x01u\x01p", dns, Some("hello-cl"))
   socks_case(w, base + "/cl", "socks5://u:x@", ipv4, port, "\x01\x01u\x01x", ipv4, None)
   if tls_port > 0 {
+    let tls_before = tls_closed.load()
     let target = "https://localhost:" + tls_port.to_string() + "/hello"
     socks_case(w, target, "socks5h://", "\x03\x09localhost", tls_port, "", dns, Some("hello-tls localhost:" + tls_port.to_string()))
     let https_proxy = "https://u:p@localhost:" + tls_port.to_string()
@@ -2070,9 +2121,17 @@ fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int) 
     fetch::set_proxy(nested, https_proxy)
     let err = fails(fetch::send(w, nested), fetch::ErrorKind::Proxy, "HTTPS origin through HTTPS proxy")
     check(err.contains("nested TLS"), "nested TLS diagnostic")
+    wait_closed(w, tls_closed, tls_before + 2, "tls server after proxy cases")
   }
-  let after = open_fds(w)
-  check(before < 0 || after <= before, "proxy descriptors " + before.to_string() + " -> " + after.to_string())
+  if before >= 0 {
+    // Network.framework can release its descriptors after tls_close returns.
+    let deadline = clock_monotonic_us() + 5000000L
+    while open_fds(w) > before && clock_monotonic_us() < deadline {
+      sleep_ms(w, 1)
+    }
+    let after = open_fds(w)
+    check(after <= before, "proxy descriptors " + before.to_string() + " -> " + after.to_string())
+  }
 }
 
 // ---------------------------------------------------------------- system proxy
@@ -2137,6 +2196,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let silent_closed = AtomicInt::new(0)
   let garbage_closed = AtomicInt::new(0)
   let tls_ready : Channel[Int] = Channel::new(1)
+  let tls_closed = AtomicInt::new(0)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       serve_origin(w, l1, piece)
@@ -2154,7 +2214,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       serve_garbage(w, lg, garbage_closed)
     })
     spawn(s, fn() -> Unit {
-      serve_tls(w, cert, key, tls_ready, piece)
+      serve_tls(w, cert, key, tls_ready, piece, tls_closed)
     })
     let tls_port = match tls_ready.recv() {
       Some(p) => p
@@ -2166,7 +2226,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     redirects(w, base, base2)
     timeouts(w, base, ps, pg, silent_closed, garbage_closed)
     proxies(w, base, pp, tls_port, hits)
-    additional_proxy_cases(w, base, p1, tls_port)
+    additional_proxy_cases(w, base, p1, tls_port, tls_closed)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
     stream_head(w, base)
@@ -2176,6 +2236,10 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     io_mixed(w, dir, base)
     abort_cases(w, base, base2, tls_port, dir, cert, key)
     system_proxy_cases(w, base, pp, hits)
+    let drop_tls_port = env_port(w, "FETCH_E2E_DROP_TLS_PORT")
+    if drop_tls_port > 0 {
+      https_resume_after_drop(w, drop_tls_port)
+    }
     if tls_port > 0 {
       https_cases(w, tls_port, dir, base)
       let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))

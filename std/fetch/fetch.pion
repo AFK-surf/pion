@@ -162,8 +162,8 @@ pub enum ErrorKind {
 }
 
 /// A failed request: what went wrong (`kind`), a readable `message` (never
-/// containing URL passwords) and, when the failure came from a system call,
-/// its `cause` (`ioerr::IoError`: `ConnectionRefused`, `HostNotFound`,
+/// containing URL passwords) and the structured transport or system error in
+/// its `cause` when available (`ioerr::IoError`: `ConnectionRefused`, `HostNotFound`,
 /// `StorageFull`, ...; Rust `ureq::Error::Io`, Go `errors.As`). `message`
 /// carries the cause's text, except for the connect timeouts (`ConnectTimeout`,
 /// or `Timeout` when the total budget ran out first): their `message` names the
@@ -867,7 +867,7 @@ fn tls_read(w : World, t : tls::TlsConn, d : Deadline) -> Result[Chunk, FetchErr
       tls::TlsReadResult::Eof => return Ok(Chunk::Eof)
       tls::TlsReadResult::Timeout => return Err(read_timed_out(d, idle))
       tls::TlsReadResult::Woken => ()
-      tls::TlsReadResult::Error(e) => return Err(ferr(ErrorKind::Tls, e))
+      tls::TlsReadResult::Error(e) => return Err(tls_io_error(w, t, e))
     }
   }
   Err(unreachable())
@@ -981,7 +981,7 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
   }
   match tls::tls_write(w, t, all) {
     Ok(_) => ()
-    Err(e) => return Err(tls_write_err(d, e))
+    Err(e) => return Err(tls_write_err(w, t, d, e))
   }
   // (no large body after a cancel; after it, the next read's budget check)
   if aborting(d) {
@@ -990,18 +990,24 @@ fn tls_write(w : World, t : tls::TlsConn, head : String, body : Bytes, d : Deadl
   if body.length() > 65536 {
     match tls::tls_write_bytes(w, t, body) {
       Ok(_) => ()
-      Err(e) => return Err(tls_write_err(d, e))
+      Err(e) => return Err(tls_write_err(w, t, d, e))
     }
   }
   Ok(())
 }
 
-fn tls_write_err(d : Deadline, e : String) -> FetchError {
-  if aborting(d) || e.contains("timed out") {
+fn tls_write_err(w : World, t : tls::TlsConn, d : Deadline, e : String) -> FetchError {
+  if aborting(d) || e == "TLS write timed out" {
     total_expired(d)
   } else {
-    ferr(ErrorKind::Tls, e)
+    tls_io_error(w, t, e)
   }
+}
+
+fn tls_io_error(w : World, t : tls::TlsConn, msg : String) -> FetchError {
+  let cause = tls::tls_last_io_error(w, t, msg)
+  let kind = if cause is Some(_) { ErrorKind::Io } else { ErrorKind::Tls }
+  FetchError::{ kind, message: msg, cause }
 }
 
 /// TLS over the connected blocking socket `fd` (`tls_wrap_fd_with`) to `u`,

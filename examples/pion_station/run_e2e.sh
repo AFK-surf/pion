@@ -49,12 +49,10 @@ echo "release cold build: ${COLD_MS} ms | raw=${RAW_BYTES} B | stripped=${STRIPP
 echo "=== [2/5] Incremental Single-Handler Body Edit -> pionc test --json ==="
 # Work on a temporary copy of pion_station so the source tree is never touched.
 INC_ROOT="$TMP/inc_workspace"
-mkdir -p "$INC_ROOT/examples" "$INC_ROOT/std"
+mkdir -p "$INC_ROOT/examples"
 cp -R "$HERE" "$INC_ROOT/examples/pion_station"
-ln -s "$ROOT/std/tls" "$INC_ROOT/std/tls"
-ln -s "$ROOT/std/http" "$INC_ROOT/std/http"
-ln -s "$ROOT/std/json" "$INC_ROOT/std/json"
-ln -s "$ROOT/std/regex" "$INC_ROOT/std/regex"
+# Keep the standard library's relative dependencies intact in the fixture.
+ln -s "$ROOT/std" "$INC_ROOT/std"
 INC_CAS="$TMP/cas_inc"
 mkdir -p "$INC_CAS"
 # Warm the incremental cache first

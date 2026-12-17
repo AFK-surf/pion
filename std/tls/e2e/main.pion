@@ -16,6 +16,7 @@
 ///|      and leave `fd` open for caller to close cleanly
 
 import "tls"
+import "ioerr"
 import "http"
 import "json"
 
@@ -228,7 +229,13 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   let mut saw_eof7 = false
   while true {
     match tls::tls_read_result(world, c7, 1024, 0) {
-      tls::TlsTextReadResult::Data(s) => sb7.write_string(s)
+      tls::TlsTextReadResult::Data(s) => {
+        if tls::tls_last_io_error(world, c7, "") is Some(_) {
+          tls::tls_close(world, c7)
+          return Err("successful TLS read reported a transport error")
+        }
+        sb7.write_string(s)
+      }
       tls::TlsTextReadResult::Eof => {
         saw_eof7 = true
         break
@@ -422,7 +429,16 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   let c12 = tls::tls_connect(world, "localhost", port, true)?
   let _ = tls::tls_write(world, c12, http::format_request("GET", "localhost", port, "/trunc", ""))?
   match tls::tls_read_bytes_result(world, c12, 4096, 5000) {
-    tls::TlsReadResult::Error(_) => ()
+    tls::TlsReadResult::Error(e) => {
+      let cause = tls::tls_last_io_error(world, c12, e)
+      match cause {
+        Some(io) if io.kind == ioerr::ErrorKind::UnexpectedEof && io.code == 0 => ()
+        _ => {
+          tls::tls_close(world, c12)
+          return Err("truncated TLS record lost its transport cause: " + e)
+        }
+      }
+    }
     tls::TlsReadResult::Eof =>
     if !is_apple {
       tls::tls_close(world, c12)
