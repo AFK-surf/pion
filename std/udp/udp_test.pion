@@ -1,0 +1,278 @@
+import "ioerr"
+import "net"
+
+fn check_udp(cond : Bool, message : String) -> Unit {
+  if !cond {
+    panic(message)
+  }
+}
+
+fn udp_ok[T](result : Result[T, ioerr::IoError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e.message)
+  }
+}
+
+fn check_kind[T](result : Result[T, ioerr::IoError], kind : ioerr::ErrorKind) -> Unit {
+  match result {
+    Ok(_) => panic("expected " + ioerr::kind_name(kind))
+    Err(e) => check_udp(e.kind == kind, ioerr::kind_name(e.kind) + ": " + e.message)
+  }
+}
+
+fn udp_poller(w : World) -> net::Poller {
+  match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+}
+
+fn expect_readable(w : World, poller : net::Poller, fd : Int) -> Unit {
+  let n = net::poller_wait(w, poller, 2000)
+  check_udp(n == 1, "expected one readable UDP socket")
+  check_udp(poller.fds[0] == fd, "unexpected ready socket")
+  check_udp(net::has_event(poller.events[0], net::EV_READ), "missing EV_READ")
+}
+
+test "IPv4 loopback uses ephemeral ports and reports Poller readiness and WouldBlock" (w : World) {
+  let recv = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let send = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let (ip, port) = udp_ok(recv.local_addr(w))
+  let (sender_ip, sender_port) = udp_ok(send.local_addr(w))
+  check_udp(ip == "127.0.0.1" && port > 0, "invalid local address")
+  check_udp(sender_port > 0 && sender_port != port, "expected a distinct ephemeral port")
+
+  udp_ok(recv.set_nonblocking(w, true))
+  let buf = Bytes::new(8)
+  check_kind(recv.recv_from(w, buf), ioerr::ErrorKind::WouldBlock)
+  check_kind(recv.recv_from(w, Bytes::new(0)), ioerr::ErrorKind::WouldBlock)
+  let poller = udp_poller(w)
+  let fd = recv.raw_fd()
+  check_udp(net::poller_add(w, poller, fd, net::EV_READ), "register UDP socket")
+  check_udp(net::poller_wait(w, poller, 0) == 0, "empty socket is readable")
+  let data = Bytes::new(3)
+  data[0] = (255).to_byte()
+  data[2] = (42).to_byte()
+  check_udp(udp_ok(send.send_to(w, data, ip, port)) == 3, "wrong sent size")
+  expect_readable(w, poller, fd)
+  let (n, peer, peer_port) = udp_ok(recv.recv_from(w, buf))
+  check_udp(n == 3 && peer == sender_ip && peer_port == sender_port, "wrong sender or datagram size")
+  check_udp(buf[0].to_int() == 255 && buf[1].to_int() == 0 && buf[2].to_int() == 42, "bad payload")
+  check_kind(recv.recv_from(w, buf), ioerr::ErrorKind::WouldBlock)
+  check_udp(net::poller_del(w, poller, fd), "unregister UDP socket")
+  net::poller_close(w, poller)
+  udp_ok(recv.set_nonblocking(w, false))
+  recv.close(w)
+  send.close(w)
+}
+
+test "zero-byte datagrams and truncated receives keep datagram boundaries" (w : World) {
+  let socket = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let (ip, port) = udp_ok(socket.local_addr(w))
+  let poller = udp_poller(w)
+  let fd = socket.raw_fd()
+  check_udp(net::poller_add(w, poller, fd, net::EV_READ), "register UDP socket")
+  let empty = Bytes::new(0)
+  check_udp(udp_ok(socket.send_to(w, empty, ip, port)) == 0, "empty datagram send")
+  expect_readable(w, poller, fd)
+  let (empty_len, empty_peer, empty_port) = udp_ok(socket.recv_from(w, empty))
+  check_udp(empty_len == 0 && empty_peer == ip && empty_port == port, "empty datagram receive")
+  let data = "abcd".to_bytes()
+  check_udp(udp_ok(socket.send_to(w, data, ip, port)) == 4, "long datagram send")
+  expect_readable(w, poller, fd)
+  let short = Bytes::new(2)
+  let (n, peer, peer_port) = udp_ok(socket.recv_from(w, short))
+  check_udp(n == 2 && short.to_string() == "ab", "truncated datagram payload")
+  check_udp(peer == ip && peer_port == port, "truncated datagram peer")
+  check_udp(udp_ok(socket.send_to(w, data, ip, port)) == 4, "send for zero-capacity receive")
+  expect_readable(w, poller, fd)
+  let (zero_n, zero_peer, zero_port) = udp_ok(socket.recv_from(w, empty))
+  check_udp(zero_n == 0 && zero_peer == ip && zero_port == port, "zero-capacity receive lost peer")
+  udp_ok(socket.set_nonblocking(w, true))
+  check_kind(socket.recv_from(w, short), ioerr::ErrorKind::WouldBlock)
+  check_udp(net::poller_del(w, poller, fd), "unregister UDP socket")
+  net::poller_close(w, poller)
+  socket.close(w)
+}
+
+test "IPv6 loopback and IPv4 traffic on an IPv6 wildcard socket" (w : World) {
+  let first = UdpSocket::bind(w, "0:0:0:0:0:0:0:1", 0)
+  let recv = match first {
+    Ok(s) => s
+    Err(e) => {
+      if ioerr::is_unsupported(e) || e.kind == ioerr::ErrorKind::AddrNotAvailable {
+        io_println(w, "std/udp test: IPv6 loopback SKIPPED (" + e.message + ")")
+        return
+      }
+      panic(e.message)
+    }
+  }
+  let (ip, port) = udp_ok(recv.local_addr(w))
+  check_udp(ip == "::1" && port > 0, "noncanonical IPv6 local address")
+  let send = udp_ok(UdpSocket::bind(w, "::1", 0))
+  let (_, sender_port) = udp_ok(send.local_addr(w))
+  let poller = udp_poller(w)
+  let fd = recv.raw_fd()
+  check_udp(net::poller_add(w, poller, fd, net::EV_READ), "register IPv6 socket")
+  let data = "v6".to_bytes()
+  check_udp(udp_ok(send.send_to(w, data, ip, port)) == 2, "IPv6 send")
+  expect_readable(w, poller, fd)
+  let buf = Bytes::new(2)
+  let (n, peer, peer_port) = udp_ok(recv.recv_from(w, buf))
+  check_udp(n == 2 && buf.to_string() == "v6" && peer == ip && peer_port == sender_port, "IPv6 receive")
+  check_udp(net::poller_del(w, poller, fd), "unregister IPv6 socket")
+  recv.close(w)
+  send.close(w)
+
+  let dual = udp_ok(UdpSocket::bind(w, "::", 0))
+  let v4 = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let (any, dual_port) = udp_ok(dual.local_addr(w))
+  let (_, v4_port) = udp_ok(v4.local_addr(w))
+  check_udp(any == "::" && dual_port > 0, "IPv6 wildcard local address")
+  let v4_fd = v4.raw_fd()
+  check_udp(net::poller_add(w, poller, v4_fd, net::EV_READ), "register IPv4 socket")
+  check_udp(udp_ok(dual.send_to(w, data, "127.0.0.1", v4_port)) == 2, "dual-stack IPv4 send")
+  expect_readable(w, poller, v4_fd)
+  let (v4_n, v4_peer, v4_peer_port) = udp_ok(v4.recv_from(w, buf))
+  check_udp(v4_n == 2 && v4_peer == "127.0.0.1" && v4_peer_port == dual_port, "dual-stack IPv4 sender")
+  check_udp(net::poller_del(w, poller, v4_fd), "unregister IPv4 socket")
+  let dual_fd = dual.raw_fd()
+  check_udp(net::poller_add(w, poller, dual_fd, net::EV_READ), "register dual-stack socket")
+  check_udp(udp_ok(v4.send_to(w, data, "127.0.0.1", dual_port)) == 2, "send to dual-stack socket")
+  expect_readable(w, poller, dual_fd)
+  let (dual_n, dual_peer, dual_peer_port) = udp_ok(dual.recv_from(w, buf))
+  check_udp(dual_n == 2 && dual_peer == "127.0.0.1" && dual_peer_port == v4_port, "mapped IPv4 peer")
+  check_udp(net::poller_del(w, poller, dual_fd), "unregister dual-stack socket")
+  net::poller_close(w, poller)
+  v4.close(w)
+  dual.close(w)
+}
+
+test "sending to a closed port does not interrupt subsequent UDP receives" (w : World) {
+  let recv = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let send = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let closed = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let (ip, port) = udp_ok(recv.local_addr(w))
+  let (sender_ip, sender_port) = udp_ok(send.local_addr(w))
+  let (closed_ip, closed_port) = udp_ok(closed.local_addr(w))
+  closed.close(w)
+
+  udp_ok(recv.set_nonblocking(w, true))
+  let poller = udp_poller(w)
+  let fd = recv.raw_fd()
+  check_udp(net::poller_add(w, poller, fd, net::EV_READ), "register UDP socket")
+  let probe = "probe".to_bytes()
+  check_udp(udp_ok(recv.send_to(w, probe, closed_ip, closed_port)) == 5, "send to closed port")
+  let data = "reply".to_bytes()
+  check_udp(udp_ok(send.send_to(w, data, ip, port)) == 5, "send to receiver")
+  expect_readable(w, poller, fd)
+  check_udp(!net::has_event(poller.events[0], net::EV_ERR), "UDP reset reported as a poll error")
+  let buf = Bytes::new(5)
+  let (n, peer, peer_port) = udp_ok(recv.recv_from(w, buf))
+  check_udp(n == 5 && buf.to_string() == "reply", "wrong datagram payload")
+  check_udp(peer == sender_ip && peer_port == sender_port, "wrong datagram sender")
+  check_udp(net::poller_del(w, poller, fd), "unregister UDP socket")
+  net::poller_close(w, poller)
+  recv.close(w)
+  send.close(w)
+}
+
+test "invalid addresses and port widths are rejected" (w : World) {
+  let invalid = ioerr::ErrorKind::InvalidInput
+  for ip in ["", "localhost", "127.0.0.1\u{0}extra", "[::1]", "::g", "fe80::1%4294967296", "fe80::1%"] {
+    check_kind(UdpSocket::bind(w, ip, 0), invalid)
+  }
+  check_kind(UdpSocket::bind(w, "127.0.0.1", -1), invalid)
+  check_kind(UdpSocket::bind(w, "127.0.0.1", 65536), invalid)
+  let socket = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let data = Bytes::new(1)
+  check_kind(socket.send_to(w, data, "127.0.0.1", 0), invalid)
+  check_kind(socket.send_to(w, data, "127.0.0.1", 65536), invalid)
+  check_kind(socket.join_multicast_v4(w, "127.0.0.1", "0.0.0.0"), invalid)
+  check_kind(socket.join_multicast_v6(w, "::1", 0U), invalid)
+  socket.close(w)
+}
+
+test "close is shared by aliases and idempotent" (w : World) {
+  let old = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  let alias = old
+  old.close(w)
+  let next = udp_ok(UdpSocket::bind(w, "127.0.0.1", 0))
+  alias.close(w)
+  check_udp(alias.raw_fd() == -1 && old.raw_fd() == -1, "closed descriptor is still exposed")
+  let invalid = ioerr::ErrorKind::InvalidInput
+  let buf = Bytes::new(1)
+  check_kind(alias.local_addr(w), invalid)
+  check_kind(alias.recv_from(w, buf), invalid)
+  check_kind(alias.send_to(w, buf, "127.0.0.1", 1), invalid)
+  check_kind(alias.set_nonblocking(w, true), invalid)
+  check_kind(alias.set_broadcast(w, true), invalid)
+  check_kind(alias.join_multicast_v4(w, "239.255.0.1", "127.0.0.1"), invalid)
+  check_kind(alias.join_multicast_v6(w, "ff01::1234", 0U), invalid)
+  let _ = udp_ok(next.local_addr(w))
+  next.close(w)
+}
+
+test "with_bound closes the socket after Ok and Err results" (w : World) {
+  let sockets : Array[UdpSocket] = []
+  let result = UdpSocket::with_bound(w, "127.0.0.1", 0, fn(socket : UdpSocket) -> Result[Int, ioerr::IoError] {
+    sockets.push(socket)
+    let (_, port) = socket.local_addr(w)?
+    Ok(port)
+  })
+  check_udp(udp_ok(result) > 0, "callback value was lost")
+  check_udp(sockets[0].raw_fd() == -1, "socket is still open after Ok")
+  let failed = UdpSocket::with_bound(w, "127.0.0.1", 0, fn(socket : UdpSocket) -> Result[Unit, ioerr::IoError] {
+    sockets.push(socket)
+    Err(ioerr::other("callback error"))
+  })
+  check_kind(failed, ioerr::ErrorKind::Other)
+  check_udp(sockets[1].raw_fd() == -1, "socket is still open after Err")
+}
+
+test "socket options and join and leave on loopback" (w : World) {
+  let first = UdpSocket::bind_reuse(w, "0.0.0.0", 0, true, true)
+  let (socket, reuse_port) = match first {
+    Ok(s) => (s, true)
+    Err(e) => {
+      check_udp(ioerr::is_unsupported(e), e.message)
+      (udp_ok(UdpSocket::bind_reuse(w, "0.0.0.0", 0, true, false)), false)
+    }
+  }
+  let (ip, port) = udp_ok(socket.local_addr(w))
+  let other = udp_ok(UdpSocket::bind_reuse(w, ip, port, true, reuse_port))
+  if reuse_port {
+    udp_ok(socket.set_reuse_port(w, true))
+  } else {
+    check_kind(socket.set_reuse_port(w, true), ioerr::ErrorKind::Unsupported)
+  }
+  udp_ok(socket.set_reuse_addr(w, true))
+  udp_ok(socket.set_broadcast(w, true))
+  udp_ok(socket.set_broadcast(w, false))
+  udp_ok(socket.set_multicast_loop_v4(w, false))
+  udp_ok(socket.set_multicast_loop_v4(w, true))
+  udp_ok(socket.set_multicast_ttl_v4(w, 255))
+  udp_ok(socket.set_multicast_ttl_v4(w, 0))
+  check_kind(socket.set_multicast_ttl_v4(w, 256), ioerr::ErrorKind::InvalidInput)
+  udp_ok(socket.join_multicast_v4(w, "239.255.0.1", "127.0.0.1"))
+  udp_ok(other.join_multicast_v4(w, "239.255.0.1", "127.0.0.1"))
+  udp_ok(other.leave_multicast_v4(w, "239.255.0.1", "127.0.0.1"))
+  udp_ok(socket.leave_multicast_v4(w, "239.255.0.1", "127.0.0.1"))
+  other.close(w)
+  socket.close(w)
+}
+
+test "interface enumeration includes the active IPv4 loopback address" (w : World) {
+  let entries = udp_ok(netif_addrs(w))
+  let mut found = false
+  for entry in entries {
+    check_udp(entry.name != "" && entry.addr != "", "incomplete address")
+    check_udp(entry.addr.contains(":") == entry.is_ipv6, "incorrect address family")
+    if entry.addr == "127.0.0.1" && entry.is_loopback && entry.is_up {
+      check_udp(entry.index != 0U, "invalid loopback interface index")
+      found = true
+    }
+  }
+  check_udp(found, "missing active IPv4 loopback address")
+}
