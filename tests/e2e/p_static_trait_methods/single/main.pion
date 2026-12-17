@@ -207,6 +207,140 @@ fn via_mk2[T : Mk2](x : T) -> T {
   T::mk(0)
 }
 
+// Static impl methods return through `%__sret` (`pionc-v0.45`): `Result[Self, E]`,
+// a boxed `Option[Int64]`, an unpacked tuple, a wide `Result[(Int, Int), E]` and a `val struct`,
+// called directly, through a bound, by tail call, from closures and escaping; the
+// receiver method `shape` keeps its boxed return (its `dyn` vtable wrapper calls it).
+struct DErr {
+  msg : String
+}
+
+val struct V3 {
+  a : Int
+  b : Int
+  c : Int
+}
+
+trait Dec {
+  fn dec(n : Int) -> Result[Self, DErr]
+  fn pair(n : Int) -> (Int64, Int64)
+  fn wide(n : Int) -> Result[(Int, Int), DErr]
+  fn big(n : Int) -> Option[Int64]
+  fn mkv(n : Int) -> V3
+  fn shape(self : Self) -> Result[Int, DErr]
+}
+
+impl Dec for Int {
+  fn dec(n : Int) -> Result[Int, DErr] {
+    if n < 0 { Err(DErr::{ msg: "neg" + n.to_string() }) } else { Ok(n * 2) }
+  }
+  fn pair(n : Int) -> (Int64, Int64) {
+    (n.to_int64(), n.to_int64() + 1L)
+  }
+  fn wide(n : Int) -> Result[(Int, Int), DErr] {
+    if n == 0 { Err(DErr::{ msg: "zero" }) } else { Ok((n, 0 - n)) }
+  }
+  fn big(n : Int) -> Option[Int64] {
+    if n > 0 { Some(n.to_int64() * 4000000000L) } else { None }
+  }
+  fn mkv(n : Int) -> V3 {
+    V3::{ a: n, b: n + 1, c: n + 2 }
+  }
+  fn shape(self : Int) -> Result[Int, DErr] {
+    Int::dec(self)
+  }
+}
+
+impl Dec for V3 {
+  fn dec(n : Int) -> Result[V3, DErr] {
+    match Int::dec(n) {
+      Ok(x) => Ok(V3::{ a: x, b: n, c: 7 })
+      Err(e) => Err(e)
+    }
+  }
+  fn pair(n : Int) -> (Int64, Int64) {
+    Int::pair(n + 10)
+  }
+  fn wide(n : Int) -> Result[(Int, Int), DErr] {
+    Int::wide(n)
+  }
+  fn big(n : Int) -> Option[Int64] {
+    Int::big(n - 1)
+  }
+  fn mkv(n : Int) -> V3 {
+    Int::mkv(n * 3)
+  }
+  fn shape(self : V3) -> Result[Int, DErr] {
+    Ok(self.a + self.b + self.c)
+  }
+}
+
+fn dec_q[T : Dec](n : Int) -> Result[T, DErr] {
+  T::dec(n)
+}
+
+fn dec_try(n : Int) -> Result[Int, DErr] {
+  let v = Int::dec(n)?
+  let (p, q) = V3::wide(n)?
+  Ok(v + p + q)
+}
+
+fn dec_apply(f : (Int) -> Result[Int, DErr], x : Int) -> Int {
+  match f(x) {
+    Ok(v) => v
+    Err(_) => -1
+  }
+}
+
+fn show_dec(r : Result[Int, DErr]) -> String {
+  match r {
+    Ok(v) => "ok" + v.to_string()
+    Err(e) => "err" + e.msg
+  }
+}
+
+fn show_big(o : Option[Int64]) -> String {
+  match o {
+    Some(v) => v.to_string()
+    None => "none"
+  }
+}
+
+fn dec_demo() -> String {
+  let mut out = show_dec(Int::dec(5)) + " " + show_dec(Int::dec(-3)) + " " + show_dec(dec_q(4))
+  let rv : Result[V3, DErr] = dec_q(6)
+  match rv {
+    Ok(v) => out = out + " v" + (v.a + v.b + v.c).to_string()
+    Err(e) => out = out + " " + e.msg
+  }
+  match V3::dec(-1) {
+    Ok(_) => out = out + " ?"
+    Err(e) => out = out + " " + e.msg
+  }
+  let (p, q) = V3::pair(1)
+  out = out + " " + p.to_string() + "," + q.to_string()
+  match Int::wide(3) {
+    Ok((a, b)) => out = out + " w" + a.to_string() + "," + b.to_string()
+    Err(e) => out = out + " " + e.msg
+  }
+  out = out + " " + show_dec(dec_try(2)) + " " + show_dec(dec_try(0)) + " " + show_dec(dec_try(-2))
+  out = out + " " + show_big(Int::big(2)) + " " + show_big(V3::big(1))
+  let m = V3::mkv(2)
+  out = out + " m" + m.a.to_string() + m.b.to_string() + m.c.to_string()
+  let g = fn(x : Int) -> Result[Int, DErr] { Int::dec(x) }
+  out = out + " h" + dec_apply(g, 21).to_string() + "," + dec_apply(g, -1).to_string()
+  let kept : Array[Result[Int, DErr]] = [Int::dec(1), Int::dec(-9), V3::mkv(1).shape()]
+  let mut ks = ""
+  for k in kept {
+    ks = ks + show_dec(k)
+  }
+  let seven = 7
+  out = out + " " + ks + " " + show_dec(seven.shape())
+  let held = V3::wide(8)
+  let held_v = V3::mkv(4)
+  out + " " + held.is_ok().to_string() + held_v.c.to_string()
+}
+
 pub fn main(w : World) -> Int {
   let v : Option[Int] = parse_as("42")
   io_println(w, show_opt_int(v))
@@ -259,5 +393,6 @@ pub fn main(w : World) -> Int {
     Some(Red) => io_println(w, "red")
     _ => io_println(w, "?")
   }
+  io_println(w, dec_demo())
   0
 }
