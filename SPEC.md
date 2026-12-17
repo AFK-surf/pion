@@ -1473,7 +1473,7 @@ on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
 exported as a no-op in `pion_wasm_rt*.mjs`), so cross-platform code can call
 `extern "C" fn ... = "pion_rt_trim"` without target-specific stubs.
 On Wasm32, `pion_rt_trim_thread`, `pion_rt_allocator_stats` and `pion_rt_allocator_slab_classes` are provided as JS host imports in `pion_wasm_rt*.mjs` (no-op, zero-fill of `out[0..count-1]` and `0`, respectively, matching `std/os`).
-Unlike `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, and `pion_rt_allocator_slab_classes` (which are public runtime contracts), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
+Unlike `pion_rt_trim`, `pion_rt_trim_thread`, `pion_rt_allocator_stats`, and `pion_rt_allocator_slab_classes` (which are public runtime contracts), public raw pointer allocators (`pion_ptr_alloc`, `pion_ptr_free`), and package-level C stub namespaces (`pion_cli_*`, `pion_fs_std_*`, `pion_fs_test_*`, `pion_fs_cpath`, `pion_os_*`, `pion_proc_*`, `pion_tls_*`, `pion_term_*`, `pion_dial_*`, `pion_udp_*`, `pion_ioerr_*`), `extern "C"` declarations (including `#wasm_import("pion_rt", ...)` imports) cannot bind or export reserved `libpionrt.a` capability and internal ABI symbols (`E_RESERVED_RUNTIME_SYM`):
 - World/OS I/O and clock entries: `pion_world_*`, `pion_tcp_*`, `pion_poll_*`, `pion_sleep_ms`, `pion_fs_mmap_ro`, `pion_fs_write_atomic_bytes`, `pion_clock_monotonic_us`, and any `world: true` runtime primitive C symbol;
 - private RC, managed object allocation, concurrency, TLS, and raw string construction ABI entries: `pion_rc_*`, `pion_destroy_obj`, `pion_alloc`, `pion_alloc_uninit`, `pion_str_from_cstr`, `pion_tl_*`, `pion_enter_mt`, `pion_once_call`, `pion_scope_*`, `pion_spawn*`, `pion_mutex_*`, and `pion_chan_*`.
 
@@ -3972,6 +3972,28 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `wq_flush_result` writes a pending tail directly via `tcp_write_sb_nb` without sealing when it drains in one call, and `wq_send`/`wq_send_sb` fast-path an empty queue directly via `tcp_write_nb`/`tcp_write_sb_nb` before queueing any unsent tail), `wq_pending` is `O(1)`, `wq_advance` releases sent segments immediately and compacts the slot array into a right-sized one once its sent prefix is `>= 32` slots and at least half of it (a fully drained queue keeps at most 64 slots), so a queue under sustained backpressure stays linear.
   Enum wrappers replace the `IO_AGAIN`/`0`/`-1` codes for exhaustive `match`: `poller_wait_result -> WaitResult` (`Ready(Int)` / `Timeout` / `Error`), `tcp_read_nb_result`/`tcp_write_nb_result`/`tcp_write_sb_nb_result`/`tcp_write_bytes_nb_result`/`tcp_write_imm_bytes_nb_result -> IoResult` (`Bytes(Int)` / `WouldBlock` / `Eof` (reads only) / `Error`;
   `max_bytes <= 0` is `Error`), `wq_flush_result -> FlushResult` (`Flushed` / `WouldBlock` / `Error`) and `tcp_accept_nb_result -> AcceptResult` (`Accepted(Int)` / `WouldBlock` / `Error`), all `#derive(Eq)` (`Error`, not `Err`, so the variants never shadow `Result::Err`). Cross-thread wakeups: `waker_new(w) -> Result[WakeHandle, String]` opens a `Send` handle not yet bound to a poller (to hand to worker threads, e.g. in an `ImmArray[WakeHandle]`), `poller_attach_waker(w, p, h) -> Bool` registers it with `EV_READ`, `poller_waker_new(w, p)` does both, `waker_wake`/`waker_drain`/`waker_fd` signal and consume it, and `waker_close(w, p, h)` / `waker_close_unattached(w, h)` close it (idempotent, one shared closed flag).
+- **`std/udp`**: IPv4 and IPv6 datagrams, multicast, broadcast and local interface addresses.
+  The package supports macOS, iOS, Linux, Android and Windows.
+  Its link tables compile `std/udp/csrc/` on demand, with `libpionrt.a` `+0 B` and no native sources in `std/net`.
+  `UdpSocket::bind(w, addr, port)` takes a numeric IPv4 or unbracketed IPv6 address with an optional numeric scope ID, and port 0 selects an ephemeral port.
+  An IPv6 wildcard socket accepts both families, and IPv4 peers use IPv4 text even when the kernel reports a mapped IPv6 address.
+  `bind_reuse(w, addr, port, reuse_addr, reuse_port)` sets reuse options before binding, so multiple multicast listeners can share a port.
+  Windows multicast listeners use address reuse, and requesting `SO_REUSEPORT` returns `Unsupported` there.
+  Every operation that accesses the socket or operating system takes `World`, and `raw_fd()` only reads the stored handle.
+  `local_addr(w)` returns the numeric address and actual bound port.
+  `send_to(w, data, addr, port)` sends one datagram, and `recv_from(w, buf)` writes directly into caller-owned `Bytes` and returns `(bytes_copied, peer_addr, peer_port)`.
+  A short receive buffer discards the datagram's excess, and a zero-byte datagram is a successful receive.
+  A zero-capacity buffer consumes one available datagram and returns zero copied bytes with its peer address.
+  Windows sockets suppress asynchronous UDP port and network unreachable reports so a failed destination does not interrupt reception from other peers.
+  Sockets begin in blocking mode, and `set_nonblocking(w, on)` lets callers receive `ioerr::ErrorKind::WouldBlock` when the socket is not ready.
+  A borrowed `raw_fd()` registers with `std/net`'s `Poller`, and callers unregister it before closing the socket.
+  `close(w)` closes once even through aliases, and closed handles return `-1` from `raw_fd()` and `InvalidInput` from other operations.
+  Call `close(w)` after use, or use `with_bound` to close the socket when its callback returns `Ok` or `Err`.
+  Broadcast and IPv4 multicast loop and TTL are socket options.
+  IPv4 multicast options and membership require a socket bound to an IPv4 address.
+  IPv4 multicast join and leave take a group address and local interface address, and IPv6 membership takes a group address and interface index.
+  `netif_addrs(w)` enumerates assigned addresses with interface name, index, address text, address family, loopback flag and up flag.
+  Interface enumeration uses `getifaddrs` on POSIX (Android API 24+) and `GetAdaptersAddresses` on Windows.
 - **`std/dial`**: TCP and Unix-domain socket connections with a deadline (Go `net.DialTimeout`), in its own package so `std/net` stays pure Pion and buildable without a C compiler or assembler: C glue `std/dial/csrc/dial_posix.c` for macOS / iOS / Linux / Android and `std/dial/csrc/dial_win.c` for Windows (kernel32 + `ws2_32` + CRT, MSVC / MinGW-w64 / `arm64_win`) via `[link.<os>] c_sources` (plus `[link] cc_flags = ["-I../ioerr/csrc"]` for `pion_ioerr.h`), `libpionrt.a` `+0 B`. `tcp_connect_timeout(w, host, port, timeout_ms) -> Result[Int, ioerr::IoError]` resolves `host` (DNS name, IPv4 literal, or IPv6 literal without brackets;
   POSIX `getaddrinfo`, Windows `GetAddrInfoW` on the strict UTF-16 conversion) and connects Happy Eyeballs style (RFC 8305, Go `net.Dialer.FallbackDelay`) under one shared deadline: the addresses are interleaved by family, IPv6 first (`v6₁, v4₁, v6₂, v4₂, …`, each family in resolver order), a non-blocking `connect` is started on the first, and the next one starts when the previous has had 250 ms without an answer or as soon as an attempt fails, without cancelling attempts in flight (at most 8 at once);
   the first socket to connect wins and every other attempt is closed, so a slow or black-holed first address (Windows retries a refused connect for about 2 s, e.g. an IPv6 `localhost` with nothing listening) costs at most 250 ms.
@@ -4561,7 +4583,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows the parent not attached to its console;
     otherwise the case fails with the group state instead of signalling the driver and the shell that runs the script.
 - **`std/ioerr`**: the standard library's error type with a kind (Rust `std::io::Error` + `ErrorKind`, Go `errors.Is(err, fs.ErrNotExist)`), pure Pion with no object file of its own (`libpionrt.a` `+0 B`);
-  packages whose failures come from the OS return `Result[T, ioerr::IoError]` (`std/fs`, `std/dial`, `std/term`, `std/rand`, `std/os` and `std/proc` today, and `std/fetch` carries one as `FetchError.cause`;
+  packages whose failures come from the OS return `Result[T, ioerr::IoError]` (`std/fs`, `std/dial`, `std/udp`, `std/term`, `std/rand`, `std/os` and `std/proc` today, and `std/fetch` carries one as `FetchError.cause`;
   `std/net`, `std/http` and `std/tls` keep `Result[T, String]` until they are migrated one by one;
   a migration that would break callers keeps a `Result[_, String]` wrapper for one release, except `std/proc`, which moved in one step together with its second generation).
   - `pub struct IoError { pub kind : ErrorKind, pub code : Int, pub message : String }` (`#derive(Eq)`, like `ErrorKind`, so `e.kind == ErrorKind::NotFound` and `Result[_, IoError]` comparisons work;
