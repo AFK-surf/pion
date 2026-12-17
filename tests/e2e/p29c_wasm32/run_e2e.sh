@@ -5835,6 +5835,77 @@ SB2_RUNS=$(grep -c "content-wopt-b2" "$WOPT_LOG" || true)
 [ "$SB2_RUNS" -eq 1 ] || { echo "FAIL: changed wasm-opt content at same path/size/mtime/version reused the CAS (runs=$SB2_RUNS, want 1)" >&2; exit 1; }
 echo "  wasm-opt CAS tag: cross-directory copy HIT (1 run), same path/size/mtime/version with new content MISS -> OK"
 
+# Single-file builds share the final module across output paths. Use a large
+# include_bytes value so the backend has to emit a separate data symbol.
+(
+  case "$PIONC" in /*) ;; */*) PIONC="$PWD/$PIONC" ;; esac
+  cd "$WOPT_DIR"
+  export PION_WASM_OPT="$PWD/opt-a" PION_NO_WASM_OPT="" PION_CAS_TRACE=1
+  make_fake_wopt "$PWD/opt-a" single-a "$PWD/single.log"
+  make_fake_wopt "$PWD/opt-b" single-b "$PWD/single.log"
+  cat > single.pion <<'EOF'
+let DATA : ImmBytes = include_bytes("payload.bin")
+
+fn main(w : World) -> Unit {
+  io_println(w, DATA[0].to_int().to_string())
+}
+EOF
+  payload() { python3 -c 'import sys; open("payload.bin", "wb").write(sys.argv[1].encode() * 4096)' "$1"; }
+  single_build() {
+    expected=$1
+    calls=$2
+    shift 2
+    "$PIONC" build --release --target wasm32 single.pion "$@" 2>trace || { cat trace >&2; exit 1; }
+    grep -Fq "[cas-wasm-bin] $expected key=" trace && [ "$(wc -l < single.log)" -eq "$calls" ] || {
+      echo "FAIL: expected $expected and $calls optimizer calls" >&2
+      cat trace single.log >&2
+      exit 1
+    }
+  }
+  payload A
+  export PION_CACHE_DIR="$PWD/single-cas"
+  single_build MISS 1 -o a.wasm
+  single_build HIT 1 -o nested/b.wasm --diag-compile=hot.json
+  python3 - <<'CHECK'
+import json
+report = json.load(open("hot.json"))
+assert report["cas"]["hit"] == 1 and report["cas"]["miss"] == 0, report
+assert report["critical_path"]["wasm_compile"] is None, report
+CHECK
+  cmp a.wasm nested/b.wasm
+  single_build HIT 1
+  cmp a.wasm single-cas/bin/*.wasm
+  export PION_CACHE_DIR="$PWD/implicit-cas"
+  single_build MISS 2
+  single_build HIT 2
+  cmp a.wasm implicit-cas/bin/*.wasm
+  payload B
+  single_build MISS 3 -o changed.wasm
+  python3 - <<'PY'
+from pathlib import Path
+assert b"A" * 4096 in Path("a.wasm").read_bytes()
+assert b"B" * 4096 in Path("changed.wasm").read_bytes()
+PY
+  PION_WASM_OPT="$PWD/opt-b" single_build MISS 4
+  PION_CACHE_SALT=single-salted single_build MISS 5
+  PION_NO_WASM_OPT=1 single_build MISS 5
+  PION_NO_WASM_OPT=1 single_build HIT 5
+  single_build MISS 6 --profile=alloc -o prof.wasm
+  single_build HIT 6 --profile=alloc -o again.wasm
+  cmp prof.wasm.syms again.wasm.syms
+  rm implicit-cas/bin/*.wasm.syms
+  single_build MISS 7 --profile=alloc
+  # A failed CAS rename must still deliver the private staged output to -o.
+  export PION_CACHE_DIR="$PWD/single-cas"
+  payload A
+  module=$(echo single-cas/bin/*.wasm)
+  rm "$module"
+  mkdir "$module"
+  single_build MISS 8 -o fallback.wasm
+  cmp a.wasm fallback.wasm
+  echo "  single-file Wasm CAS: named and implicit outputs, blobs, optimizer, salt and symbols OK"
+)
+
 # 4. PION_NO_WASM_OPT=1 disables optimization even when PION_WASM_OPT is set
 DOC_OFF=$(PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT=1 "$PIONC" doctor --json || true)
 printf '%s' "$DOC_OFF" | grep -q '"wasm_opt":""' || {

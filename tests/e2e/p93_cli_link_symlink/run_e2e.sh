@@ -635,6 +635,8 @@ N2=$(ls "$W/cas_wo/bin" | grep -c '\.wasm$')
 [ "$N1" = 1 ] && [ "$N2" = 2 ] || fail "wasm-opt on/off share a CAS module ($N1 then $N2 .wasm files)"
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 -o "$W/out/keep.wasm" "$PROG"
 WSUM=$(cksum < "$W/out/keep.wasm")
+# Force publication: changing only a fake tool's environment leaves its CAS key intact.
+export PION_CACHE_DIR="$W/cas_we"
 if FAKE_WOPT_FAIL=1 PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm32 -o "$W/out/keep.wasm" "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded with a failing wasm-opt"
 fi
@@ -645,7 +647,6 @@ if FAKE_WOPT_EMPTY=1 PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm
   fail "pionc build succeeded although wasm-opt wrote an empty file"
 fi
 [ "$(cksum < "$W/out/keep.wasm")" = "$WSUM" ] || fail "empty wasm-opt output replaced the old -o output"
-export PION_CACHE_DIR="$W/cas_we"
 if FAKE_WOPT_EMPTY=1 PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm32 "$PROG" > "$W/fail.out" 2>&1; then
   fail "pionc build succeeded although wasm-opt wrote an empty CAS module"
 fi

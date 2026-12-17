@@ -586,7 +586,6 @@ fn drv_build_wasm_targets_ex(
     let clean_started = drv_diag_now(world, diag)
     all_ssa = cleanup_wasm32_rc_ssa_opts(compiled.ssa, drv_j2_disable_mask(world))
     drv_diag_phase(world, diag, "inline_rc", clean_started)
-    if diag is Some(d) { drv_diag_cas(d, "wasm_monolithic_codegen", false, "cache_bypassed") }
   }
 
   if emit_ssa_path != "" {
@@ -595,6 +594,81 @@ fn drv_build_wasm_targets_ex(
       return Err("failed to write --emit-ssa file: " + emit_ssa_path)
     }
   }
+
+  // Include the compiler fingerprint (`wasm_fp`) alongside `wopt_tag` so upgrading
+  // the Wasm32 backend never collides with cached single-file `.wasm` outputs even
+  // when `PION_NO_WASM_OPT=1` and the QBE SSA text is unchanged.
+  let wasm_fp = drv_wasm_out_fp(world, drv_compute_self_fp(world, "wasm32-v3"), wopt_tag, "wasm32-v3")
+  // Large include_bytes/include_str data lives outside the SSA text.
+  let blob_tag = if single_blobs.length() > 0 {
+    let keys = single_blobs.keys()
+    drv_sort_strings(keys)
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < keys.length() {
+      let key = keys[i]
+      if single_blobs.get(key) is Some(bytes) {
+        sb.write_string(key + ":" + bytes.length().to_string() + ":" + drv_sha256_str(bytes) + "|")
+      }
+      i = i + 1
+    }
+    "blobs:" + drv_sha256_str(sb.to_string()) + "|"
+  } else {
+    ""
+  }
+  let ssa_key = drv_prefix16(
+    drv_sha256_str(
+      wasm_fp +
+      "|" +
+      (if effective_wasm_names { "names|" } else { "" }) +
+      (if wasm_flags != 0 { "wflags:" + wasm_flags.to_string() + "|" } else { "" }) +
+      (if prof_mask != 0 {
+        "prof:" + prof_mask.to_string() + "|syms:" + drv_sha256_str(compiled_syms) + "|"
+      } else {
+        ""
+      }) +
+      blob_tag +
+      wopt_tag +
+      "|" +
+      all_ssa,
+    ),
+  )
+  let safe_wasm_stem = drv_cas_safe_stem(pkg_name)
+  let wasm_disk_name = safe_wasm_stem + "_" + ssa_key + ".wasm"
+  let cached_wasm = cache_dir + "/bin/" + wasm_disk_name
+  let wkey = "nativebin:" + wasm_disk_name
+  let cacheable = cas_is_safe_key(wkey)
+  let need_syms = prof_mask != 0 && compiled_syms.length() > 0
+  let wpin = if cacheable { drv_cas_pin_open(world, cache_dir) } else { drv_cas_pin_none() }
+  if out_bin_arg == "" { wpin.handoff = caller_pin }
+  let hit = cacheable && drv_is_nonempty_regular_file(world, cached_wasm) &&
+    (!need_syms || drv_is_regular_file(cached_wasm + ".syms")) &&
+    match wpin.handoff {
+      Some(cp) => drv_cas_pin_and_verify_strict(world, cache_dir, cp, [wkey], [cached_wasm])
+      None => drv_cas_pin_and_verify(world, cache_dir, wpin, [wkey], [cached_wasm])
+    }
+  if diag is Some(d) {
+    drv_diag_cas(d, "wasm_monolithic_codegen", hit, if cacheable { "cold_or_key_changed" } else { "cache_bypassed" })
+  }
+  let finish_cached = fn() -> Result[String, String] {
+    if out_bin_arg == "" {
+      drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
+      return Ok(cached_wasm)
+    }
+    let copied = drv_copy_file(world, cached_wasm, out_bin_arg)
+    if need_syms && copied is Ok(_) {
+      if drv_copy_file(world, cached_wasm + ".syms", out_bin_arg + ".syms") is Err(e) {
+        drv_cas_post_run_evict(world, cache_dir, wpin, [])
+        return Err(e)
+      }
+    }
+    drv_cas_post_run_evict(world, cache_dir, wpin, [])
+    copied
+  }
+  if trace_cas {
+    io_eprintln(world, "[cas-wasm-bin] " + (if hit { "HIT" } else { "MISS" }) + " key=" + ssa_key)
+  }
+  if hit { return finish_cached() }
 
   let sf_par_hooks = drv_wasm_par_hooks(world, jobs)
   let sf_t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
@@ -611,93 +685,58 @@ fn drv_build_wasm_targets_ex(
   }
   let wasm_bytes = match sf_wasm_res {
     Ok(b) => b
-    Err(msg) => return Err(msg)
-  }
-  // Include the compiler fingerprint (`wasm_fp`) alongside `wopt_tag` so upgrading
-  // the Wasm32 backend never collides with cached single-file `.wasm` outputs even
-  // when `PION_NO_WASM_OPT=1` and the QBE SSA text is unchanged.
-  let wasm_fp = drv_wasm_out_fp(world, drv_compute_self_fp(world, "wasm32-v3"), wopt_tag, "wasm32-v3")
-  let ssa_key = drv_prefix16(
-    sha256_hex(
-      wasm_fp +
-      "|" +
-      (if effective_wasm_names { "names|" } else { "" }) +
-      (if wasm_flags != 0 { "wflags:" + wasm_flags.to_string() + "|" } else { "" }) +
-      (if prof_mask != 0 {
-        "prof:" + prof_mask.to_string() + "|syms:" + drv_sha256_str(compiled_syms) + "|"
-      } else {
-        ""
-      }) +
-      wopt_tag +
-      "|" +
-      all_ssa,
-    ),
-  )
-  let safe_wasm_stem = drv_cas_safe_stem(pkg_name)
-  let wasm_disk_name = safe_wasm_stem + "_" + ssa_key + ".wasm"
-  let final_wasm = if out_bin_arg != "" {
-    out_bin_arg
-  } else {
-    cache_dir + "/bin/" + wasm_disk_name
-  }
-  let wkey = "nativebin:" + wasm_disk_name
-  let wpin = if out_bin_arg == "" {
-    let p = drv_cas_pin_open(world, cache_dir)
-    p.handoff = caller_pin
-    p
-  } else {
-    drv_cas_pin_none()
+    Err(msg) => {
+      drv_cas_pin_close(world, wpin)
+      return Err(msg)
+    }
   }
   let publish_started = drv_diag_now(world, diag)
-  let write_res : Result[String, String] = if out_bin_arg != "" {
-    drv_ensure_parent_dir(world, out_bin_arg)
-    drv_write_wasm_out(
-      world,
-      final_wasm,
-      wasm_bytes,
-      wopt_bin,
-      effective_wasm_names,
-      false,
-    )
-  } else if !cas_is_safe_key(wkey) {
-    Err("invalid CAS wasm key: " + wkey)
-  } else {
+  let write_res : Result[String, String] = if cacheable {
     drv_write_wasm_out_cas_pinned(
       world,
-      final_wasm,
+      cached_wasm,
       wasm_bytes,
       wopt_bin,
       effective_wasm_names,
       cache_dir,
       wpin,
       wkey,
+      out_bin_arg,
     )
+  } else if out_bin_arg != "" {
+    drv_ensure_parent_dir(world, out_bin_arg)
+    drv_write_wasm_out(world, out_bin_arg, wasm_bytes, wopt_bin, effective_wasm_names, false)
+  } else {
+    Err("invalid CAS wasm key: " + wkey)
   }
   drv_diag_phase(world, diag, "link", publish_started)
   match write_res {
     Ok(p) => {
-      if prof_mask != 0 && compiled_syms.length() > 0 {
-        let _ = drv_write_cas_text_atomic(world, p + ".syms", compiled_syms)
+      if drv_lstat_regular_size(world, p) is None {
+        drv_cas_pin_close(world, wpin)
+        return Err("failed to verify published wasm artifact: " + p)
       }
-      if out_bin_arg == "" {
-        if drv_lstat_regular_size(world, p) is None {
-          drv_cas_pin_close(world, wpin)
-          return Err("failed to verify published wasm artifact: " + p)
-        }
-        if p == final_wasm {
-          let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
-          drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
-          drv_cas_post_run_evict(world, cache_dir, wpin, [wkey])
+      if need_syms {
+        let written = if p == cached_wasm {
+          drv_write_cas_text_atomic(world, p + ".syms", compiled_syms)
         } else {
-          drv_cas_post_run_evict(world, cache_dir, wpin, [])
+          drv_write_text_atomic(world, p + ".syms", compiled_syms)
+        }
+        if !written {
+          drv_cas_pin_close(world, wpin)
+          return Err("failed to write wasm symbols: " + p + ".syms")
         }
       }
+      if cacheable && p == cached_wasm {
+        let total_sz = drv_cas_key_disk_bytes(world, cache_dir, wkey)
+        drv_cas_record_and_evict_pinned(world, cache_dir, wkey, total_sz, wpin)
+        return finish_cached()
+      }
+      if cacheable { drv_cas_post_run_evict(world, cache_dir, wpin, []) }
       Ok(p)
     }
     Err(e) => {
-      if out_bin_arg == "" {
-        drv_cas_pin_close(world, wpin)
-      }
+      drv_cas_pin_close(world, wpin)
       Err(e)
     }
   }
@@ -716,6 +755,7 @@ fn drv_write_wasm_out_cas_pinned(
   cache_dir : String,
   pin : DrvCasPinSession,
   pin_key : String,
+  out_bin_arg : String,
 ) -> Result[String, String] {
   let (out_dir, out_base) = drv_split_dir_base(world, final_wasm)
   let stage = match drv_make_out_stage(world, out_dir) {
@@ -739,6 +779,10 @@ fn drv_write_wasm_out_cas_pinned(
     )
     if pub_st == 1 {
       return Ok(final_wasm)
+    }
+    if out_bin_arg != "" {
+      // The stage is still private. Copy before its cleanup, even across devices.
+      return drv_copy_file(world, tmp_wasm, out_bin_arg)
     }
     if pub_st < 0 {
       let _ = fs_remove(world, tmp_wasm)
