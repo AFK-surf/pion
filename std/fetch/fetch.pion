@@ -56,7 +56,8 @@ struct DownloadBuf {
 
 /// One request. Build it with `request(method, url)`, adjust the fields and
 /// turn on what it needs (`allow_http`, `follow_redirects`, `use_env_proxy` /
-/// `set_proxy`), then `send` / `send_stream` / `download` it. Timeouts are
+/// `set_proxy`), then `send` / `send_stream` / `send_stream_head` / `download`
+/// it. Timeouts are
 /// milliseconds, `<= 0` meaning none: `connect_timeout_ms` bounds TCP connect
 /// plus TLS handshake, `timeout_ms` the whole exchange including redirects and
 /// the body, and `read_timeout_ms` each wait for the next bytes of the
@@ -80,12 +81,13 @@ pub struct Request {
   priv mut proxy : Option[(World, Url, Bool, Int, Deadline) -> Result[Option[Route], FetchError]]
   /// Opens a plain TCP connection (`allow_http`).
   priv mut plain : Option[(World, String, Int, Deadline, Int, ErrorKind) -> Result[Conn, FetchError]]
-  /// What to do with the body of the final response when it may be
-  /// content-coded: open its sink from the request, status, headers and
+  /// What to do with the body of the final response: open its sink from
+  /// the request, head (status line, headers), the hop that got it and the
   /// length (`-1` unknown) with the entry point's opener. `None` in
   /// `minimal()`, which hands a body over as it came; `request()` refuses a
-  /// coded 2xx body it did not ask for; `accept_gzip` decodes gzip.
-  priv mut coded : Option[(Request, Int, Headers, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]]
+  /// coded 2xx body it did not ask for; `accept_gzip` decodes gzip;
+  /// `send_stream_head` shows the head to its caller first.
+  priv mut coded : Option[(Request, http::ResponseHead, Headers, Hop, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]]
   /// The cancellation handle and its blocking waits (`set_abort`).
   priv mut abort : Option[AbortOps]
 }
@@ -102,6 +104,22 @@ pub struct Response {
   pub url : String
   pub redirects : Int
   pub received : Int64
+}
+
+/// The final response before its body (`send_stream_head`): `status`,
+/// `status_text`, `headers`, `url` and `redirects` as in `Response`;
+/// `content_length` is the length of the body on the connection, `-1` when
+/// it is not known in advance (chunked or read until close), `0` when the
+/// response has no body (`HEAD`, `204`, `304`). With `accept_gzip` it is the
+/// encoded length, like the `Content-Length` header, while the pieces handed
+/// to `on_chunk` are decoded.
+pub struct ResponseHead {
+  pub status : Int
+  pub status_text : String
+  pub headers : Headers
+  pub url : String
+  pub redirects : Int
+  pub content_length : Int64
 }
 
 /// What failed (`FetchError.kind`).
@@ -136,7 +154,7 @@ pub enum ErrorKind {
   Protocol
   /// Socket or file I/O failed.
   Io
-  /// A `send_stream` callback returned `Err`, or the request's `Abort`
+  /// A `send_stream` / `send_stream_head` callback returned `Err`, or the request's `Abort`
   /// (`set_abort`) was cancelled.
   Aborted
   /// A plain `http://` URL (or a redirect to one) without `allow_http`.
@@ -385,7 +403,9 @@ pub fn accept_gzip(req : Request, max : Int64) -> Result[Unit, FetchError] {
     return Err(ferr(ErrorKind::InvalidRequest, "a byte range of a gzip body cannot be decoded: no accept_gzip with Range"))
   }
   lift(headers_add(req.headers, "Accept-Encoding", "gzip"), ErrorKind::InvalidHeader)?
-  req.coded = Some(fn(r : Request, status : Int, rh : Headers, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+  req.coded = Some(fn(r : Request, head : http::ResponseHead, rh : Headers, hop : Hop, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+    let _ = hop
+    let status = head.status
     let ce = headers_get_all(rh, "Content-Encoding")
     // (a Range set after the call: a byte range cannot be decoded)
     if total != 0L && !headers_has(r.headers, "Range") && ce.length() == 1 {
@@ -1680,7 +1700,7 @@ fn one_hop(
     _ => -1L
   }
   let opened = match req.coded {
-    Some(f) => f(req, rh.status, rhdrs, total, open_sink)
+    Some(f) => f(req, rh, rhdrs, hop, total, open_sink)
     None => open_sink(rh.status, total)
   }
   let s = opened?
@@ -1774,6 +1794,67 @@ pub fn send_stream(
       limit: -1L,
     })
   })
+}
+
+/// `send_stream` that first hands the final response's head to `on_head`:
+/// once, after the redirects were followed, the head parsed and its framing
+/// checked, before any body byte reaches `on_chunk` (so a resumed download
+/// can compare `ETag` / `Content-Range` / `content_length` before taking a
+/// byte, and still has them when the body breaks off later). An `Err` from
+/// `on_head` stops the transfer before the body is read: `on_chunk` is never
+/// called and the error is `Aborted` carrying its message. A request whose
+/// `Abort` was cancelled fails with `Aborted` without calling `on_head`. The
+/// rest is `send_stream`'s: pieces of at most 64 KiB, `Response.body` empty,
+/// `Response.received` counting the bytes received. A body refused for its
+/// coding (`request()` without `accept_gzip`) fails with `Protocol` at its
+/// first byte, after `on_head`. Only a program that calls it links it.
+pub fn send_stream_head(
+  w : World,
+  req : Request,
+  on_head : (ResponseHead) -> Result[Unit, String],
+  on_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Response, FetchError] {
+  send_stream(w, Request::{ ..req, coded: Some(head_hook(req.abort, req.coded, on_head)) }, on_chunk)
+}
+
+/// `send_stream_head`'s sink opener: `on_head` with the head (unless the
+/// request was cancelled before or while it ran; its `Err` is `Aborted`),
+/// then the request's own opener `inner` (content codings) or the entry
+/// point's.
+fn head_hook(
+  ab : Option[AbortOps],
+  inner : Option[(Request, http::ResponseHead, Headers, Hop, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]],
+  on_head : (ResponseHead) -> Result[Unit, String],
+) -> (Request, http::ResponseHead, Headers, Hop, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+  fn(r : Request, rh : http::ResponseHead, h : Headers, hop : Hop, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+    if cancelled(ab) {
+      return Err(aborted())
+    }
+    match on_head(response_head(rh, h, hop, total)) {
+      Ok(_) => ()
+      Err(e) => return Err(ferr(ErrorKind::Aborted, e))
+    }
+    if cancelled(ab) {
+      return Err(aborted())
+    }
+    match inner {
+      Some(f) => f(r, rh, h, hop, total, open_sink)
+      None => open_sink(rh.status, total)
+    }
+  }
+}
+
+/// The `ResponseHead` of a final response read at `hop`, `total` being its
+/// body length (`-1` unknown).
+fn response_head(rh : http::ResponseHead, h : Headers, hop : Hop, total : Int64) -> ResponseHead {
+  ResponseHead::{
+    status: rh.status,
+    status_text: rh.status_text,
+    headers: h,
+    url: url_to_string(hop.u),
+    redirects: hop.hops,
+    content_length: total,
+  }
 }
 
 /// The download's temporary beside `path`: `<path>.fetch-<µs clock>.part`,
@@ -1905,8 +1986,9 @@ fn full(req : Request) -> Request {
   allow_http(req)
   follow_redirects(req, DEFAULT_MAX_REDIRECTS)
   use_env_proxy(req)
-  req.coded = Some(fn(r : Request, status : Int, rh : Headers, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
-    refuse_coded(r, status, rh, total, open_sink, true)
+  req.coded = Some(fn(r : Request, head : http::ResponseHead, rh : Headers, hop : Hop, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+    let _ = hop
+    refuse_coded(r, head.status, rh, total, open_sink, true)
   })
   req
 }

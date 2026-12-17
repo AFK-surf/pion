@@ -347,6 +347,7 @@ Open it write-only (`read: false`): `open_options()` starts from `read: true`, a
 
 **Pitfalls.**
 - `send_stream` reports the status when it returns, after the body: a non-2xx body passes through your callback too, so write into something you can discard.
+  `send_stream_head` hands you the status and headers first (`ResponseHead`: `status`, `headers`, `url`, `content_length`), before any piece, and stops without reading the body when `on_head` returns `Err`.
 - TLS costs nothing until it is used: the system libraries are loaded on the first HTTPS request.
 
 ## 7. Errors and exit codes
@@ -528,5 +529,5 @@ Not in the standard library, on purpose: listing other processes, macOS extended
 - No timed `fs::lock`: loop over `try_lock` with a deadline.
 - No `defer`: release resources in an outer function around the one that does the work (§7).
 - No job control: a child cannot be made the terminal's foreground process group (`tcsetpgrp`); `run --foreground` keeps it in ours instead (§5).
-- `fetch::download` does not resume an interrupted download; a `Range` request through `send_stream` does it in about 25 lines.
+- `fetch::download` does not resume an interrupted download; a `Range` request through `send_stream_head` (check the `206`, `ETag` and `Content-Range` in `on_head` before taking a byte) does it in about 25 lines.
 - `proc::pid_exe` gives a process's executable, not its whole command line.
