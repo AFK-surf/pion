@@ -197,6 +197,7 @@ fn pir_resolve_citem(
   targs : Array[Ty],
   dicts : Array[LDict],
   emit_mono~ : Bool = false,
+  probe~ : Bool = false,
 ) -> Option[PirCalleeSpec] {
   if starts_with_str(key, "fn:") {
     let rest = slice_str(key, 3, key.length())
@@ -280,7 +281,33 @@ fn pir_resolve_citem(
           ms
         }
         let needs_mono = qbe_call_needs_mono(g, qfi, mono_subst, decl_pkg) ||
-          (decl_pkg != "" && !fd.is_pub && !qbe_pkg_exports_internals(g, decl_pkg))
+          (!fd.is_pub && qbe_private_generic_needs_mono(g, decl_pkg))
+        if probe {
+          let tgt = qbe_mono_target(g, base_sym, qfi, mono_subst, decl_pkg)
+          let sb = StringBuilder()
+          if needs_mono {
+            // As the call below returns: through `sret` or not (`qbe_mono_fn_uses_sret`).
+            sb.write_string(if qbe_mono_fn_uses_sret(g, qfi, tgt.subst, qbe_norm_mono_pkg(g, decl_pkg)) { "M" } else { "m" })
+            for slot in tgt.eq_slots {
+              let tp = slice_str(slot, 3, slot.length())
+              let mut fwd = ""
+              for d in dicts {
+                if d is LDParam(child, parent) && child == tp { fwd = parent }
+              }
+              sb.write_string(if fwd != "" { "d" + fwd } else { "a" + qbe_mangle_ty(tgt.subst.get(tp).unwrap_or(TError)) })
+              sb.write_char(',')
+            }
+          } else {
+            sb.write_string(if qbe_fn_uses_sret_ret(g, qfi) { "s" } else { "e" })
+            for t in utargs {
+              sb.write_string(qbe_is_obj_flag(g, t))
+            }
+          }
+          // An erased call still inlines the instance's body.
+          sb.write_char(':')
+          sb.write_string(tgt.sym)
+          return Some(pir_plain_callee_spec(sb.to_string(), [], [], [], TUnit, false, false))
+        }
         let ptys : Array[Ty] = []
         let p_abi_tys : Array[Ty] = []
         let pmuts : Array[Bool] = []
@@ -599,5 +626,26 @@ fn pir_lookup_impl_fn(g : QbeGen, lg : LG, key : String) -> Option[(TypeChecker,
         return None
       }
     None => return None
+  }
+}
+
+///|
+/// How the instance body calls `key` for `targs`: erased (with its type
+/// parameter flags) or specialized (with its equality arguments), and the class
+/// of the callee instance, whose body an erased call may inline
+/// (`qbe_canon_calls_tag`).
+fn pir_citem_canon_entry(g : QbeGen, lg : LG, key : String, targs : Array[Ty], dicts : Array[LDict]) -> String {
+  match pir_resolve_citem(g, lg, key, targs, dicts, probe=true) {
+    Some(spec) => spec.sym
+    None => {
+      let sb = StringBuilder()
+      sb.write_string("?")
+      sb.write_string(key)
+      for t in targs {
+        sb.write_char(',')
+        sb.write_string(qbe_mangle_ty(t))
+      }
+      sb.to_string()
+    }
   }
 }
