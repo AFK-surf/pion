@@ -4,19 +4,16 @@
 
 import "http"
 
-fn proxy_err(msg : String) -> String {
-  msg
-}
-
-/// Parses a proxy URL the way curl does: a missing scheme means `http://`, a
-/// missing port means 1080. Only `http` proxies are supported.
+/// Parses an HTTP, HTTPS or SOCKS5 proxy URL.
+/// A missing scheme means HTTP. The default port is 443 for HTTPS and 1080 otherwise.
 pub fn parse_proxy_url(s : String) -> Result[Url, String] {
   let t = trim_ows(s)
   let full = if t.contains("://") { t } else { "http://" + t }
   let sep = full.index_of("://")
   let scheme = http::ascii_lower(full.slice(0, sep))
-  if scheme != "http" {
-    return Err(proxy_err("unsupported proxy scheme `" + scheme + "` (only http:// proxies)"))
+  let socks = scheme == "socks5" || scheme == "socks5h"
+  if scheme != "http" && scheme != "https" && !socks {
+    return Err("unsupported proxy scheme `" + scheme + "`")
   }
   let a0 = sep + 3
   let a1 = authority_end(full, a0)
@@ -28,23 +25,11 @@ pub fn parse_proxy_url(s : String) -> Result[Url, String] {
   } else {
     hostport.contains(":")
   }
-  let u = match parse_url(full) {
+  let u = match parse_url(if socks { "http" + full.slice(sep, full.length()) } else { full }) {
     Ok(u) => u
-    Err(e) => return Err(proxy_err("invalid proxy URL: " + e))
+    Err(e) => return Err("invalid proxy URL: " + e)
   }
-  if has_port {
-    Ok(u)
-  } else {
-    Ok(Url::{
-      scheme: u.scheme,
-      host: u.host,
-      port: 1080,
-      target: u.target,
-      username: u.username,
-      password: u.password,
-      has_userinfo: u.has_userinfo,
-    })
-  }
+  Ok(Url::{ ..u, scheme: scheme, port: if has_port || scheme == "https" { u.port } else { 1080 } })
 }
 
 fn parse_ipv4(s : String) -> Option[Int64] {
@@ -81,8 +66,8 @@ fn parse_ipv4(s : String) -> Option[Int64] {
 /// Expands an IPv6 literal into 8 groups (embedded IPv4 tail allowed).
 fn parse_ipv6(s : String) -> Option[Array[Int]] {
   let dc = s.index_of("::")
-  let head = if dc >= 0 { s.slice(0, dc) } else { s }
-  let tail = if dc >= 0 { s.slice(dc + 2, s.length()) } else { "" }
+  let head = if dc >= 0 { s.slice(0, dc) } else { "" }
+  let tail = if dc >= 0 { s.slice(dc + 2, s.length()) } else { s }
   let hs = if head.length() == 0 { [] } else { head.split(":") }
   let ts = if tail.length() == 0 { [] } else { tail.split(":") }
   let groups : Array[Int] = []

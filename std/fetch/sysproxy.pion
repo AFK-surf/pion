@@ -33,7 +33,7 @@ let SYSPROXY_STEP_MS : Int = 25
 /// URL (a proxy variable for its scheme or `all_proxy` is set, empty
 /// included, or `no_proxy` exempts the host: see `proxy_from_system_impl`),
 /// else from the operating system's manual proxy settings: on macOS the
-/// HTTP / HTTPS proxies of the active network service and their exceptions
+/// HTTP / HTTPS / SOCKS proxies of the active network service and their exceptions
 /// list (System Settings, Network, Proxies), on Windows the current user's
 /// manual proxy (Internet Options); without one, when automatic
 /// configuration is on ("Automatically detect settings" (WPAD) or a setup
@@ -51,21 +51,32 @@ let SYSPROXY_STEP_MS : Int = 25
 pub fn use_system_proxy(req : Request) -> Unit {
   req.proxy = Some(
     fn(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Option[Route], FetchError] {
-      let sys = proxy_from_system_impl(
-        u,
-        fn(k : String) -> Option[String] { env_get(w, k) },
-        fn() -> String { system_proxy_settings(u.scheme + "://" + url_host_header(u) + "/", d) },
-      )
-      // Cancelled or out of time while the settings were looked up.
-      if remaining_ms(d) == 0 {
-        return Err(total_expired(d))
-      }
-      match lift(sys, ErrorKind::Proxy)? {
+      match resolve_proxy_for(w, u, d)? {
         Some(px) => Ok(Some(route_via(w, u, px, verify, cto, d)?))
         None => Ok(None)
       }
     },
   )
+}
+
+/// Resolves the route selected by `use_system_proxy` without opening a
+/// connection. Returns `None` for a direct connection and `InvalidUrl`
+/// for a malformed origin URL. Automatic configuration has the same 5 s cap.
+pub fn resolve_system_proxy(w : World, url : String) -> Result[Option[Url], FetchError] {
+  let u = lift(parse_url(url), ErrorKind::InvalidUrl)?
+  resolve_proxy_for(w, u, deadline_new(0, 0, None))
+}
+
+fn resolve_proxy_for(w : World, u : Url, d : Deadline) -> Result[Option[Url], FetchError] {
+  let selected = proxy_from_system_impl(
+    u,
+    fn(k : String) -> Option[String] { env_get(w, k) },
+    fn() -> String { system_proxy_settings(url_origin(u) + "/", d) },
+  )
+  if remaining_ms(d) == 0 {
+    return Err(total_expired(d))
+  }
+  lift(selected, ErrorKind::Proxy)
 }
 
 /// The operating system's settings for `origin` (`""` when there are none,
@@ -190,43 +201,42 @@ fn sysproxy_entries(s : String) -> Array[String] {
   out
 }
 
-/// The `host:port` a WinHTTP proxy list gives for `scheme` (pure): entries
-/// separated by `;` or blanks, each `scheme=host[:port]` for one scheme or a
-/// bare `host[:port]` for every scheme, the scheme's own entry winning
-/// whatever the order (`http=p1:8080;https=p2:8443`, `p:3128`). A value may
-/// carry an `http://` prefix; other prefixes (`socks=`, `https://`) are
-/// skipped, as are empty values. A missing port is 80 (WinHTTP's default).
-/// macOS settings arrive in the same form.
+/// Selects a WinHTTP proxy URL. A matching HTTP or HTTPS entry wins,
+/// followed by a bare endpoint and then `socks=` (SOCKS5 with proxy DNS).
+/// An endpoint with no prefix uses HTTP, with port 80 when omitted.
 pub fn parse_winhttp_proxy_list(list : String, scheme : String) -> Option[String] {
   let es = sysproxy_entries(list)
   let mut own : Option[String] = None
   let mut any : Option[String] = None
+  let mut socks : Option[String] = None
   let mut i = 0
   while i < es.length() {
     let e = es[i]
     let eq = e.index_of("=")
     if eq >= 0 {
-      if own is None && http::ascii_lower(e.slice(0, eq).trim()) == scheme {
-        own = proxy_hostport(e.slice(eq + 1, e.length()).trim())
+      let key = http::ascii_lower(e.slice(0, eq))
+      if own is None && key == scheme {
+        own = proxy_hostport(e.slice(eq + 1, e.length()))
+      } else if socks is None && key == "socks" {
+        match sysproxy_endpoint(e.slice(eq + 1, e.length()), "1080") {
+          Some(hp) => socks = Some("socks5h://" + hp)
+          None => ()
+        }
       }
     } else if any is None {
       any = proxy_hostport(e)
     }
     i = i + 1
   }
-  match own {
-    Some(hp) => Some(hp)
-    None => any
+  match (own, any) {
+    (Some(hp), _) | (_, Some(hp)) => Some(hp)
+    _ => socks
   }
 }
 
-/// The proxy an automatic configuration (PAC) answer gives (pure): its
-/// `;`-separated entries in the script's order, `PROXY host:port` or
-/// `HTTP host:port` a proxy, `DIRECT` a direct connection, and the first of
-/// them that fetch can use decides (it has no fallback to try the next):
-/// `SOCKS*`, `HTTPS` and `QUIC` entries, empty ones and ones whose proxy is
-/// not a valid endpoint (`sysproxy_pac_endpoint`) are skipped. `None`:
-/// a direct connection (also when nothing usable is left).
+/// Selects the first usable entry of an automatic configuration (PAC)
+/// answer in script order. `DIRECT` returns `None`, as does an answer
+/// without a usable entry. Unsupported and malformed entries are skipped.
 pub fn sysproxy_pac_pick(list : String) -> Option[Url] {
   let es = list.split(";")
   let mut i = 0
@@ -236,11 +246,16 @@ pub fn sysproxy_pac_pick(list : String) -> Option[Url] {
       return None
     }
     if ws.length() == 2 {
-      let kw = http::ascii_lower(ws[0])
-      if kw == "proxy" || kw == "http" {
-        match sysproxy_pac_endpoint(ws[1]) {
+      let (scheme, port) = match http::ascii_lower(ws[0]) {
+        "proxy" | "http" => ("http", "80")
+        "https" => ("https", "443")
+        "socks" | "socks5" => ("socks5h", "1080")
+        _ => ("", "")
+      }
+      if scheme != "" {
+        match sysproxy_endpoint(ws[1], port) {
           Some(hp) =>
-          match parse_proxy_url(hp) {
+          match parse_proxy_url(scheme + "://" + hp) {
             Ok(u) => return Some(u)
             Err(_) => ()
           }
@@ -253,12 +268,12 @@ pub fn sysproxy_pac_pick(list : String) -> Option[Url] {
   None
 }
 
-/// `host:port` of a PAC proxy endpoint (pure): exactly a host name
+/// Normalizes a system proxy endpoint (pure): exactly a host name
 /// (letters, digits, `-`, `.`, `_`), an IPv4 address or a bracketed IPv6
-/// address, then optionally `:` and a port 1 to 65535 (80 when absent);
+/// address, then optionally `:` and a port 1 to 65535.
 /// `None` for anything else (`?`, `#`, `@`, `/`, an empty port, an invalid
 /// IPv6 address such as `[:::]`).
-fn sysproxy_pac_endpoint(v : String) -> Option[String] {
+fn sysproxy_endpoint(v : String, port_default : String) -> Option[String] {
   let mut host = v
   let mut port = ""
   let mut has_port = false
@@ -291,7 +306,7 @@ fn sysproxy_pac_endpoint(v : String) -> Option[String] {
     }
   }
   if !has_port {
-    port = "80"
+    port = port_default
   }
   match parse_port(port) {
     Ok(_) => ()
@@ -300,12 +315,14 @@ fn sysproxy_pac_endpoint(v : String) -> Option[String] {
   Some(if v.starts_with("[") { "[" + host + "]:" + port } else { host + ":" + port })
 }
 
-/// `host[:port]` of one WinHTTP proxy value, the port defaulting to 80.
+/// A manual HTTP or HTTPS endpoint, keeping an explicit proxy scheme.
 fn proxy_hostport(v : String) -> Option[String] {
   let mut t = v
+  let mut scheme = "http"
   let sep = t.index_of("://")
   if sep >= 0 {
-    if http::ascii_lower(t.slice(0, sep)) != "http" {
+    scheme = http::ascii_lower(t.slice(0, sep))
+    if scheme != "http" && scheme != "https" {
       return None
     }
     t = t.slice(sep + 3, t.length())
@@ -321,7 +338,8 @@ fn proxy_hostport(v : String) -> Option[String] {
   } else {
     t.contains(":")
   }
-  Some(if has_port { t } else { t + ":80" })
+  let port = if has_port { "" } else if scheme == "https" { ":443" } else { ":80" }
+  Some(scheme + "://" + t + port)
 }
 
 /// True when a system bypass list (WinHTTP `lpszProxyBypass`, the macOS
