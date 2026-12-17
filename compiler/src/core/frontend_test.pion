@@ -24298,3 +24298,113 @@ test "e124: closure parameter left with an unresolved element type is E_MISSING_
     assert_true(ok_g, src + " " + json_g)
   }
 }
+
+///|
+/// Diagnostic codes of `ds` other than `E_DUP_DEF`, counted.
+fn dup_ty_other_codes(ds : Array[Diagnostic]) -> Map[String, Int] {
+  let m : Map[String, Int] = Map([])
+  for d in ds {
+    if d.code != "E_DUP_DEF" {
+      m.set(d.code, m.get(d.code).unwrap_or(0) + 1)
+    }
+  }
+  m
+}
+
+///|
+/// Checks package `paths` / `srcs` (each file may `import "json"` from a
+/// minimal provider) and asserts its type duplicates are exactly `want`
+/// (`"file:line:message"` each, in order) and that every other
+/// diagnostic is what the package reports without its later declarations
+/// (`base_paths` / `base_srcs`): a declaration that lost its name adds nothing
+/// but its `E_DUP_DEF`, and nothing panics.
+fn dup_ty_expect(
+  label : String,
+  paths : Array[String],
+  srcs : Array[String],
+  base_paths : Array[String],
+  base_srcs : Array[String],
+  want : Array[String],
+) -> Unit {
+  let prov = "pub trait WriteJson {\n  write_json(self : Self, sb : StringBuilder) -> Unit\n}\npub trait FromJson {\n  fn read_json(r : Reader) -> Result[Self, DecodeError]\n}\npub struct Reader {\n  n : Int\n}\npub struct DecodeError {\n  n : Int\n}\n"
+  let p = check_source_files_with_imports("json", ["lib.pion"], [prov], [], true)
+  assert_true(p.diagnostics.length() == 0, check_result_to_json(p.diagnostics))
+  let ds = check_source_files_with_imports("dup", paths, srcs, [imported_pkg_new("json", p.tc)], true).diagnostics
+  let js = check_result_to_json(ds)
+  let dups : Array[Diagnostic] = []
+  for d in ds {
+    if d.code == "E_DUP_DEF" {
+      dups.push(d)
+    }
+  }
+  assert_true(dups.length() == want.length(), label + ": want " + want.length().to_string() + " E_DUP_DEF, got " + js)
+  let mut i = 0
+  while i < dups.length() {
+    let got = dups[i].file + ":" + dups[i].line.to_string() + ":" + dups[i].message
+    assert_true(got == want[i], label + ": want `" + want[i] + "`, got " + js)
+    i = i + 1
+  }
+  let base = check_source_files_with_imports("dup", base_paths, base_srcs, [imported_pkg_new("json", p.tc)], true).diagnostics
+  let got_o = dup_ty_other_codes(ds)
+  let base_o = dup_ty_other_codes(base)
+  let base_js = check_result_to_json(base)
+  assert_true(got_o.length() == base_o.length(), label + ": other diagnostics differ from the package without duplicates: " + js + " vs " + base_js)
+  for k in base_o.keys() {
+    assert_true(got_o.get(k).unwrap_or(-1) == base_o.get(k).unwrap_or(0), label + ": `" + k + "` count differs: " + js + " vs " + base_js)
+  }
+}
+
+///|
+test "duplicate struct / enum / trait names are E_DUP_DEF, first declaration wins, no panic" {
+  let use_one = "\npub fn get(c : Cinfo) -> Int {\n  c.kind\n}\n"
+  let s1 = "struct Cinfo { kind : Int }\n"
+  let s2 = "struct Cinfo { kind : Int, extra : Int }\n"
+    // Across files, fewer then more fields and the reverse, for every struct
+  // form whose fields a later pass walks.
+  let forms = [("", 1), ("val ", 1), ("#derive(Eq)\n", 2), ("import \"json\"\n#derive(Json)\n", 3), ("#derive(Show)\n", 2)]
+  for form in forms {
+    let (pre, line) = form
+    let at_b = "b.pion:" + line.to_string() + ":duplicate struct `Cinfo` (first defined at a.pion:" + line.to_string() + ")"
+    let a1 = pre + s1 + use_one
+    let b2 = pre + s2
+    dup_ty_expect("struct 1<2 " + pre, ["a.pion", "b.pion"], [a1, b2], ["a.pion"], [a1], [at_b])
+    let a2 = pre + s2 + use_one
+    let b1 = pre + s1
+    dup_ty_expect("struct 2>1 " + pre, ["a.pion", "b.pion"], [a2, b1], ["a.pion"], [a2], [at_b])
+  }
+  // The exact message and the same file.
+  dup_ty_expect("struct same file", ["a.pion"], [s1 + s2 + use_one], ["a.pion"], [s1 + "\n" + use_one], ["a.pion:2:duplicate struct `Cinfo` (first defined at a.pion:1)"])
+  // Enums with different variant counts, in one file and across files, with `#derive(Eq)`.
+  let e1 = "#derive(Eq)\nenum Mode {\n  A\n}\n"
+  let e3 = "#derive(Eq)\nenum Mode {\n  A\n  B(Int)\n  C(String, Int)\n}\n"
+  let use_e = "\npub fn is_a(m : Mode) -> Bool {\n  m == Mode::A\n}\n"
+  dup_ty_expect("enum across files", ["a.pion", "b.pion"], [e1 + use_e, e3], ["a.pion"], [e1 + use_e], ["b.pion:2:duplicate enum `Mode` (first defined at a.pion:2)"])
+  dup_ty_expect("enum across files reversed", ["a.pion", "b.pion"], [e3 + use_e, e1], ["a.pion"], [e3 + use_e], ["b.pion:2:duplicate enum `Mode` (first defined at a.pion:2)"])
+  dup_ty_expect("enum same file", ["a.pion"], [e1 + e3 + use_e], ["a.pion"], [e1 + use_e], ["a.pion:6:duplicate enum `Mode` (first defined at a.pion:2)"])
+  // Traits.
+  let t1 = "trait Speak {\n  speak(self : Self) -> Int\n}\n"
+  let t2 = "trait Speak {\n  speak(self : Self) -> Int\n  shout(self : Self, n : Int) -> String\n}\n"
+  dup_ty_expect("trait across files", ["a.pion", "b.pion"], [t1, t2], ["a.pion"], [t1], ["b.pion:1:duplicate trait `Speak` (first defined at a.pion:1)"])
+  dup_ty_expect("trait across files reversed", ["a.pion", "b.pion"], [t2, t1], ["a.pion"], [t2], ["b.pion:1:duplicate trait `Speak` (first defined at a.pion:1)"])
+  // Across kinds: one name space for struct, enum and trait.
+  let sx = "struct X { a : Int, b : Int }\n"
+  let ex = "enum X {\n  P\n  Q(Int)\n  R\n}\n"
+  let tx = "trait X {\n  f(self : Self) -> Int\n}\n"
+  dup_ty_expect("struct vs enum", ["a.pion", "b.pion"], [sx, ex], ["a.pion"], [sx], ["b.pion:1:duplicate type name `X`: enum `X` conflicts with struct `X` (first defined at a.pion:1)"])
+  dup_ty_expect("enum vs struct", ["a.pion", "b.pion"], [ex, sx], ["a.pion"], [ex], ["b.pion:1:duplicate type name `X`: struct `X` conflicts with enum `X` (first defined at a.pion:1)"])
+  dup_ty_expect("struct vs trait", ["a.pion", "b.pion"], [sx, tx], ["a.pion"], [sx], ["b.pion:1:duplicate type name `X`: trait `X` conflicts with struct `X` (first defined at a.pion:1)"])
+  dup_ty_expect("trait vs struct", ["a.pion", "b.pion"], [tx, sx], ["a.pion"], [tx], ["b.pion:1:duplicate type name `X`: struct `X` conflicts with trait `X` (first defined at a.pion:1)"])
+  dup_ty_expect("enum vs trait", ["a.pion", "b.pion"], [ex, tx], ["a.pion"], [ex], ["b.pion:1:duplicate type name `X`: trait `X` conflicts with enum `X` (first defined at a.pion:1)"])
+  dup_ty_expect("trait vs enum", ["a.pion", "b.pion"], [tx, ex], ["a.pion"], [tx], ["b.pion:1:duplicate type name `X`: enum `X` conflicts with trait `X` (first defined at a.pion:1)"])
+  // Three of one name: each later one is reported against the first.
+  dup_ty_expect("three", ["a.pion", "b.pion", "c.pion"], [sx, ex, tx], ["a.pion"], [sx], [
+    "b.pion:1:duplicate type name `X`: enum `X` conflicts with struct `X` (first defined at a.pion:1)",
+    "c.pion:1:duplicate type name `X`: trait `X` conflicts with struct `X` (first defined at a.pion:1)",
+  ])
+  // A built-in name keeps its own diagnostic, unchanged.
+  let cr_bi = check_source_files("dup_bi", ["t.pion"], ["struct Map { n : Int }\n"])
+  assert_true(
+    cr_bi.diagnostics.length() == 1 && str_contains(cr_bi.diagnostics[0].message, "`Map` is a built-in type name and cannot name a user struct"),
+    check_result_to_json(cr_bi.diagnostics),
+  )
+}
