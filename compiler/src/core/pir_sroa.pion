@@ -309,12 +309,14 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
           let mut i = 0
           while i < arms.length() {
             let is_last = i == arms.length() - 1
-            let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
+            let next_lbl = pir_match_arm_next_lbl(g, arms, i, sty, true)
             let arm_binds : Array[(String, Ty, String)] = []
             pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
             pir_clear_oob_cache(pe)
             let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
+            let none_mark = pir_none_arm_mark(g, arms[i].pat, sty, sreg)
             pir_emit_block_returning(pe, arms[i].body)
+            if none_mark { g.immortal_regs.remove(sreg) }
             g.block_term = true
             pir_pop_rc_scope_skip(pe, [])
             pir_match_unbind_arm_anchors(pe, borrowed_names)
@@ -362,6 +364,7 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
     pir_emit_return_expr(pe, blk.tail)
   }
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
+  pir_tl_trunc(g, tl_mark) // a sibling branch follows
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,14 +1361,17 @@ fn pir_emit_stack_agg_val(
       let l_else = qbe_lbl(g, "pir_ite_e")
       let l_end = qbe_lbl(g, "pir_ite_end")
       pir_emit_cond_branch(pe, c, l_then, l_else)
+      let tl_mark = g.tl_regs.length()
       qbe_emit_lbl(g, l_then)
       pir_clear_oob_cache(pe)
       let treg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, t, use_call_temps, call_temps, shared_obj=so, in_branch=true), ty)
+      pir_tl_trunc(g, tl_mark)
       let t_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_else)
       pir_clear_oob_cache(pe)
       let ereg = qbe_coerce_val(g, pir_emit_stack_agg_val(pe, el, use_call_temps, call_temps, shared_obj=so, in_branch=true), ty)
+      pir_tl_trunc(g, tl_mark)
       let e_pred = g.cur_lbl
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_end)
@@ -2280,7 +2286,7 @@ fn pir_emit_tuple_match_elems(
   let mut i = 0
   while i < arms.length() {
     let is_last = i == arms.length() - 1
-    let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, false)
+    let next_lbl = pir_match_arm_next_lbl(g, arms, i, TTuple(etys), false)
     let arm_binds : Array[(String, Ty, String)] = []
     let arm_bind_anchors : Array[String] = []
     match arms[i].pat {
@@ -2918,6 +2924,7 @@ fn pir_try_emit_seq_opts(
                     let l_end = qbe_lbl(g, "pir_mse_e")
                     qbe_emit3(g, hit_w, " =w cnel ", slot + ", 0")
                     qbe_emit_term_jnz(g, hit_w, l_hit, l_miss)
+                    let tl_mark = g.tl_regs.length()
                     qbe_emit_lbl(g, l_hit)
                     let hsaved : Array[(String, Option[String])] = []
                     let htemps : Array[(String, Ty)] = []
@@ -2941,6 +2948,7 @@ fn pir_try_emit_seq_opts(
                     qbe_emit4(g, "storel ", hvl, ", ", slot)
                     pir_drop_temps(pe, htemps)
                     pir_restore_ssa_vals(pe, hsaved)
+                    pir_tl_trunc(g, tl_mark)
                     qbe_emit_term2(g, "jmp ", l_end)
                     qbe_emit_lbl(g, l_miss)
                     let msaved : Array[(String, Option[String])] = []
@@ -2967,6 +2975,7 @@ fn pir_try_emit_seq_opts(
                     }
                     pir_drop_temps(pe, mtemps)
                     pir_restore_ssa_vals(pe, msaved)
+                    pir_tl_trunc(g, tl_mark)
                     qbe_emit_term2(g, "jmp ", l_end)
                     qbe_emit_lbl(g, l_end)
                     pir_drop_temps(pe, temps)
