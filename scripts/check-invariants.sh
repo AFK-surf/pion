@@ -532,6 +532,73 @@ def size_rows_self_test() -> list:
     return errs
 
 
+# 16. ARM64 RC entry stubs: the registers the backend may call pion_rc_{dec,inc}_xN
+# for (`ARM64_RCSTUB_REGS` in vendor/qbe/arm64/emit.c) are exactly the stubs
+# runtime/pion_rt.c defines (`PION_RCSTUB2(n)`), never x0, x16-x18, x29 or x30 (a
+# veneer may clobber x16/x17, x18 is the platform's, bl writes x30), and the stubs
+# come after pion_rc_dec (never ahead of the `__LINE__` users at the top of the file).
+RC_STUB_EMIT = "vendor/qbe/arm64/emit.c"
+RC_STUB_RT = "runtime/pion_rt.c"
+RC_STUB_RANGE_RE = re.compile(r"\(BIT\(R(\d+) - R(\d+) \+ 1\) - 1\) << R(\d+)")
+RC_STUB_RT_RE = re.compile(r"PION_RCSTUB2\((\d+)\)")
+
+
+def check_rc_stubs(emit: str, rt: str) -> list:
+    errs = []
+    m = re.search(r"#define ARM64_RCSTUB_REGS((?:.*\\\n)*.*)", emit)
+    if not m and "PION_RCSTUB2" not in rt:
+        return errs
+    if not m:
+        return [f"[rc-stubs] {RC_STUB_RT} defines RC stubs but {RC_STUB_EMIT} has no ARM64_RCSTUB_REGS"]
+    qbe = set()
+    for hi, lo, sh in RC_STUB_RANGE_RE.findall(m.group(1)):
+        if lo != sh:
+            errs.append(f"[rc-stubs] {RC_STUB_EMIT}: range R{lo}..R{hi} shifted by R{sh}")
+        qbe.update(range(int(lo), int(hi) + 1))
+    if not qbe:
+        errs.append(f"[rc-stubs] {RC_STUB_EMIT}: ARM64_RCSTUB_REGS names no `((BIT(Rh - Rl + 1) - 1) << Rl)` range")
+    rest = re.sub(r"[\s()|\\]", "", RC_STUB_RANGE_RE.sub("", m.group(1)))
+    if not rest and re.search(r"\|\s*\|", m.group(1)):
+        rest = "||"
+    if rest:
+        errs.append(f"[rc-stubs] {RC_STUB_EMIT}: ARM64_RCSTUB_REGS must be `|` of `((BIT(Rh - Rl + 1) - 1) << Rl)` ranges only, found `{rest[:40]}`")
+    use = rt.find("__asm__(PION_RCSTUBS_BEGIN")
+    rtset = {int(n) for n in RC_STUB_RT_RE.findall(rt[use:])} if use >= 0 else set()
+    if qbe != rtset:
+        errs.append(f"[rc-stubs] backend stub registers {sorted(qbe)} != runtime stubs {sorted(rtset)} ({RC_STUB_EMIT} ARM64_RCSTUB_REGS vs {RC_STUB_RT} PION_RCSTUB2)")
+    bad = sorted(qbe & {0, 16, 17, 18, 29, 30})
+    if bad:
+        errs.append(f"[rc-stubs] stub registers {bad} (x0 is the argument, x16/x17 a veneer may clobber, x18 the platform's, x29/x30 the frame and link)")
+    dec = rt.find("void pion_rc_dec(void *obj) {")
+    if use >= 0 and (dec < 0 or use < dec):
+        errs.append(f"[rc-stubs] {RC_STUB_RT}: the stubs must follow pion_rc_dec")
+    return errs
+
+
+def rc_stubs_self_test() -> list:
+    emit = "#define ARM64_RCSTUB_REGS \\\n\t(((BIT(R15 - R1 + 1) - 1) << R1) | ((BIT(R28 - R19 + 1) - 1) << R19))\n"
+    regs = list(range(1, 16)) + list(range(19, 29))
+    rt = "void pion_rc_dec(void *obj) {\n}\n__asm__(PION_RCSTUBS_BEGIN\n" + " ".join(f"PION_RCSTUB2({r})" for r in regs) + "\n    PION_RCSTUBS_END);\n"
+    errs = []
+    if check_rc_stubs(emit, rt):
+        errs.append(f"rc stubs self-test: false positive: {check_rc_stubs(emit, rt)}")
+    if check_rc_stubs("", "int x;\n"):
+        errs.append("rc stubs self-test: flagged a checkout without stubs")
+    bad = {
+        "runtime lacks x28": (emit, rt.replace(" PION_RCSTUB2(28)", "")),
+        "backend lacks x1-x15": (emit.replace("((BIT(R15 - R1 + 1) - 1) << R1) | ", ""), rt),
+        "x16 in both": (emit.replace("R15 - R1", "R16 - R1"), rt.replace("PION_RCSTUB2(15)", "PION_RCSTUB2(15) PION_RCSTUB2(16)")),
+        "stubs ahead of pion_rc_dec": (emit, rt[rt.index("__asm__"):] + rt[:rt.index("__asm__")]),
+        "runtime stubs, no backend set": ("", rt),
+        "extra term in the mask": (emit.replace("<< R19))", "<< R19) | BIT(IP0))"), rt),
+        "|| between ranges": (emit.replace("<< R1) | (", "<< R1) || ("), rt),
+    }
+    for label, (e, r) in bad.items():
+        if not any("[rc-stubs]" in x for x in check_rc_stubs(e, r)):
+            errs.append(f"rc stubs self-test: not caught: {label}")
+    return errs
+
+
 # 15. A shell script that sets `trap ... EXIT` must not `exec` another program: `exec`
 # replaces the shell, so the trap never runs (its `mktemp -d` leaks on every run) and a
 # heredoc feeding the new program is written by a child nobody reaps. Only the script's own
@@ -957,6 +1024,16 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         pass
     errors.extend(check_trap_exec(sh_files))
 
+    # 16. ARM64 RC entry stubs: backend register set == runtime stubs.
+    rc_src = {}
+    for rel in (RC_STUB_EMIT, RC_STUB_RT):
+        try:
+            with open(os.path.join(repo_root, rel), encoding="utf-8") as f:
+                rc_src[rel] = f.read()
+        except (OSError, UnicodeDecodeError):
+            rc_src[rel] = ""
+    errors.extend(check_rc_stubs(rc_src[RC_STUB_EMIT], rc_src[RC_STUB_RT]))
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -1133,12 +1210,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + rc_stubs_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + rc stubs: 7 violations)")
     return 0
 
 

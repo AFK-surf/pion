@@ -129,8 +129,19 @@ int main(void) { return probe(); }
 CEOF
 if "$CC_BIN" "$TMP_DIR/wrap_probe.c" -Wl,--wrap=probe -o "$TMP_DIR/wrap_probe" >/dev/null 2>&1 &&
   "$TMP_DIR/wrap_probe"; then
+  # ARM64 calls also enter through the runtime's register stubs
+  # (pion_rc_{inc,dec}_xN: mov x0, xN; b pion_rc_{inc,dec}), whose branch is
+  # internal to the runtime object and never wrapped: wrap every stub the
+  # object calls too, with the same move ahead of the counting wrapper.
+  STUB_WRAPS=""
+  for STUB in $(nm -u "$TMP_DIR/imm.o" | awk '{print $NF}' | grep -E '^pion_rc_(inc|dec)_x[0-9]+$' | sort -u); do
+    STUB_WRAPS="$STUB_WRAPS -Wl,--wrap=$STUB"
+    printf '__asm__(".pushsection .text\\n.p2align 2\\n.globl __wrap_%s\\n__wrap_%s:\\nmov x0, x%s\\nb __wrap_%s\\n.popsection\\n");\n' \
+      "$STUB" "$STUB" "${STUB##*_x}" "${STUB%_x*}" >> "$TMP_DIR/rc_count.c"
+  done
+  # shellcheck disable=SC2086
   "$CC_BIN" -I"$ROOT_DIR/runtime" "$TMP_DIR/imm.o" "$TMP_DIR/rc_count.c" "$RT_NATIVE" \
-    -Wl,--wrap=pion_rc_inc -Wl,--wrap=pion_rc_dec -lm -lpthread -o "$TMP_DIR/imm_wrap" ||
+    -Wl,--wrap=pion_rc_inc -Wl,--wrap=pion_rc_dec $STUB_WRAPS -lm -lpthread -o "$TMP_DIR/imm_wrap" ||
     { echo "FAIL: mt_immortal --wrap call counter failed to build" >&2; exit 1; }
   WRAP_OUT="$("$TMP_DIR/imm_wrap" 2>"$TMP_DIR/imm_wrap.err")" ||
     { echo "FAIL: mt_immortal --wrap run failed" >&2; cat "$TMP_DIR/imm_wrap.err" >&2; exit 1; }

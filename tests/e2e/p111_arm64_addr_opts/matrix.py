@@ -4,6 +4,8 @@
   matrix.py consts OUT.ssa         write every W/X logical immediate (6,636) and
                                    the movz/movn edges as `ret <const>` cases
   matrix.py text OBJ OUT.bin       executable section bytes of a Mach-O / ELF object
+  matrix.py text-nobti OBJ OUT.bin the same without its `bti c` words (ELF function
+                                   entries; Mach-O functions start without one)
   matrix.py imm9 BIN               count negative signed-imm9 ldur/stur words
 """
 import struct
@@ -121,6 +123,11 @@ if __name__ == '__main__':
         consts(sys.argv[2])
     elif cmd == 'text':
         Path(sys.argv[3]).write_bytes(text(sys.argv[2]))
+    elif cmd == 'text-nobti':
+        # ELF functions start with `bti c` (hint #34), Mach-O ones never do
+        t = text(sys.argv[2])
+        Path(sys.argv[3]).write_bytes(b''.join(
+            t[k:k + 4] for k in range(0, len(t), 4) if t[k:k + 4] != bytes.fromhex('5f2403d5')))
     elif cmd == 'imm9':
         print(imm9(sys.argv[2]))
     else:
