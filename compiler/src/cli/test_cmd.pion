@@ -975,10 +975,13 @@ fn drv_test_gis_args_usep(
 
 ///|
 /// Plans execution units for one test job. Default mode uses deterministic
-/// batches of up to 16 tests (`i % ceil(N / 16)` interleaving when `N > 16`,
-/// independent of `--jobs`) so batch boundaries and `--json` output are
-/// byte-for-byte identical for any `--jobs` value while spreading heavy
-/// adjacent tests across cores.
+/// interleaved batches (`i % num_batches`, independent of `--jobs`) so batch
+/// boundaries and `--json` output are byte-for-byte identical for any `--jobs`
+/// value while spreading heavy adjacent tests across cores: 1 batch for
+/// `2 <= N <= 16`, `ceil(N / 16)` batches for `17 <= N <= 1024`, 64 batches
+/// (16-128 tests each) for `1025 <= N <= 8192`, and `ceil(N / 128)` batches
+/// (at most 128 tests each) for `N > 8192`, bounding per-process spawn cost
+/// on large packages.
 fn drv_plan_job_units(
   job : DrvTestJob,
   job_gi : Int,
@@ -1027,7 +1030,17 @@ fn drv_plan_job_units(
     })
     return units
   }
-  let num_batches = (n + batch_chunk - 1) / batch_chunk
+  let target_batches = 64
+  let max_chunk = 128
+  let raw_batches = (n + batch_chunk - 1) / batch_chunk
+  let min_batches = (n + max_chunk - 1) / max_chunk
+  let num_batches = if raw_batches <= target_batches {
+    raw_batches
+  } else if min_batches > target_batches {
+    min_batches
+  } else {
+    target_batches
+  }
   let mut b = 0
   while b < num_batches {
     let chunk_args : Array[String] = []
@@ -1736,10 +1749,10 @@ fn drv_record_test_unit_rc(
 /// the test SSA, and the linked binary by that object plus every linked
 /// dependency object's pure-content identity and link options. Missing binaries
 /// are compiled and linked in parallel (overlapping each binary's first planned
-/// execution unit). By default, tests run in deterministic interleaved 16-test
-/// batches (`i % ceil(N / 16)`, independent of `--jobs`, sharing process state
-/// within a batch) with per-test flushed completion tokens; any non-zero exit,
-/// crash, or early `exit(0)` (missing token) locates the exact failing test
+/// execution unit). By default, tests run in deterministic interleaved batches
+/// (`i % num_batches` from `drv_plan_job_units`, independent of `--jobs`,
+/// sharing process state within a batch) with per-test flushed completion
+/// tokens; any non-zero exit, crash, or early `exit(0)` (missing token) locates the exact failing test
 /// `m` in `O(1)` without re-running `0..m-1`, queues `m` alone for Phase 3
 /// isolated replay (warning on stderr if it passes in isolation after prior
 /// tests), and resumes `m+1..K-1` in a fresh continuation batch. `--isolate`
