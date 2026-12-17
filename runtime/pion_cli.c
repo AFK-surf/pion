@@ -895,17 +895,143 @@ uint8_t *pion_cli_exec_stdin(const char *argv_blob, int64_t argv_len, const char
     return pion_cli_exec_core_win(argv_blob, argv_len, env_blob, env_len, stdin_data, stdin_len, 1, capture, exit_code_out, out_len);
 }
 
-/* The overlapped `c_sources` runner needs a reapable child: on Windows the
- * driver compiles `c_sources` after the package DAG instead. */
-int64_t pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
-                                    const char *res_path, const char *parent_pid_str) {
-    (void)exe; (void)spec_path; (void)res_path; (void)parent_pid_str;
-    return -1;
+/* The overlapped `c_sources` runner (`pionc --internal-cstub-runner`) runs
+ * in a job object of its own with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: the
+ * kernel kills it and every compiler it started when this process ends,
+ * however it ends (the POSIX parent-death pipe's role, so the runner gets no
+ * `--parent-fd`). One runner at a time. */
+static HANDLE  g_cstub_win_proc = NULL;
+static HANDLE  g_cstub_win_job = NULL;
+static int64_t g_cstub_win_id = 0;
+static int64_t g_cstub_win_next_id = 2;
+
+/* Waits until no process is left in `job` (the processes TerminateJobObject
+ * kills end asynchronously, and a dying compiler can still hold a file in
+ * the staging directory open). */
+static void pion_cli_cstub_win_drain_job(HANDLE job) {
+    for (;;) {
+        struct {
+            JOBOBJECT_BASIC_PROCESS_ID_LIST h;
+            ULONG_PTR more[63];
+        } l;
+        memset(&l, 0, sizeof(l));
+        if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, &l, (DWORD)sizeof(l), NULL) &&
+            GetLastError() != ERROR_MORE_DATA) {
+            return;
+        }
+        if (l.h.NumberOfProcessIdsInList == 0) return;
+        DWORD waited = 0;
+        for (DWORD i = 0; i < l.h.NumberOfProcessIdsInList; i++) {
+            HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                   (DWORD)l.h.ProcessIdList[i]);
+            if (!h) continue;
+            BOOL in_job = FALSE;
+            /* The id may have been reused since the list was taken. */
+            if (IsProcessInJob(h, job, &in_job) && in_job) {
+                (void)WaitForSingleObject(h, INFINITE);
+                waited++;
+            }
+            CloseHandle(h);
+        }
+        if (waited == 0) return;
+    }
 }
 
+int64_t pion_cli_spawn_cstub_runner(const char *exe, const char *spec_path,
+                                    const char *res_path, const char *parent_pid_str) {
+    if (!exe || !*exe || !spec_path || !res_path || !parent_pid_str) return -1;
+    if (g_cstub_win_proc != NULL) return -1;
+    const char *args[8] = {
+        exe, "--internal-cstub-runner",
+        "--spec", spec_path,
+        "--result", res_path,
+        "--parent-pid", parent_pid_str
+    };
+    wchar_t *wexe = pion_cli_utf8_to_wide(exe, strlen(exe));
+    if (!wexe) return -1;
+    wchar_t *cmd = NULL;
+    size_t clen = 0, ccap = 0;
+    for (int i = 0; i < 8; i++) {
+        wchar_t *wa = pion_cli_utf8_to_wide(args[i], strlen(args[i]));
+        if (!wa || pion_cli_win_append_quoted(&cmd, &clen, &ccap, wa) != 0) {
+            free(wa);
+            free(cmd);
+            free(wexe);
+            return -1;
+        }
+        free(wa);
+    }
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        free(cmd);
+        free(wexe);
+        return -1;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    memset(&li, 0, sizeof(li));
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, (DWORD)sizeof(li))) {
+        CloseHandle(job);
+        free(cmd);
+        free(wexe);
+        return -1;
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    /* Suspended until it is in the job, so it starts no compiler outside. */
+    BOOL ok = CreateProcessW(wexe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    free(cmd);
+    free(wexe);
+    if (!ok) {
+        CloseHandle(job);
+        return -1;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        (void)TerminateProcess(pi.hProcess, 1);
+        (void)WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return -1;
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        (void)TerminateJobObject(job, 1);
+        (void)WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    g_cstub_win_proc = pi.hProcess;
+    g_cstub_win_job = job;
+    g_cstub_win_id = g_cstub_win_next_id++;
+    return g_cstub_win_id;
+}
+
+/* Waits for the runner `pid` (the id `pion_cli_spawn_cstub_runner` returned)
+ * and returns its exit code, or -1. `terminate` first kills its job: the
+ * runner and every compiler it started. Whatever is still in the job once the
+ * runner has ended (a compiler of a runner that died, a lingering helper such
+ * as `mspdbsrv.exe`) is killed too, and no process of the job is left when
+ * this returns, so none holds a file in the staging directory open. */
 int32_t pion_cli_wait_cstub_runner(int64_t pid, int32_t terminate) {
-    (void)pid; (void)terminate;
-    return -1;
+    if (pid <= 1 || g_cstub_win_proc == NULL || pid != g_cstub_win_id) return -1;
+    if (terminate != 0) (void)TerminateJobObject(g_cstub_win_job, 1);
+    (void)WaitForSingleObject(g_cstub_win_proc, INFINITE);
+    DWORD code = 0;
+    int32_t st = GetExitCodeProcess(g_cstub_win_proc, &code) ? (int32_t)code : -1;
+    (void)TerminateJobObject(g_cstub_win_job, 1);
+    pion_cli_cstub_win_drain_job(g_cstub_win_job);
+    CloseHandle(g_cstub_win_proc);
+    CloseHandle(g_cstub_win_job);
+    g_cstub_win_proc = NULL;
+    g_cstub_win_job = NULL;
+    g_cstub_win_id = 0;
+    return st;
 }
 
 int32_t pion_cli_watch_parent_pgroup(int64_t parent_fd) {

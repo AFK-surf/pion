@@ -2653,6 +2653,7 @@ fn drv_ws_cstub_run_pool(
   quiet~ : Bool = false,
 ) -> Array[Int] {
   let n_items = payloads.length()
+  let is_win = c_cli_is_windows() != 0
   let work_ch : Channel[String] = Channel::new(if n_items > 0 { n_items } else { 1 })
   let res_ch : Channel[String] = Channel::new(n_items + 1)
   let mut oi = 0
@@ -2669,7 +2670,10 @@ fn drv_ws_cstub_run_pool(
           match work_ch.recv() {
             Some(payload) => {
               let lines = drv_split_lines(payload)
-              if lines.length() >= 2 && quiet && out_dir.length() > 0 {
+              if lines.length() >= 2 && out_dir.length() > 0 && (quiet || is_win) {
+                // Windows has no `/bin/sh` to redirect into the log: the
+                // output is captured as in quiet mode (at most 8192 bytes),
+                // and kept whatever the exit code unless `quiet`.
                 let argv : Array[String] = []
                 let mut li = 1
                 while li < lines.length() {
@@ -2677,8 +2681,9 @@ fn drv_ws_cstub_run_pool(
                   li = li + 1
                 }
                 let (rc, out) = drv_exec_env(argv, "", 2)
-                if rc != 0 && out.length() > 0 {
-                  let _ = fs_write(world, out_dir + "/out_" + lines[0] + ".log", out)
+                if (rc != 0 || !quiet) && out.length() > 0 {
+                  let kept = if quiet { out } else { drv_test_captured_output(out) }
+                  let _ = fs_write(world, out_dir + "/out_" + lines[0] + ".log", kept)
                 }
                 let _ = res_ch.send(lines[0] + ":" + rc.to_string())
               } else if lines.length() >= 2 {
@@ -2991,6 +2996,11 @@ fn drv_ws_cstub_overlap_start(
   if self_exe.length() == 0 || !drv_is_regular_file(self_exe) {
     return None
   }
+  // The runner's command line takes ASCII paths on Windows, as the package
+  // workers' does (`drv_ws_run_dag_ex`).
+  if c_cli_is_windows() != 0 && (!drv_is_ascii_str(self_exe) || !drv_is_ascii_str(plan.stage_dir)) {
+    return None
+  }
   let order = drv_ws_cstub_lpt_order(plan.misses)
   let nw = drv_ws_cstub_overlap_jobs(eff_jobs, n_miss)
   let sb = StringBuilder()
@@ -3053,8 +3063,8 @@ fn drv_ws_cstub_overlap_start(
 /// Waits for the overlapped runner to exit and returns each miss's exit code
 /// by index, or `None` when the runner left no complete result. `terminate`
 /// kills its process group first. A runner that died other than by exit 0 has
-/// its group killed before it is reaped, so no compiler it started outlives
-/// this call. The result file, written last, decides.
+/// its group (on Windows, its job object) killed before it is reaped, so no
+/// compiler it started outlives this call. The result file, written last, decides.
 fn drv_ws_cstub_overlap_wait(
   world : World,
   ov : DrvWsCstubOverlap,
@@ -3292,7 +3302,9 @@ fn drv_ws_cstub_overlap_abort(
 /// kept in `<dir>/out_<idx>.log` (with `QUIET`, a failed compile's captured
 /// output only: `drv_ws_cstub_run_pool`), and writes `OK` and one `<idx>\t<exit code>` line
 /// per compile. Runs in a process group of its own and kills it when the
-/// parent-death pipe (`--parent-fd`) reads EOF (`pion_cli_spawn_cstub_runner`).
+/// parent-death pipe (`--parent-fd`) reads EOF (`pion_cli_spawn_cstub_runner`);
+/// on Windows it runs in a job object the kernel kills with the parent instead
+/// (no `--parent-fd`).
 fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
   let mut spec_path = ""
   let mut result_path = ""
@@ -3317,15 +3329,19 @@ fn drv_run_cstub_runner(world : World, args : Array[String]) -> Int {
       i = i + 1
     }
   }
-  // When the parent is gone, however it ended, the runner kills its process
-  // group (itself and every compiler it started): the parent-death pipe.
-  if parent_fd < 0L || c_cli_watch_parent_pgroup(parent_fd) < 0 {
-    return 86
-  }
-  // (No `c_cli_watch_parent`: its Linux parent-death signal would kill the
-  // runner alone, leaving its compilers running.)
-  if parent_pid > 0L && c_cli_getppid() != parent_pid {
-    return 86
+  // When the parent is gone, however it ended, the runner and every compiler
+  // it started die with it: on Windows the kernel kills the job object the
+  // parent put the runner in (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), elsewhere
+  // the runner kills its process group at the parent-death pipe's EOF.
+  if c_cli_is_windows() == 0 {
+    if parent_fd < 0L || c_cli_watch_parent_pgroup(parent_fd) < 0 {
+      return 86
+    }
+    // (No `c_cli_watch_parent`: its Linux parent-death signal would kill the
+    // runner alone, leaving its compilers running.)
+    if parent_pid > 0L && c_cli_getppid() != parent_pid {
+      return 86
+    }
   }
   if spec_path.length() == 0 || result_path.length() == 0 {
     return 2
