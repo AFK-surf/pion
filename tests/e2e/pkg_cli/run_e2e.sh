@@ -1891,6 +1891,7 @@ g6_app "$G6/app_d" "git = \"$R6\", tag = \"g6-v1\", subdir = \"libs/nope\""
 C6D="$G6/cache_d"
 D_OUT=$(run_fail env PION_CACHE_DIR="$C6D" "$PIONC" build --json -o "$G6/d.bin" "$G6/app_d")
 expect "$D_OUT" 'no pion.toml at subdir `libs/nope`' "g6 D"
+expect "$D_OUT" "stage=materialize rev=$R6V1 elapsed=[0-9][0-9]*ms" "g6 D checkout context"
 [ ! -e "$C6D/git/sparse/$R6V1" ] && [ ! -e "$C6D/git/checkouts/$R6V1" ] || fail "g6 D: missing subdir materialized a checkout"
 [ ! -e "$G6/app_d/pion.lock" ] || fail "g6 D: failed resolve wrote pion.lock"
 
@@ -1901,6 +1902,40 @@ g6_pin() {
   printf 'version = 1\n\n[[package]]\nname = "l6a"\ngit = "file://%s"\nref = "tag:g6-v1"\nrev = "%s"\nsubdir = "%s"\n' \
     "$R6" "$R6V1" "$2" > "$1/pion.lock"
 }
+# Fetch diagnostics distinguish a missing pin, a failed transport and a missing ref.
+(
+  D="$G6/diag"
+  mkdir -p "$D"
+  D=$(cd "$D" && pwd -P)
+  export PION_CACHE_DIR="$D/cas" PION_GIT_CACHE_DIR="$D/mirrors"
+  hint='PION_DEP_CACHE_DIR overrides PION_CACHE_DIR for git mirrors; set PION_GIT_CACHE_DIR to isolate'
+  check_fetch_error() { # stage pin root source cause
+    msg=$(run_fail "$PIONC" fetch "$D/app" 2>&1)
+    for part in "git dependency \`l6a\`: $5" "stage=$1 $2" "cache=$3 (from $4; override with PION_GIT_CACHE_DIR)"; do
+      printf '%s\n' "$msg" | grep -Fq "$part" || fail "missing $part in $msg"
+    done
+    expect "$msg" 'elapsed=[0-9][0-9]*ms' "fetch duration"
+    case "$4:$msg" in
+      PION_DEP_CACHE_DIR:*"$hint"*) ;;
+      PION_DEP_CACHE_DIR:*|*"$hint"*) fail "wrong cache override hint: $msg" ;;
+    esac
+  }
+  missing=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  g6_pin "$D/app" libs/l6a
+  sed "s/$R6V1/$missing/" "$D/app/pion.lock" > "$D/pin"
+  mv "$D/pin" "$D/app/pion.lock"
+  check_fetch_error rev-verify "rev=$missing" "$D/mirrors" PION_GIT_CACHE_DIR "locked rev $missing not found in file://$R6"
+  rm "$D/app/pion.lock"
+  g6_app "$D/app" "git = \"file://$R6\", tag = \"absent\""
+  check_fetch_error ref-resolve ref=tag:absent "$D/mirrors" PION_GIT_CACHE_DIR "cannot resolve tag:absent in file://$R6"
+  g6_app "$D/app" "git = \"file://$D/absent.git\", branch = \"main\""
+  cause="git fetch file://$D/absent.git failed"
+  check_fetch_error fetch ref=branch:main "$D/mirrors" PION_GIT_CACHE_DIR "$cause"
+  unset PION_GIT_CACHE_DIR
+  check_fetch_error fetch ref=branch:main "$D/cas/git" PION_CACHE_DIR "$cause"
+  export PION_DEP_CACHE_DIR="$D/deps"
+  check_fetch_error fetch ref=branch:main "$D/deps/git" PION_DEP_CACHE_DIR "$cause"
+)
 g6_pin "$G6/partial" libs/l6a
 GC6="$G6/restore/git"
 FC6="$GC6/checkouts/$R6V1"

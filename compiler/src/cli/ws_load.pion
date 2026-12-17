@@ -4475,6 +4475,34 @@ fn drv_git_sync_remote_head(
 }
 
 ///|
+/// Append context after the original cause. A negative duration means no fetch ran.
+fn drv_git_dep_error(
+  world : World,
+  ctx : DrvGitCtx,
+  dep : ManifestDep,
+  rev : String,
+  stage : String,
+  elapsed : Int64,
+  cause : String,
+) -> String {
+  let pin = if rev.length() > 0 { "rev=" + rev } else { "ref=" + manifest_dep_ref(dep) }
+  let timing = if elapsed >= 0L { " elapsed=" + elapsed.to_string() + "ms" } else { "" }
+  let hint = if ctx.git_root_source == "PION_DEP_CACHE_DIR" && drv_env_str(world, "PION_CACHE_DIR").length() > 0 {
+    ". PION_DEP_CACHE_DIR overrides PION_CACHE_DIR for git mirrors; set PION_GIT_CACHE_DIR to isolate"
+  } else {
+    ""
+  }
+  "git dependency `" + dep.name + "`: " + cause +
+  " [stage=" + stage + " " + pin + timing + " cache=" + ctx.git_root +
+  " (from " + ctx.git_root_source + "; override with PION_GIT_CACHE_DIR)]" + hint
+}
+
+///|
+fn drv_git_fetch_ms(start : Int64) -> Int64 {
+  (clock_monotonic_us() - start) / 1000L
+}
+
+///|
 /// Fetches `want_rev` plus up to 63 sibling locked revs from the same canonical
 /// URL in a single `--depth=1 --no-tags` fetch, retrying `[want_rev]` alone if
 /// a sibling lock entry is stale, and falling back to full fetch on legacy
@@ -4484,13 +4512,14 @@ fn drv_git_fetch_locked_revs(
   ctx : DrvGitCtx,
   repo : String,
   url : String,
+  dep : ManifestDep,
   want_rev : String,
-) -> Result[Unit, String] {
+) -> Result[Int64, String] {
   if ctx.offline {
-    return Err("cannot fetch git dependency `" + url + "` in --offline mode")
+    return Err(drv_git_dep_error(world, ctx, dep, want_rev, "prepare", -1L, "cannot fetch git dependency `" + url + "` in --offline mode"))
   }
   if drv_starts_with(url, "-") {
-    return Err("refusing git URL `" + url + "`: it must not start with `-`")
+    return Err(drv_git_dep_error(world, ctx, dep, want_rev, "prepare", -1L, "refusing git URL `" + url + "`: it must not start with `-`"))
   }
   let norm_url = pkg_normalize_git_url(url)
   let batch : Array[String] = [want_rev]
@@ -4546,7 +4575,7 @@ fn drv_git_fetch_locked_revs(
   collect_from(ctx.new_lock)
   ctx.git_memo.clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
-    Err(e) => return Err(e)
+    Err(e) => return Err(drv_git_dep_error(world, ctx, dep, want_rev, "prepare", -1L, e))
     Ok(p) => p
   }
   let argv : Array[String] = ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url]
@@ -4556,6 +4585,7 @@ fn drv_git_fetch_locked_revs(
     argv.push("+" + sha + ":refs/pion/keep/" + sha)
     bi = bi + 1
   }
+  let start = clock_monotonic_us()
   let mut ok = match drv_git(world, argv) {
     Ok(_) => drv_git_has_commit(world, target, want_rev)
     Err(_) => false
@@ -4582,7 +4612,7 @@ fn drv_git_fetch_locked_revs(
         if is_tmp {
           drv_rm_rf(world, target)
         }
-        return Err(e)
+        return Err(drv_git_dep_error(world, ctx, dep, want_rev, "fetch", drv_git_fetch_ms(start), e))
       }
       Ok(_) => {
         ctx.fetched.set(repo, true)
@@ -4591,12 +4621,12 @@ fn drv_git_fetch_locked_revs(
     }
   }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
-    Err(e) => Err(e)
+    Err(e) => Err(drv_git_dep_error(world, ctx, dep, want_rev, "publish", drv_git_fetch_ms(start), e))
     Ok(moved) => {
       if moved && ok {
         ctx.git_memo.set("c\n" + repo + "\n" + want_rev, "1")
       }
-      Ok(())
+      Ok(drv_git_fetch_ms(start))
     }
   }
 }
@@ -4610,34 +4640,27 @@ fn drv_git_fetch_unlocked_dep(
   repo : String,
   url : String,
   dep : ManifestDep,
-) -> Result[Unit, String] {
-  let ref_key = if dep.tag.length() > 0 {
-    "tag:" + dep.tag
-  } else if dep.rev.length() > 0 {
-    "rev:" + dep.rev
-  } else if dep.branch.length() > 0 {
-    "branch:" + dep.branch
-  } else {
-    "HEAD"
-  }
+) -> Result[Int64, String] {
+  let ref_key = manifest_dep_ref(dep)
   let fetch_key = repo + "\n" + ref_key
   if ctx.fetched.contains(repo) || ctx.fetched.contains(fetch_key) {
-    return Ok(())
+    return Ok(-1L)
   }
   if ctx.offline {
-    return Err("cannot fetch git dependency `" + url + "` in --offline mode")
+    return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, "cannot fetch git dependency `" + url + "` in --offline mode"))
   }
   if drv_starts_with(url, "-") {
-    return Err("refusing git URL `" + url + "`: it must not start with `-`")
+    return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, "refusing git URL `" + url + "`: it must not start with `-`"))
   }
   if drv_starts_with(dep.tag, "-") || drv_starts_with(dep.branch, "-") || drv_starts_with(dep.rev, "-") {
-    return Err("refusing git revision starting with `-`")
+    return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, "refusing git revision starting with `-`"))
   }
   ctx.git_memo.clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
-    Err(e) => return Err(e)
+    Err(e) => return Err(drv_git_dep_error(world, ctx, dep, "", "prepare", -1L, e))
     Ok(p) => p
   }
+  let start = clock_monotonic_us()
   let mut shallow_ok = false
   let mut shallow_sha = ""
   if dep.tag.length() > 0 {
@@ -4686,7 +4709,7 @@ fn drv_git_fetch_unlocked_dep(
   }
   if shallow_ok {
     match drv_git_commit_target_repo(world, target, repo, is_tmp) {
-      Err(e) => return Err(e)
+      Err(e) => return Err(drv_git_dep_error(world, ctx, dep, "", "publish", drv_git_fetch_ms(start), e))
       Ok(moved) =>
         if moved && shallow_sha.length() > 0 {
           // What the caller resolves next: the ref this fetch just verified.
@@ -4694,14 +4717,14 @@ fn drv_git_fetch_unlocked_dep(
         }
     }
     ctx.fetched.set(fetch_key, true)
-    return Ok(())
+    return Ok(drv_git_fetch_ms(start))
   }
   match drv_git_fetch_full_into(world, target, url) {
     Err(e) => {
       if is_tmp {
         drv_rm_rf(world, target)
       }
-      return Err(e)
+      return Err(drv_git_dep_error(world, ctx, dep, "", "fetch", drv_git_fetch_ms(start), e))
     }
     Ok(_) => ()
   }
@@ -4712,12 +4735,12 @@ fn drv_git_fetch_unlocked_dep(
     drv_git_keep_rev_ref(world, target, dep.rev)
   }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
-    Err(e) => return Err(e)
+    Err(e) => return Err(drv_git_dep_error(world, ctx, dep, "", "publish", drv_git_fetch_ms(start), e))
     Ok(_) => ()
   }
   ctx.fetched.set(repo, true)
   ctx.fetched.set(fetch_key, true)
-  Ok(())
+  Ok(drv_git_fetch_ms(start))
 }
 
 ///|
@@ -5518,9 +5541,10 @@ fn drv_git_materialize_locked(
   workspace_member : String,
 ) -> Result[(String, String), String] {
   let mut rev = rev_in
+  let mut elapsed = -1L
   if rev.length() > 0 {
     match drv_git_resolve_hot_co(world, ctx, rev, norm_sub) {
-      Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+      Err(e) => return Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", elapsed, e))
       Ok(Some(co)) => return Ok((rev, co))
       Ok(None) => ()
     }
@@ -5545,31 +5569,20 @@ fn drv_git_materialize_locked(
         } else {
           ""
         }
-        return Err(
-          "git dependency `" +
-          dep.name +
-          "`: " +
-          reason +
-          "Locked rev " +
-          rev +
-          " is unavailable in local mirrors under " +
-          ctx.git_root +
-          " (from " +
-          ctx.git_root_source +
-          "). --offline prevents fetching from " +
-          url +
-          ". Re-run online to repair the cache or select a populated git cache.",
-        )
+        let cause = reason + "Locked rev " + rev + " is unavailable in local mirrors under " +
+          ctx.git_root + " (from " + ctx.git_root_source + "). --offline prevents fetching from " +
+          url + ". Re-run online to repair the cache or select a populated git cache."
+        return Err(drv_git_dep_error(world, ctx, dep, rev, "rev-verify", elapsed, cause))
       }
-      match drv_git_fetch_locked_revs(world, ctx, repo, url, rev) {
+      match drv_git_fetch_locked_revs(world, ctx, repo, url, dep, rev) {
         Err(e) => return Err(e)
-        Ok(_) => ()
+        Ok(ms) => if ms >= 0L { elapsed = ms }
       }
       have = drv_git_has_commit_memo(world, ctx, repo, rev)
     }
     if !have {
       return Err(
-        "git dependency `" + dep.name + "`: locked rev " + rev + " not found in " + url,
+        drv_git_dep_error(world, ctx, dep, rev, "rev-verify", elapsed, "locked rev " + rev + " not found in " + url),
       )
     }
   } else {
@@ -5578,7 +5591,7 @@ fn drv_git_materialize_locked(
     if floating || !fs_is_dir(world, repo) {
       match drv_git_fetch_unlocked_dep(world, ctx, repo, url, dep) {
         Err(e) => return Err(e)
-        Ok(_) => ()
+        Ok(ms) => if ms >= 0L { elapsed = ms }
       }
     }
     let mut resolved = match drv_git_resolve_rev_memo(world, ctx, repo, dep) {
@@ -5588,7 +5601,7 @@ fn drv_git_materialize_locked(
     if resolved.length() == 0 {
       match drv_git_fetch_unlocked_dep(world, ctx, repo, url, dep) {
         Err(e) => return Err(e)
-        Ok(_) => ()
+        Ok(ms) => if ms >= 0L { elapsed = ms }
       }
       resolved = match drv_git_resolve_rev_memo(world, ctx, repo, dep) {
         Ok(r) => r
@@ -5597,19 +5610,19 @@ fn drv_git_materialize_locked(
     }
     if resolved.length() == 0 {
       return Err(
-        "git dependency `" + dep.name + "`: cannot resolve " + reference + " in " + url,
+        drv_git_dep_error(world, ctx, dep, rev, "ref-resolve", elapsed, "cannot resolve " + reference + " in " + url),
       )
     }
     rev = resolved
     drv_git_pin_rev(world, ctx, rev)
     match drv_git_resolve_hot_co(world, ctx, rev, norm_sub) {
-      Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+      Err(e) => return Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", elapsed, e))
       Ok(Some(co)) => return Ok((rev, co))
       Ok(None) => ()
     }
   }
   match drv_git_checkout_for_sub(world, ctx, repo, url, rev, norm_sub, workspace_member) {
-    Err(e) => Err("git dependency `" + dep.name + "`: " + e)
+    Err(e) => Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", elapsed, e))
     Ok(co) => Ok((rev, co))
   }
 }
@@ -5707,7 +5720,7 @@ fn drv_git_resolve_checkout(
   if rev.length() > 0 {
     drv_git_pin_rev(world, ctx, rev)
     match drv_git_resolve_hot_co(world, ctx, rev, norm_sub) {
-      Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+      Err(e) => return Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", -1L, e))
       Ok(Some(c)) => co_raw = c
       Ok(None) => ()
     }
@@ -5718,12 +5731,12 @@ fn drv_git_resolve_checkout(
     // never mutating or shallowing `repos/<hash>.git` (keeps old `pionc` compatible).
     let lk_leg = drv_git_repo_lock(world, ctx.git_root + "/repos", legacy_repo)
     let leg_res : Result[Option[String], String] = match drv_git_resolve_hot_co(world, ctx, rev, norm_sub) {
-      Err(e) => Err("git dependency `" + dep.name + "`: " + e)
+      Err(e) => Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", -1L, e))
       Ok(Some(c)) => Ok(Some(c))
       Ok(None) =>
         if fs_is_dir(world, legacy_repo) && drv_git_has_commit_memo(world, ctx, legacy_repo, rev) {
           match drv_git_checkout_for_sub(world, ctx, legacy_repo, url, rev, norm_sub, workspace_member) {
-            Err(e) => Err("git dependency `" + dep.name + "`: " + e)
+            Err(e) => Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", -1L, e))
             Ok(c) => Ok(Some(c))
           }
         } else {
@@ -5755,22 +5768,15 @@ fn drv_git_resolve_checkout(
   }
   drv_git_touch_used(world, ctx, co_raw)
   let present = hot || (match drv_git_co_has_manifest(world, ctx.canon_memo, co_raw, norm_sub) {
-    Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+    Err(e) => return Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", -1L, e))
     Ok(hit) => hit
   })
   // A workspace member may inherit from a nested manifest. Only its
   // repository root manifest is optional. Probe errors still propagate.
   if !present && workspace_member.length() == 0 {
-    return Err(
-      "git dependency `" +
-      dep.name +
-      "`: no pion.toml at " +
-      (if norm_sub.length() > 0 { "subdir `" + norm_sub + "` of " } else { "" }) +
-      url +
-      " (" +
-      rev +
-      ")",
-    )
+    let location = if norm_sub.length() > 0 { "subdir `" + norm_sub + "` of " } else { "" }
+    let cause = "no pion.toml at " + location + url + " (" + rev + ")"
+    return Err(drv_git_dep_error(world, ctx, dep, rev, "materialize", -1L, cause))
   }
   let co = drv_canon_dir_cached(world, ctx.canon_memo, co_raw)
   let dir = drv_canon_dir_cached(world, ctx.canon_memo, drv_resolve_rel_path(co, norm_sub))
@@ -6074,7 +6080,7 @@ fn drv_load_dep_edges(
             if !go.is_std {
               let sub = pkg_normalize_subdir(pkg_rebase_rel_path(co_canon, dep_canon))
               match drv_git_co_has_manifest(world, ctx.canon_memo, co_canon, sub) {
-                Err(e) => return Err("git dependency `" + dep.name + "`: " + e)
+                Err(e) => return Err(drv_git_dep_error(world, ctx, dep, go.rev, "materialize", -1L, e))
                 Ok(true) => ()
                 Ok(false) => {
                   let pinned = manifest_dep_new(dep.name, "", go.git_url, "", go.rev, "", sub)
