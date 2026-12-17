@@ -934,13 +934,16 @@ def queue_artifacts(gh, source, rev):
 
 def check_main_caches(gh, prefixes):
     # hashFiles returns "" on no match. Never accept a broader prefix, or
-    # four copies of one warm cache in place of four distinct producers.
-    expected = {"x64-prep", "x64-e2e", "arm64-prep", "wasmi"}
+    # six copies of one warm cache in place of six distinct producers. The two
+    # MSYS2 toolchain keys are saved by the Windows bootstrap jobs on main only:
+    # while one is cold the main push runs them (no reuse), so it gets written.
+    expected = {"x64-prep", "x64-e2e", "arm64-prep", "wasmi", "msys2-ucrt64", "msys2-clangarm64"}
     for prefix in prefixes:
         zig = re.fullmatch(r"cross-zig-[0-9.]+-linux-(x64-prep|x64-e2e|arm64-prep)-v[0-9]+-[0-9a-f]{64}-", prefix)
-        if not zig and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
+        msys2 = re.fullmatch(r"(msys2-(?:ucrt64|clangarm64))-v[0-9]+-[a-z0-9-]+", prefix)
+        if not zig and not msys2 and not re.fullmatch(r"wasm-plugin-wasmi-linux-x64-[0-9a-f]{64}", prefix):
             raise Fail("invalid cache prefix or missing input hash")
-        group = zig[1] if zig else "wasmi"
+        group = zig[1] if zig else msys2[1] if msys2 else "wasmi"
         if group not in expected:
             raise Fail(f"duplicate cache group {group}")
         expected.remove(group)
@@ -983,11 +986,11 @@ def cmd_discover_reuse(a):
         source, ids = discover_reuse(a)
         off = os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off"
         if off:
-            log(f"reusing merge_group run {source} (four main caches present, publishing off)")
+            log(f"reusing merge_group run {source} (six main caches present, publishing off)")
         else:
             reused = [p for p in PLATFORMS if p in ids]
             missing = [p for p in PLATFORMS if p not in ids]
-            log(f"reusing merge_group run {source} (four main caches present; "
+            log(f"reusing merge_group run {source} (six main caches present; "
                 f"reused: {', '.join(reused) or 'none'}; missing: {', '.join(missing) or 'none'})")
     except Exception as e:
         log("running main jobs: " + one_line(e if isinstance(e, Fail) else type(e).__name__))
