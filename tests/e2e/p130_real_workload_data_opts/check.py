@@ -138,10 +138,10 @@ def check_ssa(prog, path, gen):
     if prog == 'records':
         for name in ('entities', 'triples'):
             body = fn_body(fns, name)
-            if 'call $pion_arr_new(' not in body or 'pion_alloc_uninit' in body:
+            if 'call $pion_arr_new(' not in body or 'pion_alloc_uninit' in body or '$pion_box' in body:
                 fail('records: %s allocates row boxes' % name)
         for name in ('dyn_rows', 'reordered_rows', 'single_row'):
-            if 'call $pion_alloc_uninit(' not in fn_body(fns, name):
+            if 'call $pion_alloc_uninit(' not in fn_body(fns, name) and 'call $pion_box' not in fn_body(fns, name):
                 fail('records: %s lost its row boxes' % name)
         return
     fail('unknown program ' + prog)

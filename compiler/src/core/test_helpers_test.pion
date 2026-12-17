@@ -102,3 +102,95 @@ test "lexer: multiline raw string #| literals and #derive coexistence" {
   assert_eq(saw_str, true)
   assert_eq(saw_hash, true)
 }
+
+///|
+/// `ssa` heap-allocates a `size`-byte object with header `tag_flags` and drop
+/// `drop` (`-1`: any): `$pion_alloc_uninit(w size, w tag_flags, l drop)`, or the
+/// native compact constructor `$pion_box<size / 8>(w meta, ...)` with
+/// `meta & 511 == tag | drop_mask << 4` (any retain bits).
+fn t_has_alloc(ssa : String, size : Int, tag_flags : Int, drop : Int) -> Bool {
+  t_count_alloc(ssa, size, tag_flags, drop) > 0
+}
+
+///|
+/// How many allocations `t_has_alloc` accepts `ssa` makes.
+fn t_count_alloc(ssa : String, size : Int, tag_flags : Int, drop : Int) -> Int {
+  let au = "call $pion_alloc_uninit(w " + size.to_string() + ", w " + tag_flags.to_string() + ", l " +
+    (if drop < 0 { "" } else { drop.to_string() + ")" })
+  let tag = tag_flags % 4096
+  let masked = tag_flags >= 4096
+  let pre = "call $pion_box" + (size / 8).to_string() + "(w "
+  let mut n = 0
+  let mut rest = ssa
+  while true {
+    match t_str_find(rest, au) {
+      None => break
+      Some(i) => {
+        n = n + 1
+        rest = t_str_from(rest, i + au.length())
+      }
+    }
+  }
+  rest = ssa
+  while true {
+    match t_str_find(rest, pre) {
+      None => break
+      Some(i) => {
+        let mut j = i + pre.length()
+        let mut meta = 0
+        while j < rest.length() && str_code_at(rest, j) >= 48 && str_code_at(rest, j) <= 57 {
+          meta = meta * 10 + (str_code_at(rest, j) - 48)
+          j = j + 1
+        }
+        let dm = meta / 16 % 32
+        if meta % 16 == tag && (if drop < 0 { masked == (dm != 0) } else { dm == (if masked { drop } else { 0 }) }) {
+          n = n + 1
+        }
+        rest = t_str_from(rest, j)
+      }
+    }
+  }
+  n
+}
+
+///|
+/// `ssa` builds a closure with the native compact constructor
+/// (`$pion_box<n>(w meta, l $fn, ...)`, `meta & 15 == 6`).
+fn t_has_clo_box(ssa : String) -> Bool {
+  t_count_alloc(ssa, 8, 6, -1) + t_count_alloc(ssa, 8, 4102, -1) + t_count_alloc(ssa, 16, 6, -1) +
+  t_count_alloc(ssa, 16, 4102, -1) + t_count_alloc(ssa, 24, 6, -1) + t_count_alloc(ssa, 24, 4102, -1) +
+  t_count_alloc(ssa, 32, 6, -1) + t_count_alloc(ssa, 32, 4102, -1) + t_count_alloc(ssa, 40, 6, -1) +
+  t_count_alloc(ssa, 40, 4102, -1) > 0
+}
+
+///|
+/// Retains the native compact constructors in `ssa` perform: the bits of the
+/// `rc_mask` (`meta >> 9`) of every `$pion_box<n>(w meta, ...)`.
+fn t_box_retains(ssa : String) -> Int {
+  let pre = "$pion_box"
+  let mut n = 0
+  let mut rest = ssa
+  while true {
+    match t_str_find(rest, pre) {
+      None => break
+      Some(i) => {
+        let mut j = i + pre.length() + 1
+        if t_str_from(rest, j).starts_with("(w ") {
+          j = j + 3
+          let mut meta = 0
+          while j < rest.length() && str_code_at(rest, j) >= 48 && str_code_at(rest, j) <= 57 {
+            meta = meta * 10 + (str_code_at(rest, j) - 48)
+            j = j + 1
+          }
+          let mut m = meta / 512
+          while m > 0 {
+            n = n + m % 2
+            m = m / 2
+          }
+        }
+        rest = t_str_from(rest, j)
+      }
+    }
+  }
+  n
+}

@@ -157,11 +157,11 @@ def fn_body(name):
     return m.group(1)
 
 ins = fn_body("insert_top8")
-allocs_ins = ins.count("$pion_alloc_uninit") + ins.count("$pion_alloc(")
+allocs_ins = ins.count("$pion_alloc_uninit") + ins.count("$pion_alloc(") + ins.count("$pion_box")
 assert allocs_ins == 0, f"insert_top8 must have 0 heap allocs, found {allocs_ins}"
 
 rl = fn_body("run_lattice")
-allocs_rl = rl.count("$pion_alloc_uninit") + rl.count("$pion_alloc(")
+allocs_rl = rl.count("$pion_alloc_uninit") + rl.count("$pion_alloc(") + rl.count("$pion_box")
 assert allocs_rl == 0, f"run_lattice must have 0 Edge/Path heap allocs, found {allocs_rl}"
 print(f"p72a SSA check OK: insert_top8 allocs={allocs_ins}, run_lattice allocs={allocs_rl}")
 PYEOF

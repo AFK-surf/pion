@@ -2696,6 +2696,51 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
     pion_rc_mask(base, mask, 1);
 }
 
+/* Compact native constructors: one call replaces pion_alloc_uninit + N slot
+ * stores + the retains of borrowed slots at every small struct / tuple / enum /
+ * Option / Result / dyn box and escaping closure (fn + 0..4 captures) site.
+ * meta = tag | drop_mask << 4 | rc_mask << 9 (see pion_rt.h). */
+#define PION_BOX_BEGIN(n) \
+    uint32_t dm = (meta >> 4) & ((1u << (n)) - 1u); \
+    uint64_t *p = (uint64_t *)pion_alloc_raw_fast(8u * (n), \
+        (uint16_t)((meta & 15u) | (dm ? PION_FLAG_DROP_MASK : 0u)), (PionDropFn)(uintptr_t)dm)
+#define PION_BOX_END(n) \
+    if ((meta >> 9) & ((1u << (n)) - 1u)) pion_rc_inc_mask(p, (meta >> 9) & ((1u << (n)) - 1u)); \
+    return p
+
+PION_NOINLINE PION_HOT void *pion_box1(uint32_t meta, uint64_t v0) {
+    PION_BOX_BEGIN(1);
+    p[0] = v0;
+    PION_BOX_END(1);
+}
+
+PION_NOINLINE PION_HOT void *pion_box2(uint32_t meta, uint64_t v0, uint64_t v1) {
+    PION_BOX_BEGIN(2);
+    p[0] = v0; p[1] = v1;
+    PION_BOX_END(2);
+}
+
+PION_NOINLINE PION_HOT void *pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2) {
+    PION_BOX_BEGIN(3);
+    p[0] = v0; p[1] = v1; p[2] = v2;
+    PION_BOX_END(3);
+}
+
+PION_NOINLINE PION_HOT void *pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3) {
+    PION_BOX_BEGIN(4);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
+    PION_BOX_END(4);
+}
+
+PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
+                                       uint64_t v4) {
+    PION_BOX_BEGIN(5);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
+    PION_BOX_END(5);
+}
+#undef PION_BOX_BEGIN
+#undef PION_BOX_END
+
 static PionWorklist g_imm_roots;
 
 PION_MINSIZE void pion_enter_mt(void) {

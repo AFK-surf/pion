@@ -172,6 +172,15 @@ void     pion_rc_inc(void *obj);
 void     pion_rc_dec(void *obj);
 void     pion_rc_inc_mask(void *base, uint64_t mask);
 void     pion_rc_dec_mask(void *base, uint64_t mask);
+/* Compact native constructors (SPEC.md §4.2): allocate a 1..5-slot object,
+ * store v0.. into its 8-byte slots and retain the slots the caller borrowed.
+ * meta = tag (bits 0..3) | drop slot mask << 4 (5 bits) | RC-inc slot mask << 9 (5 bits);
+ * pion_box<n> reads only the mask bits of its slots 0..n-1. */
+void*    pion_box1(uint32_t meta, uint64_t v0);
+void*    pion_box2(uint32_t meta, uint64_t v0, uint64_t v1);
+void*    pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2);
+void*    pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
+void*    pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4);
 void     pion_destroy_obj(void *obj);
 void     pion_rc_freeze(void *obj);
 void     pion_rc_immortalize(void *obj);

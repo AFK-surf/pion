@@ -45,7 +45,7 @@ for fn in [
     "proj_fixed_imm",
 ]:
     body = fn_body(fn)
-    allocs = body.count("$pion_alloc_uninit") + body.count("$pion_alloc(")
+    allocs = body.count("$pion_alloc_uninit") + body.count("$pion_alloc(") + body.count("$pion_box")
     assert allocs == 0, f"{fn} should not materialize temporary struct box, found {allocs} alloc calls"
 
 # Confirm flat array storage is active for Scalar2 (16B) & Record (40B + RC mask) and 8B packed storage for Packed2 (w 0, 0 allocs)
@@ -54,7 +54,7 @@ assert "$pion_arr_new(l 3, w 16)" in ms_body, f"make_scalars must allocate flat 
 mp_body = fn_body("make_packed2")
 assert "$pion_arr_new(l 3, w 0)" in mp_body, f"make_packed2 must allocate packed 8B Array[Packed2]:\n{mp_body}"
 pp_body = fn_body("proj_packed2")
-assert pp_body.count("$pion_alloc_uninit") + pp_body.count("$pion_alloc(") == 0, f"proj_packed2 must not allocate:\n{pp_body}"
+assert pp_body.count("$pion_alloc_uninit") + pp_body.count("$pion_alloc(") + pp_body.count("$pion_box") == 0, f"proj_packed2 must not allocate:\n{pp_body}"
 mr_body = fn_body("make_records")
 rec_flags_list = [int(f) for f in re.findall(r"\$pion_arr_new\(l 2, w (\d+)\)", mr_body)]
 flat_rec_flags = [f for f in rec_flags_list if (f & 0xFF) == 40 and (f >> 8) != 0]

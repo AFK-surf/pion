@@ -214,6 +214,98 @@ static void test_alloc_uninit(void) {
     printf("[PASS] alloc_uninit\n");
 }
 
+/* Compact constructors pion_box1..5: meta = tag | drop_mask << 4 | rc_mask << 9. */
+#define TEST_HDR(o) (((PionHeader *)(o)) - 1)
+static void test_box_ctors(void) {
+    atomic_store(&g_drop_count, 0);
+    /* Scalar boxes of every width: no drop, no retain, slots in order. */
+    uint64_t *b1 = (uint64_t *)pion_box1(PION_TAG_STRUCT, 11u);
+    uint64_t *b2 = (uint64_t *)pion_box2(PION_TAG_ENUM, 1u, 22u);
+    uint64_t *b3 = (uint64_t *)pion_box3(PION_TAG_STRUCT, 1u, 2u, 3u);
+    uint64_t *b4 = (uint64_t *)pion_box4(PION_TAG_STRUCT, 1u, 2u, 3u, 4u);
+    uint64_t *b5 = (uint64_t *)pion_box5(PION_TAG_STRUCT, 1u, 2u, 3u, 4u, UINT64_MAX);
+    assert(b1[0] == 11u && b2[0] == 1u && b2[1] == 22u && b3[2] == 3u && b4[3] == 4u && b5[4] == UINT64_MAX);
+    assert(TEST_HDR(b2)->type_tag == PION_TAG_ENUM && TEST_HDR(b5)->type_tag == PION_TAG_STRUCT);
+    assert(TEST_HDR(b5)->local_rc == 1u && TEST_HDR(b5)->drop_fn == NULL);
+    assert((TEST_HDR(b5)->flags & PION_FLAG_DROP_MASK) == 0);
+    pion_rc_dec(b1); pion_rc_dec(b2); pion_rc_dec(b3); pion_rc_dec(b4); pion_rc_dec(b5);
+    /* Mask bits past the object's own slots are ignored (never read or retained). */
+    uint64_t *hi = (uint64_t *)pion_box1(PION_TAG_STRUCT | (2u << 4) | (2u << 9), 5u);
+    assert(hi[0] == 5u && TEST_HDR(hi)->drop_fn == NULL && (TEST_HDR(hi)->flags & PION_FLAG_DROP_MASK) == 0);
+    pion_rc_dec(hi);
+
+    /* Owned RC payload (Option::Some): the box takes the reference, drop releases it. */
+    void *leaf = test_node_new(1, NULL);
+    uint64_t *some = (uint64_t *)pion_box2(PION_TAG_ENUM | (2u << 4), 1u, (uint64_t)(uintptr_t)leaf);
+    assert(TEST_HDR(some)->type_tag == PION_TAG_ENUM && (TEST_HDR(some)->flags & PION_FLAG_DROP_MASK));
+    assert(TEST_HDR(some)->drop_fn == (PionDropFn)(uintptr_t)2u && TEST_HDR(leaf)->local_rc == 1u);
+    pion_rc_dec(some);
+    assert(atomic_load(&g_drop_count) == 1);
+
+    /* Escaping closure, fn + 4 captures: borrowed a, b retained; NULL and immortal
+     * captures in the masks are skipped; the drop releases the retains. */
+    void *a = test_node_new(2, NULL);
+    void *b = test_node_new(3, NULL);
+    uint32_t m = PION_TAG_CLOSURE | (30u << 4) | (30u << 9);
+    uint64_t *clo = (uint64_t *)pion_box5(m, (uint64_t)(uintptr_t)&test_box_ctors, (uint64_t)(uintptr_t)a,
+                                          (uint64_t)(uintptr_t)b, 0u, (uint64_t)(uintptr_t)kImmortalHello);
+    assert(TEST_HDR(clo)->type_tag == PION_TAG_CLOSURE && clo[0] == (uint64_t)(uintptr_t)&test_box_ctors);
+    assert(TEST_HDR(a)->local_rc == 2u && TEST_HDR(b)->local_rc == 2u);
+    pion_rc_dec(clo);
+    assert(TEST_HDR(a)->local_rc == 1u && TEST_HDR(b)->local_rc == 1u && atomic_load(&g_drop_count) == 1);
+    pion_rc_dec(a);
+    pion_rc_dec(b);
+    assert(atomic_load(&g_drop_count) == 3);
+
+    /* Retain mask independent of the drop mask (struct with a borrowed field):
+     * slots 0, 2 dropped, only slot 2 retained (slot 0 was moved in). */
+    void *own = test_node_new(4, NULL);
+    void *bor = test_node_new(5, NULL);
+    uint64_t *st = (uint64_t *)pion_box3(PION_TAG_STRUCT | (5u << 4) | (4u << 9), (uint64_t)(uintptr_t)own, 7u,
+                                         (uint64_t)(uintptr_t)bor);
+    assert(TEST_HDR(own)->local_rc == 1u && TEST_HDR(bor)->local_rc == 2u);
+    pion_rc_dec(st);
+    assert(atomic_load(&g_drop_count) == 4 && TEST_HDR(bor)->local_rc == 1u);
+    pion_rc_dec(bor);
+
+    /* Frozen capture (owner_tid == 0): the retain goes to shared_rc. */
+    void *fz = test_node_new(6, NULL);
+    pion_rc_freeze(fz);
+    uint32_t s0 = atomic_load(&TEST_HDR(fz)->shared_rc);
+    uint64_t *cf = (uint64_t *)pion_box2(PION_TAG_CLOSURE | (2u << 4) | (2u << 9), 0u, (uint64_t)(uintptr_t)fz);
+    assert(atomic_load(&TEST_HDR(fz)->shared_rc) == s0 + 1u);
+    pion_rc_dec(cf);
+    assert(atomic_load(&TEST_HDR(fz)->shared_rc) == s0);
+    pion_rc_dec(fz);
+    assert(atomic_load(&g_drop_count) == 6);
+    printf("[PASS] box_ctors\n");
+}
+
+static void box_mt_worker(void *env) {
+    for (int i = 0; i < 1000; i++) {
+        uint64_t *c = (uint64_t *)pion_box2(PION_TAG_CLOSURE | (2u << 4) | (2u << 9), 0u, (uint64_t)(uintptr_t)env);
+        uint64_t *o = (uint64_t *)pion_box1(PION_TAG_STRUCT, (uint64_t)i);
+        assert(c[1] == (uint64_t)(uintptr_t)env && o[0] == (uint64_t)i);
+        pion_rc_dec(o);
+        pion_rc_dec(c);
+    }
+}
+
+/* MT: worker threads box a frozen shared capture; retains and releases balance. */
+static void test_mt_box_ctors(void) {
+    atomic_store(&g_drop_count, 0);
+    void *fz = test_node_new(8, NULL);
+    pion_rc_freeze(fz);
+    uint32_t s0 = atomic_load(&TEST_HDR(fz)->shared_rc);
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < 8; i++) pion_scope_spawn(sc, box_mt_worker, fz);
+    pion_scope_end(sc);
+    assert(atomic_load(&TEST_HDR(fz)->shared_rc) == s0 && atomic_load(&g_drop_count) == 0);
+    pion_rc_dec(fz);
+    assert(atomic_load(&g_drop_count) == 1);
+    printf("[PASS] mt_box_ctors (8 threads)\n");
+}
+
 static void test_string_and_strbuf(void) {
     void *a = pion_str_from_cstr("hello", 5);
     void *b = pion_str_from_cstr(", pion!", -1);
@@ -13088,6 +13180,7 @@ int main(int argc, char **argv) {
     test_biased_rc_and_immortal();
     test_rc_batch_mask_phase("st");
     test_alloc_uninit();
+    test_box_ctors();
     test_string_and_strbuf();
     test_short_str_and_hash_edges();
     test_stdlib_string_bytes_math();
@@ -13121,6 +13214,7 @@ int main(int argc, char **argv) {
     test_closure_freeze_and_immortalize();
     test_deep_freeze_and_immortalize();
     test_mt_shared_rc();
+    test_mt_box_ctors();
     test_tl_mt();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();

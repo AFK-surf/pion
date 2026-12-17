@@ -58,7 +58,7 @@ def body(name):
 for fn, flags in (("rc_pairs", 16 + 2 * 256), ("scalar_pairs", 16)):
     b = body(fn)
     assert "$pion_arr_new(l 0, w %d)" % flags in b, "%s: no flat Array[(..)] (flags %d)" % (fn, flags)
-    assert "$pion_alloc_uninit" not in b, "%s still boxes a tuple:\n%s" % (fn, b)
+    assert "$pion_alloc_uninit" not in b and "$pion_box" not in b, "%s still boxes a tuple:\n%s" % (fn, b)
 print("flat_array_tuples SSA: flat flags and 0 tuple boxes ok")
 PY
 check_hot "native release" "$("$TMP_DIR/hot_rel")"

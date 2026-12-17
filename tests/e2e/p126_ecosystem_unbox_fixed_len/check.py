@@ -69,7 +69,7 @@ def need(fns, label, name):
 def check_variant(fns, label, release):
     for name in ['sum_bytes_packed', 'through_packed', 'opt_match_packed']:
         fn = need(fns, label, name)
-        allocs = [c for c in calls(fn) if c.startswith('$pion_alloc')]
+        allocs = [c for c in calls(fn) if c.startswith(('$pion_alloc', '$pion_box'))]
         if allocs:
             fail(f'{label}: packed companion {name} unexpectedly calls {allocs}\n{fn}')
     if not release:
@@ -80,7 +80,7 @@ def check_variant(fns, label, release):
         bad = [c for c in cs if c in ('$pion_m_ByteReader__read_byte', '$pion_fn_get_value')]
         if bad:
             fail(f'{label}: {name} still calls {bad}\n{fn}')
-        allocs = sum(1 for c in cs if c.startswith('$pion_alloc'))
+        allocs = sum(1 for c in cs if c.startswith(('$pion_alloc', '$pion_box')))
         rets = len(re.findall(r'^\s*ret ', fn, re.M))
         if allocs > rets:
             fail(f'{label}: {name} allocates {allocs} times for {rets} returns\n{fn}')
@@ -110,17 +110,17 @@ def check_tuple(fns, label, release):
         if name == 'use_wide' and not re.search(r'=l alloc(?:4|8) \d+$', fn, re.M):
             fail(f'{label}: {name} has no private stack tuple slot/buffer\n{fn}')
     fn_esc = need(fns, label, 'escape')
-    if any(c.startswith('$pion_alloc') for c in calls(fn_esc)):
+    if any(c.startswith(('$pion_alloc', '$pion_box')) for c in calls(fn_esc)):
         fail(f'{label}: <=8B pure-scalar tuple escape unexpectedly calls pion_alloc\n{fn_esc}')
     fn_named = need(fns, label, 'use_named')
     cs_named = calls(fn_named)
-    if any(c.startswith('$pion_alloc') or c == '$pion_fn_named' for c in cs_named):
+    if any(c.startswith(('$pion_alloc', '$pion_box')) or c == '$pion_fn_named' for c in cs_named):
         fail(f'{label}: use_named should unbox the destructured tuple without calling named/pion_alloc: {sorted(set(cs_named))}\n{fn_named}')
     if cs_named.count('$pion_rc_dec') < 2:
         fail(f'{label}: use_named lost RC release for String/Array elements: {cs_named}\n{fn_named}')
     fn = need(fns, label, 'use_drop_pair')
     cs = calls(fn)
-    if any(c.startswith('$pion_alloc') or c == '$pion_fn_drop_pair' for c in cs):
+    if any(c.startswith(('$pion_alloc', '$pion_box')) or c == '$pion_fn_drop_pair' for c in cs):
         fail(f'{label}: use_drop_pair calls {sorted(set(cs))}\n{fn}')
     seq = [c for c in cs if c in ('$pion_int_to_str', '$pion_rc_dec')]
     if seq[:3] != ['$pion_int_to_str', '$pion_rc_dec', '$pion_int_to_str']:

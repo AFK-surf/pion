@@ -91,7 +91,7 @@ for line in open(sys.argv[1], encoding="utf-8", errors="ignore"):
         if cur:
             seen.add(cur)
         continue
-    if cur and "$pion_alloc" in line:
+    if cur and ("$pion_alloc" in line or "$pion_box" in line):
         allocs[cur] = allocs.get(cur, 0) + 1
 missing = [f for f in fns if f not in seen]
 assert not missing, f"functions not found in SSA (inlined or renamed?): {missing}"

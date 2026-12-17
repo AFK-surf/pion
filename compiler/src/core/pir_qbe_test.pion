@@ -861,7 +861,7 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
   assert_true(bo_at >= 0, "f_boxed_opt emitted")
   let bo_tail = slice_str(res_nat.ssa, bo_at, res_nat.ssa.length())
   let f_bo = slice_str(bo_tail, 0, qso_find_substr(bo_tail, "\n}"))
-  assert_true(f_bo.contains("ceql") && !f_bo.contains("pion_alloc") && !f_bo.contains("$pion_none_hdr"), "f_boxed_opt: " + f_bo)
+  assert_true(f_bo.contains("ceql") && !f_bo.contains("pion_alloc") && !f_bo.contains("$pion_box") && !f_bo.contains("$pion_none_hdr"), "f_boxed_opt: " + f_bo)
   // Verify zero-`flat_unbox` peephole eliminated `$pion_alloc_uninit` in `f_arr`,
   // and `f_flat_push` emits zero temporary struct boxes for `xs.push(BigV::{...})` / `xs[0] = BigV::{...}` (SPEC §4.1 #4).
   assert_true(res_nat.ssa.contains("$pion_fn_f_arr("), "f_arr emitted")
@@ -886,7 +886,7 @@ test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, an
   let res_push = emit_qbe_package_with_tc_target(cr_push.pkg, cr_push.tc, true, "")
   qbe_set_pir_enabled(prev_p)
   assert_true(res_push.ssa.contains("$pion_fn_f_flat_push("), "f_flat_push emitted")
-  assert_true(!res_push.ssa.contains("$pion_alloc_uninit"), "f_flat_push must not heap-box BigV literal")
+  assert_true(!res_push.ssa.contains("$pion_alloc_uninit") && !res_push.ssa.contains("$pion_box"), "f_flat_push must not heap-box BigV literal")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from RC PIR SSA must compile cleanly")
 }
@@ -1060,7 +1060,7 @@ test "p2_3a pir stringbuilder map concat_n return_move" {
   assert_true(cr_mv.diagnostics.length() == 0, check_result_to_json(cr_mv.diagnostics))
   let res_mv = emit_qbe_package_with_tc_target(cr_mv.pkg, cr_mv.tc, true, "")
   qbe_set_pir_enabled(prev_m)
-  assert_true(!res_mv.ssa.contains("$pion_rc_inc"), "f_ret_move must elide rc_inc on moved local return")
+  assert_true(!res_mv.ssa.contains("$pion_rc_inc") && t_box_retains(res_mv.ssa) == 0, "f_ret_move must elide rc_inc on moved local return")
   assert_true(!res_mv.ssa.contains("$pion_rc_dec"), "f_ret_move must elide rc_dec on moved local return")
   // Verify multi-statement flat-struct scalarization (zero `$pion_alloc_uninit` even across array mutation)
   // and single-use borrowed nested array indexing (`heap[h][idx]` / `heap[h][idx] = v`, zero RC).
@@ -1088,8 +1088,8 @@ test "p2_3a pir stringbuilder map concat_n return_move" {
   assert_true(cr_s.diagnostics.length() == 0, check_result_to_json(cr_s.diagnostics))
   let res_s = emit_qbe_package_with_tc_target(cr_s.pkg, cr_s.tc, true, "")
   qbe_set_pir_enabled(prev_s)
-  assert_true(!res_s.ssa.contains("$pion_alloc_uninit"), "f_multi_flat must scalarize flat struct with zero heap box")
-  assert_true(!res_s.ssa.contains("$pion_rc_inc"), "f_nested_arr must borrow heap[h] with zero rc_inc")
+  assert_true(!res_s.ssa.contains("$pion_alloc_uninit") && !res_s.ssa.contains("$pion_box"), "f_multi_flat must scalarize flat struct with zero heap box")
+  assert_true(!res_s.ssa.contains("$pion_rc_inc") && t_box_retains(res_s.ssa) == 0, "f_nested_arr must borrow heap[h] with zero rc_inc")
   assert_true(!res_s.ssa.contains("$pion_rc_dec"), "f_nested_arr must borrow heap[h] with zero rc_dec")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from P2-3A PIR SSA must compile cleanly")
@@ -1297,10 +1297,10 @@ test "p2_3b pir parity inliner borrow hoisting oob dedup" {
   qbe_set_pir_enabled(prev2)
   assert_true(res_sum.ssa.contains("$pion_fn_sum_toks("), "sum_toks emitted")
   // `sum_toks` body sits at the end of `res_sum.ssa` (after helper defs); check `find_local` whole module is 0 RC.
-  assert_true(!res_find.ssa.contains("$pion_rc_inc"), "find_local must emit 0 rc_inc on borrowed mut field + arr[i] compare")
+  assert_true(!res_find.ssa.contains("$pion_rc_inc") && t_box_retains(res_find.ssa) == 0, "find_local must emit 0 rc_inc on borrowed mut field + arr[i] compare")
   assert_true(!res_find.ssa.contains("$pion_rc_dec"), "find_local must emit 0 rc_dec on borrowed mut field + arr[i] compare")
   // For `sum_toks`, mark `peek`/`adv` private and check whole module has 0 `$pion_rc_inc`/`$pion_rc_dec`!
-  assert_true(!res_sum.ssa.contains("$pion_rc_inc"), "sum_toks module must emit 0 rc_inc with borrowed param subst + tail dest forwarding")
+  assert_true(!res_sum.ssa.contains("$pion_rc_inc") && t_box_retains(res_sum.ssa) == 0, "sum_toks module must emit 0 rc_inc with borrowed param subst + tail dest forwarding")
   assert_true(!res_sum.ssa.contains("$pion_rc_dec"), "sum_toks module must emit 0 rc_dec with borrowed param subst + tail dest forwarding")
   let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
   assert_true(wasm_bin.length() > 8, "Wasm32 binary from P2-3B PIR SSA must compile cleanly")
@@ -1551,11 +1551,11 @@ test "p2_3c pir tuple match/destr borrow anchor loop bce and oob dedup" {
   let res_bce_w = emit_qbe_package_with_tc_target(cr_bce.pkg, cr_bce.tc, true, "wasm32")
   qbe_set_pir_enabled(prev)
 
-  assert_true(!res_tm.ssa.contains("$pion_alloc_uninit"), "tuple match must not heap-allocate tuple")
+  assert_true(!res_tm.ssa.contains("$pion_alloc_uninit") && !res_tm.ssa.contains("$pion_box"), "tuple match must not heap-allocate tuple")
   assert_true(!res_tm.ssa.contains("$pion_rc_dec"), "tuple match must emit 0 rc_dec")
-  assert_true(!res_it.ssa.contains("$pion_alloc_uninit"), "if-tuple destr must not heap-allocate tuple")
+  assert_true(!res_it.ssa.contains("$pion_alloc_uninit") && !res_it.ssa.contains("$pion_box"), "if-tuple destr must not heap-allocate tuple")
   assert_true(!res_it.ssa.contains("$pion_rc_dec"), "if-tuple destr must emit 0 rc_dec")
-  assert_true(!res_br.ssa.contains("$pion_rc_inc"), "borrowed immutable field chain must emit 0 rc_inc")
+  assert_true(!res_br.ssa.contains("$pion_rc_inc") && t_box_retains(res_br.ssa) == 0, "borrowed immutable field chain must emit 0 rc_inc")
   assert_true(!res_br.ssa.contains("$pion_rc_dec"), "borrowed immutable field chain must emit 0 rc_dec")
   assert_true(res_bce.ssa.contains("@wh_vchk_"), "fill4 must emit BCE versioned pre-check")
   assert_true(res_bce.ssa.contains("@wh_fast_"), "fill4 must emit BCE fast loop")
@@ -1822,7 +1822,7 @@ test "p3_1 pir closures stack-alloc beta-reduction and escaping rc" {
       in_use_run = ln.contains("use_run(")
       in_w1 = ln.contains("w1(")
       in_esc = ln.contains("escaping_rc_closure(")
-    } else if ln.contains("$pion_alloc_uninit") {
+    } else if (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) {
       if in_wrap { wrap_allocs = wrap_allocs + 1 }
       if in_use_run { use_run_allocs = use_run_allocs + 1 }
       if in_w1 { w1_allocs = w1_allocs + 1 }
@@ -2001,28 +2001,28 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
         blend_div_calls = blend_div_calls + 1
       }
       if cur_fn.contains("grad_borrow_tuple(") {
-        if ln.contains("$pion_rc_inc") || ln.contains("$pion_rc_dec") { grad_rc = grad_rc + 1 }
-        if ln.contains("$pion_alloc_uninit") { grad_alloc = grad_alloc + 1 }
+        if (ln.contains("$pion_rc_inc") || t_box_retains(ln) > 0) || ln.contains("$pion_rc_dec") { grad_rc = grad_rc + 1 }
+        if (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) { grad_alloc = grad_alloc + 1 }
       }
-      if cur_fn.contains("spring_pair_tail(") && ln.contains("$pion_alloc_uninit") {
+      if cur_fn.contains("spring_pair_tail(") && (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) {
         spring_pair_alloc = spring_pair_alloc + 1
       }
       if cur_fn.contains("spring_local_clo_driver(") {
-        if ln.contains("$pion_alloc_uninit") { spring_drv_alloc = spring_drv_alloc + 1 }
+        if (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) { spring_drv_alloc = spring_drv_alloc + 1 }
         if ln.contains("$pion_rc_dec") { spring_drv_rc = spring_drv_rc + 1 }
       }
-      if cur_fn.contains("live_node_lite_tail(") && ln.contains("$pion_rc_inc") {
+      if cur_fn.contains("live_node_lite_tail(") && (ln.contains("$pion_rc_inc") || t_box_retains(ln) > 0) {
         live_rc_inc = live_rc_inc + 1
       }
       if cur_fn.contains("stack_aggs_noescape(") {
-        if ln.contains("$pion_alloc_uninit") { stack_noesc_alloc = stack_noesc_alloc + 1 }
+        if (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) { stack_noesc_alloc = stack_noesc_alloc + 1 }
         if ln.contains("=l alloc8 ") { stack_noesc_slot = stack_noesc_slot + 1 }
         if ln.contains("storel 844442110001153,") || ln.contains("storel 844446404968449,") || ln.contains("storel 844450699935745,") || ln.contains("storel 3096241923686401,") || ln.contains("storel 3096246218653697,") { stack_noesc_hdr = stack_noesc_hdr + 1 }
       }
-      if cur_fn.contains("stack_agg_escaping(") && ln.contains("$pion_alloc_uninit") {
+      if cur_fn.contains("stack_agg_escaping(") && (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) {
         esc_alloc = esc_alloc + 1
       }
-      if cur_fn.contains("stack_agg_mut_struct(") && ln.contains("$pion_alloc_uninit") {
+      if cur_fn.contains("stack_agg_mut_struct(") && (ln.contains("$pion_alloc_uninit") || ln.contains("$pion_box")) {
         mut_alloc = mut_alloc + 1
       }
       if cur_fn.contains("decode_6way_lite(") && ln.contains(" =w cultw ") {
@@ -2361,10 +2361,10 @@ test "p3_4 pir storeb peeling float casts borrowed while-cond static-bce and sho
   assert_true(s_fsat.length() > 20 && s_fsat.contains("stosi"), "float_to_byte_sat must preserve saturating float->byte cast:\n" + s_fsat)
   let s_walk = extract_fn(res_nat.ssa, "fn_walk_edges_like(")
   assert_true(s_walk.length() > 20, "s_walk empty")
-  assert_true(!s_walk.contains("pion_rc_inc") && !s_walk.contains("pion_rc_dec"), "walk_edges_like must borrow array gets with 0 RC:\n" + s_walk)
+  assert_true(!s_walk.contains("pion_rc_inc") && t_box_retains(s_walk) == 0 && !s_walk.contains("pion_rc_dec"), "walk_edges_like must borrow array gets with 0 RC:\n" + s_walk)
   let s_sf = extract_fn(res_nat.ssa, "fn_set_field_borrow_only(")
   assert_true(s_sf.length() > 20, "s_sf empty")
-  assert_true(!s_sf.contains("pion_rc_inc") && !s_sf.contains("pion_rc_dec"), "set_field_borrow_only must borrow LSSetField array get with 0 RC:\n" + s_sf)
+  assert_true(!s_sf.contains("pion_rc_inc") && t_box_retains(s_sf) == 0 && !s_sf.contains("pion_rc_dec"), "set_field_borrow_only must borrow LSSetField array get with 0 RC:\n" + s_sf)
   let s_sbce = extract_fn(res_nat.ssa, "fn_static_bce_str(")
   assert_true(s_sbce.length() > 20, "s_sbce empty")
   assert_true(!s_sbce.contains("@wh_slow") && !s_sbce.contains("@wh_vchk") && !s_sbce.contains("pion_panic_oob"), "static_bce_str must emit single-copy proven BCE with 0 @wh_slow/oob:\n" + s_sbce)
@@ -2553,7 +2553,7 @@ test "p4_pir_default_regressions" {
   let s_jtbl = extract_fn(res.ssa, "fn_tail_int_jtbl(")
   assert_true(s_jtbl.contains("@lut_hit") && !s_jtbl.contains("jtbl "), "tail_int_jtbl must emit O(1) lookup:\n" + s_jtbl)
   let s_flat = extract_fn(res.ssa, "fn_flat_stack_copy(")
-  assert_true(!s_flat.contains("pion_alloc_uninit"), "flat_stack_copy must have 0 heap allocs:\n" + s_flat)
+  assert_true(!s_flat.contains("pion_alloc_uninit") && !s_flat.contains("pion_box"), "flat_stack_copy must have 0 heap allocs:\n" + s_flat)
   assert_true(s_flat.contains("=l alloc8 24") && !s_flat.contains("storel 3096241923686401, "), "flat_stack_copy must use headerless 24B stack slots:\n" + s_flat)
   let s_vmap = extract_fn(res.ssa, "fn_vmap_get_or_hot(")
   assert_true(s_vmap.contains("call $pion_vmap_get_or_"), "vmap_get_or_hot must call $pion_vmap_get_or_:\n" + s_vmap)
@@ -2792,14 +2792,14 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   assert_true(
     swap_ssa != "" &&
     !swap_ssa.contains("call $pion_fn_swap_roots(") &&
-    !swap_ssa.contains("$pion_rc_inc") &&
+    !swap_ssa.contains("$pion_rc_inc") && t_box_retains(swap_ssa) == 0 &&
     !swap_ssa.contains("$pion_rc_dec"),
     "2-param borrowed-root RC swap must TCO with 0 RC:\n" + swap_ssa,
   )
   let pair_ssa = extract_fn("$pion_fn_pair_trma(")
   assert_true(
     pair_ssa != "" &&
-    !pair_ssa.contains("$pion_rc_inc") &&
+    !pair_ssa.contains("$pion_rc_inc") && t_box_retains(pair_ssa) == 0 &&
     !pair_ssa.contains("$pion_rc_dec") &&
     p58_count_substr(pair_ssa, "call $pion_fn_pair_trma(") == 1,
     "tuple-match pair_trma must TRMA with 1 self-call and 0 RC:\n" + pair_ssa,
@@ -3413,7 +3413,7 @@ test "pir_string_and_strview_trim_chars" {
   let ta_e = res_nat.ssa.slice(ta_i, res_nat.ssa.length()).index_of("\n}\n")
   let ta_body = res_nat.ssa.slice(ta_i, ta_i + ta_e)
   assert_true(ta_body.contains("=l alloc8 24") && !ta_body.contains("=l alloc8 48"), "non-escaping StrView::trim(chars) uses headerless 24B stack view:\n" + ta_body)
-  assert_true(!ta_body.contains("call $pion_alloc_uninit(w 24, w 4100,"), "non-escaping StrView::trim(chars) has 0 heap view allocs")
+  assert_true(!t_has_alloc(ta_body, 24, 4100, -1), "non-escaping StrView::trim(chars) has 0 heap view allocs")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "wasm32 trim_chars compiles")
   // Verify invalid label / type / arity are rejected cleanly at typecheck time.
   let bad_cases : Array[String] = [
@@ -3523,12 +3523,12 @@ test "pir_noescape_local_closure_and_generic_hof" {
   let e_idx = res_nat.ssa.slice(s_idx, res_nat.ssa.length()).index_of("\n}\n")
   let fn_body = res_nat.ssa.slice(s_idx, s_idx + e_idx)
   // Count `pion_alloc_uninit` in `invar_style_noescape`: only 1 (for `mut total` cell, tag=4), 0 closures (tag=6)!
-  assert_true(!fn_body.contains(", w 6,"), "invar_style_noescape must have 0 heap closure allocs (all 24B stack)")
+  assert_true(!fn_body.contains(", w 6,") && !t_has_clo_box(fn_body), "invar_style_noescape must have 0 heap closure allocs (all 24B stack)")
   assert_true(!fn_body.contains(", w 16390,"), "invar_style_noescape must have 0 heap closure allocs (drop-mask tag)")
   assert_true(fn_body.contains("storel 844450699935745,"), "invar_style_noescape emits 24B stack closures")
   // Negative checks: each escaping shape MUST heap-allocate its closure (tag 6 | DROP_MASK 4096 = 4102, or raw tag 6).
   let has_clo_heap = fn(body : String) -> Bool {
-    body.contains(", w 6,") || body.contains(", w 4102,") || body.contains(", w 16390,") || body.contains(", w 20486,")
+    body.contains(", w 6,") || body.contains(", w 4102,") || body.contains(", w 16390,") || body.contains(", w 20486,") || t_has_clo_box(body)
   }
   let check_escapes = fn(fn_name : String) -> Unit {
     let idx = res_nat.ssa.index_of("function w $pion_fn_" + fn_name + "(")
@@ -5126,7 +5126,7 @@ test "pir_sroa_rc_sret_result_stack_and_escape_boxing" {
     for f in ["loc_ss(", "loc_is(", "loc_si(", "loc_os(", "loc_nest(", "loc_try(", "loc_loop(", "loc_reuse(", "ret_early(", "ret_tail("] {
       let s = extract_fn(ssa, "fn_" + f)
       assert_true(s.length() > 0, "missing " + f)
-      assert_true(!s.contains("sret_rok") && !s.contains("$pion_alloc"), f + " must stack-allocate its RC sret Result:\n" + s)
+      assert_true(!s.contains("sret_rok") && !s.contains("$pion_alloc") && !s.contains("$pion_box"), f + " must stack-allocate its RC sret Result:\n" + s)
       assert_true(s.contains("$pion_rc_dec"), f + " must release the RC payload:\n" + s)
       if target == "" {
         let hdr_5_3 = ((3L << 48) | (5L << 32) | 1L).to_string()
@@ -5548,7 +5548,7 @@ test "pir_sret_val_struct_ssa_wasm_and_runtime" {
   let ch_i = pir_test_find_from(res_nat.ssa, "function l $pion_fn_choose_vs2(", 0)
   assert_true(ch_i >= 0, "choose_vs2 missing")
   let ch_body = res_nat.ssa.slice(ch_i, pir_test_find_from(res_nat.ssa, "\n}\n", ch_i))
-  assert_true(!ch_body.contains("$pion_alloc_uninit"), "choose_vs2 must not eagerly allocate:\n" + ch_body)
+  assert_true(!ch_body.contains("$pion_alloc_uninit") && !ch_body.contains("$pion_box"), "choose_vs2 must not eagerly allocate:\n" + ch_body)
   assert_true(res_nat.ssa.contains("call $pion_fn_tail_vs2(l 0,"), "escaping tail_vs2 call must pass 0")
   assert_true(res_nat.ssa.contains("call $pion_fn_tail_vs2(l %__sret,"), "tail call must forward raw %__sret")
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
@@ -6537,7 +6537,7 @@ test "flat tuple projections in a large loop stay unboxed" {
     for release in [false, true] {
       let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, release, target).ssa
       let body = pir_test_extract_fn_ssa(ssa, "fn_project(")
-      assert_true(body.length() > 0 && !body.contains("$pion_alloc_uninit"), body)
+      assert_true(body.length() > 0 && !body.contains("$pion_alloc_uninit") && !body.contains("$pion_box"), body)
     }
   }
 }
