@@ -2756,47 +2756,110 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
 /* Compact native constructors: one call replaces pion_alloc_uninit + N slot
  * stores + the retains of borrowed slots at every small struct / tuple / enum /
  * Option / Result / dyn box and escaping closure (fn + 0..4 captures) site.
- * meta = tag | drop_mask << 4 | rc_mask << 9 (see pion_rt.h). */
-#define PION_BOX_BEGIN(n) \
-    uint32_t dm = (meta >> 4) & ((1u << (n)) - 1u); \
-    uint64_t *p = (uint64_t *)pion_alloc_raw_fast(8u * (n), \
+ * meta = tag | drop_mask << 4 | rc_mask << 9 (see pion_rt.h).
+ * pion_box<n> is written as a leaf: with no borrowed slot (meta < 512), one
+ * thread and a free slot of its constant size class, it pops and fills it in
+ * place; anything else tail-calls the cold pion_box<n>_slow (same arguments),
+ * which allocates through pion_alloc_uninit and retains the borrowed slots.
+ * A call in the fast path would make every pion_box<n> save callee-saved
+ * registers on each allocation. */
+#define PION_BOX_SLOW(n) \
+    uint32_t m = (1u << (n)) - 1u, dm = (meta >> 4) & m, rc = (meta >> 9) & m; \
+    uint64_t *p = (uint64_t *)pion_alloc_uninit(8u * (n), \
         (uint16_t)((meta & 15u) | (dm ? PION_FLAG_DROP_MASK : 0u)), (PionDropFn)(uintptr_t)dm)
-#define PION_BOX_END(n) \
-    if ((meta >> 9) & ((1u << (n)) - 1u)) pion_rc_inc_mask(p, (meta >> 9) & ((1u << (n)) - 1u)); \
+#define PION_BOX_SLOW_END \
+    if (rc) pion_rc_inc_mask(p, rc); \
     return p
+#if PION_USE_SLAB && !defined(PION_PROF)
+#define PION_BOX_FAST(n, slow, ...) \
+    uint32_t cls = pion_slab_cls_for(sizeof(PionHeader) + 8u * (n)); \
+    if (__builtin_expect(meta >= 512u || atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0, 0)) \
+        return slow(meta, __VA_ARGS__); \
+    PionHeader *hdr = (PionHeader *)g_main_slab.local_free[cls]; \
+    if (__builtin_expect(hdr == NULL, 0)) return slow(meta, __VA_ARGS__); \
+    g_main_slab.local_free[cls] = pion_slab_get_next(hdr); \
+    uint32_t dm = (meta >> 4) & ((1u << (n)) - 1u); \
+    hdr->owner_tid = 1u; \
+    hdr->local_rc = 1; \
+    atomic_init(&hdr->shared_rc, 0); \
+    hdr->type_tag = (uint16_t)(meta & 15u); \
+    hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | (dm ? PION_FLAG_DROP_MASK : 0u)); \
+    hdr->drop_fn = (PionDropFn)(uintptr_t)dm; \
+    uint64_t *p = (uint64_t *)(void *)(hdr + 1)
+#define PION_BOX_FAST_END return p
+#else
+/* No ST slab (ASan, PION_TEST_NO_SLAB) or profiling: the slow body itself. */
+#define PION_BOX_FAST(n, slow, ...) (void)slow; PION_BOX_SLOW(n)
+#define PION_BOX_FAST_END PION_BOX_SLOW_END
+#endif
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box1_slow(uint32_t meta, uint64_t v0) {
+    PION_BOX_SLOW(1);
+    p[0] = v0;
+    PION_BOX_SLOW_END;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box2_slow(uint32_t meta, uint64_t v0, uint64_t v1) {
+    PION_BOX_SLOW(2);
+    p[0] = v0; p[1] = v1;
+    PION_BOX_SLOW_END;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box3_slow(uint32_t meta, uint64_t v0, uint64_t v1,
+                                                                 uint64_t v2) {
+    PION_BOX_SLOW(3);
+    p[0] = v0; p[1] = v1; p[2] = v2;
+    PION_BOX_SLOW_END;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box4_slow(uint32_t meta, uint64_t v0, uint64_t v1,
+                                                                 uint64_t v2, uint64_t v3) {
+    PION_BOX_SLOW(4);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
+    PION_BOX_SLOW_END;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box5_slow(uint32_t meta, uint64_t v0, uint64_t v1,
+                                                                 uint64_t v2, uint64_t v3, uint64_t v4) {
+    PION_BOX_SLOW(5);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
+    PION_BOX_SLOW_END;
+}
 
 PION_NOINLINE PION_HOT void *pion_box1(uint32_t meta, uint64_t v0) {
-    PION_BOX_BEGIN(1);
+    PION_BOX_FAST(1, pion_box1_slow, v0);
     p[0] = v0;
-    PION_BOX_END(1);
+    PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box2(uint32_t meta, uint64_t v0, uint64_t v1) {
-    PION_BOX_BEGIN(2);
+    PION_BOX_FAST(2, pion_box2_slow, v0, v1);
     p[0] = v0; p[1] = v1;
-    PION_BOX_END(2);
+    PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2) {
-    PION_BOX_BEGIN(3);
+    PION_BOX_FAST(3, pion_box3_slow, v0, v1, v2);
     p[0] = v0; p[1] = v1; p[2] = v2;
-    PION_BOX_END(3);
+    PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3) {
-    PION_BOX_BEGIN(4);
+    PION_BOX_FAST(4, pion_box4_slow, v0, v1, v2, v3);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
-    PION_BOX_END(4);
+    PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
                                        uint64_t v4) {
-    PION_BOX_BEGIN(5);
+    PION_BOX_FAST(5, pion_box5_slow, v0, v1, v2, v3, v4);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
-    PION_BOX_END(5);
+    PION_BOX_FAST_END;
 }
-#undef PION_BOX_BEGIN
-#undef PION_BOX_END
+#undef PION_BOX_SLOW
+#undef PION_BOX_SLOW_END
+#undef PION_BOX_FAST
+#undef PION_BOX_FAST_END
 
 static PionWorklist g_imm_roots;
 
