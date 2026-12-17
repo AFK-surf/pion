@@ -2,9 +2,11 @@
 # Wave H-1 Track H2 + inline_rc upgrade (P87):
 #   1. Single-threaded frozen objects (global array pion_adopt -> pion_rc_freeze):
 #      - dev vs release bit-for-bit identical output
-#      - release SSA of hot_frozen_loop contains phi-merged shared_rc fast path (-16)
+#      - release SSA of hot_frozen_loop expands its RC sites: an owner_tid miss
+#        (frozen, owner_tid == 0) checks the immortal flag, then calls the runtime,
+#        which owns the plain single-threaded shared_rc update
 #      - release disassembly of hot_frozen_loop has 0 atomic RMW (lock xadd / ldadd)
-#        and retains the inlined fast path (references pion_mt_flag)
+#        and keeps the inlined %_rc_tid prologue (references pion_mt_flag)
 #      - ASan + LSan: 0 leaks, 0 UAF, 0 errors
 #   2. C FFI extern "C" serial handoff + opaque unfrozen handle + post-handoff scope/spawn:
 #      - Thread A (ST, tid=1, mt=0) creates unfrozen Array[Payload] handle and hands to Thread B
@@ -93,19 +95,19 @@ if [ "$DEV_OUT" != "sum=31750 extra=47" ]; then
   exit 1
 fi
 
-# Verify hot_frozen_loop function body itself has phi-merged shared_rc (-16) fast path
+# Verify hot_frozen_loop expands its RC sites: miss -> immortal check -> runtime call
 HOT_SSA="$(awk '/function .*hot_frozen_loop/{f=1} f{print} f && /^}/{exit}' "$REL_SSA")"
 if [ -z "$HOT_SSA" ]; then
   echo "FAIL: could not extract hot_frozen_loop from $REL_SSA" >&2
   exit 1
 fi
-printf '%s\n' "$HOT_SSA" | grep -qE 'phi @_rc[id]_nn_' || {
-  echo "FAIL: hot_frozen_loop SSA missing phi-merged shared_rc fast path" >&2
+printf '%s\n' "$HOT_SSA" | grep -qE '^    jnz %_rc[id]_im_[0-9]+, @_rc[id]_end_[0-9]+, @_rc[id]_slow_[0-9]+$' || {
+  echo "FAIL: hot_frozen_loop SSA missing the expanded miss -> runtime call path" >&2
   printf '%s\n' "$HOT_SSA" >&2
   exit 1
 }
 printf '%s\n' "$HOT_SSA" | grep -q 'loaduw \$pion_mt_flag' || {
-  echo "FAIL: hot_frozen_loop SSA missing inlined pion_mt_flag check" >&2
+  echo "FAIL: hot_frozen_loop SSA missing the inlined %_rc_tid prologue" >&2
   exit 1
 }
 
@@ -122,11 +124,11 @@ if command -v objdump >/dev/null 2>&1; then
     exit 1
   fi
   if ! printf '%s\n' "$DISASM" | grep -q 'pion_mt_flag'; then
-    echo "FAIL: hot_frozen_loop disassembly missing inlined pion_mt_flag fast path!" >&2
+    echo "FAIL: hot_frozen_loop disassembly missing the inlined %_rc_tid prologue!" >&2
     printf '%s\n' "$DISASM" >&2
     exit 1
   fi
-  echo "  disasm hot_frozen_loop: 0 atomic RMW instructions + inlined pion_mt_flag fast path (OK)"
+  echo "  disasm hot_frozen_loop: 0 atomic RMW instructions + inlined %_rc_tid prologue (OK)"
 fi
 
 # ASan + LSan check on single-threaded frozen object lifecycle
