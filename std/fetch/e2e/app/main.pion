@@ -231,6 +231,17 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
     out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nnot-chunked-until-close"
   } else if p.starts_with("/gz/") {
     out = gz_route(p, req)
+  } else if p == "/range" {
+    // the second half of a 2n-byte file (send_stream_head)
+    let n = parse_i64(q(req, "n"))
+    let range = "Content-Range: bytes " + n.to_string() + "-" + (2L * n - 1L).to_string() + "/" + (2L * n).to_string() + "\r\n"
+    out = http_resp("206 Partial Content", "ETag: \"r1\"\r\n" + range, filler(n.to_int()))
+  } else if p == "/short-etag" {
+    out = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 10\r\n\r\nabc"
+  } else if p == "/416" {
+    out = http_resp("416 Range Not Satisfiable", "Content-Range: bytes */100\r\nRetry-After: 5\r\n", "")
+  } else if p == "/304" {
+    out = "HTTP/1.1 304 Not Modified\r\nETag: \"r1\"\r\n\r\n"
   } else if p == "/404" {
     out = http_resp("404 Not Found", "", "nope")
   } else if p.starts_with("/ctl/") {
@@ -1380,6 +1391,105 @@ fn streaming(w : World, base : String, dir : String) -> Unit {
 
 /// Bodies holding every byte value arrive byte for byte in memory, through
 /// the stream callback and on disk (Content-Length and chunked framing).
+/// `send_stream_head(req)`: `(response or error, heads seen, pieces, bytes,
+/// the last head)`, `answer` being what `on_head` returns (`""`: `Ok`).
+fn head_stream(w : World, req : fetch::Request, answer : String) -> (Result[fetch::Response, fetch::FetchError], Int, Int, Int, fetch::ResponseHead) {
+  let heads = AtomicInt::new(0)
+  let pieces = AtomicInt::new(0)
+  let bytes = AtomicInt::new(0)
+  let early = AtomicInt::new(0)
+  let seen : Array[fetch::ResponseHead] = []
+  let r = fetch::send_stream_head(w, req, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    let _ = heads.fetch_add(1)
+    if pieces.load() > 0 {
+      early.store(1)
+    }
+    seen.push(h)
+    if answer.length() > 0 { Err(answer) } else { Ok(()) }
+  }, fn(b : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(1)
+    let _ = bytes.fetch_add(b.length())
+    Ok(())
+  })
+  check(early.load() == 0, "send_stream_head: a piece before the head")
+  let last = if seen.length() > 0 {
+    seen[seen.length() - 1]
+  } else {
+    fetch::ResponseHead::{ status: 0, status_text: "", headers: fetch::headers_new(), url: "", redirects: -1, content_length: -2L }
+  }
+  (r, heads.load(), pieces.load(), bytes.load(), last)
+}
+
+fn stream_head(w : World, base : String) -> Unit {
+  // A resumed download: the 206 head (ETag, Content-Range, length) before
+  // the first piece, then the whole range.
+  let (r1, h1, p1, b1, hd1) = head_stream(w, direct("GET", base + "/range?n=300000"), "")
+  let resp1 = ok(r1, "send_stream_head 206")
+  check(h1 == 1 && p1 >= 2 && b1 == 300000 && resp1.received == 300000L && resp1.body.length() == 0 && resp1.status == 206, "206 stream: heads " + h1.to_string() + ", pieces " + p1.to_string() + ", bytes " + b1.to_string())
+  check(hd1.status == 206 && hd1.status_text == "Partial Content" && hd1.content_length == 300000L && hd1.redirects == 0 && hd1.url == base + "/range?n=300000", "206 head: " + hd1.status.to_string() + " " + hd1.content_length.to_string() + " " + hd1.url)
+  check(fetch::headers_get(hd1.headers, "etag") == Some("\"r1\"") && fetch::headers_get(hd1.headers, "Content-Range") == Some("bytes 300000-599999/600000"), "206 head: ETag / Content-Range")
+  // The head does not match: Aborted with its message, no piece, and the
+  // connection closed every time (5 MB not read).
+  let fds0 = open_fds(w)
+  let mut k = 0
+  while k < 20 {
+    let (r2, h2, p2, _, _) = head_stream(w, direct("GET", base + "/big?n=5000000"), "mismatch")
+    check(fails(r2, fetch::ErrorKind::Aborted, "on_head Err") == "fetch aborted: mismatch" && h2 == 1 && p2 == 0, "on_head Err: heads " + h2.to_string() + ", pieces " + p2.to_string())
+    k = k + 1
+  }
+  let fds1 = open_fds(w)
+  if fds0 >= 0 {
+    // (the in-process server may still hold the last socket)
+    check(fds1 <= fds0 + 1, "no descriptor leaked by an on_head stop: " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  // A redirect: one head, the final one.
+  let (r3, h3, _, b3, hd3) = head_stream(w, direct("GET", base + "/r?code=302&to=" + base + "/cl"), "")
+  let resp3 = ok(r3, "send_stream_head redirect")
+  check(h3 == 1 && b3 == 8 && hd3.status == 200 && hd3.redirects == 1 && hd3.url == base + "/cl" && resp3.redirects == 1 && hd3.content_length == 8L, "redirect head: " + h3.to_string() + " " + hd3.url)
+  // A body cut short: the error, but the head was seen.
+  let (r4, h4, _, b4, hd4) = head_stream(w, direct("GET", base + "/short-etag"), "")
+  let _ = fails(r4, fetch::ErrorKind::Protocol, "truncated after the head")
+  check(h4 == 1 && b4 == 3 && hd4.status == 200 && hd4.content_length == 10L && fetch::headers_get(hd4.headers, "ETag") == Some("\"t1\""), "truncated: head seen")
+  // Non-2xx answers are heads too.
+  let (r5, h5, p5, _, hd5) = head_stream(w, direct("GET", base + "/416"), "")
+  check(ok(r5, "416").status == 416 && h5 == 1 && p5 == 0 && hd5.content_length == 0L && fetch::headers_get(hd5.headers, "Retry-After") == Some("5") && fetch::headers_get(hd5.headers, "Content-Range") == Some("bytes */100"), "416 head")
+  let (r6, h6, p6, _, hd6) = head_stream(w, direct("GET", base + "/304"), "")
+  check(ok(r6, "304").status == 304 && h6 == 1 && p6 == 0 && hd6.content_length == 0L && fetch::headers_get(hd6.headers, "ETag") == Some("\"r1\""), "304 head")
+  let (r7, _, _, _, hd7) = head_stream(w, direct("GET", base + "/chunked"), "")
+  check(ok(r7, "chunked").received == 13L && hd7.content_length == -1L, "chunked head: unknown length")
+  // Cancelled before: Aborted, no head. Cancelled from on_head: no piece.
+  let a = fetch::abort_new()
+  fetch::abort_cancel(w, a)
+  let pre = direct("GET", base + "/cl")
+  fetch::set_abort(pre, a)
+  let (r8, h8, _, _, _) = head_stream(w, pre, "")
+  check(fails(r8, fetch::ErrorKind::Aborted, "pre-cancelled send_stream_head") == "fetch aborted: request aborted" && h8 == 0, "pre-cancelled: no head")
+  let b = fetch::abort_new()
+  let mid = direct("GET", base + "/big?n=300000")
+  fetch::set_abort(mid, b)
+  let pieces = AtomicInt::new(0)
+  let r9 = fetch::send_stream_head(w, mid, fn(h : fetch::ResponseHead) -> Result[Unit, String] {
+    let _ = h
+    fetch::abort_cancel(w, b)
+    Ok(())
+  }, fn(c : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(c.length())
+    Ok(())
+  })
+  let _ = fails(r9, fetch::ErrorKind::Aborted, "cancelled from on_head")
+  check(pieces.load() == 0, "cancelled from on_head: no piece")
+  // accept_gzip: the encoded length in the head, decoded pieces.
+  let gz = direct("GET", base + "/gz/hello")
+  check(fetch::accept_gzip(gz, 1048576L) is Ok(_), "accept_gzip")
+  let (r10, h10, _, b10, hd10) = head_stream(w, gz, "")
+  let resp10 = ok(r10, "send_stream_head gzip")
+  check(h10 == 1 && b10 == 11 && hd10.content_length == gz_hello().length().to_int64() && resp10.received == hd10.content_length, "gzip head: encoded length " + hd10.content_length.to_string() + ", decoded " + b10.to_string())
+  // request() without accept_gzip: the head, then Protocol at the first byte.
+  let (r11, h11, p11, _, _) = head_stream(w, direct("GET", base + "/gz/hello"), "")
+  let _ = fails(r11, fetch::ErrorKind::Protocol, "send_stream_head gzip not asked for")
+  check(h11 == 1 && p11 == 0, "coded body refused after the head")
+}
+
 fn binary_bodies(w : World, base : String, dir : String) -> Unit {
   let want = all_bytes(300)
   let routes = ["/allbytes", "/allbytes-chunked"]
@@ -1911,6 +2021,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     proxies(w, base, pp, tls_port, hits)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
+    stream_head(w, base)
     encodings(w, base, base2, dir)
     binary_bodies(w, base, dir)
     secrets_stay_hidden(w, base)

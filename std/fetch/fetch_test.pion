@@ -463,3 +463,140 @@ test "redirect_step: method rewrite, cross-origin stripping, limit and loop" {
     Err(e) => debug_assert(e.kind == ErrorKind::TooManyRedirects && e.message.contains("after 2 redirects"), e.to_string())
   }
 }
+
+/// A check that also holds in `--release` test builds (unlike `debug_assert`).
+fn head_check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+/// A connection answering `pieces` one read at a time (then end of file),
+/// counting the reads.
+fn fake_conn(pieces : Array[String], reads : AtomicInt) -> Conn {
+  Conn::{
+    fd: -1,
+    read: fn(d : Deadline) -> Result[Chunk, FetchError] {
+      let _ = d
+      let i = reads.fetch_add(1)
+      if i < pieces.length() { Ok(Chunk::Data(pieces[i])) } else { Ok(Chunk::Eof) }
+    },
+    write: fn(head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
+      let _ = head
+      let _ = body
+      let _ = d
+      Ok(())
+    },
+    close: fn() -> Unit {},
+  }
+}
+
+/// One `one_hop` of `req` over `fake_conn(pieces)` with `send_stream_head`'s
+/// hook: `(outcome, events, reads, last head)`. `events` holds `H` for the
+/// head and `C<n>` for each body piece in call order; `outcome` is
+/// `ok <received> <body>`, `redirect` or `err <kind>: <message>`.
+fn head_run(req : Request, pieces : Array[String], answer : String) -> (String, String, Int, ResponseHead) {
+  let log = StringBuilder()
+  let body = StringBuilder()
+  let reads = AtomicInt::new(0)
+  let seen : Array[ResponseHead] = []
+  req.coded = Some(head_hook(req.abort, req.coded, fn(h : ResponseHead) -> Result[Unit, String] {
+    log.write_string("H")
+    seen.push(h)
+    if answer.length() > 0 { Err(answer) } else { Ok(()) }
+  }))
+  let hop = Hop::{ u: url_of("https://a.example/x"), method: "GET", body: Bytes::new(0), h: headers_new(), visited: [], hops: 0, max: req.max_redirects }
+  let route = Route::{ conn: fake_conn(pieces, reads), absolute: false, pauth: "" }
+  let open_sink = fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+    let _ = status
+    let _ = total
+    Ok(Sink::{
+      put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+        let _ = received
+        let _ = t
+        log.write_string("C" + data.length().to_string())
+        body.write_string(data)
+        Ok(())
+      },
+      finish: fn() -> Result[Unit, FetchError] { Ok(()) },
+      fail: fn() -> Unit {},
+      body: fn() -> Bytes { Bytes::new(0) },
+      limit: -1L,
+    })
+  }
+  let outcome = match one_hop(req, hop, route, deadline_new(0, 0, req.abort), open_sink) {
+    Ok(Some(r)) => "ok " + r.received.to_string() + " " + body.to_string()
+    Ok(None) => "redirect"
+    Err(e) => "err " + e.to_string()
+  }
+  let last = if seen.length() > 0 {
+    seen[seen.length() - 1]
+  } else {
+    ResponseHead::{ status: 0, status_text: "", headers: headers_new(), url: "", redirects: -1, content_length: -2L }
+  }
+  (outcome, log.to_string(), reads.load(), last)
+}
+
+test "send_stream_head: the head before the first piece, 206 resume fields" {
+  let head = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 100-109/200\r\nContent-Length: 10\r\n\r\n"
+  let (out, ev, reads, h) = head_run(minimal("GET", "https://a.example/x"), [head + "0123", "456", "789"], "")
+  head_check(out == "ok 10 0123456789", out)
+  head_check(ev == "HC4C3C3", "head first, once: " + ev)
+  head_check(reads == 3, "reads " + reads.to_string())
+  head_check(h.status == 206 && h.status_text == "Partial Content" && h.content_length == 10L, "status / length")
+  head_check(headers_get(h.headers, "etag") == Some("\"v1\"") && headers_get(h.headers, "Content-Range") == Some("bytes 100-109/200"), "resume headers")
+  head_check(h.url == "https://a.example/x" && h.redirects == 0, "url " + h.url)
+}
+
+test "send_stream_head: an Err from on_head stops before the body" {
+  let (out, ev, reads, h) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n", "abcdef"], "mismatch")
+  head_check(out == "err fetch aborted: mismatch", out)
+  head_check(ev == "H" && reads == 1 && h.status == 200, "no piece, no body read: " + ev + " " + reads.to_string())
+}
+
+test "send_stream_head: a truncated body fails after the head was seen" {
+  let head = "HTTP/1.1 200 OK\r\nETag: W/\"e\"\r\nContent-Length: 10\r\n\r\n"
+  let (out, ev, _, h) = head_run(minimal("GET", "https://a.example/x"), [head + "abc"], "")
+  head_check(out.starts_with("err fetch protocol: connection closed after 3 of 10"), out)
+  head_check(ev == "HC3" && h.status == 200 && h.content_length == 10L && headers_get(h.headers, "ETag") == Some("W/\"e\""), ev)
+}
+
+test "send_stream_head: lengths of bodiless, chunked and error responses" {
+  let (o1, e1, _, h1) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"], "")
+  head_check(o1 == "ok 0 " && e1 == "H" && h1.status == 304 && h1.content_length == 0L, o1)
+  let (o2, e2, _, h2) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"], "")
+  head_check(o2 == "ok 3 abc" && e2 == "HC3" && h2.content_length == -1L, o2)
+  let (o3, _, _, h3) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 200 OK\r\n\r\nuntil-close"], "")
+  head_check(o3 == "ok 11 until-close" && h3.content_length == -1L, o3)
+  let r416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */200\r\nRetry-After: 7\r\nContent-Length: 0\r\n\r\n"
+  let (o4, _, _, h4) = head_run(minimal("GET", "https://a.example/x"), [r416], "")
+  head_check(o4 == "ok 0 " && h4.status == 416 && h4.content_length == 0L, o4)
+  head_check(headers_get(h4.headers, "Retry-After") == Some("7") && headers_get(h4.headers, "Content-Range") == Some("bytes */200"), "416 headers")
+}
+
+test "send_stream_head: no head for a redirect that is followed, nor for a cancelled request" {
+  let rq = minimal("GET", "https://a.example/x")
+  follow_redirects(rq, 4)
+  let (o1, e1, _, _) = head_run(rq, ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], "")
+  head_check(o1 == "redirect" && e1 == "", o1 + " " + e1)
+  // Not followed: the 3xx is the final response and gets its head.
+  let (o2, e2, _, h2) = head_run(minimal("GET", "https://a.example/x"), ["HTTP/1.1 302 Found\r\nLocation: /y\r\nContent-Length: 0\r\n\r\n"], "")
+  head_check(o2 == "ok 0 " && e2 == "H" && h2.status == 302, o2)
+  let a = abort_new()
+  let rc = minimal("GET", "https://a.example/x")
+  set_abort(rc, a)
+  a.cancelled.store(1)
+  let (o3, e3, _, _) = head_run(rc, ["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"], "")
+  head_check(o3.starts_with("err fetch aborted") && e3 == "", o3 + " " + e3)
+}
+
+test "send_stream_head: the content coding still applies after the head" {
+  let coded = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 3\r\n\r\nabc"
+  // request() refuses a coded body it did not ask for: at its first byte,
+  // after the head, no piece handed over.
+  let (o1, e1, _, h1) = head_run(request("GET", "https://a.example/x"), [coded], "")
+  head_check(o1.starts_with("err fetch protocol: encoded response body") && e1 == "H" && h1.content_length == 3L, o1 + " " + e1)
+  // minimal() hands it over as it came.
+  let (o2, e2, _, _) = head_run(minimal("GET", "https://a.example/x"), [coded], "")
+  head_check(o2 == "ok 3 abc" && e2 == "HC3", o2 + " " + e2)
+}
