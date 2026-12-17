@@ -790,9 +790,23 @@ fn lb_fresh(b : LB, base : String) -> String {
 
 ///|
 fn lb_temp(b : LB, ty : Ty) -> String {
-  let n = lb_fresh(b, "__t")
-  b.var_tys.set(n, ty)
+  let n = lb_fresh_var(b, "__t", ty)
   b.temps.set(n, true)
+  n
+}
+
+///|
+fn lb_fresh_var(b : LB, base : String, ty : Ty) -> String {
+  let n = lb_fresh(b, base)
+  b.var_tys.set(n, ty)
+  n
+}
+
+///|
+/// `let <fresh base> : ty := init`; returns the variable.
+fn lb_let_fresh(b : LB, base : String, ty : Ty, init : LExpr) -> String {
+  let n = lb_fresh_var(b, base, ty)
+  lb_emit(b, LSLet(n, ty, init))
   n
 }
 
@@ -803,8 +817,7 @@ fn lb_declare(b : LB, pion_name : String, ty : Ty) -> String {
   } else {
     pion_name
   }
-  let n = lb_fresh(b, base)
-  b.var_tys.set(n, ty)
+  let n = lb_fresh_var(b, base, ty)
   if pion_name != "_" && pion_name.length() > 0 {
     b.scopes[b.scopes.length() - 1].set(pion_name, n)
   } else { b.temps.set(n, true) }
@@ -869,15 +882,36 @@ fn lb_cur(b : LB) -> Array[LStmt] {
 ///|
 /// Binds `v` to a fresh variable unless it is already a variable or literal.
 fn lb_atom(b : LB, v : LExpr) -> LExpr {
-  match v {
-    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => v
-    _ => {
-      let t = l_expr_ty(v)
-      let n = lb_temp(b, t)
-      lb_emit(b, LSLet(n, t, v))
-      LVar(n, t)
-    }
-  }
+  if v is LVar(_, _) { v } else { lb_snapshot(b, v) }
+}
+
+///|
+/// Emits `callee(args)` into a fresh temporary of type `t` and returns it.
+fn lb_bcall(b : LB, t : Ty, callee : LCallee, args : Array[LArg], sp : Span) -> LExpr {
+  let n = lb_temp(b, t)
+  lb_emit(b, LSCall(n, t, callee, args, [], false, sp))
+  LVar(n, t)
+}
+
+///|
+/// Emits builtin `name(args)` for its effect only.
+fn lb_ucall(b : LB, name : String, args : Array[LArg], sp : Span) -> Unit {
+  lb_emit(b, LSCall("", TUnit, CBuiltin(name), args, [], false, sp))
+}
+
+///|
+/// Builtin `name(args)`: into a temporary when `t` carries a value, else for effect.
+fn lb_bcall_opt(b : LB, t : Ty, name : String, args : Array[LArg], sp : Span) -> LExpr {
+  if l_wants_value(t) { return lb_bcall(b, t, CBuiltin(name), args, sp) }
+  lb_ucall(b, name, args, sp)
+  l_unit()
+}
+
+///|
+fn l_avals(vs : Array[LExpr]) -> Array[LArg] {
+  let out : Array[LArg] = []
+  for v in vs { out.push(AVal(v)) }
+  out
 }
 
 ///|
@@ -1192,13 +1226,7 @@ fn l_expr_writes(tc : TypeChecker, e : Expr) -> Bool {
       l_expr_writes(tc, x) || l_expr_writes(tc, y)
     EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) | EInterp(es, _) => l_exprs_write(tc, es)
     EStructLit(_, base, fs, _) => {
-      let bw = match base {
-        Some(x) => l_expr_writes(tc, x)
-        None => false
-      }
-      if bw {
-        return true
-      }
+      if base is Some(x) && l_expr_writes(tc, x) { return true }
       for field in fs {
         if l_expr_writes(tc, field.value) { return true }
       }
@@ -1270,13 +1298,7 @@ fn l_expr_writes_heap(tc : TypeChecker, e : Expr) -> Bool {
     EArrayLit(es, _) | ETuple(es, _) | EDotVariant(_, es, _) | EInterp(es, _) =>
       l_exprs_write_heap(tc, es)
     EStructLit(_, base, fs, _) => {
-      let bw = match base {
-        Some(x) => l_expr_writes_heap(tc, x)
-        None => false
-      }
-      if bw {
-        return true
-      }
+      if base is Some(x) && l_expr_writes_heap(tc, x) { return true }
       for field in fs {
         if l_expr_writes_heap(tc, field.value) { return true }
       }
@@ -1515,22 +1537,14 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       }
       LLit(l_lit_kind(t), l_int_text(s, t, false), t)
     }
-    EDouble(s, sp) =>
-      if pir {
-        match lb_expr_ty(b, e) {
-          TFloat => LLit("float", s, TFloat)
-          _ => LLit("double", s, TDouble)
-        }
-      } else {
+    EDouble(s, sp) | EFloat(s, sp) =>
+      if !pir {
         lb_err(b, sp, "floating-point values are not extractable", "floating-point literal")
         l_unit()
-      }
-    EFloat(s, sp) =>
-      if pir {
+      } else if e is EFloat(_, _) || lb_expr_ty(b, e) is TFloat {
         LLit("float", s, TFloat)
       } else {
-        lb_err(b, sp, "floating-point values are not extractable", "floating-point literal")
-        l_unit()
+        LLit("double", s, TDouble)
       }
     EBool(v, _) => l_bool(v)
     EByte(raw, _) => LLit("byte", qbe_parse_char_lit(raw).to_string(), TByte)
@@ -1552,17 +1566,12 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
           match lb_const_item(b, q, m) {
             Some(r) => r
             None =>
-              if pir {
-                match lb_fn_ref_as_closure(b, q, m, ty, sp) {
-                  Some(clo) => clo
-                  None => {
-                    lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
-                    l_unit()
-                  }
+              match lb_fn_ref_as_closure(b, q, m, ty, sp) {
+                Some(clo) => clo
+                None => {
+                  lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
+                  l_unit()
                 }
-              } else {
-                lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
-                l_unit()
               }
           }
       }
@@ -1585,17 +1594,10 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
             let tt = if l_is_int_ty(t) { t } else { lb_expr_ty(b, x) }
             return LLit(l_lit_kind(tt), l_int_text(s, tt, true), tt)
           }
-          EDouble(s, _) =>
+          EDouble(s, _) | EFloat(s, _) =>
             if pir {
-              let (kind, t) = match lb_expr_ty(b, e) {
-                TFloat => ("float", TFloat)
-                _ => ("double", TDouble)
-              }
+              let (kind, t) = if x is EFloat(_, _) || lb_expr_ty(b, e) is TFloat { ("float", TFloat) } else { ("double", TDouble) }
               return LUn("-", LLit(kind, s, t), t)
-            }
-          EFloat(s, _) =>
-            if pir {
-              return LUn("-", LLit("float", s, TFloat), TFloat)
             }
           _ => ()
         }
@@ -1638,13 +1640,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       let ov2 = lb_snap_for_expr(b, b.tc, ov, idx)
       let iv = lb_expr(b, idx)
       let ty = lb_expr_ty(b, e)
-      let n = lb_temp(b, ty)
-      let get_fn = match l_expr_ty(ov2) {
-        TMap(_, _) if pir => "Pion.Map.index_get"
-        ot => l_container_ns(ot) + ".get"
-      }
-      lb_emit(b, LSCall(n, ty, CBuiltin(get_fn), [AVal(ov2), AVal(iv)], [], false, sp))
-      LVar(n, ty)
+      lb_bcall(b, ty, CBuiltin(lb_index_get_fn(b, l_expr_ty(ov2))), [AVal(ov2), AVal(iv)], sp)
     }
     EArrayLit(es, _) => {
       let ty = lb_expr_ty(b, e)
@@ -1687,27 +1683,24 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
           EString(s, _) => ("Pion.StringBuilder.write_string", LLit("string", s, TString))
           _ => match lb_expr_ty(b, p) { TString => ("Pion.StringBuilder.write_string", lb_expr(b, p)); TChar => ("Pion.StringBuilder.write_char", lb_expr(b, p)); _ => ("Pion.StringBuilder.write_string", lb_builtin_method(b, p, "to_string", [], TString, sp)) }
         }
-        lb_emit(b, LSCall("", TUnit, CBuiltin(m), [AVal(LVar(sb, TStringBuilder)), AVal(av)], [], false, sp)); ii = ii + 1
+        lb_ucall(b, m, [AVal(LVar(sb, TStringBuilder)), AVal(av)], sp); ii = ii + 1
       }
       LPure("Pion.StringBuilder.to_string", [LVar(sb, TStringBuilder)], TString)
     }
-    EAs(inner, _, sp) =>
+    EAs(inner, _, sp) => {
       if pir {
         let rty = lb_expr_ty(b, e)
         let iv = lb_expr(b, inner)
         let ity = l_expr_ty(iv)
         if (ty_is_cast_scalar(ity) && ty_is_cast_scalar(rty)) || ty_is_valid_ptr_cast(ity, rty) {
-          LPure("Pion.Cast", [iv], rty)
+          return LPure("Pion.Cast", [iv], rty)
         } else if rty is TDynTrait(_) || rty is TStrong(_) || rty is TWeak(_) {
-          lb_refine_empty_init(iv, rty)
-        } else {
-          lb_err(b, sp, "`as` conversions are not extractable", "as")
-          l_unit()
+          return lb_refine_empty_init(iv, rty)
         }
-      } else {
-        lb_err(b, sp, "`as` conversions are not extractable", "as")
-        l_unit()
       }
+      lb_err(b, sp, "`as` conversions are not extractable", "as")
+      l_unit()
+    }
     EClosure(params, _, body, sp) =>
       if pir {
         lb_lower_closure(b, params, body, e, sp)
@@ -1721,8 +1714,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
           EScope(_, _, _) => "Pion.Scope"
           _ => "Pion.Spawn"
         }
-        let vs = lb_exprs(b, [a, f])
-        lb_emit(b, LSCall("", TUnit, CBuiltin(bn), [AVal(vs[0]), AVal(vs[1])], [], false, sp))
+        lb_ucall(b, bn, l_avals(lb_exprs(b, [a, f])), sp)
         l_unit()
       } else {
         lb_err(b, sp, "concurrency is not extractable", "scope / spawn")
@@ -1773,17 +1765,12 @@ fn lb_ident(b : LB, n : String, e : Expr, sp : Span) -> LExpr {
   match lb_const_item(b, "", n) {
     Some(r) => r
     None =>
-      if b.g.pir_mode {
-        match lb_fn_ref_as_closure(b, "", n, ty, sp) {
-          Some(clo) => clo
-          None => {
-            lb_err(b, sp, "unsupported reference to `" + n + "`", n)
-            l_unit()
-          }
+      match lb_fn_ref_as_closure(b, "", n, ty, sp) {
+        Some(clo) => clo
+        None => {
+          lb_err(b, sp, "unsupported reference to `" + n + "`", n)
+          l_unit()
         }
-      } else {
-        lb_err(b, sp, "unsupported reference to `" + n + "`", n)
-        l_unit()
       }
   }
 }
@@ -1793,7 +1780,7 @@ fn lb_ident(b : LB, n : String, e : Expr, sp : Span) -> LExpr {
 /// `LFnRef` in `pir_mode` (preserving `PION_FLAG_NAMED_FN` / `physical_equal`).
 fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> Option[LExpr] {
   let ptys = match ty {
-    TFn(ps, _) => ps
+    TFn(ps, _) if b.g.pir_mode => ps
     _ => return None
   }
   let (pkg, item_n, fi_opt) = if q.length() == 0 {
@@ -2030,9 +2017,7 @@ fn lb_const_item_canon(b : LB, canon_pkg : String, n : String) -> Option[LExpr] 
           if !tc.thread_local_consts.contains(n) && (b.g.pir_mode || lg_const_is_pure(b.g, pkg, n)) {
             Some(LConstRef(key, ty))
           } else {
-            let t = lb_temp(b, ty)
-            lb_emit(b, LSCall(t, ty, CConst(key), [], [], false, EMPTY_SPAN))
-            Some(LVar(t, ty))
+            Some(lb_bcall(b, ty, CConst(key), [], EMPTY_SPAN))
           }
         }
         None => None
@@ -2137,14 +2122,9 @@ fn lb_apply_binop(b : LB, op : String, lv : LExpr, rv : LExpr, rty : Ty, sp : Sp
     _ => ()
   }
   if l_is_fallible_op(op) && l_is_int_ty(t) {
-    let n = lb_temp(b, t)
-    lb_emit(b, LSCall(n, t, CBuiltin(l_fallible_fn(op, t, l_expr_ty(rv))), [AVal(lv), AVal(rv)], [], false, sp))
-    return LVar(n, t)
+    return lb_bcall(b, t, CBuiltin(l_fallible_fn(op, t, l_expr_ty(rv))), [AVal(lv), AVal(rv)], sp)
   }
-  match rty {
-    TError => ()
-    _ => ()
-  }
+  let _ = rty
   LBin(op, lv, rv, t)
 }
 
@@ -2272,6 +2252,7 @@ fn lb_struct_lit(
   let mut base_v : Option[LExpr] = None
   let snap_mut : Map[String, LExpr] = Map::new()
   let q_prefix = qual_prefix(gname)
+  let fty_of = fn(i : Int) -> Ty { l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i])) }
   match base {
     Some(bx) => {
       let local_w = l_exprs_write(b.tc, fexprs)
@@ -2286,21 +2267,9 @@ fn lb_struct_lit(
       if b.g.pir_mode && (local_w || heap_w) {
         let mut mi = 0
         while mi < si.field_names.length() {
-          if mi < si.field_muts.length() && si.field_muts[mi] {
-            let fname = si.field_names[mi]
-            let mut overridden = false
-            let mut mj = 0
-            while mj < fields.length() {
-              if fields[mj].name == fname {
-                overridden = true
-                break
-              }
-              mj = mj + 1
-            }
-            if !overridden {
-              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[mi]))
-              snap_mut.set(fname, lb_snapshot(b, LField(bv, fname, ty, fty)))
-            }
+          let fname = si.field_names[mi]
+          if mi < si.field_muts.length() && si.field_muts[mi] && l_field_init_index(fields, fname) < 0 {
+            snap_mut.set(fname, lb_snapshot(b, LField(bv, fname, ty, fty_of(mi))))
           }
           mi = mi + 1
         }
@@ -2313,36 +2282,31 @@ fn lb_struct_lit(
   let mut i = 0
   while i < si.field_names.length() {
     let fname = si.field_names[i]
-    let mut found = -1
-    let mut j = 0
-    while j < fields.length() {
-      if fields[j].name == fname {
-        found = j
-      }
-      j = j + 1
-    }
+    let found = l_field_init_index(fields, fname)
     if found >= 0 {
-      let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i]))
-      out.push(lb_refine_empty_init(fvals[found], fty))
+      out.push(lb_refine_empty_init(fvals[found], fty_of(i)))
     } else {
-      match snap_mut.get(fname) {
-        Some(sv) => out.push(sv)
-        None =>
-          match base_v {
-            Some(bv) => {
-              let fty = l_inst(si.decl.type_params, targs, l_gq_ty(q_prefix, si.field_tys[i]))
-              out.push(LField(bv, fname, ty, fty))
-            }
-            None => {
-              lb_err(b, sp, "missing field `" + fname + "`", fname)
-              out.push(l_unit())
-            }
-          }
+      match (snap_mut.get(fname), base_v) {
+        (Some(sv), _) => out.push(sv)
+        (None, Some(bv)) => out.push(LField(bv, fname, ty, fty_of(i)))
+        (None, None) => {
+          lb_err(b, sp, "missing field `" + fname + "`", fname)
+          out.push(l_unit())
+        }
       }
     }
     i = i + 1
   }
   LStruct(gname, out, ty)
+}
+
+///|
+/// Index of the last initializer of field `name`, -1 if none.
+fn l_field_init_index(fields : Array[FieldInit], name : String) -> Int {
+  let mut found = -1
+  let mut j = 0
+  while j < fields.length() { if fields[j].name == name { found = j }; j = j + 1 }
+  found
 }
 
 // ---------------------------------------------------------------------------
@@ -2507,14 +2471,7 @@ fn lb_place_read(b : LB, pl : LPlace) -> LExpr {
     if p.kind == "field" {
       cur = LField(cur, p.field, p.base_ty, p.ty)
     } else {
-      let c = cur
-      let n = lb_temp(b, p.ty)
-      let get_fn = match p.base_ty {
-        TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
-        bt => l_container_ns(bt) + ".get"
-      }
-      lb_emit(b, LSCall(n, p.ty, CBuiltin(get_fn), [AVal(c), AVal(p.index)], [], false, EMPTY_SPAN))
-      cur = LVar(n, p.ty)
+      cur = lb_bcall(b, p.ty, CBuiltin(lb_index_get_fn(b, p.base_ty)), [AVal(cur), AVal(p.index)], EMPTY_SPAN)
     }
     i = i + 1
   }
@@ -2541,68 +2498,50 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
       }
       lb_emit(b, LSAssign(pl.root, v))
     } else {
-      let names : Array[String] = []
-      let tys : Array[Ty] = []
-      i = 0
-      while i < pl.projs.length() {
-        names.push(pl.projs[i].field)
-        tys.push(pl.projs[i].base_ty)
-        i = i + 1
-      }
-      lb_emit(b, LSSetField(pl.root, pl.root_ty, names, tys, v))
+      lb_emit_set_fields(b, pl.root, pl.root_ty, pl.projs, 0, v)
     }
     return
   }
-  if b.g.pir_mode {
-    let ip = pl.projs[last_idx]
-    let cont = l_sub_place(pl, last_idx)
-    let cval = lb_place_read(b, cont)
-    let set_fn = match ip.base_ty {
-      TMap(_, _) => "Pion.Map.set"
-      bt => l_container_ns(bt) + ".set"
-    }
-    let get_fn = match ip.base_ty {
-      TMap(_, _) => "Pion.Map.index_get"
-      bt => l_container_ns(bt) + ".get"
-    }
-    if last_idx + 1 == pl.projs.length() {
-      lb_emit(b, LSCall("", TUnit, CBuiltin(set_fn), [AVal(cval), AVal(ip.index), AVal(v)], [], false, EMPTY_SPAN))
-      return
-    }
-    let cur = lb_temp(b, ip.ty)
-    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(get_fn), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
-    let names : Array[String] = []
-    let tys : Array[Ty] = []
-    i = last_idx + 1
-    while i < pl.projs.length() {
-      names.push(pl.projs[i].field)
-      tys.push(pl.projs[i].base_ty)
-      i = i + 1
-    }
-    lb_emit(b, LSSetField(cur, ip.ty, names, tys, v))
-    return
-  }
+  // PIR writes the element in place; Lean rebuilds each container up to the root.
+  let pir = b.g.pir_mode
   let ip = pl.projs[last_idx]
   let cont = l_sub_place(pl, last_idx)
   let cval = lb_place_read(b, cont)
   let mut elem = v
   if last_idx + 1 < pl.projs.length() {
     let cur = lb_temp(b, ip.ty)
-    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(l_container_ns(ip.base_ty) + ".get"), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
-    let names : Array[String] = []
-    let tys : Array[Ty] = []
-    i = last_idx + 1
-    while i < pl.projs.length() {
-      names.push(pl.projs[i].field)
-      tys.push(pl.projs[i].base_ty)
-      i = i + 1
-    }
-    lb_emit(b, LSSetField(cur, ip.ty, names, tys, v))
+    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(lb_index_get_fn(b, ip.base_ty)), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
+    lb_emit_set_fields(b, cur, ip.ty, pl.projs, last_idx + 1, v)
+    if pir { return }
     elem = LVar(cur, ip.ty)
   }
+  let set_fn = if pir && ip.base_ty is TMap(_, _) { "Pion.Map.set" } else { l_container_ns(ip.base_ty) + ".set" }
+  if pir {
+    lb_ucall(b, set_fn, [AVal(cval), AVal(ip.index), AVal(v)], EMPTY_SPAN)
+    return
+  }
   let nc = lb_temp(b, ip.base_ty)
-  lb_emit(b, LSCall(nc, ip.base_ty, CBuiltin(l_container_ns(ip.base_ty) + ".set"), [AVal(cval), AVal(ip.index), AVal(elem)], [], false, EMPTY_SPAN))
+  lb_emit(b, LSCall(nc, ip.base_ty, CBuiltin(set_fn), [AVal(cval), AVal(ip.index), AVal(elem)], [], false, EMPTY_SPAN))
   lb_place_write(b, cont, LVar(nc, ip.base_ty))
+}
+
+///|
+/// `root.f1.f2... = v` over the field projections `projs[from..]`.
+fn lb_emit_set_fields(b : LB, root : String, root_ty : Ty, projs : Array[LProj], from : Int, v : LExpr) -> Unit {
+  let names : Array[String] = []
+  let tys : Array[Ty] = []
+  let mut i = from
+  while i < projs.length() { names.push(projs[i].field); tys.push(projs[i].base_ty); i = i + 1 }
+  lb_emit(b, LSSetField(root, root_ty, names, tys, v))
+}
+
+///|
+/// The builtin reading `c[i]` from a container of type `t`.
+fn lb_index_get_fn(b : LB, t : Ty) -> String {
+  match t {
+    TMap(_, _) if b.g.pir_mode => "Pion.Map.index_get"
+    _ => l_container_ns(t) + ".get"
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2721,81 +2660,22 @@ fn lb_out_is_root(b : LB, places : Array[LPlace], i : Int) -> Bool {
 ///|
 /// Matches type parameters in `pat` against `conc`, filling `subst`.
 fn l_match_ty_params(pat : Ty, conc : Ty, subst : Map[String, Ty]) -> Unit {
-  match pat {
-    TParam(n) => if !subst.contains(n) { subst.set(n, conc) }
-    TArray(a) =>
-      match conc {
-        TArray(c) => l_match_ty_params(a, c, subst)
-        _ => ()
+  match (pat, conc) {
+    (TParam(n), _) => if !subst.contains(n) { subst.set(n, conc) }
+    (TArray(a), TArray(c)) | (TFixedArray(a), TFixedArray(c)) | (TImmArray(a), TImmArray(c)) | (TOption(a), TOption(c)) =>
+      l_match_ty_params(a, c, subst)
+    (TStrong(a), TStrong(c)) | (TWeak(a), TWeak(c)) | (TChannel(a), TChannel(c)) | (TMutex(a), TMutex(c)) => l_match_ty_params(a, c, subst)
+    (TResult(a1, a2), TResult(c1, c2)) | (TMap(a1, a2), TMap(c1, c2)) => {
+      l_match_ty_params(a1, c1, subst)
+      l_match_ty_params(a2, c2, subst)
+    }
+    (TStruct(_, as1), TStruct(_, cs1)) | (TEnum(_, as1), TEnum(_, cs1)) | (TTuple(as1), TTuple(cs1)) => {
+      let mut i = 0
+      while i < as1.length() && i < cs1.length() {
+        l_match_ty_params(as1[i], cs1[i], subst)
+        i = i + 1
       }
-    TFixedArray(a) =>
-      match conc {
-        TFixedArray(c) => l_match_ty_params(a, c, subst)
-        _ => ()
-      }
-    TImmArray(a) =>
-      match conc {
-        TImmArray(c) => l_match_ty_params(a, c, subst)
-        _ => ()
-      }
-    TOption(a) =>
-      match conc {
-        TOption(c) => l_match_ty_params(a, c, subst)
-        _ => ()
-      }
-    TResult(a1, a2) =>
-      match conc {
-        TResult(c1, c2) => {
-          l_match_ty_params(a1, c1, subst)
-          l_match_ty_params(a2, c2, subst)
-        }
-        _ => ()
-      }
-    TMap(a1, a2) =>
-      match conc {
-        TMap(c1, c2) => {
-          l_match_ty_params(a1, c1, subst)
-          l_match_ty_params(a2, c2, subst)
-        }
-        _ => ()
-      }
-    TStruct(_, as1) =>
-      match conc {
-        TStruct(_, cs1) => {
-          let mut i = 0
-          while i < as1.length() && i < cs1.length() {
-            l_match_ty_params(as1[i], cs1[i], subst)
-            i = i + 1
-          }
-        }
-        _ => ()
-      }
-    TEnum(_, as1) =>
-      match conc {
-        TEnum(_, cs1) => {
-          let mut i = 0
-          while i < as1.length() && i < cs1.length() {
-            l_match_ty_params(as1[i], cs1[i], subst)
-            i = i + 1
-          }
-        }
-        _ => ()
-      }
-    TTuple(as1) =>
-      match conc {
-        TTuple(cs1) => {
-          let mut i = 0
-          while i < as1.length() && i < cs1.length() {
-            l_match_ty_params(as1[i], cs1[i], subst)
-            i = i + 1
-          }
-        }
-        _ => ()
-      }
-    TStrong(a) => match conc { TStrong(c) => l_match_ty_params(a, c, subst); _ => () }
-    TWeak(a) => match conc { TWeak(c) => l_match_ty_params(a, c, subst); _ => () }
-    TChannel(a) => match conc { TChannel(c) => l_match_ty_params(a, c, subst); _ => () }
-    TMutex(a) => match conc { TMutex(c) => l_match_ty_params(a, c, subst); _ => () }
+    }
     _ => ()
   }
 }
@@ -2818,10 +2698,7 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
       _ => ("", "", None)
     }
   } else if conv.kind == 0 && conv.name == "as_view" {
-    let n = lb_temp(b, rty)
-    let bi = CBuiltin(l_container_ns(src_ty) + ".as_view")
-    lb_emit(b, LSCall(n, rty, bi, [AVal(v)], [], false, sp))
-    return LVar(n, rty)
+    return lb_bcall(b, rty, CBuiltin(l_container_ns(src_ty) + ".as_view"), [AVal(v)], sp)
   } else {
     lb_err(b, sp, "unsupported `#into` builtin conversion `" + conv.name + "`", conv.name); return v
   }
@@ -2887,27 +2764,15 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
 }
 
 ///|
-/// Whether an argument expression (unwrapping `ENamedArg` / `EMutArg`) writes variables.
-fn l_arg_writes(tc : TypeChecker, a : Expr) -> Bool {
+/// An argument expression with its `ENamedArg` / `EMutArg` wrappers removed.
+fn l_arg_inner(a : Expr) -> Expr {
   let inner = match a {
     ENamedArg(_, _, x, _) => x
     x => x
   }
   match inner {
-    EMutArg(p, _) => l_expr_writes(tc, p)
-    x => l_expr_writes(tc, x)
-  }
-}
-
-///|
-fn l_arg_writes_heap(tc : TypeChecker, a : Expr) -> Bool {
-  let inner = match a {
-    ENamedArg(_, _, x, _) => x
+    EMutArg(p, _) => p
     x => x
-  }
-  match inner {
-    EMutArg(p, _) => l_expr_writes_heap(tc, p)
-    x => l_expr_writes_heap(tc, x)
   }
 }
 
@@ -2926,7 +2791,7 @@ fn lb_snap_for_args(
   }
   let mut j = start
   while j < args.length() {
-    if l_arg_writes(tc, args[j]) {
+    if l_expr_writes(tc, l_arg_inner(args[j])) {
       return lb_snapshot(b, v)
     }
     j = j + 1
@@ -2937,7 +2802,7 @@ fn lb_snap_for_args(
     }
     j = start
     while j < args.length() {
-      if l_arg_writes_heap(tc, args[j]) {
+      if l_expr_writes_heap(tc, l_arg_inner(args[j])) {
         return lb_snapshot(b, v)
       }
       j = j + 1
@@ -3187,20 +3052,7 @@ fn lb_call_user(
     match recv_val {
       Some(rv) => {
         let rv_use = if bindings is Some(param_bindings) && params.length() > 0 {
-          let a = match rv {
-            LVar(_, _) if !(pir && !recv_mut) => rv
-            _ => {
-              let t = l_expr_ty(rv)
-              let tn = lb_pir_slot(b, t)
-              lb_emit(b, LSLet(tn, t, rv))
-              LVar(tn, t)
-            }
-          }
-          match a {
-            LVar(vn, _) => param_bindings.set(params[0].name, vn)
-            _ => ()
-          }
-          a
+          lb_bind_slot(b, param_bindings, params[0].name, rv, !(pir && !recv_mut))
         } else {
           rv
         }
@@ -3214,19 +3066,7 @@ fn lb_call_user(
       let arg_expr = if idx >= 0 && idx < raw_vals.length() {
         let rv = raw_vals[idx]
         let rv_use = if bindings is Some(param_bindings) {
-          match rv {
-            LVar(vn, _) if !(pir && !params[offset + k].is_mut && k < last_default_k) => {
-              param_bindings.set(params[offset + k].name, vn)
-              rv
-            }
-            _ => {
-              let t = l_expr_ty(rv)
-              let tn = lb_pir_slot(b, t)
-              lb_emit(b, LSLet(tn, t, rv))
-              param_bindings.set(params[offset + k].name, tn)
-              LVar(tn, t)
-            }
-          }
+          lb_bind_slot(b, param_bindings, params[offset + k].name, rv, !(pir && !params[offset + k].is_mut && k < last_default_k))
         } else {
           rv
         }
@@ -3268,28 +3108,13 @@ fn lb_call_user(
             b.tc = def_tc
             b.type_subst = subst
             let want_fn = pir && (match slot_tys[k] { TFn(_, _) => true; _ => false })
-            let dv0 = lb_refine_empty_init(
-              match d {
-                EIdent("None", _) =>
-                  if param_bindings.contains("None") {
-                    lb_expr(b, d)
-                  } else {
-                    LCtor("Option", "None", [], slot_tys[k])
-                  }
-                EIdent(dn, dsp) if want_fn && !param_bindings.contains(dn) =>
-                  match lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp) {
-                    Some(fr) => fr
-                    None => lb_expr(b, d)
-                  }
-                EPath(dq, dm, dsp) if want_fn =>
-                  match lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp) {
-                    Some(fr) => fr
-                    None => lb_expr(b, d)
-                  }
-                _ => lb_expr(b, d)
-              },
-              slot_tys[k],
-            )
+            let direct = match d {
+              EIdent("None", _) if !param_bindings.contains("None") => Some(LCtor("Option", "None", [], slot_tys[k]))
+              EIdent(dn, dsp) if want_fn && dn != "None" && !param_bindings.contains(dn) => lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp)
+              EPath(dq, dm, dsp) if want_fn => lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp)
+              _ => None
+            }
+            let dv0 = lb_refine_empty_init(match direct { Some(v) => v; None => lb_expr(b, d) }, slot_tys[k])
             // Only direct literals belong to this parameter. Keep the AST span
             // object too: different packages may use identical file coordinates.
             if pir && d is EClosure(_, _, _, _) && dv0 is LClosure(_, _, caps, _, csp, _) && caps.length() == 0 {
@@ -3311,32 +3136,13 @@ fn lb_call_user(
             } else {
               dv0
             }
-            let dv_use = match dv {
-              LVar(vn, _) if !(pir && k < last_default_k) => {
-                param_bindings.set(params[offset + k].name, vn)
-                dv
-              }
-              _ => {
-                let t = l_expr_ty(dv)
-                let tn = lb_pir_slot(b, t)
-                lb_emit(b, LSLet(tn, t, dv))
-                param_bindings.set(params[offset + k].name, tn)
-                LVar(tn, t)
-              }
-            }
+            let dv_use = lb_bind_slot(b, param_bindings, params[offset + k].name, dv, !(pir && k < last_default_k))
             args.push(AVal(dv_use))
             dv_use
           }
           _ => {
             let nv = LCtor("Option", "None", [], slot_tys[k])
-            let nv_use = if bindings is Some(param_bindings) {
-              let tn = lb_pir_slot(b, slot_tys[k])
-              lb_emit(b, LSLet(tn, slot_tys[k], nv))
-              param_bindings.set(params[offset + k].name, tn)
-              LVar(tn, slot_tys[k])
-            } else {
-              nv
-            }
+            let nv_use = if bindings is Some(param_bindings) { lb_bind_slot(b, param_bindings, params[offset + k].name, nv, false) } else { nv }
             args.push(AVal(nv_use))
             nv_use
           }
@@ -3352,6 +3158,22 @@ fn lb_call_user(
     if needs_subst { subst_ty(rt, subst) } else { rt }
   } else { ret_ty }
   lb_emit_call(b, eff_ret, match via { Some(c) => c; None => CItem(key, targs, dicts) }, args, places)
+}
+
+///|
+/// Binds argument `v` of parameter `name` for later default expressions: kept
+/// as is when `keep` and already a variable, else copied into a fresh slot.
+fn lb_bind_slot(b : LB, bindings : Map[String, String], name : String, v : LExpr, keep : Bool) -> LExpr {
+  let a = if keep && v is LVar(_, _) {
+    v
+  } else {
+    let t = l_expr_ty(v)
+    let tn = lb_pir_slot(b, t)
+    lb_emit(b, LSLet(tn, t, v))
+    LVar(tn, t)
+  }
+  if a is LVar(vn, _) { bindings.set(name, vn) }
+  a
 }
 
 ///|
@@ -3464,9 +3286,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
             match raw_args[0] {
               EArrayLit(elems, _) =>
                 if pir && elems.length() > 0 {
-                  let mvar = lb_fresh(b, "__map")
-                  b.var_tys.set(mvar, ty)
-                  lb_emit(b, LSLet(mvar, ty, acc))
+                  let mvar = lb_let_fresh(b, "__map", ty, acc)
                   let mut ei = 0
                   while ei < elems.length() {
                     match elems[ei] {
@@ -3474,44 +3294,23 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                         let kv0 = lb_expr(b, ps[0])
                         let kv = lb_snap_for_expr(b, b.tc, kv0, ps[1])
                         let vv = lb_refine_empty_init(lb_expr(b, ps[1]), mvty)
-                        lb_emit(
-                          b,
-                          LSCall("", TUnit, CBuiltin("Pion.Map.set"), [AVal(LVar(mvar, ty)), AVal(kv), AVal(vv)], [], false, sp),
-                        )
+                        lb_ucall(b, "Pion.Map.set", [AVal(LVar(mvar, ty)), AVal(kv), AVal(vv)], sp)
                       }
                       elem => {
                         let pv = lb_atom(b, lb_expr(b, elem))
                         let pt = l_expr_ty(pv)
                         let vv = lb_refine_empty_init(LTupleGet(pv, 1, pt), mvty)
-                        lb_emit(
-                          b,
-                          LSCall(
-                            "",
-                            TUnit,
-                            CBuiltin("Pion.Map.set"),
-                            [AVal(LVar(mvar, ty)), AVal(LTupleGet(pv, 0, pt)), AVal(vv)],
-                            [],
-                            false,
-                            sp,
-                          ),
-                        )
+                        lb_ucall(b, "Pion.Map.set", [AVal(LVar(mvar, ty)), AVal(LTupleGet(pv, 0, pt)), AVal(vv)], sp)
                       }
                     }
                     ei = ei + 1
                   }
                   return LVar(mvar, ty)
                 } else {
+                  let (last_w, _) = l_last_writes(b, elems)
                   let mut ei = 0
                   while ei < elems.length() {
-                    let mut later_w = false
-                    let mut ej = ei + 1
-                    while ej < elems.length() {
-                      if l_expr_writes(b.tc, elems[ej]) {
-                        later_w = true
-                        break
-                      }
-                      ej = ej + 1
-                    }
+                    let later_w = last_w > ei
                     match elems[ei] {
                       ETuple(ps, _) if ps.length() == 2 => {
                         let kv0 = lb_expr(b, ps[0])
@@ -3540,31 +3339,16 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                 let at = l_expr_ty(av)
                 let et = l_elem_ty(at)
                 let ns = l_container_ns(at)
-                let mvar = lb_fresh(b, "__map")
-                b.var_tys.set(mvar, ty)
-                lb_emit(b, LSLet(mvar, ty, acc))
-                let ii = lb_fresh(b, "__i")
-                b.var_tys.set(ii, TInt)
-                lb_emit(b, LSLet(ii, TInt, l_int_lit(0, TInt)))
-                let nn = lb_temp(b, TInt)
-                lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false, EMPTY_SPAN))
+                let mvar = lb_let_fresh(b, "__map", ty, acc)
+                let ii = lb_let_fresh(b, "__i", TInt, l_int_lit(0, TInt))
+                let nv = lb_bcall(b, TInt, CBuiltin(ns + ".length"), [AVal(av)], EMPTY_SPAN)
                 let pv = lb_temp(b, et)
                 let pv_val = lb_refine_empty_init(LTupleGet(LVar(pv, et), 1, et), mvty)
+                let key_v = LTupleGet(LVar(pv, et), 0, et)
                 let set_stmt = if pir {
-                  LSCall(
-                    "",
-                    TUnit,
-                    CBuiltin("Pion.Map.set"),
-                    [AVal(LVar(mvar, ty)), AVal(LTupleGet(LVar(pv, et), 0, et)), AVal(pv_val)],
-                    [],
-                    false,
-                    sp,
-                  )
+                  LSCall("", TUnit, CBuiltin("Pion.Map.set"), [AVal(LVar(mvar, ty)), AVal(key_v), AVal(pv_val)], [], false, sp)
                 } else {
-                  LSAssign(
-                    mvar,
-                    LPure("Pion.Map.set", [LVar(mvar, ty), LTupleGet(LVar(pv, et), 0, et), pv_val], ty),
-                  )
+                  LSAssign(mvar, LPure("Pion.Map.set", [LVar(mvar, ty), key_v, pv_val], ty))
                 }
                 let step_stmts : Array[LStmt] = [
                   LSCall(pv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN),
@@ -3573,13 +3357,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                 ]
                 let lbody = LBlock::{
                   stmts: [
-                    LSIf(
-                      LBin("<", LVar(ii, TInt), LVar(nn, TInt), TInt),
-                      LBlock::{ stmts: step_stmts, tail: None },
-                      LBlock::{ stmts: [LSBreak], tail: None },
-                      "",
-                      TUnit,
-                    ),
+                    LSIf(LBin("<", LVar(ii, TInt), nv, TInt), LBlock::{ stmts: step_stmts, tail: None }, l_break_block(), "", TUnit),
                   ],
                   tail: None,
                 }
@@ -3600,21 +3378,8 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
               return l_unit()
             }
             if raw_args.length() >= 2 {
-              match raw_args[1] {
-                EString(s, _) => {
-                  let c = lb_expr(b, raw_args[0])
-                  lb_emit(b, LSAssert(c, s, sp))
-                  return l_unit()
-                }
-                me => {
-                  let vs = lb_exprs(b, [raw_args[0], me])
-                  lb_emit(
-                    b,
-                    LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(vs[0]), AVal(vs[1])], [], false, sp),
-                  )
-                  return l_unit()
-                }
-              }
+              lb_debug_assert(b, raw_args[0], raw_args[1], sp)
+              return l_unit()
             }
             let c = lb_expr(b, raw_args[0])
             lb_emit(b, LSAssert(c, "assertion failed", sp))
@@ -3639,11 +3404,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                   return l_unit()
                 }
                 me => {
-                  let mv = lb_expr(b, me)
-                  lb_emit(
-                    b,
-                    LSCall("", TNever, CBuiltin("Pion.Panic"), [AVal(mv)], [], false, sp),
-                  )
+                  lb_emit(b, LSCall("", TNever, CBuiltin("Pion.Panic"), [AVal(lb_expr(b, me))], [], false, sp))
                   return l_unit()
                 }
               }
@@ -3725,31 +3486,14 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
           if rt_bname != "" {
             let vs = lb_exprs(b, raw_args)
             let args : Array[LArg] = []
-            if drv_l_starts_with(rt_bname, "Pion.World.") {
-              let has_w = if vs.length() > 0 {
-                match l_expr_ty(vs[0]) {
-                  TWorld => true
-                  _ => false
-                }
-              } else {
-                false
-              }
-              if !has_w {
-                match lb_find_world_local(b) {
-                  Some(wln) => args.push(AVal(LVar(wln, TWorld)))
-                  None => ()
-                }
-              }
+            // World builtins called without their `World` take the enclosing one.
+            if drv_l_starts_with(rt_bname, "Pion.World.") && !(vs.length() > 0 && l_expr_ty(vs[0]) is TWorld) {
+              if lb_find_world_local(b) is Some(wln) { args.push(AVal(LVar(wln, TWorld))) }
             }
             for v in vs { args.push(AVal(v)) }
-            if !l_wants_value(ty) {
-              lb_emit(b, LSCall("", ty, CBuiltin(rt_bname), args, [], false, sp))
-              return l_unit()
-            }
-            let tmp = lb_fresh(b, "__t")
-            b.var_tys.set(tmp, ty)
+            let tmp = if l_wants_value(ty) { lb_fresh_var(b, "__t", ty) } else { "" }
             lb_emit(b, LSCall(tmp, ty, CBuiltin(rt_bname), args, [], false, sp))
-            return LVar(tmp, ty)
+            return if tmp == "" { l_unit() } else { LVar(tmp, ty) }
           }
         }
         if n == "physical_equal" {
@@ -3899,22 +3643,15 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
     if q == "Channel" && m == "new" && vs.length() <= 1 {
       let cty = lb_default_unres_res_pir(b, ty)
       let cap_v = if vs.length() == 1 { vs[0] } else { l_int_lit(0, TInt) }
-      let n = lb_temp(b, cty)
-      lb_emit(b, LSCall(n, cty, CBuiltin("Pion.Channel.new"), [AVal(cap_v)], [], false, sp))
-      return LVar(n, cty)
+      return lb_bcall(b, cty, CBuiltin("Pion.Channel.new"), [AVal(cap_v)], sp)
     }
     if q == "Mutex" && m == "new" && vs.length() == 1 {
       let mty = lb_default_unres_res_pir(b, ty)
-      let n = lb_temp(b, mty)
-      let init_v = lb_refine_empty_init(vs[0], l_elem_ty(mty))
-      lb_emit(b, LSCall(n, mty, CBuiltin("Pion.Mutex.new"), [AVal(init_v)], [], false, sp))
-      return LVar(n, mty)
+      return lb_bcall(b, mty, CBuiltin("Pion.Mutex.new"), [AVal(lb_refine_empty_init(vs[0], l_elem_ty(mty)))], sp)
     }
     if is_weak_static_path(q, m) { return lb_weak_static(b, q, vs, ty, sp) }
     if q == "AtomicInt" && m == "new" && vs.length() == 1 {
-      let n = lb_temp(b, TAtomicInt)
-      lb_emit(b, LSCall(n, TAtomicInt, CBuiltin("Pion.AtomicInt.new"), [AVal(vs[0])], [], false, sp))
-      return LVar(n, TAtomicInt)
+      return lb_bcall(b, TAtomicInt, CBuiltin("Pion.AtomicInt.new"), [AVal(vs[0])], sp)
     }
   }
   if q == "Array" && (m == "new" || m == "with_capacity") {
@@ -4000,14 +3737,7 @@ fn lb_builtin_method(
               let iv = lb_expr(b, inner)
               let iv2 = lb_snap_for_exprs(b, iv, slice_args, 0)
               let svs = lb_exprs(b, slice_args)
-              let all : Array[LArg] = [AVal(iv2), AVal(svs[0]), AVal(svs[1])]
-              if l_wants_value(ty) {
-                let n = lb_temp(b, ty)
-                lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Bytes.slice_to_string"), all, [], false, sp))
-                return LVar(n, ty)
-              }
-              lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Bytes.slice_to_string"), all, [], false, sp))
-              return l_unit()
+              return lb_bcall_opt(b, ty, "Pion.Bytes.slice_to_string", [AVal(iv2), AVal(svs[0]), AVal(svs[1])], sp)
             }
           }
           _ => ()
@@ -4028,24 +3758,12 @@ fn lb_builtin_method(
       // The checker types an unannotated `Channel::new` / `Mutex::new` / `Weak::empty`
       // receiver with a hole that `lb_default_unres_res_pir` already filled on the local.
       let elem = l_elem_ty(if ty_has_unresolved(rt) { l_expr_ty(ov2) } else { rt })
-      let mut i = 0
-      while i < vs.length() {
-        let va = if (vc_bname == "Pion.Channel.send" || vc_bname == "Pion.Mutex.set" || vc_bname == "Pion.Mutex.unlock") && i == 0 {
-          lb_refine_empty_init(vs[i], elem)
-        } else {
-          vs[i]
-        }
-        all.push(AVal(va))
-        i = i + 1
+      if (vc_bname == "Pion.Channel.send" || vc_bname == "Pion.Mutex.set" || vc_bname == "Pion.Mutex.unlock") && vs.length() > 0 {
+        vs[0] = lb_refine_empty_init(vs[0], elem)
       }
+      for v in vs { all.push(AVal(v)) }
       let call_ty = if ty_has_unresolved(ty) { ty_fill_hole(ty, l_elem_ty(rt), elem) } else { ty }
-      if l_wants_value(call_ty) {
-        let n = lb_temp(b, call_ty)
-        lb_emit(b, LSCall(n, call_ty, CBuiltin(vc_bname), all, [], false, sp))
-        return LVar(n, call_ty)
-      }
-      lb_emit(b, LSCall("", TUnit, CBuiltin(vc_bname), all, [], false, sp))
-      return l_unit()
+      return lb_bcall_opt(b, call_ty, vc_bname, all, sp)
     }
     if raw_args.length() == 0 {
       let pb = lb_pir_pure_method_bname(rt, m)
@@ -4061,74 +3779,41 @@ fn lb_builtin_method(
       let mutating = l_is_arr_mutating(m)
       if mutating {
         if pir {
-          let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-          let vs = lb_exprs(b, raw_args)
           let et = l_elem_ty(rt)
-          let args : Array[LArg] = [AVal(ov2)]
-          let mut i = 0
-          while i < vs.length() {
-            let v_arg = if ((m == "push" || m == "fill") && i == 0) || ((m == "set" || m == "insert" || m == "resize") && i == 1) {
-              lb_refine_empty_init(vs[i], et)
-            } else {
-              vs[i]
-            }
-            args.push(AVal(v_arg))
-            i = i + 1
-          }
+          let all = lb_recv_vals(b, obj, raw_args)
+          // The pushed / filled / stored element takes the element type.
+          let k = if m == "push" || m == "fill" { 1 } else if m == "set" || m == "insert" || m == "resize" { 2 } else { 0 }
+          if k > 0 && k < all.length() { all[k] = lb_refine_empty_init(all[k], et) }
           if m == "pop" || m == "remove" || m == "take_imm" {
             let ret_t = if m == "pop" { TOption(et) } else if m == "remove" { et } else if rt is TBytes { TImmBytes } else { TImmArray(et) }
             let bn = if m == "pop" || m == "remove" { ns + "." + m } else if rt is TBytes { "Pion.Bytes.take_imm" } else { "Pion.Array.take_imm" }
-            let n = lb_temp(b, ret_t)
-            lb_emit(b, LSCall(n, ret_t, CBuiltin(bn), args, [], false, sp))
-            return LVar(n, ret_t)
+            return lb_bcall(b, ret_t, CBuiltin(bn), l_avals(all), sp)
           }
-          lb_emit(b, LSCall("", TUnit, CBuiltin(ns + "." + m), args, [], false, sp))
+          lb_ucall(b, ns + "." + m, l_avals(all), sp)
           return l_unit()
         }
         if m == "take_imm" || m == "remove" || m == "insert" { lb_err(b, sp, (if rt is TBytes { "Bytes" } else { "Array" }) + "." + m + " is not supported in Lean extraction", m); return l_unit() }
-        let pl = match lb_place(b, obj) {
-          Some(p) => p
-          None => {
-            lb_err(b, sp, "`." + m + "()` needs a mutable place receiver", "expression")
-            return l_unit()
-          }
+        let (pl, all) = match lb_mut_recv(b, obj, m, raw_args, sp) {
+          Some(r) => r
+          None => return l_unit()
         }
-        let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
-        let vs = lb_exprs(b, raw_args)
         if m == "swap" {
-          let n = lb_temp(b, rt)
-          let args : Array[LArg] = [AVal(cur)]
-          for v in vs { args.push(AVal(v)) }
-          lb_emit(b, LSCall(n, rt, CBuiltin(ns + ".swap"), args, [], false, sp))
-          lb_place_write(b, pl, LVar(n, rt))
+          lb_place_write(b, pl, lb_bcall(b, rt, CBuiltin(ns + ".swap"), l_avals(all), sp))
           return l_unit()
         }
         if m == "pop" {
-          let et = l_elem_ty(rt)
-          let pt = TTuple([TOption(et), rt])
+          let pt = TTuple([TOption(l_elem_ty(rt)), rt])
           let n = lb_temp(b, pt)
-          lb_emit(b, LSLet(n, pt, LPure(ns + ".pop", [cur], pt)))
+          lb_emit(b, LSLet(n, pt, LPure(ns + ".pop", [all[0]], pt)))
           lb_place_write(b, pl, LTupleGet(LVar(n, pt), 1, pt))
           return LTupleGet(LVar(n, pt), 0, pt)
         }
-        let all : Array[LExpr] = [cur]
-        for v in vs { all.push(v) }
         lb_place_write(b, pl, LPure(ns + "." + m, all, rt))
         return l_unit()
       }
-      let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-      let vs = lb_exprs(b, raw_args)
-      let all : Array[LExpr] = [ov2]
-      for v in vs { all.push(v) }
+      let all = lb_recv_vals(b, obj, raw_args)
       if m == "length" || m == "get" {
-        let n = lb_temp(b, ty)
-        let args : Array[LArg] = []
-        for v in all { args.push(AVal(v)) }
-        lb_emit(b, LSCall(n, ty, CBuiltin(ns + "." + m), args, [], false, sp))
-        return LVar(n, ty)
+        return lb_bcall(b, ty, CBuiltin(ns + "." + m), l_avals(all), sp)
       }
       if m == "copy" || m == "contains" || m == "index_of" {
         if !pir && (m == "index_of" || (m == "contains" && rt is TImmArray(_))) { lb_err(b, sp, ns + "." + m + " is not supported in Lean extraction", m); return l_unit() }
@@ -4146,40 +3831,24 @@ fn lb_builtin_method(
     TString => {
       let ov = lb_expr(b, obj)
       if m == "length" && raw_args.length() == 0 {
-        let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.length"), [AVal(ov)], [], false, sp))
-        return LVar(n, TInt)
+        return lb_bcall(b, TInt, CBuiltin("Pion.String.length"), [AVal(ov)], sp)
       }
       if m == "is_empty" && raw_args.length() == 0 { return LPure("Pion.String.is_empty", [ov], TBool) }
     }
     TStringBuilder => {
       let mutating = l_is_sb_lowerable_mutating(m)
       if mutating {
-        let pl = match lb_place(b, obj) {
-          Some(p) => p
-          None => {
-            lb_err(b, sp, "`." + m + "()` needs a mutable place receiver", "expression")
-            return l_unit()
-          }
+        let (pl, all) = match lb_mut_recv(b, obj, m, raw_args, sp) {
+          Some(r) => r
+          None => return l_unit()
         }
-        let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
-        let vs = lb_exprs(b, raw_args)
-        let all : Array[LExpr] = [cur]
-        for v in vs { all.push(v) }
-        let fn_name = if m == "reset" {
-          "Pion.StringBuilder.clear"
-        } else {
-          "Pion.StringBuilder." + m
-        }
+        let fn_name = if m == "reset" { "Pion.StringBuilder.clear" } else { "Pion.StringBuilder." + m }
         lb_place_write(b, pl, LPure(fn_name, all, TStringBuilder))
         return l_unit()
       }
       let ov = lb_expr(b, obj)
       if m == "length" {
-        let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.StringBuilder.length"), [AVal(ov)], [], false, sp))
-        return LVar(n, TInt)
+        return lb_bcall(b, TInt, CBuiltin("Pion.StringBuilder.length"), [AVal(ov)], sp)
       }
       if m == "to_string" {
         return LPure("Pion.StringBuilder.to_string", [ov], TString)
@@ -4190,45 +3859,23 @@ fn lb_builtin_method(
       let mutating = l_is_map_mutating(m)
       if mutating {
         if pir {
-          let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-          let vs = lb_exprs(b, raw_args)
-          let args : Array[LArg] = [AVal(ov2)]
-          let mut i = 0
-          while i < vs.length() {
-            let v_arg = if m == "set" && i == 1 { lb_refine_empty_init(vs[i], vt) } else { vs[i] }
-            args.push(AVal(v_arg))
-            i = i + 1
-          }
-          lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Map." + m), args, [], false, sp))
+          let all = lb_recv_vals(b, obj, raw_args)
+          if m == "set" && all.length() > 2 { all[2] = lb_refine_empty_init(all[2], vt) }
+          lb_ucall(b, "Pion.Map." + m, l_avals(all), sp)
           return l_unit()
         }
-        let pl = match lb_place(b, obj) {
-          Some(p) => p
-          None => {
-            lb_err(b, sp, "`." + m + "()` needs a mutable place receiver", "expression")
-            return l_unit()
-          }
+        let (pl, all) = match lb_mut_recv(b, obj, m, raw_args, sp) {
+          Some(r) => r
+          None => return l_unit()
         }
-        let cur0 = lb_place_read(b, pl)
-        let cur = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }
-        let vs = lb_exprs(b, raw_args)
-        let all : Array[LExpr] = [cur]
-        for v in vs { all.push(v) }
         lb_place_write(b, pl, LPure("Pion.Map." + m, all, rt))
         return l_unit()
       }
-      let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-      let vs = lb_exprs(b, raw_args)
-      let all : Array[LExpr] = [ov2]
-      for v in vs { all.push(v) }
+      let all = lb_recv_vals(b, obj, raw_args)
       if m == "length" {
-        let n = lb_temp(b, TInt)
-        lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.Map.length"), [AVal(ov2)], [], false, sp))
-        return LVar(n, TInt)
+        return lb_bcall(b, TInt, CBuiltin("Pion.Map.length"), [AVal(all[0])], sp)
       }
-      if m == "is_empty" { return LPure("Pion.Map.is_empty", [ov2], TBool) }
+      if m == "is_empty" { return LPure("Pion.Map.is_empty", [all[0]], TBool) }
       if m == "get" || m == "contains" || m == "copy" {
         return LPure("Pion.Map." + m, all, res_ty)
       }
@@ -4248,9 +3895,7 @@ fn lb_builtin_method(
         return LPure("Pion.Double." + m, [lb_expr(b, obj)], ty)
       }
       if (m == "compare" || m == "pow" || m == "atan2") && raw_args.length() == 1 {
-        let ov2 = lb_snap_for_exprs(b, lb_expr(b, obj), raw_args, 0)
-        let vs = lb_exprs(b, raw_args)
-        return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, [ov2, vs[0]], ty)
+        return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, lb_recv_vals(b, obj, raw_args), ty)
       }
       if pir && (((m == "min" || m == "max") && raw_args.length() == 1) || (m == "clamp" && raw_args.length() == 2)) {
         return lb_numeric_minmax_clamp(b, obj, m, raw_args, rt)
@@ -4262,13 +3907,9 @@ fn lb_builtin_method(
         _ => "Pion.Res"
       }
       if m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err" || m == "unwrap_or" {
-        let ov = lb_expr(b, obj)
-        let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-        let vs = lb_exprs(b, raw_args)
-        let all : Array[LExpr] = [ov2]
-        for v in vs {
-          all.push(if m == "unwrap_or" { lb_refine_empty_init(v, ty) } else { v })
-        }
+        let all = lb_recv_vals(b, obj, raw_args)
+        let mut i = 1
+        while m == "unwrap_or" && i < all.length() { all[i] = lb_refine_empty_init(all[i], ty); i = i + 1 }
         return LPure(ns + "." + m, all, ty)
       }
     }
@@ -4295,22 +3936,11 @@ fn lb_builtin_method(
           _ => false
         }
         if is_rot_ty {
-          let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-          let vs = lb_exprs(b, raw_args)
-          return LPure(l_scalar_ns(rt) + "." + m, [ov2, vs[0]], ty)
+          return LPure(l_scalar_ns(rt) + "." + m, lb_recv_vals(b, obj, raw_args), ty)
         }
       }
-      if m == "mul_hi" && raw_args.length() == 1 {
-        match rt {
-          TUInt64 => {
-            let ov = lb_expr(b, obj)
-            let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-            let vs = lb_exprs(b, raw_args)
-            return LPure("Pion.U64.mul_hi", [ov2, vs[0]], ty)
-          }
-          _ => ()
-        }
+      if m == "mul_hi" && raw_args.length() == 1 && rt is TUInt64 {
+        return LPure("Pion.U64.mul_hi", lb_recv_vals(b, obj, raw_args), ty)
       }
       if pir &&
         (((m == "min" || m == "max" || m == "compare") && raw_args.length() == 1) ||
@@ -4322,6 +3952,30 @@ fn lb_builtin_method(
   }
   lb_err(b, sp, "unsupported builtin method `" + ty_to_string(rt) + "::" + m + "`", ty_to_string(rt) + "::" + m)
   l_unit()
+}
+
+///|
+/// `[receiver, args...]` of a builtin method, left to right.
+fn lb_recv_vals(b : LB, obj : Expr, raw_args : Array[Expr]) -> Array[LExpr] {
+  let all = [lb_snap_for_exprs(b, lb_expr(b, obj), raw_args, 0)]
+  for v in lb_exprs(b, raw_args) { all.push(v) }
+  all
+}
+
+///|
+/// The receiver place of a Lean-lowered mutating builtin and `[its value, args...]`.
+fn lb_mut_recv(b : LB, obj : Expr, m : String, raw_args : Array[Expr], sp : Span) -> Option[(LPlace, Array[LExpr])] {
+  let pl = match lb_place(b, obj) {
+    Some(p) => p
+    None => {
+      lb_err(b, sp, "`." + m + "()` needs a mutable place receiver", "expression")
+      return None
+    }
+  }
+  let cur0 = lb_place_read(b, pl)
+  let all = [if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, cur0) } else { cur0 }]
+  for v in lb_exprs(b, raw_args) { all.push(v) }
+  Some((pl, all))
 }
 
 ///|
@@ -4592,7 +4246,7 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
         LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: if rel.length() == 0 { else_c } else { l_else_releasing(else_c, rel, b.scopes.length()) }, span: EMPTY_SPAN, or_group: 0 },
       ]
       lb_match_arms(b, sv, st, arms, 0, dest, ty)
-      return lb_scoped(b, mark, if want { Some(LVar(dest, ty)) } else { None }, ty).unwrap_or(l_unit())
+      return lb_scoped(b, mark, l_dest_tail(dest, ty), ty).unwrap_or(l_unit())
     }
     _ => ()
   }
@@ -4706,57 +4360,20 @@ fn lb_pat_into(b : LB, p : Pattern, st : Ty, checks : Array[LExpr]) -> LPat {
       LPVar(v, st)
     }
     PBool(v, _) => LPBool(v)
-    PInt(s, _) => {
-      let v = lb_temp(b, st)
-      checks.push(LBin("==", LVar(v, st), LLit(l_lit_kind(st), l_int_text(s, st, false), st), st))
-      LPVar(v, st)
-    }
+    PInt(s, _) => lb_pat_check(b, st, LLit(l_lit_kind(st), l_int_text(s, st, false), st), checks)
     PString(s, sp) => {
       if !b.g.pir_mode && !str_is_valid_utf8(s) {
         lb_err(b, sp, "non-UTF-8 raw byte escape (`\\x80`..`\\xFF`) in string pattern is not extractable", "string pattern")
       }
-      let v = lb_temp(b, st)
-      checks.push(LBin("==", LVar(v, st), LLit("string", s, TString), st))
-      LPVar(v, st)
+      lb_pat_check(b, st, LLit("string", s, TString), checks)
     }
     PChar(s, _) => {
-      let v = lb_temp(b, st)
-      let lit = match st {
-        TByte => LLit("byte", qbe_parse_char_lit(s).to_string(), TByte)
-        _ => LLit("char", qbe_parse_char_lit(s).to_string(), TChar)
-      }
-      checks.push(LBin("==", LVar(v, st), lit, st))
-      LPVar(v, st)
+      let (kind, lt) = if st is TByte { ("byte", TByte) } else { ("char", TChar) }
+      lb_pat_check(b, st, LLit(kind, qbe_parse_char_lit(s).to_string(), lt), checks)
     }
     PVariant(pat_enum, vname, subs, explicit_ctor, sp) => {
-      match rm_get(b.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) {
-        Some(ckey) => {
-          let (cq, cn) = if has_qual_sep(ckey) {
-            qual_pair(ckey)
-          } else {
-            ("", ckey)
-          }
-          match lb_const_item_canon(b, cq, cn) {
-            Some(ce) => {
-              let v = lb_temp(b, st)
-              checks.push(LBin("==", LVar(v, st), ce, st))
-              return LPVar(v, st)
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
-      if !explicit_ctor && subs.length() == 0 && starts_with_str(pat_enum, "@canon:") {
-        let cq = slice_str(pat_enum, 7, pat_enum.length())
-        match lb_const_item_canon(b, cq, vname) {
-          Some(ce) => {
-            let v = lb_temp(b, st)
-            checks.push(LBin("==", LVar(v, st), ce, st))
-            return LPVar(v, st)
-          }
-          None => ()
-        }
+      if l_pat_const(b, pat_enum, vname, subs, explicit_ctor, sp) is Some((cq, cn)) && lb_const_item_canon(b, cq, cn) is Some(ce) {
+        return lb_pat_check(b, st, ce, checks)
       }
       match lb_variant_tys(b, st, vname) {
         Some((ek, tys)) => {
@@ -4798,6 +4415,14 @@ fn lb_pat_into(b : LB, p : Pattern, st : Ty, checks : Array[LExpr]) -> LPat {
 }
 
 ///|
+/// A fresh binder for a literal / constant sub-pattern, checked `== lit`.
+fn lb_pat_check(b : LB, st : Ty, lit : LExpr, checks : Array[LExpr]) -> LPat {
+  let v = lb_temp(b, st)
+  checks.push(LBin("==", LVar(v, st), lit, st))
+  LPVar(v, st)
+}
+
+///|
 /// Pure predicate matching `lb_const_item_canon`: whether `(canon_pkg, n)`
 /// refers to a top-level constant in the extraction graph without mutating it.
 fn l_const_exists_canon(b : LB, canon_pkg : String, n : String) -> Bool {
@@ -4813,27 +4438,18 @@ fn l_const_exists_canon(b : LB, canon_pkg : String, n : String) -> Bool {
 }
 
 ///|
-fn l_pat_is_const(b : LB, pat_enum : String, vname : String, subs : Array[Pattern], explicit_ctor : Bool, sp : Span) -> Bool {
-  match rm_get(b.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) {
-    Some(ckey) => {
-      let (cq, cn) = if has_qual_sep(ckey) {
-        qual_pair(ckey)
-      } else {
-        ("", ckey)
-      }
-      if l_const_exists_canon(b, cq, cn) {
-        return true
-      }
-    }
-    None => ()
+/// The `(package, name)` of the constant a variant-shaped pattern names, if
+/// any: the checker's resolution first, then a payload-less `@canon:` path.
+fn l_pat_const(b : LB, pat_enum : String, vname : String, subs : Array[Pattern], explicit_ctor : Bool, sp : Span) -> Option[(String, String)] {
+  if rm_get(b.tc.resolved_method_calls, sp, RM_TAG_PAT_CONST) is Some(ckey) {
+    let (cq, cn) = if has_qual_sep(ckey) { qual_pair(ckey) } else { ("", ckey) }
+    if l_const_exists_canon(b, cq, cn) { return Some((cq, cn)) }
   }
   if !explicit_ctor && subs.length() == 0 && starts_with_str(pat_enum, "@canon:") {
     let cq = slice_str(pat_enum, 7, pat_enum.length())
-    if l_const_exists_canon(b, cq, vname) {
-      return true
-    }
+    if l_const_exists_canon(b, cq, vname) { return Some((cq, vname)) }
   }
-  false
+  None
 }
 
 ///|
@@ -4841,7 +4457,7 @@ fn l_pat_simple(b : LB, p : Pattern) -> Bool {
   match p {
     PInt(_, _) | PString(_, _) | PChar(_, _) => false
     PVariant(pat_enum, vname, subs, explicit_ctor, sp) => {
-      if l_pat_is_const(b, pat_enum, vname, subs, explicit_ctor, sp) {
+      if l_pat_const(b, pat_enum, vname, subs, explicit_ctor, sp) is Some(_) {
         return false
       }
       for sub in subs {
@@ -4959,81 +4575,27 @@ fn l_lpat_is_wild_or_var(p : LPat) -> Bool {
 }
 
 ///|
-fn l_concat_tys(a : Array[Ty], b : Array[Ty], b_from : Int) -> Array[Ty] {
-  let out : Array[Ty] = []
-  let mut i = 0
-  while i < a.length() {
-    out.push(a[i])
-    i = i + 1
-  }
-  i = b_from
-  while i < b.length() {
-    out.push(b[i])
-    i = i + 1
-  }
+/// `a ++ b[b_from..]`.
+fn l_concat[T](a : Array[T], b : Array[T], b_from : Int) -> Array[T] {
+  let out : Array[T] = []
+  for x in a { out.push(x) }
+  let mut i = b_from
+  while i < b.length() { out.push(b[i]); i = i + 1 }
   out
 }
 
 ///|
-fn l_concat_lpats(a : Array[LPat], b : Array[LPat], b_from : Int) -> Array[LPat] {
-  let out : Array[LPat] = []
-  let mut i = 0
-  while i < a.length() {
-    out.push(a[i])
-    i = i + 1
-  }
-  i = b_from
-  while i < b.length() {
-    out.push(b[i])
-    i = i + 1
-  }
-  out
-}
-
-///|
-fn l_wild_lpats(n : Int) -> Array[LPat] {
-  let out : Array[LPat] = []
-  let mut i = 0
-  while i < n {
-    out.push(LPWild)
-    i = i + 1
-  }
-  out
-}
-
-///|
-fn l_spec_rows_ctor(rows : Array[Array[LPat]], ek : String, vn : String, arity : Int) -> Array[Array[LPat]] {
+/// The rows specialized by constructor `ek.vn` (a tuple when `ek` is empty) of
+/// `arity` fields: its own fields or wildcards spliced in place of the head.
+fn l_spec_rows(rows : Array[Array[LPat]], ek : String, vn : String, arity : Int) -> Array[Array[LPat]] {
   let out : Array[Array[LPat]] = []
   for r in rows {
-    match l_lpat_ctor_name(r[0]) {
-      Some((rek, rvn, rps)) =>
-        if rek == ek && rvn == vn {
-          let head = if rps.length() == arity { rps } else { l_wild_lpats(arity) }
-          out.push(l_concat_lpats(head, r, 1))
-        }
-      None =>
-        if l_lpat_is_wild_or_var(r[0]) {
-          out.push(l_concat_lpats(l_wild_lpats(arity), r, 1))
-        }
+    let head : Option[Array[LPat]] = match (r[0], l_lpat_ctor_name(r[0])) {
+      (LPTuple(rps), _) if ek == "" => Some(rps)
+      (_, Some((rek, rvn, rps))) if ek != "" && rek == ek && rvn == vn => Some(rps)
+      (p, _) => if l_lpat_is_wild_or_var(p) { Some([]) } else { None }
     }
-  }
-  out
-}
-
-///|
-fn l_spec_rows_tuple(rows : Array[Array[LPat]], arity : Int) -> Array[Array[LPat]] {
-  let out : Array[Array[LPat]] = []
-  for r in rows {
-    match r[0] {
-      LPTuple(rps) => {
-        let head = if rps.length() == arity { rps } else { l_wild_lpats(arity) }
-        out.push(l_concat_lpats(head, r, 1))
-      }
-      _ =>
-        if l_lpat_is_wild_or_var(r[0]) {
-          out.push(l_concat_lpats(l_wild_lpats(arity), r, 1))
-        }
-    }
+    if head is Some(h) { out.push(l_concat(if h.length() == arity { h } else { Array::make(arity, LPWild) }, r, 1)) }
   }
   out
 }
@@ -5043,7 +4605,7 @@ fn l_default_rows(rows : Array[Array[LPat]]) -> Array[Array[LPat]] {
   let out : Array[Array[LPat]] = []
   for r in rows {
     if l_lpat_is_wild_or_var(r[0]) {
-      out.push(l_concat_lpats([], r, 1))
+      out.push(l_concat([], r, 1))
     }
   }
   out
@@ -5057,34 +4619,19 @@ fn l_lpat_subsumes(b : LB, q : LPat, p : LPat) -> Bool {
   }
   match (q, p) {
     (LPBool(a), LPBool(c)) => a == c
-    (LPCtor(ek1, v1, ps1), LPCtor(ek2, v2, ps2)) => {
-      if ek1 != ek2 || v1 != v2 || ps1.length() != ps2.length() {
-        return false
-      }
-      let mut i = 0
-      while i < ps1.length() {
-        if !l_lpat_subsumes(b, ps1[i], ps2[i]) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
-    (LPTuple(ps1), LPTuple(ps2)) => {
-      if ps1.length() != ps2.length() {
-        return false
-      }
-      let mut i = 0
-      while i < ps1.length() {
-        if !l_lpat_subsumes(b, ps1[i], ps2[i]) {
-          return false
-        }
-        i = i + 1
-      }
-      true
-    }
+    (LPCtor(ek1, v1, ps1), LPCtor(ek2, v2, ps2)) =>
+      ek1 == ek2 && v1 == v2 && ps1.length() == ps2.length() && l_lpats_subsume(b, ps1, ps2)
+    (LPTuple(ps1), LPTuple(ps2)) => ps1.length() == ps2.length() && l_lpats_subsume(b, ps1, ps2)
     _ => false
   }
+}
+
+///|
+/// Whether each `qs[i]` subsumes `ps[i]`.
+fn l_lpats_subsume(b : LB, qs : Array[LPat], ps : Array[LPat]) -> Bool {
+  let mut i = 0
+  while i < ps.length() { if !l_lpat_subsumes(b, qs[i], ps[i]) { return false }; i = i + 1 }
+  true
 }
 
 ///|
@@ -5103,22 +4650,8 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
   // Short-circuit immediately when any existing row already subsumes `vec`
   // (including an all-wildcard row), avoiding exponential splitting over
   // remaining columns.
-  let mut sri = 0
-  while sri < rows.length() {
-    let r = rows[sri]
-    let mut sub = true
-    let mut sci = 0
-    while sci < vec.length() {
-      if !l_lpat_subsumes(b, r[sci], vec[sci]) {
-        sub = false
-        break
-      }
-      sci = sci + 1
-    }
-    if sub {
-      return false
-    }
-    sri = sri + 1
+  for r in rows {
+    if l_lpats_subsume(b, r, vec) { return false }
   }
   let t0 = tys[0]
   let p0 = vec[0]
@@ -5126,31 +4659,21 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
     TTuple(etys) => {
       let arity = etys.length()
       let phead = match p0 {
-        LPTuple(ps) => if ps.length() == arity { ps } else { l_wild_lpats(arity) }
-        _ => l_wild_lpats(arity)
+        LPTuple(ps) if ps.length() == arity => ps
+        _ => Array::make(arity, LPWild)
       }
-      return l_matrix_useful(
-        b,
-        l_concat_tys(etys, tys, 1),
-        l_spec_rows_tuple(rows, arity),
-        l_concat_lpats(phead, vec, 1),
-      )
+      return l_matrix_useful(b, l_concat(etys, tys, 1), l_spec_rows(rows, "", "", arity), l_concat(phead, vec, 1))
     }
     _ => ()
   }
   match l_lpat_ctor_name(p0) {
     Some((ek, vn, ps)) => {
       let arity = ps.length()
-      let srows = l_spec_rows_ctor(rows, ek, vn, arity)
+      let srows = l_spec_rows(rows, ek, vn, arity)
       if srows.length() == 0 { return true }
       let arg_tys = if arity == 0 { [] } else { l_type_ctor_field_tys(b, t0, ek, vn) }
-      let atys = if arg_tys.length() == arity { arg_tys } else {
-        let fill : Array[Ty] = []
-        let mut fi = 0
-        while fi < arity { fill.push(TError); fi = fi + 1 }
-        fill
-      }
-      return l_matrix_useful(b, l_concat_tys(atys, tys, 1), srows, l_concat_lpats(ps, vec, 1))
+      let atys = if arg_tys.length() == arity { arg_tys } else { Array::make(arity, TError) }
+      return l_matrix_useful(b, l_concat(atys, tys, 1), srows, l_concat(ps, vec, 1))
     }
     None => ()
   }
@@ -5164,8 +4687,7 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
       match lg_enum(b.g, gname) {
         Some(ei) if ei.variants.length() > 0 && rows.length() >= ei.variants.length() => {
           let ns : Array[(String, String)] = []
-          let mut ci = 0
-          while ci < ei.variants.length() { ns.push((gname, ei.variants[ci].name)); ci = ci + 1 }
+          for v in ei.variants { ns.push((gname, v.name)) }
           ns
         }
         _ => []
@@ -5195,8 +4717,8 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
         let (cek, cvn) = ctor_names[ci]
         let ctys = l_type_ctor_field_tys(b, t0, cek, cvn)
         let arity = ctys.length()
-        let srows = l_spec_rows_ctor(rows, cek, cvn, arity)
-        if l_matrix_useful(b, l_concat_tys(ctys, tys, 1), srows, l_concat_lpats(l_wild_lpats(arity), vec, 1)) {
+        let srows = l_spec_rows(rows, cek, cvn, arity)
+        if l_matrix_useful(b, l_concat(ctys, tys, 1), srows, l_concat(Array::make(arity, LPWild), vec, 1)) {
           return true
         }
         ci = ci + 1
@@ -5204,7 +4726,7 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
       return false
     }
   }
-  l_matrix_useful(b, l_concat_tys([], tys, 1), l_default_rows(rows), l_concat_lpats([], vec, 1))
+  l_matrix_useful(b, l_concat([], tys, 1), l_default_rows(rows), l_concat([], vec, 1))
 }
 
 ///|
@@ -5216,22 +4738,17 @@ fn l_pat_rename_vars(p : LPat, ren : Map[String, String]) -> LPat {
         Some(rep) => LPVar(rep, t)
         None => p
       }
-    LPCtor(ek, vn, subs) => {
-      let out : Array[LPat] = []
-      for sub in subs { out.push(l_pat_rename_vars(sub, ren)) }
-      LPCtor(ek, vn, out)
-    }
-    LPTuple(subs) => {
-      let out : Array[LPat] = []
-      for sub in subs { out.push(l_pat_rename_vars(sub, ren)) }
-      LPTuple(out)
-    }
-    LPOr(subs) => {
-      let out : Array[LPat] = []
-      for sub in subs { out.push(l_pat_rename_vars(sub, ren)) }
-      LPOr(out)
-    }
+    LPCtor(ek, vn, subs) => LPCtor(ek, vn, l_pats_rename_vars(subs, ren))
+    LPTuple(subs) => LPTuple(l_pats_rename_vars(subs, ren))
+    LPOr(subs) => LPOr(l_pats_rename_vars(subs, ren))
   }
+}
+
+///|
+fn l_pats_rename_vars(ps : Array[LPat], ren : Map[String, String]) -> Array[LPat] {
+  let out : Array[LPat] = []
+  for sub in ps { out.push(l_pat_rename_vars(sub, ren)) }
+  out
 }
 
 ///|
@@ -5442,20 +4959,7 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
           li = li + 1
         }
         if !any_irref {
-          let body = lb_code_block(b, arm.code, ty)
-          let arm_block0 = lb_close(b, None)
-          lb_pop_scope(b)
-          let arm_block = l_concat_block(arm_block0.stmts, body)
-          let lp_comb = LPOr(lps)
-          if any_covers {
-            lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp_comb, body: arm_block }], dest, ty))
-          } else {
-            lb_open(b)
-            let rest_dest = if want { lb_temp(b, ty) } else { "" }
-            lb_match_arms(b, sv, st, arms, next_from, rest_dest, ty)
-            let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
-            lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp_comb, body: arm_block }, LArm::{ pat: LPWild, body: rest }], dest, ty))
-          }
+          lb_emit_arm_then_rest(b, sv, st, arms, next_from, LPOr(lps), any_covers, arm.code, dest, ty)
           return
         }
       }
@@ -5488,42 +4992,19 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
         // `arm.code` sees any `is`-pattern bindings introduced by `gx`, while
         // `rest` is still emitted exactly once outside `lb_cond_branch`.
         let res_ty = if want { TOption(ty) } else { TBool }
-        let miss_val = if want { LCtor("Option", "None", [], res_ty) } else { l_bool(false) }
-        let mres = if checks.length() > 0 {
-          let mtmp = lb_temp(b, res_ty)
-          lb_open(b)
-          let gv = lb_cond_branch(b, gx, LCWrapSome(arm.code, ty), LCValue(miss_val), res_ty)
-          let gblk = lb_close(b, Some(gv))
-          lb_emit(b, LSIf(l_and_all(checks), gblk, LBlock::{ stmts: [], tail: Some(miss_val) }, mtmp, res_ty))
-          LVar(mtmp, res_ty)
-        } else {
-          lb_cond_branch(b, gx, LCWrapSome(arm.code, ty), LCValue(miss_val), res_ty)
-        }
+        let mres = lb_guard_val(b, gx, arm.code, checks, res_ty, ty)
         let pre = lb_close(b, None)
         lb_pop_scope(b)
-        lb_open(b)
-        let rest_dest = if want { lb_temp(b, ty) } else { "" }
-        lb_match_arms(b, sv, st, arms, from + 1, rest_dest, ty)
-        let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
+        let rest = lb_rest_block(b, sv, st, arms, from + 1, ty)
         l_inline_block(b, pre, "", ty)
-        if want {
-          let mv = lb_temp(b, ty)
-          let some_arm = LArm::{ pat: LPCtor("Option", "Some", [LPVar(mv, ty)]), body: LBlock::{ stmts: [], tail: Some(LVar(mv, ty)) } }
-          let none_arm = LArm::{ pat: LPCtor("Option", "None", []), body: rest }
-          lb_emit(b, LSMatch(mres, res_ty, [some_arm, none_arm], dest, ty))
-        } else {
-          lb_emit(b, LSIf(mres, LBlock::{ stmts: [], tail: None }, rest, "", TUnit))
-        }
+        lb_emit_opt_dispatch(b, mres, res_ty, rest, dest, ty)
       }
       None => {
         let body = lb_code_block(b, arm.code, ty)
         if checks.length() > 0 {
           let pre = lb_close(b, None)
           lb_pop_scope(b)
-          lb_open(b)
-          let rest_dest = if want { lb_temp(b, ty) } else { "" }
-          lb_match_arms(b, sv, st, arms, from + 1, rest_dest, ty)
-          let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
+          let rest = lb_rest_block(b, sv, st, arms, from + 1, ty)
           l_inline_block(b, pre, "", ty)
           lb_emit(b, LSIf(l_and_all(checks), body, rest, dest, ty))
         } else {
@@ -5537,19 +5018,7 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
     return
   }
   if !has_cond {
-    let body = lb_code_block(b, arm.code, ty)
-    let arm_block0 = lb_close(b, None)
-    lb_pop_scope(b)
-    let arm_block = l_concat_block(arm_block0.stmts, body)
-    if covers_all {
-      lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp, body: arm_block }], dest, ty))
-    } else {
-      lb_open(b)
-      let rest_dest = if want { lb_temp(b, ty) } else { "" }
-      lb_match_arms(b, sv, st, arms, from + 1, rest_dest, ty)
-      let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
-      lb_emit(b, LSMatch(sv, st, [LArm::{ pat: lp, body: arm_block }, LArm::{ pat: LPWild, body: rest }], dest, ty))
-    }
+    lb_emit_arm_then_rest(b, sv, st, arms, from + 1, lp, covers_all, arm.code, dest, ty)
     return
   }
   // Refutable pattern + checks/guard: evaluate arm to `Option[ty]` (or `Bool`
@@ -5558,17 +5027,7 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
   let miss_val = if want { LCtor("Option", "None", [], res_ty) } else { l_bool(false) }
   let miss_blk = LBlock::{ stmts: [], tail: Some(miss_val) }
   let inner_val : LExpr = match arm.guard_e {
-    Some(gx) =>
-      if checks.length() > 0 {
-        let inner_dest = lb_temp(b, res_ty)
-        lb_open(b)
-        let gv = lb_cond_branch(b, gx, LCWrapSome(arm.code, ty), LCValue(miss_val), res_ty)
-        let gblk = lb_close(b, Some(gv))
-        lb_emit(b, LSIf(l_and_all(checks), gblk, miss_blk, inner_dest, res_ty))
-        LVar(inner_dest, res_ty)
-      } else {
-        lb_cond_branch(b, gx, LCWrapSome(arm.code, ty), LCValue(miss_val), res_ty)
-      }
+    Some(gx) => lb_guard_val(b, gx, arm.code, checks, res_ty, ty)
     None => {
       let body = lb_code_block(b, arm.code, ty)
       let inner_dest = lb_temp(b, res_ty)
@@ -5589,10 +5048,7 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
   }
   let arm_block0 = lb_close(b, None)
   lb_pop_scope(b)
-  lb_open(b)
-  let rest_dest = if want { lb_temp(b, ty) } else { "" }
-  lb_match_arms(b, sv, st, arms, from + 1, rest_dest, ty)
-  let rest = lb_close(b, if want { Some(LVar(rest_dest, ty)) } else { None })
+  let rest = lb_rest_block(b, sv, st, arms, from + 1, ty)
   let arm_block = LBlock::{ stmts: arm_block0.stmts, tail: Some(inner_val) }
   let mres = lb_temp(b, res_ty)
   let guard_arms = if covers_all {
@@ -5601,14 +5057,77 @@ fn lb_match_arms(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, d
     [LArm::{ pat: lp, body: arm_block }, LArm::{ pat: LPWild, body: miss_blk }]
   }
   lb_emit(b, LSMatch(sv, st, guard_arms, mres, res_ty))
-  if want {
-    let mv = lb_temp(b, ty)
-    let some_arm = LArm::{ pat: LPCtor("Option", "Some", [LPVar(mv, ty)]), body: LBlock::{ stmts: [], tail: Some(LVar(mv, ty)) } }
-    let none_arm = LArm::{ pat: LPCtor("Option", "None", []), body: rest }
-    lb_emit(b, LSMatch(LVar(mres, res_ty), res_ty, [some_arm, none_arm], dest, ty))
+  lb_emit_opt_dispatch(b, LVar(mres, res_ty), res_ty, rest, dest, ty)
+}
+
+///|
+/// Lowers the fallback `arms[from..]` into a block of its own (value as tail).
+fn lb_rest_block(b : LB, sv : LExpr, st : Ty, arms : Array[LMArm], from : Int, ty : Ty) -> LBlock {
+  lb_open(b)
+  let rest_dest = if l_wants_value(ty) { lb_temp(b, ty) } else { "" }
+  lb_match_arms(b, sv, st, arms, from, rest_dest, ty)
+  lb_close(b, l_dest_tail(rest_dest, ty))
+}
+
+///|
+/// `Some(LVar(dest))` for a value destination, `None` for none (`""`).
+fn l_dest_tail(dest : String, ty : Ty) -> Option[LExpr] {
+  if dest == "" { None } else { Some(LVar(dest, ty)) }
+}
+
+///|
+/// Closes the open arm block (`code` lowered after its pattern prelude) and
+/// matches it against `lp`, falling back to `arms[next..]` unless `lp` covers all.
+fn lb_emit_arm_then_rest(
+  b : LB,
+  sv : LExpr,
+  st : Ty,
+  arms : Array[LMArm],
+  next : Int,
+  lp : LPat,
+  covers : Bool,
+  code : LCode,
+  dest : String,
+  ty : Ty,
+) -> Unit {
+  let body = lb_code_block(b, code, ty)
+  let arm_block0 = lb_close(b, None)
+  lb_pop_scope(b)
+  let arm = LArm::{ pat: lp, body: l_concat_block(arm_block0.stmts, body) }
+  if covers {
+    lb_emit(b, LSMatch(sv, st, [arm], dest, ty))
   } else {
-    lb_emit(b, LSIf(LVar(mres, TBool), LBlock::{ stmts: [], tail: None }, rest, "", TUnit))
+    let rest = lb_rest_block(b, sv, st, arms, next, ty)
+    lb_emit(b, LSMatch(sv, st, [arm, LArm::{ pat: LPWild, body: rest }], dest, ty))
   }
+}
+
+///|
+/// An arm guard `gx` (after pattern `checks`) as `Some(arm value)` / `None`
+/// (`true` / `false` for `Unit`), so the fallback is emitted only once.
+fn lb_guard_val(b : LB, gx : Expr, code : LCode, checks : Array[LExpr], res_ty : Ty, ty : Ty) -> LExpr {
+  let miss_val = if l_wants_value(ty) { LCtor("Option", "None", [], res_ty) } else { l_bool(false) }
+  if checks.length() == 0 {
+    return lb_cond_branch(b, gx, LCWrapSome(code, ty), LCValue(miss_val), res_ty)
+  }
+  let tmp = lb_temp(b, res_ty)
+  lb_open(b)
+  let gv = lb_cond_branch(b, gx, LCWrapSome(code, ty), LCValue(miss_val), res_ty)
+  let gblk = lb_close(b, Some(gv))
+  lb_emit(b, LSIf(l_and_all(checks), gblk, LBlock::{ stmts: [], tail: Some(miss_val) }, tmp, res_ty))
+  LVar(tmp, res_ty)
+}
+
+///|
+/// `match mres { Some(v) => v, None => rest }` into `dest` (`if !mres { rest }` for `Unit`).
+fn lb_emit_opt_dispatch(b : LB, mres : LExpr, res_ty : Ty, rest : LBlock, dest : String, ty : Ty) -> Unit {
+  if !l_wants_value(ty) {
+    lb_emit(b, LSIf(mres, LBlock::{ stmts: [], tail: None }, rest, "", TUnit))
+    return
+  }
+  let mv = lb_temp(b, ty)
+  let some_arm = LArm::{ pat: LPCtor("Option", "Some", [LPVar(mv, ty)]), body: LBlock::{ stmts: [], tail: Some(LVar(mv, ty)) } }
+  lb_emit(b, LSMatch(mres, res_ty, [some_arm, LArm::{ pat: LPCtor("Option", "None", []), body: rest }], dest, ty))
 }
 
 ///|
@@ -5729,7 +5248,7 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
   let dest = if want { lb_temp(b, ty) } else { "" }
   let mark = lb_cur(b).length()
   lb_match_arms(b, sv, st, marms, 0, dest, ty)
-  lb_scoped(b, mark, if want { Some(LVar(dest, ty)) } else { None }, ty).unwrap_or(l_unit())
+  lb_scoped(b, mark, l_dest_tail(dest, ty), ty).unwrap_or(l_unit())
 }
 
 ///|
@@ -5971,14 +5490,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         None => lb_err(b, sp, "unsupported compound assignment target", "expression")
       }
     SWhile(cond, body, _) => {
-      lb_open(b)
-      b.preludes.push(PNone)
-      lb_push_scope(b)
+      lb_loop_open(b, PNone)
       let _ = lb_cond_branch(b, cond, LCLoopBody(body), LCBreak, TUnit)
-      lb_pop_scope(b)
-      let _ = b.preludes.pop()
-      let lbody = lb_close(b, None)
-      lb_emit(b, LSLoop(lbody))
+      lb_loop_end(b)
     }
     SBenchLoop(body, sp) =>
       if pir {
@@ -5990,48 +5504,31 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
           Some(n) => LVar(n, TInt64)
           None => l_int_lit(1, TInt64)
         }
-        let t0 = lb_temp(b, TInt64)
-        lb_emit(b, LSCall(t0, TInt64, CBuiltin("Pion.Bench.begin"), [AVal(pw)], [], false, sp))
-        let ctr = lb_fresh(b, "__bi")
-        b.var_tys.set(ctr, TInt64)
-        lb_emit(b, LSLet(ctr, TInt64, l_int_lit(0, TInt64)))
-        lb_open(b)
-        b.preludes.push(PIncr(ctr, TInt64))
-        lb_push_scope(b)
+        let t0 = lb_bcall(b, TInt64, CBuiltin("Pion.Bench.begin"), [AVal(pw)], sp)
+        let ctr = lb_let_fresh(b, "__bi", TInt64, l_int_lit(0, TInt64))
+        lb_loop_open(b, PIncr(ctr, TInt64))
         lb_open(b)
         lb_push_scope(b)
         match lb_stmts(b, body, 0, true) {
-          Some(bv) if l_wants_value(l_expr_ty(bv)) =>
-            lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.BlackBox"), [AVal(bv)], [], false, sp))
+          Some(bv) if l_wants_value(l_expr_ty(bv)) => lb_ucall(b, "Pion.BlackBox", [AVal(bv)], sp)
           _ => ()
         }
-        lb_emit_prelude(b)
-        lb_pop_scope(b)
-        let tb = lb_close(b, None)
-        lb_emit(b, LSIf(LBin("<", LVar(ctr, TInt64), iters, TInt64), tb, LBlock::{ stmts: [LSBreak], tail: None }, "", TUnit))
-        lb_pop_scope(b)
-        let _ = b.preludes.pop()
-        let lbody = lb_close(b, None)
-        lb_emit(b, LSLoop(lbody))
-        lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Bench.end"), [AVal(LVar(t0, TInt64)), AVal(pw)], [], false, sp))
+        lb_emit(b, LSIf(LBin("<", LVar(ctr, TInt64), iters, TInt64), lb_loop_body_end(b), l_break_block(), "", TUnit))
+        lb_loop_end(b)
+        lb_ucall(b, "Pion.Bench.end", [AVal(t0), AVal(pw)], sp)
       } else {
         lb_err(b, sp, "`bench_loop` is not supported in `#verify` / Lean extraction", "bench_loop")
       }
     SFor(init, cond, step, body, _) => {
       lb_push_scope(b)
       lb_stmt(b, init)
-      lb_open(b)
-      b.preludes.push(PStep(step, b.scopes.length()))
-      lb_push_scope(b)
+      lb_loop_open(b, PStep(step, b.scopes.length()))
       // C-style `for` conditions are checked as plain expressions: `is` pattern
       // bindings inside `cond` do not extend into the loop body.
       let cv = lb_cond_expr(b, cond)
       let tb = lb_code_block(b, LCLoopBody(body), TUnit)
-      lb_emit(b, LSIf(cv, tb, LBlock::{ stmts: [LSBreak], tail: None }, "", TUnit))
-      lb_pop_scope(b)
-      let _ = b.preludes.pop()
-      let lbody = lb_close(b, None)
-      lb_emit(b, LSLoop(lbody))
+      lb_emit(b, LSIf(cv, tb, l_break_block(), "", TUnit))
+      lb_loop_end(b)
       lb_pop_scope(b)
     }
     SForRange(var, start, end, inclusive, body, _) => {
@@ -6044,26 +5541,16 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let ev = lb_snapshot(b, lb_expr(b, end))
       lb_push_scope(b)
       let sep = pir && var != "_" && qbe_stmts_has_nested_clo_or_conc(body)
-      let ctr = if sep {
-        let c = lb_fresh(b, "__ri")
-        b.var_tys.set(c, ty)
-        c
-      } else {
-        lb_declare(b, var, ty)
-      }
+      let ctr = if sep { lb_fresh_var(b, "__ri", ty) } else { lb_declare(b, var, ty) }
       lb_emit(b, LSLet(ctr, ty, sv))
       let (cond, prelude) = if inclusive {
         // `a..=b` never computes `b + 1` (no overflow at `MAX`).
-        let done = lb_fresh(b, "__done")
-        b.var_tys.set(done, TBool)
-        lb_emit(b, LSLet(done, TBool, LBin(">", LVar(ctr, ty), ev, ty)))
+        let done = lb_let_fresh(b, "__done", TBool, LBin(">", LVar(ctr, ty), ev, ty))
         (LUn("!", LVar(done, TBool), TBool), PIncrIncl(ctr, ev, done, ty))
       } else {
         (LBin("<", LVar(ctr, ty), ev, ty), PIncr(ctr, ty))
       }
-      lb_open(b)
-      b.preludes.push(prelude)
-      lb_push_scope(b)
+      lb_loop_open(b, prelude)
       lb_open(b)
       lb_push_scope(b)
       if sep {
@@ -6071,14 +5558,8 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         lb_emit(b, LSLet(iv, ty, LVar(ctr, ty)))
       }
       let _ = lb_stmts(b, body, 0, false)
-      lb_emit_prelude(b)
-      lb_pop_scope(b)
-      let tb = lb_close(b, None)
-      lb_emit(b, LSIf(cond, tb, LBlock::{ stmts: [LSBreak], tail: None }, "", TUnit))
-      lb_pop_scope(b)
-      let _ = b.preludes.pop()
-      let lbody = lb_close(b, None)
-      lb_emit(b, LSLoop(lbody))
+      lb_emit(b, LSIf(cond, lb_loop_body_end(b), l_break_block(), "", TUnit))
+      lb_loop_end(b)
       lb_pop_scope(b)
     }
     SForIn(idx_name, var_name, iter, body, sp) => {
@@ -6094,14 +5575,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         }
       }
       let ns = l_container_ns(at)
-      let ii = lb_fresh(b, "__i")
-      b.var_tys.set(ii, TInt)
-      lb_emit(b, LSLet(ii, TInt, l_int_lit(0, TInt)))
-      let nn = lb_temp(b, TInt)
-      lb_emit(b, LSCall(nn, TInt, CBuiltin(ns + ".length"), [AVal(av)], [], false, EMPTY_SPAN))
-      lb_open(b)
-      b.preludes.push(PIdx(ii))
-      lb_push_scope(b)
+      let ii = lb_let_fresh(b, "__i", TInt, l_int_lit(0, TInt))
+      let nv = lb_bcall(b, TInt, CBuiltin(ns + ".length"), [AVal(av)], EMPTY_SPAN)
+      lb_loop_open(b, PIdx(ii))
       lb_open(b)
       lb_push_scope(b)
       let xv = lb_declare(b, var_name, et)
@@ -6114,14 +5590,8 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         lb_emit(b, LSLet(kv, TInt, LVar(ii, TInt)))
       }
       let _ = lb_stmts(b, body, 0, false)
-      lb_emit_prelude(b)
-      lb_pop_scope(b)
-      let tb = lb_close(b, None)
-      lb_emit(b, LSIf(LBin("<", LVar(ii, TInt), LVar(nn, TInt), TInt), tb, LBlock::{ stmts: [LSBreak], tail: None }, "", TUnit))
-      lb_pop_scope(b)
-      let _ = b.preludes.pop()
-      let lbody = lb_close(b, None)
-      lb_emit(b, LSLoop(lbody))
+      lb_emit(b, LSIf(LBin("<", LVar(ii, TInt), nv, TInt), lb_loop_body_end(b), l_break_block(), "", TUnit))
+      lb_loop_end(b)
     }
     SReturn(e, _) => {
       let v = match e {
@@ -6144,19 +5614,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         if b.g.pir_release {
           return
         }
-        match msg {
-          EString(s, _) => {
-            let c = lb_expr(b, cond)
-            lb_emit(b, LSAssert(c, s, sp))
-          }
-          _ => {
-            let vs = lb_exprs(b, [cond, msg])
-            lb_emit(
-              b,
-              LSCall("", TUnit, CBuiltin("Pion.DebugAssert"), [AVal(vs[0]), AVal(vs[1])], [], false, sp),
-            )
-          }
-        }
+        lb_debug_assert(b, cond, msg, sp)
         return
       }
       let c = lb_expr(b, cond)
@@ -6166,6 +5624,44 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let _ = lb_expr(b, e)
     }
     SGuard(_, _, _) => ()
+  }
+}
+
+///|
+/// Opens a loop block and scope with `p` as its `continue` prelude.
+fn lb_loop_open(b : LB, p : LPrelude) -> Unit {
+  lb_open(b)
+  b.preludes.push(p)
+  lb_push_scope(b)
+}
+
+///|
+/// Ends a loop body opened inside `lb_loop_open`: runs the prelude and closes it.
+fn lb_loop_body_end(b : LB) -> LBlock {
+  lb_emit_prelude(b)
+  lb_pop_scope(b)
+  lb_close(b, None)
+}
+
+///|
+/// Closes the loop opened by `lb_loop_open` and emits it.
+fn lb_loop_end(b : LB) -> Unit {
+  lb_pop_scope(b)
+  let _ = b.preludes.pop()
+  lb_emit(b, LSLoop(lb_close(b, None)))
+}
+
+///|
+fn l_break_block() -> LBlock {
+  LBlock::{ stmts: [LSBreak], tail: None }
+}
+
+///|
+/// PIR `debug_assert(cond, msg)`: a literal message is static, any other is evaluated.
+fn lb_debug_assert(b : LB, cond : Expr, msg : Expr, sp : Span) -> Unit {
+  match msg {
+    EString(s, _) => lb_emit(b, LSAssert(lb_expr(b, cond), s, sp))
+    _ => lb_ucall(b, "Pion.DebugAssert", l_avals(lb_exprs(b, [cond, msg])), sp)
   }
 }
 
@@ -6472,17 +5968,11 @@ fn lg_extern_of_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, f
   let params : Array[LParam] = []
   let mut i = 0
   while i < decl.params.length() {
-    let t = if i < fi.param_tys.length() {
-      l_gq_ty(tc.pkg_name, fi.param_tys[i])
-    } else {
-      TError
-    }
-    lg_note_ty(g, t)
+    let t = lg_ty(g, tc.pkg_name, if i < fi.param_tys.length() { fi.param_tys[i] } else { TError })
     params.push(LParam::{ name: decl.params[i].name, ty: t, is_mut: decl.params[i].is_mut })
     i = i + 1
   }
-  let ret = l_gq_ty(tc.pkg_name, fi.ret_ty)
-  lg_note_ty(g, ret)
+  let ret = lg_ty(g, tc.pkg_name, fi.ret_ty)
   LExternDef::{
     key: key,
     pkg: tc.pkg_name,
@@ -6497,6 +5987,24 @@ fn lg_extern_of_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, f
 }
 
 ///|
+/// `t` qualified from `pkg`, noted for the output's type closure.
+fn lg_ty(g : LG, pkg : String, t : Ty) -> Ty {
+  let q = l_gq_ty(pkg, t)
+  lg_note_ty(g, q)
+  q
+}
+
+///|
+/// A `#verify` function lowers to a definition; any other is an opaque extern.
+fn lg_add_fn(g : LG, tc : TypeChecker, out : LlbcPkg, key : String, lean_name : String, fi : FnInfo) -> Unit {
+  if fi.decl.is_verify && !fi.decl.is_verify_opaque {
+    out.fns.push(lg_lower_fn(g, tc, key, lean_name, fi))
+  } else {
+    out.externs.push(lg_extern_of_fn(g, tc, key, lean_name, fi))
+  }
+}
+
+///|
 fn lg_process(g : LG, key : String) -> Unit {
   let colon = match l_index_of(key, ":") {
     Some(c) => c
@@ -6507,14 +6015,7 @@ fn lg_process(g : LG, key : String) -> Unit {
   if kind == "fn" {
     let qp = split_qual_name(rest)
     match (lg_tc(g, qp.prefix), lg_pkg_out(g, qp.prefix), lg_find_fn(g, qp.prefix, qp.name)) {
-      (Some(tc), Some(out), Some(fi)) => {
-        let lean_name = l_dots(qp.name)
-        if fi.decl.is_verify && !fi.decl.is_verify_opaque {
-          out.fns.push(lg_lower_fn(g, tc, key, lean_name, fi))
-        } else {
-          out.externs.push(lg_extern_of_fn(g, tc, key, lean_name, fi))
-        }
-      }
+      (Some(tc), Some(out), Some(fi)) => lg_add_fn(g, tc, out, key, l_dots(qp.name), fi)
       _ => ()
     }
     return
@@ -6565,17 +6066,7 @@ fn lg_process(g : LG, key : String) -> Unit {
               })
             } else {
               let m = if parts.length() > 3 { parts[3] } else { "" }
-              match ii.methods.get(m) {
-                Some(fi) => {
-                  let lean_name = base + "." + m
-                  if fi.decl.is_verify && !fi.decl.is_verify_opaque {
-                    out.fns.push(lg_lower_fn(g, tc, key, lean_name, fi))
-                  } else {
-                    out.externs.push(lg_extern_of_fn(g, tc, key, lean_name, fi))
-                  }
-                }
-                None => ()
-              }
+              if ii.methods.get(m) is Some(fi) { lg_add_fn(g, tc, out, key, base + "." + m, fi) }
             }
           }
           None => ()
@@ -6594,13 +6085,7 @@ fn lg_process(g : LG, key : String) -> Unit {
         match tc.structs.get(qp.name) {
           Some(si) => {
             let ftys : Array[Ty] = []
-            let mut i = 0
-            while i < si.field_tys.length() {
-              let t = l_gq_ty(qp.prefix, si.field_tys[i])
-              lg_note_ty(g, t)
-              ftys.push(t)
-              i = i + 1
-            }
+            for ft in si.field_tys { ftys.push(lg_ty(g, qp.prefix, ft)) }
             out.structs.push(LStructDef::{
               key: rest,
               pkg: qp.prefix,
@@ -6620,13 +6105,7 @@ fn lg_process(g : LG, key : String) -> Unit {
             let mut i = 0
             while i < ei.variants.length() {
               let ftys : Array[Ty] = []
-              let mut j = 0
-              while j < ei.variants[i].field_tys.length() {
-                let t = l_gq_ty(qp.prefix, ei.variants[i].field_tys[j])
-                lg_note_ty(g, t)
-                ftys.push(t)
-                j = j + 1
-              }
+              for ft in ei.variants[i].field_tys { ftys.push(lg_ty(g, qp.prefix, ft)) }
               vs.push(LVariantDef::{ name: ei.variants[i].name, field_tys: ftys })
               i = i + 1
             }
@@ -6657,14 +6136,10 @@ fn lg_process(g : LG, key : String) -> Unit {
               let ps : Array[LParam] = []
               let mut j = 0
               while j < td.params.length() && j < tm.param_tys.length() {
-                let t = l_gq_ty(qp.prefix, tm.param_tys[j])
-                lg_note_ty(g, t)
-                ps.push(LParam::{ name: td.params[j].name, ty: t, is_mut: td.params[j].is_mut })
+                ps.push(LParam::{ name: td.params[j].name, ty: lg_ty(g, qp.prefix, tm.param_tys[j]), is_mut: td.params[j].is_mut })
                 j = j + 1
               }
-              let rt = l_gq_ty(qp.prefix, tm.ret_ty)
-              lg_note_ty(g, rt)
-              ms.push(LTraitMethod::{ name: tm.name, params: ps, ret_ty: rt })
+              ms.push(LTraitMethod::{ name: tm.name, params: ps, ret_ty: lg_ty(g, qp.prefix, tm.ret_ty) })
               i = i + 1
             }
             out.traits.push(LTraitDef::{ key: rest, pkg: qp.prefix, name: qp.name, methods: ms })
@@ -6715,13 +6190,10 @@ fn lg_process(g : LG, key : String) -> Unit {
             let ps : Array[LParam] = []
             let mut i = 0
             while i < ei.decl.params.length() && i < ei.param_tys.length() {
-              let t = l_gq_ty(qp.prefix, ei.param_tys[i])
-              lg_note_ty(g, t)
-              ps.push(LParam::{ name: ei.decl.params[i].name, ty: t, is_mut: false })
+              ps.push(LParam::{ name: ei.decl.params[i].name, ty: lg_ty(g, qp.prefix, ei.param_tys[i]), is_mut: false })
               i = i + 1
             }
-            let rt = l_gq_ty(qp.prefix, ei.ret_ty)
-            lg_note_ty(g, rt)
+            let rt = lg_ty(g, qp.prefix, ei.ret_ty)
             out.externs.push(LExternDef::{
               key: key,
               pkg: qp.prefix,
