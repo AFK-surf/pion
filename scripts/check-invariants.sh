@@ -600,6 +600,107 @@ def rc_stubs_self_test() -> list:
     return errs
 
 
+# 17. x86_64 RC entry stubs: the registers the backend may call
+# pion_rc_{dec,inc}_<reg> for (`AMD64_RCSTUB_REGS` in vendor/qbe/amd64/emit.c, ranges of
+# the `enum Amd64Reg` order, checked against vendor/qbe/amd64/all.h) are exactly the stubs runtime/pion_rt.c defines
+# (`PION_X64_RCSTUB2(reg)`), never rdi (the argument), rsp or rbp, and the stubs come
+# after pion_rc_dec (never ahead of the `__LINE__` users at the top of the file).
+RC_X64_EMIT = "vendor/qbe/amd64/emit.c"
+RC_X64_ORDER = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R11",
+                "RBX", "R12", "R13", "R14", "R15", "RBP", "RSP"]
+RC_X64_RANGE_RE = re.compile(r"\(BIT\((R\w+) - (R\w+) \+ 1\) - 1\) << (R\w+)")
+RC_X64_RT_RE = re.compile(r"PION_X64_RCSTUB2\((\w+)\)")
+
+
+RC_X64_ALLH = "vendor/qbe/amd64/all.h"
+
+
+def check_rc_x64_order(allh: str) -> list:
+    """`enum Amd64Reg` in vendor/qbe/amd64/all.h lists RAX..RSP in RC_X64_ORDER's order."""
+    m = re.search(r"enum Amd64Reg \{(.*?)\};", allh, re.S)
+    if not m:
+        return [f"[rc-stubs-x64] {RC_X64_ALLH}: no `enum Amd64Reg`"]
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    names = [n for n in re.findall(r"\b([A-Z][A-Z0-9_]*)\b\s*(?:=[^,]*)?,", body)]
+    names = [n for n in names if n != "RXX"]
+    if names[:len(RC_X64_ORDER)] != RC_X64_ORDER:
+        return [f"[rc-stubs-x64] {RC_X64_ALLH}: enum Amd64Reg starts {names[:len(RC_X64_ORDER)]}, check-invariants.sh RC_X64_ORDER is {RC_X64_ORDER}"]
+    return []
+
+
+def check_rc_stubs_x64(emit: str, rt: str) -> list:
+    errs = []
+    m = re.search(r"#define AMD64_RCSTUB_REGS((?:.*\\\n)*.*)", emit)
+    use = rt.find('__asm__(".pushsection .text\\n"\n    PION_X64_RCSTUB2(')
+    if not m and use < 0 and "PION_X64_RCSTUB2(" not in rt:
+        return errs
+    if not m:
+        return [f"[rc-stubs-x64] {RC_STUB_RT} defines x86_64 RC stubs but {RC_X64_EMIT} has no AMD64_RCSTUB_REGS"]
+    if use < 0:
+        return [f"[rc-stubs-x64] {RC_X64_EMIT} has AMD64_RCSTUB_REGS but {RC_STUB_RT} has no `__asm__(\".pushsection .text\\n\"` block of PION_X64_RCSTUB2"]
+    qbe = set()
+    for hi, lo, sh in RC_X64_RANGE_RE.findall(m.group(1)):
+        if lo != sh:
+            errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: range {lo}..{hi} shifted by {sh}")
+        if lo not in RC_X64_ORDER or hi not in RC_X64_ORDER or RC_X64_ORDER.index(lo) > RC_X64_ORDER.index(hi):
+            errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: bad range {lo}..{hi}")
+            continue
+        qbe.update(r.lower() for r in RC_X64_ORDER[RC_X64_ORDER.index(lo):RC_X64_ORDER.index(hi) + 1])
+    if not qbe:
+        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: AMD64_RCSTUB_REGS names no `((BIT(Rh - Rl + 1) - 1) << Rl)` range")
+    rest = re.sub(r"[\s()|\\]", "", RC_X64_RANGE_RE.sub("", m.group(1)))
+    if not rest and re.search(r"\|\s*\|", m.group(1)):
+        rest = "||"
+    if rest:
+        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: AMD64_RCSTUB_REGS must be `|` of `((BIT(Rh - Rl + 1) - 1) << Rl)` ranges only, found `{rest[:40]}`")
+    end = rt.find('".popsection\\n");', use)
+    rtset = set(RC_X64_RT_RE.findall(rt[use:end if end >= 0 else len(rt)]))
+    if qbe != rtset:
+        errs.append(f"[rc-stubs-x64] backend stub registers {sorted(qbe)} != runtime stubs {sorted(rtset)} ({RC_X64_EMIT} AMD64_RCSTUB_REGS vs {RC_STUB_RT} PION_X64_RCSTUB2)")
+    bad = sorted((qbe | rtset) & {"rdi", "rsp", "rbp"})
+    if bad:
+        errs.append(f"[rc-stubs-x64] stub registers {bad} (rdi is the argument, rsp/rbp the stack and frame)")
+    dec = rt.find("void pion_rc_dec(void *obj) {")
+    if dec < 0 or use < dec:
+        errs.append(f"[rc-stubs-x64] {RC_STUB_RT}: the stubs must follow pion_rc_dec")
+    return errs
+
+
+def rc_stubs_x64_self_test() -> list:
+    emit = "#define AMD64_RCSTUB_REGS \\\n\t(((BIT(RSI - RAX + 1) - 1) << RAX) | ((BIT(R15 - R8 + 1) - 1) << R8))\n"
+    regs = ["rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"]
+    rt = ("void pion_rc_dec(void *obj) {\n}\n__asm__(\".pushsection .text\\n\"\n    "
+          + " ".join(f"PION_X64_RCSTUB2({r})" for r in regs) + "\n    \".popsection\\n\");\n")
+    allh = "enum Amd64Reg {\n\tRAX = RXX+1, /* caller-save */\n\t" + ",\n\t".join(RC_X64_ORDER[1:]) + ",\n\n\tXMM0, /* sse */\n};\n"
+    errs = []
+    if check_rc_x64_order(allh):
+        errs.append(f"rc stubs x64 self-test: false positive on the enum: {check_rc_x64_order(allh)}")
+    if not check_rc_x64_order(allh.replace("RBX,\n\tR12", "R12,\n\tRBX")):
+        errs.append("rc stubs x64 self-test: not caught: enum order drifted (RBX after R12)")
+    if not check_rc_x64_order(""):
+        errs.append("rc stubs x64 self-test: not caught: no enum Amd64Reg")
+    if check_rc_stubs_x64(emit, rt):
+        errs.append(f"rc stubs x64 self-test: false positive: {check_rc_stubs_x64(emit, rt)}")
+    if check_rc_stubs_x64("", "int x;\n"):
+        errs.append("rc stubs x64 self-test: flagged a checkout without stubs")
+    bad = {
+        "runtime lacks r15": (emit, rt.replace(" PION_X64_RCSTUB2(r15)", "")),
+        "backend lacks rax-rsi": (emit.replace("((BIT(RSI - RAX + 1) - 1) << RAX) | ", ""), rt),
+        "rdi in both": (emit.replace("RSI - RAX", "RDI - RAX"), rt.replace("PION_X64_RCSTUB2(rsi)", "PION_X64_RCSTUB2(rsi) PION_X64_RCSTUB2(rdi)")),
+        "rbp in both": (emit.replace("R15 - R8", "RBP - R8"), rt.replace("PION_X64_RCSTUB2(r15)", "PION_X64_RCSTUB2(r15) PION_X64_RCSTUB2(rbp)")),
+        "stubs ahead of pion_rc_dec": (emit, rt[rt.index("__asm__"):] + rt[:rt.index("__asm__")]),
+        "runtime stubs, no backend set": ("", rt),
+        "backend set, no runtime stubs": (emit, "void pion_rc_dec(void *obj) {\n}\n"),
+        "extra term in the mask": (emit.replace("<< R8))", "<< R8) | BIT(RDI))"), rt),
+        "|| between ranges": (emit.replace("<< RAX) | (", "<< RAX) || ("), rt),
+        "range shifted": (emit.replace("<< R8)", "<< R9)"), rt),
+    }
+    for label, (e, r) in bad.items():
+        if not any("[rc-stubs-x64]" in x for x in check_rc_stubs_x64(e, r)):
+            errs.append(f"rc stubs x64 self-test: not caught: {label}")
+    return errs
+
+
 # 15. A shell script that sets `trap ... EXIT` must not `exec` another program: `exec`
 # replaces the shell, so the trap never runs (its `mktemp -d` leaks on every run) and a
 # heredoc feeding the new program is written by a child nobody reaps. Only the script's own
@@ -1047,6 +1148,20 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
             rc_src[rel] = ""
     errors.extend(check_rc_stubs(rc_src[RC_STUB_EMIT], rc_src[RC_STUB_RT]))
 
+    # 17. x86_64 RC entry stubs: backend register set == runtime stubs.
+    try:
+        with open(os.path.join(repo_root, RC_X64_EMIT), encoding="utf-8") as f:
+            rc_x64_emit = f.read()
+    except (OSError, UnicodeDecodeError):
+        rc_x64_emit = ""
+    errors.extend(check_rc_stubs_x64(rc_x64_emit, rc_src[RC_STUB_RT]))
+    if "#define AMD64_RCSTUB_REGS" in rc_x64_emit:
+        try:
+            with open(os.path.join(repo_root, RC_X64_ALLH), encoding="utf-8") as f:
+                errors.extend(check_rc_x64_order(f.read()))
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"[rc-stubs-x64] cannot read {RC_X64_ALLH}")
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -1248,12 +1363,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + rc_stubs_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + rc stubs: 7 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

@@ -2886,10 +2886,17 @@ amd64_elf_fn(Fn *fn)
 
 	uint32_t *blk_off = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *blk_off);
 	int lbl = 0;
+	Ins *carry = 0;
 
 	for (Blk *b = fn->start; b; b = b->link) {
 		LayoutBlock *l = layout + b->id;
 		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		/* a move carried in from the block falling into this one
+		 * (amd64_moveback; the same decisions as emit.c) */
+		Ins *mov64 = b->npred > 1 ? 0 : carry, *rccall = 0;
+		char rcstub[24], tailstub[24];
+		tailstub[0] = 0;
+		carry = 0;
 		memset(l, 0, sizeof *l);
 		l->before = text_pos();
 		l->first = e.nfixups;
@@ -2937,6 +2944,32 @@ amd64_elf_fn(Fn *fn)
 			Ins *i = &b->ins[n];
 			if (i == tail)
 				continue;
+			if (i == rccall) {
+				/* the call whose argument move went: its register's stub */
+				emit_u8(0xe8);
+				sec_add_reloc(E0.cur_text_sec, text_pos(), sym_ref_qbe(rcstub),
+					R_X86_64_PLT32, -4);
+				emit_u32(0);
+				w32 = amd64_w32_update(i, w32);
+				rccall = 0;
+				continue;
+			}
+			if (amd64_moveback(b->ins, i, mov64)) {
+				w32 = amd64_w32_update(i, w32);
+				continue;
+			}
+			if (!E0.is_coff) {
+				/* RC stubs: amd64_sysv only (Windows has none) */
+				Ins *rc = amd64_rcstub(fn, i, &b->ins[b->nins], tail, rcstub);
+				if (rc) {
+					if (rc == tail)
+						strcpy(tailstub, rcstub);
+					else
+						rccall = rc;
+					w32 = amd64_w32_update(i, w32);
+					continue;
+				}
+			}
 			if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
 			&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 				continue;
@@ -2946,6 +2979,8 @@ amd64_elf_fn(Fn *fn)
 			}
 			emitins(*i, &e);
 			w32 = amd64_w32_update(i, w32);
+			if (i->op != Onop && i->op != Odbgloc)
+				mov64 = amd64_gpcopy(i) ? i : 0;
 		}
 		free(dead);
 
@@ -2953,7 +2988,8 @@ amd64_elf_fn(Fn *fn)
 		if (tail) {
 			/* direct tail call: pop the frame, then jmp rel32 */
 			Con *con = &fn->con[tail->arg[0].val];
-			uint32_t sym = (con->sym.type == SPriv)
+			uint32_t sym = tailstub[0] ? sym_ref_qbe(tailstub)
+				: (con->sym.type == SPriv)
 				? sym_priv_get(amd64_fp_priv_id(str(con->sym.id)), str(con->sym.id))
 				: sym_ref_qbe(str(con->sym.id));
 			sysv_epilogue(fn, &e);
@@ -2999,6 +3035,8 @@ amd64_elf_fn(Fn *fn)
 				ef_add_fixup(&e, disp_off, text_pos(), b->s1->id, 0, 0);
 			} else {
 				lbl = 0;
+				if (b->jmp.type == Jjmp)
+					carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
 			}
 			break;
 
