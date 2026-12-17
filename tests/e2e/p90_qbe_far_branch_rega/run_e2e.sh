@@ -695,7 +695,7 @@ def audit_asm_text(body, label, is_arm64):
             if bm and bm.group(1) in lbl_pos and lbl_pos[bm.group(1)] < i:
                 last_back_br = i
     assert last_back_br > 0, f"no loop backward branch found before ret in {label}"
-    call_re = r'^\t(?:bl|callq?)\b.*\b(?:_?pion_rc_(?:inc|dec)(?:_x\d+)?|_?pion_destroy_obj)\b'
+    call_re = r'^\t(?:bl|callq?)\b.*\b(?:_?pion_rc_(?:inc|dec)(?:_(?:x\d+|r(?:ax|bx|cx|dx|si|8|9|1[0-5])))?|_?pion_destroy_obj)\b'
     slow_idxs = [i for i, l in enumerate(lines) if re.match(call_re, l)]
     in_loop_calls = [i for i in slow_idxs if i < last_back_br]
     after_ret = sum(1 for i in slow_idxs if i > ret_idx)

@@ -2671,6 +2671,29 @@ __asm__(PION_RCSTUBS_BEGIN
     PION_RCSTUBS_END);
 #endif
 
+/* RC entry stubs (x86_64 ELF): the compiler turns `movq %reg, %rdi;
+ * call pion_rc_{dec,inc}` into `call pion_rc_{dec,inc}_<reg>`
+ * (vendor/qbe/amd64, amd64_rcstub), 3 bytes less per call site. Each
+ * stub is its own section, so a program links only the ones it calls.
+ * They are hidden: a call never goes through a PLT entry, whose lazy
+ * binding may clobber registers that carry no argument before the stub
+ * reads <reg>. Only direct calls reach them, so no endbr64. */
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__APPLE__)
+#define PION_X64_RCSTUB(op, r) \
+    ".section .text.pion_rc_" #op "_" #r ",\"ax\",@progbits\n" \
+    ".globl pion_rc_" #op "_" #r "\n.hidden pion_rc_" #op "_" #r "\n" \
+    ".type pion_rc_" #op "_" #r ", @function\n" \
+    "pion_rc_" #op "_" #r ":\nmovq %" #r ", %rdi\njmp pion_rc_" #op "@PLT\n" \
+    ".size pion_rc_" #op "_" #r ", .-pion_rc_" #op "_" #r "\n"
+#define PION_X64_RCSTUB2(r) PION_X64_RCSTUB(dec, r) PION_X64_RCSTUB(inc, r)
+__asm__(".pushsection .text\n"
+    PION_X64_RCSTUB2(rax) PION_X64_RCSTUB2(rcx) PION_X64_RCSTUB2(rdx) PION_X64_RCSTUB2(rsi)
+    PION_X64_RCSTUB2(r8) PION_X64_RCSTUB2(r9) PION_X64_RCSTUB2(r10) PION_X64_RCSTUB2(r11)
+    PION_X64_RCSTUB2(rbx) PION_X64_RCSTUB2(r12) PION_X64_RCSTUB2(r13) PION_X64_RCSTUB2(r14)
+    PION_X64_RCSTUB2(r15)
+    ".popsection\n");
+#endif
+
 static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int is_dec) {
     if (!base || !mask) return;
     void **slots = (void **)base;

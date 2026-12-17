@@ -826,12 +826,124 @@ emit_lea_add(Ins *i, E *e)
 	return 0;
 }
 
-static void
-emitblk(Blk *b, E *e, Ins *skip)
+/* A 64-bit move between two general registers (%rax-%r15, never %rsp or
+ * %rbp): what `movq %rB, %rA` emits for an Ocopy of class l. */
+int
+amd64_gpcopy(Ins *i)
+{
+	return i->op == Ocopy && i->cls == Kl
+		&& isreg(i->to) && isreg(i->arg[0])
+		&& i->to.val != i->arg[0].val
+		&& i->to.val >= RAX && i->to.val <= R15
+		&& i->arg[0].val >= RAX && i->arg[0].val <= R15;
+}
+
+/* prev if it is the last real instruction (Onop / Odbgloc aside) before
+ * end in [start, end), or if there is none there (prev then came before
+ * start, in the block this one falls into); else 0. */
+Ins *
+amd64_lastcopy(Ins *start, Ins *end, Ins *prev)
+{
+	Ins *p;
+
+	for (p = end; p > start;) {
+		--p;
+		if (p->op == Onop || p->op == Odbgloc)
+			continue;
+		return p == prev ? prev : 0;
+	}
+	return prev;
+}
+
+/* Is i the move back of the move just emitted (`movq %rA, %rB` then
+ * `movq %rB, %rA`)? prev is the last instruction emitted on its own as a
+ * 64-bit register move, 0 if none: one of this block, or the last of the
+ * block that falls into this one (Jjmp) when this one has no other
+ * predecessor (no label in between). It must be the real instruction
+ * right before i (none but Onop / Odbgloc between), so a label, a branch,
+ * a skipped extension, a zero idiom or any other instruction between the
+ * two keeps the second move. %rA already holds that value in all 64 bits
+ * and movq leaves the flags alone, so the second move changes nothing;
+ * class w moves (movl clears bits 32-63) never take part. Text asm and
+ * --obj agree. */
+int
+amd64_moveback(Ins *start, Ins *i, Ins *prev)
+{
+	if (!prev || !amd64_gpcopy(i))
+		return 0;
+	prev = amd64_lastcopy(start, i, prev);
+	return prev
+		&& i->to.val == prev->arg[0].val
+		&& i->arg[0].val == prev->to.val;
+}
+
+/* The registers with an RC entry stub in the runtime (runtime/pion_rt.c,
+ * x86_64 ELF): pion_rc_{dec,inc}_<reg> moves <reg> into %rdi and jumps
+ * to pion_rc_{dec,inc}. Never %rdi (the argument), %rsp or %rbp. */
+#define AMD64_RCSTUB_REGS \
+	(((BIT(RSI - RAX + 1) - 1) << RAX) | ((BIT(R15 - R8 + 1) - 1) << R8))
+
+/* `movq %reg, %rdi` and a direct call of pion_rc_dec / pion_rc_inc as
+ * the next real instruction (only Onop / Odbgloc between): the move goes
+ * and the call goes to the stub of reg. Returns the call and writes the
+ * stub's name (buf, 24 bytes), or 0. A tail call (tail) reaches the stub
+ * after the epilogue, which pops the callee-saved registers this function
+ * pushed and, for a frame over 2 GiB, writes %r11: a stub of one of those
+ * would read the wrong value, so a tail call takes none of them. Startup
+ * code (pion_is_startup_sym: `main` and the constant initializers) runs
+ * once and keeps its moves: a stub costs 8 bytes once per register a
+ * program calls it for and saves 3 per call, and the smallest programs
+ * (`hello`) have their only RC call in `main`. The caller checks the
+ * target (amd64_sysv on ELF only: Windows and Apple have no stubs). */
+Ins *
+amd64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, char *buf)
+{
+	Ins *j;
+	Con *c;
+	char *s;
+	int r, k;
+
+	if (!amd64_gpcopy(i) || i->to.val != RDI || pion_is_startup_sym(fn->name))
+		return 0;
+	r = i->arg[0].val;
+	if (!(AMD64_RCSTUB_REGS & BIT(r)))
+		return 0;
+	for (j = i + 1; j < end && (j->op == Onop || j->op == Odbgloc); j++)
+		;
+	if (j == end || j->op != Ocall || rtype(j->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[j->arg[0].val];
+	if (c->type != CAddr || (c->sym.type & ~SExt) != SGlo || c->bits.i)
+		return 0;
+	s = str(c->sym.id);
+	if (strcmp(s, "pion_rc_dec") != 0 && strcmp(s, "pion_rc_inc") != 0)
+		return 0;
+	if (j == tail) {
+		if (r == R11)
+			return 0;
+		for (k = 0; k < NCLR_SYSV; k++)
+			if (amd64_sysv_rclob[k] == r && (fn->reg & BIT(r)))
+				return 0;
+	}
+	sprintf(buf, "%s_%s", s, rname[r][0]);
+	return j;
+}
+
+/* Emit b's instructions but skip (a tail call, emitted after the
+ * epilogue). mov64 is the move carried in from the block falling into
+ * this one (see amd64_moveback), 0 if none. With rcstubs (amd64_sysv on
+ * ELF) a call of pion_rc_{dec,inc} whose argument move goes calls the
+ * register's stub (amd64_rcstub); tailstub gets the stub the tail call
+ * takes, "" if none. Returns the last 64-bit register move emitted. */
+static Ins *
+emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 {
 	uint8_t sbuf[256];
 	uint8_t *dead;
 	uint n;
+	Ins *rccall, *rc;
+	Con *con;
+	char rcstub[24];
 
 	dead = b->nins < sizeof sbuf ? sbuf : emalloc(b->nins + 1);
 	dead[b->nins] = (b->jmp.type == Jret0 || b->jmp.type == Jhlt
@@ -839,10 +951,36 @@ emitblk(Blk *b, E *e, Ins *skip)
 	for (n = b->nins; n > 0; n--)
 		dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
 	uint32_t w32 = 0;
+	rccall = 0;
+	tailstub[0] = 0;
 	for (n = 0; n < b->nins; n++) {
 		Ins *i = &b->ins[n];
 		if (i == skip)
 			continue;
+		if (i == rccall) {
+			/* the call whose argument move went: its register's stub */
+			con = &e->fn->con[i->arg[0].val];
+			fprintf(e->f, "\tcallq %s%s%s\n", T.assym, rcstub,
+				(con->sym.type & SExt) && !T.apple ? "@plt" : "");
+			w32 = amd64_w32_update(i, w32);
+			rccall = 0;
+			continue;
+		}
+		if (amd64_moveback(b->ins, i, mov64)) {
+			w32 = amd64_w32_update(i, w32);
+			continue;
+		}
+		if (rcstubs) {
+			rc = amd64_rcstub(e->fn, i, &b->ins[b->nins], skip, rcstub);
+			if (rc) {
+				if (rc == skip)
+					strcpy(tailstub, rcstub);
+				else
+					rccall = rc;
+				w32 = amd64_w32_update(i, w32);
+				continue;
+			}
+		}
 		if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
 		&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 			continue;
@@ -853,9 +991,12 @@ emitblk(Blk *b, E *e, Ins *skip)
 		}
 		emitins(*i, e);
 		w32 = amd64_w32_update(i, w32);
+		if (i->op != Onop && i->op != Odbgloc)
+			mov64 = amd64_gpcopy(i) ? i : 0;
 	}
 	if (dead != sbuf)
 		free(dead);
+	return mov64;
 }
 
 static void
@@ -969,6 +1110,8 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 	E *e;
 	TailPlan tp;
 	TailCost tc;
+	Ins *carry = 0, *mov64;
+	char tailstub[24];
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
@@ -999,6 +1142,9 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
 		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		/* a move carried in from the block falling into this one */
+		mov64 = b->npred > 1 ? 0 : carry;
+		carry = 0;
 		if (tp.dead && tp.dead[b->id]) {
 			/* empty return block only tail calls led to */
 			lbl = 1;
@@ -1015,14 +1161,18 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		}
 		e->grouped_cvt = amd64_grouped_cvt(b);
-		emitblk(b, e, tail);
+		/* RC stubs: ELF only (Apple has none in its runtime) */
+		mov64 = emitblk(b, e, tail, mov64, !T.apple, tailstub);
 		lbl = 1;
 		if (tail) {
 			/* direct tail call: pop the frame, then jump */
 			Con *con = &fn->con[tail->arg[0].val];
 			sysv_epilogue(e);
 			fprintf(f, "\tjmp ");
-			emitcon(con, e);
+			if (tailstub[0])
+				fprintf(f, "%s%s", T.assym, tailstub);
+			else
+				emitcon(con, e);
 			if ((con->sym.type & SExt) && !T.apple)
 				fprintf(f, "@plt");
 			fprintf(f, "\n");
@@ -1052,8 +1202,11 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			if (b->s1 != b->link)
 				fprintf(f, "\tjmp %sbb%d\n",
 					T.asloc, id0+b->s1->id);
-			else
+			else {
 				lbl = 0;
+				if (b->jmp.type == Jjmp)
+					carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
+			}
 			break;
 		case Jjtbl:
 			emitjtbl(b, id0, e, 1);
@@ -1298,6 +1451,8 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 	Blk *b, *s;
 	int c, n, lbl;
 	E *e;
+	Ins *carry = 0, *mov64;
+	char tailstub[24];
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
@@ -1306,11 +1461,14 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 	winabi_prologue(fn, e);
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
+		/* a move carried in from the block falling into this one */
+		mov64 = b->npred > 1 ? 0 : carry;
+		carry = 0;
 		if (lbl || b->npred > 1)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		/* e->grouped_cvt stays 0: amd64_win keeps its scalar
-		 * conversions unchanged. */
-		emitblk(b, e, 0);
+		 * conversions unchanged. No RC stubs: Windows has none. */
+		mov64 = emitblk(b, e, 0, mov64, 0, tailstub);
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:
@@ -1335,8 +1493,11 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 			if (b->s1 != b->link)
 				fprintf(f, "\tjmp %sbb%d\n",
 					T.asloc, id0+b->s1->id);
-			else
+			else {
 				lbl = 0;
+				if (b->jmp.type == Jjmp)
+					carry = amd64_lastcopy(b->ins, &b->ins[b->nins], mov64);
+			}
 			break;
 		case Jjtbl:
 			emitjtbl(b, id0, e, 1);
