@@ -1117,6 +1117,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC"  # shard 1
 # A function value whose return keeps an untyped `None` used at a refined function type runs through a normalizing reabstraction thunk (dev/release/ASan/TSan/Wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fn_value_reabstract/run_e2e.sh" "$PIONC"  # shard 0
+# Capturing closures with one body share one function: folded per package, one `weak` copy across packages when every symbol they name is global, package-private callees kept local (dev, --release, SSA, Wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/closure_weak_fold/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p86_qbe_rss_budget/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p106_flat_array_field_proj/run_e2e.sh" "$PIONC"  # shard 0
 # `mut` parameters forwarded through layers with borrowed lets / match bindings beside them (SSA, --profile=rc, aliasing matrix under ASan/LSan + Wasm32).

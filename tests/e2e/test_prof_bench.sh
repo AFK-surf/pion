@@ -660,7 +660,7 @@ cat > "$TMP/xclo/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
   let f = fn(i : Int) -> String { "dep_a_" + i.to_string() }
-  let g = fn(i : Int) -> String { i.to_string() }
+  let g = fn(i : Int) -> String { (i * 2).to_string() }
   let fns : Array[(Int) -> String] = [f, g]
   let mut i = 0
   while i < n {
@@ -705,11 +705,69 @@ clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
 got = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_count"]) for f in clo)
 # app calls each closure 300 times, dep 500 times; native concat elides the
 # intermediate to_string() heap alloc, so both closures allocate once per call.
+# (Every closure body differs: closures with the same body share one function,
+# in a package and across packages, so they would share one entry.)
 want = sorted([("main.pion", 5, 300), ("main.pion", 6, 300), ("lib.pion", 3, 500), ("lib.pion", 4, 500)])
 assert got == want, "cross-package closure attribution: got %s want %s" % (got, want)
 fns = {f["name"]: f["file"].replace("\\", "/").split("/")[-1] for f in d["top_functions"] if f["name"] in ("dep_make", "app_make")}
 assert fns == {"dep_make": "lib.pion", "app_make": "main.pion"}, "dependency functions lost file:line: %s" % (fns,)
 print("OK cross-package closures:", got)
+PY
+
+# The same closure body in two packages: one content-named `weak` function
+# under the plain --release objects (--profile=alloc reuses them), whose one
+# row names no single file:line; --profile=rc folds nothing, so each package's
+# site keeps its own row.
+mkdir -p "$TMP/xsame/app/src" "$TMP/xsame/dep/src"
+cp "$TMP/xclo/dep/pion.toml" "$TMP/xsame/dep/pion.toml"
+cp "$TMP/xclo/app/pion.toml" "$TMP/xsame/app/pion.toml"
+cat > "$TMP/xsame/dep/src/lib.pion" <<'EOF'
+pub fn dep_make(n : Int) -> Array[String] {
+  let out : Array[String] = []
+  let g = fn(i : Int) -> String { i.to_string() }
+  let fns : Array[(Int) -> String] = [g]
+  let mut i = 0
+  while i < n {
+    out.push(fns[0](i))
+    i = i + 1
+  }
+  out
+}
+EOF
+cat > "$TMP/xsame/app/src/main.pion" <<'EOF'
+import "dep" as d
+
+fn app_make(n : Int) -> Array[String] {
+  let out : Array[String] = []
+  let g = fn(i : Int) -> String { i.to_string() }
+  let fns : Array[(Int) -> String] = [g]
+  let mut i = 0
+  while i < n {
+    out.push(fns[0](i))
+    i = i + 1
+  }
+  out
+}
+
+pub fn main(_world : World) -> Int {
+  let a = app_make(300)
+  let b = d::dep_make(500)
+  if a.length() + b.length() > 0 { 0 } else { 1 }
+}
+EOF
+XSAME_JSON="$(cd "$TMP/xsame/app" && "$PIONC" run --profile=alloc --sample-rate 1 --json .)"
+XSAME_RC_JSON="$(cd "$TMP/xsame/app" && "$PIONC" run --profile=alloc,rc --sample-rate 1 --json .)"
+python3 - "$XSAME_JSON" "$XSAME_RC_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
+got = [(f["name"][:9], f["file"], f["line"], f["alloc_count"]) for f in clo]
+assert got == [("closure#h", "", 0, 800)], "shared closure body: got %s" % (got,)
+r = json.loads(sys.argv[2])
+clo = [f for f in r["top_functions"] if f["name"].startswith("closure#")]
+got_rc = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_count"]) for f in clo)
+assert got_rc == [("lib.pion", 3, 500), ("main.pion", 5, 300)], "--profile=rc keeps each site: got %s" % (got_rc,)
+print("OK same closure body across packages:", got, got_rc)
 PY
 
 # Deep call stacks (100 non-tail frames) keep the entry frames: `main`'s

@@ -772,36 +772,6 @@ fn pir_store_boxed_cell(pe : PirEmit, name : String, ty : Ty, reg : String) -> U
   }
 }
 
-///| A weak definition must never bind a translation-unit-local reference.
-/// Require the complete content name, including the key length and suffix.
-fn pir_clo_body_is_weak_safe(s : String) -> Bool {
-  let n = s.length()
-  let mut i = irc_find_char_unquoted(s, 0, 36)
-  while i >= 0 {
-    let start = i
-    for prefix in ["$pion_str_h", "$pion_cstr_h", "$pion_clo_h", "$__pion_clo_env_h"] {
-      if irc_slice_starts_with(s, i, n, prefix) {
-        i = i + prefix.length()
-        if n - i < 32 { return false }
-        let end = i + 32
-        while i < end {
-          let c = s.code_unit_at(i)
-          if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
-          i = i + 1
-        }
-        if prefix == "$pion_str_h" || prefix == "$__pion_clo_env_h" {
-          if !irc_slice_starts_with(s, i, n, "_hdr") { return false }
-          i = i + 4
-        }
-        break
-      }
-    }
-    if i == start || (i < n && irc_is_qbe_ident_char(s.code_unit_at(i))) { return false }
-    i = irc_find_char_unquoted(s, i, 36)
-  }
-  true
-}
-
 ///| Code may fold across sites. Only repeated expansions of the same
 /// default parameter may share the object observed by physical_equal.
 fn pir_static_clo_hdr(pe : PirEmit, sp : Span, tag : String, sym : String, key : String, weak : Bool) -> String {
@@ -1004,17 +974,33 @@ fn pir_emit_closure_body(
   let allocs = g.fn_allocs.to_string()
   let zeros = cpe.rc_slot_zeros.to_string()
   let static_env = caps.length() == 0 && used_tparams.length() == 0
-  let mut key = ""
+  let tp_sb = StringBuilder()
+  for tpi, tp in used_tparams {
+    let p = qbe_tmp(g)
+    tp_sb.write_string("  " + p + " =l add %env, " + ((1 + caps.length() + tpi) * 8).to_string() + "\n  %tp_" + tp + " =l loadl " + p + "\n")
+  }
+  let tparam_loads = tp_sb.to_string()
+  // The code pointer of a capturing closure lives only in env slot 0, so any
+  // two bodies with the same text (env layout included) can share one symbol.
+  // No body folds under `--profile=rc` (`prof_sites`: samples name their
+  // site). Under PION_VERIFY_MONO_CANON a canonical monomorph's members are
+  // checked from the fold tables their representative began with
+  // (`mono_canon_rep_dedup`), so they fold exactly as it did. A capture-free
+  // closure always keeps its key: repeated expansions of one default
+  // parameter share its header, which `physical_equal` observes.
+  let fold = !g.prof_sites && !body_str.contains(fn_sym)
+  let key = if fold || static_env {
+    params.length().to_string() + "\n" + caps.length().to_string() + "\n" + allocs + "\n" + zeros + "\n" + tparam_loads + "\n" + body_str
+  } else { "" }
   let mut weak = false
   let mut emit_body = true
-  if static_env && !g.verify_mono_in_progress {
-    key = params.length().to_string() + "\n" + allocs + "\n" + zeros + "\n" + body_str
+  if fold {
     if g.static_clo_body_dedup.get(key) is Some(prev) {
       fn_sym = prev
       weak = irc_starts_with(prev, "$pion_clo_h")
       emit_body = false
     } else {
-      weak = qbe_use_weak_str_lits(g) && !g.prof_sites && pir_clo_body_is_weak_safe(key)
+      weak = qbe_use_weak_str_lits(g) && !g.prof_sites && ca_clo_body_is_weak_safe(key, g.pkg_prefix)
       if weak { fn_sym = "$pion_clo_h" + slice_str(cas_sha256_hex(key), 0, 32) }
       g.static_clo_body_dedup.set(key, fn_sym)
     }
@@ -1034,12 +1020,7 @@ fn pir_emit_closure_body(
     fn_sb.write_string(") {\n@start\n")
     fn_sb.write_string(allocs)
     fn_sb.write_string(zeros)
-    let mut tpi = 0
-    while tpi < used_tparams.length() {
-      let p = qbe_tmp(g)
-      fn_sb.write_string("  " + p + " =l add %env, " + ((1 + caps.length() + tpi) * 8).to_string() + "\n  %tp_" + used_tparams[tpi] + " =l loadl " + p + "\n")
-      tpi = tpi + 1
-    }
+    fn_sb.write_string(tparam_loads)
     fn_sb.write_string(body_str)
     fn_sb.write_string("}\n\n")
     g.extra_fns.push(fn_sb.to_string())
