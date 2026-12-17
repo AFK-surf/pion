@@ -24259,3 +24259,42 @@ test "is_empty on Map, String, StringBuilder and FixedArray" {
     assert_true(!ok_b, "expected error: " + src + " " + json_b)
   }
 }
+
+///|
+test "e124: closure parameter left with an unresolved element type is E_MISSING_TYPE" {
+  // Nothing fixes the element type of `Mutex::new([])`, so an unannotated
+  // callback parameter would reach lowering as `Array[?]`: report it instead.
+  // A `push` in the body does not type the parameter (the outer binding
+  // would keep its own default element type).
+  let bad_cases = [
+    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(v) { v.length() })\n}\n",
+    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(_) { 0 })\n}\n",
+    "pub fn f() -> Unit {\n  let m = Mutex::new([])\n  m.update(fn(v) { v })\n}\n",
+    "pub fn f() -> Unit {\n  let m = Mutex::new([])\n  m.with_lock(fn(v) { v.push(1) })\n}\n",
+    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.set([1])\n  m.with_lock(fn(v) { v.length() })\n}\n",
+  ]
+  for src in bad_cases {
+    let (ok_b, json_b, diags_b) = check_one(src)
+    assert_true(!ok_b, "expected error: " + src)
+    let mut n_missing = 0
+    for d in diags_b {
+      if d.code == "E_MISSING_TYPE" {
+        n_missing = n_missing + 1
+      }
+    }
+    assert_true(n_missing == 1, src + " " + json_b)
+    assert_true(str_contains(json_b, "cannot infer concrete parameter type for closure"), json_b)
+  }
+  // An annotation, a typed use in the body or a generic call fixes the parameter type.
+  let ok_cases = [
+    "fn takes_ints(xs : Array[Int]) -> Int {\n  xs.length()\n}\npub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(v) { takes_ints(v) })\n}\n",
+    "pub fn f() -> Int {\n  let m = Mutex::new([])\n  m.with_lock(fn(v : Array[Int]) -> Int { v.length() })\n}\n",
+    "pub fn f() -> Unit {\n  let ch = Channel::new(2)\n  ch.close()\n  debug_assert(ch.recv() == None, \"ok\")\n}\n",
+    "fn g[T](m : Mutex[Array[T]]) -> Int {\n  m.with_lock(fn(v) { v.length() })\n}\npub fn f() -> Int {\n  let m : Mutex[Array[Int]] = Mutex::new([])\n  g(m)\n}\n",
+    "fn app[T](x : T, cb : (T) -> Int) -> Int {\n  cb(x)\n}\npub fn f() -> Int {\n  let a = []\n  a.push(1)\n  app(a, fn(v) { v.length() })\n}\n",
+  ]
+  for src in ok_cases {
+    let (ok_g, json_g, _) = check_one(src)
+    assert_true(ok_g, src + " " + json_g)
+  }
+}
