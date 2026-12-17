@@ -145,6 +145,36 @@ pub fn main(w : World) -> Int {
   0
 }
 """)
+    # A Pion type error while its c_source compiles in the overlapped runner.
+    write("msvc_err/err_c.c", """\
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+int32_t msvc_err_c(void) { return GetCurrentProcessId() != 0 ? 7 : 0; }
+""")
+    write("msvc_err/pion.toml", """\
+[package]
+name = "msvc_err"
+version = "0.1.0"
+
+[dependencies]
+msvc_host = { path = "../msvc_host" }
+
+[link]
+c_sources = ["err_c.c"]
+cc_flags = ["-O2"]
+""")
+    write("msvc_err/src/main.pion", """\
+import "msvc_host"
+
+extern "C" fn msvc_err_c() -> Int = "msvc_err_c"
+
+pub fn main(w : World) -> Int {
+  let s : String = msvc_err_c() + msvc_host::host_sum()
+  io_println(w, s)
+  0
+}
+""")
     write("msvc_app/src/msvc_test.pion", """\
 test "msvc_cstub_ok" {
   debug_assert(msvc_total() == 936, "msvc_cstub_ok")
@@ -334,6 +364,11 @@ def check_cas(cas, traces):
         if count != expected:
             sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC expected {expected} {pattern}, got {count}")
 
+    # The cold build's five misses compiled in the runner beside the package DAG
+    # (`drv_ws_cstub_overlap_start`; its job object on Windows), with a result.
+    cold = traces["cold build"]
+    if "[cas] cstub overlap: 5 compiles on 4 threads" not in cold or "no complete result" in cold:
+        sys.exit("FAIL: WIN_CSTUB_PAR MSVC cold build did not overlap its c_sources")
     for label in ("cold build", "warm build", "warm test"):
         text = traces[label]
         if "(local:" in text:
@@ -390,6 +425,8 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
         outputs.append((exe, "msvc_cstub=936"))
         if i == 1:
             csrc = CsrcCheck(tmp, root, llvm / "clang.exe", env)
+            check_abort(tmp, ws, cas, pionc, env)
+            timer("after_abort")
         if i == 2:
             traces["warm test"] = run_pionc(
                 [pionc, "test", app], env, tmp / "win_msvc_cstub_test.trace",
@@ -411,6 +448,29 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
         if actual != expected:
             sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC {exe.name} expected {expected}, got {actual!r}")
     csrc.join()
+
+
+def check_abort(tmp, ws, cas, pionc, env):
+    """A Pion type error with the overlapped runner started: the type error
+    alone is reported, and the runner's job object (the runner and its
+    compiler) is killed and drained before the staging directory goes, so no
+    file lock keeps it. msvc_host's c_sources hit the cold build's CAS, the
+    one miss (err_c.c) runs in the runner."""
+    exe = tmp / "win_msvc_err.exe"
+    r = subprocess.run([pionc, "build", "--jobs", "4", "-o", exe, ws / "msvc_err"],
+                       env=env, capture_output=True)
+    out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+    print("=== [WIN_CSTUB_PAR MSVC] type error abort ===", out, sep="\n", flush=True)
+    if r.returncode == 0 or '"code":"E_' not in out:
+        sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC type error build: rc={r.returncode}, no Pion diagnostic")
+    if not re.search(r"\[cas\] cstub overlap: \d+ compiles on \d+ threads", out):
+        sys.exit("FAIL: WIN_CSTUB_PAR MSVC type error build did not overlap its c_source")
+    if "failed to compile c_source" in out or exe.exists():
+        sys.exit("FAIL: WIN_CSTUB_PAR MSVC type error build reported C output or wrote a binary")
+    left = [p.name for p in (cas / "obj").iterdir() if "cstub_stage" in p.name]
+    if left:
+        sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC staging directory left after the abort: {left}")
+    print("[PASS] Windows cstub overlap abort: type error alone, runner job killed, no staging left")
 
 
 class CsrcCheck:
