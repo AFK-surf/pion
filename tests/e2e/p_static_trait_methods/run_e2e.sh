@@ -8,6 +8,9 @@
 #   2. 3-package workspace (cross-package traits and impls, `pub use`
 #      re-exported trait and type, imported generic monomorphized with a local
 #      impl, `.pionstub` under PION_STRICT_STUB=1): same 6-way parity;
+#      Static impl methods returning `Result[Self, E]`, a boxed `Option`, a
+#      tuple, a wide `Result` or a `val struct` take `%__sret` (`pionc-v0.45`),
+#      receiver methods do not;
 #   3. `mut_global`: a mutable global reached through `T::m` / `Type::m` (and a
 #      method of an imported impl on a built-in type) is E_NOT_SEND in `spawn`,
 #      also when the `spawn` is inside the generic fn (checked per instantiation).
@@ -75,6 +78,19 @@ parity() {
 cp -R "$HERE/single" "$HERE/ws" "$HERE/mgws" "$HERE/spws" "$TMP_DIR/"
 parity single "$TMP_DIR/single/main.pion" "$HERE/single/expected.txt"
 parity ws "$TMP_DIR/ws/app" "$HERE/ws/expected.txt"
+# `pionc-v0.45`: a static impl method returns through `%__sret`; a receiver
+# method keeps the boxed return its `dyn` vtable wrapper calls.
+"$PIONC" build --emit-ssa "$TMP_DIR/single.ssa" -o "$TMP_DIR/single.sret" "$TMP_DIR/single/main.pion"
+impl_hdr() {
+  grep "function .*\$pion_impl_Dec_$1(" "$TMP_DIR/single.ssa" | head -1
+}
+for m in Int_dec Int_pair Int_wide Int_big Int_mkv V3_dec V3_pair V3_wide V3_big V3_mkv; do
+  impl_hdr "$m" | grep -q '(l %__sret' || { echo "FAIL: impl Dec $m must return through %__sret" >&2; exit 1; }
+done
+for m in Int_shape V3_shape; do
+  h=$(impl_hdr "$m")
+  [ -n "$h" ] && ! printf '%s\n' "$h" | grep -q '%__sret' || { echo "FAIL: receiver method $m must keep its boxed return: $h" >&2; exit 1; }
+done
 
 # 3: mutable globals reached through static trait calls across `spawn`.
 expect_not_send() {
@@ -116,5 +132,5 @@ ds = json.load(sys.stdin)["diagnostics"]
 print(sum(1 for d in ds if "call it by path" in d["fixit"] and "Int::mk(" in d["fixit"] and not d.get("edits")))')
 [ "$n" = "3" ] || { echo "FAIL: fix/dot.pion: expected 3 path-call fix-its without edits, got $n" >&2; exit 1; }
 
-echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns), check --fix leaves static dot-calls and receiver renames alone"
+echo "[SUMMARY] p_static_trait_methods: single + 3-package workspace native/wasm32 dev+release (static impl methods through %__sret)$( [ "$HAVE_ASAN" = "1" ] && echo " + ASan/LSan") parity, mut_global E_NOT_SEND 8/8 (incl. spawn inside generic fns), check --fix leaves static dot-calls and receiver renames alone"
 echo "PASS: p_static_trait_methods"

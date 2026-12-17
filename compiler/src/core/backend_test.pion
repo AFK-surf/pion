@@ -23844,3 +23844,168 @@ test "is_empty on Map, String, StringBuilder and FixedArray lowers to an inline 
     assert_true(sl.contains("ceql "), "slice().is_empty() must test the slice length:\n" + sl)
   }
 }
+
+///|
+/// Lines of `body` calling an impl method symbol that contains `name`.
+fn v045_calls(body : String, name : String) -> Array[String] {
+  let out : Array[String] = []
+  for ln in body.split("\n") {
+    if ln.contains("call $") && ln.contains("_impl_") && ln.contains(name) {
+      out.push(ln)
+    }
+  }
+  out
+}
+
+///|
+test "v0.45: static impl methods return through sret across packages and .pionstub" {
+  let a_src =
+    #|pub struct DErr {
+    #|  pub msg : String
+    #|}
+    #|pub trait Dec {
+    #|  fn dec(n : Int) -> Result[Self, DErr]
+    #|  fn wide(n : Int) -> Result[(Int, Int), DErr]
+    #|  fn shape(self : Self) -> Result[Int, DErr]
+    #|}
+    #|impl Dec for Int {
+    #|  fn dec(n : Int) -> Result[Int, DErr] {
+    #|    if n < 0 { Err(DErr::{ msg: "neg" }) } else { Ok(n + 1) }
+    #|  }
+    #|  fn wide(n : Int) -> Result[(Int, Int), DErr] {
+    #|    Ok((n, n))
+    #|  }
+    #|  fn shape(self : Int) -> Result[Int, DErr] {
+    #|    Ok(self)
+    #|  }
+    #|}
+  let a_cr = check_source_files_with_imports("ca", ["ca.pion"], [a_src], [], true)
+  assert_true(a_cr.diagnostics.length() == 0, check_result_to_json(a_cr.diagnostics))
+  // The ABI predicate: static methods only (no `dyn` vtable wrapper calls them);
+  // receiver methods keep their boxed return (a user trait has no generic impls yet).
+  let ga = qbe_new(a_cr.tc, true, false)
+  let mut seen = 0
+  for ik in a_cr.tc.impls.keys() {
+    match a_cr.tc.impls.get(ik) {
+      Some(ii) => {
+        for m in ["dec", "wide", "shape"] {
+          match ii.methods.get(m) {
+            Some(fi) => {
+              let want = m != "shape"
+              assert_true(qbe_impl_method_uses_sret(ga, ii, fi) == want, ik + "::" + m)
+              seen = seen + 1
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  assert_true(seen == 3, "expected 3 impl methods, saw " + seen.to_string())
+  let a_ssa = emit_qbe_package_multi_for_target(a_cr.pkg, a_cr.tc, true, false, [], false).ssa
+  let a_dec = j2_extract_fn(a_ssa, "impl_Dec_Int_dec(")
+  assert_true(a_dec.contains("(l %__sret, w %p0)"), "Int::dec must take %__sret:\n" + a_dec)
+  let a_shape = j2_extract_fn(a_ssa, "impl_Dec_Int_shape(")
+  assert_true(a_shape.length() > 0 && !a_shape.contains("%__sret"), "Int::shape keeps its boxed return:\n" + a_shape)
+  let a_stub_cr = check_source_files_with_imports("ca", ["ca.pionstub"], [emit_pion_stub_ex_tc(a_cr.pkg, a_cr.tc, "", "")], [], true)
+  assert_true(a_stub_cr.diagnostics.length() == 0, check_result_to_json(a_stub_cr.diagnostics))
+  let b_src =
+    #|import "ca"
+    #|pub val struct Vs {
+    #|  pub a : Int
+    #|  pub b : Int
+    #|  pub c : Int
+    #|}
+    #|impl ca::Dec for Vs {
+    #|  fn dec(n : Int) -> Result[Vs, ca::DErr] {
+    #|    match Int::dec(n) {
+    #|      Ok(x) => Ok(Vs::{ a: x, b: n, c: 3 })
+    #|      Err(e) => Err(e)
+    #|    }
+    #|  }
+    #|  fn wide(n : Int) -> Result[(Int, Int), ca::DErr] {
+    #|    Int::wide(n)
+    #|  }
+    #|  fn shape(self : Vs) -> Result[Int, ca::DErr] {
+    #|    Ok(self.a)
+    #|  }
+    #|}
+  let b_cr = check_source_files_with_imports("cb", ["cb.pion"], [b_src], [imported_pkg_new("ca", a_stub_cr.tc)], true)
+  assert_true(b_cr.diagnostics.length() == 0, check_result_to_json(b_cr.diagnostics))
+  let b_ssa = emit_qbe_package_multi_for_target(b_cr.pkg, b_cr.tc, true, false, ["ca"], false).ssa
+  // The definition takes `%__sret`, its cross-package call to `Int::dec` passes a buffer,
+  // and `wide` forwards its own `%__sret` by tail call.
+  let b_dec = j2_extract_fn(b_ssa, "_dec(l %__sret, w %p0)")
+  assert_true(b_dec.length() > 0, "Vs::dec must take %__sret:\n" + b_ssa)
+  for c in v045_calls(b_dec, "impl_Dec_Int_dec(") {
+    assert_true(c.contains("impl_Dec_Int_dec(l "), "Int::dec call must pass a sret buffer: " + c)
+  }
+  assert_true(v045_calls(b_dec, "impl_Dec_Int_dec(").length() == 1, b_dec)
+  let b_wide = j2_extract_fn(b_ssa, "_wide(l %__sret, w %p0)")
+  assert_true(b_wide.contains("impl_Dec_Int_wide(l %__sret"), "Vs::wide must forward %__sret:\n" + b_wide)
+  let b_stub_cr = check_source_files_with_imports(
+    "cb", ["cb.pionstub"], [emit_pion_stub_ex_tc(b_cr.pkg, b_cr.tc, "", "")], [imported_pkg_new("ca", a_stub_cr.tc)], true,
+  )
+  assert_true(b_stub_cr.diagnostics.length() == 0, check_result_to_json(b_stub_cr.diagnostics))
+  let c_src =
+    #|import "ca"
+    #|import "cb"
+    #|fn via[T : ca::Dec](n : Int) -> Result[T, ca::DErr] {
+    #|  T::dec(n)
+    #|}
+    #|pub fn c_use(n : Int) -> Int {
+    #|  let a = match Int::dec(n) {
+    #|    Ok(v) => v
+    #|    Err(_) => -1
+    #|  }
+    #|  let b = match cb::Vs::dec(n) {
+    #|    Ok(v) => v.a + v.c
+    #|    Err(_) => -2
+    #|  }
+    #|  let w = match cb::Vs::wide(n) {
+    #|    Ok((p, q)) => p + q
+    #|    Err(_) => -3
+    #|  }
+    #|  a + b + w
+    #|}
+    #|pub fn c_gen(n : Int) -> Int {
+    #|  let r : Result[cb::Vs, ca::DErr] = via(n)
+    #|  match r {
+    #|    Ok(v) => v.b
+    #|    Err(_) => 0
+    #|  }
+    #|}
+    #|pub fn c_esc(n : Int) -> Result[cb::Vs, ca::DErr] {
+    #|  let f = fn(x : Int) -> Result[cb::Vs, ca::DErr] { cb::Vs::dec(x) }
+    #|  f(n)
+    #|}
+  for wasm in [false, true] {
+    let c_cr = check_source_files_with_imports(
+      "cc", ["main.pion"], [c_src], [imported_pkg_new("ca", a_stub_cr.tc), imported_pkg_new("cb", b_stub_cr.tc)], true,
+    )
+    assert_true(c_cr.diagnostics.length() == 0, check_result_to_json(c_cr.diagnostics))
+    let c_ssa = emit_qbe_package_multi_for_target(c_cr.pkg, c_cr.tc, true, false, ["ca", "cb"], wasm).ssa
+    let cu = j2_extract_fn(c_ssa, "fn_c_use(")
+    let calls = v045_calls(cu, "_dec(")
+    for c in v045_calls(cu, "_wide(") {
+      calls.push(c)
+    }
+    assert_true(calls.length() == 3, "c_use must call Int::dec, Vs::dec and Vs::wide:\n" + cu)
+    for c in calls {
+      assert_true(c.contains("(l %") && !c.contains("=l call"), "static impl calls must pass a sret buffer: " + c)
+    }
+    assert_true(!cu.contains("$pion_alloc"), "c_use must not heap-allocate a Result:\n" + cu)
+    // A monomorphized `T::dec` agrees with the definition.
+    let gen_calls : Array[String] = []
+    for ln in v045_calls(c_ssa, "_dec(") {
+      if !ln.contains("impl_Dec_Int_dec(") {
+        gen_calls.push(ln)
+      }
+    }
+    assert_true(gen_calls.length() >= 3, c_ssa)
+    for c in gen_calls {
+      assert_true(c.contains("_dec(l %"), "every Vs::dec call must pass %__sret: " + c)
+    }
+  }
+}
