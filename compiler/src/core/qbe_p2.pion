@@ -5722,6 +5722,42 @@ fn qbe_resolve_builtin_eq_target_sym(
 }
 
 ///|
+/// Niche-`Option` null checks of `%a` / `%b`: both null is equal, one null is not, else falls into `both`.
+fn qbe_eq_null_pair(sb : StringBuilder, some : String, both : String) -> Unit {
+  sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
+  sb.write_string("    jnz %an, @a_null, " + some + "\n")
+  sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
+  sb.write_string(some + "\n    jnz %bn, @ret_false, " + both + "\n")
+  sb.write_string(both + "\n")
+}
+
+///|
+/// Returns the equality of the packed 32-bit payloads of `%a` / `%b` of type `ty`: `Float` compares as
+/// `s`, a type with its own `eq` function calls it, anything else compares raw. `p` prefixes the
+/// temporaries and `res` names the result.
+fn qbe_eq_packed_half(g : QbeGen, sb : StringBuilder, ty : Ty, p : String, res : String) -> Unit {
+  if qbe_is_float_ty(ty) {
+    sb.write_string("    %" + p + "aw =w copy %a\n    %" + p + "af =s cast %" + p + "aw\n")
+    sb.write_string("    %" + p + "bw =w copy %b\n    %" + p + "bf =s cast %" + p + "bw\n")
+    sb.write_string("    %" + res + " =w ceqs %" + p + "af, %" + p + "bf\n    ret %" + res + "\n")
+  } else if qbe_type_needs_eq_fn(g, ty) {
+    let child_sym = qbe_ensure_eq_fn_resolved(g, ty)
+    sb.write_string("    %" + p + "aw =w copy %a\n    %" + p + "al =l extuw %" + p + "aw\n")
+    sb.write_string("    %" + p + "bw =w copy %b\n    %" + p + "bl =l extuw %" + p + "bw\n")
+    sb.write_string("    %" + res + " =w call " + child_sym + "(l %" + p + "al, l %" + p + "bl)\n    ret %" + res + "\n")
+  } else {
+    sb.write_string("    %" + res + " =w ceql %a, %b\n    ret %" + res + "\n")
+  }
+}
+
+///|
+/// Closes an equality function with its shared `@ret_true` / `@ret_false` exits and queues it.
+fn qbe_eq_fn_finish(g : QbeGen, sb : StringBuilder) -> Unit {
+  sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
+  g.extra_fns.push(sb.to_string())
+}
+
+///|
 fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
   let fn_sym = "$pion_eq_" + qbe_freeze_ty_key(rty)
   if g.eq_fn_seen.contains(fn_sym) {
@@ -5831,8 +5867,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
         }
       }
       sb.write_string("@next\n    %ni =l add %i, 1\n    storel %ni, %i_slot\n    jmp @loop\n")
-      sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-      g.extra_fns.push(sb.to_string())
+      qbe_eq_fn_finish(g, sb)
       fn_sym
     }
     // `Bytes` (`+0` len, `+8` cap, `+16` data) compares length + content,
@@ -5859,8 +5894,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       sb.write_string("    %pap =l add %a, " + data_off + "\n    %pa =l loadl %pap\n")
       sb.write_string("    %pbp =l add %b, " + data_off + "\n    %pb =l loadl %pbp\n")
       sb.write_string("    %ok =w call " + eq_bytes_sym + "(l %pa, l %pb, l %la)\n    ret %ok\n")
-      sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-      g.extra_fns.push(sb.to_string())
+      qbe_eq_fn_finish(g, sb)
       fn_sym
     }
     TOption(inner) => {
@@ -5868,26 +5902,9 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
       if qbe_is_packed_opt_inner(g, inner) {
         let rinner = subst_ty(inner, g.cur_type_subst)
-        if qbe_is_float_ty(rinner) {
-          sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
-          sb.write_string("    jnz %an, @a_null, @a_some\n")
-          sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
-          sb.write_string("@a_some\n    jnz %bn, @ret_false, @both_some\n")
-          sb.write_string("@both_some\n")
-          sb.write_string("    %aw =w copy %a\n    %af =s cast %aw\n")
-          sb.write_string("    %bw =w copy %b\n    %bf =s cast %bw\n")
-          sb.write_string("    %ok =w ceqs %af, %bf\n    ret %ok\n")
-          sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-        } else if qbe_type_needs_eq_fn(g, rinner) {
-          let child_sym = qbe_ensure_eq_fn_resolved(g, rinner)
-          sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
-          sb.write_string("    jnz %an, @a_null, @a_some\n")
-          sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
-          sb.write_string("@a_some\n    jnz %bn, @ret_false, @both_some\n")
-          sb.write_string("@both_some\n")
-          sb.write_string("    %aw =w copy %a\n    %al =l extuw %aw\n")
-          sb.write_string("    %bw =w copy %b\n    %bl =l extuw %bw\n")
-          sb.write_string("    %ok =w call " + child_sym + "(l %al, l %bl)\n    ret %ok\n")
+        if qbe_is_float_ty(rinner) || qbe_type_needs_eq_fn(g, rinner) {
+          qbe_eq_null_pair(sb, "@a_some", "@both_some")
+          qbe_eq_packed_half(g, sb, rinner, "", "ok")
           sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
         } else {
           sb.write_string("    %ok =w ceql %a, %b\n    ret %ok\n}\n\n")
@@ -5897,11 +5914,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
           match qbe_lookup_builtin_eq_impl(g, inner) {
             Some(_) => {
               let child_sym = qbe_ensure_eq_fn_resolved(g, inner)
-              sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
-              sb.write_string("    jnz %an, @a_null, @a_some\n")
-              sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
-              sb.write_string("@a_some\n    jnz %bn, @ret_false, @both_some\n")
-              sb.write_string("@both_some\n")
+              qbe_eq_null_pair(sb, "@a_some", "@both_some")
               sb.write_string("    %ok =w call " + child_sym + "(l %a, l %b)\n    ret %ok\n")
               sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
             }
@@ -5909,11 +5922,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
               sb.write_string("    %ok =w ceql %a, %b\n    ret %ok\n}\n\n")
           }
         } else {
-          sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
-          sb.write_string("    jnz %an, @a_null, @a_some\n")
-          sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
-          sb.write_string("@a_some\n    jnz %bn, @ret_false, @both_some\n")
-          sb.write_string("@both_some\n")
+          qbe_eq_null_pair(sb, "@a_some", "@both_some")
           if !qbe_ty_no_eq_ptr_shortcut_resolved(g, inner) {
             sb.write_string("    %same =w ceql %a, %b\n    jnz %same, @ret_true, @cmp_val\n@cmp_val\n")
           }
@@ -5973,31 +5982,9 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
           sb.write_string("    %teq =w ceql %ta, %tb\n    jnz %teq, @chk_tag, @ret_false\n")
           sb.write_string("@chk_tag\n    %taw =w cnel %ta, 0\n    jnz %taw, @cmp_err, @cmp_ok\n")
           sb.write_string("@cmp_ok\n")
-          if qbe_is_float_ty(rok) {
-            sb.write_string("    %okaw =w copy %a\n    %okaf =s cast %okaw\n")
-            sb.write_string("    %okbw =w copy %b\n    %okbf =s cast %okbw\n")
-            sb.write_string("    %okres =w ceqs %okaf, %okbf\n    ret %okres\n")
-          } else if qbe_type_needs_eq_fn(g, rok) {
-            let child_sym = qbe_ensure_eq_fn_resolved(g, rok)
-            sb.write_string("    %okaw =w copy %a\n    %okal =l extuw %okaw\n")
-            sb.write_string("    %okbw =w copy %b\n    %okbl =l extuw %okbw\n")
-            sb.write_string("    %okres =w call " + child_sym + "(l %okal, l %okbl)\n    ret %okres\n")
-          } else {
-            sb.write_string("    %okres =w ceql %a, %b\n    ret %okres\n")
-          }
+          qbe_eq_packed_half(g, sb, rok, "ok", "okres")
           sb.write_string("@cmp_err\n")
-          if qbe_is_float_ty(rerr) {
-            sb.write_string("    %eraw =w copy %a\n    %eraf =s cast %eraw\n")
-            sb.write_string("    %erbw =w copy %b\n    %erbf =s cast %erbw\n")
-            sb.write_string("    %erres =w ceqs %eraf, %erbf\n    ret %erres\n")
-          } else if qbe_type_needs_eq_fn(g, rerr) {
-            let child_sym = qbe_ensure_eq_fn_resolved(g, rerr)
-            sb.write_string("    %eraw =w copy %a\n    %eral =l extuw %eraw\n")
-            sb.write_string("    %erbw =w copy %b\n    %erbl =l extuw %erbw\n")
-            sb.write_string("    %erres =w call " + child_sym + "(l %eral, l %erbl)\n    ret %erres\n")
-          } else {
-            sb.write_string("    %erres =w ceql %a, %b\n    ret %erres\n")
-          }
+          qbe_eq_packed_half(g, sb, rerr, "er", "erres")
           sb.write_string("@ret_false\n    ret 0\n}\n\n")
         }
         g.extra_fns.push(sb.to_string())
@@ -6013,8 +6000,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       qbe_emit_eq_field_cmp(g, sb, ok_ty, 8, "rok", "@ret_true")
       sb.write_string("@cmp_err\n")
       qbe_emit_eq_field_cmp(g, sb, err_ty, 8, "rerr", "@ret_true")
-      sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-      g.extra_fns.push(sb.to_string())
+      qbe_eq_fn_finish(g, sb)
       fn_sym
     }
     TTuple(elems) => {
@@ -6048,19 +6034,16 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       if elems.length() == 0 {
         sb.write_string("@t_0\n    jmp @ret_true\n")
       }
-      sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-      g.extra_fns.push(sb.to_string())
+      qbe_eq_fn_finish(g, sb)
       fn_sym
     }
     TStruct(sname, sargs) =>
       match qbe_lookup_builtin_eq_impl(g, rty) {
         Some(iinfo) => {
           let target_sym = qbe_resolve_builtin_eq_target_sym(g, iinfo, sargs)
-          let sb = StringBuilder()
-          sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
-          sb.write_string("    %r =l call " + target_sym + "(l %a, l %b)\n")
-          sb.write_string("    %w =w copy %r\n    ret %w\n}\n\n")
-          g.extra_fns.push(sb.to_string())
+          g.extra_fns.push(
+            "function w " + fn_sym + "(l %a, l %b) {\n@start\n    %r =l call " + target_sym + "(l %a, l %b)\n    %w =w copy %r\n    ret %w\n}\n\n",
+          )
           fn_sym
         }
         None =>
@@ -6098,8 +6081,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
                   if sinfo.field_tys.length() == 0 {
                     sb.write_string("@f_0\n    jmp @ret_true\n")
                   }
-                  sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-                  g.extra_fns.push(sb.to_string())
+                  qbe_eq_fn_finish(g, sb)
                   fn_sym
                 }
                 None => fn_sym
@@ -6110,11 +6092,9 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
       match qbe_lookup_builtin_eq_impl(g, rty) {
         Some(iinfo) => {
           let target_sym = qbe_resolve_builtin_eq_target_sym(g, iinfo, eargs)
-          let sb = StringBuilder()
-          sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
-          sb.write_string("    %r =l call " + target_sym + "(l %a, l %b)\n")
-          sb.write_string("    %w =w copy %r\n    ret %w\n}\n\n")
-          g.extra_fns.push(sb.to_string())
+          g.extra_fns.push(
+            "function w " + fn_sym + "(l %a, l %b) {\n@start\n    %r =l call " + target_sym + "(l %a, l %b)\n    %w =w copy %r\n    ret %w\n}\n\n",
+          )
           fn_sym
         }
         None =>
@@ -6125,11 +6105,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
               let sb = StringBuilder()
               sb.write_string("function w " + fn_sym + "(l %a, l %b) {\n@start\n")
               if layout.is_niche {
-                sb.write_string("    %an =w ceql %a, 0\n    %bn =w ceql %b, 0\n")
-                sb.write_string("    jnz %an, @a_null, @a_pay\n")
-                sb.write_string("@a_null\n    jnz %bn, @ret_true, @ret_false\n")
-                sb.write_string("@a_pay\n    jnz %bn, @ret_false, @both_pay\n")
-                sb.write_string("@both_pay\n")
+                qbe_eq_null_pair(sb, "@a_pay", "@both_pay")
                 if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
                   sb.write_string("    %same =w ceql %a, %b\n    jnz %same, @ret_true, @v_0\n")
                 } else {
@@ -6155,8 +6131,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
                   )
                   fi = fi + 1
                 }
-                sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-                g.extra_fns.push(sb.to_string())
+                qbe_eq_fn_finish(g, sb)
                 return fn_sym
               }
               if !qbe_ty_no_eq_ptr_shortcut_resolved(g, rty) {
@@ -6200,8 +6175,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
               if einfo.variants.length() == 0 {
                 sb.write_string("@vchk_0\n    jmp @ret_true\n")
               }
-              sb.write_string("@ret_true\n    ret 1\n@ret_false\n    ret 0\n}\n\n")
-              g.extra_fns.push(sb.to_string())
+              qbe_eq_fn_finish(g, sb)
               fn_sym
             }
             None => fn_sym
@@ -7181,6 +7155,140 @@ fn qbe_emit_closure_call_borrowed(
 }
 
 ///|
+fn qbe_warg(arg_vals : Array[String], off : Int, i : Int) -> String {
+  if arg_vals.length() > off + i { arg_vals[off + i] } else { "0" }
+}
+
+///|
+/// `<tmp> =<cls> call <sym>(l <w_val>, <args>...)`; each of `args` carries its own ABI class prefix.
+fn qbe_world_call(g : QbeGen, cls : String, sym : String, w_val : String, args : Array[String]) -> String {
+  let r = qbe_tmp(g)
+  let sb = StringBuilder()
+  sb.write_string(r + " =" + cls + " call " + sym + "(l " + w_val)
+  for a in args {
+    sb.write_string(", " + a)
+  }
+  sb.write_string(")")
+  qbe_emit(g, sb.to_string())
+  r
+}
+
+///|
+/// A World call returning a `w` flag widened to a `Bool` (`l`).
+fn qbe_world_bool(g : QbeGen, sym : String, w_val : String, args : Array[String]) -> String {
+  let rw = qbe_world_call(g, "w", sym, w_val, args)
+  let res = qbe_tmp(g)
+  qbe_emit(g, res + " =l extuw " + rw)
+  res
+}
+
+///|
+/// A World call that reports its status through a trailing `w` out-slot: returns `[raw, status_w]`.
+fn qbe_world_call_st(g : QbeGen, sym : String, w_val : String, args : Array[String]) -> Array[String] {
+  let slot = qbe_alloc_slot4(g)
+  args.push("l " + slot)
+  let raw = qbe_world_call(g, "l", sym, w_val, args)
+  let st = qbe_tmp(g)
+  qbe_emit(g, st + " =w loadw " + slot)
+  [raw, st]
+}
+
+///|
+/// Opens a two-armed selection into a fresh slot: labels `<tag><ok_sfx>`, `<tag><err_sfx>`, `<tag>_end`,
+/// branching to the error arm when `cond` is set (`err_if_set`) or clear. Returns `[slot, l_ok, l_err, l_end]`.
+fn qbe_world_sel_open(
+  g : QbeGen,
+  tag : String,
+  ok_sfx : String,
+  err_sfx : String,
+  cond : String,
+  err_if_set : Bool,
+) -> Array[String] {
+  let slot = qbe_alloc_slot(g)
+  let l_ok = qbe_lbl(g, tag + ok_sfx)
+  let l_err = qbe_lbl(g, tag + err_sfx)
+  let l_end = qbe_lbl(g, tag + "_end")
+  if err_if_set {
+    qbe_emit_term(g, "jnz " + cond + ", " + l_err + ", " + l_ok)
+  } else {
+    qbe_emit_term(g, "jnz " + cond + ", " + l_ok + ", " + l_err)
+  }
+  qbe_emit_lbl(g, l_ok)
+  [slot, l_ok, l_err, l_end]
+}
+
+///|
+/// Stores the ok arm's object and opens the error arm.
+fn qbe_world_sel_ok(g : QbeGen, sel : Array[String], obj : String) -> Unit {
+  qbe_emit(g, "storel " + obj + ", " + sel[0])
+  qbe_emit_term(g, "jmp " + sel[3])
+  qbe_emit_lbl(g, sel[2])
+}
+
+///|
+/// Stores the error arm's object, joins both arms and loads the selected object.
+fn qbe_world_sel_err(g : QbeGen, sel : Array[String], obj : String) -> String {
+  qbe_emit(g, "storel " + obj + ", " + sel[0])
+  qbe_emit_term(g, "jmp " + sel[3])
+  qbe_emit_lbl(g, sel[3])
+  let res = qbe_tmp(g)
+  qbe_emit(g, res + " =l loadl " + sel[0])
+  res
+}
+
+///|
+/// `Result[ok_ty, String]` from a World call: `Ok(ok_val)`, else `Err` of the literal `err_msg`
+/// (dropping `drop` first when non-empty) or, when `err_msg` is empty, of `ok_val` itself.
+fn qbe_world_result(
+  g : QbeGen,
+  tag : String,
+  cond : String,
+  err_if_set : Bool,
+  ok_val : String,
+  ok_ty : Ty,
+  drop : String,
+  err_msg : String,
+) -> String {
+  let sel = qbe_world_sel_open(g, tag, "_ok", "_err", cond, err_if_set)
+  qbe_world_sel_ok(g, sel, qbe_emit_result(g, 0, ok_val, ok_ty, TString))
+  if drop != "" {
+    qbe_emit(g, "call $pion_rc_dec(l " + drop + ")")
+  }
+  let err_v = if err_msg == "" { ok_val } else { qbe_emit_string_lit(g, err_msg) }
+  qbe_world_sel_err(g, sel, qbe_emit_result(g, 1, err_v, ok_ty, TString))
+}
+
+///|
+/// `Option[String]` from a World call: `Some(raw)` when `ok_w` is set, else `None` (dropping `raw`).
+fn qbe_world_opt_str(g : QbeGen, tag : String, ok_w : String, raw : String) -> String {
+  let sel = qbe_world_sel_open(g, tag, "_some", "_none", ok_w, false)
+  qbe_world_sel_ok(g, sel, qbe_emit_some(g, raw, TString))
+  qbe_emit(g, "call $pion_rc_dec(l " + raw + ")")
+  qbe_world_sel_err(g, sel, qbe_emit_none(g, TString))
+}
+
+///|
+/// `"exit <rc>"` (then `sep` when non-empty) as a fresh string; `rc_w` is the `w` exit status.
+fn qbe_world_exit_str(g : QbeGen, rc_w : String, sep : String) -> String {
+  let rc_l = qbe_tmp(g)
+  qbe_emit(g, rc_l + " =l extsw " + rc_w)
+  let rc_str = qbe_tmp(g)
+  qbe_emit(g, rc_str + " =l call $pion_int_to_str(l " + rc_l + ")")
+  let pre_s = qbe_emit_string_lit(g, "exit ")
+  let sep_s = if sep == "" { "" } else { qbe_emit_string_lit(g, sep) }
+  let mut s = qbe_tmp(g)
+  qbe_emit(g, s + " =l call $pion_str_concat(l " + pre_s + ", l " + rc_str + ")")
+  qbe_emit(g, "call $pion_rc_dec(l " + rc_str + ")")
+  if sep != "" {
+    let p = qbe_tmp(g)
+    qbe_emit(g, p + " =l call $pion_str_concat(l " + s + ", l " + sep_s + ")")
+    qbe_emit(g, "call $pion_rc_dec(l " + s + ")")
+    s = p
+  }
+  s
+}
+
+///|
 fn qbe_emit_world_builtin_vals(
   g : QbeGen,
   name : String,
@@ -7191,368 +7299,62 @@ fn qbe_emit_world_builtin_vals(
 ) -> QbeVal {
   let mut res = "0"
   let mut rty = TUnit
-  if name == "io_print" {
-    let s = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    qbe_emit(g, "call $pion_world_print(l " + w_val + ", l " + s + ")")
-    rty = TUnit
-  } else if name == "io_println" {
-    let s = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    qbe_emit(g, "call $pion_world_println(l " + w_val + ", l " + s + ")")
-    rty = TUnit
-  } else if name == "io_eprintln" {
-    let s = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    qbe_emit(g, "call $pion_world_eprintln(l " + w_val + ", l " + s + ")")
-    rty = TUnit
+  let a0 = qbe_warg(arg_vals, off, 0)
+  let a1 = qbe_warg(arg_vals, off, 1)
+  if name == "io_print" || name == "io_println" || name == "io_eprintln" {
+    let sym = if name == "io_print" { "print" } else if name == "io_println" { "println" } else { "eprintln" }
+    qbe_emit(g, "call $pion_world_" + sym + "(l " + w_val + ", l " + a0 + ")")
   } else if name == "io_read_line" {
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw_s = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_s + " =l call $pion_world_read_line(l " + w_val + ", l " + ok_slot + ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_some = qbe_lbl(g, "rl_some")
-    let l_none = qbe_lbl(g, "rl_none")
-    let l_end = qbe_lbl(g, "rl_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_some + ", " + l_none)
-    qbe_emit_lbl(g, l_some)
-    let some_obj = qbe_emit_some(g, raw_s, TString)
-    qbe_emit(g, "storel " + some_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_none)
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_s + ")")
-    let none_obj = qbe_emit_none(g, TString)
-    qbe_emit(g, "storel " + none_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_read_line", w_val, [])
+    res = qbe_world_opt_str(g, "rl", r[1], r[0])
     rty = TOption(TString)
   } else if name == "fs_read" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw_s = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_s +
-      " =l call $pion_world_fs_read(l " +
-      w_val +
-      ", l " +
-      p +
-      ", l " +
-      ok_slot +
-      ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsr_ok")
-    let l_err = qbe_lbl(g, "fsr_err")
-    let l_end = qbe_lbl(g, "fsr_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw_s, TString, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_s + ")")
-    let err_s = qbe_emit_string_lit(g, "fs_read failed")
-    let err_obj = qbe_emit_result(g, 1, err_s, TString, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_fs_read", w_val, ["l " + a0])
+    res = qbe_world_result(g, "fsr", r[1], false, r[0], TString, r[0], "fs_read failed")
     rty = TResult(TString, TString)
   } else if name == "fs_read_if_exists" || name == "fs_read_bytes_if_exists" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
     let as_bytes = name == "fs_read_bytes_if_exists"
-    let elem_ty = if as_bytes { TBytes } else { TString }
-    let st_slot = qbe_alloc_slot4(g)
-    let raw_v = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_v +
-      " =l call $pion_world_fs_read_strict(l " +
-      w_val +
-      ", l " +
-      p +
-      ", w " +
-      (if as_bytes { "1" } else { "0" }) +
-      ", l " +
-      st_slot +
-      ")",
-    )
-    let st_w = qbe_tmp(g)
-    qbe_emit(g, st_w + " =w loadw " + st_slot)
-    let is_err = qbe_tmp(g)
-    qbe_emit(g, is_err + " =w csltw " + st_w + ", 0")
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsri_ok")
-    let l_err = qbe_lbl(g, "fsri_err")
-    let l_end = qbe_lbl(g, "fsri_end")
-    qbe_emit_term(g, "jnz " + is_err + ", " + l_err + ", " + l_ok)
-    qbe_emit_lbl(g, l_ok)
     // Both TString and TBytes use niche Option representation: non-null ptr = Some, 0 = None.
-    let ok_obj = qbe_emit_result(g, 0, raw_v, TOption(elem_ty), TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_obj = qbe_emit_result(g, 1, raw_v, TOption(elem_ty), TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
-    rty = TResult(TOption(elem_ty), TString)
-  } else if name == "fs_write" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let c = if arg_vals.length() > off + 1 { arg_vals[off + 1] } else { "0" }
-    let ok_w = qbe_tmp(g)
-    qbe_emit(
-      g,
-      ok_w + " =w call $pion_world_fs_write(l " + w_val + ", l " + p + ", l " + c + ")",
-    )
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsw_ok")
-    let l_err = qbe_lbl(g, "fsw_err")
-    let l_end = qbe_lbl(g, "fsw_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, "0", TUnit, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_s = qbe_emit_string_lit(g, "fs_write failed")
-    let err_obj = qbe_emit_result(g, 1, err_s, TUnit, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let ok_ty = TOption(if as_bytes { TBytes } else { TString })
+    let mode = if as_bytes { "w 1" } else { "w 0" }
+    let r = qbe_world_call_st(g, "$pion_world_fs_read_strict", w_val, ["l " + a0, mode])
+    let is_err = qbe_tmp(g)
+    qbe_emit(g, is_err + " =w csltw " + r[1] + ", 0")
+    res = qbe_world_result(g, "fsri", is_err, true, r[0], ok_ty, "", "")
+    rty = TResult(ok_ty, TString)
+  } else if name == "fs_write" || name == "fs_write_bytes" || name == "fs_append" {
+    let tag = if name == "fs_write" { "fsw" } else if name == "fs_write_bytes" { "fswb" } else { "fsap" }
+    let ok_w = qbe_world_call(g, "w", "$pion_world_" + name, w_val, ["l " + a0, "l " + a1])
+    res = qbe_world_result(g, tag, ok_w, false, "0", TUnit, "", name + " failed")
     rty = TResult(TUnit, TString)
   } else if name == "fs_read_bytes" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw_b = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_b +
-      " =l call $pion_world_fs_read_bytes(l " +
-      w_val +
-      ", l " +
-      p +
-      ", l " +
-      ok_slot +
-      ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsrb_ok")
-    let l_err = qbe_lbl(g, "fsrb_err")
-    let l_end = qbe_lbl(g, "fsrb_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw_b, TBytes, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_b + ")")
-    let err_s = qbe_emit_string_lit(g, "fs_read_bytes failed")
-    let err_obj = qbe_emit_result(g, 1, err_s, TBytes, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_fs_read_bytes", w_val, ["l " + a0])
+    res = qbe_world_result(g, "fsrb", r[1], false, r[0], TBytes, r[0], "fs_read_bytes failed")
     rty = TResult(TBytes, TString)
-  } else if name == "fs_write_bytes" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let b = if arg_vals.length() > off + 1 { arg_vals[off + 1] } else { "0" }
-    let ok_w = qbe_tmp(g)
-    qbe_emit(
-      g,
-      ok_w + " =w call $pion_world_fs_write_bytes(l " + w_val + ", l " + p + ", l " + b + ")",
-    )
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fswb_ok")
-    let l_err = qbe_lbl(g, "fswb_err")
-    let l_end = qbe_lbl(g, "fswb_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, "0", TUnit, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_s = qbe_emit_string_lit(g, "fs_write_bytes failed")
-    let err_obj = qbe_emit_result(g, 1, err_s, TUnit, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
-    rty = TResult(TUnit, TString)
-  } else if name == "fs_append" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let c = if arg_vals.length() > off + 1 { arg_vals[off + 1] } else { "0" }
-    let ok_w = qbe_tmp(g)
-    qbe_emit(
-      g,
-      ok_w + " =w call $pion_world_fs_append(l " + w_val + ", l " + p + ", l " + c + ")",
-    )
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsap_ok")
-    let l_err = qbe_lbl(g, "fsap_err")
-    let l_end = qbe_lbl(g, "fsap_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, "0", TUnit, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_s = qbe_emit_string_lit(g, "fs_append failed")
-    let err_obj = qbe_emit_result(g, 1, err_s, TUnit, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
-    rty = TResult(TUnit, TString)
-  } else if name == "fs_mtime_ms" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_fs_mtime_ms(l " + w_val + ", l " + p + ")")
+  } else if name == "fs_mtime_ms" || name == "fs_size" {
+    res = qbe_world_call(g, "l", "$pion_world_" + name, w_val, ["l " + a0])
     rty = TInt64
-  } else if name == "fs_exists" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(g, rw + " =w call $pion_world_fs_exists(l " + w_val + ", l " + p + ")")
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
-    rty = TBool
-  } else if name == "fs_is_dir" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(g, rw + " =w call $pion_world_fs_is_dir(l " + w_val + ", l " + p + ")")
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
-    rty = TBool
-  } else if name == "fs_mkdir_p" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(g, rw + " =w call $pion_world_fs_mkdir_p(l " + w_val + ", l " + p + ")")
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
-    rty = TBool
-  } else if name == "fs_remove" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(g, rw + " =w call $pion_world_fs_remove(l " + w_val + ", l " + p + ")")
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
+  } else if name == "fs_exists" || name == "fs_is_dir" || name == "fs_mkdir_p" || name == "fs_remove" {
+    res = qbe_world_bool(g, "$pion_world_" + name, w_val, ["l " + a0])
     rty = TBool
   } else if name == "fs_remove_if_exists" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let st_slot = qbe_alloc_slot4(g)
-    let raw_e = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_e + " =l call $pion_world_fs_remove_strict(l " + w_val + ", l " + p + ", l " + st_slot + ")",
-    )
-    let st_w = qbe_tmp(g)
-    qbe_emit(g, st_w + " =w loadw " + st_slot)
+    let r = qbe_world_call_st(g, "$pion_world_fs_remove_strict", w_val, ["l " + a0])
     let is_err = qbe_tmp(g)
-    qbe_emit(g, is_err + " =w csltw " + st_w + ", 0")
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsrm_ok")
-    let l_err = qbe_lbl(g, "fsrm_err")
-    let l_end = qbe_lbl(g, "fsrm_end")
-    qbe_emit_term(g, "jnz " + is_err + ", " + l_err + ", " + l_ok)
-    qbe_emit_lbl(g, l_ok)
+    qbe_emit(g, is_err + " =w csltw " + r[1] + ", 0")
+    let sel = qbe_world_sel_open(g, "fsrm", "_ok", "_err", is_err, true)
     let bval = qbe_tmp(g)
-    qbe_emit(g, bval + " =l extuw " + st_w)
-    let ok_obj = qbe_emit_result(g, 0, bval, TBool, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_obj = qbe_emit_result(g, 1, raw_e, TBool, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    qbe_emit(g, bval + " =l extuw " + r[1])
+    qbe_world_sel_ok(g, sel, qbe_emit_result(g, 0, bval, TBool, TString))
+    res = qbe_world_sel_err(g, sel, qbe_emit_result(g, 1, r[0], TBool, TString))
     rty = TResult(TBool, TString)
-  } else if name == "fs_rename" {
-    let p1 = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let p2 = if arg_vals.length() > off + 1 { arg_vals[off + 1] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(
-      g,
-      rw +
-      " =w call $pion_world_fs_rename(l " +
-      w_val +
-      ", l " +
-      p1 +
-      ", l " +
-      p2 +
-      ")",
-    )
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
+  } else if name == "fs_rename" || name == "fs_symlink" {
+    res = qbe_world_bool(g, "$pion_world_" + name, w_val, ["l " + a0, "l " + a1])
     rty = TBool
-  } else if name == "fs_size" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_fs_size(l " + w_val + ", l " + p + ")")
-    rty = TInt64
   } else if name == "fs_lstat" || name == "fs_readlink" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw_s = qbe_tmp(g)
-    let csym = if name == "fs_lstat" {
-      "$pion_world_fs_lstat"
-    } else {
-      "$pion_world_fs_readlink"
-    }
-    qbe_emit(
-      g,
-      raw_s + " =l call " + csym + "(l " + w_val + ", l " + p + ", l " + ok_slot + ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsl_ok")
-    let l_err = qbe_lbl(g, "fsl_err")
-    let l_end = qbe_lbl(g, "fsl_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw_s, TString, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_obj = qbe_emit_result(g, 1, raw_s, TString, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_" + name, w_val, ["l " + a0])
+    res = qbe_world_result(g, "fsl", r[1], false, r[0], TString, "", "")
     rty = TResult(TString, TString)
-  } else if name == "fs_symlink" {
-    let t = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let lp = if arg_vals.length() > off + 1 { arg_vals[off + 1] } else { "0" }
-    let rw = qbe_tmp(g)
-    qbe_emit(
-      g,
-      rw + " =w call $pion_world_fs_symlink(l " + w_val + ", l " + t + ", l " + lp + ")",
-    )
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
-    rty = TBool
   } else if name == "fs_chmod" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
     let m_w = if arg_vals.length() > off + 1 {
       if qbe_abi_ty(arg_tys[off + 1]) == "w" {
         arg_vals[off + 1]
@@ -7564,81 +7366,31 @@ fn qbe_emit_world_builtin_vals(
     } else {
       "0"
     }
-    let rw = qbe_tmp(g)
-    qbe_emit(
-      g,
-      rw + " =w call $pion_world_fs_chmod(l " + w_val + ", l " + p + ", w " + m_w + ")",
-    )
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l extuw " + rw)
+    res = qbe_world_bool(g, "$pion_world_fs_chmod", w_val, ["l " + a0, "w " + m_w])
     rty = TBool
   } else if name == "fs_read_range_nofollow" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let off_l = if arg_vals.length() > off + 1 {
-      qbe_as_l(g, qval(arg_vals[off + 1], arg_tys[off + 1]))
-    } else {
-      "0"
+    let args = ["l " + a0]
+    let mut i = 1
+    while i <= 3 {
+      let v = if arg_vals.length() > off + i {
+        qbe_as_l(g, qval(arg_vals[off + i], arg_tys[off + i]))
+      } else {
+        "0"
+      }
+      args.push("l " + v)
+      i = i + 1
     }
-    let len_l = if arg_vals.length() > off + 2 {
-      qbe_as_l(g, qval(arg_vals[off + 2], arg_tys[off + 2]))
-    } else {
-      "0"
-    }
-    let exp_l = if arg_vals.length() > off + 3 {
-      qbe_as_l(g, qval(arg_vals[off + 3], arg_tys[off + 3]))
-    } else {
-      "0"
-    }
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw +
-      " =l call $pion_world_fs_read_range_nofollow(l " +
-      w_val +
-      ", l " +
-      p +
-      ", l " +
-      off_l +
-      ", l " +
-      len_l +
-      ", l " +
-      exp_l +
-      ", l " +
-      ok_slot +
-      ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "fsrn_ok")
-    let l_err = qbe_lbl(g, "fsrn_err")
-    let l_end = qbe_lbl(g, "fsrn_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_ok + ", " + l_err)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw, TBytes, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let err_obj = qbe_emit_result(g, 1, raw, TBytes, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_fs_read_range_nofollow", w_val, args)
+    res = qbe_world_result(g, "fsrn", r[1], false, r[0], TBytes, "", "")
     rty = TResult(TBytes, TString)
   } else if name == "fs_list_dir" {
-    let p = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_fs_list_dir(l " + w_val + ", l " + p + ")")
+    res = qbe_world_call(g, "l", "$pion_world_fs_list_dir", w_val, ["l " + a0])
     rty = TArray(TString)
   } else if name == "args_get" || name == "world_args" {
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_args(l " + w_val + ")")
+    res = qbe_world_call(g, "l", "$pion_world_args", w_val, [])
     rty = TArray(TString)
   } else if name == "world_argc" {
-    let r64 = qbe_tmp(g)
-    qbe_emit(g, r64 + " =l call $pion_world_argc(l " + w_val + ")")
+    let r64 = qbe_world_call(g, "l", "$pion_world_argc", w_val, [])
     res = qbe_tmp(g)
     qbe_emit(g, res + " =w copy " + r64)
     rty = TInt
@@ -7648,145 +7400,36 @@ fn qbe_emit_world_builtin_vals(
     } else {
       "0"
     }
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_argv(l " + w_val + ", l " + idx + ")")
+    res = qbe_world_call(g, "l", "$pion_world_argv", w_val, ["l " + idx])
     rty = TString
   } else if name == "env_get" {
-    let k = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let ok_slot = qbe_alloc_slot4(g)
-    let raw_s = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_s +
-      " =l call $pion_world_env_get(l " +
-      w_val +
-      ", l " +
-      k +
-      ", l " +
-      ok_slot +
-      ")",
-    )
-    let ok_w = qbe_tmp(g)
-    qbe_emit(g, ok_w + " =w loadw " + ok_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_some = qbe_lbl(g, "env_some")
-    let l_none = qbe_lbl(g, "env_none")
-    let l_end = qbe_lbl(g, "env_end")
-    qbe_emit_term(g, "jnz " + ok_w + ", " + l_some + ", " + l_none)
-    qbe_emit_lbl(g, l_some)
-    let some_obj = qbe_emit_some(g, raw_s, TString)
-    qbe_emit(g, "storel " + some_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_none)
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_s + ")")
-    let none_obj = qbe_emit_none(g, TString)
-    qbe_emit(g, "storel " + none_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_env_get", w_val, ["l " + a0])
+    res = qbe_world_opt_str(g, "env", r[1], r[0])
     rty = TOption(TString)
   } else if name == "clock_now_ms" {
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l call $pion_world_clock_ms(l " + w_val + ")")
+    res = qbe_world_call(g, "l", "$pion_world_clock_ms", w_val, [])
     rty = TInt64
   } else if name == "proc_exec" {
-    let arr = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =w call $pion_world_exec(l " + w_val + ", l " + arr + ")")
+    res = qbe_world_call(g, "w", "$pion_world_exec", w_val, ["l " + a0])
     rty = TInt
   } else if name == "proc_exec_capture" {
-    let arr = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rc_slot = qbe_alloc_slot4(g)
-    let raw_s = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_s +
-      " =l call $pion_world_exec_capture(l " +
-      w_val +
-      ", l " +
-      arr +
-      ", l " +
-      rc_slot +
-      ")",
-    )
-    let rc_w = qbe_tmp(g)
-    qbe_emit(g, rc_w + " =w loadw " + rc_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "pexc_ok")
-    let l_err = qbe_lbl(g, "pexc_err")
-    let l_end = qbe_lbl(g, "pexc_end")
-    qbe_emit_term(g, "jnz " + rc_w + ", " + l_err + ", " + l_ok)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw_s, TString, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    let rc_l = qbe_tmp(g)
-    qbe_emit(g, rc_l + " =l extsw " + rc_w)
-    let rc_str = qbe_tmp(g)
-    qbe_emit(g, rc_str + " =l call $pion_int_to_str(l " + rc_l + ")")
-    let pre_s = qbe_emit_string_lit(g, "exit ")
-    let sep_s = qbe_emit_string_lit(g, ": ")
-    let p1 = qbe_tmp(g)
-    qbe_emit(g, p1 + " =l call $pion_str_concat(l " + pre_s + ", l " + rc_str + ")")
-    qbe_emit(g, "call $pion_rc_dec(l " + rc_str + ")")
-    let p2 = qbe_tmp(g)
-    qbe_emit(g, p2 + " =l call $pion_str_concat(l " + p1 + ", l " + sep_s + ")")
-    qbe_emit(g, "call $pion_rc_dec(l " + p1 + ")")
+    let r = qbe_world_call_st(g, "$pion_world_exec_capture", w_val, ["l " + a0])
+    let sel = qbe_world_sel_open(g, "pexc", "_ok", "_err", r[1], true)
+    qbe_world_sel_ok(g, sel, qbe_emit_result(g, 0, r[0], TString, TString))
+    let p2 = qbe_world_exit_str(g, r[1], ": ")
     let err_s = qbe_tmp(g)
-    qbe_emit(g, err_s + " =l call $pion_str_concat(l " + p2 + ", l " + raw_s + ")")
+    qbe_emit(g, err_s + " =l call $pion_str_concat(l " + p2 + ", l " + r[0] + ")")
     qbe_emit(g, "call $pion_rc_dec(l " + p2 + ")")
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_s + ")")
-    let err_obj = qbe_emit_result(g, 1, err_s, TString, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    qbe_emit(g, "call $pion_rc_dec(l " + r[0] + ")")
+    res = qbe_world_sel_err(g, sel, qbe_emit_result(g, 1, err_s, TString, TString))
     rty = TResult(TString, TString)
   } else if name == "proc_exec_capture_bytes" {
-    let arr = if arg_vals.length() > off { arg_vals[off] } else { "0" }
-    let rc_slot = qbe_alloc_slot4(g)
-    let raw_b = qbe_tmp(g)
-    qbe_emit(
-      g,
-      raw_b +
-      " =l call $pion_world_exec_capture_bytes(l " +
-      w_val +
-      ", l " +
-      arr +
-      ", l " +
-      rc_slot +
-      ")",
-    )
-    let rc_w = qbe_tmp(g)
-    qbe_emit(g, rc_w + " =w loadw " + rc_slot)
-    let res_slot = qbe_alloc_slot(g)
-    let l_ok = qbe_lbl(g, "pexb_ok")
-    let l_err = qbe_lbl(g, "pexb_err")
-    let l_end = qbe_lbl(g, "pexb_end")
-    qbe_emit_term(g, "jnz " + rc_w + ", " + l_err + ", " + l_ok)
-    qbe_emit_lbl(g, l_ok)
-    let ok_obj = qbe_emit_result(g, 0, raw_b, TBytes, TString)
-    qbe_emit(g, "storel " + ok_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_err)
-    qbe_emit(g, "call $pion_rc_dec(l " + raw_b + ")")
-    let rc_l = qbe_tmp(g)
-    qbe_emit(g, rc_l + " =l extsw " + rc_w)
-    let rc_str = qbe_tmp(g)
-    qbe_emit(g, rc_str + " =l call $pion_int_to_str(l " + rc_l + ")")
-    let pre_s = qbe_emit_string_lit(g, "exit ")
-    let err_s = qbe_tmp(g)
-    qbe_emit(g, err_s + " =l call $pion_str_concat(l " + pre_s + ", l " + rc_str + ")")
-    qbe_emit(g, "call $pion_rc_dec(l " + rc_str + ")")
-    let err_obj = qbe_emit_result(g, 1, err_s, TBytes, TString)
-    qbe_emit(g, "storel " + err_obj + ", " + res_slot)
-    qbe_emit_term(g, "jmp " + l_end)
-    qbe_emit_lbl(g, l_end)
-    res = qbe_tmp(g)
-    qbe_emit(g, res + " =l loadl " + res_slot)
+    let r = qbe_world_call_st(g, "$pion_world_exec_capture_bytes", w_val, ["l " + a0])
+    let sel = qbe_world_sel_open(g, "pexb", "_ok", "_err", r[1], true)
+    qbe_world_sel_ok(g, sel, qbe_emit_result(g, 0, r[0], TBytes, TString))
+    qbe_emit(g, "call $pion_rc_dec(l " + r[0] + ")")
+    let err_s = qbe_world_exit_str(g, r[1], "")
+    res = qbe_world_sel_err(g, sel, qbe_emit_result(g, 1, err_s, TBytes, TString))
     rty = TResult(TBytes, TString)
   }
   qval(res, rty)

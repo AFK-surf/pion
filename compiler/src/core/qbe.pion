@@ -2473,6 +2473,269 @@ fn qbe_unbox_untyped_result_to_packed(
 }
 
 ///|
+///|
+/// Whether a value of `ty` (coming from `src_opt`) needs the untyped-`None` (`none_mode`) or the
+/// packed-`Result` normalization.
+fn qbe_untyped_norm_need(g : QbeGen, none_mode : Bool, src_opt : Option[Ty], ty : Ty) -> Bool {
+  match src_opt {
+    Some(s) =>
+      if none_mode {
+        qbe_needs_untyped_option_norm(g, s, ty)
+      } else {
+        qbe_needs_untyped_result_norm(g, s, ty)
+      }
+    None => if none_mode { qbe_ty_has_niche_option(g, ty) } else { qbe_ty_has_packed_result(g, ty) }
+  }
+}
+
+///|
+fn qbe_untyped_norm(
+  g : QbeGen,
+  none_mode : Bool,
+  reg : String,
+  src_opt : Option[Ty],
+  ty : Ty,
+  dec_old : Bool,
+) -> String {
+  if none_mode {
+    qbe_normalize_untyped_none_in_val(g, reg, src_opt, ty, dec_old)
+  } else {
+    qbe_normalize_untyped_result_in_val(g, reg, src_opt, ty, dec_old)
+  }
+}
+
+///|
+/// Normalizes the payload of a niche `Option` (the pointer `cur` itself) when it is non-null.
+fn qbe_untyped_norm_niche_opt(
+  g : QbeGen,
+  none_mode : Bool,
+  cur : String,
+  src_oin_opt : Option[Ty],
+  oin : Ty,
+  dec_old : Bool,
+  pfx : String,
+) -> String {
+  let slot = qbe_alloc_slot(g)
+  let l_some = qbe_lbl(g, pfx + "some")
+  let l_none = qbe_lbl(g, pfx + "none")
+  let l_end = qbe_lbl(g, pfx + "end")
+  qbe_emit_jnz_l(g, cur, l_some, l_none)
+  qbe_emit_lbl(g, l_some)
+  let np = qbe_untyped_norm(g, none_mode, cur, src_oin_opt, oin, dec_old)
+  qbe_emit(g, "storel " + np + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_none)
+  qbe_emit(g, "storel 0, " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  r
+}
+
+///|
+/// Rebuilds a boxed `Some` around the normalized payload; `None` passes through.
+fn qbe_untyped_norm_boxed_opt(
+  g : QbeGen,
+  none_mode : Bool,
+  reg : String,
+  src_oin_opt : Option[Ty],
+  oin : Ty,
+  ty : Ty,
+  dec_old : Bool,
+  pfx : String,
+) -> String {
+  let slot = qbe_alloc_slot(g)
+  let tag = qbe_tmp(g)
+  let l_some = qbe_lbl(g, pfx + "some")
+  let l_none = qbe_lbl(g, pfx + "none")
+  let l_end = qbe_lbl(g, pfx + "end")
+  qbe_emit(g, tag + " =l loadl " + reg)
+  qbe_emit_jnz_l(g, tag, l_some, l_none)
+  qbe_emit_lbl(g, l_some)
+  let p1 = qbe_tmp(g)
+  let pay = qbe_tmp(g)
+  qbe_emit(g, p1 + " =l add " + reg + ", 8")
+  qbe_emit(g, pay + " =l loadl " + p1)
+  let np = qbe_untyped_norm(g, none_mode, pay, src_oin_opt, oin, false)
+  let nbox = qbe_emit_some(g, qbe_as_l(g, qval(np, oin)), oin)
+  if dec_old {
+    qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+  }
+  qbe_emit(g, "storel " + nbox + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_none)
+  if !dec_old {
+    qbe_rc_inc(g, reg, ty)
+  }
+  qbe_emit(g, "storel " + reg + ", " + slot)
+  qbe_emit_term(g, "jmp " + l_end)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  r
+}
+
+///|
+/// One arm (`arm` 0 = `Ok`, 1 = `Err`) of a boxed `Result` rebuild: re-boxes the normalized payload
+/// when `need`, else stores `reg` itself; then jumps to `l_end`.
+fn qbe_untyped_norm_result_arm(
+  g : QbeGen,
+  none_mode : Bool,
+  reg : String,
+  slot : String,
+  l_end : String,
+  need : Bool,
+  src_opt : Option[Ty],
+  arm : Int,
+  ty : Ty,
+  ok_ty : Ty,
+  err_ty : Ty,
+  dec_old : Bool,
+) -> Unit {
+  if need {
+    let arm_ty = if arm == 0 { ok_ty } else { err_ty }
+    let p1 = qbe_tmp(g)
+    let pay = qbe_tmp(g)
+    qbe_emit(g, p1 + " =l add " + reg + ", 8")
+    qbe_emit(g, pay + " =l loadl " + p1)
+    let np = qbe_untyped_norm(g, none_mode, pay, src_opt, arm_ty, false)
+    let nbox = qbe_emit_result(g, arm, qbe_as_l(g, qval(np, arm_ty)), ok_ty, err_ty)
+    if dec_old {
+      qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+    }
+    qbe_emit(g, "storel " + nbox + ", " + slot)
+  } else {
+    if !dec_old {
+      qbe_rc_inc(g, reg, ty)
+    }
+    qbe_emit(g, "storel " + reg + ", " + slot)
+  }
+  qbe_emit_term(g, "jmp " + l_end)
+}
+
+///|
+/// Rebuilds a boxed (non-packed) `Result` whose `Ok` / `Err` payload needs normalization.
+fn qbe_untyped_norm_boxed_result(
+  g : QbeGen,
+  none_mode : Bool,
+  reg : String,
+  srcs : (Option[Ty], Option[Ty]),
+  needs : (Bool, Bool),
+  ty : Ty,
+  ok_ty : Ty,
+  err_ty : Ty,
+  dec_old : Bool,
+  pfx : String,
+) -> String {
+  let slot = qbe_alloc_slot(g)
+  let tag = qbe_tmp(g)
+  let is_ok = qbe_tmp(g)
+  let l_ok = qbe_lbl(g, pfx + "ok")
+  let l_err = qbe_lbl(g, pfx + "err")
+  let l_end = qbe_lbl(g, pfx + "end")
+  qbe_emit(g, tag + " =l loadl " + reg)
+  qbe_emit(g, is_ok + " =w ceql " + tag + ", 0")
+  qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
+  qbe_emit_lbl(g, l_ok)
+  qbe_untyped_norm_result_arm(g, none_mode, reg, slot, l_end, needs.0, srcs.0, 0, ty, ok_ty, err_ty, dec_old)
+  qbe_emit_lbl(g, l_err)
+  qbe_untyped_norm_result_arm(g, none_mode, reg, slot, l_end, needs.1, srcs.1, 1, ty, ok_ty, err_ty, dec_old)
+  qbe_emit_lbl(g, l_end)
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =l loadl " + slot)
+  r
+}
+
+///|
+/// Rebuilds a tuple whose elements need normalization into a fresh tuple object.
+fn qbe_untyped_norm_tuple(
+  g : QbeGen,
+  none_mode : Bool,
+  reg : String,
+  src_elems_opt : Option[Array[Ty]],
+  elems : Array[Ty],
+  dec_old : Bool,
+) -> String {
+  let obj_slots : Array[Int] = []
+  let tp_names : Array[String] = []
+  let tp_slots : Array[Array[Int]] = []
+  let vals : Array[String] = []
+  let mut i = 0
+  while i < elems.length() {
+    let ety = subst_ty(elems[i], g.cur_type_subst)
+    let p = if i == 0 {
+      reg
+    } else {
+      let tp = qbe_tmp(g)
+      qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
+      tp
+    }
+    let cur = qbe_tmp(g)
+    qbe_emit(g, cur + " =l loadl " + p)
+    let src_e_opt : Option[Ty] = match src_elems_opt {
+      Some(se) => Some(se[i])
+      None => None
+    }
+    if qbe_untyped_norm_need(g, none_mode, src_e_opt, ety) {
+      vals.push(qbe_untyped_norm(g, none_mode, cur, src_e_opt, ety, false))
+    } else {
+      if qbe_is_obj_ty(g, ety) {
+        qbe_rc_inc(g, cur, ety)
+      } else {
+        match ety {
+          TParam(tn) => if qbe_tp_live(g, tn) { qbe_rc_inc(g, cur, ety) }
+          _ => ()
+        }
+      }
+      vals.push(cur)
+    }
+    if qbe_is_obj_ty(g, ety) {
+      obj_slots.push(i)
+    } else {
+      match ety {
+        TParam(tn) => if qbe_tp_live(g, tn) { qbe_add_tp_drop_slot(tp_names, tp_slots, tn, i) }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
+  let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
+  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
+  let alloc_sz = sz + drop_arg.tail_words.length() * 8
+  let new_obj = qbe_tmp(g)
+  qbe_emit(
+    g,
+    new_obj +
+    " =l call $pion_alloc_uninit(w " +
+    alloc_sz.to_string() +
+    ", w " +
+    (4 + drop_arg.tag_flags).to_string() +
+    ", l " +
+    drop_arg.drop_val +
+    ")" +
+    qbe_prof_site_suffix(g, if obj_slots.length() == 0 && tp_names.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }),
+  )
+  i = 0
+  while i < elems.length() {
+    let p = if i == 0 {
+      new_obj
+    } else {
+      let tp = qbe_tmp(g)
+      qbe_emit(g, tp + " =l add " + new_obj + ", " + (i * 8).to_string())
+      tp
+    }
+    qbe_emit(g, "storel " + vals[i] + ", " + p)
+    i = i + 1
+  }
+  qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
+  if dec_old {
+    qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
+  }
+  new_obj
+}
+
+///|
 fn qbe_normalize_untyped_result_in_val(
   g : QbeGen,
   reg : String,
@@ -2491,65 +2754,18 @@ fn qbe_normalize_untyped_result_in_val(
           }
         None => None
       }
-      let need_in = match src_oin_opt {
-        Some(so) => qbe_needs_untyped_result_norm(g, so, oin)
-        None => qbe_ty_has_packed_result(g, oin)
-      }
-      if !need_in {
+      if !qbe_untyped_norm_need(g, false, src_oin_opt, oin) {
         if !dec_old && qbe_is_obj_ty(g, ty) {
           qbe_rc_inc(g, reg, ty)
         }
         return reg
       }
       if qbe_is_niche_opt_inner(g, oin) {
-        let slot = qbe_alloc_slot(g)
-        let l_some = qbe_lbl(g, "opt_rn_some")
-        let l_none = qbe_lbl(g, "opt_rn_none")
-        let l_end = qbe_lbl(g, "opt_rn_end")
-        qbe_emit_jnz_l(g, reg, l_some, l_none)
-        qbe_emit_lbl(g, l_some)
-        let np = qbe_normalize_untyped_result_in_val(g, reg, src_oin_opt, oin, dec_old)
-        qbe_emit(g, "storel " + np + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_none)
-        qbe_emit(g, "storel 0, " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        qbe_untyped_norm_niche_opt(g, false, reg, src_oin_opt, oin, dec_old, "opt_rn_")
       } else if qbe_is_packed_opt_inner(g, oin) {
         reg
       } else {
-        let slot = qbe_alloc_slot(g)
-        let tag = qbe_tmp(g)
-        let l_some = qbe_lbl(g, "opt_rn_bsome")
-        let l_none = qbe_lbl(g, "opt_rn_bnone")
-        let l_end = qbe_lbl(g, "opt_rn_bend")
-        qbe_emit(g, tag + " =l loadl " + reg)
-        qbe_emit_jnz_l(g, tag, l_some, l_none)
-        qbe_emit_lbl(g, l_some)
-        let p1 = qbe_tmp(g)
-        let pay = qbe_tmp(g)
-        qbe_emit(g, p1 + " =l add " + reg + ", 8")
-        qbe_emit(g, pay + " =l loadl " + p1)
-        let np = qbe_normalize_untyped_result_in_val(g, pay, src_oin_opt, oin, false)
-        let nbox = qbe_emit_some(g, qbe_as_l(g, qval(np, oin)), oin)
-        if dec_old {
-          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-        }
-        qbe_emit(g, "storel " + nbox + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_none)
-        if !dec_old {
-          qbe_rc_inc(g, reg, ty)
-        }
-        qbe_emit(g, "storel " + reg + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        qbe_untyped_norm_boxed_opt(g, false, reg, src_oin_opt, oin, ty, dec_old, "opt_rn_b")
       }
     }
     TResult(ok_ty, err_ty) =>
@@ -2560,71 +2776,16 @@ fn qbe_normalize_untyped_result_in_val(
           Some(TResult(so, se)) => (Some(so), Some(se))
           _ => (None, None)
         }
-        let need_ok = match src_ok_opt {
-          Some(so) => qbe_needs_untyped_result_norm(g, so, ok_ty)
-          None => qbe_ty_has_packed_result(g, ok_ty)
-        }
-        let need_err = match src_err_opt {
-          Some(se) => qbe_needs_untyped_result_norm(g, se, err_ty)
-          None => qbe_ty_has_packed_result(g, err_ty)
-        }
+        let need_ok = qbe_untyped_norm_need(g, false, src_ok_opt, ok_ty)
+        let need_err = qbe_untyped_norm_need(g, false, src_err_opt, err_ty)
         if !need_ok && !need_err {
           if !dec_old {
             qbe_rc_inc(g, reg, ty)
           }
           return reg
         }
-        let slot = qbe_alloc_slot(g)
-        let tag = qbe_tmp(g)
-        let is_ok = qbe_tmp(g)
-        let l_ok = qbe_lbl(g, "res_nn_ok")
-        let l_err = qbe_lbl(g, "res_nn_err")
-        let l_end = qbe_lbl(g, "res_nn_end")
-        qbe_emit(g, tag + " =l loadl " + reg)
-        qbe_emit(g, is_ok + " =w ceql " + tag + ", 0")
-        qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
-        qbe_emit_lbl(g, l_ok)
-        if need_ok {
-          let p1 = qbe_tmp(g)
-          let pay = qbe_tmp(g)
-          qbe_emit(g, p1 + " =l add " + reg + ", 8")
-          qbe_emit(g, pay + " =l loadl " + p1)
-          let np = qbe_normalize_untyped_result_in_val(g, pay, src_ok_opt, ok_ty, false)
-          let nbox = qbe_emit_result(g, 0, qbe_as_l(g, qval(np, ok_ty)), ok_ty, err_ty)
-          if dec_old {
-            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-          }
-          qbe_emit(g, "storel " + nbox + ", " + slot)
-        } else {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          qbe_emit(g, "storel " + reg + ", " + slot)
-        }
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_err)
-        if need_err {
-          let p1 = qbe_tmp(g)
-          let pay = qbe_tmp(g)
-          qbe_emit(g, p1 + " =l add " + reg + ", 8")
-          qbe_emit(g, pay + " =l loadl " + p1)
-          let np = qbe_normalize_untyped_result_in_val(g, pay, src_err_opt, err_ty, false)
-          let nbox = qbe_emit_result(g, 1, qbe_as_l(g, qval(np, err_ty)), ok_ty, err_ty)
-          if dec_old {
-            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-          }
-          qbe_emit(g, "storel " + nbox + ", " + slot)
-        } else {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          qbe_emit(g, "storel " + reg + ", " + slot)
-        }
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        let srcs = (src_ok_opt, src_err_opt)
+        qbe_untyped_norm_boxed_result(g, false, reg, srcs, (need_ok, need_err), ty, ok_ty, err_ty, dec_old, "res_nn_")
       }
     TTuple(elems) =>
       if !qbe_ty_has_packed_result(g, ty) {
@@ -2637,86 +2798,7 @@ fn qbe_normalize_untyped_result_in_val(
           Some(TTuple(se)) => if se.length() == elems.length() { Some(se) } else { None }
           _ => None
         }
-        let obj_slots : Array[Int] = []
-        let tp_names : Array[String] = []
-        let tp_slots : Array[Array[Int]] = []
-        let vals : Array[String] = []
-        let mut i = 0
-        while i < elems.length() {
-          let ety = subst_ty(elems[i], g.cur_type_subst)
-          let p = if i == 0 {
-            reg
-          } else {
-            let tp = qbe_tmp(g)
-            qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
-            tp
-          }
-          let cur = qbe_tmp(g)
-          qbe_emit(g, cur + " =l loadl " + p)
-          let src_e_opt : Option[Ty] = match src_elems_opt {
-            Some(se) => Some(se[i])
-            None => None
-          }
-          let slot_need = match src_e_opt {
-            Some(se_i) => qbe_needs_untyped_result_norm(g, se_i, ety)
-            None => qbe_ty_has_packed_result(g, ety)
-          }
-          if slot_need {
-            vals.push(qbe_normalize_untyped_result_in_val(g, cur, src_e_opt, ety, false))
-          } else {
-            if qbe_is_obj_ty(g, ety) {
-              qbe_rc_inc(g, cur, ety)
-            } else {
-              match ety {
-                TParam(tn) => if qbe_tp_live(g, tn) { qbe_rc_inc(g, cur, ety) }
-                _ => ()
-              }
-            }
-            vals.push(cur)
-          }
-          if qbe_is_obj_ty(g, ety) {
-            obj_slots.push(i)
-          } else {
-            match ety {
-              TParam(tn) => if qbe_tp_live(g, tn) { qbe_add_tp_drop_slot(tp_names, tp_slots, tn, i) }
-              _ => ()
-            }
-          }
-          i = i + 1
-        }
-        let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
-        let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
-        let alloc_sz = sz + drop_arg.tail_words.length() * 8
-        let new_obj = qbe_tmp(g)
-        qbe_emit(
-          g,
-          new_obj +
-          " =l call $pion_alloc_uninit(w " +
-          alloc_sz.to_string() +
-          ", w " +
-          (4 + drop_arg.tag_flags).to_string() +
-          ", l " +
-          drop_arg.drop_val +
-          ")" +
-          qbe_prof_site_suffix(g, if obj_slots.length() == 0 && tp_names.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }),
-        )
-        i = 0
-        while i < elems.length() {
-          let p = if i == 0 {
-            new_obj
-          } else {
-            let tp = qbe_tmp(g)
-            qbe_emit(g, tp + " =l add " + new_obj + ", " + (i * 8).to_string())
-            tp
-          }
-          qbe_emit(g, "storel " + vals[i] + ", " + p)
-          i = i + 1
-        }
-        qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
-        if dec_old {
-          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-        }
-        new_obj
+        qbe_untyped_norm_tuple(g, false, reg, src_elems_opt, elems, dec_old)
       }
     _ => {
       if !dec_old {
@@ -3055,15 +3137,7 @@ fn qbe_normalize_untyped_none_in_val(
           Some(_) => false
           None => true
         }
-        let inner_need = if qbe_is_niche_opt_inner(g, oin) {
-          match src_oin_opt {
-            Some(TError) => false
-            Some(so) => qbe_needs_untyped_option_norm(g, so, oin)
-            None => qbe_ty_has_niche_option(g, oin)
-          }
-        } else {
-          false
-        }
+        let inner_need = qbe_is_niche_opt_inner(g, oin) && qbe_untyped_norm_need(g, true, src_oin_opt, oin)
         if !outer_need && !inner_need {
           if !dec_old && qbe_is_obj_ty(g, ty) {
             qbe_rc_inc(g, reg, ty)
@@ -3081,63 +3155,15 @@ fn qbe_normalize_untyped_none_in_val(
           }
           return cur
         }
-        let slot = qbe_alloc_slot(g)
-        let l_some = qbe_lbl(g, "opt_nn_some")
-        let l_none = qbe_lbl(g, "opt_nn_none")
-        let l_end = qbe_lbl(g, "opt_nn_end")
-        qbe_emit_jnz_l(g, cur, l_some, l_none)
-        qbe_emit_lbl(g, l_some)
-        let np = qbe_normalize_untyped_none_in_val(g, cur, src_oin_opt, oin, dec_old)
-        qbe_emit(g, "storel " + np + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_none)
-        qbe_emit(g, "storel 0, " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        qbe_untyped_norm_niche_opt(g, true, cur, src_oin_opt, oin, dec_old, "opt_nn_")
       } else {
-        let inner_need = match src_oin_opt {
-          Some(TError) => false
-          Some(so) => qbe_needs_untyped_option_norm(g, so, oin)
-          None => qbe_ty_has_niche_option(g, oin)
-        }
-        if !inner_need {
+        if !qbe_untyped_norm_need(g, true, src_oin_opt, oin) {
           if !dec_old {
             qbe_rc_inc(g, reg, ty)
           }
           return reg
         }
-        let slot = qbe_alloc_slot(g)
-        let tag = qbe_tmp(g)
-        let l_some = qbe_lbl(g, "opt_nn_bsome")
-        let l_none = qbe_lbl(g, "opt_nn_bnone")
-        let l_end = qbe_lbl(g, "opt_nn_bend")
-        qbe_emit(g, tag + " =l loadl " + reg)
-        qbe_emit_jnz_l(g, tag, l_some, l_none)
-        qbe_emit_lbl(g, l_some)
-        let p1 = qbe_tmp(g)
-        let pay = qbe_tmp(g)
-        qbe_emit(g, p1 + " =l add " + reg + ", 8")
-        qbe_emit(g, pay + " =l loadl " + p1)
-        let np = qbe_normalize_untyped_none_in_val(g, pay, src_oin_opt, oin, false)
-        let nbox = qbe_emit_some(g, qbe_as_l(g, qval(np, oin)), oin)
-        if dec_old {
-          qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-        }
-        qbe_emit(g, "storel " + nbox + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_none)
-        if !dec_old {
-          qbe_rc_inc(g, reg, ty)
-        }
-        qbe_emit(g, "storel " + reg + ", " + slot)
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        qbe_untyped_norm_boxed_opt(g, true, reg, src_oin_opt, oin, ty, dec_old, "opt_nn_b")
       }
     }
     TResult(ok_ty, err_ty) =>
@@ -3152,78 +3178,19 @@ fn qbe_normalize_untyped_none_in_val(
             }
           None => (None, None)
         }
-        let need_ok = match src_ok_opt {
-          Some(so) => qbe_needs_untyped_option_norm(g, so, ok_ty)
-          None => qbe_ty_has_niche_option(g, ok_ty)
-        }
-        let need_err = match src_err_opt {
-          Some(se) => qbe_needs_untyped_option_norm(g, se, err_ty)
-          None => qbe_ty_has_niche_option(g, err_ty)
-        }
+        let need_ok = qbe_untyped_norm_need(g, true, src_ok_opt, ok_ty)
+        let need_err = qbe_untyped_norm_need(g, true, src_err_opt, err_ty)
         if !need_ok && !need_err {
           if !dec_old {
             qbe_rc_inc(g, reg, ty)
           }
           return reg
         }
-        let slot = qbe_alloc_slot(g)
-        let tag = qbe_tmp(g)
-        let is_ok = qbe_tmp(g)
-        let l_ok = qbe_lbl(g, "res_on_ok")
-        let l_err = qbe_lbl(g, "res_on_err")
-        let l_end = qbe_lbl(g, "res_on_end")
-        qbe_emit(g, tag + " =l loadl " + reg)
-        qbe_emit(g, is_ok + " =w ceql " + tag + ", 0")
-        qbe_emit_term(g, "jnz " + is_ok + ", " + l_ok + ", " + l_err)
-        qbe_emit_lbl(g, l_ok)
-        if need_ok {
-          let p1 = qbe_tmp(g)
-          let pay = qbe_tmp(g)
-          qbe_emit(g, p1 + " =l add " + reg + ", 8")
-          qbe_emit(g, pay + " =l loadl " + p1)
-          let np = qbe_normalize_untyped_none_in_val(g, pay, src_ok_opt, ok_ty, false)
-          let nbox = qbe_emit_result(g, 0, qbe_as_l(g, qval(np, ok_ty)), ok_ty, err_ty)
-          if dec_old {
-            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-          }
-          qbe_emit(g, "storel " + nbox + ", " + slot)
-        } else {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          qbe_emit(g, "storel " + reg + ", " + slot)
-        }
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_err)
-        if need_err {
-          let p1 = qbe_tmp(g)
-          let pay = qbe_tmp(g)
-          qbe_emit(g, p1 + " =l add " + reg + ", 8")
-          qbe_emit(g, pay + " =l loadl " + p1)
-          let np = qbe_normalize_untyped_none_in_val(g, pay, src_err_opt, err_ty, false)
-          let nbox = qbe_emit_result(g, 1, qbe_as_l(g, qval(np, err_ty)), ok_ty, err_ty)
-          if dec_old {
-            qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-          }
-          qbe_emit(g, "storel " + nbox + ", " + slot)
-        } else {
-          if !dec_old {
-            qbe_rc_inc(g, reg, ty)
-          }
-          qbe_emit(g, "storel " + reg + ", " + slot)
-        }
-        qbe_emit_term(g, "jmp " + l_end)
-        qbe_emit_lbl(g, l_end)
-        let r = qbe_tmp(g)
-        qbe_emit(g, r + " =l loadl " + slot)
-        r
+        let srcs = (src_ok_opt, src_err_opt)
+        qbe_untyped_norm_boxed_result(g, true, reg, srcs, (need_ok, need_err), ty, ok_ty, err_ty, dec_old, "res_on_")
       }
     TTuple(elems) => {
-      let need_tup = match src_ty_opt {
-        Some(st) => qbe_needs_untyped_option_norm(g, st, ty)
-        None => qbe_ty_has_niche_option(g, ty)
-      }
-      if !need_tup {
+      if !qbe_untyped_norm_need(g, true, src_ty_opt, ty) {
         if !dec_old {
           qbe_rc_inc(g, reg, ty)
         }
@@ -3237,86 +3204,7 @@ fn qbe_normalize_untyped_none_in_val(
           }
         None => None
       }
-      let obj_slots : Array[Int] = []
-      let tp_names : Array[String] = []
-      let tp_slots : Array[Array[Int]] = []
-      let vals : Array[String] = []
-      let mut i = 0
-      while i < elems.length() {
-        let ety = subst_ty(elems[i], g.cur_type_subst)
-        let p = if i == 0 {
-          reg
-        } else {
-          let tp = qbe_tmp(g)
-          qbe_emit(g, tp + " =l add " + reg + ", " + (i * 8).to_string())
-          tp
-        }
-        let cur = qbe_tmp(g)
-        qbe_emit(g, cur + " =l loadl " + p)
-        let src_e_opt : Option[Ty] = match src_elems_opt {
-          Some(se) => Some(se[i])
-          None => None
-        }
-        let slot_need = match src_e_opt {
-          Some(se_i) => qbe_needs_untyped_option_norm(g, se_i, ety)
-          None => qbe_ty_has_niche_option(g, ety)
-        }
-        if slot_need {
-          vals.push(qbe_normalize_untyped_none_in_val(g, cur, src_e_opt, ety, false))
-        } else {
-          if qbe_is_obj_ty(g, ety) {
-            qbe_rc_inc(g, cur, ety)
-          } else {
-            match ety {
-              TParam(tn) => if qbe_tp_live(g, tn) { qbe_rc_inc(g, cur, ety) }
-              _ => ()
-            }
-          }
-          vals.push(cur)
-        }
-        if qbe_is_obj_ty(g, ety) {
-          obj_slots.push(i)
-        } else {
-          match ety {
-            TParam(tn) => if qbe_tp_live(g, tn) { qbe_add_tp_drop_slot(tp_names, tp_slots, tn, i) }
-            _ => ()
-          }
-        }
-        i = i + 1
-      }
-      let sz = if elems.length() == 0 { 8 } else { elems.length() * 8 }
-      let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
-      let alloc_sz = sz + drop_arg.tail_words.length() * 8
-      let new_obj = qbe_tmp(g)
-      qbe_emit(
-        g,
-        new_obj +
-        " =l call $pion_alloc_uninit(w " +
-        alloc_sz.to_string() +
-        ", w " +
-        (4 + drop_arg.tag_flags).to_string() +
-        ", l " +
-        drop_arg.drop_val +
-        ")" +
-        qbe_prof_site_suffix(g, if obj_slots.length() == 0 && tp_names.length() == 0 { "alloc:scalar_tuple" } else { "alloc:tuple" }),
-      )
-      i = 0
-      while i < elems.length() {
-        let p = if i == 0 {
-          new_obj
-        } else {
-          let tp = qbe_tmp(g)
-          qbe_emit(g, tp + " =l add " + new_obj + ", " + (i * 8).to_string())
-          tp
-        }
-        qbe_emit(g, "storel " + vals[i] + ", " + p)
-        i = i + 1
-      }
-      qbe_emit_drop_tail_stores(g, new_obj, sz, drop_arg.tail_words)
-      if dec_old {
-        qbe_emit(g, "call $pion_rc_dec(l " + reg + ")")
-      }
-      new_obj
+      qbe_untyped_norm_tuple(g, true, reg, src_elems_opt, elems, dec_old)
     }
     _ => {
       if !dec_old && qbe_is_obj_ty(g, ty) {
@@ -5241,6 +5129,40 @@ fn qbe_vmap_param_sig(kfields : Array[Ty]) -> String {
 }
 
 ///|
+/// The address of key field `ki` inside the slot at `base` (`base` itself at offset 0).
+fn qbe_vmap_key_ptr(sb : StringBuilder, lay : QbeVMapLayout, ki : Int, base : String, pfx : String) -> String {
+  if lay.k_offs[ki] == 0 {
+    return base
+  }
+  let t = pfx + ki.to_string()
+  sb.write_string("    " + t + " =l add " + base + ", " + lay.k_offs[ki].to_string() + "\n")
+  t
+}
+
+///|
+/// The open-addressing lookup shared by `try_get` / `get` / `has` / `remove`: jumps to `miss` when the
+/// map is empty or the key is absent, else falls into `@hit` with the slot at `%sp`.
+fn qbe_vmap_emit_probe(
+  sb : StringBuilder,
+  lay : QbeVMapLayout,
+  kfields : Array[Ty],
+  kregs : Array[String],
+  tag : String,
+  miss : String,
+) -> Unit {
+  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, " + miss + "\n@has_cap\n")
+  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
+  qbe_vmap_emit_hash(sb, kfields, kregs, tag)
+  sb.write_string("    %i0 =l and %hfin_" + tag + ", %mask\n    jmp @probe\n@probe\n")
+  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, " + miss + "\n@chk\n")
+  sb.write_string("    %teq =w ceqw %c, %tag_" + tag + "\n    jnz %teq, @cmp, @next\n@cmp\n")
+  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
+  sb.write_string("    %sp =l add %slots, %soff\n")
+  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", tag)
+  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
+}
+
+///|
 fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let m = qbe_vmap_sym_base(g, kty, vty)
   if g.vmap_seen.contains(m) {
@@ -5317,13 +5239,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let g_fregs : Array[String] = []
   ki = 0
   while ki < n {
-    let fp = if lay.k_offs[ki] == 0 {
-      "%osp"
-    } else {
-      let t = "%okp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %osp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%osp", "%okp_")
     let fr = "%okf_" + ki.to_string()
     qbe_vmap_emit_load_field(sb, fr, fp, kfields[ki], "gr_" + ki.to_string())
     g_fregs.push(fr)
@@ -5340,13 +5256,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %nsp =l add %nslots, %nsoff\n")
   ki = 0
   while ki < n {
-    let fp = if lay.k_offs[ki] == 0 {
-      "%nsp"
-    } else {
-      let t = "%nkp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %nsp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%nsp", "%nkp_")
     qbe_vmap_emit_store_field(sb, g_fregs[ki], fp, kfields[ki], "gw_" + ki.to_string())
     ki = ki + 1
   }
@@ -5380,13 +5290,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %isp =l add %slots, %isoff\n")
   ki = 0
   while ki < n {
-    let fp = if lay.k_offs[ki] == 0 {
-      "%isp"
-    } else {
-      let t = "%ikp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %isp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%isp", "%ikp_")
     qbe_vmap_emit_store_field(sb, kregs[ki], fp, kfields[ki], "si_" + ki.to_string())
     ki = ki + 1
   }
@@ -5399,16 +5303,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
 
   // 5. try_get(m, k0.., out_slot) -> w (stores 64-bit l repr into out_slot)
   sb.write_string(fkw + "w $pion_vmap_try_get_" + m + "(l %m" + ksig + ", l %out_slot) {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
-  qbe_vmap_emit_hash(sb, kfields, kregs, "tg")
-  sb.write_string("    %i0 =l and %hfin_tg, %mask\n    jmp @probe\n@probe\n")
-  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, @miss\n@chk\n")
-  sb.write_string("    %teq =w ceqw %c, %tag_tg\n    jnz %teq, @cmp, @next\n@cmp\n")
-  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
-  sb.write_string("    %sp =l add %slots, %soff\n")
-  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "tg")
-  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
+  qbe_vmap_emit_probe(sb, lay, kfields, kregs, "tg", "@miss")
   sb.write_string("    %vp =l add %sp, " + lay.v_off.to_string() + "\n")
   qbe_vmap_emit_load_field(sb, "%vv", "%vp", vty, "tgv")
   qbe_vmap_emit_val_to_l(sb, "%vl", "%vv", vty, "tgvl")
@@ -5416,45 +5311,19 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
 
   // 6. get(m, k0..) -> vabi
   sb.write_string(fkw + vabi + " $pion_vmap_get_" + m + "(l %m" + ksig + ") {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
-  qbe_vmap_emit_hash(sb, kfields, kregs, "gt")
-  sb.write_string("    %i0 =l and %hfin_gt, %mask\n    jmp @probe\n@probe\n")
-  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, @miss\n@chk\n")
-  sb.write_string("    %teq =w ceqw %c, %tag_gt\n    jnz %teq, @cmp, @next\n@cmp\n")
-  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
-  sb.write_string("    %sp =l add %slots, %soff\n")
-  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "gt")
-  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
+  qbe_vmap_emit_probe(sb, lay, kfields, kregs, "gt", "@miss")
   sb.write_string("    %vp =l add %sp, " + lay.v_off.to_string() + "\n")
   qbe_vmap_emit_load_field(sb, "%vv", "%vp", vty, "gtv")
   sb.write_string("    ret %vv\n@miss\n    call $pion_panic(l $pion_cstr_" + msg_id.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w 0)\n    hlt\n}\n\n")
 
   // 7. has(m, k0..) -> w
   sb.write_string(fkw + "w $pion_vmap_has_" + m + "(l %m" + ksig + ") {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @miss\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
-  qbe_vmap_emit_hash(sb, kfields, kregs, "hs")
-  sb.write_string("    %i0 =l and %hfin_hs, %mask\n    jmp @probe\n@probe\n")
-  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, @miss\n@chk\n")
-  sb.write_string("    %teq =w ceqw %c, %tag_hs\n    jnz %teq, @cmp, @next\n@cmp\n")
-  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
-  sb.write_string("    %sp =l add %slots, %soff\n")
-  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "hs")
-  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n    ret 1\n@miss\n    ret 0\n}\n\n")
+  qbe_vmap_emit_probe(sb, lay, kfields, kregs, "hs", "@miss")
+  sb.write_string("    ret 1\n@miss\n    ret 0\n}\n\n")
 
   // 8. remove(m, k0..) with backward-shift deletion
   sb.write_string(fkw + "$pion_vmap_remove_" + m + "(l %m" + ksig + ") {\n@start\n")
-  sb.write_string("    %p8 =l add %m, 8\n    %cap =l loadl %p8\n    %cap_nz =w cnel %cap, 0\n    jnz %cap_nz, @has_cap, @done\n@has_cap\n")
-  sb.write_string("    %p16 =l add %m, 16\n    %buf =l loadl %p16\n    %slots =l add %buf, %cap\n    %mask =l sub %cap, 1\n")
-  qbe_vmap_emit_hash(sb, kfields, kregs, "rm")
-  sb.write_string("    %i0 =l and %hfin_rm, %mask\n    jmp @probe\n@probe\n")
-  sb.write_string("    %idx =l phi @has_cap %i0, @next %n2\n    %cp =l add %buf, %idx\n    %c =w loadub %cp\n    jnz %c, @chk, @done\n@chk\n")
-  sb.write_string("    %teq =w ceqw %c, %tag_rm\n    jnz %teq, @cmp, @next\n@cmp\n")
-  qbe_vmap_idx_mul(sb, "%soff", "%idx", lay.slot_bytes)
-  sb.write_string("    %sp =l add %slots, %soff\n")
-  qbe_vmap_emit_key_cmp(sb, lay, "%sp", kregs, "@hit", "@next", "rm")
-  sb.write_string("@next\n    %n1 =l add %idx, 1\n    %n2 =l and %n1, %mask\n    jmp @probe\n@hit\n")
+  qbe_vmap_emit_probe(sb, lay, kfields, kregs, "rm", "@done")
   sb.write_string("    storeb 0, %cp\n")
   if v_is_obj {
     sb.write_string("    %rvp =l add %sp, " + lay.v_off.to_string() + "\n    %rv =l loadl %rvp\n    call $pion_rc_dec(l %rv)\n")
@@ -5467,13 +5336,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   let rm_fregs : Array[String] = []
   ki = 0
   while ki < n {
-    let fp = if lay.k_offs[ki] == 0 {
-      "%csp"
-    } else {
-      let t = "%rkp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %csp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%csp", "%rkp_")
     let fr = "%rkf_" + ki.to_string()
     qbe_vmap_emit_load_field(sb, fr, fp, kfields[ki], "rmr_" + ki.to_string())
     rm_fregs.push(fr)
@@ -5489,13 +5352,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %hsp =l add %slots, %hsoff\n")
   ki = 0
   while ki < n {
-    let fp = if lay.k_offs[ki] == 0 {
-      "%hsp"
-    } else {
-      let t = "%hkp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %hsp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let fp = qbe_vmap_key_ptr(sb, lay, ki, "%hsp", "%hkp_")
     qbe_vmap_emit_store_field(sb, rm_fregs[ki], fp, kfields[ki], "rmw_" + ki.to_string())
     ki = ki + 1
   }
@@ -5538,20 +5395,8 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
   sb.write_string("    %osp =l add %oslots, %soff\n    %nsp =l add %nslots, %soff\n")
   ki = 0
   while ki < n {
-    let ofp = if lay.k_offs[ki] == 0 {
-      "%osp"
-    } else {
-      let t = "%cokp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %osp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
-    let nfp = if lay.k_offs[ki] == 0 {
-      "%nsp"
-    } else {
-      let t = "%cnkp_" + ki.to_string()
-      sb.write_string("    " + t + " =l add %nsp, " + lay.k_offs[ki].to_string() + "\n")
-      t
-    }
+    let ofp = qbe_vmap_key_ptr(sb, lay, ki, "%osp", "%cokp_")
+    let nfp = qbe_vmap_key_ptr(sb, lay, ki, "%nsp", "%cnkp_")
     let fr = "%ckf_" + ki.to_string()
     qbe_vmap_emit_load_field(sb, fr, ofp, kfields[ki], "cpr_" + ki.to_string())
     qbe_vmap_emit_store_field(sb, fr, nfp, kfields[ki], "cpw_" + ki.to_string())
@@ -5601,13 +5446,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
         ki = 0
         while ki < n && ki < pinfo.field_offs.length() {
           if pinfo.field_sizes[ki] > 0 {
-            let sfp = if lay.k_offs[ki] == 0 {
-              "%sp"
-            } else {
-              let t = "%ksfp_" + ki.to_string()
-              sb.write_string("    " + t + " =l add %sp, " + lay.k_offs[ki].to_string() + "\n")
-              t
-            }
+            let sfp = qbe_vmap_key_ptr(sb, lay, ki, "%sp", "%ksfp_")
             let fr = "%ksf_" + ki.to_string()
             qbe_vmap_emit_load_field(sb, fr, sfp, kfields[ki], "ksr_" + ki.to_string())
             let fl = "%ksfl_" + ki.to_string()
@@ -5672,13 +5511,7 @@ fn qbe_ensure_vmap_fns(g : QbeGen, kty : Ty, vty : Ty) -> String {
         }
         ki = 0
         while ki < n {
-          let sfp = if lay.k_offs[ki] == 0 {
-            "%sp"
-          } else {
-            let t = "%ksfp_" + ki.to_string()
-            sb.write_string("    " + t + " =l add %sp, " + lay.k_offs[ki].to_string() + "\n")
-            t
-          }
+          let sfp = qbe_vmap_key_ptr(sb, lay, ki, "%sp", "%ksfp_")
           let fr = "%ksf_" + ki.to_string()
           qbe_vmap_emit_load_field(sb, fr, sfp, kfields[ki], "ksr_" + ki.to_string())
           let fl = "%ksfl_" + ki.to_string()
