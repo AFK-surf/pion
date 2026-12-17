@@ -884,6 +884,7 @@ fn pir_bump_def_count(counts : Map[String, Int], filter : Map[String, Bool], nam
 /// allocating a full-function `def_counts` map.
 fn pir_collect_agg_cands_pass1(
   g : QbeGen,
+  lg : LG,
   blk : LBlock,
   mut_vars : Map[String, Bool],
   bv_cands : Array[String],
@@ -925,8 +926,12 @@ fn pir_collect_agg_cands_pass1(
               cand_order.push(dest)
               if bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.BytesView.subview" { bv_cands.push(dest) }
             }
-            CItem(_, targs, dicts) if targs.length() == 0 && dicts.length() == 0 =>
-              if qbe_sret_result_tys(g, ty) is Some(_) || qbe_sret_val_struct_info(g, ty) is Some(_) || qbe_sret_wide_tuple_elems(g, ty) is Some(_) {
+            CItem(key, targs, dicts) =>
+              if (qbe_sret_result_tys(g, ty) is Some(_) || qbe_sret_val_struct_info(g, ty) is Some(_) || qbe_sret_wide_tuple_elems(g, ty) is Some(_)) &&
+                (match pir_resolve_citem(g, lg, key, targs, dicts, emit_mono=false) {
+                  Some(sp) => sp.is_sret
+                  None => false
+                }) {
                 cand_set.set(dest, qbe_sret_wide_tuple_elems(g, ty) is None) // `false`: wide (`qbe_wide_cand`)
                 cand_order.push(dest)
               }
@@ -940,8 +945,8 @@ fn pir_collect_agg_cands_pass1(
           cand_set.set(dest, true)
           cand_order.push(dest)
         }
-        pir_collect_agg_cands_pass1(g, tb, mut_vars, bv_cands, cand_order, cand_set)
-        pir_collect_agg_cands_pass1(g, eb, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, lg, tb, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, lg, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
       LSMatch(_, sty, arms, _, _) => {
         let mut j = 0
@@ -949,12 +954,12 @@ fn pir_collect_agg_cands_pass1(
           let pv : Array[String] = []
           qbe_pat_inline_pod_vars(g, arms[j].pat, sty, pv) // stack copies of inline enum fields
           for n in pv { if !mut_vars.contains(n) && !cand_set.contains(n) { cand_set.set(n, true); cand_order.push(n) } }
-          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
+          pir_collect_agg_cands_pass1(g, lg, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
           j = j + 1
         }
       }
       LSLoop(body) =>
-        pir_collect_agg_cands_pass1(g, body, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, lg, body, mut_vars, bv_cands, cand_order, cand_set)
       _ => ()
     }
     i = i + 1
@@ -1179,7 +1184,7 @@ fn pir_collect_noescape_local_aggs(
   let cand_order : Array[String] = []
   let raw_cands : Map[String, Bool] = Map([])
   let bv_cands : Array[String] = []
-  pir_collect_agg_cands_pass1(g, blk, mut_vars, bv_cands, cand_order, raw_cands)
+  pir_collect_agg_cands_pass1(g, lg, blk, mut_vars, bv_cands, cand_order, raw_cands)
   if bv_cands.length() > 0 && !pir_arr_borrow_scan_stmts(g, lg, blk.stmts, 0, blk.stmts.length(), blk.tail, "", "", 32, TUnit, "", [], [0, 4096, 0]) {
     for bv in bv_cands { raw_cands.remove(bv) }
   }
