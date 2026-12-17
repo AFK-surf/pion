@@ -965,10 +965,17 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.msys2_ucrt64.outputs.cache-hit }}
         run: |
-          if [ "$CACHE_HIT" != true ] || [ ! -x /ucrt64/bin/gcc.exe ] ||
-             ! command -v gzip >/dev/null 2>&1 || ! command -v diff >/dev/null 2>&1; then
+          # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
+          # one, so a missing diff does not reinstall the cached gcc too.
+          pkgs=""
+          if [ "$CACHE_HIT" != true ] || [ ! -x /ucrt64/bin/gcc.exe ]; then
+            pkgs="mingw-w64-ucrt-x86_64-gcc"
+          fi
+          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          command -v diff >/dev/null 2>&1 || pkgs="$pkgs diffutils"
+          if [ -n "$pkgs" ]; then
             # -y: the image's sync databases are stale (404s on every mirror without it).
-            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc gzip diffutils
+            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
           fi
           # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
           for t in gcc gzip diff; do
@@ -1172,20 +1179,30 @@ jobs:
 
       - name: Install MSYS2 packages in the background
         shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.msys2_ucrt64.outputs.cache-hit }}
         run: |
           # Only the openssl CLI is needed (std/tls e2e test certificates; TLS on
           # Windows is Schannel): the MSYS `openssl` package, not the MinGW library.
           # Joined (exit code, log) by scripts/ci-join-pacman.sh in the test step, after test-windows.sh
           # started the steps that need none of these packages; fails closed there.
           $t = $env:RUNNER_TEMP
-          $sh = @'
+          # Written into the script (not inherited through msys2.cmd), normalized to true/false.
+          $hit = if ($env:CACHE_HIT -eq 'true') { 'true' } else { 'false' }
+          $sh = "cache_hit=$hit`n" + @'
           rc=0
-          # -y: the image's sync databases are stale (404s on every mirror without it).
-          if [ -x /ucrt64/bin/gcc.exe ] && command -v gzip >/dev/null 2>&1 && command -v diff >/dev/null 2>&1; then
-            # gcc came from the toolchain cache: only the openssl CLI may be missing.
-            command -v openssl >/dev/null 2>&1 || pacman --noconfirm -Sy --needed --overwrite '*' openssl || rc=$?
-          else
-            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc openssl gzip diffutils || rc=$?
+          # The cache holds only C:\msys64\ucrt64: the MSYS tools (/usr/bin) are checked one by
+          # one, so a missing diff or openssl does not reinstall the cached gcc too.
+          pkgs=""
+          if [ "$cache_hit" != true ] || [ ! -x /ucrt64/bin/gcc.exe ]; then
+            pkgs="mingw-w64-ucrt-x86_64-gcc"
+          fi
+          command -v openssl >/dev/null 2>&1 || pkgs="$pkgs openssl"
+          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          command -v diff >/dev/null 2>&1 || pkgs="$pkgs diffutils"
+          if [ -n "$pkgs" ]; then
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs || rc=$?
           fi
           t="$(cygpath -u "$RUNNER_TEMP")"
           echo "$rc" > "$t/pacman.rc.tmp"
@@ -1314,17 +1331,22 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.msys2_clangarm64.outputs.cache-hit }}
         run: |
-          need=false
-          [ "$CACHE_HIT" = true ] || need=true
+          # The cache holds only C:\msys64\clangarm64: the MSYS tools (/usr/bin) are checked one
+          # by one, so a missing diff does not reinstall the cached toolchain too.
+          need_tc=false
+          [ "$CACHE_HIT" = true ] || need_tc=true
           for f in clang lld llvm-readobj llvm-objdump; do
-            [ -x "/clangarm64/bin/$f.exe" ] || need=true
+            [ -x "/clangarm64/bin/$f.exe" ] || need_tc=true
           done
-          command -v gzip >/dev/null 2>&1 || need=true
-          command -v diff >/dev/null 2>&1 || need=true
-          if [ "$need" = true ]; then
+          pkgs=""
+          if [ "$need_tc" = true ]; then
+            pkgs="mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools"
+          fi
+          command -v gzip >/dev/null 2>&1 || pkgs="$pkgs gzip"
+          command -v diff >/dev/null 2>&1 || pkgs="$pkgs diffutils"
+          if [ -n "$pkgs" ]; then
             # -y: the image's sync databases are stale (404s on every mirror without it).
-            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-clang-aarch64-clang \
-              mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools gzip diffutils
+            pacman --noconfirm -Sy --needed --overwrite '*' $pkgs
           fi
           # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
           for t in clang ld.lld llvm-readobj llvm-objdump gzip diff; do
