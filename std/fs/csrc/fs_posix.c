@@ -1462,6 +1462,48 @@ int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err
     return 0;
 }
 
+int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mark_lock_owner: file is closed");
+        return -1;
+    }
+    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+    int rc;
+    do {
+        rc = fcntl((int)h, F_SETLK, &fl);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) return 0;
+    int e = errno;
+    if (e == EACCES || e == EAGAIN) {
+        set_errno_err_kind(err_buf, err_cap, PION_IOERR_WOULD_BLOCK, "fcntl(F_SETLK) failed", e);
+    } else {
+        set_errno_err(err_buf, err_cap, "fcntl(F_SETLK) failed", e);
+    }
+    return -1;
+}
+
+/* 0 unlocked, 1 conflicting lock with a PID, 2 conflicting lock with no PID,
+ * -1 error. F_GETLK only inspects the conflict for a hypothetical write lock. */
+int32_t pion_fs_std_lock_owner(int64_t h, int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock_owner: file is closed");
+        return -1;
+    }
+    struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0 };
+    int rc;
+    do {
+        rc = fcntl((int)h, F_GETLK, &fl);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        set_errno_err(err_buf, err_cap, "fcntl(F_GETLK) failed", errno);
+        return -1;
+    }
+    if (fl.l_type == F_UNLCK) return 0;
+    if (fl.l_pid <= 0) return 2;
+    *out_pid = (int64_t)fl.l_pid;
+    return 1;
+}
+
 /* ---- atomic exchange, symlinks ------------------------------------------ */
 
 /* `rename(from, to)`: atomically replaces an existing `to` (a file, or an

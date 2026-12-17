@@ -201,14 +201,37 @@ fn lock_holder(w : World, path : String, shared : Bool) -> Unit {
     mustf(fs::lock(w, f), "lock")
   }
   io_println(w, "locked")
+  wait_for_stdin_close(w)
+  mustf(fs::unlock(w, f), "unlock")
+  mustf(fs::close(w, f), "close")
+}
+
+fn wait_for_stdin_close(w : World) -> Unit {
   while true {
     match io_read_line(w) {
       Some(_) => ()
       None => break
     }
   }
-  mustf(fs::unlock(w, f), "unlock")
-  mustf(fs::close(w, f), "close")
+}
+
+fn record_lock_holder(w : World, path : String) -> Unit {
+  let f = lock_file(w, path)
+  check(mustf(fs::try_lock(w, f), "try_lock"), "holder acquired flock")
+  match fs::mark_lock_owner(w, f) {
+    Ok(_) => ()
+    Err(e) => {
+      // Darwin can make flock and F_SETLK conflict on the same descriptor.
+      check(os::os_name() == "macos" && e.kind is ioerr::ErrorKind::WouldBlock, "mark child lock: " + e.message)
+      io_println(w, "flock-only")
+      check(io_read_line(w) is Some(_), "received request to release flock")
+      mustf(fs::unlock(w, f), "release conflicting flock")
+      mustf(fs::mark_lock_owner(w, f), "mark child lock after flock")
+    }
+  }
+  io_println(w, os::pid(w).to_string())
+  wait_for_stdin_close(w)
+  mustf(fs::close(w, f), "close child lock")
 }
 
 /// Child: `busy` if a non-blocking attempt fails, then block for the lock,
@@ -315,6 +338,51 @@ fn drive(w : World, tmp : String) -> Unit {
   mustf(fs::close(w, mine), "close")
   mustf(fs::close(w, mine), "close twice")
   io_println(w, "fs_e2e locks ok")
+}
+
+fn drive_record_lock(w : World, tmp : String) -> Unit {
+  let path = fs::join(tmp, "record.lock")
+  let writable = lock_file(w, path)
+  let readonly = mustf(fs::open_read(w, path), "open read-only lock query")
+  if fs::is_windows() {
+    match fs::mark_lock_owner(w, writable) {
+      Err(e) => check(e.kind is ioerr::ErrorKind::Unsupported, "mark unsupported on Windows")
+      Ok(_) => panic("mark_lock_owner succeeded on Windows")
+    }
+    match fs::lock_owner(w, readonly) {
+      Err(e) => check(e.kind is ioerr::ErrorKind::Unsupported, "query unsupported on Windows")
+      Ok(_) => panic("lock_owner succeeded on Windows")
+    }
+  } else {
+    let child = spawn_self(w, self_exe(w), "hold-record-lock", path)
+    let pid = proc::child_pid(child)
+    let pipe = pipe_of(child)
+    let first = read_line_of(w, pipe)
+    check(!mustf(fs::try_lock(w, writable), "try_lock against child"), "child still holds flock")
+    let reported = if first == "flock-only" {
+      check(mustf(fs::lock_owner(w, readonly), "query child flock") is fs::LockOwner::LockedUnknownPid, "flock does not report an owner PID")
+      check(mustf(proc::child_write_stdin_str(w, child, "\n"), "release child flock") == 1, "sent release request")
+      read_line_of(w, pipe)
+    } else {
+      first
+    }
+    check(pid > 0 && reported == pid.to_string(), "holder printed its PID, got " + reported)
+    match mustf(fs::lock_owner(w, readonly), "query child lock") {
+      fs::LockOwner::Locked(owner) => check(owner == pid, "record lock belongs to the child")
+      _ => panic("expected a record lock with the child's PID")
+    }
+    match fs::mark_lock_owner(w, writable) {
+      Err(e) => check(e.kind is ioerr::ErrorKind::WouldBlock, "record lock contention")
+      Ok(_) => panic("marked lock while the child held it")
+    }
+    proc::child_close_stdin(w, child)
+    check(exit_code(w, child) == 0, "record lock holder exit")
+    check(mustf(fs::lock_owner(w, readonly), "query after exit") is fs::LockOwner::Unlocked, "record lock released")
+    mustf(fs::mark_lock_owner(w, writable), "mark after child exit")
+  }
+  mustf(fs::close(w, readonly), "close read-only file")
+  mustf(fs::close(w, writable), "close writable file")
+  io_println(w, "fs_e2e record lock owner ok")
 }
 
 // Keep fixture creation outside the allocation window. Each iteration
@@ -700,6 +768,10 @@ pub fn main(w : World) -> Int {
     lock_waiter(w, rest[0])
   } else if mode == "drive" {
     drive(w, rest[0])
+  } else if mode == "hold-record-lock" {
+    record_lock_holder(w, rest[0])
+  } else if mode == "drive-record-lock" {
+    drive_record_lock(w, rest[0])
   } else if mode == "config" {
     return tool_config(w, rest[0])
   } else if mode == "upcase" {
@@ -734,7 +806,7 @@ pub fn main(w : World) -> Int {
   } else if mode == "readfile" {
     tool_readfile(w, rest[0])
   } else {
-    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|nofollow|readfile|mkdeep|fdlimit ...")
+    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|hold-record-lock|drive-record-lock|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|nofollow|readfile|mkdeep|fdlimit ...")
   }
   0
 }

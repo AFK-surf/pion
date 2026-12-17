@@ -123,6 +123,10 @@ extern "C" fn c_fs_lock(h : Int64, ranges : Int, shared : Int, nonblock : Int, e
 
 extern "C" fn c_fs_unlock(h : Int64, ranges : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
 
+extern "C" fn c_fs_mark_lock_owner(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mark_lock_owner"
+
+extern "C" fn c_fs_lock_owner(h : Int64, out_pid : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock_owner"
+
 extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
 
 extern "C" fn c_fs_readlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_readlink"
@@ -300,6 +304,13 @@ pub struct File {
 pub enum ReadChunk {
   Data(Bytes)
   Eof
+}
+
+/// A conflicting POSIX record lock, with a PID when the kernel supplies one.
+pub enum LockOwner {
+  Unlocked
+  Locked(Int)
+  LockedUnknownPid
 }
 
 /// Origin of a `seek`.
@@ -1721,10 +1732,50 @@ pub fn try_lock_shared(w : World, f : File) -> Result[Bool, ioerr::IoError] {
   lock_impl(f, true, true)
 }
 
-/// Releases this handle's lock (`Ok` when it holds none).
+/// Releases this handle's `flock` or `LockFileEx` locks (`Ok` when it holds
+/// none). POSIX record locks from `mark_lock_owner` have a separate lifetime.
 pub fn unlock(w : World, f : File) -> Result[Unit, ioerr::IoError] {
   let _ = w
   unlock_impl(f)
+}
+
+/// Takes a whole-file POSIX record write lock (`F_SETLK`) on a writable
+/// handle without waiting. A conflicting record lock returns `WouldBlock`.
+/// It can coexist with `flock` on the same handle on Linux local filesystems.
+/// On Darwin, an exclusive `flock` can conflict even on the same handle.
+/// The record lock belongs to the process. Closing any descriptor for the
+/// same inode in that process, or the process exiting, releases it.
+/// Returns `Unsupported` on Windows.
+pub fn mark_lock_owner(w : World, f : File) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_mark_lock_owner(f.handle, err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + f.path))
+  }
+}
+
+/// Queries a conflicting POSIX record lock (`F_GETLK`) without acquiring a
+/// lock or waiting for one. A read-only handle suffices. When the caller's
+/// own record lock is the only lock, the query returns `Unlocked`.
+/// On Darwin a conflicting `flock` can appear as `LockedUnknownPid`.
+/// Returns `Unsupported` on Windows.
+pub fn lock_owner(w : World, f : File) -> Result[LockOwner, ioerr::IoError] {
+  let _ = w
+  let err_buf = new_err_buf()
+  let out = new_meta_buf()
+  let rc = c_fs_lock_owner(f.handle, out, err_buf, ERR_BUF_CAP)
+  let pid = if rc == 1 { ptr_read_i64(out, 0L).to_int() } else { 0 }
+  free_meta_buf(out)
+  if rc < 0 {
+    return Err(ctx(take_err(err_buf), ": " + f.path))
+  }
+  free_err_buf(err_buf)
+  match rc {
+    0 => Ok(LockOwner::Unlocked)
+    1 => Ok(LockOwner::Locked(pid))
+    _ => Ok(LockOwner::LockedUnknownPid)
+  }
 }
 
 fn unlock_impl(f : File) -> Result[Unit, ioerr::IoError] {

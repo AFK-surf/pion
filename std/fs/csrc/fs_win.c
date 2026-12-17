@@ -1789,6 +1789,25 @@ int32_t pion_fs_std_unlock(int64_t h, int32_t ranges, char *err_buf, int32_t err
     return 0;
 }
 
+int32_t pion_fs_std_mark_lock_owner(int64_t h, char *err_buf, int32_t err_cap) {
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "mark_lock_owner: file is closed");
+    } else {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: mark_lock_owner");
+    }
+    return -1;
+}
+
+int32_t pion_fs_std_lock_owner(int64_t h, int64_t *out_pid, char *err_buf, int32_t err_cap) {
+    (void)out_pid;
+    if (h < 0) {
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock_owner: file is closed");
+    } else {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: lock_owner");
+    }
+    return -1;
+}
+
 /* ---- atomic exchange, symlinks ------------------------------------------ */
 
 /* Whether directory `wp` has no entries besides `.` / `..`. */
