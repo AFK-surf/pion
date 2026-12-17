@@ -169,6 +169,41 @@ pub fn main(w : World) -> Int {
 EOF
 EXPECT_MT="MT n=18000 sum=161991000"
 
+# Unannotated `Channel::new` / `Mutex::new([])` receivers: `recv()` / `try_recv()` /
+# `recv_timeout()` results compared with `None` (either side), next to a boxed
+# `Option[_]` comparison in the same unit.
+cat > "$TMP_DIR/uo.pion" <<'EOF'
+fn ob(b : Bool) -> String {
+  if b { "T" } else { "F" }
+}
+
+fn seven() -> Int {
+  7
+}
+
+pub fn main(w : World) -> Int {
+  let mut out = ""
+  // Unannotated receivers: the checker leaves `Channel[_]`, lowering defaults it.
+  let first = Channel::new(2)
+  first.close()
+  out = out + ob(first.recv() == None) + ob(None == first.recv())
+  out = out + ob(first.try_recv() == Ok(None)) + ob(first.recv_timeout(0L) == Ok(None)) + " "
+  let second = Channel::new(1)
+  let _ = second.send(7)
+  // Open and empty: `Err(())`, not `Ok(None)`.
+  out = out + ob(second.recv() == Some(7)) + ob(second.try_recv() == Ok(None)) + " "
+  let m = Mutex::new([])
+  m.set([])
+  m.update(fn(v : Array[Int]) { v.push(3); v })
+  out = out + m.with_lock(fn(v : Array[Int]) { v.length() }).to_string() + " "
+  // The boxed `Option[_]` eq of `None == None` in the same unit as the packed ones.
+  out = out + ob(None == None) + ob(seven() == 7)
+  io_println(w, out)
+  0
+}
+EOF
+EXPECT_UO="TTTT TF 1 TT"
+
 check_out() {
   if [ "$3" != "$2" ]; then
     echo "FAIL: channel_try_drain $1 output mismatch:" >&2
@@ -179,8 +214,8 @@ check_out() {
   echo "channel_try_drain $1 -> ok"
 }
 
-for P in st mt; do
-  if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_MT"; fi
+for P in st mt uo; do
+  case "$P" in st) EXPECT="$EXPECT_ST" ;; mt) EXPECT="$EXPECT_MT" ;; *) EXPECT="$EXPECT_UO" ;; esac
   check_out "$P dev" "$EXPECT" "$("$PIONC" run "$TMP_DIR/$P.pion")"
   PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/${P}_rel" "$TMP_DIR/$P.pion"
   check_out "$P release" "$EXPECT" "$("$TMP_DIR/${P}_rel")"

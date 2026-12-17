@@ -873,6 +873,57 @@ test "p94: Channel::try_recv/recv_timeout, tcp_shutdown_write, poll_wakeup_* typ
 }
 
 ///|
+test "unannotated Channel recv()/try_recv() == None: receiver hole filled, niche and boxed Option eq keys distinct" {
+  let src =
+    #|fn seven() -> Int {
+    #|  7
+    #|}
+    #|pub fn entry() -> Int {
+    #|  let first = Channel::new(2)
+    #|  first.close()
+    #|  let a = first.recv() == None && None == first.recv()
+    #|  let b = first.try_recv() == Ok(None) && first.recv_timeout(0L) == Ok(None)
+    #|  let m = Mutex::new([])
+    #|  m.set([])
+    #|  let c = None == None && seven() == 7
+    #|  if a && b && c { m.with_lock(fn(v : Array[Int]) { v.length() }) } else { 1 }
+    #|}
+  let cr = check_source_files_full("e123_uo", ["e123_uo.pion"], [src])
+  assert_eq(cr.diagnostics.length(), 0)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  // `recv()` of the defaulted `Channel[Int]` is a packed `Option[Int]`: the only boxed
+  // `Option[_]` eq left is the literal `None == None` (it loads a tag, so a niche
+  // `None = 0` operand would fault).
+  let fn_at = p18_find_from(ssa, "$pion_fn_entry(", 0)
+  assert_true(fn_at >= 0, ssa)
+  let body = slice_str(ssa, fn_at, p18_find_from(ssa, "\n}", fn_at))
+  let mut n_obj = 0
+  let mut at = p18_find_from(body, "call $pion_eq_opt_obj(", 0)
+  while at >= 0 {
+    n_obj = n_obj + 1
+    at = p18_find_from(body, "call $pion_eq_opt_obj(", at + 1)
+  }
+  assert_true(n_obj <= 1, body)
+  assert_true(!ssa.contains("$pion_eq_res_opt_obj_u("), ssa)
+  assert_true(ty_exact_eq(ty_fill_hole(TResult(TOption(TError), TUnit), TError, TInt), TResult(TOption(TInt), TUnit)), "fill")
+  let keys = [
+    qbe_freeze_ty_key(TOption(TError)), qbe_freeze_ty_key(TOption(TFn([], TInt))),
+    qbe_freeze_ty_key(TOption(TChannel(TInt))), qbe_freeze_ty_key(TOption(TMutex(TInt))),
+    qbe_freeze_ty_key(TOption(TStrong(TInt))), qbe_freeze_ty_key(TOption(TWeak(TInt))),
+    qbe_freeze_ty_key(TOption(TAtomicInt)), qbe_freeze_ty_key(TOption(TDynTrait("Show"))),
+  ]
+  let mut i = 0
+  while i < keys.length() {
+    let mut j = i + 1
+    while j < keys.length() {
+      assert_true(keys[i] != keys[j], keys[i] + " == " + keys[j])
+      j = j + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
 test "Channel::try_drain typecheck, packed Result lowering and arity checks" {
   let src =
     #|fn drain_generic[T](ch : Channel[T], buf : Array[T]) -> Result[Int, Unit] {
