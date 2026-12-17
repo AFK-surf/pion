@@ -6636,7 +6636,7 @@ fn drv_bench_parse_saved_json(txt : String) -> Result[DrvBenchSaved, String] {
 fn drv_bench_help_text() -> String {
   "usage:\n" +
   "  pionc bench [--json] [--release] [--locked] [--offline] [--jobs <n>] [-l <lib>|--link <lib>]\n" +
-  "              [--package|-p <name>] [--filter <substr>] [--target <t>]\n" +
+  "              [--package|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <t>]\n" +
   "              [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>]\n" +
   "              [--save <path>] [--compare <base.json>]\n" +
   "              [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained]\n" +
@@ -6644,7 +6644,10 @@ fn drv_bench_help_text() -> String {
   "\nexamples:\n" +
   "  pionc bench --json --save base.json\n" +
   "  pionc bench --json --compare base.json\n" +
-  "  pionc bench --profile=alloc --iters 100 --json"
+  "  pionc bench --profile=alloc --iters 100 --json\n" +
+  "  pionc bench --filter parse --filter encode --json\n" +
+  "\n--filter matches a literal substring (not a regex) of the benchmark name; repeat it to\n" +
+  "match any of several substrings. Matching nothing fails unless --allow-empty is passed."
 }
 
 ///|
@@ -6658,7 +6661,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     ji = ji + 1
   }
   let mut only_pkg = ""
-  let mut filter = ""
+  let filters : Array[String] = []
+  let mut allow_empty = false
   let mut target_override = ""
   let mut iters_opt : Int64 = 0L
   let mut samples = 7
@@ -6736,11 +6740,16 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       i = i + 1
     } else if drv_starts_with(a, "--package=") {
       only_pkg = slice_str(a, 10, a.length())
-    } else if a == "--filter" && i + 1 < args.length() {
-      filter = args[i + 1]
+    } else if a == "--filter" {
+      if i + 1 >= args.length() {
+        return drv_cmd_fail(world, as_json, "--filter requires a value")
+      }
+      filters.push(args[i + 1])
       i = i + 1
     } else if drv_starts_with(a, "--filter=") {
-      filter = slice_str(a, 9, a.length())
+      filters.push(slice_str(a, 9, a.length()))
+    } else if a == "--allow-empty" {
+      allow_empty = true
     } else if a == "--target" && i + 1 < args.length() {
       target_override = drv_take_target_spec(world, args[i + 1])
       i = i + 1
@@ -6862,6 +6871,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
   let bench_keep_keys : Array[String] = []
   let j2_mask = drv_j2_disable_mask(world)
   let file_hash_memo : Map[String, String] = Map([])
+  let mut pkg_name = "bench"
 
   if is_wasm {
     let wopt_bin = match drv_resolve_wasm_opt(world) {
@@ -6873,7 +6883,6 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let wasm_bench_unit_syms : Array[String] = []
     let bench_blobs : Map[String, String] = Map([])
     let mut bench_res = qbe_bench_emit_empty()
-    let mut pkg_name = "bench"
     if is_ws {
       let bench_roots : Array[String] = if drv_dir_is_workspace_root(world, ws_root) {
         [ws_root]
@@ -7195,7 +7204,6 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let mut link_opts = drv_link_opts_from_libs(libs)
     let mut dep_key = ""
     let mut bench_local_cstub = false
-    let mut pkg_name = "bench"
     let mut bench_res = qbe_bench_emit_empty()
     // Compile-time builtins of the benchmarked package (`embed_drv.pion`).
     let mut bench_embed = embed_resolved_empty()
@@ -7587,7 +7595,9 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     bench_syms_path,
     qbe_target,
     is_wasm,
-    filter,
+    filters,
+    allow_empty,
+    [pkg_name],
     prof_req,
     sample_rate,
     prof_hz,
@@ -7630,7 +7640,9 @@ fn drv_bench_execute_pinned(
   bench_syms_path : String,
   qbe_target : String,
   is_wasm : Bool,
-  filter : String,
+  filters : Array[String],
+  allow_empty : Bool,
+  pkg_scope : Array[String],
   prof_mask : Int,
   sample_rate : Int,
   prof_hz : Int,
@@ -7664,7 +7676,10 @@ fn drv_bench_execute_pinned(
     Err(e) => return drv_cmd_fail(world, as_json, "failed to list benchmarks: " + e)
     Ok(s) => s
   }
+  // `--filter` keeps the same contract as `pionc test`: every `--filter` is a
+  // literal substring, and a name matching any of them is selected.
   let matched : Array[DrvBenchEntry] = []
+  let mut discovered = 0
   let list_lines = drv_split_lines(list_out)
   let mut li = 0
   while li < list_lines.length() {
@@ -7673,8 +7688,18 @@ fn drv_bench_execute_pinned(
     if tab > 0 {
       let bidx = drv_parse_nonneg_int64(slice_str(line, 0, tab), -1L).to_int()
       let bname = slice_str(line, tab + 1, line.length())
-      if bidx >= 0 && (filter.length() == 0 || drv_find_substr(bname, filter, 0) >= 0) {
-        matched.push(DrvBenchEntry::{ idx: bidx, name: bname })
+      if bidx >= 0 {
+        discovered = discovered + 1
+        let mut hit = filters.length() == 0
+        let mut fi = 0
+        while !hit && fi < filters.length() {
+          let f = filters[fi]
+          hit = f.length() == 0 || drv_find_substr(bname, f, 0) >= 0
+          fi = fi + 1
+        }
+        if hit {
+          matched.push(DrvBenchEntry::{ idx: bidx, name: bname })
+        }
       }
     }
     li = li + 1
@@ -7687,6 +7712,9 @@ fn drv_bench_execute_pinned(
     match drop_private_stage() {
       Err(ce) => return drv_cmd_fail(world, as_json, ce)
       Ok(_) => ()
+    }
+    if filters.length() > 0 && !allow_empty {
+      return drv_cmd_fail(world, as_json, drv_filter_zero_error("benchmarks", filters, pkg_scope, discovered))
     }
     if as_json {
       io_println(world, drv_bench_json_str(qbe_target, cpu_count, pionc_id, []))
@@ -7701,14 +7729,17 @@ fn drv_bench_execute_pinned(
     let mut picked = matched[0]
     if matched.length() > 1 {
       let exact : Array[DrvBenchEntry] = []
-      if filter.length() > 0 {
-        let mut ei = 0
-        while ei < matched.length() {
-          if matched[ei].name == filter {
+      let mut ei = 0
+      while ei < matched.length() {
+        let mut fi = 0
+        while fi < filters.length() {
+          if matched[ei].name == filters[fi] {
             exact.push(matched[ei])
+            break
           }
-          ei = ei + 1
+          fi = fi + 1
         }
+        ei = ei + 1
       }
       if exact.length() == 1 {
         picked = exact[0]
@@ -7718,7 +7749,7 @@ fn drv_bench_execute_pinned(
           as_json,
           "bench --profile requires a single matched benchmark (matched " +
             matched.length().to_string() +
-            "); pass --filter <pattern> to select one",
+            "); pass --filter <exact name> to select one",
         )
       }
     }

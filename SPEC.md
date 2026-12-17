@@ -2723,7 +2723,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     swaps only on success (`{"id": ..., "ok": <upstream_diags==0>, "reloaded": true, "diagnostics": [...]}`, plus the reloaded graph's `"warnings"` when non-empty), retaining the previous snapshot intact on fatal load failure (`protocol_error`).
   - `{"id": ..., "quit": true}`: emits `{"id": ..., "ok": true, "quit": true}` and exits `0`.
 
-### 5.8 `pionc bench [--json] [--release] [--package|-p <name>] [--filter <substr>] [--target <t>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]`
+### 5.8 `pionc bench [--json] [--release] [--package|-p <name>] [--filter <substr>|--filter=<substr>]... [--allow-empty] [--target <t>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]`
 - Compiles every selected `bench "name" { ... }` block (§3.2) into one bench runner per package (always `--release` codegen, regular `libpionrt.a`, **zero** profiler instrumentation unless `--profile` is given) and measures it.
   `--release` is accepted and changes nothing;
   `--dev` is refused (non-zero exit), since dev-profile timings are not meaningful.
@@ -2731,7 +2731,14 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   text output starts with `build profile: release`.
   Supported on every host target, including `--target wasm32` (run via `node`).
 - **Flags**:
-  - `--package|-p <name>` selects one workspace member; `--filter <substr>` selects benches whose name contains `<substr>`.
+  - `--package|-p <name>` selects one workspace member.
+  - `--filter <substr>` (or `--filter=<substr>`) selects benches whose name contains `<substr>` as a literal substring (not a regex);
+    repeating it selects every bench that matches any of the substrings, as in `pionc test` (§5.3).
+    A bare `--filter` with no value is an error.
+    When at least one `--filter` is given and no bench matches, `pionc bench` exits non-zero with `0 of <N> benchmarks in <package> matched --filter ...; pass --allow-empty to allow zero matches` (plus a hint that `--filter` is not a regex when a filter contains `|`);
+    `--allow-empty` turns that into the empty result (`"benchmarks":[]`, text `no benchmarks matched`) with exit code `0`.
+    Without `--filter`, a package with no bench blocks still yields the empty result with exit code `0`.
+    Under `--profile`, several matches are narrowed to the one whose name equals a `--filter` exactly; otherwise the run fails.
   - `--iters <N>` fixes the iteration count per sample (otherwise auto-calibrated so one sample takes at least `max(10 ms, time_ms / K)`);
     `--samples <K>` sets the number of measured samples (default `7`);
     `--time-ms <ms>` is the total measurement budget used by calibration (default `500`);
