@@ -226,11 +226,12 @@ def cache_prefix_errors(text):
         value = key[1].strip()
         if value.startswith("cross-zig-") and value.endswith(suffix):
             producers.append(value[:-len(suffix)])
-        elif value.startswith("wasm-plugin-wasmi-"):
+        elif value.startswith(("wasm-plugin-wasmi-", "msys2-")):
             producers.append(value)
-    if (len(producers) != 4 or len(set(producers)) != 4 or sorted(declared) != sorted(producers)
-            or sum(p.startswith("cross-zig-") for p in producers) != 3):
-        return ["changes.PION_CACHE_PREFIXES must match the three Zig and one wasmi producer keys "
+    if (len(producers) != 6 or len(set(producers)) != 6 or sorted(declared) != sorted(producers)
+            or sum(p.startswith("cross-zig-") for p in producers) != 3
+            or sum(p.startswith("msys2-") for p in producers) != 2):
+        return ["changes.PION_CACHE_PREFIXES must match the three Zig, one wasmi and two MSYS2 producer keys "
                 "(declared %r, produced %r)" % (declared, producers)]
     return zig_key_input_errors(text) + sparse_checkout_errors(changes[1], declared)
 
@@ -415,9 +416,11 @@ def self_test():
     wasmi = "wasm-plugin-wasmi-${{ hashFiles('lock') }}"
     sparse = "          sparse-checkout-cone-mode: false\n          sparse-checkout: |\n            /scripts/\n" \
         "            /compiler/src/cli/cross.pion\n            /compiler/src/cli/native_link.pion\n            /lock\n"
-    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi])
+    msys2 = ["msys2-ucrt64-v1-gcc", "msys2-clangarm64-v1-clang"]
+    wf = "  changes:\n" + sparse + "          PION_CACHE_PREFIXES: |\n" + "".join("            " + p + "\n" for p in zig + [wasmi] + msys2)
     wf += "  build:\n" + "".join("      - uses: actions/cache/save@v4\n          key: " + p + "${{ steps.zigdigest.outputs.d }}\n" for p in zig)
     wf += "      - uses: actions/cache@v4\n          key: " + wasmi + "\n"
+    wf += "".join("      - uses: actions/cache/save@v4\n          key: " + p + "\n" for p in msys2)
     swapped = zig_in.replace("'scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh'",
                              "'scripts/ci-cross-zig.sh', 'scripts/ci-zig-libcache.py'")
     no_link = zig_in.replace(", 'compiler/src/cli/native_link.pion'", "")
@@ -430,7 +433,11 @@ def self_test():
                                 (wf.replace("hashFiles(", "hashfiles(", 1).replace(", 'compiler/src/cli/native_link.pion'", "", 1), True),
                                 (wf.replace("  build:\n", "  build:\n      # cross-zig-x-${{ hashFiles('a') }}-\n"), False),
                                 (wf.replace("key: " + wasmi, "key: " + wasmi + "-v2"), True),
-                                (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True)):
+                                (wf.replace("actions/cache/save@", "actions/cache/restore@", 1), True),
+                                # An MSYS2 producer the main-push reuse does not wait for never gets saved.
+                                (wf.replace("            msys2-ucrt64-v1-gcc\n", ""), True),
+                                (wf.replace("key: msys2-clangarm64-v1-clang", "key: msys2-clangarm64-v2-clang"), True),
+                                (wf.replace("      - uses: actions/cache/save@v4\n          key: msys2-ucrt64-v1-gcc\n", ""), True)):
         if bool(cache_prefix_errors(sample)) != want_errors:
             print("FAIL: ci-changes self-test: cache prefix parity %r" % sample)
             bad += 1

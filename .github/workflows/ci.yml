@@ -102,6 +102,8 @@ jobs:
             cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/native_link.pion') }}-
             cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion', 'compiler/src/cli/native_link.pion') }}-
             wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
+            msys2-ucrt64-v1-gcc
+            msys2-clangarm64-v1-clang
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           PR_LABEL_WIN: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:windows') && 'true' || 'false' }}
@@ -944,14 +946,35 @@ jobs:
           msystem: UCRT64
           release: false # the image's own MSYS2 (C:\msys64): no installer to unpack (7 s)
           update: false
-          # Package installation typically takes 25-30 s and occasionally exceeds 60 s.
-          # Keep caching off: setup-msys2 would save a cache per PR ref (and per
+          # Its built-in cache stays off: setup-msys2 would save a cache per PR ref (and per
           # rotated windows-11-arm image), evicting default-branch caches (--forbid-pr-cache-save).
+          # The packages come from the split restore/save below (~40 s of pacman otherwise).
           cache: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            gzip
-            diffutils
+
+      # Only the self-contained native tree C:\msys64\ucrt64 (gcc and its MinGW dependencies),
+      # never C:\msys64\usr: the image's msys-2.0.dll and MSYS tools stay the image's own.
+      # Saved by this job on main only; windows-x86_64-e2e reads the same key.
+      - name: Restore UCRT64 toolchain cache
+        id: msys2_ucrt64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v1-gcc
+
+      - name: Ensure UCRT64 toolchain (gcc, gzip, diffutils)
+        env:
+          CACHE_HIT: ${{ steps.msys2_ucrt64.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != true ] || [ ! -x /ucrt64/bin/gcc.exe ] ||
+             ! command -v gzip >/dev/null 2>&1 || ! command -v diff >/dev/null 2>&1; then
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc gzip diffutils
+          fi
+          # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
+          for t in gcc gzip diff; do
+            v="$("$t" --version)" || { echo "::error title=UCRT64 toolchain::$t is not runnable"; exit 1; }
+            printf '%s\n' "$v" | head -n 1
+          done
 
       - name: Locate the runner's Python
         shell: pwsh
@@ -974,6 +997,13 @@ jobs:
           fi
           sh scripts/test-windows.sh --bootstrap-only
           sh scripts/ci-pack-out.sh windows out-win-x64.tar out
+
+      - name: Save UCRT64 toolchain cache (main only)
+        if: success() && github.ref == 'refs/heads/main' && steps.msys2_ucrt64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v1-gcc
 
       - name: Upload prebuilt Windows x86_64 out/
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -1132,6 +1162,14 @@ jobs:
           update: false
           cache: false # no package cache: see windows-x86_64-bootstrap
 
+      # Read-only: windows-x86_64-bootstrap saves this key on main.
+      - name: Restore UCRT64 toolchain cache
+        id: msys2_ucrt64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v1-gcc
+
       - name: Install MSYS2 packages in the background
         shell: pwsh
         run: |
@@ -1142,7 +1180,13 @@ jobs:
           $t = $env:RUNNER_TEMP
           $sh = @'
           rc=0
-          pacman --noconfirm -S --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc openssl gzip diffutils || rc=$?
+          # -y: the image's sync databases are stale (404s on every mirror without it).
+          if [ -x /ucrt64/bin/gcc.exe ] && command -v gzip >/dev/null 2>&1 && command -v diff >/dev/null 2>&1; then
+            # gcc came from the toolchain cache: only the openssl CLI may be missing.
+            command -v openssl >/dev/null 2>&1 || pacman --noconfirm -Sy --needed --overwrite '*' openssl || rc=$?
+          else
+            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc openssl gzip diffutils || rc=$?
+          fi
           t="$(cygpath -u "$RUNNER_TEMP")"
           echo "$rc" > "$t/pacman.rc.tmp"
           mv "$t/pacman.rc.tmp" "$t/pacman.rc"
@@ -1256,12 +1300,37 @@ jobs:
           release: false
           update: false
           cache: false # no package cache: see windows-x86_64-bootstrap
-          install: >-
-            mingw-w64-clang-aarch64-clang
-            mingw-w64-clang-aarch64-lld
-            mingw-w64-clang-aarch64-llvm-tools
-            gzip
-            diffutils
+
+      # Only the self-contained native tree C:\msys64\clangarm64 (see windows-x86_64-bootstrap);
+      # saved by this job on main only.
+      - name: Restore CLANGARM64 toolchain cache
+        id: msys2_clangarm64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\clangarm64
+          key: msys2-clangarm64-v1-clang
+
+      - name: Ensure CLANGARM64 toolchain (clang, lld, llvm-tools, gzip, diffutils)
+        env:
+          CACHE_HIT: ${{ steps.msys2_clangarm64.outputs.cache-hit }}
+        run: |
+          need=false
+          [ "$CACHE_HIT" = true ] || need=true
+          for f in clang lld llvm-readobj llvm-objdump; do
+            [ -x "/clangarm64/bin/$f.exe" ] || need=true
+          done
+          command -v gzip >/dev/null 2>&1 || need=true
+          command -v diff >/dev/null 2>&1 || need=true
+          if [ "$need" = true ]; then
+            # -y: the image's sync databases are stale (404s on every mirror without it).
+            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-clang-aarch64-clang \
+              mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools gzip diffutils
+          fi
+          # Fail closed whether or not the cache hit (a pipe into head would hide a missing tool).
+          for t in clang ld.lld llvm-readobj llvm-objdump gzip diff; do
+            v="$("$t" --version)" || { echo "::error title=CLANGARM64 toolchain::$t is not runnable"; exit 1; }
+            printf '%s: %s\n' "$t" "$(printf '%s\n' "$v" | grep -m 1 -i version || printf '%s\n' "$v" | head -n 1)"
+          done
 
       - name: Locate the runner's Python
         shell: pwsh
@@ -1287,6 +1356,13 @@ jobs:
           clang --version | head -n 1
           # --bootstrap-only on ARM64 also runs p124 (overlapped with Stage 4)
           sh scripts/test-windows.sh --bootstrap-only
+
+      - name: Save CLANGARM64 toolchain cache (main only)
+        if: success() && github.ref == 'refs/heads/main' && steps.msys2_clangarm64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\clangarm64
+          key: msys2-clangarm64-v1-clang
 
       - name: Download the Zig-cross-compiled Windows executables
         if: needs.changes.outputs.reuse_run_id == ''
