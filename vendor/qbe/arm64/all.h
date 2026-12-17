@@ -40,3 +40,40 @@ int arm64_slotpair(Ins *, uint padding, int firstspill, ArmSlotPair *);
 /* emit.c */
 void arm64_emitfn(Fn *, FILE *);
 int arm64_macho_needs_far(Fn *, uint64_t *);
+
+/* Can fn run without a frame once every call is a tail call? (emit.c and
+ * macho.c agree byte for byte): no stack slot, no callee-saved register
+ * and x30 never named by an instruction, so neither x29 nor x30 has to
+ * be saved (a call marks x30 used in fn->reg, a tail call leaves it).
+ * Windows keeps its frame for the .pdata/.xdata unwind codes. */
+static inline int
+arm64_frameless_if(Fn *fn, uint64_t frame)
+{
+	return frame == 0 && !fn->vararg && !fn->dynalloc
+		&& qbe_noslot(fn, LR);
+}
+
+static inline int
+arm64_frameless(Fn *fn, uint64_t frame, TailPlan *tp)
+{
+	return tp->nkeep == 0 && arm64_frameless_if(fn, frame);
+}
+
+/* Bytes for qbe_tailplan: the epilogue restores the callee-saved
+ * registers (in pairs where it can) and pops x29/x30 with the frame. */
+static inline void
+arm64_tailcost(Fn *fn, uint64_t frame, TailCost *c)
+{
+	int *r, n[2] = {0, 0}, k;
+	uint64_t o;
+
+	for (r=arm64_rclob; *r>=0; r++)
+		if (fn->reg & BIT(*r))
+			n[*r >= V0]++;
+	k = (n[0] + 1) / 2 + (n[1] + 1) / 2;
+	o = frame + 16;
+	k += o <= 504 ? 1 : o - 16 <= 4095 ? 2 : o - 16 <= 65535 ? 3 : 4;
+	c->call = c->jump = c->br = c->ret = 4;
+	c->epi = 4 * k;
+	c->epi0 = arm64_frameless_if(fn, frame) ? 0 : c->epi;
+}

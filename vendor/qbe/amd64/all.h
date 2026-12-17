@@ -206,3 +206,45 @@ void amd64_isel(Fn *);
 void amd64_sysv_emitfn(Fn *, FILE *);
 void amd64_winabi_emitfn(Fn *, FILE *);
 void amd64_share_zero_stores(Fn *);
+
+/* Does the SysV function keep %rbp as its frame pointer? emit.c and
+ * elf.c must agree byte for byte. Besides a leaf, a function whose
+ * every call is a tail call (see qbe_tailplan) and that has no stack
+ * slot and no callee-saved register sets up nothing: its tail jumps
+ * leave with %rsp as it came in. */
+static inline int
+amd64_sysv_rbp(Fn *fn, TailPlan *tp)
+{
+	int k;
+
+	if (fn->vararg || fn->dynalloc)
+		return 1;
+	if (fn->leaf)
+		return 0;
+	if (tp->nkeep || fn->slot)
+		return 1;
+	for (k=0; k<NCLR_SYSV; k++)
+		if (fn->reg & BIT(amd64_sysv_rclob[k]))
+			return 1;
+	return !qbe_noslot(fn, -1);
+}
+
+/* Bytes for qbe_tailplan: the epilogue pops the callee-saved registers
+ * (%rbx 1 byte, %r12-%r15 2) and leaves; with no slot and none of them,
+ * a function whose every call is a tail call has no epilogue at all. */
+static inline void
+amd64_sysv_tailcost(Fn *fn, TailCost *c)
+{
+	int k, e;
+
+	e = 1;
+	for (k=0; k<NCLR_SYSV; k++)
+		if (fn->reg & BIT(amd64_sysv_rclob[k]))
+			e += amd64_sysv_rclob[k] == RBX ? 1 : 2;
+	c->call = c->jump = 5;
+	c->br = 2;
+	c->ret = 1;
+	c->epi = e;
+	c->epi0 = !fn->vararg && !fn->dynalloc && !fn->slot && e == 1
+		&& qbe_noslot(fn, -1) ? 0 : e;
+}

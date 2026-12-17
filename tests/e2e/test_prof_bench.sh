@@ -640,7 +640,7 @@ print("OK wasm32 multi-RC bench setup:", d["benchmarks"][0]["name"])
 PY
 fi
 
-# Two packages with two closures each: every closure keeps its own row and its
+# Two packages with two closures each: every closure on the stack keeps its own row and its
 # own package's file:line (unit-local closure symbols may repeat across units).
 mkdir -p "$TMP/xclo/app/src" "$TMP/xclo/dep/src"
 cat > "$TMP/xclo/dep/pion.toml" <<'EOF'
@@ -707,7 +707,12 @@ got = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_c
 # intermediate to_string() heap alloc, so both closures allocate once per call.
 # (Every closure body differs: closures with the same body share one function,
 # in a package and across packages, so they would share one entry.)
-want = sorted([("main.pion", 5, 300), ("main.pion", 6, 300), ("lib.pion", 3, 500), ("lib.pion", 4, 500)])
+# `g` (`to_string()` as its last call) leaves through a tail jump (Linux and
+# macOS, where this runs), so it is not on the stack when the runtime
+# allocates: its allocations count to its caller, beside the caller's own 2.
+want = sorted([("main.pion", 5, 300), ("lib.pion", 3, 500)])
+mk = {f["name"]: f["alloc_count"] for f in d["top_functions"] if f["name"] in ("app_make", "dep_make")}
+assert mk == {"app_make": 302, "dep_make": 502}, "tail-called closure attribution: %s" % mk
 assert got == want, "cross-package closure attribution: got %s want %s" % (got, want)
 fns = {f["name"]: f["file"].replace("\\", "/").split("/")[-1] for f in d["top_functions"] if f["name"] in ("dep_make", "app_make")}
 assert fns == {"dep_make": "lib.pion", "app_make": "main.pion"}, "dependency functions lost file:line: %s" % (fns,)
@@ -717,14 +722,15 @@ PY
 # The same closure body in two packages: one content-named `weak` function
 # under the plain --release objects (--profile=alloc reuses them), whose one
 # row names no single file:line; --profile=rc folds nothing, so each package's
-# site keeps its own row.
+# site keeps its own row. (The body is no bare `i.to_string()`: that last call
+# would leave through a tail jump and the closure would not be on the stack.)
 mkdir -p "$TMP/xsame/app/src" "$TMP/xsame/dep/src"
 cp "$TMP/xclo/dep/pion.toml" "$TMP/xsame/dep/pion.toml"
 cp "$TMP/xclo/app/pion.toml" "$TMP/xsame/app/pion.toml"
 cat > "$TMP/xsame/dep/src/lib.pion" <<'EOF'
 pub fn dep_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let g = fn(i : Int) -> String { i.to_string() }
+  let g = fn(i : Int) -> String { "n" + i.to_string() }
   let fns : Array[(Int) -> String] = [g]
   let mut i = 0
   while i < n {
@@ -739,7 +745,7 @@ import "dep" as d
 
 fn app_make(n : Int) -> Array[String] {
   let out : Array[String] = []
-  let g = fn(i : Int) -> String { i.to_string() }
+  let g = fn(i : Int) -> String { "n" + i.to_string() }
   let fns : Array[(Int) -> String] = [g]
   let mut i = 0
   while i < n {

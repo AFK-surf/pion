@@ -8,6 +8,7 @@ struct E {
 	Fn *fn;
 	uint64_t frame;
 	uint padding;
+	int frameless;
 };
 
 #define CMP(X) \
@@ -1280,6 +1281,79 @@ arm64_emit_jtbl(Blk *b, int id0, int far, E *e, int emit_table)
 			T.asloc, jtid);
 }
 
+/* Restore the callee-saved registers and pop the frame (no ret). */
+static void
+epilogue(E *e)
+{
+	int s, *r;
+	uint64_t o;
+	Ins *i;
+
+	if (e->frameless)
+		return;
+	s = (e->frame - e->padding) / 4;
+	{
+		int saved[NCLR], nsaved = 0;
+		for (r=arm64_rclob; *r>=0; r++)
+			if (e->fn->reg & BIT(*r))
+				saved[nsaved++] = *r;
+		for (int k = 0; k < nsaved; ) {
+			int r0 = saved[k];
+			if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
+				int r1 = saved[k + 1];
+				int s1 = s - 4;
+				uint64_t lo = slot(SLOT(s1), e);
+				if ((lo & 7) == 0 && lo <= 504) {
+					int cls = r0 >= V0 ? Kd : Kl;
+					char rn1[4], rn0[4];
+					strcpy(rn1, rname(r1, cls));
+					strcpy(rn0, rname(r0, cls));
+					fprintf(e->f, "\tldp\t%s, %s, [x29, #%"PRIu64"]\n", rn1, rn0, lo);
+					s = s1;
+					k += 2;
+					continue;
+				}
+			}
+			s -= 2;
+			i = &(Ins){Oload, 0, TMP(r0), {SLOT(s)}};
+			i->cls = r0 >= V0 ? Kd : Kl;
+			emitins(i, e);
+			k++;
+		}
+	}
+	if (e->fn->dynalloc)
+		fputs("\tmov sp, x29\n", e->f);
+	o = e->frame + 16;
+	if (e->fn->vararg && !T.apple)
+		o += 192;
+	if (o <= 504)
+		fprintf(e->f,
+			"\tldp\tx29, x30, [sp], %"PRIu64"\n",
+			o
+		);
+	else if (o - 16 <= 4095)
+		fprintf(e->f,
+			"\tldp\tx29, x30, [sp], 16\n"
+			"\tadd\tsp, sp, #%"PRIu64"\n",
+			o - 16
+		);
+	else if (o - 16 <= 65535)
+		fprintf(e->f,
+			"\tldp\tx29, x30, [sp], 16\n"
+			"\tmov\tx16, #%"PRIu64"\n"
+			"\tadd\tsp, sp, x16\n",
+			o - 16
+		);
+	else
+		fprintf(e->f,
+			"\tldp\tx29, x30, [sp], 16\n"
+			"\tmov\tx16, #%"PRIu64"\n"
+			"\tmovk\tx16, #%"PRIu64", lsl #16\n"
+			"\tadd\tsp, sp, x16\n",
+			(o - 16) & 0xFFFF, (o - 16) >> 16
+		);
+}
+
 void
 arm64_emitfn(Fn *fn, FILE *out)
 {
@@ -1294,6 +1368,8 @@ arm64_emitfn(Fn *fn, FILE *out)
 	Blk *b, *s1, *s2, *t;
 	Ins *i;
 	E *e;
+	TailPlan tp = {0};
+	TailCost tc;
 
 	e = &(E){.f = out, .fn = fn};
 	uint64_t *gpr_out = arm64_compute_gpr_out(fn);
@@ -1308,7 +1384,12 @@ arm64_emitfn(Fn *fn, FILE *out)
 		winprologue(e);
 		goto Body;
 	}
+	arm64_tailcost(fn, e->frame, &tc);
+	qbe_tailplan(fn, &tp, &tc);
+	e->frameless = arm64_frameless(fn, e->frame, &tp);
 	fputs("\thint\t#34\n", e->f);
+	if (e->frameless)
+		goto Body;
 
 	if (e->fn->vararg && !T.apple) {
 		for (n=7; n>=0; n--)
@@ -1381,10 +1462,16 @@ Body:
 		Ins *cbz_ins = can_fuse_cbz(b, e->fn);
 		Ins *flag_ins = can_fuse_flag_cbz(b, cbz_ins, live_out);
 		int last_w32 = -1;
+		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		if (tp.dead && tp.dead[b->id]) {
+			/* empty return block only tail calls led to */
+			lbl = 1;
+			continue;
+		}
 		if (lbl || b->npred > 1)
 			fprintf(e->f, "%s%d:\n", T.asloc, id0+b->id);
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
-			if (i == cbz_ins || i == flag_ins) {
+			if (i == cbz_ins || i == flag_ins || i == tail) {
 				last_w32 = -1;
 				continue;
 			}
@@ -1600,6 +1687,14 @@ Body:
 			last_w32 = next_w32;
 		}
 		lbl = 1;
+		if (tail) {
+			/* direct tail call: pop the frame, then jump */
+			char *l = str(fn->con[tail->arg[0].val].sym.id);
+			epilogue(e);
+			fprintf(e->f, "\tb\t%s%s\n",
+				l[0] == '"' ? "" : T.assym, l);
+			continue;
+		}
 		switch (b->jmp.type) {
 		case Jhlt:
 			fprintf(e->f, "\tbrk\t#1000\n");
@@ -1609,67 +1704,7 @@ Body:
 				winepilogue(e);
 				break;
 			}
-			s = (e->frame - e->padding) / 4;
-			{
-				int saved[NCLR], nsaved = 0;
-				for (r=arm64_rclob; *r>=0; r++)
-					if (e->fn->reg & BIT(*r))
-						saved[nsaved++] = *r;
-				for (int k = 0; k < nsaved; ) {
-					int r0 = saved[k];
-					if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
-						int r1 = saved[k + 1];
-						int s1 = s - 4;
-						uint64_t lo = slot(SLOT(s1), e);
-						if ((lo & 7) == 0 && lo <= 504) {
-							int cls = r0 >= V0 ? Kd : Kl;
-							char rn1[4], rn0[4];
-							strcpy(rn1, rname(r1, cls));
-							strcpy(rn0, rname(r0, cls));
-							fprintf(e->f, "\tldp\t%s, %s, [x29, #%"PRIu64"]\n", rn1, rn0, lo);
-							s = s1;
-							k += 2;
-							continue;
-						}
-					}
-					s -= 2;
-					i = &(Ins){Oload, 0, TMP(r0), {SLOT(s)}};
-					i->cls = r0 >= V0 ? Kd : Kl;
-					emitins(i, e);
-					k++;
-				}
-			}
-			if (e->fn->dynalloc)
-				fputs("\tmov sp, x29\n", e->f);
-			o = e->frame + 16;
-			if (e->fn->vararg && !T.apple)
-				o += 192;
-			if (o <= 504)
-				fprintf(e->f,
-					"\tldp\tx29, x30, [sp], %"PRIu64"\n",
-					o
-				);
-			else if (o - 16 <= 4095)
-				fprintf(e->f,
-					"\tldp\tx29, x30, [sp], 16\n"
-					"\tadd\tsp, sp, #%"PRIu64"\n",
-					o - 16
-				);
-			else if (o - 16 <= 65535)
-				fprintf(e->f,
-					"\tldp\tx29, x30, [sp], 16\n"
-					"\tmov\tx16, #%"PRIu64"\n"
-					"\tadd\tsp, sp, x16\n",
-					o - 16
-				);
-			else
-				fprintf(e->f,
-					"\tldp\tx29, x30, [sp], 16\n"
-					"\tmov\tx16, #%"PRIu64"\n"
-					"\tmovk\tx16, #%"PRIu64", lsl #16\n"
-					"\tadd\tsp, sp, x16\n",
-					(o - 16) & 0xFFFF, (o - 16) >> 16
-				);
+			epilogue(e);
 			fprintf(e->f, "\tret\n");
 			break;
 		case Jjmp: {

@@ -232,6 +232,7 @@ pack_reloc_info(uint32_t symnum, uint32_t pcrel, uint32_t len, uint32_t ext, uin
 #define R_AARCH64_ABS32                    258u
 #define R_AARCH64_ADR_PREL_PG_HI21         275u
 #define R_AARCH64_ADD_ABS_LO12_NC          277u
+#define R_AARCH64_JUMP26                   282u
 #define R_AARCH64_CALL26                   283u
 #define R_AARCH64_ADR_GOT_PAGE             311u
 #define R_AARCH64_LD64_GOT_LO12_NC         312u
@@ -1016,6 +1017,7 @@ typedef struct {
 typedef struct {
 	Fn *fn;
 	uint64_t frame;
+	int frameless;
 	uint padding;
 	int far;
 	BrFixup *fixups;
@@ -2573,10 +2575,69 @@ me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
 	emit_u32(0xd61f0220u);
 }
 
+/* Restore the callee-saved registers and pop the frame (no ret). */
+static void
+me_epilogue(ME *e)
+{
+	if (e->frameless)
+		return;
+	int rs = (int)((e->frame - e->padding) / 4);
+	{
+		int saved[NCLR], nsaved = 0;
+		for (int *r = arm64_rclob; *r >= 0; r++)
+			if (e->fn->reg & BIT(*r))
+				saved[nsaved++] = *r;
+		for (int k = 0; k < nsaved; ) {
+			int r0 = saved[k];
+			if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
+				int r1 = saved[k + 1];
+				int s1 = rs - 4;
+				uint64_t lo = me_slot(SLOT(s1), e);
+				if ((lo & 7) == 0 && lo <= 504) {
+					uint32_t imm7 = (uint32_t)(lo / 8) & 0x7fu;
+					if (r0 >= V0)
+						emit_u32(0x6d400000u | (imm7 << 15) | (freg(r0) << 10) | (29u << 5) | freg(r1));
+					else
+						emit_u32(0xa9400000u | (imm7 << 15) | (greg(r0) << 10) | (29u << 5) | greg(r1));
+					rs = s1;
+					k += 2;
+					continue;
+				}
+			}
+			rs -= 2;
+			Ins ins = { .op = Oload, .cls = r0 >= V0 ? Kd : Kl, .to = TMP(r0), .arg = { SLOT(rs), R } };
+			me_emitins(&ins, e);
+			k++;
+		}
+	}
+	if (e->fn->dynalloc)
+		enc_mov_reg(1, SP, FP);
+	uint64_t o = e->frame + 16;
+	if (e->fn->vararg && M.obj_fmt == OBJ_ELF)
+		o += 192;
+	if (o <= 504) {
+		enc_ldp_post(29, 30, 31, (int64_t)o);
+	} else if (o - 16 <= 4095) {
+		enc_ldp_post(29, 30, 31, 16);
+		enc_add_imm(1, 31, 31, o - 16);
+	} else if (o - 16 <= 65535) {
+		enc_ldp_post(29, 30, 31, 16);
+		enc_movz(1, 16, (uint16_t)(o - 16), 0);
+		enc_add_reg(1, SP, SP, IP0);
+	} else {
+		enc_ldp_post(29, 30, 31, 16);
+		enc_movz(1, 16, (uint16_t)((o - 16) & 0xffffu), 0);
+		enc_movk(1, 16, (uint16_t)(((o - 16) >> 16) & 0xffffu), 1);
+		enc_add_reg(1, SP, SP, IP0);
+	}
+}
+
 static int
 arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 {
 	ME e;
+	TailPlan tp = {0};
+	TailCost tc;
 	memset(&e, 0, sizeof e);
 	e.fn = fn;
 	e.far = far;
@@ -2585,9 +2646,13 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	if (M.obj_fmt == OBJ_COFF) {
 		me_winprologue(&e);
 	} else {
+		arm64_tailcost(fn, e.frame, &tc);
+		qbe_tailplan(fn, &tp, &tc);
+		e.frameless = arm64_frameless(fn, e.frame, &tp);
 		/* hint #34 (bti c) */
 		emit_u32(0xd503245fu);
-
+	}
+	if (M.obj_fmt != OBJ_COFF && !e.frameless) {
 		if (e.fn->vararg && M.obj_fmt == OBJ_ELF) {
 			for (int n = 7; n >= 0; n--)
 				emit_u32(0x3c9f0fe0u | (uint32_t)n); /* str qN, [sp, #-16]! */
@@ -2652,9 +2717,12 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		Ins *cbz_ins = me_can_fuse_cbz(b, fn);
 		Ins *flag_ins = me_can_fuse_flag_cbz(b, cbz_ins, live_out);
 		int last_w32 = -1;
+		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
 		blk_off[b->id] = text_pos();
+		if (tp.dead && tp.dead[b->id])
+			continue; /* empty return block only tail calls led to */
 		for (Ins *i = b->ins; i != &b->ins[b->nins]; i++) {
-			if (i == cbz_ins || i == flag_ins) {
+			if (i == cbz_ins || i == flag_ins || i == tail) {
 				last_w32 = -1;
 				continue;
 			}
@@ -2902,6 +2970,21 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			last_w32 = next_w32;
 		}
 
+		if (tail) {
+			/* direct tail call: pop the frame, then jump */
+			me_epilogue(&e);
+			if (M.layout_only) {
+				emit_u32(0);
+				continue;
+			}
+			uint32_t sym = sym_ref_qbe(str(fn->con[tail->arg[0].val].sym.id), "");
+			uint32_t pc = text_pos();
+			emit_u32(0x14000000u); /* b sym */
+			sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1,
+				M.obj_fmt == OBJ_ELF ? R_AARCH64_JUMP26 :
+				ARM64_RELOC_BRANCH26);
+			continue;
+		}
 		switch (b->jmp.type) {
 		case Jhlt:
 			emit_u32(0xd4207d00u); /* brk #1000 */
@@ -2911,55 +2994,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 				me_winepilogue(&e);
 				break;
 			}
-			int rs = (int)((e.frame - e.padding) / 4);
-			{
-				int saved[NCLR], nsaved = 0;
-				for (int *r = arm64_rclob; *r >= 0; r++)
-					if (fn->reg & BIT(*r))
-						saved[nsaved++] = *r;
-				for (int k = 0; k < nsaved; ) {
-					int r0 = saved[k];
-					if (k + 1 < nsaved && (r0 >= V0) == (saved[k + 1] >= V0)) {
-						int r1 = saved[k + 1];
-						int s1 = rs - 4;
-						uint64_t lo = me_slot(SLOT(s1), &e);
-						if ((lo & 7) == 0 && lo <= 504) {
-							uint32_t imm7 = (uint32_t)(lo / 8) & 0x7fu;
-							if (r0 >= V0)
-								emit_u32(0x6d400000u | (imm7 << 15) | (freg(r0) << 10) | (29u << 5) | freg(r1));
-							else
-								emit_u32(0xa9400000u | (imm7 << 15) | (greg(r0) << 10) | (29u << 5) | greg(r1));
-							rs = s1;
-							k += 2;
-							continue;
-						}
-					}
-					rs -= 2;
-					Ins ins = { .op = Oload, .cls = r0 >= V0 ? Kd : Kl, .to = TMP(r0), .arg = { SLOT(rs), R } };
-					me_emitins(&ins, &e);
-					k++;
-				}
-			}
-			if (fn->dynalloc)
-				enc_mov_reg(1, SP, FP);
-			uint64_t o = e.frame + 16;
-			if (fn->vararg && M.obj_fmt == OBJ_ELF)
-				o += 192;
-			if (o <= 504) {
-				enc_ldp_post(29, 30, 31, (int64_t)o);
-			} else if (o - 16 <= 4095) {
-				enc_ldp_post(29, 30, 31, 16);
-				enc_add_imm(1, 31, 31, o - 16);
-			} else if (o - 16 <= 65535) {
-				enc_ldp_post(29, 30, 31, 16);
-				enc_movz(1, 16, (uint16_t)(o - 16), 0);
-				enc_add_reg(1, SP, SP, IP0);
-			} else {
-				enc_ldp_post(29, 30, 31, 16);
-				enc_movz(1, 16, (uint16_t)((o - 16) & 0xffffu), 0);
-				enc_movk(1, 16, (uint16_t)(((o - 16) >> 16) & 0xffffu), 1);
-				enc_add_reg(1, SP, SP, IP0);
-			}
+			me_epilogue(&e);
 			emit_u32(0xd65f03c0u); /* ret */
 			break;
 		}
@@ -4698,7 +4733,8 @@ arm64_elf_finish(FILE *outf)
 
 	/* Address-significance table (SHT_LLVM_ADDRSIG), as in amd64/elf.c: every
 	 * symbol defined in a non-executable section plus every symbol a
-	 * relocation other than a direct call (R_AARCH64_CALL26) refers to, as
+	 * relocation other than a direct call or tail call (R_AARCH64_CALL26,
+	 * R_AARCH64_JUMP26) refers to, as
 	 * ULEB128 final .symtab indices; code reached only through calls
 	 * (including $x/$d mapping symbols) stays foldable by lld/mold
 	 * `--icf=safe`. SHF_EXCLUDE keeps it out of every linked image. */
@@ -4716,7 +4752,8 @@ arm64_elf_finish(FILE *outf)
 				sec_exec[s->out_sect_num] = 1;
 			for (size_t r = 0; r < s->nrelocs; r++) {
 				Reloc *rel = &s->relocs[r];
-				if (rel->type != R_AARCH64_CALL26)
+				if (rel->type != R_AARCH64_CALL26
+				&& rel->type != R_AARCH64_JUMP26)
 					sig[old_to_new[rel->sym_idx]] = 1;
 			}
 		}

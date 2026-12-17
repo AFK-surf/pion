@@ -439,6 +439,8 @@ struct Fn {
 	uint reachgen;
 	int retty; /* index in typ[], -1 if no aggregate return */
 	Ref retr;
+	Ref retarg; /* return registers (CALL) all Jret0 agreed on before simpljmp */
+	int retok; /* 1: retarg is valid (first simpljmp); 0: not yet; -1: none or differing */
 	Blk **rpo;
 	bits reg;
 	int slot;
@@ -573,6 +575,26 @@ vgrow(void *vp, ulong len)
 void addins(Ins **, uint *, Ins *);
 void addbins(Ins **, uint *, Blk *);
 char *pstrdup(Pool, const char *);
+/* Direct tail calls of the arm64 and amd64 SysV emitters (never COFF):
+ * tc[b->id] is the direct call that ends block b and leaves as a jump
+ * once the frame is torn down; dead[b->id] marks an empty return block
+ * reached only from such blocks; nkeep counts the calls left. */
+typedef struct {
+	Ins **tc;
+	char *dead;
+	uint ntail;
+	uint nkeep;
+} TailPlan;
+/* Code bytes the target spends, so that a tail call is taken only where
+ * it does not grow the function: a direct call, a tail jump, a jump to
+ * another block, a return, the epilogue with the frame kept (epi) and
+ * the epilogue once every call is a tail call (epi0, 0 when frame-free). */
+typedef struct {
+	int call, jump, br, ret;
+	int epi, epi0;
+} TailCost;
+void qbe_tailplan(Fn *, TailPlan *, TailCost *);
+int qbe_noslot(Fn *, int);
 char *strf(Pool, char *, ...);
 uint32_t intern(char *);
 char *str(uint32_t);

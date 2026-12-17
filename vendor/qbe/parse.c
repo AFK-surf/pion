@@ -1323,6 +1323,8 @@ parsefn(Lnk *lnk)
 	curf->con[1].type = CBits;
 	curf->lnk = *lnk;
 	curf->leaf = 1;
+	curf->retarg = R;
+	curf->retok = 0;
 	blink = &curf->start;
 	curf->retty = Kx;
 	if (peek() != Tglo)

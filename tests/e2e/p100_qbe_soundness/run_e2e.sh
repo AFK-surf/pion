@@ -31,7 +31,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PION_CACHE_DIR="$TMP_DIR/cas"
 
 # Two halves of about the same length: sections 1 to C3, then C4 to the end
-# with p160 and p161. On Darwin e2e_pair runs them side by side, each with its
+# with p160, p161 and p162. On Darwin e2e_pair runs them side by side, each with its
 # own work and cache directory (serially elsewhere); they share no files.
 p100_first_half() {
 # 1. QBE-1 from pure Pion: `p & (p | 1)` of a phi, then `& 65535`.
@@ -1752,7 +1752,8 @@ done
 echo "p100 parse_bad_float_literals (8 negative cases): OK"
 sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
+PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
 }
 
 e2e_pair p100_first_half p100_second_half
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata)"
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata + p162_leaf_tco)"
