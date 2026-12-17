@@ -601,9 +601,12 @@ echo "[PASS] cross cache keys (hit / glibc floor / Zig version)"
 # 4c. runtime flag table == build-runtime.sh --print-flags --target.
 FLAG_TARGETS="amd64_sysv arm64 rv64 amd64_win arm64_win"
 case "$HOST_TARGET" in arm64_apple|amd64_apple) FLAG_TARGETS="$FLAG_TARGETS $HOST_TARGET" ;; esac
+# The targets are independent (~2 s each): probe them in parallel, compare after.
+_flag_pids=""
 for t in $FLAG_TARGETS; do
-  DJ="$("$PIONC" doctor --target "$t" --json)"
-  printf '%s' "$DJ" | python3 -c '
+  (
+    DJ="$("$PIONC" doctor --target "$t" --json)"
+    printf '%s' "$DJ" | python3 -c '
 import json, sys
 t = json.load(sys.stdin)["targets"][0]
 assert t["ready"], t
@@ -611,11 +614,17 @@ w = open(sys.argv[1], "w")
 w.write("#!/bin/sh\nexec " + " ".join("\x27" + a + "\x27" for a in t["cc_command"]) + " \"$@\"\n")
 open(sys.argv[2], "w").write(" ".join(t["rt_cflags"]) + "\n")
 ' "$TMP_DIR/cc-$t" "$TMP_DIR/pionc-flags-$t"
-  chmod +x "$TMP_DIR/cc-$t"
-  # The deployment-target flag is pionc's target flag (drv_target_cc_flags), not a runtime flag.
-  (cd "$TMP_DIR" && CC="$TMP_DIR/cc-$t" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags --target "$t") |
-    tr ' ' '\n' | grep -v '^-mmacosx-version-min=' | tr '\n' ' ' | sed 's/ $//' > "$TMP_DIR/script-flags-$t"
-  echo >> "$TMP_DIR/script-flags-$t"
+    chmod +x "$TMP_DIR/cc-$t"
+    # The deployment-target flag is pionc's target flag (drv_target_cc_flags), not a runtime flag.
+    (cd "$TMP_DIR" && CC="$TMP_DIR/cc-$t" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags --target "$t") |
+      tr ' ' '\n' | grep -v '^-mmacosx-version-min=' | tr '\n' ' ' | sed 's/ $//' > "$TMP_DIR/script-flags-$t"
+    echo >> "$TMP_DIR/script-flags-$t"
+  ) 2> "$TMP_DIR/flag-err-$t" &
+  _flag_pids="$_flag_pids $!:$t"
+done
+for pt in $_flag_pids; do
+  t="${pt#*:}"
+  wait "${pt%%:*}" || { cat "$TMP_DIR/flag-err-$t" >&2; fail "runtime flag probe for $t failed"; }
   cmp -s "$TMP_DIR/pionc-flags-$t" "$TMP_DIR/script-flags-$t" ||
     fail "runtime flags for $t: pionc '$(cat "$TMP_DIR/pionc-flags-$t")' vs build-runtime.sh '$(cat "$TMP_DIR/script-flags-$t")'"
 done
