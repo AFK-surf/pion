@@ -1995,42 +1995,91 @@ hlt_cand_cmp(const void *pa, const void *pb)
 	return (a->rpo_id > b->rpo_id) - (a->rpo_id < b->rpo_id);
 }
 
+/* A total order on the operands of allocated instructions, by content:
+ * constants by value and memory operands by their address (offset, base,
+ * index, scale), so equal code compares equal whatever entry of fn->con or
+ * fn->mem it names. Merging keeps one copy of each instruction and drops
+ * the others, so no fn->mem entry ends up named twice (the amd64 text
+ * emitter rewrites entries in place). An undefined constant equals only
+ * itself. */
 static int
-hlt_ref_eq(const Fn *fn, Ref x, Ref y)
+tail_cmp_u(uint64_t x, uint64_t y)
 {
+	return (x > y) - (x < y);
+}
+
+static int
+tail_con_cmp(const Con *cx, const Con *cy, int undef_eq)
+{
+	int c;
+
+	if ((c = tail_cmp_u(cx->type, cy->type)))
+		return c;
+	switch (cx->type) {
+	case CBits:
+		if ((c = tail_cmp_u((uint64_t)cx->bits.i, (uint64_t)cy->bits.i)))
+			return c;
+		return tail_cmp_u((uchar)cx->flt, (uchar)cy->flt);
+	case CAddr:
+		if ((c = tail_cmp_u(cx->sym.type, cy->sym.type)))
+			return c;
+		if ((c = tail_cmp_u(cx->sym.id, cy->sym.id)))
+			return c;
+		return tail_cmp_u((uint64_t)cx->bits.i, (uint64_t)cy->bits.i);
+	default:
+		return undef_eq ? 0 : 1;
+	}
+}
+
+static int
+tail_ref_cmp(const Fn *fn, Ref x, Ref y)
+{
+	int c;
+
+	if ((c = tail_cmp_u(rtype(x), rtype(y))))
+		return c;
 	if (req(x, y))
-		return 1;
-	if (rtype(x) != rtype(y))
 		return 0;
 	if (rtype(x) == RCon) {
 		const Con *cx = &fn->con[x.val];
 		const Con *cy = &fn->con[y.val];
-		if (cx->type != cy->type)
-			return 0;
-		if (cx->type == CBits)
-			return cx->bits.i == cy->bits.i && cx->flt == cy->flt;
-		if (cx->type == CAddr)
-			return symeq(cx->sym, cy->sym) && cx->bits.i == cy->bits.i;
+		if ((c = tail_con_cmp(cx, cy, 0)) && cx->type == cy->type
+		&& cx->type != CBits && cx->type != CAddr)
+			return tail_cmp_u(x.val, y.val);
+		return c;
 	}
-	return 0;
+	if (rtype(x) == RMem) {
+		const Mem *mx = &fn->mem[x.val];
+		const Mem *my = &fn->mem[y.val];
+		if ((c = tail_con_cmp(&mx->offset, &my->offset, 1)))
+			return c;
+		if ((c = tail_cmp_u(rtype(mx->base), rtype(my->base)))
+		|| (c = tail_cmp_u(mx->base.val, my->base.val))
+		|| (c = tail_cmp_u(rtype(mx->index), rtype(my->index)))
+		|| (c = tail_cmp_u(mx->index.val, my->index.val)))
+			return c;
+		return tail_cmp_u((uint64_t)(int64_t)mx->scale, (uint64_t)(int64_t)my->scale);
+	}
+	return tail_cmp_u(x.val, y.val);
 }
 
 static int
-hlt_ins_has_mem(const Ins *i)
+tail_ins_cmp(const Fn *fn, const Ins *a, const Ins *b)
 {
-	return rtype(i->to) == RMem || rtype(i->arg[0]) == RMem || rtype(i->arg[1]) == RMem;
+	int c;
+
+	if ((c = tail_cmp_u(a->op, b->op)) || (c = tail_cmp_u(a->cls, b->cls)))
+		return c;
+	if ((c = tail_ref_cmp(fn, a->to, b->to))
+	|| (c = tail_ref_cmp(fn, a->arg[0], b->arg[0])))
+		return c;
+	return tail_ref_cmp(fn, a->arg[1], b->arg[1]);
 }
 
 static int
 hlt_ins_eq(const Fn *fn, const Ins *a, const Ins *b)
 {
-	if (a->op != b->op || a->cls != b->cls)
-		return 0;
-	if (hlt_ins_has_mem(a) || hlt_ins_has_mem(b))
-		return 0;
-	return hlt_ref_eq(fn, a->to, b->to)
-		&& hlt_ref_eq(fn, a->arg[0], b->arg[0])
-		&& hlt_ref_eq(fn, a->arg[1], b->arg[1]);
+	return tail_ins_cmp(fn, a, b) == 0;
 }
 
 /* Return index of the k-th real instruction from the end (k = 0 is the last
@@ -2085,7 +2134,9 @@ hlt_blk_real_eq(const Fn *fn, const Blk *a, const Blk *b)
 	}
 }
 
-static void
+/* Returns whether it merged: the caller then runs simpljmp and fillcfg
+ * (the new blocks are numbered past fn->rpo). */
+static int
 merge_hlt_tails(Fn *fn)
 {
 	HltCand *cands = NULL;
@@ -2096,7 +2147,7 @@ merge_hlt_tails(Fn *fn)
 	Blk *link_tail;
 
 	if (fn->nblk < 3)
-		return;
+		return 0;
 
 	for (bi = 0; bi < fn->nblk; bi++) {
 		Blk *b = fn->rpo[bi];
@@ -2135,7 +2186,7 @@ merge_hlt_tails(Fn *fn)
 	}
 	if (ncand < 2) {
 		free(cands);
-		return;
+		return 0;
 	}
 
 	qsort(cands, (size_t)ncand, sizeof cands[0], hlt_cand_cmp);
@@ -2172,7 +2223,7 @@ merge_hlt_tails(Fn *fn)
 				int idx0 = hlt_nth_from_end(b0, common_k);
 				int ok = 1;
 				int op;
-				if (idx0 < 0 || hlt_ins_has_mem(&b0->ins[idx0]))
+				if (idx0 < 0)
 					break;
 				for (i = g0 + 1; i < g1; i++) {
 					int idxi = hlt_nth_from_end(cands[i].b, common_k);
@@ -2223,6 +2274,7 @@ merge_hlt_tails(Fn *fn)
 			shared->jmp.arg = R;
 			shared->s1 = 0;
 			shared->s2 = 0;
+			shared->id = fn->nblk++;
 			link_tail->link = shared;
 			link_tail = shared;
 		}
@@ -2270,17 +2322,481 @@ merge_hlt_tails(Fn *fn)
 	}
 
 	free(cands);
-	if (merged) {
-		fillcfg(fn);
-		simpljmp(fn);
-		fillcfg(fn);
+	return merged;
+}
+
+/* =========================================================================
+ * Target-independent post-rega Jjmp tail merging.
+ *
+ * Blocks that jump to the same successor and end with the same real
+ * instructions (the cleanup ending the arms of a `match` or an `if`, the
+ * release before an early return to the shared return block) keep one copy
+ * of that common tail: each cuts it off and jumps to a block holding it,
+ * which jumps on to the successor; a block whose whole body is the tail
+ * becomes that block. Registers and stack slots are already allocated, so
+ * every path runs exactly the instructions it ran before and no register
+ * pressure changes: only where the instructions sit does. Members within a
+ * loop stay apart (one more jump each trip), and so do the jumps an
+ * interpreter's dispatch threads (qbe_is_threaded_jtbl). A cut never
+ * separates CPU flags from their reader or the two halves of a blit, and a
+ * group merges only when it saves instructions on this count: each member
+ * drops the tail; a cut member that fell through to the successor takes a
+ * jump; a new tail block costs the tail and its jump.
+ * ========================================================================= */
+
+enum { TmMaxK = 64 }; /* longest tail compared, in real instructions */
+
+typedef struct TmCand TmCand;
+struct TmCand {
+	Blk *b;
+	uint rpo_id;
+	uint s1;    /* tm_succ(b)->id */
+	uint32_t h; /* hash of b's last real instruction (equal if equal) */
+};
+
+static const Fn *tm_fn;
+
+static int
+tail_noins(int op)
+{
+	return op == Onop || op == Odbgloc;
+}
+
+static uint32_t
+tm_mix(uint32_t h, uint64_t v)
+{
+	h ^= (uint32_t)v + 0x9e3779b9u + (h << 6) + (h >> 2);
+	h ^= (uint32_t)(v >> 32) + 0x9e3779b9u + (h << 6) + (h >> 2);
+	return h;
+}
+
+static uint32_t
+tm_con_hash(uint32_t h, const Con *c)
+{
+	h = tm_mix(h, c->type);
+	if (c->type == CAddr)
+		h = tm_mix(h, ((uint64_t)c->sym.type << 32) | c->sym.id);
+	if (c->type == CBits || c->type == CAddr)
+		h = tm_mix(h, (uint64_t)c->bits.i);
+	return h;
+}
+
+/* Agrees with tail_ref_cmp: operands that compare equal hash equal. */
+static uint32_t
+tm_ref_hash(const Fn *fn, uint32_t h, Ref r)
+{
+	h = tm_mix(h, rtype(r));
+	if (rtype(r) == RCon && fn->con[r.val].type != CUndef)
+		return tm_con_hash(h, &fn->con[r.val]);
+	if (rtype(r) == RMem) {
+		const Mem *m = &fn->mem[r.val];
+		h = tm_con_hash(h, &m->offset);
+		h = tm_mix(h, ((uint64_t)m->base.type << 32) | m->base.val);
+		h = tm_mix(h, ((uint64_t)m->index.type << 32) | m->index.val);
+		return tm_mix(h, (uint64_t)(int64_t)m->scale);
 	}
+	return tm_mix(h, r.val);
+}
+
+/* Order by successor, then by the real instructions read from the end, so
+ * that the blocks of one successor sharing the longest tails are adjacent. */
+static int
+tm_cand_cmp(const void *pa, const void *pb)
+{
+	const TmCand *a = (const TmCand *)pa;
+	const TmCand *b = (const TmCand *)pb;
+	const Blk *x = a->b, *y = b->b;
+	int ix, iy, n, c;
+
+	if (a->s1 != b->s1)
+		return a->s1 < b->s1 ? -1 : 1;
+	if (a->h != b->h)
+		return a->h < b->h ? -1 : 1;
+	ix = (int)x->nins;
+	iy = (int)y->nins;
+	for (n = 0; n < TmMaxK; n++) {
+		while (ix > 0 && tail_noins(x->ins[ix - 1].op))
+			ix--;
+		while (iy > 0 && tail_noins(y->ins[iy - 1].op))
+			iy--;
+		if (ix == 0 || iy == 0) {
+			if (ix != iy)
+				return ix == 0 ? -1 : 1;
+			break;
+		}
+		if ((c = tail_ins_cmp(tm_fn, &x->ins[ix - 1], &y->ins[iy - 1])))
+			return c;
+		ix--;
+		iy--;
+	}
+	return (a->rpo_id > b->rpo_id) - (a->rpo_id < b->rpo_id);
+}
+
+/* Number of equal real instructions ending a and b, at most TmMaxK. */
+static int
+tm_common(const Fn *fn, const Blk *a, const Blk *b)
+{
+	int ia = (int)a->nins, ib = (int)b->nins, n;
+
+	for (n = 0; n < TmMaxK; n++) {
+		while (ia > 0 && tail_noins(a->ins[ia - 1].op))
+			ia--;
+		while (ib > 0 && tail_noins(b->ins[ib - 1].op))
+			ib--;
+		if (ia == 0 || ib == 0
+		|| !hlt_ins_eq(fn, &a->ins[ia - 1], &b->ins[ib - 1]))
+			break;
+		ia--;
+		ib--;
+	}
+	return n;
+}
+
+/* The longest tail of b of at most m real instructions whose cut leaves no
+ * CPU flags live across it and no blit split. */
+static int
+tm_valid_k(const Blk *b, int m)
+{
+	int need_flags = 0, need_blit = 0, best = 0, k = 0, idx;
+
+	for (idx = (int)b->nins - 1; idx >= 0 && k < m; idx--) {
+		int op = b->ins[idx].op;
+		if (tail_noins(op))
+			continue;
+		if (INRANGE(op, Oflag, Oflag1) || isxsel(op))
+			need_flags = 1;
+		else if (op == Oxcmp || op == Oxtest || op == Oxbsf || op == Oxbsr
+		|| op == Oacmp || op == Oacmn || op == Oatst || op == Oafcmp)
+			need_flags = 0;
+		if (op == Oblit1)
+			need_blit = 1;
+		else if (op == Oblit0)
+			need_blit = 0;
+		k++;
+		if (!need_flags && !need_blit)
+			best = k;
+	}
+	return best;
+}
+
+/* Index where the last k real instructions of b start, and whether b holds
+ * nothing else real (*whole). */
+static int
+tm_cut(const Blk *b, int k, int *whole)
+{
+	int idx, seen = 0, cut = -1;
+
+	for (idx = (int)b->nins - 1; idx >= 0; idx--) {
+		if (tail_noins(b->ins[idx].op))
+			continue;
+		if (seen == k) {
+			*whole = 0;
+			return cut;
+		}
+		cut = idx;
+		seen++;
+	}
+	*whole = seen == k;
+	return cut;
+}
+
+typedef struct TmState TmState;
+struct TmState {
+	Fn *fn;
+	Blk *link_tail;
+	Blk **buf; /* the units of the range merging */
+	Blk **rep; /* the blocks standing for a range, from its start */
+	int *nrep; /* how many, at the range's start */
+	uint nblk0; /* blocks numbered by the rpo; later ones are tail blocks */
+	uint seq;
+	int merged;
+};
+
+/* Keep the candidates another one shares its successor and last
+ * instruction hash with: about half share neither and need no sort.
+ * Returns how many are left, in their order. */
+static int
+tm_keep_pairs(TmCand *c, int n)
+{
+	uint64_t *key;
+	uint32_t *cnt;
+	uint mask, sz, h;
+	int i, m;
+
+	if (n < 2)
+		return n;
+	for (sz = 4; sz < 2 * (uint)n; sz *= 2)
+		;
+	mask = sz - 1;
+	key = emalloc(sz * sizeof key[0]);
+	cnt = emalloc(sz * sizeof cnt[0]);
+	memset(cnt, 0, sz * sizeof cnt[0]);
+	for (i = 0; i < n; i++) {
+		uint64_t k = ((uint64_t)c[i].s1 << 32) | c[i].h;
+		for (h = (c[i].h ^ c[i].s1 * 0x9e3779b1u) & mask; cnt[h] && key[h] != k; h = (h + 1) & mask)
+			;
+		key[h] = k;
+		cnt[h]++;
+	}
+	for (i = m = 0; i < n; i++) {
+		uint64_t k = ((uint64_t)c[i].s1 << 32) | c[i].h;
+		for (h = (c[i].h ^ c[i].s1 * 0x9e3779b1u) & mask; key[h] != k; h = (h + 1) & mask)
+			;
+		if (cnt[h] >= 2)
+			c[m++] = c[i];
+	}
+	free(key);
+	free(cnt);
+	return m;
+}
+
+/* Where b's jump leads past blocks merge_hlt_tails emptied (simpljmp
+ * threads them only afterwards). */
+static Blk *
+tm_succ(Blk *b)
+{
+	Blk *t = b->s1;
+	int hop;
+
+	for (hop = 0; hop < 4 && t->nins == 0 && t->jmp.type == Jjmp && t->s1 && t->s1 != t; hop++)
+		t = t->s1;
+	return t;
+}
+
+/* Falls through to its successor in the block order the emitters start
+ * from (reverse post-order); a tail block made here does not. */
+static int
+tm_falls(const TmState *st, const Blk *b)
+{
+	return b->id + 1 < st->nblk0 && st->fn->rpo[b->id] == b
+		&& st->fn->rpo[b->id + 1] == b->s1;
+}
+
+/* Merge the common tail of u[0..n). Returns the block holding it, or 0. */
+static Blk *
+tm_merge(TmState *st, Blk **u, int n)
+{
+	Fn *fn = st->fn;
+	Blk *shared = 0, *s1 = tm_succ(u[0]);
+	int k = TmMaxK, i, net, loop = 0, whole, cut;
+
+	for (i = 1; i < n; i++)
+		assert(tm_succ(u[i]) == s1);
+	for (i = 1; i < n && k > 0; i++) {
+		int c = tm_common(fn, u[0], u[i]);
+		if (c < k)
+			k = c;
+	}
+	k = tm_valid_k(u[0], k);
+	if (k < 1)
+		return 0;
+	net = 0;
+	for (i = 0; i < n; i++) {
+		tm_cut(u[i], k, &whole);
+		if (whole && !shared) {
+			shared = u[i];
+			continue;
+		}
+		net += k;
+		if (!whole && tm_falls(st, u[i]))
+			net--;
+	}
+	if (!shared)
+		net -= k + 1;
+	if (net < 1)
+		return 0;
+	if (!shared) {
+		shared = newblk();
+		shared->name = strf(PFn, "jt.%u", st->seq++);
+		cut = tm_cut(u[0], k, &whole);
+		vgrow(&shared->ins, (ulong)k);
+		for (i = 0; cut < (int)u[0]->nins; cut++)
+			if (!tail_noins(u[0]->ins[cut].op))
+				shared->ins[i++] = u[0]->ins[cut];
+		shared->nins = (uint)k;
+		shared->jmp.type = Jjmp;
+		shared->jmp.arg = R;
+		shared->s1 = s1;
+		shared->id = fn->nblk++;
+		/* cold (main.c layout_cold_blocks) when what it leads to is */
+		shared->istramp = 1;
+		for (i = 0; i < n; i++)
+			if (u[i]->loop > loop)
+				loop = u[i]->loop;
+		shared->loop = loop;
+		st->link_tail->link = shared;
+		st->link_tail = shared;
+	}
+	for (i = 0; i < n; i++) {
+		Blk *b = u[i];
+		uint ki;
+		if (b == shared)
+			continue;
+		cut = tm_cut(b, k, &whole);
+		if (whole)
+			b->nins = 0;
+		else
+			for (ki = (uint)cut; ki < b->nins; ki++)
+				b->ins[ki] = (Ins){.op = Onop};
+		b->s1 = shared;
+	}
+	st->merged = 1;
+	return shared;
+}
+
+/* Merge the sorted candidates c[lo..hi) of one successor, the deepest
+ * groups first: lcp[i] is the common tail of c[i] and c[i+1]. A group
+ * whose members share more than their parent merges first, and the block
+ * holding its tail stands for it in the parent. Leaves at st->rep[lo..]
+ * the blocks that stand for the range, all still jumping straight to the
+ * successor, and returns how many: the one holding the range's tail when
+ * it merged as one, else those its children left. A block a deeper merge
+ * cut (it now jumps to that merge's tail) is never one of them. */
+static int
+tm_solve(TmState *st, TmCand *c, const int *lcp, int lo, int hi)
+{
+	Blk **u, *shared;
+	int m = TmMaxK, i, j, k, n = 0;
+
+	for (i = lo; i + 1 < hi; i++)
+		if (lcp[i] < m)
+			m = lcp[i];
+	/* the children first, each leaving its blocks at st->rep[its start] */
+	for (i = lo; i < hi; i = j + 1) {
+		for (j = i; j + 1 < hi && lcp[j] > m; j++)
+			;
+		if (j == i) {
+			st->rep[i] = c[i].b;
+			st->nrep[i] = 1;
+		} else
+			st->nrep[i] = tm_solve(st, c, lcp, i, j + 1);
+	}
+	u = st->buf;
+	for (i = lo; i < hi; i = j + 1) {
+		for (j = i; j + 1 < hi && lcp[j] > m; j++)
+			;
+		for (k = 0; k < st->nrep[i]; k++)
+			u[n++] = st->rep[i + k];
+	}
+	if (m > 0 && n >= 2 && (shared = tm_merge(st, u, n))) {
+		st->rep[lo] = shared;
+		return 1;
+	}
+	memcpy(&st->rep[lo], u, (size_t)n * sizeof u[0]);
+	return n;
+}
+
+/* The successor is (after empty blocks) a dispatch whose table the
+ * emitters copy into each jump to it: keep those jumps apart. */
+static int
+tm_threads_jtbl(const Fn *fn, const Blk *b)
+{
+	const Blk *ht = b->s1;
+	int hop;
+
+	for (hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
+		ht = ht->s1;
+	return qbe_is_threaded_jtbl(ht, fn);
+}
+
+static int
+tm_cand(const Fn *fn, const Blk *b)
+{
+	return b != fn->start && b->jmp.type == Jjmp && b->s1 && b->s1 != b
+		&& b->loop <= 1;
+}
+
+
+/* nrpo: the blocks fn->rpo holds (merge_hlt_tails may have added more).
+ * Returns whether it merged, as merge_hlt_tails. */
+static int
+merge_jmp_tails(Fn *fn, uint nrpo)
+{
+	TmCand *cands;
+	uint *npred;
+	int *lcp;
+	int ncand = 0, g0, g1, i, last;
+	uint bi;
+	TmState st = {0};
+
+	if (nrpo < 3)
+		return 0;
+	/* only successors two candidates jump to */
+	npred = emalloc(fn->nblk * sizeof npred[0]);
+	memset(npred, 0, fn->nblk * sizeof npred[0]);
+	for (bi = 0; bi < nrpo; bi++)
+		if (tm_cand(fn, fn->rpo[bi]))
+			npred[tm_succ(fn->rpo[bi])->id]++;
+	cands = 0;
+	for (bi = 0; bi < nrpo; bi++) {
+		Blk *b = fn->rpo[bi], *t;
+		if (!tm_cand(fn, b))
+			continue;
+		t = tm_succ(b);
+		if (npred[t->id] < 2
+		|| (last = hlt_nth_from_end(b, 0)) < 0 || tm_threads_jtbl(fn, b))
+			continue;
+		if (!cands)
+			cands = emalloc(nrpo * sizeof cands[0]);
+		cands[ncand].b = b;
+		cands[ncand].rpo_id = bi;
+		cands[ncand].s1 = t->id;
+		{
+			const Ins *l = &b->ins[last];
+			uint32_t h = tm_mix(0, ((uint64_t)l->op << 2) | l->cls);
+			h = tm_ref_hash(fn, h, l->to);
+			h = tm_ref_hash(fn, h, l->arg[0]);
+			cands[ncand].h = tm_ref_hash(fn, h, l->arg[1]);
+		}
+		ncand++;
+	}
+	free(npred);
+	ncand = tm_keep_pairs(cands, ncand);
+	if (ncand < 2) {
+		free(cands);
+		return 0;
+	}
+	tm_fn = fn;
+	qsort(cands, (size_t)ncand, sizeof cands[0], tm_cand_cmp);
+	lcp = emalloc((size_t)ncand * sizeof *lcp);
+	for (i = 0; i + 1 < ncand; i++)
+		lcp[i] = cands[i].s1 == cands[i + 1].s1 && cands[i].h == cands[i + 1].h
+			? tm_common(fn, cands[i].b, cands[i + 1].b) : 0;
+	st.fn = fn;
+	st.nblk0 = nrpo;
+	st.buf = emalloc((size_t)ncand * sizeof st.buf[0]);
+	st.rep = emalloc((size_t)ncand * sizeof st.rep[0]);
+	st.nrep = emalloc((size_t)ncand * sizeof st.nrep[0]);
+	st.link_tail = fn->start;
+	while (st.link_tail->link)
+		st.link_tail = st.link_tail->link;
+	for (g0 = 0; g0 < ncand; g0 = g1) {
+		for (g1 = g0 + 1; g1 < ncand && lcp[g1 - 1] > 0; g1++)
+			;
+		if (g1 - g0 >= 2)
+			tm_solve(&st, cands, lcp, g0, g1);
+	}
+	free(st.buf);
+	free(st.rep);
+	free(st.nrep);
+	free(lcp);
+	free(cands);
+	return st.merged;
 }
 
 void
 compact_spill_slots(Fn *fn)
 {
+	uint nrpo = fn->nblk;
+	int merged;
+
 	fuse_dead_reloads(fn);
 	color_spill_slots(fn);
-	merge_hlt_tails(fn);
+	merged = merge_hlt_tails(fn);
+	merged |= merge_jmp_tails(fn, nrpo);
+	if (merged) {
+		/* thread the emptied blocks, number the new ones in rpo */
+		simpljmp(fn);
+		fillcfg(fn);
+	}
 }

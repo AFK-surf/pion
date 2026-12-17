@@ -1753,7 +1753,8 @@ echo "p100 parse_bad_float_literals (8 negative cases): OK"
 sh "$ROOT_DIR/tests/e2e/p160_qbe_spill_slot_color/run_e2e.sh" "$PIONC"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p161_qbe_weak_rodata/run_e2e.sh"
 PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p162_qbe_leaf_tco/run_e2e.sh"
+PION_QBE="$QBE" sh "$ROOT_DIR/tests/e2e/p163_qbe_tail_merge_tbz/run_e2e.sh"
 }
 
 e2e_pair p100_first_half p100_second_half
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata + p162_leaf_tco)"
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe + umulh + ctz/clz + sroa_jmp + p160_spill_color + p161_weak_rodata + p162_leaf_tco + p163_tail_merge_tbz)"
