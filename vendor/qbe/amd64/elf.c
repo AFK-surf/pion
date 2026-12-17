@@ -2730,10 +2730,45 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 	free(next);
 }
 
+/* Restore the callee-saved registers and pop the frame (no ret). */
+static void
+sysv_epilogue(Fn *fn, EF *e)
+{
+	if (fn->dynalloc) {
+		/* movq %rbp, %rsp */
+		emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RBP), rm_reg(hw_reg(RSP)), 0, 0);
+		uint64_t tot = e->fsz + (uint64_t)e->nclob * 8;
+		if (tot) {
+			if (tot <= (uint64_t)INT32_MAX) {
+				enc_alu_imm(1, 5, rm_reg(hw_reg(RSP)), (int64_t)tot);
+			} else {
+				enc_mov_imm_reg(1, hw_reg(R11), (int64_t)tot);
+				emit_modrm(0, 1, 0, 0x29, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
+			}
+		}
+	}
+	for (int *r = &amd64_sysv_rclob[NCLR_SYSV]; r > amd64_sysv_rclob; ) {
+		if (fn->reg & BIT(*--r))
+			enc_pop_reg(hw_reg(*r));
+	}
+	if (e->fp == RBP) {
+		emit_u8(0xc9); /* leave */
+	} else if (e->fsz) {
+		if (e->fsz <= (uint64_t)INT32_MAX) {
+			enc_alu_imm(1, 0, rm_reg(hw_reg(RSP)), (int64_t)e->fsz);
+		} else {
+			enc_mov_imm_reg(1, hw_reg(R11), (int64_t)e->fsz);
+			emit_modrm(0, 1, 0, 0x01, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
+		}
+	}
+}
+
 void
 amd64_elf_fn(Fn *fn)
 {
 	EF e;
+	TailPlan tp = {0};
+	TailCost tc;
 	memset(&e, 0, sizeof e);
 	e.fn = fn;
 
@@ -2809,7 +2844,9 @@ amd64_elf_fn(Fn *fn)
 		emit_u8(0x1e);
 		emit_u8(0xfa);
 
-		if (!fn->leaf || fn->vararg || fn->dynalloc) {
+		amd64_sysv_tailcost(fn, &tc);
+		qbe_tailplan(fn, &tp, &tc);
+		if (amd64_sysv_rbp(fn, &tp)) {
 			e.fp = RBP;
 			enc_push_reg(hw_reg(RBP));
 			/* movq %rsp, %rbp */
@@ -2852,9 +2889,17 @@ amd64_elf_fn(Fn *fn)
 
 	for (Blk *b = fn->start; b; b = b->link) {
 		LayoutBlock *l = layout + b->id;
+		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
 		memset(l, 0, sizeof *l);
 		l->before = text_pos();
 		l->first = e.nfixups;
+		if (tp.dead && tp.dead[b->id]) {
+			/* empty return block only tail calls led to */
+			l->start = l->end = blk_off[b->id] = text_pos();
+			l->limit = e.nfixups;
+			lbl = 1;
+			continue;
+		}
 		if (!E0.is_coff && b->loop > 1 && (lbl || b->npred > 1)) {
 			uint p;
 			for (p = 0; p < b->npred; p++)
@@ -2890,6 +2935,8 @@ amd64_elf_fn(Fn *fn)
 		uint32_t w32 = 0;
 		for (uint n = 0; n < b->nins; n++) {
 			Ins *i = &b->ins[n];
+			if (i == tail)
+				continue;
 			if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
 			&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 				continue;
@@ -2903,6 +2950,20 @@ amd64_elf_fn(Fn *fn)
 		free(dead);
 
 		lbl = 1;
+		if (tail) {
+			/* direct tail call: pop the frame, then jmp rel32 */
+			Con *con = &fn->con[tail->arg[0].val];
+			uint32_t sym = (con->sym.type == SPriv)
+				? sym_priv_get(amd64_fp_priv_id(str(con->sym.id)), str(con->sym.id))
+				: sym_ref_qbe(str(con->sym.id));
+			sysv_epilogue(fn, &e);
+			emit_u8(0xe9);
+			sec_add_reloc(E0.cur_text_sec, text_pos(), sym, R_X86_64_PLT32, -4);
+			emit_u32(0);
+			l->limit = e.nfixups;
+			l->end = text_pos();
+			continue;
+		}
 		switch (b->jmp.type) {
 		case Jhlt:
 			emit_u8(0x0f);
@@ -2914,33 +2975,7 @@ amd64_elf_fn(Fn *fn)
 				winabi_epilogue(fn, &e);
 				break;
 			}
-			if (fn->dynalloc) {
-				/* movq %rbp, %rsp */
-				emit_modrm(0, 1, 0, 0x89, -1, hw_reg(RBP), rm_reg(hw_reg(RSP)), 0, 0);
-				uint64_t tot = e.fsz + (uint64_t)e.nclob * 8;
-				if (tot) {
-					if (tot <= (uint64_t)INT32_MAX) {
-						enc_alu_imm(1, 5, rm_reg(hw_reg(RSP)), (int64_t)tot);
-					} else {
-						enc_mov_imm_reg(1, hw_reg(R11), (int64_t)tot);
-						emit_modrm(0, 1, 0, 0x29, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
-					}
-				}
-			}
-			for (int *r = &amd64_sysv_rclob[NCLR_SYSV]; r > amd64_sysv_rclob; ) {
-				if (fn->reg & BIT(*--r))
-					enc_pop_reg(hw_reg(*r));
-			}
-			if (e.fp == RBP) {
-				emit_u8(0xc9); /* leave */
-			} else if (e.fsz) {
-				if (e.fsz <= (uint64_t)INT32_MAX) {
-					enc_alu_imm(1, 0, rm_reg(hw_reg(RSP)), (int64_t)e.fsz);
-				} else {
-					enc_mov_imm_reg(1, hw_reg(R11), (int64_t)e.fsz);
-					emit_modrm(0, 1, 0, 0x01, -1, hw_reg(R11), rm_reg(hw_reg(RSP)), 0, 0);
-				}
-			}
+			sysv_epilogue(fn, &e);
 			emit_u8(0xc3); /* ret */
 			break;
 

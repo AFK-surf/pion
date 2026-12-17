@@ -365,6 +365,24 @@ simpljmp(Fn *fn)
 	Blk **uf; /* union-find */
 	Blk **p, *b, *ret;
 
+	/* The return registers every return agrees on, for the tail calls
+	 * of the emitters: the merged return block below carries none, so
+	 * only the first call (before any merge) records them. retok: 0 not
+	 * recorded yet, 1 retarg holds them, -1 no return or they differ. */
+	if (fn->retok == 0) {
+		fn->retok = -1;
+		for (b=fn->start; b; b=b->link)
+			if (b->jmp.type == Jret0) {
+				if (fn->retok < 0) {
+					fn->retarg = b->jmp.arg;
+					fn->retok = 1;
+				} else if (!req(fn->retarg, b->jmp.arg)) {
+					fn->retarg = R;
+					fn->retok = -1;
+					break;
+				}
+			}
+	}
 	ret = newblk();
 	ret->id = fn->nblk++;
 	ret->jmp.type = Jret0;

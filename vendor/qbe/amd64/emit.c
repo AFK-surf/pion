@@ -827,7 +827,7 @@ emit_lea_add(Ins *i, E *e)
 }
 
 static void
-emitblk(Blk *b, E *e)
+emitblk(Blk *b, E *e, Ins *skip)
 {
 	uint8_t sbuf[256];
 	uint8_t *dead;
@@ -841,6 +841,8 @@ emitblk(Blk *b, E *e)
 	uint32_t w32 = 0;
 	for (n = 0; n < b->nins; n++) {
 		Ins *i = &b->ins[n];
+		if (i == skip)
+			continue;
 		if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
 		&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 			continue;
@@ -922,6 +924,35 @@ sysv_framesz(E *e)
 	e->fsz = 4*f + 8*o + 176*e->fn->vararg;
 }
 
+/* Restore the callee-saved registers and pop the frame (no ret). */
+static void
+sysv_epilogue(E *e)
+{
+	Fn *fn;
+	FILE *f;
+	Ins itmp;
+	int *r;
+
+	fn = e->fn;
+	f = e->f;
+	if (fn->dynalloc)
+		fprintf(f,
+			"\tmovq %%rbp, %%rsp\n"
+			"\tsubq $%"PRIu64", %%rsp\n",
+			e->fsz + e->nclob * 8);
+	for (r=&amd64_sysv_rclob[NCLR_SYSV]; r>amd64_sysv_rclob;)
+		if (fn->reg & BIT(*--r)) {
+			itmp.arg[0] = TMP(*r);
+			emitf("popq %L0", &itmp, e);
+		}
+	if (e->fp == RBP)
+		fputs("\tleave\n", f);
+	else if (e->fsz)
+		fprintf(f,
+			"\taddq $%"PRIu64", %%rsp\n",
+			e->fsz);
+}
+
 void
 amd64_sysv_emitfn(Fn *fn, FILE *f)
 {
@@ -936,11 +967,15 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 	int *r, c, o, n, lbl;
 	uint p;
 	E *e;
+	TailPlan tp;
+	TailCost tc;
 
 	e = &(E){.f = f, .fn = fn};
 	emitfnlnk(fn->name, &fn->lnk, f);
 	fputs("\tendbr64\n", f);
-	if (!fn->leaf || fn->vararg || fn->dynalloc) {
+	amd64_sysv_tailcost(fn, &tc);
+	qbe_tailplan(fn, &tp, &tc);
+	if (amd64_sysv_rbp(fn, &tp)) {
 		e->fp = RBP;
 		fputs("\tpushq %rbp\n\tmovq %rsp, %rbp\n", f);
 	} else
@@ -963,6 +998,12 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 		}
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
+		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		if (tp.dead && tp.dead[b->id]) {
+			/* empty return block only tail calls led to */
+			lbl = 1;
+			continue;
+		}
 		if (lbl || b->npred > 1) {
 			if (b->loop > 1) {
 				for (p=0; p<b->npred; p++)
@@ -974,29 +1015,25 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		}
 		e->grouped_cvt = amd64_grouped_cvt(b);
-		emitblk(b, e);
+		emitblk(b, e, tail);
 		lbl = 1;
+		if (tail) {
+			/* direct tail call: pop the frame, then jump */
+			Con *con = &fn->con[tail->arg[0].val];
+			sysv_epilogue(e);
+			fprintf(f, "\tjmp ");
+			emitcon(con, e);
+			if ((con->sym.type & SExt) && !T.apple)
+				fprintf(f, "@plt");
+			fprintf(f, "\n");
+			continue;
+		}
 		switch (b->jmp.type) {
 		case Jhlt:
 			fprintf(f, "\tud2\n");
 			break;
 		case Jret0:
-			if (fn->dynalloc)
-				fprintf(f,
-					"\tmovq %%rbp, %%rsp\n"
-					"\tsubq $%"PRIu64", %%rsp\n",
-					e->fsz + e->nclob * 8);
-			for (r=&amd64_sysv_rclob[NCLR_SYSV]; r>amd64_sysv_rclob;)
-				if (fn->reg & BIT(*--r)) {
-					itmp.arg[0] = TMP(*r);
-					emitf("popq %L0", &itmp, e);
-				}
-			if (e->fp == RBP)
-				fputs("\tleave\n", f);
-			else if (e->fsz)
-				fprintf(f,
-					"\taddq $%"PRIu64", %%rsp\n",
-					e->fsz);
+			sysv_epilogue(e);
 			fputs("\tret\n", f);
 			break;
 		case Jjmp: {
@@ -1273,7 +1310,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		/* e->grouped_cvt stays 0: amd64_win keeps its scalar
 		 * conversions unchanged. */
-		emitblk(b, e);
+		emitblk(b, e, 0);
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:

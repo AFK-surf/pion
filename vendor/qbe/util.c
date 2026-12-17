@@ -799,3 +799,219 @@ runmatch(uchar *code, Num *tn, Ref ref, Ref *var)
 			break;
 		}
 }
+
+static int
+slotref(Fn *fn, Ref r, int reg)
+{
+	Mem *m;
+
+	if (rtype(r) == RSlot || (reg >= 0 && req(r, TMP(reg))))
+		return 1;
+	if (rtype(r) == RMem) {
+		m = &fn->mem[r.val];
+		return slotref(fn, m->base, reg) || slotref(fn, m->index, reg);
+	}
+	return 0;
+}
+
+/* No stack slot is read, written or addressed anywhere in fn (incoming
+ * stack arguments included) and register reg (when >= 0, e.g. the link
+ * register) is never named: the frame pointer is then never needed. */
+int
+qbe_noslot(Fn *fn, int reg)
+{
+	Blk *b;
+	Ins *i;
+
+	for (b=fn->start; b; b=b->link) {
+		if (slotref(fn, b->jmp.arg, reg))
+			return 0;
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (slotref(fn, i->to, reg) || slotref(fn, i->arg[0], reg)
+			|| slotref(fn, i->arg[1], reg))
+				return 0;
+	}
+	return 1;
+}
+
+/* fn never hands a callee a pointer into its own frame: no slot address
+ * (Oaddr), no dynamic allocation, no pointer derived from sp (outgoing
+ * stack arguments). Popping the frame before a call is then safe. */
+static int
+tailfn(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+
+	if (fn->vararg || fn->dynalloc)
+		return 0;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op == Oaddr || i->op == Osalloc)
+				return 0;
+			if ((isreg(i->arg[0]) && (T.rglob & BIT(i->arg[0].val)))
+			|| (isreg(i->arg[1]) && (T.rglob & BIT(i->arg[1].val))))
+				return 0;
+		}
+	return 1;
+}
+
+static int
+emptyblk(Blk *b)
+{
+	Ins *i;
+
+	if (b->phi)
+		return 0;
+	for (i=b->ins; i<&b->ins[b->nins]; i++)
+		if (i->op != Onop && i->op != Odbgloc)
+			return 0;
+	return 1;
+}
+
+/* The block whose Jret0 ends the path out of b, when nothing but empty
+ * blocks lies between. */
+static Blk *
+retblk(Blk *b)
+{
+	Blk *t;
+	int hop;
+
+	if (b->jmp.type == Jret0)
+		return b;
+	if (b->jmp.type != Jjmp)
+		return 0;
+	for (t=b->s1, hop=0; t && hop<4; t=t->s1, hop++) {
+		if (!emptyblk(t))
+			return 0;
+		if (t->jmp.type == Jret0)
+			return t;
+		if (t->jmp.type != Jjmp || t->s1 == t)
+			return 0;
+	}
+	return 0;
+}
+
+/* The direct call ending b when nothing the emitters turn into code
+ * follows it: the registers at the return are then exactly those the
+ * callee returns with, so the callee may return to fn's caller itself. */
+static Ins *
+tailins(Fn *fn, Blk *b)
+{
+	Ins *i;
+	Con *c;
+
+	for (i=&b->ins[b->nins]; i>b->ins;) {
+		--i;
+		if (i->op == Onop || i->op == Odbgloc)
+			continue;
+		if (i->op == Ocopy && req(i->to, i->arg[0]))
+			continue;
+		if (i->op != Ocall || rtype(i->arg[0]) != RCon)
+			return 0;
+		c = &fn->con[i->arg[0].val];
+		if (c->type != CAddr || (c->sym.type & SThr) || c->bits.i)
+			return 0;
+		/* simpljmp merged the returns into one block without their
+		 * registers: what they returned is kept in fn->retarg */
+		if (fn->retok != 1)
+			return 0;
+		if (!req(fn->retarg, R)) {
+			if (rtype(fn->retarg) != RCall || rtype(i->arg[1]) != RCall)
+				return 0;
+			if (T.retregs(fn->retarg, 0) & ~T.retregs(i->arg[1], 0))
+				return 0;
+		}
+		return i;
+	}
+	return 0;
+}
+
+/* Which calls leave as jumps. A frame-free result (every call a tail
+ * call, epi0 == 0) takes them all. Otherwise a call followed by the
+ * return in its own block always shrinks (the ret goes); calls that
+ * jump to a shared return block are taken all together when that block
+ * then dies and the bytes do not grow, else one by one where their own
+ * epilogue copy costs no more than the call and the jump it replaces. */
+void
+qbe_tailplan(Fn *fn, TailPlan *tp, TailCost *c)
+{
+	Blk *b, *rb;
+	Ins *i, **cand;
+	uint n, ncall, ncand, *ref, *k;
+	int64_t *old;
+	int epi;
+
+	tp->tc = alloc(fn->nblk * sizeof tp->tc[0]);
+	tp->dead = alloc(fn->nblk);
+	memset(tp->tc, 0, fn->nblk * sizeof tp->tc[0]);
+	memset(tp->dead, 0, fn->nblk);
+	tp->ntail = 0;
+	ncall = 0;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			ncall += i->op == Ocall;
+	tp->nkeep = ncall;
+	if (ncall == 0 || !tailfn(fn))
+		return;
+	cand = alloc(fn->nblk * sizeof cand[0]);
+	ref = alloc(fn->nblk * sizeof ref[0]);
+	k = alloc(fn->nblk * sizeof k[0]);
+	old = alloc(fn->nblk * sizeof old[0]);
+	memset(cand, 0, fn->nblk * sizeof cand[0]);
+	memset(ref, 0, fn->nblk * sizeof ref[0]);
+	memset(k, 0, fn->nblk * sizeof k[0]);
+	memset(old, 0, fn->nblk * sizeof old[0]);
+	ncand = 0;
+	for (b=fn->start; b; b=b->link) {
+		if (b->s1)
+			ref[b->s1->id]++;
+		if (b->s2)
+			ref[b->s2->id]++;
+		if (b->jmp.type == Jjtbl)
+			for (n=0; n<b->njtbl; n++)
+				ref[b->jtbl[n]->id]++;
+		rb = retblk(b);
+		if (rb && (cand[b->id] = tailins(fn, b)))
+			ncand++;
+	}
+	epi = c->epi;
+	if (ncand == ncall && c->epi0 == 0)
+		epi = -1; /* frame-free: take every candidate */
+	for (b=fn->start; b; b=b->link) {
+		if (!cand[b->id] || b->jmp.type != Jjmp || epi < 0)
+			continue;
+		/* what the call, its jump to the return block and (counted
+		 * once) that block cost when b keeps its call */
+		k[b->s1->id]++;
+		old[b->s1->id] += c->call + (b->link == b->s1 ? 0 : c->br);
+	}
+	for (b=fn->start; b; b=b->link) {
+		if (!cand[b->id])
+			continue;
+		if (epi >= 0 && b->jmp.type == Jjmp) {
+			rb = b->s1;
+			if (rb->jmp.type == Jret0 && k[rb->id] == ref[rb->id]
+			&& rb != fn->start) {
+				/* the return block dies when all of them leave */
+				if (k[rb->id] * (int64_t)(epi + c->jump)
+				> old[rb->id] + epi + c->ret)
+					continue;
+			} else if (epi + c->jump > c->call
+				+ (b->link == rb ? 0 : c->br))
+				continue;
+		}
+		tp->tc[b->id] = cand[b->id];
+		tp->ntail++;
+	}
+	/* an empty return block every reference of which now jumps away */
+	memset(k, 0, fn->nblk * sizeof k[0]);
+	for (b=fn->start; b; b=b->link)
+		if (tp->tc[b->id] && b->jmp.type == Jjmp)
+			k[b->s1->id]++;
+	for (b=fn->start; b; b=b->link)
+		if (b != fn->start && b->jmp.type == Jret0 && emptyblk(b)
+		&& ref[b->id] && ref[b->id] == k[b->id])
+			tp->dead[b->id] = 1;
+	tp->nkeep = ncall - tp->ntail;
+}
