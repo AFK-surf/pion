@@ -2769,8 +2769,9 @@ test "p30c_bug18_cross_pkg_option_mono_and_niche_none_struct_lit" {
     check_result_to_json(app_cr.diagnostics),
   )
   let app_ssa = emit_qbe_package_multi(app_cr.pkg, app_cr.tc, false, false, ["siglib"]).ssa
-  // Bug #18a: cross-pkg `Boxed::untracked` & `make_boxed` MUST both monomorphize for `vapp::Payload` (canonicalized as RC-niche `_ZD` where the body calls a generic; the leaves `get` and `make_boxed` share `_ZO`)
-  assert_true(app_ssa.contains("Boxed__untracked__mono__ZD("), qso_mono_list(app_ssa))
+  // Bug #18a: cross-pkg `Boxed::untracked` & `make_boxed` MUST both monomorphize for `vapp::Payload`, canonicalized as the RC-niche `_ZO`
+  // (`untracked` calls a generic, so its class also carries the call: `_ZC<hash>`).
+  assert_true(app_ssa.contains("Boxed__untracked__mono__ZO_ZC"), qso_mono_list(app_ssa))
   assert_true(app_ssa.contains("Boxed__get__mono__ZO("), qso_mono_list(app_ssa))
   assert_true(app_ssa.contains("make_boxed__mono__ZO("), qso_mono_list(app_ssa))
   // Bug #18b: `make_boxed__mono__ZO` must store null-niche 0 into the allocated struct field (or normalize via @opt_zn_) and never store boxed $pion_none_hdr
@@ -18167,28 +18168,46 @@ test "mono budget charges distinct requests once and retains the first diagnosti
 }
 
 ///|
-test "mono budget includes canonical verification requests" {
+test "canonical verification requests spend no mono budget" {
   let src =
     #|struct Alpha { name : String }
     #|struct Beta { tag : String }
+    #|struct Gamma { id : String }
     #|fn keep[T](x : T) -> T { x }
   let cr = check_source_files_full("demo", ["keep.pion"], [src])
   assert_eq(cr.diagnostics.length(), 0)
   if cr.tc.fns.get("keep") is Some(fi) {
     let g = QbeGen::{ ..qbe_new(cr.tc, false, false), verify_mono_canon: true }
     g.mono_requests_left = 2
+    let checks = g.mono_canon_checks_left
     let a = make_subst(["T"], [TStruct("Alpha", [])])
     let b = make_subst(["T"], [TStruct("Beta", [])])
     let _ = qbe_request_mono(g, "$keep", fi, a, "")
+    let nodes = g.mono_nodes_left
     let _ = qbe_request_mono(g, "$keep", fi, b, "")
     let _ = qbe_request_mono(g, "$keep", fi, b, "")
+    // A member requested while members are checked is checked too, and spends nothing either.
+    g.verify_mono_in_progress = true
+    let _ = qbe_request_mono(g, "$keep", fi, make_subst(["T"], [TStruct("Gamma", [])]), "")
+    g.verify_mono_in_progress = false
     assert_eq(g.mono_error, "")
     assert_eq(g.mono_queue.length(), 1)
-    assert_eq(g.mono_canon_check_queue.length(), 1)
+    // The member checks of `Beta` and `Gamma` are queued once each and spend only their own budget.
+    assert_eq(g.mono_canon_check_queue.length(), 2)
+    assert_eq(g.mono_canon_check_seen.length(), 2)
+    assert_eq(g.mono_canon_checks_left, checks - 2)
+    assert_eq(g.mono_nodes_left, nodes)
+    assert_eq(g.mono_requests_left, 1)
+    let _ = qbe_request_mono(g, "$keep", fi, make_subst(["T"], [TInt]), "")
     assert_eq(g.mono_requests_left, 0)
-    let _ = qbe_request_mono(g, "$keep", fi, a, "")
+    let _ = qbe_request_mono(g, "$keep", fi, make_subst(["T"], [TBool]), "")
     assert_true(g.mono_error.contains("E_MONO_LIMIT"), g.mono_error)
-    assert_eq(g.mono_canon_check_seen.length(), 1)
+    // Exhausted member checks fail the build instead of passing unchecked.
+    let g2 = QbeGen::{ ..qbe_new(cr.tc, false, false), verify_mono_canon: true }
+    g2.mono_canon_checks_left = 0
+    let _ = qbe_request_mono(g2, "$keep", fi, a, "")
+    let _ = qbe_request_mono(g2, "$keep", fi, b, "")
+    assert_true(g2.mono_error.contains("canonical verification budget exhausted"), g2.mono_error)
   } else {
     assert_true(false, "missing keep")
   }

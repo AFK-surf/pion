@@ -111,6 +111,70 @@ fn qbe_mono_fn_sym(g : QbeGen, base_sym : String, tparams : Array[String], subst
 }
 
 ///|
+/// Whether a call to a private generic of `decl_pkg` specializes it: always from
+/// another package, and, in a multi-package build, from an instance body too, so
+/// the instance makes the same call in every package that emits it.
+fn qbe_private_generic_needs_mono(g : QbeGen, decl_pkg : String) -> Bool {
+  if g.in_mono_body && g.tc.multi_pkg {
+    return true
+  }
+  decl_pkg != "" && !qbe_pkg_exports_internals(g, decl_pkg)
+}
+
+///|
+/// The instance of `finfo` for `subst`: its substitution with nominal types
+/// qualified, the one its request records (outer type parameters escaped), and
+/// its concrete symbol.
+fn qbe_mono_inst_substs(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  subst : Map[String, Ty],
+) -> (Map[String, Ty], Map[String, Ty], String) {
+  let qsubst : Map[String, Ty] = Map([])
+  let req_subst : Map[String, Ty] = Map([])
+  for tp in finfo.decl.type_params {
+    match subst.get(tp) {
+      Some(ty) => {
+        let qty = qbe_qualify_nominal_ty(g, subst_ty(ty, g.cur_type_subst))
+        qsubst.set(tp, qty)
+        req_subst.set(tp, qbe_escape_outer_tparams(qty))
+      }
+      None => ()
+    }
+  }
+  (qsubst, req_subst, qbe_mono_fn_sym(g, base_sym, finfo.decl.type_params, req_subst))
+}
+
+///|
+/// The symbol a call to the instance of `finfo` for `subst` would take
+/// (`qbe_request_mono`), without queueing it.
+fn qbe_mono_target(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  subst : Map[String, Ty],
+  decl_pkg : String,
+) -> QbeMonoTarget {
+  let mut size = 0
+  for tp in finfo.decl.type_params {
+    if !qbe_mono_measure(g, subst.get(tp).unwrap_or(TError), 1, mut size) {
+      g.canon_last_cost = 1
+      if g.canon_stack.length() > 0 {
+        qbe_canon_spend(g, 1)
+      }
+      return QbeMonoTarget::{ eq_slots: [], sym: base_sym + "@limit", subst: Map([]) }
+    }
+  }
+  let (qsubst, req_subst, raw_sym) = qbe_mono_inst_substs(g, base_sym, finfo, subst)
+  let eq_slots : Array[String] = []
+  let sym = qbe_mono_inst_sym(
+    g, base_sym, finfo, req_subst, qbe_norm_mono_pkg(g, decl_pkg), raw_sym, eq_slots,
+  )
+  QbeMonoTarget::{ eq_slots, sym, subst: qsubst }
+}
+
+///|
 /// Queues (once) the instance of `base_sym` for `subst`, its nominal types
 /// qualified, and returns its symbol with that qualified substitution.
 fn qbe_request_mono(
@@ -139,41 +203,39 @@ fn qbe_request_mono(
       return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
     }
   }
-  let qsubst : Map[String, Ty] = Map([])
-  let req_subst : Map[String, Ty] = Map([])
-  let mut tpi = 0
-  while tpi < finfo.decl.type_params.length() {
-    let tp = finfo.decl.type_params[tpi]
-    match subst.get(tp) {
-      Some(ty) => {
-        let rty = subst_ty(ty, g.cur_type_subst)
-        let qty = qbe_qualify_nominal_ty(g, rty)
-        qsubst.set(tp, qty)
-        req_subst.set(tp, qbe_escape_outer_tparams(qty))
-      }
-      None => ()
-    }
-    tpi = tpi + 1
-  }
+  let (qsubst, req_subst, raw_sym) = qbe_mono_inst_substs(g, base_sym, finfo, subst)
   let norm_decl_pkg = qbe_norm_mono_pkg(g, decl_pkg)
-  let raw_sym = qbe_mono_fn_sym(g, base_sym, finfo.decl.type_params, req_subst)
   let eq_slots : Array[String] = []
-  let mono_sym = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg, eq_slots)
+  let mono_sym = qbe_mono_inst_sym(g, base_sym, finfo, req_subst, norm_decl_pkg, raw_sym, eq_slots)
   let is_canon = mono_sym != raw_sym
   let seen = g.mono_seen.contains(mono_sym)
   let verify = seen && g.verify_mono_canon && is_canon && !g.mono_canon_check_seen.contains(raw_sym)
   if !verify && (seen || g.verify_mono_in_progress) {
     return QbeMonoTarget::{ eq_slots: eq_slots, sym: mono_sym, subst: qsubst }
   }
-  if g.mono_requests_left <= 0 || size > g.mono_nodes_left {
-    qbe_mono_fail(
-      g, finfo.decl, "specialization budget exhausted for this compilation unit",
-      "Reuse concrete type arguments or move common work into a non-generic function.",
-    )
-    return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
+  // A member check emits nothing that ships, and without the check the member
+  // costs nothing: it spends no specialization budget, so the oracle reaches every
+  // member, within a budget of its own that fails loudly.
+  if verify {
+    if g.mono_canon_checks_left <= 0 {
+      qbe_mono_fail(
+        g, finfo.decl, "canonical verification budget exhausted for this compilation unit (PION_VERIFY_MONO_CANON)",
+        "Verify a smaller unit: the check is incomplete, not passed.",
+      )
+      return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
+    }
+    g.mono_canon_checks_left = g.mono_canon_checks_left - 1
+  } else {
+    if g.mono_requests_left <= 0 || size > g.mono_nodes_left {
+      qbe_mono_fail(
+        g, finfo.decl, "specialization budget exhausted for this compilation unit",
+        "Reuse concrete type arguments or move common work into a non-generic function.",
+      )
+      return QbeMonoTarget::{ eq_slots: [], sym: base_sym, subst: Map([]) }
+    }
+    g.mono_requests_left = g.mono_requests_left - 1
+    g.mono_nodes_left = g.mono_nodes_left - size
   }
-  g.mono_requests_left = g.mono_requests_left - 1
-  g.mono_nodes_left = g.mono_nodes_left - size
   let rep_tys : Array[Ty] = []
   if is_canon {
     let tps = finfo.decl.type_params
@@ -1558,10 +1620,12 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty, flat : Bool) -> String {
 }
 
 ///|
-/// `leaf`: the generic calls no generic. Inside one body every object argument is
-/// a word freed and frozen through its header (`qbe_ensure_freeze_fn`): `_ZD`,
-/// `_ZM` and `_ZV` only change which nested generic calls `qbe_call_needs_mono`
-/// specializes, so a leaf shares one `_ZO` class across them.
+/// `leaf`: the class of a type argument in its own generic's body
+/// (`qbe_canon_tag_in`). Inside one body every object argument is a word freed and
+/// frozen through its header (`qbe_ensure_freeze_fn`): `_ZD`, `_ZM` and `_ZV` only
+/// change how nested generic calls are made, which the class symbol carries
+/// (`qbe_canon_calls_tag`), so one `_ZO` class covers them. The finer classes
+/// (`leaf == false`) key `pir_eq_tag`'s forwarded tuples.
 fn qbe_canon_rc_tag_for(g : QbeGen, t : Ty, flat : Bool, leaf : Bool) -> String {
   if qbe_ty_has_param(t) || qbe_ty_has_error(t) {
     return ""
@@ -1592,10 +1656,9 @@ fn qbe_canon_rc_tag_for(g : QbeGen, t : Ty, flat : Bool, leaf : Bool) -> String 
   } else if qbe_flat_pod_stride(g, t) > 0 && (flat || !(t is TTuple(_))) {
     qbe_canon_flat_tuple_tag(g, t)
   } else {
-    // A boxed tuple can be a value-map key without ever being used as one.
-    // Only a generic that calls no generic may use a map, and its key
-    // parameters stay concrete. Keep a separate class (outside such a leaf)
-    // because qbe_call_needs_mono forces nested calls for these keys.
+    // A boxed tuple can be a value-map key without ever being used as one. A
+    // generic's own map keys stay concrete, so in its own body (`leaf`) a key
+    // shares `_ZO`; the `_ZV` class remains for `pir_eq_tag`'s forwarded tuples.
     let key = qbe_ty_has_vmap(g, t, 0)
     let is_pod = match qbe_pure_scalar_pod_struct_info(g, t) {
       Some(_) => true
@@ -1689,7 +1752,7 @@ let QBE_CANON_SCAN_TY_CAP : Int = 512
 /// through struct and enum fields with their type arguments substituted, goes in
 /// `acc.key_tps`: its key hashing and equality are specialized. Every map helper
 /// treats all object values alike (`qbe_vmap_sym_base`), so values are not
-/// recorded. Any map sets `acc.relaxed`.
+/// recorded.
 fn qbe_canon_ty_scan(
   g : QbeGen,
   ty : Ty,
@@ -1706,7 +1769,6 @@ fn qbe_canon_ty_scan(
   match ty {
     TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TDynTrait(_) => true
     TMap(k, v) => {
-      acc.relaxed = true
       if ty_has_unresolved(k) {
         return true
       }
@@ -2058,36 +2120,11 @@ struct QbeCanonScanAcc {
   /// Type parameters of the scanned generic, and those it needs concrete as `Map` keys.
   tparams : Array[String]
   key_tps : Map[String, Bool]
-  /// Whether a rule only a leaf may rely on let the scan through: a `Map` or a
-  /// store into an array or a typed map (`qbe_generic_is_canon_unsafe`).
-  mut relaxed : Bool
-  /// Method candidates the receiver cannot take.
-  pruned : Array[QbeGenericNode]
   /// Type nodes `qbe_canon_ty_scan` may still visit for this generic.
   mut scan_left : Int
-  /// The type of the receiver while its method candidates are added.
-  mut call_recv : Ty
-  edges : Array[QbeGenericNode]
-  edge_seen : Map[String, Bool]
   boxed_vars : Map[String, Bool]
   mut fresh_arrs : Map[String, Bool]
-  mut prim_arrs : Map[String, Bool]
   mut shadowed_locals : Map[String, Bool]
-}
-
-///|
-/// Whether a receiver typed `rt` cannot be the `self` of a method candidate.
-fn qbe_canon_recv_mismatch(rt : Ty, self_ty : Ty) -> Bool {
-  let self_name = match self_ty {
-    TStruct(b, _) | TEnum(b, _) => split_qual_name(b).name
-    _ => return false
-  }
-  match rt {
-    TStruct(a, _) => !(self_ty is TStruct(_, _)) || split_qual_name(a).name != self_name
-    TEnum(a, _) => !(self_ty is TEnum(_, _)) || split_qual_name(a).name != self_name
-    TParam(_) | TError | TDynTrait(_) => false
-    _ => true
-  }
 }
 
 ///|
@@ -2145,9 +2182,6 @@ fn qbe_canon_shadow_names(acc : QbeCanonScanAcc, names : Array[String]) -> Unit 
       if acc.fresh_arrs.contains(n) {
         acc.fresh_arrs.remove(n)
       }
-      if acc.prim_arrs.contains(n) {
-        acc.prim_arrs.remove(n)
-      }
     }
     i = i + 1
   }
@@ -2158,36 +2192,6 @@ fn qbe_canon_is_prim_ty(ty : Ty) -> Bool {
   match ty {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TUnit =>
       true
-    _ => false
-  }
-}
-
-///|
-fn qbe_canon_expr_is_prim(
-  cur_tc : TypeChecker,
-  shadowed : Map[String, Bool],
-  e : Expr,
-) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EUnit(_) => true
-    EIdent(name, _) =>
-      if shadowed.contains(name) {
-        false
-      } else {
-        match cur_tc.consts.get(name) {
-          Some(cty) => qbe_canon_is_prim_ty(cty)
-          None => false
-        }
-      }
     _ => false
   }
 }
@@ -2312,48 +2316,6 @@ fn qbe_canon_idx_is_call_free(e : Expr) -> Bool {
 }
 
 ///|
-fn qbe_canon_init_is_prim_arr(
-  cur_tc : TypeChecker,
-  shadowed : Map[String, Bool],
-  te : TypeExpr,
-  init : Expr,
-) -> Bool {
-  match te {
-    TyName("Array", args, _) =>
-      if args.length() == 1 {
-        match args[0] {
-          TyName(en, _, _) =>
-            if en == "Int" || en == "Int64" || en == "UInt" || en == "UInt64" ||
-              en == "Double" || en == "Float" || en == "Bool" || en == "Byte" ||
-              en == "Int8" || en == "Char" || en == "Unit" {
-              return true
-            }
-          _ => ()
-        }
-      }
-    _ => ()
-  }
-  match init {
-    ECall(EIdent(fname, _), _, _) =>
-      if shadowed.contains(fname) {
-        false
-      } else {
-        match cur_tc.fns.get(fname) {
-          Some(fi) =>
-            match fi.ret_ty {
-              TArray(elem) => qbe_canon_is_prim_ty(elem)
-              _ => false
-            }
-          None => false
-        }
-      }
-    ECall(EPath("Array", "make", _), args, _) =>
-      args.length() >= 2 && qbe_canon_expr_is_prim(cur_tc, shadowed, args[1])
-    _ => false
-  }
-}
-
-///|
 fn qbe_canon_strip_escapes_cb_expr(e : Expr, _d : Int, fresh : Map[String, Bool]) -> Int {
   if fresh.length() == 0 {
     return 1
@@ -2464,119 +2426,19 @@ fn qbe_canon_strip_escapes_stmts(stmts : Array[Stmt], fresh : Map[String, Bool])
 }
 
 ///|
-fn qbe_canon_add_callee(
-  g : QbeGen,
-  callee_pkg : String,
-  callee_fi : FnInfo,
-  acc : QbeCanonScanAcc,
-) -> Unit {
-  if callee_fi.decl.type_params.length() == 0 {
-    return
-  }
-  let npkg = qbe_norm_mono_pkg(g, callee_pkg)
-  let ckey = qbe_generic_decl_key(g, callee_fi, npkg)
-  // A method candidate whose `self` cannot take the receiver is not called here.
-  if !(acc.call_recv is TError) &&
-    callee_fi.param_tys.length() > 0 &&
-    qbe_canon_recv_mismatch(acc.call_recv, callee_fi.param_tys[0]) {
-    acc.pruned.push(QbeGenericNode::{ key: ckey, finfo: callee_fi, pkg: npkg })
-    return
-  }
-  if callee_fi.decl.is_verify {
-    acc.local_unsafe = true
-  }
-  if !acc.edge_seen.contains(ckey) {
-    acc.edge_seen.set(ckey, true)
-    acc.edges.push(QbeGenericNode::{ key: ckey, finfo: callee_fi, pkg: npkg })
-  }
-}
-
-///|
-fn qbe_canon_add_method_key(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  mk : String,
-  is_canonical_key : Bool,
-  acc : QbeCanonScanAcc,
-) -> Bool {
-  let qp1 = split_qual_name(mk)
-  if qp1.prefix != "" && has_qual_sep(qp1.name) {
-    let pkg_qual = qp1.prefix
-    let sub_mk = qp1.name
-    if is_canonical_key {
-      if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-        match g.tc.methods.get(sub_mk) {
-          Some(mi) => {
-            qbe_canon_add_callee(g, "", mi, acc)
-            return true
-          }
-          None => ()
-        }
-      }
-      match lookup_imported_pkg_transitive(g.tc, pkg_qual) {
-        Some(ipkg) => {
-          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-          match ipkg.tc.methods.get(sub_mk) {
-            Some(mi) => {
-              qbe_canon_add_callee(g, callee_pkg, mi, acc)
-              return true
-            }
-            None => ()
-          }
-          match cur_tc.methods.get(mk) {
-            Some(mi) => {
-              qbe_canon_add_callee(g, callee_pkg, mi, acc)
-              return true
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
-    } else {
-      let ipkg_opt = match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, pkg_qual) {
-        Some(ip) => Some(ip)
-        None => lookup_imported_pkg_transitive(g.tc, pkg_qual)
-      }
-      match ipkg_opt {
-        Some(ipkg) => {
-          let callee_pkg = qbe_norm_mono_pkg(g, ipkg.name)
-          match ipkg.tc.methods.get(sub_mk) {
-            Some(mi) => {
-              qbe_canon_add_callee(g, callee_pkg, mi, acc)
-              return true
-            }
-            None => ()
-          }
-          match cur_tc.methods.get(mk) {
-            Some(mi) => {
-              qbe_canon_add_callee(g, callee_pkg, mi, acc)
-              return true
-            }
-            None => ()
-          }
-        }
-        None => ()
-      }
-      if g.tc.pkg_name != "" && pkg_qual == g.tc.pkg_name {
-        match g.tc.methods.get(sub_mk) {
-          Some(mi) => {
-            qbe_canon_add_callee(g, "", mi, acc)
-            return true
-          }
-          None => ()
-        }
-      }
+/// Whether the resolved method key `mk` names a user method.
+fn qbe_canon_user_method(g : QbeGen, cur_tc : TypeChecker, mk : String) -> Bool {
+  let qp = split_qual_name(mk)
+  if qp.prefix != "" && has_qual_sep(qp.name) {
+    if g.tc.pkg_name != "" && qp.prefix == g.tc.pkg_name && g.tc.methods.contains(qp.name) {
+      return true
+    }
+    match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
+      Some(ipkg) => if ipkg.tc.methods.contains(qp.name) { return true }
+      None => ()
     }
   }
-  match cur_tc.methods.get(mk) {
-    Some(mi) => {
-      qbe_canon_add_callee(g, norm_pkg, mi, acc)
-      true
-    }
-    None => false
-  }
+  cur_tc.methods.contains(mk)
 }
 
 ///|
@@ -2614,35 +2476,14 @@ fn qbe_scan_expr_canon_unsafe(
     | EChar(_, _)
     | EString(_, _)
     | EUnit(_) => ()
-    EIdent(cname, _) => {
+    EIdent(cname, _) =>
       if acc.fresh_arrs.contains(cname) {
         acc.fresh_arrs.remove(cname)
       }
-      match cur_tc.fns.get(cname) {
-        Some(fi) => qbe_canon_add_callee(g, norm_pkg, fi, acc)
-        None => ()
-      }
-    }
-    EPath(qual, mem, _) => {
+    EPath(qual, mem, _) =>
       if qual == "Channel" || qual == "Mutex" || qual == "Map" || is_weak_static_path(qual, mem) {
         acc.local_unsafe = true
       }
-      let mut hit_fn = false
-      match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
-        Some(ipkg) =>
-          match ipkg.tc.fns.get(mem) {
-            Some(fi) => {
-              hit_fn = true
-              qbe_canon_add_callee(g, qbe_norm_mono_pkg(g, ipkg.name), fi, acc)
-            }
-            None => ()
-          }
-        None => ()
-      }
-      if !hit_fn {
-        let _ = qbe_canon_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
-      }
-    }
     EUnary(_, inner, _) | EMove(inner, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EField(inner, _, _) =>
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, inner, acc)
     EAs(inner, ty, _) => {
@@ -2677,12 +2518,9 @@ fn qbe_scan_expr_canon_unsafe(
       qbe_scan_exprs_canon_unsafe(g, norm_pkg, cur_tc, args, acc)
     }
     EMethodCall(obj, mname, args, sp) => {
-      let mut resolved_user = false
-      match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
-        Some(mk) => {
-          resolved_user = qbe_canon_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
-        }
-        None => ()
+      let resolved_user = match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+        Some(mk) => qbe_canon_user_method(g, cur_tc, mk)
+        None => false
       }
       let args_pure = qbe_canon_args_are_pure(args)
       // Scan args FIRST so escapes inside args (e.g. `xs.push(cb(xs))`) strip
@@ -2697,23 +2535,13 @@ fn qbe_scan_expr_canon_unsafe(
       if !keep_fresh_recv {
         qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, obj, acc)
       }
-      let mut obj_is_fresh_arr = false
-      let mut obj_is_prim_arr = false
       if !resolved_user {
-        match obj {
-          EIdent(oname, _) => {
-            obj_is_fresh_arr = args_pure && acc.fresh_arrs.contains(oname)
-            obj_is_prim_arr = acc.prim_arrs.contains(oname)
-          }
-          _ => ()
-        }
         // Array stores adopt into a frozen array through the type-independent
         // `$pion_rc_freeze` (`qbe_ensure_freeze_fn`); a map store specializes
         // only its key. `send` on a `Channel[String]` takes a native path.
         if mname == "send" {
           acc.local_unsafe = true
         } else if mname == "set" {
-          acc.relaxed = true
           match tc_expr_ty_get(cur_tc, expr_span(obj)) {
             Some(TArray(_)) | Some(TFixedArray(_)) => ()
             Some(mt) =>
@@ -2723,21 +2551,6 @@ fn qbe_scan_expr_canon_unsafe(
             None => acc.local_unsafe = true
           }
         }
-      }
-      let skip_cands = resolved_user ||
-        ((obj_is_fresh_arr || obj_is_prim_arr) && (mname == "push" || mname == "length"))
-      if !skip_cands {
-        let cands = qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname)
-        acc.call_recv = match tc_expr_ty_get(cur_tc, expr_span(obj)) {
-          Some(rt) => rt
-          None => TError
-        }
-        let mut ci = 0
-        while ci < cands.length() {
-          let _ = qbe_canon_add_method_key(g, norm_pkg, cur_tc, cands[ci], true, acc)
-          ci = ci + 1
-        }
-        acc.call_recv = TError
       }
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) =>
@@ -2755,33 +2568,26 @@ fn qbe_scan_expr_canon_unsafe(
     }
     EBlock(stmts, _) => {
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, stmts, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     EIf(cond, then_stmts, else_opt, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, cond, acc)
       let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let base_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, then_stmts, acc)
       let then_fresh = qbe_canon_intersect_bool_maps(base_fresh, acc.fresh_arrs)
-      let then_prim = qbe_canon_intersect_bool_maps(base_prim, acc.prim_arrs)
       match else_opt {
         Some(el) => {
           acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
-          acc.prim_arrs = qbe_canon_clone_bool_map(base_prim)
           acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
           qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, el, acc)
           acc.fresh_arrs = qbe_canon_intersect_bool_maps(then_fresh, acc.fresh_arrs)
-          acc.prim_arrs = qbe_canon_intersect_bool_maps(then_prim, acc.prim_arrs)
         }
         None => {
           acc.fresh_arrs = then_fresh
-          acc.prim_arrs = then_prim
         }
       }
       acc.shadowed_locals = base_shad
@@ -2795,14 +2601,11 @@ fn qbe_scan_expr_canon_unsafe(
     EMatch(scrut, arms, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, scrut, acc)
       let base_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let base_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let base_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       let mut out_fresh = qbe_canon_clone_bool_map(base_fresh)
-      let mut out_prim = qbe_canon_clone_bool_map(base_prim)
       let mut i = 0
       while i < arms.length() {
         acc.fresh_arrs = qbe_canon_clone_bool_map(base_fresh)
-        acc.prim_arrs = qbe_canon_clone_bool_map(base_prim)
         acc.shadowed_locals = qbe_canon_clone_bool_map(base_shad)
         let pnames : Array[String] = []
         qbe_canon_collect_pat_names(arms[i].pat, pnames)
@@ -2813,18 +2616,14 @@ fn qbe_scan_expr_canon_unsafe(
         }
         qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, arms[i].body, acc)
         out_fresh = qbe_canon_intersect_bool_maps(out_fresh, acc.fresh_arrs)
-        out_prim = qbe_canon_intersect_bool_maps(out_prim, acc.prim_arrs)
         i = i + 1
       }
       acc.fresh_arrs = out_fresh
-      acc.prim_arrs = out_prim
       acc.shadowed_locals = base_shad
     }
     EClosure(ps, rty, body, _) => {
-      let outer_prim = acc.prim_arrs
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       acc.fresh_arrs = Map([])
-      acc.prim_arrs = Map([])
       qbe_canon_te_scan(g, cur_tc, rty, acc)
       let pnames : Array[String] = []
       let mut pi = 0
@@ -2836,7 +2635,6 @@ fn qbe_scan_expr_canon_unsafe(
       qbe_canon_shadow_names(acc, pnames)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = Map([])
-      acc.prim_arrs = outer_prim
       acc.shadowed_locals = outer_shad
     }
     EScope(a, b, _) | ESpawn(a, b, _) => {
@@ -2872,7 +2670,6 @@ fn qbe_scan_stmt_canon_unsafe(
     SLet(name, _, ty, init, _) => {
       qbe_canon_te_scan(g, cur_tc, ty, acc)
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
-      let is_prim_arr = qbe_canon_init_is_prim_arr(cur_tc, acc.shadowed_locals, ty, init)
       if name != "" && name != "_" {
         acc.shadowed_locals.set(name, true)
       }
@@ -2880,11 +2677,6 @@ fn qbe_scan_stmt_canon_unsafe(
         acc.fresh_arrs.set(name, true)
       } else if acc.fresh_arrs.contains(name) {
         acc.fresh_arrs.remove(name)
-      }
-      if is_prim_arr {
-        acc.prim_arrs.set(name, true)
-      } else if acc.prim_arrs.contains(name) {
-        acc.prim_arrs.remove(name)
       }
     }
     SLetTuple(names, ty, init, _) => {
@@ -2897,9 +2689,6 @@ fn qbe_scan_stmt_canon_unsafe(
         EIdent(lname, _) => {
           if acc.fresh_arrs.contains(lname) {
             acc.fresh_arrs.remove(lname)
-          }
-          if acc.prim_arrs.contains(lname) {
-            acc.prim_arrs.remove(lname)
           }
         }
         _ => ()
@@ -2923,37 +2712,30 @@ fn qbe_scan_stmt_canon_unsafe(
       qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SGuard(c, body, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, c, acc)
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SBenchLoop(body, _) => {
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SFor(init, c, step, body, _) => {
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, init, acc)
       qbe_canon_strip_escapes_expr(c, acc.fresh_arrs)
@@ -2963,7 +2745,6 @@ fn qbe_scan_stmt_canon_unsafe(
       qbe_scan_stmt_canon_unsafe(g, norm_pkg, cur_tc, step, acc)
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SForRange(vname, a, b, _, body, _) => {
@@ -2971,24 +2752,20 @@ fn qbe_scan_stmt_canon_unsafe(
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, b, acc)
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_canon_shadow_names(acc, [vname])
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SForIn(kname, vname, it, body, _) => {
       qbe_scan_expr_canon_unsafe(g, norm_pkg, cur_tc, it, acc)
       qbe_canon_strip_escapes_stmts(body, acc.fresh_arrs)
       let outer_fresh = qbe_canon_clone_bool_map(acc.fresh_arrs)
-      let outer_prim = qbe_canon_clone_bool_map(acc.prim_arrs)
       let outer_shad = qbe_canon_clone_bool_map(acc.shadowed_locals)
       qbe_canon_shadow_names(acc, [kname, vname])
       qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, body, acc)
       acc.fresh_arrs = qbe_canon_intersect_bool_maps(outer_fresh, acc.fresh_arrs)
-      acc.prim_arrs = qbe_canon_intersect_bool_maps(outer_prim, acc.prim_arrs)
       acc.shadowed_locals = outer_shad
     }
     SReturn(ro, _) =>
@@ -3032,160 +2809,65 @@ fn qbe_canon_scan_sig_ty(g : QbeGen, t : Ty, acc : QbeCanonScanAcc) -> Unit {
 }
 
 ///|
-/// Scans `finfo` and every generic it reaches. A generic is unsafe (no type
-/// argument may share an instance) for sync types, handles, trait objects,
-/// threads, `#verify`, unresolved maps and stores, or an unsafe callee. Maps and
-/// stores into arrays and typed maps (`acc.relaxed`) are let through only for a
-/// generic that calls no generic: there a type parameter in a `Map` key stays
-/// concrete (`qbe_generic_tparam_canon_unsafe`) and the values share a class. A
-/// generic that relies on them and calls a generic, and every caller of one that
-/// does, is unsafe: whether a nested call is specialized (`qbe_call_needs_mono`)
-/// reads the callee's instantiated signature, which no class of the argument
-/// bounds. Method candidates the receiver cannot take are dropped only from a
-/// generic that calls no other generic; its callers then stay unsafe where one
-/// of those candidates is (`generic_canon_key_tps` marks a generic whose callers
-/// are unsafe).
+/// Scans the body and signature of `finfo` for what keeps its type arguments
+/// apart inside that body: sync types, handles, trait objects, threads,
+/// `#verify`, unresolved maps and stores. A type parameter in a `Map` key it
+/// holds stays concrete (`qbe_generic_tparam_canon_unsafe`); map values share a
+/// class. What a nested generic call makes of a type argument is not decided
+/// here: the class symbol carries the calls (`qbe_canon_calls_tag`).
 fn qbe_generic_is_canon_unsafe(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
   let norm_pkg = qbe_norm_mono_pkg(g, mpkg)
-  let root_key = qbe_generic_decl_key(g, finfo, norm_pkg)
-  if !g.generic_canon_scan_done.contains(root_key) {
-    g.generic_canon_scan_done.set(root_key, true)
-    let discover : Array[QbeGenericNode] = [
-      QbeGenericNode::{ key: root_key, finfo: finfo, pkg: norm_pkg },
-    ]
-    let unsafe_wl : Array[String] = []
-    let mut di = 0
-    while di < discover.length() {
-      let node = discover[di]
-      di = di + 1
-      let cur_tc = qbe_generic_tc_for_pkg(g, node.pkg)
-      let fd = node.finfo.decl
-      let saved_pkg = g.mono_pkg
-      g.mono_pkg = node.pkg
-      let param_shad : Map[String, Bool] = Map([])
-      let mut spi = 0
-      while spi < fd.params.length() {
-        let pn = fd.params[spi].name
-        if pn != "" && pn != "_" {
-          param_shad.set(pn, true)
-        }
-        spi = spi + 1
-      }
-      let acc = QbeCanonScanAcc::{
-        local_unsafe: fd.is_verify,
-        tparams: fd.type_params,
-        key_tps: Map([]),
-        relaxed: false,
-        pruned: [],
-        scan_left: QBE_CANON_SCAN_BUDGET,
-        call_recv: TError,
-        edges: [],
-        edge_seen: Map([]),
-        boxed_vars: qbe_collect_boxed_mut_vars(fd.body),
-        fresh_arrs: Map([]),
-        prim_arrs: Map([]),
-        shadowed_locals: param_shad,
-      }
-      qbe_canon_scan_sig_ty(g, node.finfo.ret_ty, acc)
-      let rt = node.finfo.ret_ty
-      if ty_has_unresolved(rt) || ty_has_tparam(rt) {
-        qbe_canon_te_scan(g, cur_tc, fd.ret_ty, acc)
-      }
-      let mut pi = 0
-      while pi < node.finfo.param_tys.length() {
-        qbe_canon_scan_sig_ty(g, node.finfo.param_tys[pi], acc)
-        pi = pi + 1
-      }
-      pi = 0
-      while pi < fd.params.length() {
-        if pi >= node.finfo.param_tys.length() || ty_has_unresolved(node.finfo.param_tys[pi]) ||
-          ty_has_tparam(node.finfo.param_tys[pi]) {
-          qbe_canon_te_scan(g, cur_tc, fd.params[pi].ty, acc)
-        }
-        pi = pi + 1
-      }
-      qbe_scan_stmts_canon_unsafe(g, node.pkg, cur_tc, fd.body, acc)
-      g.mono_pkg = saved_pkg
-      if acc.edges.length() > 0 {
-        for p in acc.pruned {
-          if !acc.edge_seen.contains(p.key) {
-            acc.edge_seen.set(p.key, true)
-            acc.edges.push(p)
-          }
-        }
-      } else {
-        for p in acc.pruned {
-          match g.generic_canon_pruned_by.get(p.key) {
-            Some(leaves) => leaves.push(node.key)
-            None => g.generic_canon_pruned_by.set(p.key, [node.key])
-          }
-          if g.generic_canon_unsafe.get(p.key) == Some(true) || g.generic_canon_key_tps.contains(p.key) {
-            acc.relaxed = true
-          }
-          if !g.generic_canon_scan_done.contains(p.key) {
-            g.generic_canon_scan_done.set(p.key, true)
-            discover.push(p)
-          }
-        }
-      }
-      for tp in acc.key_tps.keys() {
-        if !str_arr_contains(fd.type_params, tp) {
-          acc.local_unsafe = true
-        }
-      }
-      if acc.relaxed && acc.edges.length() > 0 {
-        acc.local_unsafe = true
-      }
-      g.generic_canon_unsafe.set(node.key, acc.local_unsafe)
-      if acc.relaxed {
-        g.generic_canon_key_tps.set(node.key, acc.key_tps)
-      }
-      if acc.relaxed || acc.local_unsafe {
-        unsafe_wl.push(node.key)
-      }
-      if acc.edges.length() > 0 {
-        g.generic_calls_generic.set(node.key, true)
-      }
-      let mut ei = 0
-      while ei < acc.edges.length() {
-        let edge = acc.edges[ei]
-        match g.generic_canon_rev_edges.get(edge.key) {
-          Some(callers) => callers.push(node.key)
-          None => g.generic_canon_rev_edges.set(edge.key, [node.key])
-        }
-        if (g.generic_canon_unsafe.get(edge.key) == Some(true) || g.generic_canon_key_tps.contains(edge.key)) &&
-          g.generic_canon_unsafe.get(node.key) != Some(true) {
-          g.generic_canon_unsafe.set(node.key, true)
-          unsafe_wl.push(node.key)
-        }
-        if !g.generic_canon_scan_done.contains(edge.key) {
-          g.generic_canon_scan_done.set(edge.key, true)
-          discover.push(edge)
-        }
-        ei = ei + 1
-      }
-    }
-    // Unsafety, and relying on a leaf rule, make every caller unsafe; a leaf that
-    // dropped such a candidate relies on one.
-    let mut wi = 0
-    while wi < unsafe_wl.length() {
-      let v = unsafe_wl[wi]
-      wi = wi + 1
-      for u in g.generic_canon_rev_edges.get(v).unwrap_or([]) {
-        if g.generic_canon_unsafe.get(u) != Some(true) {
-          g.generic_canon_unsafe.set(u, true)
-          unsafe_wl.push(u)
-        }
-      }
-      for l in g.generic_canon_pruned_by.get(v).unwrap_or([]) {
-        if !g.generic_canon_key_tps.contains(l) {
-          g.generic_canon_key_tps.set(l, Map([]))
-          unsafe_wl.push(l)
-        }
-      }
+  let key = qbe_generic_decl_key(g, finfo, norm_pkg)
+  match g.generic_canon_unsafe.get(key) {
+    Some(u) => return u
+    None => ()
+  }
+  let cur_tc = qbe_generic_tc_for_pkg(g, norm_pkg)
+  let fd = finfo.decl
+  let saved_pkg = g.mono_pkg
+  g.mono_pkg = norm_pkg
+  let param_shad : Map[String, Bool] = Map([])
+  for p in fd.params {
+    if p.name != "" && p.name != "_" {
+      param_shad.set(p.name, true)
     }
   }
-  g.generic_canon_unsafe.get(root_key) == Some(true)
+  let acc = QbeCanonScanAcc::{
+    local_unsafe: fd.is_verify,
+    tparams: fd.type_params,
+    key_tps: Map([]),
+    scan_left: QBE_CANON_SCAN_BUDGET,
+    boxed_vars: qbe_collect_boxed_mut_vars(fd.body),
+    fresh_arrs: Map([]),
+    shadowed_locals: param_shad,
+  }
+  qbe_canon_scan_sig_ty(g, finfo.ret_ty, acc)
+  if ty_has_unresolved(finfo.ret_ty) || ty_has_tparam(finfo.ret_ty) {
+    qbe_canon_te_scan(g, cur_tc, fd.ret_ty, acc)
+  }
+  for pt in finfo.param_tys {
+    qbe_canon_scan_sig_ty(g, pt, acc)
+  }
+  let mut pi = 0
+  while pi < fd.params.length() {
+    if pi >= finfo.param_tys.length() || ty_has_unresolved(finfo.param_tys[pi]) ||
+      ty_has_tparam(finfo.param_tys[pi]) {
+      qbe_canon_te_scan(g, cur_tc, fd.params[pi].ty, acc)
+    }
+    pi = pi + 1
+  }
+  qbe_scan_stmts_canon_unsafe(g, norm_pkg, cur_tc, fd.body, acc)
+  g.mono_pkg = saved_pkg
+  for tp in acc.key_tps.keys() {
+    if !str_arr_contains(fd.type_params, tp) {
+      acc.local_unsafe = true
+    }
+  }
+  g.generic_canon_unsafe.set(key, acc.local_unsafe)
+  if acc.key_tps.length() > 0 {
+    g.generic_canon_key_tps.set(key, acc.key_tps)
+  }
+  acc.local_unsafe
 }
 
 ///|
@@ -3226,36 +2908,247 @@ fn qbe_fn_tparam_can_canon_rc(
 }
 
 ///|
-/// Whether `finfo` calls no generic: then its instances share one class across
-/// deep freezing, flat elements and value-map keys (`qbe_canon_rc_tag_for`).
-/// A caller keeps them all: whether a nested call is specialized reads the
-/// callee's instantiated signature, which no walk of the caller bounds (the
-/// oracle found a flat element reaching a callee only through its return type).
-fn qbe_canon_is_leaf(g : QbeGen, finfo : FnInfo, norm_decl_pkg : String) -> Bool {
-  let _ = qbe_generic_is_canon_unsafe(g, finfo, norm_decl_pkg)
-  !g.generic_calls_generic.contains(qbe_generic_decl_key(g, finfo, qbe_norm_mono_pkg(g, norm_decl_pkg)))
-}
-
-///|
-/// The canonical class of `t` as a type argument of `finfo`.
+/// The canonical class of `t` as a type argument of `finfo`. Inside one body
+/// every object argument is a word freed and frozen through its header
+/// (`qbe_ensure_freeze_fn`), so objects share one `_ZO` class across deep
+/// freezing, flat elements and value-map keys; what those change in a nested
+/// generic call the class symbol carries (`qbe_canon_calls_tag`).
 fn qbe_canon_tag_in(g : QbeGen, finfo : FnInfo, norm_decl_pkg : String, t : Ty) -> String {
   let flat = t is TTuple(_) &&
     qbe_flat_pod_stride(g, t) > 0 &&
     qbe_fn_uses_array_layout(g, finfo, norm_decl_pkg)
-  let leaf = qbe_canon_is_leaf(g, finfo, norm_decl_pkg)
-  if !flat {
-    return qbe_canon_rc_tag_for(g, t, false, leaf)
-  }
-  if leaf {
-    return qbe_canon_rc_tag(g, t, true)
-  }
-  // Forwarded to a generic that boxes it, a flat tuple takes its boxed class there:
-  // one flat layout can have several (`pir_eq_tag` keys `Eq` slots the same way).
-  let boxed = qbe_canon_rc_tag(g, t, false)
-  if boxed == "" { "" } else { qbe_canon_rc_tag(g, t, true) + boxed }
+  qbe_canon_rc_tag_for(g, t, flat, true)
 }
 
 ///|
+/// A generic call (`fn_ty` is `TError`) or function value in the identity
+/// lowering of a generic, whose type arguments mention its type parameters.
+struct QbeCanonSite {
+  key : String
+  targs : Array[Ty]
+  dicts : Array[LDict]
+  fn_ty : Ty
+  span : Span
+}
+
+///|
+fn qbe_canon_sites_expr(e : LExpr, out : Array[QbeCanonSite]) -> Unit {
+  match e {
+    LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) => ()
+    LFnRef(key, sp, ty) =>
+      if ty_has_tparam(ty) {
+        out.push(QbeCanonSite::{ key, targs: [], dicts: [], fn_ty: ty, span: sp })
+      }
+    LBin(_, a, b, _) => {
+      qbe_canon_sites_expr(a, out)
+      qbe_canon_sites_expr(b, out)
+    }
+    LUn(_, a, _) | LField(a, _, _, _) | LTupleGet(a, _, _) => qbe_canon_sites_expr(a, out)
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) | LPure(_, es, _) => {
+      for x in es {
+        qbe_canon_sites_expr(x, out)
+      }
+    }
+    LIte(c, a, b, _) => {
+      qbe_canon_sites_expr(c, out)
+      qbe_canon_sites_expr(a, out)
+      qbe_canon_sites_expr(b, out)
+    }
+    LClosure(_, _, _, body, _, _) => qbe_canon_sites_block(body, out)
+  }
+}
+
+///|
+fn qbe_canon_sites_block(blk : LBlock, out : Array[QbeCanonSite]) -> Unit {
+  for st in blk.stmts {
+    match st {
+      LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) =>
+        qbe_canon_sites_expr(e, out)
+      LSAssert(e, _, _) => qbe_canon_sites_expr(e, out)
+      LSCall(_, _, callee, args, _, _, sp) => {
+        match callee {
+          CItem(key, targs, dicts) => {
+            let mut dep = false
+            for t in targs {
+              dep = dep || ty_has_tparam(t)
+            }
+            for d in dicts {
+              dep = dep || (d is LDImpl(_, dt) && ty_has_tparam(dt))
+            }
+            if dep {
+              out.push(QbeCanonSite::{ key, targs, dicts, fn_ty: TError, span: sp })
+            }
+          }
+          CClosure(ce) => qbe_canon_sites_expr(ce, out)
+          CDictMethod(_, _) | CBuiltin(_) | CConst(_) => ()
+        }
+        for a in args {
+          match a {
+            AVal(x) | AMut(x) => qbe_canon_sites_expr(x, out)
+          }
+        }
+      }
+      LSIf(c, a, b, _, _) => {
+        qbe_canon_sites_expr(c, out)
+        qbe_canon_sites_block(a, out)
+        qbe_canon_sites_block(b, out)
+      }
+      LSMatch(scrut, _, arms, _, _) => {
+        qbe_canon_sites_expr(scrut, out)
+        for arm in arms {
+          qbe_canon_sites_block(arm.body, out)
+        }
+      }
+      LSLoop(body) => qbe_canon_sites_block(body, out)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
+    }
+  }
+  match blk.tail {
+    Some(t) => qbe_canon_sites_expr(t, out)
+    None => ()
+  }
+}
+
+///|
+/// The generic calls and function values of `finfo` that depend on its type
+/// parameters, from its lowering with the parameters left abstract (`None`: it
+/// does not lower so; its instances then share nothing).
+fn qbe_canon_sites(
+  g : QbeGen,
+  finfo : FnInfo,
+  norm_pkg : String,
+  eq_slots : Array[String],
+) -> Option[Array[QbeCanonSite]] {
+  let ck = qbe_generic_decl_key(g, finfo, norm_pkg) + "|" + eq_slots.join(",")
+  match g.canon_sites.get(ck) {
+    Some(r) => return r
+    None => ()
+  }
+  g.canon_sites.set(ck, None)
+  let lg = pir_get_lg(g)
+  let fd = finfo.decl
+  let res = if fd.params.length() != finfo.param_tys.length() {
+    None
+  } else {
+    match lg_tc(lg, if norm_pkg == "" { g.tc.pkg_name } else { norm_pkg }) {
+      Some(tc) =>
+        match pir_lower_fn_subst(lg, tc, fd, finfo, Map([]), "", eq_slots~) {
+          Some(lfn) => {
+            let out : Array[QbeCanonSite] = []
+            qbe_canon_sites_block(lfn.body, out)
+            Some(out)
+          }
+          None => None
+        }
+      None => None
+    }
+  }
+  g.canon_sites.set(ck, res)
+  res
+}
+
+///|
+/// The nested generic calls of the instance of `finfo` for `req_subst`, as its
+/// emitted body makes them (`pir_resolve_citem`, `qbe_emit_fn_value`): erased or
+/// specialized, and to which class. Classes of the same tags share a body only
+/// where these agree, so a nested call never tells two members apart. Returns
+/// the `_ZC` tag (`""`: no call depends on a type parameter; `"!"`: the calls are
+/// unknown, or the root aborted) and the size of the tree of instances the calls
+/// reach, the instance itself included.
+fn qbe_canon_calls_tag(
+  g : QbeGen,
+  finfo : FnInfo,
+  norm_pkg : String,
+  req_subst : Map[String, Ty],
+  eq_slots : Array[String],
+) -> (String, Int) {
+  let sites = match qbe_canon_sites(g, finfo, norm_pkg, eq_slots) {
+    Some(s) => s
+    None => return ("!", 1)
+  }
+  if sites.length() == 0 {
+    return ("", 1)
+  }
+  let lg = pir_get_lg(g)
+  let qual_subst : Map[String, Ty] = Map([])
+  for tp in finfo.decl.type_params {
+    match req_subst.get(tp) {
+      Some(t) => qual_subst.set(tp, l_gq_ty(g.tc.pkg_name, t))
+      None => ()
+    }
+  }
+  let saved_pkg = g.mono_pkg
+  let saved_subst = g.cur_type_subst
+  let saved_lex = g.lexical_type_subst
+  let saved_tps = g.cur_tparams
+  let saved_live = g.live_tparams
+  let saved_body = g.in_mono_body
+  g.mono_pkg = norm_pkg
+  g.cur_type_subst = req_subst
+  g.lexical_type_subst = req_subst
+  g.cur_tparams = finfo.decl.type_params
+  g.live_tparams = eq_slots
+  g.in_mono_body = true
+  let sb = StringBuilder()
+  let mut cost = 1
+  for site in sites {
+    if g.canon_abort {
+      break
+    }
+    g.canon_last_cost = 0
+    if site.fn_ty is TError {
+      let targs : Array[Ty] = []
+      for t in site.targs {
+        targs.push(subst_ty(t, qual_subst))
+      }
+      let dicts : Array[LDict] = []
+      for d in site.dicts {
+        dicts.push(
+          match d {
+            LDImpl(k, dt) => LDImpl(k, subst_ty(dt, qual_subst))
+            _ => d
+          },
+        )
+      }
+      sb.write_string(pir_citem_canon_entry(g, lg, site.key, targs, dicts))
+    } else {
+      sb.write_string(pir_fn_ref_canon_entry(g, lg, site.key, site.span, subst_ty(site.fn_ty, qual_subst)))
+    }
+    sb.write_char(';')
+    cost = cost + g.canon_last_cost
+  }
+  g.mono_pkg = saved_pkg
+  g.cur_type_subst = saved_subst
+  g.lexical_type_subst = saved_lex
+  g.cur_tparams = saved_tps
+  g.live_tparams = saved_live
+  g.in_mono_body = saved_body
+  if g.canon_abort {
+    return ("!", cost)
+  }
+  let h = qbe_fnv1a64(sb.to_string())
+  let hex = StringBuilder()
+  hex.write_string("_ZC")
+  let mut shift = 60
+  while shift >= 0 {
+    hex.write_char(qbe_hex_digit_char(((h >> shift) & 15L).to_int()))
+    shift = shift - 4
+  }
+  (hex.to_string(), cost)
+}
+
+///|
+/// The instances one root computation may reach (counting each once per path,
+/// `qbe_mono_inst_sym_cost`): a root that reaches more keeps its concrete symbol.
+let QBE_CANON_PROBE_BUDGET : Int = 512
+
+///|
+/// Member checks of `PION_VERIFY_MONO_CANON` per compilation unit.
+let QBE_MONO_CANON_CHECK_LIMIT : Int = 100000
+
+///|
+/// The class symbol of the instance of `finfo` for `subst` and the size of its
+/// call tree (`qbe_canon_calls_tag`).
 fn qbe_mono_fn_sym_canon(
   g : QbeGen,
   base_sym : String,
@@ -3263,11 +3156,12 @@ fn qbe_mono_fn_sym_canon(
   subst : Map[String, Ty],
   norm_decl_pkg : String,
   eq_slots : Array[String],
-) -> String {
+) -> (String, Int) {
   let tparams = finfo.decl.type_params
   let sb = StringBuilder()
   sb.write_string(base_sym)
   sb.write_string("__mono")
+  let mut shared = false
   let mut i = 0
   while i < tparams.length() {
     sb.write_string("_")
@@ -3280,13 +3174,160 @@ fn qbe_mono_fn_sym_canon(
     let ctag = qbe_canon_tag_in(g, finfo, norm_decl_pkg, t)
     if ctag.length() > 0 &&
       qbe_fn_tparam_can_canon_rc(g, finfo, norm_decl_pkg, tp) {
+      shared = true
       sb.write_string(ctag)
     } else {
       let eq = pir_eq_tag(g, finfo, norm_decl_pkg, tp, t, ctag)
-      if eq != "" { eq_slots.push("eq_" + tp) }
+      if eq != "" {
+        shared = true
+        eq_slots.push("eq_" + tp)
+      }
       sb.write_string(if eq == "" { qbe_mangle_ty(t) } else { eq })
     }
     i = i + 1
   }
-  sb.to_string()
+  if !shared {
+    return (sb.to_string(), 1)
+  }
+  let (calls, cost) = qbe_canon_calls_tag(g, finfo, norm_decl_pkg, subst, eq_slots)
+  if calls == "!" {
+    while eq_slots.length() > 0 {
+      let _ = eq_slots.pop()
+    }
+    return (qbe_mono_fn_sym(g, base_sym, tparams, subst), cost)
+  }
+  sb.write_string(calls)
+  (sb.to_string(), cost)
+}
+
+///|
+/// Spends `n` of the current root's budget (`g.canon_rem`); past it the root aborts.
+fn qbe_canon_spend(g : QbeGen, n : Int) -> Unit {
+  g.canon_rem = g.canon_rem - n
+  if g.canon_rem < 0 {
+    g.canon_abort = true
+  }
+}
+
+///|
+/// The symbol (and equality slots) of the instance of `finfo` whose concrete
+/// symbol is `raw_sym`, computed once per instance, and the size of its call tree
+/// (each reached instance counted once per path, the instance included).
+/// A call back into the instance being computed reads `@self`. Every root
+/// computation shares one budget of `g.canon_budget` instances, a memoized subtree
+/// spending its recorded size: a root whose tree exceeds it, or reaches a cycle of
+/// other instances (`ping` / `pong`), aborts and keeps its concrete symbol. Only
+/// complete, acyclic subtrees that finished before an abort enter the memo, with
+/// their sizes, so whether a root aborts and which symbol it gets do not depend on
+/// what a unit computed before.
+fn qbe_mono_inst_sym_cost(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  req_subst : Map[String, Ty],
+  norm_decl_pkg : String,
+  raw_sym : String,
+  eq_slots : Array[String],
+) -> (String, Int) {
+  // An instance that aborted as a root aborts any root that reaches it.
+  if g.canon_abort || g.canon_root_aborted.contains(raw_sym) {
+    g.canon_abort = true
+    return (raw_sym, 0)
+  }
+  match g.canon_sym_memo.get(raw_sym) {
+    Some((sym, slots, cost)) => {
+      qbe_canon_spend(g, cost)
+      if g.canon_abort {
+        return (raw_sym, 0)
+      }
+      for sl in slots {
+        eq_slots.push(sl)
+      }
+      return (sym, cost)
+    }
+    None => ()
+  }
+  let depth = g.canon_stack.length()
+  let mut k = 0
+  while k < depth && g.canon_stack[k] != raw_sym {
+    k = k + 1
+  }
+  if k < depth {
+    if k == depth - 1 {
+      for sl in g.canon_busy_slots.get(raw_sym).unwrap_or([]) {
+        eq_slots.push(sl)
+      }
+      return ("@self", 0)
+    }
+    // A cycle of other instances: each keeps its concrete symbol, and so does any
+    // root that reaches one, since it calls that concrete instance.
+    g.canon_abort = true
+    return (raw_sym, 0)
+  }
+  qbe_canon_spend(g, 1)
+  if g.canon_abort {
+    return (raw_sym, 0)
+  }
+  g.canon_probes = g.canon_probes + 1
+  g.canon_stack.push(raw_sym)
+  let slots : Array[String] = []
+  g.canon_busy_slots.set(raw_sym, slots)
+  let saved_pkg = g.mono_pkg
+  g.mono_pkg = norm_decl_pkg
+  let (sym0, cost) = qbe_mono_fn_sym_canon(g, base_sym, finfo, req_subst, norm_decl_pkg, slots)
+  g.mono_pkg = saved_pkg
+  let _ = g.canon_stack.pop()
+  g.canon_busy_slots.remove(raw_sym)
+  if g.canon_abort {
+    return (raw_sym, 0)
+  }
+  g.canon_sym_memo.set(raw_sym, (sym0, slots, cost))
+  for sl in slots {
+    eq_slots.push(sl)
+  }
+  (sym0, cost)
+}
+
+///|
+fn qbe_mono_inst_sym(
+  g : QbeGen,
+  base_sym : String,
+  finfo : FnInfo,
+  req_subst : Map[String, Ty],
+  norm_decl_pkg : String,
+  raw_sym : String,
+  eq_slots : Array[String],
+) -> String {
+  if g.canon_stack.length() > 0 {
+    let (sym, cost) = qbe_mono_inst_sym_cost(g, base_sym, finfo, req_subst, norm_decl_pkg, raw_sym, eq_slots)
+    g.canon_last_cost = cost
+    return sym
+  }
+  // A root: memoized, or computed within a budget of its own. Whether a root aborts
+  // is a property of the instance alone, so an aborted root is remembered too.
+  match g.canon_sym_memo.get(raw_sym) {
+    Some((sym, slots, _)) => {
+      for sl in slots {
+        eq_slots.push(sl)
+      }
+      return sym
+    }
+    None => ()
+  }
+  if g.canon_root_aborted.contains(raw_sym) {
+    return raw_sym
+  }
+  g.canon_rem = g.canon_budget
+  g.canon_abort = false
+  let slots : Array[String] = []
+  let (sym, _) = qbe_mono_inst_sym_cost(g, base_sym, finfo, req_subst, norm_decl_pkg, raw_sym, slots)
+  if g.canon_abort {
+    g.canon_abort = false
+    g.canon_root_aborted.set(raw_sym, true)
+    return raw_sym
+  }
+  for sl in slots {
+    eq_slots.push(sl)
+  }
+  sym
 }

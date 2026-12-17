@@ -24,9 +24,19 @@ fn pir_fn_ref_is_nongeneric(g : QbeGen, lg : LG, key : String) -> Bool {
 /// Emits a canonical named function reference (`LFnRef`) via shared `qbe_emit_fn_value`.
 fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal {
   let g = pe.g
-  let (cpkg, _, _, fi) = match pir_lookup_citem_fn(g, pe.lg, key) {
+  let (qfi, base_sym, wrap_kind, wrap_name, decl_pkg) = match pir_fn_ref_target(g, pe.lg, key) {
     Some(r) => r
     None => panic("ICE: pir_emit_fn_ref unresolved key " + key)
+  }
+  qbe_emit_fn_value(g, qfi, base_sym, wrap_kind, wrap_name, decl_pkg, Some(fn_ty), sp)
+}
+
+///|
+/// The function `key` names, its base symbol, wrapper naming and declaring package.
+fn pir_fn_ref_target(g : QbeGen, lg : LG, key : String) -> Option[(FnInfo, String, String, String, String)] {
+  let (cpkg, _, _, fi) = match pir_lookup_citem_fn(g, lg, key) {
+    Some(r) => r
+    None => return None
   }
   let fd = fi.decl
   let decl_pkg = if cpkg == g.tc.pkg_name { "" } else { cpkg }
@@ -44,7 +54,67 @@ fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal 
   } else {
     (qbe_ext_fn_sym(cpkg, fd.name), "ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
   }
-  qbe_emit_fn_value(g, qfi, base_sym, wrap_kind, wrap_name, decl_pkg, Some(fn_ty), sp)
+  Some((qfi, base_sym, wrap_kind, wrap_name, decl_pkg))
+}
+
+///|
+/// How the instance body takes the value of `key` at `fn_ty` (`qbe_emit_fn_value`):
+/// erased with its type parameter flags or specialized with its equality
+/// arguments, and the callee's class.
+fn pir_fn_ref_canon_entry(g : QbeGen, lg : LG, key : String, sp : Span, fn_ty : Ty) -> String {
+  let (qfi, base_sym, _, _, decl_pkg) = match pir_fn_ref_target(g, lg, key) {
+    Some(r) => r
+    None => return "?" + key
+  }
+  let tps = qfi.decl.type_params
+  let subst : Map[String, Ty] = Map([])
+  if tps.length() > 0 {
+    // As `qbe_emit_fn_value` instantiates it.
+    let inst = if !ty_has_unresolved(fn_ty) && !ty_has_tparam(fn_ty) {
+      fn_ty
+    } else {
+      match qbe_call_infer(g, sp, "#fnval") {
+        Some(t) => if ty_has_unresolved(t) { fn_ty } else { t }
+        None => fn_ty
+      }
+    }
+    match subst_ty(inst, g.cur_type_subst) {
+      TFn(eps, er) => {
+        let mut i = 0
+        while i < qfi.param_tys.length() && i < eps.length() {
+          qbe_unify_tparams(g, qfi.param_tys[i], eps[i], subst)
+          i = i + 1
+        }
+        qbe_unify_tparams(g, qfi.ret_ty, er, subst)
+      }
+      _ => ()
+    }
+  }
+  let sb = StringBuilder()
+  sb.write_string("f")
+  if qbe_call_needs_mono(g, qfi, subst, decl_pkg) ||
+    (!qfi.decl.is_pub && tps.length() > 0 && (decl_pkg != "" || qbe_private_generic_needs_mono(g, ""))) {
+    let tgt = qbe_mono_target(g, base_sym, qfi, subst, decl_pkg)
+    let dicts = pir_eq_ref_dicts(g, qfi, sp)
+    sb.write_string(if qbe_mono_fn_uses_sret(g, qfi, tgt.subst, qbe_norm_mono_pkg(g, decl_pkg)) { "M" } else { "m" })
+    for slot in tgt.eq_slots {
+      let tp = slice_str(slot, 3, slot.length())
+      let mut fwd = ""
+      for d in dicts {
+        if d is LDParam(child, parent) && child == tp { fwd = parent }
+      }
+      sb.write_string(if fwd != "" { "d" + fwd } else { "a" + qbe_mangle_ty(tgt.subst.get(tp).unwrap_or(TError)) })
+      sb.write_char(',')
+    }
+    sb.write_char(':')
+    sb.write_string(tgt.sym)
+  } else {
+    sb.write_string(base_sym)
+    for tp in tps {
+      sb.write_string(qbe_is_obj_flag(g, subst.get(tp).unwrap_or(TError)))
+    }
+  }
+  sb.to_string()
 }
 
 ///|

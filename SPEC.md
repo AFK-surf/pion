@@ -36,8 +36,10 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      and emit QBE SSA directly in `pir_qbe.pion` + `pir_closure.pion` + `pir_sroa.pion` + `pir_generics.pion` + `pir_decls.pion` (on both native and `wasm32` targets). `PION_PIR_STATS=1` prints `[pir] hits=<N> fallbacks=0` to stderr after codegen commands (`build`,
      `run`, `test`, `bench`, `diag`, `--internal-ws-pkg-worker`). Non-codegen commands (`check`, `lint`, `query`, `doc`, `fmt`,
      `extract-lean`) automatically disable PIR type-table recording for zero overhead.
-   - **Monomorphization limits** (native and Wasm32): each package or per-file code generator admits up to 4,096 distinct specializations and 65,536 type argument nodes in total, including optional canonicalization checks.
+   - **Monomorphization limits** (native and Wasm32): each package or per-file code generator admits up to 4,096 distinct specializations and 65,536 type argument nodes in total, excluding the optional canonicalization checks.
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
+     The member checks of `PION_VERIFY_MONO_CANON=1` emit nothing that ships and spend none of these limits, so the check reaches every member of every class.
+     They have a limit of their own, 100,000 checks per code generator, past which the build fails with `E_MONO_LIMIT` rather than pass unchecked.
      Before symbol construction, the arguments of each request must fit 1,024 nodes and 64 levels after substitution.
      Count each occurrence of each type constructor or leaf, with roots at level one.
      A flat tuple or `val struct` in a type argument forces specialization for array layout only when the generic's signature, body or generic callees reach an array whose element layout can depend on a type parameter.
@@ -45,15 +47,23 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      An option or a heap struct takes one slot regardless of its payload, but arrays nested inside it are checked separately.
      Calling a function value passes boxed tuples and does not itself require an array layout.
      In a generic that uses such an array layout, a direct flat tuple argument is canonicalized by its layout as `_ZT<slot>_ZS<slot>..._ZE`, each slot `_ZO` (RC object) or `_ZW` (8 B scalar), since flat element code depends only on the slot count and RC mask.
-     When that generic also calls a generic, the flat tuple may reach it boxed, so the layout tag is followed by the tuple's boxed object class (`_ZT_ZO_ZS_ZO_ZE_ZD`), or the argument stays concrete where it has none.
-     Otherwise a boxed flat tuple shares the object classes (`_ZD`, `_ZO`, `_ZM`).
-     When a boxed argument contains a potential value-map key, the compiler prefixes its shared object class with `_ZV` because the key can force nested specialization.
-     Inside one body every object argument is a word freed and frozen through its header, so a generic that calls no generic shares one `_ZO` class across them;
-     one that calls a generic keeps them, since whether its nested call is specialized reads the callee's instantiated signature.
-     A generic that calls no generic may hold and use maps: a type parameter that reaches a `Map` key stays concrete, and map values share the object classes.
+     Otherwise a boxed flat tuple shares the object class `_ZO`.
+     Inside one body every object argument is a word freed and frozen through its header, so deep freezing, flat elements and value-map keys inside an object argument share one `_ZO` class.
+     What they change is how a nested generic call is made: erased or specialized (`qbe_call_needs_mono`), and to which class.
+     A generic whose body makes a generic call or takes a generic function value that depends on its type parameters therefore carries those calls in its class name: `_ZC` and 16 hex digits after the type-argument tags (`map_new__mono_String__ZO_ZC<hash>`), the 64-bit FNV-1a hash of each such call as the instance's body makes it (erased with its type-parameter flags or specialized with its `Eq` arguments, and the class of the callee instance, whose body an erased call may inline).
+     The calls are those of the generic's lowering with its type parameters left abstract; one that does not lower so shares nothing.
+     Two instances share a class only where every nested call agrees, so no member of a class makes a different nested call than its representative.
+     A call back into the instance whose calls are being computed reads as itself.
+     An instance whose calls reach a cycle of other instances (mutually recursive generics) keeps its concrete symbol, as do the instances on the cycle.
+     So does an instance whose calls reach a tree of more than 512 instances (each counted once per path, the instance included), computed before any specialization limit is spent.
+     Only complete, acyclic trees within that budget are remembered, each with its size, which a later computation reaching it spends again: no class name depends on which instance a code generator computes first, so every package that emits an instance emits it under one name.
+     In a multi-package build an instance body specializes every call to and value of a private generic, in its own package as in an importing one, so the instance makes the same calls wherever it is emitted.
+     Every capture-free value of a private generic (one with no captured `%tp_*` flags) has one identity (`physical_equal`), at any type arguments, specialized or erased, taken in its own package or another: the payload word at `+8` of its static header is `$__pion_fnid_<symbol>`, a `weak data` word where native packages or units link together, a `data` word in a single native unit and an empty `weak function` on Wasm32.
+     A generic may hold and use maps: a type parameter that reaches a `Map` key stays concrete, and map values share the object classes.
      Keys are found in the parameter and return types that mention a type parameter or are unresolved (a fixed `Map[String, Int]` parameter is not scanned), in written types, map constructions and `Map::set` receivers, through struct and enum fields with their type arguments substituted.
      A type that cannot be scanned in bounded work (one that grows as it is substituted, or a generic nominal type without a declaration) shares nothing.
-     A generic that holds a map and calls a generic, every caller of a generic that holds a map, and a generic with an unresolved key or a `set` call on a receiver that is not a typed map share no class, as do generics reaching sync types, handles, trait objects, threads or `#verify`.
+     A generic with an unresolved key or a `set` call on a receiver that is not a typed map shares no class, nor does one whose own body or signature reaches sync types, handles, trait objects, threads or `#verify`;
+     a caller of such a generic calls its concrete instance, which its own class then carries.
      Key-containing arguments with packed values or actual maps never share a class.
      A compound assignment to a field declared with a fixed primitive type does not by itself prevent sharing.
      An `Option` type argument always uses the boxed class of its flat tuple payload with the `Option_` prefix.
@@ -1024,7 +1034,7 @@ bench "bench name" {
     strictly 2 positional arguments, Native + Wasm32, 0-byte runtime;
     forbidden in `#verify` / `extract-lean` with `E_VERIFY_UNSUPPORTED` / `E_EXTRACT_UNSUPPORTED`): evaluates `a` then `b` left-to-right (preserving side effects, including `Unit`, and releasing owned left temporaries on early exit in `b`) and compares representation identity:
     - Heap reference types (plain `struct`, `> 8 B` or RC-bearing `val struct`, boxed `enum`, `Array`, `FixedArray`, `ImmArray`, `Map`, `Bytes`, `StringBuilder`, `> 8 B` or RC-bearing tuples, closures, `Channel`, `Mutex`, `AtomicInt`, `dyn Trait`, boxed `Result`): compares underlying object pointer identity (`true` for aliases of the same allocation, `false` for distinct allocations;
-      for non-`spawn` local closures that capture neither outer variables nor enclosing type parameters, each syntactic creation site is hoisted to a static immortal singleton, so repeated evaluations of the same creation site return `true` while distinct anonymous closure sites return `false`). For named function values with zero captured `%tp_*` flags (top-level functions, inherent static methods, `extern "C"` functions, and polymorphic generic instantiations), each compilation unit emits a deduplicated static immortal closure header (`PION_FLAG_NAMED_FN = 0x8000` -> `flags = 0x8003`) storing the canonical target function symbol at payload offset `+8`;
+      for non-`spawn` local closures that capture neither outer variables nor enclosing type parameters, each syntactic creation site is hoisted to a static immortal singleton, so repeated evaluations of the same creation site return `true` while distinct anonymous closure sites return `false`). For named function values with zero captured `%tp_*` flags (top-level functions, inherent static methods, `extern "C"` functions, and polymorphic generic instantiations), each compilation unit emits a deduplicated static immortal closure header (`PION_FLAG_NAMED_FN = 0x8000` -> `flags = 0x8003`) storing the canonical target function symbol at payload offset `+8` (for a capture-free value of a private generic, its one `$__pion_fnid_<symbol>` identity, as "Monomorphization limits" describes);
       `physical_equal` (for `TFn` and polymorphic `TParam`) compares pointers first and falls back to comparing the `+8` canonical target when both operands carry `PION_FLAG_NAMED_FN`,
       so references to the same non-generic function, inherent method, `extern "C"` function, or polymorphic generic instantiation compare `true` both within and across packages/units on Native and Wasm32,
       while distinct named functions (even with identical bodies) and distinct anonymous closures remain `false` (a monomorphized generic instantiation is one shared `weak` definition in Native and Wasm32 multi-package and per-unit builds, so its references compare `true` across packages and units there too, and within the same unit elsewhere,
