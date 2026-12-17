@@ -257,4 +257,26 @@ fi
 grep -q "mutually exclusive" "$TMP_DIR/tnd/mutex.json"
 echo "3. pionc test default / --deps / --no-deps / --only-pkg -> OK"
 
+# ----------------------------------------------------------------------------
+# 4. A type declared in two files of one package: `E_DUP_DEF`, never a panic
+#    (the later declaration used to be checked against the earlier one's fields)
+# ----------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/dup/src"
+cat > "$TMP_DIR/dup/pion.toml" <<'EOF'
+[package]
+name = "dup"
+version = "0.1.0"
+EOF
+printf 'struct Cinfo { kind : Int }\n\npub fn main() -> Int {\n  0\n}\n' > "$TMP_DIR/dup/src/a.pion"
+printf 'struct Cinfo { kind : Int, extra : Int }\n' > "$TMP_DIR/dup/src/b.pion"
+DUP_RC=0
+"$PIONC" check --json "$TMP_DIR/dup" > "$TMP_DIR/dup/out.json" 2> "$TMP_DIR/dup/err.txt" || DUP_RC=$?
+if [ "$DUP_RC" -ne 1 ] || [ -s "$TMP_DIR/dup/err.txt" ]; then
+  echo "FAIL: duplicate struct check exited $DUP_RC (want 1, empty stderr):" >&2
+  cat "$TMP_DIR/dup/err.txt" "$TMP_DIR/dup/out.json" >&2
+  exit 1
+fi
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert any(x.get("code") == "E_DUP_DEF" and "duplicate struct `Cinfo`" in x.get("message", "") for x in d["diagnostics"]), d' "$TMP_DIR/dup/out.json"
+echo "4. duplicate struct across files -> E_DUP_DEF (exit 1, JSON) -> OK"
+
 echo "PASS: p72b_lang_cli"

@@ -5258,6 +5258,70 @@ fn clo_ret_may_reabstract(r : Ty) -> Bool {
 }
 
 ///|
+/// `struct`, `enum` and `trait` names share one name space per package, across
+/// its files: the first declaration of a name in file order owns it, and each
+/// later one of any of the three kinds is `E_DUP_DEF` here. Returns the
+/// `span_key`s of those later declarations, which no pass registers, derives
+/// or checks (empty when every type name is unique), so a type table entry
+/// never pairs one declaration's AST with another's resolved fields.
+fn tc_dup_type_decls(tc : TypeChecker, pkg : Package) -> Map[String, Bool] {
+  let lost : Map[String, Bool] = Map([])
+  let first_kind : Map[String, String] = Map([])
+  let first_span : Map[String, Span] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      let (name, kind, sp) = match f.decls[di] {
+        DStruct(sd) => (sd.name, "struct", sd.span)
+        DEnum(ed) => (ed.name, "enum", ed.span)
+        DTrait(td) => (td.name, "trait", td.span)
+        _ => ("", "", EMPTY_SPAN)
+      }
+      di = di + 1
+      if kind == "" {
+        continue
+      }
+      match first_span.get(name) {
+        Some(psp) => {
+          let pkind = first_kind.get(name).unwrap_or("")
+          let at = "(first defined at " + psp.file + ":" + psp.line.to_string() + ")"
+          let msg = if pkind == kind {
+            "duplicate " + kind + " `" + name + "` " + at
+          } else {
+            "duplicate type name `" + name + "`: " + kind + " `" + name + "` conflicts with " + pkind + " `" + name + "` " + at
+          }
+          tc_err(
+            tc,
+            sp,
+            "E_DUP_DEF",
+            msg,
+            "unique type name",
+            name,
+            "rename or remove the duplicate " + kind + " `" + name + "`",
+          )
+          lost.set(span_key(sp), true)
+        }
+        None => {
+          first_span.set(name, sp)
+          first_kind.set(name, kind)
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  lost
+}
+
+///|
+/// Whether the type declaration at `sp` lost its name to an earlier one
+/// (`tc_dup_type_decls`).
+fn type_decl_lost(lost : Map[String, Bool], sp : Span) -> Bool {
+  lost.length() > 0 && lost.contains(span_key(sp))
+}
+
+///|
 fn check_package_with_imports_mapped_plan_qt(
   pkg : Package,
   check_file : Array[Bool],
@@ -5570,7 +5634,11 @@ fn check_package_with_imports_mapped_plan_qt(
   tc_register_reexports(tc, pkg)
   dv_truncate(pkg)
   tc_rewrite_reexport_refs(tc, pkg)
-  tc_expand_derives(tc, pkg)
+  // `struct` / `enum` / `trait` share one name space per package: later
+  // declarations of a taken name are reported here and skipped everywhere
+  // below (and by `#derive`), so every type table entry and its AST agree.
+  let lost_types = tc_dup_type_decls(tc, pkg)
+  tc_expand_derives(tc, pkg, lost_types)
 
   // Pass 1: register type names (structs & enums)
   let mut fi = 0
@@ -5579,7 +5647,7 @@ fn check_package_with_imports_mapped_plan_qt(
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DStruct(sd) => {
+        DStruct(sd) if !type_decl_lost(lost_types, sd.span) => {
           tc_check_reserved_type_name(tc, sd.name, "struct", sd.span)
           if !tc.structs.contains(sd.name) {
             tc.struct_names.push(sd.name)
@@ -5595,7 +5663,7 @@ fn check_package_with_imports_mapped_plan_qt(
             },
           )
         }
-        DEnum(ed) => {
+        DEnum(ed) if !type_decl_lost(lost_types, ed.span) => {
           tc_check_reserved_type_name(tc, ed.name, "enum", ed.span)
           if !tc.enums.contains(ed.name) {
             tc.enum_names.push(ed.name)
@@ -5607,7 +5675,7 @@ fn check_package_with_imports_mapped_plan_qt(
             vi = vi + 1
           }
         }
-        DTrait(td) => {
+        DTrait(td) if !type_decl_lost(lost_types, td.span) => {
           if !tc.traits.contains(td.name) {
             tc.trait_names.push(td.name)
           }
@@ -5628,7 +5696,7 @@ fn check_package_with_imports_mapped_plan_qt(
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DStruct(sd) => {
+        DStruct(sd) if !type_decl_lost(lost_types, sd.span) => {
           tc_check_dup_type_params(tc, sd.type_params, sd.span, "struct", "", sd.name)
           tc_check_dup_struct_fields(tc, sd)
           let fnames : Array[String] = []
@@ -5655,7 +5723,7 @@ fn check_package_with_imports_mapped_plan_qt(
             },
           )
         }
-        DEnum(ed) => {
+        DEnum(ed) if !type_decl_lost(lost_types, ed.span) => {
           tc_check_dup_type_params(tc, ed.type_params, ed.span, "enum", "", ed.name)
           tc_check_dup_enum_variants(tc, ed)
           let vinfos : Array[VariantInfo] = []
@@ -6123,7 +6191,7 @@ fn check_package_with_imports_mapped_plan_qt(
             }
           }
         }
-        DTrait(td) => {
+        DTrait(td) if !type_decl_lost(lost_types, td.span) => {
           tc_check_dup_trait_methods(tc, td)
           let tmethods : Array[TraitMethodInfo] = []
           let self_tp : Array[String] = ["Self"]
@@ -6172,6 +6240,7 @@ fn check_package_with_imports_mapped_plan_qt(
           }
           tc.traits.set(td.name, TraitInfo::{ decl: td, methods: tmethods })
         }
+        DStruct(_) | DEnum(_) | DTrait(_) => ()
         DImpl(_) => ()
         DConst(cd) => {
           let cty = match cd.ty {
@@ -7087,13 +7156,13 @@ fn check_package_with_imports_mapped_plan_qt(
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DStruct(sd) => {
+        DStruct(sd) if !type_decl_lost(lost_types, sd.span) => {
           if sd.is_val {
             match tc.structs.get(sd.name) {
               Some(sinfo) => {
                 let mut j = 0
                 while j < sinfo.field_tys.length() {
-                  let fld = sd.fields[j]
+                  let fld = sinfo.decl.fields[j]
                   if fld.is_mut {
                     tc_err(
                       tc,
@@ -7132,7 +7201,7 @@ fn check_package_with_imports_mapped_plan_qt(
                 while j < sinfo.field_tys.length() {
                   let fty = sinfo.field_tys[j]
                   if !eq_comparable(tc, fty) {
-                    let fld = sd.fields[j]
+                    let fld = sinfo.decl.fields[j]
                     tc_err(
                       tc,
                       fld.span,
@@ -7153,14 +7222,14 @@ fn check_package_with_imports_mapped_plan_qt(
             Some(sinfo) => {
               let mut j = 0
               while j < sinfo.field_tys.length() {
-                tc_check_custom_eq_map_keys_in_ty(tc, sinfo.field_tys[j], sd.fields[j].span)
+                tc_check_custom_eq_map_keys_in_ty(tc, sinfo.field_tys[j], sinfo.decl.fields[j].span)
                 j = j + 1
               }
             }
             None => ()
           }
         }
-        DEnum(ed) => {
+        DEnum(ed) if !type_decl_lost(lost_types, ed.span) => {
           if ed.derive_eq {
             match tc.enums.get(ed.name) {
               Some(einfo) => {
@@ -7173,7 +7242,7 @@ fn check_package_with_imports_mapped_plan_qt(
                     if !eq_comparable(tc, fty) {
                       tc_err(
                         tc,
-                        ed.variants[vi].span,
+                        einfo.decl.variants[vi].span,
                         "E_TYPE_MISMATCH",
                         "`#derive(Eq)` enum `" + ed.name + "` variant `" + v.name + "` has non-Eq field type `" + ty_to_string(fty) + "`",
                         "Eq-comparable field type",
@@ -7196,7 +7265,7 @@ fn check_package_with_imports_mapped_plan_qt(
                 let v = einfo.variants[vi]
                 let mut j = 0
                 while j < v.field_tys.length() {
-                  tc_check_custom_eq_map_keys_in_ty(tc, v.field_tys[j], ed.variants[vi].span)
+                  tc_check_custom_eq_map_keys_in_ty(tc, v.field_tys[j], einfo.decl.variants[vi].span)
                   j = j + 1
                 }
                 vi = vi + 1
@@ -7245,7 +7314,7 @@ fn check_package_with_imports_mapped_plan_qt(
             Some(cty) => tc_check_custom_eq_map_keys_in_ty(tc, cty, cd.span)
             None => ()
           }
-        DTrait(td) =>
+        DTrait(td) if !type_decl_lost(lost_types, td.span) =>
           match tc.traits.get(td.name) {
             Some(tinfo) => {
               let mut mi = 0
