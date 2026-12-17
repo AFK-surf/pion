@@ -170,6 +170,12 @@ fn proxy_of(u : String, env : Array[(String, String)]) -> String {
   }
 }
 
+fn assert_true(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
 test "proxy environment follows curl" {
   debug_assert(proxy_of("http://a/", []) == "direct", "nothing set")
   debug_assert(proxy_of("http://a/", [("http_proxy", "p:3128")]) == "http://p:3128/", "scheme added")
@@ -182,7 +188,7 @@ test "proxy environment follows curl" {
   debug_assert(proxy_of("https://a/", [("all_proxy", "x:3")]) == "http://x:3/", "all_proxy fallback")
   debug_assert(proxy_of("http://a/", [("ALL_PROXY", "x:3"), ("http_proxy", "y:4")]) == "http://y:4/", "specific first")
   debug_assert(proxy_of("http://a/", [("http_proxy", "http://us%40r:pw@p:8")]) == "http://p:8/ as us@r", "proxy creds")
-  debug_assert(proxy_of("http://a/", [("http_proxy", "socks5://p:1")]).contains("unsupported proxy scheme"), "socks refused")
+  assert_true(proxy_of("http://a/", [("http_proxy", "socks5://p:1")]) == "socks5://p:1/", "SOCKS proxy from environment")
   let np = [("http_proxy", "p:1"), ("NO_PROXY", "example.com, .corp.net,10.0.0.0/8,[::1],fd00::/8")]
   debug_assert(proxy_of("http://example.com/", np) == "direct", "exact")
   debug_assert(proxy_of("http://www.Example.com/", np) == "direct", "subdomain")
@@ -286,6 +292,36 @@ test "review: proxy default port ignores `]` and `:` in the password" {
   match parse_proxy_url("http://u:p@[::1]") {
     Ok(p) => debug_assert(p.port == 1080 && p.host == "::1", "v6 default port")
     Err(e) => debug_assert(false, e)
+  }
+}
+
+test "proxy URLs default ports and decode userinfo by scheme" {
+  let cases = [
+    ("proxy", "http", 1080, false),
+    ("http://proxy:8080", "http", 8080, false),
+    ("https://u:p%40@proxy", "https", 443, true),
+    ("socks5://u:p%40@proxy", "socks5", 1080, true),
+    ("socks5h://proxy", "socks5h", 1080, false),
+    ("SOCKS5H://u:p%40@proxy:9000", "socks5h", 9000, true),
+  ]
+  for item in cases {
+    let (url, scheme, port, auth) = item
+    match parse_proxy_url(url) {
+      Ok(p) => {
+        assert_true(p.scheme == scheme && p.host == "proxy" && p.port == port, url)
+        assert_true(p.has_userinfo == auth, url)
+        if auth {
+          assert_true(p.username == "u" && p.password == "p@", url)
+        }
+      }
+      Err(e) => assert_true(false, e)
+    }
+  }
+  for scheme in ["ftp", "socks4"] {
+    match parse_proxy_url(scheme + "://proxy") {
+      Ok(_) => assert_true(false, "accepted " + scheme),
+      Err(e) => assert_true(e.contains("unsupported proxy scheme"), e),
+    }
   }
 }
 

@@ -342,8 +342,9 @@ pub fn use_env_proxy(req : Request) -> Unit {
   )
 }
 
-/// Always goes through the `http://[user:pass@]host[:port]` proxy `url`
-/// (checked at `send`: a malformed one is `Proxy`).
+/// Always goes through the proxy URL (HTTP, HTTPS, SOCKS5 or SOCKS5h).
+/// An HTTPS proxy relays HTTP origins and returns a Proxy error for HTTPS
+/// origins, which require nested TLS. Proxy URLs are checked at send time.
 pub fn set_proxy(req : Request, url : String) -> Unit {
   req.proxy = Some(
     fn(w : World, u : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Option[Route], FetchError] {
@@ -1164,31 +1165,38 @@ fn proxy_auth_value(proxy : Url) -> String {
   }
 }
 
-/// The route to `u` through `proxy` (`use_env_proxy` / `set_proxy`): a
-/// `CONNECT` tunnel for `https`, else a plain connection to the proxy with the
-/// request target in absolute form.
+/// Opens a forward connection or a tunnel according to the proxy protocol.
 fn route_via(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Route, FetchError] {
-  if u.scheme == "https" {
-    return Ok(Route::{ conn: tunnel_open(w, u, proxy, verify, cto, d)?, absolute: false, pauth: "" })
+  if proxy.scheme == "socks5" || proxy.scheme == "socks5h" {
+    return Ok(Route::{ conn: tunnel_open(w, u, proxy, verify, cto, d, true)?, absolute: false, pauth: "" })
   }
-  let c = plain_open(w, proxy.host, proxy.port, d, cto, ErrorKind::Proxy)?
+  if u.scheme == "https" {
+    if proxy.scheme == "https" {
+      return Err(ferr(ErrorKind::Proxy, "an HTTPS origin through an HTTPS proxy requires nested TLS"))
+    }
+    return Ok(Route::{ conn: tunnel_open(w, u, proxy, verify, cto, d, false)?, absolute: false, pauth: "" })
+  }
+  let c = if proxy.scheme == "https" {
+    match tls_open(w, proxy, verify, cto, d) {
+      Ok(c) => c
+      Err(e) => return Err(if e.kind == ErrorKind::Connect { FetchError::{ ..e, kind: ErrorKind::Proxy } } else { e })
+    }
+  } else {
+    plain_open(w, proxy.host, proxy.port, d, cto, ErrorKind::Proxy)?
+  }
   Ok(Route::{ conn: c, absolute: true, pauth: proxy_auth_value(proxy) })
 }
 
-/// Plain connection to the proxy, then `CONNECT host:port` and TLS over the
-/// tunnel (`tls_wrap_fd_with`). The TCP connect, the `CONNECT` request, the
-/// proxy's answer (interim 1xx skipped) and the TLS handshake inside the
+/// The TCP connection, proxy negotiation and any TLS handshake inside the
 /// tunnel share the connect budget.
-fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Deadline) -> Result[Conn, FetchError] {
+fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : Deadline, socks : Bool) -> Result[Conn, FetchError] {
   let (ms, by_total) = connect_budget(d, cto)?
   let cd = if ms > 0 { deadline_new(ms, d.idle_ms, d.ab) } else { d }
-  let shown = url_host_header(proxy)
-  // A new error built from `e` keeps `e.cause` (the dial error of a timed-out
-  // TCP connect to the proxy).
+  let shown = "proxy " + url_host_header(proxy)
+  let detail = if socks { "SOCKS5" } else { "CONNECT" }
   let lift_budget = fn(e : FetchError) -> FetchError {
     if ms > 0 && e.kind == ErrorKind::Timeout {
-      let t = connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT")
-      // (`Aborted` never carries a cause)
+      let t = connect_timed_out(d, by_total, shown, cto, detail)
       if t.kind == ErrorKind::Aborted { t } else { FetchError::{ ..t, cause: e.cause } }
     } else {
       e
@@ -1200,6 +1208,25 @@ fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : De
   }
   let pl = plain_setup(w, fd)?
   let c = plain_conn(w, pl)
+  let r = if socks { socks_connect(w, pl, u, proxy, cd) } else { http_connect(c, u, proxy, cd) }
+  if r is Err(e) {
+    (c.close)()
+    return Err(lift_budget(e))
+  }
+  if u.scheme == "http" {
+    return Ok(c)
+  }
+  let _ = net::poller_del(w, pl.poller, fd)
+  net::poller_close(w, pl.poller)
+  if !tcp_set_nonblock(w, fd, false) {
+    tcp_close(w, fd)
+    return Err(ferr(ErrorKind::Io, "cannot make the tunnel socket blocking"))
+  }
+  tls_over(w, fd, u, verify, cto, d, cd, by_total, shown)
+}
+
+/// HTTP CONNECT negotiation on a plain proxy socket.
+fn http_connect(c : Conn, u : Url, proxy : Url, d : Deadline) -> Result[Unit, FetchError] {
   let authority = url_host_literal(u) + ":" + u.port.to_string()
   let sb = StringBuilder()
   sb.write_string("CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n")
@@ -1208,39 +1235,25 @@ fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : De
     sb.write_string("Proxy-Authorization: " + pa + "\r\n")
   }
   sb.write_string("\r\n")
-  let fail = fn(e : FetchError) -> Result[Conn, FetchError] {
-    (c.close)()
-    Err(e)
-  }
-  match (c.write)(sb.to_string(), Bytes::new(0), cd) {
-    Ok(_) => ()
-    Err(e) => return fail(lift_budget(e))
-  }
-  let (rh, rest) = match read_final_head(c, cd) {
+  (c.write)(sb.to_string(), Bytes::new(0), d)?
+  let (rh, rest) = match read_final_head(c, d) {
     Ok(hr) => hr
     Err(e) =>
-    return fail(
+    return Err(
       if e.kind == ErrorKind::Protocol {
         FetchError::{ ..e, kind: ErrorKind::Proxy, message: "CONNECT: " + e.message }
       } else {
-        lift_budget(e)
+        e
       },
     )
   }
   if rh.status < 200 || rh.status > 299 {
-    return fail(ferr(ErrorKind::Proxy, "CONNECT " + authority + " refused: " + rh.status.to_string() + " " + rh.status_text))
+    return Err(ferr(ErrorKind::Proxy, "CONNECT " + authority + " refused: " + rh.status.to_string() + " " + rh.status_text))
   }
   if rest.length() > 0 {
-    return fail(ferr(ErrorKind::Proxy, "CONNECT: proxy sent bytes before the TLS handshake"))
+    return Err(ferr(ErrorKind::Proxy, "CONNECT: proxy sent bytes before the TLS handshake"))
   }
-  let _ = net::poller_del(w, pl.poller, fd)
-  net::poller_close(w, pl.poller)
-  if !tcp_set_nonblock(w, fd, false) {
-    tcp_close(w, fd)
-    return Err(ferr(ErrorKind::Io, "cannot make the tunnel socket blocking"))
-  }
-  // The handshake inside the tunnel shares the connect budget.
-  tls_over(w, fd, u, verify, cto, d, cd, by_total, "proxy " + shown)
+  Ok(())
 }
 
 // ---------------------------------------------------------------- responses

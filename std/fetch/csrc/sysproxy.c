@@ -20,9 +20,8 @@
  * looked up once, all or nothing), Windows loads winhttp.dll from System32
  * on first use (InitOnceExecuteOnce) and keeps it, every function through
  * GetProcAddress, every buffer WinHTTP returned freed. Elsewhere there is
- * no system setting: NULL. Called only through `use_system_proxy`, so a
- * program that never calls it links none of this (per-function sections,
- * dead stripping).
+ * no system setting: NULL. Programs that call `use_system_proxy` or
+ * `resolve_system_proxy` keep this code through dead stripping.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -114,6 +113,9 @@ enum {
   K_HTTPS_ENABLE,
   K_HTTPS_PROXY,
   K_HTTPS_PORT,
+  K_SOCKS_ENABLE,
+  K_SOCKS_PROXY,
+  K_SOCKS_PORT,
   K_EXCEPTIONS,
   K_EXCLUDE_SIMPLE,
   K_COUNT
@@ -122,6 +124,7 @@ enum {
 static const char *const sp_key_names[K_COUNT] = {
   "kCFNetworkProxiesHTTPEnable",   "kCFNetworkProxiesHTTPProxy",  "kCFNetworkProxiesHTTPPort",
   "kCFNetworkProxiesHTTPSEnable",  "kCFNetworkProxiesHTTPSProxy", "kCFNetworkProxiesHTTPSPort",
+  "kCFNetworkProxiesSOCKSEnable",  "kCFNetworkProxiesSOCKSProxy", "kCFNetworkProxiesSOCKSPort",
   "kCFNetworkProxiesExceptionsList", "kCFNetworkProxiesExcludeSimpleHostnames",
 };
 
@@ -234,6 +237,7 @@ static char *sp_settings(void) {
   SpBuf b = {NULL, 0, 0, 1};
   sp_proxy(&b, dict, "http", K_HTTP_ENABLE, K_HTTP_PROXY, K_HTTP_PORT);
   sp_proxy(&b, dict, "https", K_HTTPS_ENABLE, K_HTTPS_PROXY, K_HTTPS_PORT);
+  sp_proxy(&b, dict, "socks", K_SOCKS_ENABLE, K_SOCKS_PROXY, K_SOCKS_PORT);
   if (b.len > 0) {
     sp_puts(&b, "\n");
     if (sp_int(dict, K_EXCLUDE_SIMPLE)) sp_puts(&b, "<local>;");
@@ -465,8 +469,8 @@ static char *sp_default(void) {
 }
 
 /* The answer as `!<PAC list>\n`: `DIRECT`, `PROXY host:port` for an HTTP
- * proxy, `HTTPS` / `SOCKS` / `OTHER host:port` for the rest (skipped by the
- * parser), an entry whose host could change the list's structure dropped. */
+ * proxy, or `HTTPS` / `SOCKS` / `OTHER host:port`, with malformed hosts
+ * dropped. */
 static char *sp_pac_text(const SpProxyResult *r) {
   SpBuf b = {NULL, 0, 0, 1};
   sp_puts(&b, "!");
@@ -485,7 +489,7 @@ static char *sp_pac_text(const SpProxyResult *r) {
                                                            : "OTHER ";
       int v6 = strchr(h.p, ':') != NULL && h.p[0] != '[';
       /* `:port` only for a port: 0 (INTERNET_DEFAULT_PORT) leaves it to the
-       * parser's default, 80. */
+       * parser's default for that scheme. */
       char rev[8], port[8];
       int r2 = 0, n = 0;
       unsigned p = e->ProxyPort;

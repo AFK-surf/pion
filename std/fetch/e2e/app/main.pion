@@ -390,6 +390,65 @@ fn serve_proxy(w : World, lfd : Int, hits : AtomicInt) -> Unit {
   }
 }
 
+/// Reads one complete SOCKS fixture field, even across short reads.
+fn proxy_read(w : World, fd : Int, len : Int) -> String {
+  let b = StringBuilder()
+  let mut left = len
+  while left > 0 {
+    let part = tcp_read(w, fd, left)
+    if part.length() == 0 {
+      break
+    }
+    b.write_string(part)
+    left = left - part.length()
+  }
+  b.to_string()
+}
+
+/// A SOCKS server relaying only to the test's loopback origins. Each case
+/// specifies the expected wire address and verifies it before connecting.
+fn serve_socks_case(w : World, fd : Int, endpoint : String, port : Int, auth : String, bound : String) -> Unit {
+  let greet = proxy_read(w, fd, 2)
+  if greet == "\x05\x02" {
+    check(proxy_read(w, fd, 2) == "\x02\x00", "SOCKS offered password and anonymous methods")
+    let _ = tcp_write(w, fd, "\x05\x02")
+    let pass = proxy_read(w, fd, 5)
+    check(pass == auth, "SOCKS password message")
+    if pass != "\x01\x01u\x01p" {
+      let _ = tcp_write(w, fd, "\x01\x01")
+      wait_eof(w, fd)
+      return
+    }
+    let _ = tcp_write(w, fd, "\x01\x00")
+  } else if greet == "\x05\x01" {
+    check(proxy_read(w, fd, 1) == "\x00", "SOCKS offered anonymous method")
+    let _ = tcp_write(w, fd, "\x05\x00")
+  } else {
+    check(greet == "QU", "SOCKS greeting")
+    return
+  }
+  let addr = proxy_read(w, fd, 3 + endpoint.length() + 2)
+  check(addr.length() == 3 + endpoint.length() + 2, "complete SOCKS CONNECT")
+  if addr.length() != 3 + endpoint.length() + 2 {
+    return
+  }
+  check(addr.slice(0, 3 + endpoint.length()) == "\x05\x01\x00" + endpoint, "SOCKS CONNECT destination bytes")
+  check(addr.code_unit_at(addr.length() - 2) * 256 + addr.code_unit_at(addr.length() - 1) == port, "SOCKS CONNECT destination port")
+  let up = tcp_connect(w, "127.0.0.1", port)
+  check(up >= 0, "SOCKS upstream")
+  if up < 0 {
+    let _ = tcp_write(w, fd, "\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+    return
+  }
+  let _ = tcp_write(w, fd, "\x05\x00\x00")
+  let _ = tcp_write(w, fd, bound + "\xc0\xa8")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { relay(w, fd, up) })
+    relay(w, up, fd)
+  })
+  tcp_close(w, up)
+}
+
 /// Accepts connections and never answers (TLS handshake timeouts) until a
 /// connection sends `QUIT`.
 fn serve_silent(w : World, lfd : Int, closed : AtomicInt) -> Unit {
@@ -471,6 +530,9 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
         let _ = STALLS.fetch_add(1)
         while tls::tls_read(w, c, 4096).length() > 0 {
         }
+      } else if req.path.starts_with("http://") {
+        let body = req.method + " " + req.path + " auth=" + hdr(req, "proxy-authorization")
+        let _ = tls::tls_write(w, c, http_resp("200 OK", "", body))
       } else if req.path == "/hello" {
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "hello-tls " + hdr(req, "host")))
       } else if req.path == "/down" {
@@ -1020,8 +1082,8 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
   let bad = fetch::request("GET", base + "/cl")
   fetch::allow_http(bad)
-  fetch::set_proxy(bad, "socks5://127.0.0.1:1")
-  let _ = fails(fetch::send(w, bad), fetch::ErrorKind::Proxy, "socks proxy refused")
+  fetch::set_proxy(bad, "socks4://127.0.0.1:1")
+  let _ = fails(fetch::send(w, bad), fetch::ErrorKind::Proxy, "unsupported proxy scheme")
   // A proxy whose CONNECT answer is not HTTP: Protocol rebuilt as Proxy, with
   // the (absent) cause of the protocol error carried over.
   let gp = fetch::request("GET", "https://garbage.example/")
@@ -1947,7 +2009,81 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
   }
 }
 
+/// Uses one listener per wire fixture and waits for both ends to close
+/// before checking descriptor counts.
+fn socks_case(
+  w : World, target : String, proxy : String, endpoint : String, port : Int, auth : String, bound : String,
+  expected : Option[String],
+) -> Unit {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  check(l >= 0, "SOCKS fixture listen")
+  let p = tcp_local_port(w, l)
+  let request = direct("GET", target)
+  fetch::set_proxy(request, proxy + "127.0.0.1:" + p.to_string())
+  request.timeout_ms = 3000
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, l)
+      if fd >= 0 {
+        serve_socks_case(w, fd, endpoint, port, auth, bound)
+        tcp_close(w, fd)
+      }
+    })
+    let r = fetch::send(w, request)
+    // Wake the accept if the client failed before making a connection.
+    let wake = tcp_connect(w, "127.0.0.1", p)
+    if wake >= 0 {
+      let _ = tcp_write(w, wake, "QUIT")
+      tcp_close(w, wake)
+    }
+    match expected {
+      Some(body) => check(fetch::text(ok(r, "SOCKS " + target)) == body, "SOCKS body for " + target)
+      None => {
+        let err = fails(r, fetch::ErrorKind::Proxy, "SOCKS refused authentication")
+        check(err.contains("authentication failed"), "SOCKS authentication diagnostic")
+      }
+    }
+  })
+  tcp_close(w, l)
+}
+
+fn additional_proxy_cases(w : World, base : String, port : Int, tls_port : Int) -> Unit {
+  let before = open_fds(w)
+  let ipv4 = "\x01\x7f\x00\x00\x01"
+  let ipv6 = "\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+  let dns = "\x03\x0cproxy.tested"
+  socks_case(w, base + "/cl", "socks5://", ipv4, port, "", ipv4, Some("hello-cl"))
+  socks_case(w, "http://[::1]:" + port.to_string() + "/cl", "socks5://", ipv6, port, "", ipv6, Some("hello-cl"))
+  socks_case(w, "http://proxy.tested:" + port.to_string() + "/cl", "socks5h://u:p@", dns, port, "\x01\x01u\x01p", dns, Some("hello-cl"))
+  socks_case(w, base + "/cl", "socks5://u:x@", ipv4, port, "\x01\x01u\x01x", ipv4, None)
+  if tls_port > 0 {
+    let target = "https://localhost:" + tls_port.to_string() + "/hello"
+    socks_case(w, target, "socks5h://", "\x03\x09localhost", tls_port, "", dns, Some("hello-tls localhost:" + tls_port.to_string()))
+    let https_proxy = "https://u:p@localhost:" + tls_port.to_string()
+    let forward = direct("GET", "http://http-origin.invalid/probe")
+    fetch::set_proxy(forward, https_proxy)
+    check(
+      fetch::text(ok(fetch::send(w, forward), "HTTPS forward proxy")) == "GET http://http-origin.invalid/probe auth=Basic dTpw",
+      "HTTPS proxy receives the absolute request target and credentials over TLS",
+    )
+    let nested = direct("GET", target)
+    fetch::set_proxy(nested, https_proxy)
+    let err = fails(fetch::send(w, nested), fetch::ErrorKind::Proxy, "HTTPS origin through HTTPS proxy")
+    check(err.contains("nested TLS"), "nested TLS diagnostic")
+  }
+  let after = open_fds(w)
+  check(before < 0 || after <= before, "proxy descriptors " + before.to_string() + " -> " + after.to_string())
+}
+
 // ---------------------------------------------------------------- system proxy
+
+fn proxy_resolution(w : World, url : String) -> String {
+  match fetch::resolve_system_proxy(w, url) {
+    Ok(Some(u)) => u.scheme + "://" + u.host + ":" + u.port.to_string()
+    Ok(None) => "direct"
+    Err(e) => "error " + fetch::kind_name(e.kind)
+  }
+}
 
 /// `use_system_proxy`: the environment decides when it speaks for the URL;
 /// on Linux there is no system setting, so without the variables it connects
@@ -1955,6 +2091,17 @@ fn abort_cases(w : World, base : String, base2 : String, tls_port : Int, dir : S
 fn system_proxy_cases(w : World, base : String, proxy_port : Int, hits : AtomicInt) -> Unit {
   let target = "http://sysproxy.example/x"
   check(os::env_set(w, "http_proxy", "http://127.0.0.1:" + proxy_port.to_string()) is Ok(_), "set http_proxy")
+  check(proxy_resolution(w, target) == "http://127.0.0.1:" + proxy_port.to_string(), "resolve_system_proxy http_proxy")
+  check(os::env_set(w, "https_proxy", "https://secure-proxy.test") is Ok(_), "set https_proxy")
+  check(os::env_set(w, "all_proxy", "socks5h://fallback.test") is Ok(_), "set all_proxy")
+  check(proxy_resolution(w, "https://sysproxy.example/x") == "https://secure-proxy.test:443", "resolve_system_proxy https_proxy")
+  check(os::env_unset(w, "https_proxy") is Ok(_), "unset https_proxy")
+  check(proxy_resolution(w, "https://sysproxy.example/x") == "socks5h://fallback.test:1080", "resolve_system_proxy all_proxy")
+  check(os::env_set(w, "no_proxy", "sysproxy.example") is Ok(_), "set no_proxy")
+  check(proxy_resolution(w, target) == "direct", "resolve_system_proxy no_proxy")
+  check(proxy_resolution(w, "invalid") == "error invalid_url", "resolve_system_proxy invalid URL")
+  check(os::env_unset(w, "no_proxy") is Ok(_), "unset no_proxy")
+  check(os::env_unset(w, "all_proxy") is Ok(_), "unset all_proxy")
   let before = hits.load()
   let r = fetch::request("GET", target)
   fetch::use_system_proxy(r)
@@ -2019,6 +2166,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     redirects(w, base, base2)
     timeouts(w, base, ps, pg, silent_closed, garbage_closed)
     proxies(w, base, pp, tls_port, hits)
+    additional_proxy_cases(w, base, p1, tls_port)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
     stream_head(w, base)

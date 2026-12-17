@@ -1,0 +1,130 @@
+///| SOCKS5 CONNECT (RFC 1928) and username/password authentication (RFC 1929).
+
+import "net"
+
+/// Reads exactly a SOCKS5 field. Limiting each recv keeps subsequent
+/// tunnel bytes on the socket for the HTTP or TLS reader.
+fn socks_read(w : World, p : Plain, len : Int, d : Deadline) -> Result[String, FetchError] {
+  let b = p.rbuf
+  b.reset()
+  let mut left = len
+  while left > 0 {
+    if remaining_ms(d) == 0 {
+      return Err(total_expired(d))
+    }
+    match net::tcp_read_nb_result(w, p.fd, b, left) {
+      net::IoResult::Bytes(n) => left = left - n
+      net::IoResult::WouldBlock => {
+        let (ms, idle) = read_budget(d)?
+        match plain_wait(w, p, ms, d) {
+          net::WaitResult::Ready(_) => ()
+          net::WaitResult::Timeout => return Err(read_timed_out(d, idle))
+          net::WaitResult::Error => return Err(ferr(ErrorKind::Proxy, "SOCKS5 socket poll failed"))
+        }
+      }
+      net::IoResult::Eof => return Err(ferr(ErrorKind::Proxy, "truncated SOCKS5 reply"))
+      net::IoResult::Error => return Err(ferr(ErrorKind::Proxy, "SOCKS5 socket read failed"))
+    }
+  }
+  if remaining_ms(d) == 0 {
+    return Err(total_expired(d))
+  }
+  Ok(b.to_string())
+}
+
+fn socks_write(w : World, p : Plain, packet : String, d : Deadline) -> Result[Unit, FetchError] {
+  if remaining_ms(d) == 0 {
+    return Err(total_expired(d))
+  }
+  match plain_write(w, p, packet, Bytes::new(0), d) {
+    Err(e) if e.kind == ErrorKind::Io => Err(FetchError::{ ..e, kind: ErrorKind::Proxy })
+    r => r
+  }
+}
+
+fn socks_auth(w : World, p : Plain, proxy : Url, d : Deadline) -> Result[Unit, FetchError] {
+  let user = proxy.username.length()
+  let pass = proxy.password.length()
+  if user < 1 || user > 255 || pass < 1 || pass > 255 {
+    return Err(ferr(ErrorKind::Proxy, "SOCKS5 username and password must each contain 1 to 255 bytes"))
+  }
+  let b = StringBuilder()
+  b.write_byte(b'\x01')
+  b.write_byte(user.to_byte())
+  b.write_string(proxy.username)
+  b.write_byte(pass.to_byte())
+  b.write_string(proxy.password)
+  socks_write(w, p, b.to_string(), d)?
+  let reply = socks_read(w, p, 2, d)?
+  if reply != "\x01\x00" {
+    return Err(ferr(ErrorKind::Proxy, "SOCKS5 username/password authentication failed"))
+  }
+  Ok(())
+}
+
+fn socks_target(u : Url) -> Result[String, FetchError] {
+  let b = StringBuilder()
+  b.write_string("\x05\x01\x00") // version, CONNECT, reserved
+  if parse_ipv4(u.host) is Some(ip) {
+    b.write_byte(b'\x01')
+    let mut shift = 24
+    while shift >= 0 {
+      b.write_byte(((ip >> shift) & 255L).to_int().to_byte())
+      shift = shift - 8
+    }
+  } else if u.host.contains(":") {
+    let groups = match parse_ipv6(u.host) {
+      Some(xs) => xs
+      None => return Err(ferr(ErrorKind::InvalidUrl, "invalid SOCKS5 destination IPv6 literal"))
+    }
+    b.write_byte(b'\x04')
+    for g in groups {
+      b.write_byte((g >> 8).to_byte())
+      b.write_byte((g & 255).to_byte())
+    }
+  } else {
+    // The URL parser bounds DNS names to 253 bytes. Both schemes pass
+    // the name to the proxy so it can resolve private names itself.
+    b.write_byte(b'\x03')
+    b.write_byte(u.host.length().to_byte())
+    b.write_string(u.host)
+  }
+  b.write_byte((u.port >> 8).to_byte())
+  b.write_byte((u.port & 255).to_byte())
+  Ok(b.to_string())
+}
+
+fn socks_connect(w : World, p : Plain, u : Url, proxy : Url, d : Deadline) -> Result[Unit, FetchError] {
+  let target = socks_target(u)?
+  let greeting = if proxy.has_userinfo { "\x05\x02\x02\x00" } else { "\x05\x01\x00" }
+  socks_write(w, p, greeting, d)?
+  let method = socks_read(w, p, 2, d)?
+  if method == "\x05\x02" && proxy.has_userinfo {
+    socks_auth(w, p, proxy, d)?
+  } else if method != "\x05\x00" {
+    return Err(ferr(ErrorKind::Proxy, "SOCKS5 proxy did not select an offered authentication method"))
+  }
+  socks_write(w, p, target, d)?
+  let reply = socks_read(w, p, 4, d)?
+  if reply.code_unit_at(0) != 5 || reply.code_unit_at(2) != 0 {
+    return Err(ferr(ErrorKind::Proxy, "invalid SOCKS5 CONNECT reply"))
+  }
+  let status = reply.code_unit_at(1)
+  if status != 0 {
+    return Err(ferr(ErrorKind::Proxy, "SOCKS5 CONNECT refused (reply " + status.to_string() + ")"))
+  }
+  let addr_len = match reply.code_unit_at(3) {
+    1 => 4
+    3 => {
+      let n = socks_read(w, p, 1, d)?
+      if n.code_unit_at(0) == 0 {
+        return Err(ferr(ErrorKind::Proxy, "empty SOCKS5 bound domain"))
+      }
+      n.code_unit_at(0)
+    }
+    4 => 16
+    _ => return Err(ferr(ErrorKind::Proxy, "invalid SOCKS5 bound address type"))
+  }
+  let _ = socks_read(w, p, addr_len + 2, d)?
+  Ok(())
+}

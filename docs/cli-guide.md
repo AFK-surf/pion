@@ -506,7 +506,7 @@ The other benchmark numbers are in §2 (the `argp` sentence, from [`benchmarks/r
 | Pseudo-terminal | `proc::pty_spawn`, `pty_read`, `pty_write`, `pty_resize` |
 | Signals in this process | `os::signal_notify`, `os::install_terminate_handler`, `os::terminated_signal` |
 | HTTP(S) request | `fetch::get`, `fetch::request` + `fetch::send` |
-| Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets one |
+| Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets an HTTP, HTTPS, SOCKS5 or SOCKS5h proxy, `fetch::use_system_proxy` adds OS settings, and `fetch::resolve_system_proxy` returns the selection |
 | Large body, download | `fetch::send_stream`, `fetch::download` |
 | Compressed transfer (gzip) | `fetch::accept_gzip(req, max)`; for large data, `Accept-Encoding` of your own and `flate` (registry) `gzip_decompress_with_limit` (§6) |
 | TCP with a deadline | `dial::tcp_connect_timeout` |
