@@ -127,8 +127,8 @@ check_run() { # $1 label, $2 output
   fi
   echo "[PASS] $1 execution"
 }
-same_text() { # $1 obj a, $2 obj b, $3 label
-  python3 -I "$HERE/matrix.py" text "$1" "$TMP_DIR/a.bin"
+same_text() { # $1 obj a, $2 obj b, $3 label[, $4 text-nobti: a's text without its ELF bti c words]
+  python3 -I "$HERE/matrix.py" "${4:-text}" "$1" "$TMP_DIR/a.bin"
   python3 -I "$HERE/matrix.py" text "$2" "$TMP_DIR/b.bin"
   if ! cmp -s "$TMP_DIR/a.bin" "$TMP_DIR/b.bin"; then
     echo "FAIL: $3: executable bytes differ ($(wc -c < "$TMP_DIR/a.bin") vs $(wc -c < "$TMP_DIR/b.bin") B)" >&2
@@ -216,7 +216,7 @@ if [ "$ELF_CLANG" = 1 ]; then
   echo "[PASS] clang aarch64-linux-gnu: $NMATRIX + 17 negative ldur/stur words"
   if [ -n "$APPLE_AS" ]; then
     for c in matrix consts; do
-      same_text "$TMP_DIR/${c}_elf.o" "$TMP_DIR/${c}_obj.o" "$c: Linux ARM64 ELF text vs Mach-O --obj"
+      same_text "$TMP_DIR/${c}_elf.o" "$TMP_DIR/${c}_obj.o" "$c: Linux ARM64 ELF text vs Mach-O --obj" text-nobti
     done
   fi
 else

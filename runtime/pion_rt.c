@@ -2637,6 +2637,40 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     }
 }
 
+/* RC entry stubs (ARM64 outside Windows): the compiler turns `mov x0, xN;
+ * bl pion_rc_{dec,inc}` into `bl pion_rc_{dec,inc}_xN` (vendor/qbe/arm64,
+ * arm64_rcstub), one instruction less per call site. Each stub is its own
+ * section (ELF) or atom (Mach-O), so a program links only the ones it calls.
+ * They are hidden: a call never goes through a PLT entry, whose lazy binding
+ * (glibc saves x0-x9 only) would clobber x10-x15 before the stub reads xN. */
+#if defined(__aarch64__) && !defined(_WIN32)
+#ifdef __APPLE__
+#define PION_RCSTUB(op, n) \
+    ".p2align 2\n.globl _pion_rc_" #op "_x" #n "\n.private_extern _pion_rc_" #op "_x" #n "\n" \
+    "_pion_rc_" #op "_x" #n ":\n" \
+    "mov x0, x" #n "\nb _pion_rc_" #op "\n"
+#define PION_RCSTUBS_BEGIN ".text\n"
+#define PION_RCSTUBS_END ""
+#else
+#define PION_RCSTUB(op, n) \
+    ".section .text.pion_rc_" #op "_x" #n ",\"ax\",%progbits\n.p2align 2\n" \
+    ".globl pion_rc_" #op "_x" #n "\n.hidden pion_rc_" #op "_x" #n "\n" \
+    ".type pion_rc_" #op "_x" #n ", %function\n" \
+    "pion_rc_" #op "_x" #n ":\nmov x0, x" #n "\nb pion_rc_" #op "\n" \
+    ".size pion_rc_" #op "_x" #n ", 8\n"
+#define PION_RCSTUBS_BEGIN ".pushsection .text\n"
+#define PION_RCSTUBS_END ".popsection\n"
+#endif
+#define PION_RCSTUB2(n) PION_RCSTUB(dec, n) PION_RCSTUB(inc, n)
+__asm__(PION_RCSTUBS_BEGIN
+    PION_RCSTUB2(1) PION_RCSTUB2(2) PION_RCSTUB2(3) PION_RCSTUB2(4) PION_RCSTUB2(5)
+    PION_RCSTUB2(6) PION_RCSTUB2(7) PION_RCSTUB2(8) PION_RCSTUB2(9) PION_RCSTUB2(10)
+    PION_RCSTUB2(11) PION_RCSTUB2(12) PION_RCSTUB2(13) PION_RCSTUB2(14) PION_RCSTUB2(15)
+    PION_RCSTUB2(19) PION_RCSTUB2(20) PION_RCSTUB2(21) PION_RCSTUB2(22) PION_RCSTUB2(23)
+    PION_RCSTUB2(24) PION_RCSTUB2(25) PION_RCSTUB2(26) PION_RCSTUB2(27) PION_RCSTUB2(28)
+    PION_RCSTUBS_END);
+#endif
+
 static PION_NOINLINE PION_HOT void pion_rc_mask(void *base, uint64_t mask, int is_dec) {
     if (!base || !mask) return;
     void **slots = (void **)base;

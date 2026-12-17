@@ -2652,6 +2652,20 @@ me_tailplan(Fn *fn, TailPlan *tp)
 	qbe_tailplan(fn, tp, &tc);
 }
 
+/* bl / b (op) to a symbol by name, with its 26-bit branch relocation. */
+static void
+me_branch_sym(char *name, uint32_t op, uint32_t rtype)
+{
+	if (M.layout_only) {
+		emit_u32(0);
+		return;
+	}
+	uint32_t sym = sym_ref_qbe(name, "");
+	uint32_t pc = text_pos();
+	emit_u32(op);
+	sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1, rtype);
+}
+
 static int
 arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan *tp)
 {
@@ -2665,8 +2679,9 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 		me_winprologue(&e);
 	} else {
 		e.frameless = arm64_frameless(fn, e.frame, tp);
-		/* hint #34 (bti c) */
-		emit_u32(0xd503245fu);
+		/* hint #34 (bti c): ELF only, Apple platforms never enforce BTI */
+		if (M.obj_fmt == OBJ_ELF)
+			emit_u32(0xd503245fu);
 	}
 	if (M.obj_fmt != OBJ_COFF && !e.frameless) {
 		if (e.fn->vararg && M.obj_fmt == OBJ_ELF) {
@@ -2728,6 +2743,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 	if (!jtbl_base || !jtbl_has_base)
 		die("out of memory");
 
+	Ins *carry = 0;
 	for (Blk *b = fn->start; b; b = b->link) {
 		uint64_t live_out = gpr_out[b->id];
 		Ins *cbz_ins = me_can_fuse_cbz(b, fn);
@@ -2741,6 +2757,11 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			tbz = cbz_ins != 0;
 		}
 		Ins *tail = tp->tc ? tp->tc[b->id] : 0;
+		/* a move carried in from the block falling into this one */
+		Ins *mov64 = b->npred > 1 ? 0 : carry, *rccall = 0;
+		char rcstub[24], tailstub[24];
+		tailstub[0] = 0;
+		carry = 0;
 		blk_off[b->id] = text_pos();
 		if (tp->dead && tp->dead[b->id])
 			continue; /* empty return block only tail calls led to */
@@ -2748,6 +2769,30 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			if (i == cbz_ins || i == flag_ins || i == tail) {
 				last_w32 = -1;
 				continue;
+			}
+			if (i == rccall) {
+				/* the call whose argument move went: its register's stub */
+				me_branch_sym(rcstub, 0x94000000u,
+					M.obj_fmt == OBJ_ELF ? R_AARCH64_CALL26 : ARM64_RELOC_BRANCH26);
+				last_w32 = -1;
+				rccall = 0;
+				continue;
+			}
+			if (arm64_moveback(b->ins, i, mov64)) {
+				last_w32 = me_w32_def_reg(i, last_w32);
+				continue;
+			}
+			if (M.obj_fmt != OBJ_COFF) {
+				Ins *rc = arm64_rcstub(fn, i, &b->ins[b->nins], tail,
+					e.frameless, rcstub);
+				if (rc) {
+					if (rc == tail)
+						strcpy(tailstub, rcstub);
+					else
+						rccall = rc;
+					last_w32 = me_w32_def_reg(i, last_w32);
+					continue;
+				}
 			}
 			if (i->op == Oextuw && req(i->to, i->arg[0])
 			&& isreg(i->to) && i->to.val == last_w32)
@@ -2991,21 +3036,16 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			Ins tmp = *i;
 			me_emitins(&tmp, &e);
 			last_w32 = next_w32;
+			if (i->op != Onop && i->op != Odbgloc)
+				mov64 = arm64_gpcopy(i) ? i : 0;
 		}
 
 		if (tail) {
 			/* direct tail call: pop the frame, then jump */
 			me_epilogue(&e);
-			if (M.layout_only) {
-				emit_u32(0);
-				continue;
-			}
-			uint32_t sym = sym_ref_qbe(str(fn->con[tail->arg[0].val].sym.id), "");
-			uint32_t pc = text_pos();
-			emit_u32(0x14000000u); /* b sym */
-			sec_add_reloc(M.cur_text_sec, (int32_t)pc, sym, 1, 2, 1,
-				M.obj_fmt == OBJ_ELF ? R_AARCH64_JUMP26 :
-				ARM64_RELOC_BRANCH26);
+			me_branch_sym(tailstub[0] ? tailstub : str(fn->con[tail->arg[0].val].sym.id),
+				0x14000000u, /* b sym */
+				M.obj_fmt == OBJ_ELF ? R_AARCH64_JUMP26 : ARM64_RELOC_BRANCH26);
 			continue;
 		}
 		switch (b->jmp.type) {
@@ -3036,7 +3076,8 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			if (b->s1 != b->link) {
 				me_add_fixup(&e, text_pos(), b->s1->id, 0x14000000u, 26);
 				emit_u32(0x14000000u); /* b placeholder */
-			}
+			} else
+				carry = arm64_lastcopy(b->ins, &b->ins[b->nins], mov64);
 			break;
 		}
 		case Jjtbl: {

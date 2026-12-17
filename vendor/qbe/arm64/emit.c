@@ -1260,6 +1260,103 @@ arm64_tbz_ins(Blk *b, Fn *fn, uint *bit)
 	return 0;
 }
 
+/* A 64-bit move between two general registers (x0-x28): what
+ * `mov xA, xB` emits for an Ocopy of class l. */
+int
+arm64_gpcopy(Ins *i)
+{
+	return i->op == Ocopy && i->cls == Kl
+		&& isreg(i->to) && isreg(i->arg[0])
+		&& i->to.val != i->arg[0].val
+		&& i->to.val >= R0 && i->to.val <= R28
+		&& i->arg[0].val >= R0 && i->arg[0].val <= R28;
+}
+
+/* prev if it is the last real instruction (Onop / Odbgloc aside) before
+ * end in [start, end), or if there is none there (prev then came before
+ * start, in the block this one falls into); else 0. */
+Ins *
+arm64_lastcopy(Ins *start, Ins *end, Ins *prev)
+{
+	Ins *p;
+
+	for (p = end; p > start;) {
+		--p;
+		if (p->op == Onop || p->op == Odbgloc)
+			continue;
+		return p == prev ? prev : 0;
+	}
+	return prev;
+}
+
+/* Is i the move back of the move just emitted (`mov xA, xB` then
+ * `mov xB, xA`)? prev is the last instruction emitted on its own as a
+ * 64-bit register move, 0 if none: one of this block, or the last of the
+ * block that falls into this one when this one has no other predecessor
+ * (no label in between). It must be the real instruction right before i
+ * (none but Onop / Odbgloc between), so a label, a branch, a fused pair,
+ * a skipped compare or any other instruction between the two keeps the
+ * second move. xB already holds that value in all 64 bits, so the second
+ * move changes nothing; class w moves (which clear bits 32-63) never take
+ * part. Text asm and --obj agree. */
+int
+arm64_moveback(Ins *start, Ins *i, Ins *prev)
+{
+	if (!prev || !arm64_gpcopy(i))
+		return 0;
+	prev = arm64_lastcopy(start, i, prev);
+	return prev
+		&& i->to.val == prev->arg[0].val
+		&& i->arg[0].val == prev->to.val;
+}
+
+/* The registers with an RC entry stub in the runtime (runtime/pion_rt.c,
+ * ARM64 outside Windows): pion_rc_{dec,inc}_xN moves xN into x0 and
+ * branches to pion_rc_{dec,inc}. Never x16 / x17 (a linker veneer may
+ * clobber them on the way), x18 (platform) or x30 (bl writes it). */
+#define ARM64_RCSTUB_REGS \
+	(((BIT(R15 - R1 + 1) - 1) << R1) | ((BIT(R28 - R19 + 1) - 1) << R19))
+
+/* `mov x0, xN` and a direct call of pion_rc_dec / pion_rc_inc as the
+ * next real instruction (only Onop / Odbgloc between): the move goes
+ * and the call goes to the stub of xN. Returns the call and writes the
+ * stub's name (buf, 24 bytes), or 0. A tail call (the block's tail)
+ * reaches the stub after the epilogue, which reloads the callee-saved
+ * registers this function saved: a stub of one of those would read the
+ * caller's value, so a tail call with a frame takes none of them. The
+ * caller checks the target (never Windows: its unwind codes describe
+ * every call site). */
+Ins *
+arm64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, int frameless, char *buf)
+{
+	Ins *j;
+	Con *c;
+	char *s;
+	int r, *pr;
+
+	if (!arm64_gpcopy(i) || i->to.val != R0)
+		return 0;
+	r = i->arg[0].val;
+	if (!(ARM64_RCSTUB_REGS & BIT(r)))
+		return 0;
+	for (j = i + 1; j < end && (j->op == Onop || j->op == Odbgloc); j++)
+		;
+	if (j == end || j->op != Ocall || rtype(j->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[j->arg[0].val];
+	if (c->type != CAddr || (c->sym.type & SThr) || c->bits.i)
+		return 0;
+	s = str(c->sym.id);
+	if (strcmp(s, "pion_rc_dec") != 0 && strcmp(s, "pion_rc_inc") != 0)
+		return 0;
+	if (j == tail && !frameless)
+		for (pr = arm64_rclob; *pr >= 0; pr++)
+			if (*pr == r && (fn->reg & BIT(r)))
+				return 0;
+	sprintf(buf, "%s_x%d", s, r - R0);
+	return j;
+}
+
 /* Which candidate blocks may branch with tbz / tbnz (plan[b->id]), the
  * same in text asm and --obj. The branch reaches +-32 KiB. A candidate
  * starts in when a layout counting 4 bytes per instruction and per block
@@ -1464,6 +1561,7 @@ arm64_emitfn(Fn *fn, FILE *out)
 	TailCost tc;
 	uchar *tbzp;
 	uint64_t est;
+	Ins *carry = 0;
 
 	e = &(E){.f = out, .fn = fn};
 	uint64_t *gpr_out = arm64_compute_gpr_out(fn);
@@ -1492,7 +1590,10 @@ arm64_emitfn(Fn *fn, FILE *out)
 	arm64_tailcost(fn, e->frame, &tc);
 	qbe_tailplan(fn, &tp, &tc);
 	e->frameless = arm64_frameless(fn, e->frame, &tp);
-	fputs("\thint\t#34\n", e->f);
+	/* bti c: Linux enforces BTI on the pages of a binary marked for it;
+	 * Apple platforms never do, so their functions start without it */
+	if (!T.apple)
+		fputs("\thint\t#34\n", e->f);
 	if (e->frameless)
 		goto Body;
 
@@ -1575,6 +1676,11 @@ Body:
 			tbz = cbz_ins != 0;
 		}
 		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		/* a move carried in from the block falling into this one */
+		Ins *mov64 = b->npred > 1 ? 0 : carry, *rccall = 0;
+		char rcstub[24], tailstub[24];
+		tailstub[0] = 0;
+		carry = 0;
 		if (tp.dead && tp.dead[b->id]) {
 			/* empty return block only tail calls led to */
 			lbl = 1;
@@ -1586,6 +1692,29 @@ Body:
 			if (i == cbz_ins || i == flag_ins || i == tail) {
 				last_w32 = -1;
 				continue;
+			}
+			if (i == rccall) {
+				/* the call whose argument move went: its register's stub */
+				fprintf(e->f, "\tbl\t%s%s\n", T.assym, rcstub);
+				last_w32 = -1;
+				rccall = 0;
+				continue;
+			}
+			if (arm64_moveback(b->ins, i, mov64)) {
+				last_w32 = w32_def_reg(i, last_w32);
+				continue;
+			}
+			if (!T.windows) {
+				Ins *rc = arm64_rcstub(fn, i, &b->ins[b->nins], tail,
+					e->frameless, rcstub);
+				if (rc) {
+					if (rc == tail)
+						strcpy(tailstub, rcstub);
+					else
+						rccall = rc;
+					last_w32 = w32_def_reg(i, last_w32);
+					continue;
+				}
 			}
 			if (i->op == Oextuw && req(i->to, i->arg[0])
 			&& isreg(i->to) && i->to.val == last_w32)
@@ -1797,12 +1926,16 @@ Body:
 			Ins tmp = *i;
 			emitins(&tmp, e);
 			last_w32 = next_w32;
+			if (i->op != Onop && i->op != Odbgloc)
+				mov64 = arm64_gpcopy(i) ? i : 0;
 		}
 		lbl = 1;
 		if (tail) {
 			/* direct tail call: pop the frame, then jump */
 			char *l = str(fn->con[tail->arg[0].val].sym.id);
 			epilogue(e);
+			if (tailstub[0])
+				l = tailstub;
 			fprintf(e->f, "\tb\t%s%s\n",
 				l[0] == '"' ? "" : T.assym, l);
 			continue;
@@ -1836,8 +1969,10 @@ Body:
 					"\tb\t%s%d\n",
 					T.asloc, id0+b->s1->id
 				);
-			else
+			else {
 				lbl = 0;
+				carry = arm64_lastcopy(b->ins, &b->ins[b->nins], mov64);
+			}
 			break;
 		}
 		case Jjtbl:

@@ -43,6 +43,10 @@ uint64_t arm64_est_fn_bytes(Fn *);
 Ins *arm64_tbz_ins(Blk *, Fn *, uint *);
 uchar *arm64_tbz_plan(Fn *);
 int arm64_macho_settle(Fn *, uint64_t *, uchar *);
+int arm64_gpcopy(Ins *);
+Ins *arm64_lastcopy(Ins *, Ins *, Ins *);
+int arm64_moveback(Ins *, Ins *, Ins *);
+Ins *arm64_rcstub(Fn *, Ins *, Ins *, Ins *, int, char *);
 
 /* Can fn run without a frame once every call is a tail call? (emit.c and
  * macho.c agree byte for byte): no stack slot, no callee-saved register
