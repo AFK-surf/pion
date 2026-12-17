@@ -24198,3 +24198,64 @@ test "binary writes mirror Bytes reads and reject immutable and view receivers" 
     assert_true(err.contains("E_TYPE_MISMATCH"), err)
   }
 }
+
+///|
+test "is_empty on Map, String, StringBuilder and FixedArray" {
+  let ok_src =
+    #|pub fn f(m : Map[String, Int], s : String, fa : FixedArray[Int]) -> Bool {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(s)
+    #|  let a : Bool = m.is_empty()
+    #|  let b : Bool = s.is_empty() || "".is_empty() || s.slice(0, 0).is_empty()
+    #|  let c : Bool = sb.is_empty()
+    #|  let d : Bool = fa.is_empty()
+    #|  a && b && c && d
+    #|}
+    #|pub fn pending() -> Int {
+    #|  let m = Map()
+    #|  let _ = m.is_empty()
+    #|  m.set("k", 1)
+    #|  m.length()
+    #|}
+    #|pub fn locked(mx : Mutex[Map[String, Int]], ms : Mutex[StringBuilder], mf : Mutex[FixedArray[Int]]) -> Bool {
+    #|  mx.with_lock(fn(m : Map[String, Int]) -> Bool { m.is_empty() }) &&
+    #|    ms.with_lock(fn(sb : StringBuilder) -> Bool { sb.is_empty() }) &&
+    #|    mf.with_lock(fn(fa : FixedArray[Int]) -> Bool { fa.is_empty() })
+    #|}
+  let (ok, json, _) = check_one(ok_src)
+  assert_true(ok, "is_empty on Map/String/StringBuilder/FixedArray must check clean: " + json)
+
+  // `.is_empty()` keeps a unique local unique, so it may still be moved into `spawn`.
+  let unique_src =
+    #|pub fn f(w : World) -> Unit {
+    #|  let m : Map[String, Int] = Map([])
+    #|  let sb = StringBuilder()
+    #|  let fa : FixedArray[Int] = FixedArray::make(2, 0)
+    #|  let e = m.is_empty() && sb.is_empty() && fa.is_empty()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let m2 = move m
+    #|      let sb2 = move sb
+    #|      let fa2 = move fa
+    #|      m2.set("k", 1)
+    #|      sb2.write_string("x")
+    #|      fa2[0] = 1
+    #|    })
+    #|  })
+    #|  ignore(e)
+    #|}
+  let (ok_u, json_u, _) = check_one(unique_src)
+  assert_true(ok_u, "is_empty must preserve receiver uniqueness: " + json_u)
+
+  let bad_cases : Array[String] = [
+    "pub fn f(m : Map[String, Int]) -> Bool { m.is_empty(1) }",
+    "pub fn f(s : String) -> Bool { s.is_empty(1) }",
+    "pub fn f() -> Bool { let sb = StringBuilder(); sb.is_empty(1) }",
+    "pub fn f(fa : FixedArray[Int]) -> Bool { fa.is_empty(1) }",
+    "pub fn f(m : Map[String, Int]) -> Int { m.is_empty() }",
+  ]
+  for src in bad_cases {
+    let (ok_b, json_b, _) = check_one(src)
+    assert_true(!ok_b, "expected error: " + src + " " + json_b)
+  }
+}

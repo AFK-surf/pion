@@ -1817,6 +1817,7 @@ A runtime built as one object (`pionc`'s MSVC runtime object) compiles them into
 - `void    pion_arr_truncate(void *a, int64_t new_len);` (`arr.truncate(new_len : Int) -> Unit`;
   no-op if `new_len >= len`, clamps `< 0` to `0`, releases RC elements in `[new_len..old_len)` for both 8B object arrays and flat inline RC struct arrays before setting `len = new_len`)
 - `Array::is_empty() -> Bool` (inline `arr.length() == 0`, 0-byte runtime)
+- `FixedArray::is_empty()`, `String::is_empty()`, `StringBuilder::is_empty()` and `Map::is_empty()` `-> Bool` (the same inline `length() == 0` load of the `len` word at offset 0, 0-byte runtime)
 - `void    pion_arr_reverse(void *a);` (`arr.reverse() -> Unit`;
   in-place reverse for arrays with `elem_stride <= 64`, i.e. 8B/1B/4B elements and 2..=8-field flat structs;
   flat inline struct arrays with `elem_stride > 64` (`9..=16` fields) are lowered inline by the compiler via word-wise swaps and must not call `pion_arr_reverse`)

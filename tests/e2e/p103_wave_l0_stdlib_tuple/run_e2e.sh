@@ -302,11 +302,50 @@ fn test_lnot() -> String {
     "," + ul0.to_string() + "," + ulm.to_string()
 }
 
+fn test_builtin_is_empty() -> String {
+  // Map / String / StringBuilder / FixedArray `.is_empty()`: inline `len == 0`, no runtime call.
+  let m : Map[String, Array[Int]] = Map([])
+  let m0 = m.is_empty()
+  m.set(mk_str("k", 1), [1, 2])
+  let m1 = m.is_empty()
+  m.remove(mk_str("k", 1))
+  let m2 = m.is_empty()
+  m.set(mk_str("k", 2), [3])
+  m.set(mk_str("k", 3), [4])
+  m.clear()
+  let m3 = m.is_empty()
+  let mi : Map[Int, Int] = Map([])
+  mi.set(7, 8)
+  let m4 = mi.is_empty()
+  let e = ""
+  let a = "abc"
+  let u = "é"
+  let cat = e + mk_str("x", 0)
+  let sl = a.slice(1, 1)
+  let sl2 = cat.slice(0, 1)
+  let s_out = e.is_empty().to_string() + "," + a.is_empty().to_string() + "," + u.is_empty().to_string() + "," +
+    cat.is_empty().to_string() + "," + sl.is_empty().to_string() + "," + sl2.is_empty().to_string() + "," + (e + e).is_empty().to_string()
+  let sb = StringBuilder()
+  let b0 = sb.is_empty()
+  sb.write_string(mk_str("w", 5))
+  let b1 = sb.is_empty()
+  sb.reset()
+  let b2 = sb.is_empty()
+  sb.write_string("")
+  let b3 = sb.is_empty()
+  let f0 : FixedArray[Int] = FixedArray::make(0, 0)
+  let f1 : FixedArray[String] = FixedArray::make(2, mk_str("f", 1))
+  "empty=" + m0.to_string() + "," + m1.to_string() + "," + m2.to_string() + "," + m3.to_string() + "," + m4.to_string() +
+    " s=" + s_out + " sb=" + b0.to_string() + "," + b1.to_string() + "," + b2.to_string() + "," + b3.to_string() +
+    " fa=" + f0.is_empty().to_string() + "," + f1.is_empty().to_string()
+}
+
 pub fn main(world : World) -> Int {
   io_println(world, test_nested_tuple_patterns())
   io_println(world, test_array_is_empty_truncate())
   io_println(world, test_double_methods_and_hash())
   io_println(world, test_lnot())
+  io_println(world, test_builtin_is_empty())
   0
 }
 EOF
@@ -322,6 +361,7 @@ WANT_CMP="0------+0-----++00---++00---++++0--+++++0-++++++0"
 printf '%s\n' "$OUT_REL" | grep -q "^rc=856 nest=35,7,22,50 lit=105205305400 ifwl=49,10,77,69 pipe=10,10,3,6$"
 printf '%s\n' "$OUT_REL" | grep -q "^i=true,false,4,2,30,true,99 c=1,1,2,7,2,2,1,true rc=880$"
 printf '%s\n' "$OUT_REL" | grep -q "^nan=true,false,false,false,false,false bits=-9223372036854775808,0,4607182418800017408,true cmp=${WANT_CMP} map=11,22,1,false,44,55,66,1,77,1,99,1$"
+printf '%s\n' "$OUT_REL" | grep -q "^empty=true,false,true,true,false s=true,false,false,false,true,false,true sb=true,false,true,true fa=true,false$"
 printf '%s\n' "$OUT_REL" | grep -q "^lnot=-1,0,-305419897,-1,0,-81985529216486896,4294967295,0,3989547399,18446744073709551615,0$"
 
 "$PIONC" build -o "$TMP_DIR/p103_dev" "$TMP_DIR/main.pion"
