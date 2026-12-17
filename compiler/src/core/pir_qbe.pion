@@ -48,6 +48,22 @@ struct PirRetEpi {
 }
 
 ///|
+/// A `mut` parameter: its name, caller-slot register `%pN` and type.
+struct PirMutParam {
+  name : String
+  preg : String
+  ty : Ty
+}
+
+///|
+/// An enclosing loop: `break` / `continue` targets and its RC scope depth.
+val struct PirLoopFrame {
+  brk : String
+  cont : String
+  scope_depth : Int
+}
+
+///|
 /// Per-function PIR -> QBE emission state.
 struct PirEmit {
   g : QbeGen
@@ -64,7 +80,7 @@ struct PirEmit {
   slot_tys : Map[String, Ty]
   rc_slot_zeros : StringBuilder
   rc_scopes : Array[Array[PirRcVar]]
-  loop_scope_depths : Array[Int]
+  loops : Array[PirLoopFrame]
   mut rc_slot_registered : Map[String, Bool]
   mut_param_set : Map[String, Bool]
   flat_elem_ptrs : Map[String, String]
@@ -80,16 +96,12 @@ struct PirEmit {
   mut bce_lin_env : Map[String, (String, Int64, Int64)]
   mut bce_iv : String
   mut bce_fn_cost : Int
-  loop_breaks : Array[String]
-  loop_conts : Array[String]
   mut hot_loop_depth : Int
   mut ret_slot : String
   ret_epis : Array[PirRetEpi]
   fn_span : Span
   mut var_aliases : Map[String, String]
-  mut_param_names : Array[String]
-  mut_param_pregs : Array[String]
-  mut_param_tys : Array[Ty]
+  mut_params : Array[PirMutParam]
   mut str_spans : Map[String, PirStrSpan]
 }
 
@@ -4875,9 +4887,10 @@ fn pir_emit_fallible_builtin(
 fn pir_emit_mut_param_writebacks(pe : PirEmit) -> Unit {
   let g = pe.g
   let mut i = 0
-  while i < pe.mut_param_names.length() {
-    let mname = pe.mut_param_names[i]
-    let mty = pe.mut_param_tys[i]
+  while i < pe.mut_params.length() {
+    let mp = pe.mut_params[i]
+    let mname = mp.name
+    let mty = mp.ty
     if pir_mut_param_is_direct(pe, i) { i = i + 1; continue }
     let cur_reg = if g.boxed_mut_vars.contains(mname) {
       let cv = pir_load_boxed_cell(pe, mname, mty)
@@ -4891,11 +4904,11 @@ fn pir_emit_mut_param_writebacks(pe : PirEmit) -> Unit {
     }
     let reg = qbe_coerce_val(g, qval(cur_reg, mty), mty)
     if pir_needs_rc(g, mty) {
-      let old = qbe_load_heap_slot(g, pe.mut_param_pregs[i], mty)
-      qbe_store_heap_slot(g, reg, pe.mut_param_pregs[i], mty)
+      let old = qbe_load_heap_slot(g, mp.preg, mty)
+      qbe_store_heap_slot(g, reg, mp.preg, mty)
       qbe_rc_dec(g, old, mty)
     } else {
-      qbe_store_heap_slot(g, reg, pe.mut_param_pregs[i], mty)
+      qbe_store_heap_slot(g, reg, mp.preg, mty)
     }
     i = i + 1
   }
@@ -6806,11 +6819,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       let mut_slot_abi_tys : Array[Ty] = []
       let res = match callee {
         CBuiltin("__pir_tco_continue") => {
-          if pe.loop_conts.length() > 0 {
-            if pe.loop_scope_depths.length() > 0 {
-              pir_emit_rc_drops_down_to_skip(pe, pe.loop_scope_depths[0], true, [])
-            }
-            qbe_emit_term2(g, "jmp ", pe.loop_conts[0])
+          if pe.loops.length() > 0 {
+            pir_emit_rc_drops_down_to_skip(pe, pe.loops[0].scope_depth, true, [])
+            qbe_emit_term2(g, "jmp ", pe.loops[0].cont)
           }
           return
         }
@@ -7218,20 +7229,16 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
     }
     LSLoop(body) => pir_emit_loop_stmt(pe, body, [], 0)
     LSBreak =>
-      if pe.loop_breaks.length() > 0 {
-        if pe.loop_scope_depths.length() > 0 {
-          let depth = pe.loop_scope_depths[pe.loop_scope_depths.length() - 1]
-          pir_emit_rc_drops_down_to_skip(pe, depth, true, [])
-        }
-        qbe_emit_term2(g, "jmp ", pe.loop_breaks[pe.loop_breaks.length() - 1])
+      if pe.loops.length() > 0 {
+        let lf = pe.loops[pe.loops.length() - 1]
+        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, [])
+        qbe_emit_term2(g, "jmp ", lf.brk)
       }
     LSContinue =>
-      if pe.loop_conts.length() > 0 {
-        if pe.loop_scope_depths.length() > 0 {
-          let depth = pe.loop_scope_depths[pe.loop_scope_depths.length() - 1]
-          pir_emit_rc_drops_down_to_skip(pe, depth, true, [])
-        }
-        qbe_emit_term2(g, "jmp ", pe.loop_conts[pe.loop_conts.length() - 1])
+      if pe.loops.length() > 0 {
+        let lf = pe.loops[pe.loops.length() - 1]
+        pir_emit_rc_drops_down_to_skip(pe, lf.scope_depth, true, [])
+        qbe_emit_term2(g, "jmp ", lf.cont)
       }
     LSReturn(e) =>
       if g.inline_ret_lbl.length() > 0 {
@@ -8441,17 +8448,13 @@ fn pir_emit_bce_loop_arm(
   let g = pe.g
   match wm.extra_cond_blk {
     Some(tb) => {
-      pe.loop_scope_depths.push(pe.rc_scopes.length())
-      pe.loop_conts.push(l_cond)
-      pe.loop_breaks.push(l_end)
+      pe.loops.push(PirLoopFrame::{ brk: l_end, cont: l_cond, scope_depth: pe.rc_scopes.length() })
       qbe_emit_lbl(g, l_entry)
       pir_emit_jnz_bool_opt(g, pir_emit_block(pe, tb, "", TBool, true), l_body, l_end)
       qbe_emit_lbl(g, l_body)
       let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
       if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
-      let _ = pe.loop_scope_depths.pop()
-      let _ = pe.loop_conts.pop()
-      let _ = pe.loop_breaks.pop()
+      let _ = pe.loops.pop()
       qbe_emit_lbl(g, l_cond)
       for st in wm.prefix { pir_emit_stmt(pe, st) }
       pir_emit_cond_branch(pe, lt_cond, l_entry, l_end)
@@ -8462,13 +8465,9 @@ fn pir_emit_bce_loop_arm(
         None => ()
       }
       qbe_emit_lbl(g, l_body)
-      pe.loop_scope_depths.push(pe.rc_scopes.length())
-      pe.loop_conts.push(l_cond)
-      pe.loop_breaks.push(l_end)
+      pe.loops.push(PirLoopFrame::{ brk: l_end, cont: l_cond, scope_depth: pe.rc_scopes.length() })
       let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
-      let _ = pe.loop_scope_depths.pop()
-      let _ = pe.loop_conts.pop()
-      let _ = pe.loop_breaks.pop()
+      let _ = pe.loops.pop()
       if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
       qbe_emit_lbl(g, l_cond)
       pir_emit_while_cond(pe, wm, l_body, l_end)
@@ -9149,13 +9148,9 @@ fn pir_try_emit_pair_read_loop(pe : PirEmit, body : LBlock) -> Bool {
     rest_stmts.push(body.stmts[ri])
     ri = ri + 1
   }
-  pe.loop_scope_depths.push(pe.rc_scopes.length())
-  pe.loop_conts.push(l_head)
-  pe.loop_breaks.push(l_exit)
+  pe.loops.push(PirLoopFrame::{ brk: l_exit, cont: l_head, scope_depth: pe.rc_scopes.length() })
   let _ = pir_emit_block(pe, LBlock::{ stmts: rest_stmts, tail: body.tail }, "", TUnit, false)
-  let _ = pe.loop_scope_depths.pop()
-  let _ = pe.loop_conts.pop()
-  let _ = pe.loop_breaks.pop()
+  let _ = pe.loops.pop()
   if !g.block_term {
     qbe_emit_term2(g, "jmp ", l_head)
   }
@@ -9197,13 +9192,9 @@ fn pir_emit_loop_stmt(
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth + 1
   }
-  pe.loop_scope_depths.push(pe.rc_scopes.length())
-  pe.loop_conts.push(l_head)
-  pe.loop_breaks.push(l_exit)
+  pe.loops.push(PirLoopFrame::{ brk: l_exit, cont: l_head, scope_depth: pe.rc_scopes.length() })
   let _ = pir_emit_block(pe, body, "", TUnit, false)
-  let _ = pe.loop_scope_depths.pop()
-  let _ = pe.loop_conts.pop()
-  let _ = pe.loop_breaks.pop()
+  let _ = pe.loops.pop()
   if is_hot {
     pe.hot_loop_depth = pe.hot_loop_depth - 1
   }
@@ -9250,17 +9241,13 @@ fn pir_try_emit_bottom_tested_while(
       qbe_emit_lbl(g, l_cond)
       pir_emit_while_cond(pe, wm, l_c2, l_exit)
       if is_hot { pe.hot_loop_depth = pe.hot_loop_depth + 1 }
-      pe.loop_scope_depths.push(pe.rc_scopes.length())
-      pe.loop_conts.push(l_cond)
-      pe.loop_breaks.push(l_exit)
+      pe.loops.push(PirLoopFrame::{ brk: l_exit, cont: l_cond, scope_depth: pe.rc_scopes.length() })
       qbe_emit_lbl(g, l_c2)
       pir_emit_jnz_bool_opt(g, pir_emit_block(pe, tb, "", TBool, true), l_body, l_exit)
       qbe_emit_lbl(g, l_body)
       let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
       if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
-      let _ = pe.loop_scope_depths.pop()
-      let _ = pe.loop_conts.pop()
-      let _ = pe.loop_breaks.pop()
+      let _ = pe.loops.pop()
       if is_hot { pe.hot_loop_depth = pe.hot_loop_depth - 1 }
       qbe_emit_lbl(g, l_exit)
       return true
@@ -9270,13 +9257,9 @@ fn pir_try_emit_bottom_tested_while(
   pir_emit_while_cond(pe, wm, l_body, l_exit)
   qbe_emit_lbl(g, l_body)
   if is_hot { pe.hot_loop_depth = pe.hot_loop_depth + 1 }
-  pe.loop_scope_depths.push(pe.rc_scopes.length())
-  pe.loop_conts.push(l_cond)
-  pe.loop_breaks.push(l_exit)
+  pe.loops.push(PirLoopFrame::{ brk: l_exit, cont: l_cond, scope_depth: pe.rc_scopes.length() })
   let _ = pir_emit_block(pe, wm.wbody, "", TUnit, false)
-  let _ = pe.loop_scope_depths.pop()
-  let _ = pe.loop_conts.pop()
-  let _ = pe.loop_breaks.pop()
+  let _ = pe.loops.pop()
   if is_hot { pe.hot_loop_depth = pe.hot_loop_depth - 1 }
   if !g.block_term { qbe_emit_term2(g, "jmp ", l_cond) }
   qbe_emit_lbl(g, l_cond)

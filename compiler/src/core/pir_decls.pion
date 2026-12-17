@@ -93,9 +93,7 @@ fn pir_new_emit(
   borrowed_mut_vars : Map[String, Bool],
   mut_param_set : Map[String, Bool],
   fn_span : Span,
-  mut_param_names : Array[String],
-  mut_param_pregs : Array[String],
-  mut_param_tys : Array[Ty],
+  mut_params : Array[PirMutParam],
 ) -> PirEmit {
   g.sret_res_pool = []
   let pe = PirEmit::{
@@ -103,16 +101,16 @@ fn pir_new_emit(
     noescape_local_clos: noesc_clos, noescape_local_aggs: noesc_aggs,
     mut_vars: mut_vars, borrowed_mut_vars: borrowed_mut_vars,
     ssa_vals: Map([]), slots: Map([]), slot_tys: Map([]),
-    rc_slot_zeros: StringBuilder(), rc_scopes: [], loop_scope_depths: [],
+    rc_slot_zeros: StringBuilder(), rc_scopes: [], loops: [],
     rc_slot_registered: Map([]), mut_param_set: mut_param_set,
     flat_elem_ptrs: Map([]), flat_field_vals: Map([]), pin_mut_fields: false,
     hoisted_arr_hdrs: Map([]), checked_arr_oob: Map([]), oob_lin_vars: Map([]),
     borrow_anchors: Map([]), pinned_borrow_anchors: Map([]), ephemeral_borrows: Map([]),
     bce_proven: Map([]), bce_lin_env: Map([]), bce_iv: "", bce_fn_cost: 0,
     str_spans: Map([]),
-    loop_breaks: [], loop_conts: [], hot_loop_depth: 0,
+    hot_loop_depth: 0,
     ret_slot: "", ret_epis: [], fn_span: fn_span, var_aliases: Map([]),
-    mut_param_names: mut_param_names, mut_param_pregs: mut_param_pregs, mut_param_tys: mut_param_tys,
+    mut_params: mut_params,
   }
   g.cur_pe = Some(pe)
   pe
@@ -312,18 +310,14 @@ fn pir_emit_lfn_into_buffers(
   let pre_if_writes : Map[String, Int] = Map([])
   let pre_clo_caps : Map[String, Bool] = Map([])
   pir_collect_mut_vars_block(lfn.body, pre_mut_vars, pre_if_writes, pre_clo_caps)
-  let mut_param_names : Array[String] = []
-  let mut_param_pregs : Array[String] = []
-  let mut_param_tys : Array[Ty] = []
+  let mut_params : Array[PirMutParam] = []
   let mut_param_set : Map[String, Bool] = Map([])
   let mut pi = 0
   while pi < lfn.params.length() {
     if lfn.params[pi].is_mut {
       pre_mut_vars.set(lfn.params[pi].name, true)
       mut_param_set.set(lfn.params[pi].name, true)
-      mut_param_names.push(lfn.params[pi].name)
-      mut_param_pregs.push("%p" + pi.to_string())
-      mut_param_tys.push(lfn.params[pi].ty)
+      mut_params.push(PirMutParam::{ name: lfn.params[pi].name, preg: "%p" + pi.to_string(), ty: lfn.params[pi].ty })
     }
     pi = pi + 1
   }
@@ -344,8 +338,8 @@ fn pir_emit_lfn_into_buffers(
     let iw : Map[String, Int] = Map([])
     pir_collect_mut_vars_block(inlined_body, mv, iw, clo_caps)
     let mut k = 0
-    while k < mut_param_names.length() {
-      mv.set(mut_param_names[k], true)
+    while k < mut_params.length() {
+      mv.set(mut_params[k].name, true)
       k = k + 1
     }
     mv
@@ -373,7 +367,7 @@ fn pir_emit_lfn_into_buffers(
   }
   g.boxed_mut_vars = ca_build_boxed_mut_vars(g, lg, tup_body, Map([]), mut_vars, clo_caps)
   let borrowed_mut_vars : Map[String, Bool] = Map([])
-  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_param_names.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
+  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_params.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_any_stmt(tup_body, PIR_BLK_CALLS_KEY, self_key) && !(lg_uses_handles(lg) && lg_block_binds_strong(lg, lfn.body)) {
     match pir_opt_tco_block(g, lfn, self_key, tup_body, mut_vars, borrowed_mut_vars) {
       Some(tb) => tb
       None => tup_body
@@ -396,7 +390,7 @@ fn pir_emit_lfn_into_buffers(
   }
   let pe = pir_new_emit(
     g, lg, lfn, is_sret, false, noesc_locals, noesc_aggs, mut_vars,
-    borrowed_mut_vars, mut_param_set, fn_span, mut_param_names, mut_param_pregs, mut_param_tys,
+    borrowed_mut_vars, mut_param_set, fn_span, mut_params,
   )
 
   pir_push_rc_scope(pe)
@@ -722,7 +716,7 @@ fn pir_try_emit_const_init(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : T
     g, lg, lfn, false, false,
     pir_collect_noescape_local_clos(g, lg, lfn.body, mut_vars, []),
     pir_collect_noescape_local_aggs(g, lg, lfn.body, mut_vars, false),
-    mut_vars, Map([]), Map([]), cd.span, [], [], [],
+    mut_vars, Map([]), Map([]), cd.span, [],
   )
   g.sret_res_pool = [("", -1, 0, 0)] // shared init fn: per-site stack sret Result headers, no pooling
   let saved_body = g.fn_body
