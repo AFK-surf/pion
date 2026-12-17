@@ -457,6 +457,83 @@ if "$PIONC" bench --profile=alloc --iters 1 "$TMP/mixed_bt.pion" >/dev/null 2>&1
   exit 1
 fi
 
+# `--filter` parity with `pionc test`: repeated literal OR, zero matches fail
+# unless --allow-empty, a bare --filter is an error, `|` gets a not-a-regex hint.
+cat > "$TMP/filter_bench.pion" <<'EOF'
+fn filter_alloc(k : Int) -> Int {
+  let s = "filter_item_" + k.to_string()
+  s.length()
+}
+
+bench "alpha" {
+  bench_loop {
+    black_box(filter_alloc(7))
+  }
+}
+
+bench "alpha_x" {
+  bench_loop {
+    black_box(1 + 2)
+  }
+}
+
+bench "beta" {
+  bench_loop {
+    black_box(3 + 4)
+  }
+}
+
+pub fn main(_world : World) -> Int {
+  0
+}
+EOF
+FB="$TMP/filter_bench.pion"
+OR_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --filter alpha_x --filter=beta "$FB")"
+OR_TXT="$("$PIONC" bench --iters 1 --samples 1 --filter alpha_x --filter beta "$FB")"
+NONE_RC=0
+NONE_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --filter no_such_bench "$FB" 2>/dev/null)" || NONE_RC=$?
+NONE_TXT_RC=0
+NONE_TXT="$("$PIONC" bench --iters 1 --samples 1 --filter no_such_bench "$FB" 2>&1)" || NONE_TXT_RC=$?
+PIPE_RC=0
+PIPE_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --filter 'alpha_x|beta' "$FB" 2>/dev/null)" || PIPE_RC=$?
+EMPTY_JSON="$("$PIONC" bench --iters 1 --samples 1 --json --filter no_such_bench --allow-empty "$FB")"
+EMPTY_TXT="$("$PIONC" bench --iters 1 --samples 1 --filter no_such_bench --allow-empty "$FB")"
+BARE_RC=0
+BARE_JSON="$("$PIONC" bench --iters 1 --samples 1 --json "$FB" --filter 2>/dev/null)" || BARE_RC=$?
+AMB_RC=0
+AMB_JSON="$("$PIONC" bench --profile=alloc --iters 1 --json --filter alpha --filter beta "$FB" 2>/dev/null)" || AMB_RC=$?
+EXACT_JSON="$("$PIONC" bench --profile=alloc --sample-rate 1 --iters 3 --json --filter alpha --filter alpha_ "$FB")"
+python3 - "$OR_JSON" "$OR_TXT" "$NONE_RC" "$NONE_JSON" "$NONE_TXT_RC" "$NONE_TXT" "$PIPE_RC" "$PIPE_JSON" \
+  "$EMPTY_JSON" "$EMPTY_TXT" "$BARE_RC" "$BARE_JSON" "$AMB_RC" "$AMB_JSON" "$EXACT_JSON" <<'PY'
+import json, sys
+a = sys.argv
+orj = json.loads(a[1])
+assert sorted(b["name"] for b in orj["benchmarks"]) == ["alpha_x", "beta"], orj
+assert "alpha_x" in a[2] and "beta" in a[2] and "\nalpha " not in a[2], a[2]
+assert int(a[3]) != 0, "zero-match --filter must fail (--json)"
+none = json.loads(a[4])
+assert none["ok"] is False, none
+assert "0 of 3 benchmarks in" in none["error"] and "pass --allow-empty" in none["error"], none
+assert "not a regex" not in none["error"], none
+assert int(a[5]) != 0 and "0 of 3 benchmarks in" in a[6], (a[5], a[6])
+assert int(a[7]) != 0, "--filter 'a|b' must fail"
+pipe = json.loads(a[8])
+assert pipe["ok"] is False and "not a regex" in pipe["error"], pipe
+empty = json.loads(a[9])
+assert empty["benchmarks"] == [], empty
+assert "no benchmarks matched" in a[10], a[10]
+assert int(a[11]) != 0, "bare --filter must fail"
+bare = json.loads(a[12])
+assert bare["ok"] is False and "--filter requires a value" in bare["error"], bare
+assert int(a[13]) != 0, "--profile with two exact names must fail"
+amb = json.loads(a[14])
+assert amb["ok"] is False and "single matched benchmark" in amb["error"], amb
+ex = json.loads(a[15])
+# Only `alpha` equals a --filter exactly: its bench_loop allocates 1 string per iteration.
+assert ex["managed"]["alloc_count"] == 3, ex["managed"]
+print("OK bench --filter: repeated OR, zero-match failure + regex hint, --allow-empty, bare --filter, --profile exact pick")
+PY
+
 # CAS-hit .syms sidecar: warm CAS with --release first, then run --profile=alloc
 cat > "$TMP/cas_syms.pion" <<'EOF'
 fn cas_alloc_fn(n : Int) -> Int {
