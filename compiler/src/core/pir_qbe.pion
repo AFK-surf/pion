@@ -115,25 +115,8 @@ struct PirStrSpan {
 }
 
 ///|
-fn pir_emit6(
-  g : QbeGen,
-  a : String,
-  b : String,
-  c : String,
-  d : String,
-  e : String,
-  f : String,
-) -> Unit {
-  if !g.block_term {
-    g.fn_body.write_string(" ")
-    g.fn_body.write_string(a)
-    g.fn_body.write_string(b)
-    g.fn_body.write_string(c)
-    g.fn_body.write_string(d)
-    g.fn_body.write_string(e)
-    g.fn_body.write_string(f)
-    g.fn_body.write_string("\n")
-  }
+fn pir_emit6(g : QbeGen, a : String, b : String, c : String, d : String, e : String, f : String) -> Unit {
+  pir_emit7(g, a, b, c, d, e, f, "")
 }
 
 ///|
@@ -1339,17 +1322,7 @@ fn pir_emit_binop(pe : PirEmit, op : String, l : LExpr, r : LExpr, check : Optio
       }
       _ => false
     }
-    pir_emit_arith_values(
-      pe,
-      op,
-      lv,
-      rv,
-      nonneg,
-      even,
-      rhs,
-      op == "*" && pir_is_float_two_lit(l),
-      op == "*" && pir_is_float_two_lit(r),
-    )
+    pir_emit_arith_values(pe, op, lv, rv, nonneg, even, rhs, op == "*" && pir_is_float_two_lit(l), op == "*" && pir_is_float_two_lit(r))
   }
   pir_drop_temps(pe, temps)
   res
@@ -1623,224 +1596,88 @@ fn pir_emit_vmap_key_args(
 /// Unicode scalar validation for `as Char`.
 fn pir_emit_cast(pe : PirEmit, v : QbeVal, rty : Ty) -> QbeVal {
   let g = pe.g
+  let from_d = v.ty is TDouble
   match rty {
-    TDouble =>
+    TDouble | TFloat => {
+      let k = if rty is TDouble { " =d " } else { " =s " }
       match v.ty {
-        TInt => {
-          let d = qbe_tmp(g)
-          qbe_emit3(g, d, " =d swtof ", v.reg)
-          qval(d, TDouble)
-        }
-        TUInt => {
-          let d = qbe_tmp(g)
-          qbe_emit3(g, d, " =d uwtof ", v.reg)
-          qval(d, TDouble)
-        }
-        TInt64 | TByte | TInt8 | TChar | TBool => {
-          let d = qbe_tmp(g)
-          qbe_emit3(g, d, " =d sltof ", v.reg)
-          qval(d, TDouble)
-        }
-        TUInt64 => {
-          let d = qbe_tmp(g)
-          qbe_emit3(g, d, " =d ultof ", v.reg)
-          qval(d, TDouble)
-        }
-        TFloat => {
-          let d = qbe_tmp(g)
-          qbe_emit3(g, d, " =d exts ", v.reg)
-          qval(d, TDouble)
-        }
-        TDouble => qval(v.reg, TDouble)
-        _ => qval(qbe_from_l(g, v.reg, TDouble), TDouble)
+        TInt => pir_emit_un(g, k + "swtof ", v.reg, rty)
+        TUInt => pir_emit_un(g, k + "uwtof ", v.reg, rty)
+        TInt64 | TByte | TInt8 | TChar | TBool => pir_emit_un(g, k + "sltof ", v.reg, rty)
+        TUInt64 => pir_emit_un(g, k + "ultof ", v.reg, rty)
+        TFloat if rty is TDouble => pir_emit_un(g, " =d exts ", v.reg, rty)
+        TDouble if rty is TFloat => pir_emit_un(g, " =s truncd ", v.reg, rty)
+        TDouble | TFloat => qval(v.reg, rty)
+        _ => qval(qbe_from_l(g, v.reg, rty), rty)
       }
-    TFloat =>
+    }
+    TInt | TUInt =>
       match v.ty {
-        TInt => {
-          let f = qbe_tmp(g)
-          qbe_emit3(g, f, " =s swtof ", v.reg)
-          qval(f, TFloat)
-        }
-        TUInt => {
-          let f = qbe_tmp(g)
-          qbe_emit3(g, f, " =s uwtof ", v.reg)
-          qval(f, TFloat)
-        }
-        TInt64 | TByte | TInt8 | TChar | TBool => {
-          let f = qbe_tmp(g)
-          qbe_emit3(g, f, " =s sltof ", v.reg)
-          qval(f, TFloat)
-        }
-        TUInt64 => {
-          let f = qbe_tmp(g)
-          qbe_emit3(g, f, " =s ultof ", v.reg)
-          qval(f, TFloat)
-        }
-        TDouble => {
-          let f = qbe_tmp(g)
-          qbe_emit3(g, f, " =s truncd ", v.reg)
-          qval(f, TFloat)
-        }
-        TFloat => qval(v.reg, TFloat)
-        _ => qval(qbe_from_l(g, v.reg, TFloat), TFloat)
+        TDouble | TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, from_d, false, rty is TUInt), rty)
+        TInt | TUInt => qval(v.reg, rty)
+        _ => qval(qbe_coerce_val(g, v, rty), rty)
       }
-    TInt =>
+    TInt64 | TUInt64 =>
       match v.ty {
-        TDouble => qval(qbe_emit_flt_to_int_sat(g, v.reg, true, false, false), TInt)
-        TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, false, false, false), TInt)
-        TInt | TUInt => qval(v.reg, TInt)
-        _ => qval(qbe_coerce_val(g, v, TInt), TInt)
+        TDouble | TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, from_d, true, rty is TUInt64), rty)
+        TInt => pir_emit_un(g, " =l extsw ", v.reg, rty)
+        TUInt => pir_emit_un(g, " =l extuw ", v.reg, rty)
+        _ => qval(v.reg, rty)
       }
-    TUInt =>
-      match v.ty {
-        TDouble => qval(qbe_emit_flt_to_int_sat(g, v.reg, true, false, true), TUInt)
-        TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, false, false, true), TUInt)
-        TInt | TUInt => qval(v.reg, TUInt)
-        _ => qval(qbe_coerce_val(g, v, TUInt), TUInt)
+    TByte => {
+      let vl = match v.ty {
+        TDouble | TFloat => pir_emit_un(g, " =l extuw ", qbe_emit_flt_to_int_sat(g, v.reg, from_d, false, false), TInt64).reg
+        _ => qbe_as_l(g, v)
       }
-    TInt64 =>
-      match v.ty {
-        TDouble => qval(qbe_emit_flt_to_int_sat(g, v.reg, true, true, false), TInt64)
-        TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, false, true, false), TInt64)
-        TInt => {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extsw ", v.reg)
-          qval(r, TInt64)
-        }
-        TUInt => {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extuw ", v.reg)
-          qval(r, TInt64)
-        }
-        _ => qval(v.reg, TInt64)
-      }
-    TUInt64 =>
-      match v.ty {
-        TDouble => qval(qbe_emit_flt_to_int_sat(g, v.reg, true, true, true), TUInt64)
-        TFloat => qval(qbe_emit_flt_to_int_sat(g, v.reg, false, true, true), TUInt64)
-        TInt => {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extsw ", v.reg)
-          qval(r, TUInt64)
-        }
-        TUInt => {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extuw ", v.reg)
-          qval(r, TUInt64)
-        }
-        _ => qval(v.reg, TUInt64)
-      }
-    TByte =>
-      match v.ty {
-        TDouble => {
-          let w = qbe_emit_flt_to_int_sat(g, v.reg, true, false, false)
-          let u = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, u, " =l extuw ", w)
-          qbe_emit4(g, r, " =l and ", u, ", 255")
-          qval(r, TByte)
-        }
-        TFloat => {
-          let w = qbe_emit_flt_to_int_sat(g, v.reg, false, false, false)
-          let u = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, u, " =l extuw ", w)
-          qbe_emit4(g, r, " =l and ", u, ", 255")
-          qval(r, TByte)
-        }
-        _ => {
-          let vl = qbe_as_l(g, v)
-          let r = qbe_tmp(g)
-          qbe_emit4(g, r, " =l and ", vl, ", 255")
-          qval(r, TByte)
-        }
-      }
+      let r = qbe_tmp(g)
+      qbe_emit4(g, r, " =l and ", vl, ", 255")
+      qval(r, TByte)
+    }
     TInt8 =>
       match v.ty {
-        TDouble => {
-          let w = qbe_emit_flt_to_int_sat(g, v.reg, true, false, false)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extsb ", w)
-          qval(r, TInt8)
-        }
-        TFloat => {
-          let w = qbe_emit_flt_to_int_sat(g, v.reg, false, false, false)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =l extsb ", w)
-          qval(r, TInt8)
-        }
-        _ => {
-          let vl = qbe_as_l(g, v)
-          qval(qbe_extsb_l(g, vl), TInt8)
-        }
+        TDouble | TFloat => pir_emit_un(g, " =l extsb ", qbe_emit_flt_to_int_sat(g, v.reg, from_d, false, false), TInt8)
+        _ => qval(qbe_extsb_l(g, qbe_as_l(g, v)), TInt8)
       }
     TChar =>
       match v.ty {
         TChar | TBool | TByte => qval(v.reg, TChar)
-        TInt => {
-          let cp = qbe_tmp(g)
-          qbe_emit3(g, cp, " =l extsw ", v.reg)
-          qval(qbe_emit_validate_char_scalar(g, cp, ""), TChar)
-        }
-        TUInt => {
-          let cp = qbe_tmp(g)
-          qbe_emit3(g, cp, " =l extuw ", v.reg)
-          qval(qbe_emit_validate_char_scalar(g, cp, ""), TChar)
-        }
-        TInt64 | TUInt64 | TInt8 =>
-          qval(qbe_emit_validate_char_scalar(g, v.reg, ""), TChar)
-        TDouble => {
-          let sat = qbe_emit_flt_to_int_sat(g, v.reg, true, true, false)
+        TInt => qval(qbe_emit_validate_char_scalar(g, pir_emit_un(g, " =l extsw ", v.reg, TInt64).reg, ""), TChar)
+        TUInt => qval(qbe_emit_validate_char_scalar(g, pir_emit_un(g, " =l extuw ", v.reg, TInt64).reg, ""), TChar)
+        TInt64 | TUInt64 | TInt8 => qval(qbe_emit_validate_char_scalar(g, v.reg, ""), TChar)
+        TDouble | TFloat => {
+          let sat = qbe_emit_flt_to_int_sat(g, v.reg, from_d, true, false)
           let ord = qbe_tmp(g)
           let is_nan = qbe_tmp(g)
-          qbe_emit5(g, ord, " =w ceqd ", v.reg, ", ", v.reg)
-          qbe_emit4(g, is_nan, " =w ceqw ", ord, ", 0")
-          qval(qbe_emit_validate_char_scalar(g, sat, is_nan), TChar)
-        }
-        TFloat => {
-          let sat = qbe_emit_flt_to_int_sat(g, v.reg, false, true, false)
-          let ord = qbe_tmp(g)
-          let is_nan = qbe_tmp(g)
-          qbe_emit5(g, ord, " =w ceqs ", v.reg, ", ", v.reg)
+          qbe_emit5(g, ord, if from_d { " =w ceqd " } else { " =w ceqs " }, v.reg, ", ", v.reg)
           qbe_emit4(g, is_nan, " =w ceqw ", ord, ", 0")
           qval(qbe_emit_validate_char_scalar(g, sat, is_nan), TChar)
         }
         _ => qval(qbe_emit_validate_char_scalar(g, qbe_as_l(g, v), ""), TChar)
       }
-    TBool =>
-      match v.ty {
-        TBool => qval(v.reg, TBool)
-        TDouble => {
-          let c = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit4(g, c, " =w cned ", v.reg, ", d_0.0")
-          qbe_emit3(g, r, " =l extuw ", c)
-          qval(r, TBool)
-        }
-        TFloat => {
-          let c = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit4(g, c, " =w cnes ", v.reg, ", s_0.0")
-          qbe_emit3(g, r, " =l extuw ", c)
-          qval(r, TBool)
-        }
-        TInt | TUInt => {
-          let c = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit4(g, c, " =w cnew ", v.reg, ", 0")
-          qbe_emit3(g, r, " =l extuw ", c)
-          qval(r, TBool)
-        }
-        _ => {
-          let c = qbe_tmp(g)
-          let r = qbe_tmp(g)
-          qbe_emit4(g, c, " =w cnel ", v.reg, ", 0")
-          qbe_emit3(g, r, " =l extuw ", c)
-          qval(r, TBool)
-        }
+    TBool => {
+      if v.ty is TBool { return qval(v.reg, TBool) }
+      let (op, zero) = match v.ty {
+        TDouble => (" =w cned ", ", d_0.0")
+        TFloat => (" =w cnes ", ", s_0.0")
+        TInt | TUInt => (" =w cnew ", ", 0")
+        _ => (" =w cnel ", ", 0")
       }
+      let c = qbe_tmp(g)
+      let r = qbe_tmp(g)
+      qbe_emit4(g, c, op, v.reg, zero)
+      qbe_emit3(g, r, " =l extuw ", c)
+      qval(r, TBool)
+    }
     _ => qval(qbe_coerce_val(g, v, rty), rty)
   }
+}
+
+///|
+/// `r = <op> <a>` into a fresh temporary returned as `ty` (e.g. `op = " =d swtof "`).
+fn pir_emit_un(g : QbeGen, op : String, a : String, ty : Ty) -> QbeVal {
+  let r = qbe_tmp(g)
+  qbe_emit3(g, r, op, a)
+  qval(r, ty)
 }
 
 ///|
@@ -1865,6 +1702,42 @@ fn pir_emit_flt_bits_test(
   pir_emit6(g, w, " =w ", cmp, " ", masked, ", " + cval)
   qbe_emit3(g, r, " =l extuw ", w)
   qval(r, TBool)
+}
+
+///|
+/// `w =w <cmp> <tag>, 0` on an `Option` / `Result` value in `reg`: the value itself is the tag of
+/// a zero-niche or packed `Option` (`direct`), a packed `Result` keeps it in its high word, a boxed
+/// value in its first slot (loaded into `tag`, or a fresh temporary when `tag` is empty).
+fn pir_emit_tag_cmp(g : QbeGen, w : String, cmp : String, reg : String, direct : Bool, packed : Bool, tag : String) -> Unit {
+  if direct {
+    pir_emit6(g, w, " =w ", cmp, " ", reg, ", 0")
+    return
+  }
+  let t = if tag.length() > 0 { tag } else { qbe_tmp(g) }
+  if packed { qbe_emit4(g, t, " =l shr ", reg, ", 32") } else { qbe_emit3(g, t, " =l loadl ", reg) }
+  pir_emit6(g, w, " =w ", cmp, " ", t, ", 0")
+}
+
+///|
+/// A borrowed runtime call `[r =l ]call $<sym>(l a0, l a1, ...)`: each argument is
+/// borrowed and widened to `l` in order, the temporaries are dropped after the call,
+/// and the `l` result is returned as `ty` (no result register when `ty` is `Unit`).
+fn pir_emit_rt_call(pe : PirEmit, sym : String, es : Array[LExpr], ty : Ty) -> QbeVal {
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let mut call_args = ""
+  for e in es {
+    let a = qbe_as_l(g, pir_emit_expr_borrowed(pe, e, temps))
+    call_args = if call_args.length() == 0 { "l " + a } else { call_args + ", l " + a }
+  }
+  let r = if ty is TUnit { "0" } else { qbe_tmp(g) }
+  if ty is TUnit {
+    qbe_emit5(g, "call $", sym, "(", call_args, ")")
+  } else {
+    pir_emit6(g, r, " =l call $", sym, "(", call_args, ")")
+  }
+  pir_drop_temps(pe, temps)
+  qval(r, ty)
 }
 
 ///|
@@ -1932,22 +1805,8 @@ fn pir_emit_pure_builtin(
     qbe_emit4(g, r, " =l call $pion_strbuf_new(l ", cap_l, ")")
     return qval(r, TStringBuilder)
   }
-  if name == "Pion.StringBuilder.to_string" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_strbuf_to_str(l ", ov.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, TString)
-  }
-  if name == "Pion.StringBuilder.to_bytes" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_strbuf_to_bytes(l ", ov.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, TBytes)
-  }
+  if name == "Pion.StringBuilder.to_string" { return pir_emit_rt_call(pe, "pion_strbuf_to_str", [args[0]], TString) }
+  if name == "Pion.StringBuilder.to_bytes" { return pir_emit_rt_call(pe, "pion_strbuf_to_bytes", [args[0]], TBytes) }
   if name == "Pion.Map.new" || name == "Pion.Map.with_capacity" {
     let mut cap_l = "0"
     if name == "Pion.Map.with_capacity" && args.length() >= 1 {
@@ -2039,20 +1898,14 @@ fn pir_emit_pure_builtin(
     qbe_emit2(g, r, " =l call $pion_bytes_new(l 0)")
     return qval(r, TImmBytes)
   }
-  if name == "Pion.ImmBytes.from_string" || name == "Pion.Bytes.to_imm" || name == "Pion.ImmBytes.copy" {
+  if name == "Pion.ImmBytes.from_string" { return pir_emit_rt_call(pe, "pion_str_to_bytes", [args[0]], TImmBytes) }
+  if name == "Pion.Bytes.to_imm" { return pir_emit_rt_call(pe, "pion_bytes_to_imm", [args[0]], TImmBytes) }
+  if name == "Pion.ImmBytes.copy" {
     let temps : Array[(String, Ty)] = []
     let av = pir_emit_expr_borrowed(pe, args[0], temps)
-    let out = if name == "Pion.ImmBytes.copy" {
-      qbe_emit3(g, "call $pion_rc_inc(l ", av.reg, ")")
-      av.reg
-    } else {
-      let r = qbe_tmp(g)
-      let fn_sym = if name == "Pion.ImmBytes.from_string" { " =l call $pion_str_to_bytes(l " } else { " =l call $pion_bytes_to_imm(l " }
-      qbe_emit4(g, r, fn_sym, av.reg, ")")
-      r
-    }
+    qbe_emit3(g, "call $pion_rc_inc(l ", av.reg, ")")
     pir_drop_temps(pe, temps)
-    return qval(out, TImmBytes)
+    return qval(av.reg, TImmBytes)
   }
   if name == "Pion.Bytes.copy" || name == "Pion.ImmBytes.to_bytes" {
     let temps : Array[(String, Ty)] = []
@@ -2090,12 +1943,7 @@ fn pir_emit_pure_builtin(
     name == "Pion.ImmArray.copy" ||
     name == "Pion.ImmArray.from_array" ||
     name == "Pion.ImmArray.to_array" {
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, args[0], temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_arr_copy(l ", av.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, ty)
+    return pir_emit_rt_call(pe, "pion_arr_copy", [args[0]], ty)
   }
   if name == "Pion.Array.make" ||
     name == "Pion.FixedArray.make" ||
@@ -2190,45 +2038,24 @@ fn pir_emit_pure_builtin(
     pir_drop_temps(pe, temps)
     return qval(r, TInt)
   }
-  if name == "Pion.Option.is_some" || name == "Pion.Option.is_none" {
+  if name == "Pion.Option.is_some" || name == "Pion.Option.is_none" || name == "Pion.Res.is_ok" || name == "Pion.Res.is_err" {
+    let is_res = starts_with_str(name, "Pion.Res.")
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
     let inner = match ov.ty {
       TOption(in_ty) => in_ty
       _ => TUnit
     }
-    let is_zero_none = qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)
-    let w = qbe_tmp(g)
-    let r = qbe_tmp(g)
-    let cmp = if name == "Pion.Option.is_some" { "cnel" } else { "ceql" }
-    if is_zero_none {
-      pir_emit6(g, w, " =w ", cmp, " ", ov.reg, ", 0")
-    } else {
-      let tag = qbe_tmp(g)
-      qbe_emit3(g, tag, " =l loadl ", ov.reg)
-      pir_emit6(g, w, " =w ", cmp, " ", tag, ", 0")
-    }
-    qbe_emit3(g, r, " =l extuw ", w)
-    pir_drop_temps(pe, temps)
-    return qval(r, TBool)
-  }
-  if name == "Pion.Res.is_ok" || name == "Pion.Res.is_err" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let is_packed = match ov.ty {
+    let direct = !is_res && (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner))
+    let packed = match ov.ty {
       TResult(ok_ty, err_ty) => qbe_is_packed_result(g, ok_ty, err_ty)
       _ => false
     }
-    let tag = qbe_tmp(g)
+    let tag = if is_res { qbe_tmp(g) } else { "" }
     let w = qbe_tmp(g)
     let r = qbe_tmp(g)
-    let cmp = if name == "Pion.Res.is_ok" { "ceql" } else { "cnel" }
-    if is_packed {
-      qbe_emit4(g, tag, " =l shr ", ov.reg, ", 32")
-    } else {
-      qbe_emit3(g, tag, " =l loadl ", ov.reg)
-    }
-    pir_emit6(g, w, " =w ", cmp, " ", tag, ", 0")
+    let cmp = if name == "Pion.Option.is_some" || name == "Pion.Res.is_err" { "cnel" } else { "ceql" }
+    pir_emit_tag_cmp(g, w, cmp, ov.reg, direct, packed, tag)
     qbe_emit3(g, r, " =l extuw ", w)
     pir_drop_temps(pe, temps)
     return qval(r, TBool)
@@ -2252,43 +2079,20 @@ fn pir_emit_pure_builtin(
       }
     }
     let cond_w = qbe_tmp(g)
-    if is_opt {
-      let inner = match ov.ty {
-        TOption(in_ty) => in_ty
-        _ => ty
-      }
-      if qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner) {
-        qbe_emit4(g, cond_w, " =w cnel ", ov.reg, ", 0")
-      } else {
-        let tag = qbe_tmp(g)
-        qbe_emit3(g, tag, " =l loadl ", ov.reg)
-        qbe_emit4(g, cond_w, " =w cnel ", tag, ", 0")
-      }
-    } else if res_packed {
-      let tag = qbe_tmp(g)
-      qbe_emit4(g, tag, " =l shr ", ov.reg, ", 32")
-      qbe_emit4(g, cond_w, " =w ceql ", tag, ", 0")
-    } else {
-      let tag = qbe_tmp(g)
-      qbe_emit3(g, tag, " =l loadl ", ov.reg)
-      qbe_emit4(g, cond_w, " =w ceql ", tag, ", 0")
+    let inner = match ov.ty {
+      TOption(in_ty) => in_ty
+      _ => ty
     }
+    let direct = is_opt && (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner))
+    pir_emit_tag_cmp(g, cond_w, if is_opt { "cnel" } else { "ceql" }, ov.reg, direct, res_packed, "")
     let l_some = qbe_lbl(g, "pir_uw_s")
     let l_def = qbe_lbl(g, "pir_uw_d")
     let l_end = qbe_lbl(g, "pir_uw_e")
     qbe_emit_term_jnz(g, cond_w, l_some, l_def)
     qbe_emit_lbl(g, l_some)
-    let some_raw = if is_opt {
-      if qbe_is_niche_opt_inner(g, ty) {
-        ov.reg
-      } else if qbe_is_packed_opt_inner(g, ty) {
-        qbe_unpack_packed32(g, ov.reg, ty)
-      } else {
-        let p1 = qbe_tmp(g)
-        qbe_emit4(g, p1, " =l add ", ov.reg, ", 8")
-        qbe_load_heap_slot(g, p1, ty)
-      }
-    } else if res_packed {
+    let some_raw = if is_opt && qbe_is_niche_opt_inner(g, ty) {
+      ov.reg
+    } else if (is_opt && qbe_is_packed_opt_inner(g, ty)) || res_packed {
       qbe_unpack_packed32(g, ov.reg, ty)
     } else {
       let p1 = qbe_tmp(g)
@@ -2316,113 +2120,63 @@ fn pir_emit_pure_builtin(
   }
   let temps : Array[(String, Ty)] = []
   let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-  if starts_with_str(name, "Pion.Double.") {
-    let m = slice_str(name, 12, name.length())
-    let dreg = qbe_coerce_val(g, ov, TDouble)
-    let res = if m == "to_int" {
-      qval(qbe_emit_flt_to_int_sat(g, dreg, true, false, false), TInt)
-    } else if m == "to_int64" {
-      qval(qbe_emit_flt_to_int_sat(g, dreg, true, true, false), TInt64)
+  if starts_with_str(name, "Pion.Double.") || starts_with_str(name, "Pion.Float.") {
+    // `Double` (`fk = "d"`, `ik = "l"`) and `Float` (`"s"`, `"w"`, libm names suffixed `f`).
+    let is_d = starts_with_str(name, "Pion.Double.")
+    let m = slice_str(name, if is_d { 12 } else { 11 }, name.length())
+    let (fty, fk, ik, lf) = if is_d { (TDouble, "d", "l", "") } else { (TFloat, "s", "w", "f") }
+    let freg = qbe_coerce_val(g, ov, fty)
+    let res = if m == "to_int" || m == "to_int64" {
+      qval(qbe_emit_flt_to_int_sat(g, freg, is_d, m == "to_int64", false), if m == "to_int" { TInt } else { TInt64 })
     } else if m == "to_int8" {
-      let w = qbe_emit_flt_to_int_sat(g, dreg, true, false, false)
+      let w = qbe_emit_flt_to_int_sat(g, freg, is_d, false, false)
+      pir_emit_un(g, " =l extsb ", w, TInt8)
+    } else if m == (if is_d { "to_float" } else { "to_double" }) {
+      let ft = pir_as_temp(g, freg, fk)
       let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =l extsb ", w)
-      qval(r, TInt8)
-    } else if m == "to_float" {
-      let dt = pir_as_temp(g, dreg, "d")
+      qbe_emit3(g, r, if is_d { " =s truncd " } else { " =d exts " }, ft)
+      qval(r, if is_d { TFloat } else { TDouble })
+    } else if m == "to_bits" || m == "reinterpret_as_int" + (if is_d { "64" } else { "" }) ||
+      m == "reinterpret_as_uint" + (if is_d { "64" } else { "" }) {
+      let ft = pir_as_temp(g, freg, fk)
       let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =s truncd ", dt)
-      qval(r, TFloat)
-    } else if m == "to_bits" || m == "reinterpret_as_int64" || m == "reinterpret_as_uint64" {
-      let dt = pir_as_temp(g, dreg, "d")
-      let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =l cast ", dt)
+      pir_emit6(g, r, " =", ik, " cast ", ft, "")
       qval(r, ty)
     } else if m == "is_nan" {
       let w = qbe_tmp(g)
       let r = qbe_tmp(g)
-      qbe_emit5(g, w, " =w cned ", dreg, ", ", dreg)
+      pir_emit7(g, w, " =w cne", fk, " ", freg, ", ", freg)
       qbe_emit3(g, r, " =l extuw ", w)
       qval(r, TBool)
-    } else if m == "is_inf" {
-      pir_emit_flt_bits_test(g, dreg, "d", "l", "9223372036854775807", "ceql", "9218868437227405312")
-    } else if m == "is_finite" {
-      pir_emit_flt_bits_test(g, dreg, "d", "l", "9218868437227405312", "cnel", "9218868437227405312")
-    } else if m == "sqrt" || m == "floor" || m == "ceil" || m == "trunc" {
-      let r = qbe_tmp(g)
-      qbe_emit5(g, r, " =d ", m, " ", dreg)
-      qval(r, TDouble)
-    } else if m == "pow" || m == "atan2" {
-      let av = pir_emit_expr_borrowed(pe, args[1], temps)
-      let ad = qbe_coerce_val(g, av, TDouble); let r = qbe_tmp(g)
-      qbe_emit(g, r + " =d call $" + m + "(d " + dreg + ", d " + ad + ")"); qval(r, TDouble)
+    } else if m == "is_inf" || m == "is_finite" {
+      let (mask, inf) = if is_d { ("9223372036854775807", "9218868437227405312") } else { ("2147483647", "2139095040") }
+      let is_inf = m == "is_inf"
+      pir_emit_flt_bits_test(g, freg, fk, ik, if is_inf { mask } else { inf }, (if is_inf { "ceq" } else { "cne" }) + ik, inf)
     } else if m == "abs" && !g.target_wasm {
-      let dt = pir_as_temp(g, dreg, "d"); let w = qbe_tmp(g); let a = qbe_tmp(g); let r = qbe_tmp(g)
-      qbe_emit3(g, w, " =l cast ", dt); qbe_emit4(g, a, " =l and ", w, ", 9223372036854775807")
-      qbe_emit3(g, r, " =d cast ", a); qval(r, TDouble)
-    } else if m == "abs" {
-      let r = qbe_tmp(g); pir_emit6(g, r, " =d call $pion_math_", m, "(d ", dreg, ")"); qval(r, TDouble)
-    } else {
-      let cfn = if m == "ln" { "log" } else { m }; let r = qbe_tmp(g)
-      pir_emit6(g, r, " =d call $", cfn, "(d ", dreg, ")"); qval(r, TDouble)
-    }
-    pir_drop_temps(pe, temps)
-    return res
-  }
-  if starts_with_str(name, "Pion.Float.") {
-    let m = slice_str(name, 11, name.length())
-    let freg = qbe_coerce_val(g, ov, TFloat)
-    let res = if m == "to_double" {
-      let ft = pir_as_temp(g, freg, "s")
-      let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =d exts ", ft)
-      qval(r, TDouble)
-    } else if m == "to_int" {
-      qval(qbe_emit_flt_to_int_sat(g, freg, false, false, false), TInt)
-    } else if m == "to_int64" {
-      qval(qbe_emit_flt_to_int_sat(g, freg, false, true, false), TInt64)
-    } else if m == "to_int8" {
-      let w = qbe_emit_flt_to_int_sat(g, freg, false, false, false)
-      let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =l extsb ", w)
-      qval(r, TInt8)
-    } else if m == "to_bits" || m == "reinterpret_as_int" || m == "reinterpret_as_uint" {
-      let ft = pir_as_temp(g, freg, "s")
-      let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =w cast ", ft)
-      qval(r, ty)
-    } else if m == "is_nan" {
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit5(g, w, " =w cnes ", freg, ", ", freg)
-      qbe_emit3(g, r, " =l extuw ", w)
-      qval(r, TBool)
-    } else if m == "is_inf" {
-      pir_emit_flt_bits_test(g, freg, "s", "w", "2147483647", "ceqw", "2139095040")
-    } else if m == "is_finite" {
-      pir_emit_flt_bits_test(g, freg, "s", "w", "2139095040", "cnew", "2139095040")
-    } else if m == "abs" && g.target_wasm {
-      let r = qbe_tmp(g); qbe_emit4(g, r, " =s call $fabsf(s ", freg, ")"); qval(r, TFloat)
-    } else if m == "abs" {
-      let ft = pir_as_temp(g, freg, "s")
+      let ft = pir_as_temp(g, freg, fk)
       let w = qbe_tmp(g)
       let a = qbe_tmp(g)
       let r = qbe_tmp(g)
-      qbe_emit3(g, w, " =w cast ", ft)
-      qbe_emit4(g, a, " =w and ", w, ", 2147483647")
-      qbe_emit3(g, r, " =s cast ", a)
-      qval(r, TFloat)
+      pir_emit6(g, w, " =", ik, " cast ", ft, "")
+      pir_emit6(g, a, " =", ik, " and ", w, if is_d { ", 9223372036854775807" } else { ", 2147483647" })
+      pir_emit6(g, r, " =", fk, " cast ", a, "")
+      qval(r, fty)
     } else if m == "sqrt" || m == "floor" || m == "ceil" || m == "trunc" {
       let r = qbe_tmp(g)
-      qbe_emit5(g, r, " =s ", m, " ", freg)
-      qval(r, TFloat)
+      pir_emit7(g, r, " =", fk, " ", m, " ", freg)
+      qval(r, fty)
     } else if m == "pow" || m == "atan2" {
       let av = pir_emit_expr_borrowed(pe, args[1], temps)
-      let af = qbe_coerce_val(g, av, TFloat); let r = qbe_tmp(g)
-      qbe_emit(g, r + " =s call $" + m + "f(s " + freg + ", s " + af + ")"); qval(r, TFloat)
+      let af = qbe_coerce_val(g, av, fty)
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =" + fk + " call $" + m + lf + "(" + fk + " " + freg + ", " + fk + " " + af + ")")
+      qval(r, fty)
     } else {
-      let cfn = if m == "ln" { "logf" } else { m + "f" }; let r = qbe_tmp(g)
-      pir_emit6(g, r, " =s call $", cfn, "(s ", freg, ")"); qval(r, TFloat)
+      // Wasm `abs` calls `$pion_math_abs` / `$fabsf`; `ln` is libm `log` / `logf`.
+      let cfn = if m == "abs" { if is_d { "pion_math_abs" } else { "fabsf" } } else if m == "ln" { "log" + lf } else { m + lf }
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =" + fk + " call $" + cfn + "(" + fk + " " + freg + ")")
+      qval(r, fty)
     }
     pir_drop_temps(pe, temps)
     return res
@@ -2471,9 +2225,7 @@ fn pir_emit_pure_builtin(
         qbe_emit4(g, "storel ", sc, ", ", res_slot)
         qbe_emit_term2(g, "jmp ", l_end)
         qbe_emit_lbl(g, l_end)
-        let out = qbe_tmp(g)
-        qbe_emit3(g, out, " =l loadl ", res_slot)
-        qval(out, TString)
+        pir_emit_un(g, " =l loadl ", res_slot, TString)
       }
       _ => {
         let v64 = qbe_as_l(g, ov)
@@ -2545,59 +2297,29 @@ fn pir_emit_pure_builtin(
     return qval(r, TUInt64)
   }
   if m == "lnot" {
-    let res = match rty {
-      TInt | TUInt => {
-        let r = qbe_tmp(g)
-        qbe_emit4(g, r, " =w xor ", oreg, ", -1")
-        qval(r, rty)
-      }
-      TByte => {
-        let r = qbe_tmp(g)
-        qbe_emit4(g, r, " =l xor ", oreg, ", 255")
-        qval(r, TByte)
-      }
-      TInt8 => {
-        let r = qbe_tmp(g)
-        qbe_emit4(g, r, " =l xor ", oreg, ", -1")
-        qval(qbe_extsb_l(g, r), TInt8)
-      }
-      _ => {
-        let r = qbe_tmp(g)
-        qbe_emit4(g, r, " =l xor ", oreg, ", -1")
-        qval(r, rty)
-      }
+    let (k, mask) = match rty {
+      TInt | TUInt => ("w", ", -1")
+      TByte => ("l", ", 255")
+      _ => ("l", ", -1")
     }
+    let r = qbe_tmp(g)
+    pir_emit6(g, r, " =", k, " xor ", oreg, mask)
+    let res = if rty is TInt8 { qval(qbe_extsb_l(g, r), TInt8) } else { qval(r, rty) }
     pir_drop_temps(pe, temps)
     return res
   }
   if m == "abs" {
+    // Branchless `(x ^ (x >> W-1)) - (x >> W-1)`; `Int8` lives sign-extended in an `l`.
     let res = match rty {
-      TInt => {
+      TInt | TInt64 | TInt8 => {
+        let (k, sh) = if rty is TInt { ("w", ", 31") } else { ("l", ", 63") }
         let ms = qbe_tmp(g)
         let t = qbe_tmp(g)
         let r = qbe_tmp(g)
-        qbe_emit4(g, ms, " =w sar ", oreg, ", 31")
-        qbe_emit5(g, t, " =w xor ", oreg, ", ", ms)
-        qbe_emit5(g, r, " =w sub ", t, ", ", ms)
-        qval(r, TInt)
-      }
-      TInt64 => {
-        let ms = qbe_tmp(g)
-        let t = qbe_tmp(g)
-        let r = qbe_tmp(g)
-        qbe_emit4(g, ms, " =l sar ", oreg, ", 63")
-        qbe_emit5(g, t, " =l xor ", oreg, ", ", ms)
-        qbe_emit5(g, r, " =l sub ", t, ", ", ms)
-        qval(r, TInt64)
-      }
-      TInt8 => {
-        let ms = qbe_tmp(g)
-        let t = qbe_tmp(g)
-        let r = qbe_tmp(g)
-        qbe_emit4(g, ms, " =l sar ", oreg, ", 63")
-        qbe_emit5(g, t, " =l xor ", oreg, ", ", ms)
-        qbe_emit5(g, r, " =l sub ", t, ", ", ms)
-        qval(qbe_extsb_l(g, r), TInt8)
+        pir_emit6(g, ms, " =", k, " sar ", oreg, sh)
+        pir_emit7(g, t, " =", k, " xor ", oreg, ", ", ms)
+        pir_emit7(g, r, " =", k, " sub ", t, ", ", ms)
+        if rty is TInt8 { qval(qbe_extsb_l(g, r), TInt8) } else { qval(r, rty) }
       }
       _ => qval(oreg, rty)
     }
@@ -2616,9 +2338,7 @@ fn pir_emit_pure_builtin(
       let t = qbe_tmp(g)
       qbe_emit5(g, t, " =", cls, " " + op + " ", oreg)
       if is64 {
-        let r = qbe_tmp(g)
-        qbe_emit3(g, r, " =w copy ", t)
-        qval(r, TInt)
+        pir_emit_un(g, " =w copy ", t, TInt)
       } else {
         qval(t, TInt)
       }
@@ -2642,14 +2362,10 @@ fn pir_emit_pure_builtin(
     qval(r, if is_d { TDouble } else { TFloat })
   } else if m == "reinterpret_as_double" {
     let src = pir_as_temp(g, oreg, "l")
-    let r = qbe_tmp(g)
-    qbe_emit3(g, r, " =d cast ", src)
-    qval(r, TDouble)
+    pir_emit_un(g, " =d cast ", src, TDouble)
   } else if m == "reinterpret_as_float" {
     let src = pir_as_temp(g, oreg, "w")
-    let r = qbe_tmp(g)
-    qbe_emit3(g, r, " =s cast ", src)
-    qval(r, TFloat)
+    pir_emit_un(g, " =s cast ", src, TFloat)
   } else if m == "to_byte" {
     let v64 = qbe_as_l(g, ov)
     let r = qbe_tmp(g)
@@ -2663,9 +2379,7 @@ fn pir_emit_pure_builtin(
       qbe_emit3(g, wt, " =w copy ", oreg)
       wt
     }
-    let r = qbe_tmp(g)
-    qbe_emit3(g, r, " =l extsb ", w)
-    qval(r, TInt8)
+    pir_emit_un(g, " =l extsb ", w, TInt8)
   } else if m == "unsafe_to_char" {
     qval(qbe_as_l(g, ov), TChar)
   } else if m == "to_int" || m == "reinterpret_as_int" {
@@ -2759,14 +2473,7 @@ fn pir_emit_enum_ctor_moving(
       TBool =>
         match args[0] {
           LLit("bool", bstr, _) => {
-            let sym = qbe_register_enum_bool_const(
-              g,
-              resolved_enum,
-              vname,
-              tag,
-              if bstr == "true" { 1 } else { 0 },
-              layout.is_niche,
-            )
+            let sym = qbe_register_enum_bool_const(g, resolved_enum, vname, tag, if bstr == "true" { 1 } else { 0 }, layout.is_niche)
             let obj = qbe_tmp(g)
             qbe_emit4(g, obj, " =l add ", sym, ", 24")
             g.immortal_regs.set(obj, true)
@@ -3282,21 +2989,9 @@ fn pir_emit_expr_borrowed(
             qbe_emit3(g, nf, " =s neg ", qbe_coerce_val(g, iv, TFloat))
             qval(nf, TFloat)
           }
-          TInt8 => {
-            let r = qbe_tmp(g)
-            qbe_emit3(g, r, " =l neg ", iv.reg)
-            qval(qbe_extsb_l(g, r), TInt8)
-          }
-          TByte => {
-            let r = qbe_tmp(g)
-            qbe_emit3(g, r, " =l neg ", iv.reg)
-            qval(qbe_extub_l(g, r), TByte)
-          }
-          _ => {
-            let r = qbe_tmp(g)
-            qbe_emit3(g, r, " =l neg ", iv.reg)
-            qval(r, ty)
-          }
+          TInt8 => qval(qbe_extsb_l(g, pir_emit_un(g, " =l neg ", iv.reg, ty).reg), TInt8)
+          TByte => qval(qbe_extub_l(g, pir_emit_un(g, " =l neg ", iv.reg, ty).reg), TByte)
+          _ => pir_emit_un(g, " =l neg ", iv.reg, ty)
         }
       }
       pir_drop_temps(pe, ltemps)
@@ -3375,13 +3070,7 @@ fn pir_emit_expr_borrowed(
       match pir_packed_val_info(g, sty) {
         Some(info) =>
           qval(
-            qbe_unpack_val_field(
-              g,
-              ov.reg,
-              info.field_offs[fidx],
-              info.field_sizes[fidx],
-              info.field_tys[fidx],
-            ),
+            qbe_unpack_val_field(g, ov.reg, info.field_offs[fidx], info.field_sizes[fidx], info.field_tys[fidx]),
             fty,
           )
         None => {
@@ -3410,13 +3099,7 @@ fn pir_emit_expr_borrowed(
         Some(info) => {
           let fty = info.field_tys[idx]
           qval(
-            qbe_unpack_val_field(
-              g,
-              ov.reg,
-              info.field_offs[idx],
-              info.field_sizes[idx],
-              fty,
-            ),
+            qbe_unpack_val_field(g, ov.reg, info.field_offs[idx], info.field_sizes[idx], fty),
             fty,
           )
         }
@@ -3818,13 +3501,7 @@ fn pir_emit_pat_test(
               LPWild => ()
               sub => {
                 let fty = info.field_tys[i]
-                let fval = qbe_unpack_val_field(
-                  g,
-                  val_reg,
-                  info.field_offs[i],
-                  info.field_sizes[i],
-                  fty,
-                )
+                let fval = qbe_unpack_val_field(g, val_reg, info.field_offs[i], info.field_sizes[i], fty)
                 pir_emit_pat_test(pe, sub, fval, fty, fail_lbl, arm_binds)
               }
             }
@@ -4217,18 +3894,7 @@ fn pir_emit_fallible_builtin(
     let end_v = pir_emit_expr_borrowed(pe, e3, temps)
     let start_l = qbe_as_l(g, start_v)
     let end_l = qbe_as_l(g, end_v)
-    qbe_emit(
-      g,
-      "call $pion_strbuf_push_slice(l " +
-      ov.reg +
-      ", l " +
-      sv.reg +
-      ", l " +
-      start_l +
-      ", l " +
-      end_l +
-      ")",
-    )
+    qbe_emit(g, "call $pion_strbuf_push_slice(l " + ov.reg + ", l " + sv.reg + ", l " + start_l + ", l " + end_l + ")")
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
   }
@@ -4304,31 +3970,20 @@ fn pir_emit_fallible_builtin(
   }
   // `Bytes` / `ImmBytes` share `PionStrBuf`'s `{ len, cap, data }` layout (`runtime/pion_rt.h`),
   // so `write_bytes` is one bulk `pion_strbuf_push_buf` copy, like `write_builder`.
-  if bname == "Pion.StringBuilder.write_builder" || bname == "Pion.StringBuilder.write_bytes" || bname == "Pion.StringBuilder.write_double" {
-    let e1 = pir_arg_expr(args[1])
+  if bname == "Pion.StringBuilder.write_builder" || bname == "Pion.StringBuilder.write_bytes" {
+    return pir_emit_rt_call(pe, "pion_strbuf_push_buf", [e0, pir_arg_expr(args[1])], TUnit)
+  }
+  if bname == "Pion.StringBuilder.write_double" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    let av = pir_emit_expr_borrowed(pe, e1, temps)
-    let (sym, aty) = if bname == "Pion.StringBuilder.write_double" { ("$pion_strbuf_push_double", ", d ") } else { ("$pion_strbuf_push_buf", ", l ") }
-    qbe_emit5(g, "call " + sym + "(l ", ov.reg, aty, av.reg, ")")
+    let av = pir_emit_expr_borrowed(pe, pir_arg_expr(args[1]), temps)
+    qbe_emit5(g, "call $pion_strbuf_push_double(l ", ov.reg, ", d ", av.reg, ")")
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
   }
-  if bname == "Pion.StringBuilder.clear" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    qbe_emit3(g, "call $pion_strbuf_reset(l ", ov.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.StringBuilder.take_bytes" || bname == "Pion.StringBuilder.take_imm_bytes" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, e0, temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_strbuf_take_bytes(l ", ov.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, if bname == "Pion.StringBuilder.take_imm_bytes" { TImmBytes } else { TBytes })
-  }
+  if bname == "Pion.StringBuilder.clear" { return pir_emit_rt_call(pe, "pion_strbuf_reset", [e0], TUnit) }
+  if bname == "Pion.StringBuilder.take_bytes" { return pir_emit_rt_call(pe, "pion_strbuf_take_bytes", [e0], TBytes) }
+  if bname == "Pion.StringBuilder.take_imm_bytes" { return pir_emit_rt_call(pe, "pion_strbuf_take_bytes", [e0], TImmBytes) }
   if bname == "Pion.Map.set" {
     let e1 = pir_arg_expr(args[1])
     let e2 = pir_arg_expr(args[2])
@@ -4342,19 +3997,7 @@ fn pir_emit_fallible_builtin(
       let vc = pir_coerce_borrowed(pe, vv, vty_u, temps)
       let vl = qbe_as_l(g, qval(vc, vty_u))
       qbe_emit_adopt_if_frozen(g, ov.reg, vl, vty_u, false)
-      qbe_emit(
-        g,
-        "call $pion_vmap_set_" +
-        m +
-        "(l " +
-        ov.reg +
-        qbe_vmap_key_call_args(vka) +
-        ", " +
-        qbe_abi_ty(vty_u) +
-        " " +
-        vc +
-        ")",
-      )
+      qbe_emit(g, "call $pion_vmap_set_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ", " + qbe_abi_ty(vty_u) + " " + vc + ")")
     } else {
       let kv = pir_emit_expr_borrowed(pe, e1, temps)
       let vv = pir_emit_expr_borrowed(pe, e2, temps)
@@ -4405,18 +4048,7 @@ fn pir_emit_fallible_builtin(
       let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
       let vka = pir_emit_vmap_key_args(pe, e1, kty_u, temps)
       let r = qbe_tmp(g)
-      qbe_emit(
-        g,
-        r +
-        " =" +
-        qbe_abi_ty(vty_u) +
-        " call $pion_vmap_get_" +
-        m +
-        "(l " +
-        ov.reg +
-        qbe_vmap_key_call_args(vka) +
-        ")",
-      )
+      qbe_emit(g, r + " =" + qbe_abi_ty(vty_u) + " call $pion_vmap_get_" + m + "(l " + ov.reg + qbe_vmap_key_call_args(vka) + ")")
       qbe_rc_inc(g, r, vty_u)
       pir_drop_temps(pe, temps)
       return qval(r, ty)
@@ -4443,16 +4075,7 @@ fn pir_emit_fallible_builtin(
     return qval(bw, TInt)
   }
   if bname == "Pion.String.slice" {
-    let e1 = pir_arg_expr(args[1])
-    let e2 = pir_arg_expr(args[2])
-    let temps : Array[(String, Ty)] = []
-    let sv = pir_emit_expr_borrowed(pe, e0, temps)
-    let lo_l = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    let hi_l = qbe_as_l(g, pir_emit_expr_borrowed(pe, e2, temps))
-    let r = qbe_tmp(g)
-    qbe_emit(g, r + " =l call $pion_str_slice(l " + sv.reg + ", l " + lo_l + ", l " + hi_l + ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, TString)
+    return pir_emit_rt_call(pe, "pion_str_slice", [e0, pir_arg_expr(args[1]), pir_arg_expr(args[2])], TString)
   }
   if bname == "Pion.Bytes.get" || bname == "Pion.ImmBytes.get" {
     let e1 = pir_arg_expr(args[1])
@@ -4575,15 +4198,10 @@ fn pir_emit_fallible_builtin(
           qbe_emit_arr_elem_addr(g, dp, il, stride)
         }
         match e2 {
-          LStruct(_, fields, _) | LTuple(fields, _) =>
-            if fields.length() == ftys.length() {
-              let fregs = pir_emit_flat_struct_fields_eval(pe, fields, ftys, areg, temps)
-              pir_emit_flat_store_fields(g, ep, fregs, ftys, true)
-            } else {
-              let vv = pir_emit_expr_borrowed(pe, e2, temps)
-              let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
-              qbe_emit_flat_copy_slots_rc(g, ep, vl, ftys, true, true, areg)
-            }
+          LStruct(_, fields, _) | LTuple(fields, _) if fields.length() == ftys.length() => {
+            let fregs = pir_emit_flat_struct_fields_eval(pe, fields, ftys, areg, temps)
+            pir_emit_flat_store_fields(g, ep, fregs, ftys, true)
+          }
           _ => {
             let vv = pir_emit_expr_borrowed(pe, e2, temps)
             let vl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
@@ -4598,25 +4216,20 @@ fn pir_emit_fallible_builtin(
           let vl = qbe_as_l(g, qval(vc, elem))
           qbe_emit_adopt_if_frozen(g, areg, vl, elem, true)
           pir_emit7(g, "call $pion_arr_set(l ", areg, ", l ", il, ", l ", vl, ")")
-        } else if (match elem { TByte => true; _ => false }) {
-          let vw = pir_emit_storeb_rhs(pe, e2, temps)
-          let ep = if g.target_wasm {
-            qbe_emit_wasm_arr_ep(g, areg, il, elem, 0)
-          } else {
-            let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
-            qbe_emit_arr_ep_ty(g, dp, il, elem)
-          }
-          qbe_emit4(g, "storeb ", vw, ", ", ep)
         } else {
-          let vv = pir_emit_expr_borrowed(pe, e2, temps)
-          let vc = pir_coerce_borrowed(pe, vv, elem, temps)
+          let is_byte = elem is TByte
+          let vw = if is_byte {
+            pir_emit_storeb_rhs(pe, e2, temps)
+          } else {
+            pir_coerce_borrowed(pe, pir_emit_expr_borrowed(pe, e2, temps), elem, temps)
+          }
           let ep = if g.target_wasm {
             qbe_emit_wasm_arr_ep(g, areg, il, elem, 0)
           } else {
             let dp = pir_emit_container_checked_dp(pe, e0, areg, e1, il)
             qbe_emit_arr_ep_ty(g, dp, il, elem)
           }
-          qbe_store_arr_elem(g, vc, ep, elem)
+          if is_byte { qbe_emit4(g, "storeb ", vw, ", ", ep) } else { qbe_store_arr_elem(g, vw, ep, elem) }
         }
     }
     pir_drop_temps(pe, temps)
@@ -4769,47 +4382,11 @@ fn pir_emit_fallible_builtin(
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
   }
-  if bname == "Pion.Array.clear" {
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, e0, temps)
-    qbe_emit3(g, "call $pion_arr_clear(l ", av.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.Array.take_imm" {
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, e0, temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_arr_take_imm(l ", av.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, ty)
-  }
-  if bname == "Pion.Bytes.take_imm" {
-    let temps : Array[(String, Ty)] = []
-    let bv = pir_emit_expr_borrowed(pe, e0, temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_bytes_take_imm(l ", bv.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, TImmBytes)
-  }
-  if bname == "Pion.Array.truncate" {
-    let e1 = pir_arg_expr(args[1])
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, e0, temps)
-    let nl = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps))
-    qbe_emit5(g, "call $pion_arr_truncate(l ", av.reg, ", l ", nl, ")")
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
-  if bname == "Pion.Array.extend" {
-    let e1 = pir_arg_expr(args[1])
-    let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, e0, temps)
-    let ov = pir_emit_expr_borrowed(pe, e1, temps)
-    qbe_emit5(g, "call $pion_arr_extend(l ", av.reg, ", l ", ov.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval("0", TUnit)
-  }
+  if bname == "Pion.Array.clear" { return pir_emit_rt_call(pe, "pion_arr_clear", [e0], TUnit) }
+  if bname == "Pion.Array.take_imm" { return pir_emit_rt_call(pe, "pion_arr_take_imm", [e0], ty) }
+  if bname == "Pion.Bytes.take_imm" { return pir_emit_rt_call(pe, "pion_bytes_take_imm", [e0], TImmBytes) }
+  if bname == "Pion.Array.truncate" { return pir_emit_rt_call(pe, "pion_arr_truncate", [e0, pir_arg_expr(args[1])], TUnit) }
+  if bname == "Pion.Array.extend" { return pir_emit_rt_call(pe, "pion_arr_extend", [e0, pir_arg_expr(args[1])], TUnit) }
   if bname == "Pion.Array.reverse" || bname == "Pion.FixedArray.reverse" {
     let temps : Array[(String, Ty)] = []
     let av = pir_emit_expr_borrowed(pe, e0, temps)
@@ -6426,9 +6003,7 @@ fn pir_emit_stmts_seq(
                       }
                       _ => ()
                     }
-                  LSCall(_, _, CBuiltin(sb2), sargs2, _, false, _) if (
-                    sb2 == "Pion.Array.set" || sb2 == "Pion.FixedArray.set"
-                  ) &&
+                  LSCall(_, _, CBuiltin(sb2), sargs2, _, false, _) if (sb2 == "Pion.Array.set" || sb2 == "Pion.FixedArray.set") &&
                     sargs2.length() == 3 =>
                     match (sargs2[0], sargs2[1], sargs2[2]) {
                       (AVal(darr), AVal(didx), AVal(LVar(vn, _))) if vn == tmp &&
@@ -6874,13 +6449,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
           let mut i = 0
           while i < names.length() && i < info.field_tys.length() {
             let fty = info.field_tys[i]
-            let fval = qbe_unpack_val_field(
-              g,
-              v.reg,
-              info.field_offs[i],
-              info.field_sizes[i],
-              fty,
-            )
+            let fval = qbe_unpack_val_field(g, v.reg, info.field_offs[i], info.field_sizes[i], fty)
             pir_bind_var(pe, names[i], tys[i], qbe_coerce_val(g, qval(fval, fty), tys[i]))
             i = i + 1
           }
@@ -7368,13 +6937,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       }
       // Synthetic wrapper scope holds any temporary RC scrutinee so early
       // `return`/`break`/`continue` inside any arm drops it automatically.
-      let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(
-        pe,
-        scrut,
-        sty,
-        arms,
-        dest,
-      )
+      let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(pe, scrut, sty, arms, dest)
       let l_end = qbe_lbl(g, "pir_mend")
       let phi_preds : Array[String] = []
       let phi_regs : Array[String] = []
@@ -7587,17 +7150,7 @@ fn pir_try_emit_lite_int_switch(
   let res_slot = pir_alloc_rc_slot(pe, ty)
   let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
   let sreg = pir_coerce_switch_w(g, sv, root_ty)
-  pir_emit_int_switch_dispatch(
-    pe,
-    sreg,
-    keys,
-    arm_idxs,
-    arm_bodies,
-    LBlock::{ stmts: [], tail: Some(cur_e) },
-    "",
-    res_slot,
-    ty,
-  )
+  pir_emit_int_switch_dispatch(pe, sreg, keys, arm_idxs, arm_bodies, LBlock::{ stmts: [], tail: Some(cur_e) }, "", res_slot, ty)
   Some(qval(pir_load_slot(g, res_slot, ty), ty))
 }
 
@@ -7745,17 +7298,7 @@ fn pir_try_emit_int_switch_with_alias(
   }
   let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
   let sreg = pir_coerce_switch_w(g, sv, root_ty)
-  pir_emit_int_switch_dispatch(
-    pe,
-    sreg,
-    keys,
-    arm_idxs,
-    arm_bodies,
-    def_blk,
-    if slot_override.length() > 0 { "" } else { dest },
-    slot_override,
-    ty,
-  )
+  pir_emit_int_switch_dispatch(pe, sreg, keys, arm_idxs, arm_bodies, def_blk, if slot_override.length() > 0 { "" } else { dest }, slot_override, ty)
   if !g.block_term {
     if slot_override.length() > 0 {
       let r = pir_load_slot(g, slot_override, ty)
@@ -8206,9 +7749,7 @@ fn pir_try_emit_unit_enum_jtbl(
   }
   let span = max_t - min_t + 1
   if span <= 0 || span > 256 || n * 2 < span { return false }
-  if pir_try_emit_dense_const_lut(
-    pe, "", Some(scrut), tags, arm_idxs, arm_bodies, def_blk, min_t, span, dest, "", ty,
-  ) { return true }
+  if pir_try_emit_dense_const_lut(pe, "", Some(scrut), tags, arm_idxs, arm_bodies, def_blk, min_t, span, dest, "", ty) { return true }
   if g.target_wasm { return false }
   let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
   let use_phi = immut_dest && arm_bodies.length() <= 61

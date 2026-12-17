@@ -40,12 +40,8 @@ fn pir_tco_is_trma_ty(ty : Ty) -> Bool {
 }
 
 ///|
-fn pir_tco_expr_is_zero_int(e : LExpr) -> Bool {
-  match e {
-    LLit(k, txt, _) =>
-      txt == "0" && (k == "int" || k == "int64" || k == "uint" || k == "uint64")
-    _ => false
-  }
+fn pir_tco_is_int_kind(k : String) -> Bool {
+  k == "int" || k == "int64" || k == "uint" || k == "uint64"
 }
 
 ///|
@@ -371,13 +367,7 @@ fn pir_tco_step_roots(
       pir_tco_root_set(roots, undo, name, is_r)
     }
     LSLetTuple(names, _, rhs) => {
-      let er_opt = pir_tco_tuple_match_elem_roots(
-        g,
-        rhs,
-        tuple_elem_roots,
-        roots,
-        pre_mut_vars,
-      )
+      let er_opt = pir_tco_tuple_match_elem_roots(g, rhs, tuple_elem_roots, roots, pre_mut_vars)
       let whole_root = pir_tco_is_borrowed_root_expr(g, rhs, roots, pre_mut_vars)
       let mut i = 0
       while i < names.length() {
@@ -385,12 +375,7 @@ fn pir_tco_step_roots(
           Some(er) if i < er.length() => er[i]
           _ => whole_root
         }
-        pir_tco_root_set(
-          roots,
-          undo,
-          names[i],
-          elem_r && !pre_mut_vars.contains(names[i]),
-        )
+        pir_tco_root_set(roots, undo, names[i], elem_r && !pre_mut_vars.contains(names[i]))
         i = i + 1
       }
     }
@@ -515,17 +500,7 @@ fn pir_tco_match_tail_site(
     Some(LBin("+", lhs, rhs, _)) => {
       match rhs {
         LVar(rv, _) =>
-          match pir_tco_try_trma_operand(
-            g,
-            lfn,
-            self_key,
-            stmts,
-            k_add,
-            rv,
-            lhs,
-            roots,
-            pre_mut_vars,
-          ) {
+          match pir_tco_try_trma_operand(g, lfn, self_key, stmts, k_add, rv, lhs, roots, pre_mut_vars) {
             Some(m) => return Some(m)
             None => ()
           }
@@ -533,17 +508,7 @@ fn pir_tco_match_tail_site(
       }
       match lhs {
         LVar(lv, _) =>
-          pir_tco_try_trma_operand(
-            g,
-            lfn,
-            self_key,
-            stmts,
-            k_add,
-            lv,
-            rhs,
-            roots,
-            pre_mut_vars,
-          )
+          pir_tco_try_trma_operand(g, lfn, self_key, stmts, k_add, lv, rhs, roots, pre_mut_vars)
         _ => None
       }
     }
@@ -619,16 +584,7 @@ fn pir_tco_analyze_block(ctx : PirTcoCtx, blk : LBlock, is_tail : Bool, stats : 
   while i < n {
     match blk.stmts[i] {
       LSReturn(re) =>
-        match pir_tco_match_tail_site(
-          g,
-          lfn,
-          ctx.self_key,
-          blk.stmts,
-          i,
-          Some(re),
-          roots,
-          pre_mut_vars,
-        ) {
+        match pir_tco_match_tail_site(g, lfn, ctx.self_key, blk.stmts, i, Some(re), roots, pre_mut_vars) {
           Some(m) => pir_tco_record_match(lfn, m, stats)
           None => ()
         }
@@ -639,30 +595,12 @@ fn pir_tco_analyze_block(ctx : PirTcoCtx, blk : LBlock, is_tail : Bool, stats : 
       }
       LSMatch(scrut, _, arms, dest, _) => {
         let (_, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, lfn.ret_ty)
-        let scrut_is_root = pir_tco_is_borrowed_root_expr(
-          g,
-          scrut,
-          roots,
-          pre_mut_vars,
-        )
-        let elem_roots_opt = pir_tco_tuple_match_elem_roots(
-          g,
-          scrut,
-          ctx.tuple_elem_roots,
-          roots,
-          pre_mut_vars,
-        )
+        let scrut_is_root = pir_tco_is_borrowed_root_expr(g, scrut, roots, pre_mut_vars)
+        let elem_roots_opt = pir_tco_tuple_match_elem_roots(g, scrut, ctx.tuple_elem_roots, roots, pre_mut_vars)
         let mut j = 0
         while j < arms.length() {
           let amark = undo.length()
-          pir_tco_apply_match_arm_roots(
-            arms[j].pat,
-            scrut_is_root,
-            elem_roots_opt,
-            roots,
-            undo,
-            pre_mut_vars,
-          )
+          pir_tco_apply_match_arm_roots(arms[j].pat, scrut_is_root, elem_roots_opt, roots, undo, pre_mut_vars)
           pir_tco_analyze_block(ctx, arms[j].body, child_tail, stats)
           pir_tco_root_restore(roots, undo, amark)
           j = j + 1
@@ -678,16 +616,7 @@ fn pir_tco_analyze_block(ctx : PirTcoCtx, blk : LBlock, is_tail : Bool, stats : 
     i = i + 1
   }
   if is_tail {
-    match pir_tco_match_tail_site(
-      g,
-      lfn,
-      ctx.self_key,
-      blk.stmts,
-      n,
-      blk.tail,
-      roots,
-      pre_mut_vars,
-    ) {
+    match pir_tco_match_tail_site(g, lfn, ctx.self_key, blk.stmts, n, blk.tail, roots, pre_mut_vars) {
       Some(m) => pir_tco_record_match(lfn, m, stats)
       None => ()
     }
@@ -707,7 +636,7 @@ fn pir_tco_wrap_return(
     None => LLit("unit", "()", TUnit)
   }
   if mode == 2 {
-    if pir_tco_expr_is_zero_int(ve) {
+    if ve is LLit(k, "0", _) && pir_tco_is_int_kind(k) {
       LSReturn(LVar(acc_name, ret_ty))
     } else {
       LSReturn(LBin("+", LVar(acc_name, ret_ty), ve, ret_ty))
@@ -732,12 +661,9 @@ fn pir_tco_emit_jump_stmts(
   if mode == 2 {
     match m.delta_opt {
       Some(de) =>
-        if !pir_tco_expr_is_zero_int(de) {
+        if !(de is LLit(k, "0", _) && pir_tco_is_int_kind(k)) {
           out.push(
-            LSAssign(
-              acc_name,
-              LBin("+", LVar(acc_name, lfn.ret_ty), de, lfn.ret_ty),
-            ),
+            LSAssign(acc_name, LBin("+", LVar(acc_name, lfn.ret_ty), de, lfn.ret_ty)),
           )
         }
       None => ()
@@ -811,15 +737,7 @@ fn pir_tco_emit_jump_stmts(
   }
   if in_inner_loop {
     out.push(
-      LSCall(
-        "",
-        TUnit,
-        CBuiltin("__pir_tco_continue"),
-        [],
-        [],
-        false,
-        span_new("", 0, 0),
-      ),
+      LSCall("", TUnit, CBuiltin("__pir_tco_continue"), [], [], false, span_new("", 0, 0)),
     )
   } else {
     out.push(LSContinue)
@@ -863,17 +781,7 @@ fn pir_tco_apply_match_to_out(
     out.push(hoisted[hi])
     hi = hi + 1
   }
-  pir_tco_emit_jump_stmts(
-    ctx.lfn,
-    m,
-    ctx.mode,
-    in_inner_loop,
-    ctx.acc_name,
-    ctx.changed_params,
-    ctx.used_names,
-    ctx.tmp_counter,
-    out,
-  )
+  pir_tco_emit_jump_stmts(ctx.lfn, m, ctx.mode, in_inner_loop, ctx.acc_name, ctx.changed_params, ctx.used_names, ctx.tmp_counter, out)
 }
 
 ///|
@@ -890,16 +798,7 @@ fn pir_tco_rewrite_block(
   while i < n {
     match blk.stmts[i] {
       LSReturn(re) => {
-        match pir_tco_match_tail_site(
-          ctx.g,
-          ctx.lfn,
-          ctx.self_key,
-          out,
-          out.length(),
-          Some(re),
-          ctx.roots,
-          ctx.pre_mut_vars,
-        ) {
+        match pir_tco_match_tail_site(ctx.g, ctx.lfn, ctx.self_key, out, out.length(), Some(re), ctx.roots, ctx.pre_mut_vars) {
           Some(rm) => pir_tco_apply_match_to_out(ctx, rm, in_inner_loop, out)
           None => out.push(pir_tco_wrap_return(ctx.mode, ctx.acc_name, ctx.lfn.ret_ty, Some(re)))
         }
@@ -925,31 +824,13 @@ fn pir_tco_rewrite_block(
       }
       LSMatch(scrut, sty, arms, dest, mty) => {
         let (is_ret_m, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, ctx.lfn.ret_ty)
-        let scrut_is_root = pir_tco_is_borrowed_root_expr(
-          ctx.g,
-          scrut,
-          ctx.roots,
-          ctx.pre_mut_vars,
-        )
-        let elem_roots_opt = pir_tco_tuple_match_elem_roots(
-          ctx.g,
-          scrut,
-          ctx.tuple_elem_roots,
-          ctx.roots,
-          ctx.pre_mut_vars,
-        )
+        let scrut_is_root = pir_tco_is_borrowed_root_expr(ctx.g, scrut, ctx.roots, ctx.pre_mut_vars)
+        let elem_roots_opt = pir_tco_tuple_match_elem_roots(ctx.g, scrut, ctx.tuple_elem_roots, ctx.roots, ctx.pre_mut_vars)
         let narms : Array[LArm] = []
         let mut j = 0
         while j < arms.length() {
           let amark = ctx.undo.length()
-          pir_tco_apply_match_arm_roots(
-            arms[j].pat,
-            scrut_is_root,
-            elem_roots_opt,
-            ctx.roots,
-            ctx.undo,
-            ctx.pre_mut_vars,
-          )
+          pir_tco_apply_match_arm_roots(arms[j].pat, scrut_is_root, elem_roots_opt, ctx.roots, ctx.undo, ctx.pre_mut_vars)
           narms.push(LArm::{
             pat: arms[j].pat,
             body: pir_tco_rewrite_block(ctx, arms[j].body, child_tail, in_inner_loop),
@@ -984,16 +865,7 @@ fn pir_tco_rewrite_block(
   }
 
   let res = if is_tail {
-    match pir_tco_match_tail_site(
-      ctx.g,
-      ctx.lfn,
-      ctx.self_key,
-      out,
-      out.length(),
-      blk.tail,
-      ctx.roots,
-      ctx.pre_mut_vars,
-    ) {
+    match pir_tco_match_tail_site(ctx.g, ctx.lfn, ctx.self_key, out, out.length(), blk.tail, ctx.roots, ctx.pre_mut_vars) {
       Some(tm) => {
         pir_tco_apply_match_to_out(ctx, tm, in_inner_loop, out)
         LBlock::{ stmts: out, tail: None }
