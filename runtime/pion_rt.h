@@ -148,8 +148,10 @@ void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn
  * threads lazily flush their TLS caches on slow paths or pion_rt_trim_thread().
  * Call at a quiescent point outside drop callbacks. */
 void     pion_rt_trim(void);
-/* Flush the calling thread's TLS slab/medium caches if a newer trim epoch has
- * been published since this thread last flushed; lock-free no-op otherwise. */
+/* Flush the calling thread: its free slab slots go back on their
+ * (thread-owned) pages so the next trim can unmap pages it emptied, and its
+ * medium cache is emptied. Call where a thread goes idle after a burst of
+ * allocation. */
 void     pion_rt_trim_thread(void);
 #ifdef __linux__
 /* Opt this process into transparent huge pages for slab pages (SPEC.md §4).
@@ -157,7 +159,8 @@ void     pion_rt_trim_thread(void);
 void     pion_rt_enable_thp(void);
 #endif
 /* Snapshot allocator diagnostics into out[0..count-1] (zero-initialized;
- * slots 7..9: slab advised bytes, live bytes, live objects; SPEC.md §4). */
+ * slots 7..9: slab advised bytes, live bytes, live objects; 13: threads with
+ * a trim flush pending; SPEC.md §4). */
 void     pion_rt_allocator_stats(int64_t *out, int32_t count);
 /* Per slab size class, ascending, 5 slots each: class bytes, mapped pages,
  * advised bytes, live objects, live bytes. Writes at most max_classes classes

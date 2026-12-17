@@ -387,9 +387,10 @@ pub fn exit_code_for_signal(sig : Int) -> Int {
 }
 
 /// Invokes `pion_rt_trim()` to release unused runtime allocator caches:
-/// returns fully free native slab pages in the shared pool and those visible
-/// to the calling thread back to the OS (the shared pool is trimmed even when
-/// the calling thread has never allocated a slab object), drains the bounded
+/// returns fully free native slab pages back to the OS (slab pages are
+/// thread-owned; free slots other threads still cache keep their pages until
+/// they flush, and every page is trimmed even when the calling thread has
+/// never allocated a slab object), drains the bounded
 /// Linux / macOS large-VM reuse cache (`> 256 KiB`), releases the calling thread's
 /// medium-block cache (`<= 256 KiB`) back to the underlying C allocator
 /// (`free`, which may retain it in its own heap), and advances the global
@@ -407,11 +408,12 @@ fn trim_memory_impl() -> Unit {
   c_os_rt_trim()
 }
 
-/// Invokes `pion_rt_trim_thread()` at an idle or wakeup point of a resident
-/// worker thread: flushes this thread's TLS slab and medium-block caches only
-/// when `trim_memory` has advanced the global trim epoch since this thread
-/// last flushed; otherwise returns immediately after a single lock-free
-/// atomic load. Safe outside drop callbacks; no-op on Wasm32 or non-slab
+/// Invokes `pion_rt_trim_thread()` where a resident worker thread goes idle
+/// after a burst of allocation: puts this thread's free slab slots back on
+/// their pages (so the next `trim_memory` unmaps the pages the burst
+/// emptied) and flushes its medium-block cache. Threads also flush on their
+/// own when a trim asked them to before they sleep or wait to receive on a
+/// channel. Safe outside drop callbacks; no-op on Wasm32 or non-slab
 /// runtimes.
 pub fn trim_thread_memory(w : World) -> Unit {
   let _ = w
@@ -456,6 +458,11 @@ fn trim_thread_memory_impl() -> Unit {
 /// unmaps them and it reads `0` right after.
 /// Both large fields are `0` where large blocks come from the C allocator
 /// instead (Windows, runtimes built with allocator overrides).
+/// `trim_pending_threads` counts the `tls_thread_count` threads that have not
+/// flushed their caches since the last `trim_memory` asked them to; slab pages
+/// are thread-owned, so `slab_shared_partial_pages` is `0` and
+/// `slab_shared_remote_lists` counts cross-thread free batches not yet routed
+/// back to their pages.
 /// A snapshot is not atomic across fields, except that a large block moving
 /// between the reuse cache and live use counts in exactly one of
 /// `large_live_bytes` and `large_cached_bytes`.
@@ -473,6 +480,7 @@ pub struct AllocatorStats {
   med_live_bytes : Int64
   large_live_bytes : Int64
   large_cached_bytes : Int64
+  trim_pending_threads : Int64
 }
 
 /// Returns a point-in-time snapshot of runtime allocator state via
@@ -484,8 +492,8 @@ pub fn allocator_stats(w : World) -> AllocatorStats {
 }
 
 fn allocator_stats_impl() -> AllocatorStats {
-  let buf = ptr_alloc(104L)
-  c_os_rt_allocator_stats(buf, 13)
+  let buf = ptr_alloc(112L)
+  c_os_rt_allocator_stats(buf, 14)
   let stats = AllocatorStats::{
     slab_mapped_pages: ptr_read_i64(buf, 0L),
     slab_chunk_bytes: ptr_read_i64(buf, 8L),
@@ -500,6 +508,7 @@ fn allocator_stats_impl() -> AllocatorStats {
     med_live_bytes: ptr_read_i64(buf, 80L),
     large_live_bytes: ptr_read_i64(buf, 88L),
     large_cached_bytes: ptr_read_i64(buf, 96L),
+    trim_pending_threads: ptr_read_i64(buf, 104L),
   }
   ptr_free(buf)
   stats

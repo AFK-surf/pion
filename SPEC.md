@@ -1376,9 +1376,14 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
 Native embedders (and Pion callers via `std/os` `os::trim_memory(w)`) can call
 `void pion_rt_trim(void)` at a phase boundary, outside drop callbacks.
 It returns fully free native slab pages visible to the calling thread, empties its medium-block cache, and increments a global cross-thread trim epoch (`g_trim_epoch`).
-Other live threads lazily flush their own TLS slab (`local_free`, `remote_head`, partial `bump` pages) and medium-block (`med_free`) caches on their next allocator slow path, or explicitly at idle/wakeup points via `void pion_rt_trim_thread(void)` (`std/os` `os::trim_thread_memory(w)`), which is a single lock-free atomic load when the thread's epoch already matches.
-`void pion_rt_allocator_stats(int64_t *out, int32_t count)` (`std/os` `os::allocator_stats(w)`) snapshots up to 13 allocator counters (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`, `slab_advised_bytes`, `slab_live_bytes`, `slab_live_objects`, `med_live_bytes`, `large_live_bytes`, `large_cached_bytes`) into `out[0..count-1]` with zero hot-path overhead (zero-filling `out[0..count-1]` on Wasm32 or non-slab runtimes);
+Other live threads lazily flush their own TLS slab (`local_free`, `remote_head`, an all-free `bump` page) and medium-block (`med_free`) caches on their next allocator slow path, before they block in `pion_sleep_ms` or a channel receive wait, or explicitly at idle/wakeup points via `void pion_rt_trim_thread(void)` (`std/os` `os::trim_thread_memory(w)`).
+`pion_rt_trim_thread` always flushes the calling thread: its free slab slots go back on their pages (an all-free `bump` page stops issuing, so the next trim can unmap it) and its medium-block cache is emptied;
+call it where a thread goes idle after a burst of allocation, so the next trim returns the pages that burst emptied.
+`void pion_rt_allocator_stats(int64_t *out, int32_t count)` (`std/os` `os::allocator_stats(w)`) snapshots up to 14 allocator counters (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`, `slab_advised_bytes`, `slab_live_bytes`, `slab_live_objects`, `med_live_bytes`, `large_live_bytes`, `large_cached_bytes`, `trim_pending_threads`) into `out[0..count-1]` with zero hot-path overhead (zero-filling `out[0..count-1]` on Wasm32 or non-slab runtimes);
 it never writes past `out[count-1]`, so callers passing `count = 7` see the first seven unchanged.
+With thread-owned slab pages (below) `slab_shared_partial_pages` (`out[2]`) is always `0` and `slab_shared_remote_lists` (`out[3]`) counts the batches of cross-thread frees not yet routed back to their pages.
+`trim_pending_threads` (`out[13]`) is how many of the `tls_thread_count` threads have not flushed their caches since the last trim asked them to (an atomic flag per thread, read under the slab lock;
+no other thread's free lists are read).
 `slab_advised_bytes` (`out[7]`) is exact at the call: the bytes of the granules that `pion_rt_trim()` marked advised (and passed to `madvise` / `MEM_RESET`, whose result is not checked) and that no allocation has reused since (still counted in `slab_mapped_pages`).
 `slab_live_objects` (`out[9]`) and `slab_live_bytes` (`out[8]`, the sum over size classes of objects times slot size) are the slab slots still allocated as counted by the last `pion_rt_trim()` of any thread (automatic trims included;
 `trim_epoch` names it): the issued slots of each surviving page minus every free slot that trim staged or hid.
@@ -1394,28 +1399,23 @@ Native Linux and macOS runtimes with the slab allocator map every block over 256
 `large_live_bytes` (`out[11]`) is exact at the call: the mapped bytes of such blocks handed out and not yet freed;
 `large_cached_bytes` (`out[12]`) is the mapped bytes of the freed blocks kept for reuse, `0` right after `pion_rt_trim()`.
 A block moving between the reuse cache and live use changes both fields under the lock the snapshot reads them under, so it never drops out of both;
-the snapshot is not atomic across all thirteen fields (medium counters and blocks mapped or unmapped outside the cache move independently).
+the snapshot is not atomic across all fourteen fields (medium counters and blocks mapped or unmapped outside the cache move independently).
 Both are `0` where blocks over 256 KiB come from the C allocator (Windows, and runtimes built with the `PION_RT_MALLOC` overrides).
 `int32_t pion_rt_allocator_slab_classes(int64_t *out, int32_t max_classes)` (`std/os` `os::allocator_slab_class_stats(w)`) writes 5 `int64_t` per slab size class in ascending order (`class_bytes`, `mapped_pages`, `advised_bytes`, `live_objects`, `live_bytes`, counted as the totals above, under one lock) for at most `max_classes` classes and returns how many it wrote (18 at most).
 `max_classes == 0` returns the class count (18) and writes nothing;
 a negative `max_classes`, or a null `out` with `max_classes > 0`, returns `0` and writes nothing.
 Each column sums to the matching `pion_rt_allocator_stats` slot (`out[0]`, `out[7]`, `out[9]`, `out[8]`) when nothing allocates or trims between the two calls.
 Wasm32 and runtimes without the slab allocator return `0`.
-Each thread issues slots on demand
-from its active 64 KiB page per size class. A partially issued page can be
-returned by its owner once all issued slots are free. Exiting threads return their partially issued bump pages and free slab lists to
-the shared pool in O(classes) time (independent of freed slot count) without
-running a synchronous trim.
-Subsequent threads reuse both partial pages and single returned remote lists
-(without hoarding the entire remote chain), and an explicit `pion_rt_trim()`
-releases empty partial or full pages visible to the caller back to the OS.
-Even a caller that has never allocated a slab object trims the shared pool.
-Free slots collected from surviving pages return to the shared pool as one list per page, available to any thread.
-Pages with live objects,
-slots held by other threads, or an active cursor on another thread can stay
-mapped until another trim.
-A fully issued page that stays mapped gives every granule but its first (4 KiB, or the OS page when larger: 16 KiB on Apple Silicon) whose slots are all free back to the kernel (`MADV_DONTNEED`, `MADV_FREE_REUSABLE` on Apple, `MEM_RESET` on Windows), and the free slots touching those granules stay off every free list until an allocation of that size class finds the shared pool empty: it then takes all of that page's held-back slots before a new page is mapped.
-Within a class, pages with fewer advised granules are reused first in four groups (1, 2–3, 4–7, 8–15).
+Slab pages are thread-owned (as in mimalloc): each 64 KiB page belongs to the thread that mapped or adopted it, which issues its slots on demand and is the only thread that hands its free slots out again.
+A slot freed on another thread (a frozen object) goes back, in batches, onto its own page, which then lists for its owner, so short-lived objects of one thread never fill holes left in another thread's pages of long-lived objects, and a page a burst of allocation emptied is unmapped by the next trim instead of staying pinned by objects of other threads.
+A thread short of slots takes, in order, a batch from its own pages, its active page, its own pages with advised granules, then an orphan page, before mapping a new one (or running a due automatic trim).
+An exiting thread puts its free slots back on its pages and leaves them as orphans that the next thread short of a page of that class adopts whole (the next trim unmaps those with no live slot);
+no page ever refers to an exited thread.
+`pion_rt_trim()` routes pending cross-thread frees and the caller's own free slots back to their pages, unmaps pages whose slots are all free, hands back the granules whose slots are all issued and free, and rebuilds every thread's page lists.
+Even a caller that has never allocated a slab object trims every page.
+Free slots other threads still cache (until they flush, see above) and active bump pages of other threads keep their pages mapped until another trim.
+A page that stays mapped gives every granule but its first (4 KiB, or the OS page when larger: 16 KiB on Apple Silicon) whose slots are all issued and free back to the kernel (`MADV_DONTNEED`, `MADV_FREE_REUSABLE` on Apple, `MEM_RESET` on Windows), and the free slots touching those granules stay off every free list until the page's owner (or the thread adopting it) has no other free slot and no active page of that size class: it then takes all of that page's held-back slots before a new page is mapped.
+Of a thread's pages with advised granules in a class, the one with the fewest is refilled first.
 On Linux and Apple targets (`__linux__`, `__APPLE__`) with default VM slab allocation (no `PION_RT_MALLOC` override), allocations strictly larger than `256 KiB` (container backings, large managed objects such as `String`, and large file/pipe read buffers) use `mmap`/`munmap` with a bounded 4-slot (`<= 16 MiB` payload + header/prefix rounded to 16 KiB, or to the OS page where larger, per slot, best-fit `<= 1.5x`) LRU reuse cache that is drained by `pion_rt_trim()`, keeping steady-state and varying-size churn fast while preventing freed large buffers from accumulating as dirty `Malloc Large (empty)` regions under `libmalloc` deferred reclaim, or pinning arenas of a long-lived many-thread service once glibc raises its dynamic `M_MMAP_THRESHOLD`.
 Zero-initialized large container backings (`Bytes::new` and `Map` table growth strictly larger than `256 KiB`) avoid redundant eager `memset` on OS zero pages: Windows and custom-allocator builds allocate via `PION_RT_CALLOC(1, bytes)`, while Linux / macOS `PION_LARGE_VM` skips `memset` on fresh anonymous `mmap` blocks and zeroes only recycled LRU cache hits.
 On Linux, `void pion_rt_enable_thp(void)` (declared in `pion_rt.h`, called before the first slab allocation) opts the process into transparent huge pages for slab pages: it maps one slab region of up to 1 GiB of address space (`MAP_NORESERVE`) on a 2 MiB boundary, advised `MADV_HUGEPAGE`, from which slab pages are carved before any default reservation.
@@ -4368,12 +4368,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `exit_code_for_signal(sig)` is `128 + sig` (`proc::ExitStatus::shell_code` uses it for a child a signal ended), and `SIGHUP`/`SIGINT`/`SIGTERM` are `1`/`2`/`15`. `execve` resets these handlers to the default in `std/proc` children.
   - `trim_memory(w) -> Unit`: invokes `pion_rt_trim()` (`libpionrt.a` `+0 B`, no-op on Wasm32 or non-slab runtimes;
     call at phase boundaries outside drop callbacks).
-    Trims the shared pool even when the calling thread has never allocated a slab object.
-    Returns fully free native slab pages visible to the calling thread and drains the bounded Linux / macOS large-VM reuse cache (`> 256 KiB`) back to the OS, releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident), and advances the global cross-thread trim epoch so other live threads lazily flush their TLS caches on slow paths or `trim_thread_memory(w)`.
+    Trims every slab page even when the calling thread has never allocated a slab object.
+    Returns fully free native slab pages (free slots other threads still cache keep theirs until those threads flush) and drains the bounded Linux / macOS large-VM reuse cache (`> 256 KiB`) back to the OS, releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident), and advances the global cross-thread trim epoch so other live threads lazily flush their TLS caches on slow paths or `trim_thread_memory(w)`.
   - `trim_thread_memory(w) -> Unit`: invokes `pion_rt_trim_thread()` (no-op on Wasm32 or non-slab runtimes).
-    Call at idle or wakeup points on resident worker threads to flush this thread's TLS slab and medium-block caches when `trim_memory` has advanced the global trim epoch since its last flush;
-    otherwise returns immediately after a single lock-free atomic load.
-  - `AllocatorStats` (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`, `slab_advised_bytes`, `slab_live_bytes`, `slab_live_objects`, `med_live_bytes`, `large_live_bytes`, `large_cached_bytes` : `Int64`) and `allocator_stats(w) -> AllocatorStats`: invokes `pion_rt_allocator_stats` (all 13 slots) to return a point-in-time snapshot of runtime allocator state with zero hot-path overhead (all fields `0` on Wasm32 or non-slab runtimes).
+    Call where a resident worker thread goes idle after a burst of allocation: it always puts this thread's free slab slots back on their pages (so the next `trim_memory` unmaps the pages the burst emptied) and empties its medium-block cache.
+  - `AllocatorStats` (`slab_mapped_pages`, `slab_chunk_bytes`, `slab_shared_partial_pages`, `slab_shared_remote_lists`, `med_cached_bytes`, `tls_thread_count`, `trim_epoch`, `slab_advised_bytes`, `slab_live_bytes`, `slab_live_objects`, `med_live_bytes`, `large_live_bytes`, `large_cached_bytes`, `trim_pending_threads` : `Int64`) and `allocator_stats(w) -> AllocatorStats`: invokes `pion_rt_allocator_stats` (all 14 slots) to return a point-in-time snapshot of runtime allocator state with zero hot-path overhead (all fields `0` on Wasm32 or non-slab runtimes).
     `slab_advised_bytes` (granules `trim_memory` marked advised and no allocation has reused since, still in `slab_mapped_pages`) is exact at the call;
     `slab_live_objects` / `slab_live_bytes` are as counted by the last `trim_memory` (§4: exact when every other thread flushed its caches before that trim, an upper bound otherwise), which tells a growing live set from sparse pages pinned across many threads.
     `med_live_bytes` (medium blocks allocated and not freed) and `large_live_bytes` (mapped bytes of blocks over 256 KiB allocated and not freed) are exact at the call, and `large_cached_bytes` is the freed large blocks kept for reuse (`0` after `trim_memory`);
