@@ -16,7 +16,8 @@
 # Options:
 #   --out-dir <dir>    Output directory for .o and .a files (default: <repo>/out)
 #   --rt-lib <path>    Output path for libpionrt.a (default: <out-dir>/libpionrt.a)
-#   --cli              Also build pion_cli.o and libpionrt_cli.a
+#   --cli              Also build pion_cli.o and libpionrt_cli.a (pion_rt.o + pion_math.o +
+#                      pion_cli.o + the SIMD members, so it links `pionc` on its own)
 #   --cli-lib <path>   Output path for libpionrt_cli.a (implies --cli; default: <out-dir>/libpionrt_cli.a)
 #   --simd             Also build pion_simd.o and libpionrt_simd.a (auto-enabled with --out-dir/default out/)
 #   --simd-lib <path>  Output path for libpionrt_simd.a (implies --simd; default: <out-dir>/libpionrt_simd.a)
@@ -572,12 +573,33 @@ pion_sha256_stdin() {
   fi
 }
 
+# libpionrt_cli.a also carries the SIMD members: `pionc` calls them itself
+# (`pion_simd_find_str` in ssa_dedup), so a hand-written Stage 0 link
+# `cc seed.o libpionrt_cli.a -lm -lpthread` must resolve without
+# libpionrt_simd.a. Archive members link lazily, so a link that passes
+# libpionrt_simd.a ahead of it too still takes each member once. Compiling
+# them for --cli alone never writes a libpionrt_simd.a nobody asked for.
+NEED_SIMD_OBJS=$BUILD_SIMD
+if [ "$BUILD_CLI" -eq 1 ] && [ -f "$RT_DIR/pion_simd.c" ]; then
+  NEED_SIMD_OBJS=1
+fi
+SIMD_MEMBERS=""
+if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+  # Separate archive members (one per optional kernel family) so a binary
+  # links only the members whose symbols it references (+0 B otherwise).
+  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes pion_simd_crc32; do
+    [ -f "$RT_DIR/$_simd_member.c" ] || continue
+    SIMD_MEMBERS="$SIMD_MEMBERS $_simd_member"
+  done
+fi
+
 CLI_OBJ=""
 if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_OBJ="$WORK_DIR/pion_cli.o"
   # The runtime's source identity, half of `pionc`'s semantic compiler id
   # (runtime/pion_cli.c `pion_cli_compiler_id`, SPEC.md "Compiler Fingerprint"):
-  # the sources compiled into libpionrt_cli.a, never the host compiler or its
+  # the sources compiled into libpionrt_cli.a (the SIMD members included),
+  # never the host compiler or its
   # flags (this script passes no macro that changes what they do). Custom
   # PION_RT_EXTRA_CFLAGS can pull in inputs this hash does not see (`-include`,
   # `-D...`, `-I...`), and without a hashing tool there is nothing to compile
@@ -585,7 +607,14 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_SRC_ID=""
   if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
     CLI_SRC_ID="$(
-      for _f in pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_cli.c; do
+      _cli_srcs="pion_rt.h pion_prof.h pion_rt.c pion_math.c pion_cli.c"
+      if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+        _cli_srcs="$_cli_srcs pion_simd.c"
+        for _simd_member in $SIMD_MEMBERS; do
+          _cli_srcs="$_cli_srcs $_simd_member.c"
+        done
+      fi
+      for _f in $_cli_srcs; do
         printf '%s %s\n' "$_f" "$(wc -c < "$RT_DIR/$_f" | tr -d ' ')"
         cat "$RT_DIR/$_f"
       done | pion_sha256_stdin
@@ -599,7 +628,7 @@ if [ "$BUILD_CLI" -eq 1 ]; then
 fi
 
 SIMD_OBJ=""
-if [ "$BUILD_SIMD" -eq 1 ]; then
+if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
   SIMD_OBJ="$WORK_DIR/pion_simd.o"
   # Keep -O2 (never -Os) for SIMD kernels, and preserve Windows SEH unwind
   # tables (.pdata/.xdata) so RtlUnwindEx / longjmp / C++ unwind can walk
@@ -644,15 +673,10 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   # shellcheck disable=SC2086
   compile_unit pion_cli $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF
 fi
-if [ "$BUILD_SIMD" -eq 1 ]; then
+if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
   # shellcheck disable=SC2086
   compile_unit pion_simd $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS
-  SIMD_MEMBERS=""
-  # Separate archive members (one per optional kernel family) so a binary
-  # links only the members whose symbols it references (+0 B otherwise).
-  for _simd_member in pion_simd_strip pion_simd_f32 pion_simd_bytes pion_simd_crc32; do
-    [ -f "$RT_DIR/$_simd_member.c" ] || continue
-    SIMD_MEMBERS="$SIMD_MEMBERS $_simd_member"
+  for _simd_member in $SIMD_MEMBERS; do
     # pion_simd_bytes holds six entry points that callers use one or two at a
     # time (std/regex: the two substring searches): per-function sections let
     # an ELF link drop the rest (Mach-O dead-strips per symbol already; COFF
@@ -706,35 +730,40 @@ if [ "$SIZE_GATE" -eq 1 ]; then
   }
 fi
 
+# Strip every SIMD object once: libpionrt_cli.a and libpionrt_simd.a archive
+# the same bytes.
+if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+  for _simd_unit in pion_simd $SIMD_MEMBERS; do
+    _simd_obj="$WORK_DIR/$_simd_unit.o"
+    if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+      strip -x "$_simd_obj"
+    elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+      # Never run GNU strip --strip-unneeded on COFF SIMD objects: it preserves
+      # Windows SEH .pdata/.xdata unwind tables whose local symbol references
+      # binutils strip corrupts (causing UCRT RtlUnwindEx/longjmp SIGSEGV).
+      strip --strip-unneeded "$_simd_obj"
+    fi
+    chmod 0644 "$_simd_obj"
+  done
+fi
+
 if [ "$BUILD_CLI" -eq 1 ]; then
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
   rm -f "$CLI_LIB_TMP"
   pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$MATH_OBJ" "$CLI_OBJ"
+  if [ "$NEED_SIMD_OBJS" -eq 1 ]; then
+    for _simd_unit in pion_simd $SIMD_MEMBERS; do
+      pion_ar "$CLI_LIB_TMP" "$WORK_DIR/$_simd_unit.o"
+    done
+  fi
 fi
 
 if [ "$BUILD_SIMD" -eq 1 ]; then
-  if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
-    strip -x "$SIMD_OBJ"
-  elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
-    # Never run GNU strip --strip-unneeded on COFF pion_simd.o: it preserves
-    # Windows SEH .pdata/.xdata unwind tables whose local symbol references
-    # binutils strip corrupts (causing UCRT RtlUnwindEx/longjmp SIGSEGV).
-    strip --strip-unneeded "$SIMD_OBJ"
-  fi
-  chmod 0644 "$SIMD_OBJ"
   SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
   rm -f "$SIMD_LIB_TMP"
-  pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
-  for _simd_member in $SIMD_MEMBERS; do
-    _simd_member_obj="$WORK_DIR/$_simd_member.o"
-    if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
-      strip -x "$_simd_member_obj"
-    elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
-      strip --strip-unneeded "$_simd_member_obj"
-    fi
-    chmod 0644 "$_simd_member_obj"
-    pion_ar "$SIMD_LIB_TMP" "$_simd_member_obj"
+  for _simd_unit in pion_simd $SIMD_MEMBERS; do
+    pion_ar "$SIMD_LIB_TMP" "$WORK_DIR/$_simd_unit.o"
   done
 fi
 

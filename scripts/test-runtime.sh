@@ -125,6 +125,56 @@ chmod +x "$_GLOB_DIR/repo/out/qbe" "$_GLOB_DIR/fake_stage0"
 )
 }
 
+# libpionrt_cli.a links `pionc` on its own, SIMD kernels included (`pionc`
+# calls pion_simd_find_str): a hand-written Stage 0 link passes no
+# libpionrt_simd.a. A custom --rt-lib/--cli-lib build writes no
+# libpionrt_simd.a nobody asked for, and libpionrt.a stays pion_rt.o +
+# pion_math.o, byte for byte the archive step 1 built.
+check_cli_simd() {
+_CS_DIR="$PREP_DIR/cli_simd"
+mkdir -p "$_CS_DIR"
+CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$_CS_DIR/libpionrt.a" \
+    --cli-lib "$_CS_DIR/libpionrt_cli.a" --no-size-gate
+if [ -e "$_CS_DIR/libpionrt_simd.a" ] || [ -e "$_CS_DIR/pion_simd.o" ]; then
+    echo "FAIL: build-runtime.sh --rt-lib/--cli-lib wrote an unrequested libpionrt_simd.a or pion_simd.o" >&2
+    exit 1
+fi
+_CS_RT="$(ar t "$_CS_DIR/libpionrt.a" | grep -v '^__\.SYMDEF' | tr '\n' ' ')"
+if [ "$_CS_RT" != "pion_rt.o pion_math.o " ]; then
+    echo "FAIL: libpionrt.a members are '$_CS_RT', want 'pion_rt.o pion_math.o '" >&2
+    exit 1
+fi
+cmp "$_CS_DIR/libpionrt.a" "$OUT_DIR/libpionrt.a" || {
+    echo "FAIL: libpionrt.a of a --cli build differs from step 1's" >&2
+    exit 1
+}
+for _CS_LIB in "$_CS_DIR/libpionrt_cli.a" "$OUT_DIR/libpionrt_cli.a"; do
+    if ! ar t "$_CS_LIB" | grep -qx 'pion_simd_bytes.o'; then
+        echo "FAIL: $_CS_LIB lacks the pion_simd_bytes.o member" >&2
+        exit 1
+    fi
+done
+cat > "$_CS_DIR/cli_simd_link.c" <<'CEOF'
+#include "pion_rt.h"
+#include <stdio.h>
+int main(void) {
+    void *hay = pion_str_from_cstr("abc needle xyz needle", 21);
+    void *needle = pion_str_from_cstr("needle", 6);
+    void *absent = pion_str_from_cstr("pion", 4);
+    int32_t a = pion_simd_find_str(hay, 0, 21, needle);
+    int32_t b = pion_simd_find_str(hay, 5, 21, needle);
+    int32_t c = pion_simd_find_str(hay, 0, 21, absent);
+    if (a != 4 || b != 15 || c != -1) {
+        fprintf(stderr, "FAIL: pion_simd_find_str via libpionrt_cli.a: %d %d %d, want 4 15 -1\n", a, b, c);
+        return 1;
+    }
+    return 0;
+}
+CEOF
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+    "$_CS_DIR/cli_simd_link.c" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/test_cli_simd_link"
+}
+
 # Each job owns its outputs and log. Keep errexit active in multi-command
 # jobs and drain even on interruption before removing their private tree.
 prep_start() {
@@ -145,6 +195,7 @@ if [ "$MODE" = prep ]; then
     prep_start qbe sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe"
 fi
 prep_start glob check_glob
+prep_start cli_simd check_cli_simd
 prep_start archive build_hooks_archive
 if [ "$HOST_OS" = Darwin ]; then
     prep_start darwin check_darwin
@@ -286,6 +337,8 @@ fi
 "$OUT_DIR/test_alloc_hooks_archive"
 # On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
 "$OUT_DIR/test_simd_o2"
+# pion_simd_find_str from libpionrt_cli.a alone, as `pionc` links it.
+"$OUT_DIR/test_cli_simd_link"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
     echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
     exit 1
