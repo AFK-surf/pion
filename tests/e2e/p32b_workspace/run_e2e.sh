@@ -142,6 +142,66 @@ done
 check_lock_error extra 'alpha, beta, delta, eta, gamma (+1 more)'
 mv "$ENTRY/original.lock" "$ENTRY/pion.lock"
 
+# A --locked load that resolves [dev-dependencies] points at a refresh that
+# locks them too: a plain `pionc check` (which never resolves them) does not.
+DEVP="$TMP_DIR/devpkg"
+mkdir -p "$DEVP/src"
+wf > "$DEVP/pion.toml" <<EOF
+[package]
+name = "devpkg"
+version = "0.1.0"
+[dev-dependencies]
+auxd = { package = "ext_aux", git = "file://$AUX_REPO", rev = "$AUX_REV" }
+EOF
+wf > "$DEVP/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+wf > "$DEVP/src/lib_test.pion" <<'EOF'
+import "auxd" as auxd
+test "aux" {
+  debug_assert(auxd::bump(one()) == 101, "aux")
+}
+EOF
+dev_hint='(run `pionc fetch` or `pionc check --include-tests` without --locked to lock dev-dependencies and update'
+# check_dev_lock_error <modes> <message prefix> <pionc args...>: exit 1, the
+# refresh hint right after the prefix, in each of <modes> (text, --json).
+check_dev_lock_error() {
+  modes="$1"
+  want="$2 $dev_hint $DEVP/pion.lock"
+  shift 2
+  for opt in $modes; do
+    [ "$opt" != text ] || opt=''
+    rc=0
+    err=$("$PIONC" "$@" $opt "$DEVP" 2>&1) || rc=$?
+    case "$opt:$err" in
+      ":error: $want"* | "--json:{\"ok\":false,\"error\":\"$want"*) ;;
+      *) rc="$rc (unexpected message)" ;;
+    esac
+    [ "$rc" = 1 ] || {
+      echo "FAIL: $* $opt expected rc=1 and $want, got rc=$rc $err" >&2
+      exit 1
+    }
+  done
+}
+"$PIONC" check "$DEVP" >/dev/null
+check_dev_lock_error 'text --json' 'git dependency `auxd` is not locked in pion.lock' check --include-tests --locked
+check_dev_lock_error 'text --json' 'git dependency `auxd` is not locked in pion.lock' test --locked
+# `pionc fetch` reports a failed load as text, even under --json.
+check_dev_lock_error text 'git dependency `auxd` is not locked in pion.lock' fetch --locked
+"$PIONC" check --include-tests "$DEVP" >/dev/null
+"$PIONC" check --locked --include-tests "$DEVP" >/dev/null
+"$PIONC" test --locked --offline "$DEVP" >/dev/null
+cp "$DEVP/pion.lock" "$DEVP/original.lock"
+wf >> "$DEVP/pion.lock" <<EOF
+[[package]]
+name = "zeta"
+git = "file://other"
+rev = "$AUX_REV"
+EOF
+check_dev_lock_error 'text --json' 'pion.lock is out of date' check --include-tests --locked
+mv "$DEVP/original.lock" "$DEVP/pion.lock"
+"$PIONC" fetch --locked "$DEVP" >/dev/null
+
 # 2. Build a virtual multi-package workspace: packages/core, packages/ui, cmd/app.
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/packages/core/src" "$WS/packages/ui/src" "$WS/cmd/app/src"
