@@ -42,6 +42,7 @@
 #include <TargetConditionals.h>
 #include <crt_externs.h>
 #include <sys/event.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #if TARGET_OS_OSX
 #include <libproc.h>
@@ -741,7 +742,8 @@ static void record_wait_status(PionProc *p, int status) {
  * permission error against any live member still fails with EPERM. */
 static int pgrp_has_only_zombies(pid_t pgid) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid};
-    for (int attempt = 0; attempt < 4; attempt++) {
+    enum { max_attempts = 4 };
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
         size_t len = 0;
         if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) {
             return (errno == ESRCH || errno == ENOENT) ? 1 : 0;
@@ -765,15 +767,25 @@ static int pgrp_has_only_zombies(pid_t pgid) {
             return (serr == ESRCH || serr == ENOENT) ? 1 : 0;
         }
         size_t count = got / sizeof(struct kinfo_proc);
-        int only_zombies = 1;
+        int exiting = 0;
         for (size_t i = 0; i < count; i++) {
-            if (procs[i].kp_proc.p_stat != SZOMB) {
-                only_zombies = 0;
-                break;
+            if (procs[i].kp_proc.p_stat == SZOMB) continue;
+            if (!(procs[i].kp_proc.p_flag & P_WEXIT)) {
+                free(procs);
+                return 0;
             }
+            exiting = 1;
         }
         free(procs);
-        return only_zombies;
+        if (!exiting) return 1;
+        /* XNU can already deny the signal while a member is exiting but
+         * still listed as runnable. Recheck the group, never resend the
+         * signal. Share the ENOMEM retry budget (at most three 1 ms naps).
+         * P_WEXIT alone is never proof that the group is gone. */
+        if (attempt + 1 < max_attempts) {
+            const struct timespec nap = {0, 1000000};
+            (void)nanosleep(&nap, NULL);
+        }
     }
     return 0;
 }
