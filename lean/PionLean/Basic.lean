@@ -345,6 +345,7 @@ variable {α : Type u}
 @[simp] def make (n : Std.I32) (x : α) : Pion.FixedArray α := ⟨listMake n x⟩
 @[simp] def from_array (a : Pion.Array α) : Pion.FixedArray α := ⟨a.val⟩
 def length (a : Pion.FixedArray α) : Result Std.I32 := lengthOf a.val.length
+@[simp] def is_empty (a : Pion.FixedArray α) : Bool := a.val.isEmpty
 def get (a : Pion.FixedArray α) (i : Std.I32) : Result α := listGet a.val i
 def set (a : Pion.FixedArray α) (i : Std.I32) (x : α) : Result (Pion.FixedArray α) := do
   let l ← listSet a.val i x
@@ -471,6 +472,7 @@ def bytesOfString (s : _root_.String) : List Std.U8 :=
   if s0 < e0 then ⟨sb.val ++ (bs.drop s0).take (e0 - s0)⟩ else sb
 @[simp] def clear (_ : Pion.StringBuilder) : Pion.StringBuilder := ⟨[]⟩
 def length (sb : Pion.StringBuilder) : Result Std.I32 := lengthOf sb.val.length
+@[simp] def is_empty (sb : Pion.StringBuilder) : Bool := sb.val.isEmpty
 def to_string (sb : Pion.StringBuilder) : _root_.String :=
   match _root_.String.fromUTF8? ⟨(sb.val.map byteOfU8).toArray⟩ with
   | some s => s
@@ -507,6 +509,7 @@ def listRemove [BEq κ] : List (κ × ν) → κ → List (κ × ν)
 @[simp] def clear (_ : Pion.Map κ ν) : Pion.Map κ ν := ⟨[]⟩
 @[simp] def contains [BEq κ] (m : Pion.Map κ ν) (k : κ) : Bool := (m.get k).isSome
 def length (m : Pion.Map κ ν) : Result Std.I32 := lengthOf m.entries.length
+@[simp] def is_empty (m : Pion.Map κ ν) : Bool := m.entries.isEmpty
 @[simp] def copy (m : Pion.Map κ ν) : Pion.Map κ ν := m
 end Map
 
@@ -515,6 +518,8 @@ end Map
 namespace String
 /-- `s.length()`: the UTF-8 byte length. -/
 def length (s : _root_.String) : Result Std.I32 := lengthOf s.utf8ByteSize
+/-- `s.is_empty()`: zero UTF-8 bytes, the same measure as `length`. -/
+@[simp] def is_empty (s : _root_.String) : Bool := s.utf8ByteSize == 0
 @[simp] def concat (a b : _root_.String) : _root_.String := a ++ b
 end String
 

@@ -3630,3 +3630,46 @@ test "sig: #feff cpat?: and tl?: round-trip and #thread_local invalidation" {
     "summarize_file_sigs_try_lite must escalate on #thread_local + #sig-lite",
   )
 }
+
+///|
+test "sig: is_empty on Map, String, StringBuilder and FixedArray keeps #feff pure across the stub" {
+  let dep_src =
+    #|pub fn map_e(m : Map[String, Int]) -> Bool { m.is_empty() }
+    #|pub fn str_e(s : String) -> Bool { s.is_empty() }
+    #|pub fn sb_e(sb : StringBuilder) -> Bool { sb.is_empty() }
+    #|pub fn fa_e(fa : FixedArray[Int]) -> Bool { fa.is_empty() }
+    #|pub fn map_c(m : Map[String, Int]) -> Bool { m.contains("k") && m.length() > 0 }
+  let dep_cr = check_source_files_with_imports("ise_dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  for name in ["map_e", "str_e", "sb_e", "fa_e", "map_c"] {
+    assert_true(stub.contains("// @pion-feff " + name + "|||\n"), name + " must stay pure in the stub:\n" + stub)
+  }
+  // Downstream code type-checks the same against the `.pionstub` as against the source.
+  let stub_cr = check_source_files_with_imports_mapped_dep("ise_dep", ["ise_dep.pionstub"], [stub], [], [], [], true, false)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics))
+  let app_src =
+    #|import "ise_dep" as d
+    #|pub fn all(m : Map[String, Int], s : String, sb : StringBuilder, fa : FixedArray[Int]) -> Bool {
+    #|  d::map_e(m) && d::str_e(s) && d::sb_e(sb) && d::fa_e(fa) && m.is_empty() && s.is_empty() && sb.is_empty() && fa.is_empty()
+    #|}
+  let app_cr = check_source_files_with_imports(
+    "ise_app",
+    ["app.pion"],
+    [app_src],
+    [ImportedPkg::{ name: "ise_dep", tc: dep_cr.tc }],
+    true,
+  )
+  assert_true(app_cr.diagnostics.length() == 0, check_result_to_json(app_cr.diagnostics))
+  let app_stub = emit_pion_stub_ex_tc(app_cr.pkg, app_cr.tc, "", "")
+  assert_true(app_stub.contains("// @pion-pure all|"), "cross-package is_empty caller must stay pure:\n" + app_stub)
+  let app_cr2 = check_source_files_with_imports(
+    "ise_app",
+    ["app.pion"],
+    [app_src],
+    [ImportedPkg::{ name: "ise_dep", tc: stub_cr.tc }],
+    true,
+  )
+  assert_true(app_cr2.diagnostics.length() == 0, check_result_to_json(app_cr2.diagnostics))
+  assert_eq(emit_pion_stub_ex_tc(app_cr2.pkg, app_cr2.tc, "", ""), app_stub)
+}
