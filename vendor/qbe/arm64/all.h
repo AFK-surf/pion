@@ -39,7 +39,10 @@ int arm64_slotpair(Ins *, uint padding, int firstspill, ArmSlotPair *);
 
 /* emit.c */
 void arm64_emitfn(Fn *, FILE *);
-int arm64_macho_needs_far(Fn *, uint64_t *);
+uint64_t arm64_est_fn_bytes(Fn *);
+Ins *arm64_tbz_ins(Blk *, Fn *, uint *);
+uchar *arm64_tbz_plan(Fn *);
+int arm64_macho_settle(Fn *, uint64_t *, uchar *);
 
 /* Can fn run without a frame once every call is a tail call? (emit.c and
  * macho.c agree byte for byte): no stack slot, no callee-saved register
@@ -54,7 +57,7 @@ arm64_frameless_if(Fn *fn, uint64_t frame)
 }
 
 static inline int
-arm64_frameless(Fn *fn, uint64_t frame, TailPlan *tp)
+arm64_frameless(Fn *fn, uint64_t frame, const TailPlan *tp)
 {
 	return tp->nkeep == 0 && arm64_frameless_if(fn, frame);
 }

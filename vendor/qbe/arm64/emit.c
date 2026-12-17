@@ -1194,7 +1194,7 @@ sat_mul_u64(uint64_t a, uint64_t b)
 	return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
 }
 
-static uint64_t
+uint64_t
 arm64_est_fn_bytes(Fn *fn)
 {
 	uint64_t est = 512; /* prologue / vararg save / callee-save / epilogue margin */
@@ -1220,6 +1220,98 @@ arm64_est_fn_bytes(Fn *fn)
 		}
 	}
 	return est;
+}
+
+/* A block whose conditional jump reads only a one-bit test of a register
+ * (`tst rN, #(1 << k)` its last real instruction, a Jjfieq / Jjfine jump)
+ * branches with a single tbz / tbnz instead of tst + b.cond. Returns the
+ * test and its bit. */
+Ins *
+arm64_tbz_ins(Blk *b, Fn *fn, uint *bit)
+{
+	Ins *p;
+	Con *c;
+	uint64_t v;
+	uint k;
+
+	if (b->jmp.type != Jjfieq && b->jmp.type != Jjfine)
+		return 0;
+	for (p = &b->ins[b->nins]; p > b->ins;) {
+		--p;
+		if (p->op == Onop || p->op == Odbgloc)
+			continue;
+		if (p->op != Oatst || KBASE(p->cls) != 0
+		|| !isreg(p->arg[0]) || p->arg[0].val == SP
+		|| rtype(p->arg[1]) != RCon)
+			return 0;
+		c = &fn->con[p->arg[1].val];
+		if (c->type != CBits)
+			return 0;
+		v = (uint64_t)c->bits.i;
+		if (!KWIDE(p->cls))
+			v = (uint32_t)v;
+		if (v == 0 || (v & (v - 1)) != 0)
+			return 0;
+		for (k = 0; !(v & 1); k++)
+			v >>= 1;
+		*bit = k;
+		return p;
+	}
+	return 0;
+}
+
+/* Which candidate blocks may branch with tbz / tbnz (plan[b->id]), the
+ * same in text asm and --obj. The branch reaches +-32 KiB. A candidate
+ * starts in when a layout counting 4 bytes per instruction and per block
+ * puts its target within 28 KiB; then the exact layout drops the ones out
+ * of reach: --obj by emitting (arm64_macho_fn1 marks them and emits again),
+ * text asm by the layout-only pass of the same encoder
+ * (arm64_macho_settle), which it skips where the arm64_est_fn_bytes
+ * bound of the whole function is at most 32 KiB (nothing is out of reach).
+ * A function emitted far takes none. On Windows, whose layout-only pass is
+ * not exact, a function takes them all under that bound and none past it.
+ * Returns 0 when no block does. */
+uchar *
+arm64_tbz_plan(Fn *fn)
+{
+	uint32_t *off, pos;
+	uchar *plan;
+	Blk *b, *t;
+	uint bit;
+	int any = 0;
+	int64_t d;
+
+	plan = 0;
+	for (b = fn->start; b; b = b->link)
+		if (arm64_tbz_ins(b, fn, &bit)) {
+			if (!plan) {
+				plan = alloc(fn->nblk);
+				memset(plan, 0, fn->nblk);
+			}
+			plan[b->id] = 1;
+		}
+	if (!plan)
+		return 0;
+	if (T.windows)
+		return arm64_est_fn_bytes(fn) <= 32768u ? plan : 0;
+	off = alloc(fn->nblk * sizeof off[0]);
+	pos = 0;
+	for (b = fn->start; b; b = b->link) {
+		off[b->id] = pos;
+		pos += 4 * (b->nins + 1);
+	}
+	for (b = fn->start; b; b = b->link) {
+		if (!plan[b->id])
+			continue;
+		/* the conditional branch goes to s2 unless s2 follows */
+		t = b->link == b->s2 ? b->s1 : b->s2;
+		d = (int64_t)off[t->id] - (int64_t)(off[b->id] + 4 * b->nins);
+		if (d < -28672 || d > 28672)
+			plan[b->id] = 0;
+		else
+			any = 1;
+	}
+	return any ? plan : 0;
 }
 
 static void
@@ -1370,12 +1462,25 @@ arm64_emitfn(Fn *fn, FILE *out)
 	E *e;
 	TailPlan tp = {0};
 	TailCost tc;
+	uchar *tbzp;
+	uint64_t est;
 
 	e = &(E){.f = out, .fn = fn};
 	uint64_t *gpr_out = arm64_compute_gpr_out(fn);
-	far = (arm64_est_fn_bytes(fn) >= 983040u);
-	if (far && T.apple)
-		far = arm64_macho_needs_far(fn, gpr_out);
+	est = arm64_est_fn_bytes(fn);
+	if (T.windows) {
+		far = est >= 983040u;
+		tbzp = far ? 0 : arm64_tbz_plan(fn);
+	} else {
+		/* past 32 KiB a tbz may not reach, past the far bound a b.cond
+		 * may not: decide both as --obj does, on its exact layout */
+		tbzp = arm64_tbz_plan(fn);
+		far = 0;
+		if (est > 32768u && (tbzp || est >= 983040u))
+			far = arm64_macho_settle(fn, gpr_out, tbzp);
+		if (far)
+			tbzp = 0;
+	}
 	if (T.apple || T.windows)
 		e->fn->lnk.align = 4;
 	emitfnlnk(e->fn->name, &e->fn->lnk, e->f);
@@ -1461,7 +1566,14 @@ Body:
 		uint64_t live_out = gpr_out[b->id];
 		Ins *cbz_ins = can_fuse_cbz(b, e->fn);
 		Ins *flag_ins = can_fuse_flag_cbz(b, cbz_ins, live_out);
+		uint tbz_bit = 0;
+		int tbz = 0;
 		int last_w32 = -1;
+		if (!cbz_ins && tbzp && tbzp[b->id]) {
+			/* the bit test goes into the branch like cbz's compare */
+			cbz_ins = arm64_tbz_ins(b, e->fn, &tbz_bit);
+			tbz = cbz_ins != 0;
+		}
 		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
 		if (tp.dead && tp.dead[b->id]) {
 			/* empty return block only tail calls led to */
@@ -1761,6 +1873,13 @@ Body:
 						T.asloc, id0+s2->id
 					);
 				}
+			} else if (tbz) {
+				fprintf(e->f,
+					"\t%s\t%s, #%u, %s%d\n",
+					(c == Cine) ^ n ? "tbnz" : "tbz",
+					rname(cbz_ins->arg[0].val, tbz_bit >= 32 ? Kl : Kw),
+					tbz_bit, T.asloc, id0+s2->id
+				);
 			} else if (cbz_ins) {
 				int is_nz = (c == Cine) ^ n;
 				if (!far) {

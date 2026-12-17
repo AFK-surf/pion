@@ -379,7 +379,8 @@ typedef struct {
 	uint32_t pc_off;
 	uint32_t target_bid;
 	uint32_t base;
-	uint8_t is_imm19;
+	uint32_t src_bid; /* the block a tbz / tbnz ends */
+	uint8_t imm;      /* width of the offset field: 26, 19 or 14 */
 } BrFixup;
 
 typedef struct {
@@ -1070,7 +1071,7 @@ me_add_adrfixup(ME *e, uint32_t pc_off, uint32_t owner_bid)
 }
 
 static void
-me_add_fixup(ME *e, uint32_t pc_off, uint32_t target_bid, uint32_t base, uint8_t is_imm19)
+me_add_fixup(ME *e, uint32_t pc_off, uint32_t target_bid, uint32_t base, uint8_t imm)
 {
 	if (e->nfixups == e->cap_fixups) {
 		e->cap_fixups = e->cap_fixups ? e->cap_fixups * 2 : 64;
@@ -1082,7 +1083,8 @@ me_add_fixup(ME *e, uint32_t pc_off, uint32_t target_bid, uint32_t base, uint8_t
 	f->pc_off = pc_off;
 	f->target_bid = target_bid;
 	f->base = base;
-	f->is_imm19 = is_imm19;
+	f->src_bid = 0;
+	f->imm = imm;
 }
 
 static uint64_t
@@ -2135,14 +2137,14 @@ static void
 me_condbr(ME *e, uint32_t base, uint32_t bid)
 {
 	if (!e->far) {
-		me_add_fixup(e, text_pos(), bid, base, 1);
+		me_add_fixup(e, text_pos(), bid, base, 19);
 		emit_u32(base);
 		return;
 	}
 	/* Invert condition and branch +8 bytes (imm19 = 2) over the 26-bit b. */
 	uint32_t inv = ((base & 0x7e000000u) == 0x34000000u) ? (base ^ (1u << 24)) : (base ^ 1u);
 	emit_u32(inv | (2u << 5));
-	me_add_fixup(e, text_pos(), bid, 0x14000000u, 0);
+	me_add_fixup(e, text_pos(), bid, 0x14000000u, 26);
 	emit_u32(0x14000000u);
 }
 
@@ -2632,12 +2634,28 @@ me_epilogue(ME *e)
 	}
 }
 
-static int
-arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
+/* The tail calls of fn (qbe_tailplan) for M.obj_fmt, once for all the
+ * passes arm64_macho_fn1 makes over it (Windows keeps every call). */
+static void
+me_tailplan(Fn *fn, TailPlan *tp)
 {
 	ME e;
-	TailPlan tp = {0};
 	TailCost tc;
+
+	memset(tp, 0, sizeof *tp);
+	if (M.obj_fmt == OBJ_COFF)
+		return;
+	memset(&e, 0, sizeof e);
+	e.fn = fn;
+	me_framelayout(&e);
+	arm64_tailcost(fn, e.frame, &tc);
+	qbe_tailplan(fn, tp, &tc);
+}
+
+static int
+arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan *tp)
+{
+	ME e;
 	memset(&e, 0, sizeof e);
 	e.fn = fn;
 	e.far = far;
@@ -2646,9 +2664,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	if (M.obj_fmt == OBJ_COFF) {
 		me_winprologue(&e);
 	} else {
-		arm64_tailcost(fn, e.frame, &tc);
-		qbe_tailplan(fn, &tp, &tc);
-		e.frameless = arm64_frameless(fn, e.frame, &tp);
+		e.frameless = arm64_frameless(fn, e.frame, tp);
 		/* hint #34 (bti c) */
 		emit_u32(0xd503245fu);
 	}
@@ -2716,10 +2732,17 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		uint64_t live_out = gpr_out[b->id];
 		Ins *cbz_ins = me_can_fuse_cbz(b, fn);
 		Ins *flag_ins = me_can_fuse_flag_cbz(b, cbz_ins, live_out);
+		uint tbz_bit = 0;
+		int tbz = 0;
 		int last_w32 = -1;
-		Ins *tail = tp.tc ? tp.tc[b->id] : 0;
+		if (!cbz_ins && !far && tbzp && tbzp[b->id]) {
+			/* the bit test goes into the branch like cbz's compare */
+			cbz_ins = arm64_tbz_ins(b, fn, &tbz_bit);
+			tbz = cbz_ins != 0;
+		}
+		Ins *tail = tp->tc ? tp->tc[b->id] : 0;
 		blk_off[b->id] = text_pos();
-		if (tp.dead && tp.dead[b->id])
+		if (tp->dead && tp->dead[b->id])
 			continue; /* empty return block only tail calls led to */
 		for (Ins *i = b->ins; i != &b->ins[b->nins]; i++) {
 			if (i == cbz_ins || i == flag_ins || i == tail) {
@@ -3011,7 +3034,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 				break;
 			}
 			if (b->s1 != b->link) {
-				me_add_fixup(&e, text_pos(), b->s1->id, 0x14000000u, 0);
+				me_add_fixup(&e, text_pos(), b->s1->id, 0x14000000u, 26);
 				emit_u32(0x14000000u); /* b placeholder */
 			}
 			break;
@@ -3062,6 +3085,14 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 				int fn_inv = (c == Cieq) ? (inv ^ 1) : inv;
 				uint32_t base = 0x54000000u | cmp_cc[fc][fn_inv];
 				me_condbr(&e, base, s2->id);
+			} else if (tbz) {
+				/* tbz / tbnz Rt, #bit: b5 011011 op b40 imm14 Rt */
+				uint32_t is_nz = (uint32_t)((c == Cine) ^ inv);
+				uint32_t base = 0x36000000u | ((tbz_bit >> 5) << 31) | (is_nz << 24)
+					| ((tbz_bit & 31u) << 19) | greg(cbz_ins->arg[0].val);
+				me_add_fixup(&e, text_pos(), s2->id, base, 14);
+				e.fixups[e.nfixups - 1].src_bid = b->id;
+				emit_u32(base);
 			} else if (cbz_ins) {
 				int is_nz = (c == Cine) ^ inv;
 				uint32_t sf = KWIDE(cbz_ins->cls) ? 1u : 0u;
@@ -3073,7 +3104,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 				me_condbr(&e, base, s2->id);
 			}
 			if (s1 != b->link) {
-				me_add_fixup(&e, text_pos(), s1->id, 0x14000000u, 0);
+				me_add_fixup(&e, text_pos(), s1->id, 0x14000000u, 26);
 				emit_u32(0x14000000u); /* b placeholder */
 			}
 			break;
@@ -3081,38 +3112,46 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		}
 	}
 
-	/* Check if any 19-bit conditional branch or 21-bit adr exceeds +-1MB before patching */
+	/* Check if any 19-bit conditional branch or 21-bit adr exceeds +-1MB
+	 * (1: emit again far), then whether a tbz / tbnz exceeds +-32KB (2: emit
+	 * again without the tbz of the blocks marked off in tbzp), before
+	 * patching. */
 	if (!far) {
-		for (size_t k = 0; k < e.nfixups; k++) {
+		int redo = 0;
+		for (size_t k = 0; k < e.nfixups && !redo; k++) {
 			BrFixup *f = &e.fixups[k];
-			if (f->is_imm19) {
+			if (f->imm == 19) {
 				int64_t diff = ((int64_t)blk_off[f->target_bid] - (int64_t)f->pc_off) / 4;
-				if (diff < -262144 || diff > 262143) {
-					free(blk_off);
-					free(jtbl_base);
-					free(jtbl_has_base);
-					free(e.fixups);
-					free(e.jtfixups);
-					free(e.adrfixups);
-					free(e.epi_starts);
-					return 1;
-				}
+				if (diff < -262144 || diff > 262143)
+					redo = 1;
 			}
 		}
-		for (size_t k = 0; k < e.nadrfixups; k++) {
+		for (size_t k = 0; k < e.nadrfixups && !redo; k++) {
 			AdrFixup *af = &e.adrfixups[k];
 			assert(jtbl_has_base[af->owner_bid]);
 			int64_t diff = (int64_t)jtbl_base[af->owner_bid] - (int64_t)af->pc_off;
-			if (diff < -1048576 || diff > 1048575) {
-				free(blk_off);
-				free(jtbl_base);
-				free(jtbl_has_base);
-				free(e.fixups);
-				free(e.jtfixups);
-				free(e.adrfixups);
-				free(e.epi_starts);
-				return 1;
+			if (diff < -1048576 || diff > 1048575)
+				redo = 1;
+		}
+		for (size_t k = 0; tbzp && k < e.nfixups && redo != 1; k++) {
+			BrFixup *f = &e.fixups[k];
+			if (f->imm == 14) {
+				int64_t diff = ((int64_t)blk_off[f->target_bid] - (int64_t)f->pc_off) / 4;
+				if (diff < -8192 || diff > 8191) {
+					tbzp[f->src_bid] = 0;
+					redo = 2;
+				}
 			}
+		}
+		if (redo) {
+			free(blk_off);
+			free(jtbl_base);
+			free(jtbl_has_base);
+			free(e.fixups);
+			free(e.jtfixups);
+			free(e.adrfixups);
+			free(e.epi_starts);
+			return redo;
 		}
 	}
 
@@ -3122,7 +3161,11 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		BrFixup *f = &e.fixups[k];
 		int64_t diff = ((int64_t)blk_off[f->target_bid] - (int64_t)f->pc_off) / 4;
 		uint32_t insn;
-		if (f->is_imm19) {
+		if (f->imm == 14) {
+			if (diff < -8192 || diff > 8191)
+				die("macho: bit test branch out of 32KB range in %s", fn->name);
+			insn = f->base | (((uint32_t)diff & 0x3fffu) << 5);
+		} else if (f->imm == 19) {
 			if (diff < -262144 || diff > 262143)
 				die("macho: conditional branch out of 1MB range in %s", fn->name);
 			insn = f->base | (((uint32_t)diff & 0x7ffffu) << 5);
@@ -3176,23 +3219,60 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	return 0;
 }
 
-/* Large text functions need the same branch-distance decision as --obj.
- * The coarse bound keeps ordinary functions on the single-pass path.
- * A private text section is enough: symbol references need only their size. */
+/* Emit fn at the end of text section sec: near branches with the tbz plan
+ * first, again without each tbz the layout puts out of reach until none is
+ * (arm64_tbz_plan), then far branches without tbz when a conditional
+ * branch does not reach. Returns nonzero when even far does not. */
+static int
+me_emit_fn(Fn *fn, uint64_t *gpr_out, int sec)
+{
+	size_t len0 = M.secs[sec].buf.len;
+	size_t nrel0 = M.secs[sec].nrelocs;
+	size_t nmaps0 = M.secs[sec].n_elf_maps;
+	int r;
+	uchar *tbzp = arm64_tbz_plan(fn);
+	TailPlan tp;
+
+	me_tailplan(fn, &tp);
+	while ((r = arm64_macho_fn1(fn, 0, gpr_out, tbzp, &tp)) != 0) {
+		M.secs[sec].buf.len = len0;
+		M.secs[sec].nrelocs = nrel0;
+		M.secs[sec].n_elf_maps = nmaps0;
+		if (r == 1)
+			return arm64_macho_fn1(fn, 1, gpr_out, 0, &tp);
+	}
+	return 0;
+}
+
+/* Text asm takes the branch decisions of me_emit_fn from the same passes,
+ * layout only, into a private text section (symbol references need only
+ * their size): the tbz of tbzp (may be 0) that stay, and whether fn is
+ * emitted far (then with none). Not for Windows, whose layout-only pass is
+ * not exact. */
 int
-arm64_macho_needs_far(Fn *fn, uint64_t *gpr_out)
+arm64_macho_settle(Fn *fn, uint64_t *gpr_out, uchar *tbzp)
 {
 	Sec scratch = {0};
+	int fmt0 = M.obj_fmt, r;
+	TailPlan tp;
+
 	assert(!M.secs);
 	M.layout_only = 1;
-	M.obj_fmt = OBJ_MACHO;
+	M.obj_fmt = T.apple ? OBJ_MACHO : OBJ_ELF;
 	M.cur_text_sec = 0;
 	M.secs = &scratch;
-	int far = arm64_macho_fn1(fn, 0, gpr_out);
+	me_tailplan(fn, &tp);
+	while ((r = arm64_macho_fn1(fn, 0, gpr_out, tbzp, &tp)) == 2) {
+		scratch.buf.len = 0;
+		scratch.nrelocs = 0;
+	}
+	if (r && tbzp)
+		memset(tbzp, 0, fn->nblk);
 	M.secs = 0;
 	M.layout_only = 0;
+	M.obj_fmt = fmt0;
 	free(scratch.buf.data);
-	return far;
+	return r != 0;
 }
 
 void
@@ -3203,16 +3283,10 @@ arm64_macho_fn(Fn *fn)
 	uint32_t sym = sym_define(fn->name, "", SEC_TEXT, sec_size(&M.secs[SEC_TEXT]), fn->lnk.export);
 	if (fn->lnk.weak)
 		M.syms[sym].is_weak = 1;
-	size_t len0 = M.secs[SEC_TEXT].buf.len;
-	size_t nrel0 = M.secs[SEC_TEXT].nrelocs;
 	uint64_t *gpr_out = me_compute_gpr_out(fn);
 
-	if (arm64_macho_fn1(fn, 0, gpr_out)) {
-		M.secs[SEC_TEXT].buf.len = len0;
-		M.secs[SEC_TEXT].nrelocs = nrel0;
-		if (arm64_macho_fn1(fn, 1, gpr_out))
-			die("macho: conditional branch out of range after far retry in %s", fn->name);
-	}
+	if (me_emit_fn(fn, gpr_out, SEC_TEXT))
+		die("macho: conditional branch out of range after far retry in %s", fn->name);
 }
 
 void
@@ -3237,12 +3311,8 @@ arm64_coff_fn(Fn *fn)
 
 	M.cur_text_sec = text_sec;
 	uint64_t *gpr_out = me_compute_gpr_out(fn);
-	if (arm64_macho_fn1(fn, 0, gpr_out)) {
-		M.secs[text_sec].buf.len = 0;
-		M.secs[text_sec].nrelocs = 0;
-		if (arm64_macho_fn1(fn, 1, gpr_out))
-			die("coff: conditional branch out of range after far retry in %s", fn->name);
-	}
+	if (me_emit_fn(fn, gpr_out, text_sec))
+		die("coff: conditional branch out of range after far retry in %s", fn->name);
 }
 
 static int
@@ -3332,8 +3402,6 @@ arm64_elf_fn(Fn *fn)
 	}
 	sec_align(text_sec, al);
 	size_t len0 = M.secs[text_sec].buf.len;
-	size_t nrel0 = M.secs[text_sec].nrelocs;
-	size_t nmaps0 = M.secs[text_sec].n_elf_maps;
 	uint32_t sym = sym_define(fn->name, "", text_sec, (uint64_t)len0, fn->lnk.export);
 	M.syms[sym].is_fn = 1;
 	if (fn->lnk.weak)
@@ -3343,13 +3411,8 @@ arm64_elf_fn(Fn *fn)
 
 	M.cur_text_sec = text_sec;
 	uint64_t *gpr_out = me_compute_gpr_out(fn);
-	if (arm64_macho_fn1(fn, 0, gpr_out)) {
-		M.secs[text_sec].buf.len = len0;
-		M.secs[text_sec].nrelocs = nrel0;
-		M.secs[text_sec].n_elf_maps = nmaps0;
-		if (arm64_macho_fn1(fn, 1, gpr_out))
-			die("elf: conditional branch out of range after far retry in %s", fn->name);
-	}
+	if (me_emit_fn(fn, gpr_out, text_sec))
+		die("elf: conditional branch out of range after far retry in %s", fn->name);
 	M.syms[sym].size = (uint64_t)(M.secs[text_sec].buf.len - len0);
 }
 
