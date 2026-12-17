@@ -235,10 +235,15 @@ case "$(uname -s)" in
 import "proc"
 import "fetch"
 
+fn pick(args : Array[String], i : Int) -> String {
+  if i < args.length() { args[i] } else { pick(args, i - args.length()) }
+}
+
 fn main(w : World) -> Unit {
   let args = world_args(w)
-  // A closure of the program's own package.
-  let picks : Array[(Int) -> String] = [fn(i : Int) -> String { args[i % args.length()] }]
+  // A closure of the program's own package (it calls a private function, so it
+  // is not content-named).
+  let picks : Array[(Int) -> String] = [fn(i : Int) -> String { pick(args, i) }]
   if args.length() > 2 {
     io_println(w, picks[0](7))
     match fetch::get(w, args[1]) {

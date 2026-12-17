@@ -7,6 +7,8 @@
 ///|   2. `ca_build_boxed_mut_vars`: flow-sensitive boxed-cell necessity analysis
 ///|      (Rule W: closure-body writes; Rule E1: forward control-flow 2-pass loop
 ///|      fixed point; Rule E2: synchronous non-escaping closure call exemption).
+///|   3. `ca_clo_body_is_weak_safe`: which closure bodies may become a
+///|      cross-object `weak function $pion_clo_h<hash>`.
 
 ///|
 fn ca_is_ident_cu(c : Int) -> Bool {
@@ -667,4 +669,167 @@ fn ca_build_boxed_mut_vars(
   let captured : Map[String, Bool] = Map([])
   ca_flow_block(g, lg, blk, cands, captured, out)
   out
+}
+
+///| Global symbols of `libpionrt.a` (`runtime/pion_rt.c` and
+/// `runtime/pion_math.c`, `nm -g --defined-only` on Linux x86_64), sorted by
+/// code unit. The compiler never defines any of these names, so every object
+/// that references one binds the single runtime definition. A runtime symbol
+/// missing here only keeps a closure out of the cross-object fold.
+let CA_RT_SYMS : Array[String] = [
+  "pion_alloc", "pion_alloc_uninit", "pion_arr_clear", "pion_arr_copy", "pion_arr_extend",
+  "pion_arr_get", "pion_arr_join", "pion_arr_len", "pion_arr_new", "pion_arr_pop",
+  "pion_arr_push", "pion_arr_push_flat_grow", "pion_arr_push_owned", "pion_arr_reverse",
+  "pion_arr_set", "pion_arr_sort_int", "pion_arr_sort_str", "pion_arr_take_imm",
+  "pion_arr_truncate", "pion_atomic_fetch_add", "pion_atomic_load", "pion_atomic_new",
+  "pion_atomic_store", "pion_bytes_blit", "pion_bytes_concat", "pion_bytes_copy_to_ptr",
+  "pion_bytes_from_ptr", "pion_bytes_get", "pion_bytes_len", "pion_bytes_new", "pion_bytes_set",
+  "pion_bytes_slice", "pion_bytes_take_imm", "pion_bytes_to_imm", "pion_bytes_to_str",
+  "pion_chan_close", "pion_chan_new", "pion_chan_recv", "pion_chan_recv_timeout",
+  "pion_chan_send", "pion_chan_try_drain", "pion_clock_monotonic_us", "pion_cstr_to_str",
+  "pion_cur_tid", "pion_debug_assert", "pion_destroy_obj", "pion_double_to_str", "pion_enter_mt",
+  "pion_fs_cpath", "pion_fs_mmap_ro", "pion_fs_write_atomic_bytes", "pion_int_to_str",
+  "pion_map_clear", "pion_map_copy", "pion_map_get", "pion_map_has", "pion_map_keys",
+  "pion_map_len", "pion_map_new", "pion_map_new_int", "pion_map_remove", "pion_map_scalar_entry",
+  "pion_map_set", "pion_map_try_get", "pion_math_abs", "pion_math_ceil", "pion_math_cos",
+  "pion_math_floor", "pion_math_pow", "pion_math_sin", "pion_math_sqrt", "pion_mt_flag",
+  "pion_mutex_lock", "pion_mutex_new", "pion_mutex_set", "pion_mutex_set_and_unlock",
+  "pion_mutex_unlock", "pion_once_call", "pion_panic", "pion_panic_oob", "pion_poll_close",
+  "pion_poll_create", "pion_poll_ctl", "pion_poll_wait", "pion_poll_wakeup_close",
+  "pion_poll_wakeup_drain", "pion_poll_wakeup_open", "pion_poll_wakeup_signal", "pion_ptr_alloc",
+  "pion_ptr_free", "pion_ptr_offset", "pion_ptr_read_i32", "pion_ptr_read_i64",
+  "pion_ptr_read_ptr", "pion_ptr_read_u8", "pion_ptr_write_i32", "pion_ptr_write_i64",
+  "pion_ptr_write_ptr", "pion_ptr_write_u8", "pion_rc_dec", "pion_rc_dec_mask", "pion_rc_freeze",
+  "pion_rc_immortalize", "pion_rc_inc", "pion_rc_inc_mask", "pion_rc_mg_load",
+  "pion_rc_param_owner", "pion_rt_allocator_slab_classes", "pion_rt_allocator_stats",
+  "pion_rt_trim", "pion_rt_trim_thread", "pion_scope_begin",
+  "pion_scope_end", "pion_scope_spawn", "pion_set_panic_hook", "pion_sha256_hex",
+  "pion_sleep_ms", "pion_str_byte_at", "pion_str_cmp", "pion_str_concat", "pion_str_concat_mix",
+  "pion_str_concat_n", "pion_str_concat_spans", "pion_str_contains", "pion_str_ends_with",
+  "pion_str_eq", "pion_str_from_cstr", "pion_str_index_of", "pion_str_len", "pion_str_replace",
+  "pion_str_slice", "pion_str_slice_data", "pion_str_slice_to_double", "pion_str_split",
+  "pion_str_starts_with", "pion_str_to_bytes", "pion_str_to_double", "pion_str_to_int",
+  "pion_str_trim", "pion_strbuf_new", "pion_strbuf_push_buf", "pion_strbuf_push_byte",
+  "pion_strbuf_push_char", "pion_strbuf_push_double", "pion_strbuf_push_int",
+  "pion_strbuf_push_slice", "pion_strbuf_push_str", "pion_strbuf_reset",
+  "pion_strbuf_take_bytes", "pion_strbuf_to_bytes", "pion_strbuf_to_str", "pion_tcp_accept",
+  "pion_tcp_accept_nb", "pion_tcp_close", "pion_tcp_connect", "pion_tcp_listen",
+  "pion_tcp_listen_reuse", "pion_tcp_local_port", "pion_tcp_read", "pion_tcp_read_nb",
+  "pion_tcp_set_nonblock", "pion_tcp_shutdown_write", "pion_tcp_write", "pion_tcp_write_buf_nb",
+  "pion_tcp_write_nb", "pion_tl_get", "pion_world_argc", "pion_world_args", "pion_world_argv",
+  "pion_world_clock_ms", "pion_world_env_get", "pion_world_eprintln", "pion_world_exec",
+  "pion_world_exec_capture", "pion_world_exec_capture_bytes", "pion_world_fs_append",
+  "pion_world_fs_chmod", "pion_world_fs_exists", "pion_world_fs_is_dir",
+  "pion_world_fs_list_dir", "pion_world_fs_lstat", "pion_world_fs_mkdir_p",
+  "pion_world_fs_mtime_ms", "pion_world_fs_read", "pion_world_fs_read_bytes",
+  "pion_world_fs_read_range_nofollow", "pion_world_fs_read_strict", "pion_world_fs_readlink",
+  "pion_world_fs_remove", "pion_world_fs_remove_strict", "pion_world_fs_rename",
+  "pion_world_fs_size", "pion_world_fs_symlink", "pion_world_fs_write",
+  "pion_world_fs_write_bytes", "pion_world_init", "pion_world_print", "pion_world_println",
+  "pion_world_read_line"
+]
+
+///| Compares `s[a, e)` with `t` by code unit (sign of the difference).
+fn ca_cmp_slice(s : String, a : Int, e : Int, t : String) -> Int {
+  let m = t.length()
+  let mut k = 0
+  while a + k < e && k < m {
+    let d = s.code_unit_at(a + k) - t.code_unit_at(k)
+    if d != 0 { return d }
+    k = k + 1
+  }
+  (e - a) - m
+}
+
+///| `s[i, e)` is a content-named weak symbol, its name checked in full:
+/// `$pion_str_h<32 hex>_hdr`, `$pion_cstr_h<32 hex>`, `$pion_clo_h<32 hex>`
+/// or `$__pion_clo_env_h<32 hex>_hdr` (lowercase hex). The same name always
+/// carries the same content, whichever object the linker keeps.
+fn ca_is_content_sym(s : String, i : Int, e : Int) -> Bool {
+  for ps in [("$pion_str_h", "_hdr"), ("$pion_cstr_h", ""), ("$pion_clo_h", ""), ("$__pion_clo_env_h", "_hdr")] {
+    let (pre, suf) = ps
+    if e - i == pre.length() + 32 + suf.length() && irc_slice_starts_with(s, i, e, pre) {
+      let h = i + pre.length()
+      let mut k = h
+      while k < h + 32 {
+        let c = s.code_unit_at(k)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+        k = k + 1
+      }
+      return irc_slice_starts_with(s, h + 32, e, suf)
+    }
+  }
+  false
+}
+
+///| `s[a, e)` (a symbol without its `$`) is in `CA_RT_SYMS`.
+fn ca_is_rt_sym(s : String, a : Int, e : Int) -> Bool {
+  let mut lo = 0
+  let mut hi = CA_RT_SYMS.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let c = ca_cmp_slice(s, a, e, CA_RT_SYMS[mid])
+    if c == 0 { return true }
+    if c < 0 { hi = mid } else { lo = mid + 1 }
+  }
+  false
+}
+
+///| `s[i, e)` is `$pion_<q>fn_<..>` or `$pion_<q>m_<..>` where `<q>` is the
+/// `qbe_pkg_prefix_for` prefix of a package other than `self_prefix` (empty
+/// outside multi-package builds: then nothing matches). A package's own
+/// object defines functions and methods only under its own prefix
+/// (`qbe_local_fn_sym` / `qbe_local_method_sym`, via `qbe_emit_fn_decl`), and a
+/// foreign-prefixed name only as a monomorph, which `pir_try_emit_mono_fn`
+/// makes weak whenever a closure can be: the reference binds the owner's
+/// exported definition or that weak monomorph, never an object-local one.
+fn ca_is_foreign_code_sym(s : String, i : Int, e : Int, self_prefix : String) -> Bool {
+  if self_prefix == "" || !irc_slice_starts_with(s, i, e, "$pion_pkg_") { return false }
+  let p = i + 6
+  let mut k = p + 4
+  if k < e && s.code_unit_at(k) == 48 {
+    // `pkg_0L<len>_<mangled name>_`
+    if k + 1 >= e || s.code_unit_at(k + 1) != 76 { return false }
+    k = k + 2
+    let d0 = k
+    let mut len = 0
+    while k < e && s.code_unit_at(k) >= 48 && s.code_unit_at(k) <= 57 && len <= e {
+      len = len * 10 + s.code_unit_at(k) - 48
+      k = k + 1
+    }
+    if k == d0 || k >= e || s.code_unit_at(k) != 95 || len > e { return false }
+    k = k + 1 + len
+  } else {
+    // `pkg_<alnum name>_`
+    while k < e && ca_is_ident_cu(s.code_unit_at(k)) && s.code_unit_at(k) != 95 { k = k + 1 }
+    if k == p + 4 { return false }
+  }
+  if k >= e || s.code_unit_at(k) != 95 { return false }
+  k = k + 1
+  if k - p == self_prefix.length() && irc_slice_starts_with(s, p, k, self_prefix) { return false }
+  irc_slice_starts_with(s, k, e, "fn_") && e > k + 3 || irc_slice_starts_with(s, k, e, "m_") && e > k + 2
+}
+
+///| A weak `$pion_clo_h<hash>` body may be the copy the linker keeps for
+/// every object (ELF `STB_WEAK`, Mach-O `.weak_definition`, COFF COMDAT), so
+/// every `$sym` outside quotes in its key `s` must bind the same definition
+/// in every object that can emit the same text. Fail-closed: a symbol passes
+/// only as a content-named symbol (`ca_is_content_sym`), a runtime global
+/// (`ca_is_rt_sym`) or another package's function or method
+/// (`ca_is_foreign_code_sym`). Everything else is rejected, including this
+/// package's own functions (exported or not), numbered literals
+/// (`$pion_str_<n>_hdr`), `$pion_none_hdr`, drops, vtables, vmaps, consts,
+/// wrappers and per-site closures (`$pion_clo_<tag>`).
+fn ca_clo_body_is_weak_safe(s : String, self_prefix : String) -> Bool {
+  let n = s.length()
+  let mut i = irc_find_char_unquoted(s, 0, 36)
+  while i >= 0 {
+    let mut e = i + 1
+    while e < n && irc_is_qbe_ident_char(s.code_unit_at(e)) { e = e + 1 }
+    if !ca_is_content_sym(s, i, e) && !ca_is_rt_sym(s, i + 1, e) && !ca_is_foreign_code_sym(s, i, e, self_prefix) {
+      return false
+    }
+    i = irc_find_char_unquoted(s, e, 36)
+  }
+  true
 }

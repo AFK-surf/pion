@@ -3035,11 +3035,219 @@ test "qbe_size_opt_static_closure_body_keys" {
   assert_true(heads == 8 && bodies == 5 && shared == 4 && s.contains("call $pion_pkg_lib_fn_local("),
     "headers=" + heads.to_string() + " bodies=" + bodies.to_string() + " weak=" + shared.to_string() + "\n" + s)
   assert_true(!s.contains("weak data $__pion_clo_env_"), s)
-  assert_true(pir_clo_body_is_weak_safe("\"$local\"") && !pir_clo_body_is_weak_safe("$pion_clo_h123_local"), "check whole symbols outside quotes")
+  assert_true(ca_clo_body_is_weak_safe("\"$local\"", "") && !ca_clo_body_is_weak_safe("$pion_clo_h123_local", ""), "check whole symbols outside quotes")
   let hash_sym = "$pion_clo_h0123456789abcdef0123456789abcdef"
-  assert_true(pir_clo_body_is_weak_safe(hash_sym) && !pir_clo_body_is_weak_safe(hash_sym + "0"), "exact hash length")
-  assert_true(!pir_clo_body_is_weak_safe("$pion_clo_h0123456789abcdef0123456789abcdeF"), "lowercase hex only")
-  assert_true(!pir_clo_body_is_weak_safe(hash_sym + ", $local"), "check every reference")
+  assert_true(ca_clo_body_is_weak_safe(hash_sym, "") && !ca_clo_body_is_weak_safe(hash_sym + "0", ""), "exact hash length")
+  assert_true(!ca_clo_body_is_weak_safe("$pion_clo_h0123456789abcdef0123456789abcdeF", ""), "lowercase hex only")
+  assert_true(!ca_clo_body_is_weak_safe(hash_sym + ", $local", ""), "check every reference")
+}
+
+///|
+test "qbe_size_opt_clo_weak_safe_symbols" {
+  let me = "pkg_lib_"
+  let h = "0123456789abcdef0123456789abcdef"
+  // Content-named weak symbols, runtime globals and other packages' functions / methods.
+  for ok in [
+    "$pion_str_h" + h + "_hdr", "$pion_cstr_h" + h, "$__pion_clo_env_h" + h + "_hdr",
+    "call $pion_rc_dec(l %a)", "call $pion_str_concat(l %a, l %b)", "loadw $pion_mt_flag",
+    "call $pion_alloc_uninit(w 16, w 6, l 0)", "call $pion_math_sqrt(d %x)",
+    "call $pion_pkg_dep_fn_base()", "call $pion_pkg_dep_m_Box__get(l %b)",
+    "call $pion_pkg_dep_fn_id__mono_Int()", "call $pion_pkg_0L4_a_ub_fn_f()",
+    "call $pion_pkg_lib2_fn_x()",
+  ] {
+    assert_true(ca_clo_body_is_weak_safe(ok, me), ok)
+  }
+  // Anything an object may define locally, or not proven global, fails closed.
+  for bad in [
+    "$pion_str_12_hdr", "$pion_str_h" + h, "$pion_cstr_h" + h + "_hdr", "$pion_none_hdr",
+    "$pion_enum_Opt_None", "$pion_drop_enum_Msg", "$pion_drop_slots_3", "$pion_vmap_drop_x",
+    "$pion_vt_Show_Int", "$pion_vtable_Show_Int", "$pion_clo_ab12cd34_0", "$pion_const_K",
+    "$pion_fn_local", "$pion_m_Box__get", "$pion_i32_tbl", "$__pion_mg_imm", "$__pion_rtw2_stk_clo1",
+    "$__pion_int_to_str_radix", "$pion_rc_inc2", "$pion_rc", "$pion_simd_fill_rgba8", "$pion_cli_getpid",
+    "$pion_pkg_lib_fn_local", "$pion_pkg_lib_m_Box__get", "$pion_pkg_dep_const_K", "$pion_pkg_dep_tl_x",
+    "$pion_pkg_dep_wrap_fn_base", "$pion_pkg_dep_impl_Show_Box_show", "$pion_pkg_dep_init_consts",
+    "$pion_pkg_dep_fn_", "$pion_pkg_dep_m_", "$pion_pkg_dep", "$pion_pkg__fn_x", "$pion_pkg_0L9_ab_fn_x",
+    "$pion_pkg_0Lx_fn_x", "$pion_pkg_0L99999999999999999999_fn_x", "$pion_rc_dec$x",
+  ] {
+    assert_true(!ca_clo_body_is_weak_safe("call $pion_rc_dec(l %a)\n" + bad + "\n", me), bad)
+  }
+  // Single-package builds have no foreign prefix to trust.
+  assert_true(!ca_clo_body_is_weak_safe("call $pion_pkg_dep_fn_base()", ""), "no prefix")
+  assert_true(ca_clo_body_is_weak_safe("call $pion_pkg_lib_fn_local()", "pkg_other_"), "foreign from another package")
+}
+
+///|
+test "qbe_size_opt_capturing_closure_fold" {
+  let src =
+    #|import "dep"
+    #|fn local(n : Int) -> Int { if n <= 0 { dep::base() } else { local(n - 1) } }
+    #|pub fn a(x : Int, s : String) -> () -> String { fn() { s + "!" + (x + dep::base()).to_string() } }
+    #|pub fn b(x : Int, s : String) -> () -> String { fn() { s + "!" + (x + dep::base()).to_string() } }
+    #|pub fn c(x : Int) -> () -> Int { fn() { local(x) } }
+    #|pub fn d(x : Int) -> () -> Int { fn() { local(x) } }
+    #|pub fn e(x : Int, y : Int) -> () -> Int { fn() { local(x) + y } }
+    #|pub fn g1[T](x : T) -> () -> T { fn() -> T { x } }
+    #|pub fn g2[T](x : T) -> () -> T { fn() -> T { x } }
+    #|pub fn s1(x : String) -> () -> String { fn() { x } }
+    #|pub fn s2(x : String) -> () -> String { fn() { x } }
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("lib", src, [dep], ["dep"])
+  for wasm in [false, true] {
+    let s = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], wasm, "", "", true).ssa
+    // a=b, c=d, e, g1=g2, s1=s2: 5 bodies for 9 closures.
+    let nb = qso_count_substr(s, "function l $pion_clo_")
+    assert_true(nb == 5, "bodies=" + nb.to_string() + "\n" + s)
+    let local_call = "call $pion_pkg_lib_fn_local("
+    let mut local_bodies = 0
+    for blk in s.split("\n}\n") {
+      let at = blk.index_of("function l $pion_clo_")
+      if at >= 0 && blk.contains(local_call) {
+        local_bodies = local_bodies + 1
+        assert_true(!blk.contains("weak function"), "a body calling a package-local function stays local:\n" + blk)
+      }
+    }
+    let nw = qso_count_substr(s, "weak function l $pion_clo_h")
+    assert_true(local_bodies == 2 && nw == (if wasm { 0 } else { 3 }), "local=" + local_bodies.to_string() + " weak=" + nw.to_string() + "\n" + s)
+  }
+  // `--profile` keeps one capturing body per site, so samples name their site.
+  let p = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true, 0, true, prof_sites=true).ssa
+  let np = qso_count_substr(p, "function l $pion_clo_")
+  assert_true(np == 9 && !p.contains("weak function l $pion_clo_"), "profile bodies=" + np.to_string() + "\n" + p)
+  // Outside canonical monomorphs the PION_VERIFY_MONO_CANON oracle leaves the output as is.
+  let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(true)
+  let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_eq(v, plain)
+}
+
+///|
+test "qbe_size_opt_capturing_closure_fold_in_canonical_monomorph" {
+  // `slot_cb`'s closure has the same body as `plus`'s, emitted first; its
+  // members share one canonical instance. The oracle checks each member from
+  // the fold tables the representative began with, so the representative
+  // folds as it does without the oracle, and the output stays the same.
+  let src =
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn plus(i : Int) -> () -> Int { fn() { i + 1 } }
+    #|fn slot_cb[K, V](s : Slot[K, V], i : Int) -> (Option[V], () -> Int) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn() { i + 1 }) } else { (None, plus(i)) }
+    #|}
+    #|pub fn run_all() -> Int {
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, fa) = slot_cb(sa, 0)
+    #|  let (_, fg) = slot_cb(sg, 0)
+    #|  fa() + fg() + plus(2)()
+    #|}
+  let cr = check_source_files_full("mcanon", ["mcanon.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let plain = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(true)
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_true(ssa.contains("function $pion_fn_slot_cb__mono_Int__ZD(") || ssa.contains("$pion_fn_slot_cb__mono_Int__ZD("), ssa)
+  assert_true(!ssa.contains("slot_cb__mono_Int_0L13_mcanon__Alpha("), ssa)
+  assert_eq(qso_count_substr(plain, "function l $pion_clo_"), 1)
+  assert_eq(ssa, plain)
+}
+
+///|
+test "qbe_size_opt_static_closure_in_canonical_monomorph_multi_pkg" {
+  // A capture-free closure inside a canonical monomorph calls a runtime
+  // function (`$pion_int_to_str`), so outside the oracle it is one `weak`
+  // content-named body. Under PION_VERIFY_MONO_CANON the representative must
+  // fold it as its members do, whether its body is new (`slot_fmt`) or one an
+  // earlier site already emitted (`show`, first), and the output stays the same.
+  let src =
+    #|import "dep"
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn show() -> (Int) -> String { fn(x : Int) -> String { x.to_string() } }
+    #|fn slot_fmt[K, V](s : Slot[K, V], i : Int) -> (Option[V], (Int) -> String) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn(x : Int) -> String { x.to_string() }) } else { (None, show()) }
+    #|}
+    #|fn slot_new[K, V](s : Slot[K, V], i : Int) -> (Option[V], (Int) -> String) {
+    #|  if i < s.vals.length() { (Some(s.vals[i]), fn(x : Int) -> String { (x + dep::base()).to_string() }) } else { (None, show()) }
+    #|}
+    #|pub fn run_all() -> Int {
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, fa) = slot_fmt(sa, 0)
+    #|  let (_, fg) = slot_fmt(sg, 0)
+    #|  let (_, na) = slot_new(sa, 0)
+    #|  let (_, ng) = slot_new(sg, 0)
+    #|  (fa(1) + fg(2) + na(3) + ng(4) + show()(5)).length()
+    #|}
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let cr = qso_chk("mcanon", src, [dep], ["dep"])
+  let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  assert_true(plain.contains("weak function l $pion_clo_h"), plain)
+  qbe_set_verify_mono_canon(true)
+  let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+  qbe_set_verify_mono_canon(false)
+  assert_true(v.contains("slot_fmt__mono_Int__ZD(") && v.contains("slot_new__mono_Int__ZD("), v)
+  assert_true(!v.contains("slot_fmt__mono_Int_0L13_mcanon__Alpha("), v)
+  assert_eq(v, plain)
+}
+
+///|
+test "qbe_size_opt_default_closure_in_canonical_monomorph" {
+  // Both expansions of `first`'s default closure inside one canonical
+  // monomorph must share one header (`physical_equal`), under
+  // PION_VERIFY_MONO_CANON too, whether an earlier site (`one`) made it or not.
+  let src =
+    #|import "dep"
+    #|struct Alpha { tag : String, x : Int }
+    #|struct Gamma { n : Int, name : String }
+    #|struct Slot[K, V] { keys : Array[K], vals : Array[V] }
+    #|fn first(cb~ : () -> Unit = fn() { () }) -> () -> Unit { cb }
+    #|fn one() -> () -> Unit { first() }
+    #|fn slot_def[K, V](s : Slot[K, V], i : Int) -> (Option[V], Bool) {
+    #|  let (a, b) = (first(), first())
+    #|  if i < s.vals.length() { (Some(s.vals[i]), physical_equal(a, b)) } else { (None, dep::base() > 0) }
+    #|}
+    #|pub fn run_all() -> Bool {
+    #|  let o = one()
+    #|  let sa = Slot::{ keys: [1], vals: [Alpha::{ tag: "a", x: 1 }] }
+    #|  let sg = Slot::{ keys: [1], vals: [Gamma::{ n: 1, name: "g" }] }
+    #|  let (_, ea) = slot_def(sa, 0)
+    #|  let (_, eg) = slot_def(sg, 0)
+    #|  ea && eg && physical_equal(o, first())
+    #|}
+  let dep = qso_chk("dep", "pub fn base() -> Int { 7 }\n", [], [])
+  let alone = src.replace("fn one() -> () -> Unit { first() }\n", "").replace("let o = one()\n", "").replace(" && physical_equal(o, first())", "")
+  for text in [src, alone] {
+    let cr = qso_chk("mdef", text, [dep], ["dep"])
+    let plain = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+    qbe_set_verify_mono_canon(true)
+    let v = emit_qbe_package_multi_entry_target(cr.pkg, cr.tc, false, false, ["dep"], false, "", "", true).ssa
+    qbe_set_verify_mono_canon(false)
+    for s in [plain, v] {
+      let mut body = ""
+      for blk in s.split("\n}\n") {
+        let ob = blk.index_of("{")
+        if ob > 0 {
+          let head = slice_str(blk, 0, ob)
+          if head.contains("function") && head.contains("slot_def__mono_Int__ZD(") { body = blk }
+        }
+      }
+      assert_true(body != "", s)
+      let envs : Map[String, Bool] = Map([])
+      for pi, part in body.split("$__pion_clo_env_") {
+        if pi > 0 {
+          let mut j = 0
+          while j < part.length() && irc_is_qbe_ident_char(part.code_unit_at(j)) { j = j + 1 }
+          envs.set(slice_str(part, 0, j), true)
+        }
+      }
+      assert_true(envs.length() == 1, "one default-parameter header in the canonical body:\n" + body)
+    }
+    assert_eq(v, plain)
+  }
 }
 
 ///|
