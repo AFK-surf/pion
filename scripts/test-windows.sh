@@ -618,12 +618,15 @@ if [ "$WIN_QBE_T" = amd64_win ]; then
 fi
 bg_task_low core_test "compiler core unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
+# std/tls and std/fetch e2e: off the critical path and only generous socket
+# timeouts (seconds), so below normal priority; at normal priority they starved
+# WIN_CSTUB_PAR MSVC's cold build in Wave 1 (env +13 s -> runtime MISS +80 s).
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-  bg_task tls "std/tls e2e" \
+  bg_task_low tls "std/tls e2e" \
     sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
   # Certificate verification (untrusted, wrong host, expired) beside the client
   # e2e, not after it, on its own CAS.
-  bg_task tls_verify "std/tls verify e2e" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
+  bg_task_low tls_verify "std/tls verify e2e" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
     sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
@@ -661,7 +664,7 @@ if [ -n "$STD_E2E_JSON" ]; then
 fi
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
-  bg_task fetch "std/fetch e2e" \
+  bg_task_low fetch "std/fetch e2e" \
     sh "$ROOT_DIR/std/fetch/e2e/run_e2e.sh" "$PIONC"
 fi
 
@@ -702,7 +705,8 @@ bg_task proc_unit "std/proc unit tests" sh -euc '
 # retries a refused loopback connect for about 2 s (two of them here), plus
 # the fallback delays and deadlines of the Happy Eyeballs cases. Beside the
 # other packages' instead of on the foreground path (9.7 s there on the
-# 107 s run of ed295f4).
+# 107 s run of ed295f4). bg_task (not bg_task_low): it asserts wall-clock
+# upper bounds (localhost < 1.5 s, fallback < 2 s), which a starved process would miss.
 bg_task dial_unit "std/dial unit tests" sh -euc '
   _rc=0
   J="$("$1" test --json "$2/std/dial")" || _rc=$?

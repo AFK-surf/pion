@@ -2,11 +2,13 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
+import io
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -353,6 +355,9 @@ def check_cas(cas, traces):
 
 
 def check_builds(tmp, root, pionc, qbe, llvm, msvc):
+    # The std C sources check (independent of every build here) overlaps
+    # builds 2..6 once the cold build is done.
+    csrc = None
     ws = tmp / "win_msvc_cstub_ws"
     cas = tmp / "cas_win_msvc_cstub"
     custom = tmp / "custom_win_lib"
@@ -378,32 +383,68 @@ def check_builds(tmp, root, pionc, qbe, llvm, msvc):
     outputs = []
     for i, (label, stamp, changes) in enumerate(cases, 1):
         exe = tmp / f"win_msvc_cstub_{i}.exe"
-        traces[label] = run_pionc([pionc, "build", "--jobs", "2", "-o", exe, app],
+        # Five C/C++ sources: --jobs 4 compiles the cold build's cstubs in one wave.
+        traces[label] = run_pionc([pionc, "build", "--jobs", "4", "-o", exe, app],
                                   dict(env, **changes), exe.with_suffix(".trace"), label, cold=i == 1)
         timer(stamp)
         outputs.append((exe, "msvc_cstub=936"))
+        if i == 1:
+            csrc = CsrcCheck(tmp, root, llvm / "clang.exe", env)
         if i == 2:
             traces["warm test"] = run_pionc(
                 [pionc, "test", app], env, tmp / "win_msvc_cstub_test.trace",
                 "warm test", test_out=tmp / "win_msvc_cstub_test.out")
             timer("after_test")
 
+    # Check the CAS while it holds only msvc_host/msvc_app's entries, then let
+    # build 6 share it: its runtime object (key: clang, MSVC environment and
+    # runtime sources, not --release) hits build 1's instead of compiling
+    # pion_rt.c + pion_math.c again, while msvc_plain itself still builds cold.
+    check_cas(cas, traces)
     plain = tmp / "win_msvc_plain_rel.exe"
     run_pionc([pionc, "build", "--release", "-o", plain, ws / "msvc_plain"],
-              dict(env, PION_CACHE_DIR=str(tmp / "cas_win_msvc_plain")),
-              plain.with_suffix(".trace"), "release default opt")
+              env, plain.with_suffix(".trace"), "release default opt")
     timer("after_build6_release_default_opt")
     outputs.append((plain, "msvc_plain=99"))
     for exe, expected in outputs:
         actual = subprocess.check_output([exe], encoding="utf-8").rstrip("\n")
         if actual != expected:
             sys.exit(f"FAIL: WIN_CSTUB_PAR MSVC {exe.name} expected {expected}, got {actual!r}")
-    check_cas(cas, traces)
+    csrc.join()
+
+
+class CsrcCheck:
+    """check_csrc on a background thread; its output is buffered and printed,
+    and its failure raised, by join()."""
+
+    def __init__(self, tmp, root, clang, env):
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+        self.exit = None
+        self.thread = threading.Thread(target=self.run, args=(tmp, root, clang, env),
+                                       name="check_csrc", daemon=True)
+        self.thread.start()
+
+    def run(self, *args):
+        try:
+            check_csrc(*args, out=self.out, err=self.err)
+        except SystemExit as e:
+            self.exit = e
+        except BaseException as e:  # noqa: BLE001 - re-raised on the main thread
+            self.exit = SystemExit(f"FAIL: std/*/csrc MSVC compile check raised {e!r}")
+
+    def join(self):
+        self.thread.join()
+        print(self.out.getvalue(), end="", flush=True)
+        print(self.err.getvalue(), end="", file=sys.stderr, flush=True)
+        if self.exit is not None:
+            raise self.exit
+        timer("after_csrc_join")
 
 
 # The std e2e tests link MinGW. Also compile every Windows C source for the
 # MSVC ABI, with the same CRT deprecation policy as pionc's runtime build.
-def check_csrc(tmp, root, clang, env):
+def check_csrc(tmp, root, clang, env, out=sys.stdout, err=sys.stderr):
     start = time.perf_counter()
     sources = sorted(p for p in root.glob("std/*/csrc/*_win.c") if p.is_file())
     if not sources:
@@ -417,7 +458,7 @@ def check_csrc(tmp, root, clang, env):
         for include in re.findall(r'"-I([^"]+)"', manifest):
             cmd.extend(["-I", pkg / include])
         cmd.extend(["-c", src, "-o", tmp / f"msvc_csrc_{i}.obj"])
-        print("[MSVC_CSRC]", src.relative_to(root).as_posix(), flush=True)
+        print("[MSVC_CSRC]", src.relative_to(root).as_posix(), file=out)
         return subprocess.run(cmd, env=env, stderr=subprocess.PIPE)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -427,11 +468,11 @@ def check_csrc(tmp, root, clang, env):
             if result.returncode:
                 for other in jobs:
                     other.cancel()
-                print(result.stderr.decode("utf-8", "replace"), file=sys.stderr)
+                print(result.stderr.decode("utf-8", "replace"), file=err)
                 sys.exit(f"FAIL: {jobs[job]} does not compile cleanly for the MSVC ABI")
     ms = int((time.perf_counter() - start) * 1000)
     print("[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, "
-          f"-Wall -Wextra -Werror): {len(sources)} files in {ms} ms")
+          f"-Wall -Wextra -Werror): {len(sources)} files in {ms} ms", file=out)
 
 
 def main(args):
@@ -444,7 +485,6 @@ def main(args):
     if tools:
         llvm, env = tools
         check_builds(tmp, root, pionc, qbe, llvm, env)
-        check_csrc(tmp, root, llvm / "clang.exe", env)
 
 
 if __name__ == "__main__":
