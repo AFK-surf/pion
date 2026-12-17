@@ -10381,15 +10381,29 @@ static void test_rc_owner_cross_thread(const char *argv0) {
     printf("[PASS] rc_owner_cross_thread (foreign inc/dec/mask abort, lazy tid 0, strbuf take)\n");
 }
 
+/* Barrier for tests that hold slab/medium caches across another thread's
+ * pion_rt_trim(): a blocking channel receive would flush them first
+ * (pion_slab_idle), so the waiting side spins on an atomic instead. */
+static void rt_test_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+static void rt_test_wait_ge(_Atomic(int) *a, int target) {
+    while (atomic_load_explicit(a, memory_order_acquire) < target) rt_test_yield();
+}
+
 typedef struct {
-    void *ready_ch;
-    void *wake_ch;
     void *trimmed_ch;
     void *exit_ch;
     int lazy_mode;
 } TrimEpochWorkerCtx;
 
 static TrimEpochWorkerCtx g_trim_epoch_ctx;
+static _Atomic(int) g_trim_epoch_ready, g_trim_epoch_go;
 
 static void trim_epoch_worker(void *arg) {
     (void)arg;
@@ -10420,8 +10434,8 @@ static void trim_epoch_worker(void *arg) {
     }
 
     int64_t tok = 0;
-    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
-    assert(pion_chan_recv(ctx->wake_ch, &tok) == 1);
+    atomic_fetch_add_explicit(&g_trim_epoch_ready, 1, memory_order_acq_rel);
+    rt_test_wait_ge(&g_trim_epoch_go, 1);
 
     if (ctx->lazy_mode == 1) {
         /* Do NOT call pion_rt_trim_thread(): dropping held_med hits pion_med_free(),
@@ -10462,12 +10476,8 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
     for (int i = 3; i < 8; i++) assert(buf[i] == sentinel);
 
     /* 2. Multi-thread resident pool (4 workers) + pion_rt_trim_thread() */
-    void *ready_ch = pion_chan_new(8, 0);
-    void *wake_ch = pion_chan_new(8, 0);
     void *trimmed_ch = pion_chan_new(8, 0);
     void *exit_ch = pion_chan_new(8, 0);
-    pion_rc_freeze(ready_ch);
-    pion_rc_freeze(wake_ch);
     pion_rc_freeze(trimmed_ch);
     pion_rc_freeze(exit_ch);
     pion_rt_trim();
@@ -10484,8 +10494,6 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
 #if PION_TEST_TRIM_HAS_ASAN
     for (int i = 0; i < 7; i++) assert(st_base[i] == 0);
     pion_rt_trim_thread();
-    pion_rc_dec(ready_ch);
-    pion_rc_dec(wake_ch);
     pion_rc_dec(trimmed_ch);
     pion_rc_dec(exit_ch);
     printf("[PASS] mt_trim_epoch_and_allocator_stats (ASan non-slab zero/no-op path)\n");
@@ -10500,13 +10508,15 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
         assert(st_base[6] >= 1);
     }
 
-    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 0 };
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ trimmed_ch, exit_ch, 0 };
+    atomic_store_explicit(&g_trim_epoch_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_trim_epoch_go, 0, memory_order_relaxed);
     void *sc = pion_scope_begin();
     for (int w = 0; w < 4; w++) {
         pion_scope_spawn(sc, trim_epoch_worker, NULL);
     }
     int64_t v = 0;
-    for (int w = 0; w < 4; w++) assert(pion_chan_recv(ready_ch, &v) == 1);
+    rt_test_wait_ge(&g_trim_epoch_ready, 4);
 
     int64_t st_before_trim[7] = {0};
     pion_rt_allocator_stats(st_before_trim, 7);
@@ -10517,7 +10527,7 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
     assert(st_after_trim[4] > 0); /* 4 sleeping workers still hold med_free */
     assert(st_after_trim[5] >= st_base[5] + 4);
 
-    for (int w = 0; w < 4; w++) assert(pion_chan_send(wake_ch, 1) == 1);
+    atomic_store_explicit(&g_trim_epoch_go, 1, memory_order_release);
     for (int w = 0; w < 4; w++) assert(pion_chan_recv(trimmed_ch, &v) == 1);
 
     int64_t st_after_thread_trim[7] = {0};
@@ -10545,17 +10555,19 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
     }
 
     /* 3a. Slow-path lazy epoch flush via pion_med_free() without pion_rt_trim_thread() */
-    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 1 };
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ trimmed_ch, exit_ch, 1 };
+    atomic_store_explicit(&g_trim_epoch_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_trim_epoch_go, 0, memory_order_relaxed);
     sc = pion_scope_begin();
     pion_scope_spawn(sc, trim_epoch_worker, NULL);
-    assert(pion_chan_recv(ready_ch, &v) == 1);
+    rt_test_wait_ge(&g_trim_epoch_ready, 1);
 
     pion_rt_trim();
     int64_t st_lazy_before[7] = {0};
     pion_rt_allocator_stats(st_lazy_before, 7);
     assert(st_lazy_before[4] > 0);
 
-    assert(pion_chan_send(wake_ch, 1) == 1);
+    atomic_store_explicit(&g_trim_epoch_go, 1, memory_order_release);
     assert(pion_chan_recv(trimmed_ch, &v) == 1);
 
     int64_t st_lazy_after[7] = {0};
@@ -10567,17 +10579,19 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
     pion_rt_trim();
 
     /* 3b. Slow-path lazy epoch flush via pion_med_alloc() without pion_rt_trim_thread() */
-    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ ready_ch, wake_ch, trimmed_ch, exit_ch, 2 };
+    g_trim_epoch_ctx = (TrimEpochWorkerCtx){ trimmed_ch, exit_ch, 2 };
+    atomic_store_explicit(&g_trim_epoch_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_trim_epoch_go, 0, memory_order_relaxed);
     sc = pion_scope_begin();
     pion_scope_spawn(sc, trim_epoch_worker, NULL);
-    assert(pion_chan_recv(ready_ch, &v) == 1);
+    rt_test_wait_ge(&g_trim_epoch_ready, 1);
 
     pion_rt_trim();
     int64_t st_alloc_before[7] = {0};
     pion_rt_allocator_stats(st_alloc_before, 7);
     assert(st_alloc_before[4] > 0);
 
-    assert(pion_chan_send(wake_ch, 1) == 1);
+    atomic_store_explicit(&g_trim_epoch_go, 1, memory_order_release);
     assert(pion_chan_recv(trimmed_ch, &v) == 1);
 
     int64_t st_alloc_after[7] = {0};
@@ -10592,8 +10606,6 @@ static void test_mt_trim_epoch_and_allocator_stats(void) {
     pion_rt_allocator_stats(st_end, 7);
     assert(st_end[5] == st_base[5]);
 
-    pion_rc_dec(ready_ch);
-    pion_rc_dec(wake_ch);
     pion_rc_dec(trimmed_ch);
     pion_rc_dec(exit_ch);
     printf("[PASS] mt_trim_epoch_and_allocator_stats (4-thread trim_thread + lazy med_free/med_alloc + stats bounds)\n");
@@ -11638,13 +11650,12 @@ static void test_slab_most_full_first_compaction(int report_only) {
 }
 
 typedef struct {
-    void *ready_ch;
-    void *wake_ch;
     void *flushed_ch;
     void *exit_ch;
 } DestroyEpochFlushCtx;
 
 static DestroyEpochFlushCtx g_destroy_epoch_ctx;
+static _Atomic(int) g_destroy_epoch_ready, g_destroy_epoch_go;
 
 static void destroy_epoch_flush_worker(void *arg) {
     (void)arg;
@@ -11671,8 +11682,8 @@ static void destroy_epoch_flush_worker(void *arg) {
     free(ptrs);
 
     int64_t tok = 0;
-    assert(pion_chan_send(ctx->ready_ch, 1) == 1);
-    assert(pion_chan_recv(ctx->wake_ch, &tok) == 1);
+    atomic_store_explicit(&g_destroy_epoch_ready, 1, memory_order_release);
+    rt_test_wait_ge(&g_destroy_epoch_go, 1);
 
     /* Never call pion_rt_trim_thread() and never exhaust local_free: dropping just
      * this single object hits pion_destroy_free_slow(), which observes the bumped
@@ -11684,12 +11695,8 @@ static void destroy_epoch_flush_worker(void *arg) {
 }
 
 static void test_mt_destroy_free_slow_epoch_flush(void) {
-    void *ready_ch = pion_chan_new(4, 0);
-    void *wake_ch = pion_chan_new(4, 0);
     void *flushed_ch = pion_chan_new(4, 0);
     void *exit_ch = pion_chan_new(4, 0);
-    pion_rc_freeze(ready_ch);
-    pion_rc_freeze(wake_ch);
     pion_rc_freeze(flushed_ch);
     pion_rc_freeze(exit_ch);
 
@@ -11698,12 +11705,14 @@ static void test_mt_destroy_free_slow_epoch_flush(void) {
     pion_rt_allocator_stats(st_base, 7);
     int has_slab_vm = (st_base[1] == 65536);
 
-    g_destroy_epoch_ctx = (DestroyEpochFlushCtx){ ready_ch, wake_ch, flushed_ch, exit_ch };
+    g_destroy_epoch_ctx = (DestroyEpochFlushCtx){ flushed_ch, exit_ch };
+    atomic_store_explicit(&g_destroy_epoch_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_destroy_epoch_go, 0, memory_order_relaxed);
     void *sc = pion_scope_begin();
     pion_scope_spawn(sc, destroy_epoch_flush_worker, NULL);
 
     int64_t tok = 0;
-    assert(pion_chan_recv(ready_ch, &tok) == 1);
+    rt_test_wait_ge(&g_destroy_epoch_ready, 1);
 
     /* First trim bumps trim_epoch while worker still sits on > 2 MiB in local_free. */
     pion_rt_trim();
@@ -11713,7 +11722,7 @@ static void test_mt_destroy_free_slow_epoch_flush(void) {
         assert(st_before[0] >= st_base[0] + 30);
     }
 
-    assert(pion_chan_send(wake_ch, 1) == 1);
+    atomic_store_explicit(&g_destroy_epoch_go, 1, memory_order_release);
     assert(pion_chan_recv(flushed_ch, &tok) == 1);
 
     /* Second trim reclaims all pages flushed by worker's single pion_rc_dec(). */
@@ -11732,8 +11741,6 @@ static void test_mt_destroy_free_slow_epoch_flush(void) {
     pion_scope_end(sc);
     pion_rt_trim();
 
-    pion_rc_dec(ready_ch);
-    pion_rc_dec(wake_ch);
     pion_rc_dec(flushed_ch);
     pion_rc_dec(exit_ch);
     printf("[PASS] mt_destroy_free_slow_epoch_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
@@ -11869,10 +11876,12 @@ static void test_auto_trim_live_heap_geometric_backoff(void) {
 
 typedef struct {
     void *trim_req_ch;
-    void *trim_done_ch;
 } MainDoorbellCtx;
 
 static MainDoorbellCtx g_main_doorbell_ctx;
+/* Rounds the worker finished; the main thread spins on it instead of blocking
+ * in a channel receive, which would flush its local_free before the free. */
+static _Atomic(int) g_main_doorbell_done;
 
 static void main_doorbell_trim_worker(void *arg) {
     (void)arg;
@@ -11881,18 +11890,16 @@ static void main_doorbell_trim_worker(void *arg) {
     /* Round 1: set g_main_slab.trim_pending doorbell from a worker thread. */
     assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
     pion_rt_trim();
-    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+    atomic_store_explicit(&g_main_doorbell_done, 1, memory_order_release);
     /* Round 2: reclaim pages flushed by main thread's single pion_rc_dec(). */
     assert(pion_chan_recv(ctx->trim_req_ch, &tok) == 1);
     pion_rt_trim();
-    assert(pion_chan_send(ctx->trim_done_ch, 1) == 1);
+    atomic_store_explicit(&g_main_doorbell_done, 2, memory_order_release);
 }
 
 static void test_mt_main_thread_doorbell_flush(void) {
     void *trim_req_ch = pion_chan_new(2, 0);
-    void *trim_done_ch = pion_chan_new(2, 0);
     pion_rc_freeze(trim_req_ch);
-    pion_rc_freeze(trim_done_ch);
 
     pion_rt_trim();
     int64_t st_base[7] = {0};
@@ -11914,13 +11921,13 @@ static void test_mt_main_thread_doorbell_flush(void) {
     }
     free(ptrs);
 
-    g_main_doorbell_ctx = (MainDoorbellCtx){ trim_req_ch, trim_done_ch };
+    g_main_doorbell_ctx = (MainDoorbellCtx){ trim_req_ch };
+    atomic_store_explicit(&g_main_doorbell_done, 0, memory_order_relaxed);
     void *sc = pion_scope_begin();
     pion_scope_spawn(sc, main_doorbell_trim_worker, NULL);
 
-    int64_t tok = 0;
     assert(pion_chan_send(trim_req_ch, 1) == 1);
-    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+    rt_test_wait_ge(&g_main_doorbell_done, 1);
 
     int64_t st_before[7] = {0};
     pion_rt_allocator_stats(st_before, 7);
@@ -11932,7 +11939,7 @@ static void test_mt_main_thread_doorbell_flush(void) {
      * Worker runs the second pion_rt_trim() so main thread's own trim cannot mask it. */
     pion_rc_dec(held);
     assert(pion_chan_send(trim_req_ch, 1) == 1);
-    assert(pion_chan_recv(trim_done_ch, &tok) == 1);
+    rt_test_wait_ge(&g_main_doorbell_done, 2);
     pion_scope_end(sc);
 
     int64_t st_after[7] = {0};
@@ -11949,7 +11956,6 @@ static void test_mt_main_thread_doorbell_flush(void) {
     pion_rt_trim();
 
     pion_rc_dec(trim_req_ch);
-    pion_rc_dec(trim_done_ch);
     printf("[PASS] mt_main_thread_doorbell_flush (vm=%d base=%" PRId64 " before=%" PRId64 " after=%" PRId64 ")\n",
            has_slab_vm, st_base[0], st_before[0], st_after[0]);
 }
