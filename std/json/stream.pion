@@ -95,7 +95,7 @@ pub fn index_error(e : DecodeError, i : Int) -> DecodeError {
 /// Puts `.key` (or `["key"]`) in front of the error path of a failed field.
 pub fn at_key[T](res : Result[T, DecodeError], key : String) -> Result[T, DecodeError] {
   match res {
-    Ok(v) => Ok(v)
+    Ok(_) => res
     Err(e) => Err(key_error(e, key))
   }
 }
@@ -103,7 +103,7 @@ pub fn at_key[T](res : Result[T, DecodeError], key : String) -> Result[T, Decode
 /// Puts `[i]` in front of the error path of a failed array element.
 pub fn at_index[T](res : Result[T, DecodeError], i : Int) -> Result[T, DecodeError] {
   match res {
-    Ok(v) => Ok(v)
+    Ok(_) => res
     Err(e) => Err(index_error(e, i))
   }
 }
@@ -128,6 +128,9 @@ pub struct Reader {
   /// Content span of the string `rd_scan_string` stepped over last.
   priv mut sstart : Int
   priv mut send : Int
+  priv mut sesc : Bool
+  /// Last successful bounded integer read.
+  priv mut integer : Int64
   /// Scratch result of the number scanner (reused for every number).
   priv ns : NumScan
 }
@@ -155,6 +158,8 @@ pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
     kbuf: "",
     sstart: 0,
     send: 0,
+    sesc: false,
+    integer: 0L,
     ns: num_scan_new(),
   }
 }
@@ -219,19 +224,22 @@ pub fn Reader::type_error(self : Reader, what : String) -> DecodeError {
   rd_err(self, Type, "expected " + what + ", found " + rd_found(self))
 }
 
-fn rd_word(r : Reader, w : String) -> Bool {
+fn rd_word_after_first(r : Reader, w : String) -> Bool {
   let n = w.length()
-  if r.pos + n > r.src.length() {
+  let src = r.src
+  let pos = r.pos
+  if n > src.length() - pos {
     return false
   }
-  let mut i = 0
+  // Callers have already matched the first byte.
+  let mut i = 1
   while i < n {
-    if r.src.code_unit_at(r.pos + i) != w.code_unit_at(i) {
+    if src.code_unit_at(pos + i) != w.code_unit_at(i) {
       return false
     }
     i = i + 1
   }
-  r.pos = r.pos + n
+  r.pos = pos + n
   true
 }
 
@@ -253,15 +261,10 @@ fn rd_leave(r : Reader) -> Unit {
   let _ = r.kinds.pop()
 }
 
-/// Index of the innermost open container when it is an object (`object`) or
-/// an array, otherwise a `Syntax` error: every `Reader` method returns `Err`
-/// rather than panic when called out of order.
-fn rd_top(r : Reader, object : Bool) -> Result[Int, DecodeError] {
+/// Index of the requested container, or -1 for an out-of-order call.
+fn rd_top(r : Reader, object : Bool) -> Int {
   let top = r.kinds.length() - 1
-  if top < 0 || r.kinds[top] != object {
-    return Err(rd_err(r, Syntax, if object { "next_key outside an object (call begin_object first)" } else { "next_element outside an array (call begin_array first)" }))
-  }
-  Ok(top)
+  if top >= 0 && r.kinds[top] == object { top } else { -1 }
 }
 
 /// The value of the four hex digits at `i`; -1 when fewer than four bytes
@@ -290,13 +293,13 @@ fn rd_hex4_at(src : String, i : Int, n : Int) -> Int {
 }
 
 /// Validates the string starting at the opening quote and steps past it:
-/// the content span goes to `r.sstart..r.send`, the result says whether it
+/// the content span goes to `r.sstart..r.send`, `r.sesc` says whether it
 /// holds escapes. O(length), no allocation. Runs of printable ASCII are
 /// skipped by `simd_find_ascii_special2_str` (stops at `"`, `\`, a control
 /// character or a byte >= 0x80); only those bytes are looked at one by one.
 /// Every failure leaves the loop with its offset in `i` and its reason in
 /// `msg`: one error exit keeps the function small.
-fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
+fn rd_scan_string(r : Reader) -> Option[DecodeError] {
   let src = r.src
   let n = src.length()
   let start = r.pos + 1
@@ -315,7 +318,8 @@ fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
       r.sstart = start
       r.send = i
       r.pos = i + 1
-      return Ok(escaped)
+      r.sesc = escaped
+      return None
     }
     if c >= 0x80 {
       // Non-ASCII text comes in runs: step over the whole run here.
@@ -388,7 +392,7 @@ fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
     }
   }
   r.pos = i
-  Err(rd_err(r, if utf8 { Utf8 } else { Syntax }, msg))
+  Some(rd_err(r, if utf8 { Utf8 } else { Syntax }, msg))
 }
 
 /// Decodes the escapes of the already validated content `src[start..end)`.
@@ -429,8 +433,11 @@ pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
   if rd_peek(self) != 34 {
     return Err(self.type_error("string"))
   }
-  let esc = rd_scan_string(self)?
-  if esc {
+  match rd_scan_string(self) {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.sesc {
     Ok(rd_unescape(self.src, self.sstart, self.send))
   } else {
     Ok(self.src.slice(self.sstart, self.send))
@@ -449,7 +456,10 @@ pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
 /// Advances to the next key of the current object and consumes its `:`;
 /// `false` (after consuming `}`) when the object ends.
 pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
-  let top = rd_top(self, true)?
+  let top = rd_top(self, true)
+  if top < 0 {
+    return Err(rd_err(self, Syntax, "next_key outside an object (call begin_object first)"))
+  }
   rd_skip_ws(self)
   let c = rd_peek(self)
   if c == 125 {
@@ -467,11 +477,18 @@ pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
   if rd_peek(self) != 34 {
     return Err(rd_err(self, Syntax, "expected string key in object"))
   }
-  let esc = rd_scan_string(self)?
+  match rd_scan_string(self) {
+    Some(e) => return Err(e)
+    None => ()
+  }
   self.kstart = self.sstart
   self.kend = self.send
-  self.kesc = esc
-  self.kbuf = if esc { rd_unescape(self.src, self.sstart, self.send) } else { "" }
+  if self.sesc {
+    self.kbuf = rd_unescape(self.src, self.sstart, self.send)
+  } else if self.kesc {
+    self.kbuf = ""
+  }
+  self.kesc = self.sesc
   rd_skip_ws(self)
   if rd_peek(self) != 58 {
     return Err(rd_err(self, Syntax, "expected ':' after object key"))
@@ -485,13 +502,15 @@ pub fn Reader::key_is(self : Reader, lit : String) -> Bool {
   if self.kesc {
     return self.kbuf == lit
   }
-  let n = self.kend - self.kstart
+  let base = self.kstart
+  let n = self.kend - base
   if n != lit.length() {
     return false
   }
+  let src = self.src
   let mut i = 0
   while i < n {
-    if self.src.code_unit_at(self.kstart + i) != lit.code_unit_at(i) {
+    if src.code_unit_at(base + i) != lit.code_unit_at(i) {
       return false
     }
     i = i + 1
@@ -520,7 +539,10 @@ pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
 /// Advances to the next element of the current array; `false` (after
 /// consuming `]`) when the array ends.
 pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
-  let top = rd_top(self, false)?
+  let top = rd_top(self, false)
+  if top < 0 {
+    return Err(rd_err(self, Syntax, "next_element outside an array (call begin_array first)"))
+  }
   rd_skip_ws(self)
   let c = rd_peek(self)
   if c == 93 {
@@ -615,23 +637,23 @@ pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
   let res = rd_scan_string(self)
   self.pos = save
   match res {
-    Ok(esc) => {
+    None => {
       let s = self.sstart
       let e = self.send
-      if esc {
+      if self.sesc {
         rd_unescape(self.src, s, e) == lit
       } else {
         e - s == lit.length() && self.src.slice(s, e) == lit
       }
     }
-    Err(_) => false
+    Some(_) => false
   }
 }
 
 /// Consumes `null` and returns `true` when the next value is `null`.
 pub fn Reader::take_null(self : Reader) -> Bool {
   rd_skip_ws(self)
-  rd_peek(self) == 110 && rd_word(self, "null")
+  rd_peek(self) == 110 && rd_word_after_first(self, "null")
 }
 
 /// Consumes a `null` that must be there.
@@ -660,14 +682,16 @@ pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
     }
     Ok(())
   } else if c == 34 {
-    let _ = rd_scan_string(self)?
-    Ok(())
+    match rd_scan_string(self) {
+      Some(e) => Err(e)
+      None => Ok(())
+    }
   } else if c == 116 {
-    if rd_word(self, "true") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+    if rd_word_after_first(self, "true") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 102 {
-    if rd_word(self, "false") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+    if rd_word_after_first(self, "false") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 110 {
-    if rd_word(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+    if rd_word_after_first(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
   } else if c == 45 || (c >= 48 && c <= 57) {
     let ns = num_scan(self.ns, self.src, self.pos)
     self.pos = ns.end
@@ -815,19 +839,28 @@ fn rd_range_err(r : Reader, start : Int, end : Int, ty : String) -> DecodeError 
 
 /// Reads an integer within `[min, max]` (`ty` names the target in messages).
 pub fn Reader::read_int_in(self : Reader, min : Int64, max : Int64, ty : String) -> Result[Int64, DecodeError] {
+  match rd_read_int_in_raw(self, min, max, ty) {
+    None => Ok(self.integer)
+    Some(e) => Err(e)
+  }
+}
+
+/// Keep the value on the reader and return only the optional error (a null
+/// pointer on success). Narrowing callers then box just their final result.
+fn rd_read_int_in_raw(self : Reader, min : Int64, max : Int64, ty : String) -> Option[DecodeError] {
   rd_skip_ws(self)
   let c = rd_peek(self)
   if c != 45 && !(c >= 48 && c <= 57) {
-    return Err(self.type_error("integer (" + ty + ")"))
+    return Some(self.type_error("integer (" + ty + ")"))
   }
   let start = self.pos
   let ns = num_scan(self.ns, self.src, start)
   if ns.err != "" {
     self.pos = ns.end
-    return Err(rd_err(self, Syntax, ns.err))
+    return Some(rd_err(self, Syntax, ns.err))
   }
   if !ns.is_int {
-    return Err(rd_err(self, Type, "expected integer (" + ty + "), found number `" + self.src.slice(start, ns.end) + "`"))
+    return Some(rd_err(self, Type, "expected integer (" + ty + "), found number `" + self.src.slice(start, ns.end) + "`"))
   }
   // Only error paths build text: a successful read allocates nothing.
   let fits = !ns.mag_overflow &&
@@ -840,10 +873,11 @@ pub fn Reader::read_int_in(self : Reader, min : Int64, max : Int64, ty : String)
     ns.mag.reinterpret_as_int64()
   }
   if !fits || v < min || v > max {
-    return Err(rd_range_err(self, start, ns.end, ty))
+    return Some(rd_range_err(self, start, ns.end, ty))
   }
   self.pos = ns.end
-  Ok(v)
+  self.integer = v
+  None
 }
 
 /// Reads a non-negative integer up to `UInt64` max.
@@ -920,9 +954,9 @@ fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeErro
 pub fn Reader::read_bool(self : Reader) -> Result[Bool, DecodeError] {
   rd_skip_ws(self)
   let c = rd_peek(self)
-  if c == 116 && rd_word(self, "true") {
+  if c == 116 && rd_word_after_first(self, "true") {
     Ok(true)
-  } else if c == 102 && rd_word(self, "false") {
+  } else if c == 102 && rd_word_after_first(self, "false") {
     Ok(false)
   } else if c == 116 || c == 102 {
     Err(rd_err(self, Syntax, "invalid literal"))
@@ -933,12 +967,14 @@ pub fn Reader::read_bool(self : Reader) -> Result[Bool, DecodeError] {
 
 /// Checks that only whitespace follows the value just read.
 pub fn finish[T](r : Reader, res : Result[T, DecodeError]) -> Result[T, DecodeError] {
-  let v = res?
+  if res.is_err() {
+    return res
+  }
   rd_skip_ws(r)
   if r.pos != r.src.length() {
     return Err(rd_err(r, Syntax, "trailing characters after JSON value"))
   }
-  Ok(v)
+  res
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,8 +1200,10 @@ impl WriteJson for Int {
 
 impl FromJson for Int {
   fn read_json(r : Reader) -> Result[Int, DecodeError] {
-    let v = r.read_int_in(-2147483648L, 2147483647L, "Int")?
-    Ok(v.to_int())
+    match rd_read_int_in_raw(r, -2147483648L, 2147483647L, "Int") {
+      Some(e) => Err(e)
+      None => Ok(r.integer.to_int())
+    }
   }
 }
 
@@ -1189,8 +1227,10 @@ impl WriteJson for UInt {
 
 impl FromJson for UInt {
   fn read_json(r : Reader) -> Result[UInt, DecodeError] {
-    let v = r.read_int_in(0L, 4294967295L, "UInt")?
-    Ok(v.to_uint64().to_uint())
+    match rd_read_int_in_raw(r, 0L, 4294967295L, "UInt") {
+      Some(e) => Err(e)
+      None => Ok(r.integer.to_uint64().to_uint())
+    }
   }
 }
 
@@ -1214,8 +1254,10 @@ impl WriteJson for Int8 {
 
 impl FromJson for Int8 {
   fn read_json(r : Reader) -> Result[Int8, DecodeError] {
-    let v = r.read_int_in(-128L, 127L, "Int8")?
-    Ok(v.to_int().to_int8())
+    match rd_read_int_in_raw(r, -128L, 127L, "Int8") {
+      Some(e) => Err(e)
+      None => Ok(r.integer.to_int().to_int8())
+    }
   }
 }
 
@@ -1227,8 +1269,10 @@ impl WriteJson for Byte {
 
 impl FromJson for Byte {
   fn read_json(r : Reader) -> Result[Byte, DecodeError] {
-    let v = r.read_int_in(0L, 255L, "Byte")?
-    Ok(v.to_int().to_byte())
+    match rd_read_int_in_raw(r, 0L, 255L, "Byte") {
+      Some(e) => Err(e)
+      None => Ok(r.integer.to_int().to_byte())
+    }
   }
 }
 
@@ -1349,7 +1393,7 @@ impl FromJson for JsonValue {
       let b = r.read_bool()?
       Ok(JBool(b))
     } else if c == 110 {
-      if rd_word(r, "null") {
+      if rd_word_after_first(r, "null") {
         Ok(JNull)
       } else {
         Err(rd_err(r, Syntax, "invalid literal"))
