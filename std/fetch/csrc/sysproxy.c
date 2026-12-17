@@ -10,9 +10,8 @@
  * checks its deadline and cancel flag:
  *   pion_fetch_sysproxy_start(url)        -> job (NULL: no settings)
  *   pion_fetch_sysproxy_wait(job, ms)     -> 1 once the job finished
- *   pion_fetch_sysproxy_finish(job, fb)   -> the text (NULL: none) and lets
- *     go of the job without waiting; a lookup still running is cancelled
- *     and, with `fb` 1, the settings that apply without it are returned.
+ *   pion_fetch_sysproxy_finish(job)       -> the text (NULL: none) and lets
+ *     go of the job without waiting; a lookup still running is cancelled.
  * Only Windows has a job that runs on; elsewhere the job is the text itself.
  *
  * No system framework or library is linked: macOS opens CFNetwork and
@@ -37,7 +36,7 @@
 
 void *pion_fetch_sysproxy_start(const char *url);
 int32_t pion_fetch_sysproxy_wait(void *job, int32_t ms);
-char *pion_fetch_sysproxy_finish(void *job, int32_t fallback);
+char *pion_fetch_sysproxy_finish(void *job);
 
 #if defined(_WIN32) || defined(__APPLE__)
 /* A growing text. `ok == 0` after an allocation failure (then dropped). */
@@ -270,8 +269,7 @@ int32_t pion_fetch_sysproxy_wait(void *job, int32_t ms) {
   return 1;
 }
 
-char *pion_fetch_sysproxy_finish(void *job, int32_t fallback) {
-  (void)fallback;
+char *pion_fetch_sysproxy_finish(void *job) {
   return (char *)job;
 }
 
@@ -619,7 +617,11 @@ static SpJob *sp_settled(char *text) {
 }
 
 /* The current user's manual proxy; else, with automatic configuration on,
- * a lookup of its answer for `url`; else WinHTTP's default proxy. */
+ * a lookup of its answer for `url`; else a direct connection (NULL).
+ * WinHTTP's default proxy (`netsh winhttp set proxy`) applies only when
+ * `WinHttpGetIEProxyConfigForCurrentUser` cannot be read (e.g. a Windows
+ * service without a user profile), so an interactive user who turned proxy
+ * off is never overridden by a stale machine-wide WinHTTP setting. */
 void *pion_fetch_sysproxy_start(const char *url) {
   InitOnceExecuteOnce(&sp_w_once, sp_w_load, NULL, NULL);
   SpIeConfig ie;
@@ -641,7 +643,7 @@ void *pion_fetch_sysproxy_start(const char *url) {
   sp_free(ie.lpszProxy);
   sp_free(ie.lpszProxyBypass);
   if (j) return j;
-  return sp_settled(text ? text : sp_default());
+  return sp_settled(text);
 }
 
 int32_t pion_fetch_sysproxy_wait(void *job, int32_t ms) {
@@ -652,7 +654,7 @@ int32_t pion_fetch_sysproxy_wait(void *job, int32_t ms) {
 
 /* Never waits: a lookup still running is cancelled by closing its resolver,
  * whose HANDLE_CLOSING frees the job whenever it comes. */
-char *pion_fetch_sysproxy_finish(void *job, int32_t fallback) {
+char *pion_fetch_sysproxy_finish(void *job) {
   SpJob *j = (SpJob *)job;
   if (!j) return NULL;
   if (!j->pending) {
@@ -661,19 +663,16 @@ char *pion_fetch_sysproxy_finish(void *job, int32_t fallback) {
     return text;
   }
   char *text = NULL;
-  int answered = 0;
   if (WaitForSingleObject(j->done, 0) == WAIT_OBJECT_0 && InterlockedCompareExchange(&j->error, 0, 0) == 0) {
     SpProxyResult r;
     memset(&r, 0, sizeof(r));
     if (sp_w.get_result(j->resolver, &r) == ERROR_SUCCESS) {
-      answered = 1;
       text = sp_pac_text(&r);
       sp_w.free_result(&r);
     }
   }
   sp_w.close(j->resolver);
   sp_job_release(j);
-  if (!answered && fallback) text = sp_default();
   return text;
 }
 
@@ -691,8 +690,7 @@ int32_t pion_fetch_sysproxy_wait(void *job, int32_t ms) {
   return 1;
 }
 
-char *pion_fetch_sysproxy_finish(void *job, int32_t fallback) {
-  (void)fallback;
+char *pion_fetch_sysproxy_finish(void *job) {
   return (char *)job;
 }
 #endif

@@ -12,17 +12,16 @@ import "http"
 /// Starts reading the settings for the origin `url` (NUL-terminated): a job,
 /// or null when there are none. `wait` waits up to `ms` for it and is `1`
 /// once it finished; `finish` returns the text (malloc'd, null for none) and
-/// frees the job, cancelling a lookup still running first and, with
-/// `fallback` `1`, answering with the settings that apply without it.
+/// frees the job, cancelling a lookup still running first.
 extern "C" fn c_sysproxy_start(url : Ptr) -> Ptr = "pion_fetch_sysproxy_start"
 
 extern "C" fn c_sysproxy_wait(job : Ptr, ms : Int) -> Int = "pion_fetch_sysproxy_wait"
 
-extern "C" fn c_sysproxy_finish(job : Ptr, fallback : Int) -> Ptr = "pion_fetch_sysproxy_finish"
+extern "C" fn c_sysproxy_finish(job : Ptr) -> Ptr = "pion_fetch_sysproxy_finish"
 
 /// How long automatic configuration (WPAD discovery, the PAC script's
-/// download and run) may take before the settings that apply without it are
-/// used instead, in ms.
+/// download and run) may take before falling back to a direct connection,
+/// in ms.
 let SYSPROXY_AUTO_MS : Int = 5000
 
 /// The longest single wait for it, so a cancel or the request's deadline is
@@ -40,8 +39,10 @@ let SYSPROXY_STEP_MS : Int = 25
 /// script address (PAC)), the script's answer for the request's origin
 /// (`scheme://host[:port]/`: the path and query never reach the script;
 /// `sysproxy_pac_pick`), looked up asynchronously within 5 s, the request's
-/// total timeout and its `Abort`; when that is off, fails or takes longer,
-/// WinHTTP's default (`netsh winhttp set proxy`), else a direct connection.
+/// total timeout and its `Abort`; when that is off, fails or takes longer, a
+/// direct connection applies (fail-open). WinHTTP's default (`netsh winhttp
+/// set proxy`) is consulted only when the current user's settings cannot be
+/// read (for example in a Windows service without a user profile).
 /// Elsewhere no system proxy (a direct connection); macOS automatic
 /// configuration is not evaluated. A request cancelled or out of time during
 /// the lookup fails with `Aborted` / `Timeout`. The settings are read at each
@@ -96,8 +97,12 @@ fn system_proxy_settings(origin : String, d : Deadline) -> String {
     fn() -> Int64 { clock_monotonic_us() / 1000L },
     SYSPROXY_AUTO_MS,
   )
-  let p = c_sysproxy_finish(job, if r == SysproxyWait::Expired { 0 } else { 1 })
+  let p = c_sysproxy_finish(job)
   if ptr_is_null(p) {
+    return ""
+  }
+  if r == SysproxyWait::Expired {
+    ptr_free(p)
     return ""
   }
   let s = cstr_to_str(p)
@@ -110,8 +115,8 @@ fn system_proxy_settings(origin : String, d : Deadline) -> String {
 enum SysproxyWait {
   /// They are there.
   Done
-  /// Automatic configuration took longer than its cap: use the settings
-  /// that apply without it.
+  /// Automatic configuration took longer than its cap: fall back to a direct
+  /// connection.
   TooSlow
   /// The request was cancelled or ran out of time.
   Expired
