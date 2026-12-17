@@ -48,7 +48,13 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      When that generic also calls a generic, the flat tuple may reach it boxed, so the layout tag is followed by the tuple's boxed object class (`_ZT_ZO_ZS_ZO_ZE_ZD`), or the argument stays concrete where it has none.
      Otherwise a boxed flat tuple shares the object classes (`_ZD`, `_ZO`, `_ZM`).
      When a boxed argument contains a potential value-map key, the compiler prefixes its shared object class with `_ZV` because the key can force nested specialization.
-     Sharing still excludes generic bodies that access maps directly or through generic callees, and key-containing arguments with packed values or actual maps.
+     Inside one body every object argument is a word freed and frozen through its header, so a generic that calls no generic shares one `_ZO` class across them;
+     one that calls a generic keeps them, since whether its nested call is specialized reads the callee's instantiated signature.
+     A generic that calls no generic may hold and use maps: a type parameter that reaches a `Map` key stays concrete, and map values share the object classes.
+     Keys are found in the parameter and return types that mention a type parameter or are unresolved (a fixed `Map[String, Int]` parameter is not scanned), in written types, map constructions and `Map::set` receivers, through struct and enum fields with their type arguments substituted.
+     A type that cannot be scanned in bounded work (one that grows as it is substituted, or a generic nominal type without a declaration) shares nothing.
+     A generic that holds a map and calls a generic, every caller of a generic that holds a map, and a generic with an unresolved key or a `set` call on a receiver that is not a typed map share no class, as do generics reaching sync types, handles, trait objects, threads or `#verify`.
+     Key-containing arguments with packed values or actual maps never share a class.
      A compound assignment to a field declared with a fixed primitive type does not by itself prevent sharing.
      An `Option` type argument always uses the boxed class of its flat tuple payload with the `Option_` prefix.
      Array stores in a generic body do not prevent canonicalization: adoption into a frozen container goes through the type-independent `pion_rc_freeze`.
