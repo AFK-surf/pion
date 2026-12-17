@@ -337,17 +337,18 @@ if dollar_mode == "caller":
     out.append('pub fn call_dollar_pair(x : Int) -> Int {\n  c_exp_dollar(x) + c_imp_dollar(x)\n}\n')
 elif dollar_mode == "provider":
     out.append(f'pub extern "C" fn c_prov_dollar(x : Int) -> Int = "ext${pkg_tag}" {{\n  x + 17\n}}\n')
-# Exhaustive matches spread over every chunk: each needs the unit's one cold
-# non-exhaustive trap helper (`$__pion_rtw2_nx_trap`), which chunking must keep
-# defined once and reachable from the other chunks. They add 0.
-out.append("enum GShape {\n  GA\n  GB\n  GC\n}\n")
+# Exhaustive matches spread over every chunk whose last arm still tests (a
+# `Bool` payload): each needs the unit's one cold non-exhaustive trap helper
+# (`$__pion_rtw2_nx_trap`), which chunking must keep defined once and reachable
+# from the other chunks. They add 0.
+out.append("enum GShape {\n  GA\n  GB\n  GC(Bool)\n}\n")
 for k in range(n):
     vis = "pub " if k % 2 == 0 else ""
     c = last if k == n - 1 else k * 7 + 3
     extra = ""
     nx = ""
     if k % 200 == 0:
-        nx = f'  let gs = [GA, GB, GC][if x > 1000000000 {{ 1 }} else {{ 0 }}]\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC => 1\n  }}\n'
+        nx = f'  let gs = [GA, GB, GC(true)][if x > 1000000000 {{ 1 }} else {{ 0 }}]\n  acc = acc + match gs {{\n    GA => 0\n    GB => {k}\n    GC(true) => 1\n    GC(false) => 2\n  }}\n'
     if k == 0 and early != 0:
         extra = f'  let f = fn(z : Int) -> Int {{ z + {early} }}; let _es = "early_edit_str_{early}"; acc = acc + f(_es.length())\n'
     out.append(f"""{vis}fn gen_{k}(x : Int) -> Int {{

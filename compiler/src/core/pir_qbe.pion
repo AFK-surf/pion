@@ -607,6 +607,31 @@ fn pir_tl_trunc(g : QbeGen, mark : Int) -> Unit {
 }
 
 ///|
+/// At a statement boundary of the sequence whose entries sit above `mark`: a
+/// class-2 load made in the current block dominates the rest of the sequence
+/// (`mg@<block>@<sym>` becomes `mg:<sym>`); loads of other blocks (a branch
+/// already joined) are dropped.
+fn pir_mg_promote(g : QbeGen, mark : Int) -> Unit {
+  let n = g.tl_regs.length()
+  if n <= mark { return }
+  let pre = "mg@" + g.cur_lbl + "@"
+  let mut w = mark
+  let mut i = mark
+  while i < n {
+    let e = g.tl_regs[i]
+    if !e.0.starts_with("mg@") {
+      g.tl_regs[w] = e
+      w = w + 1
+    } else if e.0.starts_with(pre) {
+      g.tl_regs[w] = ("mg:" + slice_str(e.0, pre.length(), e.0.length()), e.1)
+      w = w + 1
+    }
+    i = i + 1
+  }
+  pir_tl_trunc(g, w)
+}
+
+///|
 /// Lightweight single-pass body flag scan (`flags[0]` = has inlinable call,
 /// `flags[1]` = has shift builtin eligible for rotate fusion,
 /// `flags[2]` = has tuple/projection/alias binding for tuple-proj folding).
@@ -1107,8 +1132,21 @@ fn pir_emit_const_ref(pe : PirEmit, key : String, ty : Ty) -> QbeVal {
         }
       }
       if !g.target_wasm && mg_const_class_in_pkg(g.tc, cpkg, cname) == 2 {
+        // The slot never rebinds once initialized, so a load that dominates this
+        // read is reused, as if the frame had bound the global once (`SPEC.md`):
+        // `mg@<block>@<sym>` serves its own basic block, and `pir_mg_promote`
+        // turns it into `mg:<sym>` for the rest of a statement sequence. Off
+        // while a top-level initializer is emitted (`mg:` marker).
+        let at = "mg@" + g.cur_lbl + "@" + sym
+        let key = "mg:" + sym
+        let mut cse = true
+        for e in g.tl_regs {
+          if e.0 == key || e.0 == at { return qval(e.1, ty) }
+          if e.0 == "mg:" { cse = false }
+        }
         let r = qbe_tmp(g)
         qbe_emit3(g, r, " =l call $pion_rc_mg_load(l ", sym + ")")
+        if cse && !g.block_term { g.tl_regs.push((at, r)) }
         return qval(r, ty)
       }
       let r = qbe_load_heap_slot(g, sym, ty)
@@ -2260,8 +2298,10 @@ fn pir_emit_pure_builtin(
     let s_pred = g.cur_lbl
     qbe_emit_term2(g, "jmp ", l_end)
     qbe_emit_lbl(g, l_def)
+    let tl_mark = g.tl_regs.length() // the lazy default does not dominate the join
     let dv = pir_emit_expr_owned(pe, args[1])
     let dreg = qbe_coerce_val(g, dv, ty)
+    pir_tl_trunc(g, tl_mark)
     let d_pred = g.cur_lbl
     qbe_emit_term2(g, "jmp ", l_end)
     qbe_emit_lbl(g, l_end)
@@ -3275,10 +3315,12 @@ fn pir_emit_expr_borrowed(
           qbe_emit_term_jnz(g, cw, l_end, l_rhs)
         }
         qbe_emit_lbl(g, l_rhs)
+        let tl_mark = g.tl_regs.length() // the right side does not dominate the join
         let rtemps : Array[(String, Ty)] = []
         let rv = pir_emit_expr_borrowed(pe, r, rtemps)
         let rreg = qbe_coerce_val(g, rv, TBool)
         pir_drop_temps(pe, rtemps)
+        pir_tl_trunc(g, tl_mark)
         let r_pred = g.cur_lbl
         qbe_emit_term2(g, "jmp ", l_end)
         qbe_emit_lbl(g, l_end)
@@ -3570,17 +3612,20 @@ fn pir_emit_expr_moving(
       let l_else = qbe_lbl(g, "pir_ite_e")
       let l_end = qbe_lbl(g, "pir_ite_end")
       pir_emit_cond_branch(pe, c, l_then, l_else)
+      let tl_mark = g.tl_regs.length() // reads of one branch reach neither the other nor the join
       qbe_emit_lbl(g, l_then)
       pir_clear_oob_cache(pe)
       let tv = pir_emit_expr_owned(pe, t)
       let treg = qbe_coerce_val(g, tv, ty)
       let t_pred = g.cur_lbl
+      pir_tl_trunc(g, tl_mark)
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_else)
       pir_clear_oob_cache(pe)
       let ev = pir_emit_expr_owned(pe, el)
       let ereg = qbe_coerce_val(g, ev, ty)
       let e_pred = g.cur_lbl
+      pir_tl_trunc(g, tl_mark)
       qbe_emit_term2(g, "jmp ", l_end)
       qbe_emit_lbl(g, l_end)
       pir_clear_oob_cache(pe)
@@ -3612,7 +3657,7 @@ fn pir_emit_pat_test(
     LPWild => ()
     LPVar(vname, vty) =>
       arm_binds.push((vname, vty, qbe_coerce_val(g, qval(val_reg, scrut_ty), vty)))
-    LPBool(bv) => {
+    LPBool(bv) => if fail_lbl != "" { // `""`: the arm is known to match (`pir_match_last_arm_guaranteed`)
       let cmp = qbe_tmp(g)
       let ok_lbl = qbe_lbl(g, "pir_pat_ok")
       qbe_emit5(g, cmp, " =w ceql ", val_reg, ", ", (if bv { "1" } else { "0" }))
@@ -3626,23 +3671,21 @@ fn pir_emit_pat_test(
           _ => TUnit
         }
         let is_zero_none = (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)) && !qbe_sret_wide_reg(g, val_reg)
-        let test_reg = if is_zero_none {
-          val_reg
-        } else {
-          let tag = qbe_tmp(g)
-          qbe_emit3(g, tag, " =l loadl ", val_reg)
-          tag
+        if fail_lbl != "" {
+          let test_reg = if is_zero_none {
+            val_reg
+          } else {
+            let tag = qbe_tmp(g)
+            qbe_emit3(g, tag, " =l loadl ", val_reg)
+            tag
+          }
+          let cmp = qbe_tmp(g)
+          let ok_lbl = qbe_lbl(g, "pir_pat_ok")
+          qbe_emit4(g, cmp, (if vname == "None" { " =w ceql " } else { " =w cnel " }), test_reg, ", 0")
+          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
+          qbe_emit_lbl(g, ok_lbl)
         }
-        let cmp = qbe_tmp(g)
-        let ok_lbl = qbe_lbl(g, "pir_pat_ok")
-        if vname == "None" {
-          qbe_emit4(g, cmp, " =w ceql ", test_reg, ", 0")
-          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-          qbe_emit_lbl(g, ok_lbl)
-        } else {
-          qbe_emit4(g, cmp, " =w cnel ", test_reg, ", 0")
-          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-          qbe_emit_lbl(g, ok_lbl)
+        if vname != "None" {
           if subs.length() == 1 {
             match subs[0] {
               LPWild => ()
@@ -3667,17 +3710,19 @@ fn pir_emit_pat_test(
         let is_err = vname == "Err"
         let active_ty = if is_err { err_ty } else { ok_ty }
         let is_packed = qbe_is_packed_result(g, ok_ty, err_ty)
-        let tag = qbe_tmp(g)
-        let cmp = qbe_tmp(g)
-        let ok_lbl = qbe_lbl(g, "pir_pat_ok")
-        if is_packed {
-          qbe_emit4(g, tag, " =l shr ", val_reg, ", 32")
-        } else {
-          qbe_emit3(g, tag, " =l loadl ", val_reg)
+        if fail_lbl != "" {
+          let tag = qbe_tmp(g)
+          let cmp = qbe_tmp(g)
+          let ok_lbl = qbe_lbl(g, "pir_pat_ok")
+          if is_packed {
+            qbe_emit4(g, tag, " =l shr ", val_reg, ", 32")
+          } else {
+            qbe_emit3(g, tag, " =l loadl ", val_reg)
+          }
+          qbe_emit5(g, cmp, " =w ", (if is_err { "cnel " } else { "ceql " }), tag, ", 0")
+          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
+          qbe_emit_lbl(g, ok_lbl)
         }
-        qbe_emit5(g, cmp, " =w ", (if is_err { "cnel " } else { "ceql " }), tag, ", 0")
-        qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-        qbe_emit_lbl(g, ok_lbl)
         if subs.length() == 1 {
           match subs[0] {
             LPWild => ()
@@ -3705,21 +3750,22 @@ fn pir_emit_pat_test(
             }
         }
         let layout = qbe_enum_layout_for_info(einfo)
-        let cmp = qbe_tmp(g)
-        let ok_lbl = qbe_lbl(g, "pir_pat_ok")
+        let test = fail_lbl != ""
+        let cmp = if test { qbe_tmp(g) } else { "" }
+        let ok_lbl = if test { qbe_lbl(g, "pir_pat_ok") } else { "" }
         if layout.is_unit_only {
-          qbe_emit5(g, cmp, " =w ceql ", val_reg, ", ", (tag + 1).to_string())
-          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-          qbe_emit_lbl(g, ok_lbl)
+          if test {
+            qbe_emit5(g, cmp, " =w ceql ", val_reg, ", ", (tag + 1).to_string())
+            qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
+            qbe_emit_lbl(g, ok_lbl)
+          }
         } else if layout.is_niche {
-          if tag == layout.null_tag {
-            qbe_emit4(g, cmp, " =w ceql ", val_reg, ", 0")
+          if test {
+            qbe_emit4(g, cmp, (if tag == layout.null_tag { " =w ceql " } else { " =w cnel " }), val_reg, ", 0")
             qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
             qbe_emit_lbl(g, ok_lbl)
-          } else {
-            qbe_emit4(g, cmp, " =w cnel ", val_reg, ", 0")
-            qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-            qbe_emit_lbl(g, ok_lbl)
+          }
+          if tag != layout.null_tag {
             let mut fi = 0
             while fi < subs.length() {
               match subs[fi] {
@@ -3734,11 +3780,13 @@ fn pir_emit_pat_test(
             }
           }
         } else {
-          let tag_v = qbe_tmp(g)
-          qbe_emit3(g, tag_v, " =l loadl ", val_reg)
-          qbe_emit5(g, cmp, " =w ceql ", tag_v, ", ", tag.to_string())
-          qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
-          qbe_emit_lbl(g, ok_lbl)
+          if test {
+            let tag_v = qbe_tmp(g)
+            qbe_emit3(g, tag_v, " =l loadl ", val_reg)
+            qbe_emit5(g, cmp, " =w ceql ", tag_v, ", ", tag.to_string())
+            qbe_emit_term_jnz(g, cmp, ok_lbl, fail_lbl)
+            qbe_emit_lbl(g, ok_lbl)
+          }
           let (offs, words, _) = qbe_enum_payload_offs(g, einfo, vi.field_tys)
           let mut fi = 0
           while fi < subs.length() {
@@ -5023,10 +5071,13 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
       let l_then = qbe_lbl(g, "pir_rite_t")
       let l_else = qbe_lbl(g, "pir_rite_e")
       qbe_emit_term_jnz(g, cw, l_then, l_else)
+      let tl_mark = g.tl_regs.length()
       qbe_emit_lbl(g, l_then)
       pir_emit_return_expr(pe, Some(t))
+      pir_tl_trunc(g, tl_mark)
       qbe_emit_lbl(g, l_else)
       pir_emit_return_expr(pe, Some(el))
+      pir_tl_trunc(g, tl_mark)
       g.block_term = true
       return
     }
@@ -5322,16 +5373,112 @@ fn pir_match_enter_scrutinee(
 }
 
 ///|
+/// A `None` arm of a zero-`None` `Option` scrutinee sees `sreg == 0`: marked
+/// immortal for the arm, its early exits skip the dead `pion_rc_dec(0)`.
+/// Returns whether the caller unmarks it after the arm.
+fn pir_none_arm_mark(g : QbeGen, pat : LPat, sty : Ty, sreg : String) -> Bool {
+  match (pat, sty) {
+    (LPCtor("Option", "None", _), TOption(inner)) if sreg != "0" && !g.immortal_regs.contains(sreg) &&
+      (qbe_is_niche_opt_inner(g, inner) || qbe_is_packed_opt_inner(g, inner)) && !qbe_sret_wide_reg(g, sreg) => {
+      g.immortal_regs.set(sreg, true)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// `_`, a binding, or a tuple of irrefutable patterns: matches every value.
+fn pir_pat_is_irrefutable(pat : LPat) -> Bool {
+  match pat {
+    LPWild | LPVar(_, _) => true
+    LPTuple(subs) => {
+      for sp in subs {
+        if !pir_pat_is_irrefutable(sp) { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// The variant `pat` covers whole (`false`/`true`, `None`/`Some`, `Ok`/`Err`, an
+/// enum tag) when every payload sub-pattern is irrefutable; `-1` otherwise.
+fn pir_pat_whole_variant(g : QbeGen, pat : LPat, sty : Ty, n_out : Array[Int]) -> Int {
+  match (pat, sty) {
+    (LPBool(b), TBool) => { n_out[0] = 2; if b { 1 } else { 0 } }
+    (LPCtor("Option", v, subs), TOption(_)) => {
+      n_out[0] = 2
+      if v == "None" && subs.length() == 0 { 0 } else if v == "Some" && subs.length() == 1 && pir_pat_is_irrefutable(subs[0]) { 1 } else { -1 }
+    }
+    (LPCtor("Result", v, subs), TResult(_, _)) => {
+      n_out[0] = 2
+      if subs.length() != 1 || !pir_pat_is_irrefutable(subs[0]) { -1 } else if v == "Ok" { 0 } else if v == "Err" { 1 } else { -1 }
+    }
+    (LPCtor(ek, v, subs), TEnum(en, ea)) => {
+      for sp in subs {
+        if !pir_pat_is_irrefutable(sp) { return -1 }
+      }
+      let found = match pir_lookup_enum_variant_inst(g, ek, ea, v) {
+        Some(x) => Some(x)
+        None => pir_lookup_enum_variant_inst(g, en, ea, v)
+      }
+      match found {
+        Some((einfo, tag, vi)) if vi.field_tys.length() == subs.length() && tag >= 0 && tag < einfo.variants.length() &&
+          (n_out[0] < 0 || n_out[0] == einfo.variants.length()) => { n_out[0] = einfo.variants.length(); tag }
+        _ => -1
+      }
+    }
+    _ => -1
+  }
+}
+
+///|
+/// Whether the last arm of a `match` on `sty` cannot fail once every earlier arm
+/// failed: it is irrefutable, or its alternatives (constructors with irrefutable
+/// payloads) and the earlier arms' whole variants cover every variant of a
+/// `Bool`, `Option`, `Result` or enum scrutinee. Anything else is `false`.
+fn pir_match_last_arm_guaranteed(g : QbeGen, arms : Array[LArm], sty : Ty) -> Bool {
+  let n = arms.length()
+  let last = arms[n - 1].pat
+  if pir_pat_is_irrefutable(last) { return true }
+  let n_out = [-1]
+  let seen : Map[Int, Bool] = Map([])
+  let alts = match last { LPOr(a) => a; p => [p] }
+  for ap in alts {
+    let v = pir_pat_whole_variant(g, ap, sty, n_out)
+    if v < 0 { return false }
+    seen.set(v, true)
+  }
+  let mut i = 0
+  while i + 1 < n {
+    let ps = match arms[i].pat { LPOr(a) => a; p => [p] }
+    for ap in ps {
+      if pir_pat_is_irrefutable(ap) { return true } // the last arm is unreachable
+      let v = pir_pat_whole_variant(g, ap, sty, n_out)
+      if v >= 0 { seen.set(v, true) }
+    }
+    i = i + 1
+  }
+  n_out[0] > 0 && seen.length() == n_out[0]
+}
+
+///|
+/// Fail label of arm `i` (`pir_marm`), `""` when the last arm needs no test,
+/// or `pir_munreach` (non-exhaustive trap) for a last arm that may still fail.
 fn pir_match_arm_next_lbl(
   g : QbeGen,
-  pat : LPat,
-  is_last : Bool,
+  arms : Array[LArm],
+  i : Int,
+  sty : Ty,
   allow_var_uncond : Bool,
 ) -> String {
-  let is_uncond = match pat {
+  let is_last = i == arms.length() - 1
+  let is_uncond = match arms[i].pat {
     LPWild => true
     LPVar(_, _) => allow_var_uncond
-    _ => false
+    _ => is_last && pir_match_last_arm_guaranteed(g, arms, sty)
   }
   if is_last && is_uncond {
     ""
@@ -5397,6 +5544,7 @@ fn pir_match_emit_arm_body(
   let g = pe.g
   let arm_flat_cleanup : Array[String] = []
   let arm_eph_cleanup : Array[String] = []
+  let tl_mark = g.tl_regs.length() // the arm's reads stay in it
   let tail_flat_opt = pir_emit_stmts_seq(pe, body.stmts, body.tail, arm_flat_cleanup, arm_eph_cleanup)
   if !g.block_term {
     let arm_depth = pe.rc_scopes.length() - 1
@@ -5413,6 +5561,7 @@ fn pir_match_emit_arm_body(
         }
       None => None
     }
+    pir_tl_trunc(g, tl_mark)
     pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, true)
     pir_pop_rc_scope_skip(pe, arm_moved)
     if dest.length() > 0 {
@@ -5436,6 +5585,7 @@ fn pir_match_emit_arm_body(
       return true
     }
   } else {
+    pir_tl_trunc(g, tl_mark)
     pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, false)
     pir_pop_rc_scope_skip(pe, [])
   }
@@ -5643,9 +5793,11 @@ fn pir_emit_expr_into_tuple_slots(
       let l_else = qbe_lbl(g, "pir_else")
       let l_end = qbe_lbl(g, "pir_endif")
       pir_emit_cond_branch(pe, cond, l_then, l_else)
+      let tl_mark = g.tl_regs.length()
       qbe_emit_lbl(g, l_then)
       pir_clear_oob_cache(pe)
       pir_emit_expr_into_tuple_slots(pe, tv, etys, elem_slots)
+      pir_tl_trunc(g, tl_mark)
       let then_fell = !g.block_term
       if then_fell {
         qbe_emit_term2(g, "jmp ", l_end)
@@ -5653,6 +5805,7 @@ fn pir_emit_expr_into_tuple_slots(
       qbe_emit_lbl(g, l_else)
       pir_clear_oob_cache(pe)
       pir_emit_expr_into_tuple_slots(pe, ev, etys, elem_slots)
+      pir_tl_trunc(g, tl_mark)
       let else_fell = !g.block_term
       if else_fell {
         qbe_emit_term2(g, "jmp ", l_end)
@@ -5694,6 +5847,7 @@ fn pir_emit_block_into_tuple_slots(
   push_scope~ : Bool = true, // false for a match arm: `pir_match_bind_arm_vars` pushed its scope
 ) -> Unit {
   let g = pe.g
+  let tl_mark0 = g.tl_regs.length() // the block's reads stay in it (a branch arm)
   pir_clear_oob_cache(pe)
   if push_scope {
     pir_push_rc_scope(pe)
@@ -5710,12 +5864,11 @@ fn pir_emit_block_into_tuple_slots(
         if !pir_block_mentions_from(blk.stmts, 0, None, inner_tmp, limit=n - 1) {
           let flat_cleanup : Array[String] = []
           let eph_cleanup : Array[String] = []
-          let tl_mark = g.tl_regs.length()
           let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=n - 1)
           if !g.block_term {
             pir_emit_branch_into_tuple_slots(pe, blk.stmts[n - 1], etys, elem_slots)
           }
-          pir_tl_trunc(g, tl_mark)
+          pir_tl_trunc(g, tl_mark0)
           pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
           pir_clear_oob_cache(pe)
           pir_pop_rc_scope_skip(pe, [])
@@ -5735,6 +5888,7 @@ fn pir_emit_block_into_tuple_slots(
   let eph_cleanup : Array[String] = []
   let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, tail, flat_cleanup, eph_cleanup, emit_limit=lim)
   if g.block_term {
+    pir_tl_trunc(g, tl_mark0)
     pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope_skip(pe, [])
@@ -5763,6 +5917,7 @@ fn pir_emit_block_into_tuple_slots(
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, !g.block_term)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
+  pir_tl_trunc(g, tl_mark0)
 }
 
 ///|
@@ -5801,11 +5956,13 @@ fn pir_emit_branch_into_tuple_slots(pe : PirEmit, s : LStmt, etys : Array[Ty], e
       let mut i = 0
       while i < arms.length() {
         let is_last = i == arms.length() - 1
-        let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
+        let next_lbl = pir_match_arm_next_lbl(g, arms, i, sty, true)
         let arm_binds : Array[(String, Ty, String)] = []
         pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
         let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, anchor, [])
+        let none_mark = pir_none_arm_mark(g, arms[i].pat, sty, sreg)
         pir_emit_block_into_tuple_slots(pe, arms[i].body, etys, elem_slots, push_scope=false)
+        if none_mark { g.immortal_regs.remove(sreg) }
         if !g.block_term { fell = true; qbe_emit_term2(g, "jmp ", l_end) }
         pir_match_unbind_arm_anchors(pe, borrowed_names)
         if next_lbl.length() > 0 {
@@ -6191,7 +6348,8 @@ fn pir_emit_stmts_seq(
   let mut sret_pod_next = 0
   let mut borrow_vis : Option[Array[String]] = None
   let mut borrow_st : Option[Array[Int]] = None
-  let tl_mark = g.tl_regs.length() // `#thread_local` reads reused only in this sequence
+  let tl_mark = g.tl_regs.length() // `#thread_local` / class-2 reads reused in this sequence and its tail
+  let mut mg_unpromoted = tl_mark // entries above it may still carry a block key
   let pir_borrow_enabled = (g.j2_disable_mask & 512) == 0
   let mut i = 0
   while i < limit {
@@ -6201,6 +6359,8 @@ fn pir_emit_stmts_seq(
       pir_tl_trunc(g, tl_mark)
       return None
     }
+    pir_mg_promote(g, mg_unpromoted)
+    mg_unpromoted = g.tl_regs.length()
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
     if i + 1 < limit {
@@ -6305,7 +6465,6 @@ fn pir_emit_stmts_seq(
                       borrow_cert_slot_ptr(pe, stmts, i, limit, tail, tmp, args[0], flat_ty, mention_cache, pir_seq_cache(mut borrow_oi_defs), pir_seq_cache(mut borrow_oi_effs), eph_cleanup) == Approve => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
-                      pir_tl_trunc(g, tl_mark)
                       return Some((tmp, arr_temps))
                     }
                     _ => ()
@@ -6510,7 +6669,7 @@ fn pir_emit_stmts_seq(
     i = i + 1
   }
   match sret_pod_deaths { Some(ds) => qbe_release_sret_pod_deaths(g, ds, sret_pod_next, limit); None => () }
-  if emit_limit < 0 { pir_tl_trunc(g, tl_mark) } // a prefix: the caller emits the rest, then truncates
+  // The tail is still to come: every caller truncates after it (`pir_emit_block`, ...).
   None
 }
 
@@ -6541,6 +6700,7 @@ fn pir_emit_block(
     pir_tl_trunc(g, tl_mark)
   }
   if g.block_term {
+    pir_tl_trunc(g, tl_mark)
     pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope_skip(pe, [])
@@ -6568,6 +6728,7 @@ fn pir_emit_block(
   pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, true)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
+  pir_tl_trunc(g, tl_mark) // the tail's reads stay in the block (it may not dominate the join)
   match res_opt {
     Some(v) => {
       if dest_name.length() > 0 {
@@ -7206,13 +7367,15 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       let mut i = 0
       while i < arms.length() {
         let is_last = i == arms.length() - 1
-        let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
+        let next_lbl = pir_match_arm_next_lbl(g, arms, i, sty, true)
         let arm_binds : Array[(String, Ty, String)] = []
         pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
         let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
+        let none_mark = pir_none_arm_mark(g, arms[i].pat, sty, sreg)
         if pir_match_emit_arm_body(pe, arms[i].body, dest, ty, use_phi, l_end, phi_preds, phi_regs) {
           any_fell = true
         }
+        if none_mark { g.immortal_regs.remove(sreg) }
         pir_match_unbind_arm_anchors(pe, borrowed_names)
         if next_lbl.length() > 0 {
           qbe_emit_lbl(g, next_lbl)
@@ -8160,14 +8323,18 @@ fn pir_emit_cond_branch(
       let l_rhs = qbe_lbl(g, "and_r")
       pir_emit_cond_branch(pe, l, l_rhs, f_lbl)
       qbe_emit_lbl(g, l_rhs)
+      let tl_mark = g.tl_regs.length() // the right side dominates neither target
       pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
+      pir_tl_trunc(g, tl_mark)
       pir_clear_oob_cache(pe)
     }
     LBin("||", l, r, _) => {
       let l_rhs = qbe_lbl(g, "or_r")
       pir_emit_cond_branch(pe, l, t_lbl, l_rhs)
       qbe_emit_lbl(g, l_rhs)
+      let tl_mark = g.tl_regs.length() // the right side dominates neither target
       pir_emit_cond_branch(pe, r, t_lbl, f_lbl)
+      pir_tl_trunc(g, tl_mark)
       pir_clear_oob_cache(pe)
     }
     LUn("!", inner, _) => pir_emit_cond_branch(pe, inner, f_lbl, t_lbl)
@@ -8446,6 +8613,7 @@ fn pir_emit_bce_loop_arm(
   l_end : String,
 ) -> Unit {
   let g = pe.g
+  let tl_mark = g.tl_regs.length() // reads at `l_entry`/`l_cond` dominate neither `l_end` nor the next copy
   match wm.extra_cond_blk {
     Some(tb) => {
       pe.loops.push(PirLoopFrame::{ brk: l_end, cont: l_cond, scope_depth: pe.rc_scopes.length() })
@@ -8473,6 +8641,7 @@ fn pir_emit_bce_loop_arm(
       pir_emit_while_cond(pe, wm, l_body, l_end)
     }
   }
+  pir_tl_trunc(g, tl_mark)
 }
 
 ///|
