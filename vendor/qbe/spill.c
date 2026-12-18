@@ -1217,9 +1217,10 @@ cs_pack_unified(const PackItem *items, int nitems, int *item_off)
 	return cur;
 }
 
-static void
+static int
 color_spill_slots(Fn *fn)
 {
+	int unified_reordered = 0;
 	enum { MaxSpillSlots = 4096, MaxSlotRange = 32768 };
 	int base, top, range, nsp, nwords, ncolors, color_cap;
 	int off, id, u, v, w, c, s4, s8, base_aligned, total_spill, new_fn_slot;
@@ -1263,7 +1264,7 @@ color_spill_slots(Fn *fn)
 	top = fn->slot;
 	nblk = fn->nblk;
 	if (nblk == 0)
-		return;
+		return 0;
 	is_amd64 = (strncmp(T.name, "amd64", 5) == 0);
 	/* amd64_win pins its outgoing call shadow/stack-arg area (winabi.c
 	 * prealloc_outargs) at slot 0 (0(%rsp)), so unified alloc+spill
@@ -1272,12 +1273,12 @@ color_spill_slots(Fn *fn)
 	has_spill = (top > base);
 	if (!has_spill) {
 		if (!do_alloc || fn->nalloc <= 1 || base <= 32)
-			return;
+			return 0;
 		range = 0;
 	} else {
 		range = top - base;
 		if (range > MaxSlotRange)
-			return;
+			return 0;
 	}
 
 	if (do_alloc) {
@@ -1845,7 +1846,10 @@ color_spill_slots(Fn *fn)
 					m->base = SLOT(new_alloc_s[alloc_owner[s]]);
 			}
 		}
+		for (ai = 0; ai < fn->nalloc; ai++)
+			fn->allocs[ai].slot = new_alloc_s[ai];
 		fn->slot = new_fn_slot;
+		unified_reordered = 1;
 		goto bail;
 	}
 
@@ -1962,6 +1966,279 @@ bail:
 	free(slot_freq);
 	free(slot_refs);
 	free(slot_units);
+	return unified_reordered;
+}
+
+/* =========================================================================
+ * Target-independent post-rega spill-slot pion_rc_dec batching.
+ *
+ * After color_spill_slots(), every 8-byte compiler-private spill slot s
+ * satisfies (s & 1) == 0 and on all 7 targets maps monotonically to
+ * base_const + 4 * s. Consecutive loads of distinct private spill slots
+ * immediately passed to $pion_rc_dec can therefore be replaced by a single
+ * call to $pion_rc_dec_mask(addr(SLOT(s_base)), bitmask), with +0 B in
+ * libpionrt.
+ * ========================================================================= */
+
+typedef struct BsrSlotPair BsrSlotPair;
+struct BsrSlotPair {
+	int s;
+	Ins i0;
+	Ins i1;
+};
+
+static int
+bsr_is_priv_slot(const Fn *fn, int s, int unified_reordered)
+{
+	int ai;
+
+	if (s < 0 || s + 2 > fn->slot || (s & 1) != 0)
+		return 0;
+	if (!unified_reordered)
+		return s >= fn->firstspill;
+	for (ai = 0; ai < fn->nalloc; ai++) {
+		int a0 = fn->allocs[ai].slot;
+		int a1 = a0 + fn->allocs[ai].sz;
+		if (s < a1 && s + 2 > a0)
+			return 0;
+	}
+	return 1;
+}
+
+static int
+bsr_match_pair(const Fn *fn, const Blk *b, uint pos, int arg0, uint32_t rc_dec_id,
+	int unified_reordered, uint *next_pos, int *slot_out, uint *call_idx)
+{
+	const Ins *i0 = &b->ins[pos];
+	const Ins *i1;
+	const Con *c;
+	uint j;
+	int s;
+
+	if ((i0->op != Oload && i0->op != Ocopy) || i0->cls != Kl
+	|| !req(i0->to, TMP(arg0)) || rtype(i0->arg[0]) != RSlot)
+		return 0;
+	s = rsval(i0->arg[0]);
+	if (!bsr_is_priv_slot(fn, s, unified_reordered))
+		return 0;
+
+	/* Only skip Onop between load/copy and call; break on Odbgloc. */
+	j = pos + 1;
+	while (j < b->nins && b->ins[j].op == Onop)
+		j++;
+	if (j >= b->nins)
+		return 0;
+	i1 = &b->ins[j];
+	if (i1->op != Ocall || !req(i1->to, R)
+	|| rtype(i1->arg[0]) != RCon || rtype(i1->arg[1]) != RCall)
+		return 0;
+	if ((T.argregs(i1->arg[1], 0) & ~BIT(arg0)) != 0)
+		return 0;
+	c = &fn->con[i1->arg[0].val];
+	if (c->type != CAddr || (c->sym.type & ~SExt) != SGlo
+	|| c->bits.i != 0 || c->sym.id != rc_dec_id)
+		return 0;
+
+	*next_pos = j + 1;
+	*slot_out = s;
+	*call_idx = j;
+	return 1;
+}
+
+static void
+batch_slot_rc_dec(Fn *fn, int unified_reordered)
+{
+	int arg0, arg1, is_arm64 = 0;
+	Ref call2;
+	uint32_t rc_dec_id;
+	uint bi;
+	int mask_con_ready = 0;
+	uint32_t mask_con_sym_type = 0;
+	Ref mask_fn_con = R;
+
+	if (pion_is_startup_sym(fn->name))
+		return;
+	if ((fn->slot & 1) != 0)
+		return;
+	if (unified_reordered ? (fn->slot <= 0) : (fn->slot <= fn->firstspill))
+		return;
+
+	if (strncmp(T.name, "amd64", 5) == 0) {
+		arg0 = T.rsave[0];
+		arg1 = T.rsave[1];
+		call2 = T.windows ? CALL(3 << 4) : CALL(2 << 4);
+	} else if (strncmp(T.name, "arm64", 5) == 0) {
+		arg0 = T.gpr0;
+		arg1 = T.gpr0 + 1;
+		call2 = CALL(2 << 5);
+		is_arm64 = 1;
+	} else if (strcmp(T.name, "rv64") == 0) {
+		bits m1 = T.argregs(CALL(1 << 4), 0);
+		bits m2 = T.argregs(CALL(2 << 4), 0);
+		assert(m1 && (m2 & ~m1));
+		arg0 = bs_firstbit(m1);
+		arg1 = bs_firstbit(m2 & ~m1);
+		call2 = CALL(2 << 4);
+	} else {
+		return;
+	}
+	assert(T.argregs(call2, 0) == (BIT(arg0) | BIT(arg1)));
+
+	rc_dec_id = intern("pion_rc_dec");
+
+	for (bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		uint r = 0, w = 0;
+		BsrSlotPair stk_slots[64];
+		BsrSlotPair *slots = stk_slots;
+		int slot_cap = 64;
+
+		if (b->nins < 6)
+			continue;
+
+		while (r < b->nins) {
+			uint next_pos, call_idx;
+			int s_val;
+
+			if (!bsr_match_pair(fn, b, r, arg0, rc_dec_id, unified_reordered,
+					&next_pos, &s_val, &call_idx)) {
+				b->ins[w++] = b->ins[r++];
+				continue;
+			}
+
+			uint run_start = r;
+			uint run_end = next_pos;
+			uint32_t run_sym_type = fn->con[b->ins[call_idx].arg[0].val].sym.type;
+			int run_call_cls = b->ins[call_idx].cls;
+			int nslots = 1;
+			slots[0].s = s_val;
+			slots[0].i0 = b->ins[r];
+			slots[0].i1 = b->ins[call_idx];
+
+			for (;;) {
+				uint p = run_end;
+				int dup = 0;
+				/* Skip Onop between pairs, but break on Odbgloc. */
+				while (p < b->nins && b->ins[p].op == Onop)
+					p++;
+				if (p >= b->nins)
+					break;
+				if (!bsr_match_pair(fn, b, p, arg0, rc_dec_id, unified_reordered,
+						&next_pos, &s_val, &call_idx))
+					break;
+				if (fn->con[b->ins[call_idx].arg[0].val].sym.type != run_sym_type)
+					break;
+				for (int si = 0; si < nslots; si++) {
+					if (slots[si].s == s_val) {
+						dup = 1;
+						break;
+					}
+				}
+				if (dup)
+					break;
+				if (nslots == slot_cap) {
+					int ncap = slot_cap * 2;
+					BsrSlotPair *ns = emalloc((size_t)ncap * sizeof *ns);
+					memcpy(ns, slots, (size_t)nslots * sizeof *ns);
+					if (slots != stk_slots)
+						free(slots);
+					slots = ns;
+					slot_cap = ncap;
+				}
+				slots[nslots].s = s_val;
+				slots[nslots].i0 = b->ins[p];
+				slots[nslots].i1 = b->ins[call_idx];
+				nslots++;
+				run_end = next_pos;
+			}
+
+			if (nslots < 3) {
+				for (uint k = run_start; k < run_end; k++)
+					b->ins[w++] = b->ins[k];
+				r = run_end;
+				continue;
+			}
+
+			/* Insertion sort slots ascending by slot index. */
+			for (int i = 1; i < nslots; i++) {
+				BsrSlotPair key = slots[i];
+				int j = i - 1;
+				while (j >= 0 && slots[j].s > key.s) {
+					slots[j + 1] = slots[j];
+					j--;
+				}
+				slots[j + 1] = key;
+			}
+
+			/* Check if at least one 64-slot window qualifies for batching. */
+			int any_batch = 0;
+			for (int g0 = 0; g0 < nslots; ) {
+				int s_base = slots[g0].s;
+				int g1 = g0 + 1;
+				uint64_t mask = 1ULL;
+				while (g1 < nslots && slots[g1].s - s_base < 128) {
+					mask |= 1ULL << ((slots[g1].s - s_base) / 2);
+					g1++;
+				}
+				int cnt = g1 - g0;
+				int min_cnt = is_arm64 ? (mask <= 0xffffffffULL ? 3 : 4) : 3;
+				if (cnt >= min_cnt) {
+					any_batch = 1;
+					break;
+				}
+				g0 = g1;
+			}
+
+			if (!any_batch) {
+				for (uint k = run_start; k < run_end; k++)
+					b->ins[w++] = b->ins[k];
+				r = run_end;
+				continue;
+			}
+
+			if (!mask_con_ready || mask_con_sym_type != run_sym_type) {
+				Con cm;
+				memset(&cm, 0, sizeof cm);
+				cm.type = CAddr;
+				cm.sym.type = run_sym_type;
+				cm.sym.id = intern("pion_rc_dec_mask");
+				cm.bits.i = 0;
+				mask_fn_con = newcon(&cm, fn);
+				mask_con_sym_type = run_sym_type;
+				mask_con_ready = 1;
+			}
+			fn->reg |= BIT(arg1);
+
+			for (int g0 = 0; g0 < nslots; ) {
+				int s_base = slots[g0].s;
+				int g1 = g0 + 1;
+				uint64_t mask = 1ULL;
+				while (g1 < nslots && slots[g1].s - s_base < 128) {
+					mask |= 1ULL << ((slots[g1].s - s_base) / 2);
+					g1++;
+				}
+				int cnt = g1 - g0;
+				int min_cnt = is_arm64 ? (mask <= 0xffffffffULL ? 3 : 4) : 3;
+				if (cnt >= min_cnt) {
+					b->ins[w++] = (Ins){.op = Oaddr, .cls = Kl, .to = TMP(arg0), .arg = {SLOT(s_base), R}};
+					b->ins[w++] = (Ins){.op = Ocopy, .cls = Kl, .to = TMP(arg1), .arg = {getcon((int64_t)mask, fn), R}};
+					b->ins[w++] = (Ins){.op = Ocall, .cls = run_call_cls, .to = R, .arg = {mask_fn_con, call2}};
+				} else {
+					for (int j = g0; j < g1; j++) {
+						b->ins[w++] = slots[j].i0;
+						b->ins[w++] = slots[j].i1;
+					}
+				}
+				g0 = g1;
+			}
+
+			r = run_end;
+		}
+
+		b->nins = w;
+		if (slots != stk_slots)
+			free(slots);
+	}
 }
 
 /* =========================================================================
@@ -2986,8 +3263,11 @@ compact_spill_slots(Fn *fn)
 	uint nrpo = fn->nblk;
 	int merged;
 
+	int unified_reordered;
+
 	fuse_dead_reloads(fn);
-	color_spill_slots(fn);
+	unified_reordered = color_spill_slots(fn);
+	batch_slot_rc_dec(fn, unified_reordered);
 	merged = merge_hlt_tails(fn);
 	merged |= merge_jmp_tails(fn, nrpo);
 	if (merged) {
