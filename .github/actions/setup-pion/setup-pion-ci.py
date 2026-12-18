@@ -24,7 +24,6 @@ GitHub `${{ inputs.* }}` values are never interpolated into shell code):
 import fnmatch
 import glob
 import hashlib
-import http.client
 import json
 import os
 import platform
@@ -34,14 +33,12 @@ import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
+# Network and archive stdlib modules (`http.client`, `urllib.*`, `tarfile`, `zipfile`) are
+# imported lazily inside the functions that need them so `restore` / `save` / `record-hits`
+# avoid ~200 ms of unused import overhead on every CI invocation.
 
 KEY_FIELDS = ("cas_key", "cas_lock_prefix", "cas_restore_prefix", "git_key", "git_restore_prefix")
 INFO_FIELDS = ("os_arch", "pion_id", "cc_abi", "locks_hash")
@@ -151,6 +148,8 @@ def unzip_main(argv) -> int:
         return 2
     archive = pos[0]
     root = os.path.realpath(dest)
+    import zipfile
+
     try:
         with zipfile.ZipFile(archive) as zf:
             infos = zf.infolist()
@@ -1216,24 +1215,37 @@ def url_problem(url: str) -> str:
     """Why an anonymous download may not use `url`, or "": HTTPS only (an archive and its
     `.sha256` come from the same origin, so over plain HTTP the checksum proves nothing about
     where they came from); plain HTTP only to a loopback address (local mirrors and tests)."""
+    import urllib.parse
+
     u = urllib.parse.urlparse(url)
     if u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK_HOSTS):
         return ""
     return f"refusing {redact_url(url)}: downloads use HTTPS only (plain HTTP only to a loopback address)"
 
 
-class AnonRedirect(urllib.request.HTTPRedirectHandler):
-    """Every redirect hop passes url_problem (no HTTPS -> HTTP downgrade), and a HEAD stays a HEAD
-    (Python < 3.13 turns it into a GET, which downloads the whole archive)."""
+_ANON_REDIRECT = None
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        why = url_problem(newurl)
-        if why:
-            raise ToolchainMiss(f"redirect from {redact_url(req.full_url)}: {why}", warn=True)
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and req.get_method() == "HEAD":
-            new.method = "HEAD"
-        return new
+
+def _anon_redirect_cls():
+    global _ANON_REDIRECT
+    if _ANON_REDIRECT is None:
+        import urllib.request
+
+        class AnonRedirect(urllib.request.HTTPRedirectHandler):
+            """Every redirect hop passes url_problem (no HTTPS -> HTTP downgrade), and a HEAD stays a HEAD
+            (Python < 3.13 turns it into a GET, which downloads the whole archive)."""
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                why = url_problem(newurl)
+                if why:
+                    raise ToolchainMiss(f"redirect from {redact_url(req.full_url)}: {why}", warn=True)
+                new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                if new is not None and req.get_method() == "HEAD":
+                    new.method = "HEAD"
+                return new
+
+        _ANON_REDIRECT = AnonRedirect
+    return _ANON_REDIRECT
 
 
 REDACTED_URL = "<unparsable URL>"
@@ -1243,6 +1255,8 @@ def redact_url(url) -> str:
     """`url` as it may appear in logs and annotations: scheme, host, port and path only. A redirect
     to an object store carries a temporary signature in its query string; it never goes to a log.
     Total: anything it cannot take apart (a bad port, an odd type) is REDACTED_URL."""
+    import urllib.parse
+
     try:
         u = urllib.parse.urlsplit(str(url))
         host = u.hostname or ""
@@ -1266,6 +1280,8 @@ def redact_text(text) -> str:
 def net_error_kind(e: BaseException) -> str:
     """A network exception as it may appear in logs: its type (and the type of the reason a
     URLError wraps), never its text, which can quote the request's URL or path."""
+    import urllib.error
+
     reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else None
     return e.__class__.__name__ + (f" ({reason.__class__.__name__})" if isinstance(reason, BaseException) else "")
 
@@ -1274,14 +1290,18 @@ def anon_open(req, timeout: float):
     """Open an anonymous request under the download URL policy (first URL and every redirect);
     raises ToolchainMiss for a refused URL, otherwise like urllib.request.urlopen. Shared with
     scripts/ci-toolchain.py's public reads."""
+    import urllib.request
+
     why = url_problem(req.full_url)
     if why:
         raise ToolchainMiss(why, warn=True)
-    return urllib.request.build_opener(AnonRedirect).open(req, timeout=timeout)
+    return urllib.request.build_opener(_anon_redirect_cls()).open(req, timeout=timeout)
 
 
 def http_head(url: str, timeout: float):
     """Anonymous HEAD `url` (redirects followed with HEAD); raises like anon_open."""
+    import urllib.request
+
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "setup-pion"})
     with anon_open(req, timeout) as r:
         return r.status
@@ -1293,6 +1313,9 @@ def http_get(url: str, deadline: float, max_bytes: int, sink=None, accept: str =
     (bytes or None, sha256 hex). Each connect or read waits at most `read_timeout` seconds. The
     process Watchdog is the hard limit; this one turns the common slow cases into a clean miss
     reason."""
+    import http.client
+    import urllib.error
+    import urllib.request
 
     shown = redact_url(url)  # what logs and reasons name (no query string, no fragment)
     remaining = deadline - time.monotonic()
@@ -1350,6 +1373,8 @@ def unpack_toolchain(archive: str, dest: str) -> str:
     case-insensitive paths, bounded entry count and bytes actually written); returns its one
     top-level directory. The archive is closed on every path (Windows keeps open files)."""
     if archive.endswith(".zip"):
+        import zipfile
+
         n = zip_entry_count(archive)
         if n is None or n > TOOLCHAIN_MAX_MEMBERS:
             raise ToolchainMiss(f"archive has more than {TOOLCHAIN_MAX_MEMBERS} entries (or no readable directory)", warn=True)
@@ -1361,6 +1386,8 @@ def unpack_toolchain(archive: str, dest: str) -> str:
                     raise ToolchainMiss(f"archive entry is a symlink: {info.filename!r}", warn=True)
                 entries.append((info.filename, info.is_dir(), mode & 0o777, lambda i=info: zf.open(i)))
             return unpack_entries(entries, dest)
+    import tarfile
+
     with tarfile.open(archive, "r:gz") as tf:
         entries = []
         for m in tf:  # streamed: the entry limit applies while the index is read
@@ -1542,6 +1569,9 @@ def toolchain_package_check(archive: str, rev: str, plat: str, mode: str, selfte
     `wrong`, `selftest` or `timeout`."""
     if mode not in ("static", "version", "run"):
         raise ValueError(f"toolchain_package_check: unknown mode {mode!r}")
+    import tarfile
+    import zipfile
+
     size = os.path.getsize(archive)
     if size > TOOLCHAIN_MAX_ARCHIVE:
         return "unpack", f"{os.path.basename(archive)} is {size} bytes (> {TOOLCHAIN_MAX_ARCHIVE})", ""
@@ -1781,6 +1811,9 @@ def cmd_status(argv) -> int:
     main commits have all of them. Anonymous, bounded by --timeout-s, never fails (exit 0)."""
     import argparse
     import concurrent.futures
+    import http.client
+    import urllib.error
+    import urllib.parse
 
     ap = argparse.ArgumentParser(prog="setup-pion-ci.py status")
     ap.add_argument("--rev", default="")

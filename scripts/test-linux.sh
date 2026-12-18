@@ -850,6 +850,18 @@ else
   fi
 fi
 
+# In split CI (--e2e-only) on x86_64, linux-x86_64-bootstrap already ran sections 1-13
+# of test-setup-pion-ci.sh (PION_SETUP_TEST_SKIP=toolchain); the E2E shard only needs
+# the host contract check against the built pionc (same as macOS verify-all.sh).
+if [ "$MODE" = "e2e" ] && [ "$UNAME_M" = "x86_64" ]; then
+  PION_SETUP_E2E_ONLY="host"
+  PION_SETUP_E2E_SKIP=""
+else
+  PION_SETUP_E2E_ONLY=""
+  PION_SETUP_E2E_SKIP="toolchain"
+fi
+export PION_SETUP_E2E_ONLY PION_SETUP_E2E_SKIP
+
 # Build the parallel E2E pool command list.
 # Lines without PATH="$ORIG_PATH" keep the failing-`as` PATH of this gate.
 E2E_CMDS="$TMP_DIR/e2e_cmds.txt"
@@ -885,7 +897,7 @@ cat >> "$E2E_CMDS" <<'E2E'
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p71a_staticlib_android/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
-PATH="$ORIG_PATH" PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 1
+PATH="$ORIG_PATH" PION_SETUP_TEST_ONLY="$PION_SETUP_E2E_ONLY" PION_SETUP_TEST_SKIP="$PION_SETUP_E2E_SKIP" PION_TEST_REAL_PIONC="$PIONC" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"  # shard 1
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.sh" "$PIONC"  # shard 1
 # P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.

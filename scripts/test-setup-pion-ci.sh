@@ -18,6 +18,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exec python3 - "$ROOT/.github/actions/setup-pion/setup-pion-ci.py" "$ROOT/scripts/ci-toolchain.py" <<'PYEOF'
+import atexit
 import ctypes
 import hashlib
 import http.server
@@ -26,6 +27,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -44,6 +47,284 @@ WIN = os.name == "nt"
 FAILS = []
 PASSED = 0
 DAY = "2026-12-10"
+
+# Pre-warmed single-threaded POSIX fork-server: imports the heavy stdlib modules once so each
+# isolated Python test invocation runs in its own real OS child process (own PID, env, cwd,
+# stdout/stderr, audit hook, Watchdog os._exit) in ~3 ms instead of ~300 ms of repeated imports.
+# On Windows (no os.fork), py_run falls back directly to subprocess.run.
+_FORK_SERVER_SRC = r"""
+import argparse, concurrent.futures, datetime, fnmatch, glob, hashlib, http.client
+import importlib.util, json, math, os, platform, re, runpy, select, shlex, shutil
+import signal, socket, stat, struct, subprocess, sys, tarfile, tempfile, threading
+import time, traceback, urllib.error, urllib.parse, urllib.request, zipfile
+
+sock_path = sys.argv[1]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(128)
+srv.setblocking(False)
+active = {}  # pid -> conn
+
+def reap():
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid <= 0:
+            break
+        conn = active.pop(pid, None)
+        if conn is not None:
+            rc = os.waitstatus_to_exitcode(status)
+            try:
+                conn.sendall(f"EXIT {rc}\n".encode())
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+def handle_req(conn):
+    buf = b""
+    conn.settimeout(5.0)
+    while b"\n" not in buf:
+        chunk = conn.recv(65536)
+        if not chunk:
+            conn.close()
+            return
+        buf += chunk
+    req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+    pid = os.fork()
+    if pid == 0:
+        try:
+            srv.close()
+            conn.close()
+            for c in active.values():
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(devnull, 0)
+            os.close(devnull)
+            out_fd = os.open(req["out"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            err_fd = os.open(req["err"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.dup2(out_fd, 1)
+            os.dup2(err_fd, 2)
+            os.close(out_fd)
+            os.close(err_fd)
+            os.environ.clear()
+            os.environ.update(req["env"])
+            sys.dont_write_bytecode = bool(os.environ.get("PYTHONDONTWRITEBYTECODE"))
+            if req.get("cwd"):
+                os.chdir(req["cwd"])
+            script = req["script"]
+            sys.argv = [script] + req["args"]
+            if req.get("isolated"):
+                sys.path = [p for p in sys.path if p and p != os.getcwd()]
+            else:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+            audit_log = req.get("audit_log")
+            if audit_log:
+                def _hook(event, args, _log=audit_log):
+                    if event == "subprocess.Popen":
+                        with open(_log, "a") as f:
+                            f.write(str(list(args[1])[0] if not isinstance(args[1], (str, bytes)) else args[1]) + "\n")
+                    elif event in ("os.posix_spawn", "os.exec", "os.system", "os.spawn", "os.fork", "os.forkpty", "os.startfile", "os.popen"):
+                        with open(_log, "a") as f:
+                            f.write(event + "\n")
+                sys.addaudithook(_hook)
+            rc = 0
+            try:
+                runpy.run_path(script, run_name="__main__")
+            except SystemExit as e:
+                if e.code is None:
+                    rc = 0
+                elif isinstance(e.code, int):
+                    rc = e.code
+                else:
+                    sys.stderr.write(str(e.code) + "\n")
+                    rc = 1
+            except BaseException:
+                traceback.print_exc()
+                rc = 1
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            os._exit(rc & 0xFF)
+        except BaseException:
+            os._exit(1)
+    active[pid] = conn
+    try:
+        conn.sendall(f"PID {pid}\n".encode())
+    except OSError:
+        conn.close()
+        active.pop(pid, None)
+
+def stop_all(_s, _f):
+    for p in list(active):
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, stop_all)
+signal.signal(signal.SIGINT, stop_all)
+
+while True:
+    reap()
+    try:
+        r, _, _ = select.select([srv], [], [], 0.02 if active else 0.5)
+    except InterruptedError:
+        continue
+    if srv in r:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except BlockingIOError:
+                break
+            handle_req(conn)
+"""
+
+_FORK_LOCK = threading.Lock()
+_FORK_DIR = None
+_FORK_SOCK = None
+_FORK_PROC = None
+
+
+def _ensure_fork_server():
+    global _FORK_DIR, _FORK_SOCK, _FORK_PROC
+    if WIN or os.environ.get("PION_SETUP_TEST_NO_FORK") == "1" or not hasattr(os, "fork") or not hasattr(socket, "AF_UNIX"):
+        return None
+    if _FORK_SOCK is not None and _FORK_PROC is not None and _FORK_PROC.poll() is None:
+        return _FORK_SOCK
+    with _FORK_LOCK:
+        if _FORK_SOCK is not None and _FORK_PROC is not None and _FORK_PROC.poll() is None:
+            return _FORK_SOCK
+        _FORK_DIR = tempfile.mkdtemp(prefix="sp-")
+        sock_path = os.path.join(_FORK_DIR, "s")
+        if len(sock_path.encode("utf-8")) > 95:
+            shutil.rmtree(_FORK_DIR, ignore_errors=True)
+            _FORK_DIR = None
+            return None
+        _FORK_PROC = subprocess.Popen([PY, "-c", _FORK_SERVER_SRC, sock_path], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if _FORK_PROC.poll() is not None:
+                return None
+            if os.path.exists(sock_path):
+                _FORK_SOCK = sock_path
+                return _FORK_SOCK
+            time.sleep(0.01)
+        return None
+
+
+def _stop_fork_server():
+    global _FORK_DIR, _FORK_SOCK, _FORK_PROC
+    proc = _FORK_PROC
+    d = _FORK_DIR
+    _FORK_PROC = None
+    _FORK_SOCK = None
+    _FORK_DIR = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_stop_fork_server)
+
+
+def py_run(argv, env=None, cwd=None, timeout=90):
+    """Run a Python script command via the pre-warmed POSIX fork-server when applicable, else
+    subprocess.run. Preserves full OS-process isolation (PID, env, cwd, stdout/stderr, audit hooks)."""
+    sock_path = _ensure_fork_server() if argv and argv[0] == PY else None
+    script = None
+    args = None
+    audit_log = None
+    isolated = False
+    if sock_path:
+        if len(argv) >= 2 and not argv[1].startswith("-"):
+            script, args = argv[1], list(argv[2:])
+        elif len(argv) >= 3 and argv[1] == "-I" and not argv[2].startswith("-"):
+            script, args, isolated = argv[2], list(argv[3:]), True
+        elif len(argv) >= 5 and argv[1] == "-c" and argv[2] == AUDIT_BOOT:
+            audit_log, script, args = argv[3], argv[4], list(argv[5:])
+    if not sock_path or not script:
+        return subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    out_fd, out_path = tempfile.mkstemp(dir=_FORK_DIR, prefix="out-")
+    err_fd, err_path = tempfile.mkstemp(dir=_FORK_DIR, prefix="err-")
+    os.close(out_fd)
+    os.close(err_fd)
+    child_pid = None
+    conn = None
+    try:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(timeout)
+        conn.connect(sock_path)
+        payload = json.dumps({
+            "script": script,
+            "args": args,
+            "env": dict(os.environ if env is None else env),
+            "cwd": cwd or os.getcwd(),
+            "out": out_path,
+            "err": err_path,
+            "audit_log": audit_log,
+            "isolated": isolated,
+        }).encode("utf-8") + b"\n"
+        conn.sendall(payload)
+        buf = b""
+        rc = None
+        while rc is None:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                s = line.decode("utf-8", "replace")
+                if s.startswith("PID "):
+                    child_pid = int(s[4:])
+                elif s.startswith("EXIT "):
+                    rc = int(s[5:])
+        if rc is None:
+            raise RuntimeError("fork-server closed connection before child exit")
+        with open(out_path, encoding="utf-8", errors="replace") as f:
+            stdout = f.read()
+        with open(err_path, encoding="utf-8", errors="replace") as f:
+            stderr = f.read()
+        return subprocess.CompletedProcess(argv, rc, stdout, stderr)
+    except socket.timeout:
+        if child_pid is not None and child_pid > 0:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        raise subprocess.TimeoutExpired(argv, timeout)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for p in (out_path, err_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 CHECK_LOCK = threading.Lock()
@@ -161,7 +442,7 @@ class Run:
             e["PION_SETUP_IN_" + k.upper().replace("-", "_")] = v
         e.update(env_extra)
         self.env = e
-        self.proc = subprocess.run([PY, SCRIPT, sub, *argv], env=e, cwd=cwd, capture_output=True, text=True)
+        self.proc = py_run([PY, SCRIPT, sub, *argv], env=e, cwd=cwd)
         self.out = read_kv(self.gout)
         self.genv_kv = read_kv(self.genv)
         self.log = self.proc.stdout + self.proc.stderr
@@ -982,7 +1263,7 @@ def stage_dir(tmp, rev, plat_env, data, label=True, extra_env=None, extra_args=(
     env = publisher_env(plat_env, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", GITHUB_SHA=rev, FAKE_PKG=os.path.join(work, "pkg.bin"),
                         FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz")
     env.update(extra_env or {})
-    r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
+    r = py_run(argv, env=env, timeout=90)
     return work, publisher, r, read_lines(audit), {pionc, os.path.join(work, "out", "pionc_release")}
 
 
@@ -1024,7 +1305,7 @@ def run_publish(work, publisher, mock, rev, plat_env=("Linux", "X64"), keep=None
     extra.update({"PION_TOOLCHAIN_ARTIFACT_" + p.upper().replace("-", "_"): v for p, v in artifacts.items()})
     extra.update(extra_env or {})
     env = publisher_env(plat_env, **extra)
-    r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
+    r = py_run(argv, env=env, timeout=90)
     return r, read_lines(audit)
 
 
@@ -1462,8 +1743,8 @@ def reuse_tests(tmp, mock):
                             PION_CACHE_PREFIXES="\n".join(prefixes))
         env.update(extra)
         start = len(mock.requests)
-        r = subprocess.run([PY, "-I", pub, "discover-reuse", "--api", mock.url + "/api", "--repo", "o/r"],
-                           capture_output=True, text=True, env=env, timeout=30)
+        r = py_run([PY, "-I", pub, "discover-reuse", "--api", mock.url + "/api", "--repo", "o/r"],
+                   env=env, timeout=30)
         got = read_kv(output)
         want = {"reuse_run_id": "700" if hit else ""}
         want.update({"reuse_art_" + p.replace("-", "_"): a if hit and not off and p not in missing else "" for p, a in ids.items()})
@@ -1633,15 +1914,10 @@ def toolchain_tests(tmp):
     checked, unpacked, self-tested and moved into place; a wrong-platform package refused; hung
     self-tests and a hung publisher build killed with their job objects); the pure logic runs
     in the Linux lint step."""
-    if not WIN_SUBSET:
-        archive_unit_tests(tmp)
-        gate_tests(tmp)
-    head_rev_tests(tmp)
-    remove_tree_tests(tmp)
-    alive_identity_tests(tmp)
-    guard_tests(tmp)
-    # Nothing in this section may run git (the Windows job has none on PATH): a `git` that fails
-    # and leaves calls.log goes first on every child's PATH; at the end it must never have run.
+    # Nothing in the groups below may run git (the Windows job has none on PATH): a `git` that
+    # fails and leaves calls.log goes first on every child's PATH; at the end it must never have
+    # run. Set GIT_SPY before starting the parallel pool; the pre-check unit functions do not use
+    # spy_path() (gate_tests invokes real git directly).
     spy_root = os.path.join(tmp, "git-spy")
     write_fake_pionc(os.path.join(spy_root, "bin", "git" + EXE), mode="spy")
     GIT_SPY["bin"] = os.path.join(spy_root, "bin")
@@ -1649,19 +1925,29 @@ def toolchain_tests(tmp):
     check("tc.git_spy_first_on_path", found and os.path.normcase(os.path.dirname(os.path.abspath(found))) == os.path.normcase(GIT_SPY["bin"]), found)
     mocks = []
 
+    def unit(fn):
+        def u():
+            fn(tempfile.mkdtemp(dir=tmp, prefix=fn.__name__ + "-"))
+        u.__name__ = "tc." + fn.__name__
+        return u
+
     def group(fn):
         def g():
             mock = MockGitHub()
-            mocks.append(mock)
+            with CHECK_LOCK:
+                mocks.append(mock)
             t0 = time.time()
             fn(tempfile.mkdtemp(dir=tmp, prefix=fn.__name__ + "-"), mock)
-            GROUP_TIMES.append(f"{fn.__name__} {time.time() - t0:.1f}s")
+            with CHECK_LOCK:
+                GROUP_TIMES.append(f"{fn.__name__} {time.time() - t0:.1f}s")
         g.__name__ = "tc." + fn.__name__
         return g
 
     # A failure (or crash) in one group never stops or hides the others: parallel() records it.
+    pre_fns = (head_rev_tests, remove_tree_tests, alive_identity_tests, guard_tests) if WIN_SUBSET else (
+        archive_unit_tests, gate_tests, head_rev_tests, remove_tree_tests, alive_identity_tests, guard_tests)
     groups = (publisher_run_tests, fetch_tests) if WIN_SUBSET else (publisher_tests, publisher_run_tests, fetch_tests, status_tests, reuse_tests)
-    parallel(*(group(fn) for fn in groups))
+    parallel(*(unit(fn) for fn in pre_fns), *(group(fn) for fn in groups))
     if os.environ.get("SETUP_PION_TEST_INJECT") == "group":  # reverse check: must turn the run red
         parallel(lambda: check("tc.injected", False, "injected failure in a worker"))
     spy_log = os.path.join(spy_root, "calls.log")
@@ -1933,99 +2219,108 @@ def publisher_tests(tmp, mock):
     got = until_reached("tc.until_reached_probe_ok", lambda d: tried.append(d) or d, lambda r: r >= 8, 2)
     check("tc.until_reached_stops_when_reached", got == (8, 8) and tried == [2, 4, 8], (got, tried))
 
-    # P5g. The executing check of its own package runs under the publisher's watchdog: a hung
-    # compiler in the package it just built is killed with its tree at the deadline.
-    revh = "bf" * 20
+    # P5g / P5f / P5h / P5e are independent (distinct commits and shards, no shared mock flags).
+    def p5g_hung_selftest():
+        revh = "bf" * 20
 
-    def hung_selftest(d):
-        piddir = tempfile.mkdtemp(dir=tmp, prefix="hang-selftest-")
-        t0 = time.time()
-        ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", str(d)],
-                        extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
-        pid_file = os.path.join(piddir, "hang.pid")
-        return ph, time.time() - t0, read_pid_file(pid_file)
+        def hung_selftest(d):
+            piddir = tempfile.mkdtemp(dir=tmp, prefix="hang-selftest-")
+            t0 = time.time()
+            ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", str(d)],
+                            extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
+            pid_file = os.path.join(piddir, "hang.pid")
+            return ph, time.time() - t0, read_pid_file(pid_file)
 
-    res, dh = until_reached("tc.run.hung_selftest", hung_selftest, lambda r: r[2] is not None, 4)
-    if res is not None:
-        ph, dt, pid = res
-        check("tc.run.watchdog_stops_hung_selftest", ph.returncode == 1 and "stopped by the watchdog" in ph.stdout and dt < dh + BACKSTOP_S,
-              (dh, round(dt, 1), pid, ph.stdout[-300:], ph.stderr[-300:]))
-        check("tc.run.watchdog_killed_selftest_tree", gone_within(pid), f"self-test stand-in pid {pid} survived the watchdog")
+        res, dh = until_reached("tc.run.hung_selftest", hung_selftest, lambda r: r[2] is not None, 4)
+        if res is not None:
+            ph, dt, pid = res
+            check("tc.run.watchdog_stops_hung_selftest", ph.returncode == 1 and "stopped by the watchdog" in ph.stdout and dt < dh + BACKSTOP_S,
+                  (dh, round(dt, 1), pid, ph.stdout[-300:], ph.stderr[-300:]))
+            check("tc.run.watchdog_killed_selftest_tree", gone_within(pid), f"self-test stand-in pid {pid} survived the watchdog")
 
-    # P5f. The publisher reads published assets with the fetch's bounded download: a `.sha256`
-    # with the right line padded past TOOLCHAIN_SHA_MAX is a failure, never "done".
-    rev9 = "be" * 20
-    n9 = f"pion-{rev9}-linux-x86_64.tar.gz"
-    mock.add_asset(mock.rel(rev9), n9, relabel(good, rev9))
-    mock.add_asset(mock.rel(rev9), n9 + ".sha256", sha_line(relabel(good, rev9), n9)[:-1] + b" " * 5000 + b"\n")
-    pz, _ = publish(tmp, mock, rev9, ("Linux", "X64"), good)
-    check("tc.publish.oversized_checksum_fails", pz.returncode == 1 and "toolchain publish failed" in pz.stdout
-          and (f"(> {4096})" in pz.stdout or f"exceeds {4096} bytes" in pz.stdout)
-          and "publish done" not in pz.stdout, pz.stdout + pz.stderr)
+    def p5f_oversized_checksum():
+        rev9 = "be" * 20
+        n9 = f"pion-{rev9}-linux-x86_64.tar.gz"
+        mock.add_asset(mock.rel(rev9), n9, relabel(good, rev9))
+        mock.add_asset(mock.rel(rev9), n9 + ".sha256", sha_line(relabel(good, rev9), n9)[:-1] + b" " * 5000 + b"\n")
+        pz, _ = publish(tmp, mock, rev9, ("Linux", "X64"), good)
+        check("tc.publish.oversized_checksum_fails", pz.returncode == 1 and "toolchain publish failed" in pz.stdout
+              and (f"(> {4096})" in pz.stdout or f"exceeds {4096} bytes" in pz.stdout)
+              and "publish done" not in pz.stdout, pz.stdout + pz.stderr)
 
-    # P5h. An archive already published whose checksum is missing gets one only if the static tier
-    # accepts it, required files included (what the fetch would refuse as "missing ...").
-    for i, gone in enumerate(("bin/pionc", "bin/qbe", "lib/libpionrt.a")):
-        revm = ("%d7" % i) * 20  # shards 0-2: untouched by the pruning checks below
-        nm = f"pion-{revm}-linux-x86_64.tar.gz"
-        mock.add_asset(mock.rel(revm), nm, relabel(good, revm, skip=(gone,)))
-        pm2, _ = publish(tmp, mock, revm, ("Linux", "X64"), good)
-        check(f"tc.publish.published_missing_{gone.split('/')[-1]}_refused", pm2.returncode == 1 and f"missing {gone}" in pm2.stdout
-              and "publish done" not in pm2.stdout and mock.asset(nm + ".sha256") is None, pm2.stdout + pm2.stderr)
+    def p5h_missing_file(i, gone):
+        def run_one():
+            revm = ("%d7" % i) * 20  # shards 0-2: untouched by the pruning checks below
+            nm = f"pion-{revm}-linux-x86_64.tar.gz"
+            mock.add_asset(mock.rel(revm), nm, relabel(good, revm, skip=(gone,)))
+            pm2, _ = publish(tmp, mock, revm, ("Linux", "X64"), good)
+            check(f"tc.publish.published_missing_{gone.split('/')[-1]}_refused", pm2.returncode == 1 and f"missing {gone}" in pm2.stdout
+                  and "publish done" not in pm2.stdout and mock.asset(nm + ".sha256") is None, pm2.stdout + pm2.stderr)
+        run_one.__name__ = f"p5h_{gone.split('/')[-1]}"
+        return run_one
 
-    # P5i. The shard release was deleted but its tag remains: GitHub refuses to create the release
-    # again (422); the failure says so, distinct from an upload failure.
-    mock.orphan_tags.add("ci-toolchains-8")
-    n_r = len(mock.requests)
-    po2, _ = publish(tmp, mock, "8a" * 20, ("Linux", "X64"), good)
-    check("tc.publish.release_missing_tag_kept", po2.returncode == 1 and "release `ci-toolchains-8` is missing but its tag still exists" in po2.stdout
-          and "not an upload failure" in po2.stdout and not any(p_.startswith("/upload/") for m_, p_, _ in mock.writes(n_r)), po2.stdout + po2.stderr)
+    def p5e_published_identity():
+        rev8 = "b9" * 20
+        mock.add_asset(mock.rel(rev8), f"pion-{rev8}-linux-x86_64.tar.gz", good)
+        pv, _ = publish(tmp, mock, rev8, ("Linux", "X64"), good)
+        check("tc.publish.published_identity_checked", pv.returncode == 1 and "would be refused by setup-pion's fetch" in pv.stdout
+              and "publish done" not in pv.stdout, pv.stdout + pv.stderr)
 
-    # P5e. What is already published is checked too: an archive there whose checksum is missing
-    # but which is not this commit's package (another run's bad upload) is a failure, never "done".
-    rev8 = "b9" * 20
-    mock.add_asset(mock.rel(rev8), f"pion-{rev8}-linux-x86_64.tar.gz", good)
-    pv, _ = publish(tmp, mock, rev8, ("Linux", "X64"), good)
-    check("tc.publish.published_identity_checked", pv.returncode == 1 and "would be refused by setup-pion's fetch" in pv.stdout
-          and "publish done" not in pv.stdout, pv.stdout + pv.stderr)
+    def p5i_orphan_tag():
+        mock.orphan_tags.add("ci-toolchains-8")
+        n_r = len(mock.requests)
+        po2, _ = publish(tmp, mock, "8a" * 20, ("Linux", "X64"), good)
+        check("tc.publish.release_missing_tag_kept", po2.returncode == 1 and "release `ci-toolchains-8` is missing but its tag still exists" in po2.stdout
+              and "not an upload failure" in po2.stdout and not any(p_.startswith("/upload/") and "8a" * 20 in p_ for m_, p_, _ in mock.writes(n_r)), po2.stdout + po2.stderr)
 
-    # P6. Pruning keeps each (shard, platform)'s newest commits only, `.sha256` before the archive;
-    # other shards and platforms are untouched. Shard c holds x64 cd.., ce.., cf.. (oldest first).
-    def shard_revs(tag, plat):
-        names = mock.releases.get(tag, {}).get("assets", {})
-        return sorted({n.split("-")[1] for n in names if n.endswith((f"{plat}.tar.gz", f"{plat}.tar.gz.sha256"))})
+    def p6_p7_pruning():
+        # P6. Pruning keeps each (shard, platform)'s newest commits only, `.sha256` before the archive;
+        # other shards and platforms are untouched. Shard c holds x64 cd.., ce.., cf.. (oldest first).
+        def shard_revs(tag, plat):
+            names = mock.releases.get(tag, {}).get("assets", {})
+            return sorted({n.split("-")[1] for n in names if n.endswith((f"{plat}.tar.gz", f"{plat}.tar.gz.sha256"))})
 
-    arm_rev = "c2" * 20
-    pa, _ = publish(tmp, mock, arm_rev, ("Linux", "ARM64"), good)
-    check("tc.prune.arm_publish", pa.returncode == 0, pa.stdout + pa.stderr)
-    newest_c = "c1" * 20
-    n_del = len(mock.deleted)
-    pp, _ = publish(tmp, mock, newest_c, ("Linux", "X64"), good, keep=2)
-    check("tc.prune.rc", pp.returncode == 0 and "pruned 4 assets" in pp.stdout, pp.stdout + pp.stderr)
-    check("tc.prune.keeps_newest_in_shard", shard_revs("ci-toolchains-c", "linux-x86_64") == sorted([rev3, newest_c]), shard_revs("ci-toolchains-c", "linux-x86_64"))
-    gone = mock.deleted[n_del:]
-    check("tc.prune.sha256_first", len(gone) == 4 and gone[0].endswith(".sha256") and not gone[1].endswith(".sha256")
-          and gone[2].endswith(".sha256"), gone)
-    check("tc.prune.other_platform_kept", shard_revs("ci-toolchains-c", "linux-arm64") == [arm_rev], shard_revs("ci-toolchains-c", "linux-arm64"))
-    check("tc.prune.other_shards_kept", shard_revs("ci-toolchains-a", "linux-x86_64") == [rev] and shard_revs("ci-toolchains-d", "linux-x86_64") == [rev4],
-          (shard_revs("ci-toolchains-a", "linux-x86_64"), shard_revs("ci-toolchains-d", "linux-x86_64")))
+        arm_rev = "c2" * 20
+        pa, _ = publish(tmp, mock, arm_rev, ("Linux", "ARM64"), good)
+        check("tc.prune.arm_publish", pa.returncode == 0, pa.stdout + pa.stderr)
+        newest_c = "c1" * 20
+        n_del = len(mock.deleted)
+        pp, _ = publish(tmp, mock, newest_c, ("Linux", "X64"), good, keep=2)
+        check("tc.prune.rc", pp.returncode == 0 and "pruned 4 assets" in pp.stdout, pp.stdout + pp.stderr)
+        check("tc.prune.keeps_newest_in_shard", shard_revs("ci-toolchains-c", "linux-x86_64") == sorted([rev3, newest_c]), shard_revs("ci-toolchains-c", "linux-x86_64"))
+        gone = mock.deleted[n_del:]
+        check("tc.prune.sha256_first", len(gone) == 4 and gone[0].endswith(".sha256") and not gone[1].endswith(".sha256")
+              and gone[2].endswith(".sha256"), gone)
+        check("tc.prune.other_platform_kept", shard_revs("ci-toolchains-c", "linux-arm64") == [arm_rev], shard_revs("ci-toolchains-c", "linux-arm64"))
+        check("tc.prune.other_shards_kept", shard_revs("ci-toolchains-a", "linux-x86_64") == [rev] and shard_revs("ci-toolchains-d", "linux-x86_64") == [rev4],
+              (shard_revs("ci-toolchains-a", "linux-x86_64"), shard_revs("ci-toolchains-d", "linux-x86_64")))
 
-    # P7. The contract is "never replaced while it exists": a pruned commit whose CI is re-run is
-    # published again (here with other bytes and their own checksum). The commit being published
-    # is never pruned by its own run, even when another commit's first asset looks newer.
-    old_c = "cd" * 20
-    po, _ = publish(tmp, mock, old_c, ("Linux", "X64"), other, keep=3)
-    o_c = relabel(other, old_c)
-    check("tc.prune.republish_after_prune", po.returncode == 0 and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz") == o_c
-          and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz.sha256") == sha_line(o_c, f"pion-{old_c}-linux-x86_64.tar.gz"), po.stdout + po.stderr)
-    future = "c4" * 20
-    mock.add_asset(mock.rel(future), f"pion-{future}-linux-x86_64.tar.gz", good, created=time.time() + 100)
-    own = "c5" * 20
-    pk, _ = publish(tmp, mock, own, ("Linux", "X64"), good, keep=1)
-    check("tc.prune.own_rev_kept", pk.returncode == 0 and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], (shard_revs("ci-toolchains-c", "linux-x86_64"), pk.stdout))
-    newest = "f1" * 20
-    pf, _ = publish(tmp, mock, newest, ("Linux", "X64"), good, keep=1)
-    check("tc.prune.shard_f", pf.returncode == 0 and "pruned 0 assets" in pf.stdout and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], pf.stdout)
+        # P7. The contract is "never replaced while it exists": a pruned commit whose CI is re-run is
+        # published again (here with other bytes and their own checksum). The commit being published
+        # is never pruned by its own run, even when another commit's first asset looks newer.
+        old_c = "cd" * 20
+        po, _ = publish(tmp, mock, old_c, ("Linux", "X64"), other, keep=3)
+        o_c = relabel(other, old_c)
+        check("tc.prune.republish_after_prune", po.returncode == 0 and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz") == o_c
+              and mock.blob(f"pion-{old_c}-linux-x86_64.tar.gz.sha256") == sha_line(o_c, f"pion-{old_c}-linux-x86_64.tar.gz"), po.stdout + po.stderr)
+        future = "c4" * 20
+        mock.add_asset(mock.rel(future), f"pion-{future}-linux-x86_64.tar.gz", good, created=time.time() + 100)
+        own = "c5" * 20
+        pk, _ = publish(tmp, mock, own, ("Linux", "X64"), good, keep=1)
+        check("tc.prune.own_rev_kept", pk.returncode == 0 and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], (shard_revs("ci-toolchains-c", "linux-x86_64"), pk.stdout))
+        newest = "f1" * 20
+        pf, _ = publish(tmp, mock, newest, ("Linux", "X64"), good, keep=1)
+        check("tc.prune.shard_f", pf.returncode == 0 and "pruned 0 assets" in pf.stdout and shard_revs("ci-toolchains-c", "linux-x86_64") == [own], pf.stdout)
+
+    parallel(
+        p5g_hung_selftest,
+        p5f_oversized_checksum,
+        *(p5h_missing_file(i, g) for i, g in enumerate(("bin/pionc", "bin/qbe", "lib/libpionrt.a"))),
+        p5i_orphan_tag,
+        p5e_published_identity,
+        p6_p7_pruning,
+        width=4,
+    )
 
     check("tc.token.only_api_requests", all(not auth for _, p, auth in mock.requests if p.startswith("/releases/download/")), "auth on download")
 
@@ -2071,10 +2366,10 @@ def hung_build_test(tmp, _shared_mock, deadline_s=6):
             for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
                 write(os.path.join(hang_dir, "out", need))
             t0 = time.time()
-            hb = subprocess.run([PY, publisher, "stage", "--pionc", hang_pionc, "--out-dir", os.path.join(hang_dir, "out"),
-                                 "--dist", os.path.join(hang_dir, "dist"), "--deadline-s", str(d)],
-                                env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
-                                capture_output=True, text=True, timeout=d + 60)
+            hb = py_run([PY, publisher, "stage", "--pionc", hang_pionc, "--out-dir", os.path.join(hang_dir, "out"),
+                         "--dist", os.path.join(hang_dir, "dist"), "--deadline-s", str(d)],
+                        env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
+                        timeout=d + 60)
             pid_file = os.path.join(hang_dir, "hang.pid")
             return hb, time.time() - t0, pid_file, read_pid_file(pid_file)
 
@@ -2105,8 +2400,8 @@ def publisher_run_tests(tmp, mock):
     fake_pionc = write_fake_pionc(os.path.join(probe, "bin", "pionc" + EXE), mode="envdump")
     for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
         write(os.path.join(probe, "out", need))
-    pe = subprocess.run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(probe, "dist")],
-                        env=e, capture_output=True, text=True, timeout=60)
+    pe = py_run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(probe, "dist")],
+                env=e, timeout=60)
     child = open(os.path.join(probe, "child-env.json")).read() if os.path.exists(os.path.join(probe, "child-env.json")) else ""
     check("tc.token.not_in_child_env", child and "test-token" not in child and "GH_TOKEN" not in child, (child[:200], pe.stdout[-500:]))
     check("tc.stage.build_failure_soft", pe.returncode == 1 and "pionc --release build: exit 1" in pe.stdout
@@ -2116,8 +2411,8 @@ def publisher_run_tests(tmp, mock):
     # workflow_dispatch (even on main), another branch, PION_TOOLCHAIN_PUBLISH=off -> no build, no
     # API call at all; and no flag overrides it (`--force` is not an option of either).
     for cmd in ("stage", "publish"):
-        rf = subprocess.run([PY, PUBLISHER, cmd, "--force"] + (["--pionc", fake_pionc] if cmd == "stage" else []),
-                            env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), capture_output=True, text=True, timeout=30)
+        rf = py_run([PY, PUBLISHER, cmd, "--force"] + (["--pionc", fake_pionc] if cmd == "stage" else []),
+                    env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), timeout=30)
         check(f"tc.{cmd}.no_force_flag", rf.returncode == 2 and "unrecognized arguments: --force" in rf.stderr, rf.stdout + rf.stderr)
     for label, extra in (("pr", {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}),
                          ("other_queue", {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/dev/pr-1"}),
@@ -2128,10 +2423,10 @@ def publisher_run_tests(tmp, mock):
                          ("branch", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev"}),
                          ("off", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "PION_TOOLCHAIN_PUBLISH": "off"})):
         n0 = len(mock.requests)
-        rs = subprocess.run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(tmp, "gate-dist")],
-                            env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=30)
-        rp = subprocess.run([PY, PUBLISHER, "publish", "--dist", os.path.join(tmp, "gate-dist"), "--repo", "o/r", "--api", mock.url + "/api"],
-                            env=publisher_env(JOB_START_EPOCH=str(int(time.time())), GITHUB_SHA=head, **extra), capture_output=True, text=True, timeout=30)
+        rs = py_run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(tmp, "gate-dist")],
+                    env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), timeout=30)
+        rp = py_run([PY, PUBLISHER, "publish", "--dist", os.path.join(tmp, "gate-dist"), "--repo", "o/r", "--api", mock.url + "/api"],
+                    env=publisher_env(JOB_START_EPOCH=str(int(time.time())), GITHUB_SHA=head, **extra), timeout=30)
         check(f"tc.gate.{label}", rs.returncode == 0 and "not staging:" in rs.stdout and not os.path.exists(os.path.join(tmp, "gate-dist"))
               and rp.returncode == 0 and "not publishing:" in rp.stdout and len(mock.requests) == n0, (rs.stdout, rp.stdout, mock.requests[n0:]))
 
@@ -2141,8 +2436,8 @@ def publisher_run_tests(tmp, mock):
     for label, args, extra in (("rev", ["--dry-run", "--rev", other], {}), ("github_sha", ["--dry-run"], {"GITHUB_SHA": other}),
                                ("push_rev", ["--rev", other], {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})):
         dist = tempfile.mkdtemp(dir=tmp, prefix="dist-rev-")
-        r = subprocess.run([PY, PUBLISHER, "stage", *args, "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", dist],
-                           env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=60)
+        r = py_run([PY, PUBLISHER, "stage", *args, "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", dist],
+                   env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), timeout=60)
         check(f"tc.stage.head_only_{label}", r.returncode == 1 and f"{other} is not the checked-out commit {head}" in r.stdout
               and os.listdir(dist) == [], r.stdout + r.stderr)
 
@@ -2163,35 +2458,41 @@ def publisher_run_tests(tmp, mock):
         return out
 
     case_no = [0x40]
+    art_tasks = []
 
     def art_case(label, bad, want, expect_fail=True):
-        """`bad(rev, mock)` -> the x86_64 artifact ID (or None: no artifact) for a fresh commit."""
+        """Queue an independent artifact-rejection case on a fresh commit."""
         case_no[0] += 1
         rev = ("%02x" % case_no[0]) * 20
-        work = tempfile.mkdtemp(dir=tmp, prefix=f"art-{label}-")
-        publisher, _ = pub_repo(work, rev)
-        tmpdir = os.path.join(work, "tmp")
-        os.makedirs(tmpdir)
-        good_arm = mock.add_artifact("toolchain-linux-arm64", zip_of([
-            (f"pion-{rev}-linux-arm64.tar.gz", relabel(good, rev, "linux-arm64")),
-            (f"pion-{rev}-linux-arm64.tar.gz.sha256", sha_line(relabel(good, rev, "linux-arm64"), f"pion-{rev}-linux-arm64.tar.gz"))]), head_sha=rev)
-        arts = {"linux-arm64": good_arm}
-        x86 = bad(rev, mock)
-        if x86 is not None:
-            arts["linux-x86_64"] = x86
-        before = tree(work, tmpdir)
-        n0 = len(mock.requests)
-        r, children = run_publish(work, publisher, mock, rev, artifacts=arts, extra_env={"TMPDIR": tmpdir, "TEMP": tmpdir, "TMP": tmpdir,
-                                                                                         "PYTHONDONTWRITEBYTECODE": "1",
-                                                                                         "PION_TOOLCHAIN_READ_TIMEOUT_S": "1"})
-        after = tree(work, tmpdir)
-        x86_name, arm_name = f"pion-{rev}-linux-x86_64.tar.gz", f"pion-{rev}-linux-arm64.tar.gz"
-        ok = (r.returncode == (1 if expect_fail else 0) and (want in r.stdout) and children == [] and after == before
-              and mock.asset(arm_name) is not None and mock.asset(x86_name) is None
-              and not any(p_.startswith("/upload/") and "x86_64" in p_ for m_, p_, _ in mock.writes(n0))
-              and not os.path.exists(os.path.join(tmp, "x")) and os.listdir(tmpdir) == []
-              and "SECRETSIG" not in r.stdout + r.stderr)
-        check(f"tc.publish.artifact_{label}", ok, (r.returncode, children, sorted(set(after) ^ set(before)), os.listdir(tmpdir), r.stdout[-700:], r.stderr[-300:]))
+
+        def run_art():
+            work = tempfile.mkdtemp(dir=tmp, prefix=f"art-{label}-")
+            publisher, _ = pub_repo(work, rev)
+            tmpdir = os.path.join(work, "tmp")
+            os.makedirs(tmpdir)
+            good_arm = mock.add_artifact("toolchain-linux-arm64", zip_of([
+                (f"pion-{rev}-linux-arm64.tar.gz", relabel(good, rev, "linux-arm64")),
+                (f"pion-{rev}-linux-arm64.tar.gz.sha256", sha_line(relabel(good, rev, "linux-arm64"), f"pion-{rev}-linux-arm64.tar.gz"))]), head_sha=rev)
+            arts = {"linux-arm64": good_arm}
+            x86 = bad(rev, mock)
+            if x86 is not None:
+                arts["linux-x86_64"] = x86
+            before = tree(work, tmpdir)
+            n0 = len(mock.requests)
+            r, children = run_publish(work, publisher, mock, rev, artifacts=arts, extra_env={"TMPDIR": tmpdir, "TEMP": tmpdir, "TMP": tmpdir,
+                                                                                             "PYTHONDONTWRITEBYTECODE": "1",
+                                                                                             "PION_TOOLCHAIN_READ_TIMEOUT_S": "1"})
+            after = tree(work, tmpdir)
+            x86_name, arm_name = f"pion-{rev}-linux-x86_64.tar.gz", f"pion-{rev}-linux-arm64.tar.gz"
+            ok = (r.returncode == (1 if expect_fail else 0) and (want in r.stdout) and children == [] and after == before
+                  and mock.asset(arm_name) is not None and mock.asset(x86_name) is None
+                  and not any(p_.startswith("/upload/") and x86_name in p_ for m_, p_, _ in mock.writes(n0))
+                  and not os.path.exists(os.path.join(tmp, "x")) and os.listdir(tmpdir) == []
+                  and "SECRETSIG" not in r.stdout + r.stderr)
+            check(f"tc.publish.artifact_{label}", ok, (r.returncode, children, sorted(set(after) ^ set(before)), os.listdir(tmpdir), r.stdout[-700:], r.stderr[-300:]))
+
+        run_art.__name__ = f"art.{label}"
+        art_tasks.append(run_art)
 
     def good_entries(rev, plat="linux-x86_64", data=None):
         data = data or relabel(good, rev, plat)
@@ -2315,6 +2616,44 @@ def publisher_run_tests(tmp, mock):
     for label, kw in (("store_500", {"store_fault": "500"}), ("store_truncated", {"store_fault": "truncate"}), ("store_stalled", {"store_fault": "stall"}),
                       ("store_refused_redirect", {"location": "http://198.51.100.1/blob/1?sig=SECRETSIGREFUSED&se=1"})):
         art_case(label, lambda rev, m, kw=kw: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev, **kw), "GET ")
+
+    def stalled_upload_isolated():
+        sm = MockGitHub()
+        try:
+            n6 = f"pion-{head}-linux-x86_64.tar.gz"
+            sm.add_asset(sm.rel(head), n6, relabel(good, head))  # archive there, checksum missing
+            sm.upload_stall.add(n6 + ".sha256")
+            aid = sm.add_artifact("toolchain-linux-x86_64", zip_of([(n6, relabel(good, head)), (n6 + ".sha256", sha_line(relabel(good, head), n6))]), head_sha=head)
+            work6 = tempfile.mkdtemp(dir=tmp, prefix="stall-")
+            pub6, _ = pub_repo(work6, head)
+
+            def attempt(d):
+                n0 = sm.stalled_uploads
+                t0 = time.time()
+                st, _ = run_publish(work6, pub6, sm, head, artifacts={"linux-x86_64": aid}, extra_args=["--deadline-s", str(d)],
+                                    extra_env={"JOB_START_EPOCH": str(int(time.time()))})
+                return st, time.time() - t0, sm.stalled_uploads > n0
+
+            res, ds = until_reached("tc.publish.stalled_upload", attempt, lambda r: r[2], 2)
+            if res is None:
+                sm.upload_stall.clear()
+                return
+            st, dt, _ = res
+            check("tc.publish.watchdog_stops_stalled_upload", st.returncode == 1 and "stopped by the watchdog" in st.stdout and dt < ds + BACKSTOP_S,
+                  (ds, round(dt, 1), st.stdout[-300:], st.stderr[-300:]))
+            sm.upload_stall.clear()
+        finally:
+            sm.close()
+
+    hung_build = hung_build_test(tmp, mock)
+
+    def injected():
+        if os.environ.get("SETUP_PION_TEST_INJECT") == "subthread":  # reverse check: must turn the run red
+            raise subprocess.TimeoutExpired("injected", 1)
+
+    # Run hung_build, stalled_upload and all independent artifact-rejection cases concurrently.
+    parallel(hung_build, stalled_upload_isolated, *art_tasks, injected, width=4)
+
     # The good case through the same path (and the store saw no token on the second hop).
     entries_case_ok = []
     case_no[0] += 1
@@ -2337,8 +2676,7 @@ def publisher_run_tests(tmp, mock):
         write(os.path.join(d, n), data)
     write(os.path.join(d, "notes.txt"), b"x")
     n0 = len(mock.requests)
-    r = subprocess.run([PY, PUBLISHER, "publish", "--dry-run", "--dist", d], env=publisher_env(GITHUB_SHA=head),
-                       capture_output=True, text=True, timeout=60)
+    r = py_run([PY, PUBLISHER, "publish", "--dry-run", "--dist", d], env=publisher_env(GITHUB_SHA=head), timeout=60)
     check("tc.publish.dry_run", r.returncode == 0 and "pass the static checks, nothing uploaded" in r.stdout and "notes.txt" in r.stdout
           and len(mock.requests) == n0, r.stdout + r.stderr)
 
@@ -2456,42 +2794,9 @@ def publisher_run_tests(tmp, mock):
     txt = sp_.redact_text("GET /blob/5?sig=SECRETSIG5&se=1 failed: <urlopen error https://h:99999/x?sig=SECRETSIG6> is it? yes")
     check("tc.redact.total", got == cases and "SECRETSIG" not in txt and "is it? yes" in txt, (got, txt))
 
-    # P10. Budget: never started late; a stalled upload is cut by the watchdog at the deadline.
-    late = subprocess.run([PY, PUBLISHER, "stage", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)),
-                          capture_output=True, text=True, timeout=30)
+    # P10. Budget: never started late (stalled_upload, hung_build and injected ran with art_tasks above).
+    late = py_run([PY, PUBLISHER, "stage", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)), timeout=30)
     check("tc.stage.late_skip", late.returncode == 1 and "toolchain not staged" in late.stdout, late.stdout + late.stderr)
-
-    def stalled_upload():
-        n6 = f"pion-{head}-linux-x86_64.tar.gz"
-        mock.add_asset(mock.rel(head), n6, relabel(good, head))  # archive there, checksum missing
-        mock.upload_stall.add(n6 + ".sha256")
-        aid = mock.add_artifact("toolchain-linux-x86_64", zip_of([(n6, relabel(good, head)), (n6 + ".sha256", sha_line(relabel(good, head), n6))]), head_sha=head)
-        work6 = tempfile.mkdtemp(dir=tmp, prefix="stall-")
-        pub6, _ = pub_repo(work6, head)
-
-        def attempt(d):
-            n0 = mock.stalled_uploads
-            t0 = time.time()
-            st, _ = run_publish(work6, pub6, mock, head, artifacts={"linux-x86_64": aid}, extra_args=["--deadline-s", str(d)],
-                                extra_env={"JOB_START_EPOCH": str(int(time.time()))})
-            return st, time.time() - t0, mock.stalled_uploads > n0
-
-        res, ds = until_reached("tc.publish.stalled_upload", attempt, lambda r: r[2], 2)
-        if res is None:
-            mock.upload_stall.clear()
-            return
-        st, dt, _ = res
-        check("tc.publish.watchdog_stops_stalled_upload", st.returncode == 1 and "stopped by the watchdog" in st.stdout and dt < ds + BACKSTOP_S,
-              (ds, round(dt, 1), st.stdout[-300:], st.stderr[-300:]))
-        mock.upload_stall.clear()
-
-    hung_build = hung_build_test(tmp, mock)
-
-    def injected():
-        if os.environ.get("SETUP_PION_TEST_INJECT") == "subthread":  # reverse check: must turn the run red
-            raise subprocess.TimeoutExpired("injected", 1)
-
-    parallel(stalled_upload, hung_build, injected)
 
 
 def fetch_tests(tmp, mock):
@@ -2805,8 +3110,7 @@ def status_tests(tmp, mock):
     """`setup-pion-ci.py status`: complete = a well-formed checksum file and the archive answering,
     on all five platforms; anonymous, bounded, never fails."""
     def status(*args):
-        return subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--json", *args],
-                              capture_output=True, text=True, timeout=60)
+        return py_run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--json", *args], timeout=60)
 
     plats = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-arm64", "windows-x86_64")
 
@@ -2836,8 +3140,7 @@ def status_tests(tmp, mock):
     rj = json.loads(status("--rev", full).stdout or "{}")
     want = {p: hashlib.sha256(b"archive " + p.encode()).hexdigest() for p in plats}
     check("tc.status.rev_digests", (rj.get("rows") or [{}])[0].get("sha256") == want, rj)
-    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", full],
-                        capture_output=True, text=True, timeout=60)
+    rt = py_run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", full], timeout=60)
     check("tc.status.rev_paste_block", "toolchain-sha256: |" in rt.stdout and all(f"  {p} {d}" in rt.stdout for p, d in want.items()), rt.stdout)
     # An archive that does not hash to its own .sha256 gets no digest to paste: a `#` line says why.
     bad = "b5" * 20
@@ -2847,8 +3150,7 @@ def status_tests(tmp, mock):
         mock.add_asset(mock.rel(bad), name(bad, p) + ".sha256", sha_line(data, name(bad, p)))
     rj = json.loads(status("--rev", bad).stdout or "{}")
     row = (rj.get("rows") or [{}])[0]
-    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", bad],
-                        capture_output=True, text=True, timeout=60)
+    rt = py_run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", bad], timeout=60)
     check("tc.status.rev_digest_disagrees", row.get("sha256", {}).get("linux-arm64") is None
           and "its .sha256 says" in row.get("sha256_problems", {}).get("linux-arm64", "")
           and row["sha256"].get("linux-x86_64") == want["linux-x86_64"]
@@ -2862,8 +3164,7 @@ def status_tests(tmp, mock):
         mock.add_asset(mock.rel(allbad), name(allbad, p) + ".sha256", sha_line(data, name(allbad, p)))
     rj = json.loads(status("--rev", allbad).stdout or "{}")
     row = (rj.get("rows") or [{}])[0]
-    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", allbad],
-                        capture_output=True, text=True, timeout=60)
+    rt = py_run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", allbad], timeout=60)
     check("tc.status.rev_all_digests_bad", row.get("sha256_verified") is False and len(row.get("sha256_problems", {})) == 5
           and "5 digest problem(s)" in rt.stdout and rt.stdout.count("# ") == 5 and "toolchain-sha256: |" not in rt.stdout, (row, rt.stdout))
     check("tc.status.rev_verified_flag", (json.loads(status("--rev", full).stdout or "{}").get("rows") or [{}])[0].get("sha256_verified") is True, "")
@@ -2876,8 +3177,7 @@ def status_tests(tmp, mock):
                              ("a1" * 20, "release `ci-toolchains-a` does not exist", "none")):
         rj = json.loads(status("--rev", rv_).stdout or "{}")
         row_ = (rj.get("rows") or [{}])[0]
-        rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", rv_],
-                            capture_output=True, text=True, timeout=60)
+        rt = py_run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", rv_], timeout=60)
         check(f"tc.status.shard_{state}", want in row_.get("shard_problem", "") and row_.get("complete") is False
               and rt.stdout.split()[1:2] == [state] and want in rt.stdout, (rj, rt.stdout))
     rp = json.loads(status("--rev", partial).stdout or "{}")
@@ -2939,7 +3239,7 @@ def status_tests(tmp, mock):
     dead = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
     port = dead.server_address[1]
     dead.server_close()
-    r = subprocess.run([PY, SCRIPT, "status", "--api-url", f"http://127.0.0.1:{port}", "--timeout-s", "2", "--json"], capture_output=True, text=True, timeout=30)
+    r = py_run([PY, SCRIPT, "status", "--api-url", f"http://127.0.0.1:{port}", "--timeout-s", "2", "--json"], timeout=30)
     check("tc.status.fail_open", r.returncode == 0 and json.loads(r.stdout or "{}").get("ok") is False, r.stdout + r.stderr)
 def finish():
     if FAILS:
@@ -3102,6 +3402,7 @@ def start_deadline():
             print(f"FAIL: test-setup-pion-ci.sh exceeded PION_SETUP_TEST_DEADLINE_S={limit:g}s "
                   f"({PASSED} checks passed, groups done: {', '.join(GROUP_TIMES) or 'none'})", file=sys.stderr, flush=True)
             sys.stdout.flush()
+            _stop_fork_server()
             os._exit(1)
 
     threading.Thread(target=_expire, daemon=True).start()
@@ -3128,112 +3429,126 @@ if ONLY in ("toolchain", "toolchain-windows"):
 def logic_sections(tmp, ws, old_pionc, rt, empty_path):
     """Sections 1-12: the restore / save logic against mock compilers (pure Python and
     environment-simulated runners: the same on every host, so CI runs them on Linux only)."""
-    # 1. Built-in fallback keys (old pionc without `cache key`), decoupled PION_GIT_CACHE_DIR
-    r1 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"}, PION_CACHE_DIR=os.path.join(tmp, "custom-cas"))
-    check("fallback.rc", r1.proc.returncode == 0, r1.log)
-    o = r1.out
-    check("fallback.source", o.get("key-source") == "builtin", o)
-    check("fallback.cas_prefix", o.get("cas-restore-prefix", "").startswith("pion-cas-linux-linux-x64-"), o)
-    check("fallback.cc_none", o.get("cas-restore-prefix", "").endswith("-cc-none-"), o)
-    check("fallback.lock_prefix_extends_prefix", o.get("cas-lock-prefix", "").startswith(o.get("cas-restore-prefix", "?")), o)
-    check("fallback.cas_key_day_bucket", o.get("cas-key") == o.get("cas-lock-prefix", "?") + DAY, o)
-    check("fallback.git_key", o.get("git-key", "").startswith("pion-git-linux-x64-") and o.get("git-key", "").startswith(o.get("git-restore-prefix", "?")), o)
-    check("fallback.cas_dir_from_env", o.get("cas-dir") == os.path.join(tmp, "custom-cas"), o)
-    ge = r1.genv_kv
-    check("fallback.exports_cache_dir", ge.get("PION_CACHE_DIR") == os.path.join(tmp, "custom-cas"), ge)
-    gdir = ge.get("PION_GIT_CACHE_DIR", "")
-    check("fallback.exports_git_dir", gdir and not gdir.startswith(ge.get("PION_CACHE_DIR", "") + os.sep), ge)
-    check("fallback.git_dir_exists", os.path.isdir(gdir), gdir)
-    check("fallback.locks", ge.get("PION_SETUP_LOCKS") == "pion.lock,pkgs/a/pion.lock", ge)
-    check("fallback.save_handoff", all(ge.get(k) for k in ("PION_SETUP_CAS_KEY", "PION_SETUP_GIT_KEY", "PION_SETUP_CAS_DIR", "PION_SETUP_GIT_DIR")), ge)
-    check("fallback.start_epoch_fallback", ge.get("PION_SETUP_START_EPOCH", "").isdigit(), ge)
-    r1b = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"}, JOB_START_EPOCH="1234")
-    check("restore.no_start_fallback_with_epoch", "PION_SETUP_START_EPOCH" not in r1b.genv_kv, r1b.genv_kv)
-    r1c = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"}, PION_SETUP_UTC_DAY="2026-12-11")
-    check("daybucket.new_day_new_key", r1c.out.get("cas-key") != o.get("cas-key") and r1c.out.get("cas-lock-prefix") == o.get("cas-lock-prefix"), (r1c.out, o))
-    check("daybucket.git_key_same", r1c.out.get("git-key") == o.get("git-key"), r1c.out)
+    def make_ws(name):
+        w = os.path.join(tmp, name)
+        write(os.path.join(w, "pion.lock"), b"lock-v1\n")
+        write(os.path.join(w, "pkgs", "a", "pion.lock"), b"lock-a\n")
+        return w
 
-    # 2. ImageVersion rotation never changes the keys (macOS too, cc_abi from cc --version)
-    keys = []
-    for iv in ("20261201.1", "20261208.4"):
-        r = restore(tmp, ws, {"pionc": old_pionc}, ImageVersion=iv, RUNNER_OS="macOS", RUNNER_ARCH="ARM64")
-        check(f"imagever.rc.{iv}", r.proc.returncode == 0, r.log)
-        keys.append((r.out.get("cas-key"), r.out.get("git-key")))
-        check(f"imagever.no_image_in_key.{iv}", iv not in r.out.get("cas-key", ""), r.out)
-    check("imagever.invariant", keys[0] == keys[1] and keys[0][0], keys)
-    check("imagever.macos_arch", (keys[0][0] or "").startswith("pion-cas-linux-darwin-arm64-"), keys)
+    def sec_1_to_5():
+        ws1 = make_ws("ws-1to5")
+        rt1 = os.path.join(tmp, "tc-1to5", "lib", "libpionrt.a")
+        write(rt1, b"rt-v1")
+        old1 = mock_pionc(os.path.join(tmp, "tc-1to5", "bin"))
+        # 1. Built-in fallback keys (old pionc without `cache key`), decoupled PION_GIT_CACHE_DIR
+        r1 = restore(tmp, ws1, {"pionc": old1, "cc": "none"}, PION_CACHE_DIR=os.path.join(tmp, "custom-cas"))
+        check("fallback.rc", r1.proc.returncode == 0, r1.log)
+        o = r1.out
+        check("fallback.source", o.get("key-source") == "builtin", o)
+        check("fallback.cas_prefix", o.get("cas-restore-prefix", "").startswith("pion-cas-linux-linux-x64-"), o)
+        check("fallback.cc_none", o.get("cas-restore-prefix", "").endswith("-cc-none-"), o)
+        check("fallback.lock_prefix_extends_prefix", o.get("cas-lock-prefix", "").startswith(o.get("cas-restore-prefix", "?")), o)
+        check("fallback.cas_key_day_bucket", o.get("cas-key") == o.get("cas-lock-prefix", "?") + DAY, o)
+        check("fallback.git_key", o.get("git-key", "").startswith("pion-git-linux-x64-") and o.get("git-key", "").startswith(o.get("git-restore-prefix", "?")), o)
+        check("fallback.cas_dir_from_env", o.get("cas-dir") == os.path.join(tmp, "custom-cas"), o)
+        ge = r1.genv_kv
+        check("fallback.exports_cache_dir", ge.get("PION_CACHE_DIR") == os.path.join(tmp, "custom-cas"), ge)
+        gdir = ge.get("PION_GIT_CACHE_DIR", "")
+        check("fallback.exports_git_dir", gdir and not gdir.startswith(ge.get("PION_CACHE_DIR", "") + os.sep), ge)
+        check("fallback.git_dir_exists", os.path.isdir(gdir), gdir)
+        check("fallback.locks", ge.get("PION_SETUP_LOCKS") == "pion.lock,pkgs/a/pion.lock", ge)
+        check("fallback.save_handoff", all(ge.get(k) for k in ("PION_SETUP_CAS_KEY", "PION_SETUP_GIT_KEY", "PION_SETUP_CAS_DIR", "PION_SETUP_GIT_DIR")), ge)
+        check("fallback.start_epoch_fallback", ge.get("PION_SETUP_START_EPOCH", "").isdigit(), ge)
+        r1b = restore(tmp, ws1, {"pionc": old1, "cc": "none"}, JOB_START_EPOCH="1234")
+        check("restore.no_start_fallback_with_epoch", "PION_SETUP_START_EPOCH" not in r1b.genv_kv, r1b.genv_kv)
+        r1c = restore(tmp, ws1, {"pionc": old1, "cc": "none"}, PION_SETUP_UTC_DAY="2026-12-11")
+        check("daybucket.new_day_new_key", r1c.out.get("cas-key") != o.get("cas-key") and r1c.out.get("cas-lock-prefix") == o.get("cas-lock-prefix"), (r1c.out, o))
+        check("daybucket.git_key_same", r1c.out.get("git-key") == o.get("git-key"), r1c.out)
 
-    # 3. libpionrt.a change invalidates the CAS prefix, not the git key
-    write(rt, b"rt-v2")
-    r3 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"})
-    check("rtlib.cas_prefix_changes", r3.out.get("cas-restore-prefix") != o.get("cas-restore-prefix"), (r3.out, o))
-    check("rtlib.git_key_same", r3.out.get("git-key") == o.get("git-key"), (r3.out, o))
-    write(rt, b"rt-v1")
+        # 2. ImageVersion rotation never changes the keys (macOS too, cc_abi from cc --version)
+        keys = []
+        for iv in ("20261201.1", "20261208.4"):
+            r = restore(tmp, ws1, {"pionc": old1}, ImageVersion=iv, RUNNER_OS="macOS", RUNNER_ARCH="ARM64")
+            check(f"imagever.rc.{iv}", r.proc.returncode == 0, r.log)
+            keys.append((r.out.get("cas-key"), r.out.get("git-key")))
+            check(f"imagever.no_image_in_key.{iv}", iv not in r.out.get("cas-key", ""), r.out)
+        check("imagever.invariant", keys[0] == keys[1] and keys[0][0], keys)
+        check("imagever.macos_arch", (keys[0][0] or "").startswith("pion-cas-linux-darwin-arm64-"), keys)
 
-    # 4. Lock change: same CAS restore prefix (warm CAS), new lock prefix, CAS and git keys
-    write(os.path.join(ws, "pion.lock"), b"lock-v2\n")
-    r4 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none"})
-    check("locks.prefix_same", r4.out.get("cas-restore-prefix") == o.get("cas-restore-prefix"), (r4.out, o))
-    check("locks.lock_prefix_changes", r4.out.get("cas-lock-prefix") != o.get("cas-lock-prefix"), (r4.out, o))
-    check("locks.git_key_changes", r4.out.get("git-key") != o.get("git-key"), (r4.out, o))
-    write(os.path.join(ws, "pion.lock"), b"lock-v1\n")
+        # 3. libpionrt.a change invalidates the CAS prefix, not the git key
+        write(rt1, b"rt-v2")
+        r3 = restore(tmp, ws1, {"pionc": old1, "cc": "none"})
+        check("rtlib.cas_prefix_changes", r3.out.get("cas-restore-prefix") != o.get("cas-restore-prefix"), (r3.out, o))
+        check("rtlib.git_key_same", r3.out.get("git-key") == o.get("git-key"), (r3.out, o))
+        write(rt1, b"rt-v1")
 
-    # 5. Explicit pion-id, missing pionc, same dirs
-    r5 = restore(tmp, ws, {"pion-id": "abc123/rev", "cc": "none"}, PATH=empty_path)
-    check("pionid.rc", r5.proc.returncode == 0, r5.log)
-    check("pionid.used", "-abc123-rev-" in r5.out.get("cas-key", ""), r5.out)
-    r5b = restore(tmp, ws, {"cc": "none"}, PATH=empty_path)
-    check("nopionc.fail_closed", r5b.proc.returncode == 1 and "no `pionc`" in r5b.log, r5b.log)
-    r5c = restore(tmp, ws, {"pionc": old_pionc, "cas-dir": os.path.join(tmp, "same"), "git-dir": os.path.join(tmp, "same")})
-    check("samedir.fail_closed", r5c.proc.returncode == 1, r5c.log)
+        # 4. Lock change: same CAS restore prefix (warm CAS), new lock prefix, CAS and git keys
+        write(os.path.join(ws1, "pion.lock"), b"lock-v2\n")
+        r4 = restore(tmp, ws1, {"pionc": old1, "cc": "none"})
+        check("locks.prefix_same", r4.out.get("cas-restore-prefix") == o.get("cas-restore-prefix"), (r4.out, o))
+        check("locks.lock_prefix_changes", r4.out.get("cas-lock-prefix") != o.get("cas-lock-prefix"), (r4.out, o))
+        check("locks.git_key_changes", r4.out.get("git-key") != o.get("git-key"), (r4.out, o))
+        write(os.path.join(ws1, "pion.lock"), b"lock-v1\n")
 
-    # 6. Delegation to `pionc cache key --json` (pillar-1 contract)
-    new_log = os.path.join(tmp, "new-pionc.log")
+        # 5. Explicit pion-id, missing pionc, same dirs
+        r5 = restore(tmp, ws1, {"pion-id": "abc123/rev", "cc": "none"}, PATH=empty_path)
+        check("pionid.rc", r5.proc.returncode == 0, r5.log)
+        check("pionid.used", "-abc123-rev-" in r5.out.get("cas-key", ""), r5.out)
+        r5b = restore(tmp, ws1, {"cc": "none"}, PATH=empty_path)
+        check("nopionc.fail_closed", r5b.proc.returncode == 1 and "no `pionc`" in r5b.log, r5b.log)
+        r5c = restore(tmp, ws1, {"pionc": old1, "cas-dir": os.path.join(tmp, "same"), "git-dir": os.path.join(tmp, "same")})
+        check("samedir.fail_closed", r5c.proc.returncode == 1, r5c.log)
+
     key_doc = {
         "ok": True, "prefix": "pion-cas", "slot": "linux", "os_arch": "linux-x64", "pion_id": "p1",
         "cc_abi": "c1", "locks_hash": "l1", "key": "pion-cas-linux-linux-x64-p1-c1-l1",
         "restore_prefix": "pion-cas-linux-linux-x64-p1-c1-",
     }
-    new_pionc = mock_pionc(os.path.join(tmp, "tc-new"), key=json.dumps(key_doc), log=new_log)
-    r6 = restore(tmp, ws, {"pionc": new_pionc, "slot": "linux"})
-    check("delegate.rc", r6.proc.returncode == 0, r6.log)
-    check("delegate.source", r6.out.get("key-source") == "pionc", r6.out)
-    check("delegate.cas_key", r6.out.get("cas-key") == f"pion-cas-linux-linux-x64-p1-c1-l1-{DAY}", r6.out)
-    check("delegate.lock_prefix", r6.out.get("cas-lock-prefix") == "pion-cas-linux-linux-x64-p1-c1-l1-", r6.out)
-    check("delegate.restore_prefix", r6.out.get("cas-restore-prefix") == "pion-cas-linux-linux-x64-p1-c1-", r6.out)
-    check("delegate.git_keys", r6.out.get("git-key") == "pion-git-linux-x64-l1" and r6.out.get("git-restore-prefix") == "pion-git-linux-x64-", r6.out)
-    calls = logged(new_log)
-    check(
-        "delegate.argv",
-        calls and calls[-1]["argv"] == ["cache", "key", "--slot", "linux", "--prefix", "pion-cas", "--locks", "pion.lock,pkgs/a/pion.lock", "--json"],
-        calls,
-    )
-    r6c = restore(tmp, ws, {"pionc": new_pionc, "slot": "linux", "cc": "clang", "rt-lib": rt})
-    calls = logged(new_log)
-    check("delegate.explicit_cc", calls[-1]["argv"][-3:] == ["--cc", "clang", "--json"], calls[-1])
-    check("delegate.rt_lib_env", calls[-1]["PION_RT_LIB"] == os.path.abspath(rt), calls[-1])
-    n_before = len(logged(new_log))
-    r6d = restore(tmp, ws, {"pionc": new_pionc, "pion-id": "rev1"})
-    check("delegate.pion_id_builtin", r6d.out.get("key-source") == "builtin" and len(logged(new_log)) == n_before, r6d.out)
-    r6e = restore(tmp, ws, {"pionc": new_pionc, "cc": "none"})
-    check("delegate.cc_none_builtin", r6e.out.get("key-source") == "builtin" and len(logged(new_log)) == n_before, r6e.out)
-    os.remove(os.path.join(ws, "pkgs", "a", "pion.lock"))
-    os.rename(os.path.join(ws, "pion.lock"), os.path.join(ws, "pion.lock.bak"))
-    restore(tmp, ws, {"pionc": new_pionc})
-    check("delegate.no_locks_no_flag", "--locks" not in logged(new_log)[-1]["argv"], logged(new_log)[-1])
-    os.rename(os.path.join(ws, "pion.lock.bak"), os.path.join(ws, "pion.lock"))
-    write(os.path.join(ws, "pkgs", "a", "pion.lock"), b"lock-a\n")
-    for name, bad in (
-        ("incomplete", json.dumps({"ok": True, "key": "only"})),
-        ("not_ok", json.dumps(dict(key_doc, ok=False))),
-        ("old_schema", json.dumps({"cas_key": "a", "cas_restore_prefix": "b", "git_key": "c", "git_restore_prefix": "d"})),
-        ("not_json", "pion-cas-linux-key"),
-    ):
-        bad_pionc = mock_pionc(os.path.join(tmp, f"tc-bad-{name}"), key=bad)
-        rb = restore(tmp, ws, {"pionc": bad_pionc, "cc": "none-not"})
-        check(f"delegate.{name}_falls_back", rb.proc.returncode == 0 and rb.out.get("key-source") == "builtin", rb.log)
 
-    # Shared CAS/git trees for the save tests
+    def sec_6():
+        ws6 = make_ws("ws-6")
+        # 6. Delegation to `pionc cache key --json` (pillar-1 contract)
+        new_log = os.path.join(tmp, "new-pionc.log")
+        new_pionc = mock_pionc(os.path.join(tmp, "tc-new"), key=json.dumps(key_doc), log=new_log)
+        r6 = restore(tmp, ws6, {"pionc": new_pionc, "slot": "linux"})
+        check("delegate.rc", r6.proc.returncode == 0, r6.log)
+        check("delegate.source", r6.out.get("key-source") == "pionc", r6.out)
+        check("delegate.cas_key", r6.out.get("cas-key") == f"pion-cas-linux-linux-x64-p1-c1-l1-{DAY}", r6.out)
+        check("delegate.lock_prefix", r6.out.get("cas-lock-prefix") == "pion-cas-linux-linux-x64-p1-c1-l1-", r6.out)
+        check("delegate.restore_prefix", r6.out.get("cas-restore-prefix") == "pion-cas-linux-linux-x64-p1-c1-", r6.out)
+        check("delegate.git_keys", r6.out.get("git-key") == "pion-git-linux-x64-l1" and r6.out.get("git-restore-prefix") == "pion-git-linux-x64-", r6.out)
+        calls = logged(new_log)
+        check(
+            "delegate.argv",
+            calls and calls[-1]["argv"] == ["cache", "key", "--slot", "linux", "--prefix", "pion-cas", "--locks", "pion.lock,pkgs/a/pion.lock", "--json"],
+            calls,
+        )
+        r6c = restore(tmp, ws6, {"pionc": new_pionc, "slot": "linux", "cc": "clang", "rt-lib": rt})
+        calls = logged(new_log)
+        check("delegate.explicit_cc", calls[-1]["argv"][-3:] == ["--cc", "clang", "--json"], calls[-1])
+        check("delegate.rt_lib_env", calls[-1]["PION_RT_LIB"] == os.path.abspath(rt), calls[-1])
+        n_before = len(logged(new_log))
+        r6d = restore(tmp, ws6, {"pionc": new_pionc, "pion-id": "rev1"})
+        check("delegate.pion_id_builtin", r6d.out.get("key-source") == "builtin" and len(logged(new_log)) == n_before, r6d.out)
+        r6e = restore(tmp, ws6, {"pionc": new_pionc, "cc": "none"})
+        check("delegate.cc_none_builtin", r6e.out.get("key-source") == "builtin" and len(logged(new_log)) == n_before, r6e.out)
+        os.remove(os.path.join(ws6, "pkgs", "a", "pion.lock"))
+        os.rename(os.path.join(ws6, "pion.lock"), os.path.join(ws6, "pion.lock.bak"))
+        restore(tmp, ws6, {"pionc": new_pionc})
+        check("delegate.no_locks_no_flag", "--locks" not in logged(new_log)[-1]["argv"], logged(new_log)[-1])
+        os.rename(os.path.join(ws6, "pion.lock.bak"), os.path.join(ws6, "pion.lock"))
+        write(os.path.join(ws6, "pkgs", "a", "pion.lock"), b"lock-a\n")
+        for name, bad in (
+            ("incomplete", json.dumps({"ok": True, "key": "only"})),
+            ("not_ok", json.dumps(dict(key_doc, ok=False))),
+            ("old_schema", json.dumps({"cas_key": "a", "cas_restore_prefix": "b", "git_key": "c", "git_restore_prefix": "d"})),
+            ("not_json", "pion-cas-linux-key"),
+        ):
+            bad_pionc = mock_pionc(os.path.join(tmp, f"tc-bad-{name}"), key=bad)
+            rb = restore(tmp, ws6, {"pionc": bad_pionc, "cc": "none-not"})
+            check(f"delegate.{name}_falls_back", rb.proc.returncode == 0 and rb.out.get("key-source") == "builtin", rb.log)
+
+    # Shared CAS/git trees for the save tests (ws is read-only for sections 7-12)
     def seed_cache(base):
         cas = os.path.join(base, "cas")
         git = os.path.join(base, "git")
@@ -3255,147 +3570,153 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
         r = restore(tmp, ws, {"pionc": pionc, "cas-dir": cas, "git-dir": git, "cc": "none"}, **env_extra)
         return r, cas, git
 
-    # 7. PR runs never save (and never pack)
-    r7, cas7, git7 = restore_for_save(os.path.join(tmp, "s7"))
-    s7 = Run(tmp, "save", save_env(r7, GITHUB_REF="refs/pull/12/merge"))
-    check("pr.rc", s7.proc.returncode == 0, s7.log)
-    check("pr.skip", s7.out.get("save-cas") == "false" and s7.out.get("save-git") == "false", s7.out)
-    check("pr.reason", "refs/pull/12/merge" in s7.out.get("skip-reason", ""), s7.out)
-    check("pr.no_pack", os.path.exists(os.path.join(cas7, "ssa_tmp", "s")), "pack ran on PR")
-    s7b = Run(tmp, "save", save_env(r7, GITHUB_REF="refs/pull/12/merge"), {"save-on-pr": "true"})
-    check("pr.save_on_pr", s7b.out.get("save-cas") == "true", s7b.out)
+    def sec_7_8_9():
+        # 7. PR runs never save (and never pack)
+        r7, cas7, git7 = restore_for_save(os.path.join(tmp, "s7"))
+        s7 = Run(tmp, "save", save_env(r7, GITHUB_REF="refs/pull/12/merge"))
+        check("pr.rc", s7.proc.returncode == 0, s7.log)
+        check("pr.skip", s7.out.get("save-cas") == "false" and s7.out.get("save-git") == "false", s7.out)
+        check("pr.reason", "refs/pull/12/merge" in s7.out.get("skip-reason", ""), s7.out)
+        check("pr.no_pack", os.path.exists(os.path.join(cas7, "ssa_tmp", "s")), "pack ran on PR")
+        s7b = Run(tmp, "save", save_env(r7, GITHUB_REF="refs/pull/12/merge"), {"save-on-pr": "true"})
+        check("pr.save_on_pr", s7b.out.get("save-cas") == "true", s7b.out)
 
-    # 8. Over budget: 1000 + 180 - 1150 = 30 s < 35 s reserve
-    r8, cas8, _ = restore_for_save(os.path.join(tmp, "s8"))
-    s8 = Run(tmp, "save", save_env(r8, PION_SETUP_NOW="1150"))
-    check("budget.skip", s8.out.get("save-cas") == "false" and "budget" in s8.out.get("skip-reason", ""), s8.out)
-    check("budget.no_pack", os.path.exists(os.path.join(cas8, "pins", "p")), "pack ran over budget")
-    # Without JOB_START_EPOCH the restore step's PION_SETUP_START_EPOCH is the budget origin
-    r8b, _, _ = restore_for_save(os.path.join(tmp, "s8b"), PION_SETUP_NOW="2000")
-    e8b = {k: v for k, v in save_env(r8b, PION_SETUP_NOW="2060").items() if k != "JOB_START_EPOCH"}
-    s8b = Run(tmp, "save", e8b)
-    check("budget.start_fallback_saves", s8b.out.get("save-cas") == "true" and "restore step" in s8b.log, (s8b.out, s8b.log))
-    s8c = Run(tmp, "save", dict(e8b, PION_SETUP_NOW="2170"))
-    check("budget.start_fallback_over_budget", s8c.out.get("save-cas") == "false" and "budget" in s8c.out.get("skip-reason", ""), s8c.out)
-    s8d = Run(tmp, "save", {k: v for k, v in e8b.items() if k != "PION_SETUP_START_EPOCH"})
-    check("budget.no_epoch_warns_and_skips", s8d.out.get("save-cas") == "false" and "::warning" in s8d.log, (s8d.out, s8d.log))
+        # 8. Over budget: 1000 + 180 - 1150 = 30 s < 35 s reserve
+        r8, cas8, _ = restore_for_save(os.path.join(tmp, "s8"))
+        s8 = Run(tmp, "save", save_env(r8, PION_SETUP_NOW="1150"))
+        check("budget.skip", s8.out.get("save-cas") == "false" and "budget" in s8.out.get("skip-reason", ""), s8.out)
+        check("budget.no_pack", os.path.exists(os.path.join(cas8, "pins", "p")), "pack ran over budget")
+        # Without JOB_START_EPOCH the restore step's PION_SETUP_START_EPOCH is the budget origin
+        r8b, _, _ = restore_for_save(os.path.join(tmp, "s8b"), PION_SETUP_NOW="2000")
+        e8b = {k: v for k, v in save_env(r8b, PION_SETUP_NOW="2060").items() if k != "JOB_START_EPOCH"}
+        s8b = Run(tmp, "save", e8b)
+        check("budget.start_fallback_saves", s8b.out.get("save-cas") == "true" and "restore step" in s8b.log, (s8b.out, s8b.log))
+        s8c = Run(tmp, "save", dict(e8b, PION_SETUP_NOW="2170"))
+        check("budget.start_fallback_over_budget", s8c.out.get("save-cas") == "false" and "budget" in s8c.out.get("skip-reason", ""), s8c.out)
+        s8d = Run(tmp, "save", {k: v for k, v in e8b.items() if k != "PION_SETUP_START_EPOCH"})
+        check("budget.no_epoch_warns_and_skips", s8d.out.get("save-cas") == "false" and "::warning" in s8d.log, (s8d.out, s8d.log))
 
-    # 9. Missing keys (no restore in this job) fail closed
-    s9 = Run(tmp, "save", {"JOB_START_EPOCH": "1000", "PION_SETUP_NOW": "1010"})
-    check("nokey.fail_closed", s9.proc.returncode == 1 and "mode: restore" in s9.log, s9.log)
-    s9b = Run(tmp, "save", save_env(r8, PION_SETUP_CAS_KEY=""))
-    check("nokey.empty_cas_key", s9b.proc.returncode == 1, s9b.log)
+        # 9. Missing keys (no restore in this job) fail closed
+        s9 = Run(tmp, "save", {"JOB_START_EPOCH": "1000", "PION_SETUP_NOW": "1010"})
+        check("nokey.fail_closed", s9.proc.returncode == 1 and "mode: restore" in s9.log, s9.log)
+        s9b = Run(tmp, "save", save_env(r8, PION_SETUP_CAS_KEY=""))
+        check("nokey.empty_cas_key", s9b.proc.returncode == 1, s9b.log)
 
-    # 10. Default branch: built-in pack keeps ssa/ and live buckets, drops transient state
-    r10, cas10, git10 = restore_for_save(os.path.join(tmp, "s10"))
-    s10 = Run(tmp, "save", save_env(r10))
-    check("pack.rc", s10.proc.returncode == 0, s10.log)
-    check("pack.save", s10.out.get("save-cas") == "true" and s10.out.get("save-git") == "true", s10.out)
-    check("pack.outputs", s10.out.get("cas-dir") == cas10 and s10.out.get("git-key") == r10.out.get("git-key"), s10.out)
-    for rel in ("ssa/unit.ssa", "obj/a.o", "testbin/t1", "testmeta/m.tsv", "bin/b1", "index.tsv"):
-        check(f"pack.keeps.cas/{rel}", os.path.exists(os.path.join(cas10, rel)), rel)
-    for rel in ("pins", "ssa_tmp", "ws_stage", "priv_obj", "inflight", ".pion_ld.1.2", ".pion_ws.3.4", ".reaping.5", "obj/a.o.tmp.77", "git/repos", "git/trash", "git/repos-v2"):
-        check(f"pack.drops.cas/{rel}", not os.path.lexists(os.path.join(cas10, rel)), rel)
-    for rel in ("checkouts/c/f", "checkouts/c/src/keep.tmp.1", "sparse/s/f", "pins/x.pin"):
-        check(f"pack.keeps.git/{rel}", os.path.exists(os.path.join(git10, rel)), rel)
-    for rel in ("repos", "repos-v2", "trash", "checkouts/c.tmp.1", "top.tmp.9"):
-        check(f"pack.drops.git/{rel}", not os.path.lexists(os.path.join(git10, rel)), rel)
-    check("pack.report_bytes", '"before_bytes"' in s10.log and '"after_bytes"' in s10.log and '"source": "builtin"' in s10.log, s10.log)
+    def sec_10():
+        # 10. Default branch: built-in pack keeps ssa/ and live buckets, drops transient state
+        r10, cas10, git10 = restore_for_save(os.path.join(tmp, "s10"))
+        s10 = Run(tmp, "save", save_env(r10))
+        check("pack.rc", s10.proc.returncode == 0, s10.log)
+        check("pack.save", s10.out.get("save-cas") == "true" and s10.out.get("save-git") == "true", s10.out)
+        check("pack.outputs", s10.out.get("cas-dir") == cas10 and s10.out.get("git-key") == r10.out.get("git-key"), s10.out)
+        for rel in ("ssa/unit.ssa", "obj/a.o", "testbin/t1", "testmeta/m.tsv", "bin/b1", "index.tsv"):
+            check(f"pack.keeps.cas/{rel}", os.path.exists(os.path.join(cas10, rel)), rel)
+        for rel in ("pins", "ssa_tmp", "ws_stage", "priv_obj", "inflight", ".pion_ld.1.2", ".pion_ws.3.4", ".reaping.5", "obj/a.o.tmp.77", "git/repos", "git/trash", "git/repos-v2"):
+            check(f"pack.drops.cas/{rel}", not os.path.lexists(os.path.join(cas10, rel)), rel)
+        for rel in ("checkouts/c/f", "checkouts/c/src/keep.tmp.1", "sparse/s/f", "pins/x.pin"):
+            check(f"pack.keeps.git/{rel}", os.path.exists(os.path.join(git10, rel)), rel)
+        for rel in ("repos", "repos-v2", "trash", "checkouts/c.tmp.1", "top.tmp.9"):
+            check(f"pack.drops.git/{rel}", not os.path.lexists(os.path.join(git10, rel)), rel)
+        check("pack.report_bytes", '"before_bytes"' in s10.log and '"after_bytes"' in s10.log and '"source": "builtin"' in s10.log, s10.log)
 
-    # 10b. Optional drops + LRU eviction by mtime
-    r10b, cas10b, _ = restore_for_save(os.path.join(tmp, "s10b"))
-    for i, mt in enumerate((100, 300, 200)):
-        write(os.path.join(cas10b, "obj", f"big{i}.o"), b"\0" * (600 * 1024), mtime=mt)
-    write(os.path.join(cas10b, "ssa", "unit.syms"), b"f 0 main\n")
-    write(os.path.join(cas10b, "ssa", "unit.reach"), b"reach\n")
-    write(os.path.join(cas10b, "ssa", "unit.reach.tmp.7"), b"tmp\n")
-    write(os.path.join(cas10b, "testbin", "obj.o"), b"obj\n")
-    write(os.path.join(cas10b, "testbin", "obj.reach"), b"reach\n")
-    write(os.path.join(cas10b, "testbin", "uctmp_deadbeef.o"), b"tmp\n")
-    write(os.path.join(cas10b, "testbin", "obj.o.tmp.8"), b"tmp\n")
-    s10b = Run(tmp, "save", save_env(r10b), {"drop-ssa": "true", "drop-testbin": "true", "drop-bin": "true", "max-mb": "1"})
-    check("lru.rc", s10b.proc.returncode == 0, s10b.log)
-    ssa10b = sorted(os.listdir(os.path.join(cas10b, "ssa"))) if os.path.isdir(os.path.join(cas10b, "ssa")) else []
-    check("lru.drop_ssa_keeps_syms_and_reach", ssa10b == ["unit.reach", "unit.syms"], ssa10b)
-    tb10b = sorted(os.listdir(os.path.join(cas10b, "testbin"))) if os.path.isdir(os.path.join(cas10b, "testbin")) else []
-    check("lru.drop_testbin_keeps_obj_and_reach", tb10b == ["obj.o", "obj.reach"], tb10b)
-    check("lru.drop_testbin_keeps_testmeta", os.path.isfile(os.path.join(cas10b, "testmeta", "m.tsv")), "testmeta dropped")
-    check("lru.drop_bin", not os.path.exists(os.path.join(cas10b, "bin")), "bin kept")
-    check("lru.evicts_oldest", not os.path.exists(os.path.join(cas10b, "obj", "big0.o")) and not os.path.exists(os.path.join(cas10b, "obj", "big2.o")), os.listdir(os.path.join(cas10b, "obj")))
-    check("lru.keeps_newest", os.path.exists(os.path.join(cas10b, "obj", "big1.o")), os.listdir(os.path.join(cas10b, "obj")))
-    s10c = Run(tmp, "save", save_env(r10b), {"max-mb": "-1"})
-    check("lru.bad_max_mb", s10c.proc.returncode == 1, s10c.log)
+        # 10b. Optional drops + LRU eviction by mtime
+        r10b, cas10b, _ = restore_for_save(os.path.join(tmp, "s10b"))
+        for i, mt in enumerate((100, 300, 200)):
+            write(os.path.join(cas10b, "obj", f"big{i}.o"), b"\0" * (600 * 1024), mtime=mt)
+        write(os.path.join(cas10b, "ssa", "unit.syms"), b"f 0 main\n")
+        write(os.path.join(cas10b, "ssa", "unit.reach"), b"reach\n")
+        write(os.path.join(cas10b, "ssa", "unit.reach.tmp.7"), b"tmp\n")
+        write(os.path.join(cas10b, "testbin", "obj.o"), b"obj\n")
+        write(os.path.join(cas10b, "testbin", "obj.reach"), b"reach\n")
+        write(os.path.join(cas10b, "testbin", "uctmp_deadbeef.o"), b"tmp\n")
+        write(os.path.join(cas10b, "testbin", "obj.o.tmp.8"), b"tmp\n")
+        s10b = Run(tmp, "save", save_env(r10b), {"drop-ssa": "true", "drop-testbin": "true", "drop-bin": "true", "max-mb": "1"})
+        check("lru.rc", s10b.proc.returncode == 0, s10b.log)
+        ssa10b = sorted(os.listdir(os.path.join(cas10b, "ssa"))) if os.path.isdir(os.path.join(cas10b, "ssa")) else []
+        check("lru.drop_ssa_keeps_syms_and_reach", ssa10b == ["unit.reach", "unit.syms"], ssa10b)
+        tb10b = sorted(os.listdir(os.path.join(cas10b, "testbin"))) if os.path.isdir(os.path.join(cas10b, "testbin")) else []
+        check("lru.drop_testbin_keeps_obj_and_reach", tb10b == ["obj.o", "obj.reach"], tb10b)
+        check("lru.drop_testbin_keeps_testmeta", os.path.isfile(os.path.join(cas10b, "testmeta", "m.tsv")), "testmeta dropped")
+        check("lru.drop_bin", not os.path.exists(os.path.join(cas10b, "bin")), "bin kept")
+        check("lru.evicts_oldest", not os.path.exists(os.path.join(cas10b, "obj", "big0.o")) and not os.path.exists(os.path.join(cas10b, "obj", "big2.o")), os.listdir(os.path.join(cas10b, "obj")))
+        check("lru.keeps_newest", os.path.exists(os.path.join(cas10b, "obj", "big1.o")), os.listdir(os.path.join(cas10b, "obj")))
+        s10c = Run(tmp, "save", save_env(r10b), {"max-mb": "-1"})
+        check("lru.bad_max_mb", s10c.proc.returncode == 1, s10c.log)
 
-    # 11. Hit guards
-    r11, _, _ = restore_for_save(os.path.join(tmp, "s11"))
-    s11 = Run(tmp, "save", save_env(r11, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"))
-    check("hit.both_skip", s11.out.get("save-cas") == "false" and s11.out.get("save-git") == "false" and "exact cache hit" in s11.out.get("skip-reason", ""), s11.out)
-    s11b = Run(tmp, "save", save_env(r11, PION_SETUP_CAS_HIT="false", PION_SETUP_GIT_HIT="true"))
-    check("hit.git_only_hit", s11b.out.get("save-cas") == "true" and s11b.out.get("save-git") == "false", s11b.out)
-    # 11c. No git dependencies: an empty (or transient-only) git cache dir is never saved
-    r11c, cas11c, git11c = restore_for_save(os.path.join(tmp, "s11c"))
-    shutil.rmtree(git11c)
-    write(os.path.join(git11c, "repos-v2", "r2"))  # dropped by the pack, leaving no regular file
-    s11c = Run(tmp, "save", save_env(r11c))
-    check("emptygit.rc", s11c.proc.returncode == 0, s11c.log)
-    check("emptygit.skip_git", s11c.out.get("save-cas") == "true" and s11c.out.get("save-git") == "false" and s11c.out.get("skip-reason") == "", s11c.out)
-    check("emptygit.log", "git cache dir empty; skipping git cache save" in s11c.log, s11c.log)
-    shutil.rmtree(git11c)
-    s11d = Run(tmp, "save", save_env(r11c))
-    check("emptygit.missing_dir", s11d.proc.returncode == 0 and s11d.out.get("save-git") == "false" and s11d.out.get("save-cas") == "true", (s11d.out, s11d.log))
-    s11e = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
-    check("emptygit.cas_hit_reason", s11e.out.get("save-cas") == "false" and s11e.out.get("save-git") == "false" and "git cache dir empty" in s11e.out.get("skip-reason", ""), s11e.out)
-    check("emptygit.cas_hit_no_pack", "setup-pion: pack" not in s11e.log, s11e.log)
-    write(os.path.join(git11c, "repos-v2", "r2"))  # transient only: empty once packed
-    s11g = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
-    check("emptygit.cas_hit_transient_packs", "setup-pion: pack" in s11g.log and not os.path.lexists(os.path.join(git11c, "repos-v2")), s11g.log)
-    check("emptygit.cas_hit_transient_reason", s11g.out.get("save-cas") == "false" and s11g.out.get("save-git") == "false" and s11g.out.get("skip-reason") == "exact CAS hit and git cache dir empty", s11g.out)
-    write(os.path.join(git11c, "checkouts", "c", "f"))
-    s11f = Run(tmp, "save", save_env(r11c))
-    check("emptygit.nonempty_saves", s11f.out.get("save-git") == "true" and "git cache dir empty" not in s11f.log, (s11f.out, s11f.log))
-    rh = Run(tmp, "record-hits", {"PION_SETUP_CAS_HIT_RAW": "true", "PION_SETUP_GIT_HIT_RAW": ""})
-    check("hit.record", rh.genv_kv.get("PION_SETUP_CAS_HIT") == "true" and rh.genv_kv.get("PION_SETUP_GIT_HIT") == "false", rh.genv_kv)
+    def sec_11():
+        # 11. Hit guards
+        r11, _, _ = restore_for_save(os.path.join(tmp, "s11"))
+        s11 = Run(tmp, "save", save_env(r11, PION_SETUP_CAS_HIT="true", PION_SETUP_GIT_HIT="true"))
+        check("hit.both_skip", s11.out.get("save-cas") == "false" and s11.out.get("save-git") == "false" and "exact cache hit" in s11.out.get("skip-reason", ""), s11.out)
+        s11b = Run(tmp, "save", save_env(r11, PION_SETUP_CAS_HIT="false", PION_SETUP_GIT_HIT="true"))
+        check("hit.git_only_hit", s11b.out.get("save-cas") == "true" and s11b.out.get("save-git") == "false", s11b.out)
+        # 11c. No git dependencies: an empty (or transient-only) git cache dir is never saved
+        r11c, cas11c, git11c = restore_for_save(os.path.join(tmp, "s11c"))
+        shutil.rmtree(git11c)
+        write(os.path.join(git11c, "repos-v2", "r2"))  # dropped by the pack, leaving no regular file
+        s11c = Run(tmp, "save", save_env(r11c))
+        check("emptygit.rc", s11c.proc.returncode == 0, s11c.log)
+        check("emptygit.skip_git", s11c.out.get("save-cas") == "true" and s11c.out.get("save-git") == "false" and s11c.out.get("skip-reason") == "", s11c.out)
+        check("emptygit.log", "git cache dir empty; skipping git cache save" in s11c.log, s11c.log)
+        shutil.rmtree(git11c)
+        s11d = Run(tmp, "save", save_env(r11c))
+        check("emptygit.missing_dir", s11d.proc.returncode == 0 and s11d.out.get("save-git") == "false" and s11d.out.get("save-cas") == "true", (s11d.out, s11d.log))
+        s11e = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
+        check("emptygit.cas_hit_reason", s11e.out.get("save-cas") == "false" and s11e.out.get("save-git") == "false" and "git cache dir empty" in s11e.out.get("skip-reason", ""), s11e.out)
+        check("emptygit.cas_hit_no_pack", "setup-pion: pack" not in s11e.log, s11e.log)
+        write(os.path.join(git11c, "repos-v2", "r2"))  # transient only: empty once packed
+        s11g = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
+        check("emptygit.cas_hit_transient_packs", "setup-pion: pack" in s11g.log and not os.path.lexists(os.path.join(git11c, "repos-v2")), s11g.log)
+        check("emptygit.cas_hit_transient_reason", s11g.out.get("save-cas") == "false" and s11g.out.get("save-git") == "false" and s11g.out.get("skip-reason") == "exact CAS hit and git cache dir empty", s11g.out)
+        write(os.path.join(git11c, "checkouts", "c", "f"))
+        s11f = Run(tmp, "save", save_env(r11c))
+        check("emptygit.nonempty_saves", s11f.out.get("save-git") == "true" and "git cache dir empty" not in s11f.log, (s11f.out, s11f.log))
+        rh = Run(tmp, "record-hits", {"PION_SETUP_CAS_HIT_RAW": "true", "PION_SETUP_GIT_HIT_RAW": ""})
+        check("hit.record", rh.genv_kv.get("PION_SETUP_CAS_HIT") == "true" and rh.genv_kv.get("PION_SETUP_GIT_HIT") == "false", rh.genv_kv)
 
-    # 12. Delegation to `pionc cache pack-ci --json`
-    pack_log = os.path.join(tmp, "pack.log")
-    pack_pionc = mock_pionc(os.path.join(tmp, "tc-pack"), key=json.dumps(key_doc), log=pack_log)
-    r12, cas12, git12 = restore_for_save(os.path.join(tmp, "s12"), pionc=pack_pionc)
-    s12 = Run(tmp, "save", save_env(r12), {"drop-ssa": "true", "drop-testbin": "true", "max-mb": "64"})
-    check("packci.rc", s12.proc.returncode == 0, s12.log)
-    calls = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
-    check(
-        "packci.argv",
-        calls and calls[-1] == ["cache", "pack-ci", "--cache-dir", cas12, "--git-dir", git12, "--locks", "pion.lock,pkgs/a/pion.lock", "--drop-ssa", "--drop-testbin", "--max-mb", "64", "--json"],
-        calls,
-    )
-    check("packci.no_builtin", os.path.exists(os.path.join(cas12, "ssa_tmp", "s")), "built-in pack also ran")
-    # 12a. `working-set: true` passes the restore step's time as `--used-since`
-    r12w, cas12w, git12w = restore_for_save(os.path.join(tmp, "s12w"), pionc=pack_pionc, PION_SETUP_NOW="1005")
-    check("workingset.restore_epoch", r12w.genv_kv.get("PION_SETUP_RESTORE_EPOCH") == "1005", r12w.genv_kv)
-    s12w = Run(tmp, "save", save_env(r12w), {"working-set": "true"})
-    calls_w = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
-    check(
-        "workingset.argv",
-        s12w.proc.returncode == 0 and calls_w and calls_w[-1] == ["cache", "pack-ci", "--cache-dir", cas12w, "--git-dir", git12w, "--locks", "pion.lock,pkgs/a/pion.lock", "--used-since", "1005", "--json"],
-        calls_w,
-    )
-    s12d = Run(tmp, "save", save_env(r12w))
-    calls_d = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
-    check("workingset.off_by_default", s12d.proc.returncode == 0 and calls_d and "--used-since" not in calls_d[-1], calls_d)
-    check("packci.source", '"source": "pionc"' in s12.log, s12.log)
-    for name, kw in (("rc", {"pack_rc": 1}), ("not_ok", {"pack_ok": False})):
-        fail_pionc = mock_pionc(os.path.join(tmp, f"tc-packfail-{name}"), key=json.dumps(key_doc), **kw)
-        r12b, cas12b, _ = restore_for_save(os.path.join(tmp, f"s12b-{name}"), pionc=fail_pionc)
-        s12b = Run(tmp, "save", save_env(r12b))
-        check(f"packci.{name}_falls_back", s12b.proc.returncode == 0 and not os.path.exists(os.path.join(cas12b, "ssa_tmp")) and os.path.exists(os.path.join(cas12b, "ssa", "unit.ssa")), s12b.log)
-    # 12c. The built-in fallback never guesses a working set from file times
-    r12c, cas12c, _ = restore_for_save(os.path.join(tmp, "s12c"))
-    s12c = Run(tmp, "save", save_env(r12c), {"working-set": "true"})
-    check(
-        "workingset.builtin_keeps_all",
-        s12c.proc.returncode == 0 and "built-in pack keeps the whole CAS" in s12c.log and os.path.exists(os.path.join(cas12c, "obj", "a.o")) and os.path.exists(os.path.join(cas12c, "ssa", "unit.ssa")),
-        s12c.log,
-    )
+    def sec_12():
+        # 12. Delegation to `pionc cache pack-ci --json`
+        pack_log = os.path.join(tmp, "pack.log")
+        pack_pionc = mock_pionc(os.path.join(tmp, "tc-pack"), key=json.dumps(key_doc), log=pack_log)
+        r12, cas12, git12 = restore_for_save(os.path.join(tmp, "s12"), pionc=pack_pionc)
+        s12 = Run(tmp, "save", save_env(r12), {"drop-ssa": "true", "drop-testbin": "true", "max-mb": "64"})
+        check("packci.rc", s12.proc.returncode == 0, s12.log)
+        calls = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
+        check(
+            "packci.argv",
+            calls and calls[-1] == ["cache", "pack-ci", "--cache-dir", cas12, "--git-dir", git12, "--locks", "pion.lock,pkgs/a/pion.lock", "--drop-ssa", "--drop-testbin", "--max-mb", "64", "--json"],
+            calls,
+        )
+        check("packci.no_builtin", os.path.exists(os.path.join(cas12, "ssa_tmp", "s")), "built-in pack also ran")
+        # 12a. `working-set: true` passes the restore step's time as `--used-since`
+        r12w, cas12w, git12w = restore_for_save(os.path.join(tmp, "s12w"), pionc=pack_pionc, PION_SETUP_NOW="1005")
+        check("workingset.restore_epoch", r12w.genv_kv.get("PION_SETUP_RESTORE_EPOCH") == "1005", r12w.genv_kv)
+        s12w = Run(tmp, "save", save_env(r12w), {"working-set": "true"})
+        calls_w = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
+        check(
+            "workingset.argv",
+            s12w.proc.returncode == 0 and calls_w and calls_w[-1] == ["cache", "pack-ci", "--cache-dir", cas12w, "--git-dir", git12w, "--locks", "pion.lock,pkgs/a/pion.lock", "--used-since", "1005", "--json"],
+            calls_w,
+        )
+        s12d = Run(tmp, "save", save_env(r12w))
+        calls_d = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
+        check("workingset.off_by_default", s12d.proc.returncode == 0 and calls_d and "--used-since" not in calls_d[-1], calls_d)
+        check("packci.source", '"source": "pionc"' in s12.log, s12.log)
+        for name, kw in (("rc", {"pack_rc": 1}), ("not_ok", {"pack_ok": False})):
+            fail_pionc = mock_pionc(os.path.join(tmp, f"tc-packfail-{name}"), key=json.dumps(key_doc), **kw)
+            r12b, cas12b, _ = restore_for_save(os.path.join(tmp, f"s12b-{name}"), pionc=fail_pionc)
+            s12b = Run(tmp, "save", save_env(r12b))
+            check(f"packci.{name}_falls_back", s12b.proc.returncode == 0 and not os.path.exists(os.path.join(cas12b, "ssa_tmp")) and os.path.exists(os.path.join(cas12b, "ssa", "unit.ssa")), s12b.log)
+        # 12c. The built-in fallback never guesses a working set from file times
+        r12c, cas12c, _ = restore_for_save(os.path.join(tmp, "s12c"))
+        s12c = Run(tmp, "save", save_env(r12c), {"working-set": "true"})
+        check(
+            "workingset.builtin_keeps_all",
+            s12c.proc.returncode == 0 and "built-in pack keeps the whole CAS" in s12c.log and os.path.exists(os.path.join(cas12c, "obj", "a.o")) and os.path.exists(os.path.join(cas12c, "ssa", "unit.ssa")),
+            s12c.log,
+        )
+
+    return (sec_1_to_5, sec_6, sec_7_8_9, sec_10, sec_11, sec_12)
 
 
 def shim_section(tmp, ws, old_pionc, empty_path):
@@ -3534,12 +3855,15 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
             shim_section(tmp, ws, old_pionc, empty_path)
         real_pionc_section(tmp)
         finish()
-    t_logic = time.time()
-    logic_sections(tmp, ws, old_pionc, rt, empty_path)
-    t_host = time.time()
-    shim_section(tmp, ws, old_pionc, empty_path)
-    real_pionc_section(tmp)
-    print(f"[TIME] logic sections 1-12: {t_host - t_logic:.1f}s, host sections 13-14: {time.time() - t_host:.1f}s")
+    t_sections = time.time()
+    sec_tasks = logic_sections(tmp, ws, old_pionc, rt, empty_path)
+    parallel(
+        *sec_tasks,
+        lambda: shim_section(tmp, ws, old_pionc, empty_path),
+        lambda: real_pionc_section(tmp),
+        width=4,
+    )
+    print(f"[TIME] sections 1-14 (parallel): {time.time() - t_sections:.1f}s")
 
     # 15. Per-commit prebuilt toolchains: publish, fetch, status (pure Python, no real pionc: the
     # E2E runs with PION_TEST_REAL_PIONC skip it; the lint step and the Windows E2E run it)
