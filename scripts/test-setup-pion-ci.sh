@@ -18,6 +18,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 exec python3 - "$ROOT/.github/actions/setup-pion/setup-pion-ci.py" "$ROOT/scripts/ci-toolchain.py" <<'PYEOF'
+import ctypes
 import hashlib
 import http.server
 import io
@@ -608,16 +609,30 @@ with open(os.path.join(ROOT, "calls.log"), "a") as f:
     f.write("%s|qbe=%s|rt=%s|cas=%s\n" % (" ".join(sys.argv[1:]), os.environ.get("PION_QBE", ""),
                                          os.environ.get("PION_RT_LIB", ""), os.environ.get("PION_CACHE_DIR", "")))
 PIDDIR = os.environ.get("SETUP_PION_TEST_PIDDIR") or ROOT  # outlives the fetch's staging directory
+def _win_ctime(handle=None):
+    if os.name != "nt":
+        return None
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.argtypes, k.GetCurrentProcess.restype = [], ctypes.c_void_p
+    k.GetProcessTimes.argtypes, k.GetProcessTimes.restype = [ctypes.c_void_p] * 5, ctypes.c_int
+    h = ctypes.c_void_p(k.GetCurrentProcess() if handle is None else int(handle))
+    ct, et, kt, ut = ((ctypes.c_uint32 * 2)() for _ in range(4))
+    return ((int(ct[1]) << 32) | int(ct[0])) if k.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)) else None
+def _write_pid(path, pid, handle=None):
+    ct = _win_ctime(handle)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        f.write("%d %d" % (pid, ct) if ct is not None else str(pid))
+    os.replace(tmp, path)
 if MODE == "hang":
-    with open(os.path.join(PIDDIR, "hang.pid"), "w") as f:
-        f.write(str(os.getpid()))
+    _write_pid(os.path.join(PIDDIR, "hang.pid"), os.getpid())
     time.sleep(60)
     sys.exit(0)
 if MODE == "orphan":
     import subprocess
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=sys.stdout, stderr=sys.stderr)
-    with open(os.path.join(PIDDIR, "orphan.pid"), "w") as f:
-        f.write(str(child.pid))
+    _write_pid(os.path.join(PIDDIR, "orphan.pid"), child.pid, int(child._handle) if os.name == "nt" else None)
     sys.exit(0)
 if MODE == "envdump":
     with open(os.path.join(ROOT, "child-env.json"), "w") as f:
@@ -729,11 +744,78 @@ def commit_pkg(rev, plat=None, top_rev=None, top_plat=None, manifest="same", **k
     return toolchain_pkg(top, plat=plat, manifest=m, **kw)
 
 
-def alive(pid):
-    """Whether process `pid` still runs (for the kill-the-whole-tree checks)."""
+_WIN_K32 = None
+_WIN_K32_LOCK = threading.Lock()
+
+
+def _win_k32():
+    global _WIN_K32
+    with _WIN_K32_LOCK:
+        if _WIN_K32 is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetProcessTimes.argtypes = [ctypes.c_void_p] * 5
+            k32.GetProcessTimes.restype = ctypes.c_int
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            _WIN_K32 = k32
+        return _WIN_K32
+
+
+def win_handle_ctime(handle):
+    """64-bit Windows process creation FILETIME for `handle` (or current process when None)."""
+    if not WIN:
+        return None
+    k32 = _win_k32()
+    h = ctypes.c_void_p(k32.GetCurrentProcess() if handle is None else int(handle))
+    ct, et, kt, ut = ((ctypes.c_uint32 * 2)() for _ in range(4))
+    if not k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+        return None
+    return (int(ct[1]) << 32) | int(ct[0])
+
+
+def read_pid_file(path):
+    """Read `<pid>` or `<pid> <ctime>` from `path`, returning `(pid, ctime)` or None."""
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    parts = raw.split()
+    return int(parts[0]), (int(parts[1]) if len(parts) > 1 else None)
+
+
+def alive(pid, ctime=None):
+    """Whether process `pid` (optionally pinned to its Windows creation FILETIME `ctime`) still runs."""
+    if isinstance(pid, tuple):
+        pid, ctime = pid
     if WIN:
-        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
-        return str(pid) in r.stdout
+        k32 = _win_k32()
+        h = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = ctypes.get_last_error()
+            if err == 5 and ctime is None:  # ERROR_ACCESS_DENIED without creation time: fall back
+                r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+                return str(pid) in r.stdout
+            return False
+        try:
+            code = ctypes.c_uint32(0)
+            if not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)) or code.value != 259:
+                return False
+            if ctime is not None:
+                actual = win_handle_ctime(h)
+                if actual is not None and actual != ctime:
+                    return False
+            return True
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -770,13 +852,13 @@ def until_reached(name, run, reached, first):
         d = min(d * 2, UNTIL_REACHED_CAP_S)
 
 
-def gone_within(pid, seconds=5.0):
+def gone_within(proc_id, seconds=5.0):
     end = time.time() + seconds
     while time.time() < end:
-        if not alive(pid):
+        if not alive(proc_id):
             return True
         time.sleep(0.1)
-    return not alive(pid)
+    return not alive(proc_id)
 
 
 def toolchain_tarball(top, run_rc=0, extra=None, skip=(), files=True):
@@ -1204,7 +1286,7 @@ time.sleep(60)
     script2 = os.path.join(tmp, "slow-spawn.py")
     pidf = os.path.join(tmp, "slow-spawn.pid")
     write(script2, (r"""
-import importlib.util, sys, time
+import importlib.util, os, sys, time
 spec = importlib.util.spec_from_file_location("sp", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -1215,7 +1297,18 @@ def slow(argv, **kw):
     # A hung CreateProcess / fork, until the deadline has been reported.
     print("RELEASED_BY_REPORT" if reported.wait(20) else "RELEASED_BY_CAP", flush=True)
     p = real(argv, **kw)
-    open(sys.argv[2], "w").write(str(p.pid))
+    ct = None
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetProcessTimes.argtypes, k.GetProcessTimes.restype = [ctypes.c_void_p] * 5, ctypes.c_int
+        a, b, c, d = ((ctypes.c_uint32 * 2)() for _ in range(4))
+        if k.GetProcessTimes(ctypes.c_void_p(int(p._handle)), ctypes.byref(a), ctypes.byref(b), ctypes.byref(c), ctypes.byref(d)):
+            ct = (int(a[1]) << 32) | int(a[0])
+    tmp_p = sys.argv[2] + ".tmp"
+    with open(tmp_p, "w") as f:
+        f.write("%d %d" % (p.pid, ct) if ct is not None else str(p.pid))
+    os.replace(tmp_p, sys.argv[2])
     return p
 m.popen_group = slow
 t0 = time.time()
@@ -1234,7 +1327,7 @@ time.sleep(60)
     r2 = subprocess.run([sys.executable, script2, SCRIPT, pidf], capture_output=True, text=True, timeout=60)
     miss2 = re.search(r"MISS ([0-9.]+)", r2.stdout)
     check("tc.watchdog.report_not_held_by_stuck_spawn", miss2 is not None and "RELEASED_BY_REPORT" in r2.stdout, r2.stdout + r2.stderr)
-    cpid = int(open(pidf).read()) if os.path.exists(pidf) else None
+    cpid = read_pid_file(pidf)
     check("tc.watchdog.late_child_killed", cpid is None or gone_within(cpid), f"child {cpid} of a creation that finished after the deadline survived")
 
 
@@ -1508,6 +1601,31 @@ def reuse_tests(tmp, mock):
           and all(mock.blob(n) == b for n, b in want_files.items()), (r.stdout, r.stderr, children))
 
 
+def alive_identity_tests(tmp):
+    """Self-tests for read_pid_file() and alive()/gone_within() process identity checks."""
+    d = os.path.join(tmp, "alive-id")
+    os.makedirs(d, exist_ok=True)
+    p_only = os.path.join(d, "pid_only.pid")
+    p_both = os.path.join(d, "pid_ctime.pid")
+    p_empty = os.path.join(d, "empty.pid")
+    write(p_only, b"12345")
+    write(p_both, b"12345 9876543210")
+    write(p_empty, b"")
+    check("tc.alive_id.read_pid_only", read_pid_file(p_only) == (12345, None), read_pid_file(p_only))
+    check("tc.alive_id.read_pid_ctime", read_pid_file(p_both) == (12345, 9876543210), read_pid_file(p_both))
+    check("tc.alive_id.read_missing", read_pid_file(os.path.join(d, "missing.pid")) is None, "expected None")
+    check("tc.alive_id.read_empty", read_pid_file(p_empty) is None, read_pid_file(p_empty))
+    self_ct = win_handle_ctime(None) if WIN else None
+    check("tc.alive_id.self_alive", alive(os.getpid(), self_ct), (os.getpid(), self_ct))
+    if WIN:
+        check("tc.alive_id.win_ctime_valid", self_ct is not None and self_ct > 0, self_ct)
+        check("tc.alive_id.win_reused_pid_not_alive", self_ct is not None and not alive(os.getpid(), self_ct + 1), (os.getpid(), self_ct))
+    p = subprocess.Popen([PY, "-c", "pass"])
+    ct = win_handle_ctime(int(p._handle)) if WIN else None
+    p.wait()
+    check("tc.alive_id.exited_child_gone", gone_within((p.pid, ct), 5.0), (p.pid, ct))
+
+
 def toolchain_tests(tmp):
     """The groups wait on timeouts most of the time: they run side by side, each against its own
     mock servers, so the section costs about its longest group. WIN_SUBSET (PION_SETUP_TEST_ONLY=
@@ -1520,6 +1638,7 @@ def toolchain_tests(tmp):
         gate_tests(tmp)
     head_rev_tests(tmp)
     remove_tree_tests(tmp)
+    alive_identity_tests(tmp)
     guard_tests(tmp)
     # Nothing in this section may run git (the Windows job has none on PATH): a `git` that fails
     # and leaves calls.log goes first on every child's PATH; at the end it must never have run.
@@ -1824,7 +1943,7 @@ def publisher_tests(tmp, mock):
         ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", str(d)],
                         extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
         pid_file = os.path.join(piddir, "hang.pid")
-        return ph, time.time() - t0, int(open(pid_file).read()) if os.path.exists(pid_file) else None
+        return ph, time.time() - t0, read_pid_file(pid_file)
 
     res, dh = until_reached("tc.run.hung_selftest", hung_selftest, lambda r: r[2] is not None, 4)
     if res is not None:
@@ -1957,7 +2076,7 @@ def hung_build_test(tmp, _shared_mock, deadline_s=6):
                                 env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
                                 capture_output=True, text=True, timeout=d + 60)
             pid_file = os.path.join(hang_dir, "hang.pid")
-            return hb, time.time() - t0, pid_file, int(open(pid_file).read()) if os.path.exists(pid_file) else None
+            return hb, time.time() - t0, pid_file, read_pid_file(pid_file)
 
         res, dl = until_reached("tc.stage.hung_build", attempt, lambda r: r[3] is not None, deadline_s)
         if res is None:
@@ -2493,7 +2612,7 @@ def fetch_tests(tmp, mock):
     parallel(*(case_fn(*c) for c in cases), *(() if WIN_SUBSET else (version_only,)), width=8)
     for mode in ("hang", "orphan"):
         pid_file = os.path.join(piddir, mode + ".pid")
-        pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
+        pid = read_pid_file(pid_file)
         check(f"tc.miss.{mode}_selftest.stand_in_started", pid is not None, os.listdir(piddir))
         check(f"tc.miss.{mode}_selftest.tree_killed", pid is not None and gone_within(pid), f"{mode}: pid {pid} still running")
 
