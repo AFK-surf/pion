@@ -49,7 +49,8 @@ if [ "${1:-}" = "--group" ]; then
       for TPKG in examples/text_stats $STD_UNIT; do
         _rc=0
         if [ "$TPKG" = "examples/text_stats" ]; then
-          TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG") || _rc=$?
+          # PION_VERIFY_MONO_CANON=1: cross-unit shared-function ABI check (SPEC.md).
+          TEST_OUT=$(PION_STRICT_STUB=1 PION_VERIFY_MONO_CANON=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG") || _rc=$?
         elif [ "$TPKG" = "std/tls" ] || [ "$TPKG" = "std/fetch" ]; then
           TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --json "$ROOT_DIR/$TPKG") || _rc=$?
         else
@@ -254,7 +255,7 @@ if [ "${1:-}" = "--group" ]; then
         exit 1
       fi
       # Flagship: HTTPS + SSE + SQLite WAL + dyn Handler + std/regex + worker pool.
-      STATION_OUT=$("$PIONC2" test --deps --json "$ROOT_DIR/examples/pion_station")
+      STATION_OUT=$(PION_VERIFY_MONO_CANON=1 "$PIONC2" test --deps --json "$ROOT_DIR/examples/pion_station")
       printf 'pionc2 test --json examples/pion_station -> %s\n' "$STATION_OUT"
       if ! printf '%s' "$STATION_OUT" | grep -q '"ok":true' || ! printf '%s' "$STATION_OUT" | grep -q '"failed":0'; then
         echo "FAIL: pionc2 test --json examples/pion_station failed" >&2
