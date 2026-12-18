@@ -78,8 +78,8 @@ if command -v node >/dev/null 2>&1; then
     [ "$WOUT" = "$EXP" ] || fail "wasm32 $MODE output '$WOUT'"
   done
   if grep '\$pion_rc_inc_mask' "$TMP_DIR/w_release.ssa" >/dev/null; then fail "wasm32 must not call \$pion_rc_inc_mask"; fi
-  # Wasm32 retains a borrowed override at its load: `adopt_name` leaves slot 0 out.
-  for SPEC in 'Arg__short 1835133' 'Arg__adopt_name 1835134'; do
+  # Wasm32 keeps the borrowed override in the mask too, as native does.
+  for SPEC in 'Arg__short 1835133' 'Arg__adopt_name 1835135'; do
     set -- $SPEC
     WBODY="$(fn_body "$TMP_DIR/w_release.ssa" "\$pion_m_$1")"
     printf '%s\n' "$WBODY" | grep -qE '^ blit %p0, %t[0-9]+, 176$' || fail "wasm32 $1: no memory.copy blit"
@@ -87,7 +87,7 @@ if command -v node >/dev/null 2>&1; then
   done
   # A 4-slot pure clone keeps the Wasm32 box call.
   QBODY="$(fn_body "$TMP_DIR/w_release.ssa" '$pion_fn_quad_clone')"
-  printf '%s\n' "$QBODY" | grep -q 'w_box4' || fail "wasm32 quad_clone: no 4-slot box call"
+  printf '%s\n' "$QBODY" | grep -q 'call \$__pion_rtw2_box4(' || fail "wasm32 quad_clone: no 4-slot box call"
   if printf '%s\n' "$QBODY" | grep -q 'rc_inc_mask\|blit'; then fail "wasm32 quad_clone must keep the box call"; fi
   "$PIONC" run --target wasm32 --profile=alloc,rc --profile-out "$TMP_DIR/w_prof.json" "$SRC" >/dev/null 2>&1 ||
     fail "wasm32 --profile=alloc,rc run failed"

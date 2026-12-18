@@ -2353,7 +2353,7 @@ fn pir_emit_heap_struct_moving(
   let vals : Array[String] = []
   let drop_tys : Array[Ty] = []
   let deferred_inc : Array[Int] = []
-  let batch_inc = !g.target_wasm && !g.prof_sites && g.live_tparams.length() == 0 && n_fields >= 2
+  let batch_inc = !g.prof_sites && g.live_tparams.length() == 0 && n_fields >= 2
   // Struct update `T::{ ..b, f: v }`: slots that read the same field of `b` are
   // copied raw after the allocation (one `memcpy` / Wasm32 `memory.copy` from
   // `PIR_STRUCT_MEMCPY_MIN` slots) and retained by the batched mask; only the
@@ -2419,28 +2419,17 @@ fn pir_emit_heap_struct_moving(
   }
   let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, drop_tys, 0)
   let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
-  let drop_arg = if !g.target_wasm || tp_names.length() > 0 {
+  let wasm_meta = if g.target_wasm && tp_names.length() == 0 && ub.length() == 0 { qbe_slots_box_meta(g, 4, n_fields, obj_slots) } else { -1 }
+  let drop_arg = if wasm_meta >= 0 {
+    QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
+  } else if !g.target_wasm || tp_names.length() > 0 {
     qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
   } else {
     let d = qbe_slot_drop_arg(g, obj_slots)
     QbeWideDropArg::{ tag_flags: d.tag_flags, drop_val: d.drop_val, tail_words: [] }
   }
   let obj = qbe_tmp(g)
-  if g.target_wasm &&
-    tp_names.length() == 0 &&
-    drop_arg.tail_words.length() == 0 &&
-    ub.length() == 0 &&
-    (n_fields == 2 || n_fields == 3 || n_fields == 4) {
-    let lslots : Array[String] = []
-    i = 0
-    while i < n_fields {
-      lslots.push(qbe_as_l(g, qval(vals[i], sinfo.field_tys[i])))
-      i = i + 1
-    }
-    qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
-    return qval(obj, ty)
-  }
-  let meta = if ub.length() == 0 { qbe_box_meta(g, 4, n_fields, drop_arg) } else { -1 }
+  let meta = if wasm_meta >= 0 { wasm_meta } else if ub.length() == 0 { qbe_box_meta(g, 4, n_fields, drop_arg) } else { -1 }
   if meta >= 0 {
     let lslots : Array[String] = []
     let mut rc_mask = 0

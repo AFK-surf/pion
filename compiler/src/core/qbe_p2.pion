@@ -1670,10 +1670,6 @@ fn qbe_new_for_target_name(
     need_w_box2: false,
     need_w_box3: false,
     need_w_box4: false,
-    need_w_clo1: false,
-    need_w_clo2: false,
-    need_w_clo3: false,
-    need_w_clo4: false,
     need_w_arr_ep1: false,
     need_w_arr_ep4: false,
     need_w_arr_ep8: false,
@@ -6403,6 +6399,15 @@ fn qbe_box_dyn(g : QbeGen, v : QbeVal, trait_name : String) -> QbeVal {
       qbe_prof_site_suffix(g, "alloc:dyn_trait"),
     )
   } else {
+    let rty = subst_ty(v.ty, g.cur_type_subst)
+    let meta = match rty {
+      TParam(_) => -1
+      _ => qbe_slots_box_meta(g, 4, 2, if qbe_is_obj_ty(g, rty) { [0] } else { [] })
+    }
+    if meta >= 0 {
+      qbe_emit_box_call(g, box_r, meta, [data_l, vt_sym])
+      return qval(box_r, TDynTrait(c_trait))
+    }
     g.need_drop_dyn = true
     qbe_emit(g, box_r + " =l call $pion_alloc_uninit(w 16, w 4, l $pion_drop_dyn)")
   }
@@ -6762,13 +6767,14 @@ fn qbe_wasm_helper_sym(g : QbeGen, base : String) -> String {
 }
 
 ///|
-/// Native compact constructor `$pion_box<n>` (SPEC.md §4.2): the `meta` word
+/// Compact constructor `$pion_box<n>` (SPEC.md §4.2): the `meta` word
 /// `tag | drop_mask << 4` of an `n`-slot (1..5) object whose drop is none or a
 /// constant slot mask, to which callers add `rc_mask << 9`; `-1` keeps
-/// `$pion_alloc_uninit` + stores (Wasm32, `--profile` sites, ops tables,
-/// type-parameter masks, tail words).
+/// `$pion_alloc_uninit` + stores (native `--profile` sites, ops tables,
+/// type-parameter masks, tail words). Wasm32 callers pass slot lists through
+/// `qbe_slots_box_meta`, since their `qbe_slot_drop_arg` names a drop function.
 fn qbe_box_meta(g : QbeGen, tag : Int, n : Int, d : QbeWideDropArg) -> Int {
-  if g.target_wasm || g.prof_sites || n < 1 || n > 5 || d.tail_words.length() > 0 {
+  if g.prof_sites || n < 1 || n > 5 || d.tail_words.length() > 0 {
     return -1
   }
   if d.tag_flags == 0 {
@@ -6791,20 +6797,124 @@ fn qbe_box_meta(g : QbeGen, tag : Int, n : Int, d : QbeWideDropArg) -> Int {
 ///|
 /// `qbe_box_meta` of a boxed tuple of `tys` (`qbe_alloc_sret_tuple_box`'s drop).
 fn qbe_tuple_box_meta(g : QbeGen, tys : Array[Ty]) -> Int {
-  if g.target_wasm || tys.length() > 5 { return -1 }
+  if tys.length() > 5 { return -1 }
   let (slots, tps, _) = qbe_collect_slot_drops(g, tys, 0)
-  if tps.length() > 0 { -1 } else { qbe_box_meta(g, 4, tys.length(), qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, slots))) }
+  if tps.length() > 0 {
+    -1
+  } else if g.target_wasm {
+    qbe_slots_box_meta(g, 4, tys.length(), slots)
+  } else {
+    qbe_box_meta(g, 4, tys.length(), qbe_wide_drop_from_narrow(qbe_slot_drop_arg(g, slots)))
+  }
+}
+
+///|
+/// `qbe_box_meta` of an `n`-slot object that drops the RC slots `slots`
+/// (registers no drop function).
+fn qbe_slots_box_meta(g : QbeGen, tag : Int, n : Int, slots : Array[Int]) -> Int {
+  let mut dm = 0
+  for s in slots {
+    if s < 0 || s >= n { return -1 }
+    dm = dm | (1 << s)
+  }
+  let d = if dm == 0 { QbeDropArg::{ tag_flags: 0, drop_val: "0" } } else { QbeDropArg::{ tag_flags: 4096, drop_val: dm.to_string() } }
+  qbe_box_meta(g, tag, n, qbe_wide_drop_from_narrow(d))
 }
 
 ///|
 fn qbe_emit_box_call(g : QbeGen, obj : String, meta : Int, lslots : Array[String]) -> Unit {
   let sb = StringBuilder()
-  sb.write_string(obj + " =l call $pion_box" + lslots.length().to_string() + "(w " + meta.to_string())
+  // Wasm32 builds its own copy in the module under the reserved `__pion_rtw2_` prefix.
+  let sym = if g.target_wasm { " =l call $__pion_rtw2_box" } else { " =l call $pion_box" }
+  sb.write_string(obj + sym + lslots.length().to_string() + "(w " + meta.to_string())
   for v in lslots {
     sb.write_string(", l " + v)
   }
   sb.write_string(")")
   qbe_emit(g, sb.to_string())
+}
+
+///|
+/// Wasm32: each `call $pion_rc_inc(l X)` in the run of
+/// lines right before a `$__pion_rtw2_box<n>` call that stores `X` in a slot whose
+/// `rc_mask` bit is clear moves into that bit (the constructor retains `X` after
+/// its allocation, which cannot release `X`); everything else is kept as is.
+fn qbe_wasm_fold_box_retains(g : QbeGen, body : String) -> String {
+  if !g.target_wasm || g.prof_sites || body.index_of("$__pion_rtw2_box") < 0 {
+    return body
+  }
+  let lines = body.split("\n")
+  let inc_p = " call $pion_rc_inc(l "
+  let mut run_start = 0
+  let mut changed = false
+  let mut i = 0
+  while i < lines.length() {
+    let t = lines[i]
+    if t.starts_with(inc_p) && t.ends_with(")") {
+      i = i + 1
+      continue
+    }
+    let bp = t.index_of(" =l call $__pion_rtw2_box")
+    if bp > 0 && i > run_start && t.ends_with(")") && bp + 27 < t.length() - 1 {
+      let open = bp + 26
+      let args = t.slice(open + 1, t.length() - 1).split(", ")
+      let n = args.length() - 1
+      if t.code_unit_at(open - 1) - 48 == n && t.code_unit_at(open) == 40 && n >= 1 && n <= 5 && args[0].starts_with("w ") {
+        let mut meta = 0
+        let ms = args[0]
+        let mut ok = ms.length() > 2
+        let mut k = 2
+        while k < ms.length() {
+          let c = ms.code_unit_at(k)
+          if c < 48 || c > 57 { ok = false; break }
+          meta = meta * 10 + (c - 48)
+          k = k + 1
+        }
+        let mut j = run_start
+        while ok && j < i {
+          let reg = lines[j].slice(inc_p.length(), lines[j].length() - 1)
+          let mut si = 0
+          while si < n {
+            if args[si + 1] == "l " + reg && (meta & (1 << (9 + si))) == 0 {
+              meta = meta | (1 << (9 + si))
+              lines[j] = ""
+              changed = true
+              break
+            }
+            si = si + 1
+          }
+          j = j + 1
+        }
+        if ok {
+          let sb = StringBuilder()
+          sb.write_string(t.slice(0, open) + "(w " + meta.to_string())
+          let mut ai = 1
+          while ai < args.length() {
+            sb.write_string(", " + args[ai])
+            ai = ai + 1
+          }
+          sb.write_string(")")
+          lines[i] = sb.to_string()
+        }
+      }
+    }
+    i = i + 1
+    run_start = i
+  }
+  if !changed {
+    return body
+  }
+  let out = StringBuilder()
+  let mut li = 0
+  while li < lines.length() {
+    let t = lines[li]
+    if t.length() > 0 || li == lines.length() - 1 {
+      out.write_string(t)
+      if li < lines.length() - 1 { out.write_string("\n") }
+    }
+    li = li + 1
+  }
+  out.to_string()
 }
 
 ///|
@@ -6956,6 +7066,14 @@ fn qbe_emit_some(g : QbeGen, vreg : String, raw_inner_ty : Ty) -> String {
   }
   let obj = qbe_tmp(g)
   if g.target_wasm {
+    let meta = match inner_ty {
+      TParam(_) => -1
+      _ => qbe_slots_box_meta(g, 5, 2, if qbe_is_obj_ty(g, inner_ty) { [1] } else { [] })
+    }
+    if meta >= 0 {
+      qbe_emit_box_call(g, obj, meta, ["1", vreg])
+      return obj
+    }
     let drop_sym = match inner_ty {
       TParam(tn) =>
         if qbe_tp_live(g, tn) {
@@ -7027,6 +7145,14 @@ fn qbe_emit_result(
   }
   let obj = qbe_tmp(g)
   if g.target_wasm {
+    let meta = match active_ty {
+      TParam(_) => -1
+      _ => qbe_slots_box_meta(g, 5, 2, if qbe_is_obj_ty(g, active_ty) { [1] } else { [] })
+    }
+    if meta >= 0 {
+      qbe_emit_box_call(g, obj, meta, [tag.to_string(), vreg])
+      return obj
+    }
     let active_drop = if tag == 0 {
       "$pion_drop_res_ok"
     } else {

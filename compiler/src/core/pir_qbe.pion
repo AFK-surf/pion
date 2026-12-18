@@ -2408,7 +2408,6 @@ fn pir_box_tuple_values(
   let n = etys.length()
   let wasm = g.target_wasm && g.live_tparams.length() == 0 && (n == 2 || n == 3 || n == 4)
   let meta = qbe_tuple_box_meta(g, etys)
-  let wdrop = if wasm { qbe_slot_drop_arg(g, obj_slots).drop_val } else { "" }
   if wasm || meta >= 0 {
     let lslots : Array[String] = []
     let mut i = 0
@@ -2417,7 +2416,7 @@ fn pir_box_tuple_values(
       i = i + 1
     }
     let obj = qbe_tmp(g)
-    if wasm { qbe_emit_wasm_box_call(g, obj, 4, wdrop, lslots) } else { qbe_emit_box_call(g, obj, meta, lslots) }
+    if meta >= 0 { qbe_emit_box_call(g, obj, meta, lslots) } else { qbe_emit_wasm_box_call(g, obj, 4, qbe_slot_drop_arg(g, obj_slots).drop_val, lslots) }
     return qval(obj, ty)
   }
   let obj = qbe_alloc_sret_tuple_box(g, etys)
@@ -2520,7 +2519,12 @@ fn pir_emit_enum_ctor_moving(
   }
   let (obj_slots0, tp_names, tp_slots) = qbe_collect_slot_drops(g, vi.field_tys, layout.payload_slot_base)
   let obj_slots = if payload_sz == layout.payload_offset + args.length() * 8 { obj_slots0 } else { qbe_enum_payload_obj_slots(g, vi.field_tys, offs, words) }
-  let drop_arg = if !g.target_wasm || tp_names.length() > 0 {
+  let total_slots = (if layout.is_niche { 0 } else { 1 }) + args.length()
+  let mut wasm_meta = if g.target_wasm && tp_names.length() == 0 && payload_sz == total_slots * 8 { qbe_slots_box_meta(g, 5, total_slots, obj_slots) } else { -1 }
+  for w in words { if w > 0 { wasm_meta = -1 } }
+  let drop_arg = if wasm_meta >= 0 {
+    QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
+  } else if !g.target_wasm || tp_names.length() > 0 {
     qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, tp_names, tp_slots)
   } else if layout.is_niche || einfo.decl.type_params.length() > 0 {
     QbeWideDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, obj_slots), tail_words: [] }
@@ -2537,8 +2541,7 @@ fn pir_emit_enum_ctor_moving(
     QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
   }
   let obj = qbe_tmp(g)
-  let total_slots = (if layout.is_niche { 0 } else { 1 }) + args.length()
-  let mut meta = if payload_sz == total_slots * 8 { qbe_box_meta(g, 5, total_slots, drop_arg) } else { -1 }
+  let mut meta = if wasm_meta >= 0 { wasm_meta } else if !g.target_wasm && payload_sz == total_slots * 8 { qbe_box_meta(g, 5, total_slots, drop_arg) } else { -1 }
   for w in words { if w > 0 { meta = -1 } }
   if (g.target_wasm && tp_names.length() == 0 && payload_sz == total_slots * 8 && (total_slots == 2 || total_slots == 3 || total_slots == 4)) || meta >= 0 {
     let lslots : Array[String] = []
