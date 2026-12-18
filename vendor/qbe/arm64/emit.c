@@ -1414,7 +1414,7 @@ arm64_tbz_plan(Fn *fn)
 static void
 arm64_emit_jtbl(Blk *b, int id0, int far, E *e, int emit_table)
 {
-	int jtid = id0 + b->id;
+	int jtid = id0 + ((emit_table || !b->jtbl_owner) ? b->id : b->jtbl_owner->id);
 	int idx_r;
 	uint32_t jk;
 	if (rtype(b->jmp.arg) == RSlot) {
@@ -1976,7 +1976,7 @@ Body:
 			break;
 		}
 		case Jjtbl:
-			arm64_emit_jtbl(b, id0, far, e, 1);
+			arm64_emit_jtbl(b, id0, far, e, !b->jtbl_owner || far);
 			break;
 		default:
 			c = b->jmp.type - Jjf;

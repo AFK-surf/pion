@@ -3438,8 +3438,9 @@ dd_eligible(const Fn *fn, const Blk *b)
 		return 0;
 	if (b->jmp.type == Jjmp && b->s1 && tm_threads_jtbl(fn, b))
 		return 0;
-	/* Keep arm64_apple guarded-dispatch loop arms distinct for replicatedispatch. */
-	if (strcmp(T.name, "arm64_apple") == 0 && b->jmp.type == Jjmp && b->s1
+	/* Keep amd64/arm64 guarded-dispatch loop arms distinct for replicatedispatch. */
+	if ((strncmp(T.name, "amd64", 5) == 0 || strncmp(T.name, "arm64", 5) == 0)
+	&& b->jmp.type == Jjmp && b->s1
 	&& b->s1 != b && b->s1->loop > 1 && b->loop >= b->s1->loop
 	&& b->s1->npred >= 3 && !b->s1->phi && b->s1->s1 && b->s1->s2
 	&& (dd_is_guarded_jtbl(b->s1, b->s1->s1) || dd_is_guarded_jtbl(b->s1, b->s1->s2)))

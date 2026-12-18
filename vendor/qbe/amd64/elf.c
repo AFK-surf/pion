@@ -2181,7 +2181,7 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l, int emit_table)
 	l->jtbl_njtbl = b->njtbl;
 	if (!emit_table) {
 		l->has_jtbl = 2;
-		l->jtbl_owner_bid = b->id;
+		l->jtbl_owner_bid = b->jtbl_owner ? b->jtbl_owner->id : b->id;
 		return;
 	}
 
@@ -3035,7 +3035,7 @@ amd64_elf_fn(Fn *fn)
 			break;
 
 		case Jjtbl:
-			emitjtbl(b, &e, l, 1);
+			emitjtbl(b, &e, l, !b->jtbl_owner);
 			break;
 
 		default: {

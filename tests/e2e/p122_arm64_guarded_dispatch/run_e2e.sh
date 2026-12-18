@@ -1,13 +1,13 @@
 #!/bin/sh
-# P122: arm64_apple guarded jump-table dispatch copies (Opt-Track U;
+# P122: guarded jump-table dispatch copies with shared jump tables (Opt-Track U;
 # Lean: tests/lean/proofs/QbeArm64GuardedDispatch.lean).
-#   main.c replicatedispatch, after rega / simpljmp and only for arm64_apple:
+#   main.c replicatedispatch, after rega / simpljmp for amd64* and arm64*:
 #   a hot loop-internal predecessor (b->loop >= head->loop, not only a strict
 #   back edge) ending in `jmp` to a short guard block (>= 3 predecessors, no
 #   call, <= 16 instructions) of which either side is a private short jump
 #   table (one predecessor, <= 32 entries, no call, <= 16 instructions) gets
-#   the guard appended and its own copy of the table block (<= 24 copies per
-#   function).
+#   the guard appended and its own copy of the table block sharing the single
+#   jump table via jtbl_owner (<= 24 copies per function).
 # Verifies:
 #   1. gen_il.py dispatch.ssa: `guarded` / `guarded_rev` (table on either side
 #      of the guard, default, duplicate entries, per-iteration stores) go from
@@ -19,9 +19,10 @@
 #      table (6 sites); `cap31` (31 arms back to the guard) stops at the
 #      24-copy limit (1 + 24 sites); the eight `c_*` controls (call in the guard / table, > 16 instructions in
 #      the guard / table, 33 entries, a shared table, two guard predecessors,
-#      no loop) keep theirs; arm64, amd64_sysv, amd64_win, amd64_apple and
-#      rv64 keep one indirect branch per table (check_sites.py, which must
-#      reject a dropped `br`, a text/--obj mismatch and a missing function).
+#      no loop) keep theirs; amd64* and arm64* replicate dispatch sites while
+#      sharing one jump table per original table, and rv64 keeps one indirect
+#      branch per table (check_sites.py, which must reject a dropped `br`, a
+#      duplicate jump table, a text/--obj mismatch and a missing function).
 #   2. Eight QBE mutants (mk_mutants.py): six each without one condition, so
 #      exactly the control aimed at it gets copies (every control is a near
 #      miss), and MaxSites 23 / 25, which move cap31 to 24 / 26 sites.
@@ -31,10 +32,10 @@
 #      arm64_apple text and --obj on macOS ARM64 (amd64_sysv text and --obj on
 #      Linux x86-64), the driver under UBSan.
 #   4. bytecode_vm (benchmarks/v2) dev / --release prints the C program's
-#      output (on macOS ARM64 through the copied dispatch); the --release
-#      run_vm has 24 `br` sites on arm64_apple (the table and 23 copies, under
-#      the limit; text == --obj) and one
-#      indirect branch on every other target.
+#      output (through the copied dispatch on amd64* / arm64*); the --release
+#      run_vm has 24 replicated indirect branches sharing 1 jump table on
+#      amd64* / arm64* (text == --obj on arm64_apple) and one indirect branch
+#      on rv64.
 #   5. An ASan + UBSan QBE (first report fatal) replays dispatch.ssa and both
 #      bytecode_vm SSA files for six targets (text, plus --obj for arm64_apple
 #      and amd64_sysv) with output equal to out/qbe byte for byte; the
@@ -81,9 +82,9 @@ PYEOF
 check_targets "$F/dispatch.ssa" "$TMP_DIR/d" "$F/expect.txt"
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/d_sysv.o" "$F/dispatch.ssa"
 # The checker must reject tampered output.
-python3 -E - "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o" "$TMP_DIR" <<'PYEOF'
+python3 -E - "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/d.o" "$TMP_DIR/d_rv64.s" "$TMP_DIR" <<'PYEOF'
 import re, sys
-text, obj, out = open(sys.argv[1]).read(), open(sys.argv[2], 'rb').read(), sys.argv[3]
+text, obj, rv64_text, out = open(sys.argv[1]).read(), open(sys.argv[2], 'rb').read(), open(sys.argv[3]).read(), sys.argv[4]
 s = text.index('\n_guarded:\n')
 e = text.index('/* end function guarded */', s)
 body = text[s:e]
@@ -96,6 +97,18 @@ w = bytes.fromhex('20021fd6')  # br x17
 if obj.count(w) != 62:
     raise SystemExit(f'FAIL: p122 object has {obj.count(w)} `br x17` words, want 62')
 open(f'{out}/mut_c.o', 'wb').write(obj.replace(w, bytes.fromhex('1f2003d5'), 1))
+# d: non-replicated target (rv64) with extra `jr` sites in guarded.
+rs = rv64_text.index('\nguarded:\n')
+re_end = rv64_text.index('/* end function guarded */', rs)
+rbody = rv64_text[rs:re_end]
+rk = rbody.index('\tjr ')
+rline = rbody[rk:rbody.index('\n', rk) + 1]
+open(f'{out}/mut_d.s', 'w').write(rv64_text[:rs] + rbody[:rk] + rline * 5 + rbody[rk + len(rline):] + rv64_text[re_end:])
+# e: duplicate Ljt label definition in guarded on arm64_apple.
+jt_m = re.search(r'^Ljt\d+:\n', body, re.M)
+if not jt_m:
+    raise SystemExit('FAIL: p122 no Ljt label in guarded')
+open(f'{out}/mut_e.s', 'w').write(text[:s] + body[:jt_m.start()] + jt_m.group(0) + 'Ljt999999:\n' + body[jt_m.end():] + text[e:])
 PYEOF
 rejects() { # $1 label, $2 text the report must contain, then the checker arguments
   label=$1
@@ -112,8 +125,9 @@ rejects() { # $1 label, $2 text the report must contain, then the checker argume
 rejects dropped-br "guarded has 4 indirect branches, want 5" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_a.s"
 rejects missing "function guarded_rev not found" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_b.s"
 rejects obj-br "guarded has 4 br words, text has 5" "$F/expect.txt" arm64_apple "$TMP_DIR/d_arm64_apple.s" "$TMP_DIR/mut_c.o"
-rejects other-target "guarded has 5 indirect branches, want 1" "$F/expect.txt" arm64 "$TMP_DIR/d_arm64_apple.s"
-echo "p122 site checker rejects 4 mutations"
+rejects other-target "guarded has 5 indirect branches, want 1" "$F/expect.txt" rv64 "$TMP_DIR/mut_d.s"
+rejects dup-jtbl "guarded has 2 jump tables, want 1" "$F/expect.txt" arm64_apple "$TMP_DIR/mut_e.s"
+echo "p122 site checker rejects 5 mutations"
 
 # Sanitized QBE objects (2 and 5); reuse prebuilt $PION_QBE_SAN_DIR when available.
 SAN=""

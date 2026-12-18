@@ -266,6 +266,7 @@ replicatedispatch(Fn *fn)
 		clone->s1 = table->s1;
 		clone->jtbl = table->jtbl;
 		clone->njtbl = table->njtbl;
+		clone->jtbl_owner = table;
 		clone->loop = table->loop;
 		clone->link = b->link;
 		b->link = clone;
@@ -284,8 +285,22 @@ replicatedispatch(Fn *fn)
 		if (other != table)
 			other->npred++;
 	}
-	if (sites)
+	if (sites) {
 		fillcfg(fn);
+		for (n=0; n<fn->nblk; n++) {
+			Blk *o;
+			b = fn->rpo[n];
+			o = b->jtbl_owner;
+			if (!o || (o->id < fn->nblk && fn->rpo[o->id] == o))
+				continue;
+			/* Original owner became unreachable: promote b to own the table
+			 * and repoint remaining clones of o to b. */
+			b->jtbl_owner = 0;
+			for (uint k=n+1; k<fn->nblk; k++)
+				if (fn->rpo[k]->jtbl_owner == o)
+					fn->rpo[k]->jtbl_owner = b;
+		}
+	}
 }
 
 /* Counted-loop expansion. A single-block loop whose only phi is an integer
@@ -852,7 +867,7 @@ func(Fn *fn)
 	simpljmp(fn);
 	fillcfg(fn);
 	compact_spill_slots(fn);
-	if (strcmp(T.name, "arm64_apple") == 0)
+	if (strncmp(T.name, "amd64", 5) == 0 || strncmp(T.name, "arm64", 5) == 0)
 		replicatedispatch(fn);
 	assert(fn->rpo[0] == fn->start);
 	for (n=0;; n++)

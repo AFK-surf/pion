@@ -2566,7 +2566,7 @@ me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
 		/* adr x17, .+16 */
 		emit_u32(0x10000091u);
 	} else {
-		me_add_adrfixup(e, text_pos(), b->id);
+		me_add_adrfixup(e, text_pos(), b->jtbl_owner ? b->jtbl_owner->id : b->id);
 		emit_u32(0x10000011u); /* adr x17, placeholder */
 	}
 	/* ldrsw x16, [x17, w<idx>, uxtw #2] */
@@ -3082,29 +3082,32 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			break;
 		}
 		case Jjtbl: {
-			me_emit_jtbl_dispatch(b, &e, 1);
-			uint32_t tbl_base = text_pos();
-			jtbl_base[b->id] = tbl_base;
-			jtbl_has_base[b->id] = 1;
-			if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
-				Sec *ts = &M.secs[M.cur_text_sec];
-				if (ts->n_elf_maps + 2 > ts->cap_elf_maps) {
-					ts->cap_elf_maps = ts->cap_elf_maps ? ts->cap_elf_maps * 2 : 8;
-					if (ts->cap_elf_maps < ts->n_elf_maps + 2)
-						ts->cap_elf_maps = ts->n_elf_maps + 2;
-					ts->elf_maps = realloc(ts->elf_maps, ts->cap_elf_maps * sizeof *ts->elf_maps);
-					if (!ts->elf_maps)
-						die("out of memory");
+			int is_owner = !b->jtbl_owner || far;
+			me_emit_jtbl_dispatch(b, &e, is_owner);
+			if (is_owner) {
+				uint32_t tbl_base = text_pos();
+				jtbl_base[b->id] = tbl_base;
+				jtbl_has_base[b->id] = 1;
+				if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
+					Sec *ts = &M.secs[M.cur_text_sec];
+					if (ts->n_elf_maps + 2 > ts->cap_elf_maps) {
+						ts->cap_elf_maps = ts->cap_elf_maps ? ts->cap_elf_maps * 2 : 8;
+						if (ts->cap_elf_maps < ts->n_elf_maps + 2)
+							ts->cap_elf_maps = ts->n_elf_maps + 2;
+						ts->elf_maps = realloc(ts->elf_maps, ts->cap_elf_maps * sizeof *ts->elf_maps);
+						if (!ts->elf_maps)
+							die("out of memory");
+					}
+					ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ tbl_base, 1 };
 				}
-				ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ tbl_base, 1 };
-			}
-			for (uint32_t jk = 0; jk < b->njtbl; jk++) {
-				me_add_jtfixup(&e, text_pos(), tbl_base, b->jtbl[jk]->id);
-				emit_u32(0);
-			}
-			if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
-				Sec *ts = &M.secs[M.cur_text_sec];
-				ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ text_pos(), 0 };
+				for (uint32_t jk = 0; jk < b->njtbl; jk++) {
+					me_add_jtfixup(&e, text_pos(), tbl_base, b->jtbl[jk]->id);
+					emit_u32(0);
+				}
+				if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
+					Sec *ts = &M.secs[M.cur_text_sec];
+					ts->elf_maps[ts->n_elf_maps++] = (ElfMapSym){ text_pos(), 0 };
+				}
 			}
 			break;
 		}

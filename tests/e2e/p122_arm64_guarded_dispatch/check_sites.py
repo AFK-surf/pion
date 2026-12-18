@@ -2,11 +2,12 @@
 """Count indirect dispatch branches per function in QBE output.
 
 usage: check_sites.py EXPECT TARGET FILE.s [FILE.o]
-EXPECT lines: `<function> <tables> <arm64_apple sites>`. On arm64_apple every
-function must have exactly its listed number of `br` sites; on every other
-target exactly one indirect branch per jump table (replicatedispatch is
-arm64_apple only). With FILE.o (arm64_apple `--obj` Mach-O), the number of
-`br xN` words in each function's __text range must equal the text count.
+EXPECT lines: `<function> <tables> <replicated sites>`. On amd64* and arm64*
+every function must have exactly its listed number of replicated indirect
+branch sites while emitting only `<tables>` jump tables (shared via
+jtbl_owner); on rv64 exactly one indirect branch per jump table. With FILE.o
+(arm64_apple `--obj` Mach-O), the number of `br xN` words in each function's
+__text range must equal the text count.
 Functions of FILE.s missing from EXPECT are not checked.
 """
 import re
@@ -90,14 +91,19 @@ def check(expect_path, target, asm, obj=None):
         expect[name] = (int(tables), int(sites))
     fns = functions(open(asm).read())
     pat = re.compile(BR[target], re.M)
+    jt_pat = re.compile(r'^\.?Ljt\d+:$', re.M)
+    replicated = target.startswith('arm64') or target.startswith('amd64')
     counts = {}
     for name, (tables, sites) in expect.items():
         if name not in fns:
             fail(f'{target}: function {name} not found in {asm}')
         got = len(pat.findall(fns[name]))
-        want = sites if target == 'arm64_apple' else tables
+        want = sites if replicated else tables
         if got != want:
             fail(f'{target}: {name} has {got} indirect branches, want {want}')
+        got_jt = len(jt_pat.findall(fns[name]))
+        if got_jt != tables:
+            fail(f'{target}: {name} has {got_jt} jump tables, want {tables}')
         counts[name] = got
     if obj is not None:
         if target != 'arm64_apple':

@@ -92,20 +92,26 @@ def parse_asm(path, names):
         if m is None:
             die(f'{path}: no function {name}')
         hits = list(ASM.finditer(m.group(1)))
-        if len(hits) != 1 or m.group(1).count('\tjmpq *') != 1:
+        if len(hits) < 1 or len(hits) != m.group(1).count('\tjmpq *'):
             die(f'{path}: {name}: {len(hits)} recognized dispatches, {m.group(1).count("jmpq *")} indirect jumps')
-        h = hits[0]
-        if h['cmp'] not in R32 or h['idx'] not in R64:
-            die(f'{path}: {name}: unexpected registers {h.groupdict()}')
-        if h['src'] is not None and h['src'] != h['cmp']:
-            die(f'{path}: {name}: normalizes {h["src"]}, compares {h["cmp"]}')
-        # The dispatch block up to the compare.
-        block = re.split(r'^(?:\S+:|\t(?:j|ret).*)\n', m.group(1)[:h.start('n')], flags=re.M)[-1].split('\n')[:-1]
-        reg = R32.index(h['cmp'])
-        last = next((ln for ln in reversed(block) if reg in att_writes(ln)), None)
-        selfcopy = last is not None and att_selfcopy(last, reg)
-        res[name] = (int(h['n']), R32.index(h['cmp']), h['src'] is not None, R64.index(h['idx']), h['slot'] is not None,
-                     selfcopy)
+        first = None
+        for h in hits:
+            if h['cmp'] not in R32 or h['idx'] not in R64:
+                die(f'{path}: {name}: unexpected registers {h.groupdict()}')
+            if h['src'] is not None and h['src'] != h['cmp']:
+                die(f'{path}: {name}: normalizes {h["src"]}, compares {h["cmp"]}')
+            # The dispatch block up to the compare.
+            block = re.split(r'^(?:\S+:|\t(?:j|ret).*)\n', m.group(1)[:h.start('n')], flags=re.M)[-1].split('\n')[:-1]
+            reg = R32.index(h['cmp'])
+            last = next((ln for ln in reversed(block) if reg in att_writes(ln)), None)
+            selfcopy = last is not None and att_selfcopy(last, reg)
+            cur = (int(h['n']), R32.index(h['cmp']), h['src'] is not None, R64.index(h['idx']), h['slot'] is not None,
+                   selfcopy)
+            if first is None:
+                first = cur
+            elif cur != first:
+                die(f'{path}: {name}: inconsistent replicated dispatches {first} vs {cur}')
+        res[name] = first
     return res
 
 
@@ -187,10 +193,12 @@ def insn(c, p):
 
 
 def decode(path, name, code, value):
-    """(instruction starts -> decoded, block starts, dispatch matches)
+    """(instruction starts -> decoded, block starts, dispatch matches, table ranges)
 
     Every branch and table target must be an instruction of the function."""
     ins, leaders, targets, hits, p, skip = {}, {0}, set(), {}, 0, None
+    tables = {}
+    shared_refs = []
     while p < len(code):
         h = OBJ.match(code, p)
         if h is not None and h.end() not in hits:
@@ -209,20 +217,29 @@ def decode(path, name, code, value):
             leaders.add(end)
         p = end
         if skip is not None and p == skip[0]:
-            # The inline table, 4-byte aligned in the section.
+            # The inline table, 4-byte aligned in the section, is emitted only
+            # for the owner block; replicated clones point lea to the owner's table.
             table = (value + p + 3 & ~3) - value
-            p = table + 4 * skip[1]
-            if p > len(code):
-                die(f'{path}: {name}: compares against {skip[1]} entries, the table runs past the function')
             base = skip[2].end('ldisp') + struct.unpack('<i', skip[2]['ldisp'])[0]
-            if base != table:
-                die(f'{path}: {name}: lea addresses {base:#x}, the table is at {table:#x}')
-            for k in range(skip[1]):
-                targets.add(table + struct.unpack_from('<i', code, table + 4 * k)[0])
+            if base == table:
+                tbl_end = table + 4 * skip[1]
+                if tbl_end > len(code):
+                    die(f'{path}: {name}: compares against {skip[1]} entries, the table runs past the function')
+                tables[table] = (tbl_end, skip[1])
+                for k in range(skip[1]):
+                    targets.add(table + struct.unpack_from('<i', code, table + 4 * k)[0])
+                p = tbl_end
+            else:
+                shared_refs.append((base, table, skip[1]))
             skip = None
+    for base, table, n_ents in shared_refs:
+        if base not in tables:
+            die(f'{path}: {name}: lea addresses {base:#x}, the table is at {table:#x}')
+        if tables[base][1] != n_ents:
+            die(f'{path}: {name}: shared dispatch compares against {n_ents} entries, table has {tables[base][1]}')
     if not targets <= ins.keys():
         die(f'{path}: {name}: jump target {min(targets - ins.keys()):#x} is no instruction')
-    return ins, leaders | targets, list(hits.values())
+    return ins, leaders | targets, list(hits.values()), [(t, end) for t, (end, _) in tables.items()]
 
 
 def writes(c, p, opcode, modrm, rex):
@@ -358,47 +375,55 @@ def parse_obj(path, names):
         if not size:
             die(f'{path}: {name} has no size')
         code = d[secs[shndx][4] + value:secs[shndx][4] + value + size]
-        ins, leaders, hits = decode(path, name, code, value)
-        if len(hits) != 1:
+        ins, leaders, hits, table_ranges = decode(path, name, code, value)
+        if len(hits) < 1:
             die(f'{path}: {name}: {len(hits)} recognized dispatches')
-        h = hits[0]
-        n, cmod = entries(h), h['cmod'] or h['cmodw']
-        reg = cmod[0] & 7 if cmod else 0
-        reg |= 8 if h['crex'] else 0
-        sib = h['sib'][0]
-        if sib >> 6 != 2 or sib & 7 != 3:
-            die(f'{path}: {name}: table load SIB {sib:#x}')
-        idx = (sib >> 3 & 7) | (8 if h['irex'] == b'\x4f' else 0)
-        if h['norm'] is not None:
-            # movl %reg, %r10d: rm = r10 (REX.B, mod 11, rm 010), reg = compare register.
-            mod = h['nmod'][0]
-            src = (mod >> 3 & 7) | (8 if h['nrex'] == b'\x45' else 0)
-            if mod & 0xc7 != 0xc2 or src != reg:
-                die(f'{path}: {name}: unexpected normalization {h["norm"].hex()}')
-        # The definition of the compare register reaching the compare in its block.
-        cmp_at = h.start() + len(h['slot'] or b'')
-        top = max(q for q in leaders if q <= cmp_at)
-        block = sorted((p for p in ins if top <= p < cmp_at), reverse=True)
-        last = next((p for p in block if reg in writes(code, p, *ins[p][1:])), None)
-        selfcopy = False
-        if last is not None:
-            # 32-bit movl %reg, %reg (89 /r or 8b /r, mod 11).
-            _, opcode, modrm, rex = ins[last]
-            selfcopy = opcode in ((0x89,), (0x8b,)) and modrm == 0xc0 | (reg & 7) * 9 \
-                and rex in ((0x45,) if reg & 8 else (0, 0x40)) and code[last] not in LEGACY
-        if dump is not None:
-            lines = dump.get(name, {})
-            if {q for q in lines if value <= q <= value + cmp_at} != {value + p for p in ins if p <= cmp_at}:
-                die(f'{path}: {name}: objdump and the decoder disagree on instruction addresses')
-            imm = re.match(rf'cmpl?\s+\$(-?)(0x[0-9a-f]+|\d+),\s*%{R32[reg]}\b', lines[value + cmp_at])
-            if imm is None or int(imm[1] + imm[2], 0) & 0xffffffff != n:
-                die(f'{path}: {name}: compares against {n}, objdump shows {lines[value + cmp_at]!r}')
-            dlast = next((p for p in block if reg in att_writes(lines[value + p])), None)
-            if dlast != last:
-                die(f'{path}: {name}: objdump and the decoder disagree on the definition of %{R32[reg]}: {dlast} != {last}')
-            if last is not None and att_selfcopy(lines[value + last], reg) != selfcopy:
-                die(f'{path}: {name}: objdump and the decoder disagree on a self-copy')
-        res[name] = (n, reg, h['norm'] is not None, idx, h['slot'] is not None, selfcopy)
+        if len(table_ranges) != 1:
+            die(f'{path}: {name}: {len(table_ranges)} jump tables emitted, want 1')
+        first = None
+        for h in hits:
+            n, cmod = entries(h), h['cmod'] or h['cmodw']
+            reg = cmod[0] & 7 if cmod else 0
+            reg |= 8 if h['crex'] else 0
+            sib = h['sib'][0]
+            if sib >> 6 != 2 or sib & 7 != 3:
+                die(f'{path}: {name}: table load SIB {sib:#x}')
+            idx = (sib >> 3 & 7) | (8 if h['irex'] == b'\x4f' else 0)
+            if h['norm'] is not None:
+                # movl %reg, %r10d: rm = r10 (REX.B, mod 11, rm 010), reg = compare register.
+                mod = h['nmod'][0]
+                src = (mod >> 3 & 7) | (8 if h['nrex'] == b'\x45' else 0)
+                if mod & 0xc7 != 0xc2 or src != reg:
+                    die(f'{path}: {name}: unexpected normalization {h["norm"].hex()}')
+            # The definition of the compare register reaching the compare in its block.
+            cmp_at = h.start() + len(h['slot'] or b'')
+            top = max(q for q in leaders if q <= cmp_at)
+            block = sorted((p for p in ins if top <= p < cmp_at), reverse=True)
+            last = next((p for p in block if reg in writes(code, p, *ins[p][1:])), None)
+            selfcopy = False
+            if last is not None:
+                # 32-bit movl %reg, %reg (89 /r or 8b /r, mod 11).
+                _, opcode, modrm, rex = ins[last]
+                selfcopy = opcode in ((0x89,), (0x8b,)) and modrm == 0xc0 | (reg & 7) * 9 \
+                    and rex in ((0x45,) if reg & 8 else (0, 0x40)) and code[last] not in LEGACY
+            if dump is not None and not any(te <= cmp_at for _, te in table_ranges):
+                lines = dump.get(name, {})
+                if {q for q in lines if value <= q <= value + cmp_at} != {value + p for p in ins if p <= cmp_at}:
+                    die(f'{path}: {name}: objdump and the decoder disagree on instruction addresses')
+                imm = re.match(rf'cmpl?\s+\$(-?)(0x[0-9a-f]+|\d+),\s*%{R32[reg]}\b', lines[value + cmp_at])
+                if imm is None or int(imm[1] + imm[2], 0) & 0xffffffff != n:
+                    die(f'{path}: {name}: compares against {n}, objdump shows {lines[value + cmp_at]!r}')
+                dlast = next((p for p in block if reg in att_writes(lines[value + p])), None)
+                if dlast != last:
+                    die(f'{path}: {name}: objdump and the decoder disagree on the definition of %{R32[reg]}: {dlast} != {last}')
+                if last is not None and att_selfcopy(lines[value + last], reg) != selfcopy:
+                    die(f'{path}: {name}: objdump and the decoder disagree on a self-copy')
+            cur = (n, reg, h['norm'] is not None, idx, h['slot'] is not None, selfcopy)
+            if first is None:
+                first = cur
+            elif cur != first:
+                die(f'{path}: {name}: inconsistent replicated dispatches {first} vs {cur}')
+        res[name] = first
     return res
 
 
