@@ -18,6 +18,13 @@
 #      `paint` is the latter; `app2` imports the former as `rootp` and the latter
 #      as `paint`. An alias always means the package its own source imports,
 #      for struct literals, struct / enum types and enum paths.
+#   4. E159: `lg::with_lock[T]` names `paint::Reactor[Int]` (a `Mutex` and a `Map`)
+#      through `lg`'s alias in its body; `lg`, `mid` (no `paint` import) and `app`
+#      (whose `paint` is `other`) all instantiate it; in `shadow`, `lg`'s `paint` is
+#      `paint2` while `app`'s `paint` is the root package, whose canonical id is
+#      `paint` and whose own `Reactor` holds neither. Every package defines each
+#      instance with one signature returning through `%__sret`, so the linked
+#      programs print their `lock` lines whichever copy the linker keeps.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -46,6 +53,28 @@ if bad:
 names = {canon.fullmatch(pkg).group(1) for pkg in pkgs}
 if names != {'paint', 'other', 'lg'}:
     raise SystemExit(f"FAIL: p115 {label}: method symbols of packages {sorted(names)}, want lg, paint and other")
+PYEOF
+  echo "p115 $2 ok"
+}
+
+# lock_abi <ssa files dir> <label>: E159. Every `with_lock__mono_Unit` instance (main
+# `lg`, shadow `lg`) is defined by each package that instantiates it, all copies with
+# one signature returning through `%__sret`; main `lg`'s by `lg`, `mid` and `app`.
+lock_abi() {
+  python3 -E - "$1" "$2" <<'PYEOF'
+import pathlib, re, sys, collections
+label = sys.argv[2]
+defs = collections.defaultdict(list)
+for p in sorted(pathlib.Path(sys.argv[1]).rglob('*.ssa')):
+    for m in re.finditer(r'^[^\n]*?(function [^\n]*?\$(pion_pkg_\w+?_fn_with_lock__mono_Unit)\([^\n]*)$', p.read_text(), re.M):
+        defs[m.group(2)].append((p.name, m.group(1)))
+counts = sorted(len({f for f, _ in v}) for v in defs.values())
+if len(defs) != 2 or counts[0] < 2 or counts[1] < 3:
+    raise SystemExit(f"FAIL: p115 {label}: with_lock__mono_Unit copies per symbol {dict((s, len(v)) for s, v in defs.items())}, want 2 symbols, >= 2 and >= 3 packages")
+for sym, v in defs.items():
+    sigs = {sig for _, sig in v}
+    if len(sigs) != 1 or '%__sret' not in next(iter(sigs)):
+        raise SystemExit(f"FAIL: p115 {label}: {sym} ABIs differ or box: {sorted(sigs)}")
 PYEOF
   echo "p115 $2 ok"
 }
@@ -85,7 +114,7 @@ for MODE in dev release; do
   fi
   for APP in app app2; do
     OUT="$TMP_DIR/shadow_${APP}_$MODE"
-    "$PIONC" build $FLAG -o "$OUT" "$PKGS/shadow/$APP"
+    PION_KEEP_NATIVE_SSA=1 "$PIONC" build $FLAG -o "$OUT" "$PKGS/shadow/$APP"
     "$OUT" > "$OUT.txt"
     check "shadow $APP native $MODE" "$OUT.txt" "$DIR/shadow/$APP/expected.txt"
     if command -v node >/dev/null 2>&1; then
@@ -94,8 +123,9 @@ for MODE in dev release; do
       check "shadow $APP wasm32 $MODE" "$OUT.wasm.txt" "$DIR/shadow/$APP/expected.txt"
     fi
   done
+  lock_abi "$PION_CACHE_DIR" "lock abi $MODE"
 done
-# 4. `app2`'s `paint` is `paint2`: names only the root package declares are unknown.
+# 5. `app2`'s `paint` is `paint2`: names only the root package declares are unknown.
 export PION_CACHE_DIR="$TMP_DIR/cas_neg"
 mkdir -p "$PION_CACHE_DIR"
 # neg <label> <statement> <name the diagnostic must mention>

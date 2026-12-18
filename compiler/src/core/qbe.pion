@@ -521,8 +521,8 @@ fn qbe_packed_val_info_depth(
   let mut changed_pkg = false
   match t {
     TStruct(sname, sargs) =>
-      match qbe_lookup_struct_info(g, sname) {
-        Some(sinfo) => {
+      match qbe_lookup_struct_info_with_pkg(g, sname) {
+        Some((sinfo, sub_pkg)) => {
           if !sinfo.decl.is_val {
             if cache_key != "" {
               g.packed_val_cache.set(cache_key, None)
@@ -553,10 +553,9 @@ fn qbe_packed_val_info_depth(
             Some(_) => has_custom_eq = true
             None => ()
           }
-          let q_prefix = qual_prefix(sname)
-          if q_prefix != "" {
+          if sub_pkg != g.mono_pkg {
             saved_pkg = g.mono_pkg
-            g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
+            g.mono_pkg = sub_pkg
             changed_pkg = true
           }
         }
@@ -1952,7 +1951,7 @@ fn qbe_lookup_builtin_eq_impl(g : QbeGen, raw_ty : Ty) -> Option[ImplInfo] {
 ///|
 fn qbe_resolve_type(g : QbeGen, te : TypeExpr) -> Ty {
   let raw = if g.mono_pkg != "" {
-    match g.tc.imported_pkgs.get(g.mono_pkg) {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
         qualify_imported_ty(
           ipkg.name,
@@ -4391,7 +4390,12 @@ fn qbe_unify_tparams(
 }
 
 ///|
-fn qbe_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
+/// Struct info for `name`, with the `g.mono_pkg` its fields are read in (the package
+/// the declaration came from), from one lookup so the two never disagree. `name` is
+/// a canonical name (`pkg::T`, as resolved types carry): canonical ids win, and a
+/// qualifier no package has as its id falls back to the import table in scope.
+/// A name written in source goes through `qbe_resolve_source_type_name` first.
+fn qbe_lookup_struct_info_with_pkg(g : QbeGen, name : String) -> Option[(StructInfo, String)] {
   let norm_name = if starts_with_str(name, "@canon:") {
     slice_str(name, 7, name.length())
   } else {
@@ -4400,50 +4404,106 @@ fn qbe_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
   let (q_prefix, q_name) = qual_pair(norm_name)
   if q_prefix != "" && g.tc.pkg_name != "" && q_prefix == g.tc.pkg_name {
     match g.tc.structs.get(q_name) {
-      Some(si) => return Some(qbe_qualify_struct_info(g.tc.pkg_name, si))
+      Some(x) => return Some((qbe_qualify_struct_info(g.tc.pkg_name, x), ""))
       None => ()
     }
   }
   if g.mono_pkg != "" && q_prefix == "" {
-    match g.tc.imported_pkgs.get(g.mono_pkg) {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
         match ipkg.tc.structs.get(norm_name) {
-          Some(si) => return Some(qbe_qualify_struct_info(ipkg.name, si))
+          Some(x) => return Some((qbe_qualify_struct_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
       None => ()
     }
     match g.tc.structs.get(g.mono_pkg + "::" + norm_name) {
-      Some(si) => return Some(si)
+      Some(x) => return Some((x, g.mono_pkg))
       None => ()
     }
   }
   match g.tc.structs.get(norm_name) {
-    Some(si) => return Some(si)
+    Some(x) => return Some((x, qbe_norm_mono_pkg(g, q_prefix)))
     None => ()
   }
   if q_prefix != "" {
     match lookup_imported_pkg_transitive(g.tc, q_prefix) {
       Some(ipkg) =>
         match ipkg.tc.structs.get(q_name) {
-          Some(si) => return Some(qbe_qualify_struct_info(ipkg.name, si))
+          Some(x) => return Some((qbe_qualify_struct_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
           None => ()
         }
       None => ()
     }
-    if g.mono_pkg != "" {
-      match g.tc.imported_pkgs.get(g.mono_pkg) {
-        Some(mpkg) =>
-          match resolve_alias_pkg(mpkg.tc, q_prefix) {
-            Some(ipkg) =>
-              match ipkg.tc.structs.get(q_name) {
-                Some(si) => return Some(qbe_qualify_struct_info(ipkg.name, si))
-                None => ()
-              }
-            None => ()
-          }
-        None => ()
-      }
+    match qbe_resolve_pkg_in_scope(g, q_prefix) {
+      Some(ipkg) =>
+        match ipkg.tc.structs.get(q_name) {
+          Some(x) => return Some((qbe_qualify_struct_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
+          None => ()
+        }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn qbe_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
+  match qbe_lookup_struct_info_with_pkg(g, name) {
+    Some((x, _)) => Some(x)
+    None => None
+  }
+}
+
+///|
+/// Enum counterpart of `qbe_lookup_struct_info_with_pkg`, same resolution order.
+fn qbe_lookup_enum_info_with_pkg(g : QbeGen, name : String) -> Option[(EnumInfo, String)] {
+  let norm_name = if starts_with_str(name, "@canon:") {
+    slice_str(name, 7, name.length())
+  } else {
+    name
+  }
+  let (q_prefix, q_name) = qual_pair(norm_name)
+  if q_prefix != "" && g.tc.pkg_name != "" && q_prefix == g.tc.pkg_name {
+    match g.tc.enums.get(q_name) {
+      Some(x) => return Some((qbe_qualify_enum_info(g.tc.pkg_name, x), ""))
+      None => ()
+    }
+  }
+  if g.mono_pkg != "" && q_prefix == "" {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+      Some(ipkg) =>
+        match ipkg.tc.enums.get(norm_name) {
+          Some(x) => return Some((qbe_qualify_enum_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
+          None => ()
+        }
+      None => ()
+    }
+    match g.tc.enums.get(g.mono_pkg + "::" + norm_name) {
+      Some(x) => return Some((x, g.mono_pkg))
+      None => ()
+    }
+  }
+  match g.tc.enums.get(norm_name) {
+    Some(x) => return Some((x, qbe_norm_mono_pkg(g, q_prefix)))
+    None => ()
+  }
+  if q_prefix != "" {
+    match lookup_imported_pkg_transitive(g.tc, q_prefix) {
+      Some(ipkg) =>
+        match ipkg.tc.enums.get(q_name) {
+          Some(x) => return Some((qbe_qualify_enum_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
+          None => ()
+        }
+      None => ()
+    }
+    match qbe_resolve_pkg_in_scope(g, q_prefix) {
+      Some(ipkg) =>
+        match ipkg.tc.enums.get(q_name) {
+          Some(x) => return Some((qbe_qualify_enum_info(ipkg.name, x), qbe_norm_mono_pkg(g, ipkg.name)))
+          None => ()
+        }
+      None => ()
     }
   }
   None
@@ -4451,56 +4511,29 @@ fn qbe_lookup_struct_info(g : QbeGen, name : String) -> Option[StructInfo] {
 
 ///|
 fn qbe_lookup_enum_info(g : QbeGen, name : String) -> Option[EnumInfo] {
+  match qbe_lookup_enum_info_with_pkg(g, name) {
+    Some((x, _)) => Some(x)
+    None => None
+  }
+}
+
+///|
+/// A type name as written in the source of the package in scope (`alias::T`) to the
+/// name codegen keys types by (`<canonical id>::T`): an import alias of that package
+/// wins over a package whose canonical id is spelled the same, as in
+/// `resolve_type_expr`. Unqualified names and unknown qualifiers stay as written.
+fn qbe_resolve_source_type_name(g : QbeGen, name : String) -> String {
+  if starts_with_str(name, "@canon:") {
+    return slice_str(name, 7, name.length())
+  }
+  if !has_qual_sep(name) {
+    return name
+  }
   let (q_prefix, q_name) = qual_pair(name)
-  if q_prefix != "" && g.tc.pkg_name != "" && q_prefix == g.tc.pkg_name {
-    match g.tc.enums.get(q_name) {
-      Some(ei) => return Some(qbe_qualify_enum_info(g.tc.pkg_name, ei))
-      None => ()
-    }
+  match qbe_resolve_pkg_in_scope(g, q_prefix) {
+    Some(ipkg) => ipkg.name + "::" + q_name
+    None => name
   }
-  if g.mono_pkg != "" && q_prefix == "" {
-    match g.tc.imported_pkgs.get(g.mono_pkg) {
-      Some(ipkg) =>
-        match ipkg.tc.enums.get(name) {
-          Some(ei) => return Some(qbe_qualify_enum_info(ipkg.name, ei))
-          None => ()
-        }
-      None => ()
-    }
-    match g.tc.enums.get(g.mono_pkg + "::" + name) {
-      Some(ei) => return Some(ei)
-      None => ()
-    }
-  }
-  match g.tc.enums.get(name) {
-    Some(ei) => return Some(ei)
-    None => ()
-  }
-  if q_prefix != "" {
-    match lookup_imported_pkg_transitive(g.tc, q_prefix) {
-      Some(ipkg) =>
-        match ipkg.tc.enums.get(q_name) {
-          Some(ei) => return Some(qbe_qualify_enum_info(ipkg.name, ei))
-          None => ()
-        }
-      None => ()
-    }
-    if g.mono_pkg != "" {
-      match g.tc.imported_pkgs.get(g.mono_pkg) {
-        Some(mpkg) =>
-          match resolve_alias_pkg(mpkg.tc, q_prefix) {
-            Some(ipkg) =>
-              match ipkg.tc.enums.get(q_name) {
-                Some(ei) => return Some(qbe_qualify_enum_info(ipkg.name, ei))
-                None => ()
-              }
-            None => ()
-          }
-        None => ()
-      }
-    }
-  }
-  None
 }
 
 ///|
@@ -4566,19 +4599,13 @@ fn qbe_lookup_method_info_with_pkg(
         }
       None => ()
     }
-    if g.mono_pkg != "" {
-      match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-        Some(mpkg) =>
-          match resolve_alias_pkg(mpkg.tc, q_prefix) {
-            Some(ipkg) =>
-              match ipkg.tc.methods.get(sub_key) {
-                Some(mi) => return Some((qualify_fn_info(ipkg, mi), qbe_norm_mono_pkg(g, ipkg.name)))
-                None => ()
-              }
-            None => ()
-          }
-        None => ()
-      }
+    match qbe_resolve_pkg_in_scope(g, q_prefix) {
+      Some(ipkg) =>
+        match ipkg.tc.methods.get(sub_key) {
+          Some(mi) => return Some((qualify_fn_info(ipkg, mi), qbe_norm_mono_pkg(g, ipkg.name)))
+          None => ()
+        }
+      None => ()
     }
   }
   None
@@ -4599,7 +4626,7 @@ fn qbe_lookup_method_info(
 ///|
 fn qbe_lookup_const_ty(g : QbeGen, name : String) -> Option[Ty] {
   if g.mono_pkg != "" {
-    match g.tc.imported_pkgs.get(g.mono_pkg) {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
       Some(ipkg) =>
         match ipkg.tc.consts.get(name) {
           Some(cty) => return Some(qualify_imported_ty(ipkg.name, cty))
@@ -5592,13 +5619,10 @@ fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
         i = i + 1
       }
       if sargs.length() > 0 {
-        match qbe_lookup_struct_info(g, sname) {
-          Some(sinfo) => {
-            let q_prefix = qual_prefix(sname)
+        match qbe_lookup_struct_info_with_pkg(g, sname) {
+          Some((sinfo, sub_pkg)) => {
             let saved_pkg = g.mono_pkg
-            if q_prefix != "" {
-              g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-            }
+            g.mono_pkg = sub_pkg
             let mut fi = 0
             while fi < sinfo.field_tys.length() {
               if qbe_ty_has_option(g, sinfo.field_tys[fi], depth + 1) {
@@ -5623,13 +5647,10 @@ fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
         i = i + 1
       }
       if eargs.length() > 0 {
-        match qbe_lookup_enum_info(g, ename) {
-          Some(einfo) => {
-            let q_prefix = qual_prefix(ename)
+        match qbe_lookup_enum_info_with_pkg(g, ename) {
+          Some((einfo, sub_pkg)) => {
             let saved_pkg = g.mono_pkg
-            if q_prefix != "" {
-              g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-            }
+            g.mono_pkg = sub_pkg
             let mut vi = 0
             while vi < einfo.variants.length() {
               let v = einfo.variants[vi]
@@ -5661,6 +5682,8 @@ fn qbe_type_expr_has_option(g : QbeGen, te : TypeExpr, depth : Int) -> Bool {
   }
   match te {
     TyName(name, args, _) => {
+      // A written `alias::T` names the type the alias imports here.
+      let rname = qbe_resolve_source_type_name(g, name)
       if name == "Option" || name == "Result" {
         return true
       }
@@ -5672,7 +5695,7 @@ fn qbe_type_expr_has_option(g : QbeGen, te : TypeExpr, depth : Int) -> Bool {
         i = i + 1
       }
       if args.length() > 0 {
-        match qbe_lookup_struct_info(g, name) {
+        match qbe_lookup_struct_info(g, rname) {
           Some(sinfo) => {
             let mut fi = 0
             while fi < sinfo.field_tys.length() {
@@ -5684,7 +5707,7 @@ fn qbe_type_expr_has_option(g : QbeGen, te : TypeExpr, depth : Int) -> Bool {
           }
           None => ()
         }
-        match qbe_lookup_enum_info(g, name) {
+        match qbe_lookup_enum_info(g, rname) {
           Some(einfo) => {
             let mut vi = 0
             while vi < einfo.variants.length() {
@@ -5781,7 +5804,7 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
               }
               if d <= 12 {
                 let cf_opt : Option[FnInfo] = if g.mono_pkg != "" {
-                  match g.tc.imported_pkgs.get(g.mono_pkg) {
+                  match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
                     Some(ipkg) => ipkg.tc.fns.get(cname)
                     None => g.tc.fns.get(cname)
                   }
@@ -5804,12 +5827,12 @@ fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
                 let mut cf_pkg = g.mono_pkg
                 let mkey = qual + "::" + mem
                 if g.mono_pkg != "" {
-                  match g.tc.imported_pkgs.get(g.mono_pkg) {
+                  match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
                     Some(mpkg_info) =>
                       match mpkg_info.tc.methods.get(mkey) {
                         Some(mi) => cf_opt = Some(mi)
                         None =>
-                          match resolve_alias_pkg(mpkg_info.tc, qual) {
+                          match qbe_resolve_pkg_in_scope(g, qual) {
                             Some(ipkg) =>
                               match ipkg.tc.fns.get(mem) {
                                 Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
@@ -6049,13 +6072,10 @@ fn qbe_ty_has_sync_or_container(
         }
         i = i + 1
       }
-      match qbe_lookup_struct_info(g, sname) {
-        Some(sinfo) => {
-          let q_prefix = qual_prefix(sname)
+      match qbe_lookup_struct_info_with_pkg(g, sname) {
+        Some((sinfo, sub_pkg)) => {
           let saved_pkg = g.mono_pkg
-          if q_prefix != "" {
-            g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-          }
+          g.mono_pkg = sub_pkg
           let mut fi = 0
           while fi < sinfo.field_tys.length() {
             if qbe_ty_has_sync_or_container(g, sinfo.field_tys[fi], depth + 1, include_read_arr) {
@@ -6078,13 +6098,10 @@ fn qbe_ty_has_sync_or_container(
         }
         i = i + 1
       }
-      match qbe_lookup_enum_info(g, ename) {
-        Some(einfo) => {
-          let q_prefix = qual_prefix(ename)
+      match qbe_lookup_enum_info_with_pkg(g, ename) {
+        Some((einfo, sub_pkg)) => {
           let saved_pkg = g.mono_pkg
-          if q_prefix != "" {
-            g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-          }
+          g.mono_pkg = sub_pkg
           let mut vi = 0
           while vi < einfo.variants.length() {
             let v = einfo.variants[vi]
@@ -6120,6 +6137,8 @@ fn qbe_type_expr_has_sync_or_container(
   }
   match te {
     TyName(name, args, _) => {
+      // A written `alias::T` names the type the alias imports here.
+      let rname = qbe_resolve_source_type_name(g, name)
       if name == "Mutex" ||
         name == "Channel" ||
         name == "Map" ||
@@ -6134,13 +6153,10 @@ fn qbe_type_expr_has_sync_or_container(
         }
         i = i + 1
       }
-      match qbe_lookup_struct_info(g, name) {
-        Some(sinfo) => {
-          let q_prefix = qual_prefix(name)
+      match qbe_lookup_struct_info_with_pkg(g, rname) {
+        Some((sinfo, sub_pkg)) => {
           let saved_pkg = g.mono_pkg
-          if q_prefix != "" {
-            g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-          }
+          g.mono_pkg = sub_pkg
           let mut fi = 0
           while fi < sinfo.field_tys.length() {
             if qbe_ty_has_sync_or_container(g, sinfo.field_tys[fi], depth + 1, include_read_arr) {
@@ -6153,13 +6169,10 @@ fn qbe_type_expr_has_sync_or_container(
         }
         None => ()
       }
-      match qbe_lookup_enum_info(g, name) {
-        Some(einfo) => {
-          let q_prefix = qual_prefix(name)
+      match qbe_lookup_enum_info_with_pkg(g, rname) {
+        Some((einfo, sub_pkg)) => {
           let saved_pkg = g.mono_pkg
-          if q_prefix != "" {
-            g.mono_pkg = qbe_norm_mono_pkg(g, q_prefix)
-          }
+          g.mono_pkg = sub_pkg
           let mut vi = 0
           while vi < einfo.variants.length() {
             let v = einfo.variants[vi]
