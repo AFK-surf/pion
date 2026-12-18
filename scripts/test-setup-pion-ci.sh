@@ -3192,7 +3192,8 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
     check("lru.rc", s10b.proc.returncode == 0, s10b.log)
     ssa10b = sorted(os.listdir(os.path.join(cas10b, "ssa"))) if os.path.isdir(os.path.join(cas10b, "ssa")) else []
     check("lru.drop_ssa_keeps_syms", ssa10b == ["unit.syms"], ssa10b)
-    check("lru.drop_testbin", not os.path.exists(os.path.join(cas10b, "testbin")) and not os.path.exists(os.path.join(cas10b, "testmeta")), "testbin/testmeta kept")
+    check("lru.drop_testbin", not os.path.exists(os.path.join(cas10b, "testbin")), "testbin kept")
+    check("lru.drop_testbin_keeps_testmeta", os.path.isfile(os.path.join(cas10b, "testmeta", "m.tsv")), "testmeta dropped")
     check("lru.drop_bin", not os.path.exists(os.path.join(cas10b, "bin")), "bin kept")
     check("lru.evicts_oldest", not os.path.exists(os.path.join(cas10b, "obj", "big0.o")) and not os.path.exists(os.path.join(cas10b, "obj", "big2.o")), os.listdir(os.path.join(cas10b, "obj")))
     check("lru.keeps_newest", os.path.exists(os.path.join(cas10b, "obj", "big1.o")), os.listdir(os.path.join(cas10b, "obj")))

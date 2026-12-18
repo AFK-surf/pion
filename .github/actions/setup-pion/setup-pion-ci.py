@@ -596,8 +596,9 @@ def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool,
             else:
                 rm_any(ssa_dir)
         if drop_testbin:
+            # Like `pionc cache pack-ci --drop-testbin`: the tiny `testmeta/`
+            # entries stay (a later run that misses their test object rewrites them).
             rm_any(os.path.join(cas_dir, "testbin"))
-            rm_any(os.path.join(cas_dir, "testmeta"))
         if drop_bin:
             rm_any(os.path.join(cas_dir, "bin"))
         remove_transient_children(cas_dir)

@@ -13,8 +13,10 @@
 #      targets; the next native build (`--offline`, no bare repo left) and the
 #      next Wasm32 build are 100% CAS hits.
 #   3. `--drop-ssa` / `--drop-testbin` / `--drop-bin` remove those buckets and
-#      their `index.tsv` rows; `--max-mb 0` LRU-evicts every unpinned row while
-#      a live peer's pinned key survives every drop.
+#      their `index.tsv` rows while `--drop-testbin` keeps `testmeta/` (rows and
+#      files; a test object gone with `testbin/` misses and rewrites its entry),
+#      `--drop-testmeta` removes it; `--max-mb 0` LRU-evicts every unpinned row
+#      while a live peer's pinned key survives every drop.
 #   4. `--locks` keeps checkouts referenced by the lockfiles (40-hex SHA-1 and
 #      64-hex SHA-256 revs, `pion.toml` + sibling `pion.lock`), closed over
 #      the manifests of cached checkouts — monorepo `subdir`s, a diamond that
@@ -356,16 +358,34 @@ for line in open(sys.argv[1]).read().splitlines():
 PY
 }
 idx_keys | grep -q '^testbin:' || fail "no testbin rows before --drop-testbin"
+idx_keys | grep -q '^testmeta:' || fail "no testmeta rows before --drop-testbin"
+TM_BEFORE="$(ls "$CAS/testmeta" | sort)"
 OUT="$("$PIONC" cache pack-ci --json --drop-ssa --drop-testbin --drop-bin)"
 echo "pack-ci --drop-* -> $OUT"
-jassert "$OUT" 'all(x in d["removed_dirs"] for x in ("ssa","testbin","testmeta","bin")) and d["dropped_index_rows"] > 0' "drop flags"
-for b in ssa testbin testmeta bin; do
+jassert "$OUT" 'all(x in d["removed_dirs"] for x in ("ssa","testbin","bin")) and "testmeta" not in d["removed_dirs"] and d["dropped_index_rows"] > 0' "drop flags"
+for b in ssa testbin bin; do
   [ ! -e "$CAS/$b" ] || fail "--drop-* left $b/"
 done
-if idx_keys | grep -q '^testbin:\|^testmeta:\|^nativebin:\|^wasmbin:'; then fail "index still lists dropped buckets"; fi
+[ "$(ls "$CAS/testmeta" | sort)" = "$TM_BEFORE" ] || fail "--drop-testbin removed testmeta/ entries"
+if idx_keys | grep -q '^testbin:\|^nativebin:\|^wasmbin:'; then fail "index still lists dropped buckets"; fi
+[ "$(idx_keys | grep '^testmeta:' | sed 's/^testmeta://' | sort)" = "$TM_BEFORE" ] || fail "testmeta rows do not match testmeta/ after --drop-testbin"
 PR="$("$PIONC" cache prune --json)"
 jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-*"
-"$PIONC" test --json --offline "$W/app" | grep -q '"failed":0' || fail "test after --drop-testbin"
+# The kept entries name test objects that went with `testbin/`: the run misses
+# them (never a stale test list), passes and writes the entries again.
+TR="$(PION_CAS_TRACE=1 "$PIONC" test --json --offline "$W/app" 2>&1)" || { printf '%s\n' "$TR" >&2; fail "test after --drop-testbin"; }
+printf '%s\n' "$TR" | grep -q '"failed":0' || { printf '%s\n' "$TR" >&2; fail "test after --drop-testbin"; }
+if printf '%s\n' "$TR" | grep -q '^\[cas\] testmeta=.* HIT okey='; then printf '%s\n' "$TR" >&2; fail "testmeta hit a test object --drop-testbin removed"; fi
+idx_keys | grep -q '^testbin:' || fail "test after --drop-testbin wrote no testbin rows"
+OUT="$("$PIONC" cache pack-ci --json --drop-testmeta)"
+echo "pack-ci --drop-testmeta -> $OUT"
+jassert "$OUT" '"testmeta" in d["removed_dirs"] and "testbin" not in d["removed_dirs"] and d["dropped_index_rows"] > 0' "--drop-testmeta"
+[ ! -e "$CAS/testmeta" ] || fail "--drop-testmeta left testmeta/"
+idx_keys | grep -q '^testmeta:' && fail "index still lists testmeta rows after --drop-testmeta"
+idx_keys | grep -q '^testbin:' || fail "--drop-testmeta removed testbin rows"
+PR="$("$PIONC" cache prune --json)"
+jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-testmeta"
+"$PIONC" test --json --offline "$W/app" | grep -q '"failed":0' || fail "test after --drop-testmeta"
 OUT="$("$PIONC" run --offline "$W/app")"
 [ "$OUT" = "42" ] || fail "run after --drop-bin: $OUT"
 
@@ -646,6 +666,23 @@ gen8
 OUT="$(PION_CACHE_DIR="$CAS8" "$PIONC" cache pack-ci --json --drop-ssa --drop-testbin --drop-bin --used-since "$CUT8")"
 echo "pack-ci (all drop flags + --used-since, two generations) -> $OUT"
 jassert "$OUT" 'd["working_set"]["removed_entries"] > 0 and d["failed_evictions"] == 0' "two-generation working set"
+# `--drop-testbin` keeps `testmeta/`, and `--used-since` still governs it: only
+# the entries this generation used stay, each with its row (no orphan file).
+python3 - "$CAS8" "$CUT8" <<'PY' || fail "testmeta/ after --drop-testbin --used-since"
+import os, sys
+cas, cut_ms = sys.argv[1], int(sys.argv[2]) * 1000
+rows = {}
+for line in open(os.path.join(cas, "index.tsv")).read().splitlines():
+    if line.strip():
+        k, _, ms = line.split("\t")[:3]
+        rows[k] = int(ms)
+assert not os.path.exists(os.path.join(cas, "testbin")), "testbin/ kept"
+files = sorted(os.listdir(os.path.join(cas, "testmeta")))
+tm_rows = sorted(k[len("testmeta:"):] for k in rows if k.startswith("testmeta:"))
+assert files and files == tm_rows, (files, tm_rows)
+old = [k for k, ms in rows.items() if ms < cut_ms]
+assert not old, "rows older than --used-since kept: %s" % old
+PY
 obj_state() { # obj_state <cas>: name, inode, mtime, ctime, size and SHA-256 of every obj/ file
   python3 - "$1" <<'PY'
 import hashlib, os, sys
