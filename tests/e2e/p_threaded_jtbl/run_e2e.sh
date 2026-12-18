@@ -254,7 +254,8 @@ with open(os.path.join(out_dir, "interp.ssa"), "w") as f:
     f.write("\n".join(lines) + "\n")
 
 # 2. far_arm64.ssa: > 1.1 MiB function with 64-arm jtbl to force ARM64 far=1 fallback.
-# Each `storel 0x123456789abcdef1, %sink` is 5 ARM64 insns (20 bytes) with 0 SSA temps,
+# Each `storel <distinct 64-bit imm>, %sink` is 5 ARM64 insns (20 bytes) with 0 SSA
+# temps (distinct per iteration so post-rega constant-register reuse cannot fold them),
 # so 64 * 900 = 57,600 ops produces > 1.15 MiB of ARM64 code in < 0.5 s.
 flines = []
 flines.append("export function l $far_interp64(l %code, l %sink) {")
@@ -274,8 +275,9 @@ for i in range(64):
     flines.append(f"  %pc{i} =l add %pc, 1")
     flines.append(f"  storel %pc{i}, %pc_s")
     c = pad_c ^ (i * 0x0001000100010001)
-    for _ in range(900):
-        flines.append(f"  storel {c}, %sink")
+    for j in range(900):
+        cj = c ^ (j * 0x0001000300050007)
+        flines.append(f"  storel {cj}, %sink")
     flines.append("  jmp @dispatch")
 flines.append("@def")
 flines.append("  %fres =l loadl %pc_s")
