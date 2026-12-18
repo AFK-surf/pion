@@ -2784,6 +2784,202 @@ merge_jmp_tails(Fn *fn, uint nrpo)
 	return st.merged;
 }
 
+static int
+dd_is_cold_leaf(const Blk *b)
+{
+	if (b->jmp.type == Jhlt)
+		return 1;
+	if (!b->name)
+		return 0;
+	return strncmp(b->name, "_rci_slow_", 10) == 0
+		|| strncmp(b->name, "_rcd_slow_", 10) == 0
+		|| strncmp(b->name, "_rcd_drop_", 10) == 0
+		|| strncmp(b->name, "rnds.", 5) == 0;
+}
+
+static int
+dd_is_cold(const Blk *b)
+{
+	const Blk *t = b;
+	int depth;
+
+	if (dd_is_cold_leaf(b))
+		return 1;
+	for (depth = 0; depth < 4 && t->istramp && t->jmp.type == Jjmp && t->s1; depth++) {
+		t = t->s1;
+		if (dd_is_cold_leaf(t))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+dd_is_guarded_jtbl(const Blk *head, const Blk *t)
+{
+	return t && t->jmp.type == Jjtbl && t->npred == 1 && t->pred[0] == head
+		&& !t->phi && t->njtbl <= 32;
+}
+
+static int
+dd_eligible(const Fn *fn, const Blk *b)
+{
+	uint i;
+
+	if (b == fn->start || b->phi || b->jmp.type == Jjtbl)
+		return 0;
+	if (qbe_is_threaded_jtbl(b, fn))
+		return 0;
+	if (b->jmp.type == Jjmp && b->s1 && tm_threads_jtbl(fn, b))
+		return 0;
+	/* Keep arm64_apple guarded-dispatch loop arms distinct for replicatedispatch. */
+	if (strcmp(T.name, "arm64_apple") == 0 && b->jmp.type == Jjmp && b->s1
+	&& b->s1 != b && b->s1->loop > 1 && b->loop >= b->s1->loop
+	&& b->s1->npred >= 3 && !b->s1->phi && b->s1->s1 && b->s1->s2
+	&& (dd_is_guarded_jtbl(b->s1, b->s1->s1) || dd_is_guarded_jtbl(b->s1, b->s1->s2)))
+		return 0;
+	for (i = 0; i < b->nins; i++)
+		if (b->ins[i].op == Odbgloc)
+			return 0;
+	return 1;
+}
+
+static uint32_t
+dd_blk_hash(const Fn *fn, const Blk *b)
+{
+	uint32_t h = tm_mix(0, (uint64_t)(uint)b->jmp.type);
+	uint i;
+
+	h = tm_ref_hash(fn, h, b->jmp.arg);
+	h = tm_mix(h, b->s1 ? (uint64_t)b->s1->id + 1 : 0);
+	h = tm_mix(h, b->s2 ? (uint64_t)b->s2->id + 1 : 0);
+	for (i = 0; i < b->nins; i++) {
+		const Ins *ins = &b->ins[i];
+		if (ins->op == Onop)
+			continue;
+		h = tm_mix(h, ((uint64_t)ins->op << 2) | ins->cls);
+		h = tm_ref_hash(fn, h, ins->to);
+		h = tm_ref_hash(fn, h, ins->arg[0]);
+		h = tm_ref_hash(fn, h, ins->arg[1]);
+	}
+	return h;
+}
+
+static int
+dd_blk_eq(const Fn *fn, const Blk *a, const Blk *b)
+{
+	uint ia = 0, ib = 0;
+
+	if (a->jmp.type != b->jmp.type || a->s1 != b->s1 || a->s2 != b->s2)
+		return 0;
+	if (tail_ref_cmp(fn, a->jmp.arg, b->jmp.arg) != 0)
+		return 0;
+	for (;;) {
+		while (ia < a->nins && a->ins[ia].op == Onop)
+			ia++;
+		while (ib < b->nins && b->ins[ib].op == Onop)
+			ib++;
+		if (ia == a->nins || ib == b->nins)
+			return ia == a->nins && ib == b->nins;
+		if (!hlt_ins_eq(fn, &a->ins[ia], &b->ins[ib]))
+			return 0;
+		ia++;
+		ib++;
+	}
+}
+
+/* Whole-block deduplication after register allocation. Identical blocks
+ * (same real instructions, terminator, and successors) collapse to one
+ * survivor without adding any dynamic instructions. */
+static int
+dedup_blocks(Fn *fn, int max_rounds)
+{
+	Blk *stk_ht[64], *stk_remap[64];
+	int round, any = 0;
+
+	for (round = 0; round < max_rounds; round++) {
+		uint nblk = fn->nblk, sz, mask, bi;
+		Blk **ht, **remap;
+		int changed = 0;
+
+		if (nblk < 3)
+			break;
+		for (sz = 4; sz < 2 * nblk; sz *= 2)
+			;
+		mask = sz - 1;
+		ht = sz <= 64 ? stk_ht : emalloc(sz * sizeof ht[0]);
+		remap = nblk <= 64 ? stk_remap : emalloc(nblk * sizeof remap[0]);
+		memset(ht, 0, sz * sizeof ht[0]);
+		memset(remap, 0, nblk * sizeof remap[0]);
+
+		for (bi = 0; bi < nblk; bi++) {
+			Blk *b = fn->rpo[bi];
+			uint32_t h;
+			if (!dd_eligible(fn, b))
+				continue;
+			for (h = dd_blk_hash(fn, b) & mask; ht[h]; h = (h + 1) & mask) {
+				Blk *cur = ht[h];
+				if (dd_blk_eq(fn, cur, b)) {
+					if (dd_is_cold(cur) && !dd_is_cold(b)) {
+						if (cur->loop > b->loop)
+							b->loop = cur->loop;
+						ht[h] = b;
+						remap[cur->id] = b;
+					} else {
+						if (b->loop > cur->loop)
+							cur->loop = b->loop;
+						remap[b->id] = cur;
+					}
+					changed = 1;
+					goto next_blk;
+				}
+			}
+			ht[h] = b;
+		next_blk:;
+		}
+
+		if (changed) {
+			for (bi = 0; bi < nblk; bi++) {
+				Blk *b = fn->rpo[bi];
+				if (b->s1) {
+					Blk *t = b->s1;
+					while (remap[t->id])
+						t = remap[t->id];
+					b->s1 = t;
+				}
+				if (b->s2) {
+					Blk *t = b->s2;
+					while (remap[t->id])
+						t = remap[t->id];
+					b->s2 = t;
+				}
+				if (b->jmp.type == Jjtbl) {
+					uint32_t j;
+					for (j = 0; j < b->njtbl; j++) {
+						Blk *t = b->jtbl[j];
+						if (t) {
+							while (remap[t->id])
+								t = remap[t->id];
+							b->jtbl[j] = t;
+						}
+					}
+				}
+			}
+		}
+
+		if (ht != stk_ht)
+			free(ht);
+		if (remap != stk_remap)
+			free(remap);
+
+		if (!changed)
+			break;
+		any = 1;
+		simpljmp(fn);
+		fillcfg(fn);
+	}
+	return any;
+}
+
 void
 compact_spill_slots(Fn *fn)
 {
@@ -2798,5 +2994,12 @@ compact_spill_slots(Fn *fn)
 		/* thread the emptied blocks, number the new ones in rpo */
 		simpljmp(fn);
 		fillcfg(fn);
+	}
+	if (dedup_blocks(fn, 2)) {
+		if (merge_jmp_tails(fn, fn->nblk)) {
+			simpljmp(fn);
+			fillcfg(fn);
+			dedup_blocks(fn, 1);
+		}
 	}
 }

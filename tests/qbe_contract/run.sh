@@ -122,3 +122,82 @@ done
 echo "[PASS] K1(a) negative controls: 3 positive + $NEG_CNT negative cases rejected (cross-target ops, per-target op/class, Ocall slot/mem, Oswap rglob/slot)"
 
 python3 "$DIR/check_abi.py" "$QBE" "$FIX" --self-test amd64_sysv arm64 amd64_win arm64_win
+
+# Post-rega whole-block deduplication (dedup_blocks) + cascading merge_jmp_tails:
+# verify on amd64_sysv and arm64 under -K (qbe_check_fn) that identical conditional
+# blocks merge and trigger predecessor tail merging, while dbgloc and threaded jtbl
+# blocks stay unmerged, and verify native execution output on the host target.
+BD="$DIR/block_dedup.ssa"
+for t in amd64_sysv arm64; do
+  "$QBE" -K -t "$t" -o "$TMP/bd_$t.s" "$BD"
+  c_cond=$(grep -c 'sink_cond' "$TMP/bd_$t.s")
+  c_common=$(grep -c 'sink_common' "$TMP/bd_$t.s")
+  c_dbg=$(grep -c 'sink_dbg' "$TMP/bd_$t.s")
+  c_jtbl=$(grep -c 'sink_jtbl' "$TMP/bd_$t.s")
+  if [ "$c_cond" -ne 1 ] || [ "$c_common" -ne 1 ] || [ "$c_dbg" -ne 2 ] || [ "$c_jtbl" -ne 2 ]; then
+    echo "FAIL: block_dedup ($t): sink_cond=$c_cond (want 1) sink_common=$c_common (want 1) sink_dbg=$c_dbg (want 2) sink_jtbl=$c_jtbl (want 2)" >&2
+    cat "$TMP/bd_$t.s" >&2
+    exit 1
+  fi
+done
+cat > "$TMP/bd_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int64_t sink1(int64_t x) { return x + 1; }
+int64_t sink2(int64_t x) { return x + 2; }
+int64_t sink3(int64_t x) { return x + 30; }
+int64_t sink4(int64_t x) { return x + 40; }
+int64_t sink_common(int64_t x) { return x ^ 0x55; }
+int64_t sink_cond(int64_t y) { return y; }
+int64_t sink_dbg(int64_t x) { return x; }
+int64_t sink_jtbl(int64_t x) { return x + 3; }
+
+extern int64_t dd_cascade(int32_t sel, int32_t alt, int64_t x, int64_t y);
+extern int64_t dd_keep_dbgloc(int32_t sel, int64_t x);
+extern int64_t dd_keep_threaded_jtbl(int32_t sel, int64_t x, int32_t op);
+
+static int64_t expect_cascade(int32_t sel, int32_t alt, int64_t x, int64_t y) {
+	int64_t r;
+	if (alt) {
+		int64_t a = sel ? (x + 1) : (x + 2);
+		r = ((((a + 13) ^ 7) * 3) ^ 0x55);
+	} else {
+		r = sel ? (x + 30) : (x + 40);
+	}
+	return r + (y < 0 ? 100 : 200);
+}
+
+int main(void) {
+	int32_t sels[2] = {0, 1};
+	int32_t alts[2] = {0, 1};
+	int64_t ys[2] = {-5, 5};
+	for (int i = 0; i < 2; i++) {
+		for (int k = 0; k < 2; k++) {
+			for (int j = 0; j < 2; j++) {
+				int64_t got = dd_cascade(sels[i], alts[k], 10, ys[j]);
+				int64_t want = expect_cascade(sels[i], alts[k], 10, ys[j]);
+				if (got != want) {
+					fprintf(stderr, "dd_cascade(%d, %d, 10, %lld)=%lld want %lld\n",
+						sels[i], alts[k], (long long)ys[j], (long long)got, (long long)want);
+					return 1;
+				}
+			}
+		}
+		if (dd_keep_dbgloc(sels[i], -3) != -2 || dd_keep_dbgloc(sels[i], 4) != 6) {
+			fprintf(stderr, "dd_keep_dbgloc mismatch for sel=%d\n", sels[i]);
+			return 1;
+		}
+		if (dd_keep_threaded_jtbl(sels[i], 5, 0) != 18 || dd_keep_threaded_jtbl(sels[i], 5, 1) != 28) {
+			fprintf(stderr, "dd_keep_threaded_jtbl mismatch for sel=%d\n", sels[i]);
+			return 1;
+		}
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/bd_host.s" "$BD"
+"$CC_BIN" -O2 "$TMP/bd_main.c" "$TMP/bd_host.s" -o "$TMP/bd_run"
+"$TMP/bd_run"
+echo "[PASS] block_dedup: amd64_sysv + arm64 (-K) whole-block dedup & cascading tail merge + dbgloc/threaded-jtbl negative controls + host run"
