@@ -1610,6 +1610,15 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   On Wasm32, generic `Option` / `Result` boxes keep `w_box2..4`, and enum payloads with inline multi-word `val struct` fields keep `pion_alloc_uninit` and per-slot stores.
   On Wasm32 the slot mask of the constructed variant replaces the drop function such a site named before (`$pion_drop_slots_*`, `$pion_drop_enum_*`, `$pion_drop_opt_obj`, `$pion_drop_res_*`, `$pion_drop_dyn`), as on native targets.
   `meta` is a constant below `2^14` (one `mov` on ARM64).
+- `void* pion_box<n>_m<hex>(uint64_t v0, …);` (native only, hidden on ELF and Mach-O): constant-meta entries, each equal to `pion_box<n>(0x<hex>, v0, …)`, for the 16 most frequent `(n, meta)` pairs: `n = 2` with `0x0004`, `0x0005`, `0x0006`, `0x0014`, `0x0025`, `0x0034`, `0x0426`;
+  `n = 3` with `0x0045`, `0x0065`, `0x0074`, `0x0c66`;
+  `n = 4` with `0x0004`, `0x00e5`, `0x1ce6`;
+  `n = 5` with `0x01e5`, `0x3de6` (4 lowercase hex digits).
+  The compiler emits `call $pion_box<n>_m<hex>(l v0, …)` in place of `call $pion_box<n>(w <meta>, l v0, …)` for these pairs, which saves the `meta` load and one argument register (Win64 `n = 4, 5`: a stack argument) at each site;
+  other pairs, Wasm32 and `--profile` sites are unchanged.
+  Each entry loads `meta` into the register after the slots and branches to the runtime-internal `pion_box<n>_r(v0, …, meta)` (the fast path of `pion_box<n>` with `meta` last, sharing its cold slow path), or straight to its slow path `pion_box<n>_slow_r` when `meta >= 512` (a borrowed slot);
+  on Win64 `n = 4, 5` and on targets without an asm entry it is a small C function.
+  Each is its own section (ELF, COFF) or atom (Mach-O), so a program links only the entries it calls.
 - `void  pion_rc_dec_mask(void *base, uint64_t mask);` (native only — never emitted on Wasm32: batched bitmask RC decrement over 8-byte pointer slots `((void **)base)[i]` for each set bit `i` in `mask`, hoisting thread ID lookup once across the batch;
   delegates to `pion_rc_dec` under `PION_PROF` or non-owner/shared objects;
   a slot holding another thread's unfrozen object aborts with `rc on non-owning thread`, as `pion_rc_dec` does)

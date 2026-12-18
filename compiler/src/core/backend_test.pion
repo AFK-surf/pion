@@ -2927,7 +2927,10 @@ test "p30c_bug18_cross_pkg_option_mono_and_niche_none_struct_lit" {
   let has_boxed_none = p18_find_from(app_ssa, "$pion_none_hdr", mk_s)
   // Or the compact constructor takes the null-niche 0 as a slot argument.
   let box_pos = p18_find_from(app_ssa, "$pion_box", mk_s)
-  let box_zero = p18_find_from(app_ssa, ", l 0", box_pos)
+  // `(w meta, ..., l 0` or, for a constant-meta entry, possibly `(l 0` as its first slot.
+  let box_zero0 = p18_find_from(app_ssa, ", l 0", box_pos)
+  let box_zero1 = p18_find_from(app_ssa, "(l 0", box_pos)
+  let box_zero = if box_zero1 > box_pos && (box_zero0 < 0 || box_zero1 < box_zero0) { box_zero1 } else { box_zero0 }
   assert_true(
     (has_zn > mk_s && has_zn < mk_e) ||
     (box_pos > mk_s && box_zero > box_pos && box_zero < p18_find_from(app_ssa, "\n", box_pos) && !(has_boxed_none > mk_s && has_boxed_none < mk_e)) ||
@@ -5954,7 +5957,7 @@ test "p63d_result_pod_ok_local_var_zero_alloc" {
     up_ssa != "" &&
     !up_ssa.contains("call $pion_pkg_plib_") &&
     !up_ssa.contains("pion_alloc_uninit(w 24") &&
-    !up_ssa.contains("$pion_box3(") &&
+    !up_ssa.contains("$pion_box3") &&
     !up_ssa.contains("pion_alloc(w 24"),
     up_ssa,
   )
@@ -24425,7 +24428,8 @@ test "native compact constructors: pion_box<n> sites, retain masks, fallbacks an
   assert_true(!f("mk_tup").contains("$pion_box") && !f("mk_tup").contains("$pion_alloc_uninit"), f("mk_tup"))
   assert_true(f("mk_rect").contains("call $pion_box3(w 5, l "), f("mk_rect"))
   assert_true(t_has_alloc(f("mk_named"), 16, 4101, 2), f("mk_named"))
-  assert_true(f("mk_dyn").contains("call $pion_box2(w 20, l ") && f("mk_dyn").contains("$pion_vtable_Area__P1"), f("mk_dyn"))
+  // meta 20 (tag 4, drop mask 1) has a constant-meta entry: no `w <meta>` argument.
+  assert_true(f("mk_dyn").contains("call $pion_box2_m0014(l ") && f("mk_dyn").contains("$pion_vtable_Area__P1"), f("mk_dyn"))
   // Closure: tag 6, code pointer in slot 0, the three RC captures dropped (mask 0b11010) and
   // retained where borrowed; the `"lit"` literal is no capture.
   let clo = f("mk_clo")
@@ -24464,4 +24468,138 @@ test "native compact constructors: pion_box<n> sites, retain masks, fallbacks an
   let arr = [c, box_ctor_mk_clo("", 0, "", "")]
   assert_eq(arr[0]() + arr[1](), 17)
   assert_eq(k, "kk2")
+}
+
+///|
+struct E162Pair {
+  a : Int
+  b : Int
+}
+
+///|
+struct E162Two {
+  s : String
+  t : String
+}
+
+///|
+enum E162Shape {
+  E162Dot
+  E162Named(String)
+}
+
+///|
+fn e162_pair(a : Int) -> E162Pair {
+  E162Pair::{ a, b: a * 2 }
+}
+
+///|
+fn e162_two(n : Int) -> E162Two {
+  E162Two::{ s: n.to_string(), t: "t" + n.to_string() }
+}
+
+///|
+fn e162_named(n : Int) -> E162Shape {
+  if n < 0 { E162Dot } else { E162Named("n" + n.to_string()) }
+}
+
+///|
+fn e162_clo1(s : String) -> () -> Int {
+  fn() -> Int { s.length() }
+}
+
+///|
+fn e162_clo2(s : String, t : String) -> () -> Int {
+  fn() -> Int { s.length() * 10 + t.length() }
+}
+
+///|
+test "e162: constant-meta box entries pion_box<n>_m<hex>, fallbacks, Wasm32, --profile and runtime" {
+  // ① The table: 16 (n, meta) pairs, everything else keeps `$pion_box<n>(w <meta>, ...)`.
+  let table = [
+    (2, 4, "pion_box2_m0004"), (2, 5, "pion_box2_m0005"), (2, 6, "pion_box2_m0006"),
+    (2, 20, "pion_box2_m0014"), (2, 37, "pion_box2_m0025"), (2, 52, "pion_box2_m0034"),
+    (2, 1062, "pion_box2_m0426"), (3, 69, "pion_box3_m0045"), (3, 101, "pion_box3_m0065"),
+    (3, 116, "pion_box3_m0074"), (3, 3174, "pion_box3_m0c66"), (4, 4, "pion_box4_m0004"),
+    (4, 229, "pion_box4_m00e5"), (4, 7398, "pion_box4_m1ce6"), (5, 485, "pion_box5_m01e5"),
+    (5, 15846, "pion_box5_m3de6"),
+  ]
+  for e in table {
+    assert_eq(qbe_box_spec_sym(e.0, e.1), e.2)
+  }
+  for nm in [(1, 4), (1, 6), (2, 7), (2, 1061), (3, 4), (4, 5), (5, 4), (6, 4), (2, 65536 + 4), (2, -1)] {
+    assert_eq(qbe_box_spec_sym(nm.0, nm.1), "")
+  }
+  let src =
+    #|struct Pair { a : Int, b : Int }
+    #|struct Tri { a : Int, b : Int, c : Int }
+    #|struct Two { s : String, t : String }
+    #|trait Area { fn area(self : Self) -> Int }
+    #|impl Area for Pair { fn area(self : Pair) -> Int { self.a } }
+    #|pub fn mk_pair(a : Int) -> Pair { Pair::{ a: a, b: a + 1 } }
+    #|pub fn mk_tri(a : Int) -> Tri { Tri::{ a: a, b: a + 1, c: a + 2 } }
+    #|pub fn mk_two(n : Int) -> Two { Two::{ s: n.to_string(), t: (n + 1).to_string() } }
+    #|pub fn mk_dyn(a : Int) -> dyn Area { Pair::{ a: a, b: 0 } }
+    #|pub fn mk_clo1(s : String) -> () -> Int { fn() -> Int { s.length() } }
+    #|pub fn mk_clo2(s : String, t : String) -> () -> Int { fn() -> Int { s.length() + t.length() } }
+    #|pub fn main() -> Int {
+    #|  let c = mk_clo1("a")
+    #|  let d = mk_clo2("a", "bb")
+    #|  mk_pair(1).b + mk_tri(2).c + mk_two(3).s.length() + c() + d() + mk_dyn(4).area()
+    #|}
+  let cr = check_source_files_full("e162box", ["e162box.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let f = fn(name : String) -> String { qso_extract_fn(ssa, "$pion_fn_" + name) }
+  assert_true(f("mk_pair").contains("call $pion_box2_m0004(l ") && !f("mk_pair").contains("$pion_box2("), f("mk_pair"))
+  assert_true(f("mk_two").contains("call $pion_box2_m0034(l ") && !f("mk_two").contains("$pion_box2("), f("mk_two"))
+  assert_true(f("mk_dyn").contains("call $pion_box2_m0014(l "), f("mk_dyn"))
+  // Borrowed captures: meta >= 512, the entry branches straight to the slow path.
+  assert_true(f("mk_clo1").contains("call $pion_box2_m0426(l $"), f("mk_clo1"))
+  assert_true(f("mk_clo2").contains("call $pion_box3_m0c66(l $"), f("mk_clo2"))
+  assert_true(t_has_clo_box(f("mk_clo1")) && t_has_clo_box(f("mk_clo2")), ssa)
+  assert_eq(t_box_retains(f("mk_clo1")), 1)
+  assert_eq(t_box_retains(f("mk_clo2")), 2)
+  // A pair outside the table keeps the generic constructor and its meta argument.
+  assert_true(f("mk_tri").contains("call $pion_box3(w 4, l "), f("mk_tri"))
+  // ② Wasm32 keeps the module's own `__pion_rtw2_box<n>` and never names a native entry.
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(!wssa.contains("$pion_box") && qso_extract_fn(wssa, "$pion_fn_mk_pair").contains("call $__pion_rtw2_box2(w 4, l "), wssa)
+  assert_true(emit_wasm_from_ssa(wssa).length() > 8, "Wasm32 binary must build")
+  // ③ `--profile` site attribution keeps `$pion_alloc_uninit` + stores.
+  let pssa = emit_qbe_package_multi_entry_target_opts_syms(cr.pkg, cr.tc, false, false, [], false, "", "", true, 0, true, prof_sites=true).ssa
+  assert_true(!pssa.contains("$pion_box") && qso_extract_fn(pssa, "$pion_fn_mk_pair").contains("$pion_alloc_uninit"), pssa)
+  // ④ Runtime (this test binary is built by the compiler under test): struct, enum and
+  // closure entries on the slab fast path and the borrowed-capture slow path.
+  let keep : Array[() -> Int] = []
+  let mut sum = 0
+  for i in 0..<300 {
+    let p = e162_pair(i)
+    let t = e162_two(i)
+    let sh = e162_named(i)
+    sum = sum + p.a + p.b + t.s.length() + t.t.length()
+    match sh {
+      E162Named(s) => { sum = sum + s.length() }
+      E162Dot => { sum = sum - 1000000 }
+    }
+    let s = "s" + i.to_string()
+    let c1 = e162_clo1(s)
+    let c2 = e162_clo2(s, t.t)
+    sum = sum + c1() + c2()
+    if i % 100 == 0 {
+      keep.push(c1)
+      keep.push(c2)
+    }
+    assert_eq(s.length(), 1 + i.to_string().length())
+  }
+  let mut want = 0
+  for i in 0..<300 {
+    let d = i.to_string().length()
+    want = want + i + i * 2 + d + (d + 1) + (d + 1) + (d + 1) + ((d + 1) * 10 + (d + 1))
+  }
+  assert_eq(sum, want)
+  assert_eq(keep.length(), 6)
+  assert_eq(keep[0]() + keep[1](), 2 + 22)
+  assert_eq(keep[4](), 4)
+  assert_eq(keep[5](), 44)
 }

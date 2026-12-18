@@ -2788,7 +2788,10 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
  * place; anything else tail-calls the cold pion_box<n>_slow (same arguments),
  * which allocates through pion_alloc_uninit and retains the borrowed slots.
  * A call in the fast path would make every pion_box<n> save callee-saved
- * registers on each allocation. */
+ * registers on each allocation.
+ * For n = 2..5, pion_box<n>_r is the same body with meta last, so that the
+ * pion_box<n>_m<hex> entry stubs below only load meta into the register after
+ * the slots and branch to it; both share the cold pion_box<n>_slow_r. */
 #define PION_BOX_SLOW(n) \
     uint32_t m = (1u << (n)) - 1u, dm = (meta >> 4) & m, rc = (meta >> 9) & m; \
     uint64_t *p = (uint64_t *)pion_alloc_uninit(8u * (n), \
@@ -2800,9 +2803,9 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
 #define PION_BOX_FAST(n, slow, ...) \
     uint32_t cls = pion_slab_cls_for(sizeof(PionHeader) + 8u * (n)); \
     if (__builtin_expect(meta >= 512u || atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0, 0)) \
-        return slow(meta, __VA_ARGS__); \
+        return slow(__VA_ARGS__); \
     PionHeader *hdr = (PionHeader *)g_main_slab.local_free[cls]; \
-    if (__builtin_expect(hdr == NULL, 0)) return slow(meta, __VA_ARGS__); \
+    if (__builtin_expect(hdr == NULL, 0)) return slow(__VA_ARGS__); \
     g_main_slab.local_free[cls] = pion_slab_get_next(hdr); \
     uint32_t dm = (meta >> 4) & ((1u << (n)) - 1u); \
     hdr->owner_tid = 1u; \
@@ -2819,66 +2822,100 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
 #define PION_BOX_FAST_END PION_BOX_SLOW_END
 #endif
 
+/* Targets of the pion_box<n>_m<hex> stubs: external (so they keep their names
+ * and signatures for the asm below) but hidden on ELF and Mach-O. Not `used`:
+ * that marks them no-dead-strip on Mach-O and retained on ELF, so every
+ * program would carry them. */
+#define PION_BOX_ENTRY PION_HIDDEN PION_NOINLINE
+
 static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box1_slow(uint32_t meta, uint64_t v0) {
     PION_BOX_SLOW(1);
     p[0] = v0;
     PION_BOX_SLOW_END;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box2_slow(uint32_t meta, uint64_t v0, uint64_t v1) {
+PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box2_slow_r(uint64_t v0, uint64_t v1, uint32_t meta) {
     PION_BOX_SLOW(2);
     p[0] = v0; p[1] = v1;
     PION_BOX_SLOW_END;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box3_slow(uint32_t meta, uint64_t v0, uint64_t v1,
-                                                                 uint64_t v2) {
+PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box3_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
+                                                             uint32_t meta) {
     PION_BOX_SLOW(3);
     p[0] = v0; p[1] = v1; p[2] = v2;
     PION_BOX_SLOW_END;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box4_slow(uint32_t meta, uint64_t v0, uint64_t v1,
-                                                                 uint64_t v2, uint64_t v3) {
+PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box4_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
+                                                             uint64_t v3, uint32_t meta) {
     PION_BOX_SLOW(4);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
     PION_BOX_SLOW_END;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box5_slow(uint32_t meta, uint64_t v0, uint64_t v1,
-                                                                 uint64_t v2, uint64_t v3, uint64_t v4) {
+PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box5_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
+                                                             uint64_t v3, uint64_t v4, uint32_t meta) {
     PION_BOX_SLOW(5);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
     PION_BOX_SLOW_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box1(uint32_t meta, uint64_t v0) {
-    PION_BOX_FAST(1, pion_box1_slow, v0);
+    PION_BOX_FAST(1, pion_box1_slow, meta, v0);
     p[0] = v0;
     PION_BOX_FAST_END;
 }
 
+PION_BOX_ENTRY PION_HOT void *pion_box2_r(uint64_t v0, uint64_t v1, uint32_t meta) {
+    PION_BOX_FAST(2, pion_box2_slow_r, v0, v1, meta);
+    p[0] = v0; p[1] = v1;
+    PION_BOX_FAST_END;
+}
+
+PION_BOX_ENTRY PION_HOT void *pion_box3_r(uint64_t v0, uint64_t v1, uint64_t v2, uint32_t meta) {
+    PION_BOX_FAST(3, pion_box3_slow_r, v0, v1, v2, meta);
+    p[0] = v0; p[1] = v1; p[2] = v2;
+    PION_BOX_FAST_END;
+}
+
+PION_BOX_ENTRY PION_HOT void *pion_box4_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint32_t meta) {
+    PION_BOX_FAST(4, pion_box4_slow_r, v0, v1, v2, v3, meta);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
+    PION_BOX_FAST_END;
+}
+
+PION_BOX_ENTRY PION_HOT void *pion_box5_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4,
+                                          uint32_t meta) {
+    PION_BOX_FAST(5, pion_box5_slow_r, v0, v1, v2, v3, v4, meta);
+    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
+    PION_BOX_FAST_END;
+}
+
+/* The generic entries keep their own copy of the fast path (no forwarding hop
+ * to pion_box<n>_r) for the calls whose meta has no stub; the slow path is
+ * shared. */
 PION_NOINLINE PION_HOT void *pion_box2(uint32_t meta, uint64_t v0, uint64_t v1) {
-    PION_BOX_FAST(2, pion_box2_slow, v0, v1);
+    PION_BOX_FAST(2, pion_box2_slow_r, v0, v1, meta);
     p[0] = v0; p[1] = v1;
     PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2) {
-    PION_BOX_FAST(3, pion_box3_slow, v0, v1, v2);
+    PION_BOX_FAST(3, pion_box3_slow_r, v0, v1, v2, meta);
     p[0] = v0; p[1] = v1; p[2] = v2;
     PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3) {
-    PION_BOX_FAST(4, pion_box4_slow, v0, v1, v2, v3);
+    PION_BOX_FAST(4, pion_box4_slow_r, v0, v1, v2, v3, meta);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
     PION_BOX_FAST_END;
 }
 
 PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
                                        uint64_t v4) {
-    PION_BOX_FAST(5, pion_box5_slow, v0, v1, v2, v3, v4);
+    PION_BOX_FAST(5, pion_box5_slow_r, v0, v1, v2, v3, v4, meta);
     p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
     PION_BOX_FAST_END;
 }
@@ -2886,6 +2923,134 @@ PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, 
 #undef PION_BOX_SLOW_END
 #undef PION_BOX_FAST
 #undef PION_BOX_FAST_END
+#undef PION_BOX_ENTRY
+
+/* Constant-meta entry stubs pion_box<n>_m<hex> (SPEC.md §4.2): the compiler
+ * calls one in place of pion_box<n>(w <meta>, ...) for the 16 (n, meta) pairs
+ * below (compiler/src/core/qbe_p2.pion, qbe_box_spec_sym), which saves the
+ * meta load and one argument register at each call site. A stub loads meta
+ * into the register after the slots and branches to pion_box<n>_r, or straight
+ * to pion_box<n>_slow_r when meta has a borrowed slot (meta >= 512). Each stub
+ * is its own section (ELF, COFF) or atom (Mach-O), so a program links only
+ * the ones it calls. X(n, hex, meta, target, meta register on arm64 / x86_64
+ * ELF / Win64 when in a register). */
+#define PION_BOX_SPECS(X) \
+    X(2, 0004, 4u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0005, 5u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0006, 6u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0014, 20u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0025, 37u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0034, 52u, pion_box2_r, w2, edx, r8d) \
+    X(2, 0426, 1062u, pion_box2_slow_r, w2, edx, r8d) \
+    X(3, 0045, 69u, pion_box3_r, w3, ecx, r9d) \
+    X(3, 0065, 101u, pion_box3_r, w3, ecx, r9d) \
+    X(3, 0074, 116u, pion_box3_r, w3, ecx, r9d) \
+    X(3, 0c66, 3174u, pion_box3_slow_r, w3, ecx, r9d) \
+    X(4, 0004, 4u, pion_box4_r, w4, r8d, -) \
+    X(4, 00e5, 229u, pion_box4_r, w4, r8d, -) \
+    X(4, 1ce6, 7398u, pion_box4_slow_r, w4, r8d, -) \
+    X(5, 01e5, 485u, pion_box5_r, w5, r9d, -) \
+    X(5, 3de6, 15846u, pion_box5_slow_r, w5, r9d, -)
+#define PION_BOX_ARGS2 v0, v1
+#define PION_BOX_ARGS3 v0, v1, v2
+#define PION_BOX_ARGS4 v0, v1, v2, v3
+#define PION_BOX_ARGS5 v0, v1, v2, v3, v4
+#define PION_BOX_PARAMS2 uint64_t v0, uint64_t v1
+#define PION_BOX_PARAMS3 uint64_t v0, uint64_t v1, uint64_t v2
+#define PION_BOX_PARAMS4 uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3
+#define PION_BOX_PARAMS5 uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4
+/* Plain C entry: what a target without an asm stub (or Win64 n = 4, 5, whose
+ * meta goes on the stack) compiles; -ffunction-sections keeps each apart. */
+#define PION_BOX_C_STUB(n, hex, meta, target) \
+    PION_HIDDEN PION_NOINLINE PION_MINSIZE void *pion_box##n##_m##hex(PION_BOX_PARAMS##n) { \
+        return target(PION_BOX_ARGS##n, meta); \
+    }
+#if defined(__aarch64__)
+#ifdef _WIN32
+#define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
+    PION_COFF_RCSTUB("pion_box" #n "_m" #hex, ".p2align 2\n") \
+    "mov " #a64 ", #0x" #hex "\nb " #target "\n"
+#define PION_BOX_ASM_BEGIN ""
+#define PION_BOX_ASM_END ".text\n"
+#elif defined(__APPLE__)
+#define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
+    ".p2align 2\n.globl _pion_box" #n "_m" #hex "\n.private_extern _pion_box" #n "_m" #hex "\n" \
+    "_pion_box" #n "_m" #hex ":\n" \
+    "mov " #a64 ", #0x" #hex "\nb _" #target "\n"
+#define PION_BOX_ASM_BEGIN ".text\n"
+#define PION_BOX_ASM_END ""
+#else
+#define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
+    ".section .text.pion_box" #n "_m" #hex ",\"ax\",%progbits\n.p2align 2\n" \
+    ".globl pion_box" #n "_m" #hex "\n.hidden pion_box" #n "_m" #hex "\n" \
+    ".type pion_box" #n "_m" #hex ", %function\n" \
+    "pion_box" #n "_m" #hex ":\nmov " #a64 ", #0x" #hex "\nb " #target "\n" \
+    ".size pion_box" #n "_m" #hex ", 8\n"
+#define PION_BOX_ASM_BEGIN ".pushsection .text\n"
+#define PION_BOX_ASM_END ".popsection\n"
+#endif
+__asm__(PION_BOX_ASM_BEGIN PION_BOX_SPECS(PION_BOX_ASM) PION_BOX_ASM_END);
+#elif defined(__x86_64__) && defined(_WIN32)
+/* Win64: slots in rcx, rdx, r8, r9, then the stack; n = 2, 3 put meta in a
+ * register and tail-branch, n = 4, 5 are C entries (meta on the stack). */
+#define PION_BOX_ASM_W2(n, hex, meta, target, a64, x64, w64) \
+    PION_COFF_RCSTUB("pion_box" #n "_m" #hex, "") \
+    "movl $0x" #hex ", %" #w64 "\njmp " #target "\n"
+#define PION_BOX_ASM_W3 PION_BOX_ASM_W2
+#define PION_BOX_ASM_W4(n, hex, meta, target, a64, x64, w64)
+#define PION_BOX_ASM_W5 PION_BOX_ASM_W4
+#define PION_BOX_ASM_W(n, hex, meta, target, a64, x64, w64) \
+    PION_BOX_ASM_W##n(n, hex, meta, target, a64, x64, w64)
+__asm__(PION_BOX_SPECS(PION_BOX_ASM_W) ".text\n");
+#define PION_BOX_C_W2(n, hex, meta, target)
+#define PION_BOX_C_W3 PION_BOX_C_W2
+#define PION_BOX_C_W4 PION_BOX_C_STUB
+#define PION_BOX_C_W5 PION_BOX_C_STUB
+#define PION_BOX_C_W(n, hex, meta, target, a64, x64, w64) PION_BOX_C_W##n(n, hex, meta, target)
+PION_BOX_SPECS(PION_BOX_C_W)
+#elif defined(__x86_64__) && !defined(__APPLE__)
+/* x86_64 ELF: hidden, so a call never goes through a PLT entry; only direct
+ * calls reach them, so no endbr64. */
+#define PION_BOX_ASM(n, hex, meta, target, a64, x64, w64) \
+    ".section .text.pion_box" #n "_m" #hex ",\"ax\",@progbits\n" \
+    ".globl pion_box" #n "_m" #hex "\n.hidden pion_box" #n "_m" #hex "\n" \
+    ".type pion_box" #n "_m" #hex ", @function\n" \
+    "pion_box" #n "_m" #hex ":\nmovl $0x" #hex ", %" #x64 "\njmp " #target "@PLT\n" \
+    ".size pion_box" #n "_m" #hex ", .-pion_box" #n "_m" #hex "\n"
+__asm__(".pushsection .text\n" PION_BOX_SPECS(PION_BOX_ASM) ".popsection\n");
+#else
+#define PION_BOX_C(n, hex, meta, target, a64, x64, w64) PION_BOX_C_STUB(n, hex, meta, target)
+PION_BOX_SPECS(PION_BOX_C)
+#undef PION_BOX_C
+#endif
+#if defined(__aarch64__)
+#undef PION_BOX_ASM
+#undef PION_BOX_ASM_BEGIN
+#undef PION_BOX_ASM_END
+#elif defined(__x86_64__) && defined(_WIN32)
+#undef PION_BOX_ASM_W2
+#undef PION_BOX_ASM_W3
+#undef PION_BOX_ASM_W4
+#undef PION_BOX_ASM_W5
+#undef PION_BOX_ASM_W
+#undef PION_BOX_C_W2
+#undef PION_BOX_C_W3
+#undef PION_BOX_C_W4
+#undef PION_BOX_C_W5
+#undef PION_BOX_C_W
+#elif defined(__x86_64__) && !defined(__APPLE__)
+#undef PION_BOX_ASM
+#endif
+#undef PION_BOX_C_STUB
+#undef PION_BOX_SPECS
+#undef PION_BOX_ARGS2
+#undef PION_BOX_ARGS3
+#undef PION_BOX_ARGS4
+#undef PION_BOX_ARGS5
+#undef PION_BOX_PARAMS2
+#undef PION_BOX_PARAMS3
+#undef PION_BOX_PARAMS4
+#undef PION_BOX_PARAMS5
 
 static PionWorklist g_imm_roots;
 
