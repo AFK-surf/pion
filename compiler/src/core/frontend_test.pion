@@ -24408,3 +24408,138 @@ test "duplicate struct / enum / trait names are E_DUP_DEF, first declaration win
     check_result_to_json(cr_bi.diagnostics),
   )
 }
+
+///|
+test "E170: Array/FixedArray/ImmArray::contains reject non-Eq element types" {
+  // Negative cases: non-Eq payload enum, non-Eq struct, function type, Map[String, Int]
+  let bad_arr =
+    #|enum Json {
+    #|  JStr(String)
+    #|  JInt(Int)
+    #|}
+    #|struct BoxNoEq { v : Int }
+    #|fn bad_contains(
+    #|  js : Array[Json],
+    #|  bs : Array[BoxNoEq],
+    #|  fs : Array[(Int) -> Int],
+    #|  ms : Array[Map[String, Int]],
+    #|  fjs : FixedArray[Json],
+    #|  fbs : FixedArray[BoxNoEq],
+    #|  ffs : FixedArray[(Int) -> Int],
+    #|  fms : FixedArray[Map[String, Int]],
+    #|  ijs : ImmArray[Json],
+    #|  ibs : ImmArray[BoxNoEq],
+    #|  ifs : ImmArray[(Int) -> Int],
+    #|  ims : ImmArray[Map[String, Int]],
+    #|) -> Unit {
+    #|  let m0 : Map[String, Int] = Map::new()
+    #|  let _ = js.contains(Json::JStr("zz"))
+    #|  let _ = bs.contains(BoxNoEq::{ v: 1 })
+    #|  let _ = fs.contains(fn(x : Int) -> Int { x })
+    #|  let _ = ms.contains(m0)
+    #|  let _ = [].contains(Json::JStr("a"))
+    #|  let _ = [].contains(BoxNoEq::{ v: 1 })
+    #|  let _ = [].contains(fn(x : Int) -> Int { x })
+    #|  let _ = [].contains(m0)
+    #|  let _ = fjs.contains(Json::JStr("zz"))
+    #|  let _ = fbs.contains(BoxNoEq::{ v: 1 })
+    #|  let _ = ffs.contains(fn(x : Int) -> Int { x })
+    #|  let _ = fms.contains(m0)
+    #|  let _ = ijs.contains(Json::JStr("zz"))
+    #|  let _ = ibs.contains(BoxNoEq::{ v: 1 })
+    #|  let _ = ifs.contains(fn(x : Int) -> Int { x })
+    #|  let _ = ims.contains(m0)
+    #|}
+  let (ok_b, j_b, d_b) = check_one(bad_arr)
+  assert_true(!ok_b, "non-Eq contains must fail: " + j_b)
+  let mut arr_cnt = 0
+  let mut fa_cnt = 0
+  let mut ia_cnt = 0
+  let mut fixit_ok = 0
+  let mut i = 0
+  while i < d_b.length() {
+    if d_b[i].code == "E_TYPE_MISMATCH" {
+      if str_contains(d_b[i].message, "`Array::contains` is not supported on non-`Eq` element type") {
+        arr_cnt = arr_cnt + 1
+      }
+      if str_contains(d_b[i].message, "`FixedArray::contains` is not supported on non-`Eq` element type") {
+        fa_cnt = fa_cnt + 1
+      }
+      if str_contains(d_b[i].message, "`ImmArray::contains` is not supported on non-`Eq` element type") {
+        ia_cnt = ia_cnt + 1
+      }
+      if str_contains(d_b[i].fixit, "derive `Eq`") && str_contains(d_b[i].fixit, "implement `Eq`") {
+        fixit_ok = fixit_ok + 1
+      }
+    }
+    i = i + 1
+  }
+  assert_true(arr_cnt == 8, "arr_cnt=" + arr_cnt.to_string() + ": " + j_b)
+  assert_true(fa_cnt == 4, "fa_cnt=" + fa_cnt.to_string() + ": " + j_b)
+  assert_true(ia_cnt == 4, "ia_cnt=" + ia_cnt.to_string() + ": " + j_b)
+  assert_true(fixit_ok == 16, "fixit_ok=" + fixit_ok.to_string() + ": " + j_b)
+
+  // Generic fn calling xs.contains(x) instantiated with non-Eq types
+  let bad_gen =
+    #|enum Json {
+    #|  JStr(String)
+    #|  JInt(Int)
+    #|}
+    #|struct BoxNoEq { v : Int }
+    #|fn has[T](xs : Array[T], x : T) -> Bool { xs.contains(x) }
+    #|fn fhas[T](xs : FixedArray[T], x : T) -> Bool { xs.contains(x) }
+    #|pub fn main() -> Int {
+    #|  let _ = has([Json::JStr("a")], Json::JStr("zz"))
+    #|  let _ = has([BoxNoEq::{ v: 1 }], BoxNoEq::{ v: 2 })
+    #|  let _ = has([fn(x : Int) -> Int { x }], fn(x : Int) -> Int { x })
+    #|  let _ = fhas(FixedArray::make(1, Json::JStr("a")), Json::JStr("zz"))
+    #|  0
+    #|}
+  let (ok_g, j_g, d_g) = check_one(bad_gen)
+  assert_true(!ok_g && d_g.length() >= 4, "generic contains with non-Eq must fail: " + j_g)
+  let mut gen_mm = 0
+  let mut gi = 0
+  while gi < d_g.length() {
+    if d_g[gi].code == "E_TYPE_MISMATCH" { gen_mm = gen_mm + 1 }
+    gi = gi + 1
+  }
+  assert_true(gen_mm >= 4, "expected >=4 E_TYPE_MISMATCH for generic contains: " + j_g)
+
+  // Positive cases: #derive(Eq) payload enum & manual impl Eq payload enum
+  let good_eq =
+    #|#derive(Eq)
+    #|enum DerivedJson {
+    #|  JStr(String)
+    #|  JInt(Int)
+    #|}
+    #|enum ManualJson {
+    #|  MStr(String)
+    #|  MInt(Int)
+    #|}
+    #|impl Eq for ManualJson {
+    #|  fn equal(self : ManualJson, other : ManualJson) -> Bool {
+    #|    match self {
+    #|      ManualJson::MStr(a) => match other { ManualJson::MStr(b) => a == b, _ => false }
+    #|      ManualJson::MInt(a) => match other { ManualJson::MInt(b) => a == b, _ => false }
+    #|    }
+    #|  }
+    #|}
+    #|fn has[T](xs : Array[T], x : T) -> Bool { xs.contains(x) }
+    #|pub fn main() -> Int {
+    #|  let a1 = [DerivedJson::JStr("a")]
+    #|  let _ = a1.contains(DerivedJson::JStr("zz"))
+    #|  let _ = [].contains(DerivedJson::JStr("a"))
+    #|  let f1 = FixedArray::make(1, DerivedJson::JStr("a"))
+    #|  let _ = f1.contains(DerivedJson::JStr("a"))
+    #|  let a2 = [ManualJson::MStr("a")]
+    #|  let _ = a2.contains(ManualJson::MStr("zz"))
+    #|  let _ = [].contains(ManualJson::MStr("a"))
+    #|  let f2 = FixedArray::make(1, ManualJson::MStr("a"))
+    #|  let _ = f2.contains(ManualJson::MStr("a"))
+    #|  let _ = has(a1, DerivedJson::JStr("a"))
+    #|  let _ = has(a2, ManualJson::MStr("a"))
+    #|  0
+    #|}
+  let (ok_p, j_p, _) = check_one(good_eq)
+  assert_true(ok_p, "derived/manual Eq enum contains should pass: " + j_p)
+}
