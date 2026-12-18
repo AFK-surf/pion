@@ -655,3 +655,207 @@ EOF
 "$CC_BIN" -O2 "$TMP/srd_main.c" "$TMP/srd_host.o" -o "$TMP/srd_run_obj"
 "$TMP/srd_run_obj"
 echo "[PASS] shared_replicatedispatch: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + dead-owner promotion + arm64 far=1 + host run"
+
+# Post-threadjmp/ifconvert/bitopt narrow_ext32_uses:
+# verify across amd64_sysv, amd64_win, arm64, arm64_apple (text + --obj) and rv64 (text)
+# under -K that redundant extuw/extsw on Kw operands and narrow jumps (jnz/jtbl/retw/...)
+# are stripped (0 setcc on amd64*, 0 cset on arm64* for short-circuit jnz & sel0; 0 register
+# extsw on arith/retw/jtbl/chain; 0 sext.w on rv64), while general safety controls
+# (sub-32-bit extub/extsb/extuh/extsh) and negative controls (Kl-used extuw/extsw,
+# shared cmp+Kl store, Kl-source jtbl) are preserved without regression, plus host native
+# execution (both text assembly and --obj).
+NE32="$DIR/narrow_ext32.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple rv64; do
+  "$QBE" -K -t "$t" -o "$TMP/ne32_$t.s" "$NE32"
+  if [ "$t" != rv64 ]; then
+    "$QBE" -K -t "$t" --obj -o "$TMP/ne32_$t.o" "$NE32"
+  fi
+  python3 - "$TMP/ne32_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+fns = {}
+for m in re.finditer(r'^_?(ne32_(?:pos|neg)_[a-z0-9_]+):\n(.*?)^/\* end function (\S+) \*/$', txt, re.M | re.S):
+    if m[1] == m[3]:
+        fns[m[1]] = m[2]
+
+def count(fn_name, pat):
+    body = fns.get(fn_name)
+    if body is None:
+        sys.stderr.write(f"FAIL: narrow_ext32 ({targ}) missing {fn_name}\n")
+        sys.exit(1)
+    return len(re.findall(pat, body, re.M))
+
+if targ.startswith("amd64"):
+    checks = [
+        ("ne32_pos_shortcircuit_jnz", r'^\tset[a-z]+\b', 0),
+        ("ne32_pos_sel0",             r'^\tset[a-z]+\b', 0),
+        ("ne32_pos_extsw_arith_retw", r'^\tmovslq\s+%',  0),
+        ("ne32_pos_extsw_jtbl",       r'^\tmovslq\s+%',  0),
+        ("ne32_pos_chain",            r'^\tmovslq\s+%',  0),
+        ("ne32_neg_kl_extsw_kept",    r'^\tmovslq\s+%',  1),
+        ("ne32_neg_kl_jtbl",          r'^\tmovq\b',      0),
+        ("ne32_neg_kl_jtbl",          r'^\tmovl\s+%\w+,\s+%r10d\b', 1),
+    ]
+elif targ.startswith("arm64"):
+    checks = [
+        ("ne32_pos_shortcircuit_jnz", r'^\tcset\b',      0),
+        ("ne32_pos_sel0",             r'^\tcset\b',      0),
+        ("ne32_pos_extsw_arith_retw", r'^\tsxtw\b',      0),
+        ("ne32_pos_extsw_jtbl",       r'^\tsxtw\b',      0),
+        ("ne32_pos_chain",            r'^\tsxtw\b',      0),
+        ("ne32_neg_kl_extsw_kept",    r'^\tsxtw\b',      1),
+        ("ne32_neg_cmp_shared_kl",    r'^\tcset\b',      1),
+        ("ne32_neg_cmp_shared_kl",    r'^\tmov\tw\d+,\s*w\d+\b', 0),
+    ]
+else:
+    # rv64
+    checks = [
+        ("ne32_pos_extsw_arith_retw", r'^\tsext\.w\b',   0),
+        ("ne32_pos_extsw_jtbl",       r'^\tsext\.w\b',   0),
+        ("ne32_pos_chain",            r'^\tsext\.w\b',   0),
+    ]
+    if count("ne32_neg_kl_extsw_kept", r'^\tsext\.w\b') < 1:
+        sys.stderr.write(f"FAIL: narrow_ext32 ({targ}) ne32_neg_kl_extsw_kept missing sext.w\n")
+        sys.exit(1)
+
+for fn_name, pat, want in checks:
+    got = count(fn_name, pat)
+    if got != want:
+        sys.stderr.write(f"FAIL: narrow_ext32 ({targ}) {fn_name} /{pat}/ = {got}, want {want}\n{fns.get(fn_name, '')}\n")
+        sys.exit(1)
+PY
+done
+cat > "$TMP/ne32_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+extern int32_t ne32_pos_shortcircuit_jnz(int32_t a, int32_t b, int32_t *out);
+extern int32_t ne32_pos_sel0(int32_t a, int32_t b, int32_t x, int32_t y);
+extern int32_t ne32_pos_extsw_arith_retw(int32_t x);
+extern int32_t ne32_pos_extsw_jtbl(int32_t idx);
+extern int32_t ne32_pos_chain(int32_t x);
+extern int32_t ne32_pos_kl_dirty(uint64_t raw, int32_t *out);
+extern int32_t ne32_neg_extub_jnz(int32_t x, int32_t *out);
+extern int32_t ne32_neg_extsb_cmp(int32_t x);
+extern int32_t ne32_neg_extuh_jnz(int32_t x, int32_t *out);
+extern int32_t ne32_neg_extsh_cmp(int32_t x);
+extern uint64_t ne32_neg_kl_extuw_kept(uint64_t raw, int32_t *out);
+extern int64_t ne32_neg_kl_extsw_kept(uint64_t raw, int32_t *out);
+extern int32_t ne32_neg_cmp_shared_kl(int32_t a, int32_t b, int32_t *out, int64_t *out2);
+extern int32_t ne32_neg_kl_jtbl(uint64_t raw);
+
+int main(void) {
+	int32_t out = -1;
+	int64_t out2 = -1;
+
+	/* Pos 1: short-circuit && */
+	if (ne32_pos_shortcircuit_jnz(0, 42, &out) != 22 || out != 0) {
+		fprintf(stderr, "ne32_pos_shortcircuit_jnz(0, 42) failed\n"); return 1;
+	}
+	if (ne32_pos_shortcircuit_jnz(1, 41, &out) != 22 || out != 0) {
+		fprintf(stderr, "ne32_pos_shortcircuit_jnz(1, 41) failed\n"); return 1;
+	}
+	if (ne32_pos_shortcircuit_jnz(1, 42, &out) != 11 || out != 1) {
+		fprintf(stderr, "ne32_pos_shortcircuit_jnz(1, 42) failed\n"); return 1;
+	}
+
+	/* Pos 2: threadjmp + ifconvert Osel0 fusion */
+	if (ne32_pos_sel0(0, 10, 111, 222) != 222 ||
+	    ne32_pos_sel0(1, 10, 111, 222) != 111 ||
+	    ne32_pos_sel0(1, 42, 111, 222) != 222 ||
+	    ne32_pos_sel0(1, -1, 111, 222) != 111) {
+		fprintf(stderr, "ne32_pos_sel0 failed\n"); return 1;
+	}
+
+	/* Pos 3: extsw -> Kw arith + retw and jtbl */
+	if (ne32_pos_extsw_arith_retw(-1) != 6 ||
+	    ne32_pos_extsw_arith_retw((int32_t)0x80000000u) != (int32_t)0x80000007u ||
+	    ne32_pos_extsw_arith_retw(0x7fffffff) != (int32_t)0x80000006u) {
+		fprintf(stderr, "ne32_pos_extsw_arith_retw failed\n"); return 1;
+	}
+	if (ne32_pos_extsw_jtbl(0) != 100 || ne32_pos_extsw_jtbl(1) != 101 ||
+	    ne32_pos_extsw_jtbl(2) != 102 || ne32_pos_extsw_jtbl(3) != 999 ||
+	    ne32_pos_extsw_jtbl(-1) != 999 || ne32_pos_extsw_jtbl((int32_t)0x80000000u) != 999) {
+		fprintf(stderr, "ne32_pos_extsw_jtbl failed\n"); return 1;
+	}
+
+	/* Pos 4: chained extsw -> extuw */
+	if (ne32_pos_chain(-1) != 8 || ne32_pos_chain(0) != 9 ||
+	    ne32_pos_chain((int32_t)0x80000000u) != (int32_t)0x80000009u) {
+		fprintf(stderr, "ne32_pos_chain failed\n"); return 1;
+	}
+
+	/* Pos 5: Kl source with dirty upper 32 bits -> extuw -> jnz/retw */
+	if (ne32_pos_kl_dirty(0x1234567800000000ULL, &out) != 0 || out != 0) {
+		fprintf(stderr, "ne32_pos_kl_dirty(dirty zero) failed\n"); return 1;
+	}
+	if (ne32_pos_kl_dirty(0x123456780000002aULL, &out) != 42 || out != 1) {
+		fprintf(stderr, "ne32_pos_kl_dirty(dirty 42) failed\n"); return 1;
+	}
+
+	/* General safety regression: sub-32-bit extensions must NEVER be stripped */
+	if (ne32_neg_extub_jnz(0x100, &out) != 0 || out != 0 ||
+	    ne32_neg_extub_jnz(0x101, &out) != 1 || out != 1 ||
+	    ne32_neg_extub_jnz((int32_t)0x80000000u, &out) != 0 || out != 0) {
+		fprintf(stderr, "ne32_neg_extub_jnz failed\n"); return 1;
+	}
+	if (ne32_neg_extsb_cmp(0x80) != 1 || ne32_neg_extsb_cmp(0x7f) != 0 ||
+	    ne32_neg_extsb_cmp(0x100) != 0 || ne32_neg_extsb_cmp(-1) != 1) {
+		fprintf(stderr, "ne32_neg_extsb_cmp failed\n"); return 1;
+	}
+	if (ne32_neg_extuh_jnz(0x10000, &out) != 0 || out != 0 ||
+	    ne32_neg_extuh_jnz(0x10001, &out) != 1 || out != 1 ||
+	    ne32_neg_extuh_jnz((int32_t)0x80000000u, &out) != 0 || out != 0) {
+		fprintf(stderr, "ne32_neg_extuh_jnz failed\n"); return 1;
+	}
+	if (ne32_neg_extsh_cmp(0x8000) != 1 || ne32_neg_extsh_cmp(0x7fff) != 0 ||
+	    ne32_neg_extsh_cmp(0x10000) != 0 || ne32_neg_extsh_cmp(-1) != 1) {
+		fprintf(stderr, "ne32_neg_extsh_cmp failed\n"); return 1;
+	}
+
+	/* Neg 1: Kl use keeps extuw/extsw with exact upper-32-bit zero/sign extension */
+	if (ne32_neg_kl_extuw_kept(0xdeadbeef80000001ULL, &out) != 0x0000000080000001ULL || out != 1) {
+		fprintf(stderr, "ne32_neg_kl_extuw_kept(dirty non-zero) failed\n"); return 1;
+	}
+	if (ne32_neg_kl_extuw_kept(0xdeadbeef00000000ULL, &out) != 0ULL || out != 0) {
+		fprintf(stderr, "ne32_neg_kl_extuw_kept(dirty zero) failed\n"); return 1;
+	}
+	if (ne32_neg_kl_extsw_kept(0x0000000080000001ULL, &out) != (int64_t)0xffffffff80000001ULL || out != 1) {
+		fprintf(stderr, "ne32_neg_kl_extsw_kept(neg32) failed\n"); return 1;
+	}
+	if (ne32_neg_kl_extsw_kept(0xdeadbeef7fffffffULL, &out) != 0x000000007fffffffLL || out != 1) {
+		fprintf(stderr, "ne32_neg_kl_extsw_kept(pos32 dirty) failed\n"); return 1;
+	}
+	if (ne32_neg_kl_extsw_kept(0xdeadbeef00000000ULL, &out) != 0LL || out != 0) {
+		fprintf(stderr, "ne32_neg_kl_extsw_kept(zero dirty) failed\n"); return 1;
+	}
+
+	/* Neg 2: shared cmp + Kl store keeps extuw without arm64 extra-mov regression */
+	if (ne32_neg_cmp_shared_kl(0, 10, &out, &out2) != 22 || out != 0 || out2 != 77) {
+		fprintf(stderr, "ne32_neg_cmp_shared_kl(0, 10) failed\n"); return 1;
+	}
+	if (ne32_neg_cmp_shared_kl(1, 10, &out, &out2) != 11 || out != 1 || out2 != 1) {
+		fprintf(stderr, "ne32_neg_cmp_shared_kl(1, 10) failed\n"); return 1;
+	}
+	if (ne32_neg_cmp_shared_kl(1, 50, &out, &out2) != 22 || out != 0 || out2 != 0) {
+		fprintf(stderr, "ne32_neg_cmp_shared_kl(1, 50) failed\n"); return 1;
+	}
+
+	/* Neg 3: Kl-source extuw -> jtbl handles dirty upper 32 bits */
+	if (ne32_neg_kl_jtbl(0xdeadbeef00000000ULL) != 100 ||
+	    ne32_neg_kl_jtbl(0xdeadbeef00000001ULL) != 101 ||
+	    ne32_neg_kl_jtbl(0xdeadbeef00000002ULL) != 999 ||
+	    ne32_neg_kl_jtbl(0x00000001ffffffffULL) != 999) {
+		fprintf(stderr, "ne32_neg_kl_jtbl failed\n"); return 1;
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/ne32_host.s" "$NE32"
+"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.s" -o "$TMP/ne32_run"
+"$TMP/ne32_run"
+"$QBE" -K --obj -o "$TMP/ne32_host.o" "$NE32"
+"$CC_BIN" -O2 "$TMP/ne32_main.c" "$TMP/ne32_host.o" -o "$TMP/ne32_run_obj"
+"$TMP/ne32_run_obj"
+echo "[PASS] narrow_ext32: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + sel0/chain/kl_dirty + shared-Kl & Kl-jtbl negative controls + host run"

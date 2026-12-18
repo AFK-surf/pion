@@ -884,6 +884,7 @@ void ssacheck(Fn *);
 
 /* copy.c */
 int narrowpars(Fn *fn);
+int narrow_ext32_uses(Fn *fn);
 Ref copyref(Fn *, Blk *, Ins *);
 Ref phicopyref(Fn *, Blk *, Phi *);
 

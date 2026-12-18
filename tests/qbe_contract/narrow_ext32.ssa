@@ -1,0 +1,202 @@
+# Contract test for narrow_ext32_uses (vendor/qbe/copy.c):
+# - Positive controls:
+#   1. ne32_pos_shortcircuit_jnz: Pion-style short-circuit `&&` (`ceqw` -> `extuw`
+#      -> `phi` -> `jnz`) threaded by threadjmp; narrow_ext32_uses unwraps `extuw`
+#      on `jnz` and drops dead `extuw`, allowing isel to fuse `ceqw` directly into
+#      the branch (0 setcc on amd64*, 0 cset on arm64*).
+#   2. ne32_pos_sel0: `csltw` -> `extuw` -> `jnz` -> `phi` lowered to `Osel0` by
+#      ifconvert; narrow_ext32_uses unwraps `extuw` on `Osel0` and fuses `csltw`
+#      into cmov/csel (0 setcc on amd64*, 0 cset on arm64*).
+#   3. ne32_pos_extsw_arith_retw / ne32_pos_extsw_jtbl: `extsw` feeding `Kw`
+#      arithmetic, `retw`, and `jtbl` is stripped and removed (0 register movslq
+#      on amd64*, 0 sxtw on arm64*, 0 sext.w on rv64).
+#   4. ne32_pos_chain: chained `extsw` -> `extuw` feeding `Kw` arithmetic & `retw`
+#      is fully stripped and removed.
+#   5. ne32_pos_kl_dirty: `Kl` source with dirty upper 32 bits through `extuw` ->
+#      `jnz` and `retw` strips `extuw` and still tests/returns only low 32 bits.
+# - General safety regression controls (sub-32-bit extensions):
+#   6. ne32_neg_extub_jnz / ne32_neg_extsb_cmp / ne32_neg_extuh_jnz /
+#      ne32_neg_extsh_cmp: sub-32-bit extensions alter bits 8..31 and must stay.
+# - Negative controls (non-narrow / Kl-source preservation):
+#   7. ne32_neg_kl_extuw_kept / ne32_neg_kl_extsw_kept: when extuw/extsw also has
+#      a 64-bit (Kl) use (retl), the extension is kept and upper 32 bits match.
+#   8. ne32_neg_cmp_shared_kl: `csltw` -> `extuw` shared by `storel` (Kl) and
+#      `jnz`; must NOT unwrap through the live Kl extension (avoids arm64 extra
+#      reg-reg mov regression when seljmp cannot fuse multi-use comparisons).
+#   9. ne32_neg_kl_jtbl: `Kl` source `extuw` -> `jtbl`; must NOT strip `extuw`
+#      so amd64_table_word preserves single-movl zero-extension with 0 movq.
+
+export function w $ne32_pos_shortcircuit_jnz(w %a, w %b, l %out) {
+@start
+	jnz %a, @rhs, @join
+@rhs
+	%c =w ceqw %b, 42
+	%l =l extuw %c
+	jmp @join
+@join
+	%p =l phi @start 0, @rhs %l
+	jnz %p, @yes, @no
+@yes
+	storew 1, %out
+	ret 11
+@no
+	storew 0, %out
+	ret 22
+}
+
+export function w $ne32_pos_sel0(w %a, w %b, w %x, w %y) {
+@start
+	jnz %a, @rhs, @join
+@rhs
+	%c =w csltw %b, 42
+	%l =l extuw %c
+	jmp @join
+@join
+	%p =l phi @start 0, @rhs %l
+	jnz %p, @t, @f
+@t
+	jmp @end
+@f
+	jmp @end
+@end
+	%r =w phi @t %x, @f %y
+	ret %r
+}
+
+export function w $ne32_pos_extsw_arith_retw(w %x) {
+@start
+	%e =l extsw %x
+	%s =w add %e, 7
+	%e2 =l extsw %s
+	ret %e2
+}
+
+export function w $ne32_pos_extsw_jtbl(w %idx) {
+@start
+	%e =l extsw %idx
+	jtbl %e, @def, @c0, @c1, @c2
+@c0
+	ret 100
+@c1
+	ret 101
+@c2
+	ret 102
+@def
+	ret 999
+}
+
+export function w $ne32_pos_chain(w %x) {
+@start
+	%e1 =l extsw %x
+	%e2 =l extuw %e1
+	%s =w add %e2, 9
+	%e3 =l extsw %s
+	%e4 =l extuw %e3
+	ret %e4
+}
+
+export function w $ne32_pos_kl_dirty(l %raw, l %out) {
+@start
+	%u =l extuw %raw
+	jnz %u, @yes, @no
+@yes
+	storew 1, %out
+	ret %u
+@no
+	storew 0, %out
+	ret %u
+}
+
+export function w $ne32_neg_extub_jnz(w %x, l %out) {
+@start
+	%b =l extub %x
+	jnz %b, @yes, @no
+@yes
+	storew 1, %out
+	ret 1
+@no
+	storew 0, %out
+	ret 0
+}
+
+export function w $ne32_neg_extsb_cmp(w %x) {
+@start
+	%b =l extsb %x
+	%c =w csltw %b, 0
+	ret %c
+}
+
+export function w $ne32_neg_extuh_jnz(w %x, l %out) {
+@start
+	%h =l extuh %x
+	jnz %h, @yes, @no
+@yes
+	storew 1, %out
+	ret 1
+@no
+	storew 0, %out
+	ret 0
+}
+
+export function w $ne32_neg_extsh_cmp(w %x) {
+@start
+	%h =l extsh %x
+	%c =w csltw %h, 0
+	ret %c
+}
+
+export function l $ne32_neg_kl_extuw_kept(l %raw, l %out) {
+@start
+	%u =l extuw %raw
+	jnz %u, @yes, @no
+@yes
+	storew 1, %out
+	ret %u
+@no
+	storew 0, %out
+	ret %u
+}
+
+export function l $ne32_neg_kl_extsw_kept(l %raw, l %out) {
+@start
+	%s =l extsw %raw
+	jnz %s, @yes, @no
+@yes
+	storew 1, %out
+	ret %s
+@no
+	storew 0, %out
+	ret %s
+}
+
+export function w $ne32_neg_cmp_shared_kl(w %a, w %b, l %out, l %out2) {
+@start
+	storel 77, %out2
+	jnz %a, @rhs, @join
+@rhs
+	%c =w csltw %b, 42
+	%l =l extuw %c
+	storel %l, %out2
+	jmp @join
+@join
+	%p =l phi @start 0, @rhs %l
+	jnz %p, @yes, @no
+@yes
+	storew 1, %out
+	ret 11
+@no
+	storew 0, %out
+	ret 22
+}
+
+export function w $ne32_neg_kl_jtbl(l %raw) {
+@start
+	%u =l extuw %raw
+	jtbl %u, @def, @c0, @c1
+@c0
+	ret 100
+@c1
+	ret 101
+@def
+	ret 999
+}
