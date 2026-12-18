@@ -1282,8 +1282,10 @@ n_peff14=$(ls "$CAS14"/usig/*.peff 2>/dev/null | wc -l | tr -d ' ')
 [ "$n_peff14" -eq 3 ] || fail "want 3 .peff sidecars, got $n_peff14"
 # Verified sidecars alone supply the unit key on a hit. Evict the objects
 # only, so selective emission must reconstruct the same sibling effects.
+# peff_build [VAR=val...]: warm rebuild, the assignments in the environment of
+# "$PIONC" only (a prefix on the function call would outlive it in POSIX sh).
 peff_build() {
-  env PION_CACHE_DIR="$CAS14" PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP_DIR/out14_2/app.bin" \
+  env PION_CACHE_DIR="$CAS14" PION_CAS_TRACE=1 "$@" "$PIONC" build --release -o "$TMP_DIR/out14_2/app.bin" \
     "$F14/a.pion" "$F14/b.pion" "$F14/c.pion" 2>"$TMP_DIR/peff.trace" ||
     { cat "$TMP_DIR/peff.trace" >&2; fail "peff warm build failed"; }
   same_linked_image "$TMP_DIR/out14_2/app.bin" "$TMP_DIR/out14_1/app.bin" || fail "peff warm != cold"
@@ -1293,7 +1295,7 @@ peff_build() {
 mkdir -p "$TMP_DIR/peff_bar"
 : > "$TMP_DIR/peff_bar/release.fifo"
 rm -f "$CAS14"/obj/*.osha
-PION_TEST_CAS_BATCH_PIN_BARRIER="$TMP_DIR/peff_bar" PION_TEST_CAS_BATCH_PIN_PREFIX="usig:" peff_build
+peff_build PION_TEST_CAS_BATCH_PIN_BARRIER="$TMP_DIR/peff_bar" PION_TEST_CAS_BATCH_PIN_PREFIX="usig:"
 [ -s "$TMP_DIR/peff_bar/ready.fifo" ] || fail "no batched peff pin"
 grep -q '^\[cas\] bin=[^ ]* HIT ' "$TMP_DIR/peff.trace" || fail "peff no-op missed bin"
 for obj in "$CAS14"/obj/*.o; do

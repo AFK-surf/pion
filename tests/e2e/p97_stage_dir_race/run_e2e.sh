@@ -205,14 +205,14 @@ pub fn main(world : World) -> Int {
 }
 EOF
 OUT1="$W/o1/bin"
-PION_CACHE_DIR="$W/cas_o" with_leftovers "$OUT1" "$PIONC" build -o "$OUT1/app" "$W/app/main.pion" \
+with_leftovers "$OUT1" env PION_CACHE_DIR="$W/cas_o" "$PIONC" build -o "$OUT1/app" "$W/app/main.pion" \
   || { cat "$W/o1/cmd.out"; fail "build -o next to leftovers"; }
 [ "$("$OUT1/app")" = "p97 ok" ] || fail "build -o next to leftovers: wrong output"
 check_leftovers "$OUT1" "$(cat "$W/o1/planted.pid")" "build -o"
 echo "p97 build -o skips 65 same-pid leftovers and keeps them: OK"
 
 CAS1="$W/cas_t1"
-PION_CACHE_DIR="$CAS1" with_leftovers "$CAS1/testbin" "$PIONC" test --jobs 4 --json "$WS" \
+with_leftovers "$CAS1/testbin" env PION_CACHE_DIR="$CAS1" "$PIONC" test --jobs 4 --json "$WS" \
   || { cat "$CAS1/cmd.out"; fail "test --jobs 4 next to leftovers"; }
 T1=$(cat "$CAS1/cmd.out")
 echo "p97 test with leftovers -> $T1"

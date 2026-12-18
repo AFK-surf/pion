@@ -368,7 +368,7 @@ for LK in "" --locked; do
   fi
   # A fresh git cache sees the moved tag: still the recorded commit, with a warning.
   # shellcheck disable=SC2086
-  PION_GIT_CACHE_DIR="$TMP_DIR/git_cache_fresh_$LK" track v1 any $LK --tag t1
+  (export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache_fresh_$LK"; track v1 any $LK --tag t1)
   grep -q "^warning: tag \`t1\` of .* now points to ${V2%"${V2#????????????}"}, not to ${V1%"${V1#????????????}"}" "$TMP_DIR/track.err" ||
     fail "moved tag without a warning: $(cat "$TMP_DIR/track.err")"
   # shellcheck disable=SC2086

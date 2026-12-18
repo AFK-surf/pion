@@ -36,15 +36,26 @@ fail() {
 }
 
 N=0
-# run_case <name> <want> <dir> <files...>: native dev (cold, fresh CAS),
-# --release, Wasm32, every file in one unit, then incremental builds.
+# build_run <cas> <verify 0|1> <what> <want> <args...>: build on CAS <cas>
+# (under PION_SIG_VERIFY_DEMAND=1 when <verify> is 1) and check the output.
+# The environment goes to "$PIONC" itself: an assignment prefix on a shell
+# function call stays set after it returns in POSIX sh, and build_run must run
+# in this shell to count N.
 build_run() {
-  what="$1"
-  want="$2"
-  shift 2
+  cas="$1"
+  verify="$2"
+  what="$3"
+  want="$4"
+  shift 4
   N=$((N + 1))
   out="$TMP_DIR/bin$N"
-  "$PIONC" build -o "$out" "$@" > "$TMP_DIR/err" 2>&1 || { cat "$TMP_DIR/err" >&2; fail "$what: build failed"; }
+  if [ "$verify" = 1 ]; then
+    PION_CACHE_DIR="$cas" PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$out" "$@" > "$TMP_DIR/err" 2>&1 \
+      || { cat "$TMP_DIR/err" >&2; fail "$what: build failed"; }
+  else
+    PION_CACHE_DIR="$cas" "$PIONC" build -o "$out" "$@" > "$TMP_DIR/err" 2>&1 \
+      || { cat "$TMP_DIR/err" >&2; fail "$what: build failed"; }
+  fi
   got=$("$out") || fail "$what: run failed"
   [ "$got" = "$want" ] || fail "$what: output '$got', want '$want'"
 }
@@ -59,14 +70,14 @@ check_case() {
     files="$files $dir/$f"
   done
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_$name" build_run "$name multi-file cold" "$want" $files
+  build_run "$TMP_DIR/cas_$name" 0 "$name multi-file cold" "$want" $files
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_$name" PION_SIG_VERIFY_DEMAND=1 build_run "$name multi-file warm verify" "$want" $files
+  build_run "$TMP_DIR/cas_$name" 1 "$name multi-file warm verify" "$want" $files
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_${name}_rel" build_run "$name multi-file --release" "$want" --release $files
+  build_run "$TMP_DIR/cas_${name}_rel" 0 "$name multi-file --release" "$want" --release $files
   # shellcheck disable=SC2086
   cat $files > "$dir/one.pion"
-  PION_CACHE_DIR="$TMP_DIR/cas_${name}_one" build_run "$name single file" "$want" "$dir/one.pion"
+  build_run "$TMP_DIR/cas_${name}_one" 0 "$name single file" "$want" "$dir/one.pion"
   if [ "$HAVE_NODE" = 1 ]; then
     for mode in "" --release; do
       # shellcheck disable=SC2086
@@ -96,11 +107,11 @@ edit_case() {
     files="$files $dir/$f"
   done
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_$name" build_run "$name warm after $file edit" "$want" $files
+  build_run "$TMP_DIR/cas_$name" 0 "$name warm after $file edit" "$want" $files
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_$name" PION_SIG_VERIFY_DEMAND=1 build_run "$name warm verify after $file edit" "$want" $files
+  build_run "$TMP_DIR/cas_$name" 1 "$name warm verify after $file edit" "$want" $files
   # shellcheck disable=SC2086
-  PION_CACHE_DIR="$TMP_DIR/cas_${name}_cold$N" build_run "$name cold after $file edit" "$want" $files
+  build_run "$TMP_DIR/cas_${name}_cold$N" 0 "$name cold after $file edit" "$want" $files
 }
 
 mk() {
