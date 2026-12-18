@@ -316,6 +316,7 @@ Skips `*_test.pion`: put `bench` blocks in other files such as `*_bench.pion` (0
 Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`. `--workspace`: all members (`test`/`check`/`lint`).
 `--events <file>` streams NDJSON (`run_start`, `unit_start`, `unit_done`, `summary`) alongside text or `--json`. Match by `unit` to find unfinished batches. No `-` or `--no-run`.
 `--affected-from X --write-reach X` runs affected tests and refreshes X on success. Omit `--filter`.
+A pure test's pass (no IO, clock, threads, mutable globals or `extern "C"` in its reach) is cached in `testres/`; an unchanged test is reported `ok` without linking or running. `--no-test-cache` (or `PION_NO_TEST_CACHE=1`) runs every test.
 `--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`); it caches `testbin` only for pure-Pion packages (`c_sources`/`[link]` ones relink each time). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc
@@ -345,7 +346,7 @@ Reuse registry packages before writing parsers or codecs.
 
 ### cache | - | §6 | pionc cache
 Build CAS: `$PION_CACHE_DIR`. Git/registry: `$PION_DEP_CACHE_DIR` or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`. Remote HTTP CAS: `$PION_REMOTE_CAS_URL` (`*_TOKEN`, `*_READONLY=1`, `*_TIMEOUT_MS`; off with `--offline`).
-CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-bin] [--used-since <restore time>] [--max-mb N]` to avoid manual cache pruning.
+CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)`. Restore via `pionc cache key --json` → `restore_prefix`. Before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-bin] [--used-since <restore time>] [--max-mb N]` to avoid manual cache pruning.
 
 ### clean | - | §6 | pionc clean
 

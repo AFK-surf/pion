@@ -135,16 +135,16 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
 6. **Sub-150ms Incremental Compile, Tiny Binaries, Zero `target/`**:
    - Package-level separate compilation via `.pionsig` compact interface files: editing a function body without changing its `pub` signature yields 100% cache hit on downstream packages.
    - **Global Content-Addressed Cache** (`$PION_CACHE_DIR`, default `~/.cache/pion/cas`), LRU-evicted (`$PION_CACHE_MAX_MB`,
-     default 2048). **NEVER writes a `target/` or `_build/` directory inside the source tree.** Every CAS bucket (`sig/`, `usig/`, `ssa/`, `obj/`, `rt/`, `bin/`, `testbin/`, `testmeta/`,
-     `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `benchbin:`, `usig:`, `fsum:`, `lean:`,
+     default 2048). **NEVER writes a `target/` or `_build/` directory inside the source tree.** Every CAS bucket (`sig/`, `usig/`, `ssa/`, `obj/`, `rt/`, `bin/`, `testbin/`, `testmeta/`, `testres/`,
+     `benchbin/`, `lean/`) is tracked in `index.tsv` (using prefixes `nativebin:`, `wasmbin:`, `testbin:`, `testmeta:`, `testres:`, `benchbin:`, `usig:`, `fsum:`, `lean:`,
      or bare hash keys) and cleaned by `pionc cache clear`/`clean`.
      When total indexed bytes stay within `$PION_CACHE_MAX_MB` (`total <= max_bytes`), eviction is a no-op (zero entries removed).
-     When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
+     When `total > max_bytes`, unprotected entries are evicted in global LRU order down to the 80% watermark, breaking same-timestamp ties by evicting final-linked executables (`nativebin:`, `wasmbin:`, `testbin:`, `benchbin:`) before reusable `sig/`/`obj/`/`testmeta:`/`testres:` artifacts (always respecting active pins and returned `keep_keys`, and recomputing remaining disk bytes + reporting `failed_evictions` if any file fails to unlink).
      Outside `index.tsv.lock`,
      a snapshot-based self-healing orphan sweeper (`drv_cas_sweep_orphans`) treats the bucket directories as the truth and `index.tsv` as their cache.
      Every finished artifact is published under a temporary name and renamed into place, so a regular file that no row owns (ownership is per file, through the rows' file lists `cas_key_files`,
      the same live set the sweeper keeps, looked up through the few keys that can own a name, `cas_file_owner_keys`) and whose name a key owns (`cas_adoptable_key`, checked against that key's file list: `<key>.o`/`.objs`/`.cmeta`/… in `obj/`, `testbin:<name>`,
-     `testmeta:<name>.tsv`, `nativebin:`/`wasmbin:` in `bin/`, `usig:`/`fsum:` in `usig/`, …) non-empty or empty in a format that may be (`cas_artifact_may_be_empty`: `sig/*.pionsig`/`*.pionstub`,
+     `testmeta:<name>.tsv`, `testres:<64 hex>`, `nativebin:`/`wasmbin:` in `bin/`, `usig:`/`fsum:` in `usig/`, …) non-empty or empty in a format that may be (`cas_artifact_may_be_empty`: `sig/*.pionsig`/`*.pionstub`,
      `usig/*.sig`/`*.stub`/`*.fsig`, `*.syms`) — published by a run killed before it wrote the index, or restored by CI `actions/cache` without its row and with an old mtime — is adopted into `index.tsv` at any age with its on-disk size and clamped `mtime`,
      and afterwards leaves the CAS only through LRU eviction;
      adoption and deletion are one decision per file under `index.tsv.lock`, so no adoptable file is ever unlinked first.
@@ -2611,7 +2611,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     Duplicate test names in the baseline force a full run of that package and allow a clean replacement.
     A missing baseline selects all candidates and a successful run initializes it when the paths coincide.
   - `--explain` and `--allow-unverified-baseline` require `--affected-from`.
-  - Without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur, and normal compilation SSA and `--json` output are byte-for-byte unchanged.
+  - The pure-test result cache (`testres/`, below) also scans and writes `.reach` sidecars on every native package or workspace run that executes tests.
+    With `--no-test-cache` (or `PION_NO_TEST_CACHE=1`), `--no-run`, `--events`, `--target wasm32` or a bare `.pion` target, and without `--write-reach` or `--affected-from`, zero reachability scanning and zero `.reach` sidecar writes occur.
+    Compilation SSA, objects and every linked program are byte-for-byte unchanged either way (sidecars are separate CAS files).
   - **Sidecars (`reach-v1`) and warm-cache rebuild (`reach_missing`)**: when active, each compiled dependency unit/chunk writes `$PION_CACHE_DIR/ssa/<key>.reach` and each test object writes `$PION_CACHE_DIR/testbin/<okey>.reach`, each carrying its bound object key and a full payload SHA-256 checksum.
     Local symbols are scoped by the host-path-independent four-tuple `(stable_pkg_id, logical_unit_id, chunk_idx, kind, sym)` (with test objects in `(stable_pkg_id, "testobj", 0)`).
     When hashing `pion_test_fn_<i>` definitions, the numeric index is stripped so inserting a test above does not disturb existing tests.
@@ -2640,6 +2642,20 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     `link_input_incomplete` (any external `[link].objects`, non-system/path `libs`, `search_paths`, non-whitelisted `flags` including `-all_load`, untrackable linker environment variables, or unreadable link inputs),
     `reach_unavailable`, `reach_corrupt`, `reach_mismatch`, `dup_export`, `dup_test_name`, and `opaque_native_exports`.
     `env_changed` covers toolchain, `release`, `-D`, `cli_libs`, `[test] build_bin` executables, C/RC objects, link options, and effective link context.
+- **Pure-test result cache (`testres/`)**: on a native package or workspace run that executes tests, a test whose verdict is a function of its code alone records its pass, and an unchanged pass is reported again without linking the test binary or starting a process.
+  - **Static purity (`test_pure`, fail-closed)**: over the same Tarjan SCC DAG as `test_fp`, bottom-up, an SCC is pure when every successor SCC is pure and every external leaf symbol (defined in no bound unit) is on an exact allowlist of deterministic runtime entry points: allocation and RC, `String`/`StringBuilder`/`Array`/`Bytes`/`Map`/box helpers, number formatting and parsing, `pion_sha256_hex`, `pion_panic`/`pion_panic_oob`/`pion_debug_assert`, the `pion_simd_*` kernels, `pion_math_*` and libm, `mem*`, the `pion_mt_flag` read and the compiler's top-level initializer guard `pion_once_call` (its initializer is an edge, so it is checked too).
+    Every other leaf is impure: the clock (`pion_clock_monotonic_us`), `World` IO (`pion_world_*`), files, sockets, polling, sleep, `scope`/`spawn`, mutexes, channels, atomics, thread-locals (`pion_tl_get`), raw pointers, allocator statistics, panic hooks, reads of a mutable `!Send` top-level global (`pion_rc_mg_load`, so state one test leaves for another is never cached) and any user `extern "C"` symbol.
+    A test is pure when its own SCC is pure, every `init_consts` root its `$main` runs resolves to a pure SCC, and the package links no opaque native code (`c_sources` stubs or `[link]`/`[link.test]` libraries, objects, frameworks, flags or search paths).
+  - **Package gates (fail-closed: the package runs every test)**: `--no-test-cache` / `PION_NO_TEST_CACHE=1`, `--no-run`, `--events`, `--target wasm32`, bare `.pion` targets, unavailable or corrupt `.reach` sidecars, `link_input_incomplete`, opaque native code, `[test] build_bin`, `stub_fallbacks`, a CAS without pins (private test-binary directory), and duplicate test names (`dup_test_name`).
+  - **Key and entry**: `testres_key = sha256("testres-v1|" + host_fp + "|" + qbe_target + "|" + ("1" | "0" for --release) + "|" + env_fp + "|" + test_fp)`, with `env_fp` and `test_fp` as for `--write-reach`;
+    the entry is `$PION_CACHE_DIR/testres/<testres_key>` holding exactly `pass-v1\n` (index key `testres:<testres_key>`), written only for a test that passed in its own batch (never a failure, and never a pass recovered by an isolated rerun).
+    It is written in place (never through a symlink): a reader accepts only a regular file with exactly that content, so a torn, truncated or foreign entry is a miss.
+  - **Before linking**: when every selected test of a package hits, its binary is neither linked nor started;
+    otherwise only the missing and impure tests run.
+    Results keep test order: text lines, `--json` objects (`ok:true`, no `output`) and `--timings` (`0.0ms` for a cached test) are those of a run that executed them.
+  - `PION_CAS_TRACE=1` prints `[cas] testres=<pkg> hit=<H> miss=<M> impure=<I>` per package, with ` reason=<gate>` when a gate keeps the package uncached.
+  - Residual nondeterminism the static check cannot see (for example a verdict that depends on per-process seeded `Map` iteration order) makes a test flaky already;
+    `testres/` then records its first pass.
 - **Test process environment**: every test process (native batches, `--isolate` runs and their fallbacks, `--jobs` parallel units, and the Wasm32 `node` runner) starts with stdin on the null device (`/dev/null` / `NUL`, so a test reading stdin gets EOF instead of waiting on the terminal) and, for a `pion.toml` package, with its own `PION_TEST_PKG_DIR` (the absolute directory of the package's `pion.toml`) and `PION_TEST_BIN` (the package's executable when it declares `[test] build_bin = true`;
   removed from the environment otherwise, so a caller's value never reaches another package). These are set per process (`pion_cli_exec_env` in `libpionrt_cli.a`;
   `libpionrt.a` is unchanged), so a test sees the same values whether its package is tested alone or together with others, serially or in parallel.
@@ -3390,7 +3406,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   if any live peer `.pin.lock` has a missing, unreadable, or malformed `.pin` file, pruning fails closed and skips checkout eviction for that round), and a grace window (`$PION_GIT_PRUNE_GRACE_MS`, default `60000 ms`). Both LRU eviction and reclamation of superseded `sparse/<rev>` directories (when the sealed full checkout contains the manifests for every sealed sparse subdirectory) respect live peer pins and `$PION_GIT_PRUNE_GRACE_MS`, moving evicted directories atomically into `<git_root>/trash/` under `pins.flock` + non-blocking `trylock(<co>.flock)` and removing read-only trees outside all locks without following symlinks;
   reuse updates throttled `<co>.used` timestamps per `$PION_GIT_LRU_TOUCH_MS` (default `60000 ms`). `pionc cache prune --json` includes `git_evicted`, `git_failed_evictions`, `git_before_bytes`, `git_after_bytes`, and `git_max_bytes`, and folds swept git `trash/` / stale `*.tmp.*` / orphan `.ro` & `.used` leftovers into `orphans_removed` and `orphan_bytes_removed`. Note for mixed-version upgrades: pre-pin older `pionc` binaries do not write git peer pins or `.used` markers and are protected only by `$PION_GIT_PRUNE_GRACE_MS`;
   upgrade concurrent builders sharing a cache before enabling aggressive pruning.
-- **`pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-testmeta] [--drop-bin] [--used-since <unix-seconds>] [--max-mb <N>] [--json]`** (first-class CI cache governance;
+- **`pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-testmeta] [--drop-testres] [--drop-bin] [--used-since <unix-seconds>] [--max-mb <N>] [--json]`** (first-class CI cache governance;
   downstream repositories must not delete CAS/git-cache subdirectories with their own scripts): shrinks the caches to what a later CI job can reuse, right before they are saved.
   The CAS root defaults to `$PION_CACHE_DIR` / `~/.cache/pion/cas`;
   the git cache to `--git-dir` > `$PION_GIT_CACHE_DIR` > `$PION_DEP_CACHE_DIR/git` > `<--cache-dir>/git` (only when `--cache-dir` is given) > the default chain of `pionc cache stats`;
@@ -3408,7 +3424,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Unadoptable orphans (such as `testbin/uctmp_*` and 0-byte files in formats that may not be empty) are swept outside `index.tsv.lock` (`grace_ms = 0` when no peer CAS session is live, `60 s` otherwise) and folded into `removed_files`/`removed_bytes`.
   **On request**: `--drop-ssa` (the `ssa/<key>.ssa` texts, the primary CAS artefact of Wasm32 builds, kept by default;
   `ssa/<key>.syms` and `ssa/<key>.reach` sidecars stay, because `--profile` builds require `.syms` and reachability runs require `.reach` to avoid `REBUILD_REACH`), `--drop-testbin` (linked test executables in `testbin/`;
-  reusable `testbin/<okey>.o` objects, `testbin/<okey>.reach` sidecars and `testmeta/` entries stay, excluding transient and `uctmp_*` leftovers), `--drop-testmeta` (`testmeta/`), `--drop-bin` (`bin/`).
+  reusable `testbin/<okey>.o` objects, `testbin/<okey>.reach` sidecars and `testmeta/` entries stay, excluding transient and `uctmp_*` leftovers), `--drop-testmeta` (`testmeta/`), `--drop-testres` (`testres/`, cached pure-test passes, kept by default), `--drop-bin` (`bin/`).
   With `testmeta/` and reusable test objects (`obj/*.objs` chunks or `testbin/<okey>.o`) both kept, a later run skips checking and emitting the package (0 QBE) and only relinks;
   any edit to test sources, dependencies or compile-time inputs misses `testmeta/` and recompiles.
   Under `index.tsv.lock` every unpinned row loses its files in the dropped buckets;
@@ -3421,7 +3437,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   grace `$PION_GIT_PRUNE_GRACE_MS`, default `0`). A listed lockfile that is missing or fails to parse, or an empty `--locks` list, is an error before anything is removed.
   `--json` prints one line `{"ok":true,"action":"pack-ci","cache_dir":…,"git_dir":…,"before_bytes":…,"after_bytes":…,"removed_dirs":[…],"removed_files":…,"removed_bytes":…,"dropped_index_rows":…,"adopted_index_rows":…,"index_bytes":…,"used_since":N|null,"working_set":{"kept_entries","kept_bytes","removed_entries","removed_bytes"}|null,"max_mb":N|null,"evicted_entries":…,"failed_evictions":…,"kept_git_revs":…,"pruned_git_revs":…,"git_busy_skipped":…}` (`before_bytes`/`after_bytes`: on-disk bytes of the CAS tree plus the git cache tree when it lives outside it;
   `removed_files`/`removed_bytes`: every file removed by any step, `--max-mb` evictions and pruned checkout trees included;
-  `removed_dirs`: the cleared targets — `pins`, `ssa_tmp`, `ws_stage`, `priv_obj`, `inflight`, `ssa`, `testbin`, `testmeta`, `bin`, `git/repos`, `git/repos-v2`, `git/trash`, `git/checkouts`, `git/sparse` — that shrank or disappeared;
+  `removed_dirs`: the cleared targets — `pins`, `ssa_tmp`, `ws_stage`, `priv_obj`, `inflight`, `ssa`, `testbin`, `testmeta`, `testres`, `bin`, `git/repos`, `git/repos-v2`, `git/trash`, `git/checkouts`, `git/sparse` — that shrank or disappeared;
   `kept_git_revs`: distinct revs still checked out);
   errors exit 1 with `{"ok":false,"error":…}`. Text mode prints a four-line summary.
 - **`pionc cache key [--slot <name>] [--locks <p1,p2,...>] [--cc <path>] [--prefix <str>] [--json]`**: a deterministic CI cache key `<prefix>-<slot>-<os_arch>-<pion_id>-<cc_abi>-<locks_hash>` and its `restore_prefix` `<prefix>-<slot>-<os_arch>-<pion_id>-<cc_abi>-` (editing a lockfile changes only `locks_hash`, so a restore by prefix still finds the previous cache). `--slot` defaults to `default`, `--prefix` to `pion-cas-v1`;
@@ -3778,6 +3794,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   - `bin/wasm_<sha256>.wasm` (indexed as `wasmbin:<sha256>`)
   - `testbin/<sha256>` (`pionc test` objects and binaries, indexed as `testbin:<file>`, §5.3)
   - `testmeta/<sha256>.tsv` (`pionc test` source-hash metadata fast path mapping `test_src_key` to `NONE` or the test object key `<okey>` + escaped test names, indexed as `testmeta:<sha256>.tsv`, §5.3)
+  - `testres/<sha256>` (`pionc test` cached pure-test passes, `pass-v1\n`, indexed as `testres:<sha256>`, §5.3)
   - `lean/<sha256>.lcache` (`pionc extract-lean` cached extracted package files and metadata with trailing SHA-256 integrity digest, indexed as `lean:<sha256>`, §5.5)
   - `pins/<pid>_<seq>.pin` + `.pin.lock` (kernel-locked per-process live CAS pin files; automatically released on crash/SIGKILL and cleaned by subsequent runs)
   - `index.tsv` (`<key>\t<bytes>\t<last_access_ms>`, keys whitelist-validated via `cas_is_safe_key`; bucket removals verify real directories via `lstat`)

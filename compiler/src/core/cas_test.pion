@@ -767,7 +767,7 @@ test "cas_adoptable_key names a key cas_key_files gives the file to, for every k
   let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   let keys = [
     h, "p" + h, "cstub_" + h, "nativebin:app_" + h, "nativebin:app_0123456789abcdef.exe",
-    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:" + h + ".reach", "testbin:uc_" + h, "testmeta:" + h + ".tsv",
+    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:" + h + ".reach", "testbin:uc_" + h, "testmeta:" + h + ".tsv", "testres:" + h,
     "usig:ab_" + h, "fsum:" + h, "benchbin:b_0123456789abcdef", "lean:" + h,
   ]
   // Files whose adoption key is another key that owns the same file (the
@@ -1070,4 +1070,50 @@ test "cas_cstub_base_key_flag_boundaries" {
   assert_true(k1 != k2, "base keys differ across the flag boundary")
   assert_true(k2 == k3, "same flags, same key")
   assert_true(k1.length() == 64, "sha256 hex key")
+}
+
+///|
+test "cas testres: safe keys, traversal rejection, adoption, buckets and eviction priority" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_is_safe_key("testres:" + h), "testres key")
+  assert_true(!cas_is_safe_key("testres:"), "empty testres body")
+  assert_true(!cas_is_safe_key("testres:."), "dot testres body")
+  assert_true(!cas_is_safe_key("testres:../" + h), "testres traversal")
+  assert_true(!cas_is_safe_key("testres:a/b"), "testres separator")
+  assert_true(!cas_is_safe_key("testres:a\\b"), "testres backslash")
+  assert_true(!cas_is_safe_key("testres:a b"), "testres whitespace")
+  let files = cas_key_files("testres:" + h)
+  assert_eq(files.length(), 1)
+  assert_eq(files[0].0, "testres")
+  assert_eq(files[0].1, h)
+  assert_eq(cas_key_buckets("testres:" + h), ["testres"])
+  assert_eq(cas_key_files("testres:../x").length(), 0)
+  // Adoption: exactly a 64 lowercase-hex name; anything else is never adopted.
+  assert_eq(cas_adoptable_key("testres", h), Some("testres:" + h))
+  assert_eq(cas_adoptable_key("testres", h + ".tmp.1"), None)
+  assert_eq(cas_adoptable_key("testres", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), None)
+  assert_eq(cas_adoptable_key("testres", "abc"), None)
+  assert_eq(cas_adoptable_key("testres", "../" + h), None)
+  assert_eq(cas_file_owner_keys("testres", h), ["testres:" + h])
+  // A recorded pass is never empty and never a final-linked executable.
+  assert_true(!cas_artifact_may_be_empty("testres", h), "testres is never empty")
+  assert_true(!cas_is_bin_entry_key("testres:" + h), "testres is not bin")
+  let idx = cas_parse_index("testres:" + h + "\t8\t50\ntestres:../x\t8\t50\n")
+  assert_eq(idx.length(), 1)
+  assert_eq(idx[0].key, "testres:" + h)
+  // Same-timestamp tie: final-linked binaries go before reusable testres rows.
+  let tied = cas_parse_index(
+    "testres:" + h + "\t200\t50\ntestbin:tb1\t250\t50\nwasmbin:wb1\t250\t50\naaa_obj\t250\t50\n",
+  )
+  let res_tied = cas_evict_post_run(tied, 50L, 600L, [], [])
+  assert_eq(res_tied.evicted.length(), 2)
+  assert_eq(res_tied.evicted[0], "testbin:tb1")
+  assert_eq(res_tied.evicted[1], "wasmbin:wb1")
+  assert_true(res_tied.kept.length() == 2 && res_tied.kept[1].key == "testres:" + h, "testres kept")
+  // An older testres row is still evicted by plain LRU, and a pinned one never.
+  let lru = cas_parse_index("testres:" + h + "\t400\t1\naaa_new\t400\t9\n")
+  let res_lru = cas_evict_post_run(lru, 9L, 500L, [], [])
+  assert_eq(res_lru.evicted, ["testres:" + h])
+  let res_pin = cas_evict_post_run(lru, 9L, 500L, [], ["testres:" + h])
+  assert_eq(res_pin.evicted, ["aaa_new"])
 }

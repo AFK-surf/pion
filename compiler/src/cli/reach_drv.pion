@@ -7,6 +7,8 @@ struct DrvReachOpts {
   affected_from : String
   explain : Bool
   allow_unverified : Bool
+  /// `--no-test-cache` (or `PION_NO_TEST_CACHE=1`): never read or write `testres/`.
+  no_test_cache : Bool
 }
 
 ///|
@@ -16,6 +18,7 @@ fn drv_reach_opts_none() -> DrvReachOpts {
     affected_from: "",
     explain: false,
     allow_unverified: false,
+    no_test_cache: false,
   }
 }
 
@@ -59,6 +62,10 @@ struct DrvReachPkgInfo {
   opaque_exports_incomplete : Bool
   env_fp_base : String
   link_input_incomplete : Bool
+  /// `testres_key` inputs (`drv_testres_key`).
+  host_fp : String
+  qbe_target : String
+  release : Bool
 }
 
 ///|
@@ -82,6 +89,9 @@ fn drv_reach_pkg_info_empty(pkg_name : String, stable_id : String, pkg_dir : Str
     opaque_exports_incomplete: false,
     env_fp_base: "",
     link_input_incomplete: false,
+    host_fp: "",
+    qbe_target: "",
+    release: false,
   }
 }
 
@@ -248,7 +258,7 @@ fn drv_reach_write_unit_sidecar(
   obj_key : String,
   exported_c_syms : Array[String],
 ) -> Bool {
-  let unit = reach_scan_ssa(ssa, obj_key, exported_c_syms=exported_c_syms, fast_hash_str=Some(drv_sha256_str))
+  let unit = reach_scan_ssa(ssa, obj_key, exported_c_syms=exported_c_syms, fast_hash_str=Some(drv_sha256_bytes_str))
   let encoded = reach_encode_unit(unit, hash_str=drv_sha256_str)
   drv_write_cas_text_atomic(world, reach_path, encoded)
 }
@@ -781,6 +791,7 @@ fn drv_reach_eval_pkg_fingerprints(
     return Ok(ReachPkgFingerprints::{
       test_names: [],
       test_fps: [],
+      test_pure: [],
       init_order_fp: "",
       opaque_exports_fp: "",
     })
@@ -847,6 +858,7 @@ fn drv_reach_eval_pkg_fingerprints(
     info.has_opaque_native,
     [],
     info.opaque_exports_incomplete,
+    hash_str=drv_sha256_bytes_str,
   )
 }
 
@@ -857,4 +869,268 @@ fn drv_json_with_selection(json : String, sel_json : String) -> String {
     return json
   }
   slice_str(json, 0, json.length() - 1) + ",\"selection\":" + sel_json + "}"
+}
+
+///|
+/// A package whose every selected test was served from `testres/`: never
+/// linked or started, its passes reported before job `before_job` of the run.
+struct DrvTestresDone {
+  label : String
+  names : Array[String]
+  idx : Array[Int]
+  keys : Array[String]
+  before_job : Int
+}
+
+///|
+/// The `testres/` key of a pure test (`SPEC.md` §5.3): every input of its
+/// verdict, the host toolchain and runtime (`host_fp`), the target, the build
+/// mode, the link environment (`env_fp`) and its reachability closure (`test_fp`).
+fn drv_testres_key(
+  host_fp : String,
+  qbe_target : String,
+  release : Bool,
+  env_fp : String,
+  test_fp : String,
+) -> String {
+  drv_sha256_str(
+    "testres-v1|" +
+    host_fp +
+    "|" +
+    qbe_target +
+    "|" +
+    (if release { "1" } else { "0" }) +
+    "|" +
+    env_fp +
+    "|" +
+    test_fp,
+  )
+}
+
+///|
+/// Content of a `testres/<key>` entry: one recorded pass.
+fn drv_testres_pass_text() -> String {
+  "pass-v1\n"
+}
+
+///|
+/// True when `testres/<key>` holds a recorded pass (a regular file, never a link).
+fn drv_testres_hit(world : World, cache_dir : String, key : String) -> Bool {
+  let path = cache_dir + "/testres/" + key
+  if drv_lstat_kind(path) != 1 {
+    return false
+  }
+  match fs_read(world, path) {
+    Ok(s) => s == drv_testres_pass_text()
+    Err(_) => false
+  }
+}
+
+///|
+/// Splits `job.run_idx` into tests served from `testres/` and tests to run, then
+/// queues the job (`out_jobs`) or, when every selected test hit, records the
+/// package in `out_done` and skips its link and process start entirely.
+/// `skip_reason` (non-empty) keeps the whole package uncached (fail-closed).
+fn drv_testres_place_job(
+  world : World,
+  cache_dir : String,
+  job : DrvTestJob,
+  skip_reason : String,
+  info : DrvReachPkgInfo,
+  env_fp : String,
+  fps_res : Result[ReachPkgFingerprints, String],
+  trace : Bool,
+  out_jobs : Array[DrvTestJob],
+  out_done : Array[DrvTestresDone],
+) -> Unit {
+  if skip_reason.length() > 0 {
+    // `-`: `testres/` is off for this run or the package has no tests.
+    if trace && skip_reason != "-" {
+      io_eprintln(world, "[cas] testres=" + job.label + " hit=0 miss=0 impure=" + job.run_idx.length().to_string() + " reason=" + skip_reason)
+    }
+    out_jobs.push(job)
+    return
+  }
+  let fps = match fps_res {
+    Ok(f) => f
+    Err(e) => {
+      if trace {
+        io_eprintln(world, "[cas] testres=" + job.label + " hit=0 miss=0 impure=" + job.run_idx.length().to_string() + " reason=" + e)
+      }
+      out_jobs.push(job)
+      return
+    }
+  }
+  let n = job.names.length()
+  let mut same = fps.test_fps.length() == n && fps.test_pure.length() == n && fps.test_names.length() == n
+  let mut ni = 0
+  while same && ni < n {
+    same = fps.test_names[ni] == job.names[ni]
+    ni = ni + 1
+  }
+  if !same {
+    if trace {
+      io_eprintln(world, "[cas] testres=" + job.label + " hit=0 miss=0 impure=" + job.run_idx.length().to_string() + " reason=names_mismatch")
+    }
+    out_jobs.push(job)
+    return
+  }
+  let keys : Array[String] = Array::with_capacity(n)
+  let mut ki = 0
+  while ki < n {
+    keys.push(
+      if fps.test_pure[ki] {
+        drv_testres_key(info.host_fp, info.qbe_target, info.release, env_fp, fps.test_fps[ki])
+      } else {
+        ""
+      },
+    )
+    ki = ki + 1
+  }
+  let hits : Array[Int] = []
+  let miss : Array[Int] = []
+  let mut n_miss = 0
+  let mut n_impure = 0
+  let mut ri = 0
+  while ri < job.run_idx.length() {
+    let ti = job.run_idx[ri]
+    if keys[ti].length() == 0 {
+      n_impure = n_impure + 1
+      miss.push(ti)
+    } else if drv_testres_hit(world, cache_dir, keys[ti]) {
+      hits.push(ti)
+    } else {
+      n_miss = n_miss + 1
+      miss.push(ti)
+    }
+    ri = ri + 1
+  }
+  if trace {
+    io_eprintln(
+      world,
+      "[cas] testres=" + job.label + " hit=" + hits.length().to_string() + " miss=" + n_miss.to_string() + " impure=" + n_impure.to_string(),
+    )
+  }
+  if miss.length() == 0 && hits.length() > 0 {
+    if job.ssa_path.length() > 0 {
+      let _ = fs_remove(world, job.ssa_path)
+    }
+    out_done.push(DrvTestresDone::{
+      label: job.label,
+      names: job.names,
+      idx: hits,
+      keys: keys,
+      before_job: out_jobs.length(),
+    })
+    return
+  }
+  out_jobs.push(DrvTestJob::{ ..job, run_idx: miss, cached_idx: hits, testres_keys: keys })
+}
+
+///|
+/// Reports one test served from `testres/` exactly as a pass that ran: the
+/// same result arrays and, in text mode, the same `test <name> ... ok` line.
+fn drv_testres_emit(
+  world : World,
+  as_json : Bool,
+  timings : Bool,
+  label : String,
+  tname : String,
+  out_pkgs : Array[String],
+  out_names : Array[String],
+  out_oks : Array[Bool],
+  out_outputs : Array[String],
+  out_dur_us : Array[Int64],
+  out_iso_kind : Array[Int],
+  out_iso_prior : Array[Int],
+  out_iso_prior_names : Array[Array[String]],
+  out_iso_err : Array[String],
+  out_iso_ms : Array[Int64],
+) -> Unit {
+  out_pkgs.push(label)
+  out_names.push(tname)
+  out_oks.push(true)
+  out_iso_kind.push(0)
+  out_iso_prior.push(-1)
+  out_iso_prior_names.push([])
+  out_iso_err.push("")
+  out_iso_ms.push(0L)
+  out_outputs.push("")
+  if timings {
+    out_dur_us.push(0L)
+  }
+  if !as_json {
+    let shown = if label.length() > 0 { label + "::" + tname } else { tname }
+    let dur_suffix = if timings { " (" + drv_format_ms_1dp(0L) + ")" } else { "" }
+    io_println(world, "test " + shown + " ... ok" + dur_suffix)
+  }
+}
+
+///|
+/// Publishes one `testres/<key>` pass per key (atomic, content-checked).
+fn drv_testres_write_passes(world : World, cache_dir : String, keys : Array[String]) -> Unit {
+  if keys.length() == 0 {
+    return
+  }
+  let dir = cache_dir + "/testres"
+  let _ = fs_mkdir_p(world, dir)
+  // Written in place, without a temporary: readers accept only the exact
+  // 8-byte `pass-v1` record (`drv_testres_hit`), so a torn or truncated file
+  // is a miss, and a 0-byte one is swept (`cas_artifact_may_be_empty`).
+  let body = drv_testres_pass_text()
+  let mut i = 0
+  while i < keys.length() {
+    let dst = dir + "/" + keys[i]
+    // Never write through a planted link or onto a non-file.
+    if drv_lstat_kind(dst) != 0 {
+      let _ = fs_remove(world, dst)
+    }
+    match fs_write(world, dst, body) {
+      Ok(_) => ()
+      Err(_) => {
+        let _ = fs_remove(world, dst)
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Records every `testres:` key this run used or wrote in `index.tsv`
+/// (LRU-refreshing hits) under the run's pins.
+fn drv_testres_record(
+  world : World,
+  pin : DrvCasPinSession,
+  keys : Array[String],
+  done : Array[DrvTestresDone],
+) -> Unit {
+  if pin.lock_handle < 0L {
+    return
+  }
+  let cache_dir = drv_resolve_cache_dir(world)
+  let rec : Array[String] = []
+  let sizes : Array[Int64] = []
+  let seen : Map[String, Bool] = Map::new()
+  // Hits were read and new passes just published: no file is read again here;
+  // a key whose file is gone is dropped by the index's own size accounting.
+  let add = fn(k : String) {
+    if k.length() > 0 && !seen.contains(k) {
+      seen.set(k, true)
+      rec.push("testres:" + k)
+      sizes.push(drv_testres_pass_text().length().to_int64())
+    }
+  }
+  for k in keys {
+    add(k)
+  }
+  for d in done {
+    for ti in d.idx {
+      if ti < d.keys.length() {
+        add(d.keys[ti])
+      }
+    }
+  }
+  if rec.length() > 0 {
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, rec, sizes, pin)
+  }
 }

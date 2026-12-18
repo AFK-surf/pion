@@ -5,6 +5,9 @@
 # negatives, opaque native C callback/export-data roots, 0-selected link skip,
 # and warm `testmeta` HIT `reach_missing` rebuild without QBE.
 set -eu
+# This suite counts links, test-binary runs, batches and CAS files: run every
+# test (the `testres/` cache would serve unchanged pure passes without them).
+export PION_NO_TEST_CACHE=1
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"

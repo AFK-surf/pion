@@ -12,6 +12,9 @@
 #       - an intentionally broken C stub propagates a non-zero exit code + error (never swallowed).
 #   (g) `pionc --version` and `pionc --version --json` expose `version`, `target`, and `abi_rev`.
 set -eu
+# This suite counts links, test-binary runs, batches and CAS files: run every
+# test (the `testres/` cache would serve unchanged pure passes without them).
+export PION_NO_TEST_CACHE=1
 . "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc-bin>}"

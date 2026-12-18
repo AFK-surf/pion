@@ -41,6 +41,9 @@
 #
 # Usage: sh tests/e2e/cache_pack_ci_and_key/run_e2e.sh <pionc>
 set -eu
+# This suite counts links, test-binary runs, batches and CAS files: run every
+# test (the `testres/` cache would serve unchanged pure passes without them).
+export PION_NO_TEST_CACHE=1
 . "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"

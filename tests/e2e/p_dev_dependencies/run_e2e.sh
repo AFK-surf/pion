@@ -25,6 +25,9 @@
 #  10. Multi-member workspace: m1's dev-dependency never leaks into m2 (m2 -> m1):
 #      m2 cannot import it and m2's test binary does not link it.
 set -eu
+# This suite counts links, test-binary runs, batches and CAS files: run every
+# test (the `testres/` cache would serve unchanged pure passes without them).
+export PION_NO_TEST_CACHE=1
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in

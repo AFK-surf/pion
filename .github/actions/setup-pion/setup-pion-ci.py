@@ -52,7 +52,7 @@ SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 CAS_TRANSIENT_DIRS = ("pins", "ssa_tmp", "ws_stage", "priv_obj", "inflight")
 CAS_TRANSIENT_GLOBS = (".pion_ld.*", ".pion_ws.*", ".reaping.*")
 GIT_TRANSIENT_DIRS = ("repos-v2", "repos", "trash")
-CAS_LRU_BUCKETS = ("sig", "ssa", "obj", "bin", "testbin", "testmeta", "usig", "rt", "benchbin")
+CAS_LRU_BUCKETS = ("sig", "ssa", "obj", "bin", "testbin", "testmeta", "testres", "usig", "rt", "benchbin")
 
 
 class SetupError(Exception):

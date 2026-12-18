@@ -272,6 +272,9 @@ pub struct ReachBoundUnit {
 pub struct ReachPkgFingerprints {
   test_names : Array[String]
   test_fps : Array[String]
+  /// Per test: its static closure is pure (`reach_is_pure_ext_sym` leaves only,
+  /// no opaque native code, pure `init_consts` roots), so `testres/` may cache a pass.
+  test_pure : Array[Bool]
   init_order_fp : String
   opaque_exports_fp : String
 }
@@ -681,6 +684,27 @@ fn reach_data_closes_on_line(s : String, start : Int, end_pos : Int) -> Bool {
   false
 }
 
+///|
+/// Appends `ssa[from..upto)` (a run of verbatim LF-terminated lines).
+fn reach_sb_flush(sb : StringBuilder, ssa : String, from : Int, upto : Int) -> Unit {
+  if upto > from {
+    sb.write_string(slice_str(ssa, from, upto))
+  }
+}
+
+///|
+/// True when `reach_sb_fn_line_noline` would rewrite this function body line.
+fn reach_fn_line_needs_noline(ssa : String, line_start : Int, line_end : Int) -> Bool {
+  let t0 = reach_skip_ws(ssa, line_start, line_end)
+  if t0 >= line_end || ssa.code_unit_at(t0) != 99 {
+    return false
+  }
+  (reach_slice_starts_with(ssa, t0, line_end, "call $pion_panic(") ||
+  reach_slice_starts_with(ssa, t0, line_end, "call $pion_debug_assert(")) &&
+  reach_find_noline_num_start(ssa, t0, line_end) >= 0
+}
+
+///|
 fn reach_sb_fn_line_noline(
   sb : StringBuilder,
   ssa : String,
@@ -730,6 +754,9 @@ pub fn reach_scan_ssa(
   let h = reach_sha256_new()
   let mut body_sb = StringBuilder()
   let use_fast = fast_hash_str is Some(_)
+  // Fast path: verbatim lines stay in `ssa` and are copied once per run of
+  // lines (`seg_from..`), only rewritten or CR-trimmed lines are written apart.
+  let mut seg_from = 0
   let slen = ssa.length()
 
   let mut in_def = false
@@ -753,6 +780,8 @@ pub fn reach_scan_ssa(
     if line_end > line_start && ssa.code_unit_at(line_end - 1) == 13 {
       line_end = line_end - 1
     }
+    // The line is exactly `ssa[line_start..pos)` ending in its own LF.
+    let raw_clean = pos == line_end + 1
 
     if !in_def {
       let mut p = reach_skip_ws(ssa, line_start, line_end)
@@ -818,9 +847,13 @@ pub fn reach_scan_ssa(
                 body_sb.write_string("pion_test_fn_N")
                 body_sb.write_string(slice_str(ssa, s1, line_end))
                 body_sb.write_char('\n')
+                seg_from = pos
+              } else if raw_clean {
+                seg_from = line_start
               } else {
                 body_sb.write_string(slice_str(ssa, line_start, line_end))
                 body_sb.write_char('\n')
+                seg_from = pos
               }
             } else {
               reach_sha256_reset(h)
@@ -868,8 +901,13 @@ pub fn reach_scan_ssa(
             let sym = slice_str(ssa, s0, s1)
             if use_fast {
               body_sb = StringBuilder()
-              body_sb.write_string(slice_str(ssa, line_start, line_end))
-              body_sb.write_char('\n')
+              if raw_clean {
+                seg_from = line_start
+              } else {
+                body_sb.write_string(slice_str(ssa, line_start, line_end))
+                body_sb.write_char('\n')
+                seg_from = pos
+              }
             } else {
               reach_sha256_reset(h)
               reach_sha256_update_slice(h, ssa, line_start, line_end)
@@ -889,6 +927,9 @@ pub fn reach_scan_ssa(
             }
             if reach_data_closes_on_line(ssa, eqp, line_end) {
               sig_sort_strs_fast(edges)
+              if use_fast {
+                reach_sb_flush(body_sb, ssa, seg_from, pos)
+              }
               let bh = match fast_hash_str {
                 Some(hf) => hf(body_sb.to_string())
                 None => reach_sha256_finish(h)
@@ -919,7 +960,11 @@ pub fn reach_scan_ssa(
       let closes = line_end > line_start && ssa.code_unit_at(line_start) == 125
       if in_fn {
         if use_fast {
-          reach_sb_fn_line_noline(body_sb, ssa, line_start, line_end)
+          if !raw_clean || reach_fn_line_needs_noline(ssa, line_start, line_end) {
+            reach_sb_flush(body_sb, ssa, seg_from, line_start)
+            reach_sb_fn_line_noline(body_sb, ssa, line_start, line_end)
+            seg_from = pos
+          }
         } else {
           reach_hash_fn_line_noline(h, ssa, line_start, line_end)
         }
@@ -937,8 +982,12 @@ pub fn reach_scan_ssa(
         }
       } else {
         if use_fast {
-          body_sb.write_string(slice_str(ssa, line_start, line_end))
-          body_sb.write_char('\n')
+          if !raw_clean {
+            reach_sb_flush(body_sb, ssa, seg_from, line_start)
+            body_sb.write_string(slice_str(ssa, line_start, line_end))
+            body_sb.write_char('\n')
+            seg_from = pos
+          }
         } else {
           reach_sha256_update_slice(h, ssa, line_start, line_end)
           reach_sha256_push_byte(h, 10)
@@ -949,6 +998,9 @@ pub fn reach_scan_ssa(
       }
       if closes {
         sig_sort_strs_fast(cur_edges)
+        if use_fast {
+          reach_sb_flush(body_sb, ssa, seg_from, pos)
+        }
         let bh = match fast_hash_str {
           Some(hf) => hf(body_sb.to_string())
           None => reach_sha256_finish(h)
@@ -1298,6 +1350,140 @@ fn reach_sort_idx_by_key(idxs : Array[Int], keys : Array[String]) -> Unit {
 }
 
 ///|
+/// Exact allowlist of external (undefined in every bound unit) symbols whose
+/// effect is a deterministic function of their arguments and of memory the
+/// caller owns: allocation and RC, strings, string builders, arrays, bytes,
+/// maps, boxes, number formatting and parsing, SHA-256, panics and asserts,
+/// SIMD kernels, libm and `mem*`. Every other leaf is impure (fail-closed):
+/// the clock, `World` IO, files, sockets, polling, sleep, `spawn`/`scope`,
+/// mutexes, channels, atomics, thread-locals, raw pointers, allocator
+/// statistics, panic hooks, reads of a mutable `!Send` top-level global
+/// (`pion_rc_mg_load`), and any user `extern "C"` symbol. `pion_once_call` is
+/// pure: it only runs a compiler-emitted initializer, itself an edge, once.
+pub fn reach_is_pure_ext_sym(sym : String) -> Bool {
+  if reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_inc_x") ||
+    reach_slice_starts_with(sym, 0, sym.length(), "pion_rc_dec_x") {
+    return reach_all_digits_from(sym, 13)
+  }
+  if reach_slice_starts_with(sym, 0, sym.length(), "pion_box") {
+    return reach_is_box_sym(sym)
+  }
+  match sym {
+    "pion_alloc" | "pion_alloc_uninit" | "pion_destroy_obj" | "pion_mt_flag" => true
+    // The compiler's own run-once guard of top-level initializers (users cannot
+    // bind it: `E_RESERVED_RUNTIME_SYM`); the initializer it runs is an edge.
+    "pion_once_call" => true
+    "pion_rc_dec" | "pion_rc_dec_mask" | "pion_rc_inc" | "pion_rc_inc_mask" => true
+    "pion_rc_freeze" | "pion_rc_immortalize" | "pion_rc_param_owner" | "pion_rc_slot_set" => true
+    "pion_arr_clear" | "pion_arr_copy" | "pion_arr_extend" | "pion_arr_get" | "pion_arr_join" => true
+    "pion_arr_len" | "pion_arr_new" | "pion_arr_pop" | "pion_arr_push" | "pion_arr_push_flat_grow" => true
+    "pion_arr_push_owned" | "pion_arr_reverse" | "pion_arr_set" | "pion_arr_sort_int" => true
+    "pion_arr_sort_str" | "pion_arr_take_imm" | "pion_arr_truncate" => true
+    "pion_bytes_blit" | "pion_bytes_concat" | "pion_bytes_get" | "pion_bytes_len" | "pion_bytes_new" => true
+    "pion_bytes_set" | "pion_bytes_slice" | "pion_bytes_take_imm" | "pion_bytes_to_imm" => true
+    "pion_bytes_to_str" => true
+    "pion_map_clear" | "pion_map_copy" | "pion_map_get" | "pion_map_has" | "pion_map_keys" => true
+    "pion_map_len" | "pion_map_new" | "pion_map_new_int" | "pion_map_remove" | "pion_map_scalar_entry" => true
+    "pion_map_set" | "pion_map_try_get" => true
+    "pion_str_byte_at" | "pion_str_cmp" | "pion_str_concat" | "pion_str_concat_mix" => true
+    "pion_str_concat_n" | "pion_str_concat_spans" | "pion_str_contains" | "pion_str_ends_with" => true
+    "pion_str_eq" | "pion_str_from_cstr" | "pion_str_index_of" | "pion_str_len" | "pion_str_replace" => true
+    "pion_str_slice" | "pion_str_slice_data" | "pion_str_slice_to_double" | "pion_str_split" => true
+    "pion_str_starts_with" | "pion_str_to_bytes" | "pion_str_to_double" | "pion_str_to_int" => true
+    "pion_str_trim" => true
+    "pion_strbuf_new" | "pion_strbuf_push_buf" | "pion_strbuf_push_byte" | "pion_strbuf_push_char" => true
+    "pion_strbuf_push_double" | "pion_strbuf_push_int" | "pion_strbuf_push_slice" => true
+    "pion_strbuf_push_str" | "pion_strbuf_reset" | "pion_strbuf_take_bytes" | "pion_strbuf_to_bytes" => true
+    "pion_strbuf_to_str" => true
+    "pion_int_to_str" | "pion_double_to_str" | "pion_sha256_hex" => true
+    "pion_panic" | "pion_panic_oob" | "pion_debug_assert" => true
+    "pion_math_abs" | "pion_math_ceil" | "pion_math_cos" | "pion_math_floor" | "pion_math_pow" => true
+    "pion_math_sin" | "pion_math_sqrt" => true
+    "pion_simd_f32" | "pion_simd_fill_rgba8" | "pion_simd_fill_rgba8_bytes" | "pion_simd_i8_dot" => true
+    "pion_simd_i8_mv" | "pion_simd_over_mask_rgba8" | "pion_simd_over_rgba8" => true
+    "pion_simd_over_solid_mask_rgba8" | "pion_simd_over_solid_rgba8" => true
+    "pion_simd_find_any2_bytes" | "pion_simd_find_any2_str" | "pion_simd_find_any3_bytes" => true
+    "pion_simd_find_any3_str" | "pion_simd_find_any4_bytes" | "pion_simd_find_any4_str" => true
+    "pion_simd_find_ascii_special2_bytes" | "pion_simd_find_ascii_special2_str" => true
+    "pion_simd_find_byte_bytes" | "pion_simd_find_byte_str" | "pion_simd_find_bytes" => true
+    "pion_simd_find_str" | "pion_simd_crc32_ieee_bytes" | "pion_simd_add_scaled_sum_f32" => true
+    "pion_simd_floor_sum_update_f32" | "pion_simd_lerp_f32" | "pion_simd_strip_flush16" => true
+    "pion_simd_strip_line4" => true
+    "memcpy" | "memmove" | "memset" | "memcmp" => true
+    "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log" => true
+    "log1p" | "cbrt" | "pow" | "fmod" | "round" | "trunc" | "floor" | "ceil" | "fabs" => true
+    "sqrtf" | "floorf" | "ceilf" | "fabsf" => true
+    _ => false
+  }
+}
+
+///|
+fn reach_all_digits_from(s : String, from : Int) -> Bool {
+  if from >= s.length() {
+    return false
+  }
+  let mut i = from
+  while i < s.length() {
+    if !reach_is_digit(s.code_unit_at(i)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `pion_box<1-5>`, `pion_box<1-5>_r` and `pion_box<1-5>_m<4 lowercase hex>`.
+fn reach_is_box_sym(sym : String) -> Bool {
+  let n = sym.length()
+  if n < 9 {
+    return false
+  }
+  let d = sym.code_unit_at(8)
+  if d < 49 || d > 53 {
+    return false
+  }
+  if n == 9 {
+    return true
+  }
+  if sym.code_unit_at(9) != 95 {
+    return false
+  }
+  if n == 11 && sym.code_unit_at(10) == 114 {
+    return true
+  }
+  if n == 15 && sym.code_unit_at(10) == 109 {
+    let mut k = 11
+    while k < 15 {
+      if !reach_is_lower_hex(sym.code_unit_at(k)) {
+        return false
+      }
+      k = k + 1
+    }
+    return true
+  }
+  false
+}
+
+///|
+/// Fingerprint record field: 8 lowercase hex digits of the byte length, then the
+/// bytes, so adjacent fields never collide whatever they hold.
+fn reach_fp_lp(sb : StringBuilder, s : String) -> Unit {
+  reach_fp_u32(sb, s.length())
+  sb.write_string(s)
+}
+
+///|
+/// Fingerprint record count: 8 lowercase hex digits.
+fn reach_fp_u32(sb : StringBuilder, v : Int) -> Unit {
+  let mut shift = 28
+  while shift >= 0 {
+    sb.write_char(hex_digit(ushr32(v, shift) & 15))
+    shift = shift - 4
+  }
+}
+
+///|
 /// Merges bound units (already ordered canonically by topo pkg + logical_unit_id + chunk_idx),
 ///| runs iterative Tarjan SCC, computes canonical `H_scc`, ordered `init_order_fp`,
 ///| opaque native export roots, and per-test `test_fp`.
@@ -1308,6 +1494,7 @@ pub fn reach_compute_pkg_fingerprints(
   has_opaque_native : Bool,
   extra_exported_c_syms : Array[String],
   opaque_exports_incomplete : Bool,
+  hash_str~ : (String) -> String = reach_sha256_hex,
 ) -> Result[ReachPkgFingerprints, String] {
   if has_opaque_native && opaque_exports_incomplete {
     return Err("opaque_native_exports")
@@ -1546,13 +1733,18 @@ pub fn reach_compute_pkg_fingerprints(
   // Compute canonical H_scc[c] in reverse topological order (0..num_sccs-1).
   let num_sccs = scc_members.length()
   let h_scc : Array[String] = Array::with_capacity(num_sccs)
-  let h = reach_sha256_new()
+  // Bottom-up static purity: successors precede `cid` in Tarjan order.
+  let scc_pure : Array[Bool] = Array::with_capacity(num_sccs)
+  // Each digest hashes one text record (`reach_fp_lp` / `reach_fp_u32` fields)
+  // in a single `hash_str` call, so a native SHA-256 serves the whole package.
+  let h = StringBuilder()
   let mut cid = 0
   while cid < num_sccs {
     let members = scc_members[cid]
     reach_sort_idx_by_key(members, node_canon)
     let succ_seen : Map[Int, Bool] = Map::new()
     let succ_hashes : Array[String] = []
+    let m_succ_ids : Array[Int] = []
     let ext_seen : Map[String, Bool] = Map::new()
     let exts : Array[String] = []
 
@@ -1565,6 +1757,7 @@ pub fn reach_compute_pkg_fingerprints(
         let sc = comp_id[m_adj[ai]]
         if sc != cid && !succ_seen.contains(sc) {
           succ_seen.set(sc, true)
+          m_succ_ids.push(sc)
           succ_hashes.push(h_scc[sc])
         }
         ai = ai + 1
@@ -1581,6 +1774,18 @@ pub fn reach_compute_pkg_fingerprints(
       }
       mi = mi + 1
     }
+    let mut pure = true
+    let mut pk = 0
+    while pure && pk < m_succ_ids.length() {
+      pure = scc_pure[m_succ_ids[pk]]
+      pk = pk + 1
+    }
+    pk = 0
+    while pure && pk < exts.length() {
+      pure = reach_is_pure_ext_sym(exts[pk])
+      pk = pk + 1
+    }
+    scc_pure.push(pure)
     sig_sort_strs_fast(succ_hashes)
     sig_sort_strs_fast(exts)
     // Identical copies of one weak symbol in several units (content-named
@@ -1599,104 +1804,109 @@ pub fn reach_compute_pkg_fingerprints(
       let _ = succ_hashes.pop()
     }
 
-    reach_sha256_reset(h)
-    reach_sha256_update_lp(h, "scc-v1")
-    reach_sha256_update_u32(h, members.length())
+    h.reset()
+    reach_fp_lp(h, "scc-v1")
+    reach_fp_u32(h, members.length())
     mi = 0
     while mi < members.length() {
       let mv = members[mi]
-      reach_sha256_update_lp(h, node_kind[mv])
-      reach_sha256_update_lp(h, if node_export[mv] { "E" } else { "L" })
-      reach_sha256_update_lp(h, node_canon[mv])
-      reach_sha256_update_lp(h, node_body_hash[mv])
+      reach_fp_lp(h, node_kind[mv])
+      reach_fp_lp(h, if node_export[mv] { "E" } else { "L" })
+      reach_fp_lp(h, node_canon[mv])
+      reach_fp_lp(h, node_body_hash[mv])
       mi = mi + 1
     }
-    reach_sha256_update_u32(h, succ_hashes.length())
+    reach_fp_u32(h, succ_hashes.length())
     let mut si = 0
     while si < succ_hashes.length() {
-      reach_sha256_update_lp(h, succ_hashes[si])
+      reach_fp_lp(h, succ_hashes[si])
       si = si + 1
     }
-    reach_sha256_update_u32(h, exts.length())
+    reach_fp_u32(h, exts.length())
     let mut xi = 0
     while xi < exts.length() {
-      reach_sha256_update_lp(h, exts[xi])
+      reach_fp_lp(h, exts[xi])
       xi = xi + 1
     }
-    h_scc.push(reach_sha256_finish(h))
+    h_scc.push(hash_str(h.to_string()))
     cid = cid + 1
   }
 
   // Ordered init_consts root digest (strictly order-preserving, never sorted).
   let test_unit = units[test_unit_idx].unit
   let test_lmap = local_maps[test_unit_idx]
-  reach_sha256_reset(h)
-  reach_sha256_update_lp(h, "init-order-v1")
-  reach_sha256_update_u32(h, test_unit.init_roots.length())
+  h.reset()
+  reach_fp_lp(h, "init-order-v1")
+  reach_fp_u32(h, test_unit.init_roots.length())
+  let mut init_pure = true
   let mut ii = 0
   while ii < test_unit.init_roots.length() {
     let ir = test_unit.init_roots[ii]
     match test_lmap.get(ir) {
       Some(nid) => {
-        reach_sha256_update_lp(h, "N")
-        reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+        reach_fp_lp(h, "N")
+        reach_fp_lp(h, h_scc[comp_id[nid]])
+        init_pure = init_pure && scc_pure[comp_id[nid]]
       }
       None =>
         match export_map.get(ir) {
           Some(nid) => {
-            reach_sha256_update_lp(h, "N")
-            reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+            reach_fp_lp(h, "N")
+            reach_fp_lp(h, h_scc[comp_id[nid]])
+            init_pure = init_pure && scc_pure[comp_id[nid]]
           }
           None => {
-            reach_sha256_update_lp(h, "X")
-            reach_sha256_update_lp(h, ir)
+            reach_fp_lp(h, "X")
+            reach_fp_lp(h, ir)
+            init_pure = false
           }
         }
     }
     ii = ii + 1
   }
-  let init_order_fp = reach_sha256_finish(h)
+  let init_order_fp = hash_str(h.to_string())
 
   // Opaque native export roots: tc.exported_c_sym_names + non-framework export data.
   let opaque_exports_fp = if has_opaque_native {
     sig_sort_strs_fast(c_export_syms)
     sig_sort_strs_fast(export_data_syms)
-    reach_sha256_reset(h)
-    reach_sha256_update_lp(h, "c-exports-v1")
-    reach_sha256_update_u32(h, c_export_syms.length())
+    h.reset()
+    reach_fp_lp(h, "c-exports-v1")
+    reach_fp_u32(h, c_export_syms.length())
     let mut ci = 0
     while ci < c_export_syms.length() {
       let cs = c_export_syms[ci]
-      reach_sha256_update_lp(h, cs)
+      reach_fp_lp(h, cs)
       match export_map.get(cs) {
         Some(nid) => {
-          reach_sha256_update_lp(h, "N")
-          reach_sha256_update_lp(h, h_scc[comp_id[nid]])
+          reach_fp_lp(h, "N")
+          reach_fp_lp(h, h_scc[comp_id[nid]])
         }
         None => {
-          reach_sha256_update_lp(h, "X")
-          reach_sha256_update_lp(h, "")
+          reach_fp_lp(h, "X")
+          reach_fp_lp(h, "")
         }
       }
       ci = ci + 1
     }
-    reach_sha256_update_u32(h, export_data_syms.length())
+    reach_fp_u32(h, export_data_syms.length())
     let mut di = 0
     while di < export_data_syms.length() {
       let ds = export_data_syms[di]
-      reach_sha256_update_lp(h, ds)
+      reach_fp_lp(h, ds)
       match export_map.get(ds) {
-        Some(nid) => reach_sha256_update_lp(h, h_scc[comp_id[nid]])
-        None => reach_sha256_update_lp(h, "")
+        Some(nid) => reach_fp_lp(h, h_scc[comp_id[nid]])
+        None => reach_fp_lp(h, "")
       }
       di = di + 1
     }
-    reach_sha256_finish(h)
+    hash_str(h.to_string())
   } else {
     ""
   }
 
   let test_fps : Array[String] = Array::with_capacity(test_names.length())
+  let test_pure : Array[Bool] = Array::with_capacity(test_names.length())
   ti = 0
   while ti < test_names.length() {
     let tsym = "pion_test_fn_" + ti.to_string()
@@ -1708,18 +1918,20 @@ pub fn reach_compute_pkg_fingerprints(
       Some(nid) => nid
       None => return Err("reach_corrupt")
     }
-    reach_sha256_reset(h)
-    reach_sha256_update_lp(h, "test-v1")
-    reach_sha256_update_lp(h, h_scc[comp_id[tnid]])
-    reach_sha256_update_lp(h, init_order_fp)
-    reach_sha256_update_lp(h, opaque_exports_fp)
-    test_fps.push(reach_sha256_finish(h))
+    h.reset()
+    reach_fp_lp(h, "test-v1")
+    reach_fp_lp(h, h_scc[comp_id[tnid]])
+    reach_fp_lp(h, init_order_fp)
+    reach_fp_lp(h, opaque_exports_fp)
+    test_fps.push(hash_str(h.to_string()))
+    test_pure.push(!has_opaque_native && init_pure && scc_pure[comp_id[tnid]])
     ti = ti + 1
   }
 
   Ok(ReachPkgFingerprints::{
     test_names: test_names,
     test_fps: test_fps,
+    test_pure: test_pure,
     init_order_fp: init_order_fp,
     opaque_exports_fp: opaque_exports_fp,
   })
