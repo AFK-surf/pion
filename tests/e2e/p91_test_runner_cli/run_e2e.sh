@@ -2790,6 +2790,12 @@ assert p.returncode == 0, f"unified pool FIFO overlap failed rc={p.returncode}\n
 d = json.loads(p.stdout)
 assert d["ok"] is True and d["total"] == 19 and d["passed"] == 19 and d["failed"] == 0, d
 assert "bins built=2" in p.stderr and "units=1 fallbacks=0" in p.stderr, p.stderr
+# Each freshly built binary ran its u0 inline while the other build was still
+# going (fast_multi u0 + slow_link u0); fast_multi u1 is the one pooled unit.
+assert "units=1 fallbacks=0 bisects=0 overlapped=2" in p.stderr, p.stderr
+# Several packages: one `[test] pkg=` line per package with its planned units.
+assert "[test] pkg=fast_multi tests=18 units=2\n" in p.stderr, p.stderr
+assert "[test] pkg=slow_link tests=1 units=1\n" in p.stderr, p.stderr
 
 # Verify partial-cache + link-failure determinism (--jobs 1 vs --jobs 4)
 open(os.path.join(bad_dir, "pion.toml"), "w").write(

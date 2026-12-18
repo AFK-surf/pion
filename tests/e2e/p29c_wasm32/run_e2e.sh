@@ -5764,6 +5764,10 @@ printf '%s' "$DOC_CUSTOM" | grep -q "$WOPT_CUSTOM" || {
   echo "FAIL: doctor did not reflect PION_WASM_OPT: $DOC_CUSTOM" >&2
   exit 1
 }
+printf '%s' "$DOC_CUSTOM" | grep -q '"wasm_opt_version":"custom-wopt-v1"' || {
+  echo "FAIL: doctor --json did not report the wasm-opt --version output: $DOC_CUSTOM" >&2
+  exit 1
+}
 PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT="" PION_CACHE_DIR="$WOPT_CAS" \
   "$PIONC" build --release --target wasm32 -o "$WOPT_DIR/out_c1.wasm" "$WOPT_DIR/pkg" >/dev/null
 C1_RUNS=$(grep -c "custom-wopt-v1" "$WOPT_LOG" || true)
@@ -5910,6 +5914,10 @@ PY
 DOC_OFF=$(PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT=1 "$PIONC" doctor --json || true)
 printf '%s' "$DOC_OFF" | grep -q '"wasm_opt":""' || {
   echo "FAIL: PION_NO_WASM_OPT=1 did not disable wasm_opt in doctor: $DOC_OFF" >&2
+  exit 1
+}
+printf '%s' "$DOC_OFF" | grep -q '"wasm_opt_version":""' || {
+  echo "FAIL: doctor --json must report wasm_opt_version=\"\" without a wasm-opt: $DOC_OFF" >&2
   exit 1
 }
 PION_WASM_OPT="$WOPT_CUSTOM" PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WOPT_CAS" \

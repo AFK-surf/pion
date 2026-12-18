@@ -186,8 +186,8 @@ check_dev_lock_error() {
 "$PIONC" check "$DEVP" >/dev/null
 check_dev_lock_error 'text --json' 'git dependency `auxd` is not locked in pion.lock' check --include-tests --locked
 check_dev_lock_error 'text --json' 'git dependency `auxd` is not locked in pion.lock' test --locked
-# `pionc fetch` reports a failed load as text, even under --json.
-check_dev_lock_error text 'git dependency `auxd` is not locked in pion.lock' fetch --locked
+# `pionc fetch --json` reports a failed load as a JSON object on stdout too.
+check_dev_lock_error 'text --json' 'git dependency `auxd` is not locked in pion.lock' fetch --locked
 "$PIONC" check --include-tests "$DEVP" >/dev/null
 "$PIONC" check --locked --include-tests "$DEVP" >/dev/null
 "$PIONC" test --locked --offline "$DEVP" >/dev/null
@@ -201,6 +201,13 @@ EOF
 check_dev_lock_error 'text --json' 'pion.lock is out of date' check --include-tests --locked
 mv "$DEVP/original.lock" "$DEVP/pion.lock"
 "$PIONC" fetch --locked "$DEVP" >/dev/null
+mkdir -p "$TMP_DIR/no_manifest"
+rc=0
+NOMF_OUT=$("$PIONC" fetch --json "$TMP_DIR/no_manifest" 2>/dev/null) || rc=$?
+[ "$rc" = 1 ] && [ "$NOMF_OUT" = "{\"ok\":false,\"error\":\"no pion.toml in $TMP_DIR/no_manifest\"}" ] || {
+  echo "FAIL: fetch --json without pion.toml: rc=$rc $NOMF_OUT" >&2
+  exit 1
+}
 
 # 2. Build a virtual multi-package workspace: packages/core, packages/ui, cmd/app.
 WS="$TMP_DIR/ws"
