@@ -4019,3 +4019,167 @@ fn qso_assert_fnid(ssa : String, key : String, ident : String, wasm : Bool) -> U
   }
   assert_eq(defs, 1)
 }
+
+///|
+/// `(symbol, signature line)` of every `<prefix>*` function `ssa` defines.
+fn qso_fn_sigs(ssa : String, prefix : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for ln in qso_split_lines(ssa) {
+    if !ln.contains("function ") {
+      continue
+    }
+    let at = qso_find_substr(ln, prefix)
+    if at < 0 {
+      continue
+    }
+    let rest = slice_str(ln, at, ln.length())
+    let lp = qso_find_substr(rest, "(")
+    if lp > 0 {
+      // Linkage (`export` / weak) may differ per package; the ABI starts at `function`.
+      let fat = qso_find_substr(ln, "function ")
+      out.push((slice_str(rest, 0, lp), slice_str(ln, fat, ln.length())))
+    }
+  }
+  out
+}
+
+///|
+fn qso_sig_of(sigs : Array[(String, String)], sym : String) -> String {
+  for e in sigs {
+    let (s, sig) = e
+    if s == sym {
+      return sig
+    }
+  }
+  ""
+}
+
+///|
+test "mono_canon_alias_qualified_sync_types_agree_across_def_direct_and_transitive_pkgs" {
+  // E159: `mid` reaches `rt` (canonical id `rt_canon`) through the alias `rt`.
+  // `with_lock[T]`'s body names `rt::Reactor[Int]` (a `Mutex` behind `CancelToken`
+  // plus a `Map`); `with_slot[T]` names the enum `rt::Slot[Int]`. The canonical-class
+  // scan must resolve the alias in `mid` itself just as it does from `top` (a direct
+  // importer) and `far` (which reaches `mid` only through `relay`): one package
+  // returning through `%__sret` while another boxes the same weak symbol corrupts
+  // every argument at link time. `top` and `relay` also import a package whose
+  // canonical id is `rt`: a written `rt::T` in `mid` never means that one.
+  let rt_src =
+    #|pub struct CancelToken { m : Mutex[Array[Int]], n : Int }
+    #|pub fn CancelToken::new() -> CancelToken { CancelToken::{ m: Mutex::new([]), n: 0 } }
+    #|pub struct Reactor[T] { token : CancelToken, sources : Map[Int, T] }
+    #|pub enum Slot[T] { Idle; Held(CancelToken, T) }
+    #|pub fn touch(t : CancelToken) -> Int { t.n }
+  let mid_src =
+    #|import "rt_canon" as rt
+    #|pub fn with_lock[T](tok : rt::CancelToken, tag : String, f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let opened : Result[rt::Reactor[Int], String] = Err(tag)
+    #|  match opened {
+    #|    Ok(_) => Err("reactor")
+    #|    Err(_) => if rt::touch(tok) > 0 { Err(tag) } else { f() }
+    #|  }
+    #|}
+    #|pub fn with_slot[T](tok : rt::CancelToken, tag : String, f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let slot : rt::Slot[Int] = rt::Slot::Idle
+    #|  match slot {
+    #|    rt::Slot::Held(_, _) => Err("held")
+    #|    rt::Slot::Idle => if rt::touch(tok) > 0 { Err(tag) } else { f() }
+    #|  }
+    #|}
+    #|pub fn n1() -> Int { 1 }
+    #|pub fn n2() -> Int { 2 }
+    #|pub fn n3() -> Int { 3 }
+    #|pub fn n4() -> Int { 4 }
+    #|pub fn own() -> Result[Unit, String] {
+    #|  let _ = with_slot(rt::CancelToken::new(), "s", fn() { Ok(()) })
+    #|  with_lock(rt::CancelToken::new(), "l", fn() { Ok(()) })
+    #|}
+  // A decoy whose canonical id is `rt`, the very spelling of `mid`'s alias: its
+  // `Reactor` / `Slot` hold no sync type or map. Importers that see it must still
+  // read `mid`'s `rt::Reactor` as `rt_canon`'s.
+  let decoy_src =
+    #|pub struct Reactor[T] { value : T }
+    #|pub enum Slot[T] { Idle; Plain(T) }
+    #|pub fn d() -> Int { 1 }
+  let top_src =
+    #|import "rt_canon" as rt
+    #|import "rt" as decoy
+    #|import "mid"
+    #|pub fn go() -> Result[Unit, String] {
+    #|  let _ = decoy::d()
+    #|  let _ = mid::with_slot(rt::CancelToken::new(), "s", fn() { Ok(()) })
+    #|  mid::with_lock(rt::CancelToken::new(), "l", fn() { Ok(()) })
+    #|}
+  let relay_src =
+    #|import "rt_canon" as rt
+    #|import "rt" as decoy
+    #|import "mid"
+    #|pub fn n1() -> Int { 1 }
+    #|pub fn n2() -> Int { 2 }
+    #|pub fn n3() -> Int { 3 }
+    #|pub fn n4() -> Int { 4 }
+    #|pub fn pass[T](f : () -> Result[T, String]) -> Result[T, String] {
+    #|  let _ = decoy::d()
+    #|  let _ = mid::with_slot(rt::CancelToken::new(), "s", f)
+    #|  mid::with_lock(rt::CancelToken::new(), "l", f)
+    #|}
+  let far_src =
+    #|import "relay"
+    #|pub fn go() -> Result[Unit, String] { relay::pass(fn() { Ok(()) }) }
+  let rt = qso_chk("rt_canon", rt_src, [], [])
+  let decoy = qso_chk("rt", decoy_src, [], [])
+  let mid = qso_chk("mid", mid_src, [rt], ["rt_canon"])
+  // The importers read `mid` (and `relay`) through real `.pionstub` round trips.
+  // Packages with fewer than 4 non-generic functions load from source instead
+  // (empty stub): `n1`..`n4` keep a real `.pionstub` round trip.
+  let mid_stub = emit_pion_stub_ex_tc(mid.pkg, mid.tc, "", "")
+  assert_true(mid_stub.contains("pub fn with_lock"), mid_stub)
+  let mid_dep = check_source_files_with_imports("mid", ["mid.pionstub"], [mid_stub], [imported_pkg_new("rt_canon", rt.tc)], true)
+  assert_true(mid_dep.diagnostics.length() == 0, check_result_to_json(mid_dep.diagnostics) + "\n" + mid_stub)
+  for mid_view in [mid, mid_dep] {
+    let top = qso_chk("top", top_src, [rt, decoy, mid_view], ["rt_canon", "rt", "mid"])
+    let relay = qso_chk("relay", relay_src, [rt, decoy, mid_view], ["rt_canon", "rt", "mid"])
+    let relay_stub = emit_pion_stub_ex_tc(relay.pkg, relay.tc, "", "")
+    assert_true(relay_stub.contains("pub fn pass"), relay_stub)
+    let relay_dep = check_source_files_with_imports(
+      "relay",
+      ["relay.pionstub"],
+      [relay_stub],
+      [imported_pkg_new("rt_canon", rt.tc), imported_pkg_new("rt", decoy.tc), imported_pkg_new("mid", mid_view.tc)],
+      true,
+    )
+    assert_true(relay_dep.diagnostics.length() == 0, check_result_to_json(relay_dep.diagnostics) + "\n" + relay_stub)
+    let far = check_source_files_with_imports("far", ["far.pion"], [far_src], [imported_pkg_new("relay", relay_dep.tc)], true)
+    assert_true(far.diagnostics.length() == 0, check_result_to_json(far.diagnostics) + "\n" + relay_stub)
+    assert_true(!far.tc.imported_pkgs.contains("mid") && far.tc.all_imported_pkgs.contains("mid"), "`far` must reach `mid` only transitively")
+    for release in [false, true] {
+      let def = emit_qbe_package_multi(mid.pkg, mid.tc, release, false, ["rt_canon"]).ssa
+      let direct = emit_qbe_package_multi(top.pkg, top.tc, release, false, ["rt_canon", "rt", "mid"]).ssa
+      let trans = emit_qbe_package_multi(far.pkg, far.tc, release, false, ["rt_canon", "rt", "mid", "relay"]).ssa
+      for f in ["with_lock", "with_slot"] {
+        let prefix = "$pion_pkg_mid_fn_" + f + "__mono_"
+        let ds = qso_fn_sigs(def, prefix)
+        assert_true(ds.length() >= 1, f + "\n" + qso_mono_list(def))
+        // The instance's class keys a sync type and a map: it returns through `%__sret`.
+        for e in ds {
+          let (_, sig) = e
+          assert_true(sig.contains("%__sret"), f + " must not box in its own package:\n" + sig)
+        }
+        let labels = ["direct", "transitive"]
+        let users = [direct, trans]
+        let mut ui = 0
+        while ui < users.length() {
+          let us = qso_fn_sigs(users[ui], prefix)
+          assert_true(us.length() >= 1, labels[ui] + " " + f + "\n" + qso_mono_list(users[ui]))
+          for e in us {
+            let (sym, sig) = e
+            let dsig = qso_sig_of(ds, sym)
+            assert_true(dsig != "", labels[ui] + " names " + sym + " its own package never defines:\n" + qso_mono_list(def))
+            assert_true(dsig == sig, labels[ui] + " " + f + " ABI differs:\n" + dsig + "\n" + sig)
+          }
+          ui = ui + 1
+        }
+      }
+    }
+  }
+}
