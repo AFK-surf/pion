@@ -1974,6 +1974,28 @@ fn drv_collect_node_link_inputs(
 }
 
 ///|
+/// `PION_CAS_TRACE` reason a test binary is not cached (`BYPASS bin=`), in
+/// the order `job_bin_cache_ok` checks: a private `testbin/` (no CAS lock), a
+/// C stub compiled without a CAS key, then `drv_bin_cache_bypass_reason`, or
+/// `no_run_ext` for a `--no-run` binary with any external link input.
+fn drv_test_bin_bypass_reason(
+  world : World,
+  qbe_target : String,
+  use_priv_tb : Bool,
+  no_run : Bool,
+  job : DrvTestJob,
+) -> String {
+  if use_priv_tb {
+    return "priv_tb"
+  }
+  if job.has_local_cstub {
+    return "cstub"
+  }
+  let r = drv_bin_cache_bypass_reason(world, qbe_target, job.link_opts)
+  if r.length() == 0 && no_run { "no_run_ext" } else { r }
+}
+
+///|
 fn drv_link_opts_has_external_inputs(
   world : World,
   qbe_target : String,
@@ -2696,6 +2718,8 @@ fn drv_exec_test_jobs(
   let priv_chunk_sizes : Array[Int] = []
   let job_chunk_keep_keys : Array[Array[String]] = []
   let job_meta_skip : Array[Bool] = []
+  // Each job's test object key (`""` until computed), kept by `--no-run`.
+  let job_okeys : Array[String] = []
   // run_start must precede every child and follow the last link. Keep the
   // existing build/run overlap (including inline u0) for the default path.
   let overlap = nw_max > 1 && !no_run && !streaming
@@ -2751,6 +2775,7 @@ fn drv_exec_test_jobs(
     build_failed.push(false)
     job_is_building.push(false)
     job_chunk_keep_keys.push([])
+    job_okeys.push("")
     job_meta_skip.push(false)
     let job_gi = gi_base
     job_gis.push(job_gi)
@@ -2800,6 +2825,7 @@ fn drv_exec_test_jobs(
         drv_sha256_str(job.ssa),
       )
     }
+    job_okeys[j] = okey
     // The test executable links `libpionrt.a`: image-bound fingerprint.
     let dsb = StringBuilder()
     dsb.write_string(host_fp)
@@ -2864,7 +2890,9 @@ fn drv_exec_test_jobs(
     } else if job_dedup {
       dedup_jobs.push(j)
     }
-    if job_bin_cache_ok && job.test_src_key.length() > 0 {
+    // `testmeta` names only the test object, so it is published whether or not
+    // the binary is cached (a binary that is not is relinked on every run).
+    if !use_priv_tb && job.test_src_key.length() > 0 {
       pending_meta_keys.push(job.test_src_key)
       pending_meta_okeys.push(okey)
       pending_meta_job_idx.push(j)
@@ -3244,7 +3272,8 @@ fn drv_exec_test_jobs(
           drv_prefix16(bkey) +
           " okey=" +
           drv_prefix16(okey) +
-          (if need_qbe { " obj=MISS" } else { " obj=HIT" }),
+          (if need_qbe { " obj=MISS" } else { " obj=HIT" }) +
+          (if job_bin_cache_ok { "" } else { " reason=" + drv_test_bin_bypass_reason(world, qbe_target, use_priv_tb, no_run, job) }),
         )
       }
       // The real file name (`.exe` on Windows), so size accounting and
@@ -3309,7 +3338,7 @@ fn drv_exec_test_jobs(
       // concurrent LRU pass never evicts a `testmeta` this live run published.
       let mut meta_stage = "-"
       let mut meta_final = "-"
-      if !use_priv_tb && job_bin_cache_ok && job.test_src_key.length() > 0 {
+      if !use_priv_tb && job.test_src_key.length() > 0 {
         drv_cas_pin_add(pin, "testmeta:" + job.test_src_key + ".tsv")
         let tm_dir = cache_dir + "/testmeta"
         let _ = fs_mkdir_p(world, tm_dir)
@@ -4328,13 +4357,20 @@ fn drv_exec_test_jobs(
           tests: jobs_list[nj].names,
           selected: jobs_list[nj].run_idx,
         })
-        if !use_priv_tb && !bin_is_ephemeral[nj] {
-          let (_, bbase) = drv_split_dir_base(world, bins[nj])
-          if bbase.length() > 0 {
-            out_keep_keys.push("testbin:" + bbase)
+        if !use_priv_tb {
+          // An uncached (ephemeral) binary is not a CAS entry; the `testmeta`
+          // published for it and the test object it names are.
+          if !bin_is_ephemeral[nj] {
+            let (_, bbase) = drv_split_dir_base(world, bins[nj])
+            if bbase.length() > 0 {
+              out_keep_keys.push("testbin:" + bbase)
+            }
           }
           if jobs_list[nj].test_src_key.length() > 0 {
             out_keep_keys.push("testmeta:" + jobs_list[nj].test_src_key + ".tsv")
+          }
+          if job_chunk_keep_keys[nj].length() == 0 && job_okeys[nj].length() > 0 {
+            out_keep_keys.push("testbin:" + job_okeys[nj] + ".o")
           }
           let mut cki = 0
           while cki < job_chunk_keep_keys[nj].length() {
@@ -8839,52 +8875,43 @@ fn drv_prepare_ws_tests_loaded(
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     let has_ext_inputs = deps.has_local_cstub ||
       drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)
-    let bin_cache_ok = if no_run {
-      !has_ext_inputs
-    } else {
-      !deps.has_local_cstub &&
-        drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
-    }
     if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
     // Names `testmeta` and the test object it points to (not the linked
     // executable): semantic `front` fingerprint (falling back to `host_fp`
-    // when semantic identity is unavailable, e.g. external assembler).
-    let test_k0 = if bin_cache_ok {
-      drv_compute_test_src_key(
-        fps.front,
-        qbe_target,
-        qbe_macos_ver,
-        release,
-        tview,
-        tpaths,
-        tsources,
-        drv_sorted_copy(drv_topo_names_of(nodes, topo_order, clos)),
-        drv_topo_names_of(nodes, topo_order, clos),
-        built.sig_hashes,
-        built.stub_hashes,
-      )
-    } else {
-      ""
-    }
+    // when semantic identity is unavailable, e.g. external assembler). Neither
+    // reads a link input (`[link]`, `c_sources`, `LIBRARY_PATH`, ...), so they
+    // are cached whether or not the binary may be: a binary that may not
+    // (`drv_bin_cache_eligible`) is relinked from them on every run.
+    let test_k0 = drv_compute_test_src_key(
+      fps.front,
+      qbe_target,
+      qbe_macos_ver,
+      release,
+      tview,
+      tpaths,
+      tsources,
+      drv_sorted_copy(drv_topo_names_of(nodes, topo_order, clos)),
+      drv_topo_names_of(nodes, topo_order, clos),
+      built.sig_hashes,
+      built.stub_hashes,
+    )
     // A test package with compile-time builtin calls keeps its metadata under
     // `K1`, which hashes what those calls read: its recorded requests are
     // resolved again before any entry is looked up, so an entry is found only
     // under the key of what its builtins read now.
     let mut test_src_key = test_k0
     let mut t_embed = embed_resolved_empty()
-    if bin_cache_ok {
-      match drv_embed_redirect(world, cache_dir, test_k0, drv_embed_env_node(world, node), tpaths, pin=Some(pin)) {
-        Some((k1, res)) => {
-          if res.diags.length() > 0 {
-            return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags)))
-          }
-          test_src_key = k1
-          t_embed = res
+    match drv_embed_redirect(world, cache_dir, test_k0, drv_embed_env_node(world, node), tpaths, pin=Some(pin)) {
+      Some((k1, res)) => {
+        if res.diags.length() > 0 {
+          return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags)))
         }
-        None => ()
+        test_src_key = k1
+        t_embed = res
       }
+      None => ()
     }
     sel_k0s.push(test_k0)
     sel_embed.push(t_embed)
@@ -8894,8 +8921,7 @@ fn drv_prepare_ws_tests_loaded(
     let mut p_start = -1
     let mut p_cnt = 0
     let mut p_reach_idx = -1
-    if bin_cache_ok && pin.lock_handle >= 0L &&
-      drv_is_nonempty_regular_file(world, meta_path) {
+    if pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {

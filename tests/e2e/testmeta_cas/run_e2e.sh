@@ -749,10 +749,14 @@ for bname in ext_pkg sover_pkg colon_pkg trav_pkg lead_pkg rsp_pkg; do
 import json, sys
 name, d, tr = sys.argv[1], json.loads(open(sys.argv[2]).read()), open(sys.argv[3]).read()
 assert d["ok"] is True and d["passed"] == 1, d
-assert f"testmeta={name} BYPASS" in tr, f"expected BYPASS for {name}:\n{tr}"
+# The test object never reads a link input: `testmeta` and the object HIT,
+# only the binary (unsafe `-l`) is relinked, never cached.
+assert f"[cas] testmeta={name} HIT okey=" in tr, f"expected testmeta HIT for {name}:\n{tr}"
+assert f"[cas] test={name} BYPASS bin=" in tr and " obj=HIT reason=lib" in tr, f"expected bin BYPASS obj=HIT reason=lib for {name}:\n{tr}"
+assert "[test] bins built=1" in tr, tr
 PYEOF
 done
-echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms BYPASS -> OK"
+echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms HIT testmeta and relink (bin BYPASS) -> OK"
 
 # 14. Windows targets (`amd64_win`) must NOT cache dotted or CWD-local `.lib` archives:
 #     replacing `probe.1.lib` (or `probe_local.lib`) in CWD must produce updated output on warm build,
@@ -1033,6 +1037,78 @@ else
   grep -q '^\[cas\] testmeta=app MISS' "$RL/r2.trace" || fail "(20) another runtime must MISS testmeta in image fp fallback mode: $(cat "$RL/r2.trace")"
   grep -q '^\[cas\] test=app MISS bin=' "$RL/r2.trace" || fail "(20) another runtime must relink the test binary in image fp fallback mode: $(cat "$RL/r2.trace")"
   echo "(20) another runtime library (image fp fallback): testmeta MISS, binary relinked -> OK"
+fi
+
+# (22) A binary that may not be cached still reuses `testmeta` and the test
+# object (neither reads a link input) and is relinked on every run, so a
+# replaced external library or C stub is seen at once: `LIBRARY_PATH`,
+# `[link] search_paths`, `[link.test] c_sources` under `LIBRARY_PATH`, and
+# `--no-run` with `LIBRARY_PATH`.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  XL="$TMP_DIR/extlink"
+  mkdir -p "$XL/lp/src" "$XL/sp/src" "$XL/sp/extlib" "$XL/cs/src" "$XL/libdir" "$XL/cas"
+  mk_lib22() { # <dir> <name> <fn> <value>
+    printf '#include <stdint.h>\nint64_t %s(void) { return %s; }\n' "$3" "$4" > "$XL/$2.c"
+    ${CC:-cc} -c -o "$XL/$2.o" "$XL/$2.c"
+    rm -f "$1/lib$2.a"
+    ar rcs "$1/lib$2.a" "$XL/$2.o"
+  }
+  printf '[package]\nname = "lp"\nversion = "0.1.0"\n\n[link]\nlibs = ["e155lp"]\n' > "$XL/lp/pion.toml"
+  printf 'extern "C" fn e155_lp_val() -> Int64\npub fn v() -> Int64 { e155_lp_val() }\n' > "$XL/lp/src/lib.pion"
+  printf 'test "lp_one" { debug_assert(v() == 1L, "lp_one") }\ntest "lp_two" { debug_assert(v() + 1L == 2L, "lp_two") }\n' > "$XL/lp/src/lp_test.pion"
+  printf '[package]\nname = "sp"\nversion = "0.1.0"\n\n[link]\nlibs = ["e155sp"]\nsearch_paths = ["extlib"]\n' > "$XL/sp/pion.toml"
+  printf 'extern "C" fn e155_sp_val() -> Int64\npub fn v() -> Int64 { e155_sp_val() }\n' > "$XL/sp/src/lib.pion"
+  printf 'test "sp_one" { debug_assert(v() == 1L, "sp_one") }\n' > "$XL/sp/src/sp_test.pion"
+  printf '[package]\nname = "cs"\nversion = "0.1.0"\n\n[link.test]\nc_sources = ["stub.c"]\n' > "$XL/cs/pion.toml"
+  printf 'pub fn one() -> Int64 { 1L }\n' > "$XL/cs/src/lib.pion"
+  printf 'extern "C" fn e155_cs_val() -> Int64\ntest "cs_one" { debug_assert(e155_cs_val() == one(), "cs_one") }\n' > "$XL/cs/src/cs_test.pion"
+  printf '#include <stdint.h>\nint64_t e155_cs_val(void) { return 1; }\n' > "$XL/cs/stub.c"
+  mk_lib22 "$XL/libdir" e155lp e155_lp_val 1
+  mk_lib22 "$XL/sp/extlib" e155sp e155_sp_val 1
+  # $1 label, $2 pkg, $3 expected failed count, $4 reason
+  run22() {
+    _l="$1"; _p="$2"; _f="$3"; _r="$4"
+    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$_p" \
+      > "$XL/$_l.json" 2> "$XL/$_l.trace" || true
+    python3 - "$XL/$_l.json" "$XL/$_l.trace" "$_p" "$_f" "$_r" <<'PYEOF' || fail "(22) $_l: $(cat "$XL/$_l.trace")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+tr, name, nfail, reason = open(sys.argv[2]).read(), sys.argv[3], int(sys.argv[4]), sys.argv[5]
+assert d["failed"] == nfail and d["passed"] >= 1 - nfail, d
+assert f"[cas] testmeta={name} HIT okey=" in tr, tr
+line = [l for l in tr.splitlines() if l.startswith(f"[cas] test={name} ")]
+assert len(line) == 1 and " BYPASS bin=" in line[0] and line[0].endswith(f" obj=HIT reason={reason}"), line
+assert "[test] bins built=1" in tr, tr
+PYEOF
+  }
+  for p22 in lp sp cs; do
+    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$p22" \
+      > "$XL/${p22}_cold.json" 2> "$XL/${p22}_cold.trace" || fail "(22) cold $p22: $(cat "$XL/${p22}_cold.trace")"
+    grep -q "^\[cas\] testmeta=$p22 MISS key=" "$XL/${p22}_cold.trace" || fail "(22) cold $p22 must MISS testmeta: $(cat "$XL/${p22}_cold.trace")"
+  done
+  [ "$(find "$XL/cas/testmeta" -name '*.tsv' | wc -l | tr -d ' ')" = 3 ] || fail "(22) cold runs must publish 3 testmeta entries"
+  run22 lp_warm lp 0 LIBRARY_PATH
+  run22 sp_warm sp 0 search_paths
+  run22 cs_warm cs 0 LIBRARY_PATH
+  # Replace the external inputs: the warm run links the new ones (never stale).
+  mk_lib22 "$XL/libdir" e155lp e155_lp_val 2
+  run22 lp_new lp 2 LIBRARY_PATH
+  mk_lib22 "$XL/sp/extlib" e155sp e155_sp_val 2
+  run22 sp_new sp 1 search_paths
+  printf '#include <stdint.h>\nint64_t e155_cs_val(void) { return 2; }\n' > "$XL/cs/stub.c"
+  run22 cs_new cs 1 LIBRARY_PATH
+  mk_lib22 "$XL/libdir" e155lp e155_lp_val 1
+  # --no-run with LIBRARY_PATH: testmeta + object HIT, binary linked fresh,
+  # twice in a row, and the returned binary runs.
+  for r22 in 1 2; do
+    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --no-run --json "$XL/lp" \
+      > "$XL/nr$r22.json" 2> "$XL/nr$r22.trace" || fail "(22) --no-run $r22: $(cat "$XL/nr$r22.trace")"
+    grep -q '^\[cas\] testmeta=lp HIT okey=' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must HIT testmeta: $(cat "$XL/nr$r22.trace")"
+    grep -q '^\[cas\] test=lp BYPASS bin=.* obj=HIT reason=LIBRARY_PATH$' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must relink from the reused object: $(cat "$XL/nr$r22.trace")"
+    nr_bin="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] and len(d["binaries"]) == 1, d; print(d["binaries"][0]["binary"])' "$XL/nr$r22.json")"
+    "$nr_bin" 0 > /dev/null 2>&1 || fail "(22) --no-run $r22 binary failed"
+  done
+  echo "(22) uncached binaries (LIBRARY_PATH / search_paths / test c_sources / --no-run): testmeta + object HIT, relinked fresh -> OK"
 fi
 
 }
