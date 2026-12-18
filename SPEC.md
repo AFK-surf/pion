@@ -1669,6 +1669,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   otherwise returns `slot[0]`.)
 - `void  pion_rc_param_owner(void *obj);` (private entry check for a borrowed managed-object parameter of a bodied native `extern "C" fn` (§4.2): returns when `obj` is null, frozen (`owner_tid == 0`), immortal, or owned by the calling thread (tid `1` while single-threaded), otherwise aborts with `rc on non-owning thread`;
   reads only the header's `owner_tid`/`flags` and never modifies RC.)
+- `void  pion_rc_slot_set(void *container, int64_t off, uint64_t val);` (private native store of an owned managed value into the RC slot at byte offset `off` of `container` (a struct field `s.f = v` or a boxed `mut` cell, offset 0):
+  when `container` is frozen (`owner_tid == 0`) it first deep-freezes `val` via `pion_rc_freeze`, then stores `val` and releases the slot's previous non-null value via `pion_rc_dec`;
+  native codegen emits it for every statically managed field type outside `--profile` site attribution, while Wasm32, `--profile` and erased generic `T` fields keep the inline adopt + load + store + `pion_rc_dec` sequence.)
 - `void  pion_panic(const char *msg, const char *file, int32_t line);` (prints concise diagnostic to stderr and `abort()`/`_exit(1)`)
 - `void  pion_set_panic_hook(PionPanicHook hook);` (`typedef void (*PionPanicHook)(const char *msg, const char *file, int32_t line)`: for embedders whose process has no visible stderr, such as a Windows `/SUBSYSTEM:WINDOWS` GUI;
   `NULL` clears.

@@ -2774,6 +2774,103 @@ static void test_mt_mutex_deep_containers(void) {
            ", Mutex[Map[String, Array[String]]] total=%" PRId64 ")\n", n, total);
 }
 
+/* pion_rc_slot_set: the native RC field / boxed-cell store (adopt into a
+ * frozen container, store, release the old value). */
+static void test_rc_slot_set(void) {
+    atomic_store(&g_drop_count, 0);
+    /* 1) Unfrozen container: the old value is released (dropped at 0), the new
+     *    value is moved in (its RC unchanged), nothing is frozen. */
+    void *old = test_node_new(1, NULL);
+    uint64_t *st = (uint64_t *)pion_box2(PION_TAG_STRUCT | (2u << 4), 7u, (uint64_t)(uintptr_t)old);
+    void *nw = test_node_new(2, NULL);
+    pion_rc_slot_set(st, 8, (uint64_t)(uintptr_t)nw);
+    assert(atomic_load(&g_drop_count) == 1);
+    assert(st[0] == 7u && st[1] == (uint64_t)(uintptr_t)nw);
+    assert(TEST_HDR(nw)->local_rc == 1u && pion_hdr_owner(nw) != 0u && pion_hdr_owner(st) != 0u);
+    /* 2) val == 0 releases the old value; an empty (0) slot releases nothing. */
+    pion_rc_slot_set(st, 8, 0u);
+    assert(st[1] == 0u && atomic_load(&g_drop_count) == 2);
+    void *n3 = test_node_new(3, NULL);
+    pion_rc_slot_set(st, 8, (uint64_t)(uintptr_t)n3);
+    assert(st[1] == (uint64_t)(uintptr_t)n3 && atomic_load(&g_drop_count) == 2);
+    /* Slot 0 of a box (offset 0, the boxed `mut` cell shape) and an immortal value. */
+    uint64_t *cell = (uint64_t *)pion_box1(PION_TAG_STRUCT | (1u << 4), 0u);
+    pion_rc_slot_set(cell, 0, (uint64_t)(uintptr_t)kImmortalHello);
+    pion_rc_slot_set(cell, 0, 0u);
+    assert(cell[0] == 0u);
+    pion_rc_dec(cell);
+    pion_rc_dec(st);
+    assert(atomic_load(&g_drop_count) == 3);
+
+    /* 3) Frozen container (owner_tid == 0): the stored value is deep-frozen,
+     *    including the objects it owns, before it becomes reachable. */
+    uint64_t *fc = (uint64_t *)pion_box2(PION_TAG_STRUCT | (2u << 4), 1u, 0u);
+    pion_rc_freeze(fc);
+    assert(pion_hdr_owner(fc) == 0u);
+    void *leaf = test_node_new(4, NULL);
+    uint64_t *val = (uint64_t *)pion_box1(PION_TAG_STRUCT | (1u << 4), (uint64_t)(uintptr_t)leaf);
+    assert(pion_hdr_owner(val) != 0u && pion_hdr_owner(leaf) != 0u);
+    pion_rc_slot_set(fc, 8, (uint64_t)(uintptr_t)val);
+    assert(fc[1] == (uint64_t)(uintptr_t)val);
+    assert(pion_hdr_owner(val) == 0u && (TEST_HDR(val)->flags & PION_FLAG_FROZEN));
+    assert(pion_hdr_owner(leaf) == 0u && (TEST_HDR(leaf)->flags & PION_FLAG_FROZEN));
+    /* Replacing a frozen old value releases it through the shared count. */
+    void *leaf2 = test_node_new(5, NULL);
+    pion_rc_slot_set(fc, 8, (uint64_t)(uintptr_t)leaf2);
+    assert(pion_hdr_owner(leaf2) == 0u && atomic_load(&g_drop_count) == 4);
+    pion_rc_dec(fc);
+    assert(atomic_load(&g_drop_count) == 5);
+    printf("[PASS] rc_slot_set\n");
+}
+
+typedef struct {
+    void *mu;
+} SlotSetMtEnv;
+
+static void slot_set_mt_env_drop(void *p) {
+    SlotSetMtEnv *e = (SlotSetMtEnv *)p;
+    if (e->mu) pion_rc_dec(e->mu);
+}
+
+static void slot_set_mt_worker(void *arg) {
+    SlotSetMtEnv *e = (SlotSetMtEnv *)arg;
+    for (int i = 0; i < 2000; i++) {
+        /* A fresh value owned by this thread, stored into the struct a Mutex
+         * shares (frozen): it is adopted, and the old value, created and
+         * frozen by any thread, is released here. */
+        void *s = pion_int_to_str(i);
+        uint64_t *st = (uint64_t *)(uintptr_t)pion_mutex_lock(e->mu);
+        pion_rc_slot_set(st, 8, (uint64_t)(uintptr_t)s);
+        assert(is_frozen_obj(s));
+        pion_mutex_unlock(e->mu);
+    }
+}
+
+/* MT: 8 threads store thread-owned strings into a Mutex-shared struct. */
+static void test_mt_rc_slot_set(void) {
+    void *s0 = pion_int_to_str(-1);
+    uint64_t *st = (uint64_t *)pion_box2(PION_TAG_STRUCT | (2u << 4), 9u, (uint64_t)(uintptr_t)s0);
+    void *mu = pion_mutex_new((int64_t)(uintptr_t)st, 1);
+    assert(is_frozen_obj(st) && is_frozen_obj(s0));
+    pion_rc_dec(st);
+    SlotSetMtEnv *env = (SlotSetMtEnv *)pion_alloc((uint32_t)sizeof(SlotSetMtEnv), PION_TAG_STRUCT,
+                                                   slot_set_mt_env_drop);
+    pion_rc_inc(mu);
+    env->mu = mu;
+    void *sc = pion_scope_begin();
+    for (int t = 0; t < 8; t++) {
+        pion_scope_spawn(sc, slot_set_mt_worker, env);
+    }
+    pion_scope_end(sc);
+    pion_rc_dec(env);
+    uint64_t *cur = (uint64_t *)(uintptr_t)pion_mutex_lock(mu);
+    void *last = (void *)(uintptr_t)cur[1];
+    assert(cur[0] == 9u && is_frozen_obj(last) && pion_str_len(last) >= 1);
+    pion_mutex_unlock(mu);
+    pion_rc_dec(mu);
+    printf("[PASS] mt_rc_slot_set (8 threads x 2000 stores)\n");
+}
+
 typedef struct {
     void *mu;
     int role; /* 0 = unlocked set, 1 = lock+read+unlock, 2 = lock+set+unlock */
@@ -13181,6 +13278,7 @@ int main(int argc, char **argv) {
     test_rc_batch_mask_phase("st");
     test_alloc_uninit();
     test_box_ctors();
+    test_rc_slot_set();
     test_string_and_strbuf();
     test_short_str_and_hash_edges();
     test_stdlib_string_bytes_math();
@@ -13221,6 +13319,7 @@ int main(int argc, char **argv) {
     test_mt_channel_handoff_stress();
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();
+    test_mt_rc_slot_set();
     test_mt_arr_inline_mutex();
     test_mt_mutex_set_owner_safety();
     test_mt_nested_scope();

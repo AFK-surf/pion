@@ -3616,6 +3616,8 @@ fn pir_emit_flat_struct_fields_eval(
 ) -> Array[String] {
   let g = pe.g
   let fregs : Array[String] = []
+  let adopt_regs : Array[String] = []
+  let adopt_tys : Array[Ty] = []
   let mut fi = 0
   while fi < fields.length() {
     let fty = ftys[fi]
@@ -3623,7 +3625,8 @@ fn pir_emit_flat_struct_fields_eval(
       let fv = pir_emit_expr_owned(pe, fields[fi])
       let r = qbe_as_l(g, qval(qbe_coerce_val(g, fv, fty), fty))
       if adopt_arr != "" {
-        qbe_emit_adopt_if_frozen(g, adopt_arr, r, fty, false)
+        adopt_regs.push(r)
+        adopt_tys.push(fty)
       }
       r
     } else {
@@ -3632,6 +3635,9 @@ fn pir_emit_flat_struct_fields_eval(
     }
     fregs.push(fr)
     fi = fi + 1
+  }
+  if adopt_regs.length() > 0 {
+    qbe_emit_adopt_many_if_frozen(g, adopt_arr, adopt_regs, adopt_tys)
   }
   fregs
 }
@@ -4261,15 +4267,14 @@ fn pir_emit_fallible_builtin(
         let in_loop_push = !g.target_wasm && pe.hot_loop_depth > 0
         let vl = if is_rc_elem {
           let vv = pir_emit_expr_owned(pe, e1)
-          let r = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
-          qbe_emit_adopt_if_frozen(g, av.reg, r, elem, !in_loop_push)
-          r
+          qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
         } else {
           let vv = pir_emit_expr_borrowed(pe, e1, temps)
           qbe_as_l(g, qval(pir_coerce_borrowed(pe, vv, elem, temps), elem))
         }
         if in_loop_push {
-          let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, av.reg, "pir_ap")
+          let check_unfrozen = is_rc_elem && !qbe_adopt_val_is_static(g, vl)
+          let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, av.reg, "pir_ap", check_unfrozen)
           let dpp = qbe_tmp(g)
           let dp = qbe_tmp(g)
           let nlen = qbe_tmp(g)
@@ -4791,10 +4796,14 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
 }
 
 ///|
+/// `check_unfrozen` also sends a frozen array (`owner_tid == 0`) to the slow
+/// path, whose `pion_arr_push_owned` adopts (deep-freezes) the pushed object:
+/// the inline fast path then never needs its own adopt branch.
 fn pir_emit_arr_len_cap_check(
   g : QbeGen,
   areg : String,
   pfx : String,
+  check_unfrozen : Bool,
 ) -> (String, String, String) {
   let alen = qbe_tmp(g)
   let cap_p = qbe_tmp(g)
@@ -4807,7 +4816,19 @@ fn pir_emit_arr_len_cap_check(
   qbe_emit4(g, cap_p, " =l add ", areg, ", 8")
   qbe_emit3(g, acap, " =l loadl ", cap_p)
   qbe_emit5(g, has_cap, " =w csltl ", alen, ", ", acap)
-  qbe_emit_term_jnz(g, has_cap, l_fast, l_slow)
+  if check_unfrozen {
+    let hp = qbe_tmp(g)
+    let tid = qbe_tmp(g)
+    let nfz = qbe_tmp(g)
+    let ok = qbe_tmp(g)
+    qbe_emit4(g, hp, " =l sub ", areg, ", 24")
+    qbe_emit3(g, tid, " =w loaduw ", hp)
+    qbe_emit4(g, nfz, " =w cnew ", tid, ", 0")
+    qbe_emit5(g, ok, " =w and ", has_cap, ", ", nfz)
+    qbe_emit_term_jnz(g, ok, l_fast, l_slow)
+  } else {
+    qbe_emit_term_jnz(g, has_cap, l_fast, l_slow)
+  }
   qbe_emit_lbl(g, l_fast)
   (alen, l_slow, l_end)
 }
@@ -6540,14 +6561,18 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt, stack_enum_obj~ : String = "", mv~ : O
       }
       let nv = pir_emit_expr_owned(pe, e)
       let nreg = qbe_coerce_val(g, nv, fty)
-      let fp = pir_off_ptr(g, cur, fidx * 8)
-      if pir_needs_rc(g, fty) {
-        qbe_emit_adopt_if_frozen(g, cur, qbe_as_l(g, qval(nreg, fty)), fty, false)
-        let old = qbe_load_heap_slot(g, fp, fty)
-        qbe_store_heap_slot(g, nreg, fp, fty)
-        qbe_rc_dec(g, old, fty)
+      if qbe_rc_slot_set_ok(g, fty) {
+        qbe_emit_rc_slot_set(g, cur, fidx * 8, qbe_as_l(g, qval(nreg, fty)))
       } else {
-        qbe_store_heap_slot(g, nreg, fp, fty)
+        let fp = pir_off_ptr(g, cur, fidx * 8)
+        if pir_needs_rc(g, fty) {
+          qbe_emit_adopt_if_frozen(g, cur, qbe_as_l(g, qval(nreg, fty)), fty, false)
+          let old = qbe_load_heap_slot(g, fp, fty)
+          qbe_store_heap_slot(g, nreg, fp, fty)
+          qbe_rc_dec(g, old, fty)
+        } else {
+          qbe_store_heap_slot(g, nreg, fp, fty)
+        }
       }
       pir_drop_temps(pe, temps)
     }
