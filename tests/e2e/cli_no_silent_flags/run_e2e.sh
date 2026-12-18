@@ -73,6 +73,8 @@ refused '"ok":false' "$PIONC" test --json --isolate --no-run .
 
 # Missing paths keep their original prefix. Only suggest flags the command takes.
 refused "path does not exist: -j (hint: unknown option '-j'; use '--jobs <n>'" "$PIONC" build -j 3 -o app
+refused "path does not exist: --check (hint: unknown option '--check'; use 'pionc check' to type-check without building)" "$PIONC" build --check
+refused "use 'pionc check' to type-check without building" "$PIONC" build --json --check
 refused "path does not exist: --bogus-flag (hint: '--bogus-flag' looks like an unknown option; run 'pionc build --help'" "$PIONC" build --bogus-flag
 refused "path does not exist: hostapi (hint: '--only-pkg' takes no value" "$PIONC" test --only-pkg hostapi
 case "$out" in *"--package hostapi"*) ;; *) fail "missing package selector: $out" ;; esac
