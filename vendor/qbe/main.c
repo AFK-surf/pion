@@ -840,6 +840,10 @@ func(Fn *fn)
 		if (qbe_check || !objmode)
 			ssacheck(fn);
 	}
+	if (narrow_ext32_uses(fn)) {
+		if (qbe_check || !objmode)
+			ssacheck(fn);
+	}
 	if (fuse_rotate(fn))
 		filluse(fn);
 	if (strncmp(T.name, "amd64", 5) == 0)

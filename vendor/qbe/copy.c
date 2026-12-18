@@ -535,3 +535,149 @@ phicopyref(Fn *fn, Blk *b, Phi *p)
 
 	return R;
 }
+
+static int
+is_narrow_jmp(int jt)
+{
+	return jt == Jjnz || jt == Jjtbl || jt == Jretw
+		|| jt == Jretsb || jt == Jretub || jt == Jretsh || jt == Jretuh;
+}
+
+static int
+all_uses_narrow(Fn *fn, int t, signed char *narrow_cache)
+{
+	Tmp *tmp;
+	Use *u;
+	Ins *ui;
+	Blk *ub;
+	Ref tr;
+
+	if (narrow_cache[t])
+		return narrow_cache[t] > 0;
+	tmp = &fn->tmp[t];
+	tr = TMP(t);
+	for (u = tmp->use; u < &tmp->use[tmp->nuse]; u++) {
+		switch (u->type) {
+		case UIns:
+			ui = u->u.ins;
+			if (!ui || ui->op == Onop || ui->op == Odbgloc) {
+				narrow_cache[t] = -1;
+				return 0;
+			}
+			if ((req(ui->arg[0], tr) && argcls(ui, 0) != Kw)
+			|| (req(ui->arg[1], tr) && argcls(ui, 1) != Kw)) {
+				narrow_cache[t] = -1;
+				return 0;
+			}
+			break;
+		case UJmp:
+			ub = fn->rpo[u->bid];
+			if (!is_narrow_jmp(ub->jmp.type)) {
+				narrow_cache[t] = -1;
+				return 0;
+			}
+			break;
+		default:
+			narrow_cache[t] = -1;
+			return 0;
+		}
+	}
+	narrow_cache[t] = 1;
+	return 1;
+}
+
+static Ref
+ext32_src(Fn *fn, Ref r)
+{
+	Ins *d;
+	Ref a;
+
+	if (rtype(r) != RTmp || r.val < Tmp0)
+		return R;
+	d = fn->tmp[r.val].def;
+	if (!d || (d->op != Oextuw && d->op != Oextsw))
+		return R;
+	a = d->arg[0];
+	if (rtype(a) != RTmp || a.val < Tmp0
+	|| fn->tmp[a.val].slot != -1
+	|| KBASE(fn->tmp[a.val].cls) != 0)
+		return R;
+	return a;
+}
+
+/* Unwrap Oextuw/Oextsw chains only when every use of the extension is narrow,
+ * so the extension becomes dead and is deleted without overlapping live ranges. */
+static Ref
+unwrap_ext32(Fn *fn, Ref r, signed char *narrow_cache)
+{
+	Ref cur = r, a;
+
+	while (!req((a = ext32_src(fn, cur)), R)
+	&& all_uses_narrow(fn, cur.val, narrow_cache))
+		cur = a;
+	return cur;
+}
+
+/* Strip redundant extuw/extsw from 32-bit (Kw) operands and narrow jumps
+ * (jnz/jtbl/retw/retsb/retub/retsh/retuh) after threadjmp/ifconvert/bitopt,
+ * then drop now-dead 32-bit extensions so isel can fuse comparisons directly
+ * into branches and conditional selects.
+ *
+ * needs use; preserves use */
+int
+narrow_ext32_uses(Fn *fn)
+{
+	signed char *narrow_cache;
+	Blk *b;
+	Ins *i;
+	Ref nr;
+	uint bi, k;
+	int n, changed = 0;
+
+	narrow_cache = alloc((size_t)fn->ntmp * sizeof *narrow_cache);
+
+	for (bi = 0; bi < fn->nblk; bi++) {
+		b = fn->rpo[bi];
+		for (k = 0; k < b->nins; k++) {
+			i = &b->ins[k];
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+			for (n = 0; n < 2; n++) {
+				if (rtype(i->arg[n]) == RTmp && argcls(i, n) == Kw) {
+					nr = unwrap_ext32(fn, i->arg[n], narrow_cache);
+					if (!req(nr, i->arg[n])) {
+						i->arg[n] = nr;
+						changed = 1;
+					}
+				}
+			}
+		}
+		if (is_narrow_jmp(b->jmp.type) && rtype(b->jmp.arg) == RTmp) {
+			nr = unwrap_ext32(fn, b->jmp.arg, narrow_cache);
+			if (!req(nr, b->jmp.arg)
+			&& (b->jmp.type != Jjtbl || fn->tmp[nr.val].cls == Kw)) {
+				b->jmp.arg = nr;
+				changed = 1;
+			}
+		}
+	}
+
+	if (!changed)
+		return 0;
+
+	filluse(fn);
+	for (bi = fn->nblk; bi-- > 0; ) {
+		b = fn->rpo[bi];
+		for (k = b->nins; k-- > 0; ) {
+			i = &b->ins[k];
+			if ((i->op == Oextuw || i->op == Oextsw)
+			&& rtype(i->to) == RTmp && i->to.val >= Tmp0
+			&& fn->tmp[i->to.val].nuse == 0) {
+				chuse(i->arg[0], -1, fn);
+				*i = (Ins){.op = Onop};
+			}
+		}
+	}
+	filluse(fn);
+	return 1;
+}
