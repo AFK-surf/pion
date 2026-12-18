@@ -115,6 +115,22 @@ theorem src_view_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} {f
       · rw [ite_eq_right hx0, ite_eq_right (fun h => hx0 (hxb.2 h))]
     | none =>
       simp only at h
+      obtain ⟨t8, ht8, h⟩ := bind_eq_ok h
+      have hf8 := fact_in_spec ht8
+      split at h
+      · -- a fact says the condition is not zero
+        rename_i h8
+        cases ok_inj' h
+        obtain ⟨fa, hfa, hfv, hfz⟩ := hf8.1 h8
+        refine ⟨vg_extends_trans e1 e2, d2, B, hBb, hb0, fun _ _ _ h => (by cases h),
+          fun G hG W o regs env hfs hta => ?_⟩
+        rw [hT] at hta ⊢
+        have hnz := (hfs fa hfa).2.2 hfz
+        have hvG : Valid G cv := by rw [← hfv]; exact (hfs fa hfa).1
+        rw [hfv] at hnz
+        obtain ⟨-, hcv⟩ := hval G hG o regs env hfs hta hvG
+        simp only [ViewOK, EdgeTaken]
+        rw [ite_eq_left (by rw [← hcv]; exact hnz)]
       cases ok_inj' h
       refine ⟨vg_extends_trans e1 e2, d2, B, hBb, hb0, fun cv' s1' s2' he => ?_, fun G hG W o regs env hfs hta => ?_⟩
       · simp only [TView.VJnz.injEq] at he
@@ -739,6 +755,7 @@ theorem match_effect_c_sound {vg : ValGraph} {svid tvid : Pion.Array Std.I32} {f
     | _ => simp only at h; cases ok_inj' h
   | Par _ _ _ => simp only at h; cases ok_inj' h
   | Un _ _ _ _ => simp only at h; cases ok_inj' h
+  | Sel _ _ _ _ _ => simp only at h; cases ok_inj' h
 
 /-! ## The instructions the replay skips -/
 
@@ -747,6 +764,7 @@ def NoWorld : Inst → Prop
   | .Par _ _ _ => True
   | .Un _ _ _ _ => True
   | .Bin _ _ _ _ _ => True
+  | .Sel _ _ _ _ _ => True
   | _ => False
 
 theorem execInst_world {W : Type} {o : WorldOracle W} {args : List (BitVec 64)} {s s' : MState W}
@@ -754,6 +772,7 @@ theorem execInst_world {W : Type} {o : WorldOracle W} {args : List (BitVec 64)} 
   cases inst with
   | Par d c k => simp only [execInst, Option.some.injEq] at h; subst h; rfl
   | Un d c op a => simp only [execInst, Option.some.injEq] at h; subst h; rfl
+  | Sel d c cond t e => simp only [execInst, Option.some.injEq] at h; subst h; rfl
   | Bin d c op a b =>
     simp only [execInst] at h
     cases hx : evalBin c op (atomVal o s.regs (binArgCls op c 0) a) (atomVal o s.regs (binArgCls op c 1) b) with
@@ -775,6 +794,7 @@ theorem src_inst_is_effect_false {vg : ValGraph} {svid : Pion.Array Std.I32} {in
   | Par _ _ _ => trivial
   | Un _ _ _ _ => trivial
   | Bin _ _ _ _ _ => trivial
+  | Sel _ _ _ _ _ => trivial
   | _ => simp [src_inst_is_effect] at h
 
 theorem src_inst_is_effect_bin {vg : ValGraph} {svid : Pion.Array Std.I32} {d : Std.I32} {c : Cls}
@@ -965,6 +985,7 @@ theorem tgt_effect_c_false_sound {vg : ValGraph} {tvid : Pion.Array Std.I32} {in
   cases inst with
   | Par d c k => cases ok_inj' h; exact ⟨vg_extends_refl _, hd, trivial, Or.inl trivial⟩
   | Un d c op a => cases ok_inj' h; exact ⟨vg_extends_refl _, hd, trivial, Or.inl trivial⟩
+  | Sel d c cond t e => cases ok_inj' h; exact ⟨vg_extends_refl _, hd, trivial, Or.inl trivial⟩
   | Bin d c op a bb =>
     simp only [is_trapping_binop_spec, bind_ok] at h
     cases htr : trapOp op
@@ -1038,6 +1059,7 @@ theorem tgt_pure_c_sound {vg : ValGraph} {f : Func} {tvid : Pion.Array Std.I32} 
         exact (Prod.mk.inj (ok_inj' h5)).2.symm
       | Par _ _ _ => exact (Prod.mk.inj (ok_inj' h5)).2.symm
       | Un _ _ _ _ => exact (Prod.mk.inj (ok_inj' h5)).2.symm
+      | Sel _ _ _ _ _ => exact (Prod.mk.inj (ok_inj' h5)).2.symm
       | _ => exact absurd hck (by simp [TgtChecked])
     subst hq
     exact ⟨e1, d1, B, inst, hBb, hi0, hii, hnw, Or.inl hck⟩
@@ -1727,7 +1749,7 @@ def EdgePhi (G : ValGraph) (src : Func) (svid tvid : List Std.I32) (facts : List
     ∀ {W : Type} (o : WorldOracle W) (env : SymEnv) (sregs tregs : Nat → BitVec 64) (Bsp : Block),
       0 ≤ sp.val → src.blocks.val[sp.val.toNat]? = some Bsp →
       CondAgree G env svid o sregs Bsp.term → EdgeTaken o sregs Bsp.term sh →
-      (∀ fb ∈ facts, fb.blk = sp → FactOK G env fb) → AtomAgree G env tvid o tregs ta →
+      FactsHold G env facts → AtomAgree G env tvid o tregs ta →
       (SrcPhiCase G src svid sh P.dst → ∃ k Bs SP sa, find_phi src sh P.dst = ok k ∧ 0 ≤ k.val ∧
         src.blocks.val[sh.val.toNat]? = some Bs ∧ Bs.phis.val[k.val.toNat]? = some SP ∧
         phiArg SP sp.val = some sa ∧
@@ -1735,56 +1757,36 @@ def EdgePhi (G : ValGraph) (src : Func) (svid tvid : List Std.I32) (facts : List
       (¬ SrcPhiCase G src svid sh P.dst → ∀ v, tvid[P.dst.val.toNat]? = some v → Valid G v →
         evI G env v = atomVal o tregs P.cls ta)
 
-theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {facts : Pion.Array Fact}
+theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {fs : Pion.Array Fact}
     {tgt : Func} {tvid : Pion.Array Std.I32} {sp tp sh th : Std.I32} {q : Bool × ValGraph}
-    (h : edge_ok vg src svid facts tgt tvid sp tp sh th = ok q) (ht : q.1 = true) (hd : ValGraphDAG vg)
-    (hvs : VidsOK vg svid.val) (hvt : VidsOK vg tvid.val) (hfv : ∀ fb ∈ facts.val, Valid vg fb.vid) :
+    (h : edge_ok vg src svid fs tgt tvid sp tp sh th = ok q) (ht : q.1 = true) (hd : ValGraphDAG vg)
+    (hvs : VidsOK vg svid.val) (hvt : VidsOK vg tvid.val) :
     vg_extends vg q.2 ∧ ValGraphDAG q.2 ∧ ∃ B, tgt.blocks.val[th.val.toNat]? = some B ∧
-      ∀ G, vg_extends q.2 G → ∀ P ∈ B.phis.val, EdgePhi G src svid.val tvid.val facts.val sp tp sh P := by
+      ∀ G, vg_extends q.2 G → ∀ P ∈ B.phis.val, EdgePhi G src svid.val tvid.val fs.val sp tp sh P := by
   obtain ⟨qb, qg⟩ := q
   simp only at ht
   subst ht
   unfold edge_ok at h
-  obtain ⟨q1, hq1, h1⟩ := bind_eq_ok h
-  obtain ⟨fs, vg1⟩ := q1
-  try simp only [uncurry_apply_pair] at h1
-  obtain ⟨e1, d1, hfs⟩ := edge_fact_set_sound hq1 hd hvs
-  dsimp only at e1 d1 hfs
-  obtain ⟨B, hB, h2⟩ := bind_eq_ok h1
+  have e1 : vg_extends vg vg := vg_extends_refl _
+  have d1 := hd
+  obtain ⟨B, hB, h2⟩ := bind_eq_ok h
   obtain ⟨_, hBl, hBv⟩ := arr_get_ok hB
   have hBb : tgt.blocks.val[th.val.toNat]? = some B := by rw [List.getElem?_eq_getElem hBl, hBv]
   obtain ⟨np, hnp, h3⟩ := bind_eq_ok h2
   obtain ⟨hnp1, hnp2⟩ := arr_length_ok hnp
   obtain ⟨s, hs, h4⟩ := bind_eq_ok h3
   unfold edge_ok_loop0 at hs
-  -- the edge's facts hold on a run of the edge
-  have hfsG : ∀ G, vg_extends vg1 G → ∀ {W : Type} (o : WorldOracle W) (env : SymEnv)
-      (sregs : Nat → BitVec 64) (Bsp : Block), 0 ≤ sp.val → src.blocks.val[sp.val.toNat]? = some Bsp →
-      CondAgree G env svid.val o sregs Bsp.term → EdgeTaken o sregs Bsp.term sh →
-      (∀ fb ∈ facts.val, fb.blk = sp → FactOK G env fb) → FactsHold G env fs.val := by
-    intro G hG W o env sregs Bsp hsp0 hBsp hca het hfb
-    have hca' : CondAgree vg env svid.val o sregs Bsp.term := by
-      cases hT : Bsp.term with
-      | Jnz c _ _ => rw [hT] at hca; exact atomAgree_down (vg_extends_trans e1 hG) hca
-      | _ => trivial
-    have hfb' : ∀ fb ∈ facts.val, fb.blk = sp → FactOK vg env fb := by
-      intro fb hm he
-      obtain ⟨hvG, hz, hnz⟩ := hfb fb hm he
-      have hvv := hfv fb hm
-      rw [extends_evI (vg_extends_trans e1 hG) env hvv] at hz hnz
-      exact ⟨hvv, hz, hnz⟩
-    exact factsHold_extends hG (hfs Bsp hsp0 hBsp o sregs env hca' het hfb')
   let Good : ValGraph → Phi → Prop := fun g P => ∀ G, vg_extends g G →
-    EdgePhi G src svid.val tvid.val facts.val sp tp sh P
+    EdgePhi G src svid.val tvid.val fs.val sp tp sh P
   have good_mono : ∀ g g' P, vg_extends g g' → Good g P → Good g' P :=
     fun g g' P e hg G hG => hg G (vg_extends_trans e hG)
   have key := loop_ok_inv (fun (x : Std.I32 × ValGraph) =>
       match x with | (j, vg) => edge_ok_loop0.body np tgt th tp tvid svid src sh sp fs j vg)
-    (fun x => 0 ≤ x.1.val ∧ vg_extends vg1 x.2 ∧ ValGraphDAG x.2 ∧
+    (fun x => 0 ≤ x.1.val ∧ vg_extends vg x.2 ∧ ValGraphDAG x.2 ∧
       ∀ j (hj : j < B.phis.val.length), j < x.1.val.toNat → Good x.2 B.phis.val[j])
     (fun r => match r with
       | .inl e => e.1 = false
-      | .inr y => vg_extends vg1 y.2 ∧ ValGraphDAG y.2 ∧ ∀ P ∈ B.phis.val, Good y.2 P)
+      | .inr y => vg_extends vg y.2 ∧ ValGraphDAG y.2 ∧ ∀ P ∈ B.phis.val, Good y.2 P)
     ?_ _ _ hs ⟨by simp, vg_extends_refl _, d1, fun j _ hj => by simp at hj⟩
   · cases s with
     | inl e =>
@@ -1836,7 +1838,7 @@ theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {
     obtain ⟨A, hA, hc8⟩ := bind_eq_ok hc7
     obtain ⟨_, hAl, hAv⟩ := arr_get_ok hA
     obtain ⟨q11, hq11, hc9⟩ := bind_eq_ok hc8
-    obtain ⟨tv, vg1'⟩ := q11
+    obtain ⟨tv, vg'⟩ := q11
     try simp only [uncurry_apply_pair] at hc9
     have hvjt : VidsOK vgj tvid.val := vidsOK_extends (vg_extends_trans e1 hej) hvt
     have hvjs : VidsOK vgj svid.val := vidsOK_extends (vg_extends_trans e1 hej) hvs
@@ -1847,15 +1849,15 @@ theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {
     obtain ⟨sv, hsv, hc12⟩ := bind_eq_ok hc11
     obtain ⟨hsv0, hsvl, hsvv⟩ := arr_get_ok hsv
     obtain ⟨t20, ht20, hc13⟩ := bind_eq_ok hc12
-    have htest := phi_case_test (src := src) (sh := sh) (d := P.dst) (vg := vg1') hn14 hk ht20
+    have htest := phi_case_test (src := src) (sh := sh) (d := P.dst) (vg := vg') hn14 hk ht20
     obtain ⟨sres, hsres, hc14⟩ := bind_eq_ok hc13
     -- the source value compared on this phi
     have hsres' : (∃ e, sres = .inl e ∧ e.1 = false) ∨ ∃ sv2 vg3, sres = .inr (sv2, vg3) ∧
-        vg_extends vg1' vg3 ∧ ValGraphDAG vg3 ∧
+        vg_extends vg' vg3 ∧ ValGraphDAG vg3 ∧
         (t20 = true → ∃ Bs SP sa, src.blocks.val[sh.val.toNat]? = some Bs ∧ Bs.phis.val[k.val.toNat]? = some SP ∧
           phiArg SP sp.val = some sa ∧ (0 ≤ sv2.val → AtomKnown vg3 svid.val sa ∧
             ∀ env, evI vg3 env sv2 = maskC P.cls (atomSem vg3 env svid.val sa))) ∧
-        (t20 = false → sv2 = sv ∧ vg3 = vg1') := by
+        (t20 = false → sv2 = sv ∧ vg3 = vg') := by
       cases t20 with
       | true =>
         simp only [↓reduceIte] at hsres
@@ -1899,7 +1901,7 @@ theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hsres
         right
-        exact ⟨sv, vg1', (ok_inj' hsres).symm, vg_extends_refl _, d11, fun h => (by cases h), fun _ => ⟨rfl, rfl⟩⟩
+        exact ⟨sv, vg', (ok_inj' hsres).symm, vg_extends_refl _, d11, fun h => (by cases h), fun _ => ⟨rfl, rfl⟩⟩
     rcases hsres' with ⟨e, rfl, he⟩ | ⟨sv2, vg3, rfl, e3, d3, hS, hT⟩
     · simp only at hc14; rw [← ok_inj' hc14]; exact he
     simp only at hc14
@@ -1920,7 +1922,7 @@ theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {
       rw [hPv]
       intro G hG
       refine ⟨_, hphiarg, fun o env sregs tregs Bsp hsp0 hBsp hca het hfb hta => ?_⟩
-      have hfsh := hfsG G (vg_extends_trans hej (vg_extends_trans E14 hG)) o env sregs Bsp hsp0 hBsp hca het hfb
+      have hfsh := hfb
       have hsv2tv := heq G env hG hfsh
       have htv0 : 0 ≤ tv.val := vtv.1
       obtain ⟨vtv1, -, -, -⟩ := h11u htv0
@@ -1956,10 +1958,12 @@ theorem edge_ok_sound {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {
     exact hall j hj (by omega)
 
 theorem next_ok_true {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {tgt : Func} {cert : Cert}
-    {i sp tp sh th : Std.I32} {q : Bool × ValGraph}
-    (h : next_ok vg src svid tgt cert i sp tp sh th = ok q) (ht : q.1 = true) :
-    ∃ p, 0 ≤ i.val ∧ cert.pairs.val[i.val.toNat]? = some p ∧ p.sb = sh ∧ p.tb = th ∧
-      edge_ok vg src svid cert.facts tgt cert.tvid sp tp sh th = ok q := by
+    {cf : Pion.Array Fact} {tcv : Std.I32} {tz : Bool} {i sp tp sh th : Std.I32} {q : Bool × ValGraph}
+    (h : next_ok vg src svid tgt cert cf tcv tz i sp tp sh th = ok q) (ht : q.1 = true) :
+    ∃ p es vg1 vg2, 0 ≤ i.val ∧ cert.pairs.val[i.val.toNat]? = some p ∧ p.sb = sh ∧ p.tb = th ∧
+      edge_cf_set vg src svid cf sp sh tcv tz = ok (es, vg1) ∧
+      entry_ok vg1 src svid es p.entry sp sh = ok (true, vg2) ∧
+      edge_ok vg2 src svid es tgt cert.tvid sp tp sh th = ok q := by
   obtain ⟨qb, qg⟩ := q
   simp only at ht
   subst ht
@@ -1968,26 +1972,43 @@ theorem next_ok_true {vg : ValGraph} {src : Func} {svid : Pion.Array Std.I32} {t
   obtain ⟨t3, ht3, h2⟩ := bind_eq_ok h1
   obtain ⟨t5, ht5, h3⟩ := bind_eq_ok h2
   cases t5 with
-  | false => simp only [Bool.false_eq_true, ↓reduceIte] at h3; cases ok_inj' h3
-  | true =>
-  simp only [↓reduceIte] at h3
+  | true => simp only [↓reduceIte] at h3; cases ok_inj' h3
+  | false =>
+  simp only [Bool.false_eq_true, ↓reduceIte] at h3
   cases t3 with
-  | false => simp only [Bool.false_eq_true, ↓reduceIte] at ht5; cases ok_inj' ht5
-  | true =>
+  | true => simp only [↓reduceIte] at ht5; cases ok_inj' ht5
+  | false =>
   cases t1 with
-  | false => simp only [Bool.false_eq_true, ↓reduceIte] at ht3; cases ok_inj' ht3
-  | true =>
-  simp only [↓reduceIte] at ht1 ht3 ht5
+  | true => simp only [↓reduceIte] at ht3; cases ok_inj' ht3
+  | false =>
+  simp only [Bool.false_eq_true, ↓reduceIte] at ht3 ht5
   have hi0 : 0 ≤ i.val := by
     by_contra hc
-    rw [ite_eq_right (by simpa [i32_le_iff] using hc)] at ht1
+    have hlt : i < 0#i32 := by simp only [i32_lt_iff, i32_zero_val]; omega
+    rw [if_pos hlt] at ht1
     cases ok_inj' ht1
   obtain ⟨p, hp, ht3'⟩ := bind_eq_ok ht3
   obtain ⟨_, hpl, hpv⟩ := arr_get_ok hp
   obtain ⟨p', hp', ht5'⟩ := bind_eq_ok ht5
   rw [hp] at hp'; cases ok_inj' hp'
-  refine ⟨p, hi0, by rw [List.getElem?_eq_getElem hpl, hpv], by simpa using ok_inj' ht3',
-    by simpa using ok_inj' ht5', pair_ok h3⟩
+  obtain ⟨q4, hq4, h4⟩ := bind_eq_ok h3
+  obtain ⟨es, vg1⟩ := q4
+  try simp only [uncurry_apply_pair] at h4
+  obtain ⟨p8, hp8, h5⟩ := bind_eq_ok h4
+  rw [hp] at hp8; cases ok_inj' hp8
+  obtain ⟨q6, hq6, h6⟩ := bind_eq_ok h5
+  obtain ⟨t10, vg2⟩ := q6
+  try simp only [uncurry_apply_pair] at h6
+  cases t10 with
+  | false => simp only [Bool.false_eq_true, ↓reduceIte] at h6; cases ok_inj' h6
+  | true =>
+  simp only [↓reduceIte] at h6
+  obtain ⟨q7, hq7, h7⟩ := bind_eq_ok h6
+  obtain ⟨t12, vg3⟩ := q7
+  try simp only [uncurry_apply_pair] at h7
+  have e7 := ok_inj' h7
+  refine ⟨p, es, vg1, vg2, hi0, by rw [List.getElem?_eq_getElem hpl, hpv], by simpa using ok_inj' ht3',
+    by simpa using ok_inj' ht5', hq4, hq6, by rw [hq7, e7]⟩
 
 theorem cmp_zero_sound {vg : ValGraph} {c : Std.I32} {q : Std.I32 × ValGraph} (h : cmp_zero vg c = ok q)
     (hd : ValGraphDAG vg) (hc : Valid vg c ∨ c.val < 0) :
@@ -2018,24 +2039,30 @@ theorem edgeTaken_unique {W : Type} {o : WorldOracle W} {regs : Nat → BitVec 6
   | Jnz a d1 d2 => simp only [EdgeTaken] at h1 h2; rw [h1, h2]
   | _ => exact absurd h1 (by simp [EdgeTaken])
 
-theorem next_ok_ext {g : ValGraph} {src : Func} {tgt : Func} {cert : Cert} {i sp tp sh th : Std.I32}
-    {g' : ValGraph} (h : next_ok g src cert.svid tgt cert i sp tp sh th = ok (true, g')) (hd : ValGraphDAG g)
-    (hvs : VidsOK g cert.svid.val) (hvt : VidsOK g cert.tvid.val) (hfv : ∀ fb ∈ cert.facts.val, Valid g fb.vid) :
+theorem next_ok_ext {g : ValGraph} {src : Func} {tgt : Func} {cert : Cert} {cf : Pion.Array Fact}
+    {tcv : Std.I32} {tz : Bool} {i sp tp sh th : Std.I32}
+    {g' : ValGraph} (h : next_ok g src cert.svid tgt cert cf tcv tz i sp tp sh th = ok (true, g')) (hd : ValGraphDAG g)
+    (hvs : VidsOK g cert.svid.val) (hvt : VidsOK g cert.tvid.val) :
     vg_extends g g' ∧ ValGraphDAG g' := by
-  obtain ⟨p, -, -, -, -, he⟩ := next_ok_true h rfl
-  obtain ⟨e, d, -⟩ := edge_ok_sound he rfl hd hvs hvt hfv
-  exact ⟨e, d⟩
+  obtain ⟨p, es, vg1, vg2, -, -, -, -, h1, h2, h3⟩ := next_ok_true h rfl
+  obtain ⟨e1, d1, -⟩ := edge_cf_set_sound h1 hd hvs
+  dsimp only at e1 d1
+  obtain ⟨e2, d2, -⟩ := entry_ok_sound h2 rfl d1 (vidsOK_extends e1 hvs)
+  dsimp only at e2 d2
+  have E := vg_extends_trans e1 e2
+  obtain ⟨e3, d3, -⟩ := edge_ok_sound h3 rfl d2 (vidsOK_extends E hvs) (vidsOK_extends E hvt)
+  exact ⟨vg_extends_trans E e3, d3⟩
 
 /-- What `check_end` certifies about the terminators of a pair's last blocks. -/
-def EndOK (src tgt : Func) (cert : Cert) (vg q2 : ValGraph) {W : Type} (o : WorldOracle W)
-    (sregs tregs : Nat → BitVec 64) (sc tc : Std.I32) (Bs Bt : Block) : Prop :=
+def EndOK (src tgt : Func) (cert : Cert) (fs : Pion.Array Fact) (vg q2 G : ValGraph) {W : Type}
+    (o : WorldOracle W) (env : SymEnv) (sregs tregs : Nat → BitVec 64) (sc tc : Std.I32) (Bs Bt : Block) : Prop :=
   (∃ h c a c' a', Bs.term = .Ret h c a ∧ Bt.term = .Ret h c' a' ∧
     (h = true → c = c' ∧ atomVal o sregs c a = atomVal o tregs c' a')) ∨
   (Bs.term = .Hlt ∧ Bt.term = .Hlt) ∨
   ((∃ sj, EdgeTaken o sregs Bs.term sj) ∧
-  ∀ sj, EdgeTaken o sregs Bs.term sj → ∃ tj i g g', EdgeTaken o tregs Bt.term tj ∧
-    next_ok g src cert.svid tgt cert i sc tc sj tj = ok (true, g') ∧ vg_extends vg g ∧ ValGraphDAG g ∧
-    vg_extends g' q2)
+  ∀ sj, EdgeTaken o sregs Bs.term sj → ∃ tj i g g' tcv tz, EdgeTaken o tregs Bt.term tj ∧
+    next_ok g src cert.svid tgt cert fs tcv tz i sc tc sj tj = ok (true, g') ∧ vg_extends vg g ∧ ValGraphDAG g ∧
+    vg_extends g' q2 ∧ (tcv.val < 0 ∨ FactOK G env ⟨sj, tcv, tz⟩))
 
 theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pion.Array Fact}
     {sc tc : Std.I32} {fin : EndCert} {q : Bool × ValGraph}
@@ -2046,7 +2073,7 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
       tgt.blocks.val[tc.val.toNat]? = some Bt ∧ 0 ≤ tc.val ∧
       ∀ G, vg_extends q.2 G → ∀ {W : Type} (o : WorldOracle W) (env : SymEnv) (sregs tregs : Nat → BitVec 64),
         FactsHold G env fs.val → TermAgree G env cert.svid.val o sregs Bs.term →
-        TermAgree G env cert.tvid.val o tregs Bt.term → EndOK src tgt cert vg q.2 o sregs tregs sc tc Bs Bt := by
+        TermAgree G env cert.tvid.val o tregs Bt.term → EndOK src tgt cert fs vg q.2 G o env sregs tregs sc tc Bs Bt := by
   obtain ⟨qb, qg⟩ := q
   simp only at ht
   subst ht
@@ -2129,13 +2156,13 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
       | VJmp tj =>
         simp only at h2
         have h3 := pair_ok h2
-        obtain ⟨e3, d3⟩ := next_ok_ext h3 d2 hvs2 hvt2 hfv2
+        obtain ⟨e3, d3⟩ := next_ok_ext h3 d2 hvs2 hvt2
         refine ⟨vg_extends_trans E2 e3, d3, Bs, Bt, hBs, hsc0, hBt, htc0,
           fun G hG W o env sregs tregs hfs hts htt => Or.inr (Or.inr ?_)⟩
         obtain ⟨hes, het⟩ := views G (vg_extends_trans e3 hG) o env sregs tregs hfs hts htt
         refine ⟨⟨_, hes⟩, fun s hs => ?_⟩
         rw [edgeTaken_unique hs hes]
-        exact ⟨tj, i, vg2, qg, het, h3, E2, d2, vg_extends_refl _⟩
+        exact ⟨tj, i, vg2, qg, _, false, het, h3, E2, d2, vg_extends_refl _, Or.inl (by simp)⟩
       | _ => simp only at h2; cases ok_inj' h2
     | _ => simp only at h2; cases ok_inj' h2
   | EndJnz sw i1 i2 =>
@@ -2168,9 +2195,8 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
           obtain ⟨e5, d5⟩ := eq_under_ext hq21 d2
           obtain ⟨-, -, vcs, vct, heq⟩ := eq_under_sound hq21 d2
           obtain ⟨e6, d6⟩ := next_ok_ext h5 d5 (vidsOK_extends e5 hvs2) (vidsOK_extends e5 hvt2)
-            (fun fb hm => extends_valid e5 (hfv2 fb hm))
           obtain ⟨e7, d7⟩ := next_ok_ext h6 d6 (vidsOK_extends (vg_extends_trans e5 e6) hvs2)
-            (vidsOK_extends (vg_extends_trans e5 e6) hvt2) (fun fb hm => extends_valid (vg_extends_trans e5 e6) (hfv2 fb hm))
+            (vidsOK_extends (vg_extends_trans e5 e6) hvt2)
           refine ⟨vg_extends_trans E2 (vg_extends_trans e5 (vg_extends_trans e6 e7)), d7, Bs, Bt, hBs, hsc0, hBt, htc0,
             fun G hG W o env sregs tregs hfs hts htt => Or.inr (Or.inr ?_)⟩
           have E5 : vg_extends vg2 G := vg_extends_trans e5 (vg_extends_trans e6 (vg_extends_trans e7 hG))
@@ -2185,12 +2211,18 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
           by_cases hc0 : atomVal o sregs .W c ≠ 0
           · rw [ite_eq_left hc0] at hs
             subst hs
-            refine ⟨t1, i1, vg5, vg6, ?_, h5, vg_extends_trans E2 e5, d5, vg_extends_trans e7 (vg_extends_refl _)⟩
-            rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_left (by rw [← hcond]; exact hc0)]
+            refine ⟨t1, i1, vg5, vg6, ct, false, ?_, h5, vg_extends_trans E2 e5, d5, vg_extends_trans e7 (vg_extends_refl _),
+              Or.inr ⟨extends_valid E5 vct, fun h => (by cases h), fun _ => ?_⟩⟩
+            · rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_left (by rw [← hcond]; exact hc0)]
+            · try dsimp only
+              rw [hct' (extends_valid E5 vct), ← hcond]; exact hc0
           · rw [ite_eq_right hc0] at hs
             subst hs
-            refine ⟨t2, i2, vg6, qg, ?_, h6, vg_extends_trans E2 (vg_extends_trans e5 e6), d6, vg_extends_refl _⟩
-            rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_right (by rw [← hcond]; exact hc0)]
+            refine ⟨t2, i2, vg6, qg, ct, true, ?_, h6, vg_extends_trans E2 (vg_extends_trans e5 e6), d6, vg_extends_refl _,
+              Or.inr ⟨extends_valid E5 vct, fun _ => ?_, fun h => (by cases h)⟩⟩
+            · rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_right (by rw [← hcond]; exact hc0)]
+            · try dsimp only
+              rw [hct' (extends_valid E5 vct), ← hcond]; exact not_not.mp hc0
         | true =>
           simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h2
           obtain ⟨q9, hq9, h3⟩ := bind_eq_ok h2
@@ -2279,9 +2311,8 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
           obtain ⟨e12, d12, hcmp'⟩ := hcmp
           have E12 : vg_extends vg2 vg12 := vg_extends_trans e9 (vg_extends_trans e10 e12)
           obtain ⟨e13, d13⟩ := next_ok_ext hn1 d12 (vidsOK_extends E12 hvs2) (vidsOK_extends E12 hvt2)
-            (fun fb hm => extends_valid E12 (hfv2 fb hm))
           obtain ⟨e14, d14⟩ := next_ok_ext hn2 d13 (vidsOK_extends (vg_extends_trans E12 e13) hvs2)
-            (vidsOK_extends (vg_extends_trans E12 e13) hvt2) (fun fb hm => extends_valid (vg_extends_trans E12 e13) (hfv2 fb hm))
+            (vidsOK_extends (vg_extends_trans E12 e13) hvt2)
           refine ⟨vg_extends_trans E2 (vg_extends_trans E12 (vg_extends_trans e13 e14)), d14, Bs, Bt, hBs, hsc0, hBt, htc0,
             fun G hG W o env sregs tregs hfs hts htt => Or.inr (Or.inr ?_)⟩
           have G12 : vg_extends vg12 G := vg_extends_trans e13 (vg_extends_trans e14 hG)
@@ -2306,13 +2337,19 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
           by_cases hc0 : atomVal o sregs .W c ≠ 0
           · rw [ite_eq_left hc0] at hs
             subst hs
-            refine ⟨t2, i1, vg12, vg14, ?_, hn1, vg_extends_trans E2 E12, d12, vg_extends_trans e14 (vg_extends_refl _)⟩
-            rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_right (by simpa using hiff.1 hc0)]
+            refine ⟨t2, i1, vg12, vg14, ct, true, ?_, hn1, vg_extends_trans E2 E12, d12, vg_extends_trans e14 (vg_extends_refl _),
+              Or.inr ⟨extends_valid E5 vct, fun _ => ?_, fun h => (by cases h)⟩⟩
+            · rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_right (by simpa using hiff.1 hc0)]
+            · try dsimp only
+              rw [extends_evI E5 env vct, htv]; exact hiff.1 hc0
           · rw [ite_eq_right hc0] at hs
             subst hs
-            refine ⟨t1, i2, vg14, qg, ?_, hn2, vg_extends_trans E2 (vg_extends_trans E12 e13), d13, vg_extends_refl _⟩
-            rw [hBtT]; simp only [EdgeTaken]
-            rw [ite_eq_left (fun hz => hc0 (hiff.2 hz))]
+            refine ⟨t1, i2, vg14, qg, ct, false, ?_, hn2, vg_extends_trans E2 (vg_extends_trans E12 e13), d13,
+              vg_extends_refl _, Or.inr ⟨extends_valid E5 vct, fun h => (by cases h), fun _ => ?_⟩⟩
+            · rw [hBtT]; simp only [EdgeTaken]
+              rw [ite_eq_left (fun hz => hc0 (hiff.2 hz))]
+            · try dsimp only
+              rw [extends_evI E5 env vct, htv]; exact fun hz => hc0 (hiff.2 hz)
       | _ => simp only at h2; cases ok_inj' h2
     | _ => simp only at h2; cases ok_inj' h2
   | EndSrcBranch i1 i2 =>
@@ -2329,9 +2366,8 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
         | true =>
         simp only [↓reduceIte] at h3
         have h4 := pair_ok h3
-        obtain ⟨e17, d17⟩ := next_ok_ext hq47 d2 hvs2 hvt2 hfv2
+        obtain ⟨e17, d17⟩ := next_ok_ext hq47 d2 hvs2 hvt2
         obtain ⟨e18, d18⟩ := next_ok_ext h4 d17 (vidsOK_extends e17 hvs2) (vidsOK_extends e17 hvt2)
-          (fun fb hm => extends_valid e17 (hfv2 fb hm))
         refine ⟨vg_extends_trans E2 (vg_extends_trans e17 e18), d18, Bs, Bt, hBs, hsc0, hBt, htc0,
           fun G hG W o env sregs tregs hfs hts htt => Or.inr (Or.inr ?_)⟩
         obtain ⟨⟨_, c, hBsT, -⟩, het⟩ := views G (vg_extends_trans e17 (vg_extends_trans e18 hG)) o env sregs tregs hfs hts htt
@@ -2340,9 +2376,9 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
         simp only [EdgeTaken] at hs
         split at hs
         · subst hs
-          exact ⟨tj, i1, vg2, vg17, het, hq47, E2, d2, e18⟩
+          exact ⟨tj, i1, vg2, vg17, _, false, het, hq47, E2, d2, e18, Or.inl (by simp)⟩
         · subst hs
-          exact ⟨tj, i2, vg17, qg, het, h4, vg_extends_trans E2 e17, d17, vg_extends_refl _⟩
+          exact ⟨tj, i2, vg17, qg, _, false, het, h4, vg_extends_trans E2 e17, d17, vg_extends_refl _, Or.inl (by simp)⟩
       | _ => simp only at h2; cases ok_inj' h2
     | _ => simp only at h2; cases ok_inj' h2
   | EndTgtBranch i1 i2 =>
@@ -2359,18 +2395,30 @@ theorem check_end_sound {vg : ValGraph} {src tgt : Func} {cert : Cert} {fs : Pio
         | true =>
         simp only [↓reduceIte] at h3
         have h4 := pair_ok h3
-        obtain ⟨e19, d19⟩ := next_ok_ext hq54 d2 hvs2 hvt2 hfv2
+        obtain ⟨e19, d19⟩ := next_ok_ext hq54 d2 hvs2 hvt2
         obtain ⟨e20, d20⟩ := next_ok_ext h4 d19 (vidsOK_extends e19 hvs2) (vidsOK_extends e19 hvt2)
-          (fun fb hm => extends_valid e19 (hfv2 fb hm))
         refine ⟨vg_extends_trans E2 (vg_extends_trans e19 e20), d20, Bs, Bt, hBs, hsc0, hBt, htc0,
           fun G hG W o env sregs tregs hfs hts htt => Or.inr (Or.inr ?_)⟩
-        obtain ⟨hes, ⟨_, c', hBtT, -⟩⟩ := views G (vg_extends_trans e19 (vg_extends_trans e20 hG)) o env sregs tregs hfs hts htt
+        have E5 : vg_extends vg2 G := vg_extends_trans e19 (vg_extends_trans e20 hG)
+        obtain ⟨hes, ⟨_, c', hBtT, hct'⟩⟩ := views G E5 o env sregs tregs hfs hts htt
         refine ⟨⟨_, hes⟩, fun s hs => ?_⟩
         rw [edgeTaken_unique hs hes]
+        have hfact : ∀ tz : Bool, (tz = true → atomVal o tregs .W c' = 0) → (tz = false → atomVal o tregs .W c' ≠ 0) →
+            ct.val < 0 ∨ FactOK G env ⟨sj, ct, tz⟩ := by
+          intro tz h1 h2
+          rcases htj ct t1 t2 rfl with vct | hneg
+          · refine Or.inr ⟨extends_valid E5 vct, fun hz => ?_, fun hz => ?_⟩
+            · try dsimp only
+              rw [hct' (extends_valid E5 vct)]; exact h1 hz
+            · try dsimp only
+              rw [hct' (extends_valid E5 vct)]; exact h2 hz
+          · exact Or.inl hneg
         by_cases hc0 : atomVal o tregs .W c' ≠ 0
-        · refine ⟨t1, i1, vg2, vg19, ?_, hq54, E2, d2, e20⟩
+        · refine ⟨t1, i1, vg2, vg19, ct, false, ?_, hq54, E2, d2, e20,
+            hfact false (fun h => by cases h) (fun _ => hc0)⟩
           rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_left hc0]
-        · refine ⟨t2, i2, vg19, qg, ?_, h4, vg_extends_trans E2 e19, d19, vg_extends_refl _⟩
+        · refine ⟨t2, i2, vg19, qg, ct, true, ?_, h4, vg_extends_trans E2 e19, d19, vg_extends_refl _,
+            hfact true (fun _ => not_not.mp hc0) (fun h => by cases h)⟩
           rw [hBtT]; simp only [EdgeTaken]; rw [ite_eq_right hc0]
       | _ => simp only at h2; cases ok_inj' h2
     | _ => simp only at h2; cases ok_inj' h2
@@ -2426,6 +2474,7 @@ theorem is_trivial_sound {f : Func} {b : Std.I32} (h : is_trivial f b = ok true)
           cases inst with
           | Par _ _ _ => exact ⟨trivial, rfl⟩
           | Un _ _ _ _ => exact ⟨trivial, rfl⟩
+          | Sel _ _ _ _ _ => exact ⟨trivial, rfl⟩
           | Bin _ _ op _ _ =>
             simp only [is_trapping_binop_spec, bind_ok] at hsres
             cases htr : trapOp op
@@ -2445,6 +2494,7 @@ theorem is_trivial_sound {f : Func} {b : Std.I32} (h : is_trivial f b = ok true)
             · cases ok_inj' hsres
           | Par _ _ _ => cases ok_inj' hsres
           | Un _ _ _ _ => cases ok_inj' hsres
+          | Sel _ _ _ _ _ => cases ok_inj' hsres
           | _ => cases ok_inj' hsres; rfl
         | inr u =>
           right

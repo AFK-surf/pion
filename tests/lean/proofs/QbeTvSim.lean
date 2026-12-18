@@ -3,7 +3,7 @@ The simulation behind `verify_cert_sound`: running a block of the source, the en
 the value graph at each block entry, and what the checks of `verify_cert` give about the
 registers of the source and the target at each point of a certified pair.
 -/
-import PionProofs.QbeTvReplay
+import PionProofs.QbeTvChain
 open Aeneas Aeneas.Std Result Pion
 
 set_option maxRecDepth 100000
@@ -450,32 +450,9 @@ theorem src_phi_sem {G : ValGraph} {src : Func} {si : FnInfo} {svid : List Std.I
       simp only [atomVal, atomRaw, hd]
     · exact (hdead G (vg_extends_refl _) o regs_p env_p (by rw [hApred]; exact hruns)).elim
     · rw [hstb, heq env_p, hAv, atomVal_eq (hAv ▸ hk) (hag a haAv)]
-  · -- a 0/1 select
-    obtain ⟨p1, p0, d, cond, hne, hsarms, hd0', hs1, hs0, ⟨Bd, hBd, hBdt⟩, hck, -, hselv, hsst⟩ := hsel
-    have hdl : d.val.toNat < src.blocks.val.length := by
-      by_contra hc; rw [List.getElem?_eq_none (by omega)] at hBd; cases hBd
-    have hp1s : p1 ∈ termSuccs Bd.term := by rw [hBdt]; simp [termSuccs]
-    have hp0s : p0 ∈ termSuccs Bd.term := by rw [hBdt]; simp [termSuccs]
-    have hp1pos := (C.wf.succ_ok _ Bd hBd p1 hp1s).1
-    have hp0pos := (C.wf.succ_ok _ Bd hBd p0 hp0s).1
-    -- the run came to `p` from `d`, through the edge to `p`
-    have hfrom : ∀ q, A.pred = q → (q = p1 ∨ q = p0) →
-        ∃ regs_d env_d, SEnd G src si svid facts savail env_d d.val.toNat regs_d ∧
-          EdgeTaken o regs_d Bd.term q ∧ AgreeExcept q env_d env_p := by
-      intro q hq hq'
-      rcases hhist with h0 | ⟨d', regs_d, env_d, Bd', hendd, hBd', hedged, hagd⟩
-      · exfalso
-        have : q.val = 0 := by rw [← hq, hApred, hpv, h0]; simp
-        rcases hq' with rfl | rfl <;> omega
-      · have hqp : i32n p = q := by rw [← hq, hApred]
-        rw [hqp] at hedged hagd
-        have hdd : d' = d.val.toNat := by
-          rcases hq' with rfl | rfl
-          · exact hs1 d' Bd' hBd' (edgeTaken_mem hedged)
-          · exact hs0 d' Bd' hBd' (edgeTaken_mem hedged)
-        subst hdd
-        rw [hBd] at hBd'; cases hBd'
-        exact ⟨regs_d, env_d, hendd, hedged, hagd⟩
+  · -- a select
+    obtain ⟨q1, q0, d, s1, s0, cond, a1, a0, Bd, -, hsarms, hk1, hk0, hkc, -, hd0', hBd, hBdt, hs10,
+      hvia1, hvia0, hselv, hsst, hcst⟩ := hsel
     have hcond : ∀ regs_d env_d, SEnd G src si svid facts savail env_d d.val.toNat regs_d →
         env_d.symAddr = o.symAddr →
         atomVal o regs_d .W cond = maskC .W (atomSem G env_d svid cond) := by
@@ -484,25 +461,56 @@ theorem src_phi_sem {G : ValGraph} {src : Func} {si : FnInfo} {svid : List Std.I
       rw [hBd] at hBd'; cases hBd'
       obtain ⟨-, -, htd, -⟩ := C.block _ Bd hrd hBd
       rw [hBdt] at htd
-      exact atomVal_eq hck (agree_of_avail hregd hsymd htd) .W
-    have hstb : evI G env_b v = evI G env_p v := hsst (i32n b) (Or.inl rfl) env_p env_b hagree
-    rcases hsarms A hA with ⟨hq, hk, h1⟩ | ⟨hq, hk, h0⟩
-    · obtain ⟨regs_d, env_d, hendd, hedged, hagd⟩ := hfrom p1 hq (Or.inl rfl)
-      have hsymd : env_d.symAddr = o.symAddr := by rw [← hsym, hagd.2.1]
-      rw [hBdt] at hedged
-      simp only [EdgeTaken] at hedged
-      have hc : atomVal o regs_d .W cond ≠ 0 := by
-        intro hc; rw [ite_eq_right (by simpa using hc)] at hedged; exact hne hedged
-      rw [hstb, hsst p1 (Or.inr (Or.inl rfl)) env_d env_p hagd, hselv env_d, ← hcond regs_d env_d hendd hsymd,
-        ite_eq_right hc, ← hAv, atomVal_eq hk (hag _ (hAv ▸ haAv)), h1 env_p]
-    · obtain ⟨regs_d, env_d, hendd, hedged, hagd⟩ := hfrom p0 hq (Or.inr rfl)
-      have hsymd : env_d.symAddr = o.symAddr := by rw [← hsym, hagd.2.1]
-      rw [hBdt] at hedged
-      simp only [EdgeTaken] at hedged
-      have hc : atomVal o regs_d .W cond = 0 := by
-        by_contra hc; rw [ite_eq_left hc] at hedged; exact hne hedged.symm
-      rw [hstb, hsst p0 (Or.inr (Or.inr rfl)) env_d env_p hagd, hselv env_d, ← hcond regs_d env_d hendd hsymd,
-        ite_eq_left hc, ← hAv, atomVal_eq hk (hag _ (hAv ▸ haAv)), h0 env_p]
+      exact atomVal_eq hkc (agree_of_avail hregd hsymd htd) .W
+    have hendp : SEnd G src si svid facts savail env_p p regs_p := ⟨hreach, hfacts, Bp, hBp, hregs⟩
+    -- the branch of `d` left by the successor `ss` the arm stands for, on the condition as it
+    -- reads at the end of `p`
+    have hbr : ∀ qq ss, A.pred = qq → (qq = q1 ∨ qq = q0) → (ss = s1 ∨ ss = s0) →
+        ArmVia src d (i32n b) qq ss →
+        ss = (if maskC .W (atomSem G env_p svid cond) ≠ 0 then s1 else s0) := by
+      intro qq ss hq hqq hss hvia
+      rcases hvia with ⟨hqd, hsb⟩ | ⟨hqd, hsq, hsole⟩
+      · have hpd : p = d.val.toNat := by
+          have e1 : i32n p = d := by rw [← hApred, hq, hqd]
+          rw [← e1, hpn]
+        subst hpd
+        rw [hBp] at hBd; cases hBd
+        rw [hBdt] at hedge
+        simp only [EdgeTaken] at hedge
+        rw [hsb, hedge, hcond regs_p env_p hendp hsym]
+      · have hqp : i32n p = qq := by rw [← hApred, hq]
+        rcases hhist with h0 | ⟨d', regs_d, env_d, Bd', hendd, hBd', hedged, hagd⟩
+        · exfalso
+          have hssm : ss ∈ termSuccs Bd.term := by
+            rw [hBdt]; rcases hss with rfl | rfl <;> simp [termSuccs]
+          have hpos := (C.wf.succ_ok _ Bd hBd ss hssm).1
+          rw [hsq, ← hqp, h0] at hpos
+          have : (i32n 0).val = 0 := i32n_val (by norm_num)
+          omega
+        · rw [hqp] at hedged hagd
+          have hdd : d' = d.val.toNat := hsole d' Bd' hBd' (edgeTaken_mem hedged)
+          subst hdd
+          rw [hBd] at hBd'; cases hBd'
+          rw [hBdt] at hedged
+          simp only [EdgeTaken] at hedged
+          have hsymd : env_d.symAddr = o.symAddr := by rw [← hsym, hagd.2.1]
+          rw [hsq, hedged, hcond regs_d env_d hendd hsymd, hcst qq hqq hqd env_d env_p hagd]
+    have hstb : evI G env_b v = evI G env_p v := hsst env_p env_b hagree
+    rcases hsarms A hA with ⟨hq, hav⟩ | ⟨hq, hav⟩
+    · have hb1 := hbr q1 s1 hq (Or.inl rfl) (Or.inl rfl) hvia1
+      have hx : maskC .W (atomSem G env_p svid cond) ≠ 0 := by
+        intro hz; rw [if_neg (by simpa using hz)] at hb1; exact hs10 hb1
+      have haa : a = a1 := by rw [← hAv, hav]
+      rw [haa] at haAv ⊢
+      rw [hstb, hselv env_p, if_neg hx]
+      exact (atomVal_eq hk1 (hag _ haAv) P.cls).symm
+    · have hb0 := hbr q0 s0 hq (Or.inr rfl) (Or.inr rfl) hvia0
+      have hx : maskC .W (atomSem G env_p svid cond) = 0 := by
+        by_contra hz; rw [if_pos hz] at hb0; exact hs10 hb0.symm
+      have haa : a = a0 := by rw [← hAv, hav]
+      rw [haa] at haAv ⊢
+      rw [hstb, hselv env_p, if_pos hx]
+      exact (atomVal_eq hk0 (hag _ haAv) P.cls).symm
   · -- an earlier phi with the same arguments
     have hP1m : P1 ∈ Bb.phis.val := List.mem_of_getElem? hP1
     rw [ih k1 (by rw [hkn] at hk1; exact hk1) P1 hP1 v hv1]
@@ -554,6 +562,8 @@ theorem execInst_regs {W : Type} {o : WorldOracle W} {args : List (BitVec 64)} {
   | Par d c k =>
     simp only [execInst, Option.some.injEq] at h; subst h; exact key d _ hd.1 ht
   | Un d c op a =>
+    simp only [execInst, Option.some.injEq] at h; subst h; exact key d _ hd.1 ht
+  | Sel d c cond t e =>
     simp only [execInst, Option.some.injEq] at h; subst h; exact key d _ hd.1 ht
   | Bin d c op a b =>
     simp only [execInst] at h
@@ -631,6 +641,8 @@ theorem opsAgree_of_avail {W : Type} {G : ValGraph} {env : SymEnv} {svid : List 
   | Store _ v a => exact ⟨agree_of_avail hag hsym ha.1, agree_of_avail hag hsym ha.2⟩
   | Call _ _ _ c args => exact ⟨agree_of_avail hag hsym ha.1, fun x hx => agree_of_avail hag hsym (ha.2 x hx)⟩
   | Alloc _ _ _ => trivial
+  | Sel _ _ c t e => exact ⟨agree_of_avail hag hsym ha.1, agree_of_avail hag hsym ha.2.1,
+      agree_of_avail hag hsym ha.2.2⟩
 
 /-- The source inside block `b` (`B`), after its phis (state `s0`) and its first `x` instructions
 (state `s`), in environment `env`. -/

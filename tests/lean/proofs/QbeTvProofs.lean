@@ -163,6 +163,7 @@ theorem tgt_pure_exec {G : ValGraph} {tgt : Func} {ti : FnInfo} {tvid : List Std
           obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.1 (evalBin_some_of_not_trap hck c
             (atomVal o ts.regs (binArgCls op c 0) a) (atomVal o ts.regs (binArgCls op c 1) b))
           exact ⟨{ ts with regs := setReg ts.regs d v }, by simp only [execInst, hv, Option.map_some]⟩
+        | Sel _ _ _ _ _ => exact ⟨_, rfl⟩
         | _ => exact absurd hck (by simp [TgtChecked])
       obtain ⟨ts', hts'⟩ := hex
       exact ⟨ts', hts', hpd_of ts' hts' hpd⟩
@@ -386,9 +387,10 @@ theorem pair_enter {G : ValGraph} {src tgt : Func} {si ti : FnInfo} {svid tvid :
     {tc : Nat} {Bt : Block} {ts : MState W} {schain : List Std.I32}
     (htin : TIn G tgt ti tvid.val tavail env tc Bt ts Bt.insts.val.length schain)
     {tj : Std.I32} (htj : EdgeTaken o ts.regs Bt.term tj) (hw : ts.world = s.world)
-    {g g' : ValGraph} (hedge : edge_ok g src svid facts tgt tvid (i32n sc) (i32n tc) sj tj = ok (true, g'))
+    {g g' : ValGraph} {es : Pion.Array Fact}
+    (hedge : edge_ok g src svid es tgt tvid (i32n sc) (i32n tc) sj tj = ok (true, g'))
     (hgd : ValGraphDAG g) (hgG : vg_extends g' G) (hgs : VidsOK g svid.val) (hgt : VidsOK g tvid.val)
-    (hgf : ∀ fb ∈ facts.val, Valid g fb.vid)
+    (hes : FactsHold G env es.val)
     {gh gh' : ValGraph} (hhead : head_ok gh src svid tgt tvid sj tj = ok (true, gh')) (hghG : vg_extends gh G)
     (hghs : VidsOK gh svid.val) (hght : VidsOK gh tvid.val)
     (hbm : ∃ j : Nat, bm_t[j]? = some tj ∧ bm_s[j]? = some sj) :
@@ -398,7 +400,8 @@ theorem pair_enter {G : ValGraph} {src tgt : Func} {si ti : FnInfo} {svid tvid :
       SHist G src si svid.val facts.val savail o env' sj.val.toNat ∧
       restFrom o args src n' sj.val.toNat Bj 0 { regs := R, world := s.world } = some res ∧
       tgt.blocks.val[tj.val.toNat]? = some Btj ∧ execPhis o ts.regs tc Btj.phis.val ts.regs = some R' ∧
-      TIn G tgt ti tvid.val tavail env' tj.val.toNat Btj { ts with regs := R' } 0 [sj] ∧ 0 ≤ tj.val := by
+      TIn G tgt ti tvid.val tavail env' tj.val.toNat Btj { ts with regs := R' } 0 [sj] ∧ 0 ≤ tj.val ∧
+      AgreeExcept sj env env' ∧ PhiEntry G src svid.val o s.regs env env' (i32n sc) sj := by
   have _ := hw
   have hlen := CS.wf.len_le
   have tlen := CT.wf.len_le
@@ -420,7 +423,7 @@ theorem pair_enter {G : ValGraph} {src tgt : Func} {si ti : FnInfo} {svid tvid :
   rw [hBj] at hS; cases hS
   obtain ⟨-, -, -, htsucc⟩ := CT.block tc Bt htin.reach htin.blk
   obtain ⟨htj0, htjl, -, T, hT, htarms⟩ := htsucc tj (edgeTaken_mem htj)
-  obtain ⟨e', -, Btj, hBtj, hedgeP⟩ := edge_ok_sound hedge rfl hgd hgs hgt hgf
+  obtain ⟨e', -, Btj, hBtj, hedgeP⟩ := edge_ok_sound hedge rfl hgd hgs hgt
   rw [hT] at hBtj; cases hBtj
   obtain ⟨Btj', hBtj', hheadP⟩ := head_ok_sound hhead rfl
   rw [hT] at hBtj'; cases hBtj'
@@ -436,10 +439,8 @@ theorem pair_enter {G : ValGraph} {src tgt : Func} {si ti : FnInfo} {svid tvid :
     have eat : a = ta := Option.some.inj hta
     subst eat
     have hagt : AtomAgree G env tvid.val o ts.regs a := agree_of_avail htin.regs hsym haAv
-    have hfb : ∀ fb ∈ facts.val, fb.blk = i32n sc → FactOK G env fb :=
-      fun fb hm he => hfacts_sc fb hm (by rw [he, hscv])
     obtain ⟨hcase, hncase⟩ := hsem o env s.regs ts.regs Bsc (by omega) (by rw [hscn]; exact hBsc)
-      (condAgree_of_avail hregs_sc hsym hsterm) hsedge hfb hagt
+      (condAgree_of_avail hregs_sc hsym hsterm) hsedge hes hagt
     obtain ⟨v', hv', hd0, hvv', hS1, hS2⟩ := hheadP P hP
     rw [hv] at hv'; cases hv'
     have hiff := srcPhiCase_iff hghG hghs (src := src) (sh := sj) (d := P.dst)
@@ -485,13 +486,37 @@ theorem pair_enter {G : ValGraph} {src tgt : Func} {si ti : FnInfo} {svid tvid :
       CT.info.closed tc Bt htin.blk htin.reach tj (edgeTaken_mem htj) (by omega) htjl
     exact CT.scope tj.val.toNat hreach_tj (by omega) j sj (by rw [← htjn]; exact hj1) hj2 x hx hav v hv hvv.1 env env' hag
   obtain ⟨R', hR', htin'⟩ := tgt_enter CT (schain' := [sj]) htin htj hT hphisT hstT
-  exact ⟨n', Bj, R, env', T, R', hn, hBj, hin, hhist', hrun, hT, hR', htin', htj0.le⟩
+  have hpe : PhiEntry G src svid.val o s.regs env env' (i32n sc) sj := by
+    intro Bsh hBsh k P hk0 hP
+    rw [hBj] at hBsh; cases hBsh
+    obtain ⟨a, ha, haAv⟩ := hsarms P (List.mem_of_getElem? hP)
+    refine ⟨a, by rw [hscv]; exact ha, agree_of_avail hregs_sc hsym haAv, ?_⟩
+    have hidx : idx Bj.phis.val k = some P := by simp only [idx, hk0, ↓reduceIte]; exact hP
+    exact (enterEnv_phi o args env sj Bj sc s.regs _ P.cls k P hidx).trans (by simp only [phiValAt, ha])
+  exact ⟨n', Bj, R, env', T, R', hn, hBj, hin, hhist', hrun, hT, hR', htin', htj0.le, hag, hpe⟩
 
 /-! ## One step of the replay -/
 
 /-- The value graph of a replay: acyclic, with the certificate's ids and facts. -/
 def GPre (cert : Cert) (g : ValGraph) : Prop :=
   ValGraphDAG g ∧ VidsOK g cert.svid.val ∧ VidsOK g cert.tvid.val ∧ ∀ fb ∈ cert.facts.val, Valid g fb.vid
+
+theorem condAgree_restrict {W : Type} {vg vg' : ValGraph} (hp : vg_extends vg vg') {env : SymEnv}
+    {vids : List Std.I32} {o : WorldOracle W} {regs : Nat → BitVec 64} {t : Term}
+    (h : CondAgree vg' env vids o regs t) : CondAgree vg env vids o regs t := by
+  cases t with
+  | Jnz c s1 s2 =>
+    unfold CondAgree AtomAgree at h ⊢
+    obtain ⟨hs, ha⟩ := h
+    exact ⟨hs, fun t ht v hv hval => by rw [ha t ht v hv (extends_valid hp hval), extends_evI hp env hval]⟩
+  | _ => trivial
+
+theorem condAgree_of_termAgree {W : Type} {G : ValGraph} {env : SymEnv} {vids : List Std.I32}
+    {o : WorldOracle W} {regs : Nat → BitVec 64} {t : Term} (h : TermAgree G env vids o regs t) :
+    CondAgree G env vids o regs t := by
+  cases t with
+  | Jnz c _ _ => exact h
+  | _ => trivial
 
 theorem gPre_ext {cert : Cert} {g g' : ValGraph} (hp : vg_extends g g') (hd : ValGraphDAG g') (h : GPre cert g) :
     GPre cert g' :=
@@ -508,13 +533,13 @@ theorem factsHold_of_facts_of {G : ValGraph} {env : SymEnv} {facts : Pion.Array 
 /-- The state after the instructions a replay step runs, before the blocks it may enter. -/
 def MidState (G : ValGraph) (src tgt : Func) (cert : Cert) (si ti : FnInfo) {W : Type}
     (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W) (env : SymEnv) (n : Nat)
-    (sc tc : Nat) (Bs Bt : Block) (s0 : MState W) (sx4 tx3 : Nat) (sj4 tj3 : Std.I32)
+    (sc tc : Nat) (Bs Bt : Block) (s0 : MState W) (sx4 tx3 : Nat) (sj4 tj3 : Std.I32) (edge : Bool)
     (schain : List Std.I32) (ts1 : MState W) (tx1 : Nat) : Prop :=
   ∃ (s2 ts2 : MState W),
     ((sj4.val < 0 ∧ SIn G src si cert.svid.val cert.facts.val cert.savail o args env sc Bs s0 s2 sx4 ∧
         restFrom o args src n sc Bs sx4 s2 = some res ∧ ts2.world = s2.world) ∨
      (0 ≤ sj4.val ∧ ∃ prev n' s', SrcAbout G src si cert.svid.val cert.facts.val cert.savail o args env prev sj4 n' s' res ∧
-        n' ≤ n ∧ s'.world = ts2.world)) ∧
+        n' ≤ n ∧ s'.world = ts2.world ∧ (edge = true → prev = sc))) ∧
     TIn G tgt ti cert.tvid.val cert.tavail env tc Bt ts2 tx3 schain ∧
     (tj3.val < 0 ∨ (0 ≤ tj3.val ∧ tx3 = Bt.insts.val.length ∧ EdgeTaken o ts2.regs Bt.term tj3)) ∧
     (∀ m, restFrom o args tgt m tc Bt tx3 ts2 = some res → restFrom o args tgt m tc Bt tx1 ts1 = some res)
@@ -523,9 +548,10 @@ def MidState (G : ValGraph) (src tgt : Func) (cert : Cert) (si ti : FnInfo) {W :
 target in block `tc` before instruction `tx`, the source with at most `N` blocks of run left. -/
 def RState (G : ValGraph) (src tgt : Func) (cert : Cert) (si ti : FnInfo) {W : Type}
     (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W) (N : Nat)
-    (sc sx tc tx : Std.I32) (schain : Pion.Array Std.I32) (env : SymEnv) (n : Nat) (s0 s ts : MState W) : Prop :=
+    (sc sx tc tx : Std.I32) (schain : Pion.Array Std.I32) (cf : Pion.Array Fact) (env : SymEnv) (n : Nat)
+    (s0 s ts : MState W) : Prop :=
   0 ≤ sc.val ∧ 0 ≤ sx.val ∧ 0 ≤ tc.val ∧ 0 ≤ tx.val ∧ n ≤ N ∧ sc ∈ schain.val ∧ EnvOK o args env ∧
-  ts.world = s.world ∧ (∀ x ∈ schain.val, 0 ≤ x.val) ∧
+  ts.world = s.world ∧ (∀ x ∈ schain.val, 0 ≤ x.val) ∧ FactsHold G env cf.val ∧
   ∃ Bs Bt, SIn G src si cert.svid.val cert.facts.val cert.savail o args env sc.val.toNat Bs s0 s sx.val.toNat ∧
     SHist G src si cert.svid.val cert.facts.val cert.savail o env sc.val.toNat ∧
     restFrom o args src n sc.val.toNat Bs sx.val.toNat s = some res ∧
@@ -559,13 +585,15 @@ theorem views_hold {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val)
     {W : Type} {o : WorldOracle W} {args : List (BitVec 64)} {res : TermOutcome W} {env : SymEnv} {n : Nat}
     {sc tc : Std.I32} {Bs Bt : Block} {s0 s1 ts1 : MState W} {sx1 tx1 : Nat} {schain : List Std.I32}
-    (hsc0 : 0 ≤ sc.val) {fs : Pion.Array Fact} (hfs : facts_of cert.facts sc = ok fs)
+    (hsc0 : 0 ≤ sc.val) {fs : Pion.Array Fact} (hfs : FactsHold G env fs.val)
     (ha : AfterSkip G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 s1 ts1 sx1 tx1 schain) :
     FactsHold G env fs.val ∧
     (sx1 = Bs.insts.val.length → TermAgree G env cert.svid.val o s1.regs Bs.term) ∧
     (tx1 = Bt.insts.val.length → TermAgree G env cert.tvid.val o ts1.regs Bt.term) := by
   obtain ⟨hin, -, -, htin, -, henv⟩ := ha
-  refine ⟨factsHold_of_facts_of hfs hin.facts hsc0, fun he => ?_, fun he => ?_⟩
+  have _ := hsc0
+  have _ := hin
+  refine ⟨hfs, fun he => ?_, fun he => ?_⟩
   · obtain ⟨-, -, ht, -⟩ := CS.block _ Bs hin.reach hin.blk
     have hr := hin.regs
     rw [he] at hr
@@ -586,16 +614,17 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     (CS : SrcCtx G src si cert.svid.val cert.facts.val cert.savail)
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val)
     {g vg1 : ValGraph} {sc tc sx1 tx1 : Std.I32} {Bs Bt : Block} {nsi nti : Std.I32}
-    {fs : Pion.Array Fact} (st : Step) {r : Sum (Std.I32 × ValGraph) (ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32)}
-    {vg9 : ValGraph} {sx4 tx3 sj4 tj3 : Std.I32}
+    {fs : Pion.Array Fact} (st : Step)
+    {r : Sum (Std.I32 × ValGraph) (ValGraph × Std.I32 × Std.I32 × Std.I32 × Bool × Std.I32)}
+    {vg9 : ValGraph} {sx4 tx3 sj4 tj3 : Std.I32} {edge2 : Bool}
     (hsc0 : 0 ≤ sc.val) (htc0 : 0 ≤ tc.val) (hsx0 : 0 ≤ sx1.val) (htx0 : 0 ≤ tx1.val)
     (hBs : Pion.Array.get src.blocks sc = ok Bs) (hBt : Pion.Array.get tgt.blocks tc = ok Bt)
     (hnsi : Pion.Array.length Bs.insts = ok nsi) (hnti : Pion.Array.length Bt.insts = ok nti)
-    (hfs : facts_of cert.facts sc = ok fs) (hg1 : GPre cert vg1) (hgg1 : vg_extends g vg1)
+    (hg1 : GPre cert vg1) (hgg1 : vg_extends g vg1)
     (hgs : VidsOK g cert.svid.val)
     (heff : ∀ hx : sx1.val.toNat < Bs.insts.val.length,
       src_inst_is_effect g cert.svid Bs.insts.val[sx1.val.toNat] sc sx1 = ok true)
-    (hr : r = .inr (vg9, sx4, tx3, sj4, tj3))
+    (hr : r = .inr (vg9, sx4, tx3, sj4, edge2, tj3))
     (hst : (match (generalizing := false) st with
       | .MatchEff => do
         let (t20, vg2) ← do
@@ -608,7 +637,7 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
             let (t19, vg3) ← match_effect_c vg1 cert.svid cert.tvid fs b d
             ok ((!t19), vg3)
         if t20 then ok (.inl (3#i32, vg2))
-        else ok (.inr (vg2, Pion.I32.add sx1 1#i32, Pion.I32.add tx1 1#i32, (-1)#i32, (-1)#i32))
+        else ok (.inr (vg2, Pion.I32.add sx1 1#i32, Pion.I32.add tx1 1#i32, (-1)#i32, true, (-1)#i32))
       | .SkipSrcReadOnly => do
         let t24 ← do
           if (!(decide (sx1 < nsi))) then ok true
@@ -618,13 +647,13 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
             let c ← src_skippable b
             ok (!c)
         if t24 then ok (.inl (4#i32, vg1))
-        else ok (.inr (vg1, Pion.I32.add sx1 1#i32, tx1, (-1)#i32, (-1)#i32))
+        else ok (.inr (vg1, Pion.I32.add sx1 1#i32, tx1, (-1)#i32, true, (-1)#i32))
       | .SrcJmp =>
         if (decide (sx1 < nsi)) then ok (.inl (5#i32, vg1))
         else do
           let (v, vg4) ← src_view vg1 src cert.svid fs sc
           let sj1 ← view_jmp v
-          ok (.inr (vg4, sx1, tx1, sj1, (-1)#i32))
+          ok (.inr (vg4, sx1, tx1, sj1, true, (-1)#i32))
       | .SrcJoin =>
         if (decide (sx1 < nsi)) then ok (.inl (6#i32, vg1))
         else do
@@ -632,14 +661,14 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
           match v with
           | .VJnz _ _ _ => do
             let sj2 ← src_join src sc
-            ok (.inr (vg5, sx1, tx1, sj2, (-1)#i32))
+            ok (.inr (vg5, sx1, tx1, sj2, false, (-1)#i32))
           | _ => ok (.inl (7#i32, vg5))
       | .TgtJmp =>
         if (decide (tx1 < nti)) then ok (.inl (8#i32, vg1))
         else do
           let (v, vg6) ← tgt_view_c vg1 tgt cert.tvid fs tc
           let tj1 ← view_jmp v
-          ok (.inr (vg6, sx1, tx1, (-1)#i32, tj1))
+          ok (.inr (vg6, sx1, tx1, (-1)#i32, true, tj1))
       | .BothJmp =>
         if ((decide (sx1 < nsi)) || (decide (tx1 < nti))) then ok (.inl (9#i32, vg1))
         else do
@@ -648,15 +677,15 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
           let (w, vg8) ← tgt_view_c vg7 tgt cert.tvid fs tc
           let tj2 ← view_jmp w
           if ((decide (sj3 < 0#i32)) || (decide (tj2 < 0#i32))) then ok (.inl (10#i32, vg8))
-          else ok (.inr (vg8, sx1, tx1, sj3, tj2))) = ok r) :
+          else ok (.inr (vg8, sx1, tx1, sj3, true, tj2))) = ok r) :
     vg_extends vg1 vg9 ∧ GPre cert vg9 ∧ 0 ≤ sx4.val ∧ 0 ≤ tx3.val ∧
       (vg_extends vg9 G → ∀ {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W)
         (env : SymEnv) (n : Nat) (s0 s1 ts1 : MState W) (schain : List Std.I32),
-        sc ∈ schain →
+        sc ∈ schain → FactsHold G env fs.val →
         AfterSkip G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 s1 ts1
           sx1.val.toNat tx1.val.toNat schain →
         MidState G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 sx4.val.toNat
-          tx3.val.toNat sj4 tj3 schain ts1 tx1.val.toNat) := by
+          tx3.val.toNat sj4 tj3 edge2 schain ts1 tx1.val.toNat) := by
   have _ := htc0
   subst hr
   obtain ⟨hnsi1, hnsi2⟩ := arr_length_ok hnsi
@@ -671,7 +700,7 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
       AfterSkip G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 s1 ts1
         sx1.val.toNat tx1.val.toNat schain →
       MidState G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 sx1.val.toNat
-        tx1.val.toNat ((-1)#i32) ((-1)#i32) schain ts1 tx1.val.toNat := by
+        tx1.val.toNat ((-1)#i32) ((-1)#i32) true schain ts1 tx1.val.toNat := by
     intro W o args res env n s0 s1 ts1 schain ha
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
     exact ⟨s1, ts1, Or.inl ⟨by simp, hin, hrun, hw⟩, htin, Or.inl (by simp), fun m h => h⟩
@@ -688,8 +717,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     simp only [Bool.false_eq_true, ↓reduceIte] at h1
     have e1 := ok_inj' h1
     simp only [Sum.inr.injEq, Prod.mk.injEq] at e1
-    obtain ⟨e9, es, et, ej, ek⟩ := e1
-    subst e9 es et ej ek
+    obtain ⟨e9, es, et, ej, ee, ek⟩ := e1
+    subst e9 es et ej ee ek
     by_cases hcond : ((!(decide (sx1 < nsi))) || (!(decide (tx1 < nti)))) = true
     · rw [ite_eq_left hcond] at hq2; cases ok_inj' hq2
     rw [ite_eq_right hcond] at hq2
@@ -717,9 +746,9 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     dsimp only at e2 d2 hEff
     obtain ⟨hs1, hs1'⟩ := i32_toNat_succ hsx hnsi2 hsx0
     obtain ⟨ht1, ht1'⟩ := i32_toNat_succ htx hnti2 htx0
-    refine ⟨e2, gPre_ext e2 d2 hg1, by omega, by omega, fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
+    refine ⟨e2, gPre_ext e2 d2 hg1, by omega, by omega, fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
-    obtain ⟨hfsh, -, -⟩ := views_hold CS CT hsc0 hfs ⟨hin, hrun, hhist, htin, hw, henv⟩
+    obtain ⟨hfsh, -, -⟩ := views_hold CS CT hsc0 hcf ⟨hin, hrun, hhist, htin, hw, henv⟩
     rw [restFrom_step o args src hsx] at hrun
     cases hex : execInst o args s1 Bs.insts.val[sx1.val.toNat] with
     | none => rw [hex] at hrun; simp at hrun
@@ -783,6 +812,7 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
       | Store _ _ _ => simp [instDst] at hsd0
       | Par _ _ _ => simp [match_effect_c] at hq7
       | Un _ _ _ _ => simp [match_effect_c] at hq7
+      | Sel _ _ _ _ _ => simp [match_effect_c] at hq7
   | SkipSrcReadOnly =>
     simp only at hst
     obtain ⟨t24, ht24, h1⟩ := bind_eq_ok hst
@@ -792,8 +822,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     simp only [Bool.false_eq_true, ↓reduceIte] at h1
     have e1 := ok_inj' h1
     simp only [Sum.inr.injEq, Prod.mk.injEq] at e1
-    obtain ⟨e9, es, et, ej, ek⟩ := e1
-    subst e9 es et ej ek
+    obtain ⟨e9, es, et, ej, ee, ek⟩ := e1
+    subst e9 es et ej ee ek
     by_cases hcond : (!(decide (sx1 < nsi))) = true
     · rw [ite_eq_left hcond] at ht24; cases ok_inj' ht24
     rw [ite_eq_right hcond] at ht24
@@ -806,7 +836,7 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     have ht23t : t23 = true := by revert h4; cases t23 <;> simp
     subst ht23t
     obtain ⟨hs1, hs1'⟩ := i32_toNat_succ hsx hnsi2 hsx0
-    refine ⟨vg_extends_refl _, hg1, by omega, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
+    refine ⟨vg_extends_refl _, hg1, by omega, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
     rw [restFrom_step o args src hsx] at hrun
     cases hex : execInst o args s1 Bs.insts.val[sx1.val.toNat] with
@@ -835,14 +865,14 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     rw [hvj] at hsj1
     have e2 := ok_inj' h2
     simp only [Sum.inr.injEq, Prod.mk.injEq] at e2
-    obtain ⟨e9, es, et, ej, ek⟩ := e2
-    subst e9 es et ej ek
+    obtain ⟨e9, es, et, ej, ee, ek⟩ := e2
+    subst e9 es et ej ee ek
     obtain ⟨e4, d4, B', hB', -, -, hview⟩ := src_view_sound hq4 hg1.1 hg1.2.1
     dsimp only at e4 d4 hview
     obtain ⟨-, hBl, hBv⟩ := arr_get_ok hBs
     rw [List.getElem?_eq_getElem hBl, hBv] at hB'; cases hB'
-    refine ⟨e4, gPre_ext e4 d4 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
-    obtain ⟨hfsh, hta, -⟩ := views_hold CS CT hsc0 hfs ha
+    refine ⟨e4, gPre_ext e4 d4 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
+    obtain ⟨hfsh, hta, -⟩ := views_hold CS CT hsc0 hcf ha
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
     have hsxe : sx1.val.toNat = Bs.insts.val.length := by
       have := mt hsh.2 hcond; have := hin.le; omega
@@ -853,8 +883,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
       cases ok_inj' hsj1
       by_cases hsj0 : 0 ≤ sj1.val
       · rw [hsxe] at hin hrun
-        exact ⟨s1, ts1, Or.inr ⟨hsj0, sc.val.toNat, n, s1, src_leave hin hhist hrun hV, le_refl _, hw.symm⟩,
-          htin, Or.inl (by simp), fun m hm => hm⟩
+        exact ⟨s1, ts1, Or.inr ⟨hsj0, sc.val.toNat, n, s1, src_leave hin hhist hrun hV, le_refl _, hw.symm,
+          fun _ => rfl⟩, htin, Or.inl (by simp), fun m hm => hm⟩
       · exact ⟨s1, ts1, Or.inl ⟨by omega, hin, hrun, hw⟩, htin, Or.inl (by simp), fun m hm => hm⟩
     | _ =>
       simp only at hsj1
@@ -878,9 +908,9 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
       obtain ⟨sj2, hsj2, h2⟩ := bind_eq_ok h1
       have e2 := ok_inj' h2
       simp only [Sum.inr.injEq, Prod.mk.injEq] at e2
-      obtain ⟨e9, es, et, ej, ek⟩ := e2
-      subst e9 es et ej ek
-      refine ⟨e5, gPre_ext e5 d5 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
+      obtain ⟨e9, es, et, ej, ee, ek⟩ := e2
+      subst e9 es et ej ee ek
+      refine ⟨e5, gPre_ext e5 d5 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
       obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
       have hsxe : sx1.val.toNat = Bs.insts.val.length := by
         have := mt hsh.2 hcond; have := hin.le; omega
@@ -892,11 +922,11 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
         -- the source leaves along one arm of its `jnz`, then runs empty blocks to the join
         have hleave : ∀ e, EdgeTaken o s1.regs Bs.term e → TrivReach src e sj2 →
             MidState G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 sx1.val.toNat
-              tx1.val.toNat sj2 ((-1)#i32) schain ts1 tx1.val.toNat := by
+              tx1.val.toNat sj2 ((-1)#i32) false schain ts1 tx1.val.toNat := by
           intro e he hreach
           obtain ⟨prev', n', s', ha', hn', hw'⟩ := triv_run CS hreach sc.val.toNat n s1 (src_leave hin hhist hrun he)
-          exact ⟨s1, ts1, Or.inr ⟨hsj0, prev', n', s', ha', hn', by rw [hw', hw]⟩, htin, Or.inl (by simp),
-            fun m hm => hm⟩
+          exact ⟨s1, ts1, Or.inr ⟨hsj0, prev', n', s', ha', hn', by rw [hw', hw], fun h => by cases h⟩, htin,
+            Or.inl (by simp), fun m hm => hm⟩
         by_cases hcv : atomVal o s1.regs .W c ≠ 0
         · exact hleave r1 (by rw [hT]; simp only [EdgeTaken]; rw [ite_eq_left hcv]) hr1
         · exact hleave r2 (by rw [hT]; simp only [EdgeTaken]; rw [ite_eq_right hcv]) hr2
@@ -914,15 +944,15 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     rw [hvj] at htj1
     have e2 := ok_inj' h2
     simp only [Sum.inr.injEq, Prod.mk.injEq] at e2
-    obtain ⟨e9, es, et, ej, ek⟩ := e2
-    subst e9 es et ej ek
+    obtain ⟨e9, es, et, ej, ee, ek⟩ := e2
+    subst e9 es et ej ee ek
     rw [tgt_view_c_eq] at hq6
     obtain ⟨e6, d6, B', hB', -, -, hview⟩ := src_view_sound hq6 hg1.1 hg1.2.2.1
     dsimp only at e6 d6 hview
     obtain ⟨-, hBl, hBv⟩ := arr_get_ok hBt
     rw [List.getElem?_eq_getElem hBl, hBv] at hB'; cases hB'
-    refine ⟨e6, gPre_ext e6 d6 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
-    obtain ⟨hfsh, -, hta⟩ := views_hold CS CT hsc0 hfs ha
+    refine ⟨e6, gPre_ext e6 d6 hg1, hsx0, htx0, fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
+    obtain ⟨hfsh, -, hta⟩ := views_hold CS CT hsc0 hcf ha
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
     have htxe : tx1.val.toNat = Bt.insts.val.length := by
       have := mt hth.2 hcond; have := htin.le; omega
@@ -967,8 +997,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
       simpa [i32_lt_iff] using this
     have e4 := ok_inj' h4
     simp only [Sum.inr.injEq, Prod.mk.injEq] at e4
-    obtain ⟨e9, es, et, ej, ek⟩ := e4
-    subst e9 es et ej ek
+    obtain ⟨e9, es, et, ej, ee, ek⟩ := e4
+    subst e9 es et ej ee ek
     obtain ⟨e7, d7, B', hB', -, -, hview⟩ := src_view_sound hq7 hg1.1 hg1.2.1
     dsimp only at e7 d7 hview
     rw [tgt_view_c_eq] at hq8
@@ -979,8 +1009,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     obtain ⟨-, hBl', hBv'⟩ := arr_get_ok hBt
     rw [List.getElem?_eq_getElem hBl', hBv'] at hB''; cases hB''
     refine ⟨vg_extends_trans e7 e8, gPre_ext (vg_extends_trans e7 e8) d8 hg1, hsx0, htx0,
-      fun hG W o args res env n s0 s1 ts1 schain hsc ha => ?_⟩
-    obtain ⟨hfsh, hsa, hta⟩ := views_hold CS CT hsc0 hfs ha
+      fun hG W o args res env n s0 s1 ts1 schain hsc hcf ha => ?_⟩
+    obtain ⟨hfsh, hsa, hta⟩ := views_hold CS CT hsc0 hcf ha
     obtain ⟨hin, hrun, hhist, htin, hw, henv⟩ := ha
     have hsxe : sx1.val.toNat = Bs.insts.val.length := by
       have := mt hsh.2 hsxn; have := hin.le; omega
@@ -996,8 +1026,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
         cases ok_inj' hsj3
         cases ok_inj' htj2
         rw [hsxe] at hin hrun
-        exact ⟨s1, ts1, Or.inr ⟨hsj0, sc.val.toNat, n, s1, src_leave hin hhist hrun hV, le_refl _, hw.symm⟩,
-          htin, Or.inr ⟨htj0, htxe, hV'⟩, fun m hm => hm⟩
+        exact ⟨s1, ts1, Or.inr ⟨hsj0, sc.val.toNat, n, s1, src_leave hin hhist hrun hV, le_refl _, hw.symm,
+          fun _ => rfl⟩, htin, Or.inr ⟨htj0, htxe, hV'⟩, fun m hm => hm⟩
       | _ => simp only at htj2; cases ok_inj' htj2; simp at htj0
     | _ => simp only at hsj3; cases ok_inj' hsj3; simp at hsj0
 
@@ -1006,8 +1036,8 @@ theorem action_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
 theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     (CS : SrcCtx G src si cert.svid.val cert.facts.val cert.savail)
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val)
-    {vg9 vg12 : ValGraph} {sc tc sx4 tx3 sj4 tj3 tc2 tx5 sc2 sx6 : Std.I32}
-    {tchain schain tchain2 schain2 : Pion.Array Std.I32} {Bs Bt : Block}
+    {vg9 vg12 vg14 : ValGraph} {sc tc sx4 tx3 sj4 tj3 tc2 tx5 sc2 sx6 : Std.I32} {edge2 : Bool}
+    {cf cf2 : Pion.Array Fact} {tchain schain tchain2 schain2 : Pion.Array Std.I32} {Bs Bt : Block}
     (hsc0 : 0 ≤ sc.val) (htc0 : 0 ≤ tc.val) (hsx0 : 0 ≤ sx4.val) (htx0 : 0 ≤ tx3.val)
     (hBs : src.blocks.val[sc.val.toNat]? = some Bs) (hBt : tgt.blocks.val[tc.val.toNat]? = some Bt)
     (hg9 : GPre cert vg9) (hinfo_s : InfoOK src si) (hinfo_t : InfoOK tgt ti)
@@ -1025,16 +1055,19 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
         if t48 then ok (Sum.inl (13#i32, vg12)) else do
           let t49 ← src_enter_scope_ok vg12 tgt cert.tvid tc2 sj4
           let t51 ← (if (!t49) then ok true else do let x ← bm_has cert tc2 sj4; ok (!x))
-          if t51 then ok (Sum.inl (14#i32, vg12)) else ok (Sum.inr (Pion.Array.push schain sj4, sj4, 0#i32))
-      else ok (Sum.inr (schain, sc, sx4))) = ok (Sum.inr (schain2, sc2, sx6))) :
-    vg_extends vg9 vg12 ∧ GPre cert vg12 ∧ (0 ≤ sc2.val ∧ 0 ≤ sx6.val ∧ 0 ≤ tc2.val ∧ 0 ≤ tx5.val) ∧
-      (vg_extends vg12 G → ∀ {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W)
+          if t51 then ok (Sum.inl (14#i32, vg12)) else do
+            let (cf1, vg13) ← chain_enter vg12 src cert.svid cert.facts (Pion.Array.copy cf) sc sj4 edge2
+            ok (Sum.inr (cf1, vg13, Pion.Array.push schain sj4, sj4, 0#i32))
+      else ok (Sum.inr (cf, vg12, schain, sc, sx4))) = ok (Sum.inr (cf2, vg14, schain2, sc2, sx6))) :
+    vg_extends vg9 vg14 ∧ GPre cert vg14 ∧ (0 ≤ sc2.val ∧ 0 ≤ sx6.val ∧ 0 ≤ tc2.val ∧ 0 ≤ tx5.val) ∧
+      (vg_extends vg14 G → ∀ {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W)
         (env : SymEnv) (n N : Nat) (s0 ts1 : MState W) (tx1 : Nat),
         sc ∈ schain.val → (∀ x ∈ schain.val, 0 ≤ x.val) → n ≤ N → EnvOK o args env →
         SHist G src si cert.svid.val cert.facts.val cert.savail o env sc.val.toNat →
+        FactsHold G env cf.val →
         MidState G src tgt cert si ti o args res env n sc.val.toNat tc.val.toNat Bs Bt s0 sx4.val.toNat
-          tx3.val.toNat sj4 tj3 schain.val ts1 tx1 →
-        ∃ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc2 sx6 tc2 tx5 schain2 env' n' s0' s' ts' ∧
+          tx3.val.toNat sj4 tj3 edge2 schain.val ts1 tx1 →
+        ∃ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc2 sx6 tc2 tx5 schain2 cf2 env' n' s0' s' ts' ∧
           (TGoal tgt o args res tc2 tx5 ts' →
             ∃ m, restFrom o args tgt m tc.val.toNat Bt tx1 ts1 = some res)) := by
   have _ := hBs
@@ -1091,10 +1124,11 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
       exact ⟨vg_extends_refl _, hg9, htc0, htx0, fun _ => ⟨rfl, rfl, rfl⟩, fun h => by omega⟩
   obtain ⟨e12, hg12, htc2, htx5, htneg, htpos⟩ := htail
   -- the source part
-  have hsrc : (sj4.val < 0 → sc2 = sc ∧ sx6 = sx4 ∧ schain2 = schain) ∧
+  have hsrc : (sj4.val < 0 → sc2 = sc ∧ sx6 = sx4 ∧ schain2 = schain ∧ cf2 = cf ∧ vg14 = vg12) ∧
       (0 ≤ sj4.val → sc2 = sj4 ∧ sx6 = 0#i32 ∧ schain2 = Pion.Array.push schain sj4 ∧
         0 < sj4.val ∧ sj4.val < si.nb.val ∧ contains_int schain sj4 = ok false ∧
-        src_enter_scope_ok vg12 tgt cert.tvid tc2 sj4 = ok true ∧ bm_has cert tc2 sj4 = ok true) := by
+        src_enter_scope_ok vg12 tgt cert.tvid tc2 sj4 = ok true ∧ bm_has cert tc2 sj4 = ok true ∧
+        chain_enter vg12 src cert.svid cert.facts (Pion.Array.copy cf) sc sj4 edge2 = ok (cf2, vg14)) := by
     by_cases hj : sj4 >= 0#i32
     · rw [ite_eq_left hj] at hs2
       have hj0 : 0 ≤ sj4.val := by simpa [i32_le_iff] using hj
@@ -1114,10 +1148,13 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
       | true => simp only [↓reduceIte] at h4; cases ok_inj' h4
       | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at h4
-      have e4 := ok_inj' h4
+      obtain ⟨qce, hqce, h5⟩ := bind_eq_ok h4
+      obtain ⟨cf1, vg13⟩ := qce
+      try simp only [uncurry_apply_pair] at h5
+      have e4 := ok_inj' h5
       simp only [Sum.inr.injEq, Prod.mk.injEq] at e4
-      obtain ⟨es, ec, ex⟩ := e4
-      subst es ec ex
+      obtain ⟨ecf, eg, es, ec, ex⟩ := e4
+      subst ecf eg es ec ex
       cases t49 with
       | false => simp only [Bool.not_false, ↓reduceIte] at ht51; cases ok_inj' ht51
       | true =>
@@ -1132,20 +1169,29 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
         simp only [Bool.or_eq_true, decide_eq_true_eq, i32_le_iff, ge_iff_le, i32_zero_val, not_or,
           not_le] at hr
         exact ⟨hr.1, hr.2⟩
-      exact ⟨rfl, rfl, rfl, hrange.1, hrange.2, bind_id_ok ht46, ht49, ht50⟩
+      exact ⟨rfl, rfl, rfl, hrange.1, hrange.2, bind_id_ok ht46, ht49, ht50, hqce⟩
     · rw [ite_eq_right hj] at hs2
       have e1 := ok_inj' hs2
       simp only [Sum.inr.injEq, Prod.mk.injEq] at e1
-      obtain ⟨es, ec, ex⟩ := e1
-      subst es ec ex
+      obtain ⟨ecf, eg, es, ec, ex⟩ := e1
+      subst ecf eg es ec ex
       have hj0 : sj4.val < 0 := by simpa [i32_le_iff] using hj
-      exact ⟨fun _ => ⟨rfl, rfl, rfl⟩, fun h => by omega⟩
+      exact ⟨fun _ => ⟨rfl, rfl, rfl, rfl, rfl⟩, fun h => by omega⟩
   have hpos2 : 0 ≤ sc2.val ∧ 0 ≤ sx6.val := by
     by_cases hj : 0 ≤ sj4.val
     · obtain ⟨e1, e2, -⟩ := hsrc.2 hj; subst sc2 sx6; exact ⟨hj, by simp⟩
     · obtain ⟨e1, e2, -⟩ := hsrc.1 (by omega); subst sc2 sx6; exact ⟨hsc0, hsx0⟩
-  refine ⟨e12, hg12, ⟨hpos2.1, hpos2.2, htc2, htx5⟩,
-    fun hG W o args res env n N s0 ts1 tx1 hsc hpos hnN henv hhist hmid => ?_⟩
+  have hce : vg_extends vg12 vg14 ∧ GPre cert vg14 := by
+    by_cases hj : 0 ≤ sj4.val
+    · obtain ⟨-, -, -, -, -, -, -, -, hch⟩ := hsrc.2 hj
+      obtain ⟨e, d, -⟩ := chain_enter_sound hch hg12.1 hg12.2.1
+      exact ⟨e, gPre_ext e d hg12⟩
+    · obtain ⟨-, -, -, -, e⟩ := hsrc.1 (by omega)
+      rw [e]
+      exact ⟨vg_extends_refl _, hg12⟩
+  refine ⟨vg_extends_trans e12 hce.1, hce.2, ⟨hpos2.1, hpos2.2, htc2, htx5⟩,
+    fun hG14 W o args res env n N s0 ts1 tx1 hsc hpos hnN henv hhist hcf hmid => ?_⟩
+  have hG : vg_extends vg12 G := vg_extends_trans hce.1 hG14
   obtain ⟨s2, ts2, hsmid, htin, htmid, hback⟩ := hmid
   -- the target enters its next block, if any
   have htgt : ∃ ts3 Bt2, tgt.blocks.val[tc2.val.toNat]? = some Bt2 ∧
@@ -1193,11 +1239,11 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     obtain ⟨m', hm'⟩ := hback3 m hm
     exact ⟨m', hback m' hm'⟩
   by_cases hj : 0 ≤ sj4.val
-  · obtain ⟨e1, e2, e3, hj1, hj2, hcont, hscope, hbm⟩ := hsrc.2 hj
+  · obtain ⟨e1, e2, e3, hj1, hj2, hcont, hscope, hbm, hch⟩ := hsrc.2 hj
     subst sc2 sx6 schain2
-    obtain ⟨-, prev, n', s', hab, hn', hw'⟩ : 0 ≤ sj4.val ∧ ∃ prev n' s',
+    obtain ⟨-, prev, n', s', hab, hn', hw', hprev⟩ : 0 ≤ sj4.val ∧ ∃ prev n' s',
         SrcAbout G src si cert.svid.val cert.facts.val cert.savail o args env prev sj4 n' s' res ∧
-        n' ≤ n ∧ s'.world = ts2.world := by
+        n' ≤ n ∧ s'.world = ts2.world ∧ (edge2 = true → prev = sc.val.toNat) := by
       rcases hsmid with h | h
       · omega
       · exact h
@@ -1219,26 +1265,38 @@ theorem tail_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
         intro e e' ha
         rw [extends_evI hG e' hv12, extends_evI hG e hv12]
         exact vid_mentions_blk_sound hmen hv12.1 ha)
+    -- the facts known once the source is in `sj4`
+    have hcf2 : FactsHold G env' cf2.val := by
+      obtain ⟨-, -, hsem⟩ := chain_enter_sound hch hg12.1 hg12.2.1
+      refine hsem G hG14 o s'.regs env env' hcf ?_ hag (fun fb hm he => hin'.facts fb hm (by rw [he]; omega))
+      intro hed
+      obtain rfl := hprev hed
+      obtain ⟨⟨hreach, -, Bp', hBp', hregs⟩, -, ⟨Bp, hBp, hEdge⟩, -⟩ := hab
+      have eB : Bp = Bp' := Option.some.inj (hBp.symm.trans hBp')
+      subst eB
+      obtain ⟨-, -, hterm, -⟩ := CS.block _ Bp hreach hBp
+      exact ⟨Bp, hsc0, hBp, condAgree_restrict hG
+        (condAgree_of_termAgree (termAgree_of_avail hregs henv.1 hterm)), hEdge⟩
     refine ⟨env', n'', { regs := R, world := s'.world }, { regs := R, world := s'.world }, ts3, ⟨hj, by simp,
       htc2, htx5, by omega, by rw [push_val]; simp, ⟨by rw [hag.2.1]; exact henv.1,
         fun c k => by rw [hag.1]; exact henv.2 c k⟩, by rw [hw3, ← hw'],
       fun x hx => by rw [push_val] at hx; rcases List.mem_append.1 hx with h | h
                      · exact hpos x h
-                     · simp at h; rw [h]; exact hj, Bj, Bt2, ?_⟩, hgoal⟩
+                     · simp at h; rw [h]; exact hj, hcf2, Bj, Bt2, ?_⟩, hgoal⟩
     simp only [i32_zero_val, Int.toNat_zero]
     exact ⟨hin', hhist', hrun', tin_mono_chain htin' (fun x hx => by
       rw [push_val]; rcases List.mem_cons.1 hx with h | h
       · rw [h]; simp
       · exact List.mem_append_left _ h)⟩
-  · obtain ⟨e1, e2, e3⟩ := hsrc.1 (by omega)
-    subst sc2 sx6 schain2
+  · obtain ⟨e1, e2, e3, e4, -⟩ := hsrc.1 (by omega)
+    subst sc2 sx6 schain2 e4
     obtain ⟨-, hin2, hrun2, hw2⟩ : sj4.val < 0 ∧
         SIn G src si cert.svid.val cert.facts.val cert.savail o args env sc.val.toNat Bs s0 s2 sx4.val.toNat ∧
         restFrom o args src n sc.val.toNat Bs sx4.val.toNat s2 = some res ∧ ts2.world = s2.world := by
       rcases hsmid with h | h
       · exact h
       · omega
-    exact ⟨env, n, s0, s2, ts3, ⟨hsc0, hsx0, htc2, htx5, hnN, hsc, henv, by rw [hw3, hw2], hpos, Bs, Bt2,
+    exact ⟨env, n, s0, s2, ts3, ⟨hsc0, hsx0, htc2, htx5, hnN, hsc, henv, by rw [hw3, hw2], hpos, hcf, Bs, Bt2,
       hin2, hhist, hrun2, htin3⟩, hgoal⟩
 
 /-- One iteration of the replay loop: the value graph grows, and from any state of the runs at the
@@ -1247,18 +1305,18 @@ theorem body_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     (CS : SrcCtx G src si cert.svid.val cert.facts.val cert.savail)
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val)
     {nst : Std.I32} {steps : Pion.Array Step} {i : Std.I32} {g : ValGraph} {sc sx tc tx : Std.I32}
-    {tchain schain : Pion.Array Std.I32} {i' : Std.I32} {g' : ValGraph} {sc' sx' tc' tx' : Std.I32}
-    {tchain' schain' : Pion.Array Std.I32}
-    (hb : replay_pair_loop0.body nst steps src cert tgt ti si i g sc sx tc tx tchain schain =
-      ok (.cont (i', g', sc', sx', tc', tx', tchain', schain')))
+    {cf : Pion.Array Fact} {tchain schain : Pion.Array Std.I32} {i' : Std.I32} {g' : ValGraph}
+    {sc' sx' tc' tx' : Std.I32} {cf' : Pion.Array Fact} {tchain' schain' : Pion.Array Std.I32}
+    (hb : replay_pair_loop1.body nst steps src cert tgt ti si i g sc sx tc tx cf tchain schain =
+      ok (.cont (i', g', sc', sx', tc', tx', cf', tchain', schain')))
     (hpre : GPre cert g) (hpos : 0 ≤ sc.val ∧ 0 ≤ sx.val ∧ 0 ≤ tc.val ∧ 0 ≤ tx.val) :
     vg_extends g g' ∧ GPre cert g' ∧ (0 ≤ sc'.val ∧ 0 ≤ sx'.val ∧ 0 ≤ tc'.val ∧ 0 ≤ tx'.val) ∧
       (vg_extends g' G → ∀ {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W)
         (N : Nat) (env : SymEnv) (n : Nat) (s0 s ts : MState W),
-        RState G src tgt cert si ti o args res N sc sx tc tx schain env n s0 s ts →
-        ∃ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc' sx' tc' tx' schain' env' n' s0' s' ts' ∧
+        RState G src tgt cert si ti o args res N sc sx tc tx schain cf env n s0 s ts →
+        ∃ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc' sx' tc' tx' schain' cf' env' n' s0' s' ts' ∧
           (TGoal tgt o args res tc' tx' ts' → TGoal tgt o args res tc tx ts)) := by
-  unfold replay_pair_loop0.body at hb
+  unfold replay_pair_loop1.body at hb
   by_cases hilt : i < nst
   swap
   · rw [ite_eq_right hilt] at hb; cases ok_inj' hb
@@ -1272,12 +1330,11 @@ theorem body_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
   obtain ⟨nsi, hnsi, hb6⟩ := bind_eq_ok hb5
   obtain ⟨Bt, hBt, hb7⟩ := bind_eq_ok hb6
   obtain ⟨nti, hnti, hb8⟩ := bind_eq_ok hb7
-  obtain ⟨fs, hfs, hb9⟩ := bind_eq_ok hb8
-  obtain ⟨sres, hsres, hb10⟩ := bind_eq_ok hb9
+  obtain ⟨sres, hsres, hb10⟩ := bind_eq_ok hb8
   cases sres with
   | inl e => simp only at hb10; cases ok_inj' hb10
   | inr q =>
-  obtain ⟨vg9, sx4, tx3, sj4, tj3⟩ := q
+  obtain ⟨vg9, sx4, tx3, sj4, edge2, tj3⟩ := q
   simp only at hb10
   obtain ⟨s1r, hs1r, hb11⟩ := bind_eq_ok hb10
   cases s1r with
@@ -1289,12 +1346,12 @@ theorem body_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
   cases s2r with
   | inl e => simp only at hb12; cases ok_inj' hb12
   | inr q =>
-  obtain ⟨schain2, sc2, sx6⟩ := q
+  obtain ⟨cf2, vg14, schain2, sc2, sx6⟩ := q
   simp only at hb12
   have e12 := ok_inj' hb12
   simp only [ControlFlow.cont.injEq, Prod.mk.injEq] at e12
-  obtain ⟨-, eg, esc, esx, etc, etx, etch, esch⟩ := e12
-  subst eg esc esx etc etx etch esch
+  obtain ⟨-, eg, esc, esx, etc, etx, ecf, etch, esch⟩ := e12
+  subst eg esc esx etc etx ecf etch esch
   -- the skips
   obtain ⟨Bs', hBs', -, hsx01, hsxl1, hnw, heff⟩ := skip_src_pure_sound hsx1 hpos.2.1
   obtain ⟨e1, d1, Bt', hBt', -, htx01, htxl1, hpt⟩ := skip_tgt_pure_sound hq4 hpos.2.2.2 hpre.1 hpre.2.2.1
@@ -1310,12 +1367,12 @@ theorem body_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
   have htx1p : 0 ≤ tx1.val := by omega
   -- the step's own action, then the blocks it enters
   obtain ⟨e9, hg9, hsx4, htx3, hact⟩ := action_sim CS CT st hpos.1 hpos.2.2.1 hsx1p htx1p hBs hBt hnsi hnti
-    hfs hg1 e1 hpre.2.1 (fun hx => heff hx hsx1p) rfl hsres
+    hg1 e1 hpre.2.1 (fun hx => heff hx hsx1p) rfl hsres
   obtain ⟨e12, hg12, hposn, htl⟩ := tail_sim CS CT hpos.1 hpos.2.2.1 hsx4 htx3 hBsb hBtb hg9 CS.info CT.info
     hs1r hs2r
   refine ⟨vg_extends_trans e1 (vg_extends_trans e9 e12), hg12, hposn,
     fun hG W o args res N env n s0 s ts hrs => ?_⟩
-  obtain ⟨hsc0, hsx0, htc0, htx0, hnN, hscm, henv, hw, hchain, Bs0, Bt0, hin, hhist, hrun, htin⟩ := hrs
+  obtain ⟨hsc0, hsx0, htc0, htx0, hnN, hscm, henv, hw, hchain, hcf, Bs0, Bt0, hin, hhist, hrun, htin⟩ := hrs
   have eB : Bs = Bs0 := by have := hin.blk; rw [hBsb] at this; exact Option.some.inj this
   subst eB
   have eT : Bt = Bt0 := by have := htin.blk; rw [hBtb] at this; exact Option.some.inj this
@@ -1333,21 +1390,23 @@ theorem body_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     tx.val.toNat ts htin (by omega)
     (fun i hi h1 h2 => pureTgt_extends (vg_extends_trans e9 (vg_extends_trans e12 hG)) (hpt i hi h1 (by omega)))
   rw [show tx.val.toNat + (tx1.val.toNat - tx.val.toNat) = tx1.val.toNat by omega] at htin1 hback1
-  have hmid := hact (vg_extends_trans e12 hG) o args res env n s0 s1 ts1 schain.val hscm
+  have hmid := hact (vg_extends_trans e12 hG) o args res env n s0 s1 ts1 schain.val hscm hcf
     ⟨hin1, hrun1, hhist, htin1, by rw [hwt1, hws1, hw], henv⟩
   obtain ⟨env', n', s0', s', ts', hRS, hgoal⟩ := htl hG o args res env n N s0 ts1 tx1.val.toNat hscm hchain hnN
-    henv hhist hmid
+    henv hhist hcf hmid
   refine ⟨env', n', s0', s', ts', hRS, fun hg => ?_⟩
   obtain ⟨m, hm⟩ := hgoal hg
   obtain ⟨m', hm'⟩ := hback1 ⟨m, hm⟩
   exact ⟨Bt, m', hBtb, hm'⟩
 
 theorem body_done {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cert : Cert} {si ti : FnInfo} {i : Std.I32}
-    {g : ValGraph} {sc sx tc tx : Std.I32} {tchain schain : Pion.Array Std.I32}
-    {y : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Std.I32 × Pion.Array Std.I32}
-    (hb : replay_pair_loop0.body nst steps src cert tgt ti si i g sc sx tc tx tchain schain = ok (.done (.inr y))) :
-    y = (i, g, sc, sx, tc, tx, tchain, schain) := by
-  unfold replay_pair_loop0.body at hb
+    {g : ValGraph} {sc sx tc tx : Std.I32} {cf : Pion.Array Fact} {tchain schain : Pion.Array Std.I32}
+    {y : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Fact × Pion.Array Std.I32 ×
+      Pion.Array Std.I32}
+    (hb : replay_pair_loop1.body nst steps src cert tgt ti si i g sc sx tc tx cf tchain schain =
+      ok (.done (.inr y))) :
+    y = (i, g, sc, sx, tc, tx, cf, tchain, schain) := by
+  unfold replay_pair_loop1.body at hb
   by_cases hilt : i < nst
   · rw [ite_eq_left hilt] at hb
     obtain ⟨st, -, hb2⟩ := bind_eq_ok hb
@@ -1359,12 +1418,11 @@ theorem body_done {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {ce
     obtain ⟨nsi, -, hb6⟩ := bind_eq_ok hb5
     obtain ⟨Bt, -, hb7⟩ := bind_eq_ok hb6
     obtain ⟨nti, -, hb8⟩ := bind_eq_ok hb7
-    obtain ⟨fs, -, hb9⟩ := bind_eq_ok hb8
-    obtain ⟨sres, -, hb10⟩ := bind_eq_ok hb9
+    obtain ⟨sres, -, hb10⟩ := bind_eq_ok hb8
     cases sres with
     | inl e => simp only at hb10; cases ok_inj' hb10
     | inr q =>
-    obtain ⟨vg9, sx4, tx3, sj4, tj3⟩ := q
+    obtain ⟨vg9, sx4, tx3, sj4, edge2, tj3⟩ := q
     simp only at hb10
     obtain ⟨s1r, -, hb11⟩ := bind_eq_ok hb10
     cases s1r with
@@ -1376,7 +1434,7 @@ theorem body_done {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {ce
     cases s2r with
     | inl e => simp only at hb12; cases ok_inj' hb12
     | inr q =>
-    obtain ⟨schain2, sc2, sx6⟩ := q
+    obtain ⟨cf2, vg14, schain2, sc2, sx6⟩ := q
     simp only at hb12
     cases ok_inj' hb12
   · rw [ite_eq_right hilt] at hb
@@ -1386,41 +1444,43 @@ theorem body_done {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {ce
 
 /-- What the replay loop gives, from one of its states to its end. -/
 def LoopRel (G : ValGraph) (src tgt : Func) (cert : Cert) (si ti : FnInfo)
-    (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Std.I32 × Pion.Array Std.I32)
+    (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Fact × Pion.Array Std.I32 ×
+      Pion.Array Std.I32)
     (r : Sum (Std.I32 × ValGraph)
-      (Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Std.I32 × Pion.Array Std.I32)) :
+      (Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Fact × Pion.Array Std.I32 ×
+        Pion.Array Std.I32)) :
     Prop :=
   match x with
-  | (_, g, sc, sx, tc, tx, _, schain) => GPre cert g → (0 ≤ sc.val ∧ 0 ≤ sx.val ∧ 0 ≤ tc.val ∧ 0 ≤ tx.val) →
+  | (_, g, sc, sx, tc, tx, cf, _, schain) => GPre cert g → (0 ≤ sc.val ∧ 0 ≤ sx.val ∧ 0 ≤ tc.val ∧ 0 ≤ tx.val) →
     ∀ y, r = .inr y →
       match y with
-      | (_, g', sc', sx', tc', tx', _, schain') =>
+      | (_, g', sc', sx', tc', tx', cf', _, schain') =>
         vg_extends g g' ∧ GPre cert g' ∧ (0 ≤ sc'.val ∧ 0 ≤ sx'.val ∧ 0 ≤ tc'.val ∧ 0 ≤ tx'.val) ∧
         (vg_extends g' G → ∀ {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (res : TermOutcome W)
           (N : Nat) (env : SymEnv) (n : Nat) (s0 s ts : MState W),
-          RState G src tgt cert si ti o args res N sc sx tc tx schain env n s0 s ts →
-          (∀ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc' sx' tc' tx' schain' env' n' s0' s' ts' →
+          RState G src tgt cert si ti o args res N sc sx tc tx schain cf env n s0 s ts →
+          (∀ env' n' s0' s' ts', RState G src tgt cert si ti o args res N sc' sx' tc' tx' schain' cf' env' n' s0' s' ts' →
             TGoal tgt o args res tc' tx' ts') →
           TGoal tgt o args res tc tx ts)
 
 theorem loop_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo} {nst : Std.I32}
     (CS : SrcCtx G src si cert.svid.val cert.facts.val cert.savail)
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val) (steps : Pion.Array Step) :
-    ∀ x r, loop (fun (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Std.I32 ×
-        Pion.Array Std.I32) =>
+    ∀ x r, loop (fun (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Fact ×
+        Pion.Array Std.I32 × Pion.Array Std.I32) =>
       match x with
-      | (i, vg, sc, sx, tc, tx, tchain, schain) =>
-        replay_pair_loop0.body nst steps src cert tgt ti si i vg sc sx tc tx tchain schain) x = ok r →
+      | (i, vg, sc, sx, tc, tx, cf, tchain, schain) =>
+        replay_pair_loop1.body nst steps src cert tgt ti si i vg sc sx tc tx cf tchain schain) x = ok r →
     LoopRel G src tgt cert si ti x r := by
   apply loop_ok_rel
-  rintro ⟨i, g, sc, sx, tc, tx, tchain, schain⟩ c r hb hc
+  rintro ⟨i, g, sc, sx, tc, tx, cf, tchain, schain⟩ c r hb hc
   intro hpre hpos y hy
   cases c with
   | cont x' =>
-    obtain ⟨i', g', sc', sx', tc', tx', tchain', schain'⟩ := x'
+    obtain ⟨i', g', sc', sx', tc', tx', cf', tchain', schain'⟩ := x'
     obtain ⟨e1, hg1, hpos1, hsem1⟩ := body_sim CS CT hb hpre hpos
     have hrel := hc hg1 hpos1 y hy
-    obtain ⟨i2, g2, sc2, sx2, tc2, tx2, tchain2, schain2⟩ := y
+    obtain ⟨i2, g2, sc2, sx2, tc2, tx2, cf2, tchain2, schain2⟩ := y
     obtain ⟨e2, hg2, hpos2, hsem2⟩ := hrel
     refine ⟨vg_extends_trans e1 e2, hg2, hpos2, fun hG W o args res N env n s0 s ts hrs hfin => ?_⟩
     obtain ⟨env', n', s0', s', ts', hrs', hback⟩ := hsem1 (vg_extends_trans e2 hG) o args res N env n s0 s ts hrs
@@ -1429,7 +1489,7 @@ theorem loop_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo} 
     simp only at hc
     subst hc
     subst hy
-    have hb' : replay_pair_loop0.body nst steps src cert tgt ti si i g sc sx tc tx tchain schain =
+    have hb' : replay_pair_loop1.body nst steps src cert tgt ti si i g sc sx tc tx cf tchain schain =
         ok (.done (.inr y)) := hb
     have hd := body_done hb'
     subst hd
@@ -1453,7 +1513,7 @@ theorem step_inl {src tgt : Func} {cert : Cert} {vg1 : ValGraph} {sc tc sx1 tx1 
             let (t19, vg3) ← match_effect_c vg1 cert.svid cert.tvid fs b d
             ok ((!t19), vg3)
         if t20 then ok (.inl (3#i32, vg2))
-        else ok (.inr (vg2, Pion.I32.add sx1 1#i32, Pion.I32.add tx1 1#i32, (-1)#i32, (-1)#i32))
+        else ok (.inr (vg2, Pion.I32.add sx1 1#i32, Pion.I32.add tx1 1#i32, (-1)#i32, true, (-1)#i32))
       | .SkipSrcReadOnly => do
         let t24 ← do
           if (!(decide (sx1 < nsi))) then ok true
@@ -1463,13 +1523,13 @@ theorem step_inl {src tgt : Func} {cert : Cert} {vg1 : ValGraph} {sc tc sx1 tx1 
             let c ← src_skippable b
             ok (!c)
         if t24 then ok (.inl (4#i32, vg1))
-        else ok (.inr (vg1, Pion.I32.add sx1 1#i32, tx1, (-1)#i32, (-1)#i32))
+        else ok (.inr (vg1, Pion.I32.add sx1 1#i32, tx1, (-1)#i32, true, (-1)#i32))
       | .SrcJmp =>
         if (decide (sx1 < nsi)) then ok (.inl (5#i32, vg1))
         else do
           let (v, vg4) ← src_view vg1 src cert.svid fs sc
           let sj1 ← view_jmp v
-          ok (.inr (vg4, sx1, tx1, sj1, (-1)#i32))
+          ok (.inr (vg4, sx1, tx1, sj1, true, (-1)#i32))
       | .SrcJoin =>
         if (decide (sx1 < nsi)) then ok (.inl (6#i32, vg1))
         else do
@@ -1477,14 +1537,14 @@ theorem step_inl {src tgt : Func} {cert : Cert} {vg1 : ValGraph} {sc tc sx1 tx1 
           match v with
           | .VJnz _ _ _ => do
             let sj2 ← src_join src sc
-            ok (.inr (vg5, sx1, tx1, sj2, (-1)#i32))
+            ok (.inr (vg5, sx1, tx1, sj2, false, (-1)#i32))
           | _ => ok (.inl (7#i32, vg5))
       | .TgtJmp =>
         if (decide (tx1 < nti)) then ok (.inl (8#i32, vg1))
         else do
           let (v, vg6) ← tgt_view_c vg1 tgt cert.tvid fs tc
           let tj1 ← view_jmp v
-          ok (.inr (vg6, sx1, tx1, (-1)#i32, tj1))
+          ok (.inr (vg6, sx1, tx1, (-1)#i32, true, tj1))
       | .BothJmp =>
         if ((decide (sx1 < nsi)) || (decide (tx1 < nti))) then ok (.inl (9#i32, vg1))
         else do
@@ -1493,9 +1553,10 @@ theorem step_inl {src tgt : Func} {cert : Cert} {vg1 : ValGraph} {sc tc sx1 tx1 
           let (w, vg8) ← tgt_view_c vg7 tgt cert.tvid fs tc
           let tj2 ← view_jmp w
           if ((decide (sj3 < 0#i32)) || (decide (tj2 < 0#i32))) then ok (.inl (10#i32, vg8))
-          else ok (.inr (vg8, sx1, tx1, sj3, tj2))) = ok (Sum.inl e)) : Code e.1 := by
+          else ok (.inr (vg8, sx1, tx1, sj3, true, tj2))) = ok (Sum.inl e)) : Code e.1 := by
   have lit : ∀ (k : Std.I32) (g : ValGraph), Code k →
-      (Sum.inl (k, g) : Sum (Std.I32 × ValGraph) (ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32)) = Sum.inl e →
+      (Sum.inl (k, g) : Sum (Std.I32 × ValGraph) (ValGraph × Std.I32 × Std.I32 × Std.I32 × Bool × Std.I32)) =
+        Sum.inl e →
       Code e.1 := by
     intro k g hk he; simp only [Sum.inl.injEq] at he; rw [← he]; exact hk
   cases st with
@@ -1561,10 +1622,12 @@ theorem step_inl {src tgt : Func} {cert : Cert} {vg1 : ValGraph} {sc tc sx1 tx1 
       · cases ok_inj' h4
 
 theorem body_inl {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cert : Cert} {si ti : FnInfo} {i : Std.I32}
-    {g : ValGraph} {sc sx tc tx : Std.I32} {tchain schain : Pion.Array Std.I32} {e : Std.I32 × ValGraph}
-    (hb : replay_pair_loop0.body nst steps src cert tgt ti si i g sc sx tc tx tchain schain = ok (.done (.inl e))) :
+    {g : ValGraph} {sc sx tc tx : Std.I32} {cf : Pion.Array Fact} {tchain schain : Pion.Array Std.I32}
+    {e : Std.I32 × ValGraph}
+    (hb : replay_pair_loop1.body nst steps src cert tgt ti si i g sc sx tc tx cf tchain schain =
+      ok (.done (.inl e))) :
     Code e.1 := by
-  unfold replay_pair_loop0.body at hb
+  unfold replay_pair_loop1.body at hb
   by_cases hilt : i < nst
   · rw [ite_eq_left hilt] at hb
     obtain ⟨st, -, hb2⟩ := bind_eq_ok hb
@@ -1576,8 +1639,7 @@ theorem body_inl {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cer
     obtain ⟨nsi, -, hb6⟩ := bind_eq_ok hb5
     obtain ⟨Bt, -, hb7⟩ := bind_eq_ok hb6
     obtain ⟨nti, -, hb8⟩ := bind_eq_ok hb7
-    obtain ⟨fs, -, hb9⟩ := bind_eq_ok hb8
-    obtain ⟨sres, hsres, hb10⟩ := bind_eq_ok hb9
+    obtain ⟨sres, hsres, hb10⟩ := bind_eq_ok hb8
     cases sres with
     | inl e' =>
       simp only at hb10
@@ -1586,7 +1648,7 @@ theorem body_inl {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cer
       subst this
       exact step_inl st hsres
     | inr q =>
-    obtain ⟨vg9, sx4, tx3, sj4, tj3⟩ := q
+    obtain ⟨vg9, sx4, tx3, sj4, edge2, tj3⟩ := q
     simp only at hb10
     obtain ⟨s1r, hs1r, hb11⟩ := bind_eq_ok hb10
     cases s1r with
@@ -1623,28 +1685,31 @@ theorem body_inl {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cer
           obtain ⟨t51, -, h4⟩ := bind_eq_ok h3
           split at h4
           · have := ok_inj' h4; simp only [Sum.inl.injEq] at this; rw [← this]; dsimp only; decide
-          · cases ok_inj' h4
+          · obtain ⟨q5, -, h5⟩ := bind_eq_ok h4
+            obtain ⟨cf1, vg13⟩ := q5
+            try simp only [uncurry_apply_pair] at h5
+            cases ok_inj' h5
       · cases ok_inj' hs2r
     | inr q =>
-    obtain ⟨schain2, sc2, sx6⟩ := q
+    obtain ⟨cf2, vg14, schain2, sc2, sx6⟩ := q
     simp only at hb12
     cases ok_inj' hb12
   · rw [ite_eq_right hilt] at hb
     cases ok_inj' hb
 
 theorem loop_inl {nst : Std.I32} {steps : Pion.Array Step} {src tgt : Func} {cert : Cert} {si ti : FnInfo} :
-    ∀ x e, loop (fun (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Std.I32 ×
-        Pion.Array Std.I32) =>
+    ∀ x e, loop (fun (x : Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 × Pion.Array Fact ×
+        Pion.Array Std.I32 × Pion.Array Std.I32) =>
       match x with
-      | (i, vg, sc, sx, tc, tx, tchain, schain) =>
-        replay_pair_loop0.body nst steps src cert tgt ti si i vg sc sx tc tx tchain schain) x = ok (.inl e) →
+      | (i, vg, sc, sx, tc, tx, cf, tchain, schain) =>
+        replay_pair_loop1.body nst steps src cert tgt ti si i vg sc sx tc tx cf tchain schain) x = ok (.inl e) →
     Code e.1 := by
   intro x e h
   have key := loop_ok_inv _ (fun _ => True)
     (fun (r : Sum (Std.I32 × ValGraph) (Std.I32 × ValGraph × Std.I32 × Std.I32 × Std.I32 × Std.I32 ×
-      Pion.Array Std.I32 × Pion.Array Std.I32)) => ∀ e, r = .inl e → Code e.1)
+      Pion.Array Fact × Pion.Array Std.I32 × Pion.Array Std.I32)) => ∀ e, r = .inl e → Code e.1)
     (by
-      rintro ⟨i, g, sc, sx, tc, tx, tchain, schain⟩ c - hc
+      rintro ⟨i, g, sc, sx, tc, tx, cf, tchain, schain⟩ c - hc
       cases c with
       | cont _ => trivial
       | done d =>
@@ -1715,14 +1780,16 @@ theorem replay_pair_dec {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {
     {p : PairCert} {g' : ValGraph} (h : replay_pair g src si tgt ti cert p = ok (0#i32, g')) :
     0 ≤ p.sb.val ∧ p.sb.val < si.nb.val ∧ 0 ≤ p.tb.val ∧ p.tb.val < ti.nb.val ∧
       (∃ g1, head_ok g src cert.svid tgt cert.tvid p.sb p.tb = ok (true, g1)) ∧ bm_has cert p.tb p.sb = ok true ∧
-      ∃ nst i1 vg2 sc1 sx1 tc1 tx1 tchain1 schain1,
-        replay_pair_loop0 nst p.steps src cert tgt ti si 0#i32 g p.sb 0#i32 p.tb 0#i32 (Pion.Array.ofList [p.tb])
-          (Pion.Array.ofList [p.sb]) = ok (.inr (i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1)) ∧
-        ∃ sx2 tx2 vg3 Bs Bt nsi nti fs, skip_src_pure vg2 src cert.svid sc1 sx1 = ok sx2 ∧
+      ∃ cf0 n6 i0 cf1, facts_of cert.facts p.sb = ok cf0 ∧ Pion.Array.length p.entry = ok n6 ∧
+        replay_pair_loop0 n6 p.entry 0#i32 cf0 = ok (i0, cf1) ∧
+      ∃ nst i1 vg2 sc1 sx1 tc1 tx1 cf2 tchain1 schain1,
+        replay_pair_loop1 nst p.steps src cert tgt ti si 0#i32 g p.sb 0#i32 p.tb 0#i32 cf1 (Pion.Array.ofList [p.tb])
+          (Pion.Array.ofList [p.sb]) = ok (.inr (i1, vg2, sc1, sx1, tc1, tx1, cf2, tchain1, schain1)) ∧
+        ∃ sx2 tx2 vg3 Bs Bt nsi nti, skip_src_pure vg2 src cert.svid sc1 sx1 = ok sx2 ∧
           skip_tgt_pure vg2 tgt cert.tvid tc1 tx1 = ok (tx2, vg3) ∧ Pion.Array.get src.blocks sc1 = ok Bs ∧
           Pion.Array.length Bs.insts = ok nsi ∧ ¬ sx2 < nsi ∧ Pion.Array.get tgt.blocks tc1 = ok Bt ∧
-          Pion.Array.length Bt.insts = ok nti ∧ ¬ tx2 < nti ∧ facts_of cert.facts sc1 = ok fs ∧
-          check_end vg3 src tgt cert fs sc1 tc1 p.fin = ok (true, g') := by
+          Pion.Array.length Bt.insts = ok nti ∧ ¬ tx2 < nti ∧
+          check_end vg3 src tgt cert cf2 sc1 tc1 p.fin = ok (true, g') := by
   unfold replay_pair at h
   dsimp only at h
   split at h
@@ -1752,6 +1819,11 @@ theorem replay_pair_dec {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {
       | true => exact ht2
       | false => exact absurd rfl h3f
   obtain ⟨rfl, hbm⟩ := ht1
+  obtain ⟨cf0, hcf0, h6⟩ := bind_eq_ok h6
+  obtain ⟨n6, hn6, h6⟩ := bind_eq_ok h6
+  obtain ⟨q0, hq0, h6⟩ := bind_eq_ok h6
+  obtain ⟨i0, cf1⟩ := q0
+  try simp only [uncurry_apply_pair] at h6
   obtain ⟨nst, -, h6⟩ := bind_eq_ok h6
   obtain ⟨s, hs, h7⟩ := bind_eq_ok h6
   cases s with
@@ -1761,7 +1833,7 @@ theorem replay_pair_dec {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {
     rw [ok_inj' h7] at this
     exact absurd this (by simp)
   | inr y =>
-    obtain ⟨i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1⟩ := y
+    obtain ⟨i1, vg2, sc1, sx1, tc1, tx1, cf2, tchain1, schain1⟩ := y
     simp only at h7
     obtain ⟨sx2, hsx2, h8⟩ := bind_eq_ok h7
     obtain ⟨q9, hq9, h9⟩ := bind_eq_ok h8
@@ -1783,8 +1855,7 @@ theorem replay_pair_dec {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {
         refine ⟨hlt, Bt, nti, hBt, hnti, fun hc => h59 ?_⟩
         rw [← ok_inj' ht59]; simpa using hc
     obtain ⟨hsxn, Bt, nti, hBt, hnti, htxn⟩ := hsx
-    obtain ⟨fs, hfs, h13⟩ := bind_eq_ok h12
-    obtain ⟨q14, hq14, h14⟩ := bind_eq_ok h13
+    obtain ⟨q14, hq14, h14⟩ := bind_eq_ok h12
     obtain ⟨t62, vg4⟩ := q14
     try simp only [uncurry_apply_pair] at h14
     have e14 := ok_inj' h14
@@ -1792,10 +1863,32 @@ theorem replay_pair_dec {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {
     obtain ⟨et62, eg4⟩ := e14
     have ht62 : t62 = true := by revert et62; cases t62 <;> simp
     subst ht62 eg4
-    exact ⟨h1, not_le.mp h2, h3, not_le.mp h4, ⟨_, hq1⟩, hbm, nst, i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1, hs,
-      sx2, tx2, vg3, Bs, Bt, nsi, nti, fs, hsx2, hq9, hBs, hnsi, hsxn, hBt, hnti, htxn, hfs, hq14⟩
+    exact ⟨h1, not_le.mp h2, h3, not_le.mp h4, ⟨_, hq1⟩, hbm, cf0, n6, i0, cf1, hcf0, hn6, hq0, nst, i1, vg2, sc1,
+      sx1, tc1, tx1, cf2, tchain1, schain1, hs, sx2, tx2, vg3, Bs, Bt, nsi, nti, hsx2, hq9, hBs, hnsi, hsxn, hBt, hnti,
+      htxn, hq14⟩
 
 theorem ofList_val {α : Type} (l : List α) : (Pion.Array.ofList l : Pion.Array α).val = l := rfl
+
+/-- The facts a pair starts with: those of its block, then those it claims at its entry. -/
+theorem entry_loop_spec {n : Std.I32} {entry cf r : Pion.Array Fact} {i0 i1 : Std.I32}
+    (h : replay_pair_loop0 n entry i0 cf = ok (i1, r)) : ∀ fa ∈ r.val, fa ∈ cf.val ∨ fa ∈ entry.val := by
+  unfold replay_pair_loop0 at h
+  refine loop_ok_inv (fun (p : Std.I32 × Pion.Array Fact) => replay_pair_loop0.body n entry p.1 p.2)
+    (fun p => ∀ fa ∈ p.2.val, fa ∈ cf.val ∨ fa ∈ entry.val)
+    (fun p => ∀ fa ∈ p.2.val, fa ∈ cf.val ∨ fa ∈ entry.val) ?_ _ _ h (fun fa hfa => Or.inl hfa)
+  rintro ⟨i, o⟩ c hio hc
+  simp only at hio hc
+  unfold replay_pair_loop0.body at hc
+  split at hc
+  · obtain ⟨fa, hfa, hc⟩ := bind_eq_ok hc
+    obtain ⟨_, hfl, hfv⟩ := arr_get_ok hfa
+    rw [← ok_inj' hc]
+    intro fb hfb
+    simp only [push_val', List.mem_append, List.mem_singleton] at hfb
+    rcases hfb with hfb | rfl
+    · exact hio fb hfb
+    · right; rw [← hfv]; exact List.getElem_mem _
+  · rw [← ok_inj' hc]; exact hio
 
 /-- Every replayed pair: graphs of the replays all inside the final graph `G`. -/
 def PairsOK (G : ValGraph) (src tgt : Func) (cert : Cert) (si ti : FnInfo) : Prop :=
@@ -1814,15 +1907,20 @@ theorem pair_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
       SHist G src si cert.svid.val cert.facts.val cert.savail o env p.sb.val.toNat →
       restFrom o args src N p.sb.val.toNat Bs 0 s0 = some res →
       TIn G tgt ti cert.tvid.val cert.tavail env p.tb.val.toNat Bt ts 0 [p.sb] → ts.world = s0.world →
-      EnvOK o args env →
+      EnvOK o args env → FactsHold G env p.entry.val →
       ∃ m, restFrom o args tgt m p.tb.val.toNat Bt 0 ts = some res := by
   intro N
   induction N using Nat.strong_induction_on with
   | _ N ih =>
-  intro i p env s0 ts Bs Bt hp hsb0 htb0 hin hhist hrun htin hw henv
+  intro i p env s0 ts Bs Bt hp hsb0 htb0 hin hhist hrun htin hw henv hent
   obtain ⟨g, g', hg, hgG, hg'G, hrp⟩ := hpairs i p hp
-  obtain ⟨-, -, -, -, -, -, nst, i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1, hloop, sx2, tx2, vg3, Bs1, Bt1, nsi,
-    nti, fs, hsx2, hq9, hBs1, hnsi, hsxn, hBt1, hnti, htxn, hfs, hce⟩ := replay_pair_dec hrp
+  obtain ⟨-, -, -, -, -, -, cf0, n6, i0, cf1, hcf0, -, hq0, nst, i1, vg2, sc1, sx1, tc1, tx1, cf2, tchain1, schain1,
+    hloop, sx2, tx2, vg3, Bs1, Bt1, nsi, nti, hsx2, hq9, hBs1, hnsi, hsxn, hBt1, hnti, htxn, hce⟩ := replay_pair_dec hrp
+  have hcf1 : FactsHold G env cf1.val := by
+    intro fa hfa
+    rcases entry_loop_spec hq0 fa hfa with h1 | h1
+    · exact factsHold_of_facts_of hcf0 hin.facts hsb0 fa h1
+    · exact hent fa h1
   have hrel := loop_sim CS CT p.steps _ _ hloop hg ⟨hsb0, by simp, htb0, by simp⟩ _ rfl
   obtain ⟨e2, hg2, ⟨hsc1, hsx1, htc1, htx1⟩, hsem⟩ := hrel
   -- the final skips and the terminator check
@@ -1844,14 +1942,14 @@ theorem pair_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
   have hG3 : vg_extends vg3 G := vg_extends_trans e4 hg'G
   have hgoal := hsem (vg_extends_trans e3 hG3) o args res N env N s0 s0 ts
     ⟨hsb0, by simp, htb0, by simp, le_refl N, by simp, henv, hw,
-      fun x hx => by simp at hx; rw [hx]; exact hsb0, Bs, Bt,
+      fun x hx => by simp at hx; rw [hx]; exact hsb0, hcf1, Bs, Bt,
       by simpa using hin, hhist, by simpa using hrun, by simpa [ofList_val] using htin⟩
     (fun env' n' s0' s' ts' hrs => ?_)
   · obtain ⟨Bt0, m, hBt0, hm⟩ := hgoal
     rw [htin.blk] at hBt0; cases hBt0
     exact ⟨m, by simpa using hm⟩
   -- the end of the pair
-  obtain ⟨-, -, -, -, hnN, hscm, henv', hw', -, Bs0, Bt0, hin0, hhist0, hrun0, htin0⟩ := hrs
+  obtain ⟨-, -, -, -, hnN, hscm, henv', hw', -, hcf2, Bs0, Bt0, hin0, hhist0, hrun0, htin0⟩ := hrs
   have eB : Bs1 = Bs0 := by have := hin0.blk; rw [hBs1b] at this; exact Option.some.inj this
   subst eB
   have eT : Bt1 = Bt0 := by have := htin0.blk; rw [hBt1b] at this; exact Option.some.inj this
@@ -1874,7 +1972,7 @@ theorem pair_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     (fun j hj h1 h2 => pureTgt_extends hG3 (hpt j hj h1 (by omega)))
   rw [show tx1.val.toNat + (tx2.val.toNat - tx1.val.toNat) = Bt1.insts.val.length by omega] at htin2 hback2
   have hw2 : ts2.world = s2.world := by rw [hwt2, hws2, hw']
-  have hfsh : FactsHold G env' fs.val := factsHold_of_facts_of hfs hin2.facts hsc1
+  have hfsh : FactsHold G env' cf2.val := hcf2
   obtain ⟨-, -, hsterm, -⟩ := CS.block _ Bs1 hin2.reach hin2.blk
   obtain ⟨-, -, htterm, -⟩ := CT.block _ Bt1 htin2.reach htin2.blk
   have hEnd := hend G hg'G o env' s2.regs ts2.regs hfsh (termAgree_of_avail hin2.regs henv'.1 hsterm)
@@ -1904,8 +2002,8 @@ theorem pair_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     unfold termCont at hrun2 ⊢
     rw [htT, ← hrun2, hw2]
   · -- to the next pair
-    obtain ⟨tj, k, g1, g1', htj, hnext, hg31, hd1, hg1'⟩ := hjump sj hsj
-    obtain ⟨p', hk0, hp', hpsb, hptb, hedge⟩ := next_ok_true hnext rfl
+    obtain ⟨tj, k, g1, g1', tcv, tz, htj, hnext, hg31, hd1, hg1', htf⟩ := hjump sj hsj
+    obtain ⟨p', es, vgA, vgB, hk0, hp', hpsb, hptb, hcfs, hentry, hedge⟩ := next_ok_true hnext rfl
     obtain ⟨gi, gi', hgi, hgiG, -, hrpi⟩ := hpairs k.val.toNat p' hp'
     obtain ⟨-, -, -, -, ⟨gh, hhead⟩, hbm, -⟩ := replay_pair_dec hrpi
     rw [hpsb, hptb] at hhead hbm
@@ -1913,18 +2011,34 @@ theorem pair_sim {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo}
     subst hgh
     have hab := src_leave hin2 hhist0 (by rw [restFrom_end]; exact hrun2) hsj
     have hg1p : GPre cert g1 := gPre_ext hg31 hd1 hg3
+    -- the facts on the edge, then the ones the next pair claims at its entry
+    obtain ⟨eA, dA, hesem⟩ := edge_cf_set_sound hcfs hg1p.1 hg1p.2.1
+    dsimp only at eA dA hesem
+    obtain ⟨eB, dB, hentsem⟩ := entry_ok_sound hentry rfl dA (vidsOK_extends eA hg1p.2.1)
+    dsimp only at eB dB hentsem
+    have EAB : vg_extends g1 vgB := vg_extends_trans eA eB
+    obtain ⟨eC, -, -⟩ := edge_ok_sound hedge rfl dB (vidsOK_extends EAB hg1p.2.1) (vidsOK_extends EAB hg1p.2.2.1)
+    have G1' : vg_extends g1' G := vg_extends_trans hg1' hg'G
+    have GB : vg_extends vgB G := vg_extends_trans eC G1'
+    have GA : vg_extends vgA G := vg_extends_trans eB GB
+    have hes : FactsHold G env' es.val := hesem G GA o s2.regs env' Bs1 hsc1 hBs1b
+      (condAgree_restrict (vg_extends_trans eA GA)
+        (condAgree_of_termAgree (termAgree_of_avail hin2.regs henv'.1 hsterm))) hsj hfsh
+      (fun hv => htf.resolve_left (by have := hv.1; omega))
     obtain ⟨j, hj1, hj2⟩ := bm_has_true hbm
     have hsc1n : sc1 = i32n sc1.val.toNat := i32n_of_val hsc1
     have htc1n : tc1 = i32n tc1.val.toNat := i32n_of_val htc1
     rw [hsc1n, htc1n] at hedge
-    obtain ⟨n'', Bj, R, env'', Btj, R', hn'', hBj, hinj, hhistj, hrunj, hBtj, hRj, htinj, htj0⟩ :=
-      pair_enter CS CT hab htin2 htj hw2 hedge hg1p.1 (vg_extends_trans hg1' hg'G) hg1p.2.1 hg1p.2.2.1
-        hg1p.2.2.2 hhead hgiG hgi.2.1 hgi.2.2.1 ⟨j, hj1, hj2⟩
+    obtain ⟨n'', Bj, R, env'', Btj, R', hn'', hBj, hinj, hhistj, hrunj, hBtj, hRj, htinj, htj0, hag, hpe⟩ :=
+      pair_enter CS CT hab htin2 htj hw2 hedge dB G1' (vidsOK_extends EAB hg1p.2.1) (vidsOK_extends EAB hg1p.2.2.1)
+        hes hhead hgiG hgi.2.1 hgi.2.2.1 ⟨j, hj1, hj2⟩
+    have hentj : FactsHold G env'' p'.entry.val :=
+      hentsem G GB o s2.regs env' env'' hes hag (by rw [hsc1n]; exact hpe)
     have hsj0 : 0 ≤ sj.val := hab.2.2.2.1
     obtain ⟨m, hm⟩ := ih n'' (by omega) k.val.toNat p' env'' { regs := R, world := s2.world }
       { ts2 with regs := R' } Bj Btj hp' (by rw [hpsb]; exact hsj0) (by rw [hptb]; exact htj0)
       (by rw [hpsb]; exact hinj) (by rw [hpsb]; exact hhistj) (by rw [hpsb]; exact hrunj)
-      (by rw [hptb, hpsb]; exact htinj) (by simp [hw2]) ⟨hinj.sym, hinj.par⟩
+      (by rw [hptb, hpsb]; exact htinj) (by simp [hw2]) ⟨hinj.sym, hinj.par⟩ hentj
     rw [hptb] at hm
     exact tback (m + 1) (tgt_back_edge htj0 htj hBtj hRj hm)
 
@@ -1944,12 +2058,17 @@ theorem replay_code {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {ti :
   obtain ⟨t3, -, h6⟩ := bind_eq_ok h5
   split at h6
   · rw [← ok_inj' h6]; right; dsimp only; decide
+  obtain ⟨cf0, -, h6⟩ := bind_eq_ok h6
+  obtain ⟨n6, -, h6⟩ := bind_eq_ok h6
+  obtain ⟨q0, -, h6⟩ := bind_eq_ok h6
+  obtain ⟨i0, cf1⟩ := q0
+  try simp only [uncurry_apply_pair] at h6
   obtain ⟨nst, -, h6⟩ := bind_eq_ok h6
   obtain ⟨s, hs, h7⟩ := bind_eq_ok h6
   cases s with
   | inl e => simp only at h7; rw [← ok_inj' h7]; right; exact loop_inl _ e hs
   | inr y =>
-    obtain ⟨i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1⟩ := y
+    obtain ⟨i1, vg2, sc1, sx1, tc1, tx1, cf2, tchain1, schain1⟩ := y
     simp only at h7
     obtain ⟨sx2, -, h8⟩ := bind_eq_ok h7
     obtain ⟨q9, -, h9⟩ := bind_eq_ok h8
@@ -1960,8 +2079,7 @@ theorem replay_code {g : ValGraph} {src : Func} {si : FnInfo} {tgt : Func} {ti :
     obtain ⟨t59, -, h12⟩ := bind_eq_ok h11
     split at h12
     · rw [← ok_inj' h12]; right; dsimp only; decide
-    obtain ⟨fs, -, h13⟩ := bind_eq_ok h12
-    obtain ⟨q14, -, h14⟩ := bind_eq_ok h13
+    obtain ⟨q14, -, h14⟩ := bind_eq_ok h12
     obtain ⟨t62, vg4⟩ := q14
     try simp only [uncurry_apply_pair] at h14
     rw [← ok_inj' h14]
@@ -1975,8 +2093,8 @@ theorem replay_ext {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     (CT : TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val) {g g' : ValGraph}
     {p : PairCert} (h : replay_pair g src si tgt ti cert p = ok (0#i32, g')) (hg : GPre cert g) :
     vg_extends g g' ∧ GPre cert g' := by
-  obtain ⟨hsb0, -, htb0, -, -, -, nst, i1, vg2, sc1, sx1, tc1, tx1, tchain1, schain1, hloop, sx2, tx2, vg3, Bs1, Bt1,
-    nsi, nti, fs, hsx2, hq9, hBs1, hnsi, hsxn, hBt1, hnti, htxn, hfs, hce⟩ := replay_pair_dec h
+  obtain ⟨hsb0, -, htb0, -, -, -, cf0, n6, i0, cf1, -, -, -, nst, i1, vg2, sc1, sx1, tc1, tx1, cf2, tchain1, schain1,
+    hloop, sx2, tx2, vg3, Bs1, Bt1, nsi, nti, hsx2, hq9, hBs1, hnsi, hsxn, hBt1, hnti, htxn, hce⟩ := replay_pair_dec h
   obtain ⟨e2, hg2, ⟨hsc1, hsx1, htc1, htx1⟩, -⟩ :=
     loop_sim CS CT p.steps _ _ hloop hg ⟨hsb0, by simp, htb0, by simp⟩ _ rfl
   obtain ⟨e3, d3, -⟩ := skip_tgt_pure_sound hq9 htx1 hg2.1 hg2.2.2.1
@@ -2061,16 +2179,6 @@ theorem pairs_loop {G : ValGraph} {src tgt : Func} {cert : Cert} {si ti : FnInfo
     rw [List.getElem?_eq_none (by omega)] at hp
     cases hp
 
-theorem condAgree_restrict {W : Type} {vg vg' : ValGraph} (hp : vg_extends vg vg') {env : SymEnv}
-    {vids : List Std.I32} {o : WorldOracle W} {regs : Nat → BitVec 64} {t : Term}
-    (h : CondAgree vg' env vids o regs t) : CondAgree vg env vids o regs t := by
-  cases t with
-  | Jnz c s1 s2 =>
-    unfold CondAgree AtomAgree at h ⊢
-    obtain ⟨hs, ha⟩ := h
-    exact ⟨hs, fun t ht v hv hval => by rw [ha t ht v hv (extends_valid hp hval), extends_evI hp env hval]⟩
-  | _ => trivial
-
 theorem factOK_restrict {vg vg' : ValGraph} (hp : vg_extends vg vg') {env : SymEnv} {fa : Fact}
     (hv : Valid vg fa.vid) (h : FactOK vg' env fa) : FactOK vg env fa := by
   obtain ⟨-, h1, h2⟩ := h
@@ -2092,7 +2200,7 @@ replayed in it, and the first pair at the two entries. -/
 theorem cert_ctx {src tgt : Func} {cert : Cert} (h : cert_fail_code src tgt cert = ok 0#i32) :
     ∃ si ti G, SrcCtx G src si cert.svid.val cert.facts.val cert.savail ∧
       TgtCtx G tgt ti cert.tvid.val cert.tavail cert.bm_t.val cert.bm_s.val ∧ PairsOK G src tgt cert si ti ∧
-      ∃ p, cert.pairs.val[0]? = some p ∧ p.sb = 0#i32 ∧ p.tb = 0#i32 := by
+      ∃ p, cert.pairs.val[0]? = some p ∧ p.sb = 0#i32 ∧ p.tb = 0#i32 ∧ p.entry.val = [] := by
   unfold cert_fail_code at h
   obtain ⟨w1, hw1, h⟩ := bind_eq_ok h
   obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
@@ -2188,11 +2296,19 @@ theorem cert_ctx {src tgt : Func} {cert : Cert} (h : cert_fail_code src tgt cert
   obtain ⟨n18, hn18, h⟩ := bind_eq_ok h
   obtain ⟨t20, ht20, h⟩ := bind_eq_ok h
   obtain ⟨t22, ht22, h⟩ := bind_eq_ok h
-  cases t22 with
+  obtain ⟨t25, ht25, h⟩ := bind_eq_ok h
+  cases t25 with
   | true => simp only [↓reduceIte] at h; exact absurd (ok_inj' h) (by decide)
   | false => ?_
   simp only [Bool.false_eq_true, ↓reduceIte] at h
-  have hp0 : ∃ p, cert.pairs.val[0]? = some p ∧ p.sb = 0#i32 ∧ p.tb = 0#i32 := by
+  have hp0 : ∃ p, cert.pairs.val[0]? = some p ∧ p.sb = 0#i32 ∧ p.tb = 0#i32 ∧ p.entry.val = [] := by
+    cases t22 with
+    | true => simp only [↓reduceIte] at ht25; cases ok_inj' ht25
+    | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at ht25
+    obtain ⟨pc, hpc, ht25⟩ := bind_eq_ok ht25
+    obtain ⟨ne, hne, ht25⟩ := bind_eq_ok ht25
+    have h25 := ok_inj' ht25
     cases t20 with
     | true => simp only [↓reduceIte] at ht22; cases ok_inj' ht22
     | false =>
@@ -2206,10 +2322,17 @@ theorem cert_ctx {src tgt : Func} {cert : Cert} (h : cert_fail_code src tgt cert
       rw [hpa] at hpb
       have epb := ok_inj' hpb
       subst epb
+      rw [hpa] at hpc
+      have epc := ok_inj' hpc
+      subst epc
       obtain ⟨-, hl, hv⟩ := arr_get_ok hpa
       have hg := List.getElem?_eq_getElem hl
       rw [hv] at hg
-      exact ⟨pa, by simpa using hg, by simpa using h20, by simpa using h22⟩
+      obtain ⟨hne1, -⟩ := arr_length_ok hne
+      have hne0 : ne = 0#i32 := by simpa using h25
+      have hnv : ne.val = 0 := by rw [hne0]; simp
+      exact ⟨pa, by simpa using hg, by simpa using h20, by simpa using h22,
+        List.eq_nil_of_length_eq_zero (by omega)⟩
   -- the contexts, in any DAG extending `vg3`
   have hb0 : 0 ≤ si.nb.val := by rw [IS.nb]; omega
   have mkCtx : ∀ G, vg_extends vg3 G → ValGraphDAG G →
@@ -2305,7 +2428,7 @@ theorem verify_cert_sound {W : Type} (src tgt : Func) (cert : Cert) (oracle : Wo
   obtain ⟨c, hc, hv⟩ := bind_eq_ok hv
   have hc0 : c = 0#i32 := (i32_beq_iff _ _).1 (ok_inj' hv)
   subst hc0
-  obtain ⟨si, ti, G, CS, CT, hpairs, p, hp, hpsb, hptb⟩ := cert_ctx hc
+  obtain ⟨si, ti, G, CS, CT, hpairs, p, hp, hpsb, hptb, hpe⟩ := cert_ctx hc
   cases fuel with
   | zero => simp [evalFunc, evalFrom] at hsrc
   | succ N =>
@@ -2327,6 +2450,7 @@ theorem verify_cert_sound {W : Type} (src tgt : Func) (cert : Cert) (oracle : Wo
     obtain ⟨m, hm⟩ := pair_sim CS CT hpairs oracle args res N 0 p _ s0 s0 Bs Bt hp
       (by rw [hpsb]; decide) (by rw [hptb]; decide) (by rw [hsb]; exact hin) (by rw [hsb]; exact hhist)
       (by rw [hsb]; exact hrun) (by rw [htb]; exact htin) rfl ⟨rfl, fun _ _ => rfl⟩
+      (fun fa hfa => by rw [hpe] at hfa; cases hfa)
     rw [htb] at hm
     refine ⟨m + 1, ?_⟩
     unfold evalFunc

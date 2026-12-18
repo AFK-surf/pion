@@ -46,6 +46,7 @@ def effCls : Inst → Cls
   | .Load _ c _ _ _ => c
   | .Call _ c _ _ _ => c
   | .Store _ _ _ => .L
+  | .Sel _ c _ _ _ => c
 
 /-- Instructions whose value may be a leaf `SEffect` of the value graph. -/
 def LeafInst : Inst → Prop
@@ -68,6 +69,9 @@ def PureDef (G : ValGraph) (vids : List Std.I32) (inst : Inst) (v : Std.I32) : P
   | .Bin _ c op a b => AtomKnown G vids a ∧ AtomKnown G vids b ∧
       ∀ env, evalBin c op (maskC (binArgCls op c 0) (atomSem G env vids a))
         (maskC (binArgCls op c 1) (atomSem G env vids b)) = some (evI G env v)
+  | .Sel _ c cond t e => AtomKnown G vids cond ∧ AtomKnown G vids t ∧ AtomKnown G vids e ∧
+      ∀ env, evI G env v = if maskC .W (atomSem G env vids cond) ≠ 0 then maskC c (atomSem G env vids t)
+        else maskC c (atomSem G env vids e)
   | _ => False
 
 theorem pureDef_extends {G G' : ValGraph} (hp : vg_extends G G') {vids : List Std.I32} {inst : Inst}
@@ -80,6 +84,10 @@ theorem pureDef_extends {G G' : ValGraph} (hp : vg_extends G G') {vids : List St
   | Bin d c op a b =>
     refine ⟨atomKnown_extends hp h.1, atomKnown_extends hp h.2.1, fun env => ?_⟩
     rw [extends_evI hp env hv, atomSem_extends hp h.1, atomSem_extends hp h.2.1]; exact h.2.2 env
+  | Sel d c cond t e =>
+    refine ⟨atomKnown_extends hp h.1, atomKnown_extends hp h.2.1, atomKnown_extends hp h.2.2.1, fun env => ?_⟩
+    rw [extends_evI hp env hv, atomSem_extends hp h.1, atomSem_extends hp h.2.1, atomSem_extends hp h.2.2.1]
+    exact h.2.2.2 env
   | _ => exact h
 
 theorem vg_canon_un_invalid {vg : ValGraph} {cls : Cls} {op : UnOp} {a : Std.I32}
@@ -100,6 +108,55 @@ theorem vg_canon_bin_invalid {vg : ValGraph} {cls : Cls} {op : BinOp} {a b : Std
     {p : Std.I32 × ValGraph} (h : vg_canon_bin vg cls op a b = ok p) (hv : ¬ (Valid vg a ∧ Valid vg b)) :
     p = ((-1)#i32, vg) := by
   rw [vg_canon_bin] at h
+  obtain ⟨t, ht, h⟩ := bind_eq_ok h
+  obtain ⟨ht1, -⟩ := vg_valid_ok ht
+  obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
+  have h2 : t2 = true := by
+    cases t
+    · cases ok_inj' ht2; rfl
+    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ht2
+      obtain ⟨t1, ht1', ht2⟩ := bind_eq_ok ht2
+      obtain ⟨ht11, -⟩ := vg_valid_ok ht1'
+      cases ok_inj' ht2
+      cases t1
+      · rfl
+      · exact absurd ⟨ht1.1 rfl, ht11.1 rfl⟩ hv
+  subst h2
+  simp only [↓reduceIte] at h
+  exact (ok_inj' h).symm
+
+theorem vg_canon_sel_invalid {vg : ValGraph} {cls : Cls} {c t e : Std.I32}
+    {p : Std.I32 × ValGraph} (h : vg_canon_sel vg cls c t e = ok p)
+    (hv : ¬ (Valid vg c ∧ Valid vg t ∧ Valid vg e)) : p = ((-1)#i32, vg) := by
+  unfold vg_canon_sel at h
+  obtain ⟨t1, ht1, h⟩ := bind_eq_ok h
+  obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
+  obtain ⟨t4, ht4, h⟩ := bind_eq_ok h
+  have h4 : t4 = true := by
+    by_contra hn
+    have hn' : t4 = false := by simpa using hn
+    subst hn'
+    apply hv
+    split at ht4
+    · cases ok_inj' ht4
+    rename_i h2
+    obtain ⟨t3, ht3, ht4⟩ := bind_eq_ok ht4
+    have h3 : t3 = true := by cases t3 <;> simp_all
+    split at ht2
+    · cases ok_inj' ht2; simp_all
+    rename_i h1
+    obtain ⟨t1', ht1', ht2⟩ := bind_eq_ok ht2
+    have h1' : t1' = true := by cases t1' <;> simp_all
+    have h1t : t1 = true := by cases t1 <;> simp_all
+    exact ⟨(vg_valid_ok ht1).1.1 h1t, (vg_valid_ok ht1').1.1 h1', (vg_valid_ok ht3).1.1 h3⟩
+  subst h4
+  simp only [↓reduceIte] at h
+  exact (ok_inj' h).symm
+
+theorem vg_canon_bin_inst_invalid {vg : ValGraph} {cls : Cls} {op : BinOp} {a b : Std.I32}
+    {p : Std.I32 × ValGraph} (h : vg_canon_bin_inst vg cls op a b = ok p) (hv : ¬ (Valid vg a ∧ Valid vg b)) :
+    p = ((-1)#i32, vg) := by
+  rw [vg_canon_bin_inst] at h
   obtain ⟨t, ht, h⟩ := bind_eq_ok h
   obtain ⟨ht1, -⟩ := vg_valid_ok ht
   obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
@@ -200,7 +257,7 @@ theorem eval_inst_sound {vg : ValGraph} {vids : Pion.Array Std.I32} {inst : Inst
           unfold BinArgOK
           cases op <;> simp [isCmp, isShift, binArgCls] at ca' cb ⊢ <;>
             first | exact ⟨ca', cb⟩ | exact ca'
-        obtain ⟨e7, d7, v7, -, val7⟩ := vg_canon_bin_sound (pair_ok h) d5 (extends_valid e5 va) vb hok
+        obtain ⟨e7, d7, v7, -, val7⟩ := vg_canon_bin_inst_sound (pair_ok h) d5 (extends_valid e5 va) vb hok
         have hsafe : ∀ env, evalBin c op (evI vg5 env av) (evI vg5 env bv) ≠ none := by
           intro env
           cases htr : trapOp op
@@ -222,7 +279,46 @@ theorem eval_inst_sound {vg : ValGraph} {vids : Pion.Array Std.I32} {inst : Inst
             atomSem_extends (vg_extends_trans e5 e7) (fun t ht => hkb t ht)]
           exact hw
       · have hinv : ¬ (Valid vg5 av ∧ Valid vg5 bv) := fun hc => hab ⟨hc.1.1, hc.2.1⟩
-        exact hneg vg5 (vg_extends_trans e4 e5) d5 (vg_canon_bin_invalid (pair_ok h) hinv)
+        exact hneg vg5 (vg_extends_trans e4 e5) d5 (vg_canon_bin_inst_invalid (pair_ok h) hinv)
+  | Sel d c cond t e =>
+    simp only at h
+    obtain ⟨q1, hq1, h⟩ := bind_eq_ok h
+    obtain ⟨cv, vg8⟩ := q1
+    try simp only [uncurry_apply_pair] at h
+    obtain ⟨q2, hq2, h⟩ := bind_eq_ok h
+    obtain ⟨tv, vg9⟩ := q2
+    try simp only [uncurry_apply_pair] at h
+    obtain ⟨q3, hq3, h⟩ := bind_eq_ok h
+    obtain ⟨ev, vg10⟩ := q3
+    try simp only [uncurry_apply_pair] at h
+    obtain ⟨e8, d8, h8⟩ := atom_use_sound hq1 hd hv
+    obtain ⟨e9, d9, h9⟩ := atom_use_sound hq2 d8 (vidsOK_extends e8 hv)
+    obtain ⟨e10, d10, h10⟩ := atom_use_sound hq3 d9 (vidsOK_extends (vg_extends_trans e8 e9) hv)
+    dsimp only at e8 d8 h8 e9 d9 h9 e10 d10 h10
+    by_cases hall : 0 ≤ cv.val ∧ 0 ≤ tv.val ∧ 0 ≤ ev.val
+    · obtain ⟨vc, cc, hkc, valc⟩ := h8 hall.1
+      obtain ⟨vt, ct, hkt, valt⟩ := h9 hall.2.1
+      obtain ⟨ve, ce, hke, vale⟩ := h10 hall.2.2
+      have e910 := vg_extends_trans e9 e10
+      obtain ⟨e11, d11, v11, -, val11⟩ := vg_canon_sel_sound (pair_ok h) d10 (extends_valid e910 vc)
+        (by rw [extends_clsOf e910 vc]; exact cc) (extends_valid e10 vt)
+        (by rw [extends_clsOf e10 vt]; exact ct) ve ce
+      have hkc' : AtomKnown vg vids.val cond := fun x hx => hkc x hx
+      have hkt' : AtomKnown vg8 vids.val t := fun x hx => hkt x hx
+      have hke' : AtomKnown vg9 vids.val e := fun x hx => hke x hx
+      have eA : vg_extends vg p.2 := vg_extends_trans e8 (vg_extends_trans e910 e11)
+      have eB : vg_extends vg8 p.2 := vg_extends_trans e910 e11
+      have eC : vg_extends vg9 p.2 := vg_extends_trans e10 e11
+      refine ⟨eA, d11, fun _ => ⟨v11, Or.inl ⟨atomKnown_extends eA hkc', atomKnown_extends eB hkt',
+        atomKnown_extends eC hke', fun env => ?_⟩⟩⟩
+      rw [val11 env]
+      simp only
+      rw [extends_evI e910 env vc, valc env, extends_evI e10 env vt, valt env, vale env,
+        atomSem_extends eA hkc', atomSem_extends eB hkt', atomSem_extends eC hke']
+    · have hinv : ¬ (Valid vg10 cv ∧ Valid vg10 tv ∧ Valid vg10 ev) :=
+        fun hc => hall ⟨hc.1.1, hc.2.1.1, hc.2.2.1⟩
+      exact hneg vg10 (vg_extends_trans e8 (vg_extends_trans e9 e10)) d10
+        (vg_canon_sel_invalid (pair_ok h) hinv)
   | Load d c w sg a =>
     simp only at h
     split at h
@@ -258,6 +354,8 @@ def OpsAgree {W : Type} (G : ValGraph) (env : SymEnv) (vids : List Std.I32) (o :
   | .Store _ v a => AtomAgree G env vids o regs v ∧ AtomAgree G env vids o regs a
   | .Call _ _ _ c args => AtomAgree G env vids o regs c ∧ ∀ x ∈ args.val, AtomAgree G env vids o regs x.arg
   | .Alloc _ _ _ => True
+  | .Sel _ _ c t e => AtomAgree G env vids o regs c ∧ AtomAgree G env vids o regs t ∧
+      AtomAgree G env vids o regs e
 
 theorem atomVal_eq {W : Type} {G : ValGraph} {vids : List Std.I32} {a : Atom} {env : SymEnv}
     {o : WorldOracle W} {regs : Nat → BitVec 64} (hk : AtomKnown G vids a)
@@ -290,6 +388,9 @@ theorem pureDef_exec {W : Type} {G : ValGraph} {vids : List Std.I32} {inst : Ins
     simp only [execInst, instDst]
     rw [atomVal_eq h.1 hops.1, atomVal_eq h.2.1 hops.2, h.2.2 env]
     rfl
+  | Sel d c cond t e =>
+    simp only [execInst, instDst, selVal]
+    rw [atomVal_eq h.1 hops.1, atomVal_eq h.2.1 hops.2.1, atomVal_eq h.2.2.1 hops.2.2, h.2.2.2 env]
   | _ => exact absurd h (by simp [PureDef])
 
 /-! ## `vids_ok` -/
@@ -361,6 +462,7 @@ def TgtChecked : Inst → Prop
   | .Par _ _ _ => True
   | .Un _ _ _ _ => True
   | .Bin _ _ op _ _ => trapOp op = false
+  | .Sel _ _ _ _ _ => True
   | _ => False
 
 theorem tgt_effect_c_false {vg : ValGraph} {tvid : Pion.Array Std.I32} {inst : Inst}
@@ -371,6 +473,7 @@ theorem tgt_effect_c_false {vg : ValGraph} {tvid : Pion.Array Std.I32} {inst : I
   | Bin d c op a b =>
     simp only [TgtChecked] at hc
     simp [tgt_effect_c, is_trapping_binop_spec, hc]
+  | Sel _ _ _ _ _ => rfl
   | _ => exact absurd hc (by simp [TgtChecked])
 
 theorem check_tgt_defs_sound {vg : ValGraph} {f : Func} {info : FnInfo} {tvid : Pion.Array Std.I32}
@@ -1281,33 +1384,40 @@ theorem sole_pred_sound {f : Func} {p r : Std.I32} (h : sole_pred f p = ok r) (h
     rw [hx] at hcnt hfnd
     exact ⟨hcnt, fun h => by obtain ⟨a, b, c⟩ := hfnd h; exact ⟨a, by omega, c⟩⟩
 
-/-! ## Phis selecting 0/1 by a branch -/
+/-! ## Phis selecting by a branch -/
 
-/-- `v` is the 0/1 value phi `P` of block `b` takes: its arm from `p1` is `1`, from `p0` is `0`,
-and `p1`, `p0` are the two arms of the only `jnz cond` naming them. -/
+/-- How the arm from `q` of a phi of block `b` leaves the branch of block `d` by its successor
+`s`: `q` is `d` itself and `s` is `b`, or `q` is `s` and `d` is the only block naming `q` as a
+successor. -/
+def ArmVia (f : Func) (d b q s : Std.I32) : Prop :=
+  (q = d ∧ s = b) ∨
+    (q ≠ d ∧ s = q ∧ ∀ y (By : Block), f.blocks.val[y]? = some By → q ∈ termSuccs By.term → y = d.val.toNat)
+
+/-- `v` is the value phi `P` of block `b` takes: its arm from `q1` (`a1`) when the `jnz cond, s1, s0`
+ending block `d` takes `s1`, its arm from `q0` (`a0`) when it takes `s0` (`phi_select`). -/
 def SelOK (G : ValGraph) (f : Func) (vids : List Std.I32) (b : Std.I32) (P : Phi) (v : Std.I32) : Prop :=
-  ∃ (p1 p0 d : Std.I32) (cond : Atom), p1 ≠ p0 ∧
-    (∀ a ∈ P.arms.val,
-      (a.pred = p1 ∧ AtomKnown G vids a.value ∧ ∀ env, maskC P.cls (atomSem G env vids a.value) = 1) ∨
-      (a.pred = p0 ∧ AtomKnown G vids a.value ∧ ∀ env, maskC P.cls (atomSem G env vids a.value) = 0)) ∧
-    0 ≤ d.val ∧
-    (∀ y (By : Block), f.blocks.val[y]? = some By → p1 ∈ termSuccs By.term → y = d.val.toNat) ∧
-    (∀ y (By : Block), f.blocks.val[y]? = some By → p0 ∈ termSuccs By.term → y = d.val.toNat) ∧
-    (∃ Bd, f.blocks.val[d.val.toNat]? = some Bd ∧ Bd.term = .Jnz cond p1 p0) ∧
-    AtomKnown G vids cond ∧ Valid G v ∧
-    (∀ env, evI G env v = if maskC .W (atomSem G env vids cond) = 0 then 0 else 1) ∧
-    (∀ x, (x = b ∨ x = p1 ∨ x = p0) → ∀ env env', AgreeExcept x env env' → evI G env' v = evI G env v)
+  ∃ (q1 q0 d s1 s0 : Std.I32) (cond a1 a0 : Atom) (Bd : Block), q1 ≠ q0 ∧
+    (∀ a ∈ P.arms.val, (a.pred = q1 ∧ a.value = a1) ∨ (a.pred = q0 ∧ a.value = a0)) ∧
+    AtomKnown G vids a1 ∧ AtomKnown G vids a0 ∧ AtomKnown G vids cond ∧ Valid G v ∧ 0 ≤ d.val ∧
+    f.blocks.val[d.val.toNat]? = some Bd ∧ Bd.term = .Jnz cond s1 s0 ∧ s1 ≠ s0 ∧
+    ArmVia f d b q1 s1 ∧ ArmVia f d b q0 s0 ∧
+    (∀ env, evI G env v = if maskC .W (atomSem G env vids cond) = 0 then maskC P.cls (atomSem G env vids a0)
+      else maskC P.cls (atomSem G env vids a1)) ∧
+    (∀ env env', AgreeExcept b env env' → evI G env' v = evI G env v) ∧
+    (∀ q, (q = q1 ∨ q = q0) → q ≠ d → ∀ env env', AgreeExcept q env env' →
+      maskC .W (atomSem G env' vids cond) = maskC .W (atomSem G env vids cond))
 
 theorem selOK_extends {G G' : ValGraph} (hp : vg_extends G G') {f : Func} {vids : List Std.I32}
     {b : Std.I32} {P : Phi} {v : Std.I32} (h : SelOK G f vids b P v) : SelOK G' f vids b P v := by
-  obtain ⟨p1, p0, d, cond, hne, harms, hd0, hs1, hs0, hBd, hk, hv, hval, hst⟩ := h
-  refine ⟨p1, p0, d, cond, hne, fun a ha => ?_, hd0, hs1, hs0, hBd, atomKnown_extends hp hk,
-    extends_valid hp hv, fun env => ?_, fun x hx env env' he => ?_⟩
-  · rcases harms a ha with ⟨h1, h2, h3⟩ | ⟨h1, h2, h3⟩
-    · exact Or.inl ⟨h1, atomKnown_extends hp h2, fun env => by rw [atomSem_extends hp h2]; exact h3 env⟩
-    · exact Or.inr ⟨h1, atomKnown_extends hp h2, fun env => by rw [atomSem_extends hp h2]; exact h3 env⟩
-  · rw [extends_evI hp env hv, atomSem_extends hp hk]; exact hval env
-  · rw [extends_evI hp env hv, extends_evI hp env' hv]; exact hst x hx env env' he
+  obtain ⟨q1, q0, d, s1, s0, cond, a1, a0, Bd, hne, harms, hk1, hk0, hkc, hv, hd0, hBd, hterm, hs, hv1,
+    hv0, hval, hst, hcs⟩ := h
+  refine ⟨q1, q0, d, s1, s0, cond, a1, a0, Bd, hne, harms, atomKnown_extends hp hk1, atomKnown_extends hp hk0,
+    atomKnown_extends hp hkc, extends_valid hp hv, hd0, hBd, hterm, hs, hv1, hv0, fun env => ?_,
+    fun env env' he => ?_, fun q hq hqd env env' he => ?_⟩
+  · rw [extends_evI hp env hv, atomSem_extends hp hkc, atomSem_extends hp hk1, atomSem_extends hp hk0]
+    exact hval env
+  · rw [extends_evI hp env hv, extends_evI hp env' hv]; exact hst env env' he
+  · rw [atomSem_extends hp hkc, atomSem_extends hp hkc]; exact hcs q hq hqd env env' he
 
 theorem maskC_small (c : Cls) (x : BitVec 64) (h : x.toNat < 2 ^ 32) : maskC c x = x := by
   cases c
@@ -1316,13 +1426,64 @@ theorem maskC_small (c : Cls) (x : BitVec 64) (h : x.toNat < 2 ^ 32) : maskC c x
 
 def env0 : SymEnv := ⟨fun _ _ => 0, fun _ _ _ => 0, fun _ _ _ => 0, fun _ => 0⟩
 
-/-- An arm of phi `P` whose value is the constant `x`. -/
-def ArmConst (G : ValGraph) (vids : List Std.I32) (P : Phi) (x : BitVec 64) (a : PhiArm) : Prop :=
-  AtomKnown G vids a.value ∧ ∀ env, maskC P.cls (atomSem G env vids a.value) = x
+/-- `arm_branch f q b = d` (`d ≥ 0`): `q` branches to `b` (and is `d`), or jumps to `b` with `d`
+its only predecessor. -/
+theorem arm_branch_sound {f : Func} {q b d : Std.I32} (h : arm_branch f q b = ok d) (hd : 0 ≤ d.val) :
+    ∃ Bq, f.blocks.val[q.val.toNat]? = some Bq ∧ 0 ≤ q.val ∧
+      ((d = q ∧ ∃ c s1 s2, Bq.term = .Jnz c s1 s2 ∧ (s1 = b ∨ s2 = b)) ∨
+       (Bq.term = .Jmp b ∧ ∀ y (By : Block), f.blocks.val[y]? = some By → q ∈ termSuccs By.term →
+          y = d.val.toNat)) := by
+  unfold arm_branch at h
+  obtain ⟨Bq, hBq, h1⟩ := bind_eq_ok h
+  obtain ⟨hq0, hql, hqv⟩ := arr_get_ok hBq
+  have hBqb : f.blocks.val[q.val.toNat]? = some Bq := by rw [List.getElem?_eq_getElem hql, hqv]
+  refine ⟨Bq, hBqb, hq0, ?_⟩
+  try simp only at h1
+  cases hT : Bq.term with
+  | Jmp s =>
+    rw [hT] at h1
+    simp only at h1
+    split at h1
+    · rename_i hsb
+      subst hsb
+      right
+      exact ⟨rfl, (sole_pred_sound (bind_id_ok h1) hd).2.2⟩
+    · cases ok_inj' h1; simp at hd
+  | Jnz c s1 s2 =>
+    rw [hT] at h1
+    simp only at h1
+    have e := ok_inj' h1
+    split at e
+    · rename_i hs
+      subst e
+      left
+      simp only [Bool.or_eq_true, beq_iff_eq] at hs
+      exact ⟨rfl, c, s1, s2, rfl, hs⟩
+    · subst e; simp at hd
+  | Ret _ _ _ => rw [hT] at h1; simp only at h1; cases ok_inj' h1; simp at hd
+  | Hlt => rw [hT] at h1; simp only at h1; cases ok_inj' h1; simp at hd
 
-theorem armConst_extends {G G' : ValGraph} (hp : vg_extends G G') {vids : List Std.I32} {P : Phi}
-    {x : BitVec 64} {a : PhiArm} (h : ArmConst G vids P x a) : ArmConst G' vids P x a :=
-  ⟨atomKnown_extends hp h.1, fun env => by rw [atomSem_extends hp h.1]; exact h.2 env⟩
+/-- `ArmVia` from what `phi_select` checks: the arm from `q` reached `b` from `d` (`arm_branch`),
+and leaves `d` by `s`, which is `b` when `q = d`, else `q`. -/
+theorem armVia_of {f : Func} {q b d s : Std.I32} (h : arm_branch f q b = ok d) (hd : 0 ≤ d.val)
+    (hs : s = if q = d then b else q) : ArmVia f d b q s := by
+  obtain ⟨Bq, hBq, hq0, hcase⟩ := arm_branch_sound h hd
+  by_cases hqd : q = d
+  · left; exact ⟨hqd, by rw [hs, if_pos hqd]⟩
+  · right
+    refine ⟨hqd, by rw [hs, if_neg hqd], ?_⟩
+    rcases hcase with ⟨hdq, -⟩ | ⟨-, hsole⟩
+    · exact absurd hdq.symm hqd
+    · exact hsole
+
+theorem bool_pair {α : Type} [BEq α] [LawfulBEq α] {x y z w : α}
+    (h : ¬ ((!((x == y) && (z == w))) = true)) : x = y ∧ z = w := by
+  have e : ((x == y) && (z == w)) = true := by
+    cases hb : ((x == y) && (z == w))
+    · rw [hb] at h; exact absurd rfl h
+    · rfl
+  simp only [Bool.and_eq_true, beq_iff_eq] at e
+  exact e
 
 theorem phi_select_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} {b k : Std.I32}
     {q : Std.I32 × ValGraph} (h : phi_select vg f vids b k = ok q) (hd : ValGraphDAG vg)
@@ -1330,6 +1491,14 @@ theorem phi_select_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} 
     vg_extends vg q.2 ∧ ValGraphDAG q.2 ∧
       (0 ≤ q.1.val → ∃ B P, f.blocks.val[b.val.toNat]? = some B ∧ B.phis.val[k.val.toNat]? = some P ∧
         SelOK q.2 f vids.val b P q.1) := by
+  -- results that give up
+  have fail : ∀ g (r : Std.I32), vg_extends vg g → ValGraphDAG g → r.val < 0 → (r, g) = q →
+      vg_extends vg q.2 ∧ ValGraphDAG q.2 ∧ (0 ≤ q.1.val → ∃ B P, f.blocks.val[b.val.toNat]? = some B ∧
+        B.phis.val[k.val.toNat]? = some P ∧ SelOK q.2 f vids.val b P q.1) := by
+    rintro g r eg dg hr rfl
+    exact ⟨eg, dg, fun h0 => absurd h0 (by simp only; omega)⟩
+  have hm1 : ((-1)#i32 : Std.I32).val < 0 := by decide
+  have hm2 : ((-2)#i32 : Std.I32).val < 0 := by decide
   unfold phi_select at h
   obtain ⟨B, hB, h⟩ := bind_eq_ok h
   obtain ⟨_, hBl, hBv⟩ := arr_get_ok hB
@@ -1340,270 +1509,235 @@ theorem phi_select_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} 
   obtain ⟨n, hn, h⟩ := bind_eq_ok h
   obtain ⟨hn1, hn2⟩ := arr_length_ok hn
   split at h
-  · cases ok_inj' h; exact ⟨vg_extends_refl _, hd, fun h => by simp at h⟩
+  · exact fail vg _ (vg_extends_refl _) hd hm1 (ok_inj' h)
   rename_i hn2'
   have hlen2 : P.arms.val.length = 2 := by
     have : n = 2#i32 := i32_ext (by simpa using hn2')
     subst this; simp at hn1; omega
-  obtain ⟨B3, hB3, h⟩ := bind_eq_ok h
-  rw [hB] at hB3; cases ok_inj' hB3
-  obtain ⟨P3, hP3, h⟩ := bind_eq_ok h
-  rw [hP] at hP3; cases ok_inj' hP3
-  obtain ⟨s, hs, h⟩ := bind_eq_ok h
-  unfold phi_select_loop0 at hs
-  have key := loop_ok_inv (fun (x : Std.I32 × ValGraph × Std.I32 × Std.I32) =>
-      match x with | (j, vg, p1, p0) => phi_select_loop0.body f b k vids P.cls j vg p1 p0)
-    (fun x => 0 ≤ x.1.val ∧ x.1.val ≤ 2 ∧ vg_extends vg x.2.1 ∧ ValGraphDAG x.2.1 ∧
-      (0 ≤ x.2.2.1.val → ∃ a ∈ P.arms.val, a.pred = x.2.2.1 ∧ ArmConst x.2.1 vids.val P 1 a) ∧
-      (0 ≤ x.2.2.2.val → ∃ a ∈ P.arms.val, a.pred = x.2.2.2 ∧ ArmConst x.2.1 vids.val P 0 a))
-    (fun r => match r with
-      | .inl e => vg_extends vg e.2 ∧ ValGraphDAG e.2 ∧ e.1 = (-2)#i32
-      | .inr y => vg_extends vg y.2.1 ∧ ValGraphDAG y.2.1 ∧
-          (0 ≤ y.2.2.1.val → ∃ a ∈ P.arms.val, a.pred = y.2.2.1 ∧ ArmConst y.2.1 vids.val P 1 a) ∧
-          (0 ≤ y.2.2.2.val → ∃ a ∈ P.arms.val, a.pred = y.2.2.2 ∧ ArmConst y.2.1 vids.val P 0 a))
-    ?_ _ _ hs ⟨by simp, by simp, vg_extends_refl _, hd, fun h => by simp at h, fun h => by simp at h⟩
+  -- the repeated lookups of `B` and `P`
+  simp only [hB, hP, bind_ok] at h
+  obtain ⟨A0, hA0, h⟩ := bind_eq_ok h
+  obtain ⟨_, hA0l, hA0v⟩ := arr_get_ok hA0
+  try simp only [hB, hP, bind_ok] at h
+  obtain ⟨A1, hA1, h⟩ := bind_eq_ok h
+  obtain ⟨_, hA1l, hA1v⟩ := arr_get_ok hA1
+  try simp only [hB, hP, hA0, hA1, bind_ok] at h
+  have hA0m : A0 = P.arms.val[0]'(by omega) := by rw [← hA0v]; rfl
+  have hA1m : A1 = P.arms.val[1]'(by omega) := by rw [← hA1v]; rfl
+  have harms : ∀ a ∈ P.arms.val, a = A0 ∨ a = A1 := by
+    intro a ha
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem ha
+    have : j = 0 ∨ j = 1 := by omega
+    rcases this with rfl | rfl
+    · left; exact hA0m.symm
+    · right; exact hA1m.symm
+  split at h
+  · exact fail vg _ (vg_extends_refl _) hd hm1 (ok_inj' h)
+  rename_i hqab
+  obtain ⟨t17, ht17, h⟩ := bind_eq_ok h
+  obtain ⟨t19, ht19, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg _ (vg_extends_refl _) hd hm2 (ok_inj' h)
+  rename_i h19
+  have hk0 : t17 = true ∧ atom_known vids A1.value = ok true := by
+    split at ht19
+    · cases ok_inj' ht19; exact absurd rfl h19
+    · rename_i h17
+      obtain ⟨t18, ht18, ht19⟩ := bind_eq_ok ht19
+      cases ok_inj' ht19
+      have h18 : t18 = true := by
+        cases t18
+        · exact absurd rfl h19
+        · rfl
+      have h17' : t17 = true := by
+        cases t17
+        · exact absurd rfl h17
+        · rfl
+      exact ⟨h17', h18 ▸ ht18⟩
+  obtain ⟨h17t, hkb⟩ := hk0
+  rw [h17t] at ht17
+  obtain ⟨d, hdd, h⟩ := bind_eq_ok h
+  obtain ⟨t22, ht22, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg _ (vg_extends_refl _) hd hm1 (ok_inj' h)
+  rename_i h22
+  have hd0 : 0 ≤ d.val ∧ arm_branch f A1.pred b = ok d := by
+    split at ht22
+    · cases ok_inj' ht22; exact absurd rfl h22
+    · rename_i hdn
+      obtain ⟨d2, hd2, ht22⟩ := bind_eq_ok ht22
+      cases ok_inj' ht22
+      refine ⟨by simpa [i32_lt_iff] using hdn, ?_⟩
+      have : d = d2 := i32_ext (by simpa using h22)
+      rw [this]; exact hd2
+  obtain ⟨hd0, hdb⟩ := hd0
+  obtain ⟨Bd, hBd, h⟩ := bind_eq_ok h
+  obtain ⟨_, hBdl, hBdv⟩ := arr_get_ok hBd
+  have hBdd : f.blocks.val[d.val.toNat]? = some Bd := by rw [List.getElem?_eq_getElem hBdl, hBdv]
+  split at h
   rotate_left
-  · rintro ⟨jI, vgj, p1, p0⟩ c ⟨hj0, hj2, hej, hdj, h1, h0⟩ hc
-    try dsimp only at hj0 hj2 hej hdj h1 h0 hc
-    unfold phi_select_loop0.body at hc
-    split at hc
-    · rename_i hlt
-      have h2 : (2#i32 : Std.I32).val = 2 := by decide
-      have hlt' : jI.val < 2 := by simpa [i32_lt_iff, h2] using hlt
-      have hjs : (Pion.I32.add jI 1#i32).val = jI.val + 1 := i32_succ_val (n := 2#i32) (by simpa [i32_lt_iff] using hlt)
-      obtain ⟨B4, hB4, hc⟩ := bind_eq_ok hc
-      rw [hB] at hB4; cases ok_inj' hB4
-      obtain ⟨P4, hP4, hc⟩ := bind_eq_ok hc
-      rw [hP] at hP4; cases ok_inj' hP4
-      obtain ⟨A, hA, hc⟩ := bind_eq_ok hc
-      obtain ⟨_, hAl, hAv⟩ := arr_get_ok hA
-      have hAm : A ∈ P.arms.val := by rw [← hAv]; exact List.getElem_mem _
-      obtain ⟨B5, hB5, hc⟩ := bind_eq_ok hc
-      rw [hB] at hB5; cases ok_inj' hB5
-      obtain ⟨P5, hP5, hc⟩ := bind_eq_ok hc
-      rw [hP] at hP5; cases ok_inj' hP5
-      obtain ⟨A2, hA2, hc⟩ := bind_eq_ok hc
-      rw [hA] at hA2; cases ok_inj' hA2
-      obtain ⟨t11, ht11, hc⟩ := bind_eq_ok hc
-      split at hc
-      · rw [← ok_inj' hc]; exact ⟨hej, hdj, rfl⟩
-      rename_i ht11'
-      have ht11t : t11 = true := by simpa using ht11'
-      subst ht11t
-      obtain ⟨q1, hq1, hc⟩ := bind_eq_ok hc
-      obtain ⟨av, vg1⟩ := q1
-      try simp only [uncurry_apply_pair] at hc
-      have hvj : VidsOK vgj vids.val := vidsOK_extends hej hv
-      obtain ⟨e1, d1, h1u⟩ := atom_use_sound hq1 hdj hvj
-      dsimp only at e1 d1 h1u
-      have hav0 : 0 ≤ av.val := atom_use_valid hq1 hdj hvj (atom_known_true ht11)
-      obtain ⟨vav, -, vk, vs⟩ := h1u hav0
-      have hconst : ∀ (x : Std.U64), vg_is_const vg1 av x = ok true → ArmConst vg1 vids.val P x.bv A := by
-        intro x hx
-        obtain ⟨hcx, -⟩ := vg_is_const_true hx
-        refine ⟨atomKnown_extends e1 vk, fun env => ?_⟩
-        rw [atomSem_extends e1 vk, ← vs env]
-        exact constOf_evI d1 env hcx
-      obtain ⟨t14, ht14, hc⟩ := bind_eq_ok hc
-      obtain ⟨q2, hq2, hc⟩ := bind_eq_ok hc
-      obtain ⟨p11, p01⟩ := q2
-      rw [← ok_inj' hc]
-      dsimp only
-      refine ⟨by omega, by omega, vg_extends_trans hej e1, d1, ?_, ?_⟩
-      · intro hp
-        split at hq2
-        · rename_i h14
-          cases ok_inj' hq2
-          exact ⟨A, hAm, rfl, hconst _ (h14 ▸ ht14)⟩
-        · obtain ⟨t15, ht15, hq2⟩ := bind_eq_ok hq2
-          split at hq2
-          · cases ok_inj' hq2
-            obtain ⟨a, ha, hap, hac⟩ := h1 hp
-            exact ⟨a, ha, hap, armConst_extends e1 hac⟩
-          · cases ok_inj' hq2
-            obtain ⟨a, ha, hap, hac⟩ := h1 hp
-            exact ⟨a, ha, hap, armConst_extends e1 hac⟩
-      · intro hp
-        split at hq2
-        · cases ok_inj' hq2
-          obtain ⟨a, ha, hap, hac⟩ := h0 hp
-          exact ⟨a, ha, hap, armConst_extends e1 hac⟩
-        · obtain ⟨t15, ht15, hq2⟩ := bind_eq_ok hq2
-          split at hq2
-          · rename_i h15
-            cases ok_inj' hq2
-            exact ⟨A, hAm, rfl, hconst _ (h15 ▸ ht15)⟩
-          · cases ok_inj' hq2
-            obtain ⟨a, ha, hap, hac⟩ := h0 hp
-            exact ⟨a, ha, hap, armConst_extends e1 hac⟩
-    · rw [← ok_inj' hc]
-      exact ⟨hej, hdj, h1, h0⟩
-  cases s with
-  | inl e =>
+  · exact fail vg _ (vg_extends_refl _) hd hm1 (ok_inj' h)
+  rename_i cond s1 s2 hterm
+  split at h
+  · exact fail vg _ (vg_extends_refl _) hd hm1 (ok_inj' h)
+  rename_i hs12
+  obtain ⟨sw, hsw, h⟩ := bind_eq_ok h
+  generalize hsa : (if A0.pred = d then b else A0.pred) = sa at hsw
+  generalize hsb : (if A1.pred = d then b else A1.pred) = sb at hsw
+  -- the arm taken when the branch is true / false
+  have hsw' : ∀ r, sw = .inl r → r.1.val < 0 ∧ r.2 = vg := by
+    rintro r rfl
+    split at hsw
+    · split at hsw
+      · have := ok_inj' hsw; simp only [Sum.inl.injEq] at this; subst this; exact ⟨hm1, rfl⟩
+      · cases ok_inj' hsw
+    · cases ok_inj' hsw
+  cases sw with
+  | inl r =>
     simp only at h
-    rw [← ok_inj' h]
-    obtain ⟨e1, d1, he⟩ := key
-    exact ⟨e1, d1, fun hq => by rw [he] at hq; simp at hq⟩
+    obtain ⟨hr, hr2⟩ := hsw' r rfl
+    exact fail r.2 r.1 (by rw [hr2]; exact vg_extends_refl _) (by rw [hr2]; exact hd) hr (by rw [← ok_inj' h])
   | inr y =>
-    obtain ⟨j1, vg1, p1, p0⟩ := y
-    obtain ⟨e1, d1, hp1, hp0⟩ := key
-    dsimp only at hp1 hp0
-    try simp only at h
-    have fail : ∀ g, vg_extends vg1 g → ValGraphDAG g → ∀ (r : Std.I32), ok ((-1)#i32, g) = ok q →
-        vg_extends vg q.2 ∧ ValGraphDAG q.2 ∧ (0 ≤ q.1.val → ∃ B P, f.blocks.val[b.val.toNat]? = some B ∧
-          B.phis.val[k.val.toNat]? = some P ∧ SelOK q.2 f vids.val b P q.1) := by
-      intro g eg dg _ hq
-      rw [← ok_inj' hq]
-      exact ⟨vg_extends_trans e1 eg, dg, fun h => by simp at h⟩
-    split at h
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    rename_i hpp
-    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or, not_lt] at hpp
-    obtain ⟨⟨hp10, hp00⟩, hpne⟩ := hpp
-    have hp10' : 0 ≤ p1.val := by simpa [i32_le_iff] using hp10
-    have hp00' : 0 ≤ p0.val := by simpa [i32_le_iff] using hp00
-    obtain ⟨a1, ha1, ha1p, ha1c⟩ := hp1 hp10'
-    obtain ⟨a0, ha0, ha0p, ha0c⟩ := hp0 hp00'
-    obtain ⟨B1, hB1, h⟩ := bind_eq_ok h
-    split at h
-    rotate_left
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    rename_i s1 _
-    split at h
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    obtain ⟨B0, hB0, h⟩ := bind_eq_ok h
-    split at h
-    rotate_left
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    split at h
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    obtain ⟨d, hdd, h⟩ := bind_eq_ok h
-    obtain ⟨t22, ht22, h⟩ := bind_eq_ok h
-    split at h
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    rename_i h22
-    have hd0 : 0 ≤ d.val ∧ ∃ d2, sole_pred f p0 = ok d2 ∧ d = d2 := by
-      split at ht22
-      · cases ok_inj' ht22; exact absurd rfl h22
-      · rename_i hdn
-        obtain ⟨d2, hd2, ht22⟩ := bind_eq_ok ht22
-        cases ok_inj' ht22
-        refine ⟨by simpa [i32_lt_iff] using hdn, d2, hd2, ?_⟩
-        exact i32_ext (by simpa using h22)
-    obtain ⟨hd0, d2, hd2, rfl⟩ := hd0
-    obtain ⟨-, -, hsole1⟩ := sole_pred_sound hdd hd0
-    obtain ⟨-, -, hsole0⟩ := sole_pred_sound hd2 hd0
-    obtain ⟨Bd, hBd, h⟩ := bind_eq_ok h
-    obtain ⟨_, hBdl, hBdv⟩ := arr_get_ok hBd
-    split at h
-    rotate_left
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    rename_i cond s1' s2' hterm
-    split at h
-    · exact fail vg1 (vg_extends_refl _) d1 0#i32 h
-    rename_i hss
-    simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, not_not] at hss
-    obtain ⟨hs1', hs2'⟩ := hss
-    have hs1'' := hs1'.symm
-    have hs2'' := hs2'.symm
-    subst hs1'' hs2''
-    obtain ⟨t26, ht26, h⟩ := bind_eq_ok h
-    split at h
-    · cases ok_inj' h; exact ⟨e1, d1, fun h => by simp at h⟩
-    rename_i h26
-    have h26t : t26 = true := by simpa using h26
-    subst h26t
-    obtain ⟨q2, hq2, h⟩ := bind_eq_ok h
-    obtain ⟨cv, vg2⟩ := q2
-    try simp only [uncurry_apply_pair] at h
-    have hv1 : VidsOK vg1 vids.val := vidsOK_extends e1 hv
-    obtain ⟨e2, d2, h2u⟩ := atom_use_sound hq2 d1 hv1
-    dsimp only at e2 d2 h2u
-    have hcv0 : 0 ≤ cv.val := atom_use_valid hq2 d1 hv1 (atom_known_true ht26)
-    obtain ⟨vcv, -, ck, cs⟩ := h2u hcv0
-    obtain ⟨t29, ht29, h⟩ := bind_eq_ok h
-    split at h
-    · exact fail vg2 e2 d2 0#i32 h
-    rename_i h29
-    have h29t : t29 = true := by simpa using h29
-    subst h29t
-    have ht29' : fits_bits vg2 cv 1#i32 = ok true := by
-      unfold is_bool_node at ht29
-      obtain ⟨r, hr, e⟩ := bind_eq_ok ht29
-      rw [hr, ok_inj' e]
-    obtain ⟨-, -, hfit⟩ := fits_bits_sound vg2 d2 cv 1#i32 true ht29' rfl
-    obtain ⟨q3, hq3, h⟩ := bind_eq_ok h
-    obtain ⟨v, vg3⟩ := q3
-    try simp only [uncurry_apply_pair] at h
-    obtain ⟨e3, d3, vv, -, vval⟩ := vg_use_sound hq3 d2 vcv
-    obtain ⟨t33, ht33, h⟩ := bind_eq_ok h
-    obtain ⟨t35, ht35, h⟩ := bind_eq_ok h
-    obtain ⟨t37, ht37, h⟩ := bind_eq_ok h
-    split at h
-    · exact fail vg3 (vg_extends_trans e2 e3) d3 0#i32 h
-    rename_i h37
-    have h37f : t37 = false := by simpa using h37
-    subst h37f
-    -- none of the three blocks is mentioned
-    have hv0 : 0 ≤ v.val := vv.1
-    have hm : vid_mentions_blk vg3 v b = ok false ∧ vid_mentions_blk vg3 v p1 = ok false ∧
-        vid_mentions_blk vg3 v p0 = ok false := by
-      split at ht37
-      · cases ok_inj' ht37
-      rename_i h35
-      have h35f : t35 = false := by simpa using h35
-      subst h35f
-      split at ht35
-      · cases ok_inj' ht35
-      rename_i h33
-      have h33f : t33 = false := by simpa using h33
-      subst h33f
-      split at ht33
-      · cases ok_inj' ht33
-      exact ⟨bind_id_ok ht33, bind_id_ok ht35, bind_id_ok ht37⟩
-    cases ok_inj' h
-    refine ⟨vg_extends_trans e1 (vg_extends_trans e2 e3), d3, fun _ => ⟨B, P, hBb, hPk, ?_⟩⟩
-    have e13 := vg_extends_trans e2 e3
-    -- the two arms are distinct, hence all of them
-    have hne01 : a1 ≠ a0 := by
-      rintro rfl
-      have h1 := ha1c.2 env0
-      rw [ha0c.2 env0] at h1
-      exact absurd h1 (by decide)
-    have harms : ∀ a ∈ P.arms.val, a = a1 ∨ a = a0 := by
-      intro a ha
-      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem ha
-      obtain ⟨i1, hi1, rfl⟩ := List.getElem_of_mem ha1
-      obtain ⟨i0, hi0, rfl⟩ := List.getElem_of_mem ha0
-      have hii : i1 ≠ i0 := fun e => hne01 (by subst e; rfl)
-      by_cases h1 : i = i1
-      · subst h1; exact Or.inl rfl
-      · by_cases h0 : i = i0
-        · subst h0; exact Or.inr rfl
-        · omega
-    have hBdd : f.blocks.val[d.val.toNat]? = some Bd := by rw [List.getElem?_eq_getElem hBdl, hBdv]
-    refine ⟨p1, p0, d, cond, fun e => hpne (by rw [e]), fun a ha => ?_, hd0, hsole1, hsole0,
-      ⟨Bd, hBdd, hterm⟩, atomKnown_extends (vg_extends_trans e2 e3) ck,
-      vv, fun env => ?_, fun x hx env env' he => ?_⟩
-    · rcases harms a ha with rfl | rfl
-      · exact Or.inl ⟨ha1p, (armConst_extends e13 ha1c).1, (armConst_extends e13 ha1c).2⟩
-      · exact Or.inr ⟨ha0p, (armConst_extends e13 ha0c).1, (armConst_extends e13 ha0c).2⟩
-    · have hv1 : evI vg3 env v = maskC P.cls (evI vg2 env cv) := vval env
-      have hc2 : evI vg2 env cv = maskC .W (atomSem vg1 env vids.val cond) := cs env
-      have hsem : atomSem vg3 env vids.val cond = atomSem vg1 env vids.val cond := atomSem_extends e13 ck env
-      rw [hv1, hsem, ← hc2]
-      have hlt := hfit env
-      have hlt2 : (evI vg2 env cv).toNat < 2 := by simpa using hlt
-      rw [maskC_small _ _ (by omega)]
-      rcases (by omega : (evI vg2 env cv).toNat = 0 ∨ (evI vg2 env cv).toNat = 1) with h0 | h1
-      · have : evI vg2 env cv = 0 := BitVec.eq_of_toNat_eq (by simpa using h0)
-        simp [this]
-      · have : evI vg2 env cv = 1 := BitVec.eq_of_toNat_eq (by simpa using h1)
-        simp [this]
-    · rcases hx with rfl | rfl | rfl
-      · exact vid_mentions_blk_sound hm.1 hv0 he
-      · exact vid_mentions_blk_sound hm.2.1 hv0 he
-      · exact vid_mentions_blk_sound hm.2.2 hv0 he
+  obtain ⟨q1, a1, q0, a0⟩ := y
+  -- the two arms in branch order
+  have hpick : q1 ≠ q0 ∧ (∀ a ∈ P.arms.val, (a.pred = q1 ∧ a.value = a1) ∨ (a.pred = q0 ∧ a.value = a0)) ∧
+      (q1 = A0.pred ∧ a1 = A0.value ∧ q0 = A1.pred ∧ a0 = A1.value ∨
+        q1 = A1.pred ∧ a1 = A1.value ∧ q0 = A0.pred ∧ a0 = A0.value) ∧
+      s1 = (if q1 = d then b else q1) ∧ s2 = (if q0 = d then b else q0) := by
+    split at hsw
+    · rename_i hns
+      split at hsw
+      · cases ok_inj' hsw
+      · rename_i hsw2
+        have := ok_inj' hsw
+        simp only [Sum.inr.injEq, Prod.mk.injEq] at this
+        obtain ⟨rfl, rfl, rfl, rfl⟩ := this
+        have hsw2' := bool_pair hsw2
+        refine ⟨Ne.symm hqab, fun a ha => ?_, Or.inr ⟨rfl, rfl, rfl, rfl⟩, hsw2'.1.symm.trans hsb.symm,
+          hsw2'.2.symm.trans hsa.symm⟩
+        rcases harms a ha with rfl | rfl
+        · right; exact ⟨rfl, rfl⟩
+        · left; exact ⟨rfl, rfl⟩
+    · rename_i hsw1
+      have := ok_inj' hsw
+      simp only [Sum.inr.injEq, Prod.mk.injEq] at this
+      obtain ⟨rfl, rfl, rfl, rfl⟩ := this
+      have hsw1' := bool_pair hsw1
+      refine ⟨hqab, fun a ha => ?_, Or.inl ⟨rfl, rfl, rfl, rfl⟩, hsw1'.1.symm.trans hsa.symm,
+        hsw1'.2.symm.trans hsb.symm⟩
+      rcases harms a ha with rfl | rfl
+      · left; exact ⟨rfl, rfl⟩
+      · right; exact ⟨rfl, rfl⟩
+  obtain ⟨hq10, hparms, hwhich, hs1, hs2⟩ := hpick
+  simp only at h
+  -- both arms come from `d`
+  have hdb1 : arm_branch f q1 b = ok d ∧ arm_branch f q0 b = ok d := by
+    rcases hwhich with ⟨rfl, -, rfl, -⟩ | ⟨rfl, -, rfl, -⟩
+    · exact ⟨hdd, hdb⟩
+    · exact ⟨hdb, hdd⟩
+  have hk1 : atom_known vids a1 = ok true ∧ atom_known vids a0 = ok true := by
+    rcases hwhich with ⟨-, rfl, -, rfl⟩ | ⟨-, rfl, -, rfl⟩
+    · exact ⟨ht17, hkb⟩
+    · exact ⟨hkb, ht17⟩
+  obtain ⟨t26, ht26, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg _ (vg_extends_refl _) hd hm2 (ok_inj' h)
+  rename_i h26
+  have h26t : t26 = true := by simpa using h26
+  subst h26t
+  obtain ⟨qc, hqc, h⟩ := bind_eq_ok h
+  obtain ⟨cv, vg1⟩ := qc
+  try simp only [uncurry_apply_pair] at h
+  obtain ⟨qa, hqa, h⟩ := bind_eq_ok h
+  obtain ⟨v1, vg2⟩ := qa
+  try simp only [uncurry_apply_pair] at h
+  obtain ⟨qb, hqb, h⟩ := bind_eq_ok h
+  obtain ⟨v0, vg3⟩ := qb
+  try simp only [uncurry_apply_pair] at h
+  obtain ⟨e1, d1, h1u⟩ := atom_use_sound hqc hd hv
+  obtain ⟨e2, d2, h2u⟩ := atom_use_sound hqa d1 (vidsOK_extends e1 hv)
+  obtain ⟨e3, d3, h3u⟩ := atom_use_sound hqb d2 (vidsOK_extends (vg_extends_trans e1 e2) hv)
+  dsimp only at e1 d1 h1u e2 d2 h2u e3 d3 h3u
+  have e13 : vg_extends vg vg3 := vg_extends_trans e1 (vg_extends_trans e2 e3)
+  split at h
+  · exact fail vg3 _ e13 d3 hm1 (ok_inj' h)
+  rename_i hneg
+  simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, not_lt] at hneg
+  obtain ⟨⟨hcv0, hv10⟩, hv00⟩ := hneg
+  obtain ⟨vcv, ccv, hkc, valc⟩ := h1u (by simpa [i32_le_iff] using hcv0)
+  obtain ⟨vv1, cv1, hkv1, valv1⟩ := h2u (by simpa [i32_le_iff] using hv10)
+  obtain ⟨vv0, cv0, hkv0, valv0⟩ := h3u (by simpa [i32_le_iff] using hv00)
+  obtain ⟨qs, hqs, h⟩ := bind_eq_ok h
+  obtain ⟨v, vg4⟩ := qs
+  try simp only [uncurry_apply_pair] at h
+  have e23 := vg_extends_trans e2 e3
+  obtain ⟨e4, d4, vv, -, valv⟩ := vg_canon_sel_sound hqs d3 (extends_valid e23 vcv)
+    (by rw [extends_clsOf e23 vcv]; exact ccv) (extends_valid e3 vv1) (by rw [extends_clsOf e3 vv1]; exact cv1)
+    vv0 cv0
+  have e14 : vg_extends vg vg4 := vg_extends_trans e13 e4
+  obtain ⟨t36, ht36, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg4 _ e14 d4 hm1 (ok_inj' h)
+  rename_i h36
+  have hmb : vid_mentions_blk vg4 v b = ok false := by
+    split at ht36
+    · cases ok_inj' ht36; exact absurd rfl h36
+    · obtain ⟨t35, ht35, ht36'⟩ := bind_eq_ok ht36
+      rw [← ok_inj' ht36'] at h36
+      have : t35 = false := by simpa using h36
+      rw [← this]; exact ht35
+  obtain ⟨t38, ht38, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg4 _ e14 d4 hm1 (ok_inj' h)
+  rename_i h38
+  obtain ⟨t40, ht40, h⟩ := bind_eq_ok h
+  split at h
+  · exact fail vg4 _ e14 d4 hm1 (ok_inj' h)
+  rename_i h40
+  have e := ok_inj' h
+  subst e
+  -- the condition does not depend on a block in between
+  have hcm : ∀ qq, (qq = q1 ∨ qq = q0) → qq ≠ d → vid_mentions_blk vg4 cv qq = ok false := by
+    rintro qq (rfl | rfl) hqd
+    · split at ht38
+      · obtain ⟨t37, ht37, ht38'⟩ := bind_eq_ok ht38
+        rw [← ok_inj' ht38'] at h38
+        have : t37 = false := by simpa using h38
+        rw [← this]; exact ht37
+      · rename_i hn; exact absurd hqd hn
+    · split at ht40
+      · obtain ⟨t39, ht39, ht40'⟩ := bind_eq_ok ht40
+        rw [← ok_inj' ht40'] at h40
+        have : t39 = false := by simpa using h40
+        rw [← this]; exact ht39
+      · rename_i hn; exact absurd hqd hn
+  have hcv0' : 0 ≤ cv.val := by simpa [i32_le_iff] using hcv0
+  refine ⟨e14, d4, fun _ => ⟨B, P, hBb, hPk, q1, q0, d, s1, s2, cond, a1, a0, Bd, hq10, hparms,
+    atomKnown_extends (vg_extends_trans e23 e4) (fun x hx => hkv1 x hx), ?_, ?_, vv, hd0,
+    hBdd, hterm, hs12, armVia_of hdb1.1 hd0 hs1, armVia_of hdb1.2 hd0 hs2, ?_, ?_, ?_⟩⟩
+  · exact atomKnown_extends (vg_extends_trans e3 e4) (fun x hx => hkv0 x hx)
+  · exact atomKnown_extends e14 (fun x hx => hkc x hx)
+  · intro env
+    rw [valv env]
+    simp only
+    have hkc' : AtomKnown vg vids.val cond := fun x hx => hkc x hx
+    have hk1' : AtomKnown vg1 vids.val a1 := fun x hx => hkv1 x hx
+    have hk0' : AtomKnown vg2 vids.val a0 := fun x hx => hkv0 x hx
+    rw [extends_evI e23 env vcv, valc env, extends_evI e3 env vv1, valv1 env, valv0 env,
+      atomSem_extends e14 hkc', atomSem_extends (vg_extends_trans e23 e4) hk1',
+      atomSem_extends (vg_extends_trans e3 e4) hk0']
+    by_cases hz : maskC .W (atomSem vg env vids.val cond) = 0
+    · rw [if_pos hz, if_neg (by simpa using hz)]
+    · rw [if_neg hz, if_pos hz]
+  · intro env env' he
+    exact vid_mentions_blk_sound hmb vv.1 he
+  · intro qq hqq hqd env env' he
+    have := vid_mentions_blk_sound (hcm qq hqq hqd) (extends_valid e4 (extends_valid e23 vcv)).1 he
+    rw [extends_evI e4 env' (extends_valid e23 vcv), extends_evI e4 env (extends_valid e23 vcv),
+      extends_evI e23 env' vcv, extends_evI e23 env vcv, valc env', valc env] at this
+    have hkc' : AtomKnown vg vids.val cond := fun x hx => hkc x hx
+    rw [atomSem_extends e14 hkc', atomSem_extends e14 hkc']
+    exact this
 
 /-! ## Phis with the same arguments -/
 

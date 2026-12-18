@@ -474,6 +474,19 @@ pub fn fits_bits(vg : ValGraph, v : Int, w : Int) -> Bool {
         And => fits_bits(vg, a, w) || fits_bits(vg, b, w)
         Or => fits_bits(vg, a, w) && fits_bits(vg, b, w)
         Xor => fits_bits(vg, a, w) && fits_bits(vg, b, w)
+        // `x << k` with x below 2^(w - k) is below 2^w (no bit leaves the word).
+        Shl =>
+        match vg_const(vg, b) {
+          Some(k0) => {
+            let k = (k0 & 31UL).to_int()
+            if k < w {
+              fits_bits(vg, a, w - k)
+            } else {
+              false
+            }
+          }
+          None => false
+        }
         Shr =>
         match vg_const(vg, b) {
           Some(k0) => {
@@ -974,4 +987,121 @@ pub fn blk_mentions_table(vg : ValGraph, blk : Int) -> Array[Bool] {
     i = i + 1
   }
   m
+}
+
+///|
+///| Instruction-level rewrites (`vendor/qbe/fold.c` `bitopt`, `main.c`
+///| `fuse_rotate`, `ifopt.c` `ifconvert`): the value an instruction defines,
+///| built from `vg_canon_bin` / `vg_canon_un`. Each is an exact 32 / 64-bit
+///| identity, so `eval_inst` may use them on both sides of a pair.
+///|
+
+///| The extension `and x, 2^k - 1` is for k = 8, 16 (and 32 at class `L`).
+fn mask_ext_op(cls : Cls, y : UInt64) -> Option[UnOp] {
+  if y == 0xFFUL {
+    Some(ExtUB)
+  } else if y == 0xFFFFUL {
+    Some(ExtUH)
+  } else if y == 0xFFFF_FFFFUL && cls == L {
+    Some(ExtUW)
+  } else {
+    None
+  }
+}
+
+///| `x` when `v` is `cls op x, k` with a constant count `k` (read at `w`)
+///| and `x` of class `cls`; its shift amount in `amt`. -1 otherwise.
+fn shift_of(vg : ValGraph, cls : Cls, op : BinOp, v : Int) -> (Int, Int) {
+  if !vg_valid(vg, v) {
+    return (-1, 0)
+  }
+  match vg.nodes[v] {
+    SBin(c, o, x, k) =>
+    if c == cls && o == op && vg_valid(vg, x) && vg_cls(vg, x) == cls {
+      match vg_const(vg, k) {
+        Some(kc) => (x, shift_amount(cls, kc))
+        None => (-1, 0)
+      }
+    } else {
+      (-1, 0)
+    }
+    _ => (-1, 0)
+  }
+}
+
+///| `shr x, s` and `shl x, W - s` (in this order) with 0 < s < W: the count
+///| node of the right shift, else -1. The two shifted values have disjoint
+///| bits, so their `or`, `xor` and sum all are `ror x, s`.
+fn rot_count(vg : ValGraph, cls : Cls, r : Int, l : Int) -> Int {
+  let (xr, sr) = shift_of(vg, cls, Shr, r)
+  let (xl, sl) = shift_of(vg, cls, Shl, l)
+  if xr < 0 || xl < 0 || xr != xl {
+    return -1
+  }
+  if sr <= 0 || sl <= 0 || sr + sl != cls_bits(cls) {
+    return -1
+  }
+  match vg.nodes[r] {
+    SBin(_, _, _, k) => k
+    _ => -1
+  }
+}
+
+///| The value of the instruction `cls op a, b` (`a`, `b` already read at
+///| `binop_arg_cls`): `vg_canon_bin`, after two instruction-level rewrites
+///| — `and x, 0xff` / `0xffff` (`L`: `0xffff_ffff`) is the zero extension of
+///| the low bits of `x` (`bitopt`), and `or | xor | add (shr x, s), (shl x,
+///| W - s)` is `ror x, s` (`fuse_rotate`).
+pub fn vg_canon_bin_inst(mut vg : ValGraph, cls : Cls, op : BinOp, a : Int, b : Int) -> Int {
+  if !vg_valid(vg, a) || !vg_valid(vg, b) {
+    return -1
+  }
+  if op == And && vg_cls(vg, a) == cls {
+    match vg_const(vg, b) {
+      Some(y) =>
+      match mask_ext_op(cls, y) {
+        Some(e) => {
+          let lo = vg_use(mut vg, W, a)
+          return vg_canon_un(mut vg, cls, e, lo)
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  if op == Or || op == Xor || op == Add {
+    let k1 = rot_count(vg, cls, a, b)
+    let k = if k1 >= 0 { k1 } else { rot_count(vg, cls, b, a) }
+    if k >= 0 {
+      let x = match vg.nodes[if k1 >= 0 { a } else { b }] {
+        SBin(_, _, x, _) => x
+        _ => -1
+      }
+      return vg_canon_bin(mut vg, cls, Ror, x, k)
+    }
+  }
+  vg_canon_bin(mut vg, cls, op, a, b)
+}
+
+///| `sel0 c; cls sel1 t, e` (`ifopt.c`): `t` when the `w` value `c` is not
+///| 0, else `e` (`t`, `e` already read at `cls`). Equal arms and a constant
+///| condition fold; otherwise the value is `e + (t - e) * (c != 0)`, which
+///| is `t` or `e` exactly (no new node kind: every step is `vg_canon_bin`).
+pub fn vg_canon_sel(mut vg : ValGraph, cls : Cls, c : Int, t : Int, e : Int) -> Int {
+  if !vg_valid(vg, c) || !vg_valid(vg, t) || !vg_valid(vg, e) {
+    return -1
+  }
+  if t == e {
+    return t
+  }
+  match vg_const(vg, c) {
+    Some(x) => return if mask_cls(W, x) != 0UL { t } else { e }
+    None => ()
+  }
+  let z = vg_konst(mut vg, W, 0UL)
+  let nz = vg_canon_bin(mut vg, W, CNe(W), c, z)
+  let m = vg_use(mut vg, cls, nz)
+  let d = vg_canon_bin(mut vg, cls, Sub, t, e)
+  let p = vg_canon_bin(mut vg, cls, Mul, d, m)
+  vg_canon_bin(mut vg, cls, Add, e, p)
 }
