@@ -401,6 +401,83 @@ _, err = run(src, "--filter=absent", rc=1)
 assert "missing_filter_symbol" in err and "matched --filter" not in err, err
 PYEOF
 echo "(d) literal filter union, zero-match diagnostics, empty shards and hot CAS -> OK"
+# A zero-match --filter that names a test file (not a test) says so, lists the
+# matching file names (at most 5) and points at `--no-run --json`.
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+
+pionc, tmp = sys.argv[1], Path(sys.argv[2])
+root = tmp / "fname_hint"
+HINT = "--filter matches test names, not file names"
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+def pkg(dir, name, files):
+    write(dir / "pion.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    write(dir / "src" / "lib.pion", "pub fn one() -> Int { 1 }\n")
+    for fname, body in files.items():
+        write(dir / "src" / fname, body)
+
+def bare(dir, files):
+    write(dir / "lib.pion", "pub fn one() -> Int { 1 }\n")
+    for fname, body in files.items():
+        write(dir / fname, body)
+
+def ws(dir, name, files):
+    write(dir / "pion.toml", '[workspace]\nmembers = ["pkgs/*"]\n')
+    pkg(dir / "pkgs" / name, name, files)
+
+def t(name):
+    return f'test "{name}" {{ debug_assert(one() == 1, "{name}") }}\n'
+
+reader = {"row_reader_test.pion": t("reads_one_row"), "other_test.pion": t("other_ok")}
+ws(root / "ws", "rows", reader)
+bare(root / "bare", reader)
+empty = {"row_reader_test.pion": "fn helper() -> Int { one() }\n"}
+ws(root / "ws_empty", "rowless", empty)
+bare(root / "bare_empty", empty)
+many = {f"rr_{i}_test.pion": t(f"case_{i}") for i in range(1, 8)}
+bare(root / "many", many)
+
+def run(path, *args):
+    env = dict(os.environ, PION_CACHE_DIR=str(tmp / "cas_fname_hint"))
+    text = subprocess.run([pionc, "test", *args, str(path)], env=env, capture_output=True, text=True)
+    js = subprocess.run([pionc, "test", "--json", *args, str(path)], env=env, capture_output=True, text=True)
+    assert text.returncode == 1 and js.returncode == 1, (path, args, text, js)
+    report = json.loads(js.stdout)
+    assert report["ok"] is False and "error: " + report["error"] in text.stderr, (text.stderr, report)
+    return report["error"]
+
+for path in [root / "ws", root / "bare"]:
+    err = run(path, "--filter", "row_reader")
+    for part in ["0 of 2 tests in ", HINT, "matching file(s): row_reader_test.pion;",
+                 "use --no-run --json to list test names", "pass --allow-empty"]:
+        assert part in err, (path, part, err)
+    assert "other_test.pion" not in err, err
+    # Neither a test name nor a file name: the plain error.
+    err = run(path, "--filter", "absent_xyz")
+    assert "matched --filter" in err and "not file names" not in err, err
+    # `|` is literal: only the regex reminder, no file hint.
+    err = run(path, "--filter", "row_reader|other")
+    assert "not a regex" in err and "not file names" not in err, err
+    # Both reminders together.
+    err = run(path, "--filter", "row_reader", "--filter", "a|b")
+    assert "not a regex" in err and HINT in err and "row_reader_test.pion" in err, err
+
+# No test discovered: nothing to confuse file names with.
+for path in [root / "ws_empty", root / "bare_empty"]:
+    err = run(path, "--filter", "row_reader")
+    assert "0 of 0 tests" in err and "not file names" not in err, (path, err)
+
+err = run(root / "many", "--filter", "rr_")
+assert HINT in err and ", ... (+2 more);" in err, err
+listed = err.split("matching file(s): ", 1)[1].split(", ... ", 1)[0].split(", ")
+assert len(listed) == 5 and all(n.startswith("rr_") and n.endswith("_test.pion") for n in listed), listed
+PYEOF
+echo "(d) zero-match --filter naming a test file -> file-name hint -> OK"
 echo "(c)-(e) workspace default, --filter, --jobs 1 vs 4 byte-identical -> OK"
 fi
 

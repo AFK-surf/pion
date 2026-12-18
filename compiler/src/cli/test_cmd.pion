@@ -5742,8 +5742,69 @@ fn drv_is_ident_ascii(ch : Int) -> Bool {
 }
 
 ///|
-fn drv_test_filter_error(filters : Array[String], pkgs : Array[String], discovered : Int) -> String {
-  drv_filter_zero_error("tests", filters, pkgs, discovered)
+fn drv_test_filter_error(
+  filters : Array[String],
+  pkgs : Array[String],
+  discovered : Int,
+  source_paths : Array[String],
+) -> String {
+  let base = drv_filter_zero_error("tests", filters, pkgs, discovered)
+  if discovered == 0 {
+    return base
+  }
+  let files = drv_test_filter_matched_files(filters, source_paths)
+  if files.length() == 0 {
+    return base
+  }
+  let shown_names : Array[String] = []
+  let mut i = 0
+  while i < files.length() && i < 5 {
+    shown_names.push(files[i])
+    i = i + 1
+  }
+  let extra = files.length() - shown_names.length()
+  let more = if extra > 0 { ", ... (+" + extra.to_string() + " more)" } else { "" }
+  let shown = drv_join_comma(shown_names) + more
+  base +
+  " (--filter matches test names, not file names; matching file(s): " +
+  shown +
+  "; use --no-run --json to list test names)"
+}
+
+///|
+/// Base names of `paths` (separated by `/` or `\`) that contain a non-empty
+/// `--filter` value as a literal substring, deduplicated in first-seen order.
+/// Only read on the zero-match error path.
+fn drv_test_filter_matched_files(filters : Array[String], paths : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut pi = 0
+  while pi < paths.length() {
+    let p = paths[pi]
+    let mut cut = 0
+    let mut ci = 0
+    while ci < p.length() {
+      let ch = str_code_at(p, ci)
+      if ch == 47 || ch == 92 {
+        cut = ci + 1
+      }
+      ci = ci + 1
+    }
+    let base = slice_str(p, cut, p.length())
+    if !seen.contains(base) {
+      let mut fi = 0
+      while fi < filters.length() {
+        if filters[fi].length() > 0 && drv_find_substr(base, filters[fi], 0) >= 0 {
+          seen.set(base, true)
+          out.push(base)
+          break
+        }
+        fi = fi + 1
+      }
+    }
+    pi = pi + 1
+  }
+  out
 }
 
 ///|
@@ -8298,6 +8359,7 @@ fn drv_prepare_ws_tests_loaded(
   shared_cc_ver_cache~ : Option[Map[String, String]] = None,
   reach_root~ : String = "",
   offline~ : Bool = false,
+  out_src_paths~ : Array[String] = [],
 ) -> Result[DrvTestCounts, String] {
   let counts = DrvTestCounts::{ discovered: 0, matched: 0 }
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
@@ -8440,6 +8502,11 @@ fn drv_prepare_ws_tests_loaded(
       while tpi < tpaths.length() {
         out_input_paths.push(tpaths[tpi])
         tpi = tpi + 1
+      }
+      let mut spi = 0
+      while spi < tpaths.length() {
+        out_src_paths.push(tpaths[spi])
+        spi = spi + 1
       }
       let td = sel_clos[si]
       let tview = drv_node_test_view(node)
@@ -8914,6 +8981,11 @@ fn drv_prepare_ws_tests_loaded(
     while tpi < tpaths.length() {
       out_input_paths.push(tpaths[tpi])
       tpi = tpi + 1
+    }
+    let mut spi = 0
+    while spi < tpaths.length() {
+      out_src_paths.push(tpaths[spi])
+      spi = spi + 1
     }
     let clos = sel_clos[si]
     let tview = drv_node_test_view(node)
@@ -10638,6 +10710,9 @@ fn drv_run_tests_cmd(
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
     let prep_reach_infos : Array[DrvReachPkgInfo] = []
     let prep_temp_ssas : Array[String] = []
+    // Source paths (tests included) of the packages prepared for testing:
+    // read only by the zero-match `--filter` error.
+    let prep_src_paths : Array[String] = []
     let protected_inputs : Array[String] = []
     let protect = (no_run && out_bin_arg.length() > 0) || reach_opts.write_path.length() > 0 || streaming
     let inputs_incomplete : Array[Bool] = if protect { [false] } else { [] }
@@ -10854,6 +10929,7 @@ fn drv_run_tests_cmd(
             shared_cc_ver_cache=Some(shared_cc_ver_cache),
             reach_root=multi_reach_root,
             offline=offline,
+            out_src_paths=prep_src_paths,
           ) {
             Err(msg) => {
               if as_json {
@@ -11005,7 +11081,7 @@ fn drv_run_tests_cmd(
     if streaming && require_match && counts.matched == 0 {
       drv_remove_temp_files(world, prep_temp_ssas)
       drv_cas_post_run_evict(world, cache_dir, pin, [])
-      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered))
+      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
     }
     let mut selection_json = ""
     let write_snap_pkgs : Array[ReachSnapPkg] = []
@@ -11398,7 +11474,7 @@ fn drv_run_tests_cmd(
       )
     }
     if require_match && !had_prep_err && counts.matched == 0 {
-      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered))
+      return drv_test_fail(world, as_json, drv_test_filter_error(filters, all_tested, counts.discovered, prep_src_paths))
     }
     let filtered_out = if has_filter { counts.discovered - counts.matched } else { -1 }
     if as_json {
@@ -11541,7 +11617,7 @@ fn drv_run_tests_cmd(
   let tnames = drv_test_names(cr.pkg)
   let run_idx = drv_filter_tests(tnames, filters)
   if require_match && run_idx.length() == 0 {
-    return drv_test_fail(world, as_json, drv_test_filter_error(filters, [loaded.pkg_name], tnames.length()))
+    return drv_test_fail(world, as_json, drv_test_filter_error(filters, [loaded.pkg_name], tnames.length(), loaded.paths))
   }
   let filtered_out = if has_filter { tnames.length() - run_idx.length() } else { -1 }
   let cache_dir = drv_resolve_cache_dir(world)
