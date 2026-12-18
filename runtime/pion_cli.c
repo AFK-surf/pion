@@ -4805,6 +4805,61 @@ char *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const char 
     return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 1);
 }
 
+/* Appends `<byte_len>:<name>\n` to the growable buffer `*out`; 0 on OOM. */
+static int pion_cli_list_put(char **out, size_t *len, size_t *cap, const char *name, size_t nl) {
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof(hdr), "%zu:", nl);
+    if (hl <= 0) return 0;
+    size_t need = *len + (size_t)hl + nl + 2;
+    if (need > *cap) {
+        size_t nc = *cap * 2;
+        while (nc < need) nc *= 2;
+        char *nb = (char *)realloc(*out, nc);
+        if (!nb) return 0;
+        *out = nb;
+        *cap = nc;
+    }
+    memcpy(*out + *len, hdr, (size_t)hl);
+    *len += (size_t)hl;
+    memcpy(*out + *len, name, nl);
+    *len += nl;
+    (*out)[(*len)++] = '\n';
+    (*out)[*len] = '\0';
+    return 1;
+}
+
+/* Every entry of `path` (following a symlink or junction at `path`, as the C
+ * driver does for a search directory) as a length-prefixed listing
+ * (`<byte_len>:<utf8_name>\n`); "" for an empty directory, NULL when it cannot
+ * be opened or the enumeration stops on anything but ERROR_NO_MORE_FILES. */
+char *pion_cli_list_dir_exact(const char *path) {
+    if (!path || !path[0]) return NULL;
+    wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
+    if (!wp) return NULL;
+    wchar_t *pat = pion_cli_win_join_w(wp, L"*");
+    free(wp);
+    if (!pat) return NULL;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) { FindClose(h); return NULL; }
+    out[0] = '\0';
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        char *u8 = pion_cli_wide_to_cstr(fd.cFileName, (DWORD)wcslen(fd.cFileName));
+        int ok = u8 && pion_cli_list_put(&out, &len, &cap, u8, strlen(u8));
+        free(u8);
+        if (!ok) { free(out); FindClose(h); return NULL; }
+    } while (FindNextFileW(h, &fd));
+    DWORD err = GetLastError();
+    FindClose(h);
+    if (err != ERROR_NO_MORE_FILES) { free(out); return NULL; }
+    return out;
+}
+
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
     if (!pion_cli_is_safe_rel_component(name)) return -1;
     wchar_t *bucket_final = NULL;
@@ -5165,6 +5220,59 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
 
 char *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const char *bucket) {
     return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 1);
+}
+
+/* Appends `<byte_len>:<name>\n` to the growable buffer `*out`; 0 on OOM. */
+static int pion_cli_list_put(char **out, size_t *len, size_t *cap, const char *name, size_t nl) {
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof(hdr), "%zu:", nl);
+    if (hl <= 0) return 0;
+    size_t need = *len + (size_t)hl + nl + 2;
+    if (need > *cap) {
+        size_t nc = *cap * 2;
+        while (nc < need) nc *= 2;
+        char *nb = (char *)realloc(*out, nc);
+        if (!nb) return 0;
+        *out = nb;
+        *cap = nc;
+    }
+    memcpy(*out + *len, hdr, (size_t)hl);
+    *len += (size_t)hl;
+    memcpy(*out + *len, name, nl);
+    *len += nl;
+    (*out)[(*len)++] = '\n';
+    (*out)[*len] = '\0';
+    return 1;
+}
+
+/* Every entry of `path` (following a symlink at `path`, as the C driver does
+ * for a search directory) as a length-prefixed listing
+ * (`<byte_len>:<raw_name>\n`); "" for an empty directory, NULL when it cannot
+ * be opened or `readdir` stops on an error (never a partial listing). */
+char *pion_cli_list_dir_exact(const char *path) {
+    if (!path || !path[0]) return NULL;
+    DIR *dp = opendir(path);
+    if (!dp) return NULL;
+    size_t cap = 4096, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) { closedir(dp); return NULL; }
+    out[0] = '\0';
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (de == NULL) {
+            if (errno != 0) { free(out); closedir(dp); return NULL; }
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!pion_cli_list_put(&out, &len, &cap, de->d_name, strlen(de->d_name))) {
+            free(out);
+            closedir(dp);
+            return NULL;
+        }
+    }
+    closedir(dp);
+    return out;
 }
 
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {

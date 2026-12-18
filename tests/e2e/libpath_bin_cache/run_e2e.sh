@@ -13,7 +13,9 @@
 #      archive, dynamic library or stub for the name, implicit libraries
 #      (`libc.a`, `libgcc_s.so`, `crt1.o`, `specs`), universal file whose
 #      slice is no archive, `#pragma comment(lib, ...)` inside an archive
-#      member, unreadable directory;
+#      member, unreadable directory, an `ar` size field with trailing bytes,
+#      an odd last member without its `\n` pad (or another pad byte);
+#   5c. an empty directory (and an empty working directory) still caches;
 #   6. a dynamic library of another name beside the archive still caches.
 #
 # Usage: sh tests/e2e/libpath_bin_cache/run_e2e.sh <pionc>
@@ -40,10 +42,9 @@ OS="$(uname -s)"
 CAS="$TMP_DIR/cas"
 APP="$TMP_DIR/app"
 CWD="$TMP_DIR/cwd"
+# (The working directory stays empty: an empty directory is listed, not
+# taken for an unreadable one.)
 mkdir -p "$CAS" "$APP/src" "$CWD"
-# A working directory is never empty (an empty listing is what an
-# unreadable directory gives: fail closed).
-echo "readme" > "$CWD/README"
 
 cat > "$APP/pion.toml" <<'EOF'
 [package]
@@ -260,7 +261,6 @@ expect_bypass s5_target_subdir "$TD"
 TA="$TMP_DIR/targetdir_lib"
 mkdir -p "$TA/x86_64-linux-gnu"
 cp -p "$TMP_DIR/liblpx_s1.a" "$TA/x86_64-linux-gnu/liblpx.a"
-echo "readme" > "$TA/README"
 expect_bypass s5_target_lib "$TA:$L1"
 # GCC's multilib sibling `<entry>/../lib`, searched ahead of the system.
 SB="$TMP_DIR/sib/entry"
@@ -376,6 +376,68 @@ if [ "$(id -u)" != 0 ]; then
   expect_bypass s5_unreadable "$UR"
   chmod 755 "$UR"
 fi
+
+# Malformed archives: an `ar_size` field `<digits><junk>` (the field is
+# digits then space padding), and an odd last member whose `\n` pad byte is
+# missing or another byte. The control (a real `ar` archive whose last
+# member is odd, padded by `ar`) still caches.
+mk_obj "$TMP_DIR/lpx_odd.o" 7
+if [ $(( $(wc -c < "$TMP_DIR/lpx_odd.o") % 2 )) -eq 0 ]; then
+  printf '\0' >> "$TMP_DIR/lpx_odd.o"
+fi
+OC="$TMP_DIR/ar_odd_ok"
+mkdir -p "$OC"
+ar rcs "$OC/liblpx.a" "$TMP_DIR/lpx_odd.o"
+# ar_edit <src.a> <dst.a> <junk|nopad|badpad>: prints `ok`, or `skip` when
+# the last member is even (an archiver that pads members itself)
+ar_edit() {
+  python3 - "$1" "$2" "$3" <<'PYEOF'
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+pos, last = 8, None
+while pos + 60 <= len(b):
+    size = int(bytes(b[pos + 48:pos + 58]).decode().strip())
+    last = (pos, size)
+    pos += 60 + size + (size & 1)
+lp, lsz = last
+mode = sys.argv[3]
+if mode == "junk":
+    b[lp + 48:lp + 58] = (str(lsz) + "abc").ljust(10).encode()
+elif lsz & 1 == 0:
+    print("skip")
+    sys.exit(0)
+elif mode == "nopad":
+    assert len(b) == lp + 60 + lsz + 1 and b[-1] == 10
+    del b[-1]
+else:
+    b[-1] = 32
+open(sys.argv[2], "wb").write(bytes(b))
+print("ok")
+PYEOF
+}
+build s5_ar_odd_ok "$OC"
+expect_bin_state s5_ar_odd_ok MISS
+got="$("$TMP_DIR/s5_ar_odd_ok.bin")"
+[ "$got" = 7 ] || fail "s5_ar_odd_ok: binary printed $got, expected 7"
+for m in junk nopad badpad; do
+  AM="$TMP_DIR/ar_$m"
+  mkdir -p "$AM"
+  if [ "$(ar_edit "$OC/liblpx.a" "$AM/liblpx.a" "$m")" = ok ]; then
+    expect_bypass "s5_ar_$m" "$AM" any
+  else
+    echo "  (skip ar_$m: the archiver padded the last member to an even size)"
+  fi
+done
+
+# --- 5c. an empty directory is no unreadable one ---------------------------------
+EM="$TMP_DIR/empty"
+mkdir -p "$EM"
+build s5c_cold "$EM:$L1"
+expect_bin_state s5c_cold MISS
+build s5c_warm "$EM:$L1"
+expect_bin s5c_warm HIT 7
+run_test s5c_test "$EM:$L1"
+expect_test s5c_test MISS passed
 
 # --- 5b. a symlinked entry and its `../lib` sibling ------------------------------
 # `$SL/lib -> $SL/real/entry`: the driver's `$SL/lib/../lib` is
