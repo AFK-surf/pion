@@ -2242,6 +2242,336 @@ batch_slot_rc_dec(Fn *fn, int unified_reordered)
 }
 
 /* =========================================================================
+ * Post-rega forward-CFG live constant/symbol register reuse.
+ * ========================================================================= */
+
+extern int arm64_logimm(uint64_t, int);
+
+typedef struct CrVal CrVal;
+struct CrVal {
+	Sym sym;
+	int64_t bits;
+	uchar valid;
+	uchar cls;   /* Kw or Kl */
+	uchar type;  /* CBits or CAddr */
+};
+
+static int
+cr_arm64_single_imm(int64_t n, int wide)
+{
+	uint64_t u = wide ? (uint64_t)n : (uint64_t)(uint32_t)n;
+	uint64_t inv = wide ? ~u : ((~u) & 0xffffffffULL);
+	int nchunks = wide ? 4 : 2;
+
+	for (int s = 0; s < nchunks; s++) {
+		uint64_t mask = 0xffffULL << (s * 16);
+		if ((u & ~mask) == 0 || (inv & ~mask) == 0)
+			return 1;
+	}
+	return arm64_logimm(u, wide ? Kl : Kw);
+}
+
+enum { CrGprMax = 32 };
+
+static void
+cr_clear_mask(CrVal *rv, int gpr0, bits m)
+{
+	while (m) {
+		int r = bs_firstbit(m);
+		m &= m - 1;
+		rv[r - gpr0].valid = 0;
+	}
+}
+
+static int
+cr_ref_is_tls(const Fn *fn, Ref r)
+{
+	if (rtype(r) == RCon) {
+		const Con *c = &fn->con[r.val];
+		return c->type == CAddr && (c->sym.type & SThr) != 0;
+	}
+	if (rtype(r) == RMem) {
+		const Con *c = &fn->mem[r.val].offset;
+		return c->type == CAddr && (c->sym.type & SThr) != 0;
+	}
+	return 0;
+}
+
+static int
+cr_find_reg(const CrVal *rv, int gpr0, bits gpr_mask, int exclude_reg,
+	int type, Sym sym, int64_t bits_val, int match_sz)
+{
+	bits m = gpr_mask;
+
+	while (m) {
+		int r = bs_firstbit(m);
+		const CrVal *v = &rv[r - gpr0];
+		m &= m - 1;
+		if (r == exclude_reg || !v->valid || v->type != type)
+			continue;
+		if (type == CAddr) {
+			if (v->cls == Kl && symeq(v->sym, sym) && v->bits == bits_val)
+				return r;
+		} else {
+			if (match_sz == 8) {
+				if (v->cls == Kl && v->bits == bits_val)
+					return r;
+			} else if (match_sz == 4) {
+				if ((uint32_t)v->bits == (uint32_t)bits_val)
+					return r;
+			} else if (match_sz == 2) {
+				if ((uint16_t)v->bits == (uint16_t)bits_val)
+					return r;
+			} else if (match_sz == 1) {
+				if ((uint8_t)v->bits == (uint8_t)bits_val)
+					return r;
+			}
+		}
+	}
+	return -1;
+}
+
+static void
+reuse_const_regs(Fn *fn)
+{
+	int is_amd64 = strncmp(T.name, "amd64", 5) == 0;
+	int is_arm64 = strncmp(T.name, "arm64", 5) == 0;
+	bits gpr_mask = 0;
+	bits rsave_mask = 0;
+	int gpr0, r_end, ngpr;
+	size_t stride, row_bytes;
+	CrVal stk_out[8 * CrGprMax];
+	CrVal *rv_out;
+
+	if ((!is_amd64 && !is_arm64) || fn->nblk == 0)
+		return;
+
+	gpr0 = T.gpr0;
+	r_end = gpr0 + T.ngpr;
+	if (r_end > Tmp0)
+		r_end = Tmp0;
+	ngpr = r_end - gpr0;
+	if (ngpr <= 0)
+		return;
+	assert(ngpr <= CrGprMax);
+	stride = (size_t)ngpr;
+	row_bytes = stride * sizeof(CrVal);
+
+	for (int r = gpr0; r < r_end; r++) {
+		if ((T.rglob | T.jtblclob) & BIT(r))
+			continue;
+		gpr_mask |= BIT(r);
+	}
+	for (int ri = 0; T.rsave[ri] >= 0; ri++) {
+		int r = T.rsave[ri];
+		if (r < Tmp0 && (gpr_mask & BIT(r)))
+			rsave_mask |= BIT(r);
+	}
+
+	rv_out = ((size_t)fn->nblk * stride <= 8 * CrGprMax)
+		? stk_out
+		: emalloc((size_t)fn->nblk * row_bytes);
+
+	for (uint bi = 0; bi < fn->nblk; bi++) {
+		Blk *b = fn->rpo[bi];
+		CrVal rv[CrGprMax];
+		int all_fwd = (bi > 0 && b->npred > 0);
+		int jtbl_reg = (b->jmp.type == Jjtbl && isreg(b->jmp.arg))
+			? (int)b->jmp.arg.val
+			: -1;
+
+		for (uint pi = 0; all_fwd && pi < b->npred; pi++) {
+			if (b->pred[pi]->id >= bi)
+				all_fwd = 0;
+		}
+		if (all_fwd) {
+			memcpy(rv, rv_out + (size_t)b->pred[0]->id * stride, row_bytes);
+			for (uint pi = 1; pi < b->npred; pi++) {
+				const CrVal *pv = rv_out + (size_t)b->pred[pi]->id * stride;
+				bits m = gpr_mask;
+				while (m) {
+					int r = bs_firstbit(m);
+					int idx = r - gpr0;
+					m &= m - 1;
+					if (!rv[idx].valid)
+						continue;
+					if (!pv[idx].valid || pv[idx].cls != rv[idx].cls
+					|| pv[idx].type != rv[idx].type || pv[idx].bits != rv[idx].bits
+					|| (rv[idx].type == CAddr && !symeq(pv[idx].sym, rv[idx].sym)))
+						rv[idx].valid = 0;
+				}
+			}
+		} else {
+			memset(rv, 0, row_bytes);
+		}
+
+		for (uint k = 0; k < b->nins; k++) {
+			Ins *i = &b->ins[k];
+
+			if (i->op == Onop || i->op == Odbgloc)
+				continue;
+
+			/* (1a) amd64 integer Ostore* constant operand reuse. */
+			if (is_amd64 && INRANGE(i->op, Ostoreb, Ostorel)
+			&& rtype(i->arg[0]) == RCon && !cr_ref_is_tls(fn, i->arg[1])) {
+				int ssz = storesz(i);
+				const Con *c = &fn->con[i->arg[0].val];
+				if ((ssz == 1 || ssz == 2 || ssz == 4 || ssz == 8)
+				&& (c->type == CBits
+				    || (c->type == CAddr && (c->sym.type & ~SExt) == SGlo && ssz == 8))) {
+					int found = cr_find_reg(rv, gpr0, gpr_mask, -1,
+						c->type, c->sym, c->bits.i, ssz);
+					if (found >= 0)
+						i->arg[0] = TMP(found);
+				}
+			}
+
+			/* (1b) amd64 Ocopy SLOT(s), RCon(c) reuse. */
+			if (is_amd64 && i->op == Ocopy && !KBASE(i->cls)
+			&& rtype(i->to) == RSlot && rtype(i->arg[0]) == RCon) {
+				const Con *c = &fn->con[i->arg[0].val];
+				if ((c->type == CAddr && (c->sym.type & ~SExt) == SGlo && i->cls == Kl)
+				|| (c->type == CBits && (i->cls == Kl || i->cls == Kw))) {
+					int msz = (i->cls == Kl) ? 8 : 4;
+					int found = cr_find_reg(rv, gpr0, gpr_mask, -1,
+						c->type, c->sym, c->bits.i, msz);
+					if (found >= 0)
+						i->arg[0] = TMP(found);
+				}
+			}
+
+			/* (2) Ocopy/Oaddr constant load into a tracked GPR. */
+			if ((i->op == Ocopy || i->op == Oaddr) && !KBASE(i->cls)
+			&& (i->op != Oaddr || i->cls == Kl)
+			&& isreg(i->to) && i->to.val < Tmp0 && (gpr_mask & BIT(i->to.val))
+			&& rtype(i->arg[0]) == RCon) {
+				int dst = (int)i->to.val;
+				int didx = dst - gpr0;
+				int cls = (i->op == Oaddr) ? Kl : i->cls;
+				const Con *c = &fn->con[i->arg[0].val];
+				if ((c->type == CAddr && (c->sym.type & ~SExt) == SGlo && cls == Kl)
+				|| (c->type == CBits && (cls == Kw || cls == Kl))) {
+					int64_t nbits = (c->type == CBits && cls == Kw)
+						? (int64_t)(uint32_t)c->bits.i
+						: c->bits.i;
+					if (rv[didx].valid && rv[didx].cls == cls
+					&& rv[didx].type == c->type && rv[didx].bits == nbits
+					&& (c->type != CAddr || symeq(rv[didx].sym, c->sym))
+					&& !(dst == jtbl_reg && cls == Kw)) {
+						*i = (Ins){.op = Onop};
+						continue;
+					}
+					int worth = 0;
+					if (c->type == CAddr) {
+						worth = 1;
+					} else if (nbits != 0) {
+						if (is_amd64)
+							worth = 1;
+						else if (is_arm64 && !cr_arm64_single_imm(nbits, cls == Kl))
+							worth = 1;
+					}
+					if (worth) {
+						int msz = (cls == Kl) ? 8 : 4;
+						int found = cr_find_reg(rv, gpr0, gpr_mask, dst,
+							c->type, c->sym, nbits, msz);
+						if (found >= 0) {
+							i->op = Ocopy;
+							i->cls = cls;
+							i->arg[0] = TMP(found);
+							i->arg[1] = R;
+						}
+					}
+					rv[didx].valid = 1;
+					rv[didx].cls = (uchar)cls;
+					rv[didx].type = (uchar)c->type;
+					rv[didx].sym = c->sym;
+					rv[didx].bits = nbits;
+					continue;
+				}
+			}
+
+			/* (3) Register-to-register Ocopy propagation. */
+			if (i->op == Ocopy && !KBASE(i->cls)
+			&& isreg(i->to) && isreg(i->arg[0])) {
+				int dst = (int)i->to.val;
+				int src = (int)i->arg[0].val;
+				if (dst < Tmp0 && (gpr_mask & BIT(dst))) {
+					int didx = dst - gpr0;
+					if (src < Tmp0 && (gpr_mask & BIT(src)) && rv[src - gpr0].valid) {
+						int sidx = src - gpr0;
+						if (i->cls == Kl && rv[sidx].cls == Kl) {
+							rv[didx] = rv[sidx];
+						} else if (i->cls == Kw && rv[sidx].type == CBits) {
+							rv[didx].valid = 1;
+							rv[didx].cls = Kw;
+							rv[didx].type = CBits;
+							rv[didx].bits = (int64_t)(uint32_t)rv[sidx].bits;
+						} else {
+							rv[didx].valid = 0;
+						}
+					} else {
+						rv[didx].valid = 0;
+					}
+				}
+				continue;
+			}
+
+			/* (4) Conservative clobber invalidation. */
+			if (cr_ref_is_tls(fn, i->arg[0]) || cr_ref_is_tls(fn, i->arg[1]))
+				cr_clear_mask(rv, gpr0, rsave_mask);
+			switch (i->op) {
+			case Ocall:
+			case Osalloc:
+				cr_clear_mask(rv, gpr0, rsave_mask);
+				break;
+			case Oswap:
+				if (isreg(i->arg[0]) && i->arg[0].val < Tmp0
+				&& (gpr_mask & BIT(i->arg[0].val)))
+					rv[i->arg[0].val - gpr0].valid = 0;
+				if (isreg(i->arg[1]) && i->arg[1].val < Tmp0
+				&& (gpr_mask & BIT(i->arg[1].val)))
+					rv[i->arg[1].val - gpr0].valid = 0;
+				break;
+			case Oblit0:
+			case Oblit1:
+				cr_clear_mask(rv, gpr0, gpr_mask);
+				break;
+			case Oxdiv: case Oxidiv: case Oxmul: case Oximul:
+			case Odiv: case Oudiv: case Orem: case Ourem:
+			case Osign:
+				if (is_amd64)
+					cr_clear_mask(rv, gpr0, rsave_mask);
+				break;
+			case Ocopy:
+			case Oaddr:
+			case Oadd: case Osub: case Oneg: case Omul: case Osqrt:
+			case Obswap: case Oand: case Oor: case Oxor:
+			case Oshl: case Oshr: case Osar: case Oror:
+			case Osmulh: case Oumulh: case Octz: case Oclz:
+			case Ofloor: case Oceil: case Otrunc:
+			case Oxcmp: case Oxtest: case Oxbsf: case Oxbsr:
+			case Oacmp: case Oacmn: case Oatst: case Oafcmp:
+				break;
+			default:
+				if (!isload(i->op) && !isstore(i->op)
+				&& !INRANGE(i->op, Oextsb, Ocast)
+				&& !INRANGE(i->op, Oflag, Oflag1)
+				&& !INRANGE(i->op, Oxsel, Oxsel1))
+					cr_clear_mask(rv, gpr0, gpr_mask);
+				break;
+			}
+			if (isreg(i->to) && i->to.val < Tmp0 && (gpr_mask & BIT(i->to.val)))
+				rv[i->to.val - gpr0].valid = 0;
+		}
+
+		memcpy(rv_out + (size_t)bi * stride, rv, row_bytes);
+	}
+
+	if (rv_out != stk_out)
+		free(rv_out);
+}
+
+/* =========================================================================
  * Target-independent post-rega cold Jhlt tail merging.
  * ========================================================================= */
 
@@ -3268,6 +3598,7 @@ compact_spill_slots(Fn *fn)
 	fuse_dead_reloads(fn);
 	unified_reordered = color_spill_slots(fn);
 	batch_slot_rc_dec(fn, unified_reordered);
+	reuse_const_regs(fn);
 	merged = merge_hlt_tails(fn);
 	merged |= merge_jmp_tails(fn, nrpo);
 	if (merged) {

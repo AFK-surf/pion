@@ -324,3 +324,154 @@ EOF
 "$CC_BIN" -O2 "$TMP/rsb_main.c" "$TMP/rsb_host.o" -o "$TMP/rsb_run_obj"
 "$TMP/rsb_run_obj"
 echo "[PASS] rc_slot_batch: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + host run (exact counts incl. dup==2)"
+
+# Post-rega forward-CFG constant/symbol register reuse (reuse_const_regs):
+# verify across amd64_sysv, amd64_win, arm64, arm64_apple under -K (text + --obj),
+# checking exact lea/adrp/imm64 materialization counts and running a native C harness
+# on the host target (both text and --obj).
+CRR="$DIR/const_reg_reuse.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple; do
+  "$QBE" -K -t "$t" -o "$TMP/crr_$t.s" "$CRR"
+  "$QBE" -K -t "$t" --obj -o "$TMP/crr_$t.o" "$CRR"
+  python3 - "$TMP/crr_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+fns = {}
+cur = None
+for line in txt.splitlines():
+    m = re.match(r'^_?(cr_(?:pos|neg)_[a-z0-9_]+):', line)
+    if m:
+        cur = m.group(1)
+        fns[cur] = {"g_tag_load": 0, "imm64_hi": 0}
+        continue
+    if cur is None:
+        continue
+    if targ.startswith("amd64"):
+        if re.search(r'\bleaq\s+_?g_tag\(%rip\)', line):
+            fns[cur]["g_tag_load"] += 1
+        if "1234605616436508552" in line:
+            fns[cur]["imm64_hi"] += 1
+    else:
+        if re.search(r'\badrp\b.*_?g_tag', line):
+            fns[cur]["g_tag_load"] += 1
+        if re.search(r'\bmovk\b.*#0x1122,\s*lsl #48', line):
+            fns[cur]["imm64_hi"] += 1
+
+checks = [
+    ("cr_pos_sym_multi",     "g_tag_load", lambda v: v == 1, "== 1"),
+    ("cr_pos_cfg_fwd",       "g_tag_load", lambda v: v == 1, "== 1"),
+    ("cr_pos_imm64",         "imm64_hi",   lambda v: v == 1, "== 1"),
+    ("cr_neg_loop_backedge", "g_tag_load", lambda v: v >= 2, ">= 2"),
+    ("cr_neg_call_clobber",  "g_tag_load", lambda v: v >= 2, ">= 2"),
+    ("cr_neg_trunc32_imm64", "imm64_hi",   lambda v: v == 2, "== 2"),
+]
+for fn_name, key, pred, desc in checks:
+    got = fns.get(fn_name, {}).get(key, -1)
+    if not pred(got):
+        sys.stderr.write(f"FAIL: const_reg_reuse ({targ}) {fn_name}.{key}={got}, want {desc}\n")
+        sys.exit(1)
+PY
+done
+cat > "$TMP/crr_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern uint64_t g_tag;
+extern uint64_t g_alt;
+
+static volatile uint64_t sink_scratch = 0;
+
+void clobber(void) {
+	/* Touch volatile state and return; compiler emits a real call that clobbers caller-saved regs. */
+	sink_scratch = sink_scratch * 6364136223846793005ULL + 1442695040888963407ULL;
+}
+
+int64_t sink1(int64_t a) {
+	return *(int64_t *)(uintptr_t)a;
+}
+
+int64_t sink2(int64_t a, int64_t b) {
+	return (a == b ? 1 : 0) + *(int64_t *)(uintptr_t)a;
+}
+
+int64_t sink3(int64_t a, int64_t b, int64_t c) {
+	return *(int64_t *)(uintptr_t)a + (b == c ? 7 : 0);
+}
+
+int64_t sink4(int64_t a, int64_t b, int64_t c, int64_t d) {
+	if (a != b || b != c || c != d)
+		return -1;
+	return a;
+}
+
+extern int64_t cr_pos_sym_multi(int64_t *out);
+extern int64_t cr_pos_cfg_fwd(int32_t cond, int64_t *out);
+extern int64_t cr_pos_imm64(int64_t *out);
+extern int64_t cr_neg_loop_backedge(int32_t n, int64_t *out);
+extern int64_t cr_neg_call_clobber(int64_t *out);
+extern int64_t cr_neg_trunc32_imm64(int64_t *out, const int64_t *in);
+
+int main(void) {
+	int64_t buf[8];
+	int64_t tag_addr = (int64_t)(uintptr_t)&g_tag;
+	int64_t alt_addr = (int64_t)(uintptr_t)&g_alt;
+	int64_t tag_val = 1161981756646125696LL;
+	int64_t alt_val = 72623859790382856LL;
+	int64_t imm64 = 1234605616436508552LL;
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_pos_sym_multi(buf) != tag_addr || buf[0] != tag_addr || buf[1] != tag_addr) {
+		fprintf(stderr, "cr_pos_sym_multi mismatch\n");
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_pos_cfg_fwd(1, buf) != tag_val || buf[0] != tag_addr || buf[1] != tag_addr || buf[2] != 0) {
+		fprintf(stderr, "cr_pos_cfg_fwd(1) mismatch\n");
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_pos_cfg_fwd(0, buf) != tag_val + 7 || buf[0] != tag_addr || buf[1] != 0 || buf[2] != tag_addr) {
+		fprintf(stderr, "cr_pos_cfg_fwd(0) mismatch\n");
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_pos_imm64(buf) != imm64 || buf[0] != imm64) {
+		fprintf(stderr, "cr_pos_imm64 mismatch\n");
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	int64_t lr = cr_neg_loop_backedge(3, buf);
+	int64_t want_lr = tag_val + (tag_val + 1) + alt_val + alt_val;
+	if (lr != want_lr || buf[0] != tag_addr || buf[1] != alt_addr || buf[2] != alt_addr) {
+		fprintf(stderr, "cr_neg_loop_backedge mismatch: got %lld want %lld\n", (long long)lr, (long long)want_lr);
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_neg_call_clobber(buf) != tag_val * 2 || buf[0] != tag_val || buf[1] != tag_val) {
+		fprintf(stderr, "cr_neg_call_clobber mismatch\n");
+		return 1;
+	}
+
+	memset(buf, 0, sizeof(buf));
+	if (cr_neg_trunc32_imm64(buf, buf) != imm64 || buf[0] != imm64 || buf[1] != (int64_t)(uint32_t)imm64 || buf[2] != imm64) {
+		fprintf(stderr, "cr_neg_trunc32_imm64 mismatch: buf[0]=%#llx buf[1]=%#llx buf[2]=%#llx\n",
+			(unsigned long long)buf[0], (unsigned long long)buf[1], (unsigned long long)buf[2]);
+		return 1;
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/crr_host.s" "$CRR"
+"$CC_BIN" -O2 "$TMP/crr_main.c" "$TMP/crr_host.s" -o "$TMP/crr_run"
+"$TMP/crr_run"
+"$QBE" -K --obj -o "$TMP/crr_host.o" "$CRR"
+"$CC_BIN" -O2 "$TMP/crr_main.c" "$TMP/crr_host.o" -o "$TMP/crr_run_obj"
+"$TMP/crr_run_obj"
+echo "[PASS] const_reg_reuse: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + host run (sym/cfg/imm64/backedge/call-clobber)"
