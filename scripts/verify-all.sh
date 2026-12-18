@@ -610,6 +610,8 @@ sh "$ROOT_DIR/scripts/test-tv.sh" "$PIONC2" "$OUT_DIR/qbe"  # shard 2
 sh "$ROOT_DIR/tests/e2e/w1b_rgba8_kernels/run_e2e.sh" "$PIONC2"  # shard 2
 # P26-A: native link ([link]/[link.macos]/[link.linux], c_sources .c/.cc, objects .a, search_paths, rpaths, frameworks, pionc test).
 sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC2"  # shard 1
+# LIBRARY_PATH static archives in the nativebin/testbin CAS (Apple clang + ld64: universal archives, LC_LINKER_OPTION, .tbd/.dylib).
+sh "$ROOT_DIR/tests/e2e/libpath_bin_cache/run_e2e.sh" "$PIONC2"  # shard 0
 sh "$ROOT_DIR/std/tls/e2e/run_server_e2e.sh" "$PIONC2"  # shard 2
 sh "$ROOT_DIR/tests/e2e/p74a_topo_init_and_variant/run_e2e.sh" "$PIONC2"  # shard 0
 # P105: AArch64 private spill-slot stp/ldp pairing (arm64_slotpair unit test, text asm, qemu / native Mach-O --obj).

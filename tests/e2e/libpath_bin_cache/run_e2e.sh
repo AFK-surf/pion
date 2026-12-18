@@ -1,0 +1,412 @@
+#!/bin/sh
+# `LIBRARY_PATH` and the linked-binary caches (`nativebin:` / `testbin:`):
+# a `[link] libs` name that resolves to a plain static archive in a
+# `LIBRARY_PATH` directory is cached under the archive's content hash
+# (`drv_library_path_scan`); anything the key cannot prove bypasses the cache.
+#
+#   1. cold MISS, warm HIT (`pionc build` and `pionc test`, testmeta too);
+#   2. the archive rewritten at the same size and mtime: relinked, new value;
+#   3. `dir:` (empty entry = working directory): HIT from a clean cwd, a
+#      `liblpx.a` dropped into the cwd changes the key, `:dir` links it;
+#   4. `A:B` against `B:A` with two copies: two keys, each right;
+#   5. bypass: GNU ld script posing as `liblpx.a` (`INPUT(...)`), thin
+#      archive, dynamic library or stub for the name, implicit libraries
+#      (`libc.a`, `libgcc_s.so`, `crt1.o`, `specs`), universal file whose
+#      slice is no archive, `#pragma comment(lib, ...)` inside an archive
+#      member, unreadable directory;
+#   6. a dynamic library of another name beside the archive still caches.
+#
+# Usage: sh tests/e2e/libpath_bin_cache/run_e2e.sh <pionc>
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
+esac
+
+TMP_DIR="$(mktemp -d)"
+trap 'chmod -R u+rwx "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
+
+fail() {
+  echo "FAIL (libpath_bin_cache): $*" >&2
+  exit 1
+}
+
+echo "=== E2E: LIBRARY_PATH static archives in the linked-binary CAS ==="
+
+CC_BIN="${CC:-cc}"
+OS="$(uname -s)"
+CAS="$TMP_DIR/cas"
+APP="$TMP_DIR/app"
+CWD="$TMP_DIR/cwd"
+mkdir -p "$CAS" "$APP/src" "$CWD"
+# A working directory is never empty (an empty listing is what an
+# unreadable directory gives: fail closed).
+echo "readme" > "$CWD/README"
+
+cat > "$APP/pion.toml" <<'EOF'
+[package]
+name = "lpx_app"
+version = "0.1.0"
+
+[link]
+libs = ["lpx"]
+EOF
+cat > "$APP/src/main.pion" <<'EOF'
+extern "C" fn lpx_val() -> Int64
+fn main(world : World) -> Unit {
+  io_println(world, lpx_val().to_string())
+}
+EOF
+cat > "$APP/src/lpx_test.pion" <<'EOF'
+test "lpx_is_7" { debug_assert(lpx_val() == 7L, "expected 7") }
+EOF
+
+# mk_obj <out.o> <value> [extra C line]
+mk_obj() {
+  printf '#include <stdint.h>\n%s\nint64_t lpx_val(void) { return %s; }\n' "${3:-}" "$2" > "$TMP_DIR/lpx_src.c"
+  "$CC_BIN" -O2 -c "$TMP_DIR/lpx_src.c" -o "$1"
+}
+# mk_lib <dir> <value>: <dir>/liblpx.a
+mk_lib() {
+  mkdir -p "$1"
+  mk_obj "$TMP_DIR/lpx_$2.o" "$2"
+  rm -f "$1/liblpx.a"
+  ar rcs "$1/liblpx.a" "$TMP_DIR/lpx_$2.o"
+}
+
+# build <tag> <LIBRARY_PATH>: links into $TMP_DIR/<tag>.bin from $CWD; trace in <tag>.trace
+build() {
+  (cd "$CWD" && LIBRARY_PATH="$2" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" \
+    "$PIONC" build -o "$TMP_DIR/$1.bin" "$APP" 2>"$TMP_DIR/$1.trace") ||
+    { cat "$TMP_DIR/$1.trace" >&2; fail "$1: build failed"; }
+}
+# expect_bin <tag> <HIT|MISS> <value>
+expect_bin() {
+  grep -q "^\[cas\] bin=lpx_app $2 " "$TMP_DIR/$1.trace" ||
+    { cat "$TMP_DIR/$1.trace" >&2; fail "$1: expected nativebin $2"; }
+  got="$("$TMP_DIR/$1.bin")"
+  [ "$got" = "$3" ] || fail "$1: binary printed $got, expected $3"
+}
+# expect_bin_state <tag> <HIT|MISS>: the trace only (the value is the caller's)
+expect_bin_state() {
+  grep -q "^\[cas\] bin=lpx_app $2 " "$TMP_DIR/$1.trace" ||
+    { cat "$TMP_DIR/$1.trace" >&2; fail "$1: expected nativebin $2"; }
+}
+# run_test <tag> <LIBRARY_PATH>: `pionc test`; JSON in <tag>.json, trace in <tag>.trace
+run_test() {
+  (cd "$CWD" && LIBRARY_PATH="$2" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" \
+    "$PIONC" test --json "$APP" >"$TMP_DIR/$1.json" 2>"$TMP_DIR/$1.trace") || true
+}
+# expect_test <tag> <HIT|MISS|BYPASS> <passed|failed|any>
+expect_test() {
+  case "$2" in
+    HIT) grep -q '^\[cas\] test=.* HIT ' "$TMP_DIR/$1.trace" ;;
+    *) grep -q "^\[cas\] test=.* $2 bin=" "$TMP_DIR/$1.trace" ;;
+  esac || { cat "$TMP_DIR/$1.trace" >&2; fail "$1: expected testbin $2"; }
+  if [ "$3" = any ]; then
+    :
+  elif [ "$3" = passed ]; then
+    grep -q '"failed":0' "$TMP_DIR/$1.json" || { cat "$TMP_DIR/$1.json" >&2; fail "$1: expected the test to pass"; }
+  else
+    grep -q '"failed":1' "$TMP_DIR/$1.json" || { cat "$TMP_DIR/$1.json" >&2; fail "$1: expected the test to fail (a stale binary)"; }
+  fi
+}
+# expect_bypass <tag> <LIBRARY_PATH> [passed|any]: two `pionc test` runs, both BYPASS
+expect_bypass() {
+  run_test "$1_a" "$2"
+  expect_test "$1_a" BYPASS "${3:-passed}"
+  run_test "$1_b" "$2"
+  expect_test "$1_b" BYPASS "${3:-passed}"
+}
+
+# --- 1. cold MISS, warm HIT ---------------------------------------------------
+L1="$TMP_DIR/l1"
+mk_lib "$L1" 7
+build s1_cold "$L1"
+expect_bin s1_cold MISS 7
+build s1_warm "$L1"
+expect_bin s1_warm HIT 7
+run_test s1_test_cold "$L1"
+expect_test s1_test_cold MISS passed
+run_test s1_test_warm "$L1"
+expect_test s1_test_warm HIT passed
+grep -q '^\[cas\] testmeta=.* HIT' "$TMP_DIR/s1_test_warm.trace" ||
+  { cat "$TMP_DIR/s1_test_warm.trace" >&2; fail "s1_test_warm: expected testmeta HIT"; }
+# The same archive under another absolute path (another worktree) shares it.
+L1B="$TMP_DIR/l1_copy"
+mkdir -p "$L1B"
+cp -p "$L1/liblpx.a" "$L1B/liblpx.a"
+# (Kept for scenario 6: Apple `ar` stamps member times, so a rebuilt archive
+# never has the same bytes there.)
+cp -p "$L1/liblpx.a" "$TMP_DIR/liblpx_s1.a"
+build s1_moved "$L1B"
+expect_bin s1_moved HIT 7
+
+# --- 2. same size, same mtime, other content ----------------------------------
+cp -p "$L1/liblpx.a" "$TMP_DIR/liblpx.ref"
+mk_obj "$TMP_DIR/lpx_8.o" 8
+rm -f "$L1/liblpx.a"
+ar rcs "$L1/liblpx.a" "$TMP_DIR/lpx_8.o"
+[ "$(wc -c < "$L1/liblpx.a")" -eq "$(wc -c < "$TMP_DIR/liblpx.ref")" ] ||
+  fail "s2: the rebuilt archive should keep its size"
+touch -r "$TMP_DIR/liblpx.ref" "$L1/liblpx.a"
+build s2 "$L1"
+expect_bin s2 MISS 8
+run_test s2_test "$L1"
+expect_test s2_test MISS failed
+mk_lib "$L1" 7
+
+# --- 3. empty entry = the working directory -----------------------------------
+build s3_cold "$L1:"
+expect_bin s3_cold MISS 7
+build s3_warm "$L1:"
+expect_bin s3_warm HIT 7
+mk_lib "$TMP_DIR/shadow" 9
+cp "$TMP_DIR/shadow/liblpx.a" "$CWD/liblpx.a"
+build s3_shadow "$L1:"
+expect_bin s3_shadow MISS 7
+build s3_lead ":$L1"
+expect_bin s3_lead MISS 9
+rm -f "$CWD/liblpx.a"
+build s3_clean "$L1:"
+expect_bin s3_clean HIT 7
+
+# --- 4. order of entries --------------------------------------------------------
+LA="$TMP_DIR/la"
+LB="$TMP_DIR/lb"
+mk_lib "$LA" 7
+mk_lib "$LB" 8
+build s4_ab "$LA:$LB"
+expect_bin s4_ab MISS 7
+build s4_ba "$LB:$LA"
+expect_bin s4_ba MISS 8
+build s4_ab2 "$LA:$LB"
+expect_bin s4_ab2 HIT 7
+build s4_ba2 "$LB:$LA"
+expect_bin s4_ba2 HIT 8
+
+# --- 5. bypass ------------------------------------------------------------------
+if [ "$OS" != "Darwin" ]; then
+  # GNU ld runs a text `liblpx.a` as a linker script: its INPUT is unkeyed.
+  LS="$TMP_DIR/ldscript"
+  mk_lib "$TMP_DIR/ldscript_real" 7
+  mkdir -p "$LS"
+  printf 'INPUT(%s)\n' "$TMP_DIR/ldscript_real/liblpx.a" > "$LS/liblpx.a"
+  expect_bypass s5_ldscript "$LS"
+  # A thin archive names its members' files.
+  if ar --help 2>&1 | grep -q 'thin'; then
+    TH="$TMP_DIR/thin"
+    mkdir -p "$TH"
+    ar rcsT "$TH/liblpx.a" "$TMP_DIR/lpx_7.o"
+    expect_bypass s5_thin "$TH"
+  fi
+fi
+
+# A dynamic library (or stub) for the same name.
+DY="$TMP_DIR/dyn"
+mk_lib "$DY" 7
+if [ "$OS" = "Darwin" ]; then
+  "$CC_BIN" -dynamiclib -o "$DY/liblpx.dylib" "$TMP_DIR/lpx_src.c"
+  run_test s5_dyn_a "$DY"
+  expect_test s5_dyn_a BYPASS passed
+else
+  printf '#include <stdint.h>\nint64_t lpx_val(void) { return 7; }\n' > "$TMP_DIR/lpx_dyn.c"
+  "$CC_BIN" -shared -fPIC -o "$DY/liblpx.so" "$TMP_DIR/lpx_dyn.c"
+  (cd "$CWD" && LD_LIBRARY_PATH="$DY" LIBRARY_PATH="$DY" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS" \
+    "$PIONC" test --json "$APP" >"$TMP_DIR/s5_dyn.json" 2>"$TMP_DIR/s5_dyn.trace") || true
+  expect_test s5_dyn BYPASS passed
+fi
+# The stub alone (`.tbd` read by ld64; never by a GNU linker, so it still
+# links the archive there).
+ST="$TMP_DIR/stub"
+mk_lib "$ST" 7
+if [ "$OS" != "Darwin" ]; then
+  printf -- '--- !tapi-tbd\n' > "$ST/liblpx.tbd"
+  expect_bypass s5_tbd "$ST"
+fi
+
+# Libraries the driver links on its own, startup files and GCC's `specs`.
+# (Garbage is enough: GCC and Clang search these entries after the system
+# directories, and ld64 links no libc / libgcc_s / crt1.o.)
+IMPLICIT="libc.a libgcc_s.so crt1.o specs"
+[ "$OS" = "Darwin" ] || IMPLICIT="$IMPLICIT libSystem.tbd"
+for f in $IMPLICIT; do
+  IM="$TMP_DIR/implicit_$f"
+  mk_lib "$IM" 7
+  if [ "$f" = "libc.a" ]; then
+    ar rcs "$IM/libc.a" "$TMP_DIR/lpx_7.o"
+  else
+    printf 'x\n' > "$IM/$f"
+  fi
+  # GCC replaces its built-in specs with this file (the link fails here).
+  if [ "$f" = specs ]; then
+    expect_bypass "s5_implicit_$f" "$IM" any
+  else
+    expect_bypass "s5_implicit_$f" "$IM"
+  fi
+done
+# GCC's target subdirectory for startup files.
+TD="$TMP_DIR/targetdir"
+mk_lib "$TD" 7
+mkdir -p "$TD/x86_64-linux-gnu/14"
+# GCC takes this one ahead of the system's: a real copy keeps the link working.
+CRTI="$("$CC_BIN" -print-file-name=crti.o 2>/dev/null || true)"
+if [ -f "$CRTI" ]; then cp "$CRTI" "$TD/x86_64-linux-gnu/14/crti.o"; else printf 'x\n' > "$TD/x86_64-linux-gnu/14/crti.o"; fi
+expect_bypass s5_target_subdir "$TD"
+# GCC also hands the linker `-L<entry>/<machine>` (and `/<machine>/<version>`):
+# an archive there, with no startup file beside it, bypasses as well.
+TA="$TMP_DIR/targetdir_lib"
+mkdir -p "$TA/x86_64-linux-gnu"
+cp -p "$TMP_DIR/liblpx_s1.a" "$TA/x86_64-linux-gnu/liblpx.a"
+echo "readme" > "$TA/README"
+expect_bypass s5_target_lib "$TA:$L1"
+# GCC's multilib sibling `<entry>/../lib`, searched ahead of the system.
+SB="$TMP_DIR/sib/entry"
+mk_lib "$SB" 7
+mkdir -p "$TMP_DIR/sib/lib"
+LIBGCC="$("$CC_BIN" -print-libgcc-file-name 2>/dev/null || true)"
+if [ -f "$LIBGCC" ]; then cp "$LIBGCC" "$TMP_DIR/sib/lib/libgcc.a"; else printf 'x\n' > "$TMP_DIR/sib/lib/libgcc.a"; fi
+expect_bypass s5_sibling "$SB"
+
+# A universal (fat) header whose slice is no archive (e.g. a dylib).
+FT="$TMP_DIR/fat"
+mkdir -p "$FT"
+python3 - "$FT/liblpx.a" <<'EOF'
+import struct, sys
+body = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+hdr = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x0100000C, 0, 4096, len(body), 12)
+open(sys.argv[1], "wb").write(hdr + b"\0" * (4096 - len(hdr)) + body)
+EOF
+run_test s5_fat "$FT"
+expect_test s5_fat BYPASS any
+grep -q '^\[cas\] test=.* BYPASS .*reason=LIBRARY_PATH$' "$TMP_DIR/s5_fat.trace" ||
+  { cat "$TMP_DIR/s5_fat.trace" >&2; fail "s5_fat: expected reason=LIBRARY_PATH"; }
+if [ "$OS" = "Darwin" ] && command -v lipo >/dev/null 2>&1; then
+  # A real universal archive caches (ld64 reads it).
+  UF="$TMP_DIR/fat_ok"
+  mkdir -p "$UF"
+  mk_obj "$TMP_DIR/lpx_arm.o" 7
+  "$CC_BIN" -arch x86_64 -O2 -c "$TMP_DIR/lpx_src.c" -o "$TMP_DIR/lpx_x86.o"
+  ar rcs "$TMP_DIR/lpx_arm.a" "$TMP_DIR/lpx_arm.o"
+  ar rcs "$TMP_DIR/lpx_x86.a" "$TMP_DIR/lpx_x86.o"
+  lipo -create "$TMP_DIR/lpx_arm.a" "$TMP_DIR/lpx_x86.a" -output "$UF/liblpx.a"
+  build s5_fat_ok_cold "$UF"
+  expect_bin s5_fat_ok_cold MISS 7
+  build s5_fat_ok_warm "$UF"
+  expect_bin s5_fat_ok_warm HIT 7
+fi
+
+# `#pragma comment(lib, ...)` in an archive member: the name would resolve
+# through these directories too.
+AL="$TMP_DIR/autolink"
+mkdir -p "$AL"
+# GCC ignores the pragma: on Linux take Clang when there is one. Apple
+# clang ignores it too: there a `.linker_option` directive writes the same
+# `LC_LINKER_OPTION` load command.
+AL_CC="$CC_BIN"
+if [ "$OS" = "Darwin" ]; then
+  printf '#include <stdint.h>\n__asm__(".linker_option \\"-lm\\"");\nint64_t lpx_val(void) { return 7; }\n' > "$TMP_DIR/lpx_al.c"
+else
+  if command -v clang >/dev/null 2>&1; then AL_CC=clang; fi
+  printf '#include <stdint.h>\n#pragma comment(lib, "m")\nint64_t lpx_val(void) { return 7; }\n' > "$TMP_DIR/lpx_al.c"
+fi
+"$AL_CC" -O2 -c "$TMP_DIR/lpx_al.c" -o "$TMP_DIR/lpx_al.o"
+AL_ON=0
+if [ "$OS" = "Darwin" ]; then
+  otool -l "$TMP_DIR/lpx_al.o" 2>/dev/null | grep -q LC_LINKER_OPTION && AL_ON=1
+elif command -v readelf >/dev/null 2>&1; then
+  readelf -S "$TMP_DIR/lpx_al.o" 2>/dev/null | grep -q '\.deplibs' && AL_ON=1
+fi
+if [ "$AL_ON" = 1 ]; then
+  ar rcs "$AL/liblpx.a" "$TMP_DIR/lpx_al.o"
+  expect_bypass s5_autolink "$AL"
+else
+  echo "  (skip autolink member: $AL_CC emits no .deplibs / LC_LINKER_OPTION)"
+fi
+
+# An object hidden behind an index member's name (`__.SYMDEF/` after a
+# real `/` index): the linker may still take it through the index.
+IX="$TMP_DIR/index_member"
+mkdir -p "$IX"
+python3 - "$TMP_DIR/lpx_7.o" "$IX/liblpx.a" <<'EOF'
+import sys
+obj = open(sys.argv[1], "rb").read()
+def member(name, data):
+    h = name.ljust(16).encode() + b"0".ljust(12) + b"0".ljust(6) + b"0".ljust(6) + b"644".ljust(8) + str(len(data)).ljust(10).encode() + b"`\n"
+    return h + data + (b"\n" if len(data) & 1 else b"")
+symtab = (0).to_bytes(4, "big")
+open(sys.argv[2], "wb").write(b"!<arch>\n" + member("/", symtab) + member("__.SYMDEF/", obj) + member("lpx.o/", obj))
+EOF
+expect_bypass s5_index_member "$IX" any
+
+# A FIFO (no writer) where an archive could be: never read, never a hang.
+if command -v mkfifo >/dev/null 2>&1; then
+  FF="$TMP_DIR/fifo"
+  mkdir -p "$FF"
+  mkfifo "$FF/liblpx.a"
+  expect_bypass s5_fifo "$L1:$FF"
+fi
+
+# The same name in another letter case: a case-sensitive file system makes
+# `-llpx` skip it, a case-insensitive one opens it. Never keyed as either.
+if [ "$OS" != "Darwin" ]; then
+  CA="$TMP_DIR/case_a"
+  CB="$TMP_DIR/case_b"
+  mk_lib "$CA" 7
+  mk_lib "$CB" 8
+  # (Scenario 4 cached these two archives in this order already.)
+  build s5_case_cold "$CA:$CB"
+  expect_bin s5_case_cold HIT 7
+  mv "$CA/liblpx.a" "$CA/libLpx.a"
+  build s5_case "$CA:$CB"
+  # (`pionc build` prints no `bin=` line when the binary is not cached.)
+  grep -q '^\[cas\] bin=lpx_app \(HIT\|MISS\)' "$TMP_DIR/s5_case.trace" &&
+    { cat "$TMP_DIR/s5_case.trace" >&2; fail "s5_case: expected the nativebin cache bypassed"; }
+  got="$("$TMP_DIR/s5_case.bin")"
+  [ "$got" = 8 ] || fail "s5_case: binary printed $got, expected 8 (a stale 7 is a wrong HIT)"
+fi
+
+# A directory the linker can search but not list.
+if [ "$(id -u)" != 0 ]; then
+  UR="$TMP_DIR/unreadable"
+  mk_lib "$UR" 7
+  chmod 311 "$UR"
+  expect_bypass s5_unreadable "$UR"
+  chmod 755 "$UR"
+fi
+
+# --- 5b. a symlinked entry and its `../lib` sibling ------------------------------
+# `$SL/lib -> $SL/real/entry`: the driver's `$SL/lib/../lib` is
+# `$SL/real/lib`, never `$SL/lib` itself (a lexical `..` fold would reuse the
+# entry's archive hash for the sibling and miss an edit there).
+SL="$TMP_DIR/symlinked"
+mk_lib "$SL/real/entry" 7
+mk_lib "$SL/real/lib" 8
+ln -s "$SL/real/entry" "$SL/lib"
+build s5b_cold "$SL/lib"
+mk_lib "$SL/real/lib" 9
+build s5b_edit "$SL/lib"
+expect_bin_state s5b_edit MISS
+got="$("$TMP_DIR/s5b_edit.bin")"
+case "$got" in
+  7 | 9) ;;
+  *) fail "s5b_edit: binary printed $got, expected 7 or 9 (8 is a stale HIT)" ;;
+esac
+
+# --- 6. a dynamic library of another name does not matter ----------------------
+OT="$TMP_DIR/other"
+mkdir -p "$OT"
+cp -p "$TMP_DIR/liblpx_s1.a" "$OT/liblpx.a"
+printf '#include <stdint.h>\nint64_t other_val(void) { return 1; }\n' > "$TMP_DIR/other.c"
+if [ "$OS" = "Darwin" ]; then
+  "$CC_BIN" -dynamiclib -o "$OT/libother.dylib" "$TMP_DIR/other.c"
+else
+  "$CC_BIN" -shared -fPIC -o "$OT/libother.so" "$TMP_DIR/other.c"
+fi
+# (The archive is the one of scenario 1: its entry still hits.)
+build s6 "$OT"
+expect_bin s6 HIT 7
+
+echo "(libpath_bin_cache) LIBRARY_PATH static archives: content-keyed HIT/MISS, cwd entry, order, fail-closed bypasses -> OK"
