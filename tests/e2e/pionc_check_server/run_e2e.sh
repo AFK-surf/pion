@@ -252,6 +252,221 @@ assert s_ws.wait(timeout=10) == 0
 print("  protocol + equivalence + 64MiB + query types + reload pin: OK")
 PY
 
+# 1b. Early cut-off: answers repeated requests from the last answer (embedded
+#     files read again), checks only edited bodies against the last clean full
+#     check, and falls back to the full check for everything else. Every answer
+#     is compared with a cold `pionc check --json` of the same sources.
+python3 - "$PIONC" "$TMP_DIR" <<'PY'
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+pionc = sys.argv[1]
+tmp = sys.argv[2]
+root = os.path.abspath(os.path.join(tmp, "cutoff"))
+
+A = """let LOG : Array[Int] = []
+
+pub fn bump(x : Int) -> Int {
+  @@bump@@
+}
+"""
+B = """pub fn run(world : World) -> Int {
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = bump(1)
+    })
+  })
+  let _ = pick([true], 0, false)
+  pick([1, 2], 0, 9) + clamp(5, 0, 3) + CA
+}
+"""
+C = """pub fn pick[T](xs : Array[T], i : Int, d : T) -> T {
+  @@pick@@
+}
+"""
+V = """#verify
+pub fn clamp(x : Int, lo : Int, hi : Int) -> Int {
+  @@clamp@@
+}
+
+fn plain(x : Int) -> Int {
+  x + 1
+}
+"""
+K = """let CA : Int = ca()
+
+fn ca() -> Int {
+  @@ca@@
+}
+
+let CB : Int = cb()
+
+fn cb() -> Int {
+  @@cb@@
+}
+"""
+INIT = {"bump": "x + 1", "pick": "if i < xs.length() { xs[i] } else { d }",
+        "clamp": "if x < lo { lo } else if x > hi { hi } else { x }", "ca": "1", "cb": "2"}
+
+
+def render(st):
+    out = {}
+    for name, tpl in (("a", A), ("b", B), ("c", C), ("v", V), ("k", K)):
+        t = tpl
+        for key, val in st.items():
+            t = t.replace("@@" + key + "@@", val)
+        out["src/" + name + ".pion"] = t
+    return out
+
+
+def write_pkg(d, files, extra=None):
+    os.makedirs(os.path.join(d, "src"), exist_ok=True)
+    with open(os.path.join(d, "pion.toml"), "w") as f:
+        f.write('[package]\nname = "cut"\nversion = "0.1.0"\n')
+    for rel, text in list(files.items()) + list((extra or {}).items()):
+        with open(os.path.join(d, rel), "w") as f:
+            f.write(text)
+
+
+def norm(raw, d):
+    doc = json.loads(raw)
+    diags = json.dumps(doc["diagnostics"], separators=(",", ":"))
+    for prefix in (os.path.realpath(d), d):
+        diags = diags.replace(prefix + "/", "<P>/").replace(prefix, "<P>")
+    return '{"ok":%s,"diagnostics":%s}' % (json.dumps(doc["ok"]), diags)
+
+
+n_cold = [0]
+
+
+def cold(files, extra=None):
+    n_cold[0] += 1
+    d = os.path.join(root, "cold%d" % n_cold[0])
+    write_pkg(d, files, extra)
+    env = dict(os.environ)
+    env["PION_CACHE_DIR"] = os.path.join(root, "cas_cold")
+    p = subprocess.run([pionc, "check", "--json", d], capture_output=True, text=True, env=env)
+    out = norm(p.stdout.strip(), d)
+    shutil.rmtree(d)
+    return out
+
+
+srv_dir = os.path.join(root, "srv")
+write_pkg(srv_dir, render(INIT))
+env = dict(os.environ)
+env["PION_CACHE_DIR"] = os.path.join(root, "cas_srv")
+env["PION_CHECK_SERVER_TRACE"] = "1"
+srv = subprocess.Popen([pionc, "check", "--server", srv_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True, env=env)
+expect = []
+
+
+def ask(req, path, cold_files=None, cold_extra=None):
+    srv.stdin.write(json.dumps(req) + "\n")
+    srv.stdin.flush()
+    raw = srv.stdout.readline()
+    assert raw, "server exited: " + srv.stderr.read()
+    expect.append(path)
+    if cold_files is not None:
+        warm = norm(raw, srv_dir)
+        want = cold(cold_files, cold_extra)
+        assert warm == want, "request %d (%s): server answer differs from cold check\n  server: %s\n  cold:   %s" % (
+            len(expect) - 1, req, warm, want)
+    return json.loads(raw)
+
+
+def overlay(st):
+    return {"files": render(st)}
+
+
+def edit(**kw):
+    st = dict(INIT)
+    st.update(kw)
+    return st
+
+
+base = render(INIT)
+assert ask({}, "full", base)["ok"] is True
+ask({}, "unchanged", base)
+# A body edit: only that file is checked.
+st = edit(bump="x + 2")
+assert ask(overlay(st), "selective", render(st))["ok"] is True
+ask(overlay(st), "unchanged", render(st))
+# Back to the clean base: answered from it.
+ask(overlay(INIT), "unchanged", base)
+# A body edit with a type error: reported by the full check, exactly.
+st = edit(bump='x + "s"')
+assert ask(overlay(st), "full", render(st))["ok"] is False
+# Fixed again: selective against the same clean base.
+st = edit(bump="x + 3")
+assert ask(overlay(st), "selective", render(st))["ok"] is True
+# A body that now writes a mutable global another file's `spawn` reaches.
+st = edit(bump="LOG.push(1)\n  x + LOG.length()")
+r = ask(overlay(st), "full", render(st))
+assert r["ok"] is False and any(d["code"] == "E_NOT_SEND" or "Send" in d["message"] for d in r["diagnostics"]), r
+# `#verify` body calling an unverified function.
+st = edit(clamp="plain(x) - 1")
+r = ask(overlay(st), "full", render(st))
+assert [d["code"] for d in r["diagnostics"]] == ["E_VERIFY_UNVERIFIED_CALLEE"], r
+# A generic body another file instantiates: the error is in the other file.
+st = edit(pick="xs[i] + d")
+r = ask(overlay(st), "full", render(st))
+assert [(d["code"], os.path.basename(d["file"])) for d in r["diagnostics"]] == [("E_TYPE_MISMATCH", "b.pion")], r
+# A constant initialization cycle through function bodies.
+st = edit(ca="CB + 1", cb="CA + 1")
+r = ask(overlay(st), "full", render(st))
+assert r["ok"] is False and any(d["code"] == "E_CONST_CYCLE" for d in r["diagnostics"]), r
+# `include_types` is always answered by a full check, then repeated from it.
+st = edit(bump="x + 4")
+t1 = ask(dict(overlay(st), include_types=True), "full", render(st))
+t2 = ask(dict(overlay(st), include_types=True), "unchanged", render(st))
+assert t1 == t2 and len(t1["types"]) == 5
+# `reload` starts over.
+assert ask({"reload": True}, "reload")["reloaded"] is True
+ask({}, "full", base)
+st = edit(bump="x + 5")
+ask(overlay(st), "selective", render(st))
+
+# Compile-time builtins: a repeated request reads the embedded file again.
+emb_dir = os.path.join(root, "emb")
+EMB = {"src/e.pion": 'let TABLE : String = include_str("t.txt")\n\npub fn n() -> Int {\n  TABLE.length()\n}\n',
+       "src/f.pion": "pub fn g() -> Int {\n  n() + 1\n}\n"}
+write_pkg(emb_dir, EMB, {"src/t.txt": "abc\n"})
+srv.stdin.write(json.dumps({"quit": True}) + "\n")
+srv.stdin.flush()
+srv.stdout.readline()
+srv.wait(timeout=30)
+paths = [l.split()[1] for l in srv.stderr.read().splitlines() if l.startswith("[check-server] ")]
+want_paths = [p for p in expect if p != "reload"]
+assert paths == want_paths, "paths %s, expected %s" % (paths, want_paths)
+
+srv_dir = emb_dir
+srv = subprocess.Popen([pionc, "check", "--server", emb_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True, env=env)
+expect = []
+assert ask({}, "full", EMB, {"src/t.txt": "abc\n"})["ok"] is True
+os.remove(os.path.join(emb_dir, "src", "t.txt"))
+r = ask({}, "unchanged", EMB)
+assert r["ok"] is False, r
+with open(os.path.join(emb_dir, "src", "t.txt"), "w") as f:
+    f.write("abcd\n")
+assert ask({}, "unchanged", EMB, {"src/t.txt": "abcd\n"})["ok"] is True
+# A body edit in a package with compile-time builtins: full check.
+st = dict(EMB)
+st["src/f.pion"] = "pub fn g() -> Int {\n  n() + 2\n}\n"
+assert ask({"files": st}, "full", st, {"src/t.txt": "abcd\n"})["ok"] is True
+srv.stdin.write(json.dumps({"quit": True}) + "\n")
+srv.stdin.flush()
+srv.stdout.readline()
+srv.wait(timeout=30)
+paths = [l.split()[1] for l in srv.stderr.read().splitlines() if l.startswith("[check-server] ")]
+assert paths == expect, "paths %s, expected %s" % (paths, expect)
+print("  early cut-off (unchanged / selective / full fallbacks, embedded files re-read): OK")
+PY
+
 # 2. 19-case `for x in arr` adversarial matrix + pipe regression (Native dev/release + Wasm32 dev/release)
 cat > "$TMP_DIR/for_in_matrix.pion" <<'PION'
 fn check(cond : Bool, msg : String) -> Unit {

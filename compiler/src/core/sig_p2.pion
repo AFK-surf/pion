@@ -8972,3 +8972,150 @@ fn compute_const_init_plan_from_tl_resolved(file_sigs : Array[String]) -> ConstI
 pub fn compute_const_init_plan_from_sigs(raw_sigs : Array[String]) -> ConstInitPlan {
   compute_const_init_plan_from_tl_resolved(sig_tl_reads_as_calls(raw_sigs))
 }
+
+///|
+fn iface_extra_put_flag(sb : StringBuilder, b : Bool) -> Unit {
+  sb.write_string(if b { "1" } else { "0" })
+}
+
+///|
+fn iface_extra_put_params(sb : StringBuilder, params : Array[Param]) -> Unit {
+  sb.write_string("(")
+  for p in params {
+    write_param_sig_ex(sb, p, false, true)
+    sb.write_string(",")
+  }
+  sb.write_string(")")
+}
+
+///|
+fn iface_extra_put_fn(sb : StringBuilder, fd : FnDecl) -> Unit {
+  sb.write_string("fn ")
+  sb.write_string(fd.receiver_type)
+  sb.write_string("::")
+  sb.write_string(fd.name)
+  sb.write_string(" ")
+  iface_extra_put_flag(sb, fd.is_pub)
+  iface_extra_put_flag(sb, fd.no_io)
+  iface_extra_put_flag(sb, fd.is_into)
+  iface_extra_put_flag(sb, fd.is_verify)
+  iface_extra_put_flag(sb, fd.is_verify_opaque)
+  iface_extra_put_params(sb, fd.params)
+  sb.write_string(type_expr_to_string(fd.ret_ty))
+  sb.write_string("\n")
+}
+
+///|
+fn iface_extra_put_json_defaults(sb : StringBuilder, attrs : Array[Option[JsonAttr]]) -> Unit {
+  for a in attrs {
+    match a {
+      Some(ja) =>
+        match ja.default_expr {
+          Some(e) => {
+            sb.write_string(" json-default=")
+            stub_write_expr_loc(sb, stub_loc_disabled(), e)
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+}
+
+///|
+/// What of a file's declarations other files see beyond its
+/// `emit_file_sig_entries` rows (`check --server`'s early cut-off compares
+/// both): imports and re-exports, visibility and the
+/// `#no_io` / `#verify` / `#into` flags, every default value and constant
+/// initializer in full, and the file's tests. Two versions of a file with the
+/// same rows and the same text here differ only in non-generic function
+/// bodies.
+pub fn file_interface_extra(f : SourceFile) -> String {
+  let sb = StringBuilder()
+  for im in f.imports {
+    sb.write_string("import ")
+    sb.write_string(json_quote(im.path))
+    sb.write_string(" as ")
+    sb.write_string(json_quote(im.alias_name))
+    sb.write_string("\n")
+  }
+  for u in f.uses {
+    sb.write_string("use ")
+    sb.write_string(json_quote(u.alias_name))
+    sb.write_string(" ")
+    sb.write_string(json_quote(u.sym))
+    sb.write_string(" ")
+    sb.write_string(json_quote(u.export_name))
+    sb.write_string("\n")
+  }
+  sb.write_string("handles " + f.handle_mask.to_string() + " derives " + f.derive_count.to_string() + "\n")
+  for d in f.decls {
+    match d {
+      DStruct(sd) => {
+        sb.write_string("struct " + sd.name + " ")
+        iface_extra_put_flag(sb, sd.is_pub)
+        let attrs : Array[Option[JsonAttr]] = []
+        for fld in sd.fields {
+          attrs.push(fld.json)
+        }
+        iface_extra_put_json_defaults(sb, attrs)
+        sb.write_string("\n")
+      }
+      DEnum(ed) => {
+        sb.write_string("enum " + ed.name + " ")
+        iface_extra_put_flag(sb, ed.is_pub)
+        let attrs : Array[Option[JsonAttr]] = []
+        for v in ed.variants {
+          attrs.push(v.json)
+        }
+        iface_extra_put_json_defaults(sb, attrs)
+        sb.write_string("\n")
+      }
+      DFn(fd) => iface_extra_put_fn(sb, fd)
+      DExternFn(ed) => {
+        sb.write_string("extern " + ed.name + " ")
+        iface_extra_put_flag(sb, ed.is_pub)
+        iface_extra_put_flag(sb, ed.no_io)
+        iface_extra_put_flag(sb, ed.any_thread)
+        iface_extra_put_flag(sb, ed.has_body)
+        sb.write_string("\n")
+      }
+      DTrait(td) => {
+        sb.write_string("trait " + td.name + " ")
+        iface_extra_put_flag(sb, td.is_pub)
+        for m in td.methods {
+          sb.write_string(" " + m.name)
+          iface_extra_put_params(sb, m.params)
+        }
+        sb.write_string("\n")
+      }
+      DImpl(id) => {
+        sb.write_string("impl " + id.trait_name + " for " + id.target_type + " ")
+        iface_extra_put_flag(sb, id.is_pub)
+        iface_extra_put_flag(sb, id.is_verify)
+        sb.write_string("\n")
+        for md in id.methods {
+          iface_extra_put_fn(sb, md)
+        }
+      }
+      DConst(cd) => {
+        sb.write_string("const " + cd.name + " ")
+        iface_extra_put_flag(sb, cd.is_pub)
+        iface_extra_put_flag(sb, cd.is_thread_local)
+        iface_extra_put_flag(sb, cd.no_io)
+        sb.write_string(" = ")
+        stub_write_expr_loc(sb, stub_loc_disabled(), cd.value)
+        sb.write_string("\n")
+      }
+      DTest(td) => {
+        sb.write_string("test " + json_quote(td.name) + " ")
+        iface_extra_put_flag(sb, td.is_bench)
+        iface_extra_put_flag(sb, td.no_io)
+        iface_extra_put_flag(sb, td.has_params)
+        iface_extra_put_params(sb, td.params)
+        sb.write_string("\n")
+      }
+    }
+  }
+  sb.to_string()
+}
