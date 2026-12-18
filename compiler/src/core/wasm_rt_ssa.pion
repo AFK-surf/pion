@@ -3399,6 +3399,48 @@ pub fn wasm_rt_ssa_template(sym : String) -> String {
       #|    storel %d, %p3
       #|    ret %obj
       #|}
-    _ => simd_bytes_ssa_template(sym)
+    _ => if sym.length() == 16 && sym.starts_with("__pion_rtw2_box") { wasm_box_ssa_template(sym.code_unit_at(15) - 48) } else { simd_bytes_ssa_template(sym) }
   }
+}
+
+///|
+/// Wasm32 compact constructor `$__pion_rtw2_box<n>(w meta, l v0, ...)` (SPEC.md §4.2):
+/// `tag = meta & 15`, the slot mask `(meta >> 4) & (2^n - 1)` becomes the
+/// negative slot-mask drop word `-1 - mask` (`0` for none), and each slot set
+/// in `(meta >> 9) & (2^n - 1)` is retained after the stores.
+fn wasm_box_ssa_template(n : Int) -> String {
+  if n < 1 || n > 5 {
+    return ""
+  }
+  let m = ((1 << n) - 1).to_string()
+  let sb = StringBuilder()
+  sb.write_string("function l $__pion_rtw2_box" + n.to_string() + "(w %meta")
+  let mut i = 0
+  while i < n {
+    sb.write_string(", l %v" + i.to_string())
+    i = i + 1
+  }
+  sb.write_string(
+    ") {\n@start\n    %tag =w and %meta, 15\n    %d4 =w shr %meta, 4\n    %dm =w and %d4, " + m +
+    "\n    %dl =l extuw %dm\n    %nd =l xor %dl, -1\n    %nz =w cnew %dm, 0\n    %nzl =l extuw %nz\n" +
+    "    %sel =l mul %nzl, -1\n    %drop =l and %nd, %sel\n" +
+    "    %p =l call $pion_alloc_uninit(w " + (n * 8).to_string() + ", w %tag, l %drop)\n    storel %v0, %p\n",
+  )
+  i = 1
+  while i < n {
+    let ks = i.to_string()
+    sb.write_string("    %p" + ks + " =l add %p, " + (i * 8).to_string() + "\n    storel %v" + ks + ", %p" + ks + "\n")
+    i = i + 1
+  }
+  sb.write_string("    %r9 =w shr %meta, 9\n    %rm =w and %r9, " + m + "\n    jnz %rm, @c0, @done\n@c0\n")
+  i = 0
+  while i < n {
+    let ks = i.to_string()
+    let next = if i + 1 < n { "@c" + (i + 1).to_string() } else { "@done" }
+    sb.write_string("    %b" + ks + " =w and %rm, " + (1 << i).to_string() + "\n    jnz %b" + ks + ", @i" + ks + ", " + next + "\n")
+    sb.write_string("@i" + ks + "\n    call $pion_rc_inc(l %v" + ks + ")\n" + next + "\n")
+    i = i + 1
+  }
+  sb.write_string("    ret %p\n}\n")
+  sb.to_string()
 }

@@ -185,7 +185,7 @@ test "qbe_map_try_get_match_fusion_and_alloc_uninit" {
   let pkg = parse_package("test", ["p3c.pion"], [src])
   let res = emit_qbe_package(pkg, true)
   // Node(l, r) must use $pion_alloc_uninit (not $pion_alloc)
-  assert_eq((res.ssa.contains("$pion_alloc_uninit(") || res.ssa.contains("$pion_box")), true)
+  assert_eq((res.ssa.contains("$pion_alloc_uninit(") || (res.ssa.contains("$pion_box") || res.ssa.contains("$__pion_rtw2_box"))), true)
   assert_eq(res.ssa.contains("$pion_alloc("), false)
   // Fused match m.get(k) must emit $pion_map_try_get, never $pion_map_has, and zero Some allocation / RC in lookup_*
   assert_eq(res.ssa.contains("$pion_map_try_get("), true)
@@ -194,7 +194,7 @@ test "qbe_map_try_get_match_fusion_and_alloc_uninit" {
     Some(idx) => t_str_from(res.ssa, idx)
     None => res.ssa
   }
-  assert_eq((lookup_part.contains("$pion_alloc") || lookup_part.contains("$pion_box")), false)
+  assert_eq((lookup_part.contains("$pion_alloc") || (lookup_part.contains("$pion_box") || lookup_part.contains("$__pion_rtw2_box"))), false)
   assert_eq((lookup_part.contains("pion_rc_inc") || t_box_retains(lookup_part) > 0), false)
   assert_eq(lookup_part.contains("pion_rc_dec"), false)
 }
@@ -1145,7 +1145,7 @@ test "p20a: dyn Trait emits fat-pointer vtable, thunks, drop_dyn, and niche Opti
   )
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   // Native dyn Trait encodes RC ownership in PION_FLAG_DROP_MASK (Dog -> 4100/1, Int -> 4/0);
-  // Wasm32 retains $pion_drop_dyn.
+  // Wasm32 boxes concrete values with the same masks through `$__pion_rtw2_box2` (no $pion_drop_dyn).
   assert_true(!ssa.contains("function $pion_drop_dyn("), ssa)
   assert_true(t_has_alloc(ssa, 16, 4100, 1), ssa)
   assert_true(t_has_alloc(ssa, 16, 4, 0), ssa)
@@ -1156,7 +1156,8 @@ test "p20a: dyn Trait emits fat-pointer vtable, thunks, drop_dyn, and niche Opti
   // Niche Option[dyn Describe] must NOT box Option.
   assert_true(!t_has_alloc(ssa, 16, 4101, 2), ssa)
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
-  assert_true(wasm_ssa.contains("function $pion_drop_dyn("), wasm_ssa)
+  assert_true(!wasm_ssa.contains("$pion_drop_dyn") && wasm_ssa.contains("call $__pion_rtw2_box2(w 20, l "), wasm_ssa)
+  assert_true(wasm_ssa.contains("call $__pion_rtw2_box2(w 4, l ") || wasm_ssa.contains("call $__pion_rtw2_box2(w 516, l "), wasm_ssa)
   assert_true(!wasm_ssa.contains("$pion_drop_opt_obj"), wasm_ssa)
 }
 
@@ -7018,11 +7019,11 @@ test "p89_unit_enum_unboxed_ssa" {
     }
     fi = fi + 1
   }
-  assert_true(f_mk_red != "" && (f_mk_red.contains("copy 1") || f_mk_red.contains("ret 1")) && !f_mk_red.contains("pion_alloc") && !f_mk_red.contains("$pion_box") && !f_mk_red.contains("pion_rc_"), f_mk_red)
-  assert_true(f_match_color != "" && !f_match_color.contains("pion_rc_") && !f_match_color.contains("pion_alloc") && !f_match_color.contains("$pion_box"), f_match_color)
+  assert_true(f_mk_red != "" && (f_mk_red.contains("copy 1") || f_mk_red.contains("ret 1")) && !f_mk_red.contains("pion_alloc") && !(f_mk_red.contains("$pion_box") || f_mk_red.contains("$__pion_rtw2_box")) && !f_mk_red.contains("pion_rc_"), f_mk_red)
+  assert_true(f_match_color != "" && !f_match_color.contains("pion_rc_") && !f_match_color.contains("pion_alloc") && !(f_match_color.contains("$pion_box") || f_match_color.contains("$__pion_rtw2_box")), f_match_color)
   assert_true(f_match_day != "" && f_match_day.contains("@lut_hit") && !f_match_day.contains("jtbl ") && !f_match_day.contains("pion_rc_"), f_match_day)
-  assert_true(f_opt_niche != "" && !f_opt_niche.contains("pion_alloc") && !f_opt_niche.contains("$pion_box") && !f_opt_niche.contains("pion_rc_") && !f_opt_niche.contains("$pion_none_hdr"), f_opt_niche)
-  assert_true(f_opt_use != "" && !f_opt_use.contains("pion_alloc") && !f_opt_use.contains("$pion_box") && !f_opt_use.contains("pion_rc_"), f_opt_use)
+  assert_true(f_opt_niche != "" && !f_opt_niche.contains("pion_alloc") && !(f_opt_niche.contains("$pion_box") || f_opt_niche.contains("$__pion_rtw2_box")) && !f_opt_niche.contains("pion_rc_") && !f_opt_niche.contains("$pion_none_hdr"), f_opt_niche)
+  assert_true(f_opt_use != "" && !f_opt_use.contains("pion_alloc") && !(f_opt_use.contains("$pion_box") || f_opt_use.contains("$__pion_rtw2_box")) && !f_opt_use.contains("pion_rc_"), f_opt_use)
   // Holder has only non-obj fields (Color, Option[Color], Int) -> drop_fn == 0, zero rc
   assert_true(f_mk_holder != "" && f_mk_holder.contains(", w 4, l 0)") && !f_mk_holder.contains("pion_rc_"), f_mk_holder)
   // Array[Holder] stays flat inline (stride = 24, RC mask = 0 -> flags = 24), zero per-element heap alloc
@@ -7031,7 +7032,7 @@ test "p89_unit_enum_unboxed_ssa" {
       f_mk_flat.contains("call $pion_arr_new(") &&
       f_mk_flat.contains(", w 24)") &&
       f_mk_flat.contains("$pion_arr_push_flat_grow") &&
-      !f_mk_flat.contains("$pion_alloc") && !f_mk_flat.contains("$pion_box"),
+      !f_mk_flat.contains("$pion_alloc") && !(f_mk_flat.contains("$pion_box") || f_mk_flat.contains("$__pion_rtw2_box")),
     f_mk_flat,
   )
   // Array[Color] & Array[Option[Color]]: elem_is_obj == 0, zero rc
@@ -7198,6 +7199,8 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
     #|pub fn render(x : dyn Describe) -> String {
     #|  x.describe()
     #|}
+    #|pub struct Six { a : String, b : String, c : Int, d : Int, e : Int, f : Int }
+    #|pub fn mk_six(s : String) -> Six { Six::{ a: s, b: s, c: 1, d: 2, e: 3, f: 4 } }
     #|pub fn main(world : World) -> Int {
     #|  let m : Map[Int, Int] = Map::with_capacity(4)
     #|  let mut i = 0
@@ -7259,11 +7262,9 @@ test "p84_qbe_jnz_never_branches_on_64bit_l_values" {
   assert_true(ssa.contains("%obuf_nz =w cnel %obuf, 0\n    jnz %obuf_nz, @rehash, @done"), ssa)
   let bad = p84_first_l_jnz(ssa)
   assert_true(bad == "", bad)
-  // Also scan Wasm32 SSA where $pion_drop_slots_ and $pion_drop_dyn are emitted.
+  // Also scan Wasm32 SSA, where the 6-slot `Six` keeps a $pion_drop_slots_ function.
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
   assert_true(wssa.contains("function $pion_drop_slots_"), wssa)
-  assert_true(wssa.contains("function $pion_drop_dyn("), wssa)
-  assert_true(wssa.contains("%is_obj_nz =w cnel %is_obj, 0\n    jnz %is_obj_nz, @dec, @done"), wssa)
   let wbad = p84_first_l_jnz(wssa)
   assert_true(wbad == "", wbad)
   // The scanner itself flags the pre-fix shape.
@@ -10835,11 +10836,12 @@ test "aa3_canonical_slot_drops_and_zero_rc_tagged_enums" {
   assert_true(t_has_alloc(text_fn, 16, 4101, 2), text_fn)
   let ping_fn = j2_extract_fn(ssa, "function l $pion_fn_mk_ping(")
   assert_true(t_has_alloc(ping_fn, 16, 5, 0), ping_fn)
-  // Wasm32 retains canonical $pion_drop_slots_* and tagged-enum $pion_drop_enum_Msg.
+  // Wasm32 constructors carry the same slot masks in `$__pion_rtw2_box<n>` (no drop function per site).
   let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
-  assert_eq(p58_count_substr(wssa, "function $pion_drop_slots_3("), 1)
-  assert_eq(p58_count_substr(wssa, "function $pion_drop_enum_Msg("), 1)
-  assert_true(!wssa.contains("$pion_drop_enum_Shape"), wssa)
+  assert_true(!wssa.contains("$pion_drop_slots_") && !wssa.contains("$pion_drop_enum_Shape"), wssa)
+  assert_true(j2_extract_fn(wssa, "function l $pion_fn_mk_pair(").contains("call $__pion_rtw2_box2(w 1588, l %p0, l %p1)"), wssa)
+  assert_true(j2_extract_fn(wssa, "function l $pion_fn_mk_text(").contains("call $__pion_rtw2_box2(w 1061, l 1, l %p0)"), wssa)
+  assert_true(j2_extract_fn(wssa, "function l $pion_fn_mk_rect(").contains("call $__pion_rtw2_box3(w 5, l 1, "), wssa)
 }
 
 ///|
@@ -10889,16 +10891,15 @@ test "aa3_unit_mode_canonical_drops_stay_file_local" {
   assert_true(t_has_alloc(ssa1, 16, 4100, 3), ssa1)
   assert_true(t_has_alloc(ssa1, 24, 5, 0), ssa1)
   assert_true(t_has_alloc(ssa1, 16, 4101, 2), ssa1)
-  // Wasm32 unit mode keeps file-local $pion_drop_slots_ and single-exported $pion_drop_enum_Msg.
+  // Wasm32 unit mode: constructors carry slot masks (no $pion_drop_slots_), and the
+  // single-exported $pion_drop_enum_Msg stays in the unit declaring Msg.
   let wssa0 = emit_qbe_unit_entry_target(prep, 0, true, "wasm32", "main", false)
   let wssa1 = emit_qbe_unit_entry_target(prep, 1, true, "wasm32", "main", false)
-  assert_true(wssa0.contains("\nfunction $pion_drop_slots_3("), wssa0)
-  assert_true(wssa1.contains("\nfunction $pion_drop_slots_3("), wssa1)
-  assert_true(!wssa0.contains("export function $pion_drop_slots_"), wssa0)
-  assert_true(!wssa1.contains("export function $pion_drop_slots_"), wssa1)
+  assert_true(!wssa0.contains("$pion_drop_slots_") && !wssa1.contains("$pion_drop_slots_"), wssa1)
+  assert_true(wssa0.contains("call $__pion_rtw2_box2(w 1588, l %p0, l %p0)"), wssa0)
+  assert_true(wssa1.contains("call $__pion_rtw2_box2(w 1588, l %p0, l %p1)") && wssa1.contains("call $__pion_rtw2_box2(w 1061, l 1, l %p0)"), wssa1)
   assert_true(wssa0.contains("export function $pion_drop_enum_Msg("), wssa0)
-  assert_true(wssa1.contains("w 5, l $pion_drop_enum_Msg"), wssa1)
-  assert_true(!wssa1.contains("function $pion_drop_enum_Msg("), wssa1)
+  assert_true(!wssa1.contains("$pion_drop_enum_Msg"), wssa1)
 }
 
 ///|
@@ -17985,7 +17986,7 @@ test "p1_packed_val_and_compact_arr_ssa" {
   let f_eq = j2_extract_fn(ssa, "export function l $pion_fn_pack_and_eq(")
   assert_true(f_eq.length() > 0, ssa)
   // Zero heap allocation and zero RC traffic across packed val struct, Option[NodeId], Result[NodeId, Color], and (Int, Int)
-  assert_true(!f_eq.contains("$pion_alloc") && !f_eq.contains("$pion_box"), f_eq)
+  assert_true(!f_eq.contains("$pion_alloc") && !(f_eq.contains("$pion_box") || f_eq.contains("$__pion_rtw2_box")), f_eq)
   assert_true(!f_eq.contains("$pion_rc_inc") && t_box_retains(f_eq) == 0 && !f_eq.contains("$pion_rc_dec"), f_eq)
   // Float-bearing Vec2f eq helper must compare registers via ceqs with zero memory loads
   let f_veq = j2_extract_fn(ssa, "function w $pion_eq_")
@@ -18031,10 +18032,10 @@ test "p15: == on a payload-less enum compares variant tags, not pointers" {
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
   let f_same = j2_extract_fn(ssa, "$pion_fn_same(")
   assert_true(f_same.contains("ceqw") || f_same.contains("ceql"), f_same)
-  assert_true(!f_same.contains("$pion_alloc") && !f_same.contains("$pion_box"), f_same)
+  assert_true(!f_same.contains("$pion_alloc") && !(f_same.contains("$pion_box") || f_same.contains("$__pion_rtw2_box")), f_same)
   let f_red = j2_extract_fn(ssa, "$pion_fn_is_red(")
   assert_true(f_red.contains("ceqw") || f_red.contains("ceql"), f_red)
-  assert_true(!f_red.contains("$pion_alloc") && !f_red.contains("$pion_box"), f_red)
+  assert_true(!f_red.contains("$pion_alloc") && !(f_red.contains("$pion_box") || f_red.contains("$__pion_rtw2_box")), f_red)
 }
 
 ///|
@@ -19917,7 +19918,7 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   }
   for nm in ["neg_xpkg_view_esc", "neg_xpkg_clo_esc"] {
     let f = j2_extract_fn(ssa_from_stub, "export function l " + apfx + nm + "(")
-    assert_true(f.length() > 0 && !f.contains("alloc8") && ((f.contains("pion_alloc_uninit") || f.contains("pion_box")) || f.contains("_w_box")), nm + " must heap-allocate escaping value:\n" + f)
+    assert_true(f.length() > 0 && !f.contains("alloc8") && ((f.contains("pion_alloc_uninit") || f.contains("pion_box")) || f.contains("_w_box") || f.contains("$__pion_rtw2_box")), nm + " must heap-allocate escaping value:\n" + f)
   }
 
   // Same-package multi-file unit mode (`#feff`) must ALSO fail closed on `into` param callees.
@@ -22697,23 +22698,23 @@ test "p1c_stack_enum_general_and_if_chain" {
       let fn_eret = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_ret(")
       let fn_earr = j2_extract_fn(out.ssa, "export function w $pion_fn_esc_arr(")
       let fn_eclo = j2_extract_fn(out.ssa, "export function l $pion_fn_esc_clo(")
-      assert_true(fn_ite.length() > 0 && !fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_box") && !fn_ite.contains("$pion_rc_dec"), "noesc_ite:\n" + fn_ite)
-      assert_true(fn_lsif.length() > 0 && !fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_box") && !fn_lsif.contains("$pion_rc_dec"), "noesc_lsif4:\n" + fn_lsif)
+      assert_true(fn_ite.length() > 0 && !fn_ite.contains("$pion_alloc_uninit") && !(fn_ite.contains("$pion_box") || fn_ite.contains("$__pion_rtw2_box")) && !fn_ite.contains("$pion_rc_dec"), "noesc_ite:\n" + fn_ite)
+      assert_true(fn_lsif.length() > 0 && !fn_lsif.contains("$pion_alloc_uninit") && !(fn_lsif.contains("$pion_box") || fn_lsif.contains("$__pion_rtw2_box")) && !fn_lsif.contains("$pion_rc_dec"), "noesc_lsif4:\n" + fn_lsif)
       assert_eq(fn_lsif.split("alloc8 ").length() - 1, 1)
       assert_true(!fn_lsif.contains("=l phi "), "noesc_lsif4 must emit 0 redundant phi:\n" + fn_lsif)
-      assert_true(fn_p0.length() > 0 && !fn_p0.contains("$pion_alloc_uninit") && !fn_p0.contains("$pion_box") && !fn_p0.contains("$pion_rc_dec"), "noesc_p0_mut_switch:\n" + fn_p0)
+      assert_true(fn_p0.length() > 0 && !fn_p0.contains("$pion_alloc_uninit") && !(fn_p0.contains("$pion_box") || fn_p0.contains("$__pion_rtw2_box")) && !fn_p0.contains("$pion_rc_dec"), "noesc_p0_mut_switch:\n" + fn_p0)
       assert_eq(fn_p0.split("alloc8 ").length() - 1, 1)
       assert_true(!fn_p0.contains("=l phi "), "noesc_p0_mut_switch must emit 0 redundant phi:\n" + fn_p0)
-      assert_true(fn_p0m.length() > 0 && (!fn_p0m.contains("$pion_alloc_uninit") && !fn_p0m.contains("$pion_box") || fn_p0m.contains("$pion_rc_dec")), "noesc_p0_mut_match must not leak:\n" + fn_p0m)
-      assert_true(fn_rc.length() > 0 && !fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$pion_box"), "noesc_rc_single:\n" + fn_rc)
-      assert_true(fn_rce.length() > 0 && !fn_rce.contains("$pion_alloc_uninit") && !fn_rce.contains("$pion_box"), "noesc_rc_extract:\n" + fn_rce)
-      assert_true(fn_ca.length() > 0 && !fn_ca.contains("$pion_alloc_uninit") && !fn_ca.contains("$pion_box"), "noesc_call_args:\n" + fn_ca)
-      assert_true(fn_w4.length() > 0 && !fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$pion_box"), "noesc_wide4:\n" + fn_w4)
+      assert_true(fn_p0m.length() > 0 && (!fn_p0m.contains("$pion_alloc_uninit") && !(fn_p0m.contains("$pion_box") || fn_p0m.contains("$__pion_rtw2_box")) || fn_p0m.contains("$pion_rc_dec")), "noesc_p0_mut_match must not leak:\n" + fn_p0m)
+      assert_true(fn_rc.length() > 0 && !fn_rc.contains("$pion_alloc_uninit") && !(fn_rc.contains("$pion_box") || fn_rc.contains("$__pion_rtw2_box")), "noesc_rc_single:\n" + fn_rc)
+      assert_true(fn_rce.length() > 0 && !fn_rce.contains("$pion_alloc_uninit") && !(fn_rce.contains("$pion_box") || fn_rce.contains("$__pion_rtw2_box")), "noesc_rc_extract:\n" + fn_rce)
+      assert_true(fn_ca.length() > 0 && !fn_ca.contains("$pion_alloc_uninit") && !(fn_ca.contains("$pion_box") || fn_ca.contains("$__pion_rtw2_box")), "noesc_call_args:\n" + fn_ca)
+      assert_true(fn_w4.length() > 0 && !fn_w4.contains("$pion_alloc_uninit") && !(fn_w4.contains("$pion_box") || fn_w4.contains("$__pion_rtw2_box")), "noesc_wide4:\n" + fn_w4)
       assert_true(fn_gr.length() > 0 && fn_gr.split("alloc8 ").length() - 1 == 2 && fn_gr.split("$pion_alloc_uninit").length() + fn_gr.split("$pion_box").length() - 2 == 1 && fn_gr.contains("$pion_rc_dec"), "noesc_gen_rec:\n" + fn_gr)
-      assert_true((fn_eeq.contains("$pion_alloc_uninit") || fn_eeq.contains("$pion_box")), "esc_eq must heap-alloc:\n" + fn_eeq)
-      assert_true((fn_eret.contains("$pion_alloc_uninit") || fn_eret.contains("$pion_box")), "esc_ret must heap-alloc:\n" + fn_eret)
-      assert_true((fn_earr.contains("$pion_alloc_uninit") || fn_earr.contains("$pion_box")), "esc_arr must heap-alloc:\n" + fn_earr)
-      assert_true((fn_eclo.contains("$pion_alloc_uninit") || fn_eclo.contains("$pion_box")), "esc_clo must heap-alloc:\n" + fn_eclo)
+      assert_true((fn_eeq.contains("$pion_alloc_uninit") || (fn_eeq.contains("$pion_box") || fn_eeq.contains("$__pion_rtw2_box"))), "esc_eq must heap-alloc:\n" + fn_eeq)
+      assert_true((fn_eret.contains("$pion_alloc_uninit") || (fn_eret.contains("$pion_box") || fn_eret.contains("$__pion_rtw2_box"))), "esc_ret must heap-alloc:\n" + fn_eret)
+      assert_true((fn_earr.contains("$pion_alloc_uninit") || (fn_earr.contains("$pion_box") || fn_earr.contains("$__pion_rtw2_box"))), "esc_arr must heap-alloc:\n" + fn_earr)
+      assert_true((fn_eclo.contains("$pion_alloc_uninit") || (fn_eclo.contains("$pion_box") || fn_eclo.contains("$__pion_rtw2_box"))), "esc_clo must heap-alloc:\n" + fn_eclo)
     }
   }
   match cli_compile_qbe_for_target("p1c_wasm", ["p1c.pion"], [ssa_src], false, true) {
@@ -22724,13 +22725,13 @@ test "p1c_stack_enum_general_and_if_chain" {
       let fn_rc = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_rc_single(")
       let fn_w4 = j2_extract_fn(out.ssa, "export function w $pion_fn_noesc_wide4(")
       assert_true(fn_ite.length() > 0 && fn_ite.contains("$__pion_rtw2_stk_box"), "wasm noesc_ite:\n" + fn_ite)
-      assert_true(!fn_ite.contains("$pion_alloc_uninit") && !fn_ite.contains("$pion_box") && !fn_ite.contains("$__pion_rtw2_box"), "wasm noesc_ite no heap:\n" + fn_ite)
+      assert_true(!fn_ite.contains("$pion_alloc_uninit") && !(fn_ite.contains("$pion_box") || fn_ite.contains("$__pion_rtw2_box")) && !fn_ite.contains("$__pion_rtw2_box"), "wasm noesc_ite no heap:\n" + fn_ite)
       assert_true(fn_lsif.length() > 0 && fn_lsif.contains("$__pion_rtw2_stk_box"), "wasm noesc_lsif4:\n" + fn_lsif)
-      assert_true(!fn_lsif.contains("$pion_alloc_uninit") && !fn_lsif.contains("$pion_box") && !fn_lsif.contains("$__pion_rtw2_box"), "wasm noesc_lsif4 no heap:\n" + fn_lsif)
+      assert_true(!fn_lsif.contains("$pion_alloc_uninit") && !(fn_lsif.contains("$pion_box") || fn_lsif.contains("$__pion_rtw2_box")) && !fn_lsif.contains("$__pion_rtw2_box"), "wasm noesc_lsif4 no heap:\n" + fn_lsif)
       assert_true(fn_rc.length() > 0 && fn_rc.contains("$__pion_rtw2_stk_box"), "wasm noesc_rc_single:\n" + fn_rc)
-      assert_true(!fn_rc.contains("$pion_alloc_uninit") && !fn_rc.contains("$pion_box") && !fn_rc.contains("$__pion_rtw2_box"), "wasm noesc_rc_single no heap:\n" + fn_rc)
+      assert_true(!fn_rc.contains("$pion_alloc_uninit") && !(fn_rc.contains("$pion_box") || fn_rc.contains("$__pion_rtw2_box")) && !fn_rc.contains("$__pion_rtw2_box"), "wasm noesc_rc_single no heap:\n" + fn_rc)
       assert_true(fn_w4.length() > 0 && fn_w4.contains("$__pion_rtw2_stk_hdr"), "wasm wide4 must use stk_hdr:\n" + fn_w4)
-      assert_true(!fn_w4.contains("$pion_alloc_uninit") && !fn_w4.contains("$pion_box") && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
+      assert_true(!fn_w4.contains("$pion_alloc_uninit") && !(fn_w4.contains("$pion_box") || fn_w4.contains("$__pion_rtw2_box")) && !fn_w4.contains("$__pion_rtw2_box"), "wasm wide4 no heap:\n" + fn_w4)
     }
   }
 }
@@ -23131,9 +23132,9 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
       let fn_big = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_big(")
       let fn_mut = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_mut(")
       let fn_rec = j2_extract_fn(out.ssa, "export function w $pion_fn_use_neg_poly_rec(")
-      assert_true(fn_tup.length() > 0 && !fn_tup.contains("$pion_alloc_uninit") && !fn_tup.contains("$pion_box") && !fn_tup.contains("$pion_rc_dec") && !fn_tup.contains("__mono_"), "use_wrap_tuple:\n" + fn_tup)
-      assert_true(fn_str.length() > 0 && !fn_str.contains("$pion_alloc_uninit") && !fn_str.contains("$pion_box") && !fn_str.contains("$pion_rc_dec") && !fn_str.contains("__mono_"), "use_wrap_struct:\n" + fn_str)
-      assert_true(fn_enm.length() > 0 && !fn_enm.contains("$pion_alloc_uninit") && !fn_enm.contains("$pion_box") && !fn_enm.contains("$pion_rc_dec") && !fn_enm.contains("__mono_"), "use_wrap_enum:\n" + fn_enm)
+      assert_true(fn_tup.length() > 0 && !fn_tup.contains("$pion_alloc_uninit") && !(fn_tup.contains("$pion_box") || fn_tup.contains("$__pion_rtw2_box")) && !fn_tup.contains("$pion_rc_dec") && !fn_tup.contains("__mono_"), "use_wrap_tuple:\n" + fn_tup)
+      assert_true(fn_str.length() > 0 && !fn_str.contains("$pion_alloc_uninit") && !(fn_str.contains("$pion_box") || fn_str.contains("$__pion_rtw2_box")) && !fn_str.contains("$pion_rc_dec") && !fn_str.contains("__mono_"), "use_wrap_struct:\n" + fn_str)
+      assert_true(fn_enm.length() > 0 && !fn_enm.contains("$pion_alloc_uninit") && !(fn_enm.contains("$pion_box") || fn_enm.contains("$__pion_rtw2_box")) && !fn_enm.contains("$pion_rc_dec") && !fn_enm.contains("__mono_"), "use_wrap_enum:\n" + fn_enm)
       assert_true(fn_nst.length() > 0 && !fn_nst.contains("__mono_"), "use_nested_mono:\n" + fn_nst)
       assert_true(fn_bnd.length() > 0 && fn_bnd.contains("call $"), "use_neg_bounded must not inline:\n" + fn_bnd)
       assert_true(fn_lop.length() > 0 && fn_lop.contains("call $"), "use_neg_loop must not inline:\n" + fn_lop)
@@ -23253,7 +23254,7 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   let fn_xnmp = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_pat(")
   let fn_xnmg = j2_extract_fn(nat_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_neg_match_guard(")
   let fn_oloop = j2_extract_fn(nat_ssa, "function $pion_pkg_mlib_fn_outer_loop__mono_")
-  assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !fn_xpos.contains("$pion_box") && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
+  assert_true(fn_xpos.length() > 0 && !fn_xpos.contains("$pion_alloc_uninit") && !(fn_xpos.contains("$pion_box") || fn_xpos.contains("$__pion_rtw2_box")) && !fn_xpos.contains("$pion_rc_dec") && !fn_xpos.contains("__mono_"), "nat use_xpkg_pos:\n" + fn_xpos)
   assert_true(fn_xnst.length() > 0 && !fn_xnst.contains("__mono_"), "nat use_xpkg_nested:\n" + fn_xnst)
   assert_true(fn_oloop.length() > 0 && !fn_oloop.contains("wrap_pair__mono_"), "outer_loop__mono_ must inline inner wrap_pair with mapp::S:\n" + fn_oloop)
   assert_true(fn_xns.length() > 0 && fn_xns.contains("call $"), "nat use_xpkg_neg_struct must not inline:\n" + fn_xns)
@@ -23276,7 +23277,7 @@ test "pir_1c_2b_release_tiny_mono_generic_inline_and_sroa" {
   assert_eq(stub_nat_ssa, nat_ssa)
   let wasm_ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["mlib"], true).ssa
   let wfn_xpos = j2_extract_fn(wasm_ssa, "export function w $pion_pkg_mapp_fn_use_xpkg_pos(")
-  assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !wfn_xpos.contains("$pion_box") && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
+  assert_true(wfn_xpos.length() > 0 && !wfn_xpos.contains("$pion_alloc_uninit") && !(wfn_xpos.contains("$pion_box") || wfn_xpos.contains("$__pion_rtw2_box")) && !wfn_xpos.contains("__mono_"), "wasm use_xpkg_pos:\n" + wfn_xpos)
 }
 
 ///|
@@ -23480,9 +23481,9 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
       let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
       let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
       let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
-      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_box") && !fn1.contains("$pion_rc_dec"), "pos1_direct_sroa:\n" + fn1)
-      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_box") && !fn1b.contains("$pion_rc_dec"), "pos1b_generic_wrap_sroa:\n" + fn1b)
-      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_box") && !fn2.contains("$pion_rc_dec"), "pos2_nested_chain:\n" + fn2)
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !(fn1.contains("$pion_box") || fn1.contains("$__pion_rtw2_box")) && !fn1.contains("$pion_rc_dec"), "pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !(fn1b.contains("$pion_box") || fn1b.contains("$__pion_rtw2_box")) && !fn1b.contains("$pion_rc_dec"), "pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !(fn2.contains("$pion_box") || fn2.contains("$__pion_rtw2_box")) && !fn2.contains("$pion_rc_dec"), "pos2_nested_chain:\n" + fn2)
       assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "neg4_se_in_tuple must keep side effect:\n" + fn4)
     }
   }
@@ -23493,9 +23494,9 @@ test "p1c_2c_tuple_proj_alias_dce_sroa" {
       let fn1b = j2_extract_fn(out.ssa, "export function w $pion_fn_pos1b_generic_wrap_sroa(")
       let fn2 = j2_extract_fn(out.ssa, "export function w $pion_fn_pos2_nested_chain(")
       let fn4 = j2_extract_fn(out.ssa, "export function w $pion_fn_neg4_se_in_tuple(")
-      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !fn1.contains("$pion_box") && !fn1.contains("$__pion_rtw2_box"), "wasm pos1_direct_sroa:\n" + fn1)
-      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !fn1b.contains("$pion_box") && !fn1b.contains("$__pion_rtw2_box"), "wasm pos1b_generic_wrap_sroa:\n" + fn1b)
-      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !fn2.contains("$pion_box") && !fn2.contains("$__pion_rtw2_box"), "wasm pos2_nested_chain:\n" + fn2)
+      assert_true(fn1.length() > 0 && !fn1.contains("$pion_alloc_uninit") && !(fn1.contains("$pion_box") || fn1.contains("$__pion_rtw2_box")) && !fn1.contains("$__pion_rtw2_box"), "wasm pos1_direct_sroa:\n" + fn1)
+      assert_true(fn1b.length() > 0 && !fn1b.contains("$pion_alloc_uninit") && !(fn1b.contains("$pion_box") || fn1b.contains("$__pion_rtw2_box")) && !fn1b.contains("$__pion_rtw2_box"), "wasm pos1b_generic_wrap_sroa:\n" + fn1b)
+      assert_true(fn2.length() > 0 && !fn2.contains("$pion_alloc_uninit") && !(fn2.contains("$pion_box") || fn2.contains("$__pion_rtw2_box")) && !fn2.contains("$__pion_rtw2_box"), "wasm pos2_nested_chain:\n" + fn2)
       assert_true(fn4.length() > 0 && (fn4.contains("$pion_fn_bump_se(") || fn4.contains(", %p0")), "wasm neg4_se_in_tuple must keep side effect:\n" + fn4)
     }
   }
@@ -23689,8 +23690,8 @@ test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
     let ssa = emit_qbe_package_multi_for_target(app_cr.pkg, app_cr.tc, true, false, ["ntl"], wasm).ssa
     let f3 = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_three(")
     let fe = j2_extract_fn(ssa, "function w $pion_pkg_napp_fn_use_esc(")
-    assert_true(f3.length() > 0 && !f3.contains("$pion_alloc") && !f3.contains("$pion_box") && f3.split("_box").length() == f3.split("stk_box").length(), "use_three must not heap-allocate K:\n" + f3)
-    assert_true(fe.length() > 0 && ((fe.contains("$pion_alloc") || fe.contains("$pion_box")) || fe.contains("_box")), "use_esc must heap-allocate K:\n" + fe)
+    assert_true(f3.length() > 0 && !f3.contains("$pion_alloc") && !(f3.contains("$pion_box") || f3.contains("$__pion_rtw2_box")) && f3.split("_box").length() == f3.split("stk_box").length(), "use_three must not heap-allocate K:\n" + f3)
+    assert_true(fe.length() > 0 && ((fe.contains("$pion_alloc") || (fe.contains("$pion_box") || fe.contains("$__pion_rtw2_box"))) || fe.contains("_box")), "use_esc must heap-allocate K:\n" + fe)
   }
   // 4. `Array.insert` copies a flat `val struct` by value (like `push` / `set`); a non-flat
   //    element keeps the boxed value.
@@ -23740,8 +23741,8 @@ test "xpkg_feff_transitive_agg_noescape_and_flat_array_insert" {
       Ok(out) => {
         let fp = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_p(")
         let fb = j2_extract_fn(out.ssa, "function w $pion_fn_sorted_big(")
-        assert_true(fp.length() > 0 && !fp.contains("$pion_alloc") && !fp.contains("$pion_box") && fp.split("_box").length() == fp.split("stk_box").length(), "sorted_p must not box P:\n" + fp)
-        assert_true(fb.length() > 0 && ((fb.contains("$pion_alloc") || fb.contains("$pion_box")) || fb.contains("_box")), "sorted_big must box Big:\n" + fb)
+        assert_true(fp.length() > 0 && !fp.contains("$pion_alloc") && !(fp.contains("$pion_box") || fp.contains("$__pion_rtw2_box")) && fp.split("_box").length() == fp.split("stk_box").length(), "sorted_p must not box P:\n" + fp)
+        assert_true(fb.length() > 0 && ((fb.contains("$pion_alloc") || (fb.contains("$pion_box") || fb.contains("$__pion_rtw2_box"))) || fb.contains("_box")), "sorted_big must box Big:\n" + fb)
       }
     }
   }
@@ -24083,7 +24084,7 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     assert_true(c_ssa.contains("fn_make_vs__mono_Int(l %__sret"), c_ssa)
     let mut via_calls = 0
     let cg = j2_extract_fn(c_ssa, "fn_c_gen(")
-    assert_true(!cg.contains("$pion_alloc") && !cg.contains("$pion_box"), "generic result must stay on the stack:\n" + cg)
+    assert_true(!cg.contains("$pion_alloc") && !(cg.contains("$pion_box") || cg.contains("$__pion_rtw2_box")), "generic result must stay on the stack:\n" + cg)
     for ln in cg.split("\n") {
       if ln.contains("call $") && ln.contains("fn_via__mono_") {
         assert_true(ln.contains("(l %") && !ln.contains("=l call"), ln)
@@ -24100,7 +24101,7 @@ test "v0.45: static impl methods return through sret across packages and .pionst
     for c in calls {
       assert_true(c.contains("(l %") && !c.contains("=l call"), "static impl calls must pass a sret buffer: " + c)
     }
-    assert_true(!cu.contains("$pion_alloc") && !cu.contains("$pion_box"), "c_use must not heap-allocate a Result:\n" + cu)
+    assert_true(!cu.contains("$pion_alloc") && !(cu.contains("$pion_box") || cu.contains("$__pion_rtw2_box")), "c_use must not heap-allocate a Result:\n" + cu)
     // A monomorphized `T::dec` agrees with the definition.
     let gen_calls : Array[String] = []
     for ln in v045_calls(c_ssa, "_dec(") {
@@ -24296,9 +24297,24 @@ test "native compact constructors: pion_box<n> sites, retain masks, fallbacks an
   assert_true(t_box_retains(clo) + clo.split("call $pion_rc_inc(").length() - 1 == 3, clo)
   // A 6-slot struct keeps the allocation and stores.
   assert_true(f("mk_p6").contains("call $pion_alloc_uninit(w 48, w 4, l 0)") && !f("mk_p6").contains("$pion_box"), f("mk_p6"))
-  // Wasm32 keeps its own helpers.
+  // Wasm32 calls the same constructors, built in the module from SSA templates.
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
-  assert_true(!wasm_ssa.contains("$pion_box"), "Wasm32 never calls the native constructors")
+  let wf = fn(name : String) -> String { qso_extract_fn(wasm_ssa, "$pion_fn_" + name) }
+  for name in ["mk_p1", "mk_p3", "mk_rect", "mk_named", "mk_dyn", "mk_clo"] {
+    let b = wf(name)
+    assert_true(b.contains("call $__pion_rtw2_box") && !b.contains("$pion_alloc_uninit") && !b.contains("w_box") && !b.contains("w_clo"), "wasm " + name + ":\n" + b)
+  }
+  assert_true(wf("mk_p3").contains("call $__pion_rtw2_box3(w 1060, l "), wf("mk_p3"))
+  assert_true(wf("mk_named").contains("call $__pion_rtw2_box2(w 1061, l 2, l %p0)"), wf("mk_named"))
+  assert_true(wf("mk_dyn").contains("call $__pion_rtw2_box2(w 20, l ") && !wasm_ssa.contains("$pion_drop_dyn"), wf("mk_dyn"))
+  // The borrowed captures' retains fold into `rc_mask` as on native targets.
+  assert_true(wf("mk_clo").contains("call $__pion_rtw2_box5(w 13734, ") && !wf("mk_clo").contains("$pion_rc_inc("), wf("mk_clo"))
+  let tmpl = wasm_rt_ssa_template("__pion_rtw2_box3")
+  assert_true(tmpl.contains("function l $__pion_rtw2_box3(w %meta, l %v0, l %v1, l %v2)") && tmpl.contains("$pion_alloc_uninit(w 24, w %tag, l %drop)"), tmpl)
+  assert_true(wasm_rt_ssa_template("__pion_rtw2_box6") == "" && wasm_rt_ssa_template("__pion_rtw2_box0") == "", "only 1..5 slots")
+  // `pion_box<n>` stays free for a user `extern "C"` export on Wasm32.
+  assert_true(wasm_rt_ssa_template("pion_box2") == "" && !wasm_ssa.contains("$pion_box"), "Wasm32 never names the native constructors")
+  assert_true(emit_wasm_from_ssa(wasm_ssa).length() > 8, "Wasm32 binary must build")
   // Runtime (this test binary is built by the compiler under test).
   let p = box_ctor_mk_p5(7, "s" + 1.to_string(), "t")
   assert_eq(p.a + p.b + p.c, 24)

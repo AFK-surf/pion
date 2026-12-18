@@ -1427,23 +1427,22 @@ python3 - "$TMP_DIR/aa3x_wasm.ssa" <<'SSA_EOF'
 import re, sys
 ssa = open(sys.argv[1]).read()
 bodies = []
-for fn in ("main", "mk_lmsg", "mk_lrect"):
+for fn in ("main", "mk_pair", "mk_lmsg", "mk_lrect"):
     m = re.search(rf"function [^\n]*\$[A-Za-z0-9_]*aa3app[A-Za-z0-9_]*{fn}\(.*?\n\}}", ssa, re.S)
     assert m, f"aa3app {fn} not found"
     bodies.append(m.group(0))
 body = "\n".join(bodies)
-allocs = re.findall(r"\$pion_alloc_uninit\(w (\d+), w (\d+), l ([^)]+)\)", body)
-for k, tag, drop in re.findall(r"__pion_[A-Za-z0-9_]*w_box([234])\(w (\d+), l ([^,)]+),", body):
-    allocs.append((str(int(k) * 8), tag, drop))
-drops = sorted(set(a[2] for a in allocs))
-print("aa3app main alloc drop operands:", drops)
-# Wasm32 namespaces file-local symbols per package (`pion_drop_slots_<pkg>__<key>`).
-assert any(re.fullmatch(r"\$pion_drop_slots_(?:[A-Za-z0-9_]+__)?3", d) for d in drops), "Pair / LPair (slots {0, 1}) must allocate with $pion_drop_slots_3"
-assert any(re.fullmatch(r"\$pion_drop_enum_[A-Za-z0-9_]*LMsg", d) for d in drops), "LText must allocate with LMsg's per-type drop"
-assert ("24", "5", "0") in allocs, "RC-free LRect(3, n) must allocate with drop_fn 0"
-assert not any("drop_struct" in d for d in drops), "unexpected $pion_drop_struct_*"
+# Every constructor is one `$__pion_rtw2_box<n>(w meta, ...)`: tag = meta & 15, drop slot mask (meta >> 4) & (2^n - 1).
+boxes = [(int(n), int(m) & 15, (int(m) >> 4) & ((1 << int(n)) - 1)) for n, m in re.findall(r"\$__pion_rtw2_box([1-5])\(w (\d+),", body)]
+print("aa3app box (slots, tag, drop mask):", sorted(set(boxes)))
+assert "$pion_alloc_uninit" not in body and "w_box" not in body, "aa3app constructors must use $__pion_rtw2_box<n>"
+assert (2, 4, 3) in boxes, "Pair (mk_pair, slots {0, 1}) must drop mask 3"
+assert (2, 5, 3) in boxes, "LNode (niche, slots {0, 1}) must drop mask 3"
+assert (2, 5, 2) in boxes, "LText must drop its String payload slot (mask 2)"
+assert (3, 5, 0) in boxes, "RC-free LRect(3, n) must carry no drop mask"
+assert "drop_struct" not in body and "$pion_drop_slots_" not in body, "unexpected drop function operand"
 SSA_EOF
-echo "p89 aa3 xpkg app SSA drop operands -> OK"
+echo "p89 aa3 xpkg app SSA constructor drop masks -> OK"
 PION_CACHE_DIR="$CAS_DIR/asan_aa3" "$PIONC" build --release --emit-staticlib "$TMP_DIR/libp89_aa3.a" "$TMP_DIR/aa3/app"
 "$CC_BIN" -fsanitize=address -Wl,--whole-archive "$TMP_DIR/libp89_aa3.a" -Wl,--no-whole-archive "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/p89_aa3_asan" 2>/dev/null \
   || "$CC_BIN" -fsanitize=address -Wl,-force_load,"$TMP_DIR/libp89_aa3.a" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/p89_aa3_asan"

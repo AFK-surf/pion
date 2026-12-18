@@ -7395,7 +7395,7 @@ const { pathToFileURL } = require("url");
 done
 echo "  wasm_size_opts (Wave 3A Mutex alias shadow N=7,8 nat=0 wasm=0): OK"
 
-# Regression 9 (Wave 3B): compact w_box2..4 & w_clo1..4 helpers + Wasm32 RC cleanup
+# Regression 9 (Wave 3B): compact `$__pion_rtw2_box1..5` constructors (drop / retain masks) + Wasm32 RC cleanup
 # parity across native & Wasm32 (Node + Web), 0 slab leaks, and extern "C" clash safety.
 cat > "$WSZ_DIR/w3b_helpers.pion" <<'EOF'
 enum Tagged {
@@ -7413,6 +7413,13 @@ enum Niche2 {
 struct Box2 { a : String, b : Int }
 struct Box3 { a : Int, b : Float, c : Double }
 struct Box4 { a : String, b : Int, c : UInt, d : String }
+struct Box1 { a : String }
+struct Box5 { a : String, b : Int, c : String, d : String, e : Int }
+struct GenBox[T] { a : T, b : T }
+trait Len { fn len2(self : Self) -> Int }
+impl Len for Box2 { fn len2(self : Box2) -> Int { self.a.length() + self.b } }
+
+fn gen_pair[T](x : T, y : T) -> GenBox[T] { GenBox::{ a: x, b: y } }
 
 fn run_once(k : Int) -> String {
   let s = "item_" + k.to_string()
@@ -7437,8 +7444,16 @@ fn run_once(k : Int) -> String {
   let c2 = fn(x : Int) -> Int { cell = cell + x + s.length(); cell }
   let c3 = fn(x : Int) -> Int { x + k + s.length() + b2.b }
   let c4 = fn(x : Int) -> Int { x + k + s.length() + b2.b + b4_sp.d.length() }
-  let mut sum = c0(1) + c1(2) + c2(3) + c2(4) + c3(5) + c4(6)
+  let b1 = Box1::{ a: s }
+  let b5 = Box5::{ a: s, b: k, c: s2, d: s, e: -k }
+  let g2 = gen_pair(s, s2)
+  let os : Option[String] = Some(s2)
+  let dl : dyn Len = b2
+  let c5 = fn(x : Int) -> Int { x + s.length() + s2.length() + b1.a.length() + b5.c.length() }
+  let mut sum = c0(1) + c1(2) + c2(3) + c2(4) + c3(5) + c4(6) + c5(7)
   sum = sum + b3.a + tp2.1 + tp3.0 + tp4.1 + b4_sp.b
+  sum = sum + b1.a.length() + b5.e + b5.d.length() + g2.b.length() + dl.len2() + s.length() + s2.length()
+  match os { Some(v) => sum = sum + v.length(); None => () }
   let mut fsum = 0.0
   match o_int { Some(v) => sum = sum + v; None => () }
   match r_ok { Ok(v) => sum = sum + v.length(); Err(e) => sum = sum + e }
@@ -7515,7 +7530,7 @@ const { pathToFileURL } = require("url");
     console.error("FAIL w3b_helpers leak: baseLive=" + baseLive + " afterLive=" + afterLive + " p=" + p);
     process.exit(1);
   }
-  console.log("  wasm_size_opts (Wave 3B w_box2..4 + w_clo1..4 + RC cleanup " + rtPath.split("/").pop() + " leaked=0): OK (" + out.trim() + ")");
+  console.log("  wasm_size_opts (Wave 3B __pion_rtw2_box1..5 + RC cleanup " + rtPath.split("/").pop() + " leaked=0): OK (" + out.trim() + ")");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3b_helpers.wasm" "$rt_path" "$W3B_NAT_OUT"
 done
@@ -7559,6 +7574,42 @@ const { pathToFileURL } = require("url");
   console.log("  wasm_size_opts (Wave 3B extern C helper clash nat=43 wasm=43): OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3b_clash.wasm" "$PION_WASM_RT" "$W3B_CLASH_NAT"
+
+# A Wasm32 user export may take the native constructor's name `pion_box2`: the module
+# builds its own constructors under the reserved `__pion_rtw2_box<n>` names.
+cat > "$WSZ_DIR/w3b_pbox.pion" <<'EOF'
+pub extern "C" fn user_pb2(x : Int) -> Int = "pion_box2" { x + 3 }
+
+struct Pr { a : String, b : Int }
+
+fn mk_pr(s : String) -> Pr { Pr::{ a: s, b: 4 } }
+
+pub fn main(world : World) -> Int {
+  let ps = [mk_pr("wo" + "rld")]
+  io_println(world, (user_pb2(30) + ps[0].a.length() + ps[0].b).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_pbox" "$PIONC" build --release --target wasm32 --emit-ssa "$WSZ_DIR/w3b_pbox.ssa" "$WSZ_DIR/w3b_pbox.pion" -o "$WSZ_DIR/w3b_pbox.wasm"
+grep -q 'call \$__pion_rtw2_box2(' "$WSZ_DIR/w3b_pbox.ssa" || { echo "FAIL w3b_pbox: no __pion_rtw2_box2 constructor" >&2; exit 1; }
+node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [wasmPath, rtPath] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  let out = "";
+  const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), rt.imports);
+  rt.bindExports(instance.exports);
+  const rc = instance.exports.main(0, 0n);
+  if (rc !== 0 || out.trim() !== "42" || Number(instance.exports.pion_box2(4)) !== 7) {
+    console.error("FAIL w3b_pbox:", rc, JSON.stringify(out));
+    process.exit(1);
+  }
+  console.log("  wasm_size_opts (user extern C pion_box2 beside __pion_rtw2_box2 = 42): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_pbox.wasm" "$PION_WASM_RT"
 
 # Regression 9a2: Compact Wasm32 stack-immortal helpers (__pion_rtw2_stk_hdr/clo1..4/box2..4)
 # across dev/release, --profile=alloc,rc, --wasm-plugin (0 imports), and extern "C" clash.
@@ -7665,8 +7716,9 @@ const { pathToFileURL } = require("url");
 ' "$WSZ_DIR/w3b_stk_rel.wasm" "$WSZ_DIR/w3b_stk_prof.wasm" "$WSZ_DIR/w3b_stk_plug.wasm" "$rt_path" "$W3B_STK_NAT"
 done
 
-# Regression 9b: Wasm32 --profile=alloc,rc classifies compiler w_clo*/w_box* helpers
-# as `runtime_mem` (never `external`) while preserving same-named user `extern "C"` exports,
+# Regression 9b: Wasm32 --profile=alloc,rc classifies the compiler's closure constructor
+# (`__pion_rtw2_box3`, built in the module from its SSA template) as `runtime_mem` (never `external`)
+# while preserving a user `extern "C"` export named like the older `__pion_w_clo2` helper,
 # across both single-file and multi-package (including pre-warmed non-profiled CAS).
 cat > "$WSZ_DIR/w3b_prof.pion" <<'EOF'
 pub extern "C" fn user_c2(x : Int) -> Int = "__pion_w_clo2" {
@@ -7706,6 +7758,12 @@ cat > "$WSZ_DIR/w3b_mp_prof/lib/lib.pion" <<'EOF'
 pub fn make_clo2(a : String, b : String) -> (Int) -> Int {
   fn(x : Int) -> Int { x + a.length() + b.length() }
 }
+
+pub fn wrap_all[T](xs : Array[T]) -> Array[Option[T]] {
+  let out : Array[Option[T]] = []
+  for x in xs { out.push(Some(x)) }
+  out
+}
 EOF
 cat > "$WSZ_DIR/w3b_mp_prof/app/pion.toml" <<'EOF'
 [package]
@@ -7737,19 +7795,21 @@ python3 - "$W3B_PROF_JSON" "$W3B_MP_PROF_JSON" <<'PY'
 import json, sys
 rep = json.loads(sys.argv[1])
 funcs = rep.get("top_functions", [])
-wclo_helper = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2_1"]
+wclo_helper = [f for f in funcs if f.get("raw_sym") == "__pion_rtw2_box3"]
 user_c2 = [f for f in funcs if f.get("raw_sym") == "__pion_w_clo2"]
-assert len(wclo_helper) == 1, f"expected __pion_w_clo2_1 frame in wasm32 profile report: {funcs}"
-assert wclo_helper[0]["category"] == "runtime_mem", f"w_clo2 helper must be runtime_mem, got: {wclo_helper[0]}"
+mk = [f for f in funcs if f.get("raw_sym") == "pion_fn_make_clo"]
+assert len(wclo_helper) == 1, f"expected __pion_rtw2_box3 frame in wasm32 profile report: {funcs}"
+assert wclo_helper[0]["category"] == "runtime_mem", f"__pion_rtw2_box3 must be runtime_mem, got: {wclo_helper[0]}"
+assert len(mk) == 1 and mk[0]["self_alloc_bytes"] > 0, f"closure allocations stay charged to make_clo: {funcs}"
 assert len(user_c2) == 1, f"expected user extern C __pion_w_clo2 frame in wasm32 profile report: {funcs}"
 assert user_c2[0]["category"] == "user" and user_c2[0]["name"] == "user_c2", f"user extern C must keep user/extern identity, got: {user_c2[0]}"
 
 mrep = json.loads(sys.argv[2])
 mfuncs = mrep.get("top_functions", [])
-mwclo = [f for f in mfuncs if "w_clo2" in f.get("raw_sym", "") or "w_clo2" in f.get("name", "")]
-assert len(mwclo) > 0, f"expected multi-pkg w_clo2 frame in wasm32 profile report: {mfuncs}"
+mwclo = [f for f in mfuncs if f.get("raw_sym", "") == "__pion_rtw2_box3"]
+assert len(mwclo) > 0, f"expected multi-pkg __pion_rtw2_box3 frame in wasm32 profile report: {mfuncs}"
 for f in mwclo:
-    assert f["category"] == "runtime_mem", f"multi-pkg w_clo2 helper must be runtime_mem, got: {f}"
+    assert f["category"] == "runtime_mem", f"multi-pkg __pion_rtw2_box3 must be runtime_mem, got: {f}"
 print(f"  wasm_size_opts (Wave 3B wasm32 --profile=alloc,rc single={wclo_helper[0]['raw_sym']}:{wclo_helper[0]['category']} user={user_c2[0]['name']}:{user_c2[0]['category']} mp={mwclo[0]['raw_sym']}:{mwclo[0]['category']}): OK")
 PY
 
@@ -7852,16 +7912,15 @@ const { pathToFileURL } = require("url");
 ' "$WSZ_DIR/w3b_div.wasm" "$rt_path"
 done
 
-# Cross-package `__u0_1` collision: discover dependency's namespaced `w_clo2` symbol,
-# export a user C function with that exact name in app, and verify profile keeps both
-# `user` (app C export) and `runtime_mem` (disambiguated `__u0_1` helper).
-W3B_DEP_SYM="$(python3 - "$W3B_MP_PROF_JSON" <<'PY'
-import json, sys
-rep = json.loads(sys.argv[1])
-for f in rep.get("top_functions", []):
-    if "w_clo2" in f.get("raw_sym", ""):
-        print(f["raw_sym"])
-        break
+# Cross-package `__u0_1` collision: discover the dependency's namespaced `w_box2` helper (the
+# erased generic `Some` of the uncalled `wrap_all`), export a user C function with that exact name in app,
+# and verify the profile keeps `user` (app C export) and the `.wasm.syms` sidecar keeps
+# `runtime_mem` for the disambiguated `__u0_1` helper (the monomorphized callers never run it).
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 --emit-ssa "$WSZ_DIR/w3b_mp_dep.ssa" -o "$WSZ_DIR/w3b_mp_dep.wasm" "$WSZ_DIR/w3b_mp_prof/app"
+W3B_DEP_SYM="$(python3 - "$WSZ_DIR/w3b_mp_dep.ssa" <<'PY'
+import re, sys
+m = re.search(r"^function l \$([A-Za-z0-9_]*w3b_lib[A-Za-z0-9_]*w_box2)\(", open(sys.argv[1]).read(), re.M)
+print(m.group(1) if m else "")
 PY
 )"
 cat > "$WSZ_DIR/w3b_mp_prof/app/main.pion" <<EOF
@@ -7886,16 +7945,21 @@ pub fn main(world : World) -> Int {
 }
 EOF
 W3B_MP_CLASH_JSON="$(PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" run --release --target wasm32 --profile=alloc,rc --sample-rate 1 --json "$WSZ_DIR/w3b_mp_prof/app")"
-python3 - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" <<'PY'
+PION_NO_WASM_OPT=1 PION_CACHE_DIR="$WSZ_CAS/w3b_mp_prof" "$PIONC" build --release --target wasm32 --profile=alloc,rc --emit-ssa "$WSZ_DIR/w3b_mp_clash.ssa" -o "$WSZ_DIR/w3b_mp_clash.wasm" "$WSZ_DIR/w3b_mp_prof/app"
+python3 - "$W3B_MP_CLASH_JSON" "$W3B_DEP_SYM" "$WSZ_DIR/w3b_mp_clash.wasm.syms" <<'PY'
 import json, sys
 rep = json.loads(sys.argv[1])
 dep_sym = sys.argv[2]
+assert dep_sym, "dependency w_box2 helper not found"
 funcs = rep.get("top_functions", [])
 user_f = [f for f in funcs if f.get("raw_sym") == dep_sym]
-dis_f = [f for f in funcs if f.get("raw_sym", "").startswith(dep_sym + "__u")]
 assert len(user_f) == 1 and user_f[0]["category"] == "user" and user_f[0]["name"] == "app_clash", f"expected user app_clash at {dep_sym}, got: {funcs}"
-assert len(dis_f) == 1 and dis_f[0]["category"] == "runtime_mem", f"expected disambiguated __u*_1 helper as runtime_mem, got: {funcs}"
-print(f"  wasm_size_opts (Wave 3B cross-pkg __u0_1 profile remap helper={dis_f[0]['raw_sym']}:runtime_mem user={user_f[0]['name']}:user): OK")
+rows = [l.split("\t") for l in open(sys.argv[3]).read().splitlines() if l]
+dis = [r for r in rows if r[0].startswith(dep_sym + "__u")]
+own = [r for r in rows if r[0] == dep_sym]
+assert len(dis) == 1 and dis[0][2] == "runtime_mem", f"expected disambiguated __u*_1 helper as runtime_mem in .wasm.syms, got: {dis}"
+assert len(own) == 1 and own[0][1] == "app_clash", f"expected app_clash at {dep_sym} in .wasm.syms, got: {own}"
+print(f"  wasm_size_opts (Wave 3B cross-pkg __u0_1 profile remap helper={dis[0][0]}:runtime_mem user={user_f[0]['name']}:user): OK")
 PY
 
 # Same-filename different-line single-file profile isolation (distinct CAS .wasm/.syms keys)

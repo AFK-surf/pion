@@ -8,8 +8,8 @@
 //   3. PIR-to-PIR HOF closure beta-reduction (`pir_opt_beta_reduce_block`).
 //   4. Closure body emission (`pir_emit_closure_body` via full PIR), 0-cap
 //      `.rodata` immortal closures, 24 B immortal stack closures (`+0 B` in
-//      `libpionrt.a`), escaping heap closures (Native bitmask + Wasm32
-//      compact `w_clo1..4`), and indirect closure calls (`CClosure`).
+//      `libpionrt.a`), escaping heap closures (compact `$pion_box<n>` or
+//      bitmask allocations), and indirect closure calls (`CClosure`).
 // ---------------------------------------------------------------------------
 
 ///|
@@ -1030,7 +1030,7 @@ fn pir_emit_closure_body(
   pir_emit_ret_epis(cpe, false, TInt64)
   let _ = cpe.rc_scopes.pop()
 
-  let body_str = g.fn_body.to_string()
+  let body_str = qbe_wasm_fold_box_retains(g, g.fn_body.to_string())
   let used_tparams = ca_collect_used_tparams(body_str, g.live_tparams)
   let allocs = g.fn_allocs.to_string()
   let zeros = cpe.rc_slot_zeros.to_string()
@@ -1227,45 +1227,14 @@ fn pir_emit_closure_val(
   }
   let (drop_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, cap_drop_tys, 1)
   let payload_sz = n_slots * 8
-  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, payload_sz, drop_slots, tp_names, tp_slots)
-  if g.target_wasm && cap_tparams.length() == 0 && tp_names.length() == 0 && drop_arg.tail_words.length() == 0 && caps.length() >= 1 && caps.length() <= 4 {
-    let cap_vals : Array[String] = []
-    let mut rc_mask = 0
-    ci = 0
-    while ci < caps.length() {
-      let (cname, cty) = caps[ci]
-      let (lv, is_cell) = pir_load_closure_cap(pe, cname, cty)
-      cap_vals.push(lv)
-      if lv != "0" &&
-        !(g.immortal_regs.length() > 0 && g.immortal_regs.contains(lv)) &&
-        (is_cell || pir_needs_rc(g, cty)) {
-        rc_mask = rc_mask | (1 << ci)
-      }
-      ci = ci + 1
-    }
-    let nc = cap_vals.length()
-    if rc_mask == 0 && nc <= 3 {
-      let lslots : Array[String] = [fn_sym]
-      let mut si = 0
-      while si < nc { lslots.push(cap_vals[si]); si = si + 1 }
-      qbe_emit_wasm_box_call(g, env_obj, 6, drop_arg.drop_val, lslots)
-    } else if nc == 1 {
-      g.need_w_clo1 = true
-      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo1") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_arg.drop_val + ")")
-    } else if nc == 2 {
-      g.need_w_clo2 = true
-      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo2") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
-    } else if nc == 3 {
-      g.need_w_clo3 = true
-      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo3") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
-    } else {
-      g.need_w_clo4 = true
-      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo4") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
-    }
-    return qval(env_obj, fn_ty)
+  // Wasm32 picks `$pion_box<n>` from the slot list before registering a drop function.
+  let wasm_meta = if g.target_wasm && cap_tparams.length() == 0 && tp_names.length() == 0 { qbe_slots_box_meta(g, 6, n_slots, drop_slots) } else { -1 }
+  let drop_arg = if wasm_meta >= 0 {
+    QbeWideDropArg::{ tag_flags: 0, drop_val: "0", tail_words: [] }
+  } else {
+    qbe_dynamic_slot_drop_arg_wide(g, payload_sz, drop_slots, tp_names, tp_slots)
   }
-
-  let meta = if cap_tparams.length() == 0 { qbe_box_meta(g, 6, 1 + caps.length(), drop_arg) } else { -1 }
+  let meta = if wasm_meta >= 0 { wasm_meta } else if cap_tparams.length() == 0 { qbe_box_meta(g, 6, 1 + caps.length(), drop_arg) } else { -1 }
   if meta >= 0 {
     let lslots : Array[String] = [fn_sym]
     let mut rc_mask = 0
