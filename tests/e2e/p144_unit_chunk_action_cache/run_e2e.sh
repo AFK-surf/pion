@@ -630,8 +630,16 @@ setup_ws 11 0
 WS_CAS4="$TMP_DIR/cas_ws4"
 WS_CAS1="$TMP_DIR/cas_ws1"
 WS_METRICS="$TMP_DIR/ws_scale.jsonl"
+PION_CACHE_DIR="$WS_CAS1" "$PIONC" build --jobs 1 -o "$TMP_DIR/ws_app1" "$WS_DIR/app" >"$TMP_DIR/ws_app1.out" 2>"$TMP_DIR/ws_app1.err" &
+WS_APP1_PID="$!"
+ACTIVE_BG_PID="$WS_APP1_PID"
 PION_SCALE_METRICS_OUT="$WS_METRICS" PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_app4" "$WS_DIR/app"
-PION_CACHE_DIR="$WS_CAS1" "$PIONC" build --jobs 1 -o "$TMP_DIR/ws_app1" "$WS_DIR/app"
+if ! wait "$WS_APP1_PID"; then
+  ACTIVE_BG_PID=""
+  cat "$TMP_DIR/ws_app1.err" >&2
+  fail "ws --jobs 1 build failed"
+fi
+ACTIVE_BG_PID=""
 WS_OUT4="$("$TMP_DIR/ws_app4" | strip_cr)"
 WS_OUT1="$("$TMP_DIR/ws_app1" | strip_cr)"
 [ "$WS_OUT4" = "$WS_OUT1" ] || fail "ws --jobs 4 ($WS_OUT4) != --jobs 1 ($WS_OUT1)"
@@ -731,12 +739,12 @@ PY
 
 # 6c. `--emit-staticlib -> --emit-obj -> --emit-staticlib` in a shared CAS must
 #     produce byte-identical multi-member archives (CAS key isolation).
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-staticlib "$TMP_DIR/lib_a1.a" "$WS_DIR/big_a"
+PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/lib_a1.a" "$WS_DIR/big_a"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-obj "$TMP_DIR/big_a_single.o" "$WS_DIR/big_a"
 # `MallocPreScribble=1` makes Darwin's allocator fill fresh blocks with 0xaa,
 # so an archiver that leaks uninitialized index slack fails here every time
 # (harmless elsewhere).
-MallocPreScribble=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-staticlib "$TMP_DIR/lib_a2.a" "$WS_DIR/big_a"
+MallocPreScribble=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 4 --emit-staticlib "$TMP_DIR/lib_a2.a" "$WS_DIR/big_a"
 [ -s "$TMP_DIR/big_a_single.o" ] || fail "--emit-obj on big_a did not emit a single .o"
 python3 - "$TMP_DIR/lib_a1.a" "$TMP_DIR/lib_a2.a" <<'PY'
 import hashlib, sys

@@ -120,26 +120,37 @@ for n, t in enumerate(muts):
 open(f'{out}/mutn.s', 'w').write(sub('d_arg_0', 'cmpl $8, %r10d', 'cmpl $9, %r10d', win))
 open(f'{out}/mutc.s', 'w').write(sub('d_add_0', '\tcmpl $8, %r10d\n', norm + '\tcmpl $8, %r10d\n'))
 PYEOF
-rejects() { # $1 label, $2 text the report must contain, then the checker command
-  label=$1
-  want=$2
-  shift 2
-  if python3 -E "$@" > "$TMP_DIR/mut.out" 2>&1; then
-    fail "checker accepts mutation $label"
-  fi
-  grep -q '^FAIL: p118 ' "$TMP_DIR/mut.out" && grep -qF "$want" "$TMP_DIR/mut.out" || {
-    cat "$TMP_DIR/mut.out" >&2
-    fail "mutation $label: rejected for another reason"
-  }
-}
-n=0
-for NAME in d_arg_0 d_opaque_0 d_add_0 d_loaduw_0 d_add_1; do
-  rejects "$n" "$NAME is " "$DIR/check_dispatch.py" "$F/jtbl_expect.txt" asm "$TMP_DIR/mut$n.s"
-  n=$((n + 1))
-done
-rejects entries "d_arg_0 compares against 9, want 8 entries" "$DIR/check_dispatch.py" "$F/jtbl_expect.txt" asm "$TMP_DIR/mutn.s"
-rejects self-copy "d_add_0: text " "$DIR/check_dispatch.py" "$F/jtbl_expect.txt" both "$TMP_DIR/mutc.s" "$TMP_DIR/jt.o"
-rejects self-copy-asm "d_add_0 is bad" "$DIR/check_dispatch.py" "$F/jtbl_expect.txt" asm "$TMP_DIR/mutc.s"
+# Run all 15 dispatch-checker mutation checks + positive checks in one Python process.
+python3 -EB - "$DIR" "$F/jtbl_expect.txt" "$TMP_DIR" <<'PYEOF'
+import sys
+directory, expect_path, tmp = sys.argv[1:4]
+sys.path.insert(0, directory)
+import check_dispatch
+
+def run_main(argv):
+    old_argv = sys.argv
+    sys.argv = ["check_dispatch.py", *argv]
+    try:
+        check_dispatch.main()
+    finally:
+        sys.argv = old_argv
+
+def reject(label, want, argv):
+    try:
+        run_main(argv)
+    except SystemExit as exc:
+        msg = str(exc)
+        if not msg.startswith("FAIL: p118 ") or want not in msg:
+            raise SystemExit(f"FAIL: p118 mutation {label}: rejected for another reason: {msg}")
+        return
+    raise SystemExit(f"FAIL: p118 checker accepts mutation {label}")
+
+for n, name in enumerate(("d_arg_0", "d_opaque_0", "d_add_0", "d_loaduw_0", "d_add_1")):
+    reject(str(n), f"{name} is ", [expect_path, "asm", f"{tmp}/mut{n}.s"])
+reject("entries", "d_arg_0 compares against 9, want 8 entries", [expect_path, "asm", f"{tmp}/mutn.s"])
+reject("self-copy", "d_add_0: text ", [expect_path, "both", f"{tmp}/mutc.s", f"{tmp}/jt.o"])
+reject("self-copy-asm", "d_add_0 is bad", [expect_path, "asm", f"{tmp}/mutc.s"])
+PYEOF
 # Instruction boundaries: an immediate ending like `movl %r10d, %r10d` is no
 # self-copy (d_addmagic_0 above; its bytes must be there), and a self-copy after
 # an immediate that looks like a REX prefix is one.
@@ -165,16 +176,54 @@ if [ "$HT" = amd64_sysv ]; then
 fi
 grep -qx 'ext_1 live 8' "$F/jtbl_expect.txt" || fail "ext_1 expectation"
 grep -qx 'd_addmagic_0 direct 8' "$F/jtbl_expect.txt" || fail "d_addmagic_0 expectation"
-python3 -E "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" both "$TMP_DIR/selfcopy.s" "$TMP_DIR/selfcopy_ok.o"
-rejects elf-self-copy-both "selfcopy: text " "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" both "$TMP_DIR/selfcopy.s" "$TMP_DIR/selfcopy_bad.o"
-rejects elf-self-copy-obj "selfcopy is bad" "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" obj "$TMP_DIR/selfcopy_bad.o"
-rejects elf-self-copy-gap "selfcopy is bad" "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" obj "$TMP_DIR/selfcopy_gap.o"
-rejects table-entry "jump target 0x41 is no instruction" "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" both "$TMP_DIR/selfcopy.s" "$TMP_DIR/bad_entry.o"
-rejects jae "jump target 0x41 is no instruction" "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" both "$TMP_DIR/selfcopy.s" "$TMP_DIR/bad_jae.o"
-rejects lea "lea addresses 0x21, the table is at 0x20" "$DIR/check_dispatch.py" "$TMP_DIR/selfcopy_expect.txt" both "$TMP_DIR/selfcopy.s" "$TMP_DIR/bad_lea.o"
-python3 -E "$DIR/check_dispatch.py" "$TMP_DIR/wide_expect.txt" both "$TMP_DIR/wide.s" "$TMP_DIR/wide_ok.o"
-rejects imm8 "compares against 4294967168 entries" "$DIR/check_dispatch.py" "$TMP_DIR/wide_expect.txt" both "$TMP_DIR/wide.s" "$TMP_DIR/wide_bad.o"
+python3 -EB - "$DIR" "$TMP_DIR" <<'PYEOF'
+import sys
+directory, tmp = sys.argv[1:3]
+sys.path.insert(0, directory)
+import check_dispatch
+
+def run_main(argv):
+    old_argv = sys.argv
+    sys.argv = ["check_dispatch.py", *argv]
+    try:
+        check_dispatch.main()
+    finally:
+        sys.argv = old_argv
+
+def reject(label, want, argv):
+    try:
+        run_main(argv)
+    except SystemExit as exc:
+        msg = str(exc)
+        if not msg.startswith("FAIL: p118 ") or want not in msg:
+            raise SystemExit(f"FAIL: p118 mutation {label}: rejected for another reason: {msg}")
+        return
+    raise SystemExit(f"FAIL: p118 checker accepts mutation {label}")
+
+run_main([f"{tmp}/selfcopy_expect.txt", "both", f"{tmp}/selfcopy.s", f"{tmp}/selfcopy_ok.o"])
+reject("elf-self-copy-both", "selfcopy: text ", [f"{tmp}/selfcopy_expect.txt", "both", f"{tmp}/selfcopy.s", f"{tmp}/selfcopy_bad.o"])
+reject("elf-self-copy-obj", "selfcopy is bad", [f"{tmp}/selfcopy_expect.txt", "obj", f"{tmp}/selfcopy_bad.o"])
+reject("elf-self-copy-gap", "selfcopy is bad", [f"{tmp}/selfcopy_expect.txt", "obj", f"{tmp}/selfcopy_gap.o"])
+reject("table-entry", "jump target 0x41 is no instruction", [f"{tmp}/selfcopy_expect.txt", "both", f"{tmp}/selfcopy.s", f"{tmp}/bad_entry.o"])
+reject("jae", "jump target 0x41 is no instruction", [f"{tmp}/selfcopy_expect.txt", "both", f"{tmp}/selfcopy.s", f"{tmp}/bad_jae.o"])
+reject("lea", "lea addresses 0x21, the table is at 0x20", [f"{tmp}/selfcopy_expect.txt", "both", f"{tmp}/selfcopy.s", f"{tmp}/bad_lea.o"])
+run_main([f"{tmp}/wide_expect.txt", "both", f"{tmp}/wide.s", f"{tmp}/wide_ok.o"])
+reject("imm8", "compares against 4294967168 entries", [f"{tmp}/wide_expect.txt", "both", f"{tmp}/wide.s", f"{tmp}/wide_bad.o"])
+PYEOF
 echo "p118 dispatch checker rejects 15 mutations"
+
+rejects() { # $1 label, $2 text the report must contain, then the checker command
+  label=$1
+  want=$2
+  shift 2
+  if python3 -E "$@" > "$TMP_DIR/mut.out" 2>&1; then
+    fail "checker accepts mutation $label"
+  fi
+  grep -q '^FAIL: p118 ' "$TMP_DIR/mut.out" && grep -qF "$want" "$TMP_DIR/mut.out" || {
+    cat "$TMP_DIR/mut.out" >&2
+    fail "mutation $label: rejected for another reason"
+  }
+}
 
 # 1b. GVN folds exactly the constant comparisons.
 for T in amd64_sysv amd64_win arm64 arm64_apple; do
@@ -220,7 +269,7 @@ total 198144 bad 0"
 host_run() { # $1 label, then objects / assembly files
   label=$1
   shift
-  "$CC_BIN" -O1 $DRV_SAN "$F/check.c" "$@" -o "$TMP_DIR/check_$label"
+  "$CC_BIN" -O1 $DRV_SAN "$TMP_DIR/check_host.o" "$@" -o "$TMP_DIR/check_$label"
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/check_$label" > "$TMP_DIR/check_$label.out" || {
     cat "$TMP_DIR/check_$label.out" >&2
     fail "host $label: C driver reported failures"
@@ -234,7 +283,7 @@ host_run() { # $1 label, then objects / assembly files
 }
 # 2. p114 loop tables next to sinktablehomes.
 cfg_run() { # $1 label, $2 object or assembly file
-  "$CC_BIN" -O1 $DRV_SAN "$TMP_DIR/cfg/check.c" "$2" -o "$TMP_DIR/cfg/check_$1"
+  "$CC_BIN" -O1 $DRV_SAN "$TMP_DIR/cfg/check_cfg.o" "$2" -o "$TMP_DIR/cfg/check_$1"
   UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$TMP_DIR/cfg/check_$1" > "$TMP_DIR/cfg/$1.out" || {
     tail -5 "$TMP_DIR/cfg/$1.out" >&2
     fail "p114 tables $1: C driver reported failures"
@@ -244,15 +293,29 @@ cfg_run() { # $1 label, $2 object or assembly file
   echo "p118 p114 tables $1: total 133172 bad 0"
 }
 if [ -n "$HT" ]; then
+  "$CC_BIN" -O1 $DRV_SAN -c "$F/check.c" -o "$TMP_DIR/check_host.o" &
+  _P_CH=$!
+  "$CC_BIN" -O1 $DRV_SAN -c "$TMP_DIR/cfg/check.c" -o "$TMP_DIR/cfg/check_cfg.o" &
+  _P_CC=$!
   for x in jtbl bounds; do
-    "$QBE" -t "$HT" -o "$TMP_DIR/h_$x.s" "$F/$x.ssa"
+    if [ "$x" = jtbl ] && [ "$HT" = amd64_sysv ] && [ -f "$TMP_DIR/jt.s" ]; then
+      cp "$TMP_DIR/jt.s" "$TMP_DIR/h_jtbl.s"
+    else
+      "$QBE" -t "$HT" -o "$TMP_DIR/h_$x.s" "$F/$x.ssa"
+    fi
   done
-  host_run text "$TMP_DIR/h_jtbl.s" "$TMP_DIR/h_bounds.s"
   "$QBE" -t "$HT" -o "$TMP_DIR/cfg/h.s" "$TMP_DIR/cfg/cfg.ssa"
+  wait "$_P_CH"
+  wait "$_P_CC"
+  host_run text "$TMP_DIR/h_jtbl.s" "$TMP_DIR/h_bounds.s"
   cfg_run text "$TMP_DIR/cfg/h.s"
   if [ "$OBJ" = 1 ]; then
     for x in jtbl bounds; do
-      "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_$x.o" "$F/$x.ssa"
+      if [ "$x" = jtbl ] && [ "$HT" = amd64_sysv ] && [ -f "$TMP_DIR/jt.o" ]; then
+        cp "$TMP_DIR/jt.o" "$TMP_DIR/h_jtbl.o"
+      else
+        "$QBE" -t "$HT" --obj -o "$TMP_DIR/h_$x.o" "$F/$x.ssa"
+      fi
     done
     host_run obj "$TMP_DIR/h_jtbl.o" "$TMP_DIR/h_bounds.o"
     "$QBE" -t "$HT" --obj -o "$TMP_DIR/cfg/h.o" "$TMP_DIR/cfg/cfg.ssa"
@@ -346,34 +409,53 @@ fi
 if [ -n "$SAN_QBE" ]; then
   export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
   export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
-  python3 -E - "$QBE" "$SAN_QBE" "$TMP_DIR" \
+  python3 -E - "$QBE" "$SAN_QBE" "$TMP_DIR" "$HT" "$OBJ" \
     "$F/jtbl.ssa" "$F/bounds.ssa" "$TMP_DIR/cfg/cfg.ssa" "$F/bytecode_vm_dev.ssa" \
     "$F/bytecode_vm_release.ssa" "$F/fannkuchredux_dev.ssa" "$F/fannkuchredux_release.ssa" <<'PYEOF'
 import os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-qbe, san_qbe, tmp_dir = sys.argv[1:4]
-inputs = sys.argv[4:]
+qbe, san_qbe, tmp_dir, ht, obj_s = sys.argv[1:6]
+inputs = sys.argv[6:]
 targets = ["amd64_sysv", "arm64_apple", "arm64", "amd64_win"]
+# Reuse already-emitted out/qbe references from sections 1-3 where available.
+jtbl_ssa, bounds_ssa, cfg_ssa = inputs[0], inputs[1], inputs[2]
+pre_refs = {
+    (jtbl_ssa, "amd64_sysv", False): os.path.join(tmp_dir, "jt.s"),
+    (jtbl_ssa, "amd64_sysv", True): os.path.join(tmp_dir, "jt.o"),
+    (jtbl_ssa, "amd64_win", False): os.path.join(tmp_dir, "jt_win.s"),
+    (cfg_ssa, "amd64_sysv", False): os.path.join(tmp_dir, "cfg", "sysv.s"),
+    (cfg_ssa, "amd64_sysv", True): os.path.join(tmp_dir, "cfg", "sysv.o"),
+}
+if ht:
+    pre_refs[(jtbl_ssa, ht, False)] = os.path.join(tmp_dir, "h_jtbl.s")
+    pre_refs[(bounds_ssa, ht, False)] = os.path.join(tmp_dir, "h_bounds.s")
+    pre_refs[(cfg_ssa, ht, False)] = os.path.join(tmp_dir, "cfg", "h.s")
+    if obj_s == "1":
+        pre_refs[(jtbl_ssa, ht, True)] = os.path.join(tmp_dir, "h_jtbl.o")
+        pre_refs[(bounds_ssa, ht, True)] = os.path.join(tmp_dir, "h_bounds.o")
+        pre_refs[(cfg_ssa, ht, True)] = os.path.join(tmp_dir, "cfg", "h.o")
+
 tasks = []
 idx = 0
 for inp in inputs:
     for t in targets:
-        tasks.append((idx, inp, ["-t", t]))
+        tasks.append((idx, inp, ["-t", t], pre_refs.get((inp, t, False))))
         idx += 1
         if t in ("amd64_sysv", "arm64_apple"):
-            tasks.append((idx, inp, ["-t", t, "--obj"]))
+            tasks.append((idx, inp, ["-t", t, "--obj"], pre_refs.get((inp, t, True))))
             idx += 1
 assert len(tasks) == 42, f"expected 42 replay tasks, got {len(tasks)}"
 jobs = min(os.cpu_count() or 1, 4)
 
 def run_one(item):
-    i, inp, opts = item
-    ref_out = os.path.join(tmp_dir, f"ref_{i}.out")
+    i, inp, opts, reuse = item
+    ref_out = reuse if (reuse and os.path.isfile(reuse)) else os.path.join(tmp_dir, f"ref_{i}.out")
     san_out = os.path.join(tmp_dir, f"san_{i}.out")
-    r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
-    if r1.returncode != 0:
-        raise SystemExit(f"FAIL: p118 out/qbe {' '.join(opts)} {inp}")
+    if ref_out != reuse:
+        r1 = subprocess.run([qbe, *opts, "-o", ref_out, inp])
+        if r1.returncode != 0:
+            raise SystemExit(f"FAIL: p118 out/qbe {' '.join(opts)} {inp}")
     r2 = subprocess.run([san_qbe, *opts, "-o", san_out, inp], capture_output=True, text=True)
     if r2.returncode != 0:
         sys.stderr.write(r2.stderr)

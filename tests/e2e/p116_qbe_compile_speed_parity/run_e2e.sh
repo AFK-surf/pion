@@ -493,36 +493,127 @@ export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_retur
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 STATS="$TMP_DIR/stats.txt"
 : > "$STATS"
-NOUT=0
-for T in $CHECK_TARGETS; do
-  for IN in $INPUTS; do
-    B="${IN%.ssa}_$T"
-    "$QBE" -t "$T" -o "$TMP_DIR/r_$B.s" "$F/$IN"
-    P116_STATS="$STATS" "$CQ" -t "$T" -o "$TMP_DIR/c_$B.s" "$F/$IN" 2> "$TMP_DIR/c.err" || { cat "$TMP_DIR/c.err" >&2; fail "checking QBE $T $IN"; }
-    [ ! -s "$TMP_DIR/c.err" ] || { cat "$TMP_DIR/c.err" >&2; fail "checking QBE $T $IN wrote diagnostics"; }
-    P116_FALLBACK=1 "$CQ" -t "$T" -o "$TMP_DIR/g_$B.s" "$F/$IN"
-    cmp "$TMP_DIR/r_$B.s" "$TMP_DIR/c_$B.s" || fail "$T $IN: checking QBE text differs from out/qbe"
-    cmp "$TMP_DIR/r_$B.s" "$TMP_DIR/g_$B.s" || fail "$T $IN: general-liveness phi placement differs"
-    NOUT=$((NOUT + 1))
-    case "$T" in
-      amd64_sysv|arm64_apple)
-        "$QBE" -t "$T" --obj -o "$TMP_DIR/r_$B.o" "$F/$IN"
-        P116_STATS="$STATS" "$CQ" -t "$T" --obj -o "$TMP_DIR/c_$B.o" "$F/$IN"
-        P116_FALLBACK=1 "$CQ" -t "$T" --obj -o "$TMP_DIR/g_$B.o" "$F/$IN"
-        cmp "$TMP_DIR/r_$B.o" "$TMP_DIR/c_$B.o" || fail "$T $IN: checking QBE --obj differs from out/qbe"
-        cmp "$TMP_DIR/r_$B.o" "$TMP_DIR/g_$B.o" || fail "$T $IN: general-liveness --obj differs"
-        NOUT=$((NOUT + 1))
-        ;;
-    esac
-  done
-  "$QBE" -t "$T" -d R -o /dev/null "$F/jtbl_cfg.ssa" 2> "$TMP_DIR/r_dr_$T.txt"
-  "$CQ" -t "$T" -d R -o /dev/null "$F/jtbl_cfg.ssa" 2> "$TMP_DIR/c_dr_$T.txt"
-  cmp "$TMP_DIR/r_dr_$T.txt" "$TMP_DIR/c_dr_$T.txt" || fail "$T: -d R dumps differ"
-  SUNK=$(sed -n 's/.*sunk homes: \([0-9][0-9]*\).*/\1/p' "$TMP_DIR/r_dr_$T.txt" | awk '{s += $1} END {print s + 0}')
-  [ "$SUNK" -gt 0 ] || fail "$T: jtbl fixture sinks no spill home"
-  echo "p116 checking QBE $T: outputs == out/qbe (also with general phi liveness), sunk homes $SUNK"
-done
-[ "$NOUT" -eq "$EXPECTED" ] || fail "compared $NOUT outputs, want $EXPECTED"
+python3 -E - "$QBE" "$CQ" "$F" "$TMP_DIR" "$STATS" "$EXPECTED" "$HT" "$OBJ" "$HOST_CHECKS" "$CHECK_TARGETS" "$INPUTS" <<'PYEOF'
+import os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+qbe, cq, fdir, tmp, stats_path, expected_s, ht, obj_s, host_checks_s, targets_s, inputs_s = sys.argv[1:12]
+expected = int(expected_s)
+has_obj = obj_s == "1"
+host_checks = host_checks_s == "1"
+targets = targets_s.split()
+inputs = inputs_s.split()
+
+# Reuse host text/object reference outputs already emitted in sections 1c/2.
+pre_emitted = {}
+if host_checks and ht:
+    for stem in ("lex", "flow"):
+        s_ref = os.path.join(tmp, f"h_{stem}.s")
+        if os.path.isfile(s_ref):
+            pre_emitted[(ht, f"{stem}.ssa", False)] = s_ref
+        if has_obj:
+            o_ref = os.path.join(tmp, f"h_{stem}.o")
+            if os.path.isfile(o_ref):
+                pre_emitted[(ht, f"{stem}.ssa", True)] = o_ref
+
+tasks = []
+idx = 0
+for t in targets:
+    for inp in inputs:
+        tasks.append(("cmp", idx, t, inp, False))
+        idx += 1
+        if t in ("amd64_sysv", "arm64_apple"):
+            tasks.append(("cmp", idx, t, inp, True))
+            idx += 1
+    tasks.append(("dr", idx, t, "jtbl_cfg.ssa", False))
+    idx += 1
+
+cmp_count = sum(1 for x in tasks if x[0] == "cmp")
+if cmp_count != expected:
+    raise SystemExit(f"FAIL: p116 compared {cmp_count} outputs, want {expected}")
+
+try:
+    usable = len(os.sched_getaffinity(0))
+except AttributeError:
+    usable = os.cpu_count() or 1
+jobs = min(usable, 4)
+
+def run_task(item):
+    kind, i, t, inp, is_obj = item
+    in_path = os.path.join(fdir, inp)
+    if kind == "dr":
+        r1 = subprocess.run([qbe, "-t", t, "-d", "R", "-o", "/dev/null", in_path], capture_output=True, text=True)
+        if r1.returncode != 0:
+            raise SystemExit(f"FAIL: p116 out/qbe -d R {t} exited {r1.returncode}")
+        r2 = subprocess.run([cq, "-t", t, "-d", "R", "-o", "/dev/null", in_path], capture_output=True, text=True)
+        if r2.returncode != 0:
+            sys.stderr.write(r2.stderr)
+            raise SystemExit(f"FAIL: p116 checking QBE -d R {t} exited {r2.returncode}")
+        if r1.stderr != r2.stderr:
+            raise SystemExit(f"FAIL: p116 {t}: -d R dumps differ")
+        sunk = sum(int(m) for m in re.findall(r"sunk homes: (\d+)", r1.stderr))
+        if sunk <= 0:
+            raise SystemExit(f"FAIL: p116 {t}: jtbl fixture sinks no spill home")
+        return ("dr", t, sunk)
+
+    stem = inp[:-4] if inp.endswith(".ssa") else inp
+    ext = "o" if is_obj else "s"
+    opts = ["-t", t, "--obj"] if is_obj else ["-t", t]
+    r_out = os.path.join(tmp, f"r_{stem}_{t}.{ext}")
+    c_out = os.path.join(tmp, f"c_{stem}_{t}.{ext}")
+    g_out = os.path.join(tmp, f"g_{stem}_{t}.{ext}")
+    stat_file = os.path.join(tmp, f"stat_{i}.txt")
+
+    reuse = pre_emitted.get((t, inp, is_obj))
+    if reuse is not None:
+        if not is_obj and not os.path.exists(r_out):
+            os.link(reuse, r_out)
+        ref_path = reuse
+    else:
+        r0 = subprocess.run([qbe, *opts, "-o", r_out, in_path])
+        if r0.returncode != 0:
+            raise SystemExit(f"FAIL: p116 out/qbe {t} {inp} ({ext}) exited {r0.returncode}")
+        ref_path = r_out
+
+    env_c = dict(os.environ, P116_STATS=stat_file)
+    r1 = subprocess.run([cq, *opts, "-o", c_out, in_path], env=env_c, capture_output=True, text=True)
+    if r1.returncode != 0:
+        sys.stderr.write(r1.stderr)
+        raise SystemExit(f"FAIL: p116 checking QBE {t} {inp}")
+    if r1.stderr:
+        sys.stderr.write(r1.stderr)
+        raise SystemExit(f"FAIL: p116 checking QBE {t} {inp} wrote diagnostics")
+
+    env_g = dict(os.environ, P116_FALLBACK="1")
+    r2 = subprocess.run([cq, *opts, "-o", g_out, in_path], env=env_g, capture_output=True, text=True)
+    if r2.returncode != 0:
+        sys.stderr.write(r2.stderr)
+        raise SystemExit(f"FAIL: p116 general-liveness QBE {t} {inp}")
+
+    rb = open(ref_path, "rb").read()
+    if rb != open(c_out, "rb").read():
+        raise SystemExit(f"FAIL: p116 {t} {inp}: checking QBE {'--obj' if is_obj else 'text'} differs from out/qbe")
+    if rb != open(g_out, "rb").read():
+        raise SystemExit(f"FAIL: p116 {t} {inp}: general-liveness {'--obj' if is_obj else 'text'} differs")
+    return ("cmp", i, open(stat_file, "r").read())
+
+with ThreadPoolExecutor(max_workers=jobs) as pool:
+    results = list(pool.map(run_task, tasks))
+
+sunk_by_t = {}
+stat_chunks = []
+for res in results:
+    if res[0] == "dr":
+        sunk_by_t[res[1]] = res[2]
+    else:
+        stat_chunks.append((res[1], res[2]))
+stat_chunks.sort(key=lambda x: x[0])
+with open(stats_path, "w") as sf:
+    for _, chunk in stat_chunks:
+        sf.write(chunk)
+for t in targets:
+    print(f"p116 checking QBE {t}: outputs == out/qbe (also with general phi liveness), sunk homes {sunk_by_t[t]}")
+PYEOF
 python3 -E - "$STATS" "$EXPECTED" "$CHECK_TARGETS" <<'PYEOF'
 import sys
 tot = {}
@@ -551,29 +642,57 @@ PYEOF
 if [ "$HOST_CHECKS" = 1 ]; then
 # 4. Text outputs assemble for every target clang can assemble for.
 printf '\t.text\n\tnop\n' > "$TMP_DIR/probe.s"
-NASM=0
-for T in $TARGETS; do
-  case "$T" in
-    amd64_sysv) TRIPLE=x86_64-linux-gnu ;;
-    arm64_apple) TRIPLE=arm64-apple-macos12 ;;
-    arm64) TRIPLE=aarch64-linux-gnu ;;
-    amd64_win) TRIPLE=x86_64-w64-windows-gnu ;;
-  esac
-  if command -v clang >/dev/null 2>&1 && clang --target="$TRIPLE" -c "$TMP_DIR/probe.s" -o "$TMP_DIR/probe.o" 2>/dev/null; then
-    for IN in $INPUTS; do
-      B="${IN%.ssa}_$T"
-      if [ "$CHECK_TARGETS" = arm64_apple ] && [ "$T" != arm64_apple ]; then
-        "$QBE" -t "$T" -o "$TMP_DIR/r_$B.s" "$F/$IN"
-      fi
-      clang --target="$TRIPLE" -c "$TMP_DIR/r_$B.s" -o "$TMP_DIR/a_$B.o" || fail "$T $IN: clang --target=$TRIPLE cannot assemble"
-      NASM=$((NASM + 1))
-    done
-    echo "p116 $T text assembles with clang --target=$TRIPLE"
-  else
-    echo "NOTE: no clang assembler for $TRIPLE; skipping $T assembly"
-  fi
-done
-echo "p116 assembled $NASM text outputs"
+python3 -E - "$QBE" "$F" "$TMP_DIR" "$CHECK_TARGETS" "$TARGETS" "$INPUTS" <<'PYEOF'
+import os, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+qbe, fdir, tmp, check_targets_s, targets_s, inputs_s = sys.argv[1:7]
+targets = targets_s.split()
+inputs = inputs_s.split()
+triples = {
+    "amd64_sysv": "x86_64-linux-gnu",
+    "arm64_apple": "arm64-apple-macos12",
+    "arm64": "aarch64-linux-gnu",
+    "amd64_win": "x86_64-w64-windows-gnu",
+}
+clang = shutil.which("clang")
+supported = []
+for t in targets:
+    tr = triples[t]
+    if clang and subprocess.run([clang, f"--target={tr}", "-c", os.path.join(tmp, "probe.s"),
+                                 "-o", os.path.join(tmp, f"probe_{t}.o")],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        supported.append((t, tr))
+    else:
+        print(f"NOTE: no clang assembler for {tr}; skipping {t} assembly")
+
+asm_tasks = [(t, tr, inp) for t, tr in supported for inp in inputs]
+try:
+    usable = len(os.sched_getaffinity(0))
+except AttributeError:
+    usable = os.cpu_count() or 1
+jobs = min(usable, 4)
+
+def asm_one(item):
+    t, tr, inp = item
+    stem = inp[:-4] if inp.endswith(".ssa") else inp
+    s_path = os.path.join(tmp, f"r_{stem}_{t}.s")
+    if check_targets_s == "arm64_apple" and t != "arm64_apple":
+        r0 = subprocess.run([qbe, "-t", t, "-o", s_path, os.path.join(fdir, inp)])
+        if r0.returncode != 0:
+            raise SystemExit(f"FAIL: p116 {t} {inp}: qbe emit failed")
+    o_path = os.path.join(tmp, f"a_{stem}_{t}.o")
+    r = subprocess.run([clang, f"--target={tr}", "-c", s_path, "-o", o_path])
+    if r.returncode != 0:
+        raise SystemExit(f"FAIL: p116 {t} {inp}: clang --target={tr} cannot assemble")
+
+if asm_tasks:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(asm_one, asm_tasks))
+for t, tr in supported:
+    print(f"p116 {t} text assembles with clang --target={tr}")
+print(f"p116 assembled {len(asm_tasks)} text outputs")
+PYEOF
 
 fi
 

@@ -470,4 +470,5 @@ def main():
     print(f'p118 dispatch {mode}: {len(names)} tables, ' + ', '.join(f'{k} {v}' for k, v in sorted(tally.items())) + tool)
 
 
-main()
+if __name__ == '__main__':
+    main()

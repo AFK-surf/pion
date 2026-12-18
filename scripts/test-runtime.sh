@@ -62,14 +62,20 @@ fi
 
 check_darwin() {
     if "$CC" --version 2>/dev/null | grep -qi 'apple clang'; then
-        _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
-        _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
-        set -f
-        # shellcheck disable=SC2086
-        "$CC" $_PF_DARWIN -c "$RT_DIR/pion_rt.c" -o "$_COLD_OBJ"
-        set +f
+        if [ -z "${PION_RT_EXTRA_CFLAGS:-}" ] && [ -f "$OUT_DIR/pion_rt.o" ]; then
+            _COLD_OBJ="$OUT_DIR/pion_rt.o"
+            _COLD_TMP=0
+        else
+            _PF_DARWIN="$(CC="$CC" PION_RT_EXTRA_CFLAGS="" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
+            _COLD_OBJ="$OUT_DIR/pion_rt_cold_check.o"
+            _COLD_TMP=1
+            set -f
+            # shellcheck disable=SC2086
+            "$CC" $_PF_DARWIN -c "$RT_DIR/pion_rt.c" -o "$_COLD_OBJ"
+            set +f
+        fi
         _COLD_SYMS="$(nm "$_COLD_OBJ" | grep -c '\.cold\.' || true)"
-        rm -f "$_COLD_OBJ"
+        [ "$_COLD_TMP" -eq 1 ] && rm -f "$_COLD_OBJ"
         if [ "${_COLD_SYMS:-0}" -ne 0 ]; then
             echo "FAIL: Darwin pion_rt.o still emitted ${_COLD_SYMS} .cold.* symbols under canonical flags" >&2
             exit 1

@@ -524,7 +524,7 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
   python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" \
-    win_msvc_cstub_1.trace std_units.events &
+    win_msvc_cstub_1.trace &
   DEADLINE_PID="$!"
 fi
 # PION_WIN_CPU_SAMPLE=1 (off by default): every core's busy share every 2 s
@@ -723,9 +723,9 @@ run_std_units() {
     _unit_roots="$_unit_roots $TPKG"
   done
   _unit_rc=0
-  # --events disables build/run overlap and reports progress only after the build.
+  # Omit --events here so pionc overlaps building and running across the 12 roots.
   printf 'Starting unit tests:%s\n' "$_unit_roots" >&2
-  PKG_JSON=$("$PIONC" test --json --events "$TMP_DIR/std_units.events" "$@") || _unit_rc=$?
+  PKG_JSON=$("$PIONC" test --json "$@") || _unit_rc=$?
   printf 'pionc_win test --json%s -> %s\n' "$_unit_roots" "$PKG_JSON"
   [ "$_unit_rc" -eq 0 ] || return "$_unit_rc"
   printf '%s' "$PKG_JSON" | python3 -c '
