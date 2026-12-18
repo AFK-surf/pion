@@ -201,3 +201,126 @@ EOF
 "$CC_BIN" -O2 "$TMP/bd_main.c" "$TMP/bd_host.s" -o "$TMP/bd_run"
 "$TMP/bd_run"
 echo "[PASS] block_dedup: amd64_sysv + arm64 (-K) whole-block dedup & cascading tail merge + dbgloc/threaded-jtbl negative controls + host run"
+
+# Post-rega spill-slot pion_rc_dec batching (batch_slot_rc_dec):
+# verify across amd64_sysv, amd64_win, arm64, arm64_apple (and rv64 text) under -K
+# (text + --obj where supported), plus native execution on the host target asserting
+# exact per-pointer decrement counts (including duplicate-slot count == 2).
+RSB="$DIR/rc_slot_batch.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple rv64; do
+  "$QBE" -K -t "$t" -o "$TMP/rsb_$t.s" "$RSB"
+  if [ "$t" != rv64 ]; then
+    "$QBE" -K -t "$t" --obj -o "$TMP/rsb_$t.o" "$RSB"
+  fi
+  python3 - "$TMP/rsb_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+fns = {}
+cur = None
+for line in txt.splitlines():
+    m = re.match(r'^_?(rc_batch_[a-z_]+):', line)
+    if m:
+        cur = m.group(1)
+        fns[cur] = {"mask": 0, "dec": 0}
+        continue
+    if cur is None:
+        continue
+    if re.search(r'\b_?pion_rc_dec_mask\b', line):
+        fns[cur]["mask"] += 1
+    elif re.search(r'\b_?pion_rc_dec\b', line):
+        fns[cur]["dec"] += 1
+
+want = {
+    "rc_batch_pos":        {"mask": 1, "dec": 0},
+    "rc_batch_neg_dup":    {"mask": 1, "dec": 2},
+    "rc_batch_neg_two":    {"mask": 0, "dec": 2},
+    "rc_batch_neg_dbgloc": {"mask": 0, "dec": 4},
+}
+for k, exp in want.items():
+    got = fns.get(k)
+    if got != exp:
+        sys.stderr.write(f"FAIL: rc_slot_batch ({targ}) {k}: got {got}, want {exp}\n")
+        sys.exit(1)
+PY
+done
+cat > "$TMP/rsb_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static int dec_counts[8];
+static uint64_t objects[8];
+
+int64_t make_val(int64_t i) { return i + 1; }
+int64_t make_ptr(int64_t base, int64_t i) { return (int64_t)(uintptr_t)&((uint64_t *)(uintptr_t)base)[i]; }
+void barrier(void) {}
+
+void pion_rc_dec(void *p) {
+	uintptr_t u = (uintptr_t)p;
+	uintptr_t b = (uintptr_t)&objects[0];
+	if (u >= b && u < b + sizeof(objects) && ((u - b) % sizeof(uint64_t)) == 0) {
+		dec_counts[(u - b) / sizeof(uint64_t)]++;
+	} else {
+		fprintf(stderr, "unexpected pion_rc_dec ptr %p\n", p);
+		dec_counts[7] += 100;
+	}
+}
+
+void pion_rc_dec_mask(void *base, uint64_t mask) {
+	void **slots = (void **)base;
+	while (mask) {
+		unsigned idx = (unsigned)__builtin_ctzll(mask);
+		mask &= mask - 1ULL;
+		pion_rc_dec(slots[idx]);
+	}
+}
+
+extern int64_t rc_batch_pos(int64_t base);
+extern int64_t rc_batch_neg_dup(int64_t base);
+extern int64_t rc_batch_neg_two(int64_t base);
+extern int64_t rc_batch_neg_dbgloc(int64_t base);
+
+static int check(const char *name, int64_t ret, const int want[5]) {
+	if (ret != 156) {
+		fprintf(stderr, "%s: ret=%lld want 156\n", name, (long long)ret);
+		return 1;
+	}
+	for (int i = 0; i < 5; i++) {
+		if (dec_counts[i] != want[i]) {
+			fprintf(stderr, "%s: slot %d dec_count=%d want %d\n", name, i, dec_counts[i], want[i]);
+			return 1;
+		}
+	}
+	if (dec_counts[5] || dec_counts[6] || dec_counts[7]) {
+		fprintf(stderr, "%s: stray dec counts %d %d %d\n", name, dec_counts[5], dec_counts[6], dec_counts[7]);
+		return 1;
+	}
+	return 0;
+}
+
+int main(void) {
+	int64_t base = (int64_t)(uintptr_t)&objects[0];
+	const int w_pos[5] = {1, 1, 1, 1, 1};
+	const int w_dup[5] = {2, 1, 1, 1, 0};
+	const int w_two[5] = {1, 1, 0, 0, 0};
+	const int w_dbg[5] = {1, 1, 1, 1, 0};
+
+	memset(dec_counts, 0, sizeof(dec_counts));
+	if (check("pos", rc_batch_pos(base), w_pos)) return 1;
+	memset(dec_counts, 0, sizeof(dec_counts));
+	if (check("neg_dup", rc_batch_neg_dup(base), w_dup)) return 1;
+	memset(dec_counts, 0, sizeof(dec_counts));
+	if (check("neg_two", rc_batch_neg_two(base), w_two)) return 1;
+	memset(dec_counts, 0, sizeof(dec_counts));
+	if (check("neg_dbgloc", rc_batch_neg_dbgloc(base), w_dbg)) return 1;
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/rsb_host.s" "$RSB"
+"$CC_BIN" -O2 "$TMP/rsb_main.c" "$TMP/rsb_host.s" -o "$TMP/rsb_run"
+"$TMP/rsb_run"
+"$QBE" -K --obj -o "$TMP/rsb_host.o" "$RSB"
+"$CC_BIN" -O2 "$TMP/rsb_main.c" "$TMP/rsb_host.o" -o "$TMP/rsb_run_obj"
+"$TMP/rsb_run_obj"
+echo "[PASS] rc_slot_batch: amd64_sysv/amd64_win/arm64/arm64_apple/rv64 (-K, text + --obj) + host run (exact counts incl. dup==2)"
