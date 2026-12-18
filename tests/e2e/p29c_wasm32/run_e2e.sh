@@ -5890,10 +5890,10 @@ from pathlib import Path
 assert b"A" * 4096 in Path("a.wasm").read_bytes()
 assert b"B" * 4096 in Path("changed.wasm").read_bytes()
 PY
-  PION_WASM_OPT="$PWD/opt-b" single_build MISS 4
-  PION_CACHE_SALT=single-salted single_build MISS 5
-  PION_NO_WASM_OPT=1 single_build MISS 5
-  PION_NO_WASM_OPT=1 single_build HIT 5
+  (export PION_WASM_OPT="$PWD/opt-b"; single_build MISS 4)
+  (export PION_CACHE_SALT=single-salted; single_build MISS 5)
+  (export PION_NO_WASM_OPT=1; single_build MISS 5)
+  (export PION_NO_WASM_OPT=1; single_build HIT 5)
   single_build MISS 6 --profile=alloc -o prof.wasm
   single_build HIT 6 --profile=alloc -o again.wasm
   cmp prof.wasm.syms again.wasm.syms
