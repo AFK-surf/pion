@@ -7211,6 +7211,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let mut link_opts = drv_link_opts_from_libs(libs)
     let mut dep_key = ""
     let mut bench_local_cstub = false
+    // `PION_VERIFY_MONO_CANON=1`: the dependencies' packages and kept SSA,
+    // checked against the bench SSA before it is compiled or a binary reused.
+    let mut dep_ssa_labels : Array[String] = []
+    let mut dep_ssa_paths : Array[String] = []
     let mut bench_res = qbe_bench_emit_empty()
     // Compile-time builtins of the benchmarked package (`embed_drv.pion`).
     let mut bench_embed = embed_resolved_empty()
@@ -7247,6 +7251,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       dep_syms = built.syms_paths
       dep_key = built.link_key
       bench_local_cstub = built.has_local_cstub
+      dep_ssa_labels = built.dep_pkg_names
+      dep_ssa_paths = built.ssa_paths
       link_opts = built.link_opts
       let mut li = 0
       while li < libs.length() {
@@ -7332,6 +7338,28 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       base_final_ssa + "\nexport data $pion_prof_build_modes = align 4 { w " + bm.to_string() + " }\n"
     } else {
       base_final_ssa
+    }
+    if drv_verify_mono_canon(world) && dep_ssa_paths.length() >= 1 {
+      let checked = if dep_ssa_labels.length() != dep_ssa_paths.length() {
+        Err(
+          "PION_VERIFY_MONO_CANON: failed to read unit SSA for the dependencies of " +
+          pkg_name +
+          ": " +
+          dep_ssa_paths.length().to_string() +
+          " SSA files for " +
+          dep_ssa_labels.length().to_string() +
+          " packages",
+        )
+      } else {
+        drv_verify_cross_unit_ssa_abi(world, dep_ssa_labels, dep_ssa_paths, pkg_name + " (bench)", final_ssa)
+      }
+      match checked {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_cmd_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
     }
     let ssa_hash = drv_sha256_str(final_ssa)
     // The bench SSA is compiled here by QBE (or the assembler) and linked: the

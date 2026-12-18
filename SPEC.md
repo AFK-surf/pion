@@ -40,6 +40,11 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
      Repeated requests for the same symbol count once per queue, including across successive drains for tests and benchmarks.
      The member checks of `PION_VERIFY_MONO_CANON=1` emit nothing that ships and spend none of these limits, so the check reaches every member of every class.
      They have a limit of their own, 100,000 checks per code generator, past which the build fails with `E_MONO_LIMIT` rather than pass unchecked.
+     Native builds, tests and benchmarks that link several units (the packages of a workspace, the files of one package, a test or benchmarked package and its dependencies) also check the units of each binary against each other under `PION_VERIFY_MONO_CANON=1`, since a linker keeps one copy of a weak symbol by name and never compares ABIs.
+     Workspace packages and the files of a package keep their QBE SSA in the CAS as under `PION_KEEP_NATIVE_SSA=1` (a cached object whose SSA is missing is compiled again), while a tested package's SSA and a benchmarked package's SSA are checked as compiled for that run.
+     Before linking or reusing a cached binary, every shared function (`export` or `weak`) that several of its units define must have one QBE ABI signature: its return type, each parameter's type, and whether the first parameter is `%__sret`.
+     A conflict fails the command with `PION_VERIFY_MONO_CANON cross-unit ABI mismatch for $<symbol>`, naming both units and both signatures, and so does a unit whose SSA cannot be read;
+     file-local functions are not compared.
      Before symbol construction, the arguments of each request must fit 1,024 nodes and 64 levels after substitution.
      Count each occurrence of each type constructor or leaf, with roots at level one.
      A flat tuple or `val struct` in a type argument forces specialization for array layout only when the generic's signature, body or generic callees reach an array whose element layout can depend on a type parameter.

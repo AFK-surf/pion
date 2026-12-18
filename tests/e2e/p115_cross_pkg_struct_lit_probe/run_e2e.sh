@@ -25,6 +25,15 @@
 #      `paint` and whose own `Reactor` holds neither. Every package defines each
 #      instance with one signature returning through `%__sret`, so the linked
 #      programs print their `lock` lines whichever copy the linker keeps.
+#   6. E160: `PION_VERIFY_MONO_CANON=1` checks the shared (`export` / `weak`)
+#      functions of the units one native binary links against each other before
+#      linking, for `build`, `test` and `bench`: on a warm CAS built without kept
+#      SSA it re-emits the SSA and passes; with `lg`'s cached SSA of
+#      `with_lock__mono_Unit` turned into a boxed return, or only its `%__sret`
+#      renamed, it fails naming the symbol, both units and both signatures (the
+#      objects and cached binaries untouched); differing file-local functions are
+#      not compared, and test binaries that link different dependencies (whose C
+#      exports of one name differ) are checked each on its own.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -157,4 +166,119 @@ neg enum-path 'let x = paint::RootKind::Root' paint::RootKind
 neg static-call 'let x = paint::RootKind::origin()' paint::RootKind::origin
 neg static-value 'let f = paint::RootKind::origin
   let x = f()' paint::RootKind::origin
+# 6. E160 (see the header).
+export PION_CACHE_DIR="$TMP_DIR/cas_e160"
+mkdir -p "$PION_CACHE_DIR"
+printf 'test "e160 mid lock" {\n  debug_assert(mid_lock("t").length() > 0, "lock")\n}\n' > "$PKGS/mid/src/e160_test.pion"
+printf 'bench "e160 bench lock" {\n  bench_loop {\n    black_box(mid_lock("b"))\n  }\n}\n' > "$PKGS/mid/src/e160_bench.pion"
+env -u PION_VERIFY_MONO_CANON -u PION_KEEP_NATIVE_SSA "$PIONC" build -o "$TMP_DIR/e160_plain" "$PKGS/app"
+env -u PION_VERIFY_MONO_CANON -u PION_KEEP_NATIVE_SSA "$PIONC" test "$PKGS/mid"
+if [ -n "$(find "$PION_CACHE_DIR" -name '*.ssa' -path '*/ssa/*')" ]; then
+  echo "FAIL: p115 e160: SSA kept without PION_VERIFY_MONO_CANON" >&2
+  exit 1
+fi
+env PION_VERIFY_MONO_CANON=1 "$PIONC" build -o "$TMP_DIR/e160_app" "$PKGS/app"
+env PION_VERIFY_MONO_CANON=1 "$PIONC" test "$PKGS/mid"
+# Cold, then warm (cached bench binary).
+for RUN in cold warm; do
+  env PION_VERIFY_MONO_CANON=1 "$PIONC" bench --iters 1 --samples 1 "$PKGS/mid" > /dev/null
+done
+"$TMP_DIR/e160_app" > "$TMP_DIR/e160_app.txt"
+"$TMP_DIR/app_dev" > "$TMP_DIR/e160_want.txt"
+check "e160 verified build" "$TMP_DIR/e160_app.txt" "$TMP_DIR/e160_want.txt"
+for C in bad sret local; do
+  cp -R "$PION_CACHE_DIR" "$TMP_DIR/cas_e160_$C"
+done
+# e160_edit <cas> abi|sret|local: `abi` boxes `lg`'s own `with_lock__mono_Unit`
+# (the one `mid`'s test and bench link); `sret` only renames its `%__sret`
+# parameter (same return and parameter types); `local` gives two units a
+# file-local `$e160_local_only` of different signatures.
+e160_edit() {
+  python3 -E - "$1" "$2" <<'PYEOF'
+import pathlib, re, sys
+files = sorted(pathlib.Path(sys.argv[1], 'ssa').glob('*.ssa'))
+lock = re.compile(r'^(weak function )(\$pion_pkg_0L\d+_lg_u_u[0-9a-f]{8}_fn_with_lock__mono_Unit)\(l %__sret, ', re.M)
+def own(pkg):
+    # The kept SSA of package `pkg` (dev and, after `bench`, release): the
+    # files exporting its own functions.
+    mine = re.compile(r'^export function [^\n]*\$pion_pkg_0L\d+_' + pkg + r'_u_u[0-9a-f]{8}_fn_\w+\(', re.M)
+    found = [p for p in files if mine.search(p.read_text()) and lock.search(p.read_text())]
+    if len(found) not in (1, 2):
+        raise SystemExit(f"FAIL: p115 e160: {len(found)} SSA files of {pkg} define with_lock__mono_Unit")
+    return found
+if sys.argv[2] in ('abi', 'sret'):
+    new = r'\1l \2(l %e160_p, ' if sys.argv[2] == 'abi' else r'\1\2(l %e160_r, '
+    for lg in own('lg'):
+        lg.write_text(lock.sub(new, lg.read_text(), count=1))
+else:
+    for p, sig in [(p, 'l %a') for p in own('lg')] + [(p, 'w %a, w %b') for p in own('mid')]:
+        p.write_text(p.read_text() + f"function $e160_local_only({sig}) {{\n@start\n  ret\n}}\n")
+PYEOF
+}
+for C in bad sret local; do
+  e160_edit "$TMP_DIR/cas_e160_$C" "$([ "$C" = bad ] && echo abi || echo "$C")"
+done
+# e160_fail <label> <pionc args...>: fails naming the mismatch of with_lock__mono_Unit.
+e160_fail() {
+  E160_LABEL="$1"
+  shift
+  if env PION_VERIFY_MONO_CANON=1 "$PIONC" "$@" > "$TMP_DIR/e160_bad.out" 2>&1; then
+    echo "FAIL: p115 e160: $E160_LABEL passed with a mismatched with_lock__mono_Unit" >&2
+    exit 1
+  fi
+  if ! { grep -q 'PION_VERIFY_MONO_CANON cross-unit ABI mismatch' "$TMP_DIR/e160_bad.out" &&
+    grep -q 'with_lock__mono_Unit' "$TMP_DIR/e160_bad.out"; }; then
+    cat "$TMP_DIR/e160_bad.out" >&2
+    echo "FAIL: p115 e160: $E160_LABEL failed without naming the mismatch" >&2
+    exit 1
+  fi
+  echo "p115 e160 $E160_LABEL ok"
+}
+export PION_CACHE_DIR="$TMP_DIR/cas_e160_bad"
+e160_fail "abi mismatch build" build -o "$TMP_DIR/e160_bad" "$PKGS/app"
+e160_fail "abi mismatch test" test "$PKGS/mid"
+e160_fail "abi mismatch bench (cached binary)" bench --iters 1 --samples 1 "$PKGS/mid"
+e160_fail "abi mismatch bench (again)" bench --iters 1 --samples 1 "$PKGS/mid"
+export PION_CACHE_DIR="$TMP_DIR/cas_e160_sret"
+e160_fail "sret-only mismatch build" build -o "$TMP_DIR/e160_sret" "$PKGS/app"
+if ! { grep -q 'lg__[0-9a-f]* has `void(l,l,l,l)`' "$TMP_DIR/e160_bad.out" &&
+  grep -q '[a-z]* has `void(sret:l,l,l,l)`' "$TMP_DIR/e160_bad.out"; }; then
+  cat "$TMP_DIR/e160_bad.out" >&2
+  echo "FAIL: p115 e160: sret-only mismatch does not name both units and signatures" >&2
+  exit 1
+fi
+export PION_CACHE_DIR="$TMP_DIR/cas_e160_local"
+env PION_VERIFY_MONO_CANON=1 "$PIONC" build -o "$TMP_DIR/e160_local" "$PKGS/app"
+echo "p115 e160 file-local ok"
+# Each test binary is checked on its own: `ta` links only `dep_a`, `tb` only
+# `dep_b`, whose `e160_cb` C exports differ; testing both at once passes.
+E160_WS="$TMP_DIR/e160_ws"
+for P in dep_a dep_b ta tb; do
+  mkdir -p "$E160_WS/$P/src"
+done
+printf '[workspace]\nmembers = ["dep_a", "dep_b", "ta", "tb"]\n' > "$E160_WS/pion.toml"
+for P in dep_a dep_b; do
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$P" > "$E160_WS/$P/pion.toml"
+done
+printf 'pub extern "C" fn e160_cb(x : Int) -> Int {\n  x + 1\n}\n\npub fn a(x : Int) -> Int {\n  e160_cb(x)\n}\n' > "$E160_WS/dep_a/src/lib.pion"
+printf 'pub extern "C" fn e160_cb(x : Double, y : Double) -> Double {\n  x + y\n}\n\npub fn b(x : Double) -> Double {\n  e160_cb(x, 1.0)\n}\n' > "$E160_WS/dep_b/src/lib.pion"
+for P in ta tb; do
+  D="dep_$(printf '%s' "$P" | cut -c2)"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\n%s = { path = "../%s" }\n' "$P" "$D" "$D" > "$E160_WS/$P/pion.toml"
+done
+printf 'import "dep_a"\n\npub fn ta() -> Int {\n  dep_a::a(1)\n}\n\ntest "ta" {\n  debug_assert(ta() == 2, "ta")\n}\n' > "$E160_WS/ta/src/lib.pion"
+printf 'import "dep_b"\n\npub fn tb() -> Double {\n  dep_b::b(1.0)\n}\n\ntest "tb" {\n  debug_assert(tb() == 2.0, "tb")\n}\n' > "$E160_WS/tb/src/lib.pion"
+export PION_CACHE_DIR="$TMP_DIR/cas_e160_ws"
+mkdir -p "$PION_CACHE_DIR"
+env PION_VERIFY_MONO_CANON=1 "$PIONC" test "$E160_WS" > "$TMP_DIR/e160_ws.out" 2>&1 || {
+  cat "$TMP_DIR/e160_ws.out" >&2
+  echo "FAIL: p115 e160: separate test binaries rejected" >&2
+  exit 1
+}
+if ! { grep -q 'ta::ta \.\.\. ok' "$TMP_DIR/e160_ws.out" && grep -q 'tb::tb \.\.\. ok' "$TMP_DIR/e160_ws.out"; }; then
+  cat "$TMP_DIR/e160_ws.out" >&2
+  echo "FAIL: p115 e160: ta and tb did not both run" >&2
+  exit 1
+fi
+echo "p115 e160 separate test binaries ok"
 echo "[SUMMARY] p115_cross_pkg_struct_lit_probe: OK"
