@@ -1149,6 +1149,9 @@ chunk_cases() {
 #   f) Private / bad `pins` path writes 0 files to shared `obj/`, `testbin/`, `testmeta/`.
 #   g) Large `pionc bench` (>= drv_chunk_min_bytes SSA) compiles via private chunks and passes.
 #   h) A cold `PION_NO_DIRECT_OBJ=1` run chunks through the assembler path.
+#   i) `cache pack-ci --drop-testbin` keeps `testmeta/`: the next run hits it and
+#      the chunks in `obj/` (0 QBE, only relinks); a test added afterwards
+#      misses the kept entry (never a stale test list) and runs.
 QC="$TMP_DIR/qbe_chunks"
 mkdir -p "$QC/pkg/src"
 cat > "$QC/pkg/pion.toml" <<'EOF'
@@ -1313,6 +1316,28 @@ PY
 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/e3.out" 2> "$QC/e3.trace" || fail "(21e2) rerun after repair failed: $(cat "$QC/e3.trace")"
 grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/e3.trace" || fail "(21e2) expected testmeta HIT after repair: $(cat "$QC/e3.trace")"
 
+# 21i: pack-ci --drop-testbin keeps testmeta/: the next run skips checking and
+# emitting the package (testmeta HIT, chunks HIT, 0 QBE) and only relinks.
+PCI="$(PION_CACHE_DIR="$QCAS" "$PIONC" cache pack-ci --json --cache-dir "$QCAS" --git-dir "$QC/nogit" --drop-testbin)" || fail "(21i) pack-ci --drop-testbin: $PCI"
+printf '%s' "$PCI" | python3 -c 'import json, sys; d = json.loads(sys.stdin.read().splitlines()[-1]); sys.exit(0 if "testbin" in d["removed_dirs"] and "testmeta" not in d["removed_dirs"] else "removed_dirs %s" % d["removed_dirs"])' || fail "(21i) pack-ci report: $PCI"
+[ ! -e "$QCAS/testbin" ] || fail "(21i) --drop-testbin left testbin/"
+ls "$QCAS"/testmeta/*.tsv > /dev/null 2>&1 || fail "(21i) --drop-testbin removed testmeta/"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --json "$QC/pkg" > "$QC/i.out" 2> "$QC/i.trace" || fail "(21i) run after --drop-testbin failed: $(cat "$QC/i.out" "$QC/i.trace")"
+grep -q '^\[cas\] testmeta=bigtest HIT okey=' "$QC/i.trace" || fail "(21i) expected testmeta HIT after --drop-testbin: $(cat "$QC/i.trace")"
+grep -q '^\[cas\] test=bigtest MISS bin=.* obj=HIT' "$QC/i.trace" || fail "(21i) expected obj=HIT relink: $(cat "$QC/i.trace")"
+if grep -q '^\[cas\] test=bigtest chunks=' "$QC/i.trace"; then
+  fail "(21i) must not run QBE after --drop-testbin: $(cat "$QC/i.trace")"
+fi
+grep -q '"passed":2' "$QC/i.out" && grep -q '"failed":0' "$QC/i.out" || fail "(21i) expected 2 passing tests: $(cat "$QC/i.out")"
+# Negative control: a test added after packing misses the kept entry.
+cp "$QC/pkg/src/big_test.pion" "$QC/big_test.pion.orig"
+printf 'test "chunk_gamma" {\n  debug_assert(sum_helpers(5) > 0, "gamma")\n}\n' >> "$QC/pkg/src/big_test.pion"
+PION_CACHE_DIR="$QCAS" "$PIONC" cache pack-ci --json --cache-dir "$QCAS" --git-dir "$QC/nogit" --drop-testbin > /dev/null || fail "(21i) second pack-ci"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS" "$PIONC" test --jobs 4 --json --filter "chunk_gamma" "$QC/pkg" > "$QC/i2.out" 2> "$QC/i2.trace" || fail "(21i) added test failed: $(cat "$QC/i2.out" "$QC/i2.trace")"
+grep -q '^\[cas\] testmeta=bigtest MISS' "$QC/i2.trace" || fail "(21i) kept testmeta must miss after a test was added: $(cat "$QC/i2.trace")"
+grep -q '"passed":1' "$QC/i2.out" && grep -q '"failed":0' "$QC/i2.out" || fail "(21i) expected chunk_gamma to run: $(cat "$QC/i2.out")"
+mv "$QC/big_test.pion.orig" "$QC/pkg/src/big_test.pion"
+
 # 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
 QCAS_BAD="$QC/cas_badpins"
 mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"
@@ -1336,7 +1361,7 @@ QCAS_ASM="$QC/cas_asm"
 PION_NO_DIRECT_OBJ=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$QCAS_ASM" "$PIONC" test --jobs 4 --filter "chunk_alpha" "$QC/pkg" > "$QC/h.out" 2> "$QC/h.trace" || fail "(21h) cold asm chunked test failed: $(cat "$QC/h.trace")"
 grep -Eq '^\[cas\] test=bigtest chunks=([2-9]|[1-9][0-9]+) hit=0 ' "$QC/h.trace" || fail "(21h) expected cold asm chunk trace: $(cat "$QC/h.trace")"
 ls "$QCAS_ASM"/obj/*.objs > /dev/null 2>&1 || fail "(21h) asm path wrote no objs-v2 manifest"
-echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation -> OK"
+echo "(21) large test/bench QBE chunking + objs-v2 reuse + self-heal + --jobs 1<->4 parity + bad-pins isolation + testmeta kept by pack-ci --drop-testbin -> OK"
 
 }
 
