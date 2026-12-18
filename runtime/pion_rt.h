@@ -181,6 +181,25 @@ void*    pion_box2(uint32_t meta, uint64_t v0, uint64_t v1);
 void*    pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2);
 void*    pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
 void*    pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4);
+/* Constant-meta entries (SPEC.md §4.2): pion_box<n>_m<hex>(v0, ...) is
+ * pion_box<n>(0x<hex>, v0, ...) for the 16 (n, meta) pairs the compiler
+ * calls them for (qbe_box_spec_sym in compiler/src/core/qbe_p2.pion). */
+PION_HIDDEN void* pion_box2_m0004(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0005(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0006(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0014(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0025(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0034(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box2_m0426(uint64_t v0, uint64_t v1);
+PION_HIDDEN void* pion_box3_m0045(uint64_t v0, uint64_t v1, uint64_t v2);
+PION_HIDDEN void* pion_box3_m0065(uint64_t v0, uint64_t v1, uint64_t v2);
+PION_HIDDEN void* pion_box3_m0074(uint64_t v0, uint64_t v1, uint64_t v2);
+PION_HIDDEN void* pion_box3_m0c66(uint64_t v0, uint64_t v1, uint64_t v2);
+PION_HIDDEN void* pion_box4_m0004(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
+PION_HIDDEN void* pion_box4_m00e5(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
+PION_HIDDEN void* pion_box4_m1ce6(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
+PION_HIDDEN void* pion_box5_m01e5(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4);
+PION_HIDDEN void* pion_box5_m3de6(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4);
 void     pion_destroy_obj(void *obj);
 void     pion_rc_freeze(void *obj);
 void     pion_rc_immortalize(void *obj);

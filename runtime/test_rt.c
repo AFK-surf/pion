@@ -281,6 +281,81 @@ static void test_box_ctors(void) {
     printf("[PASS] box_ctors\n");
 }
 
+/* Constant-meta entries pion_box<n>_m<hex> (SPEC.md §4.2): each equals
+ * pion_box<n>(0x<hex>, ...). Slots in the drop or retain mask get a fresh RC
+ * node, the others a scalar; the borrowed ones must be retained once, the
+ * owned ones released by the box's drop. "st" runs the slab fast path
+ * (meta < 512), "mt" the slow path of every entry. */
+static void box_spec_prep(int n, uint32_t meta, uint64_t *v) {
+    uint32_t m = (1u << n) - 1u, dm = (meta >> 4) & m, rc = (meta >> 9) & m;
+    assert((rc & ~dm) == 0u);
+    for (int i = 0; i < n; i++) {
+        v[i] = ((dm | rc) >> i) & 1u ? (uint64_t)(uintptr_t)test_node_new(100 + i, NULL) : 0x1000u + (uint64_t)i;
+    }
+}
+
+static void box_spec_verify(int n, uint32_t meta, const uint64_t *v, uint64_t *o) {
+    uint32_t m = (1u << n) - 1u, dm = (meta >> 4) & m, rc = (meta >> 9) & m;
+    assert(o != NULL && TEST_HDR(o)->type_tag == (meta & 15u) && TEST_HDR(o)->local_rc == 1u);
+    assert(TEST_HDR(o)->drop_fn == (PionDropFn)(uintptr_t)dm);
+    assert(((TEST_HDR(o)->flags & PION_FLAG_DROP_MASK) != 0) == (dm != 0u));
+    for (int i = 0; i < n; i++) {
+        assert(o[i] == v[i]);
+        if ((dm >> i) & 1u) assert(TEST_HDR((void *)(uintptr_t)v[i])->local_rc == ((rc >> i) & 1u ? 2u : 1u));
+    }
+    int64_t before = atomic_load(&g_drop_count);
+    pion_rc_dec(o);
+    assert(atomic_load(&g_drop_count) == before + __builtin_popcount(dm & ~rc));
+    for (int i = 0; i < n; i++) {
+        if ((rc >> i) & 1u) {
+            assert(TEST_HDR((void *)(uintptr_t)v[i])->local_rc == 1u);
+            pion_rc_dec((void *)(uintptr_t)v[i]);
+        }
+    }
+    assert(atomic_load(&g_drop_count) == before + __builtin_popcount(dm));
+}
+
+#define TEST_BOX_ARGS2 v[0], v[1]
+#define TEST_BOX_ARGS3 v[0], v[1], v[2]
+#define TEST_BOX_ARGS4 v[0], v[1], v[2], v[3]
+#define TEST_BOX_ARGS5 v[0], v[1], v[2], v[3], v[4]
+#define TEST_BOX_SPEC(n, hex, meta) do { \
+        uint64_t v[5]; \
+        box_spec_prep(n, meta, v); \
+        box_spec_verify(n, meta, v, (uint64_t *)pion_box##n##_m##hex(TEST_BOX_ARGS##n)); \
+        box_spec_prep(n, meta, v); \
+        box_spec_verify(n, meta, v, (uint64_t *)pion_box##n(meta, TEST_BOX_ARGS##n)); \
+        count++; \
+    } while (0)
+
+static void test_box_spec_stubs(const char *phase) {
+    atomic_store(&g_drop_count, 0);
+    int count = 0;
+    for (int round = 0; round < 3; round++) {
+        TEST_BOX_SPEC(2, 0004, 0x0004u);
+        TEST_BOX_SPEC(2, 0005, 0x0005u);
+        TEST_BOX_SPEC(2, 0006, 0x0006u);
+        TEST_BOX_SPEC(2, 0014, 0x0014u);
+        TEST_BOX_SPEC(2, 0025, 0x0025u);
+        TEST_BOX_SPEC(2, 0034, 0x0034u);
+        TEST_BOX_SPEC(2, 0426, 0x0426u);
+        TEST_BOX_SPEC(3, 0045, 0x0045u);
+        TEST_BOX_SPEC(3, 0065, 0x0065u);
+        TEST_BOX_SPEC(3, 0074, 0x0074u);
+        TEST_BOX_SPEC(3, 0c66, 0x0c66u);
+        TEST_BOX_SPEC(4, 0004, 0x0004u);
+        TEST_BOX_SPEC(4, 00e5, 0x00e5u);
+        TEST_BOX_SPEC(4, 1ce6, 0x1ce6u);
+        TEST_BOX_SPEC(5, 01e5, 0x01e5u);
+        TEST_BOX_SPEC(5, 3de6, 0x3de6u);
+    }
+    assert(count == 48);
+    /* 2 boxes per entry per round; every RC slot node dropped exactly once. */
+    assert(atomic_load(&g_drop_count) == 3 * 2 * (0 + 0 + 0 + 1 + 1 + 2 + 1 + 1 + 2 + 3 + 2 + 0 + 3 + 3 + 4 + 4));
+    printf("[PASS] box_spec_stubs (%s, 16 entries)\n", phase);
+}
+#undef TEST_BOX_SPEC
+
 static void box_mt_worker(void *env) {
     for (int i = 0; i < 1000; i++) {
         uint64_t *c = (uint64_t *)pion_box2(PION_TAG_CLOSURE | (2u << 4) | (2u << 9), 0u, (uint64_t)(uintptr_t)env);
@@ -13278,6 +13353,7 @@ int main(int argc, char **argv) {
     test_rc_batch_mask_phase("st");
     test_alloc_uninit();
     test_box_ctors();
+    test_box_spec_stubs("st");
     test_rc_slot_set();
     test_string_and_strbuf();
     test_short_str_and_hash_edges();
@@ -13313,6 +13389,7 @@ int main(int argc, char **argv) {
     test_deep_freeze_and_immortalize();
     test_mt_shared_rc();
     test_mt_box_ctors();
+    test_box_spec_stubs("mt");
     test_tl_mt();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();

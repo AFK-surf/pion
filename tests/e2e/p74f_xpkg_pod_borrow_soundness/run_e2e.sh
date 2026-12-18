@@ -195,7 +195,7 @@ idx = ssa.find("fn_run_once(")
 assert idx >= 0, "run_once not found in app_pkg SSA"
 end = ssa.find("\n}\n", idx)
 body = ssa[idx:end]
-assert "call $pion_alloc_uninit(w 24," in body or "call $pion_box3(" in body, "expected heap alloc for lim in run_once:\n" + body
+assert "call $pion_alloc_uninit(w 24," in body or "call $pion_box3" in body, "expected heap alloc for lim in run_once:\n" + body
 assert "alloc8 24" not in body, "FORBIDDEN stack alloc8 24 for lim in run_once:\n" + body
 assert "alloc8 48" not in body, "FORBIDDEN stack alloc8 48 for lim in run_once:\n" + body
 ' "$APP_SSA"

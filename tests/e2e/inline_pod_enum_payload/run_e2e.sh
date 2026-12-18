@@ -49,7 +49,9 @@ for fn in ("on_probe", "pair_sum", "deliver", "send"):
     b = body(fn)
     if b is not None:
         assert not key_box.search(b), "%s (%s) still boxes a Key:\n%s" % (fn, sys.argv[2], b)
-        assert not any(int(m) % 512 == 4 for m in re.findall(r"\$pion_box4\(w (\d+)", b)), "%s (%s) still boxes a Key:\n%s" % (fn, sys.argv[2], b)
+        # `$pion_box4(w <meta>, ...)` or its constant-meta entry `$pion_box4_m<hex>(...)`.
+        metas = [int(d) if d else int(h, 16) for d, h in re.findall(r"\$pion_box4(?:\(w (\d+)|_m([0-9a-f]{4})\()", b)]
+        assert not any(m % 512 == 4 for m in metas), "%s (%s) still boxes a Key:\n%s" % (fn, sys.argv[2], b)
 s = body("send")
 if s is not None:
     assert "$pion_rc_inc" not in s, "send (%s) retains its key:\n%s" % (sys.argv[2], s)
