@@ -854,13 +854,23 @@ rega(Fn *fn)
 	for (bp=blk, b=fn->start; b; b=b->link)
 		*bp++ = b;
 	qsort(blk, fn->nblk, sizeof blk[0], carve);
-	for (b=fn->start, i=b->ins; i<&b->ins[b->nins]; i++)
-		if (i->op != Ocopy || !isreg(i->arg[0]))
-			break;
-		else {
-			assert(rtype(i->to) == RTmp);
-			sethint0(i->to.val, i->arg[0].val, 1);
+	for (bp=blk; bp<&blk[fn->nblk]; bp++) {
+		b = *bp;
+		loop = b->loop;
+		hascall = b->hascall;
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op != Ocopy)
+				continue;
+			if (isreg(i->arg[0]) && !(BIT(i->arg[0].val) & T.rglob)
+			&& rtype(i->to) == RTmp && i->to.val >= Tmp0
+			&& (BIT(i->arg[0].val) & (KBASE(tmp[i->to.val].cls) == 0 ? gpr_mask : fpr_mask)))
+				sethint0(i->to.val, i->arg[0].val, 1);
+			else if (isreg(i->to) && !(BIT(i->to.val) & T.rglob)
+			&& rtype(i->arg[0]) == RTmp && i->arg[0].val >= Tmp0
+			&& (BIT(i->to.val) & (KBASE(tmp[i->arg[0].val].cls) == 0 ? gpr_mask : fpr_mask)))
+				sethint0(i->arg[0].val, i->to.val, 1);
 		}
+	}
 
 	/* 2. assign registers */
 	for (bp=blk; bp<&blk[fn->nblk]; bp++) {

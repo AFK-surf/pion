@@ -778,6 +778,46 @@ export function l $opt12_gcm_call_guard(l %a, l %b) {
 @ne
   ret %v
 }
+
+# Opt 13 (E171): full-function loop-order ABI register hint prescan
+export function l $opt13_helper5(l %a, l %b, l %c, l %d, l %e) {
+@start
+  %s1 =l add %a, %b
+  %s2 =l add %c, %d
+  %s3 =l add %s1, %s2
+  %r =l add %s3, %e
+  ret %r
+}
+# Positive: loop accumulator flows into 5th ABI arg (%r8 on amd64_sysv, x4 on arm64)
+# in @exit. Full-function prescan seeds the ABI hint before @loop is allocated,
+# eliminating the post-loop register-to-register mov.
+export function l $opt13_abi_hint_loop_arg5(l %n) {
+@start
+  jmp @loop
+@loop
+  %i =l phi @start 0, @loop %i1
+  %acc =l phi @start 0, @loop %acc1
+  %acc1 =l add %acc, %i
+  %i1 =l add %i, 1
+  %cond =w csltl %i1, %n
+  jnz %cond, @loop, @exit
+@exit
+  %r =l call $opt13_helper5(l 1, l 2, l 3, l 4, l %acc1)
+  ret %r
+}
+# Negative: non-entry call result live across a second call must keep callee-saved reg
+# (strict sethint0 respects hint.m call clobber mask).
+export function l $opt13_abi_hint_live_call(l %x, l %y, w %c) {
+@start
+  jnz %c, @work, @skip
+@work
+  %a =l call $helper(l %x)
+  %b =l call $helper(l %y)
+  %s =l add %a, %b
+  ret %s
+@skip
+  ret %y
+}
 EOF
 
 # Opt 2 regression C: 300 live cross-call values pushing stack frame past 1024B
@@ -867,6 +907,8 @@ extern int32_t opt12_b1_sub(int32_t, int32_t, int32_t);
 extern int32_t opt12_b1_and_sink(int32_t, int32_t, int32_t, int64_t, int64_t);
 extern int64_t opt12_jtbl_zero(int32_t, int64_t *);
 extern int64_t opt12_gcm_call_guard(int64_t, int64_t);
+extern int64_t opt13_abi_hint_loop_arg5(int64_t);
+extern int64_t opt13_abi_hint_live_call(int64_t, int64_t, int32_t);
 
 int main(void) {
     /* Opt 1: test zero, positive, negative, INT64_MIN, INT32_MIN */
@@ -1097,6 +1139,12 @@ int main(void) {
         if (opt12_gcm_call_guard(7, 7) != 108 || opt12_gcm_call_guard(7, 8) != 8) {
             fprintf(stderr, "opt12_gcm_call_guard failed\n"); return 1;
         }
+        if (opt13_abi_hint_loop_arg5(10) != 55 || opt13_abi_hint_loop_arg5(1) != 10) {
+            fprintf(stderr, "opt13_abi_hint_loop_arg5 failed\n"); return 1;
+        }
+        if (opt13_abi_hint_live_call(10, 20, 1) != 44 || opt13_abi_hint_live_call(10, 20, 0) != 20) {
+            fprintf(stderr, "opt13_abi_hint_live_call failed\n"); return 1;
+        }
     }
 
     printf("ALL_OPTS_OK %lld %lld %lld\n", (long long)opt3_short_br(-10), (long long)opt4_loop(100), (long long)r6);
@@ -1144,6 +1192,19 @@ grep -E 'ldp[[:space:]]+d[0-9]+, d[0-9]+, \[x29,' "$TMP_DIR/opts_arm64.s" >/dev/
   echo "FAIL: arm64 emit.c did not emit FPR ldp pair in epilogue" >&2
   exit 1
 }
+python3 -E - "$TMP_DIR/opts_arm64.s" <<'PYEOF'
+import re, sys
+s = open(sys.argv[1]).read()
+def body(name):
+    m = re.search(rf'(?:^|\n){re.escape(name)}:\n(.*?)(?=\n/\* end function |\Z)', s, re.S)
+    assert m, f"arm64: missing function {name}"
+    return m.group(1)
+b13p = body('opt13_abi_hint_loop_arg5')
+assert re.search(r'\tadd\tx4, (?:x4, x[0-9]+|x[0-9]+, x4)', b13p), f"arm64: opt13_abi_hint_loop_arg5 did not accumulate directly in x4:\n{b13p}"
+assert not re.search(r'\tmov\tx4, x[0-9]+', b13p), f"arm64: opt13_abi_hint_loop_arg5 kept redundant mov to x4:\n{b13p}"
+b13n = body('opt13_abi_hint_live_call')
+assert re.search(r'\tmov\tx(19|2[0-8]), x0', b13n), f"arm64: opt13_abi_hint_live_call did not preserve call result in callee-saved reg:\n{b13n}"
+PYEOF
 
 # 1b. Verify amd64/emit.c text assembly (amd64_sysv, amd64_win, amd64_apple) for
 # Opt 1 (cmp $0 -> test), Opt 10 (dead-FLAGS copy 0 -> xorl, live-FLAGS kept),
@@ -1213,6 +1274,13 @@ if tgt != 'amd64_win':
 b12jt = body('opt12_jtbl_zero')
 assert re.search(r'\txorl %[a-z0-9]+, %[a-z0-9]+', b12jt), f"{tgt}: opt12_jtbl_zero missing xorl:\n{b12jt}"
 assert not re.search(r'\tmov[lq] \$0, %', b12jt), f"{tgt}: opt12_jtbl_zero kept mov $0:\n{b12jt}"
+if tgt != 'amd64_win':
+    b13p = body('opt13_abi_hint_loop_arg5')
+    assert re.search(r'\taddq %r[a-z0-9]+, %r8', b13p), f"{tgt}: opt13_abi_hint_loop_arg5 did not accumulate directly in %r8:\n{b13p}"
+    assert not re.search(r'\tmovq %r[a-z0-9]+, %r8', b13p), f"{tgt}: opt13_abi_hint_loop_arg5 kept redundant movq to %r8:\n{b13p}"
+b13n = body('opt13_abi_hint_live_call')
+cs_re = r'\tmovq %rax, %(rbx|rsi|rdi|r1[2-5]|rbp)' if tgt == 'amd64_win' else r'\tmovq %rax, %(rbx|r1[2-5]|rbp)'
+assert re.search(cs_re, b13n), f"{tgt}: opt13_abi_hint_live_call did not preserve call result in callee-saved reg:\n{b13n}"
 PYEOF
 done
 echo "[PASS] amd64/emit.c text (amd64_sysv, amd64_win, amd64_apple): test / xorl / lea / cmp-fusion / fp-zero + live-FLAGS guards"

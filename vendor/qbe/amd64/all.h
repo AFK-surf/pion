@@ -78,8 +78,8 @@ amd64_grouped_cvt(const Blk *b)
 	return 0;
 }
 
-/* Only trust real word writes. Stop at calls, swaps, implicit-register
- * instructions or any other op outside this transparent subset. */
+/* Only trust real word writes (including 32-bit divl/idivl zero-extending
+ * RAX/RDX). Stop at calls, swaps, or any other op outside this subset. */
 static inline int
 amd64_table_word(const Blk *b)
 {
@@ -108,6 +108,10 @@ amd64_table_word(const Blk *b)
 			if (req(i->to, idx))
 				return i->cls == Kw;
 			break;
+		case Oxdiv: case Oxidiv:
+			if (req(idx, TMP(RAX)) || req(idx, TMP(RDX)))
+				return i->cls == Kw;
+			return 0;
 		default:
 			return 0;
 		}
