@@ -7618,6 +7618,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     save_path,
     compare_path,
     stage_ref,
+    if is_ws { ws_root } else { "" },
+    targets,
   )
   let mut final_rc = run_rc
   if stage_ref[0].length() > 0 {
@@ -7638,6 +7640,34 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     drv_cas_pin_close(world, pin)
   }
   final_rc
+}
+
+///|
+/// Counts the `*_test.pion` files `pionc bench` skips: the package's under
+/// `ws_root` (its `pion.toml` target rules for `active_target`) or, without a
+/// manifest, those of each directory target (an explicit file counts none).
+fn drv_bench_skipped_test_files(
+  world : World,
+  ws_root : String,
+  targets : Array[String],
+  active_target : String,
+) -> Int {
+  if ws_root != "" {
+    let rules = match drv_read_manifest_cached(world, Map([]), drv_join_path(ws_root, "pion.toml")) {
+      Some(mf) => mf.target_rules
+      None => Map([])
+    }
+    return drv_count_test_sources_for(world, ws_root, rules, active_target)
+  }
+  let mut n = 0
+  let mut i = 0
+  while i < targets.length() {
+    if fs_is_dir(world, targets[i]) {
+      n = n + drv_count_test_sources_for(world, targets[i], Map([]), "")
+    }
+    i = i + 1
+  }
+  n
 }
 
 ///|
@@ -7663,6 +7693,8 @@ fn drv_bench_execute_pinned(
   save_path : String,
   compare_path : String,
   stage_ref : Array[String],
+  ws_root : String,
+  targets : Array[String],
 ) -> Int {
   let drop_private_stage = fn() -> Result[Unit, String] {
     if stage_ref.length() == 0 || stage_ref[0].length() == 0 {
@@ -7720,13 +7752,30 @@ fn drv_bench_execute_pinned(
       Err(ce) => return drv_cmd_fail(world, as_json, ce)
       Ok(_) => ()
     }
+    // Cold path only: name the `*_test.pion` files `pionc bench` skipped
+    // when it found no benchmark at all (SPEC.md §5.8).
+    let skipped_tests = if discovered == 0 {
+      drv_bench_skipped_test_files(world, ws_root, targets, qbe_target)
+    } else {
+      0
+    }
+    let skipped_msg = if skipped_tests > 0 {
+      skipped_tests.to_string() +
+      " *_test.pion file(s) skipped by pionc bench; place bench blocks in non-*_test.pion package files (e.g. *_bench.pion), which compile to 0 bytes in build/run/test"
+    } else {
+      ""
+    }
     if filters.length() > 0 && !allow_empty {
-      return drv_cmd_fail(world, as_json, drv_filter_zero_error("benchmarks", filters, pkg_scope, discovered))
+      let base = drv_filter_zero_error("benchmarks", filters, pkg_scope, discovered)
+      return drv_cmd_fail(world, as_json, if skipped_tests > 0 { base + " (" + skipped_msg + ")" } else { base })
     }
     if as_json {
       io_println(world, drv_bench_json_str(qbe_target, cpu_count, pionc_id, []))
     } else {
       io_println(world, "no benchmarks matched")
+      if skipped_tests > 0 {
+        io_eprintln(world, "note: " + skipped_msg)
+      }
     }
     return 0
   }

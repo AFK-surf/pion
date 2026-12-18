@@ -534,6 +534,83 @@ assert ex["managed"]["alloc_count"] == 3, ex["managed"]
 print("OK bench --filter: repeated OR, zero-match failure + regex hint, --allow-empty, bare --filter, --profile exact pick")
 PY
 
+# `pionc bench` skips `*_test.pion` (SPEC.md §3.2, §5.8): when it discovers no
+# bench at all, it says how many test files it skipped and where benches go.
+mkdir -p "$TMP/tbh/pkg/src" "$TMP/tbh/dir" "$TMP/tbh/prod/src"
+cat > "$TMP/tbh/pkg/pion.toml" <<'EOF'
+[package]
+name = "tbh_pkg"
+version = "0.1.0"
+EOF
+cat > "$TMP/tbh/pkg/src/main.pion" <<'EOF'
+pub fn tbh_value(n : Int) -> Int {
+  n + 1
+}
+
+pub fn main(_world : World) -> Int {
+  if tbh_value(1) == 2 { 0 } else { 1 }
+}
+EOF
+cat > "$TMP/tbh/pkg/src/foo_test.pion" <<'EOF'
+bench "hidden_b" {
+  bench_loop {
+    black_box(tbh_value(3))
+  }
+}
+EOF
+cp "$TMP/tbh/pkg/src/main.pion" "$TMP/tbh/dir/lib.pion"
+cp "$TMP/tbh/pkg/src/foo_test.pion" "$TMP/tbh/dir/foo_test.pion"
+cp "$TMP/tbh/pkg/pion.toml" "$TMP/tbh/prod/pion.toml"
+cat "$TMP/tbh/pkg/src/main.pion" > "$TMP/tbh/prod/src/main.pion"
+cat >> "$TMP/tbh/prod/src/main.pion" <<'EOF'
+
+bench "visible_b" {
+  bench_loop {
+    black_box(tbh_value(4))
+  }
+}
+EOF
+cp "$TMP/tbh/pkg/src/foo_test.pion" "$TMP/tbh/prod/src/foo_test.pion"
+cp "$TMP/tbh/pkg/src/main.pion" "$TMP/tbh/single.pion"
+TBH="$TMP/tbh/pkg"
+"$PIONC" bench --iters 1 --samples 1 "$TBH" >"$TMP/tbh/txt.out" 2>"$TMP/tbh/txt.err"
+"$PIONC" bench --iters 1 --samples 1 --json "$TBH" >"$TMP/tbh/json.out" 2>"$TMP/tbh/json.err"
+TBH_F_RC=0
+"$PIONC" bench --iters 1 --samples 1 --filter hidden_b "$TBH" >/dev/null 2>"$TMP/tbh/f.err" || TBH_F_RC=$?
+TBH_FJ_RC=0
+"$PIONC" bench --iters 1 --samples 1 --json --filter hidden_b "$TBH" >"$TMP/tbh/fj.out" 2>/dev/null || TBH_FJ_RC=$?
+"$PIONC" bench --iters 1 --samples 1 "$TMP/tbh/dir" >"$TMP/tbh/dir.out" 2>"$TMP/tbh/dir.err"
+TBH_P_RC=0
+"$PIONC" bench --iters 1 --samples 1 --json --filter no_such_bench "$TMP/tbh/prod" >"$TMP/tbh/p.out" 2>/dev/null || TBH_P_RC=$?
+"$PIONC" bench --iters 1 --samples 1 "$TMP/tbh/single.pion" >"$TMP/tbh/single.out" 2>"$TMP/tbh/single.err"
+: >"$TMP/tbh/wasm.err"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" bench --target wasm32 --iters 1 --samples 1 "$TBH" >/dev/null 2>"$TMP/tbh/wasm.err"
+  echo wasm >"$TMP/tbh/wasm.ran"
+fi
+python3 - "$TMP/tbh" "$TBH_F_RC" "$TBH_FJ_RC" "$TBH_P_RC" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+rd = lambda n: open(os.path.join(d, n)).read()
+hint = "1 *_test.pion file(s) skipped by pionc bench"
+assert "no benchmarks matched" in rd("txt.out"), rd("txt.out")
+assert hint in rd("txt.err") and "*_bench.pion" in rd("txt.err"), rd("txt.err")
+j = json.loads(rd("json.out"))
+assert j["benchmarks"] == [] and rd("json.err") == "", (j, rd("json.err"))
+assert int(sys.argv[2]) != 0 and "0 of 0 benchmarks" in rd("f.err") and hint in rd("f.err"), (sys.argv[2], rd("f.err"))
+fj = json.loads(rd("fj.out"))
+assert int(sys.argv[3]) != 0 and fj["ok"] is False, fj
+assert "0 of 0 benchmarks" in fj["error"] and hint in fj["error"], fj
+assert "no benchmarks matched" in rd("dir.out") and hint in rd("dir.err"), rd("dir.err")
+p = json.loads(rd("p.out"))
+assert int(sys.argv[4]) != 0 and "0 of 1 benchmarks" in p["error"], p
+assert "skipped by pionc bench" not in p["error"], p
+assert "no benchmarks matched" in rd("single.out") and "skipped by pionc bench" not in rd("single.err"), rd("single.err")
+if os.path.exists(os.path.join(d, "wasm.ran")):
+    assert hint in rd("wasm.err"), rd("wasm.err")
+print("OK bench skips *_test.pion: text note, clean --json, --filter error hint, manifestless dir, no hint when benches exist or for a file target")
+PY
+
 # CAS-hit .syms sidecar: warm CAS with --release first, then run --profile=alloc
 cat > "$TMP/cas_syms.pion" <<'EOF'
 fn cas_alloc_fn(n : Int) -> Int {

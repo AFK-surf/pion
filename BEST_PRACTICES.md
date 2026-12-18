@@ -107,6 +107,7 @@ bench "checksum_simple" {
 - Keep the timed body free of setup work; use one `bench_loop` per `bench` (`E_BENCH_LOOP_DUPLICATE`), directly at the top level of the block (`E_BENCH_LOOP_CONTEXT`), with no `return` or `break`/`continue` that leaves it (`E_BENCH_LOOP_CONTROL_FLOW`).
 - Wrap loop-invariant inputs in `black_box(x)` so they are not constant-folded; `black_box` costs one call, adds no RC operations, and is rejected in `#verify` code.
 - `bench` blocks cost 0 bytes in `pionc build`/`run`/`test` output; they are compiled only by `pionc bench`.
+- Never put `bench` blocks in `*_test.pion`: those files belong only to `pionc test`, so `pionc bench` skips them (it notes how many it skipped when it finds no benchmark). Use a regular package file such as `*_bench.pion`.
 
 ### 6.2 The 5-step tuning loop
 

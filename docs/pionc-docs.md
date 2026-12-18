@@ -308,6 +308,7 @@ Invalid ranges panic before reading. Linear worst case (Two-Way). Bytes variants
 ### bench | - | §5.8 | pionc bench
 `--save`/`--compare` baselines (±3% noise band).
 Repeat `--filter` for literal OR (not a regex). Zero matches fail unless `--allow-empty`.
+Skips `*_test.pion`: put `bench` blocks in other files such as `*_bench.pion` (0 bytes in `build`/`run`/`test`).
 
 ### fmt | - | - | pionc fmt
 
