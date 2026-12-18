@@ -396,19 +396,39 @@ if grep -q ' MISS ' "$REBUILD_TRACE"; then
   echo "FAIL: unexpected CAS MISS (QBE) during reach_missing rebuild: $(cat "$REBUILD_TRACE")" >&2; exit 1
 fi
 
-echo "=== [5/6] [test] build_bin = true negative (std/cmdtest/e2e/app) ==="
+echo "=== [5/6] [test] build_bin = true negative (env_fp invalidation on binary source edit) ==="
 CMDAPP="$TMP_DIR/cmdtest_app"
-cp -R "$ROOT_DIR/std/cmdtest/e2e/app" "$CMDAPP"
-# Rewrite relative std path to absolute path in copied fixture.
-python3 -I - "$CMDAPP/pion.toml" "$ROOT_DIR/std" <<'PY'
-import sys
-p, std_dir = sys.argv[1], sys.argv[2]
-txt = open(p).read()
-txt = txt.replace('"../../../os"', '"' + std_dir + '/os"')
-txt = txt.replace('"../../../proc"', '"' + std_dir + '/proc"')
-txt = txt.replace('"../.."', '"' + std_dir + '/cmdtest"')
-open(p, "w").write(txt)
-PY
+mkdir -p "$CMDAPP"
+cat > "$CMDAPP/pion.toml" <<'EOF'
+[package]
+name = "build_bin_demo"
+version = "0.1.0"
+
+[test]
+build_bin = true
+EOF
+cat > "$CMDAPP/main.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  io_println(w, "usage: demo v1")
+  0
+}
+EOF
+cat > "$CMDAPP/main_test.pion" <<'EOF'
+test "build_bin_runs_binary" (w : World) {
+  let bin = match env_get(w, "PION_TEST_BIN") {
+    Some(p) => p
+    None => panic("missing PION_TEST_BIN")
+  }
+  match proc_exec_capture(w, [bin]) {
+    Ok(o) => {
+      if o.trim() != "usage: demo v1" {
+        panic("unexpected output: " + o)
+      }
+    }
+    Err(e) => panic("built binary failed: " + e)
+  }
+}
+EOF
 CMD_SNAP="$TMP_DIR/cmd_snap.json"
 PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --write-reach "$CMD_SNAP" "$CMDAPP" >/dev/null
 # Mutate ONLY CLI output string in main.pion -> env_fp MUST change and fail the test.
@@ -416,16 +436,19 @@ python3 -I - "$CMDAPP/main.pion" <<'PY'
 import sys
 p = sys.argv[1]
 txt = open(p).read()
-assert "usage:" in txt or "hello" in txt or "echo" in txt, txt[:200]
-open(p, "w").write(txt.replace("usage:", "USAGE_CHANGED:", 1) if "usage:" in txt else txt + "\n// changed\n")
+new_txt = txt.replace("usage: demo v1", "USAGE_CHANGED: demo v1", 1)
+assert new_txt != txt, txt
+open(p, "w").write(new_txt)
 PY
 CMD_RC=0
 CMD_OUT="$(PION_CACHE_DIR="$CAS_DIR" "$PIONC" test --affected-from "$CMD_SNAP" --json "$CMDAPP")" || CMD_RC=$?
 python3 -I - "$CMD_OUT" "$CMD_RC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
+assert int(sys.argv[2]) != 0, (d, sys.argv[2])
+assert d["ok"] is False and d["failed"] == 1, d
 p = d["selection"]["packages"][0]
-assert p["fallback_reason"] == "env_changed" and p["selected"] > 0, (p, sys.argv[2])
+assert p["fallback_reason"] == "env_changed" and p["selected"] == 1, (p, sys.argv[2])
 PY
 
 echo "=== [6/6] Opaque native C callback / export data / link_input_incomplete / dep link.test isolation ==="

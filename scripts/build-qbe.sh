@@ -132,6 +132,16 @@ CONFIG_DIR=${BUILD_DIR#"$ROOT_DIR"/}
 set -- $SRCS
 case "$OS" in
     *MINGW*|*MSYS*|*CYGWIN*|*_NT-*) QBE_JOBS=${PION_QBE_JOBS:-8} ;;
+    *Darwin*)
+        # Bound clang fan-out on 3-core macOS runners (avoids 35-process storms
+        # alongside test-runtime.sh's concurrent runtime builds).
+        _qbe_ncpu="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 4)"
+        case "$_qbe_ncpu" in ""|*[!0-9]*|0*) _qbe_ncpu=4 ;; esac
+        _qbe_def=$((_qbe_ncpu * 2))
+        [ "$_qbe_def" -gt 8 ] && _qbe_def=8
+        [ "$_qbe_def" -lt 2 ] && _qbe_def=2
+        QBE_JOBS=${PION_QBE_JOBS:-$_qbe_def}
+        ;;
     *)                              QBE_JOBS=${PION_QBE_JOBS:-$#} ;;
 esac
 case "$QBE_JOBS" in
