@@ -38,7 +38,7 @@ All parameter and return types are explicit.
 `42` Int (32-bit), `42L` Int64, `42U` UInt, `3.14` Double, `1.5f` Float, `b'a'` Byte, `'a'` Char; UTF-8 strings with interpolation `"x=\{e}"`; raw lines start with `#|`.
 
 ### control_flow | if,while,for,loop,break,continue,guard | §3.3 | if / while / for / guard
-`if c { a } else { b }` is an expression; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`.
+`if c { a } else { b }` is an expression; `for i in 0..n` (`0..=n` closed), `for i, x in arr`, `while c { }`, `guard n > 0 else { return 0 }`. No tuple pattern in a `for` head: `for p in pairs { let (a, b) = p }`.
 
 ### match | pattern,patterns,is,exhaustive | §3.3 | match, patterns, `is`
 `match v { Some(s) if s != "" => 1, _ => 0 }` must be exhaustive (`E_NON_EXHAUSTIVE`); `if v is Some(x) { }` binds.
@@ -141,7 +141,7 @@ Conversions are explicit (`to_int64()`, `to_double()`); `to_string(radix=16)`; `
 `StringBuilder()`, `StringBuilder::with_capacity(n)`.
 
 ### Array | vec,list | §4.2 | Array[T]
-`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`.
+`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`. `sort()` (`Int`/`Int64`/`String`; integers: introsort, worst `O(n log n)`) is not `#verify`-able.
 
 ### FixedArray | fixed_array | §3.3 | FixedArray[T]
 `FixedArray::make(n, v)`, `FixedArray::makei(n, f)`, `FixedArray::from_array(a)`.
@@ -315,7 +315,7 @@ Repeat `--filter` for literal OR (not a regex). Zero matches fail unless `--allo
 Repeat `--filter` for literal OR. Zero matches fail unless `--allow-empty`, `--no-run` or `--affected-from`. `--workspace`: all members (`test`/`check`/`lint`).
 `--events <file>` streams NDJSON (`run_start`, `unit_start`, `unit_done`, `summary`) alongside text or `--json`. Match by `unit` to find unfinished batches. No `-` or `--no-run`.
 `--affected-from X --write-reach X` runs affected tests and refreshes X on success. Omit `--filter`.
-`--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
+`--no-run [-o <out>]` builds only (`--json`: paths and ordered names; excludes `--isolate`); it caches `testbin` only for pure-Pion packages (`c_sources`/`[link]` ones relink each time). `[test] build_bin = true` in `pion.toml` builds the package executable first and sets `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc
 
