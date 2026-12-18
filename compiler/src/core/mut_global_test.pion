@@ -1603,3 +1603,34 @@ test "mut_global: shortest path for values passed to Channel and Mutex" {
   assert_true(ds[0].message.contains("`Channel::send`" + suffix), ds[0].message)
   assert_true(ds[1].message.contains("`Mutex::new`" + suffix), ds[1].message)
 }
+
+///|
+test "selective check of a body edit: the mutable-global rows show a new write another file's spawn reaches" {
+  // `check --server`'s early cut-off checks only the edited file
+  // (`check_parsed_files_with_imports_selective`) and answers from it only
+  // when the edited file's mutable-global rows are what the last clean full
+  // check found: a body that starts writing `LOG` changes them, and the full
+  // check reports the `spawn` in the other file.
+  let a0 = "let LOG : Array[Int] = []\n\npub fn bump(x : Int) -> Int {\n  x + 1\n}\n"
+  let a1 = "let LOG : Array[Int] = []\n\npub fn bump(x : Int) -> Int {\n  x + 2\n}\n"
+  let a2 = "let LOG : Array[Int] = []\n\npub fn bump(x : Int) -> Int {\n  LOG.push(x)\n  x\n}\n"
+  let b = "pub fn run(w : World) -> Int {\n  scope(w, fn(s : Scope) -> Unit {\n    spawn(s, fn() -> Unit {\n      let _ = bump(1)\n    })\n  })\n  0\n}\n"
+  let full0 = check_source_files_full("cutmg", ["a.pion", "b.pion"], [a0, b])
+  assert_true(full0.diagnostics.length() == 0, check_result_to_json(full0.diagnostics))
+  let peff0 = collect_pkg_mg_peff_per_file(full0.pkg, full0.tc, [])
+  // Same effects: nothing to report, same rows.
+  let sel1 = check_parsed_files_with_imports_selective(
+    "cutmg", [parse_source("a.pion", a1).file, full0.pkg.files[1]], [], [], [], false, [true, false], peff0,
+  )
+  assert_true(sel1.diagnostics.length() == 0, check_result_to_json(sel1.diagnostics))
+  let peff1 = collect_pkg_mg_peff_per_file(sel1.pkg, sel1.tc, [true, false])
+  assert_eq(join_strs(peff1[0], "\n"), join_strs(peff0[0], "\n"))
+  // A new write: the rows differ, and the full check finds the `spawn`.
+  let sel2 = check_parsed_files_with_imports_selective(
+    "cutmg", [parse_source("a.pion", a2).file, full0.pkg.files[1]], [], [], [], false, [true, false], peff0,
+  )
+  let peff2 = collect_pkg_mg_peff_per_file(sel2.pkg, sel2.tc, [true, false])
+  assert_true(join_strs(peff2[0], "\n") != join_strs(peff0[0], "\n"), "rows: " + join_strs(peff2[0], "|"))
+  let full2 = check_source_files_full("cutmg", ["a.pion", "b.pion"], [a2, b])
+  assert_true(mg_test_has_not_send(full2.diagnostics), check_result_to_json(full2.diagnostics))
+}

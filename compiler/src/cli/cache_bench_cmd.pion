@@ -4329,6 +4329,11 @@ struct DrvServerSnapshot {
   /// production `files` overlay (the `base_sources` already carry them).
   verify_enabled : Bool
   no_io_enabled : Bool
+  /// Early cut-off state of this snapshot (`drv_cs_*`): a `reload` builds a
+  /// new snapshot, so it starts empty again.
+  mut cs_answers : Array[DrvCsAnswer]
+  mut cs_bases : Array[DrvCsBase]
+  mut cs_iface : Map[String, DrvCsIface]
 }
 
 ///|
@@ -4521,6 +4526,9 @@ fn drv_load_server_snapshot(
         test_parsed: Map([]),
         verify_enabled: root_node.verify_enabled,
         no_io_enabled: root_node.no_io_enabled,
+        cs_answers: [],
+        cs_bases: [],
+        cs_iface: Map([]),
       })
     }
     None => {
@@ -4592,6 +4600,9 @@ fn drv_load_server_snapshot(
         test_parsed: Map([]),
         verify_enabled: false,
         no_io_enabled: false,
+        cs_answers: [],
+        cs_bases: [],
+        cs_iface: Map([]),
       })
     }
   }
@@ -4872,6 +4883,410 @@ fn drv_run_query_types_cmd(
   } else {
     0
   }
+}
+
+///|
+/// One answered `check --server` request (level 0 of the early cut-off): its
+/// inputs and the type checker's answer before compile-time builtin
+/// resolution, which every hit redoes (`drv_cs_embed_diags`: the embedded
+/// files are read again, so an edited data file is never answered stale).
+struct DrvCsAnswer {
+  include_tests : Bool
+  include_types : Bool
+  filter_mode : Int
+  /// `filter_files` sorted (empty unless `filter_mode == 2`).
+  filters : Array[String]
+  rels : Array[String]
+  srcs : Array[String]
+  tc_diags : Array[Diagnostic]
+  embed_reqs : Array[EmbedReq]
+  /// The `types` array (`include_types` only).
+  types_json : String
+}
+
+///|
+/// A full check (without `include_types`) that reported nothing (level 1 of
+/// the early cut-off): its files as checked, their sources, its type checker
+/// (whose method resolutions give each file's resolved signature rows,
+/// `rsigs`, made when first needed) and the files' mutable-global facts
+/// (`collect_pkg_mg_peff_per_file`). `admit` is whether the package qualifies
+/// at all: no compile-time builtin call, no bodied `extern "C" fn`, no file
+/// pairing a thread boundary with a mutable global (`peff_needs_mg_tcset`).
+struct DrvCsBase {
+  include_tests : Bool
+  rels : Array[String]
+  paths : Array[String]
+  srcs : Array[String]
+  files : Array[SourceFile]
+  tc : TypeChecker
+  peff : Array[Array[String]]
+  admit : Bool
+  rsigs : Map[Int, String]
+}
+
+///|
+/// The last few clean bases, most recent first: a session that goes back and
+/// forth between versions of a declaration keeps a base for each.
+let DRV_CS_BASES_MAX : Int = 3
+
+///|
+fn drv_cs_new_base(
+  include_tests : Bool,
+  rels : Array[String],
+  paths : Array[String],
+  srcs : Array[String],
+  cr : CheckedPackage,
+) -> DrvCsBase {
+  let peff = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, [])
+  let mut body_extern = false
+  for f in cr.pkg.files {
+    for d in f.decls {
+      match d {
+        DExternFn(ed) if ed.has_body => body_extern = true
+        _ => ()
+      }
+    }
+  }
+  DrvCsBase::{
+    include_tests: include_tests,
+    rels: rels,
+    paths: paths,
+    srcs: srcs,
+    files: cr.pkg.files,
+    tc: cr.tc,
+    peff: peff,
+    admit: cr.tc.embed_reqs.length() == 0 && !body_extern && !peff_needs_mg_tcset(peff),
+    rsigs: Map([]),
+  }
+}
+
+///|
+fn drv_cs_remember_base(snap : DrvServerSnapshot, b : DrvCsBase) -> Unit {
+  let out : Array[DrvCsBase] = [b]
+  for o in snap.cs_bases {
+    if out.length() < DRV_CS_BASES_MAX {
+      out.push(o)
+    }
+  }
+  snap.cs_bases = out
+}
+
+///|
+/// File `i`'s signature rows with the base check's method resolutions.
+fn drv_cs_base_rsig(base : DrvCsBase, i : Int) -> String {
+  match base.rsigs.get(i) {
+    Some(r) => r
+    None => {
+      let r = emit_file_sig_entries_resolved(base.files[i], base.tc.resolved_method_calls)
+      base.rsigs.set(i, r)
+      r
+    }
+  }
+}
+
+///|
+/// A file's interface (`emit_file_sig_entries` rows and
+/// `file_interface_extra` text of a fresh parse) of one version of a file,
+/// kept across requests: a new clean base costs only its changed files.
+struct DrvCsIface {
+  parse_ok : Bool
+  sig : String
+  extra : String
+}
+
+///|
+/// Most recent first; a few, so alternating between versions of a file still
+/// finds each of them.
+let DRV_CS_ANSWERS_MAX : Int = 8
+
+///|
+fn drv_cs_remember(snap : DrvServerSnapshot, a : DrvCsAnswer) -> Unit {
+  let out : Array[DrvCsAnswer] = [a]
+  for b in snap.cs_answers {
+    if out.length() < DRV_CS_ANSWERS_MAX && !physical_equal(b, a) {
+      out.push(b)
+    }
+  }
+  snap.cs_answers = out
+}
+
+///|
+/// The interface of `src` as file `path` (`DrvCsIface`), parsed once per
+/// path and text: the cache keeps the versions a session alternates between
+/// and starts over when it holds more than a few versions per file.
+fn drv_cs_iface(snap : DrvServerSnapshot, path : String, src : String) -> DrvCsIface {
+  let key = path + "\n" + src
+  match snap.cs_iface.get(key) {
+    Some(c) => return c
+    None => ()
+  }
+  if snap.cs_iface.length() > 4 * (snap.base_rels.length() + snap.test_rels.length() + 8) {
+    snap.cs_iface = Map([])
+  }
+  let pr = parse_source(path, src)
+  let c = if pr.diagnostics.length() > 0 {
+    DrvCsIface::{ parse_ok: false, sig: "", extra: "" }
+  } else {
+    DrvCsIface::{ parse_ok: true, sig: emit_file_sig_entries(pr.file), extra: file_interface_extra(pr.file) }
+  }
+  snap.cs_iface.set(key, c)
+  c
+}
+
+///|
+fn drv_cs_same_strs(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn drv_cs_answer_matches(
+  a : DrvCsAnswer,
+  include_tests : Bool,
+  include_types : Bool,
+  filter_mode : Int,
+  filters : Array[String],
+  rels : Array[String],
+  srcs : Array[String],
+) -> Bool {
+  a.include_tests == include_tests &&
+  a.include_types == include_types &&
+  a.filter_mode == filter_mode &&
+  drv_cs_same_strs(a.filters, filters) &&
+  drv_cs_same_strs(a.rels, rels) &&
+  drv_cs_same_strs(a.srcs, srcs)
+}
+
+///|
+/// The answered request (one of the last few) this request repeats exactly:
+/// same options, same files, same sources.
+fn drv_cs_find_answer(
+  snap : DrvServerSnapshot,
+  include_tests : Bool,
+  include_types : Bool,
+  filter_mode : Int,
+  filters : Array[String],
+  rels : Array[String],
+  srcs : Array[String],
+) -> Option[DrvCsAnswer] {
+  for a in snap.cs_answers {
+    if drv_cs_answer_matches(a, include_tests, include_types, filter_mode, filters, rels, srcs) {
+      return Some(a)
+    }
+  }
+  None
+}
+
+///|
+/// `a`'s diagnostics with its compile-time builtin requests resolved now,
+/// exactly as `drv_tc` merges them after a check.
+fn drv_cs_embed_diags(world : World, snap : DrvServerSnapshot, a : DrvCsAnswer) -> Array[Diagnostic] {
+  if a.embed_reqs.length() == 0 {
+    return a.tc_diags
+  }
+  let res = drv_embed_resolve_once(world, drv_server_embed_env(world, snap), None, a.embed_reqs)
+  if res.diags.length() == 0 {
+    return a.tc_diags
+  }
+  drv_embed_merge_diags(a.tc_diags.copy(), res.diags)
+}
+
+///|
+/// One `check --server` check response line.
+fn drv_cs_response(
+  id_raw : String,
+  snap : DrvServerSnapshot,
+  diags : Array[Diagnostic],
+  include_types : Bool,
+  types_json : String,
+) -> String {
+  let all_diags : Array[Diagnostic] = []
+  for d in snap.upstream_diags {
+    all_diags.push(d)
+  }
+  for d in diags {
+    all_diags.push(d)
+  }
+  let sb = StringBuilder()
+  sb.write_string("{")
+  if id_raw.length() > 0 {
+    sb.write_string("\"id\":")
+    sb.write_string(id_raw)
+    sb.write_string(",")
+  }
+  sb.write_string("\"ok\":")
+  sb.write_string(if all_diags.length() == 0 { "true" } else { "false" })
+  sb.write_string(",\"diagnostics\":")
+  sb.write_string(diagnostics_array_to_json(all_diags))
+  drv_server_write_warnings(sb, snap.warnings)
+  if include_types {
+    sb.write_string(",\"types\":")
+    sb.write_string(types_json)
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
+/// The parse of active file `r` (path `p`, source `s`): a `files` overlay is
+/// parsed now, a file of the loaded package comes from the snapshot.
+fn drv_cs_parse(snap : DrvServerSnapshot, overlay_set : Map[String, Bool], r : String, p : String, s : String) -> ParseResult {
+  if overlay_set.contains(r) {
+    return parse_source(p, s)
+  }
+  match snap.base_parsed.get(r) {
+    Some(cached) => cached
+    None =>
+      match snap.test_parsed.get(r) {
+        Some(cached_t) => cached_t
+        None => {
+          let fresh = parse_source(p, s)
+          snap.test_parsed.set(r, fresh)
+          fresh
+        }
+      }
+  }
+}
+
+///|
+/// Level 1 of the early cut-off: answers a request whose files differ from
+/// a clean full check (one of `snap.cs_bases`) only in the bodies of
+/// non-generic functions by checking just those files
+/// (`check_parsed_files_with_imports_selective`). `Ok(dirty files)` only when
+/// that check reports nothing, records no compile-time builtin call, leaves
+/// every changed file's mutable-global rows and its signature rows under the
+/// new method resolutions (the edges of the constant initialization plan) as
+/// they were: then a full check reports nothing either, since every other
+/// file sees the declarations, generic bodies, constant dependencies and
+/// mutable-global writes it was found clean with. Any diagnostic, and every
+/// request it cannot vouch for, goes to the full check (`Err(why)`), which
+/// alone decides what an error looks like.
+fn drv_cs_try_selective(
+  world : World,
+  snap : DrvServerSnapshot,
+  include_tests : Bool,
+  include_types : Bool,
+  rels : Array[String],
+  paths : Array[String],
+  srcs : Array[String],
+) -> Result[Int, String] {
+  if include_types {
+    return Err("include_types")
+  }
+  if snap.cs_bases.length() == 0 {
+    return Err("no clean base")
+  }
+  let n = rels.length()
+  let mut why = ""
+  for base in snap.cs_bases {
+    if base.include_tests != include_tests || !drv_cs_same_strs(base.rels, rels) || !drv_cs_same_strs(base.paths, paths) {
+      why = "file set"
+      continue
+    }
+    if !base.admit {
+      why = "package not admitted"
+      continue
+    }
+    let dirty : Array[Bool] = []
+    let mut n_dirty = 0
+    let mut i = 0
+    while i < n {
+      let d = base.srcs[i] != srcs[i]
+      dirty.push(d)
+      if d {
+        n_dirty = n_dirty + 1
+      }
+      i = i + 1
+    }
+    if n_dirty == 0 || n_dirty == n {
+      why = "dirty=" + n_dirty.to_string()
+      continue
+    }
+    // The changed files' interfaces first: a request that changed one pays
+    // for nothing more.
+    let mut same = true
+    i = 0
+    while i < n && same {
+      if dirty[i] {
+        let now = drv_cs_iface(snap, paths[i], srcs[i])
+        if !now.parse_ok {
+          return Err("parse")
+        }
+        let was = drv_cs_iface(snap, paths[i], base.srcs[i])
+        same = was.parse_ok && now.sig == was.sig && now.extra == was.extra
+      }
+      i = i + 1
+    }
+    if !same {
+      why = "interface"
+      continue
+    }
+    return drv_cs_check_against(world, snap, base, paths, srcs, dirty, n_dirty)
+  }
+  Err(why)
+}
+
+///|
+/// The selective check of `drv_cs_try_selective` against `base`.
+fn drv_cs_check_against(
+  world : World,
+  snap : DrvServerSnapshot,
+  base : DrvCsBase,
+  paths : Array[String],
+  srcs : Array[String],
+  dirty : Array[Bool],
+  n_dirty : Int,
+) -> Result[Int, String] {
+  let n = paths.length()
+  let files : Array[SourceFile] = []
+  let mut i = 0
+  while i < n {
+    // A fresh parse even of a file of the loaded package: a checked one may
+    // carry expansions of an earlier check.
+    files.push(if dirty[i] { parse_source(paths[i], srcs[i]).file } else { base.files[i] })
+    i = i + 1
+  }
+  let (cr, _) = drv_tc(world, Some(fn() { drv_server_embed_env(world, snap) }), None, fn() {
+    check_parsed_files_with_imports_selective(
+      snap.pkg_name,
+      files,
+      snap.root_imports,
+      snap.dep_aliases,
+      snap.deps,
+      snap.multi_pkg,
+      dirty,
+      base.peff,
+    )
+  })
+  if cr.diagnostics.length() > 0 {
+    return Err("diagnostics")
+  }
+  if cr.tc.embed_reqs.length() > 0 {
+    return Err("embed")
+  }
+  let peff = collect_pkg_mg_peff_per_file(cr.pkg, cr.tc, dirty)
+  i = 0
+  while i < n {
+    if dirty[i] {
+      if !drv_cs_same_strs(peff[i], base.peff[i]) {
+        return Err("effects")
+      }
+      if emit_file_sig_entries_resolved(cr.pkg.files[i], cr.tc.resolved_method_calls) != drv_cs_base_rsig(base, i) {
+        return Err("resolved interface")
+      }
+    }
+    i = i + 1
+  }
+  Ok(n_dirty)
 }
 
 ///|
@@ -5464,37 +5879,83 @@ fn drv_run_check_server_cmd(
 
     let sorted_rels = drv_merge_sort_strs(active_rels)
     let check_sources : Array[String] = []
-    let parsed_files : Array[SourceFile] = []
-    let parse_diags : Array[Diagnostic] = []
-    let qt_filter_paths : Map[String, Bool] = Map([])
+    let check_paths : Array[String] = []
     let mut si = 0
     while si < sorted_rels.length() {
       let r = sorted_rels[si]
-      let p = match file_path.get(r) {
-        Some(v) => v
-        None => r
-      }
-      let s = match file_src.get(r) {
-        Some(v) => v
-        None => ""
-      }
-      check_sources.push(s)
-      let pr = if !overlay_set.contains(r) {
-        match snap.base_parsed.get(r) {
-          Some(cached) => cached
-          None =>
-            match snap.test_parsed.get(r) {
-              Some(cached_t) => cached_t
-              None => {
-                let fresh = parse_source(p, s)
-                snap.test_parsed.set(r, fresh)
-                fresh
-              }
-            }
+      check_paths.push(
+        match file_path.get(r) {
+          Some(v) => v
+          None => r
+        },
+      )
+      check_sources.push(
+        match file_src.get(r) {
+          Some(v) => v
+          None => ""
+        },
+      )
+      si = si + 1
+    }
+    let filter_sorted = if filter_mode == 2 { drv_merge_sort_strs(filter_list) } else { [] }
+    let cs_trace = drv_env_str(world, "PION_CHECK_SERVER_TRACE") == "1"
+    let cs_t0 = if cs_trace { clock_monotonic_us() } else { 0L }
+
+    // Early cut-off, level 0: the same request as an answered one.
+    match drv_cs_find_answer(snap, include_tests, include_types, filter_mode, filter_sorted, sorted_rels, check_sources) {
+      Some(a) => {
+        if cs_trace {
+          io_eprintln(world, "[check-server] unchanged files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string())
         }
-      } else {
-        parse_source(p, s)
+        drv_cs_remember(snap, a)
+        let diags = drv_cs_embed_diags(world, snap, a)
+        if !drv_write_server_line(drv_cs_response(id_raw, snap, diags, include_types, a.types_json)) {
+          exit_code = 1
+          break
+        }
+        continue
       }
+      None => ()
+    }
+
+    // Early cut-off, level 1: only bodies changed against the last clean check.
+    match drv_cs_try_selective(world, snap, include_tests, include_types, sorted_rels, check_paths, check_sources) {
+      Ok(n_dirty) => {
+        if cs_trace {
+          io_eprintln(world, "[check-server] selective dirty=" + n_dirty.to_string() + " files=" + sorted_rels.length().to_string() + " us=" + (clock_monotonic_us() - cs_t0).to_string())
+        }
+        let a = DrvCsAnswer::{
+          include_tests: include_tests,
+          include_types: include_types,
+          filter_mode: filter_mode,
+          filters: filter_sorted,
+          rels: sorted_rels,
+          srcs: check_sources,
+          tc_diags: [],
+          embed_reqs: [],
+          types_json: "",
+        }
+        drv_cs_remember(snap, a)
+        if !drv_write_server_line(drv_cs_response(id_raw, snap, [], include_types, "")) {
+          exit_code = 1
+          break
+        }
+        continue
+      }
+      Err(why) =>
+        if cs_trace {
+          io_eprintln(world, "[check-server] full (" + why + ") files=" + sorted_rels.length().to_string() + " after_us=" + (clock_monotonic_us() - cs_t0).to_string())
+        }
+    }
+
+    let parsed_files : Array[SourceFile] = []
+    let parse_diags : Array[Diagnostic] = []
+    let qt_filter_paths : Map[String, Bool] = Map([])
+    si = 0
+    while si < sorted_rels.length() {
+      let r = sorted_rels[si]
+      let p = check_paths[si]
+      let pr = drv_cs_parse(snap, overlay_set, r, p, check_sources[si])
       let mut pdi = 0
       while pdi < pr.diagnostics.length() {
         parse_diags.push(pr.diagnostics[pdi])
@@ -5509,8 +5970,10 @@ fn drv_run_check_server_cmd(
 
     // Compile-time builtins resolve per request, exactly as `pionc check`
     // does: the embedded files are read now (no table outlives the request).
+    // `tc_diags` keeps the type checker's own answer for level 0.
+    let tc_diags : Array[Diagnostic] = []
     let (cr, _) = drv_tc(world, Some(fn() { drv_server_embed_env(world, snap) }), None, fn() {
-      if include_types {
+      let c = if include_types {
         check_parsed_files_with_imports_types(
           snap.pkg_name,
           parsed_files,
@@ -5534,36 +5997,16 @@ fn drv_run_check_server_cmd(
           false,
         )
       }
+      for d in c.diagnostics {
+        tc_diags.push(d)
+      }
+      c
     })
 
-    let all_diags : Array[Diagnostic] = []
-    let mut di = 0
-    while di < snap.upstream_diags.length() {
-      all_diags.push(snap.upstream_diags[di])
-      di = di + 1
-    }
-    di = 0
-    while di < cr.diagnostics.length() {
-      all_diags.push(cr.diagnostics[di])
-      di = di + 1
-    }
-
-    let sb = StringBuilder()
-    sb.write_string("{")
-    if id_raw.length() > 0 {
-      sb.write_string("\"id\":")
-      sb.write_string(id_raw)
-      sb.write_string(",")
-    }
-    sb.write_string("\"ok\":")
-    sb.write_string(if all_diags.length() == 0 { "true" } else { "false" })
-    sb.write_string(",\"diagnostics\":")
-    sb.write_string(diagnostics_array_to_json(all_diags))
-    drv_server_write_warnings(sb, snap.warnings)
-    if include_types {
-      sb.write_string(",\"types\":")
+    let types_json = if include_types {
+      let tsb = StringBuilder()
       query_types_files_json_into(
-        sb,
+        tsb,
         cr.pkg,
         check_sources,
         sorted_rels,
@@ -5571,9 +6014,27 @@ fn drv_run_check_server_cmd(
         filter_mode,
         qt_filter_paths,
       )
+      tsb.to_string()
+    } else {
+      ""
     }
-    sb.write_string("}")
-    if !drv_write_server_line(sb.to_string()) {
+    let answer = DrvCsAnswer::{
+      include_tests: include_tests,
+      include_types: include_types,
+      filter_mode: filter_mode,
+      filters: filter_sorted,
+      rels: sorted_rels,
+      srcs: check_sources,
+      tc_diags: tc_diags,
+      embed_reqs: cr.tc.embed_reqs,
+      types_json: types_json,
+    }
+    drv_cs_remember(snap, answer)
+    if !include_types && cr.diagnostics.length() == 0 {
+      // A clean full check: the base of later selective checks.
+      drv_cs_remember_base(snap, drv_cs_new_base(include_tests, sorted_rels, check_paths, check_sources, cr))
+    }
+    if !drv_write_server_line(drv_cs_response(id_raw, snap, cr.diagnostics, include_types, types_json)) {
       exit_code = 1
       break
     }
