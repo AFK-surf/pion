@@ -2482,6 +2482,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   An empty substring matches every test.
   If at least one substring is non-empty and no test matches across all selected packages or bare inputs, the command exits `1` after successful preparation.
   The error names the packages, the number of tests discovered and all filters, with a reminder about literal matching when a filter contains `|`.
+  When at least one test was discovered and a non-empty filter is a substring of a source file name (tests included) of the selected packages or bare inputs, the error adds that `--filter` matches test names, not file names, lists up to 5 matching file names (`, ... (+N more)` beyond), and points to `--no-run --json` to list test names.
   Under `--json` this is a single `{"ok":false,"error":"..."}` document.
   Pass `--allow-empty` for an intentionally empty shard.
   This check does not apply to `--no-run` or `--affected-from`.
