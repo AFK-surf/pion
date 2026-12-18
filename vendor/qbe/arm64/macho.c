@@ -2887,12 +2887,19 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 			}
 			ArmSlotPair pair;
 			if (i+1 < b->ins+b->nins && i+1 != cbz_ins && i+1 != flag_ins
-			&& arm64_slotpair(i, e.padding, fn->firstspill, &pair)) {
-				uint32_t w = pair.cls == Kl ? 8 : 4;
+			&& arm64_slotpair(i, e.padding, &pair)) {
+				uint32_t w = (pair.cls == Kl || pair.cls == Kd) ? 8 : 4;
+				uint32_t op = pair.cls == Kl ? 0xa9000000u
+					: pair.cls == Kw ? 0x29000000u
+					: pair.cls == Kd ? 0x6d000000u
+					: 0x2d000000u;
+				uint32_t rlo = KBASE(pair.cls) ? freg(pair.lo)
+					: (pair.lo < 0 ? 31u : greg(pair.lo));
+				uint32_t rhi = KBASE(pair.cls) ? freg(pair.hi)
+					: (pair.hi < 0 ? 31u : greg(pair.hi));
 				assert(pair.offset == me_slot(pair.slot, &e));
-				uint32_t op = pair.cls == Kl ? 0xa9000000u : 0x29000000u;
 				emit_u32(op | ((uint32_t)pair.load << 22) | ((pair.offset/w) << 15)
-					| (greg(pair.hi) << 10) | (29u << 5) | greg(pair.lo));
+					| (rhi << 10) | (29u << 5) | rlo);
 				last_w32 = -1;
 				i++;
 				continue;
@@ -2902,83 +2909,105 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out, uchar *tbzp, const TailPlan 
 				Ins *i1 = i + 1;
 				int b0, b1;
 				int64_t o0, o1;
-				if ((i->op == Oload || i->op == Oloaduw) && i1->op == i->op
-				&& i->cls == i1->cls
-				&& ((i->op == Oload && (i->cls == Kl || i->cls == Kd || i->cls == Kw || i->cls == Ks))
-				 || (i->op == Oloaduw && i->cls == Kw))
+				int c0 = i->op == Oloaduw ? Kw : (i->op == Oload ? i->cls : -1);
+				int c1 = i1->op == Oloaduw ? Kw : (i1->op == Oload ? i1->cls : -1);
+				if (c0 >= 0 && c0 == c1
+				&& (c0 == Kl || c0 == Kd || c0 == Kw || c0 == Ks)
 				&& isreg(i->to) && isreg(i1->to)
 				&& i->to.val != SP && i1->to.val != SP
 				&& i->to.val != i1->to.val
 				&& me_mem_base_off(i->arg[0], fn, &b0, &o0)
 				&& me_mem_base_off(i1->arg[0], fn, &b1, &o1)
 				&& b0 == b1 && i->to.val != b0) {
-					int64_t step = (i->cls == Kl || i->cls == Kd) ? 8 : 4;
+					int64_t step = (c0 == Kl || c0 == Kd) ? 8 : 4;
 					int64_t mino = (step == 8) ? -512 : -256;
 					int64_t maxo = (step == 8) ? 504 : 252;
-					if (o1 == o0 + step && (o0 & (step - 1)) == 0
-					&& o0 >= mino && o0 <= maxo) {
-						uint32_t imm7 = (uint32_t)(o0 / step) & 0x7fu;
-						if (i->cls == Kl)
-							emit_u32(0xa9400000u | (imm7 << 15)
-								| (greg(i1->to.val) << 10)
-								| (greg(b0) << 5)
-								| greg(i->to.val));
-						else if (i->cls == Kw)
-							emit_u32(0x29400000u | (imm7 << 15)
-								| (greg(i1->to.val) << 10)
-								| (greg(b0) << 5)
-								| greg(i->to.val));
-						else if (i->cls == Kd)
-							emit_u32(0x6d400000u | (imm7 << 15)
-								| (freg(i1->to.val) << 10)
-								| (greg(b0) << 5)
-								| freg(i->to.val));
-						else
-							emit_u32(0x2d400000u | (imm7 << 15)
-								| (freg(i1->to.val) << 10)
-								| (greg(b0) << 5)
-								| freg(i->to.val));
-						if (last_w32 == i->to.val || last_w32 == i1->to.val)
-							last_w32 = -1;
-						i++;
-						continue;
+					int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
+					int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
+					if (asc || desc) {
+						int64_t lo_off = desc ? o1 : o0;
+						if ((lo_off & (step - 1)) == 0) {
+							int r_lo = desc ? i1->to.val : i->to.val;
+							int r_hi = desc ? i->to.val : i1->to.val;
+							uint32_t imm7 = (uint32_t)(lo_off / step) & 0x7fu;
+							if (c0 == Kl)
+								emit_u32(0xa9400000u | (imm7 << 15)
+									| (greg(r_hi) << 10)
+									| (greg(b0) << 5)
+									| greg(r_lo));
+							else if (c0 == Kw)
+								emit_u32(0x29400000u | (imm7 << 15)
+									| (greg(r_hi) << 10)
+									| (greg(b0) << 5)
+									| greg(r_lo));
+							else if (c0 == Kd)
+								emit_u32(0x6d400000u | (imm7 << 15)
+									| (freg(r_hi) << 10)
+									| (greg(b0) << 5)
+									| freg(r_lo));
+							else
+								emit_u32(0x2d400000u | (imm7 << 15)
+									| (freg(r_hi) << 10)
+									| (greg(b0) << 5)
+									| freg(r_lo));
+							if (last_w32 == i->to.val || last_w32 == i1->to.val)
+								last_w32 = -1;
+							i++;
+							continue;
+						}
 					}
 				}
 				if ((i->op == Ostorel || i->op == Ostored || i->op == Ostorew || i->op == Ostores)
 				&& i1->op == i->op
-				&& isreg(i->arg[0]) && isreg(i1->arg[0])
-				&& i->arg[0].val != SP && i1->arg[0].val != SP
 				&& me_mem_base_off(i->arg[1], fn, &b0, &o0)
 				&& me_mem_base_off(i1->arg[1], fn, &b1, &o1)
 				&& b0 == b1) {
-					int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;
-					int64_t mino = (step == 8) ? -512 : -256;
-					int64_t maxo = (step == 8) ? 504 : 252;
-					if (o1 == o0 + step && (o0 & (step - 1)) == 0
-					&& o0 >= mino && o0 <= maxo) {
-						uint32_t imm7 = (uint32_t)(o0 / step) & 0x7fu;
-						if (i->op == Ostorel)
-							emit_u32(0xa9000000u | (imm7 << 15)
-								| (greg(i1->arg[0].val) << 10)
-								| (greg(b0) << 5)
-								| greg(i->arg[0].val));
-						else if (i->op == Ostorew)
-							emit_u32(0x29000000u | (imm7 << 15)
-								| (greg(i1->arg[0].val) << 10)
-								| (greg(b0) << 5)
-								| greg(i->arg[0].val));
-						else if (i->op == Ostored)
-							emit_u32(0x6d000000u | (imm7 << 15)
-								| (freg(i1->arg[0].val) << 10)
-								| (greg(b0) << 5)
-								| freg(i->arg[0].val));
-						else
-							emit_u32(0x2d000000u | (imm7 << 15)
-								| (freg(i1->arg[0].val) << 10)
-								| (greg(b0) << 5)
-								| freg(i->arg[0].val));
-						i++;
-						continue;
+					int is_int = (i->op == Ostorel || i->op == Ostorew);
+					int r0 = -2, r1 = -2;
+					if (isreg(i->arg[0]) && i->arg[0].val != SP)
+						r0 = i->arg[0].val;
+					else if (is_int && rtype(i->arg[0]) == RCon && req(i->arg[0], CON_Z))
+						r0 = -1;
+					if (isreg(i1->arg[0]) && i1->arg[0].val != SP)
+						r1 = i1->arg[0].val;
+					else if (is_int && rtype(i1->arg[0]) == RCon && req(i1->arg[0], CON_Z))
+						r1 = -1;
+					if (r0 != -2 && r1 != -2) {
+						int64_t step = (i->op == Ostorel || i->op == Ostored) ? 8 : 4;
+						int64_t mino = (step == 8) ? -512 : -256;
+						int64_t maxo = (step == 8) ? 504 : 252;
+						int asc = (o0 >= mino && o0 <= maxo && o1 == o0 + step);
+						int desc = (o1 >= mino && o1 <= maxo && o0 == o1 + step);
+						if (asc || desc) {
+							int64_t lo_off = desc ? o1 : o0;
+							if ((lo_off & (step - 1)) == 0) {
+								int r_lo = desc ? r1 : r0;
+								int r_hi = desc ? r0 : r1;
+								uint32_t imm7 = (uint32_t)(lo_off / step) & 0x7fu;
+								if (i->op == Ostorel)
+									emit_u32(0xa9000000u | (imm7 << 15)
+										| ((r_hi < 0 ? 31u : greg(r_hi)) << 10)
+										| (greg(b0) << 5)
+										| (r_lo < 0 ? 31u : greg(r_lo)));
+								else if (i->op == Ostorew)
+									emit_u32(0x29000000u | (imm7 << 15)
+										| ((r_hi < 0 ? 31u : greg(r_hi)) << 10)
+										| (greg(b0) << 5)
+										| (r_lo < 0 ? 31u : greg(r_lo)));
+								else if (i->op == Ostored)
+									emit_u32(0x6d000000u | (imm7 << 15)
+										| (freg(r_hi) << 10)
+										| (greg(b0) << 5)
+										| freg(r_lo));
+								else
+									emit_u32(0x2d000000u | (imm7 << 15)
+										| (freg(r_hi) << 10)
+										| (greg(b0) << 5)
+										| freg(r_lo));
+								i++;
+								continue;
+							}
+						}
 					}
 				}
 			}

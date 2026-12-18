@@ -876,6 +876,8 @@ func(Fn *fn)
 	simpljmp(fn);
 	fillcfg(fn);
 	compact_spill_slots(fn);
+	if (strncmp(T.name, "arm64", 5) == 0)
+		sort_slot_runs(fn);
 	if (strncmp(T.name, "amd64", 5) == 0 || strncmp(T.name, "arm64", 5) == 0)
 		replicatedispatch(fn);
 	assert(fn->rpo[0] == fn->start);

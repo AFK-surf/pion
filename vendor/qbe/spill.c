@@ -3615,3 +3615,189 @@ compact_spill_slots(Fn *fn)
 		}
 	}
 }
+
+static int
+sp_slot_load(const Ins *x, int *out_s, int *out_r, int *out_cls)
+{
+	int c, r;
+
+	if ((x->op != Oload && x->op != Ocopy && x->op != Oloaduw)
+	|| rtype(x->arg[0]) != RSlot || rsval(x->arg[0]) < 0
+	|| !isreg(x->to))
+		return 0;
+	c = x->op == Oloaduw ? Kw : x->cls;
+	if (c != Kw && c != Kl && c != Ks && c != Kd)
+		return 0;
+	r = x->to.val;
+	if (KBASE(c) == 0) {
+		/* Exclude arm64's trailing 3 GPR slots: FP, LR, SP. */
+		if (r < T.gpr0 || r >= T.gpr0 + T.ngpr - 3)
+			return 0;
+	} else {
+		if (r < T.fpr0 || r >= T.fpr0 + T.nfpr)
+			return 0;
+	}
+	*out_s = rsval(x->arg[0]);
+	*out_r = r;
+	*out_cls = c;
+	return 1;
+}
+
+static int
+sp_slot_store(const Ins *x, int *out_s, int *out_cls)
+{
+	int c;
+	Ref s, src;
+
+	if ((x->op == Ostorew || x->op == Ostorel)
+	&& rtype(x->arg[1]) == RSlot && rsval(x->arg[1]) >= 0) {
+		c = x->op == Ostorel ? Kl : Kw;
+		s = x->arg[1];
+		src = x->arg[0];
+	} else if ((x->op == Ostores || x->op == Ostored)
+	&& rtype(x->arg[1]) == RSlot && rsval(x->arg[1]) >= 0) {
+		c = x->op == Ostored ? Kd : Ks;
+		s = x->arg[1];
+		src = x->arg[0];
+	} else if (x->op == Ocopy
+	&& rtype(x->to) == RSlot && rsval(x->to) >= 0) {
+		c = x->cls;
+		if (c != Kw && c != Kl && c != Ks && c != Kd)
+			return 0;
+		s = x->to;
+		src = x->arg[0];
+	} else
+		return 0;
+
+	if (KBASE(c) == 0) {
+		/* Exclude arm64's trailing 3 GPR slots: FP, LR, SP. */
+		if (!((isreg(src) && src.val >= T.gpr0 && src.val < T.gpr0 + T.ngpr - 3)
+		   || (rtype(src) == RCon && req(src, CON_Z))))
+			return 0;
+	} else {
+		if (!(isreg(src) && src.val >= T.fpr0 && src.val < T.fpr0 + T.nfpr))
+			return 0;
+	}
+	*out_s = rsval(s);
+	*out_cls = c;
+	return 1;
+}
+
+void
+sort_slot_runs(Fn *fn)
+{
+	Blk *b;
+
+	for (b = fn->start; b; b = b->link) {
+		uint r, w, i, j, k, m, t;
+
+		/* Compact dead Onop instructions that would break adjacent pairs. */
+		w = 0;
+		for (r = 0; r < b->nins; r++)
+			if (b->ins[r].op != Onop)
+				b->ins[w++] = b->ins[r];
+		b->nins = w;
+
+		/* Sort maximal contiguous pure RSlot load runs by (eff_cls, slot). */
+		for (i = 0; i < b->nins; ) {
+			int si, ri, ci;
+			uint64_t seen_gpr = 0, seen_fpr = 0;
+
+			if (!sp_slot_load(&b->ins[i], &si, &ri, &ci)) {
+				i++;
+				continue;
+			}
+			if (KBASE(ci) == 0)
+				seen_gpr |= 1ULL << (uint)(ri - T.gpr0);
+			else
+				seen_fpr |= 1ULL << (uint)(ri - T.fpr0);
+			j = i + 1;
+			while (j < b->nins) {
+				int sj, rj, cj;
+				uint64_t bit;
+
+				if (!sp_slot_load(&b->ins[j], &sj, &rj, &cj))
+					break;
+				if (KBASE(cj) == 0) {
+					bit = 1ULL << (uint)(rj - T.gpr0);
+					if (seen_gpr & bit)
+						break;
+					seen_gpr |= bit;
+				} else {
+					bit = 1ULL << (uint)(rj - T.fpr0);
+					if (seen_fpr & bit)
+						break;
+					seen_fpr |= bit;
+				}
+				j++;
+			}
+			if (j - i >= 2) {
+				for (k = i + 1; k < j; k++) {
+					Ins key = b->ins[k];
+					int ks, kr, kc;
+					sp_slot_load(&key, &ks, &kr, &kc);
+					m = k;
+					while (m > i) {
+						int ms, mr, mc;
+						sp_slot_load(&b->ins[m - 1], &ms, &mr, &mc);
+						if (mc < kc || (mc == kc && ms <= ks))
+							break;
+						b->ins[m] = b->ins[m - 1];
+						m--;
+					}
+					b->ins[m] = key;
+				}
+			}
+			i = j;
+		}
+
+		/* Sort maximal contiguous pure RSlot store runs by (eff_cls, slot),
+		 * cutting the run if a later store overlaps any earlier slot range. */
+		for (i = 0; i < b->nins; ) {
+			int si, ci;
+
+			if (!sp_slot_store(&b->ins[i], &si, &ci)) {
+				i++;
+				continue;
+			}
+			j = i + 1;
+			while (j < b->nins && j - i < 64) {
+				int sj, cj, wj, overlap = 0;
+
+				if (!sp_slot_store(&b->ins[j], &sj, &cj))
+					break;
+				wj = (cj == Kl || cj == Kd) ? 2 : 1;
+				for (t = i; t < j; t++) {
+					int st, ct, wt;
+					sp_slot_store(&b->ins[t], &st, &ct);
+					wt = (ct == Kl || ct == Kd) ? 2 : 1;
+					if (sj < st + wt && st < sj + wj) {
+						overlap = 1;
+						break;
+					}
+				}
+				if (overlap)
+					break;
+				j++;
+			}
+			if (j - i >= 2) {
+				for (k = i + 1; k < j; k++) {
+					Ins key = b->ins[k];
+					int ks, kc;
+					sp_slot_store(&key, &ks, &kc);
+					m = k;
+					while (m > i) {
+						int ms, mc;
+						sp_slot_store(&b->ins[m - 1], &ms, &mc);
+						if (mc < kc || (mc == kc && ms <= ks))
+							break;
+						b->ins[m] = b->ins[m - 1];
+						m--;
+					}
+					b->ins[m] = key;
+				}
+			}
+			i = j;
+		}
+	}
+}
