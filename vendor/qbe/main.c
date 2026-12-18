@@ -673,9 +673,10 @@ rewrite_const_rem(Fn *fn)
  *   - both shifts read the same value, possibly through `copy` chains (the
  *     front end reloads a promoted local for each use).
  *
- * It runs after the last GCM and if-conversion, outside the window qbe_tv
- * validates (`After load elimination` against `After GCM`; qbe_tv models
- * `ror` but cannot yet prove this rewrite), and before the FP-rounding and
+ * It runs after the last GCM and if-conversion, inside the window qbe_tv
+ * validates (`After GCM` against `After rotate fusion`, printed by `-d K`,
+ * which also covers threadjmp, ifconvert and bitopt; qbe_tv proves each
+ * fused rotation exact), and before the FP-rounding and
  * ABI lowering, so every operand is still a virtual temporary (no physical
  * register, no ABI copy) and the uses filled by the last of those passes
  * are current.  No later pass removes dead code before isel, so a shift
@@ -827,6 +828,10 @@ func(Fn *fn)
 	}
 	if (fuse_rotate(fn))
 		filluse(fn);
+	if (debug['K']) {
+		fprintf(stderr, "\n> After rotate fusion:\n");
+		printfn(fn, stderr);
+	}
 	if (strncmp(T.name, "amd64", 5) == 0)
 		amd64_lower_fp_round(fn);
 	T.abi1(fn);

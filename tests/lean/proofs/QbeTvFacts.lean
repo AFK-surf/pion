@@ -11,7 +11,7 @@ The certificate checks of `tools/qbe_tv/src/validate.pion` the end-to-end proof
    the block is entered;
 4. `check_avail_sound`: the initialisation certificate.
 -/
-import PionProofs.QbeTvCanon
+import PionProofs.QbeTvInst
 open Aeneas Aeneas.Std Result Pion
 
 set_option maxRecDepth 100000
@@ -225,6 +225,7 @@ def instDst : Inst → Std.I32
   | .Store _ _ _ => (-1)#i32
   | .Call d _ h _ _ => if h then d else (-1)#i32
   | .Alloc d _ _ => d
+  | .Sel d _ _ _ _ => d
 
 theorem inst_dst_spec (inst : Inst) : inst_dst inst = ok (instDst inst) := by
   cases inst <;> rfl
@@ -478,6 +479,7 @@ theorem dst_ok_true {nt : Std.I32} {inst : Inst} (h : dst_ok nt inst = ok true) 
   | Bin d c op a b => exact temp_ok_true (bind_id_ok' h)
   | Load d c w sg a => exact temp_ok_true (bind_id_ok' h)
   | Alloc d al sz => exact temp_ok_true (bind_id_ok' h)
+  | Sel d c x y z => exact temp_ok_true (bind_id_ok' h)
 
 theorem dsts_ok_sound {f : Func} (h : dsts_ok f = ok true) :
     ∀ (b : Nat) (B : Block), f.blocks.val[b]? = some B → ∀ inst ∈ B.insts.val, DstOK f.ntemps inst := by
@@ -1350,6 +1352,110 @@ theorem maskC_bv0 (c : Cls) : maskC c (0#u64 : Std.U64).bv = 0 := by cases c <;>
 
 theorem maskC_bv1 (c : Cls) : maskC c (1#u64 : Std.U64).bv = 1 := by cases c <;> rfl
 
+/-- `is_cmp_node vg v`: `v` is a comparison, whose value is 0 or 1. -/
+theorem is_cmp_node_sound {vg : ValGraph} {v : Std.I32} (h : is_cmp_node vg v = ok true)
+    (hd : ValGraphDAG vg) : Valid vg v ∧ ∀ env, evI vg env v = 0 ∨ evI vg env v = 1 := by
+  unfold is_cmp_node at h
+  obtain ⟨t, ht, h⟩ := bind_eq_ok h
+  obtain ⟨ht1, ht2⟩ := vg_valid_ok ht
+  cases t with
+  | false => simp only [Bool.not_false, ↓reduceIte] at h; cases ok_inj' h
+  | true =>
+  have hv := ht1.1 rfl
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, nodes_get_eq hv, bind_ok] at h
+  have hn := valid_nodeAt hv
+  generalize vg.nodes.val[v.val.toNat]'hv.2 = nd at h hn
+  cases nd with
+  | SBin c op x y =>
+    simp only [binop_is_cmp_spec, bind_ok] at h
+    have hc : isCmp op = true := by simpa using (ok_inj' h)
+    refine ⟨hv, fun env => ?_⟩
+    rw [evI_node hd env hn]
+    exact isCmp_getD hc c _ _
+  | _ => simp only at h; cases ok_inj' h
+
+/-- `fact_orig vg fs j r`, where `r` has the value of node `j`: a constant when a fact names `j`
+itself (zero, or non-zero on a 0/1 value), else `r`. -/
+theorem fact_orig_sound {vg : ValGraph} {fs : Pion.Array Fact} {j r : Std.I32} {p : Std.I32 × ValGraph}
+    (h : fact_orig vg fs j r = ok p) (hd : ValGraphDAG vg) (hr : Valid vg r) :
+    vg_extends vg p.2 ∧ ValGraphDAG p.2 ∧ Valid p.2 p.1 ∧
+      ∀ G env, vg_extends p.2 G → FactsHold G env fs.val → evI vg env r = evI vg env j →
+        evI p.2 env p.1 = evI vg env r := by
+  unfold fact_orig at h
+  obtain ⟨t, ht, h⟩ := bind_eq_ok h
+  obtain ⟨ht1, ht2⟩ := vg_valid_ok ht
+  cases t with
+  | false =>
+    simp only [Bool.not_false, ↓reduceIte] at h
+    cases ok_inj' h
+    exact ⟨vg_extends_refl _, hd, hr, fun _ _ _ _ _ => rfl⟩
+  | true =>
+  have hj := ht1.1 rfl
+  have hl := ht2 rfl
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, vg_cls_eq hl, bind_ok] at h
+  obtain ⟨t2, ht2', h⟩ := bind_eq_ok h
+  have hf2 := fact_in_spec ht2'
+  split at h
+  · rename_i h2
+    obtain ⟨fa, hfa, hfv, hfz⟩ := hf2.1 h2
+    obtain ⟨q, hq, h⟩ := bind_eq_ok h
+    obtain ⟨k, vg1⟩ := q
+    try simp only [uncurry_apply_pair] at h
+    cases ok_inj' h
+    obtain ⟨e1, d1, v1, -, -, val1⟩ := konst_facts hd hq
+    refine ⟨e1, d1, v1, fun G env hG hf hrj => ?_⟩
+    have hz := (hf fa hfa).2.1 hfz
+    rw [hfv, extends_evI (vg_extends_trans e1 hG) env hj] at hz
+    rw [val1, hrj, hz]; exact maskC_bv0 _
+  · obtain ⟨t5, ht5, h⟩ := bind_eq_ok h
+    have hf5 := fact_in_spec ht5
+    obtain ⟨t11, ht11, h⟩ := bind_eq_ok h
+    split at h
+    · rename_i h11
+      -- the value of `r` is 0 or 1, and not 0
+      have h01 : t5 = true ∧ ∀ env, evI vg env r = evI vg env j →
+          (evI vg env r = 0 ∨ evI vg env r = 1) := by
+        split at ht11
+        · rename_i h5
+          refine ⟨h5, fun env hrj => ?_⟩
+          obtain ⟨t6, ht6, ht11⟩ := bind_eq_ok ht11
+          obtain ⟨t8, ht8, ht11⟩ := bind_eq_ok ht11
+          split at ht11
+          · rename_i h8
+            split at ht8
+            · rename_i h6
+              rw [hrj]; exact (is_cmp_node_sound (h6 ▸ ht6) hd).2 env
+            · rename_i h6
+              obtain ⟨t7, ht7, ht8⟩ := bind_eq_ok ht8
+              cases ok_inj' ht8
+              exact (is_cmp_node_sound (h8 ▸ ht7) hd).2 env
+          · rename_i h8
+            obtain ⟨t9, ht9, ht11⟩ := bind_eq_ok ht11
+            cases ok_inj' ht11
+            obtain ⟨-, -, hb⟩ := is_bool_node_sound hd (h11 ▸ ht9)
+            have := hb env
+            have e01 : (evI vg env r).toNat = 0 ∨ (evI vg env r).toNat = 1 := by omega
+            rcases e01 with e | e
+            · left; exact BitVec.eq_of_toNat_eq (by simpa using e)
+            · right; exact BitVec.eq_of_toNat_eq (by simpa using e)
+        · cases ok_inj' ht11; exact absurd h11 (by simp)
+      obtain ⟨h5, h01'⟩ := h01
+      obtain ⟨fa, hfa, hfv, hfz⟩ := hf5.1 h5
+      obtain ⟨q, hq, h⟩ := bind_eq_ok h
+      obtain ⟨k, vg1⟩ := q
+      try simp only [uncurry_apply_pair] at h
+      cases ok_inj' h
+      obtain ⟨e1, d1, v1, -, -, val1⟩ := konst_facts hd hq
+      refine ⟨e1, d1, v1, fun G env hG hf hrj => ?_⟩
+      have hnz := (hf fa hfa).2.2 hfz
+      rw [hfv, extends_evI (vg_extends_trans e1 hG) env hj, ← hrj] at hnz
+      rw [val1, maskC_bv1]
+      rcases h01' env hrj with e | e
+      · exact absurd e hnz
+      · exact e.symm
+    · cases ok_inj' h
+      exact ⟨vg_extends_refl _, hd, hr, fun _ _ _ _ _ => rfl⟩
+
 /-- `fact_post` replaces a node by a constant the facts give it. -/
 theorem fact_post_sound {vg : ValGraph} {fs : Pion.Array Fact} {r : Std.I32} {p : Std.I32 × ValGraph}
     (h : fact_post vg fs r = ok p) (hd : ValGraphDAG vg) (hr : Valid vg r) :
@@ -1804,13 +1910,25 @@ theorem apply_loop1 {vg : ValGraph} {fs : Pion.Array Fact} {mark : Pion.Array Bo
       obtain ⟨e2, d2, v2, val2⟩ := hstep
       dsimp only at e2 d2 v2 val2
       try simp only [uncurry_apply_pair] at hq
+      obtain ⟨q8, hq8, hq⟩ := bind_eq_ok hq
+      obtain ⟨r1, vg8⟩ := q8
+      try simp only [uncurry_apply_pair] at hq
       obtain ⟨q9, hq9, hq⟩ := bind_eq_ok hq
       obtain ⟨t44, vg9⟩ := q9
       try simp only [uncurry_apply_pair] at hq
       obtain ⟨memo2, hm2, hq⟩ := bind_eq_ok hq
       cases ok_inj' hq
-      obtain ⟨e9, d9, v9, val9⟩ := fact_post_sound hq9 d2 v2
-      dsimp only at e9 d9 v9 val9
+      obtain ⟨e8, d8, v8, val8⟩ := fact_orig_sound hq8 d2 v2
+      obtain ⟨e9, d9, v9, val9⟩ := fact_post_sound hq9 d8 v8
+      dsimp only at e8 d8 v8 val8 e9 d9 v9 val9
+      have hjv : Valid vg j := ⟨hj0, by omega⟩
+      have val2' : ∀ G env, vg_extends vg8 G → FactsHold G env fs.val → evI vg8 env r1 = evalSym vg env j.val.toNat := by
+        intro G env hG hf
+        have hr2 := val2 G env (vg_extends_trans e8 hG) hf
+        rw [val8 G env hG hf (by rw [hr2, extends_evI (vg_extends_trans hej e2) env hjv]), hr2]
+      have e2 := vg_extends_trans e2 e8
+      have val2 := val2'
+      clear val2'
       have hm2' := arr_set_ok hm2
       refine ⟨by omega, vg_extends_trans hej (vg_extends_trans e2 e9), d9,
         by rw [hm2', List.length_set, hml], ?_⟩
@@ -2323,101 +2441,6 @@ theorem edge_facts_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32} 
     · exact hnil vg (vg_extends_refl _) hd (ok_inj' h).symm
   | _ => exact hnil vg (vg_extends_refl _) hd (ok_inj' h).symm
 
-theorem retarget_spec {fs : Pion.Array Fact} {b : Std.I32} {out : Pion.Array Fact}
-    (h : retarget fs b = ok out) : out.val = fs.val.map (fun fa => qbe_tv.Fact.mk b fa.vid fa.zero) := by
-  unfold retarget at h
-  obtain ⟨t, ht, h⟩ := bind_eq_ok h
-  obtain ⟨ht1, ht2⟩ := arr_length_ok ht
-  obtain ⟨r, hr, h⟩ := bind_eq_ok h
-  obtain ⟨i1, o1⟩ := r
-  have := ok_inj' h
-  subst this
-  have key := loop_ok_inv (fun (p : Std.I32 × Pion.Array Fact) => retarget_loop0.body t fs b p.1 p.2)
-    (fun p => 0 ≤ p.1.val ∧ p.1.val ≤ fs.val.length ∧
-      p.2.val = (fs.val.take p.1.val.toNat).map (fun fa => qbe_tv.Fact.mk b fa.vid fa.zero))
-    (fun p => p.2.val = fs.val.map (fun fa => qbe_tv.Fact.mk b fa.vid fa.zero))
-    (by
-      rintro ⟨i, o⟩ c ⟨hi0, hil, hio⟩ hc
-      simp only at hi0 hil hio
-      unfold retarget_loop0.body at hc
-      simp only at hc
-      split at hc
-      · rename_i hlt
-        simp only [i32_lt_iff, ht1] at hlt
-        obtain ⟨fa, hfa, hc⟩ := bind_eq_ok hc
-        obtain ⟨_, hfl, hfv⟩ := arr_get_ok hfa
-        have hs := i32_succ_val' hlt ht2
-        have htake : fs.val.take (i.val.toNat + 1) = fs.val.take i.val.toNat ++ [fa] := by
-          rw [List.take_add_one, List.getElem?_eq_getElem hfl, hfv]; rfl
-        rw [← ok_inj' hc]
-        simp only
-        refine ⟨by omega, by omega, ?_⟩
-        rw [show (Pion.I32.add i 1#i32).val.toNat = i.val.toNat + 1 by omega, htake, List.map_append, ← hio]
-        rfl
-      · rename_i hge
-        simp only [i32_lt_iff, ht1, not_lt] at hge
-        rw [← ok_inj' hc]
-        simp only
-        rw [hio, List.take_of_length_le (by omega)])
-  exact key _ _ hr ⟨by simp, by simp, by simp⟩
-
-/-- The facts of `p` (as facts of `s`) and of the edge `p -> s` hold on every run taking it. -/
-theorem edge_fact_set_sound {vg : ValGraph} {f : Func} {vids : Pion.Array Std.I32}
-    {facts : Pion.Array Fact} {p s : Std.I32} {q : Pion.Array Fact × ValGraph}
-    (h : edge_fact_set vg f vids facts p s = ok q) (hd : ValGraphDAG vg) (hv : VidsOK vg vids.val) :
-    vg_extends vg q.2 ∧ ValGraphDAG q.2 ∧
-      ∀ (B : Block), 0 ≤ p.val → f.blocks.val[p.val.toNat]? = some B →
-        ∀ {W : Type} (o : WorldOracle W) (regs : Nat → BitVec 64) (env : SymEnv),
-          CondAgree vg env vids.val o regs B.term → EdgeTaken o regs B.term s →
-          (∀ fb ∈ facts.val, fb.blk = p → FactOK vg env fb) → FactsHold q.2 env q.1.val := by
-  unfold edge_fact_set at h
-  obtain ⟨fp, hfp, h⟩ := bind_eq_ok h
-  obtain ⟨out, hout, h⟩ := bind_eq_ok h
-  obtain ⟨q1, hq1, h⟩ := bind_eq_ok h
-  obtain ⟨ef, vg1⟩ := q1
-  try simp only [uncurry_apply_pair] at h
-  obtain ⟨t, -, h⟩ := bind_eq_ok h
-  obtain ⟨q2, hq2, h⟩ := bind_eq_ok h
-  obtain ⟨i1, out1⟩ := q2
-  cases ok_inj' h
-  obtain ⟨e1, d1, -, hef⟩ := edge_facts_sound hq1 hd hv
-  dsimp only at e1 d1 hef
-  -- every pushed fact comes from `out` or `ef`
-  have hmem : ∀ fa ∈ out1.val, fa ∈ out.val ∨ fa ∈ ef.val := by
-    have key := loop_ok_inv (fun (x : Std.I32 × Pion.Array Fact) => edge_fact_set_loop0.body t ef x.1 x.2)
-      (fun x => ∀ fa ∈ x.2.val, fa ∈ out.val ∨ fa ∈ ef.val)
-      (fun x => ∀ fa ∈ x.2.val, fa ∈ out.val ∨ fa ∈ ef.val)
-      (by
-        rintro ⟨i, o⟩ c hio hc
-        simp only at hio hc
-        unfold edge_fact_set_loop0.body at hc
-        split at hc
-        · obtain ⟨fa, hfa, hc⟩ := bind_eq_ok hc
-          obtain ⟨_, hfl, hfv⟩ := arr_get_ok hfa
-          obtain ⟨t5, -, hc⟩ := bind_eq_ok hc
-          obtain ⟨o1, ho1, hc⟩ := bind_eq_ok hc
-          rw [← ok_inj' hc]
-          intro fb hfb
-          split at ho1
-          · cases ok_inj' ho1
-            simp only [Pion.Array.push, List.mem_append, List.mem_singleton] at hfb
-            rcases hfb with hfb | rfl
-            · exact hio fb hfb
-            · right; rw [← hfv]; exact List.getElem_mem _
-          · cases ok_inj' ho1
-            exact hio fb hfb
-        · rw [← ok_inj' hc]; exact hio)
-    exact key _ _ hq2 (fun fa hfa => Or.inl hfa)
-  have hout' := retarget_spec hout
-  refine ⟨e1, d1, fun B hp0 hB W o regs env hca het hfacts fa hfa => ?_⟩
-  rcases hmem fa hfa with hfa | hfa
-  · rw [hout'] at hfa
-    obtain ⟨fb, hfb, rfl⟩ := List.mem_map.1 hfa
-    obtain ⟨hfb1, hfb2⟩ := mem_facts_of hfp hfb
-    have := factOK_extends e1 (hfacts fb hfb1 hfb2)
-    exact this
-  · exact hef B hp0 hB o regs env hca het fa hfa
-
 /-- `check_facts`: every fact of a block holds whenever the block is entered (and does not depend
 on the block itself). -/
 theorem check_facts_sound {vg : ValGraph} {f : Func} {info : FnInfo} {vids : Pion.Array Std.I32}
@@ -2761,6 +2784,7 @@ def AvailInst (cur : Nat → Prop) : Inst → Prop
   | .Store _ v a => AvailAtom cur v ∧ AvailAtom cur a
   | .Call _ _ _ c args => AvailAtom cur c ∧ ∀ x ∈ args.val, AvailAtom cur x.arg
   | .Alloc _ _ _ => True
+  | .Sel _ _ c t e => AvailAtom cur c ∧ AvailAtom cur t ∧ AvailAtom cur e
 
 def AvailTerm (cur : Nat → Prop) : Term → Prop
   | .Jnz a _ _ => AvailAtom cur a
@@ -2837,6 +2861,23 @@ theorem avail_inst_ops_true {cur : Pion.Array Bool} {inst : Inst} (h : avail_ins
   unfold avail_inst_ops at h
   cases inst with
   | Par _ _ _ => trivial
+  | Sel _ _ c t e =>
+    simp only at h
+    obtain ⟨x, hx, h⟩ := bind_eq_ok h
+    obtain ⟨y, hy, h⟩ := bind_eq_ok h
+    split at h
+    · rename_i hyt
+      obtain ⟨z, hz, h⟩ := bind_eq_ok h
+      cases ok_inj' h
+      split at hy
+      · rename_i hxt
+        obtain ⟨y', hy', hy⟩ := bind_eq_ok hy
+        cases ok_inj' hy
+        rw [hxt] at hx
+        rw [hyt] at hy'
+        exact ⟨avail_atom_true hx, avail_atom_true hy', avail_atom_true hz⟩
+      · cases ok_inj' hy; cases hyt
+    · cases ok_inj' h
   | Un _ _ _ a => simp only at h; exact avail_atom_true (by obtain ⟨x, hx, h⟩ := bind_eq_ok h; cases ok_inj' h; exact hx)
   | Bin _ _ _ a b =>
     simp only at h
@@ -3143,6 +3184,10 @@ theorem avail_loop7 {n7 : Std.I32} {insts : Pion.Array Inst} {bI : Std.I32}
           exact ⟨availAtom_mono (fun t' h' => ⟨hcurlt t' h', hall t' h'⟩) havail.1,
             fun y hy => availAtom_mono (fun t' h' => ⟨hcurlt t' h', hall t' h'⟩) (havail.2 y hy)⟩
         | Alloc _ _ _ => trivial
+        | Sel _ _ c t e =>
+          exact ⟨availAtom_mono (fun t' h' => ⟨hcurlt t' h', hall t' h'⟩) havail.1,
+            availAtom_mono (fun t' h' => ⟨hcurlt t' h', hall t' h'⟩) havail.2.1,
+            availAtom_mono (fun t' h' => ⟨hcurlt t' h', hall t' h'⟩) havail.2.2⟩
       · exact hdone k (by omega) hk'
   · rename_i hge
     simp only [i32_lt_iff, ht1, not_lt] at hge
@@ -3352,6 +3397,7 @@ theorem availInst_mono {cur cur' : Nat → Prop} (hm : ∀ t, cur t → cur' t) 
   | Store _ v a => exact ⟨availAtom_mono hm h.1, availAtom_mono hm h.2⟩
   | Call _ _ _ c args => exact ⟨availAtom_mono hm h.1, fun y hy => availAtom_mono hm (h.2 y hy)⟩
   | Alloc _ _ _ => trivial
+  | Sel _ _ c t e => exact ⟨availAtom_mono hm h.1, availAtom_mono hm h.2.1, availAtom_mono hm h.2.2⟩
 
 theorem availTerm_mono {cur cur' : Nat → Prop} (hm : ∀ t, cur t → cur' t) {t : Term}
     (h : AvailTerm cur t) : AvailTerm cur' t := by

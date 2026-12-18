@@ -353,6 +353,8 @@ struct FnBuild {
   args : Array[tv::CallArg]
   ret_cls : Array[tv::Cls]
   nparams : Array[Int]
+  /// The condition of the last `sel0` while `sel1`s follow it (0 or 1).
+  sel_cond : Array[tv::Atom]
 }
 
 fn label_id(fb : FnBuild, s : String) -> Result[Int, String] {
@@ -371,6 +373,31 @@ fn parse_inst(nm : Names, fb : FnBuild, blk : Int, dst_s : String, cls_s : Strin
   if op == "nop" || op == "dbgloc" {
     return Ok(())
   }
+  // `ifopt.c`: `sel0 c` sets the condition the `sel1`s right after it read.
+  if op == "sel0" {
+    if has_dst {
+      return Err("sel0 with a destination")
+    }
+    let c = parse_atom(nm, rest)?
+    fb.sel_cond.clear()
+    fb.sel_cond.push(c)
+    return Ok(())
+  }
+  if op == "sel1" {
+    if !has_dst || fb.sel_cond.length() != 1 {
+      return Err("sel1 without sel0")
+    }
+    let cls = parse_cls(cls_s)?
+    let xs = split_args(rest)
+    if xs.length() != 2 {
+      return Err("bad operands of sel1: " + rest)
+    }
+    let t = parse_atom(nm, xs[0])?
+    let e = parse_atom(nm, xs[1])?
+    fb.insts[blk].push(.Sel(temp_id(nm, dst_s), cls, fb.sel_cond[0], t, e))
+    return Ok(())
+  }
+  fb.sel_cond.clear()
   if op == "phi" {
     if !has_dst {
       return Err("phi without destination")
@@ -620,7 +647,7 @@ pub fn parse_fn(nm : Names, lines : Array[String], start : Int, end : Int) -> Re
     b = b + 1
   }
   let fargs : Array[tv::CallArg] = []
-  let fb = FnBuild::{ labels: labels, phis: phis, insts: insts, terms: terms, has_term: has_term, args: fargs, ret_cls: ret_cls, nparams: [0] }
+  let fb = FnBuild::{ labels: labels, phis: phis, insts: insts, terms: terms, has_term: has_term, args: fargs, ret_cls: ret_cls, nparams: [0], sel_cond: [] }
   // Header parameters become `par` instructions of the entry block.
   let params = parse_typed_list(nm, h.slice(lp + 1, rp))?
   for p in params {
@@ -650,6 +677,7 @@ pub fn parse_fn(nm : Names, lines : Array[String], start : Int, end : Int) -> Re
       if cur >= 0 && !fb.has_term[cur] {
         set_term(fb, cur, .Jmp(id))
       }
+      fb.sel_cond.clear()
       cur = id
       i = i + 1
       continue

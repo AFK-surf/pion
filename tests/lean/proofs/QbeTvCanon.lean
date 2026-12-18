@@ -185,6 +185,22 @@ theorem sshiftRight_of_lt (x : BitVec 64) (k : Nat) (h : x.toNat < 2 ^ 63) :
   rw [BitVec.msb_eq_decide]
   simp; omega
 
+/-- `x << k` of a word below `2^(w - k)` stays below `2^w` (`w ≤ 32`): no bit leaves the
+low word. -/
+theorem shl_fits {x : BitVec 64} {k w : Nat} (hx : x.toNat < 2 ^ (w - k)) (hk : k < w) (hw : w ≤ 32) :
+    (maskC .W (maskC .W x <<< k)).toNat < 2 ^ w := by
+  have hm : (maskC .W x).toNat < 2 ^ (w - k) := Nat.lt_of_le_of_lt (maskC_toNat_le _ _) hx
+  have hp : (maskC .W x).toNat * 2 ^ k < 2 ^ w := by
+    calc (maskC .W x).toNat * 2 ^ k < 2 ^ (w - k) * 2 ^ k :=
+          Nat.mul_lt_mul_of_pos_right hm (Nat.two_pow_pos k)
+      _ = 2 ^ w := by rw [← Nat.pow_add]; congr 1; omega
+  have hs : (maskC .W x <<< k).toNat = (maskC .W x).toNat * 2 ^ k := by
+    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hp (pow_mono (by omega)))
+  have h32 : (maskC .W x <<< k).toNat < 2 ^ 32 := by
+    rw [hs]; exact Nat.lt_of_lt_of_le hp (pow_mono hw)
+  rw [maskW_of_lt _ h32, hs]; exact hp
+
 /-! ## `fits_bits`: an upper bound on the value of a `W` node -/
 
 /-- `fits_bits vg v w` proves that `v` is a valid `W` node whose value is below
@@ -277,7 +293,34 @@ theorem fits_bits_sound (vg : ValGraph) (hd : ValGraphDAG vg) :
     | Sub => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Mul => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | UMulH => simp only at h; rw [← ok_inj' h] at hr; cases hr
-    | Shl => simp only at h; rw [← ok_inj' h] at hr; cases hr
+    | Shl =>
+      simp only [vg_const_eq hl, bind_ok] at h
+      simp only [evalBin, Option.getD_some]
+      cases hk : constOf vg b with
+      | none =>
+        simp only [hk, Option.map_none] at h
+        rw [← ok_inj' h] at hr; cases hr
+      | some y =>
+        simp only [hk, Option.map_some] at h
+        have hy := constOf_evI hd env hk
+        have hK : (Pion.U64.to_int (Pion.U64.band (⟨y⟩ : Std.U64) 31#u64)).val = (y.toNat % 32 : Nat) :=
+          saI_val .W ⟨y⟩
+        have hK32 : y.toNat % 32 < 32 := Nat.mod_lt _ (by norm_num)
+        split at h
+        · rename_i hc
+          have hc' : ((y.toNat % 32 : Nat) : Int) < w.val := by
+            have := hc; simp only [i32_lt_iff, hK] at this; exact this
+          have hws := i32_sub_val w (Pion.U64.to_int (Pion.U64.band (⟨y⟩ : Std.U64) 31#u64))
+            (by rw [hK]; omega) (by rw [hK]; omega)
+          rw [hK] at hws
+          obtain ⟨t, ht, h⟩ := bind_eq_ok h
+          rw [← ok_inj' h] at hr
+          have h1 := (ih a _ t ht hr).2.2 env
+          rw [hws, show (w.val - ((y.toNat % 32 : Nat) : Int)).toNat = w.val.toNat - y.toNat % 32 by omega] at h1
+          rw [hy]
+          simp only [shAmt]
+          exact shl_fits h1 (by omega) (by omega)
+        · rw [← ok_inj' h] at hr; cases hr
     | Ror => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | Div => simp only at h; rw [← ok_inj' h] at hr; cases hr
     | UDiv => simp only at h; rw [← ok_inj' h] at hr; cases hr

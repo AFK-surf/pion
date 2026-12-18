@@ -62,7 +62,8 @@ theorem atomSem_stable {G : ValGraph} {vids : List Std.I32} {a : Atom} {sj : Std
 
 theorem pureDef_stable {G : ValGraph} {vids : List Std.I32} {inst : Inst} {v : Std.I32} {sj : Std.I32}
     (hp : PureDef G vids inst v)
-    (hst : ∀ a, (∃ d c op, inst = .Un d c op a) ∨ (∃ d c op b, inst = .Bin d c op a b ∨ inst = .Bin d c op b a) →
+    (hst : ∀ a, (∃ d c op, inst = .Un d c op a) ∨ (∃ d c op b, inst = .Bin d c op a b ∨ inst = .Bin d c op b a) ∨
+      (∃ d c x y, inst = .Sel d c a x y ∨ inst = .Sel d c x a y ∨ inst = .Sel d c x y a) →
       ∀ t, a = .Temp t → ∀ w, vids[t.val.toNat]? = some w → Valid G w → StableAt G sj w) :
     StableAt G sj v := by
   intro env env' ha
@@ -73,9 +74,14 @@ theorem pureDef_stable {G : ValGraph} {vids : List Std.I32} {inst : Inst} {v : S
   | Bin d c op a b =>
     have e1 := hp.2.2 env
     have e2 := hp.2.2 env'
-    rw [atomSem_stable hp.1 (hst a (Or.inr ⟨d, c, op, b, Or.inl rfl⟩)) ha,
-      atomSem_stable hp.2.1 (hst b (Or.inr ⟨d, c, op, a, Or.inr rfl⟩)) ha, e1] at e2
+    rw [atomSem_stable hp.1 (hst a (Or.inr (Or.inl ⟨d, c, op, b, Or.inl rfl⟩))) ha,
+      atomSem_stable hp.2.1 (hst b (Or.inr (Or.inl ⟨d, c, op, a, Or.inr rfl⟩))) ha, e1] at e2
     exact (Option.some.inj e2).symm
+  | Sel d c cond t e =>
+    obtain ⟨k1, k2, k3, hv⟩ := hp
+    rw [hv env, hv env', atomSem_stable k1 (hst cond (Or.inr (Or.inr ⟨d, c, t, e, Or.inl rfl⟩))) ha,
+      atomSem_stable k2 (hst t (Or.inr (Or.inr ⟨d, c, cond, e, Or.inr (Or.inl rfl)⟩))) ha,
+      atomSem_stable k3 (hst e (Or.inr (Or.inr ⟨d, c, cond, t, Or.inr (Or.inr rfl)⟩))) ha]
   | _ => exact absurd hp (by simp [PureDef])
 
 /-- The temps the target has initialised in its current block keep their values when the source
@@ -120,10 +126,13 @@ theorem tgt_stable {G : ValGraph} {tgt : Func} {ti : FnInfo} {tvid : List Std.I3
       intro a ha t' ht' w hw hvw
       have hav := (hinsts k' hkl).1
       have hcur : CurAt ti.nt.val.toNat (AvB tavail ti.nt tb) Bt k' t'.val.toNat := by
-        rcases ha with ⟨d, c, op, he⟩ | ⟨d, c, op, b, he | he⟩
+        rcases ha with ⟨d, c, op, he⟩ | ⟨d, c, op, b, he | he⟩ | ⟨d, c, x, y, he | he | he⟩
         · rw [he] at hav; subst ht'; exact hav.2
         · rw [he] at hav; subst ht'; exact hav.1.2
         · rw [he] at hav; subst ht'; exact hav.2.2
+        · rw [he] at hav; subst ht'; exact hav.1.2
+        · rw [he] at hav; subst ht'; exact hav.2.1.2
+        · rw [he] at hav; subst ht'; exact hav.2.2.2
       exact ih (by omega) _ hcur w hw hvw
     · intro e e' ha
       have hne : sb ≠ sj := fun h => hsj (h ▸ hsb)

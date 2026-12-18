@@ -1874,6 +1874,12 @@ def maskWidth : MemWidth → BitVec 64 → BitVec 64
   | .B4, v => v &&& 0xFFFFFFFF#64
   | .B8, v => v
 
+/-- `sel0 cond; c sel1 t, e`: `t` when the `w` value `cond` is not 0, else `e`
+(both read at `c`). -/
+def selVal {W : Type} (o : WorldOracle W) (regs : Nat → BitVec 64) (c : Cls) (cond t e : Atom) :
+    BitVec 64 :=
+  if atomVal o regs .W cond ≠ 0 then atomVal o regs c t else atomVal o regs c e
+
 /-- One instruction; `none` is a trap (division) or a fault of the world. -/
 def execInst {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (s : MState W) :
     Inst → Option (MState W)
@@ -1894,6 +1900,8 @@ def execInst {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) (s : MStat
       fun p => { regs := if hasd then setReg s.regs d (maskC c p.2) else s.regs, world := p.1 }
   | .Alloc d al sz =>
     (o.alloc s.world al sz).map fun p => { regs := setReg s.regs d p.2, world := p.1 }
+  | .Sel d c cond t e =>
+    some { s with regs := setReg s.regs d (selVal o s.regs c cond t e) }
 
 def execInsts {W : Type} (o : WorldOracle W) (args : List (BitVec 64)) :
     List Inst → MState W → Option (MState W)

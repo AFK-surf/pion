@@ -1,12 +1,18 @@
 ///| `qbe-tv`: translation validation of QBE's SSA optimisations.
 ///|
 ///|   qbe-tv --trace <dump> [--strict]
-///|       `<dump>` is the stderr of `qbe -d MG`. For every function the
-///|       snapshot `After load elimination` is validated directly against
-///|       `After GCM` with the strict checker `validate_fn` (the whole GVN +
-///|       `simplcfg` + GCM pipeline in one step). When slot coalescing killed
+///|       `<dump>` is the stderr of `qbe -d MGK` (or `-d MG`). For every
+///|       function the snapshot `After load elimination` is validated
+///|       directly against `After GCM` with the strict checker `validate_fn`
+///|       (the whole GVN + `simplcfg` + GCM pipeline in one step), then, when
+///|       the dump has it (`-d K`), `After GCM` against `After rotate fusion`
+///|       (jump threading, if-conversion, `bitopt` and rotate fusion in one
+///|       step); refinement composes, so both together validate `After load
+///|       elimination` -> `After rotate fusion`. When slot coalescing killed
 ///|       or fused slots, `Slot coalescing` -> `After GCM` is validated
-///|       instead and the function counts as skipped.
+///|       instead and the function counts as skipped; so does a function
+///|       whose counted loops were expanded between two `After GCM`
+///|       snapshots (that step is not validated).
 ///|   qbe-tv --pair <before.ssa> <after.ssa> [--strict]
 ///|       Every function of `<before.ssa>` against the function of the same
 ///|       name in `<after.ssa>`.
@@ -122,6 +128,19 @@ fn find_snap(snaps : Array[Snap], fname : String, title : String) -> Int {
   -1
 }
 
+///| Index of the last snapshot `title` of `fname`, or -1.
+fn find_last_snap(snaps : Array[Snap], fname : String, title : String) -> Int {
+  let mut r = -1
+  let mut i = 0
+  while i < snaps.length() {
+    if snaps[i].fname == fname && snaps[i].title == title {
+      r = i
+    }
+    i = i + 1
+  }
+  r
+}
+
 ///| `sums K/F/T`: slots killed or fused by coalescing.
 fn coalesce_changed(line : String) -> Bool {
   let t = line.trim()
@@ -197,7 +216,7 @@ fn run_trace(world : World, path : String, ty : Tally) -> Bool {
     let sc = find_snap(snaps, f, "> Slot coalescing:")
     let gc = find_snap(snaps, f, "> After GCM:")
     if le < 0 || gc < 0 {
-      report(world, ty, f, 1, "missing snapshots (run qbe -d MG)")
+      report(world, ty, f, 1, "missing snapshots (run qbe -d MGK)")
       continue
     }
     let mut changed_slots = false
@@ -220,6 +239,22 @@ fn run_trace(world : World, path : String, ty : Tally) -> Bool {
       worst = r.status
     }
     detail = detail + "->gcm: " + r.msg
+    let rf = find_snap(snaps, f, "> After rotate fusion:")
+    if rf >= 0 {
+      // `main.c`: counted loops may be expanded (then GVN / GCM run again)
+      // between the first and the last `After GCM`; that step is not
+      // validated, the rest of the window is.
+      let gl = find_last_snap(snaps, f, "> After GCM:")
+      if gl != gc && worst < 1 {
+        worst = 1
+        detail = detail + "; gcm->gcm: skipped (counted loops expanded)"
+      }
+      let r2 = run_pair(world, lines, snaps[gl].start, snaps[gl].end, lines, snaps[rf].start, snaps[rf].end)
+      if r2.status > worst {
+        worst = r2.status
+      }
+      detail = detail + "; gcm->rotate fusion: " + r2.msg
+    }
     report(world, ty, f, worst, if worst == 0 { "" } else { detail })
   }
   true
@@ -287,7 +322,7 @@ fn run_pairs(world : World, before : String, after : String, ty : Tally) -> Bool
 }
 
 fn usage(world : World) -> Int {
-  io_eprintln(world, "usage: qbe-tv --trace <qbe -d MG dump> [--strict]\n       qbe-tv --pair <before.ssa> <after.ssa> [--strict]")
+  io_eprintln(world, "usage: qbe-tv --trace <qbe -d MGK dump> [--strict]\n       qbe-tv --pair <before.ssa> <after.ssa> [--strict]")
   64
 }
 
