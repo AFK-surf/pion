@@ -752,6 +752,45 @@ fn dv_field_skip(f : FieldDecl) -> Bool {
 }
 
 ///|
+fn dv_u64(c : DvCtx, v : UInt64) -> Expr {
+  EUInt64(v.to_string() + "UL", dv_s(c))
+}
+
+///|
+fn dv_u64_bit(c : DvCtx, fi : Int) -> Expr {
+  dv_u64(c, 1UL << fi)
+}
+
+///|
+/// Zero literal for the 7 argless built-in scalar/`String` types whose
+/// `#derive(Json)` decode slot can stay unboxed (tracked by the `seen` mask).
+fn dv_json_prim_zero(c : DvCtx, ty : TypeExpr) -> Option[Expr] {
+  match ty {
+    TyName(name, args, _) =>
+    if args.length() != 0 {
+      None
+    } else if name == "Int" {
+      Some(EInt("0", dv_s(c)))
+    } else if name == "Int64" {
+      Some(EInt64("0L", dv_s(c)))
+    } else if name == "UInt" {
+      Some(EUInt("0U", dv_s(c)))
+    } else if name == "UInt64" {
+      Some(EUInt64("0UL", dv_s(c)))
+    } else if name == "Double" {
+      Some(EDouble("0.0", dv_s(c)))
+    } else if name == "Bool" {
+      Some(EBool(false, dv_s(c)))
+    } else if name == "String" {
+      Some(EString("", dv_s(c)))
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+///|
 fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
   let j = c.json
   // encode
@@ -782,37 +821,96 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
   // decode
   let dec : Array[Stmt] = []
   let slots : Array[String] = []
-  let seen : Array[String] = []
-  for f in sd.fields {
+  let slot_kind : Array[Int] = []
+  let seen_vars : Array[String] = []
+  let use_mask = sd.fields.length() <= 64
+  let mut req_mask : UInt64 = 0UL
+  let mut last_req = -1
+  let mut has_default = false
+  let mut need_mask = false
+  let mut fi = 0
+  while fi < sd.fields.length() {
+    let f = sd.fields[fi]
     c.origin = f.span
-    let s = dv_local(c, "f")
-    slots.push(s)
-    let is_opt = p_type_expr_is_option(f.ty)
-    let slot_ty = if is_opt { dv_rty(c, f.ty) } else { dv_ty(c, "Option", [dv_rty(c, f.ty)]) }
-    dec.push(dv_let(c, s, true, slot_ty, dv_id(c, "None")))
-    if is_opt {
-      let sn = dv_local(c, "seen")
-      seen.push(sn)
-      dec.push(dv_let(c, sn, true, TyMissing(dv_s(c)), EBool(false, dv_s(c))))
-    } else {
-      seen.push("")
+    let skip = dv_field_skip(f)
+    let dflt = match f.json {
+      Some(a) => a.default_expr
+      None => None
     }
+    if dflt is Some(_) {
+      has_default = true
+    }
+    let is_opt = p_type_expr_is_option(f.ty)
+    if skip {
+      slots.push("")
+      slot_kind.push(if is_opt { 1 } else { 0 })
+      seen_vars.push("")
+    } else if is_opt {
+      let s = dv_local(c, "f")
+      slots.push(s)
+      slot_kind.push(1)
+      dec.push(dv_let(c, s, true, dv_rty(c, f.ty), dv_id(c, "None")))
+      if use_mask {
+        need_mask = true
+        seen_vars.push("")
+      } else {
+        let sn = dv_local(c, "seen")
+        seen_vars.push(sn)
+        dec.push(dv_let(c, sn, true, TyMissing(dv_s(c)), EBool(false, dv_s(c))))
+      }
+    } else {
+      let s = dv_local(c, "f")
+      slots.push(s)
+      seen_vars.push("")
+      let zero = if use_mask { dv_json_prim_zero(c, f.ty) } else { None }
+      match zero {
+        Some(z) => {
+          slot_kind.push(2)
+          need_mask = true
+          if dflt is None {
+            req_mask = req_mask | (1UL << fi)
+            last_req = fi
+          }
+          dec.push(dv_let(c, s, true, dv_rty(c, f.ty), z))
+        }
+        None => {
+          slot_kind.push(0)
+          dec.push(dv_let(c, s, true, dv_ty(c, "Option", [dv_rty(c, f.ty)]), dv_id(c, "None")))
+        }
+      }
+    }
+    fi = fi + 1
   }
   c.origin = sd.derive_span
+  let seen_mask = if need_mask {
+    let sm = dv_local(c, "seen")
+    dec.push(dv_let(c, sm, true, dv_ty(c, "UInt64", []), dv_u64(c, 0UL)))
+    sm
+  } else {
+    ""
+  }
   dec.push(dv_x(c, dv_try(c, dv_m(c, dv_id(c, "r"), "begin_object", []))))
   let mut chain : Option[Expr] = Some(dv_block(c, [dv_x(c, dv_try(c, dv_m(c, dv_id(c, "r"), "skip_value", [])))]))
-  let mut fi = sd.fields.length() - 1
+  fi = sd.fields.length() - 1
   while fi >= 0 {
     let f = sd.fields[fi]
     if !dv_field_skip(f) {
       c.origin = f.span
       let key = dv_field_key(sd.json, f)
       let s = slots[fi]
+      let sk = slot_kind[fi]
       let br : Array[Stmt] = []
       let dup = [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "duplicate_key", [])]))]
-      if seen[fi].length() > 0 {
-        br.push(dv_x(c, dv_if(c, dv_id(c, seen[fi]), dup, None)))
-        br.push(dv_set(c, seen[fi], EBool(true, dv_s(c))))
+      if use_mask && (sk == 1 || sk == 2) {
+        let cond = dv_bin(c, "!=", dv_bin(c, "&", dv_id(c, seen_mask), dv_u64_bit(c, fi)), dv_u64(c, 0UL))
+        br.push(dv_x(c, dv_if(c, cond, dup, None)))
+        br.push(dv_set(c, seen_mask, dv_bin(c, "|", dv_id(c, seen_mask), dv_u64_bit(c, fi))))
+        let x = dv_local(c, "x")
+        dv_read_into(c, dv_rty(c, f.ty), x, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }), br)
+        br.push(dv_set(c, s, dv_id(c, x)))
+      } else if sk == 1 {
+        br.push(dv_x(c, dv_if(c, dv_id(c, seen_vars[fi]), dup, None)))
+        br.push(dv_set(c, seen_vars[fi], EBool(true, dv_s(c))))
         let x = dv_local(c, "x")
         dv_read_into(c, dv_rty(c, f.ty), x, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }), br)
         br.push(dv_set(c, s, dv_id(c, x)))
@@ -833,12 +931,39 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
     None => []
   }
   dec.push(SWhile(dv_try(c, dv_m(c, dv_id(c, "r"), "next_key", [])), loop_body, dv_s(c)))
+  let batch_req = use_mask && !has_default && req_mask != 0UL
+  if batch_req {
+    let cold : Array[Stmt] = []
+    fi = 0
+    while fi <= last_req {
+      let f = sd.fields[fi]
+      if !dv_field_skip(f) {
+        let sk = slot_kind[fi]
+        if sk == 2 || sk == 0 {
+          c.origin = f.span
+          let key = dv_field_key(sd.json, f)
+          let miss = [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "missing_key", [dv_str(c, key)])]))]
+          let cond = if sk == 2 {
+            dv_bin(c, "==", dv_bin(c, "&", dv_id(c, seen_mask), dv_u64_bit(c, fi)), dv_u64(c, 0UL))
+          } else {
+            EIs(dv_id(c, slots[fi]), dv_pvar(c, "", "None", [], false), dv_s(c))
+          }
+          cold.push(dv_x(c, dv_if(c, cond, miss, None)))
+        }
+      }
+      fi = fi + 1
+    }
+    c.origin = sd.derive_span
+    let req_cond = dv_bin(c, "!=", dv_bin(c, "&", dv_id(c, seen_mask), dv_u64(c, req_mask)), dv_u64(c, req_mask))
+    dec.push(dv_x(c, dv_if(c, req_cond, cold, None)))
+  }
   let inits : Array[FieldInit] = []
   fi = 0
   while fi < sd.fields.length() {
     let f = sd.fields[fi]
     c.origin = f.span
     let s = slots[fi]
+    let sk = slot_kind[fi]
     let skip = dv_field_skip(f)
     let key = dv_field_key(sd.json, f)
     let dflt = match f.json {
@@ -848,7 +973,7 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
     let missing = match dflt {
       Some(e) => dv_default_fn(c, f.name, f.ty, e)
       None =>
-      if seen[fi].length() > 0 {
+      if sk == 1 {
         dv_id(c, "None")
       } else {
         dv_block(c, [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "missing_key", [dv_str(c, key)])]))])
@@ -856,9 +981,23 @@ fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
     }
     let value = if skip {
       missing
-    } else if seen[fi].length() > 0 {
+    } else if sk == 2 {
+      if batch_req {
+        dv_id(c, s)
+      } else {
+        let cond = dv_bin(c, "!=", dv_bin(c, "&", dv_id(c, seen_mask), dv_u64_bit(c, fi)), dv_u64(c, 0UL))
+        dv_if(c, cond, [dv_x(c, dv_id(c, s))], Some(dv_block(c, [dv_x(c, missing)])))
+      }
+    } else if sk == 1 {
       match dflt {
-        Some(_) => dv_if(c, dv_id(c, seen[fi]), [dv_x(c, dv_id(c, s))], Some(dv_block(c, [dv_x(c, missing)])))
+        Some(_) => {
+          let cond = if use_mask {
+            dv_bin(c, "!=", dv_bin(c, "&", dv_id(c, seen_mask), dv_u64_bit(c, fi)), dv_u64(c, 0UL))
+          } else {
+            dv_id(c, seen_vars[fi])
+          }
+          dv_if(c, cond, [dv_x(c, dv_id(c, s))], Some(dv_block(c, [dv_x(c, missing)])))
+        }
         None => dv_id(c, s)
       }
     } else {

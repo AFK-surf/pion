@@ -787,6 +787,240 @@ if len(cases) > 1:
                 sys.stderr.write(f"FAIL: std/json e2e: {err}\n")
                 sys.exit(1)
 PYEOF
+  python3 - "$W/unbox_reg" <<'PYEOF' || fail "generate unbox_reg"
+import os, sys
+
+out = sys.argv[1]
+os.makedirs(os.path.join(out, "src"), exist_ok=True)
+with open(os.path.join(out, "pion.toml"), "w", newline="\n") as f:
+    f.write('[package]\nname = "unbox_reg"\nversion = "0.1.0"\n\n[dependencies]\njson = { std = true }\n')
+
+s64_fields = "\n".join(f"  f{i} : Int" for i in range(64))
+s64_inits = ", ".join(f"f{i}: {i}" for i in range(64))
+s64_no63 = ",".join(f'\\"f{i}\\":{i}' for i in range(63))
+s64_dup63 = s64_no63 + ',\\"f63\\":63,\\"f63\\":64'
+
+s65_fields = "\n".join(f"  f{i} : Int" for i in range(64)) + "\n  f64 : Option[String]"
+s65_inits = ", ".join(f"f{i}: {i}" for i in range(64)) + ', f64: Some("last")'
+s65_no63 = ",".join(f'\\"f{i}\\":{i}' for i in range(63))
+s65_dup64 = ",".join(f'\\"f{i}\\":{i}' for i in range(64)) + ',\\"f64\\":\\"a\\",\\"f64\\":\\"b\\"'
+
+src = f'''import "json"
+
+#derive(Json)
+pub struct OrderArrFirst {{
+  tags : Array[String]
+  n : Int
+  id : Int64
+  name : String
+  score : Double
+  ok : Bool
+  note : Option[String]
+}}
+
+#derive(Json)
+pub struct OrderPrimFirst {{
+  id : Int64
+  tags : Array[String]
+  name : String
+  score : Double
+  ok : Bool
+  note : Option[String]
+}}
+
+#derive(Json)
+pub struct AllTypes {{
+  a : Int
+  b : Int64
+  c : UInt
+  d : UInt64
+  e : Double
+  f : Bool
+  g : String
+  h : Option[String]
+  k : Array[String]
+}}
+
+#derive(Json)
+pub struct WithDefaults {{
+  #json(default = 7)
+  a : Int
+  #json(default = 8L)
+  b : Int64
+  #json(default = 9U)
+  c : UInt
+  #json(default = 10UL)
+  d : UInt64
+  #json(default = 1.5)
+  e : Double
+  #json(default = true)
+  f : Bool
+  #json(default = "def")
+  g : String
+  #json(default = Some("opt"))
+  h : Option[String]
+  req : Int
+}}
+
+#derive(Json)
+pub struct WithSkip {{
+  #json(skip, default = 42)
+  sk_i : Int
+  a : Int
+  #json(skip)
+  sk_opt : Option[String]
+  b : String
+}}
+
+#derive(Json)
+pub struct S64 {{
+{s64_fields}
+}}
+
+#derive(Json)
+pub struct S65 {{
+{s65_fields}
+}}
+
+fn check_missing[T](res : Result[T, json::DecodeError], key : String, label : String) -> Unit {{
+  match res {{
+    Ok(_) => panic("expected missing " + key + " in " + label)
+    Err(e) =>
+      if !(e.kind is Missing) || e.reason != "missing key `" + key + "`" {{
+        panic(label + ": got " + e.to_string())
+      }}
+  }}
+}}
+
+fn check_dup[T](res : Result[T, json::DecodeError], key : String, label : String) -> Unit {{
+  match res {{
+    Ok(_) => panic("expected dup " + key + " in " + label)
+    Err(e) =>
+      if !(e.kind is Duplicate) || e.reason != "duplicate key `" + key + "`" {{
+        panic(label + ": got " + e.to_string())
+      }}
+  }}
+}}
+
+pub fn main(world : World) -> Int {{
+  // 1) Missing-key declaration order (container before prim, prim before container)
+  let m1 : Result[OrderArrFirst, json::DecodeError] = json::from_str("{{}}")
+  check_missing(m1, "tags", "arr-first empty")
+  let m2 : Result[OrderArrFirst, json::DecodeError] = json::from_str("{{\\"tags\\":[]}}")
+  check_missing(m2, "n", "arr-first tags-only")
+  let m3 : Result[OrderArrFirst, json::DecodeError] = json::from_str("{{\\"n\\":1,\\"id\\":2,\\"name\\":\\"x\\",\\"score\\":1.5,\\"ok\\":true}}")
+  check_missing(m3, "tags", "arr-first missing tags")
+  let m4 : Result[OrderPrimFirst, json::DecodeError] = json::from_str("{{}}")
+  check_missing(m4, "id", "prim-first empty")
+  let m5 : Result[OrderPrimFirst, json::DecodeError] = json::from_str("{{\\"id\\":1,\\"name\\":\\"a\\",\\"score\\":0.5,\\"ok\\":false}}")
+  check_missing(m5, "tags", "prim-first missing tags")
+
+  // 2) Duplicate keys across all unboxed primitives, String, Option, Array
+  let base = "\\"a\\":1,\\"b\\":2,\\"c\\":3,\\"d\\":4,\\"e\\":1.5,\\"f\\":true,\\"g\\":\\"s\\",\\"h\\":\\"o\\",\\"k\\":[]"
+  let dup_cases : Array[(String, String)] = [
+    ("a", "{{" + base + ",\\"a\\":2}}"),
+    ("b", "{{" + base + ",\\"b\\":3}}"),
+    ("c", "{{" + base + ",\\"c\\":4}}"),
+    ("d", "{{" + base + ",\\"d\\":5}}"),
+    ("e", "{{" + base + ",\\"e\\":2.5}}"),
+    ("f", "{{" + base + ",\\"f\\":false}}"),
+    ("g", "{{" + base + ",\\"g\\":\\"t\\"}}"),
+    ("h", "{{" + base + ",\\"h\\":null}}"),
+    ("h", "{{\\"a\\":1,\\"b\\":2,\\"c\\":3,\\"d\\":4,\\"e\\":1.5,\\"f\\":true,\\"g\\":\\"s\\",\\"h\\":null,\\"h\\":\\"x\\",\\"k\\":[]}}"),
+    ("k", "{{" + base + ",\\"k\\":[]}}"),
+  ]
+  for pair in dup_cases {{
+    let r : Result[AllTypes, json::DecodeError] = json::from_str(pair.1)
+    check_dup(r, pair.0, "dup " + pair.0)
+  }}
+
+  // 3) #json(default = ...) vs explicit zero / empty / false / null
+  let d1 : Result[WithDefaults, json::DecodeError] = json::from_str("{{\\"req\\":1}}")
+  match d1 {{
+    Ok(v) => {{
+      if v.a != 7 || v.b != 8L || v.c != 9U || v.d != 10UL || v.e != 1.5 || !v.f || v.g != "def" || v.req != 1 {{
+        panic("defaults mismatch")
+      }}
+      match v.h {{
+        Some(s) => if s != "opt" {{ panic("default opt value") }}
+        None => panic("default opt None")
+      }}
+    }}
+    Err(e) => panic("d1 err: " + e.to_string())
+  }}
+  let d2 : Result[WithDefaults, json::DecodeError] = json::from_str(
+    "{{\\"a\\":0,\\"b\\":0,\\"c\\":0,\\"d\\":0,\\"e\\":0.0,\\"f\\":false,\\"g\\":\\"\\",\\"h\\":null,\\"req\\":0}}",
+  )
+  match d2 {{
+    Ok(v) => {{
+      if v.a != 0 || v.b != 0L || v.c != 0U || v.d != 0UL || v.e != 0.0 || v.f || v.g != "" || v.req != 0 {{
+        panic("explicit zero overwritten by default")
+      }}
+      if !(v.h is None) {{
+        panic("explicit null overwritten by default")
+      }}
+    }}
+    Err(e) => panic("d2 err: " + e.to_string())
+  }}
+  let d3 : Result[WithDefaults, json::DecodeError] = json::from_str("{{}}")
+  check_missing(d3, "req", "defaults missing req")
+
+  // 4) #json(skip) mixed with unboxed fields
+  let sk1 : Result[WithSkip, json::DecodeError] = json::from_str(
+    "{{\\"a\\":3,\\"b\\":\\"hi\\",\\"sk_i\\":999,\\"sk_opt\\":\\"nope\\"}}",
+  )
+  match sk1 {{
+    Ok(v) => {{
+      if v.sk_i != 42 || v.a != 3 || !(v.sk_opt is None) || v.b != "hi" {{
+        panic("skip mismatch")
+      }}
+    }}
+    Err(e) => panic("sk1 err: " + e.to_string())
+  }}
+  let sk2 : Result[WithSkip, json::DecodeError] = json::from_str("{{\\"a\\":3}}")
+  check_missing(sk2, "b", "skip missing b")
+  let sk3 : Result[WithSkip, json::DecodeError] = json::from_str("{{\\"a\\":3,\\"a\\":4,\\"b\\":\\"hi\\"}}")
+  check_dup(sk3, "a", "skip dup a")
+
+  // 5a) 64-field boundary (bit 63 = 1UL << 63)
+  let v64 = S64::{{ {s64_inits} }}
+  let t64 = json::to_string(v64)
+  let r64 : Result[S64, json::DecodeError] = json::from_str(t64)
+  match r64 {{
+    Ok(w) => if w.f0 != 0 || w.f63 != 63 || json::to_string(w) != t64 {{ panic("s64 roundtrip") }}
+    Err(e) => panic("s64 err: " + e.to_string())
+  }}
+  let m64 : Result[S64, json::DecodeError] = json::from_str("{{{s64_no63}}}")
+  check_missing(m64, "f63", "s64 missing f63")
+  let p64 : Result[S64, json::DecodeError] = json::from_str("{{{s64_dup63}}}")
+  check_dup(p64, "f63", "s64 dup f63")
+
+  // 5b) 65-field fallback (> 64 fields, no bitmask shift overflow)
+  let v65 = S65::{{ {s65_inits} }}
+  let t65 = json::to_string(v65)
+  let r65 : Result[S65, json::DecodeError] = json::from_str(t65)
+  match r65 {{
+    Ok(w) => if w.f0 != 0 || w.f63 != 63 || json::to_string(w) != t65 {{ panic("s65 roundtrip") }}
+    Err(e) => panic("s65 err: " + e.to_string())
+  }}
+  let m65 : Result[S65, json::DecodeError] = json::from_str("{{{s65_no63}}}")
+  check_missing(m65, "f63", "s65 missing f63")
+  let p65 : Result[S65, json::DecodeError] = json::from_str("{{{s65_dup64}}}")
+  check_dup(p65, "f64", "s65 dup f64")
+
+  io_println(world, "unbox_reg ok")
+  0
+}}
+'''
+with open(os.path.join(out, "src", "main.pion"), "w", newline="\n") as f:
+    f.write(src)
+PYEOF
+  "$PIONC" build -o "$W/unbox_reg.exe" "$W/unbox_reg" || fail "build unbox_reg"
+  [ "$(out_of "$W/unbox_reg.exe")" = "unbox_reg ok" ] || fail "run unbox_reg"
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build --target wasm32 -o "$W/unbox_reg.wasm" "$W/unbox_reg" || fail "build unbox_reg wasm32"
+    [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/unbox_reg.wasm")" = "unbox_reg ok" ] || fail "run unbox_reg wasm32"
+  fi
 else
   echo "NOTE: std/json e2e: python3 not found; skipping the type-shape / attribute matrix"
 fi
