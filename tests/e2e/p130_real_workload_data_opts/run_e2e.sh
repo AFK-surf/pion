@@ -127,7 +127,7 @@ for PROG in "$@"; do
       no_stderr "$PROG $MODE native" "$BASE.err"
     fi
     if [ "$RUN_WASM" = 1 ]; then
-      PION_NO_WASM_OPT=1 build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC"
+      (export PION_NO_WASM_OPT=1; build $FLAG --target wasm32 -o "$BASE.wasm" "$SRC")
       case "$PROG" in
         sparse | sparsecap) python3 -E "$DIR/check.py" wasm "$PROG" "$BASE.wasm" "$GEN" ;;
       esac

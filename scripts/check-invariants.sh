@@ -859,6 +859,122 @@ def trap_exec_self_test() -> list:
     return errs
 
 
+# 18. A shell function called with `VAR=val func` in the script's own shell: in POSIX
+# mode (macOS `/bin/sh` is bash 3.2 in POSIX mode) the assignment stays set after the
+# function returns, so every later command of the script silently runs with it.
+# Assignments before an external program (`VAR=1 "$PIONC" ...`), inside a `( ... )`
+# subshell, a command substitution, a string, a comment or a heredoc are not the leak.
+_SH_ASSIGN_CMD_POS = r"(?:^|[;&|{}()!]|\b(?:if|then|elif|else|do|while|until)\b)\s*"
+SH_FUNC_DEF_RE = re.compile(
+    r"(?:^|[;&|{}]|\b(?:then|do|else)\b)\s*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))"
+)
+SH_ENV_CALL_RE = re.compile(
+    _SH_ASSIGN_CMD_POS + r"((?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)+)([A-Za-z_][A-Za-z0-9_]*)(?=[\s;&|)]|$)"
+)
+
+
+def _sh_subshell_mask(code: list) -> list:
+    """For each top-level line, a bool per column: inside a `( ... )` subshell (the
+    parentheses of `f()` and of `case` patterns are not one)."""
+    masks = []
+    stack = []  # "sub", "paren" or "case"
+    for line in code:
+        mask = [False] * len(line)
+        j = 0
+        n = len(line)
+        while j < n:
+            c = line[j]
+            m = re.match(r"(case|esac)\b", line[j:]) if (j == 0 or not (line[j - 1].isalnum() or line[j - 1] in "_$-./")) else None
+            if m:
+                if m.group(1) == "case":
+                    stack.append("case")
+                else:
+                    while stack and stack[-1] != "case":
+                        stack.pop()
+                    if stack:
+                        stack.pop()
+                j += len(m.group(0))
+                continue
+            if c == "(":
+                before = line[:j].rstrip()
+                cmd_pos = before == "" or before[-1] in ";&|{(!" or re.search(r"\b(?:if|then|elif|else|do|while|until)$", before)
+                stack.append("sub" if cmd_pos else "paren")
+            elif c == ")":
+                if stack and stack[-1] in ("sub", "paren"):
+                    stack.pop()
+                # else: the `)` ending a `case` pattern
+            mask[j] = "sub" in stack
+            j += 1
+        masks.append(mask)
+    return masks
+
+
+def check_sh_func_env_leak(files: dict) -> list:
+    """`files`: repository path -> text of a `.sh` file. `VAR=val func` in the script's own
+    shell, where `func` is a shell function defined in the same file, is an error."""
+    errs = []
+    for path, text in sorted(files.items()):
+        code = [re.sub(r"\$\{[^}]*\}", lambda m: "_" * len(m.group(0)), l) for l in _sh_top_level_lines(text)]
+        funcs = set()
+        for l in code:
+            for m in SH_FUNC_DEF_RE.finditer(l):
+                funcs.add(m.group(1) or m.group(2))
+        if not funcs:
+            continue
+        masks = _sh_subshell_mask(code)
+        for k, l in enumerate(code, 1):
+            for m in SH_ENV_CALL_RE.finditer(l):
+                name = m.group(2)
+                if name not in funcs or masks[k - 1][m.start(1)]:
+                    continue
+                pre = " ".join(a.split("=", 1)[0] + "=..." for a in m.group(1).split())
+                errs.append(
+                    f"[sh-func-env-leak] {path}:{k}: `{pre} {name}` calls shell function `{name}` with an "
+                    f"assignment prefix, which POSIX sh (macOS /bin/sh) keeps set after `{name}` returns; write "
+                    f"`(export {pre}; {name} ...)`, pass it to the external command inside `{name}`, "
+                    f"or `{name} env {pre} cmd ...` when `{name}` runs its arguments"
+                )
+    return errs
+
+
+def sh_func_env_leak_self_test() -> list:
+    defs = "foo() {\n  \"$@\"\n}\nfunction bar {\n  :\n}\n"
+    good = {
+        "tests/e2e/ok/run_e2e.sh": (
+            defs
+            + "VAR=1 \"$PIONC\" build x\nVAR=1 cc -o a b\n(export VAR=1; foo)\n(VAR=1 foo)\n( cd d; VAR=1 foo a )\n"
+            + "(\n  VAR=1 foo\n  VAR=2 bar\n)\nfoo env VAR=1 bar\nVAR=1\nA=1 B=2\nX=$(VAR=1 foo)\nY=`VAR=1 foo`\n"
+            + "echo VAR=1 foo\necho \"VAR=1 foo\"\nsh -c 'VAR=1 foo'\n# VAR=1 foo\n"
+            + "cat > f <<EOF\nVAR=1 foo\nEOF\ncat <<'EOF'\nVAR=1 bar\nEOF\n"
+            + "case $x in\n  a) foo ;;\n  (b) bar ;;\nesac\nfoobar=1 food\nVAR=1 foox\n"
+            + "if [ \"$a\" != b ]; then foo; fi\n"
+        ),
+        "scripts/no-funcs.sh": "VAR=1 foo\nA=1 bar arg\n",
+    }
+    bad = {
+        "single var": "VAR=1 foo\n",
+        "multi var": "A=1 B=\"x y\" foo arg\n",
+        "if": "if VAR=1 foo; then :; fi\n",
+        "&&": "ok && VAR=1 foo\n",
+        "||": "ok || VAR=1 foo x\n",
+        "!": "! VAR=1 foo\n",
+        "{ group }": "{ VAR=1 bar; }\n",
+        "after subshell": "(cd d)\nVAR=\"$X\" foo\n",
+        "case arm": "case $x in\n  a) VAR=1 foo ;;\nesac\n",
+        "after case": "case $x in\n  a) : ;;\nesac\nVAR=${Y:-a b} foo\n",
+        "function keyword": "VAR=1 bar\n",
+    }
+    errs = []
+    got = check_sh_func_env_leak(good)
+    if got:
+        errs.append(f"sh func env leak self-test: false positive: {got}")
+    for label, text in bad.items():
+        for order, src in (("defined before", defs + text), ("defined after", text + defs)):
+            if not any("[sh-func-env-leak]" in e for e in check_sh_func_env_leak({"tests/x.sh": src})):
+                errs.append(f"sh func env leak self-test: not caught: {label} ({order})")
+    return errs
+
+
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
     errors: list[str] = []
 
@@ -1143,6 +1259,9 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         pass
     errors.extend(check_trap_exec(sh_files))
 
+    # 18. No `VAR=val func` assignment prefix that outlives a shell function call.
+    errors.extend(check_sh_func_env_leak(sh_files))
+
     # 16. ARM64 RC entry stubs: backend register set == runtime stubs.
     rc_src = {}
     for rel in (RC_STUB_EMIT, RC_STUB_RT):
@@ -1368,12 +1487,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test() + size_rows_self_test() + trap_exec_self_test() + sh_func_env_leak_self_test() + rc_stubs_self_test() + rc_stubs_x64_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 12 violations + tmp names: 5 violations + pionc build: 4 violations + size rows: 7 violations + trap exec: 5 violations + sh func env leak: 22 violations + rc stubs: 7 violations + rc stubs x64: 12 violations)")
     return 0
 
 

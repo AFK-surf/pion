@@ -164,7 +164,7 @@ if [ -n "$PREP_OUT" ]; then
   # One parallel multi-target build: the Windows executable the Windows jobs
   # run, plus (--warm-linux) every libc the Linux E2E links.
   RC=0
-  PION_ZIG="$ZIG" bounded "$PIONC" build --release --target "$TARGETS" --out-dir "$PREP_OUT/build" --json \
+  bounded env PION_ZIG="$ZIG" "$PIONC" build --release --target "$TARGETS" --out-dir "$PREP_OUT/build" --json \
     "$ROOT_DIR/tests/e2e/cross_toolchain/app" || RC=$?
   if [ "$RC" != 0 ]; then
     # A cache miss this run may not fill (pull request, or no time left):

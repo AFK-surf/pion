@@ -87,7 +87,7 @@ for MODE in dev release; do
     "$PIONC" build $FLAG --emit-obj "$BASE.o" "$DIR/scanners.pion"
     "$CC_BIN" -fsanitize=address "$BASE.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$BASE.asan"
     set +e
-    ASAN_OPTIONS="$ASAN_OPTS" run_bounded "$BASE.asan" > "$BASE.asan.out" 2> "$BASE.asan.err"
+    run_bounded env ASAN_OPTIONS="$ASAN_OPTS" "$BASE.asan" > "$BASE.asan.out" 2> "$BASE.asan.err"
     RC=$?
     set -e
     check "$MODE ASan" "$BASE.asan.out" "$BASE.asan.err" "$RC"

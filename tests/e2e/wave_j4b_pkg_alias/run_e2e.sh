@@ -617,7 +617,7 @@ EOF
 
 # Warm CAS before swap (check + native + wasm32)
 PION_CACHE_DIR="$SWAP_CAS" "$PIONC" check --json "$TMP_DIR/swap/app_ty" | grep -q '"ok":true'
-PION_CACHE_DIR="$SWAP_CAS" run_native_and_wasm "$TMP_DIR/swap/app_val" "swap_val=210" "swap_before"
+(export PION_CACHE_DIR="$SWAP_CAS"; run_native_and_wasm "$TMP_DIR/swap/app_val" "swap_val=210" "swap_before")
 
 # Swap j <-> k in mid/pion.toml
 wf > "$TMP_DIR/swap/mid/pion.toml" <<'EOF'
@@ -647,7 +647,7 @@ if [ "$SWAP_COLD_RC" -eq 0 ] || ! printf '%s' "$SWAP_COLD_OUT" | grep -q "E_TYPE
 fi
 
 # Hot CAS build (native + wasm32) on app_val MUST reflect swapped value (20 + 10*10 = 120)
-PION_CACHE_DIR="$SWAP_CAS" run_native_and_wasm "$TMP_DIR/swap/app_val" "swap_val=120" "swap_after"
+(export PION_CACHE_DIR="$SWAP_CAS"; run_native_and_wasm "$TMP_DIR/swap/app_val" "swap_val=120" "swap_after")
 echo "8. Upstream alias swap CAS invalidation (check + native + wasm32) -> OK"
 
 # ============================================================================
