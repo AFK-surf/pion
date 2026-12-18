@@ -2783,29 +2783,41 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
  * stores + the retains of borrowed slots at every small struct / tuple / enum /
  * Option / Result / dyn box and escaping closure (fn + 0..4 captures) site.
  * meta = tag | drop_mask << 4 | rc_mask << 9 (see pion_rt.h).
- * pion_box<n> is written as a leaf: with no borrowed slot (meta < 512), one
- * thread and a free slot of its constant size class, it pops and fills it in
- * place; anything else tail-calls the cold pion_box<n>_slow (same arguments),
- * which allocates through pion_alloc_uninit and retains the borrowed slots.
- * A call in the fast path would make every pion_box<n> save callee-saved
- * registers on each allocation.
- * For n = 2..5, pion_box<n>_r is the same body with meta last, so that the
- * pion_box<n>_m<hex> entry stubs below only load meta into the register after
- * the slots and branch to it; both share the cold pion_box<n>_slow_r. */
-#define PION_BOX_SLOW(n) \
-    uint32_t m = (1u << (n)) - 1u, dm = (meta >> 4) & m, rc = (meta >> 9) & m; \
-    uint64_t *p = (uint64_t *)pion_alloc_uninit(8u * (n), \
-        (uint16_t)((meta & 15u) | (dm ? PION_FLAG_DROP_MASK : 0u)), (PionDropFn)(uintptr_t)dm)
-#define PION_BOX_SLOW_END \
-    if (rc) pion_rc_inc_mask(p, rc); \
-    return p
+ * pion_box1 and pion_box<n>_r (n = 2..5, meta last: what the compiler calls,
+ * and what the pion_box<n>_m<hex> entry stubs below branch to after loading
+ * meta) are written as leaves: with no borrowed slot (meta < 512), one thread
+ * and a free slot of their constant size class, they pop and fill it in place;
+ * anything else tail-calls the one cold pion_box_slow_n with the slots still in
+ * their argument registers. A call in the fast path would make every
+ * constructor save callee-saved registers on each allocation.
+ * pion_box2..5 (meta first) only forward to pion_box<n>_r: the compiler no
+ * longer calls them (SPEC.md §4.2). */
+
+/* The one slow body: allocates through pion_alloc_uninit, stores the first n
+ * slots (the others are ignored) and retains the borrowed ones;
+ * nmeta = n << 16 | meta (meta < 2^14). */
+static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box_slow_n(uint64_t v0, uint64_t v1, uint64_t v2,
+                                                                  uint64_t v3, uint64_t v4, uint32_t nmeta) {
+    uint32_t n = nmeta >> 16, m = (1u << n) - 1u, dm = (nmeta >> 4) & m, rc = (nmeta >> 9) & m;
+    uint64_t *p = (uint64_t *)pion_alloc_uninit(8u * n,
+        (uint16_t)((nmeta & 15u) | (dm ? PION_FLAG_DROP_MASK : 0u)), (PionDropFn)(uintptr_t)dm);
+    p[0] = v0;
+    if (n > 1u) p[1] = v1;
+    if (n > 2u) p[2] = v2;
+    if (n > 3u) p[3] = v3;
+    if (n > 4u) p[4] = v4;
+    if (rc) pion_rc_inc_mask(p, rc);
+    return p;
+}
+
 #if PION_USE_SLAB && !defined(PION_PROF)
-#define PION_BOX_FAST(n, slow, ...) \
+#define PION_BOX_BODY(n, STORES, v0, v1, v2, v3, v4) \
     uint32_t cls = pion_slab_cls_for(sizeof(PionHeader) + 8u * (n)); \
     if (__builtin_expect(meta >= 512u || atomic_load_explicit(&g_pion_mt, memory_order_relaxed) != 0, 0)) \
-        return slow(__VA_ARGS__); \
+        return pion_box_slow_n(v0, v1, v2, v3, v4, (uint32_t)(n) << 16 | meta); \
     PionHeader *hdr = (PionHeader *)g_main_slab.local_free[cls]; \
-    if (__builtin_expect(hdr == NULL, 0)) return slow(__VA_ARGS__); \
+    if (__builtin_expect(hdr == NULL, 0)) \
+        return pion_box_slow_n(v0, v1, v2, v3, v4, (uint32_t)(n) << 16 | meta); \
     g_main_slab.local_free[cls] = pion_slab_get_next(hdr); \
     uint32_t dm = (meta >> 4) & ((1u << (n)) - 1u); \
     hdr->owner_tid = 1u; \
@@ -2814,12 +2826,13 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
     hdr->type_tag = (uint16_t)(meta & 15u); \
     hdr->flags = (uint16_t)(PION_FLAG_SLAB | (cls << PION_FLAG_SLAB_CLS_SHIFT) | (dm ? PION_FLAG_DROP_MASK : 0u)); \
     hdr->drop_fn = (PionDropFn)(uintptr_t)dm; \
-    uint64_t *p = (uint64_t *)(void *)(hdr + 1)
-#define PION_BOX_FAST_END return p
+    uint64_t *p = (uint64_t *)(void *)(hdr + 1); \
+    STORES; \
+    return p
 #else
-/* No ST slab (ASan, PION_TEST_NO_SLAB) or profiling: the slow body itself. */
-#define PION_BOX_FAST(n, slow, ...) (void)slow; PION_BOX_SLOW(n)
-#define PION_BOX_FAST_END PION_BOX_SLOW_END
+/* No ST slab (ASan, PION_TEST_NO_SLAB) or profiling: the slow path itself. */
+#define PION_BOX_BODY(n, STORES, v0, v1, v2, v3, v4) \
+    return pion_box_slow_n(v0, v1, v2, v3, v4, (uint32_t)(n) << 16 | meta)
 #endif
 
 /* Targets of the pion_box<n>_m<hex> stubs: external (so they keep their names
@@ -2828,109 +2841,55 @@ PION_NOINLINE PION_HOT void pion_rc_dec_mask(void *base, uint64_t mask) {
  * program would carry them. */
 #define PION_BOX_ENTRY PION_HIDDEN PION_NOINLINE
 
-static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box1_slow(uint32_t meta, uint64_t v0) {
-    PION_BOX_SLOW(1);
-    p[0] = v0;
-    PION_BOX_SLOW_END;
-}
-
-PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box2_slow_r(uint64_t v0, uint64_t v1, uint32_t meta) {
-    PION_BOX_SLOW(2);
-    p[0] = v0; p[1] = v1;
-    PION_BOX_SLOW_END;
-}
-
-PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box3_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
-                                                             uint32_t meta) {
-    PION_BOX_SLOW(3);
-    p[0] = v0; p[1] = v1; p[2] = v2;
-    PION_BOX_SLOW_END;
-}
-
-PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box4_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
-                                                             uint64_t v3, uint32_t meta) {
-    PION_BOX_SLOW(4);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
-    PION_BOX_SLOW_END;
-}
-
-PION_BOX_ENTRY PION_COLD PION_MINSIZE void *pion_box5_slow_r(uint64_t v0, uint64_t v1, uint64_t v2,
-                                                             uint64_t v3, uint64_t v4, uint32_t meta) {
-    PION_BOX_SLOW(5);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
-    PION_BOX_SLOW_END;
-}
-
 PION_NOINLINE PION_HOT void *pion_box1(uint32_t meta, uint64_t v0) {
-    PION_BOX_FAST(1, pion_box1_slow, meta, v0);
-    p[0] = v0;
-    PION_BOX_FAST_END;
+    PION_BOX_BODY(1, p[0] = v0, v0, 0u, 0u, 0u, 0u);
 }
 
 PION_BOX_ENTRY PION_HOT void *pion_box2_r(uint64_t v0, uint64_t v1, uint32_t meta) {
-    PION_BOX_FAST(2, pion_box2_slow_r, v0, v1, meta);
-    p[0] = v0; p[1] = v1;
-    PION_BOX_FAST_END;
+    PION_BOX_BODY(2, p[0] = v0; p[1] = v1, v0, v1, 0u, 0u, 0u);
 }
 
 PION_BOX_ENTRY PION_HOT void *pion_box3_r(uint64_t v0, uint64_t v1, uint64_t v2, uint32_t meta) {
-    PION_BOX_FAST(3, pion_box3_slow_r, v0, v1, v2, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2;
-    PION_BOX_FAST_END;
+    PION_BOX_BODY(3, p[0] = v0; p[1] = v1; p[2] = v2, v0, v1, v2, 0u, 0u);
 }
 
 PION_BOX_ENTRY PION_HOT void *pion_box4_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint32_t meta) {
-    PION_BOX_FAST(4, pion_box4_slow_r, v0, v1, v2, v3, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
-    PION_BOX_FAST_END;
+    PION_BOX_BODY(4, p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3, v0, v1, v2, v3, 0u);
 }
 
 PION_BOX_ENTRY PION_HOT void *pion_box5_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4,
                                           uint32_t meta) {
-    PION_BOX_FAST(5, pion_box5_slow_r, v0, v1, v2, v3, v4, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
-    PION_BOX_FAST_END;
+    PION_BOX_BODY(5, p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4, v0, v1, v2, v3, v4);
 }
 
-/* The generic entries keep their own copy of the fast path (no forwarding hop
- * to pion_box<n>_r) for the calls whose meta has no stub; the slow path is
- * shared. */
-PION_NOINLINE PION_HOT void *pion_box2(uint32_t meta, uint64_t v0, uint64_t v1) {
-    PION_BOX_FAST(2, pion_box2_slow_r, v0, v1, meta);
-    p[0] = v0; p[1] = v1;
-    PION_BOX_FAST_END;
+/* C ABI / older-compiler entries (meta first): a register shuffle and a tail
+ * branch to pion_box<n>_r. */
+PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box2(uint32_t meta, uint64_t v0, uint64_t v1) {
+    return pion_box2_r(v0, v1, meta);
 }
 
-PION_NOINLINE PION_HOT void *pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2) {
-    PION_BOX_FAST(3, pion_box3_slow_r, v0, v1, v2, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2;
-    PION_BOX_FAST_END;
+PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2) {
+    return pion_box3_r(v0, v1, v2, meta);
 }
 
-PION_NOINLINE PION_HOT void *pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3) {
-    PION_BOX_FAST(4, pion_box4_slow_r, v0, v1, v2, v3, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
-    PION_BOX_FAST_END;
+PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2,
+                                                     uint64_t v3) {
+    return pion_box4_r(v0, v1, v2, v3, meta);
 }
 
-PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
-                                       uint64_t v4) {
-    PION_BOX_FAST(5, pion_box5_slow_r, v0, v1, v2, v3, v4, meta);
-    p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3; p[4] = v4;
-    PION_BOX_FAST_END;
+PION_NOINLINE PION_COLD PION_MINSIZE void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2,
+                                                     uint64_t v3, uint64_t v4) {
+    return pion_box5_r(v0, v1, v2, v3, v4, meta);
 }
-#undef PION_BOX_SLOW
-#undef PION_BOX_SLOW_END
-#undef PION_BOX_FAST
-#undef PION_BOX_FAST_END
+#undef PION_BOX_BODY
 #undef PION_BOX_ENTRY
 
 /* Constant-meta entry stubs pion_box<n>_m<hex> (SPEC.md §4.2): the compiler
- * calls one in place of pion_box<n>(w <meta>, ...) for the 16 (n, meta) pairs
+ * calls one in place of pion_box<n>_r(..., w <meta>) for the 16 (n, meta) pairs
  * below (compiler/src/core/qbe_p2.pion, qbe_box_spec_sym), which saves the
  * meta load and one argument register at each call site. A stub loads meta
- * into the register after the slots and branches to pion_box<n>_r, or straight
- * to pion_box<n>_slow_r when meta has a borrowed slot (meta >= 512). Each stub
+ * into the register after the slots and branches to pion_box<n>_r, whose
+ * first test sends a borrowed slot (meta >= 512) to the slow path. Each stub
  * is its own section (ELF, COFF) or atom (Mach-O), so a program links only
  * the ones it calls. X(n, hex, meta, target, meta register on arm64 / x86_64
  * ELF / Win64 when in a register). */
@@ -2941,16 +2900,16 @@ PION_NOINLINE PION_HOT void *pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, 
     X(2, 0014, 20u, pion_box2_r, w2, edx, r8d) \
     X(2, 0025, 37u, pion_box2_r, w2, edx, r8d) \
     X(2, 0034, 52u, pion_box2_r, w2, edx, r8d) \
-    X(2, 0426, 1062u, pion_box2_slow_r, w2, edx, r8d) \
+    X(2, 0426, 1062u, pion_box2_r, w2, edx, r8d) \
     X(3, 0045, 69u, pion_box3_r, w3, ecx, r9d) \
     X(3, 0065, 101u, pion_box3_r, w3, ecx, r9d) \
     X(3, 0074, 116u, pion_box3_r, w3, ecx, r9d) \
-    X(3, 0c66, 3174u, pion_box3_slow_r, w3, ecx, r9d) \
+    X(3, 0c66, 3174u, pion_box3_r, w3, ecx, r9d) \
     X(4, 0004, 4u, pion_box4_r, w4, r8d, -) \
     X(4, 00e5, 229u, pion_box4_r, w4, r8d, -) \
-    X(4, 1ce6, 7398u, pion_box4_slow_r, w4, r8d, -) \
+    X(4, 1ce6, 7398u, pion_box4_r, w4, r8d, -) \
     X(5, 01e5, 485u, pion_box5_r, w5, r9d, -) \
-    X(5, 3de6, 15846u, pion_box5_slow_r, w5, r9d, -)
+    X(5, 3de6, 15846u, pion_box5_r, w5, r9d, -)
 #define PION_BOX_ARGS2 v0, v1
 #define PION_BOX_ARGS3 v0, v1, v2
 #define PION_BOX_ARGS4 v0, v1, v2, v3

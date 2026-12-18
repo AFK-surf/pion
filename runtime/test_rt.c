@@ -282,7 +282,7 @@ static void test_box_ctors(void) {
 }
 
 /* Constant-meta entries pion_box<n>_m<hex> (SPEC.md §4.2): each equals
- * pion_box<n>(0x<hex>, ...). Slots in the drop or retain mask get a fresh RC
+ * pion_box<n>(0x<hex>, ...) and pion_box<n>_r(..., 0x<hex>). Slots in the drop or retain mask get a fresh RC
  * node, the others a scalar; the borrowed ones must be retained once, the
  * owned ones released by the box's drop. "st" runs the slab fast path
  * (meta < 512), "mt" the slow path of every entry. */
@@ -325,7 +325,18 @@ static void box_spec_verify(int n, uint32_t meta, const uint64_t *v, uint64_t *o
         box_spec_verify(n, meta, v, (uint64_t *)pion_box##n##_m##hex(TEST_BOX_ARGS##n)); \
         box_spec_prep(n, meta, v); \
         box_spec_verify(n, meta, v, (uint64_t *)pion_box##n(meta, TEST_BOX_ARGS##n)); \
+        box_spec_prep(n, meta, v); \
+        box_spec_verify(n, meta, v, (uint64_t *)pion_box##n##_r(TEST_BOX_ARGS##n, meta)); \
         count++; \
+    } while (0)
+/* The meta-last entry the compiler calls for metas without a stub. */
+#define TEST_BOX_R(n, meta) do { \
+        uint64_t v[5]; \
+        box_spec_prep(n, meta, v); \
+        box_spec_verify(n, meta, v, (uint64_t *)pion_box##n##_r(TEST_BOX_ARGS##n, meta)); \
+        box_spec_prep(n, meta, v); \
+        box_spec_verify(n, meta, v, (uint64_t *)pion_box##n(meta, TEST_BOX_ARGS##n)); \
+        count_r++; \
     } while (0)
 
 static void test_box_spec_stubs(const char *phase) {
@@ -350,11 +361,31 @@ static void test_box_spec_stubs(const char *phase) {
         TEST_BOX_SPEC(5, 3de6, 0x3de6u);
     }
     assert(count == 48);
-    /* 2 boxes per entry per round; every RC slot node dropped exactly once. */
-    assert(atomic_load(&g_drop_count) == 3 * 2 * (0 + 0 + 0 + 1 + 1 + 2 + 1 + 1 + 2 + 3 + 2 + 0 + 3 + 3 + 4 + 4));
-    printf("[PASS] box_spec_stubs (%s, 16 entries)\n", phase);
+    /* 3 boxes per entry per round; every RC slot node dropped exactly once. */
+    assert(atomic_load(&g_drop_count) == 3 * 3 * (0 + 0 + 0 + 1 + 1 + 2 + 1 + 1 + 2 + 3 + 2 + 0 + 3 + 3 + 4 + 4));
+    /* Metas without a stub through pion_box<n>_r (and the pion_box<n> forwarder):
+     * owned slots on the fast path (meta < 512), every slot borrowed on the slow
+     * path, and the widest masks. */
+    atomic_store(&g_drop_count, 0);
+    int count_r = 0;
+    for (int round = 0; round < 3; round++) {
+        TEST_BOX_R(2, 0x0016u);
+        TEST_BOX_R(2, 0x0634u);
+        TEST_BOX_R(3, 0x0075u);
+        TEST_BOX_R(3, 0x0e75u);
+        TEST_BOX_R(4, 0x00f4u);
+        TEST_BOX_R(4, 0x1ef4u);
+        TEST_BOX_R(4, 0x0a54u);
+        TEST_BOX_R(5, 0x01f4u);
+        TEST_BOX_R(5, 0x3ff6u);
+        TEST_BOX_R(5, 0x2b56u);
+    }
+    assert(count_r == 30);
+    assert(atomic_load(&g_drop_count) == 3 * 2 * (1 + 2 + 3 + 3 + 4 + 4 + 2 + 5 + 5 + 3));
+    printf("[PASS] box_spec_stubs (%s, 16 entries, 10 _r metas)\n", phase);
 }
 #undef TEST_BOX_SPEC
+#undef TEST_BOX_R
 
 static void box_mt_worker(void *env) {
     for (int i = 0; i < 1000; i++) {

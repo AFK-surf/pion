@@ -181,6 +181,12 @@ void*    pion_box2(uint32_t meta, uint64_t v0, uint64_t v1);
 void*    pion_box3(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2);
 void*    pion_box4(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3);
 void*    pion_box5(uint32_t meta, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4);
+/* The same with meta last (runtime-internal, what the compiler calls for
+ * n = 2..5 slots without a constant-meta entry; pion_box<n> forwards here). */
+PION_HIDDEN void* pion_box2_r(uint64_t v0, uint64_t v1, uint32_t meta);
+PION_HIDDEN void* pion_box3_r(uint64_t v0, uint64_t v1, uint64_t v2, uint32_t meta);
+PION_HIDDEN void* pion_box4_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint32_t meta);
+PION_HIDDEN void* pion_box5_r(uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4, uint32_t meta);
 /* Constant-meta entries (SPEC.md §4.2): pion_box<n>_m<hex>(v0, ...) is
  * pion_box<n>(0x<hex>, v0, ...) for the 16 (n, meta) pairs the compiler
  * calls them for (qbe_box_spec_sym in compiler/src/core/qbe_p2.pion). */

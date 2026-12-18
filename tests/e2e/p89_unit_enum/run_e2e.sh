@@ -1389,13 +1389,13 @@ assert "$pion_drop_struct_" not in ssa, "unexpected $pion_drop_struct_*"
 assert "$pion_drop_slots_" not in ssa, "unexpected $pion_drop_slots_*"
 assert "$pion_drop_enum_" not in ssa, "unexpected $pion_drop_enum_*"
 # `$pion_alloc_uninit(w size, w tag_flags, l drop)` or its compact constructor
-# `$pion_box<size / 8>(w tag | drop << 4 | retains << 9, ...)` or its constant-meta
-# entry `$pion_box<size / 8>_m<hex>(...)`.
+# `$pion_box<size / 8>(w tag | drop << 4 | retains << 9, ...)`, its constant-meta
+# entry `$pion_box<size / 8>_m<hex>(...)` or its meta-last entry `$pion_box<size / 8>_r(..., w meta)`.
 def has_alloc(size, tag_flags, drop):
     if f"$pion_alloc_uninit(w {size}, w {tag_flags}, l {drop})" in ssa:
         return True
     want = (tag_flags & 15) | ((drop if tag_flags & 4096 else 0) << 4)
-    metas = [int(d) if d else int(h, 16) for d, h in re.findall(rf"\$pion_box{size // 8}(?:\(w (\d+)|_m([0-9a-f]{{4}})\()", ssa)]
+    metas = [int(d or r) if (d or r) else int(h, 16) for d, h, r in re.findall(rf"\$pion_box{size // 8}(?:\(w (\d+)|_m([0-9a-f]{{4}})\(|_r\([^)\n]*, w (\d+)\))", ssa)]
     return any(m % 512 == want for m in metas)
 assert has_alloc(24, 5, 0), "Rect(i, k) must allocate with drop_fn 0"
 assert has_alloc(16, 4100, 3), "Pair must use DROP_MASK 3"
