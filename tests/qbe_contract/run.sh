@@ -475,3 +475,183 @@ EOF
 "$CC_BIN" -O2 "$TMP/crr_main.c" "$TMP/crr_host.o" -o "$TMP/crr_run_obj"
 "$TMP/crr_run_obj"
 echo "[PASS] const_reg_reuse: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + host run (sym/cfg/imm64/backedge/call-clobber)"
+
+# Shared jump-table cross-target replicatedispatch (jtbl_owner):
+# verify across amd64_sysv, amd64_win, arm64, arm64_apple under -K (text + --obj):
+#   - rd_pos_loop: 5 indirect branches sharing 1 jump table (all lea/adr target same label)
+#   - rd_pos_dead_owner: original owner unreachable -> promoted clone owns the 1 table (3 branches, 1 table)
+#   - rd_neg_bigtbl / rd_neg_call: not replicated (1 branch, 1 table)
+#   - rd_far_arm64: >1 MiB function on arm64/arm64_apple cleanly falls back to far=1 (text + --obj)
+#   - host native execution (text + --obj) matches C reference.
+SRD="$DIR/shared_replicatedispatch.ssa"
+for t in amd64_sysv amd64_win arm64 arm64_apple; do
+  "$QBE" -K -t "$t" -o "$TMP/srd_$t.s" "$SRD"
+  "$QBE" -K -t "$t" --obj -o "$TMP/srd_$t.o" "$SRD"
+  python3 - "$TMP/srd_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+fns = {}
+for m in re.finditer(r'^_?(rd_(?:pos|neg)_[a-z0-9_]+):\n(.*?)^/\* end function (\S+) \*/$', txt, re.M | re.S):
+    if m[1] == m[3]:
+        fns[m[1]] = m[2]
+
+br_re = re.compile(r'^\tjmpq \*%\w+$' if targ.startswith("amd64") else r'^\tbr\tx\d+$', re.M)
+jt_def_re = re.compile(r'^(\.?Ljt\d+):$', re.M)
+jt_ref_re = re.compile(r'\bleaq\s+(\.?Ljt\d+)\(%rip\)' if targ.startswith("amd64") else r'\badr\s+x\d+,\s*(\.?Ljt\d+)')
+
+want = {
+    "rd_pos_loop":       (5, 1),
+    "rd_pos_dead_owner": (3, 1),
+    "rd_neg_bigtbl":     (1, 1),
+    "rd_neg_call":       (1, 1),
+}
+for name, (want_br, want_jt) in want.items():
+    body = fns.get(name)
+    if body is None:
+        sys.stderr.write(f"FAIL: shared_replicatedispatch ({targ}) missing {name}\n")
+        sys.exit(1)
+    got_br = len(br_re.findall(body))
+    jt_defs = jt_def_re.findall(body)
+    jt_refs = jt_ref_re.findall(body)
+    if got_br != want_br or len(jt_defs) != want_jt or len(jt_refs) != want_br or set(jt_refs) != set(jt_defs):
+        sys.stderr.write(
+            f"FAIL: shared_replicatedispatch ({targ}) {name}: br={got_br} (want {want_br}), "
+            f"jt_defs={jt_defs} (want {want_jt}), jt_refs={jt_refs}\n"
+        )
+        sys.exit(1)
+PY
+done
+# ARM64 far=1 (> 1 MiB) fallback with replicatedispatch
+python3 - "$TMP/rd_far_arm64.ssa" <<'PY'
+import sys
+lines = [
+    "export function w $rd_far_arm64(l %src, l %sink, w %n, w %acc) {",
+    "@start",
+    "\t%i =w copy 0",
+    "\tjmp @check",
+    "@check",
+    "\t%test =w csltw %i, %n",
+    "\tjnz %test, @dispatch, @exit",
+    "@dispatch",
+    "\t%ix =l extsw %i",
+    "\t%off =l mul %ix, 4",
+    "\t%ptr =l add %src, %off",
+    "\t%op =w loadw %ptr",
+    "\t%i =w add %i, 1",
+    "\tjtbl %op, @fallback, @a, @b, @a, @c",
+    "@a",
+    "\t%acc =w add %acc, %op",
+    "\tjmp @check",
+    "@b",
+    "\t%acc =w mul %acc, 17",
+    "\tjmp @check",
+    "@c",
+    "\t%acc =w xor %acc, 123",
+    "\tjmp @check",
+    "@fallback",
+    "\t%acc =w sub %acc, %op",
+]
+pad_c = 0x123456789abcdef1
+for k in range(58000):
+    pad_c = (pad_c * 6364136223846793005 + 1442695040888963407) & 0xffffffffffffffff
+    lines.append(f"\tstorel {pad_c}, %sink")
+lines += [
+    "\tjmp @check",
+    "@exit",
+    "\tret %acc",
+    "}",
+]
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+for t in arm64 arm64_apple; do
+  "$QBE" -K -t "$t" -o "$TMP/rd_far_$t.s" "$TMP/rd_far_arm64.ssa"
+  "$QBE" -K -t "$t" --obj -o "$TMP/rd_far_$t.o" "$TMP/rd_far_arm64.ssa"
+  python3 - "$TMP/rd_far_$t.s" "$t" <<'PY'
+import re, sys
+path, targ = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+brs = len(re.findall(r'^\tbr\tx17$', txt, re.M))
+jts = len(re.findall(r'^\.?Ljt\d+:$', txt, re.M))
+bccs = len(re.findall(r'^\tbcc\t1f$', txt, re.M))
+if brs != 5 or jts != 5 or bccs != 5:
+    sys.stderr.write(f"FAIL: rd_far_arm64 ({targ}): br={brs} jt={jts} bcc={bccs}, want 5/5/5\n")
+    sys.exit(1)
+PY
+done
+cat > "$TMP/srd_main.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+int32_t rd_opaque(int32_t x) { (void)x; return 0; }
+
+extern int32_t rd_pos_loop(const int32_t *src, int32_t n, int32_t acc);
+extern int32_t rd_pos_dead_owner(const int32_t *src, int32_t n, int32_t acc);
+extern int32_t rd_neg_bigtbl(const int32_t *src, int32_t n, int32_t acc);
+extern int32_t rd_neg_call(const int32_t *src, int32_t n, int32_t acc);
+
+static int32_t ref_loop(const int32_t *src, int32_t n, int32_t acc) {
+	uint32_t a = (uint32_t)acc;
+	for (int32_t i = 0; i < n; i++) {
+		uint32_t op = (uint32_t)src[i];
+		switch (op) {
+		case 0: case 2: a += op; break;
+		case 1: a *= 17u; break;
+		case 3: a ^= 123u; break;
+		default: a -= op; break;
+		}
+	}
+	return (int32_t)a;
+}
+
+static int32_t ref_dead_owner(const int32_t *src, int32_t n, int32_t acc) {
+	uint32_t a = (uint32_t)acc;
+	for (int32_t i = 0; ; i++) {
+		uint32_t sel = a & 3u;
+		if (sel == 0u) a += 1u;
+		else if (sel == 1u) a *= 3u;
+		else a ^= 7u;
+		if (i >= n) break;
+		uint32_t op = (uint32_t)src[i];
+		switch (op) {
+		case 0: a += op; break;
+		case 1: a *= 5u; break;
+		case 2: a ^= 11u; break;
+		default: a -= op; break;
+		}
+	}
+	return (int32_t)a;
+}
+
+int main(void) {
+	const int32_t ops[12] = {0, 1, 2, 3, 4, -1, 32, 0, 1, 3, 2, 99};
+	for (int32_t n = 0; n <= 12; n++) {
+		int32_t w_loop = ref_loop(ops, n, 42);
+		int32_t w_dead = ref_dead_owner(ops, n, 42);
+		if (rd_pos_loop(ops, n, 42) != w_loop) {
+			fprintf(stderr, "rd_pos_loop(n=%d) mismatch\n", n);
+			return 1;
+		}
+		if (rd_pos_dead_owner(ops, n, 42) != w_dead) {
+			fprintf(stderr, "rd_pos_dead_owner(n=%d) mismatch\n", n);
+			return 1;
+		}
+		if (rd_neg_bigtbl(ops, n, 42) != w_loop) {
+			fprintf(stderr, "rd_neg_bigtbl(n=%d) mismatch\n", n);
+			return 1;
+		}
+		if (rd_neg_call(ops, n, 42) != w_loop) {
+			fprintf(stderr, "rd_neg_call(n=%d) mismatch\n", n);
+			return 1;
+		}
+	}
+	return 0;
+}
+EOF
+"$QBE" -K -o "$TMP/srd_host.s" "$SRD"
+"$CC_BIN" -O2 "$TMP/srd_main.c" "$TMP/srd_host.s" -o "$TMP/srd_run"
+"$TMP/srd_run"
+"$QBE" -K --obj -o "$TMP/srd_host.o" "$SRD"
+"$CC_BIN" -O2 "$TMP/srd_main.c" "$TMP/srd_host.o" -o "$TMP/srd_run_obj"
+"$TMP/srd_run_obj"
+echo "[PASS] shared_replicatedispatch: amd64_sysv/amd64_win/arm64/arm64_apple (-K, text + --obj) + dead-owner promotion + arm64 far=1 + host run"

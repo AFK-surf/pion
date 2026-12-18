@@ -384,6 +384,13 @@ chkjmp(Fn *fn, Blk *b)
 		if (bank(b->jmp.arg.val) != 0)
 			fail(fn, b, 0, "jump operand is not an integer register");
 	}
+	if (b->jtbl_owner) {
+		Blk *o = b->jtbl_owner;
+		if (j != Jjtbl || o == b || o->jtbl_owner
+		|| o->jmp.type != Jjtbl || o->njtbl != b->njtbl || o->jtbl != b->jtbl
+		|| o->id >= fn->nblk || fn->rpo[o->id] != o)
+			fail(fn, b, 0, "invalid jtbl_owner");
+	}
 }
 
 void

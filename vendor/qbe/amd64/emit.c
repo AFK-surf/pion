@@ -1006,7 +1006,7 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 static void
 emitjtbl(Blk *b, int id0, E *e, int emit_table)
 {
-	int jtid = id0 + b->id;
+	int jtid = id0 + ((emit_table || !b->jtbl_owner) ? b->id : b->jtbl_owner->id);
 	FILE *f = e->f;
 	char *idx_reg, *address_index = rname[R10][SLong];
 	uint32_t jk;
@@ -1212,7 +1212,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			}
 			break;
 		case Jjtbl:
-			emitjtbl(b, id0, e, 1);
+			emitjtbl(b, id0, e, !b->jtbl_owner);
 			break;
 		default:
 			c = b->jmp.type - Jjf;
@@ -1503,7 +1503,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 			}
 			break;
 		case Jjtbl:
-			emitjtbl(b, id0, e, 1);
+			emitjtbl(b, id0, e, !b->jtbl_owner);
 			break;
 		default:
 			c = b->jmp.type - Jjf;

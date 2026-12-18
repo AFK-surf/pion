@@ -263,6 +263,7 @@ struct Blk {
 	Blk *s2;
 	Blk **jtbl;
 	uint32_t njtbl;
+	Blk *jtbl_owner;
 	Blk *link;
 
 	uint id;
