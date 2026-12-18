@@ -296,6 +296,12 @@ else
   echo "FAIL: unsupported Linux arch $UNAME_M" >&2
   exit 1
 fi
+case "$LINUX_ARCH_LABEL" in
+  x86_64) LINUX_LOG_TAG="LINUX_X64" ;;
+  aarch64) LINUX_LOG_TAG="LINUX_ARM64" ;;
+  riscv64) LINUX_LOG_TAG="LINUX_RV64" ;;
+  *) LINUX_LOG_TAG="LINUX_${LINUX_ARCH_LABEL}" ;;
+esac
 MULTIARCH_LIB_DIR="/usr/lib/${UNAME_M}-linux-gnu"
 
 if [ "$MODE" != "e2e" ]; then
@@ -1335,9 +1341,9 @@ T_TS1="$(now_ms)"
 OUT_TS2="$("$PIONC" run "$ROOT_DIR/examples/text_stats")"
 T_TS2="$(now_ms)"
 AFTER_TS="$(find "$ROOT_DIR/examples/text_stats" -type f | sort)"
-echo "LINUX_X64 text_stats: cold=$((T_TS1 - T_TS0))ms hot=$((T_TS2 - T_TS1))ms out='$OUT_TS2'"
+echo "${LINUX_LOG_TAG} text_stats: cold=$((T_TS1 - T_TS0))ms hot=$((T_TS2 - T_TS1))ms out='$OUT_TS2'"
 if [ "$OUT_TS1" != "text_stats ok: lines=4 words=18 tagged=2 exec=pion-exec-ok" ] || [ "$OUT_TS1" != "$OUT_TS2" ]; then
-  echo "FAIL: text_stats output mismatch on Linux x86_64: '$OUT_TS1'" >&2
+  echo "FAIL: text_stats output mismatch on Linux ${LINUX_ARCH_LABEL}: '$OUT_TS1'" >&2
   exit 1
 fi
 if [ "$BEFORE_TS" != "$AFTER_TS" ]; then
@@ -1352,7 +1358,7 @@ verify_bench() {
   tb0="$(now_ms)"
   got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@")"
   tb1="$(now_ms)"
-  echo "LINUX_X64 ${name}: $((tb1 - tb0))ms out='${got}'"
+  echo "${LINUX_LOG_TAG} ${name}: $((tb1 - tb0))ms out='${got}'"
   if [ "$got" != "$expected" ]; then
     echo "FAIL: ${name} checksum mismatch! expected='${expected}' got='${got}'" >&2
     exit 1
