@@ -1413,7 +1413,280 @@ fn drv_ws_pkg_worth_worker(
 
 ///|
 fn drv_keep_native_ssa(world : World) -> Bool {
-  drv_env_str(world, "PION_KEEP_NATIVE_SSA") == "1"
+  drv_env_str(world, "PION_KEEP_NATIVE_SSA") == "1" || drv_verify_mono_canon(world)
+}
+
+///|
+/// `PION_VERIFY_MONO_CANON=1`: besides each package's own canonical-form check
+/// (`qbe_set_verify_mono_canon`), every native unit keeps its SSA in the CAS
+/// (`drv_keep_native_ssa`, a warm hit without it re-emits it) and the shared
+/// functions of the units one binary links are checked against each other
+/// (`drv_verify_cross_unit_ssa_abi`): the linker keeps one copy of a weak
+/// symbol by name and never compares ABIs.
+fn drv_verify_mono_canon(world : World) -> Bool {
+  drv_env_str(world, "PION_VERIFY_MONO_CANON") == "1"
+}
+
+///|
+fn drv_ssa_skip_ws(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut j = i
+  while j < n {
+    let c = str_code_at(s, j)
+    if c != 32 && c != 9 {
+      return j
+    }
+    j = j + 1
+  }
+  n
+}
+
+///|
+fn drv_ssa_trim(s : String) -> String {
+  let a = drv_ssa_skip_ws(s, 0)
+  let mut b = s.length()
+  while b > a {
+    let c = str_code_at(s, b - 1)
+    if c != 32 && c != 9 {
+      break
+    }
+    b = b - 1
+  }
+  slice_str(s, a, b)
+}
+
+///|
+/// Whether `s` has the word `w` at `i`, followed by a space or a tab.
+fn drv_ssa_word_at(s : String, i : Int, w : String) -> Bool {
+  let wl = w.length()
+  if i + wl >= s.length() {
+    return false
+  }
+  let c = str_code_at(s, i + wl)
+  if c != 32 && c != 9 {
+    return false
+  }
+  let mut k = 0
+  while k < wl {
+    if str_code_at(s, i + k) != str_code_at(w, k) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+/// End (exclusive) of the QBE string literal opening at `s[i] == '"'`, or -1.
+fn drv_ssa_quoted_end(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut j = i + 1
+  while j < n {
+    let c = str_code_at(s, j)
+    if c == 92 {
+      j = j + 2
+      continue
+    }
+    if c == 34 {
+      return j + 1
+    }
+    j = j + 1
+  }
+  -1
+}
+
+///|
+/// The symbol and the QBE ABI signature of a shared function definition line:
+/// one that starts at column 0 and carries `export` or `weak` among the linkage
+/// words before `function` (`export`, `weak`, `thread`, `section "s" ["f"]`).
+/// A file-local `function $f(...)` is not shared and gives `None`, as does any
+/// other line. The signature is the return ABI type (`void` when absent) and
+/// each parameter's ABI type, the first one written `sret:<type>` when it is
+/// `%__sret`, so a struct returned through memory never equals a pointer
+/// argument: `l(sret:l,l,...)`.
+fn drv_ssa_shared_fn_sig(line : String) -> Option[(String, String)] {
+  let n = line.length()
+  if n == 0 {
+    return None
+  }
+  let c0 = str_code_at(line, 0)
+  // Linkage words and `function` are lowercase; indented lines, comments,
+  // labels and closing braces are not definitions.
+  if c0 < 97 || c0 > 122 {
+    return None
+  }
+  let mut shared = false
+  let mut i = 0
+  let mut at_fn = false
+  while !at_fn {
+    if drv_ssa_word_at(line, i, "export") {
+      shared = true
+      i = drv_ssa_skip_ws(line, i + 6)
+    } else if drv_ssa_word_at(line, i, "weak") {
+      shared = true
+      i = drv_ssa_skip_ws(line, i + 4)
+    } else if drv_ssa_word_at(line, i, "thread") {
+      i = drv_ssa_skip_ws(line, i + 6)
+    } else if drv_ssa_word_at(line, i, "section") {
+      i = drv_ssa_skip_ws(line, i + 7)
+      if i >= n || str_code_at(line, i) != 34 {
+        return None
+      }
+      let e = drv_ssa_quoted_end(line, i)
+      if e < 0 {
+        return None
+      }
+      i = drv_ssa_skip_ws(line, e)
+      if i < n && str_code_at(line, i) == 34 {
+        let e2 = drv_ssa_quoted_end(line, i)
+        if e2 < 0 {
+          return None
+        }
+        i = drv_ssa_skip_ws(line, e2)
+      }
+    } else if drv_ssa_word_at(line, i, "function") {
+      i = i + 8
+      at_fn = true
+    } else {
+      return None
+    }
+  }
+  if !shared {
+    return None
+  }
+  let d = drv_find_substr(line, "$", i)
+  if d < 0 {
+    return None
+  }
+  let lp = drv_find_substr(line, "(", d)
+  if lp < 0 {
+    return None
+  }
+  let rp = drv_find_substr(line, ")", lp)
+  if rp < 0 {
+    return None
+  }
+  let ret = drv_ssa_trim(slice_str(line, i, d))
+  let sym = drv_ssa_trim(slice_str(line, d + 1, lp))
+  let sb = StringBuilder()
+  sb.write_string(if ret.length() == 0 { "void" } else { ret })
+  sb.write_char('(')
+  let params = drv_ssa_trim(slice_str(line, lp + 1, rp))
+  if params.length() > 0 {
+    let parts = params.split(",")
+    let mut k = 0
+    while k < parts.length() {
+      let t = drv_ssa_trim(parts[k])
+      if k > 0 {
+        sb.write_char(',')
+      }
+      if t == "..." {
+        sb.write_string(t)
+      } else {
+        let mut sp = 0
+        while sp < t.length() && str_code_at(t, sp) != 32 && str_code_at(t, sp) != 9 {
+          sp = sp + 1
+        }
+        let pty = slice_str(t, 0, sp)
+        let pname = drv_ssa_trim(slice_str(t, sp, t.length()))
+        if k == 0 && pname == "%__sret" {
+          sb.write_string("sret:")
+        }
+        sb.write_string(pty)
+      }
+      k = k + 1
+    }
+  }
+  sb.write_char(')')
+  Some((sym, sb.to_string()))
+}
+
+///|
+/// `PION_VERIFY_MONO_CANON=1`: every shared (`export` / `weak`) function that
+/// several units of one binary define has one QBE ABI signature in all of them
+/// (`drv_ssa_shared_fn_sig`). The units are the SSA files `ssa_paths` (labelled
+/// `unit_labels`) and, when `inline_label` is not empty, the SSA text
+/// `inline_ssa`. Fails closed: a unit whose SSA is missing or unreadable is an
+/// error, never skipped.
+fn drv_verify_cross_unit_ssa_abi(
+  world : World,
+  unit_labels : Array[String],
+  ssa_paths : Array[String],
+  inline_label : String,
+  inline_ssa : String,
+) -> Result[Unit, String] {
+  let seen_unit : Map[String, String] = Map::new()
+  let seen_sig : Map[String, String] = Map::new()
+  let n_paths = ssa_paths.length()
+  let total = n_paths + (if inline_label.length() > 0 { 1 } else { 0 })
+  let mut u = 0
+  while u < total {
+    let label = if u < n_paths {
+      if u < unit_labels.length() { unit_labels[u] } else { ssa_paths[u] }
+    } else {
+      inline_label
+    }
+    let text = if u < n_paths {
+      let p = ssa_paths[u]
+      if p.length() == 0 {
+        return Err("PION_VERIFY_MONO_CANON: failed to read unit SSA for " + label + ": no SSA kept for it")
+      }
+      match fs_read(world, p) {
+        Ok(t) => t
+        Err(e) => return Err("PION_VERIFY_MONO_CANON: failed to read unit SSA for " + label + " (" + p + "): " + e)
+      }
+    } else {
+      inline_ssa
+    }
+    if text.length() == 0 {
+      return Err("PION_VERIFY_MONO_CANON: failed to read unit SSA for " + label + ": empty")
+    }
+    let tn = text.length()
+    let mut pos = 0
+    while pos < tn {
+      let nl = drv_find_substr(text, "\n", pos)
+      let end = if nl < 0 { tn } else { nl }
+      let c = str_code_at(text, pos)
+      // Only `export`, `weak`, `section`, `thread` and `function` lines can
+      // define a function (`drv_ssa_shared_fn_sig`).
+      if end > pos && (c == 101 || c == 119 || c == 115 || c == 116 || c == 102) {
+        match drv_ssa_shared_fn_sig(slice_str(text, pos, end)) {
+          Some((sym, sig)) =>
+            match seen_sig.get(sym) {
+              Some(first_sig) => {
+                let first_unit = match seen_unit.get(sym) {
+                  Some(fu) => fu
+                  None => ""
+                }
+                if first_sig != sig {
+                  return Err(
+                    "PION_VERIFY_MONO_CANON cross-unit ABI mismatch for $" +
+                    sym +
+                    ": " +
+                    first_unit +
+                    " has `" +
+                    first_sig +
+                    "` vs " +
+                    label +
+                    " has `" +
+                    sig +
+                    "`",
+                  )
+                }
+              }
+              None => {
+                seen_sig.set(sym, sig)
+                seen_unit.set(sym, label)
+              }
+            }
+          None => ()
+        }
+      }
+      pos = end + 1
+    }
+    u = u + 1
+  }
+  Ok(())
 }
 
 ///|
@@ -6834,14 +7107,35 @@ fn drv_build_nodes_objects_entry(
     }
   }
   let ssa_paths : Array[String] = []
+  // Under `PION_VERIFY_MONO_CANON=1` one path per package, even an empty one,
+  // so `ssa_paths` lines up with `dep_pkg_names` without the entry (`pionc
+  // bench` checks its own SSA against them) and a missing SSA fails the check.
+  let verify_mono_canon = drv_verify_mono_canon(world)
   if keep_native_ssa {
     k = 0
     while k < n {
       let is_entry = k == n - 1
-      if !(is_entry && !include_entry) && dag.pkg_ssa_paths[k].length() > 0 {
+      if !(is_entry && !include_entry) && (verify_mono_canon || dag.pkg_ssa_paths[k].length() > 0) {
         ssa_paths.push(dag.pkg_ssa_paths[k])
       }
       k = k + 1
+    }
+  }
+  // Before the caller links (or reuses a cached `nativebin`): the packages of
+  // one binary agree on every shared function's ABI.
+  if verify_mono_canon {
+    let v_labels : Array[String] = []
+    let v_paths : Array[String] = []
+    k = 0
+    while k < n {
+      if !(k == n - 1 && !include_entry) {
+        v_labels.push(nodes[topo.order[k]].name)
+        v_paths.push(dag.pkg_ssa_paths[k])
+      }
+      k = k + 1
+    }
+    if v_paths.length() >= 2 {
+      drv_verify_cross_unit_ssa_abi(world, v_labels, v_paths, "", "")?
     }
   }
   Ok(DrvWsBuilt::{

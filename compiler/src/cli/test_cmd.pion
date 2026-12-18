@@ -20,6 +20,10 @@ struct DrvTestJob {
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
   has_local_cstub : Bool
+  /// `PION_VERIFY_MONO_CANON=1`: the package and SSA of each dependency linked
+  /// into the test binary (`drv_verify_cross_unit_ssa_abi`); empty otherwise.
+  dep_ssa_labels : Array[String]
+  dep_ssa_paths : Array[String]
 }
 
 ///|
@@ -36,6 +40,8 @@ struct DrvTestJobDeps {
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
   has_local_cstub : Bool
+  dep_ssa_labels : Array[String]
+  dep_ssa_paths : Array[String]
 }
 
 ///|
@@ -73,6 +79,8 @@ fn drv_test_job(
     dep_obj_keys: job_keys,
     link_opts: deps.link_opts,
     has_local_cstub: deps.has_local_cstub,
+    dep_ssa_labels: deps.dep_ssa_labels,
+    dep_ssa_paths: deps.dep_ssa_paths,
   })
 }
 
@@ -264,12 +272,18 @@ fn drv_collect_test_job_deps(
 ) -> DrvTestJobDeps {
   let dep_objs : Array[String] = []
   let dep_obj_keys : Array[String] = []
+  let dep_ssa_labels : Array[String] = []
+  let dep_ssa_paths : Array[String] = []
   let job_opts = drv_link_opts_empty()
   let mut has_local_cstub = false
   let mut u = 0
   while u < td.length() {
     let tu = td[u]
     let dn = nodes[topo_order[tu]]
+    if built.pkg_ssa_paths.length() > 0 {
+      dep_ssa_labels.push(dn.name)
+      dep_ssa_paths.push(built.pkg_ssa_paths[tu])
+    }
     let tu_objs = built.obj_paths[tu]
     let tu_keys = built.obj_keys[tu]
     let mut oi = 0
@@ -360,6 +374,8 @@ fn drv_collect_test_job_deps(
     dep_obj_keys: dep_obj_keys,
     link_opts: job_opts,
     has_local_cstub: has_local_cstub,
+    dep_ssa_labels: dep_ssa_labels,
+    dep_ssa_paths: dep_ssa_paths,
   }
 }
 
@@ -2615,6 +2631,38 @@ fn drv_exec_test_jobs(
       all_temp_ssa.push(jobs_list[init_j].ssa_path)
     }
     init_j = init_j + 1
+  }
+  // `PION_VERIFY_MONO_CANON=1`: before any binary is reused, linked or run, a
+  // test package's SSA agrees with its dependencies' on every shared function.
+  if drv_verify_mono_canon(world) {
+    for vj in jobs_list {
+      if vj.dep_ssa_paths.length() >= 1 {
+        let own_label = if vj.label.length() > 0 { vj.label + " (test)" } else { "test package" }
+        let (v_paths, v_labels) = if vj.ssa.length() > 0 {
+          (vj.dep_ssa_paths, vj.dep_ssa_labels)
+        } else {
+          let ps : Array[String] = []
+          let ls : Array[String] = []
+          for p in vj.dep_ssa_paths {
+            ps.push(p)
+          }
+          for l in vj.dep_ssa_labels {
+            ls.push(l)
+          }
+          ps.push(vj.ssa_path)
+          ls.push(own_label)
+          (ps, ls)
+        }
+        let inline_label = if vj.ssa.length() > 0 { own_label } else { "" }
+        match drv_verify_cross_unit_ssa_abi(world, v_labels, v_paths, inline_label, vj.ssa) {
+          Err(e) => {
+            drv_remove_temp_files(world, all_temp_ssa)
+            return Err(e)
+          }
+          Ok(_) => ()
+        }
+      }
+    }
   }
   let cache_dir = drv_resolve_cache_dir(world)
   if pin.lock_handle < 0L && no_run && out_bin_arg.length() == 0 {
@@ -5411,6 +5459,9 @@ struct DrvNeededObjs {
   pkg_reach_paths : Array[Array[String]]
   pkg_reach_errs : Array[String]
   pkg_embed : Array[EmbedResolved]
+  /// `PION_VERIFY_MONO_CANON=1`: each needed package's kept SSA (`""` for one
+  /// not needed); empty otherwise.
+  pkg_ssa_paths : Array[String]
 }
 
 ///|
@@ -5470,6 +5521,7 @@ fn drv_build_needed_objects(
       pkg_reach_paths: pkg_reach_paths,
       pkg_reach_errs: pkg_reach_errs,
       pkg_embed: [],
+      pkg_ssa_paths: [],
     })
   }
   let cache_dir = drv_resolve_cache_dir(world)
@@ -5595,6 +5647,18 @@ fn drv_build_needed_objects(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
+  // `PION_VERIFY_MONO_CANON=1`: each needed package's kept SSA. `need` is the
+  // union of what every selected test links, so the packages are checked per
+  // test binary (its dependencies and its own SSA, `drv_exec_test_jobs`), never
+  // all together.
+  let pkg_ssa_paths : Array[String] = []
+  if drv_verify_mono_canon(world) {
+    k = 0
+    while k < n {
+      pkg_ssa_paths.push(if need[k] { dag.pkg_ssa_paths[k] } else { "" })
+      k = k + 1
+    }
+  }
   k = 0
   while k < n {
     if need[k] {
@@ -5668,6 +5732,7 @@ fn drv_build_needed_objects(
     pkg_reach_paths: pkg_reach_paths,
     pkg_reach_errs: pkg_reach_errs,
     pkg_embed: dag.pkg_embed,
+    pkg_ssa_paths: pkg_ssa_paths,
   })
 }
 
@@ -8772,6 +8837,7 @@ fn drv_prepare_ws_tests_loaded(
     cache_dir + "/testbin"
   }
   let tm_dir = cache_dir + "/testmeta"
+  let verify_mono_canon = drv_verify_mono_canon(world)
   let _ = fs_mkdir_p(world, tb_dir)
   let ws_pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   let link_cc_ver_cache : Map[String, String] = match shared_cc_ver_cache {
@@ -8921,7 +8987,9 @@ fn drv_prepare_ws_tests_loaded(
     let mut p_start = -1
     let mut p_cnt = 0
     let mut p_reach_idx = -1
-    if pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
+    // `PION_VERIFY_MONO_CANON=1` compiles the test package again (no `testmeta`
+    // HIT): its SSA is checked against its dependencies' before linking.
+    if !verify_mono_canon && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {
@@ -11609,6 +11677,8 @@ fn drv_run_tests_cmd(
         dep_obj_keys: blob_keys,
         link_opts: job_opts,
         has_local_cstub: false,
+        dep_ssa_labels: [],
+        dep_ssa_paths: [],
       })
     }
     let single_ephemeral_bins : Array[String] = []
