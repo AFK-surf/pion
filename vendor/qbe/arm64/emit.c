@@ -1311,7 +1311,7 @@ arm64_moveback(Ins *start, Ins *i, Ins *prev)
 }
 
 /* The registers with an RC entry stub in the runtime (runtime/pion_rt.c,
- * ARM64 outside Windows): pion_rc_{dec,inc}_xN moves xN into x0 and
+ * ARM64): pion_rc_{dec,inc}_xN moves xN into x0 and
  * branches to pion_rc_{dec,inc}. Never x16 / x17 (a linker veneer may
  * clobber them on the way), x18 (platform) or x30 (bl writes it). */
 #define ARM64_RCSTUB_REGS \
@@ -1323,9 +1323,9 @@ arm64_moveback(Ins *start, Ins *i, Ins *prev)
  * stub's name (buf, 24 bytes), or 0. A tail call (the block's tail)
  * reaches the stub after the epilogue, which reloads the callee-saved
  * registers this function saved: a stub of one of those would read the
- * caller's value, so a tail call with a frame takes none of them. The
- * caller checks the target (never Windows: its unwind codes describe
- * every call site). */
+ * caller's value, so a tail call with a frame takes none of them.
+ * Windows keeps every call and skips startup code so a single use
+ * does not grow the smallest programs. */
 Ins *
 arm64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, int frameless, char *buf)
 {
@@ -1337,7 +1337,7 @@ arm64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, int frameless, char *buf)
 	if (!arm64_gpcopy(i) || i->to.val != R0)
 		return 0;
 	r = i->arg[0].val;
-	if (!(ARM64_RCSTUB_REGS & BIT(r)))
+	if (!(ARM64_RCSTUB_REGS & BIT(r)) || (T.windows && pion_is_startup_sym(fn->name)))
 		return 0;
 	for (j = i + 1; j < end && (j->op == Onop || j->op == Odbgloc); j++)
 		;
@@ -1704,7 +1704,7 @@ Body:
 				last_w32 = w32_def_reg(i, last_w32);
 				continue;
 			}
-			if (!T.windows) {
+			{
 				Ins *rc = arm64_rcstub(fn, i, &b->ins[b->nins], tail,
 					e->frameless, rcstub);
 				if (rc) {

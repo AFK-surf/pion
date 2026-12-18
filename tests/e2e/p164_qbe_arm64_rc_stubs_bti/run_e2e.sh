@@ -10,7 +10,7 @@
 #      call of the runtime's stub pion_rc_{dec,inc}_xN (bl, and b for a tail
 #      call), except a tail call with a frame on a callee-saved register its
 #      epilogue reloads (rc_tailcs keeps mov x0, x19 and b pion_rc_dec), and
-#      never on Windows.
+#      Windows startup code.
 # 1. text asm of arm64 / arm64_apple / arm64_win checks the shapes above;
 # 2. on the host, text asm and --obj run the fixtures to the expected trace
 #    (a stub entered with the wrong register, or after the epilogue reloaded
@@ -19,7 +19,7 @@
 # 3. the direct object encoder and the system assembler agree on the raw
 #    bytes of every text section and on every relocation: arm64 Mach-O and
 #    arm64 ELF on Darwin;
-# 4. with a runtime archive (PION_RT_LIB) built for ARM64 outside Windows, it
+# 4. with a runtime archive (PION_RT_LIB) built for ARM64, it
 #    defines exactly the stubs the compiler may call.
 set -eu
 
@@ -102,8 +102,8 @@ for t in arm64 arm64_apple arm64_win; do
     || { fn_lines "$TMP_DIR/rs_$t.s" mbst >&2; fail "$t: mbst must keep both moves into x0 (a store between)"; }
   # C. the stubs
   if [ "$t" = arm64_win ]; then
-    n=$(grep -cE "$stub" "$TMP_DIR/rs_$t.s" "$TMP_DIR/far_$t.s" | awk -F: '{ s += $NF } END { print s }')
-    [ "$n" -eq 0 ] || fail "$t: $n calls of an RC stub (Windows takes none)"
+    python3 -B -E "$HERE/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
+    [ "$(count "$TMP_DIR/far_$t.s" rcfar "$stub")" -eq 2 ] || fail "$t: rcfar must call two stubs"
     continue
   fi
   [ "$(count "$TMP_DIR/rs_$t.s" rc_bl "$stub")" -eq 2 ] && [ "$(count "$TMP_DIR/rs_$t.s" rc_bl "$plain")" -eq 0 ] \
@@ -125,7 +125,7 @@ for t in arm64 arm64_apple arm64_win; do
     || { echo "$body" >&2; fail "$t: rc_other must keep mov x0, x1; b rc_other_fn"; }
   [ "$(count "$TMP_DIR/far_$t.s" rcfar "$stub")" -eq 2 ] || { fail "$t: rcfar must call two stubs"; }
 done
-echo "[PASS] arm64 / arm64_apple / arm64_win text asm: move back dropped (l only), RC stubs (not after a reloading epilogue, not on Windows)"
+echo "[PASS] arm64 / arm64_apple / arm64_win text asm: move back dropped (l only), RC stubs (not after a reloading epilogue)"
 
 run_host() { # $1 target, $2 asm|obj
   for f in rs far; do
@@ -205,11 +205,12 @@ RT="${PION_RT_LIB:-}"
 if [ -n "$RT" ] && [ -f "$RT" ]; then
   have=$(nm "$RT" 2>/dev/null | awk '$2 == "T" || $2 == "t" { print $3 }' | sed 's/^_//' \
     | grep -E '^pion_rc_(inc|dec)_x[0-9]+$' | sort | tr '\n' ' ' || true)
-  case "$(uname -s):$(uname -m)" in
-    MINGW*|MSYS*|CYGWIN*)
-      [ -z "$have" ] || fail "runtime RC stubs on Windows: [$have] (none)"
-      echo "[PASS] $RT defines no RC stub on Windows" ;;
-    *:arm64|*:aarch64)
+  arch=$(uname -m)
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) . "$ROOT_DIR/scripts/win-arch.sh"; arch=$(pion_win_arch "$CC") ;;
+  esac
+  case "$arch" in
+    arm64|aarch64)
       want=$(for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 19 20 21 22 23 24 25 26 27 28; do
         echo "pion_rc_dec_x$r"; echo "pion_rc_inc_x$r"; done | sort | tr '\n' ' ')
       [ "$have" = "$want" ] || fail "runtime RC stubs: have [$have], want [$want]"

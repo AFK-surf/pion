@@ -2637,14 +2637,29 @@ PION_NOINLINE PION_HOT void pion_rc_dec(void *obj) {
     }
 }
 
-/* RC entry stubs (ARM64 outside Windows): the compiler turns `mov x0, xN;
+/* One COFF COMDAT per entry, collectible by both ld and link /OPT:REF.
+ * Leaf tail branches preserve the return address and stack (including
+ * Win64 shadow space), so the entries need no unwind records. */
+#ifdef _WIN32
+#define PION_COFF_RCSTUB(name, align) \
+    ".section .text$" name ",\"xr\"\n.linkonce one_only\n" \
+    align ".globl " name "\n" name ":\n"
+#endif
+
+/* RC entry stubs (ARM64): the compiler turns `mov x0, xN;
  * bl pion_rc_{dec,inc}` into `bl pion_rc_{dec,inc}_xN` (vendor/qbe/arm64,
  * arm64_rcstub), one instruction less per call site. Each stub is its own
- * section (ELF) or atom (Mach-O), so a program links only the ones it calls.
- * They are hidden: a call never goes through a PLT entry, whose lazy binding
+ * section (ELF, COFF) or atom (Mach-O), so a program links only the ones it calls.
+ * On ELF and Mach-O they are hidden. Lazy binding through a PLT entry
  * (glibc saves x0-x9 only) would clobber x10-x15 before the stub reads xN. */
-#if defined(__aarch64__) && !defined(_WIN32)
-#ifdef __APPLE__
+#if defined(__aarch64__)
+#ifdef _WIN32
+#define PION_RCSTUB(op, n) \
+    PION_COFF_RCSTUB("pion_rc_" #op "_x" #n, ".p2align 2\n") \
+    "mov x0, x" #n "\nb pion_rc_" #op "\n"
+#define PION_RCSTUBS_BEGIN ""
+#define PION_RCSTUBS_END ".text\n"
+#elif defined(__APPLE__)
 #define PION_RCSTUB(op, n) \
     ".p2align 2\n.globl _pion_rc_" #op "_x" #n "\n.private_extern _pion_rc_" #op "_x" #n "\n" \
     "_pion_rc_" #op "_x" #n ":\n" \
@@ -2671,14 +2686,25 @@ __asm__(PION_RCSTUBS_BEGIN
     PION_RCSTUBS_END);
 #endif
 
-/* RC entry stubs (x86_64 ELF): the compiler turns `movq %reg, %rdi;
- * call pion_rc_{dec,inc}` into `call pion_rc_{dec,inc}_<reg>`
+/* RC entry stubs (x86_64 ELF and COFF): the compiler turns a move into
+ * %rdi (Windows: %rcx) and a call into `call pion_rc_{dec,inc}_<reg>`
  * (vendor/qbe/amd64, amd64_rcstub), 3 bytes less per call site. Each
  * stub is its own section, so a program links only the ones it calls.
- * They are hidden: a call never goes through a PLT entry, whose lazy
+ * On ELF they are hidden: a call never goes through a PLT entry, whose lazy
  * binding may clobber registers that carry no argument before the stub
  * reads <reg>. Only direct calls reach them, so no endbr64. */
-#if defined(__x86_64__) && !defined(_WIN32) && !defined(__APPLE__)
+#if defined(__x86_64__) && defined(_WIN32)
+#define PION_WIN_RCSTUB(op, r) \
+    PION_COFF_RCSTUB("pion_rc_" #op "_" #r, "") \
+    "movq %" #r ", %rcx\njmp pion_rc_" #op "\n"
+#define PION_WIN_RCSTUB2(r) PION_WIN_RCSTUB(dec, r) PION_WIN_RCSTUB(inc, r)
+__asm__(
+    PION_WIN_RCSTUB2(rax) PION_WIN_RCSTUB2(rdi) PION_WIN_RCSTUB2(rdx) PION_WIN_RCSTUB2(rsi)
+    PION_WIN_RCSTUB2(r8) PION_WIN_RCSTUB2(r9) PION_WIN_RCSTUB2(r10) PION_WIN_RCSTUB2(r11)
+    PION_WIN_RCSTUB2(rbx) PION_WIN_RCSTUB2(r12) PION_WIN_RCSTUB2(r13) PION_WIN_RCSTUB2(r14)
+    PION_WIN_RCSTUB2(r15)
+    ".text\n");
+#elif defined(__x86_64__) && !defined(__APPLE__)
 #define PION_X64_RCSTUB(op, r) \
     ".section .text.pion_rc_" #op "_" #r ",\"ax\",@progbits\n" \
     ".globl pion_rc_" #op "_" #r "\n.hidden pion_rc_" #op "_" #r "\n" \

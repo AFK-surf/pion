@@ -603,13 +603,12 @@ def rc_stubs_self_test() -> list:
 # 17. x86_64 RC entry stubs: the registers the backend may call
 # pion_rc_{dec,inc}_<reg> for (`AMD64_RCSTUB_REGS` in vendor/qbe/amd64/emit.c, ranges of
 # the `enum Amd64Reg` order, checked against vendor/qbe/amd64/all.h) are exactly the stubs runtime/pion_rt.c defines
-# (`PION_X64_RCSTUB2(reg)`), never rdi (the argument), rsp or rbp, and the stubs come
+# (`PION_X64_RCSTUB2` / `PION_WIN_RCSTUB2`), excluding the argument (rdi / rcx), rsp and rbp, and come
 # after pion_rc_dec (never ahead of the `__LINE__` users at the top of the file).
 RC_X64_EMIT = "vendor/qbe/amd64/emit.c"
 RC_X64_ORDER = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R11",
                 "RBX", "R12", "R13", "R14", "R15", "RBP", "RSP"]
 RC_X64_RANGE_RE = re.compile(r"\(BIT\((R\w+) - (R\w+) \+ 1\) - 1\) << (R\w+)")
-RC_X64_RT_RE = re.compile(r"PION_X64_RCSTUB2\((\w+)\)")
 
 
 RC_X64_ALLH = "vendor/qbe/amd64/all.h"
@@ -629,15 +628,20 @@ def check_rc_x64_order(allh: str) -> list:
 
 
 def check_rc_stubs_x64(emit: str, rt: str) -> list:
+    if "RCSTUB_REGS" not in emit and "PION_X64_RCSTUB2(" not in rt and "PION_WIN_RCSTUB2(" not in rt:
+        return []
+    return (check_rc_abi(emit, rt, "AMD64_RCSTUB_REGS", "PION_X64_RCSTUB2", "rdi") +
+            check_rc_abi(emit, rt, "AMD64_WIN_RCSTUB_REGS", "PION_WIN_RCSTUB2", "rcx"))
+
+
+def check_rc_abi(emit, rt, mask, macro, arg):
     errs = []
-    m = re.search(r"#define AMD64_RCSTUB_REGS((?:.*\\\n)*.*)", emit)
-    use = rt.find('__asm__(".pushsection .text\\n"\n    PION_X64_RCSTUB2(')
-    if not m and use < 0 and "PION_X64_RCSTUB2(" not in rt:
-        return errs
+    m = re.search(r"#define " + mask + r"((?:.*\\\n)*.*)", emit)
     if not m:
-        return [f"[rc-stubs-x64] {RC_STUB_RT} defines x86_64 RC stubs but {RC_X64_EMIT} has no AMD64_RCSTUB_REGS"]
-    if use < 0:
-        return [f"[rc-stubs-x64] {RC_X64_EMIT} has AMD64_RCSTUB_REGS but {RC_STUB_RT} has no `__asm__(\".pushsection .text\\n\"` block of PION_X64_RCSTUB2"]
+        return [f"[rc-stubs-x64] {RC_X64_EMIT} has no {mask}"]
+    block = re.search(r'__asm__\((?:"\.pushsection \.text\\n")?\s*' + macro + r'\(.*?\);', rt, re.S)
+    if not block:
+        return [f"[rc-stubs-x64] {RC_STUB_RT} has no asm block of {macro}"]
     qbe = set()
     for hi, lo, sh in RC_X64_RANGE_RE.findall(m.group(1)):
         if lo != sh:
@@ -647,21 +651,18 @@ def check_rc_stubs_x64(emit: str, rt: str) -> list:
             continue
         qbe.update(r.lower() for r in RC_X64_ORDER[RC_X64_ORDER.index(lo):RC_X64_ORDER.index(hi) + 1])
     if not qbe:
-        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: AMD64_RCSTUB_REGS names no `((BIT(Rh - Rl + 1) - 1) << Rl)` range")
+        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: {mask} names no `((BIT(Rh - Rl + 1) - 1) << Rl)` range")
     rest = re.sub(r"[\s()|\\]", "", RC_X64_RANGE_RE.sub("", m.group(1)))
     if not rest and re.search(r"\|\s*\|", m.group(1)):
         rest = "||"
     if rest:
-        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: AMD64_RCSTUB_REGS must be `|` of `((BIT(Rh - Rl + 1) - 1) << Rl)` ranges only, found `{rest[:40]}`")
-    end = rt.find('".popsection\\n");', use)
-    rtset = set(RC_X64_RT_RE.findall(rt[use:end if end >= 0 else len(rt)]))
-    if qbe != rtset:
-        errs.append(f"[rc-stubs-x64] backend stub registers {sorted(qbe)} != runtime stubs {sorted(rtset)} ({RC_X64_EMIT} AMD64_RCSTUB_REGS vs {RC_STUB_RT} PION_X64_RCSTUB2)")
-    bad = sorted((qbe | rtset) & {"rdi", "rsp", "rbp"})
-    if bad:
-        errs.append(f"[rc-stubs-x64] stub registers {bad} (rdi is the argument, rsp/rbp the stack and frame)")
+        errs.append(f"[rc-stubs-x64] {RC_X64_EMIT}: {mask} must be `|` of `((BIT(Rh - Rl + 1) - 1) << Rl)` ranges only, found `{rest[:40]}`")
+    rtset = re.findall(macro + r"\((\w+)\)", block.group())
+    expected = {r.lower() for r in RC_X64_ORDER} - {arg, "rsp", "rbp"}
+    if qbe != expected or sorted(rtset) != sorted(expected):
+        errs.append(f"[rc-stubs-x64] {mask} {sorted(qbe)}, {macro} {sorted(rtset)}, expected {sorted(expected)}")
     dec = rt.find("void pion_rc_dec(void *obj) {")
-    if dec < 0 or use < dec:
+    if dec < 0 or block.start() < dec:
         errs.append(f"[rc-stubs-x64] {RC_STUB_RT}: the stubs must follow pion_rc_dec")
     return errs
 
@@ -671,6 +672,8 @@ def rc_stubs_x64_self_test() -> list:
     regs = ["rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15"]
     rt = ("void pion_rc_dec(void *obj) {\n}\n__asm__(\".pushsection .text\\n\"\n    "
           + " ".join(f"PION_X64_RCSTUB2({r})" for r in regs) + "\n    \".popsection\\n\");\n")
+    emit += "#define AMD64_WIN_RCSTUB_REGS (((BIT(RAX - RAX + 1) - 1) << RAX) | ((BIT(R15 - RDX + 1) - 1) << RDX))\n"
+    rt += "__asm__(\n    " + " ".join(f"PION_WIN_RCSTUB2({r})" for r in regs).replace("(rcx)", "(rdi)") + '\n    ".text\\n");\n'
     allh = "enum Amd64Reg {\n\tRAX = RXX+1, /* caller-save */\n\t" + ",\n\t".join(RC_X64_ORDER[1:]) + ",\n\n\tXMM0, /* sse */\n};\n"
     errs = []
     if check_rc_x64_order(allh):
@@ -684,6 +687,8 @@ def rc_stubs_x64_self_test() -> list:
     if check_rc_stubs_x64("", "int x;\n"):
         errs.append("rc stubs x64 self-test: flagged a checkout without stubs")
     bad = {
+        "Windows names rcx": (emit, rt.replace("PION_WIN_RCSTUB2(rdi)", "PION_WIN_RCSTUB2(rcx)")),
+        "Windows backend includes rcx": (emit.replace("RAX - RAX", "RCX - RAX"), rt),
         "runtime lacks r15": (emit, rt.replace(" PION_X64_RCSTUB2(r15)", "")),
         "backend lacks rax-rsi": (emit.replace("((BIT(RSI - RAX + 1) - 1) << RAX) | ", ""), rt),
         "rdi in both": (emit.replace("RSI - RAX", "RDI - RAX"), rt.replace("PION_X64_RCSTUB2(rsi)", "PION_X64_RCSTUB2(rsi) PION_X64_RCSTUB2(rdi)")),

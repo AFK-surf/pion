@@ -2948,7 +2948,8 @@ amd64_elf_fn(Fn *fn)
 				/* the call whose argument move went: its register's stub */
 				emit_u8(0xe8);
 				sec_add_reloc(E0.cur_text_sec, text_pos(), sym_ref_qbe(rcstub),
-					R_X86_64_PLT32, -4);
+					E0.is_coff ? IMAGE_REL_AMD64_REL32 : R_X86_64_PLT32,
+					E0.is_coff ? 0 : -4);
 				emit_u32(0);
 				w32 = amd64_w32_update(i, w32);
 				rccall = 0;
@@ -2958,8 +2959,7 @@ amd64_elf_fn(Fn *fn)
 				w32 = amd64_w32_update(i, w32);
 				continue;
 			}
-			if (!E0.is_coff) {
-				/* RC stubs: amd64_sysv only (Windows has none) */
+			{
 				Ins *rc = amd64_rcstub(fn, i, &b->ins[b->nins], tail, rcstub);
 				if (rc) {
 					if (rc == tail)

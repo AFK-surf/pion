@@ -878,12 +878,14 @@ amd64_moveback(Ins *start, Ins *i, Ins *prev)
 }
 
 /* The registers with an RC entry stub in the runtime (runtime/pion_rt.c,
- * x86_64 ELF): pion_rc_{dec,inc}_<reg> moves <reg> into %rdi and jumps
- * to pion_rc_{dec,inc}. Never %rdi (the argument), %rsp or %rbp. */
+ * ELF and COFF): pion_rc_{dec,inc}_<reg> moves <reg> into the argument
+ * register and jumps to pion_rc_{dec,inc}. Exclude the argument, %rsp and %rbp. */
 #define AMD64_RCSTUB_REGS \
 	(((BIT(RSI - RAX + 1) - 1) << RAX) | ((BIT(R15 - R8 + 1) - 1) << R8))
+#define AMD64_WIN_RCSTUB_REGS \
+	(((BIT(RAX - RAX + 1) - 1) << RAX) | ((BIT(R15 - RDX + 1) - 1) << RDX))
 
-/* `movq %reg, %rdi` and a direct call of pion_rc_dec / pion_rc_inc as
+/* `movq %reg, %rdi` (Windows: %rcx) and a direct call of pion_rc_dec / pion_rc_inc as
  * the next real instruction (only Onop / Odbgloc between): the move goes
  * and the call goes to the stub of reg. Returns the call and writes the
  * stub's name (buf, 24 bytes), or 0. A tail call (tail) reaches the stub
@@ -894,19 +896,20 @@ amd64_moveback(Ins *start, Ins *i, Ins *prev)
  * once and keeps its moves: a stub costs 8 bytes once per register a
  * program calls it for and saves 3 per call, and the smallest programs
  * (`hello`) have their only RC call in `main`. The caller checks the
- * target (amd64_sysv on ELF only: Windows and Apple have no stubs). */
+ * target (Apple has no stubs). */
 Ins *
 amd64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, char *buf)
 {
 	Ins *j;
 	Con *c;
 	char *s;
-	int r, k;
+	int r, *pr;
 
-	if (!amd64_gpcopy(i) || i->to.val != RDI || pion_is_startup_sym(fn->name))
+	if (!amd64_gpcopy(i) || i->to.val != (T.windows ? RCX : RDI)
+	|| pion_is_startup_sym(fn->name))
 		return 0;
 	r = i->arg[0].val;
-	if (!(AMD64_RCSTUB_REGS & BIT(r)))
+	if (!((T.windows ? AMD64_WIN_RCSTUB_REGS : AMD64_RCSTUB_REGS) & BIT(r)))
 		return 0;
 	for (j = i + 1; j < end && (j->op == Onop || j->op == Odbgloc); j++)
 		;
@@ -921,8 +924,9 @@ amd64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, char *buf)
 	if (j == tail) {
 		if (r == R11)
 			return 0;
-		for (k = 0; k < NCLR_SYSV; k++)
-			if (amd64_sysv_rclob[k] == r && (fn->reg & BIT(r)))
+		/* Win64 currently keeps every call for SEH. Its saves include RSI/RDI. */
+		for (pr = T.windows ? amd64_winabi_rclob : amd64_sysv_rclob; *pr >= 0; pr++)
+			if (*pr == r && (fn->reg & BIT(r)))
 				return 0;
 	}
 	sprintf(buf, "%s_%s", s, rname[r][0]);
@@ -931,8 +935,8 @@ amd64_rcstub(Fn *fn, Ins *i, Ins *end, Ins *tail, char *buf)
 
 /* Emit b's instructions but skip (a tail call, emitted after the
  * epilogue). mov64 is the move carried in from the block falling into
- * this one (see amd64_moveback), 0 if none. With rcstubs (amd64_sysv on
- * ELF) a call of pion_rc_{dec,inc} whose argument move goes calls the
+ * this one (see amd64_moveback), 0 if none. With rcstubs (ELF or
+ * COFF) a call of pion_rc_{dec,inc} whose argument move goes calls the
  * register's stub (amd64_rcstub); tailstub gets the stub the tail call
  * takes, "" if none. Returns the last 64-bit register move emitted. */
 static Ins *
@@ -961,7 +965,7 @@ emitblk(Blk *b, E *e, Ins *skip, Ins *mov64, int rcstubs, char *tailstub)
 			/* the call whose argument move went: its register's stub */
 			con = &e->fn->con[i->arg[0].val];
 			fprintf(e->f, "\tcallq %s%s%s\n", T.assym, rcstub,
-				(con->sym.type & SExt) && !T.apple ? "@plt" : "");
+				(con->sym.type & SExt) && !T.windows ? "@plt" : "");
 			w32 = amd64_w32_update(i, w32);
 			rccall = 0;
 			continue;
@@ -1467,8 +1471,8 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		if (lbl || b->npred > 1)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		/* e->grouped_cvt stays 0: amd64_win keeps its scalar
-		 * conversions unchanged. No RC stubs: Windows has none. */
-		mov64 = emitblk(b, e, 0, mov64, 0, tailstub);
+		 * conversions unchanged. */
+		mov64 = emitblk(b, e, 0, mov64, 1, tailstub);
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:

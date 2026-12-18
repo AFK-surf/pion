@@ -12,8 +12,8 @@
 #      for a tail call), except a tail call after an epilogue that pops reg
 #      (rc_tailcs keeps movq %rbx, %rdi and jmp pion_rc_dec) and startup code
 #      (`main`, the constant initializers: pion_init_const_rc), which runs once
-#      and would only add a stub to the smallest programs; amd64_sysv only
-#      (amd64_apple and amd64_win have no stubs).
+#      and would only add a stub to the smallest programs; amd64_sysv and
+#      amd64_win (with %rcx as the argument and no tail calls).
 # 1. text asm of amd64_sysv / amd64_apple / amd64_win checks the shapes above;
 # 2. on a Linux x86_64 host, text asm and --obj run the fixtures to the
 #    expected trace, the caller holding a sentinel in every callee-saved
@@ -21,8 +21,8 @@
 #    5eed: bad_tailcs, the shape the backend must not emit, proves it does);
 # 3. the direct object encoder and the system assembler agree on the raw
 #    bytes of every text section and on every relocation (x86_64 ELF);
-# 4. with a runtime archive (PION_RT_LIB), it defines exactly the 26 hidden
-#    stubs the compiler may call on x86_64 ELF, and none elsewhere;
+# 4. with a runtime archive (PION_RT_LIB), it defines exactly the 26
+#    stubs the compiler may call on x86_64 ELF or COFF, and none elsewhere;
 # 5. Linux x86_64: an ordinary lazy-binding shared object (`-shared
 #    -Wl,-z,lazy`, no -Bsymbolic) linking the runtime calls the stubs
 #    directly (no PLT slot, no dynamic export) through r10 and r12.
@@ -84,9 +84,13 @@ for t in amd64_sysv amd64_apple amd64_win; do
   [ "$n_st" -eq $((n_mb + 1)) ] \
     || { fn_lines "$s" mb >&2; fn_lines "$s" mbst >&2; fail "$t: mbst must keep one more move into %$arg than mb ($n_st vs $n_mb: a store between)"; }
   # B. the stubs
-  if [ "$t" != amd64_sysv ]; then
+  if [ "$t" = amd64_win ]; then
+    python3 -B -E "$HERE/../p164_qbe_arm64_rc_stubs_bti/check_coff.py" "$QBE" "$t" "$HERE/rs.ssa" "$TMP_DIR"
+    continue
+  fi
+  if [ "$t" = amd64_apple ]; then
     n=$(grep -cE "$stub" "$s" || true)
-    [ "$n" -eq 0 ] || fail "$t: $n calls of an RC stub (only amd64_sysv takes them)"
+    [ "$n" -eq 0 ] || fail "$t: $n calls of an RC stub"
     continue
   fi
   [ "$(count "$s" rc_bl "$stub")" -eq 2 ] && [ "$(count "$s" rc_bl "$plain")" -eq 0 ] \
@@ -111,7 +115,7 @@ for t in amd64_sysv amd64_apple amd64_win; do
     && echo "$body" | grep -qE '^[[:space:]]*jmp[[:space:]]+rc_other_fn(@plt)?$' \
     || { echo "$body" >&2; fail "$t: rc_other must keep movq %rsi, %rdi; jmp rc_other_fn"; }
 done
-echo "[PASS] amd64_sysv / amd64_apple / amd64_win text asm: move back dropped (l only, across a fall-through), RC stubs (amd64_sysv only, not after an epilogue popping the register)"
+echo "[PASS] amd64_sysv / amd64_apple / amd64_win text asm: move back dropped (l only, across a fall-through), RC stubs (not after an epilogue popping the register)"
 
 run_host() { # $1 asm|obj
   for f in rs xb; do
@@ -169,22 +173,31 @@ else
   echo "[SKIP] P165 execution: no Linux x86_64 host"
 fi
 
-# 4. The runtime defines the stubs the compiler calls on x86_64 ELF, hidden.
+# 4. The runtime defines the stubs the compiler calls on x86_64 ELF and COFF.
 RT="${PION_RT_LIB:-}"
 if [ -n "$RT" ] && [ -f "$RT" ]; then
   have=$(nm "$RT" 2>/dev/null | awk '$2 == "T" || $2 == "t" { print $3 }' | sed 's/^_//' \
     | grep -E '^pion_rc_(inc|dec)_r[a-z0-9]+$' | sort | tr '\n' ' ' || true)
-  if [ "$IS_LINUX_X64" = 1 ]; then
+  win=0
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      . "$ROOT_DIR/scripts/win-arch.sh"
+      if [ "$(pion_win_arch "$CC")" = x86_64 ]; then
+        win=1
+        REGS=$(echo "$REGS" | sed 's/rcx/rdi/')
+      fi ;;
+  esac
+  if [ "$IS_LINUX_X64" = 1 ] || [ "$win" = 1 ]; then
     want=$(for r in $REGS; do echo "pion_rc_dec_$r"; echo "pion_rc_inc_$r"; done | sort | tr '\n' ' ')
     [ "$have" = "$want" ] || fail "runtime RC stubs: have [$have], want [$want]"
-    if command -v readelf >/dev/null 2>&1; then
+    if [ "$win" = 0 ] && command -v readelf >/dev/null 2>&1; then
       n=$(readelf -sW "$RT" | awk '$8 ~ /^pion_rc_(inc|dec)_r[a-z0-9]+$/ && $7 != "UND" && $6 == "HIDDEN"' | wc -l | tr -d ' ')
       [ "$n" -eq 26 ] || fail "runtime RC stubs: $n hidden (want 26)"
     fi
-    echo "[PASS] $RT defines the 26 hidden x86_64 RC stubs"
+    echo "[PASS] $RT defines the 26 x86_64 RC stubs"
   else
-    [ -z "$have" ] || fail "runtime x86_64 RC stubs on $(uname -s):$(uname -m): [$have] (x86_64 ELF only)"
-    echo "[PASS] $RT defines no x86_64 RC stub off x86_64 ELF"
+    [ -z "$have" ] || fail "runtime x86_64 RC stubs on $(uname -s):$(uname -m): [$have] (x86_64 ELF or COFF only)"
+    echo "[PASS] $RT defines no x86_64 RC stub off x86_64 ELF and COFF"
   fi
 fi
 
