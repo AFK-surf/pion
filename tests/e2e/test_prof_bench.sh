@@ -560,6 +560,36 @@ assert matches and matches[0]["file"].endswith("cas_syms.pion") and matches[0]["
 print("OK CAS-hit .syms:", matches[0]["name"], matches[0]["file"], matches[0]["line"])
 PY
 
+# A user `extern "C"` export whose C name has a runtime prefix (`pion_str_`)
+# is user code: its `.syms` `extern` row outranks the bare-name guess, so it
+# keeps its own self allocation instead of being filed under runtime_std.
+cat > "$TMP/ext_rtname.pion" <<'EOF'
+pub extern "C" fn ext_mk(n : Int) -> Int = "pion_str_user_mk" {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let s = "ext_item_" + i.to_string()
+    acc = acc + s.length()
+    i = i + 1
+  }
+  acc
+}
+pub fn main(_world : World) -> Int {
+  if ext_mk(50) > 0 { 0 } else { 1 }
+}
+EOF
+EXT_JSON="$("$PIONC" run --profile=alloc,rc --sample-rate 1 --json "$TMP/ext_rtname.pion")"
+python3 - "$EXT_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+m = [f for f in d["top_functions"] if f["name"] == "ext_mk"]
+assert m, "user extern missing: %s" % d["top_functions"]
+f = m[0]
+assert f["category"] == "user" and f["self_alloc_bytes"] > 0, "user extern misfiled: %s" % f
+assert f["file"].endswith("ext_rtname.pion") and f["line"] == 1, f
+print("OK user extern with runtime-prefixed C name: category=%s self_alloc_bytes=%d" % (f["category"], f["self_alloc_bytes"]))
+PY
+
 # Default build must not silently swallow -s when --profile is absent
 if "$PIONC" build -s "$TMP/cas_syms.pion" >/dev/null 2>&1; then
   echo "FAIL: pionc build -s without --profile should fail (baseline behavior)" >&2
