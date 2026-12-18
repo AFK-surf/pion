@@ -1338,6 +1338,60 @@ grep -q '^\[cas\] testmeta=bigtest MISS' "$QC/i2.trace" || fail "(21i) kept test
 grep -q '"passed":1' "$QC/i2.out" && grep -q '"failed":0' "$QC/i2.out" || fail "(21i) expected chunk_gamma to run: $(cat "$QC/i2.out")"
 mv "$QC/big_test.pion.orig" "$QC/pkg/src/big_test.pion"
 
+# 21j: Single-.o test package + .reach sidecars: pack-ci --drop-ssa --drop-testbin
+# drops linked test executables (and uctmp_* / transient leftovers) while keeping
+# testbin/<okey>.o, testbin/<okey>.reach, ssa/<key>.reach, and testmeta/.
+SM="$QC/smallpkg"
+mkdir -p "$SM/src"
+cat > "$SM/pion.toml" <<'EOF'
+[package]
+name = "smalltest"
+version = "0.1.0"
+EOF
+cat > "$SM/src/lib.pion" <<'EOF'
+pub fn add1(x : Int) -> Int {
+  x + 1
+}
+EOF
+cat > "$SM/src/small_test.pion" <<'EOF'
+test "small_alpha" {
+  debug_assert(add1(41) == 42, "alpha")
+}
+EOF
+SMCAS="$QC/cas_small"
+mkdir -p "$SMCAS"
+PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --write-reach "$QC/small_r1.json" "$SM" > "$QC/j0.out" 2> "$QC/j0.trace" || fail "(21j) cold smalltest failed: $(cat "$QC/j0.out" "$QC/j0.trace")"
+grep -q '"passed":1' "$QC/j0.out" && grep -q '"failed":0' "$QC/j0.out" || fail "(21j) expected 1 passing test: $(cat "$QC/j0.out")"
+# Seed unadoptable / transient files in testbin/ and ssa/ to verify they are still swept
+mkdir -p "$SMCAS/testbin" "$SMCAS/ssa"
+printf 'junk' > "$SMCAS/testbin/uctmp_0123456789abcdef.o"
+printf 'junk' > "$SMCAS/testbin/fake.o.tmp.123_0123456789ab"
+printf 'junk' > "$SMCAS/ssa/fake.reach.tmp.123_0123456789ab"
+PCI_SM="$(PION_CACHE_DIR="$SMCAS" "$PIONC" cache pack-ci --json --cache-dir "$SMCAS" --git-dir "$QC/nogit" --drop-ssa --drop-testbin)" || fail "(21j) pack-ci: $PCI_SM"
+printf '%s' "$PCI_SM" | python3 -c 'import json, sys; d = json.loads(sys.stdin.read().splitlines()[-1]); sys.exit(0 if "testbin" in d["removed_dirs"] and "testmeta" not in d["removed_dirs"] else "removed_dirs %s" % d["removed_dirs"])' || fail "(21j) pack-ci report: $PCI_SM"
+python3 - "$SMCAS" <<'PY' || fail "(21j) testbin/ssa contents after pack-ci"
+import os, sys
+cas = sys.argv[1]
+tb = sorted(os.listdir(os.path.join(cas, "testbin")))
+assert any(f.endswith(".o") for f in tb) and any(f.endswith(".reach") for f in tb), tb
+assert all(f.endswith((".o", ".reach")) and not f.startswith("uctmp_") and ".tmp." not in f for f in tb), tb
+ssa_dir = os.path.join(cas, "ssa")
+if os.path.isdir(ssa_dir):
+    sf = sorted(os.listdir(ssa_dir))
+    assert all(f.endswith((".syms", ".reach")) and ".tmp." not in f for f in sf), sf
+PY
+PION_CAS_TRACE=1 PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --write-reach "$QC/small_r2.json" "$SM" > "$QC/j1.out" 2> "$QC/j1.trace" || fail "(21j) warm smalltest failed: $(cat "$QC/j1.out" "$QC/j1.trace")"
+grep -q '^\[cas\] testmeta=smalltest HIT okey=' "$QC/j1.trace" || fail "(21j) expected testmeta HIT on single-.o pkg: $(cat "$QC/j1.trace")"
+grep -q '^\[cas\] test=smalltest MISS bin=.* obj=HIT' "$QC/j1.trace" || fail "(21j) expected obj=HIT relink on single-.o pkg: $(cat "$QC/j1.trace")"
+if grep -q 'REBUILD_REACH' "$QC/j1.trace"; then fail "(21j) unexpected REBUILD_REACH after pack-ci: $(cat "$QC/j1.trace")"; fi
+if grep -q '^\[cas\] test=smalltest chunks=' "$QC/j1.trace"; then fail "(21j) must not run QBE on single-.o hit: $(cat "$QC/j1.trace")"; fi
+grep -q '"passed":1' "$QC/j1.out" && grep -q '"failed":0' "$QC/j1.out" || fail "(21j) expected 1 passing test on warm run: $(cat "$QC/j1.out")"
+# Negative control: 1-line edit to single-.o test source MUST MISS testmeta and recompile.
+printf 'test "small_beta" {\n  debug_assert(add1(1) == 2, "beta")\n}\n' >> "$SM/src/small_test.pion"
+PION_CAS_TRACE=1 PION_CACHE_DIR="$SMCAS" "$PIONC" test --jobs 4 --json --filter "small_beta" "$SM" > "$QC/j2.out" 2> "$QC/j2.trace" || fail "(21j) neg ctrl failed: $(cat "$QC/j2.out" "$QC/j2.trace")"
+grep -q '^\[cas\] testmeta=smalltest MISS' "$QC/j2.trace" || fail "(21j) neg ctrl must MISS testmeta: $(cat "$QC/j2.trace")"
+grep -q '"passed":1' "$QC/j2.out" && grep -q '"failed":0' "$QC/j2.out" || fail "(21j) expected small_beta to pass: $(cat "$QC/j2.out")"
+
 # 21f: Bad pins path (pins is a regular file) -> succeeds and writes 0 files to shared obj/testbin/testmeta
 QCAS_BAD="$QC/cas_badpins"
 mkdir -p "$QCAS_BAD/obj" "$QCAS_BAD/testbin" "$QCAS_BAD/testmeta"

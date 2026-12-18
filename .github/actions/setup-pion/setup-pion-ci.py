@@ -586,19 +586,46 @@ def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool,
         for d in CAS_TRANSIENT_DIRS:
             rm_any(os.path.join(cas_dir, d))
         if drop_ssa:
-            # Keep the small `.syms` sidecars (like `pionc cache pack-ci`):
-            # `--profile` builds recompile every cached unit without them.
+            # Keep `.syms` and `.reach` sidecars (like `pionc cache pack-ci`):
+            # `--profile` builds recompile every cached unit without `.syms`, and
+            # reachability-filtered test runs re-emit SSA without `.reach`.
             ssa_dir = os.path.join(cas_dir, "ssa")
             if os.path.isdir(ssa_dir) and not os.path.islink(ssa_dir):
                 for name in os.listdir(ssa_dir):
-                    if not name.endswith(".syms"):
+                    keep = (
+                        not name.startswith(".")
+                        and not is_transient_name(name)
+                        and name.endswith((".syms", ".reach"))
+                    )
+                    if not keep:
                         rm_any(os.path.join(ssa_dir, name))
+                try:
+                    os.rmdir(ssa_dir)
+                except OSError:
+                    pass
             else:
                 rm_any(ssa_dir)
         if drop_testbin:
-            # Like `pionc cache pack-ci --drop-testbin`: the tiny `testmeta/`
-            # entries stay (a later run that misses their test object rewrites them).
-            rm_any(os.path.join(cas_dir, "testbin"))
+            # Like `pionc cache pack-ci --drop-testbin`: drop linked test
+            # executables, keep reusable `testbin/*.o`, `testbin/*.reach` and
+            # `testmeta/` entries (excluding transient and `uctmp_*` files).
+            tb_dir = os.path.join(cas_dir, "testbin")
+            if os.path.isdir(tb_dir) and not os.path.islink(tb_dir):
+                for name in os.listdir(tb_dir):
+                    keep = (
+                        not name.startswith(".")
+                        and not name.startswith("uctmp_")
+                        and not is_transient_name(name)
+                        and name.endswith((".o", ".reach"))
+                    )
+                    if not keep:
+                        rm_any(os.path.join(tb_dir, name))
+                try:
+                    os.rmdir(tb_dir)
+                except OSError:
+                    pass
+            else:
+                rm_any(tb_dir)
         if drop_bin:
             rm_any(os.path.join(cas_dir, "bin"))
         remove_transient_children(cas_dir)

@@ -3188,11 +3188,18 @@ def logic_sections(tmp, ws, old_pionc, rt, empty_path):
     for i, mt in enumerate((100, 300, 200)):
         write(os.path.join(cas10b, "obj", f"big{i}.o"), b"\0" * (600 * 1024), mtime=mt)
     write(os.path.join(cas10b, "ssa", "unit.syms"), b"f 0 main\n")
+    write(os.path.join(cas10b, "ssa", "unit.reach"), b"reach\n")
+    write(os.path.join(cas10b, "ssa", "unit.reach.tmp.7"), b"tmp\n")
+    write(os.path.join(cas10b, "testbin", "obj.o"), b"obj\n")
+    write(os.path.join(cas10b, "testbin", "obj.reach"), b"reach\n")
+    write(os.path.join(cas10b, "testbin", "uctmp_deadbeef.o"), b"tmp\n")
+    write(os.path.join(cas10b, "testbin", "obj.o.tmp.8"), b"tmp\n")
     s10b = Run(tmp, "save", save_env(r10b), {"drop-ssa": "true", "drop-testbin": "true", "drop-bin": "true", "max-mb": "1"})
     check("lru.rc", s10b.proc.returncode == 0, s10b.log)
     ssa10b = sorted(os.listdir(os.path.join(cas10b, "ssa"))) if os.path.isdir(os.path.join(cas10b, "ssa")) else []
-    check("lru.drop_ssa_keeps_syms", ssa10b == ["unit.syms"], ssa10b)
-    check("lru.drop_testbin", not os.path.exists(os.path.join(cas10b, "testbin")), "testbin kept")
+    check("lru.drop_ssa_keeps_syms_and_reach", ssa10b == ["unit.reach", "unit.syms"], ssa10b)
+    tb10b = sorted(os.listdir(os.path.join(cas10b, "testbin"))) if os.path.isdir(os.path.join(cas10b, "testbin")) else []
+    check("lru.drop_testbin_keeps_obj_and_reach", tb10b == ["obj.o", "obj.reach"], tb10b)
     check("lru.drop_testbin_keeps_testmeta", os.path.isfile(os.path.join(cas10b, "testmeta", "m.tsv")), "testmeta dropped")
     check("lru.drop_bin", not os.path.exists(os.path.join(cas10b, "bin")), "bin kept")
     check("lru.evicts_oldest", not os.path.exists(os.path.join(cas10b, "obj", "big0.o")) and not os.path.exists(os.path.join(cas10b, "obj", "big2.o")), os.listdir(os.path.join(cas10b, "obj")))

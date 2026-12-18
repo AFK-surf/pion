@@ -363,19 +363,28 @@ TM_BEFORE="$(ls "$CAS/testmeta" | sort)"
 OUT="$("$PIONC" cache pack-ci --json --drop-ssa --drop-testbin --drop-bin)"
 echo "pack-ci --drop-* -> $OUT"
 jassert "$OUT" 'all(x in d["removed_dirs"] for x in ("ssa","testbin","bin")) and "testmeta" not in d["removed_dirs"] and d["dropped_index_rows"] > 0' "drop flags"
-for b in ssa testbin bin; do
+for b in ssa bin; do
   [ ! -e "$CAS/$b" ] || fail "--drop-* left $b/"
 done
+# `--drop-testbin` drops linked test executables but keeps reusable `testbin/*.o` (and `*.reach`).
+[ -d "$CAS/testbin" ] || fail "--drop-testbin removed reusable testbin/*.o"
+if ls "$CAS/testbin" | grep -qvE '\.(o|reach)$'; then
+  fail "--drop-testbin left non-.o/.reach entries in testbin/: $(ls "$CAS/testbin")"
+fi
 [ "$(ls "$CAS/testmeta" | sort)" = "$TM_BEFORE" ] || fail "--drop-testbin removed testmeta/ entries"
-if idx_keys | grep -q '^testbin:\|^nativebin:\|^wasmbin:'; then fail "index still lists dropped buckets"; fi
+if idx_keys | grep -q '^nativebin:\|^wasmbin:'; then fail "index still lists dropped bin buckets"; fi
+if idx_keys | grep '^testbin:' | grep -qvE '\.(o|reach)$'; then
+  fail "index still lists dropped testbin executables: $(idx_keys | grep '^testbin:')"
+fi
 [ "$(idx_keys | grep '^testmeta:' | sed 's/^testmeta://' | sort)" = "$TM_BEFORE" ] || fail "testmeta rows do not match testmeta/ after --drop-testbin"
 PR="$("$PIONC" cache prune --json)"
 jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-*"
-# The kept entries name test objects that went with `testbin/`: the run misses
-# them (never a stale test list), passes and writes the entries again.
+# The kept `testmeta/` + `testbin/*.o` let the next run hit without re-emitting
+# or calling QBE, only relinking the dropped test executable.
 TR="$(PION_CAS_TRACE=1 "$PIONC" test --json --offline "$W/app" 2>&1)" || { printf '%s\n' "$TR" >&2; fail "test after --drop-testbin"; }
 printf '%s\n' "$TR" | grep -q '"failed":0' || { printf '%s\n' "$TR" >&2; fail "test after --drop-testbin"; }
-if printf '%s\n' "$TR" | grep -q '^\[cas\] testmeta=.* HIT okey='; then printf '%s\n' "$TR" >&2; fail "testmeta hit a test object --drop-testbin removed"; fi
+printf '%s\n' "$TR" | grep -q '^\[cas\] testmeta=.* HIT okey=' || { printf '%s\n' "$TR" >&2; fail "expected testmeta HIT with kept testbin/*.o"; }
+printf '%s\n' "$TR" | grep -q 'obj=HIT' || { printf '%s\n' "$TR" >&2; fail "expected obj=HIT relink with kept testbin/*.o"; }
 idx_keys | grep -q '^testbin:' || fail "test after --drop-testbin wrote no testbin rows"
 OUT="$("$PIONC" cache pack-ci --json --drop-testmeta)"
 echo "pack-ci --drop-testmeta -> $OUT"
@@ -676,7 +685,12 @@ for line in open(os.path.join(cas, "index.tsv")).read().splitlines():
     if line.strip():
         k, _, ms = line.split("\t")[:3]
         rows[k] = int(ms)
-assert not os.path.exists(os.path.join(cas, "testbin")), "testbin/ kept"
+tb_dir = os.path.join(cas, "testbin")
+assert os.path.isdir(tb_dir), "testbin/*.o dropped"
+tb_files = sorted(os.listdir(tb_dir))
+assert tb_files and all(f.endswith((".o", ".reach")) for f in tb_files), tb_files
+tb_rows = sorted(k[len("testbin:"):] for k in rows if k.startswith("testbin:"))
+assert tb_files == tb_rows, (tb_files, tb_rows)
 files = sorted(os.listdir(os.path.join(cas, "testmeta")))
 tm_rows = sorted(k[len("testmeta:"):] for k in rows if k.startswith("testmeta:"))
 assert files and files == tm_rows, (files, tm_rows)
