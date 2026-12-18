@@ -1041,12 +1041,14 @@ fi
 
 # (22) A binary that may not be cached still reuses `testmeta` and the test
 # object (neither reads a link input) and is relinked on every run, so a
-# replaced external library or C stub is seen at once: `LIBRARY_PATH`,
-# `[link] search_paths`, `[link.test] c_sources` under `LIBRARY_PATH`, and
-# `--no-run` with `LIBRARY_PATH`.
+# replaced external library or C stub is seen at once: a `LIBRARY_PATH` the
+# key cannot prove (here a directory shadowing `libc`), `[link] search_paths`,
+# `[link.test] c_sources` under that `LIBRARY_PATH`, and `--no-run` with it.
+# A `LIBRARY_PATH` of plain static archives alone caches the binary too
+# (`tests/e2e/libpath_bin_cache` covers that rule in full).
 if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   XL="$TMP_DIR/extlink"
-  mkdir -p "$XL/lp/src" "$XL/sp/src" "$XL/sp/extlib" "$XL/cs/src" "$XL/libdir" "$XL/cas"
+  mkdir -p "$XL/lp/src" "$XL/sp/src" "$XL/sp/extlib" "$XL/cs/src" "$XL/libdir" "$XL/shadow" "$XL/cas"
   mk_lib22() { # <dir> <name> <fn> <value>
     printf '#include <stdint.h>\nint64_t %s(void) { return %s; }\n' "$3" "$4" > "$XL/$2.c"
     ${CC:-cc} -c -o "$XL/$2.o" "$XL/$2.c"
@@ -1065,10 +1067,13 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   printf '#include <stdint.h>\nint64_t e155_cs_val(void) { return 1; }\n' > "$XL/cs/stub.c"
   mk_lib22 "$XL/libdir" e155lp e155_lp_val 1
   mk_lib22 "$XL/sp/extlib" e155sp e155_sp_val 1
+  # A `libc.a` the C driver could take for its own `-lc`: never cacheable.
+  mk_lib22 "$XL/shadow" c e155_shadow_val 0
+  LP22="$XL/libdir:$XL/shadow"
   # $1 label, $2 pkg, $3 expected failed count, $4 reason
   run22() {
     _l="$1"; _p="$2"; _f="$3"; _r="$4"
-    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$_p" \
+    LIBRARY_PATH="$LP22" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$_p" \
       > "$XL/$_l.json" 2> "$XL/$_l.trace" || true
     python3 - "$XL/$_l.json" "$XL/$_l.trace" "$_p" "$_f" "$_r" <<'PYEOF' || fail "(22) $_l: $(cat "$XL/$_l.trace")"
 import json, sys
@@ -1082,7 +1087,7 @@ assert "[test] bins built=1" in tr, tr
 PYEOF
   }
   for p22 in lp sp cs; do
-    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$p22" \
+    LIBRARY_PATH="$LP22" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/$p22" \
       > "$XL/${p22}_cold.json" 2> "$XL/${p22}_cold.trace" || fail "(22) cold $p22: $(cat "$XL/${p22}_cold.trace")"
     grep -q "^\[cas\] testmeta=$p22 MISS key=" "$XL/${p22}_cold.trace" || fail "(22) cold $p22 must MISS testmeta: $(cat "$XL/${p22}_cold.trace")"
   done
@@ -1101,14 +1106,29 @@ PYEOF
   # --no-run with LIBRARY_PATH: testmeta + object HIT, binary linked fresh,
   # twice in a row, and the returned binary runs.
   for r22 in 1 2; do
-    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --no-run --json "$XL/lp" \
+    LIBRARY_PATH="$LP22" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --no-run --json "$XL/lp" \
       > "$XL/nr$r22.json" 2> "$XL/nr$r22.trace" || fail "(22) --no-run $r22: $(cat "$XL/nr$r22.trace")"
     grep -q '^\[cas\] testmeta=lp HIT okey=' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must HIT testmeta: $(cat "$XL/nr$r22.trace")"
     grep -q '^\[cas\] test=lp BYPASS bin=.* obj=HIT reason=LIBRARY_PATH$' "$XL/nr$r22.trace" || fail "(22) --no-run $r22 must relink from the reused object: $(cat "$XL/nr$r22.trace")"
     nr_bin="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] and len(d["binaries"]) == 1, d; print(d["binaries"][0]["binary"])' "$XL/nr$r22.json")"
     "$nr_bin" 0 > /dev/null 2>&1 || fail "(22) --no-run $r22 binary failed"
   done
-  echo "(22) uncached binaries (LIBRARY_PATH / search_paths / test c_sources / --no-run): testmeta + object HIT, relinked fresh -> OK"
+  # The same package with a `LIBRARY_PATH` of plain static archives only:
+  # the binary is cached by the archive's content (MISS, then HIT), and a
+  # replaced archive relinks it.
+  run22c() { # <label> <expected test= state> <expected failed count>
+    LIBRARY_PATH="$XL/libdir" PION_CAS_TRACE=1 PION_CACHE_DIR="$XL/cas" "$PIONC" test --json "$XL/lp" \
+      > "$XL/$1.json" 2> "$XL/$1.trace" || true
+    grep -q '^\[cas\] testmeta=lp HIT okey=' "$XL/$1.trace" || fail "(22) $1 must HIT testmeta: $(cat "$XL/$1.trace")"
+    grep -q "^\[cas\] test=lp $2 " "$XL/$1.trace" || fail "(22) $1 must $2 testbin: $(cat "$XL/$1.trace")"
+    grep -q "\"failed\":$3" "$XL/$1.json" || fail "(22) $1 expected $3 failed: $(cat "$XL/$1.json")"
+  }
+  run22c lpa_cold MISS 0
+  run22c lpa_warm HIT 0
+  mk_lib22 "$XL/libdir" e155lp e155_lp_val 2
+  run22c lpa_new MISS 2
+  run22c lpa_new_warm HIT 2
+  echo "(22) uncached binaries (unprovable LIBRARY_PATH / search_paths / test c_sources / --no-run): testmeta + object HIT, relinked fresh; static-archive LIBRARY_PATH: testbin MISS then HIT -> OK"
 fi
 
 }

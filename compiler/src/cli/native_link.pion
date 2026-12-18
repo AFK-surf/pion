@@ -3853,13 +3853,14 @@ fn drv_pick_target(world : World, target_override : String) -> String {
 /// Includes every `objects` file's content fingerprint (`drv_cas_file_content_fp`,
 /// zero `mtime`) so rebuilt `.a`/`.o`/`.dylib` invalidate the linked binary while
 /// cross-runner cache restores keep 100% hit rate.
-fn drv_link_opts_key(world : World, opts : DrvLinkOpts) -> String {
-  drv_link_opts_key_memo(world, opts, Map([]))
+fn drv_link_opts_key(world : World, qbe_target : String, opts : DrvLinkOpts) -> String {
+  drv_link_opts_key_memo(world, qbe_target, opts, Map([]))
 }
 
 ///|
 fn drv_link_opts_key_memo(
   world : World,
+  qbe_target : String,
   opts : DrvLinkOpts,
   file_hash_memo : Map[String, String],
 ) -> String {
@@ -3876,6 +3877,15 @@ fn drv_link_opts_key_memo(
   if opts.libs.length() > 0 {
     sb.write_string("|link:")
     sb.write_string(drv_join_char(opts.libs, ","))
+    // Which `LIBRARY_PATH` archive each name resolves to, by content
+    // (Windows targets never cache under `LIBRARY_PATH`: no scan).
+    if !drv_target_is_windows(qbe_target) && drv_env_str(world, "LIBRARY_PATH").length() > 0 {
+      sb.write_string("|lpath:")
+      match drv_library_path_scan(world, opts) {
+        Some(fp) => sb.write_string(fp)
+        None => sb.write_string("unsafe")
+      }
+    }
   }
   if opts.frameworks.length() > 0 {
     sb.write_string("|fw:")
@@ -4923,7 +4933,13 @@ fn drv_autolink_ascii(b : Bytes, off : Int, len : Int) -> Option[String] {
 /// resolves through its (system-only) search path, never a path, an explicit
 /// archive/object file, or a name shadowed by a file in the working directory
 /// (ELF lld and COFF linkers try the literal name relative to the cwd first).
+/// Under a non-empty `LIBRARY_PATH` no name is: the linker would also look
+/// for it in those directories, whose files only `[link] libs` names have
+/// keyed (`drv_library_path_scan`).
 fn drv_autolink_lib_is_safe(world : World, lib : String, coff : Bool) -> Bool {
+  if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
+    return false
+  }
   if coff {
     let base = if drv_ends_with(drv_ascii_lower(lib), ".lib") {
       slice_str(lib, 0, lib.length() - 4)
@@ -5221,41 +5237,45 @@ fn drv_obj_autolink_safe(world : World, path : String, memo : Map[String, Bool])
   }
   let res = match fs_read_bytes(world, path) {
     Err(_) => false
-    Ok(b) => {
-      let n = b.length()
-      if n >= 16 &&
-        (b[0].to_int() & 255) == 127 &&
-        (b[1].to_int() & 255) == 69 &&
-        (b[2].to_int() & 255) == 76 &&
-        (b[3].to_int() & 255) == 70 {
-        drv_elf_autolink_safe(world, b)
-      } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 0xFEEDFACF {
-        drv_macho_autolink_safe(world, b, 32)
-      } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 0xFEEDFACE {
-        drv_macho_autolink_safe(world, b, 28)
-      } else if n >= 4 && drv_rt_lib_u16_le(b, 0) == 0 && drv_rt_lib_u16_le(b, 2) == 65535 {
-        // Anonymous object header: only `ANON_OBJECT_HEADER_BIGOBJ` (version 2 +
-        // its ClassID) is a section-bearing COFF object; MSVC `/GL` LTCG
-        // (`ANON_OBJECT_HEADER_V2`), import objects and the rest fail closed.
-        if n >= 56 && drv_rt_lib_u16_le(b, 4) == 2 && drv_coff_is_bigobj_class(b) {
-          drv_coff_autolink_safe(world, b, drv_rt_lib_u32_le(b, 44), 56)
-        } else {
-          false
-        }
-      } else if n >= 20 {
-        let m = drv_rt_lib_u16_le(b, 0)
-        if m == 34404 || m == 43620 || m == 332 || m == 452 || m == 42561 || m == 42574 {
-          drv_coff_autolink_safe(world, b, drv_rt_lib_u16_le(b, 2), 20 + drv_rt_lib_u16_le(b, 16))
-        } else {
-          false
-        }
-      } else {
-        false
-      }
-    }
+    Ok(b) => drv_obj_bytes_autolink_safe(world, b)
   }
   memo.set(path, res)
   res
+}
+
+///|
+/// `drv_obj_autolink_safe` on an object's bytes (also an archive member's).
+fn drv_obj_bytes_autolink_safe(world : World, b : Bytes) -> Bool {
+  let n = b.length()
+  if n >= 16 &&
+    (b[0].to_int() & 255) == 127 &&
+    (b[1].to_int() & 255) == 69 &&
+    (b[2].to_int() & 255) == 76 &&
+    (b[3].to_int() & 255) == 70 {
+    drv_elf_autolink_safe(world, b)
+  } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 0xFEEDFACF {
+    drv_macho_autolink_safe(world, b, 32)
+  } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 0xFEEDFACE {
+    drv_macho_autolink_safe(world, b, 28)
+  } else if n >= 4 && drv_rt_lib_u16_le(b, 0) == 0 && drv_rt_lib_u16_le(b, 2) == 65535 {
+    // Anonymous object header: only `ANON_OBJECT_HEADER_BIGOBJ` (version 2 +
+    // its ClassID) is a section-bearing COFF object; MSVC `/GL` LTCG
+    // (`ANON_OBJECT_HEADER_V2`), import objects and the rest fail closed.
+    if n >= 56 && drv_rt_lib_u16_le(b, 4) == 2 && drv_coff_is_bigobj_class(b) {
+      drv_coff_autolink_safe(world, b, drv_rt_lib_u32_le(b, 44), 56)
+    } else {
+      false
+    }
+  } else if n >= 20 {
+    let m = drv_rt_lib_u16_le(b, 0)
+    if m == 34404 || m == 43620 || m == 332 || m == 452 || m == 42561 || m == 42574 {
+      drv_coff_autolink_safe(world, b, drv_rt_lib_u16_le(b, 2), 20 + drv_rt_lib_u16_le(b, 16))
+    } else {
+      false
+    }
+  } else {
+    false
+  }
 }
 
 ///|
@@ -5305,10 +5325,18 @@ fn drv_bin_cache_bypass_reason(
   if opts.objects.length() > 0 {
     return "objects"
   }
-  if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
-    return "LIBRARY_PATH"
-  }
   let is_win = drv_target_is_windows(qbe_target)
+  // `LIBRARY_PATH`: POSIX drivers only, and only when every directory it
+  // makes the driver search proves safe (`drv_library_path_scan`).
+  if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
+    if is_win {
+      return "LIBRARY_PATH"
+    }
+    match drv_library_path_scan(world, opts) {
+      Some(_) => ()
+      None => return "LIBRARY_PATH"
+    }
+  }
   if !drv_target_is_apple(qbe_target) && !is_win &&
     drv_env_str(world, "LD_RUN_PATH").length() > 0 {
     return "LD_RUN_PATH"
@@ -5347,6 +5375,478 @@ fn drv_bin_cache_bypass_reason(
 }
 
 ///|
+/// Process-wide memo of `drv_library_path_scan`, keyed by `LIBRARY_PATH`, the
+/// working directory and the `[link] libs` names: `"Y" + fp` or `"N"` (and of
+/// `drv_libpath_static_archive_sha` per archive path). A `pionc test` links
+/// many binaries from the same inputs, so the directories are listed once per
+/// set of names and each archive read, checked and hashed once per process.
+let DRV_LIBPATH_SCAN_MEMO : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+///|
+/// Library stems the C driver or linker may link on its own (libc, libm,
+/// the compiler runtime, the C++ runtime, `libSystem`, ...), lower case. A
+/// `LIBRARY_PATH` directory holding one would shadow the system copy the
+/// key assumes, so it makes the link uncacheable.
+fn drv_libpath_implicit_stem(stem : String) -> Bool {
+  if stem == "c" ||
+    stem == "m" ||
+    stem == "dl" ||
+    stem == "rt" ||
+    stem == "pthread" ||
+    stem == "system" ||
+    stem == "system.b" ||
+    stem == "c_nonshared" ||
+    stem == "mvec" ||
+    stem == "util" ||
+    stem == "resolv" ||
+    stem == "crypt" ||
+    stem == "objc" ||
+    stem == "supc++" {
+    return true
+  }
+  let prefixes = [
+    "gcc", "clang_rt", "compiler_rt", "stdc++", "c++", "unwind", "atomic", "ssp",
+  ]
+  let mut i = 0
+  while i < prefixes.length() {
+    if drv_starts_with(stem, prefixes[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// `(stem, dynamic)` of a lower-case file name the linker can take for
+/// `-l<stem>`: `lib<stem>.a`, or a dynamic library or stub (`.so`, `.so.*`,
+/// `.dylib`, `.tbd`). `None` for any other name.
+fn drv_libpath_lib_file(low : String) -> Option[(String, Bool)] {
+  if !drv_starts_with(low, "lib") {
+    return None
+  }
+  let n = low.length()
+  if n > 5 && drv_ends_with(low, ".a") {
+    return Some((slice_str(low, 3, n - 2), false))
+  }
+  let mut so = drv_find_substr(low, ".so", 3)
+  while so > 3 {
+    if so + 3 == n || str_code_at(low, so + 3) == 46 {
+      return Some((slice_str(low, 3, so), true))
+    }
+    so = drv_find_substr(low, ".so", so + 1)
+  }
+  if n > 9 && drv_ends_with(low, ".dylib") {
+    return Some((slice_str(low, 3, n - 6), true))
+  }
+  if n > 7 && drv_ends_with(low, ".tbd") {
+    return Some((slice_str(low, 3, n - 4), true))
+  }
+  None
+}
+
+///|
+/// Big-endian `u32` at `o` (Mach-O fat headers).
+fn drv_libpath_u32_be(b : Bytes, o : Int) -> Int {
+  ((b[o].to_int() & 255) << 24) |
+  ((b[o + 1].to_int() & 255) << 16) |
+  ((b[o + 2].to_int() & 255) << 8) |
+  (b[o + 3].to_int() & 255)
+}
+
+///|
+/// Every member of the `!<arch>\n` archive at `b[s, e)` is an object whose
+/// embedded linker directives name nothing (`drv_obj_bytes_autolink_safe`,
+/// which accepts no library name under `LIBRARY_PATH`). Only where an
+/// archiver writes them are index and name-table members skipped unread: the
+/// symbol index as member 0, the GNU long-name table `//` as member 0 or 1,
+/// each once, and neither holding an ELF or Mach-O object; an index name
+/// anywhere else (an object the linker could still take through the index)
+/// and any other member (bitcode, a nested archive, ...) fail closed.
+fn drv_libpath_ar_members_ok(world : World, b : Bytes, s : Int, e : Int) -> Bool {
+  if e - s < 8 ||
+    drv_rt_lib_u32_le(b, s) != 1918975009 ||
+    drv_rt_lib_u32_le(b, s + 4) != 171862115 {
+    return false
+  }
+  let mut pos = s + 8
+  let mut k = 0
+  let mut seen_sym = false
+  let mut seen_names = false
+  while pos < e {
+    if e - pos < 60 {
+      return false
+    }
+    match drv_ar_member(b, pos, e - pos) {
+      None => return false
+      Some((data, len, is_index)) => {
+        if is_index {
+          if drv_ar_name_is(b, pos, 2, "//") {
+            if k > 1 || seen_names {
+              return false
+            }
+            seen_names = true
+          } else {
+            if k != 0 || seen_sym {
+              return false
+            }
+            seen_sym = true
+          }
+          if len >= 4 {
+            let m0 = drv_rt_lib_u32_le(b, data)
+            if m0 == 1179403647 || m0 == 0xFEEDFACF || m0 == 0xFEEDFACE {
+              return false
+            }
+          }
+        }
+        if !is_index && len > 0 {
+          let m = Bytes::new(len)
+          b.blit_to(m, data, 0, len)
+          if !drv_obj_bytes_autolink_safe(world, m) {
+            return false
+          }
+        }
+        let msz = data + len - (pos + 60)
+        pos = pos + 60 + msz + (msz & 1)
+        k = k + 1
+      }
+    }
+  }
+  true
+}
+
+///|
+/// SHA-256 of `path` when it is a plain static archive the linker reads
+/// as nothing but its own objects: `!<arch>\n` (never a GNU thin archive,
+/// whose members live elsewhere, nor a text file GNU ld would run as a
+/// linker script such as `INPUT(...)`), or a Mach-O universal file
+/// (`0xCAFEBABE` / `0xCAFEBABF`) every slice of which is one. One read
+/// serves the check and the hash, once per process, working directory and
+/// path (memo entry `"\u{1}" + cwd + "\u{0}" + path`: `"Y" + sha` or `"N"`). Only a regular file (or a
+/// symlink to one) is read, without blocking: a FIFO, socket or device fails
+/// closed instead of hanging the build.
+fn drv_libpath_static_archive_sha(world : World, path : String) -> Option[String] {
+  // The working directory plus `path` as given: `drv_abs_path` folds `..`
+  // lexically, which a symlinked directory makes another file
+  // (`<link>/../lib` is not `<link>`'s parent's `lib`).
+  let memo_key = "\u{1}" + drv_abs_path(world, ".") + "\u{0}" + path
+  let memo = DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> String {
+    match m.get(memo_key) {
+      Some(v) => v
+      None => ""
+    }
+  })
+  if memo.length() > 0 {
+    return if memo == "N" { None } else { Some(slice_str(memo, 1, memo.length())) }
+  }
+  let res = drv_libpath_static_archive_sha_uncached(world, path)
+  let enc = match res {
+    Some(h) => "Y" + h
+    None => "N"
+  }
+  DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> Unit {
+    m.set(memo_key, enc)
+  })
+  res
+}
+
+///|
+fn drv_libpath_static_archive_sha_uncached(world : World, path : String) -> Option[String] {
+  let b = match fs_read_bytes_if_exists(world, path) {
+    Ok(Some(v)) => v
+    _ => return None
+  }
+  let n = b.length()
+  if n < 8 {
+    return None
+  }
+  let m0 = drv_libpath_u32_be(b, 0)
+  if m0 == 0xCAFEBABE || m0 == 0xCAFEBABF {
+    let fat64 = m0 == 0xCAFEBABF
+    let nf = drv_libpath_u32_be(b, 4)
+    let ent = if fat64 { 32 } else { 20 }
+    if nf <= 0 || nf > 64 {
+      return None
+    }
+    let hdr_end = 8 + nf * ent
+    if hdr_end > n {
+      return None
+    }
+    let offs : Array[Int] = []
+    let ends : Array[Int] = []
+    let mut k = 0
+    while k < nf {
+      let base = 8 + k * ent
+      // `fat_arch_64` offsets and sizes are 64-bit: a high word means a
+      // file beyond what was read.
+      if fat64 && (drv_libpath_u32_be(b, base + 8) != 0 || drv_libpath_u32_be(b, base + 16) != 0) {
+        return None
+      }
+      let off = drv_libpath_u32_be(b, base + (if fat64 { 12 } else { 8 }))
+      let size = drv_libpath_u32_be(b, base + (if fat64 { 20 } else { 12 }))
+      if off < hdr_end || size < 8 || off > n || size > n - off {
+        return None
+      }
+      // Slices never overlap one another (nor the header).
+      let mut j = 0
+      while j < offs.length() {
+        if off < ends[j] && offs[j] < off + size {
+          return None
+        }
+        j = j + 1
+      }
+      offs.push(off)
+      ends.push(off + size)
+      if !drv_libpath_ar_members_ok(world, b, off, off + size) {
+        return None
+      }
+      k = k + 1
+    }
+  } else if !drv_libpath_ar_members_ok(world, b, 0, n) {
+    return None
+  }
+  Some(rcas_sha256_bytes(b))
+}
+
+///|
+/// `0` missing, `1` a directory, `-1` anything else (a file, an error):
+/// how the driver would meet `path` as a search directory.
+fn drv_libpath_dir_state(world : World, path : String) -> Int {
+  let k = drv_lstat_kind(path)
+  if k == 0 {
+    return 0
+  }
+  if k == 2 || (k == 3 && fs_is_dir(world, path)) {
+    return 1
+  }
+  if k == 3 && !fs_exists(world, path) {
+    // Dangling symlink: missing to the driver as well.
+    return 0
+  }
+  -1
+}
+
+///|
+/// Checks one directory the driver searches for a `LIBRARY_PATH` entry and
+/// records, under `tag`, the content hash of each `lib<name>.a` it holds for
+/// a `[link] libs` name (`want`: lower-case name -> the name as written;
+/// `rec`: name -> recorded copies). False (fail closed) when it cannot be
+/// read or is no directory, holds an object file (a startup file), a `specs`
+/// file, a library the driver links on its own, a dynamic library or stub
+/// for a wanted name in any letter case, an archive for a wanted name whose
+/// case differs from the name's (which file the linker opens then depends on
+/// the file system), or a wanted archive that is not a plain static archive.
+/// With `target_dirs`, a subdirectory named like a GCC target
+/// (`x86_64-linux-gnu`, `aarch64-apple-darwin24`, ...) fails closed too: GCC
+/// adds `<dir>/<machine>` and `<dir>/<machine>/<version>` to the linker's
+/// search path and takes startup files and `specs` from them.
+fn drv_libpath_scan_dir(
+  world : World,
+  dir : String,
+  tag : String,
+  want : Map[String, String],
+  rec : Map[String, String],
+  target_dirs : Bool,
+) -> Bool {
+  let st = drv_libpath_dir_state(world, dir)
+  if st == 0 {
+    return true
+  }
+  if st < 0 {
+    return false
+  }
+  let names = fs_list_dir(world, dir)
+  if names.length() == 0 {
+    // An unreadable directory lists as empty, yet the linker can still open
+    // a file in it by name: fail closed.
+    return false
+  }
+  let listed : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < names.length() {
+    let name = names[i]
+    listed.set(name, true)
+    let low = drv_ascii_lower(name)
+    let path = dir + "/" + name
+    let is_dir = fs_is_dir(world, path)
+    if !is_dir {
+      if drv_ends_with(low, ".o") || low == "specs" {
+        return false
+      }
+      match drv_libpath_lib_file(low) {
+        None => ()
+        Some((stem, dynamic)) => {
+          if drv_libpath_implicit_stem(stem) {
+            return false
+          }
+          match want.get(stem) {
+            None => ()
+            Some(lib) => {
+              if dynamic || name != "lib" + lib + ".a" {
+                return false
+              }
+              match drv_libpath_static_archive_sha(world, path) {
+                None => return false
+                Some(h) => {
+                  let prev = match rec.get(lib) {
+                    Some(v) => v
+                    None => ""
+                  }
+                  let sep = if prev.length() > 0 { "," } else { "" }
+                  rec.set(lib, prev + sep + tag + ":" + h)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if target_dirs &&
+      (drv_find_substr(low, "linux", 0) >= 0 ||
+        drv_find_substr(low, "gnu", 0) >= 0 ||
+        drv_find_substr(low, "darwin", 0) >= 0 ||
+        drv_find_substr(low, "apple", 0) >= 0 ||
+        drv_find_substr(low, "musl", 0) >= 0 ||
+        drv_find_substr(low, "android", 0) >= 0 ||
+        drv_find_substr(low, "bsd", 0) >= 0) {
+      return false
+    }
+    i = i + 1
+  }
+  // A name the linker would open that the listing missed (a `readdir` cut
+  // short): fail closed.
+  let exts = [".a", ".so", ".dylib", ".tbd"]
+  let lows = want.keys()
+  let mut li = 0
+  while li < lows.length() {
+    let lib = match want.get(lows[li]) {
+      Some(v) => v
+      None => lows[li]
+    }
+    let mut xi = 0
+    while xi < exts.length() {
+      let f = "lib" + lib + exts[xi]
+      if listed.get(f) is None && drv_lstat_kind(dir + "/" + f) != 0 {
+        return false
+      }
+      xi = xi + 1
+    }
+    li = li + 1
+  }
+  true
+}
+
+///|
+/// Content-addressed identity of what a non-empty `LIBRARY_PATH` makes a
+/// POSIX C driver link (`None`: not provable, so binary caching bypasses).
+///
+/// Every `:`-separated entry is searched, an empty one being the working
+/// directory (GCC and Clang read `a::b` and `a:` that way), together with
+/// the multilib siblings GCC puts ahead of the system directories
+/// (`<entry>/../lib`, `../lib64`, `../lib32`, `../libx32`) and the target
+/// subdirectories GCC takes startup files and `specs` from. Each directory
+/// must pass `drv_libpath_scan_dir`. For each `[link] libs` name the result
+/// records every `lib<name>.a` found, by entry index, directory and SHA-256
+/// of its content (never mtime or size), else `sys`: whichever copy the
+/// driver picks (its order differs between GCC and Clang), editing,
+/// adding, removing or reordering one changes the key, while the same
+/// archives under other absolute paths (another worktree) share it. An
+/// object's embedded library name never resolves through these directories
+/// (`drv_autolink_lib_is_safe`), so `libs` names are all the linker asks for.
+fn drv_library_path_scan(world : World, opts : DrvLinkOpts) -> Option[String] {
+  let lp = drv_env_str(world, "LIBRARY_PATH")
+  if lp.length() == 0 {
+    return Some("")
+  }
+  let mk = StringBuilder()
+  mk.write_string(lp)
+  mk.write_string("\u{0}")
+  mk.write_string(drv_abs_path(world, "."))
+  let mut li = 0
+  while li < opts.libs.length() {
+    mk.write_string("\u{0}")
+    mk.write_string(opts.libs[li])
+    li = li + 1
+  }
+  let memo_key = mk.to_string()
+  let memo = DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> String {
+    match m.get(memo_key) {
+      Some(v) => v
+      None => ""
+    }
+  })
+  if memo.length() > 0 {
+    return if memo == "N" { None } else { Some(slice_str(memo, 1, memo.length())) }
+  }
+  let res = drv_library_path_scan_uncached(world, lp, opts)
+  let enc = match res {
+    Some(fp) => "Y" + fp
+    None => "N"
+  }
+  DRV_LIBPATH_SCAN_MEMO.with_lock(fn(m : Map[String, String]) -> Unit {
+    m.set(memo_key, enc)
+  })
+  res
+}
+
+///|
+fn drv_library_path_scan_uncached(
+  world : World,
+  lp : String,
+  opts : DrvLinkOpts,
+) -> Option[String] {
+  // Two names that differ only in case would make the file the linker
+  // opens depend on the file system: fail closed.
+  let want : Map[String, String] = Map([])
+  let rec : Map[String, String] = Map([])
+  let mut li = 0
+  while li < opts.libs.length() {
+    let lib = opts.libs[li]
+    let low = drv_ascii_lower(lib)
+    match want.get(low) {
+      Some(prev) => if prev != lib {
+        return None
+      }
+      None => want.set(low, lib)
+    }
+    li = li + 1
+  }
+  let entries = drv_split_char(lp, 58)
+  let sibs = ["/../lib", "/../lib64", "/../lib32", "/../libx32"]
+  let mut ei = 0
+  while ei < entries.length() {
+    let d = if entries[ei].length() == 0 { "." } else { entries[ei] }
+    let tag = "e" + ei.to_string()
+    if !drv_libpath_scan_dir(world, d, tag, want, rec, true) {
+      return None
+    }
+    let mut si = 0
+    while si < sibs.length() {
+      if !drv_libpath_scan_dir(world, d + sibs[si], tag + slice_str(sibs[si], 3, sibs[si].length()), want, rec, true) {
+        return None
+      }
+      si = si + 1
+    }
+    ei = ei + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string("n=")
+  sb.write_string(entries.length().to_string())
+  li = 0
+  while li < opts.libs.length() {
+    let lib = opts.libs[li]
+    sb.write_string("|")
+    sb.write_string(lib)
+    sb.write_string("=")
+    match rec.get(lib) {
+      Some(v) => sb.write_string(v)
+      None => sb.write_string("sys")
+    }
+    li = li + 1
+  }
+  Some(sb.to_string())
+}
+
+///|
 fn drv_bin_key(
   world : World,
   cache_dir : String,
@@ -5371,7 +5871,7 @@ fn drv_bin_key(
   } else {
     ""
   }
-  let suffix = drv_link_opts_key_memo(world, opts, file_hash_memo)
+  let suffix = drv_link_opts_key_memo(world, qbe_target, opts, file_hash_memo)
   let ctx = drv_effective_link_context_key(
     world,
     cache_dir,
